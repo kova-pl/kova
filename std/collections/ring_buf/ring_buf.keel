@@ -1,9 +1,12 @@
-//! Fixed-capacity circular buffers with explicit eviction ownership.
+//! Fixed-capacity circular buffers with explicit eviction ownership (`COL-08`).
 
 package std.collections.ring_buf
 
 import std.bytes.{Bytes}
-import std.collections.{Vec}
+import std.contracts.math.{requires, ensures, proves, complexity}
+import std.collections.{
+    CapacityRejected, CollectionErrorKind, ReplaceRejected, Vec,
+}
 
 extern "C" fn keel_typed_buf_create(elem_size: i64, elem_align: i64, initial_cap: i64) -> i64
 @no_suspend
@@ -42,21 +45,42 @@ fn ring_storage_create[T](capacity: i64) -> i64 {
 }
 
 @no_suspend
+@requires(expr: "handle > 0 && handle < 1048576 && buf_alive(handle) && index >= 0 && index < buf_cap(handle) && buf_init(handle, index)")
+@ensures(expr: "result == buf_at(handle, index)")
+@complexity(steps: "O(1)", max_allocs: 0)
 fn ring_storage_read[T](handle: i64, index: i64) -> T {
     return unsafe { ptr_load[T](keel_typed_buf_data(handle), index) }
 }
 
 @no_suspend
+@requires(expr: "handle > 0 && handle < 1048576 && buf_alive(handle) && index >= 0 && index < buf_cap(handle)")
+@ensures(expr: "buf_at(handle, index) == value && buf_init(handle, index)")
+@complexity(steps: "O(1)", max_allocs: 0)
 fn ring_storage_write[T](handle: i64, index: i64, value: T) -> void {
     unsafe { ptr_store[T](keel_typed_buf_data(handle), index, value) }
 }
 
 @no_suspend
+@requires(expr: "state.capacity >= 0 && state.head >= 0 && index >= 0 && state.head <= 2147483647 && index <= 2147483647")
+@ensures(expr: "(state.capacity == 0 ==> result == 0) && (state.capacity > 0 ==> (result >= 0 && result < state.capacity))")
+@proves(fact: "std.collections.ring_buf.ring_physical: circular_modulo_always_within_capacity")
+@complexity(steps: "O(1)", max_allocs: 0)
 fn ring_physical(state: RingState, index: i64) -> i64 {
     if state.capacity == 0 {
         return 0
     }
     return (state.head + index) % state.capacity
+}
+
+/// COL-08 pure step helper for `RingBuf.push` capacity rejection & wrap safety.
+@no_suspend
+@requires(expr: "capacity >= 0 && head >= 0 && (capacity == 0 || head < capacity) && length >= 0 && length <= capacity")
+@ensures(expr: "(length >= capacity ==> !result) && (length < capacity ==> result)")
+@proves(fact: "std.collections.ring_buf.ring_can_push: handles_zero_and_full_capacity_deterministically")
+@complexity(steps: "O(1)", max_allocs: 0)
+pub fn ring_can_push(capacity: i64, head: i64, length: i64) -> bool {
+    let _h = head
+    return length < capacity
 }
 
 @no_suspend
@@ -136,6 +160,29 @@ impl[T] RingBuf[T] {
     pub fn remaining(self) -> i64 {
         let state = self.state()
         return state.capacity - state.length
+    }
+
+    /// COL-00 / COL-01 / COL-08 canonical `RingBuf.push`:
+    /// Fixed capacity (never grows, never waits, never drops silently).
+    /// When full (including `capacity == 0`), returns unconsumed `value` via `CapacityRejected[T]`.
+    @no_suspend
+    pub fn push(self, value: T) -> Result[void, CapacityRejected[T]] {
+        let mut state = self.state()
+        if !ring_can_push(state.capacity, state.head, state.length) {
+            return Err(CapacityRejected[T] {
+                kind: CollectionErrorKind.CapacityExceeded,
+                value: value,
+            })
+        }
+        ring_write[T](state, state.length, value)
+        state.length += 1
+        self.store(state)
+        return Ok(void)
+    }
+
+    @no_suspend
+    pub fn push_reserved(self, value: T) -> Result[void, CapacityRejected[T]] {
+        return self.push(value)
     }
 
     @no_suspend
@@ -220,6 +267,11 @@ impl[T] RingBuf[T] {
     }
 
     @no_suspend
+    pub fn pop(self) -> Option[T] {
+        return self.pop_front()
+    }
+
+    @no_suspend
     pub fn pop_front(self) -> Option[T] {
         let mut state = self.state()
         if state.length == 0 {
@@ -252,6 +304,16 @@ impl[T] RingBuf[T] {
     }
 
     @no_suspend
+    pub fn front(self) -> Option[T] {
+        return self.peek_front()
+    }
+
+    @no_suspend
+    pub fn back(self) -> Option[T] {
+        return self.peek_back()
+    }
+
+    @no_suspend
     pub fn peek_front(self) -> Option[T] {
         let state = self.state()
         if state.length == 0 {
@@ -276,6 +338,22 @@ impl[T] RingBuf[T] {
             return None
         }
         return Some(ring_read[T](state, index))
+    }
+
+    /// COL-00 / COL-08 `replace`: swaps element at `index`, returning previous owner
+    /// on `Ok` or returning unconsumed `value` on `Err(ReplaceRejected)`.
+    @no_suspend
+    pub fn replace(self, index: i64, value: T) -> Result[T, ReplaceRejected[T]] {
+        let state = self.state()
+        if index < 0 || index >= state.length {
+            return Err(ReplaceRejected[T] {
+                kind: CollectionErrorKind.IndexOutOfRange,
+                value: value,
+            })
+        }
+        let previous = ring_read[T](state, index)
+        ring_write[T](state, index, value)
+        return Ok(previous)
     }
 
     // Transfer the previous value to the caller. An invalid index leaves the
@@ -358,9 +436,16 @@ impl[T] RingBuf[T] {
         return ring_read[T](state, index)
     }
 
+    pub fn release(self) -> void {
+        self.destroy()
+    }
+
     pub fn destroy(self) -> void {
         let state = self.state()
         unsafe { keel_typed_buf_destroy(state.storage) }
         self.header.destroy()
     }
 }
+
+/// COL-01 / COL-08 canonical type alias `RingBuffer[T]`.
+pub type RingBuffer[T] = RingBuf[T]

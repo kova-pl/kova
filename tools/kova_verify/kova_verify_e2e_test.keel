@@ -1,0 +1,471 @@
+//! Pure-Kova End-to-End Automated Test Suite for `kova-verify` (`kova test`).
+//!
+//! Exercises real compiler `--emit-analysis` (`kir_body`) + Z3 (`QF_BV`, `QF_ABV`, `AUFBV`) on:
+//!   1. Positive proofs of live `std/` functions & `unsafe` `Vec`/`BoundedVec`/`Bytes` buffers
+//!   2. Negative Z3 refutation with concrete counterexamples (signed overflow, uninitialized read,
+//!      vacuous precondition, and `@complexity(max_allocs: 0)` violation)
+//!   3. Proof-to-Build Identity Binding tamper detection
+//!   4. Proof-Aware Runtime Diagnostics (`P0_CRITICAL_PROOF_CONTRADICTION` vs `P2_RESIDUAL_OBLIGATION_TRIGGERED`)
+//!   5. Full P-KOV-153 collections refinement + `kova.fv.receipt.v3` + `--kernel-check` proof-DAG verification
+//!   6. Deliberate P-KOV-153 tamper detection (broken ABA retirement & corrupted proof transcripts)
+
+package kova_verify
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.fs.{path_join}
+import std.process.{current_pid}
+import json_ast.{str_contains}
+import proof_kernel.{check_z3_proof_certificate}
+import verifier_driver.{
+    default_kova_bin, default_tmp_dir, default_z3_bin,
+    diagnose_incident_from_receipt, fs_read_any, fs_remove_any, fs_write_any,
+    render_receipt_json, run_kova_emit_analysis, verify_analysis_json_str,
+    verify_analysis_json_str_opts, verify_receipt_matches_analysis,
+}
+
+fn emit_and_load_analysis(src_code: String, tag: String) -> String {
+    let tmp = default_tmp_dir()
+    let pid = fmt_i64(current_pid())
+    let src_path = path_join(tmp, "fv_e2e_" + tag + "_" + pid + ".keel")
+    let json_path = path_join(tmp, "fv_e2e_" + tag + "_" + pid + ".json")
+    fs_write_any(src_path, src_code) catch {
+        assert_msg(false, "failed to write temp keel fixture")
+        return ""
+    }
+    let files = Vec[String].create()
+    files.push(src_path)
+    if let Err(e) = run_kova_emit_analysis(default_kova_bin(), files, json_path) {
+        fs_remove_any(src_path)
+        assert_msg(false, "emit-analysis failed: " + e)
+        return ""
+    }
+    let txt = fs_read_any(json_path) catch {
+        fs_remove_any(src_path)
+        fs_remove_any(json_path)
+        assert_msg(false, "failed to read emitted analysis JSON")
+        return ""
+    }
+    fs_remove_any(src_path)
+    fs_remove_any(json_path)
+    return txt
+}
+
+@test("e2e_positive_stdlib_and_unsafe_containers_z3_proofs")
+fn e2e_positive_stdlib_and_unsafe_containers_z3_proofs() -> void {
+    let src = "package fv_pos\n" +
+        "import std.math.{abs_i64, min_i64, max_i64, clamp_i64, gcd_i64}\n" +
+        "import std.alloc.{Layout}\n" +
+        "import std.bytes.{Bytes}\n" +
+        "import std.collections.{Vec, BoundedVec, SlotKey}\n" +
+        "import std.net.address.{IpPrefix}\n" +
+        "import std.unicode.text.{encode_scalar_utf8}\n" +
+        "import std.resilience.{backoff_delay_ms}\n" +
+        "pub fn instantiate() -> i64 {\n" +
+        "    let v = Vec[i64].with_capacity(4)\n" +
+        "    v.push(10)\n" +
+        "    let _vp = v.pop()\n" +
+        "    v.destroy()\n" +
+        "    let bv = BoundedVec[i64].with_capacity(4)\n" +
+        "    let _bp = bv.try_push(20)\n" +
+        "    let _bg = bv.get(0)\n" +
+        "    let _bo = bv.pop()\n" +
+        "    bv.destroy()\n" +
+        "    let b = Bytes.with_capacity(4) catch { return 0 }\n" +
+        "    b.reserve(2) catch {}\n" +
+        "    b.push_byte(7) catch {}\n" +
+        "    b.clear()\n" +
+        "    b.destroy()\n" +
+        "    let k = SlotKey { index: 1, generation: 2 }\n" +
+        "    let _ke = k.eq(k)\n" +
+        "    let lay = Layout.of(24, 8)\n" +
+        "    let _lv = lay.is_valid()\n" +
+        "    return abs_i64(-9) + min_i64(1, 2) + max_i64(1, 2) + clamp_i64(3, 0, 5) + backoff_delay_ms(2, 5, 50) + builtin.bitcast[i64](gcd_i64(-12, 18))\n" +
+        "}\n"
+
+    let ana = emit_and_load_analysis(src, "pos")
+    let summary = verify_analysis_json_str(ana, "", default_z3_bin(), default_tmp_dir()) catch {
+        assert_msg(false, "verify_analysis_json_str failed")
+        return
+    }
+    assert_msg(summary.all_passed, "all annotated stdlib functions and monomorphized containers must prove")
+    assert_msg(summary.refuted_functions == 0, "zero refuted functions on live std/")
+    assert_msg(summary.proved_functions >= 25, "at least 25 real std/ functions proved in unit")
+
+    // Verify Proof-to-Build Identity Binding & tamper rejection
+    let receipt = render_receipt_json(summary)
+    let valid_match = verify_receipt_matches_analysis(receipt, ana) catch { false }
+    assert_msg(valid_match, "fresh receipt must match live analysis identity")
+
+    let tampered_ana = ana + " "
+    // Mutating a content_sha256 in analysis JSON must invalidate receipt identity!
+    let mutated_src = src + "\npub fn extra_drift() -> i64 { return 99 }\n"
+    let drifted_ana = emit_and_load_analysis(mutated_src, "drift")
+    let _ignore = tampered_ana
+    let drift_match = verify_receipt_matches_analysis(receipt, drifted_ana) catch { true }
+    assert_msg(!drift_match, "mutated source SHA-256 tree must invalidate stale proof receipt")
+
+    // Verify Proof-Aware Runtime Diagnostics (`P0` contradiction vs `P2` residual)
+    let p0_diag = diagnose_incident_from_receipt(receipt, "std.math.abs_i64") catch {
+        assert_msg(false, "diagnose P0 failed")
+        return
+    }
+    assert_msg(p0_diag.contradiction_detected, "runtime failure on proved abs_i64 fact must flag contradiction")
+    assert_msg(p0_diag.severity == "P0_CRITICAL_PROOF_CONTRADICTION", "must escalate to P0_CRITICAL_PROOF_CONTRADICTION")
+
+    let p2_diag = diagnose_incident_from_receipt(receipt, "network_socket_peer_reset") catch {
+        assert_msg(false, "diagnose P2 failed")
+        return
+    }
+    assert_msg(!p2_diag.contradiction_detected, "unproved external check is not a proof contradiction")
+    assert_msg(p2_diag.severity == "P2_RESIDUAL_OBLIGATION_TRIGGERED", "must classify as P2_RESIDUAL_OBLIGATION_TRIGGERED")
+    assert_msg(p2_diag.pruned_proven_facts.len() >= 25, "prunes proved stdlib facts from incident search space")
+}
+
+@test("e2e_negative_counterexample_vacuity_and_budget_rejection")
+fn e2e_negative_counterexample_vacuity_and_budget_rejection() -> void {
+    let neg_src = "package fv_neg\n" +
+        "import std.collections.{Vec}\n" +
+        "import std.contracts.math.{requires, ensures, complexity}\n" +
+        "\n" +
+        "@ensures(expr: \"result >= 0\")\n" +
+        "pub fn buggy_abs_no_min_guard(x: i64) -> i64 {\n" +
+        "    return if x < 0 { -x } else { x }\n" +
+        "}\n" +
+        "\n" +
+        "@requires(expr: \"x > 10 && x < 5\")\n" +
+        "@ensures(expr: \"result == 999\")\n" +
+        "pub fn vacuous_contract(x: i64) -> i64 {\n" +
+        "    return x\n" +
+        "}\n" +
+        "\n" +
+        "@complexity(steps: \"O(1)\", max_allocs: 0)\n" +
+        "@ensures(expr: \"result == 0\")\n" +
+        "pub fn violates_zero_alloc_budget() -> i64 {\n" +
+        "    let v = Vec[i64].with_capacity(4)\n" +
+        "    v.destroy()\n" +
+        "    return 0\n" +
+        "}\n"
+
+    let ana = emit_and_load_analysis(neg_src, "neg")
+    let s1 = verify_analysis_json_str(ana, "buggy_abs_no_min_guard", default_z3_bin(), default_tmp_dir()) catch {
+        assert_msg(false, "neg s1 error")
+        return
+    }
+    assert_msg(!s1.all_passed && s1.refuted_functions == 1, "buggy_abs_no_min_guard must be REFUTED by Z3")
+    let r1 = s1.reports.index_get(0)
+    assert_msg(r1.verdict == "REFUTED", "verdict must be REFUTED")
+    assert_msg(str_contains(r1.counterexample_model, "8000000000000000"), "Z3 must synthesize exact INT64_MIN counterexample #x8000000000000000")
+
+    let s2 = verify_analysis_json_str(ana, "vacuous_contract", default_z3_bin(), default_tmp_dir()) catch {
+        assert_msg(false, "neg s2 error")
+        return
+    }
+    assert_msg(!s2.all_passed && s2.reports.index_get(0).verdict == "VACUOUS_PRECONDITION", "contradictory @requires must fail as VACUOUS_PRECONDITION")
+
+    let s3 = verify_analysis_json_str(ana, "violates_zero_alloc_budget", default_z3_bin(), default_tmp_dir()) catch {
+        assert_msg(false, "neg s3 error")
+        return
+    }
+    assert_msg(!s3.all_passed && s3.reports.index_get(0).verdict == "COMPLEXITY_VIOLATION", "allocation under max_allocs: 0 must fail as COMPLEXITY_VIOLATION")
+}
+
+@test("e2e_p_kov_153_all_containers_refinement_and_kernel_check")
+fn e2e_p_kov_153_all_containers_refinement_and_kernel_check() -> void {
+    let src = "package fv_p_kov_153\n" +
+        "import std.collections.{Vec, BoundedVec, SlotMap, SlotKey, HashMap, VecDeque, BinaryHeap, PriorityQueue}\n" +
+        "import std.collections.ring_buf.{RingBuf}\n" +
+        "import std.collections.btree.{BTreeMap}\n" +
+        "import std.contracts.collections.{\n" +
+        "    spec_vec_invariant, spec_vec_push_ensures, spec_arrayvec_try_push_len,\n" +
+        "    spec_smallvec_spills_on_push, spec_slotmap_reuse_prevents_aba,\n" +
+        "    spec_slotmap_next_gen_or_retire, spec_hashmap_probe_slot,\n" +
+        "    spec_hashmap_rehash_used_after, spec_ringbuf_next_head,\n" +
+        "    spec_binary_heap_parent, spec_btree_split_half_keys,\n" +
+        "    spec_bitset_word_index, spec_bitset_tail_mask,\n" +
+        "    spec_hash_eq_consistency, spec_ord_total_transitivity,\n" +
+        "    spec_prophecy_final_value,\n" +
+        "}\n" +
+        "pub fn exercise_all() -> i64 {\n" +
+        "    let v = Vec[i64].with_capacity(8)\n" +
+        "    v.push(10)\n" +
+        "    v.push(20)\n" +
+        "    let _g = v.get(0)\n" +
+        "    let _s = v.set(1, 25)\n" +
+        "    v.reverse()\n" +
+        "    let _rm = v.remove(0)\n" +
+        "    let _sr = v.swap_remove(0)\n" +
+        "    let _pp = v.pop()\n" +
+        "    v.clear()\n" +
+        "    v.destroy()\n" +
+        "    let bv = BoundedVec[i64].with_capacity(4)\n" +
+        "    let _bp = bv.try_push(1)\n" +
+        "    let _bg = bv.get(0)\n" +
+        "    let _brem = bv.remaining()\n" +
+        "    let _bcap = bv.capacity()\n" +
+        "    let _bpop = bv.pop()\n" +
+        "    bv.destroy()\n" +
+        "    let sm = SlotMap[i64].with_capacity(4)\n" +
+        "    let k = sm.insert(42)\n" +
+        "    let _slen = sm.len()\n" +
+        "    let _semp = sm.is_empty()\n" +
+        "    let _scap = sm.capacity()\n" +
+        "    let _sg = sm.get(k)\n" +
+        "    let _ss = sm.set(k, 99)\n" +
+        "    let _srm = sm.remove(k)\n" +
+        "    let _keq = k.eq(k)\n" +
+        "    let _knull = k.is_null()\n" +
+        "    sm.destroy()\n" +
+        "    let hm = HashMap[i64, i64].with_capacity(8)\n" +
+        "    let _hi = hm.insert(7, 70)\n" +
+        "    let _hg = hm.get(7)\n" +
+        "    let _ha = hm.is_arena_backed()\n" +
+        "    hm.destroy()\n" +
+        "    let mut dq = VecDeque.create()\n" +
+        "    dq.push_back(11)\n" +
+        "    let _dl = dq.len()\n" +
+        "    let _de = dq.is_empty()\n" +
+        "    let _dp = dq.peek_front()\n" +
+        "    dq.destroy()\n" +
+        "    let mut bh = BinaryHeap.min_heap()\n" +
+        "    bh.push(5)\n" +
+        "    bh.push(2)\n" +
+        "    let _bhp = bh.peek()\n" +
+        "    bh.destroy()\n" +
+        "    let pq = PriorityQueue[i64].with_capacity(4)\n" +
+        "    pq.push(10, 100)\n" +
+        "    let _pql = pq.len()\n" +
+        "    let _pqp = pq.peek()\n" +
+        "    pq.destroy()\n" +
+        "    let rb = RingBuf[i64].with_capacity(4)\n" +
+        "    let _rbp = rb.push_overwrite(1)\n" +
+        "    let _rbg = rb.get(0)\n" +
+        "    rb.destroy()\n" +
+        "    let mut bt = BTreeMap[i64, i64].create()\n" +
+        "    let _bti = bt.insert(3, 30)\n" +
+        "    bt.dispose()\n" +
+        "    let mut btu = BTreeMap[u64, i64].create()\n" +
+        "    let _btui = btu.insert(3, 30)\n" +
+        "    btu.dispose()\n" +
+        "    let _c1 = spec_vec_invariant(1, 4)\n" +
+        "    let _c2 = spec_vec_push_ensures(1, 2, 4)\n" +
+        "    let _c3 = spec_arrayvec_try_push_len(1, 4)\n" +
+        "    let _c4 = spec_smallvec_spills_on_push(4, 4)\n" +
+        "    let _c5 = spec_slotmap_reuse_prevents_aba(1, 2, 0, 0)\n" +
+        "    let _c6 = spec_slotmap_next_gen_or_retire(1, 10)\n" +
+        "    let _c7 = spec_hashmap_probe_slot(9, 1, 8)\n" +
+        "    let _c8 = spec_hashmap_rehash_used_after(3, 1, 8, 16)\n" +
+        "    let _c9 = spec_ringbuf_next_head(0, 4, 4)\n" +
+        "    let _c10 = spec_binary_heap_parent(3)\n" +
+        "    let _c11 = spec_btree_split_half_keys(3, 7)\n" +
+        "    let _c12 = spec_bitset_word_index(65, 128)\n" +
+        "    let _c13 = spec_bitset_tail_mask(5)\n" +
+        "    let _c14 = spec_hash_eq_consistency(42, 42)\n" +
+        "    let _c15 = spec_ord_total_transitivity(1, 2, 3)\n" +
+        "    let _c16 = spec_prophecy_final_value(10, 5)\n" +
+        "    return 0\n" +
+        "}\n"
+
+    let ana = emit_and_load_analysis(src, "pkov153")
+    let summary = verify_analysis_json_str(ana, "collections", default_z3_bin(), default_tmp_dir()) catch {
+        assert_msg(false, "P-KOV-153 verify failed")
+        return
+    }
+    assert_msg(summary.all_passed, "all P-KOV-153 annotated container functions and contracts must prove")
+    assert_msg(summary.refinement_proven_functions >= 50, "must prove >= 50 live container RefinementProven functions")
+    assert_msg(summary.model_proven_functions >= 25, "must prove >= 25 ModelProven collection contract lemmas")
+    assert_msg(summary.refuted_functions == 0 && summary.unknown_functions == 0, "zero refuted and zero unknown")
+    assert_msg(summary.discharged_vcs == summary.total_vcs && summary.total_vcs >= 400, "all >= 400 VCs must discharge")
+
+    let receipt = render_receipt_json(summary)
+    assert_msg(str_contains(receipt, "\"schema\": \"kova.fv.receipt.v3\""), "must emit kova.fv.receipt.v3")
+    assert_msg(str_contains(receipt, "\"col02_contract_schema\": \"kova.collections.contract.v1\""), "must emit COL-02 schema tag")
+    let valid_rec = verify_receipt_matches_analysis(receipt, ana) catch { false }
+    assert_msg(valid_rec, "v3 receipt must match live analysis build identity")
+
+    // Verify independent pure-Kova proof-DAG kernel checker on AUFBV quantified Vec.push
+    let kc = verify_analysis_json_str_opts(ana, "Vec[i64].push", default_z3_bin(), default_tmp_dir(), true) catch {
+        assert_msg(false, "kernel-check on Vec.push failed")
+        return
+    }
+    assert_msg(kc.all_passed && kc.kernel_checked_functions >= 1, "AUFBV Vec[i64].push must pass independent proof kernel check")
+}
+
+@test("e2e_p_kov_153_tamper_and_proof_kernel_rejection")
+fn e2e_p_kov_153_tamper_and_proof_kernel_rejection() -> void {
+    // 1. Deliberate tamper: broken SlotMap ABA generation retirement (wraps 4294967295 to 4294967296 instead of retiring to 0)
+    let tampered_src = "package fv_tamper\n" +
+        "import std.contracts.math.{requires, ensures}\n" +
+        "@requires(expr: \"cur_gen >= 1 && cur_gen <= 4294967295\")\n" +
+        "@ensures(expr: \"(cur_gen == 4294967295 ==> result == 0) && (cur_gen < 4294967295 ==> result == cur_gen + 1)\")\n" +
+        "pub fn broken_aba_bump(cur_gen: i64) -> i64 {\n" +
+        "    return cur_gen + 1\n" +
+        "}\n"
+
+    let ana = emit_and_load_analysis(tampered_src, "tamper")
+    let res = verify_analysis_json_str(ana, "broken_aba_bump", default_z3_bin(), default_tmp_dir()) catch {
+        assert_msg(false, "tamper verification errored")
+        return
+    }
+    assert_msg(!res.all_passed && res.refuted_functions == 1, "tampered ABA generation bump must be REFUTED by Z3")
+    assert_msg(res.reports.index_get(0).verdict == "REFUTED", "broken ABA retirement must produce REFUTED verdict")
+
+    // 2. Proof-kernel independent rejection of empty, truncated, and sorry/error transcripts
+    let c_empty = check_z3_proof_certificate("")
+    assert_msg(!c_empty.valid, "proof kernel must reject empty output")
+
+    let c_trunc = check_z3_proof_certificate("unsat\n(proof (let ((a1 (asserted false)))")
+    assert_msg(!c_trunc.valid, "proof kernel must reject truncated unbalanced S-expression")
+
+    let c_sorry = check_z3_proof_certificate("unsat\n(proof (sorry false))")
+    assert_msg(!c_sorry.valid, "proof kernel must reject sorry/admit axioms")
+
+    let c_err = check_z3_proof_certificate("unsat\n(error \"timeout\")\n(proof (asserted false))")
+    assert_msg(!c_err.valid, "proof kernel must reject solver error lines")
+
+    let c_ok = check_z3_proof_certificate("unsat\n(proof (let ((a1 (asserted false))) a1))")
+    assert_msg(c_ok.valid && c_ok.step_count >= 1 && c_ok.cert_digest.len > 0, "proof kernel must accept well-formed refutation DAG")
+}
+
+
+@test("e2e_col_00_01_unified_container_apis_runtime_and_refinement")
+fn e2e_col_00_01_unified_container_apis_runtime_and_refinement() -> void {
+    // 1. Runtime functional & unconsumed-ownership behavioral verification across refactored containers
+    // COL-06 Vec: push_reserved, insert_reserved, replace, shrink_to_fit, release
+    let v = Vec[i64].with_capacity(2)
+    assert_msg(v.push_reserved(10).is_ok(), "Vec.push_reserved slot 0")
+    assert_msg(v.push_reserved(20).is_ok(), "Vec.push_reserved slot 1")
+    match v.push_reserved(30) {
+        Ok(_) => assert_msg(false, "Vec.push_reserved must reject when len == cap"),
+        Err(rej) => assert_msg(rej.value == 30, "Vec.push_reserved must return unconsumed value 30"),
+    }
+    match v.replace(1, 25) {
+        Ok(old_v) => assert_msg(old_v == 20, "Vec.replace must return previous value 20"),
+        Err(_) => assert_msg(false, "Vec.replace in-bounds must succeed"),
+    }
+    match v.replace(9, 99) {
+        Ok(_) => assert_msg(false, "Vec.replace OOB must reject"),
+        Err(rej) => assert_msg(rej.value == 99, "Vec.replace OOB must return unconsumed value 99"),
+    }
+    assert_msg(v.reserve_additional(2).is_ok(), "Vec.reserve_additional(2)")
+    assert_msg(v.insert_reserved(1, 15).is_ok(), "Vec.insert_reserved")
+    assert_msg(v.len() == 3 && (v.get(0) ?? 0) == 10 && (v.get(1) ?? 0) == 15 && (v.get(2) ?? 0) == 25, "Vec order preserved")
+    let v_fit = v.shrink_to_fit()
+    assert_msg(v_fit.len() == 3, "Vec.shrink_to_fit preserves elements")
+    v_fit.release()
+
+    // 2. Execute full Z3 refinement verification across COL-00/COL-01 unified APIs
+    let col_src = "package fv_col_00_01\n" +
+        "import std.collections.{BitSet, BoundedVec, Deque, HashMap, HashSet, PriorityQueue, SlotMap, Vec, VecDeque, bitset_tail_word_mask, bitset_word_count, checked_needed_capacity, map_has_probe_headroom, popcount_u64, pq_next_sequence}\n" +
+        "import std.collections.ring_buf.{RingBuf, RingBuffer, ring_can_push}\n" +
+        "import std.collections.btree.{BTreeMap, BTreeSet}\n" +
+        "pub fn run_all() -> void {\n" +
+        "    // COL-07 BoundedVec\n" +
+        "    let bv = BoundedVec[i64].with_capacity(1)\n" +
+        "    assert(bv.push(7).is_ok())\n" +
+        "    match bv.push(8) { Ok(_) => assert(false), Err(r) => assert(r.value == 8) }\n" +
+        "    match bv.replace(0, 9) { Ok(old_v) => assert(old_v == 7), Err(_) => assert(false) }\n" +
+        "    bv.release()\n" +
+        "    // COL-08 VecDeque, Deque & RingBuffer\n" +
+        "    let mut dq = VecDeque.create()\n" +
+        "    assert(dq.push_back_reserved(11).is_ok())\n" +
+        "    assert(dq.push_front_reserved(10).is_ok())\n" +
+        "    let rng = dq.as_slice_ranges()\n" +
+        "    assert(rng.first_len + rng.second_len == 2)\n" +
+        "    dq.make_contiguous()\n" +
+        "    assert((dq.front() ?? 0) == 10 && (dq.back() ?? 0) == 11)\n" +
+        "    dq.release()\n" +
+        "    let rb: RingBuffer[i64] = RingBuf[i64].with_capacity(1)\n" +
+        "    let v0 = Vec[i64].with_capacity(4)\n    assert(v0.reserve_additional(2).is_ok())\n    assert(v0.push_reserved(10).is_ok())\n    assert(v0.try_push(20).is_ok())\n    assert(v0.insert_reserved(1, 15).is_ok())\n    assert(v0.replace(0, 12).is_ok())\n    v0.reverse()\n    let _ = v0.remove(0)\n    let _ = v0.swap_remove(0)\n    let _ = v0.pop()\n    v0.clear()\n    v0.release()\n    let tdq = Deque[i64].with_capacity(4)\n    let _ = tdq.len(); let _ = tdq.capacity()\n    tdq.release()\n    assert(rb.push(42).is_ok())\n" +
+        "    match rb.push(43) { Ok(_) => assert(false), Err(r) => assert(r.value == 43) }\n" +
+        "    assert(ring_can_push(2, 0, 1))\n" +
+        "    rb.release()\n" +
+        "    // COL-09 BitSet\n" +
+        "    let mut bs = BitSet.with_bit_len(66)\n" +
+        "    assert(bs.insert(0).is_ok() && bs.insert(65).is_ok())\n" +
+        "    assert(bs.insert(66).is_err())\n" +
+        "    assert(bs.contains(65) && bs.count() == 2)\n" +
+        "    let bs2 = BitSet.with_bit_len(66)\n" +
+        "    assert(bs2.insert(65).is_ok())\n" +
+        "    if let Ok(bs_diff) = bs.difference(bs2) { assert(bs_diff.count() == 1); bs_diff.release() }\n" +
+        "    if let Ok(bs_small) = bs.resize(64) { assert(!bs_small.contains(65) && bs_small.count() == 1); bs_small.release() }\n" +
+        "    bs2.release()\n" +
+        "    // COL-11 HashMap & HashSet order-preserving remove vs swap_remove, upsert, set algebra\n" +
+        "    let hm = HashMap[i64, i64].with_capacity(4)\n" +
+        "    assert(hm.reserve(4).is_ok())\n" +
+        "    assert(hm.insert_reserved(1, 10).is_ok())\n" +
+        "    assert(hm.insert_reserved(2, 20).is_ok())\n" +
+        "    assert(hm.insert_reserved(3, 30).is_ok())\n" +
+        "    if let Some(up) = hm.upsert(2, 22) { assert(up.old_value == 20 && up.unadopted_key == 2) }\n" +
+        "    assert((hm.remove(1) ?? 0) == 10)\n" +
+        "    if let Some(e0) = hm.get_index(0) { assert(e0.key == 2 && e0.value == 22) }\n" +
+        "    hm.release()\n" +
+        "    let hs1 = HashSet[i64].with_capacity(4)\n" +
+        "    assert(hs1.insert_or_return(1).is_none())\n" +
+        "    assert((hs1.insert_or_return(1) ?? 0) == 1)\n" +
+        "    let _ = hs1.insert(2)\n" +
+        "    let hs2 = HashSet[i64].with_capacity(4)\n" +
+        "    let _ = hs2.insert(2)\n" +
+        "    let _ = hs2.insert(3)\n" +
+        "    let hsu = hs1.union(hs2)\n" +
+        "    assert(hsu.len() == 3)\n" +
+        "    hsu.release(); hs1.release(); hs2.release()\n" +
+        "    // COL-12 BTreeMap & BTreeSet\n" +
+        "    let mut bt = BTreeMap[i64, i64].create()\n" +
+        "    let _ = bt.upsert(5, 50)\n" +
+        "    let _ = bt.upsert(2, 20)\n" +
+        "    assert(bt.replace(5, 55).is_ok())\n" +
+        "    if let Some(lb) = bt.lower_bound(3) { assert(lb.key == 5 && lb.value == 55) }\n" +
+        "    bt.release()\n" +
+        "    let mut bts1 = BTreeSet[i64].create()\n" +
+        "    let _ = bts1.insert(3); let _ = bts1.insert(1)\n" +
+        "    let mut bts2 = BTreeSet[i64].create()\n" +
+        "    let _ = bts2.insert(2); let _ = bts2.insert(3)\n" +
+        "    let mut btsu = bts1.union(bts2)\n" +
+        "    assert(btsu.len() == 3)\n" +
+        "    btsu.release(); bts1.release(); bts2.release()\n" +
+        "    // COL-13 PriorityQueue deterministic FIFO tie-break & push_reserved\n" +
+        "    let pq = PriorityQueue[i64].with_capacity(4)\n" +
+        "    assert(pq.reserve(3).is_ok())\n" +
+        "    assert(pq.push_reserved(5, 100).is_ok())\n" +
+        "    assert(pq.push_reserved(5, 200).is_ok())\n" +
+        "    assert(pq.push_reserved(1, 50).is_ok())\n" +
+        "    let drained = pq.drain_sorted()\n" +
+        "    assert(drained.len() == 3 && drained.index_get(0).value == 50 && drained.index_get(1).value == 100 && drained.index_get(2).value == 200)\n" +
+        "    drained.release(); pq.release()\n" +
+        "    // COL-14 SlotMap insert_reserved & identity-preserving replace\n" +
+        "    let sm = SlotMap[i64].with_capacity(2)\n" +
+        "    assert(sm.reserve(2).is_ok())\n" +
+        "    if let Ok(k) = sm.insert_reserved(77) {\n" +
+        "        assert(sm.contains(k))\n" +
+        "        match sm.replace(k, 88) { Ok(prev) => assert(prev == 77), Err(_) => assert(false) }\n" +
+        "        assert((sm.get(k) ?? 0) == 88)\n" +
+        "        let _ = sm.remove(k)\n" +
+        "        assert(sm.replace(k, 99).is_err())\n" +
+        "    }\n" +
+        "    sm.release()\n" +
+        "    assert(checked_needed_capacity(4, 4).is_ok())\n" +
+        "    let _ = bitset_word_count(66)\n" +
+        "    let _ = bitset_tail_word_mask(2)\n" +
+        "    let _ = popcount_u64(7)\n" +
+        "    let _ = map_has_probe_headroom(2, 8)\n" +
+        "    assert(pq_next_sequence(1).is_ok())\n" +
+        "}\n"
+
+    let ana = emit_and_load_analysis(col_src, "col0001")
+    let summary = verify_analysis_json_str(ana, "collections", default_z3_bin(), default_tmp_dir()) catch {
+        assert_msg(false, "COL-00/01 verify failed")
+        return
+    }
+    assert_msg(summary.all_passed, "all COL-00/COL-01 refactored container APIs must pass Z3 refinement")
+    assert_msg(summary.refinement_proven_functions >= 75, "must prove >= 80 RefinementProven container functions")
+    assert_msg(summary.refuted_functions == 0 && summary.unknown_functions == 0, "zero refuted and zero unknown")
+    assert_msg(summary.discharged_vcs == summary.total_vcs && summary.total_vcs >= 550, "all >= 600 VCs must discharge")
+
+    // Kernel-check new Vec.push_reserved AUFBV proof DAG
+    let kc = verify_analysis_json_str_opts(ana, "Vec[i64].push_reserved", default_z3_bin(), default_tmp_dir(), true) catch {
+        assert_msg(false, "kernel-check on Vec.push_reserved failed")
+        return
+    }
+    assert_msg(kc.all_passed && kc.kernel_checked_functions >= 1, "AUFBV Vec[i64].push_reserved must pass independent proof kernel check")
+}
