@@ -391,7 +391,7 @@ struct Node { value: i64 }
 struct Entry { child: Option[ref mut Node] }
 struct Wrapper { interior: Option[ref mut Node] }
 
-fn update(arena: MutIsland[i64], link: bool) -> i64 {
+fn update(arena: MutIsland[i64, ArenaMgr], link: bool) -> i64 {
     return arena.with_mut(|root: ref mut i64| -> i64 {
         let mut entry = Entry { child: None }
         if link { entry.child = Some(new Node { value: 1 }) }
@@ -418,7 +418,7 @@ fn reassign(arena: ArenaMgr, tag_first: bool) -> i64 {
     }
 }
 
-fn reassign_cycle(arena: MutIsland[i64], replace: bool) -> bool {
+fn reassign_cycle(arena: MutIsland[i64, ArenaMgr], replace: bool) -> bool {
     return arena.with_mut(|root: ref mut i64| -> bool {
         let mut first = new LinkedNode { child: None }
         let second = new LinkedNode { child: None }
