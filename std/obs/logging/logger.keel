@@ -6,6 +6,7 @@ import std.obs.logging.fields.{LogFields}
 import std.obs.logging.output.{LogErr, LogLayout, LogRecord, LogSink}
 import std.obs.logging.routing.{Callsite, CallsiteRegistry, LogFilter}
 import std.obs.logging.types.{LogLevel, LogValue}
+import std.task.{trace_id, span_id}
 
 pub struct LogContext {
     pub trace_id: String,
@@ -22,9 +23,11 @@ impl LogContext {
     }
 }
 
-// The built-in key is the ScopedSlot-compatible ambient storage hook. A
-// `with (LOG_CONTEXT: value) { ... }` block shadows and restores automatically.
-pub const LOG_CONTEXT: Key[LogContext] = Key[LogContext] {}
+pub fn with_log_context[R](binding: LogContext, body: fn() -> R) -> R {
+    return trace_id().with[R](binding.trace_id, || {
+        return span_id().with[R](binding.span_id, body)
+    })
+}
 
 pub trait LogContextSource {
     fn current(self) -> Option[LogContext]
@@ -34,12 +37,15 @@ pub struct ScopedContextSource {}
 
 impl LogContextSource for ScopedContextSource {
     pub fn current(self) -> Option[LogContext] {
-        return context.get(LOG_CONTEXT)
+        return current_scoped_context()
     }
 }
 
 pub fn current_scoped_context() -> Option[LogContext] {
-    return context.get(LOG_CONTEXT)
+    let trace = trace_id().get()
+    let span = span_id().get()
+    if trace.is_none() && span.is_none() { return None }
+    return Some(LogContext.create(trace ?? "", span ?? ""))
 }
 
 pub enum LoggerErr {

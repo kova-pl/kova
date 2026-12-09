@@ -1,0 +1,323 @@
+package kova_stage1
+
+import build_cas
+import std.collections.{BinaryHeap, HashMap, Vec}
+import std.text.{ends_with, starts_with}
+
+const CACHE_GC_LOCK: String = "gc.lock"
+const CACHE_GC_STAMP: String = "cas/v2/gc.stamp"
+const CACHE_GC_LAUNCH: String = "cas/v2/gc.launch"
+const CACHE_GC_GENERATIONS: String = "cas/v2/generations"
+const CACHE_GC_TMP: String = "cas/v2/tmp"
+
+struct HostCacheGcOptions {
+    high: i64, low: i64, free: i64, stale: i64, age: Option[i64],
+}
+
+fn host_cache_gc_limit(name: String, override: Option[i64], fallback: i64, duration: bool) -> Result[i64, String] {
+    if let Some(value) = override { return Ok(value) }
+    let setting = unsafe { keel_env_get(name) }
+    if setting == "" { return Ok(fallback) }
+    return host_cache_size_format(setting, duration)
+}
+
+fn host_cache_gc_options(max: Option[i64], target: Option[i64], free: Option[i64],
+    stale: Option[i64], age: Option[i64]) -> Result[HostCacheGcOptions, String] {
+    let high = try host_cache_gc_limit("KOVA_CACHE_MAX_BYTES", max, 25769803776, false)
+    let low = try host_cache_gc_limit("KOVA_CACHE_TARGET_BYTES", target,
+        if high < 17179869184 { high } else { 17179869184 }, false)
+    if low > high { return Err("cache target exceeds high watermark") }
+    return Ok(HostCacheGcOptions { high: high, low: low,
+        free: try host_cache_gc_limit("KOVA_CACHE_MIN_FREE_BYTES", free, 53687091200, false),
+        stale: try host_cache_gc_limit("KOVA_CACHE_TMP_MAX_AGE_SECONDS", stale, 3600, true),
+        age: age })
+}
+
+fn host_cache_gc_now() -> i64 { return (unsafe { keel_wall_now_ns() }) / 1000000000 }
+fn host_cache_gc_seconds(stamp: i64) -> i64 {
+    return if host_os() == "windows" { stamp / 10000000 - 11644473600 } else { stamp / 1000000000 }
+}
+
+fn host_cache_gc_due(root: String, interval: i64, path: String) -> bool {
+    let stamp = host_file_stamp(path_join(root, path))
+    return interval == 0 || stamp == 0 || host_cache_gc_now() - host_cache_gc_seconds(stamp) >= interval
+}
+
+fn host_cache_gc_launch(roots: Vec[String], compiler: String) {
+    if compiler == "" { return }
+    let interval = host_cache_gc_limit("KOVA_CACHE_GC_INTERVAL_SECONDS", None, 300, true) catch { return }
+    for root in roots {
+        if !host_cache_gc_due(root, interval, CACHE_GC_STAMP) || !host_cache_gc_due(root, interval, CACHE_GC_LAUNCH) { continue }
+        let fs = BuildCacheFs.open(root) catch { continue }
+        defer fs.destroy()
+        let guard = unsafe { keel_fs_os_cache_lock(fs.handle, "gc.schedule", 1) }
+        if guard == 0 { continue }
+        defer { unsafe { keel_rt_host_unlock_file(guard) } }
+        if !host_cache_gc_due(root, interval, CACHE_GC_LAUNCH) { continue }
+        fs.mkdir_all("cas/v2") catch { continue }
+        fs.write_atomic(CACHE_GC_LAUNCH, "") catch { continue }
+        let args = Vec[String].new()
+        defer args.destroy()
+        args.push("__internal_cache_gc")
+        args.push(root)
+        let env = Vec[HpsEnvironment].new()
+        defer env.destroy()
+        let _ = hps_start(compiler, "", args, env, true)
+    }
+}
+
+fn host_cache_gc_opportunistic(root: String) {
+    let interval = host_cache_gc_limit("KOVA_CACHE_GC_INTERVAL_SECONDS", None, 300, true) catch { return }
+    if !host_cache_gc_due(root, interval, CACHE_GC_STAMP) { return }
+    let options = host_cache_gc_options(None, None, None, None, None) catch { return }
+    let fs = BuildCacheFs.open(root) catch { return }
+    defer fs.destroy()
+    let _ = host_cache_gc_run(fs, root, options, false, Some(interval))
+}
+
+fn host_cache_gc_cgu_key(path: String, prefix: String, suffix: String) -> String {
+    let name = path_basename(path)
+    if !starts_with(name, prefix) || !ends_with(name, suffix) || name.len != prefix.len + 64 + suffix.len { return "" }
+    let key = str_slice(name, prefix.len, prefix.len + 64)
+    return if build_digest_valid(key) && path == hac_slot("cas", key, name) { key } else { "" }
+}
+
+fn host_cache_gc_frontend_key(path: String, area: String, suffix: String) -> String {
+    if !starts_with(path, "frontend-v1/" + area + "/") { return "" }
+    let name = path_basename(path)
+    if name.len != 64 + suffix.len || !ends_with(name, suffix) { return "" }
+    let key = str_slice(name, 0, 64)
+    return if build_digest_valid(key) && path == hfc_blob(area, key, suffix) { key } else { "" }
+}
+
+fn host_cache_gc_blob(path: String) -> bool {
+    return host_cache_shard(path, "cas") || host_cache_gc_cgu_key(path, "cgu-", ".o") != "" ||
+        host_cache_gc_cgu_key(path, "cgu-", ".o.dwo") != "" ||
+        host_cache_gc_frontend_key(path, "kir", ".kbir") != "" ||
+        host_cache_gc_frontend_key(path, "kir", ".kir") != "" ||
+        host_cache_gc_frontend_key(path, "check-reports", ".kchk") != ""
+}
+
+fn host_cache_gc_manifest(path: String) -> bool {
+    for area in ["ac", "early", "link-actions-v2", "macho-hotpatch-v1"] {
+        if host_cache_shard(path, area) { return true }
+    }
+    if path_dirname(path) == "projection-v1" && build_digest_valid(path_basename(path)) { return true }
+    return host_cache_gc_cgu_key(path, "cgu-", ".o.digests") != "" ||
+        host_cache_gc_cgu_key(path, "kir-", ".cgu") != "" ||
+        host_cache_gc_frontend_key(path, "entries", ".json") != "" ||
+        host_cache_gc_frontend_key(path, "checks", ".ref") != ""
+}
+
+fn host_cache_gc_reference(path: String, files: HashMap[String, HostCacheEntry], refs: Vec[String]) -> bool {
+    if files.get(path).is_none() { return false }
+    refs.push(path)
+    return true
+}
+
+fn host_cache_gc_frontend_references(fs: BuildCacheFs, path: String,
+    files: HashMap[String, HostCacheEntry], refs: Vec[String]) -> bool {
+    if host_cache_gc_frontend_key(path, "checks", ".ref") != "" {
+        let digest = build_read_cache_text_limit(fs, path, 64)
+        return build_digest_valid(digest) &&
+            host_cache_gc_reference(hfc_blob("check-reports", digest, ".kchk"), files, refs)
+    }
+    let key = host_cache_gc_frontend_key(path, "entries", ".json")
+    let record = build_read_cache_text_limit(fs, path, HFC_MANIFEST_LIMIT)
+    if build_json_text(record, "format") != "keel.frontend.v2" || build_json_text(record, "key") != key { return false }
+    let kir = build_json_text(record, "kir")
+    if !build_digest_valid(kir) { return false }
+    let ordinary = host_cache_gc_reference(hfc_blob("kir", kir, ".kbir"), files, refs)
+    let framed = host_cache_gc_reference(hfc_blob("kir", kir, ".kir"), files, refs)
+    let packages = build_json_array(build_json_raw(record, "packages")) catch { return false }
+    defer packages.destroy()
+    let mut valid = (ordinary || framed) && !packages.is_empty()
+    for package_record in packages {
+        let digest = build_json_text(package_record, "bmeta")
+        if !build_digest_valid(digest) || !host_cache_gc_reference(build_cas_path(digest), files, refs) { valid = false }
+    }
+    return valid
+}
+
+fn host_cache_gc_references(fs: BuildCacheFs, root: String, entry: HostCacheEntry,
+    files: HashMap[String, HostCacheEntry], refs: Vec[String]) -> bool {
+    let path = entry.path
+    if host_cache_shard(path, "ac") { return host_cache_action_references(fs, entry, files, refs) }
+    if starts_with(path, "frontend-v1/") { return host_cache_gc_frontend_references(fs, path, files, refs) }
+    if starts_with(path, "cas/") {
+        let keys = hac_read_index(path_join(root, path))
+        defer keys.destroy()
+        if host_cache_gc_cgu_key(path, "kir-", ".cgu") != "" {
+            let mut valid = keys.len() >= 2
+            for key in keys {
+                if !host_cache_gc_reference(hac_slot("cas", key, "cgu-" + key + ".o.digests"), files, refs) { valid = false }
+            }
+            return valid
+        }
+        if keys.len() < 1 || keys.len() > 2 { return false }
+        let object = str_slice(path, 0, path.len - 8)
+        let present = host_cache_gc_reference(object, files, refs)
+        return if keys.len() == 2 { host_cache_gc_reference(object + ".dwo", files, refs) && present } else { present }
+    }
+    let record = build_read_cache_text(BuildCas { fs: fs }, path)
+    if starts_with(path, "early/") {
+        let early = build_cache_parse_early(record) catch { return false }
+        defer build_cache_early_destroy(early)
+        return host_cache_gc_reference(build_cache_path("ac", early.key), files, refs)
+    }
+    let digest = if starts_with(path, "link-actions-v2/") { build_json_text(record, "binary") }
+        else if starts_with(path, "macho-hotpatch-v1/") { build_json_text(record, "object") }
+        else { record }
+    return build_digest_valid(digest) && host_cache_gc_reference(build_cas_path(digest), files, refs)
+}
+
+struct HostCacheGcAction { file: HostCacheEntry, refs: Vec[String], forced: bool }
+
+fn host_cache_gc_enqueue(mut queue: BinaryHeap, actions: Vec[HostCacheGcAction], slot: i64) {
+    let action = actions.index_get(slot)
+    queue.push_with_priority(if action.forced { slot - actions.len() } else { slot }, slot)
+}
+
+fn host_cache_gc_pin_generations(fs: BuildCacheFs, entries: Vec[HostCacheEntry],
+    files: HashMap[String, HostCacheEntry], counts: HashMap[String, i64]) -> i64 {
+    let mut kept = 0
+    let mut removed = 0
+    for offset in 0..entries.len() {
+        let entry = entries.index_get(entries.len() - offset - 1)
+        if path_dirname(entry.path) != CACHE_GC_GENERATIONS { continue }
+        let key = build_read_cache_text(BuildCas { fs: fs }, entry.path)
+        let manifest = if build_digest_valid(key) { hac_slot("cas", key, "kir-" + key + ".cgu") } else { "" }
+        if kept >= 4 || files.get(manifest).is_none() || !hac_generation_complete(fs, key) {
+            if fs.remove(entry.path).is_ok() { removed += entry.size; continue }
+            // Validate excess markers that survive removal before pinning them.
+            if kept < 4 || files.get(manifest).is_none() || !hac_generation_complete(fs, key) { continue }
+        } else { kept += 1 }
+        let _ = counts.insert(manifest, (counts.get(manifest) ?? 0) + 1)
+    }
+    return removed
+}
+
+fn host_cache_gc_remove_blob(fs: BuildCacheFs, entry: HostCacheEntry, files: HashMap[String, HostCacheEntry]) -> i64 {
+    if fs.remove(entry.path).is_err() { return 0 }
+    if host_cache_shard(entry.path, "cas") {
+        let header = build_cache_path(BUILD_CACHE_BLOB_HEADERS, path_basename(entry.path))
+        if let Some(info) = files.get(header) {
+            if fs.remove(header).is_ok() {
+                let _ = files.remove(header)
+                return entry.size + info.size
+            }
+        }
+    }
+    return entry.size
+}
+
+fn host_cache_gc_needs_free_space(fs: BuildCacheFs, floor: i64) -> bool {
+    if floor == 0 { return false }
+    let free = unsafe { keel_fs_os_cache_available(fs.handle) }
+    return free >= 0 && free < floor
+}
+
+fn host_cache_gc_sweep(fs: BuildCacheFs, root: String, entries: Vec[HostCacheEntry],
+    options: HostCacheGcOptions, json: bool, opportunistic: bool) {
+    let files = HashMap[String, HostCacheEntry].new()
+    let counts = HashMap[String, i64].new()
+    let slots = HashMap[String, i64].new()
+    let actions = Vec[HostCacheGcAction].new()
+    let mut queue = BinaryHeap.min_heap()
+    defer {
+        for action in actions { action.refs.destroy() }
+        actions.destroy()
+        slots.destroy()
+        counts.destroy()
+        files.destroy()
+        queue.destroy()
+    }
+    let now = host_cache_gc_now()
+    let mut total = 0
+    for entry in entries {
+        let stage = path_dirname(entry.path) == CACHE_GC_TMP
+        if stage && now - host_cache_gc_seconds(entry.stamp) > options.stale && fs.remove(entry.path).is_ok() { continue }
+        if !stage && path_dirname(entry.path) != CACHE_GC_GENERATIONS &&
+            !host_cache_gc_blob(entry.path) && !host_cache_gc_manifest(entry.path) &&
+            !host_cache_shard(entry.path, BUILD_CACHE_BLOB_HEADERS) { continue }
+        total += entry.size
+        let _ = files.insert(entry.path, entry)
+    }
+    let mut needs_free_space = host_cache_gc_needs_free_space(fs, options.free)
+    let pressure = total > options.high || needs_free_space
+    if opportunistic && !pressure { return }
+    entries.sort_by(|a: HostCacheEntry, b: HostCacheEntry| {
+        return a.stamp < b.stamp || (a.stamp == b.stamp && driver_string_less(a.path, b.path))
+    })
+    total -= host_cache_gc_pin_generations(fs, entries, files, counts)
+    let cutoff = if let Some(age) = options.age { now - age } else { 0 }
+    for entry in entries {
+        if !host_cache_gc_manifest(entry.path) { continue }
+        let refs = Vec[String].new()
+        let valid = host_cache_gc_references(fs, root, entry, files, refs)
+        let _ = slots.insert(entry.path, actions.len())
+        actions.push(HostCacheGcAction { file: entry, refs: refs,
+            forced: !valid || (cutoff != 0 && host_cache_gc_seconds(entry.stamp) < cutoff) })
+        for path in refs { let _ = counts.insert(path, (counts.get(path) ?? 0) + 1) }
+    }
+    for entry in entries {
+        if host_cache_gc_blob(entry.path) && (counts.get(entry.path) ?? 0) == 0 {
+            total -= host_cache_gc_remove_blob(fs, entry, files)
+        }
+        if host_cache_shard(entry.path, BUILD_CACHE_BLOB_HEADERS) && files.get(entry.path).is_some() &&
+            files.get(build_cas_path(path_basename(entry.path))).is_none() && fs.remove(entry.path).is_ok() {
+            total -= entry.size
+        }
+    }
+    if needs_free_space { needs_free_space = host_cache_gc_needs_free_space(fs, options.free) }
+    for slot in 0..actions.len() {
+        if (counts.get(actions.index_get(slot).file.path) ?? 0) == 0 { host_cache_gc_enqueue(queue, actions, slot) }
+    }
+    while let Some(slot) = queue.pop() {
+        let action = actions.index_get(slot)
+        if !action.forced && !needs_free_space && (!pressure || total <= options.low) { break }
+        if fs.remove(action.file.path).is_err() { continue }
+        total -= action.file.size
+        // The last referencing manifest is now gone. Reclaim this action's
+        // unreferenced payloads before measuring available filesystem blocks.
+        for path in action.refs {
+            let remaining = (counts.get(path) ?? 1) - 1
+            let _ = counts.insert(path, remaining)
+            if remaining != 0 { continue }
+            if let Some(next) = slots.get(path) { host_cache_gc_enqueue(queue, actions, next) }
+            else if let Some(blob) = files.get(path) {
+                total -= host_cache_gc_remove_blob(fs, blob, files)
+            }
+        }
+        if needs_free_space { needs_free_space = host_cache_gc_needs_free_space(fs, options.free) }
+    }
+    if opportunistic { return }
+    let mut cas = 0
+    let mut ac = 0
+    for entry in entries {
+        if host_cache_shard(entry.path, "cas") && fs.is_file(entry.path) { cas += 1 }
+        if host_cache_shard(entry.path, "ac") && fs.is_file(entry.path) { ac += 1 }
+    }
+    if json { host_cache_gc_audit(fs.handle, root, entries, counts, options.high, cas, ac) }
+    else { println("gc complete: " + i64_text(total) + " B, " + i64_text(cas) + " CAS blobs, " + i64_text(ac) + " AC records") }
+}
+
+fn host_cache_gc_run(fs: BuildCacheFs, root: String, options: HostCacheGcOptions,
+    json: bool, interval: Option[i64]) -> Option[String] {
+    let lock = unsafe { keel_fs_os_cache_lock(fs.handle, CACHE_GC_LOCK, 1) }
+    if lock == 0 { return Some(CACHE_GC_LOCK) }
+    defer { unsafe { keel_rt_host_unlock_file(lock) } }
+    if let Some(seconds) = interval { if !host_cache_gc_due(root, seconds, CACHE_GC_STAMP) { return None } }
+    let pin = unsafe { keel_fs_os_cache_lock(fs.handle, BUILD_CACHE_PIN, 1) }
+    if pin == 0 { return Some(BUILD_CACHE_PIN) }
+    defer { unsafe { keel_rt_host_unlock_file(pin) } }
+
+    let entries = Vec[HostCacheEntry].new()
+    defer entries.destroy()
+    for area in ["cas", "ac", "early", "link-actions-v2", "macho-hotpatch-v1", "projection-v1", "frontend-v1"] {
+        host_cache_collect(fs.handle, root, area, entries)
+    }
+    host_cache_gc_sweep(fs, root, entries, options, json, interval.is_some())
+    if fs.mkdir_all("cas/v2").is_ok() { fs.write_atomic(CACHE_GC_STAMP, "") catch {} }
+    return None
+}

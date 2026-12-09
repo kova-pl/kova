@@ -540,6 +540,7 @@ set(_keel_wasm_bytes_sources runtime/native/rt_bytes.c)
 set(_keel_wasm_err_sources runtime/native/rt_err_cold.c)
 set(_keel_wasm_json_sources runtime/native/rt_wasm_json.c)
 set(_keel_wasm_debug_sources runtime/native/rt_wasm_debug.c)
+set(_keel_wasm_task_sources runtime/native/rt_task_local.c)
 set(_keel_wasm_loader_source runtime/native/rt_wasm_loader.c)
 
 # Use a target-capable Clang independently of the host C/C++ compiler.
@@ -619,9 +620,13 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
         endif()
 
         set(compat_objects "")
-        foreach(pack IN ITEMS micro gc collections bytes err json debug)
+        foreach(pack IN ITEMS micro gc collections bytes err json debug task)
             set(sources ${_keel_wasm_${pack}_sources})
-            keel_compile_wasm_objects(objects "${triple}" "${directory}/standalone" SOURCES ${sources})
+            set(standalone_sources ${sources})
+            if(pack STREQUAL "micro")
+                list(APPEND standalone_sources runtime/native/rt_wasm_builtins.c)
+            endif()
+            keel_compile_wasm_objects(objects "${triple}" "${directory}/standalone" SOURCES ${standalone_sources})
             if(pack STREQUAL "gc")
                 list(APPEND objects "${directory}/standalone/gc_exports.o")
             endif()
@@ -643,7 +648,8 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
             EXTRA_DEPENDS ${_keel_wasm_crypto_headers})
         keel_add_wasm_archive("math_${arch}" ${math_objects})
         keel_compile_wasm_objects(math_pic_objects "${triple}" "${directory}/pic"
-            SOURCES runtime/native/rt_wasm_math.c ${_keel_wasm_crypto_sources} runtime/native/rt_crypto_provider.c FLAGS ${pic_flags}
+            SOURCES runtime/native/rt_wasm_math.c runtime/native/rt_wasm_builtins.c
+                ${_keel_wasm_crypto_sources} runtime/native/rt_crypto_provider.c FLAGS ${pic_flags}
             EXTRA_DEPENDS ${_keel_wasm_crypto_headers})
         keel_add_wasm_archive("math_${arch}_pic" ${math_pic_objects})
 
@@ -651,7 +657,9 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
         # the backtrace entry point. Keep those callers working during migration.
         keel_compile_wasm_objects(backtrace "${triple}" "${directory}/compat"
             SOURCES ${_keel_wasm_debug_sources} FLAGS ${pic_flags} -DKEEL_WASM_BACKTRACE_ONLY=1)
-        keel_add_wasm_archive("core_${arch}" ${compat_objects} ${backtrace})
+        keel_compile_wasm_objects(compat_builtins "${triple}" "${directory}/compat"
+            SOURCES runtime/native/rt_wasm_builtins.c FLAGS ${pic_flags} -fvisibility=default)
+        keel_add_wasm_archive("core_${arch}" ${compat_objects} ${backtrace} ${compat_builtins})
         keel_compile_wasm_objects(trace "${triple}" "${directory}/standalone"
             SOURCES runtime/native/rt_wasm_trace.c)
         keel_add_wasm_archive("trace_${arch}" ${trace})
@@ -668,6 +676,7 @@ else()
 set(_keel_runtime_link_scope PUBLIC)
 add_library(keel_rt_core_objects OBJECT
     ${_keel_wasm_micro_sources}
+    ${_keel_wasm_task_sources}
     ${_keel_wasm_gc_sources}
     ${_keel_wasm_collections_sources}
     ${_keel_wasm_bytes_sources}
@@ -1547,7 +1556,7 @@ if(KEEL_CACHE_STAGE1_OBJECTS OR TARGET keel_bootstrap_wait_core)
     function(keel_link_stage1 output name)
         cmake_parse_arguments(STAGE1 "OPTIMIZED;CGU_ARCHIVE;BOOTSTRAP_OBJECT;LINK_RUNTIME_CORE"
             "STAGED_SOURCES;BACKEND_RSP;RELINK_OBJECT"
-            "ENV;COMPILE;PREPARE;DEPENDS" ${ARGN})
+            "ENV;COMPILE;PREPARE;LINK_INPUTS;DEPENDS" ${ARGN})
         if(NOT STAGE1_BACKEND_RSP)
             set(STAGE1_BACKEND_RSP "${_keel_backend_rsp}")
         endif()
@@ -1658,10 +1667,10 @@ if(KEEL_CACHE_STAGE1_OBJECTS OR TARGET keel_bootstrap_wait_core)
         add_custom_command(OUTPUT "${output}"
             COMMAND ${_keel_stage1_bootstrap_env} ${stats} --action link ${prelink} ${link_mode} --
                 "$<TARGET_FILE:kova-seed-boot>" --link-object "${output}"
-                ${_keel_seed_link_before} ${link_objects} ${compact} "@${STAGE1_BACKEND_RSP}"
+                ${_keel_seed_link_before} ${link_objects} ${compact} ${STAGE1_LINK_INPUTS} "@${STAGE1_BACKEND_RSP}"
                 ${runtime_core_args} "$<TARGET_FILE:keel_crypto_rt>" "${_keel_seed_link_after}"
             DEPENDS "${object}" kova-seed-boot "${STAGE1_BACKEND_RSP}" keel_rt_compact keel_crypto_rt
-                ${runtime_core_dep} "${_keel_ci_cache_helper}"
+                ${runtime_core_dep} ${STAGE1_LINK_INPUTS} "${_keel_ci_cache_helper}"
             COMMAND_EXPAND_LISTS
             VERBATIM
             COMMENT "Linking Stage-1 executable ${name}")
@@ -1672,6 +1681,14 @@ if(KEEL_PREBUILT_STAGE1_COMPILER)
     keel_stage_cached_file("${KEEL_PREBUILT_STAGE1_COMPILER}" "${_keel_stage1_exe}")
 else()
 set(_keel_stage1_debug_opt --opt=0)
+if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
+    set(_keel_seed_context_source "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_context_compat.c")
+    add_library(keel_seed_context_compat STATIC "${_keel_seed_context_source}")
+    target_include_directories(keel_seed_context_compat PRIVATE runtime/abi/include)
+    keel_enable_warnings(keel_seed_context_compat)
+    set(_keel_seed_context_lib "$<TARGET_FILE:keel_seed_context_compat>")
+    set(_keel_seed_context_option "--link-lib=${_keel_seed_context_lib}")
+endif()
 set(_keel_bootstrap_std_dir "${CMAKE_CURRENT_SOURCE_DIR}/std")
 set(_keel_bootstrap_source_root "${CMAKE_CURRENT_SOURCE_DIR}")
 set(_keel_bootstrap_std_dep)
@@ -1719,8 +1736,9 @@ if(KEEL_BOOTSTRAP_FROM_SEED)
         COMMAND "$<TARGET_FILE:kova-seed-boot>" "${KEEL_BOOTSTRAP_SEED}" "${_keel_seed_exe}" "${_keel_seed_obj}"
                 --opt=0 --
                 ${_keel_seed_link_before} "${_keel_seed_obj}" $<TARGET_OBJECTS:keel_seed_wait_stubs>
+                "${_keel_seed_context_lib}"
                 "@${_keel_backend_rsp}" "${_keel_seed_link_after}"
-        DEPENDS kova-seed-boot $<TARGET_OBJECTS:keel_seed_wait_stubs>
+        DEPENDS kova-seed-boot "${_keel_seed_context_lib}" $<TARGET_OBJECTS:keel_seed_wait_stubs>
                 "${KEEL_BOOTSTRAP_SEED}" "${_keel_backend_rsp}" ${_keel_seed_dll}
         COMMAND_EXPAND_LISTS
         VERBATIM
@@ -1740,9 +1758,11 @@ if(KEEL_CACHE_STAGE1_OBJECTS OR TARGET keel_bootstrap_wait_core)
             "$<$<CONFIG:Debug>:KEEL_CGU_JOBS=1>"
             "KOVA_BOOTSTRAP_WITHOUT_RT_CORE=1" ${_keel_seed_worker_env}
         COMPILE ${_keel_stage1_bootstrap_command} build "${_keel_stage1_entry}"
-            --self-link "$<$<CONFIG:Debug>:${_keel_stage1_debug_opt}>$<$<NOT:$<CONFIG:Debug>>:--release>"
+            --self-link ${_keel_seed_context_option}
+            "$<$<CONFIG:Debug>:${_keel_stage1_debug_opt}>$<$<NOT:$<CONFIG:Debug>>:--release>"
+        LINK_INPUTS ${_keel_seed_context_lib}
         DEPENDS ${_keel_stage1_bootstrap_dep} "${_keel_bootstrap_link_rsp}" ${_keel_stage1_dll}
-                ${_keel_bootstrap_std_dep})
+                ${_keel_bootstrap_std_dep} ${_keel_seed_context_lib})
 else()
 add_custom_command(
     OUTPUT "${_keel_stage1_exe}"
@@ -1755,13 +1775,13 @@ add_custom_command(
             ${_keel_stage1_bootstrap_command}
             build "${_keel_stage1_entry}"
             -o "${_keel_stage1_exe}"
-            --self-link
+            --self-link ${_keel_seed_context_option}
             "$<$<CONFIG:Debug>:${_keel_stage1_debug_opt}>$<$<NOT:$<CONFIG:Debug>>:--release>"
             ${_keel_bootstrap_depfile_arg}
     ${_keel_bootstrap_rewrite}
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     DEPENDS ${_keel_stage1_source_deps} ${_keel_stage1_bootstrap_dep} "${_keel_backend_rsp}"
-            ${_keel_prebuilt_backend_inputs} ${_keel_stage1_dll} ${_keel_bootstrap_std_dep}
+            ${_keel_prebuilt_backend_inputs} ${_keel_stage1_dll} ${_keel_bootstrap_std_dep} ${_keel_seed_context_lib}
     ${_keel_bootstrap_depfile_keyword}
     VERBATIM
     COMMENT "${_keel_stage1_bootstrap_message}"
@@ -1941,6 +1961,7 @@ elseif(_keel_development_config AND NOT KEEL_PREBUILT_RUNTIME_DIR AND _keel_llvm
                 ${_kova_rt_producer} ${KEEL_PREBUILT_LLVM_BRIDGE} "${CMAKE_CURRENT_LIST_FILE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/boot_from_kir.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_wait_stubs.c"
+                ${_keel_seed_context_source}
                 "${CMAKE_CURRENT_SOURCE_DIR}/scripts/gen_backend_rsp.py"
                 "${CMAKE_CURRENT_SOURCE_DIR}/scripts/ci_cache_helper.py"
             OPTIONS "${PROJECT_VERSION}" "${_kova_rt_producer_kind}" "${_keel_llvm-bridge_cache_key}"
@@ -2004,8 +2025,10 @@ else()
     install(TARGETS kova_rt_core ARCHIVE DESTINATION lib)
 endif()
 if(TARGET keel_bootstrap_wait_core)
+    # The relink reuses the object produced by the legacy bootstrap compiler.
     keel_link_stage1("${_keel_stage1_exe}" kova OPTIMIZED BOOTSTRAP_OBJECT LINK_RUNTIME_CORE
-        RELINK_OBJECT "${_keel_stage1_dir}/kova.o")
+        RELINK_OBJECT "${_keel_stage1_dir}/kova.o"
+        LINK_INPUTS ${_keel_seed_context_lib})
 endif()
 add_dependencies(kova kova_rt_core)
 
@@ -2247,7 +2270,7 @@ add_test(NAME kova_stage1_diag_type_name_stdin_test
 set_tests_properties(kova_stage1_kir_post_emit_verify_test kova_stage1_diag_type_name_stdin_test
     PROPERTIES TIMEOUT 660)
 
-foreach(_fixture IN ITEMS v1_p0_hir_selfcheck obs_agent_stream_test win64_path_view_test win64_managed_ref_test)
+foreach(_fixture IN ITEMS v1_p0_hir_selfcheck obs_agent_stream_test win64_path_view_test win64_managed_ref_test wasm_evidence_ranges_test)
     keel_source_path(_source "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/${_fixture}")
     get_filename_component(_source_name "${_source}" NAME)
     add_test(NAME kova_stage1_${_fixture}
@@ -2260,6 +2283,13 @@ foreach(_case IN ITEMS word-width stdin managers)
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stage1_v044.py"
                 "${_keel_public_exe}" "${_case}")
     set_tests_properties(kova_stage1_${_case} PROPERTIES TIMEOUT 120)
+endforeach()
+
+keel_source_path(_keel_task_local_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/task_local_test")
+foreach(_opt IN ITEMS 0 3)
+    add_test(NAME kova_task_local_O${_opt}
+        COMMAND "${_keel_public_exe}" test --opt=${_opt} "${_keel_task_local_test}")
+    set_tests_properties(kova_task_local_O${_opt} PROPERTIES TIMEOUT 120)
 endforeach()
 
 foreach(_fixture IN ITEMS wa55_pos_comptime_bitwise wb56_pos_comptime_composites)
@@ -3204,7 +3234,8 @@ add_test(NAME kova_stackless_coro_tests
          COMMAND kova_stackless_coro_tests "${_keel_public_exe}"
                  "${_keel_coro_stackless_demo}"
          WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/stackless-coro-tests")
-set_tests_properties(kova_stackless_coro_tests PROPERTIES TIMEOUT 180)
+# The Debug compiler runs the parity matrix and fallback fixtures serially.
+set_tests_properties(kova_stackless_coro_tests PROPERTIES TIMEOUT 660)
 
 if(KEEL_LINUX_CI_TEST_SHARDS)
     # Wall times rounded from CI run 47804971234. CTest starts heavier tests first.
@@ -3255,3 +3286,12 @@ if(UNIX)
         endif()
     endforeach()
 endif()
+
+foreach(_keel_coro_verifier_case IN ITEMS harness harness_2 0 2)
+    add_test(NAME kova_coro_verifier_${_keel_coro_verifier_case}
+        COMMAND ${_keel_stage1_bootstrap_env}
+            "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/coro_verifier/run.py"
+            "${_keel_coro_verifier_case}" "${_keel_public_exe}")
+    set_tests_properties(kova_coro_verifier_${_keel_coro_verifier_case} PROPERTIES TIMEOUT 660)
+endforeach()
+set_tests_properties(kova_coro_verifier_harness kova_coro_verifier_harness_2 PROPERTIES TIMEOUT 1200)

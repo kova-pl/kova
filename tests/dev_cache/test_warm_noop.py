@@ -75,6 +75,7 @@ def exercise(compiler: Path, root: Path) -> None:
         KEEL_CGU_COUNT="",
         KEEL_NO_CACHE="0",
         KEEL_NOOP_FASTPATH="1",
+        KEEL_VERIFY_MIDEND="0",
         KEEL_BENCH_BUILD="0",
         KEEL_BENCH_COUNTERS_OUT="",
         KEEL_CRASH_OUT="",

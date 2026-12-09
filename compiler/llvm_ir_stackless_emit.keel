@@ -3,6 +3,7 @@ package kova_stage1
 
 import llvm_ir_stackless_types
 import llvm_ir_stackless_plan
+import kir_verify_frame
 import std.collections.{HashMap, Vec}
 import std.fmt.{Buf, fmt_i64}
 import std.text.{byte_at, byte_len, byte_slice, find_byte_offset, parse_i64, split_vec, starts_with, strip_prefix, trim_ascii}
@@ -173,11 +174,11 @@ fn lis_emit_primitive(out: Buf, ramp: LisRamp, call: LisCall, site: String, poin
 }
 
 fn lis_emit_await(out: Buf, plan: LisPlan, ramp: LisRamp, call: LisCall, index: i64,
-                  site: String, point: i64, poll: bool) {
+                  site: String, point: i64, poll: bool, completed: HashMap[String, String]) {
     let fnc = lis_function(plan, index)
     let slot = "%" + site + ".slot"
     let state = "%" + site + ".handle.slot"
-    let args = lis_args(call.args, true, false)
+    let args = lis_args(call.args, true, true)
     let ctx_args = "ptr " + lis_slab(ramp) + ", ptr " + lis_context(ramp)
     let step = site + ".step"
     let pending = site + ".pending"
@@ -225,6 +226,7 @@ fn lis_emit_await(out: Buf, plan: LisPlan, ramp: LisRamp, call: LisCall, index: 
             address = "%" + site + ".value"
             lis_slot_gep(out, address, fnc.ret, slot, "1")
         }
+        let _ready = completed.insert(address, cont)
         lis_line(out, call.result + " = load " + fnc.ret + ", ptr " + address)
     }
 }
@@ -251,7 +253,7 @@ fn lis_clone_attrs(attrs: String) -> String {
         } else if lis_name_byte(c) {
             i = lis_read_name(attrs, i).end
             let word = byte_slice(attrs, start, i)
-            if word == "optnone" || word == "noinline" { continue }
+            if word == "optnone" { continue }
         } else {
             i += 1
         }
@@ -390,10 +392,14 @@ fn lis_emit_epilogue(out: Buf, ramp: LisRamp) {
     lis_line(out, "unreachable")
 }
 
-fn lis_emit_clone(mut out: Buf, plan: LisPlan, removed: HashMap[String, bool], options: LisOptions,
+fn lis_emit_clone(mut module_out: Buf, plan: LisPlan, removed: HashMap[String, bool], options: LisOptions,
                   index: i64, name_global: String, sites: Vec[LisSuspendSite]) -> Result[void, String] {
     let fnc = lis_function(plan, index)
     let prefix = lis_prefix(fnc)
+    let mut out = Buf.new()
+    defer out.close()
+    let completed = HashMap[String, String].new()
+    defer completed.destroy()
     let ramp = LisRamp { prefix: prefix, word: "i" + fmt_i64(options.word_bits),
         explicit_slab: plan.slab.index_get(index), compact: options.compact_wasm }
     let mut params = lis_args(fnc.params, true, true)
@@ -465,13 +471,13 @@ fn lis_emit_clone(mut out: Buf, plan: LisPlan, removed: HashMap[String, bool], o
                         LisRewrite.Poll(child) => {
                             point += 1
                             let marker = lis_record_site(sites, fnc.name, block.label, i, call.callee, ramp.compact, point)
-                            lis_emit_await(out, plan, ramp, call, child, site, marker, true)
+                            lis_emit_await(out, plan, ramp, call, child, site, marker, true, completed)
                             continue
                         },
                         LisRewrite.Nested(child) => {
                             point += 1
                             let marker = lis_record_site(sites, fnc.name, block.label, i, call.callee, ramp.compact, point)
-                            lis_emit_await(out, plan, ramp, call, child, site, marker, false)
+                            lis_emit_await(out, plan, ramp, call, child, site, marker, false, completed)
                             continue
                         },
                     }
@@ -492,6 +498,13 @@ fn lis_emit_clone(mut out: Buf, plan: LisPlan, removed: HashMap[String, bool], o
     }
     lis_emit_epilogue(out, ramp)
     out.append("}\n\n")
+    let assembly = out.finish()
+    let lines = split_vec(assembly, "\n")
+    defer lines.destroy()
+    kir_verify_frame(lines, prefix, completed, fnc.ret != "void") catch error {
+        return Err("KIR verifier after stackless coroutine legalization of " + fnc.name + ": " + error)
+    }
+    module_out.append(assembly)
     return Ok(void)
 }
 
@@ -623,25 +636,161 @@ fn lis_name_global(mut out: Buf, plan: LisPlan, original: String, sequence: i64)
     return symbol
 }
 
+fn lis_mark_native(plan: LisPlan, text: String, native: HashMap[String, bool], queue: Vec[i64]) {
+    let mut at = lis_find_sigil(text, 64, 0)
+    while at >= 0 {
+        let symbol = lis_read_name(text, at + 1)
+        let index = plan.effects.ids.get(symbol.name) ?? -1
+        if index >= 0 && !native.contains(symbol.name) {
+            let _entry = native.insert(symbol.name, true)
+            queue.push(index)
+        }
+        at = lis_find_sigil(text, 64, symbol.end)
+    }
+}
+
+fn lis_poll_only(plan: LisPlan, wasm_entry: bool) -> HashMap[String, bool] {
+    let only = HashMap[String, bool].new()
+    for fnc in plan.functions {
+        if fnc.poll_export.is_some() &&
+            (fnc.blocks.len() == 0 || (wasm_entry && fnc.name == "keel_fn_main")) {
+            let _entry = only.insert(fnc.name, true)
+        }
+    }
+    let mut changed = true
+    while changed {
+        changed = false
+        for i in 0..plan.functions.len() {
+            let fnc = lis_function(plan, i)
+            if !plan.effects.required.index_get(i) || only.contains(fnc.name) { continue }
+            for block in fnc.blocks {
+                for inst in block.instructions {
+                    if let Some(call) = lis_is_call(inst) {
+                        if only.contains(call.callee) && !only.contains(fnc.name) {
+                            let _entry = only.insert(fnc.name, true)
+                            changed = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return only
+}
+
+fn lis_mark_native_body(plan: LisPlan, fnc: LisFunction, native: HashMap[String, bool], queue: Vec[i64], clone: bool) {
+    for block in fnc.blocks {
+        for inst in block.instructions {
+            if let LisInst.Call(call) = inst {
+                if clone && starts_with(call.callee, "llvm.dbg.") { continue }
+                if clone {
+                    match lis_rewrite(plan, call) {
+                        LisRewrite.Keep => {},
+                        _ => {
+                            for arg in call.args { lis_mark_native(plan, arg.operand, native, queue) }
+                            continue
+                        },
+                    }
+                }
+                if lis_spawn_target(call, plan) != "" {
+                    lis_mark_native(plan, call.args.index_get(0).operand, native, queue)
+                    lis_mark_native(plan, call.args.index_get(2).operand, native, queue)
+                    continue
+                }
+            }
+            let text = lis_inst_text(inst)
+            if !clone || !starts_with(trim_ascii(text), "#dbg_") { lis_mark_native(plan, text, native, queue) }
+            if let LisInst.Phi(phi) = inst {
+                for incoming in phi.incoming { lis_mark_native(plan, incoming.value, native, queue) }
+            }
+        }
+    }
+}
+
+fn lis_native_entries(plan: LisPlan, preamble: String, poll_only: HashMap[String, bool]) -> HashMap[String, bool] {
+    if plan.ordered.len() == 0 && poll_only.len() == 0 { return HashMap[String, bool].new() }
+    let native = HashMap[String, bool].new()
+    let queue = Vec[i64].new()
+    defer queue.destroy()
+    lis_mark_native(plan, preamble, native, queue)
+    for index in plan.ordered {
+        if plan.clones.index_get(index) != "" {
+            lis_mark_native_body(plan, lis_function(plan, index), native, queue, true)
+        }
+    }
+    for i in 0..plan.functions.len() {
+        let fnc = lis_function(plan, i)
+        // Ordinary externally visible entries also serve callers in other
+        // modules. A private trampoline has only its scheduler references.
+        if !plan.effects.required.index_get(i) &&
+            (plan.clones.index_get(i) == "" || fnc.linkage != "internal") && !native.contains(fnc.name) {
+            let _entry = native.insert(fnc.name, true)
+            queue.push(i)
+        }
+    }
+    let mut cursor = 0
+    while cursor < queue.len() {
+        let fnc = lis_function(plan, queue.index_get(cursor))
+        cursor += 1
+        lis_mark_native_body(plan, fnc, native, queue, false)
+    }
+    let removed = HashMap[String, bool].new()
+    for i in 0..plan.functions.len() {
+        let fnc = lis_function(plan, i)
+        if poll_only.contains(fnc.name) || ((plan.clones.index_get(i) != "" || plan.effects.required.index_get(i)) &&
+            !native.contains(fnc.name)) {
+            let _entry = removed.insert(fnc.name, true)
+        }
+    }
+    native.destroy()
+    return removed
+}
+
+fn lis_parse_entry(line: String, defined: bool, wasm_entry: bool,
+                   result_layout: Option[LisLayout]) -> Result[LisFunction, String] {
+    let mut fnc = try lis_assembly_function(line, defined, wasm_entry, result_layout)
+    let first = find_byte_offset(fnc.ret, " ", 0) ?? { return Ok(fnc) }
+    let word = byte_slice(fnc.ret, 0, first)
+    if word == "cc" {
+        let end = find_byte_offset(fnc.ret, " ", first + 1) ?? { return Ok(fnc) }
+        fnc.cc = byte_slice(fnc.ret, 0, end)
+        fnc.ret = byte_slice(fnc.ret, end + 1, byte_len(fnc.ret))
+    } else if byte_len(word) >= 3 && byte_slice(word, byte_len(word) - 2, byte_len(word)) == "cc" {
+        fnc.cc = word
+        fnc.ret = byte_slice(fnc.ret, first + 1, byte_len(fnc.ret))
+    }
+    return Ok(fnc)
+}
+
 // Preamble carries the target triple, data layout, types, globals and metadata.
 // Supply function declarations and definitions in functions so analysis sees
-// the whole call graph. Run CoroEarly, CoroSplit, CoroElide, and CoroCleanup
-// on the result before machine code emission even at -O0.
+// the whole call graph. CoroEarly, CoroSplit, and CoroCleanup are required
+// before machine code emission at every optimization level.
 pub fn lis_lower_module(preamble: String, functions: Vec[LisFunction], options: LisOptions) -> Result[LisOutput, String] {
     if options.word_bits != 32 && options.word_bits != 64 { return Err("invalid stackless pointer width") }
     if (options.compact_wasm || options.wasm_entry) && !options.wasm { return Err("Wasm stackless options require a Wasm target") }
     let plan = lis_init_plan(functions, preamble)
     defer lis_close_plan(plan)
-    let active = lis_plan_module(plan, options) catch error { return Err(error) }
-    let removed = HashMap[String, bool].new()
-    defer removed.destroy()
-    if plan.ordered.len() != 0 {
-        for i in 0..functions.len() {
-            if plan.effects.required.index_get(i) { let _removed = removed.insert(functions.index_get(i).name, true) }
+    let poll_only = lis_poll_only(plan, options.wasm_entry)
+    defer poll_only.destroy()
+    for i in 0..functions.len() {
+        let fnc = lis_function(plan, i)
+        if fnc.poll_export.is_none() && !poll_only.contains(fnc.name) {
+            let _required = plan.effects.required.set(i, false)
         }
-        let reference = lis_removed_reference(preamble, removed)
-        if reference.is_some() { return Err("synchronous reference to suspendable function " + (reference ?? "")) }
     }
+    let active = lis_plan_module(plan, options) catch error { return Err(error) }
+    // The legacy scheduler can call a non-suspending root directly. A poll
+    // contract still needs its adapter even if its implementation is trivial.
+    for index in plan.ordered {
+        if !plan.effects.may.index_get(index) && plan.polls.index_get(index) == "" {
+            let _clone = plan.clones.set(index, "")
+        }
+    }
+    let removed = lis_native_entries(plan, preamble, poll_only)
+    defer removed.destroy()
+    let reference = lis_removed_reference(preamble, removed)
+    if reference.is_some() { return Err("synchronous reference to suspendable function " + (reference ?? "")) }
 
     let mut out = Buf.new()
     defer out.close()
@@ -668,6 +817,7 @@ pub fn lis_lower_module(preamble: String, functions: Vec[LisFunction], options: 
     let sites = Vec[LisSuspendSite].new()
     for i in 0..plan.ordered.len() {
         let index = plan.ordered.index_get(i)
+        if plan.clones.index_get(index) == "" { continue }
         let name = if options.compact_wasm { "" } else {
             lis_name_global(out, plan, functions.index_get(index).name, i)
         }
@@ -695,7 +845,7 @@ pub fn lis_lower_assembly(ll: String, options: LisOptions, result_layout: Option
             preamble.append(line + "\n")
             continue
         }
-        let function = try lis_assembly_function(line, defined, options.wasm_entry, result_layout)
+        let function = try lis_parse_entry(line, defined, options.wasm_entry, result_layout)
         if !defined { functions.push(function); continue }
         let ret = function.ret
         let blocks = function.blocks

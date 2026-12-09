@@ -198,6 +198,7 @@ class CMakeCacheHooksTests(unittest.TestCase):
     def test_stage1_runtime_core_link_dependencies(self):
         suffix = ".exe" if os.name == "nt" else ""
         archive = "libkova_rt_core.a"
+        seed_context = "keel_seed_context_compat"
         stage1_target = f"stage1-bin/kova{suffix}"
         # macOS uses a private bootstrap to build the runtime before relinking Stage-1.
         bootstrap_target = (
@@ -214,15 +215,18 @@ class CMakeCacheHooksTests(unittest.TestCase):
                 rsp = (build / "keel_backend_libs.rsp").read_text(encoding="utf-8")
                 self.assertRegex(rsp.replace("\\", "/"), r"/libkeel_rt\.a|keel_rt\.lib")
                 self.assertNotIn(archive, rsp)
+                self.assertNotIn(seed_context, rsp)
                 bootstrap = self.command(
                     "ninja", "-C", build, "-t", "commands", bootstrap_target,
                 ).stdout
                 self.assertNotIn(archive, bootstrap)
+                self.assertIn(seed_context, bootstrap.splitlines()[-1])
                 if platform.system() == "Darwin":
                     stage1 = self.command(
                         "ninja", "-C", build, "-t", "commands", stage1_target,
                     ).stdout
                     self.assertIn(archive, stage1.splitlines()[-1])
+                    self.assertIn(seed_context, stage1.splitlines()[-1])
                 for output in ("stage1-test-harness/stage1-tests", "scalar-diagnostics/kova-stage2"):
                     with self.subTest(output=output):
                         target = output + suffix
@@ -230,6 +234,7 @@ class CMakeCacheHooksTests(unittest.TestCase):
                         self.assertIn(f"\n    {archive}\n", query)
                         commands = self.command("ninja", "-C", build, "-t", "commands", target)
                         link = commands.stdout.splitlines()[-1].replace("\\", "/")
+                        self.assertNotIn(seed_context, link)
                         if cache_objects == "ON":
                             self.assertRegex(
                                 link, r"--link-object .*@.*keel_backend_libs\.rsp.*?/libkova_rt_core\.a",

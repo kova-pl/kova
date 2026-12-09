@@ -36,7 +36,8 @@ function cli(compiler, args, cwd, env = {}) {
   const result = spawnSync(compiler, args, {
     cwd, encoding: "utf8",
     env: {...process.env, TMPDIR: cwd, TMP: cwd, TEMP: cwd,
-      KEEL_GLOBAL_CACHE_DIR: join(cwd, "cas"), KEEL_LOCAL_CACHE_DIR: join(cwd, "local"), ...env},
+      KOVA_CACHE_DIR: "", KEEL_GLOBAL_CACHE_DIR: join(cwd, "cas"),
+      KEEL_LOCAL_CACHE_DIR: join(cwd, "local"), ...env},
   })
   assert.ifError(result.error)
   assert.equal(result.status, 0, `${compiler} ${args.join(" ")}\n${result.stdout}${result.stderr}`)
@@ -97,9 +98,11 @@ fn main() -> i64 {
     let bytes = Bytes.owned_with_capacity(1) catch { return 0 }
     defer bytes.destroy()
     let data = bytes.as_mut_ptr()
-    unsafe { *data = ${stage1 ? "builtin.truncate[u8](42)" : "42 as u8"} }
+    let value: u8 = 42
+    let fallback: u8 = 0
+    unsafe { *data = value }
     bytes.set_len(1)
-    return (bytes.at(0) ${stage1 ? "?? builtin.truncate[u8](0)" : "orelse 0 as u8"}) as i64
+    return (bytes.at(0) ${stage1 ? "??" : "orelse"} fallback) as i64
 }
 `)
   build(compiler, bufferSource, bufferOutput, work, [`--target=${target}`, "--wasm-chunks=single"])
@@ -163,16 +166,16 @@ async function standalonePruning(compiler, work, t) {
   t.diagnostic(`bridge-free -Oz raw/gzip bytes: ${trimmedBytes.length}/${gzipSync(trimmedBytes).length}`)
 }
 
-async function mutableIsland(compiler, work) {
+async function mutableIsland(compiler, work, stage1) {
   const source = join(work, "island.keel")
   const output = join(work, "island.wasm")
-  await writeFile(source, `import std.mem.{ArenaMgr, MutIsland}
+  await writeFile(source, `import std.mem.{${stage1 ? "ArenaMgr, " : ""}MutIsland}
 struct Box { value: i64 }
 
 fn main() -> i64 {
-    let arena = ArenaMgr.create(65536)
-    defer arena.destroy()
-    let island = MutIsland[Box, ArenaMgr].create(arena, Box { value: 19 })
+    ${stage1 ? "let arena = ArenaMgr.create(65536)\n    defer arena.destroy()" : ""}
+    let island = ${stage1 ? "MutIsland[Box, ArenaMgr].create(arena" :
+      "MutIsland[Box].create(65536"}, Box { value: 19 })
     let result = island.with_mut(|box: ref mut Box| -> i64 {
         box.value += 23
         box.value
@@ -449,8 +452,15 @@ async function externalBase(compiler, work, t, stage1) {
     imports: Object.fromEntries(packages.map(pack => [pack.logical_id, pack.url])),
     preload: Object.fromEntries(packages.map(pack => [pack.logical_id, pack.preload])),
   }
+  // Simulation providers require host imports at instantiation.
+  const simulationEnv = {
+    keel_sim_cap_clock_now_ns: () => assert.fail("unexpected simulation clock call"),
+    keel_sim_cap_rng_next_u64: () => assert.fail("unexpected simulation RNG call"),
+    keel_sim_cap_invariant_fatal: () => assert.fail("unexpected simulation invariant call"),
+  }
   const baseLoader = await createLoader(mapForBase, {
     fetch: async file => new Response(baseFiles.get(file), {headers: {"Content-Type": "application/wasm"}}),
+    env: simulationEnv,
   })
   for (const pack of packages) await baseLoader.loadChunk(pack.logical_id)
   const app = join(work, "external-app")
@@ -465,9 +475,12 @@ async function externalBase(compiler, work, t, stage1) {
     const outputFiles = await readdir(out)
     assert.ok(outputFiles.includes("importmap.json"))
     assert.ok(outputFiles.filter(file => file.endsWith(".wasm")).length >= 2)
-    assert.ok(outputFiles.every(file => file === "importmap.json" ||
-      (file.endsWith(".wasm") && !/^(keel_rt_|std_)/.test(file))), outputFiles.join(", "))
-    assert.doesNotMatch(stderr, /\[wasm-cache\] (hit|miss) (keel_rt_|std[._])/)
+    assert.ok(outputFiles.every(file => file === "importmap.json" || file.endsWith(".wasm")), outputFiles.join(", "))
+    const builtPackages = new Set(Array.from(stderr.matchAll(/^\[wasm-cache\] (?:hit|miss) (.+)$/gm), ([, name]) => name))
+    for (const name of Object.keys(manifest.packages)) {
+      assert.ok(!outputFiles.some(file => file.startsWith(`${name.replaceAll(".", "_")}.`)), name)
+      assert.ok(!builtPackages.has(name), name)
+    }
     const map = JSON.parse(await readFile(join(out, "importmap.json")))
     const external = Object.fromEntries(Object.entries(map.imports).filter(([, url]) => url.startsWith(baseURL)))
     for (const pkg of ["keel_rt_core", "std_core", standard])
@@ -476,6 +489,7 @@ async function externalBase(compiler, work, t, stage1) {
     const requested = new Set()
     const loader = await createLoader(map, {
       baseURL: `https://app.example/${version}/importmap.json`,
+      env: simulationEnv,
       async fetch(url, {integrity}) {
         const file = url.pathname.split("/").at(-1)
         const isStatic = url.origin === new URL(baseURL).origin
@@ -534,20 +548,22 @@ fn main() -> i64 {
   t.diagnostic(`immutable base: ${packages.length} packs, ${Object.keys(v1.external).length} external app imports, 0 base bytes emitted per version`)
 }
 
-async function nestedSuspension(compiler, work) {
+async function nestedSuspension(compiler, work, stage1) {
   const input = join(work, "main.keel")
   await writeFile(input, [
     "package nested_app",
-    "import std.mem.{ArenaMgr, LocalGcMgr, MutIsland}",
+    `import std.mem.{${stage1 ? "ArenaMgr, " : ""}LocalGcMgr, MutIsland}`,
     "lazy import first",
     "struct Box { value: i64 }",
     "fn main() -> i64 {",
     "    let mut gc = LocalGcMgr.create(65536)",
     "    defer gc.destroy()",
     "    gc.collect()",
-    "    let arena = ArenaMgr.create(65536)",
-    "    defer arena.destroy()",
-    "    let island = MutIsland[Box, ArenaMgr].create(arena, Box { value: 1 })",
+    ...(stage1 ? [
+      "    let arena = ArenaMgr.create(65536)",
+      "    defer arena.destroy()",
+      "    let island = MutIsland[Box, ArenaMgr].create(arena, Box { value: 1 })",
+    ] : ["    let island = MutIsland[Box].create(65536, Box { value: 1 })"]),
     "    island.destroy()",
     "    return first.mount() + 1",
     "}",
@@ -557,6 +573,7 @@ async function nestedSuspension(compiler, work) {
     "package first",
     "lazy import second",
     "fn value() -> i64 { return 41 }",
+    ...(stage1 ? ["@io"] : []),
     "pub fn mount() -> i64 { return value() }",
   ].join("\n")
   await writeFile(first, routeSource)
@@ -708,14 +725,15 @@ fn main() -> i64 {
   assert.equal(await loader.run(), 42n)
 }
 
-async function entryResultLayouts(compiler, work) {
+async function entryResultLayouts(compiler, work, stage1) {
   const source = join(work, "layout.keel")
   await writeFile(join(work, "layout_dep.keel"),
     "package layout_dep\npub fn value() -> i64 { return 42 }\n")
   const cases = [
     ["void", "let _value = layout_dep.value()", undefined],
     ["bool", "return layout_dep.value() == 42", true],
-    ["i32", "return builtin.truncate[i32](0 - layout_dep.value())", -42],
+    ["i32", stage1 ? "return builtin.truncate[i32](0 - layout_dep.value())" :
+      "return (0 - layout_dep.value()) as i32", -42],
     ["Big", "return Big { a: layout_dep.value(), b: -7, c: 85 }", [42n, -7n, 85n]],
   ]
   for (const [type, body, expected] of cases) {
@@ -829,9 +847,11 @@ pub fn read() -> i64 {
     let bytes = Bytes.owned_with_capacity(1) catch { return 0 }
     defer bytes.destroy()
     let data = bytes.as_mut_ptr()
-    unsafe { *data = ${stage1 ? "builtin.truncate[u8](42)" : "42 as u8"} }
+    let value: u8 = 42
+    let fallback: u8 = 0
+    unsafe { *data = value }
     bytes.set_len(1)
-    return (bytes.at(0) ${stage1 ? "?? builtin.truncate[u8](0)" : "orelse 0 as u8"}) as i64
+    return (bytes.at(0) ${stage1 ? "??" : "orelse"} fallback) as i64
 }
 `)
   build(compiler, source, output, work, [`--target=${browserTarget}`, "--wasm-chunks=layered"])
@@ -858,6 +878,7 @@ async function layeredCrypto(compiler, work) {
 import std.crypto.{CryptoErr, aes256_gcm_open, aes256_gcm_seal, random_bytes, sha512, zeroize}
 import std.encoding.{ByteString, hex_encode_bytes}
 
+@io
 pub fn entropy_status() -> i64 {
     let bytes = random_bytes(1) catch error {
         return if error == CryptoErr.BackendUnavailable { 1 } else { 2 }
@@ -923,7 +944,7 @@ const LAYERED_SCENARIO_GROUPS = {
     title: "immutable base across live application revisions",
   },
   nestedSuspension: {
-    run: (compiler, work, t, stage1) => nestedSuspension(compiler, work),
+    run: (compiler, work, t, stage1) => nestedSuspension(compiler, work, stage1),
   },
   stage1ComptimeLoop: {
     run: (compiler, work, t, stage1) => stage1ComptimeLoop(compiler, work),
@@ -937,7 +958,7 @@ const LAYERED_SCENARIO_GROUPS = {
     run: (compiler, work, t, stage1) => genericHomes(compiler, work, stage1),
   },
   entryResultLayouts: {
-    run: (compiler, work, t, stage1) => entryResultLayouts(compiler, work),
+    run: (compiler, work, t, stage1) => entryResultLayouts(compiler, work, stage1),
   },
   trappedWaker: {
     run: (compiler, work, t, stage1) => trappedWaker(compiler, work, stage1),
@@ -991,7 +1012,7 @@ for (const compiler of compilers) {
         await standaloneBridge(compiler, work)
         await standalone(compiler, work, stage1)
         if (target === browserTarget) {
-          await mutableIsland(compiler, work)
+          await mutableIsland(compiler, work, stage1)
           await t.test("size optimization and standalone bridge", async t => standalonePruning(compiler, work, t))
         }
         if (target === "wasm32-wasip2") await wasip2Stdout(compiler, work)
