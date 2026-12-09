@@ -5,13 +5,16 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable
+from contextlib import ExitStack
 import hashlib
 import http.client
+import io
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import ssl
 import stat
 import subprocess
@@ -223,25 +226,95 @@ def has_openssl_threads(path: Path) -> bool:
     return False
 
 
-def _response_socket(response: object):
-    raw = getattr(getattr(response, "fp", None), "raw", None)
-    candidate = getattr(raw, "_sock", None)
-    if candidate is not None:
-        return candidate
+class _DeadlineReader(io.RawIOBase):
+    def __init__(self, raw, sock, socket_timeout: Callable[[], float]):
+        self.raw = raw
+        self.sock = sock
+        self.socket_timeout = socket_timeout
 
-    raw = getattr(response, "raw", None)
-    for attribute in ("_fp", "fp", "raw"):
-        if raw is None:
-            return None
-        raw = getattr(raw, attribute, None)
-    return getattr(raw, "_sock", None)
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        self.sock.settimeout(self.socket_timeout())
+        return self.raw.readinto(buffer)
+
+    def close(self):
+        try:
+            super().close()
+        finally:
+            self.raw.close()
 
 
-def _cap_response_socket_timeout(response: object, timeout: float) -> None:
-    socket = _response_socket(response)
-    settimeout = getattr(socket, "settimeout", None)
-    if settimeout is not None:
-        settimeout(timeout)
+class _DeadlineHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, host, *, socket_timeout: Callable[[], float], **kwargs):
+        super().__init__(host, **kwargs)
+        self.socket_timeout = socket_timeout
+        self._create_connection = self._connect_socket
+
+    def _connect_socket(self, address, _timeout, source_address):
+        # As in socket.create_connection, try the resolved addresses in order.
+        # Give each candidate the remaining budget instead of a fresh timeout.
+        last_error = OSError("getaddrinfo returns an empty list")
+        for family, kind, proto, _, peer in socket.getaddrinfo(*address, type=socket.SOCK_STREAM):
+            try:
+                with ExitStack() as cleanup:
+                    sock = socket.socket(family, kind, proto)
+                    cleanup.callback(sock.close)
+                    if source_address:
+                        sock.bind(source_address)
+                    sock.settimeout(self.socket_timeout())
+                    sock.connect(peer)
+                    sock.settimeout(self.socket_timeout())
+                    cleanup.pop_all()
+                    return sock
+            except OSError as error:
+                last_error = error
+        raise last_error
+
+    def _tunnel(self):
+        super()._tunnel()
+        # HTTPSConnection uses the socket timeout for the entire TLS handshake.
+        self.sock.settimeout(self.socket_timeout())
+
+    def send(self, data):
+        if self.sock is None and self.auto_open:
+            self.connect()
+        if self.sock is not None:
+            self.sock.settimeout(self.socket_timeout())
+        super().send(data)
+
+    def response_class(self, sock, *args, **kwargs):
+        response = http.client.HTTPResponse(sock, *args, **kwargs)
+        # One buffered readline can make many socket reads, including when
+        # parsing the proxy's CONNECT response. Apply the timeout below it.
+        raw = response.fp.detach()
+        response.fp = io.BufferedReader(_DeadlineReader(raw, sock, self.socket_timeout))
+        return response
+
+
+class _DeadlineHTTPSConnection(_DeadlineHTTPConnection, http.client.HTTPSConnection):
+    pass
+
+
+class _DeadlineHTTPHandler(urllib.request.HTTPHandler):
+    def __init__(self, socket_timeout: Callable[[], float]):
+        super().__init__()
+        self.socket_timeout = socket_timeout
+
+    def http_open(self, request):
+        return self.do_open(_DeadlineHTTPConnection, request, socket_timeout=self.socket_timeout)
+
+
+class _DeadlineHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, socket_timeout: Callable[[], float]):
+        super().__init__()
+        self.socket_timeout = socket_timeout
+
+    def https_open(self, request):
+        return self.do_open(
+            _DeadlineHTTPSConnection, request, socket_timeout=self.socket_timeout, context=self._context
+        )
 
 
 class _DeadlineRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -258,7 +331,7 @@ class _DeadlineRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, request, response, code, message, headers, new_url):
         # urllib drains the redirect response before opening the next request.
         try:
-            _cap_response_socket_timeout(response, self.socket_timeout())
+            self.socket_timeout()
         except OSError:
             response.close()
             raise
@@ -288,7 +361,11 @@ def download_record(
             raise timeout_error()
         return min(DOWNLOAD_SOCKET_TIMEOUT_SECONDS, remaining)
 
-    opener = urllib.request.build_opener(_DeadlineRedirectHandler(socket_timeout))
+    opener = urllib.request.build_opener(
+        _DeadlineHTTPHandler(socket_timeout),
+        _DeadlineHTTPSHandler(socket_timeout),
+        _DeadlineRedirectHandler(socket_timeout),
+    )
     for attempt in range(4):
         request = urllib.request.Request(url)
         if token and origin.scheme == "https" and origin.netloc in {"github.com", "api.github.com"}:
@@ -302,7 +379,7 @@ def download_record(
                 with destination.open("wb") as stream:
                     read_chunk = getattr(response, "read1", response.read)
                     while True:
-                        _cap_response_socket_timeout(response, socket_timeout())
+                        socket_timeout()
                         chunk = read_chunk(DOWNLOAD_CHUNK_SIZE)
                         if clock() > deadline:
                             raise timeout_error()

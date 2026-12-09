@@ -2,6 +2,7 @@
 
 from contextlib import redirect_stderr
 from email.message import Message
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 import os
@@ -12,7 +13,8 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-from types import SimpleNamespace
+import threading
+import time
 import unittest
 from unittest.mock import patch
 import urllib.error
@@ -547,34 +549,29 @@ class ReleaseDownloadTests(unittest.TestCase):
             self.now += self.step
             return now
 
-    class _RecordingSocket:
-        def __init__(self):
-            self.timeouts = []
-
-        def settimeout(self, timeout):
-            self.timeouts.append(timeout)
-
-    class _SocketResponse(io.BytesIO):
+    class _HttpResponse(io.BytesIO):
         code = 200
         msg = "OK"
 
-        def __init__(self, payload, *, fp_socket_path=True):
+        def __init__(self, payload):
             super().__init__(payload)
             self.headers = Message()
-            self.socket = ReleaseDownloadTests._RecordingSocket()
-            if fp_socket_path:
-                self.fp = SimpleNamespace(
-                    raw=SimpleNamespace(_sock=self.socket)
-                )
-            else:
-                self.raw = SimpleNamespace(
-                    _fp=SimpleNamespace(
-                        fp=SimpleNamespace(raw=SimpleNamespace(_sock=self.socket))
-                    )
-                )
 
         def info(self):
             return self.headers
+
+    def _serve_http(self, handle_get):
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                handle_get(self)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.addCleanup(server.server_close)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_port}"
 
     def test_bearer_header_is_scoped_to_the_initial_github_request(self):
         with tempfile.TemporaryDirectory() as temporary, patch.dict(
@@ -663,25 +660,70 @@ class ReleaseDownloadTests(unittest.TestCase):
 
         self.assertEqual([call.args[0] for call in sleep.call_args_list], [1])
 
-    def test_open_and_read_timeouts_are_capped_by_attempt_deadline(self):
+    def test_request_timeout_is_capped_by_attempt_deadline(self):
         url = "https://github.com/asset"
-        for fp_socket_path in (True, False):
-            with self.subTest(fp_socket_path=fp_socket_path):
-                clock = self._SteppingClock(step=0.125)
-                response = self._SocketResponse(b"asset", fp_socket_path=fp_socket_path)
-                with tempfile.TemporaryDirectory() as temporary, patch.object(
-                    fetcher.time, "monotonic", clock.monotonic
-                ), patch.object(urllib.request.HTTPSHandler, "https_open", return_value=response) as open_url:
-                    destination = Path(temporary) / "asset"
-                    fetcher.download_record({"url": url}, destination, attempt_timeout=1.0)
+        clock = self._SteppingClock(step=0.125)
+        response = self._HttpResponse(b"asset")
+        with tempfile.TemporaryDirectory() as temporary, patch.object(
+            fetcher.time, "monotonic", clock.monotonic
+        ), patch.object(fetcher._DeadlineHTTPSHandler, "https_open", return_value=response) as open_url:
+            destination = Path(temporary) / "asset"
+            fetcher.download_record({"url": url}, destination, attempt_timeout=1.0)
 
-                self.assertEqual(open_url.call_args.args[0].timeout, 0.875)
-                self.assertEqual(response.socket.timeouts, [0.625, 0.375])
+        self.assertEqual(open_url.call_args.args[0].timeout, 0.875)
+
+    def test_trickling_header_line_times_out_and_closes_before_retry(self):
+        requests = []
+        peer_closed = threading.Event()
+        header_completed = threading.Event()
+
+        def handle_get(handler):
+            requests.append(handler.path)
+            connection = handler.connection
+            if len(requests) > 1:
+                connection.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nasset")
+                return
+
+            # Keep one readline blocked while making progress more often than
+            # the socket inactivity timeout. Observe client EOF between bytes.
+            connection.settimeout(0.04)
+            try:
+                connection.sendall(b"HTTP/1.1 200 OK\r\nX-Trickle: ")
+                for _ in range(40):
+                    try:
+                        if not connection.recv(1):
+                            peer_closed.set()
+                            return
+                    except TimeoutError:
+                        connection.sendall(b"x")
+                header_completed.set()
+                connection.sendall(b"\r\nContent-Length: 0\r\n\r\n")
+            except (BrokenPipeError, ConnectionResetError):
+                peer_closed.set()
+
+        url = f"{self._serve_http(handle_get)}/asset"
+        with tempfile.TemporaryDirectory() as temporary, patch.dict(
+            os.environ, {"no_proxy": "127.0.0.1"}, clear=True
+        ), patch.object(fetcher, "DOWNLOAD_SOCKET_TIMEOUT_SECONDS", 0.25), patch.object(
+            fetcher.time, "sleep"
+        ) as sleep:
+            destination = Path(temporary) / "asset"
+            started = time.monotonic()
+            fetcher.download_record({"url": url}, destination, attempt_timeout=0.5)
+            elapsed = time.monotonic() - started
+            self.assertEqual(destination.read_bytes(), b"asset")
+
+        self.assertGreaterEqual(elapsed, 0.45)
+        self.assertLess(elapsed, 1.2)
+        self.assertTrue(peer_closed.wait(1))
+        self.assertFalse(header_completed.is_set())
+        self.assertEqual(requests, ["/asset", "/asset"])
+        sleep.assert_called_once_with(1)
 
     def test_late_response_headers_are_retried_before_opening_the_destination(self):
         clock = self._FakeClock()
-        late_response = self._SocketResponse(b"too late")
-        success_response = self._SocketResponse(b"asset")
+        late_response = self._HttpResponse(b"too late")
+        success_response = self._HttpResponse(b"asset")
         responses = iter((late_response, success_response))
 
         def open_response(request):
@@ -692,7 +734,7 @@ class ReleaseDownloadTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as temporary, patch.object(
             fetcher.time, "monotonic", clock.monotonic
-        ), patch.object(urllib.request.HTTPSHandler, "https_open", side_effect=open_response), patch.object(
+        ), patch.object(fetcher._DeadlineHTTPSHandler, "https_open", side_effect=open_response), patch.object(
             fetcher.time, "sleep"
         ) as sleep, patch.object(Path, "open", autospec=True, side_effect=Path.open) as open_file:
             destination = Path(temporary) / "asset"
@@ -732,7 +774,7 @@ class ReleaseDownloadTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as temporary, patch.object(
             fetcher.time, "monotonic", clock.monotonic
-        ), patch.object(urllib.request.HTTPSHandler, "https_open", side_effect=open_hop), patch.object(
+        ), patch.object(fetcher._DeadlineHTTPSHandler, "https_open", side_effect=open_hop), patch.object(
             fetcher.time, "sleep"
         ) as sleep, patch.dict(os.environ, {"GH_TOKEN": "test-token"}, clear=True):
             destination = Path(temporary) / "asset"
