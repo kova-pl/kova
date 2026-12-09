@@ -36,10 +36,12 @@ fn helper(number: i64) -> i64 {
 
 
 class Fingerprints(unittest.TestCase):
-    def emit(self, storage="i64", increment="1", source_text=SOURCE):
+    def emit(self, storage="i64", increment="1", source_text=SOURCE, dependencies=None):
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory, "api.keel")
             source.write_text(source_text.replace("STORAGE", storage).replace("INCREMENT", increment))
+            for name, contents in (dependencies or {}).items():
+                Path(directory, name).write_text(contents.replace("STORAGE", storage))
             result = subprocess.run(
                 [COMPILER, "check", source, "--emit-bmeta"],
                 env={**os.environ, "KEEL_SOURCE_ROOT": str(ROOT), "KEEL_FRONTEND_CACHE": "0"},
@@ -98,6 +100,38 @@ class Fingerprints(unittest.TestCase):
         source += "\nstruct Payload { count: STORAGE }\n"
         old = self.emit(source_text=source)["bmeta_layers"]
         new = self.emit(storage="u8", source_text=source)["bmeta_layers"]
+        self.assertEqual(old, new)
+
+    def test_imported_payload_layout_changes_l3_for_by_value_exports(self):
+        dependencies = {"payload.keel": """\
+package payload
+pub struct Payload { storage: STORAGE }
+pub enum Envelope { Item(Payload) }
+"""}
+        header = "package upstream\nimport payload.{Payload, Envelope}\n"
+        exports = {
+            "enum payload": "pub enum Event { Empty, Item(Payload) }",
+            "function parameter": "pub fn accept(_item: Option[Envelope]) {}",
+            "function result": "pub fn make() -> Option[Payload] { return None }",
+        }
+        for kind, declaration in exports.items():
+            with self.subTest(kind=kind):
+                source = header + declaration + "\n"
+                old = self.emit(storage="u8", source_text=source, dependencies=dependencies)["bmeta_layers"]
+                new = self.emit(storage="i64", source_text=source, dependencies=dependencies)["bmeta_layers"]
+                self.assertEqual(old["l1_public_contract"], new["l1_public_contract"])
+                self.assertNotEqual(old["l3_entry_abi"], new["l3_entry_abi"])
+
+    def test_imported_payload_behind_pointer_keeps_l3(self):
+        source = """\
+package upstream
+import payload.{Payload}
+pub enum Event { Item(*const Payload) }
+pub fn accept(_item: *const Payload) {}
+"""
+        dependencies = {"payload.keel": "package payload\npub struct Payload { storage: STORAGE }\n"}
+        old = self.emit(storage="u8", source_text=source, dependencies=dependencies)["bmeta_layers"]
+        new = self.emit(storage="i64", source_text=source, dependencies=dependencies)["bmeta_layers"]
         self.assertEqual(old, new)
 
     def test_private_helper_outside_shared_bodies_keeps_metadata(self):

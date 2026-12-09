@@ -225,7 +225,7 @@ fn bmeta_consts_extension(consts: i64) -> String {
 fn bmeta_body(owner_name: String, aliases: i64, structs: i64, contracts: i64, enums: i64, traits: i64,
               methods: i64, functions: i64, method_contracts: i64, fn_contracts: i64,
               impls: i64, keys: i64, consts: i64, private_fns: i64, private_consts: i64,
-              implementation_summary: String, target: String, extra: String) -> String {
+              implementation_summary: String, entry_layout: String, target: String, extra: String) -> String {
     let mut private_closure: String = ""
     if svec_len(private_fns) > 0 {
         private_closure = ",\"private_comptime_fns\":[" + bmeta_join(private_fns, ",") + "]"
@@ -246,7 +246,9 @@ fn bmeta_body(owner_name: String, aliases: i64, structs: i64, contracts: i64, en
     let l2_key: String = bmeta_fingerprint("[" + implementation_summary + "]")
     // Keep entry selection anchored to L1, with the target and complete
     // exported value layouts contributing independently of the bodies.
-    let l3_key: String = bmeta_fingerprint("l3_abi_v2:" + l1_key + ":" + target + ":[" + bmeta_join(structs, ",") + "]")
+    let layout_suffix = if entry_layout == "" { "" } else { ":" + entry_layout }
+    let l3_key: String = bmeta_fingerprint("l3_abi_v2:" + l1_key + ":" + target + ":[" +
+        bmeta_join(structs, ",") + "]" + layout_suffix)
     let three_layer: String = ",\"bmeta_layers\":{\"l1_public_contract\":" + bmeta_quote(l1_key) +
         ",\"l2_private_impl_summary\":" + bmeta_quote(l2_key) +
         ",\"l3_entry_abi\":" + bmeta_quote(l3_key) +
@@ -281,24 +283,24 @@ fn bmeta_envelope(body: String, width: i64) -> String {
 fn canonical_bmeta_all(st: CompilerState, owner: i64, implementation: bool,
                        aliases: i64, structs: i64, contracts: i64, enums: i64, traits: i64,
                        functions: i64, methods: i64, keys: i64, consts: i64, impls: i64,
-                       private_fns: i64, private_consts: i64) {
+                       private_fns: i64, private_consts: i64, layout_roots: i64) {
     let mut ty = first_aggregate_type()
     while ty < ivec_len(aggregate_table(st)) + first_aggregate_type() {
         let kind = aggregate_kind(st, ty)
         if ((kind >= AGG_STRUCT && kind <= AGG_ENUM) || kind == AGG_TRAIT) &&
             aggregate_arguments(st, ty) == 0 {
-            bmeta_collect_type(st, owner, aggregate_entry(st, ty), 0, structs, contracts, enums, traits)
+            bmeta_collect_type(st, owner, aggregate_entry(st, ty), 0, structs, contracts, enums, traits, layout_roots)
         }
         ty += 1
     }
     let mut i = 0
     while i < ivec_len(st.aggregate_templates) {
         let template = ivec_get(st.aggregate_templates, i)
-        bmeta_collect_type(st, owner, ivec_get(template, 5), ivec_get(template, 2), structs, contracts, enums, traits)
+        bmeta_collect_type(st, owner, ivec_get(template, 5), ivec_get(template, 2), structs, contracts, enums, traits, layout_roots)
         i += 1
     }
     bmeta_collect_aliases(st, owner, aliases)
-    bmeta_collect_functions(st, owner, functions, methods, implementation)
+    bmeta_collect_functions(st, owner, functions, methods, implementation, layout_roots)
     bmeta_collect_impls(st, owner, impls)
     bmeta_collect_keys(st, owner, keys)
     bmeta_collect_consts(st, owner, consts)
@@ -336,14 +338,15 @@ fn canonical_bmeta_with(st: CompilerState, owner: i64, extensions: i64, implemen
     let impls = svec_new()
     let private_fns = svec_new()
     let private_consts = svec_new()
+    let layout_roots = ivec_new()
     canonical_bmeta_all(st, owner, implementation, aliases, structs, contracts, enums, traits, functions,
-                        methods, keys, consts, impls, private_fns, private_consts)
+                        methods, keys, consts, impls, private_fns, private_consts, layout_roots)
     let mut fn_contracts = functions
     let mut method_contracts = methods
     if implementation {
         fn_contracts = svec_new()
         method_contracts = svec_new()
-        bmeta_collect_functions(st, owner, fn_contracts, method_contracts, false)
+        bmeta_collect_functions(st, owner, fn_contracts, method_contracts, false, layout_roots)
     }
     let mut extra: String = bmeta_lazy_imports(st, svec_get(st.module_packages, owner))
     let mut implementation_summary = ""
@@ -354,7 +357,7 @@ fn canonical_bmeta_with(st: CompilerState, owner: i64, extensions: i64, implemen
     let target = svec_get(st.target_config, 3)
     let body = bmeta_body(svec_get(st.module_packages, owner), aliases, structs, contracts, enums,
         traits, methods, functions, method_contracts, fn_contracts, impls, keys, consts, private_fns,
-        private_consts, implementation_summary, target, extra)
+        private_consts, implementation_summary, bmeta_embedded_layout_digest(st, layout_roots), target, extra)
     let mut width = 0
     if extensions == 0 { width = 1 }
     return bmeta_envelope(body, width)
@@ -431,6 +434,7 @@ fn bmeta_cache_manifest(st: CompilerState) -> i64 {
     let consts = ivec_new()
     let files = ivec_new()
     let fn_names = ivec_new()
+    let layout_roots = ivec_new()
     let mut i = 0
     while i < svec_len(st.module_packages) {
         let name = svec_get(st.module_packages, i)
@@ -449,6 +453,7 @@ fn bmeta_cache_manifest(st: CompilerState) -> i64 {
             let _c = ivec_push(consts, svec_new())
             let _fi = ivec_push(files, svec_new())
             let _fn = ivec_push(fn_names, svec_new())
+            let _layout = ivec_push(layout_roots, ivec_new())
             bucket = svec_len(names) - 1
         }
         let _b = ivec_push(module_bucket, bucket)
@@ -470,7 +475,7 @@ fn bmeta_cache_manifest(st: CompilerState) -> i64 {
             if owner >= 0 {
                 let bucket = ivec_get(module_bucket, owner)
                 bmeta_collect_type(st, owner, entry, 0, ivec_get(structs, bucket), ivec_get(contracts, bucket),
-                                   ivec_get(enums, bucket), ivec_get(traits, bucket))
+                                   ivec_get(enums, bucket), ivec_get(traits, bucket), ivec_get(layout_roots, bucket))
             }
         }
         ty += 1
@@ -483,7 +488,7 @@ fn bmeta_cache_manifest(st: CompilerState) -> i64 {
         if owner >= 0 {
             let bucket = ivec_get(module_bucket, owner)
             bmeta_collect_type(st, owner, entry, ivec_get(template, 2), ivec_get(structs, bucket), ivec_get(contracts, bucket),
-                               ivec_get(enums, bucket), ivec_get(traits, bucket))
+                               ivec_get(enums, bucket), ivec_get(traits, bucket), ivec_get(layout_roots, bucket))
         }
         i += 1
     }
@@ -510,7 +515,8 @@ fn bmeta_cache_manifest(st: CompilerState) -> i64 {
             if owner >= 0 {
                 let bucket = ivec_get(module_bucket, owner)
                 bmeta_collect_function(st, owner, ivec_get(functions, bucket),
-                                       ivec_get(methods, bucket), pos, ivec_get(declaration, 1), flags, 0, false)
+                                       ivec_get(methods, bucket), pos, ivec_get(declaration, 1), flags, 0, false,
+                                       ivec_get(layout_roots, bucket))
                 if has_decl_flag(flags, 1024) && bmeta_is_export(st, owner, pos, flags) {
                     // A downstream body can fold this implementation. The
                     // header-only frontend cannot patch that dependency yet.
@@ -529,7 +535,7 @@ fn bmeta_cache_manifest(st: CompilerState) -> i64 {
         if owner >= 0 {
             let bucket = ivec_get(module_bucket, owner)
             bmeta_collect_function(st, owner, ivec_get(functions, bucket), ivec_get(methods, bucket),
-                                   pos, ivec_get(template, 3), flags, template, false)
+                                   pos, ivec_get(template, 3), flags, template, false, ivec_get(layout_roots, bucket))
             if has_decl_flag(flags, 1024) && bmeta_is_export(st, owner, pos, flags) {
                 return 0
             }
@@ -601,7 +607,8 @@ fn bmeta_cache_manifest(st: CompilerState) -> i64 {
         let body = bmeta_body(name, ivec_get(aliases, i), ivec_get(structs, i), ivec_get(contracts, i),
             ivec_get(enums, i), ivec_get(traits, i), ivec_get(methods, i), ivec_get(functions, i),
             ivec_get(methods, i), ivec_get(functions, i), ivec_get(impls, i), ivec_get(keys, i),
-            ivec_get(consts, i), 0, 0, "", svec_get(st.target_config, 3), bmeta_lazy_imports(st, name))
+            ivec_get(consts, i), 0, 0, "", bmeta_embedded_layout_digest(st, ivec_get(layout_roots, i)),
+            svec_get(st.target_config, 3), bmeta_lazy_imports(st, name))
         let mut is_main = 0
         if main_bucket == i { is_main = 1 }
         let stored = unsafe {

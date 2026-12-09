@@ -412,7 +412,7 @@ fn bmeta_append_embedded_layout(st: CompilerState, ty: i64, seen: i64, out: i64)
     let members = member_types(st, ty)
     if kind <= AGG_ENUM {
         let entry = aggregate_entry(st, ty)
-        buf_push_str(out, svec_get(ivec_get(entry, 4), 1) + type_layout_attributes(st, ty, false) + "\n")
+        bmeta_insert(out, svec_get(ivec_get(entry, 4), 1) + type_layout_attributes(st, ty, false) + "\n")
     }
     if kind == AGG_ARRAY || kind == AGG_OPTION {
         bmeta_append_embedded_layout(st, ivec_get(members, 0), seen, out)
@@ -434,17 +434,16 @@ fn bmeta_append_embedded_layout(st: CompilerState, ty: i64, seen: i64, out: i64)
     }
 }
 
-fn bmeta_embedded_layout(st: CompilerState, types: i64) -> String {
+fn bmeta_embedded_layout_digest(st: CompilerState, types: i64) -> String {
     let seen = sym_index_new()
-    let out = buf_new()
+    let out = svec_new()
     let mut i = 0
     while i < ivec_len(types) {
         bmeta_append_embedded_layout(st, ivec_get(types, i), seen, out)
         i += 1
     }
-    let layout = buf_as_str(out)
-    if layout == "" { return "" }
-    return ",\"embedded_layout_fingerprint\":" + bmeta_quote(bmeta_fingerprint(layout))
+    if svec_len(out) == 0 { return "" }
+    return bmeta_fingerprint(bmeta_join(out, ""))
 }
 
 fn bmeta_struct(st: CompilerState, entry: i64, parameters: i64, contracts: i64) -> String {
@@ -489,12 +488,15 @@ fn bmeta_struct(st: CompilerState, entry: i64, parameters: i64, contracts: i64) 
     let schema = bmeta_schema_extensions(st, entry, parameters)
     let contract_schema = if annotation_named(st, ivec_get(entry, 0) - 1, "annotation") != 0 { schema } else { "" }
     bmeta_insert(contracts, head + public_fields + annotations + contract_schema + explicit + "}")
+    let embedded_digest = bmeta_embedded_layout_digest(st, types)
+    let embedded_layout = if embedded_digest == "" { "" }
+        else { ",\"embedded_layout_fingerprint\":" + bmeta_quote(embedded_digest) }
     return head +
         ",\"layout_fingerprint\":" + bmeta_quote(bmeta_fingerprint("[" + bmeta_join(field_layouts, ",") + "]")) +
-        bmeta_embedded_layout(st, types) + public_fields + annotations + schema + explicit + "}"
+        embedded_layout + public_fields + annotations + schema + explicit + "}"
 }
 
-fn bmeta_enum(st: CompilerState, entry: i64, parameters: i64) -> String {
+fn bmeta_enum(st: CompilerState, entry: i64, parameters: i64, layout_roots: i64) -> String {
     let names = ivec_get(entry, 2)
     let types = ivec_get(entry, 3)
     let variants = svec_new()
@@ -514,7 +516,9 @@ fn bmeta_enum(st: CompilerState, entry: i64, parameters: i64) -> String {
         let spans = ivec_get(ivec_get(entry, 9), i)
         let mut j = 0
         while j < ivec_len(payload_types) {
-            let _type = svec_push(payload, bmeta_type_or_tokens(st, ivec_get(payload_types, j), ivec_get(spans, j * 2), ivec_get(spans, j * 2 + 1)))
+            let ty = ivec_get(payload_types, j)
+            let _root = ivec_push(layout_roots, ty)
+            let _type = svec_push(payload, bmeta_type_or_tokens(st, ty, ivec_get(spans, j * 2), ivec_get(spans, j * 2 + 1)))
             j += 1
         }
         let _payload = svec_push(payloads, variant + ":[" + bmeta_join(payload, ",") + "]")
@@ -671,13 +675,13 @@ fn bmeta_collect_aliases(st: CompilerState, owner: i64, aliases: i64) {
 }
 
 fn bmeta_collect_type(st: CompilerState, owner: i64, entry: i64, parameters: i64, structs: i64,
-                      contracts: i64, enums: i64, traits: i64) {
+                      contracts: i64, enums: i64, traits: i64, layout_roots: i64) {
     if !bmeta_is_export(st, owner, ivec_get(entry, 0), ivec_get(entry, 7)) {
         return
     }
     let kind = ivec_get(entry, 1)
     if kind == AGG_ENUM {
-        bmeta_insert(enums, bmeta_enum(st, entry, parameters))
+        bmeta_insert(enums, bmeta_enum(st, entry, parameters, layout_roots))
     } else if kind == AGG_TRAIT {
         bmeta_insert(traits, bmeta_trait(st, entry))
     } else {
@@ -685,7 +689,8 @@ fn bmeta_collect_type(st: CompilerState, owner: i64, entry: i64, parameters: i64
     }
 }
 
-fn bmeta_collect_function(st: CompilerState, owner: i64, functions: i64, methods: i64, pos: i64, signature: i64, flags: i64, template: i64, implementation: bool) {
+fn bmeta_collect_function(st: CompilerState, owner: i64, functions: i64, methods: i64, pos: i64,
+                          signature: i64, flags: i64, template: i64, implementation: bool, layout_roots: i64) {
     if !bmeta_is_export(st, owner, pos, flags) {
         return
     }
@@ -709,22 +714,32 @@ fn bmeta_collect_function(st: CompilerState, owner: i64, functions: i64, methods
         exports = methods
     }
     bmeta_insert(exports, bmeta_signature(st, name, signature, flags, parameters, pos, implementation))
+    let types = ivec_get(signature, 0)
+    let mut i = 0
+    while i < ivec_len(types) {
+        let _root = ivec_push(layout_roots, ivec_get(types, i))
+        i += 1
+    }
+    let _ret = ivec_push(layout_roots, ivec_get(signature, 6))
 }
 
-fn bmeta_collect_functions(st: CompilerState, owner: i64, functions: i64, methods: i64, implementation: bool) {
+fn bmeta_collect_functions(st: CompilerState, owner: i64, functions: i64, methods: i64,
+                           implementation: bool, layout_roots: i64) {
     let mut i = 0
     while i < ivec_len(st.declarations) {
         let declaration = ivec_get(st.declarations, i)
         let id = ivec_get(declaration, 0)
         if ivec_get(declaration, 4) == 0 {
-            bmeta_collect_function(st, owner, functions, methods, ivec_get(st.fn_positions, id), ivec_get(declaration, 1), ivec_get(st.fn_flags, id), 0, implementation)
+            bmeta_collect_function(st, owner, functions, methods, ivec_get(st.fn_positions, id),
+                                   ivec_get(declaration, 1), ivec_get(st.fn_flags, id), 0, implementation, layout_roots)
         }
         i += 1
     }
     i = 0
     while i < ivec_len(st.fn_templates) {
         let template = ivec_get(st.fn_templates, i)
-        bmeta_collect_function(st, owner, functions, methods, ivec_get(template, 0), ivec_get(template, 3), ivec_get(template, 6), template, implementation)
+        bmeta_collect_function(st, owner, functions, methods, ivec_get(template, 0), ivec_get(template, 3),
+                               ivec_get(template, 6), template, implementation, layout_roots)
         i += 1
     }
 }
