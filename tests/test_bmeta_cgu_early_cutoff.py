@@ -44,6 +44,9 @@ class BmetaCguEarlyCutoffTest(unittest.TestCase):
                      "KEEL_KIR_LOCS", "KOVA_KIR_LOCS", "RUNTIME_HEADER_ABI_SHA256"):
             self.env.pop(name, None)
         self.assertTrue(COMPILER.is_file(), f"Set KOVA_BIN to Stage-1: {COMPILER}")
+        response = COMPILER.with_name("keel_backend_libs.rsp")
+        if response.is_file():
+            self.env.setdefault("KEEL_BACKEND_RSP", str(response))
         self.write("keel.mod", '{ name: "cutoff", paths: ["src"] }\n')
 
     def write(self, relative, contents, checkout=None):
