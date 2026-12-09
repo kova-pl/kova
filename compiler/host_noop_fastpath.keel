@@ -273,14 +273,15 @@ fn hno_timings(plan: DriverCommandPlan, started: i64, restored: bool) -> i64 {
     return host_finish_build_timings(report, "", 1, elapsed, true, 0, 0, 0, 0, 0, 0)
 }
 
-pub fn host_noop_build(frontend: Option[HfcScope], plan: DriverCommandPlan, build: fn() -> i64) -> i64 {
-    if !hno_eligible(plan) { return build() }
+pub fn host_noop_build(frontend: Option[HfcScope], plan: DriverCommandPlan, build: fn(Option[HfcScope]) -> i64) -> i64 {
+    let Some(mut scope) = frontend else { return build(None) }
+    if !hno_eligible(plan) { return build(frontend) }
     let started = unsafe { keel_monotonic_now_ns() }
     let wall = unsafe { keel_wall_now_ns() }
-    if wall <= 0 { return build() }
+    if wall <= 0 { return build(frontend) }
     let cwd = hfc_canonical(".")
-    if cwd == "" { return build() }
-    let key = hno_request_key(plan, cwd) catch { return build() }
+    if cwd == "" { return build(frontend) }
+    let key = hno_request_key(plan, cwd) catch { return build(frontend) }
     let slot = build_cache_path("noop-builds-v1", key)
     let root = hac_global_cache_root(driver_option(plan, "--global-cache-dir") ?? { "" })
     if let Ok(fs) = BuildCacheFs.open(root) {
@@ -307,13 +308,11 @@ pub fn host_noop_build(frontend: Option[HfcScope], plan: DriverCommandPlan, buil
     }
     let input = hfc_canonical(plan.inputs.get(0) ?? { "." })
     let start = if hfc_is_directory(input) { input } else { path_dirname(input) }
-    hno_manifest_paths(capture, start) catch { return build() }
-    with (HNO_CAPTURE: capture) {
-        let result = build()
-        if result == 0 {
-            let active = context.get(HNO_CAPTURE) ?? { return result }
-            hno_publish(frontend, active, root, slot, key) catch error { hfc_debug("no-op cache skipped: " + error) }
-        }
-        return result
+    hno_manifest_paths(capture, start) catch { return build(frontend) }
+    scope.capture = Some(capture)
+    let result = build(Some(scope))
+    if result == 0 {
+        hno_publish(frontend, capture, root, slot, key) catch error { hfc_debug("no-op cache skipped: " + error) }
     }
+    return result
 }
