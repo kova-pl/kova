@@ -203,6 +203,7 @@ else()
 endif()
 
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
+include(cmake/KeelToolchainCache.cmake)
 
 # The legacy compiler-only build gets its native inputs from the response file.
 if(NOT _keel_compiler_only)
@@ -1018,8 +1019,30 @@ endif()
 if(KEEL_SHARED_LLVM_BRIDGE)
     include(cmake/KeelSharedLlvmBridge.cmake)
 endif()
+if(KEEL_SHARED_LLVM_BRIDGE AND UNIX AND NOT CMAKE_CONFIGURATION_TYPES
+   AND NOT CMAKE_CROSSCOMPILING AND NOT KEEL_PREBUILT_LLVM_BRIDGE
+   AND NOT KOVA_STATIC_TOOLCHAIN AND NOT KOVA_STATIC_DIST)
+    file(GLOB_RECURSE _keel_bridge_sources CONFIGURE_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/compiler/backend/llvm/bridge/*")
+    set(_keel_bridge_filename "${CMAKE_SHARED_LIBRARY_PREFIX}keel_llvm_bridge${CMAKE_SHARED_LIBRARY_SUFFIX}")
+    keel_toolchain_cache(llvm-bridge "${_keel_bridge_filename}" CXX
+        INPUTS ${_keel_bridge_sources} "${CMAKE_CURRENT_LIST_FILE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/cmake/KeelSharedLlvmBridge.cmake"
+            "${CMAKE_CURRENT_SOURCE_DIR}/cmake/keel_llvm_bridge.exports"
+            "${CMAKE_CURRENT_SOURCE_DIR}/cmake/keel_llvm_bridge.map"
+        OPTIONS "${LLVM_PACKAGE_VERSION}" "${LLVM_DIR}" "${LLD_DIR}"
+            ${LLVM_INCLUDE_DIRS} ${LLD_INCLUDE_DIRS} ${LLVM_DEFINITIONS_LIST}
+            "${LLVM_ENABLE_RTTI}" ${LLVM_TARGETS_TO_BUILD} ${_keel_bridge_libs})
+    if(_keel_llvm-bridge_cache_hit)
+        get_filename_component(_keel_selected_bridge_dir "${_keel_llvm-bridge_cache_artifact}" DIRECTORY)
+    else()
+        set(_keel_selected_bridge_dir "${CMAKE_CURRENT_BINARY_DIR}/llvm-bridge/${_keel_llvm-bridge_cache_key}")
+    endif()
+endif()
 if(_keel_prebuilt_shared_bridge)
     keel_import_shared_llvm_bridge()
+elseif(_keel_llvm-bridge_cache_hit)
+    keel_import_shared_llvm_bridge("${_keel_llvm-bridge_cache_artifact}")
 else()
 if(KEEL_PREBUILT_LLVM_BRIDGE)
     if(NOT EXISTS "${KEEL_PREBUILT_LLVM_BRIDGE}" OR IS_DIRECTORY "${KEEL_PREBUILT_LLVM_BRIDGE}")
@@ -1067,6 +1090,10 @@ else()
     keel_enable_warnings(keel_llvm_bridge)
     if(KEEL_SHARED_LLVM_BRIDGE)
         keel_configure_shared_llvm_bridge()
+        if(_keel_selected_bridge_dir)
+            set_target_properties(keel_llvm_bridge PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${_keel_selected_bridge_dir}")
+            keel_publish_toolchain_cache(keel_llvm_bridge llvm-bridge)
+        endif()
     endif()
 endif()
 endif()
@@ -1380,6 +1407,9 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
             "--musl-sysroot=${KOVA_MUSL_SYSROOT}")
     elseif(KEEL_SHARED_LLVM_BRIDGE)
         list(APPEND _keel_gen_rsp_linkage_args --shared-bridge)
+        if(_keel_selected_bridge_dir)
+            list(APPEND _keel_gen_rsp_linkage_args "--bridge-dir=${_keel_selected_bridge_dir}")
+        endif()
     endif()
     add_custom_command(
         OUTPUT "${_keel_backend_rsp}"

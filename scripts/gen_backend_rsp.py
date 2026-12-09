@@ -196,7 +196,7 @@ def enforce_static_entries(entries, search_dirs):
     return filtered
 
 
-def shared_bridge_inputs(entries):
+def shared_bridge_inputs(entries, bridge_dir=None):
     bridge_name = {
         "darwin": "libkeel_llvm_bridge.dylib",
         "win32": "keel_llvm_bridge.lib",
@@ -217,6 +217,8 @@ def shared_bridge_inputs(entries):
             result.extend(("--push-state", "--as-needed", entry, "--pop-state"))
         else:
             result.append(entry)
+    if bridge_dir:
+        result.extend(("-rpath", bridge_dir))
     if sys.platform == "darwin":
         # The bridge's response-file validation accepts @loader_path/ paths.
         result.extend(("-dead_strip_dylibs", "-rpath", "@loader_path/.", "-rpath", "@loader_path/.."))
@@ -314,6 +316,7 @@ def main():
                         help="Emit purely static archive inputs without shared runtime dependencies")
     linkage.add_argument("--shared-bridge", action="store_true",
                         help="Require the shared LLVM bridge and emit relative runtime search paths")
+    parser.add_argument("--bridge-dir", help="Preferred runtime search path for the selected shared bridge")
     parser.add_argument("--llvm-lib-dir", action="append", default=[],
                         help="Additional library directories for static LLVM/C++/compression archives")
     parser.add_argument("--musl-sysroot", default="",
@@ -341,7 +344,7 @@ def main():
         if args.static_toolchain and sys.platform != "win32":
             entries = enforce_static_entries(entries, search_dirs)
         elif args.shared_bridge:
-            entries = shared_bridge_inputs(entries)
+            entries = shared_bridge_inputs(entries, args.bridge_dir)
         # Link order and repeated archives can be significant for static linking.
         extra_libs = host_libraries(
             args.compiler, args.msvc_runtime,
