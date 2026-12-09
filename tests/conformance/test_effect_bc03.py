@@ -98,7 +98,8 @@ class EffectPolarity(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("emit -> println", result.stderr)
         self.assertIn("emit_via_helper -> helper -> println", result.stderr)
-        self.assertEqual(result.stderr.count("[E0238]"), 2, result.stderr)
+        self.assertIn("emit_via_callback -> helper -> println", result.stderr)
+        self.assertEqual(result.stderr.count("[E0238]"), 3, result.stderr)
 
     def test_runtime(self):
         for fixture in ("state_o2", "scc_positive", "log_positive"):

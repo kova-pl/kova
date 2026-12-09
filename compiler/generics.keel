@@ -399,12 +399,57 @@ fn note_generic_definition_call(st: CompilerState, pos: i64, name: String, id: i
             let mask = if has_decl_flag(flags, 16) { BODY_EFFECT_IO } else { BODY_EFFECT_ALL }
             body_effect_dependency(st, pos, name, node, mask)
         }
-        let io = if has_decl_flag(flags, DECL_IO) { BODY_EFFECT_IO } else { 0 }
+        if has_decl_flag(flags, DECL_IO) {
+            note_body_effect(st, pos, name, BODY_EFFECT_IO | BODY_EFFECT_IMPURE)
+        }
         if node == 0 || has_decl_flag(flags, 16) {
-            note_body_effect(st, pos, name, (7 & ~declared_effect_mask(flags)) | io)
+            note_body_effect(st, pos, name, 7 & ~declared_effect_mask(flags))
         }
     } else if id >= 0 {
-        check_resolved_call_effects(st, pos, id, name, declared_effect_mask(ivec_get(st.fn_flags, id)), false)
+        let lazy = is_lazy_import_call(st, pos, ivec_get(st.fn_positions, id), name, -1)
+        if lazy { note_body_effect(st, pos, "load " + name, BODY_EFFECT_IO | BODY_EFFECT_SUSPEND) }
+        check_resolved_call_effects(st, pos, id, name, declared_effect_mask(ivec_get(st.fn_flags, id)), lazy)
+    }
+}
+
+fn note_generic_parameter_call(st: CompilerState, signature: i64, binding: i64, pos: i64) {
+    if binding >= ivec_len(ivec_get(signature, 1)) || !declared_callable_parameter(st, signature, binding) ||
+        effect_param_selected(signature_effect_parameter(signature), binding) { return }
+    let mut at = ivec_get(ivec_get(signature, 4), binding)
+    let mut guarantees = 0
+    while ivec_get(st.tok_kinds, at) == TOK_AT {
+        let annotation = token_text(st, at + 1)
+        if annotation == "pure" { guarantees = guarantees | 4 }
+        if annotation == "no_alloc" { guarantees = guarantees | 2 }
+        if annotation == "no_suspend" { guarantees = guarantees | 1 }
+        at += 2
+    }
+    let io = if (guarantees & 4) == 0 { BODY_EFFECT_IO } else { 0 }
+    note_body_effect(st, pos, token_text(st, pos), (7 & ~guarantees) | io)
+}
+
+fn generic_definition_call_name(st: CompilerState, pos: i64, name: String) -> String {
+    let imported = explicit_import_binding(st, token_package(st, pos), name)
+    return if imported == "" { name } else { imported }
+}
+
+fn note_generic_effect_arguments(st: CompilerState, signature: i64, locals: Vec[GenericBodyBinding],
+                                 arguments: i64, mask: i64) {
+    if read_state_cell(st.effect_scope) == 0 || mask == 0 { return }
+    for index in 0..16 {
+        if !effect_param_selected(mask, index) { continue }
+        let pos = generic_definition_argument(st, arguments, index)
+        if pos < 0 || ivec_get(st.tok_kinds, pos) != TOK_IDENT { continue }
+        let next = ivec_get(st.tok_kinds, pos + 1)
+        if next != TOK_COMMA && next != TOK_RPAREN { continue }
+        let name = token_text(st, pos)
+        let binding = generic_definition_binding_index(st, locals, name)
+        if binding >= 0 {
+            note_generic_parameter_call(st, signature, binding, pos)
+        } else {
+            let target = generic_definition_call_name(st, pos, name)
+            note_generic_definition_call(st, pos, name, lookup_fn(st, target), 0)
+        }
     }
 }
 
@@ -413,30 +458,18 @@ fn check_generic_direct_call(st: CompilerState, parameters: i64, signature: i64,
     let name = token_text(st, pos)
     let binding = generic_definition_binding_index(st, locals, name)
     if binding >= 0 {
-        if binding < ivec_len(ivec_get(signature, 1)) && declared_callable_parameter(st, signature, binding) &&
-            !effect_param_selected(signature_effect_parameter(signature), binding) {
-            let source = locals.index_get(binding).type_pos
-            let mut at = source
-            let mut guarantees = 0
-            while ivec_get(st.tok_kinds, at) == TOK_AT {
-                let annotation = token_text(st, at + 1)
-                if annotation == "pure" { guarantees = guarantees | 4 }
-                if annotation == "no_alloc" { guarantees = guarantees | 2 }
-                if annotation == "no_suspend" { guarantees = guarantees | 1 }
-                at += 2
-            }
-            let io = if (guarantees & 4) == 0 { BODY_EFFECT_IO } else { 0 }
-            note_body_effect(st, pos, name, (7 & ~guarantees) | io)
-        }
+        note_generic_parameter_call(st, signature, binding, pos)
         return
     }
-    let imported = explicit_import_binding(st, token_package(st, pos), name)
-    let target = if imported == "" { name } else { imported }
+    let target = generic_definition_call_name(st, pos, name)
     let template = lookup_function_template(st, target)
     check_generic_definition_call(st, parameters, locals, template, open + 1)
     let id = lookup_fn(st, target)
     let resolved = if id < 0 && target == "eprintln" { lookup_fn(st, std_io_eprintln_name()) } else { id }
     note_generic_definition_call(st, pos, name, resolved, template)
+    let mask = if template == 0 { effect_parameter_index(st, resolved) }
+        else { signature_effect_parameter(ivec_get(template, 3)) }
+    note_generic_effect_arguments(st, signature, locals, open + 1, mask)
 }
 
 fn check_generic_definition(st: CompilerState, parameters: i64, signature: i64, impl_type: i64, end: i64) {
