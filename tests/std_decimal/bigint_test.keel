@@ -1,0 +1,201 @@
+package main
+
+import std.math.bigint.{BigInt, BigIntErr, BigUint}
+
+extern "C" fn keel_rt_audit_alloc_total() -> i64
+
+fn uint(text: String) -> BigUint { return must_uint(BigUint.from_str(text)) }
+
+fn hex(text: String) -> BigUint { return must_uint(BigUint.from_hex(text)) }
+
+fn int(text: String) -> BigInt { return must_int(BigInt.from_str(text)) }
+
+fn must_uint(result: Result[BigUint, BigIntErr]) -> BigUint {
+    match result {
+        Ok(value) => { return value },
+        Err(_) => { assert(false); return BigUint.zero() },
+    }
+}
+
+fn must_int(result: Result[BigInt, BigIntErr]) -> BigInt {
+    match result {
+        Ok(value) => { return value },
+        Err(_) => { assert(false); return BigInt.from_i64(0) },
+    }
+}
+
+fn expect_uint(value: BigUint, expected: String) -> void {
+    defer { value.release() }
+    assert(value.to_hex() == expected)
+}
+
+fn expect_int(value: BigInt, expected: String) -> void {
+    defer { value.release() }
+    assert(value.to_str() == expected)
+}
+
+fn expect_error[T](result: Result[T, BigIntErr], expected: BigIntErr) -> void {
+    match result {
+        Ok(_) => assert(false),
+        Err(error) => assert(error == expected),
+    }
+}
+
+@test("BigUint stays inline through 128 bits")
+fn bigint_inline() {
+    let before = unsafe { keel_rt_audit_alloc_total() }
+    let a = BigUint.from_u64(0xffffffffffffffff)
+    let b = a.add(BigUint.one())
+    let restored = must_uint(b.sub(BigUint.one()))
+    let product = a.mul(a)
+    let (q, r) = product.div_rem(a) catch (BigUint.zero(), BigUint.one())
+    let shifted = a.shl(64).shr(64)
+    let mask = a.bit_not(64)
+    let negative = BigInt.from_i64(-9223372036854775807 - 1)
+    let sign_extended = negative.shr(100)
+    let after = unsafe { keel_rt_audit_alloc_total() }
+    assert(before == after)
+    assert(b.bit_len() == 65 && restored.eq(a) && shifted.eq(a))
+    assert(product.bit_len() == 128 && q.eq(a) && r.is_zero())
+    assert(mask.is_zero() && sign_extended.eq(BigInt.from_i64(-1)))
+}
+
+@test("BigUint carries and borrows across inline and spilled limbs")
+fn bigint_arithmetic() {
+    let max128 = hex("ffffffffffffffffffffffffffffffff")
+    let overflow = max128.add(BigUint.one())
+    defer { overflow.release() }
+    assert(overflow.bit_len() == 129)
+    assert(overflow.cmp(max128) > 0 && max128.cmp(overflow) < 0)
+    expect_uint(overflow.clone(), "100000000000000000000000000000000")
+    expect_uint(must_uint(overflow.sub(BigUint.one())), "ffffffffffffffffffffffffffffffff")
+    expect_uint(must_uint(overflow.sub(max128)), "1")
+    expect_error(max128.sub(overflow), BigIntErr.Underflow)
+    expect_uint(max128.mul(max128), "fffffffffffffffffffffffffffffffe00000000000000000000000000000001")
+    expect_uint(BigUint.zero().mul(overflow), "0")
+    let copy = overflow.clone()
+    expect_uint(copy, "100000000000000000000000000000000")
+    assert(overflow.bit_len() == 129)
+}
+
+@test("BigUint division recomposes a spilled dividend and bounds the remainder")
+fn bigint_unsigned_division() {
+    let a = hex("deadbeef00123456789abcdeffedcba98765432100445566778899")
+    defer { a.release() }
+    let b = hex("1234567890abcdef1234567890")
+    defer { b.release() }
+    let (q, r) = a.div_rem(b) catch (BigUint.zero(), BigUint.zero())
+    defer { q.release() }
+    defer { r.release() }
+    assert(r.cmp(b) < 0)
+    let product = q.mul(b)
+    defer { product.release() }
+    let recomposed = product.add(r)
+    defer { recomposed.release() }
+    assert(recomposed.eq(a))
+    let remainder = must_uint(a.mod(b))
+    defer { remainder.release() }
+    assert(remainder.eq(r))
+    let (small_q, small_r) = BigUint.from_u64(5).div_rem(b) catch (BigUint.one(), BigUint.zero())
+    assert(small_q.is_zero() && small_r.eq(BigUint.from_u64(5)))
+    expect_error(a.div_rem(BigUint.zero()), BigIntErr.DivisionByZero)
+    expect_error(a.mod(BigUint.zero()), BigIntErr.DivisionByZero)
+}
+
+@test("BigUint shifts and unsigned bitwise operations span limbs")
+fn bigint_unsigned_bits() {
+    let a = hex("100000000000000000000000001234567")
+    defer { a.release() }
+    let b = hex("f0000000000000000000000000abcdef")
+    expect_uint(a.bit_and(b), "234567")
+    expect_uint(a.bit_or(b), "1f0000000000000000000000001abcdef")
+    expect_uint(a.bit_xor(b), "1f0000000000000000000000001888888")
+    expect_uint(a.bit_not(33), "1fedcba98")
+    expect_uint(a.bit_not(0), "0")
+    expect_uint(a.shl(33), "200000000000000000000000002468ace00000000")
+    expect_uint(a.shr(33), "800000000000000000000000")
+    expect_uint(a.shr(129), "0")
+}
+
+@test("BigInt signed arithmetic handles all division signs and Euclidean modulus")
+fn bigint_signed_arithmetic() {
+    let a = int("-340282366920938463463374607431768211457")
+    defer { a.release() }
+    let b = BigInt.from_i64(17)
+    expect_int(a.clone(), "-340282366920938463463374607431768211457")
+    expect_int(a.neg(), "340282366920938463463374607431768211457")
+    expect_uint(a.abs(), "100000000000000000000000000000001")
+    assert(a.cmp(b) < 0 && a.cmp(BigInt.from_i64(-18)) < 0)
+    expect_int(a.add(b), "-340282366920938463463374607431768211440")
+    expect_int(a.sub(b), "-340282366920938463463374607431768211474")
+    expect_int(a.mul(b), "-5784800237655953878877368326340059594769")
+    assert(a.sub(a).is_zero())
+    let (q, r) = a.div_rem(b) catch (BigInt.from_i64(0), BigInt.from_i64(0))
+    defer { q.release() }
+    let product = q.mul(b)
+    defer { product.release() }
+    let recomposed = product.add(r)
+    defer { recomposed.release() }
+    assert(recomposed.eq(a) && r.is_negative())
+    expect_int(must_int(a.mod(b)), "15")
+    expect_int(must_int(a.mod(b.neg())), "15")
+    let (negative_q, positive_r) = BigInt.from_i64(5).div_rem(BigInt.from_i64(-2))
+        catch (BigInt.from_i64(0), BigInt.from_i64(0))
+    assert(negative_q.eq(BigInt.from_i64(-2)) && positive_r.eq(BigInt.from_i64(1)))
+    let (positive_q, negative_r) = BigInt.from_i64(-5).div_rem(BigInt.from_i64(-2))
+        catch (BigInt.from_i64(0), BigInt.from_i64(0))
+    assert(positive_q.eq(BigInt.from_i64(2)) && negative_r.eq(BigInt.from_i64(-1)))
+    expect_error(a.div_rem(BigInt.from_i64(0)), BigIntErr.DivisionByZero)
+}
+
+@test("BigInt signed bitwise operations and shifts use two's complement")
+fn bigint_signed_bits() {
+    let a = must_int(BigInt.from_hex("-0x10000000000000000"))
+    let b = BigInt.from_i64(-1)
+    expect_int(a.bit_and(BigInt.from_i64(3)), "0")
+    expect_int(a.bit_xor(b), "18446744073709551615")
+    expect_int(a.bit_not(), "18446744073709551615")
+    expect_int(a.bit_or(BigInt.from_i64(3)), "-18446744073709551613")
+    expect_int(a.shr(63), "-2")
+    expect_int(a.shr(150), "-1")
+    expect_int(BigInt.from_i64(-5).shr(1), "-3")
+    expect_int(BigInt.from_i64(-4).shr(1), "-2")
+    expect_int(BigInt.from_i64(-7).shl(70), "-8264141345021879123968")
+    expect_int(BigInt.from_i64(0xffffffff).bit_xor(b), "-4294967296")
+}
+
+@test("Big integers round trip decimal and hex and reject invalid syntax")
+fn bigint_text() {
+    let digits = "123456789012345678901234567890123456789012345678901234567890"
+    let value = uint(digits)
+    defer { value.release() }
+    assert(value.to_str() == digits)
+    let other = hex(value.to_hex())
+    defer { other.release() }
+    assert(value.eq(other))
+    let negative = int("-" + digits)
+    defer { negative.release() }
+    let parsed_hex = must_int(BigInt.from_hex(negative.to_hex()))
+    defer { parsed_hex.release() }
+    assert(negative.eq(parsed_hex))
+    assert(negative.to_str() == "-" + digits)
+    assert(!int("-000").is_negative())
+    expect_uint(hex("+0XfF"), "ff")
+    for text in ["", "+", "-1", "12a", " 10", "1é"] {
+        expect_error(BigUint.from_str(text), BigIntErr.InvalidSyntax)
+    }
+    expect_error(BigInt.from_hex("-0x"), BigIntErr.InvalidSyntax)
+    expect_error(BigUint.from_hex("01g"), BigIntErr.InvalidSyntax)
+}
+
+@test("Big integers compute standard modular powers")
+fn bigint_mod_pow() {
+    let base = BigUint.from_u64(4)
+    let power = BigUint.from_u64(13)
+    expect_uint(must_uint(base.mod_pow(power, BigUint.from_u64(497))), "1bd")
+    expect_uint(must_uint(base.mod_pow(power, BigUint.from_u64(256))), "0")
+    expect_uint(must_uint(base.mod_pow(BigUint.zero(), BigUint.one())), "0")
+    expect_uint(must_uint(base.mod_pow(BigUint.zero(), BigUint.from_u64(2))), "1")
+    expect_int(must_int(BigInt.from_i64(-4).mod_pow(power, BigInt.from_i64(497))), "52")
+    expect_error(base.mod_pow(power, BigUint.zero()), BigIntErr.DivisionByZero)
+}

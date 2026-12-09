@@ -1,0 +1,630 @@
+//! Arbitrary-precision integers using little-endian 32-bit limbs.
+
+package std.math
+
+import std.collections.{Vec}
+import std.internal.rt.{keel_buf_as_str, keel_buf_free, keel_buf_new, keel_buf_push_byte}
+
+const INLINE_LIMBS: i64 = 4
+
+pub enum BigIntErr {
+    InvalidSyntax,
+    Underflow,
+    DivisionByZero,
+}
+
+// Arithmetic returns independent results. Spilled values are backed by a Vec
+// in the active memory scope. Release each owned result once outside an arena.
+// Assigning a value copies its handle. Use clone for independent ownership.
+pub struct BigUint {
+    inline: [4]u32,
+    heap: Option[Vec[u32]],
+    count: i64,
+}
+
+pub struct BigInt {
+    magnitude: BigUint,
+    negative: bool,
+}
+
+enum BitOperation { And, Or, Xor }
+
+fn bit_word(a: u32, b: u32, op: BitOperation) -> u32 {
+    return match op {
+        BitOperation.And => a & b,
+        BitOperation.Or => a | b,
+        BitOperation.Xor => a ^ b,
+    }
+}
+
+fn more_limbs(a: BigUint, b: BigUint) -> i64 {
+    return if a.count > b.count { a.count } else { b.count }
+}
+
+impl BigUint {
+    @no_alloc
+    pub fn zero() -> BigUint {
+        return BigUint { inline: [0; 4], heap: None, count: 0 }
+    }
+
+    @no_alloc
+    pub fn one() -> BigUint { return BigUint.from_u64(1) }
+
+    @no_alloc
+    pub fn from_u64(value: u64) -> BigUint {
+        let low = builtin.truncate[u32](value)
+        let high = builtin.truncate[u32](value >> 32)
+        let count = if high != 0 { 2 } else { if low != 0 { 1 } else { 0 } }
+        return BigUint { inline: [low, high, 0, 0], heap: None, count: count }
+    }
+
+    fn with_len(count: i64) -> BigUint {
+        let mut value = BigUint.zero()
+        value.count = count
+        if count > INLINE_LIMBS {
+            let heap = Vec[u32].with_capacity(count)
+            let mut i = 0
+            while i < count {
+                heap.push(0)
+                i += 1
+            }
+            value.heap = Some(heap)
+        }
+        return value
+    }
+
+    fn word(self, index: i64) -> u32 {
+        if index >= self.count { return 0 }
+        if let Some(heap) = self.heap { return heap.index_get(index) }
+        return self.inline[index]
+    }
+
+    fn put(mut self, index: i64, word: u32) -> void {
+        if let Some(heap) = self.heap {
+            let _ = heap.set(index, word)
+        } else {
+            self.inline[index] = word
+        }
+    }
+
+    fn append(mut self, word: u32) -> void {
+        if let Some(heap) = self.heap {
+            // A scratch value can retain slots above its logical length.
+            if self.count < heap.len() {
+                let _ = heap.set(self.count, word)
+            } else {
+                heap.push(word)
+            }
+        } else if self.count < INLINE_LIMBS {
+            self.inline[self.count] = word
+        } else {
+            let heap = Vec[u32].with_capacity(INLINE_LIMBS * 2)
+            let mut i = 0
+            while i < INLINE_LIMBS {
+                heap.push(self.inline[i])
+                i += 1
+            }
+            heap.push(word)
+            self.heap = Some(heap)
+        }
+        self.count += 1
+    }
+
+    fn trim(mut self) -> void {
+        while self.count > 0 && self.word(self.count - 1) == 0 {
+            self.count -= 1
+        }
+    }
+
+    fn normalize(mut self) -> BigUint {
+        self.trim()
+        if self.count <= INLINE_LIMBS {
+            if let Some(heap) = self.heap {
+                let mut i = 0
+                while i < self.count {
+                    self.inline[i] = heap.index_get(i)
+                    i += 1
+                }
+                heap.release()
+                self.heap = None
+            }
+        }
+        return self
+    }
+
+    pub fn release(self) -> void {
+        if let Some(heap) = self.heap { heap.release() }
+    }
+
+    pub fn clone(self) -> BigUint {
+        let mut result = BigUint.with_len(self.count)
+        let mut i = 0
+        while i < self.count {
+            result.put(i, self.word(i))
+            i += 1
+        }
+        return result
+    }
+
+    pub fn is_zero(self) -> bool { return self.count == 0 }
+
+    pub fn bit_len(self) -> i64 {
+        if self.is_zero() { return 0 }
+        let mut high = self.word(self.count - 1)
+        let mut bits = (self.count - 1) * 32
+        while high != 0 {
+            high >>= 1
+            bits += 1
+        }
+        return bits
+    }
+
+    fn bit(self, index: i64) -> u32 {
+        return (self.word(index / 32) >> builtin.truncate[u32](index % 32)) & 1
+    }
+
+    pub fn cmp(self, other: BigUint) -> i64 {
+        if self.count < other.count { return -1 }
+        if self.count > other.count { return 1 }
+        let mut i = self.count
+        while i > 0 {
+            i -= 1
+            let a = self.word(i)
+            let b = other.word(i)
+            if a < b { return -1 }
+            if a > b { return 1 }
+        }
+        return 0
+    }
+
+    pub fn eq(self, other: BigUint) -> bool { return self.cmp(other) == 0 }
+
+    pub fn add(self, other: BigUint) -> BigUint {
+        let count = more_limbs(self, other)
+        let mut result = BigUint.with_len(count)
+        let mut carry: u64 = 0
+        let mut i = 0
+        while i < count {
+            let sum = builtin.to[u64](self.word(i)) + builtin.to[u64](other.word(i)) + carry
+            result.put(i, builtin.truncate[u32](sum))
+            carry = sum >> 32
+            i += 1
+        }
+        if carry != 0 { result.append(builtin.truncate[u32](carry)) }
+        return result
+    }
+
+    // Mutate a private scratch value whose magnitude is at least other.
+    fn subtract_into(mut self, other: BigUint) -> void {
+        let mut borrow: u64 = 0
+        let mut i = 0
+        while i < self.count {
+            let diff = builtin.to[u64](self.word(i)).wrapping_sub(builtin.to[u64](other.word(i)) + borrow)
+            self.put(i, builtin.truncate[u32](diff))
+            borrow = diff >> 63
+            i += 1
+        }
+        self.trim()
+    }
+
+    pub fn sub(self, other: BigUint) -> Result[BigUint, BigIntErr] {
+        if self.cmp(other) < 0 { return Err(BigIntErr.Underflow) }
+        return Ok(self.difference(other))
+    }
+
+    fn difference(self, other: BigUint) -> BigUint {
+        let mut result = self.clone()
+        result.subtract_into(other)
+        return result.normalize()
+    }
+
+    pub fn mul(self, other: BigUint) -> BigUint {
+        if self.is_zero() || other.is_zero() { return BigUint.zero() }
+        let mut result = BigUint.with_len(self.count + other.count - 1)
+        let mut i = 0
+        while i < self.count {
+            let a = builtin.to[u64](self.word(i))
+            let mut carry: u64 = 0
+            let mut j = 0
+            while j < other.count {
+                let sum = a.wrapping_mul(builtin.to[u64](other.word(j))) +
+                    builtin.to[u64](result.word(i + j)) + carry
+                result.put(i + j, builtin.truncate[u32](sum))
+                carry = sum >> 32
+                j += 1
+            }
+            if i + j < result.count {
+                result.put(i + j, builtin.truncate[u32](carry))
+            } else if carry != 0 {
+                result.append(builtin.truncate[u32](carry))
+            }
+            i += 1
+        }
+        return result
+    }
+
+    // Also used by parsing and by division to shift in the next bit.
+    fn mul_add_small(mut self, factor: u64, digit: u64) -> void {
+        let mut carry = digit
+        let mut i = 0
+        while i < self.count {
+            let product = builtin.to[u64](self.word(i)).wrapping_mul(factor) + carry
+            self.put(i, builtin.truncate[u32](product))
+            carry = product >> 32
+            i += 1
+        }
+        if carry != 0 { self.append(builtin.truncate[u32](carry)) }
+    }
+
+    fn div_small(mut self, divisor: u64) -> u32 {
+        let mut remainder: u64 = 0
+        let mut i = self.count
+        while i > 0 {
+            i -= 1
+            let word = (remainder << 32) | builtin.to[u64](self.word(i))
+            self.put(i, builtin.truncate[u32](word / divisor))
+            remainder = word % divisor
+        }
+        self.trim()
+        return builtin.truncate[u32](remainder)
+    }
+
+    pub fn div_rem(self, divisor: BigUint) -> Result[(BigUint, BigUint), BigIntErr] {
+        if divisor.is_zero() { return Err(BigIntErr.DivisionByZero) }
+        if self.cmp(divisor) < 0 { return Ok((BigUint.zero(), self.clone())) }
+        if divisor.count == 1 {
+            let mut quotient = self.clone()
+            let remainder = quotient.div_small(builtin.to[u64](divisor.word(0)))
+            return Ok((quotient.normalize(), BigUint.from_u64(builtin.to[u64](remainder))))
+        }
+        let mut quotient = BigUint.with_len(self.count - divisor.count + 1)
+        let mut remainder = BigUint.zero()
+        let mut i = self.bit_len()
+        while i > 0 {
+            i -= 1
+            remainder.mul_add_small(2, builtin.to[u64](self.bit(i)))
+            if remainder.cmp(divisor) >= 0 {
+                remainder.subtract_into(divisor)
+                let slot = i / 32
+                let one: u32 = 1
+                quotient.put(slot, quotient.word(slot) | (one << builtin.truncate[u32](i % 32)))
+            }
+        }
+        return Ok((quotient.normalize(), remainder.normalize()))
+    }
+
+    pub fn mod(self, modulus: BigUint) -> Result[BigUint, BigIntErr] {
+        let (quotient, remainder) = try self.div_rem(modulus)
+        quotient.release()
+        return Ok(remainder)
+    }
+
+    pub fn shl(self, bits: i64) -> BigUint {
+        assert(bits >= 0)
+        if self.is_zero() { return BigUint.zero() }
+        let offset = bits / 32
+        let shift = builtin.bitcast[u64](bits % 32)
+        let mut result = BigUint.with_len(self.count + offset)
+        let mut carry: u64 = 0
+        let mut i = 0
+        while i < self.count {
+            let word = (builtin.to[u64](self.word(i)) << shift) | carry
+            result.put(i + offset, builtin.truncate[u32](word))
+            carry = word >> 32
+            i += 1
+        }
+        if carry != 0 { result.append(builtin.truncate[u32](carry)) }
+        return result
+    }
+
+    pub fn shr(self, bits: i64) -> BigUint {
+        assert(bits >= 0)
+        let offset = bits / 32
+        if offset >= self.count { return BigUint.zero() }
+        let shift = builtin.bitcast[u64](bits % 32)
+        let mut result = BigUint.with_len(self.count - offset)
+        let mut i = offset
+        while i < self.count {
+            let word = builtin.to[u64](self.word(i)) | (builtin.to[u64](self.word(i + 1)) << 32)
+            result.put(i - offset, builtin.truncate[u32](word >> shift))
+            i += 1
+        }
+        return result.normalize()
+    }
+
+    fn has_low_bits(self, bits: i64) -> bool {
+        let offset = bits / 32
+        let mut i = 0
+        while i < offset && i < self.count {
+            if self.word(i) != 0 { return true }
+            i += 1
+        }
+        let mask: u32 = (1 << (bits % 32)) - 1
+        return (self.word(offset) & mask) != 0
+    }
+
+    fn bitwise(self, other: BigUint, op: BitOperation, count: i64) -> BigUint {
+        let mut result = BigUint.with_len(count)
+        let mut i = 0
+        while i < count {
+            result.put(i, bit_word(self.word(i), other.word(i), op))
+            i += 1
+        }
+        return result.normalize()
+    }
+
+    pub fn bit_and(self, other: BigUint) -> BigUint {
+        let count = if self.count < other.count { self.count } else { other.count }
+        return self.bitwise(other, BitOperation.And, count)
+    }
+
+    pub fn bit_or(self, other: BigUint) -> BigUint {
+        return self.bitwise(other, BitOperation.Or, more_limbs(self, other))
+    }
+
+    pub fn bit_xor(self, other: BigUint) -> BigUint {
+        return self.bitwise(other, BitOperation.Xor, more_limbs(self, other))
+    }
+
+    // Invert the low width bits and truncate any higher bits.
+    pub fn bit_not(self, width: i64) -> BigUint {
+        assert(width >= 0)
+        let tail = width % 32
+        let words = width / 32
+        let count = words + (if tail == 0 { 0 } else { 1 })
+        let mut result = BigUint.with_len(count)
+        let mut i = 0
+        while i < words {
+            result.put(i, ~self.word(i))
+            i += 1
+        }
+        if tail != 0 {
+            let mask: u32 = (1 << tail) - 1
+            result.put(words, ~self.word(words) & mask)
+        }
+        return result.normalize()
+    }
+
+    pub fn from_str(text: String) -> Result[BigUint, BigIntErr] {
+        let start = if text.len > 0 && text[0] == 43 { 1 } else { 0 }
+        return parse_magnitude(text, start, 10)
+    }
+
+    pub fn from_hex(text: String) -> Result[BigUint, BigIntErr] {
+        let start = if text.len > 0 && text[0] == 43 { 1 } else { 0 }
+        return parse_magnitude(text, skip_hex_prefix(text, start), 16)
+    }
+
+    pub fn to_str(self) -> String { return self.format_radix(10, false) }
+
+    pub fn to_hex(self) -> String { return self.format_radix(16, false) }
+
+    fn format_radix(self, radix: u64, negative: bool) -> String {
+        if self.is_zero() { return "0" }
+        let mut remaining = self.clone()
+        let digits = Vec[u8].with_capacity(self.bit_len() / (if radix == 16 { 4 } else { 3 }) + 1)
+        defer { digits.release() }
+        while !remaining.is_zero() {
+            let digit = remaining.div_small(radix)
+            digits.push(builtin.truncate[u8](if digit < 10 { 48 + digit } else { 87 + digit }))
+        }
+        remaining.release()
+        let buffer = unsafe { keel_buf_new() }
+        defer { unsafe { keel_buf_free(buffer) } }
+        if negative { unsafe { keel_buf_push_byte(buffer, 45) } }
+        let mut i = digits.len()
+        while i > 0 {
+            i -= 1
+            unsafe { keel_buf_push_byte(buffer, builtin.to[i64](digits.index_get(i))) }
+        }
+        return unsafe { keel_buf_as_str(buffer) } + ""
+    }
+
+    pub fn mod_pow(self, exponent: BigUint, modulus: BigUint) -> Result[BigUint, BigIntErr] {
+        if modulus.is_zero() { return Err(BigIntErr.DivisionByZero) }
+        let mut result = try BigUint.one().mod(modulus)
+        let mut base = try self.mod(modulus)
+        let bits = exponent.bit_len()
+        let mut i = 0
+        while i < bits {
+            if exponent.bit(i) != 0 {
+                let next = try multiply_mod(result, base, modulus)
+                result.release()
+                result = next
+            }
+            i += 1
+            if i < bits {
+                let squared = try multiply_mod(base, base, modulus)
+                base.release()
+                base = squared
+            }
+        }
+        base.release()
+        return Ok(result)
+    }
+}
+
+fn multiply_mod(a: BigUint, b: BigUint, modulus: BigUint) -> Result[BigUint, BigIntErr] {
+    let product = a.mul(b)
+    defer { product.release() }
+    return product.mod(modulus)
+}
+
+fn skip_hex_prefix(text: String, start: i64) -> i64 {
+    if text.len - start >= 2 && text[start] == 48 && (text[start + 1] == 120 || text[start + 1] == 88) {
+        return start + 2
+    }
+    return start
+}
+
+fn parse_magnitude(text: String, start: i64, radix: u64) -> Result[BigUint, BigIntErr] {
+    if start == text.len { return Err(BigIntErr.InvalidSyntax) }
+    let mut result = BigUint.zero()
+    let mut i = start
+    while i < text.len {
+        let ch = text[i]
+        let digit: u64 = if ch >= 48 && ch <= 57 { builtin.to[u64](ch - 48) }
+            else if ch >= 97 && ch <= 102 { builtin.to[u64](ch - 87) }
+            else if ch >= 65 && ch <= 70 { builtin.to[u64](ch - 55) }
+            else { 16 }
+        if digit >= radix {
+            result.release()
+            return Err(BigIntErr.InvalidSyntax)
+        }
+        result.mul_add_small(radix, digit)
+        i += 1
+    }
+    return Ok(result)
+}
+
+fn signed(magnitude: BigUint, negative: bool) -> BigInt {
+    return BigInt { magnitude: magnitude, negative: negative && !magnitude.is_zero() }
+}
+
+fn sign_mask(negative: bool) -> u32 {
+    return if negative { 0xffffffff } else { 0 }
+}
+
+fn twos_word(word: u32, mask: u32, carry: u64) -> u64 {
+    return builtin.to[u64](word ^ mask) + carry
+}
+
+impl BigInt {
+    @no_alloc
+    pub fn from_u64(value: u64) -> BigInt {
+        return BigInt { magnitude: BigUint.from_u64(value), negative: false }
+    }
+
+    @no_alloc
+    pub fn from_i64(value: i64) -> BigInt {
+        let bits = builtin.bitcast[u64](value)
+        let magnitude = if value < 0 { (~bits).wrapping_add(1) } else { bits }
+        return BigInt { magnitude: BigUint.from_u64(magnitude), negative: value < 0 }
+    }
+
+    pub fn from_str(text: String) -> Result[BigInt, BigIntErr] {
+        let negative = text.len > 0 && text[0] == 45
+        let start = if negative || (text.len > 0 && text[0] == 43) { 1 } else { 0 }
+        return Ok(signed(try parse_magnitude(text, start, 10), negative))
+    }
+
+    pub fn from_hex(text: String) -> Result[BigInt, BigIntErr] {
+        let negative = text.len > 0 && text[0] == 45
+        let start = if negative || (text.len > 0 && text[0] == 43) { 1 } else { 0 }
+        return Ok(signed(try parse_magnitude(text, skip_hex_prefix(text, start), 16), negative))
+    }
+
+    pub fn to_str(self) -> String { return self.magnitude.format_radix(10, self.negative) }
+
+    pub fn to_hex(self) -> String { return self.magnitude.format_radix(16, self.negative) }
+
+    pub fn release(self) -> void { self.magnitude.release() }
+
+    pub fn clone(self) -> BigInt { return signed(self.magnitude.clone(), self.negative) }
+
+    pub fn is_zero(self) -> bool { return self.magnitude.is_zero() }
+
+    pub fn is_negative(self) -> bool { return self.negative }
+
+    pub fn neg(self) -> BigInt { return signed(self.magnitude.clone(), !self.negative) }
+
+    pub fn abs(self) -> BigUint { return self.magnitude.clone() }
+
+    pub fn cmp(self, other: BigInt) -> i64 {
+        if self.negative != other.negative {
+            return if self.negative { -1 } else { 1 }
+        }
+        let comparison = self.magnitude.cmp(other.magnitude)
+        return if self.negative { -comparison } else { comparison }
+    }
+
+    pub fn eq(self, other: BigInt) -> bool { return self.cmp(other) == 0 }
+
+    fn combine(self, other: BigInt, other_negative: bool) -> BigInt {
+        if self.negative == other_negative {
+            return signed(self.magnitude.add(other.magnitude), self.negative)
+        }
+        if self.magnitude.cmp(other.magnitude) >= 0 {
+            return signed(self.magnitude.difference(other.magnitude), self.negative)
+        }
+        return signed(other.magnitude.difference(self.magnitude), other_negative)
+    }
+
+    pub fn add(self, other: BigInt) -> BigInt { return self.combine(other, other.negative) }
+
+    pub fn sub(self, other: BigInt) -> BigInt { return self.combine(other, !other.negative) }
+
+    pub fn mul(self, other: BigInt) -> BigInt {
+        return signed(self.magnitude.mul(other.magnitude), self.negative != other.negative)
+    }
+
+    // Quotient truncates toward zero, and the remainder has the dividend's sign.
+    pub fn div_rem(self, divisor: BigInt) -> Result[(BigInt, BigInt), BigIntErr] {
+        let (quotient, remainder) = try self.magnitude.div_rem(divisor.magnitude)
+        return Ok((signed(quotient, self.negative != divisor.negative), signed(remainder, self.negative)))
+    }
+
+    // Euclidean modulus in [0, |modulus|).
+    pub fn mod(self, modulus: BigInt) -> Result[BigInt, BigIntErr] {
+        return Ok(signed(try self.mod_magnitude(modulus.magnitude), false))
+    }
+
+    fn mod_magnitude(self, modulus: BigUint) -> Result[BigUint, BigIntErr] {
+        let remainder = try self.magnitude.mod(modulus)
+        if self.negative && !remainder.is_zero() {
+            let positive = modulus.difference(remainder)
+            remainder.release()
+            return Ok(positive)
+        }
+        return Ok(remainder)
+    }
+
+    pub fn mod_pow(self, exponent: BigUint, modulus: BigInt) -> Result[BigInt, BigIntErr] {
+        let base = try self.mod_magnitude(modulus.magnitude)
+        defer { base.release() }
+        return Ok(signed(try base.mod_pow(exponent, modulus.magnitude), false))
+    }
+
+    pub fn shl(self, bits: i64) -> BigInt { return signed(self.magnitude.shl(bits), self.negative) }
+
+    // Arithmetic right shift, including sign extension past the highest limb.
+    pub fn shr(self, bits: i64) -> BigInt {
+        let mut magnitude = self.magnitude.shr(bits)
+        if self.negative && self.magnitude.has_low_bits(bits) { magnitude.mul_add_small(1, 1) }
+        return signed(magnitude, self.negative)
+    }
+
+    // Signed bitwise operations use infinite two's complement.
+    fn bitwise(self, other: BigInt, op: BitOperation) -> BigInt {
+        let a_mask = sign_mask(self.negative)
+        let b_mask = sign_mask(other.negative)
+        let out_mask = bit_word(a_mask, b_mask, op)
+        let mut a_carry: u64 = builtin.to[u64](a_mask & 1)
+        let mut b_carry: u64 = builtin.to[u64](b_mask & 1)
+        let mut out_carry: u64 = builtin.to[u64](out_mask & 1)
+        let count = more_limbs(self.magnitude, other.magnitude)
+        let mut result = BigUint.with_len(count)
+        let mut i = 0
+        while i < count {
+            let a = twos_word(self.magnitude.word(i), a_mask, a_carry)
+            let b = twos_word(other.magnitude.word(i), b_mask, b_carry)
+            let word = bit_word(builtin.truncate[u32](a), builtin.truncate[u32](b), op)
+            let magnitude = twos_word(word, out_mask, out_carry)
+            result.put(i, builtin.truncate[u32](magnitude))
+            a_carry = a >> 32
+            b_carry = b >> 32
+            out_carry = magnitude >> 32
+            i += 1
+        }
+        if out_carry != 0 { result.append(builtin.truncate[u32](out_carry)) }
+        return signed(result.normalize(), out_mask != 0)
+    }
+
+    pub fn bit_and(self, other: BigInt) -> BigInt { return self.bitwise(other, BitOperation.And) }
+
+    pub fn bit_or(self, other: BigInt) -> BigInt { return self.bitwise(other, BitOperation.Or) }
+
+    pub fn bit_xor(self, other: BigInt) -> BigInt { return self.bitwise(other, BitOperation.Xor) }
+
+    pub fn bit_not(self) -> BigInt { return self.bit_xor(BigInt.from_i64(-1)) }
+}
