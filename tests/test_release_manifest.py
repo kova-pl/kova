@@ -4,6 +4,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github/workflows/release.yml"
+NIGHTLY_WORKFLOW = ROOT / ".github/workflows/nightly.yml"
 VERSION = "v0.4.4"
 COMMIT = "0123456789abcdef0123456789abcdef01234567"
 REPOSITORY = "kova-pl/kova"
@@ -323,6 +324,60 @@ class ManifestTests(unittest.TestCase):
 
 
 class LayoutTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("bash"), "bash is required")
+    def test_nightly_plan_accepts_legacy_and_minute_stamps(self):
+        script = extract_step("Resolve the UTC nightly date and version", NIGHTLY_WORKFLOW)
+        head = subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip()
+
+        def resolve(requested):
+            with tempfile.NamedTemporaryFile(delete=False) as output:
+                output_path = output.name
+            self.addCleanup(Path(output_path).unlink, missing_ok=True)
+            environment = dict(
+                os.environ,
+                REQUESTED_DATE_STAMP=requested,
+                BASE_VERSION="v0.4.5",
+                GITHUB_OUTPUT=output_path,
+            )
+            environment.pop("BASH_ENV", None)
+            result = subprocess.run(
+                ["bash", "-c", script], cwd=ROOT, env=environment,
+                capture_output=True, text=True,
+            )
+            values = {}
+            for line in Path(output_path).read_text().splitlines():
+                key, value = line.split("=", 1)
+                values[key] = value
+            return result, values
+
+        for stamp in ("20261209", "202612091435"):
+            with self.subTest(stamp=stamp):
+                result, values = resolve(stamp)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(values, {
+                    "date-stamp": stamp,
+                    "version": f"v0.4.5-nightly.{stamp}",
+                    "dated-tag": f"nightly-{stamp}",
+                    "semver-tag": f"v0.4.5-nightly.{stamp}",
+                    "source-commit": head,
+                    "source-date-epoch": subprocess.check_output(
+                        ["git", "-C", str(ROOT), "show", "-s", "--format=%ct", head],
+                        text=True,
+                    ).strip(),
+                })
+
+        for stamp in ("20260230", "202602301200", "20261340",
+                      "202612092400", "202612091260"):
+            with self.subTest(stamp=stamp):
+                result, _ = resolve(stamp)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("not a valid UTC calendar date and time",
+                              result.stdout + result.stderr)
+
+        result, _ = resolve("2026120914")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("must use YYYYMMDDHHMM or YYYYMMDD", result.stdout + result.stderr)
+
     def test_packagers_emit_only_single_track_kova_sdk_layout(self):
         self.assertFalse((ROOT / "scripts/publish_compiler_aliases.py").exists())
         shell = (ROOT / "scripts/package_release.sh").read_text()
@@ -504,8 +559,8 @@ class LayoutTests(unittest.TestCase):
         self.assertIn("must match the commit", result.stdout + result.stderr)
 
 
-def extract_step(name):
-    lines = WORKFLOW.read_text().splitlines()
+def extract_step(name, workflow=WORKFLOW):
+    lines = workflow.read_text().splitlines()
     start = lines.index(f"      - name: {name}")
     run = next(index for index in range(start + 1, len(lines))
                if lines[index] == "        run: |")

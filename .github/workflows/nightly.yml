@@ -6,7 +6,7 @@ name: Nightly pre-release
   workflow_dispatch:
     inputs:
       date_stamp:
-        description: Optional UTC date stamp (YYYYMMDD) for a manual rerun
+        description: Optional UTC timestamp (YYYYMMDDHHMM or YYYYMMDD) for a manual rerun
         required: false
         type: string
 
@@ -45,21 +45,29 @@ jobs:
           REQUESTED_DATE_STAMP: ${{ inputs.date_stamp }}
           BASE_VERSION: ${{ env.NIGHTLY_BASE_VERSION }}
         run: |
+          set -euo pipefail
           if [[ -n "$REQUESTED_DATE_STAMP" ]]; then
             date_stamp=$REQUESTED_DATE_STAMP
           else
-            date_stamp=$(date -u +%Y%m%d)
+            date_stamp=$(date -u +%Y%m%d%H%M)
           fi
-          if [[ ! "$date_stamp" =~ ^[0-9]{8}$ ]]; then
-            echo '::error::nightly date_stamp must use YYYYMMDD.'
-            exit 1
-          fi
-          normalized=$(date -u -d "$date_stamp" +%Y%m%d 2>/dev/null ||
-            date -u -j -f "%Y%m%d" "$date_stamp" +%Y%m%d 2>/dev/null || true)
-          if [[ "$normalized" != "$date_stamp" ]]; then
-            echo '::error::nightly date_stamp is not a valid calendar date.'
-            exit 1
-          fi
+          python3 - "$date_stamp" <<'PY'
+          import datetime
+          import re
+          import sys
+
+          stamp = sys.argv[1]
+          if re.fullmatch(r"[0-9]{8}", stamp):
+              stamp_format = "%Y%m%d"
+          elif re.fullmatch(r"[0-9]{12}", stamp):
+              stamp_format = "%Y%m%d%H%M"
+          else:
+              sys.exit("nightly date_stamp must use YYYYMMDDHHMM or YYYYMMDD.")
+          try:
+              datetime.datetime.strptime(stamp, stamp_format)
+          except ValueError:
+              sys.exit("nightly date_stamp is not a valid UTC calendar date and time.")
+          PY
           if [[ "$BASE_VERSION" != v0.4.5 ]]; then
             echo '::error::Unexpected nightly base version.'
             exit 1
