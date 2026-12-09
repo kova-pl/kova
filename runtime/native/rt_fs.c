@@ -1,6 +1,7 @@
 #include "keel/runtime/rt_fs.h"
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_types.h"
+#include "keel/runtime/rt_collections.h"
 
 #include <limits.h>
 #include <stdio.h>
@@ -35,6 +36,7 @@ struct open_how {
 #define SYS_openat2 437
 #endif
 #elif defined(__APPLE__)
+#include <pthread.h>
 #include <sys/param.h>
 #endif
 #endif
@@ -318,6 +320,7 @@ enum {
     OSFS_NT_RENAME_EX = 65,
     OSFS_NT_RENAME_REPLACE = 1,
     OSFS_NT_RENAME_POSIX = 2,
+    OSFS_NT_RENAME_READ_ONLY = 64,
     OSFS_NT_DELETE = 1,
     OSFS_NT_DELETE_POSIX = 2,
     OSFS_NT_DELETE_READ_ONLY = 16,
@@ -488,7 +491,7 @@ static keel_io_err_t osfs_open_file(keel_osfs_root_t* root, osfs_handle_t parent
     (void)relative;
     bool is_dir;
     ACCESS_MASK access = write ? FILE_WRITE_DATA | FILE_APPEND_DATA : FILE_READ_DATA;
-    if (exclusive) access |= DELETE;
+    if (exclusive) access |= DELETE | FILE_WRITE_ATTRIBUTES;
     ULONG sharing = exclusive ? FILE_SHARE_READ : FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
     ULONG disposition = exclusive ? OSFS_NT_CREATE : (write ? OSFS_NT_OPEN_IF : OSFS_NT_OPEN);
     keel_io_err_t result = osfs_nt_child(root, parent, name, access, sharing, disposition,
@@ -581,7 +584,8 @@ static keel_io_err_t osfs_discard_temp(keel_osfs_root_t* root, osfs_handle_t fil
 }
 
 static keel_io_err_t osfs_replace(keel_osfs_root_t* root, osfs_handle_t file, osfs_handle_t parent,
-                                  const char* temp_name, char* relative, const char* name) {
+                                  const char* temp_name, char* relative, const char* name,
+                                  bool replace_read_only) {
     (void)relative;
     struct {
         union { BOOLEAN replace; ULONG flags; } mode;
@@ -596,6 +600,7 @@ static keel_io_err_t osfs_replace(keel_osfs_root_t* root, osfs_handle_t file, os
     rename_info.parent = temp_name ? NULL : parent;
     rename_info.name_bytes = (ULONG)((length - 1) * sizeof(wchar_t));
     rename_info.mode.flags = OSFS_NT_RENAME_REPLACE | OSFS_NT_RENAME_POSIX;
+    if (replace_read_only) rename_info.mode.flags |= OSFS_NT_RENAME_READ_ONLY;
     IO_STATUS_BLOCK io;
     NTSTATUS status = root->set_info(file, &io, &rename_info, sizeof(rename_info), OSFS_NT_RENAME_EX);
     if (status >= 0) return KEEL_IO_OK;
@@ -874,7 +879,9 @@ static keel_io_err_t osfs_discard_temp(keel_osfs_root_t* root, osfs_handle_t fil
 }
 
 static keel_io_err_t osfs_replace(keel_osfs_root_t* root, osfs_handle_t file, osfs_handle_t parent,
-                                  const char* temp_name, char* relative, const char* name) {
+                                  const char* temp_name, char* relative, const char* name,
+                                  bool replace_read_only) {
+    (void)replace_read_only;
     keel_io_err_t result = osfs_check_temp(root, file, parent, temp_name, relative, name);
     if (result != KEEL_IO_OK) return result;
     return renameat(parent, temp_name, parent, name) == 0 ? KEEL_IO_OK : osfs_error(errno);
@@ -1223,7 +1230,7 @@ int64_t keel_fs_os_rename(int64_t fs, const char* from, const char* to) {
                               OSFS_NT_OPEN, OSFS_NT_OPEN_REPARSE, &file, &is_dir);
         if (result == KEEL_IO_OK) {
             result = osfs_replace(source_walk.root, file, target_walk.parent, NULL, NULL,
-                                  target_walk.leaf);
+                                  target_walk.leaf, false);
             osfs_close(file);
         }
 #else
@@ -1425,7 +1432,7 @@ static keel_io_err_t osfs_write_atomic(void* ctx, bool read_only, keel_path_view
         result = osfs_write_from(file, 0, data, len, &count);
         if (result == KEEL_IO_OK) result = osfs_flush(file);
         if (result == KEEL_IO_OK)
-            result = osfs_replace(walk.root, file, walk.parent, name, walk.storage, walk.leaf);
+            result = osfs_replace(walk.root, file, walk.parent, name, walk.storage, walk.leaf, false);
         if (result != KEEL_IO_OK) {
             keel_io_err_t discard = osfs_discard_temp(walk.root, file, walk.parent, name,
                                                        walk.storage, walk.leaf);
@@ -1434,6 +1441,92 @@ static keel_io_err_t osfs_write_atomic(void* ctx, bool read_only, keel_path_view
         osfs_close(file);
     }
     osfs_walk_close(&walk);
+    return result;
+}
+
+/* Cache files are reconstructible. A sealed sibling on the same filesystem
+ * establishes atomic visibility without a durability barrier on every write. */
+int64_t keel_fs_os_cache_publish(int64_t fs, const char* path, const char* digest,
+                                 int64_t bytes_handle) {
+    if (!keel_cap_require(KEEL_CAP_FS_WRITE)) return KEEL_IO_PERMISSION_DENIED;
+    if (!path || !digest || strlen(digest) != 64 ||
+        strspn(digest, "0123456789abcdef") != 64) return KEEL_IO_INVALID_PATH;
+    if (!bytes_handle) return KEEL_IO_OTHER;
+    const uint8_t* data = (const uint8_t*)keel_bytes_data(bytes_handle);
+    int64_t len = keel_bytes_len(bytes_handle);
+    if (len < 0 || (len && !data) || (uint64_t)len > SIZE_MAX) return KEEL_IO_OTHER;
+
+    keel_osfs_t* handle = (keel_osfs_t*)(intptr_t)fs;
+    osfs_walk_t stage = {0}, target = {0};
+    keel_io_err_t result = osfs_walk(handle, (keel_path_view_t){path, strlen(path)}, false, &target);
+    if (result == KEEL_IO_OK)
+        result = keel_osfs_mkdir_all(handle, (keel_path_view_t){"cas/v2/tmp", 10});
+    if (result == KEEL_IO_OK)
+        result = osfs_walk(handle, (keel_path_view_t){"cas/v2/tmp/stage", 16}, false, &stage);
+    if (result != KEEL_IO_OK) goto done;
+
+    unsigned long long pid, tid = 0;
+#if defined(_WIN32)
+    pid = GetCurrentProcessId();
+    tid = GetCurrentThreadId();
+#else
+    pid = (unsigned long long)getpid();
+#if defined(__APPLE__)
+    uint64_t thread_id = 0;
+    pthread_threadid_np(NULL, &thread_id);
+    tid = thread_id;
+#elif defined(__linux__)
+    tid = (unsigned long long)syscall(SYS_gettid);
+#endif
+#endif
+    char name[128];
+    osfs_handle_t file;
+    for (int attempt = 0; attempt < OSFS_TEMP_ATTEMPTS; ++attempt) {
+        uint64_t random;
+        if (!osfs_entropy(&random)) {
+            result = KEEL_IO_OTHER;
+            break;
+        }
+        snprintf(name, sizeof(name), "%s.%llu.%llu.%016llx.tmp", digest, pid, tid,
+                 (unsigned long long)random);
+        result = osfs_open_file(stage.root, stage.parent, name, NULL, true, true, &file);
+        if (result != KEEL_IO_WOULD_BLOCK) break;
+    }
+    if (result != KEEL_IO_OK) goto done;
+
+    size_t written = 0;
+    result = osfs_write_from(file, 0, data, (size_t)len, &written);
+#if defined(_WIN32)
+    if (result == KEEL_IO_OK) {
+        FILE_BASIC_INFO info = {0};
+        info.FileAttributes = FILE_ATTRIBUTE_READONLY;
+        if (!SetFileInformationByHandle(file, FileBasicInfo, &info, sizeof(info)))
+            result = osfs_error(GetLastError());
+    }
+    if (result == KEEL_IO_OK)
+        result = osfs_replace(target.root, file, target.parent, NULL, NULL, target.leaf, true);
+    if (result != KEEL_IO_OK) {
+        FILE_BASIC_INFO info = {0};
+        info.FileAttributes = FILE_ATTRIBUTE_NORMAL;
+        SetFileInformationByHandle(file, FileBasicInfo, &info, sizeof(info));
+        osfs_discard_temp(stage.root, file, stage.parent, name, stage.storage, stage.leaf);
+    }
+    osfs_close(file);
+#else
+    if (result == KEEL_IO_OK && fchmod(file, 0444) != 0) result = osfs_error(errno);
+    if (result == KEEL_IO_OK)
+        result = osfs_check_temp(stage.root, file, stage.parent, name, stage.storage, stage.leaf);
+    if (close(file) != 0 && result == KEEL_IO_OK) result = osfs_error(errno);
+    if (result == KEEL_IO_OK)
+        result = osfs_check_parent(target.root, target.parent, target.storage, target.leaf);
+    if (result == KEEL_IO_OK && renameat(stage.parent, name, target.parent, target.leaf) != 0)
+        result = osfs_error(errno);
+    if (result != KEEL_IO_OK) unlinkat(stage.parent, name, 0);
+#endif
+
+done:
+    osfs_walk_close(&target);
+    osfs_walk_close(&stage);
     return result;
 }
 

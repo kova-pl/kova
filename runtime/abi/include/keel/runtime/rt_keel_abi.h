@@ -162,6 +162,7 @@ int64_t keel_fs_os_mkdir_all(int64_t fs, const char* path);
 const char* keel_fs_os_temp_dir(int64_t fs);
 int64_t keel_fs_os_write_atomic(int64_t fs, const char* path, const char* content);
 int64_t keel_fs_os_write_bytes_atomic(int64_t fs, const char* path, int64_t bytes_handle);
+int64_t keel_fs_os_cache_publish(int64_t fs, const char* path, const char* digest, int64_t bytes_handle);
 const char* keel_fs_os_read_string(int64_t fs, const char* path, int64_t max_bytes);
 int64_t keel_fs_os_exists(int64_t fs, const char* path);
 int64_t keel_fs_os_is_dir(int64_t fs, const char* path);

@@ -5,7 +5,8 @@ import driver_stdio
 import runtime_abi
 import std.collections.{Vec}
 import std.bytes.{Bytes}
-import std.text.{replace_all, split_vec, starts_with}
+import std.text.{find_byte_offset, replace_all, split_vec, starts_with}
+import std.crypto.{sha256_hex}
 import std.json.{JsonBuilder}
 extern "C" fn keel_env_get(name: String) -> String
 // No process-local index: independently opened caches share the global CAS.
@@ -148,7 +149,7 @@ pub fn build_cas_put(cache: BuildCas, bytes: Bytes) -> Result[String, String] {
         Some(data) => { data.destroy(); return Ok(digest) },
         None => {},
     }
-    cache.fs.mkdir_all("cas/" + build_str_slice(digest, 0, 2)) catch { return Err("cannot create CAS shard") }; cache.fs.write_bytes_atomic(path, bytes) catch { return Err("cannot publish CAS blob") }
+    try cache.fs.publish_cache_file(path, bytes)
     return Ok(digest)
 }
 // Native cache reads fail closed: missing, oversized, unreadable, truncated
@@ -403,20 +404,41 @@ fn build_cache_parse_early(text: String) -> Result[BuildCacheEarly, String] {
 fn build_read_usage(text: String) -> Result[Vec[BuildUsedSymbols], String] {
     let record = try build_cache_parse_action(text); return Ok(record.used)
 }
+const BUILD_CACHE_RECORD_LIMIT: i64 = 1048576
+const BUILD_CACHE_RECORD_MAGIC: String = "keel.cache.v2\t"
+
 fn build_read_cache_text(cache: BuildCas, path: String) -> String {
     if !cache.fs.is_file(path) { return "" }
-    let bytes = cache.fs.read_bytes(path, 1048576) catch { return "" }; defer bytes.destroy()
+    let bytes = cache.fs.read_bytes(path, BUILD_CACHE_RECORD_LIMIT + 128) catch { return "" }
+    defer bytes.destroy()
     // Read bytes rather than the legacy C-string bridge: native early v1 may
     // ignore binary trailing lines, and action parsers must see every byte.
     let out = build_buf_new(); let mut i = 0
     while i < bytes.len() { build_buf_push_byte(out, build_byte(bytes, i)); i += 1 }
-    return build_buf_as_str(out)
+    let text = build_buf_as_str(out)
+    if !starts_with(text, BUILD_CACHE_RECORD_MAGIC) {
+        return if text.len <= BUILD_CACHE_RECORD_LIMIT { text } else { "" }
+    }
+    let end = find_byte_offset(text, "\n", 0) ?? { return "" }
+    let fields = build_cache_fields(build_str_slice(text, BUILD_CACHE_RECORD_MAGIC.len, end), 9)
+    defer fields.destroy()
+    if fields.len() != 2 { return "" }
+    let payload = build_str_slice(text, end + 1, text.len)
+    if payload.len > BUILD_CACHE_RECORD_LIMIT || fields.index_get(0) != build_i64_text(payload.len) ||
+        fields.index_get(1) != sha256_hex(path + "\n" + payload) { return "" }
+    return payload
+}
+fn build_publish_cache_text(cache: BuildCas, path: String, text: String) -> Result[void, String] {
+    if text.len > BUILD_CACHE_RECORD_LIMIT { return Err("oversized cache record") }
+    let checksum = sha256_hex(path + "\n" + text)
+    let framed = BUILD_CACHE_RECORD_MAGIC + build_i64_text(text.len) + "\t" + checksum + "\n" + text
+    let bytes = Bytes.from_str(framed) catch { return Err("cannot allocate cache record") }
+    defer bytes.destroy()
+    return cache.fs.publish_cache_file(path, bytes)
 }
 fn build_publish_record(cache: BuildCas, area: String, key: String, text: String) -> Result[void, String] {
-    if !build_digest_valid(key) || text.len > 1048576 { return Err("invalid or oversized cache record") }
-    cache.fs.mkdir_all(area + "/" + build_str_slice(key, 0, 2)) catch { return Err("cannot create action cache shard") }
-    cache.fs.write_atomic(build_cache_path(area, key), text) catch { return Err("cannot publish action cache record") }
-    return Ok(void)
+    if !build_digest_valid(key) { return Err("invalid cache record key") }
+    return build_publish_cache_text(cache, build_cache_path(area, key), text)
 }
 // A standalone action record has usage but no previous semantic fingerprint.
 // It can prove only Level 2; lookup pairs it with early metadata for Level 1.
@@ -558,6 +580,7 @@ extern "C" fn keel_fs_os_open(root: String) -> i64
 extern "C" fn keel_fs_os_mkdir_all(fs: i64, path: String) -> i64
 extern "C" fn keel_fs_os_write_atomic(fs: i64, path: String, text: String) -> i64
 extern "C" fn keel_fs_os_write_bytes_atomic(fs: i64, path: String, bytes: i64) -> i64
+extern "C" fn keel_fs_os_cache_publish(fs: i64, path: String, digest: String, bytes: i64) -> i64
 extern "C" fn keel_fs_os_read_string(fs: i64, path: String, limit: i64) -> String
 extern "C" fn keel_fs_os_is_file(fs: i64, path: String) -> i64
 extern "C" fn keel_fs_os_last_err() -> i64
@@ -576,6 +599,14 @@ impl BuildCacheFs {
         return Ok(void)
     }
     fn is_file(self, path: String) -> bool { return unsafe { keel_fs_os_is_file(self.handle, path) } != 0 }
+    fn publish_cache_file(self, path: String, bytes: Bytes) -> Result[void, String] {
+        try self.mkdir_all(path_dirname(path))
+        let staging_key = sha256_hex(path)
+        if unsafe { keel_fs_os_cache_publish(self.handle, path, staging_key, bytes.runtime_handle()) } != 0 {
+            return Err("cannot publish cache file " + path)
+        }
+        return Ok(void)
+    }
     fn write_all(self, path: String, text: String) -> Result[void, String] { return self.write_atomic(path, text) }
     fn write_atomic(self, path: String, text: String) -> Result[void, String] {
         if unsafe { keel_fs_os_write_atomic(self.handle, path, text) } != 0 { return Err("cannot write cache record") }
