@@ -62,9 +62,9 @@ import driver_effect_reports
 import driver_lsp
 import driver_lsp_semantic
 import driver_stdio
+import std.bytes.{Bytes}
 import build_engine
 import build_fetch
-import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.mem.{ArenaMgr}
 import std.text.{find_byte_offset, split_vec}
@@ -461,7 +461,9 @@ fn stage1_check_source(path: String, opts: CliOptions) -> Result[String, String]
     defer { unsafe { host_close_project(project) } }
     let arena = ArenaMgr.create(9223372036854775807)
     defer arena.destroy()
-    let encoded = with (mem: arena) {
+    let snapshot = Bytes.owned_with_capacity(0) catch { return Err("cannot retain check snapshot") }
+    defer snapshot.destroy()
+    with (mem: arena) {
         let check = || { return stage1_check_source_snapshot(path, opts, project) }
         let report = if standard_input_path(path) {
             check().0
@@ -470,10 +472,8 @@ fn stage1_check_source(path: String, opts: CliOptions) -> Result[String, String]
             let identity = cacheable_environment_fingerprint("check-source", [options, path])
             host_frontend_check(project, path, identity, check)
         }
-        Bytes.owned_from_str(report)
+        snapshot.append_str(report) catch { return Err("cannot retain check snapshot") }
     }
-    let snapshot = encoded catch { return Err("cannot retain check snapshot") }
-    defer snapshot.destroy()
     let text = snapshot.to_str() catch { return Err("invalid check snapshot") }
     return Ok(text)
 }
@@ -563,9 +563,11 @@ fn stage1_analysis(path: String) -> Result[String, String] {
 fn stage1_analysis_with_flags(path: String, flags: i64) -> Result[String, String] {
     let arena = ArenaMgr.create(9223372036854775807)
     defer arena.destroy()
-    let encoded = with (mem: arena) { Bytes.owned_from_str(stage1_analyze_snapshot(path, 0, flags)) }
-    let snapshot = encoded catch { return Err("cannot retain semantic snapshot") }
+    let snapshot = Bytes.owned_with_capacity(0) catch { return Err("cannot retain semantic snapshot") }
     defer snapshot.destroy()
+    with (mem: arena) {
+        snapshot.append_str(stage1_analyze_snapshot(path, 0, flags)) catch { return Err("cannot retain semantic snapshot") }
+    }
     let text = snapshot.to_str() catch { return Err("invalid semantic snapshot") }
     return Ok(text)
 }
@@ -578,14 +580,14 @@ fn stage1_lint_analysis(path: String, source: String) -> Result[String, String] 
     documents.push(LspDocument { uri: lsp_path_uri(path), version: 0, text: source })
     let arena = ArenaMgr.create(9223372036854775807)
     defer arena.destroy()
-    let encoded = with (mem: arena) {
+    let snapshot = Bytes.owned_with_capacity(0) catch { return Err("cannot retain semantic snapshot") }
+    defer snapshot.destroy()
+    with (mem: arena) {
         let semantic = lsp_semantic_open(path, documents)
         defer lsp_semantic_destroy(semantic)
-        Bytes.owned_from_str(stage1_lint_snapshot(semantic.state, path))
+        snapshot.append_str(stage1_lint_snapshot(semantic.state, path)) catch { return Err("cannot retain semantic snapshot") }
     }
-    let snapshot = encoded catch { return Err("cannot retain lint snapshot") }
-    defer snapshot.destroy()
-    let text = snapshot.to_str() catch { return Err("invalid lint snapshot") }
+    let text = snapshot.to_str() catch { return Err("invalid semantic snapshot") }
     return Ok(text)
 }
 
