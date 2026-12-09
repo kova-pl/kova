@@ -334,6 +334,18 @@ pub fn build(b: i64) -> i64 { 0 }
     assert executable.is_file(), executable
 
 
+def cold_legacy_wasm(compiler, env, work):
+    app = work / "wasm-legacy"
+    write(app, "keel.mod", '.{ name: "legacy_wasm" }\n')
+    for source in (ROOT / "tests/wasm/fixtures/layered/src").glob("*.keel"):
+        write(app / "src", source.name, read(source))
+    assert not (app / ".keel-cache").exists()
+    invoke(compiler, env, app, "build", WASM_TARGET, "--wasm-chunks=layered")
+    assert (app / ".keel-cache/wasm").is_dir()
+    assert (app / "keel-out/wasm/importmap.json").is_file()
+    assert not (app / ".kova-cache").exists()
+
+
 def wasm(compiler, env, work):
     app = work / "wasm"
     write(app, "mod.kova", 'Mod { name: "wasm_cutover" }\n')
@@ -353,6 +365,7 @@ def wasm(compiler, env, work):
     report = json.loads(invoke(compiler, env, app, "wasm", "size", output, "--json"))
     assert report, report
     assert_pure(work)
+    cold_legacy_wasm(compiler, env, work)
 
 
 if __name__ == "__main__":
