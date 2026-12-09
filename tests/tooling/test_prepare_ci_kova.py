@@ -13,7 +13,7 @@ from scripts import prepare_ci_kova
 
 class PrepareCiKovaTests(unittest.TestCase):
     def test_extracts_stable_and_prerelease_sdks(self):
-        for version in ("0.4.3", "0.4.5-nightly.20261208"):
+        for version in ("0.4.3", "0.4.5-nightly.20261208", "0.4.5-nightly.202612091435"):
             for target, archive_format, extension, suffix in (
                 ("linux-x86_64", "gztar", "tar.gz", ""),
                 ("windows-x86_64", "zip", "zip", ".exe"),

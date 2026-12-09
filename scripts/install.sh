@@ -9,11 +9,14 @@ asset_dir=${KOVA_ASSET_DIR:-}
 
 usage() {
     cat <<EOF
-Usage: $0 [--version <vX.Y.Z|vX.Y.Z-preview.N|rolling>] [--prefix <dir>] [--asset-dir <dir>]
+Usage: $0 [--version <vX.Y.Z|vX.Y.Z-preview.N|vX.Y.Z-nightly.YYYYMMDD[HHMM]|nightly|nightly-YYYYMMDD[HHMM]|rolling>]
+        [--prefix <dir>] [--asset-dir <dir>]
 KOVA_VERSION, KOVA_REPO, KOVA_PREFIX and KOVA_ASSET_DIR set defaults.
 Set KOVA_REPO to the public distribution repository (owner/repo).
 For local rolling installs, supply preview/index.json and a directory per release tag.
 For an exact tag, the asset directory may also contain the release files directly.
+Nightly dates use UTC and years 1900 through 2099. All nightly tags select an exact
+release by tag. The manifest supplies the semantic version used in the archive name.
 Reading the preview index or a release manifest requires Python 3.
 EOF
 }
@@ -54,15 +57,49 @@ done
 component='(0|[1-9][0-9]*)'
 tag_pattern="v$component\.$component\.$component"
 preview_pattern="$tag_pattern-preview\.[1-9][0-9]*"
-if [ "$version" != rolling ]; then
-    version=v${version#v}
+nightly_date='(19|20)[0-9]{2}(0[1-9]|1[0-2])(0[1-9]|[12][0-9]|3[01])'
+nightly_time='([01][0-9]|2[0-3])[0-5][0-9]'
+nightly_stamp="(($nightly_date$nightly_time)|$nightly_date)"
+nightly_pattern="$tag_pattern-nightly\.$nightly_stamp"
+validate_nightly_stamp() {
+    python3 - "$1" <<'PY'
+from datetime import datetime
+import re
+import sys
+
+stamp = sys.argv[1]
+stamp_format = {8: "%Y%m%d", 12: "%Y%m%d%H%M"}.get(len(stamp))
+if stamp_format is None or not re.fullmatch(r"[0-9]+", stamp):
+    sys.exit("invalid version: nightly date stamp must use YYYYMMDDHHMM or YYYYMMDD")
+try:
+    datetime.strptime(stamp, stamp_format)
+except ValueError:
+    sys.exit("invalid version: nightly date stamp is not a valid UTC calendar date and time")
+PY
+}
+case "$version" in
+    rolling|nightly) ;;
+    nightly-*) version_pattern="nightly-$nightly_stamp" ;;
+    *)
+        version=v${version#v}
+        version_pattern="($tag_pattern|$preview_pattern|$nightly_pattern)"
+        ;;
+esac
+if [ "$version" != rolling ] && [ "$version" != nightly ]; then
     case "$version" in
         *[!A-Za-z0-9.-]*) echo "error: invalid version '$version'" >&2; exit 2 ;;
     esac
-    if ! printf '%s\n' "$version" | LC_ALL=C grep -Eq "^($tag_pattern|$preview_pattern)\$"; then
+    if ! printf '%s\n' "$version" | LC_ALL=C grep -Eq "^$version_pattern\$"; then
         echo "error: invalid version '$version'" >&2
         exit 2
     fi
+    case "$version" in
+        nightly-*|*-nightly.*)
+            command -v python3 >/dev/null 2>&1 || fail "Python 3 is required to validate a nightly version"
+            stamp=${version#nightly-}
+            validate_nightly_stamp "${stamp##*-nightly.}" || exit 2
+            ;;
+    esac
 fi
 if [ -z "$asset_dir" ]; then
     case "$repo" in
@@ -169,12 +206,13 @@ fetch() {
 
 read_release_json() {
     command -v python3 >/dev/null 2>&1 || fail "Python 3 is required to read release metadata"
-    python3 - "$1" "$version" "$preview_pattern" "$platform" "${archive:-}" <<'PY'
+    python3 - "$1" "$2" "$preview_pattern" "$nightly_pattern" "$platform" <<'PY'
+from datetime import datetime
 import json
 import re
 import sys
 
-path, version, preview_pattern, platform, archive = sys.argv[1:]
+path, release_tag, preview_pattern, nightly_pattern, platform = sys.argv[1:]
 
 try:
     with open(path, encoding="utf-8") as stream:
@@ -183,7 +221,7 @@ try:
     if type(schema) is not int or schema != 1:
         raise ValueError("unsupported schema_version")
 
-    if version == "rolling":
+    if release_tag == "rolling":
         latest, versions = data["latest"], data["versions"]
         if not isinstance(versions, list) or not versions or latest != versions[0]:
             raise ValueError("latest must be the first tag in a nonempty versions array")
@@ -194,7 +232,26 @@ try:
             raise ValueError("preview build numbers must decrease")
         print(latest)
     else:
-        channel = "preview" if re.fullmatch(preview_pattern, version) else "stable"
+        version = release_tag
+        if release_tag == "nightly" or release_tag.startswith("nightly-"):
+            channel = "nightly"
+            version = data["version"]
+            if not isinstance(version, str) or not re.fullmatch(nightly_pattern, version):
+                raise ValueError(f"invalid nightly version for {release_tag}")
+            stamp = version.rsplit("-nightly.", 1)[-1]
+            stamp_format = {8: "%Y%m%d", 12: "%Y%m%d%H%M"}[len(stamp)]
+            try:
+                datetime.strptime(stamp, stamp_format)
+            except ValueError:
+                raise ValueError("nightly date stamp is not a valid UTC calendar date and time")
+            if release_tag.startswith("nightly-") and release_tag != f"nightly-{stamp}":
+                raise ValueError(f"expected nightly version matching {release_tag}")
+        elif re.fullmatch(preview_pattern, version):
+            channel = "preview"
+        elif re.fullmatch(nightly_pattern, version):
+            channel = "nightly"
+        else:
+            channel = "stable"
         if data["version"] != version or data["channel"] != channel:
             raise ValueError(f"expected {channel} release {version}")
         if not re.fullmatch(r"[0-9a-f]{40}", data["source_commit"]):
@@ -202,9 +259,10 @@ try:
         if not re.fullmatch(r"[0-9]{4}(-[0-9]{2}){2}T[0-9]{2}(:[0-9]{2}){2}Z", data["published_at"]):
             raise ValueError("invalid published_at")
         artifact = data["artifacts"][platform]
+        archive = f"kova-{version}-{platform}.tar.gz"
         if artifact["filename"] != archive or not re.fullmatch(r"[0-9a-f]{64}", artifact["sha256"]):
             raise ValueError(f"invalid artifact entry for {platform}")
-        print(artifact["sha256"])
+        print(version, artifact["sha256"])
 except (OSError, ValueError, KeyError, TypeError) as error:
     sys.exit(f"error: {path}: {error}")
 PY
@@ -219,14 +277,13 @@ if [ "$version" = rolling ]; then
     else
         fetch "https://api.github.com/repos/$repo/contents/preview/index.json" "$index" application/vnd.github.raw+json
     fi
-    version=$(read_release_json "$index")
+    version=$(read_release_json "$index" rolling)
 fi
 
-name="kova-$version-$platform"
-archive="$name.tar.gz"
-base="https://github.com/$repo/releases/download/$version"
-if [ -n "$asset_dir" ] && { [ "$rolling" = true ] || [ -d "$asset_dir/$version" ]; }; then
-    asset_dir="$asset_dir/$version"
+release_tag=$version
+base="https://github.com/$repo/releases/download/$release_tag"
+if [ -n "$asset_dir" ] && { [ "$rolling" = true ] || [ -d "$asset_dir/$release_tag" ]; }; then
+    asset_dir="$asset_dir/$release_tag"
 fi
 
 get_asset() {
@@ -238,7 +295,11 @@ get_asset() {
 }
 
 get_asset manifest.json
-manifest_digest=$(read_release_json "$tmp/manifest.json")
+manifest_release=$(read_release_json "$tmp/manifest.json" "$release_tag")
+version=${manifest_release%% *}
+manifest_digest=${manifest_release#* }
+name="kova-$version-$platform"
+archive="$name.tar.gz"
 
 get_asset SHA256SUMS.txt
 expected=$(LC_ALL=C awk -v name="$archive" '

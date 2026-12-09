@@ -2,7 +2,10 @@
 .SYNOPSIS
 Installs the Windows x64 Kova SDK release.
 .DESCRIPTION
-Use -Version with vX.Y.Z, vX.Y.Z-preview.N, or rolling. The default is v0.4.3.
+Use -Version with vX.Y.Z, vX.Y.Z-preview.N, vX.Y.Z-nightly.YYYYMMDD[HHMM],
+nightly, nightly-YYYYMMDD[HHMM], or rolling. The default is v0.4.3.
+Nightly dates use UTC and years 1900 through 2099. All nightly tags select an exact
+release by tag. The manifest supplies the semantic version used in the archive name.
 KOVA_VERSION, KOVA_REPO, KOVA_PREFIX and KOVA_ASSET_DIR set defaults.
 Set KOVA_REPO to the public distribution repository (owner/repo).
 For local rolling installs, supply preview/index.json and a directory per release tag.
@@ -38,11 +41,38 @@ $repo = Get-InstallDefault 'REPO' 'kova-pl/kova'
 $component = '(0|[1-9][0-9]*)'
 $tagPattern = "v$component\.$component\.$component"
 $previewPattern = "\A$tagPattern-preview\.[1-9][0-9]*\z"
+$nightlyDate = '(19|20)[0-9]{2}(0[1-9]|1[0-2])(0[1-9]|[12][0-9]|3[01])'
+$nightlyTime = '([01][0-9]|2[0-3])[0-5][0-9]'
+$nightlyStamp = "(($nightlyDate$nightlyTime)|$nightlyDate)"
+$nightlyPattern = "\A$tagPattern-nightly\.$nightlyStamp\z"
+$nightlyAlias = $Version -ceq 'nightly' -or $Version -cmatch '\Anightly-'
 $rolling = $Version -ceq 'rolling'
-if (-not $rolling) {
+
+function Assert-NightlyStamp([string]$Stamp) {
+    $stampFormat = if ($Stamp.Length -eq 12) { 'yyyyMMddHHmm' } else { 'yyyyMMdd' }
+    $parsed = [datetime]::MinValue
+    if (-not [datetime]::TryParseExact($Stamp, $stampFormat,
+            [Globalization.CultureInfo]::InvariantCulture,
+            [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$parsed)) {
+        throw "Invalid version: nightly date stamp '$Stamp' is not a valid UTC calendar date and time."
+    }
+}
+
+if ($nightlyAlias) {
+    if ($Version -cne 'nightly') {
+        if ($Version -cnotmatch "\Anightly-$nightlyStamp\z") {
+            throw "Invalid version '$Version'."
+        }
+        Assert-NightlyStamp ($Version.Substring('nightly-'.Length))
+    }
+}
+elseif (-not $rolling) {
     $Version = 'v' + ($Version -creplace '^v', '')
-    if ($Version -cnotmatch "\A$tagPattern(-preview\.[1-9][0-9]*)?\z") {
+    if ($Version -cnotmatch "\A$tagPattern(-preview\.[1-9][0-9]*|-nightly\.$nightlyStamp)?\z") {
         throw "Invalid version '$Version'."
+    }
+    if ($Version -cmatch $nightlyPattern) {
+        Assert-NightlyStamp (($Version -split '-nightly\.', 2)[1])
     }
 }
 if (-not $AssetDir) {
@@ -178,19 +208,37 @@ try {
         $Version = $index.latest
     }
 
-    $name = "kova-$Version-$platform"
-    $archiveName = "$name.zip"
-    $base = "https://github.com/$repo/releases/download/$Version"
+    $releaseTag = $Version
+    $base = "https://github.com/$repo/releases/download/$releaseTag"
     if ($AssetDir) {
-        $releaseDir = Join-Path $AssetDir $Version
+        $releaseDir = Join-Path $AssetDir $releaseTag
         if ($rolling -or (Test-Path -LiteralPath $releaseDir -PathType Container)) {
             $AssetDir = $releaseDir
         }
     }
 
-    $channel = if ($Version -cmatch $previewPattern) { 'preview' } else { 'stable' }
+    if ($Version -cmatch $previewPattern) {
+        $channel = 'preview'
+    }
+    elseif ($nightlyAlias -or $Version -cmatch $nightlyPattern) {
+        $channel = 'nightly'
+    }
+    else {
+        $channel = 'stable'
+    }
     Receive-Asset 'manifest.json'
     $manifest = Read-ReleaseJson (Join-Path $work 'manifest.json')
+    if ($nightlyAlias) {
+        if ($manifest.version -isnot [string] -or $manifest.version -cnotmatch $nightlyPattern) {
+            throw "Invalid nightly version for $releaseTag in manifest.json."
+        }
+        $stamp = ($manifest.version -split '-nightly\.', 2)[1]
+        Assert-NightlyStamp $stamp
+        if ($releaseTag -cne 'nightly' -and $releaseTag -cne "nightly-$stamp") {
+            throw "Expected nightly version matching $releaseTag in manifest.json."
+        }
+        $Version = $manifest.version
+    }
     if ($manifest.version -isnot [string] -or $manifest.version -cne $Version -or
         $manifest.channel -isnot [string] -or $manifest.channel -cne $channel -or
         $manifest.source_commit -isnot [string] -or $manifest.source_commit -cnotmatch '\A[0-9a-f]{40}\z' -or
@@ -199,6 +247,8 @@ try {
         $manifest.artifacts -isnot [pscustomobject]) {
         throw "Invalid manifest.json for $channel release $Version."
     }
+    $name = "kova-$Version-$platform"
+    $archiveName = "$name.zip"
     $artifact = $manifest.artifacts.$platform
     if ($artifact.filename -isnot [string] -or $artifact.filename -cne $archiveName -or
         $artifact.sha256 -isnot [string] -or $artifact.sha256 -cnotmatch '\A[0-9a-f]{64}\z') {

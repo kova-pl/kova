@@ -15,6 +15,11 @@ import zipfile
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 STABLE = "v1.2.3"
 PREVIEW = "v1.2.3-preview.42"
+NIGHTLY_STAMPS = (
+    "v1.2.3-nightly.20261209", "v1.2.3-nightly.202612091435", "v1.2.3-nightly.202402292359",
+    "v1.2.3-nightly.19000101", "v1.2.3-nightly.190001010000",
+    "v1.2.3-nightly.20991231", "v1.2.3-nightly.209912312359",
+)
 POWERSHELL = shutil.which("pwsh") or shutil.which("powershell")
 ENV_KEYS = ("VERSION", "PREFIX", "ASSET_DIR", "REPO")
 
@@ -55,10 +60,11 @@ def write_release(directory, tag, target, *, omit_runtime=False, extra_files=Non
                 member.size = len(contents)
                 package.addfile(member, io.BytesIO(contents))
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    channel = "preview" if "-preview." in tag else "nightly" if "-nightly." in tag else "stable"
     (directory / "manifest.json").write_text(
         json.dumps({
             "schema_version": 1,
-            "channel": "preview" if "-preview." in tag else "stable",
+            "channel": channel,
             "version": tag,
             "source_commit": "1" * 40,
             "published_at": "2026-01-01T00:00:00Z",
@@ -176,6 +182,47 @@ class InstallerCases:
                         KOVA_PREFIX=str(self.root / "wrong prefix"))
         self.invoke(*self.flags(PREVIEW))
         self.assert_installed()
+
+    def test_nightly_tags_with_legacy_and_minute_stamps(self):
+        for tag in NIGHTLY_STAMPS:
+            with self.subTest(tag=tag), tempfile.TemporaryDirectory() as tmp:
+                prefix = Path(tmp) / "nightly prefix"
+                write_release(self.assets, tag, self.target)
+                self.env.update(KOVA_VERSION=tag, KOVA_PREFIX=str(prefix))
+                self.invoke()
+                for name in (self.compiler, self.companion, "lib/libkeel_rt.a"):
+                    self.assertTrue((prefix / name).is_file(), name)
+
+    def test_invalid_nightly_stamps_are_rejected(self):
+        for stamp in ("202602301200", "202612092400", "202612091260",
+                      "210001012359", "189912312359"):
+            for tag in (f"v1.2.3-nightly.{stamp}", f"nightly-{stamp}"):
+                with self.subTest(tag=tag):
+                    self.env["KOVA_VERSION"] = tag
+                    self.invoke(error="invalid version")
+                    self.assertFalse(self.prefix.exists())
+
+    def test_nightly_aliases_resolve_manifest_version(self):
+        aliases = [("nightly", NIGHTLY_STAMPS[1])]
+        aliases.extend((f"nightly-{tag.rsplit('.', 1)[1]}", tag) for tag in NIGHTLY_STAMPS)
+        for alias, version in aliases:
+            with self.subTest(alias=alias):
+                archive = write_release(self.assets / alias, version, self.target)
+                output = self.invoke(*self.flags(alias))
+                self.assertIn(f"Reading {archive.name} for {version}", output)
+                self.assert_installed()
+
+    def test_nightly_aliases_reject_invalid_manifest_versions(self):
+        for alias, version, error in (
+            ("nightly", PREVIEW, "invalid nightly version"),
+            ("nightly", "v1.2.3-nightly.210001012359", "invalid nightly version"),
+            ("nightly", "v1.2.3-nightly.202302292359", "nightly date stamp"),
+            ("nightly-20261209", NIGHTLY_STAMPS[1], "expected nightly version matching"),
+        ):
+            with self.subTest(alias=alias, version=version):
+                write_release(self.assets / alias, version, self.target)
+                self.invoke(*self.flags(alias), error=error)
+                self.assertFalse(self.prefix.exists())
 
     def test_rolling_resolves_preview(self):
         write_release(self.assets / PREVIEW, PREVIEW, self.target)
