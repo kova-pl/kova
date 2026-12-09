@@ -1,6 +1,5 @@
 """Verify the cache wiring and fresh bootstrap gates in GitHub Actions."""
 
-from fnmatch import fnmatchcase
 import json
 import os
 import re
@@ -33,6 +32,28 @@ OBJECT_DIR = "${{ runner.temp }}/kova-ci-objects"
 
 def load_workflow(path):
     return yaml.safe_load(path.read_text(encoding="utf-8"))
+
+
+def _github_path_matches(path: str, pattern: str) -> bool:
+    regex = []
+    index = 0
+    while index < len(pattern):
+        if pattern.startswith("**/", index):
+            regex.append(r"(?:.*/)?")
+            index += 3
+        elif pattern.startswith("**", index):
+            regex.append(r".*")
+            index += 2
+        elif pattern[index] == "*":
+            regex.append(r"[^/]*")
+            index += 1
+        elif pattern[index] == "?":
+            regex.append(r"[^/]")
+            index += 1
+        else:
+            regex.append(re.escape(pattern[index]))
+            index += 1
+    return re.fullmatch("".join(regex), path) is not None
 
 
 @unittest.skipIf(yaml is None, "PyYAML is required to validate workflow aliases and jobs")
@@ -130,12 +151,15 @@ class WorkflowCacheTests(unittest.TestCase):
         paths = load_workflow(WORKFLOWS / "ci-cache-warm.yml")["on"]["push"]["paths"]
         for root in ci_cache_helper.NATIVE_SOURCE_ROOTS:
             for suffix in ci_cache_helper.NATIVE_SOURCE_SUFFIXES:
-                sample = f"{root}/sub/probe{suffix}"
                 with self.subTest(root=root, suffix=suffix):
-                    self.assertTrue(
-                        any(fnmatchcase(sample, pattern) for pattern in paths),
-                        f"{sample} does not match the cache warmer path filter",
-                    )
+                    for sample in (f"{root}/probe{suffix}", f"{root}/sub/probe{suffix}"):
+                        self.assertTrue(
+                            any(_github_path_matches(sample, pattern) for pattern in paths),
+                            f"{sample} does not match the cache warmer path filter",
+                        )
+        for sample in ("tests/notes.md", "tests/sub/notes.py"):
+            self.assertFalse(any(_github_path_matches(sample, pattern) for pattern in paths))
+        self.assertFalse(_github_path_matches("tests/sub/a.c", "tests/*.c"))
 
     def test_only_the_mac_warmer_admission_job_reads_actions(self):
         ci = load_workflow(WORKFLOWS / "ci.yml")
