@@ -1,15 +1,20 @@
-//! KOV-1318 (S1-5): Pure-Kova production Wait Core (C-ABI hinge) & CleanupReserve admission bypass.
-//! Triple ABA-resistant identity `(resource_gen, wait_token, in_flight_op_id)`,
-//! linearized wake-before-park resolution, single terminal state settlement, and zero fast-path tax.
+//! Native wait ledger. The slot owns logical settlement and the backend reference.
+//! The caller owns storage lifetime, result publication, and OS notification.
 
 package rt.sync.wait_core
 
-pub const WAIT_STATE_IDLE: i32 = 0
-pub const WAIT_STATE_PRE_WOKEN: i32 = 1
+import rt.atomic.{atomic_cmpxchg_u32_raw, atomic_load_u32, atomic_store_u32}
+
+pub const WAIT_STATE_EMPTY: i32 = 0
+pub const WAIT_STATE_IDLE: i32 = 1
 pub const WAIT_STATE_PARKED: i32 = 2
 pub const WAIT_STATE_COMPLETED: i32 = 3
 pub const WAIT_STATE_TIMED_OUT: i32 = 4
 pub const WAIT_STATE_CANCELED: i32 = 5
+
+// I/O completion either wins delivery or only discharges the backend reference.
+pub const WAIT_IO_DELIVER: i32 = 1
+pub const WAIT_IO_QUIESCED: i32 = 2
 
 pub const ADMIT_OK: i32 = 0
 pub const ADMIT_OVERLOADED: i32 = 1
@@ -23,13 +28,17 @@ pub struct WaitIdentity {
 }
 
 @repr(.c)
-pub struct WaitSlotCore {
+pub struct WaitSlotData {
     pub identity: WaitIdentity,
     pub state: i32,
-    pub in_flight_refcount: i32,
-    pub permit_balance: i64,
-    pub hold_reason_code: u32,
-    pub event_ring_dropped: u32,
+    pub backend_pending: u32,
+}
+
+@repr(.c)
+pub struct WaitSlotCore {
+    pub gate: u32,
+    pub padding: u32,
+    pub data: WaitSlotData,
 }
 
 @repr(.c)
@@ -40,123 +49,133 @@ pub struct CleanupReserveLedger {
     pub reserve_inflight: i64,
 }
 
+// Validate the whole identity under the same gate as settlement and rearm.
+// The critical sections contain no callbacks, allocation, or OS parking.
 @no_alloc
 @no_suspend
-pub fn wait_identity_matches(a: WaitIdentity, b: WaitIdentity) -> bool {
-    return a.resource_gen == b.resource_gen &&
-        a.wait_token == b.wait_token &&
-        a.in_flight_op_id == b.in_flight_op_id
+fn lock_slot(slot: i64) -> void {
+    let addr = builtin.lossy_to[usize](slot)
+    while !atomic_cmpxchg_u32_raw(addr, 0, 1, 0) {
+        while atomic_load_u32(addr, .Relaxed) != 0 {}
+    }
+}
+
+@no_alloc
+@no_suspend
+fn unlock_slot(slot: i64) -> void {
+    atomic_store_u32(builtin.lossy_to[usize](slot), 0, .Release)
+}
+
+// Offset of data in WaitSlotCore (also asserted by the C ABI header).
+const DATA: i64 = 8
+
+@no_alloc
+@no_suspend
+fn matches(data: WaitSlotData, id: WaitIdentity) -> bool {
+    return data.state != WAIT_STATE_EMPTY &&
+        data.identity.resource_gen == id.resource_gen &&
+        data.identity.wait_token == id.wait_token &&
+        data.identity.in_flight_op_id == id.in_flight_op_id
 }
 
 @no_alloc
 @no_suspend
-pub fn wait_slot_init(slot_addr: i64, resource_gen: u64, wait_token: u64, op_id: u64) -> void {
-    if slot_addr == 0 { return }
-    unsafe {
-        ptr_store[WaitSlotCore](slot_addr, 0, WaitSlotCore {
-            identity: WaitIdentity {
-                resource_gen: resource_gen,
-                wait_token: wait_token,
-                in_flight_op_id: op_id,
-            },
-            state: WAIT_STATE_IDLE,
-            in_flight_refcount: 1,
-            permit_balance: 0,
-            hold_reason_code: 0,
-            event_ring_dropped: 0,
-        })
-    }
+fn pending(state: i32) -> bool {
+    return state == WAIT_STATE_IDLE || state == WAIT_STATE_PARKED
 }
 
-// Linearized park: resolves wake-before-park immediately without blocking.
+// Start with zeroed storage. Every episode has a unique, nonzero wait token
+// within its resource generation. A nonzero operation ID owns one backend
+// reference until the original completion arrives.
 @no_alloc
 @no_suspend
-pub fn wait_slot_park(slot_addr: i64, expected: WaitIdentity, hold_reason_code: u32) -> i32 {
-    if slot_addr == 0 { return WAIT_STATE_CANCELED }
-    let cur = unsafe { ptr_load[WaitSlotCore](slot_addr, 0) }
-    if !wait_identity_matches(cur.identity, expected) {
-        return WAIT_STATE_CANCELED
-    }
-    if cur.state == WAIT_STATE_PRE_WOKEN {
+pub fn wait_slot_init(slot: i64, id: WaitIdentity) -> bool {
+    if slot == 0 || id.wait_token == 0 { return false }
+    lock_slot(slot)
+    let cur = unsafe { ptr_load[WaitSlotData](slot + DATA, 0) }
+    let ready = !pending(cur.state) && cur.backend_pending == 0 && !matches(cur, id)
+    if ready {
         unsafe {
-            ptr_store[WaitSlotCore](slot_addr, 0, WaitSlotCore {
-                identity: cur.identity,
-                state: WAIT_STATE_COMPLETED,
-                in_flight_refcount: cur.in_flight_refcount,
-                permit_balance: cur.permit_balance,
-                hold_reason_code: 0,
-                event_ring_dropped: cur.event_ring_dropped,
-            })
-        }
-        return WAIT_STATE_COMPLETED
-    }
-    if cur.state == WAIT_STATE_COMPLETED || cur.state == WAIT_STATE_TIMED_OUT || cur.state == WAIT_STATE_CANCELED {
-        return cur.state
-    }
-    unsafe {
-        ptr_store[WaitSlotCore](slot_addr, 0, WaitSlotCore {
-            identity: cur.identity,
-            state: WAIT_STATE_PARKED,
-            in_flight_refcount: cur.in_flight_refcount,
-            permit_balance: cur.permit_balance,
-            hold_reason_code: hold_reason_code,
-            event_ring_dropped: cur.event_ring_dropped,
-        })
-    }
-    return WAIT_STATE_PARKED
-}
-
-// Single terminal state settlement: stale `(resource_gen, wait_token, in_flight_op_id)` is ignored.
-@no_alloc
-@no_suspend
-pub fn wait_slot_settle(slot_addr: i64, expected: WaitIdentity, target_state: i32) -> i32 {
-    if slot_addr == 0 { return 0 }
-    let cur = unsafe { ptr_load[WaitSlotCore](slot_addr, 0) }
-    if !wait_identity_matches(cur.identity, expected) {
-        return 0
-    }
-    if cur.state == WAIT_STATE_COMPLETED || cur.state == WAIT_STATE_TIMED_OUT || cur.state == WAIT_STATE_CANCELED {
-        return 0
-    }
-    let next_state = if cur.state == WAIT_STATE_IDLE && target_state == WAIT_STATE_COMPLETED {
-        WAIT_STATE_PRE_WOKEN
-    } else {
-        target_state
-    }
-    let next_balance = if target_state == WAIT_STATE_COMPLETED { cur.permit_balance + 1 } else { cur.permit_balance }
-    unsafe {
-        ptr_store[WaitSlotCore](slot_addr, 0, WaitSlotCore {
-            identity: cur.identity,
-            state: next_state,
-            in_flight_refcount: cur.in_flight_refcount,
-            permit_balance: next_balance,
-            hold_reason_code: 0,
-            event_ring_dropped: cur.event_ring_dropped,
-        })
-    }
-    return 1
-}
-
-// Late in-flight I/O completion after cancel/reuse: silently retires refcount without waking new occupant.
-@no_alloc
-@no_suspend
-pub fn wait_slot_retire_late_io(slot_addr: i64, op_id: u64) -> i32 {
-    if slot_addr == 0 { return 0 }
-    let cur = unsafe { ptr_load[WaitSlotCore](slot_addr, 0) }
-    let next_rc = if cur.in_flight_refcount > 0 { cur.in_flight_refcount - 1 } else { 0 }
-    if cur.identity.in_flight_op_id == op_id {
-        unsafe {
-            ptr_store[WaitSlotCore](slot_addr, 0, WaitSlotCore {
-                identity: cur.identity,
-                state: cur.state,
-                in_flight_refcount: next_rc,
-                permit_balance: cur.permit_balance,
-                hold_reason_code: cur.hold_reason_code,
-                event_ring_dropped: cur.event_ring_dropped,
+            ptr_store[WaitSlotData](slot + DATA, 0, WaitSlotData {
+                identity: id,
+                state: WAIT_STATE_IDLE,
+                backend_pending: if id.in_flight_op_id != 0 { 1 } else { 0 },
             })
         }
     }
-    return if next_rc == 0 { 1 } else { 0 }
+    unlock_slot(slot)
+    return ready
+}
+
+@no_alloc
+@no_suspend
+pub fn wait_slot_state(slot: i64, id: WaitIdentity) -> i32 {
+    if slot == 0 { return WAIT_STATE_EMPTY }
+    lock_slot(slot)
+    let cur = unsafe { ptr_load[WaitSlotData](slot + DATA, 0) }
+    unlock_slot(slot)
+    return if matches(cur, id) { cur.state } else { WAIT_STATE_EMPTY }
+}
+
+// Settlement before this call is already terminal. The OS waiter can commit
+// its park only when this call sees a matching pending episode.
+@no_alloc
+@no_suspend
+pub fn wait_slot_park(slot: i64, id: WaitIdentity) -> i32 {
+    if slot == 0 { return WAIT_STATE_EMPTY }
+    lock_slot(slot)
+    let mut cur = unsafe { ptr_load[WaitSlotData](slot + DATA, 0) }
+    let matched = matches(cur, id)
+    if matched && cur.state == WAIT_STATE_IDLE {
+        cur.state = WAIT_STATE_PARKED
+        unsafe { ptr_store[WaitSlotData](slot + DATA, 0, cur) }
+    }
+    unlock_slot(slot)
+    return if matched { cur.state } else { WAIT_STATE_EMPTY }
+}
+
+// The winner alone owns the delivery permit. The caller keeps the permit
+// whenever settlement fails, including duplicate and stale delivery.
+@no_alloc
+@no_suspend
+pub fn wait_slot_settle(slot: i64, id: WaitIdentity, state: i32) -> i32 {
+    if slot == 0 || (state != WAIT_STATE_COMPLETED &&
+        state != WAIT_STATE_TIMED_OUT && state != WAIT_STATE_CANCELED) { return 0 }
+    lock_slot(slot)
+    let mut cur = unsafe { ptr_load[WaitSlotData](slot + DATA, 0) }
+    let won = matches(cur, id) && pending(cur.state) &&
+        (state != WAIT_STATE_COMPLETED || cur.backend_pending == 0)
+    if won {
+        cur.state = state
+        unsafe { ptr_store[WaitSlotData](slot + DATA, 0, cur) }
+    }
+    unlock_slot(slot)
+    return if won { 1 } else { 0 }
+}
+
+// Only original backend completions call this. Cancellation and timeout keep
+// the backend reference intact, so a canceled operation cannot be reused or
+// reclaimed before its matching completion. A silent acknowledgment grants
+// reclamation once and never grants notification.
+@no_alloc
+@no_suspend
+pub fn wait_slot_complete_io(slot: i64, id: WaitIdentity) -> i32 {
+    if slot == 0 { return 0 }
+    lock_slot(slot)
+    let mut cur = unsafe { ptr_load[WaitSlotData](slot + DATA, 0) }
+    let mut action: i32 = 0
+    if matches(cur, id) && cur.backend_pending != 0 {
+        cur.backend_pending = 0
+        if pending(cur.state) {
+            cur.state = WAIT_STATE_COMPLETED
+            action = WAIT_IO_DELIVER
+        } else {
+            action = WAIT_IO_QUIESCED
+        }
+        unsafe { ptr_store[WaitSlotData](slot + DATA, 0, cur) }
+    }
+    unlock_slot(slot)
+    return action
 }
 
 // CleanupReserve bypass: cancellation/drain/release tasks are admitted from dedicated reserve
