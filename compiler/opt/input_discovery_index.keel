@@ -312,45 +312,33 @@ fn native_read(root: String, path: String, max_bytes: i64) -> Result[Bytes, Stri
 }
 
 @cfg(target_os: "macos", target_arch: "aarch64")
-extern "C" fn lstat(path: String, storage: *mut u8) -> i32
+extern "C" fn keel_host_lstat_raw(path: String, output: *mut HostInputStat) -> i32
 
-// Darwin arm64 struct stat through st_size (the syscall writes 144 bytes).
 @repr(.c)
-struct DarwinInputStat {
-    device: i32,
-    mode: u16,
-    links: u16,
+struct HostInputStat {
+    device: u64,
     inode: u64,
-    uid: u32,
-    gid: u32,
-    rdev: i32,
-    atime_s: i64,
-    atime_ns: i64,
-    mtime_s: i64,
-    mtime_ns: i64,
-    ctime_s: i64,
-    ctime_ns: i64,
-    birth_s: i64,
-    birth_ns: i64,
     size: i64,
+    mtime_ns: i64,
+    ctime_ns: i64,
+    mode: u32,
 }
 
 @cfg(target_os: "macos", target_arch: "aarch64")
-fn darwin_stat(path: String) -> Result[DarwinInputStat, String] {
-    let storage = Bytes.with_capacity(144) catch { return Err("cannot allocate input metadata buffer") }
+fn darwin_stat(path: String) -> Result[HostInputStat, String] {
+    let storage = Bytes.with_capacity(sizeof[HostInputStat]()) catch { return Err("cannot allocate input metadata buffer") }
     defer storage.destroy()
-    let p = storage.as_mut_ptr()
-    if unsafe { lstat(path, p) } != 0 { return Err("cannot stat input: " + path) }
-    return Ok(unsafe { *builtin.ptr_cast[*const DarwinInputStat](p) })
+    let p = unsafe { builtin.ptr_cast[*mut HostInputStat](storage.as_mut_ptr()) }
+    if unsafe { keel_host_lstat_raw(path, p) } != 0 { return Err("cannot stat input: " + path) }
+    return Ok(unsafe { *p })
 }
 
 @cfg(target_os: "macos", target_arch: "aarch64")
-fn darwin_file_stamp(file: DarwinInputStat, target: String) -> Result[InputFileStamp, String] {
+fn darwin_file_stamp(file: HostInputStat, target: String) -> Result[InputFileStamp, String] {
     if (file.mode & 0xf000) != 0x8000 { return Err("input is not a regular file: " + target) }
     return Ok(InputFileStamp {
-        target: target, device: builtin.bitcast[u64](builtin.to[i64](file.device)), inode: file.inode,
-        size: file.size, mtime_ns: file.mtime_s * 1000000000 + file.mtime_ns,
-        ctime_ns: file.ctime_s * 1000000000 + file.ctime_ns,
+        target: target, device: file.device, inode: file.inode,
+        size: file.size, mtime_ns: file.mtime_ns, ctime_ns: file.ctime_ns,
     })
 }
 
@@ -366,7 +354,7 @@ fn darwin_observe(root: String, path: String) -> Result[InputFileStamp, String] 
     let target = try native_relative_target(root, unsafe { keel_rt_host_realpath(absolute) })
     let file = if target == path { first } else { try darwin_stat(root + "/" + target) }
     let mut stamp = try darwin_file_stamp(file, target)
-    if (first.mode & 0xf000) == 0xa000 { stamp.link_ctime_ns = first.ctime_s * 1000000000 + first.ctime_ns }
+    if (first.mode & 0xf000) == 0xa000 { stamp.link_ctime_ns = first.ctime_ns }
     return Ok(stamp)
 }
 
