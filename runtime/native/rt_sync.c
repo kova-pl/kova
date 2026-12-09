@@ -537,7 +537,16 @@ static void sync_unregister(sync_waiter_t* waiter) {
     if (atomic_load_explicit(&waiter->node->done, memory_order_acquire)) return;
     sync_source_t* source = waiter->source;
     keel_os_mutex_lock(&source->gate);
-    if (!atomic_load_explicit(&waiter->node->done, memory_order_relaxed)) sync_retire(waiter);
+    if (!atomic_load_explicit(&waiter->node->done, memory_order_relaxed)) {
+        const void* owner = waiter->owner;
+        bool pump = waiter->native_predicate && waiter->node->queue == &source->queue;
+        sync_retire(waiter);
+        /* A canceled or expired native waiter can be gating its successors. */
+        if (pump) {
+            sync_pump_unlock(source, owner);
+            return;
+        }
+    }
     keel_os_mutex_unlock(&source->gate);
 }
 

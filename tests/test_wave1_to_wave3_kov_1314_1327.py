@@ -5,6 +5,7 @@ and Wave 3 (KOV-1323, KOV-1327) landed on feat/v050-breaking-compiler-syntax-upg
 from __future__ import annotations
 
 import pathlib
+import re
 import subprocess
 import unittest
 
@@ -85,6 +86,7 @@ class TestWave1ToWave3Kov1314To1327(unittest.TestCase):
         permit_pool = (ROOT / "std/sync/permit_pool.keel").read_text()
         foreign_lease = (ROOT / "std/mem/foreign_lease.keel").read_text()
         progress = (ROOT / "std/diag/progress.keel").read_text()
+        narrow_cap = (ROOT / "std/diag/narrow_cap.keel").read_text()
         sched_core = (ROOT / "runtime/sched/core.keel").read_text()
         sched_abi = (ROOT / "runtime/sched/c_abi_exports.keel").read_text()
         rt_sched = (ROOT / "runtime/native/rt_sched.c").read_text()
@@ -94,8 +96,12 @@ class TestWave1ToWave3Kov1314To1327(unittest.TestCase):
         self.assertIn("pub struct PermitPool", permit_pool)
         self.assertIn("pub fn unattributed_offheap_gap(", foreign_lease)
         self.assertIn("pub struct ProgressProvider", progress)
-        self.assertIn("pub struct ConnCap", progress)
-        self.assertIn("pub struct SharedRetryBudget", progress)
+        self.assertIn("pub struct ConnCap", narrow_cap)
+        self.assertIn("pub struct SharedRetryBudget", narrow_cap)
+        imports = re.findall(r"(?m)^import\s+std\.diag\.narrow_cap\.\{([^}]+)\}", progress)
+        self.assertEqual(len(imports), 1)
+        for handle in ("ConnCap", "SharedRetryBudget"):
+            self.assertIn(handle, [symbol.strip() for symbol in imports[0].split(",")])
         self.assertIn("pub struct UnifiedSchedCore", sched_core)
         self.assertNotIn("import std.", sched_core)
         self.assertIn('@export("keel_sched_unified_submit")', sched_abi)
