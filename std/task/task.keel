@@ -2,6 +2,7 @@
 
 package std.task
 
+import std.collections.{Vec}
 import std.err.{AnyError}
 import std.internal.opaque.{OpaqueHandle}
 import std.internal.rt.{keel_task_ambient_cancel}
@@ -453,23 +454,21 @@ pub fn scope[T](mgr: TaskMgr, deadline_ns: i64, body: fn(TaskScope) -> T) -> Res
     })
 }
 
-fn record_worker_admission(admission: []mut Option[SpawnErr], error: SpawnErr) {
-    admission[0] = Some(error)
-}
-
 // Launches a batch of workers that may depend on one another. A failed
 // admission cancels the workers already running before the scope joins them.
 pub fn __scope_workers(mgr: TaskMgr, count: i64, worker: fn(TaskScope) -> void) -> Result[void, SpawnErr] {
-    let admission: []mut Option[SpawnErr] = [None]
+    let admission = Vec[Option[SpawnErr]].with_capacity(1)
+    defer admission.destroy()
+    admission.push(None)
     scope[void](mgr, 0, |children| {
         for _ in 0..count {
             children.spawn(move || { worker(children) }) catch error {
-                record_worker_admission(admission, error)
+                admission.set(0, Some(error))
                 children.cancel()
                 return
             }
         }
-    }) catch error { return Err(admission[0] ?? error) }
+    }) catch error { return Err(admission.index_get(0) ?? error) }
     return Ok(void)
 }
 
