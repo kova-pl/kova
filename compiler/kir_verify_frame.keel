@@ -28,8 +28,20 @@ fn kir_frame_pointer_operand(line: String, start: i64) -> String {
 }
 
 fn kir_frame_pointer(line: String, start: i64) -> String {
-    let operand = find_byte_offset(line, ", ptr ", start) ?? { return "" }
-    return kir_frame_pointer_operand(line, operand + 6)
+    let mut depth = 0
+    let mut cursor = start
+    while cursor < byte_len(line) {
+        let byte = byte_at(line, cursor)
+        // Aggregate types may contain the same delimiter as the pointer operand.
+        if byte == 44 && depth == 0 && cursor + 6 <= byte_len(line) &&
+            byte_slice(line, cursor, cursor + 6) == ", ptr " {
+            return kir_frame_pointer_operand(line, cursor + 6)
+        }
+        if byte == 123 || byte == 91 || byte == 60 || byte == 40 { depth += 1 }
+        if byte == 125 || byte == 93 || byte == 62 || byte == 41 { depth -= 1 }
+        cursor += 1
+    }
+    return ""
 }
 
 fn kir_frame_derived_pointer(rhs: String) -> String {
@@ -76,12 +88,13 @@ fn kir_frame_verify_slot(blocks: Vec[KirFrameBlock], ids: HashMap[String, i64], 
         }
         let mut written = false
         for line in block.lines {
+            let sleep_arm = find_byte_offset(line, "call i32 @keel_sl_reactor_sleep_arm(", 0)
             // Only writes to the slot itself establish whole-slot initialization.
             // A derived field pointer may cover just one part of an aggregate.
             if (starts_with(line, "store ") && kir_frame_pointer(line, 6) == slot) ||
                 (source && kir_frame_call_destination(line) == slot) ||
-                (find_byte_offset(line, "call i32 @keel_sl_reactor_sleep_arm(", 0).is_some() &&
-                kir_frame_pointer(line, 0) == slot) {
+                // Parse call arguments relative to the opening parenthesis.
+                (sleep_arm.is_some() && kir_frame_pointer(line, (sleep_arm ?? 0) + 36) == slot) {
                 written = true
                 break
             }

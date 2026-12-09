@@ -65,6 +65,11 @@ fn verify_frame_fixture(assembly: String, slot: String, valid: bool) {
 }
 
 fn verify_derived_frame_pointers(root: String) {
+    assert_msg(kir_frame_pointer("load [2 x { i64, ptr }], ptr %slot", 0) == "%slot", "array pointer operand")
+    assert_msg(kir_frame_pointer("load <{ i64, ptr }>, ptr %slot", 0) == "%slot", "packed pointer operand")
+    assert_msg(kir_frame_pointer("load ptr (i64, ptr addrspace(1)), ptr %slot", 0) == "%slot", "function pointer operand")
+    assert_msg(kir_frame_pointer("call i32 @keel_sl_reactor_sleep_arm(i64 0, i64 0, i64 0, ptr %slot)",
+        36) == "%slot", "sleep argument pointer operand")
     let frame = unsafe { keel_read_file(root + "/uninitialized_source_gep_resume.ll") }
     verify_frame_fixture(frame, "%source.local", false)
     let initialized = replace_all(frame, "join:\n",
@@ -85,6 +90,18 @@ fn verify_derived_frame_pointers(root: String) {
     verify_frame_fixture(replace_all(initialized, "%bad = load i64, ptr %second", nested_load), "%source.local", true)
     verify_frame_fixture(replace_all(frame, "%source.local", "%keel.sl.local"), "%keel.sl.local", false)
     verify_frame_fixture(replace_all(initialized, "%source.local", "%keel.sl.local"), "%keel.sl.local", true)
+    // A pointer field in the type must not hide the top-level source operand.
+    let pointer_frame = replace_all(replace_all(frame, "{ i64, i64 }", "{ i64, ptr }"),
+        "%bad = load i64, ptr %second", "%bad = load ptr, ptr %second")
+    verify_frame_fixture(pointer_frame, "%source.local", false)
+    let pointer_initialized = replace_all(pointer_frame, "join:\n",
+        "join:\n  store { i64, ptr } zeroinitializer, ptr %source.local\n")
+    verify_frame_fixture(pointer_initialized, "%source.local", true)
+    let aggregate_load = replace_all(pointer_frame, "%bad = load ptr, ptr %second",
+        "%bad = load { i64, ptr }, ptr %source.local")
+    verify_frame_fixture(aggregate_load, "%source.local", false)
+    verify_frame_fixture(replace_all(aggregate_load, "join:\n",
+        "join:\n  store { i64, ptr } zeroinitializer, ptr %source.local\n"), "%source.local", true)
 }
 
 fn main() -> i64 {
