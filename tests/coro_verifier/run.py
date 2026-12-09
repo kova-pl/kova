@@ -70,14 +70,19 @@ def noop_verifier_gate(compiler, work, env, opt):
         assert not timings("").get("noop_fastpath")
 
 
-def cached_callee(compiler, work, env):
+def cached_callee(compiler, work, env, opt, scalar_view):
+    work = work / ("cached-view" if scalar_view else "cached-slice")
     project = work / "incremental"
     (project / "src" / "leaf").mkdir(parents=True)
     (project / "keel.mod").write_text('.{ name: "borrow_cache", }\n', encoding="utf-8")
-    (project / "src" / "main.keel").write_text(
-        "package borrow_cache\nimport leaf\nfn main() -> i64 {\n"
-        "    let data: [2]i64 = [41, 42]\n    let view = data[0..2]\n"
-        "    step()\n    return view[0]\n}\n", encoding="utf-8")
+    if scalar_view:
+        main = ("struct Window { value: i64 }\nfn main() -> i64 {\n"
+                "    let scalar = 41\n    let view = bind[Window](value: scalar)\n"
+                "    step()\n    return view.value\n}\n")
+    else:
+        main = ("fn main() -> i64 {\n    let data: [2]i64 = [41, 42]\n"
+                "    let view = data[0..2]\n    step()\n    return view[0]\n}\n")
+    (project / "src" / "main.keel").write_text("package borrow_cache\nimport leaf\n" + main, encoding="utf-8")
     leaf = project / "src" / "leaf" / "leaf.keel"
     prefix = 'package leaf\nextern "C" fn keel_coro_yield()\npub fn step() '
     leaf.write_text(prefix + "{}\n", encoding="utf-8")
@@ -85,7 +90,7 @@ def cached_callee(compiler, work, env):
                KEEL_NO_CACHE="0", KEEL_VERIFY_MIDEND="0", KEEL_DEBUG_FRONTEND="1",
                KEEL_GLOBAL_CACHE_DIR=str(work / "frontend-cache"))
     exe = work / ("cached.exe" if os.name == "nt" else "cached")
-    args = (compiler, "build", project, "-O0", "-o", exe)
+    args = (compiler, "build", project, f"-O{opt}", "-o", exe)
     run(*args, cwd=project, env=env)
     leaf.write_text(prefix + "{ unsafe { keel_coro_yield() } }\n", encoding="utf-8")
     result = run(*args, cwd=project, env=env, expected=1)
@@ -123,8 +128,8 @@ def public(compiler, work, opt):
                         .replace("callback: fn()", "callback: @no_suspend fn()"), encoding="utf-8")
     run(compiler, "build", indirect, *flags, "--verify-llvm", "-o", exe, env=env)
     run(exe)
-    if opt == "0":
-        cached_callee(compiler, work, env)
+    cached_callee(compiler, work, env, opt, scalar_view=False)
+    cached_callee(compiler, work, env, opt, scalar_view=True)
 
 
 if __name__ == "__main__":

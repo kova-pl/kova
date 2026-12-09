@@ -21,8 +21,8 @@ struct KirBorrowFlow {
     short: Vec[bool],
     may_suspend: HashSet[String],
     nodes: Vec[KirBorrowNode],
-    arena_values: HashSet[i64],
-    arena_bindings: HashSet[String],
+    scoped_values: HashSet[i64],
+    scoped_bindings: HashSet[String],
     break_to: i64 = -1,
     continue_to: i64 = -1,
 }
@@ -68,7 +68,7 @@ fn kir_borrow_types(st: CompilerState, kir: LkpModule) -> Vec[bool] {
 
 fn kir_borrow_temp(flow: KirBorrowFlow, id: i64) -> String {
     let ty = flow.kir.instructions.index_get(id).type_id
-    return if kir_borrow_member(flow.short, ty) || flow.arena_values.contains(id) { "%" + fmt_i64(id) } else { "" }
+    return if kir_borrow_member(flow.short, ty) || flow.scoped_values.contains(id) { "%" + fmt_i64(id) } else { "" }
 }
 
 fn kir_borrow_arena_manager(kir: LkpModule, id: i64) -> bool {
@@ -83,13 +83,13 @@ fn kir_borrow_arena_manager(kir: LkpModule, id: i64) -> bool {
         kir_borrow_arena_manager(kir, node.operands.index_get(0).index)
 }
 
-fn kir_borrow_arena_seeds(flow: KirBorrowFlow, id: i64, in_arena: bool) {
+fn kir_borrow_scoped_seeds(flow: KirBorrowFlow, id: i64, in_arena: bool) {
     let node = flow.kir.instructions.index_get(id)
     let explicit = node.opcode == "NEW_IN" || node.opcode == "new_in"
     let implicit = node.opcode == "NEW" || node.opcode == "new" || node.opcode == "TYPED_ALLOC"
-    if (in_arena && implicit) ||
+    if node.opcode == "struct_view" || (in_arena && implicit) ||
         (explicit && kir_borrow_arena_manager(flow.kir, node.operands.index_get(0).index)) {
-        let _seed = flow.arena_values.insert(id)
+        let _seed = flow.scoped_values.insert(id)
     }
     let mut active = in_arena
     for operand in node.operands {
@@ -97,28 +97,28 @@ fn kir_borrow_arena_seeds(flow: KirBorrowFlow, id: i64, in_arena: bool) {
             if flow.kir.instructions.index_get(operand.index).opcode == "mem" {
                 active = kir_borrow_arena_manager(flow.kir, operand.index)
             }
-            kir_borrow_arena_seeds(flow, operand.index, active)
+            kir_borrow_scoped_seeds(flow, operand.index, active)
         } else if operand.kind == "block" {
             let block = flow.kir.blocks.index_get(operand.index)
-            for statement in block.instructions { kir_borrow_arena_seeds(flow, statement, active) }
-            if block.tail >= 0 { kir_borrow_arena_seeds(flow, block.tail, active) }
+            for statement in block.instructions { kir_borrow_scoped_seeds(flow, statement, active) }
+            if block.tail >= 0 { kir_borrow_scoped_seeds(flow, block.tail, active) }
         }
     }
 }
 
-fn kir_borrow_arena_operand(flow: KirBorrowFlow, operand: LkpOperand) -> bool {
-    if operand.kind == "expr" { return flow.arena_values.contains(operand.index) }
-    if operand.kind == "binding" { return flow.arena_bindings.contains(operand.text) }
+fn kir_borrow_scoped_operand(flow: KirBorrowFlow, operand: LkpOperand) -> bool {
+    if operand.kind == "expr" { return flow.scoped_values.contains(operand.index) }
+    if operand.kind == "binding" { return flow.scoped_bindings.contains(operand.text) }
     if operand.kind != "block" { return false }
     let tail = flow.kir.blocks.index_get(operand.index).tail
-    return tail >= 0 && flow.arena_values.contains(tail)
+    return tail >= 0 && flow.scoped_values.contains(tail)
 }
 
-fn kir_borrow_arena_propagate(flow: KirBorrowFlow, fnc: LkpFunc) {
+fn kir_borrow_scoped_propagate(flow: KirBorrowFlow, fnc: LkpFunc) {
     let body = flow.kir.blocks.index_get(fnc.body)
-    for id in body.instructions { kir_borrow_arena_seeds(flow, id, false) }
-    if body.tail >= 0 { kir_borrow_arena_seeds(flow, body.tail, false) }
-    if flow.arena_values.len() == 0 { return }
+    for id in body.instructions { kir_borrow_scoped_seeds(flow, id, false) }
+    if body.tail >= 0 { kir_borrow_scoped_seeds(flow, body.tail, false) }
+    if flow.scoped_values.len() == 0 { return }
     let mut changed = true
     while changed {
         changed = false
@@ -126,15 +126,15 @@ fn kir_borrow_arena_propagate(flow: KirBorrowFlow, fnc: LkpFunc) {
             let node = flow.kir.instructions.index_get(id)
             let key = node.opcode
             if key == "LET" || key == "let" {
-                if kir_borrow_arena_operand(flow, node.operands.index_get(1)) &&
-                    flow.arena_bindings.insert(node.operands.index_get(2).text) { changed = true }
+                if kir_borrow_scoped_operand(flow, node.operands.index_get(1)) &&
+                    flow.scoped_bindings.insert(node.operands.index_get(2).text) { changed = true }
                 continue
             }
             if key == "SET" || key == "set" {
                 let place = node.operands.index_get(0)
-                if place.kind == "expr" && kir_borrow_arena_operand(flow, node.operands.index_get(1)) {
+                if place.kind == "expr" && kir_borrow_scoped_operand(flow, node.operands.index_get(1)) {
                     let target = flow.kir.instructions.index_get(place.index)
-                    if target.opcode == "var" && flow.arena_bindings.insert(target.operands.index_get(0).text) { changed = true }
+                    if target.opcode == "var" && flow.scoped_bindings.insert(target.operands.index_get(0).text) { changed = true }
                 }
                 continue
             }
@@ -143,9 +143,9 @@ fn kir_borrow_arena_propagate(flow: KirBorrowFlow, fnc: LkpFunc) {
             if kind != "ref" && kind != "struct" && kind != "opt" && kind != "res" &&
                 kind != "enum" && kind != "closure" && kind != "ptr" && kind != "ptr_mut" { continue }
             // Reading a scalar field copies its value. Aggregate and pointer
-            // results may still contain the arena-owned address.
+            // results can retain a view or arena-owned address.
             for arg in node.operands {
-                if kir_borrow_arena_operand(flow, arg) && flow.arena_values.insert(id) { changed = true }
+                if kir_borrow_scoped_operand(flow, arg) && flow.scoped_values.insert(id) { changed = true }
             }
         }
     }
@@ -265,7 +265,7 @@ fn kir_borrow_inst(flow: KirBorrowFlow, id: i64, next: i64, cleanup: bool) -> i6
         i -= 1
         let operand = node.operands.index_get(i)
         if operand.kind == "binding" && key == "var" &&
-            (kir_borrow_member(flow.short, operand.index) || flow.arena_bindings.contains(operand.text)) {
+            (kir_borrow_member(flow.short, operand.index) || flow.scoped_bindings.contains(operand.text)) {
             uses.push(operand.text)
         }
         if operand.kind == "expr" {
@@ -361,8 +361,8 @@ fn kir_verify_suspend_borrows(st: CompilerState, text: String, fallback: String)
     for fnc in kir.functions {
         if fnc.is_extern || !effects.may_suspend.contains(fnc.signature.name) { continue }
         let nodes = Vec[KirBorrowNode].new()
-        let arena_values = HashSet[i64].create()
-        let arena_bindings = HashSet[String].create()
+        let scoped_values = HashSet[i64].create()
+        let scoped_bindings = HashSet[String].create()
         defer {
             for node in nodes {
                 let uses = node.uses
@@ -371,12 +371,12 @@ fn kir_verify_suspend_borrows(st: CompilerState, text: String, fallback: String)
                 edges.destroy()
             }
             nodes.destroy()
-            arena_values.destroy()
-            arena_bindings.destroy()
+            scoped_values.destroy()
+            scoped_bindings.destroy()
         }
         let flow = KirBorrowFlow { kir: kir, short: short, may_suspend: effects.may_suspend, nodes: nodes,
-            arena_values: arena_values, arena_bindings: arena_bindings }
-        kir_borrow_arena_propagate(flow, fnc)
+            scoped_values: scoped_values, scoped_bindings: scoped_bindings }
+        kir_borrow_scoped_propagate(flow, fnc)
         let entry = kir_borrow_block(flow, fnc.body, -1)
         if let Some(location) = kir_borrow_live(flow, entry) {
             let file = kir.files.get(location.file_id) ?? fallback
