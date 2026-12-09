@@ -1,7 +1,7 @@
 import std.err.{isolate}
 import std.obs.{Logger, LogFields, LogLevel, with_log_fields}
 import std.sync.{Completion}
-import std.task.{Local, LocalValue, TaskMgr, cancel_current, deadline, is_cancelled, request_id, scope, trace_id}
+import std.task.{Local, LocalValue, TaskMgr, cancel_current, deadline, is_cancelled, request_id, scope, trace_id, with_cancel_shield}
 import std.time.{MonoInstant}
 import std.text.{contains}
 
@@ -154,4 +154,25 @@ fn deferred_scope_cancellation() -> void {
     })
     assert_msg(result.is_ok(), "spawning scope exited")
     assert_msg(deferred.join(0), "deferred child joined after the scope exited")
+}
+
+@test("a child can poll scope deadline cancellation before its parent joins")
+fn poll_scope_deadline() -> void {
+    let mgr = TaskMgr.isolated(1, 1)
+    defer mgr.destroy()
+    let finished = Completion.create()
+    defer finished.destroy()
+    let limit = MonoInstant.now().mono_ns + 500000000
+
+    let _ = scope[void](mgr, builtin.bitcast[i64](limit), |children| {
+        assert_msg(children.spawn(move || {
+            defer finished.complete()
+            while !is_cancelled() && MonoInstant.now().mono_ns < limit + 500000000 {}
+            assert_msg(is_cancelled(), "polling observes expiry before the parent joins")
+            assert_msg(with_cancel_shield[bool](100, || { return !is_cancelled() }),
+                       "a shield masks the expired scope deadline")
+        }).is_ok(), "polling child admitted")
+        assert_msg(finished.wait_until(builtin.bitcast[i64](limit + 3000000000)).is_ok(),
+                   "the child finishes polling before scope join")
+    })
 }

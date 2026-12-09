@@ -31,7 +31,12 @@ KEEL_WASM_ABI uint64_t keel_task_deadline_ns(void) { return 0; }
 
 KEEL_WASM_ABI bool keel_task_is_cancelled(void) {
 #if !defined(__wasm__)
-    if (keel_cancel_is_canceled(keel_task_ambient_cancel())) return true;
+    const keel_cancel_state_t* cancel = keel_task_ambient_cancel();
+    if (cancel &&
+        (keel_cancel_is_canceled(cancel) ||
+         (cancel->deadline_ns > 0 && keel_monotonic_now_ns() >= (uint64_t)cancel->deadline_ns))) {
+        return true;
+    }
 #endif
     return keel_task_is_canceled();
 }
