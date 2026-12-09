@@ -250,6 +250,37 @@ fn render_batch_smt2(bundle: VcBundle) -> String {
     return s
 }
 
+fn render_fallback_aufbv_check_smt2(bundle: VcBundle, ob_index: i64, with_proof: bool) -> String {
+    let buf = Bytes.with_capacity(2048) catch { return "" }
+    if with_proof {
+        buf.append_str("(set-option :produce-proofs true)\n") catch {}
+    }
+    buf.append_str("(set-logic AUFBV)\n") catch {}
+    let mut di = 0
+    while di < bundle.smt_decls.len() {
+        buf.append_str(bundle.smt_decls.index_get(di) + "\n") catch {}
+        di += 1
+    }
+    let mut ai = 0
+    while ai < bundle.smt_assumptions.len() {
+        buf.append_str("(assert " + bundle.smt_assumptions.index_get(ai) + ")\n") catch {}
+        ai += 1
+    }
+    let ob = bundle.obligations.index_get(ob_index)
+    let neg_expr = if ob.fallback_negated.len > 0 { ob.fallback_negated } else { ob.assertion_negated }
+    if with_proof {
+        buf.append_str("(assert " + neg_expr + ")\n(check-sat)\n(get-proof)\n") catch {}
+    } else {
+        buf.append_str("(assert " + neg_expr + ")\n(check-sat)\n") catch {}
+    }
+    let s = buf.to_str() catch {
+        buf.destroy()
+        return ""
+    }
+    buf.destroy()
+    return s
+}
+
 fn render_counterexample_smt2(bundle: VcBundle, ob_index: i64) -> String {
     let buf = Bytes.with_capacity(2048) catch { return "" }
     let logic = select_smt_logic(bundle)
@@ -265,13 +296,85 @@ fn render_counterexample_smt2(bundle: VcBundle, ob_index: i64) -> String {
         ai += 1
     }
     let ob = bundle.obligations.index_get(ob_index)
-    buf.append_str("(assert " + ob.assertion_negated + ")\n(check-sat)\n(get-model)\n") catch {}
+    let neg_e = if ob.fallback_negated.len > 0 { ob.fallback_negated } else { ob.assertion_negated }
+    buf.append_str("(assert " + neg_e + ")\n(check-sat)\n(get-model)\n") catch {}
     let s = buf.to_str() catch {
         buf.destroy()
         return ""
     }
     buf.destroy()
     return s
+}
+
+fn render_batch_proof_cert_smt2(bundle: VcBundle) -> String {
+    let buf = Bytes.with_capacity(8192) catch { return "" }
+    let logic = select_smt_logic(bundle)
+    let hdr_buf = Bytes.with_capacity(2048) catch {
+        buf.destroy()
+        return ""
+    }
+    hdr_buf.append_str("(set-option :produce-proofs true)\n" + logic) catch {}
+    let mut di = 0
+    while di < bundle.smt_decls.len() {
+        hdr_buf.append_str(bundle.smt_decls.index_get(di) + "\n") catch {}
+        di += 1
+    }
+    let mut ai = 0
+    while ai < bundle.smt_assumptions.len() {
+        hdr_buf.append_str("(assert " + bundle.smt_assumptions.index_get(ai) + ")\n") catch {}
+        ai += 1
+    }
+    let hdr = hdr_buf.to_str() catch {
+        hdr_buf.destroy()
+        buf.destroy()
+        return ""
+    }
+    hdr_buf.destroy()
+    let mut emitted: i64 = 0
+    let mut oi = 0
+    while oi < bundle.obligations.len() {
+        let ob = bundle.obligations.index_get(oi)
+        if !ob.check_feasibility {
+            if emitted > 0 {
+                buf.append_str("(reset)\n") catch {}
+            }
+            buf.append_str(hdr) catch {}
+            buf.append_str("(assert " + ob.assertion_negated + ")\n(check-sat)\n(get-proof)\n(echo \"@@KOVA_PROOF_SEP@@\")\n") catch {}
+            emitted += 1
+        }
+        oi += 1
+    }
+    let s = buf.to_str() catch {
+        buf.destroy()
+        return ""
+    }
+    buf.destroy()
+    return s
+}
+
+fn split_proof_segments(raw: String, sep: String) -> Vec[String] {
+    let segs = Vec[String].create()
+    let mut start: i64 = 0
+    let mut i: i64 = 0
+    while i + sep.len <= raw.len {
+        let mut matched = true
+        let mut j = 0
+        while j < sep.len {
+            if str_byte(raw, i + j) != str_byte(sep, j) {
+                matched = false
+                break
+            }
+            j += 1
+        }
+        if matched {
+            segs.push(str_sub(raw, start, i))
+            start = i + sep.len
+            i = start
+            continue
+        }
+        i += 1
+    }
+    return segs
 }
 
 fn render_proof_cert_smt2(bundle: VcBundle, ob_index: i64) -> String {
@@ -535,9 +638,18 @@ fn verify_single_bundle(bundle: VcBundle, z3_bin: String, tmp_dir: String, seq_i
             }
             discharged += 1
         } else {
-            if vline == "unsat" {
+            let mut eff_vline = vline
+            if eff_vline != "unsat" && ob.fallback_negated.len > 0 {
+                let fb_script = render_fallback_aufbv_check_smt2(bundle, idx, false)
+                let fb_out = invoke_z3_on_script(z3_bin, tmp_dir, fb_script, seq_id * 100 + 2 + idx) catch { "" }
+                let fb_lines = split_lines_nonempty(fb_out)
+                if fb_lines.len() > 0 {
+                    eff_vline = fb_lines.index_get(0)
+                }
+            }
+            if eff_vline == "unsat" {
                 discharged += 1
-            } else if vline == "unknown" || vline == "timeout" {
+            } else if eff_vline == "unknown" || eff_vline == "timeout" {
                 return FnVerifyReport {
                     qualified_name: bundle.fn_qualified_name,
                     file_path: bundle.file_path,
@@ -601,15 +713,27 @@ fn verify_single_bundle(bundle: VcBundle, z3_bin: String, tmp_dir: String, seq_i
     let mut total_cert_steps: i64 = 0
     let mut cert_acc = ""
     if kernel_check {
+        let batch_pscript = render_batch_proof_cert_smt2(bundle)
+        let batch_pout = invoke_z3_on_script(z3_bin, tmp_dir, batch_pscript, seq_id * 100 + 9) catch { "" }
+        let batch_segs = split_proof_segments(batch_pout, "@@KOVA_PROOF_SEP@@")
+        let mut seg_cursor: i64 = 0
         let mut unsat_obs: i64 = 0
         let mut kidx = 0
         while kidx < bundle.obligations.len() {
             let ob = bundle.obligations.index_get(kidx)
             if !ob.check_feasibility {
                 unsat_obs += 1
-                let pscript = render_proof_cert_smt2(bundle, kidx)
-                let pout = invoke_z3_on_script(z3_bin, tmp_dir, pscript, seq_id * 100 + 10 + kidx) catch { "" }
-                let pres = check_z3_proof_certificate(pout)
+                let mut pres = if seg_cursor < batch_segs.len() {
+                    check_z3_proof_certificate(batch_segs.index_get(seg_cursor))
+                } else {
+                    ProofCheckResult { valid: false, reason: "missing batch segment", step_count: 0, asserted_count: 0, cert_digest: "" }
+                }
+                seg_cursor += 1
+                if !pres.valid {
+                    let pscript = render_proof_cert_smt2(bundle, kidx)
+                    let pout = invoke_z3_on_script(z3_bin, tmp_dir, pscript, seq_id * 100 + 10 + kidx) catch { "" }
+                    pres = check_z3_proof_certificate(pout)
+                }
                 if !pres.valid {
                     return FnVerifyReport {
                         qualified_name: bundle.fn_qualified_name,

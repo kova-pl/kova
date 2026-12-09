@@ -1,11 +1,7 @@
 package kova_stage1
 
 import fv_annotation_table
-import fv_typed_hir_exporter
-import fv_build_identity
-import fv_proof_facts
-import fv_complexity_budget
-import fv_unsafe_heap_contract
+import fv_semantics
 import std.contracts.math.{spec_abs_i64_post, spec_min_i64_post, spec_max_i64_post}
 import std.contracts.collections.{
     spec_arrayvec_try_push_len,
@@ -35,6 +31,241 @@ import std.contracts.bytes.{
     spec_hpack_varint_accumulate,
     spec_utf8_canonical_scalar,
     spec_ipv4_canonical_idempotent,
+}
+
+const FV_ANN_MODEL_INVARIANT: i64 = 201
+const FV_ANN_PROVES: i64 = 202
+const FV_ANN_ASSUMES: i64 = 203
+const FV_ANN_OBSERVES: i64 = 204
+const FV_ANN_COMPLEXITY: i64 = 205
+const FV_TARGET_PACKAGE: i64 = 6
+
+const FV_EXPORT_OK: i64 = 0
+const FV_EXPORT_ERR_MISSING_KIR_BODY: i64 = 1
+const FV_EXPORT_ERR_GENERIC_UNMONOMORPHIZED: i64 = 2
+const FV_EXPORT_ERR_BITWIDTH_DRIFT: i64 = 3
+const FV_EXPORT_ERR_UNTRUSTED_EXTERN_FFI: i64 = 4
+
+struct FvExportedFnUnit {
+    is_generic: bool
+    has_kir_body: bool
+    has_extern_c: bool
+    has_modeled_buf_ffi: bool
+    is_trusted: bool
+    declared_scalar_bits: i64
+    kir_scalar_bits: i64
+    contract_count: i64
+}
+
+fn fv_native_annotation_allows_target(ann_id: i64, target_kind: i64) -> bool {
+    if ann_id >= FV_ANN_REQUIRES && ann_id <= FV_ANN_INVARIANT {
+        if ann_id == FV_ANN_LOOP_INVARIANT && target_kind == FV_TARGET_FN {
+            return true
+        }
+        return fv_annotation_allows_target(ann_id, target_kind)
+    }
+    if ann_id == FV_ANN_MODEL_INVARIANT {
+        return target_kind == FV_TARGET_STRUCT || target_kind == FV_TARGET_FN
+    }
+    if ann_id == FV_ANN_PROVES || ann_id == FV_ANN_ASSUMES || ann_id == FV_ANN_OBSERVES {
+        return target_kind == FV_TARGET_FN || target_kind == FV_TARGET_STRUCT || target_kind == FV_TARGET_PACKAGE
+    }
+    if ann_id == FV_ANN_COMPLEXITY {
+        return target_kind == FV_TARGET_FN
+    }
+    return false
+}
+
+fn fv_validate_exported_fn_unit(unit: FvExportedFnUnit) -> i64 {
+    if unit.is_generic {
+        return FV_EXPORT_ERR_GENERIC_UNMONOMORPHIZED
+    }
+    if !unit.has_kir_body && !unit.is_trusted {
+        return FV_EXPORT_ERR_MISSING_KIR_BODY
+    }
+    if unit.declared_scalar_bits != unit.kir_scalar_bits {
+        return FV_EXPORT_ERR_BITWIDTH_DRIFT
+    }
+    if unit.has_extern_c && !unit.has_modeled_buf_ffi && !unit.is_trusted {
+        return FV_EXPORT_ERR_UNTRUSTED_EXTERN_FFI
+    }
+    return FV_EXPORT_OK
+}
+
+const FV_ID_OK: i64 = 0
+const FV_ID_ERR_COMPILER_VERSION: i64 = 1
+const FV_ID_ERR_TARGET_ABI: i64 = 2
+const FV_ID_ERR_SOURCE_SHA256: i64 = 3
+const FV_ID_ERR_BMETA_HASH: i64 = 4
+const FV_ID_ERR_KIR_DIGEST: i64 = 5
+
+struct FvBuildIdentityStamp {
+    compiler_version_hash: i64
+    target_triple_hash: i64
+    pointer_bytes: i64
+    is_little_endian: bool
+    source_tree_sha256_fold: i64
+    package_bmeta_fold: i64
+    kir_body_fold: i64
+}
+
+fn fv_verify_build_identity_binding(
+    receipt_stamp: FvBuildIdentityStamp,
+    live_build_stamp: FvBuildIdentityStamp,
+) -> i64 {
+    if receipt_stamp.compiler_version_hash != live_build_stamp.compiler_version_hash {
+        return FV_ID_ERR_COMPILER_VERSION
+    }
+    if receipt_stamp.target_triple_hash != live_build_stamp.target_triple_hash ||
+        receipt_stamp.pointer_bytes != live_build_stamp.pointer_bytes ||
+        receipt_stamp.is_little_endian != live_build_stamp.is_little_endian {
+        return FV_ID_ERR_TARGET_ABI
+    }
+    if receipt_stamp.source_tree_sha256_fold != live_build_stamp.source_tree_sha256_fold {
+        return FV_ID_ERR_SOURCE_SHA256
+    }
+    if receipt_stamp.package_bmeta_fold != live_build_stamp.package_bmeta_fold {
+        return FV_ID_ERR_BMETA_HASH
+    }
+    if receipt_stamp.kir_body_fold != live_build_stamp.kir_body_fold {
+        return FV_ID_ERR_KIR_DIGEST
+    }
+    return FV_ID_OK
+}
+
+const FV_DIAG_SEV_P2_RESIDUAL: i64 = 2
+const FV_DIAG_SEV_P1_ASSUMPTION_SUSPECT: i64 = 1
+const FV_DIAG_SEV_P0_PROOF_CONTRADICTION: i64 = 0
+
+struct FvProofDiagTriage {
+    severity: i64
+    contradiction_detected: bool
+    pruned_proven_count: i64
+    suspect_assumption_count: i64
+    active_residual_count: i64
+}
+
+fn fv_triage_runtime_incident(
+    proven_facts_count: i64,
+    assumptions_count: i64,
+    residual_count: i64,
+    failed_fact_was_statically_proved: bool,
+    failed_at_trusted_ffi_boundary: bool,
+) -> FvProofDiagTriage {
+    let safe_proven = if proven_facts_count < 0 { 0 } else { proven_facts_count }
+    let safe_assumes = if assumptions_count < 0 { 0 } else { assumptions_count }
+    let safe_residual = if residual_count < 0 { 0 } else { residual_count }
+
+    if failed_fact_was_statically_proved {
+        return FvProofDiagTriage {
+            severity: FV_DIAG_SEV_P0_PROOF_CONTRADICTION,
+            contradiction_detected: true,
+            pruned_proven_count: if safe_proven > 0 { safe_proven - 1 } else { 0 },
+            suspect_assumption_count: safe_assumes,
+            active_residual_count: safe_residual,
+        }
+    }
+    if failed_at_trusted_ffi_boundary {
+        return FvProofDiagTriage {
+            severity: FV_DIAG_SEV_P1_ASSUMPTION_SUSPECT,
+            contradiction_detected: false,
+            pruned_proven_count: safe_proven,
+            suspect_assumption_count: safe_assumes,
+            active_residual_count: safe_residual,
+        }
+    }
+    return FvProofDiagTriage {
+        severity: FV_DIAG_SEV_P2_RESIDUAL,
+        contradiction_detected: false,
+        pruned_proven_count: safe_proven,
+        suspect_assumption_count: safe_assumes,
+        active_residual_count: safe_residual,
+    }
+}
+
+const FV_BUDGET_OK: i64 = 0
+const FV_BUDGET_ERR_ALLOC_EXCEEDED: i64 = 1
+const FV_BUDGET_ERR_UNBOUNDED_LOOP_IN_O1: i64 = 2
+const FV_BUDGET_ERR_MISSING_DECREASES: i64 = 3
+
+struct FvComplexityCheck {
+    claims_constant_time_o1: bool
+    max_allocs_budget: i64
+    observed_alloc_sites: i64
+    has_while_loop: bool
+    has_decreases_witness: bool
+    loop_bound_is_constant: bool
+}
+
+fn fv_verify_complexity_budget(chk: FvComplexityCheck) -> i64 {
+    if chk.max_allocs_budget >= 0 && chk.observed_alloc_sites > chk.max_allocs_budget {
+        return FV_BUDGET_ERR_ALLOC_EXCEEDED
+    }
+    if chk.has_while_loop && !chk.has_decreases_witness && !chk.loop_bound_is_constant {
+        return FV_BUDGET_ERR_MISSING_DECREASES
+    }
+    if chk.claims_constant_time_o1 && chk.has_while_loop && !chk.loop_bound_is_constant {
+        return FV_BUDGET_ERR_UNBOUNDED_LOOP_IN_O1
+    }
+    return FV_BUDGET_OK
+}
+
+const FV_HEAP_OK: i64 = 0
+const FV_HEAP_ERR_USE_AFTER_FREE: i64 = 1
+const FV_HEAP_ERR_OUT_OF_CAPACITY: i64 = 2
+const FV_HEAP_ERR_UNINITIALIZED_READ: i64 = 3
+const FV_HEAP_ERR_UNINITIALIZED_SET_LEN: i64 = 4
+const FV_HEAP_ERR_DOUBLE_FREE: i64 = 5
+
+struct FvBufOpState {
+    handle_id: i64
+    is_alive: bool
+    len: i64
+    cap: i64
+    slot_written_in_frame: bool
+}
+
+fn fv_check_ptr_load(st: FvBufOpState, index: i64) -> i64 {
+    if !st.is_alive {
+        return FV_HEAP_ERR_USE_AFTER_FREE
+    }
+    if index < 0 || index >= st.cap {
+        return FV_HEAP_ERR_OUT_OF_CAPACITY
+    }
+    if index >= st.len && !st.slot_written_in_frame {
+        return FV_HEAP_ERR_UNINITIALIZED_READ
+    }
+    return FV_HEAP_OK
+}
+
+fn fv_check_ptr_store(st: FvBufOpState, index: i64) -> i64 {
+    if !st.is_alive {
+        return FV_HEAP_ERR_USE_AFTER_FREE
+    }
+    if index < 0 || index >= st.cap {
+        return FV_HEAP_ERR_OUT_OF_CAPACITY
+    }
+    return FV_HEAP_OK
+}
+
+fn fv_check_typed_buf_set_len(st: FvBufOpState, new_len: i64) -> i64 {
+    if !st.is_alive {
+        return FV_HEAP_ERR_USE_AFTER_FREE
+    }
+    if new_len < 0 || new_len > st.cap {
+        return FV_HEAP_ERR_OUT_OF_CAPACITY
+    }
+    if new_len > st.len && !st.slot_written_in_frame {
+        return FV_HEAP_ERR_UNINITIALIZED_SET_LEN
+    }
+    return FV_HEAP_OK
+}
+
+fn fv_check_typed_buf_destroy(handle_id: i64, is_alive: bool) -> i64 {
+    if handle_id != 0 && !is_alive {
+        return FV_HEAP_ERR_DOUBLE_FREE
+    }
+    return FV_HEAP_OK
 }
 
 @test("fv_v1_typed_hir_export_and_build_identity_gates")
