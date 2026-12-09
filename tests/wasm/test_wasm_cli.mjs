@@ -562,6 +562,7 @@ async function nestedSuspension(compiler, work) {
     "package first",
     "lazy import second",
     "fn value() -> i64 { return 41 }",
+    ...(stage1 ? ["@io"] : []),
     "pub fn mount() -> i64 { return value() }",
   ].join("\n")
   await writeFile(first, routeSource)
@@ -863,6 +864,7 @@ async function layeredCrypto(compiler, work) {
 import std.crypto.{CryptoErr, aes256_gcm_open, aes256_gcm_seal, random_bytes, sha512, zeroize}
 import std.encoding.{ByteString, hex_encode_bytes}
 
+@io
 pub fn entropy_status() -> i64 {
     let bytes = random_bytes(1) catch error {
         return if error == CryptoErr.BackendUnavailable { 1 } else { 2 }
@@ -905,6 +907,9 @@ fn main() -> i64 {
     const {module} = bundle.modules[logicalId(bundle, name)]
     assert.ok(WebAssembly.Module.exports(module).every(item => !item.name.startsWith("keel_rt_crypto_")))
   }
+  const {module: crypto} = bundle.modules[logicalId(bundle, "std.crypto")]
+  assert.ok(WebAssembly.Module.imports(crypto).every(item => !item.name.startsWith("keel_rt_crypto_")),
+    "the crypto chunk resolves its portable runtime operators at link time")
   const {createLoader} = await import(pathToFileURL(join(output, "keel-loader.mjs")).href)
   const fetch = async file => new Response(bundle.files[file], {headers: {"Content-Type": "application/wasm"}})
   const loader = await createLoader(bundle.map, {fetch})
