@@ -43,6 +43,19 @@ fn hcc_configure(options: LilBackendOptions, target: LilTarget, kind: u32) -> Li
     return LilCacheConfig { root: root, fingerprint: fingerprint }
 }
 
+// Keep a complete KIR manifest as the seed for each compiler ABI generation.
+// Other actions from the same generation remain eligible for LRU eviction.
+fn hcc_register_generation(root: String, key: String) {
+    let compiler = hfc_cached_compiler_digest() catch { return }
+    if !build_digest_valid(compiler) { return }
+    let cache = build_cas_open(root) catch { return }
+    defer build_cas_close(cache)
+    let marker = "cas/v2/generations/" + compiler
+    let previous = build_read_cache_text(cache, marker)
+    if build_digest_valid(previous) && cache.fs.is_file(hac_slot("cas", previous, "kir-" + previous + ".cgu")) { return }
+    build_publish_cache_text(cache, marker, key) catch {}
+}
+
 pub fn hcc_cache_services() -> LilCacheServices {
     return LilCacheServices {
         configure: hcc_configure,
@@ -56,10 +69,14 @@ pub fn hcc_cache_services() -> LilCacheServices {
         link_action: Some(hac_cached_link),
         manifest_key: hac_kir_key,
         manifest_lookup: |root: String, key: String, count: i64, dwarf: bool| {
-            return hac_kir_lookup(hac_cache_layout(root), key, count, dwarf)
+            let hit = hac_kir_lookup(hac_cache_layout(root), key, count, dwarf)
+            if hit.is_some() { hcc_register_generation(root, key) }
+            return hit
         },
         manifest_store: |root: String, key: String, keys: Vec[String]| {
-            return hac_kir_store(hac_cache_layout(root), key, keys)
+            try hac_kir_store(hac_cache_layout(root), key, keys)
+            hcc_register_generation(root, key)
+            return Ok(void)
         },
     }
 }

@@ -16,7 +16,10 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <time.h>
 #include <unistd.h>
 #if defined(__linux__)
 #if defined(__has_include) && __has_include(<linux/openat2.h>)
@@ -1632,6 +1635,99 @@ done:
     osfs_walk_close(&target);
     osfs_close(input);
     return result == KEEL_IO_OK ? (int64_t)cloned : -1;
+}
+
+int64_t keel_fs_os_cache_lock(int64_t fs, const char* path, int64_t exclusive) {
+    if (!path || !keel_cap_require(KEEL_CAP_FS_WRITE)) return 0;
+    osfs_walk_t walk = {0};
+    keel_io_err_t result = osfs_walk((keel_osfs_t*)(intptr_t)fs,
+        (keel_path_view_t){path, strlen(path)}, false, &walk);
+    int64_t lock = 0;
+    if (result != KEEL_IO_OK) goto done;
+#if defined(_WIN32)
+    osfs_handle_t file;
+    bool directory;
+    result = osfs_nt_child(walk.root, walk.parent, walk.leaf, FILE_READ_DATA | FILE_WRITE_DATA,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, OSFS_NT_OPEN_IF, OSFS_NT_OPEN_REPARSE, &file, &directory);
+    if (result == KEEL_IO_OK) {
+        OVERLAPPED range = {0};
+        DWORD flags = LOCKFILE_FAIL_IMMEDIATELY | (exclusive ? LOCKFILE_EXCLUSIVE_LOCK : 0);
+        if (!directory && LockFileEx(file, flags, 0, MAXDWORD, MAXDWORD, &range))
+            lock = (int64_t)(intptr_t)file;
+        else osfs_close(file);
+    }
+#else
+    result = osfs_check_parent(walk.root, walk.parent, walk.storage, walk.leaf);
+    if (result != KEEL_IO_OK) goto done;
+    int file = openat(walk.parent, walk.leaf, O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | O_CREAT | O_RDWR, 0600);
+    if (file >= 0) {
+        struct stat info;
+        int flags = (exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB;
+        if (fstat(file, &info) == 0 && S_ISREG(info.st_mode) && flock(file, flags) == 0)
+            lock = (int64_t)file + 1;
+        else osfs_close(file);
+    }
+#endif
+
+done:
+    osfs_walk_close(&walk);
+    return lock;
+}
+
+void keel_fs_os_cache_touch(int64_t fs, const char* path, int64_t debounce) {
+    if (!path || debounce < 0 || !keel_cap_require(KEEL_CAP_FS_WRITE)) return;
+    osfs_walk_t walk = {0};
+    keel_io_err_t result = osfs_walk((keel_osfs_t*)(intptr_t)fs,
+        (keel_path_view_t){path, strlen(path)}, false, &walk);
+    if (result != KEEL_IO_OK) goto done;
+#if defined(_WIN32)
+    osfs_handle_t file;
+    bool directory;
+    result = osfs_nt_child(walk.root, walk.parent, walk.leaf, FILE_WRITE_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, OSFS_NT_OPEN,
+        OSFS_NT_OPEN_REPARSE, &file, &directory);
+    if (result == KEEL_IO_OK) {
+        FILETIME now, modified;
+        GetSystemTimeAsFileTime(&now);
+        if (!directory && GetFileTime(file, NULL, NULL, &modified)) {
+            uint64_t current = ((uint64_t)now.dwHighDateTime << 32) | now.dwLowDateTime;
+            uint64_t last = ((uint64_t)modified.dwHighDateTime << 32) | modified.dwLowDateTime;
+            if (current > last && (current - last) / 10000000 > (uint64_t)debounce)
+                SetFileTime(file, NULL, NULL, &now);
+        }
+        osfs_close(file);
+    }
+#else
+    struct stat info;
+    if (osfs_check_parent(walk.root, walk.parent, walk.storage, walk.leaf) == KEEL_IO_OK &&
+        fstatat(walk.parent, walk.leaf, &info, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(info.st_mode)) {
+        time_t now = time(NULL);
+        if (now != (time_t)-1 && difftime(now, info.st_mtime) > (double)debounce) {
+            struct timespec times[2] = {{0, UTIME_OMIT}, {0, UTIME_NOW}};
+            utimensat(walk.parent, walk.leaf, times, AT_SYMLINK_NOFOLLOW);
+        }
+    }
+#endif
+
+done:
+    osfs_walk_close(&walk);
+}
+
+int64_t keel_fs_os_cache_available(int64_t fs) {
+    keel_osfs_t* handle = (keel_osfs_t*)(intptr_t)fs;
+    if (!handle || !handle->root || !keel_cap_require(KEEL_CAP_FS_READ)) return -1;
+#if defined(_WIN32)
+    ULARGE_INTEGER length;
+    if (!GetDiskFreeSpaceExW(handle->root->canonical, &length, NULL, NULL)) return -1;
+    uint64_t available = length.QuadPart;
+#else
+    struct statvfs info;
+    if (fstatvfs(handle->root->handle, &info) != 0) return -1;
+    uint64_t block = info.f_frsize ? info.f_frsize : info.f_bsize;
+    if (block && info.f_bavail > (uint64_t)INT64_MAX / block) return INT64_MAX;
+    uint64_t available = (uint64_t)info.f_bavail * block;
+#endif
+    return available > INT64_MAX ? INT64_MAX : (int64_t)available;
 }
 
 static keel_io_err_t osfs_remove_file(void* ctx, bool read_only, keel_path_view_t path) {

@@ -234,6 +234,11 @@ pub fn hac_file_digest(path: String, allow_empty: bool) -> String {
     if bytes.is_empty() && !allow_empty { return "" }
     return blake3_hex_bytes_buf(bytes)
 }
+fn hac_touch_cache_hit(path: String) {
+    let fs = BuildCacheFs.open(path_dirname(path)) catch { return }
+    defer fs.destroy()
+    fs.touch_cache_hit(path_basename(path))
+}
 pub fn hac_cgu_lookup(layout: HacCacheLayout, key: String, split_dwarf: bool) -> Option[String] {
     if layout.root == "" || !build_digest_valid(key) { return None }
     let object = hac_cgu_object_path(layout, key)
@@ -241,6 +246,7 @@ pub fn hac_cgu_lookup(layout: HacCacheLayout, key: String, split_dwarf: bool) ->
     defer digests.destroy()
     if digests.len() != 1 + hac_bit(split_dwarf) || hac_file_digest(object, false) != digests.index_get(0) { return None }
     if split_dwarf && hac_file_digest(object + ".dwo", true) != digests.index_get(1) { return None }
+    hac_touch_cache_hit(object + ".digests")
     return Some(object)
 }
 pub struct HacCachePublication {
@@ -290,8 +296,9 @@ pub fn hac_cgu_store(layout: HacCacheLayout, key: String, object: Bytes, dwo: Op
         return Err("cannot verify newly compiled CGU artifacts")
     }
     let path = hac_cgu_object_path(layout, key)
-    let fs = try build_cache_directory(layout.root)
-    defer fs.destroy()
+    let cache = try build_cas_open(layout.root)
+    defer build_cas_close(cache)
+    let fs = cache.fs
     let digests = Vec[String].new()
     defer digests.destroy()
     let digest = blake3_hex_bytes_buf(object)
@@ -321,12 +328,14 @@ pub fn hac_kir_lookup(layout: HacCacheLayout, key: String, max_count: i64, split
         }
         objects.push(path)
     }
+    hac_touch_cache_hit(hac_kir_manifest_path(layout, key))
     return Some(objects)
 }
 pub fn hac_kir_store(layout: HacCacheLayout, key: String, keys: Vec[String]) -> Result[void, String] {
     if layout.root == "" || !build_digest_valid(key) { return Err("invalid KIR cache key") }
-    let fs = try build_cache_directory(layout.root)
-    defer fs.destroy()
+    let cache = try build_cas_open(layout.root)
+    defer build_cas_close(cache)
+    let fs = cache.fs
     for cgu in keys {
         if !build_digest_valid(cgu) { return Err("invalid KIR manifest CGU key") }
         let object = hac_cgu_object_path(layout, cgu)
@@ -347,9 +356,8 @@ pub struct HacWasmCached {
 }
 pub fn hac_wasm_lookup(layout: HacCacheLayout, key: String) -> Option[Bytes] {
     if layout.root == "" || !build_digest_valid(key) { return None }
-    let fs = BuildCacheFs.open(layout.root) catch { return None }
-    defer fs.destroy()
-    let cache = BuildCas { fs: fs }
+    let cache = build_cas_open(layout.root) catch { return None }
+    defer build_cas_close(cache)
     let record = build_read_cache_text(cache, build_cache_path("ac", key))
     if !ends_with(record, "\n") { return None }
     let lines = hpb_lines(record)
@@ -372,6 +380,7 @@ pub fn hac_wasm_lookup(layout: HacCacheLayout, key: String) -> Option[Bytes] {
         if let Some(expected) = size {
             if builtin.lossy_to[u64](bytes.len()) != expected { bytes.destroy(); return None }
         }
+        cache.fs.touch_cache_hit(build_cache_path("ac", key))
     }
     return value
 }
@@ -405,6 +414,10 @@ fn hac_unlock_file(lock: i64) { unsafe { keel_rt_host_unlock_file(lock) } }
 pub fn hac_cached_wasm_chunk(layout: HacCacheLayout, chunk: HacWasmChunk, lock: HacCacheLock,
     compile: fn(HacWasmChunk) -> Result[Bytes, String]) -> Result[HacWasmCached, String] {
     if !build_digest_valid(chunk.key) { return Err("invalid WASM chunk key for `" + chunk.name + "`") }
+    let pinned = build_cas_open(layout.root) catch {
+        return Ok(HacWasmCached { bytes: try compile(chunk), hit: false })
+    }
+    defer build_cas_close(pinned)
     let acquire = lock.acquire
     let lookup = || { return hac_wasm_lookup(layout, chunk.key) }
     let claim = || { return acquire(hac_lock_path(layout, chunk.key)) }

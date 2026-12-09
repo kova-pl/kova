@@ -11,7 +11,7 @@ import std.json.{JsonBuilder}
 extern "C" fn keel_env_get(name: String) -> String
 // No process-local index: independently opened caches share the global CAS.
 // Runtime filesystem capabilities supply confined, binary-safe atomic I/O.
-pub struct BuildCas { fs: BuildCacheFs }
+pub struct BuildCas { fs: BuildCacheFs, pin: i64 = 0 }
 pub struct BuildActionOutput { bytes: Bytes, used: Vec[BuildUsedSymbols], }
 pub struct BuildCachedOutput { bytes: Bytes, digest: String, hit: bool, cutoff: i64, }
 fn build_cache_directory(path: String) -> Result[BuildCacheFs, String] {
@@ -30,10 +30,24 @@ fn build_cache_directory(path: String) -> Result[BuildCacheFs, String] {
 
 pub fn build_cas_open(root: String) -> Result[BuildCas, String] {
     if build_str_eq(root, "") { return Err("global cache root is empty") }
-    return Ok(BuildCas { fs: try build_cache_directory(root) })
+    let fs = try build_cache_directory(root)
+    host_cache_gc_opportunistic(root, fs)
+    // Concurrent readers and publishers all share the pin. The collector
+    // takes it exclusively before snapshotting manifests or removing files.
+    let pin = unsafe { keel_fs_os_cache_lock(fs.handle, BUILD_CACHE_PIN, 0) }
+    if pin == 0 {
+        fs.destroy()
+        return Err("global cache is busy")
+    }
+    return Ok(BuildCas { fs: fs, pin: pin })
 }
 
-pub fn build_cas_close(cache: BuildCas) { cache.fs.destroy() }
+const BUILD_CACHE_PIN: String = "gc.active"
+
+pub fn build_cas_close(cache: BuildCas) {
+    if cache.pin != 0 { unsafe { keel_rt_host_unlock_file(cache.pin) } }
+    cache.fs.destroy()
+}
 pub struct BuildCasRoot { pub path: String, pub source: String, pub configured: String, }
 
 const BUILD_CAS_ROOT_VARIABLES: [3]String = ["KOVA_CACHE_DIR", "KEEL_CACHE_DIR", "KEEL_GLOBAL_CACHE_DIR"]
@@ -162,6 +176,7 @@ pub fn build_cas_get(cache: BuildCas, digest: String) -> Result[Option[Bytes], S
     if !cache.fs.is_file(path) { return Ok(None) }
     let data = cache.fs.read_bytes(path, 268435456) catch { return Ok(None) }
     if !build_str_eq(build_blake3_bytes(data), digest) { data.destroy(); return Ok(None) }
+    cache.fs.touch_cache_hit(path)
     return Ok(Some(data))
 }
 // Project the unchanged Stage-1 API onto the native ActionSpec: default
@@ -411,11 +426,8 @@ fn build_read_cache_text(cache: BuildCas, path: String) -> String {
     if !cache.fs.is_file(path) { return "" }
     let bytes = cache.fs.read_bytes(path, BUILD_CACHE_RECORD_LIMIT + 128) catch { return "" }
     defer bytes.destroy()
-    // Read bytes rather than the legacy C-string bridge: native early v1 may
-    // ignore binary trailing lines, and action parsers must see every byte.
-    let out = build_buf_new(); let mut i = 0
-    while i < bytes.len() { build_buf_push_byte(out, build_byte(bytes, i)); i += 1 }
-    let text = build_buf_as_str(out)
+    if bytes.index_of_byte(0, 0).is_some() { return "" }
+    let text = bytes.to_str() catch { return "" }
     if !starts_with(text, BUILD_CACHE_RECORD_MAGIC) {
         return if text.len <= BUILD_CACHE_RECORD_LIMIT { text } else { "" }
     }
@@ -517,7 +529,12 @@ fn build_lookup_action(cache: BuildCas, input_key: String, upstreams: Vec[BuildB
     let parsed = build_cache_parse_action(exact)
     match parsed {
         Ok(record) => { defer build_cache_usage_destroy(record.used); let found = try build_cache_record_blob(cache, record)
-            match found { Some(bytes) => { return Ok(Some(BuildCachedOutput { bytes: bytes, digest: record.digest, hit: true, cutoff: 0 })) }, None => {} }
+            match found {
+                Some(bytes) => {
+                    cache.fs.touch_cache_hit(build_cache_path("ac", key))
+                    return Ok(Some(BuildCachedOutput { bytes: bytes, digest: record.digest, hit: true, cutoff: 0 }))
+                }, None => {},
+            }
         },
         Err(_) => {},
     }
@@ -532,6 +549,8 @@ fn build_lookup_action(cache: BuildCas, input_key: String, upstreams: Vec[BuildB
     let found = try build_cache_record_blob(cache, record)
     match found {
         Some(bytes) => {
+            cache.fs.touch_cache_hit(build_cache_path("early", early_key))
+            cache.fs.touch_cache_hit(build_cache_path("ac", early.key))
             if promote {
                 // Re-rendering also upgrades v1/v2 and normalizes usage.
                 let action = build_cache_render_native(record.digest, builtin.lossy_to[u64](bytes.len()), record.bmeta, record.bmeta_size, record.used)
@@ -582,6 +601,9 @@ extern "C" fn keel_fs_os_write_atomic(fs: i64, path: String, text: String) -> i6
 extern "C" fn keel_fs_os_write_bytes_atomic(fs: i64, path: String, bytes: i64) -> i64
 extern "C" fn keel_fs_os_cache_publish(fs: i64, path: String, digest: String, bytes: i64) -> i64
 extern "C" fn keel_fs_os_materialize(from: i64, source: String, to: i64, path: String, limit: i64, mode: i64) -> i64
+extern "C" fn keel_fs_os_cache_lock(fs: i64, path: String, exclusive: i64) -> i64
+extern "C" fn keel_fs_os_cache_touch(fs: i64, path: String, debounce: i64)
+extern "C" fn keel_fs_os_cache_available(fs: i64) -> i64
 extern "C" fn keel_fs_os_read_string(fs: i64, path: String, limit: i64) -> String
 extern "C" fn keel_fs_os_is_file(fs: i64, path: String) -> i64
 extern "C" fn keel_fs_os_last_err() -> i64
@@ -600,6 +622,9 @@ impl BuildCacheFs {
         return Ok(void)
     }
     fn is_file(self, path: String) -> bool { return unsafe { keel_fs_os_is_file(self.handle, path) } != 0 }
+    fn touch_cache_hit(self, path: String) {
+        unsafe { keel_fs_os_cache_touch(self.handle, path, 3600) }
+    }
     fn publish_cache_file(self, path: String, bytes: Bytes) -> Result[void, String] {
         try self.mkdir_all(path_dirname(path))
         let staging_key = sha256_hex(path)
