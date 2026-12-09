@@ -7,6 +7,8 @@ import move_flow
 import kinds
 import rt_atomic_intrinsics.{is_rt_atomic_intrinsic_symbol, rt_atomic_llvm_op_kind}
 import rt_pkg_policy.{is_rt_package_name}
+import std.collections.{Vec}
+import opt.scc_batch_switch.{scc_dependency_batches}
 
 // Argument slices allow intrinsic and schema checks to share the same
 // named-argument grammar, including either spelling of its separator.
@@ -716,4 +718,302 @@ fn report_sync_lock_guard_suspend(st: CompilerState, call_pos: i64, guard_var: S
     report_error_at(st, call_pos, "E0975",
         "cannot suspend while `@sync_lock_guard` `" + guard_var + "` (" + guard_type +
         ") is live in lexical scope; suspend chain: " + suspend_chain)
+}
+
+// Body facts record possible effects. This mask is local to semantic checking
+// and is independent of the declaration mask, KIR attributes and cache inputs.
+const BODY_EFFECT_SUSPEND: i64 = 1
+const BODY_EFFECT_ALLOC: i64 = 2
+const BODY_EFFECT_IMPURE: i64 = 4
+const BODY_EFFECT_IO: i64 = 8
+const BODY_EFFECT_ALL: i64 = 15
+
+fn bundled_effect_declaration(st: CompilerState, pos: i64) -> bool {
+    return pos >= 0 && contains_number(st.bundled_effect_modules, token_package(st, pos))
+}
+
+fn add_effect_node(st: CompilerState, id: i64, pos: i64, name: String) -> i64 {
+    st.effect_nodes.push(BodyEffectNode {
+        function_id: id, pos: pos, name: name, edges: Vec[BodyEffectEdge].new(), mask: 0,
+    })
+    return st.effect_nodes.len()
+}
+
+fn function_effect_node(st: CompilerState, id: i64) -> i64 {
+    let existing = ivec_get(st.fn_effect_nodes, id)
+    if existing != 0 { return existing }
+    let pos = ivec_get(st.fn_positions, id)
+    let node = add_effect_node(st, id, pos, token_text(st, pos))
+    ivec_set(st.fn_effect_nodes, id, node)
+    return node
+}
+
+fn add_effect_edge(st: CompilerState, edge: BodyEffectEdge) {
+    let scope = read_state_cell(st.effect_scope)
+    if scope != 0 && edge.mask != 0 && read_state_cell(st.suppress_diagnostics) == 0 {
+        st.effect_nodes.index_get(scope - 1).edges.push(edge)
+    }
+}
+
+fn note_body_effect(st: CompilerState, pos: i64, name: String, mask: i64) {
+    add_effect_edge(st, BodyEffectEdge { target: 0, mask: mask, pos: pos, name: name })
+}
+
+fn set_body_effect_contract(st: CompilerState, node_id: i64, pure_closure: bool, trait_no_io: bool) {
+    let mut node = st.effect_nodes.index_get(node_id - 1)
+    node.pure_closure = pure_closure
+    node.trait_no_io = trait_no_io
+    let _stored = st.effect_nodes.set(node_id - 1, node)
+}
+
+fn body_effect_dependency(st: CompilerState, pos: i64, name: String, node: i64, mask: i64) {
+    let edge = BodyEffectEdge { target: node, mask: mask, pos: pos, name: name }
+    add_effect_edge(st, edge)
+    let callback = read_state_cell(st.checking_effect_argument) != 0
+    let required = (if callback { call_effect_requirements(st) }
+        else { declared_effect_mask(read_state_cell(st.current_fn_flags)) }) & mask
+    if required != 0 && read_state_cell(st.suppress_diagnostics) == 0 {
+        st.effect_checks.push(BodyEffectCheck {
+            edge: edge, required: required, template: read_state_cell(st.template_depth) > 0, callback: callback,
+        })
+    }
+}
+
+fn modeled_non_io_foreign(st: CompilerState, id: i64, flags: i64) -> bool {
+    let pos = ivec_get(st.fn_positions, id)
+    // The shipped runtime's explicit pure C declarations model in-process
+    // operations such as buffers and scalar math, even if they allocate.
+    return bundled_effect_declaration(st, pos) && has_decl_flag(flags, 32)
+}
+
+fn infer_private_effects(st: CompilerState, pos: i64, id: i64) -> bool {
+    let decl = ivec_get(st.fn_positions, id)
+    let flags = ivec_get(st.fn_flags, id)
+    return decl >= 0 && !is_extern_c(flags) && !metadata_declaration(st, decl) &&
+        !has_decl_flag(flags, 16) && !has_decl_flag(flags, DECL_EFFECTS_OF) &&
+        same_package(st, token_package(st, pos), token_package(st, decl))
+}
+
+fn check_resolved_call_effects(st: CompilerState, pos: i64, id: i64, name: String, effects: i64, lazy: bool) {
+    let flags = ivec_get(st.fn_flags, id)
+    let decl = ivec_get(st.fn_positions, id)
+    let explicit_io = has_decl_flag(flags, DECL_IO)
+    if explicit_io || decl < 0 || (is_extern_c(flags) && !modeled_non_io_foreign(st, id, flags)) {
+        note_body_effect(st, pos, name, BODY_EFFECT_IO | BODY_EFFECT_IMPURE)
+    }
+    if !lazy && read_state_cell(st.effect_scope) != 0 && infer_private_effects(st, pos, id) {
+        body_effect_dependency(st, pos, name, function_effect_node(st, id), BODY_EFFECT_ALL)
+        // Guard and lock checking still uses the point-of-call contract and
+        // liveness. Inferred facts here only discharge function annotations.
+        if !has_decl_flag(effects, 1) {
+            if read_state_cell(st.guard_depth) > 0 {
+                report_error_at(st, pos, "E0845", "match guard cannot call suspendable function `" + name + "`")
+            }
+            check_live_sync_lock_guards(st, pos, name)
+        }
+        return
+    }
+    if !explicit_io { note_resolved_io_body(st, pos, id, name) }
+    check_call_effects(st, pos, name, effects)
+}
+
+fn note_resolved_io_body(st: CompilerState, pos: i64, id: i64, name: String) {
+    let decl = ivec_get(st.fn_positions, id)
+    let flags = ivec_get(st.fn_flags, id)
+    if read_state_cell(st.effect_scope) != 0 && decl >= 0 && !is_extern_c(flags) &&
+        !metadata_declaration(st, decl) &&
+        (!has_decl_flag(flags, 16) || bundled_effect_declaration(st, decl)) {
+        body_effect_dependency(st, pos, name, function_effect_node(st, id), BODY_EFFECT_IO)
+    }
+}
+
+fn remember_effect_callable(st: CompilerState, value: String, target: i64) -> String {
+    if target != 0 && read_state_cell(st.effect_scope) != 0 {
+        let encoded = if target > 0 { target * 2 } else { -target * 2 + 1 }
+        sym_index_insert(st.callable_effect_index, value, encoded)
+    }
+    return value
+}
+
+fn effect_callable(st: CompilerState, value: String) -> i64 {
+    if str_starts_with(value, "(var ") && str_at(value, str_len(value) - 1) == 41 {
+        let name = str_slice(value, 5, str_len(value) - 1)
+        let mut binding = var_count(st) - 1
+        while binding >= 0 {
+            if str_eq(svec_get(st.var_kir_names, binding), name) {
+                return ivec_get(st.var_effect_nodes, binding)
+            }
+            binding -= 1
+        }
+    }
+    let encoded = sym_index_find(st.callable_effect_index, value)
+    if encoded < 0 { return 0 }
+    return if encoded % 2 == 0 { encoded / 2 } else { -(encoded / 2) }
+}
+
+fn check_indirect_call_effects(st: CompilerState, pos: i64, name: String, value: String, effects: i64) {
+    let target = effect_callable(st, value)
+    if target > 0 {
+        let decl = ivec_get(st.fn_positions, target - 1)
+        let callee = if decl < 0 { svec_get(st.fn_names, target - 1) } else { token_text(st, decl) }
+        check_resolved_call_effects(st, pos, target - 1, callee, effects, false)
+    } else if target < 0 && read_state_cell(st.effect_scope) != 0 {
+        body_effect_dependency(st, pos, name, -target, BODY_EFFECT_ALL)
+        if !has_decl_flag(effects, 1) { check_live_sync_lock_guards(st, pos, name) }
+        if read_state_cell(st.guard_depth) > 0 { validate_call_effects(st, pos, name, effects) }
+    } else {
+        if !has_decl_flag(effects, 4) || has_decl_flag(effects, 8) {
+            note_body_effect(st, pos, name + " (unknown callback)", BODY_EFFECT_IO)
+        }
+        check_call_effects(st, pos, name, effects)
+    }
+}
+
+fn note_indirect_io(st: CompilerState, pos: i64, name: String, value: String, effects: i64) {
+    let target = effect_callable(st, value)
+    if target > 0 {
+        let id = target - 1
+        let flags = ivec_get(st.fn_flags, id)
+        if has_decl_flag(flags, DECL_IO) || ivec_get(st.fn_positions, id) < 0 ||
+            (is_extern_c(flags) && !modeled_non_io_foreign(st, id, flags)) {
+            note_body_effect(st, pos, name, BODY_EFFECT_IO)
+        } else {
+            note_resolved_io_body(st, pos, id, name)
+        }
+    } else if target < 0 {
+        body_effect_dependency(st, pos, name, -target, BODY_EFFECT_IO)
+    } else if !has_decl_flag(effects, 4) || has_decl_flag(effects, 8) {
+        note_body_effect(st, pos, name + " (unknown callback)", BODY_EFFECT_IO)
+    }
+}
+
+fn effect_edge_mask(st: CompilerState, edge: BodyEffectEdge) -> i64 {
+    if edge.target == 0 { return edge.mask }
+    return edge.mask & st.effect_nodes.index_get(edge.target - 1).mask
+}
+
+fn infer_effect_component(st: CompilerState, members: Vec[i64]) {
+    let mut changed = true
+    while changed {
+        changed = false
+        for member in members {
+            let mut node = st.effect_nodes.index_get(member)
+            let mut mask = node.mask
+            for edge in node.edges { mask = mask | effect_edge_mask(st, edge) }
+            if mask != node.mask {
+                node.mask = mask
+                let _stored = st.effect_nodes.set(member, node)
+                changed = true
+            }
+        }
+    }
+}
+
+// Tarjan orders components after their dependencies. Masked edges can
+// carry different facts even inside one component, so solve each to a fixed point.
+fn infer_body_effects(st: CompilerState) {
+    let count = st.effect_nodes.len()
+    let dependencies = Vec[Vec[i64]].with_capacity(count)
+    let roots = Vec[i64].with_capacity(count)
+    defer { dependencies.destroy(); roots.destroy() }
+    for index in 0..count {
+        let targets = Vec[i64].new()
+        for edge in st.effect_nodes.index_get(index).edges {
+            if edge.target != 0 { targets.push(edge.target - 1) }
+        }
+        dependencies.push(targets)
+        roots.push(index)
+    }
+    match scc_dependency_batches(dependencies, roots) {
+        Ok(batches) => {
+            for members in batches { infer_effect_component(st, members); members.destroy() }
+            batches.destroy()
+        },
+        Err(_) => {
+            // All graph edges are allocated by add_effect_node.
+            // If this invariant fails, conservatively withhold every guarantee.
+            for index in roots {
+                let mut node = st.effect_nodes.index_get(index)
+                node.mask = BODY_EFFECT_ALL
+                let _stored = st.effect_nodes.set(index, node)
+            }
+        },
+    }
+    for targets in dependencies { targets.destroy() }
+}
+
+fn effect_trace(st: CompilerState, start: i64, mask: i64) -> String {
+    let seen = ivec_new()
+    for _ in 0..st.effect_nodes.len() { let _unused = ivec_push(seen, 0) }
+    let queue = Vec[i64].new()
+    let paths = Vec[String].new()
+    defer { queue.destroy(); paths.destroy() }
+    queue.push(start)
+    paths.push("")
+    ivec_set(seen, start - 1, 1)
+    let mut next: i64 = 0
+    while next < queue.len() {
+        let node = st.effect_nodes.index_get(queue.index_get(next) - 1)
+        let prefix = paths.index_get(next)
+        for edge in node.edges {
+            if (effect_edge_mask(st, edge) & mask) == 0 { continue }
+            if edge.target == 0 { return prefix + edge.name }
+            if ivec_get(seen, edge.target - 1) == 0 {
+                ivec_set(seen, edge.target - 1, 1)
+                let target = st.effect_nodes.index_get(edge.target - 1)
+                queue.push(edge.target)
+                paths.push(prefix + target.name + " -> ")
+            }
+        }
+        next += 1
+    }
+    return "unknown effect"
+}
+
+fn validate_body_effects(st: CompilerState) {
+    infer_body_effects(st)
+    for check in st.effect_checks {
+        let missing = effect_edge_mask(st, check.edge) & check.required
+        if missing == 0 { continue }
+        let effect = if (missing & BODY_EFFECT_SUSPEND) != 0 { BODY_EFFECT_SUSPEND }
+            else if (missing & BODY_EFFECT_ALLOC) != 0 { BODY_EFFECT_ALLOC } else { BODY_EFFECT_IMPURE }
+        let code = if check.callback { "E0914" }
+            else if check.template { "E0834" }
+            else if effect == BODY_EFFECT_SUSPEND { "E0220" }
+            else if effect == BODY_EFFECT_ALLOC { "E0219" } else { "E0209" }
+        let guarantee = if effect == BODY_EFFECT_SUSPEND { "@no_suspend" }
+            else if effect == BODY_EFFECT_ALLOC { "@no_alloc" } else { "@pure" }
+        let node = st.effect_nodes.index_get(check.edge.target - 1)
+        report_error_at(st, check.edge.pos, code, "`" + guarantee + "` violation: " +
+            node.name + " -> " + effect_trace(st, check.edge.target, effect))
+    }
+    for index in 0..st.effect_nodes.len() {
+        let node = st.effect_nodes.index_get(index)
+        if (node.mask & BODY_EFFECT_IO) == 0 || bundled_effect_declaration(st, node.pos) { continue }
+        if node.pure_closure {
+            report_error_at(st, node.pos, "E0209", "`@pure` closure may perform I/O: " +
+                effect_trace(st, index + 1, BODY_EFFECT_IO))
+        }
+        if node.function_id < 0 { continue }
+        let flags = ivec_get(st.fn_flags, node.function_id)
+        if has_decl_flag(flags, DECL_IO) { continue }
+        if node.trait_no_io {
+            report_error_at(st, node.pos, "E0238", "method `" + node.name +
+                "` may perform I/O through a non-`@io` trait contract: " +
+                node.name + " -> " + effect_trace(st, index + 1, BODY_EFFECT_IO))
+        } else if has_decl_flag(flags, 16) || has_decl_flag(flags, 32) {
+            let io_trace = effect_trace(st, index + 1, BODY_EFFECT_IO)
+            report_error_at(st, node.pos, "E0238", "function `" + node.name +
+                "` requires `@io`: " + node.name + " -> " + io_trace)
+        }
+    }
+}
+
+fn body_effect_signature_flags(st: CompilerState, id: i64, flags: i64) -> i64 {
+    let node = ivec_get(st.fn_effect_nodes, id)
+    if node != 0 && bundled_effect_declaration(st, ivec_get(st.fn_positions, id)) &&
+        (st.effect_nodes.index_get(node - 1).mask & BODY_EFFECT_IO) != 0 {
+        return add_decl_flag(flags, DECL_IO)
+    }
+    return flags
 }
