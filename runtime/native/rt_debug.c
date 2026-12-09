@@ -1495,11 +1495,10 @@ size_t keel_debug_format_packet_v2(const keel_crash_packet_v2_t* packet, char* o
     return used;
 }
 
-/* KOV-1316: 16-byte BuildProfile optimization fingerprint embedded into crash/obs headers
- * so mixed -O0/-O2 builds and stale SiteID tables are deterministically detected offline. */
+/* KOV-1316: 16-byte BuildProfile associated with an offline SiteID table. */
 typedef struct keel_build_profile_16b {
-    uint8_t version;          /* 1 */
-    uint8_t opt_level;        /* 0=-O0, 1=-O1, 2=-O2, 3=-O3, 4=-Os, 5=-Oz */
+    uint8_t version;          /* 1 or 2 */
+    uint8_t opt_level;        /* v2: app in the low nibble, runtime in the high nibble */
     uint8_t lto_mode;         /* 0=none, 1=thin, 2=full */
     uint8_t sanitizer_mask;   /* bit0=asan, bit1=ubsan, bit2=tsan, bit3=msan */
     uint32_t build_id_fold32; /* FNV-1a fold of ELF NT_GNU_BUILD_ID / Mach-O LC_UUID */
@@ -1532,6 +1531,18 @@ void keel_debug_build_profile_fingerprint(uint8_t opt_level, uint8_t lto_mode,
     out_profile->site_table_hash = site_table_hash;
 }
 
+bool keel_debug_build_profile_fingerprint_v2(uint8_t app_opt_level, uint8_t runtime_opt_level,
+                                             uint8_t lto_mode, uint8_t sanitizer_mask,
+                                             const char* build_id_hex, uint64_t site_table_hash,
+                                             keel_build_profile_16b_t* out_profile) {
+    if (!out_profile || app_opt_level > 5u || runtime_opt_level > 5u || lto_mode > 2u ||
+        (sanitizer_mask & 0xf0u) != 0u) return false;
+    uint8_t levels = (uint8_t)(app_opt_level | (runtime_opt_level << 4));
+    keel_debug_build_profile_fingerprint(levels, lto_mode, sanitizer_mask, build_id_hex,
+                                         site_table_hash, out_profile);
+    out_profile->version = 2u;
+    return true;
+}
 
 /* ClockCap / RngCap & @invariant (KOV-1316-ext / KOV-1323-ext / KOV-1325-ext):
  * Zero-cost `@repr(.transparent)` capability hooks into `keel_sim_chaos_t` + SHM `FatalPacketV1`. */
