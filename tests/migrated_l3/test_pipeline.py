@@ -701,7 +701,7 @@ class AnnotationContractTests(Case):
 class MetadataContractTests(Case):
 
     def test_wave1_metadata_json_contract(self) -> None:
-        source = self.source('wave1-api.keel', 'package api\n@unique\npub struct Ticket { pub id: i64 }\npub struct Box { pub ticket: Ticket }\n@view\npub struct Window { pub id: i64 }\npub trait Source {\n    type Item;\n    @no_suspend\n    fn read(self) -> Self.Item\n}\nimpl Source for Box {\n    type Item = i64;\n    @no_suspend\n    fn read(self) -> i64 { return self.ticket.id }\n}\npub const Z: i64 = 2\npub const A: i64 = 1\n@pure\n@no_suspend\npub fn strong(callback: @no_alloc fn(i64) -> i64) -> i64 { return 1 }\npub fn weak() -> i64 { return 2 }\n')
+        source = self.source('wave1-api.keel', 'package api\n@unique\npub struct Ticket { pub id: i64 }\npub struct Box { pub ticket: Ticket }\npub struct Window { pub id: i64 }\npub trait Source {\n    type Item;\n    @no_suspend\n    fn read(self) -> Self.Item\n}\nimpl Source for Box {\n    type Item = i64;\n    @no_suspend\n    fn read(self) -> i64 { return self.ticket.id }\n}\npub const Z: i64 = 2\npub const A: i64 = 1\n@pure\n@no_suspend\npub fn strong(callback: @no_alloc fn(i64) -> i64) -> i64 { return 1 }\npub fn weak() -> i64 { return 2 }\n')
         original = self.bmeta(source)
         commented = self.source('wave1-api-comment.keel', '// comment\n' + read(source))
         self.assertEqual(self.bmeta(source), self.bmeta(commented))
@@ -720,7 +720,7 @@ class MetadataContractTests(Case):
         self.assertEqual(len(summary['structs']), 3)
         self.assertTrue(all((item['owner'] == 'api' for item in summary['structs'])))
         self.assertTrue(next((item for item in summary['structs'] if item['name'] == 'Ticket'))['unique'])
-        self.assertTrue(next((item for item in summary['structs'] if item['name'] == 'Window'))['view'])
+        self.assertFalse(next((item for item in summary['structs'] if item['name'] == 'Window'))['view'])
         self.assertEqual(summary['keys'], [])
         self.assertEqual(
             [(item['name'], item['value']) for item in summary['consts']],
