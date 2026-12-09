@@ -359,13 +359,18 @@ async function layered(compiler, work, t) {
   const firstLog = build(compiler, app, out, work, args, env)
   assert.match(firstLog, /\[wasm-cache\] miss std\.json/)
   const before = await readBundle(out)
-  await runBundle(before, 42n, t)
 
-  const l0 = ["keel_rt_core", "std_core"].map(pkg => before.modules[logicalId(before, pkg)])
-  const sizes = l0.map(({bytes}) => [bytes.length, gzipSync(bytes).length])
-  const combined = sizes.reduce(([raw, gzip], [r, g]) => [raw + r, gzip + g], [0, 0])
-  assert.ok(combined[1] <= 8192, `L0 gzip: ${combined[1]}`)
-  t.diagnostic(`L0 raw/gzip bytes: runtime ${sizes[0].join("/")}, std_core ${sizes[1].join("/")}, total ${combined.join("/")}`)
+  const coreBytes = before.modules[logicalId(before, "keel_rt_core")].bytes
+  const stdBytes = before.modules[logicalId(before, "std_core")].bytes
+  const coreGzip = gzipSync(coreBytes).length
+  const stdGzip = gzipSync(stdBytes).length
+  const totalGzip = coreGzip + stdGzip
+  const budget = 8192
+  const sizeReport = `Layered L0 gzip bytes: keel_rt_core ${coreGzip} + std_core ${stdGzip} = ${totalGzip} (limit ${budget})`
+  t.diagnostic(sizeReport)
+  assert.ok(totalGzip <= budget, sizeReport)
+
+  await runBundle(before, 42n, t)
   const loader = await fileSizes(join(out, "keel-loader.mjs"))
   const host = await fileSizes(join(out, "keel-wasm-host.mjs"))
   assert.ok(loader[1] + host[1] < 3000, "combined loader transfer budget")
