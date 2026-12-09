@@ -67,6 +67,23 @@ class Fingerprints(unittest.TestCase):
         self.assertEqual(old["l1_public_contract"], new["l1_public_contract"])
         self.assertNotEqual(old["l3_entry_abi"], new["l3_entry_abi"])
 
+    def test_public_field_moving_between_identical_slots_changes_l3(self):
+        public = "    pub number: i64,\n"
+        private = "    private_storage: STORAGE,\n"
+        source = SOURCE.replace(public + private, private + public)
+        old = self.emit()["bmeta_layers"]
+        new = self.emit(source_text=source)["bmeta_layers"]
+        self.assertEqual(old["l1_public_contract"], new["l1_public_contract"])
+        self.assertNotEqual(old["l3_entry_abi"], new["l3_entry_abi"])
+
+    def test_private_field_reordering_keeps_l1(self):
+        first = "    private_storage: STORAGE,\n"
+        second = "    other: u8,\n"
+        old = self.emit(source_text=SOURCE.replace(first, first + second))["bmeta_layers"]
+        new = self.emit(source_text=SOURCE.replace(first, second + first))["bmeta_layers"]
+        self.assertEqual(old["l1_public_contract"], new["l1_public_contract"])
+        self.assertNotEqual(old["l3_entry_abi"], new["l3_entry_abi"])
+
     def test_embedded_private_value_layout_changes_l3(self):
         source = SOURCE.replace("private_storage: STORAGE", "private_storage: [2]Payload")
         source += "\nstruct Payload { count: STORAGE }\n"
