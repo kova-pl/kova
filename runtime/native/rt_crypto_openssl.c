@@ -12,24 +12,147 @@
 #if defined(KEEL_HAS_STATIC_CRYPTO)
 #define OPENSSL_SUPPRESS_DEPRECATED
 #include <openssl/hmac.h>
+#else
+#include "rt_wasm_crypto/crypto_internal.h"
+
+typedef struct {
+    uint32_t state[8];
+    uint64_t bytes;
+    uint8_t block[64];
+} Sha256;
+
+typedef struct {
+    const uint8_t* data;
+    size_t len;
+} HmacSpan;
+
+static uint32_t rotr32(uint32_t x, unsigned n) {
+    return (x >> n) | (x << (32 - n));
+}
+
+/* FIPS 180-4 SHA-256 compression, using a rolling message schedule. */
+static void sha256_compress(Sha256* ctx) {
+    static const uint32_t round_constant[64] = {
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    };
+    uint32_t w[16];
+    for (size_t i = 0; i < 16; ++i) {
+        const uint8_t* p = ctx->block + 4 * i;
+        w[i] = (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+    }
+    uint32_t a = ctx->state[0], b = ctx->state[1], c = ctx->state[2], d = ctx->state[3];
+    uint32_t e = ctx->state[4], f = ctx->state[5], g = ctx->state[6], h = ctx->state[7];
+    for (size_t i = 0; i < 64; ++i) {
+        size_t slot = i % 16;
+        if (i >= 16) {
+            uint32_t x = w[(i - 15) % 16], y = w[(i - 2) % 16];
+            uint32_t s0 = rotr32(x, 7) ^ rotr32(x, 18) ^ (x >> 3);
+            uint32_t s1 = rotr32(y, 17) ^ rotr32(y, 19) ^ (y >> 10);
+            w[slot] += s0 + s1 + w[(i - 7) % 16];
+        }
+        uint32_t sum1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+        uint32_t choice = (e & f) ^ (~e & g);
+        uint32_t t1 = h + sum1 + choice + round_constant[i] + w[slot];
+        uint32_t sum0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+        uint32_t majority = (a & b) ^ (a & c) ^ (b & c);
+        uint32_t t2 = sum0 + majority;
+        h = g; g = f; f = e; e = d + t1;
+        d = c; c = b; b = a; a = t1 + t2;
+    }
+    ctx->state[0] += a; ctx->state[1] += b; ctx->state[2] += c; ctx->state[3] += d;
+    ctx->state[4] += e; ctx->state[5] += f; ctx->state[6] += g; ctx->state[7] += h;
+    keel_rt_crypto_zeroize((uint8_t*)w, sizeof(w));
+}
+
+static void sha256_reset(Sha256* ctx) {
+    *ctx = (Sha256){.state = {
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    }};
+}
+
+static void sha256_update(Sha256* ctx, const uint8_t* data, size_t len) {
+    while (len) {
+        size_t used = (size_t)(ctx->bytes % sizeof(ctx->block));
+        size_t count = sizeof(ctx->block) - used;
+        if (count > len) count = len;
+        memcpy(ctx->block + used, data, count);
+        ctx->bytes += count;
+        if (used + count == sizeof(ctx->block)) sha256_compress(ctx);
+        data += count;
+        len -= count;
+    }
+}
+
+static void sha256_final(Sha256* ctx, uint8_t out[KEEL_SHA256_SIZE]) {
+    size_t used = (size_t)(ctx->bytes % sizeof(ctx->block));
+    size_t length_offset = sizeof(ctx->block) - 8;
+    ctx->block[used++] = 0x80;
+    if (used > length_offset) {
+        memset(ctx->block + used, 0, sizeof(ctx->block) - used);
+        sha256_compress(ctx);
+        used = 0;
+    }
+    memset(ctx->block + used, 0, length_offset - used);
+    crypto_store64_be(ctx->block + length_offset, ctx->bytes << 3);
+    sha256_compress(ctx);
+    for (size_t i = 0; i < KEEL_SHA256_SIZE; ++i)
+        out[i] = (uint8_t)(ctx->state[i / 4] >> (8 * (3 - i % 4)));
+    keel_rt_crypto_zeroize((uint8_t*)ctx, sizeof(*ctx));
+}
+
+/* RFC 2104 HMAC. Streaming spans keeps HKDF scratch independent of info length. */
+static void portable_hmac_sha256(const uint8_t* key, size_t key_len, const HmacSpan* spans,
+                                 size_t count, uint8_t out[KEEL_SHA256_SIZE]) {
+    Sha256 ctx;
+    uint8_t pad[sizeof(ctx.block)] = {0};
+    uint8_t inner[KEEL_SHA256_SIZE];
+    sha256_reset(&ctx);
+    if (key_len > sizeof(pad)) {
+        sha256_update(&ctx, key, key_len);
+        sha256_final(&ctx, pad);
+        sha256_reset(&ctx);
+    } else if (key_len) {
+        memcpy(pad, key, key_len);
+    }
+
+    for (size_t i = 0; i < sizeof(pad); ++i) pad[i] ^= 0x36;
+    sha256_update(&ctx, pad, sizeof(pad));
+    for (size_t i = 0; i < count; ++i) sha256_update(&ctx, spans[i].data, spans[i].len);
+    sha256_final(&ctx, inner);
+
+    for (size_t i = 0; i < sizeof(pad); ++i) pad[i] ^= 0x36 ^ 0x5c;
+    sha256_reset(&ctx);
+    sha256_update(&ctx, pad, sizeof(pad));
+    sha256_update(&ctx, inner, sizeof(inner));
+    sha256_final(&ctx, out);
+    keel_rt_crypto_zeroize(inner, sizeof(inner));
+    keel_rt_crypto_zeroize(pad, sizeof(pad));
+}
 #endif
 
 static int32_t crypto_hmac_sha256(const uint8_t* key, size_t key_len, const uint8_t* data,
                                   size_t len, uint8_t out[KEEL_SHA256_SIZE]) {
-#if defined(KEEL_HAS_STATIC_CRYPTO)
     if (key_len > INT_MAX) return KEEL_CRYPTO_INVALID;
+#if defined(KEEL_HAS_STATIC_CRYPTO)
     const uint8_t empty = 0;
     unsigned int written = 0;
     if (HMAC(EVP_sha256(), key ? key : &empty, (int)key_len, data ? data : &empty,
              len, out, &written) && written == KEEL_SHA256_SIZE) return 0;
-#else
-    (void)key;
-    (void)key_len;
-    (void)data;
-    (void)len;
-#endif
     keel_rt_crypto_zeroize(out, KEEL_SHA256_SIZE);
     return KEEL_CRYPTO_BACKEND;
+#else
+    const HmacSpan span = {data, len};
+    portable_hmac_sha256(key, key_len, &span, 1, out);
+    return 0;
+#endif
 }
 
 int32_t keel_crypto_hkdf_sha256_extract(const uint8_t* salt, size_t salt_len,
@@ -48,11 +171,13 @@ int32_t keel_crypto_hkdf_sha256_expand(const uint8_t* prk, size_t prk_len,
     if (!len) return 0;
 #if defined(KEEL_HAS_STATIC_CRYPTO)
     HMAC_CTX* ctx = HMAC_CTX_new();
+#endif
     uint8_t block[KEEL_SHA256_SIZE];
     size_t offset = 0;
     uint8_t counter = 1;
     int32_t status = 0;
     while (offset < len) {
+#if defined(KEEL_HAS_STATIC_CRYPTO)
         unsigned int written = 0;
         if (!ctx || HMAC_Init_ex(ctx, prk, (int)prk_len, EVP_sha256(), NULL) != 1 ||
             (offset && HMAC_Update(ctx, block, sizeof(block)) != 1) ||
@@ -62,19 +187,21 @@ int32_t keel_crypto_hkdf_sha256_expand(const uint8_t* prk, size_t prk_len,
             status = KEEL_CRYPTO_BACKEND;
             break;
         }
+#else
+        const HmacSpan spans[] = {{block, offset ? sizeof(block) : 0}, {info, info_len}, {&counter, 1}};
+        portable_hmac_sha256(prk, prk_len, spans, sizeof(spans) / sizeof(spans[0]), block);
+#endif
         size_t count = len - offset < sizeof(block) ? len - offset : sizeof(block);
         for (size_t i = 0; i < count; ++i) out[offset + i] = block[i];
         offset += count;
         ++counter;
     }
+#if defined(KEEL_HAS_STATIC_CRYPTO)
     HMAC_CTX_free(ctx);
+#endif
     keel_rt_crypto_zeroize(block, sizeof(block));
     if (status != 0) keel_rt_crypto_zeroize(out, len);
     return status;
-#else
-    keel_rt_crypto_zeroize(out, len);
-    return KEEL_CRYPTO_BACKEND;
-#endif
 }
 
 int32_t keel_crypto_hkdf_sha256(const uint8_t* salt, size_t salt_len,
