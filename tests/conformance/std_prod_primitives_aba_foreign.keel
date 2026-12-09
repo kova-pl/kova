@@ -1,0 +1,44 @@
+//! KOV-1323 ABA tests use the implementation package to match both reused addresses.
+
+package std.mem
+
+import rt.obs.ledger.{init_owner_ledger}
+import std.mem.foreign_lease.{ForeignLedgerValue, ForeignMemoryLedger}
+
+@test("KOV-1323 foreign leases reject stale owner and claim incarnations at reused addresses")
+fn test_stale_foreign_lease() {
+    let owner = init_owner_ledger(53, 1, 57, 0)
+    let old = ForeignMemoryLedger.from_runtime(owner)
+    let (_, first) = old.register_foreign(128, 10)
+    let mut stale = first
+    let _ = old.release_foreign(stale)
+    old.destroy()
+
+    let fresh = ForeignMemoryLedger.from_runtime(owner)
+    defer fresh.destroy()
+    let (_, lease) = fresh.register_foreign(128, 10)
+    assert(stale.owner_incarnation > 0 && stale.owner_incarnation < lease.owner_incarnation)
+    assert(stale.claim_incarnation > 0 && stale.claim_incarnation < lease.claim_incarnation)
+    stale.owner = lease.owner
+    stale.claim = lease.claim
+    assert(!stale.belongs_to(fresh))
+    assert_eq(fresh.release_foreign(stale).external_registered_bytes, 128)
+    stale.owner_incarnation = lease.owner_incarnation
+    assert(stale.belongs_to(fresh))
+    assert_eq(fresh.release_foreign(stale).external_registered_bytes, 128)
+    assert_eq(fresh.runtime_ledger().external_borrows_active, 1)
+    assert_eq(fresh.release_foreign(lease).external_registered_bytes, 0)
+}
+
+@test("KOV-1323 inline foreign entries reject a recreated owner with the same ID and slot")
+fn test_stale_inline_foreign_entry() {
+    let (old, stale) = ForeignLedgerValue.create(53).register_foreign(128, 10)
+    let _ = old.release_foreign(stale)
+    let (fresh, entry) = ForeignLedgerValue.create(53).register_foreign(128, 10)
+    assert_eq(stale.owner_ledger_id, entry.owner_ledger_id)
+    assert_eq(stale.claim_slot, entry.claim_slot)
+    assert(stale.owner_incarnation > 0 && stale.owner_incarnation < entry.owner_incarnation)
+    let replayed = fresh.release_foreign(stale)
+    assert_eq(replayed.external_registered_bytes, 128)
+    assert_eq(replayed.release_foreign(entry).external_registered_bytes, 0)
+}

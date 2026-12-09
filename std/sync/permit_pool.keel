@@ -2,7 +2,7 @@
 
 package std.sync
 
-import std.internal.rt.{keel_task_ambient_cancel}
+import std.internal.rt.{keel_resource_next_incarnation, keel_task_ambient_cancel}
 import std.mem.{__alloc_state, __free_state, keel_sync_resource_lock, keel_sync_resource_unlock}
 import std.sync.{keel_sync_resource_publish, keel_sync_wait_resource}
 import std.task.{monotonic_now_ns}
@@ -30,6 +30,7 @@ pub struct PermitLease {
     pub acquired_mono_ns: u64,
     pub permits: i64,
     owner: i64,
+    owner_incarnation: u64,
     generation: u64,
 }
 
@@ -75,6 +76,7 @@ pub struct PermitPool {
     pub bucket_le_10ms: i64,
     pub bucket_gt_10ms: i64,
     state: i64,
+    incarnation: u64,
 }
 
 fn permit_claim(owner: usize, request: usize, _second: usize, _third: usize, _node: usize) -> i32 {
@@ -123,7 +125,7 @@ impl PermitPool {
         return PermitPool {
             pool_id: pool_id, total_permits: cap, available_permits: cap,
             wait_rejections: 0, bucket_le_1ms: 0, bucket_le_10ms: 0,
-            bucket_gt_10ms: 0, state: address,
+            bucket_gt_10ms: 0, state: address, incarnation: unsafe { keel_resource_next_incarnation() },
         }
     }
 
@@ -150,7 +152,7 @@ impl PermitPool {
             pool_id: self.pool_id, total_permits: self.total_permits,
             available_permits: snapshot.available_permits, wait_rejections: snapshot.rejected,
             bucket_le_1ms: snapshot.hold_buckets[0], bucket_le_10ms: snapshot.hold_buckets[1],
-            bucket_gt_10ms: longer_holds, state: self.state,
+            bucket_gt_10ms: longer_holds, state: self.state, incarnation: self.incarnation,
         }
     }
 
@@ -195,6 +197,7 @@ impl PermitPool {
             unsafe { keel_sync_resource_unlock(gate) }
             return (self.refresh(), Ok(PermitLease {
                 pool_id: self.pool_id, permits: permits, owner: self.state,
+                owner_incarnation: self.incarnation,
                 acquired_mono_ns: if wait { builtin.lossy_to[u64](monotonic_now_ns()) } else { now },
                 generation: generation,
             }))
@@ -223,7 +226,7 @@ impl PermitPool {
     }
 
     pub fn release(self, lease: PermitLease, now_mono_ns: u64) -> (PermitPool, Result[i64, PermitErr]) {
-        if lease.owner != self.state {
+        if lease.owner != self.state || lease.owner_incarnation != self.incarnation {
             return (self.refresh(), Err(PermitErr.InvalidRelease))
         }
         let owner = builtin.lossy_to[usize](self.state)

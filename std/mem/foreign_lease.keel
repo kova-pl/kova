@@ -70,6 +70,7 @@ pub struct ForeignMemoryLedger {
     pub sub_buckets: SubBucketBytes16,
     runtime_owner: OwnerResourceLedger,
     state: i64,
+    incarnation: u64,
 }
 
 struct ForeignState {
@@ -77,23 +78,23 @@ struct ForeignState {
     sub_buckets: SubBucketBytes16,
     foreign_leases: u32,
     claims: i64,
-    next_sequence: u64,
 }
 
 // A lease accounts for a registration. The FFI caller owns the actual memory.
 @must_use("release the foreign memory registration")
 pub struct ForeignMemLease {
     owner: i64,
+    owner_incarnation: u64,
     registered_bytes: i64,
     tag_id: u32,
     sub_bucket: u8,
     claim: i64,
-    sequence: u64,
+    claim_incarnation: u64,
 }
 
 struct ForeignClaim {
     next: i64,
-    sequence: u64,
+    incarnation: u64,
 }
 
 impl ForeignMemLease {
@@ -104,7 +105,7 @@ impl ForeignMemLease {
     @no_alloc
     @no_suspend
     pub fn belongs_to(self, ledger: ForeignMemoryLedger) -> bool {
-        return self.owner == ledger.state
+        return self.owner == ledger.state && self.owner_incarnation == ledger.incarnation
     }
 }
 
@@ -320,7 +321,7 @@ impl ForeignMemoryLedger {
         unsafe {
             ptr_store[ForeignState](state, 0, ForeignState {
                 external_registered_bytes: 0, sub_buckets: buckets, foreign_leases: 0,
-                claims: 0, next_sequence: 1,
+                claims: 0,
             })
         }
         return ForeignMemoryLedger {
@@ -330,6 +331,7 @@ impl ForeignMemoryLedger {
             sub_buckets: buckets,
             runtime_owner: owner,
             state: state,
+            incarnation: unsafe { keel_resource_next_incarnation() },
         }
     }
 
@@ -346,7 +348,7 @@ impl ForeignMemoryLedger {
         return ForeignMemoryLedger {
             owner_ledger_id: self.owner_ledger_id, managed_bytes: self.managed_bytes,
             external_registered_bytes: state.external_registered_bytes, sub_buckets: state.sub_buckets,
-            runtime_owner: self.runtime_owner, state: self.state,
+            runtime_owner: self.runtime_owner, state: self.state, incarnation: self.incarnation,
         }
     }
 
@@ -371,9 +373,9 @@ impl ForeignMemoryLedger {
         let slot = sub_bucket & 15
         let claim = if size != 0 { unsafe { malloc(sizeof[ForeignClaim]()) } } else { 0 }
         assert_msg(size == 0 || claim != 0, "foreign registration allocation failed")
+        let incarnation = if claim != 0 { unsafe { keel_resource_next_incarnation() } } else { 0 }
         let gate = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](self.state)) }
         let mut state = unsafe { ptr_load[ForeignState](self.state, 0) }
-        let sequence = state.next_sequence
         if claim != 0 {
             assert_msg(size <= 9223372036854775807 - state.external_registered_bytes, "foreign byte accounting overflow")
             let limit = 4294967295 - local_external_borrows(self.runtime_owner)
@@ -381,9 +383,8 @@ impl ForeignMemoryLedger {
                 keel_foreign_borrow_acquire(self.runtime_owner.owner_id, self.runtime_owner.owner_gen, limit)
             }
             assert_msg(acquired, "foreign owner borrow registration failed")
-            unsafe { ptr_store[ForeignClaim](claim, 0, ForeignClaim { next: state.claims, sequence: sequence }) }
+            unsafe { ptr_store[ForeignClaim](claim, 0, ForeignClaim { next: state.claims, incarnation: incarnation }) }
             state.claims = claim
-            state.next_sequence += 1
             state.foreign_leases += 1
             state.external_registered_bytes += size
             state.sub_buckets = sub_bucket_add16(state.sub_buckets, slot, size)
@@ -391,8 +392,8 @@ impl ForeignMemoryLedger {
         }
         unsafe { keel_sync_resource_unlock(gate) }
         return (self.with_snapshot(state), ForeignMemLease {
-            owner: self.state, registered_bytes: size, tag_id: tag_id,
-            sub_bucket: slot, claim: claim, sequence: sequence,
+            owner: self.state, owner_incarnation: self.incarnation, registered_bytes: size, tag_id: tag_id,
+            sub_bucket: slot, claim: claim, claim_incarnation: incarnation,
         })
     }
 
@@ -404,7 +405,7 @@ impl ForeignMemoryLedger {
         let mut address = state.claims
         while address != 0 {
             let claim = unsafe { ptr_load[ForeignClaim](address, 0) }
-            if address == lease.claim && claim.sequence == lease.sequence {
+            if address == lease.claim && claim.incarnation == lease.claim_incarnation {
                 if previous == 0 {
                     state.claims = claim.next
                 } else {

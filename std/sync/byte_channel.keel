@@ -2,7 +2,7 @@
 
 package std.sync
 
-import std.internal.rt.{keel_task_ambient_cancel}
+import std.internal.rt.{keel_resource_next_incarnation, keel_task_ambient_cancel}
 import std.mem.{__alloc_state, __free_state, keel_sync_resource_lock, keel_sync_resource_unlock}
 import std.sync.{keel_sync_resource_publish, keel_sync_wait_resource}
 
@@ -61,6 +61,7 @@ pub struct ByteReservation {
     pub hold_reason: u32,
     pub issued_seq: u64,
     owner: i64,
+    owner_incarnation: u64,
 }
 
 impl ByteReservation {
@@ -72,6 +73,7 @@ impl ByteReservation {
 pub struct ByteBoundedChannel[T] {
     pub byte_limit: i64,
     state: i64,
+    incarnation: u64,
 }
 
 pub struct ByteChanSnapshot {
@@ -176,7 +178,9 @@ impl[T] ByteBoundedChannel[T] {
             closed: false, next_reservation_seq: 1, live_reservations: 0,
             reservations: 0, head: 0, tail: 0,
         })
-        return ByteBoundedChannel[T] { byte_limit: limit, state: address }
+        return ByteBoundedChannel[T] {
+            byte_limit: limit, state: address, incarnation: unsafe { keel_resource_next_incarnation() },
+        }
     }
 
     pub fn snapshot(self) -> ByteChanSnapshot {
@@ -234,7 +238,7 @@ impl[T] ByteBoundedChannel[T] {
         let node = byte_node_load(address)
         unsafe { keel_sync_resource_unlock(gate) }
         return Ok(ByteReservation {
-            bytes: bytes, owner: self.state, issued_seq: node.sequence,
+            bytes: bytes, owner: self.state, owner_incarnation: self.incarnation, issued_seq: node.sequence,
             hold_reason: if node.held { HOLD_REASON_BYTE_QUOTA_FULL } else { 0 },
         })
     }
@@ -252,7 +256,9 @@ impl[T] ByteBoundedChannel[T] {
 
     @must_use("check the channel send result")
     pub fn try_send_reserved(self, reservation: ByteReservation, value: T) -> Result[i64, ByteChanErr] {
-        if reservation.owner != self.state { return Err(ByteChanErr.InvalidReservation) }
+        if reservation.owner != self.state || reservation.owner_incarnation != self.incarnation {
+            return Err(ByteChanErr.InvalidReservation)
+        }
         let owner = builtin.lossy_to[usize](self.state)
         let gate = unsafe { keel_sync_resource_lock(owner) }
         let current = byte_state_load(self.state)
@@ -289,7 +295,9 @@ impl[T] ByteBoundedChannel[T] {
     }
 
     pub fn release_reservation(self, reservation: ByteReservation) -> Result[i64, ByteChanErr] {
-        if reservation.owner != self.state { return Err(ByteChanErr.InvalidReservation) }
+        if reservation.owner != self.state || reservation.owner_incarnation != self.incarnation {
+            return Err(ByteChanErr.InvalidReservation)
+        }
         let owner = builtin.lossy_to[usize](self.state)
         let gate = unsafe { keel_sync_resource_lock(owner) }
         let (state, address) = byte_unlink_reservation(byte_state_load(self.state), reservation)
