@@ -13,6 +13,7 @@ import io
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import subprocess
@@ -433,11 +434,21 @@ class CguCodegenTests(unittest.TestCase):
         analyzer = "keel_fn_stage1_analyze_snapshot"
         probe = "keel_fn_stage1_analyzer_available"
         formatter = "keel_fn_stage1_format_source"
+        if sys.platform == "win32":
+            mismatched_expected = {"keel_fn_main", "main"}
+            mismatched_absent = {analyzer, formatter, analyzer + ".value", formatter + ".value"}
+        else:
+            mismatched_expected = {analyzer, formatter}
+            mismatched_absent = {analyzer + ".value", formatter + ".value"}
+        llvm = self.inspect(MISMATCHED_HOST_ENTRIES)
+        for name in ("stage1_analyze_snapshot", "stage1_format_source"):
+            self.assertRegex(llvm, rf'define [^\n]+ @(?:"keel_fn_{name}"|keel_fn_{name})\(')
+            self.assertNotIn(f'@keel_fn_{name}.value', llvm)
         for name, kir, expected, absent in (
             ("host-entry", HOST_ENTRIES,
              {analyzer, probe, formatter, analyzer + ".value", formatter + ".value"}, set()),
             ("host-entry-mismatched", MISMATCHED_HOST_ENTRIES,
-             {analyzer, formatter}, {analyzer + ".value", formatter + ".value"}),
+             mismatched_expected, mismatched_absent),
         ):
             with self.subTest(name=name):
                 obj = self.work / (name + ".o")
@@ -447,6 +458,57 @@ class CguCodegenTests(unittest.TestCase):
                 names = {line.split()[-1].lstrip("_") for line in symbols.splitlines() if line.split()}
                 self.assertTrue(expected <= names, (expected - names, symbols))
                 self.assertFalse(absent & names, symbols)
+
+    def test_coff_release_executable_linkage(self):
+        kir = HOST_ENTRIES + """\
+EXT unresolved_optional_runtime_feature void
+FN unused_optional_feature void
+EXPR (call unresolved_optional_runtime_feature)
+ENDFN
+FN exported i64
+RET (int 42)
+ENDFN
+ATTR fn exported export "coff_public_function"
+FN stage1_format_available i64
+RET (int 1)
+ENDFN
+FN keel_vthread_entry void entry:i64 arg:i64
+ENDFN
+"""
+        path = self.write("coff-release.kir", kir)
+        # Release LLVM builds may have only the host architecture enabled.
+        arch = "aarch64" if platform.machine().lower() in {"arm64", "aarch64"} else "x86_64"
+        result = self.command(*self.probe, "inspect-coff-executable", path,
+                              f"{arch}-pc-windows-msvc", self.work / "coff-release.o")
+        self.verify_llvm(result.stdout)
+        ir = result.stdout.decode()
+        self.assertIn('define internal void @"keel_fn_unused_optional_feature"(', ir)
+        self.assertIn('call void @"unresolved_optional_runtime_feature"(', ir)
+        self.assertIn('define i32 @main(', ir)
+        self.assertIn('define i64 @"keel_fn_main"(', ir)
+        self.assertIn('define i64 @"keel_fn_exported"(', ir)
+        self.assertIn('define dllexport i64 @"coff_public_function"(', ir)
+        for name in ("stage1_analyze_snapshot", "stage1_format_source"):
+            self.assertIn(f'define %keel.text @"keel_fn_{name}.value"(', ir)
+            self.assertIn(f'define dllexport ptr @"keel_fn_{name}"(', ir)
+        for name, return_type in (("stage1_analyzer_available", "i64"),
+                                  ("stage1_format_available", "i64"), ("keel_vthread_entry", "void")):
+            self.assertIn(f'define {return_type} @"keel_fn_{name}"(', ir)
+
+    @unittest.skipUnless(sys.platform == "win32", "requires a native COFF link")
+    def test_coff_release_kept_object_links_without_optional_extern(self):
+        source = self.write("optional.keel", """\
+extern "C" fn unresolved_optional_runtime_feature() -> i64
+fn unused_optional_feature() -> i64 { return unsafe { unresolved_optional_runtime_feature() } }
+fn main() -> i64 { return 0 }
+""")
+        for optimization in ("-O2", "--release"):
+            with self.subTest(optimization=optimization):
+                obj = self.work / f"optional{optimization}.o"
+                output = self.work / f"optional{optimization}.exe"
+                self.command(self.compiler, "build", source, optimization, "--keep-obj", obj, "-o", output)
+                self.assertNotIn(b"unresolved_optional_runtime_feature", obj.read_bytes())
+                self.assertEqual(self.run_binary(output), (0, b""))
 
     def test_cgu_locations_key(self):
         base = "/tmp/workspace-a/src/module.keel"
