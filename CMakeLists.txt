@@ -605,6 +605,7 @@ else()
 set(_keel_runtime_link_scope PUBLIC)
 add_library(keel_rt_core_objects OBJECT
     ${_keel_wasm_micro_sources}
+    ${_keel_wasm_task_sources}
     ${_keel_wasm_gc_sources}
     ${_keel_wasm_collections_sources}
     ${_keel_wasm_bytes_sources}
