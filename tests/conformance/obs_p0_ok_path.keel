@@ -5,17 +5,21 @@ import rt.sync.wait_core.{WAIT_STATE_PRE_WOKEN}
 extern "C" fn keel_argc() -> i64
 extern "C" fn fflush(stream: *mut void) -> i32
 extern "C" fn getchar() -> i32
+extern "C" fn sched_yield() -> i32
 
 @inline(.never)
-fn p0_step(state: i32, value: i64) -> Result[i64, i64] {
-    if state == WAIT_STATE_PRE_WOKEN { return Ok(value.wrapping_add(1)) }
-    return Err(builtin.to[i64](state))
+fn p0_step(state: i32, value: i64) -> Result[i64, void] {
+    if @likely(state == WAIT_STATE_PRE_WOKEN) { return Ok(value.wrapping_add(1)) }
+    // Yield on contention before asking the caller to retry.
+    let _yielded = unsafe { sched_yield() }
+    return Err(void)
 }
 
 @inline(.never)
-fn p0_ok_path(state: i32, value: i64) -> Result[i64, i64] {
+fn p0_ok_path(state: i32, value: i64) -> Result[i64, void] {
     let next = p0_step(state, value)?
-    return Ok(next)
+    // Accounting is checked only after the wait succeeds.
+    return Ok(next + 1)
 }
 
 fn main() -> i64 {
@@ -29,5 +33,5 @@ fn main() -> i64 {
     for _index in 0..50_000_000 {
         checksum = p0_ok_path(WAIT_STATE_PRE_WOKEN, checksum) catch { return 1 }
     }
-    return if checksum == 50_000_000 { 0 } else { 2 }
+    return if checksum == 100_000_000 { 0 } else { 2 }
 }

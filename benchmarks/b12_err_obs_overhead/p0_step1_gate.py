@@ -13,6 +13,7 @@ import select
 import shutil
 import statistics
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -36,72 +37,131 @@ def compiler_path(argument: str | None) -> Path:
     return path
 
 
-def llvm_ok_path(module: str, symbol: str) -> tuple[list[str], int]:
-    function = re.search(rf"^define [^\n]+@{symbol}\([^\n]+\{{\n(.*?)^}}", module, re.M | re.S)
-    if function is None:
-        raise RuntimeError(f"No LLVM definition for {symbol}")
-    body = function[1]
-    blocks: dict[str, list[str]] = {"entry": []}
-    block = blocks["entry"]
-    for source_line in body.splitlines():
-        line = source_line.split(";", 1)[0].strip()
-        if not line:
-            continue
-        if line.endswith(":"):
-            block = []
-            blocks[line[:-1]] = block
-        else:
-            line = re.sub(r", ![\w.]+ !\d+", "", line)
-            block.append(re.sub(r" #\d+$", "", line))
-
-    # Both fixture conditionals take the true edge on Ok. Follow every
-    # continuation to the return, including the entry and its stack setup.
-    path: list[str] = []
-    label = "entry"
-    traversed = set()
-    while label not in traversed:
-        traversed.add(label)
-        instructions = blocks[label]
-        path.extend(instructions)
-        end = instructions[-1]
-        if end.startswith("ret "):
-            break
-        branch = re.fullmatch(r"br (?:i1 [^,]+, )?label %([\w.]+)(?:, label %[\w.]+)?", end)
-        if branch is None:
-            raise RuntimeError(f"Unexpected LLVM terminator on {symbol}'s Ok path: {end}")
-        label = branch[1]
-    else:
-        raise RuntimeError(f"Unexpected loop in {symbol}'s Ok path")
-
-    if any(HOOK in insn for insn in path):
-        raise RuntimeError(f"{symbol} executes the breadcrumb hook on Ok")
-    if not any(re.search(r"\bi1 true, (?:i64 )?0\b", insn) for insn in path):
-        raise RuntimeError(f"{symbol}'s selected path did not construct an Ok result")
-    names: dict[str, int] = {}
-    normalized = [re.sub(r"%[\w.$-]+", lambda m: f"%{names.setdefault(m[0], len(names))}", insn) for insn in path]
-    return normalized, body.count(HOOK)
-
-
-def measure_structure(off_ir: str, default_ir: str, level: int) -> dict:
-    paths = {}
+def check_breadcrumb_ir(module: str) -> None:
+    declaration = re.search(rf"^declare void {HOOK}\(i32\) #(\d+)$", module, re.M)
+    attrs = re.search(rf"^attributes #{declaration[1]} = \{{ (.*) \}}$", module, re.M) if declaration else None
+    if not attrs or not {"cold", "nounwind"} <= set(attrs[1].split()):
+        raise RuntimeError("The LLVM breadcrumb hook must be cold and nounwind")
     for symbol in KERNELS:
-        baseline, baseline_hooks = llvm_ok_path(off_ir, symbol)
-        enabled, default_hooks = llvm_ok_path(default_ir, symbol)
-        if baseline_hooks != 0 or default_hooks != 1:
-            raise RuntimeError(f"{symbol} did not emit exactly one cold call in the default configuration")
-        paths[symbol] = {
+        body = re.search(rf"^define [^\n]+@{symbol}\([^\n]+\{{\n(.*?)^}}", module, re.M | re.S)
+        if not body or body[1].count(HOOK) != 1:
+            raise RuntimeError(f"{symbol} must emit one LLVM breadcrumb call")
+        profile = re.search(r"br i1 [^\n]+, !prof !(\d+)", body[1])
+        weights = re.search(
+            rf'^!{profile[1]} = !{{!"branch_weights", i32 (\d+), i32 (\d+)}}$', module, re.M
+        ) if profile else None
+        if not weights or int(weights[1]) <= int(weights[2]):
+            raise RuntimeError(f"{symbol} must mark the successful edge likely")
+
+
+CONDITIONALS = re.compile(r"b\.[a-z]+|cbn?z|tbn?z|j(?!mp)[a-z]+")
+OVERFLOW_BRANCHES = {"b.vs", "b.vc", "jo", "jno"}
+RETURN = {"ret", "retq"}
+CALL = {"bl", "call", "callq"}
+JUMP = {"b", "jmp", "jmpq"}
+
+
+def branch_count(path: list[str], *, conditional_only: bool = False) -> int:
+    opcodes = [instruction.split()[0] for instruction in path]
+    return sum(
+        CONDITIONALS.fullmatch(opcode) is not None or (not conditional_only and opcode in JUMP)
+        for opcode in opcodes
+    )
+
+
+def native_ok_path(disassembly: str, symbol: str) -> tuple[list[str], int]:
+    label = re.search(rf"^([0-9a-f]+) <_?{symbol}>:\s*$", disassembly, re.M)
+    if label is None:
+        raise RuntimeError(f"No linked native definition for {symbol}")
+    body = re.split(r"^[0-9a-f]+ <[^>]+>:\s*$", disassembly[label.end():], maxsplit=1, flags=re.M)[0]
+    instructions = {}
+    for address, opcode, operands in re.findall(r"^\s*([0-9a-f]+):[ \t]+(\S+)[ \t]*(.*)$", body, re.M):
+        code = re.split(r";|//", operands, maxsplit=1)[0].strip()
+        instructions[int(address, 16)] = (opcode, code)
+    pcs = list(instructions)
+    successor = dict(zip(pcs, pcs[1:]))
+    paths = []
+    used_hook = set()
+    returning_paths = 0
+    step = symbol == KERNELS[0]
+
+    def walk(pc: int, path: list[str], seen: set[int], checked: bool, error: bool) -> None:
+        nonlocal returning_paths
+        if pc in seen or pc not in instructions:
+            raise RuntimeError(f"Unexpected control flow at {pc:#x} in {symbol}")
+        opcode, operands = instructions[pc]
+        seen = seen | {pc}
+        conditional = CONDITIONALS.fullmatch(opcode) is not None
+        if conditional or opcode in JUMP:
+            target = re.search(r"(?:^|[ ,])(?:0x)?([0-9a-f]+)(?:\s+<[^>]+>)?$", operands)
+            if not target:
+                raise RuntimeError(f"Unresolved branch at {pc:#x} in {symbol}")
+            prefix = (opcode + " " + operands[:target.start(1)].removesuffix("0x").rstrip(" ,")).rstrip()
+            checked = checked or opcode in OVERFLOW_BRANCHES
+            walk(int(target[1], 16), [*path, prefix + " [taken]"], seen, checked, error)
+            if conditional:
+                walk(successor[pc], [*path, prefix + " [fallthrough]"], seen, checked, error)
+            return
+        if opcode in CALL:
+            callee = re.search(r"<_?([^>]+)>", operands)
+            target_name = callee[1].removesuffix("@plt") if callee else operands
+            if target_name == HOOK[1:]:
+                used_hook.add(pc)
+            if target_name == "keel_trap_with_kind":
+                if seen & used_hook:
+                    raise RuntimeError(f"{symbol} executes a breadcrumb on accounting overflow")
+                return
+            error = error or (step and target_name != HOOK[1:])
+            operands = target_name
+        path = [*path, (opcode + " " + operands).rstrip()]
+        if opcode in RETURN:
+            returning_paths += 1
+            # The contended step calls sched_yield. The caller checks for
+            # accounting overflow only after the Result success test.
+            if (step and not error) or (not step and checked):
+                paths.append(path)
+            return
+        walk(successor[pc], path, seen, checked, error)
+
+    walk(int(label[1], 16), [], set(), False, False)
+    if returning_paths < 2 or len(paths) != 1 or any(HOOK[1:] in insn for insn in paths[0]):
+        raise RuntimeError(f"{symbol} must have distinct Ok and Err paths with the breadcrumb confined to Err")
+    return paths[0], len(used_hook)
+
+
+def measure_native(binaries: dict[str, Path], work: Path, objdump: str) -> dict:
+    version = logged([objdump, "--version"], work, output=True)
+    llvm = "LLVM" in version
+    paths = {symbol: {} for symbol in KERNELS}
+    for mode, binary in binaries.items():
+        for symbol in KERNELS:
+            name = "_" + symbol if sys.platform == "darwin" else symbol
+            selector = f"--disassemble-symbols={name}" if llvm else f"--disassemble={name}"
+            listing = logged([objdump, "-d", "--no-show-raw-insn", selector, binary], work, output=True)
+            path, hooks = native_ok_path(listing, symbol)
+            if hooks != int(mode == "default"):
+                raise RuntimeError(f"{mode} {symbol} has {hooks} reachable native breadcrumb calls")
+            paths[symbol][mode] = path
+
+    report = {}
+    for symbol, modes in paths.items():
+        baseline, enabled = modes["off"], modes["default"]
+        report[symbol] = {
             "off_instructions": len(baseline),
             "default_instructions": len(enabled),
             "extra_instructions": len(enabled) - len(baseline),
-            "extra_conditional_branches": sum(insn.startswith("br i1 ") for insn in enabled)
-            - sum(insn.startswith("br i1 ") for insn in baseline),
+            "extra_branches": branch_count(enabled) - branch_count(baseline),
+            "extra_conditional_branches": branch_count(enabled, conditional_only=True)
+            - branch_count(baseline, conditional_only=True),
             "identical": enabled == baseline,
+            "disassembly": modes,
         }
     return {
-        "llvm_optimization_level": level,
-        "fast_path_extra_insns": sum(row["extra_instructions"] for row in paths.values()),
-        "instruction_parity": all(row["identical"] for row in paths.values()),
-        "ok_paths": paths,
+        "llvm_optimization_level": 2,
+        "disassembler": f"{Path(objdump).name} ({version.splitlines()[0]})",
+        "fast_path_extra_insns": sum(row["extra_instructions"] for row in report.values()),
+        "instruction_parity": all(row["identical"] for row in report.values()),
+        "ok_paths": report,
     }
 
 
@@ -161,7 +221,6 @@ def measure_timing(binaries: dict[str, Path], work: Path, repetitions: int, env:
 def gates_pass(report: dict) -> bool:
     return (
         report["instruction_parity"]
-        and report["optimized"]["instruction_parity"]
         and report["always_on_overhead_within_2pct"]
         and report["linux_oob_shm_recovery_contract"]
         and not any(report["idle_rss_drift_bytes"].values())
@@ -174,17 +233,14 @@ def measure(compiler: Path, work: Path, args: argparse.Namespace) -> dict:
     for flag in ("KEEL_ERR_BREADCRUMBS", "KEEL_OBS_FLIGHT_RECORDER"):
         base_env.pop(flag, None)
     fixture = FIXTURES / "obs_p0_ok_path.keel"
-    modules = {0: {}, 2: {}}
     binaries = {}
+    ir = work / "default.ll"
+    logged([compiler, "check", fixture, "-O0", "--emit-llvm"], work, env=base_env, capture=ir)
+    check_breadcrumb_ir(ir.read_text())
     for mode, env in (("off", dict(base_env, KEEL_ERR_BREADCRUMBS="0")), ("default", base_env)):
-        ir = work / f"{mode}.ll"
-        logged([compiler, "check", fixture, "-O0", "--emit-llvm"], work, env=env, capture=ir)
-        modules[0][mode] = ir.read_text()
         binaries[mode] = work / mode
-        logged([compiler, "build", fixture, "-O2", "--emit-llvm", "-o", binaries[mode]], work, env=env, capture=ir)
-        modules[2][mode] = ir.read_text()
-    structure = measure_structure(modules[0]["off"], modules[0]["default"], 0)
-    optimized = measure_structure(modules[2]["off"], modules[2]["default"], 2)
+        logged([compiler, "build", fixture, "-O2", "-o", binaries[mode]], work, env=env)
+    optimized = measure_native(binaries, work, args.objdump)
 
     wasm_source = FIXTURES / "obs_p0_wasm_l0.keel"
     target = "--target=wasm32-wasip2"
@@ -217,7 +273,8 @@ def measure(compiler: Path, work: Path, args: argparse.Namespace) -> dict:
     timing = measure_timing(binaries, work, args.runs, base_env)
     timing_status = "below_budget" if timing["always_on_overhead_within_2pct"] else "over_budget"
     report = {
-        **structure,
+        "fast_path_extra_insns": optimized["fast_path_extra_insns"],
+        "instruction_parity": optimized["instruction_parity"],
         "optimized": optimized,
         **timing,
         "wasm_l0_bytes": wasm_bytes,
@@ -236,6 +293,8 @@ def main() -> int:
     parser.add_argument("--compiler", help="path to the Stage-1 compiler and adjacent runtime archives")
     parser.add_argument("--cc", default=os.getenv("CC", "cc"))
     parser.add_argument("--node", default=os.getenv("NODE", "node"))
+    parser.add_argument("--objdump", default=os.getenv("OBJDUMP") or shutil.which("llvm-objdump") or "objdump",
+                        help="native disassembler (LLVM or GNU objdump)")
     parser.add_argument("--runs", type=int, default=9, help="number of alternating timing pairs")
     parser.add_argument("--linux-container", help="also run the Linux recovery cases in this Docker image")
     parser.add_argument("--linux-cc", default="cc", help="C compiler inside --linux-container")

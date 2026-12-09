@@ -17,6 +17,7 @@ import unittest
 from unittest.mock import patch
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+STEP1_GATE = ROOT / "benchmarks/b12_err_obs_overhead/p0_step1_gate.py"
 
 
 def _load_module(name: str, rel_path: str):
@@ -31,12 +32,10 @@ def _load_module(name: str, rel_path: str):
 
 class TestWave4Kov1320To1328(unittest.TestCase):
     def test_kov_1322_step1_rejects_timing_at_or_above_budget(self) -> None:
-        script = ROOT / "benchmarks/b12_err_obs_overhead/p0_step1_gate.py"
-        with patch.object(sys, "path", [str(script.parent), *sys.path]):
-            gate = _load_module("p0_step1_gate", str(script))
+        with patch.object(sys, "path", [str(STEP1_GATE.parent), *sys.path]):
+            gate = _load_module("p0_step1_gate", str(STEP1_GATE))
         report = {
             "instruction_parity": True,
-            "optimized": {"instruction_parity": True},
             "linux_oob_shm_recovery_contract": True,
             "idle_rss_drift_bytes": {"off": 0, "default": 0},
             "wasm_l0_bytes": 8192,
@@ -57,7 +56,7 @@ class TestWave4Kov1320To1328(unittest.TestCase):
                 measured = dict(report, **timing)
                 measured["passed"] = gate.gates_pass(measured)
                 with (
-                    patch.object(sys, "argv", [str(script)]),
+                    patch.object(sys, "argv", [str(STEP1_GATE)]),
                     patch.object(gate, "compiler_path"),
                     patch.object(gate, "measure", return_value=measured),
                     contextlib.redirect_stdout(io.StringIO()),
@@ -87,12 +86,11 @@ class TestWave4Kov1320To1328(unittest.TestCase):
         compiler = pathlib.Path(shutil.which(configured) or configured) if configured else ROOT / "build/dev-046/kova"
         if not compiler.is_file() or not shutil.which("node"):
             self.skipTest("Step 1 measurement requires Stage-1 and Node")
-        script = ROOT / "benchmarks/b12_err_obs_overhead/p0_step1_gate.py"
         container = os.getenv("KOVA_P0_LINUX_CONTAINER")
         linux_args = ["--linux-container", container] if container else []
         with tempfile.TemporaryFile(mode="w+") as output:
             result = subprocess.run(
-                [sys.executable, script, "--compiler", compiler.resolve(), "--runs", "5", *linux_args],
+                [sys.executable, STEP1_GATE, "--compiler", compiler.resolve(), "--runs", "5", *linux_args],
                 cwd=ROOT, stdout=output, stderr=subprocess.STDOUT, text=True, timeout=300,
             )
             output.seek(0)
@@ -105,6 +103,11 @@ class TestWave4Kov1320To1328(unittest.TestCase):
         self.assertEqual(report["fast_path_extra_insns"], 0)
         self.assertTrue(report["instruction_parity"])
         self.assertEqual(report["optimized"]["llvm_optimization_level"], 2)
+        self.assertIn("objdump", report["optimized"]["disassembler"].lower())
+        for path in report["optimized"]["ok_paths"].values():
+            self.assertEqual(path["extra_instructions"], 0)
+            self.assertEqual(path["extra_branches"], 0)
+            self.assertEqual(path["disassembly"]["off"], path["disassembly"]["default"])
         self.assertEqual(
             report["passed"],
             report["optimized"]["instruction_parity"]
