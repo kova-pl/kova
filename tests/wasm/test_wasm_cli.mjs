@@ -454,12 +454,15 @@ async function externalBase(compiler, work, t, stage1) {
     imports: Object.fromEntries(packages.map(pack => [pack.logical_id, pack.url])),
     preload: Object.fromEntries(packages.map(pack => [pack.logical_id, pack.preload])),
   }
+  const unusedSimulation = () => { throw Error("unexpected simulation host call") }
+  const hostEnv = {
+    keel_sim_cap_clock_now_ns: unusedSimulation,
+    keel_sim_cap_rng_next_u64: unusedSimulation,
+    keel_sim_cap_invariant_fatal: unusedSimulation,
+  }
   const baseLoader = await createLoader(mapForBase, {
     fetch: async file => new Response(baseFiles.get(file), {headers: {"Content-Type": "application/wasm"}}),
-    // The catalog links the simulation clock, but this fixture never calls it.
-    env: {
-      keel_sim_cap_clock_now_ns: () => { throw Error("unexpected simulation clock call") },
-    },
+    env: hostEnv,
   })
   for (const pack of packages) await baseLoader.loadChunk(pack.logical_id)
   const app = join(work, "external-app")
@@ -475,8 +478,10 @@ async function externalBase(compiler, work, t, stage1) {
     assert.ok(outputFiles.includes("importmap.json"))
     assert.ok(outputFiles.filter(file => file.endsWith(".wasm")).length >= 2)
     assert.ok(outputFiles.every(file => file === "importmap.json" ||
-      (file.endsWith(".wasm") && !/^(keel_rt_|std_)/.test(file))), outputFiles.join(", "))
-    assert.doesNotMatch(stderr, /\[wasm-cache\] (hit|miss) (keel_rt_|std[._])/)
+      (file.endsWith(".wasm") && !baseFiles.has(file))), outputFiles.join(", "))
+    for (const [, name] of stderr.matchAll(/^\[wasm-cache\] (?:hit|miss) (.+)$/gm)) {
+      assert.ok(!Object.hasOwn(manifest.packages, name), stderr)
+    }
     const map = JSON.parse(await readFile(join(out, "importmap.json")))
     const external = Object.fromEntries(Object.entries(map.imports).filter(([, url]) => url.startsWith(baseURL)))
     for (const pkg of ["keel_rt_core", "std_core", standard])
@@ -485,6 +490,7 @@ async function externalBase(compiler, work, t, stage1) {
     const requested = new Set()
     const loader = await createLoader(map, {
       baseURL: `https://app.example/${version}/importmap.json`,
+      env: hostEnv,
       async fetch(url, {integrity}) {
         const file = url.pathname.split("/").at(-1)
         const isStatic = url.origin === new URL(baseURL).origin
