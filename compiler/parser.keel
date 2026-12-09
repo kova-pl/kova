@@ -100,7 +100,7 @@ fn parse_primary(st: CompilerState) -> String {
         return parse_with(st)
     }
     if consume_kw(st, "context") {
-        return parse_context_get(st)
+        return parse_manager_context(st)
     }
     if k == 123 {
         return parse_block_expr(st)
@@ -204,16 +204,6 @@ fn parse_primary(st: CompilerState) -> String {
         if str_eq(name, "void") {
             set_last_ty(st, 3)
             return "(void)"
-        }
-        if str_eq(name, "Key") && peek_kind(st) == 91 {
-            set_pos(st, pos)
-            let ty: i64 = parse_primary_type(st)
-            let opened: bool = expect_kind(st, 123, "`{` in a Key initializer")
-            if opened {
-                let _close: bool = expect_kind(st, 125, "`}` after empty Key initializer")
-            }
-            set_last_ty(st, ty)
-            return "(int 0)"
         }
         let const_parameter: i64 = active_const_argument(st, name)
         if const_parameter >= 0 && lookup_var(st, name) < 0 {
@@ -378,12 +368,6 @@ fn parse_primary(st: CompilerState) -> String {
                 check_decl_access(st, pos, ivec_get(constant, 0), ivec_get(constant, 6), "constant", "read")
                 record_reference(st, pos, name, ivec_get(constant, 0), name, "const", ivec_get(constant, 3))
                 return comptime_kir(st, pos, comptime_load(ivec_get(constant, 5)), -1)
-            }
-            let key: i64 = parse_global_context_key(st, pos, name)
-            if key != 0 {
-                let key_ty: i64 = ivec_get(key, 2)
-                set_last_ty(st, key_ty)
-                return "(int " + i64_text(context_key_id(st, key_ty)) + ")"
             }
             let function: i64 = lookup_fn(st, name)
             if function >= 0 {
@@ -1326,7 +1310,7 @@ fn parse_sizeof(st: CompilerState, pos: i64, args: i64) -> String {
     } else if args == 0 {
         let name: String = peek_text(st)
         if at_kw(st, "ref") || (peek_kind_at(st, 1) == 91 &&
-            (str_eq(name, "Option") || str_eq(name, "Result") || str_eq(name, "Key"))) {
+            (str_eq(name, "Option") || str_eq(name, "Result"))) {
             ty = parse_type(st)
         } else if peek_kind_at(st, 1) == 41 && lookup_var(st, name) < 0 &&
             (scalar_type(name) >= 0 || lookup_aggregate(st, name) >= 0 || lookup_type_alias(st, name) != 0) {
@@ -3299,20 +3283,6 @@ fn parse_let(st: CompilerState, using_slot: bool) {
     } else if annotated {
         init = coerce_value(st, init_pos, ty, init, "initializer of `" + token_text(st, name_pos) + "`")
     }
-    if aggregate_kind(st, ty) == 11 && assignable(st, ty, get_last_ty(st)) {
-        ty = get_last_ty(st)
-        if context_key_id(st, ty) == 0 && str_eq(init, "(int 0)") {
-            let owner: String = package_name(st, name_pos)
-            let name: String = token_text(st, name_pos)
-            let scope: String = svec_get(st.fn_names, read_state_cell(st.current_fn_id))
-            let site = path_basename(svec_get(st.tok_files, init_pos)) + ":" +
-                i64_text(ivec_get(st.tok_offsets, init_pos))
-            let canonical = qualified_name(owner, scope + "." + name + "@" + site)
-            let id = register_context_slot(st, name_pos, canonical, 0)
-            ty = key_type(st, name_pos, type_component(st, ty, 0), id)
-            init = "(int " + i64_text(id) + ")"
-        }
-    }
     if str_starts_with(token_text(st, name_pos), "_") {
         let callee: i64 = lookup_fn(st, kir_direct_target(init))
         if aggregate_kind(st, ty) == 5 || (callee >= 0 && function_annotation(st, callee, "must_use") != 0) {
@@ -3957,56 +3927,27 @@ fn parse_block_expr(st: CompilerState) -> String {
     return "(with_expr " + ty_to_kir(st, get_last_ty(st)) + " (mem none) " + kir_block(body, tail) + ")"
 }
 
-fn parse_context_get(st: CompilerState) -> String {
-    let pos: i64 = cur_pos(st) - 1
+fn parse_manager_context(st: CompilerState) -> String {
+    let pos = cur_pos(st) - 1
     set_last_ty(st, -1)
-    if !expect_kind(st, 46, "`.` after context") {
-        return "(void)"
-    }
-    let name: String = peek_text(st)
-    if has_decl_flag(read_state_cell(st.current_fn_flags), 32) &&
-        (str_eq(name, "get") || (builtin_scope_slot(name) >= 1 && builtin_scope_slot(name) <= 5)) {
+    if !expect_kind(st, 46, "`.` after context") { return "(void)" }
+    let name = peek_text(st)
+    let slot = builtin_scope_slot(name)
+    if has_decl_flag(read_state_cell(st.current_fn_flags), 32) && slot >= 1 && slot <= 5 {
         report_error_at(st, pos, "E0209", "`@pure` function cannot read `context." + name + "`")
     }
-    if !consume_kw(st, "get") {
-        if str_eq(name, "task") {
-            advance(st)
-            set_last_ty(st, 5)
-            return task_evidence_value(st)
-        }
-        if builtin_scope_slot(name) != 0 {
-            advance(st)
-            set_last_ty(st, 5)
-            return "(ctx_get " + i64_text(builtin_scope_slot(name)) + " i64)"
-        }
-        report_error_at(st, pos, "E0101", "expected `context.get(KEY)`")
-        return "(void)"
+    if str_eq(name, "task") {
+        advance(st)
+        set_last_ty(st, 5)
+        return task_evidence_value(st)
     }
-    if !expect_kind(st, 40, "`(` before the context key") {
-        return "(void)"
+    if slot != 0 {
+        advance(st)
+        set_last_ty(st, 5)
+        return "(ctx_get " + i64_text(slot) + " i64)"
     }
-    let key: String = parse_expected(st, -1)
-    let ty: i64 = get_last_ty(st)
-    let _close: bool = expect_kind(st, 41, "`)` after the context key")
-    if aggregate_kind(st, ty) != 11 {
-        report_error_at(st, pos, "E0733", "`context.get` requires a `Key[T]` operand")
-        set_last_ty(st, -1)
-        return "(void)"
-    }
-    let payload: i64 = type_component(st, ty, 0)
-    let result: i64 = option_type(st, pos, payload)
-    let id: i64 = context_key_id(st, ty)
-    let payload_kir: String = ty_to_kir(st, payload)
-    if id != 0 {
-        emit_stmt(st, "EXPR", "expr", " " + key)
-        set_last_ty(st, result)
-        return "(ctx_get " + unsigned_text(builtin.bitcast[u64](id)) + " " + payload_kir + ")"
-    }
-    if !contains_number(st.context_dispatch_types, payload) {
-        let _dispatch: i64 = ivec_push(st.context_dispatch_types, payload)
-    }
-    set_last_ty(st, result)
-    return "(call " + context_dispatch_name(payload) + " " + key + ")"
+    report_error_at(st, pos, "E0101", "expected a built-in manager context slot")
+    return "(void)"
 }
 
 fn parse_scoped_expr(st: CompilerState, expected: i64) -> String {
@@ -4043,8 +3984,6 @@ fn parse_with(st: CompilerState) -> String {
     while peek_kind(st) != 41 && peek_kind(st) != 0 {
         let pos: i64 = cur_pos(st)
         let mut slot: i64 = 0
-        let mut key: i64 = 0
-        let mut expected: i64 = -1
         let mut name: String = ""
         let named: i64 = with_binding_length(st)
         if named != 0 {
@@ -4058,33 +3997,13 @@ fn parse_with(st: CompilerState) -> String {
                 slot = builtin_scope_slot(name)
             }
             if slot == 0 {
-                let binding: i64 = lookup_var(st, name)
-                let mut key_ty: i64 = -1
-                if binding >= 0 {
-                    key_ty = var_type(st, binding)
-                } else {
-                    let mut declaration: i64 = 0
-                    if named == 1 {
-                        declaration = lookup_context_key(st, pos, name)
-                    } else {
-                        declaration = qualified_context_key(st, pos, name)
-                    }
-                    if declaration != 0 {
-                        key_ty = ivec_get(declaration, 2)
-                    }
-                }
-                key = context_key_id(st, key_ty)
-                if key == 0 {
-                    report_error_at(st, pos, "E0733", "`with` operand `" + name + "` must name a nominal `Key[T]`")
-                } else {
-                    expected = type_component(st, key_ty, 0)
-                }
+                report_error_at(st, pos, "E0733",
+                    "named `with` bindings require a built-in manager slot; use Local.with for task metadata or pass a capability explicitly")
             } else if slot <= 3 && !has_decl_flag(read_state_cell(st.current_fn_flags), 256) {
                 report_error_at(st, pos, "E0730", "DomainScope slot `" + name + "` can only be bound in `main` or `@domain_entry`")
             }
         }
-        let value_pos: i64 = cur_pos(st)
-        let mut raw: String = parse_scoped_expr(st, expected)
+        let mut raw: String = parse_scoped_expr(st, -1)
         let ty: i64 = get_last_ty(st)
         if str_eq(name, "") {
             if is_memory_manager(st, ty) {
@@ -4147,7 +4066,7 @@ fn parse_with(st: CompilerState) -> String {
                 slot = -1
             } else {
                 report_error_at(st, pos, "E0733",
-                    "`with` requires a key binding or a struct implementing MemManager, TaskManager, or ErrorManager")
+                    "`with` requires a built-in manager binding or a struct implementing MemManager, TaskManager, or ErrorManager")
             }
         }
         if slot == 9 {
@@ -4194,26 +4113,16 @@ fn parse_with(st: CompilerState) -> String {
             let _kind = ivec_push(kinds, if typed { 6 } else { 5 })
             let _value = svec_push(values, raw)
             let _id = ivec_push(ids, ty)
-        } else if slot > 0 || key != 0 {
-            let mut id: i64 = key
-            let mut value: String = raw
-            if key == 0 {
-                id = slot
-            } else if !assignable(st, expected, ty) && ty >= 0 {
-                report_error_at(st, value_pos, "E0731", "context key `" + name + "` expects `" + type_name(st, expected) + "`")
-            } else {
-                value = coerce_value(st, value_pos, expected, value, "context key")
-            }
+        } else if slot > 0 {
             let _kind: i64 = ivec_push(kinds, 2)
-            let _value: i64 = svec_push(values, value)
-            let _id: i64 = ivec_push(ids, id)
+            let _value: i64 = svec_push(values, raw)
+            let _id: i64 = ivec_push(ids, slot)
         }
-        let identity: i64 = key + slot
-        if identity != 0 && slot != -1 {
-            if contains_number(seen, identity) {
+        if slot > 0 {
+            if contains_number(seen, slot) {
                 report_error_at(st, pos, "E0732", "duplicate context binding `" + name + "`")
             }
-            let _seen: i64 = ivec_push(seen, identity)
+            let _seen: i64 = ivec_push(seen, slot)
         }
         if !consume_kind(st, 44) {
             break
