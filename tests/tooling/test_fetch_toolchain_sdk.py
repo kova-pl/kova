@@ -1,6 +1,7 @@
 """Offline unit tests for the pinned toolchain SDK fetcher [KOV-1237]."""
 
 from contextlib import redirect_stderr
+from email.message import Message
 import io
 import json
 import os
@@ -13,6 +14,8 @@ import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
+import urllib.error
+import urllib.request
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -81,6 +84,18 @@ class LockfileTests(unittest.TestCase):
     def test_macos_record_uses_manifest_size(self):
         lock = fetcher.load_lockfile(LOCKFILE)
         self.assertEqual(lock["targets"]["macos-arm64"]["bytes"], 50190223)
+
+    def test_host_tools_lock_pins_the_three_posix_targets(self):
+        lock = fetcher.load_lockfile(fetcher.HOST_TOOLS_LOCKFILE, host_tools=True)
+        self.assertEqual(lock["tag"], "llvm-23.1.6-host-tools-v1")
+        self.assertEqual(
+            {target: (record["llvm_version"], record["bytes"]) for target, record in lock["targets"].items()},
+            {
+                "linux-x86_64": ("23.1.6", 162532735),
+                "linux-aarch64": ("23.1.6", 174764511),
+                "macos-arm64": ("23.1.5", 111822862),
+            },
+        )
 
 
 class TargetAliasTests(unittest.TestCase):
@@ -434,6 +449,114 @@ class DownloadVerificationTests(unittest.TestCase):
         self.assertEqual(result, 1)
         self.assertFalse(destination.exists())
         self.assertEqual(list(self.root.glob("*.part")), [])
+
+
+class HostToolsTests(unittest.TestCase):
+    def test_print_plan_uses_platform_clang_version_and_a_separate_marker(self):
+        completed = subprocess.run(
+            [sys.executable, "-B", str(SCRIPT), "--host-tools", "--target", "macos-arm64", "--print-plan"],
+            capture_output=True, text=True, check=True,
+        )
+        plan = json.loads(completed.stdout)
+        self.assertEqual(plan["llvm_version"], "23.1.5")
+        self.assertTrue(plan["dest"].endswith("kova-host-tools-macos-arm64"))
+        self.assertTrue(plan["marker"].endswith(fetcher.HOST_TOOLS_MARKER))
+
+    @unittest.skipIf(os.name == "nt" or shutil.which("zstd") is None, "POSIX host tools and zstd required")
+    def test_install_flat_archive_with_relative_symlinks_and_export_compiler(self):
+        target = "linux-x86_64"
+        lock = fetcher.load_lockfile(fetcher.HOST_TOOLS_LOCKFILE, host_tools=True)
+        record = lock["targets"][target]
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "payload"
+            for artifact in record["required_artifacts"]:
+                path = source / artifact
+                if artifact == "lib/clang":
+                    path.mkdir(parents=True)
+                else:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    if artifact == "bin/clang++":
+                        path.symlink_to("clang")
+                    else:
+                        path.touch(mode=0o755)
+            archive = root / "host-tools.tar.zst"
+            with tarfile.open(root / "host-tools.tar", "w") as tar:
+                tar.add(source, arcname=".")
+            subprocess.run(["zstd", "-q", str(root / "host-tools.tar"), "-o", str(archive)], check=True)
+            record.update(bytes=archive.stat().st_size, sha256=fetcher.sha256_file(archive), url=archive.as_uri())
+            dest = (root / "installed").resolve()
+            env_file = root / "env"
+            path_file = root / "path"
+            args = ["--host-tools", "--target", target, "--dest", str(dest), "--github-env"]
+            with patch.object(fetcher, "load_lockfile", return_value=lock), patch.dict(
+                os.environ, {"GITHUB_ENV": str(env_file), "GITHUB_PATH": str(path_file)}
+            ):
+                self.assertEqual(fetcher.main(args), 0)
+                self.assertEqual((dest / "bin/clang++").readlink(), Path("clang"))
+                self.assertEqual(
+                    env_file.read_text().splitlines(),
+                    [f"CC={dest}/bin/clang", f"CXX={dest}/bin/clang++"],
+                )
+                self.assertEqual(path_file.read_text().splitlines(), [str(dest / "bin")])
+                (dest / "bin/clang").unlink()
+                with redirect_stderr(io.StringIO()) as output:
+                    self.assertEqual(fetcher.main([*args, "--verify-only"]), 1)
+                self.assertIn("missing a usable bin/clang", output.getvalue())
+
+
+class ReleaseDownloadTests(unittest.TestCase):
+    def test_bearer_header_is_scoped_to_the_initial_github_request(self):
+        with tempfile.TemporaryDirectory() as temporary, patch.dict(
+            os.environ, {"GITHUB_TOKEN": "test-fallback-token"}, clear=True
+        ):
+            for host, expected in (
+                ("github.com", "Bearer test-fallback-token"),
+                ("api.github.com", "Bearer test-fallback-token"),
+                ("release-assets.githubusercontent.com", None),
+            ):
+                with self.subTest(host=host):
+                    response = io.BytesIO(b"asset")
+                    response.headers = Message()
+                    with patch.object(urllib.request, "urlopen", return_value=response) as open_url:
+                        url = f"https://{host}/asset"
+                        fetcher.download_record({"url": url}, Path(temporary) / "asset")
+                    request = open_url.call_args.args[0]
+                    self.assertEqual(request.get_header("Authorization"), expected)
+                    redirect_url = "https://release-assets.githubusercontent.com/signed-url"
+                    redirected = urllib.request.HTTPRedirectHandler().redirect_request(
+                        request, None, 302, "Found", Message(), redirect_url
+                    )
+                    self.assertFalse(redirected.has_header("Authorization"))
+
+    def test_retries_transient_statuses_and_network_errors_with_backoff(self):
+        url = "https://github.com/asset"
+        response = io.BytesIO(b"asset")
+        response.headers = Message()
+        failures = [
+            urllib.error.HTTPError(url, 429, "rate limited", {}, None),
+            urllib.error.HTTPError(url, 503, "unavailable", {}, None),
+            urllib.error.URLError("connection reset"),
+        ]
+        with tempfile.TemporaryDirectory() as temporary, patch.object(
+            urllib.request, "urlopen", side_effect=[*failures, response]
+        ), patch.object(fetcher.time, "sleep") as sleep:
+            dest = Path(temporary) / "asset"
+            fetcher.download_record({"url": url}, dest)
+            self.assertEqual(dest.read_bytes(), b"asset")
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 2, 4])
+
+    def test_does_not_retry_a_missing_asset(self):
+        url = "https://github.com/asset"
+        error = urllib.error.HTTPError(url, 404, "missing", {}, None)
+        with tempfile.TemporaryDirectory() as temporary, patch.object(
+            urllib.request, "urlopen", side_effect=error
+        ) as open_url:
+            dest = Path(temporary) / "asset"
+            with self.assertRaisesRegex(fetcher.SdkError, "404"):
+                fetcher.download_record({"url": url}, dest)
+            self.assertFalse(dest.exists())
+        open_url.assert_called_once()
 
 
 if __name__ == "__main__":

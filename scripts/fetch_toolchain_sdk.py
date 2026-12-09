@@ -1,28 +1,33 @@
 #!/usr/bin/env python3
-"""Fetch, verify, and expose a pinned kova-toolchain SDK release."""
+"""Fetch, verify, and expose a pinned kova-toolchain SDK or host-tools release."""
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import ssl
 import stat
 import subprocess
 import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from uuid import uuid4
 
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_LOCKFILE = ROOT / "toolchain-sdk.lock.json"
+HOST_TOOLS_LOCKFILE = ROOT / "toolchain-host-tools.lock.json"
 MARKER = ".kova-sdk-sha256"
+HOST_TOOLS_MARKER = ".kova-host-tools-sha256"
 TARGET_ALIASES = {
     "linux-x86_64": "linux-x86_64",
     "linux-x64": "linux-x86_64",
@@ -49,14 +54,17 @@ def normalize_target(value: str) -> str:
     return target
 
 
-def load_lockfile(path: Path) -> dict:
+def load_lockfile(path: Path, *, host_tools: bool = False) -> dict:
     try:
         document = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as error:
         raise SdkError(f"cannot read lockfile {path}: {error}") from error
     if not isinstance(document, dict):
         raise SdkError("lockfile must be a JSON object")
-    for key in ("schema_version", "repo", "tag", "llvm_version", "targets"):
+    required_keys = ("schema_version", "repo", "tag", "targets")
+    if not host_tools:
+        required_keys += ("llvm_version",)
+    for key in required_keys:
         if key not in document:
             raise SdkError(f"lockfile is missing {key}")
     if document["schema_version"] != 1:
@@ -66,11 +74,15 @@ def load_lockfile(path: Path) -> dict:
     targets = document["targets"]
     if not isinstance(targets, dict):
         raise SdkError("lockfile targets must be an object")
-    expected = {"linux-x86_64", "linux-aarch64", "macos-arm64", "windows-x86_64"}
+    expected = {"linux-x86_64", "linux-aarch64", "macos-arm64"}
+    if not host_tools:
+        expected.add("windows-x86_64")
     if set(targets) != expected:
         raise SdkError(f"lockfile targets must be {sorted(expected)}")
     for target, record in targets.items():
         validate_target_record(target, record, document["tag"])
+        if host_tools and not re.fullmatch(r"\d+\.\d+\.\d+", str(record.get("llvm_version", ""))):
+            raise SdkError(f"target {target} must have an LLVM version")
     return document
 
 
@@ -111,11 +123,12 @@ def validate_target_record(target: str, record: object, tag: str) -> None:
             raise SdkError(f"target {target} has an unsafe required artifact {artifact!r}")
 
 
-def resolve_destination(target: str, value: str | None) -> Path:
+def resolve_destination(target: str, value: str | None, *, host_tools: bool = False) -> Path:
     if value:
         return Path(value).expanduser().resolve()
     root = os.environ.get("RUNNER_TEMP") or tempfile.gettempdir()
-    return (Path(root) / f"kova-toolchain-sdk-{target}").resolve()
+    prefix = "kova-host-tools" if host_tools else "kova-toolchain-sdk"
+    return (Path(root) / f"{prefix}-{target}").resolve()
 
 
 def sha256_file(path: Path) -> str:
@@ -137,16 +150,7 @@ def metadata_target(document: dict) -> str | None:
 
 
 def validate_sdk(dest: Path, target: str, lock: dict, record: dict) -> None:
-    marker = dest / MARKER
-    try:
-        recorded = marker.read_text(encoding="utf-8").strip()
-    except OSError as error:
-        raise SdkError(f"SDK at {dest} has no valid {MARKER}: {error}") from error
-    if recorded != record["sha256"]:
-        raise SdkError(
-            f"SDK marker at {dest} does not match lockfile sha256 "
-            f"({recorded!r} != {record['sha256']!r})"
-        )
+    validate_marker(dest, MARKER, record)
     metadata_path = dest / "sdk-metadata.json"
     try:
         metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
@@ -173,6 +177,31 @@ def validate_sdk(dest: Path, target: str, lock: dict, record: dict) -> None:
         raise SdkError(f"SDK at {dest} lacks OPENSSL_THREADS")
 
 
+def validate_marker(dest: Path, name: str, record: dict) -> None:
+    marker = dest / name
+    try:
+        recorded = marker.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeError) as error:
+        raise SdkError(f"toolchain at {dest} has no valid {name}: {error}") from error
+    if recorded != record["sha256"]:
+        raise SdkError(
+            f"toolchain marker at {dest} does not match lockfile sha256 "
+            f"({recorded!r} != {record['sha256']!r})"
+        )
+
+
+def validate_host_tools(dest: Path, record: dict) -> None:
+    validate_marker(dest, HOST_TOOLS_MARKER, record)
+    for artifact in record["required_artifacts"]:
+        path = dest / artifact
+        if artifact == "lib/clang":
+            present = path.is_dir()
+        else:
+            present = path.is_file() and os.access(path, os.X_OK)
+        if not present:
+            raise SdkError(f"host tools at {dest} are missing a usable {artifact}")
+
+
 def has_openssl_threads(path: Path) -> bool:
     try:
         text = path.read_text(encoding="utf-8")
@@ -192,37 +221,36 @@ def has_openssl_threads(path: Path) -> bool:
 
 def download_record(record: dict, destination: Path) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
-    curl = shutil.which("curl.exe") if os.name == "nt" else shutil.which("curl")
-    if curl:
-        command = [
-            curl,
-            "--fail",
-            "--silent",
-            "--show-error",
-            "--location",
-            "--retry",
-            "3",
-            "--connect-timeout",
-            "30",
-            "--max-time",
-            "900",
-            "--output",
-            str(destination),
-            record["url"],
-        ]
-        completed = subprocess.run(
-            command, text=True, encoding="utf-8", errors="replace", check=False
-        )
-        if completed.returncode == 0:
+    url = record["url"]
+    request = urllib.request.Request(url)
+    origin = urllib.parse.urlsplit(url)
+    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    if token and origin.scheme == "https" and origin.netloc in {"github.com", "api.github.com"}:
+        # urllib copies ordinary headers to redirects, including cross-host redirects.
+        request.add_unredirected_header("Authorization", f"Bearer {token}")
+
+    for attempt in range(4):
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response, destination.open("wb") as stream:
+                shutil.copyfileobj(response, stream, length=1024 * 1024)
+                content_length = response.headers.get("Content-Length")
+                if content_length and stream.tell() < int(content_length):
+                    raise ConnectionError("incomplete HTTP response")
             return
+        except urllib.error.HTTPError as error:
+            error.close()
+            retry = error.code in (408, 429) or 500 <= error.code < 600
+            detail = str(error)
+        except (urllib.error.URLError, http.client.HTTPException, ConnectionError, TimeoutError, ssl.SSLError) as error:
+            retry = True
+            detail = str(error)
+        except (OSError, ValueError) as error:
+            retry = False
+            detail = str(error)
         destination.unlink(missing_ok=True)
-    try:
-        with destination.open("wb") as stream:
-            with urllib.request.urlopen(record["url"], timeout=30) as response:
-                shutil.copyfileobj(response, stream)
-    except (OSError, ValueError, urllib.error.URLError) as error:
-        destination.unlink(missing_ok=True)
-        raise SdkError(f"cannot download {record['url']}: {error}") from error
+        if not retry or attempt == 3:
+            raise SdkError(f"cannot download {url}: {detail}")
+        time.sleep(2 ** attempt)
 
 
 def find_zstd() -> str | None:
@@ -324,6 +352,8 @@ def extract_and_verify(
     lock: dict,
     record: dict,
     zstd: str,
+    *,
+    host_tools: bool = False,
 ) -> None:
     staging: Path | None = None
     try:
@@ -333,7 +363,7 @@ def extract_and_verify(
         )
         extract_archive(archive, staging, zstd)
         source = staging
-        if not (source / "sdk-metadata.json").is_file():
+        if not host_tools and not (source / "sdk-metadata.json").is_file():
             candidates = [
                 path
                 for path in source.iterdir()
@@ -342,9 +372,12 @@ def extract_and_verify(
             if len(candidates) != 1:
                 raise SdkError("archive must contain an SDK root with sdk-metadata.json")
             source = candidates[0]
-        marker = source / MARKER
+        marker = source / (HOST_TOOLS_MARKER if host_tools else MARKER)
         marker.write_text(record["sha256"] + "\n", encoding="utf-8")
-        validate_sdk(source, target, lock, record)
+        if host_tools:
+            validate_host_tools(source, record)
+        else:
+            validate_sdk(source, target, lock, record)
 
         backup: Path | None = None
         if destination.exists():
@@ -395,43 +428,49 @@ def github_paths(args: argparse.Namespace) -> tuple[Path | None, Path | None]:
     return env_path, path_file
 
 
-def emit_github_env(dest: Path, target: str, env_path: Path | None, path_file: Path | None) -> None:
-    values = [("LLVM_ROOT", dest), ("KOVA_STATIC_TOOLCHAIN", "ON")]
-    if target.startswith("linux-"):
-        values.append(("KOVA_MUSL_SYSROOT", dest / "sysroot"))
-        values.append(("KOVA_STATIC_TOOLCHAIN_SYSROOT", dest / "sysroot" / "lib"))
-    if target == "windows-x86_64":
-        values.append(("VCPKG_INSTALLED_DIR", dest / "vcpkg-installed"))
-        installation_root = os.environ.get("VCPKG_INSTALLATION_ROOT")
-        if installation_root:
-            toolchain = Path(installation_root) / "scripts" / "buildsystems" / "vcpkg.cmake"
-            if toolchain.is_file():
-                values.append(("KEEL_VCPKG_TOOLCHAIN", toolchain))
+def emit_github_env(
+    dest: Path, target: str, env_path: Path | None, path_file: Path | None, *, host_tools: bool = False
+) -> None:
+    if host_tools:
+        values = [("CC", dest / "bin" / "clang"), ("CXX", dest / "bin" / "clang++")]
+    else:
+        values = [("LLVM_ROOT", dest), ("KOVA_STATIC_TOOLCHAIN", "ON")]
+        if target.startswith("linux-"):
+            values.append(("KOVA_MUSL_SYSROOT", dest / "sysroot"))
+            values.append(("KOVA_STATIC_TOOLCHAIN_SYSROOT", dest / "sysroot" / "lib"))
+        if target == "windows-x86_64":
+            values.append(("VCPKG_INSTALLED_DIR", dest / "vcpkg-installed"))
+            installation_root = os.environ.get("VCPKG_INSTALLATION_ROOT")
+            if installation_root:
+                toolchain = Path(installation_root) / "scripts" / "buildsystems" / "vcpkg.cmake"
+                if toolchain.is_file():
+                    values.append(("KEEL_VCPKG_TOOLCHAIN", toolchain))
     if env_path:
         with env_path.open("a", encoding="utf-8") as stream:
             for key, value in values:
                 normalized = str(value).replace("\\", "/")
                 stream.write(f"{key}={normalized}\n")
-    if path_file and target == "windows-x86_64":
+    if path_file and (host_tools or target == "windows-x86_64"):
         with path_file.open("a", encoding="utf-8") as stream:
             value = str((dest / "bin").resolve()).replace(os.sep, "/").replace("\\", "/")
             stream.write(f"{value}\n")
 
 
-def print_plan(target: str, dest: Path, lock: dict, record: dict) -> None:
+def print_plan(target: str, dest: Path, lock: dict, record: dict, *, host_tools: bool = False) -> None:
     plan = {
         "target": target,
         "dest": str(dest),
         "tag": lock["tag"],
-        "llvm_version": lock["llvm_version"],
+        "llvm_version": record["llvm_version"] if host_tools else lock["llvm_version"],
         "archive": record["archive"],
         "url": record["url"],
         "sha256": record["sha256"],
         "bytes": record["bytes"],
         "required_artifacts": record["required_artifacts"],
-        "marker": str(dest / MARKER),
-        "metadata": str(dest / "sdk-metadata.json"),
+        "marker": str(dest / (HOST_TOOLS_MARKER if host_tools else MARKER)),
     }
+    if not host_tools:
+        plan["metadata"] = str(dest / "sdk-metadata.json")
     print(json.dumps(plan, indent=2, sort_keys=True))
 
 
@@ -439,7 +478,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", required=True, choices=sorted(TARGET_ALIASES))
     parser.add_argument("--dest")
-    parser.add_argument("--lockfile", type=Path, default=DEFAULT_LOCKFILE)
+    parser.add_argument("--lockfile", type=Path)
+    parser.add_argument("--host-tools", action="store_true", help="fetch Clang tools instead of the SDK")
     parser.add_argument("--verify-only", action="store_true")
     parser.add_argument("--github-env", action="store_true")
     parser.add_argument("--print-plan", action="store_true")
@@ -450,23 +490,25 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         target = normalize_target(args.target)
-        lock = load_lockfile(args.lockfile)
+        default_lockfile = HOST_TOOLS_LOCKFILE if args.host_tools else DEFAULT_LOCKFILE
+        lock = load_lockfile(args.lockfile or default_lockfile, host_tools=args.host_tools)
+        if target not in lock["targets"]:
+            raise SdkError(f"release {lock['tag']} does not support {target}")
         record = lock["targets"][target]
-        dest = resolve_destination(target, args.dest)
+        dest = resolve_destination(target, args.dest, host_tools=args.host_tools)
         if args.print_plan:
-            print_plan(target, dest, lock, record)
+            print_plan(target, dest, lock, record, host_tools=args.host_tools)
             return 0
         env_path, path_file = github_paths(args)
-        if args.verify_only:
-            validate_sdk(dest, target, lock, record)
-            if args.github_env:
-                emit_github_env(dest, target, env_path, path_file)
-            print(f"verified {target} SDK at {dest}", file=sys.stderr)
-            return 0
 
         try:
-            validate_sdk(dest, target, lock, record)
+            if args.host_tools:
+                validate_host_tools(dest, record)
+            else:
+                validate_sdk(dest, target, lock, record)
         except SdkError:
+            if args.verify_only:
+                raise
             zstd = find_zstd()
             if not zstd:
                 raise SdkError("zstd is required to extract the SDK")
@@ -489,11 +531,14 @@ def main(argv: list[str] | None = None) -> int:
                         f"archive SHA-256 mismatch for {record['archive']}: "
                         f"{actual_sha} != {record['sha256']}"
                     )
-                extract_and_verify(archive, dest, target, lock, record, zstd)
+                extract_and_verify(archive, dest, target, lock, record, zstd, host_tools=args.host_tools)
             finally:
                 archive.unlink(missing_ok=True)
         if args.github_env:
-            emit_github_env(dest, target, env_path, path_file)
+            emit_github_env(dest, target, env_path, path_file, host_tools=args.host_tools)
+        if args.verify_only:
+            package = "host tools" if args.host_tools else "SDK"
+            print(f"verified {target} {package} at {dest}", file=sys.stderr)
         return 0
     except (SdkError, OSError) as error:
         print(f"error: {error}", file=sys.stderr)
