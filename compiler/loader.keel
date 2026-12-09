@@ -108,6 +108,10 @@ fn resolve_bundled_path(st: CompilerState, dir: String, suffix: String, project_
         return if hpb_std_reference_twin(path) { "" } else { path }
     }
     if str_eq(suffix, "std.kova") || str_eq(suffix, "std.keel") || str_eq(suffix, "std.bmeta") { return "" }
+    if str_starts_with(suffix, "core/") {
+        let source = host_source_root()
+        return if source == "" { "" } else { overlay_candidate(st, path_join(source, suffix)) }
+    }
     if str_starts_with(suffix, "rt/") {
         return resolve_logical_runtime_import(st, suffix, "")
     }
@@ -230,6 +234,11 @@ fn resolve_relative_import(st: CompilerState, project: i64, dir: String, root: S
 fn resolve_module_import(st: CompilerState, project: i64, dir: String, root: String,
                          first: String, name: String, relative: String, leaf: String) -> String {
     let x_package = first == "x" && name != first
+    // Bundled observable-runtime modules are distribution-owned. All other
+    // `core.*` imports keep the project-local precedence they had before the
+    // shared core sources were added to the compiler distribution.
+    let core_obs = first == "core" &&
+        (str_eq(name, "core.obs") || str_starts_with(name, "core.obs."))
     let project_root = if x_package && project != 0 { unsafe { host_project_root(project) } } else { "" }
     let local_x = project_root != "" && unsafe { host_project_x_dependency(project) } != 0
     let extensions = [".kova", ".keel", ".bmeta"]
@@ -239,9 +248,22 @@ fn resolve_module_import(st: CompilerState, project: i64, dir: String, root: Str
             if resolved != "" { return resolved }
         }
     }
+    if first == "core" && !core_obs {
+        // Probe every project-local spelling before consulting the bundled
+        // distribution so a local `.keel` cannot lose to a bundled `.kova`.
+        for extension in extensions {
+            let resolved = resolve_relative_import(st, project, dir, root, relative, leaf, extension)
+            if resolved != "" && !host_legacy_pin_blocks_source(project, resolved) { return resolved }
+        }
+        for extension in extensions {
+            let resolved = resolve_bundled_import(st, dir, relative, leaf, extension, "")
+            if resolved != "" && !host_legacy_pin_blocks_source(project, resolved) { return resolved }
+        }
+        return ""
+    }
     for extension in extensions {
         let mut resolved = ""
-        if first == "std" || first == "rt" || x_package {
+        if first == "std" || first == "rt" || core_obs || x_package {
             if first == "rt" { resolved = resolve_logical_runtime_import(st, relative, extension) }
             if resolved == "" { resolved = resolve_bundled_import(st, dir, relative, leaf, extension, project_root) }
         } else {
@@ -249,9 +271,6 @@ fn resolve_module_import(st: CompilerState, project: i64, dir: String, root: Str
                 resolved = resolve_logical_stage1_import(st, relative, extension)
             }
             if resolved == "" { resolved = resolve_relative_import(st, project, dir, root, relative, leaf, extension) }
-            if resolved == "" && first == "core" {
-                resolved = resolve_bundled_import(st, dir, relative, leaf, extension, "")
-            }
             if resolved == "" && name == "mem.mem" {
                 resolved = resolve_bundled_import(st, dir, "std/mem", "mem", extension, "")
             }
@@ -316,6 +335,9 @@ fn distribution_effect_module(file: String, package_name: String, entry: bool) -
     // Layered Wasm checks bundled standard modules as separate entry files.
     if str_starts_with(package_name, "std.") {
         return str_starts_with(file, path_join(distribution, "std") + "/")
+    }
+    if str_starts_with(package_name, "core.obs.") {
+        return str_starts_with(file, path_join(distribution, "core/obs") + "/")
     }
     if entry { return false }
     if is_rt_package_name(package_name) {

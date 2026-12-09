@@ -54,7 +54,7 @@ class TestWave1ToWave3Kov1314To1327(unittest.TestCase):
         host_sampler = (ROOT / "runtime/obs/host_sampler_linux.keel").read_text()
         wait_core = (ROOT / "runtime/sync/wait_core.keel").read_text()
         wait_abi = (ROOT / "runtime/sync/wait_core_exports.keel").read_text()
-        task_env = (ROOT / "runtime/obs/task_envelope.keel").read_text()
+        task_env = (ROOT / "runtime/obs/task_context.keel").read_text()
         wasm_core = (ROOT / "runtime/native/rt_wasm_core.c").read_text()
         std_obs = (ROOT / "std/obs/obs.keel").read_text()
 
@@ -90,7 +90,7 @@ class TestWave1ToWave3Kov1314To1327(unittest.TestCase):
         permit_pool = (ROOT / "std/sync/permit_pool.keel").read_text()
         foreign_lease = (ROOT / "std/mem/foreign_lease.keel").read_text()
         progress = (ROOT / "std/diag/progress.keel").read_text()
-        narrow_cap = (ROOT / "std/diag/narrow_cap.keel").read_text()
+        narrow_cap = (ROOT / "std/sync/narrow_cap.keel").read_text()
         sched_core = (ROOT / "runtime/sched/core.keel").read_text()
         sched_abi = (ROOT / "runtime/sched/c_abi_exports.keel").read_text()
         rt_sched = (ROOT / "runtime/native/rt_sched.c").read_text()

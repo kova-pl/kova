@@ -14,7 +14,7 @@ from check_rt_abi_parity import ROOT, nm_definitions, normalize, object_format
 
 
 BUCKETS = ("seed_only", "shared", "production_only", "unreferenced_or_internal")
-PRODUCTION_TREES = ("compiler", "std", "runtime", "tests")
+PRODUCTION_TREES = ("compiler", "core", "std", "runtime", "tests")
 IDENT = r"[A-Za-z_]\w*"
 COMMENTS = r"//[^\n]*|/\*[\s\S]*?\*/"
 QUOTED = r'''"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])*'|`[^`]*`'''

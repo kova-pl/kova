@@ -5,7 +5,7 @@ set -euo pipefail
 #   [build_dir] [version] [target], with an optional leading v or release/
 #   (default 0.4.3). The target defaults to KOVA_TARGET, then the native host.
 #   kova-v<version>-<target>.tar.gz|zip contains one top-level directory with
-#   bin/kova, optional bin/kova-obsd, runtime archives and bundled std/include
+#   bin/kova, optional bin/kova-obsd, runtime archives and bundled sources/includes
 #   trees. Targets are macos-arm64, linux-x86_64, linux-aarch64 and
 #   windows-x86_64; linux-arm64 is normalized to linux-aarch64.
 #   SHA256SUMS.txt uses sha256sum/shasum text records: digest, two spaces,
@@ -105,7 +105,7 @@ if [[ -d "$build/sysroot" ]]; then
 elif [[ "${KOVA_SKIP_SYSROOT_STUBS:-0}" != "1" ]] && { [[ "$target" == macos-arm64 ]] || [[ -n "${KOVA_MUSL_SYSROOT:-}" ]] || [[ -d "/usr/lib/${arch}-linux-musl" ]]; }; then
     python3 "$root/scripts/build_sysroot_stubs.py" --output-dir "$package/lib/sysroot" --target "$target"
 fi
-cp -R "$root/std" "$root/x" "$package/"
+cp -R "$root/core" "$root/std" "$root/x" "$package/"
 mkdir -p "$package/include"
 cp -R "$root/runtime/abi/include/keel" "$package/include/"
 for asset in README.md LICENSE LICENSE-APACHE LICENSE-MIT; do
@@ -212,6 +212,7 @@ fi
     "$compiler" fetch smoke --offline
     cat > smoke/src/main.keel <<'KEEL'
 package smoke
+import std.mem
 import std.sync
 
 pub fn main() -> i64 {
@@ -232,11 +233,13 @@ import json, sys
 snapshot = json.load(sys.stdin)
 if snapshot["schema_version"] != 1 or snapshot["diagnostics"]:
     sys.exit("Package smoke semantic check failed.")
-expected = Path(sys.argv[1]).resolve()
 source_dir = Path("smoke/src")
-if not any((source_dir / file["path"]).resolve() == expected for file in snapshot["files"]):
-    sys.exit(f"Package smoke expected bundled {expected} in the semantic snapshot.")
-' "$work/unpacked/$name/std/sync/sync.keel"
+resolved = {(source_dir / file["path"]).resolve() for file in snapshot["files"]}
+for bundled in sys.argv[1:]:
+    expected = Path(bundled).resolve()
+    if expected not in resolved:
+        sys.exit(f"Package smoke expected bundled {expected} in the semantic snapshot.")
+' "$work/unpacked/$name/std/sync/sync.keel" "$work/unpacked/$name/core/obs/ledger.keel"
     node "$root/editors/vscode/test_lsp_stdio.mjs" "$compiler"
 )
 

@@ -234,7 +234,8 @@ package compiler
 lazy import std . bytes . { Bytes as Buffer }
 """)
         self.write("std/bytes.keel", "package std.bytes\nimport std.buffer\n")
-        self.write("std/buffer.kova", "package std.buffer\n")
+        self.write("std/buffer.kova", "package std.buffer\nimport core.obs.ledger\n")
+        self.write("core/obs/ledger.keel", "package core.obs.ledger\n")
         self.write("std/sql/engine.keel", "package std.sql.engine\n")
         self.write("std/http/wire.keel", "package std.http.wire\n")
         baseline = self.keys(*options)
@@ -244,7 +245,7 @@ lazy import std . bytes . { Bytes as Buffer }
             for key in ("stage1_objects_action_key", "stage1_harness_action_key", "stage1_cas_action_key"):
                 self.assertEqual(baseline[key], changed[key], source)
 
-        self.write("std/buffer.kova", "package std.buffer\n// transitive edit\n")
+        self.write("core/obs/ledger.keel", "package core.obs.ledger\n// transitive edit\n")
         changed = self.keys(*options)
         self.assertNotEqual(baseline["stage1_objects_action_key"], changed["stage1_objects_action_key"])
         self.write("std/bytes/bytes.keel", (self.root / "std/bytes.keel").read_bytes())
@@ -298,6 +299,11 @@ lazy import std . bytes . { Bytes as Buffer }
         self.assertNotEqual(with_source["runtime_core_action_key"], self.keys(*options)["runtime_core_action_key"])
         added.unlink()
         self.assertEqual(baseline["runtime_core_action_key"], self.keys(*options)["runtime_core_action_key"])
+        shared = self.write("core/obs/ledger.keel", "package core.obs.ledger\n")
+        with_shared = self.keys(*options)
+        self.assertNotEqual(baseline["runtime_core_action_key"], with_shared["runtime_core_action_key"])
+        self.assertEqual(baseline["stage1_objects_action_key"], with_shared["stage1_objects_action_key"])
+        shared.unlink()
         for arguments in (("--stage1-toolchain", "llvm-24"), (*options, "--build-type", "Debug"),
                           (*options, "--os", "linux", "--arch", "x86_64")):
             self.assertNotEqual(baseline["runtime_core_action_key"], self.keys(*arguments)["runtime_core_action_key"])

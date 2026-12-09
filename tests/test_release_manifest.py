@@ -16,6 +16,14 @@ TARGETS = {
     "macos-arm64": ("tar.gz", "aarch64-apple-darwin"),
     "windows-x86_64": ("zip", "x86_64-pc-windows-msvc"),
 }
+SHARED_CORE_MODULES = (
+    "core/obs/event_ring.keel",
+    "core/obs/events.keel",
+    "core/obs/incident_sink.keel",
+    "core/obs/ledger.keel",
+    "core/obs/log_anchor.keel",
+    "core/obs/log_export.keel",
+)
 
 
 def digest(payload):
@@ -43,6 +51,10 @@ def write_archive(directory, version, target, *, missing=(), extra=None, non_exe
         f"{root}/README.md": b"Kova\n",
         f"{root}/LICENSE": b"license\n",
     }
+    files.update({
+        f"{root}/{module}": f"package {module.removesuffix('.keel').replace('/', '.')}\n".encode()
+        for module in SHARED_CORE_MODULES
+    })
     files.update({name.format(root=root): payload for name, payload in (extra or {}).items()})
     for name in missing:
         files.pop(name.format(root=root), None)
@@ -323,6 +335,18 @@ class ManifestTests(unittest.TestCase):
             f"'kova-{VERSION}-{target}/share/licenses/rogue.bin'", result.stderr,
         )
 
+    def test_archives_missing_shared_core_obs_sources_are_rejected(self):
+        for missing in (
+            tuple("{root}/" + module for module in SHARED_CORE_MODULES),
+            ("{root}/core/obs/ledger.keel",),
+        ):
+            with self.subTest(missing=missing):
+                self.reset(missing=missing)
+                result = self.publish()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("missing required files", result.stderr)
+                self.assertFalse((self.directory / "manifest.json").exists())
+
     def test_forbidden_non_whitelist_members_rejected_in_sdk_archives(self):
         for bad_member in (
             "{root}/lib/libLLVM.dylib",
@@ -489,12 +513,13 @@ class LayoutTests(unittest.TestCase):
             self.skipTest("C compiler required for ELF split-debuginfo test")
         with tempfile.TemporaryDirectory(prefix="kova-s5-pkg-") as tmp:
             root = Path(tmp)
-            for d in ("std/sync", "x", "runtime/abi/include/keel", "editors/vscode", "scripts"):
+            for d in ("core/obs", "std/sync", "x", "runtime/abi/include/keel", "editors/vscode", "scripts"):
                 (root / d).mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / "scripts/package_release.sh", root / "scripts/package_release.sh")
             (root / "LICENSE").write_text("MIT\n", encoding="utf-8")
             (root / "README.md").write_text("Kova\n", encoding="utf-8")
             (root / "std/sync/sync.keel").write_text("package std.sync\n", encoding="utf-8")
+            (root / "core/obs/ledger.keel").write_text("package core.obs.ledger\n", encoding="utf-8")
             (root / "runtime/abi/include/keel/runtime_sdk.h").write_text("#pragma once\n", encoding="utf-8")
             (root / "editors/vscode/test_lsp_stdio.mjs").write_text("process.exit(0);\n", encoding="utf-8")
             build = root / "build"
@@ -523,7 +548,7 @@ class LayoutTests(unittest.TestCase):
                 '    realpath(argv[0], exe);\n'
                 '    char *slash = strrchr(exe, \'/\'); if (slash) *slash = 0;\n'
                 '    slash = strrchr(exe, \'/\'); if (slash) *slash = 0;\n'
-                r'    printf("{\"schema_version\":1,\"diagnostics\":[],\"files\":[{\"path\":\"%s/std/sync/sync.keel\"}]}\n", exe);' + "\n"
+                r'    printf("{\"schema_version\":1,\"diagnostics\":[],\"files\":[{\"path\":\"%s/std/sync/sync.keel\"},{\"path\":\"%s/core/obs/ledger.keel\"}]}\n", exe, exe);' + "\n"
                 '    return 0;\n'
                 '  }\n'
                 '  return kova_debug_marker_fn(0) - 42;\n'
@@ -558,6 +583,8 @@ class LayoutTests(unittest.TestCase):
             main_tars = [p for p in dist.glob("kova-v0.4.4-*.tar.gz") if not p.name.endswith("-debug.tar.gz")]
             debug_tars = list(dist.glob("kova-v0.4.4-*-debug.tar.gz"))
             self.assertEqual(len(main_tars), 1)
+            with tarfile.open(main_tars[0], "r:gz") as archive:
+                self.assertIn(f"{main_tars[0].name.removesuffix('.tar.gz')}/core/obs/ledger.keel", archive.getnames())
             if os.uname().sysname == "Linux":
                 self.assertEqual(len(debug_tars), 1)
                 sums = (dist / "SHA256SUMS.txt").read_text(encoding="utf-8")
