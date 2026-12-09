@@ -29,7 +29,10 @@ static int32_t p256_private(const uint8_t private_key[32], EC_KEY** result) {
 
     EC_KEY* key = EC_KEY_new_by_curve_name(NID_X9_62_prime256v1);
     BIGNUM* scalar = BN_bin2bn(private_key, 32, NULL);
+#ifdef BN_FLG_CONSTTIME
+    // OpenSSL exposes this flag. AWS-LC handles timing in the operator.
     if (scalar) BN_set_flags(scalar, BN_FLG_CONSTTIME);
+#endif
     bool ok = key && scalar && EC_KEY_set_private_key(key, scalar) == 1;
     BN_clear_free(scalar);
     if (!ok) {
