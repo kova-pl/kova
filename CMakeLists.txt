@@ -1567,8 +1567,8 @@ set(_keel_bootstrap_std_dir "${CMAKE_CURRENT_SOURCE_DIR}/std")
 set(_keel_bootstrap_source_root "${CMAKE_CURRENT_SOURCE_DIR}")
 set(_keel_bootstrap_std_dep)
 if(NOT _keel_compiler_only AND NOT KOVA_BOOTSTRAP MATCHES "\\.py$")
-    # Both checked-in bootstrap inputs predate the two new trusted providers.
-    # The compiler sources only use the shared subset of std.mem.
+    # The bootstrap compilers only need the shared memory managers in std.mem.
+    # Stage the subset supported by their provider contracts and loader.
     set(_keel_bootstrap_inputs "${CMAKE_CURRENT_BINARY_DIR}/stage0-sources")
     set(_keel_bootstrap_std_dir "${_keel_bootstrap_inputs}/std")
     keel_source_path(_keel_bootstrap_mem "${CMAKE_CURRENT_SOURCE_DIR}/std/mem/mem")
