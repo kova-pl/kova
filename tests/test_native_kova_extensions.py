@@ -241,6 +241,7 @@ pub fn total() -> i64 {
     legacy_path_pin(compiler, env, work)
     legacy_mod_dependency(compiler, env, work)
     declared_x_precedence(compiler, env, work)
+    implicit_build_entry(compiler, env, work)
 
 
 def legacy_path_pin(compiler, env, work):
@@ -320,6 +321,17 @@ def check_workspace_root(compiler, env, work):
     invoke(compiler, env, workspace, "check", ".")
     report = json.loads(invoke(compiler, env, workspace, "check", "--all-targets", "--format=json"))
     assert report["checked"] == 2 and report["failed"] == 0, report
+
+
+def implicit_build_entry(compiler, env, work):
+    app = work / "implicit-entry"
+    write(app, "mod.kova", """Mod { name: "implicit_entry" }
+pub fn build(b: i64) -> i64 { 0 }
+""")
+    write(app, "src/main.keel", "package implicit_entry\nfn main() -> i64 { 0 }\n")
+    invoke(compiler, env, app, "build")
+    executable = app / "kova-out/bin" / ("implicit_entry.exe" if os.name == "nt" else "implicit_entry")
+    assert executable.is_file(), executable
 
 
 def wasm(compiler, env, work):
