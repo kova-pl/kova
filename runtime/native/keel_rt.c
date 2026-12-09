@@ -983,13 +983,20 @@ char* keel_rt_alloc_cstr(size_t len) {
     return keel_chunk_mgr_alloc_bytes((keel_chunk_mgr_t*)arena, len + 1);
 }
 
-const void* keel_evidence_manager_get(uint64_t slot) {
-    if (slot == 0 || slot > 11) return NULL;
+static const void* evidence_address(uint64_t id) {
     for (keel_evidence_frame_t* frame = current_scopes()->ctx_top; frame; frame = frame->prev) {
         const keel_ctx_evidence_t* entry = frame->payload;
-        if (entry->type_id == slot) return entry->value;
+        if (entry->type_id == id) return entry->value;
     }
     return NULL;
+}
+
+const void* keel_evidence_manager_get(uint64_t slot) {
+    return slot != 0 && slot <= 11 ? evidence_address(slot) : NULL;
+}
+
+const void* keel_evidence_compiler_get(uint64_t site) {
+    return site >= (UINT64_C(1) << 62) && site < (UINT64_C(1) << 63) ? evidence_address(site) : NULL;
 }
 
 /* ============================================================

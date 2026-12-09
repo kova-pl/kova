@@ -507,8 +507,12 @@ KEEL_WASM_ABI const void* keel_evidence_manager_get(uint64_t slot) {
     return wasm_context_address(slot);
 }
 
+KEEL_WASM_ABI const void* keel_evidence_compiler_get(uint64_t site) {
+    return site >= (UINT64_C(1) << 62) && site < (UINT64_C(1) << 63) ? wasm_context_address(site) : NULL;
+}
+
 KEEL_WASM_ABI int64_t keel_wasm_stack_address(uint64_t type_id) {
-    const void* address = wasm_context_address(type_id);
+    const void* address = keel_evidence_compiler_get(type_id);
     if (!address) keel_trap(KEEL_RT_TRAP_TEXT("missing Wasm stack evidence"));
     return (int64_t)(uintptr_t)address;
 }

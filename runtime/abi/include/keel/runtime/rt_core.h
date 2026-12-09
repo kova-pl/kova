@@ -181,6 +181,8 @@ void keel_evidence_ctx_push(keel_evidence_frame_t* frame, keel_cleanup_node_t* c
                             keel_ctx_evidence_t* entry);
 void keel_evidence_ctx_pop(keel_evidence_frame_t* frame, keel_cleanup_node_t* cleanup);
 const void* keel_evidence_manager_get(uint64_t slot);
+/* Reserved source-site identities emitted for compiler-owned evidence. */
+const void* keel_evidence_compiler_get(uint64_t site);
 
 typedef enum {
     KEEL_SHUTDOWN_CLOSE_ADMISSION = 1,
