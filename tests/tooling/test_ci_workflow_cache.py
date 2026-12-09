@@ -19,6 +19,7 @@ except ImportError:
 
 WORKFLOWS = Path(__file__).resolve().parents[2] / ".github/workflows"
 DRAFT_PR_GUARD = "github.event_name != 'pull_request' || !github.event.pull_request.draft"
+MAIN_REF = "github.ref == 'refs/heads/main'"
 WINDOWS_SDK_KEY = "windows-x86_64-toolchain-sdk-v1-${{ hashFiles('toolchain-sdk.lock.json') }}"
 CACHE_DIR = "${{ runner.temp }}/kova-ci-cache"
 CAS_DIR = "${{ runner.temp }}/kova-ci-cas"
@@ -35,6 +36,18 @@ class WorkflowCacheTests(unittest.TestCase):
         for path in sorted(WORKFLOWS.glob("*.yml")):
             with self.subTest(workflow=path.name):
                 self.assertIsInstance(load_workflow(path)["jobs"], dict)
+
+    def test_ci_cache_actions_are_explicit_and_only_save_on_main(self):
+        jobs = load_workflow(WORKFLOWS / "ci.yml")["jobs"]
+        for job, config in jobs.items():
+            for step in config["steps"]:
+                action = step.get("uses", "")
+                if not action.startswith(("actions/cache@", "actions/cache/")):
+                    continue
+                with self.subTest(job=job, step=step.get("name")):
+                    self.assertIn(action, {"actions/cache/restore@v5", "actions/cache/save@v5"})
+                    if action == "actions/cache/save@v5":
+                        self.assertTrue(step.get("if", "").startswith(f"{MAIN_REF} && "))
 
     def test_ci_routes_platform_jobs_and_skips_draft_builds(self):
         jobs = load_workflow(WORKFLOWS / "ci.yml")["jobs"]
@@ -124,7 +137,7 @@ class WorkflowCacheTests(unittest.TestCase):
                 self.assertEqual(stage["env"]["CACHE_KEY"], key)
                 condition = f"steps.restore-{step_layer}.outputs.hit != 'true'"
                 if is_ci:
-                    self.assertTrue(stage["if"].startswith(condition + " && "))
+                    self.assertTrue(stage["if"].startswith(f"{MAIN_REF} && {condition} && "))
                     if layer != "bridge-shared":
                         self.assertIn("steps.prebuilt.outcome == 'success'", stage["if"])
                 else:
@@ -133,7 +146,7 @@ class WorkflowCacheTests(unittest.TestCase):
                 self.assertLess(steps.index(restore), steps.index(verify))
                 self.assertLess(steps.index(verify), steps.index(build))
                 self.assertLess(steps.index(build), steps.index(stage))
-                save = self.assert_cache_save(steps, path, key, stage)
+                save = self.assert_cache_save(steps, path, key, stage, main_only=is_ci)
                 self.assertLess(steps.index(save), steps.index(handoff))
 
         cas = by_id["cache-cas"]
@@ -153,9 +166,10 @@ class WorkflowCacheTests(unittest.TestCase):
         budget = '"${CAS_MAX_MB:-768}"' if is_ci else "480"
         self.assertIn('ci_cache_helper.py prune-cas --cas-dir "$KEEL_GLOBAL_CACHE_DIR" '
                       f'--max-mb {budget}', prune["run"])
-        self.assertEqual(prune["if"], "steps.cache-cas.outputs.cache-hit != 'true'")
+        prune_guard = "steps.cache-cas.outputs.cache-hit != 'true'"
+        self.assertEqual(prune["if"], f"{MAIN_REF} && {prune_guard}" if is_ci else prune_guard)
         save = self.assert_cache_save(steps, CAS_DIR, cas["with"]["key"], prune,
-                                      bootstrap_provenance=is_ci)
+                                      bootstrap_provenance=is_ci, main_only=is_ci)
         self.assertLess(steps.index(build), steps.index(prune))
         if is_ci:
             self.assertLess(steps.index(save), steps.index(handoff))
@@ -173,7 +187,8 @@ class WorkflowCacheTests(unittest.TestCase):
             self.assertLess(steps.index(cas), steps.index(summary))
             self.assertLess(steps.index(summary), steps.index(handoff))
 
-    def assert_cache_save(self, steps, path, key, preparer, *, bootstrap_provenance=False):
+    def assert_cache_save(self, steps, path, key, preparer, *,
+                          bootstrap_provenance=False, main_only=False):
         save = next(step for step in steps if step.get("uses") == "actions/cache/save@v5"
                     and step["with"]["path"] == path)
         self.assertEqual(save["with"]["key"], key)
@@ -181,7 +196,7 @@ class WorkflowCacheTests(unittest.TestCase):
         if bootstrap_provenance:
             condition += (" && (steps.prebuilt.outcome == 'success' || "
                           "steps.restore-stage1-objects.outputs.hit == 'true')")
-        self.assertEqual(save["if"], condition)
+        self.assertEqual(save["if"], f"{MAIN_REF} && {condition}" if main_only else condition)
         self.assertIs(save["continue-on-error"], True)
         self.assertLess(steps.index(preparer), steps.index(save))
         return save
@@ -233,7 +248,8 @@ class WorkflowCacheTests(unittest.TestCase):
                                     if step.get("uses") == "actions/cache/save@v5"
                                     and step["with"]["path"] == cache_path)
                         self.assertEqual(save["with"]["key"], "${{ steps.llvm-cache.outputs.cache-primary-key }}")
-                        self.assertEqual(save["if"], "steps.llvm-cache.outputs.cache-hit != 'true'")
+                        self.assertEqual(save["if"],
+                                         f"{MAIN_REF} && steps.llvm-cache.outputs.cache-hit != 'true'")
                         self.assertLess(steps.index(fetch), steps.index(save))
                     if suffix == "build":
                         fingerprint = next(step for step in steps if step.get("id") == "cache-keys")
@@ -287,9 +303,8 @@ class WorkflowCacheTests(unittest.TestCase):
                     self.assertEqual(save["uses"], "actions/cache/save@v5")
                     self.assertEqual(save["with"]["path"], OBJECT_DIR)
                     self.assertEqual(save["with"]["key"], cache["with"]["key"])
-                    self.assertEqual(
-                        save["if"], "steps.restore-objects.outputs.cache-hit != 'true'"
-                    )
+                    guard = "steps.restore-objects.outputs.cache-hit != 'true'"
+                    self.assertEqual(save["if"], f"{MAIN_REF} && {guard}" if workflow == "ci" else guard)
                     self.assertIs(save["continue-on-error"], True)
                     self.assertEqual(config["env"][f"{launcher.upper()}_DIR"], OBJECT_DIR)
                     self.assertLess(steps.index(cache), steps.index(config))
@@ -444,7 +459,7 @@ class WorkflowCacheTests(unittest.TestCase):
                 self.assertIn("--github-output", verify["run"])
                 self.assertIn("steps.cache-stage1-seed-exe.outputs.cache-hit == 'true'", verify["env"]["CACHE_KEY"])
                 self.assertIn("--bridge-key", verify["run"])
-                self.assertEqual(stage["if"], miss)
+                self.assertEqual(stage["if"], f"{MAIN_REF} && {miss}")
                 self.assertEqual(stage["env"]["BRIDGE_KEY"], verify["env"]["BRIDGE_KEY"])
                 self.assertIn("ci_cache_helper.py stage --layer stage1-exe", stage["run"])
                 self.assertIn("--bridge-key", stage["run"])
@@ -455,6 +470,7 @@ class WorkflowCacheTests(unittest.TestCase):
                         self.assertIn(expected_key.removeprefix("${{ ").removesuffix(" }}"), step["env"]["CACHE_KEY"])
                 save = self.assert_cache_save(
                     steps, f"{CACHE_DIR}/stage1-exe", "${{ steps.stage-stage1-exe.outputs.key }}", stage,
+                    main_only=True,
                 )
                 self.assertEqual(steps[steps.index(build) + 1:steps.index(save) + 1], [abi, stage, save])
                 self.assertIn("--no-tests=error -R '^kova_llvm_bridge_abi_tests$'", abi["run"])
@@ -472,8 +488,23 @@ class WorkflowCacheTests(unittest.TestCase):
         step = next(step for step in gate["steps"] if "COLD_SEED_RESULT" in step.get("env", {}))
         self.assertEqual(step["env"]["COLD_SEED_RESULT"], "${{ needs.linux-x64-cold-seed.result }}")
         self.assertIn("false:skipped|true:success", step["run"])
-        ci_cold = next(step for step in ci["jobs"][name]["steps"]
+        ci_steps = ci["jobs"][name]["steps"]
+        ci_cold = next(step for step in ci_steps
                        if step.get("name") == "Verify cold-seed bootstrap fixed point")
+        restore = next(step for step in ci_steps if step.get("id") == "cold-seed-cache")
+        path = "${{ runner.temp }}/kova-cold-seed-objects"
+        self.assertEqual(restore["uses"], "actions/cache/restore@v5")
+        self.assertEqual(restore["with"], {
+            "path": path,
+            "key": "kova-cold-seed-objects-v1-linux-x64-${{ github.sha }}",
+            "restore-keys": "kova-cold-seed-objects-v1-linux-x64-",
+        })
+        save = next(step for step in ci_steps if step.get("uses") == "actions/cache/save@v5"
+                    and step["with"]["path"] == path)
+        self.assertEqual(save["if"], f"{MAIN_REF} && steps.cold-seed-cache.outputs.cache-hit != 'true'")
+        self.assertEqual(save["with"]["key"], "${{ steps.cold-seed-cache.outputs.cache-primary-key }}")
+        self.assertLess(ci_steps.index(restore), ci_steps.index(ci_cold))
+        self.assertLess(ci_steps.index(ci_cold), ci_steps.index(save))
         self.assertIn("-DKOVA_STATIC_TOOLCHAIN=ON", ci_cold["run"])
         self.assertIn('-DKOVA_MUSL_SYSROOT="$KOVA_MUSL_SYSROOT"', ci_cold["run"])
         self.assertIn("-DKEEL_BOOTSTRAP_FROM_SEED=ON", ci_cold["run"])
