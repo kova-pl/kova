@@ -34,6 +34,8 @@ def stage_distribution(work):
         if not original.is_file():
             original = original.with_suffix(".keel")
         write(distribution / "std", relative, read(original))
+    for loader in (ROOT / "std/wasm/loader").glob("*.mjs"):
+        write(distribution / "std/wasm/loader", loader.name, read(loader))
     write(distribution, "compiler/cutover_compiler.kova",
           "package stage1.cutover_compiler\npub fn compiler_value() -> i64 { 11 }\n")
     write(distribution, "std/cutover_std/cutover_std.kova",
