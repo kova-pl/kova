@@ -2,6 +2,8 @@
 
 package std.mem
 
+import std.internal.rt.{keel_resource_next_incarnation}
+
 import rt.obs.ledger.{
     OwnerResourceLedger,
     compute_unattributed_offheap_gap_bytes,
@@ -159,6 +161,7 @@ fn sub_bucket_add16(mut s: SubBucketBytes16, idx: u8, delta: i64) -> SubBucketBy
 }
 
 // Value accounting for owners that need inline, allocation-free balances.
+// Thread the returned value through updates. Up to 32 nonempty entries are live at once.
 pub struct ForeignLedgerValue {
     pub owner_ledger_id: u32,
     pub managed_bytes: i64,
@@ -166,6 +169,14 @@ pub struct ForeignLedgerValue {
     pub sub_buckets: SubBucketBytes16,
     runtime_owner: OwnerResourceLedger,
     foreign_leases: u32,
+    incarnation: u64,
+    claims: [32]InlineForeignClaim,
+}
+
+struct InlineForeignClaim {
+    incarnation: u64,
+    bytes: i64,
+    bucket: u8,
 }
 
 pub struct ForeignLedgerEntry {
@@ -173,6 +184,9 @@ pub struct ForeignLedgerEntry {
     pub registered_bytes: i64,
     pub tag_id: u32,
     pub sub_bucket: u8,
+    owner_incarnation: u64,
+    claim_incarnation: u64,
+    claim_slot: i64,
 }
 
 impl OwnerResourceLedger {
@@ -194,6 +208,8 @@ impl ForeignLedgerValue {
             sub_buckets: sub_bucket_empty16(),
             runtime_owner: init_owner_ledger(builtin.lossy_to[u64](owner_ledger_id), 0, 0, 0),
             foreign_leases: 0,
+            incarnation: unsafe { keel_resource_next_incarnation() },
+            claims: [InlineForeignClaim { incarnation: 0, bytes: 0, bucket: 0 }; 32],
         }
     }
 
@@ -209,9 +225,14 @@ impl ForeignLedgerValue {
     pub fn register_foreign_sub_bucket(mut self, bytes: i64, tag_id: u32, sub_bucket: u8) -> (ForeignLedgerValue, ForeignLedgerEntry) {
         let sz = if bytes > 0 { bytes } else { 0 }
         let slot = sub_bucket & 15
+        let mut claim_slot: i64 = 0
+        let mut claim_incarnation: u64 = 0
         assert_msg(sz <= 9223372036854775807 - self.external_registered_bytes, "foreign byte accounting overflow")
         if sz != 0 {
-            assert_msg(self.foreign_leases < 4294967295, "too many foreign leases")
+            assert_msg(self.foreign_leases < 32, "too many inline foreign leases")
+            while self.claims[claim_slot].incarnation != 0 { claim_slot += 1 }
+            claim_incarnation = unsafe { keel_resource_next_incarnation() }
+            self.claims[claim_slot] = InlineForeignClaim { incarnation: claim_incarnation, bytes: sz, bucket: slot }
             self.foreign_leases += 1
         }
         self.external_registered_bytes += sz
@@ -221,20 +242,26 @@ impl ForeignLedgerValue {
             registered_bytes: sz,
             tag_id: tag_id,
             sub_bucket: slot,
+            owner_incarnation: self.incarnation,
+            claim_incarnation: claim_incarnation,
+            claim_slot: claim_slot,
         })
     }
 
     @no_alloc
     @no_suspend
     pub fn release_foreign(self, lease: ForeignLedgerEntry) -> ForeignLedgerValue {
-        let mut ledger = self
-        if lease.owner_ledger_id == ledger.owner_ledger_id && lease.registered_bytes > 0 &&
-            ledger.foreign_leases > 0 && lease.registered_bytes <= ledger.external_registered_bytes &&
-            lease.registered_bytes <= ledger.sub_bucket_bytes(lease.sub_bucket) {
-            ledger.foreign_leases -= 1
-            ledger.external_registered_bytes -= lease.registered_bytes
-            ledger.sub_buckets = sub_bucket_add16(ledger.sub_buckets, lease.sub_bucket, -lease.registered_bytes)
+        if lease.owner_ledger_id != self.owner_ledger_id || lease.owner_incarnation != self.incarnation ||
+            lease.claim_incarnation == 0 {
+            return self
         }
+        let claim = self.claims[lease.claim_slot]
+        if claim.incarnation != lease.claim_incarnation { return self }
+        let mut ledger = self
+        ledger.claims[lease.claim_slot] = InlineForeignClaim { incarnation: 0, bytes: 0, bucket: 0 }
+        ledger.foreign_leases -= 1
+        ledger.external_registered_bytes -= claim.bytes
+        ledger.sub_buckets = sub_bucket_add16(ledger.sub_buckets, claim.bucket, -claim.bytes)
         return ledger
     }
 
