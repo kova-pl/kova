@@ -332,6 +332,30 @@ class AtomicCacheTest(unittest.TestCase):
         for index, files in enumerate(generations):
             self.assertEqual([path.exists() for path in files], [index >= 2] * 3, files)
 
+    @unittest.skipIf(os.name == "nt", "requires POSIX directory permissions")
+    def test_complete_generation_stays_pinned_when_marker_cannot_be_unlinked(self):
+        if os.geteuid() == 0:
+            self.skipTest("root can unlink files in read-only directories")
+        marker, manifest, obj = (
+            self.cache / path for path in self.run_harness("generation", "old", "dwarf").splitlines())
+        set_mtime(marker, time.time() - 60)
+        for index in range(4):
+            self.run_harness("generation", str(index))
+        files = (marker, manifest, obj, Path(str(obj) + ".digests"), Path(str(obj) + ".dwo"))
+
+        mode = stat.S_IMODE(marker.parent.stat().st_mode)
+        marker.parent.chmod(mode & ~0o222)
+        try:
+            self.gc(0, 0)
+            for path in files:
+                self.assertTrue(path.is_file(), path)
+        finally:
+            marker.parent.chmod(mode)
+
+        self.gc(0, 0)
+        for path in files:
+            self.assertFalse(path.exists(), path)
+
     def test_incomplete_generation_does_not_displace_complete_seeds(self):
         complete = []
         for index in range(4):
