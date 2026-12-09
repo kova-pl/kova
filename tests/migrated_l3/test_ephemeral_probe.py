@@ -341,6 +341,29 @@ class EphemeralProbeMigration(unittest.TestCase):
         self.assert_status_ok(result)
         self.assertEqual(hit_values(result), [[42], [150], [150], [-(2**63)]])
 
+    def test_resolution_unmapped_import(self):
+        project = self.work / "project"
+        project.mkdir()
+        (project / "keel.mod").write_text('{ name: "probe_fixture", paths: ["."] }\n', encoding="utf-8")
+        source = project / "main.keel"
+        source.write_text(
+            "import x.probe_fixture.{observe}\n"
+            "fn main() { assert_eq(observe(42), 42) }\n",
+            encoding="utf-8",
+        )
+        # Ancestor x imports are outside the project and toolchain mappings.
+        package = self.work / "x" / "probe_fixture"
+        package.mkdir(parents=True)
+        (package / "probe_fixture.keel").write_text(
+            "package x.probe_fixture\npub fn observe(count: i64) -> i64 { return count }\n",
+            encoding="utf-8",
+        )
+        result = probe_result(
+            "run", source, "at x.probe_fixture::observe capture {count}", self.work, self.env,
+        )
+        self.assert_status_ok(result)
+        self.assertEqual(hit_values(result), [[42]])
+
     def test_resolution_same_cgu_ambiguity(self):
         source = self.work / "order.keel"
         source.write_text(
