@@ -316,7 +316,10 @@ class KovaDepfileConfigurationTest(unittest.TestCase):
         self.assertIn('"KEEL_CGU_COUNT=${KOVA_BOOTSTRAP_CGU_COUNT}"', bootstrap)
         self.assertIn("${_keel_bootstrap_depfile_arg}", bootstrap)
         self.assertIn("${_keel_bootstrap_depfile_keyword}", bootstrap)
-        self.assertIn("set(_keel_stage1_source_deps ${_keel_bootstrap_source_deps})", cmake)
+        self.assertIn(
+            "set(_keel_stage1_source_deps ${_keel_bootstrap_source_deps} ${_kova_rt_sources})",
+            cmake,
+        )
 
         runtime = cmake.split("foreach(piece IN ITEMS", 1)[1].split("endforeach()", 1)[0]
         self.assertIn('set(source_deps ${_kova_rt_sources} "${_kova_rt_source_manifest}")', runtime)
