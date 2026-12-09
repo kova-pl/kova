@@ -400,7 +400,7 @@ fn bmeta_annotations(st: CompilerState, subject: i64, wire_only: bool) -> String
     return ",\"annotations\":[" + bmeta_join(records, ",") + "]"
 }
 
-fn bmeta_struct(st: CompilerState, entry: i64, parameters: i64) -> String {
+fn bmeta_struct(st: CompilerState, entry: i64, parameters: i64, contracts: i64) -> String {
     let flags = ivec_get(entry, 7)
     let names = ivec_get(entry, 2)
     let types = ivec_get(entry, 3)
@@ -430,16 +430,21 @@ fn bmeta_struct(st: CompilerState, entry: i64, parameters: i64) -> String {
         }
         i += 1
     }
-    return "{\"name\":" + bmeta_quote(token_text(st, ivec_get(entry, 0))) +
+    let head = "{\"name\":" + bmeta_quote(token_text(st, ivec_get(entry, 0))) +
         ",\"repr_c\":" + bmeta_bool(has_decl_flag(flags, 1)) +
         bmeta_nominal_fields(st, entry, parameters) +
         ",\"type_params\":" + bmeta_type_parameters(st, parameters) +
-        ",\"has_private_fields\":" + bmeta_bool(has_private) +
+        ",\"has_private_fields\":" + bmeta_bool(has_private)
+    let public_fields = ",\"pub_fields\":[" + bmeta_join(fields, ",") + "]"
+    let annotations = bmeta_layout_annotations(st, entry) +
+        bmeta_policy(st, ivec_get(entry, 0) - 1)
+    let explicit = bmeta_explicit_annotations(st, ivec_get(entry, 0) - 1)
+    let schema = bmeta_schema_extensions(st, entry, parameters)
+    let contract_schema = if annotation_named(st, ivec_get(entry, 0) - 1, "annotation") != 0 { schema } else { "" }
+    bmeta_insert(contracts, head + public_fields + annotations + contract_schema + explicit + "}")
+    return head +
         ",\"layout_fingerprint\":" + bmeta_quote(bmeta_fingerprint("[" + bmeta_join(field_types, ",") + "]")) +
-        ",\"pub_fields\":[" + bmeta_join(fields, ",") + "]" +
-        bmeta_layout_annotations(st, entry) +
-        bmeta_policy(st, ivec_get(entry, 0) - 1) +
-        bmeta_schema_extensions(st, entry, parameters) + bmeta_explicit_annotations(st, ivec_get(entry, 0) - 1) + "}"
+        public_fields + annotations + schema + explicit + "}"
 }
 
 fn bmeta_enum(st: CompilerState, entry: i64, parameters: i64) -> String {
@@ -534,7 +539,8 @@ fn bmeta_signature(st: CompilerState, name: String, signature: i64, flags: i64, 
     if is_extern_c(flags) { abi = ",\"extern_abi\":\"c\"" }
     let subject = function_subject(st, pos)
     let higher_order = bmeta_effects_of(st, subject, signature)
-    let l3_abi_class: String = if has_decl_flag(flags, 128) { "direct_l1_no_suspend" } else { "resumable_l1_anchored" }
+    let l3_abi_class = if has_decl_flag(effect_mask(flags), 1) { "direct_l1_no_suspend" }
+        else { "resumable_l1_anchored" }
     return "{\"name\":" + bmeta_quote(name) +
         ",\"pure\":" + bmeta_bool(has_decl_flag(flags, 32)) +
         ",\"no_alloc\":" + bmeta_bool(has_decl_flag(flags, 64)) +
@@ -617,7 +623,8 @@ fn bmeta_collect_aliases(st: CompilerState, owner: i64, aliases: i64) {
     }
 }
 
-fn bmeta_collect_type(st: CompilerState, owner: i64, entry: i64, parameters: i64, structs: i64, enums: i64, traits: i64) {
+fn bmeta_collect_type(st: CompilerState, owner: i64, entry: i64, parameters: i64, structs: i64,
+                      contracts: i64, enums: i64, traits: i64) {
     if !bmeta_is_export(st, owner, ivec_get(entry, 0), ivec_get(entry, 7)) {
         return
     }
@@ -627,7 +634,7 @@ fn bmeta_collect_type(st: CompilerState, owner: i64, entry: i64, parameters: i64
     } else if kind == AGG_TRAIT {
         bmeta_insert(traits, bmeta_trait(st, entry))
     } else {
-        bmeta_insert(structs, bmeta_struct(st, entry, parameters))
+        bmeta_insert(structs, bmeta_struct(st, entry, parameters, contracts))
     }
 }
 
@@ -709,6 +716,48 @@ fn bmeta_fn_body_end(st: CompilerState, signature: i64) -> i64 {
     let end = cur_pos(st)
     set_pos(st, saved)
     return end
+}
+
+fn bmeta_add_body_summary(st: CompilerState, summaries: i64, pos: i64, signature: i64) {
+    let first = ivec_get(signature, 7)
+    if first < 0 { return }
+    let end = bmeta_fn_body_end(st, signature)
+    let digest = bmeta_fingerprint(source_tokens(st, pos, end))
+    bmeta_insert(summaries, bmeta_quote(token_text(st, pos) + ":" + digest))
+}
+
+fn bmeta_body_summary(st: CompilerState, owner: i64) -> String {
+    let summaries = svec_new()
+    let mut i = 0
+    while i < ivec_len(st.declarations) {
+        let declaration = ivec_get(st.declarations, i)
+        let id = ivec_get(declaration, 0)
+        let pos = ivec_get(st.fn_positions, id)
+        if pos >= 0 && ivec_get(declaration, 4) == 0 && same_package(st, owner, token_package(st, pos)) {
+            bmeta_add_body_summary(st, summaries, pos, ivec_get(declaration, 1))
+        }
+        i += 1
+    }
+    i = 0
+    while i < ivec_len(st.fn_templates) {
+        let template = ivec_get(st.fn_templates, i)
+        let pos = ivec_get(template, 0)
+        if same_package(st, owner, token_package(st, pos)) {
+            bmeta_add_body_summary(st, summaries, pos, ivec_get(template, 3))
+        }
+        i += 1
+    }
+    i = 0
+    while i < ivec_len(st.comptime_constants) {
+        let entry = ivec_get(st.comptime_constants, i)
+        let pos = ivec_get(entry, 0)
+        if same_package(st, owner, token_package(st, pos)) && !has_decl_flag(ivec_get(entry, 6), 16) {
+            let digest = bmeta_fingerprint(source_tokens(st, pos, ivec_get(entry, 2)))
+            bmeta_insert(summaries, bmeta_quote(token_text(st, pos) + ":" + digest))
+        }
+        i += 1
+    }
+    return bmeta_join(summaries, ",")
 }
 
 fn bmeta_trace_range(st: CompilerState, start: i64, end: i64, owner: i64,

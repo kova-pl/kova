@@ -1,0 +1,72 @@
+"""End-to-end metadata checks. Run with the path to the kova compiler."""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+COMPILER = Path(sys.argv.pop(1)).resolve()
+ROOT = Path(__file__).resolve().parents[2]
+
+SOURCE = """\
+package upstream
+
+pub struct Value {
+    pub number: i64,
+    private_storage: STORAGE,
+}
+
+pub fn entry(value: Value) -> i64 {
+    return helper(value.number)
+}
+
+pub fn generic[T](value: T) -> T {
+    let _number = helper(1)
+    return value
+}
+
+fn helper(number: i64) -> i64 {
+    return number + INCREMENT
+}
+"""
+
+
+class Fingerprints(unittest.TestCase):
+    def emit(self, storage="i64", increment="1"):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory, "api.keel")
+            source.write_text(SOURCE.replace("STORAGE", storage).replace("INCREMENT", increment))
+            result = subprocess.run(
+                [COMPILER, "check", source, "--emit-bmeta"],
+                env={**os.environ, "KEEL_SOURCE_ROOT": str(ROOT), "KEEL_FRONTEND_CACHE": "0"},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout)["summary"]
+
+    def test_private_helper_changes_only_l2(self):
+        before = self.emit()
+        after = self.emit(increment="2")
+        old = before["bmeta_layers"]
+        new = after["bmeta_layers"]
+        self.assertEqual(old["l1_public_contract"], new["l1_public_contract"])
+        self.assertNotEqual(old["l2_private_impl_summary"], new["l2_private_impl_summary"])
+        self.assertEqual(old["l3_entry_abi"], new["l3_entry_abi"])
+        for summary in (before, after):
+            entry = next(fn for fn in summary["fns"] if fn["name"] == "entry")
+            self.assertEqual(entry["l3_entry_abi"], "resumable_l1_anchored")
+
+    def test_private_value_layout_changes_l3(self):
+        old = self.emit()["bmeta_layers"]
+        new = self.emit(storage="u8")["bmeta_layers"]
+        self.assertEqual(old["l1_public_contract"], new["l1_public_contract"])
+        self.assertNotEqual(old["l3_entry_abi"], new["l3_entry_abi"])
+
+
+if __name__ == "__main__":
+    unittest.main()
