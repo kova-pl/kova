@@ -29,30 +29,30 @@ struct HfcScope {
     services: HostFrontendServices,
     session: Vec[HfcSession],
     pointer_width: Vec[i64],
-    compiler_digest: Vec[Bytes],
 }
 const HFC_SCOPE: Key[HfcScope] = Key[HfcScope] {}
+const HFC_COMPILER_DIGEST: Key[Vec[Bytes]] = Key[Vec[Bytes]] {}
 
 // Bind at compiler entry, including direct analysis and build-artifact entry
 // points. Nested invocations get a fresh cache and inherit the pointer width.
 pub fn host_frontend_scope[T](services: HostFrontendServices, body: fn() -> T) -> T {
     let sessions = Vec[HfcSession].new()
     let width = Vec[i64].new()
-    let compiler_digest = Vec[Bytes].new()
     defer sessions.destroy()
     defer width.destroy()
-    defer {
-        for digest in compiler_digest { digest.destroy() }
-        compiler_digest.destroy()
-    }
     width.push(host_pointer_width())
     let scope = HfcScope {
         services: services, session: sessions, pointer_width: width,
-        compiler_digest: compiler_digest,
     }
     with (HFC_SCOPE: scope) {
         defer host_frontend_end()
-        return body()
+        if context.get(HFC_COMPILER_DIGEST).is_some() { return body() }
+        let digests = Vec[Bytes].with_capacity(1)
+        defer {
+            for digest in digests { digest.destroy() }
+            digests.destroy()
+        }
+        with (HFC_COMPILER_DIGEST: digests) { return body() }
     }
 }
 
@@ -68,55 +68,18 @@ pub fn host_set_pointer_width(width: i64) -> i64 {
     return previous
 }
 
-fn hfc_compiler_digest_for_stamp(fs: BuildCacheFs) -> Result[String, String] {
-    if !hca_enabled(unsafe { keel_env_get("KEEL_CACHE_ACCEL") }) { return hfc_compiler_digest() }
-    let path = hfc_canonical(unsafe { keel_rt_host_executable() })
-    let stamp = hca_file_stamp(path) catch { return hfc_compiler_digest() }
-    // The portable stamp has only a modification time. Use content hashing
-    // directly on hosts that cannot detect file replacement or restored mtimes.
-    if stamp.ctime_ns == 0 { return hfc_compiler_digest() }
-    let mut material = Buf.new()
-    defer material.close()
-    material.append("kova.compiler-content-digest.v1\n")
-    hca_std_stamp(material, path, stamp)
-    let slot = hfc_blob("compiler-digests", host_frontend_digest(material.finish()), ".ref")
-    let saved = fs.read_to_string(slot, 64) catch { "" }
-    if build_digest_valid(saved) { return Ok(saved) }
-    let digest = try hfc_compiler_digest()
-    if !input_stamp_equal(stamp, try hca_file_stamp(path)) {
-        return Err("compiler changed while fingerprinting")
-    }
-    fs.mkdir_all(hfc_dirname(slot)) catch { return Ok(digest) }
-    fs.write_atomic(slot, digest) catch { return Ok(digest) }
-    return Ok(digest)
-}
-
 fn hfc_cached_compiler_digest() -> Result[String, String] {
-    return hfc_scoped_compiler_digest(None)
-}
-
-fn hfc_scoped_compiler_digest(fs: Option[BuildCacheFs]) -> Result[String, String] {
-    let scope = context.get(HFC_SCOPE) ?? { return hfc_compiler_digest() }
-    let digests = scope.compiler_digest
+    let digests = context.get(HFC_COMPILER_DIGEST) ?? { return hfc_compiler_digest() }
     if let Some(digest) = digests.get(0) {
         return Ok(digest.to_str() catch { return Err("cannot read retained compiler digest") })
     }
-    let digest = if let Some(cache) = fs { try hfc_compiler_digest_for_stamp(cache) } else { try hfc_compiler_digest() }
+    let digest = try hfc_compiler_digest()
     // A later target may run under a different temporary compiler arena.
     let retained = Bytes.owned_from_str(digest) catch { return Err("cannot retain compiler digest") }
     digests.push(retained)
     return Ok(digest)
 }
 
-fn hfc_environment_compiler(inputs: HfcInputs, fs: BuildCacheFs) -> Result[String, String] {
-    if inputs.check_only && inputs.snapshot.enabled {
-        let path = hfc_canonical(unsafe { keel_rt_host_executable() })
-        if let Ok(stamp) = hca_file_stamp(path) {
-            if stamp.ctime_ns != 0 { return Ok(hfc_check_stamp_digest(path, stamp)) }
-        }
-    }
-    return hfc_scoped_compiler_digest(Some(fs))
-}
 struct HfcSession {
     project: i64,
     services: HostFrontendServices,
@@ -172,6 +135,7 @@ fn hfc_destroy_session(session: HfcSession) {
     ids.destroy()
     paths.destroy()
     inputs.snapshot.destroy()
+    if let Some(memo) = inputs.memo { memo.destroy() }
     if let Some(entry) = base { hfc_destroy_entry(entry) }
     hfc_destroy_packages(pending)
     loaded.destroy()
@@ -390,14 +354,19 @@ fn hfc_open_session(project: i64, root: String, options_key: String, scope: HfcS
     let fs = try build_cache_directory(normalized_cache)
     let dev_mode = unsafe { keel_env_get("KOVA_COMPILER_DEV") }
     let comptime_frame = dev_mode == "lean-disk" || dev_mode == "canary"
+    let local = services.project_cache_dir(project)
+    let accelerated = hca_enabled(unsafe { keel_env_get("KEEL_CACHE_ACCEL") })
+    let memo = if accelerated && local != "" {
+        if let Ok(directory) = build_cache_directory(hfc_join(local, "input-digests-v1")) { Some(directory) }
+        else { None }
+    } else { None }
     let inputs = HfcInputs {
         files: Vec[HfcFile].new(), dependencies: Vec[HfcFile].new(),
         ids: HashMap[String, String].new(), paths: HashMap[String, String].new(),
-        snapshot: HcaInputSnapshot.create(hca_enabled(unsafe { keel_env_get("KEEL_CACHE_ACCEL") })),
-        check_only: !restore_build,
+        snapshot: HcaInputSnapshot.create(accelerated), memo: memo,
     }
     let mut session = HfcSession {
-        project: project, services: services, fs: fs, interface_cas: None, local: services.project_cache_dir(project),
+        project: project, services: services, fs: fs, interface_cas: None, local: local,
         cache_root: normalized_cache, comptime_frame: comptime_frame,
         state_key: "", key: "", inputs: inputs,
         base: None, pending: Vec[HfcPackage].new(), loaded: Vec[String].new(), patches: Vec[HfcPatch].new(),
@@ -410,7 +379,7 @@ fn hfc_open_session(project: i64, root: String, options_key: String, scope: HfcS
     }
     let mut success = false
     defer { if !success { hfc_destroy_session(session) } }
-    let compiler = try hfc_environment_compiler(inputs, fs)
+    let compiler = try hfc_cached_compiler_digest()
     let dependencies = try hfc_inputs_read(inputs, fs, root, services, project)
     let mut cache_options = options_key
     if comptime_frame { cache_options = cache_options + "\ncomptime_frame=v1" }
@@ -634,7 +603,7 @@ pub fn host_frontend_record_surface(file: String, source: String, surface: Strin
     let Some(id) = session.inputs.ids.get(file) else { return }
     if session.mode == 2 {
         let patch = session.patches.index_get(session.next_patch)
-        if id == patch.file.id && host_frontend_digest(source) != patch.file.digest {
+        if id == patch.file.id && host_content_sha256(source) != patch.file.digest {
             hfc_debug("patch: source changed after fingerprinting")
             session.cacheable = false
             hfc_set_session(session)
