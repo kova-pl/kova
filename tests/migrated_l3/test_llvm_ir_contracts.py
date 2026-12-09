@@ -362,8 +362,8 @@ fn main() -> void {{
     assert(tasks.join(0))
 }}
 """)
-    (work / "branches.keel").write_text("\n".join(source), encoding="utf-8")
-    ir = run(work, compiler, "check", "branches.keel", "-O0", "--emit-llvm", "--verify-llvm")
+    (work / "branches.kova").write_text("\n".join(source), encoding="utf-8")
+    ir = run(work, compiler, "check", "branches.kova", "-O0", "--emit-llvm", "--verify-llvm")
     _, _, body = function(ir, "keel_fn_stack_branches")
     slots = {slot for slot, count, bits in re.findall(
         r"^  (%[\w.]+) = alloca \[(\d+) x i(\d+)\]", body, re.M
@@ -397,7 +397,7 @@ fn main() -> void {{
 
     for level in ("-O0", "-O2"):
         output = work / "branches"
-        run(work, compiler, "build", "branches.keel", level, "--coro-mode=stackful",
+        run(work, compiler, "build", "branches.kova", level, "--coro-mode=stackful",
             "--verify-llvm", "-o", output)
         assert run(work, output) == "aggregate stack lifetimes PASS\n"
 
@@ -414,10 +414,10 @@ def main():
 
     with TemporaryDirectory(prefix="keel-llvm-ir-contracts-") as directory:
         work = Path(directory)
-        (work / "contracts.keel").write_text(SOURCE, encoding="utf-8")
+        (work / "contracts.kova").write_text(SOURCE, encoding="utf-8")
         modules = []
         for level in (0, 2, 3):
-            ir = run(work, compiler, "check", "contracts.keel", "--emit-llvm", f"--opt={level}")
+            ir = run(work, compiler, "check", "contracts.kova", "--emit-llvm", f"--opt={level}")
             path = work / f"contracts-o{level}.ll"
             path.write_text(ir, encoding="utf-8")
             run(work, opt, "-passes=verify", "-disable-output", path)

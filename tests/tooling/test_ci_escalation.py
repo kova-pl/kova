@@ -36,8 +36,8 @@ class EscalationTests(unittest.TestCase):
         for path in (
             "bootstrap/SEED_MANIFEST.txt",
             "bootstrap/nested/seed.bc",
-            "compiler/target_abi.keel",
-            "stage1/target_abi.keel",
+            "compiler/target_abi.kova",
+            "stage1/target_abi.kova",
             "scripts/ci_cache_helper.py",
             "scripts/check_rt_abi_parity.py",
             "CMakeLists.txt",
@@ -49,16 +49,16 @@ class EscalationTests(unittest.TestCase):
 
     def test_ordinary_paths_and_near_matches(self):
         self.assertEqual(match_paths([
-            "std/http/wire.keel",
-            "compiler/parser.keel",
+            "std/http/wire.kova",
+            "compiler/parser.kova",
             "docs/README.md",
             "tests/tooling/test_ci_cache_helper.py",
             "bootstrap-old/seed.bc",
             "cmake-tools/config.cmake",
             "vendor/CMakeLists.txt",
-            "compiler/target_abi.keel.bak",
+            "compiler/target_abi.kova.bak",
         ]), [])
-        result = self.run_cli("std/http/wire.keel", "compiler/parser.keel")
+        result = self.run_cli("std/http/wire.kova", "compiler/parser.kova")
         self.assertEqual(json.loads(result.stdout), {
             "cold_seed": False, "matched_paths": [], "reason": None,
         })
@@ -100,10 +100,10 @@ class EscalationTests(unittest.TestCase):
         for event in ("merge_group", "push", "workflow_dispatch", "future_event"):
             for paths, cold in (
                 (["docs/guide.md"], ()),
-                (["compiler/parser.keel"], ()),
+                (["compiler/parser.kova"], ()),
                 (["scripts/setup_posix_static_llvm.sh"], ()),
-                (["stage1/target_abi.keel", "compiler/target_abi.keel"],
-                 ("compiler/target_abi.keel", "stage1/target_abi.keel")),
+                (["stage1/target_abi.kova", "compiler/target_abi.kova"],
+                 ("compiler/target_abi.kova", "stage1/target_abi.kova")),
             ):
                 with self.subTest(event=event, paths=paths):
                     self.assert_lane(self.run_cli("--event-name", event, *paths),
@@ -145,8 +145,8 @@ class EscalationTests(unittest.TestCase):
 
     def test_pr_code_and_unclassified_paths_use_fast_linux(self):
         for path in (
-            "compiler/parser.keel", "std/http/wire.keel", "x/main.keel", "rt/mem/main.keel",
-            "runtime/main.keel", "tests/new_test.py", "scripts/helper.py", "benchmarks/test.keel",
+            "compiler/parser.kova", "std/http/wire.kova", "x/main.kova", "rt/mem/main.kova",
+            "runtime/main.kova", "tests/new_test.py", "scripts/helper.py", "benchmarks/test.kova",
             "scripts/audit_nested/ignored.py", "scripts/audit_inputs.json", "std/LICENSE.txt",
             "runtime/native/rt_carrier.c", ".github/workflows/ci.yml", "CMakeLists.txt",
             "bootstrap/stage1_seed.bc", "unclassified/root-file",
@@ -163,16 +163,16 @@ class EscalationTests(unittest.TestCase):
             "scripts/fetch_toolchain_sdk.py", "scripts/setup_sdk.sh", "scripts/ci_escalation.py",
             "scripts/gen_backend_rsp.py", "scripts/native_sdk_pack.py", "scripts/verify_bootstrap.sh",
             "scripts/check_rt_abi_parity.py", "sdk/linux.lock", "native/llvm_bridge.cpp", "include/abi.h",
-            "src/runtime/sys.c", "runtime/native/core.keel", "runtime/abi/core.keel", "runtime/sys/io.keel",
-            "runtime/arch/arm64.keel", "rt/sys/io.keel", "rt/arch/arm64.keel", "compiler/backend/main.keel",
-            "compiler/target_abi.keel", "stage1/target_abi.keel", "compiler/target_layout.keel",
-            "compiler/host_macho_hotpatch.keel", "compiler/host_platform_macos.keel", "compiler/platform_io.keel",
+            "src/runtime/sys.c", "runtime/native/core.kova", "runtime/abi/core.kova", "runtime/sys/io.kova",
+            "runtime/arch/arm64.kova", "rt/sys/io.kova", "rt/arch/arm64.kova", "compiler/backend/main.kova",
+            "compiler/target_abi.kova", "stage1/target_abi.kova", "compiler/target_layout.kova",
+            "compiler/host_macho_hotpatch.kova", "compiler/host_platform_macos.kova", "compiler/platform_io.kova",
             "editors/vscode/package.json", "unclassified/root-file",
         ):
             with self.subTest(path=path):
                 matched = match_paths([path])
                 self.assert_lane(self.run_cli(
-                    "--event-name", "pull_request", "docs/guide.md", "std/io.keel", path,
+                    "--event-name", "pull_request", "docs/guide.md", "std/io.kova", path,
                 ), "fast_linux", cold_seed=bool(matched), matched=matched)
 
     def test_toolchain_lockfile_changes_require_full_ci_and_cold_seed(self):
@@ -203,9 +203,9 @@ class EscalationTests(unittest.TestCase):
             self.init_repo(repo)
             (repo / "docs").mkdir()
             (repo / "compiler").mkdir()
-            (repo / "compiler/target_layout.keel").write_text("layout\n")
+            (repo / "compiler/target_layout.kova").write_text("layout\n")
             self.commit(repo)
-            self.git(repo, "mv", "compiler/target_layout.keel", "docs/layout.md")
+            self.git(repo, "mv", "compiler/target_layout.kova", "docs/layout.md")
             self.commit(repo)
             for diff in ("HEAD~1..HEAD", "HEAD..HEAD~1"):
                 with self.subTest(diff=diff):

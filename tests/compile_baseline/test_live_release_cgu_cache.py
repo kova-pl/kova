@@ -20,18 +20,18 @@ class LiveReleaseCguCache(unittest.TestCase):
                 work = Path(tmp)
                 src = work / "src"
                 src.mkdir()
-                (work / "keel.mod").write_text('{ name: "release_cgus", paths: ["src"] }\n')
+                (work / "mod.kova").write_text('Mod { name: "release_cgus", paths: ["src"] }\n')
                 main = []
                 for package in ("alpha", "beta", "gamma", "delta"):
                     directory = src / package
                     directory.mkdir()
-                    source = directory / f"{package}.keel"
+                    source = directory / f"{package}.kova"
                     helpers = [f"fn {package}_{i}() -> i64 {{ return {i} }}" for i in range(8)]
                     total = " + ".join(f"{package}_{i}()" for i in range(8))
                     source.write_text(f"package release_cgus.{package}\n" + "\n".join(helpers) +
                                       f"\npub fn {package}_total() -> i64 {{ return {total} }}\n")
                     main.append(f"import {package}")
-                (src / "main.keel").write_text("\n".join(main) + "\nfn main() -> i64 {\n" +
+                (src / "main.kova").write_text("\n".join(main) + "\nfn main() -> i64 {\n" +
                                                "return alpha_total() + beta_total() + "
                                                "gamma_total() + delta_total()\n}\n")
                 output = work / "program"
@@ -55,7 +55,7 @@ class LiveReleaseCguCache(unittest.TestCase):
                 self.assertEqual(warm["cgu_hits"], 4, warm)
                 self.assertEqual(warm["cgu_misses"], 0, warm)
 
-                edited = src / "alpha" / "alpha.keel"
+                edited = src / "alpha" / "alpha.kova"
                 edited.write_text(edited.read_text().replace("return 0 }", "return 10 }"))
                 incremental = build()
                 self.assertEqual(incremental["cgu_hits"], 3, incremental)

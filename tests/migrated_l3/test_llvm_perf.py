@@ -496,7 +496,7 @@ def check_wasm_libc(probe, work):
 
 
 def check_wasm_layout_and_execution(compiler, probe, work):
-    source = write(work, "portable.keel", PORTABLE)
+    source = write(work, "portable.kova", PORTABLE)
     artifacts = {}
     llvm = {}
     for target, name in ((WASM32, "portable32"), (WASM64, "portable64"),
@@ -545,7 +545,7 @@ def build_source(compiler, source, output, level):
 
 
 def check_inline_select(compiler, work):
-    source = write(work, "select.keel", INLINE_SELECT)
+    source = write(work, "select.kova", INLINE_SELECT)
     executable = work / ("select-release" + EXE)
     ir = build_source(compiler, source, executable, 3)
     checked(executable)
@@ -563,13 +563,13 @@ def check_inline_select(compiler, work):
 
 
 def check_invariant_and_context_hoisting(compiler, work):
-    source = write(work, "dyn.keel", DYN_CALL)
+    source = write(work, "dyn.kova", DYN_CALL)
     ir = checked(compiler, "check", source, "-O3", "--emit-llvm").decode()
     body = function_body(ir, "@keel_fn_read")
     slot = re.search(r"(%[\w.]+) = load ptr, [^\n]*!invariant\.load", body)
     assert slot and re.search(r"call i64 " + re.escape(slot[1]) + r"\(", body), body
 
-    source = write(work, "context.keel", CONTEXT)
+    source = write(work, "context.kova", CONTEXT)
     ir = checked(compiler, "check", source, "-O3", "--emit-llvm").decode()
     body = function_body(ir, "@keel_fn_contextual")
     lookup = next((block for block in body.split("\n\n") if "@keel_ctx_get" in block), "")
@@ -581,7 +581,7 @@ def check_invariant_and_context_hoisting(compiler, work):
 
 
 def check_logical_short_circuit(compiler, work):
-    source = write(work, "short_circuit.keel", SHORT_CIRCUIT)
+    source = write(work, "short_circuit.kova", SHORT_CIRCUIT)
     debug = work / ("short-circuit-debug" + EXE)
     ir = build_source(compiler, source, debug, 0)
     main = function_body(ir, "@keel_fn_main")
@@ -596,7 +596,7 @@ def check_logical_short_circuit(compiler, work):
 
 
 def check_compact_result_returns(compiler, work):
-    source = write(work, "result-returns.keel", RESULT_RETURNS)
+    source = write(work, "result-returns.kova", RESULT_RETURNS)
     executable = work / ("result-returns" + EXE)
     ir = build_source(compiler, source, executable, 3)
     target = re.search(r'^target triple = "([^"]+)"', ir, re.MULTILINE)

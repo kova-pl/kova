@@ -11,9 +11,9 @@ single-pass sequence contract and lazy adapters.
 import std.iter.generic
 ```
 
-The entry module `generic.keel` loads the contract and sources (`core.keel`),
-lazy adapters (`adapters.keel`), structural adapters (`combinators.keel`), and
-terminal consumers (`consumers.keel`).
+The entry module `generic.kova` loads the contract and sources (`core.kova`),
+lazy adapters (`adapters.kova`), structural adapters (`combinators.kova`), and
+terminal consumers (`consumers.kova`).
 
 ## Contract
 

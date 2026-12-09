@@ -56,7 +56,7 @@ def assert_const_continuations(compiler, harness, root):
     ]
     operators = {"+", "-", "*", "/", "%", "<<", ">>", "|", "^", "&",
                  "<", "<=", ">", ">=", "==", "!=", "&&", "||"}
-    entry = root / "const_continuations.keel"
+    entry = root / "const_continuations.kova"
     for multiline in (False, True):
         declarations, checks = [], []
         for index, (expression, expected) in enumerate(cases):
@@ -88,8 +88,8 @@ def main():
     harness = Path(sys.argv[2]).resolve()
     with TemporaryDirectory() as directory:
         root = Path(directory)
-        assert_syntax_clean(compiler, ROOT / "std/mem/mem.keel")
-        pointer_types = root / "pointer_types.keel"
+        assert_syntax_clean(compiler, ROOT / "std/mem/mem.kova")
+        pointer_types = root / "pointer_types.kova"
         pointer_types.write_text('''fn probe() -> void {
     let _ = cast[*T](value)
     let _ = cast[*mut T](value)
@@ -98,7 +98,7 @@ def main():
         assert_syntax_clean(compiler, pointer_types)
         assert_const_continuations(compiler, harness, root)
 
-        entry = root / "example.keel"
+        entry = root / "example.kova"
         program = '''package example
 import helper.{value}
 
@@ -113,24 +113,24 @@ fn main() -> i64 {
         unused_offset = program.index("unused")
         helper_prefix = "package helper\n"
         padding = "\n" * (unused_offset - len(helper_prefix) - len("pub fn "))
-        (root / "helper.keel").write_text(
+        (root / "helper.kova").write_text(
             helper_prefix + padding + "pub fn value() -> i64 { return 1 }\n", newline="\n",
         )
         full, full_lints = snapshots(harness, entry)
-        assert {file["path"] for file in full["files"]} == {"example.keel", "helper.keel"}
+        assert {file["path"] for file in full["files"]} == {"example.kova", "helper.kova"}
         assert not full["diagnostics"], full["diagnostics"]
         for snapshot in (full, full_lints):
             assert snapshot["symbols"] and snapshot["references"], snapshot
             assert snapshot["body_facts_available"] is True, snapshot
             refs = snapshot["references"]
             assert len({(ref["file"], ref["offset"], ref["name"]) for ref in refs}) == len(refs)
-            assert sum(ref["target_file"] == "helper.keel" and ref["target_offset"] == unused_offset
+            assert sum(ref["target_file"] == "helper.kova" and ref["target_offset"] == unused_offset
                        for ref in refs) == 2
             assert sum(symbol["kind"] == "local" and symbol["name"] == "result"
                        for symbol in snapshot["symbols"]) == 1
         assert {lint["rule"] for lint in full_lints["lints"]} == {"dead_code", "unused_mut"}
         dead_code, = (lint for lint in full_lints["lints"] if lint["rule"] == "dead_code")
-        assert (dead_code["file"], dead_code["offset"]) == ("example.keel", unused_offset), dead_code
+        assert (dead_code["file"], dead_code["offset"]) == ("example.kova", unused_offset), dead_code
 
         entry.write_text('''import std.err.{ErrorManagerV1, TrapInfo, TrapDecision}
 

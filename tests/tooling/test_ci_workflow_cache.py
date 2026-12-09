@@ -130,10 +130,10 @@ class WorkflowCacheTests(unittest.TestCase):
             "scripts/bootstrap_lock.py", "scripts/ci_cache_helper.py", "scripts/ci_setup_musl_clang_runtime.sh",
             "scripts/ci_escalation.py", "scripts/fetch_toolchain_sdk.py", "scripts/gen_backend_rsp.py",
             "scripts/prepare_ci_kova.py", "scripts/stage_stage1_exe.py", "scripts/ci_macos_admission.py",
-            "tests/stage_stage1_test_harness.py", "tests/stage1_conformance/stage1_test_harness.keel",
-            "tests/stage1_conformance/kir_post_emit_verify_test.keel",
-            "tests/stage1_conformance/diag_type_name_stdin_test.keel",
-            "tests/migrated_l3/cgu_codegen_probe.keel", "tests/rt_c99/http_frame.keel",
+            "tests/stage_stage1_test_harness.py", "tests/stage1_conformance/stage1_test_harness.kova",
+            "tests/stage1_conformance/kir_post_emit_verify_test.kova",
+            "tests/stage1_conformance/diag_type_name_stdin_test.kova",
+            "tests/migrated_l3/cgu_codegen_probe.kova", "tests/rt_c99/http_frame.kova",
             "tests/**/*.c", "tests/**/*.h", ".github/workflows/ci.yml", ".github/workflows/ci-cache-warm.yml",
         }, set(push["paths"]))
         self.assertEqual(workflow["concurrency"], {

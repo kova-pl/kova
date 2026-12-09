@@ -22,13 +22,13 @@ class TestKov335C3CasQuota(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=EXEC_TMP_ROOT) as tmp:
             pkg = Path(tmp) / "compile_baseline"
             pkg.mkdir()
-            for name in ("s0_perf_baseline.keel", "s1_bounded_emit_buf.keel", "c3_cas_quota_audit.keel"):
+            for name in ("s0_perf_baseline.kova", "s1_bounded_emit_buf.kova", "c3_cas_quota_audit.kova"):
                 shutil.copy2(REPO_ROOT / "compiler/compile_baseline" / name, pkg / name)
-            shutil.copy2(REPO_ROOT / "tests/compile_baseline/test_kov335_c3_cas_quota.keel", pkg / "test_kov335_c3_cas_quota.keel")
+            shutil.copy2(REPO_ROOT / "tests/compile_baseline/test_kov335_c3_cas_quota.kova", pkg / "test_kov335_c3_cas_quota.kova")
 
             env = dict(os.environ, TMPDIR=str(EXEC_TMP_ROOT))
             r = subprocess.run(
-                [str(KOVA_BIN), "test", "--sanitize=mem", str(pkg / "test_kov335_c3_cas_quota.keel")],
+                [str(KOVA_BIN), "test", "--sanitize=mem", str(pkg / "test_kov335_c3_cas_quota.kova")],
                 cwd=pkg,
                 env=env,
                 capture_output=True,

@@ -2,7 +2,7 @@
 
 RFC 1952 gzip framing for [Kova](https://github.com/kova-pl/kova). The package
 is written against the `*.kova` source layout and is compiled here from
-`*.keel` files for the current bootstrap toolchain.
+`*.kova` files for the current bootstrap toolchain.
 
 ## API
 

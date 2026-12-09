@@ -65,7 +65,7 @@ CTest checks this Stage-1 map for foreign target archives, monolithic/shared LLV
 and missing host/Wasm code generators. The nested regression fixtures explicitly
 build and test Release, including with multi-config generators. A second test uses
 the public Release compiler to emit a native executable and a freestanding
-`wasm32-unknown-unknown` module from `smoke.keel`, runs both, and checks the result
+`wasm32-unknown-unknown` module from `smoke.kova`, runs both, and checks the result
 21 (native exit status and `keel_fn_main` export). Node is required; the Wasm test
 does not silently skip. Each smoke run isolates temporary files and compiler
 caches and removes them afterward.

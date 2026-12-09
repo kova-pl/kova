@@ -3,7 +3,7 @@ set -euo pipefail
 
 suite_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 kova_bin=${KOVA_BIN:-kova}
-suite="$suite_dir/regex_test.keel"
+suite="$suite_dir/regex_test.kova"
 scratch=$(mktemp -d "$suite_dir/.regex-run.XXXXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT
 

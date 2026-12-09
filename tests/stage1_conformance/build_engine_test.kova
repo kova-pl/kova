@@ -1,6 +1,6 @@
 package kova_stage1
-// Copy beside compiler/build_*.keel in a private source directory, then run
-// `kova run build_engine_test.keel` with the self-hosted compiler.
+// Copy beside compiler/build_*.kova in a private source directory, then run
+// `kova run build_engine_test.kova` with the self-hosted compiler.
 import std.workspace.{BuildManifest, build_manifest_destroy, BuildOptionValue}
 import build_dag
 import build_cas
@@ -26,9 +26,9 @@ fn engine_test_error[T](result: Result[T, String], expected: String) {
         Err(message) => { assert_msg(build_text_contains(message, expected), "diagnostic: " + message) },
     }
 }
-fn engine_test_manifest(source: String) -> BuildManifest { return engine_test_ok(build_check_manifest(source, "keel.mod", None)) }
+fn engine_test_manifest(source: String) -> BuildManifest { return engine_test_ok(build_check_manifest(source, "mod.kova", None)) }
 fn test_engine_manifests() {
-    engine_test_error(build_check_manifest("{}", "keel.mod", None), "keel.mod:1:1:")
+    engine_test_error(build_check_manifest("{}", "mod.kova", None), "mod.kova:1:1:")
     engine_test_error(build_check_manifest("", "unknown", None), "unsupported manifest")
     engine_test_error(build_check_manifest("Workspace {members: []}", "mod.kova", None), "missing Mod")
     engine_test_error(build_check_manifest("Mod {name: \"app\", deps: {lib: .workspace}}", "mod.kova", None), "requires a workspace")
@@ -40,9 +40,9 @@ fn test_engine_manifests() {
     engine_test_error(build_check_manifest("Workspace {members: [], deps: {}}; Mod {name: \"app\", deps: {lib: .workspace}}", "mod.kova", None), "missing workspace dependency")
 }
 fn test_engine_planning() {
-    let app = engine_test_manifest("{name: \"app\", dependencies: [\"generator\"], deps: {renamed: {package: \"lib\", path: \"lib\", options: {enabled: true}}, " +
+    let app = engine_test_manifest("Mod {name: \"app\", dependencies: [\"generator\"], deps: {renamed: {package: \"lib\", path: \"lib\", options: {enabled: true}}, " +
         "optional: {path: \"absent\", lazy: true}}, build_deps: {generator: {path: \"generator\"}}, dev_deps: {dev: {path: \"dev\"}}}")
-    let lib = engine_test_manifest("{name: \"lib\"}"); let generator = engine_test_manifest("{name: \"generator\"}"); let dev = engine_test_manifest("{name: \"dev\"}")
+    let lib = engine_test_manifest("Mod {name: \"lib\"}"); let generator = engine_test_manifest("Mod {name: \"generator\"}"); let dev = engine_test_manifest("Mod {name: \"dev\"}")
     defer build_manifest_destroy(app); defer build_manifest_destroy(lib); defer build_manifest_destroy(generator); defer build_manifest_destroy(dev)
     let options = build_options_new(); defer build_options_destroy(options)
     let lib_options = build_options_new(); defer build_options_destroy(lib_options); engine_test_void(build_feature_declare(lib_options, "enabled", true))
@@ -59,7 +59,7 @@ fn test_engine_planning() {
     engine.include_dev = true; let testing = engine_test_ok(build_engine_plan(engine, "app")); defer build_plan_destroy(testing); assert_eq(testing.order.len(), 4)
     engine.include_dev = false; engine_test_error(build_engine_plan(engine, "missing"), "unknown build target")
     engine_test_error(build_engine_add(engine, lib, lib_options, build_blake3_hex("lib"), false), "duplicate build package")
-    engine_test_error(build_engine_add(engine, engine_test_manifest("{name: \"bad_digest\"}"), options, "bad", false), "source digest")
+    engine_test_error(build_engine_add(engine, engine_test_manifest("Mod {name: \"bad_digest\"}"), options, "bad", false), "source digest")
     engine_test_void(build_option_apply(lib_options, "enabled", BuildOptionValue.Bool(false)))
     engine_test_error(build_engine_plan(engine, "app"), "dependency option conflict")
     engine_test_void(build_option_apply(lib_options, "enabled", BuildOptionValue.Bool(true)))
@@ -71,9 +71,9 @@ fn test_engine_planning() {
     engine_test_error(build_engine_new("c", "wasm32-wasi", false, "-O1", "none", false), "optimization")
 }
 fn test_engine_lazy_requirements(cache: BuildCas) {
-    let consumer = engine_test_manifest("{name: \"lazy_consumer\", deps: {local: {package: \"app\", path: \"app\", lazy: true, " +
+    let consumer = engine_test_manifest("Mod {name: \"lazy_consumer\", deps: {local: {package: \"app\", path: \"app\", lazy: true, " +
         "fingerprint: 0x123456781f6a832c, options: {enabled: true}}}}")
-    let producer = engine_test_manifest("{name: \"app\"}")
+    let producer = engine_test_manifest("Mod {name: \"app\"}")
     defer build_manifest_destroy(consumer); defer build_manifest_destroy(producer)
     let options = build_options_new(); defer build_options_destroy(options)
     let producer_options = build_options_new(); defer build_options_destroy(producer_options)
@@ -107,7 +107,7 @@ fn test_engine_lazy_requirements(cache: BuildCas) {
     assert_eq(calls.len(), 2); assert_eq(calls.index_get(0), producer_id); assert_eq(calls.index_get(1), consumer_id)
 }
 fn test_engine_keys() {
-    let package = engine_test_manifest("{name: \"keys\"}"); defer build_manifest_destroy(package)
+    let package = engine_test_manifest("Mod {name: \"keys\"}"); defer build_manifest_destroy(package)
     let options = build_options_new(); defer build_options_destroy(options)
     engine_test_void(build_feature_declare(options, "enabled", false)); engine_test_void(build_feature_declare(options, "other", true))
     let mut engine = engine_test_ok(build_engine_new("compiler-v1", "aarch64-apple-darwin", false, "", "none", false)); defer build_engine_destroy(engine)
@@ -171,10 +171,10 @@ fn engine_test_counts(calls: Vec[i64], lib: i64, app: i64, binary: i64) {
     assert_eq(calls.index_get(0), lib); assert_eq(calls.index_get(1), app); assert_eq(calls.index_get(2), binary); assert_eq(calls.index_get(3), 0)
 }
 fn test_engine_execution(cache: BuildCas, root: String) {
-    let library = engine_test_manifest("{name: \"library\"}")
-    let app = engine_test_manifest("{name: \"consumer\", deps: {local: {package: \"library\", path: \"lib\"}}}")
-    let binary = engine_test_manifest("{name: \"binary\", dependencies: [\"consumer\", \"library\"]}")
-    let unrelated = engine_test_manifest("{name: \"unrelated\"}")
+    let library = engine_test_manifest("Mod {name: \"library\"}")
+    let app = engine_test_manifest("Mod {name: \"consumer\", deps: {local: {package: \"library\", path: \"lib\"}}}")
+    let binary = engine_test_manifest("Mod {name: \"binary\", dependencies: [\"consumer\", \"library\"]}")
+    let unrelated = engine_test_manifest("Mod {name: \"unrelated\"}")
     defer build_manifest_destroy(library); defer build_manifest_destroy(app); defer build_manifest_destroy(binary); defer build_manifest_destroy(unrelated)
     let options = build_options_new(); defer build_options_destroy(options)
     let app_options = build_options_new(); defer build_options_destroy(app_options); engine_test_void(build_feature_declare(app_options, "enabled", false))

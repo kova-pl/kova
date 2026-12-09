@@ -21,7 +21,7 @@ removes it on exit. It also fails if the acceptance run changes the worktree.
 ## Coverage
 
 - Formatting and compilation of the checked-in property modules and vectors.
-- Deterministic regeneration of `std/unicode/properties/tables.keel`.
+- Deterministic regeneration of `std/unicode/properties/tables.kova`.
 - SHA-256 verification of every pinned UCD/Emoji input and the exact generated
   dataset digest.
 - General-category, script, script-extension, combining-class, grapheme-break,
@@ -38,6 +38,6 @@ removes it on exit. It also fails if the acceptance run changes the worktree.
   script-extension membership, and range counts.
 
 The generated vector program is written only beneath the scratch directory.
-`tests/dwu/038/vectors.keel` contains the stable reviewable edge vectors, while
+`tests/dwu/038/vectors.kova` contains the stable reviewable edge vectors, while
 `run_tests.py` derives the broader deterministic corpus from the pinned
 `tools/unicode16` lookup at run time.

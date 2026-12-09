@@ -39,9 +39,9 @@ class TestD5LeanDiskGcEngine(unittest.TestCase):
         env = make_env()
         with tempfile.TemporaryDirectory(dir=str(EXEC_TMP_ROOT), prefix="kov919_keel_") as tmp:
             pkg_dir = Path(tmp)
-            shutil.copy2(REPO_ROOT / "compiler/dev_cache/lean_disk_gc.keel", pkg_dir / "lean_disk_gc.keel")
-            test_dst = pkg_dir / "test_lean_disk_quota_evaporation.keel"
-            shutil.copy2(REPO_ROOT / "tests/dev_cache/test_lean_disk_quota_evaporation.keel", test_dst)
+            shutil.copy2(REPO_ROOT / "compiler/dev_cache/lean_disk_gc.kova", pkg_dir / "lean_disk_gc.kova")
+            test_dst = pkg_dir / "test_lean_disk_quota_evaporation.kova"
+            shutil.copy2(REPO_ROOT / "tests/dev_cache/test_lean_disk_quota_evaporation.kova", test_dst)
             proc = subprocess.run(
                 [str(KOVA_BIN), "test", "--sanitize=mem", str(test_dst)],
                 cwd=str(pkg_dir),

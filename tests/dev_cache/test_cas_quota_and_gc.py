@@ -26,14 +26,14 @@ class TestCasQuotaAndGcModel(unittest.TestCase):
         EXEC_TMP_ROOT.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=EXEC_TMP_ROOT, prefix="w3_quota_") as tmp:
             pkg = Path(tmp)
-            for name in ("cas_gc_quota.keel", "cas_singleflight.keel"):
+            for name in ("cas_gc_quota.kova", "cas_singleflight.kova"):
                 shutil.copy2(REPO_ROOT / "compiler/dev_cache" / name, pkg / name)
             shutil.copy2(
-                REPO_ROOT / "tests/dev_cache/test_cas_quota_and_gc.keel",
-                pkg / "test_cas_quota_and_gc.keel",
+                REPO_ROOT / "tests/dev_cache/test_cas_quota_and_gc.kova",
+                pkg / "test_cas_quota_and_gc.kova",
             )
             result = subprocess.run(
-                [str(KOVA_BIN), "test", "--sanitize=mem", "test_cas_quota_and_gc.keel"],
+                [str(KOVA_BIN), "test", "--sanitize=mem", "test_cas_quota_and_gc.kova"],
                 cwd=pkg,
                 env={**os.environ, "TMPDIR": str(EXEC_TMP_ROOT)},
                 text=True,

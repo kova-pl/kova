@@ -58,7 +58,7 @@ class ReachabilityTests(AuditFixture):
             struct arena;
             KEEL_WASM_ABI void borrow_ref(void) {}
         """)
-        self.write("runtime/sched/c_abi_exports.keel", """
+        self.write("runtime/sched/c_abi_exports.kova", """
             @export(symbol: "keel_sched_new")
             fn sched_new() -> void {}
             pub extern "C" fn kova_rt_sched_shared(n: i32) -> i32 { return n }
@@ -66,8 +66,8 @@ class ReachabilityTests(AuditFixture):
             // @export("commented")
             // fn commented() {}
         """)
-        self.write("runtime/c_abi_exports.keel", '@export("keel_obs_wire_crc32")\nfn crc() -> u32 { 0 }\n')
-        self.write("std/sync/use.keel", """
+        self.write("runtime/c_abi_exports.kova", '@export("keel_obs_wire_crc32")\nfn crc() -> u32 { 0 }\n')
+        self.write("std/sync/use.kova", """
             extern "C" fn keel_rt_sched_seed() -> void
             extern "C" fn keel_sched_idle() -> void
             fn use() -> void {
@@ -78,8 +78,8 @@ class ReachabilityTests(AuditFixture):
                 unsafe { keel_sched_idle_suffix() }
             }
         """)
-        self.write("tests/runtime/symbols.keel", "fn test() -> void { let read = epoch }")
-        self.write("compiler/lowering.keel", 'const CALL: String = "call void @borrow_ref("')
+        self.write("tests/runtime/symbols.kova", "fn test() -> void { let read = epoch }")
+        self.write("compiler/lowering.kova", 'const CALL: String = "call void @borrow_ref("')
         seed = self.write("seed.txt", """
             _keel_rt_sched_seed U
             U kova_rt_sched_shared
@@ -153,7 +153,7 @@ class ReachabilityTests(AuditFixture):
             void keel_sched_source_only(void) {}
             void keel_sched_weak(void) {}
         """)
-        self.write("std/source.keel", "fn f() -> void { keel_sched_source_only() }")
+        self.write("std/source.kova", "fn f() -> void { keel_sched_source_only() }")
         seed = self.write("bootstrap/seed.bc", b"BC\xc0\xde")
         prod = self.write("prod.o", b"\xcf\xfa\xed\xfe")
         responses = {

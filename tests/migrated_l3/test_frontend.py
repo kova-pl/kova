@@ -108,7 +108,7 @@ class FrontendCase(unittest.TestCase):
         return result.stdout
 
     def check_json(self, text: str, *flags: str) -> tuple[int, dict]:
-        path = self.source("check.keel", text)
+        path = self.source("check.kova", text)
         result = self.invoke(["check", str(path), "--format=json", *flags])
         document = json.loads(result.stdout)
         self.assertEqual(result.stderr, "")
@@ -159,7 +159,7 @@ fn member(error: AnyError) -> AnyError { error.context("detail") }
                 ("E0101", "expected `}` after block"),
             ],
         )
-        path = self.source("modal.keel", source)
+        path = self.source("modal.kova", source)
         ast = self.invoke(["check", str(path), "--syntax-only", "--dump-ast"])
         # The same recovery diagnostics are also on stderr; the AST still exposes
         # the recovered declarations, so keep this observation separate.
@@ -216,7 +216,7 @@ fn member(error: AnyError) -> AnyError { error.context("detail") }
         status, document = self.check_json(source, "--syntax-only")
         self.assertEqual(status, 0)
         self.assertEqual(document["diagnostics"], [])
-        path = self.source("asi.keel", source)
+        path = self.source("asi.kova", source)
         result = self.invoke(["check", str(path), "--syntax-only", "--dump-ast"])
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("(fn run -> i64", result.stdout)
@@ -234,7 +234,7 @@ fn member(error: AnyError) -> AnyError { error.context("detail") }
         status, document = self.check_json(code, "--syntax-only")
         self.assertEqual(status, 0)
         self.assertEqual(document["diagnostics"], [])
-        path = self.source("pratt.keel", code)
+        path = self.source("pratt.kova", code)
         result = self.invoke(["check", str(path), "--syntax-only", "--dump-ast"])
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.count("\n  ("), 1)
@@ -245,9 +245,9 @@ fn member(error: AnyError) -> AnyError { error.context("detail") }
         self.assertIn("(bin || (bin && (bin ==", ast)
 
     def test_fixture_pass_managers_traits(self) -> None:
-        # test_fixture_pass("pass/managers_traits.keel", 8): no diagnostics and
+        # test_fixture_pass("pass/managers_traits.kova", 8): no diagnostics and
         # eight declarations.  --dump-ast prints exactly the own-package decls.
-        path = FIXTURES / "pass" / "managers_traits.keel"
+        path = FIXTURES / "pass" / "managers_traits.kova"
         result = self.invoke(["check", str(path), "--syntax-only", "--format=json"], cwd=ROOT)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(json.loads(result.stdout)["diagnostics"], [])
@@ -263,7 +263,7 @@ fn member(error: AnyError) -> AnyError { error.context("detail") }
         # and recovered declarations.  The Stage-1 syntax pass exposes one
         # recovered E0101 for this fixture; later-error recovery and decls after
         # the failure are recorded gaps.
-        path = FIXTURES / "fail" / "bad_syntax.keel"
+        path = FIXTURES / "fail" / "bad_syntax.kova"
         result = self.invoke(["check", str(path), "--syntax-only", "--format=json"], cwd=ROOT)
         self.assertNotEqual(result.returncode, 0)
         document = json.loads(result.stdout)
@@ -295,7 +295,7 @@ fn member(error: AnyError) -> AnyError { error.context("detail") }
         self.assertIn("    let (a, b) = pair(uid: x, mut y)", formatted)
         self.assertIn("    return match a {", formatted)
         metadata = self.invoke(
-            ["check", str(self.source("v01_format.keel", formatted)), "--emit-sema-json"]
+            ["check", str(self.source("v01_format.kova", formatted)), "--emit-sema-json"]
         )
         self.assertEqual(metadata.returncode, 1, metadata.stderr)
         document = json.loads(metadata.stdout)
@@ -305,7 +305,7 @@ fn member(error: AnyError) -> AnyError { error.context("detail") }
         self.assertEqual(settles[0]["doc"], "Module doc\nFunction doc")
         self.assertEqual(settles[0]["signature"], "fn settle(x: i64, y: i64) -> i64")
         syntax = self.invoke(
-            ["check", str(self.source("v01_syntax.keel", formatted)), "--syntax-only", "--format=json"]
+            ["check", str(self.source("v01_syntax.kova", formatted)), "--syntax-only", "--format=json"]
         )
         # Tuple bindings now parse. The original mutable call argument is
         # still rejected by the Stage-1 syntax checker.
@@ -356,7 +356,7 @@ fn receive(channel: i64) -> i64 {
         self.assertIn("return T.from_json(raw)", formatted)
         self.assertIn("return Vec[i64].new()", formatted)
         self.assertEqual(self.fmt(formatted), formatted)
-        path = self.source("qualified.keel", formatted)
+        path = self.source("qualified.kova", formatted)
         result = self.invoke(["check", str(path), "--syntax-only", "--dump-ast"])
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("(fn decode -> i64", result.stdout)
@@ -390,7 +390,7 @@ fn receive(channel: i64) -> i64 {
         formatted = self.fmt(source)
         self.assertIn('f"{User.make():x}|{T.from_json(raw):X}"', formatted)
         self.assertEqual(self.fmt(formatted), formatted)
-        path = self.source("template_qualified.keel", formatted)
+        path = self.source("template_qualified.kova", formatted)
         syntax_status, syntax_document = self.check_json(formatted, "--syntax-only")
         semantic = self.invoke(["check", str(path), "--format=json"])
         self.assertEqual(semantic.returncode, 0, semantic.stderr)
@@ -459,7 +459,7 @@ fn receive(channel: i64) -> i64 {
         failures = []
         count = 0
         for directory in ("examples", "std", "compiler"):
-            for path in sorted((ROOT / directory).rglob("*.keel")):
+            for path in sorted((ROOT / directory).rglob("*.kova")):
                 count += 1
                 once = self.fmt(read(path))
                 if self.fmt(once) != once:
@@ -536,7 +536,7 @@ fn receive(channel: i64) -> i64 {
             "}\n"
             "fn omitted() {}\n"
         )
-        path = self.source("wave1.keel", source)
+        path = self.source("wave1.kova", source)
         result = self.invoke(["check", str(path), "--syntax-only", "--dump-ast"])
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.count("(const ID"), 1)
@@ -586,7 +586,7 @@ fn receive(channel: i64) -> i64 {
         status, document = self.check_json(valid, "--syntax-only")
         self.assertEqual(status, 0)
         self.assertEqual(document["diagnostics"], [])
-        path = self.source("templates.keel", valid)
+        path = self.source("templates.kova", valid)
         ast = self.invoke(["check", str(path), "--syntax-only", "--dump-ast"])
         self.assertEqual(ast.returncode, 0, ast.stderr)
         self.assertEqual(ast.stdout.count("(template "), 5)
@@ -661,7 +661,7 @@ fn receive(channel: i64) -> i64 {
             "struct Flags{pub level:i32=7}\n\n"
             "struct Page[T]{pub item:T,pub limit:i64=20}\n"
         )
-        path = self.source("defaults.keel", source)
+        path = self.source("defaults.kova", source)
         ast = self.invoke(["check", str(path), "--syntax-only", "--dump-ast"])
         self.assertEqual(ast.returncode, 0, ast.stderr)
         self.assertIn("(struct ConnectOpts fields=4)", ast.stdout)
@@ -791,11 +791,11 @@ class FmtCliTests(FrontendCase):
         # node_modules, check reports pending paths without writing, missing
         # path is an I/O status 2, and single-file fmt writes canonical source.
         project = self.root / "tree"
-        main = write(project / "src/main.keel", "fn main()->i64{return 1}")
-        nested = write(project / "tests/case.keel", "fn case()->i64{return 2}")
-        skipped_build = write(project / "build/generated.keel", "fn build()->i64{return 3}")
-        skipped_git = write(project / ".git/hooks.keel", "fn git()->i64{return 4}")
-        skipped_modules = write(project / "node_modules/pkg/x.keel", "fn module()->i64{return 5}")
+        main = write(project / "src/main.kova", "fn main()->i64{return 1}")
+        nested = write(project / "tests/case.kova", "fn case()->i64{return 2}")
+        skipped_build = write(project / "build/generated.kova", "fn build()->i64{return 3}")
+        skipped_git = write(project / ".git/hooks.kova", "fn git()->i64{return 4}")
+        skipped_modules = write(project / "node_modules/pkg/x.kova", "fn module()->i64{return 5}")
         result = self.invoke(["fmt", project])
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(read(main), "fn main() -> i64 { return 1 }\n")
@@ -804,16 +804,16 @@ class FmtCliTests(FrontendCase):
         self.assertEqual(read(skipped_git), "fn git()->i64{return 4}")
         self.assertEqual(read(skipped_modules), "fn module()->i64{return 5}")
 
-        pending = write(project / "src/pending.keel", "fn pending()->i64{return 6}")
+        pending = write(project / "src/pending.kova", "fn pending()->i64{return 6}")
         check = self.invoke(["fmt", "--check", project])
         self.assertEqual(check.returncode, 1, check.stderr)
         self.assertIn(pending.as_posix(), check.stdout)
         self.assertEqual(read(pending), "fn pending()->i64{return 6}")
-        missing = self.invoke(["fmt", project / "missing.keel"])
+        missing = self.invoke(["fmt", project / "missing.kova"])
         self.assertEqual(missing.returncode, 2)
-        self.assertIn(f"cannot read `{project / 'missing.keel'}`", missing.stderr)
+        self.assertIn(f"cannot read `{project / 'missing.kova'}`", missing.stderr)
 
-        cli_file = write(project / "src/cli.keel", "fn cli()->i64{return 7}")
+        cli_file = write(project / "src/cli.kova", "fn cli()->i64{return 7}")
         cli = self.invoke(["fmt", cli_file])
         self.assertEqual(cli.returncode, 0, cli.stderr)
         self.assertEqual(read(cli_file), "fn cli() -> i64 { return 7 }\n")
@@ -825,7 +825,7 @@ class FmtCliTests(FrontendCase):
     def test_fmt_cli_diff(self) -> None:
         # test_fmt_cli_diff: --check --diff headers/hunk/old/new, no write;
         # --diff writes canonical source and prints the hunk; CLI repeats it.
-        path = write(self.root / "diff.keel", "fn sample()->i64{1}\n")
+        path = write(self.root / "diff.kova", "fn sample()->i64{1}\n")
         result = self.invoke(["fmt", "--check", "--diff", path])
         self.assertEqual(result.returncode, 1, result.stderr)
         diff = result.stdout
@@ -841,7 +841,7 @@ class FmtCliTests(FrontendCase):
         self.assertEqual(read(path), "fn sample() -> i64 { 1 }\n")
         self.assertIn("@@", write_result.stdout)
 
-        cli_path = write(self.root / "cli_diff.keel", "fn cli()->i64{2}\n")
+        cli_path = write(self.root / "cli_diff.kova", "fn cli()->i64{2}\n")
         cli = self.invoke(["fmt", "--check", "--diff", cli_path])
         self.assertEqual(cli.returncode, 1, cli.stderr)
         self.assertIn("@@", cli.stdout)
@@ -867,8 +867,8 @@ class LazyImportTests(FrontendCase):
 
     def test_lazy_import_parse_format_and_effects(self) -> None:
         fixtures = FIXTURES / "stage1_conformance"
-        positive = fixtures / "rfc2_pos_lazy.keel"
-        negative = fixtures / "rfc2_neg_lazy.keel"
+        positive = fixtures / "rfc2_pos_lazy.kova"
+        negative = fixtures / "rfc2_neg_lazy.kova"
         positive_ast = self.invoke(["check", str(positive), "--syntax-only", "--dump-ast"], cwd=ROOT)
         self.assertEqual(positive_ast.returncode, 0, positive_ast.stderr)
         self.assertIn("(file package=rfc2_pos_lazy imports=2", positive_ast.stdout)
@@ -923,7 +923,7 @@ class LazyImportTests(FrontendCase):
         self.assertEqual(len(lazy_errors), 2, negative_doc["diagnostics"])
         self.assertEqual([item["line"] for item in lazy_errors], [7, 10])
 
-        wrapped = fixtures / "rfc2_neg_lazy_value.keel"
+        wrapped = fixtures / "rfc2_neg_lazy_value.kova"
         wrapped_result = self.invoke(["check", str(wrapped), "--format=json"], cwd=ROOT)
         self.assertNotEqual(wrapped_result.returncode, 0)
         wrapped_doc = json.loads(wrapped_result.stdout)
@@ -945,8 +945,8 @@ class LazyImportTests(FrontendCase):
         # imported type are accepted and bind to the lazy module, and both are
         # rejected in @no_suspend.
         fixtures = FIXTURES / "stage1_conformance"
-        positive = fixtures / "rfc2_pos_lazy_type.keel"
-        negative = fixtures / "rfc2_neg_lazy_type.keel"
+        positive = fixtures / "rfc2_pos_lazy_type.kova"
+        negative = fixtures / "rfc2_neg_lazy_type.kova"
         result = self.invoke(["check", str(positive), "--format=json"], cwd=ROOT)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)["error_count"], 0)
@@ -980,7 +980,7 @@ class LazyImportTests(FrontendCase):
         # KIR records context-slot/type origins; bmeta keeps the full-width key;
         # wasm32/wasm64 select cfg and usize evaluation.
         fixtures = FIXTURES / "stage1_conformance"
-        identity = fixtures / "rfc2_context_identity.keel"
+        identity = fixtures / "rfc2_context_identity.kova"
         bmeta = self.invoke(["check", str(identity), "--emit-bmeta"], cwd=ROOT)
         self.assertEqual(bmeta.returncode, 0, bmeta.stderr)
         document = json.loads(bmeta.stdout)
@@ -1016,7 +1016,7 @@ class LazyImportTests(FrontendCase):
         signed_id = request_id if request_id < 2**63 else request_id - 2**64
         self.assertIn(f"call ptr @keel_ctx_get(i64 {signed_id})", llvm.stdout)
 
-        width = fixtures / "rfc2_width.keel"
+        width = fixtures / "rfc2_width.kova"
         for target, present, absent, value in (
             ("wasm32-unknown-unknown", "only_32", "only_64", "4294967295"),
             ("wasm64-unknown-unknown", "only_64", "only_32", "18446744073709551615"),

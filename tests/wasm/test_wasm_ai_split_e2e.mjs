@@ -35,7 +35,7 @@ for (const input of compilers) {
     }
     const json = async path => JSON.parse(await readFile(join(work, path), "utf8"))
     const artifact = path => readFile(join(work, path))
-    const build = ["build", "main.keel", target, "-Oz"]
+    const build = ["build", "main.kova", target, "-Oz"]
     const setPhase = (memory, phase) => new DataView(memory.buffer).setBigInt64(32, phase, true)
     const source = `package app
 import editor.{edit_score}
@@ -49,8 +49,8 @@ fn main() -> i64 {
 @inline(never)
 fn open_editor() -> i64 { return edit_score() }
 `
-    await writeFile(join(work, "main.keel"), source)
-    await writeFile(join(work, "editor.keel"), `package editor
+    await writeFile(join(work, "main.kova"), source)
+    await writeFile(join(work, "editor.kova"), `package editor
 @inline(never)
 pub fn edit_score() -> i64 { return 7 }
 `)
@@ -63,7 +63,7 @@ pub fn edit_score() -> i64 { return 7 }
       seed ^= seed << 5
       return seed >>> 0
     })
-    const writeExporter = values => writeFile(join(work, "exporter.keel"), `package exporter
+    const writeExporter = values => writeFile(join(work, "exporter.kova"), `package exporter
 @inline(never)
 pub fn export_score(index: i64) -> i64 {
     let palette: [${values.length}]i64 = [${values.join(", ")}]
@@ -124,7 +124,7 @@ pub fn export_score(index: i64) -> i64 {
     plan.prefetch_hints.open_editor = ["editor"]
     const invalid = {...plan, lazy_packages: [...plan.lazy_packages, "std_core"]}
     await writeFile(join(work, "invalid-plan.json"), JSON.stringify(invalid))
-    const rejected = JSON.parse(cli(["build", "main.keel", target, "--wasm-chunks=layered",
+    const rejected = JSON.parse(cli(["build", "main.kova", target, "--wasm-chunks=layered",
       "--wasm-split-plan=invalid-plan.json", "--apply-plan"], 1))
     assert.ok(!rejected.ok && rejected.errors.some(error => error.code === "E_SPLIT_IMMUTABLE"))
     await writeFile(join(work, "trace-plan.json"), JSON.stringify(plan))
@@ -144,8 +144,8 @@ fn main() -> i64 {
     return 0
 }
 `
-    await writeFile(join(work, "main.keel"), scopedSource)
-    cli(["check", "main.keel", target])
+    await writeFile(join(work, "main.kova"), scopedSource)
+    cli(["check", "main.kova", target])
     const bundled = join(work, "trace-plan.json.symbols.json")
     await writeFile(bundled, JSON.stringify({...symbols, source_hashes: {}}))
     for (const flags of [[], ["--apply-plan"], ["--apply-plan", "--dry-run"]]) {
@@ -153,28 +153,28 @@ fn main() -> i64 {
       assert.ok(!rejected.ok && rejected.edits.length === 2)
       assert.ok(rejected.edits.every(edit => !edit.applied && edit.blocked_reason.startsWith("E0920:")),
         JSON.stringify(rejected))
-      assert.equal(await readFile(join(work, "main.keel"), "utf8"), scopedSource)
+      assert.equal(await readFile(join(work, "main.kova"), "utf8"), scopedSource)
     }
     await rm(bundled)
-    await writeFile(join(work, "main.keel"), source)
+    await writeFile(join(work, "main.kova"), source)
 
     const preview = JSON.parse(cli([...args, "--apply-plan", "--dry-run"]))
     assert.ok(preview.ok && preview.dry_run)
     assert.equal(preview.estimated_first_load_delta_bytes, report.estimated_first_load_delta_bytes)
     assert.equal(preview.edits.length, 2)
     assert.ok(preview.edits.every(edit => !edit.applied))
-    assert.equal(await readFile(join(work, "main.keel"), "utf8"), source)
+    assert.equal(await readFile(join(work, "main.kova"), "utf8"), source)
     const grouped = {...plan, package_groups: {document_tools: ["editor", "exporter"]}}
     await writeFile(join(work, "trace-plan.json"), JSON.stringify(grouped))
     assert.ok(JSON.parse(cli(args)).ok)
     const groupedMap = await json("split/importmap.json")
     const prefetched = groupedMap.prefetch.open_editor.filter(id => !groupedMap.preload[groupedMap.entry].includes(id))
     assert.deepEqual(prefetched.map(id => id.split("@")[0]), ["keel:editor", "keel:exporter"])
-    assert.equal(await readFile(join(work, "main.keel"), "utf8"), source)
+    assert.equal(await readFile(join(work, "main.kova"), "utf8"), source)
     await writeFile(join(work, "trace-plan.json"), JSON.stringify(plan))
     const [edits, size] = cli([...args, "--apply-plan"], 0, "deployment").trim().split("\n").map(JSON.parse)
     assert.ok(edits.ok && edits.edits.every(edit => edit.applied))
-    assert.match(await readFile(join(work, "main.keel"), "utf8"), /lazy import editor.*\nlazy import exporter/)
+    assert.match(await readFile(join(work, "main.kova"), "utf8"), /lazy import editor.*\nlazy import exporter/)
     assert.ok(size.before_first_load_bytes > size.after_first_load_bytes, JSON.stringify(size))
     assert.equal(size.net_savings_positive, true)
 
@@ -230,7 +230,7 @@ fn main() -> i64 {
         `${cold.raw}/${cold.gzip} cold, ${warm.raw}/${warm.gzip} warm`)
     }
 
-    await writeFile(join(work, "main.keel"), source)
+    await writeFile(join(work, "main.kova"), source)
     await writeExporter([19, 23, 29, 31])
     const {report: tiny} = await analyze("tiny")
     assert.ok(tiny.validation.ok && tiny.validation.errors.length === 0)
@@ -245,7 +245,7 @@ fn main() -> i64 {
     assert.equal(tinyPreview.net_savings_positive, false)
     assert.equal(tinyPreview.recommendation, "keep_standalone")
     assert.equal(tinyPreview.estimated_first_load_delta_bytes, tiny.estimated_first_load_delta_bytes)
-    assert.equal(await readFile(join(work, "main.keel"), "utf8"), source)
+    assert.equal(await readFile(join(work, "main.kova"), "utf8"), source)
     t.diagnostic(`tiny fixture estimated first-load gzip regression +${tiny.estimated_first_load_delta_bytes} B`)
   })
 }

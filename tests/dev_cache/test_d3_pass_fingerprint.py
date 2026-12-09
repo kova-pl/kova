@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""D3 (KOV-917): Real `compiler/*.keel` 5D PassDigest Extraction & Early-Cutoff Firewall Suite."""
+"""D3 (KOV-917): Real `compiler/*.kova` 5D PassDigest Extraction & Early-Cutoff Firewall Suite."""
 
 from __future__ import annotations
 
@@ -27,36 +27,36 @@ def make_env() -> dict[str, str]:
 
 
 def scan_real_stage1_pass_digests(stage1_dir: Path, overrides: dict[str, bytes] | None = None) -> dict[str, str]:
-    """Classify real `compiler/*.keel` sources into the 5 orthogonal PassDigest domains."""
+    """Classify real `compiler/*.kova` sources into the 5 orthogonal PassDigest domains."""
     domains = {
         "h_parse": [
-            "lexer.keel",
-            "parser.keel",
-            "parser_migration.keel",
-            "parser_modal_context.keel",
-            "parser_imports.keel",
-            "parser_meta_ct.keel",
-            "parser_types_sigs.keel",
-            "parser_runtime_support.keel",
-            "parser_decl_helpers.keel",
-            "parser_lower_ops.keel",
-            "scalar_literals.keel",
+            "lexer.kova",
+            "parser.kova",
+            "parser_migration.kova",
+            "parser_modal_context.kova",
+            "parser_imports.kova",
+            "parser_meta_ct.kova",
+            "parser_types_sigs.kova",
+            "parser_runtime_support.kova",
+            "parser_decl_helpers.kova",
+            "parser_lower_ops.kova",
+            "scalar_literals.kova",
         ],
-        "h_sema": ["hir.keel", "hir_frontend.keel", "hir_modal.keel", "move_flow.keel", "generics.keel", "patterns.keel"],
+        "h_sema": ["hir.kova", "hir_frontend.kova", "hir_modal.kova", "move_flow.kova", "generics.kova", "patterns.kova"],
         "h_comptime_mir": [
-            "comptime_vm.keel",
-            "comptime_value.keel",
-            "comptime_expr.keel",
-            "comptime_eval.keel",
-            "comptime_meta.keel",
-            "const_generics.keel",
-            "derive_json.keel",
+            "comptime_vm.kova",
+            "comptime_value.kova",
+            "comptime_expr.kova",
+            "comptime_eval.kova",
+            "comptime_meta.kova",
+            "const_generics.kova",
+            "derive_json.kova",
         ],
-        "h_native_dbg": ["native_spawn.keel", "native_channel.keel", "native_cleanup.keel"],
-        "h_llvm23_rel": ["hir_kir.keel", "kova_s1.keel"],
+        "h_native_dbg": ["native_spawn.kova", "native_channel.kova", "native_cleanup.kova"],
+        "h_llvm23_rel": ["hir_kir.kova", "kova_s1.kova"],
     }
     # Pure formatting / diagnostic / obs helpers are @cache_invariant wrt codegen output
-    invariant_files = {"fmt.keel", "fmt_layout.keel", "fmt_rules.keel", "obs_client.keel"}
+    invariant_files = {"fmt.kova", "fmt_layout.kova", "fmt_rules.kova", "obs_client.kova"}
 
     overrides = overrides or {}
     out: dict[str, str] = {}
@@ -81,9 +81,9 @@ class TestD3PassFingerprintEarlyCutoff(unittest.TestCase):
         env = make_env()
         with tempfile.TemporaryDirectory(dir=str(EXEC_TMP_ROOT), prefix="kov917_keel_") as tmp:
             pkg_dir = Path(tmp)
-            shutil.copy2(REPO_ROOT / "compiler/dev_cache/pass_fingerprint.keel", pkg_dir / "pass_fingerprint.keel")
-            test_dst = pkg_dir / "test_pass_fingerprint_early_cutoff.keel"
-            shutil.copy2(REPO_ROOT / "tests/dev_cache/test_pass_fingerprint_early_cutoff.keel", test_dst)
+            shutil.copy2(REPO_ROOT / "compiler/dev_cache/pass_fingerprint.kova", pkg_dir / "pass_fingerprint.kova")
+            test_dst = pkg_dir / "test_pass_fingerprint_early_cutoff.kova"
+            shutil.copy2(REPO_ROOT / "tests/dev_cache/test_pass_fingerprint_early_cutoff.kova", test_dst)
             proc = subprocess.run(
                 [str(KOVA_BIN), "test", "--sanitize=mem", str(test_dst)],
                 cwd=str(pkg_dir),
@@ -99,20 +99,20 @@ class TestD3PassFingerprintEarlyCutoff(unittest.TestCase):
     def test_real_stage1_5d_digests_and_early_cutoff_rates(self) -> None:
         s1 = REPO_ROOT / "compiler"
         d_base = scan_real_stage1_pass_digests(s1)
-        # 1. Editing fmt.keel (@cache_invariant) changes 0 of the 5 PassDigests
-        d_fmt = scan_real_stage1_pass_digests(s1, overrides={"fmt.keel": b"// tweaked diagnostic spacing\n"})
+        # 1. Editing fmt.kova (@cache_invariant) changes 0 of the 5 PassDigests
+        d_fmt = scan_real_stage1_pass_digests(s1, overrides={"fmt.kova": b"// tweaked diagnostic spacing\n"})
         self.assertEqual(d_base, d_fmt)
 
-        # 2. Editing LLVM 23 lowering (`hir_kir.keel`) keeps h_parse, h_sema, h_comptime_mir, h_native_dbg 100% identical
-        d_llvm = scan_real_stage1_pass_digests(s1, overrides={"hir_kir.keel": b"// tuned LLVM 23 pass emission\n"})
+        # 2. Editing LLVM 23 lowering (`hir_kir.kova`) keeps h_parse, h_sema, h_comptime_mir, h_native_dbg 100% identical
+        d_llvm = scan_real_stage1_pass_digests(s1, overrides={"hir_kir.kova": b"// tuned LLVM 23 pass emission\n"})
         self.assertEqual(d_base["h_parse"], d_llvm["h_parse"])
         self.assertEqual(d_base["h_sema"], d_llvm["h_sema"])
         self.assertEqual(d_base["h_comptime_mir"], d_llvm["h_comptime_mir"])
         self.assertEqual(d_base["h_native_dbg"], d_llvm["h_native_dbg"])
         self.assertNotEqual(d_base["h_llvm23_rel"], d_llvm["h_llvm23_rel"])
 
-        # 3. Editing Sema (`move_flow.keel`): 84 stdlib modules re-run Sema, 83 produce identical LogicBlob -> 83/84 skip LLVM 23!
-        d_sema = scan_real_stage1_pass_digests(s1, overrides={"move_flow.keel": b"// edge-case borrow check fix\n"})
+        # 3. Editing Sema (`move_flow.kova`): 84 stdlib modules re-run Sema, 83 produce identical LogicBlob -> 83/84 skip LLVM 23!
+        d_sema = scan_real_stage1_pass_digests(s1, overrides={"move_flow.kova": b"// edge-case borrow check fix\n"})
         self.assertNotEqual(d_base["h_sema"], d_sema["h_sema"])
         self.assertEqual(d_base["h_llvm23_rel"], d_sema["h_llvm23_rel"])
 

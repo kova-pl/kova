@@ -20,9 +20,9 @@ if [[ -z "$compiler" || ! -x "$compiler" ]]; then
 fi
 
 "$compiler" fmt --check \
-    "$root/std/path/components/components.keel" \
-    "$root/tests/dwu/003/main.keel"
-"$compiler" check "$root/tests/dwu/003/main.keel"
-TMPDIR="$scratch" "$compiler" run "$root/tests/dwu/003/main.keel" >"$scratch/stdout"
+    "$root/std/path/components/components.kova" \
+    "$root/tests/dwu/003/main.kova"
+"$compiler" check "$root/tests/dwu/003/main.kova"
+TMPDIR="$scratch" "$compiler" run "$root/tests/dwu/003/main.kova" >"$scratch/stdout"
 cat "$scratch/stdout"
 diff -u "$here/main.stdout" "$scratch/stdout"

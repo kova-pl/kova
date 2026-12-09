@@ -2,10 +2,10 @@
 
 `std.unicode.properties` provides dependency-free Unicode 16.0.0 code-point,
 range, alias, and property-of-strings queries. The checked-in
-`tables.keel` is generated from the pinned UCD and Emoji inputs under
+`tables.kova` is generated from the pinned UCD and Emoji inputs under
 `tools/unicode16/`; no network access or host Unicode database is used.
 
-The current bridge compiler consumes `.keel` source names. The intended Kova
+The current bridge compiler consumes `.kova` source names. The intended Kova
 language extension remains `.kova`.
 
 ## Import
@@ -126,7 +126,7 @@ have code-point ranges and return `None`.
 
 ## Generation
 
-`tables.keel` is deterministic. Regenerate and verify it with:
+`tables.kova` is deterministic. Regenerate and verify it with:
 
 ```sh
 python3 -B std/unicode/properties/generate_tables.py

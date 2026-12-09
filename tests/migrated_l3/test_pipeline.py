@@ -90,7 +90,7 @@ class Case(unittest.TestCase):
         root = self.work / name
         self.ok(['init', root, '--bin'])
         if main is not None:
-            write(root / 'src' / 'main.keel', main)
+            write(root / 'src' / 'main.kova', main)
         return root
 
     def build_and_run(self, path: Path, args=(), env=None, cwd=None):
@@ -125,7 +125,7 @@ class Case(unittest.TestCase):
 class PhaseEvidenceTests(Case):
 
     def test_valid_pipeline_emits_parse_ir_llvm_kir_object_and_executable(self) -> None:
-        source = self.source('hello.keel', 'fn main() -> i64 { println("Hello, World!"); return 0 }\n')
+        source = self.source('hello.kova', 'fn main() -> i64 { println("Hello, World!"); return 0 }\n')
         syntax = self.ok(['check', source, '--syntax-only'])
         self.assertEqual(syntax.stdout, '')
         typed = self.invoke(['check', source, '--format=json'])
@@ -141,7 +141,7 @@ class PhaseEvidenceTests(Case):
         self.assertEqual(build.stderr, '')
 
     def test_example_programs_compile_link_and_run(self) -> None:
-        expected = {'hello.keel': {'stdout': 'Hello, World!\n', 'contains': ()}, 'order_demo.keel': {'stdout': None, 'contains': ('VIP total: 130', '[defer] 1. flush audit log\n[defer] 2. release request arena')}, 'full_features_demo.keel': {'stdout': None, 'contains': ('order total with context: 112', 'matched OrderErr.NotFound payload: 404')}}
+        expected = {'hello.kova': {'stdout': 'Hello, World!\n', 'contains': ()}, 'order_demo.kova': {'stdout': None, 'contains': ('VIP total: 130', '[defer] 1. flush audit log\n[defer] 2. release request arena')}, 'full_features_demo.kova': {'stdout': None, 'contains': ('order total with context: 112', 'matched OrderErr.NotFound payload: 404')}}
         for name, assertion in expected.items():
             run, _ = self.build_and_run(ROOT / 'examples' / name)
             self.assertEqual(run.returncode, 0, f'{name}: {run.stderr}')
@@ -149,33 +149,33 @@ class PhaseEvidenceTests(Case):
                 self.assertEqual(run.stdout, assertion['stdout'])
             for text in assertion['contains']:
                 self.assertIn(text, run.stdout, name)
-        main = ROOT / 'examples' / 'multifile_app' / 'main.keel'
+        main = ROOT / 'examples' / 'multifile_app' / 'main.kova'
         run, _ = self.build_and_run(main)
         self.assertEqual(run.returncode, 0, run.stderr)
         for text in ('tenant: acme', 'heap order + tenant: 227', '=== Multi-File Demo Passed ==='):
             self.assertIn(text, run.stdout)
 
     def test_parse_failure_stops_before_sema_and_leaves_no_artifacts(self) -> None:
-        source = self.source('parse.keel', 'fn broken(\n')
+        source = self.source('parse.kova', 'fn broken(\n')
         binary = self.work / 'parse-bin'
         objects = self.work / 'parse.o'
         kir = self.work / 'parse.kir'
         result = self.invoke(['build', source, '-o', binary, f'--keep-obj={objects}', f'--emit-kir={kir}'])
         self.assertEqual(result.returncode, 1)
-        self.assertRegex(result.stderr, 'parse\\.keel:2:1: error\\[E0101\\]')
+        self.assertRegex(result.stderr, 'parse\\.kova:2:1: error\\[E0101\\]')
         self.assertFalse(binary.exists())
         self.assertFalse(objects.exists())
         self.assertFalse(kir.exists())
 
     def test_sema_failure_stops_after_parse_and_leaves_no_artifacts(self) -> None:
-        source = self.source('type.keel', 'fn main() -> i64 { return true }\n')
+        source = self.source('type.kova', 'fn main() -> i64 { return true }\n')
         syntax = self.ok(['check', source, '--syntax-only'])
         self.assertEqual(syntax.stdout, '')
         run, report = self.diagnostics(source)
         self.assertEqual(report['error_count'], 1)
         diagnostic = report['diagnostics'][0]
         self.assertEqual(diagnostic['code'], 'E0202')
-        self.assertEqual((diagnostic['file'], diagnostic['line'], diagnostic['col']), ('type.keel', 1, 27))
+        self.assertEqual((diagnostic['file'], diagnostic['line'], diagnostic['col']), ('type.kova', 1, 27))
         self.assertIn('expected i64, found bool', diagnostic['message'])
         binary = self.work / 'type-bin'
         result = self.invoke(['build', source, '-o', binary])
@@ -184,7 +184,7 @@ class PhaseEvidenceTests(Case):
         self.assertFalse(binary.exists())
 
     def test_check_does_not_step_into_codegen(self) -> None:
-        source = self.source('typed.keel', 'fn main() -> i64 { return 42 }\n')
+        source = self.source('typed.kova', 'fn main() -> i64 { return 42 }\n')
         for args in (['check', source, '--syntax-only'], ['check', source]):
             result = self.ok(args)
             self.assertEqual(result.stdout, '')
@@ -193,11 +193,11 @@ class PhaseEvidenceTests(Case):
 
     def test_project_default_dag_builds_and_ejects(self) -> None:
         root = self.project('hello_pkg')
-        manifest = read(root / 'keel.mod')
+        manifest = read(root / 'mod.kova')
         self.assertIn('name: "hello_pkg"', manifest)
         self.assertIn('fingerprint:', manifest)
         self.ok(['build', root, '--eject-build'])
-        ejected = read(root / 'build.keel')
+        ejected = read(root / 'build.kova')
         self.assertIn('b.add_exe', ejected)
         run = self.ok(['run', root])
         self.assertEqual(run.stdout, 'Hello from hello_pkg!\n')
@@ -206,7 +206,7 @@ class PhaseEvidenceTests(Case):
 class FormatterCliTests(Case):
 
     def test_formatter_exit_codes_and_non_writing_failures(self) -> None:
-        source = self.source('source.keel', 'fn sample()->i64{1}')
+        source = self.source('source.kova', 'fn sample()->i64{1}')
         original = read(source)
         check = self.invoke(['fmt', '--check', source])
         self.assertEqual(check.returncode, 1)
@@ -214,7 +214,7 @@ class FormatterCliTests(Case):
         self.ok(['fmt', source])
         self.assertNotEqual(read(source), original)
         self.ok(['fmt', '--check', source])
-        broken = self.source('broken.keel', 'fn broken(')
+        broken = self.source('broken.kova', 'fn broken(')
         result = self.invoke(['fmt', broken])
         self.assertEqual(result.returncode, 2)
         self.assertEqual(read(broken), 'fn broken(')
@@ -224,20 +224,20 @@ class FailureLocationTests(Case):
 
     def test_sema_fixture_diagnostics_preserve_codes_and_locations(self) -> None:
         for fixture, codes in {'unhandled_result': {'E0203', 'E0711'}, 'move_and_pure': {'E0208', 'E0209'}}.items():
-            path = ROOT / 'tests' / 'fail' / f'{fixture}.keel'
+            path = ROOT / 'tests' / 'fail' / f'{fixture}.kova'
             self.assertEqual(self.diagnostic_codes(path), codes)
-        fixture = self.source('ptr.keel', 'fn load(address: i64) -> i64 { return ptr_load[i64](address, 0) }\nfn store(address: i64, value: i64) { ptr_store[i64](address, 0, value) }\n')
+        fixture = self.source('ptr.kova', 'fn load(address: i64) -> i64 { return ptr_load[i64](address, 0) }\nfn store(address: i64, value: i64) { ptr_store[i64](address, 0, value) }\n')
         _, report = self.diagnostics(fixture)
         e0223 = [item for item in report['diagnostics'] if item['code'] == 'E0223']
         self.assertEqual(len(e0223), 2)
         self.assertEqual({item['line'] for item in e0223}, {1, 2})
-        safe = self.source('ptr_safe.keel', 'fn load(address: i64) -> i64 { return unsafe { ptr_load[i64](address, 0) } }\n')
+        safe = self.source('ptr_safe.kova', 'fn load(address: i64) -> i64 { return unsafe { ptr_load[i64](address, 0) } }\n')
         result = self.invoke(['check', safe, '--format=json'])
         self.assertEqual(result.returncode, 0, f'{result.stdout}{result.stderr}')
         self.assertEqual(json.loads(result.stdout)['error_count'], 0)
 
     def test_enum_alias_patterns_cover_the_underlying_enum(self) -> None:
-        source = self.source('enum_alias_match.keel', 'enum Choice { A, B }\ntype Alias = Choice\nfn choose(c: Choice) -> i64 { return match c { Alias.A => 1, Alias.B => 2 } }\n')
+        source = self.source('enum_alias_match.kova', 'enum Choice { A, B }\ntype Alias = Choice\nfn choose(c: Choice) -> i64 { return match c { Alias.A => 1, Alias.B => 2 } }\n')
         result = self.invoke(['check', source, '--format=json'])
         self.assertNotEqual(result.returncode, 0)
         codes = {item['code'] for item in json.loads(result.stdout)['diagnostics']}
@@ -245,7 +245,7 @@ class FailureLocationTests(Case):
 
     def test_hardening_fixture_diagnostics_preserve_site_text(self) -> None:
         for fixture, code, sites in (('collection_escape', 'E0905', {'return HashMap'}), ('isolate_alias', 'E0903', {'mutate_ref(c)'}), ('isolate_alias', 'E0911', {'iso(|| -> i64 { n })', 'let f = iso[i64]', 'std.err.isolate[[]i64]'}), ('error_manager_suspend', 'E0912', {'pub fn decide'}), ('index_store', 'E0908', set())):
-            path = ROOT / 'tests' / 'stage1_conformance' / f'v1_hardening_s0_{fixture}.keel'
+            path = ROOT / 'tests' / 'stage1_conformance' / f'v1_hardening_s0_{fixture}.kova'
             _, report = self.diagnostics(path)
             items = [item for item in report['diagnostics'] if item['code'] == code]
             self.assertTrue(items, (fixture, code))
@@ -257,7 +257,7 @@ class FailureLocationTests(Case):
 class FixtureExecutionTests(Case):
 
     def run_fixture(self, stem: str) -> subprocess.CompletedProcess:
-        source = ROOT / 'tests' / 'stage1_conformance' / f'{stem}.keel'
+        source = ROOT / 'tests' / 'stage1_conformance' / f'{stem}.kova'
         result = self.invoke(['run', source, '--', *()])
         expected = read(source.with_suffix('.stdout'))
         self.assertEqual(result.returncode, 0, f'{source.name}: {result.stderr}')
@@ -267,19 +267,19 @@ class FixtureExecutionTests(Case):
     def test_cleanup_bounds_and_cancel_exit_fixtures(self) -> None:
         self.run_fixture('v1_p1_s0_cleanup')
         self.run_fixture('v1_p1_s0_bounds')
-        negative = ROOT / 'tests' / 'stage1_conformance' / 'v1_p1_s0_neg_bounds.keel'
+        negative = ROOT / 'tests' / 'stage1_conformance' / 'v1_p1_s0_neg_bounds.kova'
         self.assertIn('E0913', self.diagnostic_codes(negative))
 
     def test_isolate_calls_fixture_failure_is_explicit(self) -> None:
-        source = ROOT / 'tests' / 'stage1_conformance' / 'v1_hardening_s0_isolate_calls.keel'
+        source = ROOT / 'tests' / 'stage1_conformance' / 'v1_hardening_s0_isolate_calls.kova'
         result = self.invoke(['run', source])
         self.assertEqual(result.returncode, 1)
-        self.assertRegex(result.stderr, 'isolate_calls\\.keel:4:4: error\\[E0200\\]')
+        self.assertRegex(result.stderr, 'isolate_calls\\.kova:4:4: error\\[E0200\\]')
 
 class ExampleExecutionTests(Case):
 
     def test_dyn_trait_example_runs_in_debug_and_release(self) -> None:
-        source = ROOT / 'examples' / 'dyn_trait_demo.keel'
+        source = ROOT / 'examples' / 'dyn_trait_demo.kova'
         for args in ((), ('-O3',)):
             binary = self.work / f'dyn{len(args)}{SUFFIX}'
             self.ok(['build', source, '-o', binary, *args])
@@ -288,20 +288,20 @@ class ExampleExecutionTests(Case):
             self.assertIn('dyn Trait vtable dispatch passed!', run.stdout)
 
     def test_ffi_example_and_rejections(self) -> None:
-        source = ROOT / 'examples' / 'ffi_demo.keel'
+        source = ROOT / 'examples' / 'ffi_demo.kova'
         run, _ = self.build_and_run(source)
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertIn('FFI extern "c" + @repr(c) + unsafe passed!', run.stdout)
-        outside_unsafe = self.source('ffi_bad.keel', 'extern "c" fn labs(x: i64) -> i64\nfn main() -> i64 { return labs(-5) }\n')
+        outside_unsafe = self.source('ffi_bad.kova', 'extern "c" fn labs(x: i64) -> i64\nfn main() -> i64 { return labs(-5) }\n')
         self.assertIn('E0224', self.diagnostic_codes(outside_unsafe))
-        bad_repr = self.source('repr_bad.keel', '@repr(c)\nstruct BadC { x: Option[i64] }\n')
+        bad_repr = self.source('repr_bad.kova', '@repr(c)\nstruct BadC { x: Option[i64] }\n')
         self.assertIn('E0225', self.diagnostic_codes(bad_repr))
 
     def test_test_runner_and_virtual_thread_demo(self) -> None:
-        result = self.ok(['test', ROOT / 'examples' / 'test_suite_demo.keel'])
+        result = self.ok(['test', ROOT / 'examples' / 'test_suite_demo.kova'])
         self.assertIn('[PASS] basic arithmetic', result.stdout)
         self.assertIn('[PASS] wrapping overflow safety', result.stdout)
-        source = ROOT / 'tests' / 'fixtures' / 'runtime_vthread' / 'vthread_demo.keel'
+        source = ROOT / 'tests' / 'fixtures' / 'runtime_vthread' / 'vthread_demo.kova'
         run, _ = self.build_and_run(source)
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(run.stdout, 'isolated: count=200 checksum=20100 spawned=3 completed=3 active=0 migrated=1\nlocal: count=200 checksum=20100 spawned=2 completed=2 active=0\n')
@@ -310,7 +310,7 @@ class LlvmContractTests(Case):
     OPTIMIZATION_FIXTURE = 'fn square(n: i64) -> i64 { return n * n }\nfn main() -> i64 { return square(6) + 6 }\n\nextern "c" fn keel_str_byte_len(text: String) -> i64\n\nfn sum_bytes(text: String) -> i64 {\n    let length = unsafe { keel_str_byte_len(text) }\n    let mut sum = 0\n    for i in 0..length { sum += text[i] as i64 }\n    return sum\n}\n'
 
     def test_optimization_levels_preserve_abi_adapter_and_folding(self) -> None:
-        source = self.source('optimization.keel', self.OPTIMIZATION_FIXTURE)
+        source = self.source('optimization.kova', self.OPTIMIZATION_FIXTURE)
         for level in (0, 2, 3):
             llvm = self.emit_llvm(source, level)
             self.assertIn('keel.abi.fingerprint', llvm)
@@ -325,7 +325,7 @@ class LlvmContractTests(Case):
                 self.assertIn('ret i64 42', llvm)
 
     def test_constant_arrays_pool_immutable_storage_and_run(self) -> None:
-        source = self.source('constant_arrays.keel', '@inline(never)\nfn read_at(i: i64) -> i64 {\n    let table: [4]i64 = [13, 22, 17, 91]\n    return table[i]\n}\n@inline(never)\nfn write_at(i: i64, value: i64) -> i64 {\n    let mut table: [4]i64 = [13, 22, 17, 91]\n    table[i] = value\n    return table[0] * 100 + table[1]\n}\nfn main() -> i64 {\n    assert_eq(read_at(1), 22)\n    assert_eq(write_at(1, 11), 1311)\n    assert_eq(write_at(0, 77), 7722)\n    assert_eq(read_at(1), 22)\n    return 0\n}\n')
+        source = self.source('constant_arrays.kova', '@inline(never)\nfn read_at(i: i64) -> i64 {\n    let table: [4]i64 = [13, 22, 17, 91]\n    return table[i]\n}\n@inline(never)\nfn write_at(i: i64, value: i64) -> i64 {\n    let mut table: [4]i64 = [13, 22, 17, 91]\n    table[i] = value\n    return table[0] * 100 + table[1]\n}\nfn main() -> i64 {\n    assert_eq(read_at(1), 22)\n    assert_eq(write_at(1, 11), 1311)\n    assert_eq(write_at(0, 77), 7722)\n    assert_eq(read_at(1), 22)\n    return 0\n}\n')
         debug = self.emit_llvm(source, 0)
         release = self.emit_llvm(source, 3)
         read_debug = self.function_body(debug, 'keel_fn_read_at')
@@ -338,7 +338,7 @@ class LlvmContractTests(Case):
         )
         self.assertIn('private unnamed_addr constant [4 x i64] [i64 13, i64 22, i64 17, i64 91]', release)
         self.assertIn('getelementptr', read_release)
-        self.assertIn('@.keel.array', read_release)
+        self.assertIn('@.kova.array', read_release)
         self.assertNotIn('alloca', read_release)
         self.assertNotIn('memcpy', read_release)
         self.assertNotIn('load [4 x i64]', read_release)
@@ -377,7 +377,7 @@ class Stage0CguCodegenTests(Stage0CodegenCase):
     def test_modal_reference_llvm(self) -> None:
         from test_cgu_codegen import MODAL_SOURCE
 
-        llvm = self.emit_verified_llvm('modal.keel', MODAL_SOURCE)
+        llvm = self.emit_verified_llvm('modal.kova', MODAL_SOURCE)
         for marker in ('ptr nonnull %a, ptr nonnull %b, ptr nonnull %c, ptr %optional',
                        '!nonnull', 'match.snapshot', 'pattern.enum'):
             self.assertIn(marker, llvm)
@@ -387,7 +387,7 @@ class Stage0CguCodegenTests(Stage0CodegenCase):
     def test_cleanup_llvm(self) -> None:
         from test_cgu_codegen import CLEANUP_SOURCE
 
-        llvm = self.emit_verified_llvm('cleanup.keel', CLEANUP_SOURCE)
+        llvm = self.emit_verified_llvm('cleanup.kova', CLEANUP_SOURCE)
         for marker in ('alloca { ptr, ptr, ptr, i32, i32 }', 'call void @keel_cleanup_push',
                        'call void @keel_cleanup_disarm', 'call zeroext i1 @keel_task_is_canceled',
                        'call void @keel_cleanup_unwind_to', 'nounwind'):
@@ -418,10 +418,10 @@ class Stage0LlvmPerfTests(Stage0CodegenCase):
 
         # The scalar Channel API also works with Stage-0. Use it in isolation
         # to avoid pulling in the newer builtins used by typed channels.
-        channel, delimiter, _ = read(ROOT / 'std' / 'sync' / 'channel.keel').partition('pub struct ChannelOf[T]')
+        channel, delimiter, _ = read(ROOT / 'std' / 'sync' / 'channel.kova').partition('pub struct ChannelOf[T]')
         self.assertTrue(delimiter)
         scalar_channel = '\n'.join(line for line in channel.splitlines() if not line.startswith('import '))
-        source = self.source('select.keel', scalar_channel + '\n' + INLINE_SELECT.split('\n', 1)[1])
+        source = self.source('select.kova', scalar_channel + '\n' + INLINE_SELECT.split('\n', 1)[1])
         output = self.work / f'select{SUFFIX}'
         llvm = self.build_verified(source, output, 3)
         self.assertIn('keel_abi_select_wait_inline_ex', llvm)
@@ -432,16 +432,16 @@ class Stage0LlvmPerfTests(Stage0CodegenCase):
     def test_invariant_load_and_context_hoisting(self) -> None:
         from test_llvm_perf import CONTEXT, DYN_CALL
 
-        llvm = self.verify_llvm(self.emit_llvm(self.source('dyn.keel', DYN_CALL), 3))
+        llvm = self.verify_llvm(self.emit_llvm(self.source('dyn.kova', DYN_CALL), 3))
         self.assertIn('vfn_ptr', llvm)
         self.assertIn('!invariant.load', llvm)
-        llvm = self.verify_llvm(self.emit_llvm(self.source('context.keel', CONTEXT), 3))
+        llvm = self.verify_llvm(self.emit_llvm(self.source('context.kova', CONTEXT), 3))
         self.assertIn('ctx.cached', llvm)
 
     def test_short_circuit(self) -> None:
         from test_llvm_perf import SHORT_CIRCUIT, function_body
 
-        source = self.source('short-circuit.keel', SHORT_CIRCUIT)
+        source = self.source('short-circuit.kova', SHORT_CIRCUIT)
         for level in (0, 3):
             with self.subTest(level=level):
                 output = self.work / f'short-circuit-{level}{SUFFIX}'
@@ -455,7 +455,7 @@ class Stage0LlvmPerfTests(Stage0CodegenCase):
     def test_compact_result_returns(self) -> None:
         from test_llvm_perf import RESULT_RETURNS
 
-        source = self.source('returns.keel', RESULT_RETURNS)
+        source = self.source('returns.kova', RESULT_RETURNS)
         output = self.work / f'returns{SUFFIX}'
         llvm = self.build_verified(source, output, 3)
         target = re.search(r'^target triple = "([^"-]+)', llvm, re.MULTILINE)
@@ -470,7 +470,7 @@ class Stage0LlvmPerfTests(Stage0CodegenCase):
     def test_wasm_layout_and_execution(self) -> None:
         from test_llvm_perf import ARRAY_SLICE, CHECK_WASM, KIR_PROBE, PORTABLE, WASM32, WASM64, WASIP2
 
-        source = self.source('portable.keel', PORTABLE)
+        source = self.source('portable.kova', PORTABLE)
         wasm32, wasm64, wasip2 = (self.work / f'portable-{label}.wasm' for label in (32, 64, 'p2'))
         for target, output in ((WASM32, wasm32), (WASM64, wasm64), (WASIP2, wasip2)):
             with self.subTest(target=target):
@@ -494,7 +494,7 @@ class Stage0LlvmPerfTests(Stage0CodegenCase):
             return
         # The array-subrange test starts from handwritten KIR and uses the same
         # backend ABI as the Stage-1 performance suite.
-        probe_source = self.source('kir-probe.keel', KIR_PROBE)
+        probe_source = self.source('kir-probe.kova', KIR_PROBE)
         probe = self.work / f'kir-probe{SUFFIX}'
         self.run_program(os.environ['KEEL_STAGE0_PERF_COMPANION'], 'build', probe_source, '-O3',
                          '--self-link', '-o', probe, timeout=300)
@@ -507,19 +507,19 @@ class Stage0LlvmPerfTests(Stage0CodegenCase):
 class ProgramExecutionTests(Case):
 
     def test_explicit_aggregate_layout_runs(self) -> None:
-        source = self.source('layout.keel', '@align(32)\n@repr(.packed)\nstruct Packed { left: u8, right: i64 }\nstruct Envelope { flag: u8, body: Packed }\nstruct Fields { first: u8,\n    @align(16)\n    second: u8,\n    third: u8 }\n@repr(.transparent)\nstruct Wrap { value: i64 }\nfn main() -> i64 {\n    assert_eq(sizeof[Packed](), 32)\n    assert_eq(sizeof[Envelope](), 64)\n    assert_eq(sizeof[Fields](), 32)\n    assert_eq(sizeof[Wrap](), 8)\n    let x = Packed { left: 4, right: 123 }\n    let y = new Packed { ..x }\n    assert_eq(y.right, 123)\n    let Fields { first, second, third } = Fields { first: 1, second: 2, third: 3 }\n    assert_eq((first as i64) + (second as i64) + (third as i64), 6)\n    return 0\n}\n')
+        source = self.source('layout.kova', '@align(32)\n@repr(.packed)\nstruct Packed { left: u8, right: i64 }\nstruct Envelope { flag: u8, body: Packed }\nstruct Fields { first: u8,\n    @align(16)\n    second: u8,\n    third: u8 }\n@repr(.transparent)\nstruct Wrap { value: i64 }\nfn main() -> i64 {\n    assert_eq(sizeof[Packed](), 32)\n    assert_eq(sizeof[Envelope](), 64)\n    assert_eq(sizeof[Fields](), 32)\n    assert_eq(sizeof[Wrap](), 8)\n    let x = Packed { left: 4, right: 123 }\n    let y = new Packed { ..x }\n    assert_eq(y.right, 123)\n    let Fields { first, second, third } = Fields { first: 1, second: 2, third: 3 }\n    assert_eq((first as i64) + (second as i64) + (third as i64), 6)\n    return 0\n}\n')
         run, _ = self.build_and_run(source)
         self.assertEqual((run.returncode, run.stdout), (0, ''))
 
     def test_tail_call_expression_cleanup_order(self) -> None:
-        source = self.source('tail.keel', 'fn finish(n: i64) -> i64 { println("tail"); return n }\nfn relay(n: i64) -> i64 {\n    let value = if @likely(n == 0) { defer println("cleanup"); n + 1 } else { n }\n    @must_tail return finish(value)\n}\nfn main() -> i64 {\n    assert_eq(relay(0), 1)\n    assert_eq(relay(2), 2)\n    return 0\n}\n')
+        source = self.source('tail.kova', 'fn finish(n: i64) -> i64 { println("tail"); return n }\nfn relay(n: i64) -> i64 {\n    let value = if @likely(n == 0) { defer println("cleanup"); n + 1 } else { n }\n    @must_tail return finish(value)\n}\nfn main() -> i64 {\n    assert_eq(relay(0), 1)\n    assert_eq(relay(2), 2)\n    return 0\n}\n')
         run, _ = self.build_and_run(source)
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(run.stdout, 'cleanup\ntail\ntail\n')
     TEMPLATE = 'fn once(x: i64, counter: []mut i64) -> i64 {\n    counter[0] += 1\n    print_i64(x)\n    return x\n}\nfn main() -> i64 {\n    let counter: []mut i64 = [0]\n    let values = f"{{{once(1, counter)}{once(2, counter):X}}} {1.25:.1f} {-0.0} {"a\\"b":?} {\'界\'}"\n    println(values)\n    println(f"{0.0 / 0.0} {1.0 / 0.0}")\n    assert_eq(counter[0], 2)\n    let input = "a\'; b"\n    let query = sql"SELECT x FROM t WHERE name = {input} AND id = {42}"\n    println(query.sql)\n    assert_eq(query.params.len, 2)\n    match query.params[0] {\n        SqlParam.Text(value) => { println(value) },\n        _ => { return 1 },\n    };\n    let cmdline = cmd"git -C {input} status"\n    println(cmdline.program)\n    assert_eq(cmdline.argv.len, 3)\n    println(cmdline.argv[1])\n    log"event={once(9, counter)} {once(8, counter)}"\n    println(f"calls={counter[0]}")\n    return 0\n}\n'
 
     def test_tagged_template_rendering_and_log_hole_counts(self) -> None:
-        source = self.source('templates.keel', self.TEMPLATE)
+        source = self.source('templates.kova', self.TEMPLATE)
         disabled, _ = self.build_and_run(source)
         self.assertEqual(disabled.returncode, 0, disabled.stderr)
         self.assertIn('{12} 1.2 -0.0 "a\\"b" 界', disabled.stdout)
@@ -533,18 +533,18 @@ class ProgramExecutionTests(Case):
         self.assertEqual(enabled.returncode, 0, enabled.stderr)
         self.assertTrue(enabled.stdout.endswith('9\n8\nevent=9 8\ncalls=4\n'), enabled.stdout)
         for name, program, code in (('display', 'struct Value {} fn f(v: Value) { let s = f"{v}" }', 'E0833'), ('alloc', '@no_alloc\nfn f() { let s = f"text" }', 'E0834'), ('sql-comment', 'fn f() { let x = sql"SELECT 1 -- {42}" }', 'E0835'), ('sql-empty', 'fn f() { let x = sql" " }', 'E0835'), ('cmd', 'fn f() { let x = cmd"{42}" }', 'E0836')):
-            path = self.source(f'template-{name}.keel', program + '\n')
+            path = self.source(f'template-{name}.kova', program + '\n')
             self.assertIn(code, self.diagnostic_codes(path), name)
 
     def test_structural_patterns_execute_and_diagnose(self) -> None:
-        source = self.source('patterns.keel', 'struct Point { x: i64, y: i64 }\nenum Shape { Left(i64), Right(i64) }\n@unique\nstruct Ticket { value: i64 }\nimpl Ticket { fn destroy(self) {} }\nstruct Holder { ticket: Ticket }\n@no_suspend\nfn no() -> bool { return false }\nfn packet(data: []u8) -> i64 {\n    return match data {\n        [magic: 4, ver, len: 2, ..rest] =>\n            (magic[0] as i64) + (ver as i64) + (len[1] as i64) + rest.len,\n        [] => 0,\n        [head, .., last] => (head as i64) + (last as i64),\n        [_] => 1,\n    }\n}\nfn main() -> i64 {\n    let p = Point { x: 5, y: 6 }\n    let Point { x: a, y } = p\n    assert_eq(a + y, 11)\n    let value = match Shape.Right(7) {\n        Shape.Left(n) | Shape.Right(n) => n,\n    };\n    assert_eq(value, 7)\n    let candidate = Holder { ticket: Ticket { value: 43 } }\n    let guarded = match candidate {\n        Holder { ticket: move first } if no() => { first.destroy(); 0 },\n        Holder { ticket: move next } => { let n = next.value; next.destroy(); n },\n    };\n    assert_eq(guarded, 43)\n    let data: []u8 = [1, 2, 3, 4, 5, 6, 7, 8]\n    assert_eq(packet(data), 14)\n    if let [first, .., last] = "AZ" {\n        assert_eq((first as i64) + (last as i64), 155)\n    } else { return 1 }\n    let suffix = match "abcdef" {\n        [left: 2, ..middle, end: 2] => left + middle + end,\n        _ => "missing",\n    };\n    println(suffix)\n    return 0\n}\n')
+        source = self.source('patterns.kova', 'struct Point { x: i64, y: i64 }\nenum Shape { Left(i64), Right(i64) }\n@unique\nstruct Ticket { value: i64 }\nimpl Ticket { fn destroy(self) {} }\nstruct Holder { ticket: Ticket }\n@no_suspend\nfn no() -> bool { return false }\nfn packet(data: []u8) -> i64 {\n    return match data {\n        [magic: 4, ver, len: 2, ..rest] =>\n            (magic[0] as i64) + (ver as i64) + (len[1] as i64) + rest.len,\n        [] => 0,\n        [head, .., last] => (head as i64) + (last as i64),\n        [_] => 1,\n    }\n}\nfn main() -> i64 {\n    let p = Point { x: 5, y: 6 }\n    let Point { x: a, y } = p\n    assert_eq(a + y, 11)\n    let value = match Shape.Right(7) {\n        Shape.Left(n) | Shape.Right(n) => n,\n    };\n    assert_eq(value, 7)\n    let candidate = Holder { ticket: Ticket { value: 43 } }\n    let guarded = match candidate {\n        Holder { ticket: move first } if no() => { first.destroy(); 0 },\n        Holder { ticket: move next } => { let n = next.value; next.destroy(); n },\n    };\n    assert_eq(guarded, 43)\n    let data: []u8 = [1, 2, 3, 4, 5, 6, 7, 8]\n    assert_eq(packet(data), 14)\n    if let [first, .., last] = "AZ" {\n        assert_eq((first as i64) + (last as i64), 155)\n    } else { return 1 }\n    let suffix = match "abcdef" {\n        [left: 2, ..middle, end: 2] => left + middle + end,\n        _ => "missing",\n    };\n    println(suffix)\n    return 0\n}\n')
         run, _ = self.build_and_run(source)
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(run.stdout, 'abcdef\n')
         cases = (('or-arity', 'E0840', 'enum E { A(i64), B(i64) } fn f(x: E) { match x { .A(a) | .B(b) => {}, _ => {} } }'), ('or-types', 'E0840', 'enum E { A(i64), B(bool) } fn f(x: E) { match x { .A(a) | .B(a) => {}, _ => {} } }'), ('or-move', 'E0840', 'enum E { A(i64), B(i64) } fn f(x: E) { match x { .A(move a) | .B(a) => {}, _ => {} } }'), ('struct-unknown', 'E0841', 'struct S { n: i64 } fn f(x: S) { match x { S { unknown, .. } => {} } }'), ('struct-missing', 'E0841', 'struct S { n: i64, b: i64 } fn f(x: S) { match x { S { n } => {} } }'), ('slice-rest', 'E0842', 'fn f(x: String) { match x { [..a, ..b] => {}, _ => {} } }'), ('byte-width-string', 'E0843', 'fn f(x: String) { match x { [head: 0, ..] => {}, _ => {} } }'), ('byte-width-slice', 'E0843', 'fn f(x: []i64) { match x { [head: 2, ..] => {}, _ => {} } }'), ('literal-type', 'E0844', 'fn f(x: bool) { match x { 0 => {}, _ => {} } }'), ('guard-move', 'E0845', 'fn f(x: bool) { match x { b if move b => {}, _ => {} } }'), ('guard-mutation', 'E0845', 'fn f(x: bool) { match x { mut b if { b = false; b } => {}, _ => {} } }'), ('guard-call', 'E0845', 'fn slow() -> bool { return true } fn f(x: bool) { match x { _ if slow() => {}, _ => {} } }'), ('exhaustive-bool', 'E0846', 'fn f(x: bool) { match x { true => {}, false if true => {} } }'), ('exhaustive-string', 'E0846', 'fn f(x: String) { match x { [_, ..] => {} } }'), ('unreachable-catchall', 'E0847', 'fn f(x: bool) { match x { _ => {}, true if true => {} } }'), ('unreachable-or', 'E0847', 'fn f(x: bool) { match x { false | true => {}, _ => {} } }'), ('unreachable-union', 'E0847', 'enum A { First } enum B { Second } fn f(x: A | B) { match x { A.First => {}, B.Second => {}, _ => {} } }'))
         expected_messages = {'exhaustive-bool': 'missing witness: false', 'exhaustive-string': 'missing witness: []'}
         for name, code, program in cases:
-            path = self.source(f'pattern-{name}.keel', program + '\n')
+            path = self.source(f'pattern-{name}.kova', program + '\n')
             _, report = self.diagnostics(path)
             items = [item for item in report['diagnostics'] if item['code'] == code]
             self.assertTrue(items, name)
@@ -554,17 +554,17 @@ class ProgramExecutionTests(Case):
     def test_const_generic_diagnostics_and_execution(self) -> None:
         cases = (('E0870', 'struct A[const N: f64] { n: i64 }'), ('E0871', 'fn f(x: [2 + 1]i64) {}'), ('E0871', 'struct Bad[const N: usize] { data: [N + 1]i64 }'), ('E0871', 'fn f[const N: usize]() {}; fn g() { f[1 + 2]() }'), ('E0872', 'fn f[const N: usize]() {}; fn g(n: usize) { f[n]() }'), ('E0872', 'const N: bool = true; fn f(x: [N]i64) {}'), ('E0873', 'fn f(x: [-1]i64) {}'), ('E0873', 'fn f(x: [18446744073709551616]i64) {}'), ('E0874', 'fn same[const N: usize](a: [N]i64, b: [N]i64) {}\nfn f(a: [4]i64, b: [5]i64) { same(a, b) }'), ('E0875', 'fn pick[const N: usize](x: i64) -> i64 { x }\nfn id(x: i64) -> i64 { x }\nfn f() { let pick: [1]fn(i64) -> i64 = [id]; let x = pick[0](1) }'))
         for index, (code, program) in enumerate(cases):
-            path = self.source(f'const-error-{index}.keel', program + '\n')
+            path = self.source(f'const-error-{index}.kova', program + '\n')
             self.assertIn(code, self.diagnostic_codes(path), program)
-        source = self.source('const-generics.keel', 'const FOUR: usize = 4\nstruct FixedBuf[T, const N: usize] { data: [N]T }\nfn head[T, const N: usize](values: [N]T) -> T { return values[0] }\nfn size[const N: usize](x: i64) -> i64 { return (N as i64) + x }\nfn array_size[const N: usize]() -> i64 { return sizeof[[N]i64]() }\nfn increment(x: i64) -> i64 { return x + 1 }\nfn main() -> i64 {\n    let mut a: [4]i64 = [7, 8, 9, 10]\n    a[0] = 42\n    let fixed: FixedBuf[i64, FOUR] = FixedBuf[i64, 4] { data: a }\n    assert_eq(head(fixed.data), 42)\n    assert_eq(head[i64, FOUR]([1, 2, 3, 4]), 1)\n    let table: [1]fn(i64) -> i64 = [increment]\n    let i = 0\n    assert_eq(table[i](41), 42)\n    assert_eq(size[FOUR](38), size[4](38))\n    assert_eq(size[5](37), 42)\n    assert_eq(array_size[4](), 32)\n    assert_eq(array_size[5](), 40)\n    assert_eq(sizeof[FixedBuf[i64, FOUR]](), 32)\n    assert_eq(a.len, 4)\n    return 0\n}\n')
+        source = self.source('const-generics.kova', 'const FOUR: usize = 4\nstruct FixedBuf[T, const N: usize] { data: [N]T }\nfn head[T, const N: usize](values: [N]T) -> T { return values[0] }\nfn size[const N: usize](x: i64) -> i64 { return (N as i64) + x }\nfn array_size[const N: usize]() -> i64 { return sizeof[[N]i64]() }\nfn increment(x: i64) -> i64 { return x + 1 }\nfn main() -> i64 {\n    let mut a: [4]i64 = [7, 8, 9, 10]\n    a[0] = 42\n    let fixed: FixedBuf[i64, FOUR] = FixedBuf[i64, 4] { data: a }\n    assert_eq(head(fixed.data), 42)\n    assert_eq(head[i64, FOUR]([1, 2, 3, 4]), 1)\n    let table: [1]fn(i64) -> i64 = [increment]\n    let i = 0\n    assert_eq(table[i](41), 42)\n    assert_eq(size[FOUR](38), size[4](38))\n    assert_eq(size[5](37), 42)\n    assert_eq(array_size[4](), 32)\n    assert_eq(array_size[5](), 40)\n    assert_eq(sizeof[FixedBuf[i64, FOUR]](), 32)\n    assert_eq(a.len, 4)\n    return 0\n}\n')
         run, _ = self.build_and_run(source)
         self.assertEqual(run.returncode, 0, run.stderr)
 
     def test_native_select_abi_and_execution(self) -> None:
         for code, program in (('E0850', 'fn f() { select {} }'), ('E0851', 'fn f() { select { recv(true) => void } }'), ('E0852', 'fn f() { select { send(false, true) => void } }'), ('E0853', 'fn f() { select { tick(false) => void } }'), ('E0854', 'fn f() { select { tick(0) => 0, canceled => false } }')):
-            path = self.source(f'select-error-{code}-{len(program)}.keel', program + '\n')
+            path = self.source(f'select-error-{code}-{len(program)}.kova', program + '\n')
             self.assertIn(code, self.diagnostic_codes(path), program)
-        source = self.source('select.keel', 'import std.sync\n\nfn pick(ch: Channel) -> i64 {\n    return select {\n        value = recv(ch) => { value catch error {\n            match error { SyncErr.Closed => 17, _ => 23 }\n        } },\n        tick(0) => 31,\n        canceled => 37,\n    }\n}\n\nfn main() {\n    let ch = Channel.create(1)\n    assert_eq(select { send(ch, 42) => 1, tick(0) => 2 }, 1)\n    assert_eq(pick(ch), 42)\n    ch.close()\n    assert_eq(pick(ch), 17)\n    ch.destroy()\n    assert_eq(select { tick(0) => 1, tick(0) => 2 }, 1)\n}\n')
+        source = self.source('select.kova', 'import std.sync\n\nfn pick(ch: Channel) -> i64 {\n    return select {\n        value = recv(ch) => { value catch error {\n            match error { SyncErr.Closed => 17, _ => 23 }\n        } },\n        tick(0) => 31,\n        canceled => 37,\n    }\n}\n\nfn main() {\n    let ch = Channel.create(1)\n    assert_eq(select { send(ch, 42) => 1, tick(0) => 2 }, 1)\n    assert_eq(pick(ch), 42)\n    ch.close()\n    assert_eq(pick(ch), 17)\n    ch.destroy()\n    assert_eq(select { tick(0) => 1, tick(0) => 2 }, 1)\n}\n')
         llvm = self.emit_llvm(source)
         self.assertTrue(llvm.startswith('; ModuleID = '), llvm[:120])
         for name in ('create', 'set_recv', 'set_send', 'set_tick', 'set_canceled', 'status', 'value', 'destroy'):
@@ -574,7 +574,7 @@ class ProgramExecutionTests(Case):
         self.assertIn(f'{cursor.group(1)} = private global i64 0, align 8', llvm)
 
     def test_generic_channels_round_trip_scalars_and_aggregates(self) -> None:
-        source = self.source('channels.keel', 'import std.sync\n\nstruct Small { first: i32, second: u16 }\nstruct Data { value: i64 }\n\nfn main() {\n    let legacy: Channel = Channel[i64].create(2)\n    defer legacy.destroy()\n    legacy.send(-42) catch { assert_eq(0, 1) }\n    assert_eq(legacy.try_recv() ?? 0, -42)\n\n    let bits = Channel[bool].create(1)\n    defer bits.destroy()\n    bits.send(true) catch { assert_eq(0, 1) }\n    assert_eq(if bits.try_recv() ?? false { 1 } else { 0 }, 1)\n\n    let numbers = Channel[f64].create(1)\n    defer numbers.destroy()\n    numbers.send(-1.5) catch { assert_eq(0, 1) }\n    assert_eq(if (numbers.try_recv() ?? 0.0) == -1.5 { 1 } else { 0 }, 1)\n\n    let small = Channel[Small].create(1)\n    defer small.destroy()\n    small.send(Small { first: -7, second: 49 }) catch { assert_eq(0, 1) }\n    let item = small.try_recv() ?? Small { first: 0, second: 0 }\n    assert_eq((item.first as i64) + (item.second as i64), 42)\n\n    let references = Channel[ref Data].create(1)\n    defer references.destroy()\n    let data = new Data { value: 42 }\n    references.send(data) catch { assert_eq(0, 1) }\n    let received = references.try_recv() ?? data\n    assert_eq(received.value, 42)\n}\n')
+        source = self.source('channels.kova', 'import std.sync\n\nstruct Small { first: i32, second: u16 }\nstruct Data { value: i64 }\n\nfn main() {\n    let legacy: Channel = Channel[i64].create(2)\n    defer legacy.destroy()\n    legacy.send(-42) catch { assert_eq(0, 1) }\n    assert_eq(legacy.try_recv() ?? 0, -42)\n\n    let bits = Channel[bool].create(1)\n    defer bits.destroy()\n    bits.send(true) catch { assert_eq(0, 1) }\n    assert_eq(if bits.try_recv() ?? false { 1 } else { 0 }, 1)\n\n    let numbers = Channel[f64].create(1)\n    defer numbers.destroy()\n    numbers.send(-1.5) catch { assert_eq(0, 1) }\n    assert_eq(if (numbers.try_recv() ?? 0.0) == -1.5 { 1 } else { 0 }, 1)\n\n    let small = Channel[Small].create(1)\n    defer small.destroy()\n    small.send(Small { first: -7, second: 49 }) catch { assert_eq(0, 1) }\n    let item = small.try_recv() ?? Small { first: 0, second: 0 }\n    assert_eq((item.first as i64) + (item.second as i64), 42)\n\n    let references = Channel[ref Data].create(1)\n    defer references.destroy()\n    let data = new Data { value: 42 }\n    references.send(data) catch { assert_eq(0, 1) }\n    let received = references.try_recv() ?? data\n    assert_eq(received.value, 42)\n}\n')
         run, _ = self.build_and_run(source)
         self.assertEqual(run.returncode, 0, run.stderr)
         llvm = self.emit_llvm(source)
@@ -584,7 +584,7 @@ class EffectAndOwnershipTests(Case):
     RESOURCE = '@unique\nstruct Ticket { n: i64 }\nimpl Ticket { fn destroy(self) {} }\nstruct Pair { ticket: Ticket }\nenum Payload { Has(Ticket), Empty }\n'
 
     def assert_codes(self, name: str, program: str, *codes: str) -> None:
-        path = self.source(name + '.keel', program)
+        path = self.source(name + '.kova', program)
         observed = self.diagnostic_codes(path)
         for code in codes:
             self.assertIn(code, observed, (name, sorted(observed)))
@@ -592,7 +592,7 @@ class EffectAndOwnershipTests(Case):
     def test_wave1_effect_diagnostics_and_runtime(self) -> None:
         for index, (code, program) in enumerate((('E0209', 'fn work() {}\n@pure\nfn wrapper() { work() }'), ('E0209', '@pure\nfn wrapper() { println("effect") }'), *[('E0209', f'@pure\nfn wrapper() {{ let read = context.{slot} }}') for slot in ('io', 'clock', 'rng', 'fs', 'net')], ('E0209', 'const ID: Key[i64] = Key[i64] {};\n@pure\nfn f() { let n = context.get(ID) }'), ('E0219', 'fn work() {}\n@no_alloc\nfn f() { work() }'), ('E0219', 'struct S { n: i64 };\n@no_alloc\nfn f() { let r = new S { n: 0 } }'), ('E0219', '@no_alloc\nfn f() { let x = "a" + "b" }'), ('E0220', 'fn work() {}\n@no_suspend\nfn f() { work() }'), ('E0220', 'extern "c" fn work();\n@no_suspend\nfn f() { unsafe { work() } }'), ('E0886', 'trait Work { fn work(self) };\n@no_suspend\nfn f(x: dyn Work) { x.work() }'), ('E0220', '@no_suspend\nfn f(work: fn()) { work() }'), ('E0729', 'fn work() {}; fn f() { let cb: @no_suspend fn() = work }'), ('E0729', 'fn work() {}; fn f(cb: @pure fn()) {}; fn outer() { f(work) }'), ('E0729', 'fn work() {}; fn f() -> @no_alloc fn() { return work }'), ('E0729', '@no_alloc\nfn fast() {}\nfn slow() {}\nfn f() { let mut cb: @no_alloc fn() = fast; cb = slow }'))):
             self.assert_codes(f'effect-{index}', program + '\n', code)
-        source = self.source('effects.keel', '@pure\n@no_alloc\n@no_suspend\nfn plus(n: i64) -> i64 { return n + 1 }\n@no_suspend\nfn run(callback: @no_suspend fn(i64) -> i64) -> i64 { return callback(41) }\nfn main() -> i64 {\n    let callback: @no_suspend fn(i64) -> i64 = plus\n    let weaker: fn(i64) -> i64 = callback\n    assert_eq(run(plus), 42)\n    assert_eq(callback(2), 3)\n    assert_eq(weaker(10), 11)\n    println("effect contracts")\n    return 0\n}\n')
+        source = self.source('effects.kova', '@pure\n@no_alloc\n@no_suspend\nfn plus(n: i64) -> i64 { return n + 1 }\n@no_suspend\nfn run(callback: @no_suspend fn(i64) -> i64) -> i64 { return callback(41) }\nfn main() -> i64 {\n    let callback: @no_suspend fn(i64) -> i64 = plus\n    let weaker: fn(i64) -> i64 = callback\n    assert_eq(run(plus), 42)\n    assert_eq(callback(2), 3)\n    assert_eq(weaker(10), 11)\n    println("effect contracts")\n    return 0\n}\n')
         run, _ = self.build_and_run(source)
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(run.stdout, 'effect contracts\n')
@@ -606,7 +606,7 @@ class EffectAndOwnershipTests(Case):
     def test_wave1_trait_completeness_diagnostics_and_runtime(self) -> None:
         for index, (code, program) in enumerate((('E0721', 'package p\nstruct T {}\ntype Alias = T\ntrait Show { fn show(self) }\nimpl Show for T { fn show(self) {} }\nimpl Show for Alias { fn show(self) {} }'), ('E0722', 'struct T {}; trait Iter { type Item }; impl Iter for T {}'), ('E0723', 'struct T {}; trait Show { fn show(self) }; impl Show for T {}'), ('E0724', 'struct T {}; trait Iter { type Item }; impl Iter for T { type Item = void }'), ('E0724', 'struct T {}\ntrait Mark {}\ntrait Iter { type Item: Mark }\nimpl Iter for T { type Item = i64 }'), ('E0724', 'struct T {}\ntrait Show {\n    @no_suspend\n    @pure\n    fn show(self, value: i64) -> i64\n}\nimpl Show for T {\n    @pure\n    fn show(self, value: i64) -> i64 { return value }\n}'), ('E0724', 'struct T {}\ntrait Show { fn show(self, value: bool) -> i64 }\nimpl Show for T { fn show(self, value: i64) -> i64 { return value } }'))):
             self.assert_codes(f'trait-{index}', program + '\n', code)
-        source = self.source('traits.keel', 'package wave.traits\nstruct Entry { n: i64 }\ntrait Iterate {\n    type Item\n    @no_suspend\n    fn next(self) -> Self.Item\n    @pure\n    fn offset(self, by: i64) -> i64\n}\nimpl Iterate for Entry {\n    type Item = i64\n    @no_suspend\n    @no_alloc\n    fn next(self) -> Self.Item { return self.n }\n    @pure\n    @no_suspend\n    fn offset(self, by: i64) -> i64 { return self.n + by }\n}\n@pure\nfn abstract(entry: dyn Iterate[Item = i64]) -> i64 { return entry.offset(2) }\nfn main() -> i64 {\n    let entry = Entry { n: 40 }\n    assert_eq(entry.next(), 40)\n    assert_eq(abstract(entry), 42)\n    println("coherent traits")\n    return 0\n}\n')
+        source = self.source('traits.kova', 'package wave.traits\nstruct Entry { n: i64 }\ntrait Iterate {\n    type Item\n    @no_suspend\n    fn next(self) -> Self.Item\n    @pure\n    fn offset(self, by: i64) -> i64\n}\nimpl Iterate for Entry {\n    type Item = i64\n    @no_suspend\n    @no_alloc\n    fn next(self) -> Self.Item { return self.n }\n    @pure\n    @no_suspend\n    fn offset(self, by: i64) -> i64 { return self.n + by }\n}\n@pure\nfn abstract(entry: dyn Iterate[Item = i64]) -> i64 { return entry.offset(2) }\nfn main() -> i64 {\n    let entry = Entry { n: 40 }\n    assert_eq(entry.next(), 40)\n    assert_eq(abstract(entry), 42)\n    println("coherent traits")\n    return 0\n}\n')
         run, _ = self.build_and_run(source)
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(run.stdout, 'coherent traits\n')
@@ -618,7 +618,7 @@ class EffectAndOwnershipTests(Case):
         self.assert_codes('dyn-associated-mismatch', 'trait Iter { type Item; fn next(self) -> Self.Wrong }; fn f(x: dyn Iter[Item = i64]) {}\n', 'E0724')
 
     def test_spawn_rejects_borrowed_capture_inputs(self) -> None:
-        source = self.source('spawn-invalid.keel', 'import std.task\nimport std.mem\n@view\nstruct View { n: i64 }\nstruct Data { n: i64 }\nstruct ManagerHolder { arena: ArenaMgr }\nfn allocate() -> ref Data { new Data { n: 1 } }\nfn bad(mgr: TaskMgr, view: View) {\n    let arena = ArenaMgr.create(65536)\n    let data = new (arena) Data { n: 1 }\n    let holder = new ManagerHolder { arena: arena }\n    match mgr.spawn(move || { print_i64(view.n) }) { .Ok(_) => void, .Err(_) => void }\n    match mgr.spawn(move || { print_i64(data.n) }) { .Ok(_) => void, .Err(_) => void }\n    match mgr.spawn(move || { arena.destroy() }) { .Ok(_) => void, .Err(_) => void }\n    match mgr.spawn(move || { holder.arena.destroy() }) { .Ok(_) => void, .Err(_) => void }\n    with (mem: arena) {\n        let message = "request" + " arena"\n        let indirect = allocate()\n        match mgr.spawn(move || { println(message) }) { .Ok(_) => void, .Err(_) => void }\n        match mgr.spawn(move || { print_i64(indirect.n) }) { .Ok(_) => void, .Err(_) => void }\n    }\n    let n = 42\n    match mgr.spawn(|| { print_i64(n) }) { .Ok(_) => void, .Err(_) => void }\n    arena.destroy()\n}\n')
+        source = self.source('spawn-invalid.kova', 'import std.task\nimport std.mem\n@view\nstruct View { n: i64 }\nstruct Data { n: i64 }\nstruct ManagerHolder { arena: ArenaMgr }\nfn allocate() -> ref Data { new Data { n: 1 } }\nfn bad(mgr: TaskMgr, view: View) {\n    let arena = ArenaMgr.create(65536)\n    let data = new (arena) Data { n: 1 }\n    let holder = new ManagerHolder { arena: arena }\n    match mgr.spawn(move || { print_i64(view.n) }) { .Ok(_) => void, .Err(_) => void }\n    match mgr.spawn(move || { print_i64(data.n) }) { .Ok(_) => void, .Err(_) => void }\n    match mgr.spawn(move || { arena.destroy() }) { .Ok(_) => void, .Err(_) => void }\n    match mgr.spawn(move || { holder.arena.destroy() }) { .Ok(_) => void, .Err(_) => void }\n    with (mem: arena) {\n        let message = "request" + " arena"\n        let indirect = allocate()\n        match mgr.spawn(move || { println(message) }) { .Ok(_) => void, .Err(_) => void }\n        match mgr.spawn(move || { print_i64(indirect.n) }) { .Ok(_) => void, .Err(_) => void }\n    }\n    let n = 42\n    match mgr.spawn(|| { print_i64(n) }) { .Ok(_) => void, .Err(_) => void }\n    arena.destroy()\n}\n')
         _, report = self.diagnostics(source)
         counts = {}
         for item in report['diagnostics']:
@@ -630,27 +630,27 @@ class EffectAndOwnershipTests(Case):
 class AdditionalContractTests(Case):
 
     def test_try_in_defer_current_diagnostic(self) -> None:
-        source = self.source('try-in-defer.keel', 'enum E { Fail }\nfn fallible() -> Result[i64, E] { return Ok(1) }\nfn test_bad() -> Result[void, E] {\n    defer { let _x = try fallible() }\n    return Ok(void)\n}\n')
+        source = self.source('try-in-defer.kova', 'enum E { Fail }\nfn fallible() -> Result[i64, E] { return Ok(1) }\nfn test_bad() -> Result[void, E] {\n    defer { let _x = try fallible() }\n    return Ok(void)\n}\n')
         self.assertIn('E0205', self.diagnostic_codes(source))
 
     def test_placement_and_context_diagnostic_matrix(self) -> None:
         for index, (code, program) in enumerate((('E0730', 'fn f() { with (io: 1) {} }'), ('E0731', 'const ID: Key[i64] = Key[i64] {}; fn f() { with (ID: true) {} }'), ('E0732', 'const ID: Key[i64] = Key[i64] {}; fn f() { with (ID: 0, ID: 1) {} }'), ('E0733', 'fn f() { let id = 1; let x = context.get(id) }'), ('E0733', 'fn f() { let id = 1; with (id: 1) {} }'))):
-            path = self.source(f'placement-{index}.keel', program + '\n')
+            path = self.source(f'placement-{index}.kova', program + '\n')
             self.assertIn(code, self.diagnostic_codes(path), program)
 
     def test_effects_of_diagnostics(self) -> None:
         for index, (code, program) in enumerate((('E0914', '@effects_of(value)\nfn invalid(value: i64) {}'), ('E0914', '@effects_of(no_such_parameter)\nfn invalid[T](f: fn(T)) {}'), ('E0914', '@effects_of(f)\nfn invalid(mut f: fn()) {}'), ('E0914', '@no_alloc\n@effects_of(callback)\nfn run(callback: fn()) { callback() }\n@no_alloc\nfn f() { run(|| { let r = new 42 }) }'), ('E0914', 'fn work() {}\n@no_suspend\n@effects_of(callback)\nfn run(callback: fn()) { callback() }\n@no_suspend\nfn f() { run(work) }'), ('E0209', '@pure\n@effects_of(callback)\nfn run(callback: fn()) { println("independent"); callback() }'), ('E0209', '@pure\n@effects_of(callback)\nfn run(callback: fn()) { callback() }\n@pure\nfn f() { let alias = run; alias(|| {}) }'))):
-            path = self.source(f'effects-of-{index}.keel', program + '\n')
+            path = self.source(f'effects-of-{index}.kova', program + '\n')
             self.assertIn(code, self.diagnostic_codes(path), program)
 
     def test_dynamic_trait_runtime_contract(self) -> None:
-        source = self.source('dynamic-traits.keel', 'trait Stable { fn marker(self) -> i64 }\ntrait Counter: Stable {\n    type Item\n    @no_suspend\n    @no_alloc\n    fn current(self) -> Self.Item\n    fn step(mut self, by: Item) -> Self.Item\n}\nstruct IntCounter { n: i64 }\nimpl Stable for IntCounter { fn marker(self) -> i64 { 7 } }\nimpl Counter for IntCounter {\n    type Item = i64\n    @no_suspend\n    @no_alloc\n    fn current(self) -> i64 { self.n }\n    fn step(mut self, by: i64) -> i64 { self.n += by; self.n }\n}\n@no_suspend\n@no_alloc\nfn read(d: dyn Counter[Item = i64]) -> i64 { d.current() }\nfn boxed() -> dyn Counter[Item = i64] { return IntCounter { n: 37 } }\nfn main() {\n    assert_eq(sizeof[dyn Counter[Item = i64]](), 16)\n    assert_eq(sizeof[Option[dyn Counter[Item = i64]]](), 16)\n    let mut d = boxed()\n    assert_eq(d.step(5), 42)\n    assert_eq(read(d), 42)\n    let present: Option[dyn Counter[Item = i64]] = Some(IntCounter { n: 42 })\n    assert_eq(match present { Some(value) => read(value), None => 0 }, 42)\n    let missing: Option[dyn Counter[Item = i64]] = None\n    assert_eq(match missing { Some(value) => read(value), None => 12 }, 12)\n    let choose = missing ?? d\n    assert_eq(read(choose), 42)\n}\n')
+        source = self.source('dynamic-traits.kova', 'trait Stable { fn marker(self) -> i64 }\ntrait Counter: Stable {\n    type Item\n    @no_suspend\n    @no_alloc\n    fn current(self) -> Self.Item\n    fn step(mut self, by: Item) -> Self.Item\n}\nstruct IntCounter { n: i64 }\nimpl Stable for IntCounter { fn marker(self) -> i64 { 7 } }\nimpl Counter for IntCounter {\n    type Item = i64\n    @no_suspend\n    @no_alloc\n    fn current(self) -> i64 { self.n }\n    fn step(mut self, by: i64) -> i64 { self.n += by; self.n }\n}\n@no_suspend\n@no_alloc\nfn read(d: dyn Counter[Item = i64]) -> i64 { d.current() }\nfn boxed() -> dyn Counter[Item = i64] { return IntCounter { n: 37 } }\nfn main() {\n    assert_eq(sizeof[dyn Counter[Item = i64]](), 16)\n    assert_eq(sizeof[Option[dyn Counter[Item = i64]]](), 16)\n    let mut d = boxed()\n    assert_eq(d.step(5), 42)\n    assert_eq(read(d), 42)\n    let present: Option[dyn Counter[Item = i64]] = Some(IntCounter { n: 42 })\n    assert_eq(match present { Some(value) => read(value), None => 0 }, 42)\n    let missing: Option[dyn Counter[Item = i64]] = None\n    assert_eq(match missing { Some(value) => read(value), None => 12 }, 12)\n    let choose = missing ?? d\n    assert_eq(read(choose), 42)\n}\n')
         run, _ = self.build_and_run(source)
         self.assertEqual((run.returncode, run.stdout), (0, ''))
 
     def test_generic_trait_heads_diagnostics_and_runtime(self) -> None:
         for index, (code, program) in enumerate((('E0721', 'package coherence\nstruct Pair[A, B] {}\ntrait Check {}\nimpl[T] Check for Pair[T, T] {}\nimpl Check for Pair[i64, i64] {}'), ('E0723', 'struct Box[T] {}\ntrait Check { fn check(self) }\nimpl[T] Check for Box[T] {}'))):
-            path = self.source(f'generic-trait-{index}.keel', program + '\n')
+            path = self.source(f'generic-trait-{index}.kova', program + '\n')
             self.assertIn(code, self.diagnostic_codes(path), program)
 
 class AnnotationContractTests(Case):
@@ -658,7 +658,7 @@ class AnnotationContractTests(Case):
     def test_comptime_and_annotation_diagnostics(self) -> None:
         cases = (('E0809', '@preview("simd_v1")\nfn preview_fn() -> void {}'), ('E0800', '@unknown_magic\nfn bad_anno() -> void {}'), ('E0801', '@inline\nstruct S {}'), ('E0801', '@view\nfn f() {}'), ('E0802', '@cold\n@hot\nfn f() {}'), ('E0803', '@annotation(targets: [.fn])\nstruct Tag { count: i64 }\n@Tag(count: false)\nfn f() {}'), ('E0804', '@annotation(targets: [.fn])\n@unique\nstruct Tag {}'), ('E0805', '@allow(must_use, reason: " ")\nfn f() {}'), ('E0806', '@forbid(must_use)\nfn f() { @allow(must_use, reason: "why") return }'), ('E0807', '@deny(E0711)\nfn f() {}'), ('E0808', '@forbid(unknown)\nfn f() {}'), ('E0815', '@repr(.u8)\nstruct S {}'), ('E0816', '@align(3)\nstruct S {}'), ('E0817', '@export(abi: .cpp)\nfn f() {}'), ('E0827', '@derive(Unregistered)\nstruct S {}'), ('E0810', 'const A = comptime B; const B = comptime A;'), ('E0811', 'fn f() { let value = comptime println(1) }'), ('E0814', 'comptime fn parse(s: String) -> Result[i64, String] { return Err(s) }\nconst BAD = comptime parse("invalid input");'), ('E0813', 'const OVERFLOW = comptime (-9223372036854775808 / -1);'), ('E0812', 'comptime fn inf_loop() -> i64 { while true {} return 0 }\nconst X = comptime inf_loop();'))
         for index, (code, program) in enumerate(cases):
-            path = self.source(f'annot-{index}.keel', program + '\n')
+            path = self.source(f'annot-{index}.kova', program + '\n')
             _, report = self.diagnostics(path)
             codes = {item['code'] for item in report['diagnostics']}
             self.assertIn(code, codes, program)
@@ -666,26 +666,26 @@ class AnnotationContractTests(Case):
                 self.assertIn('invalid input', '\n'.join((item['message'] for item in report['diagnostics'])))
 
     def test_codegen_annotation_directives_and_rejections(self) -> None:
-        source = self.source('attributes.keel', '@repr(.packed)\nstruct Packed { byte: u8, number: i64 }\n@align(32)\nstruct Aligned { number: i64 }\n@repr(.u8)\nenum Tiny { First, Second }\n@repr(.c)\nstruct CPoint { x: i64, y: i64 }\n@repr(.c)\nstruct CFloat { x: f64, y: f64 }\n@export(symbol: "point_roundtrip")\nfn point(p: CPoint) -> CPoint { return p }\n@export(symbol: "float_roundtrip")\nfn float_point(p: CFloat) -> CFloat { return p }\n@export("positional_export")\nfn positional(value: i64) -> i64 { return value }\n@export(name: "named_export")\nfn named(value: i64) -> i64 { return value }\n@export(abi: "c", symbol: "string_abi_export")\nfn string_abi(value: i64) -> i64 { return value }\n@inline\nfn hint() {}\n@inline(.never)\n@cold\nfn slow(flag: bool) -> i64 {\n    if @unlikely(flag) { return 1 }\n    return 2\n}\n@inline(.always)\n@hot\n@export(abi: .c, symbol: "fast_flag")\nfn fast(flag: bool) -> i64 { @must_tail return slow(flag) }\nfn main() -> i64 {\n    let t = Tiny.First\n    if t == Tiny.Second { return 1 }\n    let p = Packed { byte: 0, number: 7 }\n    let a = Aligned { number: p.number }\n    assert_eq(a.number, 7)\n    return 0\n}\n')
+        source = self.source('attributes.kova', '@repr(.packed)\nstruct Packed { byte: u8, number: i64 }\n@align(32)\nstruct Aligned { number: i64 }\n@repr(.u8)\nenum Tiny { First, Second }\n@repr(.c)\nstruct CPoint { x: i64, y: i64 }\n@repr(.c)\nstruct CFloat { x: f64, y: f64 }\n@export(symbol: "point_roundtrip")\nfn point(p: CPoint) -> CPoint { return p }\n@export(symbol: "float_roundtrip")\nfn float_point(p: CFloat) -> CFloat { return p }\n@export("positional_export")\nfn positional(value: i64) -> i64 { return value }\n@export(name: "named_export")\nfn named(value: i64) -> i64 { return value }\n@export(abi: "c", symbol: "string_abi_export")\nfn string_abi(value: i64) -> i64 { return value }\n@inline\nfn hint() {}\n@inline(.never)\n@cold\nfn slow(flag: bool) -> i64 {\n    if @unlikely(flag) { return 1 }\n    return 2\n}\n@inline(.always)\n@hot\n@export(abi: .c, symbol: "fast_flag")\nfn fast(flag: bool) -> i64 { @must_tail return slow(flag) }\nfn main() -> i64 {\n    let t = Tiny.First\n    if t == Tiny.Second { return 1 }\n    let p = Packed { byte: 0, number: 7 }\n    let a = Aligned { number: p.number }\n    assert_eq(a.number, 7)\n    return 0\n}\n')
         llvm = self.check_llvm(source)
         for directive in ('inlinehint', 'alwaysinline', 'noinline', 'cold', 'hot', '@fast_flag', 'musttail call', 'branch_weights', 'align 32', 'type <{ i8, i64 }>', '@point_roundtrip', '@float_roundtrip', '@positional_export', '@named_export', '@string_abi_export', '%enum.Tiny = type { i8, [0 x i8] }'):
             self.assertIn(directive, llvm, directive)
         for index, (code, program) in enumerate((('E0815', '@repr(.transparent)\nstruct Pair { a: i64, b: i64 }'), ('E0817', '@export\nfn f(x: Option[i64]) {}'), ('E0818', '@export(symbol: "same")\nfn f() {}\n@export(symbol: "same")\nfn g() {}'), ('E0817', '@export(name: "a", symbol: "b")\nfn f() {}'), ('E0817', '@export("")\nfn f() {}'), ('E0817', '@export("not-valid")\nfn f() {}'), ('E0818', '@export("dup")\nfn f() {}\n@export("dup")\nfn g() {}'), ('E0819', 'fn f() -> i64 { @must_tail return 1 }'), ('E0819', 'fn f() -> i64 { return 1 } fn g() -> i64 { defer f(); @must_tail return f() }'))):
-            path = self.source(f'invalid-attribute-{index}.keel', program + '\n')
+            path = self.source(f'invalid-attribute-{index}.kova', program + '\n')
             self.assertIn(code, self.diagnostic_codes(path), program)
 
     def test_annotation_recipe_diagnostics_and_runtime(self) -> None:
         for index, (code, program) in enumerate((('E0820', 'struct S {\n    @validate(non_empty)\n    x: i64\n}'), ('E0820', 'struct S {\n    @validate(min_len: 8, max_len: 2)\n    x: String\n}'), ('E0821', '@invariant(self.x)\nstruct S { x: i64 }'), ('E0822', 'enum E {\n    @error("bad {0:X}")\n    A(String)\n}'), ('E0822', 'enum E {\n    @error("missing {name}")\n    A(i64)\n}'), ('E0800', '@cli\nstruct C {}'), ('E0800', '@config\nstruct C {}'), ('E0800', 'struct C {\n    @arg\n    field: i64\n}'), ('E0827', '@derive(Cli)\nstruct C {}'), ('E0827', '@derive(copy_from)\nstruct S {}'), ('E0826', '@derive(Debug)\nstruct S { next: ref S }'), ('E0827', '@derive(Unsupported)\nstruct S {}'))):
-            path = self.source(f'recipe-{index}.keel', program + '\n')
+            path = self.source(f'recipe-{index}.kova', program + '\n')
             self.assertIn(code, self.diagnostic_codes(path), program)
-        source = self.source('recipes.keel', '@annotation(targets: [.fn], repeatable: true)\nstruct Audited { count: i64 = 1, description: String }\n@Audited(description: "recipe fixture")\n@Audited(1 + 1, "second")\nfn audited() {}\n@invariant(self.minimum < 0)\nstruct Config {\n    @validate(min: 2, max: 10)\n    minimum: i64,\n    @validate(non_empty, min_len: 3)\n    label: String,\n}\nenum Fault {\n    @error("invalid value {0:X}")\n    Invalid(i64),\n    @error("path {path:?}")\n    Missing { path: String },\n    Other,\n}\nfn main() -> i64 {\n    let invalid = Config { minimum: 1, label: "" }\n    match invalid.validate() {\n        Ok => { return 1 },\n        Err(message) => { print_str(message) },\n    };\n    println(Fault.Invalid(42).error_message())\n    println(Fault.Other.error_message())\n    return 0\n}\n')
+        source = self.source('recipes.kova', '@annotation(targets: [.fn], repeatable: true)\nstruct Audited { count: i64 = 1, description: String }\n@Audited(description: "recipe fixture")\n@Audited(1 + 1, "second")\nfn audited() {}\n@invariant(self.minimum < 0)\nstruct Config {\n    @validate(min: 2, max: 10)\n    minimum: i64,\n    @validate(non_empty, min_len: 3)\n    label: String,\n}\nenum Fault {\n    @error("invalid value {0:X}")\n    Invalid(i64),\n    @error("path {path:?}")\n    Missing { path: String },\n    Other,\n}\nfn main() -> i64 {\n    let invalid = Config { minimum: 1, label: "" }\n    match invalid.validate() {\n        Ok => { return 1 },\n        Err(message) => { print_str(message) },\n    };\n    println(Fault.Invalid(42).error_message())\n    println(Fault.Other.error_message())\n    return 0\n}\n')
         run, _ = self.build_and_run(source)
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertTrue(run.stdout.startswith('minimum violates min\nlabel violates non_empty\nlabel violates min_len\nstruct invariant failed\n'), run.stdout)
         self.assertIn('invalid value 2A\nFault.Other\n', run.stdout)
 
     def test_annotation_governance_public_diagnostics(self) -> None:
-        source = self.source('policy.keel', '@deny(must_use)\npackage policy\n@deprecated(since: "1.0", note: "use the new API", replace_with: "next")\nfn old() {}\n@must_use("read the computed value")\nfn required() -> i64 { return 2 }\n@must_use("handle this aggregate")\nstruct Important { n: i64 }\nfn result() -> Important { return Important { n: 4 } }\nfn warnings() { old(); }\n@allow(deprecated, reason: "migration")\nfn exempt() { old(); }\nfn statement_exempt() { @allow(deprecated, reason: "migration") old(); }\nfn ignored() { required(); }\nfn ignored_type() { result(); }\n@allow(must_use, reason: "legacy caller")\nfn suppressed() { required(); }\n@forbid(deprecated)\nfn forbidden() { old(); }\n')
+        source = self.source('policy.kova', '@deny(must_use)\npackage policy\n@deprecated(since: "1.0", note: "use the new API", replace_with: "next")\nfn old() {}\n@must_use("read the computed value")\nfn required() -> i64 { return 2 }\n@must_use("handle this aggregate")\nstruct Important { n: i64 }\nfn result() -> Important { return Important { n: 4 } }\nfn warnings() { old(); }\n@allow(deprecated, reason: "migration")\nfn exempt() { old(); }\nfn statement_exempt() { @allow(deprecated, reason: "migration") old(); }\nfn ignored() { required(); }\nfn ignored_type() { result(); }\n@allow(must_use, reason: "legacy caller")\nfn suppressed() { required(); }\n@forbid(deprecated)\nfn forbidden() { old(); }\n')
         result = self.invoke(['check', source, '--format=json'])
         self.assertNotEqual(result.returncode, 0)
         report = json.loads(result.stdout)
@@ -701,11 +701,11 @@ class AnnotationContractTests(Case):
 class MetadataContractTests(Case):
 
     def test_wave1_metadata_json_contract(self) -> None:
-        source = self.source('wave1-api.keel', 'package api\n@unique\npub struct Ticket { pub id: i64 }\npub struct Box { pub ticket: Ticket }\n@view\npub struct Window { pub id: i64 }\npub trait Source {\n    type Item;\n    @no_suspend\n    fn read(self) -> Self.Item\n}\nimpl Source for Box {\n    type Item = i64;\n    @no_suspend\n    fn read(self) -> i64 { return self.ticket.id }\n}\npub const Z: Key[i64] = Key[i64] {}\npub const A: Key[i64] = Key[i64] {}\n@pure\n@no_suspend\npub fn strong(callback: @no_alloc fn(i64) -> i64) -> i64 { return 1 }\npub fn weak() -> i64 { return 2 }\n')
+        source = self.source('wave1-api.kova', 'package api\n@unique\npub struct Ticket { pub id: i64 }\npub struct Box { pub ticket: Ticket }\n@view\npub struct Window { pub id: i64 }\npub trait Source {\n    type Item;\n    @no_suspend\n    fn read(self) -> Self.Item\n}\nimpl Source for Box {\n    type Item = i64;\n    @no_suspend\n    fn read(self) -> i64 { return self.ticket.id }\n}\npub const Z: Key[i64] = Key[i64] {}\npub const A: Key[i64] = Key[i64] {}\n@pure\n@no_suspend\npub fn strong(callback: @no_alloc fn(i64) -> i64) -> i64 { return 1 }\npub fn weak() -> i64 { return 2 }\n')
         original = self.bmeta(source)
-        commented = self.source('wave1-api-comment.keel', '// comment\n' + read(source))
+        commented = self.source('wave1-api-comment.kova', '// comment\n' + read(source))
         self.assertEqual(self.bmeta(source), self.bmeta(commented))
-        copy = self.source('wave1-api-copy.keel', read(source))
+        copy = self.source('wave1-api-copy.kova', read(source))
         self.assertEqual(self.bmeta(source), self.bmeta(copy))
         summary = original['summary']
         self.assertEqual([item['name'] for item in summary['fns']], ['strong', 'weak'])
@@ -727,7 +727,7 @@ class MetadataContractTests(Case):
         self.assertNotEqual(keys[0]['id'], keys[1]['id'])
 
     def test_annotation_metadata_and_consumer_defaults(self) -> None:
-        source = self.source('producer.keel', 'package producer\n@align(32)\n@repr(.packed)\npub struct Aligned { hidden: u8, pub value: i64 }\n@annotation(targets: [.fn], repeatable: true)\npub struct Marker { name: String, retries: i64 = 3 }\n@deprecated(note: "old API", since: "1.0")\n@must_use("preserve answer")\npub comptime fn answer(n: i64) -> i64 { return n + 2 }\n')
+        source = self.source('producer.kova', 'package producer\n@align(32)\n@repr(.packed)\npub struct Aligned { hidden: u8, pub value: i64 }\n@annotation(targets: [.fn], repeatable: true)\npub struct Marker { name: String, retries: i64 = 3 }\n@deprecated(note: "old API", since: "1.0")\n@must_use("preserve answer")\npub comptime fn answer(n: i64) -> i64 { return n + 2 }\n')
         first = self.bmeta(source)
         second = self.bmeta(source)
         self.assertEqual(first, second)
@@ -743,12 +743,12 @@ class MetadataContractTests(Case):
         self.assertTrue(marker['annotation_schema']['repeatable'])
         self.assertEqual(marker['annotation_schema']['fields'][1]['default'], '3')
         write(self.work / 'producer.bmeta', json.dumps(first['summary'], separators=(',', ':')) + '\n')
-        consumer = self.source('consumer.keel', 'package consumer\nimport producer\n@Marker(name: "imported")\n@producer.Marker(name: "qualified", retries: 2)\nfn main() -> i64 { return 0 }\n')
+        consumer = self.source('consumer.kova', 'package consumer\nimport producer\n@Marker(name: "imported")\n@producer.Marker(name: "qualified", retries: 2)\nfn main() -> i64 { return 0 }\n')
         run, _ = self.build_and_run(consumer)
         self.assertEqual(run.returncode, 0, run.stderr)
 
     def test_dynamic_trait_metadata_contract(self) -> None:
-        source = self.source('dyn-api.keel', 'package dyn_api\npub trait Parent { fn parent(self) -> bool }\npub trait Reader: Parent {\n    @no_alloc\n    fn size(self) -> i64\n    type Item\n    @no_suspend\n    @no_alloc\n    fn read(mut self, n: i64) -> Option[Self.Item]\n}\npub type View = dyn Reader[Item = i64]\npub fn get(mut source: View) -> Option[i64] { source.read(1) }\n')
+        source = self.source('dyn-api.kova', 'package dyn_api\npub trait Parent { fn parent(self) -> bool }\npub trait Reader: Parent {\n    @no_alloc\n    fn size(self) -> i64\n    type Item\n    @no_suspend\n    @no_alloc\n    fn read(mut self, n: i64) -> Option[Self.Item]\n}\npub type View = dyn Reader[Item = i64]\npub fn get(mut source: View) -> Option[i64] { source.read(1) }\n')
         metadata = self.bmeta(source)
         self.assertEqual(metadata, self.bmeta(source))
         aliases = metadata['summary']['aliases']
@@ -765,7 +765,7 @@ class MetadataContractTests(Case):
         self.assertEqual(read_slot['effect_mask'], 3)
 
     def test_sema_json_preserves_public_types_and_references(self) -> None:
-        source = self.source('sema-api.keel', 'package api\n@unique\npub struct Ticket { pub id: i64 }\ntrait Show { fn show(self) -> String }\npub enum Fault { Bad(i64), Missing { name: String } }\npub fn f(x: Ticket) -> i64 { return x.id }\n')
+        source = self.source('sema-api.kova', 'package api\n@unique\npub struct Ticket { pub id: i64 }\ntrait Show { fn show(self) -> String }\npub enum Fault { Bad(i64), Missing { name: String } }\npub fn f(x: Ticket) -> i64 { return x.id }\n')
         report = self.sema_json(source)
         self.assertEqual(report['schema_version'], 1)
         names = {(item['qualified_name'], item['type']) for item in report['symbols']}
@@ -785,7 +785,7 @@ class MetadataContractTests(Case):
 class Phase0CliTests(Case):
 
     def test_option_rejections_and_observability_json(self) -> None:
-        source = self.source('case_test.keel', 'extern "c" fn keel_env_get(name: String) -> String\n\n@test("observability environment")\nfn observability_environment() -> void {\n    assert_msg(unsafe { keel_env_get("KEEL_SIM_ENABLED") } == "1", "sim")\n    assert_msg(unsafe { keel_env_get("KEEL_SIM_SEED") } == "18446744073709551615", "seed")\n    assert_msg(unsafe { keel_env_get("KEEL_SIM_SHRINK") } == "1", "shrink")\n    assert_msg(unsafe { keel_env_get("KEEL_TRACK_ALLOC") } == "cold_err", "track")\n    assert_msg(unsafe { keel_env_get("KEEL_SANITIZE_MEM") } == "1", "sanitize")\n    assert_msg(unsafe { keel_env_get("KEEL_SANITIZE_QUARANTINE") } == "1", "quarantine")\n}\n')
+        source = self.source('case_test.kova', 'extern "c" fn keel_env_get(name: String) -> String\n\n@test("observability environment")\nfn observability_environment() -> void {\n    assert_msg(unsafe { keel_env_get("KEEL_SIM_ENABLED") } == "1", "sim")\n    assert_msg(unsafe { keel_env_get("KEEL_SIM_SEED") } == "18446744073709551615", "seed")\n    assert_msg(unsafe { keel_env_get("KEEL_SIM_SHRINK") } == "1", "shrink")\n    assert_msg(unsafe { keel_env_get("KEEL_TRACK_ALLOC") } == "cold_err", "track")\n    assert_msg(unsafe { keel_env_get("KEEL_SANITIZE_MEM") } == "1", "sanitize")\n    assert_msg(unsafe { keel_env_get("KEEL_SANITIZE_QUARANTINE") } == "1", "quarantine")\n}\n')
         for index, args in enumerate((['build', source, '--release-symbols=full'], ['test', source, '--seed=18446744073709551616'], ['test', source, '--track-alloc='], ['test', source, '--sanitize=quarantine'])):
             result = self.invoke(args)
             self.assertEqual(result.returncode, 2, f'{args}: {result.stderr}')
@@ -796,7 +796,7 @@ class Phase0CliTests(Case):
         self.assertIn('[PASS] observability environment', report['data']['output'])
 
     def test_release_symbols_line_tables_builds_executable(self) -> None:
-        source = self.source('symbols.keel', 'fn main() -> i64 { return 0 }\n')
+        source = self.source('symbols.kova', 'fn main() -> i64 { return 0 }\n')
         binary = self.work / f'symbols{SUFFIX}'
         args = ['build', source, '-O3', '--release-symbols=line-tables', '-o', binary]
         if os.name == 'nt':

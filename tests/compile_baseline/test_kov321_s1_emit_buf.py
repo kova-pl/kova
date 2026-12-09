@@ -22,13 +22,13 @@ class TestKov321S1EmitBuf(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=EXEC_TMP_ROOT) as tmp:
             pkg = Path(tmp) / "compile_baseline"
             pkg.mkdir()
-            for name in ("s0_perf_baseline.keel", "s1_bounded_emit_buf.keel"):
+            for name in ("s0_perf_baseline.kova", "s1_bounded_emit_buf.kova"):
                 shutil.copy2(REPO_ROOT / "compiler/compile_baseline" / name, pkg / name)
-            shutil.copy2(REPO_ROOT / "tests/compile_baseline/test_kov321_s1_emit_buf.keel", pkg / "test_kov321_s1_emit_buf.keel")
+            shutil.copy2(REPO_ROOT / "tests/compile_baseline/test_kov321_s1_emit_buf.kova", pkg / "test_kov321_s1_emit_buf.kova")
 
             env = dict(os.environ, TMPDIR=str(EXEC_TMP_ROOT))
             res = subprocess.run(
-                [str(KOVA_BIN), "test", "--sanitize=mem", str(pkg / "test_kov321_s1_emit_buf.keel")],
+                [str(KOVA_BIN), "test", "--sanitize=mem", str(pkg / "test_kov321_s1_emit_buf.kova")],
                 cwd=pkg,
                 env=env,
                 capture_output=True,
@@ -37,7 +37,7 @@ class TestKov321S1EmitBuf(unittest.TestCase):
             self.assertEqual(res.returncode, 0, f"S1 unit test failed:\n{res.stdout}\n{res.stderr}")
 
             # Build real Kovar A/B benchmark comparing 1,500-token piecewise `f"{acc}{line}"` vs `EmitByteBuf(4096)`
-            (pkg / "bench_main.keel").write_text(
+            (pkg / "bench_main.kova").write_text(
                 """package compile_baseline
 import s0_perf_baseline
 import s1_bounded_emit_buf
@@ -69,7 +69,7 @@ pub fn main() -> i32 {
                 encoding="utf-8",
             )
             exe = Path(tmp) / "s1_bench"
-            subprocess.run([str(KOVA_BIN), "build", str(pkg / "bench_main.keel"), "-o", str(exe)], cwd=pkg, env=env, check=True)
+            subprocess.run([str(KOVA_BIN), "build", str(pkg / "bench_main.kova"), "-o", str(exe)], cwd=pkg, env=env, check=True)
             out = subprocess.run([str(exe)], capture_output=True, text=True, check=True).stdout.strip()
             # Verify exact byte parity (22,500 bytes) while eliminating quadratic 16.8 MB transient copies down to <= 4096B peak buffer!
             self.assertIn("PARITY=22500,22500;", out)

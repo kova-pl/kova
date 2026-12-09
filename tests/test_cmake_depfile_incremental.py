@@ -40,7 +40,7 @@ class CMakeDepfileIncrementalTest(unittest.TestCase):
             self.skipTest("ninja not available")
         self.ninja = candidate.resolve()
         std = Path(os.environ.get("KOVA_STD_DIR") or os.environ.get("KEEL_STD_DIR") or ROOT / "std")
-        opaque = Path("internal/opaque/opaque.keel")
+        opaque = Path("internal/opaque/opaque.kova")
         (self.work / "std" / opaque.parent).mkdir(parents=True)
         shutil.copyfile(std / opaque, self.work / "std" / opaque)
         self.env = {
@@ -78,10 +78,10 @@ class CMakeDepfileIncrementalTest(unittest.TestCase):
         self.write("CMakeLists.txt", """\
 cmake_minimum_required(VERSION 3.20)
 project(kova_depfile NONE)
-set(entry "${CMAKE_CURRENT_SOURCE_DIR}/main.keel")
+set(entry "${CMAKE_CURRENT_SOURCE_DIR}/main.kova")
 set(output "${CMAKE_CURRENT_BINARY_DIR}/app${host_exe_suffix}")
 file(GLOB_RECURSE sources CONFIGURE_DEPENDS RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"
-    "${CMAKE_CURRENT_SOURCE_DIR}/*.keel")
+    "${CMAKE_CURRENT_SOURCE_DIR}/*.kova")
 list(SORT sources)
 string(REPLACE ";" "\\n" membership "${sources}")
 set(membership "${membership}\\n")
@@ -119,7 +119,7 @@ add_custom_target(program ALL DEPENDS "${output}")
         self.assertEqual(self.invocations.read_text(encoding="utf-8").splitlines(), ["build"] * count, log)
         if "ninja: no work to do" not in log:
             output_mtime = self.output.stat().st_mtime_ns
-            for path in self.work.rglob("*.keel"):
+            for path in self.work.rglob("*.kova"):
                 if path.stat().st_mtime_ns > output_mtime:
                     os.utime(path, ns=(output_mtime, output_mtime))
         return log
@@ -130,12 +130,12 @@ add_custom_target(program ALL DEPENDS "${output}")
         self.assertEqual(self.output.stat().st_mtime_ns, before)
 
     def test_ninja_rebuilds_only_the_current_import_closure(self):
-        self.write("main.keel", "import dep_a.{answer}\nimport std.internal.opaque\n"
+        self.write("main.kova", "import dep_a.{answer}\nimport std.internal.opaque\n"
                                 "fn main() -> i64 { return answer() }\n")
-        dep_a = self.write("dep_a.keel", "package dep_a\nimport dep_b.{value}\n"
+        dep_a = self.write("dep_a.kova", "package dep_a\nimport dep_b.{value}\n"
                                          "pub fn answer() -> i64 { return value() }\n")
-        dep_b = self.write("dep_b.keel", "package dep_b\npub fn value() -> i64 { return 11 }\n")
-        unused = [self.write(f"std/{module}/unused.keel", f"package std.{module}\n")
+        dep_b = self.write("dep_b.kova", "package dep_b\npub fn value() -> i64 { return 11 }\n")
+        unused = [self.write(f"std/{module}/unused.kova", f"package std.{module}\n")
                   for module in ("http", "sql")]
         self.write_exact_project()
         self.configure_exact_project()
@@ -145,7 +145,7 @@ add_custom_target(program ALL DEPENDS "${output}")
         self.assertTrue(self.depfile.is_file())
         self.run_command(self.output, status=11)
         rule = self.depfile.read_text(encoding="utf-8")
-        for expected in ("dep_a.keel", "dep_b.keel", "std/internal/opaque/opaque.keel"):
+        for expected in ("dep_a.kova", "dep_b.kova", "std/internal/opaque/opaque.kova"):
             self.assertIn(expected, rule)
         for path in unused:
             self.assertNotIn(path.relative_to(self.work).as_posix(), rule)
@@ -168,10 +168,10 @@ add_custom_target(program ALL DEPENDS "${output}")
         self.assert_no_rebuild(3)
 
     def test_membership_hash_tracks_shadowing_source_add_and_remove(self):
-        self.write("main.keel", "import std.shadow.{answer}\nfn main() -> i64 { return answer() }\n")
-        flat = self.write("std/shadow.keel", "package std.shadow\n"
+        self.write("main.kova", "import std.shadow.{answer}\nfn main() -> i64 { return answer() }\n")
+        flat = self.write("std/shadow.kova", "package std.shadow\n"
                                              "pub fn answer() -> i64 { return 11 }\n")
-        unused = self.write("std/unused.keel", "package std.unused\n")
+        unused = self.write("std/unused.kova", "package std.unused\n")
         self.write_exact_project()
         self.configure_exact_project()
 
@@ -183,7 +183,7 @@ add_custom_target(program ALL DEPENDS "${output}")
         self.edit(unused, "package std.unused\n// unimported edit\n")
         self.assert_no_rebuild(1)
 
-        nested = self.write("std/shadow/shadow.keel", "package std.shadow\n"
+        nested = self.write("std/shadow/shadow.kova", "package std.shadow\n"
                                                        "pub fn answer() -> i64 { return 22 }\n")
         self.build(2)
         self.run_command(self.output, status=22)

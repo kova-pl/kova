@@ -770,7 +770,7 @@ class WasmSizeTimingsTests(unittest.TestCase):
     def test_build_timings_json_table_and_chrome_trace_round_trip(self):
         """Mirror tests/test_wasm_size_timings.cpp:401-483 through build telemetry."""
         work = self.new_work("timings")
-        source = work / "timings.keel"
+        source = work / "timings.kova"
         source.write_text("fn main() -> i64 { return 42 }\n", encoding="utf-8")
         output = work / "timings.wasm"
         trace = work / "timings-trace.json"
@@ -883,7 +883,7 @@ class WasmSizeTimingsTests(unittest.TestCase):
             self.compiler,
             demo,
             "build",
-            "src/main.keel",
+            "src/main.kova",
             "--target=wasm32-unknown-unknown",
             "-Oz",
             "--wasm-trace",
@@ -1014,7 +1014,7 @@ class WasmSizeTimingsTests(unittest.TestCase):
             self.compiler,
             demo,
             "build",
-            "src/main.keel",
+            "src/main.kova",
             "--target=wasm32-unknown-unknown",
             "-Oz",
             "--wasm-trace",
@@ -1126,7 +1126,7 @@ class WasmSizeTimingsTests(unittest.TestCase):
             self.compiler,
             demo,
             "build",
-            "src/main.keel",
+            "src/main.kova",
             "--target=wasm32-unknown-unknown",
             "-Oz",
             "--wasm-chunks=layered",

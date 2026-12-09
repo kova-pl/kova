@@ -19,7 +19,7 @@ class LiveDevCache(unittest.TestCase):
         work = tempfile.TemporaryDirectory()
         self.addCleanup(work.cleanup)
         self.work = Path(work.name)
-        self.source = self.work / "main.keel"
+        self.source = self.work / "main.kova"
         self.source.write_text("fn main() -> i64 { return 0 }\n")
 
     def invoke(self, *args, status=0, **overrides):
@@ -36,8 +36,8 @@ class LiveDevCache(unittest.TestCase):
     def frontend_project(self, source):
         project = self.work / "project"
         (project / "src").mkdir(parents=True)
-        (project / "keel.mod").write_text('{name: "live_cache", version: "0.1.0", paths: ["src"]}\n')
-        (project / "src" / "main.keel").write_text("package live_cache\n" + source)
+        (project / "mod.kova").write_text('Mod {name: "live_cache", version: "0.1.0", paths: ["src"]}\n')
+        (project / "src" / "main.kova").write_text("package live_cache\n" + source)
         return str(project)
 
     def test_cli_mode_overrides_environment(self):

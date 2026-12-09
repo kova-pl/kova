@@ -56,24 +56,24 @@ cd "$ROOT"
 export TMPDIR="$BUILD_TMP"
 
 "$KOVA" fmt --check \
-    std/sync/rwlock/rwlock.keel \
-    tests/dwu/045/admission_cancel.keel \
-    tests/dwu/045/admission_deadline_test.keel \
-    tests/dwu/045/basic_guard_test.keel \
-    tests/dwu/045/cancel_poison_test.keel \
-    tests/dwu/045/constructor_rollback.keel \
-    tests/dwu/045/fairness_test.keel \
-    tests/dwu/045/noncopy_guard.keel \
-    tests/dwu/045/stress_test.keel \
-    tests/dwu/045/try_upgrade_gate.keel \
-    tests/dwu/045/upgradable_test.keel \
-    tests/dwu/045/wait_setup_failure.keel
+    std/sync/rwlock/rwlock.kova \
+    tests/dwu/045/admission_cancel.kova \
+    tests/dwu/045/admission_deadline_test.kova \
+    tests/dwu/045/basic_guard_test.kova \
+    tests/dwu/045/cancel_poison_test.kova \
+    tests/dwu/045/constructor_rollback.kova \
+    tests/dwu/045/fairness_test.kova \
+    tests/dwu/045/noncopy_guard.kova \
+    tests/dwu/045/stress_test.kova \
+    tests/dwu/045/try_upgrade_gate.kova \
+    tests/dwu/045/upgradable_test.kova \
+    tests/dwu/045/wait_setup_failure.kova
 
-"$KOVA" check std/sync/rwlock/rwlock.keel
+"$KOVA" check std/sync/rwlock/rwlock.kova
 
 run_fixture() {
     fixture=$1
-    name=$(basename "$fixture" .keel)
+    name=$(basename "$fixture" .kova)
     printf '== %s\n' "$name"
     "$KOVA" check "$fixture"
     if [ -n "$sanitize" ]; then
@@ -84,7 +84,7 @@ run_fixture() {
     fi
 }
 
-for fixture in tests/dwu/045/*_test.keel; do
+for fixture in tests/dwu/045/*_test.kova; do
     run_fixture "$fixture"
 done
 
@@ -96,22 +96,22 @@ run_private_fixture() {
     {
         printf 'package std.sync.rwlock\n\n'
         sed -n '/^import /p' "$source"
-        awk "$instrumentation" std/sync/rwlock/rwlock.keel
+        awk "$instrumentation" std/sync/rwlock/rwlock.kova
         sed '/^package /d; /^import /d' "$source"
     } >"$target"
     run_fixture "$target"
 }
 
 # Inject cancellation as the gate is acquired, after any pre-gate check.
-run_private_fixture tests/dwu/045/admission_cancel.keel '
+run_private_fixture tests/dwu/045/admission_cancel.kova '
     /^package / { next }
     { print }
     /^    lock[.]gate[.]lock[(][)]$/ { print "    cancel_current()" }
 '
-run_private_fixture tests/dwu/045/try_upgrade_gate.keel '/^package / { next } { print }'
+run_private_fixture tests/dwu/045/try_upgrade_gate.kova '/^package / { next } { print }'
 
 # Fail the probe completion allocation and track the lock's raw allocations.
-run_private_fixture tests/dwu/045/constructor_rollback.keel '
+run_private_fixture tests/dwu/045/constructor_rollback.kova '
     /^package / { next }
     {
         replaced += sub(/unsafe [{] keel_sync_completion_create[(][)] [}]/, "0 as i64")
@@ -123,7 +123,7 @@ run_private_fixture tests/dwu/045/constructor_rollback.keel '
 '
 
 # Inject the status the runtime returns when it cannot set up a wait frame.
-run_private_fixture tests/dwu/045/wait_setup_failure.keel '
+run_private_fixture tests/dwu/045/wait_setup_failure.kova '
     /^package / { next }
     {
         replaced += sub(/record[.]completion[.]wait_until[(]deadline_ns[)]/,
@@ -134,7 +134,7 @@ run_private_fixture tests/dwu/045/wait_setup_failure.keel '
 '
 
 reject_log="$BUILD_TMP/noncopy_guard.log"
-if "$KOVA" check tests/dwu/045/noncopy_guard.keel >"$reject_log" 2>&1; then
+if "$KOVA" check tests/dwu/045/noncopy_guard.kova >"$reject_log" 2>&1; then
     printf 'error: guard copy was accepted\n' >&2
     exit 1
 fi

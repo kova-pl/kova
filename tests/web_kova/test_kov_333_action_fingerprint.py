@@ -230,11 +230,11 @@ class TestKov333ActionFingerprint(unittest.TestCase):
             self.assertNotIn(
                 f,
                 {
-                    "compiler/kinds.keel",
-                    "compiler/lexer.keel",
-                    "compiler/parser.keel",
-                    "compiler/fmt_rules.keel",
-                    "tests/stage1_conformance/syntax_unification_retired_diagnostics_test.keel",
+                    "compiler/kinds.kova",
+                    "compiler/lexer.kova",
+                    "compiler/parser.kova",
+                    "compiler/fmt_rules.kova",
+                    "tests/stage1_conformance/syntax_unification_retired_diagnostics_test.kova",
                 },
             )
 

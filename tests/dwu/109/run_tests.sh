@@ -22,7 +22,7 @@ compiler="$(cd -- "$(dirname -- "$compiler")" && pwd -P)/$(basename -- "$compile
 
 export TMPDIR="$scratch"
 cd -- "$scratch"
-for source in "$here/fixture.keel" edited.keel repair.keel missing.keel shadowing.keel; do
+for source in "$here/fixture.kova" edited.kova repair.kova missing.kova shadowing.kova; do
     "$compiler" fmt "$source" --check
     "$compiler" run "$source" --sanitize=mem
 done

@@ -30,7 +30,7 @@ PHASES = (
     "lld_link_us",
     "cgu_total",
 )
-MANIFEST = '{name: "warm_noop", version: "0.1.0", keel: "0.2.0", paths: ["src", "keel.mod"]}\n'
+MANIFEST = 'Mod {name: "warm_noop", version: "0.1.0", keel: "0.2.0", paths: ["src", "mod.kova"]}\n'
 
 
 def snapshot(root: Path) -> dict[Path, tuple[int, int, int]]:
@@ -52,13 +52,13 @@ def exercise(compiler: Path, root: Path) -> None:
     sources = workspace / "src"
     leaf = sources / "leaf"
     leaf.mkdir(parents=True)
-    manifest = workspace / "keel.mod"
+    manifest = workspace / "mod.kova"
     manifest.write_text(MANIFEST, encoding="utf-8")
-    (sources / "main.keel").write_text(
+    (sources / "main.kova").write_text(
         'package warm_noop\nimport leaf\npub fn main() -> i64 { message(); return 0 }\n',
         encoding="utf-8",
     )
-    source = leaf / "leaf.keel"
+    source = leaf / "leaf.kova"
     source.write_text('package leaf\npub fn message() { println("one") }\n', encoding="utf-8")
     output = workspace / ("program.exe" if os.name == "nt" else "program")
     cache = root / "cache"
@@ -143,7 +143,7 @@ def exercise(compiler: Path, root: Path) -> None:
     os.utime(source, ns=(stat.st_atime_ns, stat.st_mtime_ns - 1_000_000_000))
     hit(build())
 
-    extra = leaf / "extra.keel"
+    extra = leaf / "extra.kova"
     extra.write_text("package leaf\npub fn extra() -> i64 { return 1 }\n", encoding="utf-8")
     miss(build())
     hit(build())
@@ -151,7 +151,7 @@ def exercise(compiler: Path, root: Path) -> None:
     miss(build())
     hit(build())
 
-    (workspace / "keel.lock").write_text("# added lockfile\n", encoding="utf-8")
+    (workspace / "kova.lock").write_text("# added lockfile\n", encoding="utf-8")
     miss(build())
     hit(build())
     manifest.write_text(MANIFEST.replace("0.1.0", "0.1.1"), encoding="utf-8")
@@ -216,7 +216,7 @@ def exercise(compiler: Path, root: Path) -> None:
         native_object = root / "native.o"
         native.write_text("long native_marker(void) { return 1; }\n", encoding="utf-8")
         checked_run([cc, "-c", native, "-o", native_object])
-        (sources / "main.keel").write_text(
+        (sources / "main.kova").write_text(
             'package warm_noop\nextern "C" fn native_marker() -> i64\n'
             'pub fn main() -> i64 { return unsafe { native_marker() } - 1 }\n',
             encoding="utf-8",
@@ -236,7 +236,7 @@ def exercise(compiler: Path, root: Path) -> None:
         native = root / "marker.c"
         native_object = root / "marker.obj"
         library = root / "marker.lib"
-        (sources / "main.keel").write_text(
+        (sources / "main.kova").write_text(
             'package warm_noop\nextern "C" fn native_marker() -> i64\n'
             'pub fn main() -> i64 { return unsafe { native_marker() } - 1 }\n',
             encoding="utf-8",

@@ -11,7 +11,7 @@ class, decomposition, and composition data is generated from the pinned
 import std.unicode.text
 ```
 
-The entry module `text.keel` loads the typed errors, strict UTF-8 helpers,
+The entry module `text.kova` loads the typed errors, strict UTF-8 helpers,
 generated tables, segmenter, and normalizer.
 
 ## Grapheme clusters
@@ -83,7 +83,7 @@ characters.
 
 ## Generated data
 
-`tables.keel` is generated deterministically:
+`tables.kova` is generated deterministically:
 
 ```bash
 python3 -B std/unicode/text/generate_tables.py
@@ -93,7 +93,7 @@ The generator invokes `tools/unicode16/generate.py` in a temporary directory,
 then emits only the segmentation and NFC ranges needed by this package. The
 module records the Unicode version, the tools dataset SHA-256, and a payload
 digest. Regenerating over the same pin is byte-identical. Do not edit
-`tables.keel` by hand.
+`tables.kova` by hand.
 
 ## Tests
 

@@ -25,7 +25,7 @@ class TestFv3BackendIrWasmTv(unittest.TestCase):
         compiler = find_kova(repo)
         with tempfile.TemporaryDirectory(prefix="keel-fv-backend-") as directory:
             work = Path(directory)
-            source = work / "abs_diff.keel"
+            source = work / "abs_diff.kova"
             source.write_text("""
 @export(symbol: "abs_diff_wrapping")
 fn abs_diff_wrapping(a: i64, b: i64) -> i64 {

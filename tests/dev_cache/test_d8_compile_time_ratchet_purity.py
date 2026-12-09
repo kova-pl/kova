@@ -30,10 +30,10 @@ class TestD8RatchetAndPurity(unittest.TestCase):
         env = make_env()
         with tempfile.TemporaryDirectory(dir=str(EXEC_TMP_ROOT), prefix="kov922_keel_") as tmp:
             pkg_dir = Path(tmp)
-            for mod in ("wire_canonical.keel", "ratchet_enforcer.keel"):
+            for mod in ("wire_canonical.kova", "ratchet_enforcer.kova"):
                 shutil.copy2(REPO_ROOT / "compiler/dev_cache" / mod, pkg_dir / mod)
-            test_dst = pkg_dir / "test_d8_compile_time_ratchet_purity.keel"
-            shutil.copy2(REPO_ROOT / "tests/dev_cache/test_d8_compile_time_ratchet_purity.keel", test_dst)
+            test_dst = pkg_dir / "test_d8_compile_time_ratchet_purity.kova"
+            shutil.copy2(REPO_ROOT / "tests/dev_cache/test_d8_compile_time_ratchet_purity.kova", test_dst)
             proc = subprocess.run(
                 [str(KOVA_BIN), "test", "--sanitize=mem", str(test_dst)],
                 cwd=str(pkg_dir),
@@ -79,9 +79,9 @@ class TestD8RatchetAndPurity(unittest.TestCase):
         self.assertGreaterEqual(tombstone_count, 1)
 
     def test_stage1_annotation_and_wire_shape_hooks_present(self) -> None:
-        ann = (REPO_ROOT / "compiler/annotations.keel").read_text(encoding="utf-8")
-        eff = (REPO_ROOT / "compiler/annotation_effects.keel").read_text(encoding="utf-8")
-        ws = (REPO_ROOT / "compiler/wire_shape.keel").read_text(encoding="utf-8")
+        ann = (REPO_ROOT / "compiler/annotations.kova").read_text(encoding="utf-8")
+        eff = (REPO_ROOT / "compiler/annotation_effects.kova").read_text(encoding="utf-8")
+        ws = (REPO_ROOT / "compiler/wire_shape.kova").read_text(encoding="utf-8")
 
         self.assertIn("wire_tag", ann)
         self.assertIn("wire_tombstone", ann)

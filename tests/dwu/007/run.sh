@@ -30,7 +30,7 @@ tests=(
 )
 
 for name in "${tests[@]}"; do
-  source="tests/dwu/007/${name}.keel"
+  source="tests/dwu/007/${name}.kova"
   binary="${build_dir}/${name}"
   echo "==> ${source}"
   "$compiler" build "$source" -o "$binary"

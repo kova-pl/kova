@@ -25,21 +25,21 @@ class TestKov336R2ReleaseObjCache(unittest.TestCase):
             pkg = Path(tmp) / "compile_baseline"
             pkg.mkdir()
             for name in (
-                "s0_perf_baseline.keel",
-                "s1_bounded_emit_buf.keel",
-                "c3_cas_quota_audit.keel",
-                "r1_llvm_cgu_lifecycle.keel",
-                "r2_release_nonlto_cache.keel",
+                "s0_perf_baseline.kova",
+                "s1_bounded_emit_buf.kova",
+                "c3_cas_quota_audit.kova",
+                "r1_llvm_cgu_lifecycle.kova",
+                "r2_release_nonlto_cache.kova",
             ):
                 shutil.copy2(REPO_ROOT / "compiler/compile_baseline" / name, pkg / name)
             shutil.copy2(
-                REPO_ROOT / "tests/compile_baseline/test_kov336_r2_release_obj_cache.keel",
-                pkg / "test_kov336_r2_release_obj_cache.keel",
+                REPO_ROOT / "tests/compile_baseline/test_kov336_r2_release_obj_cache.kova",
+                pkg / "test_kov336_r2_release_obj_cache.kova",
             )
 
             env = dict(os.environ, TMPDIR=str(EXEC_TMP_ROOT))
             r = subprocess.run(
-                [str(KOVA_BIN), "test", "--sanitize=mem", str(pkg / "test_kov336_r2_release_obj_cache.keel")],
+                [str(KOVA_BIN), "test", "--sanitize=mem", str(pkg / "test_kov336_r2_release_obj_cache.kova")],
                 cwd=pkg,
                 env=env,
                 capture_output=True,
@@ -55,7 +55,7 @@ class TestKov336R2ReleaseObjCache(unittest.TestCase):
             wt_b.mkdir()
 
             ir_template = (
-                'source_filename = "/kova_ws/src/math_kernel.keel"\n'
+                'source_filename = "/kova_ws/src/math_kernel.kova"\n'
                 'target triple = "x86_64-unknown-linux-gnu"\n'
                 '@LITERAL_PATH = private unnamed_addr constant [19 x i8] c"/literal/keep/path\\00", align 1\n'
                 "define ptr @kova_literal_probe() {\n"

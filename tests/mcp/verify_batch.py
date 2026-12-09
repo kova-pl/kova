@@ -10,7 +10,7 @@ import tempfile
 
 SUITE = Path(__file__).resolve().parent
 ROOT = SUITE.parent.parent
-HARNESS = SUITE / "batch_test.keel"
+HARNESS = SUITE / "batch_test.kova"
 
 
 def run(compiler, command, cache, env):
@@ -55,7 +55,7 @@ def main():
     expected = [
         name
         for module in imports
-        for name in re.findall(r'^@test\("([^"]+)"\)', (SUITE / f"{module}.keel").read_text(), re.MULTILINE)
+        for name in re.findall(r'^@test\("([^"]+)"\)', (SUITE / f"{module}.kova").read_text(), re.MULTILINE)
     ]
     if not expected or len(expected) != len(set(expected)):
         raise RuntimeError("batch test names must be present and unique")

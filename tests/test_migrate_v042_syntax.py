@@ -75,7 +75,7 @@ class MigrationTests(unittest.TestCase):
         output, issues = MIGRATION.migrate(source)
         self.assertTrue(all(issue.status == 'rewrite' for issue in issues), issues)
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / 'typed_guard.keel'
+            path = Path(directory) / 'typed_guard.kova'
             path.write_text(output)
             result = subprocess.run([compiler, 'check', path], cwd=ROOT,
                                     capture_output=True, text=True, timeout=30)
@@ -265,7 +265,7 @@ class MigrationTests(unittest.TestCase):
                                 issues)
     def test_line_leading_concatenation_is_left_intact_on_apply(self):
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / 'input.keel'
+            path = Path(directory) / 'input.kova'
             for source in (b'return a\n++ b\n', b'return a\r\n    ++ b\r\n',
                            b'return a\r++ b\r', b'return a /* keep\n */ ++ b\n'):
                 with self.subTest(source=source):
@@ -277,8 +277,8 @@ class MigrationTests(unittest.TestCase):
     def test_excluded_fixture_with_concatenation_is_untouched(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            excluded = (root / 'negative' / 'concat.keel',
-                        root / 'frozen' / 'concat.keel', root / 'concat_neg_case.keel')
+            excluded = (root / 'negative' / 'concat.kova',
+                        root / 'frozen' / 'concat.kova', root / 'concat_neg_case.kova')
             original = b'let joined = left() ++ right\r\n'
             for path in excluded:
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -301,7 +301,7 @@ class MigrationTests(unittest.TestCase):
                              for issue in remaining), remaining)
     def test_file_apply_of_combined_rewrites_is_idempotent(self):
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / 'input.keel'
+            path = Path(directory) / 'input.kova'
             path.write_bytes(b'let mut value: i64 = maybe orelse { return -1 }\r\n'
                              b'let joined = left()++items[0] ++\r\n'
                              b'    "++" // keep ++\r\n')
@@ -412,13 +412,13 @@ class MigrationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             cases = {
-                root / 'tests' / 'fail' / 'bad.keel':
+                root / 'tests' / 'fail' / 'bad.kova':
                     'let value = maybe orelse 0\n',
-                root / 'tests' / 'stage1_conformance' / 'core_i7_neg_test.keel':
+                root / 'tests' / 'stage1_conformance' / 'core_i7_neg_test.kova':
                     'let value = maybe orelse 0\n',
-                root / 'neg_test.keel':
+                root / 'neg_test.kova':
                     'let value = maybe orelse 0\n',
-                root / 'tests' / 'pass' / 'good.keel':
+                root / 'tests' / 'pass' / 'good.kova':
                     'let value = maybe orelse 0\n',
             }
             for path, text in cases.items():
@@ -430,16 +430,16 @@ class MigrationTests(unittest.TestCase):
             records = record['files']
             excluded = record['excluded']
             self.assertEqual(sorted(item['path'] for item in records),
-                             [str(root / 'tests' / 'pass' / 'good.keel')])
+                             [str(root / 'tests' / 'pass' / 'good.kova')])
             self.assertEqual(sorted(item['reason'] for item in excluded),
                              ['negative fixture directory: fail',
                               'negative fixture file name'])
-            self.assertIn('tests/pass/good.keel', record['files'][0]['path'])
-            self.assertEqual(cases[root / 'tests' / 'pass' / 'good.keel'],
+            self.assertIn('tests/pass/good.kova', record['files'][0]['path'])
+            self.assertEqual(cases[root / 'tests' / 'pass' / 'good.kova'],
                              'let value = maybe orelse 0\n')
     def test_cli_modes_preserve_bytes_and_are_idempotent(self):
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / 'input.keel'
+            path = Path(directory) / 'input.kova'
             original = b'// \xe4\xbf\x9d\xe7\x95\x99\r\nlet value = maybe orelse 0\r\n'
             path.write_bytes(original)
             self.assertEqual(self.cli('check', path).returncode, 1)
@@ -460,21 +460,21 @@ class MigrationTests(unittest.TestCase):
     def test_cli_unresolved_and_error_exit_codes(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            unresolved = root / 'a.keel'
+            unresolved = root / 'a.kova'
             unresolved.write_text('let value = x?\n')
             self.assertEqual(self.cli('apply', root).returncode, 1)
             self.assertIn('residual', self.cli('check', root).stdout)
             self.assertEqual(self.cli('check', root / 'missing').returncode, 2)
-            malformed = root / 'b.keel'
+            malformed = root / 'b.kova'
             malformed.write_text('fn f() { let x = "unterminated\n')
-            safe = root / 'safe.keel'
+            safe = root / 'safe.kova'
             safe.write_text('let value = maybe orelse 0\n')
             before = safe.read_bytes()
             self.assertEqual(self.cli('apply', root).returncode, 2)
             self.assertEqual(safe.read_bytes(), before)
     def test_cli_check_with_report_is_read_only_and_keeps_check_exit(self):
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / 'input.keel'
+            path = Path(directory) / 'input.kova'
             original = b'let value = maybe orelse 0\n'
             path.write_bytes(original)
             result = self.cli('--check', '--report', path)
@@ -483,7 +483,7 @@ class MigrationTests(unittest.TestCase):
             self.assertEqual(record['version'], MIGRATION.VERSION)
             self.assertTrue(record['files'][0]['changed'])
             self.assertEqual(path.read_bytes(), original)
-            clean = Path(directory) / 'clean.keel'
+            clean = Path(directory) / 'clean.kova'
             clean.write_bytes(b'let value = maybe ?? 0\n')
             result = self.cli('--check', '--report', clean)
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -491,7 +491,7 @@ class MigrationTests(unittest.TestCase):
             self.assertEqual(self.cli('--apply', '--report', clean).returncode, 2)
     def test_atomic_write_leaves_no_temporary_file_and_preserves_mode(self):
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / 'input.keel'
+            path = Path(directory) / 'input.kova'
             path.write_text('let value = maybe orelse 0\n')
             path.chmod(0o640)
             MIGRATION.atomic_write(path, 'let value = maybe ?? 0\n')

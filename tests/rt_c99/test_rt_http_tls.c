@@ -25,11 +25,11 @@
 /*
  * Assertion mapping from tests/test_rt_http_tls.cpp at 8f4419a4.
  *
- * - test_chunk_codec is now covered by tests/fixtures/std_http_wire_demo.keel.
+ * - test_chunk_codec is now covered by tests/fixtures/std_http_wire_demo.kova.
  *   The pipeline tests compare exact frames with coalesced and split reads.
  * - test_rejection -> reject_frame, with all ten inputs in source order.
  * - test_response_writer_bytes and its rejection cases are now covered by
- *   tests/fixtures/std_http_wire_demo.keel. This C suite retains the transport
+ *   tests/fixtures/std_http_wire_demo.kova. This C suite retains the transport
  *   round-trip and large-body delivery checks.
  * - test_wire_tail_aliases, test_idle_wire_borrows_no_buffer and
  *   test_oversized_body_grows_and_releases retain the alias and pool checks.

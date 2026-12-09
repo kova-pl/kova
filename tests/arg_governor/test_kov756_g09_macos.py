@@ -23,16 +23,16 @@ class TestKov756G09Macos(unittest.TestCase):
             pkg = Path(tmp) / "arg_governor"
             pkg.mkdir()
             for name in (
-                "g00_baseline_contract.keel",
-                "g01_config_policy.keel",
-                "g03_pressure_sampler.keel",
-                "g09_macos_qos_adapter.keel",
+                "g00_baseline_contract.kova",
+                "g01_config_policy.kova",
+                "g03_pressure_sampler.kova",
+                "g09_macos_qos_adapter.kova",
             ):
                 shutil.copy2(REPO_ROOT / "compiler/arg_governor" / name, pkg / name)
-            shutil.copy2(REPO_ROOT / "tests/arg_governor/test_kov756_g09_macos.keel", pkg / "test_kov756_g09_macos.keel")
+            shutil.copy2(REPO_ROOT / "tests/arg_governor/test_kov756_g09_macos.kova", pkg / "test_kov756_g09_macos.kova")
             env = dict(os.environ, TMPDIR=str(EXEC_TMP_ROOT))
             r = subprocess.run(
-                [str(KOVA_BIN), "test", "--sanitize=mem", str(pkg / "test_kov756_g09_macos.keel")],
+                [str(KOVA_BIN), "test", "--sanitize=mem", str(pkg / "test_kov756_g09_macos.kova")],
                 cwd=pkg,
                 env=env,
                 capture_output=True,

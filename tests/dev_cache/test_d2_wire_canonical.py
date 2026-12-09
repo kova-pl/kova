@@ -31,7 +31,7 @@ def canonicalize_corpus_module(
     schema_map: dict[int, tuple[int, bool]],
     insts: list[tuple[int, int, int, int, int, int, int, int, int, int, int]],
 ) -> tuple[bytes, bytes]:
-    """Mirror of `compiler/dev_cache/wire_canonical.keel` over a 40-module corpus."""
+    """Mirror of `compiler/dev_cache/wire_canonical.kova` over a 40-module corpus."""
     seen_ty: dict[int, int] = {}
     seen_ssa: dict[int, int] = {}
 
@@ -76,9 +76,9 @@ class TestD2WireCanonicalContract(unittest.TestCase):
         env = make_env()
         with tempfile.TemporaryDirectory(dir=str(EXEC_TMP_ROOT), prefix="kov915_keel_") as tmp:
             pkg_dir = Path(tmp)
-            shutil.copy2(REPO_ROOT / "compiler/dev_cache/wire_canonical.keel", pkg_dir / "wire_canonical.keel")
-            test_dst = pkg_dir / "test_wire_stability_ratchet.keel"
-            shutil.copy2(REPO_ROOT / "tests/dev_cache/test_wire_stability_ratchet.keel", test_dst)
+            shutil.copy2(REPO_ROOT / "compiler/dev_cache/wire_canonical.kova", pkg_dir / "wire_canonical.kova")
+            test_dst = pkg_dir / "test_wire_stability_ratchet.kova"
+            shutil.copy2(REPO_ROOT / "tests/dev_cache/test_wire_stability_ratchet.kova", test_dst)
             proc = subprocess.run(
                 [str(KOVA_BIN), "test", "--sanitize=mem", str(test_dst)],
                 cwd=str(pkg_dir),
