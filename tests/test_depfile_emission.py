@@ -16,7 +16,8 @@ OPAQUE_SOURCE = ROOT / "std/internal/opaque/opaque.keel"
 TEXT_SOURCES = (
     *(ROOT / "std/text" / f"{name}.keel" for name in ("text", "scan", "ops", "regex", "lexer")),
     *(ROOT / "std/collections" / f"{name}.keel"
-      for name in ("collections", "vec", "map", "deque_heap", "priority", "slotmap")),
+      for name in ("collections", "vec", "map", "deque_heap", "priority", "slotmap", "key", "resource", "slice")),
+    *(ROOT / "std/contracts" / f"{name}.keel" for name in ("collections", "math", "sim_caps")),
     ROOT / "std/internal/rt/rt.keel",
     OPAQUE_SOURCE,
 )
