@@ -118,6 +118,10 @@ static unsigned flight_classify(keel_heartbeat_snapshot_t hb, uint64_t now, uint
     return 2u;
 }
 
+static pthread_t flight_watchdog_thread;
+static int flight_watchdog_wake = -1;
+static _Atomic bool flight_watchdog_stopping;
+
 static void* flight_watchdog_main(void* arg) {
     keel_obs_shm_header_t* hdr = arg;
     keel_flight_watchdog_t* watchdog = (void*)((char*)hdr + sizeof(*hdr));
@@ -125,9 +129,12 @@ static void* flight_watchdog_main(void* arg) {
     bool have_previous = false;
     uint64_t last_tick = flight_monotonic_now();
     uint64_t last_sample = 0;
-    for (;;) {
-        struct timespec delay = {0, 8000000};
-        while (nanosleep(&delay, &delay) != 0 && errno == EINTR) {}
+    struct pollfd wake = {.fd = flight_watchdog_wake, .events = POLLIN};
+    while (!atomic_load_explicit(&flight_watchdog_stopping, memory_order_acquire)) {
+        int ready = poll(&wake, 1, 8);
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready != 0) break;
+        if (atomic_load_explicit(&flight_watchdog_stopping, memory_order_acquire)) break;
         uint64_t now = flight_monotonic_now();
         for (unsigned i = 0; i < KEEL_OBS_MAX_CARRIERS; ++i) {
             keel_heartbeat_snapshot_t hb;
@@ -149,18 +156,32 @@ static void* flight_watchdog_main(void* arg) {
 }
 
 static void flight_start_watchdog(keel_obs_shm_header_t* hdr) {
-    pthread_attr_t attr;
-    if (pthread_attr_init(&attr) != 0) return;
-    pthread_t thread;
-    if (pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED) == 0)
-        (void)pthread_create(&thread, &attr, flight_watchdog_main, hdr);
-    pthread_attr_destroy(&attr);
+    flight_watchdog_wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    if (flight_watchdog_wake < 0) return;
+    atomic_store_explicit(&flight_watchdog_stopping, false, memory_order_relaxed);
+    if (pthread_create(&flight_watchdog_thread, NULL, flight_watchdog_main, hdr) != 0) {
+        close(flight_watchdog_wake);
+        flight_watchdog_wake = -1;
+    }
+}
+
+static void flight_stop_watchdog(void) {
+    if (flight_watchdog_wake < 0) return;
+    atomic_store_explicit(&flight_watchdog_stopping, true, memory_order_release);
+    while (eventfd_write(flight_watchdog_wake, 1) != 0 && errno == EINTR) {}
+    pthread_join(flight_watchdog_thread, NULL);
+    close(flight_watchdog_wake);
+    flight_watchdog_wake = -1;
 }
 
 keel_carrier_heartbeat_128b_t* keel_obs_flight_attach(keel_flight_carrier_state_t** out) {
     keel_obs_flight_start();
+    pthread_mutex_lock(&flight_lock);
     keel_obs_shm_header_t* hdr = process_flight.hdr;
-    if (!hdr) return NULL;
+    if (!hdr) {
+        pthread_mutex_unlock(&flight_lock);
+        return NULL;
+    }
     keel_flight_watchdog_t* watchdog = (void*)((char*)hdr + sizeof(*hdr));
     for (unsigned i = 0; i < KEEL_OBS_MAX_CARRIERS; ++i) {
         keel_flight_carrier_state_t* state = &watchdog->carriers[i];
@@ -176,13 +197,22 @@ keel_carrier_heartbeat_128b_t* keel_obs_flight_attach(keel_flight_carrier_state_
             for (unsigned j = 0; j < 4; ++j)
                 atomic_store_explicit(&slot->async_sites[j], 0u, memory_order_relaxed);
             *out = state;
+            ++flight_heartbeat_users;
             atomic_store_explicit(&state->registered, 1u, memory_order_release);
+            pthread_mutex_unlock(&flight_lock);
             return slot;
         }
     }
+    pthread_mutex_unlock(&flight_lock);
     return NULL;
 }
 
 void keel_obs_flight_detach(keel_flight_carrier_state_t* state) {
+    pthread_mutex_lock(&flight_lock);
     atomic_store_explicit(&state->registered, 0u, memory_order_release);
+    if (--flight_heartbeat_users == 0 && flight_retired_mapping) {
+        munmap(flight_retired_mapping, flight_retired_bytes);
+        flight_retired_mapping = NULL;
+    }
+    pthread_mutex_unlock(&flight_lock);
 }

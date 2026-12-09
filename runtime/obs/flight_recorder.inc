@@ -4,11 +4,13 @@
 #include "log_export.h"
 
 #include <errno.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/resource.h>
 #include <time.h>
 
@@ -35,6 +37,12 @@ static flight_writer_t* flight_writers;
 static flight_writer_t* flight_active;
 static flight_writer_t* process_flight_writer;
 static keel_obs_shm_oob_handle_t process_flight;
+static pid_t process_flight_pid;
+/* A carrier borrows its shared slot until detach, which can outlive exit
+ * handlers when the application exits with workers still running. */
+static size_t flight_heartbeat_users;
+static void* flight_retired_mapping;
+static size_t flight_retired_bytes;
 
 static bool flight_try_fatal(void) {
     return !atomic_flag_test_and_set_explicit(&flight_fatal_busy, memory_order_acquire);
@@ -278,25 +286,33 @@ int keel_obs_shm_oob_open(keel_obs_shm_oob_handle_t* out, const char* dir_path,
 
 #include "flight_watchdog.inc"
 
+static void flight_close_process(void) {
+    if (getpid() == process_flight_pid) keel_obs_shm_oob_close(&process_flight);
+}
+
 static void flight_open_process(void) {
     const char* enabled = getenv("KEEL_OBS_FLIGHT_RECORDER");
     if (!enabled || strcmp(enabled, "1") != 0) return;
     char dir[512];
     char path[640];
     const uint64_t now = flight_monotonic_now();
+    const char* shared_path = NULL;
     if (keel_obs_resolve_xdg_runtime_dir(dir, sizeof(dir)) == 0) {
         int n = snprintf(path, sizeof(path), "%s/flight-%u-%llu.shm", dir,
                          (unsigned)getpid(), (unsigned long long)now);
-        if (n > 0 && (size_t)n < sizeof(path)) {
-            (void)keel_obs_shm_oob_open(&process_flight, dir, path, KEEL_OBS_SHM_MIN_BYTES,
-                                        (uint32_t)(now ^ (now >> 32)), 0);
-            if (process_flight.hdr) flight_start_watchdog(process_flight.hdr);
-            return;
-        }
+        if (n > 0 && (size_t)n < sizeof(path)) shared_path = path;
     }
-    (void)keel_obs_shm_oob_open(&process_flight, NULL, NULL, KEEL_OBS_SHM_MIN_BYTES,
-                                (uint32_t)(now ^ (now >> 32)), 0);
-    if (process_flight.hdr) flight_start_watchdog(process_flight.hdr);
+    if (keel_obs_shm_oob_open(&process_flight, shared_path ? dir : NULL, shared_path,
+                               KEEL_OBS_SHM_MIN_BYTES, (uint32_t)(now ^ (now >> 32)), 0) != 0)
+        return;
+    process_flight_pid = getpid();
+    if (atexit(flight_close_process) != 0) {
+        flight_close_process();
+        return;
+    }
+    pthread_mutex_lock(&flight_lock);
+    if (process_flight_writer) flight_start_watchdog(process_flight.hdr);
+    pthread_mutex_unlock(&flight_lock);
 }
 
 void keel_obs_flight_start(void) {
@@ -462,7 +478,13 @@ void keel_obs_shm_oob_close(keel_obs_shm_oob_handle_t* h) {
     }
     flight_release_fatal();
     if (writer) {
-        munmap(h->hdr, h->mapped_bytes);
+        if (h == &process_flight) flight_stop_watchdog();
+        if (h == &process_flight && flight_heartbeat_users) {
+            flight_retired_mapping = h->hdr;
+            flight_retired_bytes = h->mapped_bytes;
+        } else {
+            munmap(h->hdr, h->mapped_bytes);
+        }
         if (h->fd >= 0) close(h->fd);
         memset(h, 0, sizeof(*h));
         h->fd = -1;
