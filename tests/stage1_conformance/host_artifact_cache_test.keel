@@ -10,6 +10,40 @@ import std.collections.{Vec}
 import std.crypto.{blake3_hex, blake3_hex_bytes_buf}
 import std.text.{contains}
 
+extern "C" fn symlink(target: String, path: String) -> i32
+
+fn hac_test_virtual_paths(root: String) -> Result[void, String] {
+    let mappings = Vec[HacPathMapping].new()
+    defer mappings.destroy()
+    for directory in ["wt-1", "wt-10", "stdlib", "build", "toolchain"] {
+        try hpb_mkdir(path_join(root, directory))
+        try hpb_write(path_join(root, directory + "/input.keel"), directory)
+    }
+    let project = path_join(root, "wt-1")
+    let sibling = path_join(root, "wt-10/input.keel")
+    hac_add_path_mapping(mappings, project + "/.", "@project")
+    hac_add_path_mapping(mappings, path_join(root, "stdlib"), "@std")
+    hac_add_path_mapping(mappings, path_join(root, "build"), "@build")
+    hac_add_path_mapping(mappings, path_join(root, "toolchain"), "@toolchain")
+    assert_eq(hac_virtualize_path(mappings, project), "@project")
+    assert_eq(hac_virtualize_path(mappings, project + "/input.keel"), "@project/input.keel")
+    assert_eq(hac_virtualize_path(mappings, sibling), sibling)
+    assert_eq(hac_virtualize_path(mappings, root + "/stdlib/input.keel"), "@std/input.keel")
+    assert_eq(hac_virtualize_path(mappings, root + "/build/input.keel"), "@build/input.keel")
+    assert_eq(hac_virtualize_path(mappings, root + "/toolchain/input.keel"), "@toolchain/input.keel")
+    if host_os() != "windows" {
+        let alias = path_join(root, "alias")
+        assert_msg(unsafe { symlink(project, alias) } == 0, "create project alias")
+        hac_add_path_mapping(mappings, alias, "@project")
+        assert_eq(hac_virtualize_path(mappings, project + "/input.keel"), "@project/input.keel")
+        assert_eq(hac_virtualize_path(mappings, alias + "/input.keel"), "@project/input.keel")
+        let outside = path_join(project, "outside.keel")
+        assert_msg(unsafe { symlink(sibling, outside) } == 0, "create link to sibling checkout")
+        assert_eq(hac_virtualize_path(mappings, outside), outside)
+    }
+    return Ok(void)
+}
+
 fn hac_test_index(root: String) -> Result[void, String] {
     let layout = hac_cache_layout(root)
     let key = blake3_hex("cgu")
@@ -129,6 +163,7 @@ fn main() -> i64 {
         let scratch = hps_canonical(hcd_scratch_dir("keel-hac-test-"))
         assert_msg(scratch != "", "create private scratch")
         defer hpb_remove_scratch(scratch)
+        hac_test_virtual_paths(scratch) catch error { assert_msg(false, error) }
         hac_test_index(scratch) catch error { assert_msg(false, error) }
         hac_test_wasm(scratch) catch error { assert_msg(false, error) }
         hac_test_manifest(scratch) catch error { assert_msg(false, error) }
