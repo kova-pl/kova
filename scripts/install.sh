@@ -9,12 +9,15 @@ asset_dir=${KOVA_ASSET_DIR:-}
 
 usage() {
     cat <<EOF
-Usage: $0 [--version <vX.Y.Z|vX.Y.Z-preview.N|rolling>] [--prefix <dir>] [--asset-dir <dir>]
+Usage: $0 [--version <vX.Y.Z|vX.Y.Z-preview.N|vX.Y.Z-nightly.YYYYMMDD[HHMM]|rolling>]
+        [--prefix <dir>] [--asset-dir <dir>]
 KOVA_VERSION, KOVA_REPO, KOVA_PREFIX and KOVA_ASSET_DIR set defaults.
 Set KOVA_REPO to the public distribution repository (owner/repo).
 For local rolling installs, supply preview/index.json and a directory per release tag.
 For an exact tag, the asset directory may also contain the release files directly.
-Reading the preview index or a release manifest requires Python 3.
+Nightly tags are exact tags; use the dated tag with a directory named exactly after it,
+or provide the release files directly. Reading the preview index or a release manifest
+requires Python 3.
 EOF
 }
 
@@ -54,15 +57,41 @@ done
 component='(0|[1-9][0-9]*)'
 tag_pattern="v$component\.$component\.$component"
 preview_pattern="$tag_pattern-preview\.[1-9][0-9]*"
+nightly_date='(19|20)[0-9]{2}(0[1-9]|1[0-2])(0[1-9]|[12][0-9]|3[01])'
+nightly_time='([01][0-9]|2[0-3])[0-5][0-9]'
+nightly_stamp="(($nightly_date$nightly_time)|$nightly_date)"
+nightly_pattern="$tag_pattern-nightly\.$nightly_stamp"
+validate_nightly_stamp() {
+    python3 - "$1" <<'PY'
+from datetime import datetime
+import re
+import sys
+
+stamp = sys.argv[1]
+stamp_format = {8: "%Y%m%d", 12: "%Y%m%d%H%M"}.get(len(stamp))
+if stamp_format is None or not re.fullmatch(r"[0-9]+", stamp):
+    sys.exit("invalid version: nightly date stamp must use YYYYMMDDHHMM or YYYYMMDD")
+try:
+    datetime.strptime(stamp, stamp_format)
+except ValueError:
+    sys.exit("invalid version: nightly date stamp is not a valid UTC calendar date and time")
+PY
+}
 if [ "$version" != rolling ]; then
     version=v${version#v}
     case "$version" in
         *[!A-Za-z0-9.-]*) echo "error: invalid version '$version'" >&2; exit 2 ;;
     esac
-    if ! printf '%s\n' "$version" | LC_ALL=C grep -Eq "^($tag_pattern|$preview_pattern)\$"; then
+    if ! printf '%s\n' "$version" | LC_ALL=C grep -Eq "^($tag_pattern|$preview_pattern|$nightly_pattern)\$"; then
         echo "error: invalid version '$version'" >&2
         exit 2
     fi
+    case "$version" in
+        *-nightly.*)
+            command -v python3 >/dev/null 2>&1 || fail "Python 3 is required to validate a nightly version"
+            validate_nightly_stamp "${version##*-nightly.}" || exit 2
+            ;;
+    esac
 fi
 if [ -z "$asset_dir" ]; then
     case "$repo" in
@@ -169,12 +198,13 @@ fetch() {
 
 read_release_json() {
     command -v python3 >/dev/null 2>&1 || fail "Python 3 is required to read release metadata"
-    python3 - "$1" "$version" "$preview_pattern" "$platform" "${archive:-}" <<'PY'
+    python3 - "$1" "$version" "$preview_pattern" "$nightly_pattern" "$platform" "${archive:-}" <<'PY'
+from datetime import datetime
 import json
 import re
 import sys
 
-path, version, preview_pattern, platform, archive = sys.argv[1:]
+path, version, preview_pattern, nightly_pattern, platform, archive = sys.argv[1:]
 
 try:
     with open(path, encoding="utf-8") as stream:
@@ -194,7 +224,18 @@ try:
             raise ValueError("preview build numbers must decrease")
         print(latest)
     else:
-        channel = "preview" if re.fullmatch(preview_pattern, version) else "stable"
+        if re.fullmatch(preview_pattern, version):
+            channel = "preview"
+        elif re.fullmatch(nightly_pattern, version):
+            channel = "nightly"
+            stamp = version.rsplit("-nightly.", 1)[-1]
+            stamp_format = {8: "%Y%m%d", 12: "%Y%m%d%H%M"}[len(stamp)]
+            try:
+                datetime.strptime(stamp, stamp_format)
+            except ValueError:
+                raise ValueError("nightly date stamp is not a valid UTC calendar date and time")
+        else:
+            channel = "stable"
         if data["version"] != version or data["channel"] != channel:
             raise ValueError(f"expected {channel} release {version}")
         if not re.fullmatch(r"[0-9a-f]{40}", data["source_commit"]):

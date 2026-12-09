@@ -2,7 +2,8 @@
 .SYNOPSIS
 Installs the Windows x64 Kova SDK release.
 .DESCRIPTION
-Use -Version with vX.Y.Z, vX.Y.Z-preview.N, or rolling. The default is v0.4.3.
+Use -Version with vX.Y.Z, vX.Y.Z-preview.N, a vX.Y.Z-nightly.YYYYMMDD[HHMM] tag,
+or rolling. The default is v0.4.3.
 KOVA_VERSION, KOVA_REPO, KOVA_PREFIX and KOVA_ASSET_DIR set defaults.
 Set KOVA_REPO to the public distribution repository (owner/repo).
 For local rolling installs, supply preview/index.json and a directory per release tag.
@@ -38,10 +39,14 @@ $repo = Get-InstallDefault 'REPO' 'kova-pl/kova'
 $component = '(0|[1-9][0-9]*)'
 $tagPattern = "v$component\.$component\.$component"
 $previewPattern = "\A$tagPattern-preview\.[1-9][0-9]*\z"
+$nightlyDate = '(19|20)[0-9]{2}(0[1-9]|1[0-2])(0[1-9]|[12][0-9]|3[01])'
+$nightlyTime = '([01][0-9]|2[0-3])[0-5][0-9]'
+$nightlyStamp = "(($nightlyDate$nightlyTime)|$nightlyDate)"
+$nightlyPattern = "\A$tagPattern-nightly\.$nightlyStamp\z"
 $rolling = $Version -ceq 'rolling'
 if (-not $rolling) {
     $Version = 'v' + ($Version -creplace '^v', '')
-    if ($Version -cnotmatch "\A$tagPattern(-preview\.[1-9][0-9]*)?\z") {
+    if ($Version -cnotmatch "\A$tagPattern(-preview\.[1-9][0-9]*|-nightly\.$nightlyStamp)?\z") {
         throw "Invalid version '$Version'."
     }
 }
@@ -188,7 +193,23 @@ try {
         }
     }
 
-    $channel = if ($Version -cmatch $previewPattern) { 'preview' } else { 'stable' }
+    if ($Version -cmatch $previewPattern) {
+        $channel = 'preview'
+    }
+    elseif ($Version -cmatch $nightlyPattern) {
+        $channel = 'nightly'
+        $stamp = ($Version -split '-nightly\.', 2)[1]
+        $stampFormat = if ($stamp.Length -eq 12) { 'yyyyMMddHHmm' } else { 'yyyyMMdd' }
+        $parsed = [datetime]::MinValue
+        if (-not [datetime]::TryParseExact($stamp, $stampFormat,
+                [Globalization.CultureInfo]::InvariantCulture,
+                [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$parsed)) {
+            throw "Invalid version: nightly date stamp '$stamp' is not a valid UTC calendar date and time."
+        }
+    }
+    else {
+        $channel = 'stable'
+    }
     Receive-Asset 'manifest.json'
     $manifest = Read-ReleaseJson (Join-Path $work 'manifest.json')
     if ($manifest.version -isnot [string] -or $manifest.version -cne $Version -or

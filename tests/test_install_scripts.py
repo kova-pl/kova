@@ -15,7 +15,7 @@ import zipfile
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 STABLE = "v1.2.3"
 PREVIEW = "v1.2.3-preview.42"
-NIGHTLY = "v1.2.3-nightly.202612091435"
+NIGHTLY_STAMPS = ("v1.2.3-nightly.20261208", "v1.2.3-nightly.202612091435")
 POWERSHELL = shutil.which("pwsh") or shutil.which("powershell")
 ENV_KEYS = ("VERSION", "PREFIX", "ASSET_DIR", "REPO")
 
@@ -56,10 +56,11 @@ def write_release(directory, tag, target, *, omit_runtime=False, extra_files=Non
                 member.size = len(contents)
                 package.addfile(member, io.BytesIO(contents))
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    channel = "preview" if "-preview." in tag else "nightly" if "-nightly." in tag else "stable"
     (directory / "manifest.json").write_text(
         json.dumps({
             "schema_version": 1,
-            "channel": "preview" if "-preview." in tag else "stable",
+            "channel": channel,
             "version": tag,
             "source_commit": "1" * 40,
             "published_at": "2026-01-01T00:00:00Z",
@@ -178,11 +179,23 @@ class InstallerCases:
         self.invoke(*self.flags(PREVIEW))
         self.assert_installed()
 
-    def test_nightly_tag_with_minute_stamp_is_rejected(self):
-        write_release(self.assets, NIGHTLY, self.target)
-        self.env["KOVA_VERSION"] = NIGHTLY
-        self.invoke(error="invalid version")
-        self.assertFalse(self.prefix.exists())
+    def test_nightly_tags_with_legacy_and_minute_stamps(self):
+        for tag in NIGHTLY_STAMPS:
+            with self.subTest(tag=tag), tempfile.TemporaryDirectory() as tmp:
+                prefix = Path(tmp) / "nightly prefix"
+                write_release(self.assets, tag, self.target)
+                self.env.update(KOVA_VERSION=tag, KOVA_PREFIX=str(prefix))
+                self.invoke()
+                for name in (self.compiler, self.companion, "lib/libkeel_rt.a"):
+                    self.assertTrue((prefix / name).is_file(), name)
+
+    def test_invalid_nightly_stamps_are_rejected(self):
+        for stamp in ("202602301200", "202612092400", "202612091260"):
+            tag = f"v1.2.3-nightly.{stamp}"
+            with self.subTest(stamp=stamp):
+                self.env["KOVA_VERSION"] = tag
+                self.invoke(error="invalid version")
+                self.assertFalse(self.prefix.exists())
 
     def test_rolling_resolves_preview(self):
         write_release(self.assets / PREVIEW, PREVIEW, self.target)
