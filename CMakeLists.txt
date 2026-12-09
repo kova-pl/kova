@@ -595,7 +595,16 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
         set(compat_objects "")
         foreach(pack IN ITEMS micro gc collections bytes err json debug)
             set(sources ${_keel_wasm_${pack}_sources})
-            keel_compile_wasm_objects(objects "${triple}" "${directory}/standalone" SOURCES ${sources})
+            set(standalone_sources ${sources})
+            set(extra_depends "")
+            if(pack STREQUAL "micro")
+                list(APPEND standalone_sources runtime/native/rt_wasm_int128.c)
+            endif()
+            if(pack STREQUAL "micro" OR pack STREQUAL "json")
+                list(APPEND extra_depends runtime/native/rt_json_strings.inc)
+            endif()
+            keel_compile_wasm_objects(objects "${triple}" "${directory}/standalone"
+                SOURCES ${standalone_sources} EXTRA_DEPENDS ${extra_depends})
             if(pack STREQUAL "gc")
                 list(APPEND objects "${directory}/standalone/gc_exports.o")
             endif()
@@ -603,7 +612,8 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
             if(pack STREQUAL "micro")
                 list(APPEND sources "${_keel_wasm_loader_source}")
             endif()
-            keel_compile_wasm_objects(objects "${triple}" "${directory}/pic" SOURCES ${sources} FLAGS ${pic_flags})
+            keel_compile_wasm_objects(objects "${triple}" "${directory}/pic"
+                SOURCES ${sources} FLAGS ${pic_flags} EXTRA_DEPENDS ${extra_depends})
             if(pack STREQUAL "gc")
                 list(APPEND objects "${directory}/pic/gc_exports.o")
             endif()
@@ -612,12 +622,14 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
                 list(APPEND compat_objects ${objects})
             endif()
         endforeach()
+        set(math_sources runtime/native/rt_wasm_math.c
+            ${_keel_wasm_crypto_sources} runtime/native/rt_crypto_provider.c)
         keel_compile_wasm_objects(math_objects "${triple}" "${directory}/standalone"
-            SOURCES runtime/native/rt_wasm_math.c ${_keel_wasm_crypto_sources} runtime/native/rt_crypto_provider.c
+            SOURCES ${math_sources}
             EXTRA_DEPENDS ${_keel_wasm_crypto_headers})
         keel_add_wasm_archive("math_${arch}" ${math_objects})
         keel_compile_wasm_objects(math_pic_objects "${triple}" "${directory}/pic"
-            SOURCES runtime/native/rt_wasm_math.c ${_keel_wasm_crypto_sources} runtime/native/rt_crypto_provider.c FLAGS ${pic_flags}
+            SOURCES ${math_sources} runtime/native/rt_wasm_int128.c FLAGS ${pic_flags}
             EXTRA_DEPENDS ${_keel_wasm_crypto_headers})
         keel_add_wasm_archive("math_${arch}_pic" ${math_pic_objects})
 
@@ -625,7 +637,9 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
         # the backtrace entry point. Keep those callers working during migration.
         keel_compile_wasm_objects(backtrace "${triple}" "${directory}/compat"
             SOURCES ${_keel_wasm_debug_sources} FLAGS ${pic_flags} -DKEEL_WASM_BACKTRACE_ONLY=1)
-        keel_add_wasm_archive("core_${arch}" ${compat_objects} ${backtrace})
+        keel_compile_wasm_objects(int128 "${triple}" "${directory}/compat"
+            SOURCES runtime/native/rt_wasm_int128.c FLAGS ${pic_flags} -fvisibility=default)
+        keel_add_wasm_archive("core_${arch}" ${compat_objects} ${backtrace} ${int128})
         keel_compile_wasm_objects(trace "${triple}" "${directory}/standalone"
             SOURCES runtime/native/rt_wasm_trace.c)
         keel_add_wasm_archive("trace_${arch}" ${trace})
