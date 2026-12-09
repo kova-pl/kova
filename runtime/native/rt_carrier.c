@@ -263,6 +263,7 @@ struct keel_exec_rec {
     keel_task_envelope_64b_t envelope;
     keel_wake_target_t* episode;
     keel_context_frame_t root_frame;
+    struct keel_cancel_owner* inherited_cancel;
     keel_context_frame_t* frame;
     keel_stack_pool_t* pool;
     keel_stack_t* stack;
@@ -472,6 +473,7 @@ void keel_exec_release(keel_exec_rec_t* rec) {
     if (!rec->coroutine) keel_os_cond_destroy(&rec->thread_cond);
     keel_os_mutex_destroy(&rec->gate);
     free(rec->scopes);
+    keel_cancel_owner_release(rec->inherited_cancel);
     keel_task_local_release(rec->task_local);
     keel_task_envelope_release(&rec->envelope);
     keel_task_aligned_free(rec);
@@ -999,6 +1001,7 @@ static keel_exec_rec_t* exec_create(bool coroutine, keel_coro_fn_t fn, void* arg
     rec->machine.coro.arg = arg;
     const keel_context_frame_t* parent = keel_current_frame();
     rec->root_frame = *parent;
+    rec->inherited_cancel = keel_cancel_owner_retain(parent->cancel_state);
     // A virtual thread can start after the parent's scoped arena is disposed.
     if (coroutine) rec->root_frame.mem_mgr = NULL;
     rec->root_frame.shared_write_lock_depth = 0;
@@ -1137,6 +1140,8 @@ void keel_exec_recycle(keel_exec_rec_t* rec, keel_exec_cache_t* cache) {
     keel_task_envelope_release(&rec->envelope);
     keel_task_local_release(rec->task_local);
     rec->task_local = NULL;
+    keel_cancel_owner_release(rec->inherited_cancel);
+    rec->inherited_cancel = NULL;
     bool full;
     keel_os_mutex_lock(&cache->gate);
     keel_exec_rec_t* head = cache->head;

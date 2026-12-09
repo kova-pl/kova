@@ -179,6 +179,7 @@ bool keel_osfs_same_file_entry(int file, int parent, const char* name);
 #endif
 
 struct keel_cancel_state;
+struct keel_cancel_owner;
 
 typedef struct keel_context_frame {
     int shared_write_lock_depth;
@@ -274,6 +275,8 @@ keel_exec_rec_t* keel_task_interruptible_exec(void);
 void keel_cancel_notify_task(keel_exec_rec_t* task, struct keel_cancel_state* task_state);
 struct keel_cancel_state* keel_task_io_cancel(void);
 struct keel_cancel_state* keel_task_ambient_cancel(void);
+struct keel_cancel_owner* keel_cancel_owner_retain(const struct keel_cancel_state* state);
+void keel_cancel_owner_release(struct keel_cancel_owner* owner);
 
 keel_cleanup_node_t** keel_carrier_cleanup_slot(keel_exec_rec_t* rec);
 

@@ -135,3 +135,23 @@ fn typed_values() -> void {
     })
     assert_msg(current.tag == "en-GB" && language.get().is_none(), "custom immutable value round-trips")
 }
+
+@test("a task inherits cancellation after the spawning scope exits")
+fn deferred_scope_cancellation() -> void {
+    let scoped = TaskMgr.isolated(1, 1)
+    defer scoped.destroy()
+    let deferred = TaskMgr.local(1)
+    defer deferred.destroy()
+    let limit = MonoInstant.now().mono_ns + 10000000000
+
+    let result = scope[void](scoped, builtin.bitcast[i64](limit), |children| {
+        assert_msg(children.spawn(move || {
+            assert_msg(deferred.spawn(move || {
+                assert_msg((deadline() ?? 0) == limit, "the exited scope's deadline is still available")
+                assert_msg(is_cancelled(), "the child observes cancellation on scope destruction")
+            }).is_ok(), "deferred child admitted")
+        }).is_ok(), "scoped child admitted")
+    })
+    assert_msg(result.is_ok(), "spawning scope exited")
+    assert_msg(deferred.join(0), "deferred child joined after the scope exited")
+}
