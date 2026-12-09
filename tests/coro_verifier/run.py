@@ -72,7 +72,9 @@ def noop_verifier_gate(compiler, work, env, opt):
     timings("0")
     hit, diagnostics = timings("0")
     assert hit.get("noop_fastpath") is True, (hit, diagnostics)
-    assert not timings("1")[0].get("noop_fastpath"), "explicit verifier request used the no-op cache"
+    verified, diagnostics = timings("1")
+    assert not verified.get("noop_fastpath"), "explicit verifier request used the no-op cache"
+    assert "whole-program frontend cache hit" in diagnostics, diagnostics
     assert not timings("", "true")[0].get("noop_fastpath"), "CI verifier used the no-op cache"
     if opt == "0":
         assert not timings("")[0].get("noop_fastpath"), "debug verifier used the no-op cache"

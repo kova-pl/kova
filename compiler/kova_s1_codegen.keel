@@ -79,9 +79,18 @@ fn stage1_verify_lowering(opts: CliOptions, testing: bool) -> bool {
     return opts.opt_level == 0 || (ci != "" && ci != "false" && ci != "0")
 }
 
+fn stage1_verify_emitted_kir(st: CompilerState, kir: String, input: String, verify_lowering: bool) -> bool {
+    if verify_lowering {
+        return kir_verify_report_stage(st, kir, input, KIR_VERIFY_CLOSURES) &&
+            kir_verify_report_stage(st, kir, input, KIR_VERIFY_CLEANUP)
+    }
+    return kir_verify_report(st, kir, input)
+}
+
 fn stage1_check_target(input: String, project: i64, opts: CliOptions) -> i64 {
     let key = frontend_cache_options_key("check-target", opts, project, input)
-    let identity = cacheable_environment_fingerprint("check-source", [key, input])
+    let mode = if stage1_verify_lowering(opts, false) { "verify" } else { "default" }
+    let identity = cacheable_environment_fingerprint("check-source", [key, input, mode])
     let status = host_frontend_check(project, input, identity, || {
         let diagnosed = Vec[bool].with_capacity(1)
         defer diagnosed.destroy()
@@ -128,10 +137,7 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
     // that can reach a cache or backend must satisfy the emitted contract.
     if !opts.syntax_only && error_count(st) == 0 && !str_eq(kir, "") {
         kir = kir_remove_unreachable(kir)
-        if stage1_verify_lowering(opts, testing) {
-            if !kir_verify_report_stage(st, kir, in_path, KIR_VERIFY_CLOSURES) ||
-                !kir_verify_report_stage(st, kir, in_path, KIR_VERIFY_CLEANUP) { kir = "" }
-        } else if !kir_verify_report(st, kir, in_path) { kir = "" }
+        if !stage1_verify_emitted_kir(st, kir, in_path, stage1_verify_lowering(opts, testing)) { kir = "" }
         if kir != "" && !kir_verify_suspend_borrows(st, kir, in_path) { kir = "" }
         if kir != "" && !check_result_only && !retain_locations { kir = kir_strip_locations(kir) }
     }
@@ -335,13 +341,13 @@ fn compile_target_with_backend(command: String, opts: CliOptions, project: i64, 
     // Forward the Tier 4 coroutine mode to the embedded LLVM backend. The
     // backend resolves `auto` from the optimization level.
     unsafe { keel_rt_set_env("KEEL_CORO_MODE", opts.coro_mode) }
-    if command == "check" && !stage1_verify_lowering(opts, testing) &&
+    if command == "check" && !opts.verify_llvm &&
         !standard_input_path(input) && frontend_cache_outputs_eligible(opts) &&
         !opts.timings && !opts.json_diagnostics && opts.kir_path == "" && opts.probe == "" {
         return stage1_check_target(input, project, opts)
     }
     let mut cache_open: i64 = 0
-    if !stage1_verify_lowering(opts, testing) && !standard_input_path(input) && frontend_cache_eligible(command, opts) {
+    if !standard_input_path(input) && frontend_cache_eligible(command, opts) {
         let key = frontend_cache_options_key(command, opts, project, input)
         cache_open = if opts.depfile_path == "" { host_frontend_begin(project, key) }
             else { host_frontend_begin_exact(project, key) }
@@ -358,7 +364,7 @@ fn compile_target_with_backend(command: String, opts: CliOptions, project: i64, 
         let verification = st_new(false)
         write_state_cell(verification.json_diagnostics, flag(opts.json_diagnostics))
         // A patch can introduce suspension in a callee whose caller was reused.
-        if !kir_verify_report(verification, kir, input) ||
+        if !stage1_verify_emitted_kir(verification, kir, input, stage1_verify_lowering(opts, testing)) ||
             (cache_mode != 0 && !kir_verify_suspend_borrows(verification, kir, input)) {
             if opts.json_diagnostics { println(diagnostic_json(verification, input)) }
             return 1
