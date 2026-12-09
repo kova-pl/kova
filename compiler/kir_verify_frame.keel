@@ -3,7 +3,7 @@ package kova_stage1
 import llvm_ir_stackless_types
 import llvm_ir_stackless_plan.{lis_call_args_text, lis_direct_text_call, lis_split_llvm_value}
 import std.collections.{HashMap, Vec}
-import std.text.{byte_len, byte_slice, find_byte_offset, starts_with, strip_prefix, trim_ascii}
+import std.text.{byte_at, byte_len, byte_slice, find_byte_offset, starts_with, strip_prefix, trim_ascii}
 
 struct KirFrameBlock {
     label: String,
@@ -17,10 +17,28 @@ fn kir_frame_block(label: String) -> KirFrameBlock {
         resume_edges: HashMap[String, bool].new() }
 }
 
-fn kir_frame_pointer(line: String, start: i64) -> String {
-    let operand = find_byte_offset(line, ", ptr %", start) ?? { return "" }
-    let name = lis_read_name(line, operand + 7)
+fn kir_frame_pointer_operand(line: String, start: i64) -> String {
+    let mut operand = start
+    if starts_with(byte_slice(line, operand, byte_len(line)), "addrspace(") {
+        operand = (find_byte_offset(line, ") ", operand) ?? { return "" }) + 2
+    }
+    if byte_at(line, operand) != 37 { return "" }
+    let name = lis_read_name(line, operand + 1)
     return "%" + name.name
+}
+
+fn kir_frame_pointer(line: String, start: i64) -> String {
+    let operand = find_byte_offset(line, ", ptr ", start) ?? { return "" }
+    return kir_frame_pointer_operand(line, operand + 6)
+}
+
+fn kir_frame_derived_pointer(rhs: String) -> String {
+    if starts_with(rhs, "getelementptr ") { return kir_frame_pointer(rhs, 0) }
+    if starts_with(rhs, "bitcast ") || starts_with(rhs, "addrspacecast ") {
+        let operand = find_byte_offset(rhs, " ptr ", 0) ?? { return "" }
+        return kir_frame_pointer_operand(rhs, operand + 5)
+    }
+    return ""
 }
 
 fn kir_frame_call_destination(line: String) -> String {
@@ -36,7 +54,8 @@ fn kir_frame_call_destination(line: String) -> String {
 }
 
 fn kir_frame_verify_slot(blocks: Vec[KirFrameBlock], ids: HashMap[String, i64], origin: String,
-                         slot: String, ready: String, result: bool, source: bool) -> Result[void, String] {
+                         slot: String, ready: String, result: bool, source: bool,
+                         aliases: HashMap[String, String]) -> Result[void, String] {
     // Visit paths that still lack a write. Reaching a write eliminates that
     // path, so at joins a single unwritten predecessor is enough to fail.
     let queue = Vec[i64].new()
@@ -57,6 +76,8 @@ fn kir_frame_verify_slot(blocks: Vec[KirFrameBlock], ids: HashMap[String, i64], 
         }
         let mut written = false
         for line in block.lines {
+            // Only writes to the slot itself establish whole-slot initialization.
+            // A derived field pointer may cover just one part of an aggregate.
             if (starts_with(line, "store ") && kir_frame_pointer(line, 6) == slot) ||
                 (source && kir_frame_call_destination(line) == slot) ||
                 (find_byte_offset(line, "call i32 @keel_sl_reactor_sleep_arm(", 0).is_some() &&
@@ -65,7 +86,8 @@ fn kir_frame_verify_slot(blocks: Vec[KirFrameBlock], ids: HashMap[String, i64], 
                 break
             }
             let load = find_byte_offset(line, " = load ", 0)
-            if (!source || resumed) && ((load.is_some() && kir_frame_pointer(line, load ?? 0) == slot) ||
+            let pointer = kir_frame_pointer(line, load ?? 0)
+            if (!source || resumed) && ((load.is_some() && (aliases.get(pointer) ?? pointer) == slot) ||
                 find_byte_offset(line, "@keel_sl_reactor_sleep_poll(ptr " + slot + ")", 0).is_some()) {
                 return Err("uninitialized coroutine frame slot " + slot + " read in " + block.label)
             }
@@ -91,7 +113,11 @@ fn kir_verify_frame(lines: Vec[String], prefix: String, completed: HashMap[Strin
     let ids = HashMap[String, i64].new()
     let slots = Vec[String].new()
     let source_slots = Vec[String].new()
-    let loads = HashMap[String, bool].new()
+    let loads = Vec[String].new()
+    let parents = HashMap[String, String].new()
+    let derived = Vec[String].new()
+    let aliases = HashMap[String, String].new()
+    let read_slots = HashMap[String, bool].new()
     defer {
         for block in blocks {
             let lines = block.lines
@@ -106,6 +132,10 @@ fn kir_verify_frame(lines: Vec[String], prefix: String, completed: HashMap[Strin
         slots.destroy()
         source_slots.destroy()
         loads.destroy()
+        parents.destroy()
+        derived.destroy()
+        aliases.destroy()
+        read_slots.destroy()
     }
     let mut suspend_switch = false
     for line in lines {
@@ -135,7 +165,12 @@ fn kir_verify_frame(lines: Vec[String], prefix: String, completed: HashMap[Strin
                 } else if block.label == prefix + "entry" && starts_with(rhs, "alloca ") {
                     source_slots.push(slot)
                 }
-                if starts_with(rhs, "load ") { let _read = loads.insert(kir_frame_pointer(inst, assign), true) }
+                let parent = kir_frame_derived_pointer(rhs)
+                if parent != "" {
+                    let _parent = parents.insert(slot, parent)
+                    derived.push(slot)
+                }
+                if starts_with(rhs, "load ") { loads.push(kir_frame_pointer(inst, assign)) }
                 if starts_with(rhs, "call i8 @llvm.coro.suspend(") {
                     // The ramp hands off to the source entry before any source instruction runs.
                     suspend_switch = slot != "%" + prefix + "initial.state"
@@ -156,14 +191,34 @@ fn kir_verify_frame(lines: Vec[String], prefix: String, completed: HashMap[Strin
         }
     }
     if blocks.len() == 0 { return Err("coroutine frame has no entry block") }
+    if has_result { let _result = aliases.insert("%" + prefix + "out", "%" + prefix + "out") }
+    for slot in slots { let _slot = aliases.insert(slot, slot) }
+    for slot in source_slots { let _slot = aliases.insert(slot, slot) }
+    // Block order need not follow dominance order. Resolve chains to a fixed
+    // point, retaining generated frame slots as independent tracked roots.
+    let mut changed = true
+    while changed {
+        changed = false
+        for pointer in derived {
+            if aliases.contains(pointer) { continue }
+            let parent = parents.get(pointer) ?? ""
+            if let Some(base) = aliases.get(parent) {
+                let _alias = aliases.insert(pointer, base)
+                changed = true
+            }
+        }
+    }
+    for pointer in loads {
+        let _read = read_slots.insert(aliases.get(pointer) ?? pointer, true)
+    }
     if has_result {
-        try kir_frame_verify_slot(blocks, ids, prefix, "%" + prefix + "out", "", true, false)
+        try kir_frame_verify_slot(blocks, ids, prefix, "%" + prefix + "out", "", true, false, aliases)
     }
     for slot in slots {
-        try kir_frame_verify_slot(blocks, ids, prefix, slot, completed.get(slot) ?? "", false, false)
+        try kir_frame_verify_slot(blocks, ids, prefix, slot, completed.get(slot) ?? "", false, false, aliases)
     }
     for slot in source_slots {
-        if loads.contains(slot) { try kir_frame_verify_slot(blocks, ids, prefix, slot, "", false, true) }
+        if read_slots.contains(slot) { try kir_frame_verify_slot(blocks, ids, prefix, slot, "", false, true, aliases) }
     }
     return Ok(void)
 }
