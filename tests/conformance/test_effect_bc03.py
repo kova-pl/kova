@@ -101,6 +101,24 @@ class EffectPolarity(unittest.TestCase):
         self.assertIn("emit_via_callback -> helper -> println", result.stderr)
         self.assertEqual(result.stderr.count("[E0238]"), 3, result.stderr)
 
+    def test_unused_generic_local_callable_contracts(self):
+        positive = self.invoke("generic_local_positive", "check", "--emit-bmeta")
+        self.assertEqual(positive.returncode, 0, positive.stdout + positive.stderr)
+
+        negative = self.invoke("generic_local_negative", "check", "--emit-bmeta")
+        self.assertEqual(negative.returncode, 1, negative.stdout + negative.stderr)
+        traces = (
+            "emit_via_binding -> io_helper -> println",
+            "emit_via_closure -> println",
+            "emit_via_reassigned_binding -> f (unknown callback)",
+            "emit_via_forwarded_binding -> io_helper -> println",
+            "emit_via_bound_forwarder -> io_helper -> println",
+        )
+        for trace in traces:
+            with self.subTest(trace=trace):
+                self.assertIn(trace, negative.stderr)
+        self.assertEqual(negative.stderr.count("[E0238]"), len(traces), negative.stderr)
+
     def test_runtime(self):
         for fixture in ("state_o2", "scc_positive", "log_positive"):
             with self.subTest(fixture=fixture):
