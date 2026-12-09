@@ -43,6 +43,30 @@ def assert_syntax_clean(compiler, entry):
     assert snapshot["diagnostics"] == [], snapshot["diagnostics"]
 
 
+def assert_check_cache_source_mutation(harness, root):
+    project = root / "cache-mutation"
+    project.mkdir()
+    entry = project / "main.keel"
+    dependency = project / "dependency.keel"
+    entry.write_text("import dependency\nfn main() -> i64 { return value() }\n", encoding="utf-8")
+    invalid = 'package dependency\npub fn value() -> String { return "invalid" }\n'
+    dependency.write_text(invalid, encoding="utf-8")
+    std = root / "distribution" / "std"
+    std.mkdir(parents=True)
+    cache = str(root / "cache")
+    result = subprocess.run(
+        [harness, "check-cache-source-mutation", entry, dependency],
+        capture_output=True, encoding="utf-8", timeout=30,
+        env={**os.environ, "KEEL_INSTALLED_ROOT": str(std.parent), "KOVA_STD_DIR": str(std),
+             "KEEL_STD_DIR": str(std), "KOVA_CACHE_DIR": cache, "KEEL_CACHE_DIR": cache,
+             "KEEL_NO_CACHE": "0", "KEEL_FRONTEND_CACHE": "1", "KEEL_DEBUG_FRONTEND": "1"},
+    )
+    assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
+    assert "source differs from frontend fingerprint" in result.stderr, result.stderr
+    assert any(item["severity"] == "error" for item in json.loads(result.stdout)["diagnostics"])
+    assert dependency.read_text(encoding="utf-8") == invalid
+
+
 def assert_const_continuations(compiler, harness, root):
     cases = [
         ("1 + 2 * 3 - 4 / 2 % 2", "7"),
@@ -88,6 +112,7 @@ def main():
     harness = Path(sys.argv[2]).resolve()
     with TemporaryDirectory() as directory:
         root = Path(directory)
+        assert_check_cache_source_mutation(harness, root)
         assert_syntax_clean(compiler, ROOT / "std/mem/mem.keel")
         pointer_types = root / "pointer_types.keel"
         pointer_types.write_text('''fn probe() -> void {

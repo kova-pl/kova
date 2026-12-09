@@ -957,21 +957,33 @@ pub fn host_mounted_source(project: i64, path: String) -> String {
     return p.overlays.index_get(index).source
 }
 
-fn hpb_bmeta(path: String) -> String {
-    if !build_text_ends(path, ".bmeta") { return "" }
+struct HpbBmetaRead {
+    text: String = "",
+    raw: Option[String] = None,
+    companion: Option[String] = None,
+}
+
+fn hpb_bmeta(path: String) -> HpbBmetaRead {
+    if !build_text_ends(path, ".bmeta") { return HpbBmetaRead {} }
     let sibling = build_text_slice(path, 0, path.len - 6) + ".comptime"
-    let asset = hpb_read(sibling, HPB_FILE_LIMIT) catch { return "" }
-    if asset == "" { return "" }
-    let metadata = hpb_read(path, HPB_FILE_LIMIT) catch { return "" }
+    let asset = hpb_read(sibling, HPB_FILE_LIMIT) catch { return HpbBmetaRead {} }
+    let mut read = HpbBmetaRead { companion: Some(asset) }
+    if asset == "" { return read }
+    let metadata = hpb_read(path, HPB_FILE_LIMIT) catch { return read }
+    read.raw = Some(metadata)
     let mut end = metadata.len
     if end > 0 && build_text_at(metadata, end - 1) == 10 { end -= 1 }
     if end > 0 && build_text_at(metadata, end - 1) == 13 { end -= 1 }
     let prefix = build_blake3_hex(build_text_slice(metadata, 0, end)) + "\n"
-    if build_text_starts(asset, prefix) { return build_text_slice(asset, prefix.len, asset.len) }
-    return metadata
+    read.text = if build_text_starts(asset, prefix) { build_text_slice(asset, prefix.len, asset.len) } else { metadata }
+    return read
 }
 
 pub fn host_source_text(project: i64, path: String) -> String {
+    return host_source_read(project, path).0
+}
+
+fn host_source_read(project: i64, path: String) -> (String, HpbBmetaRead) {
     let handle = hpb_active(project)
     let key = hpb_source_key(path)
     if handle != 0 {
@@ -979,18 +991,18 @@ pub fn host_source_text(project: i64, path: String) -> String {
         let analysis = hpb_overlay_index(p.analysis, key)
         if analysis >= 0 {
             let text = p.analysis.index_get(analysis).text
-            return if text == "" { " " } else { text }
+            return (if text == "" { " " } else { text }, HpbBmetaRead {})
         }
     }
     let metadata = hpb_bmeta(path)
-    if metadata != "" { return metadata }
-    if handle == 0 { return "" }
+    if metadata.text != "" { return (metadata.text, metadata) }
+    if handle == 0 { return ("", metadata) }
     let p = hpb_get(handle)
     let module = hpb_overlay_index(p.modules, key)
-    if module >= 0 { return p.modules.index_get(module).text }
+    if module >= 0 { return (p.modules.index_get(module).text, metadata) }
     let overlay = hpb_overlay_index(p.overlays, key)
-    if overlay >= 0 { return p.overlays.index_get(overlay).text }
-    return ""
+    if overlay >= 0 { return (p.overlays.index_get(overlay).text, metadata) }
+    return ("", metadata)
 }
 
 // Return an owned snapshot for frontend fingerprinting. Apply the same

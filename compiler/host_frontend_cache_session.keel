@@ -106,6 +106,7 @@ struct HfcSession {
     base: Option[HfcEntry],
     pending: Vec[HfcPackage],
     loaded: Vec[String],
+    check_digests: Option[HashMap[String, String]] = None,
     patches: Vec[HfcPatch],
     imports: HashMap[String, String],
     import_graph: HashMap[String, Vec[String]],
@@ -152,6 +153,7 @@ fn hfc_destroy_session(session: HfcSession) {
     if let Some(entry) = base { hfc_destroy_entry(entry) }
     hfc_destroy_packages(pending)
     loaded.destroy()
+    if let Some(digests) = session.check_digests { digests.destroy() }
     patches.destroy()
     imports.destroy()
     for i in 0..import_graph.len() { import_graph.iter_get(i).value.destroy() }
@@ -561,7 +563,7 @@ pub fn host_frontend_check(frontend: Option[HfcScope], project: i64, path: Strin
         return HfcCheckResult { report: check().0 }
     }
     defer host_frontend_end(frontend)
-    let session = hfc_session(frontend) ?? { return HfcCheckResult { report: check().0 } }
+    let mut session = hfc_session(frontend) ?? { return HfcCheckResult { report: check().0 } }
     let root = path_dirname(host_root_path(path))
     let fs = session.fs
     let slot = hfc_blob("checks", session.key, ".ref")
@@ -586,6 +588,11 @@ pub fn host_frontend_check(frontend: Option[HfcScope], project: i64, path: Strin
         hfc_debug("invalid frontend check snapshot; rechecking")
     }
     build_cas_trace("frontend", session.cache_root, 0, 1, session.key, "check snapshot absent or invalid")
+    let digests = HashMap[String, String].new()
+    for file in session.inputs.files { let _ = digests.insert(file.id, file.digest) }
+    for file in session.inputs.dependencies { let _ = digests.insert(file.id, file.digest) }
+    session.check_digests = Some(digests)
+    hfc_set_session(frontend, session)
     let (report, checked) = check()
     if checked {
         if let Some(current) = hfc_session(frontend) {
@@ -625,8 +632,26 @@ pub fn host_frontend_patch_file(frontend: Option[HfcScope]) -> String {
     return session.patches.index_get(session.next_patch).file.path
 }
 
-// Call beside the project's loaded-source recorder, including metadata loads.
-pub fn host_frontend_note_loaded(frontend: Option[HfcScope], project: i64, path: String) {
+fn hfc_check_source_matches(digests: HashMap[String, String], id: String, path: String,
+                            source: String, bmeta: HpbBmetaRead) -> bool {
+    let expected = digests.get(id) ?? { return false }
+    if ends_with(path, ".bmeta") {
+        let companion = digests.get(id + "\0comptime")
+        if let Some(asset) = bmeta.companion {
+            if (companion ?? "") != host_content_sha256(asset) { return false }
+            if asset != "" {
+                let raw = bmeta.raw ?? { return false }
+                if host_content_sha256(raw) != expected { return false }
+                if bmeta.text != "" { return true }
+            }
+        } else if companion.is_some() { return false }
+    }
+    return host_content_sha256(source) == expected
+}
+
+// Verify the bytes before metadata expansion or source projection during a check miss.
+pub fn host_frontend_note_loaded(frontend: Option[HfcScope], project: i64, path: String,
+                                source: String, bmeta: HpbBmetaRead) {
     let Some(mut session) = hfc_session(frontend) else { return }
     if session.project != project || session.mode == 1 { return }
     let Some(id) = session.inputs.ids.get(path) else {
@@ -634,6 +659,13 @@ pub fn host_frontend_note_loaded(frontend: Option[HfcScope], project: i64, path:
         hfc_set_session(frontend, session)
         hfc_debug("source outside frontend fingerprint; disabling cache storage")
         return
+    }
+    if let Some(digests) = session.check_digests {
+        if session.cacheable && !hfc_check_source_matches(digests, id, path, source, bmeta) {
+            session.cacheable = false
+            hfc_set_session(frontend, session)
+            hfc_debug("source differs from frontend fingerprint; disabling cache storage")
+        }
     }
     session.loaded.push(id)
 }

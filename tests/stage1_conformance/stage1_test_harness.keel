@@ -4,7 +4,43 @@ import kova_s1
 import cgu_codegen_probe
 import diag_type_name_stdin_test
 import kir_post_emit_verify_test
+import std.bytes.{Bytes}
 import std.mem.{ArenaMgr}
+
+fn check_cache_source_mutation(scope: HfcScope, entry: String, dependency: String) -> i64 {
+    // The isolated fixture shares a fixed compiler identity across both checks.
+    let digest = Bytes.owned_from_str(host_frontend_digest("check-cache-mutation-fixture")) catch {
+        assert_msg(false, "cannot retain fixture compiler digest")
+        return 1
+    }
+    scope.compiler_digest.push(digest)
+    let mut opts = default_cli_options(0)
+    let frontend = Some(scope)
+    opts.frontend = frontend
+    let project = stage1_open_project(frontend, entry, "check", opts.target, 0, 0, 0, "", opts.workspace) catch error {
+        assert_msg(false, error)
+        return 1
+    }
+    defer { unsafe { host_close_project(project) } }
+    let invalid = driver_tool_read(dependency) catch error { assert_msg(false, error); return 1 }
+    let key = "check-cache-source-mutation"
+    let first = host_frontend_check(frontend, project, entry, key, true, || {
+        // This callback runs after fingerprinting and before the loader reads the dependency.
+        let valid = "package dependency\npub fn value() -> i64 { return 1 }\n"
+        driver_tool_write(dependency, valid) catch error { assert_msg(false, error) }
+        let checked = stage1_check_source_snapshot(entry, opts, project)
+        driver_tool_write(dependency, invalid) catch error { assert_msg(false, error) }
+        assert_msg(checked.1, checked.0)
+        return checked
+    })
+    assert_msg(!first.hit, "expected a cold check")
+    let second = host_frontend_check(frontend, project, entry, key, true, || {
+        return stage1_check_source_snapshot(entry, opts, project)
+    })
+    assert_msg(!second.hit, "replayed success for a dependency compiled from different bytes")
+    println(second.report)
+    return 0
+}
 
 fn main() -> i64 {
     let mode = unsafe { keel_argv(1) }
@@ -21,6 +57,15 @@ fn main() -> i64 {
     if mode == "diag-type-name-stdin" {
         diag_type_name_stdin()
         return 0
+    }
+    if mode == "check-cache-source-mutation" && (unsafe { keel_argc() }) == 4 {
+        let entry = unsafe { keel_argv(2) }
+        let dependency = unsafe { keel_argv(3) }
+        let arena = ArenaMgr.create(9223372036854775807)
+        defer arena.destroy()
+        return with (mem: arena) {
+            stage1_frontend(|scope: HfcScope| { return check_cache_source_mutation(scope, entry, dependency) })
+        }
     }
     if mode == "snapshot" && (unsafe { keel_argc() }) == 3 {
         let entry = unsafe { keel_argv(2) }
