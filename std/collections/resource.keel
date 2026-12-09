@@ -1,0 +1,196 @@
+//! Explicit cold-path collection diagnostics backed by the runtime semantic ring.
+
+package std.collections
+
+import rt.obs.event_ring.{ProducerRingHeader, try_publish_ring_slot}
+import rt.obs.events.{PrivacyClass, RtSemanticEvent, SemanticEventFamily, SemanticEventOp, make_semantic_event}
+import rt.obs.ledger.{OwnerResourceLedger, account_pause_duration, advance_retained_integral}
+
+@no_alloc
+@no_suspend
+extern "C" fn keel_monotonic_now_ns() -> u64
+
+@repr(.u8)
+pub enum CollectionResourceOp {
+    Grow,
+    Spill,
+    Rehash,
+    Compact,
+    CapacityRejected,
+    BudgetRejected,
+    AllocationRejected,
+    StaleHandleRejected,
+}
+
+/// The producer's existing build and site identity. The semantic event carries
+/// the site and code epoch. The collector resolves that epoch within this build.
+pub struct CollectionEventSite {
+    pub build_id: [32]u8,
+    pub code_epoch_id: u32,
+    pub site_id: u32,
+    pub worker_id: u16,
+    pub subject_id: u64,
+    pub subject_gen: u64,
+}
+
+struct CollectionObservationStorage {
+    ledger: []mut OwnerResourceLedger,
+    ring: []mut ProducerRingHeader,
+    slots: []mut RtSemanticEvent,
+}
+
+/// One serialized producer borrows its existing ledger, ring header, and slots.
+/// The backing limit applies to each growth request, in bytes. The allocator
+/// owns committed and retained byte accounting.
+pub struct CollectionObserver {
+    storage: Option[CollectionObservationStorage],
+    site: CollectionEventSite,
+    backing_limit: u64,
+}
+
+impl CollectionObserver {
+    @no_alloc
+    @no_suspend
+    pub fn bind(ledger: []mut OwnerResourceLedger, ring: []mut ProducerRingHeader,
+        slots: []mut RtSemanticEvent, site: CollectionEventSite, backing_limit: u64) -> CollectionObserver {
+        assert_msg(ledger.len == 1 && ring.len == 1, "collection observer requires one ledger and ring header")
+        assert_msg(slots.len == builtin.to[i64](ring[0].capacity_slots), "collection observer ring storage mismatch")
+        return CollectionObserver {
+            storage: Some(CollectionObservationStorage { ledger: ledger, ring: ring, slots: slots }),
+            site: site, backing_limit: backing_limit,
+        }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn disabled() -> CollectionObserver {
+        return CollectionObserver {
+            storage: None, backing_limit: 0,
+            site: CollectionEventSite {
+                build_id: [0; 32], code_epoch_id: 0, site_id: 0, worker_id: 0,
+                subject_id: 0, subject_gen: 0,
+            },
+        }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn enabled(self) -> bool { return self.storage.is_some() }
+
+    @no_alloc
+    @no_suspend
+    pub fn site(self) -> CollectionEventSite { return self.site }
+
+    @no_alloc
+    @no_suspend
+    pub fn begin(self) -> u64 {
+        if !self.enabled() { return 0 }
+        return unsafe { keel_monotonic_now_ns() }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn permits_backing(self, count: i64, stride: i64) -> bool {
+        if !self.enabled() { return true }
+        if count < 0 || stride <= 0 { return false }
+        return builtin.bitcast[u64](count) <= self.backing_limit / builtin.bitcast[u64](stride)
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn permits_elements[T](self, count: i64) -> bool {
+        return self.permits_backing(count, contiguous_stride[T]())
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn complete(self, operation: CollectionResourceOp, started_ns: u64) {
+        if !self.enabled() { return }
+        let now = unsafe { keel_monotonic_now_ns() }
+        let elapsed = if now >= started_ns { now - started_ns } else { 0 }
+        self.publish(operation, now, elapsed)
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn reject(self, operation: CollectionResourceOp) {
+        if !self.enabled() { return }
+        self.publish(operation, unsafe { keel_monotonic_now_ns() }, 0)
+    }
+
+    @no_alloc
+    @no_suspend
+    fn publish(self, operation: CollectionResourceOp, now: u64, elapsed: u64) {
+        let storage = match self.storage {
+            Some(storage) => storage,
+            None => { return },
+        }
+        let accounted = advance_retained_integral(storage.ledger[0], now)
+        let ledger = account_pause_duration(accounted, elapsed)
+        storage.ledger[0] = ledger
+        let admitted = try_publish_ring_slot(storage.ring[0], PrivacyClass.SafeMetadata, false)
+        if admitted.admitted {
+            let site = self.site
+            let mut event = make_semantic_event(admitted.assigned_seq, now, site.site_id, site.worker_id,
+                SemanticEventFamily.ResourceOwnership, SemanticEventOp.ResourceBindOwner, PrivacyClass.SafeMetadata,
+                site.code_epoch_id, site.subject_id, site.subject_gen, ledger.owner_id, elapsed)
+            // Flags carry the collection operation inside the owner-attributed event.
+            event.flags = collection_resource_op_code(operation)
+            storage.slots[builtin.to[i64](admitted.slot_index)] = event
+        }
+        storage.ring[0] = admitted.ring
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn collection_resource_op_code(operation: CollectionResourceOp) -> u8 {
+    return match operation {
+        CollectionResourceOp.Grow => 1,
+        CollectionResourceOp.Spill => 2,
+        CollectionResourceOp.Rehash => 3,
+        CollectionResourceOp.Compact => 4,
+        CollectionResourceOp.CapacityRejected => 5,
+        CollectionResourceOp.BudgetRejected => 6,
+        CollectionResourceOp.AllocationRejected => 7,
+        CollectionResourceOp.StaleHandleRejected => 8,
+    }
+}
+
+@no_suspend
+fn reserve_observed_storage(buffer: TypedBuffer, needed: i64, stride: i64,
+    observer: CollectionObserver) -> Result[void, CollectionErrorKind] {
+    if needed < 0 { return Err(CollectionErrorKind.IndexOutOfRange) }
+    if !observer.enabled() {
+        if unsafe { keel_typed_buf_reserve(buffer, needed) } == 0 {
+            return Err(CollectionErrorKind.AllocationFailed)
+        }
+        return Ok(void)
+    }
+    let current = unsafe { keel_typed_buf_cap(buffer) }
+    if needed <= current { return Ok(void) }
+    // Match the typed-buffer runtime's geometric growth when testing the backing limit.
+    let zero: usize = 0
+    let native_max = builtin.to[u64](~zero)
+    let byte_max: u64 = if native_max < 9223372036854775807 { native_max } else { 9223372036854775807 }
+    let capacity_max = byte_max / builtin.lossy_to[u64](stride)
+    let old = builtin.lossy_to[u64](current)
+    if builtin.lossy_to[u64](needed) > capacity_max {
+        observer.reject(CollectionResourceOp.CapacityRejected)
+        return Err(CollectionErrorKind.CapacityExceeded)
+    }
+    let predicted = if old <= capacity_max / 2 && needed < current * 2 { current * 2 } else { needed }
+    if !observer.permits_backing(predicted, stride) {
+        observer.reject(CollectionResourceOp.BudgetRejected)
+        return Err(CollectionErrorKind.BudgetExceeded)
+    }
+
+    let started = observer.begin()
+    if unsafe { keel_typed_buf_reserve(buffer, needed) } == 0 {
+        observer.reject(CollectionResourceOp.AllocationRejected)
+        return Err(CollectionErrorKind.AllocationFailed)
+    }
+    observer.complete(CollectionResourceOp.Grow, started)
+    return Ok(void)
+}

@@ -13,6 +13,15 @@ extern "C" fn keel_typed_buf_iter_begin(buffer: TypedBuffer) -> void
 @no_suspend
 extern "C" fn keel_typed_buf_iter_end(buffer: TypedBuffer) -> void
 
+@no_alloc
+@no_suspend
+fn vec_push_capacity(count: i64, capacity: i64) -> i64 {
+    let doubled = if capacity <= 0 { 8 } else {
+        if capacity > 4611686018427387903 { count + 1 } else { capacity * 2 }
+    }
+    return if doubled > count { doubled } else { count + 1 }
+}
+
 // Elements live in one aligned contiguous allocation. Growth preserves all
 // initialized elements. With mem scoped to an arena, both the header and its
 // storage belong to that arena and destroy/release becomes a no-op.
@@ -76,6 +85,7 @@ impl[T] Vec[T] {
         return if self.handle == 0 { 0 } else { unsafe { ptr_load[i64](self.handle, 1) } }
     }
 
+    @no_alloc
     @no_suspend
     pub fn capacity(self) -> i64 {
         return unsafe { keel_typed_buf_cap(self.handle) }
@@ -114,6 +124,12 @@ impl[T] Vec[T] {
         return unsafe { keel_typed_buf_reserve(self.handle, needed) } != 0
     }
 
+    /// Reserve backing storage with explicit owner-attributed diagnostics.
+    @no_suspend
+    pub fn reserve_observed(self, needed: i64, observer: CollectionObserver) -> Result[void, CollectionErrorKind] {
+        return reserve_observed_storage(self.handle, needed, contiguous_stride[T](), observer)
+    }
+
     /// COL-00 / COL-06: Overflow-checked `reserve_additional(additional)` ensuring
     /// at least `len + additional` total slots without trapping on arithmetic overflow
     /// or allocator rejection.
@@ -146,6 +162,7 @@ impl[T] Vec[T] {
         return unsafe { ptr_load[T](ptr_load[i64](self.handle, 0), index) }
     }
 
+    @no_alloc
     @no_suspend
     fn write(self, index: i64, value: T) -> void {
         unsafe { ptr_store[T](ptr_load[i64](self.handle, 0), index, value) }
@@ -179,10 +196,7 @@ impl[T] Vec[T] {
         let index = self.len()
         let cap = self.capacity()
         if index >= cap {
-            let doubled = if cap <= 0 { 8 } else {
-                if cap > 4611686018427387903 { index + 1 } else { cap * 2 }
-            }
-            let next = if doubled > index { doubled } else { index + 1 }
+            let next = vec_push_capacity(index, cap)
             if unsafe { keel_typed_buf_reserve(self.handle, next) } == 0 {
                 return Err(CapacityRejected[T] {
                     kind: CollectionErrorKind.AllocationFailed,
@@ -195,10 +209,34 @@ impl[T] Vec[T] {
         return Ok(void)
     }
 
+    /// Fallible push that reports an actual growth or rejection to the observer.
+    @no_suspend
+    pub fn try_push_observed(self, value: T, observer: CollectionObserver) -> Result[void, CapacityRejected[T]] {
+        if !observer.enabled() { return self.try_push(value) }
+        let count = self.len()
+        let cap = self.capacity()
+        if count >= cap {
+            let needed = vec_push_capacity(count, cap)
+            self.reserve_observed(needed, observer) catch kind {
+                return Err(CapacityRejected[T] { kind: kind, value: value })
+            }
+        }
+        return self.push_reserved(value)
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn push_reserved_observed(self, value: T, observer: CollectionObserver) -> Result[void, CapacityRejected[T]] {
+        let outcome = self.push_reserved(value)
+        if outcome.is_err() { observer.reject(CollectionResourceOp.CapacityRejected) }
+        return outcome
+    }
+
     /// COL-00 / COL-01 / COL-06 canonical `Vec.push_reserved`:
     /// Strictly prohibits container backing growth (`max_allocs: 0`, zero relocation).
     /// On `len == cap`, preserves logical contents & capacity and returns `value`
     /// unconsumed inside `CapacityRejected[T]`.
+    @no_alloc
     @no_suspend
     @requires(expr: "self.handle > 0 && self.handle < 1048576 && buf_alive(self.handle)")
     @ensures(expr: "buf_alive(self.handle) && buf_cap(self.handle) == old(buf_cap(self.handle)) && buf_frame_range(self.handle, 0, old(buf_len(self.handle)))")
@@ -405,6 +443,15 @@ impl[T] Vec[T] {
             index += 1
         }
         self.destroy()
+        return compact
+    }
+
+    pub fn shrink_to_fit_observed(self, observer: CollectionObserver) -> Vec[T] {
+        if !observer.enabled() { return self.shrink_to_fit() }
+        if self.capacity() <= self.len() { return self }
+        let started = observer.begin()
+        let compact = self.shrink_to_fit()
+        observer.complete(CollectionResourceOp.Compact, started)
         return compact
     }
 

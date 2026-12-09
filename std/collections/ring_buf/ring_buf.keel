@@ -5,11 +5,12 @@ package std.collections.ring_buf
 import std.bytes.{Bytes}
 import std.contracts.math.{requires, ensures, proves, complexity}
 import std.collections.{
-    CapacityRejected, CollectionErrorKind, CollectionResourceStats, DequeSliceRanges,
+    CapacityRejected, CollectionErrorKind, CollectionObserver, CollectionResourceOp, CollectionResourceStats, DequeSliceRanges,
     ReplaceRejected, Vec, circular_slice_ranges,
 }
 
 extern "C" fn keel_typed_buf_create(elem_size: i64, elem_align: i64, initial_cap: i64) -> i64
+@no_alloc
 @no_suspend
 extern "C" fn keel_typed_buf_data(buffer: i64) -> i64
 extern "C" fn keel_typed_buf_destroy(buffer: i64) -> void
@@ -53,6 +54,7 @@ fn ring_storage_read[T](handle: i64, index: i64) -> T {
     return unsafe { ptr_load[T](keel_typed_buf_data(handle), index) }
 }
 
+@no_alloc
 @no_suspend
 @requires(expr: "handle > 0 && handle < 1048576 && buf_alive(handle) && index >= 0 && index < buf_cap(handle)")
 @ensures(expr: "buf_at(handle, index) == value && buf_init(handle, index)")
@@ -61,6 +63,7 @@ fn ring_storage_write[T](handle: i64, index: i64, value: T) -> void {
     unsafe { ptr_store[T](keel_typed_buf_data(handle), index, value) }
 }
 
+@no_alloc
 @no_suspend
 @requires(expr: "state.capacity >= 0 && state.head >= 0 && index >= 0 && state.head <= 2147483647 && index <= 2147483647")
 @ensures(expr: "(state.capacity == 0 ==> result == 0) && (state.capacity > 0 ==> (result >= 0 && result < state.capacity))")
@@ -74,6 +77,7 @@ fn ring_physical(state: RingState, index: i64) -> i64 {
 }
 
 /// COL-08 pure step helper for `RingBuf.push` capacity rejection & wrap safety.
+@no_alloc
 @no_suspend
 @requires(expr: "capacity >= 0 && head >= 0 && (capacity == 0 || head < capacity) && length >= 0 && length <= capacity")
 @ensures(expr: "(length >= capacity ==> !result) && (length < capacity ==> result)")
@@ -89,6 +93,7 @@ fn ring_read[T](state: RingState, index: i64) -> T {
     return ring_storage_read[T](state.storage, ring_physical(state, index))
 }
 
+@no_alloc
 @no_suspend
 fn ring_write[T](state: RingState, index: i64, value: T) -> void {
     ring_storage_write[T](state.storage, ring_physical(state, index), value)
@@ -126,11 +131,13 @@ impl[T] RingBuf[T] {
         return RingBuf[T].with_capacity(capacity)
     }
 
+    @no_alloc
     @no_suspend
     fn state(self) -> RingState {
         return unsafe { *self.header_state }
     }
 
+    @no_alloc
     @no_suspend
     fn store(self, state: RingState) -> void {
         unsafe { *self.header_state = state }
@@ -166,6 +173,7 @@ impl[T] RingBuf[T] {
     /// COL-00 / COL-01 / COL-08 canonical `RingBuf.push`:
     /// Fixed capacity (never grows, never waits, never drops silently).
     /// When full (including `capacity == 0`), returns unconsumed `value` via `CapacityRejected[T]`.
+    @no_alloc
     @no_suspend
     pub fn push(self, value: T) -> Result[void, CapacityRejected[T]] {
         let mut state = self.state()
@@ -179,6 +187,14 @@ impl[T] RingBuf[T] {
         state.length += 1
         self.store(state)
         return Ok(void)
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn push_observed(self, value: T, observer: CollectionObserver) -> Result[void, CapacityRejected[T]] {
+        let outcome = self.push(value)
+        if outcome.is_err() { observer.reject(CollectionResourceOp.CapacityRejected) }
+        return outcome
     }
 
     @no_suspend

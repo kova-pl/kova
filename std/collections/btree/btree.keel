@@ -11,7 +11,7 @@ import std.contracts.collections.{spec_ord_laws}
 import std.contracts.math.{requires, ensures, proves, complexity}
 
 import std.collections.{
-    CollectionErrorKind, ReplaceRejected, StableKey, UpsertReplaced, Vec,
+    CapacityRejected, CollectionErrorKind, CollectionObserver, ReplaceRejected, StableKey, UpsertReplaced, Vec,
 }
 
 @ensures(expr: "result == 3 && result >= 1")
@@ -438,10 +438,9 @@ impl[K: BTreeKey, V] BTreeMap[K, V] {
         self.store_node(node_index, node)
     }
 
-    // Returns the previous value when the key was already present.
-    pub fn insert(mut self, key: K, value: V) -> Option[V] {
-        let root = self.root()
-        let root_full = self.node_at(root).keys.len() == btree_max_keys()
+    // Before allocating or splitting, either update an existing value or
+    // report the number of fresh slots needed on this insertion path.
+    fn prepare_insert(mut self, key: K, value: V, root: i64, root_full: bool) -> (Option[V], i64) {
         let mut needed = if root_full { 1 } else { 0 }
         let mut index = root
         while true {
@@ -451,7 +450,7 @@ impl[K: BTreeKey, V] BTreeMap[K, V] {
                 let previous = node.values.index_get(position)
                 node.values.index_set(position, value)
                 self.nodes.index_set(index, node)
-                return Some(previous)
+                return (Some(previous), 0)
             }
             if node.keys.len() == btree_max_keys() {
                 needed += 1
@@ -462,11 +461,10 @@ impl[K: BTreeKey, V] BTreeMap[K, V] {
 
         // A full node on the search path needs one sibling. A full root
         // also needs a new parent. Reserve before touching any live node.
-        let additional = needed - self.state.index_get(0).free_count
-        if additional > 0 {
-            assert_msg(self.nodes.try_reserve(self.nodes.len() + additional),
-                "BTreeMap split allocation failed")
-        }
+        return (None, needed - self.state.index_get(0).free_count)
+    }
+
+    fn insert_prepared(mut self, root: i64, root_full: bool, key: K, value: V) {
         if root_full {
             let next_root = self.allocate_node(false)
             let mut node = self.node_at(next_root)
@@ -477,7 +475,36 @@ impl[K: BTreeKey, V] BTreeMap[K, V] {
         }
         self.insert_non_full(self.root(), key, value)
         self.set_len(self.len() + 1)
+    }
+
+    // Returns the previous value when the key was already present.
+    pub fn insert(mut self, key: K, value: V) -> Option[V] {
+        let root = self.root()
+        let root_full = self.node_at(root).keys.len() == btree_max_keys()
+        let (previous, needed) = self.prepare_insert(key, value, root, root_full)
+        if previous.is_some() { return previous }
+        if needed > 0 {
+            assert_msg(self.nodes.try_reserve(self.nodes.len() + needed), "BTreeMap split allocation failed")
+        }
+        self.insert_prepared(root, root_full, key, value)
         return None
+    }
+
+    /// Attribute backing-node growth, including a rejected split reservation.
+    pub fn insert_observed(mut self, key: K, value: V, observer: CollectionObserver) -> Result[Option[V], CapacityRejected[BTreeEntryView[K, V]]] {
+        let root = self.root()
+        let root_full = self.node_at(root).keys.len() == btree_max_keys()
+        let (previous, needed) = self.prepare_insert(key, value, root, root_full)
+        if previous.is_some() { return Ok(previous) }
+        if needed > 0 {
+            self.nodes.reserve_observed(self.nodes.len() + needed, observer) catch kind {
+                return Err(CapacityRejected[BTreeEntryView[K, V]] {
+                    kind: kind, value: BTreeEntryView[K, V] { key: key, value: value },
+                })
+            }
+        }
+        self.insert_prepared(root, root_full, key, value)
+        return Ok(None)
     }
 
     /// COL-01 / COL-12 `upsert`: updates an equal key in place while keeping the
