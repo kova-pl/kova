@@ -159,7 +159,7 @@ class EscalationTests(unittest.TestCase):
     def test_pr_previous_full_lane_paths_use_fast_linux(self):
         for path in (
             ".github/workflows/ci.yml", ".github/CODEOWNERS", "CMakeLists.txt", "CMakePresets.json",
-            "cmake/sdk.cmake", "bootstrap/seed.bc", "toolchain-sdk.lock.json",
+            "cmake/sdk.cmake", "bootstrap/seed.bc",
             "scripts/fetch_toolchain_sdk.py", "scripts/setup_sdk.sh", "scripts/ci_escalation.py",
             "scripts/gen_backend_rsp.py", "scripts/native_sdk_pack.py", "scripts/verify_bootstrap.sh",
             "scripts/check_rt_abi_parity.py", "sdk/linux.lock", "native/llvm_bridge.cpp", "include/abi.h",
@@ -174,6 +174,14 @@ class EscalationTests(unittest.TestCase):
                 self.assert_lane(self.run_cli(
                     "--event-name", "pull_request", "docs/guide.md", "std/io.keel", path,
                 ), "fast_linux", cold_seed=bool(matched), matched=matched)
+
+    def test_toolchain_lockfile_changes_require_full_ci_and_cold_seed(self):
+        for path in ("toolchain-sdk.lock.json", "toolchain-host-tools.lock.json"):
+            with self.subTest(path=path):
+                self.assert_lane(
+                    self.run_cli("--event-name", "pull_request", "docs/guide.md", path),
+                    "full", cold_seed=True, matched=[path],
+                )
 
     def test_git_diff_includes_rename_source_and_paths_with_spaces(self):
         with tempfile.TemporaryDirectory() as temp:
