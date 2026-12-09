@@ -182,7 +182,12 @@ class AtomicCacheTest(unittest.TestCase):
             action, blob = self.seed("pressure", b"p" * 8192)
         env = {**self.env, "KOVA_CACHE_GC_INTERVAL_SECONDS": "0", "KOVA_CACHE_MAX_BYTES": "100",
                "KOVA_CACHE_TARGET_BYTES": "0"}
-        self.assertEqual(self.run_harness("hit", "pressure", env=env), "miss")
+        source = self.work / "main.keel"
+        source.write_text("fn main() -> i64 { return 0 }\n")
+        self.invoke([self.compiler, "build", source, "--opt=0", "-o", self.work / "program"], env=env)
+        deadline = time.monotonic() + 15
+        while (action.exists() or blob.exists()) and time.monotonic() < deadline:
+            time.sleep(0.01)
         self.assertFalse(action.exists() or blob.exists())
 
     def test_four_newest_abi_generation_roots_keep_transitive_objects(self):

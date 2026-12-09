@@ -5,8 +5,11 @@ import std.text.{ends_with, starts_with}
 
 const CACHE_GC_LOCK: String = "gc.lock"
 const CACHE_GC_STAMP: String = "cas/v2/gc.stamp"
+const CACHE_GC_LAUNCH: String = "cas/v2/gc.launch"
 const CACHE_GC_GENERATIONS: String = "cas/v2/generations"
 const CACHE_GC_TMP: String = "cas/v2/tmp"
+struct HostCacheGcQueue { arena: ArenaMgr, roots: Vec[String] }
+const CACHE_GC_QUEUE: Key[HostCacheGcQueue] = Key[HostCacheGcQueue] {}
 
 struct HostCacheGcOptions {
     high: i64, low: i64, free: i64, stale: i64, age: Option[i64],
@@ -36,15 +39,46 @@ fn host_cache_gc_seconds(stamp: i64) -> i64 {
     return if host_os() == "windows" { stamp / 10000000 - 11644473600 } else { stamp / 1000000000 }
 }
 
-fn host_cache_gc_due(root: String, interval: i64) -> bool {
-    let stamp = host_file_stamp(path_join(root, CACHE_GC_STAMP))
+fn host_cache_gc_due(root: String, interval: i64, path: String) -> bool {
+    let stamp = host_file_stamp(path_join(root, path))
     return interval == 0 || stamp == 0 || host_cache_gc_now() - host_cache_gc_seconds(stamp) >= interval
 }
 
-fn host_cache_gc_opportunistic(root: String, fs: BuildCacheFs) {
+fn host_cache_gc_queue(root: String) {
+    let queue = context.get(CACHE_GC_QUEUE) ?? { return }
+    for path in queue.roots { if path == root { return } }
+    with (mem: queue.arena) { queue.roots.push(root + "") }
+}
+
+fn host_cache_gc_launch(roots: Vec[String], compiler: String) {
+    if compiler == "" { return }
     let interval = host_cache_gc_limit("KOVA_CACHE_GC_INTERVAL_SECONDS", None, 300, true) catch { return }
-    if !host_cache_gc_due(root, interval) { return }
+    for root in roots {
+        if !host_cache_gc_due(root, interval, CACHE_GC_STAMP) || !host_cache_gc_due(root, interval, CACHE_GC_LAUNCH) { continue }
+        let fs = BuildCacheFs.open(root) catch { continue }
+        defer fs.destroy()
+        let guard = unsafe { keel_fs_os_cache_lock(fs.handle, "gc.schedule", 1) }
+        if guard == 0 { continue }
+        defer { unsafe { keel_rt_host_unlock_file(guard) } }
+        if !host_cache_gc_due(root, interval, CACHE_GC_LAUNCH) { continue }
+        fs.mkdir_all("cas/v2") catch { continue }
+        fs.write_atomic(CACHE_GC_LAUNCH, "") catch { continue }
+        let args = Vec[String].new()
+        defer args.destroy()
+        args.push("__internal_cache_gc")
+        args.push(root)
+        let env = Vec[HpsEnvironment].new()
+        defer env.destroy()
+        let _ = hps_start(compiler, "", args, env, true)
+    }
+}
+
+fn host_cache_gc_opportunistic(root: String) {
+    let interval = host_cache_gc_limit("KOVA_CACHE_GC_INTERVAL_SECONDS", None, 300, true) catch { return }
+    if !host_cache_gc_due(root, interval, CACHE_GC_STAMP) { return }
     let options = host_cache_gc_options(None, None, None, None, None) catch { return }
+    let fs = BuildCacheFs.open(root) catch { return }
+    defer fs.destroy()
     host_cache_gc_run(fs, root, options, false, Some(interval))
 }
 
@@ -234,7 +268,7 @@ fn host_cache_gc_run(fs: BuildCacheFs, root: String, options: HostCacheGcOptions
     let lock = unsafe { keel_fs_os_cache_lock(fs.handle, CACHE_GC_LOCK, 1) }
     if lock == 0 { return }
     defer { unsafe { keel_rt_host_unlock_file(lock) } }
-    if let Some(seconds) = interval { if !host_cache_gc_due(root, seconds) { return } }
+    if let Some(seconds) = interval { if !host_cache_gc_due(root, seconds, CACHE_GC_STAMP) { return } }
     let pin = unsafe { keel_fs_os_cache_lock(fs.handle, BUILD_CACHE_PIN, 1) }
     if pin == 0 { return }
     defer { unsafe { keel_rt_host_unlock_file(pin) } }

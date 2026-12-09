@@ -46,21 +46,33 @@ fn main() -> i64 {
     let arena = ArenaMgr.create(9223372036854775807)
     defer arena.destroy()
     return with (mem: arena) {
+        if argc == 3 && argv.index_get(1) == "__internal_cache_gc" {
+            host_cache_gc_opportunistic(argv.index_get(2))
+            return 0
+        }
         if let Some(status) = host_obs_cli(argv) { return status }
         if argv.len() > 1 && argv.index_get(1) == "tidy" {
             let args = hps_argv(2)
             defer args.destroy()
             return host_run_tidy(args)
         }
-        hcd_with_hooks(hcb_hooks(), || {
-            return hac_with_backend(hcb_artifact_backend(), || {
-                return stage1_frontend(|| {
-                    return driver_main_with_compiler(argv, services, Some(DriverExecutable {
-                        compile: stage1_dispatch_compiler, analyze_overlay: stage1_lint_analysis,
-                        fetch: stage1_fetch, lsp: driver_lsp_run_stdio,
-                    }))
+        let gc_roots = Vec[String].new()
+        defer gc_roots.destroy()
+        defer {
+            if !gc_roots.is_empty() { host_cache_gc_launch(gc_roots, hcd_compiler_path()) }
+        }
+        let gc_queue = HostCacheGcQueue { arena: arena, roots: gc_roots }
+        with (CACHE_GC_QUEUE: gc_queue) {
+            hcd_with_hooks(hcb_hooks(), || {
+                return hac_with_backend(hcb_artifact_backend(), || {
+                    return stage1_frontend(|| {
+                        return driver_main_with_compiler(argv, services, Some(DriverExecutable {
+                            compile: stage1_dispatch_compiler, analyze_overlay: stage1_lint_analysis,
+                            fetch: stage1_fetch, lsp: driver_lsp_run_stdio,
+                        }))
+                    })
                 })
             })
-        })
+        }
     }
 }
