@@ -245,6 +245,32 @@ fn main() {
         self.source("main.keel", prelude + "impl dep.Measure for dep.Value {}\n")
         self.kova("check", "main.keel", error="trait or nominal receiver must be defined in the current package")
 
+    def test_struct_dyn_dispatch_survives_metadata(self):
+        self.package_artifact("dep", """\
+@qualified_imports
+package dep
+pub trait Measure {
+    fn measure(self, offset: i64) -> i64
+    fn add(mut self, amount: i64)
+}
+pub struct Value { pub number: i64 }
+impl Measure for Value {
+    pub fn measure(self, offset: i64) -> i64 { return self.number + offset }
+    pub fn add(mut self, amount: i64) { self.number = self.number + amount }
+}
+""", object_file=True)
+        self.source("main.keel", """\
+@qualified_imports
+package consumer
+import dep
+fn main() {
+    let mut erased: dyn dep.Measure = dep.Value { number: 30 }
+    erased.add(10)
+    print_i64(erased.measure(2))
+}
+""")
+        self.assertEqual(self.kova("run", "main.keel", "--link-lib=dep.o").stdout.strip(), "42")
+
     def test_transparent_reexport_and_opaque_newtype(self):
         a = self.package_artifact("a", """\
 @qualified_imports
