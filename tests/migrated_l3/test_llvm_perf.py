@@ -194,10 +194,8 @@ fn main() -> i64 {
 }
 """
 
-# This fixture inspects IR only. Bind KEY directly to exercise the same
-# context lookup pass without pulling in the task runtime.
+# Built-in evidence exercises read hoisting independently of task locals.
 CONTEXT = r"""
-const KEY: Key[i64] = Key[i64] {}
 @no_suspend
 fn step(acc: i64, value: i64, i: i64) -> i64 {
     return acc.wrapping_add(value) ^ i
@@ -207,7 +205,7 @@ fn step(acc: i64, value: i64, i: i64) -> i64 {
 fn contextual(limit: i64, seed: i64) -> i64 {
     let mut acc = seed
     for i in 0..limit {
-        let Some(value) = context.get(KEY) else { return -1 }
+        let Some(value) = context.budget else { return -1 }
         acc = step(acc, value, i)
     }
     return acc
@@ -218,14 +216,14 @@ fn trap_first(limit: i64, shift: i64) -> i64 {
     let mut acc = 1
     for i in 0..limit {
         let next = acc << shift
-        let Some(value) = context.get(KEY) else { return -1 }
+        let Some(value) = context.budget else { return -1 }
         acc = next ^ value
     }
     return acc
 }
 fn main() -> i64 {
     assert_eq(trap_first(0, 64), 1)
-    with (KEY: 5) { assert_eq(contextual(4, 7), 31) }
+    with (budget: 5) { assert_eq(contextual(4, 7), 31) }
     return 0
 }
 """
@@ -572,9 +570,9 @@ def check_invariant_and_context_hoisting(compiler, work):
     source = write(work, "context.keel", CONTEXT)
     ir = checked(compiler, "check", source, "-O3", "--emit-llvm").decode()
     body = function_body(ir, "@keel_fn_contextual")
-    lookup = next((block for block in body.split("\n\n") if "@keel_ctx_get" in block), "")
+    lookup = next((block for block in body.split("\n\n") if "@keel_evidence_manager_get" in block), "")
     assert lookup and "phi " not in lookup, body
-    assert body.count("call ptr @keel_ctx_get") == 1, body
+    assert body.count("call ptr @keel_evidence_manager_get") == 1, body
     executable = work / ("context" + EXE)
     build_source(compiler, source, executable, 3)
     assert checked(executable) == b""

@@ -38,7 +38,7 @@ def backend_libraries(response):
 
 
 def compiler_fixture(compiler, build, work, name):
-    stage1 = work / "stage1"
+    stage1 = work / "compiler"
     shutil.copytree(ROOT / "compiler", stage1)
     for tree in ("std", "runtime", "x"):
         shutil.copytree(ROOT / tree, work / tree)
@@ -46,8 +46,12 @@ def compiler_fixture(compiler, build, work, name):
     entry = stage1 / name
     shutil.copyfile(source, entry)
     response = build / "keel_backend_libs.rsp"
+    if not response.is_file():
+        response = build.parent / response.name
+    response = Path(os.environ.get("KEEL_BACKEND_RSP", response)).resolve()
     env = {**os.environ, "KEEL_BACKEND_RSP": str(response),
-           "KEEL_INSTALLED_ROOT": str(work), "KEEL_STD_DIR": str(work / "std")}
+           "KEEL_INSTALLED_ROOT": str(work), "KEEL_STD_DIR": str(work / "std"),
+           "KOVA_STD_DIR": str(work / "std")}
     expectation = source.with_suffix(".stdout")
     if expectation.is_file():
         actual = invoke(compiler, ["run", entry], stage1, env=env).replace("\r\n", "\n")

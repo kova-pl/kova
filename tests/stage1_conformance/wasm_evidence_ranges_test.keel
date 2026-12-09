@@ -1,0 +1,55 @@
+package kova_stage1
+
+import llvm_ir_lower
+import std.mem.{ArenaMgr}
+import std.text.{contains}
+
+fn lil_evidence_target_options(kind: u32) -> LilLowerOptions {
+    let target = if kind == 2 {
+        LilTarget { kind: kind, triple: "wasm32-unknown-unknown",
+            data_layout: "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20" }
+    } else if kind == 3 {
+        LilTarget { kind: kind, triple: "wasm64-unknown-unknown",
+            data_layout: "e-m:e-p:64:64-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20" }
+    } else {
+        LilTarget { kind: kind, triple: "arm64-apple-macosx13.0.0",
+            data_layout: "e-m:o-i64:64-i128:128-n32:64-S128-Fn32" }
+    }
+    return LilLowerOptions { target: target, entry: true, line_tables: false,
+        optimized: false, split_dwarf_name: "" }
+}
+
+fn lil_evidence_ranges_checks() {
+    let invalid = "KIR 2\n" +
+        "FN manager opt:i64\nRET (ctx_get 4611686018427387904 i64)\nENDFN\n" +
+        "FN evidence opt:i64\nRET (evidence_get 11 i64)\nENDFN\n"
+    let valid = "KIR 2\n" +
+        "FN manager opt:i64\nRET (ctx_get 11 i64)\nENDFN\n" +
+        "FN evidence opt:i64\nRET (evidence_get 4611686018427387904 i64)\nENDFN\n"
+
+    let native = lil_lower_module_to_ll(invalid, lil_evidence_target_options(1))
+    assert_msg(native.diagnostic == "", native.diagnostic)
+    assert(contains(native.ll, "@keel_evidence_manager_get(i64 4611686018427387904)"))
+    assert(contains(native.ll, "@keel_evidence_compiler_get(i64 11)"))
+
+    for kind in 2..4 {
+        let target = builtin.truncate[u32](kind)
+        let rejected = lil_lower_module_to_ll(invalid, lil_evidence_target_options(target))
+        assert_msg(rejected.diagnostic == "", rejected.diagnostic)
+        // Wasm folds the lookups that the native readers return as None.
+        assert(!contains(rejected.ll, "@keel_scope_get"))
+        assert(contains(rejected.ll, "zeroinitializer"))
+
+        let accepted = lil_lower_module_to_ll(valid, lil_evidence_target_options(target))
+        assert_msg(accepted.diagnostic == "", accepted.diagnostic)
+        assert(contains(accepted.ll, "@keel_scope_get(i64 11)"))
+        assert(contains(accepted.ll, "@keel_scope_get(i64 4611686018427387904)"))
+    }
+}
+
+@test("Wasm context and evidence lookups honor native ID ranges")
+fn lil_evidence_ranges_test() {
+    let arena = ArenaMgr.create(67108864)
+    defer arena.destroy()
+    with (mem: arena) { lil_evidence_ranges_checks() }
+}

@@ -5,6 +5,7 @@
 #include "keel/runtime/rt_conc.h"
 #include "keel/runtime/rt_types.h"
 #include "rt_sched_sync_internal.h"
+#include "rt_task_local_internal.h"
 #include "rt_stackless_internal.h"
 #include "../obs/carrier_heartbeat.h"
 #include "../obs/task_envelope.h"
@@ -282,6 +283,7 @@ struct keel_exec_rec {
     keel_task_envelope_64b_t envelope;
     keel_wake_target_t* episode;
     keel_context_frame_t root_frame;
+    struct keel_cancel_owner* inherited_cancel;
     keel_context_frame_t* frame;
     keel_stack_pool_t* pool;
     keel_stack_t* stack;
@@ -292,6 +294,7 @@ struct keel_exec_rec {
     void* observer_arg;
     keel_cleanup_node_t* cleanup_top;
     keel_scope_stacks_t* scopes;
+    keel_task_local_t* task_local;
     keel_isolation_state_t isolation;
     keel_wake_target_t park_target;
     /* Tier 3 home-worker fixed-VA freeze state. */
@@ -325,6 +328,12 @@ static KEEL_THREAD_LOCAL keel_exec_rec_t* bound_rec;
 static KEEL_THREAD_LOCAL keel_task_envelope_64b_t thread_envelope;
 static KEEL_THREAD_LOCAL keel_task_envelope_64b_t* active_envelope;
 static keel_exec_rec_t* thread_root(void);
+
+keel_task_local_t** keel_task_local_current(void) {
+    keel_task_local_t** stackless = keel_stackless_task_local_slot();
+    if (stackless) return stackless;
+    return &(bound_rec ? bound_rec : thread_root())->task_local;
+}
 
 typedef struct {
     _Atomic uint64_t remaining;
@@ -484,6 +493,8 @@ void keel_exec_release(keel_exec_rec_t* rec) {
     if (!rec->coroutine) keel_os_cond_destroy(&rec->thread_cond);
     keel_os_mutex_destroy(&rec->gate);
     free(rec->scopes);
+    keel_cancel_owner_release(rec->inherited_cancel);
+    keel_task_local_release(rec->task_local);
     keel_task_envelope_release(&rec->envelope);
     keel_task_aligned_free(rec);
 }
@@ -628,6 +639,11 @@ void keel_cancel_shield_leave(uint64_t prev_deadline_ns) {
 
 keel_cancel_state_t* keel_task_ambient_cancel(void) {
     return bound_rec && bound_rec->cancel_shield_depth ? NULL : keel_current_frame()->cancel_state;
+}
+
+uint64_t keel_task_deadline_ns(void) {
+    const keel_cancel_state_t* cancel = keel_task_io_cancel();
+    return cancel && cancel->deadline_ns > 0 ? (uint64_t)cancel->deadline_ns : 0;
 }
 
 keel_cancel_state_t* keel_task_io_cancel(void) {
@@ -1055,10 +1071,12 @@ static keel_exec_rec_t* exec_create(bool coroutine, keel_coro_fn_t fn, void* arg
     keel_exec_rec_t* rec = exec_alloc(coroutine, recycled);
     if (!rec) return NULL;
     rec->envelope = keel_task_envelope_inherit(current_task_envelope());
+    rec->task_local = keel_task_local_retain(*keel_task_local_current());
     rec->machine.coro.fn = fn;
     rec->machine.coro.arg = arg;
     const keel_context_frame_t* parent = keel_current_frame();
     rec->root_frame = *parent;
+    rec->inherited_cancel = keel_cancel_owner_retain(parent->cancel_state);
     // A virtual thread can start after the parent's scoped arena is disposed.
     if (coroutine) rec->root_frame.mem_mgr = NULL;
     rec->root_frame.shared_write_lock_depth = 0;
@@ -1195,6 +1213,10 @@ void keel_exec_recycle(keel_exec_rec_t* rec, keel_exec_cache_t* cache) {
         return;
     }
     keel_task_envelope_release(&rec->envelope);
+    keel_task_local_release(rec->task_local);
+    rec->task_local = NULL;
+    keel_cancel_owner_release(rec->inherited_cancel);
+    rec->inherited_cancel = NULL;
     bool full;
     keel_os_mutex_lock(&cache->gate);
     keel_exec_rec_t* head = cache->head;

@@ -8,6 +8,15 @@
 extern "C" {
 #endif
 
+/* Task-local snapshots use addresses of Keel String values in ABI words.
+ * The runtime owns its copy until the binding and all inheriting tasks exit. */
+int64_t keel_task_local_create(void);
+int64_t keel_task_local_push(int64_t id, int64_t value_address);
+void keel_task_local_pop(int64_t binding);
+bool keel_task_local_get(int64_t id, int64_t out_address);
+uint64_t keel_task_deadline_ns(void);
+bool keel_task_is_cancelled(void);
+
 /* Opaque i64 handles. Creation returns zero on failure. Pass live handles of
  * the corresponding kind, and serialize destruction with all other calls.
  * Zero selects the default worker count or an unlimited task count. */
@@ -162,6 +171,16 @@ int64_t keel_fs_os_mkdir_all(int64_t fs, const char* path);
 const char* keel_fs_os_temp_dir(int64_t fs);
 int64_t keel_fs_os_write_atomic(int64_t fs, const char* path, const char* content);
 int64_t keel_fs_os_write_bytes_atomic(int64_t fs, const char* path, int64_t bytes_handle);
+int64_t keel_fs_cache_crc32(int64_t bytes_handle);
+int64_t keel_fs_os_cache_publish(int64_t fs, const char* path, const char* digest, int64_t bytes_handle);
+int64_t keel_fs_os_cache_sync_parent(int64_t fs, const char* path);
+/* Returns 1 for copy-on-write clone, 0 for a byte copy, and -1 on failure. */
+int64_t keel_fs_os_materialize(int64_t from, const char* source, int64_t to, const char* path,
+                               int64_t limit, int64_t mode);
+/* Nonblocking shared/exclusive lock. Release with keel_rt_host_unlock_file. */
+int64_t keel_fs_os_cache_lock(int64_t fs, const char* path, int64_t exclusive);
+void keel_fs_os_cache_touch(int64_t fs, const char* path, int64_t debounce_seconds);
+int64_t keel_fs_os_cache_available(int64_t fs);
 const char* keel_fs_os_read_string(int64_t fs, const char* path, int64_t max_bytes);
 int64_t keel_fs_os_exists(int64_t fs, const char* path);
 int64_t keel_fs_os_is_dir(int64_t fs, const char* path);

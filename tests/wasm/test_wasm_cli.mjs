@@ -1,8 +1,9 @@
 import assert from "node:assert/strict"
 import {spawnSync} from "node:child_process"
 import {createHash} from "node:crypto"
-import {cp, mkdtemp, readFile, readdir, rm, writeFile} from "node:fs/promises"
-import {basename, join} from "node:path"
+import {existsSync} from "node:fs"
+import {cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile} from "node:fs/promises"
+import {basename, dirname, join, resolve} from "node:path"
 import test from "node:test"
 import {fileURLToPath, pathToFileURL} from "node:url"
 import {gzipSync} from "node:zlib"
@@ -13,14 +14,15 @@ const browserTarget = "wasm32-unknown-unknown"
 const decoder = new TextDecoder()
 const hash = bytes => createHash("sha256").update(bytes).digest("hex")
 const layeredGroups = {
-  "layered-1": ["layered", "stage1ComptimeLoop", "genericHomes", "layeredCrypto"],
-  "layered-2": ["externalBase", "trappedWaker", "layeredBuffer"],
+  "layered-1": ["layered", "stage1ComptimeLoop", "genericHomes", "layeredCrypto", "projectSourceNamespace"],
+  "layered-2": ["externalBase", "trappedWaker", "layeredBuffer", "incompleteModularRuntime"],
   "layered-3": ["nestedSuspension", "selectiveLazyType", "entryResultLayouts"],
 }
 const layeredOriginalOrder = [
   "layered", "externalBase", "nestedSuspension", "stage1ComptimeLoop",
   "selectiveLazyType", "genericHomes", "entryResultLayouts", "trappedWaker",
   "layeredBuffer", "layeredCrypto",
+  "projectSourceNamespace", "incompleteModularRuntime",
 ]
 const layeredUnion = Object.values(layeredGroups).flat()
 const layeredSelection = target === "layered"
@@ -36,7 +38,8 @@ function cli(compiler, args, cwd, env = {}) {
   const result = spawnSync(compiler, args, {
     cwd, encoding: "utf8",
     env: {...process.env, TMPDIR: cwd, TMP: cwd, TEMP: cwd,
-      KEEL_GLOBAL_CACHE_DIR: join(cwd, "cas"), KEEL_LOCAL_CACHE_DIR: join(cwd, "local"), ...env},
+      KOVA_CACHE_DIR: "", KEEL_GLOBAL_CACHE_DIR: join(cwd, "cas"),
+      KEEL_LOCAL_CACHE_DIR: join(cwd, "local"), ...env},
   })
   assert.ifError(result.error)
   assert.equal(result.status, 0, `${compiler} ${args.join(" ")}\n${result.stdout}${result.stderr}`)
@@ -97,9 +100,11 @@ fn main() -> i64 {
     let bytes = Bytes.owned_with_capacity(1) catch { return 0 }
     defer bytes.destroy()
     let data = bytes.as_mut_ptr()
-    unsafe { *data = ${stage1 ? "builtin.truncate[u8](42)" : "42 as u8"} }
+    let value: u8 = 42
+    let fallback: u8 = 0
+    unsafe { *data = value }
     bytes.set_len(1)
-    return (bytes.at(0) ${stage1 ? "?? builtin.truncate[u8](0)" : "orelse 0 as u8"}) as i64
+    return (bytes.at(0) ${stage1 ? "??" : "orelse"} fallback) as i64
 }
 `)
   build(compiler, bufferSource, bufferOutput, work, [`--target=${target}`, "--wasm-chunks=single"])
@@ -163,16 +168,16 @@ async function standalonePruning(compiler, work, t) {
   t.diagnostic(`bridge-free -Oz raw/gzip bytes: ${trimmedBytes.length}/${gzipSync(trimmedBytes).length}`)
 }
 
-async function mutableIsland(compiler, work) {
+async function mutableIsland(compiler, work, stage1) {
   const source = join(work, "island.keel")
   const output = join(work, "island.wasm")
-  await writeFile(source, `import std.mem.{ArenaMgr, MutIsland}
+  await writeFile(source, `import std.mem.{${stage1 ? "ArenaMgr, " : ""}MutIsland}
 struct Box { value: i64 }
 
 fn main() -> i64 {
-    let arena = ArenaMgr.create(65536)
-    defer arena.destroy()
-    let island = MutIsland[Box, ArenaMgr].create(arena, Box { value: 19 })
+    ${stage1 ? "let arena = ArenaMgr.create(65536)\n    defer arena.destroy()" : ""}
+    let island = ${stage1 ? "MutIsland[Box, ArenaMgr].create(arena" :
+      "MutIsland[Box].create(65536"}, Box { value: 19 })
     let result = island.with_mut(|box: ref mut Box| -> i64 {
         box.value += 23
         box.value
@@ -359,13 +364,18 @@ async function layered(compiler, work, t) {
   const firstLog = build(compiler, app, out, work, args, env)
   assert.match(firstLog, /\[wasm-cache\] miss std\.json/)
   const before = await readBundle(out)
-  await runBundle(before, 42n, t)
 
-  const l0 = ["keel_rt_core", "std_core"].map(pkg => before.modules[logicalId(before, pkg)])
-  const sizes = l0.map(({bytes}) => [bytes.length, gzipSync(bytes).length])
-  const combined = sizes.reduce(([raw, gzip], [r, g]) => [raw + r, gzip + g], [0, 0])
-  assert.ok(combined[1] <= 8192, `L0 gzip: ${combined[1]}`)
-  t.diagnostic(`L0 raw/gzip bytes: runtime ${sizes[0].join("/")}, std_core ${sizes[1].join("/")}, total ${combined.join("/")}`)
+  const coreBytes = before.modules[logicalId(before, "keel_rt_core")].bytes
+  const stdBytes = before.modules[logicalId(before, "std_core")].bytes
+  const coreGzip = gzipSync(coreBytes).length
+  const stdGzip = gzipSync(stdBytes).length
+  const totalGzip = coreGzip + stdGzip
+  const budget = 8192
+  const sizeReport = `L0 raw/gzip bytes: runtime ${coreBytes.length}/${coreGzip}, std_core ${stdBytes.length}/${stdGzip}, total ${coreBytes.length + stdBytes.length}/${totalGzip} (gzip limit ${budget})`
+  t.diagnostic(sizeReport)
+  assert.ok(totalGzip <= budget, sizeReport)
+
+  await runBundle(before, 42n, t)
   const loader = await fileSizes(join(out, "keel-loader.mjs"))
   const host = await fileSizes(join(out, "keel-wasm-host.mjs"))
   assert.ok(loader[1] + host[1] < 3000, "combined loader transfer budget")
@@ -449,8 +459,15 @@ async function externalBase(compiler, work, t, stage1) {
     imports: Object.fromEntries(packages.map(pack => [pack.logical_id, pack.url])),
     preload: Object.fromEntries(packages.map(pack => [pack.logical_id, pack.preload])),
   }
+  // Simulation providers require host imports at instantiation.
+  const simulationEnv = {
+    keel_sim_cap_clock_now_ns: () => assert.fail("unexpected simulation clock call"),
+    keel_sim_cap_rng_next_u64: () => assert.fail("unexpected simulation RNG call"),
+    keel_sim_cap_invariant_fatal: () => assert.fail("unexpected simulation invariant call"),
+  }
   const baseLoader = await createLoader(mapForBase, {
     fetch: async file => new Response(baseFiles.get(file), {headers: {"Content-Type": "application/wasm"}}),
+    env: simulationEnv,
   })
   for (const pack of packages) await baseLoader.loadChunk(pack.logical_id)
   const app = join(work, "external-app")
@@ -466,8 +483,10 @@ async function externalBase(compiler, work, t, stage1) {
     assert.ok(outputFiles.includes("importmap.json"))
     assert.ok(outputFiles.filter(file => file.endsWith(".wasm")).length >= 2)
     assert.ok(outputFiles.every(file => file === "importmap.json" ||
-      (file.endsWith(".wasm") && !/^(keel_rt_|std_)/.test(file))), outputFiles.join(", "))
-    assert.doesNotMatch(stderr, /\[wasm-cache\] (hit|miss) (keel_rt_|std[._])/)
+      (file.endsWith(".wasm") && !baseFiles.has(file))), outputFiles.join(", "))
+    for (const [, name] of stderr.matchAll(/^\[wasm-cache\] (?:hit|miss) (.+)$/gm)) {
+      assert.ok(!Object.hasOwn(manifest.packages, name), stderr)
+    }
     const map = JSON.parse(await readFile(join(out, "importmap.json")))
     const external = Object.fromEntries(Object.entries(map.imports).filter(([, url]) => url.startsWith(baseURL)))
     for (const pkg of ["keel_rt_core", "std_core", standard])
@@ -476,6 +495,7 @@ async function externalBase(compiler, work, t, stage1) {
     const requested = new Set()
     const loader = await createLoader(map, {
       baseURL: `https://app.example/${version}/importmap.json`,
+      env: simulationEnv,
       async fetch(url, {integrity}) {
         const file = url.pathname.split("/").at(-1)
         const isStatic = url.origin === new URL(baseURL).origin
@@ -534,20 +554,22 @@ fn main() -> i64 {
   t.diagnostic(`immutable base: ${packages.length} packs, ${Object.keys(v1.external).length} external app imports, 0 base bytes emitted per version`)
 }
 
-async function nestedSuspension(compiler, work) {
+async function nestedSuspension(compiler, work, stage1) {
   const input = join(work, "main.keel")
   await writeFile(input, [
     "package nested_app",
-    "import std.mem.{ArenaMgr, LocalGcMgr, MutIsland}",
+    `import std.mem.{${stage1 ? "ArenaMgr, " : ""}LocalGcMgr, MutIsland}`,
     "lazy import first",
     "struct Box { value: i64 }",
     "fn main() -> i64 {",
     "    let mut gc = LocalGcMgr.create(65536)",
     "    defer gc.destroy()",
     "    gc.collect()",
-    "    let arena = ArenaMgr.create(65536)",
-    "    defer arena.destroy()",
-    "    let island = MutIsland[Box, ArenaMgr].create(arena, Box { value: 1 })",
+    ...(stage1 ? [
+      "    let arena = ArenaMgr.create(65536)",
+      "    defer arena.destroy()",
+      "    let island = MutIsland[Box, ArenaMgr].create(arena, Box { value: 1 })",
+    ] : ["    let island = MutIsland[Box].create(65536, Box { value: 1 })"]),
     "    island.destroy()",
     "    return first.mount() + 1",
     "}",
@@ -557,6 +579,7 @@ async function nestedSuspension(compiler, work) {
     "package first",
     "lazy import second",
     "fn value() -> i64 { return 41 }",
+    ...(stage1 ? ["@io"] : []),
     "pub fn mount() -> i64 { return value() }",
   ].join("\n")
   await writeFile(first, routeSource)
@@ -621,6 +644,83 @@ fn main() -> i64 {
   const bundle = await readBundle(output)
   const {createLoader} = await import(pathToFileURL(join(output, "keel-loader.mjs")).href)
   const loader = await createLoader(bundle.map, {
+    fetch: async name => new Response(bundle.files[name], {headers: {"Content-Type": "application/wasm"}}),
+  })
+  assert.equal(await loader.run(), 42n)
+}
+
+async function projectSourceNamespace(compiler, work) {
+  const project = join(work, "source-namespace")
+  const directory = join(project, "@std", "json")
+  await mkdir(directory, {recursive: true})
+  await writeFile(join(project, "keel.mod"), '.{name: "source_namespace", version: "0.1.0"}\n')
+  const input = join(directory, "json.keel")
+  await writeFile(input, `package source_namespace
+import std.json.{JsonBuilder}
+fn main() -> i64 {
+    let mut builder = JsonBuilder.create()
+    defer builder.close()
+    builder.begin_array()
+    builder.elem_i64(42)
+    builder.end_array()
+    return if builder.finish() == "[42]" { 42 } else { 0 }
+}
+`)
+  const output = join(project, "out")
+  build(compiler, input, output, work, [`--target=${browserTarget}`, "--wasm-chunks=layered"])
+  const bundle = await readBundle(output)
+  assert.ok(logicalId(bundle, "std.json"))
+  assert.ok(WebAssembly.Module.exports(bundle.modules[bundle.map.entry].module)
+    .some(({name}) => name === "keel_fn_main"), "the entry chunk exports the project main")
+  const {createLoader} = await import(pathToFileURL(join(output, "keel-loader.mjs")).href)
+  const loader = await createLoader(bundle.map, {
+    fetch: async name => new Response(bundle.files[name], {headers: {"Content-Type": "application/wasm"}}),
+  })
+  assert.equal(await loader.run(), 42n)
+}
+
+async function incompleteModularRuntime(compiler, work) {
+  const compilerDir = dirname(compiler)
+  const coreArchive = "libkeel_rt_core_wasm32.a"
+  const archives = [coreArchive, ...["micro", "gc", "collections", "bytes", "err", "json", "debug", "task"]
+    .map(pack => `libkeel_rt_${pack}_wasm32_pic.a`)]
+  const runtimeDir = [compilerDir, join(compilerDir, "..", "lib"), dirname(compilerDir)]
+    .find(dir => existsSync(join(dir, "libkeel_rt_math_wasm32_pic.a")))
+  assert.ok(runtimeDir, "the source toolchain has a PIC math archive to omit")
+  const isolated = join(work, "incomplete-runtime")
+  await mkdir(isolated)
+  const executable = join(isolated, basename(compiler))
+  await cp(compiler, executable, {dereference: true})
+  for (const name of archives) await cp(join(runtimeDir, name), join(isolated, name))
+  for (const dir of new Set([compilerDir, runtimeDir])) {
+    for (const name of await readdir(dir)) {
+      if (/^(?:lib)?keel_llvm_bridge\.(?:dll|dylib|so(?:\..+)?)$/.test(name))
+        await cp(join(dir, name), join(isolated, name), {dereference: true})
+    }
+  }
+
+  const input = join(work, "checked-multiply.keel")
+  await writeFile(input, `package checked_multiply
+extern "C" fn wasm_test_factor(index: i32) -> i64
+fn main() -> i64 {
+    let left = unsafe { wasm_test_factor(0) }
+    let right = unsafe { wasm_test_factor(1) }
+    return left * right
+}
+`)
+  const output = join(work, "compat-output")
+  build(executable, input, output, work, [`--target=${browserTarget}`, "--wasm-chunks=layered"], {
+    KEEL_SOURCE_ROOT: fileURLToPath(new URL("../../", import.meta.url)),
+    KEEL_BACKEND_RSP: "", KEEL_RT_LIB: "", KEEL_WASM_RUNTIME_DIR: "",
+  })
+  const bundle = await readBundle(output)
+  const core = bundle.modules[logicalId(bundle, "keel_rt_core")].module
+  assert.ok(WebAssembly.Module.imports(bundle.modules[bundle.map.entry].module)
+    .some(({module, name}) => module === "env" && name === "__multi3"), "checked i64 multiply needs __multi3")
+  assert.ok(WebAssembly.Module.exports(core).some(({name}) => name === "__multi3"), "the compatibility core supplies __multi3")
+  const {createLoader} = await import(pathToFileURL(join(output, "keel-loader.mjs")).href)
+  const loader = await createLoader(bundle.map, {
+    env: {wasm_test_factor: index => [6n, 7n][index]},
     fetch: async name => new Response(bundle.files[name], {headers: {"Content-Type": "application/wasm"}}),
   })
   assert.equal(await loader.run(), 42n)
@@ -708,14 +808,15 @@ fn main() -> i64 {
   assert.equal(await loader.run(), 42n)
 }
 
-async function entryResultLayouts(compiler, work) {
+async function entryResultLayouts(compiler, work, stage1) {
   const source = join(work, "layout.keel")
   await writeFile(join(work, "layout_dep.keel"),
     "package layout_dep\npub fn value() -> i64 { return 42 }\n")
   const cases = [
     ["void", "let _value = layout_dep.value()", undefined],
     ["bool", "return layout_dep.value() == 42", true],
-    ["i32", "return builtin.truncate[i32](0 - layout_dep.value())", -42],
+    ["i32", stage1 ? "return builtin.truncate[i32](0 - layout_dep.value())" :
+      "return (0 - layout_dep.value()) as i32", -42],
     ["Big", "return Big { a: layout_dep.value(), b: -7, c: 85 }", [42n, -7n, 85n]],
   ]
   for (const [type, body, expected] of cases) {
@@ -829,9 +930,11 @@ pub fn read() -> i64 {
     let bytes = Bytes.owned_with_capacity(1) catch { return 0 }
     defer bytes.destroy()
     let data = bytes.as_mut_ptr()
-    unsafe { *data = ${stage1 ? "builtin.truncate[u8](42)" : "42 as u8"} }
+    let value: u8 = 42
+    let fallback: u8 = 0
+    unsafe { *data = value }
     bytes.set_len(1)
-    return (bytes.at(0) ${stage1 ? "?? builtin.truncate[u8](0)" : "orelse 0 as u8"}) as i64
+    return (bytes.at(0) ${stage1 ? "??" : "orelse"} fallback) as i64
 }
 `)
   build(compiler, source, output, work, [`--target=${browserTarget}`, "--wasm-chunks=layered"])
@@ -858,6 +961,7 @@ async function layeredCrypto(compiler, work) {
 import std.crypto.{CryptoErr, aes256_gcm_open, aes256_gcm_seal, random_bytes, sha512, zeroize}
 import std.encoding.{ByteString, hex_encode_bytes}
 
+@io
 pub fn entropy_status() -> i64 {
     let bytes = random_bytes(1) catch error {
         return if error == CryptoErr.BackendUnavailable { 1 } else { 2 }
@@ -900,6 +1004,9 @@ fn main() -> i64 {
     const {module} = bundle.modules[logicalId(bundle, name)]
     assert.ok(WebAssembly.Module.exports(module).every(item => !item.name.startsWith("keel_rt_crypto_")))
   }
+  const {module: crypto} = bundle.modules[logicalId(bundle, "std.crypto")]
+  assert.ok(WebAssembly.Module.imports(crypto).every(item => !item.name.startsWith("keel_rt_crypto_")),
+    "the crypto chunk resolves its portable runtime operators at link time")
   const {createLoader} = await import(pathToFileURL(join(output, "keel-loader.mjs")).href)
   const fetch = async file => new Response(bundle.files[file], {headers: {"Content-Type": "application/wasm"}})
   const loader = await createLoader(bundle.map, {fetch})
@@ -923,7 +1030,7 @@ const LAYERED_SCENARIO_GROUPS = {
     title: "immutable base across live application revisions",
   },
   nestedSuspension: {
-    run: (compiler, work, t, stage1) => nestedSuspension(compiler, work),
+    run: (compiler, work, t, stage1) => nestedSuspension(compiler, work, stage1),
   },
   stage1ComptimeLoop: {
     run: (compiler, work, t, stage1) => stage1ComptimeLoop(compiler, work),
@@ -937,7 +1044,7 @@ const LAYERED_SCENARIO_GROUPS = {
     run: (compiler, work, t, stage1) => genericHomes(compiler, work, stage1),
   },
   entryResultLayouts: {
-    run: (compiler, work, t, stage1) => entryResultLayouts(compiler, work),
+    run: (compiler, work, t, stage1) => entryResultLayouts(compiler, work, stage1),
   },
   trappedWaker: {
     run: (compiler, work, t, stage1) => trappedWaker(compiler, work, stage1),
@@ -949,6 +1056,16 @@ const LAYERED_SCENARIO_GROUPS = {
   layeredCrypto: {
     run: (compiler, work) => layeredCrypto(compiler, work),
     title: "layered SHA-512, zeroize, and AES-GCM",
+    requiresStage1: true,
+  },
+  projectSourceNamespace: {
+    run: projectSourceNamespace,
+    title: "project source paths cannot shadow bundled KIR source identities",
+    requiresStage1: true,
+  },
+  incompleteModularRuntime: {
+    run: incompleteModularRuntime,
+    title: "missing PIC math falls back to the compatibility core for checked i64 multiplication",
     requiresStage1: true,
   },
 }
@@ -965,7 +1082,8 @@ async function runLayeredSelection(compiler, work, t, stage1) {
   }
 }
 
-for (const compiler of compilers) {
+for (const compilerPath of compilers) {
+  const compiler = basename(compilerPath) === compilerPath ? compilerPath : resolve(compilerPath)
   test(`${basename(compiler)} ${target}`, async t => {
     const wasm64Probe = Uint8Array.of(
       0, 97, 115, 109, 1, 0, 0, 0,
@@ -991,7 +1109,7 @@ for (const compiler of compilers) {
         await standaloneBridge(compiler, work)
         await standalone(compiler, work, stage1)
         if (target === browserTarget) {
-          await mutableIsland(compiler, work)
+          await mutableIsland(compiler, work, stage1)
           await t.test("size optimization and standalone bridge", async t => standalonePruning(compiler, work, t))
         }
         if (target === "wasm32-wasip2") await wasip2Stdout(compiler, work)

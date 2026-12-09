@@ -17,9 +17,8 @@ import host_frontend_cache
 import host_cache_accel
 import host_macho_hotpatch
 import std.fmt.{Buf}
-import llvm_ir_lower.{LilLinkAction, LIL_CACHE_OVERRIDE}
+import llvm_ir_lower.{LilLinkAction}
 import opt.input_discovery_index.{input_stamp_equal}
-import opt.thinlto_icf_cas.{materialize_thinlto_blob}
 import dev_cache.cas_singleflight.{cas_singleflight_resolve}
 import dev_cache.bundle_range_index.{BundleMemberSlice, r24_validate_member_slice, r24_within_amplification_cap_4x}
 import dev_cache.remote_cost_selector_kernel.{r23_read_range_or_recompute}
@@ -41,7 +40,6 @@ import std.json.{JsonBuilder}
 import std.text.{starts_with, ends_with, contains, split_vec, find_byte_offset, to_lower}
 
 extern "C" fn link(source: String, destination: String) -> i32
-extern "C" fn keel_rt_host_seal_cache_file(path: String) -> i32
 extern "C" fn keel_rt_host_lock_file(path: String) -> i64
 extern "C" fn keel_rt_host_unlock_file(lock: i64)
 const HAC_INDEX_LIMIT: i64 = 1048576
@@ -193,8 +191,11 @@ pub fn hac_kir_key(fingerprint: String, count: i64, retain: bool, kir: String) -
     return blake3_hex(f"keel-kir-module-v1\n{fingerprint}\n{count}\n{hac_bit(retain)}\n" + blake3_hex(kir))
 }
 pub fn hac_read_index(path: String) -> Vec[String] {
+    let text = hfc_read_text(path, HAC_INDEX_LIMIT) catch { return Vec[String].new() }
+    return hac_parse_index(path, text)
+}
+fn hac_parse_index(path: String, text: String) -> Vec[String] {
     let digests = Vec[String].new()
-    let text = hfc_read_text(path, HAC_INDEX_LIMIT) catch { return digests }
     if text.len < 130 || text.len % 65 != 0 || build_text_at(text, 64) != 10 { return digests }
     let rows = str_slice(text, 65, text.len)
     if str_slice(text, 0, 64) != blake3_hex(path_basename(path) + rows) { return digests }
@@ -210,7 +211,37 @@ pub fn hac_read_index(path: String) -> Vec[String] {
     }
     return digests
 }
+
+fn hac_generation_payload_matches(fs: BuildCacheFs, path: String, digest: String, allow_empty: bool) -> bool {
+    let bytes = fs.read_bytes(path, HAC_FILE_LIMIT) catch { return false }
+    defer bytes.destroy()
+    return (allow_empty || !bytes.is_empty()) && blake3_hex_bytes_buf(bytes) == digest
+}
+
+fn hac_generation_complete(fs: BuildCacheFs, key: String) -> bool {
+    if !build_digest_valid(key) { return false }
+    let layout = HacCacheLayout { root: "" }
+    let manifest = hac_kir_manifest_path(layout, key)
+    let keys = hac_parse_index(manifest, fs.read_to_string(manifest, HAC_INDEX_LIMIT) catch { return false })
+    defer keys.destroy()
+    if keys.len() < 2 { return false }
+    for cgu in keys {
+        let object = hac_cgu_object_path(layout, cgu)
+        let index = object + ".digests"
+        let digests = hac_parse_index(index, fs.read_to_string(index, HAC_INDEX_LIMIT) catch { return false })
+        defer digests.destroy()
+        if digests.len() < 1 || digests.len() > 2 ||
+            !hac_generation_payload_matches(fs, object, digests.index_get(0), false) { return false }
+        if digests.len() == 2 && !hac_generation_payload_matches(fs, object + ".dwo", digests.index_get(1), true) {
+            return false
+        }
+    }
+    return true
+}
 pub fn hac_write_index(path: String, digests: Vec[String]) -> Result[void, String] {
+    return hpb_write(path, try hac_render_index(path, digests))
+}
+fn hac_render_index(path: String, digests: Vec[String]) -> Result[String, String] {
     if digests.is_empty() || digests.len() >= HAC_INDEX_LIMIT / 65 { return Err("invalid CGU cache index size") }
     let out = buf_new()
     defer { unsafe { keel_buf_free(out) } }
@@ -220,13 +251,23 @@ pub fn hac_write_index(path: String, digests: Vec[String]) -> Result[void, Strin
         buf_push_byte(out, 10)
     }
     let rows = buf_as_str(out)
-    return hpb_write(path, blake3_hex(path_basename(path) + rows) + "\n" + rows)
+    return Ok(blake3_hex(path_basename(path) + rows) + "\n" + rows)
+}
+fn hac_publish_index(fs: BuildCacheFs, path: String, digests: Vec[String]) -> Result[void, String] {
+    let bytes = Bytes.from_str(try hac_render_index(path, digests)) catch { return Err("cannot allocate cache index") }
+    defer bytes.destroy()
+    return fs.publish_cache_file(path, bytes)
 }
 pub fn hac_file_digest(path: String, allow_empty: bool) -> String {
     let bytes = hfc_read_bytes(path, HAC_FILE_LIMIT) catch { return "" }
     defer bytes.destroy()
     if bytes.is_empty() && !allow_empty { return "" }
     return blake3_hex_bytes_buf(bytes)
+}
+fn hac_touch_cache_hit(path: String) {
+    let fs = BuildCacheFs.open(path_dirname(path)) catch { return }
+    defer fs.destroy()
+    fs.touch_cache_hit(path_basename(path))
 }
 pub fn hac_cgu_lookup(layout: HacCacheLayout, key: String, split_dwarf: bool) -> Option[String] {
     if layout.root == "" || !build_digest_valid(key) { return None }
@@ -235,58 +276,20 @@ pub fn hac_cgu_lookup(layout: HacCacheLayout, key: String, split_dwarf: bool) ->
     defer digests.destroy()
     if digests.len() != 1 + hac_bit(split_dwarf) || hac_file_digest(object, false) != digests.index_get(0) { return None }
     if split_dwarf && hac_file_digest(object + ".dwo", true) != digests.index_get(1) { return None }
+    hac_touch_cache_hit(object + ".digests")
     return Some(object)
-}
-pub struct HacCachePublication {
-    // Set the native cache's exact read-only mode on a completed staging file.
-    pub seal: fn(String) -> Result[void, String],
-    // Replace a cache record under the caller's writer lock. Paths are relative
-    // to the borrowed filesystem capability and stay valid through the call.
-    pub replace: fn(i64, String, String) -> Result[void, String],
-}
-const HAC_PUBLICATION: Key[HacCachePublication] = Key[HacCachePublication] {}
-pub fn hac_with_cache_publication[T](policy: HacCachePublication, body: fn() -> T) -> T {
-    with (HAC_PUBLICATION: policy) { return body() }
-}
-// Stage and seal the replacement in the cache directory before publishing it.
-fn hac_publish(fs: BuildCacheFs, root: String, name: String, bytes: Bytes) -> Result[void, String] {
-    let stage = try fs.temp_dir()
-    let temporary = path_join(stage, "artifact")
-    defer {
-        fs.remove(temporary) catch {}
-        let _directory = unsafe { keel_remove_dir(path_join(root, stage)) }
-    }
-    try fs.write_bytes_atomic(temporary, bytes)
-    let path = path_join(root, temporary)
-    if let Some(policy) = context.get(HAC_PUBLICATION) {
-        let seal = policy.seal
-        let replace = policy.replace
-        try seal(path)
-        return replace(fs.handle, temporary, name)
-    }
-    if unsafe { keel_rt_host_seal_cache_file(path) } != 0 { return Err("cannot seal cache file " + name) }
-    if unsafe { keel_fs_os_rename(fs.handle, temporary, name) } != 0 { return Err("cannot publish " + name) }
-    return Ok(void)
 }
 // Use the complete object bytes as the equivalence test, including all
 // relocations and symbol identities. The action path is still per CGU.
-fn hac_publish_cgu_blob(layout: HacCacheLayout, fs: BuildCacheFs, root: String,
+fn hac_publish_cgu_blob(layout: HacCacheLayout, fs: BuildCacheFs,
                         name: String, digest: String, object: Bytes) -> Result[void, String] {
     let blob = hac_cas_path(layout, digest)
-    let blob_root = path_dirname(blob)
     if hac_file_digest(blob, false) != digest {
-        let blob_fs = try build_cache_directory(blob_root)
-        defer blob_fs.destroy()
-        try hac_publish(blob_fs, blob_root, digest, object)
+        try build_cache_publish_blob(fs, digest, object)
     }
-    let stage = try fs.temp_dir()
-    let temporary = path_join(stage, "object")
-    defer {
-        fs.remove(temporary) catch {}
-        unsafe { keel_remove_dir(path_join(root, stage)) }
+    if unsafe { keel_fs_os_materialize(fs.handle, build_cas_path(digest), fs.handle, name, object.len(), 292) } < 0 {
+        return Err("cannot materialize cached CGU")
     }
-    try materialize_thinlto_blob(blob_root, digest, path_join(root, temporary))
-    if unsafe { keel_fs_os_rename(fs.handle, temporary, name) } != 0 { return Err("cannot publish " + name) }
     return Ok(void)
 }
 // Callers hold the per-key writer lock until the index has been published.
@@ -296,9 +299,9 @@ pub fn hac_cgu_store(layout: HacCacheLayout, key: String, object: Bytes, dwo: Op
         return Err("cannot verify newly compiled CGU artifacts")
     }
     let path = hac_cgu_object_path(layout, key)
-    let parent = path_dirname(path)
-    let fs = try build_cache_directory(parent)
-    defer fs.destroy()
+    let cache = try build_cas_open(layout.root)
+    defer build_cas_close(cache)
+    let fs = cache.fs
     let digests = Vec[String].new()
     defer digests.destroy()
     let digest = blake3_hex_bytes_buf(object)
@@ -306,12 +309,13 @@ pub fn hac_cgu_store(layout: HacCacheLayout, key: String, object: Bytes, dwo: Op
     if let Some(bytes) = dwo {
         digests.push(blake3_hex_bytes_buf(bytes))
     }
-    let name = path_basename(path)
+    let name = hac_slot("cas", key, path_basename(path))
+    try fs.mkdir_all(path_dirname(name))
     let shared = share_blob && unsafe { keel_rt_host_os() } != "windows" &&
-        hac_publish_cgu_blob(layout, fs, parent, name, digest, object).is_ok()
-    if !shared { try hac_publish(fs, parent, name, object) }
-    if let Some(bytes) = dwo { try hac_publish(fs, parent, name + ".dwo", bytes) }
-    hac_write_index(path + ".digests", digests) catch {}
+        hac_publish_cgu_blob(layout, fs, name, digest, object).is_ok()
+    if !shared { try fs.publish_cache_file(name, object) }
+    if let Some(bytes) = dwo { try fs.publish_cache_file(name + ".dwo", bytes) }
+    try hac_publish_index(fs, name + ".digests", digests)
     return Ok(path)
 }
 pub fn hac_kir_lookup(layout: HacCacheLayout, key: String, max_count: i64, split_dwarf: bool) -> Option[Vec[String]] {
@@ -327,11 +331,25 @@ pub fn hac_kir_lookup(layout: HacCacheLayout, key: String, max_count: i64, split
         }
         objects.push(path)
     }
+    hac_touch_cache_hit(hac_kir_manifest_path(layout, key))
     return Some(objects)
 }
 pub fn hac_kir_store(layout: HacCacheLayout, key: String, keys: Vec[String]) -> Result[void, String] {
     if layout.root == "" || !build_digest_valid(key) { return Err("invalid KIR cache key") }
-    return hac_write_index(hac_kir_manifest_path(layout, key), keys)
+    let cache = try build_cas_open(layout.root)
+    defer build_cas_close(cache)
+    let fs = cache.fs
+    for cgu in keys {
+        if !build_digest_valid(cgu) { return Err("invalid KIR manifest CGU key") }
+        let object = hac_cgu_object_path(layout, cgu)
+        let digests = hac_read_index(object + ".digests")
+        defer digests.destroy()
+        let relative = hac_slot("cas", cgu, path_basename(object))
+        if digests.is_empty() || !fs.is_file(relative) || (digests.len() == 2 && !fs.is_file(relative + ".dwo")) {
+            return Err("cannot publish KIR manifest without CGU index")
+        }
+    }
+    return hac_publish_index(fs, hac_slot("cas", key, "kir-" + key + ".cgu"), keys)
 }
 pub struct HacWasmChunk {
     pub name: String, pub key: String,
@@ -341,7 +359,9 @@ pub struct HacWasmCached {
 }
 pub fn hac_wasm_lookup(layout: HacCacheLayout, key: String) -> Option[Bytes] {
     if layout.root == "" || !build_digest_valid(key) { return None }
-    let record = hfc_read_text(hac_action_path(layout, key), HAC_INDEX_LIMIT) catch { return None }
+    let cache = build_cas_open(layout.root) catch { return None }
+    defer build_cas_close(cache)
+    let record = build_read_cache_text(cache, build_cache_path("ac", key))
     if !ends_with(record, "\n") { return None }
     let lines = hpb_lines(record)
     defer lines.destroy()
@@ -358,13 +378,12 @@ pub fn hac_wasm_lookup(layout: HacCacheLayout, key: String) -> Option[Bytes] {
     } else if lines.index_get(0) != "keel.action.v1" || lines.index_get(1) != "-" || name != "chunk.wasm" {
         return None
     }
-    let fs = BuildCacheFs.open(layout.root) catch { return None }
-    defer fs.destroy()
-    let value = build_cas_get(BuildCas { fs: fs }, digest) catch { return None }
+    let value = build_cas_get(cache, digest) catch { return None }
     if let Some(bytes) = value {
         if let Some(expected) = size {
             if builtin.lossy_to[u64](bytes.len()) != expected { bytes.destroy(); return None }
         }
+        cache.fs.touch_cache_hit(build_cache_path("ac", key))
     }
     return value
 }
@@ -377,22 +396,11 @@ pub fn hac_wasm_store(layout: HacCacheLayout, chunk: HacWasmChunk, bytes: Bytes)
         i += 1
     }
     if bytes.len() > HAC_ARTIFACT_LIMIT { return Err("CAS blob exceeds read limit") }
-    let digest = blake3_hex_bytes_buf(bytes)
-    let blob = hac_cas_path(layout, digest)
-    if hac_file_digest(blob, true) != digest {
-        let parent = path_dirname(blob)
-        let fs = try build_cache_directory(parent)
-        defer fs.destroy()
-        try hac_publish(fs, parent, digest, bytes)
-    }
-    let action = hac_action_path(layout, chunk.key)
-    let parent = path_dirname(action)
-    let fs = try build_cache_directory(parent)
-    defer fs.destroy()
+    let cache = try build_cas_open(layout.root)
+    defer build_cas_close(cache)
+    let digest = try build_cas_put(cache, bytes)
     let record = "keel.action.v2\n-\t-\n" + f"{digest}\tchunk.wasm\t{bytes.len()}\n"
-    let data = Bytes.from_str(record) catch { return Err("cannot allocate WASM action record") }
-    defer data.destroy()
-    return hac_publish(fs, parent, path_basename(action), data)
+    return build_publish_record(cache, "ac", chunk.key, record)
 }
 pub struct HacCacheLock {
     pub acquire: fn(String) -> Result[i64, String],
@@ -407,8 +415,12 @@ fn hac_lock_file(path: String) -> Result[i64, String] {
 }
 fn hac_unlock_file(lock: i64) { unsafe { keel_rt_host_unlock_file(lock) } }
 pub fn hac_cached_wasm_chunk(layout: HacCacheLayout, chunk: HacWasmChunk, lock: HacCacheLock,
-    compile: fn(HacWasmChunk) -> Result[Bytes, String]) -> Result[HacWasmCached, String] {
+    compile: fn(HacWasmChunk) -> Result[Bytes, String], queue: Option[HostCacheGcQueue]) -> Result[HacWasmCached, String] {
     if !build_digest_valid(chunk.key) { return Err("invalid WASM chunk key for `" + chunk.name + "`") }
+    let pinned = build_cas_open_with_gc(layout.root, queue) catch {
+        return Ok(HacWasmCached { bytes: try compile(chunk), hit: false })
+    }
+    defer build_cas_close(pinned)
     let acquire = lock.acquire
     let lookup = || { return hac_wasm_lookup(layout, chunk.key) }
     let claim = || { return acquire(hac_lock_path(layout, chunk.key)) }

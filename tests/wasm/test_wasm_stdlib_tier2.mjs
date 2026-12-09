@@ -630,8 +630,10 @@ test("Tier 2 WebAssembly stdlib", async t => {
   await t.test("Stage-1 ChaCha8 drains its final block before trapping", async () => {
     const source = join(work, "chacha8-exhaustion.keel")
     const rand = await readFile(join(root, "std/rand/rand.keel"), "utf8")
-    // Compile the unit test in std.rand so it can seed the private counter.
-    await writeFile(source, rand.replace("package std.rand\n", "package std.rand\n\nimport std.err.{isolate}\n") + `
+    const chacha = rand.indexOf("\nstruct ChaChaLane {")
+    assert.ok(chacha >= 0, "ChaCha8 implementation is present in std.rand")
+    // Compile the generator beside the test so it can seed the private counter.
+    await writeFile(source, "import std.err.{isolate}\n" + rand.slice(chacha) + `
 @test("ChaCha8 exhausts its 64-bit block counter")
 fn chacha8_exhaustion() {
     let mut rng = ChaCha8.from_seed(0, 0, 0, 0, 0, 0, 0, 0)

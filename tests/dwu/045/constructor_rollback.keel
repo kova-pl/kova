@@ -4,30 +4,33 @@ package std.sync.rwlock
 
 import std.err.{TrapKind, isolate}
 
-const LIVE_STATE: Key[i64] = Key[i64] {}
+const COUNTER_HEADER: i64 = 16
 
-fn adjust_live_state(delta: i64) -> void {
-    let counter = context.get(LIVE_STATE) ?? 0
+fn adjust_live_state(counter: i64, delta: i64) -> void {
+    if counter == 0 { return }
     unsafe {
         let live = ptr_load[i64](counter, 0)
         ptr_store[i64](counter, 0, live + delta)
     }
 }
 
-fn track_state_alloc(bytes: i64) -> i64 {
-    let address = __alloc_state(bytes)
-    assert_eq(if address != 0 { 1 } else { 0 }, 1)
-    adjust_live_state(1)
-    return address
+fn track_state_alloc(counter: i64, bytes: i64) -> i64 {
+    let address = __alloc_state(COUNTER_HEADER + bytes)
+    if address == 0 { return 0 }
+    unsafe { ptr_store[i64](address, 0, counter) }
+    adjust_live_state(counter, 1)
+    return address + COUNTER_HEADER
 }
 
 fn track_state_free(address: i64) -> void {
-    __free_state(address)
-    adjust_live_state(-1)
+    let base = address - COUNTER_HEADER
+    let counter = unsafe { ptr_load[i64](base, 0) }
+    __free_state(base)
+    adjust_live_state(counter, -1)
 }
 
-fn construct_lock() -> void {
-    let lock = RwLock[i64].create(0)
+fn construct_lock(counter: i64) -> void {
+    let lock = RwLock[i64].create(0, counter)
     lock.destroy()
 }
 
@@ -37,9 +40,7 @@ fn main() -> i64 {
     defer __free_state(counter)
     unsafe { ptr_store[i64](counter, 0, 0) }
 
-    let result = with (LIVE_STATE: counter) {
-        isolate[void](construct_lock)
-    }
+    let result = isolate[void](|| { construct_lock(counter) })
     match result {
         Ok(_) => assert_msg(false, "completion allocation failure must trap"),
         Err(info) => {

@@ -511,7 +511,7 @@ fn c_abi_type(st: CompilerState, ty: i64, allow_void: bool) -> bool {
 fn c_layout_type(st: CompilerState, ty: i64, allow_void: bool, allow_transparent: bool, depth: i64) -> bool {
     if ty < 0 || depth > MAX_C_LAYOUT_DEPTH { return false }
     if ty == TY_VOID { return allow_void }
-    if (is_integer_type(ty) && integer_bit_width(ty) <= 64) || is_float_type(ty) ||
+    if (is_integer_type(ty) && configured_integer_bit_width(st, ty) <= 64) || is_float_type(ty) ||
         ty == TY_CHAR || ty == TY_BOOL || ty == TY_STRING ||
         aggregate_kind(st, ty) == AGG_RAW_POINTER { return true }
     if c_function_pointer(st, ty) {
@@ -791,14 +791,30 @@ fn modeled_non_io_foreign(st: CompilerState, id: i64, flags: i64) -> bool {
     if !bundled_effect_declaration(st, pos) { return false }
     let owner = package_name(st, pos)
     let name = token_text(st, pos)
-    // These declarations are allocating (they carry no @no_alloc
-    // guarantee). Their effects are on process-local memory.
+    // These operations use process-local memory and retain their declared
+    // allocation and suspension guarantees.
     if owner == "std.mem" &&
-        (name == "keel_mem_cell_alloc" || name == "keel_island_create_root" ||
+        (name == "malloc" || name == "free" ||
+         name == "keel_mem_cell_alloc" || name == "keel_island_create_root" ||
          name == "keel_arena_create" || name == "keel_arena_alloc" || name == "keel_local_gc_create") {
         return true
     }
-    if owner == "std.internal.rt" && (name == "keel_chunk_mgr_create" || name == "keel_chunk_mgr_alloc") {
+    if owner == "std.internal.rt" &&
+        (name == "keel_chunk_mgr_create" || name == "keel_chunk_mgr_alloc" || name == "keel_str_slice_cstr" ||
+         name == "keel_bytes_data" || name == "keel_bytes_commit" || name == "keel_bytes_at") {
+        return true
+    }
+    if owner == "std.bytes" && (name == "keel_bytes_create_owned" || name == "keel_bytes_destroy") {
+        return true
+    }
+    if owner == "std.json" &&
+        (name == "keel_buf_take_text_value" || name == "keel_json_format_f64" ||
+         name == "keel_json_parse_f64" || name == "keel_json_decimal_point") {
+        return true
+    }
+    if owner == "std.task" &&
+        (name == "keel_task_local_create" || name == "keel_task_local_push" ||
+         name == "keel_task_local_pop" || name == "keel_task_local_get") {
         return true
     }
     // The shipped runtime's explicit pure C declarations model in-process
@@ -836,7 +852,14 @@ fn check_resolved_call_effects(st: CompilerState, pos: i64, id: i64, name: Strin
         note_body_effect(st, pos, name, BODY_EFFECT_IO | BODY_EFFECT_IMPURE)
     }
     if !lazy && read_state_cell(st.effect_scope) != 0 && infer_private_effects(st, pos, id) {
-        body_effect_dependency(st, pos, name, function_effect_node(st, id), BODY_EFFECT_ALL)
+        let caller = read_state_cell(st.current_fn_id)
+        // Scoped fields become part of the diagnostic record. Keep their
+        // allocation, suspension and I/O effects visible to the log caller.
+        let captures_log_fields = caller >= 0 && name == "scoped_log_fields" &&
+            package_name(st, decl) == "std.obs" && bundled_effect_declaration(st, decl) &&
+            bounded_diagnostic_entry(st, caller)
+        let mask = if captures_log_fields { BODY_EFFECT_ALL & ~BODY_EFFECT_IMPURE } else { BODY_EFFECT_ALL }
+        body_effect_dependency(st, pos, name, function_effect_node(st, id), mask)
         // Guard and lock checking still uses the point-of-call contract and
         // liveness. Inferred facts here only discharge function annotations.
         if !has_decl_flag(effects, 1) {

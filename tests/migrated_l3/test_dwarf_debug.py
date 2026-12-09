@@ -17,8 +17,8 @@ import sys
 from tempfile import TemporaryDirectory
 
 
-ENTRY_RECORD = '; @file 1 "entry.keel"'
-FILE_RECORD = '; @file 0 "src/alpha.keel"'
+ENTRY_RECORD = '; @file 1 "@project/entry.keel"'
+FILE_RECORD = '; @file 0 "@project/src/alpha.keel"'
 HELPERS = 18
 
 

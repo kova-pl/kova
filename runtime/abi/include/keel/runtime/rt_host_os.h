@@ -77,6 +77,7 @@ uintptr_t keel_rt_host_environ(void);
  * or -1 when the process could not be started or waited for. */
 int64_t keel_rt_host_spawn(const char *path, const char *cwd, uintptr_t argv,
                            uintptr_t envp);
+int64_t keel_rt_host_spawn_background(const char *path, uintptr_t argv, uintptr_t envp);
 
 int64_t keel_rt_host_read(int fd, void *bytes, int64_t count);
 int64_t keel_rt_host_write(int fd, const char *text, int64_t count);

@@ -192,9 +192,8 @@ pub struct LilHooks {
     pub release_sidecar: Option[fn(String) -> Result[void, String]] = None,
 }
 
-pub const LIL_LIBC_MODE: Key[String] = Key[String] {}
-
 pub struct LilBackendOptions {
+    pub libc_mode: String = "",
     pub target: String = "",
     pub opt_level: i64 = 0,
     pub keep_object: String = "",
@@ -216,6 +215,7 @@ pub struct LilBackendOptions {
 pub struct LilCacheConfig {
     pub root: String = "",
     pub fingerprint: String = "",
+    gc_queue: Option[HostCacheGcQueue] = None,
 }
 
 // The adapter receives the final LLD argument vector. The callback consumes
@@ -231,6 +231,8 @@ pub struct LilLinkAction {
     pub macho_hotpatch: bool = false,
 }
 
+pub type LilLinkFn = fn(Vec[String]) -> Result[void, String]
+
 pub struct LilCacheServices {
     pub configure: fn(LilBackendOptions, LilTarget, u32) -> LilCacheConfig,
     pub object_path: fn(String, String) -> String,
@@ -241,11 +243,8 @@ pub struct LilCacheServices {
     pub manifest_key: fn(String, i64, bool, String) -> String,
     pub manifest_lookup: fn(String, String, i64, bool) -> Option[Vec[String]],
     pub manifest_store: fn(String, String, Vec[String]) -> Result[void, String],
-    pub link_action: Option[fn(LilLinkAction, fn(Vec[String]) -> Result[void, String]) -> Result[void, String]] = None,
+    pub link_action: Option[fn(LilLinkAction, LilLinkFn) -> Result[void, String]] = None,
 }
-
-pub const LIL_CACHE_SERVICES: Key[LilCacheServices] = Key[LilCacheServices] {}
-pub const LIL_CACHE_OVERRIDE: Key[String] = Key[String] {}
 
 pub struct LilBackendResult {
     pub status: i64,
@@ -253,6 +252,7 @@ pub struct LilBackendResult {
 }
 
 pub struct LilBackend {
+    pub cache_services: Option[LilCacheServices] = None,
     pub roots: LilRoots,
     pub hooks: LilHooks,
     timings: Vec[i64],
@@ -330,9 +330,13 @@ fn lil_backend_build(backend: LilBackend, kir: String, output: String,
     let requested = lil_requested_cgus(options, kind, coro, cgu.target, configured)
     let shardable = requested >= 0 && backend.hooks.transform.is_none()
     let services: Option[LilCacheServices] = if shardable && (options.opt_level == 0 || release) {
-        context.get(LIL_CACHE_SERVICES)
+        backend.cache_services
     } else { None }
     let mut cache = if let Some(access) = services { access.configure(options, cgu.target, kind) } else { LilCacheConfig {} }
+    let pinned: Option[BuildCas] = if cache.root == "" { None }
+        else { if let Ok(opened) = build_cas_open_with_gc(cache.root, cache.gc_queue) { Some(opened) } else { None } }
+    defer { if let Some(opened) = pinned { build_cas_close(opened) } }
+    if pinned.is_none() { cache.root = ""; cache.fingerprint = "" }
     if cache.fingerprint != "" && options.self_link { cache.fingerprint = cache.fingerprint + "\nself-link" }
     let dwarf = !release && cache.root != "" && target_kind == 1 && unsafe { keel_rt_host_os() } == "linux" &&
         lazy_dwarf_cgu_mode(unsafe { keel_env_get("KOVA_COMPILER_DEV") }) == "split-dwarf"

@@ -1,6 +1,7 @@
 package kova_stage1
 
 import host_artifact_cache
+import build_cas
 import host_frontend_cache
 import host_platform
 import host_macho_hotpatch
@@ -20,11 +21,11 @@ pub fn hcc_publish(layout: HacCacheLayout, key: String, object: String, dwo: Str
     return hac_cgu_store(layout, key, bytes, Some(debug), false)
 }
 
-fn hcc_configure(options: LilBackendOptions, target: LilTarget, kind: u32) -> LilCacheConfig {
+fn hcc_configure(frontend: Option[HfcScope], options: LilBackendOptions, target: LilTarget, kind: u32) -> LilCacheConfig {
     let mode = unsafe { keel_env_get("KEEL_CGU_CACHE") }
     if mode == "0" || mode == "false" || mode == "off" { return LilCacheConfig {} }
-    let compiler = hfc_cached_compiler_digest() catch { return LilCacheConfig {} }
-    let override = if options.global_cache_dir != "" { options.global_cache_dir } else { context.get(LIL_CACHE_OVERRIDE) ?? "" }
+    let compiler = hfc_cached_compiler_digest(frontend) catch { return LilCacheConfig {} }
+    let override = options.global_cache_dir
     let root = hac_cgu_cache_root(true, compiler, override)
     let dev_mode = unsafe { keel_env_get("KOVA_COMPILER_DEV") }
     let debug = if options.opt_level == 0 && target.kind == 1 && unsafe { keel_rt_host_os() } == "linux" {
@@ -40,12 +41,31 @@ fn hcc_configure(options: LilBackendOptions, target: LilTarget, kind: u32) -> Li
         coro_mode: unsafe { keel_env_get("KEEL_CORO_MODE") }, shared: kind == 2,
         symbols: if options.release_symbols { 1 } else { 0 }, wasm_debug: options.wasm_debug,
     }, env_get("KEEL_SANITIZE_MEM"), env_get("KEEL_SANITIZE_QUARANTINE"))
-    return LilCacheConfig { root: root, fingerprint: fingerprint }
+    return LilCacheConfig { root: root, fingerprint: fingerprint, gc_queue: hfc_gc_queue(frontend) }
 }
 
-pub fn hcc_cache_services() -> LilCacheServices {
+// Keep a complete KIR manifest as the seed for each compiler ABI generation.
+// Other actions from the same generation remain eligible for LRU eviction.
+fn hcc_register_generation(frontend: Option[HfcScope], root: String, key: String) {
+    let compiler = hfc_cached_compiler_digest(frontend) catch { return }
+    if !build_digest_valid(compiler) { return }
+    let cache = build_cas_open(root) catch { return }
+    defer build_cas_close(cache)
+    hcc_register_generation_seed(cache, compiler, key)
+}
+
+fn hcc_register_generation_seed(cache: BuildCas, compiler: String, key: String) {
+    let marker = CACHE_GC_GENERATIONS + "/" + compiler
+    let previous = build_read_cache_text(cache, marker)
+    if previous == key || hac_generation_complete(cache.fs, previous) || !hac_generation_complete(cache.fs, key) { return }
+    build_publish_cache_text(cache, marker, key) catch {}
+}
+
+pub fn hcc_cache_services(frontend: Option[HfcScope]) -> LilCacheServices {
     return LilCacheServices {
-        configure: hcc_configure,
+        configure: |options: LilBackendOptions, target: LilTarget, kind: u32| {
+            return hcc_configure(frontend, options, target, kind)
+        },
         object_path: |root: String, key: String| { return hac_cgu_object_path(hac_cache_layout(root), key) },
         lookup: |root: String, key: String, dwarf: bool| { return hac_cgu_lookup(hac_cache_layout(root), key, dwarf) },
         lock: |root: String, key: String| { return hac_lock_file(hac_lock_path(hac_cache_layout(root), key)) },
@@ -53,13 +73,19 @@ pub fn hcc_cache_services() -> LilCacheServices {
         publish: |root: String, key: String, object: String, dwo: String, release: bool| {
             return hcc_publish(hac_cache_layout(root), key, object, dwo, release)
         },
-        link_action: Some(hac_cached_link),
+        link_action: Some(|request: LilLinkAction, link: LilLinkFn| {
+            return hac_cached_link(frontend, request, link)
+        }),
         manifest_key: hac_kir_key,
         manifest_lookup: |root: String, key: String, count: i64, dwarf: bool| {
-            return hac_kir_lookup(hac_cache_layout(root), key, count, dwarf)
+            let hit = hac_kir_lookup(hac_cache_layout(root), key, count, dwarf)
+            if hit.is_some() { hcc_register_generation(frontend, root, key) }
+            return hit
         },
         manifest_store: |root: String, key: String, keys: Vec[String]| {
-            return hac_kir_store(hac_cache_layout(root), key, keys)
+            try hac_kir_store(hac_cache_layout(root), key, keys)
+            hcc_register_generation(frontend, root, key)
+            return Ok(void)
         },
     }
 }

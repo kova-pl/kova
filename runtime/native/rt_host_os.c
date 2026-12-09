@@ -23,6 +23,7 @@
 #else
 #include <dirent.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stddef.h>
 #include <spawn.h>
 #include <sys/file.h>
@@ -598,6 +599,50 @@ int64_t keel_rt_host_spawn(const char *path, const char *cwd, uintptr_t argv,
     if (WIFEXITED(status)) return WEXITSTATUS(status);
     return WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1;
 #endif
+}
+
+#if !defined(_WIN32)
+static void *host_reap_child(void *value) {
+    const pid_t child = (pid_t)(intptr_t)value;
+    while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {}
+    return NULL;
+}
+#endif
+
+int64_t keel_rt_host_spawn_background(const char *path, uintptr_t argv, uintptr_t envp) {
+#if defined(_WIN32)
+    wchar_t *program = host_wide(path);
+    wchar_t *line = host_windows_vector((const char *const *)argv, false);
+    wchar_t *env = host_windows_vector((const char *const *)envp, true);
+    STARTUPINFOW startup = {0};
+    PROCESS_INFORMATION child;
+    startup.cb = sizeof(startup);
+    const bool started = program && line && env &&
+        CreateProcessW(program, line, NULL, NULL, FALSE, CREATE_UNICODE_ENVIRONMENT |
+                       CREATE_NO_WINDOW, env, NULL, &startup, &child);
+    free(program);
+    free(line);
+    free(env);
+    if (!started) return -1;
+    CloseHandle(child.hThread);
+    CloseHandle(child.hProcess);
+#else
+    posix_spawn_file_actions_t actions;
+    if (posix_spawn_file_actions_init(&actions) != 0) return -1;
+    int error = posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    for (int fd = STDOUT_FILENO; !error && fd <= STDERR_FILENO; ++fd)
+        error = posix_spawn_file_actions_addopen(&actions, fd, "/dev/null", O_WRONLY, 0);
+    pid_t child;
+    if (!error) error = posix_spawn(&child, path, &actions, NULL, (char *const *)argv, (char *const *)envp);
+    posix_spawn_file_actions_destroy(&actions);
+    if (error) return -1;
+    pthread_t reaper;
+    if (pthread_create(&reaper, NULL, host_reap_child, (void *)(intptr_t)child) == 0)
+        pthread_detach(reaper);
+    else
+        waitpid(child, NULL, WNOHANG);
+#endif
+    return 0;
 }
 
 int64_t keel_rt_host_read(int fd, void *bytes, int64_t count) {

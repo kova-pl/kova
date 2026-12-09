@@ -1,11 +1,13 @@
 package kova_stage1
 
 import host_artifact_cache
+import build_cas
 import host_codegen_driver
 import host_debug_decode
 import host_project_build
 import host_wasm_split
 import llvm_ir_extra
+import llvm_ir_lower.{LilBackendOptions}
 import llvm_kir_parse.{lkp_parse_kir_declarations, lkp_free_module}
 import std.bytes.{Bytes}
 import std.collections.{HashMap, Vec}
@@ -29,26 +31,26 @@ struct HcbWasmState {
     functions: Vec[HcbFunction], effects: HashMap[String, bool],
 }
 
-const HCB_WASM: Key[HcbWasmState] = Key[HcbWasmState] {}
-
 fn hcb_functions(kir: String, input: String, snapshot: String) -> Result[Vec[HcbFunction], String] {
     let module = try lkp_parse_kir_declarations(kir)
     defer lkp_free_module(module)
     let files = hdd_parse_stage1_wasm_files(snapshot) catch { return Err("invalid WASM frontend snapshot") }
     let Some(files) = files else { return Err("missing WASM frontend snapshot") }
     defer hdd_destroy_wasm_snapshot(files)
-    let owners = HashMap[String, String].new()
+    let owners = HashMap[String, HddWasmFile].new()
     defer owners.destroy()
     let directory = path_dirname(hps_canonical(input))
     for file in files.files {
-        let path = hws_snapshot_path(directory, file.path)
-        owners.insert(path, hws_package_name(path, file.package_name))
+        let identity = if file.kir_path == "" { file.path } else { file.kir_path }
+        if owners.contains(identity) { return Err("duplicate WASM KIR source identity: " + identity) }
+        owners.insert(identity, file)
     }
     let functions = Vec[HcbFunction].new()
     for function in module.functions {
         if function.is_extern || function.source_file == "" { continue }
-        let path = hws_snapshot_path(directory, function.source_file)
-        if let Some(owner) = owners.get(path) {
+        if let Some(file) = owners.get(function.source_file) {
+            let path = hws_snapshot_path(directory, file.path)
+            let owner = hws_package_name(path, file.package_name)
             functions.push(HcbFunction { name: function.signature.name, package_name: owner,
                 file: path, line: function.location.line, published: function.location.is_pub,
                 no_suspend: function.suspension == "no_suspend" })
@@ -89,8 +91,7 @@ fn hcb_write_owners(mut writer: JsonBuilder, functions: Vec[HcbFunction]) {
     writer.end_object()
 }
 
-fn hcb_infer_wasm(request: HwsBuildRequest, plan: HwsChunkPlan) -> Result[HwsAbiEvidence, String] {
-    let state = context.get(HCB_WASM) ?? { return Err("missing WASM symbol locations") }
+fn hcb_infer_wasm(state: HcbWasmState, request: HwsBuildRequest, plan: HwsChunkPlan) -> Result[HwsAbiEvidence, String] {
     let mut writer = JsonBuilder.create()
     defer writer.close()
     writer.begin_object()
@@ -158,18 +159,12 @@ fn hcb_link_base(request: HwsLinkRequest, mut writer: JsonBuilder) -> Result[Str
     return Ok(kir)
 }
 
-fn hcb_link_app(request: HwsLinkRequest, mut writer: JsonBuilder) -> Result[String, String] {
-    let state = context.get(HCB_WASM) ?? { return Err("missing WASM symbol locations") }
+fn hcb_link_app(state: HcbWasmState, request: HwsLinkRequest, mut writer: JsonBuilder) -> Result[String, String] {
     let plan = request.plan
     let name = request.chunk.package.name
     let gc = request.base.packages.contains("gc")
     let routes = hcb_lazy_routes(plan)
     defer routes.destroy()
-    if name == "std.crypto" {
-        writer.begin_field_array("archives")
-        writer.elem_str(request.base.crypto)
-        writer.end_array()
-    }
     hcb_write_routes(writer, plan, state.functions)
     hcb_write_owners(writer, state.functions)
     writer.begin_field_object("effects")
@@ -201,14 +196,15 @@ fn hcb_link_app(request: HwsLinkRequest, mut writer: JsonBuilder) -> Result[Stri
     return Ok(request.build.kir)
 }
 
-fn hcb_link_chunk(request: HwsLinkRequest) -> Result[Bytes, String] {
+fn hcb_link_chunk(state: Option[HcbWasmState], request: HwsLinkRequest) -> Result[Bytes, String] {
     let mut writer = JsonBuilder.create()
     defer writer.close()
     writer.begin_object()
     writer.field_str("package", request.chunk.package.name)
     writer.field_bool("standard", hws_is_standard(request.chunk.package.name))
     let base = request.chunk.layer < 2
-    let kir = if base { try hcb_link_base(request, writer) } else { try hcb_link_app(request, writer) }
+    let kir = if base { try hcb_link_base(request, writer) } else { try hcb_link_app(state ?? { return Err("missing WASM symbol locations") }, request, writer) }
+    if kir != "" && request.base.math != "" { writer.field_str("support_archive", request.base.math) }
     writer.end_object()
     let object = path_join(request.scratch, "chunk.o")
     let output = path_join(request.scratch, "chunk.wasm")
@@ -218,8 +214,7 @@ fn hcb_link_chunk(request: HwsLinkRequest) -> Result[Bytes, String] {
     return hws_read_bytes(output)
 }
 
-fn hcb_link_trace(request: HwsTraceRequest) -> Result[void, String] {
-    let state = context.get(HCB_WASM) ?? { return Err("missing WASM symbol locations") }
+fn hcb_link_trace(state: HcbWasmState, request: HwsTraceRequest) -> Result[void, String] {
     let functions = Vec[HcbFunction].new()
     defer functions.destroy()
     for function in state.functions {
@@ -264,30 +259,38 @@ fn hcb_link_trace(request: HwsTraceRequest) -> Result[void, String] {
     return Ok(void)
 }
 
-fn hcb_wasm_backend() -> HwsBackend {
-    return HwsBackend { runtime_dir: lie_wasm_runtime_dir(),
-        verify_sources: Some(stage1_verify_split_sources), infer_chunk_abi: Some(hcb_infer_wasm),
-        link_chunk: Some(hcb_link_chunk), link_trace: Some(hcb_link_trace), gzip_size: Some(lie_gzip_size) }
+fn hcb_wasm_backend(state: Option[HcbWasmState], queue: Option[HostCacheGcQueue]) -> HwsBackend {
+    let infer = |request: HwsBuildRequest, plan: HwsChunkPlan| -> Result[HwsAbiEvidence, String] {
+        let active = state ?? { return Err("missing WASM symbol locations") }
+        return hcb_infer_wasm(active, request, plan)
+    }
+    let link_chunk = |request: HwsLinkRequest| { return hcb_link_chunk(state, request) }
+    let link_trace = |request: HwsTraceRequest| -> Result[void, String] {
+        let active = state ?? { return Err("missing WASM symbol locations") }
+        return hcb_link_trace(active, request)
+    }
+    return HwsBackend { runtime_dir: lie_wasm_runtime_dir(), gc_queue: queue,
+        verify_sources: Some(stage1_verify_split_sources), infer_chunk_abi: Some(infer),
+        link_chunk: Some(link_chunk), link_trace: Some(link_trace), gzip_size: Some(lie_gzip_size) }
 }
 
-fn hcb_wasm_build(request: HcdWasmRequest) -> Result[i64, String] {
+fn hcb_wasm_build(request: HcdWasmRequest, queue: Option[HostCacheGcQueue]) -> Result[i64, String] {
     let overlays = hcd_project_overlays(request.project)
     defer overlays.destroy()
     let functions = try hcb_functions(request.kir, request.input, request.snapshot)
     let effects = HashMap[String, bool].new()
     defer { functions.destroy(); effects.destroy() }
-    with (HCB_WASM: HcbWasmState { functions: functions, effects: effects }) {
-        return hws_wasm_build(HwsBuildRequest {
-            root: request.root, input: request.input, target: request.target, opt: request.opt_level,
-            output: request.output, emit: request.emit, manifest: request.manifest, base_url: request.base_url,
-            wasm_debug: request.wasm_debug, kir: request.kir, snapshot: request.snapshot, trace: request.trace,
-            keep_object: request.keep_object, libraries: request.libraries, split: request.split, overlays: overlays,
-        }, hcb_wasm_backend())
-    }
+    let state = HcbWasmState { functions: functions, effects: effects }
+    return hws_wasm_build(HwsBuildRequest {
+        root: request.root, input: request.input, target: request.target, opt: request.opt_level,
+        output: request.output, emit: request.emit, manifest: request.manifest, base_url: request.base_url,
+        wasm_debug: request.wasm_debug, kir: request.kir, snapshot: request.snapshot, trace: request.trace,
+        keep_object: request.keep_object, libraries: request.libraries, split: request.split, overlays: overlays,
+    }, hcb_wasm_backend(Some(state), queue))
 }
 
-fn hcb_pack_base(request: HcdWasmPackRequest) -> Result[i64, String] {
-    return hws_pack_base(request.target, request.output, request.base_url, request.include, hcb_wasm_backend())
+fn hcb_pack_base(request: HcdWasmPackRequest, queue: Option[HostCacheGcQueue]) -> Result[i64, String] {
+    return hws_pack_base(request.target, request.output, request.base_url, request.include, hcb_wasm_backend(None, queue))
 }
 
 fn hcb_analyze_trace(request: HcdWasmTraceRequest) -> Result[i64, String] {
@@ -296,7 +299,8 @@ fn hcb_analyze_trace(request: HcdWasmTraceRequest) -> Result[i64, String] {
 
 fn hcb_observed(request: HacObservedLink, frames: Vec[HacCoroFrame]) -> Result[void, String] {
     let raw = try lie_link_observed(request.kir, request.output, request.object,
-        request.opt_level, request.self_link, request.release_symbols, request.libraries)
+        LilBackendOptions { opt_level: request.opt_level, self_link: request.self_link,
+            release_symbols: request.release_symbols, libraries: request.libraries, libc_mode: request.libc_mode })
     let rows = try hws_items(raw)
     defer rows.destroy()
     for row in rows {
@@ -340,8 +344,10 @@ fn hcb_compile_probe(request: HacProbeCompile) -> Result[void, String] {
     return lie_compile_probe(request.kir, request.object, writer.finish())
 }
 
-fn hcb_link_probe(object: String, output: String, libraries: String) -> Result[void, String] {
-    return lie_link_object(object, output, libraries)
+fn hcb_link_probe(request: HacProbeLink) -> Result[void, String] {
+    return lie_link_object(request.object, request.output, LilBackendOptions {
+        libraries: request.libraries, libc_mode: request.libc_mode,
+    })
 }
 
 fn hcb_artifact_backend() -> HacBackend {
@@ -349,9 +355,15 @@ fn hcb_artifact_backend() -> HacBackend {
         probe_link: hcb_link_probe, build_id: None }
 }
 
-fn hcb_hooks() -> HcdHooks {
+fn hcb_hooks(frontend: Option[HfcScope]) -> HcdHooks {
+    let backend = hcb_artifact_backend()
+    let queue = hfc_gc_queue(frontend)
+    let observed = |request: HcdObservedRequest| { return hac_observed_build(backend, request) }
+    let probe = |request: HcdProbeRequest| { return hac_run_probe(backend, request) }
+    let wasm_build = |request: HcdWasmRequest| { return hcb_wasm_build(request, queue) }
+    let wasm_pack = |request: HcdWasmPackRequest| { return hcb_pack_base(request, queue) }
     return HcdHooks { prepare_split: Some(hcb_prepare_split), frontend_overlay: Some(stage1_codegen_overlay_project),
-        wasm_build: Some(hcb_wasm_build), wasm_pack_base: Some(hcb_pack_base), wasm_analyze_trace: Some(hcb_analyze_trace),
+        wasm_build: Some(wasm_build), wasm_pack_base: Some(wasm_pack), wasm_analyze_trace: Some(hcb_analyze_trace),
         debug_decode: Some(hdd_decode_crash_packet_json), gzip_size: Some(lie_gzip_size), wasm_size: Some(hws_wasm_size),
-        observed_build: Some(hac_observed_build), run_probe: Some(hac_run_probe) }
+        observed_build: Some(observed), run_probe: Some(probe) }
 }

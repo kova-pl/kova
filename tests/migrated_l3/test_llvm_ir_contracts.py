@@ -390,7 +390,7 @@ fn main() -> void {{
     check_lifetimes(calls, results)
     _, _, loop = function(ir, "keel_fn_verify_loop")
     arrays = set(re.findall(r"^  (%[\w.]+) = alloca \[8 x i64\]", loop, re.M))
-    captured = arrays.intersection(re.findall(r"call void @keel_ctx_push\(i64 \d+, ptr (%[\w.]+)\)", loop))
+    captured = arrays.intersection(re.findall(r"insertvalue \{ i64, ptr \} \{ i64 \d+, ptr null \}, ptr (%[\w.]+), 1", loop))
     assert captured, "missing aggregate captured by defer"
     for slot in captured:
         assert not re.search(rf"@llvm.lifetime.\w+\.p0\(ptr {re.escape(slot)}\)", loop)

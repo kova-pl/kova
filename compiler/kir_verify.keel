@@ -5,6 +5,10 @@ import snapshot_forms
 import hir_kir
 import std.collections.{Vec}
 
+const KIR_VERIFY_FINAL: i64 = 0
+const KIR_VERIFY_CLOSURES: i64 = 1
+const KIR_VERIFY_CLEANUP: i64 = 2
+
 // This is a post-emission contract check, not another lowering pass. Two
 // sequential walks collect signatures and check uses, including forward calls.
 struct KirVerifySignature {
@@ -39,6 +43,8 @@ struct KirVerifyValue {
 }
 
 struct KirVerifyWalk {
+    stage: i64,
+    cleanup: i64,
     functions: i64,
     signatures: Vec[KirVerifySignature],
     enums: i64,
@@ -273,6 +279,85 @@ fn kir_verify_callable(ty: String) -> KirVerifySignature {
     return KirVerifySignature { result: str_slice(ty, i + 2, str_len(ty)), params: params }
 }
 
+fn kir_verify_entry(w: KirVerifyWalk, target: String, signature: KirVerifySignature, environment: String) {
+    let id = sym_index_find(w.functions, target)
+    if id < 0 {
+        kir_verify_problem(w, "undefined closure entry '" + target + "'")
+        return
+    }
+    let actual = w.signatures.index_get(id)
+    let skip = if environment != "" { 1 } else { 0 }
+    if svec_len(actual.params) != svec_len(signature.params) + skip {
+        kir_verify_problem(w, "wrong parameter count for closure entry '" + target + "'")
+        return
+    }
+    kir_verify_check_type(w, signature.result, actual.result, "closure entry result")
+    if skip == 1 {
+        let expected = svec_get(actual.params, 0)
+        if !str_starts_with(expected, "ref:") || !str_starts_with(environment, "ref:") {
+            kir_verify_problem(w, "closure environment requires a managed reference")
+        } else {
+            kir_verify_check_type(w, expected, environment, "closure environment type")
+        }
+    }
+    let mut i = 0
+    while i < svec_len(signature.params) {
+        kir_verify_check_type(w, svec_get(signature.params, i), svec_get(actual.params, i + skip), "closure entry parameter")
+        i += 1
+    }
+}
+
+fn kir_verify_cleanup_scope() -> i64 {
+    let state = svec_new()
+    let _mark = svec_push(state, "")
+    let _pending = svec_push(state, "")
+    return state
+}
+
+fn kir_verify_cleanup_copy(state: i64) -> i64 {
+    let copy = kir_verify_cleanup_scope()
+    svec_set(copy, 0, svec_get(state, 0))
+    svec_set(copy, 1, svec_get(state, 1))
+    return copy
+}
+
+fn kir_verify_cleanup_merge(w: KirVerifyWalk, left: String, right: String) -> String {
+    if left == "" { return right }
+    if right != "" && left != right { kir_verify_problem(w, "missing cleanup on normal exit") }
+    return left
+}
+
+fn kir_verify_cleanup_call(w: KirVerifyWalk, form: SnapshotForm, first: i64) {
+    let target = body_token(form, first)
+    if str_starts_with(target, "$using.cleanup.") {
+        // A direct call bypasses the runtime's armed bit after a move.
+        kir_verify_problem(w, "direct cleanup can release a moved-out resource: " + target)
+    } else if str_eq(target, "keel_cleanup_push") {
+        let kind = body_next(form, first + 1)
+        // TaskScope owns its registration across the runtime helper call.
+        if str_eq(body_token(form, kind + 1), "scalar") &&
+            str_eq(body_token(form, kind + 2), "i32") &&
+            str_eq(body_token(form, kind + 3), "3") { return }
+        if !str_eq(svec_get(w.cleanup, 1), "") {
+            kir_verify_problem(w, "cleanup registration without a matching exit cleanup")
+        }
+        let mark = svec_get(w.cleanup, 0)
+        if str_eq(mark, "") { kir_verify_problem(w, "cleanup registration has no saved stack mark") }
+        svec_set(w.cleanup, 1, mark)
+        svec_set(w.cleanup, 0, "")
+    } else if str_eq(target, "keel_cleanup_unwind_to") && w.deferred &&
+        str_eq(body_token(form, first + 2), "var") &&
+        str_eq(body_token(form, first + 3), svec_get(w.cleanup, 1)) {
+        svec_set(w.cleanup, 1, "")
+    }
+}
+
+fn kir_verify_cleanup_exit(w: KirVerifyWalk) {
+    if !str_eq(svec_get(w.cleanup, 1), "") {
+        kir_verify_problem(w, "missing cleanup on normal exit")
+    }
+}
+
 fn kir_verify_true(form: SnapshotForm, start: i64) -> bool {
     return str_eq(body_token(form, start), "(") && str_eq(body_token(form, start + 1), "bool") &&
         str_eq(body_token(form, start + 2), "1")
@@ -289,26 +374,41 @@ fn kir_verify_form(w: KirVerifyWalk, form: SnapshotForm, start: i64) -> KirVerif
 fn kir_verify_operation(w: KirVerifyWalk, form: SnapshotForm, head: String, first: i64, end: i64) -> KirVerifyValue {
     let base = read_state_cell(w.count)
     if str_eq(head, "block") {
+        let mut block = w
+        if w.stage == KIR_VERIFY_CLEANUP && !w.deferred { block.cleanup = kir_verify_cleanup_scope() }
         let mut value = KirVerifyValue { ty: "void" }
         let mut i = first
         let mut stops = false
         while i < end && svec_len(w.problem) == 0 {
             if value.closed { kir_verify_problem(w, "instruction after basic block terminator"); break }
-            value = kir_verify_form(w, form, i)
+            value = kir_verify_form(block, form, i)
             stops = stops || value.stops
             i = body_next(form, i)
         }
+        if w.stage == KIR_VERIFY_CLEANUP && !w.deferred && !stops { kir_verify_cleanup_exit(block) }
         kir_verify_restore(w, base)
         value.stops = stops
         value.closed = false
         return value
     }
     let calling = str_eq(head, "call")
+    let indirect = str_eq(head, "INVOKE") || str_eq(head, "INVOKE_NOSUSPEND")
+    let erased_call = str_eq(head, "dyn_call") || str_eq(head, "dyn_call_nosuspend")
     let binding = str_eq(head, "let") || str_eq(head, "LET")
     let returning = str_eq(head, "ret") || str_eq(head, "RET") || str_eq(head, "MUST_TAIL_CALL") || str_eq(head, "must_tail_call")
     let loop = str_eq(head, "while") || str_eq(head, "for")
     let scoped = str_eq(head, "catch") || str_eq(head, "arm") || str_eq(head, "for")
+    let conditional = str_eq(head, "if") || str_eq(head, "ifexpr")
+    let match_expression = str_eq(head, "match_expr")
+    let short_circuit = str_eq(head, "catch") || str_eq(head, "orelse") || (str_eq(head, "bin") &&
+        (str_eq(body_token(form, first), "&&") || str_eq(body_token(form, first), "||")))
+    let cleanup_branches = w.stage == KIR_VERIFY_CLEANUP &&
+        (conditional || match_expression || short_circuit || loop)
     let mut walk = w
+    if w.stage == KIR_VERIFY_CLEANUP && !w.deferred &&
+        (loop || scoped || str_eq(head, "if") || str_eq(head, "ifexpr") || str_eq(head, "match_expr")) {
+        kir_verify_cleanup_exit(w)
+    }
     if loop { walk.loop_break = new_state_cell(0) }
     if str_eq(head, "defer") { walk.deferred = true; walk.loop_break = StateCell { storage: 0 } }
     let mut operand_start = if calling { first + 1 } else { first }
@@ -327,8 +427,10 @@ fn kir_verify_operation(w: KirVerifyWalk, form: SnapshotForm, head: String, firs
         str_eq(head, "CHANNEL_PACK") || str_eq(head, "CHANNEL_DISCARD") {
         operand_start = kir_verify_type(form, first).next
     }
-    if str_eq(head, "wrap") || str_eq(head, "ctx_get") { operand_start = kir_verify_type(form, first + 1).next }
-    if str_eq(head, "dyn_call") { operand_start = kir_verify_type(form, first + 2).next }
+    if str_eq(head, "wrap") || str_eq(head, "ctx_get") || str_eq(head, "evidence_get") {
+        operand_start = kir_verify_type(form, first + 1).next
+    }
+    if erased_call { operand_start = kir_verify_type(form, first + 2).next }
     if str_eq(head, "arm") {
         let pattern = kir_verify_type(form, first)
         kir_verify_pattern(w, pattern.text)
@@ -343,6 +445,7 @@ fn kir_verify_operation(w: KirVerifyWalk, form: SnapshotForm, head: String, firs
     if str_eq(head, "catch") { catch_at = body_next(form, first) }
     let mut values = Vec[KirVerifyValue].new()
     let positions = ivec_new()
+    let mut pending_on_branch = ""
     let mut i = operand_start
     while i < end && svec_len(w.problem) == 0 {
         if i == catch_at {
@@ -352,11 +455,18 @@ fn kir_verify_operation(w: KirVerifyWalk, form: SnapshotForm, head: String, firs
             continue
         }
         if str_eq(body_token(form, i), "(") {
-            values.push(kir_verify_form(walk, form, i))
+            let mut operand = walk
+            let branch = cleanup_branches && values.len() > 0
+            if branch { operand.cleanup = kir_verify_cleanup_copy(walk.cleanup) }
+            let value = kir_verify_form(operand, form, i)
+            if branch && !value.stops {
+                pending_on_branch = kir_verify_cleanup_merge(w, pending_on_branch, svec_get(operand.cleanup, 1))
+            }
+            values.push(value)
             let _position = ivec_push(positions, i)
             i = body_next(form, i)
         } else {
-            if calling || binding || returning || str_eq(head, "INVOKE") || str_eq(head, "EXPR") || str_eq(head, "expr") {
+            if calling || binding || returning || indirect || str_eq(head, "EXPR") || str_eq(head, "expr") {
                 kir_verify_problem(w, "expected a parenthesized operand")
             }
             i += 1
@@ -364,11 +474,23 @@ fn kir_verify_operation(w: KirVerifyWalk, form: SnapshotForm, head: String, firs
     }
     let a = if values.len() > 0 { values.index_get(0) } else { KirVerifyValue {} }
     let b = if values.len() > 1 { values.index_get(1) } else { KirVerifyValue {} }
+    if cleanup_branches {
+        // A fallback or loop body can be skipped, so only a complete set
+        // of alternatives can discharge a mark from the incoming path.
+        let pending = if conditional && values.len() == 3 { pending_on_branch }
+            else if match_expression { svec_get(w.cleanup, 1) }
+            else { kir_verify_cleanup_merge(w, svec_get(w.cleanup, 1), pending_on_branch) }
+        svec_set(w.cleanup, 1, pending)
+    }
     let mut result = KirVerifyValue {}
     if binding {
         if values.len() != 1 { kir_verify_problem(w, "local initializer requires one operand") }
         kir_verify_check_type(w, declared.text, a.ty, "local initializer")
         kir_verify_bind(w, body_token(form, first), declared.text)
+        if w.stage == KIR_VERIFY_CLEANUP && str_eq(body_token(form, operand_start + 1), "call") &&
+            str_eq(body_token(form, operand_start + 2), "keel_cleanup_top") {
+            svec_set(w.cleanup, 0, body_token(form, first))
+        }
         result = KirVerifyValue { ty: "void", stops: a.stops }
     } else if str_eq(head, "var") {
         result.ty = kir_verify_local(w, body_token(form, first))
@@ -394,7 +516,8 @@ fn kir_verify_operation(w: KirVerifyWalk, form: SnapshotForm, head: String, firs
             result.ty = sig.result
         }
         result.stops = str_eq(target, "keel_trap")
-    } else if str_eq(head, "INVOKE") {
+        if w.stage == KIR_VERIFY_CLEANUP { kir_verify_cleanup_call(w, form, first) }
+    } else if indirect {
         if str_starts_with(a.ty, "fnptr:") || str_starts_with(a.ty, "closure:") {
             let sig = kir_verify_callable(a.ty)
             if values.len() - 1 != svec_len(sig.params) { kir_verify_problem(w, "wrong argument count for indirect call") }
@@ -406,18 +529,32 @@ fn kir_verify_operation(w: KirVerifyWalk, form: SnapshotForm, head: String, firs
             result.ty = sig.result
         } else if !str_eq(a.ty, "") { kir_verify_problem(w, "indirect call requires a callable local, got " + a.ty) }
     } else if returning {
+        if w.stage == KIR_VERIFY_CLEANUP && !a.stops { kir_verify_cleanup_exit(w) }
         if w.deferred { kir_verify_problem(w, "return exits a deferred block") }
         if values.len() > 1 { kir_verify_problem(w, "return requires at most one operand") }
         kir_verify_check_type(w, w.result, if values.len() == 0 { "void" } else { a.ty }, "return type")
         result.stops = true
         result.closed = true
     } else if str_eq(head, "break") || str_eq(head, "BREAK") || str_eq(head, "continue") || str_eq(head, "CONTINUE") {
+        if w.stage == KIR_VERIFY_CLEANUP { kir_verify_cleanup_exit(w) }
         if w.loop_break.storage == 0 { kir_verify_problem(w, "loop terminator outside a loop") }
         else if str_eq(head, "break") || str_eq(head, "BREAK") { write_state_cell(w.loop_break, 1) }
         result.stops = true
         result.closed = true
     } else if typed {
         result.ty = kir_verify_type(form, first).text
+        if w.stage == KIR_VERIFY_CLOSURES && (str_eq(head, "FN_ADDR") || str_eq(head, "CLOSURE")) {
+            let kind = if str_eq(head, "FN_ADDR") { "fnptr:" } else { "closure:" }
+            if !str_starts_with(result.ty, kind) {
+                kir_verify_problem(w, "invalid callable representation for " + head)
+            } else if values.len() > (if str_eq(head, "CLOSURE") { 1 } else { 0 }) {
+                kir_verify_problem(w, "wrong operand count for " + head)
+            } else if values.len() == 1 && a.ty == "" {
+                kir_verify_problem(w, "unknown closure environment type")
+            } else {
+                kir_verify_entry(w, body_token(form, operand_start), kir_verify_callable(result.ty), a.ty)
+            }
+        }
         if str_eq(head, "ifexpr") && values.len() == 3 {
             let c = values.index_get(2)
             // Exiting branches produce no value; every other branch must
@@ -450,7 +587,13 @@ fn kir_verify_operation(w: KirVerifyWalk, form: SnapshotForm, head: String, firs
                 }
                 arm += 1
             }
-            result.stops = exits && (complete || covered == kir_verify_match_size(w, a.ty))
+            complete = complete || covered == kir_verify_match_size(w, a.ty)
+            result.stops = exits && complete
+            if cleanup_branches {
+                let pending = if complete { pending_on_branch }
+                    else { kir_verify_cleanup_merge(w, svec_get(w.cleanup, 1), pending_on_branch) }
+                svec_set(w.cleanup, 1, pending)
+            }
         }
     } else if str_eq(head, "intop") {
         result.ty = if str_starts_with(body_token(form, first), "checked_") { kir_verify_option(a.ty) } else { a.ty }
@@ -468,7 +611,8 @@ fn kir_verify_operation(w: KirVerifyWalk, form: SnapshotForm, head: String, firs
         result = a
     } else if str_eq(head, "wrap") {
         result.ty = kir_verify_type(form, first + 1).text
-    } else if str_eq(head, "struct") || str_eq(head, "struct_spread") || str_eq(head, "ARRAY_LIT") || str_eq(head, "ARRAY_REPEAT") {
+    } else if str_eq(head, "struct") || str_eq(head, "struct_view") || str_eq(head, "struct_spread") ||
+        str_eq(head, "ARRAY_LIT") || str_eq(head, "ARRAY_REPEAT") {
         result.ty = "struct:" + body_token(form, first)
     } else if str_eq(head, "enum") { result.ty = "enum:" + body_token(form, first)
     } else if str_eq(head, "field") {
@@ -497,11 +641,12 @@ fn kir_verify_operation(w: KirVerifyWalk, form: SnapshotForm, head: String, firs
         }
     } else if str_eq(head, "new") || str_eq(head, "NEW") { result.ty = "ref:" + a.ty
     } else if str_eq(head, "new_in") || str_eq(head, "NEW_IN") { result.ty = "ref:" + b.ty
-    } else if str_eq(head, "ctx_get") { result.ty = kir_verify_option(kir_verify_type(form, first + 1).text)
+    } else if str_eq(head, "ctx_get") || str_eq(head, "evidence_get") {
+        result.ty = kir_verify_option(kir_verify_type(form, first + 1).text)
     } else if str_eq(head, "SLICE_BYTE") || str_eq(head, "slice_byte") {
         if str_eq(a.ty, "str") { result.ty = "u8" }
         else if str_starts_with(a.ty, "slice") { result.ty = str_slice(a.ty, kir_verify_colon(a.ty) + 1, str_len(a.ty)) }
-    } else if str_eq(head, "dyn_call") { result.ty = kir_verify_type(form, first + 2).text
+    } else if erased_call { result.ty = kir_verify_type(form, first + 2).text
     } else if str_eq(head, "MATCH") { result.ty = a.ty
     } else if str_eq(head, "SET") || str_eq(head, "set") {
         kir_verify_check_type(w, a.ty, b.ty, "assignment")
@@ -547,6 +692,10 @@ fn kir_strip_locations(text: String) -> String {
 }
 
 fn kir_verify(text: String, fallback: String) -> KirVerification {
+    return kir_verify_stage(text, fallback, KIR_VERIFY_FINAL)
+}
+
+fn kir_verify_stage(text: String, fallback: String, stage: i64) -> KirVerification {
     let lines = Vec[KirVerifyLine].new()
     let files = sym_index_new()
     let paths = svec_new()
@@ -554,6 +703,7 @@ fn kir_verify(text: String, fallback: String) -> KirVerification {
     let mut source_line = 1
     let mut column = 1
     let mut w = KirVerifyWalk {
+        stage: stage, cleanup: if stage == KIR_VERIFY_CLEANUP { kir_verify_cleanup_scope() } else { 0 },
         functions: sym_index_new(), signatures: Vec[KirVerifySignature].new(),
         enums: sym_index_new(), arrays: sym_index_new(), array_elements: svec_new(),
         fields: sym_index_new(), field_types: svec_new(), locals: sym_index_new(),
@@ -677,6 +827,8 @@ fn kir_verify(text: String, fallback: String) -> KirVerification {
     let loop_breaks = ivec_new()
     let infinite_loops = ivec_new()
     let deferred = ivec_new()
+    let cleanup_entries = ivec_new()
+    let cleanup_pending = svec_new()
     let match_sizes = ivec_new()
     let match_seen = ivec_new()
     let match_counts = ivec_new()
@@ -697,6 +849,7 @@ fn kir_verify(text: String, fallback: String) -> KirVerification {
             stopped = false
             closed = false
             kir_verify_restore(w, 0)
+            if stage == KIR_VERIFY_CLEANUP { w.cleanup = kir_verify_cleanup_scope() }
             w.result = kir_verify_type(form, 2).text
             let mut p = kir_verify_type(form, 2).next
             while p < svec_len(form.tokens) {
@@ -709,6 +862,10 @@ fn kir_verify(text: String, fallback: String) -> KirVerification {
         } else if str_eq(head, "ENDFN") {
             if !inside || depth != 0 { return kir_verify_failure(row, "unbalanced basic block or ENDFN") }
             if !stopped && !str_eq(w.result, "void") { return kir_verify_failure(row, "non-void function has no return terminator") }
+            if stage == KIR_VERIFY_CLEANUP && !stopped {
+                kir_verify_cleanup_exit(w)
+                if svec_len(w.problem) > 0 { return kir_verify_failure(row, svec_get(w.problem, 0)) }
+            }
             inside = false
         } else if inside {
             if str_eq(head, "EXT") || str_eq(head, "IMPORT") || str_eq(head, "STRUCT") || str_eq(head, "STRUCT_C") || str_eq(head, "KIR") {
@@ -720,12 +877,23 @@ fn kir_verify(text: String, fallback: String) -> KirVerification {
                 closed = false
                 if depth == 0 { return kir_verify_failure(row, "basic block ending without opener") }
                 let opener = svec_get(frames, depth - 1)
+                if stage == KIR_VERIFY_CLEANUP && !w.deferred {
+                    if !stopped { kir_verify_cleanup_exit(w) }
+                    if svec_len(w.problem) > 0 { return kir_verify_failure(row, svec_get(w.problem, 0)) }
+                    w.cleanup = kir_verify_cleanup_scope()
+                }
                 let correct = (str_eq(opener, "IF") && (str_eq(head, "ELSE") || str_eq(head, "ENDIF"))) ||
                     (str_eq(opener, "MATCH") && (str_eq(head, "ARM") || str_eq(head, "DEFAULT") || str_eq(head, "ENDMATCH"))) ||
                     str_eq(head, "END" + opener)
                 if !correct { return kir_verify_failure(row, "mismatched basic block ending " + head) }
                 kir_verify_restore(w, ivec_get(bases, depth - 1))
+                let cleanup_entry = ivec_get(cleanup_entries, depth - 1)
+                if cleanup_entry != 0 && !stopped {
+                    let pending = kir_verify_cleanup_merge(w, svec_get(cleanup_pending, depth - 1), svec_get(w.cleanup, 1))
+                    svec_set(cleanup_pending, depth - 1, pending)
+                }
                 if alternate {
+                    if cleanup_entry != 0 { w.cleanup = kir_verify_cleanup_copy(cleanup_entry) }
                     if str_eq(head, "ELSE") && ivec_get(branches, depth - 1) != 0 { return kir_verify_failure(row, "duplicate ELSE") }
                     if str_eq(opener, "MATCH") {
                         if ivec_get(branches, depth - 1) > 0 && !stopped { ivec_set(exits, depth - 1, 0) }
@@ -743,20 +911,28 @@ fn kir_verify(text: String, fallback: String) -> KirVerification {
                     }
                 } else {
                     depth -= 1
+                    let mut complete = str_eq(opener, "IF") && ivec_get(branches, depth) != 0
                     if str_eq(opener, "WHILE") {
                         stopped = ivec_get(infinite_loops, depth) != 0 && read_state_cell(w.loop_break) == 0
                     } else if str_eq(opener, "FOR") { stopped = false }
                     else if str_eq(opener, "DEFER") { w.deferred = false; stopped = false }
                     else if str_eq(opener, "IF") { stopped = stopped && ivec_get(exits, depth) != 0 && ivec_get(branches, depth) != 0 }
                     else if str_eq(opener, "MATCH") {
-                        let complete = sym_index_find(ivec_get(match_seen, depth), "*") >= 0 ||
+                        complete = sym_index_find(ivec_get(match_seen, depth), "*") >= 0 ||
                             ivec_get(match_counts, depth) == ivec_get(match_sizes, depth)
                         stopped = stopped && ivec_get(exits, depth) != 0 && complete
+                    }
+                    if cleanup_entry != 0 {
+                        w.cleanup = cleanup_entry
+                        let pending = svec_get(cleanup_pending, depth)
+                        svec_set(w.cleanup, 1, if complete { pending }
+                            else { kir_verify_cleanup_merge(w, svec_get(w.cleanup, 1), pending) })
                     }
                     stopped = stopped || ivec_get(parents, depth) != 0
                     w.loop_break = StateCell { storage: ivec_get(loop_breaks, depth) }
                     w.deferred = ivec_get(deferred, depth) != 0
                 }
+                if svec_len(w.problem) > 0 { return kir_verify_failure(row, svec_get(w.problem, 0)) }
             } else {
                 if closed { return kir_verify_failure(row, "instruction after basic block terminator") }
                 let value = kir_verify_operation(w, form, head, 1, svec_len(form.tokens))
@@ -766,6 +942,17 @@ fn kir_verify(text: String, fallback: String) -> KirVerification {
                 stopped = stopped || value.stops
                 if str_eq(head, "IF") || str_eq(head, "WHILE") || str_eq(head, "FOR") || str_eq(head, "MATCH") ||
                     str_eq(head, "DEFER") || str_eq(head, "WITH_MEM") || str_eq(head, "WITH_CTX") {
+                    let mut cleanup_entry = 0
+                    if stage == KIR_VERIFY_CLEANUP && !str_eq(head, "DEFER") {
+                        if !w.deferred {
+                            kir_verify_cleanup_exit(w)
+                            if svec_len(w.problem) > 0 { return kir_verify_failure(row, svec_get(w.problem, 0)) }
+                            w.cleanup = kir_verify_cleanup_scope()
+                        } else if str_eq(head, "IF") || str_eq(head, "MATCH") || str_eq(head, "WHILE") || str_eq(head, "FOR") {
+                            cleanup_entry = w.cleanup
+                            w.cleanup = kir_verify_cleanup_copy(cleanup_entry)
+                        }
+                    }
                     let infinite = str_eq(head, "WHILE") && kir_verify_true(form, 1)
                     if depth == svec_len(frames) {
                         let _frame = svec_push(frames, head)
@@ -776,6 +963,8 @@ fn kir_verify(text: String, fallback: String) -> KirVerification {
                         let _loop_break = ivec_push(loop_breaks, w.loop_break.storage)
                         let _infinite = ivec_push(infinite_loops, if infinite { 1 } else { 0 })
                         let _deferred = ivec_push(deferred, if w.deferred { 1 } else { 0 })
+                        let _cleanup_entry = ivec_push(cleanup_entries, cleanup_entry)
+                        let _cleanup_pending = svec_push(cleanup_pending, "")
                         let _size = ivec_push(match_sizes, -1)
                         let _seen = ivec_push(match_seen, 0)
                         let _count = ivec_push(match_counts, 0)
@@ -788,6 +977,8 @@ fn kir_verify(text: String, fallback: String) -> KirVerification {
                         ivec_set(loop_breaks, depth, w.loop_break.storage)
                         ivec_set(infinite_loops, depth, if infinite { 1 } else { 0 })
                         ivec_set(deferred, depth, if w.deferred { 1 } else { 0 })
+                        ivec_set(cleanup_entries, depth, cleanup_entry)
+                        svec_set(cleanup_pending, depth, "")
                     }
                     if str_eq(head, "MATCH") {
                         ivec_set(match_sizes, depth, kir_verify_match_size(w, value.ty))
@@ -816,9 +1007,15 @@ fn kir_verify(text: String, fallback: String) -> KirVerification {
 }
 
 fn kir_verify_report(st: CompilerState, kir: String, fallback: String) -> bool {
-    let result = kir_verify(kir, fallback)
+    return kir_verify_report_stage(st, kir, fallback, KIR_VERIFY_FINAL)
+}
+
+fn kir_verify_report_stage(st: CompilerState, kir: String, fallback: String, stage: i64) -> bool {
+    let result = kir_verify_stage(kir, fallback, stage)
     if !result.valid {
-        report_error(st, "E9901", result.file, result.line, result.column, "ICE[E9901]: invalid emitted KIR: " + result.message)
+        let phase = if stage == KIR_VERIFY_CLOSURES { " after closure conversion" }
+            else if stage == KIR_VERIFY_CLEANUP { " after cleanup insertion" } else { "" }
+        report_error(st, "E9901", result.file, result.line, result.column, "ICE[E9901]: invalid emitted KIR" + phase + ": " + result.message)
     }
     return result.valid
 }

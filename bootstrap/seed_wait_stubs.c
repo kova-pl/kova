@@ -26,6 +26,10 @@ int32_t keel_wait_core_settle(keel_wait_slot_core_t* slot, uint64_t gen, uint64_
     seed_wait_unavailable();
 }
 
+int32_t keel_wait_core_wake(keel_wait_slot_core_t* slot, uint64_t gen, uint64_t token, uint64_t op) {
+    seed_wait_unavailable();
+}
+
 int32_t keel_wait_core_cancel(keel_wait_slot_core_t* slot, uint64_t gen, uint64_t token, uint64_t op) {
     seed_wait_unavailable();
 }
