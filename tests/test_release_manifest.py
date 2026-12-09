@@ -417,6 +417,11 @@ class LayoutTests(unittest.TestCase):
         result, _ = resolve("2026120914")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("must use YYYYMMDDHHMM or YYYYMMDD", result.stdout + result.stderr)
+        result, values = resolve("")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        stamp = values["date-stamp"]
+        self.assertRegex(stamp, r"^[0-9]{12}$")
+        self.assertEqual(values["version"], f"v0.4.5-nightly.{stamp}")
 
     def test_packagers_emit_only_single_track_kova_sdk_layout(self):
         self.assertFalse((ROOT / "scripts/publish_compiler_aliases.py").exists())

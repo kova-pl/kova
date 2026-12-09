@@ -313,6 +313,10 @@ class LockValidationTests(unittest.TestCase):
 
     def test_required_fields_and_types(self):
         baseline = RepositoryFixture.lock_document()
+        nightly = json.loads(json.dumps(baseline))
+        nightly["stage0_version"] = "v0.4.5-nightly.202612091435"
+        nightly["release_tag"] = "nightly-202612091435"
+        self.validate(nightly)
         for mutation in (
             lambda value: value.pop("schema_version"),
             lambda value: value.update(schema_version=2),

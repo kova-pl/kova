@@ -15,6 +15,7 @@ import zipfile
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 STABLE = "v1.2.3"
 PREVIEW = "v1.2.3-preview.42"
+NIGHTLY = "v1.2.3-nightly.202612091435"
 POWERSHELL = shutil.which("pwsh") or shutil.which("powershell")
 ENV_KEYS = ("VERSION", "PREFIX", "ASSET_DIR", "REPO")
 
@@ -176,6 +177,12 @@ class InstallerCases:
                         KOVA_PREFIX=str(self.root / "wrong prefix"))
         self.invoke(*self.flags(PREVIEW))
         self.assert_installed()
+
+    def test_nightly_tag_with_minute_stamp_is_rejected(self):
+        write_release(self.assets, NIGHTLY, self.target)
+        self.env["KOVA_VERSION"] = NIGHTLY
+        self.invoke(error="invalid version")
+        self.assertFalse(self.prefix.exists())
 
     def test_rolling_resolves_preview(self):
         write_release(self.assets / PREVIEW, PREVIEW, self.target)
