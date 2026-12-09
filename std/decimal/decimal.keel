@@ -1,0 +1,424 @@
+//! Fixed-point decimals with a 96-bit coefficient and up to 28 fractional digits.
+
+package std.decimal
+
+const MAX_SCALE: i64 = 28
+const SIGN: u32 = 0x80000000
+
+@pure
+@no_alloc
+fn max_coefficient() -> u128 {
+    let one: u128 = 1
+    return (one << 96) - 1
+}
+
+pub enum DecimalErr {
+    InvalidSyntax,
+    InvalidScale,
+    Overflow,
+    DivisionByZero,
+    BufferTooSmall,
+}
+
+pub enum RoundingMode {
+    HalfEven,
+    HalfUp,
+    Down,
+    Ceiling,
+    Floor,
+}
+
+// The coefficient is lo + hi * 2^64. The low five flags hold the scale.
+// Zero retains its scale but has no sign.
+pub struct Decimal {
+    lo: u64,
+    hi: u32,
+    flags: u32,
+}
+
+// ASCII fixed-point text. Only the first len bytes are populated.
+pub struct DecimalText {
+    pub bytes: [31]u8,
+    pub len: i64,
+}
+
+// 192 bits cover both a full product and a 96-bit coefficient times 10^28.
+struct Wide {
+    lo: u128,
+    hi: u64,
+}
+
+impl Wide {
+    @pure
+    @no_alloc
+    fn from_coefficient(value: u128) -> Wide {
+        return Wide { lo: value, hi: 0 }
+    }
+
+    @pure
+    @no_alloc
+    fn product(a: u128, b: u128) -> Wide {
+        let a_lo = builtin.to[u128](builtin.truncate[u64](a))
+        let b_lo = builtin.to[u128](builtin.truncate[u64](b))
+        let a_hi = a >> 64
+        let b_hi = b >> 64
+        let low = a_lo.wrapping_mul(b_lo)
+        let cross = a_lo.wrapping_mul(b_hi) + a_hi.wrapping_mul(b_lo)
+        let lo = low.wrapping_add(cross << 64)
+        let carry: u64 = if lo < low { 1 } else { 0 }
+        let high = a_hi.wrapping_mul(b_hi) + (cross >> 64)
+        return Wide { lo: lo, hi: builtin.truncate[u64](high) + carry }
+    }
+
+    @pure
+    @no_alloc
+    fn aligned(value: u128, places: i64) -> Wide {
+        let mut result = Wide.from_coefficient(value)
+        let mut left = places
+        while left > 0 {
+            let low = builtin.to[u128](builtin.truncate[u64](result.lo)).wrapping_mul(10)
+            let middle = (result.lo >> 64).wrapping_mul(10) + (low >> 64)
+            result = Wide {
+                lo: (middle << 64) | builtin.to[u128](builtin.truncate[u64](low)),
+                hi: result.hi.wrapping_mul(10) + builtin.truncate[u64](middle >> 64),
+            }
+            left -= 1
+        }
+        return result
+    }
+
+    @pure
+    @no_alloc
+    fn cmp(self, other: Wide) -> i64 {
+        if self.hi < other.hi { return -1 }
+        if self.hi > other.hi { return 1 }
+        if self.lo < other.lo { return -1 }
+        return if self.lo > other.lo { 1 } else { 0 }
+    }
+
+    @pure
+    @no_alloc
+    fn add(self, other: Wide) -> Wide {
+        let lo = self.lo.wrapping_add(other.lo)
+        let carry: u64 = if lo < self.lo { 1 } else { 0 }
+        return Wide { lo: lo, hi: self.hi + other.hi + carry }
+    }
+
+    @pure
+    @no_alloc
+    fn sub(self, other: Wide) -> Wide {
+        let borrow: u64 = if self.lo < other.lo { 1 } else { 0 }
+        return Wide { lo: self.lo.wrapping_sub(other.lo), hi: self.hi - other.hi - borrow }
+    }
+
+    @pure
+    @no_alloc
+    fn div10(self) -> (Wide, u128) {
+        if self.hi == 0 {
+            return (Wide.from_coefficient(self.lo / 10), self.lo % 10)
+        }
+        let middle = (builtin.to[u128](self.hi % 10) << 64) | (self.lo >> 64)
+        let low = ((middle % 10) << 64) | builtin.to[u128](builtin.truncate[u64](self.lo))
+        return (Wide { lo: ((middle / 10) << 64) | (low / 10), hi: self.hi / 10 }, low % 10)
+    }
+}
+
+@pure
+@no_alloc
+fn pack(value: u128, negative: bool, scale: i64) -> Decimal {
+    let sign: u32 = if negative && value != 0 { SIGN } else { 0 }
+    return Decimal {
+        lo: builtin.truncate[u64](value),
+        hi: builtin.truncate[u32](value >> 64),
+        flags: sign | builtin.truncate[u32](scale),
+    }
+}
+
+@pure
+@no_alloc
+fn rounds_up(value: u128, digit: u128, sticky: bool, negative: bool, mode: RoundingMode) -> bool {
+    return match mode {
+        RoundingMode.HalfEven => digit > 5 || (digit == 5 && (sticky || (value & 1) != 0)),
+        RoundingMode.HalfUp => digit >= 5,
+        RoundingMode.Down => false,
+        RoundingMode.Ceiling => !negative && (digit != 0 || sticky),
+        RoundingMode.Floor => negative && (digit != 0 || sticky),
+    }
+}
+
+// Reduce to the highest representable scale, rounding once to nearest even.
+// The sticky bit records nonzero digits below the supplied coefficient.
+@pure
+@no_alloc
+fn fit(value: Wide, scale: i64, negative: bool, tail: bool) -> Result[Decimal, DecimalErr] {
+    let mut coefficient = value
+    let mut places = scale
+    let mut digit: u128 = 0
+    let mut sticky = tail
+    while places >= 0 {
+        if places <= MAX_SCALE && coefficient.hi == 0 && coefficient.lo <= max_coefficient() {
+            if !rounds_up(coefficient.lo, digit, sticky, negative, RoundingMode.HalfEven) {
+                return Ok(pack(coefficient.lo, negative, places))
+            }
+            if coefficient.lo < max_coefficient() {
+                return Ok(pack(coefficient.lo + 1, negative, places))
+            }
+        }
+        if places == 0 { break }
+        let (quotient, remainder) = coefficient.div10()
+        coefficient = quotient
+        sticky = sticky || digit != 0
+        digit = remainder
+        places -= 1
+    }
+    return Err(DecimalErr.Overflow)
+}
+
+impl Decimal {
+    @pure
+    @no_alloc
+    pub fn from_parts(lo: u64, hi: u32, negative: bool, scale: i64) -> Result[Decimal, DecimalErr] {
+        if scale < 0 || scale > MAX_SCALE { return Err(DecimalErr.InvalidScale) }
+        return Ok(pack((builtin.to[u128](hi) << 64) | builtin.to[u128](lo), negative, scale))
+    }
+
+    @pure
+    @no_alloc
+    pub fn from_i128_with_scale(value: i128, scale: i64) -> Result[Decimal, DecimalErr] {
+        if scale < 0 || scale > MAX_SCALE { return Err(DecimalErr.InvalidScale) }
+        let bits = builtin.bitcast[u128](value)
+        let magnitude = if value < 0 { (~bits).wrapping_add(1) } else { bits }
+        if magnitude > max_coefficient() { return Err(DecimalErr.Overflow) }
+        return Ok(pack(magnitude, value < 0, scale))
+    }
+
+    @pure
+    @no_alloc
+    pub fn from_i64(value: i64) -> Decimal {
+        let wide = builtin.to[i128](value)
+        let magnitude = if wide < 0 { -wide } else { wide }
+        return pack(builtin.bitcast[u128](magnitude), value < 0, 0)
+    }
+
+    @pure
+    @no_alloc
+    pub fn zero() -> Decimal { return pack(0, false, 0) }
+
+    @pure
+    @no_alloc
+    pub fn one() -> Decimal { return pack(1, false, 0) }
+
+    @pure
+    @no_alloc
+    pub fn coefficient(self) -> u128 {
+        return (builtin.to[u128](self.hi) << 64) | builtin.to[u128](self.lo)
+    }
+
+    @pure
+    @no_alloc
+    pub fn scale(self) -> i64 { return builtin.to[i64](self.flags & 31) }
+
+    @pure
+    @no_alloc
+    pub fn is_negative(self) -> bool { return (self.flags & SIGN) != 0 }
+
+    @pure
+    @no_alloc
+    pub fn neg(self) -> Decimal {
+        return pack(self.coefficient(), !self.is_negative(), self.scale())
+    }
+
+    @pure
+    @no_alloc
+    pub fn abs(self) -> Decimal {
+        return pack(self.coefficient(), false, self.scale())
+    }
+
+    @pure
+    @no_alloc
+    pub fn cmp(self, other: Decimal) -> i64 {
+        if self.is_negative() != other.is_negative() {
+            return if self.is_negative() { -1 } else { 1 }
+        }
+        let a = self.scale()
+        let b = other.scale()
+        let scale = if a > b { a } else { b }
+        let order = Wide.aligned(self.coefficient(), scale - a).cmp(Wide.aligned(other.coefficient(), scale - b))
+        return if self.is_negative() { -order } else { order }
+    }
+
+    @pure
+    @no_alloc
+    pub fn eq(self, other: Decimal) -> bool { return self.cmp(other) == 0 }
+
+    @pure
+    @no_alloc
+    pub fn checked_add(self, other: Decimal) -> Result[Decimal, DecimalErr] {
+        let a_scale = self.scale()
+        let b_scale = other.scale()
+        let scale = if a_scale > b_scale { a_scale } else { b_scale }
+        let a = Wide.aligned(self.coefficient(), scale - a_scale)
+        let b = Wide.aligned(other.coefficient(), scale - b_scale)
+        if self.is_negative() == other.is_negative() {
+            return fit(a.add(b), scale, self.is_negative(), false)
+        }
+        if a.cmp(b) >= 0 {
+            return fit(a.sub(b), scale, self.is_negative(), false)
+        }
+        return fit(b.sub(a), scale, other.is_negative(), false)
+    }
+
+    @pure
+    @no_alloc
+    pub fn checked_sub(self, other: Decimal) -> Result[Decimal, DecimalErr] {
+        return self.checked_add(other.neg())
+    }
+
+    @pure
+    @no_alloc
+    pub fn checked_mul(self, other: Decimal) -> Result[Decimal, DecimalErr] {
+        let product = Wide.product(self.coefficient(), other.coefficient())
+        return fit(product, self.scale() + other.scale(), self.is_negative() != other.is_negative(), false)
+    }
+
+    @pure
+    @no_alloc
+    pub fn checked_div(self, other: Decimal) -> Result[Decimal, DecimalErr] {
+        let divisor = other.coefficient()
+        if divisor == 0 { return Err(DecimalErr.DivisionByZero) }
+        let numerator = self.coefficient()
+        let mut quotient = numerator / divisor
+        let mut remainder = numerator % divisor
+        let mut scale = self.scale() - other.scale()
+        // Generate one extra digit if precision runs out. fit uses the digit
+        // and the remaining fraction to distinguish ties from larger values.
+        while quotient <= max_coefficient() && scale <= MAX_SCALE && (scale < 0 || remainder != 0) {
+            let next = remainder.wrapping_mul(10)
+            quotient = quotient.wrapping_mul(10) + next / divisor
+            remainder = next % divisor
+            scale += 1
+        }
+        return fit(Wide.from_coefficient(quotient), scale, self.is_negative() != other.is_negative(), remainder != 0)
+    }
+
+    // The remainder has the dividend's sign and uses the greater input scale.
+    @pure
+    @no_alloc
+    pub fn checked_rem(self, other: Decimal) -> Result[Decimal, DecimalErr] {
+        let mut divisor = other.coefficient()
+        if divisor == 0 { return Err(DecimalErr.DivisionByZero) }
+        let a = self.scale()
+        let b = other.scale()
+        let mut remainder = self.coefficient()
+        if a > b {
+            let mut scale = b
+            while scale < a {
+                divisor = divisor.wrapping_mul(10)
+                if divisor > remainder { return Ok(self) }
+                scale += 1
+            }
+            remainder %= divisor
+        } else {
+            remainder %= divisor
+            let mut scale = a
+            while scale < b {
+                remainder = remainder.wrapping_mul(10) % divisor
+                scale += 1
+            }
+        }
+        return Ok(pack(remainder, self.is_negative(), if a > b { a } else { b }))
+    }
+
+    // Rounding to more places preserves the original scale.
+    @pure
+    @no_alloc
+    pub fn round_dp(self, scale: i64, mode: RoundingMode) -> Result[Decimal, DecimalErr] {
+        if scale < 0 || scale > MAX_SCALE { return Err(DecimalErr.InvalidScale) }
+        if scale >= self.scale() { return Ok(self) }
+        let mut value = self.coefficient()
+        let mut places = self.scale()
+        let mut sticky = false
+        while places > scale + 1 {
+            sticky = sticky || value % 10 != 0
+            value /= 10
+            places -= 1
+        }
+        let increment: u128 = if rounds_up(value / 10, value % 10, sticky, self.is_negative(), mode) { 1 } else { 0 }
+        return Ok(pack(value / 10 + increment, self.is_negative(), scale))
+    }
+
+    // ASCII fixed-point syntax with an optional sign and digits on both
+    // sides of a decimal point. Parsing preserves scale and is exact.
+    @pure
+    @no_alloc
+    pub fn from_str(text: String) -> Result[Decimal, DecimalErr] {
+        let length = text.len
+        if length == 0 { return Err(DecimalErr.InvalidSyntax) }
+        let first = text[0]
+        let negative = first == 45
+        let mut i = if negative || first == 43 { 1 } else { 0 }
+        let start = i
+        let mut fraction = -1
+        let mut value: u128 = 0
+        while i < length {
+            let ch = text[i]
+            if ch == 46 && fraction < 0 && i > start {
+                fraction = i + 1
+            } else {
+                if ch < 48 || ch > 57 { return Err(DecimalErr.InvalidSyntax) }
+                if fraction >= 0 && i - fraction >= MAX_SCALE { return Err(DecimalErr.InvalidScale) }
+                value = value.wrapping_mul(10) + builtin.to[u128](ch - 48)
+                if value > max_coefficient() { return Err(DecimalErr.Overflow) }
+            }
+            i += 1
+        }
+        if length == start || fraction == length { return Err(DecimalErr.InvalidSyntax) }
+        let scale = if fraction < 0 { 0 } else { length - fraction }
+        return Ok(pack(value, negative, scale))
+    }
+
+    // Format the coefficient and scale as an inline ASCII string.
+    @pure
+    @no_alloc
+    pub fn to_str(self) -> DecimalText {
+        let mut digits: [29]u8 = [0; 29]
+        let mut value = self.coefficient()
+        let scale = self.scale()
+        let mut count = 0
+        while value != 0 || count <= scale {
+            digits[count] = 48 + builtin.truncate[u8](value % 10)
+            value /= 10
+            count += 1
+        }
+        let mut text = DecimalText { bytes: [0; 31], len: 0 }
+        if self.is_negative() {
+            text.bytes[0] = 45
+            text.len = 1
+        }
+        while count > 0 {
+            if scale != 0 && count == scale {
+                text.bytes[text.len] = 46
+                text.len += 1
+            }
+            count -= 1
+            text.bytes[text.len] = digits[count]
+            text.len += 1
+        }
+        return text
+    }
+
+    // Write ASCII bytes into caller storage and return the byte count.
+    // An undersized buffer is left intact.
+    @pure
+    @no_alloc
+    pub fn format_into(self, buffer: []mut u8) -> Result[i64, DecimalErr] {
+        let text = self.to_str()
+        if buffer.len < text.len { return Err(DecimalErr.BufferTooSmall) }
+        let mut i = 0
+        while i < text.len {
+            buffer[i] = text.bytes[i]
+            i += 1
+        }
+        return Ok(text.len)
+    }
+}
