@@ -121,7 +121,21 @@ def tidy_workspace_options(compiler, env, work):
     invoke(compiler, env, app, "tidy", "--check", "--json")
 
 
+def tidy_mod_dependency(compiler, env, work):
+    app = work / "tidy-mod-alias"
+    package = write(app, "mod.kova", 'Mod { name: "mod_user", deps: {mod: {path: "../mod-dep"}} }\n')
+    write(work, "mod-dep/mod.kova", 'Mod { name: "mod" }\n')
+    write(work, "mod-dep/src/lib.kova", "package mod.lib\n")
+    write(app, "src/main.kova", "package mod_user\nimport mod.lib\nfn main() -> i64 { 0 }\n")
+    original = read(package)
+    report = json.loads(invoke(compiler, env, app, "tidy", "--json"))
+    assert report["removed_deps"] == [], report
+    assert read(package) == original
+    assert [entry["name"] for entry in json.loads(read(app / "kova.lock"))["packages"]] == ["mod"]
+
+
 def native(compiler, env, work):
+    tidy_mod_dependency(compiler, env, work)
     tidy_workspace_options(compiler, env, work)
     app = work / "app"
     package = write(app, "mod.kova", """import std.build.{Build}
