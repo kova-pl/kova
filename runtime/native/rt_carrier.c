@@ -32,9 +32,37 @@
 #if defined(__linux__)
 #include "../obs/flight_recorder.inc"
 
+void keel_obs_record_process_fatal(uint32_t trap_kind, uint64_t task_id) {
+    if (!flight_try_fatal()) return;
+    flight_writer_t* writer = process_flight_writer;
+    if (writer && (uint32_t)getpid() == writer->handle->hdr->boot.pid &&
+        !__atomic_load_n(&writer->handle->hdr->fatal_packet.valid, __ATOMIC_RELAXED)) {
+        flight_publish_fatal(writer, (keel_obs_shm_fatal_v1_t){
+            .trap_kind = trap_kind, .task_id_gen = task_id, .mono_ns = flight_monotonic_now(),
+        });
+    }
+    flight_release_fatal();
+}
+
+static void carrier_flight_abort(int sig) {
+    keel_obs_record_process_fatal(KEEL_OBS_TRAP_SIGABRT, 0);
+    /* SA_RESETHAND restores the default disposition before this runs. */
+    if (raise(sig) != 0) _Exit(128 + sig);
+}
+
 __attribute__((constructor))
 static void carrier_flight_init(void) {
     keel_obs_flight_start();
+    if (process_flight_pid == getpid()) {
+        struct sigaction action, previous;
+        if (sigaction(SIGABRT, NULL, &previous) == 0 && previous.sa_handler == SIG_DFL) {
+            memset(&action, 0, sizeof(action));
+            action.sa_handler = carrier_flight_abort;
+            action.sa_flags = SA_RESETHAND;
+            sigemptyset(&action.sa_mask);
+            (void)sigaction(SIGABRT, &action, NULL);
+        }
+    }
 }
 #endif
 

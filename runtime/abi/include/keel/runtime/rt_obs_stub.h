@@ -438,6 +438,7 @@ size_t keel_obs_uds_exchange(int directory_fd, const char *name,
 #define KEEL_OBS_RECOVERY_RUNNING_SNAPSHOT 2u
 #define KEEL_OBS_TRAP_ARITH_OVERFLOW 101u
 #define KEEL_OBS_TRAP_INVARIANT_VIOLATION 102u
+#define KEEL_OBS_TRAP_SIGABRT 103u
 
 #define KEEL_BOOT_FLAG_DEGRADED_OPT_O0 (1u << 0)
 #define KEEL_BOOT_FLAG_MEM_QUOTA_INVERSION (1u << 1)
@@ -577,6 +578,8 @@ void keel_obs_record_global_invariant_fatal(uint32_t active_site_id, uint32_t bu
                                             uint64_t lhs_val, uint64_t rhs_val);
 
 #if defined(__linux__)
+void keel_obs_record_process_fatal(uint32_t trap_kind, uint64_t task_id);
+
 typedef struct keel_obs_shm_oob_handle {
     keel_obs_shm_header_t* hdr;
     size_t mapped_bytes;
