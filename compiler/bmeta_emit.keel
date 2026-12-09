@@ -400,6 +400,53 @@ fn bmeta_annotations(st: CompilerState, subject: i64, wire_only: bool) -> String
     return ",\"annotations\":[" + bmeta_join(records, ",") + "]"
 }
 
+// Fold embedded nominal declarations into the entry ABI. Reference and
+// pointer targets do not contribute their layout to the containing value.
+fn bmeta_append_embedded_layout(st: CompilerState, ty: i64, seen: i64, out: i64) {
+    let kind = aggregate_kind(st, ty)
+    if (kind < AGG_STRUCT || kind > AGG_ENUM) && kind != AGG_OPTION && kind != AGG_RESULT &&
+        kind != AGG_ERROR_UNION && kind != AGG_ARRAY && kind != AGG_TUPLE { return }
+    let key = i64_text(ty)
+    if sym_index_find(seen, key) >= 0 { return }
+    sym_index_insert(seen, key, 0)
+    let members = member_types(st, ty)
+    if kind <= AGG_ENUM {
+        let entry = aggregate_entry(st, ty)
+        buf_push_str(out, svec_get(ivec_get(entry, 4), 1) + type_layout_attributes(st, ty, false) + "\n")
+    }
+    if kind == AGG_ARRAY || kind == AGG_OPTION {
+        bmeta_append_embedded_layout(st, ivec_get(members, 0), seen, out)
+        return
+    }
+    let mut i = 0
+    while i < ivec_len(members) {
+        let member = ivec_get(members, i)
+        if kind == AGG_ENUM {
+            let mut j = 0
+            while j < ivec_len(member) {
+                bmeta_append_embedded_layout(st, ivec_get(member, j), seen, out)
+                j += 1
+            }
+        } else {
+            bmeta_append_embedded_layout(st, member, seen, out)
+        }
+        i += 1
+    }
+}
+
+fn bmeta_embedded_layout(st: CompilerState, types: i64) -> String {
+    let seen = sym_index_new()
+    let out = buf_new()
+    let mut i = 0
+    while i < ivec_len(types) {
+        bmeta_append_embedded_layout(st, ivec_get(types, i), seen, out)
+        i += 1
+    }
+    let layout = buf_as_str(out)
+    if layout == "" { return "" }
+    return ",\"embedded_layout_fingerprint\":" + bmeta_quote(bmeta_fingerprint(layout))
+}
+
 fn bmeta_struct(st: CompilerState, entry: i64, parameters: i64, contracts: i64) -> String {
     let flags = ivec_get(entry, 7)
     let names = ivec_get(entry, 2)
@@ -444,7 +491,7 @@ fn bmeta_struct(st: CompilerState, entry: i64, parameters: i64, contracts: i64) 
     bmeta_insert(contracts, head + public_fields + annotations + contract_schema + explicit + "}")
     return head +
         ",\"layout_fingerprint\":" + bmeta_quote(bmeta_fingerprint("[" + bmeta_join(field_types, ",") + "]")) +
-        public_fields + annotations + schema + explicit + "}"
+        bmeta_embedded_layout(st, types) + public_fields + annotations + schema + explicit + "}"
 }
 
 fn bmeta_enum(st: CompilerState, entry: i64, parameters: i64) -> String {

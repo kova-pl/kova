@@ -67,6 +67,22 @@ class Fingerprints(unittest.TestCase):
         self.assertEqual(old["l1_public_contract"], new["l1_public_contract"])
         self.assertNotEqual(old["l3_entry_abi"], new["l3_entry_abi"])
 
+    def test_embedded_private_value_layout_changes_l3(self):
+        source = SOURCE.replace("private_storage: STORAGE", "private_storage: [2]Payload")
+        source += "\nstruct Payload { count: STORAGE }\n"
+        old = self.emit(source_text=source)["bmeta_layers"]
+        new = self.emit(storage="u8", source_text=source)["bmeta_layers"]
+        self.assertEqual(old["l1_public_contract"], new["l1_public_contract"])
+        self.assertEqual(old["l2_private_impl_summary"], new["l2_private_impl_summary"])
+        self.assertNotEqual(old["l3_entry_abi"], new["l3_entry_abi"])
+
+    def test_non_embedded_private_value_layout_keeps_l3(self):
+        source = SOURCE.replace("private_storage: STORAGE", "private_storage: *const Payload")
+        source += "\nstruct Payload { count: STORAGE }\n"
+        old = self.emit(source_text=source)["bmeta_layers"]
+        new = self.emit(storage="u8", source_text=source)["bmeta_layers"]
+        self.assertEqual(old, new)
+
     def test_private_helper_outside_shared_bodies_keeps_metadata(self):
         source = SOURCE.replace("    let _number = helper(1)\n", "")
         self.assertEqual(self.emit(source_text=source), self.emit(increment="2", source_text=source))
