@@ -523,7 +523,13 @@ function(keel_add_wasm_archive name)
     set(_keel_wasm_archives "${_keel_wasm_archives};${archive}" PARENT_SCOPE)
 endfunction()
 
-set(_keel_wasm_crypto_sources runtime/native/rt_wasm_crypto/zeroize.c)
+set(_keel_wasm_crypto_sources
+    runtime/native/rt_wasm_crypto/zeroize.c
+    runtime/native/rt_wasm_crypto/chacha20_poly1305.c
+    runtime/native/rt_wasm_crypto/aes256_gcm.c
+    runtime/native/rt_wasm_crypto/sha512.c)
+set(_keel_wasm_crypto_headers
+    runtime/native/rt_crypto_provider.h runtime/native/rt_wasm_crypto/crypto_internal.h)
 
 if(KEEL_PREBUILT_RUNTIME_DIR)
     keel_import_runtime_archives()
@@ -553,7 +559,7 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
         if(arch STREQUAL "wasip2")
             keel_compile_wasm_objects(objects "${triple}" "${directory}"
                 SOURCES runtime/native/rt_wasip2.c ${_keel_wasm_crypto_sources}
-                EXTRA_DEPENDS runtime/native/rt_wasm_math.c)
+                EXTRA_DEPENDS runtime/native/rt_wasm_math.c ${_keel_wasm_crypto_headers})
             keel_add_wasm_archive(wasip2 ${objects})
             continue()
         endif()
@@ -579,10 +585,12 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
             endif()
         endforeach()
         keel_compile_wasm_objects(math_objects "${triple}" "${directory}/standalone"
-            SOURCES runtime/native/rt_wasm_math.c ${_keel_wasm_crypto_sources})
+            SOURCES runtime/native/rt_wasm_math.c ${_keel_wasm_crypto_sources}
+            EXTRA_DEPENDS ${_keel_wasm_crypto_headers})
         keel_add_wasm_archive("math_${arch}" ${math_objects})
         keel_compile_wasm_objects(math_pic_objects "${triple}" "${directory}/pic"
-            SOURCES runtime/native/rt_wasm_math.c ${_keel_wasm_crypto_sources} FLAGS ${pic_flags})
+            SOURCES runtime/native/rt_wasm_math.c ${_keel_wasm_crypto_sources} FLAGS ${pic_flags}
+            EXTRA_DEPENDS ${_keel_wasm_crypto_headers})
         keel_add_wasm_archive("math_${arch}_pic" ${math_pic_objects})
 
         # The existing layered compiler loads this single archive and expects
@@ -637,7 +645,7 @@ add_library(keel_rt_sys_objects OBJECT
     runtime/native/rt_host_os.c
     runtime/native/rt_os_crypto.c
     runtime/native/rt_crypto_openssl.c
-    runtime/native/rt_wasm_crypto/zeroize.c
+    ${_keel_wasm_crypto_sources}
     runtime/native/rt_debug.c
 )
 if(_keel_musl_triple AND NOT KEEL_PREBUILT_RUNTIME_DIR)

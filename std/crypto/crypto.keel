@@ -596,7 +596,11 @@ pub enum CryptoErr {
 }
 
 extern "C" fn keel_crypto_random_buffer(out: i64) -> i32
-extern "C" fn keel_crypto_aead_buffer(encrypt: i32, key: i64, nonce: i64, aad: i64, input: i64, out: i64) -> i32
+extern "C" fn keel_rt_crypto_chacha20_poly1305(seal: i32, key: *mut u8, nonce: *mut u8,
+    aad: *mut u8, aad_len: usize, input: *mut u8, input_len: usize, output: *mut u8, output_len: usize) -> i32
+extern "C" fn keel_rt_crypto_aes256_gcm(seal: i32, key: *mut u8, nonce: *mut u8,
+    aad: *mut u8, aad_len: usize, input: *mut u8, input_len: usize, output: *mut u8, output_len: usize) -> i32
+extern "C" fn keel_rt_crypto_sha512(input: *mut u8, length: usize, output: *mut u8, output_len: usize) -> i32
 
 fn crypto_err(status: i32) -> CryptoErr {
     return match status {
@@ -718,27 +722,60 @@ pub fn hkdf_sha256(salt: ByteBuffer, ikm: ByteBuffer, info: ByteBuffer, length: 
     return hkdf_sha256_expand(prk, info, length)
 }
 
-fn chacha20_poly1305(encrypt: i32, key: ByteBuffer, nonce: ByteBuffer, aad: ByteBuffer, input: ByteBuffer) -> Result[ByteBuffer, CryptoErr] {
+type AeadOp = extern "C" fn(i32, *mut u8, *mut u8, *mut u8, usize, *mut u8, usize, *mut u8, usize) -> i32
+
+fn crypto_aead(op: AeadOp, max_payload: i64, encrypt: i32, key: ByteBuffer, nonce: ByteBuffer,
+               aad: ByteBuffer, input: ByteBuffer) -> Result[ByteBuffer, CryptoErr] {
     if key.len() != 32 || nonce.len() != 12 { return Err(CryptoErr.InvalidArgument) }
     let length = input.len()
     let payload = if encrypt != 0 { length } else { length - 16 }
-    if payload < 0 || payload > 274877906880 { return Err(CryptoErr.InvalidArgument) }
-    let output = try crypto_buffer(if encrypt != 0 { payload + 16 } else { payload })
+    if payload < 0 || payload > max_payload { return Err(CryptoErr.InvalidArgument) }
+    let output_len = if encrypt != 0 { payload + 16 } else { payload }
+    let output = try crypto_buffer(output_len)
     let status = unsafe {
-        keel_crypto_aead_buffer(encrypt, key.runtime_handle(), nonce.runtime_handle(),
-                                aad.runtime_handle(), input.runtime_handle(), output.runtime_handle())
+        op(encrypt, key.as_mut_ptr(), nonce.as_mut_ptr(), aad.as_mut_ptr(),
+           builtin.lossy_to[usize](aad.len()), input.as_mut_ptr(), builtin.lossy_to[usize](length),
+           output.as_mut_ptr(), builtin.lossy_to[usize](output_len))
     }
+    if status == 0 { output.set_len(output_len) }
     return crypto_output(output, status)
 }
 
-// RFC 8439 ChaCha20-Poly1305. The caller must use a fresh 12-byte nonce
-// for every message sealed with the same key. The tag follows the ciphertext.
+// RFC 8439 ChaCha20-Poly1305. Use a fresh 12-byte nonce with each key.
+// The tag follows the ciphertext.
 pub fn seal(key: ByteBuffer, nonce: ByteBuffer, aad: ByteBuffer, plaintext: ByteBuffer) -> Result[ByteBuffer, CryptoErr] {
-    return chacha20_poly1305(1, key, nonce, aad, plaintext)
+    return crypto_aead(keel_rt_crypto_chacha20_poly1305, 274877906880, 1, key, nonce, aad, plaintext)
 }
 
 pub fn open(key: ByteBuffer, nonce: ByteBuffer, aad: ByteBuffer, ciphertext_with_tag: ByteBuffer) -> Result[ByteBuffer, CryptoErr] {
-    return chacha20_poly1305(0, key, nonce, aad, ciphertext_with_tag)
+    return crypto_aead(keel_rt_crypto_chacha20_poly1305, 274877906880, 0, key, nonce, aad, ciphertext_with_tag)
+}
+
+// AES-256-GCM with a unique 12-byte nonce per key and a trailing 16-byte tag.
+pub fn aes256_gcm_seal(key: ByteBuffer, nonce: ByteBuffer, aad: ByteBuffer, plaintext: ByteBuffer) -> Result[ByteBuffer, CryptoErr] {
+    return crypto_aead(keel_rt_crypto_aes256_gcm, 68719476704, 1, key, nonce, aad, plaintext)
+}
+
+pub fn aes256_gcm_open(key: ByteBuffer, nonce: ByteBuffer, aad: ByteBuffer, ciphertext_with_tag: ByteBuffer) -> Result[ByteBuffer, CryptoErr] {
+    return crypto_aead(keel_rt_crypto_aes256_gcm, 68719476704, 0, key, nonce, aad, ciphertext_with_tag)
+}
+
+fn sha512_family(input: ByteBuffer, length: i64) -> Result[ByteBuffer, CryptoErr] {
+    let output = try crypto_buffer(length)
+    let status = unsafe {
+        keel_rt_crypto_sha512(input.as_mut_ptr(), builtin.lossy_to[usize](input.len()),
+                             output.as_mut_ptr(), builtin.lossy_to[usize](length))
+    }
+    if status == 0 { output.set_len(length) }
+    return crypto_output(output, status)
+}
+
+pub fn sha384(input: ByteBuffer) -> Result[ByteBuffer, CryptoErr] {
+    return sha512_family(input, 48)
+}
+
+pub fn sha512(input: ByteBuffer) -> Result[ByteBuffer, CryptoErr] {
+    return sha512_family(input, 64)
 }
 
 // Translate the RFC 4648 alphabet and delegate the binary conversion and

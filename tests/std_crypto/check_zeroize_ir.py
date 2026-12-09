@@ -30,7 +30,8 @@ def main():
         for triple in ([], ["--target=wasm32-unknown-unknown"], ["--target=wasm32-unknown-wasip2"]):
             c_ir = run([
                 clang, *triple, "-std=c11", "-O3", "-ffreestanding", "-fno-builtin",
-                "-S", "-emit-llvm", str(root / "runtime/native/rt_wasm_crypto/zeroize.c"), "-o", "-",
+                "-I", str(root / "runtime/abi/include"), "-S", "-emit-llvm",
+                str(root / "runtime/native/rt_wasm_crypto/zeroize.c"), "-o", "-",
             ], directory / "clang.log")
             if not re.search(r"store volatile i8 0, ptr", c_ir):
                 raise SystemExit(f"optimized wipe lost volatile stores for {triple or 'native'}")
