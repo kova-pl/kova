@@ -88,6 +88,27 @@ class GateTests(unittest.TestCase):
             0, {"passed": True, "checks_run": ["hygiene"], "failures": [], "warnings": []},
         ))
 
+    def test_advanced_base_does_not_trigger_upstream_gates_or_hygiene(self) -> None:
+        self.put("existing.cc", f"// {gate.LOCAL_STRINGS[0]} \n")
+        common = self.commit()
+
+        self.put("CMakeLists.txt", "# upstream build change\n")
+        self.put("bootstrap/upstream.txt", "upstream bootstrap change\n")
+        # A two-dot diff would reintroduce this deleted upstream file, including
+        # its pre-existing C++ path, forbidden string, and trailing whitespace.
+        (self.root / "existing.cc").unlink()
+        upstream = self.commit()
+        self.git("update-ref", "refs/remotes/origin/dev/0.4.6", upstream)
+
+        self.git("checkout", "--detach", common)
+        self.put("README.md", "Documentation change\n")
+        self.put("scripts/check.py", 'print("tooling change")\n')
+        head = self.commit()
+        self.assertEqual(self.git("merge-base", upstream, head), common)
+        self.assertEqual(self.run_gate("--base", "origin/dev/0.4.6", "--head", head), (
+            0, {"passed": True, "checks_run": ["hygiene"], "failures": [], "warnings": []},
+        ))
+
     def test_dry_run_selects_checks_without_running_them(self) -> None:
         self.put("runtime/native/rt_wasm_core.c", "void w(void) {}\n")
         self.put("runtime/abi/example.h", "#define A 1\n")
