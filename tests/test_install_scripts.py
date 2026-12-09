@@ -15,7 +15,8 @@ import zipfile
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 STABLE = "v1.2.3"
 PREVIEW = "v1.2.3-preview.42"
-NIGHTLY_STAMPS = ("v1.2.3-nightly.20261208", "v1.2.3-nightly.202612091435")
+NIGHTLY_STAMPS = ("v1.2.3-nightly.20261209", "v1.2.3-nightly.202612091435",
+                  "v1.2.3-nightly.202402292359")
 POWERSHELL = shutil.which("pwsh") or shutil.which("powershell")
 ENV_KEYS = ("VERSION", "PREFIX", "ASSET_DIR", "REPO")
 
@@ -190,11 +191,35 @@ class InstallerCases:
                     self.assertTrue((prefix / name).is_file(), name)
 
     def test_invalid_nightly_stamps_are_rejected(self):
-        for stamp in ("202602301200", "202612092400", "202612091260"):
-            tag = f"v1.2.3-nightly.{stamp}"
-            with self.subTest(stamp=stamp):
-                self.env["KOVA_VERSION"] = tag
-                self.invoke(error="invalid version")
+        for stamp in ("202602301200", "202612092400", "202612091260",
+                      "210001012359", "189912312359"):
+            for tag in (f"v1.2.3-nightly.{stamp}", f"nightly-{stamp}"):
+                with self.subTest(tag=tag):
+                    self.env["KOVA_VERSION"] = tag
+                    self.invoke(error="invalid version")
+                    self.assertFalse(self.prefix.exists())
+
+    def test_nightly_aliases_resolve_manifest_version(self):
+        for alias, version in (("nightly", NIGHTLY_STAMPS[1]),
+                               ("nightly-20261209", NIGHTLY_STAMPS[0]),
+                               ("nightly-202612091435", NIGHTLY_STAMPS[1]),
+                               ("nightly-202402292359", NIGHTLY_STAMPS[2])):
+            with self.subTest(alias=alias):
+                archive = write_release(self.assets / alias, version, self.target)
+                output = self.invoke(*self.flags(alias))
+                self.assertIn(f"Reading {archive.name} for {version}", output)
+                self.assert_installed()
+
+    def test_nightly_aliases_reject_invalid_manifest_versions(self):
+        for alias, version, error in (
+            ("nightly", PREVIEW, "invalid nightly version"),
+            ("nightly", "v1.2.3-nightly.210001012359", "invalid nightly version"),
+            ("nightly", "v1.2.3-nightly.202302292359", "nightly date stamp"),
+            ("nightly-20261209", NIGHTLY_STAMPS[1], "expected nightly version matching"),
+        ):
+            with self.subTest(alias=alias, version=version):
+                write_release(self.assets / alias, version, self.target)
+                self.invoke(*self.flags(alias), error=error)
                 self.assertFalse(self.prefix.exists())
 
     def test_rolling_resolves_preview(self):
