@@ -559,6 +559,12 @@ KEEL_WASM_ABI void* keel_wasm_alloc_bytes(size_t len) { return malloc(len ? len 
 
 KEEL_WASM_ABI void keel_wasm_free_bytes(void* ptr) { free(ptr); }
 
+#if defined(__wasm__) && !defined(__wasm_atomics__)
+/* Resource gates protect non-suspending operations on the event-loop thread. */
+KEEL_WASM_ABI uintptr_t keel_sync_resource_lock(uintptr_t owner) { return owner; }
+KEEL_WASM_ABI void keel_sync_resource_unlock(uintptr_t source) { (void)source; }
+#endif
+
 /* Minimal Wasm tasks carry no observation envelope. */
 #if defined(__wasm__)
 #if defined(KEEL_WASM_MINIMAL)
