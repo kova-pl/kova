@@ -196,6 +196,42 @@ fn main() { print_i64(forward(b.checked(42)).value) }
                 self.source("api.keel", header + declaration + "\n")
                 self.kova("check", "api.keel", "--emit-bmeta", error="public contract exposes private type")
 
+    def test_tidy_fixes_only_resolved_imported_calls(self):
+        self.source("tools.keel", """\
+package tools
+pub enum Choice { Number(i64) }
+pub fn parse() -> i64 { return 40 }
+""")
+        self.source("extras.keel", "package extras\npub fn one() -> i64 { return 1 }\n")
+        before = """\
+package app
+import tools.{Choice, /* Keep this comment. */ parse as read}
+import extras
+fn main() {
+    let parse = || -> i64 { return 1 }
+    // read() and one() stay here.
+    print_i64(read() + parse() + one())
+}
+"""
+        path = self.source("main.keel", before)
+        preview = subprocess.run(
+            [KOVA, "tidy", "--fix", "main.keel", "--check", "--json"],
+            cwd=self.root, env=ENV, text=True, capture_output=True, timeout=120,
+        )
+        self.assertEqual(preview.returncode, 1, preview.stderr)
+        self.assertTrue(json.loads(preview.stdout)["changed"])
+        self.assertEqual(path.read_text(), before)
+        self.assertTrue(json.loads(self.kova("tidy", "--fix", "main.keel", "--json").stdout)["changed"])
+        after = path.read_text()
+        self.assertIn("import tools\n", after)
+        self.assertIn("import tools.{Choice}", after)
+        self.assertIn("/* Keep this comment. */", after)
+        self.assertIn("// read() and one() stay here.", after)
+        self.assertIn("print_i64(tools.parse() + parse() + extras.one())", after)
+        self.assertFalse(json.loads(self.kova("tidy", "--fix", "main.keel", "--check", "--json").stdout)["changed"])
+        path.write_text("@qualified_imports\n" + after)
+        self.assertEqual(self.kova("run", "main.keel").stdout.strip(), "42")
+
 
 if __name__ == "__main__":
     unittest.main()
