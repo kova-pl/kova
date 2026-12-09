@@ -837,7 +837,7 @@ class LintCheckMigrationTests(unittest.TestCase):
         process = 'conformance.bmeta_snapshot.process'
         for kind in ('direct', 'method', 'indirect', 'dyn'):
             self.assertTrue(any((call['caller'] == dispatch and call['kind'] == kind for call in snapshot['call_graph'])), f'missing call kind {kind}')
-        for slot, operation in (('mem', 'bind'), ('REQUEST', 'bind'), ('REQUEST', 'read')):
+        for slot, operation in (('mem', 'bind'), ('budget', 'bind'), ('budget', 'read')):
             self.assertTrue(any((use['function'] == process and use['slot'] == slot and (use['operation'] == operation) for use in snapshot['context_uses'])), f'missing context operation {slot}/{operation}')
         self.assertTrue(any((fact['function'] == process and fact['may_allocate'] and fact['has_side_effects'] for fact in snapshot['inferred_effects'])), 'managed allocation and context reads must change inferred effects')
         graph = snapshot['mgr_graph']
@@ -848,7 +848,7 @@ class LintCheckMigrationTests(unittest.TestCase):
                     return node['id']
             return ''
         mem = node_id('mem')
-        request = node_id('REQUEST')
+        request = node_id('budget')
         self.assertTrue(mem and request)
         self.assertTrue(any((edge['from'] == mem and edge['to'] == request for edge in graph['edges'])), 'mgr_graph must preserve nested scope hierarchy')
         updated = self.root / 'updated'

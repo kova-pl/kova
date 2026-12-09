@@ -3,31 +3,31 @@ import std.mem.{ArenaMgr, UnsafeCell}
 import std.resilience.{RetryPolicy, retry_sync}
 import std.sql.{SqlDb, SqlRuntimeErr, TxGuard, in_tx}
 
-const TENANT: Key[i64] = Key[i64] {}
-const TRACE_SPAN: Key[i64] = Key[i64] {}
+import std.task.{span_id}
 
 fn load_order_limit(attempt: i64) -> Result[i64, SqlRuntimeErr] {
     if attempt == 0 { return Err(SqlRuntimeErr { message: "temporary catalog miss" }) }
     return Ok(10)
 }
 
-fn insert_order(tx: TxGuard) -> Result[i64, SqlRuntimeErr] {
-    let tenant = context.get(TENANT) ?? 0
+fn insert_order(tx: TxGuard, tenant: i64) -> Result[i64, SqlRuntimeErr] {
     assert_eq(tenant, 7)
-    assert_eq(context.get(TRACE_SPAN) ?? 0, 42)
+    assert_eq(span_id().get_or(""), "42")
     let limit = try retry_sync[i64, SqlRuntimeErr](RetryPolicy.create(2, 0, 0), load_order_limit)
     assert_eq(limit, 10)
-    return tx.exec("INSERT INTO orders VALUES (7)")
+    return tx.exec(f"INSERT INTO orders VALUES ({tenant})")
 }
 
 @post("/orders")
 @auth(role: "member")
 @rate_limit(rps: 500)
-fn create_order() -> Result[i64, SqlRuntimeErr] {
+fn create_order(tenant: i64) -> Result[i64, SqlRuntimeErr] {
     let db = try SqlDb.open_memory()
     defer db.close()
     try db.exec("CREATE TABLE orders (tenant INT)")
-    let inserted = try in_tx[i64](try db.transaction(), insert_order)
+    let inserted = try in_tx[i64](try db.transaction(), |tx: TxGuard| {
+        return insert_order(tx, tenant)
+    })
 
     match in_tx[i64](try db.transaction(), reject_order) {
         Ok(_) => assert_msg(false, "failed transaction should roll back"),
@@ -53,12 +53,15 @@ fn route_orders(route: PostRoute, method: String, path: String, role: String) ->
 
     let request_arena = ArenaMgr.create(65536)
     defer request_arena.destroy()
-    with (mem: request_arena, TENANT: 7, TRACE_SPAN: 42) {
+    with (mem: request_arena) {
         let scratch = UnsafeCell[i64].create(1)
-        let inserted = create_order() catch { return 500 }
-        assert_eq(inserted, scratch.get())
+        let status = span_id().with[i64]("42", || {
+            let inserted = create_order(7) catch { return 500 }
+            assert_eq(inserted, scratch.get())
+            return 201
+        })
         assert_msg(request_arena.live() > 0, "request scratch belongs to the arena")
-        return 201
+        return status
     }
     return 500
 }
@@ -77,8 +80,7 @@ fn main() -> i64 {
     assert_eq(route_orders(route, "POST", "/orders", "guest"), 403)
     assert_eq(route_orders(route, "POST", "/orders", "member"), 201)
     assert_eq(route_orders(route, "POST", "/orders", "member"), 429)
-    assert_eq(context.get(TENANT) ?? 0, 0)
-    assert_eq(context.get(TRACE_SPAN) ?? 0, 0)
+    assert(span_id().get().is_none())
     println("route admission and request context PASS")
 
     return 0
