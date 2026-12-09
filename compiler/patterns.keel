@@ -117,13 +117,30 @@ fn mark_sensitive_pattern(bindings: i64) {
     }
 }
 
+fn parse_qualified_pattern_type(st: CompilerState, expected: i64) -> i64 {
+    let pos = cur_pos(st)
+    let raw = peek_text(st)
+    advance(st)
+    let name = resolve_package_type_name(st, pos, raw)
+    if peek_kind(st) != TOK_LBRACKET &&
+        name == package_declaration_name(st, ivec_get(aggregate_entry(st, expected), 0)) {
+        check_named_type_access(st, pos, expected)
+        return expected
+    }
+    set_pos(st, pos)
+    return parse_type(st)
+}
+
 fn parse_struct_pattern(st: CompilerState, ty: i64, subject: String) -> PatternPlan {
     let pos = cur_pos(st)
     let name = peek_text(st)
-    advance(st)
-    advance(st)
-    let owner = lookup_aggregate(st, name)
-    if !is_struct_type(st, ty) || (owner != ty && !str_eq(aggregate_base_name(st, ty), name)) {
+    let strict = qualified_package(st, token_package(st, pos))
+    let owner = if strict { parse_qualified_pattern_type(st, ty) } else {
+        advance(st)
+        if aggregate_base_name(st, ty) == name { ty } else { lookup_aggregate(st, name) }
+    }
+    let _open = expect_kind(st, TOK_LBRACE, "`{` in struct pattern")
+    if !is_struct_type(st, ty) || owner != ty {
         report_error_at(st, pos, "E0844", "struct pattern `" + name + "` is incompatible with " + type_name(st, ty))
     }
     let used = ivec_new()
@@ -151,6 +168,12 @@ fn parse_struct_pattern(st: CompilerState, ty: i64, subject: String) -> PatternP
             let index = lookup_member(st, ty, field)
             if index < 0 || contains_number(used, index) {
                 report_error_at(st, field_pos, "E0841", "unknown or duplicate struct pattern field `" + field + "`")
+            }
+            let declaration = ivec_get(aggregate_entry(st, ty), 0)
+            if index >= 0 && (strict || qualified_package(st, token_package(st, declaration))) &&
+                !same_package(st, token_package(st, pos), token_package(st, declaration)) &&
+                !has_decl_flag(ivec_get(ivec_get(aggregate_entry(st, ty), 8), index), 16) {
+                report_error_at(st, field_pos, "E0212", "cannot destructure private field `" + field + "`")
             }
             let _used = ivec_push(used, index)
             let field_ty = ivec_get(member_types(st, ty), index)
@@ -331,7 +354,7 @@ fn parse_slice_pattern(st: CompilerState, ty: i64, subject: String) -> PatternPl
 
 // KIR's existing variant operations extract payloads only on a matching tag.
 // Each subpattern reads that payload from the saved scrutinee.
-fn parse_variant_pattern(st: CompilerState, ty: i64, subject: String) -> PatternPlan {
+fn parse_variant_pattern(st: CompilerState, ty: i64, subject: String, imported: i64) -> PatternPlan {
     let pos = cur_pos(st)
     if peek_kind(st) == TOK_DOT {
         let name = token_text(st, pos + 1)
@@ -346,7 +369,7 @@ fn parse_variant_pattern(st: CompilerState, ty: i64, subject: String) -> Pattern
     let mut key = word
     let mut arity = 0
     let payload = ivec_new()
-    if str_eq(word, "None") || str_eq(word, "Some") || str_eq(word, "Ok") || str_eq(word, "Err") {
+    if imported < 0 && (str_eq(word, "None") || str_eq(word, "Some") || str_eq(word, "Ok") || str_eq(word, "Err")) {
         advance(st)
         let option = str_eq(word, "None") || str_eq(word, "Some")
         if (option && aggregate_kind(st, ty) != AGG_OPTION) ||
@@ -365,16 +388,31 @@ fn parse_variant_pattern(st: CompilerState, ty: i64, subject: String) -> Pattern
         }
     } else {
         let mut owner = ty
-        if !consume_kind(st, TOK_DOT) {
+        let mut variant = ""
+        if imported >= 0 {
+            let binding = st.package_imports.index_get(imported)
+            let dot = import_variant_dot(binding.item)
+            owner = imported_enum_type(st, binding, dot)
+            variant = str_slice(binding.item, dot + 1, str_len(binding.item))
             advance(st)
-            if !str_eq(aggregate_base_name(st, ty), word) { owner = lookup_aggregate(st, word) }
-            if peek_kind(st) == TOK_LBRACKET {
-                owner = instantiate_aggregate(st, pos, word, parse_type_arguments(st))
+        } else {
+            if !consume_kind(st, TOK_DOT) {
+                if qualified_package(st, token_package(st, pos)) { owner = parse_qualified_pattern_type(st, ty) }
+                else {
+                    advance(st)
+                    if !str_eq(aggregate_base_name(st, ty), word) { owner = lookup_aggregate(st, word) }
+                    if peek_kind(st) == TOK_LBRACKET {
+                        owner = instantiate_aggregate(st, pos, word, parse_type_arguments(st))
+                    }
+                }
+                let _dot = expect_kind(st, TOK_DOT, "`.` in enum pattern")
             }
-            let _dot = expect_kind(st, TOK_DOT, "`.` in enum pattern")
+            if peek_kind(st) == TOK_IDENT {
+                variant = peek_text(st)
+                advance(st)
+            }
         }
-        let variant = peek_text(st)
-        if consume_kind(st, TOK_IDENT) {
+        if variant != "" {
             if aggregate_kind(st, owner) == AGG_ERROR_UNION {
                 let members = member_types(st, owner)
                 owner = -1
@@ -468,17 +506,29 @@ fn parse_pattern(st: CompilerState, ty: i64, subject: String) -> PatternPlan {
         return plan
     }
     if kind == TOK_LBRACKET { return parse_slice_pattern(st, ty, subject) }
-    if kind == TOK_IDENT && peek_kind_at(st, 1) == TOK_LBRACE {
-        return parse_struct_pattern(st, ty, subject)
+    let mut imported = -1
+    if kind == TOK_IDENT {
+        let module = token_package(st, pos)
+        if peek_kind_at(st, 1) == TOK_LBRACE ||
+            (qualified_package(st, module) && peek_kind_at(st, 1) == TOK_DOT &&
+             peek_kind_at(st, 2) == TOK_IDENT && peek_kind_at(st, 3) == TOK_LBRACE) {
+            return parse_struct_pattern(st, ty, subject)
+        }
+        if qualified_package(st, module) {
+            let binding = sym_index_find(st.package_import_index, package_import_key(module, peek_text(st)))
+            if binding >= 0 && import_variant_dot(st.package_imports.index_get(binding).item) >= 0 {
+                imported = binding
+            }
+        }
     }
     if at_kw(st, "true") || at_kw(st, "false") || kind == TOK_INT || kind == TOK_CHAR ||
         (kind == TOK_MINUS && peek_kind_at(st, 1) == TOK_INT) {
         return pattern_literal(st, pos, ty, subject)
     }
-    if kind == TOK_DOT ||
+    if imported >= 0 || kind == TOK_DOT ||
         (kind == TOK_IDENT && (peek_kind_at(st, 1) == TOK_DOT || peek_kind_at(st, 1) == TOK_LBRACKET)) ||
         at_kw(st, "None") || at_kw(st, "Some") || at_kw(st, "Ok") || at_kw(st, "Err") {
-        return parse_variant_pattern(st, ty, subject)
+        return parse_variant_pattern(st, ty, subject, imported)
     }
     let mut mode = PATTERN_BIND_VALUE
     if consume_kw(st, "mut") {

@@ -85,12 +85,33 @@ import dep.{Value as V, Measure as M, Choice.Number as Num}
 fn main() {
     let value = V { number: 7 }
     let choice = Num(value.measure())
+    match choice { Num(n) => { print_i64(n) } }
 }
 """
         self.source("main.keel", source)
         self.kova("check", "main.keel")
         self.source("main.keel", source.replace("dep.{Value as V, Measure as M, Choice.Number as Num}", "dep.*"))
         self.kova("check", "main.keel", error="wildcard imports")
+
+    def test_qualified_patterns_and_generic_methods(self):
+        self.source("dep.keel", """\
+@qualified_imports
+package dep
+pub struct Box[T] { pub value: T }
+impl[T] Box[T] { pub fn get(self) -> T { return self.value } }
+pub enum Choice { Number(i64) }
+""")
+        self.source("main.keel", """\
+@qualified_imports
+package app
+import dep
+fn main() {
+    let box = dep.Box[i64] { value: 42 }
+    let choice = dep.Choice.Number(box.get())
+    match choice { dep.Choice.Number(n) => { print_i64(n) } }
+}
+""")
+        self.assertEqual(self.kova("run", "main.keel").stdout.strip(), "42")
 
     def package_artifact(self, name, source, *, object_file=False):
         path = self.source(f"{name}.keel", source)
@@ -175,6 +196,7 @@ fn main() { print_i64(forward(b.checked(42)).value) }
         self.assertEqual(result.stdout.strip(), "42")
         for body, diagnostic in (
             ("fn main() { let x = b.T { value: 1 } }", "private field"),
+            ("fn bad(x: b.T) { match x { b.T { secret, .. } => {} } }", "struct pattern field"),
             ("fn main() { let x = bind[b.Sealed](value: 1) }", "INVARIANT_SEAL"),
             ("fn main() { let x = b.Sealed { value: 1 } }", "INVARIANT_SEAL"),
             ("fn bad(x: b.T) -> b.Wrapped { return x }", "expected"),
