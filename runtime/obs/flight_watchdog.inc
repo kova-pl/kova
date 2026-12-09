@@ -199,7 +199,6 @@ keel_carrier_heartbeat_128b_t* keel_obs_flight_attach(keel_flight_carrier_state_
             for (unsigned j = 0; j < 4; ++j)
                 atomic_store_explicit(&slot->async_sites[j], 0u, memory_order_relaxed);
             *out = state;
-            ++flight_heartbeat_users;
             atomic_store_explicit(&state->registered, 1u, memory_order_release);
             pthread_mutex_unlock(&flight_lock);
             return slot;
@@ -210,11 +209,5 @@ keel_carrier_heartbeat_128b_t* keel_obs_flight_attach(keel_flight_carrier_state_
 }
 
 void keel_obs_flight_detach(keel_flight_carrier_state_t* state) {
-    pthread_mutex_lock(&flight_lock);
     atomic_store_explicit(&state->registered, 0u, memory_order_release);
-    if (--flight_heartbeat_users == 0 && flight_retired_mapping) {
-        munmap(flight_retired_mapping, flight_retired_bytes);
-        flight_retired_mapping = NULL;
-    }
-    pthread_mutex_unlock(&flight_lock);
 }

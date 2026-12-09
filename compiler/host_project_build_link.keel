@@ -34,21 +34,10 @@ fn hpb_link_destroy(link: HpbLink) {
 }
 
 fn hpb_library(link: HpbLink, name: String) -> Result[void, String] {
-    let framework = build_text_starts(name, "framework:") || build_text_ends(name, ".framework")
-    let library = if build_text_starts(name, "framework:") { build_text_slice(name, 10, name.len) }
-        else if framework { build_text_slice(name, 0, name.len - 10) } else { name }
-    if library == "" || build_text_starts(library, "-") { return Err("invalid native library " + name) }
-    let mut i = 0
-    while i < library.len {
-        let c = build_text_at(library, i)
-        if !script_letter(c) && !script_digit(c) && c != 45 && c != 43 && c != 46 {
-            return Err("invalid native library " + name)
-        }
-        i += 1
-    }
-    if framework {
-        if hpb_os() != "macos" { return Err("Apple framework requires a macOS target: " + name) }
-        i = 1
+    let key = try fetch_native_library_key(name)
+    if build_text_starts(key, "framework:") {
+        let library = build_text_slice(key, 10, key.len)
+        let mut i = 1
         while i < link.libraries.len() {
             if link.libraries.index_get(i - 1) == "-framework" && link.libraries.index_get(i) == library { return Ok(void) }
             i += 1
@@ -56,9 +45,9 @@ fn hpb_library(link: HpbLink, name: String) -> Result[void, String] {
         link.libraries.push("-framework")
         link.libraries.push(library)
     } else if hpb_os() == "windows" {
-        hpb_unique(link.libraries, library + (if build_text_ends(library, ".lib") { "" } else { ".lib" }))
+        hpb_unique(link.libraries, key + ".lib")
     } else {
-        hpb_unique(link.libraries, "-l" + library)
+        hpb_unique(link.libraries, "-l" + key)
     }
     return Ok(void)
 }
@@ -76,6 +65,11 @@ fn hpb_append_link(buffer: i64, items: Vec[String]) -> Result[void, String] {
 }
 
 fn hpb_link_text(link: HpbLink, user_libraries: String, archive: bool) -> Result[String, String] {
+    if archive {
+        for path in link.objects {
+            if fetch_native_archive(path) { return Err("cannot nest a native archive in a static library: " + path) }
+        }
+    }
     let buffer = build_buf_new()
     defer { unsafe { keel_buf_free(buffer) } }
     try hpb_append_link(buffer, link.objects)
@@ -313,7 +307,7 @@ fn hpb_prepare(project: HpbProject, entry: HpbEntry, target: String, testing: bo
         let loaded = Vec[ManifestEntry].new()
         defer loaded.destroy()
         loaded.push(ManifestEntry { name: project.root, value: hpb_weak_path(entry.source) })
-        try hpb_prepare_package(project, loaded, target, cache, testing, false, link)
+        let _compiled = try hpb_prepare_package(project, loaded, target, cache, testing, false, link)
     }
     return hpb_native_dependencies(project, target, cache, link)
 }
@@ -354,6 +348,9 @@ fn hpb_destroy(project: HpbProject) {
     let inputs = project.inputs
     let loaded = project.loaded
     let overlays = project.overlays
+    let dependency_aliases = project.dependency_aliases
+    let dependency_entries = project.dependency_entries
+    let dependency_dirs = project.dependency_dirs
     let modules = project.modules
     let analysis = project.analysis
     let link_args = project.link_args
@@ -364,6 +361,9 @@ fn hpb_destroy(project: HpbProject) {
     inputs.destroy()
     loaded.destroy()
     overlays.destroy()
+    dependency_aliases.destroy()
+    dependency_entries.destroy()
+    dependency_dirs.destroy()
     modules.destroy()
     analysis.destroy()
     link_args.destroy()
@@ -398,13 +398,25 @@ fn hpb_package(root: String, file: String, workspace: Option[HpbWorkspace], defi
     project.x_dependency = hpb_x_dependency(parsed.manifest)
     hpb_flags(definitions, project.flags)
     try hpb_load_dependencies(root, file, parsed, workspace, project.dependencies)
+    let mounted = HashSet[String].create()
+    let links = Vec[ManifestEntry].new()
+    defer { mounted.destroy(); links.destroy() }
+    try fetch_claim_native_library(links, project.manifest.links_native, project.manifest.name)
     let mut i = 0
     while i < project.dependencies.len() {
         let dep = project.dependencies.index_get(i)
-        if dep.manifest.links_native != "" && dep.manifest.links_native == project.manifest.links_native {
-            return Err("duplicate links_native owner: " + dep.manifest.links_native)
+        try fetch_claim_native_library(links, dep.manifest.links_native, dep.package)
+        let alias = path_join(hpb_dependency_mount_dir(project, dep.importer), dep.alias)
+        let binding = script_entry_index(project.dependency_aliases, alias)
+        if binding < 0 {
+            project.dependency_aliases.push(ManifestEntry { name: alias, value: dep.package })
+        } else if project.dependency_aliases.index_get(binding).value != dep.package {
+            return Err("conflicting dependency alias " + dep.alias + " in package " + dep.importer)
         }
-        try hpb_mount_dependency(project, dep)
+        if !mounted.contains(dep.package) {
+            try hpb_mount_dependency(project, dep)
+            mounted.insert(dep.package)
+        }
         i += 1
     }
     let handle = try hpb_store(project)
@@ -834,14 +846,94 @@ pub fn host_source_origin(project: i64, path: String) -> i64 {
     return 0
 }
 
-pub fn host_source_path(project: i64, candidate: String) -> String {
+fn hpb_dependency_candidate(project: HpbProject, scope: String, relative: String) -> String {
+    let mut end = 0
+    while end < relative.len && build_text_at(relative, end) != 47 && build_text_at(relative, end) != 46 {
+        end += 1
+    }
+    let alias = build_text_slice(relative, 0, end)
+    let binding = script_entry_index(project.dependency_aliases, path_join(scope, alias))
+    if binding < 0 { return "" }
+    let package_name = project.dependency_aliases.index_get(binding).value
+    let suffix = build_text_slice(relative, end, relative.len)
+    if build_text_starts(suffix, "/") {
+        let file = path_join(hpb_dependency_mount_dir(project, package_name), build_text_slice(suffix, 1, suffix.len))
+        if hpb_overlay_index(project.overlays, file) >= 0 { return file }
+    } else {
+        let entry = script_entry_index(project.dependency_entries, package_name)
+        if entry >= 0 {
+            let file = project.dependency_entries.index_get(entry).value
+            if suffix != "" && build_text_ends(file, suffix) { return file }
+        }
+    }
+    return ""
+}
+
+fn hpb_scoped_dependency_candidate(project: HpbProject, scope: String, relative: String) -> String {
+    let resolved = hpb_dependency_candidate(project, scope, relative)
+    if resolved != "" { return resolved }
+    if build_text_contains(relative, "/") {
+        let nested = path_join(path_join(path_dirname(relative), path_stem(relative)), path_basename(relative))
+        let nested_source = hpb_dependency_candidate(project, scope, nested)
+        if nested_source != "" { return nested_source }
+    }
+    // The loader probes .kova before .keel and tries project-wide paths for
+    // each extension. Finish checking a declared scoped alias first.
+    if build_text_ends(relative, ".kova") {
+        return hpb_scoped_dependency_candidate(project, scope, build_text_slice(relative, 0, relative.len - 5) + ".keel")
+    }
+    return ""
+}
+
+fn hpb_root_importer(project: HpbProject, dir: String, mount_root: String) -> bool {
+    if !fetch_within(project.root, dir) || fetch_within(mount_root, dir) { return false }
+    for dep in project.dependencies {
+        if fetch_within(project.root, dep.root) && fetch_within(dep.root, dir) { return false }
+    }
+    return true
+}
+
+fn hpb_scoped_source(project: HpbProject, path: String, importer_dir: String) -> String {
+    let mount_root = hpb_dependency_mount_root(project)
+    let mount = mount_root + "/"
+    if !build_text_starts(path, mount) {
+        let source = path_join(project.root, "src") + "/"
+        if !build_text_starts(path, source) { return "" }
+        // A fallback candidate under src does not change the importer's package.
+        if !hpb_root_importer(project, importer_dir, mount_root) { return "" }
+        let scope = hpb_dependency_mount_dir(project, project.manifest.name)
+        return hpb_dependency_candidate(project, scope, build_text_slice(path, source.len, path.len))
+    }
+
+    let mut start = mount.len
+    while start < path.len && build_text_at(path, start) != 47 { start += 1 }
+    let scope = build_text_slice(path, 0, start)
+    if !fetch_within(scope, importer_dir) { return "" }
+    // A dependency's source tree may contain nested modules. Try the path
+    // relative to its source root as well as the importing module's directory.
+    while start < path.len {
+        let dir = build_text_slice(path, 0, start)
+        start += 1
+        if dir == scope || project.dependency_dirs.contains(dir) {
+            let relative = build_text_slice(path, start, path.len)
+            let local = path_join(scope, relative)
+            if hpb_overlay_index(project.overlays, local) >= 0 { return local }
+            let resolved = hpb_scoped_dependency_candidate(project, scope, relative)
+            if resolved != "" { return resolved }
+        }
+        while start < path.len && build_text_at(path, start) != 47 { start += 1 }
+    }
+    return ""
+}
+
+pub fn host_source_path(project: i64, candidate: String, importer_dir: String) -> String {
     let handle = hpb_active(project)
     if handle == 0 { return "" }
     let p = hpb_get(handle)
     let path = hpb_source_key(candidate)
     if hpb_overlay_index(p.analysis, path) >= 0 || hpb_overlay_index(p.modules, path) >= 0 ||
         hpb_overlay_index(p.overlays, path) >= 0 { return path }
-    return ""
+    return hpb_scoped_source(p, path, importer_dir)
 }
 
 pub fn host_legacy_pin_blocks_source(project: i64, path: String) -> bool {
@@ -862,8 +954,7 @@ pub fn host_mounted_source(project: i64, path: String) -> String {
     if hpb_overlay_index(p.analysis, key) >= 0 || hpb_overlay_index(p.modules, key) >= 0 { return "" }
     let index = hpb_overlay_index(p.overlays, key)
     if index < 0 { return "" }
-    let overlay = p.overlays.index_get(index)
-    return if overlay.forwarding { "" } else { overlay.source }
+    return p.overlays.index_get(index).source
 }
 
 fn hpb_bmeta(path: String) -> String {
@@ -909,6 +1000,10 @@ pub fn host_project_overlays(project: i64) -> Vec[HostProjectOverlay] {
     let handle = hpb_active(project)
     if handle == 0 { return result }
     let p = hpb_get(handle)
+    for binding in p.dependency_aliases {
+        let key = path_join(path_join(path_dirname(binding.name), "@aliases"), path_basename(binding.name))
+        result.push(HostProjectOverlay { path: key, text: binding.value })
+    }
     let mut i = 0
     while i < p.overlays.len() {
         let entry = p.overlays.index_get(i)
@@ -956,7 +1051,7 @@ pub fn host_loaded_sources(project: i64) -> Vec[String] {
     let handle = hpb_active(project)
     if handle == 0 { return sources }
     let p = hpb_get(handle)
-    // Mounted imports resolve under virtual aliases. Build tools need the
+    // Mounted imports resolve under virtual package paths. Build tools need the
     // backing file that can actually change on disk.
     for path in p.loaded {
         let module = hpb_overlay_index(p.modules, path)

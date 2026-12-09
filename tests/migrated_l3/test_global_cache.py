@@ -221,7 +221,7 @@ def single_function_edit(value: int) -> str:
 class GlobalCacheCase(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory(prefix="keel-global-cache-py-")
-        self.work = Path(self.tmp.name)
+        self.work = Path(self.tmp.name).resolve()
         self.cache = self.work / "cache"
         self.tmpdir = self.work / "tmp"
         self.tmpdir.mkdir()
@@ -230,6 +230,8 @@ class GlobalCacheCase(unittest.TestCase):
             "KEEL_CGU_COUNT": "4",
             "KEEL_CGU_CACHE": "1",
             "KEEL_CORO_MODE": "stackful",
+            "KOVA_CACHE_DIR": "",
+            "KEEL_CACHE_DIR": "",
             "KEEL_GLOBAL_CACHE_DIR": str(self.cache),
             "KEEL_LOCAL_CACHE_DIR": str(self.work / "local-cache"),
             "KEEL_FRONTEND_CACHE": "0",

@@ -1101,7 +1101,7 @@ fn parse_pointer_conversion(st: CompilerState, pos: i64, name: String, types: i6
         kir_block(prelude, numeric_cast(st, target, value)) + ")"
 }
 
-fn parse_numeric_conversion(st: CompilerState, pos: i64, name: String, types: i64, operands: i64) -> String {
+fn parse_numeric_conversion(st: CompilerState, pos: i64, name: String, types: i64, operands: i64, allow_float_bits: bool) -> String {
     let argc: i64 = collect_arguments(st, name, 0, 0, operands, false)
     check_call_arity(st, pos, name, 1, argc)
     if ivec_len(types) != 1 || argc != 1 {
@@ -1114,9 +1114,18 @@ fn parse_numeric_conversion(st: CompilerState, pos: i64, name: String, types: i6
     let integers: bool = is_integer_type(source) && is_integer_type(target)
     let sw: i64 = integer_bit_width_for_target(source, configured_pointer_width(st))
     let tw: i64 = integer_bit_width_for_target(target, configured_pointer_width(st))
+    let floating_bits: bool = name == "bitcast" && allow_float_bits && (
+        (source == 4 && (target == 0 || target == 12)) ||
+        (target == 4 && (source == 0 || source == 12)) ||
+        (source == 15 && (target == 8 || target == 11)) ||
+        (target == 15 && (source == 8 || source == 11)))
     let mut reason: String = ""
-    if name == "bitcast" && (!integers || sw != tw) {
-        reason = "requires integer source and target types of the same width"
+    if name == "bitcast" && !floating_bits && (!integers || sw != tw) {
+        reason = if allow_float_bits && (source == 4 || source == 15 || target == 4 || target == 15) {
+            "requires an equal-width float and fixed-width integer"
+        } else {
+            "requires integer source and target types of the same width"
+        }
     } else if !is_numeric_type(source) || !is_numeric_type(target) {
         reason = "requires numeric source and target types; pointer conversions are not supported"
     } else if name == "to" && !lossless_numeric_conversion(st, source, target) {
@@ -1137,8 +1146,9 @@ fn parse_numeric_conversion(st: CompilerState, pos: i64, name: String, types: i6
     let checked: bool = name == "try_to" || name == "narrow"
     if !checked {
         set_last_ty(st, target)
-        return "(with_expr " + ty_to_kir(st, target) + " none " +
-            kir_block(prelude, numeric_cast(st, target, original)) + ")"
+        let value = if floating_bits { "(bitcast " + ty_to_kir(st, target) + " " + original + ")" }
+            else { numeric_cast(st, target, original) }
+        return "(with_expr " + ty_to_kir(st, target) + " none " + kir_block(prelude, value) + ")"
     }
     let temporary: String = new_temporary(st)
     let value: String = "(var " + temporary + ")"
@@ -1232,7 +1242,7 @@ fn parse_call(st: CompilerState, pos: i64, name: String, type_args: i64, importe
     if is_numeric_conversion(name) && (compiler_builtin ||
         (lookup_fn(st, name) < 0 && lookup_function_template(st, name) == 0)) {
         if !compiler_builtin { note_builtin_call_fallback(st, name) }
-        return parse_numeric_conversion(st, pos, name, type_args, operand_list())
+        return parse_numeric_conversion(st, pos, name, type_args, operand_list(), compiler_builtin)
     }
     let storage: String = storage_operation(name)
     if !str_eq(storage, "") {
@@ -1506,10 +1516,12 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool, isolating: bool)
     let old_cleanup_addressing = read_state_cell(st.cleanup_addressing)
     write_state_cell(st.cleanup_addressing, cleanup_addressing_needed(st, cur_pos(st)))
     let mut tail: String = ""
-    if peek_kind(st) == 123 {
+    let body_pos = cur_pos(st)
+    let block_body = peek_kind(st) == 123
+    if block_body {
         let prior: i64 = read_state_cell(st.expected_expr_ty)
         write_state_cell(st.expected_expr_ty, ret)
-        tail = parse_block(st, true)
+        tail = parse_block_impl(st, true, !spawning)
         write_state_cell(st.expected_expr_ty, prior)
     } else {
         tail = parse_expected(st, ret)
@@ -1530,7 +1542,10 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool, isolating: bool)
         } else {
             let value: String = coerce_value(st, tail_pos, ret, tail, "closure body")
             if ret == 3 { emit_stmt(st, "EXPR", "expr", " " + value) }
-            else { emit_stmt(st, "RET", "ret", " " + value) }
+            else {
+                let returned = if block_body { value } else { prepare_returning_error(st, body_pos, ret, value) }
+                emit_stmt(st, "RET", "ret", " " + returned)
+            }
         }
     } else if ret != 3 && !block_exits(st) {
         report_error_at(st, pos, "E0202", "closure must produce a return value")
@@ -2226,7 +2241,7 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
     // Declared methods (including generic and trait methods) take precedence.
     // Callable fields have already been handled by parse_postfix_tail.
     if instance && id < 0 && !bound_error && is_numeric_conversion(name) {
-        return parse_numeric_conversion(st, pos, name, explicit, operands)
+        return parse_numeric_conversion(st, pos, name, explicit, operands, false)
     }
     if instance && id < 0 && !bound_error && is_pointer_conversion(name) {
         return parse_pointer_conversion(st, pos, name, explicit, operands)
@@ -3740,7 +3755,7 @@ fn parse_annotated_stmt(st: CompilerState, allow_tail: bool) -> String {
                 let result = if inferring { actual } else { ret_ty }
                 cleanup_reason = cleanup_result_reason(st, result, coerced)
                 emit_stmt(st, "RET", "ret", " " + cleanup_exit_value(st, 0, result,
-                    preserve_returning_cold_error(st, result, coerced)))
+                    prepare_returning_error(st, pos, result, coerced)))
             } else if ret_ty == -2 || actual != ret_ty || !must_tail_valid(st, value) {
                 report_error_at(st, pos, "E0819", "`@must_tail` requires a direct call with matching ABI and zero pending defers")
             } else {
@@ -3856,6 +3871,10 @@ fn parse_while_let(st: CompilerState) {
 }
 
 fn parse_block(st: CompilerState, allow_tail: bool) -> String {
+    return parse_block_impl(st, allow_tail, false)
+}
+
+fn parse_block_impl(st: CompilerState, allow_tail: bool, returning: bool) -> String {
     if !expect_kind(st, 123, "`{` to open a block") {
         set_last_ty(st, -1)
         return ""
@@ -3865,8 +3884,10 @@ fn parse_block(st: CompilerState, allow_tail: bool) -> String {
     let depth: i64 = read_state_cell(st.scope_depth)
     write_state_cell(st.scope_depth, depth + 1)
     let mut tail: String = ""
+    let mut tail_pos = cur_pos(st)
     let mut exits: bool = false
     while peek_kind(st) != 125 && peek_kind(st) != 0 {
+        tail_pos = cur_pos(st)
         tail = parse_stmt(st, allow_tail)
         exits = exits || block_exits(st)
     }
@@ -3881,6 +3902,7 @@ fn parse_block(st: CompilerState, allow_tail: bool) -> String {
     if !str_eq(tail, "") {
         let ty = get_last_ty(st)
         reason = cleanup_result_reason(st, ty, tail)
+        if returning { tail = prepare_returning_error(st, tail_pos, ty, tail) }
         tail = cleanup_exit_value(st, cleanup_base, ty, tail)
     }
     flow_scope_exit_for(st, cleanup_base, reason)
@@ -4668,7 +4690,7 @@ fn emit_declaration(st: CompilerState, declaration: i64) {
             }
             parameter_index += 1
         }
-        let tail: String = parse_block(st, ret_ty != 3)
+        let tail: String = parse_block_impl(st, ret_ty != 3, true)
         write_state_cell(st.cleanup_addressing, old_cleanup_addressing)
         write_state_cell(st.suspend_scope, old_suspend_scope)
         write_state_cell(st.max_copy_budget, saved_copy_budget)
@@ -5347,7 +5369,7 @@ fn parse_activation_return(st: CompilerState, state: i64, pos: i64) {
         let _unit = require_type(st, pos, result.ty, TY_VOID, "activation return")
     }
     let reason = cleanup_result_reason(st, result.ty, value)
-    value = cleanup_exit_value(st, result.defers, result.ty, preserve_returning_cold_error(st, result.ty, value))
+    value = cleanup_exit_value(st, result.defers, result.ty, prepare_returning_error(st, pos, result.ty, value))
     flow_activation_exit(st, state, result, pos, reason)
     if result.ty == TY_VOID && !empty {
         emit_stmt(st, "EXPR", "expr", " " + value)

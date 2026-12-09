@@ -14,6 +14,36 @@
 #endif
 #include "rt_alloc_alignment.h"
 
+#if !defined(__wasm__) && !defined(KEEL_WASM_MINIMAL)
+#include "keel/runtime/rt_obs_stub.h"
+
+static KEEL_THREAD_LOCAL keel_err_breadcrumbs_16b_t propagation_breadcrumbs;
+static KEEL_THREAD_LOCAL uint32_t propagation_cursor;
+
+#if defined(__linux__)
+/* Publish if the application links the flight recorder. */
+#pragma weak keel_err_breadcrumbs_record_cold
+#endif
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((cold, noinline))
+#endif
+void keel_obs_record_err_propagation(uint32_t site_id) {
+#if defined(__linux__)
+    if (keel_err_breadcrumbs_record_cold) {
+        keel_err_breadcrumbs_record_cold(&propagation_breadcrumbs, &propagation_cursor, site_id);
+        return;
+    }
+#endif
+    propagation_breadcrumbs.sites[propagation_cursor & 3u] = site_id;
+    ++propagation_cursor;
+}
+
+uint32_t keel_obs_err_breadcrumb_at(uint32_t age) {
+    if (age >= 4u) return 0;
+    return propagation_breadcrumbs.sites[(propagation_cursor - 1u - age) & 3u];
+}
+#endif
+
 /* Short error packets and their small extensions share a process-wide slab.
  * Larger records use dedicated blocks. The packet alone owns the block list. */
 enum { COLD_CELL_SIZE = 256, COLD_SLAB_CELLS = 64 };

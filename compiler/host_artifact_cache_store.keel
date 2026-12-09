@@ -38,7 +38,7 @@ import std.collections.{Vec, HashSet, HashMap}
 import std.crypto.{blake3_hex, blake3_hex_bytes_buf, sha256_hex_bytes_buf}
 import std.workspace.{ManifestEntry}
 import std.json.{JsonBuilder}
-import std.text.{starts_with, ends_with, contains, replace_all, split_vec, find_byte_offset, to_lower}
+import std.text.{starts_with, ends_with, contains, split_vec, find_byte_offset, to_lower}
 
 extern "C" fn link(source: String, destination: String) -> i32
 extern "C" fn keel_rt_host_seal_cache_file(path: String) -> i32
@@ -55,28 +55,7 @@ pub fn hac_blake3(text: String) -> String { return blake3_hex(text) }
 pub fn hac_package_fingerprint(package_name: String) -> String { return host_package_fingerprint(package_name) }
 pub fn hac_semantic_id_64(fingerprint: String, name: String) -> u64 { return host_semantic_id_64(fingerprint, name) }
 pub fn hac_normalize_cache_path(path: String) -> String {
-    if path == "" { return "" }
-    let clean = replace_all(path, "\\", "/")
-    let drive = has_drive_root(clean)
-    let absolute = starts_with(clean, "/") || drive
-    let parts = split_vec(if drive { str_slice(clean, 3, clean.len) } else { clean }, "/")
-    defer parts.destroy()
-    let stack = Vec[String].new()
-    defer stack.destroy()
-    for part in parts {
-        if part == "." || part == "" { continue }
-        if part == ".." {
-            if !stack.is_empty() && stack.index_get(stack.len() - 1) != ".." {
-                let _removed = stack.pop()
-                continue
-            }
-            if absolute { continue }
-        }
-        stack.push(part)
-    }
-    let mut result = if drive { str_slice(clean, 0, 3) } else if absolute { "/" } else { "" }
-    for part in stack { result = if result == "" { part } else { path_join(result, part) } }
-    return if result == "" { "." } else { result }
+    return build_cas_normalize_path(path)
 }
 pub struct HacPathMapping {
     pub real_prefix: String, pub virtual_prefix: String,
@@ -85,10 +64,10 @@ pub fn hac_workspace_virtual_prefix(package_name: String) -> String {
     return "/keel-ws/" + package_name
 }
 pub fn hac_add_path_mapping(mappings: Vec[HacPathMapping], real: String, virtual: String) {
-    let real = hac_normalize_cache_path(real)
+    let real = host_root_path(real)
     let normalized = hac_normalize_cache_path(virtual)
     if real == "" || normalized == "" { return }
-    let virtual = if starts_with(normalized, "/") { normalized } else { "/" + normalized }
+    let virtual = if starts_with(normalized, "/") || starts_with(normalized, "@") { normalized } else { "/" + normalized }
     let mut kept = 0
     let mut i = 0
     while i < mappings.len() {
@@ -102,25 +81,57 @@ pub fn hac_add_path_mapping(mappings: Vec[HacPathMapping], real: String, virtual
     while mappings.len() > kept { let _removed = mappings.pop() }
     mappings.push(HacPathMapping { real_prefix: real, virtual_prefix: virtual })
 }
-pub fn hac_virtualize_path(mappings: Vec[HacPathMapping], path: String) -> String {
-    let path = hac_normalize_cache_path(path)
-    let mut result = path
+fn hac_path_suffix(root: String, path: String) -> Option[String] {
+    if root == "" || path == "" { return None }
+    if path == root { return Some("") }
+    let prefix = path_join(root, "")
+    if !starts_with(path, prefix) { return None }
+    return Some(str_slice(path, prefix.len, path.len))
+}
+
+fn hac_mapped_path(mappings: Vec[HacPathMapping], canonical: String) -> String {
+    let mut result = ""
     let mut length = -1
     for row in mappings {
         if row.real_prefix.len <= length { continue }
-        let prefix = row.real_prefix
-        if path == prefix { result = row.virtual_prefix }
-        else if prefix == "/" && starts_with(path, "/") {
-            result = row.virtual_prefix + str_slice(path, 1, path.len)
-        } else if starts_with(path, prefix + "/") {
-            result = row.virtual_prefix + str_slice(path, prefix.len, path.len)
-        } else { continue }
-        length = prefix.len
+        let Some(suffix) = hac_path_suffix(row.real_prefix, canonical) else { continue }
+        result = if suffix == "" { row.virtual_prefix } else { path_join(row.virtual_prefix, suffix) }
+        length = row.real_prefix.len
     }
     return result
 }
+
+pub fn hac_virtualize_path(mappings: Vec[HacPathMapping], path: String) -> String {
+    let virtual = hac_mapped_path(mappings, host_root_path(path))
+    return if virtual != "" { virtual } else { hac_normalize_cache_path(path) }
+}
+
+fn hac_source_mappings(project: i64, root: String, standard: String) -> Vec[HacPathMapping] {
+    let mappings = Vec[HacPathMapping].new()
+    let executable = host_root_path(unsafe { keel_rt_host_executable() })
+    let toolchain = host_source_root()
+    if executable != "" { hac_add_path_mapping(mappings, path_dirname(executable), "@toolchain/bin") }
+    hac_add_path_mapping(mappings, toolchain, "@toolchain")
+    hac_add_path_mapping(mappings, root, "@project")
+    let response = host_root_path(unsafe { keel_env_get("KEEL_BACKEND_RSP") })
+    let build = if response != "" { path_dirname(response) }
+        else { host_root_path(unsafe { keel_rt_host_build_directory() }) }
+    if build != host_root_path(root) && build != toolchain {
+        hac_add_path_mapping(mappings, build, "@build")
+    }
+    hac_add_path_mapping(mappings, host_project_cache_dir(project), "@build/cache")
+    hac_add_path_mapping(mappings, standard, "@std")
+    return mappings
+}
+
+fn hac_frontend_source_path(project: i64, path: String) -> String {
+    let mappings = hac_source_mappings(project, host_project_root(project), host_std_root())
+    defer mappings.destroy()
+    let virtual = hac_mapped_path(mappings, host_root_path(path))
+    return if virtual != "" { virtual } else { "@external/" + path_basename(path) }
+}
 pub fn hac_global_cache_root(override: String) -> String {
-    return hac_normalize_cache_path(build_cas_global_root(override, host_os()))
+    return build_cas_global_root(override, host_os())
 }
 pub fn hac_local_cache_root(project: String, override: String) -> String {
     let configured = hpb_env("LOCAL_CACHE_DIR")
@@ -132,8 +143,7 @@ pub fn hac_cgu_cache_root(enabled: bool, compiler_digest: String, override: Stri
     if !enabled || compiler_digest == "" { return "" }
     let mode = unsafe { keel_env_get("KEEL_CGU_CACHE") }
     if mode == "0" || mode == "false" || mode == "off" { return "" }
-    let explicit = if override != "" { override } else { unsafe { keel_env_get("KEEL_CACHE_DIR") } }
-    return hac_global_cache_root(explicit)
+    return hac_global_cache_root(override)
 }
 pub struct HacCacheLayout { pub root: String, }
 pub fn hac_cache_layout(root: String) -> HacCacheLayout {

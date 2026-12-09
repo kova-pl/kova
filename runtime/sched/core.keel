@@ -5,7 +5,7 @@
 
 package rt.sched.core
 
-import rt.sync.wait_core.{WaitIdentity, WAIT_STATE_COMPLETED, WAIT_STATE_PARKED, wait_slot_park, wait_slot_settle, cleanup_reserve_admit, ADMIT_OVERLOADED}
+import rt.sync.wait_core.{WaitIdentity, WAIT_STATE_COMPLETED, WAIT_STATE_PARKED, wait_slot_park, wait_slot_settle, cleanup_reserve_admit, cleanup_reserve_release, ADMISSION_NORMAL, CLEANUP_RELEASE, ADMIT_OK, ADMIT_OVERLOADED}
 
 pub const TASK_MODE_STACKFUL: u8 = 1
 pub const TASK_MODE_STACKLESS: u8 = 2
@@ -35,6 +35,8 @@ pub struct UnifiedSchedCore {
     pub cleanup_ledger_addr: i64,
     pub dispatched_total: u64,
     pub parked_total: u64,
+    pub cleanup_after_tail: i64,
+    pub cleanup_desc: UnifiedTaskDesc,
 }
 
 @no_alloc
@@ -50,6 +52,11 @@ pub fn unified_sched_init(core_addr: i64, queue_buf_addr: i64, queue_cap: i64, c
             cleanup_ledger_addr: cleanup_ledger_addr,
             dispatched_total: 0,
             parked_total: 0,
+            cleanup_after_tail: 0,
+            cleanup_desc: UnifiedTaskDesc {
+                task_id_gen: 0, entry_or_frame_ptr: 0, mode: 0, is_cleanup: 0,
+                pad0: 0, site_id: 0, state: 0, pad1: 0,
+            },
         })
     }
 }
@@ -58,72 +65,66 @@ pub fn unified_sched_init(core_addr: i64, queue_buf_addr: i64, queue_cap: i64, c
 @no_suspend
 pub fn unified_sched_submit(core_addr: i64, desc: UnifiedTaskDesc) -> i32 {
     if core_addr == 0 { return ADMIT_OVERLOADED }
-    let cur = unsafe { ptr_load[UnifiedSchedCore](core_addr, 0) }
-    if cur.cleanup_ledger_addr != 0 {
-        let rc = cleanup_reserve_admit(cur.cleanup_ledger_addr, desc.is_cleanup != 0)
-        if rc == ADMIT_OVERLOADED { return ADMIT_OVERLOADED }
+    let mut cur = unsafe { ptr_load[UnifiedSchedCore](core_addr, 0) }
+    if desc.is_cleanup != 0 {
+        // A rejected descriptor stays with its caller for inline cleanup.
+        if cur.cleanup_desc.is_cleanup != 0 { return ADMIT_OVERLOADED }
+        if cur.cleanup_ledger_addr != 0 &&
+            cleanup_reserve_admit(cur.cleanup_ledger_addr, CLEANUP_RELEASE) == ADMIT_OVERLOADED {
+            return ADMIT_OVERLOADED
+        }
+        cur.cleanup_desc = desc
+        cur.cleanup_after_tail = cur.queue_tail
+    } else {
+        if cur.queue_tail - cur.queue_head >= cur.queue_cap { return ADMIT_OVERLOADED }
+        if cur.cleanup_ledger_addr != 0 &&
+            cleanup_reserve_admit(cur.cleanup_ledger_addr, ADMISSION_NORMAL) == ADMIT_OVERLOADED {
+            return ADMIT_OVERLOADED
+        }
+        let idx = cur.queue_tail % cur.queue_cap
+        unsafe { ptr_store[UnifiedTaskDesc](cur.queue_buf_addr, idx, desc) }
+        cur.queue_tail += 1
     }
-    if cur.queue_cap <= 0 || (cur.queue_tail - cur.queue_head) >= cur.queue_cap {
-        return ADMIT_OVERLOADED
-    }
-    let idx = cur.queue_tail % cur.queue_cap
-    unsafe {
-        ptr_store[UnifiedTaskDesc](cur.queue_buf_addr, idx, desc)
-        ptr_store[UnifiedSchedCore](core_addr, 0, UnifiedSchedCore {
-            queue_head: cur.queue_head,
-            queue_tail: cur.queue_tail + 1,
-            queue_cap: cur.queue_cap,
-            queue_buf_addr: cur.queue_buf_addr,
-            cleanup_ledger_addr: cur.cleanup_ledger_addr,
-            dispatched_total: cur.dispatched_total,
-            parked_total: cur.parked_total,
-        })
-    }
-    return 0
+    unsafe { ptr_store[UnifiedSchedCore](core_addr, 0, cur) }
+    return ADMIT_OK
 }
 
 @no_alloc
 @no_suspend
 pub fn unified_sched_poll_next(core_addr: i64, out_desc_addr: i64) -> i32 {
     if core_addr == 0 || out_desc_addr == 0 { return 0 }
-    let cur = unsafe { ptr_load[UnifiedSchedCore](core_addr, 0) }
-    if cur.queue_head >= cur.queue_tail || cur.queue_cap <= 0 {
-        return 0
+    let mut cur = unsafe { ptr_load[UnifiedSchedCore](core_addr, 0) }
+    // The tail at admission puts cleanup behind older normal entries and
+    // ahead of normal entries admitted into the ring after this cleanup.
+    if cur.cleanup_desc.is_cleanup != 0 && cur.queue_head == cur.cleanup_after_tail {
+        unsafe { ptr_store[UnifiedTaskDesc](out_desc_addr, 0, cur.cleanup_desc) }
+        cur.cleanup_desc.is_cleanup = 0
+        if cur.cleanup_ledger_addr != 0 {
+            cleanup_reserve_release(cur.cleanup_ledger_addr, CLEANUP_RELEASE)
+        }
+    } else {
+        if cur.queue_head >= cur.queue_tail { return 0 }
+        let idx = cur.queue_head % cur.queue_cap
+        let desc = unsafe { ptr_load[UnifiedTaskDesc](cur.queue_buf_addr, idx) }
+        unsafe { ptr_store[UnifiedTaskDesc](out_desc_addr, 0, desc) }
+        cur.queue_head += 1
+        if cur.cleanup_ledger_addr != 0 {
+            cleanup_reserve_release(cur.cleanup_ledger_addr, ADMISSION_NORMAL)
+        }
     }
-    let idx = cur.queue_head % cur.queue_cap
-    let desc = unsafe { ptr_load[UnifiedTaskDesc](cur.queue_buf_addr, idx) }
-    unsafe {
-        ptr_store[UnifiedTaskDesc](out_desc_addr, 0, desc)
-        ptr_store[UnifiedSchedCore](core_addr, 0, UnifiedSchedCore {
-            queue_head: cur.queue_head + 1,
-            queue_tail: cur.queue_tail,
-            queue_cap: cur.queue_cap,
-            queue_buf_addr: cur.queue_buf_addr,
-            cleanup_ledger_addr: cur.cleanup_ledger_addr,
-            dispatched_total: cur.dispatched_total + 1,
-            parked_total: cur.parked_total,
-        })
-    }
+    cur.dispatched_total += 1
+    unsafe { ptr_store[UnifiedSchedCore](core_addr, 0, cur) }
     return 1
 }
 
 @no_alloc
 @no_suspend
-pub fn unified_sched_park_wait(core_addr: i64, wait_slot_addr: i64, id: WaitIdentity, hold_reason: u32) -> i32 {
-    let st = wait_slot_park(wait_slot_addr, id, hold_reason)
+pub fn unified_sched_park_wait(core_addr: i64, wait_slot_addr: i64, id: WaitIdentity, _hold_reason: u32) -> i32 {
+    let st = wait_slot_park(wait_slot_addr, id)
     if st == WAIT_STATE_PARKED && core_addr != 0 {
-        let cur = unsafe { ptr_load[UnifiedSchedCore](core_addr, 0) }
-        unsafe {
-            ptr_store[UnifiedSchedCore](core_addr, 0, UnifiedSchedCore {
-                queue_head: cur.queue_head,
-                queue_tail: cur.queue_tail,
-                queue_cap: cur.queue_cap,
-                queue_buf_addr: cur.queue_buf_addr,
-                cleanup_ledger_addr: cur.cleanup_ledger_addr,
-                dispatched_total: cur.dispatched_total,
-                parked_total: cur.parked_total + 1,
-            })
-        }
+        let mut cur = unsafe { ptr_load[UnifiedSchedCore](core_addr, 0) }
+        cur.parked_total += 1
+        unsafe { ptr_store[UnifiedSchedCore](core_addr, 0, cur) }
     }
     return st
 }

@@ -1,8 +1,41 @@
 // Linux: cc -std=c11 -pthread -Iruntime/abi/include -Iruntime/native runtime/obs/tests/flight_recorder_test.c
 #define _GNU_SOURCE
-#include "../flight_recorder.inc"
-
 #include <assert.h>
+#include <pthread.h>
+#include <signal.h>
+
+static unsigned recorder_lock_attempts;
+
+static int count_recorder_trylock(pthread_mutex_t* mutex) {
+    ++recorder_lock_attempts;
+    return pthread_mutex_trylock(mutex);
+}
+
+#define pthread_mutex_trylock count_recorder_trylock
+#include "../flight_recorder.inc"
+#undef pthread_mutex_trylock
+
+static void test_wait_recorder_lock(void) {
+    keel_obs_shm_oob_handle_t handle;
+    keel_wait_identity_t id = {7, 8, 9};
+    flight_publish_wait(KEEL_WAIT_OBS_PARK, id);
+    flight_publish_wait(KEEL_WAIT_OBS_IO_SUBMIT, id);
+    assert(recorder_lock_attempts == 0);
+
+    assert(keel_obs_shm_oob_open(&handle, NULL, NULL, 0, 41, 0) == 0);
+    flight_publish_wait(KEEL_WAIT_OBS_PARK, id);
+    flight_publish_wait(KEEL_WAIT_OBS_IO_SUBMIT, id);
+    assert(recorder_lock_attempts == 2);
+    keel_obs_shm_event64_t event;
+    assert(keel_flight_read_event(handle.hdr, 1, &event) && event.kind == KEEL_WAIT_OBS_PARK);
+    assert(keel_flight_read_event(handle.hdr, 2, &event) && event.kind == KEEL_WAIT_OBS_IO_SUBMIT);
+    assert(event.arg0 == 7 && event.arg1 == 8 && event.arg2 == 9);
+
+    keel_obs_shm_oob_close(&handle);
+    flight_publish_wait(KEEL_WAIT_OBS_PARK, id);
+    flight_publish_wait(KEEL_WAIT_OBS_IO_SUBMIT, id);
+    assert(recorder_lock_attempts == 2);
+}
 
 static void test_publication(const char* dir, const char* path) {
     keel_obs_shm_oob_handle_t handle;
@@ -46,13 +79,51 @@ static void test_watchdog_classification(void) {
     assert(flight_classify(hb, 6000000, 1000000, &pressure) == 3);
 }
 
-static void test_watchdog_shutdown(const char* dir, const char* path) {
+static void* close_secondary(void* handle) {
+    keel_obs_shm_oob_close(handle);
+    return NULL;
+}
+
+static void record_abort(int sig) {
+    (void)sig;
+    flight_record_process_fatal(KEEL_OBS_TRAP_SIGABRT, 0);
+}
+
+static void test_fatal_during_secondary_close(keel_obs_shm_header_t* mapping) {
+    keel_obs_shm_oob_handle_t secondary;
+    assert(keel_obs_shm_oob_open(&secondary, NULL, NULL, 0, 44, 0) == 0);
+    struct sigaction action = {.sa_handler = record_abort}, previous;
+    sigemptyset(&action.sa_mask);
+    assert(sigaction(SIGABRT, &action, &previous) == 0);
+    // Keep close in its critical section until SIGABRT has been delivered.
+    assert(flight_try_fatal());
+    pthread_t closer;
+    assert(pthread_create(&closer, NULL, close_secondary, &secondary) == 0);
+    int lock_status = 0;
+    for (unsigned i = 0; i < 1000; ++i) {
+        lock_status = pthread_mutex_trylock(&flight_lock);
+        if (lock_status != 0) break;
+        assert(pthread_mutex_unlock(&flight_lock) == 0);
+        usleep(1000);
+    }
+    assert(lock_status == EBUSY);
+    assert(raise(SIGABRT) == 0);
+    keel_obs_shm_fatal_v1_t fatal;
+    assert(keel_flight_read_fatal(mapping, &fatal));
+    assert(fatal.valid && fatal.trap_kind == KEEL_OBS_TRAP_SIGABRT && fatal.restart_gen == 43);
+    flight_release_fatal();
+    assert(pthread_join(closer, NULL) == 0);
+    assert(sigaction(SIGABRT, &previous, NULL) == 0);
+}
+
+static void test_process_recorder(const char* dir, const char* path) {
     assert(unsetenv("KEEL_OBS_FLIGHT_RECORDER") == 0);
     keel_obs_flight_start();
     assert(keel_obs_shm_oob_open(&process_flight, dir, path, 0, 43, 0) == 0);
     keel_obs_shm_header_t* mapping = process_flight.hdr;
     const int fd = process_flight.fd;
     assert(fd >= 0);
+    test_fatal_during_secondary_close(mapping);
     flight_start_watchdog(mapping);
     const int wake = flight_watchdog_wake;
     assert(wake >= 0);
@@ -71,11 +142,12 @@ static void test_watchdog_shutdown(const char* dir, const char* path) {
     unsigned char resident;
     assert(mincore(mapping, 4096, &resident) == 0);
     keel_obs_flight_detach(state);
-    assert(mincore(mapping, 4096, &resident) == -1 && errno == ENOMEM);
+    assert(mincore(mapping, 4096, &resident) == 0);
     flight_close_process();
 }
 
 int main(void) {
+    test_wait_recorder_lock();
     test_watchdog_classification();
     char dir[] = "/tmp/keel-flight-test.XXXXXX";
     assert(mkdtemp(dir));
@@ -83,7 +155,7 @@ int main(void) {
     assert(snprintf(path, sizeof(path), "%s/flight.shm", dir) > 0);
     test_publication(dir, path);
     assert(unlink(path) == 0);
-    test_watchdog_shutdown(dir, path);
+    test_process_recorder(dir, path);
     assert(unlink(path) == 0);
     assert(rmdir(dir) == 0);
 }

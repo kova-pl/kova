@@ -5,7 +5,7 @@ import host_frontend_cache
 import runtime_abi
 import hir_modal
 import snapshot_forms
-import std.collections.{Vec}
+import std.collections.{HashMap, Vec}
 import rt_pkg_policy.{is_rt_package_name}
 
 // Expression parsers use -1 after a diagnostic. Type lookup also still
@@ -103,6 +103,7 @@ struct CompilerState {
     syntax_dump: StateCell,
     snapshot_files: i64,
     source_files: i64,
+    kir_source_paths: HashMap[String, String],
     analysis_site_index: StateCell,
     analysis_sites: Vec[AnalysisSite],
     emit_kir_locs: StateCell,
@@ -197,6 +198,8 @@ struct CompilerState {
     cold_error_guards: StateCell,
     island_pin_cleanup: StateCell,
     error_cleanup_used: StateCell,
+    err_site_recording: StateCell,
+    err_site_used: StateCell,
     unwind_defers: StateCell,
     var_depths: i64,
     var_managers: i64,
@@ -571,6 +574,7 @@ fn st_new(running_tests: bool) -> CompilerState {
         syntax_dump: new_state_cell(0),
         snapshot_files: svec_new(),
         source_files: svec_new(),
+        kir_source_paths: HashMap[String, String].new(),
         analysis_site_index: new_state_cell(0),
         analysis_sites: Vec[AnalysisSite].new(),
         emit_kir_locs: new_state_cell(kir_locs),
@@ -663,6 +667,8 @@ fn st_new(running_tests: bool) -> CompilerState {
         cold_error_guards: new_state_cell(0),
         island_pin_cleanup: new_state_cell(0),
         error_cleanup_used: new_state_cell(0),
+        err_site_recording: new_state_cell(0),
+        err_site_used: new_state_cell(0),
         unwind_defers: new_state_cell(0),
         var_depths: ivec_new(),
         var_managers: ivec_new(),
@@ -804,7 +810,8 @@ fn emit_kir_location(st: CompilerState, pos: i64) {
 
 fn emit_kir_source_location(st: CompilerState, pos: i64, is_pub: bool) {
     if read_state_cell(st.emit_kir_locs) != 1 || pos < 0 || inline_statements(st) { return }
-    let file: String = svec_get(st.tok_files, pos)
+    let display = svec_get(st.tok_files, pos)
+    let file = st.kir_source_paths.get(display) ?? display
     let known: i64 = svec_len(st.source_files)
     let id: i64 = kir_source_file_id(st, file)
     if id == known {
@@ -1013,7 +1020,10 @@ fn check_call_effects(st: CompilerState, pos: i64, name: String, callee: i64) {
         report_error_at(st, pos, "E0220", "`@no_suspend` function cannot call `" + name + "` without `@no_suspend` (Unknown != No)")
     }
     if has_decl_flag(caller, 2) && !has_decl_flag(callee, 2) {
-        report_error_at(st, pos, "E0219", "`@no_alloc` function cannot call `" + name + "` without `@no_alloc` (Unknown != No; Arena Bump forbidden)")
+        // parse_defer_stmt checks its detached body with the enclosing effects.
+        let edge = if read_state_cell(st.return_ty) == -2 { " during deferred cleanup" } else { "" }
+        report_error_at(st, pos, "E0219", "`@no_alloc` function cannot call `" + name + "`" + edge +
+            " without `@no_alloc` (Unknown != No; Arena Bump forbidden)")
     }
     if has_decl_flag(caller, 4) && !has_decl_flag(callee, 4) {
         report_error_at(st, pos, "E0209", "`@pure` function cannot call `" + name + "` without `@pure`")

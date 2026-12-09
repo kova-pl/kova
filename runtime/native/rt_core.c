@@ -10,6 +10,11 @@
 #include <string.h>
 #include <time.h>
 
+#if defined(__linux__)
+#include "keel/runtime/rt_obs_stub.h"
+#pragma weak keel_obs_record_process_fatal
+#endif
+
 #if !defined(KEEL_WASM_MINIMAL)
 #include "keel/runtime/rt_collections.h"
 #include "keel/runtime/rt_debug.h"
@@ -342,6 +347,13 @@ static bool record_fatal(const char* kind, const char* message, const keel_trap_
         memcpy(fatal_packet.pcs, info->pcs, fatal_packet.pc_count * sizeof(info->pcs[0]));
         fatal_packet.holding_shared_lock = info->holding_shared_lock;
     }
+#if defined(__linux__)
+    if (keel_obs_record_process_fatal) {
+        const uint32_t obs_kind = fatal_packet.trap_kind == KEEL_TRAP_KIND_ARITHMETIC_OVERFLOW
+            ? KEEL_OBS_TRAP_ARITH_OVERFLOW : (uint32_t)fatal_packet.trap_kind;
+        keel_obs_record_process_fatal(obs_kind, task_id);
+    }
+#endif
     atomic_store_explicit(&fatal_state, FATAL_READY, memory_order_release);
     return true;
 }

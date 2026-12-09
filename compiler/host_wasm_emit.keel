@@ -361,7 +361,8 @@ pub fn hws_stage1_package_function(name: String) -> bool {
 }
 
 pub struct HwsBaseInputs {
-    pub target: String, pub abi: String, pub core: String, pub packages: HashMap[String, String], pub std_root: String,
+    pub target: String, pub abi: String, pub core: String, pub packages: HashMap[String, String],
+    pub math: String, pub std_root: String,
 }
 
 fn hws_archive(name: String, compiler_dir: String, runtime_dir: String) -> String {
@@ -392,7 +393,7 @@ pub fn hws_base_inputs(target: String, compiler: String, runtime_dir: String) ->
     let packages = HashMap[String, String].new()
     let mut complete = false
     defer { if !complete { packages.destroy() } }
-    let mut material = "keel-wasm-abi.v11\n" + target + "\n" +
+    let mut material = "keel-wasm-abi.v12\n" + target + "\n" +
         (if modular { "modular\n" } else { "legacy\n" }) + (try hws_file_digest(core))
     if modular {
         for name in ["gc", "collections", "bytes", "err", "json", "debug", "task"] {
@@ -403,8 +404,12 @@ pub fn hws_base_inputs(target: String, compiler: String, runtime_dir: String) ->
             }
         }
     }
+    // PIC application modules link their arithmetic helpers and crypto operators on demand.
+    let math = hws_archive("libkeel_rt_math_" + arch + "_pic.a", compiler_dir, runtime_dir)
+    if math != "" { material = material + "math" + (try hws_file_digest(math)) }
     complete = true
-    return Ok(HwsBaseInputs { target: target, abi: blake3_hex(material), core: core, packages: packages, std_root: host_std_root() })
+    return Ok(HwsBaseInputs { target: target, abi: blake3_hex(material), core: core, packages: packages,
+        math: math, std_root: host_std_root() })
 }
 
 fn hws_runtime_package(base: HwsBaseInputs, name: String) -> HwsPackage {
@@ -691,6 +696,7 @@ fn hws_snapshot_packages(request: HwsBuildRequest, base: HwsBaseInputs, trace: H
         hws_set_field(package.sources, "@frontend", "stage1.v2", false)
         if request.wasm_debug { hws_set_field(package.sources, "@wasm-debug", "1", false) }
         for pack in packs { package.eager_imports.push(pack) }
+        if name == "std.crypto" && base.math == "" { return Err("missing WASM archive for " + name) }
         package.semantic_fingerprint = if let Some(hash) = contracts.get(name) {
             blake3_hex(base.abi + hash)
         } else { hws_chunk_key(base.abi, 0, package.sources, empty) }

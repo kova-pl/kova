@@ -88,20 +88,6 @@ fn hfc_join(dir: String, name: String) -> String {
     return if ends_with(dir, "/") { dir + name } else { dir + "/" + name }
 }
 
-fn hfc_relative(root: String, path: String) -> String {
-    let mut base = root
-    let mut up = ""
-    while true {
-        let prefix = hfc_join(base, "")
-        if starts_with(path, prefix) { return up + build_str_slice(path, prefix.len, path.len) }
-        let parent = hfc_dirname(base)
-        if parent == base { return path }
-        base = parent
-        up = up + "../"
-    }
-    return path
-}
-
 fn hfc_run_write(path: String, text: String) -> Result[void, String] {
     let normalized = if hfc_os() == "windows" { replace_all(path, "\\", "/") } else { path }
     let parent = try build_cache_directory(hfc_dirname(normalized))
@@ -155,7 +141,7 @@ struct HfcInputs {
     ids: HashMap[String, String],
     paths: HashMap[String, String],
     snapshot: HcaInputSnapshot,
-    check_only: bool,
+    memo: Option[BuildCacheFs],
 }
 
 fn hfc_read_bytes(path: String, limit: i64) -> Result[Bytes, String] {
@@ -211,45 +197,20 @@ fn hfc_binary_digest(bytes: Bytes) -> String { return blake3_hex_bytes_buf(bytes
 fn hfc_file_digest(path: String) -> Result[String, String] {
     let bytes = try hfc_read_bytes(path, HFC_INPUT_LIMIT)
     defer bytes.destroy()
-    return Ok(hfc_binary_digest(bytes))
+    return Ok(hca_sha256(bytes))
 }
 
 fn hfc_compiler_digest() -> Result[String, String] {
     let path = hfc_canonical(unsafe { keel_rt_host_executable() })
-    let size = unsafe { keel_rt_host_file_size(path) }
-    if size <= 0 { return Err("cannot fingerprint compiler") }
-    let stamp = unsafe { keel_rt_host_file_stamp(path) }
-    let fs = try BuildCacheFs.open(hfc_dirname(path))
-    defer fs.destroy()
-    let name = hfc_basename(path)
-    let name_size = builtin.lossy_to[usize](name.len)
-    let chunk_size = 4194304
-    let bytes = Bytes.with_capacity(chunk_size) catch { return Err("cannot allocate compiler fingerprint buffer") }
+    let stamp = try hca_file_stamp(path)
+    if stamp.size <= 0 { return Err("cannot fingerprint compiler") }
+    let bytes = try hfc_read_stamped_bytes(path, stamp.size, HFC_INPUT_LIMIT)
     defer bytes.destroy()
-    let count_bytes = Bytes.with_capacity(sizeof[usize]()) catch { return Err("cannot allocate compiler fingerprint count") }
-    defer count_bytes.destroy()
-    let count = unsafe { builtin.ptr_cast[*mut usize](count_bytes.as_mut_ptr()) }
-    let mut material = Buf.new()
-    defer material.close()
-    // Keep the original compiler fingerprint when cache acceleration is off.
-    let native_hash = hfc_os() == "windows" && hca_enabled(unsafe { keel_env_get("KEEL_CACHE_ACCEL") })
-    let schema = if native_hash { "keel.compiler.sha256-chunks.v1" } else { "keel.compiler.v1" }
-    material.append(f"{schema}\n{size}\n")
-    let mut start = 0
-    while start < size {
-        let width = if size - start > chunk_size { chunk_size } else { size - start }
-        let length = builtin.lossy_to[usize](width)
-        let status = unsafe { keel_osfs_read_at_bytes(fs.handle, name, name_size,
-            builtin.lossy_to[u64](start), bytes.as_mut_ptr(), length, count) }
-        if status != 0 || unsafe { *count } != length { return Err("cannot read compiler fingerprint chunk") }
-        bytes.set_len(width)
-        material.append(if native_hash { hca_sha256(bytes) } else { hfc_binary_digest(bytes) })
-        start += width
-    }
-    if unsafe { keel_rt_host_file_size(path) } != size || unsafe { keel_rt_host_file_stamp(path) } != stamp {
+    let digest = hca_sha256(bytes)
+    if !input_stamp_equal(stamp, try hca_file_stamp(path)) {
         return Err("compiler changed while fingerprinting")
     }
-    return Ok(host_frontend_digest(material.finish()))
+    return Ok(digest)
 }
 
 fn hfc_canonical(path: String) -> String { return unsafe { keel_rt_host_realpath(path) } }
@@ -294,26 +255,32 @@ fn hfc_record_path(inputs: HfcInputs, path: String, id: String) {
     let _reverse = inputs.paths.get_or_insert(id, path)
 }
 
-fn hfc_check_stamp_digest(path: String, stamp: InputFileStamp) -> String {
+// File identity is a lookup hint for the project-local content memo.
+fn hfc_input_digest(inputs: HfcInputs, path: String) -> Result[String, String] {
+    let Some(memo) = inputs.memo else { return inputs.snapshot.digest(path, hfc_file_digest) }
+    let stamp = inputs.snapshot.observe(path) catch { return hfc_file_digest(path) }
+    if stamp.ctime_ns == 0 { return inputs.snapshot.digest(path, hfc_file_digest) }
     let mut material = Buf.new()
     defer material.close()
     hca_std_stamp(material, path, stamp)
-    return host_frontend_digest(material.finish())
-}
-
-fn hfc_input_digest(inputs: HfcInputs, path: String) -> Result[String, String] {
-    if inputs.check_only && inputs.snapshot.enabled {
-        if let Ok(stamp) = inputs.snapshot.observe(path) {
-            // A native change time covers in-place changes with a restored
-            // mtime. Hosts with a portable stamp still hash source contents.
-            if stamp.ctime_ns != 0 { return Ok(hfc_check_stamp_digest(path, stamp)) }
-        }
+    let identity = host_frontend_digest(material.finish())
+    let slot = host_frontend_digest(path)
+    let saved = memo.read_to_string(slot, 128) catch { "" }
+    if saved.len == 128 && starts_with(saved, identity) {
+        let digest = build_str_slice(saved, 64, 128)
+        if build_digest_valid(digest) { return Ok(digest) }
     }
-    return inputs.snapshot.digest(path, hfc_file_digest)
+    let digest = try inputs.snapshot.digest(path, hfc_file_digest)
+    if !input_stamp_equal(stamp, try hca_file_stamp(path)) {
+        return Err("source changed while fingerprinting")
+    }
+    memo.write_atomic(slot, identity + digest) catch { return Ok(digest) }
+    return Ok(digest)
 }
 
 fn hfc_walk(inputs: HfcInputs, root: String, directory: String, relative: String,
             namespace: String, bundled: bool, aliased: bool, ancestors: HashSet[String],
+            mappings: Vec[HacPathMapping],
             frozen: Option[Vec[HfcFile]]) -> Result[void, String] {
     let entries = Vec[HfcDirEntry].new()
     defer entries.destroy()
@@ -348,20 +315,25 @@ fn hfc_walk(inputs: HfcInputs, root: String, directory: String, relative: String
             if item.kind != 8 && !hfc_is_file(target) { continue }
         }
         if let Some(active) = capture { hno_discover_entry(active, child, target, !dir) }
+        let through_link = link || aliased
+        let virtual = if through_link { hac_mapped_path(mappings, target) } else { "" }
+        // Relative imports start at the resolved file's directory.
+        if through_link && !dir && virtual == "" {
+            return Err("frontend source symlink outside mapped roots: " + child)
+        }
         if link {
-            let prefix = hfc_join(root, "")
-            let identity = if starts_with(target, prefix) { build_str_slice(target, prefix.len, target.len) } else { target }
+            let identity = if virtual != "" { virtual } else { namespace + id }
             inputs.dependencies.push(HfcFile {
-                id: namespace + id + "\0target", path: "", digest: host_frontend_digest(identity),
+                id: namespace + id + "\0target", path: "", digest: host_content_sha256(identity),
             })
         }
         if dir {
             if !ancestors.contains(target) {
-                try hfc_walk(inputs, root, target, id, namespace, bundled, aliased || link, ancestors, frozen)
+                try hfc_walk(inputs, root, target, id, namespace, bundled, through_link, ancestors, mappings, frozen)
             }
         } else {
-            let external = bundled || aliased || link
-            let source_id = if external { namespace + id } else { id }
+            let external = bundled || through_link
+            let source_id = namespace + id
             hfc_record_path(inputs, target, source_id)
             // Windows' loader can retain a junction's lexical spelling.
             if target != hfc_join(root, id) { hfc_record_path(inputs, hfc_join(root, id), source_id) }
@@ -423,68 +395,46 @@ fn hfc_extension_root(recording: Option[HnoCapture], roots: Vec[String], path: S
         (!probe || hfc_extension_candidate(root)) { roots.push(root) }
 }
 
-fn hfc_frozen_std(inputs: HfcInputs, fs: BuildCacheFs, root: String, files: Vec[HfcFile]) -> Result[String, String] {
-    let mut material = Buf.new()
-    defer material.close()
-    material.append("keel.frontend.std-stamps.v1\n")
-    hca_frame(material, root)
-    let mut use_check_stamps = inputs.check_only
-    for file in files {
-        let observed = try inputs.snapshot.observe(file.path)
-        if observed.ctime_ns == 0 { use_check_stamps = false }
-        hca_std_stamp(material, file.id, observed)
-    }
-    let stamp = host_frontend_digest(material.finish())
-    if use_check_stamps { return Ok(stamp) }
-    let cached = hca_std_lookup(fs, stamp)
-    if cached != "" {
-        hfc_debug("std KBM3 bundle hit")
-        return Ok(cached)
-    }
-    let exports = Vec[StdKbm3Export].new()
-    defer exports.destroy()
-    for file in files {
-        let before = try inputs.snapshot.observe(file.path)
-        let digest = try inputs.snapshot.digest(file.path, hfc_file_digest)
-        if !input_stamp_equal(before, try hca_file_stamp(file.path)) {
-            return Err("stdlib changed while fingerprinting")
-        }
-        exports.push(StdKbm3Export { qualified_name: file.id, signature: digest })
-    }
-    return hca_std_store(fs, stamp, exports)
-}
-
-fn hfc_read_std(inputs: HfcInputs, fs: BuildCacheFs, root: String, ancestors: HashSet[String]) -> Result[void, String] {
-    if !inputs.snapshot.enabled {
-        return hfc_walk(inputs, root, root, "", "@stdlib/", true, false, ancestors, None)
-    }
+fn hfc_read_std(inputs: HfcInputs, fs: BuildCacheFs, root: String, cache_root: String,
+                ancestors: HashSet[String], mappings: Vec[HacPathMapping]) -> Result[void, String] {
     let files = Vec[HfcFile].new()
     defer files.destroy()
-    try hfc_walk(inputs, root, root, "", "@stdlib/", true, false, ancestors, Some(files))
-    let bundle = hfc_frozen_std(inputs, fs, root, files) catch error {
-        hfc_debug(error)
-        ""
-    }
-    if bundle != "" {
-        hno_note_std_bundle(inputs.capture, bundle)
-        inputs.dependencies.push(HfcFile { id: "@stdlib", path: "", digest: bundle })
-    } else {
-        for file in files {
-            inputs.dependencies.push(HfcFile { id: file.id, path: file.path, digest: try hfc_input_digest(inputs, file.path) })
+    try hfc_walk(inputs, root, root, "", "@std/", true, false, ancestors, mappings, Some(files))
+    files.sort_by(|a: HfcFile, b: HfcFile| { return build_less(a.id, b.id) })
+    let exports = Vec[StdKbm3Export].new()
+    defer exports.destroy()
+    let mut material = Buf.new()
+    defer material.close()
+    material.append("keel.frontend.std-content.v1\n")
+    for file in files {
+        let digest = try hfc_input_digest(inputs, file.path)
+        inputs.dependencies.push(HfcFile { id: file.id, path: file.path, digest: digest })
+        if inputs.snapshot.enabled {
+            hca_frame(material, file.id)
+            material.append(digest)
+            exports.push(StdKbm3Export { qualified_name: file.id, signature: digest })
         }
+    }
+    if inputs.snapshot.enabled {
+        let key = host_frontend_digest(material.finish())
+        let cached = hca_std_lookup(fs, key)
+        let bundle = if cached != "" { cached } else { hca_std_store(fs, key, exports) catch error { hfc_debug(error); "" } }
+        if bundle != "" { hno_note_std_bundle(inputs.capture, cache_root, bundle) }
     }
     return Ok(void)
 }
 
-fn hfc_inputs_read(inputs: HfcInputs, fs: BuildCacheFs, root: String, services: HostFrontendServices,
-                   project: i64) -> Result[String, String] {
+fn hfc_inputs_read(inputs: HfcInputs, fs: BuildCacheFs, root: String, cache_root: String,
+                   services: HostFrontendServices, project: i64) -> Result[String, String] {
     let ancestors = HashSet[String].with_capacity(8)
     defer ancestors.destroy()
-    try hfc_walk(inputs, root, root, "", "@project/", false, false, ancestors, None)
+    let std_root = host_root_path(services.std_root())
+    let mappings = hac_source_mappings(project, root, std_root)
+    defer mappings.destroy()
+    try hfc_walk(inputs, root, root, "", "@project/", false, false, ancestors, mappings, None)
     if inputs.files.len() == 0 { return Err("frontend project has no source files") }
     inputs.files.sort_by(|a: HfcFile, b: HfcFile| { return build_less(a.id, b.id) })
-    let std_root = hfc_canonical(services.std_root())
-    if std_root != "" { try hfc_read_std(inputs, fs, std_root, ancestors) }
+    if std_root != "" { try hfc_read_std(inputs, fs, std_root, cache_root, ancestors, mappings) }
 
     let roots = Vec[String].new()
     defer roots.destroy()
@@ -502,21 +452,25 @@ fn hfc_inputs_read(inputs: HfcInputs, fs: BuildCacheFs, root: String, services: 
     }
     let mut contributing = 0
     for x_root in roots {
-        let prefix = if contributing == 0 { "@x/" } else { "@x-" + build_i64_text(contributing) + "/" }
+        let virtual = hac_mapped_path(mappings, x_root)
+        let prefix = if virtual != "" { virtual + "/" }
+            else if contributing == 0 { "@x/" } else { "@x-" + build_i64_text(contributing) + "/" }
         let before = inputs.dependencies.len()
-        try hfc_walk(inputs, x_root, x_root, "", prefix, true, false, ancestors, None)
+        try hfc_walk(inputs, x_root, x_root, "", prefix, true, false, ancestors, mappings, None)
         if inputs.dependencies.len() != before { contributing += 1 }
     }
     let overlays = services.overlays(project)
     defer overlays.destroy()
     for overlay in overlays {
-        let id = "@overlay/" + hfc_relative(root, overlay.path)
-        inputs.dependencies.push(HfcFile { id: id, path: overlay.path, digest: host_frontend_digest(overlay.text) })
+        let virtual = hac_mapped_path(mappings, hps_canonical(overlay.path))
+        if virtual == "" { return Err("overlay outside frontend input roots") }
+        let id = "@overlay/" + virtual
+        inputs.dependencies.push(HfcFile { id: id, path: overlay.path, digest: host_content_sha256(overlay.text) })
         hfc_record_path(inputs, overlay.path, id)
     }
     inputs.dependencies.sort_by(|a: HfcFile, b: HfcFile| { return build_less(a.id, b.id) })
     let material = build_buf_new()
-    build_buf_push_str(material, "keel.frontend.deps.v1\n")
+    build_buf_push_str(material, "keel.frontend.deps.v2\n")
     hfc_hash_files(material, inputs.dependencies)
     return Ok(host_frontend_digest(build_buf_as_str(material)))
 }
@@ -739,10 +693,9 @@ fn hno_discover_entry(capture: HnoCapture, path: String, target: String, file: b
     }
 }
 
-fn hno_note_std_bundle(recording: Option[HnoCapture], digest: String) {
+fn hno_note_std_bundle(recording: Option[HnoCapture], root: String, digest: String) {
     let Some(capture) = recording else { return }
     if capture.project.is_empty() { return }
-    let root = hpb_slashes(build_cas_global_root(unsafe { keel_env_get("KEEL_CACHE_DIR") }, hfc_os()))
     let path = hfc_canonical(path_join(root, hca_std_blob(digest)))
     let stamp = hca_file_stamp(path) catch error { hno_abort(capture, error); return }
     let _ = capture.files.insert(path, stamp)

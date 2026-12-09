@@ -36,18 +36,19 @@ fn hcb_functions(kir: String, input: String, snapshot: String) -> Result[Vec[Hcb
     let files = hdd_parse_stage1_wasm_files(snapshot) catch { return Err("invalid WASM frontend snapshot") }
     let Some(files) = files else { return Err("missing WASM frontend snapshot") }
     defer hdd_destroy_wasm_snapshot(files)
-    let owners = HashMap[String, String].new()
+    let owners = HashMap[String, (String, String)].new()
     defer owners.destroy()
     let directory = path_dirname(hps_canonical(input))
     for file in files.files {
         let path = hws_snapshot_path(directory, file.path)
-        owners.insert(path, hws_package_name(path, file.package_name))
+        let identity = if file.kir_path == "" { file.path } else { file.kir_path }
+        owners.insert(identity, (path, hws_package_name(path, file.package_name)))
     }
     let functions = Vec[HcbFunction].new()
     for function in module.functions {
         if function.is_extern || function.source_file == "" { continue }
-        let path = hws_snapshot_path(directory, function.source_file)
-        if let Some(owner) = owners.get(path) {
+        if let Some(source) = owners.get(function.source_file) {
+            let (path, owner) = source
             functions.push(HcbFunction { name: function.signature.name, package_name: owner,
                 file: path, line: function.location.line, published: function.location.is_pub,
                 no_suspend: function.suspension == "no_suspend" })
@@ -162,6 +163,11 @@ fn hcb_link_app(state: HcbWasmState, request: HwsLinkRequest, mut writer: JsonBu
     let gc = request.base.packages.contains("gc")
     let routes = hcb_lazy_routes(plan)
     defer routes.destroy()
+    if name == "std.crypto" {
+        writer.begin_field_array("archives")
+        writer.elem_str(request.base.math)
+        writer.end_array()
+    }
     hcb_write_routes(writer, plan, state.functions)
     hcb_write_owners(writer, state.functions)
     writer.begin_field_object("effects")
@@ -201,6 +207,9 @@ fn hcb_link_chunk(state: Option[HcbWasmState], request: HwsLinkRequest) -> Resul
     writer.field_bool("standard", hws_is_standard(request.chunk.package.name))
     let base = request.chunk.layer < 2
     let kir = if base { try hcb_link_base(request, writer) } else { try hcb_link_app(state ?? { return Err("missing WASM symbol locations") }, request, writer) }
+    if kir != "" && request.base.math != "" && request.chunk.package.name != "std.crypto" {
+        writer.field_str("support_archive", request.base.math)
+    }
     writer.end_object()
     let object = path_join(request.scratch, "chunk.o")
     let output = path_join(request.scratch, "chunk.wasm")
