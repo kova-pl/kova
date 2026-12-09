@@ -821,6 +821,7 @@ KEEL_WASM_ABI void keel_sl_coro_destroy(void* handle) {
     if (destroy) destroy(handle);
 }
 
+#if !defined(__wasm__)
 /* ============================================================================
  * KOV-1315 (S1-2): Unified Heartbeat Slot, 4-Slot Scalar Async Site Flattening
  * & Signal-Free Watchdog Classifier (zero cross-process frame_head dereference)
@@ -884,8 +885,6 @@ int32_t keel_sl_watchdog_classify(const keel_sl_heartbeat_slot_t* slot, uint64_t
     }
     return KEEL_WD_STATE_RUNNING;
 }
-
-
 /* R-Spin (KOV-1315-ext): 128B-isolated single-writer CarrierHeartbeatSlot operations.
  * Strictly avoids `atomic_fetch_add` (`lock xaddq`) and 64B adjacent-line false sharing. */
 #define KEEL_WD_STATE_HIGH_EMPTY_SPIN 6
@@ -935,3 +934,4 @@ int32_t keel_carrier_hb128_record_poll(keel_carrier_heartbeat_128b_t* slot,
     }
     return KEEL_WD_STATE_RUNNING;
 }
+#endif
