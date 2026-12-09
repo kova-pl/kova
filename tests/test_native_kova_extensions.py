@@ -62,12 +62,14 @@ def stage_distribution(work):
     }
 
 
-def invoke(compiler, env, project, *args, status=0, stdin=None):
+def invoke(compiler, env, project, *args, status=0, stdin=None, diagnostic=None):
     command = [compiler, *args]
     result = subprocess.run(command, cwd=project, env=env, input=stdin,
                             capture_output=True, timeout=180)
     assert result.returncode == status, (command, result.returncode,
                                          result.stdout.decode(), result.stderr.decode())
+    if diagnostic is not None:
+        assert diagnostic in result.stderr.decode(), (command, result.stderr.decode())
     return result.stdout
 
 
@@ -254,7 +256,7 @@ fn main() -> i64 { value() - 7 }
 """)
     write(root, "olddep/keel.mod", '.{ name: "olddep" }\n')
     write(root, "olddep/src/lib.keel", "package olddep.lib\npub fn value() -> i64 { 7 }\n")
-    write(root, "olddep/src/lib.kova", "// Reference-only Kova surface\ninvalid reference\n")
+    reference = write(root, "olddep/src/lib.kova", "// Reference-only Kova surface\ninvalid reference\n")
     # The v1 legacy digest covers keel.mod and lib.keel, even with lib.kova present.
     lock = write(app, "keel.lock", """{
   "lock_version": 1,
@@ -267,6 +269,21 @@ fn main() -> i64 { value() - 7 }
     invoke(compiler, env, app, "fetch", "--offline")
     invoke(compiler, env, app, "build")
     assert read(lock) == original
+
+    mismatch = "offline path dependency does not match keel.lock: olddep"
+    inert = read(reference)
+    write(reference.parent, reference.name, "package olddep.lib\npub fn value() -> i64 { 9 }\n")
+    invoke(compiler, env, app, "fetch", "--offline", status=1, diagnostic=mismatch)
+    invoke(compiler, env, app, "build", status=1, diagnostic=mismatch)
+    reference.write_text(inert, encoding="utf-8")
+
+    added = write(root, "olddep/src/.keel-cache/extra.kova",
+                  "// Reference-only Kova surface\npackage olddep.extra\npub fn extra() -> i64 { 1 }\n")
+    invoke(compiler, env, app, "fetch", "--offline", status=1, diagnostic=mismatch)
+    invoke(compiler, env, app, "build", status=1, diagnostic=mismatch)
+    assert read(lock) == original
+    added.unlink()
+    invoke(compiler, env, app, "fetch", "--offline")
 
 
 def legacy_mod_dependency(compiler, env, work):

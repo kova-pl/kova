@@ -172,6 +172,25 @@ fn fetch_collect(root: String, fs: BuildCacheFs, handle: i64, leaf: String, dir:
 pub fn fetch_tree_digest(root: String, git: bool) -> Result[String, String] {
     return fetch_package_digest(root, git, false)
 }
+
+fn fetch_legacy_references_only(dir: String, depth: i64) -> Result[bool, String] {
+    if depth > 128 { return Err("dependency directory nesting limit") }
+    let names = try hpb_list_directory(dir)
+    defer names.destroy()
+    let mut i = 0
+    while i < names.len() {
+        let path = path_join(dir, names.index_get(i))
+        if hpb_is_dir(path) {
+            if !hpb_is_link(path) && !(try fetch_legacy_references_only(path, depth + 1)) { return Ok(false) }
+        } else if build_text_ends(path, ".kova") &&
+            (hpb_is_link(path) || !hpb_is_file(path) || !hpb_std_reference_twin(path)) {
+            return Ok(false)
+        }
+        i += 1
+    }
+    return Ok(true)
+}
+
 fn fetch_package_digest(root: String, git: bool, legacy_path: bool) -> Result[String, String] {
     let real = try fetch_package_root(root, true); let fs = BuildCacheFs.open(real) catch { return Err("cannot open dependency tree") }; defer fs.destroy()
     let parent = path_dirname(real); let leaf = path_basename(real)
@@ -704,9 +723,10 @@ fn fetch_resolve_one(state: FetchState, declaring: String, git_root: String, dep
         if state.options.offline {
             let Some(locked) = pin else { return Err("offline path dependency has no lockfile pin: " + dep.alias) }
             if locked.hash != entry.hash {
-                // Older keel.lock pins did not include Kova sources in the path digest.
+                // Historical pins omitted Kova files. Check even directories the digest skips.
                 if state.modern || hpb_manifest_file(source) == "mod.kova" ||
-                    locked.hash != (try fetch_package_digest(source, false, true)) {
+                    locked.hash != (try fetch_package_digest(source, false, true)) ||
+                    !(try fetch_legacy_references_only(source, 0)) {
                     return Err("offline path dependency does not match " + (if state.modern { "kova.lock" } else { "keel.lock" }) + ": " + dep.alias)
                 }
                 entry.hash = locked.hash
