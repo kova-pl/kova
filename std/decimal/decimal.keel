@@ -12,6 +12,16 @@ fn max_coefficient() -> u128 {
     return (one << 96) - 1
 }
 
+// In finer-scale units, the first coarser value above the limit is five
+// units away. This returns their midpoint with the half unit discarded.
+@pure
+@no_alloc
+fn boundary_midpoint_floor() -> u128 {
+    let limit = max_coefficient()
+    let next_coarse = (limit / 10 + 1) * 10
+    return (limit + next_coarse) / 2
+}
+
 pub enum DecimalErr {
     InvalidSyntax,
     InvalidScale,
@@ -146,7 +156,7 @@ fn rounds_up(value: u128, digit: u128, sticky: bool, negative: bool, mode: Round
     }
 }
 
-// Reduce to the highest representable scale, rounding once to nearest even.
+// Round once to the nearest representable value, preferring even ties.
 // The sticky bit records nonzero digits below the supplied coefficient.
 @pure
 @no_alloc
@@ -155,13 +165,22 @@ fn fit(value: Wide, scale: i64, negative: bool, tail: bool) -> Result[Decimal, D
     let mut places = scale
     let mut digit: u128 = 0
     let mut sticky = tail
+    let limit = max_coefficient()
     while places >= 0 {
-        if places <= MAX_SCALE && coefficient.hi == 0 && coefficient.lo <= max_coefficient() {
-            if !rounds_up(coefficient.lo, digit, sticky, negative, RoundingMode.HalfEven) {
-                return Ok(pack(coefficient.lo, negative, places))
+        if places <= MAX_SCALE && coefficient.hi == 0 {
+            let truncated = coefficient.lo
+            if truncated <= limit {
+                let increment: u128 = if rounds_up(truncated, digit, sticky, negative, RoundingMode.HalfEven) { 1 } else { 0 }
+                let rounded = truncated + increment
+                if rounded <= limit { return Ok(pack(rounded, negative, places)) }
             }
-            if coefficient.lo < max_coefficient() {
-                return Ok(pack(coefficient.lo + 1, negative, places))
+            if places > 0 {
+                // The limit is odd and the first coarser coefficient above it
+                // is even. Keep the limit only below their exact midpoint.
+                let midpoint = boundary_midpoint_floor()
+                if truncated < midpoint || (truncated == midpoint && digit < 5) {
+                    return Ok(pack(limit, negative, places))
+                }
             }
         }
         if places == 0 { break }
@@ -290,9 +309,9 @@ impl Decimal {
         let mut quotient = numerator / divisor
         let mut remainder = numerator % divisor
         let mut scale = self.scale() - other.scale()
-        // Generate one extra digit if precision runs out. fit uses the digit
-        // and the remaining fraction to distinguish ties from larger values.
-        while quotient <= max_coefficient() && scale <= MAX_SCALE && (scale < 0 || remainder != 0) {
+        // Keep a guard digit through the boundary midpoint so fit can compare
+        // the two scales as well as round ties within a scale.
+        while quotient <= boundary_midpoint_floor() && scale <= MAX_SCALE && (scale < 0 || remainder != 0) {
             let next = remainder.wrapping_mul(10)
             quotient = quotient.wrapping_mul(10) + next / divisor
             remainder = next % divisor
