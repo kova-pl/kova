@@ -342,6 +342,85 @@ class CMakeCacheHooksTests(unittest.TestCase):
         self.assertIn("missing required keel_host_* shims", " ".join(result.stderr.split()))
         self.assertIn("keel_host_hard_link", result.stderr)
 
+    def test_prebuilt_backend_shim_archive_formats(self):
+        shims = (
+            "keel_host_clonefile", "keel_host_file_fileno", "keel_host_fsync",
+            "keel_host_hard_link", "keel_host_lstat_raw", "keel_host_pwrite", "keel_host_sha256",
+        )
+        checker = ROOT / "cmake" / "check_bootstrap_host_shims.py"
+
+        def member(name, data=b""):
+            return (
+                name.ljust(16, b" ")
+                + b"0".ljust(12, b" ")
+                + b"0".ljust(6, b" ")
+                + b"0".ljust(6, b" ")
+                + b"644".ljust(8, b" ")
+                + f"{len(data):<10}".encode()
+                + b"`\n"
+                + data
+                + b"\n" * (len(data) % 2)
+            )
+
+        def extended_member(name, data=b""):
+            return member(
+                f"#1/{len(name)}".encode(),
+                name + data,
+            )
+
+        def archive(magic, members):
+            return magic + b"".join(members)
+
+        def gnu_symbols(names, width=4):
+            offsets = b"".join(b"\0" * width for _ in names)
+            names_data = b"".join(name + b"\0" for name in names)
+            count = len(names).to_bytes(width, "big")
+            return count + offsets + names_data
+
+        def macho_symbols(names, width=4):
+            strings = b"".join(name + b"\0" for name in names)
+            position = 0
+            entries = []
+            for name in names:
+                entries.append(
+                    position.to_bytes(width, "little") + b"\0" * width
+                )
+                position += len(name) + 1
+            table = b"".join(entries)
+            table = len(table).to_bytes(width, "little") + table
+            return (
+                table
+                + len(strings).to_bytes(width, "little")
+                + strings
+            )
+
+        shims = tuple(shim.encode() for shim in shims)
+        fixtures = {
+            "gnu-thin": archive(
+                b"!<thin>\n",
+                [member(b"/", gnu_symbols(shims)), member(b"//", b"leaf.o/\n")],
+            ),
+            "bsd-extended": archive(
+                b"!<arch>\n",
+                [extended_member(b"__.SYMDEF SORTED", macho_symbols([b"_" + shim for shim in shims]))],
+            ),
+            "gnu-extra-underscore": archive(
+                b"!<arch>\n",
+                [member(b"/", gnu_symbols([b"_" + shim for shim in shims]))],
+            ),
+        }
+
+        for name, contents in fixtures.items():
+            with self.subTest(name=name):
+                path = self.work / f"{name}.a"
+                path.write_bytes(contents)
+                result = self.command(sys.executable, checker, path, succeeds=name != "gnu-extra-underscore")
+                if name == "gnu-extra-underscore":
+                    self.assertEqual(
+                        sorted(result.stdout.strip().split(", ")),
+                        sorted(shim.decode() for shim in shims),
+                    )
+
     def build_cached_compiler_fixture(self):
         source = self.work / "compiler fixture"
         source.mkdir()
