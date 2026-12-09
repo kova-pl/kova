@@ -1,0 +1,53 @@
+package std.collections
+
+import std.collections.{HashKey, HashMap, HashSeed}
+
+struct CollidingKey { id: i64 }
+
+impl HashKey for CollidingKey {
+    pub fn hash(self) -> i64 { return 1 }
+    pub fn equal(self, other: CollidingKey) -> bool { return self.id == other.id }
+}
+
+fn main() {
+    let map = HashMap[CollidingKey, i64].with_capacity(24)
+    let state = map_load_header(map.header.raw())
+    let data = unsafe { keel_typed_buf_data(state.slots) }
+    let bucket = HashSeed.from_bits(0).mix(1) & (state.capacity - 1)
+    let first = CollidingKey { id: 1 }
+    let second = CollidingKey { id: 2 }
+    let third = CollidingKey { id: 3 }
+    let _ = map.insert(first, 10)
+    let _ = map.insert(second, 20)
+    let _ = map.insert(third, 30)
+    assert_eq(map.remove(first) ?? -1, 10)
+    assert_eq(map.resource_stats().reclaimable_slots, 1)
+    let stale_bucket = (bucket + 2) & (state.capacity - 1)
+    assert_eq(map_read_slot(state.slots, stale_bucket), 1)
+
+    map.clear()
+    assert_eq(map.len(), 0)
+    assert_eq(map.capacity(), 24)
+    assert_eq(map.bucket_capacity(), state.capacity)
+    assert_eq(map.resource_stats().reclaimable_slots, 0)
+    assert_eq(unsafe { ptr_load[MapSlot](data, stale_bucket) }.index, 1)
+    assert_msg(!map.contains(second) && !map.contains(third), "clear hides old collision chain")
+    assert_msg(map.insert_reserved(first, 40).is_ok(), "reuse retained space")
+    assert_msg(map.insert_reserved(third, 50).is_ok(), "reuse after a collision")
+    assert_eq(map.swap_remove(first) ?? -1, 40)
+    assert_eq(map.get(third) ?? -1, 50)
+
+    map.reset()
+    // Force the next clear to roll over while an original tag survives beyond the probe range.
+    assert_msg(stale_bucket >= map.bucket_capacity(), "stale bucket is outside reset probe range")
+    unsafe { ptr_store[MapSlot](data, 0, MapSlot { index: map_empty_slot(), generation: 9223372036854775807 }) }
+    assert_msg(map.insert_reserved(second, 60).is_ok(), "insert in final generation")
+    map.clear()
+    assert_eq(map.len(), 0)
+    assert_eq(unsafe { ptr_load[MapSlot](data, 0) }.generation, 1)
+    assert_eq(map_read_slot(state.slots, stale_bucket), map_empty_slot())
+    assert_msg(!map.contains(second), "rollover discards final generation")
+    assert_msg(map.insert_reserved(second, 70).is_ok(), "reuse after rollover")
+    assert_eq(map.get(second) ?? -1, 70)
+    map.destroy()
+}
