@@ -18,7 +18,6 @@ import host_macho_hotpatch
 import std.fmt.{Buf}
 import llvm_ir_lower.{LilLinkAction, LIL_CACHE_OVERRIDE}
 import opt.input_discovery_index.{input_stamp_equal}
-import opt.thinlto_icf_cas.{materialize_thinlto_blob}
 import dev_cache.cas_singleflight.{cas_singleflight_resolve}
 import dev_cache.bundle_range_index.{BundleMemberSlice, r24_validate_member_slice, r24_within_amplification_cap_4x}
 import dev_cache.remote_cost_selector_kernel.{r23_read_range_or_recompute}
@@ -349,19 +348,53 @@ fn hac_read_mirror_link(digest: String, record: String) -> Option[Bytes] {
     return Some(bytes)
 }
 fn hac_restore_link(cache: BuildCas, digest: String, output: String, record: String) -> Result[void, String] {
-    let local = try build_cas_get(cache, digest)
-    let bytes = local ?? { hac_read_mirror_link(digest, record) ?? { return Err("missing linked executable") } }
+    if !build_digest_valid(digest) { return Err("invalid linked executable digest") }
+    let size = build_cli_uint(build_json_raw(record, "binary_size")) ?? { return Err("missing linked executable size") }
+    if size == 0 || size > builtin.lossy_to[u64](HAC_ARTIFACT_LIMIT) { return Err("invalid linked executable size") }
+    let expected = builtin.lossy_to[i64](size)
+    let existing = hac_file_digest(output, false) == digest && unsafe { keel_rt_host_executable_access(output) } == 0
+    if existing {
+        if let Some(bytes) = (try build_cas_get(cache, digest)) {
+            defer bytes.destroy()
+            if bytes.len() == expected { return Ok(void) }
+        }
+    } else if hac_deliver_cached_link(cache, digest, output, expected, "", false).is_ok() {
+        return Ok(void)
+    }
+    let bytes = hac_read_mirror_link(digest, record) ?? { return Err("missing linked executable") }
     defer bytes.destroy()
     let manifest = CachedLinkOutputManifest { has_unsigned_binary: !bytes.is_empty(),
         has_debug_sidecar: false, contains_traversal_or_symlink_escape: false }
     if !r27_can_satisfy_delivery(manifest, DELIVERY_BINARY_ONLY) { return Err("incomplete cached link output") }
-    if hac_file_digest(output, false) == digest && unsafe { keel_rt_host_executable_access(output) } == 0 {
-        return Ok(void)
-    }
-
-    return hac_deliver_link(output, bytes, false)
+    if existing { return Ok(void) }
+    return hac_deliver_link(output, bytes)
 }
-fn hac_deliver_link(output: String, bytes: Bytes, missing: bool) -> Result[void, String] {
+fn hac_deliver_cached_link(cache: BuildCas, digest: String, output: String, size: i64,
+    sha256: String, missing: bool) -> Result[void, String] {
+    if !build_digest_valid(digest) || size <= 0 || size > HAC_ARTIFACT_LIMIT { return Err("invalid cached executable") }
+    let parent = path_dirname(output)
+    let fs = try BuildCacheFs.open(parent)
+    defer fs.destroy()
+    let stage = try fs.temp_dir()
+    let file = path_join(stage, "program")
+    defer {
+        fs.remove(file) catch {}
+        let _removed = unsafe { keel_remove_dir(path_join(parent, stage)) }
+    }
+    if unsafe { keel_fs_os_materialize(cache.fs.handle, build_cas_path(digest), fs.handle, file, size, 493) } < 0 {
+        return Err("cannot materialize cached executable")
+    }
+    let bytes = try fs.read_bytes(file, size)
+    defer bytes.destroy()
+    if bytes.len() != size || build_blake3_bytes(bytes) != digest ||
+        (sha256 != "" && sha256_hex_bytes_buf(bytes) != sha256) { return Err("corrupt cached executable") }
+    if missing { return hac_restore_missing(fs, file, output) }
+    if unsafe { keel_fs_os_rename(fs.handle, file, path_basename(output)) } != 0 {
+        return Err("cannot deliver cached executable")
+    }
+    return Ok(void)
+}
+fn hac_deliver_link(output: String, bytes: Bytes) -> Result[void, String] {
     let parent = path_dirname(output)
     let fs = try BuildCacheFs.open(parent)
     defer fs.destroy()
@@ -373,7 +406,6 @@ fn hac_deliver_link(output: String, bytes: Bytes, missing: bool) -> Result[void,
     }
     try fs.write_bytes_atomic(file, bytes)
     try hpb_copy_mode(unsafe { keel_rt_host_executable() }, path_join(parent, file))
-    if missing { return hac_restore_missing(fs, file, output) }
     if unsafe { keel_fs_os_rename(fs.handle, file, path_basename(output)) } != 0 {
         return Err("cannot deliver cached executable")
     }

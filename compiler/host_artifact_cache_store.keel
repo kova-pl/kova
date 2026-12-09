@@ -19,7 +19,6 @@ import host_macho_hotpatch
 import std.fmt.{Buf}
 import llvm_ir_lower.{LilLinkAction, LIL_CACHE_OVERRIDE}
 import opt.input_discovery_index.{input_stamp_equal}
-import opt.thinlto_icf_cas.{materialize_thinlto_blob}
 import dev_cache.cas_singleflight.{cas_singleflight_resolve}
 import dev_cache.bundle_range_index.{BundleMemberSlice, r24_validate_member_slice, r24_within_amplification_cap_4x}
 import dev_cache.remote_cost_selector_kernel.{r23_read_range_or_recompute}
@@ -276,18 +275,12 @@ fn hac_publish(fs: BuildCacheFs, root: String, name: String, bytes: Bytes) -> Re
 fn hac_publish_cgu_blob(layout: HacCacheLayout, fs: BuildCacheFs, root: String,
                         name: String, digest: String, object: Bytes) -> Result[void, String] {
     let blob = hac_cas_path(layout, digest)
-    let blob_root = path_dirname(blob)
     if hac_file_digest(blob, false) != digest {
         try hac_publish(fs, root, build_cas_path(digest), object)
     }
-    let stage = try fs.temp_dir()
-    let temporary = path_join(stage, "object")
-    defer {
-        fs.remove(temporary) catch {}
-        unsafe { keel_remove_dir(path_join(root, stage)) }
+    if unsafe { keel_fs_os_materialize(fs.handle, build_cas_path(digest), fs.handle, name, object.len(), 292) } < 0 {
+        return Err("cannot materialize cached CGU")
     }
-    try materialize_thinlto_blob(blob_root, digest, path_join(root, temporary))
-    if unsafe { keel_fs_os_rename(fs.handle, temporary, name) } != 0 { return Err("cannot publish " + name) }
     return Ok(void)
 }
 // Callers hold the per-key writer lock until the index has been published.

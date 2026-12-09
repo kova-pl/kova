@@ -37,6 +37,7 @@ struct open_how {
 #endif
 #elif defined(__APPLE__)
 #include <pthread.h>
+#include <sys/clonefile.h>
 #include <sys/param.h>
 #endif
 #endif
@@ -1528,6 +1529,109 @@ done:
     osfs_walk_close(&target);
     osfs_walk_close(&stage);
     return result;
+}
+
+static keel_io_err_t osfs_copy_file(osfs_handle_t source, osfs_handle_t target, uint64_t length) {
+    const size_t capacity = 65536;
+    uint8_t* buffer = malloc(capacity);
+    if (!buffer) return KEEL_IO_OTHER;
+    keel_io_err_t result = KEEL_IO_OK;
+    for (uint64_t offset = 0; offset < length;) {
+        size_t requested = length - offset < capacity ? (size_t)(length - offset) : capacity;
+        size_t count = 0;
+        result = osfs_read_into(source, offset, buffer, requested, &count);
+        if (result != KEEL_IO_OK || count != requested) {
+            if (result == KEEL_IO_OK) result = KEEL_IO_OTHER;
+            break;
+        }
+        count = 0;
+        result = osfs_write_from(target, offset, buffer, requested, &count);
+        if (result != KEEL_IO_OK) break;
+        offset += requested;
+    }
+    free(buffer);
+    return result;
+}
+
+int64_t keel_fs_os_materialize(int64_t from, const char* source, int64_t to, const char* path,
+                               int64_t limit, int64_t mode) {
+    if (!source || !path || limit < 0 || mode < 0 || mode > 0777 ||
+        !keel_cap_require(KEEL_CAP_FS_WRITE)) return -1;
+    osfs_handle_t input;
+    keel_io_err_t result = osfs_open_read((keel_osfs_t*)(intptr_t)from,
+        (keel_path_view_t){source, strlen(source)}, &input);
+    if (result != KEEL_IO_OK) return -1;
+    uint64_t size = 0;
+    bool cloned = false;
+    osfs_walk_t target = {0};
+    result = osfs_file_size(input, &size);
+    if (result != KEEL_IO_OK || size > (uint64_t)limit) {
+        result = KEEL_IO_LIMIT_EXCEEDED;
+        goto done;
+    }
+    result = osfs_walk((keel_osfs_t*)(intptr_t)to, (keel_path_view_t){path, strlen(path)}, false, &target);
+    if (result != KEEL_IO_OK) goto done;
+    result = osfs_target(target.root, target.parent, target.storage, target.leaf, false, false);
+    if (result != KEEL_IO_OK && result != KEEL_IO_NOT_FOUND) goto done;
+
+    osfs_handle_t temporary;
+    char name[OSFS_TEMP_FILE_CAPACITY];
+    for (int attempt = 0; attempt < OSFS_TEMP_ATTEMPTS; ++attempt) {
+        result = KEEL_IO_OTHER;
+        if (!osfs_temp_name(name, sizeof(name))) break;
+        if (!strcmp(name, target.leaf)) {
+            result = KEEL_IO_WOULD_BLOCK;
+            continue;
+        }
+#if !defined(_WIN32)
+        result = osfs_check_parent(target.root, target.parent, target.storage, target.leaf);
+        if (result != KEEL_IO_OK) break;
+#endif
+#if defined(__APPLE__)
+        /* fclonefileat is the descriptor-relative clonefile(2) variant. */
+        if (fclonefileat(input, target.parent, name, CLONE_NOFOLLOW) == 0) {
+            cloned = true;
+            result = osfs_open_file(target.root, target.parent, name, NULL, false, false, &temporary);
+            if (result != KEEL_IO_OK) unlinkat(target.parent, name, 0);
+            break;
+        }
+        int clone_error = errno;
+        if (clone_error == EEXIST) {
+            result = KEEL_IO_WOULD_BLOCK;
+            continue;
+        }
+        if (clone_error != EXDEV && clone_error != ENOTSUP && clone_error != EINVAL &&
+            clone_error != ENOSYS && clone_error != EOPNOTSUPP) {
+            result = osfs_error(clone_error);
+            break;
+        }
+#endif
+        result = osfs_open_file(target.root, target.parent, name, NULL, true, true, &temporary);
+        if (result != KEEL_IO_WOULD_BLOCK) break;
+    }
+    if (result != KEEL_IO_OK) goto done;
+
+    if (!cloned) result = osfs_copy_file(input, temporary, size);
+#if defined(_WIN32)
+    if (result == KEEL_IO_OK && !(mode & 0200)) {
+        FILE_BASIC_INFO info = {0};
+        info.FileAttributes = FILE_ATTRIBUTE_READONLY;
+        if (!SetFileInformationByHandle(temporary, FileBasicInfo, &info, sizeof(info)))
+            result = osfs_error(GetLastError());
+    }
+#else
+    if (result == KEEL_IO_OK && fchmod(temporary, (mode_t)mode) != 0) result = osfs_error(errno);
+#endif
+    if (result == KEEL_IO_OK)
+        result = osfs_replace(target.root, temporary, target.parent, name, target.storage, target.leaf, true);
+    if (result != KEEL_IO_OK)
+        osfs_discard_temp(target.root, temporary, target.parent, name, target.storage, target.leaf);
+    osfs_close(temporary);
+
+done:
+    osfs_walk_close(&target);
+    osfs_close(input);
+    return result == KEEL_IO_OK ? (int64_t)cloned : -1;
 }
 
 static keel_io_err_t osfs_remove_file(void* ctx, bool read_only, keel_path_view_t path) {
