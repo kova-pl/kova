@@ -33,15 +33,7 @@
 #include "../obs/flight_recorder.inc"
 
 void keel_obs_record_process_fatal(uint32_t trap_kind, uint64_t task_id) {
-    if (!flight_try_fatal()) return;
-    flight_writer_t* writer = process_flight_writer;
-    if (writer && (uint32_t)getpid() == writer->handle->hdr->boot.pid &&
-        !__atomic_load_n(&writer->handle->hdr->fatal_packet.valid, __ATOMIC_RELAXED)) {
-        flight_publish_fatal(writer, (keel_obs_shm_fatal_v1_t){
-            .trap_kind = trap_kind, .task_id_gen = task_id, .mono_ns = flight_monotonic_now(),
-        });
-    }
-    flight_release_fatal();
+    flight_record_process_fatal(trap_kind, task_id);
 }
 
 static void carrier_flight_abort(int sig) {
