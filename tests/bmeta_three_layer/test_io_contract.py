@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -21,8 +22,8 @@ fn main() -> i64 { return invoke() - 42 }
 
 
 class IoContract(unittest.TestCase):
-    def invoke(self, *arguments, cache=None):
-        env = {**os.environ, "KEEL_SOURCE_ROOT": str(ROOT), "KEEL_FRONTEND_CACHE": "0"}
+    def invoke(self, *arguments, cache=None, **overrides):
+        env = {**os.environ, "KEEL_SOURCE_ROOT": str(ROOT), "KEEL_FRONTEND_CACHE": "0", **overrides}
         if cache is not None:
             env.update(
                 KEEL_FRONTEND_CACHE="1", KEEL_NO_CACHE="0",
@@ -88,6 +89,49 @@ class IoContract(unittest.TestCase):
             self.assertEqual(after.returncode, 1, after.stdout + after.stderr)
             self.assertIn("invoke -> increment", after.stderr)
             self.assertIn("E0238", after.stderr)
+
+    def test_bundled_foreign_effects_survive_metadata_import(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            foreign = root / "foreign.keel"
+            foreign_metadata = root / "foreign.bmeta"
+            foreign_metadata.write_text(self.emit(
+                foreign, 'package foreign\n@pure @no_alloc pub extern "C" fn opaque(x: f64) -> f64\n',
+            ))
+            foreign.unlink()
+
+            std = root / "distribution" / "std"
+            math_dir = std / "math"
+            math_dir.mkdir(parents=True)
+            declarations = (ROOT / "std" / "math" / "math.keel").read_text()
+            sqrt = re.search(r'@pure\s+@no_alloc\s+pub extern "C" fn sqrt\([^\n]+', declarations)
+            self.assertIsNotNone(sqrt)
+            math = root / "math.keel"
+            (math_dir / "math.bmeta").write_text(self.emit(math, "package std.math\n" + sqrt[0] + "\n"))
+            math.unlink()
+
+            consumer = root / "consumer.keel"
+            consumer.write_text(
+                "import std.math.{sqrt}\n"
+                "pub fn root(x: f64) -> f64 { return unsafe { sqrt(x) } }\n"
+            )
+            distribution = {"KEEL_INSTALLED_ROOT": str(std.parent), "STD_DIR": str(std)}
+            accepted = self.invoke("check", consumer, **distribution)
+            self.assertEqual(accepted.returncode, 0, accepted.stdout + accepted.stderr)
+
+            untrusted = self.invoke("check", consumer, KEEL_INSTALLED_ROOT="", STD_DIR=str(std))
+            self.assertEqual(untrusted.returncode, 1, untrusted.stdout + untrusted.stderr)
+            self.assertIn("root -> sqrt", untrusted.stderr)
+            self.assertIn("E0238", untrusted.stderr)
+
+            consumer.write_text(
+                "import foreign.{opaque}\n"
+                "pub fn read(x: f64) -> f64 { return unsafe { opaque(x) } }\n"
+            )
+            rejected = self.invoke("check", consumer, **distribution)
+            self.assertEqual(rejected.returncode, 1, rejected.stdout + rejected.stderr)
+            self.assertIn("read -> opaque", rejected.stderr)
+            self.assertIn("E0238", rejected.stderr)
 
 
 if __name__ == "__main__":
