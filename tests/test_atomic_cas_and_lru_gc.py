@@ -1,0 +1,313 @@
+#!/usr/bin/env python3
+"""Stress the Stage-1 CAS and verify filesystem-level materialization and GC."""
+
+import ctypes
+import errno
+import os
+from pathlib import Path
+import random
+import signal
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+from stage_stage1_test_harness import ROOT, main as stage_harness
+
+sys.path.insert(0, str(ROOT / "tests/migrated_l3"))
+from compiler_sidecar import stage_shared_bridge
+
+
+def stage(compiler, directory, env):
+    sources = directory / "sources"
+    fixture = ROOT / "tests/stage1_conformance/host_artifact_cache_test.keel"
+    original = sys.argv
+    try:
+        sys.argv = [str(ROOT / "tests/stage_stage1_test_harness.py"), str(sources), str(fixture)]
+        stage_harness()
+    finally:
+        sys.argv = original
+    harness = directory / ("cache-harness.exe" if os.name == "nt" else "cache-harness")
+    staged = {**env, "KEEL_INSTALLED_ROOT": str(sources), "KEEL_STD_DIR": str(sources / "std"),
+              "KOVA_STD_DIR": str(sources / "std"), "KEEL_CGU_CACHE": "0"}
+    subprocess.run([compiler, "build", sources / "compiler" / fixture.name, "--self-link",
+                    "--opt=0", "-o", harness], env=staged, check=True, timeout=480)
+    stage_shared_bridge(compiler, harness)
+    return harness
+
+
+def set_mtime(path, when):
+    os.utime(path, (when, when))
+
+
+def rows(path):
+    frame, payload = path.read_bytes().split(b"\n", 1)
+    magic, length, _checksum = frame.split(b"\t")
+    assert magic == b"keel.cache.v2" and int(length) == len(payload)
+    return [line.split(b"\t") for line in payload.splitlines()]
+
+
+def apfs_clone_id(path):
+    # ATTR_CMNEXT_CLONEID is in forkattr and requires FSOPT_ATTR_CMN_EXTENDED.
+    attrs = struct.pack("=HHIIIII", 5, 0, 0, 0, 0, 0, 0x100)
+    buffer = ctypes.create_string_buffer(32)
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.getattrlist(os.fsencode(path), attrs, buffer, len(buffer), 0x20):
+        error = ctypes.get_errno()
+        if error in (errno.ENOTSUP, errno.EINVAL):
+            return None
+        raise OSError(error, os.strerror(error), path)
+    return struct.unpack_from("=IQ", buffer.raw)[1]
+
+
+class AtomicCacheTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.compiler = Path(os.environ["KOVA_BIN"]).resolve()
+        cls.env = {
+            **os.environ, "KOVA_STD_DIR": str(ROOT / "std"), "KEEL_STD_DIR": str(ROOT / "std"),
+            "KEEL_RT_LIB": str(cls.compiler.parent / "libkeel_rt.a"),
+            "KEEL_BACKEND_RSP": str(cls.compiler.parent / "keel_backend_libs.rsp"),
+            "KOVA_CACHE_MIN_FREE_BYTES": "0", "KOVA_CACHE_MAX_BYTES": "24GiB",
+            "KOVA_CACHE_TARGET_BYTES": "16GiB", "KOVA_CACHE_GC_INTERVAL_SECONDS": "300",
+        }
+        harness_dir = tempfile.TemporaryDirectory(prefix="kova-atomic-cas-harness-")
+        cls.addClassCleanup(harness_dir.cleanup)
+        cls.harness = stage(cls.compiler, Path(harness_dir.name), cls.env)
+
+    def setUp(self):
+        work = tempfile.TemporaryDirectory(prefix="kova-atomic-cas-")
+        self.addCleanup(work.cleanup)
+        self.work = Path(work.name).resolve()
+        self.cache = self.work / "cache"
+        self.env = {**self.env, **dict.fromkeys(
+            ("KOVA_CACHE_DIR", "KEEL_CACHE_DIR", "KEEL_GLOBAL_CACHE_DIR"), str(self.cache))}
+
+    def invoke(self, args, *, env=None):
+        result = subprocess.run(args, env=env or self.env, cwd=self.work, text=True,
+                                capture_output=True, timeout=120)
+        self.assertEqual(result.returncode, 0, (args, result.stdout, result.stderr))
+        return result.stdout.strip()
+
+    def run_harness(self, action, *arguments, env=None):
+        return self.invoke([self.harness, action, self.cache, *arguments], env=env)
+
+    def gc(self, maximum, target, *extra):
+        return self.invoke([self.compiler, "cache", "gc", "--max-bytes", str(maximum),
+                            "--target-bytes", str(target), *extra])
+
+    def seed(self, name, payload):
+        data = self.work / "payload"
+        data.write_bytes(payload)
+        action = self.cache / self.run_harness("seed", name, data)
+        digest = rows(action)[2][0].decode()
+        return action, self.cache / "cas" / digest[:2] / digest
+
+    def test_host_artifact_cache_unit_suite(self):
+        self.invoke([self.harness])
+
+    def test_corrupt_or_truncated_records_and_missing_blobs_are_misses(self):
+        for failure in ("record", "same-size", "truncated", "missing", "metadata"):
+            data = ("payload-" + failure).encode()
+            action, blob = self.seed(failure, data)
+            self.assertEqual(self.run_harness("hit", failure), "hit")
+            if failure in ("missing", "metadata"):
+                if failure == "metadata":
+                    digest = rows(action)[1][0].decode()
+                    blob = self.cache / "cas" / digest[:2] / digest
+                if os.name == "nt":
+                    blob.chmod(0o600)
+                blob.unlink()
+            else:
+                corrupt = action if failure == "record" else blob
+                original = corrupt.read_bytes()
+                corrupt.chmod(0o600)
+                corrupt.write_bytes(original[:-1] if failure in ("record", "truncated")
+                                    else bytes([original[0] ^ 1]) + original[1:])
+            self.assertEqual(self.run_harness("hit", failure), "miss", failure)
+            self.seed(failure, data)
+            self.assertEqual(self.run_harness("hit", failure), "hit", failure)
+
+    @unittest.skipIf(os.name == "nt", "requires POSIX locks")
+    def test_debounced_hits_hysteresis_orphans_and_locked_gc(self):
+        import fcntl
+
+        cold, cold_blob = self.seed("cold", b"c" * 8192)
+        hot, hot_blob = self.seed("hot", b"h" * 8192)
+        stamp = time.time() - 7200
+        set_mtime(cold, stamp + 10)
+        set_mtime(hot, stamp)
+        self.assertEqual(self.run_harness("hit", "hot"), "hit")
+        refreshed = hot.stat().st_mtime_ns
+        self.assertGreater(refreshed, cold.stat().st_mtime_ns)
+        self.assertEqual(self.run_harness("hit", "hot"), "hit")
+        self.assertEqual(hot.stat().st_mtime_ns, refreshed)
+
+        temporary = self.cache / "cas/v2/tmp"
+        stale = temporary / "abandoned.tmp"
+        stale.write_bytes(b"unfinished")
+        set_mtime(stale, stamp)
+        fresh = temporary / "recent.tmp"
+        fresh.write_bytes(b"recent")
+        for lock, mode in (("gc.lock", fcntl.LOCK_EX), ("gc.active", fcntl.LOCK_SH)):
+            with (self.cache / lock).open("rb") as held:
+                fcntl.flock(held, mode | fcntl.LOCK_NB)
+                self.assertEqual(self.gc(15000, 10000), "")
+                self.assertTrue(cold.exists() and stale.exists())
+
+        self.assertIn("gc complete", self.gc(40000, 10000))
+        self.assertTrue(cold.is_file(), "below high watermark, low watermark alone must not evict")
+        self.assertFalse(stale.exists())
+        self.assertTrue(fresh.is_file())
+        self.assertIn("gc complete", self.gc(15000, 10000))
+        self.assertFalse(cold.exists() or cold_blob.exists())
+        self.assertTrue(hot.is_file() and hot_blob.is_file())
+        self.assertEqual(self.run_harness("hit", "hot"), "hit")
+        size = sum(file.stat().st_size for file in self.cache.rglob("*") if file.is_file())
+        self.assertLessEqual(size, 10000)
+
+    def test_free_space_floor_and_opportunistic_sweep(self):
+        action, blob = self.seed("pressure", b"p" * 8192)
+        if os.name != "nt":
+            free = os.statvfs(self.cache)
+            impossible_floor = (free.f_bavail + 32768) * free.f_frsize
+            self.assertIn("gc complete", self.gc(40000, 10000, "--min-free-bytes", str(impossible_floor)))
+            self.assertFalse(action.exists() or blob.exists())
+            action, blob = self.seed("pressure", b"p" * 8192)
+        env = {**self.env, "KOVA_CACHE_GC_INTERVAL_SECONDS": "0", "KOVA_CACHE_MAX_BYTES": "100",
+               "KOVA_CACHE_TARGET_BYTES": "0"}
+        self.assertEqual(self.run_harness("hit", "pressure", env=env), "miss")
+        self.assertFalse(action.exists() or blob.exists())
+
+    def test_four_newest_abi_generation_roots_keep_transitive_objects(self):
+        generations = []
+        for index in range(6):
+            files = [self.cache / path for path in self.run_harness("generation", str(index)).splitlines()]
+            set_mtime(files[0], time.time() - (6 - index) * 60)
+            generations.append(files)
+        self.gc(0, 0)
+        for index, files in enumerate(generations):
+            self.assertEqual([path.exists() for path in files], [index >= 2] * 3, files)
+
+    def test_materialization_isolates_writes_and_replaces_destination(self):
+        _action, blob = self.seed("clone", os.urandom(256 * 1024))
+        original = blob.read_bytes()
+        destination = self.work / "program"
+        destination.write_bytes(b"obsolete")
+        method = self.run_harness("clone", blob.relative_to(self.cache).as_posix(), destination)
+        if sys.platform == "darwin":
+            clone_id = apfs_clone_id(blob)
+            if clone_id is not None:
+                self.assertEqual(method, "1")
+                self.assertGreater(clone_id, 0)
+                self.assertEqual(apfs_clone_id(destination), clone_id)
+        else:
+            self.assertEqual(method, "0")
+        self.assertEqual(destination.read_bytes(), original)
+        self.assertNotEqual(destination.stat().st_ino, blob.stat().st_ino)
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE(blob.stat().st_mode), 0o444)
+        destination.write_bytes(b"new writable build output")
+        self.assertEqual(blob.read_bytes(), original)
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires a second macOS filesystem")
+    def test_apfs_clone_falls_back_across_volumes(self):
+        mount = self.work / "volume"
+        mount.mkdir()
+        image = self.work / "fallback.dmg"
+        result = subprocess.run(["hdiutil", "create", "-size", "24m", "-fs", "HFS+", image],
+                                text=True, capture_output=True, timeout=60)
+        if result.returncode:
+            self.skipTest(result.stderr.strip())
+        result = subprocess.run(["hdiutil", "attach", "-nobrowse", "-mountpoint", mount, image],
+                                text=True, capture_output=True, timeout=60)
+        if result.returncode:
+            self.skipTest(result.stderr.strip())
+        self.addCleanup(subprocess.run, ["hdiutil", "detach", mount], check=True, capture_output=True, timeout=60)
+        _action, blob = self.seed("cross-volume", b"cross-volume payload")
+        self.assertNotEqual(blob.stat().st_dev, mount.stat().st_dev)
+        output = mount / "program"
+        self.assertEqual(self.run_harness("clone", blob.relative_to(self.cache).as_posix(), output), "0")
+        self.assertEqual(output.read_bytes(), blob.read_bytes())
+        output.write_bytes(b"isolated")
+        self.assertEqual(blob.read_bytes(), b"cross-volume payload")
+
+    @unittest.skipIf(os.name == "nt", "requires SIGKILL")
+    def test_eight_writers_killed_in_staging_with_readers_and_gc(self):
+        self.seed("sentinel", b"sentinel")
+        rng = random.Random(1375)
+        stopped = threading.Event()
+        collectors = []
+        observed = []
+        errors = []
+
+        def monitor():
+            try:
+                while not stopped.is_set():
+                    count = self.run_harness("audit")
+                    if count:
+                        observed.append(int(count))
+                    if self.gc(1 << 25, 1 << 24):
+                        collectors.append(True)
+            except Exception as error:
+                errors.append(error)
+
+        thread = threading.Thread(target=monitor)
+        children = {}
+        killed = set()
+        temporary = self.cache / "cas/v2/tmp"
+        thread.start()
+        try:
+            for worker in range(8):
+                data = self.work / f"payload-{worker}"
+                data.write_bytes(os.urandom(4 * 1024 * 1024))
+                child = subprocess.Popen([self.harness, "writer", self.cache, str(worker), data],
+                                         env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                children[child.pid] = child
+            deadline = time.monotonic() + 90
+            while len(killed) < 2 and time.monotonic() < deadline:
+                candidates = []
+                for path in temporary.glob("*.tmp"):
+                    pid = int(path.name.split(".")[1])
+                    if pid in children and pid not in killed:
+                        candidates.append((pid, path))
+                rng.shuffle(candidates)
+                for pid, path in candidates:
+                    try:
+                        os.kill(pid, signal.SIGSTOP)
+                        if path.is_file():
+                            os.kill(pid, signal.SIGKILL)
+                            killed.add(pid)
+                            break
+                        os.kill(pid, signal.SIGCONT)
+                    except ProcessLookupError:
+                        continue
+                if all(child.poll() is not None for child in children.values()):
+                    break
+                time.sleep(0.0005)
+            self.assertEqual(len(killed), 2, "did not intercept two writers with unpublished staging files")
+            for pid, child in children.items():
+                stdout, stderr = child.communicate(timeout=120)
+                self.assertEqual(child.returncode, -signal.SIGKILL if pid in killed else 0, (stdout, stderr))
+            self.assertGreater(int(self.run_harness("audit")), 0)
+        finally:
+            stopped.set()
+            for child in children.values():
+                if child.poll() is None:
+                    child.kill()
+                child.communicate()
+            thread.join(timeout=125)
+        self.assertFalse(errors, errors)
+        self.assertTrue(observed and collectors)
+        self.gc(1 << 25, 1 << 24, "--tmp-max-age", "0s")
+        self.assertGreater(int(self.run_harness("audit")), 0)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and not sys.argv[1].startswith("-"):
+        os.environ["KOVA_BIN"] = sys.argv.pop(1)
+    unittest.main(verbosity=2)

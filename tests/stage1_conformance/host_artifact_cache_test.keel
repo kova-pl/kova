@@ -178,10 +178,122 @@ fn hac_test_probe(root: String) -> Result[void, String] {
     return Ok(void)
 }
 
+fn hac_test_action(cache: BuildCas, input: String, bytes: Bytes) -> Result[void, String] {
+    let dependencies = Vec[BuildBmeta].new()
+    defer dependencies.destroy()
+    let metadata = Bytes.from_str("shared metadata") catch { return Err("allocate metadata") }
+    defer metadata.destroy()
+    let key = build_action_key(input, dependencies)
+    let digest = try build_cas_put(cache, bytes)
+    let public = try build_cas_put(cache, metadata)
+    let record = f"keel.action.v2\n{public}\t{metadata.len()}\n{digest}\tartifact\t{bytes.len()}\n"
+    try build_publish_record(cache, "ac", key, record)
+    return Ok(void)
+}
+
+fn hac_test_worker(root: String, worker: String, filename: String) -> Result[void, String] {
+    let payload = try hfc_read_bytes(filename, HAC_ARTIFACT_LIMIT)
+    defer payload.destroy()
+    for step in 0..24 {
+        let cache = build_cas_open(root) catch { continue }
+        defer build_cas_close(cache)
+        if step == 0 { try hac_test_action(cache, "large-" + worker, payload) }
+        let input = if step % 2 == 0 { f"overlap-{step}" } else { f"writer-{worker}-{step}" }
+        let bytes = Bytes.from_str(input) catch { return Err("allocate payload") }
+        defer bytes.destroy()
+        try hac_test_action(cache, input, bytes)
+    }
+    return Ok(void)
+}
+
+fn hac_test_audit(root: String) -> Result[void, String] {
+    let cache = build_cas_open(root) catch { return Ok(void) }
+    defer build_cas_close(cache)
+    let entries = Vec[HostCacheEntry].new()
+    defer entries.destroy()
+    host_cache_collect(cache.fs.handle, root, "ac", entries)
+    for entry in entries {
+        if !host_cache_shard(entry.path, "ac") { continue }
+        let record = try build_cache_parse_action(build_read_cache_text(cache, entry.path))
+        defer build_cache_usage_destroy(record.used)
+        let bytes = (try build_cache_record_blob(cache, record)) ?? {
+            return Err("visible action lacks complete verified blobs: " + entry.path)
+        }
+        bytes.destroy()
+    }
+    println(i64_text(entries.len()))
+    return Ok(void)
+}
+
+fn hac_test_command(args: Vec[String]) -> Result[void, String] {
+    let action = args.get(0) ?? ""
+    let root = args.get(1) ?? ""
+    let input = args.get(2) ?? ""
+    let file = args.get(3) ?? ""
+    if action == "writer" { return hac_test_worker(root, input, file) }
+    if action == "audit" { return hac_test_audit(root) }
+    if action == "clone" {
+        let source = try BuildCacheFs.open(root)
+        defer source.destroy()
+        let destination = try BuildCacheFs.open(path_dirname(file))
+        defer destination.destroy()
+        let method = unsafe { keel_fs_os_materialize(source.handle, input, destination.handle,
+            path_basename(file), HAC_ARTIFACT_LIMIT, 420) }
+        if method < 0 { return Err("cache materialization failed") }
+        println(i64_text(method))
+        return Ok(void)
+    }
+    let cache = build_cas_open(root) catch error {
+        if action == "hit" { println("miss"); return Ok(void) }
+        return Err(error)
+    }
+    defer build_cas_close(cache)
+    let dependencies = Vec[BuildBmeta].new()
+    defer dependencies.destroy()
+    if action == "seed" {
+        let bytes = try hfc_read_bytes(file, HAC_ARTIFACT_LIMIT)
+        defer bytes.destroy()
+        try hac_test_action(cache, input, bytes)
+        println(build_cache_path("ac", build_action_key(input, dependencies)))
+    } else if action == "hit" {
+        if let Some(output) = (try build_cache_lookup(cache, input, dependencies)) {
+            output.bytes.destroy()
+            println("hit")
+        } else { println("miss") }
+    } else if action == "generation" {
+        let layout = hac_cache_layout(root)
+        let key = blake3_hex("object-" + input)
+        let manifest = blake3_hex("manifest-" + input)
+        let bytes = Bytes.from_str(input) catch { return Err("allocate object") }
+        defer bytes.destroy()
+        let _ = try hac_cgu_store(layout, key, bytes, None, false)
+        let keys = Vec[String].new()
+        defer keys.destroy()
+        keys.push(key)
+        keys.push(key)
+        try hac_kir_store(layout, manifest, keys)
+        let marker = CACHE_GC_GENERATIONS + "/" + blake3_hex(input)
+        try build_publish_cache_text(cache, marker, manifest)
+        println(marker)
+        println(hac_slot("cas", manifest, "kir-" + manifest + ".cgu"))
+        println(hac_slot("cas", key, "cgu-" + key + ".o"))
+    } else { return Err("unknown cache test command") }
+    return Ok(void)
+}
+
 fn main() -> i64 {
-    let arena = ArenaMgr.create(67108864)
+    let arena = ArenaMgr.create(268435456)
     defer arena.destroy()
     with (mem: arena) {
+        let args = hps_argv(1)
+        defer args.destroy()
+        if !args.is_empty() {
+            hac_test_command(args) catch error {
+                println(error)
+                return 1
+            }
+            return 0
+        }
         let scratch = hps_canonical(hcd_scratch_dir("keel-hac-test-"))
         assert_msg(scratch != "", "create private scratch")
         defer hpb_remove_scratch(scratch)
