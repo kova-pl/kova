@@ -279,6 +279,17 @@ fn hfc_input_digest(inputs: HfcInputs, path: String) -> Result[String, String] {
     return Ok(digest)
 }
 
+fn hfc_read_bmeta_companion(inputs: HfcInputs, path: String, id: String) -> Result[void, String] {
+    if !ends_with(path, ".bmeta") { return Ok(void) }
+    let companion = build_str_slice(path, 0, path.len - 6) + ".comptime"
+    hno_discover_path(inputs.capture, companion)
+    if hfc_is_file(companion) {
+        let digest = try hfc_input_digest(inputs, companion)
+        inputs.dependencies.push(HfcFile { id: id + "\0comptime", path: "", digest: digest })
+    }
+    return Ok(void)
+}
+
 fn hfc_walk(inputs: HfcInputs, root: String, directory: String, relative: String,
             namespace: String, bundled: bool, aliased: bool, ancestors: HashSet[String],
             mappings: Vec[HacPathMapping],
@@ -345,15 +356,7 @@ fn hfc_walk(inputs: HfcInputs, root: String, directory: String, relative: String
                 let record = HfcFile { id: source_id, path: target, digest: digest }
                 if external { inputs.dependencies.push(record) } else { inputs.files.push(record) }
             }
-            if ends_with(target, ".bmeta") {
-                let companion = build_str_slice(target, 0, target.len - 6) + ".comptime"
-                hno_discover_path(capture, companion)
-                if hfc_is_file(companion) {
-                    inputs.dependencies.push(HfcFile {
-                        id: source_id + "\0comptime", path: "", digest: try hfc_input_digest(inputs, companion),
-                    })
-                }
-            }
+            try hfc_read_bmeta_companion(inputs, target, source_id)
         }
     }
     return Ok(void)
@@ -425,6 +428,49 @@ fn hfc_read_std(inputs: HfcInputs, fs: BuildCacheFs, root: String, cache_root: S
     return Ok(void)
 }
 
+fn hfc_read_runtime_dir(inputs: HfcInputs, source: String, name: String,
+                        ancestors: HashSet[String], mappings: Vec[HacPathMapping]) -> Result[void, String] {
+    let path = hfc_join(source, name)
+    hno_discover_path(inputs.capture, path)
+    let directory = hfc_canonical(path)
+    if directory == "" || !hfc_is_directory(directory) { return Ok(void) }
+    let prefix = "@toolchain/" + name
+    if directory != path {
+        inputs.dependencies.push(HfcFile { id: prefix + "\0target", path: "",
+            digest: host_content_sha256(directory) })
+    }
+    return hfc_walk(inputs, path, directory, "", prefix + "/",
+        true, directory != path, ancestors, mappings, None)
+}
+
+fn hfc_read_runtime_file(inputs: HfcInputs, source: String, name: String) -> Result[void, String] {
+    let path = hfc_join(source, name)
+    hno_discover_path(inputs.capture, path)
+    let file = hfc_canonical(path)
+    if file == "" || !hfc_is_file(file) { return Ok(void) }
+    let id = "@toolchain/" + name
+    hfc_record_path(inputs, file, id)
+    if file != path {
+        inputs.dependencies.push(HfcFile { id: id + "\0target", path: "",
+            digest: host_content_sha256(file) })
+        hfc_record_path(inputs, path, id)
+    }
+    let digest = try hfc_input_digest(inputs, file)
+    inputs.dependencies.push(HfcFile { id: id, path: file, digest: digest })
+    return hfc_read_bmeta_companion(inputs, file, id)
+}
+
+// Logical rt imports can reach the compiler distribution alongside std.
+fn hfc_read_runtime(inputs: HfcInputs, source: String, ancestors: HashSet[String],
+                    mappings: Vec[HacPathMapping]) -> Result[void, String] {
+    if source == "" { return Ok(void) }
+    try hfc_read_runtime_dir(inputs, source, "runtime", ancestors, mappings)
+    try hfc_read_runtime_dir(inputs, source, "rt", ancestors, mappings)
+    try hfc_read_runtime_file(inputs, source, "rt.keel")
+    try hfc_read_runtime_file(inputs, source, "rt.kova")
+    return hfc_read_runtime_file(inputs, source, "rt.bmeta")
+}
+
 fn hfc_inputs_read(inputs: HfcInputs, fs: BuildCacheFs, root: String, cache_root: String,
                    services: HostFrontendServices, project: i64) -> Result[String, String] {
     let ancestors = HashSet[String].with_capacity(8)
@@ -440,6 +486,7 @@ fn hfc_inputs_read(inputs: HfcInputs, fs: BuildCacheFs, root: String, cache_root
     let roots = Vec[String].new()
     defer roots.destroy()
     let source = host_source_root()
+    try hfc_read_runtime(inputs, source, ancestors, mappings)
     let installed = host_installed_root()
     if installed != "" { hfc_extension_root(inputs.capture, roots, hfc_join(installed, "x"), false) }
     if source != "" { hfc_extension_root(inputs.capture, roots, hfc_join(source, "x"), false) }

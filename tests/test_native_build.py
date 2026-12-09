@@ -738,6 +738,28 @@ def test_check_metadata_cache_key(work, env):
     assert timing["check_cache_hits"] == 0, timing
 
 
+def test_check_runtime_cache_key(work, env):
+    distribution = work / "distribution"
+    dependency = distribution / "runtime" / "cache_test.keel"
+    source = work / "runtime-consumer" / "main.keel"
+    (distribution / "std").mkdir(parents=True)
+    write(dependency, "package rt.cache_test\npub fn value() -> i64 { return 1 }\n")
+    write(source, "import rt.cache_test\nfn main() -> i64 { return value() }\n")
+    env = {**env, "KEEL_INSTALLED_ROOT": str(distribution), "KEEL_CACHE_DIR": str(work / "runtime-cache")}
+
+    command = [compiler, "check", source, "--json", "--timings"]
+    cold, cold_timing = run(command, work, env).stdout.splitlines()
+    warm, warm_timing = run(command, work, env).stdout.splitlines()
+    assert warm == cold
+    assert json.loads(cold_timing)["check_cache_hits"] == 0
+    assert json.loads(warm_timing)["check_cache_hits"] == 1
+
+    write(dependency, 'package rt.cache_test\npub fn value() -> String { return "changed" }\n')
+    diagnostic, timing = map(json.loads, run(command, work, env, expect=1).stdout.splitlines())
+    assert diagnostic["error_count"] > 0, diagnostic
+    assert timing["check_cache_hits"] == 0, timing
+
+
 def test_scc_package_planning(work, env):
     root = work / "scc-planning"
     write(root / "keel.mod", '.{ name: "scc_planning", }\n')
@@ -795,5 +817,6 @@ with tempfile.TemporaryDirectory(prefix="keel-native-test-") as directory:
     test_check_diagnostic_parity(work, env)
     test_check_snapshot_cache(work, env)
     test_check_metadata_cache_key(work, env)
+    test_check_runtime_cache_key(work, env)
     test_scc_package_planning(work, env)
     test_live_json_field_table(work, env)
