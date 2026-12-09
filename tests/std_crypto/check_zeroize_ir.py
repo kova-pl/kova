@@ -16,6 +16,11 @@ def run(command, log):
     return log.read_text()
 
 
+def ir_function(ir, name):
+    match = re.search(rf"^define [^\n]* @{name}\([^\n]*\{{\n(.*?)^}}", ir, re.MULTILINE | re.DOTALL)
+    return match[1] if match else ""
+
+
 def main():
     kova, clang = sys.argv[1:]
     root = Path(__file__).resolve().parents[2]
@@ -25,8 +30,13 @@ def main():
             kova, "build", str(root / "tests/std_crypto/zeroize.keel"), "-O3",
             "--emit-llvm", "--emit-obj", "-o", str(directory / "caller.o"),
         ], directory / "kova.log")
-        if not re.search(r"call void @keel_rt_crypto_zeroize\(", ir):
-            raise SystemExit("optimized Kova IR lost the zeroize call")
+        dead_buffer = ir_function(ir, "keel_fn_wipe_dead_buffer")
+        runtime_call = r"call void @keel_rt_crypto_zeroize\("
+        if not re.search(runtime_call, dead_buffer):
+            if not re.search(r"call void @keel_fn_zeroize\(", dead_buffer):
+                raise SystemExit("optimized Kova IR lost the wipe of the dead buffer")
+            if not re.search(runtime_call, ir_function(ir, "keel_fn_zeroize")):
+                raise SystemExit("optimized Kova zeroize lost the runtime call")
         for triple in ([], ["--target=wasm32-unknown-unknown"], ["--target=wasm32-unknown-wasip2"]):
             c_ir = run([
                 clang, *triple, "-std=c11", "-O3", "-ffreestanding", "-fno-builtin",
@@ -35,6 +45,8 @@ def main():
             ], directory / "clang.log")
             if not re.search(r"store volatile i8 0, ptr", c_ir):
                 raise SystemExit(f"optimized wipe lost volatile stores for {triple or 'native'}")
+            if 'fence syncscope("singlethread") seq_cst' not in c_ir:
+                raise SystemExit(f"optimized wipe lost the compiler fence for {triple or 'native'}")
     print("Kova call and native, wasm32, and wasip2 volatile stores survived -O3")
 
 

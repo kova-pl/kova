@@ -61,6 +61,11 @@ for (const path of process.argv.slice(2)) {
   const module = await WebAssembly.compile(await readFile(path))
   assert.deepEqual(WebAssembly.Module.imports(module), [])
   const {exports: wasm} = await WebAssembly.instantiate(module)
+  if (wasm.keel_fn_main) {
+    assert.equal(wasm.keel_fn_main(), 0n, path)
+    console.log(`${path}: Kova vectors passed`)
+    continue
+  }
   checkAead(wasm, "chacha20-poly1305", "keel_rt_crypto_chacha20_poly1305")
   checkAead(wasm, "aes-256-gcm", "keel_rt_crypto_aes256_gcm")
   checkHashes(wasm)
