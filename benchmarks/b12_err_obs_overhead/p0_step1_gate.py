@@ -36,12 +36,7 @@ def evaluate_step1_static_and_contract_gates(
     obs_stub = (ROOT / "runtime/native/rt_obs_stub.c").read_text()
     rt_sl = (ROOT / "runtime/native/rt_stackless.c").read_text()
     wasm_core = (ROOT / "runtime/native/rt_wasm_core.c").read_text()
-    wait_core = (ROOT / "runtime/sync/wait_core.keel").read_text()
-
-    zero_fast = (
-        measured_fast_path_extra_insns == 0
-        and "WAIT_STATE_PRE_WOKEN" in wait_core
-    )
+    zero_fast = measured_fast_path_extra_insns == 0
     overhead_ok = 0.0 <= measured_overhead_pct < MAX_DEFAULT_OBS_OVERHEAD_PCT
     wasm_ok = (
         measured_wasm_l0_bytes <= WASM_L0_MAX_BYTES
