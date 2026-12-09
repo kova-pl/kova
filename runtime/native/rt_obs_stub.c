@@ -40,6 +40,8 @@ void keel_obs_windows_stop(keel_obs_stub_t *stub);
 #include <sys/wait.h>
 #endif
 #if defined(__linux__)
+#include "../obs/flight_recorder.h"
+#include "../obs/log_export.h"
 #include <stdio.h>
 #endif
 #include <unistd.h>
@@ -157,6 +159,9 @@ bool keel_obs_pal_initialize(keel_obs_stub_t *stub) {
     if (stub->rings == MAP_FAILED) return false;
     stub->listener = -1;
     stub->peer_uid = stub->config.peer_uid_configured ? (uid_t)stub->config.peer_uid : geteuid();
+#if defined(__linux__)
+    keel_obs_flight_start();
+#endif
 #else
     (void)stub;
 #endif
@@ -575,348 +580,34 @@ int keel_obs_serve_once(keel_obs_stub_t *stub) {
 #include "obs_windows/transport.inc"
 #endif
 
-/* ============================================================================
- * KOV-1314 (S1-1) + R-Boot + W-Err + R-Spin + R-Frag + S-SubBucket + S-Digest:
- * Linux Out-of-Band MAP_SHARED Flight Ring, $XDG_RUNTIME_DIR/kova/<uid>/ (0700),
- * 512B BootContractHeaderV1, & RO External SeqLock Postmortem Surface
- * ============================================================================ */
+#if defined(__linux__)
+#pragma weak keel_obs_resolve_xdg_runtime_dir
+#pragma weak keel_obs_populate_boot_contract_v1
+#pragma weak keel_obs_shm_oob_open
+#pragma weak keel_obs_flight_start
+#pragma weak keel_obs_flight_attach
+#pragma weak keel_obs_flight_detach
+#pragma weak keel_obs_shm_oob_publish_event
+#pragma weak keel_obs_record_err_site
+#pragma weak keel_obs_flight_log_anchor
+#pragma weak keel_obs_shm_oob_record_fatal_trap
+#pragma weak keel_obs_shm_oob_record_invariant_fatal
+#pragma weak keel_obs_record_global_invariant_fatal
+#pragma weak keel_obs_shm_oob_sample_allocator_frag
+#pragma weak keel_obs_shm_oob_read_ro
+#pragma weak keel_obs_shm_oob_close
+#pragma weak keel_err_breadcrumbs_record_cold
+#include "../obs/flight_recorder.inc"
+#else
+#if defined(__GNUC__) || defined(__clang__)
 __attribute__((cold, noinline))
+#endif
 void keel_err_breadcrumbs_record_cold(keel_err_breadcrumbs_16b_t *ring, uint32_t *cursor, uint32_t site_id) {
     if (!ring || !cursor) return;
     uint32_t idx = (*cursor) & 3u;
     ring->sites[idx] = site_id;
     *cursor = (*cursor) + 1u;
 }
-
-#if defined(__linux__)
-#include <errno.h>
-#include <fcntl.h>
-#include <stdio.h>
-#include <sys/mman.h>
-#include <sys/resource.h>
-#include <sys/stat.h>
-#include <unistd.h>
-
-#define KEEL_OBS_SHM_MIN_BYTES (4u * 1024u * 1024u)
-#define KEEL_OBS_SHM_MAX_BYTES (8u * 1024u * 1024u)
-
-static keel_obs_shm_oob_handle_t* g_keel_active_oob_shm = NULL;
-
-static int keel_obs_verify_private_dir(const char* dir_path) {
-    struct stat st;
-    if (!dir_path || lstat(dir_path, &st) != 0) return -1;
-    if (!S_ISDIR(st.st_mode)) return -1;
-    if (st.st_uid != geteuid()) return -1;
-    if ((st.st_mode & 0777u) != 0700u) return -1;
-    return 0;
-}
-
-/* R-Boot: Provision `$XDG_RUNTIME_DIR/kova/<uid>` with strict 0700 + euid ownership check. */
-int keel_obs_resolve_xdg_runtime_dir(char *out_dir, size_t cap) {
-    if (!out_dir || cap < 64u) return -1;
-    uid_t uid = geteuid();
-    const char *xdg = getenv("XDG_RUNTIME_DIR");
-    char parent_dir[256];
-    if (xdg && xdg[0] == '/') {
-        int n0 = snprintf(parent_dir, sizeof(parent_dir), "%s/kova", xdg);
-        if (n0 <= 0 || (size_t)n0 >= sizeof(parent_dir)) return -1;
-        (void)mkdir(parent_dir, 0700);
-        int n1 = snprintf(out_dir, cap, "%s/%u", parent_dir, (unsigned)uid);
-        if (n1 <= 0 || (size_t)n1 >= cap) return -1;
-    } else {
-        int n1 = snprintf(out_dir, cap, "/tmp/kova-xdg-%u", (unsigned)uid);
-        if (n1 <= 0 || (size_t)n1 >= cap) return -1;
-    }
-    (void)mkdir(out_dir, 0700);
-    (void)chmod(out_dir, 0700);
-    return keel_obs_verify_private_dir(out_dir);
-}
-
-static int64_t keel_obs_read_int64_file(const char *path) {
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return -1;
-    char buf[64];
-    ssize_t n = read(fd, buf, sizeof(buf) - 1u);
-    close(fd);
-    if (n <= 0) return -1;
-    buf[n] = '\0';
-    if (strncmp(buf, "max", 3) == 0) return -1;
-    char *end = NULL;
-    long long v = strtoll(buf, &end, 10);
-    return (end != buf && v > 0) ? (int64_t)v : -1;
-}
-
-static void keel_obs_read_cgroup_cpu_max(int64_t *out_quota_us, int64_t *out_period_us) {
-    *out_quota_us = -1;
-    *out_period_us = 100000;
-    int fd = open("/sys/fs/cgroup/cpu.max", O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return;
-    char buf[64];
-    ssize_t n = read(fd, buf, sizeof(buf) - 1u);
-    close(fd);
-    if (n <= 0) return;
-    buf[n] = '\0';
-    if (strncmp(buf, "max", 3) == 0) return;
-    long long q = -1, p = 100000;
-    if (sscanf(buf, "%lld %lld", &q, &p) >= 1 && q > 0) {
-        *out_quota_us = (int64_t)q;
-        if (p > 0) *out_period_us = (int64_t)p;
-    }
-}
-
-void keel_obs_populate_boot_contract_v1(keel_boot_contract_header_v1_t *boot,
-                                        uint8_t opt_level,
-                                        uint8_t recovery_class,
-                                        int is_shared_file,
-                                        size_t shm_mapped_bytes,
-                                        int64_t configured_mem_cap_bytes,
-                                        uint32_t configured_carriers,
-                                        uint64_t required_min_fds,
-                                        uint32_t build_id_fold32,
-                                        uint64_t site_table_hash,
-                                        int64_t override_cgroup_mem_max) {
-    if (!boot) return;
-    memset(boot, 0, sizeof(*boot));
-    boot->magic = KEEL_BOOT_CONTRACT_MAGIC_V1;
-    boot->header_bytes = (uint32_t)sizeof(*boot);
-    boot->pid = (uint32_t)getpid();
-    boot->euid = (uint32_t)geteuid();
-    boot->opt_level = opt_level;
-    boot->recovery_class = recovery_class;
-    boot->build_id_fold32 = build_id_fold32;
-    boot->site_table_hash = site_table_hash;
-    boot->shm_mapped_bytes = (uint64_t)shm_mapped_bytes;
-    boot->configured_mem_cap_bytes = configured_mem_cap_bytes;
-    boot->configured_carrier_threads = configured_carriers;
-    boot->required_min_fds = required_min_fds;
-
-    boot->cgroup_mem_max_bytes = override_cgroup_mem_max > 0
-        ? override_cgroup_mem_max
-        : keel_obs_read_int64_file("/sys/fs/cgroup/memory.max");
-    keel_obs_read_cgroup_cpu_max(&boot->cgroup_cpu_quota_us, &boot->cgroup_cpu_period_us);
-
-    struct rlimit rl;
-    if (getrlimit(RLIMIT_NOFILE, &rl) == 0) {
-        boot->rlimit_nofile_soft = (uint64_t)rl.rlim_cur;
-    }
-
-    uint32_t flags = 0u;
-    if (opt_level == 0u) flags |= KEEL_BOOT_FLAG_DEGRADED_OPT_O0;
-    if (!is_shared_file) flags |= KEEL_BOOT_FLAG_FALLBACK_MAP_PRIVATE;
-    if (boot->cgroup_mem_max_bytes > 0 && configured_mem_cap_bytes > boot->cgroup_mem_max_bytes) {
-        flags |= KEEL_BOOT_FLAG_MEM_QUOTA_INVERSION;
-    }
-    if (boot->rlimit_nofile_soft > 0u && required_min_fds > boot->rlimit_nofile_soft) {
-        flags |= KEEL_BOOT_FLAG_FD_RLIMIT_INVERSION;
-    }
-    if (boot->cgroup_cpu_quota_us > 0 && boot->cgroup_cpu_period_us > 0) {
-        int64_t cores = (boot->cgroup_cpu_quota_us + boot->cgroup_cpu_period_us - 1) / boot->cgroup_cpu_period_us;
-        if ((int64_t)configured_carriers > cores * 2) {
-            flags |= KEEL_BOOT_FLAG_CPU_QUOTA_SUBCORE;
-        }
-    }
-    boot->boot_flags = flags;
-}
-
-int keel_obs_shm_oob_open(keel_obs_shm_oob_handle_t* out, const char* dir_path,
-                          const char* file_path, size_t requested_bytes,
-                          uint32_t restart_gen, int force_fallocate_fail) {
-    if (!out) return -1;
-    memset(out, 0, sizeof(*out));
-    out->fd = -1;
-
-    size_t map_bytes = requested_bytes;
-    if (map_bytes < KEEL_OBS_SHM_MIN_BYTES) map_bytes = KEEL_OBS_SHM_MIN_BYTES;
-    if (map_bytes > KEEL_OBS_SHM_MAX_BYTES) map_bytes = KEEL_OBS_SHM_MAX_BYTES;
-    if (map_bytes < sizeof(keel_obs_shm_header_t)) map_bytes = sizeof(keel_obs_shm_header_t);
-
-    int fd = -1;
-    int shared_ok = 0;
-    if (dir_path && file_path && keel_obs_verify_private_dir(dir_path) == 0) {
-        fd = open(file_path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-        if (fd >= 0) {
-            int falloc_rc = force_fallocate_fail ? ENOSPC : posix_fallocate(fd, 0, (off_t)map_bytes);
-            if (falloc_rc == 0) {
-                void* p = mmap(NULL, map_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-                if (p != MAP_FAILED) {
-                    out->hdr = (keel_obs_shm_header_t*)p;
-                    out->mapped_bytes = map_bytes;
-                    out->fd = fd;
-                    out->recovery_class = KEEL_OBS_RECOVERY_POSTMORTEM_SHM;
-                    out->is_shared_file = 1u;
-                    shared_ok = 1;
-                }
-            }
-            if (!shared_ok) {
-                close(fd);
-                unlink(file_path);
-                fd = -1;
-            }
-        }
-    }
-
-    if (!shared_ok) {
-        /* Honest fallback to MAP_PRIVATE | MAP_ANON so K8s /dev/shm exhaustion never causes SIGBUS. */
-        void* p = mmap(NULL, map_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-        if (p == MAP_FAILED) return -1;
-        out->hdr = (keel_obs_shm_header_t*)p;
-        out->mapped_bytes = map_bytes;
-        out->fd = -1;
-        out->recovery_class = KEEL_OBS_RECOVERY_RUNNING_SNAPSHOT;
-        out->is_shared_file = 0u;
-    }
-
-    uint8_t compiled_opt =
-#if defined(__OPTIMIZE__)
-        2u;
-#else
-        0u;
-#endif
-    keel_obs_populate_boot_contract_v1(&out->hdr->boot, compiled_opt, (uint8_t)out->recovery_class,
-                                       shared_ok, map_bytes, 0, 1u, 64u, 0u, 0u, -1);
-    out->hdr->magic = KEEL_OBS_SHM_MAGIC;
-    out->hdr->version = 1u;
-    out->hdr->restart_gen = restart_gen;
-    out->hdr->recovery_class = out->recovery_class;
-    out->hdr->capacity_slots = KEEL_OBS_SHM_EVENT_SLOTS;
-    atomic_store_explicit(&out->hdr->seqlock, 0u, memory_order_release);
-    atomic_store_explicit(&out->hdr->write_cursor, 0u, memory_order_release);
-    atomic_store_explicit(&out->hdr->dropped_events, 0u, memory_order_release);
-    atomic_store_explicit(&out->hdr->allocator_active_bytes, 0u, memory_order_relaxed);
-    atomic_store_explicit(&out->hdr->allocator_resident_bytes, 0u, memory_order_relaxed);
-    atomic_store_explicit(&out->hdr->allocator_fragmentation_bytes, 0u, memory_order_relaxed);
-    atomic_store_explicit(&out->hdr->unattributed_offheap_gap_bytes, 0u, memory_order_relaxed);
-    memset(&out->hdr->fatal_packet, 0, sizeof(out->hdr->fatal_packet));
-    g_keel_active_oob_shm = out;
-    return 0;
-}
-
-void keel_obs_shm_oob_publish_event(keel_obs_shm_oob_handle_t* h, const keel_obs_shm_event64_t* ev) {
-    if (!h || !h->hdr || !ev) return;
-    /* Host treats SHM as write-only output surface: never trust read-back offsets as pointers. */
-    uint64_t seq = atomic_load_explicit(&h->hdr->seqlock, memory_order_relaxed);
-    atomic_store_explicit(&h->hdr->seqlock, seq + 1u, memory_order_release);
-    uint64_t idx = atomic_fetch_add_explicit(&h->hdr->write_cursor, 1u, memory_order_relaxed);
-    keel_obs_shm_event64_t slot = *ev;
-    slot.seq = idx + 1u;
-    h->hdr->ring[idx % KEEL_OBS_SHM_EVENT_SLOTS] = slot;
-    atomic_store_explicit(&h->hdr->seqlock, seq + 2u, memory_order_release);
-}
-
-/* Supports KEEL_OBS_TRAP_ARITH_OVERFLOW and KEEL_OBS_TRAP_INVARIANT_VIOLATION */
-void keel_obs_shm_oob_record_fatal_trap(keel_obs_shm_oob_handle_t* h, uint32_t trap_kind,
-                                        uint32_t site_id, uint64_t mono_ns,
-                                        uint64_t task_id_gen, uint64_t lhs_val, uint64_t rhs_val) {
-    if (!h || !h->hdr) return;
-    uint64_t seq = atomic_load_explicit(&h->hdr->seqlock, memory_order_relaxed);
-    atomic_store_explicit(&h->hdr->seqlock, seq + 1u, memory_order_release);
-    h->hdr->fatal_packet.valid = 1u;
-    h->hdr->fatal_packet.trap_kind = trap_kind;
-    h->hdr->fatal_packet.site_id = site_id;
-    h->hdr->fatal_packet.active_site_id = site_id;
-    h->hdr->fatal_packet.restart_gen = h->hdr->restart_gen;
-    h->hdr->fatal_packet.mono_ns = mono_ns;
-    h->hdr->fatal_packet.task_id_gen = task_id_gen;
-    h->hdr->fatal_packet.lhs_val = lhs_val;
-    h->hdr->fatal_packet.rhs_val = rhs_val;
-    atomic_store_explicit(&h->hdr->seqlock, seq + 2u, memory_order_release);
-}
-
-void keel_obs_shm_oob_record_invariant_fatal(keel_obs_shm_oob_handle_t* h,
-                                             uint32_t active_site_id,
-                                             uint32_t build_id_fold32,
-                                             uint64_t chaos_seed,
-                                             uint64_t transcript_hash,
-                                             uint64_t lhs_val,
-                                             uint64_t rhs_val) {
-    if (!h || !h->hdr) return;
-    uint64_t seq = atomic_load_explicit(&h->hdr->seqlock, memory_order_relaxed);
-    atomic_store_explicit(&h->hdr->seqlock, seq + 1u, memory_order_release);
-    h->hdr->fatal_packet.valid = 1u;
-    h->hdr->fatal_packet.trap_kind = KEEL_OBS_TRAP_INVARIANT_VIOLATION;
-    h->hdr->fatal_packet.site_id = active_site_id;
-    h->hdr->fatal_packet.active_site_id = active_site_id;
-    h->hdr->fatal_packet.restart_gen = h->hdr->restart_gen;
-    h->hdr->fatal_packet.build_id_fold32 = build_id_fold32;
-    h->hdr->fatal_packet.chaos_seed = chaos_seed;
-    h->hdr->fatal_packet.transcript_hash = transcript_hash;
-    h->hdr->fatal_packet.lhs_val = lhs_val;
-    h->hdr->fatal_packet.rhs_val = rhs_val;
-    atomic_store_explicit(&h->hdr->seqlock, seq + 2u, memory_order_release);
-}
-
-void keel_obs_record_global_invariant_fatal(uint32_t active_site_id, uint32_t build_id_fold32,
-                                            uint64_t chaos_seed, uint64_t transcript_hash,
-                                            uint64_t lhs_val, uint64_t rhs_val) {
-    if (g_keel_active_oob_shm) {
-        keel_obs_shm_oob_record_invariant_fatal(g_keel_active_oob_shm, active_site_id,
-                                                build_id_fold32, chaos_seed, transcript_hash,
-                                                lhs_val, rhs_val);
-    }
-}
-
-/* R-Frag: Low-frequency (250ms-1s) background allocator fragmentation update (0 fast-path CAS). */
-void keel_obs_shm_oob_sample_allocator_frag(keel_obs_shm_oob_handle_t* h,
-                                            const uint64_t* thread_active_ledgers,
-                                            const uint64_t* thread_resident_ledgers,
-                                            size_t thread_count) {
-    if (!h || !h->hdr) return;
-    uint64_t active_sum = 0u;
-    uint64_t resident_sum = 0u;
-    for (size_t i = 0; i < thread_count; ++i) {
-        if (thread_active_ledgers) active_sum += thread_active_ledgers[i];
-        if (thread_resident_ledgers) resident_sum += thread_resident_ledgers[i];
-    }
-    uint64_t frag = resident_sum > active_sum ? (resident_sum - active_sum) : 0u;
-    atomic_store_explicit(&h->hdr->allocator_active_bytes, active_sum, memory_order_relaxed);
-    atomic_store_explicit(&h->hdr->allocator_resident_bytes, resident_sum, memory_order_relaxed);
-    atomic_store_explicit(&h->hdr->allocator_fragmentation_bytes, frag, memory_order_release);
-}
-
-int keel_obs_shm_oob_read_ro(const char* file_path, keel_obs_shm_fatal_v1_t* out_fatal,
-                             uint64_t* out_committed_count, uint32_t* out_restart_gen) {
-    if (!file_path) return -1;
-    int fd = open(file_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    if (fd < 0) return -1;
-    struct stat st;
-    if (fstat(fd, &st) != 0 || (size_t)st.st_size < sizeof(keel_obs_shm_header_t)) {
-        close(fd);
-        return -1;
-    }
-    const void* p = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_SHARED, fd, 0);
-    close(fd);
-    if (p == MAP_FAILED) return -1;
-    const keel_obs_shm_header_t* hdr = (const keel_obs_shm_header_t*)p;
-    int ok = -1;
-    for (int tries = 0; tries < 8; ++tries) {
-        uint64_t s1 = atomic_load_explicit(&hdr->seqlock, memory_order_acquire);
-        if (s1 & 1u) continue; /* writer active; retry tear-free read */
-        if (hdr->magic != KEEL_OBS_SHM_MAGIC) break;
-        keel_obs_shm_fatal_v1_t fatal_copy = hdr->fatal_packet;
-        uint64_t count_copy = atomic_load_explicit(&hdr->write_cursor, memory_order_acquire);
-        uint32_t gen_copy = hdr->restart_gen;
-        uint64_t s2 = atomic_load_explicit(&hdr->seqlock, memory_order_acquire);
-        if (s1 == s2) {
-            if (out_fatal) *out_fatal = fatal_copy;
-            if (out_committed_count) *out_committed_count = count_copy;
-            if (out_restart_gen) *out_restart_gen = gen_copy;
-            ok = 0;
-            break;
-        }
-    }
-    munmap((void*)p, (size_t)st.st_size);
-    return ok;
-}
-
-void keel_obs_shm_oob_close(keel_obs_shm_oob_handle_t* h) {
-    if (!h) return;
-    if (g_keel_active_oob_shm == h) g_keel_active_oob_shm = NULL;
-    if (h->hdr && h->mapped_bytes > 0) munmap(h->hdr, h->mapped_bytes);
-    if (h->fd >= 0) close(h->fd);
-    memset(h, 0, sizeof(*h));
-    h->fd = -1;
-}
-#else
 int keel_obs_resolve_xdg_runtime_dir(char *out_dir, size_t cap) {
     (void)out_dir;
     (void)cap;
