@@ -1,0 +1,676 @@
+//! Pure-Kova Contract Expression Parser -> Exact SMT-LIB2 BitVector, Array & Bool Compiler.
+//!
+//! Compiles `@requires`, `@ensures`, `@loop_invariant`, `@decreases`, and `@model_invariant`
+//! annotations into exact 8/16/32/64-bit two's-complement SMT-LIB2 (`QF_ABV`) expressions.
+
+package kova_verify
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import json_ast.{str_byte, str_sub, str_trim, str_has_prefix}
+
+pub struct SmtVal {
+    pub expr: String,
+    pub ty: String,
+    pub bits: i64,
+    pub signed: bool,
+    pub is_bool: bool,
+    pub is_array: bool,
+}
+
+pub struct TypeMeta {
+    pub canonical: String,
+    pub bits: i64,
+    pub signed: bool,
+    pub is_bool: bool,
+    pub is_supported: bool,
+}
+
+pub struct SymEnv {
+    pub names: Vec[String],
+    pub vals: Vec[SmtVal],
+}
+
+pub fn sym_env_new() -> SymEnv {
+    return SymEnv {
+        names: Vec[String].create(),
+        vals: Vec[SmtVal].create(),
+    }
+}
+
+pub fn sym_env_clone(env: SymEnv) -> SymEnv {
+    let out = sym_env_new()
+    let mut i = 0
+    while i < env.names.len() {
+        out.names.push(env.names.index_get(i))
+        out.vals.push(env.vals.index_get(i))
+        i += 1
+    }
+    return out
+}
+
+pub fn sym_env_set(env: SymEnv, name: String, val: SmtVal) -> void {
+    let mut i = 0
+    while i < env.names.len() {
+        if env.names.index_get(i) == name {
+            let _u = env.vals.set(i, val)
+            return
+        }
+        i += 1
+    }
+    env.names.push(name)
+    env.vals.push(val)
+}
+
+pub fn sym_env_find(env: SymEnv, name: String) -> Option[SmtVal] {
+    let mut i = 0
+    while i < env.names.len() {
+        if env.names.index_get(i) == name {
+            return Some(env.vals.index_get(i))
+        }
+        i += 1
+    }
+    return None
+}
+
+pub fn sym_env_copy_prefix(dst: SymEnv, src: SymEnv, dst_prefix: String, src_prefix: String) -> void {
+    let tag = src_prefix + "."
+    let mut i = 0
+    let n = src.names.len()
+    while i < n {
+        let k = src.names.index_get(i)
+        if k == src_prefix {
+            sym_env_set(dst, dst_prefix, src.vals.index_get(i))
+        } else if str_has_prefix(k, tag) {
+            let suffix = str_sub(k, src_prefix.len, k.len)
+            sym_env_set(dst, dst_prefix + suffix, src.vals.index_get(i))
+        }
+        i += 1
+    }
+}
+
+pub fn resolve_machine_type(ty_raw: String) -> TypeMeta {
+    let ty = str_trim(ty_raw)
+    if ty == "bool" {
+        return TypeMeta { canonical: "bool", bits: 1, signed: false, is_bool: true, is_supported: true }
+    }
+    if ty == "i8" {
+        return TypeMeta { canonical: "i8", bits: 8, signed: true, is_bool: false, is_supported: true }
+    }
+    if ty == "i16" {
+        return TypeMeta { canonical: "i16", bits: 16, signed: true, is_bool: false, is_supported: true }
+    }
+    if ty == "i32" {
+        return TypeMeta { canonical: "i32", bits: 32, signed: true, is_bool: false, is_supported: true }
+    }
+    if ty == "i64" || ty == "isize" || ty == "TypedBuffer" || ty == "BytesWord" {
+        return TypeMeta { canonical: "i64", bits: 64, signed: true, is_bool: false, is_supported: true }
+    }
+    if ty == "u8" {
+        return TypeMeta { canonical: "u8", bits: 8, signed: false, is_bool: false, is_supported: true }
+    }
+    if ty == "u16" {
+        return TypeMeta { canonical: "u16", bits: 16, signed: false, is_bool: false, is_supported: true }
+    }
+    if ty == "u32" {
+        return TypeMeta { canonical: "u32", bits: 32, signed: false, is_bool: false, is_supported: true }
+    }
+    if ty == "u64" || ty == "usize" || str_has_prefix(ty, "ptr:") || str_has_prefix(ty, "*") {
+        return TypeMeta { canonical: "u64", bits: 64, signed: false, is_bool: false, is_supported: true }
+    }
+    if str_has_prefix(ty, "enum:") {
+        return TypeMeta { canonical: "i64", bits: 64, signed: true, is_bool: false, is_supported: true }
+    }
+    return TypeMeta { canonical: ty, bits: 0, signed: false, is_bool: false, is_supported: false }
+}
+
+pub fn meta_i64() -> TypeMeta {
+    return TypeMeta { canonical: "i64", bits: 64, signed: true, is_bool: false, is_supported: true }
+}
+
+pub fn meta_u64() -> TypeMeta {
+    return TypeMeta { canonical: "u64", bits: 64, signed: false, is_bool: false, is_supported: true }
+}
+
+pub fn smt_sort_for(tm: TypeMeta) -> String {
+    if tm.is_bool {
+        return "Bool"
+    }
+    return "(_ BitVec " + fmt_i64(tm.bits) + ")"
+}
+
+pub fn smt_bool(b: bool) -> SmtVal {
+    return SmtVal {
+        expr: if b { "true" } else { "false" },
+        ty: "bool",
+        bits: 1,
+        signed: false,
+        is_bool: true,
+        is_array: false,
+    }
+}
+
+pub fn smt_bool_expr(expr: String) -> SmtVal {
+    return SmtVal {
+        expr: expr,
+        ty: "bool",
+        bits: 1,
+        signed: false,
+        is_bool: true,
+        is_array: false,
+    }
+}
+
+pub fn smt_array_expr(expr: String, ty: String) -> SmtVal {
+    return SmtVal {
+        expr: expr,
+        ty: ty,
+        bits: 64,
+        signed: true,
+        is_bool: false,
+        is_array: true,
+    }
+}
+
+pub fn smt_bv_expr(expr: String, tm: TypeMeta) -> SmtVal {
+    return SmtVal {
+        expr: expr,
+        ty: tm.canonical,
+        bits: tm.bits,
+        signed: tm.signed,
+        is_bool: false,
+        is_array: false,
+    }
+}
+
+pub fn smt_bv_lit_decimal(dec_raw: String, tm: TypeMeta) -> SmtVal {
+    let t = str_trim(dec_raw)
+    if t.len > 0 && str_byte(t, 0) == 45 {
+        let mag = str_sub(t, 1, t.len)
+        return smt_bv_expr("(bvneg (_ bv" + mag + " " + fmt_i64(tm.bits) + "))", tm)
+    }
+    return smt_bv_expr("(_ bv" + t + " " + fmt_i64(tm.bits) + ")", tm)
+}
+
+pub fn smt_bv_zero(bits: i64, signed: bool) -> SmtVal {
+    let ty = if signed { "i" + fmt_i64(bits) } else { "u" + fmt_i64(bits) }
+    return SmtVal {
+        expr: "(_ bv0 " + fmt_i64(bits) + ")",
+        ty: ty,
+        bits: bits,
+        signed: signed,
+        is_bool: false,
+        is_array: false,
+    }
+}
+
+pub fn smt_signed_min_expr(bits: i64) -> String {
+    return "(bvshl (_ bv1 " + fmt_i64(bits) + ") (_ bv" + fmt_i64(bits - 1) + " " + fmt_i64(bits) + "))"
+}
+
+pub fn smt_signed_max_expr(bits: i64) -> String {
+    return "(bvnot " + smt_signed_min_expr(bits) + ")"
+}
+
+pub fn heap_data_region_expr(h_expr: String) -> String {
+    return "(bvadd (_ bv4294967296 64) (bvshl " + h_expr + " (_ bv20 64)))"
+}
+
+pub fn heap_slot_addr_expr(h_expr: String, idx_expr: String) -> String {
+    return "(bvadd " + heap_data_region_expr(h_expr) + " " + idx_expr + ")"
+}
+
+pub fn smt_cast_bv(src: SmtVal, dst: TypeMeta) -> SmtVal {
+    if dst.is_bool {
+        if src.is_bool {
+            return src
+        }
+        return smt_bool_expr("(not (= " + src.expr + " (_ bv0 " + fmt_i64(src.bits) + ")))")
+    }
+    if src.is_bool {
+        return smt_bv_expr("(ite " + src.expr + " (_ bv1 " + fmt_i64(dst.bits) + ") (_ bv0 " + fmt_i64(dst.bits) + "))", dst)
+    }
+    if src.bits == dst.bits {
+        return smt_bv_expr(src.expr, dst)
+    }
+    if dst.bits > src.bits {
+        let diff = dst.bits - src.bits
+        let op = if src.signed { "sign_extend" } else { "zero_extend" }
+        return smt_bv_expr("((_ " + op + " " + fmt_i64(diff) + ") " + src.expr + ")", dst)
+    }
+    return smt_bv_expr("((_ extract " + fmt_i64(dst.bits - 1) + " 0) " + src.expr + ")", dst)
+}
+
+pub fn pack_agg_to_word64(env: SymEnv, v: SmtVal) -> SmtVal {
+    if v.is_bool || v.bits > 0 {
+        return smt_cast_bv(v, meta_i64())
+    }
+    let tag = v.expr + "."
+    let mut acc = "(_ bv0 64)"
+    let mut k = 0
+    let mut i = 0
+    while i < env.names.len() {
+        let nm = env.names.index_get(i)
+        if str_has_prefix(nm, tag) {
+            let fv = env.vals.index_get(i)
+            if fv.is_bool || fv.bits > 0 {
+                let w = smt_cast_bv(fv, meta_i64()).expr
+                acc = "(bvadd (bvmul " + acc + " (_ bv131 64)) " + w + ")"
+                k += 1
+            }
+        }
+        i += 1
+    }
+    let _used = k
+    return smt_bv_expr(acc, meta_i64())
+}
+
+pub fn smt_align_pair(a: SmtVal, b: SmtVal) -> Vec[SmtVal] {
+    let out = Vec[SmtVal].create()
+    if a.is_bool || b.is_bool || (a.bits == b.bits && a.signed == b.signed) {
+        out.push(a)
+        out.push(b)
+        return out
+    }
+    if a.bits >= b.bits {
+        let m = TypeMeta { canonical: a.ty, bits: a.bits, signed: a.signed, is_bool: false, is_supported: true }
+        out.push(a)
+        out.push(smt_cast_bv(b, m))
+        return out
+    }
+    let m = TypeMeta { canonical: b.ty, bits: b.bits, signed: b.signed, is_bool: false, is_supported: true }
+    out.push(smt_cast_bv(a, m))
+    out.push(b)
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Contract Expression Tokenizer & Recursive-Descent Parser
+// ---------------------------------------------------------------------------
+
+fn is_ident_start(b: i64) -> bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+fn is_ident_cont(b: i64) -> bool {
+    return is_ident_start(b) || (b >= 48 && b <= 57) || b == 46
+}
+
+pub fn tokenize_contract(src: String) -> Result[Vec[String], String] {
+    let toks = Vec[String].create()
+    let mut i = 0
+    while i < src.len {
+        let b = str_byte(src, i)
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            i += 1
+        } else if i + 3 <= src.len && str_sub(src, i, i + 3) == "==>" {
+            toks.push("==>")
+            i += 3
+        } else if i + 2 <= src.len && (
+            str_sub(src, i, i + 2) == "&&" ||
+            str_sub(src, i, i + 2) == "||" ||
+            str_sub(src, i, i + 2) == "==" ||
+            str_sub(src, i, i + 2) == "!=" ||
+            str_sub(src, i, i + 2) == "<=" ||
+            str_sub(src, i, i + 2) == ">=" ||
+            str_sub(src, i, i + 2) == "<<" ||
+            str_sub(src, i, i + 2) == ">>"
+        ) {
+            toks.push(str_sub(src, i, i + 2))
+            i += 2
+        } else if b == 43 || b == 45 || b == 42 || b == 47 || b == 37 ||
+            b == 38 || b == 124 || b == 94 || b == 126 || b == 33 ||
+            b == 60 || b == 62 || b == 40 || b == 41 || b == 44 {
+            toks.push(str_sub(src, i, i + 1))
+            i += 1
+        } else if b >= 48 && b <= 57 {
+            let start = i
+            while i < src.len && str_byte(src, i) >= 48 && str_byte(src, i) <= 57 {
+                i += 1
+            }
+            toks.push(str_sub(src, start, i))
+        } else if is_ident_start(b) {
+            let start = i
+            i += 1
+            while i < src.len && is_ident_cont(str_byte(src, i)) {
+                i += 1
+            }
+            toks.push(str_sub(src, start, i))
+        } else {
+            return Err("unexpected token in contract: " + str_sub(src, i, src.len))
+        }
+    }
+    return Ok(toks)
+}
+
+fn c_peek(toks: Vec[String], cur: Vec[i64]) -> String {
+    let idx = cur.index_get(0)
+    if idx >= toks.len() {
+        return ""
+    }
+    return toks.index_get(idx)
+}
+
+fn c_next(toks: Vec[String], cur: Vec[i64]) -> String {
+    let idx = cur.index_get(0)
+    if idx >= toks.len() {
+        return ""
+    }
+    let _u = cur.set(0, idx + 1)
+    return toks.index_get(idx)
+}
+
+fn c_parse_imp(toks: Vec[String], cur: Vec[i64], env: SymEnv, old_env: SymEnv, def_meta: TypeMeta) -> Result[SmtVal, String] {
+    let mut lhs = try c_parse_or(toks, cur, env, old_env, def_meta)
+    while c_peek(toks, cur) == "==>" {
+        let _op = c_next(toks, cur)
+        let rhs = try c_parse_imp(toks, cur, env, old_env, def_meta)
+        lhs = smt_bool_expr("(=> " + lhs.expr + " " + rhs.expr + ")")
+    }
+    return Ok(lhs)
+}
+
+fn c_parse_or(toks: Vec[String], cur: Vec[i64], env: SymEnv, old_env: SymEnv, def_meta: TypeMeta) -> Result[SmtVal, String] {
+    let mut lhs = try c_parse_and(toks, cur, env, old_env, def_meta)
+    while c_peek(toks, cur) == "||" {
+        let _op = c_next(toks, cur)
+        let rhs = try c_parse_and(toks, cur, env, old_env, def_meta)
+        lhs = smt_bool_expr("(or " + lhs.expr + " " + rhs.expr + ")")
+    }
+    return Ok(lhs)
+}
+
+fn c_parse_and(toks: Vec[String], cur: Vec[i64], env: SymEnv, old_env: SymEnv, def_meta: TypeMeta) -> Result[SmtVal, String] {
+    let mut lhs = try c_parse_bitor(toks, cur, env, old_env, def_meta)
+    while c_peek(toks, cur) == "&&" {
+        let _op = c_next(toks, cur)
+        let rhs = try c_parse_bitor(toks, cur, env, old_env, def_meta)
+        lhs = smt_bool_expr("(and " + lhs.expr + " " + rhs.expr + ")")
+    }
+    return Ok(lhs)
+}
+
+fn c_parse_bitor(toks: Vec[String], cur: Vec[i64], env: SymEnv, old_env: SymEnv, def_meta: TypeMeta) -> Result[SmtVal, String] {
+    let mut lhs = try c_parse_bitxor(toks, cur, env, old_env, def_meta)
+    while c_peek(toks, cur) == "|" {
+        let _op = c_next(toks, cur)
+        let rhs = try c_parse_bitxor(toks, cur, env, old_env, def_meta)
+        let pair = smt_align_pair(lhs, rhs)
+        let a = pair.index_get(0)
+        let b = pair.index_get(1)
+        let m = TypeMeta { canonical: a.ty, bits: a.bits, signed: a.signed, is_bool: false, is_supported: true }
+        lhs = smt_bv_expr("(bvor " + a.expr + " " + b.expr + ")", m)
+    }
+    return Ok(lhs)
+}
+
+fn c_parse_bitxor(toks: Vec[String], cur: Vec[i64], env: SymEnv, old_env: SymEnv, def_meta: TypeMeta) -> Result[SmtVal, String] {
+    let mut lhs = try c_parse_bitand(toks, cur, env, old_env, def_meta)
+    while c_peek(toks, cur) == "^" {
+        let _op = c_next(toks, cur)
+        let rhs = try c_parse_bitand(toks, cur, env, old_env, def_meta)
+        let pair = smt_align_pair(lhs, rhs)
+        let a = pair.index_get(0)
+        let b = pair.index_get(1)
+        let m = TypeMeta { canonical: a.ty, bits: a.bits, signed: a.signed, is_bool: false, is_supported: true }
+        lhs = smt_bv_expr("(bvxor " + a.expr + " " + b.expr + ")", m)
+    }
+    return Ok(lhs)
+}
+
+fn c_parse_bitand(toks: Vec[String], cur: Vec[i64], env: SymEnv, old_env: SymEnv, def_meta: TypeMeta) -> Result[SmtVal, String] {
+    let mut lhs = try c_parse_cmp(toks, cur, env, old_env, def_meta)
+    while c_peek(toks, cur) == "&" {
+        let _op = c_next(toks, cur)
+        let rhs = try c_parse_cmp(toks, cur, env, old_env, def_meta)
+        let pair = smt_align_pair(lhs, rhs)
+        let a = pair.index_get(0)
+        let b = pair.index_get(1)
+        let m = TypeMeta { canonical: a.ty, bits: a.bits, signed: a.signed, is_bool: false, is_supported: true }
+        lhs = smt_bv_expr("(bvand " + a.expr + " " + b.expr + ")", m)
+    }
+    return Ok(lhs)
+}
+
+fn c_parse_cmp(toks: Vec[String], cur: Vec[i64], env: SymEnv, old_env: SymEnv, def_meta: TypeMeta) -> Result[SmtVal, String] {
+    let mut lhs = try c_parse_shift(toks, cur, env, old_env, def_meta)
+    while true {
+        let p = c_peek(toks, cur)
+        if p != "==" && p != "!=" && p != "<" && p != "<=" && p != ">" && p != ">=" {
+            break
+        }
+        let op = c_next(toks, cur)
+        let left_hint = if !lhs.is_bool && lhs.bits > 0 {
+            TypeMeta { canonical: lhs.ty, bits: lhs.bits, signed: lhs.signed, is_bool: false, is_supported: true }
+        } else {
+            def_meta
+        }
+        let rhs0 = try c_parse_shift(toks, cur, env, old_env, left_hint)
+        let lhs_n = if !lhs.is_bool && lhs.bits == 0 { pack_agg_to_word64(env, lhs) } else { lhs }
+        let rhs_n = if !rhs0.is_bool && rhs0.bits == 0 { pack_agg_to_word64(env, rhs0) } else { rhs0 }
+        let pair = smt_align_pair(lhs_n, rhs_n)
+        let a = pair.index_get(0)
+        let b = pair.index_get(1)
+        if op == "==" {
+            lhs = smt_bool_expr("(= " + a.expr + " " + b.expr + ")")
+        } else if op == "!=" {
+            lhs = smt_bool_expr("(not (= " + a.expr + " " + b.expr + "))")
+        } else if op == "<" {
+            let sop = if a.signed { "bvslt" } else { "bvult" }
+            lhs = smt_bool_expr("(" + sop + " " + a.expr + " " + b.expr + ")")
+        } else if op == "<=" {
+            let sop = if a.signed { "bvsle" } else { "bvule" }
+            lhs = smt_bool_expr("(" + sop + " " + a.expr + " " + b.expr + ")")
+        } else if op == ">" {
+            let sop = if a.signed { "bvsgt" } else { "bvugt" }
+            lhs = smt_bool_expr("(" + sop + " " + a.expr + " " + b.expr + ")")
+        } else {
+            let sop = if a.signed { "bvsge" } else { "bvuge" }
+            lhs = smt_bool_expr("(" + sop + " " + a.expr + " " + b.expr + ")")
+        }
+    }
+    return Ok(lhs)
+}
+
+fn c_parse_shift(toks: Vec[String], cur: Vec[i64], env: SymEnv, old_env: SymEnv, def_meta: TypeMeta) -> Result[SmtVal, String] {
+    let mut lhs = try c_parse_add(toks, cur, env, old_env, def_meta)
+    while c_peek(toks, cur) == "<<" || c_peek(toks, cur) == ">>" {
+        let op = c_next(toks, cur)
+        let left_hint = if !lhs.is_bool && lhs.bits > 0 {
+            TypeMeta { canonical: lhs.ty, bits: lhs.bits, signed: lhs.signed, is_bool: false, is_supported: true }
+        } else {
+            def_meta
+        }
+        let rhs = try c_parse_add(toks, cur, env, old_env, left_hint)
+        let pair = smt_align_pair(lhs, rhs)
+        let a = pair.index_get(0)
+        let b = pair.index_get(1)
+        let m = TypeMeta { canonical: a.ty, bits: a.bits, signed: a.signed, is_bool: false, is_supported: true }
+        if op == "<<" {
+            lhs = smt_bv_expr("(bvshl " + a.expr + " " + b.expr + ")", m)
+        } else {
+            let sop = if a.signed { "bvashr" } else { "bvlshr" }
+            lhs = smt_bv_expr("(" + sop + " " + a.expr + " " + b.expr + ")", m)
+        }
+    }
+    return Ok(lhs)
+}
+
+fn c_parse_add(toks: Vec[String], cur: Vec[i64], env: SymEnv, old_env: SymEnv, def_meta: TypeMeta) -> Result[SmtVal, String] {
+    let mut lhs = try c_parse_mul(toks, cur, env, old_env, def_meta)
+    while c_peek(toks, cur) == "+" || c_peek(toks, cur) == "-" {
+        let op = c_next(toks, cur)
+        let left_hint = if !lhs.is_bool && lhs.bits > 0 {
+            TypeMeta { canonical: lhs.ty, bits: lhs.bits, signed: lhs.signed, is_bool: false, is_supported: true }
+        } else {
+            def_meta
+        }
+        let rhs = try c_parse_mul(toks, cur, env, old_env, left_hint)
+        let pair = smt_align_pair(lhs, rhs)
+        let a = pair.index_get(0)
+        let b = pair.index_get(1)
+        let m = TypeMeta { canonical: a.ty, bits: a.bits, signed: a.signed, is_bool: false, is_supported: true }
+        let sop = if op == "+" { "bvadd" } else { "bvsub" }
+        lhs = smt_bv_expr("(" + sop + " " + a.expr + " " + b.expr + ")", m)
+    }
+    return Ok(lhs)
+}
+
+fn c_parse_mul(toks: Vec[String], cur: Vec[i64], env: SymEnv, old_env: SymEnv, def_meta: TypeMeta) -> Result[SmtVal, String] {
+    let mut lhs = try c_parse_unary(toks, cur, env, old_env, def_meta)
+    while c_peek(toks, cur) == "*" || c_peek(toks, cur) == "/" || c_peek(toks, cur) == "%" {
+        let op = c_next(toks, cur)
+        let left_hint = if !lhs.is_bool && lhs.bits > 0 {
+            TypeMeta { canonical: lhs.ty, bits: lhs.bits, signed: lhs.signed, is_bool: false, is_supported: true }
+        } else {
+            def_meta
+        }
+        let rhs = try c_parse_unary(toks, cur, env, old_env, left_hint)
+        let pair = smt_align_pair(lhs, rhs)
+        let a = pair.index_get(0)
+        let b = pair.index_get(1)
+        let m = TypeMeta { canonical: a.ty, bits: a.bits, signed: a.signed, is_bool: false, is_supported: true }
+        if op == "*" {
+            lhs = smt_bv_expr("(bvmul " + a.expr + " " + b.expr + ")", m)
+        } else if op == "/" {
+            let sop = if a.signed { "bvsdiv" } else { "bvudiv" }
+            lhs = smt_bv_expr("(" + sop + " " + a.expr + " " + b.expr + ")", m)
+        } else {
+            let sop = if a.signed { "bvsrem" } else { "bvurem" }
+            lhs = smt_bv_expr("(" + sop + " " + a.expr + " " + b.expr + ")", m)
+        }
+    }
+    return Ok(lhs)
+}
+
+fn c_parse_unary(toks: Vec[String], cur: Vec[i64], env: SymEnv, old_env: SymEnv, def_meta: TypeMeta) -> Result[SmtVal, String] {
+    let p = c_peek(toks, cur)
+    if p == "!" {
+        let _op = c_next(toks, cur)
+        let v = try c_parse_unary(toks, cur, env, old_env, def_meta)
+        return Ok(smt_bool_expr("(not " + v.expr + ")"))
+    }
+    if p == "~" {
+        let _op = c_next(toks, cur)
+        let v = try c_parse_unary(toks, cur, env, old_env, def_meta)
+        let m = TypeMeta { canonical: v.ty, bits: v.bits, signed: v.signed, is_bool: false, is_supported: true }
+        return Ok(smt_bv_expr("(bvnot " + v.expr + ")", m))
+    }
+    if p == "-" {
+        let _op = c_next(toks, cur)
+        let nxt = c_peek(toks, cur)
+        if nxt.len > 0 && str_byte(nxt, 0) >= 48 && str_byte(nxt, 0) <= 57 {
+            let lit = c_next(toks, cur)
+            return Ok(smt_bv_lit_decimal("-" + lit, def_meta))
+        }
+        let v = try c_parse_unary(toks, cur, env, old_env, def_meta)
+        let m = TypeMeta { canonical: v.ty, bits: v.bits, signed: v.signed, is_bool: false, is_supported: true }
+        return Ok(smt_bv_expr("(bvneg " + v.expr + ")", m))
+    }
+    return c_parse_primary(toks, cur, env, old_env, def_meta)
+}
+
+fn lookup_heap_arr(env: SymEnv, key: String, fallback: String) -> String {
+    if let Some(v) = sym_env_find(env, key) {
+        return v.expr
+    }
+    return fallback
+}
+
+fn c_parse_primary(toks: Vec[String], cur: Vec[i64], env: SymEnv, old_env: SymEnv, def_meta: TypeMeta) -> Result[SmtVal, String] {
+    let tok = c_next(toks, cur)
+    if tok == "" {
+        return Err("unexpected end of contract expression")
+    }
+    if tok == "(" {
+        let inner = try c_parse_imp(toks, cur, env, old_env, def_meta)
+        if c_next(toks, cur) != ")" {
+            return Err("expected ')' in contract expression")
+        }
+        return Ok(inner)
+    }
+    if tok == "true" {
+        return Ok(smt_bool(true))
+    }
+    if tok == "false" {
+        return Ok(smt_bool(false))
+    }
+    if str_byte(tok, 0) >= 48 && str_byte(tok, 0) <= 57 {
+        return Ok(smt_bv_lit_decimal(tok, def_meta))
+    }
+    if tok == "old" && c_peek(toks, cur) == "(" {
+        let _lp = c_next(toks, cur)
+        let inner = try c_parse_imp(toks, cur, old_env, old_env, def_meta)
+        if c_next(toks, cur) != ")" {
+            return Err("expected ')' after old(...)")
+        }
+        return Ok(inner)
+    }
+    if (tok == "buf_len" || tok == "buf_cap" || tok == "buf_alive") && c_peek(toks, cur) == "(" {
+        let _lp = c_next(toks, cur)
+        let h_val = try c_parse_imp(toks, cur, env, old_env, meta_i64())
+        if c_next(toks, cur) != ")" {
+            return Err("expected ')' after " + tok + "(...)")
+        }
+        let h64 = smt_cast_bv(h_val, meta_i64())
+        if tok == "buf_len" {
+            let arr = lookup_heap_arr(env, "__heap_len", "heap_len_0")
+            return Ok(smt_bv_expr("(select " + arr + " " + h64.expr + ")", meta_i64()))
+        }
+        if tok == "buf_cap" {
+            let arr = lookup_heap_arr(env, "__heap_cap", "heap_cap_0")
+            return Ok(smt_bv_expr("(select " + arr + " " + h64.expr + ")", meta_i64()))
+        }
+        let arr = lookup_heap_arr(env, "__heap_alive", "heap_alive_0")
+        return Ok(smt_bool_expr("(select " + arr + " " + h64.expr + ")"))
+    }
+    if (tok == "buf_at" || tok == "buf_init") && c_peek(toks, cur) == "(" {
+        let _lp = c_next(toks, cur)
+        let h_val = try c_parse_imp(toks, cur, env, old_env, meta_i64())
+        if c_next(toks, cur) != "," {
+            return Err("expected ',' in " + tok + "(handle, idx)")
+        }
+        let idx_val = try c_parse_imp(toks, cur, env, old_env, meta_i64())
+        if c_next(toks, cur) != ")" {
+            return Err("expected ')' after " + tok + "(handle, idx)")
+        }
+        let h64 = smt_cast_bv(h_val, meta_i64())
+        let i64v = smt_cast_bv(idx_val, meta_i64())
+        let addr = heap_slot_addr_expr(h64.expr, i64v.expr)
+        if tok == "buf_at" {
+            let arr = lookup_heap_arr(env, "__heap_mem", "heap_mem_0")
+            return Ok(smt_bv_expr("(select " + arr + " " + addr + ")", meta_i64()))
+        }
+        let arr = lookup_heap_arr(env, "__heap_init", "heap_init_0")
+        return Ok(smt_bool_expr("(select " + arr + " " + addr + ")"))
+    }
+    let cast_meta = resolve_machine_type(tok)
+    if cast_meta.is_supported && c_peek(toks, cur) == "(" {
+        let _lp = c_next(toks, cur)
+        let inner = try c_parse_imp(toks, cur, env, old_env, cast_meta)
+        if c_next(toks, cur) != ")" {
+            return Err("expected ')' after type cast")
+        }
+        return Ok(smt_cast_bv(inner, cast_meta))
+    }
+    if let Some(found) = sym_env_find(env, tok) {
+        return Ok(found)
+    }
+    return Err("unknown identifier in contract: `" + tok + "`")
+}
+
+pub fn compile_contract_expr(
+    raw_expr: String,
+    env: SymEnv,
+    old_env: SymEnv,
+    default_int_meta: TypeMeta,
+) -> Result[SmtVal, String] {
+    let toks = try tokenize_contract(raw_expr)
+    let cur = Vec[i64].create()
+    cur.push(0)
+    let val = try c_parse_imp(toks, cur, env, old_env, default_int_meta)
+    if cur.index_get(0) != toks.len() {
+        return Err("trailing tokens in contract expression: " + raw_expr)
+    }
+    return Ok(val)
+}

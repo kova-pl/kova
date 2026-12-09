@@ -3,6 +3,7 @@
 package std.math
 
 import std.collections.{VecDeque}
+import std.contracts.math.{requires, ensures, loop_invariant, decreases, proves, assumes, complexity, trusted}
 import std.fmt.{fmt_i64}
 import std.internal.rt.{keel_str_slice_cstr}
 
@@ -33,6 +34,8 @@ struct FloatBits {
     value: u64,
 }
 
+@trusted(reason: "8-byte IEEE-754 f64->u64 representation memcpy")
+@assumes(fact: "sizeof(FloatValue) == 8 && sizeof(FloatBits) == 8 && non_overlapping_slots")
 fn float_bits(value: f64) -> u64 {
     // Both structs have exactly one aligned 64-bit field. Copy the
     // representation so NaN class and payload can participate in ordering.
@@ -46,16 +49,26 @@ pub fn abs_f64(value: f64) -> f64 {
     return unsafe { fabs(value) }
 }
 
+@ensures(expr: "result >= 0")
+@ensures(expr: "(value == -9223372036854775807 - 1 ==> result == 9223372036854775807) && (value > -9223372036854775807 - 1 && value < 0 ==> result == -value) && (value >= 0 ==> result == value)")
+@proves(fact: "std.math.abs_i64: saturates_int64_min_without_signed_overflow")
+@complexity(steps: "O(1)", max_allocs: 0)
 pub fn abs_i64(value: i64) -> i64 {
     // |i64.MIN| is one past i64.MAX; saturate instead of wrapping.
     if value == -9223372036854775807 - 1 { return 9223372036854775807 }
     return if value < 0 { -value } else { value }
 }
 
+@ensures(expr: "result <= a && result <= b && (result == a || result == b)")
+@proves(fact: "std.math.min_i64: exact_greatest_lower_bound")
+@complexity(steps: "O(1)", max_allocs: 0)
 pub fn min_i64(a: i64, b: i64) -> i64 {
     return if a < b { a } else { b }
 }
 
+@ensures(expr: "result >= a && result >= b && (result == a || result == b)")
+@proves(fact: "std.math.max_i64: exact_least_upper_bound")
+@complexity(steps: "O(1)", max_allocs: 0)
 pub fn max_i64(a: i64, b: i64) -> i64 {
     return if a > b { a } else { b }
 }
@@ -129,6 +142,11 @@ pub fn max_f64(a: f64, b: f64) -> f64 {
     return unsafe { fmax(a, b) }
 }
 
+@requires(expr: "lower <= upper")
+@ensures(expr: "result >= lower && result <= upper")
+@ensures(expr: "(value < lower ==> result == lower) && (value > upper ==> result == upper) && (value >= lower && value <= upper ==> result == value)")
+@proves(fact: "std.math.clamp_i64: interval_projection_total")
+@complexity(steps: "O(1)", max_allocs: 0)
 pub fn clamp_i64(value: i64, lower: i64, upper: i64) -> i64 {
     assert_eq(if lower <= upper { 1 } else { 0 }, 1)
     if value < lower {
@@ -139,6 +157,9 @@ pub fn clamp_i64(value: i64, lower: i64, upper: i64) -> i64 {
 
 @pure
 @no_alloc
+@ensures(expr: "(value >= 0 ==> result == u64(value)) && (value == -9223372036854775807 - 1 ==> result == u64(9223372036854775808)) && (value < 0 && value > -9223372036854775807 - 1 ==> result == u64(-value))")
+@proves(fact: "std.math.unsigned_magnitude: exact_u64_abs_including_i64_min")
+@complexity(steps: "O(1)", max_allocs: 0)
 fn unsigned_magnitude(value: i64) -> u64 {
     return if value < 0 { builtin.bitcast[u64](-(value + 1)) + 1 } else { builtin.bitcast[u64](value) }
 }
@@ -146,6 +167,11 @@ fn unsigned_magnitude(value: i64) -> u64 {
 // An unsigned result represents gcd(i64.MIN, 0) exactly.
 @pure
 @no_alloc
+@ensures(expr: "((a == 0 && b == 0) ==> result == u64(0)) && ((a != 0 || b != 0) ==> result > u64(0))")
+@loop_invariant(expr: "((a == 0 && b == 0) ==> (x == u64(0) && y == u64(0))) && ((a != 0 || b != 0) ==> (x > u64(0) || y > u64(0)))")
+@decreases(measure: "y")
+@proves(fact: "std.math.gcd_i64: euclid_terminates_and_never_divides_by_zero")
+@complexity(steps: "O(log(min(|a|,|b|)))", max_allocs: 0)
 pub fn gcd_i64(a: i64, b: i64) -> u64 {
     let mut x = unsigned_magnitude(a)
     let mut y = unsigned_magnitude(b)

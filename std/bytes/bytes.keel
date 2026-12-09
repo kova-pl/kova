@@ -2,6 +2,8 @@
 
 package std.bytes
 
+import std.contracts.math.{requires, ensures, proves, complexity}
+
 import std.internal.rt
 
 // The evacuation intrinsic reads the first field as a runtime ABI word.
@@ -79,6 +81,8 @@ impl Bytes {
     }
 
     // Borrow for a runtime call. The buffer must outlive the call.
+    @ensures(expr: "result == self.handle")
+    @complexity(steps: "O(1)", max_allocs: 0)
     pub fn runtime_handle(self) -> i64 {
         return self.handle
     }
@@ -93,6 +97,10 @@ impl Bytes {
     // Publish a length within the existing capacity. Newly allocated capacity
     // is zero-initialized, so set_len never exposes uninitialized memory:
     // unwritten bytes read as zero, while bytes previously written remain visible.
+    @requires(expr: "buf_alive(self.handle) && length >= 0 && length <= buf_cap(self.handle)")
+    @ensures(expr: "buf_len(self.handle) == length && buf_cap(self.handle) == old(buf_cap(self.handle))")
+    @proves(fact: "std.bytes.Bytes.set_len: zero_init_capacity_commit_within_bounds")
+    @complexity(steps: "O(1)", max_allocs: 0)
     pub fn set_len(self, length: i64) -> void {
         unsafe { keel_bytes_commit(self.handle, length) }
     }
@@ -102,17 +110,28 @@ impl Bytes {
     pub fn is_empty(self) -> bool { return self.len() == 0 }
     pub fn is_arena_backed(self) -> bool { return unsafe { keel_bytes_is_arena_backed(self.handle) } == 1 }
 
+    @requires(expr: "buf_alive(self.handle)")
+    @ensures(expr: "buf_len(self.handle) == 0 && buf_cap(self.handle) == old(buf_cap(self.handle))")
+    @complexity(steps: "O(1)", max_allocs: 0)
     pub fn clear(self) -> void {
         unsafe { keel_bytes_clear(self.handle) }
     }
 
     // Ensure room for extra bytes beyond the current length.
+    @requires(expr: "buf_alive(self.handle) && extra <= 524288")
+    @ensures(expr: "(extra < 0 ==> !result.is_ok) && (result.is_ok ==> (buf_len(self.handle) == old(buf_len(self.handle)) && buf_cap(self.handle) >= old(buf_len(self.handle)) + extra))")
+    @proves(fact: "std.bytes.Bytes.reserve: capacity_covers_len_plus_extra_without_data_loss")
+    @complexity(steps: "O(N)_on_realloc", max_allocs: 1)
     pub fn reserve(self, extra: i64) -> Result[void, BytesErr] {
         if extra < 0 { return Err(BytesErr.InvalidCapacity) }
         if unsafe { keel_bytes_reserve(self.handle, extra) } == 0 { return Err(BytesErr.OutOfMemory) }
         return Ok(void)
     }
 
+    @requires(expr: "buf_alive(self.handle) && buf_len(self.handle) < 524288")
+    @ensures(expr: "(result.is_ok ==> (buf_len(self.handle) == old(buf_len(self.handle)) + 1 && buf_cap(self.handle) >= buf_len(self.handle) && buf_at(self.handle, old(buf_len(self.handle))) == i64(byte))) && (!result.is_ok ==> buf_len(self.handle) == old(buf_len(self.handle)))")
+    @proves(fact: "std.bytes.Bytes.push_byte: atomic_append_or_unchanged_on_oom")
+    @complexity(steps: "O(1)_amortized", max_allocs: 1)
     pub fn push_byte(self, byte: u8) -> Result[void, BytesErr] {
         if unsafe { keel_bytes_push(self.handle, builtin.to[i64](byte)) } == 0 { return Err(BytesErr.OutOfMemory) }
         return Ok(void)
@@ -188,6 +207,10 @@ impl Bytes {
         return self.to_str()
     }
 
+    @requires(expr: "self.handle == 0 || buf_alive(self.handle)")
+    @ensures(expr: "self.handle != 0 ==> !buf_alive(self.handle)")
+    @proves(fact: "std.bytes.Bytes.destroy: single_release_no_double_free")
+    @complexity(steps: "O(1)", max_allocs: 0)
     pub fn destroy(self) -> void {
         unsafe { keel_bytes_destroy(self.handle) }
     }

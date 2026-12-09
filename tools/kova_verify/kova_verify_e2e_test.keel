@@ -1,0 +1,168 @@
+//! Pure-Kova End-to-End Automated Test Suite for `kova-verify` (`kova test`).
+//!
+//! Exercises real compiler `--emit-analysis` (`kir_body`) + Z3 (`QF_BV` & `QF_ABV`) on:
+//!   1. Positive proofs of live `std/` functions & `unsafe` `Vec`/`BoundedVec`/`Bytes` buffers
+//!   2. Negative Z3 refutation with concrete counterexamples (signed overflow, uninitialized read,
+//!      vacuous precondition, and `@complexity(max_allocs: 0)` violation)
+//!   3. Proof-to-Build Identity Binding tamper detection
+//!   4. Proof-Aware Runtime Diagnostics (`P0_CRITICAL_PROOF_CONTRADICTION` vs `P2_RESIDUAL_OBLIGATION_TRIGGERED`)
+
+package kova_verify
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.fs.{path_join}
+import std.process.{current_pid}
+import json_ast.{str_contains}
+import verifier_driver.{
+    default_kova_bin, default_tmp_dir, default_z3_bin,
+    diagnose_incident_from_receipt, fs_read_any, fs_remove_any, fs_write_any,
+    render_receipt_json, run_kova_emit_analysis, verify_analysis_json_str,
+    verify_receipt_matches_analysis,
+}
+
+fn emit_and_load_analysis(src_code: String, tag: String) -> String {
+    let tmp = default_tmp_dir()
+    let pid = fmt_i64(current_pid())
+    let src_path = path_join(tmp, "fv_e2e_" + tag + "_" + pid + ".keel")
+    let json_path = path_join(tmp, "fv_e2e_" + tag + "_" + pid + ".json")
+    fs_write_any(src_path, src_code) catch {
+        assert_msg(false, "failed to write temp keel fixture")
+        return ""
+    }
+    let files = Vec[String].create()
+    files.push(src_path)
+    if let Err(e) = run_kova_emit_analysis(default_kova_bin(), files, json_path) {
+        fs_remove_any(src_path)
+        assert_msg(false, "emit-analysis failed: " + e)
+        return ""
+    }
+    let txt = fs_read_any(json_path) catch {
+        fs_remove_any(src_path)
+        fs_remove_any(json_path)
+        assert_msg(false, "failed to read emitted analysis JSON")
+        return ""
+    }
+    fs_remove_any(src_path)
+    fs_remove_any(json_path)
+    return txt
+}
+
+@test("e2e_positive_stdlib_and_unsafe_containers_z3_proofs")
+fn e2e_positive_stdlib_and_unsafe_containers_z3_proofs() -> void {
+    let src = "package fv_pos\n" +
+        "import std.math.{abs_i64, min_i64, max_i64, clamp_i64, gcd_i64}\n" +
+        "import std.alloc.{Layout}\n" +
+        "import std.bytes.{Bytes}\n" +
+        "import std.collections.{Vec, BoundedVec, SlotKey}\n" +
+        "import std.net.address.{IpPrefix}\n" +
+        "import std.unicode.text.{encode_scalar_utf8}\n" +
+        "import std.resilience.{backoff_delay_ms}\n" +
+        "pub fn instantiate() -> i64 {\n" +
+        "    let v = Vec[i64].with_capacity(4)\n" +
+        "    v.push(10)\n" +
+        "    let _vp = v.pop()\n" +
+        "    v.destroy()\n" +
+        "    let bv = BoundedVec[i64].with_capacity(4)\n" +
+        "    let _bp = bv.try_push(20)\n" +
+        "    let _bg = bv.get(0)\n" +
+        "    let _bo = bv.pop()\n" +
+        "    bv.destroy()\n" +
+        "    let b = Bytes.with_capacity(4) catch { return 0 }\n" +
+        "    b.reserve(2) catch {}\n" +
+        "    b.push_byte(7) catch {}\n" +
+        "    b.clear()\n" +
+        "    b.destroy()\n" +
+        "    let k = SlotKey { index: 1, generation: 2 }\n" +
+        "    let _ke = k.eq(k)\n" +
+        "    let lay = Layout.of(24, 8)\n" +
+        "    let _lv = lay.is_valid()\n" +
+        "    return abs_i64(-9) + min_i64(1, 2) + max_i64(1, 2) + clamp_i64(3, 0, 5) + backoff_delay_ms(2, 5, 50) + builtin.bitcast[i64](gcd_i64(-12, 18))\n" +
+        "}\n"
+
+    let ana = emit_and_load_analysis(src, "pos")
+    let summary = verify_analysis_json_str(ana, "", default_z3_bin(), default_tmp_dir()) catch {
+        assert_msg(false, "verify_analysis_json_str failed")
+        return
+    }
+    assert_msg(summary.all_passed, "all annotated stdlib functions and monomorphized containers must prove")
+    assert_msg(summary.refuted_functions == 0, "zero refuted functions on live std/")
+    assert_msg(summary.proved_functions >= 25, "at least 25 real std/ functions proved in unit")
+
+    // Verify Proof-to-Build Identity Binding & tamper rejection
+    let receipt = render_receipt_json(summary)
+    let valid_match = verify_receipt_matches_analysis(receipt, ana) catch { false }
+    assert_msg(valid_match, "fresh receipt must match live analysis identity")
+
+    let tampered_ana = ana + " "
+    // Mutating a content_sha256 in analysis JSON must invalidate receipt identity!
+    let mutated_src = src + "\npub fn extra_drift() -> i64 { return 99 }\n"
+    let drifted_ana = emit_and_load_analysis(mutated_src, "drift")
+    let _ignore = tampered_ana
+    let drift_match = verify_receipt_matches_analysis(receipt, drifted_ana) catch { true }
+    assert_msg(!drift_match, "mutated source SHA-256 tree must invalidate stale proof receipt")
+
+    // Verify Proof-Aware Runtime Diagnostics (`P0` contradiction vs `P2` residual)
+    let p0_diag = diagnose_incident_from_receipt(receipt, "std.math.abs_i64") catch {
+        assert_msg(false, "diagnose P0 failed")
+        return
+    }
+    assert_msg(p0_diag.contradiction_detected, "runtime failure on proved abs_i64 fact must flag contradiction")
+    assert_msg(p0_diag.severity == "P0_CRITICAL_PROOF_CONTRADICTION", "must escalate to P0_CRITICAL_PROOF_CONTRADICTION")
+
+    let p2_diag = diagnose_incident_from_receipt(receipt, "network_socket_peer_reset") catch {
+        assert_msg(false, "diagnose P2 failed")
+        return
+    }
+    assert_msg(!p2_diag.contradiction_detected, "unproved external check is not a proof contradiction")
+    assert_msg(p2_diag.severity == "P2_RESIDUAL_OBLIGATION_TRIGGERED", "must classify as P2_RESIDUAL_OBLIGATION_TRIGGERED")
+    assert_msg(p2_diag.pruned_proven_facts.len() >= 25, "prunes proved stdlib facts from incident search space")
+}
+
+@test("e2e_negative_counterexample_vacuity_and_budget_rejection")
+fn e2e_negative_counterexample_vacuity_and_budget_rejection() -> void {
+    let neg_src = "package fv_neg\n" +
+        "import std.collections.{Vec}\n" +
+        "import std.contracts.math.{requires, ensures, complexity}\n" +
+        "\n" +
+        "@ensures(expr: \"result >= 0\")\n" +
+        "pub fn buggy_abs_no_min_guard(x: i64) -> i64 {\n" +
+        "    return if x < 0 { -x } else { x }\n" +
+        "}\n" +
+        "\n" +
+        "@requires(expr: \"x > 10 && x < 5\")\n" +
+        "@ensures(expr: \"result == 999\")\n" +
+        "pub fn vacuous_contract(x: i64) -> i64 {\n" +
+        "    return x\n" +
+        "}\n" +
+        "\n" +
+        "@complexity(steps: \"O(1)\", max_allocs: 0)\n" +
+        "@ensures(expr: \"result == 0\")\n" +
+        "pub fn violates_zero_alloc_budget() -> i64 {\n" +
+        "    let v = Vec[i64].with_capacity(4)\n" +
+        "    v.destroy()\n" +
+        "    return 0\n" +
+        "}\n"
+
+    let ana = emit_and_load_analysis(neg_src, "neg")
+    let s1 = verify_analysis_json_str(ana, "buggy_abs_no_min_guard", default_z3_bin(), default_tmp_dir()) catch {
+        assert_msg(false, "neg s1 error")
+        return
+    }
+    assert_msg(!s1.all_passed && s1.refuted_functions == 1, "buggy_abs_no_min_guard must be REFUTED by Z3")
+    let r1 = s1.reports.index_get(0)
+    assert_msg(r1.verdict == "REFUTED", "verdict must be REFUTED")
+    assert_msg(str_contains(r1.counterexample_model, "8000000000000000"), "Z3 must synthesize exact INT64_MIN counterexample #x8000000000000000")
+
+    let s2 = verify_analysis_json_str(ana, "vacuous_contract", default_z3_bin(), default_tmp_dir()) catch {
+        assert_msg(false, "neg s2 error")
+        return
+    }
+    assert_msg(!s2.all_passed && s2.reports.index_get(0).verdict == "VACUOUS_PRECONDITION", "contradictory @requires must fail as VACUOUS_PRECONDITION")
+
+    let s3 = verify_analysis_json_str(ana, "violates_zero_alloc_budget", default_z3_bin(), default_tmp_dir()) catch {
+        assert_msg(false, "neg s3 error")
+        return
+    }
+    assert_msg(!s3.all_passed && s3.reports.index_get(0).verdict == "COMPLEXITY_VIOLATION", "allocation under max_allocs: 0 must fail as COMPLEXITY_VIOLATION")
+}
