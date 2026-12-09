@@ -670,7 +670,9 @@ def test_check_snapshot_cache(work, env):
     report, = (cache / "frontend-v1/check-reports").glob("*/*.kchk")
     original = report.read_bytes()
     assert original.startswith(b"KCHK\x01\x01\0\0"), original[:16]
-    report.write_bytes(original[:-1])
+    truncated = report.with_suffix(".truncated")
+    truncated.write_bytes(original[:-1])
+    truncated.replace(report)
     recovered = run(command, work, env)
     assert "invalid frontend check snapshot; rechecking" in recovered.stderr, recovered.stderr
     assert recovered.stdout == cold.stdout
