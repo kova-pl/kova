@@ -279,21 +279,26 @@ fn kir_verify_callable(ty: String) -> KirVerifySignature {
     return KirVerifySignature { result: str_slice(ty, i + 2, str_len(ty)), params: params }
 }
 
-fn kir_verify_entry(w: KirVerifyWalk, target: String, signature: KirVerifySignature, has_env: bool) {
+fn kir_verify_entry(w: KirVerifyWalk, target: String, signature: KirVerifySignature, environment: String) {
     let id = sym_index_find(w.functions, target)
     if id < 0 {
         kir_verify_problem(w, "undefined closure entry '" + target + "'")
         return
     }
     let actual = w.signatures.index_get(id)
-    let skip = if has_env { 1 } else { 0 }
+    let skip = if environment != "" { 1 } else { 0 }
     if svec_len(actual.params) != svec_len(signature.params) + skip {
         kir_verify_problem(w, "wrong parameter count for closure entry '" + target + "'")
         return
     }
     kir_verify_check_type(w, signature.result, actual.result, "closure entry result")
-    if has_env && !str_starts_with(svec_get(actual.params, 0), "ref:") {
-        kir_verify_problem(w, "closure environment parameter requires a managed reference")
+    if skip == 1 {
+        let expected = svec_get(actual.params, 0)
+        if !str_starts_with(expected, "ref:") || !str_starts_with(environment, "ref:") {
+            kir_verify_problem(w, "closure environment requires a managed reference")
+        } else {
+            kir_verify_check_type(w, expected, environment, "closure environment type")
+        }
     }
     let mut i = 0
     while i < svec_len(signature.params) {
@@ -538,8 +543,12 @@ fn kir_verify_operation(w: KirVerifyWalk, form: SnapshotForm, head: String, firs
             let kind = if str_eq(head, "FN_ADDR") { "fnptr:" } else { "closure:" }
             if !str_starts_with(result.ty, kind) {
                 kir_verify_problem(w, "invalid callable representation for " + head)
+            } else if values.len() > (if str_eq(head, "CLOSURE") { 1 } else { 0 }) {
+                kir_verify_problem(w, "wrong operand count for " + head)
+            } else if values.len() == 1 && a.ty == "" {
+                kir_verify_problem(w, "unknown closure environment type")
             } else {
-                kir_verify_entry(w, body_token(form, operand_start), kir_verify_callable(result.ty), values.len() != 0)
+                kir_verify_entry(w, body_token(form, operand_start), kir_verify_callable(result.ty), a.ty)
             }
         }
         if str_eq(head, "ifexpr") && values.len() == 3 {
