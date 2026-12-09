@@ -9,6 +9,8 @@ import lexer
 import snapshot_forms
 import target_layout
 import bmeta
+import kir_lines
+import std.collections.{Vec}
 
 
 const ANALYSIS_CALL: i64 = 1
@@ -54,7 +56,7 @@ fn analysis_sites(st: CompilerState, scope: i64) -> i64 {
     return if sites < 0 { 0 } else { sites }
 }
 
-fn analysis_index(st: CompilerState, kir: String) -> AnalysisIndex {
+fn analysis_index(st: CompilerState, kir: Vec[String]) -> AnalysisIndex {
     let index = AnalysisIndex {
         files: sym_index_new(), used_files: ivec_new(), used_packages: sym_index_new(),
         types: ivec_new(), type_index: sym_index_new(), nominal_names: sym_index_new(),
@@ -90,36 +92,24 @@ fn analysis_index(st: CompilerState, kir: String) -> AnalysisIndex {
     return index
 }
 
-fn analysis_index_bodies(index: i64, kir: String) {
-    let len = str_len(kir)
-    let mut line = 0
+fn analysis_index_bodies(index: i64, kir: Vec[String]) {
     let mut first = -1
     let mut name = ""
-    let mut i = 0
-    while i < len {
-        if scan_at(kir, len, i) == 10 {
-            if first < 0 && i - line > 3 &&
-                scan_at(kir, len, line) == 70 && scan_at(kir, len, line + 1) == 78 && scan_at(kir, len, line + 2) == 32 {
-                let mut end = line + 3
-                let link = buf_new()
-                while end < i && scan_at(kir, len, end) != 32 {
-                    buf_push_byte(link, scan_at(kir, len, end))
-                    end += 1
-                }
-                name = buf_as_str(link)
-                first = line
-            } else if first >= 0 && i - line == 5 && scan_at(kir, len, line) == 69 &&
-                scan_at(kir, len, line + 1) == 78 && scan_at(kir, len, line + 2) == 68 &&
-                scan_at(kir, len, line + 3) == 70 && scan_at(kir, len, line + 4) == 78 {
-                let range = ivec_new()
-                let _first = ivec_push(range, first)
-                let _last = ivec_push(range, line)
-                sym_index_insert(index, name, range)
-                first = -1
-            }
-            line = i + 1
+    for i in 0..kir.len() {
+        let line = kir.index_get(i)
+        let length = str_len(line)
+        if first < 0 && length > 3 && str_starts_with(line, "FN ") {
+            let mut end = 3
+            while end < length && str_at(line, end) != 32 { end += 1 }
+            name = str_slice(line, 3, end)
+            first = i
+        } else if first >= 0 && str_eq(line, "ENDFN") {
+            let range = ivec_new()
+            let _first = ivec_push(range, first)
+            let _last = ivec_push(range, i)
+            sym_index_insert(index, name, range)
+            first = -1
         }
-        i += 1
     }
 }
 
@@ -355,29 +345,21 @@ fn analysis_term(st: CompilerState, index: AnalysisIndex, out: i64, form: Snapsh
     buf_push_byte(out, 93)
 }
 
-fn analysis_body(st: CompilerState, index: AnalysisIndex, kir: String, link: String) -> String {
+fn analysis_body(st: CompilerState, index: AnalysisIndex, kir: Vec[String], link: String) -> String {
     let range = sym_index_find(index.bodies, link)
     if range < 0 { return "null" }
-    let text = str_slice(kir, ivec_get(range, 0), ivec_get(range, 1))
-    let len = str_len(text)
     let out = buf_new()
     buf_push_byte(out, 91)
-    let mut first = 0
-    let mut i = 0
     let mut any = false
-    while i < len {
-        if unsafe { keel_str_byte_at_known(text, len, i) } == 10 {
-            if i > first && unsafe { keel_str_byte_at_known(text, len, first) } != 59 {
-                let form = snapshot_form(str_slice(text, first, i))
-                if form.valid {
-                    if any { buf_push_byte(out, 44) }
-                    any = true
-                    analysis_term(st, index, out, form, 0, svec_len(form.tokens))
-                }
-            }
-            first = i + 1
+    for i in ivec_get(range, 0)..ivec_get(range, 1) {
+        let line = kir.index_get(i)
+        if line == "" || str_at(line, 0) == 59 { continue }
+        let form = snapshot_form(line)
+        if form.valid {
+            if any { buf_push_byte(out, 44) }
+            any = true
+            analysis_term(st, index, out, form, 0, svec_len(form.tokens))
         }
-        i += 1
     }
     buf_push_byte(out, 93)
     return buf_as_str(out)
@@ -513,7 +495,7 @@ fn analysis_type_ref(st: CompilerState, ty: i64) -> String {
     return if ty < 0 { "null" } else { bmeta_quote(ty_to_kir(st, ty)) }
 }
 
-fn analysis_function(st: CompilerState, index: AnalysisIndex, kir: String, id: i64, sig: i64,
+fn analysis_function(st: CompilerState, index: AnalysisIndex, kir: Vec[String], id: i64, sig: i64,
                      name: String, pos: i64, flags: i64, body: bool) -> String {
     let subject = function_subject(st, pos)
     let start = ivec_get(sig, 7)
@@ -851,7 +833,7 @@ fn analysis_enum(st: CompilerState, index: AnalysisIndex, layouts: AnalysisLayou
         ",\"tag_bytes\":" + analysis_metric(metrics, 3) + ",\"variants\":[" + bmeta_join(variants, ",") + "]}"
 }
 
-fn analysis_linked_symbol(st: CompilerState, index: AnalysisIndex, kir: String, name: String, roots: i64) -> String {
+fn analysis_linked_symbol(st: CompilerState, index: AnalysisIndex, kir: Vec[String], name: String, roots: i64) -> String {
     let decl = sym_index_find(index.declarations, name)
     if decl >= 0 {
         let id = ivec_get(decl, 0)
@@ -964,7 +946,7 @@ fn analysis_synthetic_type(st: CompilerState, layouts: AnalysisLayouts, ty: i64)
         ",\"element_types\":[" + bmeta_join(types, ",") + "],\"length\":" + count + "}"
 }
 
-fn analysis_function_roots(st: CompilerState, index: AnalysisIndex, kir: String, filters: i64, roots: i64) -> i64 {
+fn analysis_function_roots(st: CompilerState, index: AnalysisIndex, kir: Vec[String], filters: i64, roots: i64) -> i64 {
     let functions = svec_new()
     let mut i = 0
     while i < ivec_len(st.declarations) {
@@ -993,6 +975,14 @@ fn analysis_function_roots(st: CompilerState, index: AnalysisIndex, kir: String,
 }
 
 fn emit_analysis(st: CompilerState, kir: String, path: String, selection: String, version: String,
+    sink: Option[fn(String) -> i64]) -> bool {
+    let lines = Vec[String].new()
+    defer lines.destroy()
+    kir_append_lines(lines, kir)
+    return emit_analysis_lines(st, lines, path, selection, version, sink)
+}
+
+fn emit_analysis_lines(st: CompilerState, kir: Vec[String], path: String, selection: String, version: String,
     sink: Option[fn(String) -> i64]) -> bool {
     let prefix = "@referenced-contracts:"
     let limit_contracts = str_starts_with(selection, prefix)

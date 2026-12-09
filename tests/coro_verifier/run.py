@@ -138,6 +138,15 @@ def public(compiler, work, opt):
                  FIXTURES / "coro_dual_entry_borrow_before.keel", *flags, "--verify-llvm",
                  "--format=json", expected=1, env=env)
     assert "E0912" in result.stdout, result.stdout
+    source = FIXTURES / "coro_borrow_ifexpr.keel"
+    checked = run(compiler, "check", source, *flags, "--timings",
+                  "--format=json", expected=1, env=env)
+    materialized = run(compiler, "check", source, *flags, "--timings",
+                       "--format=json", f"--emit-kir={work / 'borrow.kir'}", expected=1, env=env)
+    diagnostic, timing = map(json.loads, checked.stdout.splitlines())
+    assert diagnostic["diagnostics"][0]["code"] == "E0912", diagnostic
+    assert diagnostic == json.loads(materialized.stdout.splitlines()[0])
+    assert timing["kir_materialization_skipped"] is True, timing
     indirect = work / "no_suspend.keel"
     indirect.write_text((FIXTURES / "coro_borrow_indirect.keel").read_text(encoding="utf-8")
                         .replace("callback: fn()", "callback: @no_suspend fn()"), encoding="utf-8")

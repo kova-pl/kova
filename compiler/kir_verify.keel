@@ -3,6 +3,7 @@ package kova_stage1
 import state
 import snapshot_forms
 import hir_kir
+import kir_lines
 import std.collections.{Vec}
 
 const KIR_VERIFY_FINAL: i64 = 0
@@ -696,7 +697,15 @@ fn kir_verify(text: String, fallback: String) -> KirVerification {
 }
 
 fn kir_verify_stage(text: String, fallback: String, stage: i64) -> KirVerification {
+    let forms = Vec[String].new()
+    defer forms.destroy()
+    kir_append_lines(forms, text)
+    return kir_verify_lines(forms, fallback, stage)
+}
+
+fn kir_verify_lines(forms: Vec[String], fallback: String, stage: i64) -> KirVerification {
     let lines = Vec[KirVerifyLine].new()
+    defer lines.destroy()
     let files = sym_index_new()
     let paths = svec_new()
     let mut file = fallback
@@ -710,90 +719,85 @@ fn kir_verify_stage(text: String, fallback: String, stage: i64) -> KirVerificati
         heads: ivec_new(), names: svec_new(), types: svec_new(), previous: ivec_new(),
         count: new_state_cell(0), problem: svec_new(), result: "", loop_break: StateCell { storage: 0 }, deferred: false,
     }
-    let mut start = 0
-    let mut end = 0
-    while end <= str_len(text) {
-        if end == str_len(text) || str_at(text, end) == 10 {
-            let mut first = start
-            while first < end && snapshot_form_space(str_at(text, first)) { first += 1 }
-            let line = str_slice(text, first, end)
-            if !str_eq(line, "") && (!str_starts_with(line, ";") ||
-                str_starts_with(line, "; @loc ") || str_starts_with(line, "; @file ")) {
-                let form = snapshot_form(line)
-                let head = body_token(form, 0)
-                if str_eq(head, ";") {
-                    if str_eq(body_token(form, 1), "@file") {
-                        let path = body_token(form, 3)
-                        if str_len(path) >= 2 {
-                            let decoded = buf_new()
-                            let mut p = 1
-                            while p < str_len(path) - 1 {
-                                if str_at(path, p) == 92 { p += 1 }
-                                buf_push_byte(decoded, str_at(path, p))
-                                p += 1
-                            }
-                            let id = svec_push(paths, buf_as_str(decoded))
-                            sym_index_insert(files, body_token(form, 2), id)
+    for raw in forms {
+        let end = str_len(raw)
+        let mut first = 0
+        while first < end && snapshot_form_space(str_at(raw, first)) { first += 1 }
+        let line = if first == 0 { raw } else { str_slice(raw, first, end) }
+        if !str_eq(line, "") && (!str_starts_with(line, ";") ||
+            str_starts_with(line, "; @loc ") || str_starts_with(line, "; @file ")) {
+            let form = snapshot_form(line)
+            let head = body_token(form, 0)
+            if str_eq(head, ";") {
+                if str_eq(body_token(form, 1), "@file") {
+                    let path = body_token(form, 3)
+                    if str_len(path) >= 2 {
+                        let decoded = buf_new()
+                        let mut p = 1
+                        while p < str_len(path) - 1 {
+                            if str_at(path, p) == 92 { p += 1 }
+                            buf_push_byte(decoded, str_at(path, p))
+                            p += 1
                         }
-                    } else {
-                        let id = sym_index_find(files, body_token(form, 2))
-                        if id >= 0 { file = svec_get(paths, id) }
-                        source_line = kir_verify_decimal(body_token(form, 3))
-                        column = kir_verify_decimal(body_token(form, 4))
+                        let id = svec_push(paths, buf_as_str(decoded))
+                        sym_index_insert(files, body_token(form, 2), id)
                     }
                 } else {
-                    let row = KirVerifyLine { form: form, file: file, line: source_line, column: column }
-                    if !form.valid { return kir_verify_failure(row, "unbalanced parentheses or unterminated string") }
-                    lines.push(row)
-                    if str_eq(head, "FN") || str_eq(head, "EXT") {
-                        let ret = kir_verify_type(form, 2)
-                        if str_eq(ret.text, "") { return kir_verify_failure(row, "function has no return type") }
-                        let params = svec_new()
-                        let mut p = ret.next
-                        while p < svec_len(form.tokens) {
-                            if str_eq(body_token(form, p), "[") || str_eq(body_token(form, p), "]") { p += 1; continue }
-                            let ty = kir_verify_type(form, p)
-                            let mut param = ty.text
-                            if str_eq(head, "FN") {
-                                let colon = kir_verify_colon(param)
-                                if colon == str_len(param) { return kir_verify_failure(row, "function parameter has no type") }
-                                param = kir_verify_normal_type(str_slice(param, colon + 1, str_len(param)))
-                            }
-                            let _param = svec_push(params, param)
-                            p = ty.next
+                    let id = sym_index_find(files, body_token(form, 2))
+                    if id >= 0 { file = svec_get(paths, id) }
+                    source_line = kir_verify_decimal(body_token(form, 3))
+                    column = kir_verify_decimal(body_token(form, 4))
+                }
+            } else {
+                let row = KirVerifyLine { form: form, file: file, line: source_line, column: column }
+                if !form.valid { return kir_verify_failure(row, "unbalanced parentheses or unterminated string") }
+                lines.push(row)
+                if str_eq(head, "FN") || str_eq(head, "EXT") {
+                    let ret = kir_verify_type(form, 2)
+                    if str_eq(ret.text, "") { return kir_verify_failure(row, "function has no return type") }
+                    let params = svec_new()
+                    let mut p = ret.next
+                    while p < svec_len(form.tokens) {
+                        if str_eq(body_token(form, p), "[") || str_eq(body_token(form, p), "]") { p += 1; continue }
+                        let ty = kir_verify_type(form, p)
+                        let mut param = ty.text
+                        if str_eq(head, "FN") {
+                            let colon = kir_verify_colon(param)
+                            if colon == str_len(param) { return kir_verify_failure(row, "function parameter has no type") }
+                            param = kir_verify_normal_type(str_slice(param, colon + 1, str_len(param)))
                         }
-                        kir_verify_signature(w, body_token(form, 1), ret.text, params)
-                    } else if str_eq(head, "ATTR") && str_eq(body_token(form, 1), "struct") && str_eq(body_token(form, 3), "c_array") {
-                        let id = svec_push(w.array_elements, kir_verify_type(form, 5).text)
-                        sym_index_insert(w.arrays, "struct:" + body_token(form, 2), id)
-                    } else if str_eq(head, "ENUM") {
-                        let mut variants = 0
-                        let mut p = 2
-                        while p < svec_len(form.tokens) {
-                            let token = body_token(form, p)
-                            if str_eq(token, "(") { p = body_next(form, p) }
-                            else {
-                                if !str_eq(token, "[") && !str_eq(token, "]") { variants += 1 }
-                                p += 1
-                            }
+                        let _param = svec_push(params, param)
+                        p = ty.next
+                    }
+                    kir_verify_signature(w, body_token(form, 1), ret.text, params)
+                } else if str_eq(head, "ATTR") && str_eq(body_token(form, 1), "struct") && str_eq(body_token(form, 3), "c_array") {
+                    let id = svec_push(w.array_elements, kir_verify_type(form, 5).text)
+                    sym_index_insert(w.arrays, "struct:" + body_token(form, 2), id)
+                } else if str_eq(head, "ENUM") {
+                    let mut variants = 0
+                    let mut p = 2
+                    while p < svec_len(form.tokens) {
+                        let token = body_token(form, p)
+                        if str_eq(token, "(") { p = body_next(form, p) }
+                        else {
+                            if !str_eq(token, "[") && !str_eq(token, "]") { variants += 1 }
+                            p += 1
                         }
-                        sym_index_insert(w.enums, "enum:" + body_token(form, 1), variants)
-                    } else if str_eq(head, "STRUCT") || str_eq(head, "STRUCT_C") {
-                        let mut p = 2
-                        while p < svec_len(form.tokens) {
-                            if str_eq(body_token(form, p), "[") || str_eq(body_token(form, p), "]") { p += 1; continue }
-                            let field = kir_verify_type(form, p)
-                            let colon = kir_verify_colon(field.text)
-                            let id = svec_push(w.field_types, kir_verify_normal_type(str_slice(field.text, colon + 1, str_len(field.text))))
-                            sym_index_insert(w.fields, "struct:" + body_token(form, 1) + "." + str_slice(field.text, 0, colon), id)
-                            p = field.next
-                        }
+                    }
+                    sym_index_insert(w.enums, "enum:" + body_token(form, 1), variants)
+                } else if str_eq(head, "STRUCT") || str_eq(head, "STRUCT_C") {
+                    let mut p = 2
+                    while p < svec_len(form.tokens) {
+                        if str_eq(body_token(form, p), "[") || str_eq(body_token(form, p), "]") { p += 1; continue }
+                        let field = kir_verify_type(form, p)
+                        let colon = kir_verify_colon(field.text)
+                        let id = svec_push(w.field_types, kir_verify_normal_type(str_slice(field.text, colon + 1, str_len(field.text))))
+                        sym_index_insert(w.fields, "struct:" + body_token(form, 1) + "." + str_slice(field.text, 0, colon), id)
+                        p = field.next
                     }
                 }
             }
-            start = end + 1
         }
-        end += 1
     }
     kir_verify_builtin(w, "println", "void", "str")
     kir_verify_builtin(w, "print_str", "void", "str")
@@ -1011,7 +1015,10 @@ fn kir_verify_report(st: CompilerState, kir: String, fallback: String) -> bool {
 }
 
 fn kir_verify_report_stage(st: CompilerState, kir: String, fallback: String, stage: i64) -> bool {
-    let result = kir_verify_stage(kir, fallback, stage)
+    return kir_verify_diagnostic(st, kir_verify_stage(kir, fallback, stage), stage)
+}
+
+fn kir_verify_diagnostic(st: CompilerState, result: KirVerification, stage: i64) -> bool {
     if !result.valid {
         let phase = if stage == KIR_VERIFY_CLOSURES { " after closure conversion" }
             else if stage == KIR_VERIFY_CLEANUP { " after cleanup insertion" } else { "" }

@@ -301,21 +301,23 @@ fn lkp_skip_function(p: LkpParser, first: i64) -> Result[i64, String] {
     return Err("line " + fmt_i64(lkp_line(p, i).number) + ": missing ENDFN")
 }
 
-fn lkp_record_function(p: LkpParser, range: LkpBodyRange) {
-    let buffer = unsafe { keel_buf_new() }
-    defer { unsafe { keel_buf_free(buffer) } }
+fn lkp_record_function(p: LkpParser, range: LkpBodyRange, retain_text: bool) {
     let mut f = p.module.functions.index_get(range.function_id)
     let first = lkp_line(p, range.first).number
     let last = lkp_line(p, range.last).number
     f.cgu_source = p.cgu_sources.get(first) ?? ""
-    let mut i = range.first
-    while i <= range.last {
-        if i != range.first { unsafe { keel_buf_push_byte(buffer, 10) } }
-        unsafe { keel_buf_push_str(buffer, lkp_line(p, i).text) }
-        i += 1
+    if retain_text {
+        let buffer = unsafe { keel_buf_new() }
+        defer { unsafe { keel_buf_free(buffer) } }
+        let mut i = range.first
+        while i <= range.last {
+            if i != range.first { unsafe { keel_buf_push_byte(buffer, 10) } }
+            unsafe { keel_buf_push_str(buffer, lkp_line(p, i).text) }
+            i += 1
+        }
+        f.source = lkp_buffer_text(buffer)
     }
-    f.source = lkp_buffer_text(buffer)
-    i = p.source_cursor.index_get(0)
+    let mut i = p.source_cursor.index_get(0)
     let mut declared = false
     while i < p.comments.len() {
         let loc = p.comments.index_get(i)
@@ -335,7 +337,8 @@ fn lkp_record_function(p: LkpParser, range: LkpBodyRange) {
     let _set = p.module.functions.set(range.function_id, f)
 }
 
-fn lkp_declarations(p: LkpParser, bodies: Vec[LkpBodyRange], package_name: Vec[String], global_text: Vec[String]) -> Result[void, String] {
+fn lkp_declarations(p: LkpParser, bodies: Vec[LkpBodyRange], package_name: Vec[String], global_text: Vec[String],
+                    retain_text: bool) -> Result[void, String] {
     let starts = HashMap[i64, i64].new()
     defer starts.destroy()
     let mut i = 1
@@ -369,9 +372,9 @@ fn lkp_declarations(p: LkpParser, bodies: Vec[LkpBodyRange], package_name: Vec[S
     let vtables = Vec[LkpLine].new()
     defer attrs.destroy()
     defer vtables.destroy()
-    let buffer = unsafe { keel_buf_new() }
-    defer { unsafe { keel_buf_free(buffer) } }
-    unsafe { keel_buf_push_str(buffer, lkp_line(p, 0).text) }
+    let buffer = if retain_text { unsafe { keel_buf_new() } } else { 0 }
+    defer { if retain_text { unsafe { keel_buf_free(buffer) } } }
+    if retain_text { unsafe { keel_buf_push_str(buffer, lkp_line(p, 0).text) } }
     i = 1
     while i < p.lines.len() {
         let c = lkp_cursor(lkp_line(p, i))
@@ -382,13 +385,13 @@ fn lkp_declarations(p: LkpParser, bodies: Vec[LkpBodyRange], package_name: Vec[S
             let last = starts.get(i) ?? i
             let range = LkpBodyRange { function_id: id, first: i, last: last }
             bodies.push(range)
-            lkp_record_function(p, range)
+            lkp_record_function(p, range, retain_text)
             i = last
         } else {
-            unsafe {
+            if retain_text { unsafe {
                 keel_buf_push_byte(buffer, 10)
                 keel_buf_push_str(buffer, c.line.text)
-            }
+            } }
             if key == "EXT" { let _id = try lkp_declare_function(p, c, true) }
             else if !p.legacy && lkp_is_aggregate(key) { try lkp_define_type(p, c, key) }
             else if !p.legacy && key == "ATTR" { attrs.push(c.line) }
@@ -411,7 +414,7 @@ fn lkp_declarations(p: LkpParser, bodies: Vec[LkpBodyRange], package_name: Vec[S
         }
         i += 1
     }
-    global_text.push(lkp_buffer_text(buffer))
+    global_text.push(if retain_text { lkp_buffer_text(buffer) } else { "" })
     i = 0
     while i < attrs.len() {
         let c = lkp_cursor(attrs.index_get(i))
@@ -591,14 +594,16 @@ fn lkp_parse_body(p: LkpParser, range: LkpBodyRange) -> Result[void, String] {
     return Ok(void)
 }
 
-fn lkp_parse_into(module: LkpModule, text: String, declarations_only: bool,
+fn lkp_parse_into(module: LkpModule, text: String, forms: Option[Vec[String]], declarations_only: bool,
     selection: Option[HashSet[String]]) -> LkpParseResult {
     let lines = Vec[LkpLine].new()
     defer lines.destroy()
     // Determine the version after scanning comments and blank lines.
     let scanner = lkp_new_parser(module, false, lines)
     defer lkp_free_parser(scanner)
-    lkp_scan(scanner, text)
+    if let Some(input) = forms {
+        for i in 0..input.len() { lkp_scan_line(scanner, input.index_get(i), i + 1) }
+    } else { lkp_scan(scanner, text) }
     let header = lkp_cursor(lkp_line(scanner, 0))
     defer header.position.destroy()
     if lkp_peek(header) < 0 || (try lkp_word(header, "")) != "KIR" {
@@ -616,7 +621,7 @@ fn lkp_parse_into(module: LkpModule, text: String, declarations_only: bool,
     defer bodies.destroy()
     defer package_name.destroy()
     defer globals.destroy()
-    try lkp_declarations(p, bodies, package_name, globals)
+    try lkp_declarations(p, bodies, package_name, globals, forms == None)
     let mut parsed = module
     parsed.version = if p.legacy { 1 } else { 2 }
     let selected: Option[HashSet[String]] = if lkp_can_defer_bodies(parsed) { selection } else { None }
@@ -642,22 +647,27 @@ fn lkp_include_body(f: LkpFunc, selection: Option[HashSet[String]]) -> bool {
     }
 }
 
-fn lkp_parse_internal(text: String, declarations_only: bool, selection: Option[HashSet[String]]) -> LkpParseResult {
+fn lkp_parse_internal(text: String, forms: Option[Vec[String]], declarations_only: bool,
+                      selection: Option[HashSet[String]]) -> LkpParseResult {
     let module = lkp_new_module()
-    return match lkp_parse_into(module, text, declarations_only, selection) {
+    return match lkp_parse_into(module, text, forms, declarations_only, selection) {
         Ok(parsed) => Ok(parsed),
         Err(error) => { lkp_free_module(module); Err(error) },
     }
 }
 
 pub fn lkp_parse_kir(kir_text: String) -> LkpParseResult {
-    return lkp_parse_internal(kir_text, false, None)
+    return lkp_parse_internal(kir_text, None, false, None)
+}
+
+fn lkp_parse_kir_lines(forms: Vec[String]) -> LkpParseResult {
+    return lkp_parse_internal("", Some(forms), false, None)
 }
 
 // Cache planning needs signatures, source ranges, and contracts before it
 // knows which bodies to materialize.
 pub fn lkp_parse_kir_declarations(kir_text: String) -> LkpParseResult {
-    return lkp_parse_internal(kir_text, true, None)
+    return lkp_parse_internal(kir_text, None, true, None)
 }
 
 pub fn lkp_can_defer_bodies(module: LkpModule) -> bool {
@@ -673,7 +683,7 @@ pub fn lkp_can_defer_bodies(module: LkpModule) -> bool {
 // Parse cache-miss definitions and all bodies that can infer a context slot
 // type. KIR 1 and modules containing C arrays require full materialization.
 pub fn lkp_parse_kir_selected(kir_text: String, definitions: HashSet[String]) -> LkpParseResult {
-    return lkp_parse_internal(kir_text, false, Some(definitions))
+    return lkp_parse_internal(kir_text, None, false, Some(definitions))
 }
 
 fn lkp_layout_bytes(capacity: i64) -> Result[Bytes, String] {

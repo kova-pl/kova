@@ -596,6 +596,39 @@ pub fn {name}_value() -> i64 {{ return 1 }}
     assert retried == reference, (retried, reference)
 
 
+def test_check_without_text_kir(work, env):
+    source = work / "check-without-text-kir" / "main.keel"
+    write(source, "package check_kir\npub fn main() -> i64 { return 0 }\n")
+    env = {**env, "KEEL_FRONTEND_CACHE": "0"}
+    command = [compiler, "check", source, "--timings", "--format=json"]
+
+    checked = run(command, work, env)
+    timings = json.loads(checked.stdout.splitlines()[-1])
+    assert timings["kir_materialization_skipped"] is True, timings
+
+    kir = work / "checked.kir"
+    with_kir = [f"--emit-kir={kir}"]
+    materialized = run([*command, *with_kir], work, env)
+    timings = json.loads(materialized.stdout.splitlines()[-1])
+    assert timings["kir_materialization_skipped"] is False, timings
+    assert kir.read_text().startswith("KIR 2\n")
+
+    built = run([compiler, "build", source, "--timings", "--format=json",
+                 "-o", work / "check-kir-program"], work, env)
+    timings = json.loads(built.stdout.splitlines()[-1])
+    assert timings["kir_materialization_skipped"] is False, timings
+
+    metadata = [compiler, "check", source, "--emit-bmeta"]
+    assert run(metadata, work, env).stdout == run([*metadata, *with_kir], work, env).stdout
+
+    analysis = work / "check-analysis.json"
+    export = [compiler, "check", source, f"--emit-analysis={analysis}"]
+    run(export, work, env)
+    skipped = analysis.read_bytes()
+    run([*export, *with_kir], work, env)
+    assert analysis.read_bytes() == skipped
+
+
 def test_check_snapshot_cache(work, env):
     root = work / "check-snapshot"
     source = root / "main.keel"
@@ -688,6 +721,7 @@ with tempfile.TemporaryDirectory(prefix="keel-native-test-") as directory:
     test_incremental_package_cache(work, env)
     test_package_patch_builtin_shadowing(work, env)
     test_package_patch_json_diagnostics(work, env)
+    test_check_without_text_kir(work, env)
     test_check_snapshot_cache(work, env)
     test_scc_package_planning(work, env)
     test_live_json_field_table(work, env)

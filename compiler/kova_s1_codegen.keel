@@ -53,6 +53,7 @@ import syntax
 import fmt_layout
 import kir_verify
 import kir_verify_borrow
+import kir_lines
 import driver_main
 import driver_cli
 import driver_check
@@ -84,6 +85,31 @@ fn stage1_verify_emitted_kir(st: CompilerState, kir: String, input: String, veri
             kir_verify_report_stage(st, kir, input, KIR_VERIFY_CLEANUP)
     }
     return kir_verify_report(st, kir, input)
+}
+
+fn stage1_compile_check(st: CompilerState, starts: i64, input: String, opts: CliOptions, timings: i64,
+                        verify_final: bool) -> String {
+    let verify_lowering = stage1_verify_lowering(opts, false)
+    let retain = verify_lowering || verify_final
+    let header = Vec[String].new()
+    let body = Vec[String].new()
+    defer { header.destroy(); body.destroy() }
+    let status = compile_program(st, starts, timings, true, opts.build_timings,
+        Some(KirCheckOutput { header: header, body: body, retain: retain }))
+    if status == "" || !retain { return status }
+    let live = Vec[String].new()
+    defer live.destroy()
+    kir_reachable_lines(header, body, live)
+    if verify_lowering {
+        if !kir_verify_diagnostic(st, kir_verify_lines(live, input, KIR_VERIFY_CLOSURES), KIR_VERIFY_CLOSURES) ||
+            !kir_verify_diagnostic(st, kir_verify_lines(live, input, KIR_VERIFY_CLEANUP), KIR_VERIFY_CLEANUP) { return "" }
+    } else if !kir_verify_diagnostic(st, kir_verify_lines(live, input, KIR_VERIFY_FINAL), KIR_VERIFY_FINAL) {
+        return ""
+    }
+    if !kir_verify_line_borrows(st, live, input) { return "" }
+    if opts.analysis_path != "" &&
+        !emit_analysis_lines(st, live, opts.analysis_path, opts.analysis_filter, stage1_version(), None) { return "" }
+    return status
 }
 
 fn stage1_check_target(input: String, project: i64, opts: CliOptions) -> i64 {
@@ -127,12 +153,15 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
         }
         if error_count(st) == 0 {
             if opts.syntax_only { kir = "syntax checked" }
+            else if opts.check_without_kir {
+                kir = stage1_compile_check(st, starts, in_path, opts, timings, true)
+            }
             else { kir = compile_program_to_kir(st, starts, timings, check_result_only, opts.build_timings) }
         }
     }
     // Analysis-only callers retain unreachable forms for lint warnings. KIR
     // that can reach a cache or backend must satisfy the emitted contract.
-    if !opts.syntax_only && error_count(st) == 0 && !str_eq(kir, "") {
+    if !opts.check_without_kir && !opts.syntax_only && error_count(st) == 0 && !str_eq(kir, "") {
         kir = kir_remove_unreachable(kir)
         if !stage1_verify_emitted_kir(st, kir, in_path, stage1_verify_lowering(opts, testing)) { kir = "" }
         if kir != "" && !kir_verify_suspend_borrows(st, kir, in_path) { kir = "" }
@@ -143,7 +172,7 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
     if check_result_only {
         return if error_count(st) == 0 && kir != "" { "checked" } else { "" }
     }
-    if error_count(st) == 0 && !str_eq(kir, "") && !str_eq(opts.analysis_path, "") {
+    if !opts.check_without_kir && error_count(st) == 0 && !str_eq(kir, "") && !str_eq(opts.analysis_path, "") {
         if !emit_analysis(st, kir, opts.analysis_path, opts.analysis_filter, stage1_version(), None) { kir = "" }
     }
     let emit_success_json = opts.json_diagnostics && str_eq(opts.probe, "") &&
@@ -316,7 +345,7 @@ fn stage1_record_depfile_target(status: i64, opts: CliOptions, output: String) -
     return status
 }
 
-fn compile_target_with_backend(command: String, opts: CliOptions, project: i64, index: i64, timings: i64,
+fn compile_target_with_backend(command: String, mut opts: CliOptions, project: i64, index: i64, timings: i64,
                                backend: LilBackend) -> i64 {
     let input: String = unsafe { host_project_input(project, index) }
     let testing: bool = str_eq(command, "test")
@@ -338,6 +367,10 @@ fn compile_target_with_backend(command: String, opts: CliOptions, project: i64, 
     // Forward the Tier 4 coroutine mode to the embedded LLVM backend. The
     // backend resolves `auto` from the optimization level.
     unsafe { keel_rt_set_env("KEEL_CORO_MODE", opts.coro_mode) }
+    opts.check_without_kir = command == "check" && !opts.syntax_only && !opts.dump_ast &&
+        opts.kir_path == "" && !opts.emit_obj && !opts.emit_llvm && !opts.dump_ir && opts.graph == "" &&
+        opts.header_path == "" && !opts.emit_sema_json && opts.wasm_chunks == "single" &&
+        !opts.wasm_trace && opts.probe == "" && opts.obs_anchors == "" && !opts.verify_perf_lock
     if command == "check" && !opts.verify_llvm &&
         !standard_input_path(input) && frontend_cache_outputs_eligible(opts) &&
         !opts.timings && !opts.json_diagnostics && opts.kir_path == "" && opts.probe == "" {

@@ -331,13 +331,30 @@ fn kir_borrow_live(flow: KirBorrowFlow, entry: i64) -> Option[LkpLocation] {
     return None
 }
 
+fn kir_may_suspend(text: String) -> bool {
+    return contains(text, "keel_coro_yield") || contains(text, "keel_io_reactor_sleep_ns") ||
+        contains(text, "keel_sync_chan_") || contains(text, "keel_wasm_require_chunk") ||
+        contains(text, " may_suspend") || contains(text, "(INVOKE ") || contains(text, "(dyn_call ")
+}
+
 fn kir_verify_suspend_borrows(st: CompilerState, text: String, fallback: String) -> bool {
-    if !contains(text, "keel_coro_yield") && !contains(text, "keel_io_reactor_sleep_ns") &&
-        !contains(text, "keel_sync_chan_") && !contains(text, "keel_wasm_require_chunk") &&
-        !contains(text, " may_suspend") && !contains(text, "(INVOKE ") &&
-        !contains(text, "(dyn_call ") { return true }
+    if !kir_may_suspend(text) { return true }
     let kir = lkp_parse_kir(text) catch { return true }
     defer lkp_free_module(kir)
+    return kir_verify_borrow_module(st, kir, fallback)
+}
+
+fn kir_verify_line_borrows(st: CompilerState, forms: Vec[String], fallback: String) -> bool {
+    for form in forms {
+        if !kir_may_suspend(form) { continue }
+        let kir = lkp_parse_kir_lines(forms) catch { return true }
+        defer lkp_free_module(kir)
+        return kir_verify_borrow_module(st, kir, fallback)
+    }
+    return true
+}
+
+fn kir_verify_borrow_module(st: CompilerState, kir: LkpModule, fallback: String) -> bool {
     let short = kir_borrow_types(st, kir)
     defer short.destroy()
     let graph = Vec[LiaSuspendFunction].new()
