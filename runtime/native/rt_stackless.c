@@ -72,6 +72,12 @@ struct keel_sl_task {
 
 static KEEL_THREAD_LOCAL keel_sl_task_t* sl_current_task;
 static KEEL_THREAD_LOCAL int64_t sl_last_status;
+/* A native carrier or reactor owns this slot for its entire thread lifetime. */
+static KEEL_THREAD_LOCAL keel_carrier_heartbeat_128b_t carrier_heartbeat;
+
+keel_carrier_heartbeat_128b_t* keel_carrier_hb128_current(void) {
+    return &carrier_heartbeat;
+}
 
 static KEEL_RT_ATOMIC(int64_t) g_sl_spawned;
 static KEEL_RT_ATOMIC(int64_t) g_sl_completed;
@@ -375,6 +381,10 @@ static void task_run(keel_sl_task_t* task) {
     sl_last_status = task->last_status;
     const uint64_t started_ns = keel_monotonic_now_ns();
 
+    atomic_store_explicit(&carrier_heartbeat.last_site_id,
+                          task->frame_head ? task->frame_head->suspend_point : 0,
+                          memory_order_relaxed);
+    keel_carrier_hb128_record_task_polled(&carrier_heartbeat);
     if (!task->handle) task->handle = task->entry(task->arg);
     bool done = !task->handle || keel_sl_coro_step(task->handle) == 0;
     keel_carrier_warn_stall(started_ns);

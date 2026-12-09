@@ -3,6 +3,7 @@
 #include "keel/runtime/rt_keel_abi.h"
 #include "keel/runtime/rt_os_crypto.h"
 #include "keel/runtime/rt_stackless.h"
+#include "rt_stackless_internal.h"
 
 #include <errno.h>
 #include <stdatomic.h>
@@ -1155,6 +1156,7 @@ static void dispatch_task(ready_sched_t* sched, ws_worker_t* worker, ready_task_
     obs_running = running;
     atomic_store_explicit(&running->last_site_id, site, memory_order_relaxed);
     atomic_store_explicit(&running->running_since_mono_ns, now, memory_order_release);
+    keel_sched_carrier_hb128_step(keel_carrier_hb128_current(), site);
     bool finished = keel_exec_dispatch(rec, machine);
     atomic_store_explicit(&running->running_since_mono_ns, 0, memory_order_release);
     keel_carrier_warn_stall(now);

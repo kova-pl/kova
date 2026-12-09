@@ -20,6 +20,7 @@
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_net_public.h"
 #include "rt_socket_internal.h"
+#include "rt_stackless_internal.h"
 #if !defined(_WIN32)
 #include <arpa/inet.h>
 #include <netinet/tcp.h>
@@ -981,6 +982,7 @@ static bool reactor_poll(reactor_shard_t* shard, uint64_t ns, reactor_wait_t** w
     keel_os_mutex_unlock(&shard->gate);
     int ready = WSAPoll(fds, (ULONG)count, reactor_timeout_ms(ns));
     int error = ready < 0 ? WSAGetLastError() : 0;
+    keel_carrier_hb128_record_io_poll(keel_carrier_hb128_current(), ns == 0, ready == 0);
     keel_os_mutex_lock(&shard->gate);
     shard->poll_in_flight = false;
     reactor_finish_closes(shard);
@@ -1006,6 +1008,7 @@ static bool reactor_poll(reactor_shard_t* shard, uint64_t ns, reactor_wait_t** w
     keel_os_mutex_unlock(&shard->gate);
     int ready = keel_pal_epoll_wait_tiered(shard->poll_fd, events, 64, ns);
     int error = errno;
+    keel_carrier_hb128_record_io_poll(keel_carrier_hb128_current(), ns == 0, ready == 0);
     keel_os_mutex_lock(&shard->gate);
     if (shard->stopping) return false;
     if (ready < 0) return error == EINTR;
@@ -1037,13 +1040,15 @@ static bool reactor_poll(reactor_shard_t* shard, uint64_t ns, reactor_wait_t** w
     /* Cap a single kernel wait so the conversion also fits narrow time_t. */
     if (ns != UINT64_MAX && ns > UINT64_C(86400000000000)) ns = UINT64_C(86400000000000);
     struct timespec timeout = {0};
-    int ready;
+    int ready, error;
     if (count) {
         /* Keep the fd generation stable until the kernel has applied the
          * batch. Drain readiness in the same call, with room for every error. */
         do {
             ready = kevent(shard->poll_fd, changes, count, events, REACTOR_KQUEUE_BATCH, &timeout);
-        } while (ready < 0 && errno == EINTR);
+            error = errno;
+            keel_carrier_hb128_record_io_poll(keel_carrier_hb128_current(), 1, ready == 0);
+        } while (ready < 0 && error == EINTR);
     } else {
         timeout.tv_sec = (time_t)(ns / UINT64_C(1000000000));
         timeout.tv_nsec = (long)(ns % UINT64_C(1000000000));
@@ -1051,7 +1056,8 @@ static bool reactor_poll(reactor_shard_t* shard, uint64_t ns, reactor_wait_t** w
         keel_os_mutex_unlock(&shard->gate);
         ready = kevent(shard->poll_fd, NULL, 0, events, REACTOR_KQUEUE_BATCH,
                        ns == UINT64_MAX ? NULL : &timeout);
-        int error = errno;
+        error = errno;
+        keel_carrier_hb128_record_io_poll(keel_carrier_hb128_current(), ns == 0, ready == 0);
         keel_os_mutex_lock(&shard->gate);
         shard->polling = false;
         shard->control_pending = false;
