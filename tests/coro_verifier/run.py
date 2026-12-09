@@ -56,7 +56,8 @@ def cached_callee(compiler, work, env):
     prefix = 'package leaf\nextern "C" fn keel_coro_yield()\npub fn step() '
     leaf.write_text(prefix + "{}\n", encoding="utf-8")
     env = dict(env, KEEL_CACHE_ACCEL="1", KEEL_FRONTEND_CACHE="1", KEEL_NOOP_FASTPATH="0",
-               KEEL_NO_CACHE="0", KEEL_VERIFY_MIDEND="0", KEEL_DEBUG_FRONTEND="1")
+               KEEL_NO_CACHE="0", KEEL_VERIFY_MIDEND="0", KEEL_DEBUG_FRONTEND="1",
+               KEEL_GLOBAL_CACHE_DIR=str(work / "frontend-cache"))
     exe = work / ("cached.exe" if os.name == "nt" else "cached")
     args = (compiler, "build", project, "-O0", "-o", exe)
     run(*args, cwd=project, env=env)
