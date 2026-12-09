@@ -260,7 +260,7 @@ class CiWorkflowSchedulingTests(unittest.TestCase):
         self.assertIn("steps.restore-stage1-exe.outputs.hit != 'true'", setup["if"])
         self.assertEqual(prepare["if"], "steps.setup-kova.outcome == 'success'")
         self.assertNotIn("continue-on-error", smoke)
-        self.assertNotIn("if", smoke)
+        self.assertEqual(smoke["if"], "inputs.warm_only != true")
         for name in ("KOVA", "KOVA_BIN"):
             self.assertIn("steps.prebuilt.outputs.kova ||", smoke["env"][name])
             self.assertIn("env.BUILD_DIR", smoke["env"][name])
@@ -299,7 +299,7 @@ class CiWorkflowSchedulingTests(unittest.TestCase):
         test_step = steps[names.index(step_name)]
         self.assertEqual(
             test_step["if"],
-            "${{ !cancelled() && github.event_name != 'push' && "
+            "${{ !cancelled() && inputs.warm_only != true && github.event_name != 'push' && "
             "steps.test-cas.outcome == 'success' }}",
         )
         self.assertNotIn("continue-on-error", test_step)
@@ -358,7 +358,7 @@ class CiWorkflowSchedulingTests(unittest.TestCase):
         self.assertEqual(names.count(configure_name), 1)
         configure = steps[names.index(configure_name)]
         self.assertEqual(configure["id"], "test-cas")
-        self.assertEqual(configure["if"], "github.event_name != 'push'")
+        self.assertEqual(configure["if"], "inputs.warm_only != true && github.event_name != 'push'")
         self.assertNotIn("continue-on-error", configure)
 
         test_names = [
@@ -371,7 +371,7 @@ class CiWorkflowSchedulingTests(unittest.TestCase):
             self.assertLess(names.index(configure_name), names.index(name))
 
         later_test_if = (
-            "${{ !cancelled() && github.event_name != 'push' && "
+            "${{ !cancelled() && inputs.warm_only != true && github.event_name != 'push' && "
             "steps.test-cas.outcome == 'success' }}"
         )
         for name in test_names:
@@ -396,7 +396,7 @@ class CiWorkflowSchedulingTests(unittest.TestCase):
                 step = steps[names.index(name)]
                 self.assertEqual(
                     step["if"],
-                    "${{ !cancelled() && github.event_name != 'push' && "
+                    "${{ !cancelled() && inputs.warm_only != true && github.event_name != 'push' && "
                     "steps.test-cas.outcome == 'success' }}",
                 )
                 self.assertFalse(step.get("continue-on-error", False))
@@ -436,7 +436,7 @@ class CiWorkflowSchedulingTests(unittest.TestCase):
         self.assertEqual(gate["needs"], ["ci-escalation", "macos-arm64-build"])
         self.assertEqual(gate.get("name", "macos-arm64"), "macos-arm64")
         self.assertEqual(gate["runs-on"], "ubuntu-24.04")
-        self.assertEqual(gate["if"], "always()")
+        self.assertEqual(gate["if"], "always() && inputs.warm_only != true")
         gate_step = next(
             step for step in gate["steps"]
             if step.get("name") == "Require every platform job to match the CI decision"

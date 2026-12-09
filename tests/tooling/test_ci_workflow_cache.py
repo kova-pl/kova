@@ -18,7 +18,12 @@ except ImportError:
 
 
 WORKFLOWS = Path(__file__).resolve().parents[2] / ".github/workflows"
+sys.path.insert(0, str(WORKFLOWS.parents[1] / "scripts"))
+import ci_cache_helper
+
 DRAFT_PR_GUARD = "github.event_name != 'pull_request' || !github.event.pull_request.draft"
+MAIN_REF = "github.ref == 'refs/heads/main'"
+REGULAR_CI = "inputs.warm_only != true"
 WINDOWS_SDK_KEY = "windows-x86_64-toolchain-sdk-v1-${{ hashFiles('toolchain-sdk.lock.json') }}"
 CACHE_DIR = "${{ runner.temp }}/kova-ci-cache"
 CAS_DIR = "${{ runner.temp }}/kova-ci-cas"
@@ -29,12 +34,46 @@ def load_workflow(path):
     return yaml.safe_load(path.read_text(encoding="utf-8"))
 
 
+def _github_path_matches(path: str, pattern: str) -> bool:
+    regex = []
+    index = 0
+    while index < len(pattern):
+        if pattern.startswith("**/", index):
+            regex.append(r"(?:.*/)?")
+            index += 3
+        elif pattern.startswith("**", index):
+            regex.append(r".*")
+            index += 2
+        elif pattern[index] == "*":
+            regex.append(r"[^/]*")
+            index += 1
+        elif pattern[index] == "?":
+            regex.append(r"[^/]")
+            index += 1
+        else:
+            regex.append(re.escape(pattern[index]))
+            index += 1
+    return re.fullmatch("".join(regex), path) is not None
+
+
 @unittest.skipIf(yaml is None, "PyYAML is required to validate workflow aliases and jobs")
 class WorkflowCacheTests(unittest.TestCase):
     def test_all_workflows_parse(self):
         for path in sorted(WORKFLOWS.glob("*.yml")):
             with self.subTest(workflow=path.name):
                 self.assertIsInstance(load_workflow(path)["jobs"], dict)
+
+    def test_ci_cache_actions_are_explicit_and_only_save_on_main(self):
+        jobs = load_workflow(WORKFLOWS / "ci.yml")["jobs"]
+        for job, config in jobs.items():
+            for step in config["steps"]:
+                action = step.get("uses", "")
+                if not action.startswith(("actions/cache@", "actions/cache/")):
+                    continue
+                with self.subTest(job=job, step=step.get("name")):
+                    self.assertIn(action, {"actions/cache/restore@v5", "actions/cache/save@v5"})
+                    if action == "actions/cache/save@v5":
+                        self.assertTrue(step.get("if", "").startswith(f"{MAIN_REF} && "))
 
     def test_ci_routes_platform_jobs_and_skips_draft_builds(self):
         jobs = load_workflow(WORKFLOWS / "ci.yml")["jobs"]
@@ -47,20 +86,119 @@ class WorkflowCacheTests(unittest.TestCase):
                 selected = f"needs.ci-escalation.outputs.{output} == 'true'"
                 build_name = f"{platform}-build"
                 build = jobs[build_name]
-                self.assertEqual(build["if"], f"({DRAFT_PR_GUARD}) && {selected}")
-                self.assertEqual(build["needs"], ["ci-escalation"])
+                build_guard = f"({DRAFT_PR_GUARD}) && {selected}"
+                if platform == "macos-arm64":
+                    self.assertEqual(build["needs"], ["ci-escalation", "macos-warm-admission"])
+                    self.assertEqual(build["if"],
+                                     "always() && !cancelled() && needs.ci-escalation.result == 'success' && "
+                                     f"{build_guard} && ({REGULAR_CI} || "
+                                     "(needs.macos-warm-admission.result == 'success' && "
+                                     "needs.macos-warm-admission.outputs.admitted == 'true'))")
+                else:
+                    self.assertEqual(build["needs"], ["ci-escalation"])
+                    self.assertEqual(build["if"], build_guard)
                 for followup in followups:
                     job = jobs[f"{platform}-{followup}"]
-                    self.assertEqual(job["if"], selected)
+                    self.assertEqual(job["if"], f"{REGULAR_CI} && {selected}")
                     self.assertEqual(job["needs"], ["ci-escalation", build_name])
-                self.assertEqual(jobs[platform]["if"], "always()")
+                self.assertEqual(jobs[platform]["if"], f"always() && {REGULAR_CI}")
 
         cold = jobs["linux-x64-cold-seed"]
         self.assertEqual(cold["needs"], "ci-escalation")
         self.assertEqual(cold["if"],
-                         f"({DRAFT_PR_GUARD}) && needs.ci-escalation.outputs.cold_seed == 'true'")
-        for job in ("ci-escalation", "prebuilt-suites"):
-            self.assertNotIn("if", jobs[job])
+                         f"{REGULAR_CI} && ({DRAFT_PR_GUARD}) && needs.ci-escalation.outputs.cold_seed == 'true'")
+        self.assertNotIn("if", jobs["ci-escalation"])
+        self.assertEqual(jobs["prebuilt-suites"]["if"], REGULAR_CI)
+
+    def test_cache_warmer_calls_ci_on_main_for_build_inputs(self):
+        workflow = load_workflow(WORKFLOWS / "ci-cache-warm.yml")
+        ci = load_workflow(WORKFLOWS / "ci.yml")
+        self.assertEqual(ci["on"]["workflow_call"]["inputs"]["warm_only"], {
+            "description": "Build and save main-scoped CI caches without running tests",
+            "required": False,
+            "type": "boolean",
+            "default": False,
+        })
+        self.assertEqual(set(ci["on"]), {"pull_request", "merge_group", "workflow_dispatch", "workflow_call"})
+        self.assertEqual(workflow["name"], "CI Cache Warm")
+        self.assertEqual(set(workflow["on"]), {"push", "workflow_dispatch"})
+        push = workflow["on"]["push"]
+        self.assertEqual(push["branches"], ["main"])
+        self.assertLessEqual({
+            "CMakeLists.txt", "CMakePresets.json", "cmake/**", "compiler/**", "runtime/**",
+            "std/**", "sdk/**", "benchmarks/**", "bootstrap/**", "bootstrap.lock",
+            "toolchain-sdk.lock.json", "scripts/bootstrap_lock.py", "scripts/ci_cache_helper.py",
+            "scripts/ci_escalation.py", "scripts/fetch_toolchain_sdk.py", "scripts/gen_backend_rsp.py",
+            "scripts/prepare_ci_kova.py", "scripts/stage_stage1_exe.py", "scripts/ci_macos_admission.py",
+            "tests/stage_stage1_test_harness.py", "tests/stage1_conformance/stage1_test_harness.keel",
+            "tests/stage1_conformance/kir_post_emit_verify_test.keel",
+            "tests/stage1_conformance/diag_type_name_stdin_test.keel",
+            "tests/migrated_l3/cgu_codegen_probe.keel", "tests/rt_c99/http_frame.keel",
+            "tests/**/*.c", "tests/**/*.h", ".github/workflows/ci.yml", ".github/workflows/ci-cache-warm.yml",
+        }, set(push["paths"]))
+        self.assertEqual(workflow["concurrency"], {
+            "group": "ci-cache-warm-${{ github.ref }}",
+            "cancel-in-progress": True,
+        })
+        self.assertEqual(workflow["permissions"], {"actions": "read", "contents": "read"})
+        self.assertEqual(workflow["jobs"], {"warm": {
+            "if": MAIN_REF,
+            "uses": "./.github/workflows/ci.yml",
+            "with": {"warm_only": True},
+        }})
+
+    def test_cache_warmer_covers_every_native_source_suffix_in_every_root(self):
+        paths = load_workflow(WORKFLOWS / "ci-cache-warm.yml")["on"]["push"]["paths"]
+        for root in ci_cache_helper.NATIVE_SOURCE_ROOTS:
+            for suffix in ci_cache_helper.NATIVE_SOURCE_SUFFIXES:
+                with self.subTest(root=root, suffix=suffix):
+                    for sample in (f"{root}/probe{suffix}", f"{root}/sub/probe{suffix}"):
+                        self.assertTrue(
+                            any(_github_path_matches(sample, pattern) for pattern in paths),
+                            f"{sample} does not match the cache warmer path filter",
+                        )
+        for sample in ("tests/notes.md", "tests/sub/notes.py"):
+            self.assertFalse(any(_github_path_matches(sample, pattern) for pattern in paths))
+        self.assertFalse(_github_path_matches("tests/sub/a.c", "tests/*.c"))
+
+    def test_only_the_mac_warmer_admission_job_reads_actions(self):
+        ci = load_workflow(WORKFLOWS / "ci.yml")
+        self.assertEqual(ci["permissions"], {"contents": "read"})
+        jobs = ci["jobs"]
+        self.assertEqual({name: job["permissions"] for name, job in jobs.items()
+                          if "permissions" in job}, {
+            "macos-warm-admission": {"actions": "read", "contents": "read"},
+        })
+        admission = jobs["macos-warm-admission"]
+        self.assertEqual(admission["runs-on"], "ubuntu-24.04")
+        self.assertEqual(admission["needs"], ["ci-escalation"])
+        self.assertEqual(admission["if"], "inputs.warm_only == true && needs.ci-escalation.outputs.run_macos == 'true'")
+        self.assertEqual(admission["outputs"], {"admitted": "${{ steps.admission.outputs.admitted }}"})
+        checkout, step = admission["steps"]
+        self.assertEqual(checkout["with"]["sparse-checkout"], "/scripts/ci_macos_admission.py")
+        self.assertEqual(step["id"], "admission")
+        self.assertEqual(step["env"], {
+            "GH_TOKEN": "${{ github.token }}",
+            "GITHUB_REPOSITORY": "${{ github.repository }}",
+            "MAX_WAIT_SECONDS": "600",
+            "POLL_INTERVAL_SECONDS": "45",
+        })
+        self.assertEqual(step["run"],
+                         'python3 scripts/ci_macos_admission.py --defer-on-busy --github-output "$GITHUB_OUTPUT"')
+
+    def test_cache_warmer_skips_inline_tests_and_test_artifacts(self):
+        jobs = load_workflow(WORKFLOWS / "ci.yml")["jobs"]
+        for platform in ("linux-x64", "windows-x64"):
+            steps = {step.get("name"): step for step in jobs[f"{platform}-build"]["steps"]}
+            for name in ("Pack the CTest inputs", "Upload the CTest inputs"):
+                self.assertEqual(steps[name]["if"], REGULAR_CI)
+        steps = {step.get("name"): step for step in jobs["macos-arm64-build"]["steps"]}
+        for name in ("Run compiler smoke suites", "Configure isolated test compiler cache",
+                     "Test the public Stage-1 compiler and native libraries",
+                     "Run discovered pure-Kova test suites", "Verify the VS Code LSP stdio client"):
+            with self.subTest(step=name):
+                self.assertIn(REGULAR_CI, steps[name]["if"])
+        self.assertNotIn("if", steps["Test LLVM bridge ABI"])
 
     def test_release_smoke_runs_for_ready_main_pull_requests_and_manual_dispatch(self):
         workflow = load_workflow(WORKFLOWS / "release-smoke.yml")
@@ -124,7 +262,7 @@ class WorkflowCacheTests(unittest.TestCase):
                 self.assertEqual(stage["env"]["CACHE_KEY"], key)
                 condition = f"steps.restore-{step_layer}.outputs.hit != 'true'"
                 if is_ci:
-                    self.assertTrue(stage["if"].startswith(condition + " && "))
+                    self.assertTrue(stage["if"].startswith(f"{MAIN_REF} && {condition} && "))
                     if layer != "bridge-shared":
                         self.assertIn("steps.prebuilt.outcome == 'success'", stage["if"])
                 else:
@@ -133,7 +271,7 @@ class WorkflowCacheTests(unittest.TestCase):
                 self.assertLess(steps.index(restore), steps.index(verify))
                 self.assertLess(steps.index(verify), steps.index(build))
                 self.assertLess(steps.index(build), steps.index(stage))
-                save = self.assert_cache_save(steps, path, key, stage)
+                save = self.assert_cache_save(steps, path, key, stage, main_only=is_ci)
                 self.assertLess(steps.index(save), steps.index(handoff))
 
         cas = by_id["cache-cas"]
@@ -153,9 +291,10 @@ class WorkflowCacheTests(unittest.TestCase):
         budget = '"${CAS_MAX_MB:-768}"' if is_ci else "480"
         self.assertIn('ci_cache_helper.py prune-cas --cas-dir "$KEEL_GLOBAL_CACHE_DIR" '
                       f'--max-mb {budget}', prune["run"])
-        self.assertEqual(prune["if"], "steps.cache-cas.outputs.cache-hit != 'true'")
+        prune_guard = "steps.cache-cas.outputs.cache-hit != 'true'"
+        self.assertEqual(prune["if"], f"{MAIN_REF} && {prune_guard}" if is_ci else prune_guard)
         save = self.assert_cache_save(steps, CAS_DIR, cas["with"]["key"], prune,
-                                      bootstrap_provenance=is_ci)
+                                      bootstrap_provenance=is_ci, main_only=is_ci)
         self.assertLess(steps.index(build), steps.index(prune))
         if is_ci:
             self.assertLess(steps.index(save), steps.index(handoff))
@@ -173,7 +312,8 @@ class WorkflowCacheTests(unittest.TestCase):
             self.assertLess(steps.index(cas), steps.index(summary))
             self.assertLess(steps.index(summary), steps.index(handoff))
 
-    def assert_cache_save(self, steps, path, key, preparer, *, bootstrap_provenance=False):
+    def assert_cache_save(self, steps, path, key, preparer, *,
+                          bootstrap_provenance=False, main_only=False):
         save = next(step for step in steps if step.get("uses") == "actions/cache/save@v5"
                     and step["with"]["path"] == path)
         self.assertEqual(save["with"]["key"], key)
@@ -181,7 +321,7 @@ class WorkflowCacheTests(unittest.TestCase):
         if bootstrap_provenance:
             condition += (" && (steps.prebuilt.outcome == 'success' || "
                           "steps.restore-stage1-objects.outputs.hit == 'true')")
-        self.assertEqual(save["if"], condition)
+        self.assertEqual(save["if"], f"{MAIN_REF} && {condition}" if main_only else condition)
         self.assertIs(save["continue-on-error"], True)
         self.assertLess(steps.index(preparer), steps.index(save))
         return save
@@ -228,12 +368,13 @@ class WorkflowCacheTests(unittest.TestCase):
                                   "--github-env", fetch["run"])
                     self.assertNotIn("if", fetch)
                     self.assertLess(steps.index(restore), steps.index(fetch))
-                    if (platform, suffix) != ("windows-x64", "tests"):
+                    if suffix in ("build", "cold-seed"):
                         save = next(step for step in steps
                                     if step.get("uses") == "actions/cache/save@v5"
                                     and step["with"]["path"] == cache_path)
                         self.assertEqual(save["with"]["key"], "${{ steps.llvm-cache.outputs.cache-primary-key }}")
-                        self.assertEqual(save["if"], "steps.llvm-cache.outputs.cache-hit != 'true'")
+                        self.assertEqual(save["if"],
+                                         f"{MAIN_REF} && steps.llvm-cache.outputs.cache-hit != 'true'")
                         self.assertLess(steps.index(fetch), steps.index(save))
                     if suffix == "build":
                         fingerprint = next(step for step in steps if step.get("id") == "cache-keys")
@@ -287,9 +428,8 @@ class WorkflowCacheTests(unittest.TestCase):
                     self.assertEqual(save["uses"], "actions/cache/save@v5")
                     self.assertEqual(save["with"]["path"], OBJECT_DIR)
                     self.assertEqual(save["with"]["key"], cache["with"]["key"])
-                    self.assertEqual(
-                        save["if"], "steps.restore-objects.outputs.cache-hit != 'true'"
-                    )
+                    guard = "steps.restore-objects.outputs.cache-hit != 'true'"
+                    self.assertEqual(save["if"], f"{MAIN_REF} && {guard}" if workflow == "ci" else guard)
                     self.assertIs(save["continue-on-error"], True)
                     self.assertEqual(config["env"][f"{launcher.upper()}_DIR"], OBJECT_DIR)
                     self.assertLess(steps.index(cache), steps.index(config))
@@ -345,9 +485,6 @@ class WorkflowCacheTests(unittest.TestCase):
                         "fail-fast": False,
                         "matrix": {"shard": [1, 2]},
                     })
-                    self.assertEqual(extras["env"]["CAS_SHARD_PREFIX"],
-                                     "kova-cas-tests-v1-linux-x64-extras-"
-                                     "${{ matrix.shard }}-")
                     discovery = next(step for step in extras["steps"] if
                                      step.get("name") == "Run discovered pure-Kova test suites")
                     self.assertEqual(
@@ -447,7 +584,7 @@ class WorkflowCacheTests(unittest.TestCase):
                 self.assertIn("--github-output", verify["run"])
                 self.assertIn("steps.cache-stage1-seed-exe.outputs.cache-hit == 'true'", verify["env"]["CACHE_KEY"])
                 self.assertIn("--bridge-key", verify["run"])
-                self.assertEqual(stage["if"], miss)
+                self.assertEqual(stage["if"], f"{MAIN_REF} && {miss}")
                 self.assertEqual(stage["env"]["BRIDGE_KEY"], verify["env"]["BRIDGE_KEY"])
                 self.assertIn("ci_cache_helper.py stage --layer stage1-exe", stage["run"])
                 self.assertIn("--bridge-key", stage["run"])
@@ -458,6 +595,7 @@ class WorkflowCacheTests(unittest.TestCase):
                         self.assertIn(expected_key.removeprefix("${{ ").removesuffix(" }}"), step["env"]["CACHE_KEY"])
                 save = self.assert_cache_save(
                     steps, f"{CACHE_DIR}/stage1-exe", "${{ steps.stage-stage1-exe.outputs.key }}", stage,
+                    main_only=True,
                 )
                 self.assertEqual(steps[steps.index(build) + 1:steps.index(save) + 1], [abi, stage, save])
                 self.assertIn("--no-tests=error -R '^kova_llvm_bridge_abi_tests$'", abi["run"])
@@ -475,8 +613,23 @@ class WorkflowCacheTests(unittest.TestCase):
         step = next(step for step in gate["steps"] if "COLD_SEED_RESULT" in step.get("env", {}))
         self.assertEqual(step["env"]["COLD_SEED_RESULT"], "${{ needs.linux-x64-cold-seed.result }}")
         self.assertIn("false:skipped|true:success", step["run"])
-        ci_cold = next(step for step in ci["jobs"][name]["steps"]
+        ci_steps = ci["jobs"][name]["steps"]
+        ci_cold = next(step for step in ci_steps
                        if step.get("name") == "Verify cold-seed bootstrap fixed point")
+        restore = next(step for step in ci_steps if step.get("id") == "cold-seed-cache")
+        path = "${{ runner.temp }}/kova-cold-seed-objects"
+        self.assertEqual(restore["uses"], "actions/cache/restore@v5")
+        self.assertEqual(restore["with"], {
+            "path": path,
+            "key": "kova-cold-seed-objects-v1-linux-x64-${{ github.sha }}",
+            "restore-keys": "kova-cold-seed-objects-v1-linux-x64-",
+        })
+        save = next(step for step in ci_steps if step.get("uses") == "actions/cache/save@v5"
+                    and step["with"]["path"] == path)
+        self.assertEqual(save["if"], f"{MAIN_REF} && steps.cold-seed-cache.outputs.cache-hit != 'true'")
+        self.assertEqual(save["with"]["key"], "${{ steps.cold-seed-cache.outputs.cache-primary-key }}")
+        self.assertLess(ci_steps.index(restore), ci_steps.index(ci_cold))
+        self.assertLess(ci_steps.index(ci_cold), ci_steps.index(save))
         self.assertIn("-DKOVA_STATIC_TOOLCHAIN=ON", ci_cold["run"])
         self.assertIn('-DKOVA_MUSL_SYSROOT="$KOVA_MUSL_SYSROOT"', ci_cold["run"])
         self.assertIn("-DKEEL_BOOTSTRAP_FROM_SEED=ON", ci_cold["run"])
@@ -520,17 +673,12 @@ class WorkflowCacheTests(unittest.TestCase):
             with self.subTest(expression=expression):
                 self.assertNotIn("$SOURCE_COMMIT", expression)
 
-    def test_platform_shards_consume_one_build_and_save_separate_cas_snapshots(self):
+    def test_platform_shards_consume_one_build_and_only_restore_caches(self):
         jobs = load_workflow(WORKFLOWS / "ci.yml")["jobs"]
         expected = {
             "linux-x64": 6,
             "windows-x64": 3,
         }
-        prefixes = {
-            "linux-x64": "kova-cas-tests-v2-linux-x64-${{ matrix.shard }}-",
-            "windows-x64": "kova-cas-tests-v1-windows-x64-${{ matrix.shard }}-",
-        }
-        extras_prefix = "kova-cas-tests-v1-linux-x64-extras-${{ matrix.shard }}-"
         for platform, count in expected.items():
             with self.subTest(platform=platform):
                 build_id = f"{platform}-build"
@@ -539,14 +687,12 @@ class WorkflowCacheTests(unittest.TestCase):
                 self.assertEqual(shards["strategy"], {
                     "fail-fast": False, "matrix": {"shard": list(range(1, count + 1))},
                 })
-                self.assertEqual(shards["env"]["CAS_SHARD_PREFIX"], prefixes[platform])
                 consumers = [shards]
                 if platform == "linux-x64":
                     extras = jobs[f"{platform}-extras"]
                     self.assertEqual(extras["strategy"], {
                         "fail-fast": False, "matrix": {"shard": [1, 2]},
                     })
-                    self.assertEqual(extras["env"]["CAS_SHARD_PREFIX"], extras_prefix)
                     consumers.append(extras)
                 upload = next(step for step in build["steps"] if "upload-artifact" in step.get("uses", ""))
                 self.assertEqual(upload["with"]["name"], "${{ github.job }}-ctest")
@@ -555,7 +701,6 @@ class WorkflowCacheTests(unittest.TestCase):
                     self.assertEqual(job["runs-on"], build["runs-on"])
                     self.assertEqual(job["env"]["BUILD_JOB"], build_id)
                     self.assertEqual(job["env"]["BUILD_DIR"], build["env"]["BUILD_DIR"])
-                    self.assertEqual(job["env"]["CAS_MAX_MB"], "192")
                     if platform == "linux-x64":
                         for variable in ("HOST_CLANG_VERSION", "HOST_CLANG_SHA256"):
                             self.assertEqual(job["env"][variable], build["env"][variable])
@@ -565,16 +710,21 @@ class WorkflowCacheTests(unittest.TestCase):
                     steps = job["steps"]
                     download = next(step for step in steps if "download-artifact" in step.get("uses", ""))
                     self.assertEqual(download["with"]["name"], "${{ env.BUILD_JOB }}-ctest")
-                    restore = next(step for step in steps if step.get("id") == "cache-cas")
+                    configure = next(step for step in steps
+                                     if step.get("name") == "Configure the compiler cache")
+                    self.assertEqual(configure["env"]["KEEL_GLOBAL_CACHE_DIR"], CAS_DIR)
+                    self.assertIn('mkdir -p "$KEEL_GLOBAL_CACHE_DIR"', configure["run"])
+                    restore = next(step for step in steps
+                                   if step.get("name") == "Restore the build's compiler CAS")
                     self.assertEqual(restore["uses"], "actions/cache/restore@v5")
-                    self.assertEqual(restore["with"]["path"], CAS_DIR)
-                    self.assertIn("env.CAS_SHARD_PREFIX", restore["with"]["restore-keys"])
-                    self.assertIn("needs[env.BUILD_JOB].outputs.cas-prefix",
-                                  restore["with"]["restore-keys"])
-                    self.assertEqual(restore["with"]["key"],
-                                     "${{ env.CAS_SHARD_PREFIX }}${{ github.sha }}")
-                    prune = next(step for step in steps if step.get("id") == "prune-cas")
-                    self.assert_cache_save(steps, CAS_DIR, restore["with"]["key"], prune)
+                    self.assertEqual(restore["with"], {
+                        "path": CAS_DIR,
+                        "key": "${{ needs[env.BUILD_JOB].outputs.cas-key }}",
+                        "restore-keys": "${{ needs[env.BUILD_JOB].outputs.cas-prefix }}",
+                    })
+                    self.assertFalse(any(step.get("uses", "").startswith("actions/cache/save@")
+                                         for step in steps))
+                    self.assertFalse(any(step.get("id") == "prune-cas" for step in steps))
 
         macos = jobs["macos-arm64-build"]
         self.assertEqual(macos["runs-on"], "macos-15")

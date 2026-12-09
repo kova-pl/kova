@@ -113,6 +113,22 @@ class EscalationTests(unittest.TestCase):
                     self.assert_lane(self.run_cli("--event-name", event, "--git-diff", "..HEAD", *fallback),
                                      "full", cold_seed=bool(fallback))
 
+    def test_cache_warmer_selects_every_build_without_a_diff_base(self):
+        # Reusable workflows inherit the caller's push or dispatch event.
+        for event in ("workflow_call", "push", "workflow_dispatch"):
+            with self.subTest(event=event), tempfile.TemporaryDirectory() as temp:
+                output = Path(temp) / "output"
+                result = self.run_cli("--event-name", event, "--github-output", str(output))
+                self.assert_lane(result, "full", cold_seed=False)
+                self.assertEqual(dict(line.split("=", 1) for line in output.read_text().splitlines()), {
+                    "cold_seed": "false",
+                    "matched_paths": "[]",
+                    "lane": "full",
+                    "run_linux": "true",
+                    "run_macos": "true",
+                    "run_windows": "true",
+                })
+
     def test_pr_lightweight_allowlist_and_github_outputs(self):
         with tempfile.TemporaryDirectory() as temp:
             output = Path(temp) / "output"
@@ -269,7 +285,8 @@ class WorkflowContractTests(unittest.TestCase):
     def test_ci_classifies_and_conditionally_runs_the_cold_seed_job(self):
         classifier = self.jobs["ci-escalation"]
         cold = self.jobs["linux-x64-cold-seed"]
-        condition = ("(github.event_name != 'pull_request' || !github.event.pull_request.draft) "
+        condition = ("inputs.warm_only != true && "
+                     "(github.event_name != 'pull_request' || !github.event.pull_request.draft) "
                      "&& needs.ci-escalation.outputs.cold_seed == 'true'")
         outputs = {key: f"${{{{ steps.classify.outputs.{key} }}}}" for key in (
             "cold_seed", "lane", "run_linux", "run_macos", "run_windows",
@@ -367,7 +384,7 @@ class WorkflowContractTests(unittest.TestCase):
             }
             if yaml is None:
                 self.assertEqual(set(re.search(r"(?m)^    needs: \[(.+)\]$", gate)[1].split(", ")), needs)
-                self.assertIn("    if: always()\n", gate)
+                self.assertIn("    if: always() && inputs.warm_only != true\n", gate)
                 self.assertIn("    runs-on: ubuntu-24.04\n", gate)
                 flattened = re.sub(r"\s+", " ", gate.replace(">-", ""))
                 for name, value in mappings.items():
@@ -378,7 +395,7 @@ class WorkflowContractTests(unittest.TestCase):
                                      .split("\n\n", 1)[0])
             else:
                 self.assertEqual(set(gate["needs"]), needs)
-                self.assertEqual(gate["if"], "always()")
+                self.assertEqual(gate["if"], "always() && inputs.warm_only != true")
                 self.assertEqual(gate["runs-on"], "ubuntu-24.04")
                 step = gate["steps"][0]
                 self.assertEqual(step["env"], mappings)
@@ -446,10 +463,11 @@ class WorkflowContractTests(unittest.TestCase):
     def test_prebuilt_suites_runs_tooling_tests_independent_of_lane(self):
         prebuilt = self.jobs["prebuilt-suites"]
         if yaml is None:
-            self.assertNotRegex(prebuilt, r"(?m)^    (if|needs):")
+            self.assertIn("    if: inputs.warm_only != true\n", prebuilt)
+            self.assertNotRegex(prebuilt, r"(?m)^    needs:")
             run = prebuilt.split("      - name: Test CI routing and std core boundaries\n", 1)[1]
         else:
-            self.assertNotIn("if", prebuilt)
+            self.assertEqual(prebuilt["if"], "inputs.warm_only != true")
             self.assertNotIn("needs", prebuilt)
             step = next(step for step in prebuilt["steps"]
                         if step.get("name") == "Test CI routing and std core boundaries")
