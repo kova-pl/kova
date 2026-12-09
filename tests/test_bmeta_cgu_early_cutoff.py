@@ -152,6 +152,17 @@ pub fn new_value() -> i64 { return Added { value: 99 }.value }
         self.assertEqual(self.counts(self.build(**options)), (7, 1))
         self.assert_uncached_behavior(self.checkout, 10, **options)
 
+    def test_unrelated_module_rename_preserves_other_cgus(self):
+        _, main = self.graph()
+        self.assertEqual(self.counts(self.build()), (0, 27))
+        original = self.checkout / "src/sibling_07.keel"
+        source = original.read_text(encoding="utf-8")
+        original.unlink()
+        self.write("src/renamed_07.keel", source.replace("package sibling_07", "package renamed_07"))
+        self.write("src/main.keel", main.replace("import sibling_07", "import renamed_07"))
+        self.assertEqual(self.counts(self.build()), (26, 1))
+        self.run_program(10)
+
     def test_only_referenced_shared_bodies_invalidate_callers(self):
         provider = """\
 package provider
@@ -216,6 +227,22 @@ fn main() -> i64 { return inline_client_value() + generic_client_value() + plain
         self.assertNotEqual(producer.read_bytes(), COMPILER.read_bytes())
         self.assertEqual(self.counts(self.build(compiler=producer, **abi)), (0, 27))
         self.assertEqual(self.counts(self.build(compiler=producer, **abi)), (27, 0))
+        self.run_program(10)
+
+    def test_runtime_header_fallback_tracks_content(self):
+        self.graph()
+        self.assertEqual(self.counts(self.build()), (0, 27))
+        toolchain = self.work / "toolchain"
+        (toolchain / "std").mkdir(parents=True)
+        relative = Path("runtime/abi/include/keel/runtime")
+        headers = toolchain / relative
+        shutil.copytree(ROOT / relative, headers)
+        options = {"KEEL_SOURCE_ROOT": str(toolchain)}
+        self.assertEqual(self.counts(self.build(**options)), (27, 0))
+        with (headers / "rt_types.h").open("a", encoding="utf-8") as stream:
+            stream.write("\n/* Test runtime ABI header fingerprint. */\n")
+        self.assertEqual(self.counts(self.build(**options)), (0, 27))
+        self.assertEqual(self.counts(self.build(**options)), (27, 0))
         self.run_program(10)
 
     @unittest.skipIf(os.name == "nt", "release CGUs are disabled for COFF")
