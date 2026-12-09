@@ -461,30 +461,38 @@ const BUILD_CACHE_RECORD_LIMIT: i64 = 1048576
 const BUILD_CACHE_RECORD_MAGIC: String = "keel.cache.v2\t"
 
 fn build_read_cache_text(cache: BuildCas, path: String) -> String {
-    if !cache.fs.is_file(path) { return "" }
-    let bytes = cache.fs.read_bytes(path, BUILD_CACHE_RECORD_LIMIT + 128) catch { return "" }
+    return build_read_cache_text_limit(cache.fs, path, BUILD_CACHE_RECORD_LIMIT)
+}
+
+fn build_read_cache_text_limit(fs: BuildCacheFs, path: String, limit: i64) -> String {
+    if !fs.is_file(path) { return "" }
+    let bytes = fs.read_bytes(path, limit + 128) catch { return "" }
     defer bytes.destroy()
     if bytes.index_of_byte(0, 0).is_some() { return "" }
     let text = bytes.to_str() catch { return "" }
     if !starts_with(text, BUILD_CACHE_RECORD_MAGIC) {
-        return if text.len <= BUILD_CACHE_RECORD_LIMIT { text } else { "" }
+        return if text.len <= limit { text } else { "" }
     }
     let end = find_byte_offset(text, "\n", 0) ?? { return "" }
     let fields = build_cache_fields(build_str_slice(text, BUILD_CACHE_RECORD_MAGIC.len, end), 9)
     defer fields.destroy()
     if fields.len() != 2 { return "" }
     let payload = build_str_slice(text, end + 1, text.len)
-    if payload.len > BUILD_CACHE_RECORD_LIMIT || fields.index_get(0) != build_i64_text(payload.len) ||
+    if payload.len > limit || fields.index_get(0) != build_i64_text(payload.len) ||
         fields.index_get(1) != sha256_hex(path + "\n" + payload) { return "" }
     return payload
 }
 fn build_publish_cache_text(cache: BuildCas, path: String, text: String) -> Result[void, String] {
-    if text.len > BUILD_CACHE_RECORD_LIMIT { return Err("oversized cache record") }
+    return build_publish_cache_text_limit(cache.fs, path, text, BUILD_CACHE_RECORD_LIMIT)
+}
+
+fn build_publish_cache_text_limit(fs: BuildCacheFs, path: String, text: String, limit: i64) -> Result[void, String] {
+    if text.len > limit { return Err("oversized cache record") }
     let checksum = sha256_hex(path + "\n" + text)
     let framed = BUILD_CACHE_RECORD_MAGIC + build_i64_text(text.len) + "\t" + checksum + "\n" + text
     let bytes = Bytes.from_str(framed) catch { return Err("cannot allocate cache record") }
     defer bytes.destroy()
-    return cache.fs.publish_cache_file(path, bytes)
+    return fs.publish_cache_file(path, bytes)
 }
 fn build_publish_record(cache: BuildCas, area: String, key: String, text: String) -> Result[void, String] {
     if !build_digest_valid(key) { return Err("invalid cache record key") }

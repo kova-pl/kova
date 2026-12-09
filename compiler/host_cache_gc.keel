@@ -89,9 +89,20 @@ fn host_cache_gc_cgu_key(path: String, prefix: String, suffix: String) -> String
     return if build_digest_valid(key) && path == hac_slot("cas", key, name) { key } else { "" }
 }
 
+fn host_cache_gc_frontend_key(path: String, area: String, suffix: String) -> String {
+    if !starts_with(path, "frontend-v1/" + area + "/") { return "" }
+    let name = path_basename(path)
+    if name.len != 64 + suffix.len || !ends_with(name, suffix) { return "" }
+    let key = str_slice(name, 0, 64)
+    return if build_digest_valid(key) && path == hfc_blob(area, key, suffix) { key } else { "" }
+}
+
 fn host_cache_gc_blob(path: String) -> bool {
     return host_cache_shard(path, "cas") || host_cache_gc_cgu_key(path, "cgu-", ".o") != "" ||
-        host_cache_gc_cgu_key(path, "cgu-", ".o.dwo") != ""
+        host_cache_gc_cgu_key(path, "cgu-", ".o.dwo") != "" ||
+        host_cache_gc_frontend_key(path, "kir", ".kbir") != "" ||
+        host_cache_gc_frontend_key(path, "kir", ".kir") != "" ||
+        host_cache_gc_frontend_key(path, "check-reports", ".kchk") != ""
 }
 
 fn host_cache_gc_manifest(path: String) -> bool {
@@ -100,7 +111,9 @@ fn host_cache_gc_manifest(path: String) -> bool {
     }
     if path_dirname(path) == "projection-v1" && build_digest_valid(path_basename(path)) { return true }
     return host_cache_gc_cgu_key(path, "cgu-", ".o.digests") != "" ||
-        host_cache_gc_cgu_key(path, "kir-", ".cgu") != ""
+        host_cache_gc_cgu_key(path, "kir-", ".cgu") != "" ||
+        host_cache_gc_frontend_key(path, "entries", ".json") != "" ||
+        host_cache_gc_frontend_key(path, "checks", ".ref") != ""
 }
 
 fn host_cache_gc_reference(path: String, files: HashMap[String, HostCacheEntry], refs: Vec[String]) -> bool {
@@ -109,10 +122,35 @@ fn host_cache_gc_reference(path: String, files: HashMap[String, HostCacheEntry],
     return true
 }
 
+fn host_cache_gc_frontend_references(fs: BuildCacheFs, path: String,
+    files: HashMap[String, HostCacheEntry], refs: Vec[String]) -> bool {
+    if host_cache_gc_frontend_key(path, "checks", ".ref") != "" {
+        let digest = build_read_cache_text_limit(fs, path, 64)
+        return build_digest_valid(digest) &&
+            host_cache_gc_reference(hfc_blob("check-reports", digest, ".kchk"), files, refs)
+    }
+    let key = host_cache_gc_frontend_key(path, "entries", ".json")
+    let record = build_read_cache_text_limit(fs, path, HFC_MANIFEST_LIMIT)
+    if build_json_text(record, "format") != "keel.frontend.v2" || build_json_text(record, "key") != key { return false }
+    let kir = build_json_text(record, "kir")
+    if !build_digest_valid(kir) { return false }
+    let ordinary = host_cache_gc_reference(hfc_blob("kir", kir, ".kbir"), files, refs)
+    let framed = host_cache_gc_reference(hfc_blob("kir", kir, ".kir"), files, refs)
+    let packages = build_json_array(build_json_raw(record, "packages")) catch { return false }
+    defer packages.destroy()
+    let mut valid = (ordinary || framed) && !packages.is_empty()
+    for package_record in packages {
+        let digest = build_json_text(package_record, "bmeta")
+        if !build_digest_valid(digest) || !host_cache_gc_reference(build_cas_path(digest), files, refs) { valid = false }
+    }
+    return valid
+}
+
 fn host_cache_gc_references(fs: BuildCacheFs, root: String, entry: HostCacheEntry,
     files: HashMap[String, HostCacheEntry], refs: Vec[String]) -> bool {
     let path = entry.path
     if host_cache_shard(path, "ac") { return host_cache_action_references(fs, entry, files, refs) }
+    if starts_with(path, "frontend-v1/") { return host_cache_gc_frontend_references(fs, path, files, refs) }
     if starts_with(path, "cas/") {
         let keys = hac_read_index(path_join(root, path))
         defer keys.destroy()
@@ -275,7 +313,7 @@ fn host_cache_gc_run(fs: BuildCacheFs, root: String, options: HostCacheGcOptions
 
     let entries = Vec[HostCacheEntry].new()
     defer entries.destroy()
-    for area in ["cas", "ac", "early", "link-actions-v2", "macho-hotpatch-v1", "projection-v1"] {
+    for area in ["cas", "ac", "early", "link-actions-v2", "macho-hotpatch-v1", "projection-v1", "frontend-v1"] {
         host_cache_collect(fs.handle, root, area, entries)
     }
     host_cache_gc_sweep(fs, root, entries, options, json, interval.is_some())

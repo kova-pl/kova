@@ -3,6 +3,7 @@
 
 import ctypes
 import errno
+import json
 import os
 from pathlib import Path
 import random
@@ -34,6 +35,8 @@ def stage(compiler, directory, env):
     harness = directory / ("cache-harness.exe" if os.name == "nt" else "cache-harness")
     staged = {**env, "KEEL_INSTALLED_ROOT": str(sources), "KEEL_STD_DIR": str(sources / "std"),
               "KOVA_STD_DIR": str(sources / "std"), "KEEL_CGU_CACHE": "0"}
+    staged.update(dict.fromkeys(("KOVA_CACHE_DIR", "KEEL_CACHE_DIR", "KEEL_GLOBAL_CACHE_DIR"),
+                                str(directory / "compiler-cache")))
     subprocess.run([compiler, "build", sources / "compiler" / fixture.name, "--self-link",
                     "--opt=0", "-o", harness], env=staged, check=True, timeout=480)
     stage_shared_bridge(compiler, harness)
@@ -71,7 +74,8 @@ class AtomicCacheTest(unittest.TestCase):
         cls.env = {
             **os.environ, "KOVA_STD_DIR": str(ROOT / "std"), "KEEL_STD_DIR": str(ROOT / "std"),
             "KEEL_RT_LIB": str(cls.compiler.parent / "libkeel_rt.a"),
-            "KEEL_BACKEND_RSP": str(cls.compiler.parent / "keel_backend_libs.rsp"),
+            "KEEL_BACKEND_RSP": os.environ.get("KEEL_BACKEND_RSP",
+                                              str(cls.compiler.parent / "keel_backend_libs.rsp")),
             "KOVA_CACHE_MIN_FREE_BYTES": "0", "KOVA_CACHE_MAX_BYTES": "24GiB",
             "KOVA_CACHE_TARGET_BYTES": "16GiB", "KOVA_CACHE_GC_INTERVAL_SECONDS": "300",
         }
@@ -199,6 +203,25 @@ class AtomicCacheTest(unittest.TestCase):
         self.gc(0, 0)
         for index, files in enumerate(generations):
             self.assertEqual([path.exists() for path in files], [index >= 2] * 3, files)
+
+    def test_frontend_manifest_keeps_its_snapshot_and_metadata(self):
+        action, metadata = self.seed("metadata", b"frontend interface")
+        if os.name == "nt":
+            action.chmod(0o600)
+        action.unlink()
+        key = "a" * 64
+        kir = "b" * 64
+        entry = self.cache / "frontend-v1/entries" / key[:2] / f"{key}.json"
+        snapshot = self.cache / "frontend-v1/kir" / kir[:2] / f"{kir}.kbir"
+        snapshot.parent.mkdir(parents=True)
+        snapshot.write_bytes(b"snapshot")
+        entry.parent.mkdir(parents=True)
+        entry.write_text(json.dumps({"format": "keel.frontend.v2", "key": key, "kir": kir,
+                                     "packages": [{"bmeta": metadata.name}]}))
+        self.gc(10000, 0)
+        self.assertTrue(all(path.is_file() for path in (entry, snapshot, metadata)))
+        self.gc(0, 0)
+        self.assertFalse(any(path.exists() for path in (entry, snapshot, metadata)))
 
     def test_materialization_isolates_writes_and_replaces_destination(self):
         _action, blob = self.seed("clone", os.urandom(256 * 1024))
