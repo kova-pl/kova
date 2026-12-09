@@ -194,7 +194,7 @@ if [[ -f "$BUILD_DIR/CMakeCache.txt" ]]; then
 fi
 
 echo "[2/5] Functional check of public kova"
-"$BUILD_DIR/kova" --version | grep -E '^kova [0-9]+\.[0-9]+\.[0-9]+ \(stage1 self-hosted\)$'
+"$BUILD_DIR/kova" --version | grep -E '^kova [0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)? \(stage1 self-hosted\)$'
 "$BUILD_DIR/kova" check "$hello" --emit-sema-json | python3 -c '
 import json, sys
 snapshot = json.load(sys.stdin)
