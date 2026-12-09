@@ -83,6 +83,90 @@ fn verify_byte_quota_conservation() -> bool {
         drained_state.closed
 }
 
+fn verify_byte_reservation_replay_and_shutdown() {
+    let channel = ByteBoundedChannel[i64].create(32)
+    defer channel.destroy()
+    let foreign = ByteBoundedChannel[i64].create(32)
+    defer foreign.destroy()
+    let first = channel.try_reserve_bytes(16) catch { assert(false); return }
+    let second = channel.try_reserve_bytes(16) catch { assert(false); return }
+    let other = foreign.try_reserve_bytes(16) catch { assert(false); return }
+    match channel.send(other, 1) {
+        Err(ByteChanErr.InvalidReservation) => {},
+        _ => assert(false),
+    }
+    let _ = foreign.release_reservation(other) catch { assert(false); return }
+    let _ = channel.release_reservation(first) catch { assert(false); return }
+    match channel.send(first, 1) {
+        Err(ByteChanErr.InvalidReservation) => {},
+        _ => assert(false),
+    }
+    assert_eq(channel.snapshot().reserved_bytes, 16)
+
+    let remaining = channel.try_reserve_bytes(16) catch { assert(false); return }
+    match channel.reserve_until(1, monotonic_now_ns() + 20000000) {
+        Err(ByteChanErr.QuotaTimedOut(reason)) => assert_eq(reason, HOLD_REASON_BYTE_QUOTA_FULL),
+        _ => assert(false),
+    }
+    channel.close()
+    match channel.send(second, 2) {
+        Err(ByteChanErr.Closed) => {},
+        _ => assert(false),
+    }
+    let _ = channel.release_reservation(remaining) catch { assert(false); return }
+    assert_eq(channel.snapshot().reserved_bytes, 0)
+    assert_eq(channel.snapshot().live_reservations, 0)
+}
+
+struct ByteTestEnvelope {
+    index: i64,
+    checksum: i64,
+}
+
+@test("KOV-1323 byte quota tracks reservation identity, timed backpressure, and shutdown")
+fn test_byte_reservation_replay_and_shutdown() {
+    verify_byte_reservation_replay_and_shutdown()
+}
+
+@test("KOV-1323 byte quota conserves charges in a concurrent FIFO exchange")
+fn test_byte_concurrent_fifo() {
+    let channel = ByteBoundedChannel[ByteTestEnvelope].create(16)
+    defer channel.destroy()
+    let manager = TaskMgr.isolated(2, 8)
+    defer manager.destroy()
+    let deadline = monotonic_now_ns() + 5000000000
+    let scope = TaskScope.create(manager, deadline)
+    defer scope.destroy()
+    scope.spawn(move || {
+        let mut index: i64 = 0
+        while index < 256 {
+            let ticket = channel.reserve_until(1, deadline) catch { assert(false); return }
+            let _ = channel.send(ticket, ByteTestEnvelope { index: index, checksum: index * 3 }) catch { assert(false); return }
+            index += 1
+        }
+        channel.close()
+    }) catch { assert(false) }
+    scope.spawn(move || {
+        let mut index: i64 = 0
+        while index < 256 {
+            let value = channel.recv_until(deadline) catch { assert(false); return }
+            assert_eq(value.index, index)
+            assert_eq(value.checksum, index * 3)
+            index += 1
+        }
+        match channel.recv_until(deadline) {
+            Err(ByteChanErr.Closed) => {},
+            _ => assert(false),
+        }
+    }) catch { assert(false) }
+    assert_eq(scope.join(), 0)
+    let snapshot = channel.snapshot()
+    assert_eq(snapshot.used_bytes, 0)
+    assert_eq(snapshot.reserved_bytes, 0)
+    assert_eq(snapshot.live_reservations, 0)
+    assert(snapshot.closed && snapshot.high_water_bytes <= 16)
+}
+
 fn verify_permit_conservation_and_timeout() {
     let pool = PermitPool.create(17, 2)
     defer pool.destroy()
