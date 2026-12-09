@@ -740,6 +740,10 @@ def _read_action_references(path: Path, action_key: str | None = None) -> set[st
         text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         return set()
+    if text.startswith("keel.cache.v2\t"):
+        _, separator, text = text.partition("\n")
+        if not separator:
+            return set()
     if path.parent.parent.name == "macho-hotpatch-v1":
         try:
             record = json.loads(text)
