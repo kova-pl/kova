@@ -160,7 +160,7 @@ class AtomicCacheTest(unittest.TestCase):
         fresh = temporary / "recent.tmp"
         fresh.write_bytes(b"recent")
         for lock, mode in (("gc.lock", fcntl.LOCK_EX), ("gc.active", fcntl.LOCK_SH)):
-            with (self.cache / lock).open("rb") as held:
+            with (self.cache / lock).open("a+b") as held:
                 fcntl.flock(held, mode | fcntl.LOCK_NB)
                 self.assertEqual(self.gc(15000, 10000), "")
                 self.assertTrue(cold.exists() and stale.exists())
@@ -274,6 +274,7 @@ class AtomicCacheTest(unittest.TestCase):
         collectors = []
         observed = []
         errors = []
+        high, low = 12 << 20, 8 << 20
 
         def monitor():
             try:
@@ -281,7 +282,7 @@ class AtomicCacheTest(unittest.TestCase):
                     count = self.run_harness("audit")
                     if count:
                         observed.append(int(count))
-                    if self.gc(1 << 25, 1 << 24):
+                    if self.gc(high, low):
                         collectors.append(True)
             except Exception as error:
                 errors.append(error)
@@ -295,9 +296,14 @@ class AtomicCacheTest(unittest.TestCase):
             for worker in range(8):
                 data = self.work / f"payload-{worker}"
                 data.write_bytes(os.urandom(4 * 1024 * 1024))
-                child = subprocess.Popen([self.harness, "writer", self.cache, str(worker), data],
-                                         env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                child = subprocess.Popen(
+                    ["/bin/sh", "-c", 'read -r start && exec "$@"', "writer",
+                     self.harness, "writer", self.cache, str(worker), data],
+                    env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                 children[child.pid] = child
+            for child in children.values():
+                child.stdin.write("start\n")
+                child.stdin.flush()
             deadline = time.monotonic() + 90
             while len(killed) < 2 and time.monotonic() < deadline:
                 candidates = []
@@ -333,7 +339,7 @@ class AtomicCacheTest(unittest.TestCase):
             thread.join(timeout=125)
         self.assertFalse(errors, errors)
         self.assertTrue(observed and collectors)
-        self.gc(1 << 25, 1 << 24, "--tmp-max-age", "0s")
+        self.gc(high, low, "--tmp-max-age", "0s")
         self.assertGreater(int(self.run_harness("audit")), 0)
 
 
