@@ -20,10 +20,10 @@ SHA256SUMS.txt has one sorted record per archive:
   <lowercase SHA-256><two ASCII spaces><archive basename><LF>
 
 Stable versions are vX.Y.Z. Preview versions are vX.Y.Z-preview.N. Nightly
-versions are vX.Y.Z-nightly.YYYYMMDD or vX.Y.Z-nightly.YYYYMMDDHHMM. The
-version argument may also use the release/vX.Y.Z tag spelling; it is
-normalized to the semantic vX.Y.Z version and preserves release/vX.Y.Z as
-the manifest tag. Nightly manifests accept the semantic version tag, the
+versions are vX.Y.Z-nightly.YYYYMMDD or vX.Y.Z-nightly.YYYYMMDDHHMM, with UTC
+years 1900 through 2099. The release/vX.Y.Z tag spelling is normalized to
+the semantic vX.Y.Z version and keeps release/vX.Y.Z as the manifest tag.
+Nightly manifests accept the semantic version tag, the
 dated nightly-YYYYMMDD or nightly-YYYYMMDDHHMM tag, or the rolling nightly
 tag. Set RELEASE_TAG (or KOVA_RELEASE_TAG/KEEL_RELEASE_TAG) to override the
 exact Git tag explicitly.
@@ -97,9 +97,7 @@ fi
 component='(0|[1-9][0-9]*)'
 stable_pattern="v$component\\.$component\\.$component"
 preview_pattern="$stable_pattern-preview\\.[1-9][0-9]*"
-nightly_date='(19|20)[0-9]{2}(0[1-9]|1[0-2])(0[1-9]|[12][0-9]|3[01])'
-nightly_time='([01][0-9]|2[0-3])[0-5][0-9]'
-nightly_stamp_pattern="(($nightly_date$nightly_time)|$nightly_date)"
+nightly_stamp_pattern='[0-9]{8}([0-9]{4})?'
 nightly_pattern="$stable_pattern-nightly\\.$nightly_stamp_pattern"
 legacy_pattern='v[0-9]+\.[0-9]+\.[0-9]+([-+][A-Za-z0-9.+-]+)?'
 case "$channel" in
@@ -133,16 +131,14 @@ if [[ "$channel" == nightly ]]; then
     version_stamp=${version##*-nightly.}
     if ! "${python[@]}" - "$version_stamp" <<'PY'
 import datetime
-import re
 import sys
 
 stamp = sys.argv[1]
 formats = {8: "%Y%m%d", 12: "%Y%m%d%H%M"}
-stamp_format = formats.get(len(stamp))
-if stamp_format is None or not re.fullmatch(r"[0-9]+", stamp):
-    sys.exit("nightly version date stamp must use YYYYMMDDHHMM or YYYYMMDD")
+if not 1900 <= int(stamp[:4]) <= 2099:
+    sys.exit("nightly version date stamp year must be between 1900 and 2099")
 try:
-    datetime.datetime.strptime(stamp, stamp_format)
+    datetime.datetime.strptime(stamp, formats[len(stamp)])
 except ValueError:
     sys.exit("nightly version date stamp is not a valid UTC calendar date and time")
 PY
@@ -241,16 +237,6 @@ artifact_dir = Path(artifact_text)
 checksums = Path(checksums_text)
 manifest = Path(manifest_text)
 version_number = version[1:] if version.startswith("v") else version
-if channel == "nightly":
-    stamp = version.rsplit("-nightly.", 1)[-1]
-    formats = {8: "%Y%m%d", 12: "%Y%m%d%H%M"}
-    stamp_format = formats.get(len(stamp))
-    if stamp_format is None or not re.fullmatch(r"[0-9]+", stamp):
-        raise ValueError("nightly date stamp must use YYYYMMDDHHMM or YYYYMMDD")
-    try:
-        datetime.strptime(stamp, stamp_format)
-    except ValueError:
-        raise ValueError("nightly date stamp is not a valid UTC calendar date and time")
 
 targets = {
     "linux-aarch64": ("tar.gz", "aarch64-unknown-linux-musl"),

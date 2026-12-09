@@ -213,8 +213,17 @@ class ManifestTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("does not match version", result.stderr)
 
+    def test_nightly_versions_reject_years_outside_1900_through_2099(self):
+        for stamp in ("210001012359", "189912312359"):
+            with self.subTest(stamp=stamp):
+                result = self.publish(version=f"v0.4.4-nightly.{stamp}",
+                                      release_tag=f"nightly-{stamp}", channel="nightly")
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("year must be between 1900 and 2099", result.stderr)
+                self.assertEqual(list(self.directory.iterdir()), [])
+
     def test_nightly_manifests_share_assets_across_three_tags(self):
-        for stamp in ("20261205", "202612091435"):
+        for stamp in ("20261205", "202612091435", "202402292359"):
             nightly = f"v0.4.4-nightly.{stamp}"
             with self.subTest(stamp=stamp):
                 self.reset(nightly)
@@ -247,7 +256,7 @@ class ManifestTests(unittest.TestCase):
                                  sorted((nightly, f"nightly-{stamp}", "nightly")))
                 shutil.rmtree(destination)
 
-        for stamp in ("202602301200", "202612092400", "20261209"):
+        for stamp in ("202602301200", "202612092400", "20261209", "210001012359", "189912312359"):
             nightly = "v0.4.4-nightly.202612091435"
             self.reset(nightly)
             destination = self.directory / "nightly-manifests"
