@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -181,6 +182,39 @@ pub fn new_value() -> i64 { return Added { value: 99 }.value }
 """), encoding="utf-8")
         self.assertEqual(self.counts(self.build(KEEL_FRONTEND_CACHE="0")), (26, 1))
         self.assert_uncached_behavior(self.checkout, 18)
+
+    def test_frontend_patch_preserves_scoped_closure_symbols(self):
+        provider = """\
+package provider
+pub fn value() -> i64 {
+    let a = |x: i64| -> i64 { return x + 1 }
+    let b = |x: i64| -> i64 { return x + 2 }
+    let c = |x: i64| -> i64 { return x + 3 }
+    let d = |x: i64| -> i64 { return x + 4 }
+    return d(c(b(a(0))))
+}
+"""
+        self.write("src/provider.keel", provider)
+        self.write("src/main.keel", "import provider.{value}\nfn main() -> i64 { return value() }\n")
+        kir = self.work / "closures.kir"
+        env = {**self.env, "KEEL_KIR_LOCS": "2"}
+
+        def build(**overrides):
+            result = self.run_command(COMPILER, "build", ".", "--opt=0", "-o", self.output,
+                                      "--timings", "--format=json", f"--emit-kir={kir}",
+                                      env={**env, **overrides})
+            timings = json.loads(result.stdout.splitlines()[-1])
+            symbols = re.findall(r"\$closure\.\d+", kir.read_text(encoding="utf-8"))
+            self.assertEqual(len(set(symbols)), 4)
+            return timings, symbols
+
+        build()
+        self.write("src/provider.keel", provider.replace("return x + 1", "return x + 5"))
+        timings, warm = build()
+        self.assertEqual(timings["frontend_patch_hits"], 1)
+        self.run_program(14)
+        _, clean = build(KEEL_FRONTEND_CACHE="0")
+        self.assertEqual(warm, clean)
 
     def test_only_referenced_shared_bodies_invalidate_callers(self):
         provider = """\
