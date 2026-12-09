@@ -10,7 +10,11 @@ import subprocess
 import sys
 
 
-ENTRY_OBJECTS = {"boot_from_kir.c.o", "boot_from_kir.c.obj", "main.cpp.o", "main.cpp.obj"}
+ENTRY_OBJECTS = {
+    "boot_from_kir.c.o", "boot_from_kir.c.obj",
+    "seed_wait_stubs.c.o", "seed_wait_stubs.c.obj",
+    "main.cpp.o", "main.cpp.obj",
+}
 INPUT_FILE = re.compile(r"\.(?:a|lib|o|obj|dylib|tbd|dll|so(?:\.\d+)*)$", re.IGNORECASE)
 SHARED_LIB_FILE = re.compile(r"\.(?:dylib|dll|so(?:\.\d+)*)$", re.IGNORECASE)
 LINK_DEPFILE = re.compile(r"\.d$", re.IGNORECASE)

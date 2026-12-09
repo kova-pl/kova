@@ -345,20 +345,6 @@ void keel_trap(const char* msg);
 uint64_t keel_test_seed_from_environment(uint64_t seed);
 void keel_rt_fatal_trap(const char* msg);
 
-#if defined(_MSC_VER)
-#define KEEL_WAIT_COFF_FALLBACK(name) \
-    __pragma(comment(linker, "/alternatename:" #name "=keel_sync_kova_archive_required"))
-KEEL_WAIT_COFF_FALLBACK(keel_wait_core_init)
-KEEL_WAIT_COFF_FALLBACK(keel_wait_core_state)
-KEEL_WAIT_COFF_FALLBACK(keel_wait_core_park)
-KEEL_WAIT_COFF_FALLBACK(keel_wait_core_settle)
-KEEL_WAIT_COFF_FALLBACK(keel_wait_core_cancel)
-KEEL_WAIT_COFF_FALLBACK(keel_wait_core_complete_io)
-KEEL_WAIT_COFF_FALLBACK(keel_wait_cleanup_reserve_acquire)
-KEEL_WAIT_COFF_FALLBACK(keel_wait_cleanup_reserve_release)
-#undef KEEL_WAIT_COFF_FALLBACK
-#endif
-
 /* Legacy rt_sync.h owns the unprefixed node/queue names and layouts.
  * Resource predicates and membership share the resource lock. Acquire it
  * before an op gate, order two distinct op gates by address, and reject a
