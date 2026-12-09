@@ -2944,3 +2944,11 @@ if(UNIX)
         endif()
     endforeach()
 endif()
+
+foreach(_keel_coro_verifier_case IN ITEMS harness 0 2)
+    add_test(NAME kova_coro_verifier_${_keel_coro_verifier_case}
+        COMMAND ${_keel_stage1_bootstrap_env}
+            "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/coro_verifier/run.py"
+            "${_keel_coro_verifier_case}" "${_keel_public_exe}")
+    set_tests_properties(kova_coro_verifier_${_keel_coro_verifier_case} PROPERTIES TIMEOUT 660)
+endforeach()
