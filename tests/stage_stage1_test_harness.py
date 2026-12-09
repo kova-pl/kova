@@ -24,7 +24,9 @@ def main():
 
     # The test entry point owns main. Keep the compiler module and its imports
     # available to the test fixtures without writing into the source tree.
-    compiler = sources / "kova_s1.keel"
+    compiler = sources / "kova_s1.kova"
+    if not compiler.is_file():
+        compiler = sources / "kova_s1.keel"
     prefix, marker, _ = compiler.read_text(encoding="utf-8").rpartition("\nfn main() -> i64 {")
     if not marker:
         raise ValueError(f"could not find the compiler entry point in {compiler}")

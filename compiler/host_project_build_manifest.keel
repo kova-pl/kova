@@ -27,6 +27,7 @@ const HPB_ARTIFACT_LIMIT: i64 = 268435456
 
 struct HpbOverlay {
     path: String, text: String, dependency: String, source: String,
+    forwarding: bool = false,
 }
 
 pub struct HostProjectOverlay { pub path: String, pub text: String, }
@@ -244,11 +245,30 @@ fn hpb_manifest_file(root: String) -> String {
     return ""
 }
 
+fn hpb_std_reference(text: String) -> bool {
+    return build_text_starts(text, "// Reference-only ") ||
+        build_text_starts(text, "// Keel public API reference ")
+}
+
+// Some legacy std packages publish non-compilable API references beside their implementations.
+fn hpb_std_reference_twin(path: String) -> bool {
+    if !build_text_ends(path, ".kova") || !hpb_is_file(path_join(path_dirname(path), path_stem(path) + ".keel")) {
+        return false
+    }
+    return hpb_std_reference(hpb_read(path, HPB_FILE_LIMIT) catch { "" })
+}
+
+fn hpb_local_cache_leaf(root: String) -> String {
+    if hpb_manifest_file(root) == "mod.kova" || hpb_is_file(path_join(root, "kova.work")) { return ".kova-cache" }
+    if hpb_is_dir(path_join(root, ".kova-cache")) { return ".kova-cache" }
+    return ".keel-cache"
+}
+
 fn hpb_discover(path: String) -> Result[HpbLocation, String] {
     let mut root = path
     while true {
         let file = hpb_manifest_file(root)
-        if file != "" || hpb_is_file(path_join(root, "keel.work")) {
+        if file != "" || hpb_is_file(path_join(root, "kova.work")) || hpb_is_file(path_join(root, "keel.work")) {
             return Ok(HpbLocation { root: root, file: file })
         }
         let parent = path_dirname(root)
@@ -264,6 +284,16 @@ fn hpb_workspace_at(root: String) -> Result[Option[HpbWorkspace], String] {
         let parsed = try hpb_read_mod_kova(root)
         if let Some(m) = parsed.package { build_manifest_destroy(m) }
         if let Some(w) = parsed.workspace { return Ok(Some(HpbWorkspace { root: root, manifest: w, modern: true })) }
+    }
+    let separate = path_join(root, "kova.work")
+    if hpb_is_file(separate) {
+        let source = try hpb_read(separate, HPB_FILE_LIMIT)
+        let parsed = parse_mod_kova(source) catch original {
+            parse_mod_kova("Workspace " + source) catch { return Err("kova.work: " + original) }
+        }
+        if let Some(m) = parsed.package { build_manifest_destroy(m) }
+        let Some(w) = parsed.workspace else { return Err("kova.work: missing Workspace declaration") }
+        return Ok(Some(HpbWorkspace { root: root, manifest: w, modern: true }))
     }
     let legacy = path_join(root, "keel.work")
     if hpb_is_file(legacy) {
@@ -302,7 +332,7 @@ fn hpb_expand_members(workspace: HpbWorkspace, dir: String, pattern: Vec[String]
         let name = names.index_get(i)
         let candidate = path_join(canonical, name)
         if recursive && (name == ".git" || name == ".keel-cache" || name == ".kova-cache" ||
-            name == "keel-out" || hpb_is_link(candidate)) { continue }
+            name == "keel-out" || name == "kova-out" || hpb_is_link(candidate)) { continue }
         if (recursive || workspace_segment_matches(part, name)) && hpb_is_dir(candidate) &&
             (workspace.modern || index + 1 < pattern.len() || hpb_manifest_file(candidate) != "") {
             try hpb_expand_members(workspace, candidate, pattern, if recursive { index } else { index + 1 },
@@ -362,7 +392,16 @@ fn hpb_manifest(root: String, file: String, workspace: Option[HpbWorkspace]) -> 
             if hpb_is_file(path_join(root, "keel.mod")) { return hpb_manifest(root, "keel.mod", workspace) }
             return Err("mod.kova: missing Mod declaration")
         }
-        FetchManifest { manifest: manifest, git_sources: Vec[FetchGitSource].new() }
+        let selections = Vec[FetchGitSource].new()
+        for group in ["deps", "build_deps", "dev_deps"] {
+            let deps = if group == "deps" { manifest.deps } else if group == "build_deps" { manifest.build_deps } else { manifest.dev_deps }
+            for dep in deps {
+                if dep.git != "" {
+                    selections.push(FetchGitSource { group: group, alias: dep.alias, url: dep.git, selector: "rev", ref: dep.rev })
+                }
+            }
+        }
+        FetchManifest { manifest: manifest, git_sources: selections }
     }
     let mut success = false
     defer { if !success { fetch_manifest_destroy(parsed) } }
@@ -451,7 +490,7 @@ fn hpb_mount(project: HpbProject, dependency: String, relative: String, source: 
         return Ok(void)
     }
     let text = if forwarding == "" { try hpb_read(source, HPB_FILE_LIMIT) } else { "import " + forwarding + "\n" }
-    project.overlays.push(HpbOverlay { path: path, text: text, dependency: dependency, source: source })
+    project.overlays.push(HpbOverlay { path: path, text: text, dependency: dependency, source: source, forwarding: forwarding != "" })
     return Ok(void)
 }
 
@@ -469,13 +508,9 @@ fn hpb_mount_tree(project: HpbProject, dep: DependencySource, source_root: Strin
         if hpb_is_dir(path) && !hpb_is_link(path) {
             try hpb_mount_tree(project, dep, source_root, child, depth + 1)
         } else if hpb_is_file(path) {
-            if build_text_ends(name, ".keel") {
+            if build_text_ends(name, ".keel") ||
+                (!dep.legacy_path_pin && build_text_ends(name, ".kova") && !hpb_std_reference_twin(path)) {
                 try hpb_mount(project, dep.root, path_join(dep.alias, child), path, "")
-            } else if build_text_ends(name, ".kova") {
-                let compat = build_text_slice(child, 0, child.len - 5) + ".keel"
-                if !hpb_is_file(path_join(source_root, compat)) {
-                    try hpb_mount(project, dep.root, path_join(dep.alias, compat), path, "")
-                }
             }
         }
         i += 1
@@ -488,17 +523,19 @@ fn hpb_mount_dependency(project: HpbProject, dep: DependencySource) -> Result[vo
     try hpb_mount_tree(project, dep, source, "", 0)
     let candidates = Vec[String].new()
     defer candidates.destroy()
-    candidates.push(hpb_source_file(source, "lib"))
-    candidates.push(hpb_source_file(source, dep.package))
-    candidates.push(hpb_source_file(dep.root, dep.package))
-    candidates.push(hpb_source_file(source, "main"))
+    let allow_kova = !dep.legacy_path_pin
+    candidates.push(hpb_source_file(source, "lib", allow_kova))
+    candidates.push(hpb_source_file(source, dep.package, allow_kova))
+    candidates.push(hpb_source_file(dep.root, dep.package, allow_kova))
+    candidates.push(hpb_source_file(source, "main", allow_kova))
     let mut i = 0
     while i < candidates.len() {
         let path = candidates.index_get(i)
         if path != "" {
             let leaf = if path_dirname(path) == source { path_stem(path) } else { "__keel_fetch_entry" }
-            try hpb_mount(project, dep.root, path_join(dep.alias, leaf + ".keel"), path, "")
-            try hpb_mount(project, dep.root, dep.alias + ".keel", path, dep.alias + "." + leaf)
+            let extension = if build_text_ends(path, ".kova") { ".kova" } else { ".keel" }
+            try hpb_mount(project, dep.root, path_join(dep.alias, leaf + extension), path, "")
+            try hpb_mount(project, dep.root, dep.alias + extension, path, dep.alias + "." + leaf)
             break
         }
         i += 1
@@ -561,10 +598,9 @@ fn hpb_default_sources(root: String, dir: String, suffix: String) -> Result[Vec[
         let name = names.index_get(i)
         let path = path_join(base, name)
         if manifest_path_valid(name, false, false) && hpb_is_file(path) {
-            if build_text_ends(name, suffix) {
-                files.push(path)
-            } else if kova_suffix != "" && build_text_ends(name, kova_suffix) &&
-                !hpb_is_file(path_join(base, path_stem(name) + ".keel")) {
+            if (kova_suffix != "" && build_text_ends(name, kova_suffix)) ||
+                (build_text_ends(name, suffix) &&
+                 (kova_suffix == "" || !hpb_is_file(path_join(base, path_stem(name) + ".kova")))) {
                 files.push(path)
             }
         }
@@ -573,18 +609,20 @@ fn hpb_default_sources(root: String, dir: String, suffix: String) -> Result[Vec[
     return Ok(files)
 }
 
-fn hpb_source_file(dir: String, stem: String) -> String {
+fn hpb_source_file(dir: String, stem: String, allow_kova: bool) -> String {
+    if allow_kova {
+        let kova = path_join(dir, stem + ".kova")
+        if hpb_is_file(kova) && !hpb_std_reference_twin(kova) { return kova }
+    }
     let keel = path_join(dir, stem + ".keel")
     if hpb_is_file(keel) { return keel }
-    let kova = path_join(dir, stem + ".kova")
-    if hpb_is_file(kova) { return kova }
     return ""
 }
 
 fn hpb_default_entry(root: String) -> String {
     let source = path_join(root, "src")
-    let main = hpb_source_file(source, "main")
-    return if main != "" { main } else { hpb_source_file(source, "lib") }
+    let main = hpb_source_file(source, "main", true)
+    return if main != "" { main } else { hpb_source_file(source, "lib", true) }
 }
 
 fn hpb_eject_artifact(kind: String, source: String, name: String) -> String {
@@ -598,7 +636,7 @@ fn hpb_eject_artifact(kind: String, source: String, name: String) -> String {
 
 fn hpb_eject(project: HpbProject) -> Result[void, String] {
     let root = project.root
-    let file = path_join(root, "build.keel")
+    let file = path_join(root, if project.modern { "build.kova" } else { "build.keel" })
     let tests = try hpb_default_sources(root, "tests", "_test.keel")
     defer tests.destroy()
     let benches = try hpb_default_sources(root, "benches", "_bench.keel")
@@ -609,12 +647,12 @@ fn hpb_eject(project: HpbProject) -> Result[void, String] {
         "    let benches = b.step(\"bench\", \"Run package benchmarks\")\n" +
         "    let docs = b.step(\"doc\", \"Generate package documentation\")\n"
     let source = path_join(root, "src")
-    let main = hpb_source_file(source, "main")
+    let main = hpb_source_file(source, "main", true)
     if main != "" {
         text = text + hpb_eject_artifact("exe", "src/" + path_basename(main), project.manifest.name) +
             "    b.step(\"run\", \"Run the package\").depend_on(b.add_run_artifact(exe))\n"
     }
-    let lib = hpb_source_file(source, "lib")
+    let lib = hpb_source_file(source, "lib", true)
     if lib != "" {
         text = text + hpb_eject_artifact("lib", "src/" + path_basename(lib), project.manifest.name)
     }
@@ -832,9 +870,9 @@ fn hpb_build_source(root: String) -> Result[Option[ManifestEntry], String] {
             return Ok(Some(ManifestEntry { name: modern, value: document.build_fn_source }))
         }
     }
-    let legacy = path_join(root, "build.keel")
-    if !hpb_is_file(legacy) { return Ok(None) }
-    return Ok(Some(ManifestEntry { name: legacy, value: try hpb_read(legacy, HPB_FILE_LIMIT) }))
+    let path = hpb_source_file(root, "build", true)
+    if path == "" { return Ok(None) }
+    return Ok(Some(ManifestEntry { name: path, value: try hpb_read(path, HPB_FILE_LIMIT) }))
 }
 
 fn hpb_check_host_build(root: String, package: String, steps: Vec[ScriptStep]) -> Result[void, String] {

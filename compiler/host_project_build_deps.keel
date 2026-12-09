@@ -92,7 +92,7 @@ fn hpb_dependency_files(root: String, dir: String, git: bool, files: Vec[String]
     while i < names.len() {
         let name = names.index_get(i)
         i += 1
-        if !git && (name == ".git" || name == ".keel-cache" || name == ".kova-cache" || name == "keel-out") { continue }
+        if !git && (name == ".git" || name == ".keel-cache" || name == ".kova-cache" || name == "keel-out" || name == "kova-out") { continue }
         let relative = if dir == "" { name } else { path_join(dir, name) }
         let path = path_join(root, relative)
         if !manifest_path_valid(name, false, false) || hpb_is_link(path) {
@@ -100,7 +100,7 @@ fn hpb_dependency_files(root: String, dir: String, git: bool, files: Vec[String]
         }
         if hpb_is_dir(path) { try hpb_dependency_files(root, relative, git, files, depth + 1) }
         else if !hpb_is_file(path) { return Err("non-regular dependency tree entry: " + path) }
-        else if git || name == "keel.mod" || build_text_ends(name, ".keel") || build_text_ends(name, ".kova") {
+        else if git || name == "keel.mod" || name == "mod.kova" || build_text_ends(name, ".keel") || build_text_ends(name, ".kova") {
             files.push(relative)
         }
     }
@@ -109,7 +109,7 @@ fn hpb_dependency_files(root: String, dir: String, git: bool, files: Vec[String]
 
 fn hpb_dependency_digest(root: String, git: bool) -> Result[String, String] {
     if hpb_manifest_file(root) == "" { return Err("dependency has no package manifest: " + root) }
-    if !hpb_is_file(path_join(root, "mod.kova")) && hpb_os() != "windows" { return fetch_tree_digest(root, git) }
+    if hpb_os() != "windows" { return fetch_package_digest(root, git, false) }
     let fs = BuildCacheFs.open(root) catch { return Err("cannot open dependency tree " + root) }
     defer fs.destroy()
     let files = Vec[String].new()
@@ -214,7 +214,8 @@ fn hpb_visit_dependency(state: HpbDependencyState, declaring: String, dep: Manif
         i += 1
     }
     // Consumers precede providers in the source closure and in native link order.
-    state.sources.push(DependencySource { root: root, alias: dep.alias, package: m.name, manifest: m })
+    state.sources.push(DependencySource { root: root, alias: dep.alias, package: m.name, manifest: m,
+        legacy_path_pin: false })
     state.options.push(options)
     retained = true
     if !known { try hpb_walk_dependencies(state, root, parsed, checkout_root, fetch) }
@@ -283,7 +284,10 @@ fn hpb_script_new(project: HpbProject, input: ManifestEntry, target: String) -> 
     let script = try build_script_parse_with_limits(input.value, input.name, build_script_limits())
     defer build_script_destroy(script)
     let host = hpb_host_target()
-    let graph = try build_script_evaluate(script, project.manifest, if target == "" { host } else { target }, host, project.flags)
+    let main = hpb_source_file(path_join(project.root, "src"), "main", true)
+    let implicit_entry = if main == "" { "" } else { path_relative(project.root, main) }
+    let graph = try build_script_evaluate_mode(script, project.manifest, if target == "" { host } else { target },
+        host, project.flags, project.modern, implicit_entry)
     let dag = build_dag_new()
     let completed = Vec[bool].new()
     let mut success = false
@@ -385,7 +389,7 @@ fn hpb_script_modules(project: HpbProject, script: HpbScript, step: ScriptStep) 
         }
         let source = path_join(generated, module.value)
         let text = try hpb_read(source, HPB_FILE_LIMIT)
-        let virtual_path = hpb_weak_path(path_join(path_join(project.root, "src"), module.name + ".keel"))
+        let virtual_path = hpb_weak_path(path_join(path_join(project.root, "src"), module.name + (if project.modern { ".kova" } else { ".keel" })))
         project.modules.push(HpbOverlay { path: virtual_path, text: text, dependency: "", source: source })
         i += 1
     }

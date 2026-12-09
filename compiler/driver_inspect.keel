@@ -1,6 +1,7 @@
 package kova_stage1
 
-import std.workspace.{build_manifest_destroy, parse_keel_mod}
+import host_project_build
+import std.workspace.{build_manifest_destroy, parse_keel_mod, workspace_manifest_destroy}
 import host_platform_services
 import driver_fmt_lint
 import driver_lsp
@@ -29,8 +30,14 @@ fn inspect_json_raw_field(row: String, key: String, fallback: String) -> String 
 fn inspect_source_prefix(path: String, virtual: String) -> (String, String) {
     let root = driver_find_project_root(path_dirname(path))
     if root == "" { return ("", "") }
-    let text = driver_tool_read(path_join(root, "keel.mod")) catch { return ("", "") }
-    let mod = parse_keel_mod(text) catch { return ("", "") }
+    let mod = if hpb_manifest_file(root) == "mod.kova" {
+        let document = hpb_read_mod_kova(root) catch { return ("", "") }
+        if let Some(workspace) = document.workspace { workspace_manifest_destroy(workspace) }
+        document.package ?? { return ("", "") }
+    } else {
+        let text = driver_tool_read(path_join(root, "keel.mod")) catch { return ("", "") }
+        parse_keel_mod(text) catch { return ("", "") }
+    }
     defer build_manifest_destroy(mod)
     let package = mod.name
     let workspace = "/keel-ws/" + package + "/"
@@ -324,7 +331,7 @@ fn inspect_options(args: Vec[String]) -> Result[InspectOptions, String] {
         else if key == "--format" && (value == "json" || value == "text") { opts.json = value == "json" }
         else { return Err("unknown ai-context option " + key) }
     }
-    if !opts.help && opts.path == "" { return Err("inspect ai-context requires a .keel source file") }
+    if !opts.help && opts.path == "" { return Err("inspect ai-context requires a .kova or .keel source file") }
     if opts.manifest != "" && opts.profile == "" { return Err("--obs-manifest requires --with-profile <file>") }
     return Ok(opts)
 }
@@ -332,7 +339,7 @@ fn inspect_options(args: Vec[String]) -> Result[InspectOptions, String] {
 fn host_inspect_context(args: Vec[String], analyze: fn(String, String) -> Result[String, String]) -> Result[i64, String] {
     let opts = try inspect_options(args)
     if opts.help {
-        println("usage: kova inspect ai-context <file.keel> [--symbol <name>] [--format=json] [--with-profile <file>]")
+        println("usage: kova inspect ai-context <file.kova> [--symbol <name>] [--format=json] [--with-profile <file>]")
         return Ok(0)
     }
     let path = canonical_file(opts.path)

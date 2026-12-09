@@ -8,6 +8,7 @@ import driver_cli
 import runtime_abi
 import std.collections.{Vec}
 import std.json.{JsonBuilder, JsonCursor, JsonDecodeErr}
+import std.workspace.{workspace_manifest_destroy}
 import std.text.{ends_with, split_vec}
 
 
@@ -50,7 +51,8 @@ fn driver_string_less(left: String, right: String) -> bool {
 }
 
 pub fn driver_excluded_directory(name: String) -> bool {
-    return name == ".git" || name == "build" || name == "keel-out" || name == ".keel-cache" || name == "node_modules"
+    return name == ".git" || name == "build" || name == "kova-out" || name == "keel-out" ||
+        name == ".kova-cache" || name == ".keel-cache" || name == "node_modules"
 }
 
 fn driver_walk_sources(fs: i64, root: String, relative: String, files: Vec[String]) {
@@ -61,11 +63,15 @@ fn driver_walk_sources(fs: i64, root: String, relative: String, files: Vec[Strin
         let path = path_join(relative, name)
         if unsafe { keel_fs_os_is_dir(fs, path) } != 0 {
             if !driver_excluded_directory(name) { driver_walk_sources(fs, root, path, files) }
-        } else if ends_with(name, ".keel") && unsafe { keel_fs_os_is_file(fs, path) } != 0 {
+        } else if name != "mod.kova" && driver_source_file(name) && unsafe { keel_fs_os_is_file(fs, path) } != 0 {
             let canonical = canonical_file(path_join(root, path))
             if canonical != "" { driver_unique_push(files, canonical) }
         }
     }
+}
+
+fn driver_project_directory(path: String) -> bool {
+    return hpb_manifest_file(path) != "" || hpb_is_file(path_join(path, "kova.work"))
 }
 
 pub fn driver_find_project_root(start: String) -> String {
@@ -77,7 +83,7 @@ pub fn driver_find_project_root(start: String) -> String {
     }
     if canonical_file(path) != "" { path = path_dirname(path) }
     while path != "" {
-        if canonical_file(path_join(path, "keel.mod")) != "" { return path }
+        if driver_project_directory(path) { return path }
         let parent = path_dirname(path)
         if parent == path { break }; path = parent
     }
@@ -88,8 +94,7 @@ pub fn driver_check_is_collection(input: String) -> bool {
     if input == "..." || ends_with(input, "/...") { return true }
     let absolute = unsafe { keel_path_realpath(input) }
     if absolute == "" || (unsafe { keel_file_exists(path_join(absolute, ".")) }) == 0 { return false }
-    return canonical_file(path_join(absolute, "keel.mod")) == "" &&
-        canonical_file(path_join(absolute, "mod.kova")) == ""
+    return !driver_project_directory(absolute)
 }
 
 fn driver_add_source_input(input: String, files: Vec[String]) -> Result[void, String] {
@@ -116,7 +121,7 @@ fn driver_add_source_input(input: String, files: Vec[String]) -> Result[void, St
     }
     let file = canonical_file(base)
     if file != "" {
-        if !ends_with(base, ".keel") { return Err("target is not a .keel file: " + input) }
+        if !driver_source_file(base) { return Err("target is not a .kova or .keel file: " + input) }
         driver_unique_push(files, file); return Ok(void)
     }
     return Err((if recursive { "target directory does not exist: " } else { "target does not exist: " }) + base)
@@ -138,24 +143,39 @@ pub fn driver_discover_sources(inputs: Vec[String]) -> Result[DriverSources, Str
             driver_add_source_input(inputs.index_get(i), files) catch error { files.destroy(); return Err(error) }; i += 1
         }
     }
-    if files.is_empty() { files.destroy(); return Err("no .keel targets found") }
+    if files.is_empty() { files.destroy(); return Err("no .kova or .keel targets found") }
     files.sort_by(|a: String, b: String| { return driver_string_less(a, b) })
     return Ok(DriverSources { files: files, project_root: driver_find_project_root(files.index_get(0)) })
 }
 
-pub fn driver_all_project_targets(start: String) -> Result[DriverSources, String] {
-    let root = driver_find_project_root(start)
-    if root == "" { return Err("no keel.mod found for --all-targets") }
+fn driver_walk_project_sources(root: String, files: Vec[String]) -> Result[void, String] {
     let fs = unsafe { keel_fs_os_open(root) }
     if fs == 0 { return Err("cannot open project root: " + root) }
     defer { unsafe { keel_fs_os_destroy(fs) } }
-    let files = Vec[String].new()
-    // Native all_project_targets scans only these project source trees.
     for directory in ["src", "tests", "examples"] {
         if unsafe { keel_fs_os_is_dir(fs, directory) } != 0 { driver_walk_sources(fs, root, directory, files) }
     }
-    if files.is_empty() { files.destroy(); return Err("no .keel targets found in project") }
+    return Ok(void)
+}
+
+pub fn driver_all_project_targets(start: String) -> Result[DriverSources, String] {
+    let root = driver_find_project_root(start)
+    if root == "" { return Err("no mod.kova or keel.mod found for --all-targets") }
+    let files = Vec[String].new()
+    let mut success = false
+    defer { if !success { files.destroy() } }
+    if let Some(workspace) = try hpb_workspace_at(root) {
+        defer workspace_manifest_destroy(workspace.manifest)
+        let members = Vec[String].new()
+        defer members.destroy()
+        try hpb_workspace_scope(workspace, HpbWorkspaceScope {}, members)
+        for member in members { try driver_walk_project_sources(member, files) }
+    } else {
+        try driver_walk_project_sources(root, files)
+    }
+    if files.is_empty() { return Err("no .kova or .keel targets found in project") }
     files.sort_by(|a: String, b: String| { return driver_string_less(a, b) })
+    success = true
     return Ok(DriverSources { files: files, project_root: root })
 }
 
@@ -539,7 +559,7 @@ fn driver_check_watch(plan: DriverCommandPlan, sources: DriverSources,
         selected.push(target)
     }
     if sources.project_root != "" {
-        let _added = driver_watch_add(watched, path_join(sources.project_root, "keel.mod"))
+        let _added = driver_watch_add(watched, path_join(sources.project_root, hpb_manifest_file(sources.project_root)))
     }
     if let Ok(neighbors) = driver_discover_sources(roots) {
         for path in neighbors.files { let _added = driver_watch_add(watched, path) }
