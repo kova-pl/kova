@@ -478,6 +478,33 @@ fn lkp_normalize(text: String, buffer: i64) {
     }
 }
 
+fn lkp_cgu_local_temporaries(source: String) -> String {
+    if !contains(source, "$tmp.") { return source }
+    let tokens = Vec[HfcToken].new()
+    let names = HashMap[String, String].new()
+    defer tokens.destroy()
+    defer names.destroy()
+    hfc_generated_tokens(source, "$tmp.", tokens)
+    if tokens.is_empty() { return source }
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    let mut copied = 0
+    for token in tokens {
+        let name = names.get(token.text) ?? {
+            let local = "$tmp." + fmt_i64(names.len())
+            let _added = names.insert(token.text, local)
+            local
+        }
+        unsafe {
+            keel_buf_push_str(buffer, byte_slice(source, copied, token.start))
+            keel_buf_push_str(buffer, name)
+        }
+        copied = token.end
+    }
+    unsafe { keel_buf_push_str(buffer, byte_slice(source, copied, byte_len(source))) }
+    return lkp_buffer_text(buffer)
+}
+
 fn lkp_signature_text(module: LkpModule, f: LkpFunc) -> String {
     let sig = f.signature
     let mut text = sig.name + " " + lkp_display_type(module, sig.result, true) + "("
@@ -660,7 +687,7 @@ fn lkp_cgu_symbols(module: LkpModule, assigned: Vec[i64], index: i64, count: i64
 }
 
 fn lkp_cgu_key_source(module: LkpModule, assigned: Vec[i64], index: i64, identity: String,
-                      declarations: String, release_nonlto: bool) -> String {
+                      declarations: String, release_nonlto: bool, projected: bool) -> String {
     let buffer = unsafe { keel_buf_new() }
     defer { unsafe { keel_buf_free(buffer) } }
     unsafe {
@@ -674,8 +701,9 @@ fn lkp_cgu_key_source(module: LkpModule, assigned: Vec[i64], index: i64, identit
             let f = module.functions.index_get(i)
             if f.source != "" {
                 unsafe { keel_buf_push_str(buffer, "function " + f.signature.name + "\n") }
-                if release_nonlto { unsafe { keel_buf_push_str(buffer, f.source) } }
-                else { lkp_normalize(f.source, buffer) }
+                let source = if projected { lkp_cgu_local_temporaries(f.source) } else { f.source }
+                if release_nonlto { unsafe { keel_buf_push_str(buffer, source) } }
+                else { lkp_normalize(source, buffer) }
                 unsafe { keel_buf_push_byte(buffer, 10) }
             }
             if !release_nonlto && (f.location.line != 0 || !f.locations.is_empty()) {
@@ -850,7 +878,7 @@ pub fn lkp_partition_cgus(module: LkpModule, max_cgus: i64, options: LkpCguOptio
         } else { fmt_i64(i) + "/" + fmt_i64(count) }
         let inputs = if projected { lkp_cgu_projected_declarations(module, assigned, i, names, globals) }
             else { declarations }
-        let key_source = lkp_cgu_key_source(module, assigned, i, identity, inputs, options.release_nonlto)
+        let key_source = lkp_cgu_key_source(module, assigned, i, identity, inputs, options.release_nonlto, projected)
         let mut key = ""
         if options.fingerprint != "" {
             let locs = if defined == 0 { "\nlocs=0\n" } else { "\nlocs=1\n" }
