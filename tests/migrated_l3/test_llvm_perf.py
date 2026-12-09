@@ -617,7 +617,7 @@ def check_compact_result_returns(compiler, work):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("compiler", type=Path, help="self-hosted keelc from the build tree")
+    parser.add_argument("compiler", type=Path, help="self-hosted kova from the build tree")
     args = parser.parse_args()
     compiler = args.compiler.resolve()
 
@@ -640,7 +640,7 @@ def main():
           "default verifier setting. Native source builds pass --verify-llvm.")
     print("GAP for cross-module stackless Wasm. Per-object WasmChunkLinkage and "
           "linking separately compiled objects require the C++ interface. "
-          "The ABI, link and Node checks remain in keelc_llvm_perf_tests.")
+          "The ABI, link and Node checks remain in kova_llvm_perf_tests.")
 
 
 if __name__ == "__main__":

@@ -16,7 +16,7 @@ import zlib
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-KEELC_BIN = Path(os.environ.get("KEELC_BIN", REPO_ROOT / "build/macos-arm64-release/kova")).resolve()
+KOVA_BIN = Path(os.environ.get("KOVA_BIN", REPO_ROOT / "build/macos-arm64-release/kova")).resolve()
 LLVM23_BIN = Path(os.environ.get("LLVM23_BIN", Path(shutil.which("clang-23") or "clang-23").parent))
 EXEC_TMP_ROOT = Path(tempfile.gettempdir())
 
@@ -86,7 +86,7 @@ def parse_elf64_sections(elf_bytes: bytes) -> dict[str, bytes]:
 
 
 class TestD4SubBlobCdcAndKview(unittest.TestCase):
-    def test_pure_kovar_keelc_chunk_kview_suite(self) -> None:
+    def test_pure_kovar_kova_chunk_kview_suite(self) -> None:
         env = make_env()
         with tempfile.TemporaryDirectory(dir=str(EXEC_TMP_ROOT), prefix="kov918_keel_") as tmp:
             pkg_dir = Path(tmp)
@@ -94,7 +94,7 @@ class TestD4SubBlobCdcAndKview(unittest.TestCase):
             test_dst = pkg_dir / "test_subblob_cdc_kview.keel"
             shutil.copy2(REPO_ROOT / "tests/dev_cache/test_subblob_cdc_kview.keel", test_dst)
             proc = subprocess.run(
-                [str(KEELC_BIN), "test", "--sanitize=mem", str(test_dst)],
+                [str(KOVA_BIN), "test", "--sanitize=mem", str(test_dst)],
                 cwd=str(pkg_dir),
                 env=env,
                 text=True,

@@ -7,13 +7,13 @@ B10 compares native Keel and Go builds with debug `cargo check` and `cargo build
 Use Python 3, a prebuilt Keel compiler with `libkeel_rt.a`, Go, and Rust with Cargo. The driver uses `/usr/bin/time` on macOS or GNU time on Linux. All builds use local source and installed toolchains. Go module and toolchain downloads are disabled, and Cargo runs offline using only path dependencies.
 
 ```sh
-python3 benchmarks/b10_monorepo_incremental/run.py --keelc /path/to/keelc
+python3 benchmarks/b10_monorepo_incremental/run.py --kova /path/to/kova
 python3 benchmarks/b10_monorepo_incremental/run.py --smoke --out-dir /tmp/bench-smoke-b10
 python3 benchmarks/b10_monorepo_incremental/run.py --verify-sync --out-dir /tmp/bench-smoke-b10
 python3 -m unittest benchmarks/b10_monorepo_incremental/test_run.py
 ```
 
-`--packages` defaults to 500 and `--rounds` to three measured rounds after one warmup. `--smoke` uses 20 packages, one measured round and zero warmups. Without `--keelc`, the driver checks `KOVA_BIN`, then `build/kova`, `build/macos-arm64-release/kova`, `build/keelc`, and `build/macos-arm64-release/keelc` relative to the repository, plus any `KOVA_ROOT` or `KEEL_ROOT` checkout. `--out-dir` defaults to this suite directory.
+`--packages` defaults to 500 and `--rounds` to three measured rounds after one warmup. `--smoke` uses 20 packages, one measured round and zero warmups. Without `--kova`, the driver checks `KOVA_BIN`, then `build/kova` and `build/macos-arm64-release/kova` relative to the repository, plus any `KOVA_ROOT` or `KEEL_ROOT` checkout. `--out-dir` defaults to this suite directory.
 
 ## Build scenarios
 

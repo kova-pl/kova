@@ -20,12 +20,13 @@ SHA256SUMS.txt has one sorted record per archive:
   <lowercase SHA-256><two ASCII spaces><archive basename><LF>
 
 Stable versions are vX.Y.Z. Preview versions are vX.Y.Z-preview.N. Nightly
-versions are vX.Y.Z-nightly.YYYYMMDD. The version argument may also use the
-release/vX.Y.Z tag spelling; it is normalized to the semantic vX.Y.Z version
-and preserves release/vX.Y.Z as the manifest tag. Nightly manifests accept
-the semantic version tag, the dated nightly-YYYYMMDD tag, or the rolling
-nightly tag. Set RELEASE_TAG (or KOVA_RELEASE_TAG/KEEL_RELEASE_TAG) to
-override the exact Git tag explicitly.
+versions are vX.Y.Z-nightly.YYYYMMDD or vX.Y.Z-nightly.YYYYMMDDHHMM, with UTC
+years 1900 through 2099. The release/vX.Y.Z tag spelling is normalized to
+the semantic vX.Y.Z version and keeps release/vX.Y.Z as the manifest tag.
+Nightly manifests accept the semantic version tag, the
+dated nightly-YYYYMMDD or nightly-YYYYMMDDHHMM tag, or the rolling nightly
+tag. Set RELEASE_TAG (or KOVA_RELEASE_TAG/KEEL_RELEASE_TAG) to override the
+exact Git tag explicitly.
 
 The four archive names and canonical Kova target identifiers are:
   kova-v<version>-linux-aarch64.tar.gz    linux-aarch64
@@ -53,8 +54,9 @@ with -rc.N or build metadata. Plain publication
 exits 1 after the same local preflight; release.yml uploads the Kova assets.
 Set MANIFEST_DIST_DIR to write the verified manifest outside the artifact
 directory. --nightly-manifests writes one manifest for the semantic, dated,
-and rolling nightly tags under NIGHTLY_MANIFEST_DIR. Invalid arguments exit 2.
-Invalid artifacts or metadata exit 1.
+and rolling nightly tags under NIGHTLY_MANIFEST_DIR; NIGHTLY_DATE_STAMP
+accepts YYYYMMDDHHMM or YYYYMMDD. Invalid arguments exit 2. Invalid artifacts
+or metadata exit 1.
 EOF
     exit 0
 fi
@@ -83,11 +85,20 @@ source_commit=$4
 [[ -d "$5" ]] || { echo "error: artifact directory does not exist: $5" >&2; exit 1; }
 artifact_dir=$(cd -- "$5" && pwd -P)
 
+if command -v python3 >/dev/null 2>&1; then
+    python=(python3)
+elif command -v python >/dev/null 2>&1; then
+    python=(python)
+else
+    echo 'error: Python 3 is required' >&2
+    exit 1
+fi
+
 component='(0|[1-9][0-9]*)'
 stable_pattern="v$component\\.$component\\.$component"
 preview_pattern="$stable_pattern-preview\\.[1-9][0-9]*"
-nightly_date='(19|20)[0-9]{2}(0[1-9]|1[0-2])(0[1-9]|[12][0-9]|3[01])'
-nightly_pattern="$stable_pattern-nightly\\.$nightly_date"
+nightly_stamp_pattern='[0-9]{8}([0-9]{4})?'
+nightly_pattern="$stable_pattern-nightly\\.$nightly_stamp_pattern"
 legacy_pattern='v[0-9]+\.[0-9]+\.[0-9]+([-+][A-Za-z0-9.+-]+)?'
 case "$channel" in
     stable) version_pattern=$stable_pattern ;;
@@ -116,6 +127,25 @@ if (( nightly_manifests )) && [[ "$channel" != nightly ]]; then
     usage >&2
     exit 2
 fi
+if [[ "$channel" == nightly ]]; then
+    version_stamp=${version##*-nightly.}
+    if ! "${python[@]}" - "$version_stamp" <<'PY'
+import datetime
+import sys
+
+stamp = sys.argv[1]
+formats = {8: "%Y%m%d", 12: "%Y%m%d%H%M"}
+if not 1900 <= int(stamp[:4]) <= 2099:
+    sys.exit("nightly version date stamp year must be between 1900 and 2099")
+try:
+    datetime.datetime.strptime(stamp, formats[len(stamp)])
+except ValueError:
+    sys.exit("nightly version date stamp is not a valid UTC calendar date and time")
+PY
+    then
+        exit 2
+    fi
+fi
 
 if [[ ! "$source_commit" =~ ^[0-9a-f]{40}$ ]]; then
     echo "error: source commit must be a full lowercase Git SHA" >&2
@@ -135,12 +165,13 @@ if [[ -z "$release_tag" ]]; then
     fi
 fi
 if [[ "$channel" == nightly ]]; then
-    nightly_date=${version##*-nightly.}
+    nightly_stamp=${version##*-nightly.}
     case "$release_tag" in
         nightly) ;;
         nightly-[0-9]*)
-            if [[ ! "$release_tag" =~ ^nightly-([0-9]{8})$ ||
-                  "${BASH_REMATCH[1]}" != "$nightly_date" ]]; then
+            tagged_stamp=${release_tag#nightly-}
+            if [[ ! "$tagged_stamp" =~ ^$nightly_stamp_pattern$ ||
+                  "$tagged_stamp" != "$nightly_stamp" ]]; then
                 echo "error: dated nightly tag $release_tag does not match version $version" >&2
                 exit 1
             fi
@@ -171,15 +202,6 @@ fi
 checksums="$artifact_dir/SHA256SUMS.txt"
 [[ -f "$checksums" && ! -L "$checksums" ]] ||
     { echo "error: checksum manifest not found: $checksums" >&2; exit 1; }
-
-if command -v python3 >/dev/null 2>&1; then
-    python=(python3)
-elif command -v python >/dev/null 2>&1; then
-    python=(python)
-else
-    echo 'error: Python 3 is required' >&2
-    exit 1
-fi
 
 manifest_tmp=$(mktemp "$artifact_dir/.manifest.XXXXXXXX")
 trap 'rm -f -- "$manifest_tmp"' EXIT
@@ -541,8 +563,8 @@ PY
 
 if (( nightly_manifests )); then
     date_stamp=${NIGHTLY_DATE_STAMP:-${version##*-nightly.}}
-    [[ "$date_stamp" =~ ^[0-9]{8}$ ]] ||
-        { echo "error: NIGHTLY_DATE_STAMP must be YYYYMMDD" >&2; exit 2; }
+    [[ "$date_stamp" =~ ^$nightly_stamp_pattern$ ]] ||
+        { echo "error: NIGHTLY_DATE_STAMP must be YYYYMMDD or YYYYMMDDHHMM" >&2; exit 2; }
     [[ "$version" == *"-nightly.$date_stamp" ]] ||
         { echo "error: nightly version and date stamp disagree" >&2; exit 2; }
     nightly_dir=${NIGHTLY_MANIFEST_DIR:-}

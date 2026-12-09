@@ -29,7 +29,7 @@ normative requirements.
 
 Every [target descriptor](schema/target-descriptor.schema.json) MUST include:
 
-- `compiler`: `keelc` 0.5.0 or newer, LLVM 23 or newer, the target backend,
+- `compiler`: `kova` 0.5.0 or newer, LLVM 23 or newer, the target backend,
   CPU, required features, and a SHA-256 identity over the exact compiler
   executable bytes. The version and digest probes are part of the action key.
   Capture group 1 of `version_pattern` extracts the version from the CLI
@@ -144,7 +144,7 @@ no I/O so the WASI probe has no accidental host imports.
 [reference.expected.json](fixtures/reference.expected.json) pins the expected
 architecture, OS, pointer width, endianness, artifact format, exit status, and
 WASI export result for every target. Each descriptor's `gates.build.command`
-binds `{keelc}`, the target, the fixture, and the output. The resulting artifact
+binds `{kova}`, the target, the fixture, and the output. The resulting artifact
 must satisfy the descriptor's `gates.link.assertions`, then the execution gate.
 
 The WASI executable gate uses [run_wasm.mjs](fixtures/run_wasm.mjs), which
@@ -172,7 +172,7 @@ then exercises digest drift, missing roles, path traversal, and host-SDK
 fallback rejection. The tests also cover role remapping, wrong-architecture
 assets, and directory symlinks. Temporary trees are removed before exit.
 
-`--keelc <path>` runs the version probe. `--llvm-ir <dir>` compares compiler
+`--kova <path>` runs the version probe. `--llvm-ir <dir>` compares compiler
 evidence stored at `<dir>/<target>/reference.ll` with the descriptor. Emit
 textual LLVM IR for the reference fixture using the descriptor's `llvm_triple`.
 The verifier checks the triple and the attached 64-bit module flag, including
@@ -204,7 +204,7 @@ node contracts/targets/fixtures/run_wasm.mjs \
 
 A production qualification runner consumes the descriptor rather than
 re-deriving policy: it resolves the digest-bound SDK, builds the reference
-fixture with the pinned `keelc` and embedded LLD, checks the ELF/WASM
+fixture with the pinned `kova` and embedded LLD, checks the ELF/WASM
 assertions, and invokes the declared runner. Qualification evidence belongs in
 the release system; the contract only fixes the inputs and pass conditions.
 

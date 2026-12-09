@@ -133,26 +133,23 @@ def compiler_candidates() -> tuple[Path, ...]:
         candidates.extend((
             root / "build/kova",
             root / "build/macos-arm64-release/kova",
-            root / "build/keelc",
-            root / "build/macos-arm64-release/keelc",
         ))
     return tuple(candidates)
 
 
-def default_keelc() -> Path:
+def default_kova() -> Path:
     candidates = compiler_candidates()
     for candidate in candidates:
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return candidate.resolve()
     raise FileNotFoundError(
-        "keelc not found; pass --keelc, set KOVA_BIN, or build it under "
-        "build/kova, build/macos-arm64-release/kova, build/keelc, or "
-        "build/macos-arm64-release/keelc"
+        "kova not found; pass --kova, set KOVA_BIN, or build it under "
+        "build/kova or build/macos-arm64-release/kova"
     )
 
 
-def wasm_runtime_archive(keelc: Path) -> Path:
-    compiler_dir = keelc.resolve().parent
+def wasm_runtime_archive(kova: Path) -> Path:
+    compiler_dir = kova.resolve().parent
     search_dirs = (compiler_dir, compiler_dir.parent / "lib")
     for name in ("libkeel_rt_wasip2.a", "libkeel_rt.a"):
         for directory in search_dirs:
@@ -160,7 +157,7 @@ def wasm_runtime_archive(keelc: Path) -> Path:
             if candidate.is_file():
                 return candidate
     raise FileNotFoundError(
-        f"no libkeel_rt_wasip2.a or libkeel_rt.a found beside {keelc} "
+        f"no libkeel_rt_wasip2.a or libkeel_rt.a found beside {kova} "
         f"or in {compiler_dir.parent / 'lib'}"
     )
 
@@ -237,7 +234,7 @@ def optional_tool(name: str) -> dict:
         }
 
 
-def toolchain_provenance(keelc: Path) -> dict:
+def toolchain_provenance(kova: Path) -> dict:
     node_env = node_environment()
     node_version = run_capture(["node", "--version"], env=node_env, timeout=30).strip()
     v8_version = run_capture(
@@ -247,14 +244,14 @@ def toolchain_provenance(keelc: Path) -> dict:
     ).strip()
     rustc_version = run_capture(["rustc", "--version"], timeout=30).strip()
     try:
-        keelc_version = run_capture([str(keelc), "--version"], timeout=30).strip()
+        kova_version = run_capture([str(kova), "--version"], timeout=30).strip()
     except ValueError:
-        keelc_version = "version command unavailable"
+        kova_version = "version command unavailable"
     return {
-        "keelc": {
-            "path": str(keelc),
-            "sha256": sha256_file(keelc),
-            "version": keelc_version,
+        "kova": {
+            "path": str(kova),
+            "sha256": sha256_file(kova),
+            "version": kova_version,
             "target": KEEL_TARGET,
         },
         "node": {
@@ -272,7 +269,7 @@ def toolchain_provenance(keelc: Path) -> dict:
     }
 
 
-def build_artifacts(keelc: Path, work: Path) -> dict[str, dict[str, Path]]:
+def build_artifacts(kova: Path, work: Path) -> dict[str, dict[str, Path]]:
     env = build_environment(work)
     artifacts: dict[str, dict[str, Path]] = {}
     for profile, optimization in KEEL_PROFILES:
@@ -283,7 +280,7 @@ def build_artifacts(keelc: Path, work: Path) -> dict[str, dict[str, Path]]:
             print(f"B11 build {profile} {artifact}", file=sys.stderr, flush=True)
             run_capture(
                 [
-                    str(keelc),
+                    str(kova),
                     "build",
                     str(source),
                     f"--target={KEEL_TARGET}",
@@ -593,17 +590,17 @@ def optional_engines(
 
 
 def provenance(
-    keelc: Path,
+    kova: Path,
     toolchains: dict,
     rounds: int,
     warmup: int,
     smoke: bool,
 ) -> dict:
-    runtime_archive = wasm_runtime_archive(keelc)
+    runtime_archive = wasm_runtime_archive(kova)
     return {
         "git_head_sha": git_value("rev-parse", "HEAD"),
         "git_dirty": bool(git_value("status", "--porcelain", "--untracked-files=normal")),
-        "keelc_sha256": sha256_file(keelc),
+        "kova_sha256": sha256_file(kova),
         "libkeel_rt_sha256": sha256_file(runtime_archive),
         "platform": platform.platform(),
         "cpu": cpu_name(),
@@ -831,17 +828,17 @@ def verify_sync(directory: Path) -> None:
 
 
 def execution_report(
-    keelc: Path,
+    kova: Path,
     rounds: int,
     warmup: int,
     smoke: bool,
 ) -> dict:
-    toolchains = toolchain_provenance(keelc)
+    toolchains = toolchain_provenance(kova)
     b_iterations = B_SMOKE_ITERATIONS if smoke else B_FULL_ITERATIONS
     c_iterations = C_SMOKE_ITERATIONS if smoke else C_FULL_ITERATIONS
     with tempfile.TemporaryDirectory(prefix="b11-wasm-runtime-") as temporary:
         work = Path(temporary)
-        artifacts = build_artifacts(keelc, work)
+        artifacts = build_artifacts(kova, work)
         a_rows = measure_cold(artifacts, rounds, warmup)
         b_rows = measure_execution("b", b_iterations, rounds, warmup, artifacts)
         c_rows = measure_execution("c", c_iterations, rounds, warmup, artifacts)
@@ -855,7 +852,7 @@ def execution_report(
     return {
         "schema_version": "1.0",
         "suite": "b11_wasm_runtime",
-        "provenance": provenance(keelc, toolchains, rounds, warmup, smoke),
+        "provenance": provenance(kova, toolchains, rounds, warmup, smoke),
         "workloads": {
             "a_cold_start": {
                 "description": "Fresh Node.js subprocess WebAssembly.compile + WebAssembly.instantiate",
@@ -893,7 +890,7 @@ def positive_int(value: str) -> int:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--keelc", type=Path, help="path to keelc")
+    parser.add_argument("--kova", type=Path, help="path to kova")
     parser.add_argument("--rounds", type=positive_int, default=3, help="measured rounds per profile (default: 3)")
     parser.add_argument("--smoke", action="store_true", help="one round with 20x reduced workload iterations")
     parser.add_argument(
@@ -916,16 +913,16 @@ def main(argv: list[str] | None = None) -> int:
         verify_sync(out_dir)
         print(f"B11 reports are in sync in {out_dir}")
         return 0
-    keelc = (args.keelc or default_keelc()).resolve()
-    require(keelc.is_file(), f"keelc not found: {keelc}")
+    kova = (args.kova or default_kova()).resolve()
+    require(kova.is_file(), f"kova not found: {kova}")
     rounds = 1 if args.smoke else args.rounds
     warmup = 0 if args.smoke else 1
     print(
-        f"B11 suite: rounds={rounds} warmup={warmup} smoke={args.smoke} keelc={keelc}",
+        f"B11 suite: rounds={rounds} warmup={warmup} smoke={args.smoke} kova={kova}",
         file=sys.stderr,
         flush=True,
     )
-    report = execution_report(keelc, rounds, warmup, args.smoke)
+    report = execution_report(kova, rounds, warmup, args.smoke)
     json_path, markdown_path = publish(report, out_dir)
     print(f"wrote {json_path}")
     print(f"wrote {markdown_path}")

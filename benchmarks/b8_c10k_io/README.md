@@ -23,7 +23,7 @@ Keel schedules 10,000 fibers on a four-worker `TaskMgr`; Go schedules 10,000 gor
 ## Run
 
 ```sh
-python3 benchmarks/b8_c10k_io/run.py --keelc /path/to/keelc --rounds 3 --out-dir /tmp/bench-b8
+python3 benchmarks/b8_c10k_io/run.py --kova /path/to/kova --rounds 3 --out-dir /tmp/bench-b8
 python3 benchmarks/b8_c10k_io/run.py --smoke --out-dir /tmp/bench-smoke-b8
 python3 benchmarks/b8_c10k_io/run.py --verify-sync --out-dir /tmp/bench-smoke-b8
 python3 -m unittest benchmarks/b8_c10k_io/test_run.py
@@ -31,4 +31,4 @@ python3 -m unittest benchmarks/b8_c10k_io/test_run.py
 
 Normal runs default to three measured rounds. Smoke uses one measured round. Each profile and width runs one verified warmup whose timings are omitted. The driver raises the inherited soft `RLIMIT_NOFILE` toward 32,768 when needed and reports the effective budget. Widths above the per-process budget are reported as skipped. An unusable budget or any workload verification failure exits nonzero.
 
-The driver detects `build/keelc`, `build/macos-arm64-release/keelc`, or the shared prebuilt compiler when `--keelc` is omitted. Builds and caches use a temporary directory that is removed at exit. To keep provenance authoritative, the driver copies the selected compiler into an isolated install root, extracts `HEAD:std` there, and copies the selected full and compact runtime archives into its `lib/` directory before compiling. The report records the resolved stdlib path and tree SHA-256 plus both runtime archive SHA-256 values when present, alongside the original compiler installation's stdlib tree for comparison. The driver publishes `results.json` and `results.md` under one lock and rolls both back if publication is interrupted. JSON includes raw rounds, median/min/max aggregates, checksums and run provenance. Markdown embeds the JSON SHA-256 and the provenance block. Keep measured reports outside the worktree during development.
+The driver detects `build/kova`, `build/macos-arm64-release/kova`, or the shared prebuilt compiler when `--kova` is omitted. Builds and caches use a temporary directory that is removed at exit. To keep provenance authoritative, the driver copies the selected compiler into an isolated install root, extracts `HEAD:std` there, and copies the selected full and compact runtime archives into its `lib/` directory before compiling. The report records the resolved stdlib path and tree SHA-256 plus both runtime archive SHA-256 values when present, alongside the original compiler installation's stdlib tree for comparison. The driver publishes `results.json` and `results.md` under one lock and rolls both back if publication is interrupted. JSON includes raw rounds, median/min/max aggregates, checksums and run provenance. Markdown embeds the JSON SHA-256 and the provenance block. Keep measured reports outside the worktree during development.

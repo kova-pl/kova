@@ -17,11 +17,11 @@ From the repo root, set `b` to a fresh build directory for sanitizer runs. This 
 san='-fsanitize=address,undefined -fno-omit-frame-pointer'
 CC=clang CXX=clang++ cmake -S . -B "$b" -DCMAKE_BUILD_TYPE=Debug \
   -DCMAKE_C_FLAGS="$san" -DCMAKE_CXX_FLAGS="$san" -DCMAKE_EXE_LINKER_FLAGS="$san"
-cmake --build "$b" --config Debug --target keelc_runtime_tests
-ctest --test-dir "$b" -C Debug --output-on-failure --no-tests=error -R '^keelc_runtime_tests$'
+cmake --build "$b" --config Debug --target kova_runtime_tests
+ctest --test-dir "$b" -C Debug --output-on-failure --no-tests=error -R '^kova_runtime_tests$'
 ```
 
-Run `keelc_rt_core_mem_tests` in a regular build. Its quarantine case checks for a raw fault signal in a child process, and its RSS assertions depend on the allocator. For compiler-to-native FFI changes, build and run `keelc_tooling_ffi_tests` in a regular build. Its target brings in `keelc`.
+Run `kova_rt_core_mem_tests` in a regular build. Its quarantine case checks for a raw fault signal in a child process, and its RSS assertions depend on the allocator. For compiler-to-native FFI changes, build and run `kova_tooling_ffi_tests` in a regular build. Its target brings in `kova`.
 
 ## EXIT_CHECKLIST
 

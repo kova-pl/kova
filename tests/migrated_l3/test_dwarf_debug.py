@@ -1,6 +1,6 @@
-"""Exercise the DWARF suite through keelc, LLVM IR, timings, and Mach-O objects.
+"""Exercise the DWARF suite through kova, LLVM IR, timings, and Mach-O objects.
 
-Run as test_dwarf_debug.py <keelc> [--llvm-opt <opt>]. The CLI exposes the
+Run as test_dwarf_debug.py <kova> [--llvm-opt <opt>]. The CLI exposes the
 deserializer's file mapping through emitted IR, with no direct access to its
 in-memory table. The relocated fixture changes the leading path in @file to
 ../src/alpha.keel. The original suite's absolute KIR input has no CLI equivalent.

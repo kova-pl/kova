@@ -26,18 +26,18 @@ class Suite:
     name: str
     directory: str
     runner: str
-    accepts_keelc: bool
+    accepts_kova: bool
     supports_smoke: bool
 
 
 SUITES: tuple[Suite, ...] = (
-    Suite("cross_lang", "cross_lang", "run_all.py", accepts_keelc=False, supports_smoke=False),
-    Suite("b7_json_string_cow", "b7_json_string_cow", "run.py", accepts_keelc=True, supports_smoke=True),
-    Suite("b8_c10k_io", "b8_c10k_io", "run.py", accepts_keelc=True, supports_smoke=True),
-    Suite("b10_monorepo_incremental", "b10_monorepo_incremental", "run.py", accepts_keelc=True, supports_smoke=True),
-    Suite("b11_wasm_runtime", "b11_wasm_runtime", "run.py", accepts_keelc=True, supports_smoke=True),
-    Suite("b12_err_obs_overhead", "b12_err_obs_overhead", "run.py", accepts_keelc=True, supports_smoke=True),
-    Suite("b13_compiler_lsp", "b13_compiler_lsp", "run.py", accepts_keelc=True, supports_smoke=True),
+    Suite("cross_lang", "cross_lang", "run_all.py", accepts_kova=False, supports_smoke=False),
+    Suite("b7_json_string_cow", "b7_json_string_cow", "run.py", accepts_kova=True, supports_smoke=True),
+    Suite("b8_c10k_io", "b8_c10k_io", "run.py", accepts_kova=True, supports_smoke=True),
+    Suite("b10_monorepo_incremental", "b10_monorepo_incremental", "run.py", accepts_kova=True, supports_smoke=True),
+    Suite("b11_wasm_runtime", "b11_wasm_runtime", "run.py", accepts_kova=True, supports_smoke=True),
+    Suite("b12_err_obs_overhead", "b12_err_obs_overhead", "run.py", accepts_kova=True, supports_smoke=True),
+    Suite("b13_compiler_lsp", "b13_compiler_lsp", "run.py", accepts_kova=True, supports_smoke=True),
 )
 
 SUITE_NAMES = tuple(suite.name for suite in SUITES)
@@ -143,8 +143,8 @@ def suite_command(suite: Suite, runner: Path, args: argparse.Namespace) -> list[
         command.append("--verify-sync")
         return command
 
-    if args.keelc is not None and suite.accepts_keelc:
-        command.extend(("--keelc", str(Path(args.keelc).expanduser().resolve())))
+    if args.kova is not None and suite.accepts_kova:
+        command.extend(("--kova", str(Path(args.kova).expanduser().resolve())))
     command.extend(("--rounds", str(args.rounds)))
     if args.smoke and suite.supports_smoke:
         command.append("--smoke")
@@ -254,9 +254,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="comma-separated suite names, or all (default: all)",
     )
     parser.add_argument(
-        "--keelc",
+        "--kova",
         metavar="PATH",
-        help="compiler path forwarded to suites that accept --keelc",
+        help="compiler path forwarded to suites that accept --kova",
     )
     parser.add_argument(
         "--rounds",

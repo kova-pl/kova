@@ -1,7 +1,7 @@
 """Port tests/test_tooling_ffi.cpp to the public compiler and generated C ABI.
 
-Run with python3 test_tooling_ffi.py /path/to/kova [--bootstrap /path/to/keelc-bootstrap].
-A sibling keelc-bootstrap is used by default when available.
+Run with python3 test_tooling_ffi.py /path/to/kova [--bootstrap /path/to/kova-bootstrap].
+A sibling kova-bootstrap is used by default when available.
 """
 
 import argparse
@@ -85,7 +85,7 @@ class ToolingFFI(unittest.TestCase):
 
     def require_bootstrap(self):
         if self.bootstrap is None:
-            self.skipTest("keelc-bootstrap is unavailable; pass --bootstrap to supply it")
+            self.skipTest("kova-bootstrap is unavailable; pass --bootstrap to supply it")
         return self.bootstrap
 
     def test_public_cli_tools(self):
@@ -528,7 +528,7 @@ fn main() -> i64 {
         )
         output = self.check("lsp", input=session)
         initialized, shut_down = lsp_responses(output)
-        self.assertEqual(initialized["result"]["serverInfo"], {"name": "keelc", "version": "0.4.5"})
+        self.assertEqual(initialized["result"]["serverInfo"], {"name": "kova", "version": "0.4.5"})
         self.assertIs(initialized["result"]["capabilities"]["hoverProvider"], True)
         self.assertEqual(shut_down, {"jsonrpc": "2.0", "id": 2, "result": None})
 
@@ -552,8 +552,8 @@ fn main() -> i64 {
         self.assertTrue((project / "keel-out/bin" / binary).is_file())
         self.write("my-project/src/helper.keel", "package helper\npub fn answer() -> i64 { 42 }\n")
         self.write("my-project/tests/extra_test.keel", 'import helper\n@test("extra")\nfn extra() -> void { assert_eq(answer(), 42) }\n')
-        kept_object = self.write("my-project/.keelc_stage0.o", "keep object")
-        kept_binary = self.write("my-project/.keelc_run_bin", "keep binary")
+        kept_object = self.write("my-project/.kova_stage0.o", "keep object")
+        kept_binary = self.write("my-project/.kova_run_bin", "keep binary")
         self.check("test", project)
         self.check("run", cwd=project / "src")
         self.check("test", cwd=project / "src")
@@ -862,9 +862,9 @@ fn blank_reason() {
 
     def test_public_docs_omit_private_struct_fields(self):
         bootstrap = self.require_bootstrap()
-        # The legacy doc command also consults KEELC for semantic analysis.
+        # The legacy doc command also consults KOVA for semantic analysis.
         docs = self.check("doc", self.semantic_tooling_source(stage0=True), compiler=bootstrap,
-                          env={**os.environ, "KEELC": str(bootstrap)})
+                          env={**os.environ, "KOVA": str(bootstrap)})
         self.assertIn("## Item", docs)
         self.assertIn("| `count` | `i64` |", docs)
         self.assertNotIn("hidden", docs)
@@ -922,11 +922,11 @@ fn check() -> i64 {
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("compiler", type=Path, help="path to the public keelc executable")
-    parser.add_argument("--bootstrap", type=Path, help="path to the legacy keelc-bootstrap executable")
+    parser.add_argument("compiler", type=Path, help="path to the public kova executable")
+    parser.add_argument("--bootstrap", type=Path, help="path to the legacy kova-bootstrap executable")
     options, unittest_args = parser.parse_known_args()
     ToolingFFI.compiler = options.compiler.resolve(strict=True)
-    bootstrap_name = "keelc-bootstrap.exe" if os.name == "nt" else "keelc-bootstrap"
+    bootstrap_name = "kova-bootstrap.exe" if os.name == "nt" else "kova-bootstrap"
     bootstrap = options.bootstrap or options.compiler.with_name(bootstrap_name)
     if bootstrap.is_file() and os.access(bootstrap, os.X_OK):
         ToolingFFI.bootstrap = bootstrap.resolve()

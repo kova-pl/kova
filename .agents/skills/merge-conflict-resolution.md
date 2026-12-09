@@ -27,9 +27,9 @@ Compare the path lists and untracked paths in status against `write_set`. After 
 
 ```sh
 cmake --preset macos-arm64-debug
-cmake --build --preset macos-arm64-debug --target keelc_runtime_tests keelc_build_system_tests keelc_tooling_ffi_tests
+cmake --build --preset macos-arm64-debug --target kova_runtime_tests kova_build_system_tests kova_tooling_ffi_tests
 ctest --preset macos-arm64-debug --no-tests=error \
-  -R '^keelc_(runtime|build_system|tooling_ffi)_tests$'
+  -R '^kova_(runtime|build_system|tooling_ffi)_tests$'
 ```
 
 ## EXIT_CHECKLIST

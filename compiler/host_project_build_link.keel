@@ -1,4 +1,4 @@
-package keelc_stage1
+package kova_stage1
 
 import std.workspace.{ManifestDependency, BuildManifest, ManifestEntry, WorkspaceManifest, ModKovaManifest,
     manifest_path_valid, manifest_dependency_destroy, manifest_new, build_manifest_destroy,
@@ -421,6 +421,7 @@ fn hpb_select_entry(handle: i64, input: String, command: String, target: String,
     project.cwd = project.root
     unsafe { ptr_store[HpbProject](handle, 0, project) }
     let root = project.root
+    let out = path_join(root, if project.modern { "kova-out" } else { "keel-out" })
     if command != "test" && eject {
         try hpb_eject(project)
         return Ok(void)
@@ -444,7 +445,7 @@ fn hpb_select_entry(handle: i64, input: String, command: String, target: String,
                 return Ok(void)
             }
             let cache = hpb_package_cache_dir(project)
-            try hpb_write(path_join(cache, "build_cfg.keel"), build_options_emit_build_cfg(script.graph.options))
+            try hpb_write(path_join(cache, if project.modern { "build_cfg.kova" } else { "build_cfg.keel" }), build_options_emit_build_cfg(script.graph.options))
             try hpb_write(path_join(cache, "graph.key"), hpb_graph_key(project, script) + "\n")
             let id = script.graph.entry_step
             if id >= 0 {
@@ -453,7 +454,7 @@ fn hpb_select_entry(handle: i64, input: String, command: String, target: String,
                 try hpb_script_modules(project, script, step)
                 if command == "build" && step.kind == "lib" && !build_text_starts(target, "wasm") {
                     project.library_output = if step.shared { 2 } else { 1 }
-                    project.output = path_join(root, "keel-out/lib/lib" + path_basename(step.output))
+                    project.output = path_join(out, "lib/lib" + path_basename(step.output))
                 }
             } else if script.graph.default_target >= 0 {
                 if command == "build" { try hpb_execute(project, script, script.graph.default_target, -1) }
@@ -479,7 +480,7 @@ fn hpb_select_entry(handle: i64, input: String, command: String, target: String,
         } else if command == "build" && entry != "" && !build_text_starts(target, "wasm") &&
             path_stem(entry) == "lib" {
             project.library_output = 1
-            project.output = path_join(root, "keel-out/lib/lib" + project.manifest.name + ".a")
+            project.output = path_join(out, "lib/lib" + project.manifest.name + ".a")
         }
     }
     if project.inputs.is_empty() {
@@ -487,7 +488,7 @@ fn hpb_select_entry(handle: i64, input: String, command: String, target: String,
     }
     if command == "build" && project.output == "" {
         let suffix = if build_text_starts(target, "wasm") { ".wasm" } else if hpb_os() == "windows" { ".exe" } else { "" }
-        project.output = path_join(root, "keel-out/bin/" + project.manifest.name + suffix)
+        project.output = path_join(out, "bin/" + project.manifest.name + suffix)
     }
     unsafe { ptr_store[HpbProject](handle, 0, project) }
     return Ok(void)
@@ -765,6 +766,11 @@ pub fn host_project_root(project: i64) -> String {
     return hpb_get(handle).root
 }
 
+fn host_project_modern(project: i64) -> bool {
+    let handle = hpb_active(project)
+    return handle != 0 && hpb_get(handle).modern
+}
+
 pub fn host_project_cache_dir(project: i64) -> String {
     let handle = hpb_active(project)
     if handle == 0 { return "" }
@@ -797,7 +803,7 @@ pub fn host_std_root() -> String {
     let mut path = path_join(source, "std")
     if configured != "" { path = configured }
     else if installed == "" && cwd != "" && hpb_is_file(path_join(cwd, "CMakeLists.txt")) &&
-        hpb_is_file(path_join(cwd, "compiler/keelc_s1.keel")) && hpb_is_file(path_join(cwd, "compiler/runtime_abi.keel")) {
+        hpb_is_file(path_join(cwd, "compiler/kova_s1.keel")) && hpb_is_file(path_join(cwd, "compiler/runtime_abi.keel")) {
         path = path_join(cwd, "std")
     }
     let root = hpb_real(path)
@@ -835,6 +841,28 @@ pub fn host_source_path(project: i64, candidate: String) -> String {
     if hpb_overlay_index(p.analysis, path) >= 0 || hpb_overlay_index(p.modules, path) >= 0 ||
         hpb_overlay_index(p.overlays, path) >= 0 { return path }
     return ""
+}
+
+pub fn host_legacy_pin_blocks_source(project: i64, path: String) -> bool {
+    if !build_text_ends(path, ".kova") { return false }
+    let handle = hpb_active(project)
+    if handle == 0 { return false }
+    for dep in hpb_get(handle).dependencies {
+        if dep.legacy_path_pin && fetch_within(dep.root, path) { return true }
+    }
+    return false
+}
+
+pub fn host_mounted_source(project: i64, path: String) -> String {
+    let handle = hpb_active(project)
+    if handle == 0 { return "" }
+    let p = hpb_get(handle)
+    let key = hpb_source_key(path)
+    if hpb_overlay_index(p.analysis, key) >= 0 || hpb_overlay_index(p.modules, key) >= 0 { return "" }
+    let index = hpb_overlay_index(p.overlays, key)
+    if index < 0 { return "" }
+    let overlay = p.overlays.index_get(index)
+    return if overlay.forwarding { "" } else { overlay.source }
 }
 
 fn hpb_bmeta(path: String) -> String {

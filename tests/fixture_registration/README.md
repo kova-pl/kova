@@ -18,11 +18,11 @@ The directory is also a standalone CTest project:
 
 ```sh
 cmake -S tests/fixture_registration -B /tmp/keel-fixture-registration \
-    -DKEELC_BIN=/path/to/kova
+    -DKOVA_BIN=/path/to/kova
 ctest --test-dir /tmp/keel-fixture-registration --output-on-failure
 ```
 
-Each case invokes `keelc run` from the source root with a private `TMPDIR`,
+Each case invokes `kova run` from the source root with a private `TMPDIR`,
 `TMP`, `TEMP`, `KEEL_CACHE_DIR`, `KEEL_LOCAL_CACHE_DIR`, and
 `KEEL_GLOBAL_CACHE_DIR`. Non-zero compiler exits and stdout mismatches fail
 with the captured output and a unified diff. The four fixture sources and

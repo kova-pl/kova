@@ -4,7 +4,7 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname "$0")/../../.." && pwd)
 cd "$root"
 
-compiler=${KEELC:-}
+compiler=${KOVA:-}
 if [ -z "$compiler" ]; then
     for candidate in "$root/build/kova" "$root"/build/*/kova; do
         if [ -f "$candidate" ] && [ -x "$candidate" ]; then
@@ -15,7 +15,7 @@ if [ -z "$compiler" ]; then
 fi
 compiler=${compiler:-kova}
 if ! command -v "$compiler" >/dev/null 2>&1; then
-    printf 'Compiler not found or not executable: %s. Build kova or set KEELC.\n' "$compiler" >&2
+    printf 'Compiler not found or not executable: %s. Build kova or set KOVA.\n' "$compiler" >&2
     exit 1
 fi
 

@@ -14,7 +14,7 @@ import unittest
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-KEELC_BIN = Path(os.environ.get("KEELC_BIN", REPO_ROOT / "build/macos-arm64-release/kova")).resolve()
+KOVA_BIN = Path(os.environ.get("KOVA_BIN", REPO_ROOT / "build/macos-arm64-release/kova")).resolve()
 EXEC_TMP_ROOT = Path(tempfile.gettempdir())
 
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
@@ -33,7 +33,7 @@ class TestCasQuotaAndGcModel(unittest.TestCase):
                 pkg / "test_cas_quota_and_gc.keel",
             )
             result = subprocess.run(
-                [str(KEELC_BIN), "test", "--sanitize=mem", "test_cas_quota_and_gc.keel"],
+                [str(KOVA_BIN), "test", "--sanitize=mem", "test_cas_quota_and_gc.keel"],
                 cwd=pkg,
                 env={**os.environ, "TMPDIR": str(EXEC_TMP_ROOT)},
                 text=True,

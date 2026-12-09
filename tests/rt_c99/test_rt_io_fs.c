@@ -744,11 +744,15 @@ static void await_canceled_io(void* arg) {
     CHECK(buf && !keel_io_submit_read(state->loop, -1, &buf, 0) && keel_iobuf_free(buf));
 }
 static void test_linear_io_await_cancellation(void) {
-    await_io_t state = {.loop = keel_io_loop_create_simulated()}; keel_ws_sched_t* scheduler = keel_ws_sched_create(1, 4); CHECK(state.loop && scheduler);
-    CHECK(ws_spawned(scheduler, await_canceled_io, &state)); CHECK(signal_take(&state.parking, 4 * SECOND_NS)); keel_task_cancel_exec(state.exec);
-    CHECK(keel_ws_sched_wait_idle(scheduler, deadline_after(4)) && keel_io_orphan_count(state.loop) == 1 && keel_iobuf_live_count() == 1);
-    CHECK(keel_io_sim_post_cqe(state.loop, state.id, (keel_io_result_t){0, KEEL_IO_CANCELED}) && keel_io_reap_orphans(state.loop) == 1 &&
-          !keel_iobuf_live_count() && keel_io_loop_destroy(state.loop));
+    keel_io_loop_t* loop = keel_io_loop_create_simulated(); keel_ws_sched_t* scheduler = keel_ws_sched_create(1, 4); CHECK(loop && scheduler);
+    for (int round = 0; round < 32; ++round) {
+        await_io_t state = {.loop = loop};
+        CHECK(ws_spawned(scheduler, await_canceled_io, &state)); CHECK(signal_take(&state.parking, 4 * SECOND_NS)); keel_task_cancel_exec(state.exec);
+        CHECK(keel_ws_sched_wait_idle(scheduler, deadline_after(4)) && keel_io_orphan_count(loop) == 1 && keel_iobuf_live_count() == 1);
+        CHECK(keel_io_sim_post_cqe(loop, state.id, (keel_io_result_t){0, KEEL_IO_CANCELED}) && keel_io_reap_orphans(loop) == 1 &&
+              !keel_iobuf_live_count());
+    }
+    CHECK(keel_io_loop_destroy(loop));
     keel_ws_sched_destroy(scheduler);
 }
 static void test_linear_io_backpressure(void) {

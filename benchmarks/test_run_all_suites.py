@@ -190,16 +190,16 @@ class OrchestratorTests(unittest.TestCase):
         self.assertEqual(stdout.count("status: PASS"), 3)
         self.assertRegex(stdout, r"exit 0, \d+\.\d{3}s")
 
-    def test_keelc_and_rounds_are_forwarded_only_when_supported(self) -> None:
+    def test_kova_and_rounds_are_forwarded_only_when_supported(self) -> None:
         self.create_suite("cross_lang")
         self.create_suite("b7_json_string_cow")
-        keelc = self.temp_dir / "custom-keelc"
+        kova = self.temp_dir / "custom-kova"
 
         status, _, stderr = self.run_cli(
             "--suites",
             "cross_lang,b7_json_string_cow",
-            "--keelc",
-            str(keelc),
+            "--kova",
+            str(kova),
             "--rounds",
             "4",
         )
@@ -209,7 +209,7 @@ class OrchestratorTests(unittest.TestCase):
         self.assertEqual(arguments["cross_lang"], ["--rounds", "4"])
         self.assertEqual(
             arguments["b7_json_string_cow"],
-            ["--keelc", str(keelc.resolve()), "--rounds", "4"],
+            ["--kova", str(kova.resolve()), "--rounds", "4"],
         )
 
     def test_smoke_skips_cross_lang_unless_explicitly_selected(self) -> None:
@@ -247,8 +247,8 @@ class OrchestratorTests(unittest.TestCase):
             "cross_lang,b7_json_string_cow",
             "--rounds",
             "9",
-            "--keelc",
-            str(self.temp_dir / "ignored-keelc"),
+            "--kova",
+            str(self.temp_dir / "ignored-kova"),
         )
 
         self.assertEqual(status, 0, stderr)

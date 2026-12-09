@@ -1,5 +1,5 @@
 //! Wasm size reporting, base inputs, artifact emission, and build coordination.
-package keelc_stage1
+package kova_stage1
 
 import runtime_abi
 import host_artifact_cache
@@ -327,9 +327,16 @@ pub fn hws_wasm_size(input: String, requested_symbols: String, json: bool, top: 
 
 pub fn hws_standard_source(root: String, name: String) -> Result[String, String] {
     if root == "" || !hws_is_standard(name) { return Err("invalid WASM standard package or std root") }
-    if name == HWS_STD_CORE { return Ok(path_join(root, "internal/rt/rt.keel")) }
-    let relative = replace_all(build_text_slice(name, 4, name.len), ".", "/")
-    return Ok(path_join(root, relative + "/" + path_basename(relative) + ".keel"))
+    let relative = if name == HWS_STD_CORE { "internal/rt" }
+        else { replace_all(build_text_slice(name, 4, name.len), ".", "/") }
+    let nested = relative + "/" + path_basename(relative)
+    for extension in [".kova", ".keel"] {
+        for stem in [nested, relative] {
+            let path = path_join(root, stem + extension)
+            if hpb_is_file(path) && !hpb_std_reference_twin(path) { return Ok(path) }
+        }
+    }
+    return Ok(path_join(root, nested + ".keel"))
 }
 
 pub fn hws_helper_pack(name: String) -> String {
@@ -414,17 +421,26 @@ fn hws_standard_package(base: HwsBaseInputs, name: String, packages: HashMap[Str
     if visiting.contains(name) { return Err("cyclic eager WASM import at `" + name + "`") }
     visiting.insert(name, true)
     defer { let _removed = visiting.remove(name) }
-    let dir = path_dirname(try hws_standard_source(base.std_root, name))
+    let primary = try hws_standard_source(base.std_root, name)
+    let dir = path_dirname(primary)
     let files = Vec[String].new()
     defer files.destroy()
-    try hps_list_names(dir, files)
+    let relative = if name == HWS_STD_CORE { "internal/rt" }
+        else { replace_all(build_text_slice(name, 4, name.len), ".", "/") }
+    if dir == path_join(base.std_root, relative) { try hps_list_names(dir, files) }
+    else { files.push(path_basename(primary)) }
     let mut package = hws_new_package(name)
     let mut complete = false
     defer { if !complete { hws_destroy_package(package) } }
     for file in files {
         let path = path_join(dir, file)
-        if !build_text_ends(file, ".keel") || !hpb_is_file(path) { continue }
+        if !driver_source_file(file) || !hpb_is_file(path) { continue }
+        if build_text_ends(file, ".keel") {
+            let modern = path_join(dir, path_stem(file) + ".kova")
+            if hpb_is_file(modern) && !hpb_std_reference_twin(modern) { continue }
+        }
         let text = try hws_read(path)
+        if build_text_ends(file, ".kova") && hpb_std_reference(text) { continue }
         package.sources.push(hws_field(file, text))
         let lines = hpb_lines(text)
         defer lines.destroy()
@@ -742,12 +758,21 @@ fn hws_static_row(chunk: HwsChunk, bytes: Bytes) -> Result[String, String] {
         ",\"integrity\":" + hws_quote(try hws_sri(sha)) + ",\"preload\":" + hps_json_array(chunk.preload) + "}")
 }
 
+fn hws_local_cache(root: String) -> String {
+    let configured = hpb_env("LOCAL_CACHE_DIR")
+    if configured != "" { return configured }
+    return path_join(root, if hpb_manifest_file(root) == "mod.kova" { ".kova-cache" } else { ".keel-cache" })
+}
+
+fn hws_output_dir(root: String) -> String {
+    return path_join(root, if hpb_manifest_file(root) == "mod.kova" { "kova-out/wasm" } else { "keel-out/wasm" })
+}
+
 fn hws_emit_chunks(request: HwsBuildRequest, base: HwsBaseInputs, plan: HwsChunkPlan, destination: String,
     scratch: String, pack: bool, backend: HwsBackend) -> Result[void, String] {
     let link = backend.link_chunk ?? { return Err("WASM per-package linker is unavailable") }
     let global_cache = build_cas_global_root("", host_os())
-    let configured = unsafe { keel_env_get("KEEL_LOCAL_CACHE_DIR") }
-    let local = path_join(if configured == "" { path_join(request.root, ".keel-cache") } else { configured }, "wasm")
+    let local = path_join(hws_local_cache(request.root), "wasm")
     let static_rows = Vec[HpsJsonField].new()
     defer static_rows.destroy()
     for name in plan.order {
@@ -942,7 +967,7 @@ pub fn hws_wasm_build(mut request: HwsBuildRequest, backend: HwsBackend) -> Resu
     if scratch == "" { return Err("cannot create WASM temporary directory") }
     defer hpb_remove_scratch(scratch)
     if request.trace { return hws_build_trace(request, base, plan, trace, scratch, backend) }
-    let destination = if request.output == "" { path_join(project_root, "keel-out/wasm") } else { hps_path(request.output) }
+    let destination = if request.output == "" { hws_output_dir(project_root) } else { hps_path(request.output) }
     try hws_emit_chunks(request, base, plan, destination, scratch, false, backend)
     if request.split > 0 {
         return hws_finish_split(unsafe { ptr_load[HwsSplitSession](request.split, 0) }, plan, destination)

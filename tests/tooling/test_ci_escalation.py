@@ -113,6 +113,22 @@ class EscalationTests(unittest.TestCase):
                     self.assert_lane(self.run_cli("--event-name", event, "--git-diff", "..HEAD", *fallback),
                                      "full", cold_seed=bool(fallback))
 
+    def test_cache_warmer_selects_every_build_without_a_diff_base(self):
+        # Reusable workflows inherit the caller's push or dispatch event.
+        for event in ("workflow_call", "push", "workflow_dispatch"):
+            with self.subTest(event=event), tempfile.TemporaryDirectory() as temp:
+                output = Path(temp) / "output"
+                result = self.run_cli("--event-name", event, "--github-output", str(output))
+                self.assert_lane(result, "full", cold_seed=False)
+                self.assertEqual(dict(line.split("=", 1) for line in output.read_text().splitlines()), {
+                    "cold_seed": "false",
+                    "matched_paths": "[]",
+                    "lane": "full",
+                    "run_linux": "true",
+                    "run_macos": "true",
+                    "run_windows": "true",
+                })
+
     def test_pr_lightweight_allowlist_and_github_outputs(self):
         with tempfile.TemporaryDirectory() as temp:
             output = Path(temp) / "output"
@@ -127,20 +143,23 @@ class EscalationTests(unittest.TestCase):
                              "cold_seed=false\nmatched_paths=[]\nlane=lightweight\n"
                              "run_linux=false\nrun_macos=false\nrun_windows=false\n")
 
-    def test_pr_classified_code_uses_fast_linux(self):
+    def test_pr_code_and_unclassified_paths_use_fast_linux(self):
         for path in (
             "compiler/parser.keel", "std/http/wire.keel", "x/main.keel", "rt/mem/main.keel",
             "runtime/main.keel", "tests/new_test.py", "scripts/helper.py", "benchmarks/test.keel",
             "scripts/audit_nested/ignored.py", "scripts/audit_inputs.json", "std/LICENSE.txt",
+            "runtime/native/rt_carrier.c", ".github/workflows/ci.yml", "CMakeLists.txt",
+            "bootstrap/stage1_seed.bc", "unclassified/root-file",
         ):
             with self.subTest(path=path):
+                matched = match_paths([path])
                 self.assert_lane(self.run_cli("--event-name", "pull_request", "docs/guide.md", path),
-                                 "fast_linux")
+                                 "fast_linux", cold_seed=bool(matched), matched=matched)
 
-    def test_pr_sensitive_or_unclassified_paths_use_full(self):
+    def test_pr_previous_full_lane_paths_use_fast_linux(self):
         for path in (
             ".github/workflows/ci.yml", ".github/CODEOWNERS", "CMakeLists.txt", "CMakePresets.json",
-            "cmake/sdk.cmake", "bootstrap/seed.bc", "toolchain-sdk.lock.json",
+            "cmake/sdk.cmake", "bootstrap/seed.bc",
             "scripts/fetch_toolchain_sdk.py", "scripts/setup_sdk.sh", "scripts/ci_escalation.py",
             "scripts/gen_backend_rsp.py", "scripts/native_sdk_pack.py", "scripts/verify_bootstrap.sh",
             "scripts/check_rt_abi_parity.py", "sdk/linux.lock", "native/llvm_bridge.cpp", "include/abi.h",
@@ -154,7 +173,15 @@ class EscalationTests(unittest.TestCase):
                 matched = match_paths([path])
                 self.assert_lane(self.run_cli(
                     "--event-name", "pull_request", "docs/guide.md", "std/io.keel", path,
-                ), "full", cold_seed=bool(matched), matched=matched)
+                ), "fast_linux", cold_seed=bool(matched), matched=matched)
+
+    def test_toolchain_lockfile_changes_require_full_ci_and_cold_seed(self):
+        for path in ("toolchain-sdk.lock.json", "toolchain-host-tools.lock.json"):
+            with self.subTest(path=path):
+                self.assert_lane(
+                    self.run_cli("--event-name", "pull_request", "docs/guide.md", path),
+                    "full", cold_seed=True, matched=[path],
+                )
 
     def test_git_diff_includes_rename_source_and_paths_with_spaces(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -184,7 +211,7 @@ class EscalationTests(unittest.TestCase):
                 with self.subTest(diff=diff):
                     self.assert_lane(self.run_cli(
                         "--event-name", "pull_request", "--git-diff", diff, cwd=repo,
-                    ), "full")
+                    ), "fast_linux")
 
     def test_empty_zero_and_shallow_diff_bases(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -229,11 +256,11 @@ class EscalationTests(unittest.TestCase):
                 for flags in ([], ["--fallback-escalate"]):
                     with self.subTest(source=source, flags=flags):
                         result = self.run_cli("--event-name", "pull_request", *flags, *source, cwd=repo)
-                        decision = self.assert_lane(result, "full", cold_seed=True)
+                        decision = self.assert_lane(result, "fast_linux", cold_seed=True)
                         self.assertTrue(decision["reason"])
                         self.assertIn(decision["reason"], result.stderr)
             result = self.run_cli("--event-name", "pull_request", "--git-diff", "HEAD..HEAD", cwd=repo)
-            self.assertIsNone(self.assert_lane(result, "full")["reason"])
+            self.assertIsNone(self.assert_lane(result, "fast_linux")["reason"])
 
     @staticmethod
     def git(repo, *args):
@@ -266,7 +293,8 @@ class WorkflowContractTests(unittest.TestCase):
     def test_ci_classifies_and_conditionally_runs_the_cold_seed_job(self):
         classifier = self.jobs["ci-escalation"]
         cold = self.jobs["linux-x64-cold-seed"]
-        condition = ("(github.event_name != 'pull_request' || !github.event.pull_request.draft) "
+        condition = ("inputs.warm_only != true && "
+                     "(github.event_name != 'pull_request' || !github.event.pull_request.draft) "
                      "&& needs.ci-escalation.outputs.cold_seed == 'true'")
         outputs = {key: f"${{{{ steps.classify.outputs.{key} }}}}" for key in (
             "cold_seed", "lane", "run_linux", "run_macos", "run_windows",
@@ -364,7 +392,7 @@ class WorkflowContractTests(unittest.TestCase):
             }
             if yaml is None:
                 self.assertEqual(set(re.search(r"(?m)^    needs: \[(.+)\]$", gate)[1].split(", ")), needs)
-                self.assertIn("    if: always()\n", gate)
+                self.assertIn("    if: always() && inputs.warm_only != true\n", gate)
                 self.assertIn("    runs-on: ubuntu-24.04\n", gate)
                 flattened = re.sub(r"\s+", " ", gate.replace(">-", ""))
                 for name, value in mappings.items():
@@ -375,7 +403,7 @@ class WorkflowContractTests(unittest.TestCase):
                                      .split("\n\n", 1)[0])
             else:
                 self.assertEqual(set(gate["needs"]), needs)
-                self.assertEqual(gate["if"], "always()")
+                self.assertEqual(gate["if"], "always() && inputs.warm_only != true")
                 self.assertEqual(gate["runs-on"], "ubuntu-24.04")
                 step = gate["steps"][0]
                 self.assertEqual(step["env"], mappings)
@@ -443,10 +471,11 @@ class WorkflowContractTests(unittest.TestCase):
     def test_prebuilt_suites_runs_tooling_tests_independent_of_lane(self):
         prebuilt = self.jobs["prebuilt-suites"]
         if yaml is None:
-            self.assertNotRegex(prebuilt, r"(?m)^    (if|needs):")
+            self.assertIn("    if: inputs.warm_only != true\n", prebuilt)
+            self.assertNotRegex(prebuilt, r"(?m)^    needs:")
             run = prebuilt.split("      - name: Test CI routing and std core boundaries\n", 1)[1]
         else:
-            self.assertNotIn("if", prebuilt)
+            self.assertEqual(prebuilt["if"], "inputs.warm_only != true")
             self.assertNotIn("needs", prebuilt)
             step = next(step for step in prebuilt["steps"]
                         if step.get("name") == "Test CI routing and std core boundaries")

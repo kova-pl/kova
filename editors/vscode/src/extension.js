@@ -26,7 +26,7 @@ function diagnostic(item) {
     const result = new vscode.Diagnostic(range(item.range), item.message,
         item.severity ? item.severity - 1 : vscode.DiagnosticSeverity.Error);
     result.code = item.code;
-    result.source = item.source ?? 'keelc';
+    result.source = item.source ?? 'kova';
     return result;
 }
 
@@ -299,7 +299,7 @@ async function start(context) {
     if (client) return;
     const folder = vscode.workspace.workspaceFolders?.[0]?.uri;
     const cwd = folder?.scheme === 'file' ? folder.fsPath : undefined;
-    const configured = vscode.workspace.getConfiguration('keel', folder).get('keelcPath', 'keelc');
+    const configured = vscode.workspace.getConfiguration('kova', folder).get('kovaPath', 'kova');
     const executable = configured.includes('/') || configured.includes('\\')
         ? path.resolve(cwd ?? process.cwd(), configured) : configured;
     const output = vscode.window.createOutputChannel('Keel');

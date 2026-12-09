@@ -137,40 +137,6 @@ class SetupPosixStaticLlvmTests(unittest.TestCase):
         self.assertIn("without thread support", guard_tail)
         self.assertIn("exit 1", guard_tail)
 
-    def test_sdk_cache_keys_hash_lockfile_and_disable_restore_keys(self):
-        for workflow_path in (NIGHTLY_YML, RELEASE_YML):
-            with self.subTest(workflow=workflow_path.name):
-                lines = workflow_path.read_text(encoding="utf-8").splitlines()
-                restore_steps = []
-                for index, line in enumerate(lines):
-                    match = re.match(r"^(\s*)- (?:name|uses):", line)
-                    if not match:
-                        continue
-                    step_indent = len(match.group(1))
-                    step = []
-                    for step_line in lines[index + 1:]:
-                        if step_line.strip() and len(step_line) - len(step_line.lstrip()) <= step_indent:
-                            break
-                        step.append(step_line)
-                    step_text = "\n".join([line, *step])
-                    if (
-                        "uses: actions/cache/restore@v5" in step_text
-                        and "toolchain-sdk-v1" in step_text
-                    ):
-                        restore_steps.append(step_text)
-
-                self.assertGreater(
-                    len(restore_steps), 0,
-                    f"expected a toolchain SDK restore step in {workflow_path.name}",
-                )
-                for restore in restore_steps:
-                    self.assertIn(
-                        "hashFiles('toolchain-sdk.lock.json')", restore
-                    )
-                    self.assertNotIn("restore-keys", restore)
-
-
-class StaticMuslRuntimeContractTests(unittest.TestCase):
     def cmake(self):
         return (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
 
@@ -228,21 +194,17 @@ class StaticMuslRuntimeContractTests(unittest.TestCase):
             cmake,
         )
         self.assertNotIn(
-            "target_sources(keelc_rt_os_crypto_tests PRIVATE runtime/native/rt_os_crypto.c)",
+            "target_sources(kova_rt_os_crypto_tests PRIVATE runtime/native/rt_os_crypto.c)",
             cmake,
         )
 
     def test_nightly_runtime_cache_hashes_native_configuration(self):
         workflow = NIGHTLY_YML.read_text(encoding="utf-8")
-        native_hash = re.search(
-            r"NATIVE_CONFIG_HASH:\s*\${{ hashFiles\((.*?)\) }}", workflow
-        )
-        self.assertIsNotNone(native_hash)
-        entries = {item.strip().strip("'") for item in native_hash.group(1).split(",")}
-        for required in ("CMakeLists.txt", "toolchain-sdk.lock.json"):
-            self.assertIn(required, entries)
+        self.assertIn("scripts/ci_cache_helper.py native-keys", workflow)
+        self.assertIn("--llvm-root", workflow)
         self.assertIn("--github-output", workflow)
         self.assertIn("runtime_action_key", workflow)
+        self.assertNotIn("NATIVE_CONFIG_HASH:", workflow)
 
     def test_release_workflow_does_not_restore_a_stale_runtime_cache(self):
         workflow = RELEASE_YML.read_text(encoding="utf-8")
@@ -391,22 +353,16 @@ class StaticMuslRuntimeContractTests(unittest.TestCase):
                     "scripts/fetch_toolchain_sdk.py --target windows-x86_64",
                     workflow,
                 )
-                self.assertIn("hashFiles('toolchain-sdk.lock.json')", workflow)
+                self.assertNotIn("toolchain-sdk-v1", workflow)
                 self.assertIn("zstd", workflow)
 
-    def test_ci_windows_jobs_consume_the_lockfile_sdk_cache(self):
+    def test_ci_windows_jobs_fetch_the_lockfile_sdk(self):
         workflow = CI_YML.read_text(encoding="utf-8")
-        for anchor in ("&windows-sdk", "&windows-tools"):
-            self.assertEqual(workflow.count(anchor), 1)
-        self.assertIn("- *windows-sdk", workflow)
+        self.assertEqual(workflow.count("&windows-tools"), 1)
         self.assertIn("- *windows-tools", workflow)
         self.assertNotIn("setup_windows_llvm.ps1", workflow)
         self.assertIn(
-            "${{ runner.temp }}/kova-toolchain-sdk-windows-x86_64",
-            workflow,
-        )
-        self.assertIn(
-            "windows-x86_64-toolchain-sdk-v1-${{ hashFiles('toolchain-sdk.lock.json') }}",
+            '--target windows-x86_64 --dest "$env:RUNNER_TEMP/kova-toolchain-sdk-windows-x86_64"',
             workflow,
         )
 
@@ -419,7 +375,7 @@ class GenBackendRspStaticTests(unittest.TestCase):
         self.build = self.root / "build"
         self.sdk_lib = self.root / "sdk" / "lib"
         self.musl_lib = self.root / "musl" / "lib"
-        (self.build / "CMakeFiles" / "keelc-seed-boot.dir").mkdir(parents=True)
+        (self.build / "CMakeFiles" / "kova-seed-boot.dir").mkdir(parents=True)
         self.sdk_lib.mkdir(parents=True)
         self.musl_lib.mkdir(parents=True)
         for archive in (
@@ -432,11 +388,11 @@ class GenBackendRspStaticTests(unittest.TestCase):
         (self.build / "libkeel_rt.a").write_bytes(b"!<arch>\n")
 
     def write_link_txt(self, extra):
-        link_txt = self.build / "CMakeFiles" / "keelc-seed-boot.dir" / "link.txt"
+        link_txt = self.build / "CMakeFiles" / "kova-seed-boot.dir" / "link.txt"
         link_txt.write_text(
             f"/usr/bin/clang -static -Wl,-z,stack-size=8388608 -nostdlib++ "
-            f"CMakeFiles/keelc-seed-boot.dir/bootstrap/boot_from_kir.c.o "
-            f"-o keelc-seed-boot libkeel_llvm_bridge.a libkeel_rt.a "
+            f"CMakeFiles/kova-seed-boot.dir/bootstrap/boot_from_kir.c.o "
+            f"-o kova-seed-boot libkeel_llvm_bridge.a libkeel_rt.a "
             f"{self.sdk_lib}/liblldELF.a {self.sdk_lib}/libLLVMCore.a {extra}\n",
             encoding="utf-8",
         )

@@ -8,13 +8,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from tools.fv_verify.compiler import find_keelc
+from tools.fv_verify.compiler import find_kova
 
 
 class TestVerificationConformance(unittest.TestCase):
     def test_stage1_verification_fixtures(self) -> None:
         root = Path(__file__).resolve().parents[1]
-        compiler = find_keelc(root)
+        compiler = find_kova(root)
         directory = root / "tests" / "stage1_conformance"
         fixtures = sorted(
             fixture

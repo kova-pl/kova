@@ -329,11 +329,11 @@ class ObsClientCursorTests(unittest.TestCase):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--keelc", required=True, type=dwu.executable)
+    parser.add_argument("--kova", required=True, type=dwu.executable)
     parser.add_argument("--obsd", required=True, type=dwu.executable)
     parser.add_argument("--openssl", default=dwu.default_openssl(), type=dwu.executable)
     args, tests = parser.parse_known_args()
-    ObsClientCursorTests.compiler = args.keelc
+    ObsClientCursorTests.compiler = args.kova
     ObsClientCursorTests.obsd = args.obsd
     ObsClientCursorTests.openssl = args.openssl
     unittest.main(argv=[sys.argv[0], *tests])

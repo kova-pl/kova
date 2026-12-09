@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Exercise keel-obsd and keelc obs as separate processes over loopback TLS.
+"""Exercise keel-obsd and kova obs as separate processes over loopback TLS.
 
 Run with python3 tests/migrated_l3/test_obsd_mtls.py [keel-obsd].
-By default keelc and libkeel_rt_obs_stub.a come from the daemon's build directory.
+By default kova and libkeel_rt_obs_stub.a come from the daemon's build directory.
 
 The daemon CLI does not expose the listener's rejected counter. The tests
 check TLS alerts when available, server-side verification failures, and audit exclusion.
-The keelc CLI requires a client certificate and key for HTTPS. Its empty
+The kova CLI requires a client certificate and key for HTTPS. Its empty
 exit-1 response cannot distinguish unavailable from denied.
 
 The pinned-directory test uses an audit file lock and lsof to synchronize
@@ -502,7 +502,7 @@ class ObsdMtlsTests(unittest.TestCase):
         default = next((path for path in default_daemons if path.is_file()), default_daemons[0])
         cls.daemon_binary = require_command(cls.daemon_path or os.environ.get("KEEL_OBSD") or default)
         build_dir = cls.daemon_binary.parent
-        cls.compiler = require_command(cls.compiler_path or os.environ.get("KEELC") or build_dir / "kova")
+        cls.compiler = require_command(cls.compiler_path or os.environ.get("KOVA") or build_dir / "kova")
         stub = cls.stub_library or build_dir / "libkeel_rt_obs_stub.a"
         if not stub.is_file():
             raise RuntimeError(f"required runtime stub library missing: {stub}")
@@ -993,10 +993,10 @@ class ObsdMtlsTests(unittest.TestCase):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("obsd", type=Path, nargs="?", help="path to the built keel-obsd")
-    parser.add_argument("--keelc", type=Path, help="path to the built keelc client")
+    parser.add_argument("--kova", type=Path, help="path to the built kova client")
     parser.add_argument("--stub-library", type=Path, help="path to the built libkeel_rt_obs_stub.a")
     options, unittest_args = parser.parse_known_args()
     ObsdMtlsTests.daemon_path = options.obsd.absolute() if options.obsd is not None else None
-    ObsdMtlsTests.compiler_path = options.keelc.absolute() if options.keelc is not None else None
+    ObsdMtlsTests.compiler_path = options.kova.absolute() if options.kova is not None else None
     ObsdMtlsTests.stub_library = options.stub_library
     unittest.main(argv=[sys.argv[0], *unittest_args], verbosity=2)

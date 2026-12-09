@@ -26,11 +26,11 @@ The isolated macOS arm64 Debug build used LLVM and LLD 23.1.6.
 
 | CTest | Result |
 | --- | --- |
-| `keelc_std_sql_real_demo` | Passed |
-| `keelc_std_sql_comprehensive` | Passed |
-| `keelc_std_sql_compile_fail` | Passed |
-| `keelc_runtime_tests` | Passed |
-| `keelc_wasm_layered_node_tests` | Passed |
+| `kova_std_sql_real_demo` | Passed |
+| `kova_std_sql_comprehensive` | Passed |
+| `kova_std_sql_compile_fail` | Passed |
+| `kova_runtime_tests` | Passed |
+| `kova_wasm_layered_node_tests` | Passed |
 
 The migrated cases cover the SQL dialect, prepared bindings, cursor lifetime,
 transaction isolation, rollback, reopen, torn frames, checksum rejection,

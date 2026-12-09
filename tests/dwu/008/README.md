@@ -38,6 +38,6 @@ tests/dwu/008/run.sh
 
 The runner builds both test binaries in a fresh temporary directory, executes
 them, and removes that directory on exit. It looks for `build/kova`, then an
-executable `build/*/kova` in the repository, then `kova` on `PATH`. Set `KEELC`
+executable `build/*/kova` in the repository, then `kova` on `PATH`. Set `KOVA`
 to override compiler discovery with a command name or a compiler path. Relative
 compiler paths are resolved from the repository root.

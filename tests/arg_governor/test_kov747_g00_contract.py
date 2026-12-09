@@ -13,12 +13,12 @@ import unittest
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-KEELC_BIN = Path(os.environ.get("KEELC_BIN", REPO_ROOT / "build/macos-arm64-release/kova")).resolve()
+KOVA_BIN = Path(os.environ.get("KOVA_BIN", REPO_ROOT / "build/macos-arm64-release/kova")).resolve()
 EXEC_TMP_ROOT = Path(tempfile.gettempdir())
 
 
 class TestKov747G00Contract(unittest.TestCase):
-    def test_g00_manifest_and_keelc_sanitize_mem(self) -> None:
+    def test_g00_manifest_and_kova_sanitize_mem(self) -> None:
         manifest = json.loads((REPO_ROOT / "contracts/arg-governor/g00_entrypoint_audit.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["locked_baseline_sha"], "ffa00842cd1f8b085ea75c797a48b40ec6a33988")
         self.assertFalse(manifest["invariants"]["semantic_action_key_depends_on_resource_budget"])
@@ -34,7 +34,7 @@ class TestKov747G00Contract(unittest.TestCase):
             shutil.copy2(REPO_ROOT / "tests/arg_governor/test_kov747_g00_contract.keel", pkg / "test_kov747_g00_contract.keel")
             env = dict(os.environ, TMPDIR=str(EXEC_TMP_ROOT))
             r = subprocess.run(
-                [str(KEELC_BIN), "test", "--sanitize=mem", str(pkg / "test_kov747_g00_contract.keel")],
+                [str(KOVA_BIN), "test", "--sanitize=mem", str(pkg / "test_kov747_g00_contract.keel")],
                 cwd=pkg,
                 env=env,
                 capture_output=True,

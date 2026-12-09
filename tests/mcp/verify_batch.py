@@ -23,7 +23,7 @@ def run(compiler, command, cache, env):
         timeout=120,
     )
     if result.returncode:
-        raise RuntimeError(f"keelc {command} exited {result.returncode}\n{result.stdout}{result.stderr}")
+        raise RuntimeError(f"kova {command} exited {result.returncode}\n{result.stdout}{result.stderr}")
     return result.stdout + result.stderr
 
 
@@ -49,8 +49,8 @@ def verify_run(compiler, workspace, phase, env, expected, warm):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("keelc", type=Path)
-    compiler = parser.parse_args().keelc.resolve(strict=True)
+    parser.add_argument("kova", type=Path)
+    compiler = parser.parse_args().kova.resolve(strict=True)
     imports = re.findall(r"^import (\w+)$", HARNESS.read_text(), re.MULTILINE)
     expected = [
         name
@@ -59,7 +59,7 @@ def main():
     ]
     if not expected or len(expected) != len(set(expected)):
         raise RuntimeError("batch test names must be present and unique")
-    env = {**os.environ, "KEELC": str(compiler), "KOVA_STD_DIR": str(ROOT / "std")}
+    env = {**os.environ, "KOVA": str(compiler), "KOVA_STD_DIR": str(ROOT / "std")}
     for key in ("KOVA_NO_CACHE", "KEEL_NO_CACHE", "KEEL_TEST_CAPTURE_IDS"):
         env.pop(key, None)
     with tempfile.TemporaryDirectory(prefix="keel-mcp-batch-") as directory:

@@ -203,7 +203,6 @@ fi
         export KOVA_FORCE_BUNDLED_SYSROOT=1
     fi
     compiler="$work/unpacked/$name/bin/kova$suffix"
-    test ! -e "$work/unpacked/$name/bin/keelc$suffix"
     test ! -e "$work/unpacked/$name/bin/keel-obsd$suffix"
     "$compiler" --version | grep -E '^kova [0-9]+\.[0-9]+\.[0-9]+ \(stage1 self-hosted\)$'
     if [[ -f "$work/unpacked/$name/bin/kova-obsd$suffix" ]]; then

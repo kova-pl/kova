@@ -110,7 +110,7 @@ def run_suite(name, suite, root, compiler, bash):
         raise ValueError(f"suite {name} is registered externally: {suite['reason']}")
     environment = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
     if compiler:
-        environment.update(KOVA_BIN=compiler, KEELC=compiler)
+        environment.update(KOVA_BIN=compiler, KOVA=compiler)
     # Keep output file-backed: some suites emit large compiler diagnostics.
     with tempfile.TemporaryDirectory(prefix=f"dwu-{name}-") as scratch:
         environment["TMPDIR"] = scratch
@@ -144,7 +144,7 @@ def argument_parser():
     mode.add_argument("--list", action="store_true")
     mode.add_argument("--suite")
     mode.add_argument("--build-dir", type=Path)
-    parser.add_argument("--compiler", default=os.environ.get("KOVA_BIN") or os.environ.get("KEELC"))
+    parser.add_argument("--compiler", default=os.environ.get("KOVA_BIN") or os.environ.get("KOVA"))
     parser.add_argument("--bash", default="bash")
     parser.add_argument("--ctest", default="ctest")
     parser.add_argument("--config", default="")

@@ -8,7 +8,7 @@ import re
 
 ROOT = Path(__file__).resolve().parents[1]
 STAGE1 = ROOT / "compiler"
-ENTRY = STAGE1 / "keelc_s1.keel"
+ENTRY = STAGE1 / "kova_s1.keel"
 CENSUS = ("arg_governor", "compile_baseline", "dev_cache", "opt")
 EXCLUDED_OPT = {"compiler_pgo_layout", "coro_cgu_unlock", "modal_escape", "outline_tape_dag", "target_layout"}
 

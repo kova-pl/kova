@@ -15,7 +15,7 @@ import time
 
 BOOTSTRAP_MESSAGE = "Bootstrapping the self-hosted kova"
 COLD_BOOTSTRAP_MESSAGE = "Bootstrapping self-hosted kova from the Stage-1 seed"
-STAGE1_ENTRY = "compiler/keelc_s1.keel"
+STAGE1_ENTRY = "compiler/kova_s1.keel"
 
 
 def run(command: list[str], *, expect_failure: bool = False) -> str:
@@ -33,24 +33,47 @@ def run(command: list[str], *, expect_failure: bool = False) -> str:
 
 def copy_source_tree(source: Path, clone: Path, *, fast: bool) -> None:
     # The prebuilt backend configuration only needs the Stage-1 project inputs.
-    fast_roots = {"CMakeLists.txt", "cmake", "compiler", "runtime", "scripts", "std", "x"}
+    fast_roots = {"CMakeLists.txt", "cmake", "compiler", "runtime", "std", "x"}
 
     def ignored(directory: str, names: list[str]) -> set[str]:
         excluded = {".git", ".cache", "__pycache__"}
         excluded.update(name for name in names if name.startswith("cmake-build-"))
-        if Path(directory) == source:
+        directory_path = Path(directory)
+        if directory_path == source:
             excluded.update(("build", "build-unified"))
             if fast:
                 excluded.update(set(names) - fast_roots)
+        elif fast and directory_path == source / "runtime":
+            excluded.add("native")
         return excluded.intersection(names)
 
     shutil.copytree(source, clone, ignore=ignored)
+
+
+def positive_int(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("expected a positive integer") from None
+    if parsed < 1:
+        raise argparse.ArgumentTypeError("expected a positive integer")
+    return parsed
+
+
+def timed(label: str, operation):
+    started = time.perf_counter()
+    try:
+        return operation()
+    finally:
+        elapsed = time.perf_counter() - started
+        print(f"[bootstrap] {label}: {elapsed:.3f}s", flush=True)
 
 
 def write_bootstrap_probe(probe: Path, compiler: Path) -> None:
     probe.write_text(
         f"""from pathlib import Path
 import os
+import shutil
 import subprocess
 import sys
 
@@ -64,7 +87,7 @@ if result.returncode:
     sys.exit(result.returncode)
 
 output = Path(sys.argv[4])
-output.write_bytes(b"bootstrap dependency probe\\n")
+shutil.copyfile({str(compiler)!r}, output)
 output.chmod(0o755)
 with Path(__file__).with_suffix(".log").open("ab") as log:
     log.write(b"invoked\\n")
@@ -98,16 +121,17 @@ def main() -> None:
     parser.add_argument("--llvm-dir", default="")
     parser.add_argument("--lld-dir", default="")
     parser.add_argument("--osx-architectures", default="")
-    parser.add_argument("--prebuilt-keelc", "--bootstrap-keelc", type=Path, help="Already-built keelc for the probe")
+    parser.add_argument("--prebuilt-kova", "--bootstrap-kova", type=Path, help="Already-built kova for the probe")
     parser.add_argument("--prebuilt-backend-rsp", "--backend-rsp", type=Path,
-                        help="Backend response file beside keelc by default")
+                        help="Backend response file beside kova by default")
     parser.add_argument("--full-cold-bootstrap", action="store_true", help="Build the compiler from the LLVM bitcode seed")
+    parser.add_argument("--jobs", type=positive_int, default=2, help="Parallel build jobs (default: 2)")
     args = parser.parse_args()
 
     source = args.source_dir.resolve()
     fast = False
     if not args.full_cold_bootstrap:
-        compiler = args.prebuilt_keelc
+        compiler = args.prebuilt_kova
         if compiler is None:
             missing = "no prebuilt compiler was specified"
         elif not compiler.is_file():
@@ -119,16 +143,26 @@ def main() -> None:
             missing = f"prebuilt backend response file is unavailable at {backend_rsp}"
         if not fast:
             print(f"Falling back to cold bootstrap because {missing}.", file=sys.stderr)
+    if args.full_cold_bootstrap:
+        print("[bootstrap] selected mode: full cold bootstrap", flush=True)
+    elif fast:
+        print("[bootstrap] selected mode: prebuilt compiler-only", flush=True)
+    else:
+        print("[bootstrap] selected mode: full cold bootstrap fallback", flush=True)
 
     with tempfile.TemporaryDirectory(prefix="keel-bootstrap-deps-") as temporary:
         workspace = Path(temporary)
         clone = workspace / "source"
-        copy_source_tree(source, clone, fast=fast)
+        timed("copy", lambda: copy_source_tree(source, clone, fast=fast))
         if fast and (compiler.parent.parent / "std").is_dir():
+            from migrated_l3.compiler_sidecar import stage_shared_bridge
+
             # An installed stdlib takes precedence over the input's source tree.
             bin_dir = workspace / "bin"
             bin_dir.mkdir()
-            compiler = Path(shutil.copy2(compiler, bin_dir))
+            relocated = Path(shutil.copy2(compiler, bin_dir))
+            stage_shared_bridge(compiler, relocated)
+            compiler = relocated
         build = workspace / "build"
         configure = [args.cmake, "-S", str(clone), "-B", str(build), "-G", args.generator]
         cache_values = {
@@ -150,15 +184,26 @@ def main() -> None:
                 CMAKE_OSX_ARCHITECTURES=args.osx_architectures,
             )
         configure.extend(f"-D{key}={value}" for key, value in cache_values.items() if value)
-        run(configure)
+        timed("configure", lambda: run(configure))
 
-        build_command = [args.cmake, "--build", str(build), "--target", "kova", "-j", "2"]
+        build_command = [
+            args.cmake, "--build", str(build), "--target", "kova", "-j", str(args.jobs)
+        ]
         stage1_output = build / "stage1-bin" / ("kova.exe" if os.name == "nt" else "kova")
         probe_log = probe.with_suffix(".log")
         bootstrap_message = BOOTSTRAP_MESSAGE if fast else COLD_BOOTSTRAP_MESSAGE
+        build_number = 0
+
+        def invoke_build(*, expect_failure: bool = False) -> str:
+            nonlocal build_number
+            build_number += 1
+            return timed(
+                f"build {build_number}",
+                lambda: run(build_command, expect_failure=expect_failure),
+            )
 
         def check_build(message: str, *, invoked: bool, runs: int) -> None:
-            output = run(build_command)
+            output = invoke_build()
             if (bootstrap_message in output) != invoked:
                 raise AssertionError(f"{message}\n{output}")
             if fast:
@@ -167,6 +212,10 @@ def main() -> None:
                     raise AssertionError(f"{message}: expected {runs} probe invocations, got {actual_runs}\n{output}")
 
         check_build("cold build should invoke Stage-1 bootstrap", invoked=True, runs=1)
+        if fast:
+            version = run([str(stage1_output), "--version"])
+            if not version.strip():
+                raise AssertionError("built compiler did not report a version")
 
         vec = clone / "std/collections/vec.keel"
         append_marker(vec, "bootstrap dependency regression marker", output=stage1_output)
@@ -177,7 +226,7 @@ def main() -> None:
         check_build("changing compiler/tests should leave Stage-1 up to date", invoked=False, runs=2)
 
         vec.unlink()
-        deleted_build = run(build_command, expect_failure=True)
+        deleted_build = invoke_build(expect_failure=True)
         if "cannot resolve imported module `vec`" not in deleted_build:
             raise AssertionError(f"deleting std/collections/vec.keel did not report the missing import\n{deleted_build}")
 

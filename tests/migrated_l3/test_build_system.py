@@ -2,7 +2,7 @@
 """Black-box migration of tests/test_build_system.cpp.
 
 Every executable case below names the original C++ test function and assertion
-message that it re-expresses through `keelc` or observable files.  The
+message that it re-expresses through `kova` or observable files.  The
 `ObservabilityGapsTests` registry names the original checks whose internal
 symbols (BuildOptions, StepDag, ActionCache, HostBmeta, WasmChunkPlan and
 LockSynchronizer) have no equivalent public observation.  It is deliberately
@@ -37,14 +37,14 @@ def compiler() -> Path:
     global COMPILER
     if COMPILER is not None:
         return COMPILER
-    for name in ("KEELC", "KEELC_BIN"):
+    for name in ("KOVA", "KOVA_BIN"):
         value = os.environ.get(name)
         if value:
             candidate = Path(value).expanduser()
             if candidate.is_file() and os.access(candidate, os.X_OK):
                 COMPILER = candidate.resolve()
                 return COMPILER
-    candidates = [BUILD / "kova", BUILD / "stage1-bin" / "kova", BUILD / "keelc-seed-boot"]
+    candidates = [BUILD / "kova", BUILD / "stage1-bin" / "kova", BUILD / "kova-seed-boot"]
     for preset in BUILD_PRESETS:
         candidates.extend((ROOT / "build" / preset / "kova",
                            ROOT / "build" / preset / "stage1-bin" / "kova"))
@@ -54,7 +54,7 @@ def compiler() -> Path:
             return COMPILER
     raise AssertionError(
         "missing built compiler; run cmake --preset macos-arm64-release and "
-        "cmake --build --preset macos-arm64-release first, set KEELC, or "
+        "cmake --build --preset macos-arm64-release first, set KOVA, or "
         f"pass the compiler path ({BUILD})"
     )
 
@@ -501,7 +501,7 @@ pub fn main() -> i64 { 0 }
         return app, helper, used, unused
 
     def test_tidy_dry_run_reports_complete_diff_without_writing(self) -> None:
-        # test_keelc_tidy: "--check discovers workspace and cached imports",
+        # test_kova_tidy: "--check discovers workspace and cached imports",
         # "--check reports the unused dependency", "--check reports the orphan
         # cache entry", "--check computes the complete dry-run diff",
         # "--check never modifies the manifest or lockfile",
@@ -524,7 +524,7 @@ pub fn main() -> i64 { 0 }
         self.assertTrue((app / ".keel-cache" / "orphan-old").is_dir())
 
     def test_tidy_writes_canonical_manifest_and_lock(self) -> None:
-        # test_keelc_tidy: applied diff size, manifest changed/lock changed,
+        # test_kova_tidy: applied diff size, manifest changed/lock changed,
         # added/removed deps, relative paths, canonical formatting, lock entries,
         # digest prefixes, artifacts preserved, active dirs preserved,
         # orphan removed.
@@ -557,7 +557,7 @@ pub fn main() -> i64 { 0 }
         self.assertIn("cached_pkg", manifest)
 
     def test_tidy_check_is_idempotent_after_apply(self) -> None:
-        # test_keelc_tidy: "--check is strictly idempotent after tidy",
+        # test_kova_tidy: "--check is strictly idempotent after tidy",
         # "clean JSON report has no changes", "a second tidy write is a no-op".
         app, _, _, _ = self.make_workspace()
         self.ok(["tidy", app, "--json"])
@@ -576,7 +576,7 @@ pub fn main() -> i64 { 0 }
         self.assertEqual(read(app / "keel.mod"), manifest)
 
     def test_tidy_reports_unresolved_and_cli_errors(self) -> None:
-        # test_keelc_tidy: unresolved import reporting, code 1, empty diff;
+        # test_kova_tidy: unresolved import reporting, code 1, empty diff;
         # missing keel.mod code 2 with clear error; invalid args code 2.
         broken = self.work / "broken"
         write(broken / "keel.mod", """
@@ -776,7 +776,7 @@ pub fn build(b: Build) {
 
     def test_build_discovers_default_layout_and_sorted_tests(self) -> None:
         # test_manifests: default entry names and sorted tests/*_test.keel;
-        # public `keelc test` runs discovered tests.
+        # public `kova test` runs discovered tests.
         root = self.project("layout", '.{name: "layout", version: "0.1.0", paths: ["src"]}',
                             "package layout\nfn main() -> i64 { return 0 }\n")
         write(root / "tests" / "z_test.keel", '@test("z")\nfn z() -> void { assert_eq(2 + 2, 4) }\n')
@@ -831,19 +831,42 @@ pub fn build(mut b: Build) -> void {
 
 
 class CacheCliTests(Case):
+    _seed_temporary: tempfile.TemporaryDirectory | None = None
+    _seed_cache: Path | None = None
+
     def seed_cache(self) -> Path:
-        """Populate a dedicated cache root using a public cache-producing path."""
-        source = self.work / "cache-source"
-        seed_env = {
-            **self.env,
-            "KEEL_GLOBAL_CACHE_DIR": str(source),
-            "KEEL_LOCAL_CACHE_DIR": str(self.work / "seed-local-cache"),
-        }
-        self.ok(["wasm", "pack-base", "--target=wasm32-unknown-unknown",
-                 f"--out={self.work / 'seed-output'}", "--include=keel_rt_core"], env=seed_env)
+        """Copy the one class-scoped seed into this test's private cache root."""
+        test_class = type(self)
+        if test_class._seed_cache is None:
+            if test_class._seed_temporary is None:
+                test_class._seed_temporary = tempfile.TemporaryDirectory(
+                    prefix="keel-build-cache-seed-"
+                )
+                test_class.addClassCleanup(test_class._seed_temporary.cleanup)
+            seed_root = Path(test_class._seed_temporary.name)
+            source = seed_root / "global-cache"
+            work = seed_root / "work"
+            work.mkdir()
+            seed_env = {
+                **self.env,
+                "KEEL_GLOBAL_CACHE_DIR": str(source),
+                "KEEL_LOCAL_CACHE_DIR": str(seed_root / "local-cache"),
+                "HOME": str(seed_root / "home"),
+                "XDG_CACHE_HOME": str(seed_root / "home" / ".cache"),
+            }
+            Path(seed_env["HOME"]).mkdir()
+            Path(seed_env["XDG_CACHE_HOME"]).mkdir(parents=True)
+            self.ok(
+                ["wasm", "pack-base", "--target=wasm32-unknown-unknown",
+                 f"--out={seed_root / 'seed-output'}", "--include=keel_rt_core"],
+                cwd=work,
+                env=seed_env,
+            )
+            test_class._seed_cache = source
+
         global_cache = self.work / "cache-layout"
         for directory in ("cas", "ac"):
-            shutil.copytree(source / directory, global_cache / directory)
+            shutil.copytree(test_class._seed_cache / directory, global_cache / directory)
         return global_cache
 
     def test_cache_info_reports_real_counts(self) -> None:
@@ -1080,7 +1103,7 @@ class WasmPackTests(Case):
 
 class ProjectBuildDiagnosticsTests(Case):
     def test_missing_manifest_is_a_clear_error(self) -> None:
-        # test_manifests/test_keelc_tidy: missing project root diagnostics.
+        # test_manifests/test_kova_tidy: missing project root diagnostics.
         root = self.work / "empty"
         root.mkdir()
         result = self.invoke(["build", root])
@@ -1199,7 +1222,7 @@ class ObservabilityGapsTests(unittest.TestCase):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("compiler", type=Path, nargs="?",
-                        help="self-hosted keelc from the build tree")
+                        help="self-hosted kova from the build tree")
     args = parser.parse_args()
     if args.compiler is not None:
         if not args.compiler.is_file():

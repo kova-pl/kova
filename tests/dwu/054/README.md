@@ -1,6 +1,6 @@
 # DWU 054 observability integration gate
 
-The gate runs the pure-Kova `keel-obsd` and the public `keelc obs` or `kova obs`
+The gate runs the pure-Kova `keel-obsd` and the public `kova obs` or `kova obs`
 command as separate processes. A deterministic local instance supplies the
 manifest, lease replies and scheduler evidence through the daemon's normal
 instance routing. Tests exercise TLS 1.3 authentication, credential rejection,
@@ -14,7 +14,7 @@ by their native TLS runtime.
 
 ```sh
 cmake -S tests/dwu/054 -B <isolated-test-dir> \
-  -DKEELC_EXECUTABLE=<absolute-path-to-keelc-or-kova> \
+  -DKOVA_EXECUTABLE=<absolute-path-to-kova-or-kova> \
   -DKEEL_OBSD_EXECUTABLE=<absolute-path-to-keel-obsd> \
   -DOPENSSL_EXECUTABLE=<absolute-path-to-openssl>
 ctest --test-dir <isolated-test-dir> --output-on-failure
@@ -24,7 +24,7 @@ The cursor suite can also run directly.
 
 ```sh
 python3 -B tests/migrated_l3/test_obs_client_cursor.py \
-  --keelc <absolute-path-to-keelc-or-kova> \
+  --kova <absolute-path-to-kova-or-kova> \
   --obsd <absolute-path-to-keel-obsd> --openssl <absolute-path-to-openssl>
 ```
 
@@ -50,7 +50,7 @@ returns an error that identifies the closed lease.
 
 ## Phase 2B integration
 
-Import `host_obs_cli` from `compiler/keelc_s1.keel` and call
+Import `host_obs_cli` from `compiler/kova_s1.keel` and call
 `pub fn host_obs_cli(argv: Vec[String]) -> Option[i64]` at command dispatch.
 Pass the full vector with the executable at index 0 and the command at index 1.
 Return the exit status when the handler returns `Some`. Continue normal
@@ -64,12 +64,12 @@ library and runtime. Include the Stage-1 source dependencies and
 signals.
 
 ```sh
-"$KEELC_EXECUTABLE" build compiler/obsd_main.keel \
+"$KOVA_EXECUTABLE" build compiler/obsd_main.keel \
   --link-lib="$KEEL_OBS_STUB_ARCHIVE" -o "$KEEL_OBSD_EXECUTABLE"
 ```
 
 Register the migrated cursor test as a direct Python invocation with
-`--keelc`, `--obsd` and optionally `--openssl`. The old generated
+`--kova`, `--obsd` and optionally `--openssl`. The old generated
 `keel_l3_obs_cursor_probe` target and its runner branches can be removed.
 
 For `tests/obsd_windows/register.cmake`, pass `KEEL_OBSD_EXECUTABLE` as the

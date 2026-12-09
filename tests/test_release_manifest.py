@@ -1,9 +1,11 @@
 """Offline contracts for Kova single-track release planning, packaging and publication."""
-import gzip, hashlib, io, json, os, re, shutil, subprocess, tarfile, tempfile, unittest, zipfile
+import gzip, hashlib, io, json, os, re, shutil, subprocess, sys, tarfile, tempfile, unittest, zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github/workflows/release.yml"
+NIGHTLY_WORKFLOW = ROOT / ".github/workflows/nightly.yml"
+NIGHTLY_YEAR_BOUNDARY_STAMPS = ("19000101", "190001010000", "20991231", "209912312359")
 VERSION = "v0.4.4"
 COMMIT = "0123456789abcdef0123456789abcdef01234567"
 REPOSITORY = "kova-pl/kova"
@@ -171,62 +173,111 @@ class ManifestTests(unittest.TestCase):
                          records[archive_name(rc, "linux-aarch64")])
 
     def test_nightly_manifest_accepts_semver_dated_and_rolling_tags(self):
+        for stamp in ("20261205", "202612091435", *NIGHTLY_YEAR_BOUNDARY_STAMPS):
+            nightly = f"{VERSION}-nightly.{stamp}"
+            self.reset(nightly)
+            for release_tag in (nightly, f"nightly-{stamp}", "nightly"):
+                with self.subTest(nightly=nightly, release_tag=release_tag):
+                    result = self.publish(version=nightly, release_tag=release_tag,
+                                          channel="nightly")
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    manifest = json.loads((self.directory / "manifest.json").read_text())
+                    self.assertEqual(manifest["channel"], "nightly")
+                    self.assertEqual(manifest["version"], nightly)
+                    self.assertEqual(manifest["release_tag"], release_tag)
+                    self.assertEqual(
+                        manifest["artifacts"]["linux-x86_64"]["url"],
+                        f"https://github.com/{REPOSITORY}/releases/download/{release_tag}/"
+                        f"kova-{nightly}-linux-x86_64.tar.gz",
+                    )
         nightly = "v0.4.4-nightly.20261205"
         self.reset(nightly)
-        for release_tag in (nightly, "nightly-20261205", "nightly"):
-            with self.subTest(release_tag=release_tag):
-                result = self.publish(version=nightly, release_tag=release_tag,
-                                      channel="nightly")
-                self.assertEqual(result.returncode, 0, result.stderr)
-                manifest = json.loads((self.directory / "manifest.json").read_text())
-                self.assertEqual(manifest["channel"], "nightly")
-                self.assertEqual(manifest["version"], nightly)
-                self.assertEqual(manifest["release_tag"], release_tag)
-                self.assertEqual(
-                    manifest["artifacts"]["linux-x86_64"]["url"],
-                    f"https://github.com/{REPOSITORY}/releases/download/{release_tag}/"
-                    f"kova-{nightly}-linux-x86_64.tar.gz",
-                )
         other_date = "nightly-20261206"
         result = self.publish(version=nightly, release_tag=other_date,
                               channel="nightly")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("does not match version", result.stderr)
-        result = self.publish(version="v0.4.4-nightly.20261340",
-                              release_tag="nightly-20261340", channel="nightly")
-        self.assertEqual(result.returncode, 2)
-        self.assertIn("invalid release version", result.stderr)
+        for stamp in (
+            "20261340", "202602301200", "202612092400", "202612091260",
+        ):
+            with self.subTest(stamp=stamp):
+                result = self.publish(version=f"v0.4.4-nightly.{stamp}",
+                                      release_tag=f"nightly-{stamp}", channel="nightly")
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("nightly", result.stderr)
+        result = self.publish(version="v0.4.4-nightly.202612091435",
+                              release_tag="nightly-20261209", channel="nightly")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("does not match version", result.stderr)
+        result = self.publish(version="v0.4.4-nightly.20261209",
+                              release_tag="nightly-202612091435", channel="nightly")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("does not match version", result.stderr)
+
+    def test_nightly_versions_reject_years_outside_1900_through_2099(self):
+        for stamp in ("210001012359", "189912312359"):
+            with self.subTest(stamp=stamp):
+                result = self.publish(version=f"v0.4.4-nightly.{stamp}",
+                                      release_tag=f"nightly-{stamp}", channel="nightly")
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("year must be between 1900 and 2099", result.stderr)
+                self.assertEqual(list(self.directory.iterdir()), [])
 
     def test_nightly_manifests_share_assets_across_three_tags(self):
-        nightly = "v0.4.4-nightly.20261205"
-        self.reset(nightly)
-        destination = self.directory / "nightly-manifests"
-        destination.mkdir()
-        environment = dict(os.environ, NIGHTLY_DATE_STAMP="20261205",
-                           NIGHTLY_MANIFEST_DIR=str(destination),
-                           SOURCE_DATE_EPOCH=EPOCH)
-        for name in ("KOVA_RELEASE_TAG", "KEEL_RELEASE_TAG", "RELEASE_TAG",
-                     "KEEL_SOURCE_ROOT", "MANIFEST_DIST_DIR"):
-            environment.pop(name, None)
-        result = subprocess.run(
-            [str(ROOT / "scripts/publish_dist.sh"), "--nightly-manifests",
-             REPOSITORY, "nightly", nightly, COMMIT, str(self.directory)],
-            capture_output=True, text=True, env=environment,
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        for tag in (nightly, "nightly-20261205", "nightly"):
-            manifest_path = destination / tag / "manifest.json"
-            self.assertTrue(manifest_path.is_file(), tag)
-            manifest = json.loads(manifest_path.read_text())
-            self.assertEqual(manifest["release_tag"], tag)
-            self.assertEqual(manifest["channel"], "nightly")
-            self.assertEqual(manifest["artifacts"]["windows-x86_64"]["url"],
-                             f"https://github.com/{REPOSITORY}/releases/download/{tag}/"
-                             f"kova-{nightly}-windows-x86_64.zip")
-            self.assertFalse(list(manifest_path.parent.glob("*.tar.gz")))
-            self.assertFalse(list(manifest_path.parent.glob("*.zip")))
-        self.assertEqual(sorted(path.name for path in destination.iterdir()),
-                         sorted((nightly, "nightly-20261205", "nightly")))
+        for stamp in ("20261205", "202612091435", "202402292359", *NIGHTLY_YEAR_BOUNDARY_STAMPS):
+            nightly = f"v0.4.4-nightly.{stamp}"
+            with self.subTest(stamp=stamp):
+                self.reset(nightly)
+                destination = self.directory / "nightly-manifests"
+                destination.mkdir()
+                environment = dict(os.environ, NIGHTLY_DATE_STAMP=stamp,
+                                   NIGHTLY_MANIFEST_DIR=str(destination),
+                                   SOURCE_DATE_EPOCH=EPOCH)
+                for name in ("KOVA_RELEASE_TAG", "KEEL_RELEASE_TAG", "RELEASE_TAG",
+                             "KEEL_SOURCE_ROOT", "MANIFEST_DIST_DIR"):
+                    environment.pop(name, None)
+                result = subprocess.run(
+                    [str(ROOT / "scripts/publish_dist.sh"), "--nightly-manifests",
+                     REPOSITORY, "nightly", nightly, COMMIT, str(self.directory)],
+                    capture_output=True, text=True, env=environment,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                for tag in (nightly, f"nightly-{stamp}", "nightly"):
+                    manifest_path = destination / tag / "manifest.json"
+                    self.assertTrue(manifest_path.is_file(), tag)
+                    manifest = json.loads(manifest_path.read_text())
+                    self.assertEqual(manifest["release_tag"], tag)
+                    self.assertEqual(manifest["channel"], "nightly")
+                    self.assertEqual(manifest["artifacts"]["windows-x86_64"]["url"],
+                                     f"https://github.com/{REPOSITORY}/releases/download/{tag}/"
+                                     f"kova-{nightly}-windows-x86_64.zip")
+                    self.assertFalse(list(manifest_path.parent.glob("*.tar.gz")))
+                    self.assertFalse(list(manifest_path.parent.glob("*.zip")))
+                self.assertEqual(sorted(path.name for path in destination.iterdir()),
+                                 sorted((nightly, f"nightly-{stamp}", "nightly")))
+                shutil.rmtree(destination)
+
+        for stamp in ("202602301200", "202612092400", "20261209", "210001012359", "189912312359"):
+            nightly = "v0.4.4-nightly.202612091435"
+            self.reset(nightly)
+            destination = self.directory / "nightly-manifests"
+            destination.mkdir()
+            environment = dict(os.environ, NIGHTLY_DATE_STAMP=stamp,
+                               NIGHTLY_MANIFEST_DIR=str(destination),
+                               SOURCE_DATE_EPOCH=EPOCH)
+            for name in ("KOVA_RELEASE_TAG", "KEEL_RELEASE_TAG", "RELEASE_TAG",
+                         "KEEL_SOURCE_ROOT", "MANIFEST_DIST_DIR"):
+                environment.pop(name, None)
+            result = subprocess.run(
+                [str(ROOT / "scripts/publish_dist.sh"), "--nightly-manifests",
+                 REPOSITORY, "nightly", nightly, COMMIT, str(self.directory)],
+                capture_output=True, text=True, env=environment,
+            )
+            with self.subTest(nightly_stamp=stamp):
+                self.assertEqual(result.returncode, 2)
+                self.assertTrue("NIGHTLY_DATE_STAMP" in result.stderr
+                                or "date stamp" in result.stderr, result.stderr)
+            shutil.rmtree(destination)
 
     def test_optional_split_debug_sidecars_preserve_four_target_manifest(self):
         self.reset()
@@ -307,7 +358,7 @@ class ManifestTests(unittest.TestCase):
         rejected("missing required files", options={"missing": ("{root}/LICENSE",)})
         rejected("libkeel_crypto_rt.a", options={"missing": ("{root}/lib/libkeel_crypto_rt.a",)})
         rejected("outside", options={"extra": {"kova": b"duplicate root executable"}})
-        rejected("legacy or disallowed binary in bin/", options={"extra": {"{root}/bin/keelc": b"legacy"}})
+        rejected("legacy or disallowed binary in bin/", options={"extra": {"{root}/bin/kova-copy": b"legacy"}})
         rejected("legacy or disallowed binary in bin/", options={"extra": {"{root}/bin/keel-obsd": b"legacy"}})
         rejected("legacy or disallowed binary in bin/", options={"extra": {"{root}/bin/kova-stage1": b"legacy"}})
         rejected("lacks execute bits", options={"non_executable": ("{root}/bin/kova",)})
@@ -323,6 +374,72 @@ class ManifestTests(unittest.TestCase):
 
 
 class LayoutTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("bash"), "bash is required")
+    def test_nightly_plan_accepts_legacy_and_minute_stamps(self):
+        script = extract_step("Resolve the UTC nightly date and version", NIGHTLY_WORKFLOW)
+        head = subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip()
+
+        def resolve(requested):
+            with tempfile.NamedTemporaryFile(delete=False) as output:
+                output_path = output.name
+            self.addCleanup(Path(output_path).unlink, missing_ok=True)
+            environment = dict(
+                os.environ,
+                REQUESTED_DATE_STAMP=requested,
+                BASE_VERSION="v0.4.5",
+                GITHUB_OUTPUT=output_path,
+            )
+            environment.pop("BASH_ENV", None)
+            result = subprocess.run(
+                ["bash", "-c", script], cwd=ROOT, env=environment,
+                capture_output=True, text=True,
+            )
+            values = {}
+            for line in Path(output_path).read_text().splitlines():
+                key, value = line.split("=", 1)
+                values[key] = value
+            return result, values
+
+        for stamp in ("20261209", "202612091435", "202402292359", *NIGHTLY_YEAR_BOUNDARY_STAMPS):
+            with self.subTest(stamp=stamp):
+                result, values = resolve(stamp)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(values, {
+                    "date-stamp": stamp,
+                    "version": f"v0.4.5-nightly.{stamp}",
+                    "dated-tag": f"nightly-{stamp}",
+                    "semver-tag": f"v0.4.5-nightly.{stamp}",
+                    "source-commit": head,
+                    "source-date-epoch": subprocess.check_output(
+                        ["git", "-C", str(ROOT), "show", "-s", "--format=%ct", head],
+                        text=True,
+                    ).strip(),
+                })
+
+        for stamp in ("20260230", "202602301200", "20261340",
+                      "202612092400", "202612091260"):
+            with self.subTest(stamp=stamp):
+                result, _ = resolve(stamp)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("not a valid UTC calendar date and time",
+                              result.stdout + result.stderr)
+
+        for stamp in ("210001012359", "189912312359"):
+            with self.subTest(stamp=stamp):
+                result, values = resolve(stamp)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("year must be between 1900 and 2099", result.stderr)
+                self.assertEqual(values, {})
+
+        result, _ = resolve("2026120914")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("must use YYYYMMDDHHMM or YYYYMMDD", result.stdout + result.stderr)
+        result, values = resolve("")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        stamp = values["date-stamp"]
+        self.assertRegex(stamp, r"^[0-9]{12}$")
+        self.assertEqual(values["version"], f"v0.4.5-nightly.{stamp}")
+
     def test_packagers_emit_only_single_track_kova_sdk_layout(self):
         self.assertFalse((ROOT / "scripts/publish_compiler_aliases.py").exists())
         shell = (ROOT / "scripts/package_release.sh").read_text()
@@ -330,7 +447,7 @@ class LayoutTests(unittest.TestCase):
         for source in (shell, powershell):
             for token in ("KOVA_DIST_DIR", "kova-v", "LICENSE", "stage1"):
                 self.assertIn(token, source)
-            for forbidden in ("keel-v", "keelc-stage1", "kova-stage1", "kovar-obsd"):
+            for forbidden in ("keel-v", "legacy-kova", "kova-stage1", "kovar-obsd"):
                 self.assertNotIn(forbidden, source)
         for token in ("bin/kova", "bin/kova-obsd", "sort -k2,2", "sha256sum --check --strict"):
             self.assertIn(token, shell)
@@ -504,8 +621,8 @@ class LayoutTests(unittest.TestCase):
         self.assertIn("must match the commit", result.stdout + result.stderr)
 
 
-def extract_step(name):
-    lines = WORKFLOW.read_text().splitlines()
+def extract_step(name, workflow=WORKFLOW):
+    lines = workflow.read_text().splitlines()
     start = lines.index(f"      - name: {name}")
     run = next(index for index in range(start + 1, len(lines))
                if lines[index] == "        run: |")
@@ -515,6 +632,119 @@ def extract_step(name):
             break
         block.append(line[10:])
     return "\n".join(block) + "\n"
+
+
+NIGHTLY_SHA256SUM = shutil.which("gsha256sum")
+if sys.platform != "darwin" and not NIGHTLY_SHA256SUM:
+    NIGHTLY_SHA256SUM = shutil.which("sha256sum")
+
+
+@unittest.skipUnless(NIGHTLY_SHA256SUM and shutil.which("bash") and shutil.which("jq"),
+                     "bash, jq and GNU sha256sum are required")
+class NightlyPublicationTests(unittest.TestCase):
+    stamp = "202612091435"
+    version = f"{VERSION}-nightly.{stamp}"
+    dated = f"nightly-{stamp}"
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="kova-nightly-publish-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        bundle = self.root / "release"
+        metadata = self.root / "nightly-metadata"
+        bundle.mkdir()
+        metadata.mkdir()
+        make_bundle(bundle, self.version)
+        self.env = dict(os.environ, PATH=f"{self.root}{os.pathsep}{os.environ['PATH']}",
+                        GH_REPO=REPOSITORY, GH_TOKEN="dist-token", SOURCE_COMMIT=COMMIT,
+                        RELEASE_VERSION=self.version, SEMVER_TAG=self.version, DATED_TAG=self.dated,
+                        RUNNER_TEMP=str(self.root), SOURCE_DATE_EPOCH=EPOCH,
+                        NIGHTLY_DATE_STAMP=self.stamp, NIGHTLY_MANIFEST_DIR=str(metadata))
+        self.env.pop("BASH_ENV", None)
+        subprocess.run([str(ROOT / "scripts/publish_dist.sh"), "--nightly-manifests",
+                        REPOSITORY, "nightly", self.version, COMMIT, str(bundle)],
+                       check=True, capture_output=True, env=self.env)
+        (self.root / "sha256sum").symlink_to(NIGHTLY_SHA256SUM)
+        fake = self.root / "gh"
+        fake.write_text(r'''#!/bin/sh
+set -eu
+case "$1" in
+    api)
+        [ "$2" = --include ] && [ "$3" = --silent ]
+        prefix="repos/$GH_REPO/releases/tags/"
+        tag=${4#"$prefix"}
+        [ "$tag" != "$4" ]
+        echo "lookup $tag" >> "$RUNNER_TEMP/gh-calls"
+        case "$tag" in
+            "$SEMVER_TAG") status=$SEMVER_LOOKUP ;;
+            "$DATED_TAG") status=$DATED_LOOKUP ;;
+            nightly) status=$ROLLING_LOOKUP ;;
+            *) exit 2 ;;
+        esac
+        if [ "$status" = network ]; then
+            echo 'gh: network failure while looking up HTTP 404 fixture' >&2
+            exit 1
+        fi
+        printf 'HTTP/2.0 %s fixture\r\n\r\n' "$status"
+        [ "$status" = 200 ]
+        ;;
+    release)
+        echo "$2 $3" >> "$RUNNER_TEMP/gh-calls"
+        [ "$2" != create ] || [ "$3" != "$FAIL_CREATE" ] || {
+            echo "simulated create failure for $3" >&2
+            exit 1
+        }
+        ;;
+    *) exit 2 ;;
+esac
+''', encoding="utf-8")
+        fake.chmod(0o755)
+
+    def publish(self, *, semver="404", dated="404", rolling="200", fail_create=""):
+        calls = self.root / "gh-calls"
+        calls.unlink(missing_ok=True)
+        script = extract_step("Publish the dated, semver, and rolling nightly releases", NIGHTLY_WORKFLOW)
+        env = dict(self.env, SEMVER_LOOKUP=semver, DATED_LOOKUP=dated,
+                   ROLLING_LOOKUP=rolling, FAIL_CREATE=fail_create)
+        result = subprocess.run(["bash", "-eo", "pipefail", "-c", script],
+                                cwd=self.root, env=env, capture_output=True, text=True)
+        return result, calls.read_text().splitlines() if calls.exists() else []
+
+    def test_immutable_lookups_require_explicit_404_before_any_writes(self):
+        for status in ("200", "401", "403", "429", "500", "network"):
+            for selector, tag in (("semver", self.version), ("dated", self.dated)):
+                with self.subTest(status=status, tag=tag):
+                    result, calls = self.publish(**{selector: status})
+                    self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                    message = (f"Release {REPOSITORY}@{tag} already exists" if status == "200"
+                               else f"Could not check release {REPOSITORY}@{tag}")
+                    self.assertIn(message, result.stdout)
+                    expected = [f"lookup {self.version}"]
+                    if selector == "dated":
+                        expected.append(f"lookup {self.dated}")
+                    self.assertEqual(calls, expected)
+
+    def test_rolling_release_is_replaced_after_both_immutable_creates(self):
+        for status in ("200", "404"):
+            with self.subTest(rolling_status=status):
+                result, calls = self.publish(rolling=status)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                expected = [f"lookup {self.version}", f"lookup {self.dated}",
+                            f"create {self.version}", f"create {self.dated}", "lookup nightly"]
+                if status == "200":
+                    expected.append("delete nightly")
+                self.assertEqual(calls, expected + ["create nightly"])
+
+    def test_immutable_create_failure_preserves_rolling_release(self):
+        for tag in (self.version, self.dated):
+            with self.subTest(tag=tag):
+                result, calls = self.publish(fail_create=tag)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(f"simulated create failure for {tag}", result.stderr)
+                expected = [f"lookup {self.version}", f"lookup {self.dated}", f"create {self.version}"]
+                if tag == self.dated:
+                    expected.append(f"create {self.dated}")
+                self.assertEqual(calls, expected)
 
 
 FAKE_GH = r'''#!/usr/bin/env python3

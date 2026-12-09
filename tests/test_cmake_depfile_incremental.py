@@ -12,7 +12,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 EXE_SUFFIX = ".exe" if os.name == "nt" else ""
-COMPILER = os.environ.get("KEELC_BIN", ROOT / "build" / f"kova{EXE_SUFFIX}")
+COMPILER = os.environ.get("KOVA_BIN", ROOT / "build" / f"kova{EXE_SUFFIX}")
 
 
 class CMakeDepfileIncrementalTest(unittest.TestCase):
@@ -25,7 +25,7 @@ class CMakeDepfileIncrementalTest(unittest.TestCase):
         self.depfile = self.build_dir / f"{self.output.name}.d"
         self.invocations = self.build_dir / "invocations.txt"
         self.compiler = Path(shutil.which(COMPILER) or COMPILER).resolve()
-        self.assertTrue(self.compiler.is_file(), f"Set KEELC_BIN to kova: {self.compiler}")
+        self.assertTrue(self.compiler.is_file(), f"Set KOVA_BIN to kova: {self.compiler}")
         self.cmake = shutil.which("cmake")
         if not self.cmake:
             self.skipTest("cmake not available")
@@ -233,7 +233,12 @@ class KovaDepfileConfigurationTest(unittest.TestCase):
         self.assertIn('set(source_deps "${piece}" "${_keel_rewrite_depfile}")', runtime)
         self.assertIn("${_kova_rt_source_membership_args}", runtime)
         self.assertIn("${rewrite}", runtime)
-        self.assertIn('DEPENDS "${_keel_stage1_exe}" ${source_deps}', runtime)
+        runtime_depends = " ".join(runtime.split())
+        self.assertIn(
+            'DEPENDS "${_keel_stage1_exe}" "${_keel_backend_rsp}" '
+            '${_keel_prebuilt_backend_inputs} ${_keel_stage1_dll} ${source_deps}',
+            runtime_depends,
+        )
         self.assertIn("${depfile_arg}", runtime)
         self.assertIn("${depfile_keyword}", runtime)
 

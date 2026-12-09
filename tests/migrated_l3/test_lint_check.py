@@ -1,4 +1,4 @@
-"""L3 migration of tests/test_lint_check.cpp through the public keelc CLI."""
+"""L3 migration of tests/test_lint_check.cpp through the public kova CLI."""
 import argparse
 import json
 import os
@@ -9,6 +9,10 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
+
+from compiler_sidecar import stage_shared_bridge
+
 ROOT = Path(__file__).resolve().parents[2]
 COMPILER = None
 BOOTSTRAP = None
@@ -45,6 +49,95 @@ SCOPED_TAIL = 'package scoped.{name}\n\npub fn build_batch(items: i64) -> String
 AI_CONTEXT_MAIN = 'package demo.ai\n\nimport std.math\nimport std.mem\n\nconst REQUEST: Key[i64] = Key[i64] {}\n\nstruct Small {\n    x: i64,\n}\n\nstruct BigPayload {\n    a: i64,\n    b: i64,\n    c: i64,\n    d: i64,\n    e: i64,\n    f: i64,\n    g: i64,\n    h: i64,\n    i: i64,\n}\n\npub fn compute(input: BigPayload) -> i64 {\n    let slot = context.get(REQUEST) ?? 0\n    let arena = ArenaMgr.create(4096)\n    defer arena.destroy()\n    with (mem: arena) {\n        let item = new Small { x: slot }\n        assert_eq(item.x, slot)\n    }\n    return helper(input)\n}\n\n@pure\nfn helper(payload: BigPayload) -> i64 {\n    return payload.a\n}\n\npub fn main() -> i64 {\n    return 0\n}\n'
 LARGE_VALUE_MAIN = 'package demo.large\n\nstruct Huge {\n    a: i64,\n    b: i64,\n    c: i64,\n    d: i64,\n    e: i64,\n    f: i64,\n    g: i64,\n    h: i64,\n    i: i64,\n}\n\npub fn consume(payload: Huge) -> i64 {\n    return payload.a\n}\n\npub fn main() -> i64 {\n    return 0\n}\n'
 
+def cleanup_temp_directory(directory):
+    """Clean up a TemporaryDirectory, retrying transient Windows WinError 32 locks."""
+    if os.name != 'nt':
+        directory.cleanup()
+        return
+    delays = (0.05, 0.1, 0.2, 0.4, 0.5, 0.5, 0.5, 0.5)
+    for attempt in range(len(delays) + 1):
+        try:
+            directory.cleanup()
+            return
+        except PermissionError as error:
+            if getattr(error, 'winerror', None) != 32 or attempt == len(delays):
+                raise
+            time.sleep(delays[attempt])
+
+
+class CleanupTempDirectoryTests(unittest.TestCase):
+    """Verify bounded Windows WinError 32 retry behavior during tearDown cleanup."""
+
+    def test_retries_transient_winerror_32_on_windows(self):
+        attempts = 0
+
+        class StubDirectory:
+            def cleanup(self):
+                nonlocal attempts
+                attempts += 1
+                if attempts < 3:
+                    error = PermissionError('file in use')
+                    error.winerror = 32
+                    raise error
+
+        with mock.patch.object(os, 'name', 'nt'), mock.patch.object(time, 'sleep') as sleep:
+            cleanup_temp_directory(StubDirectory())
+        self.assertEqual(attempts, 3)
+        self.assertEqual(sleep.call_count, 2)
+
+    def test_preserves_winerror_32_after_retries_exhaust(self):
+        attempts = 0
+        original = PermissionError('still locked')
+        original.winerror = 32
+
+        class StubDirectory:
+            def cleanup(self):
+                nonlocal attempts
+                attempts += 1
+                raise original
+
+        with mock.patch.object(os, 'name', 'nt'), mock.patch.object(time, 'sleep') as sleep:
+            with self.assertRaises(PermissionError) as raised:
+                cleanup_temp_directory(StubDirectory())
+        self.assertIs(raised.exception, original)
+        self.assertEqual(attempts, 9)
+        self.assertEqual(sleep.call_count, 8)
+
+    def test_does_not_retry_other_permission_errors(self):
+        attempts = 0
+
+        class StubDirectory:
+            def cleanup(self):
+                nonlocal attempts
+                attempts += 1
+                error = PermissionError('access denied')
+                error.winerror = 5
+                raise error
+
+        with mock.patch.object(os, 'name', 'nt'), mock.patch.object(time, 'sleep') as sleep:
+            with self.assertRaises(PermissionError):
+                cleanup_temp_directory(StubDirectory())
+        self.assertEqual(attempts, 1)
+        sleep.assert_not_called()
+
+    def test_does_not_retry_on_posix(self):
+        attempts = 0
+
+        class StubDirectory:
+            def cleanup(self):
+                nonlocal attempts
+                attempts += 1
+                error = PermissionError('busy')
+                error.winerror = 32
+                raise error
+
+        with mock.patch.object(os, 'name', 'posix'), mock.patch.object(time, 'sleep') as sleep:
+            with self.assertRaises(PermissionError):
+                cleanup_temp_directory(StubDirectory())
+        self.assertEqual(attempts, 1)
+        sleep.assert_not_called()
+
+
 class LintCheckMigrationTests(unittest.TestCase):
     """Migrate test_lint_check.cpp assertions to observable subprocess contracts."""
 
@@ -58,12 +151,13 @@ class LintCheckMigrationTests(unittest.TestCase):
             directory.mkdir(parents=True, exist_ok=True)
         self.base_env = dict(os.environ)
         self.base_env.pop('KEEL_STD_DIR', None)
+        self.base_env['KEEL_SOURCE_ROOT'] = str(ROOT)
         self.base_env['HOME'] = str(self.home)
         self.base_env['TMPDIR'] = str(self.tmp)
         self.base_env['XDG_CACHE_HOME'] = str(self.home / '.cache')
 
     def tearDown(self):
-        self._directory.cleanup()
+        cleanup_temp_directory(self._directory)
 
     def env(self, **overrides):
         environment = dict(self.base_env)
@@ -143,6 +237,7 @@ class LintCheckMigrationTests(unittest.TestCase):
         relocated = self.path('bin') / Path(COMPILER).name
         relocated.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(COMPILER, relocated)
+        stage_shared_bridge(Path(COMPILER), relocated)
         main = self.write('main.keel', 'package split_lint\n\nimport std.collections.{HashMap}\n\npub fn main() {\n    let mut counts = HashMap[String, i64].create()\n    let _inserted = counts.insert("a", 1)\n    println("ok")\n}\n')
         result = self.run_lint(main, '--format=json', compiler=relocated)
         self.assertEqual(result.returncode, 0, f'split stdlib lint must succeed: {result.stderr}')
@@ -173,6 +268,7 @@ class LintCheckMigrationTests(unittest.TestCase):
         relocated = self.fixture / 'install/bin' / Path(COMPILER).name
         relocated.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(COMPILER, relocated)
+        stage_shared_bridge(Path(COMPILER), relocated)
 
         def verify(environment, executable):
             for package in ('os', 'task'):
@@ -196,9 +292,9 @@ class LintCheckMigrationTests(unittest.TestCase):
         result = self.run_check(probe, compiler=relocated, cwd=project, env=configured_env)
         self.assertEqual(result.returncode, 0, 'explicit std root must resolve and retain layout exemptions: ' + result.stdout + result.stderr)
         checkout = self.fixture / 'compiler-source'
-        self.write('compiler-source/CMakeLists.txt', 'project(keelc)\n')
-        self.write('compiler-source/compiler/runtime_abi.keel', 'package keelc_stage1\n')
-        entry = self.write('compiler-source/compiler/keelc_s1.keel', 'package bootstrap_root_test\nimport std.collections\npub fn main() {}\n')
+        self.write('compiler-source/CMakeLists.txt', 'project(kova)\n')
+        self.write('compiler-source/compiler/runtime_abi.keel', 'package kova_stage1\n')
+        entry = self.write('compiler-source/compiler/kova_s1.keel', 'package bootstrap_root_test\nimport std.collections\npub fn main() {}\n')
         shutil.copytree(configured, checkout / 'std')
         initial = self.run_check(entry, '--format=json', compiler=relocated, cwd=checkout, env=self.env(KEEL_STD_DIR=None))
         self.assertEqual(initial.returncode, 0, 'compiler checkout std must retain layout exemptions: ' + initial.stdout + initial.stderr)
@@ -348,7 +444,7 @@ class LintCheckMigrationTests(unittest.TestCase):
         finding_id = find_warning(initial_document, 'W_TAIL_ALLOC_IN_LOOP')['finding_id']
         self.assertTrue(finding_id, 'initial tail finding must have an id')
         acked = self.run_lint(main, '--ack', finding_id, '--reason', 'reviewed safe', '--format=json')
-        self.assertEqual(acked.returncode, 0, f'keelc lint --ack must succeed: {acked.stderr}')
+        self.assertEqual(acked.returncode, 0, f'kova lint --ack must succeed: {acked.stderr}')
         acked_document = json.loads(acked.stdout)
         self.assertEqual(acked_document['acked_count'], 1, 'ack must report one acknowledged finding')
         self.assertEqual(acked_document['warning_count'], 0, 'acked findings must leave the default warning list')
@@ -571,8 +667,8 @@ class LintCheckMigrationTests(unittest.TestCase):
         self.assertIsNotNone(finding, 'spaced fixture must report a large value finding')
         argv = finding['ack_argv']
         self.assertGreaterEqual(len(argv), 7, 'ai-context findings must expose a structured ack argv')
-        self.assertEqual(argv[0], 'keelc')
-        self.assertEqual(argv[1], 'lint', 'ack argv must start with `keelc lint`')
+        self.assertEqual(argv[0], 'kova')
+        self.assertEqual(argv[1], 'lint', 'ack argv must start with `kova lint`')
         file_argument = argv[2]
         self.assertIn('dir with spaces', file_argument, 'ack argv must keep the spaced path as one argument')
         self.assertEqual(argv[3], '--ack')
@@ -637,7 +733,7 @@ class LintCheckMigrationTests(unittest.TestCase):
         self.assertEqual(document['failed'], 1, 'recursive JSON summary is inconsistent')
         routed = self.run_check('src/...', cwd=self.fixture)
         self.assertEqual(routed.returncode, 1)
-        self.assertIn('checked 2 target(s): 1 passed, 1 failed', routed.stdout, 'keelc check src/... must route through the multi-target check tool: ' + routed.stdout + routed.stderr)
+        self.assertIn('checked 2 target(s): 1 passed, 1 failed', routed.stdout, 'kova check src/... must route through the multi-target check tool: ' + routed.stdout + routed.stderr)
         after_separator = self.run_check('--', 'src/main.keel', 'src/nested/bad.keel', cwd=self.fixture)
         self.assertEqual(after_separator.returncode, 1)
         self.assertIn('checked 2 target(s): 1 passed, 1 failed', after_separator.stdout, 'check must keep routing multiple positionals after --: ' + after_separator.stdout + after_separator.stderr)
@@ -681,7 +777,7 @@ class LintCheckMigrationTests(unittest.TestCase):
         self.write('tests/logic_test.keel', 'package demo.logic_test\npub fn check_logic() -> i64 { return 0 }\n')
         self.write('examples/sample.keel', 'package demo.sample\npub fn sample() -> i64 { return 1 }\n')
         normal = self.run_check(self.fixture, cwd=ROOT)
-        self.assertEqual(normal.returncode, 0, 'plain keelc check must only inspect the entry source')
+        self.assertEqual(normal.returncode, 0, 'plain kova check must only inspect the entry source')
         all_targets = self.run_check(self.fixture, '--all-targets', cwd=ROOT)
         self.assertEqual(all_targets.returncode, 1, '--all-targets must catch the unreferenced src/extra.keel error')
         self.assertIn('checked 5 target(s): 4 passed, 1 failed', all_targets.stdout, '--all-targets must discover bin, lib, tests, examples, and extra src files: ' + all_targets.stdout)
@@ -896,7 +992,7 @@ class LintCheckMigrationTests(unittest.TestCase):
         result = self.run_cli(['lint', self.path('src/main.keel')], compiler=alias, cwd=self.fixture)
         self.assertEqual(result.returncode, 0, 'symlinked keel binary must still dispatch lint: ' + result.stdout + result.stderr)
 
-    @unittest.skip('blocked: test_check_stage1_result (C++ 1707-1738) registers a custom C ABI Stage-1 analyzer, supplies a SourceOverlay handle, and inspects a legacy/lite snapshot selected by analyzer flags; no public keelc CLI exposes these inputs or the resulting in-process snapshot fields.')
+    @unittest.skip('blocked: test_check_stage1_result (C++ 1707-1738) registers a custom C ABI Stage-1 analyzer, supplies a SourceOverlay handle, and inspects a legacy/lite snapshot selected by analyzer flags; no public kova CLI exposes these inputs or the resulting in-process snapshot fields.')
     def test_check_stage1_result(self):
         """Blocked in-process analyzer snapshot mapping (C++ 1707-1738)."""
 

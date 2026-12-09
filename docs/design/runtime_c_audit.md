@@ -116,12 +116,12 @@ remain; no seed-pinned symbol was removed. `keel_rt_host_audit_write` is kept
 for `stage1/host_obs_cli.keel`, not as part of the retired daemon append path.
 
 Verification used a Release build on macOS arm64 with pinned Stage-0
-`v0.4.3`. The isolated build passed `keelc_rt_obs_stub_tests`,
-`keelc_rt_obs_event_ledger`, `keelc_obs_capture_integration`,
-`keelc_obs_agent_stream_tests`, `keelc_obs_manifest_gov_tests`,
-`keelc_obs_client_cursor_tests`, `keelc_stage1_obs_agent_stream_test`,
-`obsd_mtls_tests`, `keelc_obsd_mtls_tests`, `keelc_rt_io_fs_tests`, and
-`keelc_runtime_tests`.
+`v0.4.3`. The isolated build passed `kova_rt_obs_stub_tests`,
+`kova_rt_obs_event_ledger`, `kova_obs_capture_integration`,
+`kova_obs_agent_stream_tests`, `kova_obs_manifest_gov_tests`,
+`kova_obs_client_cursor_tests`, `kova_stage1_obs_agent_stream_test`,
+`obsd_mtls_tests`, `kova_obsd_mtls_tests`, `kova_rt_io_fs_tests`, and
+`kova_runtime_tests`.
 The standalone obs/obsd C99 end-to-end fixture passed on the same build.
 `scripts/verify_bootstrap.sh` produced byte-identical Stage-2 and Stage-3 KIR,
 objects, and executables. `scripts/check_decpp_budget.py --strict` passed with

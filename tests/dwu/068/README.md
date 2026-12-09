@@ -11,7 +11,7 @@ intended Kova extension is `.kova`.
 bash tests/dwu/068/run_tests.sh
 ```
 
-The runner resolves the compiler from `KEELC`, `$ROOT/build/kova`, then
+The runner resolves the compiler from `KOVA`, `$ROOT/build/kova`, then
 `kova` on `PATH`. It checks formatting and types, verifies that the compiler
 rejects `ReadDir` copies and builder ownership violations, and runs the native
 test twice (normal and `--sanitize=mem`). It compares stdout with `main.stdout`,

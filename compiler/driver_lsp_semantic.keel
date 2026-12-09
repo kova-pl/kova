@@ -1,4 +1,4 @@
-package keelc_stage1
+package kova_stage1
 
 import host_project_build
 
@@ -33,8 +33,24 @@ import std.json.{JsonCursor}
 import std.text.{byte_len, byte_slice, starts_with, ends_with, contains, trim_ascii, to_lower}
 
 fn lsp_semantic_source(path: String, documents: Vec[LspDocument]) -> String {
+    return lsp_project_source(path, 0, documents)
+}
+
+fn lsp_project_source(path: String, project: i64, documents: Vec[LspDocument]) -> String {
     for document in documents {
         if lsp_path_for(document.uri) == path { return document.text }
+    }
+    if project != 0 {
+        let mounted = unsafe { host_source_path(project, path) }
+        if mounted != "" {
+            let backing = host_mounted_source(project, mounted)
+            if backing != "" {
+                for document in documents {
+                    if lsp_path_for(document.uri) == backing { return document.text }
+                }
+            }
+            return unsafe { host_source_text(project, mounted) }
+        }
     }
     return driver_tool_read(path) catch { "" }
 }
@@ -42,20 +58,62 @@ fn lsp_semantic_source(path: String, documents: Vec[LspDocument]) -> String {
 // Use the same candidate order as resolve_relative_import. The compiler
 // loader's overlay handle belongs to the legacy C++ host, so editor overlays
 // are resolved here before reading the filesystem.
-fn lsp_semantic_resolve(root: String, dir: String, relative: String,
-    leaf: String, documents: Vec[LspDocument]) -> String {
-    for extension in [".keel", ".bmeta"] {
-        let flat = relative + extension
-        let nested = relative + "/" + leaf + extension
-        for candidate in [path_join(dir, flat), path_join(root, flat), path_join(root, leaf + extension),
-            path_join(dir, nested), path_join(root, nested)] {
-            let path = lsp_normalized(candidate)
-            for document in documents {
-                if lsp_path_for(document.uri) == path { return path }
+fn lsp_semantic_resolve(st: CompilerState, project: i64, root: String, dir: String, first: String, name: String,
+    relative: String, leaf: String, documents: Vec[LspDocument]) -> String {
+    let x_package = first == "x" && name != first
+    let project_root = if project == 0 { "" } else { host_project_root(project) }
+    let extensions = [".kova", ".keel", ".bmeta"]
+    if x_package && project != 0 && host_project_x_dependency(project) != 0 {
+        let source = path_join(path_join(project_root, "src"), relative)
+        for extension in extensions {
+            for candidate in [source + extension, path_join(source, leaf + extension)] {
+                let path = lsp_semantic_candidate(candidate, project, documents)
+                if path != "" { return path }
             }
-            if lsp_disk_source(path) { return path }
         }
     }
+    for extension in extensions {
+        let flat = relative + extension
+        let nested = relative + "/" + leaf + extension
+        if first == "std" || first == "rt" || x_package {
+            let resolved = resolve_bundled_import(st, dir, relative, leaf, extension, if x_package { project_root } else { "" })
+            if resolved != "" { return resolved }
+            continue
+        }
+        if first == "stage1" && name != first {
+            let resolved = resolve_logical_stage1_import(st, relative, extension)
+            if resolved != "" { return resolved }
+        }
+        let compiler = stage1_import_root(dir, root)
+        for candidate in [path_join(dir, flat), path_join(compiler, flat), path_join(root, flat),
+            path_join(root, leaf + extension), path_join(dir, nested), path_join(root, nested)] {
+            let path = lsp_semantic_candidate(candidate, project, documents)
+            if path != "" { return path }
+        }
+        if project_root != "" {
+            let source = path_join(project_root, "src")
+            for candidate in [path_join(source, flat), path_join(source, nested),
+                path_join(host_project_cache_dir(project), flat)] {
+                let path = lsp_semantic_candidate(candidate, project, documents)
+                if path != "" { return path }
+            }
+        }
+        if first == "core" {
+            let resolved = resolve_bundled_import(st, dir, relative, leaf, extension, "")
+            if resolved != "" { return resolved }
+        }
+        if name == "mem.mem" {
+            let resolved = resolve_bundled_import(st, dir, "std/mem", "mem", extension, "")
+            if resolved != "" { return resolved }
+        }
+    }
+    return ""
+}
+
+fn lsp_semantic_candidate(candidate: String, project: i64, documents: Vec[LspDocument]) -> String {
+    let path = lsp_normalized(candidate)
+    if lsp_source_exists(path, documents) { return path }
+    if project != 0 { return unsafe { host_source_path(project, path) } }
     return ""
 }
 
@@ -65,11 +123,12 @@ fn lsp_semantic_load(st: CompilerState, loader: i64, root: String, file: String,
     let loaded = ivec_get(loader, 1)
     let starts = ivec_get(loader, 2)
     let path_index = ivec_get(loader, 3)
+    let project = ivec_get(loader, 4)
     let id = svec_push(paths, file)
     let _mark = ivec_push(loaded, 0)
     let start = ivec_len(st.tok_kinds)
     let display = file
-    let mut source = lsp_semantic_source(file, documents)
+    let mut source = lsp_project_source(file, project, documents)
     if source_has_extension(file, ".bmeta") {
         source = bmeta_module_source(st, source, display, logical_name, "")
         if source == "" { return false }
@@ -184,16 +243,7 @@ fn lsp_semantic_load(st: CompilerState, loader: i64, root: String, file: String,
         }
         let next = cur_pos(st)
 
-        let mut resolved = ""
-        if first == "std" || (first == "x" && name != first) {
-            resolved = resolve_bundled_import(st, dir, relative, leaf, ".keel", "")
-            if resolved == "" { resolved = resolve_bundled_import(st, dir, relative, leaf, ".bmeta", "") }
-        } else {
-            resolved = lsp_semantic_resolve(root, dir, relative, leaf, documents)
-            if resolved == "" && name == "mem.mem" {
-                resolved = resolve_bundled_import(st, dir, "std/mem", "mem", ".keel", "")
-            }
-        }
+        let resolved = lsp_semantic_resolve(st, project, root, dir, first, name, relative, leaf, documents)
         if str_eq(resolved, "") {
             if !has_virtual_import(name) {
                 report_error_at(st, import_pos, "E0151", "cannot resolve imported module `" + name + "`")
@@ -250,6 +300,7 @@ struct LspReference {
 
 struct LspSemantic {
     state: CompilerState,
+    project: i64,
     symbols: Vec[LspSymbol],
     references: Vec[LspReference],
 }
@@ -269,9 +320,11 @@ fn lsp_semantic_open(path: String, documents: Vec[LspDocument]) -> LspSemantic {
     let _loaded = ivec_push(loader, ivec_new())
     let _starts = ivec_push(loader, starts)
     let _index = ivec_push(loader, sym_index_new())
+    let project = host_open_analysis_project(path, driver_find_project_root(path), "") catch { 0 }
+    let _project = ivec_push(loader, project)
     let root = path_dirname(path)
     let leaf = path_basename(path)
-    let name = if ends_with(leaf, ".keel") { byte_slice(leaf, 0, byte_len(leaf) - 5) } else { leaf }
+    let name = source_module_name(leaf)
     if lsp_semantic_load(st, loader, root, path, name, documents, false) {
         if lsp_semantic_implicit_modules(st, loader, root, documents) && error_count(st) == 0 {
             let _kir = compile_program_to_kir(st, starts, 0, true)
@@ -312,7 +365,7 @@ fn lsp_semantic_open(path: String, documents: Vec[LspDocument]) -> LspSemantic {
         })
         i += 8
     }
-    return LspSemantic { state: st, symbols: symbols, references: references }
+    return LspSemantic { state: st, project: project, symbols: symbols, references: references }
 }
 
 fn lsp_semantic_implicit_modules(st: CompilerState, loader: i64, root: String, documents: Vec[LspDocument]) -> bool {
@@ -320,7 +373,7 @@ fn lsp_semantic_implicit_modules(st: CompilerState, loader: i64, root: String, d
     let index = ivec_get(loader, 3)
     let call = unqualified_call_token(st, "eprintln")
     if call >= 0 {
-        let path = resolve_bundled_import(st, root, "std/io", "io", ".keel", "")
+        let path = resolve_bundled_source(st, root, "std/io", "io")
         if path == "" {
             report_error_at(st, call, "E0151", "`eprintln` requires the bundled std.io module")
             return false
@@ -332,7 +385,7 @@ fn lsp_semantic_implicit_modules(st: CompilerState, loader: i64, root: String, d
         let token = derive_recipe_token(st, recipe)
         if token < 0 { continue }
         let leaf = if recipe == "Json" { "json" } else { "fmt" }
-        let path = resolve_bundled_import(st, root, "std/" + leaf, leaf, ".keel", "")
+        let path = resolve_bundled_source(st, root, "std/" + leaf, leaf)
         if path == "" {
             report_error_at(st, token, "E0151", recipe + " derive requires the bundled std." + leaf + " module")
             return false
@@ -344,6 +397,7 @@ fn lsp_semantic_implicit_modules(st: CompilerState, loader: i64, root: String, d
 }
 
 fn lsp_semantic_destroy(semantic: LspSemantic) {
+    host_close_project(semantic.project)
     let symbols = semantic.symbols; symbols.destroy()
     let references = semantic.references; references.destroy()
     let st = semantic.state
@@ -981,8 +1035,11 @@ fn lsp_semantic_result(method: String, params: String, documents: Vec[LspDocumen
     }
     if method == "textDocument/hover" { return Ok(lsp_hover(semantic, hit, source)) }
     if method == "textDocument/definition" {
-        if hit.target_file == "" || hit.target_offset < 0 || !lsp_source_exists(hit.target_file, documents) { return Ok("null") }
-        return Ok(lsp_location(hit.target_file, hit.target_offset, byte_len(hit.target_name), documents))
+        if hit.target_file == "" || hit.target_offset < 0 { return Ok("null") }
+        let target = if lsp_source_exists(hit.target_file, documents) { hit.target_file }
+            else { host_mounted_source(semantic.project, hit.target_file) }
+        if target == "" || !lsp_source_exists(target, documents) { return Ok("null") }
+        return Ok(lsp_location(target, hit.target_offset, byte_len(hit.target_name), documents))
     }
     if method == "textDocument/references" {
         let include = lsp_raw(params, "context.includeDeclaration") == "true"

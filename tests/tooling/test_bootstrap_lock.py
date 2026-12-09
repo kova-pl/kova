@@ -184,7 +184,7 @@ class TreeHashTests(RepositoryFixture):
     def test_build_artifacts_outside_scopes_do_not_change_keys(self):
         baseline = lock.cache_keys(self.root)
         cmake = self.write("build/CMakeCache.txt", "CMAKE_HOME_DIRECTORY=...\n")
-        object_file = self.write("build/CMakeFiles/keelc.dir/main.c.o", "binary\n")
+        object_file = self.write("build/CMakeFiles/kova.dir/main.c.o", "binary\n")
         os.utime(cmake, (1, 1))
         os.utime(object_file, (2, 2))
         self.assertEqual(baseline, lock.cache_keys(self.root))
@@ -313,6 +313,10 @@ class LockValidationTests(unittest.TestCase):
 
     def test_required_fields_and_types(self):
         baseline = RepositoryFixture.lock_document()
+        nightly = json.loads(json.dumps(baseline))
+        nightly["stage0_version"] = "v0.4.5-nightly.202612091435"
+        nightly["release_tag"] = "nightly-202612091435"
+        self.validate(nightly)
         for mutation in (
             lambda value: value.pop("schema_version"),
             lambda value: value.update(schema_version=2),
@@ -341,6 +345,21 @@ class LockValidationTests(unittest.TestCase):
                 document = json.loads(json.dumps(baseline))
                 mutation(document)
                 with self.assertRaises(lock.BootstrapError):
+                    self.validate(document)
+
+    def test_linux_static_bootstrap_compatible_is_optional_boolean(self):
+        baseline = RepositoryFixture.lock_document()
+        self.assertFalse(baseline.get("linux_static_bootstrap_compatible", False))
+        for value in (True, False):
+            with self.subTest(value=value):
+                document = json.loads(json.dumps(baseline))
+                document["linux_static_bootstrap_compatible"] = value
+                self.validate(document)
+        for value in (1, 0, "true", None, []):
+            with self.subTest(value=value):
+                document = json.loads(json.dumps(baseline))
+                document["linux_static_bootstrap_compatible"] = value
+                with self.assertRaisesRegex(lock.BootstrapError, "must be a boolean"):
                     self.validate(document)
 
     def test_validate_cli_matches_version_and_abi(self):

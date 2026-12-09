@@ -12,7 +12,7 @@ import unittest
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-KEELC_BIN = Path(os.environ.get("KEELC_BIN", REPO_ROOT / "build/macos-arm64-release/kova")).resolve()
+KOVA_BIN = Path(os.environ.get("KOVA_BIN", REPO_ROOT / "build/macos-arm64-release/kova")).resolve()
 EXEC_TMP_ROOT = Path(tempfile.gettempdir())
 
 
@@ -28,7 +28,7 @@ class TestC1RegionContract(unittest.TestCase):
         ]
         self.assertEqual(forbidden, [], f"Forbidden C/C++ files found: {forbidden}")
 
-    def test_keelc_sanitize_mem_suite(self) -> None:
+    def test_kova_sanitize_mem_suite(self) -> None:
         EXEC_TMP_ROOT.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=EXEC_TMP_ROOT) as tmp:
             pkg_dir = Path(tmp) / "coverage"
@@ -39,13 +39,13 @@ class TestC1RegionContract(unittest.TestCase):
             env = os.environ.copy()
             env["TMPDIR"] = str(EXEC_TMP_ROOT)
             res = subprocess.run(
-                [str(KEELC_BIN), "test", "--sanitize=mem", str(pkg_dir / "test_c1_region_contract.keel")],
+                [str(KOVA_BIN), "test", "--sanitize=mem", str(pkg_dir / "test_c1_region_contract.keel")],
                 cwd=pkg_dir,
                 env=env,
                 capture_output=True,
                 text=True,
             )
-            self.assertEqual(res.returncode, 0, f"keelc test failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
+            self.assertEqual(res.returncode, 0, f"kova test failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
 
 
 if __name__ == "__main__":

@@ -21,7 +21,7 @@ bash tests/dwu/012/run_tests.sh
 ```
 
 The runner checks the evacuation diagnostic, then checks and executes every
-`*_test.keel` fixture. It uses `KEELC` when set, otherwise it looks for
+`*_test.keel` fixture. It uses `KOVA` when set, otherwise it looks for
 `build/kova` in the repository and then `kova` on `PATH`. The runner
 removes its temporary build directory on exit.
 

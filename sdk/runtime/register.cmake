@@ -1,5 +1,5 @@
 # Optional top-level hook, usable without editing the root CMakeLists.txt:
-# -DCMAKE_PROJECT_keelc_INCLUDE=/absolute/path/sdk/runtime/register.cmake
+# -DCMAKE_PROJECT_kova_INCLUDE=/absolute/path/sdk/runtime/register.cmake
 include_guard(GLOBAL)
 function(keel_register_runtime_sdk)
     if(NOT TARGET keel_runtime_sdk)

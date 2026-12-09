@@ -5,7 +5,7 @@ The original mixes a manifest codec, perf-lock unit checks and real CLI
 behavior. This suite keeps every assertion that has an external signal and
 reports the remaining in-process codec/perf-lock decisions at the end.
 
-Run with the public keelc from the build tree, for example:
+Run with the public kova from the build tree, for example:
 
     python3 tests/migrated_l3/test_obs_manifest_gov.py build/macos-arm64-release/kova
 """
@@ -523,7 +523,7 @@ pub fn build_batch(items: i64) -> String {
                 "cost": 18446744073709551615,
                 "call_path": ["app.main.main", "app.main.build_batch"],
                 "candidate_fix": "reuse the per-request build buffer",
-                "verify_cmd": "keelc bench batch",
+                "verify_cmd": "kova bench batch",
             }],
         }))
 
@@ -574,7 +574,7 @@ pub fn build_batch(items: i64) -> String {
         assert hot["cost"] == 18446744073709551615, hot
         assert len(hot["call_path"]) == 2, hot
         assert hot["candidate_fix"] == "reuse the per-request build buffer", hot
-        assert hot["verify_cmd"] == "keelc bench batch", hot
+        assert hot["verify_cmd"] == "kova bench batch", hot
         assert any(
             hint["rule"] == "W_TAIL_ALLOC_IN_LOOP" and hint["ai_hint"]
             for hint in hot["hir_hints"]
@@ -583,7 +583,7 @@ pub fn build_batch(items: i64) -> String {
         for expected in ("profile [ok]", "18446744073709551615 alloc_bytes",
                          "W_TAIL_ALLOC_IN_LOOP",
                          "reuse the per-request build buffer",
-                         "keelc bench batch"):
+                         "kova bench batch"):
             assert expected in human, (expected, human)
 
         write_profile("other-build", site["site_id"])
@@ -1015,7 +1015,7 @@ def main():
     parser.add_argument(
         "compiler", nargs="?", type=Path,
         default=ROOT / "build/macos-arm64-release/kova",
-        help="public keelc from the build tree",
+        help="public kova from the build tree",
     )
     args = parser.parse_args()
     compiler = args.compiler.resolve()
@@ -1045,7 +1045,7 @@ def main():
         "not exposed; the CLI only emits failing effect lines.",
         "Stage-1 body-fact parser rejection strings: parse_stage1_snapshot is an "
         "in-process C++ API; malformed snapshot diagnostics cannot be supplied through "
-        "keelc without modifying input files or the compiler.",
+        "kova without modifying input files or the compiler.",
         "PerfEffectCheck success rows: the CLI reports only forbidden effects, so "
         "individual all-false pass results are observed by their absence together "
         "with an overall status-0 verification.",

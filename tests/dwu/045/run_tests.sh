@@ -28,17 +28,17 @@ resolve_compiler() {
     esac
 }
 
-if [ -n "${KEELC:-}" ]; then
-    if ! KEELC=$(resolve_compiler "$KEELC"); then
-        printf 'error: KEELC does not name an executable: %s\n' "$KEELC" >&2
+if [ -n "${KOVA:-}" ]; then
+    if ! KOVA=$(resolve_compiler "$KOVA"); then
+        printf 'error: KOVA does not name an executable: %s\n' "$KOVA" >&2
         exit 1
     fi
 elif [ -x "$ROOT/build/kova" ]; then
-    KEELC="$ROOT/build/kova"
-elif KEELC=$(command -v kova 2>/dev/null); then
+    KOVA="$ROOT/build/kova"
+elif KOVA=$(command -v kova 2>/dev/null); then
     :
 else
-    printf 'error: kova not found; build ./build/kova, add it to PATH, or set KEELC\n' >&2
+    printf 'error: kova not found; build ./build/kova, add it to PATH, or set KOVA\n' >&2
     exit 1
 fi
 
@@ -55,7 +55,7 @@ trap cleanup EXIT HUP INT TERM
 cd "$ROOT"
 export TMPDIR="$BUILD_TMP"
 
-"$KEELC" fmt --check \
+"$KOVA" fmt --check \
     std/sync/rwlock/rwlock.keel \
     tests/dwu/045/admission_cancel.keel \
     tests/dwu/045/admission_deadline_test.keel \
@@ -69,17 +69,17 @@ export TMPDIR="$BUILD_TMP"
     tests/dwu/045/upgradable_test.keel \
     tests/dwu/045/wait_setup_failure.keel
 
-"$KEELC" check std/sync/rwlock/rwlock.keel
+"$KOVA" check std/sync/rwlock/rwlock.keel
 
 run_fixture() {
     fixture=$1
     name=$(basename "$fixture" .keel)
     printf '== %s\n' "$name"
-    "$KEELC" check "$fixture"
+    "$KOVA" check "$fixture"
     if [ -n "$sanitize" ]; then
-        "$KEELC" run "$fixture" "$sanitize"
+        "$KOVA" run "$fixture" "$sanitize"
     else
-        "$KEELC" build "$fixture" -o "$BUILD_TMP/$name"
+        "$KOVA" build "$fixture" -o "$BUILD_TMP/$name"
         "$BUILD_TMP/$name"
     fi
 }
@@ -134,7 +134,7 @@ run_private_fixture tests/dwu/045/wait_setup_failure.keel '
 '
 
 reject_log="$BUILD_TMP/noncopy_guard.log"
-if "$KEELC" check tests/dwu/045/noncopy_guard.keel >"$reject_log" 2>&1; then
+if "$KOVA" check tests/dwu/045/noncopy_guard.keel >"$reject_log" 2>&1; then
     printf 'error: guard copy was accepted\n' >&2
     exit 1
 fi

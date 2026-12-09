@@ -29,8 +29,8 @@ class RegistrationTests(unittest.TestCase):
             base.mkdir(parents=True)
             (base / "run.sh").write_text(
                 'set -eu\n'
-                f'test "$KEELC" = {shlex.quote(compiler_path)}\n'
-                'test -d "$TMPDIR"\nprintf "%s\\n" "$KEELC" "$PWD"\n'
+                f'test "$KOVA" = {shlex.quote(compiler_path)}\n'
+                'test -d "$TMPDIR"\nprintf "%s\\n" "$KOVA" "$PWD"\n'
                 f'echo "DWU {name} checks passed"\n', encoding="utf-8")
             self.suites[name] = {"kind": "shell", "files": ["run.sh"]}
         self.write_manifest()

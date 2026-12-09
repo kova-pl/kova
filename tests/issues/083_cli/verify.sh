@@ -10,8 +10,13 @@ trap 'rm -rf "$scratch"' EXIT
 # The compiler searches its installed std first. Use this worktree's sources.
 mkdir "$scratch/bin"
 cp "$compiler" "$scratch/bin/kova"
+for bridge in libkeel_llvm_bridge.dylib libkeel_llvm_bridge.so keel_llvm_bridge.dll; do
+    if [[ -f "$(dirname "$compiler")/$bridge" ]]; then
+        cp "$(dirname "$compiler")/$bridge" "$scratch/bin/"
+    fi
+done
 cp -R "$root/std" "$scratch/std"
-keelc="$scratch/bin/kova"
+kova="$scratch/bin/kova"
 unset KEEL_COMPLETE MYAPP_CONFIG PORT
 
 expect_output() {
@@ -24,34 +29,34 @@ expect_output() {
 
 verify_mode() {
     for fixture in matches tables completion; do
-        "$keelc" test "$fixtures/$fixture.keel" "$@"
+        "$kova" test "$fixtures/$fixture.keel" "$@"
     done
     for fixture in matches tables; do
-        "$keelc" run "$fixtures/$fixture.keel" "$@"
+        "$kova" run "$fixtures/$fixture.keel" "$@"
     done
-    expect_output $'application side effect\n' "$keelc" run "$fixtures/completion.keel" "$@" -- s --package done
+    expect_output $'application side effect\n' "$kova" run "$fixtures/completion.keel" "$@" -- s --package done
     expect_output $'packages/api v2\npackages/api-tests\n' \
-        env KEEL_COMPLETE=bash "$keelc" run "$fixtures/completion.keel" "$@" -- s --package packages/api
+        env KEEL_COMPLETE=bash "$kova" run "$fixtures/completion.keel" "$@" -- s --package packages/api
     expect_output $'--package=packages/api v2\n--package=packages/api-tests\n' \
-        env KEEL_COMPLETE=zsh "$keelc" run "$fixtures/completion.keel" "$@" -- s --package=packages/api
+        env KEEL_COMPLETE=zsh "$kova" run "$fixtures/completion.keel" "$@" -- s --package=packages/api
     expect_output $'packages/api v2\tworkspace package\npackages/api-tests\ttests\n' \
-        env KEEL_COMPLETE=fish "$keelc" run "$fixtures/completion.keel" "$@" -- s --package packages/api
-    expect_output '' env KEEL_COMPLETE=bash "$keelc" run "$fixtures/completion.keel" "$@" -- s --package missing
+        env KEEL_COMPLETE=fish "$kova" run "$fixtures/completion.keel" "$@" -- s --package packages/api
+    expect_output '' env KEEL_COMPLETE=bash "$kova" run "$fixtures/completion.keel" "$@" -- s --package missing
 }
 
 for fixture in matches tables completion; do
-    "$keelc" check "$fixtures/$fixture.keel"
+    "$kova" check "$fixtures/$fixture.keel"
 done
 verify_mode
 verify_mode --sanitize=mem
 
 for fixture in std_cli_pro_demo std_t0_ergo_demo std_ergonomics_demo; do
-    "$keelc" run "$root/tests/fixtures/$fixture.keel"
-    "$keelc" run "$root/tests/fixtures/$fixture.keel" --sanitize=mem
+    "$kova" run "$root/tests/fixtures/$fixture.keel"
+    "$kova" run "$root/tests/fixtures/$fixture.keel" --sanitize=mem
 done
 
 app="$scratch/bin/issue83-cli"
-"$keelc" build "$fixtures/completion.keel" -Oz -o "$app"
+"$kova" build "$fixtures/completion.keel" -Oz -o "$app"
 candidates=$'packages/api v2\npackages/api-tests\n'
 "$app" completion bash > "$scratch/completion.bash"
 expect_output $'packages/api\\ v2\npackages/api-tests\n' bash --noprofile --norc -c '

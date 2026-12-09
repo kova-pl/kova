@@ -17,9 +17,9 @@ from typing import Any, Iterable
 
 ROOT = Path(__file__).resolve().parent
 KEEL_ABI_VERSION = 2
-COMPILER_PROBE = ["{keelc}", "--version"]
+COMPILER_PROBE = ["{kova}", "--version"]
 COMPILER_VERSION_PATTERN = (
-    r"^keelc ([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)"
+    r"^kova ([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)"
     r"(?: \([^\r\n()]+\))?$"
 )
 SEMVER = re.compile(
@@ -1012,7 +1012,7 @@ def check_descriptor(
     findings.equal(abi.get("compatibility_fingerprint"), expected["fingerprint"], f"{prefix} fingerprint field")
 
     compiler = descriptor.get("compiler", {})
-    findings.equal(compiler.get("product"), "keelc", f"{prefix} compiler product")
+    findings.equal(compiler.get("product"), "kova", f"{prefix} compiler product")
     findings.equal(compiler.get("minimum_version"), "0.5.0", f"{prefix} compiler minimum version")
     findings.require(
         isinstance(compiler.get("llvm_major"), int) and compiler["llvm_major"] >= 23,
@@ -1024,7 +1024,7 @@ def check_descriptor(
     identity = compiler.get("identity", {})
     findings.equal(identity.get("kind"), "content", f"{prefix} compiler identity kind")
     findings.equal(identity.get("digest"), "sha256", f"{prefix} compiler digest")
-    findings.equal(identity.get("scope"), "keelc-executable-bytes", f"{prefix} compiler digest scope")
+    findings.equal(identity.get("scope"), "kova-executable-bytes", f"{prefix} compiler digest scope")
     findings.equal(identity.get("probe"), COMPILER_PROBE, f"{prefix} compiler version probe")
     findings.equal(identity.get("version_pattern"), COMPILER_VERSION_PATTERN, f"{prefix} compiler version pattern")
 
@@ -1158,7 +1158,7 @@ def check_descriptor(
     build = gates.get("build", {})
     command = build.get("command", [])
     findings.require(len(command) >= 2, f"{prefix}: build command is incomplete")
-    findings.equal(command[:2], ["{keelc}", "build"], f"{prefix} build command prefix")
+    findings.equal(command[:2], ["{kova}", "build"], f"{prefix} build command prefix")
     findings.require("--target={target}" in command, f"{prefix}: build command must bind the target")
     findings.require("{artifact}" in command, f"{prefix}: build command must bind the artifact")
     findings.require(
@@ -2015,7 +2015,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--root", type=Path, default=ROOT, help="contract root (default: this directory)")
     parser.add_argument("--json", action="store_true", help="emit a machine-readable report")
     parser.add_argument("--verbose", action="store_true", help="print each passing gate family")
-    parser.add_argument("--keelc", type=Path, help="compare the compiler's version banner with the declared minimum")
+    parser.add_argument("--kova", type=Path, help="compare the compiler's version banner with the declared minimum")
     parser.add_argument("--llvm-ir", type=Path, help="check compiler-produced module flags in <dir>/<target>/reference.ll")
     parser.add_argument(
         "--artifacts",
@@ -2029,14 +2029,14 @@ def main(argv: list[str] | None = None) -> int:
         help="limit evidence checks to this target (repeatable)",
     )
     args = parser.parse_args(argv)
-    if args.target and not (args.artifacts or args.llvm_ir or args.keelc):
-        parser.error("--target requires --artifacts, --llvm-ir, or --keelc")
+    if args.target and not (args.artifacts or args.llvm_ir or args.kova):
+        parser.error("--target requires --artifacts, --llvm-ir, or --kova")
     findings, contract = verify_contract(args.root.resolve())
     targets = args.target or REQUIRED_TARGETS
-    if args.keelc is not None and not findings.errors:
+    if args.kova is not None and not findings.errors:
         try:
             result = subprocess.run(
-                [str(args.keelc.resolve()), *COMPILER_PROBE[1:]],
+                [str(args.kova.resolve()), *COMPILER_PROBE[1:]],
                 check=True,
                 capture_output=True,
                 text=True,

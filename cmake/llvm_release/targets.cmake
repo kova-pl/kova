@@ -1,4 +1,4 @@
-# Include before LLVM component mapping, or via CMAKE_PROJECT_keelc_INCLUDE.
+# Include before LLVM component mapping, or via CMAKE_PROJECT_kova_INCLUDE.
 # Link changes wait for ordinary dependency discovery and target creation.
 include_guard(GLOBAL)
 
@@ -171,17 +171,17 @@ function(keel_configure_llvm_release)
     find_program(KEEL_LLVM_RELEASE_NODE NAMES node REQUIRED)
     list(JOIN families "," allowed)
     list(JOIN LLVM_ALL_TARGETS "," known)
-    add_test(NAME keelc_llvm_release_link_map
+    add_test(NAME kova_llvm_release_link_map
         COMMAND "${Python3_EXECUTABLE}" -B "${test_dir}/verify_link_map.py"
             "${map}" --allowed "${allowed}" --known "${known}")
-    add_test(NAME keelc_llvm_release_smoke
+    add_test(NAME kova_llvm_release_smoke
         COMMAND "${Python3_EXECUTABLE}" -B "${test_dir}/smoke.py"
-            --keelc "${_keel_public_exe}" --node "${KEEL_LLVM_RELEASE_NODE}")
-    add_test(NAME keelc_llvm_release_policy
+            --kova "${_keel_public_exe}" --node "${KEEL_LLVM_RELEASE_NODE}")
+    add_test(NAME kova_llvm_release_policy
         COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover
             -s "${test_dir}" -p "test_*.py")
-    set_tests_properties(keelc_llvm_release_link_map keelc_llvm_release_smoke
-        keelc_llvm_release_policy
+    set_tests_properties(kova_llvm_release_link_map kova_llvm_release_smoke
+        kova_llvm_release_policy
         PROPERTIES LABELS "release;llvm;dwu-022" TIMEOUT 180)
     message(STATUS "LLVM Release target families: ${families}")
 endfunction()

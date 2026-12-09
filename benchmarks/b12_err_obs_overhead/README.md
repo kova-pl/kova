@@ -13,8 +13,8 @@ dependencies and writes only `results.json` and `results.md` to `--out-dir`.
 
 - Apple Silicon macOS, `/usr/bin/time`, and Apple Clang with C++23 support.
 - Go, Rust, and OpenSSL on `PATH`.
-- A prebuilt `keelc`, `libkeel_rt.a`, `libkeel_rt_obs_stub.a`, and `keel-obsd`.
-  `run.py` looks beside `--keelc`, then beside the repository build directories.
+- A prebuilt `kova`, `libkeel_rt.a`, `libkeel_rt_obs_stub.a`, and `keel-obsd`.
+  `run.py` looks beside `--kova`, then beside the repository build directories.
 - No Python packages outside the standard library.
 
 Keel v1.0 has no `KEEL_OBS` build flag. `obs=off` means the site is not called;
@@ -59,7 +59,7 @@ The five profiles are:
 
 | Profile | Build |
 | --- | --- |
-| `keel-o3` | `keelc build main.keel -O3` |
+| `keel-o3` | `kova build main.keel -O3` |
 | `rust-release` | `rustc --edition=2024 -C opt-level=3 -C debug-assertions=no` |
 | `go` | `go build -trimpath` |
 | `cpp-expected` | Apple `clang++ -std=c++23 -O3` with `std::expected` |
@@ -152,7 +152,7 @@ throughput; a positive latency or RSS delta means more overhead.
 ```text
 python3 benchmarks/b12_err_obs_overhead/run.py [options]
 
---keelc PATH     prebuilt compiler (auto-detected by default)
+--kova PATH     prebuilt compiler (auto-detected by default)
 --rounds N       measured full-run rounds (default 3)
 --smoke          one reduced measured round: 200k calls / 2k HTTP requests
 --verify-sync    verify results.json and results.md without running
@@ -166,11 +166,11 @@ Examples:
 
 ```sh
 python3 benchmarks/b12_err_obs_overhead/run.py \
-  --keelc ./build/macos-arm64-release/kova \
+  --kova ./build/macos-arm64-release/kova \
   --smoke --out-dir /tmp/bench-smoke-b12
 
 python3 benchmarks/b12_err_obs_overhead/run.py \
-  --keelc ./build/macos-arm64-release/kova \
+  --kova ./build/macos-arm64-release/kova \
   --rounds 3 --out-dir /tmp/bench-b12
 
 python3 benchmarks/b12_err_obs_overhead/run.py \
@@ -183,7 +183,7 @@ python3 -m unittest benchmarks/b12_err_obs_overhead/test_run.py
 
 `results.json` uses schema `1.0` and contains:
 
-- Provenance: git HEAD and dirty state, `keelc` and runtime hashes, platform,
+- Provenance: git HEAD and dirty state, `kova` and runtime hashes, platform,
   CPU, logical CPUs, memory, rounds, warmup, smoke flag, timestamp, and
   toolchain versions.
 - Per-rate, per-profile error metrics and deterministic verification counts.

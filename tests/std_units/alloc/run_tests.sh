@@ -2,9 +2,9 @@
 set -euo pipefail
 
 suite_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
-compiler="${KEELC_BIN:-kova}"
+compiler="${KOVA_BIN:-kova}"
 if ! compiler="$(command -v -- "$compiler")"; then
-    printf 'Cannot find kova. Add it to PATH or set KEELC_BIN to an executable compiler.\n' >&2
+    printf 'Cannot find kova. Add it to PATH or set KOVA_BIN to an executable compiler.\n' >&2
     exit 1
 fi
 if [[ "$compiler" != /* && "$compiler" != [A-Za-z]:/* ]]; then
@@ -47,5 +47,5 @@ run_suite default
 if compiler_help="$("$compiler" --help 2>&1)" && [[ "$compiler_help" == *"--sanitize=mem"* ]]; then
     run_suite memory-sanitized --sanitize=mem
 else
-    printf '\nkeelc does not advertise --sanitize=mem.\n'
+    printf '\nkova does not advertise --sanitize=mem.\n'
 fi

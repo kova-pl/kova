@@ -14,9 +14,9 @@ layer; editing `compiler/backend/llvm/bridge/` invalidates only the native SDK l
 
 | Layer | Key inputs | Cached artifacts |
 | --- | --- | --- |
-| `stage0` | `bootstrap.lock` target and SHA-256 | Verified `v0.4.3` `keelc` and `kova` |
+| `stage0` | `bootstrap.lock` target and SHA-256 | Verified `v0.4.3` `kova` compiler |
 | `native_sdk` | `compiler/backend/llvm/bridge/` and `native_abi_version` | `libkeel_llvm_bridge.a`/`.lib`, `keel_backend_libs.rsp`, `manifest.json` |
-| `compiler` | `compiler/`, `compiler/backend/llvm/bridge/`, `bootstrap.lock` | `stage1-bin/keelc`, `keelc`, `kova`, `keelc-stage1`, `keel_backend_libs.rsp`, `keel-obsd` |
+| `compiler` | `compiler/`, `compiler/backend/llvm/bridge/`, `bootstrap.lock` | `stage1-bin/kova`, `kova`, `keel_backend_libs.rsp`, `kova-obsd` |
 | `runtime` | `runtime/native/` and `runtime/abi/include/keel/runtime/` | `libkeel_rt*.a`/`keel_rt*.lib`, `libkeel_rt_obs_stub.a`, Wasm runtime packs |
 
 `KEEL_GLOBAL_CACHE_DIR` is a fifth, frontend-level cache: the Stage-1
@@ -67,7 +67,7 @@ to opt out.
 ### Cache fast paths
 
 When both the compiler and runtime layers hit, `build` copies the cached
-binaries and archives into `build/<preset>/`, verifies the cached `keelc
+binaries and archives into `build/<preset>/`, verifies the cached `kova
 --version` runs, and returns without invoking CMake or Ninja. This normally
 takes well under one second. The same fast path is used by `test`, except that
 a missing `CTestTestfile.cmake` triggers one configure so CTest can be run.
@@ -82,7 +82,7 @@ recompile the remaining C sources.
 
 ### Overrides and offline use
 
-- `KOVA_STAGE0` points at an existing `keelc`; no download is performed.
+- `KOVA_STAGE0` points at an existing `kova`; no download is performed.
 - `KOVA_DEV_CACHE_DIR` overrides the default `~/.cache/kova/dev-cache`.
 - `KEEL_GLOBAL_CACHE_DIR` overrides the CAS path for every layer.
 - `--cache-dir` selects a one-off cache location.
@@ -245,7 +245,7 @@ rename. A digest mismatch aborts without publishing a usable compiler.
 The driver uses the cache options exposed by `cmake/kova_cache.cmake` when
 that helper exists:
 
-- `KEEL_PREBUILT_KEELC` for a Stage-0 or cached compiler.
+- `KOVA_PREBUILT_COMPILER` for a Stage-0 or cached compiler.
 - `KEEL_PREBUILT_LLVM_BRIDGE` for the cached bridge archive.
 - `KEEL_PREBUILT_RUNTIME_DIR` for cached native and Wasm runtime archives.
 

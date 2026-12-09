@@ -77,9 +77,9 @@ def check_declaration_annotation_layout(source, *expected):
         assert name in seen, (name, seen)
 
 
-def verify_inspect(keelc, env, temporary):
+def verify_inspect(kova, env, temporary):
     source = FIXTURES / "shape.keel"
-    command = [keelc, "inspect", "wire-shape", source, "--json"]
+    command = [kova, "inspect", "wire-shape", source, "--json"]
     first = run(command, env).stdout
     assert first == run(command, env).stdout
     shape = json.loads(first)
@@ -115,13 +115,13 @@ def verify_inspect(keelc, env, temporary):
     assert types["Settings"]["serialize"]["has_unreflected_members"]
     assert "private_state" not in first and "compiled-token" not in first
 
-    metadata = run([keelc, "check", source, "--emit-bmeta"], env).stdout
+    metadata = run([kova, "check", source, "--emit-bmeta"], env).stdout
     assert "private_state" not in metadata
     changed = temporary / source.name
     changed.write_text(source.read_text().replace("private_state", "private_other"))
     # The fixture checks the old JSON field spelling at runtime. The derived
     # contract and private field label are absent from the published header.
-    assert metadata == run([keelc, "check", changed, "--emit-bmeta"], env).stdout
+    assert metadata == run([kova, "check", changed, "--emit-bmeta"], env).stdout
 
     project = temporary / "package"
     (project / "src").mkdir(parents=True)
@@ -138,7 +138,7 @@ def verify_inspect(keelc, env, temporary):
     (project / "src" / "dependency.keel").write_text(
         "package dependency\npub struct External { pub text: String }\n"
     )
-    inspect = [keelc, "inspect", "wire-shape"]
+    inspect = [kova, "inspect", "wire-shape"]
     directory = run([*inspect, project, "--json"], env).stdout
     named = run([*inspect, "wire_audit_fixture", "--json"], env, cwd=project).stdout
     assert directory == named
@@ -154,7 +154,7 @@ def verify_inspect(keelc, env, temporary):
     assert failed.returncode and failed.stderr and not failed.stdout
 
 
-def verify_metadata_import(keelc, env, temporary):
+def verify_metadata_import(kova, env, temporary):
     producer = temporary / "producer.keel"
     producer_source = """
 package published
@@ -175,7 +175,7 @@ pub struct Published {
 """
     check_declaration_annotation_layout(producer_source, "json", "json", "sensitive")
     producer.write_text(producer_source)
-    header = run([keelc, "check", producer, "--emit-bmeta"], env).stdout
+    header = run([kova, "check", producer, "--emit-bmeta"], env).stdout
     (temporary / "published.bmeta").write_text(header)
     consumer = temporary / "consumer.keel"
     consumer.write_text("""
@@ -199,8 +199,8 @@ fn main() {
     assert(!contains(describe[Published]().json, "private-token"))
 }
 """)
-    run([keelc, "run", consumer, "--sanitize=mem"], env)
-    meta = json.loads(run([keelc, "inspect", "wire-shape", temporary / "published.bmeta", "--json"], env).stdout)
+    run([kova, "run", consumer, "--sanitize=mem"], env)
+    meta = json.loads(run([kova, "inspect", "wire-shape", temporary / "published.bmeta", "--json"], env).stdout)
     types = {item["name"]: item for item in meta["types"]}
     fields = types["Published"]["deserialize"]["members"]
     assert fields[0]["aliases"] == ["old_setting"] and fields[0]["default"] == "22"
@@ -220,7 +220,7 @@ pub struct PublishedJson {
 """
     check_declaration_annotation_layout(derived_source, "derive", "json")
     derived_producer.write_text(derived_source)
-    derived_header = run([keelc, "check", derived_producer, "--emit-bmeta"], env).stdout
+    derived_header = run([kova, "check", derived_producer, "--emit-bmeta"], env).stdout
     (temporary / "published_json.bmeta").write_text(derived_header)
     flatten = temporary / "flatten_consumer.keel"
     flatten_source = """
@@ -239,7 +239,7 @@ fn main() {}
 """
     check_declaration_annotation_layout(flatten_source, "derive", "json")
     flatten.write_text(flatten_source)
-    run([keelc, "check", flatten], env)
+    run([kova, "check", flatten], env)
 
     private_producer = temporary / "private_producer.keel"
     private_source = """
@@ -253,7 +253,7 @@ pub struct Hidden {
 """
     check_declaration_annotation_layout(private_source, "derive")
     private_producer.write_text(private_source)
-    private_header = run([keelc, "check", private_producer, "--emit-bmeta"], env).stdout
+    private_header = run([kova, "check", private_producer, "--emit-bmeta"], env).stdout
     (temporary / "published_private.bmeta").write_text(private_header)
     private_consumer = temporary / "private_flatten.keel"
     private_consumer_source = """
@@ -271,11 +271,11 @@ fn main() {}
 """
     check_declaration_annotation_layout(private_consumer_source, "derive", "json")
     private_consumer.write_text(private_consumer_source)
-    rejected = run([keelc, "check", private_consumer], env, check=False)
+    rejected = run([kova, "check", private_consumer], env, check=False)
     assert rejected.returncode and "E0827" in rejected.stderr
 
 
-def verify_config_diagnostics(keelc, env, temporary):
+def verify_config_diagnostics(kova, env, temporary):
     ambiguous_sources = {
         "ambiguous_env.keel": """
 package ambiguous_env
@@ -344,7 +344,7 @@ fn main() {
         check_declaration_annotation_layout(source)
         ambiguous = temporary / name
         ambiguous.write_text(source)
-        failed = run([keelc, "check", ambiguous], env, check=False)
+        failed = run([kova, "check", ambiguous], env, check=False)
         assert failed.returncode, failed
         assert "E0828" in failed.stderr and "APP_SERVER_PORT" in failed.stderr, failed.stderr
 
@@ -375,7 +375,7 @@ fn main() {
 """
     check_declaration_annotation_layout(root_decoder_source, "derive", "json")
     root_decoder.write_text(root_decoder_source)
-    failed = run([keelc, "check", root_decoder], env, check=False)
+    failed = run([kova, "check", root_decoder], env, check=False)
     assert failed.returncode, failed
     assert "E0828" in failed.stderr and "type-level @json decoder" in failed.stderr, failed.stderr
 
@@ -394,7 +394,7 @@ def section_sizes(size, artifact, env):
     return sections
 
 
-def verify_footprint(keelc, size, env, temporary):
+def verify_footprint(kova, size, env, temporary):
     body = """
 @derive(Json)
 pub struct Sample {
@@ -428,7 +428,7 @@ const CHECKED: i64 = if shapes_match[Sample]() { 1 } else { 1 / 0 }
         source.write_text(text + body + (probe if with_reflection else ""))
         binary = directory / "main"
         obj = directory / "main.o"
-        run([keelc, "build", source, "--release", "-o", binary, f"--keep-obj={obj}"], env)
+        run([kova, "build", source, "--release", "-o", binary, f"--keep-obj={obj}"], env)
         sizes.append((section_sizes(size, binary, env), section_sizes(size, obj, env)))
     assert sizes[0] == sizes[1], sizes
     print(f"Zero text and read-only data growth (binary and object sections {sizes[0]})")
@@ -436,23 +436,23 @@ const CHECKED: i64 = if shapes_match[Sample]() { 1 } else { 1 / 0 }
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("keelc", type=Path)
+    parser.add_argument("kova", type=Path)
     parser.add_argument("--llvm-size", default="llvm-size")
     args = parser.parse_args()
-    keelc = args.keelc.resolve()
+    kova = args.kova.resolve()
     env = dict(os.environ, KEEL_STD_DIR=str(ROOT / "std"))
     for name in ("shape.keel", "config.keel"):
         fixture = FIXTURES / name
-        run([keelc, "check", fixture], env)
-        print(run([keelc, "test", fixture, "--sanitize=mem"], env).stdout, end="")
-    effective = run([keelc, "run", FIXTURES / "config.keel", "--sanitize=mem"], env).stdout
+        run([kova, "check", fixture], env)
+        print(run([kova, "test", fixture, "--sanitize=mem"], env).stdout, end="")
+    effective = run([kova, "run", FIXTURES / "config.keel", "--sanitize=mem"], env).stdout
     assert json.loads(effective)["token"]["value"] == "[REDACTED]"
     with tempfile.TemporaryDirectory(prefix="keel-issue73-") as directory:
         temporary = Path(directory)
-        verify_inspect(keelc, env, temporary)
-        verify_metadata_import(keelc, env, temporary)
-        verify_config_diagnostics(keelc, env, temporary)
-        verify_footprint(keelc, args.llvm_size, env, temporary)
+        verify_inspect(kova, env, temporary)
+        verify_metadata_import(kova, env, temporary)
+        verify_config_diagnostics(kova, env, temporary)
+        verify_footprint(kova, args.llvm_size, env, temporary)
 
 
 if __name__ == "__main__":

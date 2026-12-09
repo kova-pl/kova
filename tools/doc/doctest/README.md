@@ -1,9 +1,9 @@
 # Keel doctests
 
-Run with Python 3.10+ and a native Stage-1 `keelc`.
+Run with Python 3.10+ and a native Stage-1 `kova`.
 
 ```sh
-tools/doc/doctest/run.py --compiler build/keelc docs/tutorial.md
+tools/doc/doctest/run.py --compiler build/kova docs/tutorial.md
 tools/doc/doctest/run.py --package-root my-package --json --sanitize=mem tutorial.md
 ```
 
@@ -13,7 +13,7 @@ comments in Keel source. It searches for the nearest `keel.mod` for each file.
 Use `--package-root` to supply the context of documents outside the package.
 For a standalone Keel file, the runner imports that file and resolves imports
 from its source directory. Fences can appear in Markdown lists and block quotes.
-The compiler defaults to `KEELC`, the repository's `build/keelc`, or `keelc` on
+The compiler defaults to `KOVA`, the repository's `build/kova`, or `kova` on
 `PATH`.
 
 A `keel` fence runs by default. Add flags separated by commas or spaces, or

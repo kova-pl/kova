@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bound how long Nightly waits for active CI runs before admitting macOS."""
+"""Bound how long background workflows wait for CI before admitting macOS."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import os
 import subprocess
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable, Sequence
 
 
@@ -158,13 +159,14 @@ def wait_for_admission(
     *,
     max_wait_seconds: float = MAX_WAIT_SECONDS,
     poll_interval_seconds: float = POLL_INTERVAL_SECONDS,
+    defer_on_busy: bool = False,
     run: Callable[..., subprocess.CompletedProcess[str]] | None = None,
     sleep: Callable[[float], None] | None = None,
     monotonic: Callable[[], float] | None = None,
     log: Callable[[str], None] | None = None,
     request_timeout: float = REQUEST_TIMEOUT_SECONDS,
 ) -> AdmissionResult:
-    """Wait for active CI runs, but admit Nightly when the bounded cap expires."""
+    """Wait for active CI runs and apply the caller's admission policy on failure."""
     if max_wait_seconds < 0:
         raise ValueError("max_wait_seconds must not be negative")
     if poll_interval_seconds <= 0:
@@ -174,6 +176,8 @@ def wait_for_admission(
     sleep = time.sleep if sleep is None else sleep
     monotonic = time.monotonic if monotonic is None else monotonic
     log = print if log is None else log
+    cap_action = "deferring macOS." if defer_on_busy else "proceeding."
+    error_action = "deferring macOS." if defer_on_busy else "proceeding without blocking Nightly."
 
     start = monotonic()
     deadline = start + max_wait_seconds
@@ -196,21 +200,18 @@ def wait_for_admission(
                 described = ", ".join(entry.describe() for entry in active)
                 log(
                     f"::warning::macOS admission bounded wait expired after {elapsed}s "
-                    f"with active CI runs: {described}; proceeding."
+                    f"with active CI runs: {described}; {cap_action}"
                 )
             else:
                 log(
                     f"::warning::macOS admission bounded wait expired after {elapsed}s "
-                    "before another API query could start; proceeding."
+                    f"before another API query could start; {cap_action}"
                 )
-            return AdmissionResult(True, elapsed, active, None, True)
+            return AdmissionResult(not defer_on_busy, elapsed, active, None, True)
         except AdmissionError as exc:
             elapsed = int(max(0.0, monotonic() - start))
-            log(
-                f"::warning::macOS admission API check failed: {exc}; "
-                "proceeding without blocking Nightly."
-            )
-            return AdmissionResult(True, elapsed, previous_active, str(exc), False)
+            log(f"::warning::macOS admission API check failed: {exc}; {error_action}")
+            return AdmissionResult(not defer_on_busy, elapsed, previous_active, str(exc), False)
 
         now = monotonic()
         elapsed = int(max(0.0, now - start))
@@ -230,9 +231,9 @@ def wait_for_admission(
         if now >= deadline:
             log(
                 f"::warning::macOS admission bounded wait expired after {elapsed}s "
-                f"with active CI runs: {described}; proceeding."
+                f"with active CI runs: {described}; {cap_action}"
             )
-            return AdmissionResult(True, elapsed, active, None, True)
+            return AdmissionResult(not defer_on_busy, elapsed, active, None, True)
 
         sleep(min(poll_interval_seconds, deadline - now))
 
@@ -256,6 +257,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=float(os.environ.get("POLL_INTERVAL_SECONDS", POLL_INTERVAL_SECONDS)),
         help="seconds to sleep between active-run queries",
     )
+    parser.add_argument(
+        "--defer-on-busy",
+        action="store_true",
+        help="defer macOS when the wait expires or the API check fails",
+    )
+    parser.add_argument("--github-output", type=Path, help="append the admitted output")
     return parser.parse_args(argv)
 
 
@@ -272,28 +279,33 @@ def main(
     monotonic = time.monotonic if monotonic is None else monotonic
     log = print if log is None else log
     args = parse_args(argv)
+    admitted = not args.defer_on_busy
+    error_action = "proceeding without blocking Nightly." if admitted else "deferring macOS."
     if not args.repository:
         log(
             "::warning::macOS admission skipped because GITHUB_REPOSITORY is not set; "
-            "proceeding without blocking Nightly."
+            f"{error_action}"
         )
-        return 0
-    if args.max_wait_seconds < 0 or args.poll_interval_seconds <= 0:
+    elif args.max_wait_seconds < 0 or args.poll_interval_seconds <= 0:
         log(
             "::warning::macOS admission has invalid timing configuration; "
-            "proceeding without blocking Nightly."
+            f"{error_action}"
         )
-        return 0
+    else:
+        admitted = wait_for_admission(
+            args.repository,
+            max_wait_seconds=args.max_wait_seconds,
+            poll_interval_seconds=args.poll_interval_seconds,
+            defer_on_busy=args.defer_on_busy,
+            run=run,
+            sleep=sleep,
+            monotonic=monotonic,
+            log=log,
+        ).admitted
 
-    wait_for_admission(
-        args.repository,
-        max_wait_seconds=args.max_wait_seconds,
-        poll_interval_seconds=args.poll_interval_seconds,
-        run=run,
-        sleep=sleep,
-        monotonic=monotonic,
-        log=log,
-    )
+    if args.github_output is not None:
+        with args.github_output.open("a", encoding="utf-8") as handle:
+            handle.write(f"admitted={json.dumps(admitted)}\n")
     return 0
 
 

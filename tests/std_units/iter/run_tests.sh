@@ -2,12 +2,12 @@
 set -euo pipefail
 
 suite_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-if [[ -n "${KEELC_BIN:-}" ]]; then
-    keelc="$KEELC_BIN"
+if [[ -n "${KOVA_BIN:-}" ]]; then
+    kova="$KOVA_BIN"
 elif [[ -n "${1:-}" ]]; then
-    keelc="$1"
+    kova="$1"
 else
-    keelc="$suite_dir/../../../build/kova"
+    kova="$suite_dir/../../../build/kova"
 fi
 
 find "$suite_dir" -type f -name '*.keel' -print0 | (
@@ -15,7 +15,7 @@ find "$suite_dir" -type f -name '*.keel' -print0 | (
     while IFS= read -r -d '' test_file; do
         printf 'Running %s\n' "${test_file#"$suite_dir"/}"
         status=0
-        output=$("$keelc" test "$test_file") || status=$?
+        output=$("$kova" test "$test_file") || status=$?
         printf '%s\n' "$output"
         if (( status != 0 )); then
             exit "$status"

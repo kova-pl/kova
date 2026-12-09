@@ -2,11 +2,11 @@
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname "$0")/../../.." && pwd)
-if [ -z "${KEELC:-}" ]; then
+if [ -z "${KOVA:-}" ]; then
     if [ -f "$ROOT/build/kova" ] && [ -x "$ROOT/build/kova" ]; then
-        KEELC="$ROOT/build/kova"
+        KOVA="$ROOT/build/kova"
     else
-        KEELC=kova
+        KOVA=kova
     fi
 fi
 BUILD_TMP=$(mktemp -d "${TMPDIR:-/tmp}/keel-dwu-012.XXXXXX")
@@ -20,7 +20,7 @@ cd "$ROOT"
 
 fixture=tests/dwu/012/arena_evacuation_e0905.keel
 printf '== %s\n' "$fixture"
-if TMPDIR="$BUILD_TMP" "$KEELC" check "$fixture" >"$BUILD_TMP/evacuation.log" 2>&1; then
+if TMPDIR="$BUILD_TMP" "$KOVA" check "$fixture" >"$BUILD_TMP/evacuation.log" 2>&1; then
     printf 'Expected arena evacuation to fail with E0905\n' >&2
     exit 1
 fi
@@ -32,8 +32,8 @@ printf 'DWU 012 ring buffer evacuation rejected with E0905 PASS\n'
 
 for fixture in tests/dwu/012/*_test.keel; do
     printf '== %s\n' "$fixture"
-    TMPDIR="$BUILD_TMP" "$KEELC" check "$fixture"
-    TMPDIR="$BUILD_TMP" "$KEELC" run "$fixture"
+    TMPDIR="$BUILD_TMP" "$KOVA" check "$fixture"
+    TMPDIR="$BUILD_TMP" "$KOVA" run "$fixture"
 done
 
 printf 'dwu/012: all fixtures passed\n'

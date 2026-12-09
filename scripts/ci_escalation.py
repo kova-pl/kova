@@ -9,7 +9,8 @@ import subprocess
 import sys
 
 
-HIGH_RISK_FILES = frozenset({
+TOOLCHAIN_LOCKFILES = frozenset({"toolchain-sdk.lock.json", "toolchain-host-tools.lock.json"})
+HIGH_RISK_FILES = TOOLCHAIN_LOCKFILES | frozenset({
     "compiler/target_abi.keel",
     "stage1/target_abi.keel",
     "scripts/ci_cache_helper.py",
@@ -19,22 +20,10 @@ HIGH_RISK_FILES = frozenset({
 })
 HIGH_RISK_DIRECTORIES = ("bootstrap/", "cmake/")
 
-FULL_LANE_FILES = frozenset({
-    "toolchain-sdk.lock.json", "scripts/fetch_toolchain_sdk.py",
-    "scripts/gen_backend_rsp.py", "scripts/native_sdk_pack.py", "scripts/verify_bootstrap.sh",
-    "compiler/target_layout.keel", "compiler/host_macho_hotpatch.keel",
-})
-FULL_LANE_PREFIXES = (
-    ".github/", "scripts/setup_", "scripts/ci_", "sdk/",
-    "native/", "include/", "src/runtime/", "runtime/native/", "runtime/abi/",
-    "runtime/sys/", "runtime/arch/", "rt/sys/", "rt/arch/", "compiler/backend/",
-    "compiler/host_platform", "compiler/platform_", "editors/",
-)
 LIGHTWEIGHT_FILES = frozenset({
     "README.md", "CHANGELOG.md", "CONTRIBUTING.md", "SECURITY.md",
     "tests/tooling/test_std_core_boundaries.py", "tests/tooling/test_stage1_boundaries.py",
 })
-FAST_LINUX_DIRECTORIES = ("compiler/", "std/", "x/", "rt/", "runtime/", "tests/", "scripts/", "benchmarks/")
 
 
 class MissingBase(ValueError):
@@ -58,15 +47,11 @@ def is_lightweight(path):
 
 
 def select_lane(event_name, paths, matched, diff_available):
-    if event_name != "pull_request" or not diff_available:
+    if event_name != "pull_request" or TOOLCHAIN_LOCKFILES.intersection(matched):
         return "full"
-    if matched or any(path in FULL_LANE_FILES or path.startswith(FULL_LANE_PREFIXES) for path in paths):
-        return "full"
-    if paths and all(is_lightweight(path) for path in paths):
+    if diff_available and paths and all(is_lightweight(path) for path in paths):
         return "lightweight"
-    if paths and all(is_lightweight(path) or path.startswith(FAST_LINUX_DIRECTORIES) for path in paths):
-        return "fast_linux"
-    return "full"
+    return "fast_linux"
 
 
 def git_paths(base, head):

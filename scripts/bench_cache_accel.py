@@ -117,7 +117,7 @@ def verify_unused(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--keelc", type=Path, required=True, help="path to kova or keelc")
+    parser.add_argument("--kova", type=Path, required=True, help="path to kova")
     parser.add_argument("--packages", type=int, default=20)
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--verify", action="store_true", help="also check cache hits and byte-identical KIR")
@@ -125,7 +125,7 @@ def main() -> None:
     if args.packages < 2 or args.repeat < 1:
         parser.error("--packages must be at least 2 and --repeat must be positive")
 
-    compiler = args.keelc.resolve(strict=True)
+    compiler = args.kova.resolve(strict=True)
     results: dict[str, list[list[float]]] = {"0": [], "1": []}
     with tempfile.TemporaryDirectory(prefix="keel-cache-accel-") as temporary:
         for run in range(args.repeat):

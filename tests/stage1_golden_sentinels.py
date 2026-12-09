@@ -146,6 +146,8 @@ pub fn read_probe(probe: ExtensionProbe) -> i64 { return probe.value }
 
 
 def stage_bundled_compiler(compiler, destination):
+    from migrated_l3.compiler_sidecar import stage_shared_bridge
+
     destination.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=destination.parent) as staging:
         staged = Path(staging) / destination.name
@@ -154,6 +156,7 @@ def stage_bundled_compiler(compiler, destination):
             output.flush()
             os.fsync(output.fileno())
         shutil.copymode(compiler, staged)
+        stage_shared_bridge(compiler, destination)
         os.replace(staged, destination)
 
 
@@ -334,14 +337,14 @@ def shard_number(value):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("keelc", type=Path, help="public Stage-1 compiler")
+    parser.add_argument("kova", type=Path, help="public Stage-1 compiler")
     parser.add_argument("--jobs", type=positive_jobs,
                         default=os.environ.get("KEEL_SENTINEL_JOBS", str(min(4, os.cpu_count() or 1))),
                         help="subprocess workers (defaults to KEEL_SENTINEL_JOBS or up to 4 CPUs)")
     parser.add_argument("--shard", type=shard_number, default=(1, 1),
                         help="run this one-based index/count slice of the golden cases")
     args = parser.parse_args()
-    compiler = args.keelc.resolve()
+    compiler = args.kova.resolve()
     if not compiler.is_file() or not os.access(compiler, os.X_OK):
         parser.error(f"missing compiler executable: {compiler}")
     try:

@@ -72,7 +72,7 @@ ERROR_COUNTERS = ("calls", "rate", "ok", "err", "checksum", "elapsed_ns")
 REQUIRED_PROVENANCE = {
     "git_head_sha",
     "git_dirty",
-    "keelc_sha256",
+    "kova_sha256",
     "libkeel_rt_sha256",
     "platform",
     "cpu",
@@ -188,26 +188,24 @@ def compiler_candidates():
         candidates.extend((
             root / "build/kova",
             root / "build/macos-arm64-release/kova",
-            root / "build/keelc",
-            root / "build/macos-arm64-release/keelc",
         ))
     return tuple(candidates)
 
 
-def default_keelc():
+def default_kova():
     candidates = compiler_candidates()
     for candidate in candidates:
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return candidate.resolve()
     raise ValueError(
-        "cannot find keelc; pass --keelc, set KOVA_BIN, or build one under "
-        f"{ROOT / 'build/keelc'}"
+        "cannot find kova; pass --kova, set KOVA_BIN, or build one under "
+        f"{ROOT / 'build/kova'}"
     )
 
 
-def adjacent_artifact(keelc, names, *, installed_first=False):
-    adjacent = keelc.parent
-    installed = keelc.parent.parent / "lib"
+def adjacent_artifact(kova, names, *, installed_first=False):
+    adjacent = kova.parent
+    installed = kova.parent.parent / "lib"
     directories = (
         (installed, adjacent) if installed_first else (adjacent, installed)
     )
@@ -216,19 +214,19 @@ def adjacent_artifact(keelc, names, *, installed_first=False):
             candidate = directory / name
             if candidate.is_file():
                 return candidate.resolve()
-    raise ValueError(f"cannot find any of {', '.join(names)} next to {keelc}")
+    raise ValueError(f"cannot find any of {', '.join(names)} next to {kova}")
 
 
-def runtime_archive(keelc):
-    return adjacent_artifact(keelc, ("libkeel_rt.a",), installed_first=True)
+def runtime_archive(kova):
+    return adjacent_artifact(kova, ("libkeel_rt.a",), installed_first=True)
 
 
-def obs_runtime_archive(keelc):
-    return adjacent_artifact(keelc, ("libkeel_rt_obs_stub.a",))
+def obs_runtime_archive(kova):
+    return adjacent_artifact(kova, ("libkeel_rt_obs_stub.a",))
 
 
-def runtime_headers(keelc):
-    candidates = (keelc.parent.parent / "include", ROOT / "include")
+def runtime_headers(kova):
+    candidates = (kova.parent.parent / "include", ROOT / "include")
     for candidate in candidates:
         if (candidate / "keel/runtime/rt_obs_stub.h").is_file():
             return candidate.resolve()
@@ -347,7 +345,7 @@ def percent_delta(profile, baseline):
     return (profile - baseline) * 100.0 / baseline
 
 
-def build_error_programs(keelc, work, env):
+def build_error_programs(kova, work, env):
     binaries = {
         "keel-o3": work / "err-keel-o3",
         "rust-release": work / "err-rust-release",
@@ -356,7 +354,7 @@ def build_error_programs(keelc, work, env):
         "cpp-exceptions": work / "err-cpp-exceptions",
     }
     specs = {
-        "keel-o3": [keelc, "build", SUITE_PATH / "err_path/main.keel", "-O3",
+        "keel-o3": [kova, "build", SUITE_PATH / "err_path/main.keel", "-O3",
                     "-o", binaries["keel-o3"]],
         "rust-release": ["rustc", "--edition=2024", "-C", "opt-level=3",
                          "-C", "debug-assertions=no",
@@ -427,7 +425,7 @@ def measure_error_workload(binaries, calls, rounds, warmup, env):
     return samples
 
 
-def build_http_programs(keelc, work, env, headers):
+def build_http_programs(kova, work, env, headers):
     bridge_source = SUITE_PATH / "obs_overhead/obs_bridge.c"
     server_source = SUITE_PATH / "obs_overhead/server.keel"
     loadgen_source = SUITE_PATH / "obs_overhead/loadgen.go"
@@ -449,14 +447,14 @@ def build_http_programs(keelc, work, env, headers):
     ], env=env, cwd=work)
     print("build HTTP server obs=off", file=sys.stderr, flush=True)
     command([
-        keelc, "build", server_source, "-O3", "-o", server_off,
+        kova, "build", server_source, "-O3", "-o", server_off,
         f"--link-lib={bridge_off}",
     ], env=env, cwd=work)
     print("build HTTP server obs=stub/live", file=sys.stderr, flush=True)
     command([
-        keelc, "build", server_source, "-O3", "-o", server_stub,
+        kova, "build", server_source, "-O3", "-o", server_stub,
         f"--link-lib={bridge_obs}",
-        f"--link-lib={obs_runtime_archive(keelc)}",
+        f"--link-lib={obs_runtime_archive(kova)}",
     ], env=env, cwd=work)
     print("build HTTP load generator", file=sys.stderr, flush=True)
     command(["go", "build", "-trimpath", "-o", loadgen, loadgen_source],
@@ -1217,7 +1215,7 @@ def compute_http_deltas(profiles):
     return deltas
 
 
-def collect_provenance(keelc, obsd_path, rounds, warmup, smoke, suite_hash):
+def collect_provenance(kova, obsd_path, rounds, warmup, smoke, suite_hash):
     git_head = value("git", "-C", ROOT, "rev-parse", "HEAD")
     git_dirty = bool(value(
         "git", "-C", ROOT, "status", "--porcelain", "--untracked-files=normal"
@@ -1235,8 +1233,8 @@ def collect_provenance(keelc, obsd_path, rounds, warmup, smoke, suite_hash):
     return {
         "git_head_sha": git_head,
         "git_dirty": git_dirty,
-        "keelc_sha256": sha256(keelc),
-        "libkeel_rt_sha256": sha256(runtime_archive(keelc)),
+        "kova_sha256": sha256(kova),
+        "libkeel_rt_sha256": sha256(runtime_archive(kova)),
         "platform": platform.platform(),
         "cpu": cpu,
         "logical_cpus": logical_cpus,
@@ -1246,7 +1244,7 @@ def collect_provenance(keelc, obsd_path, rounds, warmup, smoke, suite_hash):
         "smoke": smoke,
         "timestamp_utc": datetime.now(timezone.utc).isoformat(timespec="microseconds"),
         "toolchains": {
-            "keelc": probe_value((keelc, "--version"), fallback="version unavailable"),
+            "kova": probe_value((kova, "--version"), fallback="version unavailable"),
             "go": value("go", "version"),
             "rustc": value("rustc", "--version"),
             "clang": value("clang", "--version").splitlines()[0],
@@ -1414,9 +1412,9 @@ def report_markdown(report, json_sha256):
         "",
         "```sh",
         "python3 benchmarks/b12_err_obs_overhead/run.py \\",
-        "  --keelc /path/to/keelc --smoke --out-dir /tmp/bench-smoke-b12",
+        "  --kova /path/to/kova --smoke --out-dir /tmp/bench-smoke-b12",
         "python3 benchmarks/b12_err_obs_overhead/run.py \\",
-        "  --keelc /path/to/keelc --out-dir /tmp/bench-b12",
+        "  --kova /path/to/kova --out-dir /tmp/bench-b12",
         "```",
     ])
     return "\n".join(lines)
@@ -1626,9 +1624,9 @@ def configuration_for(args):
     }
 
 
-def run_benchmark(args, keelc):
+def run_benchmark(args, kova):
     configuration = configuration_for(args)
-    obsd_path = adjacent_artifact(keelc, ("keel-obsd",))
+    obsd_path = adjacent_artifact(kova, ("keel-obsd",))
     openssl_path = shutil.which("openssl")
     require(openssl_path, "openssl is required for ephemeral mTLS certificates")
     require(DARWIN_TIME.is_file(), "Darwin /usr/bin/time is required for Peak RSS")
@@ -1637,21 +1635,21 @@ def run_benchmark(args, keelc):
 
     initial_suite_hash = suite_digest()
     meta = collect_provenance(
-        keelc,
+        kova,
         obsd_path,
         configuration["measured_rounds"],
         configuration["warmup_rounds"],
         configuration["smoke"],
         initial_suite_hash,
     )
-    keelc_hash = sha256(keelc)
-    runtime_hash = sha256(runtime_archive(keelc))
+    kova_hash = sha256(kova)
+    runtime_hash = sha256(runtime_archive(kova))
     print(json.dumps(meta, indent=2), file=sys.stderr, flush=True)
 
     with tempfile.TemporaryDirectory(prefix="b12-", dir="/tmp") as temporary:
         work = Path(temporary)
         env = environment(work)
-        error_binaries = build_error_programs(keelc, work, env)
+        error_binaries = build_error_programs(kova, work, env)
         error_samples = measure_error_workload(
             error_binaries,
             configuration["error_calls"],
@@ -1659,8 +1657,8 @@ def run_benchmark(args, keelc):
             configuration["warmup_rounds"],
             env,
         )
-        headers = runtime_headers(keelc)
-        http_binaries = build_http_programs(keelc, work, env, headers)
+        headers = runtime_headers(kova)
+        http_binaries = build_http_programs(kova, work, env, headers)
         with running_obsd(obsd_path, openssl_path, work, env) as obsd:
             http_samples = measure_http_workload(
                 http_binaries,
@@ -1671,8 +1669,8 @@ def run_benchmark(args, keelc):
                 configuration["warmup_rounds"],
             )
 
-        require(sha256(keelc) == keelc_hash, "keelc changed during benchmarking")
-        require(sha256(runtime_archive(keelc)) == runtime_hash,
+        require(sha256(kova) == kova_hash, "kova changed during benchmarking")
+        require(sha256(runtime_archive(kova)) == runtime_hash,
                 "libkeel_rt.a changed during benchmarking")
         require(suite_digest() == initial_suite_hash,
                 "benchmark sources changed during benchmarking")
@@ -1686,9 +1684,9 @@ def run_benchmark(args, keelc):
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--keelc",
+        "--kova",
         type=Path,
-        help="path to keelc (default: auto-detect build/keelc)",
+        help="path to kova (default: auto-detect build/kova)",
     )
     parser.add_argument(
         "--rounds",
@@ -1726,8 +1724,8 @@ def main(argv=None):
             verify_sync(args.out_dir)
             print("Benchmark JSON and Markdown are in sync.")
             return 0
-        keelc = executable(args.keelc, "keelc") if args.keelc else default_keelc()
-        run_benchmark(args, keelc)
+        kova = executable(args.kova, "kova") if args.kova else default_kova()
+        run_benchmark(args, kova)
     except (ValueError, subprocess.SubprocessError, OSError, ssl.SSLError) as error:
         print(f"benchmark failed: {error}", file=sys.stderr)
         return 1

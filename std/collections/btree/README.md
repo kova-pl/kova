@@ -83,9 +83,9 @@ iteration, range, query, validation, and cleanup behavior. `insert` and
 Run `tests/dwu/043/run_tests.sh`. The runner resolves the compiler in this
 order:
 
-1. executable named by `KEELC`
-2. `$ROOT/build/keelc`
-3. `keelc` on `PATH`
+1. executable named by `KOVA`
+2. `$ROOT/build/kova`
+3. `kova` on `PATH`
 
 Fixtures cover a 6,000-operation differential model, split/merge/rebalance
 invariants, ordered queries and ranges, string keys, set behavior, ownership

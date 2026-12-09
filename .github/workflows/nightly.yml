@@ -6,7 +6,7 @@ name: Nightly pre-release
   workflow_dispatch:
     inputs:
       date_stamp:
-        description: Optional UTC date stamp (YYYYMMDD) for a manual rerun
+        description: Optional UTC timestamp (YYYYMMDDHHMM or YYYYMMDD, years 1900–2099) for a manual rerun
         required: false
         type: string
 
@@ -45,21 +45,31 @@ jobs:
           REQUESTED_DATE_STAMP: ${{ inputs.date_stamp }}
           BASE_VERSION: ${{ env.NIGHTLY_BASE_VERSION }}
         run: |
+          set -euo pipefail
           if [[ -n "$REQUESTED_DATE_STAMP" ]]; then
             date_stamp=$REQUESTED_DATE_STAMP
           else
-            date_stamp=$(date -u +%Y%m%d)
+            date_stamp=$(date -u +%Y%m%d%H%M)
           fi
-          if [[ ! "$date_stamp" =~ ^[0-9]{8}$ ]]; then
-            echo '::error::nightly date_stamp must use YYYYMMDD.'
-            exit 1
-          fi
-          normalized=$(date -u -d "$date_stamp" +%Y%m%d 2>/dev/null ||
-            date -u -j -f "%Y%m%d" "$date_stamp" +%Y%m%d 2>/dev/null || true)
-          if [[ "$normalized" != "$date_stamp" ]]; then
-            echo '::error::nightly date_stamp is not a valid calendar date.'
-            exit 1
-          fi
+          python3 - "$date_stamp" <<'PY'
+          import datetime
+          import re
+          import sys
+
+          stamp = sys.argv[1]
+          if re.fullmatch(r"[0-9]{8}", stamp):
+              stamp_format = "%Y%m%d"
+          elif re.fullmatch(r"[0-9]{12}", stamp):
+              stamp_format = "%Y%m%d%H%M"
+          else:
+              sys.exit("nightly date_stamp must use YYYYMMDDHHMM or YYYYMMDD.")
+          if not 1900 <= int(stamp[:4]) <= 2099:
+              sys.exit("nightly date_stamp year must be between 1900 and 2099.")
+          try:
+              datetime.datetime.strptime(stamp, stamp_format)
+          except ValueError:
+              sys.exit("nightly date_stamp is not a valid UTC calendar date and time.")
+          PY
           if [[ "$BASE_VERSION" != v0.4.5 ]]; then
             echo '::error::Unexpected nightly base version.'
             exit 1
@@ -100,8 +110,6 @@ jobs:
       CACHE_ARCH: ${{ matrix.cache-arch }}
       RELEASE_VERSION: ${{ needs.plan.outputs.version }}
       RELEASE_TARGET: ${{ matrix.target }}
-      CC: /usr/lib/llvm-23/bin/clang-23
-      CXX: /usr/bin/clang++-23
       KEEL_CGU_JOBS: "1"
     defaults:
       run:
@@ -162,11 +170,13 @@ jobs:
 
           lock = json.loads(Path("bootstrap.lock").read_text(encoding="utf-8"))
           print("version=" + lock["stage0_version"].removeprefix("v"))
+          print("linux_static_compatible=" + str(bool(lock.get("linux_static_bootstrap_compatible", False))).lower())
           PY
 
       - &setup-kova
         name: Install prebuilt Kova
         id: setup-kova
+        if: runner.os != 'Linux' || steps.stage0.outputs.linux_static_compatible == 'true'
         uses: kova-pl/setup-kova@main
         continue-on-error: true
         with:
@@ -186,37 +196,30 @@ jobs:
         run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/prepare_ci_kova.py
 
       - &install-linux-tools
-        name: Install build tools and LLVM 23
+        name: Install Linux build dependencies
+        shell: bash
         run: |
-          set -o pipefail
-          curl --fail --silent --show-error --location --retry 3 \
-            https://apt.llvm.org/llvm-snapshot.gpg.key \
-            | sudo tee /usr/share/keyrings/apt.llvm.org.asc > /dev/null
-          echo 'deb [signed-by=/usr/share/keyrings/apt.llvm.org.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main' \
-            | sudo tee /etc/apt/sources.list.d/llvm-23.list > /dev/null
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake ninja-build python3 make perl xz-utils zstd ccache \
-            clang-23 lld-23 llvm-23 libclang-rt-23-dev
-          echo '/usr/lib/llvm-23/bin' >> "$GITHUB_PATH"
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++ python3 make perl xz-utils zstd ccache
 
-      - name: Restore static musl + pruned LLVM 23 SDK
-        id: linux-llvm-cache
-        uses: actions/cache/restore@v5
-        with:
-          path: ${{ runner.temp }}/kova-toolchain-sdk-${{ matrix.target }}
-          key: ${{ matrix.job }}-toolchain-sdk-v1-${{ hashFiles('toolchain-sdk.lock.json') }}
+      - &fetch-linux-host-tools
+        name: Fetch the pinned Clang host tools
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/fetch_toolchain_sdk.py --host-tools --target "$RELEASE_TARGET" --github-env
 
-      - name: Build or verify static musl + pruned LLVM 23 SDK
+      - &fetch-linux-sdk
+        name: Fetch static musl + pruned LLVM 23 SDK
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           python3 scripts/fetch_toolchain_sdk.py --target "$RELEASE_TARGET" \
             --dest "$RUNNER_TEMP/kova-toolchain-sdk-$RELEASE_TARGET" --github-env
 
-      - name: Save static musl + pruned LLVM 23 SDK
-        if: steps.linux-llvm-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v5
-        with:
-          path: ${{ runner.temp }}/kova-toolchain-sdk-${{ matrix.target }}
-          key: ${{ steps.linux-llvm-cache.outputs.cache-primary-key }}
+      - &linux-clang-runtime
+        name: Install the SDK's musl compiler runtime for Clang
+        run: bash scripts/ci_setup_musl_clang_runtime.sh "${RELEASE_TARGET#linux-}"
 
       - uses: actions/setup-node@v4
         with:
@@ -229,34 +232,20 @@ jobs:
         env:
           KEEL_GLOBAL_CACHE_DIR: ${{ runner.temp }}/kova-ci-cas
           KEEL_BRIDGE_WORKER_CACHE_DIR: ${{ runner.temp }}/kova-ci-bridge-workers
-          NATIVE_CONFIG_HASH: ${{ hashFiles('CMakeLists.txt', 'cmake/**', 'scripts/gen_backend_rsp.py', 'toolchain-sdk.lock.json') }}
         run: |
-          ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/ci_cache_helper.py keys --os "$CACHE_OS" --arch "$CACHE_ARCH" --build-type Release --github-output
-          # The native artifacts depend on the installed compiler and LLVM/LLD.
-          case "$CACHE_OS" in
-            linux) toolchain=$(dpkg-query -W clang-23 lld-23 libclang-rt-23-dev) ;;
-            macos)
-              toolchain=$(
-                "$(brew --prefix llvm@23)/bin/llvm-config" --version &&
-                xcrun --show-sdk-version &&
-                cc --version
-              )
-              ;;
-            windows) toolchain="llvm-23.1.6-prebuilt-mt-v1/${VCToolsVersion:-}/${WindowsSDKVersion:-}" ;;
-          esac
-          native_inputs=$(printf '%s\n' "$toolchain" "$NATIVE_CONFIG_HASH" | git hash-object --stdin)
-          printf 'native_inputs=%s\n' "$native_inputs" >> "$GITHUB_OUTPUT"
-          printf 'object_restore_prefix=kova-objects-v1-%s-%s-%s-\n' \
-            "$CACHE_OS" "$CACHE_ARCH" "$native_inputs" >> "$GITHUB_OUTPUT"
+          ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/ci_cache_helper.py native-keys \
+            --os "$CACHE_OS" --arch "$CACHE_ARCH" --build-type Release --linkage static \
+            --llvm-root "$LLVM_ROOT" --github-output --explain
           printf 'KEEL_GLOBAL_CACHE_DIR=%s\nKEEL_CGU_CACHE=1\nKEEL_BRIDGE_WORKER_CACHE_DIR=%s\n' \
             "$KEEL_GLOBAL_CACHE_DIR" "$KEEL_BRIDGE_WORKER_CACHE_DIR" >> "$GITHUB_ENV"
 
       - &restore-objects
         name: Restore the C/C++ object cache
-        uses: actions/cache@v5
+        id: restore-objects
+        uses: actions/cache/restore@v5
         with:
           path: ${{ runner.temp }}/kova-ci-objects
-          key: ${{ steps.cache-keys.outputs.object_restore_prefix }}${{ github.workflow }}-${{ needs.plan.outputs.source-commit }}
+          key: ${{ steps.cache-keys.outputs.object_action_key }}
           restore-keys: ${{ steps.cache-keys.outputs.object_restore_prefix }}
 
       - &configure-ccache
@@ -273,7 +262,7 @@ jobs:
         uses: actions/cache/restore@v5
         with:
           path: ${{ runner.temp }}/kova-ci-cache/bridge
-          key: &bridge-action-key ${{ steps.cache-keys.outputs.bridge_action_key }}-${{ steps.cache-keys.outputs.native_inputs }}
+          key: &bridge-action-key ${{ steps.cache-keys.outputs.bridge_action_key }}
 
       - &cache-runtime
         name: Restore cached runtime archives
@@ -281,16 +270,7 @@ jobs:
         uses: actions/cache/restore@v5
         with:
           path: ${{ runner.temp }}/kova-ci-cache/runtime
-          key: &runtime-action-key ${{ steps.cache-keys.outputs.runtime_action_key }}-${{ steps.cache-keys.outputs.native_inputs }}
-
-      - &cache-cas
-        name: Restore cached compiler CAS
-        id: cache-cas
-        uses: actions/cache/restore@v5
-        with:
-          path: ${{ runner.temp }}/kova-ci-cas
-          key: ${{ steps.cache-keys.outputs.cas_action_key }}
-          restore-keys: ${{ steps.cache-keys.outputs.cas_restore_prefix }}
+          key: &runtime-action-key ${{ steps.cache-keys.outputs.runtime_action_key }}
 
       - &restore-bridge
         name: Verify cached LLVM bridge
@@ -314,19 +294,11 @@ jobs:
             --cache-dir "$RUNNER_TEMP/kova-ci-cache/runtime" --dest-dir "$RUNNER_TEMP/kova-ci-inputs/runtime" \
             --build-dir "$GITHUB_WORKSPACE/$BUILD_DIR" --key "$CACHE_KEY" --github-output
 
-      - &cache-summary
-        name: Report cache hits
-        shell: bash
-        env:
-          BRIDGE: ${{ steps.restore-bridge.outputs.hit == 'true' && 'HIT' || 'MISS' }}
-          RUNTIME: ${{ steps.restore-runtime.outputs.hit == 'true' && 'HIT' || 'MISS' }}
-          CAS: ${{ steps.cache-cas.outputs.cache-hit == 'true' && 'HIT' || (steps.cache-cas.outputs.cache-matched-key != '' && 'PREFIX' || 'MISS') }}
-        run: |
-          echo "Nightly cache bridge=$BRIDGE runtime=$RUNTIME cas=$CAS"
-
       - name: Configure and build
         env: &nightly-build-env
           PREBUILT_KOVA: ${{ steps.prebuilt.outputs.kova }}
+          LINUX_STATIC_COMPATIBLE: ${{ steps.stage0.outputs.linux_static_compatible }}
+          STAGE0_VERSION: ${{ steps.stage0.outputs.version }}
           KEEL_STD_DIR: ${{ github.workspace }}/std
           BRIDGE_LIB: ${{ steps.restore-bridge.outputs.bridge_lib }}
           RUNTIME_DIR: ${{ steps.restore-runtime.outputs.runtime_dir }}
@@ -340,14 +312,14 @@ jobs:
           cache_args=(
             -DKEEL_PREBUILT_STAGE1_COMPILER=
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-            -DKOVA_STATIC_TOOLCHAIN=ON
+            -DKOVA_STATIC_TOOLCHAIN=ON -DKEEL_SHARED_LLVM_BRIDGE=OFF
             "-DKOVA_MUSL_SYSROOT=$KOVA_MUSL_SYSROOT"
             "-DLLVM_DIR=$LLVM_ROOT/lib/cmake/llvm"
             "-DLLD_DIR=$LLVM_ROOT/lib/cmake/lld"
           )
           if [[ -n "$BRIDGE_LIB" ]]; then
             cache_args+=("-DKEEL_PREBUILT_LLVM_BRIDGE=$BRIDGE_LIB"
-              "-DCMAKE_PROJECT_keelc_INCLUDE=$GITHUB_WORKSPACE/cmake/ci_enable_cxx.cmake")
+              "-DCMAKE_PROJECT_kova_INCLUDE=$GITHUB_WORKSPACE/cmake/ci_enable_cxx.cmake")
           fi
           if [[ -n "$RUNTIME_DIR" ]]; then
             cache_args+=("-DKEEL_PREBUILT_RUNTIME_DIR=$RUNTIME_DIR")
@@ -356,14 +328,63 @@ jobs:
             cmake --preset linux-x64-release -B "$BUILD_DIR" "${cache_args[@]}" "$@" &&
               cmake --build "$BUILD_DIR"
           }
-          if [[ -n "$PREBUILT_KOVA" ]]; then
-            if build_nightly "-DKOVA_PREBUILT_COMPILER=$PREBUILT_KOVA" -DKOVA_BOOTSTRAP_ALLOW_PREBUILT_STATIC=ON; then
-              exit 0
+          probe_stage1_worker() {
+            local stderr_file="$BUILD_DIR/.nightly-worker-probe.stderr"
+            local probe_status=0
+            rm -rf -- "$BUILD_DIR/.nightly-missing-worker-probe"
+            : > "$stderr_file"
+            timeout 30 "$BUILD_DIR/kova" __internal_llvm_worker "$BUILD_DIR/.nightly-missing-worker-probe" \
+              >/dev/null 2>"$stderr_file" || probe_status=$?
+            if [[ "$probe_status" -eq 69 ]]; then
+              echo "Stage-1 worker self-exec probe passed (exit 69)."
+              rm -f "$stderr_file"
+              return 0
             fi
-            echo "::warning::Prebuilt Kova bootstrap ($PREBUILT_KOVA) failed; cleaning build dir and falling back to KEEL_BOOTSTRAP_FROM_SEED=ON"
+            echo "Stage-1 worker self-exec probe failed: expected exit 69, got $probe_status."
+            echo "Stage-1 worker self-exec stderr:"
+            if [[ -s "$stderr_file" ]]; then
+              sed -n '1,20p' "$stderr_file"
+            else
+              echo "(no stderr)"
+            fi
+            rm -f "$stderr_file"
+            return 1
+          }
+          if [[ "$LINUX_STATIC_COMPATIBLE" == "true" && -n "$PREBUILT_KOVA" ]]; then
+            echo "Bootstrap path: prebuilt (linux_static_bootstrap_compatible=true; trying $PREBUILT_KOVA)"
+            if build_nightly \
+              -DKEEL_CACHE_STAGE1_OBJECTS=ON \
+              -DKEEL_PREBUILT_STAGE1_OBJECTS= \
+              "-DKOVA_PREBUILT_COMPILER=$PREBUILT_KOVA" \
+              -DKOVA_BOOTSTRAP_ALLOW_PREBUILT_STATIC=ON; then
+              if probe_stage1_worker; then
+                echo "Bootstrap path: prebuilt selected (build and Stage-1 worker self-exec probe passed)"
+                exit 0
+              fi
+              failure_reason="worker self-exec probe failed"
+            else
+              failure_reason="build failed"
+            fi
+            echo "Bootstrap path: seed-fallback (prebuilt attempt failed: $failure_reason)"
+            echo "::warning::Prebuilt Kova bootstrap ($PREBUILT_KOVA) failed ($failure_reason); cleaning build dir and falling back to KEEL_BOOTSTRAP_FROM_SEED=ON"
             rm -rf "$BUILD_DIR"
+          elif [[ "$LINUX_STATIC_COMPATIBLE" != "true" ]]; then
+            echo "Bootstrap path: seed-gated (linux_static_bootstrap_compatible=false; prebuilt Kova not attempted)"
+            echo "::notice::Skipping prebuilt Linux static bootstrap for stage0 v${STAGE0_VERSION} (linux_static_bootstrap_compatible=false); building cleanly from KEEL_BOOTSTRAP_FROM_SEED=ON"
+          else
+            echo "Bootstrap path: seed-gated (linux_static_bootstrap_compatible=true but no prebuilt Kova was resolved)"
           fi
-          build_nightly -DKEEL_BOOTSTRAP_FROM_SEED=ON -DKOVA_PREBUILT_COMPILER=
+          build_nightly -DKEEL_BOOTSTRAP_FROM_SEED=ON -DKOVA_PREBUILT_COMPILER= -DKEEL_CACHE_STAGE1_OBJECTS=OFF
+          probe_stage1_worker
+
+      - &save-objects
+        name: Save the C/C++ object cache
+        if: steps.restore-objects.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/kova-ci-objects
+          key: ${{ steps.cache-keys.outputs.object_action_key }}
 
       - &ccache-stats
         name: Report ccache statistics
@@ -412,6 +433,30 @@ jobs:
         with:
           path: ${{ runner.temp }}/kova-ci-cache/runtime
           key: *runtime-action-key
+
+      - &cache-cas
+        name: Restore cached compiler CAS
+        id: cache-cas
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/kova-ci-cas
+          key: ${{ steps.cache-keys.outputs.cas_action_key }}
+          restore-keys: ${{ steps.cache-keys.outputs.cas_restore_prefix }}
+
+      - &cache-summary
+        name: Report cache hits
+        shell: bash
+        env:
+          MODE: ${{ steps.cache-keys.outputs.mode }}
+          OBJECT_ACTION_KEY: ${{ steps.cache-keys.outputs.object_action_key }}
+          BRIDGE_ACTION_KEY: ${{ steps.cache-keys.outputs.bridge_action_key }}
+          RUNTIME_ACTION_KEY: ${{ steps.cache-keys.outputs.runtime_action_key }}
+          OBJECT: ${{ steps.restore-objects.outputs.cache-hit == 'true' && 'HIT' || (steps.restore-objects.outputs.cache-matched-key != '' && 'PREFIX' || 'MISS') }}
+          BRIDGE: ${{ steps.restore-bridge.outputs.hit == 'true' && 'HIT' || (steps.cache-bridge.outputs.cache-matched-key != '' && 'PREFIX' || 'MISS') }}
+          RUNTIME: ${{ steps.restore-runtime.outputs.hit == 'true' && 'HIT' || (steps.cache-runtime.outputs.cache-matched-key != '' && 'PREFIX' || 'MISS') }}
+          CAS: ${{ steps.cache-cas.outputs.cache-hit == 'true' && 'HIT' || (steps.cache-cas.outputs.cache-matched-key != '' && 'PREFIX' || 'MISS') }}
+        run: |
+          echo "cache summary mode=$MODE object_action_key=$OBJECT_ACTION_KEY object=$OBJECT bridge=$BRIDGE_ACTION_KEY:$BRIDGE runtime=$RUNTIME_ACTION_KEY:$RUNTIME cas=$CAS"
 
       - name: Test the public Stage-1 compiler and native libraries
         run: ctest --test-dir "$BUILD_DIR" --parallel 4 --output-on-failure
@@ -486,8 +531,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
-      CC: /usr/lib/llvm-23/bin/clang-23
-      CXX: /usr/bin/clang++-23
+      RELEASE_TARGET: linux-x86_64
       KEEL_CGU_JOBS: "1"
     steps:
       - uses: actions/checkout@v6
@@ -499,10 +543,9 @@ jobs:
 
       - *install-linux-tools
 
-      - name: Install native LLVM development packages
-        run: |
-          sudo apt-get install -y --no-install-recommends g++-12 \
-            llvm-23-dev liblld-23-dev libpolly-23-dev
+      - *fetch-linux-host-tools
+      - *fetch-linux-sdk
+      - *linux-clang-runtime
 
       - name: Cache the cold-seed C and C++ objects
         uses: actions/cache@v5
@@ -521,8 +564,10 @@ jobs:
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DKOVA_PREBUILT_COMPILER= -DKEEL_PREBUILT_STAGE1_COMPILER= \
             -DKEEL_PREBUILT_LLVM_BRIDGE= -DKEEL_BOOTSTRAP_FROM_SEED=ON \
-            -DLLVM_DIR=/usr/lib/llvm-23/lib/cmake/llvm \
-            -DLLD_DIR=/usr/lib/llvm-23/lib/cmake/lld
+            -DKOVA_STATIC_TOOLCHAIN=ON -DKEEL_SHARED_LLVM_BRIDGE=OFF \
+            -DKOVA_MUSL_SYSROOT="$KOVA_MUSL_SYSROOT" \
+            -DLLVM_DIR="$LLVM_ROOT/lib/cmake/llvm" \
+            -DLLD_DIR="$LLVM_ROOT/lib/cmake/lld"
           bash scripts/verify_bootstrap.sh "$cold_build"
 
       - *report-linux-oom
@@ -574,32 +619,24 @@ jobs:
 
       - *prepare-native-kova
 
-      - name: Install build tools and LLVM
+      - name: Install macOS build dependencies
         run: |
           test "$(uname -m)" = arm64
-          brew install cmake ninja llvm@23 openssl@3 zstd ccache
-          llvm_bin="$(brew --prefix llvm@23)/bin"
-          test -x "$llvm_bin/clang" && test -x "$llvm_bin/clang++" || exit 1
-          printf 'CC=%s/clang\nCXX=%s/clang++\n' "$llvm_bin" "$llvm_bin" >> "$GITHUB_ENV"
-          echo "$llvm_bin" >> "$GITHUB_PATH"
+          brew install cmake ninja openssl@3 zstd ccache
           echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
+          sdkroot=$(xcrun --sdk macosx --show-sdk-path)
+          printf 'SDKROOT=%s\n' "$sdkroot" >> "$GITHUB_ENV"
 
-      - name: Restore static pruned LLVM 23 SDK (macOS 13.0)
-        id: macos-llvm-cache
-        uses: actions/cache/restore@v5
-        with:
-          path: ${{ runner.temp }}/kova-toolchain-sdk-macos-arm64
-          key: macos-arm64-toolchain-sdk-v1-${{ hashFiles('toolchain-sdk.lock.json') }}
+      - name: Fetch the pinned Clang host tools
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/fetch_toolchain_sdk.py --host-tools --target macos-arm64 --github-env
 
-      - name: Build or verify static pruned LLVM 23 SDK (macOS 13.0)
+      - name: Fetch static pruned LLVM 23 SDK (macOS 13.0)
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: python3 scripts/fetch_toolchain_sdk.py --target macos-arm64 --dest "$RUNNER_TEMP/kova-toolchain-sdk-macos-arm64" --github-env
-
-      - name: Save static pruned LLVM 23 SDK (macOS 13.0)
-        if: steps.macos-llvm-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v5
-        with:
-          path: ${{ runner.temp }}/kova-toolchain-sdk-macos-arm64
-          key: ${{ steps.macos-llvm-cache.outputs.cache-primary-key }}
 
       - uses: actions/setup-node@v4
         with:
@@ -610,10 +647,8 @@ jobs:
       - *configure-ccache
       - *cache-bridge
       - *cache-runtime
-      - *cache-cas
       - *restore-bridge
       - *restore-runtime
-      - *cache-summary
 
       - name: Configure and build
         env: *nightly-build-env
@@ -622,14 +657,14 @@ jobs:
           cache_args=(
             -DKEEL_PREBUILT_STAGE1_COMPILER=
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-            -DKOVA_STATIC_TOOLCHAIN=ON
+            -DKOVA_STATIC_TOOLCHAIN=ON -DKEEL_SHARED_LLVM_BRIDGE=OFF
             -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0
             "-DLLVM_DIR=$LLVM_ROOT/lib/cmake/llvm"
             "-DLLD_DIR=$LLVM_ROOT/lib/cmake/lld"
           )
           if [[ -n "$BRIDGE_LIB" ]]; then
             cache_args+=("-DKEEL_PREBUILT_LLVM_BRIDGE=$BRIDGE_LIB"
-              "-DCMAKE_PROJECT_keelc_INCLUDE=$GITHUB_WORKSPACE/cmake/ci_enable_cxx.cmake")
+              "-DCMAKE_PROJECT_kova_INCLUDE=$GITHUB_WORKSPACE/cmake/ci_enable_cxx.cmake")
           fi
           if [[ -n "$RUNTIME_DIR" ]]; then
             cache_args+=("-DKEEL_PREBUILT_RUNTIME_DIR=$RUNTIME_DIR")
@@ -647,11 +682,14 @@ jobs:
           fi
           build_nightly -DKEEL_BOOTSTRAP_FROM_SEED=ON -DKOVA_PREBUILT_COMPILER=
 
+      - *save-objects
       - *ccache-stats
       - *stage-bridge
       - *save-bridge
       - *stage-runtime
       - *save-runtime
+      - *cache-cas
+      - *cache-summary
 
       - name: Test the public Stage-1 compiler and native libraries
         run: ctest --test-dir "$BUILD_DIR" --parallel 3 --output-on-failure
@@ -720,23 +758,10 @@ jobs:
 
       - *prepare-native-kova
 
-      - name: Restore the LLVM SDK and static dependencies
-        id: llvm-cache
-        uses: actions/cache/restore@v5
-        with:
-          path: ${{ runner.temp }}/kova-toolchain-sdk-windows-x86_64
-          key: windows-x86_64-toolchain-sdk-v1-${{ hashFiles('toolchain-sdk.lock.json') }}
-
-      - name: Set up LLVM and LLD 23 with static dependencies
+      - name: Fetch the pinned Windows toolchain SDK
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: python scripts/fetch_toolchain_sdk.py --target windows-x86_64 --dest "$env:RUNNER_TEMP/kova-toolchain-sdk-windows-x86_64" --github-env
-
-      - name: Save the LLVM SDK and static dependencies
-        if: steps.llvm-cache.outputs.cache-hit != 'true'
-        continue-on-error: true
-        uses: actions/cache/save@v5
-        with:
-          path: ${{ runner.temp }}/kova-toolchain-sdk-windows-x86_64
-          key: ${{ steps.llvm-cache.outputs.cache-primary-key }}
 
       - name: Install sccache
         uses: mozilla-actions/sccache-action@fd02668681acd5f960e1372061bee5e3e987195c # v0.0.11
@@ -754,10 +779,8 @@ jobs:
           "SCCACHE_CACHE_SIZE=512M" >> $env:GITHUB_ENV
       - *cache-bridge
       - *cache-runtime
-      - *cache-cas
       - *restore-bridge
       - *restore-runtime
-      - *cache-summary
 
       - name: Configure and build
         env: *nightly-build-env
@@ -766,7 +789,7 @@ jobs:
           $cacheArgs = @()
           if ($env:BRIDGE_LIB) {
             $cacheArgs += "-DKEEL_PREBUILT_LLVM_BRIDGE=$env:BRIDGE_LIB"
-            $cacheArgs += "-DCMAKE_PROJECT_keelc_INCLUDE=$env:GITHUB_WORKSPACE/cmake/ci_enable_cxx.cmake"
+            $cacheArgs += "-DCMAKE_PROJECT_kova_INCLUDE=$env:GITHUB_WORKSPACE/cmake/ci_enable_cxx.cmake"
           }
           if ($env:RUNTIME_DIR) {
             $cacheArgs += "-DKEEL_PREBUILT_RUNTIME_DIR=$env:RUNTIME_DIR"
@@ -776,7 +799,7 @@ jobs:
               -DKEEL_PREBUILT_STAGE1_COMPILER= `
               -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl `
               -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache `
-              -DKOVA_STATIC_TOOLCHAIN=ON -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded `
+              -DKOVA_STATIC_TOOLCHAIN=ON -DKEEL_SHARED_LLVM_BRIDGE=OFF -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded `
               "-DCMAKE_TOOLCHAIN_FILE=$env:KEEL_VCPKG_TOOLCHAIN" `
               "-DVCPKG_INSTALLED_DIR=$env:VCPKG_INSTALLED_DIR" `
               -DVCPKG_TARGET_TRIPLET=x64-windows-static -DVCPKG_MANIFEST_MODE=OFF `
@@ -799,6 +822,7 @@ jobs:
           }
           Invoke-NightlyBuild -BootstrapArgs @('-DKEEL_BOOTSTRAP_FROM_SEED=ON', '-DKOVA_PREBUILT_COMPILER=')
 
+      - *save-objects
       - name: Report sccache statistics
         run: sccache --show-stats
 
@@ -806,6 +830,8 @@ jobs:
       - *save-bridge
       - *stage-runtime
       - *save-runtime
+      - *cache-cas
+      - *cache-summary
 
       - name: Test the public Stage-1 compiler and native libraries
         run: ctest --test-dir $env:BUILD_DIR --parallel 4 --output-on-failure
@@ -995,6 +1021,7 @@ jobs:
           GH_TOKEN: ${{ secrets.KOVA_RELEASE_TOKEN || secrets.KEEL_RELEASE_TOKEN || github.token }}
           GH_REPO: ${{ vars.KOVA_DIST_REPO || 'kova-pl/kova' }}
         run: |
+          set -euo pipefail
           export LC_ALL=C
           fail() {
             echo "::error::$*"
@@ -1003,9 +1030,9 @@ jobs:
 
           (cd release && sha256sum --check --strict SHA256SUMS.txt >/dev/null) ||
             fail "Downloaded nightly bundle failed checksum verification."
-          jq -e --arg version "$RELEASE_VERSION" '
+          jq -e --arg version "$RELEASE_VERSION" --arg commit "$SOURCE_COMMIT" '
             .schema_version == 1 and .channel == "nightly"
-              and .version == $version and .source_commit == $SOURCE_COMMIT
+              and .version == $version and .source_commit == $commit
           ' nightly-metadata/nightly/manifest.json >/dev/null ||
             fail "Nightly manifest metadata is unexpected."
           expected=$(cd release && sha256sum kova-*.tar.gz kova-*.zip |
@@ -1016,25 +1043,40 @@ jobs:
           ' nightly-metadata/nightly/manifest.json >/dev/null ||
             fail "Nightly manifest digests do not match the release archives."
 
-          for tag in "$SEMVER_TAG" "$DATED_TAG"; do
-            if gh release view "$tag" --repo "$GH_REPO" >/dev/null 2>&1; then
-              fail "Release $GH_REPO@$tag already exists; dated and semver nightly releases are append-only."
+          release_exists() {
+            local tag=$1 headers
+            if headers=$(gh api --include --silent "repos/$GH_REPO/releases/tags/$tag"); then
+              return 0
             fi
-          done
+            if [[ "$headers" =~ ^HTTP/[0-9.]+[[:blank:]]+404([[:space:]]|$) ]]; then
+              return 1
+            fi
+            fail "Could not check release $GH_REPO@$tag."
+          }
 
-          if gh release view nightly --repo "$GH_REPO" >/dev/null 2>&1; then
-            gh release delete nightly --repo "$GH_REPO" --cleanup-tag --yes
-          fi
-
-          for tag in "$SEMVER_TAG" "$DATED_TAG" nightly; do
+          publish_release() {
+            local tag=$1 stage
             stage=$(mktemp -d "$RUNNER_TEMP/nightly-publish.XXXXXXXX")
             cp -- release/kova-*.tar.gz release/kova-*.zip \
               release/SHA256SUMS.txt "$stage/"
             cp -- "nightly-metadata/$tag/manifest.json" "$stage/"
+            if [[ "$tag" == nightly ]] && release_exists "$tag"; then
+              gh release delete "$tag" --repo "$GH_REPO" --cleanup-tag --yes
+            fi
             GH_TOKEN="$GH_TOKEN" gh release create "$tag" "$stage"/* \
               --repo "$GH_REPO" \
               --target "$SOURCE_COMMIT" \
               --prerelease \
               --latest=false \
               --generate-notes
+          }
+
+          for tag in "$SEMVER_TAG" "$DATED_TAG"; do
+            if release_exists "$tag"; then
+              fail "Release $GH_REPO@$tag already exists; dated and semver nightly releases are append-only."
+            fi
           done
+          for tag in "$SEMVER_TAG" "$DATED_TAG"; do
+            publish_release "$tag"
+          done
+          publish_release nightly

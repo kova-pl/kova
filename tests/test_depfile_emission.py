@@ -1,4 +1,4 @@
-"""Exercise Stage-1 depfile emission with KEELC_BIN pointing at kova."""
+"""Exercise Stage-1 depfile emission with KOVA_BIN pointing at kova."""
 
 import os
 from pathlib import Path
@@ -9,7 +9,7 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-COMPILER = Path(os.environ.get("KEELC_BIN", ROOT / "build/kova")).resolve()
+COMPILER = Path(os.environ.get("KOVA_BIN", ROOT / "build/kova")).resolve()
 EXE_SUFFIX = ".exe" if os.name == "nt" else ""
 OPAQUE_SOURCE = ROOT / "std/internal/opaque/opaque.keel"
 

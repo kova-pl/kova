@@ -10,10 +10,10 @@ import tempfile
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--keelc", type=Path, required=True)
+    parser.add_argument("--kova", type=Path, required=True)
     parser.add_argument("--node", required=True)
     args = parser.parse_args()
-    compiler = args.keelc.resolve(strict=True)
+    compiler = args.kova.resolve(strict=True)
     suite = Path(__file__).resolve().parent
     with tempfile.TemporaryDirectory(prefix="keel-dwu-022-") as directory:
         work = Path(directory)

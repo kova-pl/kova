@@ -1,4 +1,4 @@
-package keelc_stage1
+package kova_stage1
 
 import host_project_build
 
@@ -95,13 +95,14 @@ fn resolve_bundled_path(st: CompilerState, dir: String, suffix: String, project_
     if str_starts_with(suffix, "std/") {
         let standard = unsafe { host_std_root() }
         if str_eq(standard, "") { return "" }
-        return overlay_candidate(st, path_join(standard, str_slice(suffix, 4, str_len(suffix))))
+        let path = overlay_candidate(st, path_join(standard, str_slice(suffix, 4, str_len(suffix))))
+        return if hpb_std_reference_twin(path) { "" } else { path }
     }
-    if str_eq(suffix, "std.keel") || str_eq(suffix, "std.bmeta") { return "" }
+    if str_eq(suffix, "std.kova") || str_eq(suffix, "std.keel") || str_eq(suffix, "std.bmeta") { return "" }
     if str_starts_with(suffix, "rt/") {
         return resolve_logical_runtime_import(st, suffix, "")
     }
-    if str_eq(suffix, "rt.keel") || str_eq(suffix, "rt.bmeta") {
+    if str_eq(suffix, "rt.kova") || str_eq(suffix, "rt.keel") || str_eq(suffix, "rt.bmeta") {
         let source = host_source_root()
         return overlay_candidate(st, path_join(source, suffix))
     }
@@ -129,9 +130,24 @@ fn resolve_bundled_import(st: CompilerState, dir: String, relative: String, leaf
     return resolve_bundled_path(st, dir, relative + extension, project_root)
 }
 
+fn resolve_bundled_source(st: CompilerState, dir: String, relative: String, leaf: String) -> String {
+    for extension in [".kova", ".keel", ".bmeta"] {
+        let resolved = resolve_bundled_import(st, dir, relative, leaf, extension, "")
+        if resolved != "" { return resolved }
+    }
+    return ""
+}
+
+fn source_module_name(leaf: String) -> String {
+    if source_has_extension(leaf, ".kova") || source_has_extension(leaf, ".keel") {
+        return str_slice(leaf, 0, str_len(leaf) - SOURCE_EXTENSION_LEN)
+    }
+    return leaf
+}
+
 fn source_candidate(st: CompilerState, project: i64, path: String) -> String {
     let local = overlay_candidate(st, path)
-    if !str_eq(local, "") { return local }
+    if !str_eq(local, "") { return if host_legacy_pin_blocks_source(project, local) { "" } else { local } }
     let virtual_path = unsafe { host_source_path(project, path) }
     return str_slice(virtual_path, 0, str_len(virtual_path))
 }
@@ -193,10 +209,47 @@ fn resolve_relative_import(st: CompilerState, project: i64, dir: String, root: S
             let package_source = path_join(project_root, "src")
             candidate = source_candidate(st, project, path_join(package_source, flat))
             if str_eq(candidate, "") { candidate = source_candidate(st, project, path_join(package_source, nested)) }
-            if str_eq(candidate, "") { candidate = source_candidate(st, project, path_join(path_join(project_root, ".keel-cache"), flat)) }
+            if str_eq(candidate, "") {
+                let cache = host_project_cache_dir(project)
+                if cache != "" { candidate = source_candidate(st, project, path_join(cache, flat)) }
+            }
         }
     }
     return candidate
+}
+
+fn resolve_module_import(st: CompilerState, project: i64, dir: String, root: String,
+                         first: String, name: String, relative: String, leaf: String) -> String {
+    let x_package = first == "x" && name != first
+    let project_root = if x_package && project != 0 { unsafe { host_project_root(project) } } else { "" }
+    let local_x = project_root != "" && unsafe { host_project_x_dependency(project) } != 0
+    let extensions = [".kova", ".keel", ".bmeta"]
+    if local_x {
+        for extension in extensions {
+            let resolved = resolve_x_dependency(st, project, project_root, relative, leaf, extension)
+            if resolved != "" { return resolved }
+        }
+    }
+    for extension in extensions {
+        let mut resolved = ""
+        if first == "std" || first == "rt" || x_package {
+            if first == "rt" { resolved = resolve_logical_runtime_import(st, relative, extension) }
+            if resolved == "" { resolved = resolve_bundled_import(st, dir, relative, leaf, extension, project_root) }
+        } else {
+            if first == "stage1" && name != first {
+                resolved = resolve_logical_stage1_import(st, relative, extension)
+            }
+            if resolved == "" { resolved = resolve_relative_import(st, project, dir, root, relative, leaf, extension) }
+            if resolved == "" && first == "core" {
+                resolved = resolve_bundled_import(st, dir, relative, leaf, extension, "")
+            }
+            if resolved == "" && name == "mem.mem" {
+                resolved = resolve_bundled_import(st, dir, "std/mem", "mem", extension, "")
+            }
+        }
+        if resolved != "" && !host_legacy_pin_blocks_source(project, resolved) { return resolved }
+    }
+    return ""
 }
 
 fn has_virtual_import(name: String) -> bool {
@@ -251,6 +304,10 @@ fn load_module_exports(st: CompilerState, loader: i64, root: String, file: Strin
     let loaded = ivec_get(loader, 1)
     let starts = ivec_get(loader, 2)
     let project = ivec_get(loader, 3)
+    if host_legacy_pin_blocks_source(project, file) {
+        report_error(st, "E0151", file, 1, 1, "Kova source is excluded by the dependency's legacy lockfile pin")
+        return false
+    }
     let path_index = ivec_get(loader, 4)
     let from_stdin = standard_input_path(file)
     if !from_stdin {
@@ -416,9 +473,6 @@ fn load_module_exports(st: CompilerState, loader: i64, root: String, file: Strin
         }
         let next = cur_pos(st)
 
-        let mut resolved = ""
-        let x_package = str_eq(first, "x") && !str_eq(name, first)
-        let rt_package = str_eq(first, "rt")
         if runtime_source {
             let violation = rt_import_violation_reason(package_name, name)
             if !str_eq(violation, "") {
@@ -426,48 +480,7 @@ fn load_module_exports(st: CompilerState, loader: i64, root: String, file: Strin
                 return false
             }
         }
-        if str_eq(first, "std") || rt_package || x_package {
-            let mut project_root = ""
-            if x_package && project != 0 {
-                project_root = unsafe { host_project_root(project) }
-                if unsafe { host_project_x_dependency(project) } != 0 {
-                    resolved = resolve_x_dependency(st, project, project_root, relative, leaf, ".keel")
-                    if str_eq(resolved, "") {
-                        resolved = resolve_x_dependency(st, project, project_root, relative, leaf, ".bmeta")
-                    }
-                }
-            }
-            if str_eq(resolved, "") {
-                if rt_package {
-                    resolved = resolve_logical_runtime_import(st, relative, ".keel")
-                }
-                if str_eq(resolved, "") {
-                    resolved = resolve_bundled_import(st, dir, relative, leaf, ".keel", project_root)
-                }
-                if str_eq(resolved, "") && rt_package {
-                    resolved = resolve_logical_runtime_import(st, relative, ".bmeta")
-                }
-                if str_eq(resolved, "") {
-                    resolved = resolve_bundled_import(st, dir, relative, leaf, ".bmeta", project_root)
-                }
-            }
-        } else {
-            if str_eq(first, "stage1") && !str_eq(name, first) {
-                resolved = resolve_logical_stage1_import(st, relative, ".keel")
-            }
-            if str_eq(resolved, "") {
-                resolved = resolve_relative_import(st, project, dir, root, relative, leaf, ".keel")
-            }
-            if str_eq(resolved, "") && str_eq(name, "mem.mem") {
-                resolved = resolve_bundled_import(st, dir, "std/mem", "mem", ".keel", "")
-            }
-            if str_eq(first, "stage1") && !str_eq(name, first) && str_eq(resolved, "") {
-                resolved = resolve_logical_stage1_import(st, relative, ".bmeta")
-            }
-            if str_eq(resolved, "") {
-                resolved = resolve_relative_import(st, project, dir, root, relative, leaf, ".bmeta")
-            }
-        }
+        let resolved = resolve_module_import(st, project, dir, root, first, name, relative, leaf)
         if str_eq(resolved, "") {
             if !has_virtual_import(name) {
                 report_error_at(st, import_pos, "E0151", "cannot resolve imported module `" + name + "`")
@@ -535,11 +548,7 @@ fn load_program(st: CompilerState, entry: String, starts: i64, project: i64) -> 
     // from the invocation directory, including when stdin is a device alias.
     let root = if from_stdin { unsafe { keel_path_realpath(".") } } else { path_dirname(file) }
     let leaf = path_relative(root, file)
-    let mut logical_name = if from_stdin { "stdin" } else { leaf }
-    let end = str_len(leaf) - SOURCE_EXTENSION_LEN
-    if end > 0 && str_eq(str_slice(leaf, end, str_len(leaf)), ".keel") {
-        logical_name = str_slice(leaf, 0, end)
-    }
+    let logical_name = if from_stdin { "stdin" } else { source_module_name(leaf) }
     // A one-package patch only needs the changed package plus the packages it
     // actually imports. Every imported module is loaded from its cached KBM2
     // metadata, so the untouched remainder of the program is never lexed.
@@ -580,7 +589,7 @@ fn load_program(st: CompilerState, entry: String, starts: i64, project: i64) -> 
 
 fn load_derive_module(st: CompilerState, loader: i64, root: String, token: i64, recipe: String,
                       relative: String, leaf: String, logical: String) -> bool {
-    let path: String = resolve_bundled_import(st, root, relative, leaf, ".keel", "")
+    let path: String = resolve_bundled_source(st, root, relative, leaf)
     if str_eq(path, "") {
         report_error_at(st, token, "E0151", recipe + " derive requires the bundled " + logical + " module")
         return false
@@ -590,7 +599,7 @@ fn load_derive_module(st: CompilerState, loader: i64, root: String, token: i64, 
 
 fn load_implicit_module(st: CompilerState, loader: i64, root: String, relative: String,
                         leaf: String, logical: String) -> bool {
-    let path: String = resolve_bundled_import(st, root, relative, leaf, ".keel", "")
+    let path: String = resolve_bundled_source(st, root, relative, leaf)
     if str_eq(path, "") { return false }
     if find_indexed_loaded_path(ivec_get(loader, 4), ivec_get(loader, 0), path) >= 0 { return true }
     return load_module_exports(st, loader, root, path, logical, true)

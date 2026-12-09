@@ -13,7 +13,7 @@ tests/dwu/037/run_tests.sh
 
 The runner resolves the compiler in this order:
 
-1. `KEELC` when set
+1. `KOVA` when set
 2. `$ROOT/build/kova`
 3. `kova` on `PATH`
 

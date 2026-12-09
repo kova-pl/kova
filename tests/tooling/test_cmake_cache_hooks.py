@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -110,6 +111,30 @@ class CMakeCacheHooksTests(unittest.TestCase):
         for option in ("--list-presets=all", "--list-presets=test"):
             self.assertEqual(self.command("cmake", option).stderr, "")
 
+    def test_windows_runtime_and_seed_link_system_libraries(self):
+        cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+        runtime = re.search(
+            r"if\(WIN32\)\n    set\(_keel_rt_system_libraries ([^)]*)\)", cmake
+        )
+        self.assertIsNotNone(runtime)
+        for library in ("ws2_32", "bcrypt", "synchronization"):
+            self.assertIn(library, runtime.group(1).split())
+
+        seed = re.search(
+            r'set\(_keel_seed_link_before ""\).*?'
+            r"    elseif\(WIN32\)(.*?)\n    else\(\)",
+            cmake,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(seed)
+        seed_libraries = re.search(
+            r"list\(APPEND _keel_seed_link_after(.*?)\)", seed.group(1), re.DOTALL
+        )
+        self.assertIsNotNone(seed_libraries)
+        entries = seed_libraries.group(1).split()
+        for library in ("ws2_32.lib", "bcrypt.lib", "synchronization.lib"):
+            self.assertIn(library, entries)
+
     def test_runtime_cache_rejects_missing_directory_and_archive(self):
         cache = self.work / "runtime"
         option = f"-DKEEL_PREBUILT_RUNTIME_DIR={cache}"
@@ -126,19 +151,34 @@ class CMakeCacheHooksTests(unittest.TestCase):
         default = self.work / "default"
         self.configure(default)
         tests = self.registered_tests(default)
-        self.assertIn("keelc_bootstrap_dependencies", tests)
-        self.assertIn("keelc_ed25519_tests", tests)
-        self.assertIn("keelc_llvm_bridge_worker_cache", tests)
-        self.assertIn("keelc_rt_wasm_json_tests", tests)
+        self.assertIn("kova_bootstrap_dependencies", tests)
+        self.assertIn("kova_ed25519_tests", tests)
+        self.assertIn("kova_llvm_bridge_worker_cache", tests)
+        self.assertIn("kova_rt_wasm_json_tests", tests)
 
-        cached = self.work / "cached"
         compiler = self.fake_compiler(self.work)
-        self.configure(
-            cached,
-            f"-DKEEL_PREBUILT_STAGE1_COMPILER={compiler}",
-            f"-DKEEL_BOOTSTRAP_SEED={self.work / 'missing-seed.bc'}",
-        )
-        self.assertEqual(self.registered_tests(cached), tests)
+        suffix = ".exe" if os.name == "nt" else ""
+        for split_objects in ("ON", "OFF"):
+            with self.subTest(split_objects=split_objects):
+                cached = self.work / split_objects
+                self.configure(
+                    cached,
+                    f"-DKEEL_PREBUILT_STAGE1_COMPILER={compiler}",
+                    f"-DKEEL_BOOTSTRAP_SEED={self.work / 'missing-seed.bc'}",
+                    f"-DKEEL_CACHE_STAGE1_OBJECTS={split_objects}",
+                )
+                self.assertEqual(self.registered_tests(cached), tests)
+                stage1 = self.command(
+                    "ninja", "-C", cached, "-t", "commands", f"stage1-bin/kova{suffix}",
+                ).stdout
+                self.assertRegex(stage1, r"-E copy .*stage1-bin[/\\]kova")
+                self.assertNotIn("compiler/kova_s1.keel", stage1)
+                self.assertNotIn("--link-object", stage1)
+                public = self.command("ninja", "-C", cached, "-t", "commands", "kova").stdout
+                self.assertIn("gen_backend_rsp.py", public)
+                self.assertIn("runtime/native/keel_rt.c", public.replace("\\", "/"))
+                self.assertIn("libkova_rt_core.a", public)
+                self.assertNotIn("--link-object", public)
 
     def test_stage1_runtime_core_link_dependencies(self):
         suffix = ".exe" if os.name == "nt" else ""
@@ -158,7 +198,7 @@ class CMakeCacheHooksTests(unittest.TestCase):
                     "ninja", "-C", build, "-t", "commands", f"stage1-bin/kova{suffix}",
                 ).stdout
                 self.assertNotIn(archive, bootstrap)
-                for output in ("stage1-test-harness/stage1-tests", "scalar-diagnostics/keelc-stage2"):
+                for output in ("stage1-test-harness/stage1-tests", "scalar-diagnostics/kova-stage2"):
                     with self.subTest(output=output):
                         target = output + suffix
                         query = self.command("ninja", "-C", build, "-t", "query", target).stdout
@@ -224,7 +264,7 @@ class CMakeCacheHooksTests(unittest.TestCase):
             ("libcpmt.lib", "$<IF:1,MultiThreaded,MultiThreadedDLL>"),
         ):
             with self.subTest(library=library, runtime=runtime):
-                ninja.write_text(f"build keelc-seed-boot.exe: LINK\n  LINK_LIBRARIES = {library}\n", encoding="utf-8")
+                ninja.write_text(f"build kova-seed-boot.exe: LINK\n  LINK_LIBRARIES = {library}\n", encoding="utf-8")
                 result = self.command(sys.executable, script, self.work, f"--msvc-runtime={runtime}", succeeds=False)
                 self.assertIn("unexpanded CMake generator expression", result.stderr)
                 self.assertFalse(rsp.exists())
@@ -301,9 +341,9 @@ int main(int argc, char **argv) {
             env=env,
         )
         tests = self.registered_tests(build)
-        self.assertIn("keelc_llvm_bridge_abi_tests", tests)
-        self.assertIn("keelc_rt_core_mem_tests", tests)
-        self.assertIn("keelc_obsd_help" if os.name == "nt" else "keelc_obs_client_cursor_tests", tests)
+        self.assertIn("kova_llvm_bridge_abi_tests", tests)
+        self.assertIn("kova_rt_core_mem_tests", tests)
+        self.assertIn("kova_obsd_help" if os.name == "nt" else "kova_obs_client_cursor_tests", tests)
 
         graph = (build / "build.ninja").read_text(encoding="utf-8")
         self.assertNotIn("/runtime/native/", graph.replace("\\", "/"))
@@ -311,13 +351,13 @@ int main(int argc, char **argv) {
         self.assertIn("KEEL_GLOBAL_CACHE_DIR=", graph)
         self.assertIn(shared_cache.name, graph)
 
-        cxx = self.command("ninja", "-C", build, "-t", "commands", "keelc_rt_sync_tests").stdout
-        c = self.command("ninja", "-C", build, "-t", "commands", "keelc-seed-boot").stdout
+        cxx = self.command("ninja", "-C", build, "-t", "commands", "kova_rt_sync_tests").stdout
+        c = self.command("ninja", "-C", build, "-t", "commands", "kova-seed-boot").stdout
         self.assertIn(f"sccache{suffix}", cxx)
         self.assertNotIn(f"sccache{suffix}", c)
 
         self.command("cmake", "--build", build, "--target", "kova")
-        self.assertFalse((build / f"keelc-seed-boot{suffix}").exists())
+        self.assertFalse((build / f"kova-seed-boot{suffix}").exists())
         for name in ("stage1-bin/kova", "kova"):
             self.assertEqual((build / f"{name}{suffix}").read_bytes(), compiler.read_bytes())
         for archive in RUNTIME_ARCHIVES:

@@ -15,7 +15,7 @@ import unittest
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-KEELC_BIN = Path(os.environ.get("KEELC_BIN", REPO_ROOT / "build/macos-arm64-release/kova")).resolve()
+KOVA_BIN = Path(os.environ.get("KOVA_BIN", REPO_ROOT / "build/macos-arm64-release/kova")).resolve()
 LLVM23_BIN = Path(os.environ.get("LLVM23_BIN", Path(shutil.which("clang-23") or "clang-23").parent))
 EXEC_TMP_ROOT = Path(tempfile.gettempdir())
 
@@ -118,7 +118,7 @@ def build_signed_32mib_arm64_macho_file(path: Path, code_limit: int, initial_tex
 
     # Negative special slots: `-2` (Entitlements) and `-1` (`Info.plist`)
     entitlements_digest = hashlib.sha256(b"<plist>com.apple.security.get-task-allow</plist>").digest()
-    info_plist_digest = hashlib.sha256(b"<plist>CFBundleIdentifier=dev.kova.keelc</plist>").digest()
+    info_plist_digest = hashlib.sha256(b"<plist>CFBundleIdentifier=dev.kova.kova</plist>").digest()
     buf[cd_off + hash_offset - 64 : cd_off + hash_offset - 32] = entitlements_digest
     buf[cd_off + hash_offset - 32 : cd_off + hash_offset] = info_plist_digest
 
@@ -176,7 +176,7 @@ def verify_xnu_codesign_binary(data: bytes) -> tuple[int, bytes]:
 
 
 class TestD12MacosArm64CodeSign(unittest.TestCase):
-    def test_keelc_d12_suite_passes_with_mem_sanitizer(self) -> None:
+    def test_kova_d12_suite_passes_with_mem_sanitizer(self) -> None:
         env = make_env()
         with tempfile.TemporaryDirectory(dir=str(EXEC_TMP_ROOT), prefix="kov927_keel_") as tmp:
             pkg_dir = Path(tmp)
@@ -185,7 +185,7 @@ class TestD12MacosArm64CodeSign(unittest.TestCase):
             test_dst = pkg_dir / "test_d12_macos_arm64_codesign.keel"
             shutil.copy2(REPO_ROOT / "tests/dev_cache/test_d12_macos_arm64_codesign.keel", test_dst)
             proc = subprocess.run(
-                [str(KEELC_BIN), "test", "--sanitize=mem", str(test_dst)],
+                [str(KOVA_BIN), "test", "--sanitize=mem", str(test_dst)],
                 cwd=str(pkg_dir),
                 env=env,
                 text=True,
@@ -246,14 +246,14 @@ class TestD12MacosArm64CodeSign(unittest.TestCase):
 
             # 32 MiB (`2048 * 16 KiB`) + 3584 B non-aligned tail page = `33,558,016 B` (`2049` code slots!)
             code_limit = 2048 * ARM64_PAGE_BYTES + 3584
-            live_bin = td / "keelc_arm64_live"
+            live_bin = td / "kova_arm64_live"
             cd_off, hash_offset = build_signed_32mib_arm64_macho_file(live_bin, code_limit, text_v0)
             old_inode = live_bin.stat().st_ino
             n_slots_v0, cdhash_v0 = verify_xnu_codesign_binary(live_bin.read_bytes())
             self.assertEqual(n_slots_v0, 2049)
 
             # Clone onto a brand-new staging inode (never overwrite `old_inode` in place -> prevents XNU SIGKILL)
-            staging_bin = td / "keelc_arm64_live.staging"
+            staging_bin = td / "kova_arm64_live.staging"
             shutil.copyfile(live_bin, staging_bin)
             staging_inode = staging_bin.stat().st_ino
             self.assertNotEqual(staging_inode, old_inode)
@@ -292,7 +292,7 @@ class TestD12MacosArm64CodeSign(unittest.TestCase):
             self.assertEqual(n_slots_v1, 2049)
             self.assertNotEqual(cdhash_v0, cdhash_v1)
 
-    def test_compiled_keelc_binary_matches_python_sha256_cdhash_bit_for_bit(self) -> None:
+    def test_compiled_kova_binary_matches_python_sha256_cdhash_bit_for_bit(self) -> None:
         """Verify bit-for-bit CDHash parity between pure-Kovar `refresh_macho_arm64_adhoc_image` and Python `hashlib.sha256`."""
         env = make_env()
         code_limit = 20000
@@ -423,7 +423,7 @@ fn d12_keel_vs_python_hashlib_cdhash_exact_bit_parity() {{
                 encoding="utf-8",
             )
             proc = subprocess.run(
-                [str(KEELC_BIN), "test", "--sanitize=mem", str(parity_keel)],
+                [str(KOVA_BIN), "test", "--sanitize=mem", str(parity_keel)],
                 cwd=str(pkg_dir),
                 env=env,
                 text=True,

@@ -105,14 +105,13 @@ class WorkflowContractTests(unittest.TestCase):
             with self.subTest(path=path.name):
                 structural_workflow_check(path.read_text(), path.name)
 
-    def test_gate_workflows_trigger_for_main_and_merge_queue(self):
+    def test_gate_workflows_trigger_for_pull_requests_and_merge_queue(self):
         for name in ("ci.yml", "cpp-loc-guard.yml"):
             text = (ROOT / ".github/workflows" / name).read_text()
             data = load_yaml_text(text)
             if data is not None:
                 triggers = {
                     "merge_group": {"types": ["checks_requested"]},
-                    "push": {"branches": ["main"]},
                     "pull_request": {
                         "branches": ["main"],
                         "types": ["opened", "reopened", "synchronize", "ready_for_review"],
@@ -120,13 +119,20 @@ class WorkflowContractTests(unittest.TestCase):
                 }
                 if name == "ci.yml":
                     triggers["workflow_dispatch"] = None
-                self.assertEqual(data["on"], triggers, name)
+                else:
+                    triggers["push"] = {"branches": ["main"]}
+                self.assertEqual({event: config for event, config in data["on"].items()
+                                  if event != "workflow_call"}, triggers, name)
                 self.assertEqual(data["concurrency"], {
                     "group": "${{ github.workflow }}-${{ github.ref }}"
                              "${{ github.event_name != 'pull_request' && "
                              "format('-{0}-{1}', github.run_id, github.run_attempt) || '' }}",
                     "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
                 })
+            if name == "ci.yml":
+                self.assertNotIn("  push:\n", text)
+            else:
+                self.assertIn("  push:\n", text)
             self.assertIn("merge_group:\n    types: [checks_requested]", text)
             self.assertIn("timeout-minutes: 120", text)
         self.assertIn("kova-pl/setup-kova@main", (ROOT / ".github/workflows/ci.yml").read_text())
@@ -190,13 +196,14 @@ class WorkflowContractTests(unittest.TestCase):
                 "windows-x64": {"windows-x64-tests"},
             }.items():
                 gate = jobs[platform]
-                self.assertEqual(gate["if"], "always()")
+                self.assertEqual(gate["if"], "always() && inputs.warm_only != true")
                 self.assertEqual(set(gate["needs"]), {f"{platform}-build", "ci-escalation"} | extra)
                 self.assertNotIn("strategy", gate)
                 required.append(gate.get("name", platform))
             cold_seed = jobs["linux-x64-cold-seed"]
             self.assertEqual(cold_seed["needs"], "ci-escalation")
             self.assertEqual(cold_seed["if"],
+                             "inputs.warm_only != true && "
                              "(github.event_name != 'pull_request' || !github.event.pull_request.draft) "
                              "&& needs.ci-escalation.outputs.cold_seed == 'true'")
             prebuilt = jobs["prebuilt-suites"]

@@ -424,7 +424,15 @@ bool keel_task_is_canceled(void) {
 }
 
 void keel_task_cancel_exec(keel_exec_rec_t* rec) {
-    if (!rec || atomic_exchange_explicit(&rec->canceled, 1, memory_order_acq_rel)) return;
+    if (!rec) return;
+    /* Retain the record across the wake and subscriber scan: once canceled or
+     * woken, the task may finish and release the scheduler's reference before
+     * keel_cancel_notify_task inspects rec->task_cancel. */
+    keel_exec_retain(rec);
+    if (atomic_exchange_explicit(&rec->canceled, 1, memory_order_acq_rel)) {
+        keel_exec_release(rec);
+        return;
+    }
 
     keel_os_mutex_lock(&rec->gate);
     keel_wake_target_t* target = rec->interruptible_park ? rec->episode : NULL;
@@ -437,6 +445,7 @@ void keel_task_cancel_exec(keel_exec_rec_t* rec) {
     /* Raw I/O park resumes only after the resource-specific callback retires
      * its registration. Notify subscribers even when the task token is set. */
     keel_cancel_notify_task(rec, &rec->task_cancel);
+    keel_exec_release(rec);
 }
 
 void keel_task_cancel_current(void) { keel_task_cancel_exec(bound_rec); }

@@ -5,7 +5,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import clientModule from './src/lsp_client.js';
 
-const compiler = path.resolve(process.argv[2] ?? 'build/wave-eco-release/keelc');
+const compiler = path.resolve(process.argv[2] ?? 'build/wave-eco-release/kova');
 const { LspClient } = clientModule;
 
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'keel lsp – ')));
@@ -177,7 +177,7 @@ try {
         rootUri,
         workspaceFolders: [{ name: 'lsp demo', uri: rootUri }]
     });
-    assert.equal(initialized.serverInfo.name, 'keelc');
+    assert.equal(initialized.serverInfo.name, 'kova');
     assert.equal(initialized.serverInfo.version, '0.4.5');
     assert.equal(initialized.capabilities.positionEncoding, 'utf-16');
     const capabilities = initialized.capabilities;

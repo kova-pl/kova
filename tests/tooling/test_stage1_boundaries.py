@@ -37,7 +37,7 @@ REQUIRED_FACADES = {
     "comptime_vm",
     "diagnostics/incident_bundle",
     "diagnostics/incident_trigger_model",
-    "keelc_s1",
+    "kova_s1",
 }
 
 BOUNDARY_STEP_NAME = "Enforce Stage-1 architecture boundaries"
@@ -672,36 +672,36 @@ jobs:
                 rt_flat,
             )
 
-    def test_keelc_s1_entrypoint_direct_and_transitive_inversions(self):
+    def test_kova_s1_entrypoint_direct_and_transitive_inversions(self):
         root = self.temporary_repo()
         self.write_module(
             root,
-            "compiler/keelc_s1.keel",
+            "compiler/kova_s1.keel",
             "import driver_main\n"
-            "import keelc_s1_check\n"
+            "import kova_s1_check\n"
             "\n"
             "fn main() -> i64 { return 0 }\n",
         )
-        self.write_module(root, "compiler/driver_main.keel", "import keelc_s1\n")
-        self.write_module(root, "compiler/keelc_s1_check.keel", "import helper\n")
-        self.write_module(root, "compiler/helper.keel", "import keelc_s1\n")
+        self.write_module(root, "compiler/driver_main.keel", "import kova_s1\n")
+        self.write_module(root, "compiler/kova_s1_check.keel", "import helper\n")
+        self.write_module(root, "compiler/helper.keel", "import kova_s1\n")
 
         result, report = self.audit_json(root)
 
         self.assertEqual(result.returncode, 1)
-        self.assertEqual(report["facades"], ["keelc_s1"])
+        self.assertEqual(report["facades"], ["kova_s1"])
         self.assertEqual(
             report["facade_inversions"],
             [
                 {
-                    "facade": "keelc_s1",
+                    "facade": "kova_s1",
                     "child": "driver_main",
-                    "path": ["driver_main", "keelc_s1"],
+                    "path": ["driver_main", "kova_s1"],
                 },
                 {
-                    "facade": "keelc_s1",
-                    "child": "keelc_s1_check",
-                    "path": ["keelc_s1_check", "helper", "keelc_s1"],
+                    "facade": "kova_s1",
+                    "child": "kova_s1_check",
+                    "path": ["kova_s1_check", "helper", "kova_s1"],
                 },
             ],
         )

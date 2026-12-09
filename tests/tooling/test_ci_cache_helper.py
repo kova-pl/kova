@@ -38,12 +38,22 @@ class RepositoryFixture(unittest.TestCase):
         git(self.root, "config", "user.email", "cache@example.invalid")
         self.write("compiler/compiler.keel", "package compiler\n")
         self.write(helper.STAGE1_ENTRY, "package compiler\nimport compiler\nimport std.bytes\n")
-        self.write(helper.HARNESS_INPUTS[1], "package harness\nimport keelc_s1\n")
+        self.write(helper.HARNESS_INPUTS[1], "package harness\nimport kova_s1\n")
         self.write("compiler/backend/llvm/bridge/llvm_bridge.cpp", "int bridge = 1;\n")
         self.write("runtime/native/runtime.c", "int runtime = 1;\n")
         self.write("runtime/abi/include/keel/runtime/rt.h", "#define RT 1\n")
         self.write("bootstrap.lock", json.dumps(self.lock_document()))
         self.write("CMakeLists.txt", self.cmake_document())
+        self.write("CMakePresets.json", "{}\n")
+        self.write(
+            "toolchain-sdk.lock.json",
+            json.dumps({
+                "schema_version": 1,
+                "tag": "llvm-23.1.6-sdk-v1",
+                "llvm_version": "23.1.6",
+                "targets": {},
+            }),
+        )
         git(self.root, "add", ".")
         git(self.root, "commit", "-q", "-m", "fixture")
 
@@ -78,9 +88,9 @@ class RepositoryFixture(unittest.TestCase):
         return """\
 cmake_minimum_required(VERSION 3.20)
 if(KEEL_PREBUILT_LLVM_BRIDGE)
-    project(keelc VERSION 0.2.0 LANGUAGES C)
+    project(kova VERSION 0.2.0 LANGUAGES C)
 else()
-    project(keelc VERSION 0.2.0 LANGUAGES C CXX)
+    project(kova VERSION 0.2.0 LANGUAGES C CXX)
 endif()
 set(_keel_bridge_libs bridge)
 if(KEEL_PREBUILT_LLVM_BRIDGE)
@@ -105,12 +115,61 @@ set(_keel_bridge_libs ${_keel_bridge_libs})
         self.assertEqual(code, 0, error.getvalue())
         return json.loads(output.getvalue())
 
+    def make_sdk(self, *, marker: str = "1" * 64, metadata: dict | None = None) -> Path:
+        sdk = self.root / "sdk"
+        sdk.mkdir(parents=True, exist_ok=True)
+        document = {
+            "tag": "llvm-23.1.6-sdk-v1",
+            "target": "macos-arm64",
+            "llvm_version": "23.1.6",
+        }
+        if metadata:
+            document.update(metadata)
+        self.write("sdk/sdk-metadata.json", json.dumps(document))
+        self.write("sdk/.kova-sdk-sha256", marker + "\n")
+        return sdk
+
+    def native_keys(
+        self, *arguments: str, environment: dict[str, str] | None = None,
+    ) -> dict:
+        isolated = {"PATH": os.environ.get("PATH", "")}
+        isolated.update(environment or {})
+        with patch.dict(os.environ, isolated, clear=True), \
+                redirect_stdout(io.StringIO()) as output, \
+                redirect_stderr(io.StringIO()) as error:
+            code = helper.main([
+                "--root", str(self.root),
+                "native-keys", "--os", "macos", "--arch", "aarch64",
+                "--build-type", "Release", "--json", *arguments,
+            ])
+        self.assertEqual(code, 0, error.getvalue())
+        return json.loads(output.getvalue())
+
 
 class KeysTests(RepositoryFixture):
     def test_unsupported_stage0_sdk_is_reported_as_a_cache_error(self):
         keys = helper.compute_keys(self.root, "macos", "x86_64", "Release")
         with self.assertRaisesRegex(helper.CacheError, "no Stage-0 SDK for macos-x86_64"):
             helper.stage1_keys(self.root, keys, "llvm-23")
+
+    def test_promoting_bootstrap_lock_invalidates_stage1_cache_keys(self):
+        keys = helper.compute_keys(self.root, "macos", "aarch64", "Release")
+        identity = {"compatibility": "fixture"}
+
+        def stage1_keys():
+            return helper.stage1_keys(
+                self.root, keys, "llvm-23", executable_identity=identity,
+            )
+
+        baseline = stage1_keys()
+        self.assertEqual(baseline["stage0_version"], "0.4.3")
+        promoted = self.lock_document(stage0_version="v0.4.5-nightly.20261209")
+        promoted["artifacts"]["macos-arm64"]["sha256"] = "f" * 64
+        self.write("bootstrap.lock", json.dumps(promoted))
+        changed = stage1_keys()
+        self.assertEqual(changed["stage0_version"], "0.4.5-nightly.20261209")
+        for key in ("stage1_exe_action_key", "stage1_objects_action_key"):
+            self.assertNotEqual(baseline[key], changed[key])
 
     def test_stage1_object_keys_track_codegen_inputs_without_the_linker_inputs(self):
         options = ("--stage1-toolchain", "llvm-23")
@@ -312,6 +371,14 @@ lazy import std . bytes . { Bytes as Buffer }
         self.assertIn("kova-compiler-v1-linux-x86_64-Debug-", linux["compiler_action_key"])
         self.assertEqual(linux["cas_restore_prefix"], "kova-cas-v2-linux-x86_64-Debug-")
 
+    def test_keys_linkage_changes_only_exact_native_keys(self):
+        static = self.keys("--stage1-toolchain", "llvm-23", "--linkage", "static")
+        default = self.keys("--stage1-toolchain", "llvm-23", "--linkage", "default")
+        self.assertEqual(static["compiler_cache_key"], default["compiler_cache_key"])
+        self.assertEqual(static["stage1_objects_action_key"], default["stage1_objects_action_key"])
+        self.assertNotEqual(static["bridge_action_key"], default["bridge_action_key"])
+        self.assertNotEqual(static["runtime_action_key"], default["runtime_action_key"])
+
     def test_github_output_appends_when_environment_is_set(self):
         destination = self.root / "github-output"
         destination.write_text("prior=value\n")
@@ -337,6 +404,370 @@ lazy import std . bytes . { Bytes as Buffer }
                 ])
         self.assertEqual(code, 0)
         self.assertIn("compiler_action_key=", output.getvalue())
+
+
+class NativeKeysTests(RepositoryFixture):
+    HOST_CLANG_SHA256 = "a" * 64
+
+    def environment(self, **changes: str) -> dict[str, str]:
+        environment = {
+            "HOST_CLANG_SHA256": self.HOST_CLANG_SHA256,
+            "HOST_CLANG_VERSION": "23.1.6",
+            "MACOSX_SDK_VERSION": "14.0",
+        }
+        environment.update(changes)
+        return environment
+
+    def test_stage1_executable_key_tracks_the_compiler_and_host_link_closure(self):
+        sdk = self.make_sdk()
+        self.write(helper.STAGE1_ENTRY, "import compiler\nimport std.bytes\nimport rt.mem.arena\n")
+        self.write("std/bytes.keel", "package std.bytes\n")
+        self.write("runtime/mem/arena.keel", "package rt.mem.arena\n")
+
+        def key(*args, **changes):
+            return self.native_keys(
+                "--llvm-root", str(sdk), "--linkage", "shared-bridge", *args,
+                environment=self.environment(**changes),
+            )["stage1_exe_action_key"]
+
+        baseline = key()
+        self.assertRegex(baseline, "^kova-stage1-v1-macos-aarch64-Release-[0-9a-f]{64}$")
+        for path in (
+            "tests/runtime/test.c", "compiler/tests/fixture.keel", "std/user_only.keel",
+            "runtime/mem/user_only.keel", "docs/guide.md", "scripts/unrelated.py",
+        ):
+            with self.subTest(path=path):
+                self.write(path, "// unrelated edit\n")
+                self.assertEqual(key(), baseline)
+        for path in (
+            "compiler/compiler.keel", "compiler/asset.txt", "std/bytes.keel",
+            "runtime/mem/arena.keel", "runtime/native/runtime.c", "runtime/mem/gc_pal.c",
+            "runtime/arch/atomic.ll", "runtime/abi/include/keel/runtime/rt.h",
+            "compiler/backend/llvm/bridge/llvm_bridge.cpp", "bootstrap/boot_from_kir.c",
+            "scripts/gen_backend_rsp.py", "cmake/host.cmake",
+        ):
+            with self.subTest(path=path):
+                source = self.root / path
+                self.write(path, (source.read_text() if source.exists() else "") + "\n// closure edit\n")
+                changed = key()
+                self.assertNotEqual(changed, baseline)
+                baseline = changed
+        for args, changes in (
+            (("--linkage", "static"), {}),
+            (("--build-type", "Debug"), {}),
+            ((), {"CMAKE_OSX_DEPLOYMENT_TARGET": "13.0"}),
+            ((), {"CMAKE_MSVC_RUNTIME_LIBRARY": "MultiThreaded"}),
+            ((), {"CFLAGS": "-g"}),
+        ):
+            with self.subTest(args=args, changes=changes):
+                self.assertNotEqual(key(*args, **changes), baseline)
+        self.make_sdk(marker="2" * 64)
+        self.assertNotEqual(key(), baseline)
+
+    def test_stage1_executable_key_uses_the_selected_bootstrap(self):
+        sdk = self.make_sdk()
+        self.write("bootstrap/stage1_seed.bc", b"seed")
+
+        def key(bootstrap):
+            return self.native_keys(
+                "--llvm-root", str(sdk), "--stage1-bootstrap", bootstrap,
+                environment=self.environment(),
+            )["stage1_exe_action_key"]
+
+        stage0 = key("stage0")
+        seed = key("seed")
+        self.assertNotEqual(stage0, seed)
+        both = self.native_keys(
+            "--llvm-root", str(sdk), "--stage1-seed-fallback", environment=self.environment(),
+        )
+        self.assertEqual(both["stage1_exe_action_key"], stage0)
+        self.assertEqual(both["stage1_seed_exe_action_key"], seed)
+        self.write("bootstrap/stage1_seed.bc", b"new seed")
+        self.assertNotEqual(key("seed"), seed)
+        self.assertEqual(key("stage0"), stage0)
+        lock = self.lock_document()
+        lock["artifacts"]["macos-arm64"]["sha256"] = "f" * 64
+        self.write("bootstrap.lock", json.dumps(lock))
+        self.assertNotEqual(key("stage0"), stage0)
+
+    def test_shared_bridge_key_tracks_bridge_and_link_configuration(self):
+        sdk = self.make_sdk()
+        args = ("--llvm-root", str(sdk), "--linkage", "shared-bridge")
+        environment = self.environment(CMAKE_OSX_DEPLOYMENT_TARGET="13.0")
+
+        def key():
+            return self.native_keys(*args, environment=environment)["bridge_shared_action_key"]
+
+        baseline = key()
+        self.assertRegex(baseline, "^kova-bridge-shared-v1-macos-aarch64-Release-[0-9a-f]{64}$")
+        self.write("runtime/native/runtime.c", "int runtime = 2;\n")
+        self.assertEqual(key(), baseline)
+        for path in (
+            "compiler/backend/llvm/bridge/llvm_bridge.cpp",
+            "compiler/backend/llvm/bridge/llvm_bridge.h",
+            "cmake/KeelSharedLlvmBridge.cmake",
+            "cmake/keel_llvm_bridge.def",
+            "cmake/keel_llvm_bridge.exports",
+            "cmake/keel_llvm_bridge.map",
+        ):
+            with self.subTest(path=path):
+                self.write(path, "new bridge input\n")
+                changed = key()
+                self.assertNotEqual(changed, baseline)
+                baseline = changed
+        environment["CMAKE_OSX_DEPLOYMENT_TARGET"] = "14.0"
+        self.assertNotEqual(key(), baseline)
+        baseline = key()
+        environment["CMAKE_MSVC_RUNTIME_LIBRARY"] = "MultiThreaded"
+        self.assertNotEqual(key(), baseline)
+
+    def test_keel_edits_leave_both_object_keys_identical(self):
+        sdk = self.make_sdk()
+        arguments = ("--llvm-root", str(sdk), "--linkage", "static")
+        environment = self.environment(KOVA_MUSL_SYSROOT="/sdk/sysroot")
+        baseline = self.native_keys(*arguments, environment=environment)
+        self.write("compiler/compiler.keel", "package compiler\n// changed\n")
+        self.write("compiler/another_module.keel", "package another\n")
+        changed = self.native_keys(*arguments, environment=environment)
+        for key in (
+            "object_restore_prefix",
+            "object_action_key",
+            "native_compat_digest",
+            "native_source_digest",
+            "native_inputs",
+            "stage1_toolchain",
+        ):
+            self.assertEqual(baseline[key], changed[key], key)
+        self.assertNotEqual(
+            baseline["stage1_objects_action_key"],
+            changed["stage1_objects_action_key"],
+        )
+
+    def test_native_edits_change_action_key_but_not_restore_prefix(self):
+        sdk = self.make_sdk()
+        arguments = ("--llvm-root", str(sdk), "--linkage", "static")
+        environment = self.environment()
+        baseline = self.native_keys(*arguments, environment=environment)
+        previous = baseline
+        for relative in (
+            "runtime/native/rt_carrier.c",
+            "runtime/abi/include/keel/runtime/cache_fixture.h",
+            "compiler/backend/llvm/bridge/llvm_bridge.cpp",
+            "bootstrap/boot_from_kir.c",
+            "tests/rt_c99/test_rt_carrier_sched.c",
+            "tests/test_llvm_bridge_abi.c",
+        ):
+            with self.subTest(relative=relative):
+                self.write(relative, f"/* {relative} changed */\n")
+                changed = self.native_keys(*arguments, environment=environment)
+                self.assertEqual(
+                    baseline["object_restore_prefix"],
+                    changed["object_restore_prefix"],
+                )
+                self.assertEqual(
+                    baseline["native_compat_digest"],
+                    changed["native_compat_digest"],
+                )
+                self.assertNotEqual(
+                    previous["object_action_key"], changed["object_action_key"]
+                )
+                self.assertNotEqual(
+                    previous["native_source_digest"], changed["native_source_digest"]
+                )
+                previous = changed
+
+    def test_compatibility_inputs_change_restore_prefix(self):
+        sdk = self.make_sdk()
+        arguments = ("--llvm-root", str(sdk), "--linkage", "static")
+        environment = self.environment(KOVA_MUSL_SYSROOT="/sdk/sysroot")
+        baseline = self.native_keys(*arguments, environment=environment)
+
+        default_linkage = self.native_keys(
+            "--llvm-root", str(sdk), "--linkage", "default",
+            environment=environment,
+        )
+        self.assertNotEqual(
+            baseline["object_restore_prefix"],
+            default_linkage["object_restore_prefix"],
+        )
+
+        compiler_changed = self.native_keys(
+            *arguments, environment=self.environment(
+                KOVA_MUSL_SYSROOT="/sdk/sysroot", HOST_CLANG_SHA256="b" * 64,
+            ),
+        )
+        self.assertNotEqual(
+            baseline["object_restore_prefix"],
+            compiler_changed["object_restore_prefix"],
+        )
+
+        musl_changed = self.native_keys(
+            *arguments, environment=self.environment(
+                KOVA_MUSL_SYSROOT="/different/sysroot",
+            ),
+        )
+        self.assertNotEqual(
+            baseline["object_restore_prefix"],
+            musl_changed["object_restore_prefix"],
+        )
+        no_musl = self.native_keys(*arguments, environment=self.environment())
+        self.assertNotEqual(
+            baseline["object_restore_prefix"],
+            no_musl["object_restore_prefix"],
+        )
+
+        previous = no_musl
+        self.make_sdk(metadata={"revision": "metadata-change"})
+        metadata_changed = self.native_keys(*arguments, environment=self.environment())
+        self.assertNotEqual(
+            previous["object_restore_prefix"],
+            metadata_changed["object_restore_prefix"],
+        )
+        previous = metadata_changed
+
+        self.make_sdk(marker="2" * 64, metadata={"revision": "metadata-change"})
+        marker_changed = self.native_keys(*arguments, environment=self.environment())
+        self.assertNotEqual(
+            previous["object_restore_prefix"],
+            marker_changed["object_restore_prefix"],
+        )
+        previous = marker_changed
+
+        self.write(
+            "toolchain-sdk.lock.json",
+            json.dumps({
+                "schema_version": 1,
+                "tag": "llvm-23.1.6-sdk-v2",
+                "llvm_version": "23.1.6",
+                "targets": {},
+            }),
+        )
+        lock_changed = self.native_keys(*arguments, environment=self.environment())
+        self.assertNotEqual(
+            previous["object_restore_prefix"],
+            lock_changed["object_restore_prefix"],
+        )
+        previous = lock_changed
+
+        self.write("CMakeLists.txt", self.cmake_document() + "# cache config\n")
+        config_changed = self.native_keys(*arguments, environment=self.environment())
+        self.assertNotEqual(
+            previous["object_restore_prefix"],
+            config_changed["object_restore_prefix"],
+        )
+        self.assertNotEqual(
+            previous["object_action_key"], config_changed["object_action_key"]
+        )
+
+    def test_exact_keys_include_native_inputs_and_linkage(self):
+        sdk = self.make_sdk()
+        environment = self.environment()
+        static = self.native_keys(
+            "--llvm-root", str(sdk), "--linkage", "static",
+            environment=environment,
+        )
+        default = self.native_keys(
+            "--llvm-root", str(sdk), "--linkage", "default",
+            environment=environment,
+        )
+        for keys in (static, default):
+            self.assertRegex(keys["native_inputs"], r"^[0-9a-f]{64}$")
+            self.assertRegex(keys["stage1_toolchain"], r"^[0-9a-f]{64}$")
+            self.assertEqual(keys["native_inputs"], keys["native_compat_digest"])
+            self.assertEqual(keys["stage1_toolchain"], keys["native_compat_digest"])
+            self.assertTrue(
+                keys["bridge_action_key"].endswith("-" + keys["native_inputs"])
+            )
+            self.assertTrue(
+                keys["runtime_action_key"].endswith("-" + keys["native_inputs"])
+            )
+        self.assertNotEqual(static["stage1_toolchain"], default["stage1_toolchain"])
+        self.assertNotEqual(static["native_inputs"], default["native_inputs"])
+        self.assertNotEqual(static["bridge_action_key"], default["bridge_action_key"])
+        self.assertNotEqual(static["runtime_action_key"], default["runtime_action_key"])
+
+        self.write("runtime/native/rt_carrier.c", "int carrier = 2;\n")
+        after_native_edit = self.native_keys(
+            "--llvm-root", str(sdk), "--linkage", "static",
+            environment=environment,
+        )
+        self.assertEqual(static["stage1_toolchain"], after_native_edit["stage1_toolchain"])
+        self.assertEqual(static["native_inputs"], after_native_edit["native_inputs"])
+        self.assertEqual(
+            static["bridge_action_key"], after_native_edit["bridge_action_key"]
+        )
+        self.assertNotEqual(
+            static["runtime_action_key"], after_native_edit["runtime_action_key"]
+        )
+
+    def test_explain_is_deterministic_and_names_cache_fields(self):
+        sdk = self.make_sdk()
+        environment = {"PATH": os.environ.get("PATH", ""), **self.environment()}
+        command = [
+            "--root", str(self.root),
+            "native-keys", "--os", "macos", "--arch", "aarch64",
+            "--build-type", "Release", "--linkage", "static",
+            "--llvm-root", str(sdk), "--explain",
+        ]
+
+        def run() -> str:
+            with patch.dict(os.environ, environment, clear=True), \
+                    redirect_stdout(io.StringIO()) as output, \
+                    redirect_stderr(io.StringIO()) as error:
+                code = helper.main(command)
+            self.assertEqual(code, 0, error.getvalue())
+            return output.getvalue()
+
+        baseline = run()
+        self.assertEqual(baseline, run())
+        for field in (
+            "mode=static",
+            "object_restore_prefix=",
+            "object_action_key=",
+            "bridge=",
+            "runtime=",
+            "native_compat_digest=",
+            "native_source_digest=",
+            "stage1_toolchain=",
+            "native_inputs=",
+        ):
+            self.assertIn(field, baseline)
+        self.assertNotIn(str(self.root), baseline)
+
+    def test_missing_sdk_metadata_fails_fast(self):
+        sdk = self.make_sdk()
+        (sdk / "sdk-metadata.json").unlink()
+        environment = {"PATH": os.environ.get("PATH", ""), **self.environment()}
+        with patch.dict(os.environ, environment, clear=True), \
+                redirect_stdout(io.StringIO()), \
+                redirect_stderr(io.StringIO()) as error:
+            code = helper.main([
+                "--root", str(self.root),
+                "native-keys", "--os", "macos", "--arch", "aarch64",
+                "--llvm-root", str(sdk), "--linkage", "static",
+            ])
+        self.assertNotEqual(code, 0)
+        self.assertIn("missing SDK metadata", error.getvalue())
+
+    def test_missing_sdk_marker_or_lockfile_fails_fast(self):
+        sdk = self.make_sdk()
+        environment = {"PATH": os.environ.get("PATH", ""), **self.environment()}
+        for relative in ("sdk/.kova-sdk-sha256", "toolchain-sdk.lock.json"):
+            with self.subTest(relative=relative):
+                path = self.root / relative
+                original = path.read_bytes()
+                path.unlink()
+                with patch.dict(os.environ, environment, clear=True), \
+                        redirect_stdout(io.StringIO()), \
+                        redirect_stderr(io.StringIO()) as error:
+                    code = helper.main([
+                        "--root", str(self.root),
+                        "native-keys", "--os", "macos", "--arch", "aarch64",
+                        "--llvm-root", str(sdk), "--linkage", "static",
+                    ])
+                self.assertNotEqual(code, 0)
+                self.assertIn("missing", error.getvalue())
+                path.write_bytes(original)
 
 
 class CacheStatsTests(unittest.TestCase):
@@ -418,6 +849,24 @@ class ArtifactFixture(RepositoryFixture):
 
 
 class RoundTripTests(ArtifactFixture):
+    def test_shared_bridge_bundles_round_trip(self):
+        platforms = (
+            ("macos", "libkeel_llvm_bridge.dylib", None),
+            ("linux", "libkeel_llvm_bridge.so", None),
+            ("windows", "keel_llvm_bridge.dll", "keel_llvm_bridge.lib"),
+        )
+        for os_name, library, implib in platforms:
+            with self.subTest(os_name=os_name):
+                self.artifact(library, b"shared bridge")
+                expected = {"bridge_lib": (self.destination / library).as_posix()}
+                if implib:
+                    self.artifact(implib, b"import library")
+                    expected["bridge_implib"] = (self.destination / implib).as_posix()
+                self.assertEqual(self.stage_restore("bridge-shared", os_name), expected)
+                self.assertEqual((self.destination / library).read_bytes(), b"shared bridge")
+                if implib:
+                    self.assertEqual((self.destination / implib).read_bytes(), b"import library")
+
     def test_runtime_core_archive_and_inputs_round_trip(self):
         # CMake uses the .a name on Windows as well as on POSIX.
         archive, inputs = helper.RUNTIME_CORE_FILES
@@ -444,7 +893,7 @@ class RoundTripTests(ArtifactFixture):
                 for relative in paths:
                     self.assertEqual((self.destination / Path(relative).name).read_bytes(), relative.encode())
         self.assertCountEqual((path.name for path in self.destination.iterdir()),
-                              ("kova.o", "keelc-stage2.a", "stage1-tests.a"))
+                              ("kova.o", "kova-stage2.a", "stage1-tests.a"))
 
     def test_posix_layers_round_trip(self):
         for layer in ("bridge", "runtime", "compiler"):
@@ -558,7 +1007,128 @@ class RoundTripTests(ArtifactFixture):
         )
 
 
+class Stage1ExecutableTests(ArtifactFixture):
+    def setUp(self):
+        super().setUp()
+        probe = patch.object(helper.subprocess, "run")
+        self.probe = probe.start()
+        self.addCleanup(probe.stop)
+        self.probe.side_effect = lambda args, **kwargs: subprocess.CompletedProcess(
+            args, 0 if args[1] == "--version" else 69, stdout=b"kova 0.4.5",
+        )
+
+    def stage(self, os_name, bridge_key):
+        compiler, *sidecars = helper.stage1_exe_files(os_name, bridge_key)
+        self.artifact(f"stage1-bin/{compiler}", b"compiler", executable=True)
+        for sidecar in sidecars:
+            self.artifact(sidecar, sidecar.encode())
+        self.artifact("libkeel_rt.a", b"runtime")
+        self.artifact("libkova_rt_core.a", b"runtime core")
+        self.artifact("std/io.keel", b"stdlib")
+        return helper.stage_layer(
+            "stage1-exe", self.build, self.cache, self.key, os_name, bridge_key=bridge_key,
+        )
+
+    def restore(self, os_name="macos", bridge_key="bridge-key"):
+        return helper.restore_layer(
+            "stage1-exe", self.cache, self.destination, self.key, None,
+            os_name=os_name, bridge_key=bridge_key,
+        )
+
+    def test_bundle_inventory_digests_and_probes_in_each_mode(self):
+        for os_name in helper.OS_VALUES:
+            for bridge_key in ("", "bridge-key"):
+                with self.subTest(os=os_name, bridge=bridge_key):
+                    shutil.rmtree(self.destination, ignore_errors=True)
+                    self.probe.reset_mock()
+                    manifest = self.stage(os_name, bridge_key)
+                    restored = self.restore(os_name, bridge_key)
+                    compiler, *sidecars = helper.stage1_exe_files(os_name, bridge_key)
+                    self.assertEqual(manifest["schema"], helper.MANIFEST_SCHEMA)
+                    self.assertEqual(manifest["key"], self.key)
+                    self.assertEqual(manifest["bridge_key"], bridge_key)
+                    self.assertEqual({p.name for p in self.cache.iterdir()}, {
+                        helper.MANIFEST_NAME, compiler, *sidecars,
+                    })
+                    self.assertEqual({p.name for p in self.destination.iterdir()}, {compiler, *sidecars})
+                    self.assertEqual(Path(restored["stage1_compiler"]), self.destination / compiler)
+                    if sidecars:
+                        self.assertEqual(Path(restored["bridge_lib"]), self.destination / sidecars[0])
+                        self.assertEqual(Path(restored["stage1_bridge_dir"]), self.destination)
+                        if len(sidecars) == 2:
+                            self.assertEqual(Path(restored["bridge_implib"]), self.destination / sidecars[1])
+                    for record in manifest["files"]:
+                        self.assertEqual(record["sha256"], helper.sha256_file(self.destination / record["path"]))
+                    self.assertEqual(self.probe.call_count, 4)
+                    for offset, directory in enumerate((self.cache, self.destination)):
+                        version, worker = self.probe.call_args_list[offset * 2:offset * 2 + 2]
+                        for call in (version, worker):
+                            self.assertEqual(call.kwargs["cwd"], directory)
+                            self.assertEqual(call.kwargs["timeout"], 15)
+                        self.assertEqual(version.args[0][1:], ["--version"])
+                        self.assertEqual(worker.args[0][1:], ["__internal_llvm_worker", "missing-worker-request"])
+
+    def test_restore_fails_closed_on_mismatch_corruption_and_missing_sidecars(self):
+        manifest = self.stage("macos", "bridge-key")
+        manifest_path = self.cache / helper.MANIFEST_NAME
+        for field in ("schema", "key", "bridge_key"):
+            with self.subTest(field=field):
+                helper.atomic_json(manifest_path, {**manifest, field: "wrong"})
+                with self.assertRaises(helper.CacheError):
+                    self.restore()
+        helper.atomic_json(manifest_path, manifest)
+        for name in ("kova", "libkeel_llvm_bridge.dylib"):
+            with self.subTest(file=name):
+                path = self.cache / name
+                contents = path.read_bytes()
+                path.write_bytes(b"x" * len(contents))
+                with self.assertRaisesRegex(helper.CacheError, "SHA-256"):
+                    self.restore()
+                path.write_bytes(contents)
+        (self.cache / "libkeel_rt.a").touch()
+        with self.assertRaisesRegex(helper.CacheError, "inventory"):
+            self.restore()
+        (self.cache / "libkeel_rt.a").unlink()
+        (self.cache / "libkeel_llvm_bridge.dylib").unlink()
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(helper.main([
+                "restore", "--layer", "stage1-exe", "--os", "macos",
+                "--bridge-key", "bridge-key", "--key", self.key,
+                "--cache-dir", str(self.cache), "--dest-dir", str(self.destination),
+            ]), 0)
+        self.assertIn("hit=false", output.getvalue())
+        self.assertNotIn("stage1_compiler=", output.getvalue())
+        self.assertFalse(self.destination.exists())
+
+    def test_failed_probe_prevents_staging_and_restoring(self):
+        self.probe.side_effect = subprocess.TimeoutExpired(["kova"], 15)
+        with self.assertRaisesRegex(helper.CacheError, "TimeoutExpired"):
+            self.stage("macos", "bridge-key")
+        self.assertFalse((self.cache / helper.MANIFEST_NAME).exists())
+        self.probe.side_effect = [
+            subprocess.CompletedProcess([], 0, stdout=b"kova 0.4.5"),
+            subprocess.CompletedProcess([], 69),
+            subprocess.CompletedProcess([], 0, stdout=b"kova 0.4.5"),
+            subprocess.CompletedProcess([], 1),
+        ]
+        self.stage("macos", "bridge-key")
+        with self.assertRaisesRegex(helper.CacheError, "exit 1, expected 69"):
+            self.restore()
+
+
 class VerificationTests(ArtifactFixture):
+    def test_incomplete_windows_shared_bridge_bundle_is_rejected(self):
+        self.artifact("keel_llvm_bridge.dll", b"shared bridge")
+        with self.assertRaisesRegex(helper.CacheError, "keel_llvm_bridge.lib"):
+            helper.stage_layer("bridge-shared", self.build, self.cache, self.key, "windows")
+        self.artifact("keel_llvm_bridge.lib", b"import library")
+        manifest = helper.stage_layer("bridge-shared", self.build, self.cache, self.key, "windows")
+        manifest["files"].pop()
+        helper.atomic_json(self.cache / helper.MANIFEST_NAME, manifest)
+        with self.assertRaisesRegex(helper.CacheError, "complete shared bridge bundle"):
+            helper.restore_layer("bridge-shared", self.cache, self.destination, self.key, None)
+        self.assertFalse(self.destination.exists())
+
     def test_tampered_file_is_a_clean_miss(self):
         self.make_layer("bridge", "linux")
         helper.stage_layer("bridge", self.build, self.cache, self.key, "linux")

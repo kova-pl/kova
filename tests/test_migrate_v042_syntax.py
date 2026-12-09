@@ -65,9 +65,9 @@ class MigrationTests(unittest.TestCase):
                      'let Some(orelse_payload_3) = maybe else { return -1 }; '
                      'let mut other: i64 = orelse_payload_3; use(value, other)\n')
     def test_typed_mutable_orelse_passes_stage1_check(self):
-        compiler = os.environ.get('KEELC')
+        compiler = os.environ.get('KOVA')
         if not compiler:
-            self.skipTest('set KEELC to run the Stage 1 check')
+            self.skipTest('set KOVA to run the Stage 1 check')
         source = ('fn f(value: i64) -> i64 {\n'
                   '    let mut checked: i64 = value.checked_add(1) orelse { return -1 }\n'
                   '    let mut _: i64 = value.checked_add(2) orelse { return -2 }; checked += 2\n'

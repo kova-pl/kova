@@ -175,10 +175,6 @@ sys.exit(0)
             root.type = tarfile.DIRTYPE
             root.mode = 0o755
             package.addfile(root)
-            binary = tarfile.TarInfo(f"kova-{target}/bin/keelc{suffix}")
-            binary.size = len(payload)
-            binary.mode = 0o755
-            package.addfile(binary, io.BytesIO(payload))
             kova = tarfile.TarInfo(f"kova-{target}/bin/kova{suffix}")
             kova.size = len(payload)
             kova.mode = 0o755
@@ -230,11 +226,25 @@ class LockTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         document = json.loads((ROOT / "bootstrap.lock").read_text())
-        self.assertEqual(document["stage0_version"], "v0.4.3")
-        for target in ("macos-arm64", "linux-x86_64", "linux-aarch64", "windows-x86_64"):
+        stage0_version = document["stage0_version"]
+        self.assertEqual(stage0_version, "v0.4.5-nightly.20261209")
+        self.assertEqual(document["channel"], "preview")
+        self.assertEqual(document["release_tag"], stage0_version)
+        self.assertEqual(
+            document["commit"], "27b72bfbb8c4d8a6cf98512e215fb0d0be124df2"
+        )
+        self.assertTrue(document["linux_static_bootstrap_compatible"])
+        expected_digests = {
+            "macos-arm64": "92b69665ae2ace1a11069ae67bef2df6156ac152fae611bda765d7152485504c",
+            "linux-x86_64": "2eacb7db2e3db375f8bf9339500d80173102b880ace97d9abca02802094a3967",
+            "linux-aarch64": "154874cb9f9b6877c5cbbe4b0ed78bdd6bef501ddd62f1add349a7b29c4a7d70",
+            "windows-x86_64": "5fce11b22aba6c18b7f680c614dc2e767969b15be396e894288c50cfc8181192",
+        }
+        for target, digest in expected_digests.items():
             self.assertRegex(document["artifacts"][target]["sha256"], r"^[0-9a-f]{64}$")
+            self.assertEqual(document["artifacts"][target]["sha256"], digest)
             self.assertTrue(document["artifacts"][target]["url"].startswith(
-                "https://github.com/kova-pl/kova/releases/download/v0.4.3/"
+                f"https://github.com/kova-pl/kova/releases/download/{stage0_version}/"
             ))
 
 
@@ -251,7 +261,8 @@ class Stage0Tests(Fixture):
         self.stage0_archive()
         result = self.cli("ensure-stage0")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("keelc=", result.stdout)
+        self.assertIn("compiler=", result.stdout)
+        self.assertIn("kova=", result.stdout)
         lock = kova_dev.load_lock(self.root)
         compiler = kova_dev.stage0_path(self.cache, lock, kova_dev.host_target())
         self.assertIsNotNone(compiler)
@@ -271,7 +282,7 @@ class Stage0Tests(Fixture):
         self.assertIn("--offline", result.stderr)
 
     def test_stage0_override(self):
-        compiler = self.write_bin("custom-keelc", "#!" + sys.executable + "\nprint('custom')\n")
+        compiler = self.write_bin("custom-kova", "#!" + sys.executable + "\nprint('custom')\n")
         environment = {**self.environment(), "KOVA_STAGE0": str(compiler)}
         result = subprocess.run(
             [sys.executable, "-B", str(SCRIPT), "--root", str(self.root),
@@ -283,7 +294,7 @@ class Stage0Tests(Fixture):
 
     def test_status_reports_cached_stage0_not_override(self):
         compiler = self.write_bin(
-            "custom-keelc", "#!" + sys.executable + "\nprint('custom')\n"
+            "custom-kova", "#!" + sys.executable + "\nprint('custom')\n"
         )
         environment = {**self.environment(), "KOVA_STAGE0": str(compiler)}
         result = subprocess.run(
@@ -745,7 +756,7 @@ class CleanTests(Fixture):
         for index, key in enumerate(keys):
             kova_dev.publish_slot(
                 self.cache, "compiler", key,
-                [(self.write(f"artifact-{index}.keel", "artifact"), "keelc")],
+                [(self.write(f"artifact-{index}.keel", "artifact"), "kova")],
             )
             metadata = self.cache / "compiler" / key / kova_dev.METADATA
             document = json.loads(metadata.read_text())

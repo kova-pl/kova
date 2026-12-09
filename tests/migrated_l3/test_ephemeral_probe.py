@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Black-box migration of tests/test_ephemeral_probe.cpp.
 
-Public entry points are ``keelc run --probe`` and ``keelc test --probe`` for
+Public entry points are ``kova run --probe`` and ``kova test --probe`` for
 source probes, plus ``check --emit-sema-json`` and ``check --emit-bmeta`` for
 the snapshot branch.  Each case owns a temporary project and cache directory.
 
@@ -26,7 +26,7 @@ STAGE0_BMETA = None
 
 
 def resolve_compiler(value=None):
-    value = value or os.environ.get("KEELC")
+    value = value or os.environ.get("KOVA")
     candidates = (Path(value),) if value else (
         ROOT / "build/macos-arm64-release/kova",
         ROOT / "build/macos-arm64-debug/kova",
@@ -41,7 +41,7 @@ def resolve_compiler(value=None):
             return candidate.resolve()
     if value:
         raise ValueError(f"compiler path is missing or non-executable: {value}")
-    raise ValueError("kova not found; pass a compiler path, set KEELC, or build the preset")
+    raise ValueError("kova not found; pass a compiler path, set KOVA, or build the preset")
 
 
 def run(command, cwd, env, timeout=180):
@@ -662,7 +662,7 @@ def main():
     global COMPILER, STAGE0_BMETA
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("compiler", nargs="?", type=Path,
-                        help="self-hosted kova (default: KEELC or build/macos-arm64-release/kova)")
+                        help="self-hosted kova (default: KOVA or build/macos-arm64-release/kova)")
     parser.add_argument("--stage0-bmeta", type=Path, help="Stage-0 bmeta emitted for the fixture")
     args, remaining = parser.parse_known_args()
     try:

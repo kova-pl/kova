@@ -8,9 +8,9 @@ import sys
 import xml.etree.ElementTree as ET
 
 
-NAME = "obsd_mtls_tests"
-COMPLETION = f"{NAME}: authenticated control and rejection checks passed"
-RUNNER = Path(__file__).with_name("run_tests.py").resolve()
+NAME = "kova_obsd_windows_mtls_gate"
+COMPLETION = "obsd_mtls_tests: authenticated control and rejection checks passed"
+RUNNER = (Path(__file__).resolve().parents[1] / "dwu/054/run_tests.py").resolve()
 
 
 def check_inventory(tests, require_windows=False):

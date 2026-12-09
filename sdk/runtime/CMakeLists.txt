@@ -96,7 +96,7 @@ install(FILES "${_keel_sdk_pairing}"
 
 if(NOT CMAKE_CROSSCOMPILING)
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
-    add_test(NAME keelc_runtime_sdk_installed
+    add_test(NAME kova_runtime_sdk_installed
         COMMAND "${Python3_EXECUTABLE}" "${_keel_sdk_root}/tests/dwu/021/run_tests.py"
             --build-dir "${CMAKE_BINARY_DIR}" --config "$<CONFIG>"
             --cmake "${CMAKE_COMMAND}" --cc "${CMAKE_C_COMPILER}"
@@ -105,12 +105,12 @@ if(NOT CMAKE_CROSSCOMPILING)
             --include-dir "${CMAKE_INSTALL_INCLUDEDIR}"
             --package-dir "${_keel_sdk_cmake_dir}"
             --archive-path "${CMAKE_INSTALL_LIBDIR}/$<TARGET_FILE_NAME:keel_runtime_sdk>")
-    set_tests_properties(keelc_runtime_sdk_installed PROPERTIES
+    set_tests_properties(kova_runtime_sdk_installed PROPERTIES
         LABELS "runtime;sdk;dwu-021" TIMEOUT 120)
-    add_test(NAME keelc_runtime_sdk_pairing
+    add_test(NAME kova_runtime_sdk_pairing
         COMMAND "${Python3_EXECUTABLE}" -B "${_keel_sdk_root}/tests/dwu/021/test_pairing.py"
             --cmake "${CMAKE_COMMAND}" --cc "${CMAKE_C_COMPILER}"
             --arch "${CMAKE_OSX_ARCHITECTURES}" --sysroot "${CMAKE_OSX_SYSROOT}")
-    set_tests_properties(keelc_runtime_sdk_pairing PROPERTIES
+    set_tests_properties(kova_runtime_sdk_pairing PROPERTIES
         LABELS "runtime;sdk;dwu-021" TIMEOUT 120)
 endif()

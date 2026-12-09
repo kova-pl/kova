@@ -70,15 +70,15 @@ class ContractTests(unittest.TestCase):
         for target in verify.REQUIRED_TARGETS:
             descriptor = verify.load_json(ROOT / "targets" / f"{target}.json")
             for banner, passes in (
-                ("keelc 0.5.0", True),
-                ("keelc 0.6.0", True),
-                ("keelc 0.10.0 (stage1 self-hosted)", True),
-                ("keelc 1.0.0-rc.1+test (stage1 self-hosted)", True),
-                ("keelc 0.5.0+build.1", True),
-                ("keelc 0.5.0-rc.1", False),
-                ("keelc 0.4.99 (stage1 self-hosted)", False),
-                ("keelc 00.5.0", False),
-                ("keelc 0.6.0-rc.01", False),
+                ("kova 0.5.0", True),
+                ("kova 0.6.0", True),
+                ("kova 0.10.0 (stage1 self-hosted)", True),
+                ("kova 1.0.0-rc.1+test (stage1 self-hosted)", True),
+                ("kova 0.5.0+build.1", True),
+                ("kova 0.5.0-rc.1", False),
+                ("kova 0.4.99 (stage1 self-hosted)", False),
+                ("kova 00.5.0", False),
+                ("kova 0.6.0-rc.01", False),
                 ("other 0.6.0", False),
             ):
                 with self.subTest(target=target, banner=banner):
