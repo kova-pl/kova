@@ -387,25 +387,30 @@ pub fn hws_base_inputs(target: String, compiler: String, runtime_dir: String) ->
     if arch == "" { return Err(missing) }
     let compiler_dir = path_dirname(hps_path(compiler))
     let micro = hws_archive("libkeel_rt_micro_" + arch + "_pic.a", compiler_dir, runtime_dir)
-    let modular = micro != ""
-    let core = if modular { micro } else { hws_archive("libkeel_rt_core_" + arch + ".a", compiler_dir, runtime_dir) }
-    if core == "" { return Err(missing) }
+    // Compiler builtins and portable math/crypto are linked on demand by each chunk.
+    let math = hws_archive("libkeel_rt_math_" + arch + "_pic.a", compiler_dir, runtime_dir)
+    let required = ["gc", "collections", "bytes", "err", "json", "debug", "task"]
     let packages = HashMap[String, String].new()
     let mut complete = false
     defer { if !complete { packages.destroy() } }
-    let mut material = "keel-wasm-abi.v12\n" + target + "\n" +
-        (if modular { "modular\n" } else { "legacy\n" }) + (try hws_file_digest(core))
+    let mut modular = micro != "" && math != ""
     if modular {
-        for name in ["gc", "collections", "bytes", "err", "json", "debug", "task"] {
+        for name in required {
             let archive = hws_archive("libkeel_rt_" + name + "_" + arch + "_pic.a", compiler_dir, runtime_dir)
-            if archive != "" {
-                material = material + name + (try hws_file_digest(archive))
-                packages.insert(name, archive)
-            }
+            if archive == "" { modular = false; break }
+            packages.insert(name, archive)
         }
     }
-    // PIC application modules link their arithmetic helpers and crypto operators on demand.
-    let math = hws_archive("libkeel_rt_math_" + arch + "_pic.a", compiler_dir, runtime_dir)
+    if !modular { packages.clear() }
+    let core = if modular { micro } else { hws_archive("libkeel_rt_core_" + arch + ".a", compiler_dir, runtime_dir) }
+    if core == "" { return Err(missing) }
+    let mut material = "keel-wasm-abi.v12\n" + target + "\n" +
+        (if modular { "modular\n" } else { "legacy\n" }) + (try hws_file_digest(core))
+    for name in required {
+        if let Some(archive) = packages.get(name) {
+            material = material + name + (try hws_file_digest(archive))
+        }
+    }
     if math != "" { material = material + "math" + (try hws_file_digest(math)) }
     complete = true
     return Ok(HwsBaseInputs { target: target, abi: blake3_hex(material), core: core, packages: packages,
@@ -500,6 +505,7 @@ pub struct HwsTraceRequest {
     pub symbols: HwsTraceSymbols, pub scratch: String, pub baseline: String,
 }
 pub struct HwsBackend {
+    gc_queue: Option[HostCacheGcQueue] = None,
     pub runtime_dir: String,
     pub verify_sources: Option[fn(HwsVerifyRequest) -> String],
     pub infer_chunk_abi: Option[fn(HwsBuildRequest, HwsChunkPlan) -> Result[HwsAbiEvidence, String]],
@@ -693,7 +699,7 @@ fn hws_snapshot_packages(request: HwsBuildRequest, base: HwsBaseInputs, trace: H
         if hws_is_base(name) { continue }
         let Some(existing) = packages.get(name) else { continue }
         let mut package = existing
-        hws_set_field(package.sources, "@frontend", "stage1.v2", false)
+        hws_set_field(package.sources, "@frontend", "stage1.v3", false)
         if request.wasm_debug { hws_set_field(package.sources, "@wasm-debug", "1", false) }
         for pack in packs { package.eager_imports.push(pack) }
         if name == "std.crypto" && base.math == "" { return Err("missing WASM archive for " + name) }
@@ -746,11 +752,12 @@ fn hws_write_bytes(path: String, bytes: Bytes) -> Result[void, String] {
     return fs.write_bytes_atomic(file, bytes)
 }
 
-fn hws_link_cached(root: String, request: HwsLinkRequest, linker: fn(HwsLinkRequest) -> Result[Bytes, String]) -> Result[Bytes, String] {
+fn hws_link_cached(root: String, request: HwsLinkRequest, linker: fn(HwsLinkRequest) -> Result[Bytes, String],
+    queue: Option[HostCacheGcQueue]) -> Result[Bytes, String] {
     let name = request.chunk.package.name
     let cached = try hac_cached_wasm_chunk(hac_cache_layout(root), HacWasmChunk { name: name, key: request.chunk.key },
         HacCacheLock { acquire: hac_lock_file, release: hac_unlock_file },
-        |_chunk: HacWasmChunk| { return linker(request) })
+        |_chunk: HacWasmChunk| { return linker(request) }, queue)
     if unsafe { keel_env_get("KEEL_DEBUG_WASM_CACHE") } != "" {
         let _written = stage1_stderr("[wasm-cache] " + (if cached.hit { "hit " } else { "miss " }) + name + "\n")
     }
@@ -786,7 +793,8 @@ fn hws_emit_chunks(request: HwsBuildRequest, base: HwsBaseInputs, plan: HwsChunk
         let chunk = hws_chunk(plan, name)
         if chunk.external { continue }
         let cache = if chunk.layer == 3 { local } else { global_cache }
-        let bytes = try hws_link_cached(cache, HwsLinkRequest { build: request, base: base, plan: plan, chunk: chunk, scratch: scratch }, link)
+        let bytes = try hws_link_cached(cache, HwsLinkRequest { build: request, base: base, plan: plan, chunk: chunk, scratch: scratch },
+            link, backend.gc_queue)
         defer bytes.destroy()
         hws_write_bytes(path_join(destination, chunk.url), bytes) catch {
             return Err("cannot materialize WASM chunk `" + chunk.url + "`")

@@ -83,7 +83,7 @@ try {
         & python (Join-Path $root 'scripts/build_sysroot_stubs.py') --output-dir (Join-Path $lib 'sysroot') --target windows-x86_64
         if ($LASTEXITCODE -ne 0) { throw "Failed to populate Windows sysroot stubs ($LASTEXITCODE)." }
     }
-    foreach ($asset in @('std', 'x', 'README.md', 'LICENSE', 'LICENSE-APACHE', 'LICENSE-MIT')) {
+    foreach ($asset in @('core', 'std', 'x', 'README.md', 'LICENSE', 'LICENSE-APACHE', 'LICENSE-MIT')) {
         $assetPath = Join-Path $root $asset
         if (Test-Path -LiteralPath $assetPath) {
             Copy-Item -LiteralPath $assetPath -Destination $package -Recurse
@@ -167,6 +167,7 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "Package smoke offline fetch failed ($LASTEXITCODE)." }
         @'
 package smoke
+import std.mem
 import std.sync
 
 pub fn main() -> i64 {
@@ -188,15 +189,17 @@ pub fn main() -> i64 {
         if ($LASTEXITCODE -ne 0 -or $snapshot.schema_version -ne 1 -or $snapshot.diagnostics.Count -ne 0) {
             throw 'Package smoke semantic check failed.'
         }
-        $bundledSync = [IO.Path]::GetFullPath((Join-Path $unpacked "$name/std/sync/sync.keel"))
         $sourceDir = Join-Path $clean 'smoke/src'
-        $bundledFile = $snapshot.files | Where-Object {
+        $resolvedFiles = $snapshot.files | ForEach-Object {
             $path = $_.path
             if (-not [IO.Path]::IsPathRooted($path)) { $path = Join-Path $sourceDir $path }
-            [IO.Path]::GetFullPath($path) -eq $bundledSync
+            [IO.Path]::GetFullPath($path)
         }
-        if (-not $bundledFile) {
-            throw "Package smoke expected bundled $bundledSync in the semantic snapshot."
+        foreach ($path in @('std/sync/sync.keel', 'core/obs/ledger.keel')) {
+            $bundled = [IO.Path]::GetFullPath((Join-Path $unpacked "$name/$path"))
+            if ($bundled -notin $resolvedFiles) {
+                throw "Package smoke expected bundled $bundled in the semantic snapshot."
+            }
         }
         & node (Join-Path $root 'editors/vscode/test_lsp_stdio.mjs') $compiler
         if ($LASTEXITCODE -ne 0) { throw "Package smoke LSP failed ($LASTEXITCODE)." }

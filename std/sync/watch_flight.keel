@@ -5,11 +5,9 @@ package std.sync
 import locks
 
 import std.collections.{HashMap, Vec}
-import std.internal.rt.{keel_sync_mutex_lock}
 
 extern "c" fn keel_cancel_shield_enter(timeout_ns: u64) -> u64
 extern "c" fn keel_cancel_shield_leave(previous_deadline_ns: u64) -> void
-extern "c" fn keel_comutex_try_lock(mutex: i64) -> bool
 extern "c" fn keel_coro_yield() -> void
 
 pub struct WatchUpdate[T] {
@@ -209,15 +207,14 @@ impl[V] SingleFlight[V] {
     }
 
     fn lock_for_cleanup(self) -> void {
-        let handle = self.gate.handle.raw()
         let previous = unsafe { keel_cancel_shield_enter(18446744073709551615) }
-        let status = unsafe { keel_sync_mutex_lock(handle) }
+        let locked = self.gate.lock_status()
         unsafe { keel_cancel_shield_leave(previous) }
-        if status == 1 { return }
+        if locked { return }
 
         // An enclosing shield deadline can still expire. Registered callers
         // must finish updating their entry even if a blocking lock fails.
-        while !unsafe { keel_comutex_try_lock(handle) } {
+        while !self.gate.try_lock() {
             unsafe { keel_coro_yield() }
         }
     }

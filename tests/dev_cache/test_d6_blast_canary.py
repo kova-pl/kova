@@ -34,7 +34,7 @@ class TestD6BlastDiffAndShadowCanary(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=str(EXEC_TMP_ROOT), prefix="kov920_full_pkg_") as tmp:
             pkg_dir = Path(tmp)
             for mod_file in (REPO_ROOT / "compiler/dev_cache").glob("*.keel"):
-                shutil.copy2(mod_file, pkg_dir / mod_file.name)
+                (pkg_dir / mod_file.name).symlink_to(mod_file)
             test_files = sorted((REPO_ROOT / "tests/dev_cache").glob("*.keel"))
             self.assertGreaterEqual(len(test_files), 6)
             for tf in test_files:

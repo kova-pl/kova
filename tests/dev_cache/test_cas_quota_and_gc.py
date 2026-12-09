@@ -27,7 +27,7 @@ class TestCasQuotaAndGcModel(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=EXEC_TMP_ROOT, prefix="w3_quota_") as tmp:
             pkg = Path(tmp)
             for name in ("cas_gc_quota.keel", "cas_singleflight.keel"):
-                shutil.copy2(REPO_ROOT / "compiler/dev_cache" / name, pkg / name)
+                (pkg / name).symlink_to(REPO_ROOT / "compiler/dev_cache" / name)
             shutil.copy2(
                 REPO_ROOT / "tests/dev_cache/test_cas_quota_and_gc.keel",
                 pkg / "test_cas_quota_and_gc.keel",

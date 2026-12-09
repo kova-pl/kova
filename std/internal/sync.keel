@@ -1,0 +1,80 @@
+//! Runtime-backed cooperative mutex and task-share handle bindings.
+
+package std.internal.sync
+
+import std.internal.rt.{keel_sync_mutex_create, keel_sync_mutex_lock}
+import std.internal.rt.{keel_sync_mutex_unlock, keel_sync_mutex_destroy}
+import std.internal.rt.{keel_task_ambient_cancel}
+
+extern "C" fn keel_comutex_lock(mutex: i64, cancel: *mut void, deadline_ns: i64) -> i32
+extern "C" fn keel_comutex_try_lock(mutex: i64) -> bool
+
+// Kind arguments match KEEL_SYNC_SHARE_* in rt_keel_abi.h.
+extern "C" fn keel_sync_export_handle(handle: i64, kind: i64) -> i64
+pub extern "C" fn keel_sync_import_handle(token: i64, kind: i64) -> i64
+
+pub fn share_for_task(handle: i64, kind: i64) -> i64 {
+    let token = unsafe { keel_sync_export_handle(handle, kind) }
+    assert_eq(if token != 0 { 1 } else { 0 }, 1)
+    return token
+}
+
+pub struct CoMutex {
+    handle: i64,
+    owned: bool,
+}
+
+impl CoMutex {
+    pub fn create() -> CoMutex {
+        let handle = unsafe { keel_sync_mutex_create() }
+        assert_eq(if handle != 0 { 1 } else { 0 }, 1)
+        return CoMutex { handle: handle, owned: true }
+    }
+
+    pub fn try_create() -> Option[CoMutex] {
+        let handle = unsafe { keel_sync_mutex_create() }
+        if handle == 0 { return None }
+        return Some(CoMutex { handle: handle, owned: true })
+    }
+
+    pub fn task_arg(self) -> i64 {
+        return share_for_task(self.handle, 2)
+    }
+
+    pub fn from_task_arg(token: i64) -> Option[CoMutex] {
+        let handle = unsafe { keel_sync_import_handle(token, 2) }
+        if handle == 0 {
+            return None
+        }
+        return Some(CoMutex { handle: handle, owned: false })
+    }
+
+    // Lock acquisition is uncancellable. Pair it with unlock.
+    pub fn lock(self) -> void {
+        assert(self.lock_status())
+    }
+
+    pub fn lock_status(self) -> bool {
+        return unsafe { keel_sync_mutex_lock(self.handle) } == 1
+    }
+
+    pub fn try_lock(self) -> bool {
+        return unsafe { keel_comutex_try_lock(self.handle) }
+    }
+
+    pub fn lock_cancellable(self) -> bool {
+        let status = unsafe { keel_comutex_lock(self.handle, keel_task_ambient_cancel(), 0) }
+        if status == 2 || status == 3 { return false }
+        assert_eq(status, 1)
+        return true
+    }
+
+    pub fn unlock(self) -> void {
+        unsafe { keel_sync_mutex_unlock(self.handle) }
+    }
+
+    pub fn destroy(self) -> void {
+        assert_eq(if self.owned { 1 } else { 0 }, 1)
+        unsafe { keel_sync_mutex_destroy(self.handle) }
+    }
+}

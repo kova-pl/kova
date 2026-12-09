@@ -48,23 +48,27 @@ class TestWave1ToWave3Kov1314To1327(unittest.TestCase):
 
     def test_wave2_kov_1314_1315_1318_1319_runtime_and_std_obs(self) -> None:
         obs_stub = (ROOT / "runtime/native/rt_obs_stub.c").read_text()
+        flight_recorder = (ROOT / "runtime/obs/flight_recorder.inc").read_text()
+        flight_watchdog = (ROOT / "runtime/obs/flight_watchdog.inc").read_text()
+        rt_core = (ROOT / "runtime/native/rt_core.c").read_text()
         rt_sl = (ROOT / "runtime/native/rt_stackless.c").read_text()
         host_sampler = (ROOT / "runtime/obs/host_sampler_linux.keel").read_text()
         wait_core = (ROOT / "runtime/sync/wait_core.keel").read_text()
         wait_abi = (ROOT / "runtime/sync/wait_core_exports.keel").read_text()
-        task_env = (ROOT / "runtime/obs/task_envelope.keel").read_text()
+        task_env = (ROOT / "runtime/obs/task_context.keel").read_text()
         wasm_core = (ROOT / "runtime/native/rt_wasm_core.c").read_text()
         std_obs = (ROOT / "std/obs/obs.keel").read_text()
 
         # KOV-1314
-        self.assertIn("posix_fallocate", obs_stub)
-        self.assertIn("KEEL_OBS_RECOVERY_RUNNING_SNAPSHOT", obs_stub)
-        self.assertIn("keel_obs_shm_oob_read_ro", obs_stub)
-        self.assertIn("KEEL_OBS_TRAP_ARITH_OVERFLOW", obs_stub)
+        self.assertIn('#include "../obs/flight_recorder.inc"', obs_stub)
+        self.assertIn("posix_fallocate", flight_recorder)
+        self.assertIn("KEEL_OBS_RECOVERY_RUNNING_SNAPSHOT", flight_recorder)
+        self.assertIn("keel_obs_shm_oob_read_ro", flight_recorder)
+        self.assertIn("KEEL_OBS_TRAP_ARITH_OVERFLOW", rt_core)
 
         # KOV-1315 (including E0925 zero-std check on runtime/obs/host_sampler_linux.keel)
         self.assertIn("keel_sl_heartbeat_flatten_sites", rt_sl)
-        self.assertIn("keel_sl_watchdog_classify", rt_sl)
+        self.assertIn("flight_classify", flight_watchdog)
         self.assertNotIn("import std.", host_sampler)
         self.assertIn("pub fn classify_worker_stall(", host_sampler)
 
@@ -87,7 +91,7 @@ class TestWave1ToWave3Kov1314To1327(unittest.TestCase):
         permit_pool = (ROOT / "std/sync/permit_pool.keel").read_text()
         foreign_lease = (ROOT / "std/mem/foreign_lease.keel").read_text()
         progress = (ROOT / "std/diag/progress.keel").read_text()
-        narrow_cap = (ROOT / "std/diag/narrow_cap.keel").read_text()
+        narrow_cap = (ROOT / "std/sync/narrow_cap.keel").read_text()
 
         self.assertIn("pub struct ByteBoundedChannel[T]", byte_ch)
         self.assertIn("@must_use", byte_ch)

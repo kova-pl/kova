@@ -43,7 +43,7 @@ class TestD7PipelineWiring(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=str(EXEC_TMP_ROOT), prefix="kov921_keel_") as tmp:
             pkg_dir = Path(tmp)
             for mod in DEV_CACHE_MODULES:
-                shutil.copy2(REPO_ROOT / "compiler/dev_cache" / mod, pkg_dir / mod)
+                (pkg_dir / mod).symlink_to(REPO_ROOT / "compiler/dev_cache" / mod)
             test_dst = pkg_dir / "test_d7_pipeline_wiring.keel"
             shutil.copy2(REPO_ROOT / "tests/dev_cache/test_d7_pipeline_wiring.keel", test_dst)
             proc = subprocess.run(

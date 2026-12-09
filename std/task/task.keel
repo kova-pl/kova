@@ -4,10 +4,12 @@ package std.task
 
 import local
 
+import std.collections.{Vec}
 import std.err.{AnyError}
 import std.internal.opaque.{OpaqueHandle}
 import std.mem.{__alloc_state, __free_state}
-import std.sync.{CoMutex}
+import std.internal.sync.{CoMutex}
+import std.internal.task.{is_canceled, is_cancelled}
 
 extern "C" fn keel_vthread_isolated_create(workers: i64, max_tasks: i64) -> i64
 extern "C" fn keel_vthread_local_create(max_tasks: i64) -> i64
@@ -365,19 +367,9 @@ impl TaskManager for LimitMgr {
     }
 }
 
-@no_suspend
-extern "C" fn keel_task_is_cancelled() -> bool
 extern "C" fn keel_task_cancel_current() -> void
 extern "C" fn keel_cancel_shield_enter(timeout_ns: u64) -> u64
 extern "C" fn keel_cancel_shield_leave(previous_deadline_ns: u64) -> void
-
-// Reports effective cancellation. A shield temporarily masks it without
-// clearing the task's sticky bit or its inherited scope cancellation.
-pub fn is_cancelled() -> bool {
-    return unsafe { keel_task_is_cancelled() }
-}
-
-pub fn is_canceled() -> bool { return is_cancelled() }
 
 pub fn cancel_current() -> void {
     unsafe { keel_task_cancel_current() }
@@ -442,23 +434,21 @@ pub fn scope[T](mgr: TaskMgr, deadline_ns: i64, body: fn(TaskScope) -> T) -> Res
     })
 }
 
-fn record_worker_admission(admission: []mut Option[SpawnErr], error: SpawnErr) {
-    admission[0] = Some(error)
-}
-
 // Launches a batch of workers that may depend on one another. A failed
 // admission cancels the workers already running before the scope joins them.
 pub fn __scope_workers(mgr: TaskMgr, count: i64, worker: fn(TaskScope) -> void) -> Result[void, SpawnErr] {
-    let admission: []mut Option[SpawnErr] = [None]
+    let admission = Vec[Option[SpawnErr]].with_capacity(1)
+    defer admission.destroy()
+    admission.push(None)
     scope[void](mgr, 0, |children| {
         for _ in 0..count {
             children.spawn(move || { worker(children) }) catch error {
-                record_worker_admission(admission, error)
+                admission.set(0, Some(error))
                 children.cancel()
                 return
             }
         }
-    }) catch error { return Err(admission[0] ?? error) }
+    }) catch error { return Err(admission.index_get(0) ?? error) }
     return Ok(void)
 }
 

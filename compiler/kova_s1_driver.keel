@@ -53,6 +53,7 @@ import analysis_export
 import syntax
 import fmt_layout
 import kir_verify
+import kir_verify_borrow
 import driver_main
 import driver_cli
 import driver_check
@@ -164,10 +165,13 @@ fn stage1_dispatch_compiler(frontend: Option[HfcScope], plan: DriverCommandPlan)
         if plan.inputs.len() == 1 && driver_check_is_collection(plan.inputs.index_get(0)) { return stage1_check_report(frontend, plan) }
     }
     if plan.command == "test" && driver_has_option(plan, "--json") && !driver_has_option(plan, "--probe") {
-        return stage1_special(plan)
+        return stage1_special(frontend, plan)
     }
     let opts = stage1_compiler_options(frontend, plan)
     defer { unsafe { keel_buf_free(opts.definitions); keel_buf_free(opts.libraries) } }
+    if stage1_verify_lowering(opts, plan.command == "test") {
+        return stage1_compile_command(plan.command, opts)
+    }
     return host_noop_build(opts.frontend, plan, |active: Option[HfcScope]| {
         let mut options = opts
         options.frontend = active
@@ -216,7 +220,7 @@ fn stage1_compile_command_with_timings(command: String, mut opts: CliOptions, re
     if opts.timings {
         timings = timings_new()
     }
-    let project = stage1_open_project(opts.input, command, opts.target,
+    let project = stage1_open_project(opts.frontend, opts.input, command, opts.target,
         flag(opts.system_libs), flag(opts.eject), flag(opts.help), buf_as_str(opts.definitions), opts.workspace) catch error {
         if opts.help { return 0 }
         if opts.emit_sema_json || opts.json_diagnostics {
@@ -251,7 +255,7 @@ fn stage1_compile_command_with_timings(command: String, mut opts: CliOptions, re
         let input = if count == 1 { host_project_input(project, 0) } else { "" }
         codegen_project = stage1_codegen_project(project)
         if codegen_project == 0 { return 1 }
-        let status = unsafe { hcd_prepare_wasm_split(hcb_hooks(), codegen_project, input, project,
+        let status = unsafe { hcd_prepare_wasm_split(hcb_hooks(opts.frontend), codegen_project, input, project,
             opts.wasm_split_plan, opts.target, flag(opts.apply_plan), flag(opts.dry_run)) }
         if status != 0 { return if status < 0 { 0 } else { status } }
     }
@@ -471,7 +475,7 @@ fn stage1_check_report(frontend: Option[HfcScope], plan: DriverCommandPlan) -> i
 }
 
 fn stage1_check_source(path: String, opts: CliOptions) -> Result[String, String] {
-    let project = try stage1_open_project(path, "check", opts.target, flag(opts.system_libs), 0, 0,
+    let project = try stage1_open_project(opts.frontend, path, "check", opts.target, flag(opts.system_libs), 0, 0,
         buf_as_str(opts.definitions), HpbWorkspaceScope {})
     defer { unsafe { host_close_project(project) } }
     let arena = ArenaMgr.create(9223372036854775807)
@@ -480,7 +484,7 @@ fn stage1_check_source(path: String, opts: CliOptions) -> Result[String, String]
     defer snapshot.destroy()
     with (mem: arena) {
         let check = || { return stage1_check_source_snapshot(path, opts, project) }
-        let report = if standard_input_path(path) {
+        let report = if standard_input_path(path) || opts.verify_llvm {
             check().0
         } else {
             let options = frontend_cache_options_key("check-report", opts, project, path)
@@ -504,16 +508,27 @@ fn stage1_check_source_snapshot(path: String, opts: CliOptions, project: i64) ->
     let starts = ivec_new()
     if load_program(st, path, starts, project) && error_count(st) == 0 {
         if opts.syntax_only { parse_program_syntax(st, starts, false) }
-        else { let _kir = compile_program_to_kir(st, starts, 0, true, None) }
+        else {
+            let kir = compile_program_to_kir(st, starts, 0, true, None)
+            if kir != "" && stage1_verify_lowering(opts, false) {
+                let emitted = kir_remove_unreachable(kir)
+                if stage1_verify_emitted_kir(st, emitted, path, true) {
+                    let _borrows = kir_verify_suspend_borrows(st, emitted, path)
+                }
+            }
+        }
     }
     let report = semantic_check_snapshot(st, !opts.syntax_only)
     return (report, error_count(st) == 0)
 }
 
-fn stage1_open_project(input: String, command: String, target: String, system_libs: i64,
+fn stage1_open_project(frontend: Option[HfcScope], input: String, command: String, target: String, system_libs: i64,
     eject: i64, help: i64, definitions: String, scope: HpbWorkspaceScope) -> Result[i64, String] {
+    let compile = |path: String, project: i64, triple: String, testing: i64| {
+        return stage1_build_artifact(frontend, path, project, triple, testing)
+    }
     return host_resolve_project_with_compiler(input, command, target, system_libs, eject, help,
-        definitions, scope, stage1_compile_build_artifact)
+        definitions, scope, compile)
 }
 
 fn stage1_fetch(args: Vec[String], out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
@@ -522,7 +537,7 @@ fn stage1_fetch(args: Vec[String], out: fn(String) -> bool, err: fn(String) -> b
     }, out, err)
 }
 
-fn stage1_special(plan: DriverCommandPlan) -> i64 {
+fn stage1_special(frontend: Option[HfcScope], plan: DriverCommandPlan) -> i64 {
     if plan.command == "explain" || plan.command == "diff" {
         return driver_effect_report(plan)
     }
@@ -555,7 +570,7 @@ fn stage1_special(plan: DriverCommandPlan) -> i64 {
         return host_test_report(hps_compiler_path(argv.index_get(0)), argv)
     }
     if plan.command == "wasm" || plan.command == "bench" || plan.command == "profile" || plan.command == "debug" {
-        return unsafe { hcd_codegen_tool(hcb_hooks(), keel_argc()) }
+        return unsafe { hcd_codegen_tool(hcb_hooks(frontend), keel_argc()) }
     }
     cli_error("unsupported command " + plan.command)
     return DRIVER_USAGE

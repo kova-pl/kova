@@ -28,9 +28,15 @@ import host_frontend_cache_entry
 struct HfcScope {
     capture: Option[HnoCapture] = None,
     cache_override: String = "",
+    gc_queue: Option[HostCacheGcQueue] = None,
     services: HostFrontendServices,
     session: Vec[HfcSession],
     compiler_digest: Vec[Bytes],
+}
+
+fn hfc_gc_queue(frontend: Option[HfcScope]) -> Option[HostCacheGcQueue] {
+    let scope = frontend ?? { return None }
+    return scope.gc_queue
 }
 // A compiler entry owns its cache session and retained digest.
 pub fn host_frontend_scope[T](services: HostFrontendServices, body: fn(HfcScope) -> T) -> T {
@@ -185,15 +191,14 @@ fn hfc_write_cached_kir(session: HfcSession, kir: String, limit: i64) -> Result[
     if old != kir {
         let frame = shm_encode_comptime_file(kir) catch { return Err("cannot encode cached comptime frame") }
         defer frame.destroy()
-        try session.fs.mkdir_all(hfc_dirname(path))
-        try session.fs.write_bytes_atomic(path, frame)
+        try session.fs.publish_cache_file(path, frame)
     }
     return Ok(digest)
 }
 
 fn hfc_read_entry(session: HfcSession, key: String) -> Result[HfcEntry, String] {
     if !build_digest_valid(key) { return Err("invalid frontend entry key") }
-    let manifest = try session.fs.read_to_string(hfc_blob("entries", key, ".json"), HFC_MANIFEST_LIMIT)
+    let manifest = build_read_cache_text_limit(session.fs, hfc_blob("entries", key, ".json"), HFC_MANIFEST_LIMIT)
     if build_json_text(manifest, "format") != "keel.frontend.v2" || build_json_text(manifest, "key") != key {
         return Err("invalid frontend entry manifest")
     }
@@ -232,6 +237,7 @@ fn hfc_read_entry(session: HfcSession, key: String) -> Result[HfcEntry, String] 
         let pkg = try hfc_parse_package(item)
         packages.push(pkg)
         if !seen_packages.insert(pkg.name) { return Err("duplicate cached frontend package") }
+        if !session.fs.is_file(build_cas_path(pkg.bmeta)) { return Err("missing cached frontend package") }
     }
     if packages.len() == 0 { return Err("frontend entry has no packages") }
     let shadowed_json = build_json_raw(manifest, "shadowed_builtins")
@@ -247,10 +253,12 @@ fn hfc_read_entry(session: HfcSession, key: String) -> Result[HfcEntry, String] 
 fn hfc_publish_entry(session: HfcSession, entry: HfcEntry) -> Result[void, String] {
     let digest = try hfc_write_cached_kir(session, entry.kir, HFC_INPUT_LIMIT)
     let manifest = hfc_blob("entries", session.key, ".json")
-    try session.fs.mkdir_all(hfc_dirname(manifest))
+    for pkg in entry.packages {
+        if !session.fs.is_file(build_cas_path(pkg.bmeta)) { return Err("missing cached frontend package") }
+    }
     let json = hfc_render_entry(session.key, digest, entry)
     if json == "" || json.len > HFC_MANIFEST_LIMIT { return Err("invalid frontend manifest size") }
-    return session.fs.write_atomic(manifest, json)
+    return build_publish_cache_text_limit(session.fs, manifest, json, HFC_MANIFEST_LIMIT)
 }
 
 fn hfc_state_path(session: HfcSession) -> String {
@@ -371,6 +379,11 @@ fn hfc_open_session(project: i64, root: String, options_key: String, scope: HfcS
     let services = scope.services
     let cache_root = build_cas_global_root(scope.cache_override, hfc_os())
     let fs = try build_cache_directory(cache_root)
+    let interface_cas = ProjectionCas.open(cache_root, 0, 0) catch error {
+        fs.destroy()
+        return Err(error)
+    }
+    host_cache_gc_queue(scope.gc_queue, cache_root)
     let dev_mode = unsafe { keel_env_get("KOVA_COMPILER_DEV") }
     let comptime_frame = dev_mode == "lean-disk" || dev_mode == "canary"
     let local = services.project_cache_dir(project)
@@ -386,7 +399,7 @@ fn hfc_open_session(project: i64, root: String, options_key: String, scope: HfcS
         snapshot: HcaInputSnapshot.create(accelerated), memo: memo,
     }
     let mut session = HfcSession {
-        project: project, services: services, fs: fs, interface_cas: None, local: local,
+        project: project, services: services, fs: fs, interface_cas: Some(interface_cas), local: local,
         cache_root: cache_root, comptime_frame: comptime_frame,
         state_key: "", key: "", inputs: inputs,
         base: None, pending: Vec[HfcPackage].new(), loaded: Vec[String].new(), patches: Vec[HfcPatch].new(),
@@ -424,6 +437,7 @@ fn hfc_open_session(project: i64, root: String, options_key: String, scope: HfcS
     let current = hfc_read_entry(session, session.key)
     let mut hint = ""
     if let Ok(entry) = current {
+        fs.touch_cache_hit(manifest_path)
         session.base = Some(entry)
         session.mode = 1
         session.whole_hits = 1
@@ -444,6 +458,7 @@ fn hfc_open_session(project: i64, root: String, options_key: String, scope: HfcS
                 false
             }
             if patchable {
+                fs.touch_cache_hit(hfc_blob("entries", previous, ".json"))
                 session.base = Some(entry)
                 session.mode = 2
                 session.package_misses = session.patches.len()
@@ -461,7 +476,6 @@ fn hfc_open_session(project: i64, root: String, options_key: String, scope: HfcS
     } else {
         if hint == "" && build_cas_trace_enabled() { hint = "entry absent; environment key " + session.state_key }
         build_cas_trace("frontend", cache_root, 0, 1, session.key, hint)
-        session.interface_cas = Some(try ProjectionCas.open(cache_root, 0, 0))
     }
     success = true
     return Ok(session)
@@ -542,7 +556,8 @@ pub fn host_frontend_check(frontend: Option[HfcScope], project: i64, path: Strin
     let root = path_dirname(host_root_path(path))
     let fs = session.fs
     let slot = hfc_blob("checks", session.key, ".ref")
-    if let Ok(digest) = fs.read_to_string(slot, 64) {
+    if fs.is_file(slot) {
+        let digest = build_read_cache_text_limit(fs, slot, 64)
         if build_digest_valid(digest) {
             let cached = hfc_read_snapshot(fs, hfc_blob("check-reports", digest, ".kchk"), digest,
                 StateSnapshotKind.CheckReport, HFC_MANIFEST_LIMIT)
@@ -550,6 +565,7 @@ pub fn host_frontend_check(frontend: Option[HfcScope], project: i64, path: Strin
                 if starts_with(report, session.key) {
                     let payload = build_str_slice(report, session.key.len, report.len)
                     if let Ok(replay) = hfc_check_report(payload, session, root, true) {
+                        fs.touch_cache_hit(slot)
                         hfc_debug("frontend check snapshot hit")
                         build_cas_trace("frontend", session.cache_root, 1, 0, session.key, "check snapshot")
                         return replay
@@ -931,7 +947,9 @@ pub fn host_frontend_patch(frontend: Option[HfcScope], kir: String, bmeta: Strin
         hfc_debug("patch: changed package exports changed, rebuilding")
         return 0
     }
-    entry.kir = hfc_splice(entry, pkg, kir, unused) catch error {
+    let layers = build_json_raw(build_json_raw(updated.payload, "summary"), "bmeta_layers")
+    let contract = build_json_text(layers, "l1_public_contract")
+    entry.kir = hfc_splice(entry, pkg, kir, unused, contract) catch error {
         hfc_debug("patch: " + error)
         return 0
     }
