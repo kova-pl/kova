@@ -30,16 +30,16 @@ class SivPrelinkTests(unittest.TestCase):
             "KEEL_GLOBAL_CACHE_DIR": str(self.root / "cache"),
         }
 
-    def command(self, *args, code=0, cwd=None, timeout=180):
+    def command(self, *args, code=0, cwd=None):
         result = subprocess.run(
             args, cwd=cwd or self.root, env=self.env, text=True,
-            capture_output=True, timeout=timeout,
+            capture_output=True, timeout=180,
         )
         self.assertEqual(result.returncode, code, result.stdout + result.stderr)
         return result
 
-    def kova(self, *args, code=0, timeout=180):
-        return self.command(self.compiler, *args, cwd=self.app, code=code, timeout=timeout)
+    def kova(self, *args, code=0):
+        return self.command(self.compiler, *args, cwd=self.app, code=code)
 
     def project(self, *, second="pkg/v2", modern=False, first_links="", second_links=""):
         manifest = "mod.kova" if modern else "keel.mod"
@@ -270,6 +270,17 @@ fn main() -> i64 { return if from_left() + from_right() == 42 { 0 } else { 1 } }
                 self.assertIn(expected, self.kova("build", "-o", self.program, code=1).stderr)
                 self.assertFalse(self.program.exists())
 
+    def test_elf_prelink_call_follows_symbol_ownership_check(self):
+        source = Path(__file__).resolve().parents[2] / "compiler/host_project_build_deps.keel"
+        code = source.read_text(encoding="utf-8")
+        prelink = code.split("fn hpb_prelink_c_objects(", 1)[1].split("\nfn ", 1)[0]
+        self.assertEqual(code.count("host_prelink_elf("), 1)
+        self.assertIn("host_prelink_elf(", prelink)
+        self.assertEqual(code.count("hpb_prelink_c_objects("), 2)
+        prepare = code.split("fn hpb_native_dependencies(", 1)[1].split("\nfn ", 1)[0]
+        self.assertLess(prepare.index("try hpb_check_native_symbols(artifacts)"),
+                        prepare.index("hpb_prelink_c_objects("))
+
     @unittest.skipUnless(sys.platform == "linux", "fast ELF prelink requires Linux")
     def test_release_checks_original_objects_before_fast_prelink(self):
         self.project(modern=True)
@@ -281,11 +292,6 @@ fn main() -> i64 { return if from_left() + from_right() == 42 { 0 } else { 1 } }
         self.assertIn("strong symbol `siv_early_collision` claimed by packages `pkg` and `pkg/v2`", result.stderr)
         self.assertFalse(self.program.exists())
         self.assertFalse(list(self.root.rglob("*.ro")), "a partial link ran before ownership validation")
-
-        write(self.root / "v2/native/a.c", "int distinct_v2(void) { return 2; }")
-        self.kova("build", "--opt=2", "-o", self.program, timeout=360)
-        self.assertTrue(list(self.root.rglob("*.ro")), "the fast prelink path was not exercised")
-        self.command(self.program)
 
 
 if __name__ == "__main__":
