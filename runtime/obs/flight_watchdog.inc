@@ -110,11 +110,13 @@ static void flight_sample_pressure(keel_flight_pressure_t* pressure, struct rusa
 
 static unsigned flight_classify(keel_heartbeat_snapshot_t hb, uint64_t now, uint64_t last_tick,
                                 const keel_flight_pressure_t* pressure) {
+    // Require at least 25% CPU PSI avg10 before attributing a stall to host pressure.
+    const uint32_t preemption_threshold_bps = 2500u;
     if (now > last_tick && now - last_tick > 50000000u) return 4u;
     if (!hb.active) return 0u;
     if (!hb.since || now <= hb.since || now - hb.since < 5000000u) return 1u;
-    if (atomic_load_explicit(&pressure->cpu_some_bps, memory_order_relaxed) ||
-        atomic_load_explicit(&pressure->cpu_full_bps, memory_order_relaxed)) return 3u;
+    if (atomic_load_explicit(&pressure->cpu_some_bps, memory_order_relaxed) >= preemption_threshold_bps ||
+        atomic_load_explicit(&pressure->cpu_full_bps, memory_order_relaxed) >= preemption_threshold_bps) return 3u;
     return 2u;
 }
 
