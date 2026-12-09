@@ -15,6 +15,9 @@
 
 package tests.conformance.std_prod_primitives
 
+import rt.obs.ledger.{can_reclaim_canceled_region, init_owner_ledger}
+import std.mem.foreign_lease.{ForeignMemoryLedger, SUB_BUCKET_DATA, SUB_BUCKET_FFI_ARROW}
+
 import std.diag.progress.{
     BoundedSpanLinks4, ConnCap, ProgressProvider, SharedRetryBudget, TxCap,
 }
@@ -244,3 +247,39 @@ fn test_permit_concurrent_release() {
     verify_permit_concurrent_release()
 }
 
+
+@test("KOV-1323 foreign registrations balance the owner ledger and RSS gap")
+fn test_foreign_memory_ledger() {
+    let mut owner = init_owner_ledger(19, 2, 57, 0)
+    owner.committed_bytes = 2048
+    owner.quiescent_verified = 1
+    let ledger = ForeignMemoryLedger.from_runtime(owner)
+    defer ledger.destroy()
+    let (with_data, data) = ledger.register_foreign(128, 10)
+    let (with_arrow, arrow) = with_data.register_foreign_sub_bucket(768, 11, SUB_BUCKET_FFI_ARROW)
+    assert_eq(with_arrow.external_registered_bytes, 896)
+    assert_eq(with_arrow.sub_bucket_bytes(SUB_BUCKET_DATA), 128)
+    assert_eq(with_arrow.sub_bucket_bytes(SUB_BUCKET_FFI_ARROW), 768)
+    assert_eq(with_arrow.unattributed_offheap_gap(4096), 1152)
+    assert_eq(with_arrow.unattributed_offheap_gap(1024), 0)
+    assert_eq(with_arrow.unattributed_offheap_gap(-9223372036854775807 - 1), 0)
+    assert_eq(with_arrow.runtime_ledger().external_borrows_active, 2)
+    assert(!can_reclaim_canceled_region(with_arrow.runtime_ledger()))
+    let other_owner = ForeignMemoryLedger.from_runtime(init_owner_ledger(19, 3, 57, 0))
+    defer other_owner.destroy()
+    assert(!arrow.belongs_to(other_owner))
+    assert_eq(other_owner.release_foreign(arrow).external_registered_bytes, 0)
+    assert_eq(ledger.snapshot().external_registered_bytes, 896)
+
+    let remaining = with_arrow.release_foreign(arrow)
+    assert_eq(remaining.external_registered_bytes, 128)
+    assert_eq(remaining.runtime_ledger().external_borrows_active, 1)
+    let replayed = with_arrow.release_foreign(arrow)
+    assert_eq(replayed.external_registered_bytes, 128)
+    let settled = replayed.release_foreign(data)
+    assert_eq(settled.external_registered_bytes, 0)
+    assert_eq(settled.sub_bucket_bytes(SUB_BUCKET_DATA), 0)
+    assert_eq(settled.sub_bucket_bytes(SUB_BUCKET_FFI_ARROW), 0)
+    assert_eq(settled.unattributed_offheap_gap(4096), 2048)
+    assert(can_reclaim_canceled_region(settled.runtime_ledger()))
+}
