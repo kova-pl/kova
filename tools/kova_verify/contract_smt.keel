@@ -1,13 +1,21 @@
-//! Pure-Kova Contract Expression Parser -> Exact SMT-LIB2 BitVector, Array & Bool Compiler.
+//! Pure-Kova Contract Expression Parser -> Exact SMT-LIB2 BitVector, Array, Quantifier & Bool Compiler.
 //!
 //! Compiles `@requires`, `@ensures`, `@loop_invariant`, `@decreases`, and `@model_invariant`
-//! annotations into exact 8/16/32/64-bit two's-complement SMT-LIB2 (`QF_ABV`) expressions.
+//! annotations into exact 8/16/32/64-bit two's-complement SMT-LIB2 (`QF_BV` / `QF_ABV` / `AUFBV`)
+//! expressions, including:
+//!   - Quantified ranges: `forall_range(i, lo, hi, pred)`, `exists_range(i, lo, hi, pred)`
+//!   - Logical implication: `a ==> b` and `implies(a, b)`
+//!   - Mathematical sequence views: `view_len(h)`, `view_at(h, i)`, `buf_frame_range(h, lo, hi)`
+//!   - TypedBuffer heap state: `buf_len(h)`, `buf_cap(h)`, `buf_alive(h)`, `buf_at(h, i)`, `buf_init(h, i)`
+//!   - WordStorage heap state: `word_cap(h)`, `word_alive(h)`, `word_at(h, i)`, `word_init(h, i)`
+//!   - Mutable-borrow prophecy: `final(x)`
+//!   - Pure hash/array helpers: `mix_hash(x)`, `arr_at(a, i)`
 
 package kova_verify
 
 import std.collections.{Vec}
 import std.fmt.{fmt_i64}
-import json_ast.{str_byte, str_sub, str_trim, str_has_prefix}
+import json_ast.{str_byte, str_contains, str_sub, str_trim, str_has_prefix}
 
 pub struct SmtVal {
     pub expr: String,
@@ -218,6 +226,18 @@ pub fn heap_data_region_expr(h_expr: String) -> String {
 
 pub fn heap_slot_addr_expr(h_expr: String, idx_expr: String) -> String {
     return "(bvadd " + heap_data_region_expr(h_expr) + " " + idx_expr + ")"
+}
+
+pub fn word_data_region_expr(h_expr: String) -> String {
+    return "(bvadd (_ bv8589934592 64) (bvshl " + h_expr + " (_ bv20 64)))"
+}
+
+pub fn word_slot_addr_expr(h_expr: String, idx_expr: String) -> String {
+    return "(bvadd " + word_data_region_expr(h_expr) + " " + idx_expr + ")"
+}
+
+pub fn smt_expr_needs_aufbv(s: String) -> bool {
+    return str_contains(s, "(forall ") || str_contains(s, "(exists ") || str_contains(s, "keel_mix_hash")
 }
 
 pub fn smt_cast_bv(src: SmtVal, dst: TypeMeta) -> SmtVal {
@@ -606,14 +626,108 @@ fn c_parse_primary(toks: Vec[String], cur: Vec[i64], env: SymEnv, old_env: SymEn
         }
         return Ok(inner)
     }
-    if (tok == "buf_len" || tok == "buf_cap" || tok == "buf_alive") && c_peek(toks, cur) == "(" {
+    if tok == "implies" && c_peek(toks, cur) == "(" {
+        let _lp = c_next(toks, cur)
+        let lhs = try c_parse_imp(toks, cur, env, old_env, def_meta)
+        if c_next(toks, cur) != "," {
+            return Err("expected ',' in implies(a, b)")
+        }
+        let rhs = try c_parse_imp(toks, cur, env, old_env, def_meta)
+        if c_next(toks, cur) != ")" {
+            return Err("expected ')' after implies(a, b)")
+        }
+        return Ok(smt_bool_expr("(=> " + lhs.expr + " " + rhs.expr + ")"))
+    }
+    if (tok == "forall_range" || tok == "exists_range") && c_peek(toks, cur) == "(" {
+        let _lp = c_next(toks, cur)
+        let qvar = c_next(toks, cur)
+        if qvar == "" {
+            return Err("expected bound variable in " + tok)
+        }
+        if c_next(toks, cur) != "," {
+            return Err("expected ',' after bound variable in " + tok)
+        }
+        let lo_val = try c_parse_imp(toks, cur, env, old_env, meta_i64())
+        if c_next(toks, cur) != "," {
+            return Err("expected ',' after lo in " + tok)
+        }
+        let hi_val = try c_parse_imp(toks, cur, env, old_env, meta_i64())
+        if c_next(toks, cur) != "," {
+            return Err("expected ',' after hi in " + tok)
+        }
+        let q_smt = "q_" + qvar
+        let q_val = smt_bv_expr(q_smt, meta_i64())
+        let q_env = sym_env_clone(env)
+        let q_old = sym_env_clone(old_env)
+        sym_env_set(q_env, qvar, q_val)
+        sym_env_set(q_old, qvar, q_val)
+        let body_val = try c_parse_imp(toks, cur, q_env, q_old, def_meta)
+        if c_next(toks, cur) != ")" {
+            return Err("expected ')' after " + tok + "(...)")
+        }
+        let lo64 = smt_cast_bv(lo_val, meta_i64())
+        let hi64 = smt_cast_bv(hi_val, meta_i64())
+        let guard = "(and (bvsle " + lo64.expr + " " + q_smt + ") (bvslt " + q_smt + " " + hi64.expr + "))"
+        if tok == "forall_range" {
+            return Ok(smt_bool_expr("(forall ((" + q_smt + " (_ BitVec 64))) (=> " + guard + " " + body_val.expr + "))"))
+        }
+        return Ok(smt_bool_expr("(exists ((" + q_smt + " (_ BitVec 64))) (and " + guard + " " + body_val.expr + "))"))
+    }
+    if tok == "buf_frame_range" && c_peek(toks, cur) == "(" {
+        let _lp = c_next(toks, cur)
+        let h_val = try c_parse_imp(toks, cur, env, old_env, meta_i64())
+        if c_next(toks, cur) != "," {
+            return Err("expected ',' after handle in buf_frame_range(h, lo, hi)")
+        }
+        let lo_val = try c_parse_imp(toks, cur, env, old_env, meta_i64())
+        if c_next(toks, cur) != "," {
+            return Err("expected ',' after lo in buf_frame_range(h, lo, hi)")
+        }
+        let hi_val = try c_parse_imp(toks, cur, env, old_env, meta_i64())
+        if c_next(toks, cur) != ")" {
+            return Err("expected ')' after buf_frame_range(h, lo, hi)")
+        }
+        let h64 = smt_cast_bv(h_val, meta_i64())
+        let lo64 = smt_cast_bv(lo_val, meta_i64())
+        let hi64 = smt_cast_bv(hi_val, meta_i64())
+        let cur_arr = lookup_heap_arr(env, "__heap_mem", "heap_mem_0")
+        let old_arr = lookup_heap_arr(old_env, "__heap_mem", "heap_mem_0")
+        let addr = heap_slot_addr_expr(h64.expr, "q_fr")
+        let eq = "(= (select " + cur_arr + " " + addr + ") (select " + old_arr + " " + addr + "))"
+        let guard = "(and (bvsle " + lo64.expr + " q_fr) (bvslt q_fr " + hi64.expr + "))"
+        return Ok(smt_bool_expr("(forall ((q_fr (_ BitVec 64))) (=> " + guard + " " + eq + "))"))
+    }
+    if tok == "final" && c_peek(toks, cur) == "(" {
+        let _lp = c_next(toks, cur)
+        let target = c_next(toks, cur)
+        if c_next(toks, cur) != ")" {
+            return Err("expected ')' after final(x)")
+        }
+        if let Some(fv) = sym_env_find(env, "__final." + target) {
+            return Ok(fv)
+        }
+        if let Some(cur_v) = sym_env_find(env, target) {
+            return Ok(cur_v)
+        }
+        return Err("unknown identifier in final(...): `" + target + "`")
+    }
+    if tok == "mix_hash" && c_peek(toks, cur) == "(" {
+        let _lp = c_next(toks, cur)
+        let x_val = try c_parse_imp(toks, cur, env, old_env, meta_i64())
+        if c_next(toks, cur) != ")" {
+            return Err("expected ')' after mix_hash(x)")
+        }
+        let x64 = smt_cast_bv(x_val, meta_i64())
+        return Ok(smt_bv_expr("(keel_mix_hash " + x64.expr + ")", meta_i64()))
+    }
+    if (tok == "buf_len" || tok == "view_len" || tok == "buf_cap" || tok == "buf_alive") && c_peek(toks, cur) == "(" {
         let _lp = c_next(toks, cur)
         let h_val = try c_parse_imp(toks, cur, env, old_env, meta_i64())
         if c_next(toks, cur) != ")" {
             return Err("expected ')' after " + tok + "(...)")
         }
         let h64 = smt_cast_bv(h_val, meta_i64())
-        if tok == "buf_len" {
+        if tok == "buf_len" || tok == "view_len" {
             let arr = lookup_heap_arr(env, "__heap_len", "heap_len_0")
             return Ok(smt_bv_expr("(select " + arr + " " + h64.expr + ")", meta_i64()))
         }
@@ -624,7 +738,7 @@ fn c_parse_primary(toks: Vec[String], cur: Vec[i64], env: SymEnv, old_env: SymEn
         let arr = lookup_heap_arr(env, "__heap_alive", "heap_alive_0")
         return Ok(smt_bool_expr("(select " + arr + " " + h64.expr + ")"))
     }
-    if (tok == "buf_at" || tok == "buf_init") && c_peek(toks, cur) == "(" {
+    if (tok == "buf_at" || tok == "view_at" || tok == "buf_init") && c_peek(toks, cur) == "(" {
         let _lp = c_next(toks, cur)
         let h_val = try c_parse_imp(toks, cur, env, old_env, meta_i64())
         if c_next(toks, cur) != "," {
@@ -637,12 +751,59 @@ fn c_parse_primary(toks: Vec[String], cur: Vec[i64], env: SymEnv, old_env: SymEn
         let h64 = smt_cast_bv(h_val, meta_i64())
         let i64v = smt_cast_bv(idx_val, meta_i64())
         let addr = heap_slot_addr_expr(h64.expr, i64v.expr)
-        if tok == "buf_at" {
+        if tok == "buf_at" || tok == "view_at" {
             let arr = lookup_heap_arr(env, "__heap_mem", "heap_mem_0")
             return Ok(smt_bv_expr("(select " + arr + " " + addr + ")", meta_i64()))
         }
         let arr = lookup_heap_arr(env, "__heap_init", "heap_init_0")
         return Ok(smt_bool_expr("(select " + arr + " " + addr + ")"))
+    }
+    if (tok == "word_cap" || tok == "word_alive") && c_peek(toks, cur) == "(" {
+        let _lp = c_next(toks, cur)
+        let h_val = try c_parse_imp(toks, cur, env, old_env, meta_i64())
+        if c_next(toks, cur) != ")" {
+            return Err("expected ')' after " + tok + "(...)")
+        }
+        let h64 = smt_cast_bv(h_val, meta_i64())
+        if tok == "word_cap" {
+            let arr = lookup_heap_arr(env, "__word_cap", "word_cap_0")
+            return Ok(smt_bv_expr("(select " + arr + " " + h64.expr + ")", meta_i64()))
+        }
+        let arr = lookup_heap_arr(env, "__word_alive", "word_alive_0")
+        return Ok(smt_bool_expr("(select " + arr + " " + h64.expr + ")"))
+    }
+    if (tok == "word_at" || tok == "word_init") && c_peek(toks, cur) == "(" {
+        let _lp = c_next(toks, cur)
+        let h_val = try c_parse_imp(toks, cur, env, old_env, meta_i64())
+        if c_next(toks, cur) != "," {
+            return Err("expected ',' in " + tok + "(handle, idx)")
+        }
+        let idx_val = try c_parse_imp(toks, cur, env, old_env, meta_i64())
+        if c_next(toks, cur) != ")" {
+            return Err("expected ')' after " + tok + "(handle, idx)")
+        }
+        let h64 = smt_cast_bv(h_val, meta_i64())
+        let i64v = smt_cast_bv(idx_val, meta_i64())
+        let addr = word_slot_addr_expr(h64.expr, i64v.expr)
+        if tok == "word_at" {
+            let arr = lookup_heap_arr(env, "__word_mem", "word_mem_0")
+            return Ok(smt_bv_expr("(select " + arr + " " + addr + ")", meta_i64()))
+        }
+        let arr = lookup_heap_arr(env, "__word_init", "word_init_0")
+        return Ok(smt_bool_expr("(select " + arr + " " + addr + ")"))
+    }
+    if tok == "arr_at" && c_peek(toks, cur) == "(" {
+        let _lp = c_next(toks, cur)
+        let a_val = try c_parse_imp(toks, cur, env, old_env, meta_i64())
+        if c_next(toks, cur) != "," {
+            return Err("expected ',' in arr_at(arr, idx)")
+        }
+        let idx_val = try c_parse_imp(toks, cur, env, old_env, meta_i64())
+        if c_next(toks, cur) != ")" {
+            return Err("expected ')' after arr_at(arr, idx)")
+        }
+        let i64v = smt_cast_bv(idx_val, meta_i64())
+        return Ok(smt_bv_expr("(select " + a_val.expr + " " + i64v.expr + ")", meta_i64()))
     }
     let cast_meta = resolve_machine_type(tok)
     if cast_meta.is_supported && c_peek(toks, cur) == "(" {

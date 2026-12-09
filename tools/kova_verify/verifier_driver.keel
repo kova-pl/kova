@@ -17,6 +17,9 @@ import json_ast.{
 import kir_vc_engine.{
     VcBundle, build_function_vc_bundle, extract_fn_contracts,
 }
+import proof_kernel.{
+    ProofCheckResult, check_z3_proof_certificate,
+}
 
 pub struct BuildIdentity {
     pub schema: String,
@@ -34,24 +37,37 @@ pub struct FnVerifyReport {
     pub file_path: String,
     pub line: i64,
     pub verdict: String,
+    pub evidence_tier: String,
+    pub kernel_checked: bool,
+    pub proof_cert_steps: i64,
+    pub proof_cert_digest: String,
+    pub smt_logic: String,
     pub total_vcs: i64,
     pub discharged_vcs: i64,
     pub failure_detail: String,
     pub counterexample_model: String,
+    pub pre_clauses: Vec[String],
+    pub post_clauses: Vec[String],
     pub proven_facts: Vec[String],
     pub assumptions: Vec[String],
     pub residual_obligations: Vec[String],
+    pub tcb_assumptions: Vec[String],
     pub complexity_steps: String,
     pub max_allocs: i64,
     pub observed_allocs: i64,
+    pub no_alloc_effect: bool,
 }
 
 pub struct UnitVerifySummary {
     pub identity: BuildIdentity,
     pub total_functions: i64,
     pub proved_functions: i64,
+    pub refinement_proven_functions: i64,
+    pub model_proven_functions: i64,
+    pub kernel_checked_functions: i64,
     pub trusted_functions: i64,
     pub refuted_functions: i64,
+    pub unknown_functions: i64,
     pub total_vcs: i64,
     pub discharged_vcs: i64,
     pub reports: Vec[FnVerifyReport],
@@ -182,9 +198,19 @@ pub fn run_kova_emit_analysis(kova_bin: String, target_files: Vec[String], out_j
     return Ok(void)
 }
 
+fn select_smt_logic_name(bundle: VcBundle) -> String {
+    if bundle.uses_aufbv { return "AUFBV" }
+    if bundle.uses_heap_arrays || bundle.uses_word_arrays { return "QF_ABV" }
+    return "QF_BV"
+}
+
+fn select_smt_logic(bundle: VcBundle) -> String {
+    return "(set-logic " + select_smt_logic_name(bundle) + ")\n"
+}
+
 fn render_batch_smt2(bundle: VcBundle) -> String {
     let buf = Bytes.with_capacity(8192) catch { return "" }
-    let logic = if bundle.uses_heap_arrays { "(set-logic QF_ABV)\n" } else { "(set-logic QF_BV)\n" }
+    let logic = select_smt_logic(bundle)
     let hdr_buf = Bytes.with_capacity(2048) catch {
         buf.destroy()
         return ""
@@ -226,7 +252,7 @@ fn render_batch_smt2(bundle: VcBundle) -> String {
 
 fn render_counterexample_smt2(bundle: VcBundle, ob_index: i64) -> String {
     let buf = Bytes.with_capacity(2048) catch { return "" }
-    let logic = if bundle.uses_heap_arrays { "(set-logic QF_ABV)\n" } else { "(set-logic QF_BV)\n" }
+    let logic = select_smt_logic(bundle)
     buf.append_str("(set-option :produce-models true)\n" + logic) catch {}
     let mut di = 0
     while di < bundle.smt_decls.len() {
@@ -248,6 +274,30 @@ fn render_counterexample_smt2(bundle: VcBundle, ob_index: i64) -> String {
     return s
 }
 
+fn render_proof_cert_smt2(bundle: VcBundle, ob_index: i64) -> String {
+    let buf = Bytes.with_capacity(4096) catch { return "" }
+    let logic = select_smt_logic(bundle)
+    buf.append_str("(set-option :produce-proofs true)\n" + logic) catch {}
+    let mut di = 0
+    while di < bundle.smt_decls.len() {
+        buf.append_str(bundle.smt_decls.index_get(di) + "\n") catch {}
+        di += 1
+    }
+    let mut ai = 0
+    while ai < bundle.smt_assumptions.len() {
+        buf.append_str("(assert " + bundle.smt_assumptions.index_get(ai) + ")\n") catch {}
+        ai += 1
+    }
+    let ob = bundle.obligations.index_get(ob_index)
+    buf.append_str("(assert " + ob.assertion_negated + ")\n(check-sat)\n(get-proof)\n") catch {}
+    let s = buf.to_str() catch {
+        buf.destroy()
+        return ""
+    }
+    buf.destroy()
+    return s
+}
+
 fn invoke_z3_on_script(z3_bin: String, tmp_dir: String, script: String, tag_id: i64) -> Result[String, String] {
     let smt_path = path_join(tmp_dir, "kova_vc_" + fmt_i64(current_pid()) + "_" + fmt_i64(tag_id) + ".smt2")
     try fs_write_any(smt_path, script)
@@ -255,7 +305,7 @@ fn invoke_z3_on_script(z3_bin: String, tmp_dir: String, script: String, tag_id: 
         fs_remove_any(smt_path)
         return Err("cannot create z3 command: " + z3_bin)
     }
-    cmd = cmd.arg("-smt2").arg(smt_path).timeout_ms(20000).max_output_bytes(4194304)
+    cmd = cmd.arg("-smt2").arg(smt_path).timeout_ms(45000).max_output_bytes(134217728)
     let out = cmd.output() catch {
         fs_remove_any(smt_path)
         return Err("failed to invoke z3")
@@ -266,10 +316,50 @@ fn invoke_z3_on_script(z3_bin: String, tmp_dir: String, script: String, tag_id: 
     return Ok(stdout_s)
 }
 
-fn verify_single_bundle(bundle: VcBundle, z3_bin: String, tmp_dir: String, seq_id: i64) -> FnVerifyReport {
+fn build_tcb_list(bundle: VcBundle) -> Vec[String] {
+    let tcb = Vec[String].create()
+    tcb.push("compiler:kova_kir_emit_analysis_v1")
+    tcb.push("solver:z3_smt2_" + select_smt_logic_name(bundle))
+    if bundle.uses_heap_arrays {
+        tcb.push("ffi_model:typed_buffer_5array_disjoint_heap")
+    }
+    if bundle.uses_word_arrays {
+        tcb.push("ffi_model:word_storage_4array_disjoint_heap")
+    }
+    if bundle.uses_mix_hash {
+        tcb.push("ffi_model:mix_hash_uninterpreted_pure_fn")
+    }
+    return tcb
+}
+
+fn classify_proved_tier(bundle: VcBundle) -> String {
+    if !bundle.has_real_kir_body {
+        return "StaticallyChecked"
+    }
+    if str_contains(bundle.file_path, "std/contracts/") || str_contains(bundle.file_path, "contracts/") {
+        return "ModelProven"
+    }
+    return "RefinementProven"
+}
+
+fn clone_str_vec(src: Vec[String]) -> Vec[String] {
+    let out = Vec[String].create()
+    let mut i = 0
+    while i < src.len() {
+        out.push(src.index_get(i))
+        i += 1
+    }
+    return out
+}
+
+fn verify_single_bundle(bundle: VcBundle, z3_bin: String, tmp_dir: String, seq_id: i64, kernel_check: bool) -> FnVerifyReport {
     let proven = Vec[String].create()
     let assumes = Vec[String].create()
     let residual = Vec[String].create()
+    let tcb = build_tcb_list(bundle)
+    let logic_name = select_smt_logic_name(bundle)
+    let pre_c = clone_str_vec(bundle.contracts.requires_exprs)
+    let post_c = clone_str_vec(bundle.contracts.ensures_exprs)
 
     let mut pi = 0
     while pi < bundle.contracts.proves_facts.len() {
@@ -299,16 +389,25 @@ fn verify_single_bundle(bundle: VcBundle, z3_bin: String, tmp_dir: String, seq_i
             file_path: bundle.file_path,
             line: bundle.line,
             verdict: "TRUSTED_ASSUMPTION",
+            evidence_tier: "Trusted",
+            kernel_checked: false,
+            proof_cert_steps: 0,
+            proof_cert_digest: "",
+            smt_logic: logic_name,
             total_vcs: 0,
             discharged_vcs: 0,
             failure_detail: "",
             counterexample_model: "",
+            pre_clauses: pre_c,
+            post_clauses: post_c,
             proven_facts: Vec[String].create(),
             assumptions: assumes,
             residual_obligations: residual,
+            tcb_assumptions: tcb,
             complexity_steps: bundle.contracts.complexity_steps,
             max_allocs: bundle.contracts.max_allocs,
             observed_allocs: bundle.alloc_calls_count,
+            no_alloc_effect: bundle.fn_no_alloc_effect,
         }
     }
 
@@ -320,16 +419,25 @@ fn verify_single_bundle(bundle: VcBundle, z3_bin: String, tmp_dir: String, seq_i
                 file_path: bundle.file_path,
                 line: bundle.line,
                 verdict: "COMPLEXITY_VIOLATION",
+                evidence_tier: "Refuted",
+                kernel_checked: false,
+                proof_cert_steps: 0,
+                proof_cert_digest: "",
+                smt_logic: logic_name,
                 total_vcs: bundle.obligations.len(),
                 discharged_vcs: 0,
                 failure_detail: "allocation budget exceeded: observed " + fmt_i64(bundle.alloc_calls_count) + " > max_allocs " + fmt_i64(bundle.contracts.max_allocs),
                 counterexample_model: "",
+                pre_clauses: pre_c,
+                post_clauses: post_c,
                 proven_facts: Vec[String].create(),
                 assumptions: assumes,
                 residual_obligations: residual,
+                tcb_assumptions: tcb,
                 complexity_steps: bundle.contracts.complexity_steps,
                 max_allocs: bundle.contracts.max_allocs,
                 observed_allocs: bundle.alloc_calls_count,
+                no_alloc_effect: bundle.fn_no_alloc_effect,
             }
         }
     }
@@ -340,36 +448,54 @@ fn verify_single_bundle(bundle: VcBundle, z3_bin: String, tmp_dir: String, seq_i
             file_path: bundle.file_path,
             line: bundle.line,
             verdict: "PROVED",
+            evidence_tier: "StaticallyChecked",
+            kernel_checked: false,
+            proof_cert_steps: 0,
+            proof_cert_digest: "",
+            smt_logic: logic_name,
             total_vcs: 0,
             discharged_vcs: 0,
             failure_detail: "",
             counterexample_model: "",
+            pre_clauses: pre_c,
+            post_clauses: post_c,
             proven_facts: proven,
             assumptions: assumes,
             residual_obligations: residual,
+            tcb_assumptions: tcb,
             complexity_steps: bundle.contracts.complexity_steps,
             max_allocs: bundle.contracts.max_allocs,
             observed_allocs: bundle.alloc_calls_count,
+            no_alloc_effect: bundle.fn_no_alloc_effect,
         }
     }
 
     let script = render_batch_smt2(bundle)
-    let raw_out = invoke_z3_on_script(z3_bin, tmp_dir, script, seq_id * 10) catch {
+    let raw_out = invoke_z3_on_script(z3_bin, tmp_dir, script, seq_id * 100) catch {
         return FnVerifyReport {
             qualified_name: bundle.fn_qualified_name,
             file_path: bundle.file_path,
             line: bundle.line,
             verdict: "SOLVER_ERROR",
+            evidence_tier: "Unknown",
+            kernel_checked: false,
+            proof_cert_steps: 0,
+            proof_cert_digest: "",
+            smt_logic: logic_name,
             total_vcs: bundle.obligations.len(),
             discharged_vcs: 0,
             failure_detail: "failed to execute Z3 solver",
             counterexample_model: "",
+            pre_clauses: pre_c,
+            post_clauses: post_c,
             proven_facts: Vec[String].create(),
             assumptions: assumes,
             residual_obligations: residual,
+            tcb_assumptions: tcb,
             complexity_steps: bundle.contracts.complexity_steps,
             max_allocs: bundle.contracts.max_allocs,
             observed_allocs: bundle.alloc_calls_count,
+            no_alloc_effect: bundle.fn_no_alloc_effect,
         }
     }
 
@@ -386,61 +512,166 @@ fn verify_single_bundle(bundle: VcBundle, z3_bin: String, tmp_dir: String, seq_i
                     file_path: bundle.file_path,
                     line: bundle.line,
                     verdict: "VACUOUS_PRECONDITION",
+                    evidence_tier: "Refuted",
+                    kernel_checked: false,
+                    proof_cert_steps: 0,
+                    proof_cert_digest: "",
+                    smt_logic: logic_name,
                     total_vcs: bundle.obligations.len(),
                     discharged_vcs: discharged,
                     failure_detail: "precondition is unsatisfiable (vacuous contract): " + bundle.pre_conj,
                     counterexample_model: "",
+                    pre_clauses: pre_c,
+                    post_clauses: post_c,
                     proven_facts: Vec[String].create(),
                     assumptions: assumes,
                     residual_obligations: residual,
+                    tcb_assumptions: tcb,
                     complexity_steps: bundle.contracts.complexity_steps,
                     max_allocs: bundle.contracts.max_allocs,
                     observed_allocs: bundle.alloc_calls_count,
+                    no_alloc_effect: bundle.fn_no_alloc_effect,
                 }
             }
             discharged += 1
         } else {
             if vline == "unsat" {
                 discharged += 1
+            } else if vline == "unknown" || vline == "timeout" {
+                return FnVerifyReport {
+                    qualified_name: bundle.fn_qualified_name,
+                    file_path: bundle.file_path,
+                    line: bundle.line,
+                    verdict: "UNKNOWN",
+                    evidence_tier: "Unknown",
+                    kernel_checked: false,
+                    proof_cert_steps: 0,
+                    proof_cert_digest: "",
+                    smt_logic: logic_name,
+                    total_vcs: bundle.obligations.len(),
+                    discharged_vcs: discharged,
+                    failure_detail: ob.kind + " returned solver unknown: " + ob.label,
+                    counterexample_model: "",
+                    pre_clauses: pre_c,
+                    post_clauses: post_c,
+                    proven_facts: Vec[String].create(),
+                    assumptions: assumes,
+                    residual_obligations: residual,
+                    tcb_assumptions: tcb,
+                    complexity_steps: bundle.contracts.complexity_steps,
+                    max_allocs: bundle.contracts.max_allocs,
+                    observed_allocs: bundle.alloc_calls_count,
+                    no_alloc_effect: bundle.fn_no_alloc_effect,
+                }
             } else {
                 let cex_script = render_counterexample_smt2(bundle, idx)
-                let cex_out = invoke_z3_on_script(z3_bin, tmp_dir, cex_script, seq_id * 10 + 1) catch { vline }
+                let cex_out = invoke_z3_on_script(z3_bin, tmp_dir, cex_script, seq_id * 100 + 1) catch { vline }
                 return FnVerifyReport {
                     qualified_name: bundle.fn_qualified_name,
                     file_path: bundle.file_path,
                     line: bundle.line,
                     verdict: "REFUTED",
+                    evidence_tier: "Refuted",
+                    kernel_checked: false,
+                    proof_cert_steps: 0,
+                    proof_cert_digest: "",
+                    smt_logic: logic_name,
                     total_vcs: bundle.obligations.len(),
                     discharged_vcs: discharged,
                     failure_detail: ob.kind + " failed: " + ob.label,
                     counterexample_model: str_trim(cex_out),
+                    pre_clauses: pre_c,
+                    post_clauses: post_c,
                     proven_facts: Vec[String].create(),
                     assumptions: assumes,
                     residual_obligations: residual,
+                    tcb_assumptions: tcb,
                     complexity_steps: bundle.contracts.complexity_steps,
                     max_allocs: bundle.contracts.max_allocs,
                     observed_allocs: bundle.alloc_calls_count,
+                    no_alloc_effect: bundle.fn_no_alloc_effect,
                 }
             }
         }
         idx += 1
     }
 
+    // Independent proof-certificate kernel check when `--kernel-check` is active
+    let mut k_checked = false
+    let mut total_cert_steps: i64 = 0
+    let mut cert_acc = ""
+    if kernel_check {
+        let mut unsat_obs: i64 = 0
+        let mut kidx = 0
+        while kidx < bundle.obligations.len() {
+            let ob = bundle.obligations.index_get(kidx)
+            if !ob.check_feasibility {
+                unsat_obs += 1
+                let pscript = render_proof_cert_smt2(bundle, kidx)
+                let pout = invoke_z3_on_script(z3_bin, tmp_dir, pscript, seq_id * 100 + 10 + kidx) catch { "" }
+                let pres = check_z3_proof_certificate(pout)
+                if !pres.valid {
+                    return FnVerifyReport {
+                        qualified_name: bundle.fn_qualified_name,
+                        file_path: bundle.file_path,
+                        line: bundle.line,
+                        verdict: "KERNEL_CHECK_FAILED",
+                        evidence_tier: "Unknown",
+                        kernel_checked: false,
+                        proof_cert_steps: total_cert_steps,
+                        proof_cert_digest: "",
+                        smt_logic: logic_name,
+                        total_vcs: bundle.obligations.len(),
+                        discharged_vcs: discharged,
+                        failure_detail: "proof kernel rejected certificate for " + ob.label + ": " + pres.reason,
+                        counterexample_model: "",
+                        pre_clauses: pre_c,
+                        post_clauses: post_c,
+                        proven_facts: Vec[String].create(),
+                        assumptions: assumes,
+                        residual_obligations: residual,
+                        tcb_assumptions: tcb,
+                        complexity_steps: bundle.contracts.complexity_steps,
+                        max_allocs: bundle.contracts.max_allocs,
+                        observed_allocs: bundle.alloc_calls_count,
+                        no_alloc_effect: bundle.fn_no_alloc_effect,
+                    }
+                }
+                total_cert_steps += pres.step_count
+                cert_acc = cert_acc + pres.cert_digest + ";"
+            }
+            kidx += 1
+        }
+        if unsat_obs > 0 {
+            k_checked = true
+        }
+    }
+    let final_cert_digest = if k_checked { fnv1a_64_hex(bundle.fn_qualified_name + "|" + cert_acc) } else { "" }
+
     return FnVerifyReport {
         qualified_name: bundle.fn_qualified_name,
         file_path: bundle.file_path,
         line: bundle.line,
         verdict: "PROVED",
+        evidence_tier: classify_proved_tier(bundle),
+        kernel_checked: k_checked,
+        proof_cert_steps: total_cert_steps,
+        proof_cert_digest: final_cert_digest,
+        smt_logic: logic_name,
         total_vcs: bundle.obligations.len(),
         discharged_vcs: discharged,
         failure_detail: "",
         counterexample_model: "",
+        pre_clauses: pre_c,
+        post_clauses: post_c,
         proven_facts: proven,
         assumptions: assumes,
         residual_obligations: residual,
+        tcb_assumptions: tcb,
         complexity_steps: bundle.contracts.complexity_steps,
         max_allocs: bundle.contracts.max_allocs,
         observed_allocs: bundle.alloc_calls_count,
+        no_alloc_effect: bundle.fn_no_alloc_effect,
     }
 }
 
@@ -449,6 +680,16 @@ pub fn verify_analysis_json_str(
     filter_substr: String,
     z3_bin: String,
     tmp_dir: String,
+) -> Result[UnitVerifySummary, String] {
+    return verify_analysis_json_str_opts(analysis_json, filter_substr, z3_bin, tmp_dir, false)
+}
+
+pub fn verify_analysis_json_str_opts(
+    analysis_json: String,
+    filter_substr: String,
+    z3_bin: String,
+    tmp_dir: String,
+    kernel_check: bool,
 ) -> Result[UnitVerifySummary, String] {
     let arena = try json_parse_doc(analysis_json)
     let id = compute_build_identity(arena)
@@ -460,8 +701,12 @@ pub fn verify_analysis_json_str(
     let reports = Vec[FnVerifyReport].create()
     let mut total_fns: i64 = 0
     let mut proved_fns: i64 = 0
+    let mut ref_fns: i64 = 0
+    let mut mod_fns: i64 = 0
+    let mut kc_fns: i64 = 0
     let mut trusted_fns: i64 = 0
     let mut refuted_fns: i64 = 0
+    let mut unknown_fns: i64 = 0
     let mut total_vcs: i64 = 0
     let mut dis_vcs: i64 = 0
 
@@ -477,13 +722,18 @@ pub fn verify_analysis_json_str(
                     let bundle_res = build_function_vc_bundle(arena, fn_node)
                     match bundle_res {
                         Ok(bundle) => {
-                            let rep = verify_single_bundle(bundle, z3_bin, tmp_dir, total_fns)
+                            let rep = verify_single_bundle(bundle, z3_bin, tmp_dir, total_fns, kernel_check)
                             total_vcs += rep.total_vcs
                             dis_vcs += rep.discharged_vcs
                             if rep.verdict == "PROVED" {
                                 proved_fns += 1
+                                if rep.evidence_tier == "RefinementProven" { ref_fns += 1 }
+                                if rep.evidence_tier == "ModelProven" { mod_fns += 1 }
+                                if rep.kernel_checked { kc_fns += 1 }
                             } else if rep.verdict == "TRUSTED_ASSUMPTION" {
                                 trusted_fns += 1
+                            } else if rep.evidence_tier == "Unknown" {
+                                unknown_fns += 1
                             } else {
                                 refuted_fns += 1
                             }
@@ -496,16 +746,25 @@ pub fn verify_analysis_json_str(
                                 file_path: j_get_str(arena, fn_node, "file"),
                                 line: 0,
                                 verdict: "CONTRACT_COMPILE_ERROR",
+                                evidence_tier: "Refuted",
+                                kernel_checked: false,
+                                proof_cert_steps: 0,
+                                proof_cert_digest: "",
+                                smt_logic: "QF_BV",
                                 total_vcs: 1,
                                 discharged_vcs: 0,
                                 failure_detail: compile_err,
                                 counterexample_model: "",
+                                pre_clauses: Vec[String].create(),
+                                post_clauses: Vec[String].create(),
                                 proven_facts: Vec[String].create(),
                                 assumptions: Vec[String].create(),
                                 residual_obligations: Vec[String].create(),
+                                tcb_assumptions: Vec[String].create(),
                                 complexity_steps: "",
                                 max_allocs: -1,
                                 observed_allocs: 0,
+                                no_alloc_effect: false,
                             })
                         }
                     }
@@ -519,12 +778,16 @@ pub fn verify_analysis_json_str(
         identity: id,
         total_functions: total_fns,
         proved_functions: proved_fns,
+        refinement_proven_functions: ref_fns,
+        model_proven_functions: mod_fns,
+        kernel_checked_functions: kc_fns,
         trusted_functions: trusted_fns,
         refuted_functions: refuted_fns,
+        unknown_functions: unknown_fns,
         total_vcs: total_vcs,
         discharged_vcs: dis_vcs,
         reports: reports,
-        all_passed: total_fns > 0 && refuted_fns == 0,
+        all_passed: total_fns > 0 && refuted_fns == 0 && unknown_fns == 0,
     })
 }
 
@@ -540,12 +803,14 @@ fn json_str_array(items: Vec[String]) -> String {
 }
 
 pub fn render_receipt_json(summary: UnitVerifySummary) -> String {
-    let buf = Bytes.with_capacity(8192) catch { return "{}" }
+    let buf = Bytes.with_capacity(16384) catch { return "{}" }
     let id = summary.identity
     buf.append_str("{\n") catch {}
-    buf.append_str("  \"schema\": \"kova.fv.receipt.v2\",\n") catch {}
+    buf.append_str("  \"schema\": \"kova.fv.receipt.v3\",\n") catch {}
+    buf.append_str("  \"col02_contract_schema\": \"kova.collections.contract.v1\",\n") catch {}
     buf.append_str("  \"engine\": \"kova-verify-native\",\n") catch {}
     buf.append_str("  \"python_used\": false,\n") catch {}
+    buf.append_str("  \"unknown_semantics\": \"fail_closed_unknown_neq_no\",\n") catch {}
     buf.append_str("  \"all_passed\": " + (if summary.all_passed { "true" } else { "false" }) + ",\n") catch {}
     buf.append_str("  \"build_identity\": {\n") catch {}
     buf.append_str("    \"analysis_schema\": " + json_escape(id.schema) + ",\n") catch {}
@@ -560,8 +825,12 @@ pub fn render_receipt_json(summary: UnitVerifySummary) -> String {
     buf.append_str("  \"summary\": {\n") catch {}
     buf.append_str("    \"total_functions\": " + fmt_i64(summary.total_functions) + ",\n") catch {}
     buf.append_str("    \"proved_functions\": " + fmt_i64(summary.proved_functions) + ",\n") catch {}
+    buf.append_str("    \"refinement_proven_functions\": " + fmt_i64(summary.refinement_proven_functions) + ",\n") catch {}
+    buf.append_str("    \"model_proven_functions\": " + fmt_i64(summary.model_proven_functions) + ",\n") catch {}
+    buf.append_str("    \"kernel_checked_functions\": " + fmt_i64(summary.kernel_checked_functions) + ",\n") catch {}
     buf.append_str("    \"trusted_functions\": " + fmt_i64(summary.trusted_functions) + ",\n") catch {}
     buf.append_str("    \"refuted_functions\": " + fmt_i64(summary.refuted_functions) + ",\n") catch {}
+    buf.append_str("    \"unknown_functions\": " + fmt_i64(summary.unknown_functions) + ",\n") catch {}
     buf.append_str("    \"total_vcs\": " + fmt_i64(summary.total_vcs) + ",\n") catch {}
     buf.append_str("    \"discharged_vcs\": " + fmt_i64(summary.discharged_vcs) + "\n") catch {}
     buf.append_str("  },\n") catch {}
@@ -575,13 +844,20 @@ pub fn render_receipt_json(summary: UnitVerifySummary) -> String {
         buf.append_str("      \"file\": " + json_escape(r.file_path) + ",\n") catch {}
         buf.append_str("      \"line\": " + fmt_i64(r.line) + ",\n") catch {}
         buf.append_str("      \"verdict\": " + json_escape(r.verdict) + ",\n") catch {}
+        buf.append_str("      \"evidence_tier\": " + json_escape(r.evidence_tier) + ",\n") catch {}
+        buf.append_str("      \"kernel_checked\": " + (if r.kernel_checked { "true" } else { "false" }) + ",\n") catch {}
+        buf.append_str("      \"proof_cert_steps\": " + fmt_i64(r.proof_cert_steps) + ",\n") catch {}
+        buf.append_str("      \"proof_cert_digest\": " + json_escape(r.proof_cert_digest) + ",\n") catch {}
+        buf.append_str("      \"smt_logic\": " + json_escape(r.smt_logic) + ",\n") catch {}
         buf.append_str("      \"total_vcs\": " + fmt_i64(r.total_vcs) + ",\n") catch {}
         buf.append_str("      \"discharged_vcs\": " + fmt_i64(r.discharged_vcs) + ",\n") catch {}
         buf.append_str("      \"failure_detail\": " + json_escape(r.failure_detail) + ",\n") catch {}
         buf.append_str("      \"counterexample_model\": " + json_escape(r.counterexample_model) + ",\n") catch {}
-        buf.append_str("      \"complexity_steps\": " + json_escape(r.complexity_steps) + ",\n") catch {}
-        buf.append_str("      \"max_allocs\": " + fmt_i64(r.max_allocs) + ",\n") catch {}
-        buf.append_str("      \"observed_allocs\": " + fmt_i64(r.observed_allocs) + ",\n") catch {}
+        buf.append_str("      \"pre\": " + json_str_array(r.pre_clauses) + ",\n") catch {}
+        buf.append_str("      \"post\": " + json_str_array(r.post_clauses) + ",\n") catch {}
+        buf.append_str("      \"effect\": {\"no_alloc\": " + (if r.no_alloc_effect { "true" } else { "false" }) + ", \"observed_allocs\": " + fmt_i64(r.observed_allocs) + "},\n") catch {}
+        buf.append_str("      \"cost\": {\"complexity_steps\": " + json_escape(r.complexity_steps) + ", \"max_allocs\": " + fmt_i64(r.max_allocs) + "},\n") catch {}
+        buf.append_str("      \"tcb_assumptions\": " + json_str_array(r.tcb_assumptions) + ",\n") catch {}
         buf.append_str("      \"proven_facts\": " + json_str_array(r.proven_facts) + ",\n") catch {}
         buf.append_str("      \"assumptions\": " + json_str_array(r.assumptions) + ",\n") catch {}
         buf.append_str("      \"residual_obligations\": " + json_str_array(r.residual_obligations) + "\n") catch {}
@@ -600,7 +876,8 @@ pub fn render_receipt_json(summary: UnitVerifySummary) -> String {
 pub fn verify_receipt_matches_analysis(receipt_json: String, analysis_json: String) -> Result[bool, String] {
     let rec = try json_parse_doc(receipt_json)
     let ana = try json_parse_doc(analysis_json)
-    if j_get_str(rec, rec.root, "schema") != "kova.fv.receipt.v2" {
+    let sch = j_get_str(rec, rec.root, "schema")
+    if sch != "kova.fv.receipt.v2" && sch != "kova.fv.receipt.v3" {
         return Ok(false)
     }
     if !j_get_bool(rec, rec.root, "all_passed") {

@@ -92,6 +92,7 @@ impl[T] Vec[T] {
     @no_suspend
     @requires(expr: "self.handle > 0 && self.handle < 1048576 && buf_alive(self.handle) && buf_len(self.handle) < 524288")
     @ensures(expr: "buf_alive(self.handle) && buf_len(self.handle) == old(buf_len(self.handle)) + 1 && buf_cap(self.handle) >= buf_len(self.handle) && buf_at(self.handle, old(buf_len(self.handle))) == value")
+    @ensures(expr: "buf_frame_range(self.handle, 0, old(buf_len(self.handle)))")
     @proves(fact: "std.collections.Vec.push: initializes_slot_before_set_len_and_preserves_prefix")
     @complexity(steps: "O(1)_amortized", max_allocs: 1)
     pub fn push(self, value: T) -> void {
@@ -107,6 +108,7 @@ impl[T] Vec[T] {
     @no_suspend
     @requires(expr: "self.handle > 0 && self.handle < 1048576 && buf_alive(self.handle)")
     @ensures(expr: "(old(buf_len(self.handle)) == 0 ==> (!result.is_some && buf_len(self.handle) == 0)) && (old(buf_len(self.handle)) > 0 ==> (result.is_some && buf_len(self.handle) == old(buf_len(self.handle)) - 1 && result.value == old(buf_at(self.handle, buf_len(self.handle) - 1))))")
+    @ensures(expr: "buf_frame_range(self.handle, 0, buf_len(self.handle))")
     @proves(fact: "std.collections.Vec.pop: never_reads_uninitialized_or_oob_memory")
     @complexity(steps: "O(1)", max_allocs: 0)
     pub fn pop(self) -> Option[T] {
@@ -125,6 +127,12 @@ impl[T] Vec[T] {
         return self.get(self.len() - 1)
     }
 
+    @requires(expr: "self.handle > 0 && self.handle < 1048576 && buf_alive(self.handle)")
+    @loop_invariant(expr: "cursor >= index && cursor < count && buf_len(self.handle) == count && buf_cap(self.handle) == old(buf_cap(self.handle)) && buf_frame_range(self.handle, 0, index) && forall_range(k, index, cursor, buf_at(self.handle, k) == old(buf_at(self.handle, k + 1))) && forall_range(k, cursor + 1, count, buf_at(self.handle, k) == old(buf_at(self.handle, k)))")
+    @decreases(measure: "count - cursor")
+    @ensures(expr: "((index < 0 || index >= old(buf_len(self.handle))) ==> (!result.is_some && buf_len(self.handle) == old(buf_len(self.handle)))) && ((index >= 0 && index < old(buf_len(self.handle))) ==> (result.is_some && result.value == old(buf_at(self.handle, index)) && buf_len(self.handle) == old(buf_len(self.handle)) - 1 && buf_frame_range(self.handle, 0, index) && forall_range(k, index, buf_len(self.handle), buf_at(self.handle, k) == old(buf_at(self.handle, k + 1)))))")
+    @proves(fact: "std.collections.Vec.remove: preserves_prefix_and_shifts_suffix_left_exactly")
+    @complexity(steps: "O(n)", max_allocs: 0)
     pub fn remove(self, index: i64) -> Option[T] {
         let count = self.len()
         if index < 0 || index >= count { return None }
@@ -154,6 +162,12 @@ impl[T] Vec[T] {
         return Some(value)
     }
 
+    @requires(expr: "self.handle > 0 && self.handle < 1048576 && buf_alive(self.handle)")
+    @loop_invariant(expr: "left >= 0 && right == count - 1 - left && left <= count && buf_len(self.handle) == count && forall_range(k, 0, left, buf_at(self.handle, k) == old(buf_at(self.handle, count - 1 - k))) && forall_range(k, right + 1, count, buf_at(self.handle, k) == old(buf_at(self.handle, count - 1 - k))) && forall_range(k, left, right + 1, buf_at(self.handle, k) == old(buf_at(self.handle, k)))")
+    @decreases(measure: "right - left")
+    @ensures(expr: "buf_len(self.handle) == old(buf_len(self.handle)) && forall_range(k, 0, buf_len(self.handle), buf_at(self.handle, k) == old(buf_at(self.handle, buf_len(self.handle) - 1 - k)))")
+    @proves(fact: "std.collections.Vec.reverse: exact_in_place_element_reversal_and_termination")
+    @complexity(steps: "O(n)", max_allocs: 0)
     pub fn reverse(self) -> void {
         let count = self.len()
         let mut left = 0
@@ -280,6 +294,7 @@ impl[T] Vec[T] {
     @no_suspend
     @requires(expr: "self.handle > 0 && self.handle < 1048576 && buf_alive(self.handle)")
     @ensures(expr: "buf_len(self.handle) == old(buf_len(self.handle)) && ((index < 0 || index >= buf_len(self.handle)) ==> !result) && ((index >= 0 && index < buf_len(self.handle)) ==> (result && buf_at(self.handle, index) == value))")
+    @ensures(expr: "forall_range(k, 0, buf_len(self.handle), implies(k != index, buf_at(self.handle, k) == old(buf_at(self.handle, k))))")
     @proves(fact: "std.collections.Vec.set: in_place_write_preserves_len_and_other_slots")
     @complexity(steps: "O(1)", max_allocs: 0)
     pub fn set(self, index: i64, value: T) -> bool {
@@ -371,7 +386,7 @@ impl[T] BoundedVec[T] {
     }
 
     @requires(expr: "buf_alive(self.handle.word) && self.max_len >= 0 && self.max_len == buf_cap(self.handle.word)")
-    @ensures(expr: "buf_cap(self.handle.word) == old(buf_cap(self.handle.word))")
+    @ensures(expr: "buf_cap(self.handle.word) == old(buf_cap(self.handle.word)) && buf_frame_range(self.handle.word, 0, old(buf_len(self.handle.word)))")
     @ensures(expr: "(old(buf_len(self.handle.word)) >= self.max_len ==> (!result && buf_len(self.handle.word) == old(buf_len(self.handle.word)))) && (old(buf_len(self.handle.word)) < self.max_len ==> (result && buf_len(self.handle.word) == old(buf_len(self.handle.word)) + 1 && buf_at(self.handle.word, old(buf_len(self.handle.word))) == value))")
     @proves(fact: "std.collections.BoundedVec.try_push: fixed_capacity_zero_realloc_and_overflow_safe")
     @complexity(steps: "O(1)", max_allocs: 0)

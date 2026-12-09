@@ -21,8 +21,9 @@ import contract_smt.{
     compile_contract_expr, heap_data_region_expr, heap_slot_addr_expr, pack_agg_to_word64,
     meta_i64, resolve_machine_type,
     smt_align_pair, smt_array_expr, smt_bool, smt_bool_expr, smt_bv_expr,
-    smt_bv_lit_decimal, smt_bv_zero, smt_cast_bv, smt_signed_min_expr, smt_sort_for,
+    smt_bv_lit_decimal, smt_bv_zero, smt_cast_bv, smt_expr_needs_aufbv, smt_signed_min_expr, smt_sort_for,
     sym_env_clone, sym_env_copy_prefix, sym_env_find, sym_env_new, sym_env_set,
+    word_data_region_expr, word_slot_addr_expr,
 }
 
 pub struct FnContracts {
@@ -70,6 +71,10 @@ pub struct VcBundle {
     pub pre_conj: String,
     pub obligations: Vec[VcObligation],
     pub uses_heap_arrays: bool,
+    pub uses_word_arrays: bool,
+    pub uses_mix_hash: bool,
+    pub uses_aufbv: bool,
+    pub has_real_kir_body: bool,
     pub alloc_calls_count: i64,
     pub fn_no_alloc_effect: bool,
 }
@@ -78,6 +83,9 @@ const CNT_SYM: i64 = 0
 const CNT_AGG: i64 = 1
 const CNT_HEAP_USED: i64 = 2
 const CNT_ALLOC_CALLS: i64 = 3
+const CNT_WORD_USED: i64 = 4
+const CNT_MIX_HASH_USED: i64 = 5
+const CNT_AUFBV_USED: i64 = 6
 
 struct VcCtx {
     arena: JsonArena,
@@ -105,6 +113,19 @@ fn vc_mark_heap(ctx: VcCtx) -> void {
 fn vc_bump_alloc(ctx: VcCtx) -> void {
     let v = ctx.counters.index_get(CNT_ALLOC_CALLS)
     let _u = ctx.counters.set(CNT_ALLOC_CALLS, v + 1)
+}
+
+fn vc_mark_word(ctx: VcCtx) -> void {
+    let _u = ctx.counters.set(CNT_WORD_USED, 1)
+}
+
+fn vc_mark_mix_hash(ctx: VcCtx) -> void {
+    let _u = ctx.counters.set(CNT_MIX_HASH_USED, 1)
+    let _u2 = ctx.counters.set(CNT_AUFBV_USED, 1)
+}
+
+fn vc_mark_aufbv(ctx: VcCtx) -> void {
+    let _u = ctx.counters.set(CNT_AUFBV_USED, 1)
 }
 
 fn smt_and(a: String, b: String) -> String {
@@ -472,6 +493,10 @@ fn init_heap_env(env: SymEnv) -> void {
     sym_env_set(env, "__heap_alive", smt_array_expr("heap_alive_0", "arr_bool"))
     sym_env_set(env, "__heap_mem", smt_array_expr("heap_mem_0", "arr_i64"))
     sym_env_set(env, "__heap_init", smt_array_expr("heap_init_0", "arr_bool"))
+    sym_env_set(env, "__word_cap", smt_array_expr("word_cap_0", "arr_i64"))
+    sym_env_set(env, "__word_alive", smt_array_expr("word_alive_0", "arr_bool"))
+    sym_env_set(env, "__word_mem", smt_array_expr("word_mem_0", "arr_i64"))
+    sym_env_set(env, "__word_init", smt_array_expr("word_init_0", "arr_bool"))
 }
 
 fn get_heap_expr(env: SymEnv, key: String, fallback: String) -> String {
@@ -483,6 +508,10 @@ fn get_heap_expr(env: SymEnv, key: String, fallback: String) -> String {
 
 fn constrain_live_handle(ctx: VcCtx, h_expr: String) -> void {
     ctx.assumptions.push("(=> (select heap_alive_0 " + h_expr + ") (and (bvsgt " + h_expr + " (_ bv0 64)) (bvslt " + h_expr + " (_ bv1048576 64)) (bvsge (select heap_len_0 " + h_expr + ") (_ bv0 64)) (bvsle (select heap_len_0 " + h_expr + ") (select heap_cap_0 " + h_expr + ")) (bvsle (select heap_cap_0 " + h_expr + ") (_ bv1048576 64))))")
+}
+
+fn constrain_live_word_handle(ctx: VcCtx, h_expr: String) -> void {
+    ctx.assumptions.push("(=> (select word_alive_0 " + h_expr + ") (and (bvsgt " + h_expr + " (_ bv0 64)) (bvslt " + h_expr + " (_ bv1048576 64)) (bvsge (select word_cap_0 " + h_expr + ") (_ bv0 64)) (bvsle (select word_cap_0 " + h_expr + ") (_ bv1048576 64))))")
 }
 
 // ---------------------------------------------------------------------------
@@ -744,7 +773,76 @@ fn eval_kir_call(ctx: VcCtx, expr_node: i64, start_env: SymEnv, start_pc: String
         sym_env_set(env, "__heap_alive", smt_array_expr("(store " + alive_arr + " " + h + " false)", "arr_bool"))
         return ExprOut { val: smt_bv_zero(64, true), env: env, continuing_pc: pc }
     }
-    if link_name == "typed_buffer_create" || link_name == "keel_typed_buf_create" || link_name == "keel_bytes_create" || link_name == "keel_bytes_create_owned" {
+    if link_name == "keel_typed_buf_is_arena_backed" {
+        vc_mark_heap(ctx)
+        let h = smt_cast_bv(arg_vals.index_get(0), meta_i64()).expr
+        constrain_live_handle(ctx, h)
+        let alive_arr = get_heap_expr(env, "__heap_alive", "heap_alive_0")
+        emit_safety_vc(ctx, pc, "heap_liveness", "keel_typed_buf_is_arena_backed live handle", "(select " + alive_arr + " " + h + ")")
+        let flag = "arena_flag_" + fmt_i64(vc_next_id(ctx, CNT_SYM))
+        ctx.decls.push("(declare-const " + flag + " Bool)")
+        return ExprOut { val: smt_bv_expr("(ite " + flag + " (_ bv1 64) (_ bv0 64))", meta_i64()), env: env, continuing_pc: pc }
+    }
+    if link_name == "keel_collection_words_create" {
+        vc_mark_word(ctx)
+        vc_bump_alloc(ctx)
+        let cnt64 = smt_cast_bv(arg_vals.index_get(0), meta_i64()).expr
+        emit_safety_vc(ctx, pc, "word_storage_bounds", "keel_collection_words_create count >= 0", "(bvsge " + cnt64 + " (_ bv0 64))")
+        let nh = "word_h_" + fmt_i64(vc_next_id(ctx, CNT_SYM))
+        ctx.decls.push("(declare-const " + nh + " (_ BitVec 64))")
+        let walive = get_heap_expr(env, "__word_alive", "word_alive_0")
+        let wcap = get_heap_expr(env, "__word_cap", "word_cap_0")
+        ctx.assumptions.push("(and (bvsgt " + nh + " (_ bv0 64)) (bvslt " + nh + " (_ bv1048576 64)) (not (select " + walive + " " + nh + ")))")
+        sym_env_set(env, "__word_alive", smt_array_expr("(store " + walive + " " + nh + " true)", "arr_bool"))
+        sym_env_set(env, "__word_cap", smt_array_expr("(store " + wcap + " " + nh + " " + cnt64 + ")", "arr_i64"))
+        return ExprOut { val: smt_bv_expr(nh, meta_i64()), env: env, continuing_pc: pc }
+    }
+    if link_name == "keel_collection_words_destroy" {
+        vc_mark_word(ctx)
+        let h = smt_cast_bv(arg_vals.index_get(0), meta_i64()).expr
+        constrain_live_word_handle(ctx, h)
+        let walive = get_heap_expr(env, "__word_alive", "word_alive_0")
+        emit_safety_vc(ctx, pc, "no_double_free", "keel_collection_words_destroy must not double-free handle",
+            "(=> (not (= " + h + " (_ bv0 64))) (select " + walive + " " + h + "))")
+        sym_env_set(env, "__word_alive", smt_array_expr("(store " + walive + " " + h + " false)", "arr_bool"))
+        return ExprOut { val: smt_bv_zero(64, true), env: env, continuing_pc: pc }
+    }
+    if link_name == "keel_collection_word_load" {
+        vc_mark_word(ctx)
+        let h = smt_cast_bv(arg_vals.index_get(0), meta_i64()).expr
+        let idx64 = smt_cast_bv(arg_vals.index_get(1), meta_i64()).expr
+        constrain_live_word_handle(ctx, h)
+        let walive = get_heap_expr(env, "__word_alive", "word_alive_0")
+        let wcap = get_heap_expr(env, "__word_cap", "word_cap_0")
+        let wmem = get_heap_expr(env, "__word_mem", "word_mem_0")
+        emit_safety_vc(ctx, pc, "word_load_safety", "keel_collection_word_load live & in-bounds",
+            "(and (select " + walive + " " + h + ") (bvsge " + idx64 + " (_ bv0 64)) (bvslt " + idx64 + " (select " + wcap + " " + h + ")))")
+        let slot = word_slot_addr_expr(h, idx64)
+        return ExprOut { val: smt_bv_expr("(select " + wmem + " " + slot + ")", meta_i64()), env: env, continuing_pc: pc }
+    }
+    if link_name == "keel_collection_word_store" {
+        vc_mark_word(ctx)
+        let h = smt_cast_bv(arg_vals.index_get(0), meta_i64()).expr
+        let idx64 = smt_cast_bv(arg_vals.index_get(1), meta_i64()).expr
+        let val64 = smt_cast_bv(arg_vals.index_get(2), meta_i64()).expr
+        constrain_live_word_handle(ctx, h)
+        let walive = get_heap_expr(env, "__word_alive", "word_alive_0")
+        let wcap = get_heap_expr(env, "__word_cap", "word_cap_0")
+        let wmem = get_heap_expr(env, "__word_mem", "word_mem_0")
+        let winit = get_heap_expr(env, "__word_init", "word_init_0")
+        emit_safety_vc(ctx, pc, "word_store_safety", "keel_collection_word_store live & in-bounds",
+            "(and (select " + walive + " " + h + ") (bvsge " + idx64 + " (_ bv0 64)) (bvslt " + idx64 + " (select " + wcap + " " + h + ")))")
+        let slot = word_slot_addr_expr(h, idx64)
+        sym_env_set(env, "__word_mem", smt_array_expr("(store " + wmem + " " + slot + " " + val64 + ")", "arr_i64"))
+        sym_env_set(env, "__word_init", smt_array_expr("(store " + winit + " " + slot + " true)", "arr_bool"))
+        return ExprOut { val: smt_bv_zero(64, true), env: env, continuing_pc: pc }
+    }
+    if link_name == "keel_collection_mix_hash" {
+        vc_mark_mix_hash(ctx)
+        let h = smt_cast_bv(arg_vals.index_get(0), meta_i64()).expr
+        return ExprOut { val: smt_bv_expr("(keel_mix_hash " + h + ")", meta_i64()), env: env, continuing_pc: pc }
+    }
+    if link_name == "typed_buffer_create" || link_name == "keel_typed_buf_create" || link_name == "keel_typed_buf_create_owned" || link_name == "keel_bytes_create" || link_name == "keel_bytes_create_owned" {
         vc_mark_heap(ctx)
         vc_bump_alloc(ctx)
         let cap_arg = if arg_vals.len() == 3 { arg_vals.index_get(2) } else { arg_vals.index_get(0) }
@@ -776,6 +874,10 @@ fn eval_kir_call(ctx: VcCtx, expr_node: i64, start_env: SymEnv, start_pc: String
             sym_env_set(callee_env, "__heap_alive", SmtVal { expr: get_heap_expr(env, "__heap_alive", "heap_alive_0"), ty: "arr_bool", bits: 64, signed: true, is_bool: false, is_array: true })
             sym_env_set(callee_env, "__heap_mem", SmtVal { expr: get_heap_expr(env, "__heap_mem", "heap_mem_0"), ty: "arr_i64", bits: 64, signed: true, is_bool: false, is_array: true })
             sym_env_set(callee_env, "__heap_init", SmtVal { expr: get_heap_expr(env, "__heap_init", "heap_init_0"), ty: "arr_bool", bits: 64, signed: true, is_bool: false, is_array: true })
+            sym_env_set(callee_env, "__word_cap", SmtVal { expr: get_heap_expr(env, "__word_cap", "word_cap_0"), ty: "arr_i64", bits: 64, signed: true, is_bool: false, is_array: true })
+            sym_env_set(callee_env, "__word_alive", SmtVal { expr: get_heap_expr(env, "__word_alive", "word_alive_0"), ty: "arr_bool", bits: 64, signed: true, is_bool: false, is_array: true })
+            sym_env_set(callee_env, "__word_mem", SmtVal { expr: get_heap_expr(env, "__word_mem", "word_mem_0"), ty: "arr_i64", bits: 64, signed: true, is_bool: false, is_array: true })
+            sym_env_set(callee_env, "__word_init", SmtVal { expr: get_heap_expr(env, "__word_init", "word_init_0"), ty: "arr_bool", bits: 64, signed: true, is_bool: false, is_array: true })
             let mut pi = 0
             while pi < j_len(a, callee_params) && pi < arg_vals.len() {
                 let pname = j_get_str(a, j_at(a, callee_params, pi), "name")
@@ -819,6 +921,10 @@ fn eval_kir_call(ctx: VcCtx, expr_node: i64, start_env: SymEnv, start_pc: String
                     if let Some(ha) = sym_env_find(rp.env, "__heap_alive") { sym_env_set(step_env, "__heap_alive", ha) }
                     if let Some(hm) = sym_env_find(rp.env, "__heap_mem") { sym_env_set(step_env, "__heap_mem", hm) }
                     if let Some(hi) = sym_env_find(rp.env, "__heap_init") { sym_env_set(step_env, "__heap_init", hi) }
+                    if let Some(wc) = sym_env_find(rp.env, "__word_cap") { sym_env_set(step_env, "__word_cap", wc) }
+                    if let Some(wa) = sym_env_find(rp.env, "__word_alive") { sym_env_set(step_env, "__word_alive", wa) }
+                    if let Some(wm) = sym_env_find(rp.env, "__word_mem") { sym_env_set(step_env, "__word_mem", wm) }
+                    if let Some(wi) = sym_env_find(rp.env, "__word_init") { sym_env_set(step_env, "__word_init", wi) }
                     if ri == 0 {
                         merged_env = step_env
                     } else {
@@ -1436,6 +1542,43 @@ fn collect_loop_modified_vars(a: JsonArena, kir: i64, start_idx: i64, end_idx: i
     return mods
 }
 
+fn expr_mutates_kind(a: JsonArena, node: i64, kind: i64) -> bool {
+    // kind: 0 = heap_mem/init, 1 = heap_len, 2 = heap_cap, 3 = word_mem/init
+    if j_kind(a, node) != J_ARR || j_len(a, node) == 0 { return false }
+    let tag = j_str(a, j_at(a, node, 0))
+    if kind == 0 && tag == "PTR_STORE" { return true }
+    if tag == "call" && j_len(a, node) >= 2 {
+        let lname = j_str(a, j_at(a, node, 1))
+        if kind == 0 && (str_contains(lname, "write") || str_contains(lname, "store") || str_contains(lname, "set") || str_contains(lname, "swap") || str_contains(lname, "push") || str_contains(lname, "fill")) {
+            return true
+        }
+        if kind == 1 && (lname == "keel_typed_buf_set_len" || lname == "keel_typed_buf_clear" || lname == "keel_bytes_commit" || lname == "keel_bytes_push" || lname == "keel_bytes_clear" || str_contains(lname, ".push") || str_contains(lname, ".pop") || str_contains(lname, ".clear")) {
+            return true
+        }
+        if kind == 2 && (lname == "keel_typed_buf_reserve" || lname == "typed_buffer_reserve" || lname == "keel_bytes_reserve" || lname == "keel_bytes_push" || str_contains(lname, ".push") || str_contains(lname, ".reserve")) {
+            return true
+        }
+        if kind == 3 && (lname == "keel_collection_word_store" || str_contains(lname, "store_word")) {
+            return true
+        }
+    }
+    let mut i = 1
+    while i < j_len(a, node) {
+        if expr_mutates_kind(a, j_at(a, node, i), kind) { return true }
+        i += 1
+    }
+    return false
+}
+
+fn loop_body_mutates_kind(a: JsonArena, kir: i64, start_idx: i64, end_idx: i64, kind: i64) -> bool {
+    let mut i = start_idx
+    while i < end_idx {
+        if expr_mutates_kind(a, j_at(a, kir, i), kind) { return true }
+        i += 1
+    }
+    return false
+}
+
 fn compile_loop_inv_conj(invs: Vec[String], env: SymEnv, old_env: SymEnv) -> Result[String, String] {
     let mut conj = "true"
     let mut i = 0
@@ -1590,6 +1733,40 @@ fn exec_kir_stmt_range(ctx: VcCtx, kir: i64, start_idx: i64, end_idx: i64, start
                     }
                     mi += 1
                 }
+                if loop_body_mutates_kind(a, kir, i + 1, endw, 0) {
+                    vc_mark_heap(ctx)
+                    let hmid = vc_next_id(ctx, CNT_SYM)
+                    let hm_sym = "havoc_heap_mem_" + fmt_i64(hmid)
+                    let hi_sym = "havoc_heap_init_" + fmt_i64(hmid)
+                    ctx.decls.push("(declare-const " + hm_sym + " (Array (_ BitVec 64) (_ BitVec 64)))")
+                    ctx.decls.push("(declare-const " + hi_sym + " (Array (_ BitVec 64) Bool))")
+                    sym_env_set(havoc_env, "__heap_mem", smt_array_expr(hm_sym, "arr_i64"))
+                    sym_env_set(havoc_env, "__heap_init", smt_array_expr(hi_sym, "arr_bool"))
+                }
+                if loop_body_mutates_kind(a, kir, i + 1, endw, 1) {
+                    vc_mark_heap(ctx)
+                    let hlid = vc_next_id(ctx, CNT_SYM)
+                    let hl_sym = "havoc_heap_len_" + fmt_i64(hlid)
+                    ctx.decls.push("(declare-const " + hl_sym + " (Array (_ BitVec 64) (_ BitVec 64)))")
+                    sym_env_set(havoc_env, "__heap_len", smt_array_expr(hl_sym, "arr_i64"))
+                }
+                if loop_body_mutates_kind(a, kir, i + 1, endw, 2) {
+                    vc_mark_heap(ctx)
+                    let hcid = vc_next_id(ctx, CNT_SYM)
+                    let hc_sym = "havoc_heap_cap_" + fmt_i64(hcid)
+                    ctx.decls.push("(declare-const " + hc_sym + " (Array (_ BitVec 64) (_ BitVec 64)))")
+                    sym_env_set(havoc_env, "__heap_cap", smt_array_expr(hc_sym, "arr_i64"))
+                }
+                if loop_body_mutates_kind(a, kir, i + 1, endw, 3) {
+                    vc_mark_word(ctx)
+                    let wmid = vc_next_id(ctx, CNT_SYM)
+                    let wm_sym = "havoc_word_mem_" + fmt_i64(wmid)
+                    let wi_sym = "havoc_word_init_" + fmt_i64(wmid)
+                    ctx.decls.push("(declare-const " + wm_sym + " (Array (_ BitVec 64) (_ BitVec 64)))")
+                    ctx.decls.push("(declare-const " + wi_sym + " (Array (_ BitVec 64) Bool))")
+                    sym_env_set(havoc_env, "__word_mem", smt_array_expr(wm_sym, "arr_i64"))
+                    sym_env_set(havoc_env, "__word_init", smt_array_expr(wi_sym, "arr_bool"))
+                }
                 let inv_havoc = compile_loop_inv_conj(ctx.contracts.loop_invs, havoc_env, old_snap) catch { "false" }
                 let co_h = eval_kir_expr(ctx, cond_node, havoc_env, smt_and(pc, inv_havoc))
                 let cb_h = smt_cast_bv(co_h.val, resolve_machine_type("bool"))
@@ -1697,6 +1874,9 @@ pub fn build_function_vc_bundle(a: JsonArena, fn_node: i64) -> Result[VcBundle, 
     counters.push(0)
     counters.push(0)
     counters.push(0)
+    counters.push(0)
+    counters.push(0)
+    counters.push(0)
 
     let ctx = VcCtx {
         arena: a,
@@ -1733,7 +1913,10 @@ pub fn build_function_vc_bundle(a: JsonArena, fn_node: i64) -> Result[VcBundle, 
     let mut ri = 0
     while ri < contracts.requires_exprs.len() {
         let rexpr = contracts.requires_exprs.index_get(ri)
-        if str_contains(rexpr, "buf_") { vc_mark_heap(ctx) }
+        if str_contains(rexpr, "buf_") || str_contains(rexpr, "view_") { vc_mark_heap(ctx) }
+        if str_contains(rexpr, "word_") { vc_mark_word(ctx) }
+        if str_contains(rexpr, "mix_hash") { vc_mark_mix_hash(ctx) }
+        if str_contains(rexpr, "forall_range") || str_contains(rexpr, "exists_range") || str_contains(rexpr, "buf_frame_range") { vc_mark_aufbv(ctx) }
         let rv = try compile_contract_expr(rexpr, env, old_env, meta_i64())
         pre_conj = smt_and(pre_conj, rv.expr)
         ri += 1
@@ -1741,7 +1924,9 @@ pub fn build_function_vc_bundle(a: JsonArena, fn_node: i64) -> Result[VcBundle, 
     let mut mii = 0
     while mii < contracts.model_invs.len() {
         let mexpr = contracts.model_invs.index_get(mii)
-        if str_contains(mexpr, "buf_") { vc_mark_heap(ctx) }
+        if str_contains(mexpr, "buf_") || str_contains(mexpr, "view_") { vc_mark_heap(ctx) }
+        if str_contains(mexpr, "word_") { vc_mark_word(ctx) }
+        if str_contains(mexpr, "forall_range") || str_contains(mexpr, "exists_range") { vc_mark_aufbv(ctx) }
         if params != -1 && j_len(a, params) > 0 && j_get_str(a, j_at(a, params, 0), "name") == "self" {
             let mv = try compile_contract_expr(mexpr, env, old_env, meta_i64())
             pre_conj = smt_and(pre_conj, mv.expr)
@@ -1750,10 +1935,20 @@ pub fn build_function_vc_bundle(a: JsonArena, fn_node: i64) -> Result[VcBundle, 
     }
     let mut ei0 = 0
     while ei0 < contracts.ensures_exprs.len() {
-        if str_contains(contracts.ensures_exprs.index_get(ei0), "buf_") {
-            vc_mark_heap(ctx)
-        }
+        let e0 = contracts.ensures_exprs.index_get(ei0)
+        if str_contains(e0, "buf_") || str_contains(e0, "view_") { vc_mark_heap(ctx) }
+        if str_contains(e0, "word_") { vc_mark_word(ctx) }
+        if str_contains(e0, "mix_hash") { vc_mark_mix_hash(ctx) }
+        if str_contains(e0, "forall_range") || str_contains(e0, "exists_range") || str_contains(e0, "buf_frame_range") { vc_mark_aufbv(ctx) }
         ei0 += 1
+    }
+    let mut li0 = 0
+    while li0 < contracts.loop_invs.len() {
+        let l0 = contracts.loop_invs.index_get(li0)
+        if str_contains(l0, "buf_") || str_contains(l0, "view_") { vc_mark_heap(ctx) }
+        if str_contains(l0, "word_") { vc_mark_word(ctx) }
+        if str_contains(l0, "forall_range") || str_contains(l0, "exists_range") || str_contains(l0, "buf_frame_range") { vc_mark_aufbv(ctx) }
+        li0 += 1
     }
 
     if contracts.is_trusted {
@@ -1768,6 +1963,10 @@ pub fn build_function_vc_bundle(a: JsonArena, fn_node: i64) -> Result[VcBundle, 
             pre_conj: pre_conj,
             obligations: ctx.obligations,
             uses_heap_arrays: counters.index_get(CNT_HEAP_USED) != 0,
+            uses_word_arrays: counters.index_get(CNT_WORD_USED) != 0,
+            uses_mix_hash: counters.index_get(CNT_MIX_HASH_USED) != 0,
+            uses_aufbv: counters.index_get(CNT_AUFBV_USED) != 0,
+            has_real_kir_body: false,
             alloc_calls_count: 0,
             fn_no_alloc_effect: no_alloc_eff,
         })
@@ -1781,7 +1980,8 @@ pub fn build_function_vc_bundle(a: JsonArena, fn_node: i64) -> Result[VcBundle, 
     })
 
     let kir = j_get(a, fn_node, "kir_body")
-    if j_kind(a, kir) == J_ARR && j_len(a, kir) > 1 {
+    let has_real_kir = j_kind(a, kir) == J_ARR && j_len(a, kir) > 1
+    if has_real_kir {
         let exec_out = exec_kir_stmt_range(ctx, kir, 1, j_len(a, kir), env, pre_conj)
         if exec_out.fallthrough_pc != "false" && ret_ty == "void" {
             let fenv = sym_env_clone(exec_out.env)
@@ -1795,6 +1995,16 @@ pub fn build_function_vc_bundle(a: JsonArena, fn_node: i64) -> Result[VcBundle, 
     let mut rpi = 0
     while rpi < ctx.returns.len() {
         let rp = ctx.returns.index_get(rpi)
+        // Bind mutable-borrow prophecy `__final.<param>` for final(x) expressions
+        let mut fpi = 0
+        while fpi < j_len(a, params) {
+            let fpname = j_get_str(a, j_at(a, params, fpi), "name")
+            if let Some(fv) = sym_env_find(rp.env, fpname) {
+                sym_env_set(rp.env, "__final." + fpname, fv)
+            }
+            sym_env_copy_prefix(rp.env, rp.env, "__final." + fpname, fpname)
+            fpi += 1
+        }
         let mut ei = 0
         while ei < contracts.ensures_exprs.len() {
             let eexpr = contracts.ensures_exprs.index_get(ei)
@@ -1811,6 +2021,8 @@ pub fn build_function_vc_bundle(a: JsonArena, fn_node: i64) -> Result[VcBundle, 
     }
 
     let uses_heap = counters.index_get(CNT_HEAP_USED) != 0
+    let uses_word = counters.index_get(CNT_WORD_USED) != 0
+    let uses_mix = counters.index_get(CNT_MIX_HASH_USED) != 0
     let final_decls = Vec[String].create()
     if uses_heap {
         final_decls.push("(declare-const heap_len_0 (Array (_ BitVec 64) (_ BitVec 64)))")
@@ -1819,10 +2031,41 @@ pub fn build_function_vc_bundle(a: JsonArena, fn_node: i64) -> Result[VcBundle, 
         final_decls.push("(declare-const heap_mem_0 (Array (_ BitVec 64) (_ BitVec 64)))")
         final_decls.push("(declare-const heap_init_0 (Array (_ BitVec 64) Bool))")
     }
+    if uses_word {
+        final_decls.push("(declare-const word_cap_0 (Array (_ BitVec 64) (_ BitVec 64)))")
+        final_decls.push("(declare-const word_alive_0 (Array (_ BitVec 64) Bool))")
+        final_decls.push("(declare-const word_mem_0 (Array (_ BitVec 64) (_ BitVec 64)))")
+        final_decls.push("(declare-const word_init_0 (Array (_ BitVec 64) Bool))")
+    }
+    if uses_mix {
+        final_decls.push("(declare-fun keel_mix_hash ((_ BitVec 64)) (_ BitVec 64))")
+    }
     let mut d_idx = 0
     while d_idx < ctx.decls.len() {
         final_decls.push(ctx.decls.index_get(d_idx))
         d_idx += 1
+    }
+
+    let mut uses_aufbv = counters.index_get(CNT_AUFBV_USED) != 0 || uses_mix
+    if !uses_aufbv {
+        let mut oi = 0
+        while oi < ctx.obligations.len() {
+            if smt_expr_needs_aufbv(ctx.obligations.index_get(oi).assertion_negated) {
+                uses_aufbv = true
+                break
+            }
+            oi += 1
+        }
+    }
+    if !uses_aufbv {
+        let mut ai = 0
+        while ai < ctx.assumptions.len() {
+            if smt_expr_needs_aufbv(ctx.assumptions.index_get(ai)) {
+                uses_aufbv = true
+                break
+            }
+            ai += 1
+        }
     }
 
     return Ok(VcBundle {
@@ -1835,7 +2078,11 @@ pub fn build_function_vc_bundle(a: JsonArena, fn_node: i64) -> Result[VcBundle, 
         smt_assumptions: ctx.assumptions,
         pre_conj: pre_conj,
         obligations: ctx.obligations,
-        uses_heap_arrays: uses_heap,
+        uses_heap_arrays: uses_heap || uses_word,
+        uses_word_arrays: uses_word,
+        uses_mix_hash: uses_mix,
+        uses_aufbv: uses_aufbv,
+        has_real_kir_body: has_real_kir,
         alloc_calls_count: counters.index_get(CNT_ALLOC_CALLS),
         fn_no_alloc_effect: no_alloc_eff,
     })
