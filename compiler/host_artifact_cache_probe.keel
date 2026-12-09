@@ -188,7 +188,8 @@ pub fn hac_obs_extract(snapshot: String, root: String, input: String, build_id: 
             hac_u32(anchor, "line") ?? { 0 }))
     }
     for frame in frames {
-        let mut file = hac_virtual_file(if frame.file == "" { input } else { frame.file }, input, root, prefix)
+        let source = if frame.file == "" { input } else { hpb_absolute(root, frame.file) }
+        let mut file = hac_virtual_file(source, input, root, prefix)
         let mut line = frame.line
         let mut symbol = frame.symbol
         let specialization = frame.generic_specialization
@@ -780,7 +781,7 @@ pub fn hac_probe_symbols_destroy(symbols: Vec[HacProbeSymbol]) {
 fn hac_probe_file(input: String, file: String) -> String {
     return hps_canonical(hpb_absolute(path_dirname(input), file))
 }
-pub fn hac_probe_bind(kir: String, input: String, snapshot: String, target: String) -> Vec[HacProbeSymbol] {
+pub fn hac_probe_bind(kir: String, input: String, root: String, snapshot: String, target: String) -> Vec[HacProbeSymbol] {
     let bound = Vec[HacProbeSymbol].new()
     let declarations = hps_gov_array(snapshot, "symbols")
     defer declarations.destroy()
@@ -791,6 +792,10 @@ pub fn hac_probe_bind(kir: String, input: String, snapshot: String, target: Stri
     if declaration == "" { return bound }
     let name = hac_text(declaration, "name")
     let file = hac_probe_file(input, hac_text(declaration, "file"))
+    let mappings = hac_source_mappings(0, root, host_std_root())
+    defer mappings.destroy()
+    let virtual = hac_virtualize_path(mappings, file)
+    let kir_file = if starts_with(virtual, "@project/") { str_slice(virtual, 9, virtual.len) } else { virtual }
     let line = hac_u32(declaration, "line") ?? { 0 }
     let key = blake3_hex(kir)
     let lines = hpb_lines(kir)
@@ -824,7 +829,7 @@ pub fn hac_probe_bind(kir: String, input: String, snapshot: String, target: Stri
                 defer parts.destroy()
                 let symbol = parts.get(1) ?? { "" }
                 let path = paths.get(file_id) ?? { "" }
-                if path != "" && hac_probe_file(input, path) == file &&
+                if path != "" && (path == kir_file || hac_probe_file(input, path) == file) &&
                     (symbol == name || symbol == target || location == line) {
                     bound.push(HacProbeSymbol { qualified_name: target, symbol: symbol, cgu_key: key, site_id: 0,
                         fields: hac_probe_bind_fields(parts, symbol, types, declarations) })
@@ -1088,7 +1093,7 @@ fn hac_probe_prepare(request: HcdProbeRequest, backend: HacBackend, spec: HacPro
     return hac_probe_store(request.root, shadow, bytes)
 }
 fn hac_probe_execute(request: HcdProbeRequest, spec: HacProbeSpec, backend: HacBackend) -> Result[i64, String] {
-    let bound = hac_probe_bind(request.kir, request.input, request.snapshot, spec.target)
+    let bound = hac_probe_bind(request.kir, request.input, request.root, request.snapshot, spec.target)
     defer hac_probe_symbols_destroy(bound)
     let resolution = hac_probe_resolve(spec, request.snapshot, bound)
     defer resolution.candidates.destroy()

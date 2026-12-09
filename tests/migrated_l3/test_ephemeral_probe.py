@@ -330,6 +330,17 @@ class EphemeralProbeMigration(unittest.TestCase):
         self.assertEqual(missing["data"]["candidates"], [])
         self.assertIsNone(missing["build_id"])
 
+    def test_resolution_repo_relative_source(self):
+        (self.work / "keel.mod").write_text('{ name: "probe_fixture", paths: ["src"] }\n', encoding="utf-8")
+        source_dir = self.work / "src"
+        source_dir.mkdir()
+        source = make_order_fixture(source_dir)
+        result = probe_result(
+            "run", source, "at pkg.order::settle capture {qty}", self.work, self.env,
+        )
+        self.assert_status_ok(result)
+        self.assertEqual(hit_values(result), [[42], [150], [150], [-(2**63)]])
+
     def test_resolution_same_cgu_ambiguity(self):
         source = self.work / "order.keel"
         source.write_text(
