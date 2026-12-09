@@ -17,6 +17,7 @@ import unittest
 from unittest.mock import patch
 import urllib.error
 import urllib.request
+import urllib.response
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -554,6 +555,9 @@ class ReleaseDownloadTests(unittest.TestCase):
             self.timeouts.append(timeout)
 
     class _SocketResponse(io.BytesIO):
+        code = 200
+        msg = "OK"
+
         def __init__(self, payload, *, fp_socket_path=True):
             super().__init__(payload)
             self.headers = Message()
@@ -569,6 +573,9 @@ class ReleaseDownloadTests(unittest.TestCase):
                     )
                 )
 
+        def info(self):
+            return self.headers
+
     def test_bearer_header_is_scoped_to_the_initial_github_request(self):
         with tempfile.TemporaryDirectory() as temporary, patch.dict(
             os.environ, {"GH_TOKEN": "test-gh-token", "GITHUB_TOKEN": "test-fallback-token"}, clear=True
@@ -582,7 +589,7 @@ class ReleaseDownloadTests(unittest.TestCase):
                 with self.subTest(host=host):
                     response = io.BytesIO(b"asset")
                     response.headers = Message()
-                    with patch.object(urllib.request, "urlopen", return_value=response) as open_url:
+                    with patch.object(urllib.request.OpenerDirector, "open", return_value=response) as open_url:
                         url = f"https://{host}/asset"
                         fetcher.download_record({"url": url}, Path(temporary) / "asset")
                     request = open_url.call_args.args[0]
@@ -603,7 +610,7 @@ class ReleaseDownloadTests(unittest.TestCase):
             urllib.error.URLError("connection reset"),
         ]
         with tempfile.TemporaryDirectory() as temporary, patch.object(
-            urllib.request, "urlopen", side_effect=[*failures, response]
+            urllib.request.OpenerDirector, "open", side_effect=[*failures, response]
         ), patch.object(fetcher.time, "sleep") as sleep:
             dest = Path(temporary) / "asset"
             fetcher.download_record({"url": url}, dest)
@@ -627,7 +634,7 @@ class ReleaseDownloadTests(unittest.TestCase):
             return original_unlink(path, missing_ok=missing_ok)
 
         with patch.object(fetcher.time, "monotonic", clock.monotonic), patch.object(
-            urllib.request, "urlopen", side_effect=[slow_response, success_response]
+            urllib.request.OpenerDirector, "open", side_effect=[slow_response, success_response]
         ), patch.object(fetcher.time, "sleep") as sleep, patch.object(
             Path, "unlink", recording_unlink
         ):
@@ -648,7 +655,7 @@ class ReleaseDownloadTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary, patch.object(
             fetcher.time, "monotonic", clock.monotonic
         ), patch.object(
-            urllib.request, "urlopen", side_effect=[slow_response, success_response]
+            urllib.request.OpenerDirector, "open", side_effect=[slow_response, success_response]
         ), patch.object(fetcher.time, "sleep") as sleep:
             destination = Path(temporary) / "asset"
             fetcher.download_record({"url": url}, destination, attempt_timeout=1.0)
@@ -660,18 +667,84 @@ class ReleaseDownloadTests(unittest.TestCase):
         url = "https://github.com/asset"
         for fp_socket_path in (True, False):
             with self.subTest(fp_socket_path=fp_socket_path):
-                clock = self._SteppingClock(step=0.2)
+                clock = self._SteppingClock(step=0.125)
                 response = self._SocketResponse(b"asset", fp_socket_path=fp_socket_path)
                 with tempfile.TemporaryDirectory() as temporary, patch.object(
                     fetcher.time, "monotonic", clock.monotonic
-                ), patch.object(urllib.request, "urlopen", return_value=response) as open_url:
+                ), patch.object(urllib.request.HTTPSHandler, "https_open", return_value=response) as open_url:
                     destination = Path(temporary) / "asset"
                     fetcher.download_record({"url": url}, destination, attempt_timeout=1.0)
 
-                self.assertAlmostEqual(open_url.call_args.kwargs["timeout"], 0.8)
-                self.assertEqual(len(response.socket.timeouts), 2)
-                self.assertAlmostEqual(response.socket.timeouts[0], 0.6)
-                self.assertAlmostEqual(response.socket.timeouts[1], 0.2)
+                self.assertEqual(open_url.call_args.args[0].timeout, 0.875)
+                self.assertEqual(response.socket.timeouts, [0.625, 0.375])
+
+    def test_late_response_headers_are_retried_before_opening_the_destination(self):
+        clock = self._FakeClock()
+        late_response = self._SocketResponse(b"too late")
+        success_response = self._SocketResponse(b"asset")
+        responses = iter((late_response, success_response))
+
+        def open_response(request):
+            response = next(responses)
+            if response is late_response:
+                clock.advance(1.25)
+            return response
+
+        with tempfile.TemporaryDirectory() as temporary, patch.object(
+            fetcher.time, "monotonic", clock.monotonic
+        ), patch.object(urllib.request.HTTPSHandler, "https_open", side_effect=open_response), patch.object(
+            fetcher.time, "sleep"
+        ) as sleep, patch.object(Path, "open", autospec=True, side_effect=Path.open) as open_file:
+            destination = Path(temporary) / "asset"
+            fetcher.download_record({"url": "https://github.com/asset"}, destination, attempt_timeout=1.0)
+            open_file.assert_called_once_with(destination, "wb")
+            self.assertEqual(destination.read_bytes(), b"asset")
+
+        self.assertTrue(late_response.closed)
+        self.assertTrue(success_response.closed)
+        sleep.assert_called_once_with(1)
+
+    def test_redirect_hops_share_an_attempt_deadline_and_retry_with_a_fresh_budget(self):
+        clock = self._FakeClock()
+        release = "https://github.com/asset"
+        cdn = "https://release-assets.githubusercontent.com/asset"
+        edge = "https://cdn.example.com/asset"
+        unused = "https://alternate-cdn.example.com/asset"
+        hops = iter((
+            (0.25, 302, cdn), (0.25, 307, edge), (0.5, 302, unused),
+            (0.25, 302, cdn), (0.0, 200, None),
+        ))
+        opened = []
+        responses = []
+
+        def open_hop(request):
+            opened.append((request.full_url, request.timeout, request.get_header("Authorization")))
+            delay, status, location = next(hops)
+            clock.advance(delay)
+            headers = Message()
+            if location is not None:
+                headers["Location"] = location
+            body = io.BytesIO(b"asset" if status == 200 else b"")
+            response = urllib.response.addinfourl(body, headers, request.full_url, status)
+            response.msg = "OK" if status == 200 else "Redirect"
+            responses.append(response)
+            return response
+
+        with tempfile.TemporaryDirectory() as temporary, patch.object(
+            fetcher.time, "monotonic", clock.monotonic
+        ), patch.object(urllib.request.HTTPSHandler, "https_open", side_effect=open_hop), patch.object(
+            fetcher.time, "sleep"
+        ) as sleep, patch.dict(os.environ, {"GH_TOKEN": "test-token"}, clear=True):
+            destination = Path(temporary) / "asset"
+            fetcher.download_record({"url": release}, destination, attempt_timeout=1.0)
+            self.assertEqual(destination.read_bytes(), b"asset")
+
+        self.assertEqual(opened, [
+            (release, 1.0, "Bearer test-token"), (cdn, 0.75, None), (edge, 0.5, None),
+            (release, 1.0, "Bearer test-token"), (cdn, 0.75, None),
+        ])
+        self.assertTrue(all(response.closed for response in responses))
+        sleep.assert_called_once_with(1)
 
     def test_every_expired_attempt_fails_with_a_clear_timeout_message(self):
         url = "https://github.com/asset"
@@ -682,7 +755,7 @@ class ReleaseDownloadTests(unittest.TestCase):
         ]
         with tempfile.TemporaryDirectory() as temporary, patch.object(
             fetcher.time, "monotonic", clock.monotonic
-        ), patch.object(urllib.request, "urlopen", side_effect=responses) as open_url, patch.object(
+        ), patch.object(urllib.request.OpenerDirector, "open", side_effect=responses) as open_url, patch.object(
             fetcher.time, "sleep"
         ) as sleep:
             destination = Path(temporary) / "asset"
@@ -697,7 +770,7 @@ class ReleaseDownloadTests(unittest.TestCase):
         url = "https://github.com/asset"
         error = urllib.error.HTTPError(url, 404, "missing", {}, None)
         with tempfile.TemporaryDirectory() as temporary, patch.object(
-            urllib.request, "urlopen", side_effect=error
+            urllib.request.OpenerDirector, "open", side_effect=error
         ) as open_url:
             dest = Path(temporary) / "asset"
             with self.assertRaisesRegex(fetcher.SdkError, "404"):

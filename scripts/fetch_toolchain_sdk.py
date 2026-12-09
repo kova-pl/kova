@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 import hashlib
 import http.client
 import json
@@ -243,6 +244,27 @@ def _cap_response_socket_timeout(response: object, timeout: float) -> None:
         settimeout(timeout)
 
 
+class _DeadlineRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def __init__(self, socket_timeout: Callable[[], float]):
+        self.socket_timeout = socket_timeout
+
+    def http_request(self, request: urllib.request.Request) -> urllib.request.Request:
+        # urllib propagates the previous request's timeout when it opens a redirect.
+        request.timeout = self.socket_timeout()
+        return request
+
+    https_request = ftp_request = http_request
+
+    def redirect_request(self, request, response, code, message, headers, new_url):
+        # urllib drains the redirect response before opening the next request.
+        try:
+            _cap_response_socket_timeout(response, self.socket_timeout())
+        except OSError:
+            response.close()
+            raise
+        return super().redirect_request(request, response, code, message, headers, new_url)
+
+
 def download_record(
     record: dict,
     destination: Path,
@@ -251,13 +273,8 @@ def download_record(
 ) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
     url = record["url"]
-    request = urllib.request.Request(url)
     origin = urllib.parse.urlsplit(url)
     token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
-    if token and origin.scheme == "https" and origin.netloc in {"github.com", "api.github.com"}:
-        # urllib copies ordinary headers to redirects, including cross-host redirects.
-        request.add_unredirected_header("Authorization", f"Bearer {token}")
-
     clock = time.monotonic
 
     def timeout_error() -> TimeoutError:
@@ -265,32 +282,36 @@ def download_record(
             f"download attempt exceeded {attempt_timeout:g}-second wall-clock deadline"
         )
 
+    def socket_timeout() -> float:
+        remaining = deadline - clock()
+        if remaining <= 0:
+            raise timeout_error()
+        return min(DOWNLOAD_SOCKET_TIMEOUT_SECONDS, remaining)
+
+    opener = urllib.request.build_opener(_DeadlineRedirectHandler(socket_timeout))
     for attempt in range(4):
+        request = urllib.request.Request(url)
+        if token and origin.scheme == "https" and origin.netloc in {"github.com", "api.github.com"}:
+            # urllib copies ordinary headers to redirects, including cross-host redirects.
+            request.add_unredirected_header("Authorization", f"Bearer {token}")
         deadline = clock() + attempt_timeout
         try:
-            remaining = deadline - clock()
-            if remaining <= 0:
-                raise timeout_error()
-            with urllib.request.urlopen(
-                request, timeout=min(DOWNLOAD_SOCKET_TIMEOUT_SECONDS, remaining)
-            ) as response, destination.open("wb") as stream:
-                read_chunk = getattr(response, "read1", response.read)
-                while True:
-                    remaining = deadline - clock()
-                    if remaining <= 0:
-                        raise timeout_error()
-                    _cap_response_socket_timeout(
-                        response, min(DOWNLOAD_SOCKET_TIMEOUT_SECONDS, remaining)
-                    )
-                    chunk = read_chunk(DOWNLOAD_CHUNK_SIZE)
-                    if clock() > deadline:
-                        raise timeout_error()
-                    if not chunk:
-                        break
-                    stream.write(chunk)
-                content_length = response.headers.get("Content-Length")
-                if content_length and stream.tell() < int(content_length):
-                    raise ConnectionError("incomplete HTTP response")
+            with opener.open(request) as response:
+                if clock() >= deadline:
+                    raise timeout_error()
+                with destination.open("wb") as stream:
+                    read_chunk = getattr(response, "read1", response.read)
+                    while True:
+                        _cap_response_socket_timeout(response, socket_timeout())
+                        chunk = read_chunk(DOWNLOAD_CHUNK_SIZE)
+                        if clock() > deadline:
+                            raise timeout_error()
+                        if not chunk:
+                            break
+                        stream.write(chunk)
+                    content_length = response.headers.get("Content-Length")
+                    if content_length and stream.tell() < int(content_length):
+                        raise ConnectionError("incomplete HTTP response")
             return
         except urllib.error.HTTPError as error:
             error.close()
