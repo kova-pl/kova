@@ -16,7 +16,7 @@ import annotations
 import kinds
 import rt_pkg_policy.{is_rt_package_name, rt_import_violation_reason}
 import opt.outline_tape_dag.{OutlineDeclKind, outline_source}
-import std.text.scan.{byte_slice}
+import std.text.scan.{byte_slice, contains}
 import std.collections.{Vec}
 
 const KIR_SOURCE_MAPPINGS: Key[Vec[HacPathMapping]] = Key[Vec[HacPathMapping]] {}
@@ -675,12 +675,16 @@ fn load_program_sources(st: CompilerState, file: String, starts: i64, project: i
     return true
 }
 
-fn source_package_header(st: CompilerState, source: String, file: String) -> String {
+fn source_package_header(st: CompilerState, source: String, file: String, require_qualified: bool) -> String {
     lex_source(st, source, file)
     skip_semis(st)
+    let mut qualified = false
     if peek_kind(st) == TOK_AT && package_prefix(st) {
-        while consume_kind(st, TOK_AT) { let _annotation = read_annotation(st) }
+        while consume_kind(st, TOK_AT) {
+            if annotation_name(read_annotation(st)) == "qualified_imports" { qualified = true }
+        }
     }
+    if require_qualified && !qualified { return "" }
     if !consume_kw(st, "package") || peek_kind(st) != TOK_IDENT { return "" }
     let mut name = peek_text(st)
     advance(st)
@@ -692,7 +696,6 @@ fn source_package_header(st: CompilerState, source: String, file: String) -> Str
 }
 
 fn load_package_siblings(st: CompilerState, loader: i64, root: String) -> bool {
-    if ivec_get(st.qualified_packages, 1) == 0 { return true }
     let paths = ivec_get(loader, 0)
     let loaded = ivec_get(loader, 1)
     let project = ivec_get(loader, 3)
@@ -703,7 +706,13 @@ fn load_package_siblings(st: CompilerState, loader: i64, root: String) -> bool {
         let file = svec_get(paths, id)
         let module = ivec_get(loaded, id) - 2
         id += 1
-        if !qualified_package(st, module) || source_has_extension(file, ".bmeta") { continue }
+        if module < 0 || source_has_extension(file, ".bmeta") ||
+            (module != 0 && !qualified_package(st, module)) { continue }
+        if module == 0 && !qualified_package(st, module) {
+            set_pos(st, ivec_get(st.module_starts, module))
+            skip_semis(st)
+            if !package_prefix(st) { continue }
+        }
         let owner = svec_get(st.module_packages, module)
         let directory = path_dirname(file)
         let key = directory + ":" + owner
@@ -712,24 +721,51 @@ fn load_package_siblings(st: CompilerState, loader: i64, root: String) -> bool {
         let names = Vec[String].new()
         defer names.destroy()
         hps_list_names(directory, names) catch error {
+            if !qualified_package(st, module) { continue }
             report_error(st, "E0151", path_relative(root, file), 1, 1, error)
             return false
         }
+        if !qualified_package(st, module) {
+            // A directly checked sibling may lack the annotation on the
+            // package entry file. Discover that entry before loading siblings.
+            for name in names {
+                let candidate = package_sibling_path(st, project, directory, name, index, paths)
+                if candidate == "" { continue }
+                let source = host_read_source(candidate)
+                if !contains(source, "qualified_imports") { continue }
+                let probe = st_new(false)
+                write_state_cell(probe.suppress_diagnostics, 1)
+                if source_package_header(probe, source, candidate, true) == owner {
+                    if !load_package_sibling(st, loader, root, file, candidate, owner) { return false }
+                    if qualified_package(st, module) { break }
+                }
+            }
+        }
+        if !qualified_package(st, module) { continue }
         for name in names {
-            if !source_has_extension(name, ".keel") && !source_has_extension(name, ".kova") { continue }
-            let sibling = source_candidate(st, project, path_join(directory, name), directory)
-            if sibling == "" || find_indexed_loaded_path(index, paths, sibling) >= 0 { continue }
+            let sibling = package_sibling_path(st, project, directory, name, index, paths)
+            if sibling == "" { continue }
             let probe = st_new(false)
             write_state_cell(probe.suppress_diagnostics, 1)
             let source = host_read_source(sibling)
-            if source_package_header(probe, source, sibling) != owner { continue }
-            if read_state_cell(st.frontend_caching) != 0 {
-                host_frontend_record_dependency(file, sibling)
-            }
-            if !load_module(st, loader, root, sibling, owner) { return false }
+            if source_package_header(probe, source, sibling, false) != owner { continue }
+            if !load_package_sibling(st, loader, root, file, sibling, owner) { return false }
         }
     }
     return true
+}
+
+fn package_sibling_path(st: CompilerState, project: i64, directory: String, name: String,
+                        index: i64, paths: i64) -> String {
+    if !source_has_extension(name, ".keel") && !source_has_extension(name, ".kova") { return "" }
+    let sibling = source_candidate(st, project, path_join(directory, name), directory)
+    return if sibling == "" || find_indexed_loaded_path(index, paths, sibling) >= 0 { "" } else { sibling }
+}
+
+fn load_package_sibling(st: CompilerState, loader: i64, root: String, file: String,
+                        sibling: String, owner: String) -> bool {
+    if read_state_cell(st.frontend_caching) != 0 { host_frontend_record_dependency(file, sibling) }
+    return load_module(st, loader, root, sibling, owner)
 }
 
 fn load_derive_module(st: CompilerState, loader: i64, root: String, token: i64, recipe: String,

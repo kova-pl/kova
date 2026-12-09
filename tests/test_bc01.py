@@ -48,6 +48,7 @@ fn main() { print_i64(input.parse() + one()) }
         self.assertEqual(self.kova("run", "main.keel").stdout.strip(), "42")
         sibling.write_text("package app\nfn one() -> i64 { return input.parse() }\n")
         self.kova("check", "main.keel", error="undefined")
+        self.kova("check", "helper.keel", error="undefined")
         sibling.write_text("package app\nfn one() -> i64 { return parse() }\n")
         self.kova("check", "main.keel", error="undefined function")
 
