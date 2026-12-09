@@ -1006,6 +1006,11 @@ void keel_ctx_pop(uint64_t type_id) {
     }
 }
 
+const void* keel_evidence_manager_get(uint64_t slot) {
+    if (slot == 0 || slot > 11) return NULL;
+    return keel_ctx_get(slot);
+}
+
 const void* keel_ctx_get(uint64_t type_id) {
     for (keel_evidence_frame_t* frame = current_scopes()->ctx_top; frame; frame = frame->prev) {
         const keel_ctx_evidence_t* entry = frame->payload;

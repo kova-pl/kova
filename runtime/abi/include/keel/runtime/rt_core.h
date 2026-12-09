@@ -180,6 +180,7 @@ void* keel_evidence_task_current(void);
 void keel_evidence_ctx_push(keel_evidence_frame_t* frame, keel_cleanup_node_t* cleanup,
                             keel_ctx_evidence_t* entry);
 void keel_evidence_ctx_pop(keel_evidence_frame_t* frame, keel_cleanup_node_t* cleanup);
+const void* keel_evidence_manager_get(uint64_t slot);
 
 typedef enum {
     KEEL_SHUTDOWN_CLOSE_ADMISSION = 1,
