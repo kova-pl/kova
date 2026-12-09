@@ -55,16 +55,16 @@ def sample_report():
         "workloads": {
             "a_self_hosted_compile": {
                 "description": "test",
-                "full_entry": "compiler/kova_s1.keel",
-                "smoke_entry": "compiler/tests/struct_handle_mutation.keel",
+                "full_entry": "compiler/kova_s1.kova",
+                "smoke_entry": "compiler/tests/struct_handle_mutation.kova",
             },
             "b_workspace_queries": {
                 "description": "test",
                 "packages": 30,
                 "workspace_files": 31,
                 "workspace_sloc": 1000,
-                "target_file": "src/main.keel",
-                "definition_file": "src/pkg29.keel",
+                "target_file": "src/main.kova",
+                "definition_file": "src/pkg29.kova",
                 "target_prefix": "p29",
                 "lsp_iterations": 10,
                 "lsp_sessions": 1,
@@ -85,7 +85,7 @@ def sample_report():
             "a_self_hosted_compile": [
                 {
                     "profile": "release-self-link",
-                    "source": "compiler/tests/struct_handle_mutation.keel",
+                    "source": "compiler/tests/struct_handle_mutation.kova",
                     "smoke_source": True,
                     "stage1_sloc": 36097,
                     "stage1_file_count": 51,
@@ -231,8 +231,8 @@ class WorkloadGenerationTest(unittest.TestCase):
             self.assertIn("let doubled = p06_value(total)", main)
             self.assertIn("import pkg06", main)
             self.assertEqual(
-                (first / "keel.mod").read_text(),
-                (second / "keel.mod").read_text(),
+                (first / "mod.kova").read_text(),
+                (second / "mod.kova").read_text(),
             )
 
     def test_every_package_exposes_workspace_symbol_probes(self):
@@ -251,7 +251,7 @@ class WorkloadGenerationTest(unittest.TestCase):
 
     def test_exact_stage1_sloc_definition(self):
         with tempfile.TemporaryDirectory() as temporary:
-            path = Path(temporary) / "sample.keel"
+            path = Path(temporary) / "sample.kova"
             path.write_text(
                 "// comment\n"
                 "\n"
@@ -263,19 +263,19 @@ class WorkloadGenerationTest(unittest.TestCase):
             )
             self.assertEqual(RUN.source_sloc([path]), 3)
         self.assertEqual(
-            RUN.source_sloc(sorted((RUN.ROOT / "compiler").rglob("*.keel"))),
+            RUN.source_sloc(sorted((RUN.ROOT / "compiler").rglob("*.kova"))),
             36097,
         )
 
     def test_full_compile_closure_excludes_unimported_probes(self):
         files = RUN.reachable_source_files(RUN.FULL_STAGE1_ENTRY)
         relative = {str(path.relative_to(RUN.ROOT)) for path in files}
-        self.assertIn("compiler/kova_s1.keel", relative)
-        self.assertIn("std/collections/collections.keel", relative)
+        self.assertIn("compiler/kova_s1.kova", relative)
+        self.assertIn("std/collections/collections.kova", relative)
         for probe in (
-            "compiler/tests/generic_channel.keel",
-            "compiler/tests/native_spawn.keel",
-            "compiler/tests/struct_handle_mutation.keel",
+            "compiler/tests/generic_channel.kova",
+            "compiler/tests/native_spawn.kova",
+            "compiler/tests/struct_handle_mutation.kova",
         ):
             self.assertNotIn(probe, relative)
         stage1_files = [
@@ -294,7 +294,7 @@ class ParsingTest(unittest.TestCase):
     def test_timings_locate_json_after_diagnostics(self):
         timings = {phase: index for index, phase in enumerate(RUN.PHASES)}
         stdout = (
-            '{"file":"main.keel","error_count":0,"diagnostics":[]}\n'
+            '{"file":"main.kova","error_count":0,"diagnostics":[]}\n'
             + json.dumps(timings)
             + "\n"
         )

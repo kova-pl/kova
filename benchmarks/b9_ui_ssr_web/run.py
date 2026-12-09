@@ -156,7 +156,7 @@ def prebuilt_inputs(kova):
 def source_sha():
     digest = hashlib.sha256()
     paths = sorted(path for path in SUITE.rglob("*")
-                   if path.suffix in {".py", ".mjs", ".go", ".rs", ".cpp", ".html", ".keel", ".md"}
+                   if path.suffix in {".py", ".mjs", ".go", ".rs", ".cpp", ".html", ".kova", ".md"}
                    and path.name != "results.md" and path.is_file())
     paths.extend(sorted((ROOT / "src/view_backend").glob("*.[ch]*")))
     paths.extend(sorted((ROOT / "include/keel/view_backend").glob("*.hpp")))
@@ -332,7 +332,7 @@ def run_ssr(tools, inputs, work, env, rounds, warmup, smoke):
 def run_browser(tools, work, env, table, rounds, warmup, smoke):
     browser = SUITE / "browser"
     wasm = work / "handler.wasm"
-    command([tools["kova"], "build", browser / "handler.keel", "--release", "--target=wasm32-unknown-unknown",
+    command([tools["kova"], "build", browser / "handler.kova", "--release", "--target=wasm32-unknown-unknown",
              "--wasm-chunks=single", "-Oz", "-o", wasm], cwd=work, env=env, timeout=120)
     rows = 200 if smoke else SSR_ROWS
     stdout, _ = command([tools["node"], browser / "cdp_bench.mjs", tools["chrome"], work / "chrome-profile",

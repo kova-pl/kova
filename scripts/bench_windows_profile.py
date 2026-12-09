@@ -380,7 +380,7 @@ class Trial:
         self.temp = directory / "temp"
         self.temp.mkdir(parents=True)
         self.cache = directory / "global-cache"
-        self.local_cache = directory / ".keel-cache"
+        self.local_cache = directory / ".kova-cache"
         self.env = {
             **os.environ,
             "TEMP": str(self.temp),
@@ -411,7 +411,7 @@ class Trial:
             if source is not None and not source.exists():
                 raise FileNotFoundError(source)
             # Project-local build artifacts can live under the workspace.
-            cwd_cache = source / ".keel-cache" if source is not None and source.is_dir() else self.local_cache
+            cwd_cache = source / ".kova-cache" if source is not None and source.is_dir() else self.local_cache
             row.update(self.profiler.run(
                 command, self.directory, self.env, self.temp,
                 {self.cache, self.local_cache, cwd_cache}, output, stdin=stdin,
@@ -440,7 +440,7 @@ class Trial:
 
 
 def single_suite(trial):
-    source = trial.directory / "single.keel"
+    source = trial.directory / "single.kova"
     source.write_text("fn main() -> i64 {\n    println(\"42\")\n    return 0\n}\n", encoding="utf-8")
     output = trial.directory / "single.exe"
     cold = trial.compile("cold build", source, output)
@@ -485,9 +485,9 @@ def stage_legacy_source(trial, relative_path, replacements=()):
 
 
 def compute_suite(trial):
-    stage_legacy_source(trial, "cross_lang/b4_cpu_compute/cpu.keel")
-    cpu = stage_legacy_source(trial, "cross_lang/b4_cpu_compute/main.keel")
-    mixed = stage_legacy_source(trial, "bench_keel.keel", (
+    stage_legacy_source(trial, "cross_lang/b4_cpu_compute/cpu.kova")
+    cpu = stage_legacy_source(trial, "cross_lang/b4_cpu_compute/main.kova")
+    mixed = stage_legacy_source(trial, "bench_keel.kova", (
         ("let server = try HttpServer.bind_loopback()", "let mut server = try HttpServer.bind_loopback()"),
         # Both digest chains' buffers accumulate until the batch is reset.
         ("let arena = ArenaMgr.create(65536)", "let arena = ArenaMgr.create(262144)"),
@@ -520,7 +520,7 @@ def write_json_fixture(path, count):
 
 
 def json_suite(trial):
-    source = stage_legacy_source(trial, "b7_json_string_cow/keel/main.keel", (
+    source = stage_legacy_source(trial, "b7_json_string_cow/keel/main.kova", (
         ("let count = parse_i64(argv.get(2) orelse { return 1 }) orelse { return 1 }",
          "let Some(count_arg) = argv.get(2) else { return 1 }\n"
          "    let Some(count) = parse_i64(count_arg) else { return 1 }"),
@@ -544,7 +544,7 @@ def wasm_suite(trial):
     trial.env["NODE_DISABLE_COMPILE_CACHE"] = "1"
     for artifact in ("minimal", "compute"):
         output = trial.directory / f"{artifact}.wasm"
-        built = trial.compile(f"B11 {artifact} compile", suite / "keel" / f"{artifact}.keel",
+        built = trial.compile(f"B11 {artifact} compile", suite / "keel" / f"{artifact}.kova",
                               output, "--target=wasm32-wasip2", "--wasm-chunks=single", "-O3")
         skip = None if node else "Node executable unavailable"
         if not built:

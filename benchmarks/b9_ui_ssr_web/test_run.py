@@ -185,7 +185,7 @@ class FastRefreshTest(unittest.TestCase):
 
     def test_saves_times_delivery_not_producer_notification(self):
         with tempfile.TemporaryDirectory() as temp:
-            leaf = Path(temp) / "p001.keel"
+            leaf = Path(temp) / "p001.kova"
             leaf.write_text("initial")
 
             def verify(event, edit):

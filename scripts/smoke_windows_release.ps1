@@ -420,9 +420,9 @@ try {
         -Detail 'required Windows payload is present; root and bin compilers match'
 
     $watch = [System.Diagnostics.Stopwatch]::StartNew()
-    $helloSource = Join-Path $smokeDir 'hello.keel'
+    $helloSource = Join-Path $smokeDir 'hello.kova'
     $helloExecutable = Join-Path $smokeDir 'hello.exe'
-    $unitTestSource = Join-Path $smokeDir 'tests/unit_test.keel'
+    $unitTestSource = Join-Path $smokeDir 'tests/unit_test.kova'
     $summary.paths.hello_source = $helloSource
     $summary.paths.hello_executable = $helloExecutable
     $summary.paths.unit_test_source = $unitTestSource
@@ -470,7 +470,7 @@ fn addition_works() -> void {
         -DurationMilliseconds 0 -Detail $versionLine
 
     $summary.hello.build = Invoke-NativeCapture -FilePath $compiler `
-        -Arguments @('build', 'hello.keel', '-O0', '-o', 'hello.exe') `
+        -Arguments @('build', 'hello.kova', '-O0', '-o', 'hello.exe') `
         -WorkingDirectory $smokeDir
     Complete-CommandCheck -Name 'hello-build-command' -Result $summary.hello.build
 
@@ -503,7 +503,7 @@ fn addition_works() -> void {
         -DurationMilliseconds 0 -Detail $helloOutput
 
     $summary.unit_test.command = Invoke-NativeCapture -FilePath $compiler `
-        -Arguments @('test', 'tests/unit_test.keel') -WorkingDirectory $smokeDir
+        -Arguments @('test', 'tests/unit_test.kova') -WorkingDirectory $smokeDir
     Complete-CommandCheck -Name 'unit-test-command' -Result $summary.unit_test.command
 
     $testOutput = [string] $summary.unit_test.command.stdout

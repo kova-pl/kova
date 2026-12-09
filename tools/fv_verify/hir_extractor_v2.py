@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""FV-F5 (KOV-864) & CPA-C9 (KOV-888) real-source extractor from compiler/*.keel.
+"""FV-F5 (KOV-864) & CPA-C9 (KOV-888) real-source extractor from compiler/*.kova.
 
 Supports:
   - S0_SCALAR_ENUM
@@ -77,7 +77,7 @@ def extract_stage1_unit_v2(
     *,
     enable_s3_type_graph: bool = False,
 ) -> ExtractedUnitV2:
-    """Extract S0/S1/S2 (and optional S3 type-graph) verification IR from real compiler/*.keel source."""
+    """Extract S0/S1/S2 (and optional S3 type-graph) verification IR from real compiler/*.kova source."""
     full = repo_root / rel_path
     raw_bytes = full.read_bytes()
     sha = hashlib.sha256(raw_bytes).hexdigest()

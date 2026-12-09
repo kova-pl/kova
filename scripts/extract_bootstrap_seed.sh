@@ -123,7 +123,7 @@ try:
                 f"bitcode_sha256={hashlib.sha256(bc_data).hexdigest()}\n"
                 f"compiler_version={version}\n"
                 f"base_commit={commit}\n"
-                "stage1_entry=compiler/kova_s1.keel\n"
+                "stage1_entry=compiler/kova_s1.kova\n"
                 f"seed_bytes={len(data)}\n"
                 f"seed_sha256={digest}\n"
                 "llvm_major=23\n",
@@ -251,7 +251,7 @@ if [[ ! -x "$LLVM_OPT" ]]; then
     LLVM_OPT="$(command -v opt)"
 fi
 LLVM_DIS="$(dirname "$LLVM_OPT")/llvm-dis"
-(cd "$ROOT_DIR" && "$BUILD_DIR/kova-stage2" check compiler/kova_s1.keel --opt=0 \
+(cd "$ROOT_DIR" && "$BUILD_DIR/kova-stage2" check compiler/kova_s1.kova --opt=0 \
     --emit-kir="$STAGED_KIR" --emit-llvm) > "$WORK_DIR/stage1.ll"
 cmp "$BUILD_DIR/stage2.kir" "$STAGED_KIR"
 verify_bootstrap_seed_externs "$STAGED_KIR"

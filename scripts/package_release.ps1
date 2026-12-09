@@ -174,7 +174,7 @@ pub fn main() -> i64 {
     channel.destroy()
     return 0
 }
-'@ | Set-Content -LiteralPath 'smoke/src/main.keel' -Encoding ascii
+'@ | Set-Content -LiteralPath 'smoke/src/main.kova' -Encoding ascii
 
         foreach ($mode in @('-O0', '--release')) {
             foreach ($command in @('build', 'run')) {
@@ -188,7 +188,7 @@ pub fn main() -> i64 {
         if ($LASTEXITCODE -ne 0 -or $snapshot.schema_version -ne 1 -or $snapshot.diagnostics.Count -ne 0) {
             throw 'Package smoke semantic check failed.'
         }
-        $bundledSync = [IO.Path]::GetFullPath((Join-Path $unpacked "$name/std/sync/sync.keel"))
+        $bundledSync = [IO.Path]::GetFullPath((Join-Path $unpacked "$name/std/sync/sync.kova"))
         $sourceDir = Join-Path $clean 'smoke/src'
         $bundledFile = $snapshot.files | Where-Object {
             $path = $_.path

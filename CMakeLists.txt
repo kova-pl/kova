@@ -1069,23 +1069,17 @@ endfunction()
 endif()
 
 function(keel_source_path result stem)
-    # Track additions of the preferred spelling in legacy checkouts.
-    file(GLOB preferred CONFIGURE_DEPENDS "${stem}.kova")
-    if(preferred)
-        set(${result} "${stem}.kova" PARENT_SCOPE)
-    else()
-        set(${result} "${stem}.keel" PARENT_SCOPE)
-    endif()
+    set(${result} "${stem}.kova" PARENT_SCOPE)
 endfunction()
 
 # Stage-1 compiler bootstrap
 file(GLOB_RECURSE _keel_stage1_sources CONFIGURE_DEPENDS
-    "${CMAKE_CURRENT_SOURCE_DIR}/compiler/*.kova" "${CMAKE_CURRENT_SOURCE_DIR}/compiler/*.keel")
+    "${CMAKE_CURRENT_SOURCE_DIR}/compiler/*.kova")
 keel_source_path(_keel_stage1_entry "compiler/kova_s1")
 keel_source_path(_keel_obsd_entry "compiler/obsd_main")
 list(FILTER _keel_stage1_sources EXCLUDE REGEX "/compiler/tests/")
 file(GLOB_RECURSE _keel_std_sources CONFIGURE_DEPENDS
-    "${CMAKE_CURRENT_SOURCE_DIR}/std/*.kova" "${CMAKE_CURRENT_SOURCE_DIR}/std/*.keel")
+    "${CMAKE_CURRENT_SOURCE_DIR}/std/*.kova")
 # A removed source drops out of DEPENDS, so track changes to the list itself.
 set(_keel_std_source_manifest "${CMAKE_CURRENT_BINARY_DIR}/keel_std_sources.txt")
 list(JOIN _keel_std_sources "\n" _keel_std_source_list)
@@ -1340,8 +1334,8 @@ if(KEEL_CACHE_STAGE1_OBJECTS)
     # The harness and scalar compiler can run together once kova is linked.
     set_property(GLOBAL APPEND PROPERTY JOB_POOLS keel_stage1_compile=2)
     file(GLOB_RECURSE _keel_stage1_bundled_sources CONFIGURE_DEPENDS
-        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/*.kova" "${CMAKE_CURRENT_SOURCE_DIR}/runtime/*.keel"
-        "${CMAKE_CURRENT_SOURCE_DIR}/x/*.kova" "${CMAKE_CURRENT_SOURCE_DIR}/x/*.keel")
+        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/*.kova"
+        "${CMAKE_CURRENT_SOURCE_DIR}/x/*.kova")
     set(_keel_stage1_compile_deps ${_keel_bootstrap_source_deps} ${_keel_stage1_bundled_sources}
         "${CMAKE_CURRENT_LIST_FILE}")
     set(_keel_ci_cache_helper "${CMAKE_CURRENT_SOURCE_DIR}/scripts/ci_cache_helper.py")
@@ -1531,10 +1525,10 @@ endif()
 # even on incremental builds. Stage-2/3 and user programs find it beside keel_rt.
 # A cached Stage-1/runtime supplies only the upstream inputs to the same DAG.
 file(GLOB_RECURSE _kova_rt_sources CONFIGURE_DEPENDS
-    "runtime/*.keel" "runtime/*.kova" "runtime/*.bmeta" "runtime/*.comptime")
+    "runtime/*.kova" "runtime/*.bmeta" "runtime/*.comptime")
 file(GLOB _kova_rt_subsystem_candidates CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/*/c_abi_exports.kova"
-    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/*/c_abi_exports.keel")
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/*/c_abi_exports.kova")
 set(_kova_rt_subsystem_roots)
 foreach(piece IN LISTS _kova_rt_subsystem_candidates)
     string(REGEX REPLACE "\\.(kova|keel)$" "" stem "${piece}")
@@ -1714,8 +1708,8 @@ if(_keel_wasm_archives)
     install(FILES ${_keel_wasm_archives} DESTINATION lib)
 endif()
 install(DIRECTORY std/ DESTINATION std)
-install(DIRECTORY x/ DESTINATION x FILES_MATCHING PATTERN "*.kova" PATTERN "*.keel")
-install(DIRECTORY runtime/ DESTINATION runtime FILES_MATCHING PATTERN "*.kova" PATTERN "*.keel" PATTERN "*.def")
+install(DIRECTORY x/ DESTINATION x FILES_MATCHING PATTERN "*.kova")
+install(DIRECTORY runtime/ DESTINATION runtime FILES_MATCHING PATTERN "*.kova" PATTERN "*.def")
 install(DIRECTORY runtime/abi/include/keel/runtime DESTINATION include/keel)
 install(FILES bootstrap/stage1_seed.bc bootstrap/stage1_seed.kir bootstrap/SEED_MANIFEST.txt
     DESTINATION bootstrap)
@@ -1825,8 +1819,8 @@ foreach(fixture IN ITEMS
     list(APPEND _keel_stage1_test_fixtures "${source}")
 endforeach()
 file(GLOB_RECURSE _keel_stage1_test_bundled_sources CONFIGURE_DEPENDS
-    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/*.kova" "${CMAKE_CURRENT_SOURCE_DIR}/runtime/*.keel"
-    "${CMAKE_CURRENT_SOURCE_DIR}/x/*.kova" "${CMAKE_CURRENT_SOURCE_DIR}/x/*.keel")
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/*.kova"
+    "${CMAKE_CURRENT_SOURCE_DIR}/x/*.kova")
 set(_keel_stage1_test_sources "${_keel_stage1_test_dir}/sources")
 list(GET _keel_stage1_test_fixtures 0 _keel_stage1_harness_source)
 get_filename_component(_keel_stage1_harness_name "${_keel_stage1_harness_source}" NAME)
@@ -1916,7 +1910,7 @@ set_tests_properties(kova_stage1_target_abi_contract PROPERTIES TIMEOUT 60)
 add_test(NAME kova_stage1_kir_post_emit_verify_test COMMAND "${_keel_stage1_test_exe}" kir-post-emit)
 add_test(NAME kova_stage1_diag_type_name_stdin_test
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stage1_v044.py"
-        "${_keel_public_exe}" diag_type_name_stdin_test.keel "${_keel_stage1_test_exe}")
+        "${_keel_public_exe}" diag_type_name_stdin_test.kova "${_keel_stage1_test_exe}")
 set_tests_properties(kova_stage1_kir_post_emit_verify_test kova_stage1_diag_type_name_stdin_test
     PROPERTIES TIMEOUT 660)
 
@@ -2208,7 +2202,7 @@ with tempfile.TemporaryDirectory(prefix="keel-scalar-diagnostics-") as directory
     environment["TMPDIR"] = directory
     # The String metadata straddles the register/stack boundary. The checked
     # u128 multiplication forces LLVM's O0 GlobalISel to fall back on Darwin.
-    abi = work / "string_abi.keel"
+    abi = work / "string_abi.kova"
     abi.write_text('''fn diagnostic(st: i64, pos: i64, ty: i64, negative: bool,
     code: String, message: String, value: u128) {
     let scaled = value * 10
@@ -2218,7 +2212,7 @@ fn main() {
     diagnostic(0, 0, 9, false, "E0202", "integer literal is out of range for u8", 2)
 }
 ''')
-    source = work / "overflow.keel"
+    source = work / "overflow.kova"
     source.write_text("package scalar_diagnostics\nfn byte(n: u8) {}\nfn bad() { byte(256) }\n")
     for compiler in compilers:
         check_diagnostic(compiler, source)

@@ -354,7 +354,7 @@ def build_error_programs(kova, work, env):
         "cpp-exceptions": work / "err-cpp-exceptions",
     }
     specs = {
-        "keel-o3": [kova, "build", SUITE_PATH / "err_path/main.keel", "-O3",
+        "keel-o3": [kova, "build", SUITE_PATH / "err_path/main.kova", "-O3",
                     "-o", binaries["keel-o3"]],
         "rust-release": ["rustc", "--edition=2024", "-C", "opt-level=3",
                          "-C", "debug-assertions=no",
@@ -427,7 +427,7 @@ def measure_error_workload(binaries, calls, rounds, warmup, env):
 
 def build_http_programs(kova, work, env, headers):
     bridge_source = SUITE_PATH / "obs_overhead/obs_bridge.c"
-    server_source = SUITE_PATH / "obs_overhead/server.keel"
+    server_source = SUITE_PATH / "obs_overhead/server.kova"
     loadgen_source = SUITE_PATH / "obs_overhead/loadgen.go"
     bridge_off = work / "obs_bridge_off.o"
     bridge_obs = work / "obs_bridge_obs.o"

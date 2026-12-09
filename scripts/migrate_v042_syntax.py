@@ -4,7 +4,7 @@ Usage: migrate_v042_syntax.py {check,apply,report} [FILE_OR_DIRECTORY ...]
 The equivalent --check/--apply/--report spellings are accepted. `--report` may
 be combined with `--check` to emit deterministic JSON without writing, while
 retaining check exit semantics. A positional mode word and an incompatible
-mode flag are an error. Directories are walked in lexical order for `.keel`
+mode flag are an error. Directories are walked in lexical order for `.kova`
 files. `report` emits deterministic JSON and never writes; `check` exits 1
 when a rewrite, ambiguity, or residual retired spelling remains; `apply` exits
 1 when an ambiguity or residual spelling remains. Errors, malformed source,
@@ -299,7 +299,7 @@ def excluded_path(path):
     for part in path.parts[:-1]:
         if part in NEGATIVE_DIRS or part.startswith('neg_'):
             return 'negative fixture directory: {}'.format(part)
-    name = path.name[:-5] if path.name.endswith('.keel') else path.name
+    name = path.name[:-5] if path.name.endswith('.kova') else path.name
     if NEGATIVE_MARKER.search(name):
         return 'negative fixture file name'
     return None
@@ -1113,9 +1113,9 @@ def iter_keel_files(paths, exclusions=None):
         if not path.exists():
             raise FileNotFoundError(str(path))
         candidates = [path] if path.is_file() else sorted(
-            path.rglob('*.keel'), key=lambda item: str(item))
+            path.rglob('*.kova'), key=lambda item: str(item))
         for child in candidates:
-            if child.suffix != '.keel':
+            if child.suffix != '.kova':
                 continue
             resolved = child.resolve()
             if resolved in seen:

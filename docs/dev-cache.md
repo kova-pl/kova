@@ -53,9 +53,9 @@ python3 scripts/kova_dev.py build
 # Build and run CTest plus the discovered pure-Kova suites in parallel.
 python3 scripts/kova_dev.py test --parallel 8
 
-# Only the compiled-language suites, or only discovered .keel suites.
+# Only the compiled-language suites, or only discovered .kova suites.
 python3 scripts/kova_dev.py test --suite ctest
-python3 scripts/kova_dev.py test --suite kova --filter 'tests/std_*/*.keel'
+python3 scripts/kova_dev.py test --suite kova --filter 'tests/std_*/*.kova'
 ```
 
 `build` auto-detects `macos-arm64-release`, `linux-x64-release`, or
@@ -139,8 +139,8 @@ to linking locally.
 ## Native executable hotpatching
 
 ```sh
-kova build src/main.keel -o ./program --hotpatch
-kova build src/main.keel -o ./program --hotpatch-sock=./dev.sock
+kova build src/main.kova -o ./program --hotpatch
+kova build src/main.kova -o ./program --hotpatch-sock=./dev.sock
 ```
 
 On macOS ARM64, `--hotpatch` keeps a baseline for the selected output in the

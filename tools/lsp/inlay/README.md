@@ -27,7 +27,7 @@ unavailable for an expression, the server may omit its hint.
 
 The server analyzes open buffers and copies of project sources in a temporary
 workspace. Transitive imports within the project see unsaved buffers. The
-project root comes from the nearest `keel.mod`, the initialized workspace, or
+project root comes from the nearest `mod.kova`, the initialized workspace, or
 the source directory. Dependencies addressed relative to a directory outside
 that root may be unavailable in the temporary workspace.
 

@@ -46,7 +46,7 @@ def parse_keel_contract_fn(source: str) -> KeelContractFn:
         raise ValueError("Expected one function with an ensures clause")
     header_m = re.match(r"^(?:pub\s+)?fn\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\(([^)]*)\)\s*->\s*([a-zA-Z0-9_]+)\s*\{$", lines[idx])
     if not header_m:
-        raise ValueError(f"Unsupported .keel function header: {lines[idx]}")
+        raise ValueError(f"Unsupported .kova function header: {lines[idx]}")
     name, raw_params, ret_ty = header_m.group(1), header_m.group(2).strip(), header_m.group(3)
     params: list[tuple[str, str]] = []
     if raw_params:

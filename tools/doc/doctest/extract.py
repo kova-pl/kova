@@ -269,7 +269,7 @@ def scan_fences(lines):
 
 
 def extract(file, text):
-    if file.suffix == ".keel":
+    if file.suffix == ".kova":
         groups = comment_groups(text, file)
     else:
         groups = [[Line(line, Location(file, number, 1))

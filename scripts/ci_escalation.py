@@ -11,8 +11,8 @@ import sys
 
 TOOLCHAIN_LOCKFILES = frozenset({"toolchain-sdk.lock.json", "toolchain-host-tools.lock.json"})
 HIGH_RISK_FILES = TOOLCHAIN_LOCKFILES | frozenset({
-    "compiler/target_abi.keel",
-    "stage1/target_abi.keel",
+    "compiler/target_abi.kova",
+    "stage1/target_abi.kova",
     "scripts/ci_cache_helper.py",
     "scripts/check_rt_abi_parity.py",
     "CMakeLists.txt",

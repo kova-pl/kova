@@ -9,7 +9,7 @@ tools/doc/doctest/run.py --package-root my-package --json --sanitize=mem tutoria
 
 Supply files or directories. With no paths, the runner scans the current
 directory. It reads Markdown and the `///`, `//!`, and `/** ... */` documentation
-comments in Keel source. It searches for the nearest `keel.mod` for each file.
+comments in Keel source. It searches for the nearest `mod.kova` for each file.
 Use `--package-root` to supply the context of documents outside the package.
 For a standalone Keel file, the runner imports that file and resolves imports
 from its source directory. Fences can appear in Markdown lists and block quotes.
