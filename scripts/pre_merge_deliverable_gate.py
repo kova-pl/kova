@@ -12,6 +12,7 @@ import argparse
 import ast
 from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
+from functools import cached_property
 import io
 import json
 import os
@@ -68,9 +69,13 @@ class RevisionRange:
     def git(self, *args: str) -> bytes:
         return git(self.root, *args)
 
+    @cached_property
+    def merge_base(self) -> str:
+        return self.git("merge-base", self.base, self.head).decode().strip()
+
     def diff(self, *options: str) -> bytes:
         return self.git("diff", "--no-ext-diff", "--no-textconv", *options,
-                        f"{self.base}..{self.head}", "--")
+                        f"{self.merge_base}..{self.head}", "--")
 
     def read(self, path: str) -> str:
         return self.git("show", f"{self.head}:{path}").decode("utf-8", "replace")
@@ -120,7 +125,7 @@ def check_hygiene(revisions: RevisionRange, verdict: Verdict) -> None:
 
     result = subprocess.run(
         ["git", "-C", str(revisions.root), "diff", "--no-ext-diff", "--check",
-         f"{revisions.base}..{revisions.head}", "--"], capture_output=True, text=True,
+         f"{revisions.merge_base}..{revisions.head}", "--"], capture_output=True, text=True,
     )
     if result.returncode:
         verdict.failures.extend(
