@@ -150,8 +150,25 @@ fn parse_primary(st: CompilerState) -> String {
             compiler_builtin = true
         }
         let module = if compiler_builtin { -1 } else { token_package(st, root_pos) }
-        let mut imported = if compiler_builtin { "" } else { lazy_call_binding(st, module, name) }
-        if !compiler_builtin && str_eq(imported, "") {
+        let strict = qualified_package(st, module)
+        let mut imported = ""
+        if strict {
+            if lookup_var(st, name) < 0 {
+                let binding = sym_index_find(st.package_import_index, package_import_key(module, name))
+                if binding >= 0 {
+                    let import = st.package_imports.index_get(binding)
+                    let dot = import_variant_dot(import.item)
+                    if dot >= 0 {
+                        let ty = imported_enum_type(st, import, dot)
+                        return parse_enum_constructor(st, pos, ty, str_slice(import.item, dot + 1, str_len(import.item)))
+                    }
+                }
+                imported = resolve_package_binding(st, pos, name, false)
+            }
+        } else if !compiler_builtin {
+            imported = lazy_call_binding(st, module, name)
+        }
+        if !strict && !compiler_builtin && str_eq(imported, "") {
             imported = explicit_import_binding(st, module, name)
         }
         let has_import = !str_eq(imported, "")
@@ -223,6 +240,10 @@ fn parse_primary(st: CompilerState) -> String {
         let mut var_id: i64 = if compiler_builtin { -1 } else {
             bracket_binding(st, pos, name, lookup_var(st, name))
         }
+        if strict && !has_import && var_id < 0 &&
+            type_parameter_index(st, read_state_cell(st.active_type_params), name) < 0 {
+            name = local_package_name(st, pos, name, false)
+        }
         let mut type_args: i64 = 0
         // `TABLE[2]` indexes a folded array constant; only treat `[...]` as a
         // generic suffix when the name does not resolve to a pure value.
@@ -248,7 +269,7 @@ fn parse_primary(st: CompilerState) -> String {
             let parameters: i64 = if compiler_builtin { 0 } else { named_generic_parameters(st, name) }
             type_args = parse_parameter_arguments(st, parameters, 0)
         }
-        if !compiler_builtin && str_eq(name, "eprintln") && var_id < 0 &&
+        if !strict && !compiler_builtin && str_eq(name, "eprintln") && var_id < 0 &&
             lookup_fn(st, name) < 0 && lookup_function_template(st, name) == 0 &&
             lookup_fn(st, std_io_eprintln_name()) >= 0 {
             name = std_io_eprintln_name()
@@ -675,6 +696,10 @@ fn parse_enum_literal(st: CompilerState, ty: i64) -> String {
     if !expect_kind(st, 1, "a variant name after `.`") {
         return "(int 0)"
     }
+    return parse_enum_constructor(st, pos, ty, variant)
+}
+
+fn parse_enum_constructor(st: CompilerState, pos: i64, ty: i64, variant: String) -> String {
     if ty < 0 {
         if consume_kind(st, 40) {
             let _args: String = parse_arguments(st, pos, variant, 0, 0, operand_list())

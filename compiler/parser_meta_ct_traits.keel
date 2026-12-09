@@ -50,10 +50,11 @@ fn collect_trait_associated_types(st: CompilerState, trait_ty: i64) -> bool {
             let mut bound: i64 = -1
             if consume_kind(st, 58) {
                 let bound_pos: i64 = cur_pos(st)
-                bound = lookup_trait(st, peek_text(st))
+                let bound_name = peek_text(st)
                 if !expect_kind(st, 1, "a trait bound for the associated type") {
                     return false
                 }
+                bound = lookup_trait(st, resolve_package_type_name(st, bound_pos, bound_name))
                 if bound < 0 {
                     report_error_at(st, bound_pos, "E0724", "unknown associated type bound")
                 }
@@ -73,7 +74,7 @@ fn collect_trait_associated_types(st: CompilerState, trait_ty: i64) -> bool {
 
 fn collect_trait(st: CompilerState, associated_pass: bool) -> bool {
     let pos: i64 = cur_pos(st)
-    let name: String = peek_text(st)
+    let name = package_declaration_name(st, pos)
     if !expect_kind(st, 1, "a trait name") { return false }
     let trait_ty: i64 = lookup_trait(st, name)
     if !read_supertraits(st, trait_ty, associated_pass) { return false }
@@ -336,20 +337,30 @@ fn collect_impl_associated_types(st: CompilerState, entry: i64) -> bool {
     return true
 }
 
+fn trait_impl_head(st: CompilerState, pos: i64) -> bool {
+    if ivec_get(st.tok_kinds, pos) != TOK_IDENT { return false }
+    let mut next = pos + 1
+    while ivec_get(st.tok_kinds, next) == TOK_DOT && ivec_get(st.tok_kinds, next + 1) == TOK_IDENT {
+        next += 2
+    }
+    return token_text(st, next) == "for"
+}
+
 fn collect_impl(st: CompilerState) -> bool {
     if peek_kind(st) == 91 {
         return collect_generic_impl(st)
     }
     let pos: i64 = cur_pos(st)
     let mut trait_ty: i64 = -1
-    if peek_kind(st) == 1 && str_eq(token_text(st, pos + 1), "for") {
-        trait_ty = lookup_trait(st, peek_text(st))
+    if trait_impl_head(st, pos) {
+        let name = peek_text(st)
+        advance(st)
+        trait_ty = lookup_trait(st, resolve_package_type_name(st, pos, name))
         if trait_ty < 0 {
-            report_error_at(st, pos, "E0202", "unknown trait `" + peek_text(st) + "`")
+            report_error_at(st, pos, "E0202", "unknown trait `" + name + "`")
             return false
         }
         check_named_type_access(st, pos, trait_ty)
-        advance(st)
         advance(st)
     }
     let owner: i64 = parse_type(st)
@@ -451,8 +462,9 @@ fn collect_trait_signatures(st: CompilerState, start: i64, associated_pass: bool
 
 fn collect_generic_trait_impl(st: CompilerState, parameters: i64) -> bool {
     let pos: i64 = cur_pos(st)
-    let trait_ty: i64 = lookup_trait(st, peek_text(st))
+    let name = peek_text(st)
     advance(st)
+    let trait_ty = lookup_trait(st, resolve_package_type_name(st, pos, name))
     advance(st)
     if trait_ty < 0 {
         report_error_at(st, pos, "E0202", "unknown trait in generic impl")
@@ -525,15 +537,16 @@ fn collect_symbolic_impl_methods(st: CompilerState, entry: i64, owner: i64) -> b
 
 fn collect_generic_impl(st: CompilerState) -> bool {
     let impl_parameters: i64 = parse_type_parameters(st, true)
-    if peek_kind(st) == 1 && str_eq(token_text(st, cur_pos(st) + 1), "for") {
+    if trait_impl_head(st, cur_pos(st)) {
         return collect_generic_trait_impl(st, impl_parameters)
     }
     let count: i64 = ivec_len(impl_parameters)
     let pos: i64 = cur_pos(st)
-    let source_name: String = peek_text(st)
+    let root_name = peek_text(st)
     if !expect_kind(st, 1, "a generic impl target") {
         return false
     }
+    let source_name = resolve_package_type_name(st, pos, root_name)
     let aggregate: i64 = lookup_aggregate_template(st, source_name)
     if aggregate == 0 || peek_kind(st) != 91 {
         report_error_at(st, pos, "E0202", "generic impl requires a generic aggregate target")

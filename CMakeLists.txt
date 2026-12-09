@@ -2039,6 +2039,11 @@ if(KEEL_SHARED_LLVM_BRIDGE)
 endif()
 add_custom_target(kova_stage1_test_harness ALL DEPENDS "${_keel_stage1_test_exe}" ${_keel_stage1_test_dll})
 
+add_test(NAME kova_bc01_package_conformance
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_bc01.py"
+            "${_keel_public_exe}")
+set_tests_properties(kova_bc01_package_conformance PROPERTIES TIMEOUT 240)
+
 add_test(NAME kova_stage1_check_snapshot
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stage1_check_snapshot.py"
             "${_keel_public_exe}" "${_keel_stage1_test_exe}")

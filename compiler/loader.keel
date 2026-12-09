@@ -1,6 +1,7 @@
 package kova_stage1
 
 import host_project_build
+import host_directory
 
 import host_platform
 
@@ -428,6 +429,9 @@ fn load_module_exports(st: CompilerState, loader: i64, root: String, file: Strin
     let module = ivec_push(st.module_starts, start)
     let _package = svec_push(st.module_packages, package_name)
     let _attributes = ivec_push(st.module_package_attributes, attributes)
+    if attributes >= 0 && annotation_named(st, attributes, "qualified_imports") != 0 {
+        sym_index_insert(st.qualified_packages, package_name, module)
+    }
     // Source and metadata use the same distribution provenance. Decoded
     // annotations alone do not establish trust in a foreign declaration.
     if from_overlay == 0 && origin != 1 && distribution_effect_module(file, package_name, id == 0) {
@@ -455,15 +459,31 @@ fn load_module_exports(st: CompilerState, loader: i64, root: String, file: Strin
         let mut name = first
         let mut relative = first
         let mut leaf = first
+        let bindings = svec_new()
+        let items = svec_new()
+        let mut selective = false
         while consume_kind(st, TOK_DOT) {
             if consume_kind(st, TOK_LBRACE) {
+                selective = true
                 while peek_kind(st) != TOK_RBRACE {
+                    if peek_kind(st) == TOK_STAR {
+                        report_error_at(st, import_pos, "E0152", "wildcard imports are not supported; import the package or list its types")
+                        return false
+                    }
                     let item = peek_text(st)
                     if !expect_kind(st, TOK_IDENT, "an imported item") {
                         return false
                     }
+                    let mut item = item
+                    let mut binding = item
+                    if consume_kind(st, TOK_DOT) {
+                        binding = peek_text(st)
+                        if !expect_kind(st, TOK_IDENT, "an enum constructor name") { return false }
+                        item = item + "." + binding
+                    }
                     if consume_kw(st, "as") {
                         let alias = peek_text(st)
+                        binding = alias
                         if !expect_kind(st, TOK_IDENT, "an imported item alias") { return false }
                         if str_eq(name, "std.err") && str_eq(item, "isolate") {
                             let _name = svec_push(st.isolate_alias_names, alias)
@@ -474,6 +494,8 @@ fn load_module_exports(st: CompilerState, loader: i64, root: String, file: Strin
                         let _package = svec_push(st.annotation_import_packages, name)
                         let _module = ivec_push(st.annotation_import_modules, token_package(st, import_pos))
                     }
+                    let _binding = svec_push(bindings, binding)
+                    let _item = svec_push(items, item)
                     if !consume_kind(st, TOK_COMMA) {
                         break
                     }
@@ -482,6 +504,10 @@ fn load_module_exports(st: CompilerState, loader: i64, root: String, file: Strin
                     return false
                 }
                 break
+            }
+            if peek_kind(st) == TOK_STAR {
+                report_error_at(st, import_pos, "E0152", "wildcard imports are not supported; import the package or list its types")
+                return false
             }
             leaf = peek_text(st)
             if !expect_kind(st, TOK_IDENT, "an identifier in the import path") {
@@ -496,6 +522,10 @@ fn load_module_exports(st: CompilerState, loader: i64, root: String, file: Strin
                 return false
             }
             alias = token_text(st, cur_pos(st) - 1)
+        }
+        if !selective {
+            let _binding = svec_push(bindings, if alias == "" { leaf } else { alias })
+            let _item = svec_push(items, "")
         }
         let import_end = cur_pos(st)
         skip_semis(st)
@@ -516,6 +546,7 @@ fn load_module_exports(st: CompilerState, loader: i64, root: String, file: Strin
             }
         }
         let resolved = resolve_module_import(st, project, dir, root, first, name, relative, leaf)
+        let mut owner = name
         if str_eq(resolved, "") {
             if !has_virtual_import(name) {
                 report_error_at(st, import_pos, "E0151", "cannot resolve imported module `" + name + "`")
@@ -535,6 +566,14 @@ fn load_module_exports(st: CompilerState, loader: i64, root: String, file: Strin
                 report_error_at(st, import_pos, "E0150", "cyclic import detected for module `" + name + "` (" + path_relative(root, resolved) + ")")
                 return false
             }
+            let imported = ivec_get(loaded, find_indexed_loaded_path(path_index, paths, resolved)) - 2
+            if imported >= 0 { owner = svec_get(st.module_packages, imported) }
+        }
+        let mut binding = 0
+        while binding < svec_len(bindings) {
+            st.package_imports.push(PackageImport { module: module, position: import_pos,
+                owner: owner, binding: svec_get(bindings, binding), item: svec_get(items, binding) })
+            binding += 1
         }
         if snapshot != 0 {
             svec_set(ivec_get(snapshot, 4), svec_len(ivec_get(snapshot, 4)) - 1, resolved)
@@ -547,7 +586,7 @@ fn load_module_exports(st: CompilerState, loader: i64, root: String, file: Strin
                                 ivec_get(st.tok_offsets, cur_pos(st)))
         unsafe { host_frontend_record_imports(file, display, imports) }
     }
-    ivec_set(loaded, id, 1)
+    ivec_set(loaded, id, module + 2)
     return true
 }
 
@@ -612,6 +651,7 @@ fn load_program_sources(st: CompilerState, file: String, starts: i64, project: i
         !load_module(st, loader, root, file, logical_name) {
         return false
     }
+    if !from_stdin && !load_package_siblings(st, loader, root) { return false }
     let eprintln_call: i64 = unqualified_call_token(st, "eprintln")
     if eprintln_call >= 0 && !load_implicit_module(st, loader, root, "std/io", "io", "std.io") {
         report_error_at(st, eprintln_call, "E0151", "`eprintln` requires the bundled std.io module")
@@ -631,6 +671,63 @@ fn load_program_sources(st: CompilerState, file: String, starts: i64, project: i
     if display_derive >= 0 &&
         !load_derive_module(st, loader, root, display_derive, "Display", "std/fmt", "fmt", "std.fmt") {
         return false
+    }
+    return true
+}
+
+fn source_package_header(st: CompilerState, source: String, file: String) -> String {
+    lex_source(st, source, file)
+    skip_semis(st)
+    if peek_kind(st) == TOK_AT && package_prefix(st) {
+        while consume_kind(st, TOK_AT) { let _annotation = read_annotation(st) }
+    }
+    if !consume_kw(st, "package") || peek_kind(st) != TOK_IDENT { return "" }
+    let mut name = peek_text(st)
+    advance(st)
+    while consume_kind(st, TOK_DOT) && peek_kind(st) == TOK_IDENT {
+        name = name + "." + peek_text(st)
+        advance(st)
+    }
+    return name
+}
+
+fn load_package_siblings(st: CompilerState, loader: i64, root: String) -> bool {
+    if ivec_get(st.qualified_packages, 1) == 0 { return true }
+    let paths = ivec_get(loader, 0)
+    let loaded = ivec_get(loader, 1)
+    let project = ivec_get(loader, 3)
+    let index = ivec_get(loader, 4)
+    let seen = sym_index_new()
+    let mut id = 0
+    while id < svec_len(paths) {
+        let file = svec_get(paths, id)
+        let module = ivec_get(loaded, id) - 2
+        id += 1
+        if !qualified_package(st, module) || source_has_extension(file, ".bmeta") { continue }
+        let owner = svec_get(st.module_packages, module)
+        let directory = path_dirname(file)
+        let key = directory + ":" + owner
+        if sym_index_find(seen, key) >= 0 { continue }
+        sym_index_insert(seen, key, 0)
+        let names = Vec[String].new()
+        defer names.destroy()
+        hps_list_names(directory, names) catch error {
+            report_error(st, "E0151", path_relative(root, file), 1, 1, error)
+            return false
+        }
+        for name in names {
+            if !source_has_extension(name, ".keel") && !source_has_extension(name, ".kova") { continue }
+            let sibling = source_candidate(st, project, path_join(directory, name), directory)
+            if sibling == "" || find_indexed_loaded_path(index, paths, sibling) >= 0 { continue }
+            let probe = st_new(false)
+            write_state_cell(probe.suppress_diagnostics, 1)
+            let source = host_read_source(sibling)
+            if source_package_header(probe, source, sibling) != owner { continue }
+            if read_state_cell(st.frontend_caching) != 0 {
+                host_frontend_record_dependency(file, sibling)
+            }
+            if !load_module(st, loader, root, sibling, owner) { return false }
+        }
     }
     return true
 }

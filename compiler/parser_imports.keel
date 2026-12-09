@@ -176,3 +176,180 @@ fn extern_abi(st: CompilerState) -> i64 {
     report_error_at(st, pos, "E0101", "expected the quoted C ABI after `extern`")
     return -1
 }
+
+fn qualified_package(st: CompilerState, module: i64) -> bool {
+    return module >= 0 && ivec_get(st.qualified_packages, 1) != 0 && sym_index_find(st.qualified_packages, svec_get(st.module_packages, module)) >= 0
+}
+
+fn package_symbol(owner: String, name: String) -> String {
+    return "$pkg." + i64_text(str_len(owner)) + "_" + owner + i64_text(str_len(name)) + "_" + name
+}
+
+fn package_declaration_name(st: CompilerState, pos: i64) -> String {
+    let name = token_text(st, pos)
+    if !qualified_package(st, token_package(st, pos)) { return name }
+    return package_symbol(package_name(st, pos), name)
+}
+
+fn package_import_key(module: i64, name: String) -> String {
+    return i64_text(module) + ":" + name
+}
+
+fn index_package_imports(st: CompilerState) {
+    let mut i = 0
+    while i < st.package_imports.len() {
+        let import = st.package_imports.index_get(i)
+        if qualified_package(st, import.module) {
+            let key = package_import_key(import.module, import.binding)
+            if sym_index_find(st.package_import_index, key) >= 0 {
+                report_error_at(st, import.position, "E0152",
+                    "duplicate import binding `" + import.binding + "`; use `as` to choose a distinct alias")
+            } else {
+                sym_index_insert(st.package_import_index, key, i)
+            }
+        }
+        i += 1
+    }
+}
+
+fn check_package_import_shadow(st: CompilerState, pos: i64) {
+    let module = token_package(st, pos)
+    if !qualified_package(st, module) { return }
+    let name = token_text(st, pos)
+    let mut sibling = 0
+    while sibling < ivec_len(st.module_starts) {
+        if same_package(st, module, sibling) {
+            let index = sym_index_find(st.package_import_index, package_import_key(sibling, name))
+            if index >= 0 {
+                let import = st.package_imports.index_get(index)
+                report_error_at(st, import.position, "E0152",
+                    "import binding `" + name + "` conflicts with a same-package declaration; use `as` to rename the import")
+            }
+        }
+        sibling += 1
+    }
+}
+
+fn package_type_position(st: CompilerState, name: String) -> i64 {
+    let alias = lookup_type_alias(st, name)
+    if alias != 0 { return ivec_get(alias, 0) }
+    let template = lookup_aggregate_template(st, name)
+    if template != 0 { return ivec_get(template, 0) }
+    let ty = lookup_aggregate(st, name)
+    if ty >= 0 { return ivec_get(aggregate_entry(st, ty), 0) }
+    let trait_ty = lookup_trait(st, name)
+    if trait_ty >= 0 { return ivec_get(aggregate_entry(st, trait_ty), 0) }
+    return -1
+}
+
+fn package_function_position(st: CompilerState, name: String) -> i64 {
+    let function = lookup_fn(st, name)
+    if function >= 0 { return ivec_get(st.fn_positions, function) }
+    let template = lookup_function_template(st, name)
+    if template != 0 { return ivec_get(template, 0) }
+    return -1
+}
+
+fn package_member_position(st: CompilerState, name: String, type_only: bool) -> i64 {
+    let ty = package_type_position(st, name)
+    if ty >= 0 || type_only { return ty }
+    let function = package_function_position(st, name)
+    if function >= 0 { return function }
+    let constant = comptime_constant_named(st, name)
+    return if constant != 0 { ivec_get(constant, 0) } else { -1 }
+}
+
+fn package_member_name(st: CompilerState, owner: String, member: String, type_only: bool) -> String {
+    let canonical = package_symbol(owner, member)
+    if package_member_position(st, canonical, type_only) >= 0 { return canonical }
+    let legacy = lazy_import_call_name(owner, member)
+    let decl = package_member_position(st, legacy, type_only)
+    if decl >= 0 && package_name(st, decl) == owner { return legacy }
+    return canonical
+}
+
+// The current token follows the root identifier. Consume only the member
+// identified by this file's import, leaving subsequent dots to type/value lookup.
+fn resolve_package_binding(st: CompilerState, pos: i64, name: String, type_only: bool) -> String {
+    let module = token_package(st, pos)
+    let index = sym_index_find(st.package_import_index, package_import_key(module, name))
+    if index < 0 { return "" }
+    let import = st.package_imports.index_get(index)
+    if import.item != "" && import_variant_dot(import.item) < 0 {
+        return package_member_name(st, import.owner, import.item, true)
+    }
+    if import.item != "" || peek_kind(st) != TOK_DOT || peek_kind_at(st, 1) != TOK_IDENT { return "" }
+    let member = token_text(st, cur_pos(st) + 1)
+    set_pos(st, cur_pos(st) + 2)
+    return package_member_name(st, import.owner, member, type_only)
+}
+
+fn local_package_name(st: CompilerState, pos: i64, name: String, type_only: bool) -> String {
+    let owner = package_name(st, pos)
+    let canonical = package_member_name(st, owner, name, type_only)
+    if package_member_position(st, canonical, type_only) >= 0 { return canonical }
+    if package_member_position(st, name, type_only) >= 0 {
+        report_error_at(st, pos, "E0152", "`" + name + "` requires a file-local package qualifier")
+        return canonical
+    }
+    return name
+}
+
+fn resolve_package_type_name(st: CompilerState, pos: i64, name: String) -> String {
+    if !qualified_package(st, token_package(st, pos)) { return name }
+    let imported = resolve_package_binding(st, pos, name, true)
+    if imported != "" { return imported }
+    return local_package_name(st, pos, name, true)
+}
+
+fn import_variant_dot(item: String) -> i64 {
+    let mut at = 0
+    while at < str_len(item) {
+        if str_at(item, at) == TOK_DOT { return at }
+        at += 1
+    }
+    return -1
+}
+
+fn imported_enum_type(st: CompilerState, import: PackageImport, dot: i64) -> i64 {
+    let name = str_slice(import.item, 0, dot)
+    let ty = lookup_aggregate(st, package_member_name(st, import.owner, name, true))
+    return if aggregate_kind(st, ty) == AGG_ENUM { ty } else { -1 }
+}
+
+fn validate_selective_package_imports(st: CompilerState) {
+    let mut i = 0
+    while i < st.package_imports.len() {
+        let import = st.package_imports.index_get(i)
+        if qualified_package(st, import.module) && import.item != "" {
+            let dot = import_variant_dot(import.item)
+            if dot >= 0 {
+                let ty = imported_enum_type(st, import, dot)
+                if ty < 0 || lookup_member(st, ty, str_slice(import.item, dot + 1, str_len(import.item))) < 0 {
+                    report_error_at(st, import.position, "E0152", "unknown imported enum constructor `" + import.item + "`")
+                } else {
+                    check_named_type_access(st, import.position, ty)
+                }
+            } else {
+                let name = package_member_name(st, import.owner, import.item, true)
+                let decl = package_type_position(st, name)
+                if decl < 0 {
+                    report_error_at(st, import.position, "E0152", "selective import `" + import.item +
+                        "` must name an exported type, trait or enum constructor; import the package to qualify calls")
+                } else {
+                    let alias = lookup_type_alias(st, name)
+                    let template = lookup_aggregate_template(st, name)
+                    if alias != 0 {
+                        check_decl_access(st, import.position, decl, ivec_get(alias, 3), "type alias", "import")
+                    } else if template != 0 {
+                        check_decl_access(st, import.position, decl, ivec_get(template, 4), "type", "import")
+                    } else {
+                        let ty = lookup_aggregate(st, name)
+                        check_named_type_access(st, import.position, if ty >= 0 { ty } else { lookup_trait(st, name) })
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}
