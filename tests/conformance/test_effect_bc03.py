@@ -65,6 +65,11 @@ class EffectPolarity(unittest.TestCase):
                 result = self.invoke(fixture, "run", "-O2")
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_noop_sink_preserves_argument_trap(self):
+        result = self.invoke("noop_trap", "run", "-O2")
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("sink argument evaluated", result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
