@@ -243,9 +243,10 @@ async function verifyNativeMath(work, compiler, targets, objdump) {
 
 async function verifyLinkedMath(work, compiler, clang, objdump, wasmFlags, stage1) {
   const object = join(work, "linked-math.o")
+  const cSource = join(work, "linked-math.c")
   const source = join(work, "linked-math.keel")
   const wasmPath = join(work, "linked-math.wasm")
-  await writeFile(join(work, "linked-math.c"), `
+  await writeFile(cSource, `
 static int calls;
 ${stage1 ? `double sqrt(double value) {
     calls += 1;
@@ -255,14 +256,14 @@ float sqrtf(float value) {
     calls += 1;
     return value + 1000.0f;
 }
-int linked_sqrtf_calls(void) { return calls; }
+int linked_math_calls(void) { return calls; }
 `)
   await writeFile(source, `
 import std.math.{${stage1 ? "FloatMath" : "sqrt"}}
 
 ${stage1 ? 'extern "C" fn sqrt(value: f64) -> f64' : ""}
 extern "${stage1 ? "C" : "c"}" fn sqrtf(value: f32) -> f32
-extern "${stage1 ? "C" : "c"}" fn linked_sqrtf_calls() -> i32
+extern "${stage1 ? "C" : "c"}" fn linked_math_calls() -> i32
 
 @export(symbol: "linked_sqrtf")
 fn linked_sqrtf(value: f32) -> f32 {
@@ -270,7 +271,7 @@ fn linked_sqrtf(value: f32) -> f32 {
 }
 @export(symbol: "linked_calls")
 fn linked_calls() -> i32 {
-    return unsafe { linked_sqrtf_calls() }
+    return unsafe { linked_math_calls() }
 }
 @export(symbol: "native_sqrt")
 fn native_sqrt(value: f64) -> f64 {
@@ -279,11 +280,18 @@ fn native_sqrt(value: f64) -> f64 {
 ${stage1 ? `@export(symbol: "linked_sqrt")
 fn linked_sqrt(value: f64) -> f64 {
     return unsafe { sqrt(value) }
+}
+fn main() -> i64 {
+    assert_msg(unsafe { sqrt(81.0) } == 2081.0, "linked sqrt with constant input")
+    assert_msg(unsafe { sqrtf(81.0) } == 1081.0, "linked sqrtf with constant input")
+    assert_msg((81.0).sqrt() == 9.0, "FloatMath.sqrt with constant input")
+    assert_eq(unsafe { linked_math_calls() }, 2)
+    return 0
 }` : ""}
 `)
-  run(clang, [...wasmFlags, "-c", join(work, "linked-math.c"), "-o", object], work)
+  run(clang, [...wasmFlags, "-c", cSource, "-o", object], work)
   run(compiler, ["build", source, `--target=${wasmTarget}`, "--wasm-chunks=single", "-O0",
-    `--link-lib=${object}`, "--link-lib=--export=linked_sqrtf_calls", "-o", wasmPath], work)
+    `--link-lib=${object}`, "--link-lib=--export=linked_math_calls", "-o", wasmPath], work)
   const {exports} = await WebAssembly.instantiate(await loadModule(wasmPath))
   if (stage1) assert.equal(exports.linked_sqrt(81), 2081)
   assert.equal(exports.linked_sqrtf(81), 1081)
@@ -293,6 +301,13 @@ fn linked_sqrt(value: f64) -> f64 {
   const {stdout} = run(objdump, ["-d", wasmPath], work)
   assert.match(stdout, /\bf64\.sqrt\b/, wasmTarget)
   assert.doesNotMatch(stdout, /\bf32\.sqrt\b/, wasmTarget)
+  if (stage1) {
+    const nativeObject = join(work, "linked-math-native.o")
+    run(clang, ["-std=c11", "-fno-builtin", "-c", cSource, "-o", nativeObject], work)
+    for (const opt of ["-O0", "-O2"]) {
+      run(compiler, ["run", source, opt, `--link-lib=${nativeObject}`], work)
+    }
+  }
 }
 
 function wasm64Probe() {

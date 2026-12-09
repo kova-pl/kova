@@ -3,7 +3,7 @@ package kova_stage1
 import runtime_abi
 import std.collections.{Vec}
 import std.internal.rt.{keel_buf_free}
-import std.text.{contains}
+import std.text.{contains, ends_with}
 
 // Source-level C interfaces and their LLVM signatures.
 
@@ -119,8 +119,25 @@ fn lil_foreign_value(b: LilBody, f: LilFunction, value: LilValue, ty: String) ->
     return lil_cast(b, value, ty)
 }
 
-// Only private std.math declarations lower to intrinsics. Public C names
-// retain their ordinary foreign ABI, including libm's errno behavior.
+fn lil_float_math_base(name: String, ty: String) -> String {
+    if ty == "f64" { return name }
+    if ty == "f32" && ends_with(name, "f") { return lil_slice(name, 0, str_len(name) - 1) }
+    return ""
+}
+
+fn lil_float_math_arity(base: String) -> i64 {
+    if base == "sqrt" || base == "fabs" || base == "floor" || base == "ceil" ||
+        base == "trunc" || base == "round" || base == "roundeven" || base == "rint" || base == "nearbyint" {
+        return 1
+    }
+    if base == "copysign" || base == "fmin" || base == "fmax" || base == "fminimum" || base == "fmaximum" {
+        return 2
+    }
+    if base == "fma" { return 3 }
+    return 0
+}
+
+// Only private std.math declarations lower to intrinsics.
 fn lil_math_call(b: LilBody, name: String, ty: String, args: String, count: i64) -> Result[Option[LilValue], String] {
     if !str_starts_with(name, "keel_math_") { return Ok(None) }
     let scalar = try lil_type(b.module, ty)
@@ -138,17 +155,10 @@ fn lil_math_call(b: LilBody, name: String, ty: String, args: String, count: i64)
         try lil_declare(b.module, symbol, scalar, scalar + flag_type, "")
         return Ok(Some(lil_value(b, ty, "call " + scalar + " " + lil_symbol(symbol) + "(" + args + flag + ")")))
     }
-    if ty != "f32" && ty != "f64" { return Ok(None) }
     let operation = lil_slice(name, 10, str_len(name))
-    let base = if ty == "f32" { lil_slice(operation, 0, str_len(operation) - 1) } else { operation }
-    if ty == "f32" && operation != base + "f" { return Ok(None) }
-    let unary = base == "sqrt" || base == "fabs" || base == "floor" || base == "ceil" ||
-        base == "trunc" || base == "round" || base == "roundeven" || base == "rint" || base == "nearbyint"
-    let binary = base == "copysign" || base == "fmin" || base == "fmax" ||
-        base == "fminimum" || base == "fmaximum"
-    if (count != 1 || !unary) && (count != 2 || !binary) && (count != 3 || base != "fma") {
-        return Ok(None)
-    }
+    let base = lil_float_math_base(operation, ty)
+    let arity = lil_float_math_arity(base)
+    if arity == 0 || arity != count { return Ok(None) }
     let intrinsic = if base == "fminimum" { "minimum" }
         else if base == "fmaximum" { "maximum" }
         else if base == "fmin" { "minnum" }
@@ -156,7 +166,7 @@ fn lil_math_call(b: LilBody, name: String, ty: String, args: String, count: i64)
         else if base == "rint" || base == "nearbyint" { "roundeven" } else { base }
     let symbol = "llvm." + intrinsic + "." + ty
     let pair = scalar + ", " + scalar
-    let signature = if unary { scalar } else if binary { pair } else { pair + ", " + scalar }
+    let signature = if arity == 1 { scalar } else if arity == 2 { pair } else { pair + ", " + scalar }
     try lil_declare(b.module, symbol, scalar, signature, "")
     return Ok(Some(lil_value(b, ty, "call " + scalar + " " + lil_symbol(symbol) + "(" + args + ")")))
 }
@@ -513,8 +523,11 @@ fn lil_foreign_prototype(m: LilLowerer, f: LilFunction) -> Result[void, String] 
     defer pieces.destroy()
     let ty = lil_foreign_type(m, f, -1, f.ty)
     let abi = try lil_c_abi(m, ty, true, regs, pieces)
-    return lil_declare(m, lil_foreign_symbol(m, f), lil_c_ret_ext(abi) + lil_c_ret_type(abi, pieces),
-                       try lil_foreign_signature(m, f, ty, abi, regs, true), f.attrs)
+    let symbol = lil_foreign_symbol(m, f)
+    // The native or Wasm linker resolves public C math symbols, including user definitions.
+    let attrs = if lil_float_math_arity(lil_float_math_base(symbol, ty)) > 0 { f.attrs + " nobuiltin" } else { f.attrs }
+    return lil_declare(m, symbol, lil_c_ret_ext(abi) + lil_c_ret_type(abi, pieces),
+                       try lil_foreign_signature(m, f, ty, abi, regs, true), attrs)
 }
 
 fn lil_foreign_pass(b: LilBody, value: LilValue, abi: LilAbiArg, pieces: Vec[LilAbiPiece],
