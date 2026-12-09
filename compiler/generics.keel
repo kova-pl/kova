@@ -199,11 +199,14 @@ fn bounded_type_parameter(st: CompilerState, parameter: i64) -> bool {
         str_eq(token_text(st, parameter + 1), ":")
 }
 
+enum GenericCallable { Unknown, Parameter(i64), Function(i64) }
+
 // The signature preserves symbolic parameter positions before monomorphization.
 struct GenericBodyBinding {
     pos: i64,
     type_pos: i64,
     depth: i64,
+    callable: GenericCallable,
 }
 
 fn generic_definition_binding(st: CompilerState, locals: Vec[GenericBodyBinding], name: String) -> i64 {
@@ -413,8 +416,7 @@ fn note_generic_definition_call(st: CompilerState, pos: i64, name: String, id: i
 }
 
 fn note_generic_parameter_call(st: CompilerState, signature: i64, binding: i64, pos: i64) {
-    if binding >= ivec_len(ivec_get(signature, 1)) || !declared_callable_parameter(st, signature, binding) ||
-        effect_param_selected(signature_effect_parameter(signature), binding) { return }
+    if effect_param_selected(signature_effect_parameter(signature), binding) { return }
     let mut at = ivec_get(ivec_get(signature, 4), binding)
     let mut guarantees = 0
     while ivec_get(st.tok_kinds, at) == TOK_AT {
@@ -433,6 +435,29 @@ fn generic_definition_call_name(st: CompilerState, pos: i64, name: String) -> St
     return if imported == "" { name } else { imported }
 }
 
+fn generic_local_callable(st: CompilerState, locals: Vec[GenericBodyBinding], source: i64, end: i64) -> GenericCallable {
+    if source < 0 { return GenericCallable.Unknown }
+    let value = if token_text(st, source) == "move" { source + 1 } else { source }
+    if value + 1 != end || ivec_get(st.tok_kinds, value) != TOK_IDENT { return GenericCallable.Unknown }
+    let name = token_text(st, value)
+    let local = generic_definition_binding_index(st, locals, name)
+    if local >= 0 { return locals.index_get(local).callable }
+    let id = lookup_fn(st, generic_definition_call_name(st, value, name))
+    if id < 0 || is_lazy_import_call(st, value, ivec_get(st.fn_positions, id), name, -1) {
+        return GenericCallable.Unknown
+    }
+    return GenericCallable.Function(id)
+}
+
+fn note_generic_binding_call(st: CompilerState, signature: i64, callable: GenericCallable, pos: i64) {
+    let name = token_text(st, pos)
+    match callable {
+        GenericCallable.Parameter(binding) => { note_generic_parameter_call(st, signature, binding, pos) },
+        GenericCallable.Function(id) => { note_generic_definition_call(st, pos, name, id, 0) },
+        GenericCallable.Unknown => { note_body_effect(st, pos, name + " (unknown callback)", BODY_EFFECT_IO) },
+    }
+}
+
 fn note_generic_effect_arguments(st: CompilerState, signature: i64, locals: Vec[GenericBodyBinding],
                                  arguments: i64, mask: i64) {
     if read_state_cell(st.effect_scope) == 0 || mask == 0 { return }
@@ -445,7 +470,7 @@ fn note_generic_effect_arguments(st: CompilerState, signature: i64, locals: Vec[
         let name = token_text(st, pos)
         let binding = generic_definition_binding_index(st, locals, name)
         if binding >= 0 {
-            note_generic_parameter_call(st, signature, binding, pos)
+            note_generic_binding_call(st, signature, locals.index_get(binding).callable, pos)
         } else {
             let target = generic_definition_call_name(st, pos, name)
             note_generic_definition_call(st, pos, name, lookup_fn(st, target), 0)
@@ -458,7 +483,13 @@ fn check_generic_direct_call(st: CompilerState, parameters: i64, signature: i64,
     let name = token_text(st, pos)
     let binding = generic_definition_binding_index(st, locals, name)
     if binding >= 0 {
-        note_generic_parameter_call(st, signature, binding, pos)
+        if read_state_cell(st.effect_scope) != 0 {
+            let callable = locals.index_get(binding).callable
+            note_generic_binding_call(st, signature, callable, pos)
+            if let GenericCallable.Function(id) = callable {
+                note_generic_effect_arguments(st, signature, locals, open + 1, effect_parameter_index(st, id))
+            }
+        }
         return
     }
     let target = generic_definition_call_name(st, pos, name)
@@ -482,7 +513,10 @@ fn check_generic_definition(st: CompilerState, parameters: i64, signature: i64, 
     while i < ivec_len(positions) {
         let source = ivec_get(types, i)
         let type_pos = if source < 0 { impl_type } else { generic_definition_type_atom(st, source) }
-        locals.push(GenericBodyBinding { pos: ivec_get(positions, i), type_pos: type_pos, depth: 0 })
+        let callable = if declared_callable_parameter(st, signature, i) { GenericCallable.Parameter(i) }
+            else { GenericCallable.Unknown }
+        locals.push(GenericBodyBinding { pos: ivec_get(positions, i), type_pos: type_pos, depth: 0,
+            callable: callable })
         i += 1
     }
 
@@ -510,7 +544,8 @@ fn check_generic_definition(st: CompilerState, parameters: i64, signature: i64, 
                 let _binding = locals.pop()
             }
         } else if str_eq(name, "let") {
-            let binding = if str_eq(token_text(st, i + 1), "mut") { i + 2 } else { i + 1 }
+            let mutable = str_eq(token_text(st, i + 1), "mut")
+            let binding = if mutable { i + 2 } else { i + 1 }
             if ivec_get(st.tok_kinds, binding) == TOK_IDENT {
                 let separator = ivec_get(st.tok_kinds, binding + 1)
                 let mut type_pos = -1
@@ -527,10 +562,12 @@ fn check_generic_definition(st: CompilerState, parameters: i64, signature: i64, 
                 // initializer, and conditional bindings belong to their body.
                 let head = token_text(st, i - 1)
                 let conditional = head == "if" || head == "while"
-                let activation = if conditional { parameter_binding_body(st, signature, locals, binding, end) }
-                    else { parameter_local_end(st, signature, locals, binding, end) }
+                let (initializer, activation) = if conditional { (-1, parameter_binding_body(st, signature, locals, binding, end)) }
+                    else { parameter_local_initializer(st, signature, locals, binding, end) }
+                let callable = if mutable || read_state_cell(st.effect_scope) == 0 { GenericCallable.Unknown }
+                    else { generic_local_callable(st, locals, initializer, activation) }
                 let _start = ivec_push(local_starts, activation)
-                pending_locals.push(GenericBodyBinding { pos: binding, type_pos: type_pos,
+                pending_locals.push(GenericBodyBinding { pos: binding, type_pos: type_pos, callable: callable,
                     depth: if conditional { depth + 1 } else { depth } })
             }
         } else if kind == TOK_DOT || kind == PARAMETER_VALUE_DOT || kind == TOK_COLON_COLON {

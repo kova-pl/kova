@@ -445,8 +445,9 @@ fn parameter_binding_body(st: CompilerState, signature: i64, locals: Vec[Generic
     return end
 }
 
-// Skip a let initializer without exposing its binding to expressions within it.
-fn parameter_local_end(st: CompilerState, signature: i64, locals: Vec[GenericBodyBinding], binding: i64, end: i64) -> i64 {
+// Return the initializer start and binding activation without exposing the
+// binding to expressions within its initializer.
+fn parameter_local_initializer(st: CompilerState, signature: i64, locals: Vec[GenericBodyBinding], binding: i64, end: i64) -> (i64, i64) {
     let mut depth = 0
     let mut initializer = -1
     let mut bodies = 0
@@ -477,7 +478,7 @@ fn parameter_local_end(st: CompilerState, signature: i64, locals: Vec[GenericBod
                 if kind == 59 || kind == 125 || (kind == TOK_IDENT &&
                     (name == "return" || name == "break" || name == "continue" ||
                      (name == "let" && head != "if" && head != "while"))) {
-                    return i
+                    return (initializer, i)
                 }
                 if kind == 123 && !parameter_brace_literal(st, signature, locals, i, initializer) {
                     let unary_prefix = previous == 33 || previous == 45 || previous == 126 ||
@@ -488,7 +489,7 @@ fn parameter_local_end(st: CompilerState, signature: i64, locals: Vec[GenericBod
                     else if !unary_prefix && previous != 61 && previous != 124 && previous != 16 &&
                         head != "unsafe" && head != "comptime" && head != "loop" &&
                         ivec_get(st.tok_kinds, i - 2) != TOK_CATCH &&
-                        binary_precedence(previous) == 0 { return i }
+                        binary_precedence(previous) == 0 { return (initializer, i) }
                 }
                 // A new statement follows a completed operand. Keep expression
                 // continuations, conditional heads and else branches together.
@@ -504,7 +505,7 @@ fn parameter_local_end(st: CompilerState, signature: i64, locals: Vec[GenericBod
                     head == "try" || head == "await" || head == "spawn")
                 if complete && !continues && !prefix &&
                     (kind == TOK_IDENT || token_line(st, i) != token_line(st, i - 1)) {
-                    return i
+                    return (initializer, i)
                 }
             }
         }
@@ -512,7 +513,7 @@ fn parameter_local_end(st: CompilerState, signature: i64, locals: Vec[GenericBod
         if kind == 41 || kind == 93 || kind == 125 { depth -= 1 }
         i += 1
     }
-    return end
+    return (initializer, end)
 }
 
 // Canonicalize a resolved type-parameter separator for the legacy generic
@@ -532,7 +533,8 @@ fn normalize_parameter_access(st: CompilerState, parameters: i64, signature: i64
         let mut local = 0
         while local < ivec_len(local_starts) {
             if ivec_get(local_starts, local) == i {
-                locals.push(GenericBodyBinding { pos: ivec_get(local_starts, local + 1), type_pos: -1, depth: depth })
+                locals.push(GenericBodyBinding { pos: ivec_get(local_starts, local + 1), type_pos: -1, depth: depth,
+                    callable: GenericCallable.Unknown })
             }
             local += 2
         }
@@ -541,7 +543,8 @@ fn normalize_parameter_access(st: CompilerState, parameters: i64, signature: i64
             let mut j = 0
             while j < ivec_len(conditional_bodies) {
                 if ivec_get(conditional_bodies, j) == i {
-                    locals.push(GenericBodyBinding { pos: ivec_get(conditional_bodies, j + 1), type_pos: -1, depth: depth })
+                    locals.push(GenericBodyBinding { pos: ivec_get(conditional_bodies, j + 1), type_pos: -1, depth: depth,
+                        callable: GenericCallable.Unknown })
                 }
                 j += 2
             }
@@ -560,7 +563,8 @@ fn normalize_parameter_access(st: CompilerState, parameters: i64, signature: i64
                 let _binding = ivec_push(conditional_bodies, binding)
             } else {
                 // parse_let introduces the value only after its initializer.
-                let _start = ivec_push(local_starts, parameter_local_end(st, signature, locals, binding, end))
+                let (_, activation) = parameter_local_initializer(st, signature, locals, binding, end)
+                let _start = ivec_push(local_starts, activation)
                 let _binding = ivec_push(local_starts, binding)
             }
         }
