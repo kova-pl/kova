@@ -371,10 +371,12 @@ pub fn value() -> i64 { return PRIVATE_RESULT }
         )
         for package, declaration, symbol, expression in declarations:
             self.write(f"src/{package}.keel", f"package {package}\n{declaration}\npub const VERSION: i64 = 1\n")
+            effects = "@io\n" if package == "foreign" else ""
             self.write(f"src/{package}_client.keel", f"package {package}_client\n"
-                       f"import {package}.{{{symbol}}}\npub fn {package}_value() -> i64 {{ return {expression} }}\n")
+                       f"import {package}.{{{symbol}}}\n{effects}"
+                       f"pub fn {package}_value() -> i64 {{ return {expression} }}\n")
         self.write("src/main.keel", "import types_client.{types_value}\nimport foreign_client.{foreign_value}\n"
-                   "fn main() -> i64 { return types_value() + foreign_value() }\n")
+                   "@io\nfn main() -> i64 { return types_value() + foreign_value() }\n")
         options = {"KEEL_FRONTEND_CACHE": "0"}
         self.assertEqual(self.counts(self.build(**options)), (0, 3))
         for package, _, _, _ in declarations:
