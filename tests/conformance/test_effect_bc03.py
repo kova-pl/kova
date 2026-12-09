@@ -32,7 +32,7 @@ class EffectPolarity(unittest.TestCase):
                 with self.subTest(entry=entry):
                     result = subprocess.run(
                         [COMPILER, "check", std_dir / entry, "--format=json"],
-                        env={**ENV, "STD_DIR": directory},
+                        env={**ENV, "KOVA_STD_DIR": directory},
                         text=True,
                         capture_output=True,
                     )
@@ -61,7 +61,7 @@ class EffectPolarity(unittest.TestCase):
     def test_rejected_contracts(self):
         expectations = {
             "alloc_negative": {"E0219": ["create"]},
-            "callback_negative": {"E0238": ["publish -> callback -> println"]},
+            "callback_negative": {"E0238": ["publish -> closure -> println"]},
             "io_negative": {
                 "E0238": [
                     "write_message -> println", "process_id -> getpid",

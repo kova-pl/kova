@@ -115,11 +115,11 @@ class IoContract(unittest.TestCase):
                 "import std.math.{sqrt}\n"
                 "pub fn root(x: f64) -> f64 { return unsafe { sqrt(x) } }\n"
             )
-            distribution = {"KEEL_INSTALLED_ROOT": str(std.parent), "STD_DIR": str(std)}
+            distribution = {"KEEL_INSTALLED_ROOT": str(std.parent), "KOVA_STD_DIR": str(std)}
             accepted = self.invoke("check", consumer, **distribution)
             self.assertEqual(accepted.returncode, 0, accepted.stdout + accepted.stderr)
 
-            untrusted = self.invoke("check", consumer, KEEL_INSTALLED_ROOT="", STD_DIR=str(std))
+            untrusted = self.invoke("check", consumer, KEEL_INSTALLED_ROOT="", KOVA_STD_DIR=str(std))
             self.assertEqual(untrusted.returncode, 1, untrusted.stdout + untrusted.stderr)
             self.assertIn("root -> sqrt", untrusted.stderr)
             self.assertIn("E0238", untrusted.stderr)
