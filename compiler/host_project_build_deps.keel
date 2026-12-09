@@ -612,30 +612,32 @@ fn hpb_prelink_digest(path: String) -> Result[String, String] {
     return Ok(build_blake3_bytes(bytes))
 }
 
-fn hpb_prelink_c_objects(name: String, target: String, cache: String, scratch: String,
-                        mut objects: Vec[String], first: i64) -> Result[void, String] {
-    if objects.len() - first < 2 { return Ok(void) }
+struct HpbPrelinkRange { name: String, cache: String, first: i64, end: i64, }
+
+fn hpb_prelink_c_objects(range: HpbPrelinkRange, target: String, objects: Vec[String]) -> Result[String, String] {
     let inputs = Vec[PrelinkObject].new()
     let packages = Vec[PrelinkPackage].new()
     let first_inputs = Vec[String].new()
     let cached = HashSet[String].create()
     defer { inputs.destroy(); packages.destroy(); first_inputs.destroy(); cached.destroy() }
-    for i in first..objects.len() {
+    for i in range.first..range.end {
         let path = objects.index_get(i)
         inputs.push(PrelinkObject { path: path, digest: try hpb_prelink_digest(path) })
     }
-    packages.push(PrelinkPackage { name: name, objects: inputs, active: false })
+    packages.push(PrelinkPackage { name: range.name, objects: inputs, active: false })
     let compiler = try hpb_prelink_digest(unsafe { keel_rt_host_executable() })
     let config = PrelinkConfig {
         target: if target == "" { hpb_host_target() } else { target }, linker: "ld.lld",
-        linker_fingerprint: compiler, cache_dir: cache,
+        linker_fingerprint: compiler, cache_dir: range.cache,
     }
     let plan = plan_package_prelink(config, first_inputs, packages, cached) catch { return Err("cannot plan ELF prelink") }
     defer plan.destroy()
-    let job = plan.jobs.get(0) ?? { return Ok(void) }
+    let job = plan.jobs.get(0) ?? { return Ok("") }
     let expected = hpb_read(job.artifact_path + ".digest", 64) catch { "" }
     let present = hpb_prelink_digest(job.artifact_path) catch { "" }
     if expected == "" || expected != present {
+        let scratch = try hpb_scratch(range.cache)
+        defer hpb_remove_scratch(scratch)
         let temporary = path_join(scratch, "package.ro")
         let arguments = job.partial_link_args(temporary) catch { return Err("cannot prepare ELF prelink arguments") }
         defer arguments.destroy()
@@ -649,14 +651,13 @@ fn hpb_prelink_c_objects(name: String, target: String, cache: String, scratch: S
         }
         try hpb_write(job.artifact_path + ".digest", digest)
     }
-    while objects.len() > first { let _loose = objects.pop() }
-    objects.push(job.artifact_path)
-    return Ok(void)
+    return Ok(job.artifact_path)
 }
 
 fn hpb_prepare_package(project: HpbProject, loaded: Vec[ManifestEntry], target: String, cache: String,
-    testing: bool, dependency: bool, link: HpbLink) -> Result[void, String] {
+    testing: bool, dependency: bool, link: HpbLink) -> Result[i64, String] {
     let root = project.root
+    let mut compiled = 0
     if let Some(input) = try hpb_build_source(root) {
         let script = try hpb_script_new(project, input, target)
         defer hpb_script_destroy(script)
@@ -681,9 +682,7 @@ fn hpb_prepare_package(project: HpbProject, loaded: Vec[ManifestEntry], target: 
                 try hpb_compile_c(sources.index_get(i), flags, includes, root, cache, scratch, link)
                 i += 1
             }
-            if dependency && link.prelink {
-                hpb_prelink_c_objects(project.manifest.name, target, cache, scratch, link.objects, first) catch {}
-            }
+            compiled = link.objects.len() - first
         }
         let native = path_join(root, "native")
         let names = try hpb_list(native)
@@ -697,7 +696,7 @@ fn hpb_prepare_package(project: HpbProject, loaded: Vec[ManifestEntry], target: 
         }
     }
     if project.manifest.links_native != "" { try hpb_library(link, project.manifest.links_native) }
-    return Ok(void)
+    return Ok(compiled)
 }
 
 fn hpb_direct_dependency(manifest: BuildManifest, dependency: String) -> bool {
@@ -731,7 +730,8 @@ fn hpb_native_dependencies(project: HpbProject, target: String, cache: String, l
     defer build_dag_destroy(dag)
     let domains = HashMap[String, String].new()
     let artifacts = Vec[ManifestEntry].new()
-    defer { domains.destroy(); artifacts.destroy() }
+    let prelinks = Vec[HpbPrelinkRange].new()
+    defer { domains.destroy(); artifacts.destroy(); prelinks.destroy() }
     try hpb_claim_domains(project, domains)
     hpb_claim_artifacts(artifacts, project, link.objects, 0)
     let mut i = 0
@@ -769,12 +769,34 @@ fn hpb_native_dependencies(project: HpbProject, target: String, cache: String, l
         if id != all {
             let child = packages.index_get(id)
             let first = link.objects.len()
-            try hpb_prepare_package(child, loaded, target, hpb_cache(child, cache), false, true, link)
+            let child_cache = hpb_cache(child, cache)
+            let compiled = try hpb_prepare_package(child, loaded, target, child_cache, false, true, link)
             hpb_claim_artifacts(artifacts, child, link.objects, first)
+            if link.prelink && compiled >= 2 {
+                prelinks.push(HpbPrelinkRange { name: child.manifest.name, cache: child_cache,
+                    first: first, end: first + compiled })
+            }
         }
         i += 1
     }
-    return hpb_check_native_symbols(artifacts)
+    // Partial linking can resolve or discard definitions. Check every original
+    // package input before running the first prelink job.
+    try hpb_check_native_symbols(artifacts)
+    if prelinks.is_empty() { return Ok(void) }
+    let linked = Vec[String].new()
+    defer linked.destroy()
+    let mut next = 0
+    for range in prelinks {
+        let artifact = hpb_prelink_c_objects(range, target, link.objects) catch { "" }
+        if artifact == "" { continue }
+        for j in next..range.first { linked.push(link.objects.index_get(j)) }
+        linked.push(artifact)
+        next = range.end
+    }
+    for j in next..link.objects.len() { linked.push(link.objects.index_get(j)) }
+    link.objects.clear()
+    link.objects.extend(linked)
+    return Ok(void)
 }
 
 fn hpb_native_manifest(project: HpbProject, root: String, file: String) -> Result[BuildManifest, String] {

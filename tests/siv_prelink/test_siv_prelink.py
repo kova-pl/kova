@@ -263,6 +263,23 @@ fn main() -> i64 { return if from_left() + from_right() == 42 { 0 } else { 1 } }
                 self.assertIn(expected, self.kova("build", "-o", self.program, code=1).stderr)
                 self.assertFalse(self.program.exists())
 
+    @unittest.skipUnless(sys.platform == "linux", "fast ELF prelink requires Linux")
+    def test_release_checks_original_objects_before_fast_prelink(self):
+        self.project(modern=True)
+        self.env["KOVA_COMPILER_DEV"] = "fast"
+        for alias in ("v1", "v2"):
+            write(self.root / alias / "native/a.c", "int siv_early_collision(void) { return 1; }")
+            write(self.root / alias / "native/b.c", f"int extra_{alias}(void) {{ return 0; }}")
+        result = self.kova("build", "--release", "-o", self.program, code=1)
+        self.assertIn("strong symbol `siv_early_collision` claimed by packages `pkg` and `pkg/v2`", result.stderr)
+        self.assertFalse(self.program.exists())
+        self.assertFalse(list(self.root.rglob("*.ro")), "a partial link ran before ownership validation")
+
+        write(self.root / "v2/native/a.c", "int distinct_v2(void) { return 2; }")
+        self.kova("build", "--release", "-o", self.program)
+        self.assertTrue(list(self.root.rglob("*.ro")), "the fast prelink path was not exercised")
+        self.command(self.program)
+
 
 if __name__ == "__main__":
     SivPrelinkTests.compiler = Path(sys.argv.pop(1)).resolve(strict=True)
