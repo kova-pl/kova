@@ -260,6 +260,7 @@ pub fn total() -> i64 {
     declared_x_precedence(compiler, env, work)
     implicit_build_entry(compiler, env, work)
     rejects_legacy_build_roots(compiler, env, work)
+    rejects_nested_legacy_manifest(compiler, env, work)
 
 
 def rejects_legacy_paths(compiler, env, work):
@@ -355,6 +356,18 @@ pub fn build(mut b: Build) -> void {
 }
 """)
     invoke(compiler, env, app, "build", status=None, diagnostic=expected + "generated.keel")
+
+
+def rejects_nested_legacy_manifest(compiler, env, work):
+    parent = work / "modern-parent"
+    write(parent, "mod.kova", 'Mod { name: "modern_parent" }\n')
+    write(parent, "src/main.kova", "package modern_parent\nfn main() -> i64 { 0 }\n")
+    legacy = write(parent, "legacy-child/keel.mod", '.{ name: "legacy_child" }\n')
+    expected = "no mod.kova found: migrate legacy manifest"
+    invoke(compiler, env, legacy.parent, "build", status=None, diagnostic=expected)
+    invoke(compiler, env, legacy.parent, "fetch", status=None, diagnostic=expected)
+    assert not (parent / "kova-out").exists()
+    assert not (parent / "kova.lock").exists()
 
 
 def wasm(compiler, env, work):
