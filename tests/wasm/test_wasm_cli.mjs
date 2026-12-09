@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import {spawnSync} from "node:child_process"
 import {createHash} from "node:crypto"
-import {cp, mkdtemp, readFile, readdir, rm, writeFile} from "node:fs/promises"
+import {cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile} from "node:fs/promises"
 import {basename, join} from "node:path"
 import test from "node:test"
 import {fileURLToPath, pathToFileURL} from "node:url"
@@ -13,7 +13,7 @@ const browserTarget = "wasm32-unknown-unknown"
 const decoder = new TextDecoder()
 const hash = bytes => createHash("sha256").update(bytes).digest("hex")
 const layeredGroups = {
-  "layered-1": ["layered", "stage1ComptimeLoop", "genericHomes", "layeredCrypto"],
+  "layered-1": ["layered", "stage1ComptimeLoop", "genericHomes", "layeredCrypto", "projectSourceNamespace"],
   "layered-2": ["externalBase", "trappedWaker", "layeredBuffer"],
   "layered-3": ["nestedSuspension", "selectiveLazyType", "entryResultLayouts"],
 }
@@ -21,6 +21,7 @@ const layeredOriginalOrder = [
   "layered", "externalBase", "nestedSuspension", "stage1ComptimeLoop",
   "selectiveLazyType", "genericHomes", "entryResultLayouts", "trappedWaker",
   "layeredBuffer", "layeredCrypto",
+  "projectSourceNamespace",
 ]
 const layeredUnion = Object.values(layeredGroups).flat()
 const layeredSelection = target === "layered"
@@ -642,6 +643,36 @@ fn main() -> i64 {
   assert.equal(await loader.run(), 42n)
 }
 
+async function projectSourceNamespace(compiler, work) {
+  const project = join(work, "source-namespace")
+  const directory = join(project, "@std", "json")
+  await mkdir(directory, {recursive: true})
+  await writeFile(join(project, "keel.mod"), '.{name: "source_namespace", version: "0.1.0"}\n')
+  const input = join(directory, "json.keel")
+  await writeFile(input, `package source_namespace
+import std.json.{JsonBuilder}
+fn main() -> i64 {
+    let mut builder = JsonBuilder.create()
+    defer builder.close()
+    builder.begin_array()
+    builder.elem_i64(42)
+    builder.end_array()
+    return if builder.finish() == "[42]" { 42 } else { 0 }
+}
+`)
+  const output = join(project, "out")
+  build(compiler, input, output, work, [`--target=${browserTarget}`, "--wasm-chunks=layered"])
+  const bundle = await readBundle(output)
+  assert.ok(logicalId(bundle, "std.json"))
+  assert.ok(WebAssembly.Module.exports(bundle.modules[bundle.map.entry].module)
+    .some(({name}) => name === "keel_fn_main"), "the entry chunk exports the project main")
+  const {createLoader} = await import(pathToFileURL(join(output, "keel-loader.mjs")).href)
+  const loader = await createLoader(bundle.map, {
+    fetch: async name => new Response(bundle.files[name], {headers: {"Content-Type": "application/wasm"}}),
+  })
+  assert.equal(await loader.run(), 42n)
+}
+
 async function selectiveLazyType(compiler, work) {
   const input = join(work, "selective.keel")
   await writeFile(join(work, "widgets.keel"), `package widgets
@@ -969,6 +1000,11 @@ const LAYERED_SCENARIO_GROUPS = {
   layeredCrypto: {
     run: (compiler, work) => layeredCrypto(compiler, work),
     title: "layered SHA-512, zeroize, and AES-GCM",
+    requiresStage1: true,
+  },
+  projectSourceNamespace: {
+    run: projectSourceNamespace,
+    title: "project source paths cannot shadow bundled KIR source identities",
     requiresStage1: true,
   },
 }
