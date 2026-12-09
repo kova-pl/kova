@@ -389,3 +389,79 @@ fn test_retry_budget_fanout() {
     assert_eq(successes.get(), 257)
     assert(root.prepare_rpc_retry() == None)
 }
+
+@test("KOV-1323 cancellation releases a queued byte-quota wait")
+fn test_byte_cancel_wait() {
+    let channel = ByteBoundedChannel[i64].create(1)
+    defer channel.destroy()
+    let _ = channel.try_send(1, 42) catch { assert(false); return }
+    let manager = TaskMgr.local(0)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, 0)
+    defer scope.destroy()
+
+    scope.spawn(move || {
+        match channel.reserve(1) {
+            Err(ByteChanErr.QuotaCanceled(reason)) => assert_eq(reason, HOLD_REASON_BYTE_QUOTA_FULL),
+            _ => assert(false),
+        }
+    }) catch { assert(false); return }
+    manager.spawn(move || { scope.cancel() }) catch { assert(false); return }
+    assert(manager.join(monotonic_now_ns() + 5000000000))
+    assert_eq(scope.join(), -1)
+    assert_eq(channel.snapshot().reserved_bytes, 0)
+    assert_eq(channel.try_recv() catch { assert(false); return }, 42)
+    let reservation = channel.reserve(1) catch { assert(false); return }
+    assert_eq(reservation.hold_reason, 0)
+    let _ = channel.release_reservation(reservation) catch { assert(false); return }
+    assert_eq(channel.snapshot().reserved_bytes, 0)
+}
+
+@test("KOV-1323 permit publication before a waiter parks and shutdown conserve credits")
+fn test_permit_wake_before_park_and_shutdown() {
+    let pool = PermitPool.create(19, 2)
+    defer pool.destroy()
+    let manager = TaskMgr.local(0)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, 0)
+    defer scope.destroy()
+    let (_, held) = pool.try_acquire(2, 0)
+    let initial = held catch { assert(false); return }
+
+    scope.spawn(move || {
+        let (_, acquired) = pool.acquire(2)
+        let lease = acquired catch { assert(false); return }
+        let (_, returned) = pool.release(lease, lease.acquired_mono_ns)
+        let _ = returned catch { assert(false); return }
+    }) catch { assert(false); return }
+    let (_, returned) = pool.release(initial, 0)
+    let _ = returned catch { assert(false); return }
+    assert_eq(manager.completed(), 0)
+    assert(manager.join(monotonic_now_ns() + 5000000000))
+    assert_eq(scope.join(), 0)
+    assert_eq(pool.snapshot().available_permits, 2)
+
+    let (_, held_again) = pool.try_acquire(2, 0)
+    let initial_again = held_again catch { assert(false); return }
+    let canceled_scope = TaskScope.create(manager, 0)
+    defer canceled_scope.destroy()
+    canceled_scope.spawn(move || {
+        let (_, acquired) = pool.acquire(1)
+        assert(match acquired { Err(PermitErr.Canceled) => true, _ => false })
+    }) catch { assert(false); return }
+    manager.spawn(move || { canceled_scope.cancel() }) catch { assert(false); return }
+    manager.spawn(move || {
+        let (_, acquired) = pool.acquire(1)
+        assert(match acquired { Err(PermitErr.Closed) => true, _ => false })
+    }) catch { assert(false); return }
+    manager.spawn(move || { pool.close() }) catch { assert(false); return }
+    assert(manager.join(monotonic_now_ns() + 5000000000))
+    assert_eq(canceled_scope.join(), -1)
+    assert_eq(pool.snapshot().canceled, 1)
+    let (_, final_release) = pool.release(initial_again, 0)
+    let _ = final_release catch { assert(false); return }
+    let snapshot = pool.snapshot()
+    assert(snapshot.closed)
+    assert_eq(snapshot.available_permits, 2)
+    assert_eq(snapshot.live_leases, 0)
+}
