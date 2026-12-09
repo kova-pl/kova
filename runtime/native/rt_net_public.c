@@ -571,21 +571,6 @@ int64_t keel_net_recv_buffer(int64_t fd, int64_t buffer) {
 #endif
 #endif
 
-typedef struct keel_tcp_slowpath_info_abi {
-    uint32_t trigger_kind;
-    int32_t os_errno;
-    uint64_t conn_idle_ms;
-    uint64_t reuse_count;
-    uint32_t tcp_state;
-    uint32_t rtt_us;
-    uint32_t rttvar_us;
-    uint32_t snd_cwnd;
-    uint32_t total_retrans;
-    uint32_t lost_packets;
-    uint32_t local_port;
-    uint32_t classification;
-} keel_tcp_slowpath_info_abi_t;
-
 __attribute__((cold, noinline))
 int32_t keel_net_capture_tcp_slowpath_info(int64_t fd, uint32_t trigger_kind, int32_t os_errno,
                                            uint64_t conn_idle_ms, uint64_t reuse_count,
@@ -616,4 +601,12 @@ int32_t keel_net_capture_tcp_slowpath_info(int64_t fd, uint32_t trigger_kind, in
     }
 #endif
     return -1;
+}
+
+keel_tcp_slowpath_info_abi_t keel_net_read_tcp_slowpath_info(
+    int64_t fd, uint32_t trigger_kind, int32_t os_errno, uint64_t conn_idle_ms, uint64_t reuse_count) {
+    keel_tcp_slowpath_info_abi_t info;
+    keel_net_capture_tcp_slowpath_info(fd, trigger_kind, os_errno, conn_idle_ms, reuse_count,
+                                       (int64_t)(intptr_t)&info);
+    return info;
 }
