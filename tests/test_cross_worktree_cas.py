@@ -157,9 +157,13 @@ def test_cross_worktree(compiler, work):
         if opt == 0:
             objects = [path.read_bytes() for path in shared.glob("cas/??/cgu-*.o")]
             assert len(objects) == 4
-            assert any(b"src/alpha/alpha.keel" in data for data in objects)
-            assert any(b"@std/cas_fixture/cas_fixture.keel" in data for data in objects)
-            assert any(b"@toolchain/x/cas_fixture/cas_fixture.keel" in data for data in objects)
+            # DWARF may store the directory and filename in separate strings.
+            for directory, filename in (
+                (b"src/alpha", b"alpha.keel"),
+                (b"@std/cas_fixture", b"cas_fixture.keel"),
+                (b"@toolchain/x/cas_fixture", b"cas_fixture.keel"),
+            ):
+                assert any(directory in data and filename in data for data in objects), directory
             assert all(marker not in data for data in objects for marker in (
                 b"/wt-1", b"/std-1", b"/toolchain-1",
             ))
