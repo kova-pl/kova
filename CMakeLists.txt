@@ -1250,15 +1250,26 @@ else()
     # until the first compiler built from current sources can dispatch itself.
     set(_keel_seed_worker_env "KOVA_LLVM_BRIDGE_WORKER_EXE=$<TARGET_FILE:kova-seed-boot>")
     if(UNIX)
-        # The portable seed resolves rt imports under rt/. Keep that spelling
-        # available in the seed's source root during the runtime/ transition.
+        # Keep the portable seed's import roots available until it can build
+        # a compiler that understands the current source layout.
         set(_keel_seed_source_root "${_keel_seed_dir}/source-root")
         file(MAKE_DIRECTORY "${_keel_seed_source_root}")
-        foreach(tree IN ITEMS compiler runtime std x)
+        foreach(tree IN ITEMS compiler runtime x)
             file(CREATE_LINK "${CMAKE_CURRENT_SOURCE_DIR}/${tree}" "${_keel_seed_source_root}/${tree}" SYMBOLIC)
         endforeach()
         file(CREATE_LINK "${CMAKE_CURRENT_SOURCE_DIR}/runtime" "${_keel_seed_source_root}/rt" SYMBOLIC)
-        list(APPEND _keel_seed_worker_env "KEEL_INSTALLED_ROOT=${_keel_seed_source_root}")
+        file(CREATE_LINK "${CMAKE_CURRENT_SOURCE_DIR}/compiler" "${_keel_seed_source_root}/stage1" SYMBOLIC)
+        set(_keel_seed_std "${_keel_seed_source_root}/std")
+        set(_keel_seed_std_stamp "${_keel_seed_dir}/stdlib.ready")
+        add_custom_command(OUTPUT "${_keel_seed_std_stamp}"
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/prepare_seed_std.py"
+                "${CMAKE_CURRENT_SOURCE_DIR}/std" "${_keel_seed_std}" "${_keel_seed_std_stamp}"
+            DEPENDS bootstrap/prepare_seed_std.py ${_keel_std_sources} "${_keel_std_source_manifest}"
+            VERBATIM
+            COMMENT "Preparing the portable seed's standard library")
+        list(APPEND _keel_seed_worker_env "KEEL_INSTALLED_ROOT=${_keel_seed_source_root}"
+            "KEEL_STD_DIR=${_keel_seed_std}" "KOVA_STD_DIR=${_keel_seed_std}")
+        list(APPEND _keel_stage1_bootstrap_dep "${_keel_seed_std_stamp}")
     endif()
     if(KOVA_STATIC_TOOLCHAIN AND KOVA_MUSL_SYSROOT)
         list(APPEND _keel_seed_worker_env "KOVA_BOOTSTRAP_LEGACY_SYSROOT=${KOVA_MUSL_SYSROOT}/lib")
@@ -1841,7 +1852,8 @@ elseif(_keel_development_config AND NOT KEEL_PREBUILT_RUNTIME_DIR)
         list(REMOVE_ITEM _kova_rt_producer "${_keel_std_source_manifest}")
         if(KEEL_BOOTSTRAP_FROM_SEED)
             list(APPEND _kova_rt_producer "${KEEL_BOOTSTRAP_SEED}"
-                "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/boot_from_kir.c")
+                "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/boot_from_kir.c"
+                "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/prepare_seed_std.py")
         else()
             list(APPEND _kova_rt_producer "${KOVA_BOOTSTRAP}")
         endif()
