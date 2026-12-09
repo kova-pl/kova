@@ -309,6 +309,8 @@ static KEEL_THREAD_LOCAL keel_task_envelope_64b_t* active_envelope;
 static keel_exec_rec_t* thread_root(void);
 
 keel_task_local_t** keel_task_local_current(void) {
+    keel_task_local_t** stackless = keel_stackless_task_local_slot();
+    if (stackless) return stackless;
     return &(bound_rec ? bound_rec : thread_root())->task_local;
 }
 
