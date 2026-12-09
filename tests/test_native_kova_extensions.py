@@ -95,10 +95,38 @@ def check_lsp(compiler, env, app, main):
     assert not [item for item in diagnostics if item.get("severity") == 1], diagnostics
 
 
+def tidy_workspace_options(compiler, env, work):
+    workspace = work / "tidy-workspace"
+    app = workspace / "app"
+    write(workspace, "kova.work", """Workspace {
+    members: ["app"],
+    deps: {answer: {path: "answer", options: {enabled: false}}},
+}
+""")
+    package = write(app, "mod.kova", """Mod {
+    name: "tidy_app",
+    deps: {
+        answer: {workspace: true, package: "answer", lazy: true, options: {enabled: true}},
+        unused: {path: "../unused"},
+    },
+}
+""")
+    write(app, "src/main.kova", "package tidy_app\nimport answer.lib\nfn main() -> i64 { 0 }\n")
+    write(workspace, "answer/mod.kova", 'Mod { name: "answer" }\n')
+    report = json.loads(invoke(compiler, env, app, "tidy", "--json"))
+    assert report["removed_deps"] == ["unused"], report
+    retained = read(package)
+    for field in ('workspace: true', 'package: "answer"', 'lazy: true', 'enabled: true'):
+        assert field in retained, retained
+    invoke(compiler, env, app, "tidy", "--check", "--json")
+
+
 def native(compiler, env, work):
+    tidy_workspace_options(compiler, env, work)
     app = work / "app"
     package = write(app, "mod.kova", """import std.build.{Build}
-pub const mod_info: Mod = .{
+enum Mod { local, remote }
+Mod {
     name: "cutover",
     deps: .{ answer: .{ path: "../answer" }, unused: .{ path: "../unused" } },
 }
@@ -135,10 +163,12 @@ pub fn total() -> i64 {
 }
 """)
     # Tidy must preserve manifest declarations outside the package record.
-    build_fn = read(package).split("pub fn build", 1)[1]
+    prelude, declarations = read(package).split("\nMod {", 1)
+    build_fn = declarations.split("pub fn build", 1)[1]
     tidy = json.loads(invoke(compiler, env, app, "tidy", "--json"))
     assert tidy["removed_deps"] == ["unused"], tidy
     assert tidy["unresolved_imports"] == [], tidy
+    assert read(package).startswith(prelude + "\nMod {")
     assert read(package).endswith("pub fn build" + build_fn)
     lock = app / "kova.lock"
     assert [entry["name"] for entry in json.loads(read(lock))["packages"]] == ["answer"]

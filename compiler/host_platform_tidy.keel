@@ -285,31 +285,27 @@ fn hps_manifest_group(out: i64, label: String, group: Vec[ManifestDependency]) {
     group.sort_by(|a: ManifestDependency, b: ManifestDependency| { return build_less(a.alias, b.alias) })
     buf_push_str(out, "    " + label + ": {\n")
     for dep in group {
-        match dep.workspace_alias {
-            Some(alias) => {
-                let value = if alias == dep.alias { ".workspace" } else { ".workspace(" + hps_manifest_string(alias) + ")" }
-                buf_push_str(out, "        " + dep.alias + ": " + value + ",\n")
-            },
-            None => {
-                buf_push_str(out, "        " + dep.alias + ": {\n")
-                hps_manifest_field(out, "            ", "package", dep.package)
-                hps_manifest_field(out, "            ", "version", dep.version)
-                if dep.fingerprint != 0 { buf_push_str(out, "            fingerprint: " + hps_fingerprint(dep.fingerprint) + ",\n") }
-                hps_manifest_field(out, "            ", "path", dep.path)
-                hps_manifest_field(out, "            ", "url", dep.url)
-                hps_manifest_field(out, "            ", "git", dep.git)
-                hps_manifest_field(out, "            ", "rev", dep.rev)
-                hps_manifest_field(out, "            ", "hash", dep.hash)
-                if dep.lazy { buf_push_str(out, "            lazy: true,\n") }
-                if !dep.options.is_empty() {
-                    dep.options.sort_by(|a: ManifestOption, b: ManifestOption| { return build_less(a.name, b.name) })
-                    buf_push_str(out, "            options: {\n")
-                    for option in dep.options { buf_push_str(out, "                " + option.name + ": " + hps_manifest_option(option.value) + ",\n") }
-                    buf_push_str(out, "            },\n")
-                }
-                buf_push_str(out, "        },\n")
-            },
+        buf_push_str(out, "        " + dep.alias + ": {\n")
+        if let Some(alias) = dep.workspace_alias {
+            let value = if alias == dep.alias { "true" } else { hps_manifest_string(alias) }
+            buf_push_str(out, "            workspace: " + value + ",\n")
         }
+        hps_manifest_field(out, "            ", "package", dep.package)
+        hps_manifest_field(out, "            ", "version", dep.version)
+        if dep.fingerprint != 0 { buf_push_str(out, "            fingerprint: " + hps_fingerprint(dep.fingerprint) + ",\n") }
+        hps_manifest_field(out, "            ", "path", dep.path)
+        hps_manifest_field(out, "            ", "url", dep.url)
+        hps_manifest_field(out, "            ", "git", dep.git)
+        hps_manifest_field(out, "            ", "rev", dep.rev)
+        hps_manifest_field(out, "            ", "hash", dep.hash)
+        if dep.lazy { buf_push_str(out, "            lazy: true,\n") }
+        if !dep.options.is_empty() {
+            dep.options.sort_by(|a: ManifestOption, b: ManifestOption| { return build_less(a.name, b.name) })
+            buf_push_str(out, "            options: {\n")
+            for option in dep.options { buf_push_str(out, "                " + option.name + ": " + hps_manifest_option(option.value) + ",\n") }
+            buf_push_str(out, "            },\n")
+        }
+        buf_push_str(out, "        },\n")
     }
     buf_push_str(out, "    },\n")
 }
@@ -320,7 +316,7 @@ fn hps_tidy_manifest(manifest: BuildManifest, modern: bool) -> String {
     buf_push_str(out, "{\n")
     hps_manifest_field(out, "    ", "name", manifest.name)
     if !modern || manifest.has_explicit_version { hps_manifest_field(out, "    ", "version", manifest.version) }
-    if modern && manifest.publish { buf_push_str(out, "    publish: true,\n") }
+    if modern && !manifest.publish { buf_push_str(out, "    publish: false,\n") }
     if manifest.fingerprint != 0 { buf_push_str(out, "    fingerprint: " + hps_fingerprint(manifest.fingerprint) + ",\n") }
     buf_push_str(out, (if modern { "    kova: " } else { "    keel: " }) + hps_manifest_string(manifest.min_keel_version) + ",\n    paths: ")
     hps_manifest_list(out, manifest.paths, false)
@@ -342,36 +338,6 @@ fn hps_tidy_manifest(manifest: BuildManifest, modern: bool) -> String {
 
 fn hps_tidy_read_manifest(file: String, source: String) -> Result[BuildManifest, String] {
     return if file == "mod.kova" { parse_manifest(source) } else { parse_keel_mod(source) }
-}
-
-// Keep the declarations and build function around the Mod record intact.
-fn hps_tidy_mod_source(source: String, record: String) -> Result[String, String] {
-    let st = st_new(false)
-    write_state_cell(st.json_diagnostics, 1)
-    lex_source(st, source, "mod.kova")
-    let mut depth = 0
-    let mut package = false
-    let mut start = -1
-    for i in 0..ivec_len(st.tok_kinds) {
-        let kind = ivec_get(st.tok_kinds, i)
-        if depth == 0 && kind == TOK_IDENT {
-            let word = token_text(st, i)
-            if word == "Mod" || (word == "const" &&
-                (token_text(st, i + 1) == "mod" || token_text(st, i + 1) == "mod_info")) { package = true }
-        }
-        if kind == TOK_LBRACE {
-            if depth == 0 && package { start = ivec_get(st.tok_offsets, i) }
-            depth += 1
-        } else if kind == TOK_RBRACE {
-            depth -= 1
-            if depth == 0 && start >= 0 {
-                let end = ivec_get(st.tok_offsets, i) + 1
-                return Ok(str_slice(source, 0, start) + str_slice(record, 0, record.len - 1) +
-                    str_slice(source, end, source.len))
-            }
-        }
-    }
-    return Err("cannot locate the Mod record in mod.kova")
 }
 
 struct HpsTidyLock {
@@ -630,11 +596,17 @@ fn hps_tidy_project(project: String, check: bool) -> Result[HpsTidyReport, Strin
             hash: "", lazy: false, workspace_alias: None, options: Vec[ManifestOption].new() })
         added.push(alias)
     }
-    let rendered = if !modern { hps_tidy_manifest(manifest, false) }
+    let record = hps_tidy_manifest(manifest, modern)
+    let rendered = if !modern { record }
         else if removed.is_empty() && added.is_empty() { original }
-        else { try hps_tidy_mod_source(original, hps_tidy_manifest(manifest, true)) }
+        else {
+            let prefix = if build_text_at(original, manifest.record_start) == 46 { "." } else { "" }
+            str_slice(original, 0, manifest.record_start) + prefix + str_slice(record, 0, record.len - 1) +
+                str_slice(original, manifest.record_end, original.len)
+        }
     let round_trip = hps_tidy_read_manifest(leaf, rendered) catch error { return Err("internal tidy manifest error: " + error) }
-    build_manifest_destroy(round_trip)
+    defer build_manifest_destroy(round_trip)
+    if hps_tidy_manifest(round_trip, modern) != record { return Err("internal tidy manifest error: rewritten package differs") }
     let owner = match work { Some(w) => w.root, None => root }
     let lock_name = if modern { "kova.lock" } else { "keel.lock" }
     let lock_path = path_join(owner, lock_name)
