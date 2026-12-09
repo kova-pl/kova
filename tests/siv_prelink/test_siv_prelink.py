@@ -158,10 +158,12 @@ class SivPrelinkTests(unittest.TestCase):
             write(self.root / parent / "src/sub/reader.keel",
                   f"package {parent}.reader\nimport {import_path}.{{value_{alias}}}\n"
                   f"pub fn from_{parent}() -> i64 {{ return value_{alias}() }}\n")
+        root_alias = ', pkg: {package: "pkg/v2", path: "../v2"}' if modern else ""
+        if modern:
+            (self.root / "v2/src/lib.keel").rename(self.root / "v2/src/lib.kova")
         write(self.app / manifest, prefix + '''{
             name: "app", version: "1.0.0",
-            deps: {left: {path: "../left"}, right: {path: "../right"}}
-        }''')
+            deps: {left: {path: "../left"}, right: {path: "../right"}''' + root_alias + "}}")
         write(self.app / "src/main.keel", """package app
 import left.sub.reader.{from_left}
 import right.{from_right}
