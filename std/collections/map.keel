@@ -30,6 +30,7 @@ struct MapHeader {
     capacity: i64,
     length: i64,
     used: i64,
+    seed: HashSeed,
 }
 
 @ensures(expr: "result == -1 && result < 0")
@@ -139,6 +140,12 @@ impl[K: HashKey, V] HashMap[K, V] {
     }
 
     pub fn with_capacity(capacity: i64) -> HashMap[K, V] {
+        return HashMap[K, V].with_capacity_and_seed(capacity, HashSeed.from_bits(0))
+    }
+
+    /// Bind a deterministic seed for this map's lifetime. Rehashing uses the
+    /// stored mixed hashes, including when rebuilding tombstone-filled buckets.
+    pub fn with_capacity_and_seed(capacity: i64, seed: HashSeed) -> HashMap[K, V] {
         assert_eq(if capacity >= 0 { 1 } else { 0 }, 1)
         let buckets = map_buckets_for_items(capacity) catch {
             assert_eq(0, 1)
@@ -151,7 +158,7 @@ impl[K: HashKey, V] HashMap[K, V] {
         let header = typed_buffer_create(sizeof[MapHeader](), alignof[MapHeader](), 1)
         unsafe { keel_typed_buf_set_len(header, 1) }
         map_store_header(header, MapHeader {
-            entries: entries, slots: slots, capacity: buckets, length: 0, used: 0,
+            entries: entries, slots: slots, capacity: buckets, length: 0, used: 0, seed: seed,
         })
         return HashMap[K, V] { header: OpaqueHandle[MapStorageTag].from_raw(header) }
     }
@@ -263,8 +270,8 @@ impl[K: HashKey, V] HashMap[K, V] {
     /// COL-01 / COL-11 `upsert`: inserts `(key, value)` or updates an existing equal key,
     /// preserving the original stored key and returning BOTH `old_value` and `unadopted_key`.
     pub fn upsert(self, key: K, value: V) -> Option[UpsertReplaced[K, V]] {
-        let hash = unsafe { keel_collection_mix_hash(key.hash()) }
         let mut state = map_load_header(self.header.raw())
+        let hash = state.seed.mix(key.hash())
         let mut bucket = self.probe(state, key, hash)
         let mut dense = map_read_slot(state.slots, bucket)
         if dense >= 0 {
@@ -312,8 +319,8 @@ impl[K: HashKey, V] HashMap[K, V] {
     /// either `entries` or `slots`. On insufficient pre-reserved entry or probe headroom,
     /// returns unconsumed `(key, value)` inside `CapacityRejected[MapEntryView[K, V]]`.
     pub fn insert_reserved(self, key: K, value: V) -> Result[Option[UpsertReplaced[K, V]], CapacityRejected[MapEntryView[K, V]]] {
-        let hash = unsafe { keel_collection_mix_hash(key.hash()) }
         let mut state = map_load_header(self.header.raw())
+        let hash = state.seed.mix(key.hash())
         let bucket = self.probe(state, key, hash)
         let dense = map_read_slot(state.slots, bucket)
         if dense >= 0 {
@@ -351,8 +358,8 @@ impl[K: HashKey, V] HashMap[K, V] {
     /// original stored key and returning `UpsertReplaced`), or returns the unconsumed
     /// `(key, value)` when absent without modifying the map.
     pub fn replace(self, key: K, value: V) -> Result[UpsertReplaced[K, V], ReplaceRejected[MapEntryView[K, V]]] {
-        let hash = unsafe { keel_collection_mix_hash(key.hash()) }
         let state = map_load_header(self.header.raw())
+        let hash = state.seed.mix(key.hash())
         let bucket = self.probe(state, key, hash)
         let dense = map_read_slot(state.slots, bucket)
         if dense < 0 {
@@ -373,8 +380,8 @@ impl[K: HashKey, V] HashMap[K, V] {
 
     /// Pure read lookup (`COL-00` / `COL-11`): never triggers rehash, maintenance, or mutation.
     pub fn get(self, key: K) -> Option[V] {
-        let hash = unsafe { keel_collection_mix_hash(key.hash()) }
         let state = map_load_header(self.header.raw())
+        let hash = state.seed.mix(key.hash())
         let bucket = self.probe(state, key, hash)
         let dense = map_read_slot(state.slots, bucket)
         if dense < 0 { return None }
@@ -383,8 +390,8 @@ impl[K: HashKey, V] HashMap[K, V] {
     }
 
     pub fn index_of(self, key: K) -> Option[i64] {
-        let hash = unsafe { keel_collection_mix_hash(key.hash()) }
         let state = map_load_header(self.header.raw())
+        let hash = state.seed.mix(key.hash())
         let bucket = self.probe(state, key, hash)
         let dense = map_read_slot(state.slots, bucket)
         if dense < 0 { return None }
@@ -417,8 +424,8 @@ impl[K: HashKey, V] HashMap[K, V] {
     /// left by 1 so relative insertion order of all surviving entries is strictly preserved,
     /// returning the removed `(key, value)` owner without shrinking capacity.
     pub fn remove_entry(self, key: K) -> Option[MapEntryView[K, V]] {
-        let hash = unsafe { keel_collection_mix_hash(key.hash()) }
         let mut state = map_load_header(self.header.raw())
+        let hash = state.seed.mix(key.hash())
         let bucket = self.probe(state, key, hash)
         let dense = map_read_slot(state.slots, bucket)
         if dense < 0 { return None }
@@ -457,8 +464,8 @@ impl[K: HashKey, V] HashMap[K, V] {
     /// COL-01 / COL-11 explicit order-changing $O(1)$ `swap_remove_entry`: fills the
     /// vacated dense slot with the previous tail entry.
     pub fn swap_remove_entry(self, key: K) -> Option[MapEntryView[K, V]] {
-        let hash = unsafe { keel_collection_mix_hash(key.hash()) }
         let mut state = map_load_header(self.header.raw())
+        let hash = state.seed.mix(key.hash())
         let bucket = self.probe(state, key, hash)
         let dense = map_read_slot(state.slots, bucket)
         if dense < 0 { return None }

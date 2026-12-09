@@ -7,12 +7,12 @@
 
 package std.collections.btree
 
+import std.contracts.collections.{spec_ord_laws}
 import std.contracts.math.{requires, ensures, proves, complexity}
 
 import std.collections.{
-    CollectionErrorKind, ReplaceRejected, UpsertReplaced, Vec,
+    CollectionErrorKind, ReplaceRejected, StableKey, UpsertReplaced, Vec,
 }
-import std.internal.rt.{keel_str_byte_at, keel_str_byte_len}
 
 @ensures(expr: "result == 3 && result >= 1")
 @complexity(steps: "O(1)", max_allocs: 0)
@@ -25,7 +25,8 @@ fn btree_max_keys() -> i64 { return 7 }
 
 // Total order used by both ordered containers. Implementations must return a
 // negative value for less-than, zero for equal, and a positive value for
-// greater-than, consistently for the lifetime of a map.
+// greater-than, consistently for the lifetime of a map. StableOrdKey checks
+// the effects of custom comparators used through StableKey.
 pub trait BTreeKey {
     fn compare(self, other: Self) -> i64
 }
@@ -34,6 +35,9 @@ impl BTreeKey for i64 {
     @ensures(expr: "(self < other ==> result == -1) && (self > other ==> result == 1) && (self == other ==> result == 0)")
     @proves(fact: "std.collections.btree.BTreeKey_i64.compare: strict_total_order_trichotomy")
     @complexity(steps: "O(1)", max_allocs: 0)
+    @pure
+    @no_alloc
+    @no_suspend
     fn compare(self, other: i64) -> i64 {
         if self < other { return -1 }
         if self > other { return 1 }
@@ -45,6 +49,9 @@ impl BTreeKey for i32 {
     @ensures(expr: "(self < other ==> result == -1) && (self > other ==> result == 1) && (self == other ==> result == 0)")
     @proves(fact: "std.collections.btree.BTreeKey_i32.compare: strict_total_order_trichotomy")
     @complexity(steps: "O(1)", max_allocs: 0)
+    @pure
+    @no_alloc
+    @no_suspend
     fn compare(self, other: i32) -> i64 {
         if self < other { return -1 }
         if self > other { return 1 }
@@ -53,6 +60,9 @@ impl BTreeKey for i32 {
 }
 
 impl BTreeKey for u32 {
+    @pure
+    @no_alloc
+    @no_suspend
     fn compare(self, other: u32) -> i64 {
         if self < other { return -1 }
         if self > other { return 1 }
@@ -64,6 +74,9 @@ impl BTreeKey for u64 {
     @ensures(expr: "(self < other ==> result == -1) && (self > other ==> result == 1) && (self == other ==> result == 0)")
     @proves(fact: "std.collections.btree.BTreeKey_u64.compare: unsigned_strict_total_order_trichotomy")
     @complexity(steps: "O(1)", max_allocs: 0)
+    @pure
+    @no_alloc
+    @no_suspend
     fn compare(self, other: u64) -> i64 {
         if self < other { return -1 }
         if self > other { return 1 }
@@ -72,6 +85,9 @@ impl BTreeKey for u64 {
 }
 
 impl BTreeKey for usize {
+    @pure
+    @no_alloc
+    @no_suspend
     fn compare(self, other: usize) -> i64 {
         if self < other { return -1 }
         if self > other { return 1 }
@@ -80,6 +96,9 @@ impl BTreeKey for usize {
 }
 
 impl BTreeKey for isize {
+    @pure
+    @no_alloc
+    @no_suspend
     fn compare(self, other: isize) -> i64 {
         if self < other { return -1 }
         if self > other { return 1 }
@@ -91,6 +110,9 @@ impl BTreeKey for bool {
     @ensures(expr: "(self == other ==> result == 0) && (!self && other ==> result == -1) && (self && !other ==> result == 1)")
     @proves(fact: "std.collections.btree.BTreeKey_bool.compare: strict_total_order_trichotomy")
     @complexity(steps: "O(1)", max_allocs: 0)
+    @pure
+    @no_alloc
+    @no_suspend
     fn compare(self, other: bool) -> i64 {
         if self == other { return 0 }
         if !self { return -1 }
@@ -99,14 +121,17 @@ impl BTreeKey for bool {
 }
 
 impl BTreeKey for String {
+    @pure
+    @no_alloc
+    @no_suspend
     fn compare(self, other: String) -> i64 {
-        let left_len = unsafe { keel_str_byte_len(self) }
-        let right_len = unsafe { keel_str_byte_len(other) }
+        let left_len = self.len
+        let right_len = other.len
         let shared = if left_len < right_len { left_len } else { right_len }
         let mut index = 0
         while index < shared {
-            let left = unsafe { keel_str_byte_at(self, index) }
-            let right = unsafe { keel_str_byte_at(other, index) }
+            let left = self[index]
+            let right = other[index]
             if left < right { return -1 }
             if left > right { return 1 }
             index += 1
@@ -115,6 +140,28 @@ impl BTreeKey for String {
         if left_len > right_len { return 1 }
         return 0
     }
+}
+
+pub trait StableOrdKey {
+    @pure
+    @no_alloc
+    @no_suspend
+    fn stable_compare(self, other: Self) -> i64
+}
+
+impl[T: StableOrdKey] BTreeKey for StableKey[T] {
+    @pure
+    @no_alloc
+    @no_suspend
+    fn compare(self, other: StableKey[T]) -> i64 {
+        return self.value().stable_compare(other.value())
+    }
+}
+
+/// Samples the actual comparator. Supply the equality of a and b
+/// independently when the same identity is used in a hash collection.
+pub fn ordered_key_laws[T: BTreeKey](a: T, b: T, c: T, equal_ab: bool) -> bool {
+    return spec_ord_laws(a.compare(a), a.compare(b), b.compare(a), b.compare(c), a.compare(c), equal_ab)
 }
 
 pub struct BTreeEntryView[K, V] {
