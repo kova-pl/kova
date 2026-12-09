@@ -521,8 +521,34 @@ pub fn ct_eq(a: String, b: String) -> bool {
     return difference == 0
 }
 
+extern "C" fn keel_rt_crypto_zeroize(data: *mut u8, length: usize) -> void
+
+pub fn zeroize(buf: []mut u8) -> void {
+    if buf.len == 0 { return }
+
+    // Kova slices use two target-sized words. Copy only the descriptor
+    // through aligned Bytes storage to read its data pointer for the C ABI.
+    let bridge = Bytes.with_capacity(16) catch {
+        assert_msg(false, "could not allocate the zeroize slice adapter")
+        return
+    }
+    defer bridge.destroy()
+    let address = builtin.lossy_to[i64](builtin.addr(bridge.as_mut_ptr()))
+    unsafe {
+        ptr_store[[]mut u8](address, 0, buf)
+        let data = ptr_load[*mut u8](address, 0)
+        keel_rt_crypto_zeroize(data, builtin.lossy_to[usize](buf.len))
+    }
+}
+
+pub fn zeroize_bytes(buf: ByteBuffer) -> void {
+    unsafe { keel_rt_crypto_zeroize(buf.as_mut_ptr(), builtin.lossy_to[usize](buf.len())) }
+}
+
+/// Owns a private copy. Call destroy after the last use of any exposed view.
+@unique
 pub struct SecretBytes {
-    value: ByteString,
+    value: Option[ByteBuffer],
 }
 
 impl SecretBytes {
@@ -531,15 +557,30 @@ impl SecretBytes {
     }
 
     pub fn from_bytes(value: ByteString) -> SecretBytes {
-        return SecretBytes { value: value }
+        let bytes = Bytes.owned_with_capacity(value.len()) catch {
+            assert_msg(false, "could not allocate SecretBytes")
+            return SecretBytes { value: None }
+        }
+        let address = builtin.lossy_to[i64](builtin.addr(bytes.as_mut_ptr()))
+        for i in 0..value.len() {
+            unsafe { ptr_store[u8](address, i, value.at(i) ?? 0) }
+        }
+        bytes.set_len(value.len())
+        return SecretBytes { value: Some(bytes) }
     }
 
     pub fn expose(self) -> ByteString {
-        return self.value
+        if let Some(bytes) = self.value { return ByteString.from_bytes(bytes) }
+        return ByteString.from_str("")
     }
 
     pub fn format(self) -> String {
         return "[REDACTED]"
+    }
+
+    pub fn destroy(move self) -> void {
+        let SecretBytes { value: value } = move self
+        if let Some(bytes) = value { crypto_wipe_and_destroy(bytes) }
     }
 }
 
@@ -579,7 +620,7 @@ fn crypto_output(bytes: ByteBuffer, status: i32) -> Result[ByteBuffer, CryptoErr
 }
 
 fn crypto_wipe_and_destroy(bytes: ByteBuffer) -> void {
-    unsafe { keel_crypto_wipe_buffer(bytes.runtime_handle()) }
+    zeroize_bytes(bytes)
     bytes.destroy()
 }
 
