@@ -283,6 +283,25 @@ pub fn value() -> i64 {
                          env={**self.env, **options})
         self.assertRegex(kir.read_text(encoding="utf-8"), r"; @loc \d+ 4 \d+\nFN \$closure\.\d+ ")
 
+    def test_specialized_closures_keep_identical_locations(self):
+        self.write("src/main.keel", """\
+fn through_closure[T](value: T) -> T {
+    let identity = |x: T| -> T { return x }
+    return identity(value)
+}
+fn main() -> i64 {
+    if through_closure(true) { return through_closure(10) }
+    return 0
+}
+""")
+        kir = self.work / "specialized.kir"
+        self.run_command(COMPILER, "build", ".", "--opt=0", "-o", self.output, f"--emit-kir={kir}",
+                         env={**self.env, "KEEL_KIR_LOCS": "3"})
+        locations = re.findall(r"; @loc (\d+ 2 \d+)\nFN \$closure\.\d+ ", kir.read_text(encoding="utf-8"))
+        self.assertEqual(len(locations), 2)
+        self.assertEqual(locations[0], locations[1])
+        self.run_program(10)
+
     def test_inline_body_keys_transitive_private_constants(self):
         provider = """\
 package provider
