@@ -222,6 +222,7 @@ pub fn total() -> i64 {
     write(std, unicode_source, "// Reference-only Kova surface\ninvalid reference\n")
     invoke(compiler, env, app, "check", main)
     legacy_path_pin(compiler, env, work)
+    legacy_mod_dependency(compiler, env, work)
 
 
 def legacy_path_pin(compiler, env, work):
@@ -247,6 +248,24 @@ fn main() -> i64 { value() - 7 }
     invoke(compiler, env, app, "fetch", "--offline")
     invoke(compiler, env, app, "build")
     assert read(lock) == original
+
+
+def legacy_mod_dependency(compiler, env, work):
+    root = work / "legacy-mod-dependency"
+    app = root / "app"
+    write(app, "keel.mod", '.{ name: "legacy_app", deps: .{ modern_dep: .{ path: "../modern" } } }\n')
+    write(app, "src/main.keel", """package legacy_app
+import modern_dep.lib.{value}
+fn main() -> i64 { value() - 13 }
+""")
+    write(root, "modern/mod.kova", 'Mod { name: "modern_dep" }\n')
+    write(root, "modern/src/lib.kova", "package modern_dep.lib\npub fn value() -> i64 { 13 }\n")
+    invoke(compiler, env, app, "fetch")
+    lock = json.loads(read(app / "keel.lock"))
+    assert [entry["name"] for entry in lock["packages"]] == ["modern_dep"], lock
+    invoke(compiler, env, app, "fetch", "--offline")
+    invoke(compiler, env, app, "build")
+    assert not (app / "kova.lock").exists()
 
 
 def wasm(compiler, env, work):
