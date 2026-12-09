@@ -13,14 +13,14 @@ const browserTarget = "wasm32-unknown-unknown"
 const decoder = new TextDecoder()
 const hash = bytes => createHash("sha256").update(bytes).digest("hex")
 const layeredGroups = {
-  "layered-1": ["layered", "stage1ComptimeLoop", "genericHomes"],
+  "layered-1": ["layered", "stage1ComptimeLoop", "genericHomes", "layeredCrypto"],
   "layered-2": ["externalBase", "trappedWaker", "layeredBuffer"],
   "layered-3": ["nestedSuspension", "selectiveLazyType", "entryResultLayouts"],
 }
 const layeredOriginalOrder = [
   "layered", "externalBase", "nestedSuspension", "stage1ComptimeLoop",
   "selectiveLazyType", "genericHomes", "entryResultLayouts", "trappedWaker",
-  "layeredBuffer",
+  "layeredBuffer", "layeredCrypto",
 ]
 const layeredUnion = Object.values(layeredGroups).flat()
 const layeredSelection = target === "layered"
@@ -827,6 +827,54 @@ pub fn read() -> i64 {
   assert.equal(await loader.run(), 42n)
 }
 
+async function layeredCrypto(compiler, work) {
+  const source = join(work, "crypto_app.keel")
+  const output = join(work, "crypto-bundle")
+  await writeFile(source, `import std.bytes.{Bytes}
+import std.crypto.{aes256_gcm_open, aes256_gcm_seal, sha512, zeroize}
+import std.encoding.{ByteString, hex_encode_bytes}
+
+fn main() -> i64 {
+    let input = Bytes.from_str("abc") catch { return 1 }
+    defer input.destroy()
+    let digest = sha512(input) catch { return 2 }
+    defer digest.destroy()
+    if hex_encode_bytes(ByteString.from_bytes(digest)) !=
+        "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a" +
+        "2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f" { return 3 }
+
+    let data: []mut u8 = [3, 5, 7]
+    zeroize(data[1..2])
+    if data[0] != 3 || data[1] != 0 || data[2] != 7 { return 4 }
+
+    let key = Bytes.with_capacity(32) catch { return 5 }
+    defer key.destroy()
+    key.set_len(32)
+    let nonce = Bytes.with_capacity(12) catch { return 6 }
+    defer nonce.destroy()
+    nonce.set_len(12)
+    let aad = Bytes.with_capacity(0) catch { return 7 }
+    defer aad.destroy()
+    let sealed = aes256_gcm_seal(key, nonce, aad, input) catch { return 8 }
+    defer sealed.destroy()
+    let opened = aes256_gcm_open(key, nonce, aad, sealed) catch { return 9 }
+    defer opened.destroy()
+    return if opened.eq(input) { 42 } else { 10 }
+}
+`)
+  build(compiler, source, output, work, [`--target=${browserTarget}`, "--wasm-chunks=layered"])
+  const bundle = await readBundle(output)
+  for (const name of ["keel_rt_core", "std_core"]) {
+    const {module} = bundle.modules[logicalId(bundle, name)]
+    assert.ok(WebAssembly.Module.exports(module).every(item => !item.name.startsWith("keel_rt_crypto_")))
+  }
+  const {createLoader} = await import(pathToFileURL(join(output, "keel-loader.mjs")).href)
+  const loader = await createLoader(bundle.map, {
+    fetch: async file => new Response(bundle.files[file], {headers: {"Content-Type": "application/wasm"}}),
+  })
+  assert.equal(await loader.run(), 42n)
+}
+
 const LAYERED_SCENARIO_GROUPS = {
   layered: {
     run: (compiler, work, t, stage1) => layered(compiler, work, t),
@@ -858,6 +906,11 @@ const LAYERED_SCENARIO_GROUPS = {
   layeredBuffer: {
     run: (compiler, work, t, stage1) => layeredBuffer(compiler, work, stage1),
     title: "byte buffer runtime links through a lazy chunk",
+  },
+  layeredCrypto: {
+    run: (compiler, work) => layeredCrypto(compiler, work),
+    title: "layered SHA-512, zeroize, and AES-GCM",
+    requiresStage1: true,
   },
 }
 
