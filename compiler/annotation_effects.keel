@@ -794,6 +794,20 @@ fn infer_private_effects(st: CompilerState, pos: i64, id: i64) -> bool {
         same_package(st, token_package(st, pos), token_package(st, decl))
 }
 
+fn bounded_diagnostic_entry(st: CompilerState, id: i64) -> bool {
+    let decl = ivec_get(st.fn_positions, id)
+    if !bundled_effect_declaration(st, decl) { return false }
+    let package = package_name(st, decl)
+    let name = token_text(st, decl)
+    if package == "rt.obs.log_export" { return name == "export_log_submit" }
+    if package != "std.obs" || !has_receiver(st, id) { return false }
+    let receiver = aggregate_base_name(st, ivec_get(fn_param_types(st, id), 0))
+    if receiver == "SelfBoundedLogger" { return name == "emit_bounded" }
+    return receiver == "Logger" &&
+        (name == "emit_at" || name == "debug" || name == "info" || name == "warn" || name == "error" ||
+         name == "debug_msg" || name == "info_msg" || name == "warn_msg" || name == "error_msg")
+}
+
 fn check_resolved_call_effects(st: CompilerState, pos: i64, id: i64, name: String, effects: i64, lazy: bool) {
     let flags = ivec_get(st.fn_flags, id)
     let decl = ivec_get(st.fn_positions, id)
@@ -811,6 +825,13 @@ fn check_resolved_call_effects(st: CompilerState, pos: i64, id: i64, name: Strin
             }
             check_live_sync_lock_guards(st, pos, name)
         }
+        return
+    }
+    if !explicit_io && !lazy && read_state_cell(st.effect_scope) != 0 && bounded_diagnostic_entry(st, id) {
+        // Follow the actual bounded logging path on this target. The caller's
+        // operands and the callee's allocation and suspension checks still run.
+        body_effect_dependency(st, pos, name, function_effect_node(st, id), BODY_EFFECT_IO | BODY_EFFECT_IMPURE)
+        check_call_effects(st, pos, name, effects | BODY_EFFECT_IMPURE)
         return
     }
     if !explicit_io { note_resolved_io_body(st, pos, id, name) }
@@ -1011,9 +1032,14 @@ fn validate_body_effects(st: CompilerState) {
 
 fn body_effect_signature_flags(st: CompilerState, id: i64, flags: i64) -> i64 {
     let node = ivec_get(st.fn_effect_nodes, id)
-    if node != 0 && bundled_effect_declaration(st, ivec_get(st.fn_positions, id)) &&
-        (st.effect_nodes.index_get(node - 1).mask & BODY_EFFECT_IO) != 0 {
-        return add_decl_flag(flags, DECL_IO)
+    if node != 0 && bundled_effect_declaration(st, ivec_get(st.fn_positions, id)) {
+        let mask = st.effect_nodes.index_get(node - 1).mask
+        if (mask & BODY_EFFECT_IO) != 0 {
+            return add_decl_flag(flags & ~32, DECL_IO)
+        }
+        if (mask & BODY_EFFECT_IMPURE) == 0 && bounded_diagnostic_entry(st, id) {
+            return add_decl_flag(flags, 32)
+        }
     }
     return flags
 }
