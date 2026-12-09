@@ -186,7 +186,7 @@ pub fn new_value() -> i64 { return Added { value: 99 }.value }
     def test_frontend_patch_preserves_scoped_closure_symbols(self):
         provider = """\
 package provider
-pub fn value() -> i64 {
+pub fn answer() -> i64 {
     let a = |x: i64| -> i64 { return x + 1 }
     let b = |x: i64| -> i64 { return x + 2 }
     let c = |x: i64| -> i64 { return x + 3 }
@@ -195,7 +195,7 @@ pub fn value() -> i64 {
 }
 """
         self.write("src/provider.keel", provider)
-        self.write("src/main.keel", "import provider.{value}\nfn main() -> i64 { return value() }\n")
+        self.write("src/main.keel", "import provider.{answer}\nfn main() -> i64 { return answer() }\n")
         kir = self.work / "closures.kir"
         env = {**self.env, "KEEL_KIR_LOCS": "2"}
 
@@ -331,7 +331,7 @@ pub fn value() -> i64 { return PRIVATE_RESULT }
             ("types", "pub struct Item { pub value: i64 }", "Item",
              "Item { value: 7 }.value"),
             ("foreign", 'pub extern "c" fn abs(value: i32) -> i32', "abs",
-             "i64(unsafe { abs(-3) })"),
+             "builtin.to[i64](unsafe { abs(-3) })"),
         )
         for package, declaration, symbol, expression in declarations:
             self.write(f"src/{package}.keel", f"package {package}\n{declaration}\npub const VERSION: i64 = 1\n")
@@ -351,19 +351,19 @@ pub fn value() -> i64 { return PRIVATE_RESULT }
     def test_dyn_coercion_keys_the_impl_package(self):
         self.write("src/api.keel", """\
 package api
-pub struct Item { pub value: i64 }
 pub trait Read { fn read(self) -> i64; }
 """)
         impl = self.write("src/provider.keel", """\
 package provider
-import api.{Item, Read}
+import api.{Read}
+pub struct Item { pub value: i64 }
 impl Read for Item { fn read(self) -> i64 { return self.value } }
 pub const VERSION: i64 = 1
 """)
         self.write("src/client.keel", """\
 package client
-import api.{Item, Read}
-import provider
+import api.{Read}
+import provider.{Item}
 pub fn result() -> i64 {
     let view: dyn Read = Item { value: 10 }
     return view.read()
