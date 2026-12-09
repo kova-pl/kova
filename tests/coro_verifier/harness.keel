@@ -64,6 +64,29 @@ fn verify_frame_fixture(assembly: String, slot: String, valid: bool) {
     }
 }
 
+fn verify_derived_frame_pointers(root: String) {
+    let frame = unsafe { keel_read_file(root + "/uninitialized_source_gep_resume.ll") }
+    verify_frame_fixture(frame, "%source.local", false)
+    let initialized = replace_all(frame, "join:\n",
+        "join:\n  store { i64, i64 } zeroinitializer, ptr %source.local\n")
+    verify_frame_fixture(initialized, "%source.local", true)
+    // Partial field writes must not initialize a whole aggregate read either.
+    verify_frame_fixture(replace_all(frame, "%bad = load i64, ptr %second",
+        "%bad = load { i64, i64 }, ptr %source.local"), "%source.local", false)
+    let cast_load = "%cast = bitcast ptr %second to ptr\n  %bad = load i64, ptr %cast"
+    verify_frame_fixture(replace_all(frame, "%bad = load i64, ptr %second", cast_load), "%source.local", false)
+    verify_frame_fixture(replace_all(initialized, "%bad = load i64, ptr %second", cast_load), "%source.local", true)
+    let address_load = "%cast = addrspacecast ptr %second to ptr addrspace(1)\n" +
+        "  %bad = load i64, ptr addrspace(1) %cast"
+    verify_frame_fixture(replace_all(frame, "%bad = load i64, ptr %second", address_load), "%source.local", false)
+    verify_frame_fixture(replace_all(initialized, "%bad = load i64, ptr %second", address_load), "%source.local", true)
+    let nested_load = "%nested = getelementptr i64, ptr %second, i64 0\n  %bad = load i64, ptr %nested"
+    verify_frame_fixture(replace_all(frame, "%bad = load i64, ptr %second", nested_load), "%source.local", false)
+    verify_frame_fixture(replace_all(initialized, "%bad = load i64, ptr %second", nested_load), "%source.local", true)
+    verify_frame_fixture(replace_all(frame, "%source.local", "%keel.sl.local"), "%keel.sl.local", false)
+    verify_frame_fixture(replace_all(initialized, "%source.local", "%keel.sl.local"), "%keel.sl.local", true)
+}
+
 fn main() -> i64 {
     let root = unsafe { keel_argv(1) }
     let bad_closure = "KIR 2\nFN missing_target void\nEXPR (CLOSURE (closure:():(void)) absent)\nRET\nENDFN\n"
@@ -100,6 +123,7 @@ fn main() -> i64 {
     assert_msg(trap_check.valid, trap_check.message)
     verify_dual_entry()
     verify_resumable_function_address()
+    verify_derived_frame_pointers(root)
     verify_frame_fixture(unsafe { keel_read_file(root + "/uninitialized_resume.ll") }, "%keel.sl.b0.i0.slot", false)
     let source_frame = unsafe { keel_read_file(root + "/uninitialized_source_resume.ll") }
     verify_frame_fixture(source_frame, "%source.local", false)
