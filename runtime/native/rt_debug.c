@@ -1535,7 +1535,11 @@ void keel_debug_build_profile_fingerprint(uint8_t opt_level, uint8_t lto_mode,
 
 /* ClockCap / RngCap & @invariant (KOV-1316-ext / KOV-1323-ext / KOV-1325-ext):
  * Zero-cost `@repr(.transparent)` capability hooks into `keel_sim_chaos_t` + SHM `FatalPacketV1`. */
+#if defined(__linux__)
 #include "keel/runtime/rt_obs_stub.h"
+/* The standalone runtime can link without the optional Linux SHM provider. */
+#pragma weak keel_obs_record_global_invariant_fatal
+#endif
 
 uint64_t keel_sim_cap_clock_now_ns(uint64_t chaos_handle) {
     if (chaos_handle == 0u) {
@@ -1570,6 +1574,17 @@ __attribute__((cold, noinline))
 void keel_sim_cap_invariant_fatal(uint32_t site_id, uint32_t build_id_fold32,
                                   uint64_t chaos_seed, uint64_t transcript_hash,
                                   uint64_t lhs_val, uint64_t rhs_val) {
-    keel_obs_record_global_invariant_fatal(site_id, build_id_fold32, chaos_seed,
-                                           transcript_hash, lhs_val, rhs_val);
+#if defined(__linux__)
+    if (keel_obs_record_global_invariant_fatal) {
+        keel_obs_record_global_invariant_fatal(site_id, build_id_fold32, chaos_seed,
+                                              transcript_hash, lhs_val, rhs_val);
+    }
+#else
+    (void)site_id;
+    (void)build_id_fold32;
+    (void)chaos_seed;
+    (void)transcript_hash;
+    (void)lhs_val;
+    (void)rhs_val;
+#endif
 }
