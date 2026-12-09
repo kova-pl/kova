@@ -153,6 +153,7 @@ def tidy_mod_dependency(compiler, env, work):
 def native(compiler, env, work):
     tidy_mod_dependency(compiler, env, work)
     tidy_workspace_options(compiler, env, work)
+    check_workspace_root(compiler, env, work)
     app = work / "app"
     package = write(app, "mod.kova", """import std.build.{Build}
 enum Mod { local, remote }
@@ -300,6 +301,25 @@ fn main() -> i64 { declared_value() - 17 }
     invoke(compiler, env, app, "fetch")
     invoke(compiler, env, app, "check", main)
     check_lsp(compiler, env, app, main)
+
+
+def check_workspace_root(compiler, env, work):
+    workspace = work / "workspace-check"
+    write(workspace, "kova.work", """Workspace {
+    members: ["members/*"],
+    default_members: ["included"],
+    exclude: ["members/excluded"],
+}
+""")
+    for name in ("included", "excluded", "nondefault"):
+        write(workspace, f"members/{name}/mod.kova", f'Mod {{ name: "{name}" }}\n')
+        source = "package included\nfn main() -> i64 { 0 }\n" if name == "included" else "invalid source\n"
+        write(workspace, f"members/{name}/src/main.kova", source)
+    write(workspace, "members/included/examples/example.kova",
+          "package included_example\nfn main() -> i64 { 0 }\n")
+    invoke(compiler, env, workspace, "check", ".")
+    report = json.loads(invoke(compiler, env, workspace, "check", "--all-targets", "--format=json"))
+    assert report["checked"] == 2 and report["failed"] == 0, report
 
 
 def wasm(compiler, env, work):
