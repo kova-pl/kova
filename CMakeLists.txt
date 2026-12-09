@@ -1550,6 +1550,8 @@ endif()
 # Stage-1 compilation uses the bootstrap response file and skips kova_rt_core
 # even on incremental builds. Stage-2/3 and user programs find it beside keel_rt.
 # A cached Stage-1/runtime supplies only the upstream inputs to the same DAG.
+# Native sync and obs export roots compile their imported Kova implementation
+# into kova_rt_core. The freestanding GC pack below has its own export root.
 file(GLOB_RECURSE _kova_rt_sources CONFIGURE_DEPENDS
     "runtime/*.keel" "runtime/*.kova" "runtime/*.bmeta" "runtime/*.comptime")
 file(GLOB _kova_rt_subsystem_candidates CONFIGURE_DEPENDS
@@ -1580,6 +1582,10 @@ if(KOVA_USE_EXACT_DEPFILE)
         --membership-hash "${_keel_stage_source_membership_hash}")
 endif()
 set(_kova_rt_root "${CMAKE_CURRENT_SOURCE_DIR}/runtime")
+set(_kova_rt_opt --release)
+if(NOT CMAKE_CONFIGURATION_TYPES AND CMAKE_BUILD_TYPE STREQUAL "Debug")
+    set(_kova_rt_opt --opt=0)
+endif()
 set(_kova_rt_target_args)
 if(_keel_musl_triple)
     list(APPEND _kova_rt_target_args "--target=${_keel_musl_triple}")
@@ -1594,7 +1600,7 @@ endif()
 # move and detects file additions, edits, and removals before using an archive.
 set(_kova_rt_source_manifest "${CMAKE_CURRENT_BINARY_DIR}/kova_rt_core.inputs")
 set(_kova_rt_inputs
-    "${CMAKE_SYSTEM_NAME}/${CMAKE_SYSTEM_PROCESSOR}/${CMAKE_BUILD_TYPE}/${_kova_rt_target_args}\n${KEEL_RUNTIME_CORE_PRODUCER_KEY}\n")
+    "${CMAKE_SYSTEM_NAME}/${CMAKE_SYSTEM_PROCESSOR}/${CMAKE_BUILD_TYPE}/${_kova_rt_opt}/${_kova_rt_target_args}\n${KEEL_RUNTIME_CORE_PRODUCER_KEY}\n")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_kova_rt_sources})
 foreach(source IN LISTS _kova_rt_sources)
     file(RELATIVE_PATH relative "${CMAKE_CURRENT_SOURCE_DIR}" "${source}")
@@ -1680,7 +1686,7 @@ else()
         add_custom_command(OUTPUT "${object}"
             COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/kova_rt"
             COMMAND ${_keel_stage1_bootstrap_env} "${_keel_stage1_exe}" build "${piece}"
-                    --emit-obj --export-only --release ${_kova_rt_target_args} -o "${object}" ${depfile_arg}
+                    --emit-obj --export-only ${_kova_rt_opt} ${_kova_rt_target_args} -o "${object}" ${depfile_arg}
             ${rewrite}
             DEPENDS "${_keel_stage1_exe}" "${_keel_backend_rsp}" ${_keel_prebuilt_backend_inputs}
                 ${_keel_stage1_dll} ${source_deps}
@@ -1997,6 +2003,7 @@ foreach(_fixture IN ITEMS
     rt_coro_stack_carrier
     rt_sched_steal_timer_park
     rt_sync_mutex_sem_channel
+    rt_wait_core_races
     rt_io_sys_poller_token
     rt_io_reactor_orphan_sched
     rt_obs_event_ledger
@@ -2008,7 +2015,7 @@ foreach(_fixture IN ITEMS
     get_filename_component(_name "${_fixture}" NAME)
     keel_source_path(_test_source "${CMAKE_CURRENT_SOURCE_DIR}/tests/conformance/${_fixture}")
     add_test(NAME kova_${_name} COMMAND "${_keel_public_exe}" test
-        "${_test_source}")
+        "${_test_source}" "$<$<CONFIG:Debug>:--opt=0>$<$<NOT:$<CONFIG:Debug>>:--opt=3>")
     set_tests_properties(kova_${_name} PROPERTIES TIMEOUT 120
         ENVIRONMENT "${_keel_library_conformance_env}")
 endforeach()
@@ -2775,6 +2782,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_libraries(kova_rt_carrier_sched_tests PRIVATE m)
 endif()
 set_tests_properties(kova_rt_carrier_sched_tests PROPERTIES TIMEOUT 90)
+keel_add_runtime_test(wait_core keel_rt_obs_stub)
+set_target_properties(kova_rt_wait_core_tests PROPERTIES C_STANDARD 11)
+set_tests_properties(kova_rt_wait_core_tests PROPERTIES TIMEOUT 60)
 keel_add_runtime_test(sync)
 # Run the native exception check alongside the standalone C99 sync suite.
 file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/rt_sync_native_unwind.cpp" CONTENT [=[
