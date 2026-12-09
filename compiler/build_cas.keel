@@ -5,7 +5,7 @@ import driver_stdio
 import runtime_abi
 import std.collections.{Vec}
 import std.bytes.{Bytes}
-import std.text.{replace_all}
+import std.text.{replace_all, split_vec, starts_with}
 import std.json.{JsonBuilder}
 extern "C" fn keel_env_get(name: String) -> String
 // No process-local index: independently opened caches share the global CAS.
@@ -44,11 +44,47 @@ fn build_cas_has_explicit_root() -> bool {
     return false
 }
 
+fn build_cas_is_unc(path: String) -> bool {
+    return starts_with(path, "//") && !starts_with(path, "///")
+}
+
+fn build_cas_normalize_path(path: String) -> String {
+    if path == "" { return "" }
+    let clean = replace_all(path, "\\", "/")
+    let drive = has_drive_root(clean)
+    let unc = build_cas_is_unc(clean)
+    let absolute = starts_with(clean, "/") || drive
+    let parts = split_vec(if drive { str_slice(clean, 3, clean.len) } else { clean }, "/")
+    defer parts.destroy()
+    let stack = Vec[String].new()
+    defer stack.destroy()
+    // A UNC root includes both the server and share components.
+    let minimum = if unc { 2 } else { 0 }
+    for part in parts {
+        if part == "." || part == "" { continue }
+        if part == ".." {
+            if stack.len() > minimum && stack.index_get(stack.len() - 1) != ".." {
+                let _removed = stack.pop()
+                continue
+            }
+            if absolute { continue }
+        }
+        stack.push(part)
+    }
+    let mut result = if drive { str_slice(clean, 0, 3) } else if unc { "//" } else if absolute { "/" } else { "" }
+    for part in stack { result = if result == "" { part } else { path_join(result, part) } }
+    return if result == "" { "." } else { result }
+}
+
 fn build_cas_root(path: String, source: String) -> BuildCasRoot {
-    let normalized = if unsafe { keel_rt_host_os() } == "windows" { replace_all(path, "\\", "/") } else { path }
+    let normalized = if unsafe { keel_rt_host_os() } == "windows" || starts_with(path, "\\\\") {
+        replace_all(path, "\\", "/")
+    } else { path }
     let absolute = if str_starts_with(normalized, "/") || has_drive_root(normalized) { normalized }
         else { path_join(host_root_path("."), normalized) }
-    return BuildCasRoot { path: host_weak_path(absolute), source: source, configured: absolute }
+    // A missing or unreachable share has no local ancestor to canonicalize.
+    let resolved = if build_cas_is_unc(absolute) { build_cas_normalize_path(absolute) } else { host_weak_path(absolute) }
+    return BuildCasRoot { path: resolved, source: source, configured: absolute }
 }
 
 pub fn build_cas_resolve_root(override: String, host_os: String) -> BuildCasRoot {
