@@ -1,5 +1,5 @@
 """Offline contracts for Kova single-track release planning, packaging and publication."""
-import gzip, hashlib, io, json, os, re, shutil, subprocess, tarfile, tempfile, unittest, zipfile
+import gzip, hashlib, io, json, os, re, shutil, subprocess, sys, tarfile, tempfile, unittest, zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -390,7 +390,7 @@ class LayoutTests(unittest.TestCase):
                 values[key] = value
             return result, values
 
-        for stamp in ("20261209", "202612091435"):
+        for stamp in ("20261209", "202612091435", "202402292359"):
             with self.subTest(stamp=stamp):
                 result, values = resolve(stamp)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -413,6 +413,13 @@ class LayoutTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("not a valid UTC calendar date and time",
                               result.stdout + result.stderr)
+
+        for stamp in ("210001012359", "189912312359"):
+            with self.subTest(stamp=stamp):
+                result, values = resolve(stamp)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("year must be between 1900 and 2099", result.stderr)
+                self.assertEqual(values, {})
 
         result, _ = resolve("2026120914")
         self.assertNotEqual(result.returncode, 0)
@@ -615,6 +622,119 @@ def extract_step(name, workflow=WORKFLOW):
             break
         block.append(line[10:])
     return "\n".join(block) + "\n"
+
+
+NIGHTLY_SHA256SUM = shutil.which("gsha256sum")
+if sys.platform != "darwin" and not NIGHTLY_SHA256SUM:
+    NIGHTLY_SHA256SUM = shutil.which("sha256sum")
+
+
+@unittest.skipUnless(NIGHTLY_SHA256SUM and shutil.which("bash") and shutil.which("jq"),
+                     "bash, jq and GNU sha256sum are required")
+class NightlyPublicationTests(unittest.TestCase):
+    stamp = "202612091435"
+    version = f"{VERSION}-nightly.{stamp}"
+    dated = f"nightly-{stamp}"
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="kova-nightly-publish-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        bundle = self.root / "release"
+        metadata = self.root / "nightly-metadata"
+        bundle.mkdir()
+        metadata.mkdir()
+        make_bundle(bundle, self.version)
+        self.env = dict(os.environ, PATH=f"{self.root}{os.pathsep}{os.environ['PATH']}",
+                        GH_REPO=REPOSITORY, GH_TOKEN="dist-token", SOURCE_COMMIT=COMMIT,
+                        RELEASE_VERSION=self.version, SEMVER_TAG=self.version, DATED_TAG=self.dated,
+                        RUNNER_TEMP=str(self.root), SOURCE_DATE_EPOCH=EPOCH,
+                        NIGHTLY_DATE_STAMP=self.stamp, NIGHTLY_MANIFEST_DIR=str(metadata))
+        self.env.pop("BASH_ENV", None)
+        subprocess.run([str(ROOT / "scripts/publish_dist.sh"), "--nightly-manifests",
+                        REPOSITORY, "nightly", self.version, COMMIT, str(bundle)],
+                       check=True, capture_output=True, env=self.env)
+        (self.root / "sha256sum").symlink_to(NIGHTLY_SHA256SUM)
+        fake = self.root / "gh"
+        fake.write_text(r'''#!/bin/sh
+set -eu
+case "$1" in
+    api)
+        [ "$2" = --include ] && [ "$3" = --silent ]
+        prefix="repos/$GH_REPO/releases/tags/"
+        tag=${4#"$prefix"}
+        [ "$tag" != "$4" ]
+        echo "lookup $tag" >> "$RUNNER_TEMP/gh-calls"
+        case "$tag" in
+            "$SEMVER_TAG") status=$SEMVER_LOOKUP ;;
+            "$DATED_TAG") status=$DATED_LOOKUP ;;
+            nightly) status=$ROLLING_LOOKUP ;;
+            *) exit 2 ;;
+        esac
+        if [ "$status" = network ]; then
+            echo 'gh: network failure while looking up HTTP 404 fixture' >&2
+            exit 1
+        fi
+        printf 'HTTP/2.0 %s fixture\r\n\r\n' "$status"
+        [ "$status" = 200 ]
+        ;;
+    release)
+        echo "$2 $3" >> "$RUNNER_TEMP/gh-calls"
+        [ "$2" != create ] || [ "$3" != "$FAIL_CREATE" ] || {
+            echo "simulated create failure for $3" >&2
+            exit 1
+        }
+        ;;
+    *) exit 2 ;;
+esac
+''', encoding="utf-8")
+        fake.chmod(0o755)
+
+    def publish(self, *, semver="404", dated="404", rolling="200", fail_create=""):
+        calls = self.root / "gh-calls"
+        calls.unlink(missing_ok=True)
+        script = extract_step("Publish the dated, semver, and rolling nightly releases", NIGHTLY_WORKFLOW)
+        env = dict(self.env, SEMVER_LOOKUP=semver, DATED_LOOKUP=dated,
+                   ROLLING_LOOKUP=rolling, FAIL_CREATE=fail_create)
+        result = subprocess.run(["bash", "-eo", "pipefail", "-c", script],
+                                cwd=self.root, env=env, capture_output=True, text=True)
+        return result, calls.read_text().splitlines() if calls.exists() else []
+
+    def test_immutable_lookups_require_explicit_404_before_any_writes(self):
+        for status in ("200", "401", "403", "429", "500", "network"):
+            for selector, tag in (("semver", self.version), ("dated", self.dated)):
+                with self.subTest(status=status, tag=tag):
+                    result, calls = self.publish(**{selector: status})
+                    self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                    message = (f"Release {REPOSITORY}@{tag} already exists" if status == "200"
+                               else f"Could not check release {REPOSITORY}@{tag}")
+                    self.assertIn(message, result.stdout)
+                    expected = [f"lookup {self.version}"]
+                    if selector == "dated":
+                        expected.append(f"lookup {self.dated}")
+                    self.assertEqual(calls, expected)
+
+    def test_rolling_release_is_replaced_after_both_immutable_creates(self):
+        for status in ("200", "404"):
+            with self.subTest(rolling_status=status):
+                result, calls = self.publish(rolling=status)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                expected = [f"lookup {self.version}", f"lookup {self.dated}",
+                            f"create {self.version}", f"create {self.dated}", "lookup nightly"]
+                if status == "200":
+                    expected.append("delete nightly")
+                self.assertEqual(calls, expected + ["create nightly"])
+
+    def test_immutable_create_failure_preserves_rolling_release(self):
+        for tag in (self.version, self.dated):
+            with self.subTest(tag=tag):
+                result, calls = self.publish(fail_create=tag)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(f"simulated create failure for {tag}", result.stderr)
+                expected = [f"lookup {self.version}", f"lookup {self.dated}", f"create {self.version}"]
+                if tag == self.dated:
+                    expected.append(f"create {self.dated}")
+                self.assertEqual(calls, expected)
 
 
 FAKE_GH = r'''#!/usr/bin/env python3

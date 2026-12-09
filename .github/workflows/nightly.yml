@@ -6,7 +6,7 @@ name: Nightly pre-release
   workflow_dispatch:
     inputs:
       date_stamp:
-        description: Optional UTC timestamp (YYYYMMDDHHMM or YYYYMMDD) for a manual rerun
+        description: Optional UTC timestamp (YYYYMMDDHHMM or YYYYMMDD, years 1900–2099) for a manual rerun
         required: false
         type: string
 
@@ -63,6 +63,8 @@ jobs:
               stamp_format = "%Y%m%d%H%M"
           else:
               sys.exit("nightly date_stamp must use YYYYMMDDHHMM or YYYYMMDD.")
+          if not 1900 <= int(stamp[:4]) <= 2099:
+              sys.exit("nightly date_stamp year must be between 1900 and 2099.")
           try:
               datetime.datetime.strptime(stamp, stamp_format)
           except ValueError:
@@ -1019,6 +1021,7 @@ jobs:
           GH_TOKEN: ${{ secrets.KOVA_RELEASE_TOKEN || secrets.KEEL_RELEASE_TOKEN || github.token }}
           GH_REPO: ${{ vars.KOVA_DIST_REPO || 'kova-pl/kova' }}
         run: |
+          set -euo pipefail
           export LC_ALL=C
           fail() {
             echo "::error::$*"
@@ -1040,25 +1043,40 @@ jobs:
           ' nightly-metadata/nightly/manifest.json >/dev/null ||
             fail "Nightly manifest digests do not match the release archives."
 
-          for tag in "$SEMVER_TAG" "$DATED_TAG"; do
-            if gh release view "$tag" --repo "$GH_REPO" >/dev/null 2>&1; then
-              fail "Release $GH_REPO@$tag already exists; dated and semver nightly releases are append-only."
+          release_exists() {
+            local tag=$1 headers
+            if headers=$(gh api --include --silent "repos/$GH_REPO/releases/tags/$tag"); then
+              return 0
             fi
-          done
+            if [[ "$headers" =~ ^HTTP/[0-9.]+[[:blank:]]+404([[:space:]]|$) ]]; then
+              return 1
+            fi
+            fail "Could not check release $GH_REPO@$tag."
+          }
 
-          if gh release view nightly --repo "$GH_REPO" >/dev/null 2>&1; then
-            gh release delete nightly --repo "$GH_REPO" --cleanup-tag --yes
-          fi
-
-          for tag in "$SEMVER_TAG" "$DATED_TAG" nightly; do
+          publish_release() {
+            local tag=$1 stage
             stage=$(mktemp -d "$RUNNER_TEMP/nightly-publish.XXXXXXXX")
             cp -- release/kova-*.tar.gz release/kova-*.zip \
               release/SHA256SUMS.txt "$stage/"
             cp -- "nightly-metadata/$tag/manifest.json" "$stage/"
+            if [[ "$tag" == nightly ]] && release_exists "$tag"; then
+              gh release delete "$tag" --repo "$GH_REPO" --cleanup-tag --yes
+            fi
             GH_TOKEN="$GH_TOKEN" gh release create "$tag" "$stage"/* \
               --repo "$GH_REPO" \
               --target "$SOURCE_COMMIT" \
               --prerelease \
               --latest=false \
               --generate-notes
+          }
+
+          for tag in "$SEMVER_TAG" "$DATED_TAG"; do
+            if release_exists "$tag"; then
+              fail "Release $GH_REPO@$tag already exists; dated and semver nightly releases are append-only."
+            fi
           done
+          for tag in "$SEMVER_TAG" "$DATED_TAG"; do
+            publish_release "$tag"
+          done
+          publish_release nightly
