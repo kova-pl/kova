@@ -15,8 +15,11 @@ import zipfile
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 STABLE = "v1.2.3"
 PREVIEW = "v1.2.3-preview.42"
-NIGHTLY_STAMPS = ("v1.2.3-nightly.20261209", "v1.2.3-nightly.202612091435",
-                  "v1.2.3-nightly.202402292359")
+NIGHTLY_STAMPS = (
+    "v1.2.3-nightly.20261209", "v1.2.3-nightly.202612091435", "v1.2.3-nightly.202402292359",
+    "v1.2.3-nightly.19000101", "v1.2.3-nightly.190001010000",
+    "v1.2.3-nightly.20991231", "v1.2.3-nightly.209912312359",
+)
 POWERSHELL = shutil.which("pwsh") or shutil.which("powershell")
 ENV_KEYS = ("VERSION", "PREFIX", "ASSET_DIR", "REPO")
 
@@ -200,10 +203,9 @@ class InstallerCases:
                     self.assertFalse(self.prefix.exists())
 
     def test_nightly_aliases_resolve_manifest_version(self):
-        for alias, version in (("nightly", NIGHTLY_STAMPS[1]),
-                               ("nightly-20261209", NIGHTLY_STAMPS[0]),
-                               ("nightly-202612091435", NIGHTLY_STAMPS[1]),
-                               ("nightly-202402292359", NIGHTLY_STAMPS[2])):
+        aliases = [("nightly", NIGHTLY_STAMPS[1])]
+        aliases.extend((f"nightly-{tag.rsplit('.', 1)[1]}", tag) for tag in NIGHTLY_STAMPS)
+        for alias, version in aliases:
             with self.subTest(alias=alias):
                 archive = write_release(self.assets / alias, version, self.target)
                 output = self.invoke(*self.flags(alias))
