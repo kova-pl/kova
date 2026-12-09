@@ -1249,6 +1249,17 @@ else()
     # The checked-in seed predates multicall. Its bridge uses the boot helper
     # until the first compiler built from current sources can dispatch itself.
     set(_keel_seed_worker_env "KOVA_LLVM_BRIDGE_WORKER_EXE=$<TARGET_FILE:kova-seed-boot>")
+    if(UNIX)
+        # The portable seed resolves rt imports under rt/. Keep that spelling
+        # available in the seed's source root during the runtime/ transition.
+        set(_keel_seed_source_root "${_keel_seed_dir}/source-root")
+        file(MAKE_DIRECTORY "${_keel_seed_source_root}")
+        foreach(tree IN ITEMS compiler runtime std x)
+            file(CREATE_LINK "${CMAKE_CURRENT_SOURCE_DIR}/${tree}" "${_keel_seed_source_root}/${tree}" SYMBOLIC)
+        endforeach()
+        file(CREATE_LINK "${CMAKE_CURRENT_SOURCE_DIR}/runtime" "${_keel_seed_source_root}/rt" SYMBOLIC)
+        list(APPEND _keel_seed_worker_env "KEEL_INSTALLED_ROOT=${_keel_seed_source_root}")
+    endif()
     if(KOVA_STATIC_TOOLCHAIN AND KOVA_MUSL_SYSROOT)
         list(APPEND _keel_seed_worker_env "KOVA_BOOTSTRAP_LEGACY_SYSROOT=${KOVA_MUSL_SYSROOT}/lib")
     endif()
