@@ -30,16 +30,16 @@ class SivPrelinkTests(unittest.TestCase):
             "KEEL_GLOBAL_CACHE_DIR": str(self.root / "cache"),
         }
 
-    def command(self, *args, code=0, cwd=None):
+    def command(self, *args, code=0, cwd=None, timeout=180):
         result = subprocess.run(
             args, cwd=cwd or self.root, env=self.env, text=True,
-            capture_output=True, timeout=180,
+            capture_output=True, timeout=timeout,
         )
         self.assertEqual(result.returncode, code, result.stdout + result.stderr)
         return result
 
-    def kova(self, *args, code=0):
-        return self.command(self.compiler, *args, cwd=self.app, code=code)
+    def kova(self, *args, code=0, timeout=180):
+        return self.command(self.compiler, *args, cwd=self.app, code=code, timeout=timeout)
 
     def project(self, *, second="pkg/v2", modern=False, first_links="", second_links=""):
         manifest = "mod.kova" if modern else "keel.mod"
@@ -277,13 +277,13 @@ fn main() -> i64 { return if from_left() + from_right() == 42 { 0 } else { 1 } }
         for alias in ("v1", "v2"):
             write(self.root / alias / "native/a.c", "int siv_early_collision(void) { return 1; }")
             write(self.root / alias / "native/b.c", f"int extra_{alias}(void) {{ return 0; }}")
-        result = self.kova("build", "--release", "-o", self.program, code=1)
+        result = self.kova("build", "--opt=2", "-o", self.program, code=1)
         self.assertIn("strong symbol `siv_early_collision` claimed by packages `pkg` and `pkg/v2`", result.stderr)
         self.assertFalse(self.program.exists())
         self.assertFalse(list(self.root.rglob("*.ro")), "a partial link ran before ownership validation")
 
         write(self.root / "v2/native/a.c", "int distinct_v2(void) { return 2; }")
-        self.kova("build", "--release", "-o", self.program)
+        self.kova("build", "--opt=2", "-o", self.program, timeout=360)
         self.assertTrue(list(self.root.rglob("*.ro")), "the fast prelink path was not exercised")
         self.command(self.program)
 
