@@ -53,6 +53,7 @@ import analysis_export
 import syntax
 import fmt_layout
 import kir_verify
+import kir_verify_borrow
 import driver_main
 import driver_cli
 import driver_check
@@ -468,7 +469,7 @@ fn stage1_check_source(path: String, opts: CliOptions) -> Result[String, String]
     defer snapshot.destroy()
     with (mem: arena) {
         let check = || { return stage1_check_source_snapshot(path, opts, project) }
-        let report = if standard_input_path(path) {
+        let report = if standard_input_path(path) || opts.verify_llvm {
             check().0
         } else {
             let options = frontend_cache_options_key("check-report", opts, project, path)
@@ -494,7 +495,15 @@ fn stage1_check_source_snapshot(path: String, opts: CliOptions, project: i64) ->
     defer { let _width = unsafe { host_set_pointer_width(previous_width) } }
     if load_program(st, path, starts, project) && error_count(st) == 0 {
         if opts.syntax_only { parse_program_syntax(st, starts, false) }
-        else { let _kir = compile_program_to_kir(st, starts, 0, true) }
+        else {
+            let kir = compile_program_to_kir(st, starts, 0, true)
+            if kir != "" && stage1_verify_lowering(opts, false) {
+                let emitted = kir_remove_unreachable(kir)
+                if stage1_verify_emitted_kir(st, emitted, path, true) {
+                    let _borrows = kir_verify_suspend_borrows(st, emitted, path)
+                }
+            }
+        }
     }
     let report = semantic_check_snapshot(st, !opts.syntax_only)
     return (report, error_count(st) == 0)

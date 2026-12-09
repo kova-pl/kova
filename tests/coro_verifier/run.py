@@ -134,6 +134,10 @@ def public(compiler, work, opt):
         source = FIXTURES / fixture
         result = run(compiler, "build", source, *flags, "-o", exe, expected=1, env=env)
         assert "short-lived borrow or Arena view is live across a suspension point" in result.stderr, result.stderr
+    result = run(compiler, "check", FIXTURES / "coro_borrow_ifexpr.keel",
+                 FIXTURES / "coro_dual_entry_borrow_before.keel", *flags, "--verify-llvm",
+                 "--format=json", expected=1, env=env)
+    assert "E0912" in result.stdout, result.stdout
     indirect = work / "no_suspend.keel"
     indirect.write_text((FIXTURES / "coro_borrow_indirect.keel").read_text(encoding="utf-8")
                         .replace("callback: fn()", "callback: @no_suspend fn()"), encoding="utf-8")
