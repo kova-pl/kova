@@ -1,0 +1,175 @@
+"""Exercise SIV and native ownership through the public build and fetch commands."""
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+def write(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+class SivPrelinkTests(unittest.TestCase):
+    compiler: Path
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="kova-siv-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.app = self.root / "app"
+        self.program = self.root / ("program.exe" if os.name == "nt" else "program")
+        self.env = {
+            **os.environ,
+            "KOVA_GLOBAL_CACHE_DIR": str(self.root / "cache"),
+            "KEEL_GLOBAL_CACHE_DIR": str(self.root / "cache"),
+        }
+
+    def command(self, *args, code=0, cwd=None):
+        result = subprocess.run(
+            args, cwd=cwd or self.root, env=self.env, text=True,
+            capture_output=True, timeout=180,
+        )
+        self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+        return result
+
+    def kova(self, *args, code=0):
+        return self.command(self.compiler, *args, cwd=self.app, code=code)
+
+    def project(self, *, second="pkg/v2", modern=False, first_links="", second_links=""):
+        manifest = "mod.kova" if modern else "keel.mod"
+        prefix = "Mod " if modern else ""
+        for alias, name, version, links, value in (
+            ("v1", "pkg", "1.0.0", first_links, 10),
+            ("v2", second, "2.0.0", second_links, 32),
+        ):
+            package = self.root / alias
+            metadata = f'name: "{name}", version: "{version}"'
+            if links:
+                metadata += f', links_native: Some("{links}")'
+            write(package / manifest, prefix + "{" + metadata + "}")
+            write(package / "src/lib.keel",
+                  f"package {alias}\npub fn value_{alias}() -> i64 {{ return {value} }}\n")
+        write(self.app / manifest, prefix + f'''{{
+            name: "app", version: "1.0.0",
+            deps: {{
+                v1: {{package: "pkg", version: "1.0.0", path: "../v1"}},
+                v2: {{package: "{second}", version: "2.0.0", path: "../v2"}}
+            }}
+        }}''')
+        self.main()
+
+    def main(self, native=False):
+        declarations = ""
+        condition = "value_v1() + value_v2() == 42"
+        if native:
+            declarations = 'extern "C" fn native_sum() -> i32\n'
+            condition += " && unsafe { native_sum() } == 42"
+        write(self.app / "src/main.keel", (
+            "package app\nimport v1.{value_v1}\nimport v2.{value_v2}\n"
+            + declarations
+            + f"fn main() -> i64 {{ return if {condition} {{ 0 }} else {{ 1 }} }}\n"
+        ))
+
+    def expect_prelink(self, kind, name):
+        expected = f"native pre-link conflict: {kind} `{name}` claimed by packages `pkg` and `pkg/v2`"
+        first = self.kova("build", "-o", self.program, code=1)
+        second = self.kova("build", "-o", self.program, code=1)
+        self.assertIn(expected, first.stderr)
+        self.assertEqual(first.stderr, second.stderr)
+        self.assertFalse(self.program.exists())
+
+    def archive(self, alias, source):
+        package = self.root / alias
+        native = package / "native"
+        native.mkdir()
+        c_source = package / "fixture.c"
+        write(c_source, source)
+        object_path = package / ("fixture.obj" if os.name == "nt" else "fixture.o")
+        archive_path = native / ("fixture.lib" if os.name == "nt" else "libfixture.a")
+        clang = shutil.which("clang")
+        archiver = shutil.which("llvm-ar") or shutil.which("ar")
+        self.assertTrue(clang and archiver, "native fixtures require clang and an archiver")
+        self.command(clang, "-c", c_source, "-o", object_path)
+        self.command(archiver, "rcs", archive_path, object_path)
+
+    def test_major_version_conflict(self):
+        self.project(second="pkg")
+        result = self.kova("fetch", code=1)
+        expected = ("conflicting dependency selections for pkg: "
+                    "1.0.0 requested by app@1.0.0 (v1@1.0.0) and "
+                    "2.0.0 requested by app@1.0.0 (v2@2.0.0)")
+        self.assertIn(expected, result.stderr)
+        self.assertFalse((self.app / "keel.lock").exists())
+
+    def test_modern_build_also_checks_version_conflict(self):
+        self.project(second="pkg", modern=True)
+        result = self.kova("build", "-o", self.program, code=1)
+        self.assertIn("conflicting dependency selections for pkg: 1.0.0 requested by", result.stderr)
+        self.assertIn("and 2.0.0 requested by", result.stderr)
+        self.assertFalse(self.program.exists())
+
+    def test_distinct_paths_compile_link_and_run(self):
+        self.project()
+        self.kova("fetch")
+        self.kova("fetch", "--offline")
+        lock = json.loads((self.app / "keel.lock").read_text(encoding="utf-8"))
+        self.assertEqual([item["name"] for item in lock["packages"]], ["pkg", "pkg/v2"])
+        self.kova("build", "-o", self.program)
+        self.command(self.program)
+
+    def test_duplicate_strong_symbol_in_compiled_objects(self):
+        self.project()
+        for alias in ("v1", "v2"):
+            write(self.root / alias / "native" / "fixture.c", "int siv_collision(void) { return 1; }")
+        self.kova("fetch")
+        self.expect_prelink("strong symbol", "siv_collision")
+
+    def test_duplicate_strong_symbol_in_archives(self):
+        self.project()
+        for alias in ("v1", "v2"):
+            self.archive(alias, "int siv_archive_collision(void) { return 1; }")
+        self.kova("fetch")
+        self.expect_prelink("strong symbol", "siv_archive_collision")
+
+    def test_weak_local_and_undefined_archive_symbols_are_ignored(self):
+        self.project()
+        self.main(native=True)
+        self.archive("v1", """
+            static int local(void) { return 10; }
+            __attribute__((weak)) int shared_weak(void) { return 0; }
+            extern int native_second(void);
+            int native_sum(void) { return local() + native_second(); }
+        """)
+        self.archive("v2", """
+            static int local(void) { return 32; }
+            __attribute__((weak)) int shared_weak(void) { return 0; }
+            int native_second(void) { return local(); }
+        """)
+        self.kova("fetch")
+        self.kova("build", "-o", self.program)
+        self.command(self.program)
+
+    def test_duplicate_singleton_from_manifests(self):
+        self.project(second_links="siv_runtime")
+        write(self.root / "v1/native/singletons", "# Domains supplied by this package\nsiv_runtime\n")
+        self.kova("fetch")
+        self.expect_prelink("singleton or ABI domain", "siv_runtime")
+
+    def test_duplicate_links_native_reports_both_owners(self):
+        self.project(first_links="siv_runtime", second_links="siv_runtime")
+        result = self.kova("fetch", code=1)
+        self.assertIn(
+            "native pre-link conflict: links_native singleton `siv_runtime` claimed by packages `pkg` and `pkg/v2`",
+            result.stderr,
+        )
+
+
+if __name__ == "__main__":
+    SivPrelinkTests.compiler = Path(sys.argv.pop(1)).resolve(strict=True)
+    unittest.main()
