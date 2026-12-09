@@ -221,6 +221,10 @@ fn kir_borrow_loop(flow: KirBorrowFlow, node: LkpInst, next: i64) -> i64 {
     return kir_borrow_operand(flow, node.operands.index_get(0), end)
 }
 
+fn kir_borrow_indirect_suspend(opcode: String) -> bool {
+    return opcode == "INVOKE" || opcode == "dyn_call"
+}
+
 fn kir_borrow_inst(flow: KirBorrowFlow, id: i64, next: i64, cleanup: bool) -> i64 {
     let node = flow.kir.instructions.index_get(id)
     let key = node.opcode
@@ -230,7 +234,7 @@ fn kir_borrow_inst(flow: KirBorrowFlow, id: i64, next: i64, cleanup: bool) -> i6
     }
     let assigning = key == "SET" || key == "set"
     let callee = if key == "call" { node.operands.index_get(0).text } else { "" }
-    let suspends = lia_is_suspend_primitive(callee) || flow.may_suspend.contains(callee)
+    let suspends = kir_borrow_indirect_suspend(key) || lia_is_suspend_primitive(callee) || flow.may_suspend.contains(callee)
     let mut after = next
     if key == "RET" || key == "ret" || key == "MUST_TAIL_CALL" || key == "must_tail_call" ||
         (key == "call" && node.operands.index_get(0).text == "keel_trap") { after = -1 }
@@ -330,7 +334,8 @@ fn kir_borrow_live(flow: KirBorrowFlow, entry: i64) -> Option[LkpLocation] {
 fn kir_verify_suspend_borrows(st: CompilerState, text: String, fallback: String) -> bool {
     if !contains(text, "keel_coro_yield") && !contains(text, "keel_io_reactor_sleep_ns") &&
         !contains(text, "keel_sync_chan_") && !contains(text, "keel_wasm_require_chunk") &&
-        !contains(text, " may_suspend") { return true }
+        !contains(text, " may_suspend") && !contains(text, "(INVOKE ") &&
+        !contains(text, "(dyn_call ") { return true }
     let kir = lkp_parse_kir(text) catch { return true }
     defer lkp_free_module(kir)
     let short = kir_borrow_types(st, kir)
@@ -342,12 +347,14 @@ fn kir_verify_suspend_borrows(st: CompilerState, text: String, fallback: String)
     }
     for fnc in kir.functions {
         let calls = Vec[String].new()
+        let mut annotated = fnc.suspension == "may_suspend"
         for i in fnc.instruction_start..fnc.instruction_end {
             let inst = kir.instructions.index_get(i)
             if inst.opcode == "call" { calls.push(inst.operands.index_get(0).text) }
+            annotated = annotated || kir_borrow_indirect_suspend(inst.opcode)
         }
         graph.push(LiaSuspendFunction { name: fnc.signature.name, is_declaration: fnc.is_extern,
-            annotated: fnc.suspension == "may_suspend", callees: calls })
+            annotated: annotated, callees: calls })
     }
     let effects = lia_analyze_suspend_calls(graph)
     defer lia_suspend_effects_destroy(effects)

@@ -114,10 +114,15 @@ def public(compiler, work, opt):
     run(exe)
     for fixture in ("coro_dual_entry_borrow_live.keel", "coro_dual_entry_arena_live.keel",
                     "coro_dual_entry_view_live.keel", "coro_borrow_ifexpr.keel",
-                    "coro_borrow_catch_return.keel"):
+                    "coro_borrow_catch_return.keel", "coro_borrow_indirect.keel"):
         source = FIXTURES / fixture
         result = run(compiler, "build", source, *flags, "-o", exe, expected=1, env=env)
         assert "short-lived borrow or Arena view is live across a suspension point" in result.stderr, result.stderr
+    indirect = work / "no_suspend.keel"
+    indirect.write_text((FIXTURES / "coro_borrow_indirect.keel").read_text(encoding="utf-8")
+                        .replace("callback: fn()", "callback: @no_suspend fn()"), encoding="utf-8")
+    run(compiler, "build", indirect, *flags, "--verify-llvm", "-o", exe, env=env)
+    run(exe)
     if opt == "0":
         cached_callee(compiler, work, env)
 
