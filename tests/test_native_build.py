@@ -628,6 +628,11 @@ def test_check_without_text_kir(work, env):
     run([*export, *with_kir], work, env)
     assert analysis.read_bytes() == skipped
 
+    sema = [compiler, "check", source, "--emit-sema-json"]
+    snapshot = run(sema, work, env).stdout
+    assert json.loads(snapshot)["body_facts_available"] is True, snapshot
+    assert run([*sema, *with_kir], work, env).stdout == snapshot
+
 
 def test_check_snapshot_cache(work, env):
     root = work / "check-snapshot"
