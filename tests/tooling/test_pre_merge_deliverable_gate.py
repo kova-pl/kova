@@ -93,7 +93,7 @@ class GateTests(unittest.TestCase):
         common = self.commit()
 
         self.put("CMakeLists.txt", "# upstream build change\n")
-        self.put("bootstrap/upstream.txt", "upstream bootstrap change\n")
+        self.put("bootstrap/上游.txt", "upstream bootstrap change\n")
         # A two-dot diff would reintroduce this deleted upstream file, including
         # its pre-existing C++ path, forbidden string, and trailing whitespace.
         (self.root / "existing.cc").unlink()
@@ -107,6 +107,15 @@ class GateTests(unittest.TestCase):
         self.assertEqual(self.git("merge-base", upstream, head), common)
         self.assertEqual(self.run_gate("--base", "origin/dev/0.4.6", "--head", head), (
             0, {"passed": True, "checks_run": ["hygiene"], "failures": [], "warnings": []},
+        ))
+
+        self.put("README.md", "Documentation change \n")
+        head = self.commit()
+        self.assertEqual(self.run_gate("--base", "origin/dev/0.4.6", "--head", head), (
+            1, {"passed": False, "checks_run": ["hygiene"], "failures": [
+                "hygiene: git diff --check: README.md:1: trailing whitespace.",
+                "hygiene: git diff --check: +Documentation change ",
+            ], "warnings": []},
         ))
 
     def test_dry_run_selects_checks_without_running_them(self) -> None:
