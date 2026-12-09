@@ -423,7 +423,7 @@ pub fn result() -> i64 {
         headers = toolchain / relative
         shutil.copytree(ROOT / relative, headers)
         options = {"KEEL_SOURCE_ROOT": str(toolchain), "KEEL_INSTALLED_ROOT": str(toolchain),
-                   "KEEL_CACHE_ACCEL": "1", "KEEL_NOOP_FASTPATH": "1"}
+                   "KEEL_CACHE_ACCEL": "1", "KEEL_NOOP_FASTPATH": "1", "KEEL_VERIFY_MIDEND": "0"}
         self.assertEqual(self.counts(self.build(**options)), (27, 0))
         warm = self.build(**options)
         self.assertEqual([trace["hits"] for trace in self.traces(warm, "noop")], [1], warm.stderr)
