@@ -36,10 +36,10 @@ fn helper(number: i64) -> i64 {
 
 
 class Fingerprints(unittest.TestCase):
-    def emit(self, storage="i64", increment="1"):
+    def emit(self, storage="i64", increment="1", source_text=SOURCE):
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory, "api.keel")
-            source.write_text(SOURCE.replace("STORAGE", storage).replace("INCREMENT", increment))
+            source.write_text(source_text.replace("STORAGE", storage).replace("INCREMENT", increment))
             result = subprocess.run(
                 [COMPILER, "check", source, "--emit-bmeta"],
                 env={**os.environ, "KEEL_SOURCE_ROOT": str(ROOT), "KEEL_FRONTEND_CACHE": "0"},
@@ -66,6 +66,10 @@ class Fingerprints(unittest.TestCase):
         new = self.emit(storage="u8")["bmeta_layers"]
         self.assertEqual(old["l1_public_contract"], new["l1_public_contract"])
         self.assertNotEqual(old["l3_entry_abi"], new["l3_entry_abi"])
+
+    def test_private_helper_outside_shared_bodies_keeps_metadata(self):
+        source = SOURCE.replace("    let _number = helper(1)\n", "")
+        self.assertEqual(self.emit(source_text=source), self.emit(increment="2", source_text=source))
 
 
 if __name__ == "__main__":

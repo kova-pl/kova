@@ -718,23 +718,47 @@ fn bmeta_fn_body_end(st: CompilerState, signature: i64) -> i64 {
     return end
 }
 
-fn bmeta_add_body_summary(st: CompilerState, summaries: i64, pos: i64, signature: i64) {
-    let first = ivec_get(signature, 7)
-    if first < 0 { return }
-    let end = bmeta_fn_body_end(st, signature)
-    let digest = bmeta_fingerprint(source_tokens(st, pos, end))
-    bmeta_insert(summaries, bmeta_quote(token_text(st, pos) + ":" + digest))
+fn bmeta_index_body(st: CompilerState, names: i64, pos: i64, end: i64) {
+    let name = token_text(st, pos)
+    let mut bodies = sym_index_find(names, name)
+    if bodies < 0 {
+        bodies = ivec_new()
+        sym_index_insert(names, name, bodies)
+    }
+    let _pos = ivec_push(bodies, pos)
+    let _end = ivec_push(bodies, end)
+}
+
+fn bmeta_shareable_body(st: CompilerState, pos: i64, flags: i64) -> bool {
+    if !has_decl_flag(flags, 16) { return false }
+    let inline = annotation_named(st, function_subject(st, pos), "inline")
+    return has_decl_flag(flags, 1024) || (inline != 0 && !str_eq(annotation_mode(st, inline), "never"))
+}
+
+fn bmeta_queue_body(todo: i64, seen: i64, pos: i64, end: i64) {
+    if pair_index_find(seen, pos, 0) != 0 { return }
+    pair_index_insert(seen, pos, 0, 1)
+    let _pos = ivec_push(todo, pos)
+    let _end = ivec_push(todo, end)
 }
 
 fn bmeta_body_summary(st: CompilerState, owner: i64) -> String {
-    let summaries = svec_new()
+    let names = sym_index_new()
+    let pending = ivec_new()
+    let seen = pair_index_new()
     let mut i = 0
     while i < ivec_len(st.declarations) {
         let declaration = ivec_get(st.declarations, i)
         let id = ivec_get(declaration, 0)
         let pos = ivec_get(st.fn_positions, id)
         if pos >= 0 && ivec_get(declaration, 4) == 0 && same_package(st, owner, token_package(st, pos)) {
-            bmeta_add_body_summary(st, summaries, pos, ivec_get(declaration, 1))
+            let end = bmeta_fn_body_end(st, ivec_get(declaration, 1))
+            if end >= 0 {
+                bmeta_index_body(st, names, pos, end)
+                if bmeta_shareable_body(st, pos, ivec_get(st.fn_flags, id)) {
+                    bmeta_queue_body(pending, seen, pos, end)
+                }
+            }
         }
         i += 1
     }
@@ -743,7 +767,13 @@ fn bmeta_body_summary(st: CompilerState, owner: i64) -> String {
         let template = ivec_get(st.fn_templates, i)
         let pos = ivec_get(template, 0)
         if same_package(st, owner, token_package(st, pos)) {
-            bmeta_add_body_summary(st, summaries, pos, ivec_get(template, 3))
+            let end = bmeta_fn_body_end(st, ivec_get(template, 3))
+            if end >= 0 {
+                bmeta_index_body(st, names, pos, end)
+                if has_decl_flag(ivec_get(template, 6), 16) {
+                    bmeta_queue_body(pending, seen, pos, end)
+                }
+            }
         }
         i += 1
     }
@@ -752,10 +782,36 @@ fn bmeta_body_summary(st: CompilerState, owner: i64) -> String {
         let entry = ivec_get(st.comptime_constants, i)
         let pos = ivec_get(entry, 0)
         if same_package(st, owner, token_package(st, pos)) && !has_decl_flag(ivec_get(entry, 6), 16) {
-            let digest = bmeta_fingerprint(source_tokens(st, pos, ivec_get(entry, 2)))
-            bmeta_insert(summaries, bmeta_quote(token_text(st, pos) + ":" + digest))
+            bmeta_index_body(st, names, pos, ivec_get(entry, 2))
         }
         i += 1
+    }
+
+    // An importing unit can observe shareable bodies and the declarations
+    // they reference. Follow identifiers conservatively for overloaded
+    // methods and unresolved generic calls.
+    let summaries = svec_new()
+    i = 0
+    while i < ivec_len(pending) {
+        let start = ivec_get(pending, i)
+        let end = ivec_get(pending, i + 1)
+        let digest = bmeta_fingerprint(source_tokens(st, start, end))
+        bmeta_insert(summaries, bmeta_quote(token_text(st, start) + ":" + digest))
+        let mut pos = start + 1
+        while pos < end {
+            if ivec_get(st.tok_kinds, pos) == TOK_IDENT {
+                let referenced = sym_index_find(names, token_text(st, pos))
+                if referenced >= 0 {
+                    let mut j = 0
+                    while j < ivec_len(referenced) {
+                        bmeta_queue_body(pending, seen, ivec_get(referenced, j), ivec_get(referenced, j + 1))
+                        j += 2
+                    }
+                }
+            }
+            pos += 1
+        }
+        i += 2
     }
     return bmeta_join(summaries, ",")
 }
