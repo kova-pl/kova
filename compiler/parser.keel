@@ -1303,7 +1303,7 @@ fn parse_call(st: CompilerState, pos: i64, name: String, type_args: i64, importe
         validate_extern_call(st, pos, flags, name)
         validate_mem_operation(st, pos, id)
         check_function_access(st, pos, id, "call")
-        check_lazy_call_effects(st, pos, ivec_get(st.fn_positions, id), name, declared_effect_mask(flags), -1)
+        check_lazy_call_effects(st, pos, id, name, declared_effect_mask(flags), -1)
         if is_suspend_primitive(name) {
             check_err_boundary_suspend(st, pos, name)
         } else {
@@ -1348,7 +1348,10 @@ fn parse_sizeof(st: CompilerState, pos: i64, args: i64) -> String {
             let outer_exit: bool = block_exits(st)
             flow_select(st, flow_label(st))
             let previous: i64 = begin_capture(st)
+            let effect_scope = read_state_cell(st.effect_scope)
+            write_state_cell(st.effect_scope, 0)
             let _value: String = parse_expected(st, -1)
+            write_state_cell(st.effect_scope, effect_scope)
             let _prelude: String = end_capture(st, previous)
             ty = get_last_ty(st)
             flow_select(st, outer_flow)
@@ -1434,7 +1437,7 @@ fn parse_indirect_call(st: CompilerState, pos: i64, ty: i64, value: String) -> S
     if foreign && read_state_cell(st.unsafe_depth) == 0 {
         report_error_at(st, pos, "E0224", "calling an extern C function value requires an unsafe block")
     }
-    check_call_effects(st, pos, "function value", effects)
+    check_indirect_call_effects(st, pos, "function value", value, effects)
     let params: i64 = ivec_new()
     let _handle: i64 = ivec_push(params, ty)
     add_operand(operands, value, "", ty)
@@ -1486,10 +1489,16 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool, isolating: bool)
     let old_ret: i64 = read_state_cell(st.return_ty)
     let old_inferred: i64 = read_state_cell(st.closure_return_ty)
     let old_flags: i64 = read_state_cell(st.current_fn_flags)
+    let old_effect_scope = read_state_cell(st.effect_scope)
+    let effect_scope = if old_effect_scope != 0 { add_effect_node(st, 0, pos, "closure") } else { 0 }
+    write_state_cell(st.effect_scope, effect_scope)
     let old_isolate = read_state_cell(st.isolate_base)
     if isolating {
         write_state_cell(st.isolate_base, base)
         effects = effects | declared_effect_mask(old_flags)
+    }
+    if effect_scope != 0 && has_decl_flag(effects, 4) {
+        set_body_effect_contract(st, effect_scope, true, false)
     }
     let old_flow: i64 = read_state_cell(st.move_flow)
     let old_activation_return = read_state_cell(st.island_return)
@@ -1578,6 +1587,7 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool, isolating: bool)
     write_state_cell(st.return_ty, old_ret)
     write_state_cell(st.closure_return_ty, old_inferred)
     write_state_cell(st.current_fn_flags, old_flags)
+    write_state_cell(st.effect_scope, old_effect_scope)
     write_state_cell(st.placed_refs, old_placed)
     write_state_cell(st.placement_depths, old_depths)
     write_state_cell(st.parameter_count, old_parameters)
@@ -1595,8 +1605,10 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool, isolating: bool)
     if ivec_len(captures) == 0 {
         save_closure_function(st, target, ret, buf_as_str(param_kir), body)
         set_last_ty(st, signature)
-        if c_function_pointer(st, signature) { return "(FN_ADDR " + ty_to_kir(st, signature) + " " + target + ")" }
-        return "(CLOSURE " + ty_to_kir(st, signature) + " " + target + ")"
+        if c_function_pointer(st, signature) {
+            return remember_effect_callable(st, "(FN_ADDR " + ty_to_kir(st, signature) + " " + target + ")", -effect_scope)
+        }
+        return remember_effect_callable(st, "(CLOSURE " + ty_to_kir(st, signature) + " " + target + ")", -effect_scope)
     }
     let shape: i64 = ivec_new()
     let _signature: i64 = ivec_push(shape, signature)
@@ -1648,17 +1660,17 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool, isolating: bool)
     if stack_only {
         save_closure_function(st, target, ret, buf_as_str(capture_parameters) + buf_as_str(param_kir), body)
         set_last_ty(st, intern_type(st, pos, 17, shape))
-        return captured
+        return remember_effect_callable(st, captured, -effect_scope)
     }
     check_no_alloc(st, pos, "capture a closure environment")
     save_closure_function(st, target, ret, " $environment:ref:struct:" + environment + buf_as_str(param_kir),
         buf_as_str(loads) + body)
-    let value: String = "(CLOSURE " + ty_to_kir(st, signature) + " " + target + " (new " + captured + "))"
+    let value = remember_effect_callable(st, "(CLOSURE " + ty_to_kir(st, signature) + " " + target + " (new " + captured + "))", -effect_scope)
     if managed_depth > 0 {
         let placed: String = temporary_value(st, signature, value)
         remember_placement(st, placed, managed_depth)
         set_last_ty(st, signature)
-        return placed
+        return remember_effect_callable(st, placed, -effect_scope)
     }
     set_last_ty(st, signature)
     return value
@@ -1677,7 +1689,7 @@ fn parse_captured_call(st: CompilerState, pos: i64, ty: i64, value: String) -> S
                 "`with (err: ...)` body cannot call a closure without `@no_suspend`")
         }
     }
-    check_call_effects(st, pos, "closure", effects)
+    check_indirect_call_effects(st, pos, "closure", value, effects)
     let environment: String = temporary_value(st, ty, value)
     let args: i64 = operand_list()
     let params: i64 = ivec_new()
@@ -1714,7 +1726,6 @@ fn parse_specialized_call(st: CompilerState, pos: i64, name: String, template: i
     let flags: i64 = ivec_get(template, 6)
     if !through_bound {
         check_decl_access(st, pos, ivec_get(template, 0), flags, noun, "call")
-        check_lazy_call_effects(st, pos, ivec_get(template, 0), name, declared_effect_mask(flags), owner)
     }
     let parameters: i64 = ivec_get(template, 1)
     let type_args: i64 = empty_type_arguments(parameters)
@@ -1765,6 +1776,11 @@ fn parse_specialized_call(st: CompilerState, pos: i64, name: String, template: i
         }
         set_last_ty(st, -1)
         return "(void)"
+    }
+    if !through_bound {
+        check_lazy_call_effects(st, pos, id, name, declared_effect_mask(flags), owner)
+    } else {
+        check_resolved_call_effects(st, pos, id, name, declared_effect_mask(flags), false)
     }
     check_err_boundary_callee(st, pos, name, id)
     let mut target: String = svec_get(st.fn_names, id)
@@ -2281,7 +2297,7 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
         } else {
             check_decl_access(st, pos, ivec_get(st.fn_positions, id), flags, "method", "call")
         }
-        check_lazy_call_effects(st, pos, ivec_get(st.fn_positions, id), name, declared_effect_mask(flags), owner)
+        check_lazy_call_effects(st, pos, id, name, declared_effect_mask(flags), owner)
         check_err_boundary_callee(st, pos, name, id)
         warn_deprecated_call(st, pos, id, name)
         record_reference(st, pos, name, ivec_get(st.fn_positions, id), name, "fn", function_value_type(st, id))
@@ -2393,7 +2409,12 @@ fn parse_dyn_call(st: CompilerState, pos: i64, dyn_ty: i64, receiver: String, na
     }
     let signature: i64 = ivec_get(member_types(st, trait_ty), index)
     record_reference(st, pos, name, ivec_get(signature, 13), name, "fn", ivec_get(signature, 6))
-    let guarantees: i64 = declared_effect_mask(trait_method_flags(st, trait_ty, index))
+    let flags = trait_method_flags(st, trait_ty, index)
+    let guarantees: i64 = declared_effect_mask(flags)
+    let io = if has_decl_flag(flags, DECL_IO) || bundled_effect_declaration(st, ivec_get(signature, 13)) {
+        BODY_EFFECT_IO
+    } else { 0 }
+    note_body_effect(st, pos, name, (7 & ~guarantees) | io)
     let caller: i64 = declared_effect_mask(read_state_cell(st.current_fn_flags))
     if !has_decl_flag(guarantees, 1) {
         mark_suspend_root(st)
@@ -2537,28 +2558,38 @@ fn capture_borrowed_argument(st: CompilerState, pos: i64, operands: i64, expecte
 
 fn capture_call_operand(st: CompilerState, operands: i64, expected: i64, defer_numbers: bool,
                         index: i64, effect_param: i64) {
-    let required = if effect_param_selected(effect_param, index) { call_effect_requirements(st) } else { 0 }
-    if required == 0 {
+    if !effect_param_selected(effect_param, index) {
         capture_operand(st, operands, expected, defer_numbers)
         return
     }
+    let required = call_effect_requirements(st)
     let pos = cur_pos(st)
     let mut start = pos
     while ivec_get(st.tok_kinds, start) == 40 { start += 1 }
     let kind = ivec_get(st.tok_kinds, start)
     let previous = read_state_cell(st.checking_effect_argument)
     let closure = kind == 124 || kind == 16
-    write_state_cell(st.checking_effect_argument, 1)
-    capture_operand(st, operands, if closure { effect_callback_expectation(st, pos, expected, required) } else { expected },
-        defer_numbers)
+    if required != 0 { write_state_cell(st.checking_effect_argument, 1) }
+    let callback_expected = if required != 0 && closure {
+        effect_callback_expectation(st, pos, expected, required)
+    } else { expected }
+    capture_operand(st, operands, callback_expected, defer_numbers)
     write_state_cell(st.checking_effect_argument, previous)
     let ty = get_last_ty(st)
     if callable_type(st, ty) {
         let signature = if aggregate_kind(st, ty) == 17 { type_component(st, ty, 0) } else { ty }
         let value = svec_get(ivec_get(operands, 0), index)
         let effects = conditional_callback_effects(st, value, function_effects(st, signature))
+        note_indirect_io(st, pos, "callback", value, effects)
         if !effect_superset(effects, required) {
-            report_error_at(st, pos, "E0914", "callback argument violates the enclosing function's effects")
+            let target = effect_callable(st, value)
+            if target > 0 && infer_private_effects(st, pos, target - 1) && read_state_cell(st.guard_depth) == 0 {
+                write_state_cell(st.checking_effect_argument, 1)
+                body_effect_dependency(st, pos, "callback", function_effect_node(st, target - 1), required)
+                write_state_cell(st.checking_effect_argument, previous)
+            } else {
+                report_error_at(st, pos, "E0914", "callback argument violates the enclosing function's effects")
+            }
         }
     }
 }
@@ -3343,8 +3374,12 @@ fn parse_let(st: CompilerState, using_slot: bool) {
     record_local(st, name_pos, ty, is_mut, snapshot_owner(st))
     flow_value_use(st, init_pos, init, get_last_ty(st), 8)
     let origin = island_value_origin(st, ty, init)
+    let target = if is_mut == 0 && (aggregate_kind(st, ty) == AGG_FN || aggregate_kind(st, ty) == AGG_CLOSURE) {
+        effect_callable(st, init)
+    } else { 0 }
     let name = reg_var(st, name_pos, ty, is_mut)
     let binding = var_count(st) - 1
+    ivec_set(st.var_effect_nodes, binding, target)
     if is_bind_rhs {
         st.bind_locals.push(var_kir_value(st, binding))
     }
@@ -3986,9 +4021,11 @@ fn parse_context_get(st: CompilerState) -> String {
         return "(void)"
     }
     let name: String = peek_text(st)
-    if has_decl_flag(read_state_cell(st.current_fn_flags), 32) &&
-        (str_eq(name, "get") || (builtin_scope_slot(name) >= 1 && builtin_scope_slot(name) <= 5)) {
-        report_error_at(st, pos, "E0209", "`@pure` function cannot read `context." + name + "`")
+    if str_eq(name, "get") || (builtin_scope_slot(name) >= 1 && builtin_scope_slot(name) <= 5) {
+        note_body_effect(st, pos, "context." + name, BODY_EFFECT_IMPURE)
+        if has_decl_flag(read_state_cell(st.current_fn_flags), 32) {
+            report_error_at(st, pos, "E0209", "`@pure` function cannot read `context." + name + "`")
+        }
     }
     if !consume_kw(st, "get") {
         if str_eq(name, "task") {
@@ -4251,6 +4288,7 @@ fn parse_with(st: CompilerState) -> String {
         return "(void)"
     }
     if has_err {
+        note_body_effect(st, with_pos, "ErrorManager.on_trap", BODY_EFFECT_ALL)
         if has_decl_flag(read_state_cell(st.current_fn_flags), 128) {
             report_error_at(st, with_pos, "E0220",
                 "`@no_suspend` function cannot use `with (err: ...)` because trap dispatch may call `ErrorManager.on_trap`")
@@ -4729,6 +4767,21 @@ fn emit_declaration(st: CompilerState, declaration: i64) {
         }
         write_state_cell(st.current_fn_flags, flags)
         write_state_cell(st.current_fn_id, id)
+        let effect_scope = function_effect_node(st, id)
+        write_state_cell(st.effect_scope, effect_scope)
+        if implementation != 0 {
+            let trait_ty = ivec_get(implementation, 1)
+            let member = lookup_member(st, trait_ty, token_text(st, ivec_get(st.fn_positions, id)))
+            if member >= 0 {
+                let contract = ivec_get(member_types(st, trait_ty), member)
+                let strict = !bundled_effect_declaration(st, ivec_get(contract, 13)) &&
+                    !has_decl_flag(trait_method_flags(st, trait_ty, member), DECL_IO)
+                if strict { set_body_effect_contract(st, effect_scope, false, true) }
+            }
+        }
+        if has_decl_flag(flags, DECL_IO) {
+            note_body_effect(st, ivec_get(st.fn_positions, id), "declared @io", BODY_EFFECT_IO | BODY_EFFECT_IMPURE)
+        }
         let old_owner: i64 = read_state_cell(st.active_impl_owner)
         write_state_cell(st.active_impl_owner, ivec_get(declaration_signature, 10))
         write_state_cell(st.return_ty, ret_ty)
@@ -4825,6 +4878,7 @@ fn emit_declaration(st: CompilerState, declaration: i64) {
         write_state_cell(st.active_impl, 0)
         write_state_cell(st.active_trait, -1)
         write_state_cell(st.active_impl_owner, old_owner)
+        write_state_cell(st.effect_scope, 0)
     }
     write_state_cell(st.active_type_params, 0)
     write_state_cell(st.active_type_args, 0)
@@ -4846,12 +4900,14 @@ fn emit_test_declarations(st: CompilerState, tests: i64) {
         restore_vars(st, 0)
         write_state_cell(st.current_fn_flags, 0)
         write_state_cell(st.current_fn_id, -1)
+        write_state_cell(st.effect_scope, add_effect_node(st, 0, ivec_get(tests, i), name))
         write_state_cell(st.return_ty, 3)
         set_pos(st, ivec_get(tests, i + 1))
         move_flow_start(st)
         let old_cleanup_addressing = read_state_cell(st.cleanup_addressing)
         write_state_cell(st.cleanup_addressing, cleanup_addressing_needed(st, cur_pos(st)))
         let _tail: String = parse_block(st, false)
+        write_state_cell(st.effect_scope, 0)
         write_state_cell(st.cleanup_addressing, old_cleanup_addressing)
         move_flow_finish(st)
         if running {
@@ -4884,6 +4940,8 @@ fn parse_template(st: CompilerState) -> String {
     let lazy: bool = str_eq(tag, "log")
     advance(st)
     let flags: i64 = read_state_cell(st.current_fn_flags)
+    note_body_effect(st, pos, "format a template", BODY_EFFECT_ALLOC)
+    if lazy { note_body_effect(st, pos, "log template (stdout)", BODY_EFFECT_IO | BODY_EFFECT_IMPURE) }
     if has_decl_flag(flags, 64) || (lazy && has_decl_flag(flags, 32)) {
         report_error_at(st, pos, "E0834", "template violates the enclosing function effects")
     }
