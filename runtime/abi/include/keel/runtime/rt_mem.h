@@ -23,6 +23,11 @@ enum { KEEL_CHUNK_FROZEN = 1, KEEL_MEM_POISON_BYTE = 0xdd };
 /* Allocate a nonzero process-wide identity for a resource or claim. */
 uint64_t keel_resource_next_incarnation(void);
 
+/* Live foreign registrations keyed by runtime owner and generation. */
+bool keel_foreign_borrow_acquire(uint64_t owner_id, uint64_t owner_gen, uint32_t limit);
+void keel_foreign_borrow_release(uint64_t owner_id, uint64_t owner_gen);
+uint32_t keel_foreign_borrow_count(uint64_t owner_id, uint64_t owner_gen);
+
 typedef struct keel_chunk_mgr keel_chunk_mgr_t;
 typedef struct keel_chunk_hdr {
     uint64_t mgr_id;

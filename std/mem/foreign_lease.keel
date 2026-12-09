@@ -8,7 +8,14 @@ import rt.obs.ledger.{
     OwnerResourceLedger,
     compute_unattributed_offheap_gap_bytes,
     init_owner_ledger,
+    local_external_borrows,
+    refresh_external_borrows,
 }
+
+@no_suspend
+extern "C" fn keel_foreign_borrow_acquire(owner_id: u64, owner_gen: u64, limit: u32) -> bool
+@no_suspend
+extern "C" fn keel_foreign_borrow_release(owner_id: u64, owner_gen: u64) -> void
 
 @no_alloc
 @no_suspend
@@ -201,14 +208,15 @@ impl ForeignLedgerValue {
     @no_alloc
     @no_suspend
     pub fn create(owner_ledger_id: u32) -> ForeignLedgerValue {
+        let incarnation = unsafe { keel_resource_next_incarnation() }
         return ForeignLedgerValue {
             owner_ledger_id: owner_ledger_id,
             managed_bytes: 0,
             external_registered_bytes: 0,
             sub_buckets: sub_bucket_empty16(),
-            runtime_owner: init_owner_ledger(builtin.lossy_to[u64](owner_ledger_id), 0, 0, 0),
+            runtime_owner: init_owner_ledger(builtin.lossy_to[u64](owner_ledger_id), incarnation, 0, 0),
             foreign_leases: 0,
-            incarnation: unsafe { keel_resource_next_incarnation() },
+            incarnation: incarnation,
             claims: [InlineForeignClaim { incarnation: 0, bytes: 0, bucket: 0 }; 32],
         }
     }
@@ -299,7 +307,7 @@ impl ForeignLedgerValue {
 impl ForeignMemoryLedger {
     pub fn create(owner_ledger_id: u32) -> ForeignMemoryLedger {
         return ForeignMemoryLedger.from_runtime(init_owner_ledger(
-            builtin.lossy_to[u64](owner_ledger_id), 0, 0, 0,
+            builtin.lossy_to[u64](owner_ledger_id), unsafe { keel_resource_next_incarnation() }, 0, 0,
         ))
     }
 
@@ -351,7 +359,7 @@ impl ForeignMemoryLedger {
     @no_alloc
     @no_suspend
     pub fn runtime_ledger(self) -> OwnerResourceLedger {
-        return foreign_runtime_balance(self.runtime_owner, self.read_state().foreign_leases)
+        return refresh_external_borrows(self.runtime_owner)
     }
 
     pub fn register_foreign(self, bytes: i64, tag_id: u32) -> (ForeignMemoryLedger, ForeignMemLease) {
@@ -368,7 +376,11 @@ impl ForeignMemoryLedger {
         let sequence = state.next_sequence
         if claim != 0 {
             assert_msg(size <= 9223372036854775807 - state.external_registered_bytes, "foreign byte accounting overflow")
-            assert_msg(state.foreign_leases < 4294967295 - self.runtime_owner.external_borrows_active, "too many foreign leases")
+            let limit = 4294967295 - local_external_borrows(self.runtime_owner)
+            let acquired = unsafe {
+                keel_foreign_borrow_acquire(self.runtime_owner.owner_id, self.runtime_owner.owner_gen, limit)
+            }
+            assert_msg(acquired, "foreign owner borrow registration failed")
             unsafe { ptr_store[ForeignClaim](claim, 0, ForeignClaim { next: state.claims, sequence: sequence }) }
             state.claims = claim
             state.next_sequence += 1
@@ -405,6 +417,7 @@ impl ForeignMemoryLedger {
                 state.sub_buckets = sub_bucket_add16(state.sub_buckets, lease.sub_bucket, -lease.registered_bytes)
                 unsafe {
                     ptr_store[ForeignState](self.state, 0, state)
+                    keel_foreign_borrow_release(self.runtime_owner.owner_id, self.runtime_owner.owner_gen)
                     keel_sync_resource_unlock(gate)
                 }
                 unsafe { free(address) }

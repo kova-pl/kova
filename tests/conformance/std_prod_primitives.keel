@@ -285,6 +285,41 @@ fn test_foreign_memory_ledger() {
     assert(can_reclaim_canceled_region(settled.runtime_ledger()))
 }
 
+@test("KOV-1323 runtime owner generations share the live foreign borrow count")
+fn test_foreign_runtime_owner_count() {
+    let mut owner = init_owner_ledger(23, 5, 57, 0)
+    owner.quiescent_verified = 1
+    let first = ForeignMemoryLedger.from_runtime(owner)
+    defer first.destroy()
+    let second = ForeignMemoryLedger.from_runtime(owner)
+    defer second.destroy()
+    let mut different_generation = init_owner_ledger(23, 6, 57, 0)
+    different_generation.quiescent_verified = 1
+    assert(can_reclaim_canceled_region(second.runtime_ledger()))
+
+    let (_, first_lease) = first.register_foreign(128, 10)
+    let observed = second.runtime_ledger()
+    assert_eq(observed.external_borrows_active, 1)
+    assert(!can_reclaim_canceled_region(observed))
+    assert(!can_reclaim_canceled_region(owner))
+    assert(can_reclaim_canceled_region(different_generation))
+    let from_observed = ForeignMemoryLedger.from_runtime(observed)
+    defer from_observed.destroy()
+    assert_eq(from_observed.runtime_ledger().external_borrows_active, 1)
+
+    let (_, second_lease) = second.register_foreign(64, 11)
+    assert_eq(first.runtime_ledger().external_borrows_active, 2)
+    let _ = first.release_foreign(first_lease)
+    assert_eq(first.runtime_ledger().external_borrows_active, 1)
+    assert(!can_reclaim_canceled_region(first.runtime_ledger()))
+    let _ = second.release_foreign(second_lease)
+    assert_eq(first.runtime_ledger().external_borrows_active, 0)
+    assert_eq(from_observed.runtime_ledger().external_borrows_active, 0)
+    assert(can_reclaim_canceled_region(observed))
+    assert(can_reclaim_canceled_region(second.runtime_ledger()))
+    assert(can_reclaim_canceled_region(owner))
+}
+
 @test("KOV-1323 inline foreign accounting preserves the no-allocation owner view")
 fn test_inline_foreign_memory_ledger() {
     let original = OwnerResourceLedger.create(21)
