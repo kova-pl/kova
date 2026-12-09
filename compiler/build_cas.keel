@@ -1,6 +1,8 @@
 package kova_stage1
 import std.internal.rt
 import build_dag
+import driver_stdio
+import host_project_build
 import std.collections.{Vec}
 import std.bytes.{Bytes}
 extern "C" fn keel_env_get(name: String) -> String
@@ -29,24 +31,45 @@ pub fn build_cas_open(root: String) -> Result[BuildCas, String] {
 }
 
 pub fn build_cas_close(cache: BuildCas) { cache.fs.destroy() }
-// Match the native root precedence. An explicit root keeps tests isolated.
+pub struct BuildCasRoot { pub path: String, pub source: String, }
+
+const BUILD_CAS_ROOT_VARIABLES: [3]String = ["KOVA_CACHE_DIR", "KEEL_CACHE_DIR", "KEEL_GLOBAL_CACHE_DIR"]
+
+fn build_cas_has_explicit_root() -> bool {
+    for name in BUILD_CAS_ROOT_VARIABLES {
+        if unsafe { keel_env_get(name) } != "" { return true }
+    }
+    return false
+}
+
+fn build_cas_canonical_root(path: String) -> String {
+    return hpb_weak_path(hpb_absolute(hpb_real("."), path))
+}
+
+pub fn build_cas_resolve_root(override: String, host_os: String) -> BuildCasRoot {
+    let mut selected = if override == "" { BuildCasRoot { path: "", source: "" } }
+        else { BuildCasRoot { path: build_cas_canonical_root(override), source: "explicit" } }
+    for name in BUILD_CAS_ROOT_VARIABLES {
+        let value = unsafe { keel_env_get(name) }
+        if value == "" { continue }
+        let path = build_cas_canonical_root(value)
+        if selected.path == "" { selected = BuildCasRoot { path: path, source: name } }
+        else if selected.source != "explicit" && selected.path != path {
+            let _written = stage1_stderr("warning: conflicting cache roots: " + name + "='" + path +
+                "' ignored; using " + selected.source + "='" + selected.path + "'\n")
+        }
+    }
+    if selected.path != "" { return selected }
+    let home_name = if host_os == "windows" && unsafe { keel_env_get("HOME") } == "" { "USERPROFILE" } else { "HOME" }
+    let home = unsafe { keel_env_get(home_name) }
+    if home != "" { return BuildCasRoot { path: build_cas_canonical_root(home + "/.cache/kova"), source: home_name } }
+    let temporary = unsafe { keel_env_get("TMPDIR") }
+    let fallback = if temporary != "" { temporary } else if host_os == "windows" { "." } else { "/tmp" }
+    return BuildCasRoot { path: build_cas_canonical_root(fallback + "/kova-cache"), source: "fallback" }
+}
 
 pub fn build_cas_global_root(override: String, host_os: String) -> String {
-    if !build_str_eq(override, "") { return override }
-    let configured = unsafe { keel_env_get("KEEL_GLOBAL_CACHE_DIR") }
-    if !build_str_eq(configured, "") { return configured }
-    if build_str_eq(host_os, "windows") { let local = unsafe { keel_env_get("LOCALAPPDATA") }
-        if !build_str_eq(local, "") { return local + "/keel/cache" }
-    } else {
-        // XDG_CACHE_HOME is used on Linux, but not on macOS.
-        if build_str_eq(host_os, "linux") { let xdg = unsafe { keel_env_get("XDG_CACHE_HOME") }
-            if !build_str_eq(xdg, "") { return xdg + "/keel" }
-        }
-        let home_dir = unsafe { keel_env_get("HOME") }
-        if !build_str_eq(home_dir, "") { return home_dir + "/.cache/keel" }
-    }
-    let temporary = unsafe { keel_env_get("TMPDIR") }
-    return (if build_str_eq(temporary, "") { "/tmp" } else { temporary }) + "/keel-cache"
+    return build_cas_resolve_root(override, host_os).path
 }
 fn build_cas_path(digest: String) -> String { return "cas/" + build_str_slice(digest, 0, 2) + "/" + digest }
 fn build_cache_path(area: String, key: String) -> String { return area + "/" + build_str_slice(key, 0, 2) + "/" + key }
