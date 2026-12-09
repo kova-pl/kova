@@ -1,5 +1,6 @@
 """Run the verifier harness and the public coroutine regression cases."""
 
+import json
 import os
 from pathlib import Path
 import re
@@ -46,6 +47,29 @@ def harness(compiler, work):
     run(exe, HERE)
 
 
+def noop_verifier_gate(compiler, work, env, opt):
+    project = work / "noop"
+    (project / "src").mkdir(parents=True)
+    (project / "keel.mod").write_text('.{ name: "noop_gate", }\n', encoding="utf-8")
+    (project / "src" / "main.keel").write_text(
+        "package noop_gate\npub fn main() -> i64 { return 0 }\n", encoding="utf-8")
+    env = dict(env, KEEL_CACHE_ACCEL="1", KEEL_FRONTEND_CACHE="1", KEEL_NOOP_FASTPATH="1",
+               KEEL_NO_CACHE="0", KEEL_GLOBAL_CACHE_DIR=str(work / "noop-cache"),
+               KEEL_LOCAL_CACHE_DIR="", KOVA_LOCAL_CACHE_DIR="", CI="")
+    args = (compiler, "build", ".", f"-O{opt}", "--timings", "--format=json", "-o", "program")
+
+    def timings(setting, ci="", *flags):
+        result = run(*args, *flags, cwd=project, env=dict(env, KEEL_VERIFY_MIDEND=setting, CI=ci))
+        return json.loads(result.stdout.splitlines()[-1])
+
+    timings("0")
+    assert timings("0").get("noop_fastpath") is True
+    assert not timings("1").get("noop_fastpath")
+    assert not timings("", "true").get("noop_fastpath")
+    if opt == "0":
+        assert not timings("").get("noop_fastpath")
+
+
 def cached_callee(compiler, work, env):
     project = work / "incremental"
     (project / "src" / "leaf").mkdir(parents=True)
@@ -75,6 +99,7 @@ def public(compiler, work, opt):
     env = os.environ.copy()
     env.update(KEEL_SOURCE_ROOT=str(ROOT), KEEL_STD_DIR=str(ROOT / "std"), KOVA_STD_DIR=str(ROOT / "std"),
                KEEL_CGU_COUNT="1")
+    noop_verifier_gate(compiler, work, env, opt)
     flags = (f"-O{opt}", "--coro-mode=stackless")
     exe = work / ("program.exe" if os.name == "nt" else "program")
     source = FIXTURES / "coro_dual_entry.keel"
