@@ -1,6 +1,7 @@
 package kova_stage1
 
 import host_project_build
+import host_directory
 
 import host_platform
 
@@ -15,7 +16,7 @@ import annotations
 import kinds
 import rt_pkg_policy.{is_rt_package_name, rt_import_violation_reason}
 import opt.outline_tape_dag.{OutlineDeclKind, outline_source}
-import std.text.scan.{byte_slice}
+import std.text.scan.{byte_slice, contains}
 import std.collections.{Vec}
 
 struct ProgramLoader {
@@ -108,6 +109,10 @@ fn resolve_bundled_path(st: CompilerState, dir: String, suffix: String, project_
         return if hpb_std_reference_twin(path) { "" } else { path }
     }
     if str_eq(suffix, "std.kova") || str_eq(suffix, "std.keel") || str_eq(suffix, "std.bmeta") { return "" }
+    if str_starts_with(suffix, "core/") {
+        let source = host_source_root()
+        return if source == "" { "" } else { overlay_candidate(st, path_join(source, suffix)) }
+    }
     if str_starts_with(suffix, "rt/") {
         return resolve_logical_runtime_import(st, suffix, "")
     }
@@ -230,6 +235,11 @@ fn resolve_relative_import(st: CompilerState, project: i64, dir: String, root: S
 fn resolve_module_import(st: CompilerState, project: i64, dir: String, root: String,
                          first: String, name: String, relative: String, leaf: String) -> String {
     let x_package = first == "x" && name != first
+    // Bundled observable-runtime modules are distribution-owned. All other
+    // `core.*` imports keep the project-local precedence they had before the
+    // shared core sources were added to the compiler distribution.
+    let core_obs = first == "core" &&
+        (str_eq(name, "core.obs") || str_starts_with(name, "core.obs."))
     let project_root = if x_package && project != 0 { unsafe { host_project_root(project) } } else { "" }
     let local_x = project_root != "" && unsafe { host_project_x_dependency(project) } != 0
     let extensions = [".kova", ".keel", ".bmeta"]
@@ -239,9 +249,22 @@ fn resolve_module_import(st: CompilerState, project: i64, dir: String, root: Str
             if resolved != "" { return resolved }
         }
     }
+    if first == "core" && !core_obs {
+        // Probe every project-local spelling before consulting the bundled
+        // distribution so a local `.keel` cannot lose to a bundled `.kova`.
+        for extension in extensions {
+            let resolved = resolve_relative_import(st, project, dir, root, relative, leaf, extension)
+            if resolved != "" && !host_legacy_pin_blocks_source(project, resolved) { return resolved }
+        }
+        for extension in extensions {
+            let resolved = resolve_bundled_import(st, dir, relative, leaf, extension, "")
+            if resolved != "" && !host_legacy_pin_blocks_source(project, resolved) { return resolved }
+        }
+        return ""
+    }
     for extension in extensions {
         let mut resolved = ""
-        if first == "std" || first == "rt" || x_package {
+        if first == "std" || first == "rt" || core_obs || x_package {
             if first == "rt" { resolved = resolve_logical_runtime_import(st, relative, extension) }
             if resolved == "" { resolved = resolve_bundled_import(st, dir, relative, leaf, extension, project_root) }
         } else {
@@ -249,9 +272,6 @@ fn resolve_module_import(st: CompilerState, project: i64, dir: String, root: Str
                 resolved = resolve_logical_stage1_import(st, relative, extension)
             }
             if resolved == "" { resolved = resolve_relative_import(st, project, dir, root, relative, leaf, extension) }
-            if resolved == "" && first == "core" {
-                resolved = resolve_bundled_import(st, dir, relative, leaf, extension, "")
-            }
             if resolved == "" && name == "mem.mem" {
                 resolved = resolve_bundled_import(st, dir, "std/mem", "mem", extension, "")
             }
@@ -316,6 +336,9 @@ fn distribution_effect_module(file: String, package_name: String, entry: bool) -
     // Layered Wasm checks bundled standard modules as separate entry files.
     if str_starts_with(package_name, "std.") {
         return str_starts_with(file, path_join(distribution, "std") + "/")
+    }
+    if str_starts_with(package_name, "core.obs.") {
+        return str_starts_with(file, path_join(distribution, "core/obs") + "/")
     }
     if entry { return false }
     if is_rt_package_name(package_name) {
@@ -395,8 +418,7 @@ fn load_module_exports(st: CompilerState, loader: ProgramLoader, root: String, f
     if !from_stdin {
         if let Some(mappings) = loader.source_mappings {
             let virtual = hac_mapped_path(mappings, host_root_path(file))
-            let path = if str_starts_with(virtual, "@project/") { str_slice(virtual, 9, virtual.len) }
-                else if virtual != "" { virtual }
+            let path = if virtual != "" { virtual }
                 else { "@package/" + logical_name + "/" + path_basename(file) }
             let _record = st.kir_source_paths.insert(display, path)
         }
@@ -438,6 +460,9 @@ fn load_module_exports(st: CompilerState, loader: ProgramLoader, root: String, f
     let module = ivec_push(st.module_starts, start)
     let _package = svec_push(st.module_packages, package_name)
     let _attributes = ivec_push(st.module_package_attributes, attributes)
+    if attributes >= 0 && annotation_named(st, attributes, "qualified_imports") != 0 {
+        sym_index_insert(st.qualified_packages, package_name, module)
+    }
     // Source and metadata use the same distribution provenance. Decoded
     // annotations alone do not establish trust in a foreign declaration.
     if from_overlay == 0 && origin != 1 && distribution_effect_module(file, package_name, id == 0) {
@@ -465,15 +490,31 @@ fn load_module_exports(st: CompilerState, loader: ProgramLoader, root: String, f
         let mut name = first
         let mut relative = first
         let mut leaf = first
+        let bindings = svec_new()
+        let items = svec_new()
+        let mut selective = false
         while consume_kind(st, TOK_DOT) {
             if consume_kind(st, TOK_LBRACE) {
+                selective = true
                 while peek_kind(st) != TOK_RBRACE {
+                    if peek_kind(st) == TOK_STAR {
+                        report_error_at(st, import_pos, "E0152", "wildcard imports are not supported; import the package or list its types")
+                        return false
+                    }
                     let item = peek_text(st)
                     if !expect_kind(st, TOK_IDENT, "an imported item") {
                         return false
                     }
+                    let mut item = item
+                    let mut binding = item
+                    if consume_kind(st, TOK_DOT) {
+                        binding = peek_text(st)
+                        if !expect_kind(st, TOK_IDENT, "an enum constructor name") { return false }
+                        item = item + "." + binding
+                    }
                     if consume_kw(st, "as") {
                         let alias = peek_text(st)
+                        binding = alias
                         if !expect_kind(st, TOK_IDENT, "an imported item alias") { return false }
                         if str_eq(name, "std.err") && str_eq(item, "isolate") {
                             let _name = svec_push(st.isolate_alias_names, alias)
@@ -484,6 +525,8 @@ fn load_module_exports(st: CompilerState, loader: ProgramLoader, root: String, f
                         let _package = svec_push(st.annotation_import_packages, name)
                         let _module = ivec_push(st.annotation_import_modules, token_package(st, import_pos))
                     }
+                    let _binding = svec_push(bindings, binding)
+                    let _item = svec_push(items, item)
                     if !consume_kind(st, TOK_COMMA) {
                         break
                     }
@@ -492,6 +535,10 @@ fn load_module_exports(st: CompilerState, loader: ProgramLoader, root: String, f
                     return false
                 }
                 break
+            }
+            if peek_kind(st) == TOK_STAR {
+                report_error_at(st, import_pos, "E0152", "wildcard imports are not supported; import the package or list its types")
+                return false
             }
             leaf = peek_text(st)
             if !expect_kind(st, TOK_IDENT, "an identifier in the import path") {
@@ -506,6 +553,10 @@ fn load_module_exports(st: CompilerState, loader: ProgramLoader, root: String, f
                 return false
             }
             alias = token_text(st, cur_pos(st) - 1)
+        }
+        if !selective {
+            let _binding = svec_push(bindings, if alias == "" { leaf } else { alias })
+            let _item = svec_push(items, "")
         }
         let import_end = cur_pos(st)
         skip_semis(st)
@@ -526,6 +577,7 @@ fn load_module_exports(st: CompilerState, loader: ProgramLoader, root: String, f
             }
         }
         let resolved = resolve_module_import(st, project, dir, root, first, name, relative, leaf)
+        let mut owner = name
         if str_eq(resolved, "") {
             if !has_virtual_import(name) {
                 report_error_at(st, import_pos, "E0151", "cannot resolve imported module `" + name + "`")
@@ -545,6 +597,14 @@ fn load_module_exports(st: CompilerState, loader: ProgramLoader, root: String, f
                 report_error_at(st, import_pos, "E0150", "cyclic import detected for module `" + name + "` (" + path_relative(root, resolved) + ")")
                 return false
             }
+            let imported = ivec_get(loaded, find_indexed_loaded_path(path_index, paths, resolved)) - 2
+            if imported >= 0 { owner = svec_get(st.module_packages, imported) }
+        }
+        let mut binding = 0
+        while binding < svec_len(bindings) {
+            st.package_imports.push(PackageImport { module: module, position: import_pos, end: import_end,
+                owner: owner, path: name, binding: svec_get(bindings, binding), item: svec_get(items, binding) })
+            binding += 1
         }
         if snapshot != 0 {
             svec_set(ivec_get(snapshot, 4), svec_len(ivec_get(snapshot, 4)) - 1, resolved)
@@ -557,7 +617,7 @@ fn load_module_exports(st: CompilerState, loader: ProgramLoader, root: String, f
                                 ivec_get(st.tok_offsets, cur_pos(st)))
         unsafe { host_frontend_record_imports(st.frontend, file, display, imports) }
     }
-    ivec_set(loaded, id, 1)
+    ivec_set(loaded, id, module + 2)
     return true
 }
 
@@ -586,7 +646,7 @@ fn load_program(st: CompilerState, entry: String, starts: i64, project: i64) -> 
     // Diagnostics use the entry's directory. KIR source records use the
     // project and toolchain roots so they can be reused from another checkout.
     let root = if from_stdin { unsafe { keel_path_realpath(".") } } else { path_dirname(file) }
-    if read_state_cell(st.emit_kir_locs) != 1 {
+    if read_state_cell(st.emit_kir_locs) != 1 && !st.emit_cgu_sources {
         return load_program_sources(st, file, starts, project, root, from_stdin, None)
     }
     let project_root = host_project_root(project)
@@ -618,6 +678,7 @@ fn load_program_sources(st: CompilerState, file: String, starts: i64, project: i
         !load_module(st, loader, root, file, logical_name) {
         return false
     }
+    if !from_stdin && !load_package_siblings(st, loader, root) { return false }
     let eprintln_call: i64 = unqualified_call_token(st, "eprintln")
     if eprintln_call >= 0 && !load_implicit_module(st, loader, root, "std/io", "io", "std.io") {
         report_error_at(st, eprintln_call, "E0151", "`eprintln` requires the bundled std.io module")
@@ -639,6 +700,101 @@ fn load_program_sources(st: CompilerState, file: String, starts: i64, project: i
         return false
     }
     return true
+}
+
+fn source_package_header(st: CompilerState, source: String, file: String, require_qualified: bool) -> String {
+    lex_source(st, source, file)
+    skip_semis(st)
+    let mut qualified = false
+    if peek_kind(st) == TOK_AT && package_prefix(st) {
+        while consume_kind(st, TOK_AT) {
+            if annotation_name(read_annotation(st)) == "qualified_imports" { qualified = true }
+        }
+    }
+    if require_qualified && !qualified { return "" }
+    if !consume_kw(st, "package") || peek_kind(st) != TOK_IDENT { return "" }
+    let mut name = peek_text(st)
+    advance(st)
+    while consume_kind(st, TOK_DOT) && peek_kind(st) == TOK_IDENT {
+        name = name + "." + peek_text(st)
+        advance(st)
+    }
+    return name
+}
+
+fn load_package_siblings(st: CompilerState, loader: ProgramLoader, root: String) -> bool {
+    let paths = loader.paths
+    let loaded = loader.loaded
+    let project = loader.project
+    let index = loader.path_index
+    let seen = sym_index_new()
+    let mut id = 0
+    while id < svec_len(paths) {
+        let file = svec_get(paths, id)
+        let module = ivec_get(loaded, id) - 2
+        id += 1
+        if module < 0 || source_has_extension(file, ".bmeta") ||
+            (module != 0 && !qualified_package(st, module)) { continue }
+        if module == 0 && !qualified_package(st, module) {
+            set_pos(st, ivec_get(st.module_starts, module))
+            skip_semis(st)
+            if !package_prefix(st) { continue }
+        }
+        let owner = svec_get(st.module_packages, module)
+        let directory = path_dirname(file)
+        let key = directory + ":" + owner
+        if sym_index_find(seen, key) >= 0 { continue }
+        sym_index_insert(seen, key, 0)
+        let names = Vec[String].new()
+        defer names.destroy()
+        hps_list_names(directory, names) catch error {
+            if !qualified_package(st, module) { continue }
+            report_error(st, "E0151", path_relative(root, file), 1, 1, error)
+            return false
+        }
+        if !qualified_package(st, module) {
+            // A directly checked sibling may lack the annotation on the
+            // package entry file. Discover that entry before loading siblings.
+            for name in names {
+                let candidate = package_sibling_path(st, project, directory, name, index, paths)
+                if candidate == "" { continue }
+                let source = host_read_source(candidate)
+                if !contains(source, "qualified_imports") { continue }
+                let probe = st_new(false)
+                write_state_cell(probe.suppress_diagnostics, 1)
+                if source_package_header(probe, source, candidate, true) == owner {
+                    if !load_package_sibling(st, loader, root, file, candidate, owner) { return false }
+                    if qualified_package(st, module) { break }
+                }
+            }
+        }
+        if !qualified_package(st, module) { continue }
+        for name in names {
+            let sibling = package_sibling_path(st, project, directory, name, index, paths)
+            if sibling == "" { continue }
+            let probe = st_new(false)
+            write_state_cell(probe.suppress_diagnostics, 1)
+            let source = host_read_source(sibling)
+            if source_package_header(probe, source, sibling, false) != owner { continue }
+            if !load_package_sibling(st, loader, root, file, sibling, owner) { return false }
+        }
+    }
+    return true
+}
+
+fn package_sibling_path(st: CompilerState, project: i64, directory: String, name: String,
+                        index: i64, paths: i64) -> String {
+    if !source_has_extension(name, ".keel") && !source_has_extension(name, ".kova") { return "" }
+    let sibling = source_candidate(st, project, path_join(directory, name), directory)
+    return if sibling == "" || find_indexed_loaded_path(index, paths, sibling) >= 0 { "" } else { sibling }
+}
+
+fn load_package_sibling(st: CompilerState, loader: ProgramLoader, root: String, file: String,
+                        sibling: String, owner: String) -> bool {
+    if read_state_cell(st.frontend_caching) != 0 {
+        host_frontend_record_dependency(st.frontend, file, sibling)
+    }
+    return load_module(st, loader, root, sibling, owner)
 }
 
 fn load_derive_module(st: CompilerState, loader: ProgramLoader, root: String, token: i64, recipe: String,

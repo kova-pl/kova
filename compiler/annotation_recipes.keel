@@ -421,6 +421,26 @@ fn recipe_module(st: CompilerState, source: String, file: String, owner: String)
     return start
 }
 
+fn recipe_type_name(st: CompilerState, ty: i64) -> String {
+    let pos = ivec_get(aggregate_entry(st, ty), 0)
+    return if qualified_package(st, token_package(st, pos)) { token_text(st, pos) }
+        else { aggregate_name(st, ty) }
+}
+
+fn recipe_module_imports(st: CompilerState, original: i64, generated: i64) {
+    let count = st.package_imports.len()
+    for i in 0..count {
+        let binding = st.package_imports.index_get(i)
+        if binding.module == original {
+            let index = st.package_imports.len()
+            st.package_imports.push(PackageImport { module: generated, position: binding.position,
+                end: binding.end, owner: binding.owner, path: binding.path, binding: binding.binding,
+                item: binding.item })
+            sym_index_insert(st.package_import_index, package_import_key(generated, binding.binding), index)
+        }
+    }
+}
+
 fn install_format_trait(st: CompilerState, starts: i64, pos: i64, name: String, method: String) {
     if lookup_trait(st, name) >= 0 { return }
     if lookup_aggregate(st, name) >= 0 || lookup_type_alias(st, name) != 0 {
@@ -571,14 +591,14 @@ fn append_format_impl(st: CompilerState, ty: i64, pos: i64, name: String, method
         report_error_at(st, pos, "E0827", "derive requires `" + name + "." + method + "(self) -> String`")
         return
     }
-    buf_push_str(impls, "impl " + name + " for " + aggregate_name(st, ty) + " { pub fn " + method +
+    buf_push_str(impls, "impl " + name + " for " + recipe_type_name(st, ty) + " { pub fn " + method +
         "(self) -> String {\n" + value + " } }\n")
 }
 
 fn recipes_derive(st: CompilerState, ty: i64, body: i64, impls: i64, methods: i64) {
     let pos: i64 = ivec_get(aggregate_entry(st, ty), 0)
     let records: i64 = annotations_at(st, pos - 1)
-    let typename: String = aggregate_name(st, ty)
+    let typename: String = recipe_type_name(st, ty)
     let mut i: i64 = 0
     while i < ivec_len(records) {
         let record: i64 = ivec_get(records, i)
@@ -650,13 +670,15 @@ fn generate_recipes(st: CompilerState) {
             }
             recipes_derive(st, ty, body, impls, methods)
             if svec_len(methods) > 0 && error_count(st) == before {
-                let name: String = aggregate_name(st, ty)
+                let name: String = recipe_type_name(st, ty)
                 let mut source: String = "impl " + name + " {\n" + buf_as_str(body) + "}\n" + buf_as_str(impls)
                 if lookup_fn(st, "keel_str_byte_len") < 0 && source_mentions_length(source) {
                     source = "extern \"c\" fn keel_str_byte_len(s: String) -> i64;\n" + source
                 }
                 let file: String = svec_get(st.tok_files, pos)
+                let original = token_package(st, pos)
                 let start: i64 = recipe_module(st, source, file + " (derived " + name + ")", package_name(st, pos))
+                if qualified_package(st, original) { recipe_module_imports(st, original, token_package(st, start)) }
                 collect_signatures(st, start, ivec_new())
             }
         } else if (kind == 1 || kind == 2 || kind == 3) && pos >= 0 &&

@@ -4,7 +4,7 @@ import llvm_kir_types
 import llvm_kir_module
 import llvm_ir_analysis.{LiaSuspendFunction, lia_analyze_suspend_calls, lia_is_suspend_primitive, lia_suspend_effects_destroy}
 import state
-import std.collections.{HashSet, Vec}
+import std.collections.{HashMap, HashSet, Vec}
 import std.fmt.{fmt_i64}
 import std.text.{contains}
 
@@ -20,6 +20,7 @@ struct KirBorrowFlow {
     kir: LkpModule,
     short: Vec[bool],
     may_suspend: HashSet[String],
+    invoke_targets: HashMap[i64, String],
     nodes: Vec[KirBorrowNode],
     scoped_values: HashSet[i64],
     scoped_bindings: HashSet[String],
@@ -221,8 +222,65 @@ fn kir_borrow_loop(flow: KirBorrowFlow, node: LkpInst, next: i64) -> i64 {
     return kir_borrow_operand(flow, node.operands.index_get(0), end)
 }
 
-fn kir_borrow_indirect_suspend(opcode: String) -> bool {
-    return opcode == "INVOKE" || opcode == "dyn_call"
+fn kir_borrow_closure_target(node: LkpInst) -> String {
+    return if node.opcode == "CLOSURE" { node.operands.index_get(1).text } else { "" }
+}
+
+fn kir_borrow_invoke_targets(kir: LkpModule) -> HashMap[i64, String] {
+    let targets = HashMap[i64, String].new()
+    if kir.version != 2 { return targets }
+    let bodies = HashSet[String].create()
+    let locals = HashMap[String, String].new()
+    let invokes = Vec[i64].new()
+    defer { bodies.destroy(); locals.destroy(); invokes.destroy() }
+    for fnc in kir.functions {
+        if !fnc.is_extern { let _added = bodies.insert(fnc.signature.name) }
+    }
+    for id in 0..kir.instructions.len() {
+        let node = kir.instructions.index_get(id)
+        if node.opcode == "INVOKE" { invokes.push(id) }
+        if node.opcode == "LET" || node.opcode == "let" {
+            let target = kir_borrow_closure_target(kir.instructions.index_get(node.operands.index_get(1).index))
+            if bodies.contains(target) {
+                let _added = locals.insert(node.operands.index_get(2).text, target)
+            }
+        }
+    }
+    if !locals.is_empty() {
+        // KIR gives each local a unique binding name. Keep only closures
+        // whose bindings are used exclusively as callees, so a write or an
+        // address taken anywhere in the body invalidates the proof.
+        for node in kir.instructions {
+            if node.opcode == "var" { continue }
+            for index in 0..node.operands.len() {
+                if index == 0 && (node.opcode == "INVOKE" || node.opcode == "INVOKE_NOSUSPEND") { continue }
+                let operand = node.operands.index_get(index)
+                if operand.kind == "expr" {
+                    let value = kir.instructions.index_get(operand.index)
+                    if value.opcode == "var" { let _removed = locals.remove(value.operands.index_get(0).text) }
+                } else if operand.kind == "binding" && node.opcode != "LET" && node.opcode != "let" {
+                    let _removed = locals.remove(operand.text)
+                }
+            }
+        }
+    }
+    for id in invokes {
+        let node = kir.instructions.index_get(id)
+        let value = kir.instructions.index_get(node.operands.index_get(0).index)
+        let target = if value.opcode == "var" { locals.get(value.operands.index_get(0).text) ?? "" }
+            else { kir_borrow_closure_target(value) }
+        if bodies.contains(target) { let _added = targets.insert(id, target) }
+    }
+    return targets
+}
+
+fn kir_borrow_callee(node: LkpInst, id: i64, invoke_targets: HashMap[i64, String]) -> String {
+    if node.opcode == "call" { return node.operands.index_get(0).text }
+    return if node.opcode == "INVOKE" { invoke_targets.get(id) ?? "" } else { "" }
+}
+
+fn kir_borrow_unknown_suspend(opcode: String, callee: String) -> bool {
+    return (opcode == "INVOKE" && callee == "") || opcode == "dyn_call"
 }
 
 fn kir_borrow_inst(flow: KirBorrowFlow, id: i64, next: i64, cleanup: bool) -> i64 {
@@ -233,8 +291,8 @@ fn kir_borrow_inst(flow: KirBorrowFlow, id: i64, next: i64, cleanup: bool) -> i6
         return kir_borrow_loop(flow, node, next)
     }
     let assigning = key == "SET" || key == "set"
-    let callee = if key == "call" { node.operands.index_get(0).text } else { "" }
-    let suspends = kir_borrow_indirect_suspend(key) || lia_is_suspend_primitive(callee) || flow.may_suspend.contains(callee)
+    let callee = kir_borrow_callee(node, id, flow.invoke_targets)
+    let suspends = kir_borrow_unknown_suspend(key, callee) || lia_is_suspend_primitive(callee) || flow.may_suspend.contains(callee)
     let mut after = next
     if key == "RET" || key == "ret" || key == "MUST_TAIL_CALL" || key == "must_tail_call" ||
         (key == "call" && node.operands.index_get(0).text == "keel_trap") { after = -1 }
@@ -357,6 +415,8 @@ fn kir_verify_line_borrows(st: CompilerState, forms: Vec[String], fallback: Stri
 fn kir_verify_borrow_module(st: CompilerState, kir: LkpModule, fallback: String) -> bool {
     let short = kir_borrow_types(st, kir)
     defer short.destroy()
+    let invoke_targets = kir_borrow_invoke_targets(kir)
+    defer invoke_targets.destroy()
     let graph = Vec[LiaSuspendFunction].new()
     defer {
         for fnc in graph { fnc.callees.destroy() }
@@ -367,8 +427,9 @@ fn kir_verify_borrow_module(st: CompilerState, kir: LkpModule, fallback: String)
         let mut annotated = fnc.suspension == "may_suspend"
         for i in fnc.instruction_start..fnc.instruction_end {
             let inst = kir.instructions.index_get(i)
-            if inst.opcode == "call" { calls.push(inst.operands.index_get(0).text) }
-            annotated = annotated || kir_borrow_indirect_suspend(inst.opcode)
+            let callee = kir_borrow_callee(inst, i, invoke_targets)
+            if callee != "" { calls.push(callee) }
+            annotated = annotated || kir_borrow_unknown_suspend(inst.opcode, callee)
         }
         graph.push(LiaSuspendFunction { name: fnc.signature.name, is_declaration: fnc.is_extern,
             annotated: annotated, callees: calls })
@@ -392,7 +453,7 @@ fn kir_verify_borrow_module(st: CompilerState, kir: LkpModule, fallback: String)
             scoped_bindings.destroy()
         }
         let flow = KirBorrowFlow { kir: kir, short: short, may_suspend: effects.may_suspend, nodes: nodes,
-            scoped_values: scoped_values, scoped_bindings: scoped_bindings }
+            invoke_targets: invoke_targets, scoped_values: scoped_values, scoped_bindings: scoped_bindings }
         kir_borrow_scoped_propagate(flow, fnc)
         let entry = kir_borrow_block(flow, fnc.body, -1)
         if let Some(location) = kir_borrow_live(flow, entry) {

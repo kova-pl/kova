@@ -322,13 +322,19 @@ class KovaDepfileConfigurationTest(unittest.TestCase):
         )
 
         runtime = cmake.split("foreach(piece IN ITEMS", 1)[1].split("endforeach()", 1)[0]
-        self.assertIn('set(source_deps ${_kova_rt_sources} "${_kova_rt_source_manifest}")', runtime)
-        self.assertIn('set(source_deps "${piece}" "${_keel_rewrite_depfile}")', runtime)
+        self.assertIn(
+            'set(source_deps ${_kova_rt_sources} "${_kova_rt_source_manifest}" "${_keel_runtime-core_cache_manifest}")',
+            runtime,
+        )
+        self.assertIn(
+            'set(source_deps "${piece}" "${_keel_rewrite_depfile}" "${_keel_runtime-core_cache_manifest}")',
+            runtime,
+        )
         self.assertIn("${_kova_rt_source_membership_args}", runtime)
         self.assertIn("${rewrite}", runtime)
         runtime_depends = " ".join(runtime.split())
         self.assertIn(
-            'DEPENDS "${_keel_stage1_exe}" "${_keel_backend_rsp}" '
+            'DEPENDS "${_keel_runtime_compiler}" "${_keel_backend_rsp}" '
             '${_keel_prebuilt_backend_inputs} ${_keel_stage1_dll} ${source_deps}',
             runtime_depends,
         )

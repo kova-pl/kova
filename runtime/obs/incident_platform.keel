@@ -1,0 +1,183 @@
+//! Zero-allocation pre-reserved incident bundle sink, `256 KiB` budget gate, `FatalPacketV1`,
+//! and truthful fatal/exit recovery classification (KOV-399).
+//!
+//! Strictly `@no_alloc @no_suspend` in `rt.obs.incident_platform`: consumes pre-reserved `mmap` /
+//! `VirtualAlloc` buffers and raw atomic durability syscalls (`openat/write/fsync/renameat` or
+//! `FlushFileBuffers/MoveFileExW`) with zero C signal handlers and zero business-thread blocking.
+
+package rt.obs.incident_platform
+
+import rt.sys.mod.{HostOsKind, SysResult, sys_err}
+import rt.sys.windows.{classify_veh_fatal_exception, win_flush_and_atomic_replace}
+
+@repr(.u8)
+pub enum ExitRecoveryClass {
+    RunningSnapshot,
+    NormalExit,
+    FatalPacket,
+    PostExitSharedRetention,
+    Unsupported,
+}
+
+@repr(.c)
+pub struct FatalPacketV1 {
+    pub magic: u32,
+    pub version: u16,
+    pub signal_or_veh_code: u32,
+    pub reserved_u16: u16,
+    pub incarnation_hash: u64,
+    pub build_id_hash: u64,
+    pub active_epoch_id: u64,
+    pub crash_mono_ns: u64,
+    pub last_committed_ring_seq: u64,
+    pub dropped_ring_events: u64,
+    pub fault_pc_or_site: u64,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn fatal_packet_magic_v1() -> u32 {
+    // ASCII "KFAT" = 0x4B464154
+    return 0x4B464154 as u32
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn classify_exit_recovery_mode(
+    process_alive: bool,
+    graceful_shutdown: bool,
+    unmaskable_kill_or_powerloss: bool,
+    fatal_packet_persisted: bool,
+    shared_retention_mapped: bool,
+) -> ExitRecoveryClass {
+    if process_alive {
+        return ExitRecoveryClass.RunningSnapshot
+    }
+    // SIGKILL (9) / power loss / private unmapped memory after exit can NEVER be recovered in full.
+    if unmaskable_kill_or_powerloss {
+        if shared_retention_mapped {
+            return ExitRecoveryClass.PostExitSharedRetention
+        }
+        return ExitRecoveryClass.Unsupported
+    }
+    if graceful_shutdown {
+        return ExitRecoveryClass.NormalExit
+    }
+    if fatal_packet_persisted {
+        return ExitRecoveryClass.FatalPacket
+    }
+    if shared_retention_mapped {
+        return ExitRecoveryClass.PostExitSharedRetention
+    }
+    return ExitRecoveryClass.Unsupported
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn build_fatal_packet_v1(
+    signal_or_veh_code: u32,
+    incarnation_hash: u64,
+    build_id_hash: u64,
+    active_epoch_id: u64,
+    crash_mono_ns: u64,
+    last_committed_seq: u64,
+    dropped_ring_events: u64,
+    fault_pc_or_site: u64,
+) -> FatalPacketV1 {
+    return FatalPacketV1 {
+        magic: fatal_packet_magic_v1(),
+        version: 1 as u16,
+        signal_or_veh_code: signal_or_veh_code,
+        reserved_u16: 0 as u16,
+        incarnation_hash: incarnation_hash,
+        build_id_hash: build_id_hash,
+        active_epoch_id: active_epoch_id,
+        crash_mono_ns: crash_mono_ns,
+        last_committed_ring_seq: last_committed_seq,
+        dropped_ring_events: dropped_ring_events,
+        fault_pc_or_site: fault_pc_or_site,
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn should_emit_win64_veh_fatal_packet(exception_code: u32) -> bool {
+    return classify_veh_fatal_exception(exception_code)
+}
+
+@no_alloc
+@no_suspend
+pub fn flush_win32_reserved_bundle_handle(
+    os: HostOsKind,
+    tmp_handle: isize,
+    tmp_path_utf16_addr: usize,
+    dst_path_utf16_addr: usize,
+) -> SysResult {
+    return match os {
+        HostOsKind.Windows => {
+            win_flush_and_atomic_replace(tmp_handle, tmp_path_utf16_addr, dst_path_utf16_addr)
+        }
+        _ => sys_err(95 as i32),
+    }
+}
+
+
+// ClockCap / RngCap & `@invariant` (KOV-1325-ext): DST-enriched `FatalPacketV1` written directly
+// into OOB `MAP_SHARED` memory on scalar `@invariant` violation so 1-command local replay reproduces
+// silent state-machine corruption with exact `build_id_hash`, `chaos_seed`, `transcript_hash`, and `active_site_id`.
+@repr(.c)
+pub struct DstFatalPacketV1 {
+    pub base: FatalPacketV1,
+    pub active_site_id: u32,
+    pub opt_level: u8,
+    pub lto_mode: u8,
+    pub sanitizer_mask: u8,
+    pub reserved_pad: u8,
+    pub chaos_seed: u64,
+    pub transcript_hash: u64,
+    pub invariant_lhs: u64,
+    pub invariant_rhs: u64,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn build_dst_invariant_fatal_packet_v1(
+    build_id_hash: u64,
+    active_epoch_id: u64,
+    crash_mono_ns: u64,
+    last_committed_seq: u64,
+    dropped_ring_events: u64,
+    active_site_id: u32,
+    opt_level: u8,
+    chaos_seed: u64,
+    transcript_hash: u64,
+    lhs_val: u64,
+    rhs_val: u64,
+) -> DstFatalPacketV1 {
+    return DstFatalPacketV1 {
+        base: build_fatal_packet_v1(
+            102 as u32,
+            chaos_seed ^ transcript_hash,
+            build_id_hash,
+            active_epoch_id,
+            crash_mono_ns,
+            last_committed_seq,
+            dropped_ring_events,
+            active_site_id as u64,
+        ),
+        active_site_id: active_site_id,
+        opt_level: opt_level,
+        lto_mode: 0 as u8,
+        sanitizer_mask: 0 as u8,
+        reserved_pad: 0 as u8,
+        chaos_seed: chaos_seed,
+        transcript_hash: transcript_hash,
+        invariant_lhs: lhs_val,
+        invariant_rhs: rhs_val,
+    }
+}

@@ -15,8 +15,9 @@ fn read_supertraits(st: CompilerState, trait_ty: i64, store: bool) -> bool {
         let pos = cur_pos(st)
         let name = peek_text(st)
         if !expect_kind(st, TOK_IDENT, "a supertrait name") { return false }
+        let target = resolve_package_type_name(st, pos, name)
         if store {
-            let bound = lookup_trait(st, name)
+            let bound = lookup_trait(st, target)
             if bound < 0 {
                 report_error_at(st, pos, "E0202", f"unknown supertrait `{name}`")
             } else {
@@ -323,14 +324,8 @@ fn dyn_impl_bounds(st: CompilerState, entry: i64, owner: i64) -> bool {
             set_pos(st, parameter + 2)
             let mut more = true
             while valid && more {
-                let mut name = peek_text(st)
-                advance(st)
-                while consume_kind(st, TOK_DOT) {
-                    name = peek_text(st)
-                    advance(st)
-                }
-                if peek_kind(st) == TOK_LBRACKET { skip_type_arguments(st) }
-                valid = implements_trait(st, lookup_trait(st, name), argument)
+                let (_name, trait_ty) = parse_trait_bound(st, true)
+                valid = implements_trait(st, trait_ty, argument)
                 more = consume_kind(st, TOK_PLUS)
             }
         }
@@ -454,7 +449,10 @@ fn coerce_dyn(st: CompilerState, pos: i64, dyn_ty: i64, actual: i64, value: Stri
             receiver = f"(struct {name} inner={value})"
         }
     }
-    if ivec_len(member_types(st, dyn_ty)) > 1 || !is_struct_type(st, owner) {
+    // Source impls emit ordinary struct tables during impl processing.
+    // Metadata impls have signatures only, so build their tables on demand.
+    if ivec_len(member_types(st, dyn_ty)) > 1 || !is_struct_type(st, owner) ||
+        metadata_declaration(st, ivec_get(concrete, 0)) {
         require_dyn_vtable(st, dyn_ty, owner)
     }
     set_last_ty(st, dyn_ty)
@@ -488,6 +486,7 @@ fn emit_dyn_contracts(st: CompilerState) {
             }
             i += 1
         }
+        emit_cgu_owner(st, "type", dyn_contract_name(st, dyn_ty), pos)
         emit_line(st, f"{buf_as_str(line)} ]")
         entry += 1
     }
@@ -532,7 +531,11 @@ fn emit_dyn_vtables(st: CompilerState) {
         let boxed = !is_struct_type(st, owner)
         if boxed { emit_dyn_box(st, owner, wrapper) }
         let names = member_names(st, trait_ty)
-        let mut table = f"VTABLE $vtable.{contract}.{wrapper} {contract} {wrapper} ["
+        let implementation = lookup_trait_impl(st, trait_ty, owner)
+        let imported = implementation != 0 && metadata_declaration(st, ivec_get(implementation, 0))
+        let prefix = if imported { "$vtable.import." } else { "$vtable." }
+        let table_name = f"{prefix}{contract}.{wrapper}"
+        let mut table = f"VTABLE {table_name} {contract} {wrapper} ["
         let mut j = 0
         while j < svec_len(names) {
             let method = svec_get(names, j)
@@ -552,6 +555,9 @@ fn emit_dyn_vtables(st: CompilerState) {
                 table = f"{table} {dyn_method_target(signature, target)}"
             }
             j += 1
+        }
+        if st.emit_cgu_sources {
+            if implementation != 0 { emit_cgu_owner(st, "vtable", table_name, ivec_get(implementation, 0)) }
         }
         emit_line(st, f"{table} ]")
         i += 1
@@ -692,6 +698,6 @@ fn emit_dyn_mut_method(st: CompilerState, name: String, owner: i64, types: i64, 
         i += 1
     }
     emit_line(st, signature)
-    emit_line(st, f"EXPR (with_expr void none {rewrite_dyn_receiver(st, receiver, kir_block(body, ""))})")
+    emit_line(st, cgu_helper_annotation(st) + f"EXPR (with_expr void none {rewrite_dyn_receiver(st, receiver, kir_block(body, ""))})")
     emit_line(st, "ENDFN")
 }

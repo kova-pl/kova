@@ -55,11 +55,11 @@ def exercise(compiler: Path, root: Path) -> None:
     manifest = workspace / "keel.mod"
     manifest.write_text(MANIFEST, encoding="utf-8")
     (sources / "main.keel").write_text(
-        'package warm_noop\nimport leaf\npub fn main() -> i64 { message(); return 0 }\n',
+        'package warm_noop\nimport leaf\n@io\npub fn main() -> i64 { message(); return 0 }\n',
         encoding="utf-8",
     )
     source = leaf / "leaf.keel"
-    source.write_text('package leaf\npub fn message() { println("one") }\n', encoding="utf-8")
+    source.write_text('package leaf\n@io\npub fn message() { println("one") }\n', encoding="utf-8")
     output = workspace / ("program.exe" if os.name == "nt" else "program")
     cache = root / "cache"
     env = dict(
@@ -219,7 +219,7 @@ def exercise(compiler: Path, root: Path) -> None:
         checked_run([cc, "-c", native, "-o", native_object])
         (sources / "main.keel").write_text(
             'package warm_noop\nextern "C" fn native_marker() -> i64\n'
-            'pub fn main() -> i64 { return unsafe { native_marker() } - 1 }\n',
+            '@io\npub fn main() -> i64 { return unsafe { native_marker() } - 1 }\n',
             encoding="utf-8",
         )
         # One linker argument per option, as in the regular driver.
@@ -239,7 +239,7 @@ def exercise(compiler: Path, root: Path) -> None:
         library = root / "marker.lib"
         (sources / "main.keel").write_text(
             'package warm_noop\nextern "C" fn native_marker() -> i64\n'
-            'pub fn main() -> i64 { return unsafe { native_marker() } - 1 }\n',
+            '@io\npub fn main() -> i64 { return unsafe { native_marker() } - 1 }\n',
             encoding="utf-8",
         )
 

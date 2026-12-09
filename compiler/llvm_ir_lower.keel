@@ -297,6 +297,7 @@ fn lil_backend_build(backend: LilBackend, kir: String, output: String,
     lil_reset(backend)
     let configured = lil_configured_cgus() catch message { return lil_backend_status(1, message) }
     let target_kind = lil_target_kind(options.target)
+    let mode = lil_cgu_mode(options, target_kind, configured) catch message { return lil_backend_status(1, message) }
     if output == "" || (kind <= 2 && target_kind != 1) || (kind >= 3 && target_kind == 1) {
         return lil_backend_status(1, "backend output path and target must match the link mode")
     }
@@ -338,13 +339,15 @@ fn lil_backend_build(backend: LilBackend, kir: String, output: String,
     defer { if let Some(opened) = pinned { build_cas_close(opened) } }
     if pinned.is_none() { cache.root = ""; cache.fingerprint = "" }
     if cache.fingerprint != "" && options.self_link { cache.fingerprint = cache.fingerprint + "\nself-link" }
+    if cache.fingerprint != "" && mode != "" { cache.fingerprint = cache.fingerprint + "\ncgu-mode=" + mode }
     let dwarf = !release && cache.root != "" && target_kind == 1 && unsafe { keel_rt_host_os() } == "linux" &&
         lazy_dwarf_cgu_mode(unsafe { keel_env_get("KOVA_COMPILER_DEV") }) == "split-dwarf"
     let mut manifest = ""
     if cache.root != "" && !options.require_materialization {
         if let Some(access) = services {
             manifest = access.manifest_key(cache.fingerprint, requested, options.retain_debug_object, kir)
-            let limit = if requested >= 2 { requested } else if target_kind == 1 { 8 } else { 16 }
+            let limit = if mode == "per-module" { 16384 }
+                else if requested >= 2 { requested } else if target_kind == 1 { 8 } else { 16 }
             if let Some(objects) = access.manifest_lookup(cache.root, manifest, limit, dwarf) {
                 defer objects.destroy()
                 if let Ok(_) = lil_link_objects(backend, cgu, kind, output, options, objects, storage) {
@@ -363,7 +366,9 @@ fn lil_backend_build(backend: LilBackend, kir: String, output: String,
     }
     defer lkp_free_module(parsed)
     lil_tick(backend, 0, parse_start)
-    let count = if requested == 0 && target_kind == 1 { lil_auto_cgus(parsed, release) } else { requested }
+    let count = if requested < 0 || mode == "per-module" { requested }
+        else if mode == "consistent-hash" && requested == 0 { 8 }
+        else if requested == 0 && target_kind == 1 { lil_auto_cgus(parsed, release) } else { requested }
     let coff_executable = kind == 1 && contains(cgu.target.triple, "-windows-")
     let legacy_spawn = lis_coro_mode_enables_stackless(coro, options.opt_level, false)
     let needs_coroutines = lil_needs_coro_module(parsed, legacy_spawn, options.opt_level != 0)
@@ -372,15 +377,16 @@ fn lil_backend_build(backend: LilBackend, kir: String, output: String,
         lkp_coro_groups(parsed, legacy_spawn)
     } else { None }
     defer { if let Some(affinity) = groups { affinity.destroy() } }
-    if shardable && count != 1 && (!needs_coroutines || groups.is_some()) {
+    if shardable && (count != 1 || mode == "per-module") && (!needs_coroutines || groups.is_some()) {
         // Self-links can afford repartitioning after a body edit in exchange
         // for balanced large functions. Other builds retain cache affinity.
-        let shards = lkp_partition_cgus(parsed, count, LkpCguOptions {
+        let fallback_count = if count == 0 && target_kind == 1 { lil_auto_cgus(parsed, release) } else { count }
+        let shards = lkp_partition_cgus(parsed, fallback_count, LkpCguOptions {
             shared_library: kind == 2, fingerprint: cache.fingerprint,
-            balance_bodies: options.self_link, release_nonlto: release, coro_groups: groups,
+            balance_bodies: options.self_link && mode == "", release_nonlto: release, coro_groups: groups, mode: mode,
         })
         defer lkp_free_shards(shards)
-        if shards.len() > 1 {
+        if shards.len() > 1 || (mode == "per-module" && shards.index_get(0).module_partition) {
             let result = lil_link_shards(backend, cgu, kind, output, options, parsed, kir, shards, storage,
                 services, cache, manifest, dwarf)
             // COFF resolves references before discarding dead sections. A

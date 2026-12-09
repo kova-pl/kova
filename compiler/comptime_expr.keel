@@ -9,12 +9,16 @@ import target_layout
 
 fn comptime_constant_named_at(st: CompilerState, name: String, pos: i64) -> i64 {
     let owner: i64 = token_package(st, pos)
+    let canonical = str_starts_with(name, "$pkg.")
     let mut fallback: i64 = 0
     let mut i: i64 = 0
     while i < ivec_len(st.comptime_constants) {
         let constant: i64 = ivec_get(st.comptime_constants, i)
-        if str_eq(token_text(st, ivec_get(constant, 0)), name) {
-            if same_package(st, token_package(st, ivec_get(constant, 0)), owner) { return constant }
+        let declaration = ivec_get(constant, 0)
+        let raw = token_text(st, declaration)
+        if canonical && package_symbol(package_name(st, declaration), raw) == name { return constant }
+        if !canonical && raw == name {
+            if same_package(st, token_package(st, declaration), owner) { return constant }
             if fallback == 0 { fallback = constant }
         }
         i += 1
@@ -54,6 +58,7 @@ fn collect_comptime_constant(st: CompilerState, flags: i64) -> bool {
     let first: i64 = cur_pos(st)
     let end: i64 = comptime_expression_end(st, false)
     let name: String = token_text(st, pos)
+    check_package_import_shadow(st, pos)
     if first == end {
         report_error_at(st, pos, "E0101", "empty constant initializer")
         return false
@@ -272,6 +277,7 @@ fn comptime_call(vm: ComptimeVM, frame: ComptimeFrame, pos: i64, name: String, e
         return comptime_not_allowed(vm, pos, "call `" + name + "` with these arguments")
     }
     let decl: i64 = ivec_get(st.fn_positions, id)
+    record_tidy_call(st, pos, decl)
     check_decl_access(st, pos, decl, ivec_get(st.fn_flags, id), "function", "call")
     let callee: ComptimeFrame = comptime_frame()
     let mut i: i64 = 0
@@ -674,6 +680,22 @@ fn comptime_struct_literal(vm: ComptimeVM, frame: ComptimeFrame, pos: i64, ty: i
     if !enabled {
         let _skip: bool = skip_braced_body(st)
         return comptime_void()
+    }
+    let declaration = ivec_get(aggregate_entry(st, ty), 0)
+    if qualified_package(st, token_package(st, pos)) || qualified_package(st, token_package(st, declaration)) {
+        check_struct_invariant_access(st, pos, ty)
+        if !same_package(st, token_package(st, pos), token_package(st, declaration)) {
+            let flags = ivec_get(aggregate_entry(st, ty), 8)
+            let mut i = 0
+            while i < ivec_len(flags) {
+                if !has_decl_flag(ivec_get(flags, i), 16) {
+                    comptime_fail(vm, pos, "E0212", "cannot construct a struct with private fields outside its package")
+                    let _skip = skip_braced_body(st)
+                    return comptime_void()
+                }
+                i += 1
+            }
+        }
     }
     if !comptime_pure_type(vm, pos, ty) {
         let _skip: bool = skip_braced_body(st)

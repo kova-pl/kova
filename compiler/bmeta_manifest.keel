@@ -88,7 +88,7 @@ fn comptime_source_value(st: CompilerState, ty: i64, value: ComptimeValue, depth
             let names = member_names(st, ty)
             let types = member_types(st, ty)
             let out = buf_new()
-            buf_push_str(out, aggregate_name(st, ty) + " {")
+            buf_push_str(out, bmeta_type(st, ty) + " {")
             let mut i = 0
             while i < svec_len(names) {
                 let field = comptime_source_value(st, ivec_get(types, i),
@@ -105,7 +105,7 @@ fn comptime_source_value(st: CompilerState, ty: i64, value: ComptimeValue, depth
             let tag = value.bits
             if tag < 0 || tag >= svec_len(names) { return "" }
             let out = buf_new()
-            buf_push_str(out, aggregate_name(st, ty) + "." + svec_get(names, tag))
+            buf_push_str(out, bmeta_type(st, ty) + "." + svec_get(names, tag))
             let payload_types = ivec_get(member_types(st, ty), tag)
             if comptime_node_len(st, value.node) > 0 {
                 buf_push_str(out, "(")
@@ -145,7 +145,7 @@ fn comptime_source_value(st: CompilerState, ty: i64, value: ComptimeValue, depth
     if aggregate_kind(st, ty) == AGG_ENUM {
         let names = member_names(st, ty)
         if value.bits >= 0 && value.bits < svec_len(names) {
-            return aggregate_name(st, ty) + "." + svec_get(names, value.bits)
+            return bmeta_type(st, ty) + "." + svec_get(names, value.bits)
         }
     }
     let ty2 = ty
@@ -221,8 +221,21 @@ fn bmeta_consts_extension(consts: i64) -> String {
     return ",\"consts\":[" + bmeta_join(consts, ",") + "]"
 }
 
-// Shared body renderer. Both the whole-program path and the per-package cache
-// manifest go through it so their recorded fingerprints cannot drift apart.
+fn bmeta_l1_contract(owner_name: String, aliases: i64, contracts: i64, enums: i64, traits: i64,
+                     method_contracts: i64, fn_contracts: i64, impls: i64, consts: i64) -> String {
+    let l1_public_json: String = "{\"package\":" + bmeta_quote(owner_name) +
+        ",\"aliases\":[" + bmeta_join(aliases, ",") +
+        "],\"structs\":[" + bmeta_join(contracts, ",") +
+        "],\"enums\":[" + bmeta_join(enums, ",") +
+        "],\"traits\":[" + bmeta_join(traits, ",") +
+        "],\"methods\":[" + bmeta_join(method_contracts, ",") +
+        "],\"fns\":[" + bmeta_join(fn_contracts, ",") +
+        "],\"impls\":[" + bmeta_join(impls, ",") +
+        "],\"keys\":[]" + bmeta_consts_extension(consts) + "}"
+    return bmeta_fingerprint(l1_public_json)
+}
+
+// Shared body renderer for the whole-program and per-package manifests.
 fn bmeta_body(owner_name: String, aliases: i64, structs: i64, contracts: i64, enums: i64, traits: i64,
               methods: i64, functions: i64, method_contracts: i64, fn_contracts: i64,
               impls: i64, consts: i64, private_fns: i64, private_consts: i64,
@@ -234,16 +247,8 @@ fn bmeta_body(owner_name: String, aliases: i64, structs: i64, contracts: i64, en
     if svec_len(private_consts) > 0 {
         private_closure = private_closure + ",\"private_consts\":[" + bmeta_join(private_consts, ",") + "]"
     }
-    let l1_public_json: String = "{\"package\":" + bmeta_quote(owner_name) +
-        ",\"aliases\":[" + bmeta_join(aliases, ",") +
-        "],\"structs\":[" + bmeta_join(contracts, ",") +
-        "],\"enums\":[" + bmeta_join(enums, ",") +
-        "],\"traits\":[" + bmeta_join(traits, ",") +
-        "],\"methods\":[" + bmeta_join(method_contracts, ",") +
-        "],\"fns\":[" + bmeta_join(fn_contracts, ",") +
-        "],\"impls\":[" + bmeta_join(impls, ",") +
-        "],\"keys\":[]" + bmeta_consts_extension(consts) + "}"
-    let l1_key: String = bmeta_fingerprint(l1_public_json)
+    let l1_key = bmeta_l1_contract(owner_name, aliases, contracts, enums, traits, method_contracts,
+        fn_contracts, impls, consts)
     let l2_key: String = bmeta_fingerprint("[" + implementation_summary + "]")
     // Keep entry selection anchored to L1, with the target and complete
     // exported value layouts contributing independently of the bodies.
@@ -325,7 +330,67 @@ fn bmeta_lazy_imports(st: CompilerState, owner: String) -> String {
     return ",\"lazy_imports\":[" + bmeta_join(paths, ",") + "]"
 }
 
-fn canonical_bmeta_with(st: CompilerState, owner: i64, extensions: i64, implementation: bool) -> String {
+fn bmeta_private_layout(st: CompilerState, module: i64) -> String {
+    let records = svec_new()
+    let discard = svec_new()
+    let roots = ivec_new()
+    let mut i = 0
+    while i < ivec_len(aggregate_table(st)) + ivec_len(st.aggregate_templates) {
+        let concrete = i < ivec_len(aggregate_table(st))
+        let template = if concrete { 0 } else { ivec_get(st.aggregate_templates, i - ivec_len(aggregate_table(st))) }
+        let entry = if concrete { ivec_get(aggregate_table(st), i) } else { ivec_get(template, 5) }
+        let parameters = if concrete { 0 } else { ivec_get(template, 2) }
+        let kind = ivec_get(entry, 1)
+        let pos = ivec_get(entry, 0)
+        i += 1
+        if kind < AGG_STRUCT || kind > AGG_ENUM || ivec_get(entry, 5) != 0 ||
+            has_decl_flag(ivec_get(entry, 7), 16) || pos < 0 ||
+            !same_package(st, token_package(st, pos), module) { continue }
+        let record = if kind == AGG_ENUM { bmeta_enum(st, entry, parameters, roots) }
+            else { bmeta_struct(st, entry, parameters, discard) }
+        let category = if kind == AGG_ENUM { "enum" } else { "struct" }
+        bmeta_insert(records, str_slice(record, 0, str_len(record) - 1) +
+            ",\"public\":false,\"kind\":" + bmeta_quote(category) + "}")
+    }
+    if svec_len(records) == 0 { return "" }
+    return ",\"private_layout\":[" + bmeta_join(records, ",") + "]"
+}
+
+fn bmeta_package_dependencies(st: CompilerState, module: i64, owners: i64) -> String {
+    let paths = svec_new()
+    let owner = svec_get(st.module_packages, module)
+    let mut i = 0
+    while i < svec_len(owners) {
+        let dependency = svec_get(owners, i)
+        i += 1
+        if dependency == owner { continue }
+        let mut path = dependency
+        let mut j = 0
+        while j < st.package_imports.len() {
+            let binding = st.package_imports.index_get(j)
+            if binding.owner == dependency {
+                path = binding.path
+                if same_package(st, module, binding.module) { break }
+            }
+            j += 1
+        }
+        if find_member_name(paths, path) < 0 { bmeta_insert(paths, path) }
+    }
+    let quoted = svec_new()
+    i = 0
+    while i < svec_len(paths) {
+        let _path = svec_push(quoted, bmeta_quote(svec_get(paths, i)))
+        i += 1
+    }
+    return ",\"required_extensions\":[\"qualified_imports\"],\"qualified_imports\":true,\"dependencies\":[" +
+        bmeta_join(quoted, ",") + "]"
+}
+
+fn canonical_bmeta_body(st: CompilerState, owner: i64, extensions: i64, implementation: bool) -> String {
+    let previous_dependencies = read_state_cell(st.bmeta_dependencies)
+    let dependencies = if qualified_package(st, owner) { svec_new() } else { 0 }
+    write_state_cell(st.bmeta_dependencies, dependencies)
+    defer write_state_cell(st.bmeta_dependencies, previous_dependencies)
     let aliases = svec_new()
     let structs = svec_new()
     let contracts = svec_new()
@@ -348,17 +413,23 @@ fn canonical_bmeta_with(st: CompilerState, owner: i64, extensions: i64, implemen
         bmeta_collect_functions(st, owner, fn_contracts, method_contracts, false, layout_roots)
     }
     let mut extra: String = bmeta_lazy_imports(st, svec_get(st.module_packages, owner))
+    if dependencies != 0 {
+        let private_layout = bmeta_private_layout(st, owner)
+        extra = extra + bmeta_package_dependencies(st, owner, dependencies) + private_layout
+    }
     if extensions != 0 {
         extra = extra + bmeta_target_extension(st, owner)
     }
     let implementation_summary = bmeta_body_summary_for(st, owner)
     let target = svec_get(st.target_config, 3)
-    let body = bmeta_body(svec_get(st.module_packages, owner), aliases, structs, contracts, enums,
+    return bmeta_body(svec_get(st.module_packages, owner), aliases, structs, contracts, enums,
         traits, methods, functions, method_contracts, fn_contracts, impls, consts, private_fns,
         private_consts, implementation_summary, bmeta_embedded_layout_digest(st, layout_roots), target, extra)
-    let mut width = 0
-    if extensions == 0 { width = 1 }
-    return bmeta_envelope(body, width)
+}
+
+fn canonical_bmeta_with(st: CompilerState, owner: i64, extensions: i64, implementation: bool) -> String {
+    return bmeta_envelope(canonical_bmeta_body(st, owner, extensions, implementation),
+        if extensions == 0 { 1 } else { 0 })
 }
 
 fn canonical_bmeta(st: CompilerState) -> String {
@@ -417,7 +488,8 @@ fn bmeta_cache_quoted(list: i64) -> String {
 // The host does the envelope framing, KBM2 encoding and cache writes: building
 // that JSON here copied every package summary three more times, which cost
 // well over a second on 500-package repositories.
-fn bmeta_cache_manifest(st: CompilerState) -> i64 {
+fn bmeta_cache_manifest(st: CompilerState, cgu_contracts: i64, store_frontend: bool) -> i64 {
+    let mut store = store_frontend
     let names = svec_new()
     let module_bucket = ivec_new()
     let aliases = ivec_new()
@@ -517,12 +589,12 @@ fn bmeta_cache_manifest(st: CompilerState) -> i64 {
             if owner >= 0 {
                 let bucket = ivec_get(module_bucket, owner)
                 bmeta_collect_function(st, owner, ivec_get(functions, bucket),
-                                       ivec_get(methods, bucket), pos, ivec_get(declaration, 1), flags, 0, false,
+                                       ivec_get(methods, bucket), pos, ivec_get(declaration, 1), flags, 0, ivec_get(declaration, 5), false,
                                        ivec_get(layout_roots, bucket))
                 if has_decl_flag(flags, 1024) && bmeta_is_export(st, owner, pos, flags) {
                     // A downstream body can fold this implementation. The
                     // header-only frontend cannot patch that dependency yet.
-                    return 0
+                    store = false
                 }
                 bmeta_index_function_body(st, body_indexes.index_get(bucket), declaration)
             }
@@ -538,9 +610,9 @@ fn bmeta_cache_manifest(st: CompilerState) -> i64 {
         if owner >= 0 {
             let bucket = ivec_get(module_bucket, owner)
             bmeta_collect_function(st, owner, ivec_get(functions, bucket), ivec_get(methods, bucket),
-                                   pos, ivec_get(template, 3), flags, template, false, ivec_get(layout_roots, bucket))
+                                   pos, ivec_get(template, 3), flags, template, 0, false, ivec_get(layout_roots, bucket))
             if has_decl_flag(flags, 1024) && bmeta_is_export(st, owner, pos, flags) {
-                return 0
+                store = false
             }
             bmeta_index_template_body(st, body_indexes.index_get(bucket), i)
         }
@@ -599,23 +671,142 @@ fn bmeta_cache_manifest(st: CompilerState) -> i64 {
     i = 0
     while i < svec_len(names) {
         let name = svec_get(names, i)
-        let implementation_summary = bmeta_body_summary(st, body_indexes.index_get(i))
-        let body = bmeta_body(name, ivec_get(aliases, i), ivec_get(structs, i), ivec_get(contracts, i),
-            ivec_get(enums, i), ivec_get(traits, i), ivec_get(methods, i), ivec_get(functions, i),
-            ivec_get(methods, i), ivec_get(functions, i), ivec_get(impls, i),
-            ivec_get(consts, i), 0, 0, implementation_summary, bmeta_embedded_layout_digest(st, ivec_get(layout_roots, i)),
-            svec_get(st.target_config, 3), bmeta_lazy_imports(st, name))
+        if st.emit_cgu_sources {
+            let contract = bmeta_l1_contract(name, ivec_get(aliases, i), ivec_get(contracts, i),
+                ivec_get(enums, i), ivec_get(traits, i), ivec_get(methods, i), ivec_get(functions, i),
+                ivec_get(impls, i), ivec_get(consts, i))
+            buf_push_str(cgu_contracts, "; cgu-contract " + kir_comment_quote(name) + " " + contract + "\n")
+        }
+        if !store { i += 1; continue }
+        let qualified = sym_index_find(st.qualified_packages, name)
+        let body = if qualified >= 0 { canonical_bmeta_body(st, qualified, 0, false) } else {
+            let implementation_summary = bmeta_body_summary(st, body_indexes.index_get(i))
+            bmeta_body(name, ivec_get(aliases, i), ivec_get(structs, i), ivec_get(contracts, i),
+                ivec_get(enums, i), ivec_get(traits, i), ivec_get(methods, i), ivec_get(functions, i),
+                ivec_get(methods, i), ivec_get(functions, i), ivec_get(impls, i),
+                ivec_get(consts, i), 0, 0, implementation_summary, bmeta_embedded_layout_digest(st, ivec_get(layout_roots, i)),
+                svec_get(st.target_config, 3), bmeta_lazy_imports(st, name))
+        }
         let mut is_main = 0
         if main_bucket == i { is_main = 1 }
         let stored = unsafe {
             host_frontend_store_package(st.frontend, name, bmeta_cache_quoted(ivec_get(files, i)),
                 bmeta_cache_quoted(ivec_get(fn_names, i)), is_main, body)
         }
-        if stored == 0 { return 0 }
+        if stored == 0 { store = false }
         i += 1
     }
-    return 1
+    return flag(store)
 }
 
 // Metadata uses a JSON envelope. Decode its structure before selecting
 // fields so nested signatures and unfamiliar extension records are safe.
+
+// Public contracts may expose public nominal types from other packages,
+// including types reached through a transparent alias. Inspect the resolved
+// shape so private declarations cannot escape through aliases or containers.
+fn public_contract_type(st: CompilerState, pos: i64, ty: i64, seen: i64) {
+    if ty < first_aggregate_type() { return }
+    let key = i64_text(ty)
+    if sym_index_find(seen, key) >= 0 { return }
+    sym_index_insert(seen, key, 0)
+    let kind = aggregate_kind(st, ty)
+    if (kind >= AGG_STRUCT && kind <= AGG_ENUM) || kind == AGG_TRAIT {
+        let entry = aggregate_entry(st, ty)
+        if !has_decl_flag(ivec_get(entry, 7), 16) {
+            let declaration = ivec_get(entry, 0)
+            report_error_at(st, pos, "E0891", "public contract exposes private type `" +
+                qualified_name(package_name(st, declaration), token_text(st, declaration)) + "`")
+        }
+        public_contract_types(st, pos, aggregate_arguments(st, ty), 0, seen)
+    } else if kind == AGG_OPTION || kind == AGG_ARRAY || kind == AGG_SLICE ||
+        kind == AGG_REF || kind == AGG_RAW_POINTER || kind == AGG_TRAIT_PROJECTION {
+        public_contract_type(st, pos, type_component(st, ty, 0), seen)
+    } else if kind == AGG_RESULT || kind == AGG_TUPLE || kind == AGG_DYN || kind == AGG_ERROR_UNION {
+        public_contract_types(st, pos, member_types(st, ty), 0, seen)
+    } else if kind == AGG_FN {
+        public_contract_type(st, pos, type_component(st, ty, 0), seen)
+        public_contract_types(st, pos, member_types(st, ty), 2, seen)
+    }
+}
+
+fn public_contract_types(st: CompilerState, pos: i64, types: i64, start: i64, seen: i64) {
+    let mut i = start
+    while i < ivec_len(types) {
+        public_contract_type(st, pos, ivec_get(types, i), seen)
+        i += 1
+    }
+}
+
+fn validate_qualified_public_signature(st: CompilerState, pos: i64, flags: i64, signature: i64) {
+    if !qualified_package(st, token_package(st, pos)) || !has_decl_flag(flags, 16) { return }
+    let seen = sym_index_new()
+    public_contract_types(st, pos, ivec_get(signature, 0), 0, seen)
+    public_contract_type(st, pos, ivec_get(signature, 6), seen)
+}
+
+fn validate_qualified_public_aggregate(st: CompilerState, entry: i64) {
+    let pos = ivec_get(entry, 0)
+    if !qualified_package(st, token_package(st, pos)) || !has_decl_flag(ivec_get(entry, 7), 16) { return }
+    let kind = ivec_get(entry, 1)
+    let fields = ivec_get(entry, 3)
+    let seen = sym_index_new()
+    let mut i = 0
+    while i < ivec_len(fields) {
+        if kind == AGG_ENUM {
+            public_contract_types(st, pos, ivec_get(fields, i), 0, seen)
+        } else if kind == AGG_TRAIT {
+            let signature = ivec_get(fields, i)
+            public_contract_types(st, pos, ivec_get(signature, 0), 0, seen)
+            public_contract_type(st, pos, ivec_get(signature, 6), seen)
+        } else if has_decl_flag(ivec_get(ivec_get(entry, 8), i), 16) {
+            public_contract_type(st, pos, ivec_get(fields, i), seen)
+        }
+        i += 1
+    }
+    if kind == AGG_TRAIT {
+        public_contract_types(st, pos, ivec_get(entry, 11), 0, seen)
+        public_contract_types(st, pos, ivec_get(entry, 13), 0, seen)
+    }
+}
+
+fn validate_qualified_public_contracts(st: CompilerState) {
+    if ivec_get(st.qualified_packages, 1) == 0 { return }
+    let mut i = 0
+    while i < ivec_len(st.type_aliases) {
+        let alias = ivec_get(st.type_aliases, i)
+        let pos = ivec_get(alias, 0)
+        if qualified_package(st, token_package(st, pos)) && has_decl_flag(ivec_get(alias, 3), 16) {
+            public_contract_type(st, pos, ivec_get(alias, 5), sym_index_new())
+        }
+        i += 1
+    }
+    i = 0
+    while i < ivec_len(st.declarations) {
+        let declaration = ivec_get(st.declarations, i)
+        let function = ivec_get(declaration, 0)
+        validate_qualified_public_signature(st, ivec_get(st.fn_positions, function),
+            ivec_get(st.fn_flags, function), ivec_get(declaration, 1))
+        i += 1
+    }
+    i = 0
+    while i < ivec_len(st.fn_templates) {
+        let template = ivec_get(st.fn_templates, i)
+        validate_qualified_public_signature(st, ivec_get(template, 0), ivec_get(template, 6), ivec_get(template, 3))
+        i += 1
+    }
+    i = 0
+    while i < ivec_len(aggregate_table(st)) {
+        let entry = ivec_get(aggregate_table(st), i)
+        let kind = ivec_get(entry, 1)
+        if (kind >= AGG_STRUCT && kind <= AGG_ENUM) || kind == AGG_TRAIT {
+            validate_qualified_public_aggregate(st, entry)
+        }
+        i += 1
+    }
+    i = 0
+    while i < ivec_len(st.aggregate_templates) {
+        validate_qualified_public_aggregate(st, ivec_get(ivec_get(st.aggregate_templates, i), 5))
+        i += 1
+    }
+}

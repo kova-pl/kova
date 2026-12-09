@@ -1,0 +1,295 @@
+// Migrate legacy imports using the same resolution as check and build.
+package kova_stage1
+
+import host_platform
+import host_project_build
+import driver_check
+import driver_stdio
+import kova_s1_frontend
+import loader
+import runtime_abi
+import state
+import std.collections.{Vec}
+
+struct TidyImportEdit {
+    start: i64,
+    end: i64,
+    text: String,
+}
+
+struct TidyImportChange {
+    path: String,
+    before: String,
+    after: String,
+}
+
+fn tidy_import_leaf(path: String) -> String {
+    let mut i = str_len(path)
+    while i > 0 && str_at(path, i - 1) != TOK_DOT { i -= 1 }
+    return str_slice(path, i, str_len(path))
+}
+
+fn tidy_import_binding(st: CompilerState, owner: String, raw: String, name: String) -> i64 {
+    let mut plain = -1
+    let mut i = 0
+    while i < st.package_imports.len() {
+        let binding = st.package_imports.index_get(i)
+        if binding.module == 0 && binding.owner == owner {
+            if binding.item == name && binding.binding == raw { return i }
+            if binding.item == "" && raw == name { plain = i }
+        }
+        i += 1
+    }
+    return plain
+}
+
+fn tidy_import_namespace(st: CompilerState, binding: PackageImport, used: i64, reserved: i64,
+                         selected: i64, new_imports: i64) -> String {
+    let named = sym_index_find(selected, binding.owner)
+    if named >= 0 { return svec_get(new_imports, named) }
+    let mut i = 0
+    while i < st.package_imports.len() {
+        let candidate = st.package_imports.index_get(i)
+        if candidate.module == 0 && candidate.owner == binding.owner && candidate.item == "" &&
+            sym_index_find(used, candidate.binding) < 0 &&
+            sym_index_find(reserved, candidate.binding) == i &&
+            sym_index_find(reserved, "." + candidate.binding) < 0 {
+            let slot = svec_push(new_imports, candidate.binding)
+            sym_index_insert(selected, binding.owner, slot)
+            sym_index_insert(used, candidate.binding, 0)
+            return candidate.binding
+        }
+        i += 1
+    }
+    let leaf = tidy_import_leaf(binding.path)
+    let mut name = leaf
+    let mut suffix = 2
+    while sym_index_find(used, name) >= 0 || sym_index_find(reserved, name) >= 0 {
+        name = leaf + "_" + i64_text(suffix)
+        suffix += 1
+    }
+    let slot = svec_push(new_imports, name)
+    sym_index_insert(selected, binding.owner, slot)
+    sym_index_insert(used, name, 0)
+    return name
+}
+
+fn tidy_import_body_names(st: CompilerState, start: i64) -> i64 {
+    let used = sym_index_new()
+    let mut pos = start
+    while ivec_get(st.tok_kinds, pos) != TOK_EOF {
+        if ivec_get(st.tok_kinds, pos) == TOK_IDENT {
+            sym_index_insert(used, token_text(st, pos), 0)
+        }
+        pos += 1
+    }
+    return used
+}
+
+fn tidy_import_reserved_names(st: CompilerState) -> i64 {
+    let reserved = sym_index_new()
+    let mut i = 0
+    while i < st.package_imports.len() {
+        let binding = st.package_imports.index_get(i)
+        if binding.module == 0 {
+            let prior = sym_index_find(reserved, binding.binding)
+            if prior < 0 { sym_index_insert(reserved, binding.binding, i) }
+            else { sym_index_insert(reserved, "." + binding.binding, i) }
+        }
+        i += 1
+    }
+    return reserved
+}
+
+fn tidy_import_trivia(st: CompilerState, source: String, first: i64, end: i64) -> String {
+    let out = buf_new()
+    let mut pos = first
+    while pos + 1 < end {
+        let start = ivec_get(st.tok_offsets, pos) + str_len(token_text(st, pos))
+        let stop = ivec_get(st.tok_offsets, pos + 1)
+        let mut at = start
+        while at < stop && str_at(source, at) <= BYTE_SPACE { at += 1 }
+        if at < stop {
+            buf_push_str(out, str_slice(source, at, stop))
+            if stop > at && !is_newline(str_at(source, stop - 1)) { buf_push_str(out, "\n") }
+        }
+        pos += 1
+    }
+    return buf_as_str(out)
+}
+
+fn tidy_import_is_function(st: CompilerState, binding: PackageImport) -> bool {
+    if binding.item == "" || import_variant_dot(binding.item) >= 0 { return false }
+    let target = package_member_name(st, binding.owner, binding.item, false)
+    return package_type_position(st, target) < 0 && package_function_position(st, target) >= 0
+}
+
+fn tidy_import_is_lazy(st: CompilerState, position: i64) -> bool {
+    return contains_number(st.lazy_import_positions, position)
+}
+
+fn tidy_import_header(st: CompilerState, source: String, first: i64, last: i64,
+                      qualifier: String, add_plain: bool, edits: Vec[TidyImportEdit]) {
+    let binding = st.package_imports.index_get(first)
+    let mut remaining = ""
+    let mut removed = false
+    let mut i = first
+    while i < last {
+        let item = st.package_imports.index_get(i)
+        if tidy_import_is_function(st, item) {
+            removed = true
+        } else if item.item != "" {
+            if remaining != "" { remaining = remaining + ", " }
+            remaining = remaining + item.item
+            if item.binding != tidy_import_leaf(item.item) { remaining = remaining + " as " + item.binding }
+        }
+        i += 1
+    }
+    let prefix = if tidy_import_is_lazy(st, binding.position) { "lazy import " } else { "import " }
+    let plain = prefix + binding.path +
+        (if qualifier == tidy_import_leaf(binding.path) { "" } else { " as " + qualifier })
+    let start = ivec_get(st.tok_offsets, binding.position)
+    // A lazy token is lexically folded into the import token.
+    let first_byte = if prefix == "lazy import " && str_slice(source, start, start + 4) != "lazy" {
+        let mut at = start
+        while at > 0 && str_at(source, at - 1) <= BYTE_SPACE && !is_newline(str_at(source, at - 1)) { at -= 1 }
+        if at >= 4 && str_slice(source, at - 4, at) == "lazy" { at - 4 } else { start }
+    } else { start }
+    if !removed {
+        if add_plain { edits.push(TidyImportEdit { start: first_byte, end: first_byte, text: plain + "\n" }) }
+        return
+    }
+    let end = ivec_get(st.tok_offsets, binding.end - 1) + str_len(token_text(st, binding.end - 1))
+    let comments = tidy_import_trivia(st, source, binding.position, binding.end)
+    let mut replacement = comments
+    if add_plain { replacement = replacement + plain }
+    if remaining != "" {
+        if add_plain { replacement = replacement + "\n" }
+        replacement = replacement + prefix + binding.path + ".{" + remaining + "}"
+    }
+    edits.push(TidyImportEdit { start: first_byte, end: end, text: replacement })
+}
+
+fn tidy_import_headers(st: CompilerState, source: String, selected: i64, names: i64,
+                       edits: Vec[TidyImportEdit]) {
+    let existing = sym_index_new()
+    for binding in st.package_imports {
+        let index = sym_index_find(selected, binding.owner)
+        if binding.module == 0 && binding.item == "" && index >= 0 &&
+            binding.binding == svec_get(names, index) {
+            sym_index_insert(existing, binding.owner, 0)
+        }
+    }
+    let mut first = 0
+    while first < st.package_imports.len() {
+        let binding = st.package_imports.index_get(first)
+        let mut end = first + 1
+        while end < st.package_imports.len() && st.package_imports.index_get(end).position == binding.position {
+            end += 1
+        }
+        let index = sym_index_find(selected, binding.owner)
+        if binding.module == 0 && index >= 0 {
+            let add_plain = sym_index_find(existing, binding.owner) < 0
+            tidy_import_header(st, source, first, end, svec_get(names, index), add_plain, edits)
+            if add_plain { sym_index_insert(existing, binding.owner, 0) }
+        }
+        first = end
+    }
+}
+
+fn tidy_import_rewrite(st: CompilerState, source: String, start: i64, calls: i64) -> String {
+    let used = tidy_import_body_names(st, start)
+    let reserved = tidy_import_reserved_names(st)
+    let selected = sym_index_new()
+    let namespaces = svec_new()
+    let sites = sym_index_new()
+    let edits = Vec[TidyImportEdit].new()
+    defer edits.destroy()
+    let mut i = 0
+    while i < ivec_len(calls) {
+        let pos = ivec_get(calls, i)
+        let declaration = ivec_get(calls, i + 1)
+        i += 2
+        let raw = token_text(st, pos)
+        let name = token_text(st, declaration)
+        let index = tidy_import_binding(st, package_name(st, declaration), raw, name)
+        let key = i64_text(pos)
+        if index < 0 || sym_index_find(sites, key) >= 0 { continue }
+        sym_index_insert(sites, key, 0)
+        let binding = st.package_imports.index_get(index)
+        let qualifier = tidy_import_namespace(st, binding, used, reserved, selected, namespaces)
+        let offset = ivec_get(st.tok_offsets, pos)
+        edits.push(TidyImportEdit { start: offset, end: offset + str_len(raw), text: qualifier + "." + name })
+    }
+    if edits.is_empty() { return source }
+    tidy_import_headers(st, source, selected, namespaces, edits)
+    edits.sort_by(|a: TidyImportEdit, b: TidyImportEdit| { return a.start < b.start })
+    let out = buf_new()
+    let mut cursor = 0
+    for edit in edits {
+        buf_push_str(out, str_slice(source, cursor, edit.start) + edit.text)
+        cursor = edit.end
+    }
+    buf_push_str(out, str_slice(source, cursor, str_len(source)))
+    return buf_as_str(out)
+}
+
+fn tidy_import_source(path: String, source: String) -> Result[String, String] {
+    let project = try host_resolve_project(path, "check", "", 0, 0, 0, "")
+    defer host_close_project(project)
+    let st = st_new(false)
+    let calls = ivec_new()
+    write_state_cell(st.tidy_call_sites, calls)
+    let starts = ivec_new()
+    if !load_program(st, path, starts, project) { return Err("cannot load " + path) }
+    if qualified_package(st, 0) { return Ok(source) }
+    let _kir = compile_program_to_kir(st, starts, 0, true, None)
+    if error_count(st) != 0 { return Err("cannot resolve imports in " + path) }
+    let mut entry = 0
+    while entry < ivec_len(starts) {
+        let start = ivec_get(starts, entry)
+        if token_package(st, start) == 0 { return Ok(tidy_import_rewrite(st, source, start, calls)) }
+        entry += 1
+    }
+    return Ok(source)
+}
+
+fn tidy_fix_imports(path: String, check: bool, json: bool) -> Result[i64, String] {
+    if standard_input_path(path) { return Err("--fix requires a file or directory") }
+    let inputs = Vec[String].new()
+    defer inputs.destroy()
+    inputs.push(path)
+    let sources = try driver_discover_sources(inputs)
+    defer driver_sources_destroy(sources)
+    let changes = Vec[TidyImportChange].new()
+    defer changes.destroy()
+    for file in sources.files {
+        let before = try driver_tool_read(file)
+        let after = try tidy_import_source(file, before)
+        if before != after { changes.push(TidyImportChange { path: file, before: before, after: after }) }
+    }
+    let paths = svec_new()
+    if !check {
+        for change in changes {
+            if (try driver_tool_read(change.path)) != change.before { return Err("source changed during tidy: " + change.path) }
+        }
+    }
+    for change in changes {
+        if !check { try driver_tool_write(change.path, change.after) }
+        let _path = svec_push(paths, bmeta_quote(change.path))
+        if !json {
+            let verb = if check { "would qualify imports in " } else { "qualified imports in " }
+            if !stage1_stdout("tidy: " + verb + change.path + "\n") { return Err("cannot write tidy result") }
+        }
+    }
+    if json && !stage1_stdout("{\"changed\":" + bmeta_bool(!changes.is_empty()) +
+        ",\"files\":[" + bmeta_join(paths, ",") + "]}\n") { return Err("cannot write tidy result") }
+    return Ok(if check && !changes.is_empty() { 1 } else { 0 })
+}
+
+fn stage1_tidy_imports(path: String, check: bool, json: bool) -> i64 {
+    return tidy_fix_imports(path, check, json) catch error {
+        let _written = stage1_stderr("tidy: " + error + "\n")
+        2
+    }
+}

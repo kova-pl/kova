@@ -60,7 +60,7 @@ class EffectPolarity(unittest.TestCase):
 
     def test_rejected_contracts(self):
         expectations = {
-            "alloc_negative": {"E0219": ["create"]},
+            "alloc_negative": {"E0219": ["create", "push", "with_capacity"]},
             "callback_negative": {"E0238": ["publish -> closure -> println"]},
             "io_negative": {
                 "E0238": [
@@ -125,7 +125,7 @@ class EffectPolarity(unittest.TestCase):
         self.assertEqual(negative.stderr.count("[E0238]"), len(traces), negative.stderr)
 
     def test_runtime(self):
-        for fixture in ("state_o2", "scc_positive", "log_positive"):
+        for fixture in ("state_o2", "scc_positive", "log_positive", "buffer_positive"):
             with self.subTest(fixture=fixture):
                 result = self.invoke(fixture, "run", "-O2")
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

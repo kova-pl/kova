@@ -128,12 +128,25 @@ def public(compiler, work, opt):
     run(compiler, "build", FIXTURES / "coro_dual_entry_borrow_before.keel",
         *flags, "--verify-llvm", "-o", exe, env=env)
     run(exe)
+    run(compiler, "build", FIXTURES / "coro_borrow_sync_closure_loop.keel",
+        *flags, "--verify-llvm", "-o", exe, env=env)
+    run(exe)
     for fixture in ("coro_dual_entry_borrow_live.keel", "coro_dual_entry_arena_live.keel",
                     "coro_dual_entry_view_live.keel", "coro_borrow_ifexpr.keel",
-                    "coro_borrow_catch_return.keel", "coro_borrow_indirect.keel"):
+                    "coro_borrow_catch_return.keel", "coro_borrow_indirect.keel",
+                    "coro_borrow_yielding_closure.keel",
+                    "coro_borrow_channel_reserve.keel"):
         source = FIXTURES / fixture
         result = run(compiler, "build", source, *flags, "-o", exe, expected=1, env=env)
+        assert "[E0912]" in result.stderr, result.stderr
         assert "short-lived borrow or Arena view is live across a suspension point" in result.stderr, result.stderr
+    reassigned = work / "reassigned.keel"
+    reassigned.write_text((FIXTURES / "coro_borrow_yielding_closure.keel").read_text(encoding="utf-8")
+                          .replace("let callback: fn() = || { pause() }",
+                                   "let mut callback: fn() = || {}\n    callback = || { pause() }"),
+                          encoding="utf-8")
+    result = run(compiler, "build", reassigned, *flags, "-o", exe, expected=1, env=env)
+    assert "[E0912]" in result.stderr, result.stderr
     result = run(compiler, "check", FIXTURES / "coro_borrow_ifexpr.keel",
                  FIXTURES / "coro_dual_entry_borrow_before.keel", *flags, "--verify-llvm",
                  "--format=json", expected=1, env=env)

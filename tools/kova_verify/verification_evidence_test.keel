@@ -1,0 +1,187 @@
+package kova_verify
+
+import std.fmt.{fmt_i64}
+import std.fs.{path_join}
+import std.process.{Cmd, current_pid}
+import json_ast.{j_at, j_get, j_get_bool, j_get_int, j_get_str, json_parse_doc}
+import proof_kernel.{parse_z3_proof_transcript}
+import verifier_driver.{
+    default_tmp_dir, default_z3_bin, fs_remove_any, fs_write_any, render_receipt_json, verify_analysis_json_str,
+    verify_analysis_json_str_opts, verify_receipt_matches_analysis,
+}
+
+@test("verification with only trusted or excluded functions does not pass")
+fn e2e_zero_proved_denominators() -> void {
+    let ana = "{\"schema\":\"keel.analysis.v1\",\"functions\":[" +
+        "{\"qualified_name\":\"fixture_trusted\",\"return_type_ref\":\"i64\",\"annotations\":[{\"name\":\"trusted\"}]}," +
+        "{\"qualified_name\":\"fixture_unannotated\",\"return_type_ref\":\"i64\"}]}"
+    let mut summary = verify_analysis_json_str(ana, "", default_z3_bin(), default_tmp_dir()) catch {
+        assert_msg(false, "trusted fixture verification failed")
+        return
+    }
+    assert_msg(!summary.all_passed, "all-trusted verification has zero proofs")
+    let receipt = json_parse_doc(render_receipt_json(summary)) catch {
+        assert_msg(false, "receipt JSON could not be parsed")
+        return
+    }
+    assert_msg(!j_get_bool(receipt, receipt.root, "all_passed"), "receipt must report failure")
+    let counts = j_get(receipt, receipt.root, "summary")
+    assert_eq(j_get_int(receipt, counts, "total_functions"), 1)
+    assert_eq(j_get_int(receipt, counts, "proved_functions"), 0)
+    assert_eq(j_get_int(receipt, counts, "trusted_functions"), 1)
+    assert_eq(j_get_int(receipt, counts, "unknown_functions"), 0)
+    let discovered = j_get_int(receipt, counts, "discovered_functions")
+    assert_eq(discovered, 2)
+    assert_eq(j_get_int(receipt, counts, "excluded_functions"), 1)
+
+    // Older verifiers could set all_passed for a trusted-only run.
+    summary.all_passed = true
+    let accepted = verify_receipt_matches_analysis(render_receipt_json(summary), ana) catch { true }
+    assert_msg(!accepted, "receipt validation must reject a passing claim with zero proofs")
+
+    let none = verify_analysis_json_str(ana, "matches_no_functions", default_z3_bin(), default_tmp_dir()) catch {
+        assert_msg(false, "empty selection verification failed")
+        return
+    }
+    assert_msg(!none.all_passed, "an empty selection has zero proofs")
+    assert_eq(none.total_functions, 0)
+    assert_eq(none.excluded_functions, discovered)
+}
+
+fn identity_analysis() -> String {
+    return "{\"schema\":\"keel.analysis.v1\",\"functions\":[{" +
+        "\"qualified_name\":\"fixture_identity\",\"return_type_ref\":\"i64\"," +
+        "\"params\":[{\"name\":\"x\",\"type_ref\":\"i64\"}]," +
+        "\"annotations\":[{\"name\":\"ensures\",\"arguments\":[{\"source\":\"\\\"result == x\\\"\"}]}]," +
+        "\"kir_body\":[[\"FN\",\"fixture_identity\",\"i64\",\"x:i64\"],[\"RET\",[\"var\",\"x\"]]]}]}"
+}
+
+@test("parsed solver proof evidence leaves kernel_checked false")
+fn e2e_solver_transcript_evidence() -> void {
+    let summary = verify_analysis_json_str_opts(identity_analysis(), "fixture_identity", default_z3_bin(), default_tmp_dir(), true) catch {
+        assert_msg(false, "solver proof fixture verification failed")
+        return
+    }
+    assert_msg(summary.all_passed, "Z3 should discharge the identity contract")
+    assert_eq(summary.total_vcs, 1)
+    assert_eq(summary.discharged_vcs, 1)
+    assert_eq(summary.solver_proof_parsed_functions, 1)
+    assert_eq(summary.kernel_checked_functions, 0)
+    let receipt = json_parse_doc(render_receipt_json(summary)) catch {
+        assert_msg(false, "receipt JSON could not be parsed")
+        return
+    }
+    let report = j_at(receipt, j_get(receipt, receipt.root, "functions"), 0)
+    assert_msg(j_get_bool(receipt, report, "solver_proof_parsed"), "receipt must record parsed solver evidence")
+    assert_msg(j_get(receipt, report, "kernel_checked") >= 0 && !j_get_bool(receipt, report, "kernel_checked"),
+        "receipt must record that the proof was not independently replayed")
+}
+
+@test("unknown precondition feasibility is counted as unknown")
+fn e2e_unknown_precondition_feasibility() -> void {
+    let tmp = default_tmp_dir()
+    let solver = path_join(tmp, "kova_unknown_solver_" + fmt_i64(current_pid()) + ".sh")
+    defer fs_remove_any(solver)
+    // Return unknown for feasibility, even though the proof query returns unsat.
+    fs_write_any(solver, "#!/bin/sh\nprintf 'unknown\\nunsat\\n'\n") catch {
+        assert_msg(false, "could not write solver fixture")
+        return
+    }
+    let chmod = Cmd.new("chmod") catch {
+        assert_msg(false, "could not create chmod command")
+        return
+    }
+    let status = chmod.arg("u+x").arg(solver).status() catch { -1 }
+    if status != 0 {
+        assert_msg(false, "could not make solver fixture executable")
+        return
+    }
+
+    let summary = verify_analysis_json_str(identity_analysis(), "", solver, tmp) catch {
+        assert_msg(false, "inconclusive feasibility fixture verification failed")
+        return
+    }
+    assert_msg(!summary.all_passed, "an inconclusive feasibility check prevents verification")
+    assert_eq(summary.unknown_functions, 1)
+    assert_eq(summary.refuted_functions, 0)
+    assert_eq(summary.proved_functions, 0)
+    assert_eq(summary.discharged_vcs, 0)
+    let receipt = json_parse_doc(render_receipt_json(summary)) catch {
+        assert_msg(false, "receipt JSON could not be parsed")
+        return
+    }
+    let counts = j_get(receipt, receipt.root, "summary")
+    assert_eq(j_get_int(receipt, counts, "unknown_functions"), 1)
+    assert_eq(j_get_int(receipt, counts, "refuted_functions"), 0)
+    let report = j_at(receipt, j_get(receipt, receipt.root, "functions"), 0)
+    assert_eq(j_get_str(receipt, report, "verdict"), "UNKNOWN")
+}
+
+@test("a feasible observes-only function has no proof")
+fn e2e_observes_only() -> void {
+    let ana = "{\"schema\":\"keel.analysis.v1\",\"functions\":[{" +
+        "\"qualified_name\":\"fixture_observes\",\"return_type_ref\":\"i64\"," +
+        "\"params\":[{\"name\":\"x\",\"type_ref\":\"i64\"}]," +
+        "\"annotations\":[{\"name\":\"observes\",\"arguments\":[{\"source\":\"\\\"residual_check\\\"\"}]}]," +
+        "\"kir_body\":[[\"FN\",\"fixture_observes\",\"i64\",\"x:i64\"],[\"RET\",[\"var\",\"x\"]]]}]}"
+    let summary = verify_analysis_json_str_opts(ana, "", default_z3_bin(), default_tmp_dir(), true) catch {
+        assert_msg(false, "observes-only fixture verification failed")
+        return
+    }
+    assert_msg(!summary.all_passed, "satisfiability alone cannot pass verification")
+    assert_eq(summary.total_functions, 1)
+    assert_eq(summary.proved_functions, 0)
+    assert_eq(summary.total_vcs, 0)
+    assert_eq(summary.discharged_vcs, 0)
+    assert_eq(summary.unknown_functions, 1)
+    let report = summary.reports.index_get(0)
+    assert_eq(report.verdict, "NO_PROOF_OBLIGATIONS")
+    assert_eq(report.discharged_vcs, 0)
+    assert_msg(!report.solver_proof_parsed, "feasibility produces no proof transcript")
+    assert_eq(report.residual_obligations.index_get(0), "residual_check")
+}
+
+@test("an explicitly checked allocation budget can prove a static property")
+fn e2e_static_alloc_budget() -> void {
+    let ana = "{\"schema\":\"keel.analysis.v1\",\"functions\":[{" +
+        "\"qualified_name\":\"fixture_budget\",\"return_type_ref\":\"i64\"," +
+        "\"params\":[{\"name\":\"x\",\"type_ref\":\"i64\"}]," +
+        "\"annotations\":[{\"name\":\"complexity\",\"arguments\":[{\"name\":\"max_allocs\",\"source\":\"0\"}]}]," +
+        "\"kir_body\":[[\"FN\",\"fixture_budget\",\"i64\",\"x:i64\"],[\"RET\",[\"var\",\"x\"]]]}]}"
+    let summary = verify_analysis_json_str(ana, "", default_z3_bin(), default_tmp_dir()) catch {
+        assert_msg(false, "allocation budget fixture verification failed")
+        return
+    }
+    assert_msg(summary.all_passed, "the zero-allocation body satisfies its declared budget")
+    assert_eq(summary.proved_functions, 1)
+    assert_eq(summary.total_vcs, 0)
+    assert_eq(summary.discharged_vcs, 0)
+    assert_eq(summary.reports.index_get(0).evidence_tier, "StaticallyChecked")
+}
+
+@test("solver transcript parser checks proof shape and records a digest")
+fn solver_transcript_shape() -> void {
+    let c_empty = parse_z3_proof_transcript("")
+    assert_msg(!c_empty.parsed, "transcript parser must reject empty output")
+
+    let c_trunc = parse_z3_proof_transcript("unsat\n(proof (let ((a1 (asserted false)))")
+    assert_msg(!c_trunc.parsed, "transcript parser must reject truncated unbalanced S-expression")
+
+    let c_sorry = parse_z3_proof_transcript("unsat\n(proof (sorry false))")
+    assert_msg(!c_sorry.parsed, "transcript parser must reject sorry/admit axioms")
+
+    let c_err = parse_z3_proof_transcript("unsat\n(error \"timeout\")\n(proof (asserted false))")
+    assert_msg(!c_err.parsed, "transcript parser must reject solver error lines")
+
+    let c_forged = parse_z3_proof_transcript("unsat\n(proof (forged_rule (asserted true) false))")
+    assert_msg(!c_forged.parsed, "transcript parser must reject unrecognized root inference rule")
+
+    let c_trust = parse_z3_proof_transcript("unsat\n(proof (let ((a1 (trust false))) a1))")
+    assert_msg(!c_trust.parsed, "transcript parser must reject (trust ...) hole inside DAG")
+
+    let c_ok = parse_z3_proof_transcript("unsat\n(proof (let ((a1 (asserted false))) a1))")
+    assert_msg(c_ok.parsed && c_ok.step_count >= 1 && c_ok.cert_digest.len > 0, "parser must record well-shaped proof text")
+
+    let c_ok2 = parse_z3_proof_transcript("unsat\n(proof (let ((a2 (asserted false))) a2))")
+    assert_msg(c_ok2.parsed && c_ok2.cert_digest != c_ok.cert_digest, "full-DAG rolling FNV-1a digest must change on internal byte edit")
+}

@@ -531,6 +531,7 @@ set(_keel_wasm_micro_sources
     runtime/native/rt_wasm_waker.c
     runtime/native/rt_mem_arena.c
     runtime/native/rt_mem_island.c
+    runtime/native/rt_retry_counter.c
     runtime/native/rt_types_core.c
     runtime/native/rt_stackless.c
 )
@@ -623,10 +624,15 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
         foreach(pack IN ITEMS micro gc collections bytes err json debug task)
             set(sources ${_keel_wasm_${pack}_sources})
             set(standalone_sources ${sources})
+            set(extra_depends "")
             if(pack STREQUAL "micro")
                 list(APPEND standalone_sources runtime/native/rt_wasm_builtins.c)
             endif()
-            keel_compile_wasm_objects(objects "${triple}" "${directory}/standalone" SOURCES ${standalone_sources})
+            if(pack STREQUAL "micro" OR pack STREQUAL "json")
+                list(APPEND extra_depends runtime/native/rt_json_strings.inc)
+            endif()
+            keel_compile_wasm_objects(objects "${triple}" "${directory}/standalone"
+                SOURCES ${standalone_sources} EXTRA_DEPENDS ${extra_depends})
             if(pack STREQUAL "gc")
                 list(APPEND objects "${directory}/standalone/gc_exports.o")
             endif()
@@ -634,7 +640,8 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
             if(pack STREQUAL "micro")
                 list(APPEND sources "${_keel_wasm_loader_source}")
             endif()
-            keel_compile_wasm_objects(objects "${triple}" "${directory}/pic" SOURCES ${sources} FLAGS ${pic_flags})
+            keel_compile_wasm_objects(objects "${triple}" "${directory}/pic"
+                SOURCES ${sources} FLAGS ${pic_flags} EXTRA_DEPENDS ${extra_depends})
             if(pack STREQUAL "gc")
                 list(APPEND objects "${directory}/pic/gc_exports.o")
             endif()
@@ -643,13 +650,14 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
                 list(APPEND compat_objects ${objects})
             endif()
         endforeach()
+        set(math_sources runtime/native/rt_wasm_math.c
+            ${_keel_wasm_crypto_sources} runtime/native/rt_crypto_provider.c)
         keel_compile_wasm_objects(math_objects "${triple}" "${directory}/standalone"
-            SOURCES runtime/native/rt_wasm_math.c ${_keel_wasm_crypto_sources} runtime/native/rt_crypto_provider.c
+            SOURCES ${math_sources}
             EXTRA_DEPENDS ${_keel_wasm_crypto_headers})
         keel_add_wasm_archive("math_${arch}" ${math_objects})
         keel_compile_wasm_objects(math_pic_objects "${triple}" "${directory}/pic"
-            SOURCES runtime/native/rt_wasm_math.c runtime/native/rt_wasm_builtins.c
-                ${_keel_wasm_crypto_sources} runtime/native/rt_crypto_provider.c FLAGS ${pic_flags}
+            SOURCES ${math_sources} runtime/native/rt_wasm_builtins.c FLAGS ${pic_flags}
             EXTRA_DEPENDS ${_keel_wasm_crypto_headers})
         keel_add_wasm_archive("math_${arch}_pic" ${math_pic_objects})
 
@@ -1172,6 +1180,7 @@ keel_source_path(_keel_obsd_entry "compiler/obsd_main")
 list(FILTER _keel_stage1_sources EXCLUDE REGEX "/compiler/tests/")
 file(GLOB_RECURSE _keel_std_sources CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/std/*.kova" "${CMAKE_CURRENT_SOURCE_DIR}/std/*.keel")
+file(GLOB_RECURSE _keel_shared_core_sources CONFIGURE_DEPENDS "core/*.keel" "core/*.kova")
 file(GLOB_RECURSE _kova_rt_sources CONFIGURE_DEPENDS
     "runtime/*.keel" "runtime/*.kova" "runtime/*.bmeta" "runtime/*.comptime")
 file(GLOB_RECURSE _keel_extension_sources CONFIGURE_DEPENDS "x/*.kova" "x/*.keel")
@@ -1179,7 +1188,8 @@ file(GLOB_RECURSE _keel_extension_sources CONFIGURE_DEPENDS "x/*.kova" "x/*.keel
 set(_keel_std_source_manifest "${CMAKE_CURRENT_BINARY_DIR}/keel_std_sources.txt")
 list(JOIN _keel_std_sources "\n" _keel_std_source_list)
 file(CONFIGURE OUTPUT "${_keel_std_source_manifest}" CONTENT "@_keel_std_source_list@\n" @ONLY)
-set(_keel_bootstrap_source_deps ${_keel_stage1_sources} ${_keel_std_sources} "${_keel_std_source_manifest}")
+set(_keel_bootstrap_source_deps ${_keel_stage1_sources} ${_keel_std_sources}
+    ${_keel_shared_core_sources} "${_keel_std_source_manifest}")
 set(_keel_backend_rsp "${CMAKE_CURRENT_BINARY_DIR}/keel_backend_libs.rsp")
 set(_keel_prebuilt_backend_inputs "")
 if(KEEL_BOOTSTRAP_BACKEND_RSP)
@@ -1374,7 +1384,8 @@ if(KOVA_USE_EXACT_DEPFILE)
     # Track source additions and removals even when all current prerequisites
     # in the import closure still exist.
     keel_source_membership_hash(_keel_stage_source_membership_hash
-        ${_keel_stage1_sources} ${_keel_std_sources} ${_kova_rt_sources} ${_keel_extension_sources})
+        ${_keel_stage1_sources} ${_keel_std_sources} ${_keel_shared_core_sources}
+        ${_kova_rt_sources} ${_keel_extension_sources})
     set(_keel_stage_source_membership_args --membership-hash "${_keel_stage_source_membership_hash}")
     # The checked-in seed and compatibility wrappers may predate --emit-depfile.
     if(KOVA_BOOTSTRAP AND NOT KEEL_PREBUILT_STAGE1_COMPILER AND NOT KOVA_BOOTSTRAP MATCHES "\\.py$")
@@ -1693,8 +1704,8 @@ set(_keel_bootstrap_std_dir "${CMAKE_CURRENT_SOURCE_DIR}/std")
 set(_keel_bootstrap_source_root "${CMAKE_CURRENT_SOURCE_DIR}")
 set(_keel_bootstrap_std_dep)
 if(NOT _keel_compiler_only AND NOT KOVA_BOOTSTRAP MATCHES "\\.py$")
-    # Both checked-in bootstrap inputs predate the two new trusted providers.
-    # The compiler sources only use the shared subset of std.mem.
+    # The bootstrap compilers only need the shared memory managers in std.mem.
+    # Stage the subset supported by their provider contracts and loader.
     set(_keel_bootstrap_inputs "${CMAKE_CURRENT_BINARY_DIR}/stage0-sources")
     set(_keel_bootstrap_std_dir "${_keel_bootstrap_inputs}/std")
     keel_source_path(_keel_bootstrap_mem "${CMAKE_CURRENT_SOURCE_DIR}/std/mem/mem")
@@ -1705,7 +1716,8 @@ if(NOT _keel_compiler_only AND NOT KOVA_BOOTSTRAP MATCHES "\\.py$")
     if(KEEL_BOOTSTRAP_FROM_SEED)
         set(_keel_bootstrap_source_root "${_keel_bootstrap_inputs}")
         set(_keel_bootstrap_prepare_args --seed)
-        list(APPEND _keel_bootstrap_prepare_deps ${_keel_stage1_sources} ${_kova_rt_sources})
+        list(APPEND _keel_bootstrap_prepare_deps ${_keel_stage1_sources}
+            ${_kova_rt_sources} ${_keel_shared_core_sources})
     endif()
     add_custom_command(
         OUTPUT "${_keel_bootstrap_std_dep}"
@@ -1849,7 +1861,7 @@ keel_source_path(_kova_rt_gc_exports "${CMAKE_CURRENT_SOURCE_DIR}/runtime/mem/gc
 set(_kova_rt_source_membership_args)
 if(KOVA_USE_EXACT_DEPFILE)
     keel_source_membership_hash(_kova_rt_source_membership_hash
-        ${_kova_rt_sources} ${_keel_std_sources})
+        ${_kova_rt_sources} ${_keel_std_sources} ${_keel_shared_core_sources})
     set(_kova_rt_source_membership_args
         --membership-hash "${_kova_rt_source_membership_hash}")
 endif()
@@ -2069,6 +2081,7 @@ if(_keel_wasm_archives)
     install(FILES ${_keel_wasm_archives} DESTINATION lib)
 endif()
 install(DIRECTORY std/ DESTINATION std)
+install(DIRECTORY core/ DESTINATION core FILES_MATCHING PATTERN "*.kova" PATTERN "*.keel")
 install(DIRECTORY x/ DESTINATION x FILES_MATCHING PATTERN "*.kova" PATTERN "*.keel")
 install(DIRECTORY runtime/ DESTINATION runtime FILES_MATCHING PATTERN "*.kova" PATTERN "*.keel" PATTERN "*.def")
 install(DIRECTORY runtime/abi/include/keel/runtime DESTINATION include/keel)
@@ -2156,7 +2169,7 @@ endif()
 if(_keel_test_ninja_exe)
     string(APPEND _keel_depfile_test_environment ";KOVA_TEST_NINJA=${_keel_test_ninja_exe}")
 endif()
-foreach(suite IN ITEMS depfile_emission cmake_depfile_incremental)
+foreach(suite IN ITEMS depfile_emission cmake_depfile_incremental bmeta_cgu_early_cutoff)
     add_test(NAME kova_${suite}
         COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_${suite}.py")
     set_tests_properties(kova_${suite} PROPERTIES
@@ -2240,6 +2253,11 @@ if(KEEL_SHARED_LLVM_BRIDGE)
     keel_stage_shared_bridge(_keel_stage1_test_dll "${_keel_stage1_test_dir}")
 endif()
 add_custom_target(kova_stage1_test_harness ALL DEPENDS "${_keel_stage1_test_exe}" ${_keel_stage1_test_dll})
+
+add_test(NAME kova_bc01_package_conformance
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_bc01.py"
+            "${_keel_public_exe}")
+set_tests_properties(kova_bc01_package_conformance PROPERTIES TIMEOUT 240)
 
 add_test(NAME kova_stage1_check_snapshot
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stage1_check_snapshot.py"

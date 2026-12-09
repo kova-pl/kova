@@ -157,16 +157,7 @@ fn param_trait_bound(st: CompilerState, parameter: i64, owner: i64, method: Stri
     let mut ambiguous: bool = false
     let mut more: bool = true
     while more {
-        let mut name: String = peek_text(st)
-        advance(st)
-        while consume_kind(st, 46) {
-            name = peek_text(st)
-            advance(st)
-        }
-        if peek_kind(st) == 91 {
-            skip_type_arguments(st)
-        }
-        let trait_ty: i64 = lookup_trait(st, name)
+        let (_name, trait_ty) = parse_trait_bound(st, true)
         let declaring: i64 = bound_declaring_trait(st, trait_ty, method, ivec_new())
         if declaring == -2 {
             ambiguous = true
@@ -177,7 +168,7 @@ fn param_trait_bound(st: CompilerState, parameter: i64, owner: i64, method: Stri
                 found = declaring
             }
         }
-        more = consume_kind(st, 43)
+        more = consume_kind(st, TOK_PLUS)
     }
     set_pos(st, saved)
     if ambiguous {
@@ -325,14 +316,8 @@ fn generic_definition_bounds(st: CompilerState, parameter: i64) -> i64 {
     set_pos(st, parameter + 2)
     let mut more = true
     while more {
-        let mut name = peek_text(st)
-        advance(st)
-        while consume_kind(st, TOK_DOT) {
-            name = peek_text(st)
-            advance(st)
-        }
-        if peek_kind(st) == TOK_LBRACKET { skip_type_arguments(st) }
-        let _bound = ivec_push(bounds, lookup_trait(st, name))
+        let (_name, trait_ty) = parse_trait_bound(st, true)
+        let _bound = ivec_push(bounds, trait_ty)
         more = consume_kind(st, TOK_PLUS)
     }
     set_pos(st, saved)
@@ -431,6 +416,9 @@ fn note_generic_parameter_call(st: CompilerState, signature: i64, binding: i64, 
 }
 
 fn generic_definition_call_name(st: CompilerState, pos: i64, name: String) -> String {
+    if qualified_package(st, token_package(st, pos)) {
+        return local_package_name(st, pos, name, false)
+    }
     let imported = explicit_import_binding(st, token_package(st, pos), name)
     return if imported == "" { name } else { imported }
 }
@@ -497,6 +485,9 @@ fn check_generic_direct_call(st: CompilerState, parameters: i64, signature: i64,
     check_generic_definition_call(st, parameters, locals, template, open + 1)
     let id = lookup_fn(st, target)
     let resolved = if id < 0 && target == "eprintln" { lookup_fn(st, std_io_eprintln_name()) } else { id }
+    if resolved >= 0 || template != 0 {
+        record_tidy_call(st, pos, if template != 0 { ivec_get(template, 0) } else { ivec_get(st.fn_positions, resolved) })
+    }
     note_generic_definition_call(st, pos, name, resolved, template)
     let mask = if template == 0 { effect_parameter_index(st, resolved) }
         else { signature_effect_parameter(ivec_get(template, 3)) }
@@ -651,6 +642,20 @@ fn check_generic_definition(st: CompilerState, parameters: i64, signature: i64, 
                 let open = generic_definition_call_open(st, i + 2)
                 if open >= 0 {
                     let member = token_text(st, i + 1)
+                    if qualified_package(st, token_package(st, i)) &&
+                        generic_definition_binding_index(st, locals, token_text(st, i - 1)) < 0 {
+                        let saved = cur_pos(st)
+                        set_pos(st, i)
+                        let imported = resolve_package_binding(st, i - 1, token_text(st, i - 1), false)
+                        set_pos(st, saved)
+                        if imported != "" {
+                            if open > non_postfix_end { non_postfix_end = open }
+                            note_generic_definition_call(st, i + 1, member, lookup_fn(st, imported),
+                                lookup_function_template(st, imported))
+                            i += 1
+                            continue
+                        }
+                    }
                     let owner_name = token_text(st, if receiver >= 0 { receiver } else { i - 1 })
                     let owner = lookup_aggregate(st, owner_name)
                     let field = lookup_member(st, owner, member)

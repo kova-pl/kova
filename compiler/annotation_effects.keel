@@ -433,7 +433,7 @@ fn check_must_use(st: CompilerState, pos: i64, value: String, ty: i64) {
     }
 }
 
-fn export_symbol(st: CompilerState, entry: i64, fallback: String) -> String {
+fn export_symbol(st: CompilerState, entry: i64, id: i64) -> String {
     let symbol = annotation_arg(st, entry, "symbol")
     if symbol >= 0 { return token_text(st, symbol) }
     let name = annotation_arg(st, entry, "name")
@@ -447,7 +447,9 @@ fn export_symbol(st: CompilerState, entry: i64, fallback: String) -> String {
         }
         i += 1
     }
-    return fallback
+    let pos = ivec_get(st.fn_positions, id)
+    return if qualified_package(st, token_package(st, pos)) { token_text(st, pos) }
+        else { svec_get(st.fn_names, id) }
 }
 
 fn valid_export_symbol(symbol: String) -> bool {
@@ -551,6 +553,9 @@ fn emit_function_attributes(st: CompilerState, id: i64, external: bool) {
     let flags = ivec_get(st.fn_flags, id)
     let pos = ivec_get(st.fn_positions, id)
     let defining_pkg = package_name(st, pos)
+    if qualified_package(st, token_package(st, pos)) && has_decl_flag(flags, 16) && !is_extern_c(flags) {
+        emit_line(st, prefix + "package_abi")
+    }
     if external && is_extern_c(flags) && str_eq(defining_pkg, "std.math") {
         emit_line(st, prefix + "wasm_math_intrinsic")
     }
@@ -600,7 +605,7 @@ fn emit_function_attributes(st: CompilerState, id: i64, external: bool) {
         compatible = c_abi_type(st, param, false)
         i += 1
     }
-    let symbol = export_symbol(st, exporting, name)
+    let symbol = export_symbol(st, exporting, id)
     if !compatible || str_eq(name, "main") {
         report_error_at(st, pos, "E0817", "export signature or symbol is incompatible with the C ABI")
         return
@@ -796,10 +801,29 @@ fn modeled_non_io_foreign(st: CompilerState, id: i64, flags: i64) -> bool {
     }
     if owner == "std.internal.rt" &&
         (name == "keel_chunk_mgr_create" || name == "keel_chunk_mgr_alloc" || name == "keel_str_slice_cstr" ||
-         name == "keel_bytes_data" || name == "keel_bytes_commit" || name == "keel_bytes_at") {
+         name == "keel_str_eq_cstr" || name == "keel_bytes_data" || name == "keel_bytes_commit" ||
+         name == "keel_bytes_len" || name == "keel_bytes_at") {
         return true
     }
-    if owner == "std.bytes" && (name == "keel_bytes_create_owned" || name == "keel_bytes_destroy") {
+    if owner == "std.bytes" &&
+        (name == "keel_bytes_create" || name == "keel_bytes_create_owned" ||
+         name == "keel_bytes_from_str" || name == "keel_bytes_from_str_owned" ||
+         name == "keel_bytes_evacuate" || name == "keel_bytes_destroy" ||
+         name == "keel_bytes_capacity" || name == "keel_bytes_clear" || name == "keel_bytes_reserve" ||
+         name == "keel_bytes_is_arena_backed" || name == "keel_bytes_push" || name == "keel_bytes_append" ||
+         name == "keel_bytes_append_str" || name == "keel_bytes_set" || name == "keel_bytes_slice" ||
+         name == "keel_bytes_slice_owned" || name == "keel_bytes_eq" || name == "keel_bytes_starts_with" ||
+         name == "keel_bytes_ends_with" || name == "keel_bytes_index_of_byte" ||
+         name == "keel_bytes_valid_text" || name == "keel_bytes_to_str" || name == "keel_bytes_has_text") {
+        return true
+    }
+    if owner == "std.collections" &&
+        (name == "keel_typed_buf_create" || name == "keel_typed_buf_create_owned" ||
+         name == "keel_typed_buf_clone_owned" || name == "keel_typed_buf_data" || name == "keel_typed_buf_len" ||
+         name == "keel_typed_buf_cap" || name == "keel_typed_buf_reserve" || name == "keel_typed_buf_set_len" ||
+         name == "keel_typed_buf_clear" || name == "keel_typed_buf_destroy" ||
+         name == "keel_typed_buf_is_arena_backed" || name == "keel_typed_buf_check_unpinned" ||
+         name == "keel_typed_buf_iter_begin" || name == "keel_typed_buf_iter_end") {
         return true
     }
     if owner == "std.json" &&
@@ -810,6 +834,11 @@ fn modeled_non_io_foreign(st: CompilerState, id: i64, flags: i64) -> bool {
     if owner == "std.task" &&
         (name == "keel_task_local_create" || name == "keel_task_local_push" ||
          name == "keel_task_local_pop" || name == "keel_task_local_get") {
+        return true
+    }
+    if owner == "std.sync" &&
+        (name == "keel_retry_counter_init" || name == "keel_retry_counter_load" ||
+         name == "keel_retry_counter_try_debit") {
         return true
     }
     // The shipped runtime's explicit pure C declarations model in-process
@@ -830,7 +859,7 @@ fn bounded_diagnostic_entry(st: CompilerState, id: i64) -> bool {
     if !bundled_effect_declaration(st, decl) || metadata_declaration(st, decl) { return false }
     let package = package_name(st, decl)
     let name = token_text(st, decl)
-    if package == "rt.obs.log_export" { return name == "export_log_submit_bounded" }
+    if package == "core.obs.log_export" { return name == "export_log_submit_bounded" }
     if package != "std.obs" || !has_receiver(st, id) { return false }
     let receiver = aggregate_base_name(st, ivec_get(fn_param_types(st, id), 0))
     if receiver == "SelfBoundedLogger" { return name == "emit_bounded" }

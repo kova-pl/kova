@@ -28,11 +28,15 @@ def main():
         (standard / mem).read_text(encoding="utf-8"),
         flags=re.MULTILINE | re.DOTALL,
     )
+    # The bootstrap compiler only uses the core memory managers. Its loader
+    # cannot resolve the bundled core.obs modules behind the lease re-export.
+    compatible = compatible.replace("import foreign_lease\n", "")
     if args.destination.exists():
         shutil.rmtree(args.destination)
     shutil.copytree(standard, args.destination / "std")
     (args.destination / "std" / mem).write_text(compatible, encoding="utf-8")
     if args.seed:
+        link_source(args.source / "core", args.destination / "core")
         link_source(args.source / "runtime", args.destination / "rt")
         link_source(args.source / "runtime", args.destination / "runtime")
         link_source(args.source / "compiler", args.destination / "stage1")

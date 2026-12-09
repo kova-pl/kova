@@ -227,6 +227,8 @@ fn compile_program(mut st: CompilerState, starts: i64, timings: i64, check_resul
             if check == None { read_state_cell(st.kir_buf) } else { -1 })
     }
     collect_lazy_imports(st)
+    index_package_imports(st)
+    if error_count(st) != 0 { return "" }
     register_builtin(st, "println", 3, 1, -1)
     register_builtin(st, "print_str", 3, 1, -1)
     register_builtin(st, "print_i64", 3, 0, -1)
@@ -272,6 +274,7 @@ fn compile_program(mut st: CompilerState, starts: i64, timings: i64, check_resul
     if error_count(st) != 0 {
         return ""
     }
+    validate_selective_package_imports(st)
     check_generic_definitions(st)
     validate_pending_struct_defaults(st)
     if error_count(st) != 0 {
@@ -287,9 +290,11 @@ fn compile_program(mut st: CompilerState, starts: i64, timings: i64, check_resul
     if error_count(st) != 0 {
         return ""
     }
+    let cgu_bodies = bmeta_codegen_body_index(st)
+    defer cgu_bodies.bodies.destroy()
     i = 0
     while i < ivec_len(declarations) {
-        emit_declaration(st, ivec_get(declarations, i))
+        emit_declaration(st, ivec_get(declarations, i), cgu_bodies)
         i += 1
     }
 
@@ -298,7 +303,7 @@ fn compile_program(mut st: CompilerState, starts: i64, timings: i64, check_resul
     install_builtin_support(st)
     emit_test_declarations(st, tests)
     while i < ivec_len(declarations) {
-        emit_declaration(st, ivec_get(declarations, i))
+        emit_declaration(st, ivec_get(declarations, i), cgu_bodies)
         i += 1
     }
     if error_count(st) == 0 { validate_body_effects(st) }
@@ -308,6 +313,7 @@ fn compile_program(mut st: CompilerState, starts: i64, timings: i64, check_resul
     validate_schema_applications(st)
     validate_trait_bounds(st)
     validate_trait_conflicts(st)
+    validate_qualified_public_contracts(st)
     validate_aggregate_layouts(st)
     if error_count(st) == 0 { validate_modal_aggregate_layouts(st) }
     if error_count(st) != 0 {
@@ -317,6 +323,7 @@ fn compile_program(mut st: CompilerState, starts: i64, timings: i64, check_resul
     emit_dyn_vtables(st)
     i = 0
     while i < svec_len(st.closure_functions) {
+        if let Some(pos) = st.closure_function_positions.get(i) { emit_kir_location(st, pos) }
         emit_line(st, svec_get(st.closure_functions, i))
         i += 1
     }
@@ -594,7 +601,7 @@ fn stage1_emit_c_header(st: CompilerState, kir: String, output: String) -> Resul
         let id = ivec_get(declaration, 0)
         let annotation = function_annotation(st, id, "export")
         if annotation == 0 { continue }
-        let symbol = export_symbol(st, annotation, svec_get(st.fn_names, id))
+        let symbol = export_symbol(st, annotation, id)
         if !pattern_keys_have(st.export_symbols, symbol) { continue }
         let names = ivec_get(ivec_get(declaration, 1), 1)
         let types = fn_param_types(st, id)
