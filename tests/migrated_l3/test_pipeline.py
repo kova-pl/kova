@@ -727,6 +727,18 @@ class MetadataContractTests(Case):
             [('A', '1'), ('Z', '2')],
         )
 
+        consumer = self.source('consumer.keel', 'import api\nfn main() -> i64 { return 0 }\n')
+        metadata = self.work / 'api.bmeta'
+        for wrapped in (False, True):
+            with self.subTest(wrapped=wrapped):
+                payload = original if wrapped else summary
+                write(metadata, json.dumps(payload))
+                self.ok(['check', consumer])
+                summary['keys'] = [{'name': 'REQUEST_ID', 'type': 'i64'}]
+                write(metadata, json.dumps(payload))
+                self.assertEqual(self.diagnostic_codes(consumer), {'E0733'})
+                summary['keys'] = []
+
     def test_annotation_metadata_and_consumer_defaults(self) -> None:
         source = self.source('producer.keel', 'package producer\n@align(32)\n@repr(.packed)\npub struct Aligned { hidden: u8, pub value: i64 }\n@annotation(targets: [.fn], repeatable: true)\npub struct Marker { name: String, retries: i64 = 3 }\n@deprecated(note: "old API", since: "1.0")\n@must_use("preserve answer")\npub comptime fn answer(n: i64) -> i64 { return n + 2 }\n')
         first = self.bmeta(source)
