@@ -342,13 +342,14 @@ class EnvironmentTests(unittest.TestCase):
         self.assertIn("KOVA_STATIC_TOOLCHAIN=ON", env)
         self.assertIn(f"KOVA_MUSL_SYSROOT={self.dest.as_posix()}/sysroot", env)
         self.assertIn(f"KOVA_STATIC_TOOLCHAIN_SYSROOT={self.dest.as_posix()}/sysroot/lib", env)
-        self.assertEqual(path, "")
+        self.assertEqual(path.strip(), (self.dest / "bin").resolve().as_posix())
 
     def test_macos_environment_has_no_musl_sysroot(self):
-        env, _ = self.emit("macos-arm64")
+        env, path = self.emit("macos-arm64")
         self.assertIn("LLVM_ROOT=", env)
         self.assertIn("KOVA_STATIC_TOOLCHAIN=ON", env)
         self.assertNotIn("KOVA_MUSL_SYSROOT", env)
+        self.assertEqual(path.strip(), (self.dest / "bin").resolve().as_posix())
 
     def test_windows_environment_uses_forward_slashes_and_path(self):
         env, path = self.emit("windows-x86_64")
@@ -496,7 +497,12 @@ class HostToolsTests(unittest.TestCase):
                 self.assertEqual((dest / "bin/clang++").readlink(), Path("clang"))
                 self.assertEqual(
                     env_file.read_text().splitlines(),
-                    [f"CC={dest}/bin/clang", f"CXX={dest}/bin/clang++"],
+                    [
+                        f"CC={dest}/bin/clang",
+                        f"CXX={dest}/bin/clang++",
+                        f"HOST_CLANG_SHA256={record['sha256']}",
+                        "HOST_CLANG_VERSION=23.1.6",
+                    ],
                 )
                 self.assertEqual(path_file.read_text().splitlines(), [str(dest / "bin")])
                 (dest / "bin/clang").unlink()
@@ -508,11 +514,12 @@ class HostToolsTests(unittest.TestCase):
 class ReleaseDownloadTests(unittest.TestCase):
     def test_bearer_header_is_scoped_to_the_initial_github_request(self):
         with tempfile.TemporaryDirectory() as temporary, patch.dict(
-            os.environ, {"GITHUB_TOKEN": "test-fallback-token"}, clear=True
+            os.environ, {"GH_TOKEN": "test-gh-token", "GITHUB_TOKEN": "test-fallback-token"}, clear=True
         ):
             for host, expected in (
-                ("github.com", "Bearer test-fallback-token"),
-                ("api.github.com", "Bearer test-fallback-token"),
+                ("github.com", "Bearer test-gh-token"),
+                ("api.github.com", "Bearer test-gh-token"),
+                ("github.com.example.com", None),
                 ("release-assets.githubusercontent.com", None),
             ):
                 with self.subTest(host=host):

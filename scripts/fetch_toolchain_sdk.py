@@ -429,10 +429,15 @@ def github_paths(args: argparse.Namespace) -> tuple[Path | None, Path | None]:
 
 
 def emit_github_env(
-    dest: Path, target: str, env_path: Path | None, path_file: Path | None, *, host_tools: bool = False
+    dest: Path, target: str, env_path: Path | None, path_file: Path | None, *, host_tools: dict | None = None
 ) -> None:
-    if host_tools:
-        values = [("CC", dest / "bin" / "clang"), ("CXX", dest / "bin" / "clang++")]
+    if host_tools is not None:
+        values = [
+            ("CC", dest / "bin" / "clang"),
+            ("CXX", dest / "bin" / "clang++"),
+            ("HOST_CLANG_SHA256", host_tools["sha256"]),
+            ("HOST_CLANG_VERSION", host_tools["llvm_version"]),
+        ]
     else:
         values = [("LLVM_ROOT", dest), ("KOVA_STATIC_TOOLCHAIN", "ON")]
         if target.startswith("linux-"):
@@ -450,7 +455,7 @@ def emit_github_env(
             for key, value in values:
                 normalized = str(value).replace("\\", "/")
                 stream.write(f"{key}={normalized}\n")
-    if path_file and (host_tools or target == "windows-x86_64"):
+    if path_file:
         with path_file.open("a", encoding="utf-8") as stream:
             value = str((dest / "bin").resolve()).replace(os.sep, "/").replace("\\", "/")
             stream.write(f"{value}\n")
@@ -535,7 +540,7 @@ def main(argv: list[str] | None = None) -> int:
             finally:
                 archive.unlink(missing_ok=True)
         if args.github_env:
-            emit_github_env(dest, target, env_path, path_file, host_tools=args.host_tools)
+            emit_github_env(dest, target, env_path, path_file, host_tools=record if args.host_tools else None)
         if args.verify_only:
             package = "host tools" if args.host_tools else "SDK"
             print(f"verified {target} {package} at {dest}", file=sys.stderr)

@@ -100,9 +100,6 @@ jobs:
       CACHE_ARCH: ${{ matrix.cache-arch }}
       RELEASE_VERSION: ${{ needs.plan.outputs.version }}
       RELEASE_TARGET: ${{ matrix.target }}
-      SDK_CACHE_PLATFORM: ${{ matrix.job }}
-      CC: /usr/lib/llvm-23/bin/clang-23
-      CXX: /usr/bin/clang++-23
       KEEL_CGU_JOBS: "1"
     defaults:
       run:
@@ -189,40 +186,30 @@ jobs:
         run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/prepare_ci_kova.py
 
       - &install-linux-tools
-        name: Install build tools and LLVM 23
+        name: Install Linux build dependencies
+        shell: bash
         run: |
-          set -o pipefail
-          curl --fail --silent --show-error --location --retry 3 \
-            https://apt.llvm.org/llvm-snapshot.gpg.key \
-            | sudo tee /usr/share/keyrings/apt.llvm.org.asc > /dev/null
-          echo 'deb [signed-by=/usr/share/keyrings/apt.llvm.org.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main' \
-            | sudo tee /etc/apt/sources.list.d/llvm-23.list > /dev/null
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake ninja-build python3 make perl xz-utils zstd ccache \
-            clang-23 lld-23 llvm-23 libclang-rt-23-dev
-          echo '/usr/lib/llvm-23/bin' >> "$GITHUB_PATH"
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++ python3 make perl xz-utils zstd ccache
 
-      - &restore-linux-sdk
-        name: Restore static musl + pruned LLVM 23 SDK
-        id: linux-llvm-cache
-        uses: actions/cache/restore@v5
-        with:
-          path: ${{ runner.temp }}/kova-toolchain-sdk-${{ env.RELEASE_TARGET }}
-          key: ${{ env.SDK_CACHE_PLATFORM }}-toolchain-sdk-v1-${{ hashFiles('toolchain-sdk.lock.json') }}
+      - &fetch-linux-host-tools
+        name: Fetch the pinned Clang host tools
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/fetch_toolchain_sdk.py --host-tools --target "$RELEASE_TARGET" --github-env
 
       - &fetch-linux-sdk
-        name: Build or verify static musl + pruned LLVM 23 SDK
+        name: Fetch static musl + pruned LLVM 23 SDK
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           python3 scripts/fetch_toolchain_sdk.py --target "$RELEASE_TARGET" \
             --dest "$RUNNER_TEMP/kova-toolchain-sdk-$RELEASE_TARGET" --github-env
 
-      - &save-linux-sdk
-        name: Save static musl + pruned LLVM 23 SDK
-        if: steps.linux-llvm-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v5
-        with:
-          path: ${{ runner.temp }}/kova-toolchain-sdk-${{ env.RELEASE_TARGET }}
-          key: ${{ steps.linux-llvm-cache.outputs.cache-primary-key }}
+      - &linux-clang-runtime
+        name: Install the SDK's musl compiler runtime for Clang
+        run: bash scripts/ci_setup_musl_clang_runtime.sh "${RELEASE_TARGET#linux-}"
 
       - uses: actions/setup-node@v4
         with:
@@ -535,9 +522,6 @@ jobs:
     timeout-minutes: 120
     env:
       RELEASE_TARGET: linux-x86_64
-      SDK_CACHE_PLATFORM: linux-x64
-      CC: /usr/lib/llvm-23/bin/clang-23
-      CXX: /usr/bin/clang++-23
       KEEL_CGU_JOBS: "1"
     steps:
       - uses: actions/checkout@v6
@@ -549,9 +533,9 @@ jobs:
 
       - *install-linux-tools
 
-      - *restore-linux-sdk
+      - *fetch-linux-host-tools
       - *fetch-linux-sdk
-      - *save-linux-sdk
+      - *linux-clang-runtime
 
       - name: Cache the cold-seed C and C++ objects
         uses: actions/cache@v5
@@ -625,32 +609,24 @@ jobs:
 
       - *prepare-native-kova
 
-      - name: Install build tools and LLVM
+      - name: Install macOS build dependencies
         run: |
           test "$(uname -m)" = arm64
-          brew install cmake ninja llvm@23 openssl@3 zstd ccache
-          llvm_bin="$(brew --prefix llvm@23)/bin"
-          test -x "$llvm_bin/clang" && test -x "$llvm_bin/clang++" || exit 1
-          printf 'CC=%s/clang\nCXX=%s/clang++\n' "$llvm_bin" "$llvm_bin" >> "$GITHUB_ENV"
-          echo "$llvm_bin" >> "$GITHUB_PATH"
+          brew install cmake ninja openssl@3 zstd ccache
           echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
+          sdkroot=$(xcrun --sdk macosx --show-sdk-path)
+          printf 'SDKROOT=%s\n' "$sdkroot" >> "$GITHUB_ENV"
 
-      - name: Restore static pruned LLVM 23 SDK (macOS 13.0)
-        id: macos-llvm-cache
-        uses: actions/cache/restore@v5
-        with:
-          path: ${{ runner.temp }}/kova-toolchain-sdk-macos-arm64
-          key: macos-arm64-toolchain-sdk-v1-${{ hashFiles('toolchain-sdk.lock.json') }}
+      - name: Fetch the pinned Clang host tools
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/fetch_toolchain_sdk.py --host-tools --target macos-arm64 --github-env
 
-      - name: Build or verify static pruned LLVM 23 SDK (macOS 13.0)
+      - name: Fetch static pruned LLVM 23 SDK (macOS 13.0)
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: python3 scripts/fetch_toolchain_sdk.py --target macos-arm64 --dest "$RUNNER_TEMP/kova-toolchain-sdk-macos-arm64" --github-env
-
-      - name: Save static pruned LLVM 23 SDK (macOS 13.0)
-        if: steps.macos-llvm-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v5
-        with:
-          path: ${{ runner.temp }}/kova-toolchain-sdk-macos-arm64
-          key: ${{ steps.macos-llvm-cache.outputs.cache-primary-key }}
 
       - uses: actions/setup-node@v4
         with:
@@ -772,23 +748,10 @@ jobs:
 
       - *prepare-native-kova
 
-      - name: Restore the LLVM SDK and static dependencies
-        id: llvm-cache
-        uses: actions/cache/restore@v5
-        with:
-          path: ${{ runner.temp }}/kova-toolchain-sdk-windows-x86_64
-          key: windows-x86_64-toolchain-sdk-v1-${{ hashFiles('toolchain-sdk.lock.json') }}
-
-      - name: Set up LLVM and LLD 23 with static dependencies
+      - name: Fetch the pinned Windows toolchain SDK
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: python scripts/fetch_toolchain_sdk.py --target windows-x86_64 --dest "$env:RUNNER_TEMP/kova-toolchain-sdk-windows-x86_64" --github-env
-
-      - name: Save the LLVM SDK and static dependencies
-        if: steps.llvm-cache.outputs.cache-hit != 'true'
-        continue-on-error: true
-        uses: actions/cache/save@v5
-        with:
-          path: ${{ runner.temp }}/kova-toolchain-sdk-windows-x86_64
-          key: ${{ steps.llvm-cache.outputs.cache-primary-key }}
 
       - name: Install sccache
         uses: mozilla-actions/sccache-action@fd02668681acd5f960e1372061bee5e3e987195c # v0.0.11
