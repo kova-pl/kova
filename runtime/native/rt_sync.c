@@ -2,6 +2,7 @@
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_keel_abi.h"
 #include "keel/runtime/rt_types.h"
+#include "rt_sched_sync_internal.h"
 
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -1764,6 +1765,13 @@ void keel_sync_shared_yield(void) {
     else keel_wait_spin_yield();
 }
 
+/* The Kova acquire loop calls this only after the production mutex CAS misses. */
+void keel_sync_mutex_contended(const void* state) {
+    const bool observed = keel_sched_obs_begin_resource_wait(KEEL_OBS_WAIT_LOCK, state);
+    keel_sync_shared_yield();
+    if (observed) keel_sched_obs_end_resource_wait();
+}
+
 extern int32_t keel_sync_shared_acquire(_Atomic int32_t* state, const _Atomic bool* poisoned,
                                         int32_t held, bool reader);
 
@@ -1787,6 +1795,7 @@ static void shared_exclusive_release(_Atomic int32_t* state, _Atomic bool* poiso
 
 static void mutex_cleanup(void* ctx, keel_cleanup_reason_t reason) {
     keel_mutex_t* m = ctx;
+    atomic_store_explicit(&m->owner_task_id_gen, 0, memory_order_relaxed);
     shared_exclusive_release(&m->locked, &m->poisoned, &m->trap_on_poison, reason);
 }
 
@@ -1794,11 +1803,13 @@ void keel_mutex_init(keel_mutex_t* m) {
     atomic_init(&m->locked, 0);
     atomic_init(&m->poisoned, false);
     atomic_init(&m->trap_on_poison, false);
+    atomic_init(&m->owner_task_id_gen, 0);
     m->cleanup = (keel_cleanup_node_t){0};
 }
 
 bool keel_mutex_lock(keel_mutex_t* m) {
     if (!shared_acquire(&m->locked, &m->poisoned, &m->trap_on_poison, 1, false)) return false;
+    atomic_store_explicit(&m->owner_task_id_gen, keel_carrier_current_owner_id(), memory_order_release);
     keel_rt_enter_shared_write_lock();
     keel_cleanup_push(&m->cleanup, KEEL_CLEANUP_KIND_LOCK_POISON, mutex_cleanup, m);
     return true;

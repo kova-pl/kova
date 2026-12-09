@@ -52,6 +52,7 @@ struct keel_sl_task {
     void* handle;
     keel_async_slab_t slab;
     keel_async_frame_hdr_t* frame_head;
+    uint64_t owner_id;
     uint64_t sleep_deadline;
     uint64_t wake_ns;
     int64_t last_status;
@@ -72,6 +73,11 @@ struct keel_sl_task {
 
 static KEEL_THREAD_LOCAL keel_sl_task_t* sl_current_task;
 static KEEL_THREAD_LOCAL int64_t sl_last_status;
+
+uint64_t* keel_stackless_owner_id_slot(void) {
+    return sl_current_task ? &sl_current_task->owner_id : NULL;
+}
+
 /* A native carrier or reactor owns this slot for its entire thread lifetime. */
 static KEEL_THREAD_LOCAL keel_carrier_heartbeat_128b_t carrier_heartbeat;
 

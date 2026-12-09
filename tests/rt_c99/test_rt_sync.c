@@ -1167,6 +1167,44 @@ static void test_task_scope_guard_native_unwind(void) { NativeUnwindGuard guard 
     CHECK(2574, guard.scheduler); keel_cleanup_node_t* mark = keel_cleanup_top();
     bool ok = keel_rt_isolate_call_unwind(trap_in_native_scope, &guard, jump_from_native_trap); CHECK(2585, !ok && keel_cleanup_top() == mark);
     keel_local_sched_destroy(guard.scheduler); }
+typedef struct {
+    keel_local_sched_t* scheduler;
+    keel_mutex_t mutex;
+    uint64_t first_owner;
+    uint64_t second_owner;
+    bool attempted;
+} MutexOwners;
+
+static void mutex_contender(void* arg) {
+    MutexOwners* scene = arg;
+    scene->attempted = true;
+    CHECK(2591, keel_mutex_lock(&scene->mutex));
+    scene->second_owner = atomic_load(&scene->mutex.owner_task_id_gen);
+    keel_mutex_unlock(&scene->mutex);
+}
+
+static void mutex_holder(void* arg) {
+    MutexOwners* scene = arg;
+    CHECK(2592, keel_mutex_lock(&scene->mutex));
+    scene->first_owner = atomic_load(&scene->mutex.owner_task_id_gen);
+    SPAWN_LOCAL(2593, scene->scheduler, mutex_contender, scene);
+    keel_coro_yield();
+    CHECK(2594, scene->attempted && scene->second_owner == 0 &&
+                atomic_load(&scene->mutex.owner_task_id_gen) == scene->first_owner);
+    keel_mutex_unlock(&scene->mutex);
+}
+
+static void test_mutex_owners(void) {
+    LOCAL(2595, scheduler, 0);
+    MutexOwners scene = {.scheduler = scheduler};
+    keel_mutex_init(&scene.mutex);
+    SPAWN_LOCAL(2596, scheduler, mutex_holder, &scene);
+    LOCAL_IDLE(2597, scheduler, after(5 * second));
+    CHECK(2597, scene.first_owner && scene.second_owner && scene.first_owner != scene.second_owner &&
+                atomic_load(&scene.mutex.owner_task_id_gen) == 0);
+    keel_local_sched_destroy(scheduler);
+}
+
 #if !defined(_WIN32)
 typedef struct { keel_mutex_t mutex; keel_rwlock_t rwlock; bool observed_lock; } PoisonScene;
 static keel_trap_decision_t inspect_locked_trap(void* arg, const keel_trap_info_t* info, bool locked) { PoisonScene* scene = arg;
@@ -1176,6 +1214,7 @@ static void unlock_in_defer(void* arg, keel_cleanup_reason_t reason) { CHECK(260
     keel_rwlock_write_unlock(arg); }
 static int64_t trap_with_shared_locks(void* arg) { PoisonScene* scene = arg;
     CHECK(2611, keel_mutex_lock(&scene->mutex) && keel_rwlock_write_lock(&scene->rwlock)); keel_cleanup_node_t unlock;
+    CHECK(2612, atomic_load(&scene->mutex.owner_task_id_gen) != 0);
     keel_cleanup_push(&unlock, KEEL_CLEANUP_KIND_DEFER, unlock_in_defer, &scene->rwlock);
     keel_trap_with_kind(KEEL_TRAP_KIND_EXPLICIT_PANIC, "panic while writing shared state");
     return 0; }
@@ -1196,7 +1235,8 @@ static void test_shared_lock_auto_poisoning(void) {
         (void)keel_local_sched_wait_idle(scheduler, after(5 * second)); _exit(0); }
     int status = 0; CHECK(2642, waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 101);
     CHECK(2644, test_load(&scene->observed_lock) && atomic_load(&scene->mutex.poisoned) && atomic_load(&scene->rwlock.poisoned) &&
-          atomic_load(&scene->mutex.locked) == 0 && atomic_load(&scene->rwlock.state) == 0);
+          atomic_load(&scene->mutex.locked) == 0 && atomic_load(&scene->mutex.owner_task_id_gen) == 0 &&
+          atomic_load(&scene->rwlock.state) == 0);
     keel_trap_info_t info = {0};
     for (size_t i = 0; i < 3; ++i) {
         PoisonProbe probe = {scene, i};
@@ -1206,6 +1246,7 @@ static void test_shared_lock_auto_poisoning(void) {
 #endif
 
 int main(void) {
+    test_mutex_owners();
 #if !defined(_WIN32)
     test_shared_lock_auto_poisoning();
 #endif

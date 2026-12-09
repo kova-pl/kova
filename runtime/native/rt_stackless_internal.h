@@ -6,6 +6,7 @@
 #include "keel/runtime/rt_obs_stub.h"
 
 keel_async_frame_hdr_t** keel_async_frame_slot(void);
+uint64_t* keel_stackless_owner_id_slot(void);
 keel_carrier_heartbeat_128b_t* keel_carrier_hb128_current(void);
 void keel_sched_carrier_hb128_step(keel_carrier_heartbeat_128b_t* slot, uint32_t site_id);
 void keel_carrier_hb128_record_task_polled(keel_carrier_heartbeat_128b_t* slot);

@@ -4,6 +4,7 @@
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_conc.h"
 #include "rt_sched_sync_internal.h"
+#include "rt_stackless_internal.h"
 #if !defined(KEEL_WASM_MINIMAL)
 #include "keel/runtime/rt_debug.h"
 #endif
@@ -237,6 +238,7 @@ struct keel_exec_rec {
     keel_cancel_state_t shield_cancel;
     uint64_t episode_id;
     uint64_t deadline_ns;
+    uint64_t owner_id;
     keel_wake_target_t* episode;
     keel_context_frame_t root_frame;
     keel_context_frame_t* frame;
@@ -409,6 +411,16 @@ static void notify_target(keel_wake_target_t* target, bool timeout) {
 }
 
 keel_exec_rec_t* keel_task_current_exec(void) { return bound_rec; }
+
+uint64_t keel_carrier_current_owner_id(void) {
+    static _Atomic uint64_t next_id = 1;
+    static KEEL_THREAD_LOCAL uint64_t thread_id;
+    uint64_t* id = keel_stackless_owner_id_slot();
+    if (!id) id = bound_rec ? &bound_rec->owner_id : &thread_id;
+    /* Each task lease receives a fresh identity even when its record is reused. */
+    if (*id == 0) *id = atomic_fetch_add_explicit(&next_id, 1, memory_order_relaxed);
+    return *id;
+}
 
 keel_exec_rec_t* keel_task_interruptible_exec(void) {
     keel_exec_rec_t* rec = bound_rec;

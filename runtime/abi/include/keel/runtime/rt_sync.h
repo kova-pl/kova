@@ -22,10 +22,12 @@ typedef struct {
     std::atomic<int32_t> locked;
     std::atomic<bool> poisoned;
     std::atomic<bool> trap_on_poison;
+    std::atomic<uint64_t> owner_task_id_gen;
 #else
     _Atomic int32_t locked;
     _Atomic bool poisoned;
     _Atomic bool trap_on_poison;
+    _Atomic uint64_t owner_task_id_gen;
 #endif
     keel_cleanup_node_t cleanup;
 } keel_mutex_t;
