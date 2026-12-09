@@ -1,5 +1,6 @@
 """Verify the cache wiring and fresh bootstrap gates in GitHub Actions."""
 
+from fnmatch import fnmatchcase
 import json
 import os
 import re
@@ -18,6 +19,9 @@ except ImportError:
 
 
 WORKFLOWS = Path(__file__).resolve().parents[2] / ".github/workflows"
+sys.path.insert(0, str(WORKFLOWS.parents[1] / "scripts"))
+import ci_cache_helper
+
 DRAFT_PR_GUARD = "github.event_name != 'pull_request' || !github.event.pull_request.draft"
 MAIN_REF = "github.ref == 'refs/heads/main'"
 REGULAR_CI = "inputs.warm_only != true"
@@ -121,6 +125,17 @@ class WorkflowCacheTests(unittest.TestCase):
             "uses": "./.github/workflows/ci.yml",
             "with": {"warm_only": True},
         }})
+
+    def test_cache_warmer_covers_every_native_source_suffix_in_every_root(self):
+        paths = load_workflow(WORKFLOWS / "ci-cache-warm.yml")["on"]["push"]["paths"]
+        for root in ci_cache_helper.NATIVE_SOURCE_ROOTS:
+            for suffix in ci_cache_helper.NATIVE_SOURCE_SUFFIXES:
+                sample = f"{root}/sub/probe{suffix}"
+                with self.subTest(root=root, suffix=suffix):
+                    self.assertTrue(
+                        any(fnmatchcase(sample, pattern) for pattern in paths),
+                        f"{sample} does not match the cache warmer path filter",
+                    )
 
     def test_only_the_mac_warmer_admission_job_reads_actions(self):
         ci = load_workflow(WORKFLOWS / "ci.yml")
