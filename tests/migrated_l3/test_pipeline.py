@@ -338,7 +338,7 @@ class LlvmContractTests(Case):
         )
         self.assertIn('private unnamed_addr constant [4 x i64] [i64 13, i64 22, i64 17, i64 91]', release)
         self.assertIn('getelementptr', read_release)
-        self.assertIn('@.kova.array', read_release)
+        self.assertIn('@.keel.array', read_release)
         self.assertNotIn('alloca', read_release)
         self.assertNotIn('memcpy', read_release)
         self.assertNotIn('load [4 x i64]', read_release)

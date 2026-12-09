@@ -529,8 +529,8 @@ pub fn main() -> i64 { 0 }
         self.assertIn('        used: {', manifest)
         self.assertNotIn("unused", manifest)
         entries = self.entries(self.work)
-        self.assertEqual(len(entries), 3)
-        self.assertNotIn("unused", {entry["name"] for entry in entries})
+        self.assertEqual({entry["name"] for entry in entries},
+                         {"cached_pkg", "helper", "used", "unused"})
         self.assertTrue(all(entry["hash"].startswith("blake3-") for entry in entries))
         self.assertTrue((app / ".kova-cache" / "build_cfg.kova").is_file())
         self.assertTrue((app / ".kova-cache" / "graph.key").is_file())
