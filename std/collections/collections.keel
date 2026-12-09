@@ -68,6 +68,16 @@ pub struct DequeSliceRanges {
     pub second_len: i64,
 }
 
+/// COL-16 pure deterministic container resource & occupancy observation snapshot
+/// (zero hidden I/O, zero allocation, zero mutation).
+pub struct CollectionResourceStats {
+    pub live_len: i64,
+    pub reserved_capacity: i64,
+    pub backing_units: i64,
+    pub reclaimable_slots: i64,
+    pub arena_backed: bool,
+}
+
 extern "C" fn keel_collection_words_create(count: i64) -> i64
 extern "C" fn keel_collection_words_destroy(address: i64) -> void
 @no_suspend
@@ -165,6 +175,94 @@ pub fn checked_needed_capacity(current_len: i64, additional: i64) -> Result[i64,
         return Err(CollectionErrorKind.CapacityExceeded)
     }
     return Ok(current_len + additional)
+}
+
+/// BC-04 lossless checked conversion from `usize` to non-negative `i64` without `lossy_to`.
+@no_suspend
+pub fn checked_usize_to_i64(n: usize) -> Result[i64, CollectionErrorKind] {
+    let raw = builtin.to[u64](n)
+    let max_i64: u64 = 9223372036854775807
+    if raw > max_i64 {
+        return Err(CollectionErrorKind.CapacityExceeded)
+    }
+    return Ok(builtin.bitcast[i64](raw))
+}
+
+/// BC-04 checked inline capacity conversion (`const N: usize` -> `i64`).
+@no_suspend
+pub fn inline_cap_to_i64(n: usize) -> i64 {
+    return match checked_usize_to_i64(n) {
+        Ok(v) => v,
+        Err(_) => {
+            assert_msg(false, "inline capacity exceeds i64::MAX")
+            0
+        },
+    }
+}
+
+/// COL-07 pure fixed-capacity push admissibility predicate (`ArrayVec` / `SmallVec`).
+@no_suspend
+@requires(expr: "len >= 0 && cap >= 0 && len <= cap")
+@ensures(expr: "result == (len < cap)")
+@proves(fact: "std.collections.inline_vec_can_push: fixed_capacity_rejects_at_threshold_without_growth")
+@complexity(steps: "O(1)", max_allocs: 0)
+pub fn inline_vec_can_push(len: i64, cap: i64) -> bool {
+    return len < cap
+}
+
+/// COL-07 pure overflow-checked spill decision for `SmallVec.reserve(additional)`.
+@no_suspend
+@requires(expr: "cur_len >= 0 && additional >= 0 && inline_cap >= 0 && cur_len <= 4611686018427387903 && additional <= 4611686018427387903")
+@ensures(expr: "result.is_ok && ((cur_len + additional > inline_cap) ==> result.value) && ((cur_len + additional <= inline_cap) ==> !result.value)")
+@proves(fact: "std.collections.small_vec_needs_spill: spills_iff_checked_demand_exceeds_inline_budget")
+@complexity(steps: "O(1)", max_allocs: 0)
+pub fn small_vec_needs_spill(cur_len: i64, additional: i64, inline_cap: i64) -> Result[bool, CollectionErrorKind] {
+    if cur_len < 0 || additional < 0 {
+        return Err(CollectionErrorKind.IndexOutOfRange)
+    }
+    if cur_len > 9223372036854775807 - additional {
+        return Err(CollectionErrorKind.CapacityExceeded)
+    }
+    return Ok(cur_len + additional > inline_cap)
+}
+
+/// COL-07 monotonic spill invariant: `clear` / `pop` never implicitly demote spilled heap storage back to inline.
+@no_suspend
+@requires(expr: "inline_cap >= 0 && heap_cap >= inline_cap")
+@ensures(expr: "(spilled ==> result == heap_cap) && (!spilled ==> result == inline_cap) && result >= inline_cap")
+@proves(fact: "std.collections.small_vec_cap_after_clear: monotonic_spill_preserves_heap_capacity_across_clear")
+@complexity(steps: "O(1)", max_allocs: 0)
+pub fn small_vec_cap_after_clear(spilled: bool, inline_cap: i64, heap_cap: i64) -> i64 {
+    return if spilled { heap_cap } else { inline_cap }
+}
+
+/// COL-16 exact division-free rational watermark check (`live_len / reserved_capacity <= limit_permille / 1000`).
+@no_suspend
+@requires(expr: "live_len >= 0 && reserved_capacity >= 0 && live_len <= reserved_capacity && reserved_capacity <= 1073741824 && limit_permille >= 0 && limit_permille <= 1000")
+@ensures(expr: "(reserved_capacity == 0 ==> result == (live_len == 0)) && (limit_permille == 1000 ==> result) && (limit_permille == 0 ==> result == (live_len == 0))")
+@proves(fact: "std.collections.resource_within_watermark_permille: exact_rational_load_watermark_without_division_rounding")
+@observes(obligation: "rt.obs.collection_load_permille <= configured_capacity_watermark")
+@complexity(steps: "O(1)", max_allocs: 0)
+pub fn resource_within_watermark_permille(live_len: i64, reserved_capacity: i64, limit_permille: i64) -> bool {
+    if reserved_capacity <= 0 || limit_permille <= 0 {
+        return live_len == 0
+    }
+    if limit_permille >= 1000 {
+        return live_len <= reserved_capacity
+    }
+    return live_len * 1000 <= reserved_capacity * limit_permille
+}
+
+/// COL-16 pure deterministic utilization permille (`0..1000`) for runtime resource telemetry.
+@no_suspend
+pub fn resource_utilization_permille(live_len: i64, reserved_capacity: i64) -> i64 {
+    if reserved_capacity <= 0 || live_len <= 0 {
+        return 0
+    }
+    if live_len >= reserved_capacity {
+        return 1000
+    }
+    return (live_len * 1000) / reserved_capacity
 }
 
 pub trait HashKey {
@@ -487,6 +585,16 @@ impl BitSet {
             b += 1
         }
         return out
+    }
+
+    pub fn resource_stats(self) -> CollectionResourceStats {
+        return CollectionResourceStats {
+            live_len: self.count(),
+            reserved_capacity: self.num_bits,
+            backing_units: self.words.len(),
+            reclaimable_slots: self.num_bits - self.count(),
+            arena_backed: self.words.is_arena_backed(),
+        }
     }
 
     pub fn release(self) -> void {
