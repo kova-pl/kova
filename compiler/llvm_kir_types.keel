@@ -143,6 +143,7 @@ pub struct LkpModule {
     pub globals: Vec[LkpGlobal],
     pub files: HashMap[i64, String],
     pub cgu_contracts: HashMap[String, String],
+    pub cgu_owners: HashMap[String, String],
     pub cleanup_push_compat: bool = false,
 }
 
@@ -233,6 +234,7 @@ fn lkp_new_module() -> LkpModule {
         blocks: Vec[LkpBlock].new(), instructions: Vec[LkpInst].new(),
         globals: Vec[LkpGlobal].new(), files: HashMap[i64, String].new(),
         cgu_contracts: HashMap[String, String].new(),
+        cgu_owners: HashMap[String, String].new(),
     }
 }
 
@@ -295,6 +297,7 @@ pub fn lkp_free_module(module: LkpModule) {
     globals.destroy()
     files.destroy()
     module.cgu_contracts.destroy()
+    module.cgu_owners.destroy()
 }
 
 pub fn lkp_parse_error(result: LkpParseResult) -> String {
@@ -565,6 +568,18 @@ fn lkp_cgu_type_dependencies(module: LkpModule, id: i64, visited: HashSet[i64], 
     }
 }
 
+fn lkp_cgu_add_contract(module: LkpModule, contracts: HashSet[String], package_name: String) {
+    if let Some(contract) = module.cgu_contracts.get(package_name) {
+        let _added = contracts.insert("L1 " + package_name + " " + contract)
+    }
+}
+
+fn lkp_cgu_add_owner(module: LkpModule, contracts: HashSet[String], kind: String, name: String) {
+    if let Some(owner) = module.cgu_owners.get(kind + " " + name) {
+        lkp_cgu_add_contract(module, contracts, owner)
+    }
+}
+
 fn lkp_cgu_projected_declarations(module: LkpModule, assigned: Vec[i64], index: i64,
                                   names: HashMap[String, i64], globals: Vec[LkpCguDeclaration]) -> String {
     let referenced = HashSet[String].create()
@@ -585,6 +600,12 @@ fn lkp_cgu_projected_declarations(module: LkpModule, assigned: Vec[i64], index: 
             let inst = module.instructions.index_get(j)
             let name = lkp_cgu_reference(inst)
             if name != "" { let _reference = referenced.insert(name) }
+            if inst.opcode == "make_dyn" {
+                let table = "$vtable." + inst.operands.index_get(0).text + "." + inst.operands.index_get(1).text
+                lkp_cgu_add_owner(module, contracts, "vtable", table)
+            } else if inst.opcode == "dyn_call" {
+                let _trait = type_names.insert(inst.operands.index_get(0).text)
+            }
             lkp_cgu_type_dependencies(module, inst.type_id, visited_types, type_names)
             for operand in inst.operands {
                 if operand.kind == "type" || operand.kind == "binding" {
@@ -596,11 +617,14 @@ fn lkp_cgu_projected_declarations(module: LkpModule, assigned: Vec[i64], index: 
     if index == 0 {
         for global in module.globals {
             if global.kind != "VTABLE" { continue }
+            lkp_cgu_add_owner(module, contracts, "vtable", global.name)
+            let _trait = type_names.insert(global.target)
             for name in global.symbols { let _reference = referenced.insert(name) }
             lkp_cgu_type_dependencies(module, global.type_id, visited_types, type_names)
         }
     }
     for name in referenced {
+        lkp_cgu_add_owner(module, contracts, "function", name)
         let Some(id) = names.get(name) else { continue }
         let f = module.functions.index_get(id)
         lkp_cgu_type_dependencies(module, f.signature.result, visited_types, type_names)
@@ -612,13 +636,12 @@ fn lkp_cgu_projected_declarations(module: LkpModule, assigned: Vec[i64], index: 
             f.temperature + " " + f.suspension + " " + f.export_symbol +
             (if f.is_extern { " extern" } else { "" }) + (if f.wasm_math_intrinsic { " wasm-math" } else { "" })
         declarations.push(signature)
-        if let Some(contract) = module.cgu_contracts.get(origin.package_name) {
-            let _contract = contracts.insert("L1 " + origin.package_name + " " + contract)
-        }
+        lkp_cgu_add_contract(module, contracts, origin.package_name)
         if assigned.index_get(id) != index && origin.shared_body != "" {
             declarations.push("L2 " + name + " " + origin.shared_body)
         }
     }
+    for name in type_names { lkp_cgu_add_owner(module, contracts, "type", name) }
     for contract in contracts { declarations.push(contract) }
     declarations.sort_by(lkp_string_less)
     let buffer = unsafe { keel_buf_new() }

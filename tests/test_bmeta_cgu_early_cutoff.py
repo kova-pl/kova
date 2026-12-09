@@ -308,6 +308,56 @@ pub fn value() -> i64 {
         self.assertEqual(self.counts(self.build(compiler=producer, **abi)), (27, 0))
         self.run_program(10)
 
+    def test_type_and_extern_consumers_key_their_owners(self):
+        declarations = (
+            ("types", "pub struct Item { pub value: i64 }", "Item",
+             "Item { value: 7 }.value"),
+            ("foreign", 'pub extern "c" fn abs(value: i32) -> i32', "abs",
+             "i64(unsafe { abs(-3) })"),
+        )
+        for package, declaration, symbol, expression in declarations:
+            self.write(f"src/{package}.keel", f"package {package}\n{declaration}\npub const VERSION: i64 = 1\n")
+            self.write(f"src/{package}_client.keel", f"package {package}_client\n"
+                       f"import {package}.{{{symbol}}}\npub fn {package}_value() -> i64 {{ return {expression} }}\n")
+        self.write("src/main.keel", "import types_client.{types_value}\nimport foreign_client.{foreign_value}\n"
+                   "fn main() -> i64 { return types_value() + foreign_value() }\n")
+        options = {"KEEL_FRONTEND_CACHE": "0"}
+        self.assertEqual(self.counts(self.build(**options)), (0, 3))
+        for package, _, _, _ in declarations:
+            with self.subTest(package=package):
+                source = self.checkout / f"src/{package}.keel"
+                source.write_text(source.read_text(encoding="utf-8").replace("= 1", "= 2"), encoding="utf-8")
+                self.assertEqual(self.counts(self.build(**options)), (2, 1))
+                self.run_program(10)
+
+    def test_dyn_coercion_keys_the_impl_package(self):
+        self.write("src/api.keel", """\
+package api
+pub struct Item { pub value: i64 }
+pub trait Read { fn read(self) -> i64; }
+""")
+        impl = self.write("src/provider.keel", """\
+package provider
+import api.{Item, Read}
+impl Read for Item { fn read(self) -> i64 { return self.value } }
+pub const VERSION: i64 = 1
+""")
+        self.write("src/client.keel", """\
+package client
+import api.{Item, Read}
+import provider
+pub fn result() -> i64 {
+    let view: dyn Read = Item { value: 10 }
+    return view.read()
+}
+""")
+        self.write("src/main.keel", "import client.{result}\nfn main() -> i64 { return result() }\n")
+        options = {"KEEL_FRONTEND_CACHE": "0"}
+        self.assertEqual(self.counts(self.build(**options)), (0, 3))
+        impl.write_text(impl.read_text(encoding="utf-8").replace("= 1", "= 2"), encoding="utf-8")
+        self.assertEqual(self.counts(self.build(**options)), (0, 3))
+        self.run_program(10)
+
     def test_runtime_header_fallback_tracks_content(self):
         self.graph()
         self.assertEqual(self.counts(self.build()), (0, 27))
