@@ -3,6 +3,28 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
+raise_stack_headroom() {
+    local hard_kib soft_kib target_kib=32768
+    hard_kib="$(ulimit -Hs)" || return 0
+    soft_kib="$(ulimit -Ss)" || return 0
+    if [[ "$hard_kib" =~ ^[0-9]+$ ]] && (( hard_kib < target_kib )); then
+        target_kib="$hard_kib"
+    fi
+    if [[ "$soft_kib" =~ ^[0-9]+$ ]] && (( soft_kib < target_kib )); then
+        ulimit -Ss "$target_kib" 2>/dev/null || true
+    fi
+}
+
+if [[ "${1:-}" == "--test-stack-headroom" ]]; then
+    (
+        ulimit -Ss 4096
+        ulimit -Hs 8192
+        raise_stack_headroom
+        test "$(ulimit -Ss)" = 8192
+    )
+    exit 0
+fi
+
 if [[ "${1:-}" == "--test-publication-recovery" ]]; then
     exec python3 - "$ROOT_DIR" "$BASH" <<'PY'
 import hashlib
@@ -164,10 +186,7 @@ source "$ROOT_DIR/scripts/extract_bootstrap_seed.sh"
 # Mach-O LLD leaves the executable stack size unset. The cold Debug parser
 # needs more than the macOS default, so raise the inherited soft limit.
 if [[ "$(uname -s)" == "Darwin" ]]; then
-    stack_kib="$(ulimit -Ss)"
-    if [[ "$stack_kib" != "unlimited" && "$stack_kib" -lt 32768 ]]; then
-        ulimit -Ss 32768
-    fi
+    raise_stack_headroom
 fi
 
 # Bash holds this lock across CMake and both self-builds.
