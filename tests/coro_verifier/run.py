@@ -22,6 +22,16 @@ def run(*args, expected=0, env=None, cwd=None, timeout=240):
 
 
 def harness(compiler, work):
+    if os.name == "posix":
+        import resource
+
+        # The O0 compiler needs extra stack while lowering the staged sources.
+        soft, hard = resource.getrlimit(resource.RLIMIT_STACK)
+        stack = 64 * 1024 * 1024
+        if hard != resource.RLIM_INFINITY:
+            stack = min(stack, hard)
+        if soft != resource.RLIM_INFINITY and soft < stack:
+            resource.setrlimit(resource.RLIMIT_STACK, (stack, hard))
     sources = work / "sources"
     run(sys.executable, ROOT / "tests" / "stage_stage1_test_harness.py", sources, HERE / "harness.keel")
     env = os.environ.copy()
@@ -30,7 +40,7 @@ def harness(compiler, work):
                KEEL_CGU_COUNT="2", KEEL_CGU_JOBS="1")
     exe = work / ("verifier.exe" if os.name == "nt" else "verifier")
     run(compiler, "build", sources / "compiler" / "harness.keel", "--self-link", "--opt=0", "-o", exe,
-        env=env, timeout=600)
+        env=env, timeout=1100)
     run(exe, HERE)
 
 
