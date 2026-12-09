@@ -248,7 +248,7 @@ fn hpb_discover(path: String) -> Result[HpbLocation, String] {
     let mut root = path
     while true {
         let file = hpb_manifest_file(root)
-        if file != "" || hpb_is_file(path_join(root, "keel.work")) {
+        if file != "" || hpb_is_file(path_join(root, "kova.work")) || hpb_is_file(path_join(root, "keel.work")) {
             return Ok(HpbLocation { root: root, file: file })
         }
         let parent = path_dirname(root)
@@ -264,6 +264,14 @@ fn hpb_workspace_at(root: String) -> Result[Option[HpbWorkspace], String] {
         let parsed = try hpb_read_mod_kova(root)
         if let Some(m) = parsed.package { build_manifest_destroy(m) }
         if let Some(w) = parsed.workspace { return Ok(Some(HpbWorkspace { root: root, manifest: w, modern: true })) }
+    }
+    let separate = path_join(root, "kova.work")
+    if hpb_is_file(separate) {
+        let source = try hpb_read(separate, HPB_FILE_LIMIT)
+        let parsed = try parse_mod_kova(source)
+        if let Some(m) = parsed.package { build_manifest_destroy(m) }
+        let Some(w) = parsed.workspace else { return Err("kova.work: missing Workspace declaration") }
+        return Ok(Some(HpbWorkspace { root: root, manifest: w, modern: true }))
     }
     let legacy = path_join(root, "keel.work")
     if hpb_is_file(legacy) {
@@ -362,7 +370,16 @@ fn hpb_manifest(root: String, file: String, workspace: Option[HpbWorkspace]) -> 
             if hpb_is_file(path_join(root, "keel.mod")) { return hpb_manifest(root, "keel.mod", workspace) }
             return Err("mod.kova: missing Mod declaration")
         }
-        FetchManifest { manifest: manifest, git_sources: Vec[FetchGitSource].new() }
+        let selections = Vec[FetchGitSource].new()
+        for group in ["deps", "build_deps", "dev_deps"] {
+            let deps = if group == "deps" { manifest.deps } else if group == "build_deps" { manifest.build_deps } else { manifest.dev_deps }
+            for dep in deps {
+                if dep.git != "" {
+                    selections.push(FetchGitSource { group: group, alias: dep.alias, url: dep.git, selector: "rev", ref: dep.rev })
+                }
+            }
+        }
+        FetchManifest { manifest: manifest, git_sources: selections }
     }
     let mut success = false
     defer { if !success { fetch_manifest_destroy(parsed) } }
