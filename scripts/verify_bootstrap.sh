@@ -205,6 +205,11 @@ if [[ -f "$BUILD_DIR/CMakeCache.txt" ]]; then
 fi
 OPT_FLAG="${2:-$OPT_FLAG}"
 export KEEL_CGU_COUNT="${KEEL_CGU_COUNT:-${cgu_count:-4}}"
+# Deeply nested expressions in an unoptimized compiler need the caller's
+# stack. A single worker still emits and compares every requested CGU.
+if [[ "$OPT_FLAG" == "--opt=0" || "${build_type:-}" == "Debug" ]]; then
+    export KEEL_CGU_JOBS="${KEEL_CGU_JOBS:-1}"
+fi
 
 echo "[2/5] Functional check of public kova"
 "$BUILD_DIR/kova" --version | grep -E '^kova [0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)? \(stage1 self-hosted\)$'

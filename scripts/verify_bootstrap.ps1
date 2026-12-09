@@ -85,10 +85,11 @@ $linkOutput = Join-Path $workDir 'kova.exe'
 $linkArchive = $archive3
 $optFlag = '--release'
 $cmakeCache = Join-Path $BuildDir 'CMakeCache.txt'
+$debugBuild = Select-String -LiteralPath $cmakeCache -Pattern '^CMAKE_BUILD_TYPE:STRING=Debug$' -Quiet
 if ($Optimization) {
     $optFlag = "--opt=$Optimization"
 }
-elseif (Select-String -LiteralPath $cmakeCache -Pattern '^CMAKE_BUILD_TYPE:STRING=Debug$') {
+elseif ($debugBuild) {
     $optFlag = '--opt=0'
 }
 $cachedCount = Select-String -LiteralPath $cmakeCache -Pattern '^KOVA_BOOTSTRAP_CGU_COUNT:STRING=(.+)$'
@@ -102,6 +103,11 @@ $settings = @{
     KEEL_KEEP_SELF_LINK_ARCHIVE = '1'
     KEEL_CGU_CACHE = '0'
     KEEL_FRONTEND_CACHE = '0'
+}
+# Lowering with an unoptimized compiler can exceed the worker stack. Keep
+# the requested CGU count and use the caller's stack by default.
+if (($optFlag -eq '--opt=0' -or $debugBuild) -and -not $env:KEEL_CGU_JOBS) {
+    $settings.KEEL_CGU_JOBS = '1'
 }
 $priorSettings = @{}
 foreach ($name in $settings.Keys) {
