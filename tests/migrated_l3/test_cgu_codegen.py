@@ -434,11 +434,21 @@ class CguCodegenTests(unittest.TestCase):
         analyzer = "keel_fn_stage1_analyze_snapshot"
         probe = "keel_fn_stage1_analyzer_available"
         formatter = "keel_fn_stage1_format_source"
+        if sys.platform == "win32":
+            mismatched_expected = {"keel_fn_main", "main"}
+            mismatched_absent = {analyzer, formatter, analyzer + ".value", formatter + ".value"}
+        else:
+            mismatched_expected = {analyzer, formatter}
+            mismatched_absent = {analyzer + ".value", formatter + ".value"}
+        llvm = self.inspect(MISMATCHED_HOST_ENTRIES)
+        for name in ("stage1_analyze_snapshot", "stage1_format_source"):
+            self.assertRegex(llvm, rf'define [^\n]+ @(?:"keel_fn_{name}"|keel_fn_{name})\(')
+            self.assertNotIn(f'@keel_fn_{name}.value', llvm)
         for name, kir, expected, absent in (
             ("host-entry", HOST_ENTRIES,
              {analyzer, probe, formatter, analyzer + ".value", formatter + ".value"}, set()),
             ("host-entry-mismatched", MISMATCHED_HOST_ENTRIES,
-             {analyzer, formatter}, {analyzer + ".value", formatter + ".value"}),
+             mismatched_expected, mismatched_absent),
         ):
             with self.subTest(name=name):
                 obj = self.work / (name + ".o")
