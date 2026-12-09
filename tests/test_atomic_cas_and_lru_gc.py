@@ -100,9 +100,15 @@ class AtomicCacheTest(unittest.TestCase):
     def run_harness(self, action, *arguments, env=None):
         return self.invoke([self.harness, action, self.cache, *arguments], env=env)
 
+    def gc_result(self, maximum, target, *extra):
+        return subprocess.run([self.compiler, "cache", "gc", "--max-bytes", str(maximum),
+                               "--target-bytes", str(target), *extra], env=self.env, cwd=self.work,
+                              text=True, capture_output=True, timeout=120)
+
     def gc(self, maximum, target, *extra):
-        return self.invoke([self.compiler, "cache", "gc", "--max-bytes", str(maximum),
-                            "--target-bytes", str(target), *extra])
+        result = self.gc_result(maximum, target, *extra)
+        self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+        return result.stdout.strip()
 
     def seed(self, name, payload):
         data = self.work / "payload"
@@ -183,7 +189,12 @@ class AtomicCacheTest(unittest.TestCase):
         for lock, mode in (("gc.lock", fcntl.LOCK_EX), ("gc.active", fcntl.LOCK_SH)):
             with (self.cache / lock).open("a+b") as held:
                 fcntl.flock(held, mode | fcntl.LOCK_NB)
-                self.assertEqual(self.gc(15000, 10000), "")
+                busy = self.gc_result(15000, 10000, "--format", "json")
+                self.assertEqual(busy.returncode, 75)
+                self.assertEqual(json.loads(busy.stdout), {"status": "busy", "lock": lock})
+                busy = self.gc_result(15000, 10000)
+                self.assertEqual(busy.returncode, 75)
+                self.assertIn(lock, busy.stdout)
                 self.assertTrue(cold.exists() and stale.exists())
 
         self.assertIn("gc complete", self.gc(40000, 10000))
@@ -358,7 +369,9 @@ class AtomicCacheTest(unittest.TestCase):
                     count = self.run_harness("audit")
                     if count:
                         observed.append(int(count))
-                    if self.gc(high, low):
+                    collector = self.gc_result(high, low)
+                    self.assertIn(collector.returncode, (0, 75), collector)
+                    if collector.returncode == 0:
                         collectors.append(True)
             except Exception as error:
                 errors.append(error)
