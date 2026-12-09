@@ -442,7 +442,7 @@ static void sl_wait_wake(keel_wake_target_t* target) {
     keel_sl_task_t* task = wait_target->task;
     if (!task) return;
     keel_wait_gate_lock(&task->wait_op.gate);
-    keel_wait_outcome_t outcome = task->wait_op.outcome;
+    keel_wait_outcome_t outcome = keel_wait_op_outcome(&task->wait_op);
     keel_wait_gate_unlock(&task->wait_op.gate);
     if (outcome != KEEL_WAIT_PENDING) task->last_status = (int64_t)outcome;
 
@@ -927,6 +927,7 @@ static int32_t sl_wait_channel(int64_t channel, int64_t argument, bool send) {
         sl_unlock(sched);
         return 0;
     }
+    keel_wait_op_begin_park(&task->wait_op);
     sl_record_suspend();
     return KEEL_SL_PENDING;
 }

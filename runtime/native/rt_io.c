@@ -1932,10 +1932,10 @@ struct keel_inflight_io {
     keel_cleanup_node_t cleanup;
     keel_completion_t done;
     keel_io_result_t result;
+    keel_wait_slot_core_t wait;
     uint64_t id;
     uint64_t offset;
     bool write;
-    bool completed;
     bool queued;
 #if defined(_WIN32)
     HANDLE file;
@@ -1987,6 +1987,7 @@ struct keel_io_loop {
     keel_os_thread_t driver;
     keel_io_backend_t backend;
     bool stopping;
+    uint64_t generation;
     uint64_t sequence;
     keel_inflight_io_t* live[LINEAR_IO_CAPACITY];
     keel_orphan_cqe_table_t orphans;
@@ -2008,6 +2009,19 @@ static keel_inflight_io_t* linear_io_find(keel_io_loop_t* loop, size_t slot) {
     return loop->live[slot] ? loop->live[slot] : loop->orphans.entries[slot];
 }
 
+/* Kernel tickets carry the slot and submission sequence. The backend is
+ * registered to exactly one loop generation, even if the loop address is
+ * later reused. Build the identity from the delivered ticket. */
+static keel_wait_identity_t linear_io_identity(const keel_io_loop_t* loop, uint64_t id) {
+    return (keel_wait_identity_t){loop->generation, id / LINEAR_IO_CAPACITY, id};
+}
+
+static bool linear_io_completed(keel_inflight_io_t* io) {
+    keel_wait_identity_t id = linear_io_identity(io->loop, io->id);
+    return keel_wait_core_state(&io->wait, id.resource_gen, id.wait_token, id.in_flight_op_id)
+        == KEEL_WAIT_CORE_COMPLETED;
+}
+
 static void linear_io_close_file(keel_inflight_io_t* io) {
     if (io->loop->backend == KEEL_IO_BACKEND_SIMULATED) return;
 #if defined(_WIN32)
@@ -2019,7 +2033,7 @@ static void linear_io_close_file(keel_inflight_io_t* io) {
 
 static void linear_io_reclaim(keel_io_loop_t* loop, size_t slot) {
     keel_inflight_io_t* io = loop->orphans.entries[slot];
-    if (!io->completed || !iobuf_delete(io->buf, KEEL_IOBUF_ORPHANED_AWAITING_CQE)) {
+    if (!iobuf_delete(io->buf, KEEL_IOBUF_ORPHANED_AWAITING_CQE)) {
         keel_rt_fatal_trap("linear I/O reclaimed before original completion");
     }
     loop->orphans.entries[slot] = NULL;
@@ -2033,12 +2047,18 @@ static void linear_io_reclaim(keel_io_loop_t* loop, size_t slot) {
 static void linear_io_complete(keel_io_loop_t* loop, uint64_t id, keel_io_result_t result) {
     size_t slot = linear_io_slot(id);
     keel_inflight_io_t* io = linear_io_find(loop, slot);
-    if (!io || io->id != id || io->completed) return;
-    io->result = result;
-    io->completed = true;
+    if (!io) return;
+    keel_wait_identity_t identity = linear_io_identity(loop, id);
+    int32_t action = keel_wait_core_complete_io(&io->wait, identity.resource_gen,
+                                                 identity.wait_token, identity.in_flight_op_id);
+    if (!action) return;
     linear_io_close_file(io);
-    if (loop->orphans.entries[slot]) linear_io_reclaim(loop, slot);
-    else keel_completion_complete(&io->done);
+    if (action == KEEL_WAIT_IO_QUIESCED) {
+        linear_io_reclaim(loop, slot);
+    } else {
+        io->result = result;
+        keel_completion_complete(&io->done);
+    }
 }
 
 static keel_io_result_t linear_io_result(const keel_inflight_io_t* io, size_t count, keel_io_err_t error) {
@@ -2199,7 +2219,7 @@ static void linear_uring_drain(keel_io_loop_t* loop) {
             continue;
         }
         keel_inflight_io_t* io = linear_io_find(loop, linear_io_slot(cqe.user_data));
-        if (!io || io->id != cqe.user_data) keel_rt_fatal_trap("unmatched file I/O completion");
+        if (!io || io->id != cqe.user_data) continue;
         size_t count = cqe.res < 0 ? 0 : (size_t)cqe.res;
         keel_io_err_t error = cqe.res < 0 ? linear_io_errno(-cqe.res) : KEEL_IO_OK;
         linear_io_complete(loop, cqe.user_data, linear_io_result(io, count, error));
@@ -2493,7 +2513,7 @@ static void linear_backend_driver(void* arg) {
             if (events[i].filter != EVFILT_AIO) continue;
             uint64_t id = events[i].udata;
             keel_inflight_io_t* io = linear_io_find(loop, linear_io_slot(id));
-            if (!io || io->id != id) keel_rt_fatal_trap("unmatched file AIO completion");
+            if (!io || io->id != id) continue;
             /* Darwin consumes the AIO result when it delivers EVFILT_AIO. */
             int error = (int)events[i].ext[0];
             int64_t rc = (int64_t)events[i].ext[1];
@@ -2509,6 +2529,7 @@ static keel_io_loop_t* linear_loop_create(bool simulated) {
     keel_io_loop_t* loop = calloc(1, sizeof(*loop));
     if (!loop) return NULL;
     if (!keel_os_mutex_init(&loop->gate)) goto free_loop;
+    loop->generation = keel_wait_next_token();
     if (simulated) {
         loop->backend = KEEL_IO_BACKEND_SIMULATED;
         return loop;
@@ -2565,8 +2586,14 @@ static void linear_io_cleanup(void* ctx, keel_cleanup_reason_t reason) {
     loop->live[slot] = NULL;
     loop->orphans.entries[slot] = io;
     ++loop->orphans.count;
-    if (io->completed) linear_io_reclaim(loop, slot);
-    else if (loop->backend != KEEL_IO_BACKEND_SIMULATED) linear_backend_cancel(io);
+    keel_wait_identity_t id = linear_io_identity(loop, io->id);
+    if (!keel_wait_core_cancel(&io->wait, id.resource_gen, id.wait_token, id.in_flight_op_id)) {
+        /* If delivery won, the backend reference has already been retired. */
+        if (!linear_io_completed(io)) keel_rt_fatal_trap("invalid file I/O cleanup state");
+        linear_io_reclaim(loop, slot);
+    } else if (loop->backend != KEEL_IO_BACKEND_SIMULATED) {
+        linear_backend_cancel(io);
+    }
     keel_os_mutex_unlock(&loop->gate);
 }
 
@@ -2593,6 +2620,9 @@ static keel_inflight_io_t* linear_io_submit(keel_io_loop_t* loop, intptr_t fd, k
     bool simulated = loop->backend == KEEL_IO_BACKEND_SIMULATED;
     if (!simulated && !linear_io_open_file(io, fd)) goto restore_buf;
     io->id = (++loop->sequence * LINEAR_IO_CAPACITY) + slot;
+    keel_wait_identity_t identity = linear_io_identity(loop, io->id);
+    if (!keel_wait_core_init(&io->wait, identity.resource_gen, identity.wait_token, identity.in_flight_op_id))
+        keel_rt_fatal_trap("failed to initialize a file I/O wait");
     loop->live[slot] = io;
     keel_cleanup_push(&io->cleanup, KEEL_CLEANUP_KIND_USING, linear_io_cleanup, io);
     if (!simulated && !linear_backend_submit(io)) {
@@ -2603,6 +2633,7 @@ static keel_inflight_io_t* linear_io_submit(keel_io_loop_t* loop, intptr_t fd, k
     }
     *buf = NULL;
     keel_os_mutex_unlock(&loop->gate);
+    keel_wait_obs_emit(KEEL_WAIT_OBS_IO_SUBMIT, identity);
     return io;
 
 restore_buf:
@@ -2646,7 +2677,7 @@ keel_io_err_t keel_io_await_inflight(keel_inflight_io_t* io, keel_io_result_t* o
     keel_cleanup_remove(&io->cleanup);
     keel_io_loop_t* loop = io->loop;
     keel_os_mutex_lock(&loop->gate);
-    if (!io->completed || !iobuf_move(io->buf, KEEL_IOBUF_IN_FLIGHT_KERNEL, KEEL_IOBUF_OWNED_USER)) {
+    if (!linear_io_completed(io) || !iobuf_move(io->buf, KEEL_IOBUF_IN_FLIGHT_KERNEL, KEEL_IOBUF_OWNED_USER)) {
         keel_rt_fatal_trap("file I/O completion ownership mismatch");
     }
     loop->live[linear_io_slot(io->id)] = NULL;
@@ -2669,7 +2700,7 @@ bool keel_io_sim_post_cqe(keel_io_loop_t* loop, uint64_t id, keel_io_result_t re
     if (!loop || loop->backend != KEEL_IO_BACKEND_SIMULATED) return false;
     keel_os_mutex_lock(&loop->gate);
     keel_inflight_io_t* io = linear_io_find(loop, linear_io_slot(id));
-    bool posted = io && io->id == id && !io->completed && !io->queued && result.transferred <= io->buf->size;
+    bool posted = io && io->id == id && !linear_io_completed(io) && !io->queued && result.transferred <= io->buf->size;
     if (posted) {
         io->queued = true;
         io->result = result;

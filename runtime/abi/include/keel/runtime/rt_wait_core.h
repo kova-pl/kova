@@ -48,6 +48,17 @@ int32_t keel_wait_core_wake(keel_wait_slot_core_t*, uint64_t gen, uint64_t token
 int32_t keel_wait_core_cancel(keel_wait_slot_core_t*, uint64_t gen, uint64_t token, uint64_t op);
 int32_t keel_wait_core_complete_io(keel_wait_slot_core_t*, uint64_t gen, uint64_t token, uint64_t op);
 
+/* Semantic event kinds pack the family and operation codes from rt.obs.events. */
+enum {
+    KEEL_WAIT_OBS_PARK = 0x020b,      /* WaitProtocol / WaitCommit */
+    KEEL_WAIT_OBS_IO_SUBMIT = 0x0314, /* ResourceOwnership / ResourceBindOwner */
+};
+
+/* Optional sink for the calling native thread. Install and clear it on the
+ * owning thread. The sink must be bounded and must not enter the wait engine. */
+typedef void (*keel_wait_obs_sink_t)(void* context, uint16_t kind, keel_wait_identity_t identity);
+void keel_wait_obs_set_thread_sink(keel_wait_obs_sink_t sink, void* context);
+
 #ifdef __cplusplus
 }
 #else

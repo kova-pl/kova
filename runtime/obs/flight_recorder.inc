@@ -325,6 +325,8 @@ static void flight_publish_event(flight_writer_t* writer, const keel_obs_shm_eve
     uint64_t idx = writer->cursor;
     if (idx == UINT64_MAX) return;
     writer->cursor = idx + 1u;
+    if (idx >= KEEL_OBS_SHM_EVENT_SLOTS)
+        atomic_fetch_add_explicit(&hdr->dropped_events, 1u, memory_order_relaxed);
     keel_obs_shm_event64_t* slot = &hdr->ring[idx % KEEL_OBS_SHM_EVENT_SLOTS];
     __atomic_store_n(&slot->seq, 0u, __ATOMIC_RELAXED);
     atomic_thread_fence(memory_order_release);
@@ -339,6 +341,18 @@ void keel_obs_shm_oob_publish_event(keel_obs_shm_oob_handle_t* h, const keel_obs
     if (!h || !ev || pthread_mutex_trylock(&flight_lock) != 0) return;
     flight_writer_t* writer = flight_find_writer(h);
     if (writer) flight_publish_event(writer, ev);
+    pthread_mutex_unlock(&flight_lock);
+}
+
+static inline void flight_publish_wait(uint16_t kind, keel_wait_identity_t id) {
+    if (pthread_mutex_trylock(&flight_lock) != 0) return;
+    if (flight_active) {
+        const keel_obs_shm_event64_t event = {
+            .mono_ns = flight_monotonic_now(), .kind = kind,
+            .arg0 = id.resource_gen, .arg1 = id.wait_token, .arg2 = id.in_flight_op_id,
+        };
+        flight_publish_event(flight_active, &event);
+    }
     pthread_mutex_unlock(&flight_lock);
 }
 
