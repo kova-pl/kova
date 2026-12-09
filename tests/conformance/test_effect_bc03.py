@@ -113,6 +113,10 @@ class EffectPolarity(unittest.TestCase):
             "emit_via_reassigned_binding -> f (unknown callback)",
             "emit_via_forwarded_binding -> io_helper -> println",
             "emit_via_bound_forwarder -> io_helper -> println",
+            "emit_via_parenthesized_binding -> io_helper -> println",
+            "emit_via_returned_callback -> function value (unknown callback)",
+            "emit_via_indexed_callback -> function value (unknown callback)",
+            "emit_via_callback_field -> cb (unknown callback)",
         )
         for trace in traces:
             with self.subTest(trace=trace):

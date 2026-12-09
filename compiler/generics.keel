@@ -479,7 +479,7 @@ fn note_generic_effect_arguments(st: CompilerState, signature: i64, locals: Vec[
 }
 
 fn check_generic_direct_call(st: CompilerState, parameters: i64, signature: i64,
-                             locals: Vec[GenericBodyBinding], pos: i64, open: i64) {
+                             locals: Vec[GenericBodyBinding], pos: i64, open: i64) -> bool {
     let name = token_text(st, pos)
     let binding = generic_definition_binding_index(st, locals, name)
     if binding >= 0 {
@@ -490,7 +490,7 @@ fn check_generic_direct_call(st: CompilerState, parameters: i64, signature: i64,
                 note_generic_effect_arguments(st, signature, locals, open + 1, effect_parameter_index(st, id))
             }
         }
-        return
+        return true
     }
     let target = generic_definition_call_name(st, pos, name)
     let template = lookup_function_template(st, target)
@@ -501,6 +501,38 @@ fn check_generic_direct_call(st: CompilerState, parameters: i64, signature: i64,
     let mask = if template == 0 { effect_parameter_index(st, resolved) }
         else { signature_effect_parameter(ivec_get(template, 3)) }
     note_generic_effect_arguments(st, signature, locals, open + 1, mask)
+    return template != 0 || resolved >= 0 || is_compiler_builtin(name) || name == "bind"
+}
+
+fn note_generic_postfix_call(st: CompilerState, signature: i64, locals: Vec[GenericBodyBinding],
+                             close: i64) {
+    if ivec_get(st.tok_kinds, close) == TOK_RPAREN {
+        let open = generic_definition_left_paren(st, close)
+        let previous = ivec_get(st.tok_kinds, open - 1)
+        let head = token_text(st, open - 1)
+        // The parentheses of a preceding call enclose its arguments.
+        if previous != TOK_RPAREN && previous != TOK_RBRACKET &&
+            (previous != TOK_IDENT || head == "return" || head == "move") {
+            let mut first = open + 1
+            let mut end = close
+            while first < end && ivec_get(st.tok_kinds, first) == TOK_LPAREN &&
+                ivec_get(st.tok_kinds, end - 1) == TOK_RPAREN {
+                first += 1
+                end -= 1
+            }
+            let callable = generic_local_callable(st, locals, first, end)
+            if let GenericCallable.Function(id) = callable {
+                note_generic_binding_call(st, signature, callable, first)
+                note_generic_effect_arguments(st, signature, locals, close + 2, effect_parameter_index(st, id))
+                return
+            }
+            if let GenericCallable.Parameter(binding) = callable {
+                note_generic_parameter_call(st, signature, binding, first)
+                return
+            }
+        }
+    }
+    note_body_effect(st, close + 1, "function value (unknown callback)", BODY_EFFECT_IO)
 }
 
 fn check_generic_definition(st: CompilerState, parameters: i64, signature: i64, impl_type: i64, end: i64) {
@@ -522,16 +554,26 @@ fn check_generic_definition(st: CompilerState, parameters: i64, signature: i64, 
 
     let start = ivec_get(signature, 7)
     let mut depth = 0
+    // An opening delimiter after type syntax can belong to a direct generic call.
+    let mut non_postfix_end = start
     i = start
     while i < end {
         let kind = ivec_get(st.tok_kinds, i)
         let name = token_text(st, i)
+        let next = ivec_get(st.tok_kinds, i + 1)
         let mut local = 0
         while local < ivec_len(local_starts) {
             if ivec_get(local_starts, local) == i {
                 locals.push(pending_locals.index_get(local))
             }
             local += 1
+        }
+        if read_state_cell(st.effect_scope) != 0 && i >= non_postfix_end {
+            if (kind == TOK_RPAREN || kind == TOK_RBRACKET) && next == TOK_LPAREN {
+                note_generic_postfix_call(st, signature, locals, i)
+            } else if kind == TOK_ARROW || (kind == TOK_IDENT && name == "as") {
+                non_postfix_end = migration_type_end(st, i + 1, end)
+            }
         }
         if kind == TOK_TEMPLATE_START {
             let io = if name == "log" { BODY_EFFECT_IO | BODY_EFFECT_IMPURE } else { 0 }
@@ -551,11 +593,14 @@ fn check_generic_definition(st: CompilerState, parameters: i64, signature: i64, 
                 let mut type_pos = -1
                 if separator == TOK_COLON {
                     type_pos = generic_definition_type_atom(st, binding + 2)
+                    non_postfix_end = migration_type_end(st, binding + 2, end)
                 } else if separator == TOK_EQ {
                     let source = if str_eq(token_text(st, binding + 2), "move") { binding + 3 } else { binding + 2 }
-                    let next = ivec_get(st.tok_kinds, source + 1)
-                    if next == TOK_SEMI || next == TOK_RBRACE || token_line(st, source + 1) > token_line(st, source) {
+                    let suffix = ivec_get(st.tok_kinds, source + 1)
+                    if suffix == TOK_SEMI || suffix == TOK_RBRACE || token_line(st, source + 1) > token_line(st, source) {
                         type_pos = generic_definition_receiver(st, locals, source, start)
+                    } else if suffix == TOK_LBRACE && parameter_brace_literal(st, signature, locals, source + 1, source) {
+                        type_pos = source
                     }
                 }
                 // Match normalization: the new value is not in scope in its
@@ -598,16 +643,29 @@ fn check_generic_definition(st: CompilerState, parameters: i64, signature: i64, 
                         let flags = trait_method_flags(st, bound, lookup_member(st, bound, member))
                         let io = if has_decl_flag(flags, DECL_IO) { BODY_EFFECT_IO } else { 0 }
                         note_body_effect(st, i + 1, member, (7 & ~declared_effect_mask(flags)) | io)
+                        let open = generic_definition_call_open(st, i + 2)
+                        if open > non_postfix_end { non_postfix_end = open }
                     }
                 }
-            } else if read_state_cell(st.effect_scope) != 0 && generic_definition_call_open(st, i + 2) >= 0 {
-                let member = token_text(st, i + 1)
-                let owner_name = token_text(st, if receiver >= 0 { receiver } else { i - 1 })
-                let owner = lookup_aggregate(st, owner_name)
-                if owner >= 0 {
-                    let method = method_name(st, owner, member)
-                    note_generic_definition_call(st, i + 1, member, lookup_fn(st, method),
-                        lookup_function_template(st, method))
+            } else if read_state_cell(st.effect_scope) != 0 {
+                let open = generic_definition_call_open(st, i + 2)
+                if open >= 0 {
+                    let member = token_text(st, i + 1)
+                    let owner_name = token_text(st, if receiver >= 0 { receiver } else { i - 1 })
+                    let owner = lookup_aggregate(st, owner_name)
+                    let field = lookup_member(st, owner, member)
+                    let generic_field = generic_definition_field(st, receiver, member)
+                    if open == i + 2 && (generic_field >= 0 ||
+                        (field >= 0 && callable_type(st, type_component(st, owner, field)))) {
+                        note_body_effect(st, open, member + " (unknown callback)", BODY_EFFECT_IO)
+                    } else if open == i + 2 || (field < 0 && generic_field < 0) {
+                        if open > non_postfix_end { non_postfix_end = open }
+                        if owner >= 0 {
+                            let method = method_name(st, owner, member)
+                            note_generic_definition_call(st, i + 1, member, lookup_fn(st, method),
+                                lookup_function_template(st, method))
+                        }
+                    }
                 }
             }
         } else if kind == TOK_EQEQ || kind == TOK_NE || is_ordering(kind) ||
@@ -617,17 +675,21 @@ fn check_generic_definition(st: CompilerState, parameters: i64, signature: i64, 
             if bounded_type_parameter(st, parameter) {
                 report_error_at(st, i, "E0913", f"operator `{name}` is unavailable on type parameter `{token_text(st, parameter)}`")
             }
-        } else if kind == TOK_IDENT && ivec_get(st.tok_kinds, i + 1) == TOK_LBRACE {
+        } else if kind == TOK_IDENT && next == TOK_LBRACE {
             let parameter = generic_definition_type(st, parameters, i)
             if parameter >= 0 && const_parameter_type(st, parameter) < 0 {
                 report_error_at(st, i, "E0201", f"type parameter `{name}` cannot be constructed with a struct literal")
             }
         } else if kind == TOK_IDENT &&
-            (ivec_get(st.tok_kinds, i + 1) == TOK_LPAREN || ivec_get(st.tok_kinds, i + 1) == TOK_LBRACKET) &&
+            (next == TOK_LPAREN || (next == TOK_LBRACKET &&
+                generic_definition_binding_index(st, locals, name) < 0)) &&
             ivec_get(st.tok_kinds, i - 1) != TOK_DOT && ivec_get(st.tok_kinds, i - 1) != PARAMETER_VALUE_DOT &&
             ivec_get(st.tok_kinds, i - 1) != TOK_COLON_COLON {
             let open = generic_definition_call_open(st, i + 1)
-            if open >= 0 { check_generic_direct_call(st, parameters, signature, locals, i, open) }
+            if open >= 0 {
+                let direct = check_generic_direct_call(st, parameters, signature, locals, i, open)
+                if direct && open > non_postfix_end { non_postfix_end = open }
+            }
         }
         i += 1
     }
