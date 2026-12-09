@@ -1259,6 +1259,15 @@ endif()
 
 set(_keel_stage1_dir "${CMAKE_CURRENT_BINARY_DIR}/stage1-bin")
 set(_keel_stage1_exe "${_keel_stage1_dir}/kova${CMAKE_EXECUTABLE_SUFFIX}")
+set(_keel_runtime_compiler "${_keel_stage1_exe}")
+set(_keel_bootstrap_link_rsp "${_keel_backend_rsp}")
+if(APPLE AND NOT _keel_compiler_only AND NOT KEEL_PREBUILT_STAGE1_COMPILER)
+    add_library(keel_bootstrap_wait_core STATIC bootstrap/wait_core_unavailable.c)
+    target_include_directories(keel_bootstrap_wait_core PRIVATE runtime/abi/include)
+    keel_enable_warnings(keel_bootstrap_wait_core)
+    set(_keel_runtime_compiler "${_keel_stage1_dir}/kova-bootstrap")
+    set(_keel_bootstrap_link_rsp "${CMAKE_CURRENT_BINARY_DIR}/keel_bootstrap_libs.rsp")
+endif()
 set(_keel_public_alias "${CMAKE_CURRENT_BINARY_DIR}/kova${CMAKE_EXECUTABLE_SUFFIX}")
 set(_keel_public_exe "${_keel_public_alias}")
 set(_keel_public_copy_dep "${_keel_stage1_exe}")
@@ -1411,8 +1420,13 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
             list(APPEND _keel_gen_rsp_linkage_args "--bridge-dir=${_keel_selected_bridge_dir}")
         endif()
     endif()
+    if(TARGET keel_bootstrap_wait_core)
+        list(APPEND _keel_gen_rsp_linkage_args "--bootstrap-archive=$<TARGET_FILE:keel_bootstrap_wait_core>")
+        list(APPEND _keel_backend_link_deps keel_bootstrap_wait_core)
+        set(_keel_bootstrap_rsp_output "${_keel_bootstrap_link_rsp}")
+    endif()
     add_custom_command(
-        OUTPUT "${_keel_backend_rsp}"
+        OUTPUT "${_keel_backend_rsp}" ${_keel_bootstrap_rsp_output}
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/gen_backend_rsp.py"
                 "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_C_COMPILER}"
                 "--msvc-runtime=${_keel_msvc_runtime}"
@@ -1424,7 +1438,8 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
     )
 endif()
 
-if(KEEL_CACHE_STAGE1_OBJECTS OR (KEEL_BOOTSTRAP_FROM_SEED AND NOT KEEL_PREBUILT_STAGE1_COMPILER))
+if(KEEL_CACHE_STAGE1_OBJECTS OR TARGET keel_bootstrap_wait_core
+   OR (KEEL_BOOTSTRAP_FROM_SEED AND NOT KEEL_PREBUILT_STAGE1_COMPILER))
     set(_keel_seed_link_before "")
     set(_keel_seed_link_after "")
     if(APPLE)
@@ -1477,7 +1492,7 @@ if(KEEL_CACHE_STAGE1_OBJECTS OR (KEEL_BOOTSTRAP_FROM_SEED AND NOT KEEL_PREBUILT_
     endif()
 endif()
 
-if(KEEL_CACHE_STAGE1_OBJECTS)
+if(KEEL_CACHE_STAGE1_OBJECTS OR TARGET keel_bootstrap_wait_core)
     # The harness and scalar compiler can run together once kova is linked.
     set_property(GLOBAL APPEND PROPERTY JOB_POOLS keel_stage1_compile=2)
     set(_keel_stage1_compile_deps ${_keel_bootstrap_source_deps} ${_kova_rt_sources} ${_keel_extension_sources}
@@ -1485,8 +1500,12 @@ if(KEEL_CACHE_STAGE1_OBJECTS)
     set(_keel_ci_cache_helper "${CMAKE_CURRENT_SOURCE_DIR}/scripts/ci_cache_helper.py")
 
     function(keel_link_stage1 output name)
-        cmake_parse_arguments(STAGE1 "OPTIMIZED;CGU_ARCHIVE;BOOTSTRAP_OBJECT;LINK_RUNTIME_CORE" "STAGED_SOURCES"
+        cmake_parse_arguments(STAGE1 "OPTIMIZED;CGU_ARCHIVE;BOOTSTRAP_OBJECT;LINK_RUNTIME_CORE"
+            "STAGED_SOURCES;BACKEND_RSP;RELINK_OBJECT"
             "ENV;COMPILE;PREPARE;DEPENDS" ${ARGN})
+        if(NOT STAGE1_BACKEND_RSP)
+            set(STAGE1_BACKEND_RSP "${_keel_backend_rsp}")
+        endif()
         set(stats "${Python3_EXECUTABLE}" "${_keel_ci_cache_helper}" cache-stats --artifact "${name}")
         set(prelink "")
         get_filename_component(directory "${output}" DIRECTORY)
@@ -1503,6 +1522,9 @@ if(KEEL_CACHE_STAGE1_OBJECTS)
         else()
             set(filename "${name}.o")
             set(object "${directory}/${filename}")
+            if(STAGE1_RELINK_OBJECT)
+                set(object "${STAGE1_RELINK_OBJECT}")
+            endif()
             set(link_objects "${object}")
         endif()
         set(link_mode "")
@@ -1512,7 +1534,9 @@ if(KEEL_CACHE_STAGE1_OBJECTS)
             # Select whole-archive linking from the actual output format.
             set(link_mode --bootstrap-link-input "${object}")
         endif()
-        if(KEEL_PREBUILT_STAGE1_OBJECTS AND EXISTS "${KEEL_PREBUILT_STAGE1_OBJECTS}/${filename}")
+        if(STAGE1_RELINK_OBJECT)
+            set(prelink --prelink-hit)
+        elseif(KEEL_PREBUILT_STAGE1_OBJECTS AND EXISTS "${KEEL_PREBUILT_STAGE1_OBJECTS}/${filename}")
             set(prelink --prelink-hit)
             set(input "${KEEL_PREBUILT_STAGE1_OBJECTS}/${filename}")
             add_custom_command(OUTPUT "${object}"
@@ -1581,9 +1605,9 @@ if(KEEL_CACHE_STAGE1_OBJECTS)
         add_custom_command(OUTPUT "${output}"
             COMMAND ${_keel_stage1_bootstrap_env} ${stats} --action link ${prelink} ${link_mode} --
                 "$<TARGET_FILE:kova-seed-boot>" --link-object "${output}"
-                ${_keel_seed_link_before} ${link_objects} ${compact} "@${_keel_backend_rsp}"
+                ${_keel_seed_link_before} ${link_objects} ${compact} "@${STAGE1_BACKEND_RSP}"
                 ${runtime_core_args} "$<TARGET_FILE:keel_crypto_rt>" "${_keel_seed_link_after}"
-            DEPENDS "${object}" kova-seed-boot "${_keel_backend_rsp}" keel_rt_compact keel_crypto_rt
+            DEPENDS "${object}" kova-seed-boot "${STAGE1_BACKEND_RSP}" keel_rt_compact keel_crypto_rt
                 ${runtime_core_dep} "${_keel_ci_cache_helper}"
             COMMAND_EXPAND_LISTS
             VERBATIM
@@ -1602,8 +1626,8 @@ if(KEEL_BOOTSTRAP_FROM_SEED)
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_seed_dir}"
         COMMAND "$<TARGET_FILE:kova-seed-boot>" "${KEEL_BOOTSTRAP_SEED}" "${_keel_seed_exe}" "${_keel_seed_obj}"
                 --opt=0 --
-                ${_keel_seed_link_before} "${_keel_seed_obj}" "@${_keel_backend_rsp}" "${_keel_seed_link_after}"
-        DEPENDS kova-seed-boot "${KEEL_BOOTSTRAP_SEED}" "${_keel_backend_rsp}" ${_keel_seed_dll}
+                ${_keel_seed_link_before} "${_keel_seed_obj}" "@${_keel_bootstrap_link_rsp}" "${_keel_seed_link_after}"
+        DEPENDS kova-seed-boot "${KEEL_BOOTSTRAP_SEED}" "${_keel_bootstrap_link_rsp}" ${_keel_seed_dll}
         COMMAND_EXPAND_LISTS
         VERBATIM
         COMMENT "Materializing Stage-1 from portable LLVM bitcode"
@@ -1612,16 +1636,18 @@ if(KEEL_BOOTSTRAP_FROM_SEED)
 else()
     set(_keel_stage1_bootstrap_message "Bootstrapping the self-hosted kova")
 endif()
-if(KEEL_CACHE_STAGE1_OBJECTS)
-    keel_link_stage1("${_keel_stage1_exe}" kova OPTIMIZED BOOTSTRAP_OBJECT
+if(KEEL_CACHE_STAGE1_OBJECTS OR TARGET keel_bootstrap_wait_core)
+    keel_link_stage1("${_keel_runtime_compiler}" kova OPTIMIZED BOOTSTRAP_OBJECT
+        BACKEND_RSP "${_keel_bootstrap_link_rsp}"
         ENV
             "KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std" "KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+            "KEEL_BACKEND_RSP=${_keel_bootstrap_link_rsp}"
             "KEEL_KEEP_SELF_LINK_ARCHIVE=1" "KEEL_CGU_COUNT=${KOVA_BOOTSTRAP_CGU_COUNT}"
             "$<$<CONFIG:Debug>:KEEL_CGU_JOBS=1>"
             "KOVA_BOOTSTRAP_WITHOUT_RT_CORE=1" ${_keel_seed_worker_env}
         COMPILE ${_keel_stage1_bootstrap_command} build "${_keel_stage1_entry}"
             --self-link "$<$<CONFIG:Debug>:--opt=0>$<$<NOT:$<CONFIG:Debug>>:--release>"
-        DEPENDS ${_keel_stage1_bootstrap_dep} "${_keel_backend_rsp}" ${_keel_stage1_dll})
+        DEPENDS ${_keel_stage1_bootstrap_dep} "${_keel_bootstrap_link_rsp}" ${_keel_stage1_dll})
 else()
 add_custom_command(
     OUTPUT "${_keel_stage1_exe}"
@@ -1683,9 +1709,9 @@ if(_keel_compiler_only)
 endif()
 
 # Bootstrap DAG: native C archives + bridge -> seed helper / Stage-0 -> the
-# Stage-1 executable in stage1-bin -> Kova objects -> kova_rt_core -> public kova.
-# Stage-1 compilation uses the bootstrap response file and skips kova_rt_core
-# even on incremental builds. Stage-2/3 and user programs find it beside keel_rt.
+# compiler for Kova runtime objects -> kova_rt_core -> public kova.
+# Mach-O does a final Stage-1 link using the Kova archive. Stage-2/3 and user
+# programs find the same archive beside keel_rt.
 # A cached Stage-1/runtime supplies only the upstream inputs to the same DAG.
 # Native sync and obs export roots compile their imported Kova implementation
 # into kova_rt_core. The freestanding GC pack below has its own export root.
@@ -1821,10 +1847,10 @@ else()
         keel_depfile_args("${object}.d")
         add_custom_command(OUTPUT "${object}"
             COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/kova_rt"
-            COMMAND ${_keel_stage1_bootstrap_env} "${_keel_stage1_exe}" build "${piece}"
+            COMMAND ${_keel_stage1_bootstrap_env} "${_keel_runtime_compiler}" build "${piece}"
                     --emit-obj --export-only ${runtime_opt} ${_kova_rt_target_args} -o "${object}" ${depfile_arg}
             ${rewrite}
-            DEPENDS "${_keel_stage1_exe}" "${_keel_backend_rsp}" ${_keel_prebuilt_backend_inputs}
+            DEPENDS "${_keel_runtime_compiler}" "${_keel_backend_rsp}" ${_keel_prebuilt_backend_inputs}
                 ${_keel_stage1_dll} ${source_deps}
             ${depfile_keyword}
             WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
@@ -1836,6 +1862,10 @@ else()
     add_library(kova_rt_core STATIC ${_kova_rt_objects})
     set_target_properties(kova_rt_core PROPERTIES LINKER_LANGUAGE C PREFIX "lib" SUFFIX ".a")
     install(TARGETS kova_rt_core ARCHIVE DESTINATION lib)
+endif()
+if(TARGET keel_bootstrap_wait_core)
+    keel_link_stage1("${_keel_stage1_exe}" kova OPTIMIZED BOOTSTRAP_OBJECT LINK_RUNTIME_CORE
+        RELINK_OBJECT "${_keel_stage1_dir}/kova.o")
 endif()
 add_dependencies(kova kova_rt_core)
 

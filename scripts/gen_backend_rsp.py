@@ -317,6 +317,8 @@ def main():
     linkage.add_argument("--shared-bridge", action="store_true",
                         help="Require the shared LLVM bridge and emit relative runtime search paths")
     parser.add_argument("--bridge-dir", help="Preferred runtime search path for the selected shared bridge")
+    parser.add_argument("--bootstrap-archive", type=Path,
+                        help="Add a bootstrap-only archive to keel_bootstrap_libs.rsp")
     parser.add_argument("--llvm-lib-dir", action="append", default=[],
                         help="Additional library directories for static LLVM/C++/compression archives")
     parser.add_argument("--musl-sysroot", default="",
@@ -352,7 +354,12 @@ def main():
         )
         entries.extend(lib for lib in extra_libs if lib not in entries)
         rsp = build_dir / "keel_backend_libs.rsp"
-        rsp.write_text("".join(quote_argument(arg) + "\n" for arg in entries), encoding="utf-8")
+        contents = "".join(quote_argument(arg) + "\n" for arg in entries)
+        rsp.write_text(contents, encoding="utf-8")
+        if args.bootstrap_archive:
+            bootstrap = build_dir / "keel_bootstrap_libs.rsp"
+            bootstrap.write_text(contents + quote_argument(str(args.bootstrap_archive)) + "\n",
+                                 encoding="utf-8")
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"gen_backend_rsp: {error}\n")
     print(f"Wrote {len(entries)} linker entries for {target} to {rsp}")
