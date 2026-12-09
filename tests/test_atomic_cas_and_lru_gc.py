@@ -137,7 +137,18 @@ class AtomicCacheTest(unittest.TestCase):
                 self.assertIn("cannot publish cache file cas/", result.stdout)
                 self.assertEqual(self.run_harness("hit", fault), "miss")
         # The header was visible when its directory sync failed. A subsequent
-        # publisher must complete that barrier before it can use the payload.
+        # publisher must commit both bindings before it can use the payload.
+        blob, = (path for path in self.cache.glob("cas/??/*") if path.is_file())
+        header_parent = self.cache / "cas/v2/integrity" / blob.parent.name
+        for parent in (blob.parent, header_parent):
+            with self.subTest(blocked_parent=parent):
+                result = subprocess.run([self.harness, "seed", self.cache, "reuse", data],
+                                        env={**self.env, "DYLD_INSERT_LIBRARIES": str(shim),
+                                             "KOVA_TEST_BLOCKED_PARENT": str(parent.resolve())},
+                                        text=True, capture_output=True, timeout=120)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("cannot sync cache file parent cas/", result.stdout)
+                self.assertEqual(self.run_harness("hit", "reuse"), "miss")
         action, blob = self.seed("recovered", data.read_bytes())
         self.assertTrue(action.is_file() and blob.is_file())
         self.assertEqual(self.run_harness("hit", "recovered"), "hit")

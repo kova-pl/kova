@@ -22,9 +22,14 @@ static int cache_renameat(int source, const char *from, int target, const char *
 static int cache_fsync(int fd) {
     char path[1024];
     const char *fault = getenv("KOVA_TEST_PUBLISH_FAULT");
+    const char *blocked_parent = getenv("KOVA_TEST_BLOCKED_PARENT");
     if (fault && fcntl(fd, F_GETPATH, path) == 0 &&
         ((!strcmp(fault, "staged") && strstr(path, "/cas/v2/tmp/")) ||
          (!strcmp(fault, "directory") && fd == renamed_header))) {
+        errno = EIO;
+        return -1;
+    }
+    if (blocked_parent && fcntl(fd, F_GETPATH, path) == 0 && !strcmp(path, blocked_parent)) {
         errno = EIO;
         return -1;
     }
