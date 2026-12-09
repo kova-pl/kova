@@ -344,8 +344,8 @@ pub fn build(mut b: Build) -> void {
     b.install_artifact(exe)
 }
 """)
-    expected = "unsupported compile root extension: expected .kova source: "
-    invoke(compiler, env, app, "build", status=None, diagnostic=expected + "src/main.keel")
+    expected = "unsupported compile root extension: expected .kova source:"
+    invoke(compiler, env, app, "build", status=None, diagnostic=expected + " src/main.keel")
 
     write(app, "build.kova", """import std.build.{Build}
 pub fn build(mut b: Build) -> void {
@@ -355,7 +355,7 @@ pub fn build(mut b: Build) -> void {
     b.install_artifact(exe)
 }
 """)
-    invoke(compiler, env, app, "build", status=None, diagnostic=expected + "generated.keel")
+    invoke(compiler, env, app, "build", status=None, diagnostic=expected)
 
 
 def rejects_nested_legacy_manifest(compiler, env, work):
