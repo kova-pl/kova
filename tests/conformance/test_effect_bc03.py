@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import unittest
 
 
@@ -15,6 +16,34 @@ ENV = {**os.environ, "KEEL_SOURCE_ROOT": str(ROOT), "KEEL_FRONTEND_CACHE": "0"}
 
 
 class EffectPolarity(unittest.TestCase):
+    def test_configured_std_dir_does_not_exempt_user_code(self):
+        with tempfile.TemporaryDirectory() as directory:
+            std_dir = Path(directory)
+            (std_dir / "app.keel").write_text(
+                'package std.impostor\n'
+                'pub fn publish() { println("message") }\n'
+            )
+            (std_dir / "library.keel").write_text(
+                'package library\n'
+                'pub fn publish() { println("message") }\n'
+            )
+            (std_dir / "consumer.keel").write_text('import library\n')
+            for entry in ("app.keel", "consumer.keel"):
+                with self.subTest(entry=entry):
+                    result = subprocess.run(
+                        [COMPILER, "check", std_dir / entry, "--format=json"],
+                        env={**ENV, "STD_DIR": directory},
+                        text=True,
+                        capture_output=True,
+                    )
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    errors = [
+                        item for item in json.loads(result.stdout)["diagnostics"]
+                        if item["severity"] == "error"
+                    ]
+                    self.assertEqual([item["code"] for item in errors], ["E0238"], errors)
+                    self.assertIn("publish -> println", errors[0]["message"])
+
     def invoke(self, fixture, command, *arguments):
         return subprocess.run(
             [COMPILER, command, FIXTURES / f"effect_bc03_{fixture}.keel", *arguments],
