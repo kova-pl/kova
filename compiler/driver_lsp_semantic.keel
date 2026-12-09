@@ -32,9 +32,13 @@ import std.mem.{ArenaMgr}
 import std.json.{JsonCursor}
 import std.text.{byte_len, byte_slice, starts_with, ends_with, contains, trim_ascii, to_lower}
 
-fn lsp_semantic_source(path: String, documents: Vec[LspDocument]) -> String {
+fn lsp_semantic_source(path: String, project: i64, documents: Vec[LspDocument]) -> String {
     for document in documents {
         if lsp_path_for(document.uri) == path { return document.text }
+    }
+    if project != 0 {
+        let mounted = unsafe { host_source_path(project, path) }
+        if mounted != "" { return unsafe { host_source_text(project, mounted) } }
     }
     return driver_tool_read(path) catch { "" }
 }
@@ -42,11 +46,22 @@ fn lsp_semantic_source(path: String, documents: Vec[LspDocument]) -> String {
 // Use the same candidate order as resolve_relative_import. The compiler
 // loader's overlay handle belongs to the legacy C++ host, so editor overlays
 // are resolved here before reading the filesystem.
-fn lsp_semantic_resolve(st: CompilerState, root: String, dir: String, first: String, name: String,
+fn lsp_semantic_resolve(st: CompilerState, project: i64, root: String, dir: String, first: String, name: String,
     relative: String, leaf: String, documents: Vec[LspDocument]) -> String {
+    let x_package = first == "x" && name != first
+    let project_root = if project == 0 { "" } else { host_project_root(project) }
     for extension in [".kova", ".keel", ".bmeta"] {
-        if first == "std" || first == "rt" || (first == "x" && name != first) {
-            let resolved = resolve_bundled_import(st, dir, relative, leaf, extension, "")
+        let flat = relative + extension
+        let nested = relative + "/" + leaf + extension
+        if first == "std" || first == "rt" || x_package {
+            if x_package && project != 0 && host_project_x_dependency(project) != 0 {
+                let source = path_join(project_root, "src")
+                for candidate in [path_join(source, flat), path_join(source, nested)] {
+                    let path = lsp_semantic_candidate(candidate, project, documents)
+                    if path != "" { return path }
+                }
+            }
+            let resolved = resolve_bundled_import(st, dir, relative, leaf, extension, if x_package { project_root } else { "" })
             if resolved != "" { return resolved }
             continue
         }
@@ -54,15 +69,19 @@ fn lsp_semantic_resolve(st: CompilerState, root: String, dir: String, first: Str
             let resolved = resolve_logical_stage1_import(st, relative, extension)
             if resolved != "" { return resolved }
         }
-        let flat = relative + extension
-        let nested = relative + "/" + leaf + extension
-        for candidate in [path_join(dir, flat), path_join(stage1_import_root(dir, root), flat),
+        let compiler = stage1_import_root(dir, root)
+        for candidate in [path_join(dir, flat), path_join(compiler, flat), path_join(root, flat),
             path_join(root, leaf + extension), path_join(dir, nested), path_join(root, nested)] {
-            let path = lsp_normalized(candidate)
-            for document in documents {
-                if lsp_path_for(document.uri) == path { return path }
+            let path = lsp_semantic_candidate(candidate, project, documents)
+            if path != "" { return path }
+        }
+        if project_root != "" {
+            let source = path_join(project_root, "src")
+            for candidate in [path_join(source, flat), path_join(source, nested),
+                path_join(host_project_cache_dir(project), flat)] {
+                let path = lsp_semantic_candidate(candidate, project, documents)
+                if path != "" { return path }
             }
-            if lsp_disk_source(path) { return path }
         }
         if name == "mem.mem" {
             let resolved = resolve_bundled_import(st, dir, "std/mem", "mem", extension, "")
@@ -72,17 +91,25 @@ fn lsp_semantic_resolve(st: CompilerState, root: String, dir: String, first: Str
     return ""
 }
 
+fn lsp_semantic_candidate(candidate: String, project: i64, documents: Vec[LspDocument]) -> String {
+    let path = lsp_normalized(candidate)
+    if lsp_source_exists(path, documents) { return path }
+    if project != 0 { return unsafe { host_source_path(project, path) } }
+    return ""
+}
+
 fn lsp_semantic_load(st: CompilerState, loader: i64, root: String, file: String,
     logical_name: String, documents: Vec[LspDocument], eprintln_only: bool) -> bool {
     let paths = ivec_get(loader, 0)
     let loaded = ivec_get(loader, 1)
     let starts = ivec_get(loader, 2)
     let path_index = ivec_get(loader, 3)
+    let project = ivec_get(loader, 4)
     let id = svec_push(paths, file)
     let _mark = ivec_push(loaded, 0)
     let start = ivec_len(st.tok_kinds)
     let display = file
-    let mut source = lsp_semantic_source(file, documents)
+    let mut source = lsp_semantic_source(file, project, documents)
     if source_has_extension(file, ".bmeta") {
         source = bmeta_module_source(st, source, display, logical_name, "")
         if source == "" { return false }
@@ -197,7 +224,7 @@ fn lsp_semantic_load(st: CompilerState, loader: i64, root: String, file: String,
         }
         let next = cur_pos(st)
 
-        let resolved = lsp_semantic_resolve(st, root, dir, first, name, relative, leaf, documents)
+        let resolved = lsp_semantic_resolve(st, project, root, dir, first, name, relative, leaf, documents)
         if str_eq(resolved, "") {
             if !has_virtual_import(name) {
                 report_error_at(st, import_pos, "E0151", "cannot resolve imported module `" + name + "`")
@@ -273,6 +300,9 @@ fn lsp_semantic_open(path: String, documents: Vec[LspDocument]) -> LspSemantic {
     let _loaded = ivec_push(loader, ivec_new())
     let _starts = ivec_push(loader, starts)
     let _index = ivec_push(loader, sym_index_new())
+    let project = host_open_analysis_project(path, driver_find_project_root(path), "") catch { 0 }
+    defer host_close_project(project)
+    let _project = ivec_push(loader, project)
     let root = path_dirname(path)
     let leaf = path_basename(path)
     let name = source_module_name(leaf)
@@ -425,7 +455,7 @@ fn lsp_document_uri(path: String, documents: Vec[LspDocument]) -> String {
 }
 
 fn lsp_location(path: String, offset: i64, width: i64, documents: Vec[LspDocument]) -> String {
-    let text = lsp_semantic_source(path, documents)
+    let text = lsp_semantic_source(path, 0, documents)
     return "{\"uri\":" + lsp_quote(lsp_document_uri(path, documents)) + ",\"range\":" +
         lsp_range_json(text, offset, width) + "}"
 }
@@ -529,7 +559,7 @@ fn lsp_rename_edits(hits: Vec[LspReference], name: String, documents: Vec[LspDoc
     }
     let changes = svec_new()
     for file in files {
-        let source = lsp_semantic_source(file, documents)
+        let source = lsp_semantic_source(file, project, documents)
         let edits = svec_new()
         for hit in hits {
             if hit.file != file || byte_slice(source, hit.offset, hit.offset + hit.length) != hit.target_name { continue }
@@ -961,7 +991,7 @@ fn lsp_semantic_result(method: String, params: String, documents: Vec[LspDocumen
     if method == "workspace/symbol" { return Ok(lsp_workspace_symbols(documents, lsp_item_text(params, "query"))) }
     let path = lsp_path_for(lsp_item_text(params, "textDocument.uri"))
     if path == "" || !lsp_source_exists(path, documents) { return Ok(lsp_empty_result(method)) }
-    let source = lsp_semantic_source(path, documents)
+    let source = lsp_semantic_source(path, 0, documents)
     if method == "textDocument/formatting" {
         let formatted = fmt_format_source(source)
         if !starts_with(formatted, FMT_OK_PREFIX) { return Ok("[]") }

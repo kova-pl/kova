@@ -23,9 +23,9 @@ class Stage1ImportResolutionTests(unittest.TestCase):
 
     def test_logical_stage1_probes_source_and_metadata(self):
         source = LOADER.read_text(encoding="utf-8")
-        resolution = source.split('if str_eq(first, "stage1")', 1)[1]
-        self.assertIn('resolve_logical_stage1_import(st, relative, ".keel")', resolution)
-        self.assertIn('resolve_logical_stage1_import(st, relative, ".bmeta")', resolution)
+        resolution = source.split("fn resolve_module_import", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn('for extension in [".kova", ".keel", ".bmeta"]', resolution)
+        self.assertIn("resolve_logical_stage1_import(st, relative, extension)", resolution)
 
 
 class RuntimeImportResolutionTests(unittest.TestCase):
@@ -43,9 +43,9 @@ class RuntimeImportResolutionTests(unittest.TestCase):
 
     def test_logical_runtime_probes_source_and_metadata(self):
         source = LOADER.read_text(encoding="utf-8")
-        resolution = source.split("if str_eq(first, \"std\") || rt_package", 1)[1]
-        self.assertIn('resolve_logical_runtime_import(st, relative, ".keel")', resolution)
-        self.assertIn('resolve_logical_runtime_import(st, relative, ".bmeta")', resolution)
+        resolution = source.split("fn resolve_module_import", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn('for extension in [".kova", ".keel", ".bmeta"]', resolution)
+        self.assertIn("resolve_logical_runtime_import(st, relative, extension)", resolution)
 
 
 if __name__ == "__main__":
