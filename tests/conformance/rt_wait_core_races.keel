@@ -134,6 +134,7 @@ fn one_entry_queue_with_cleanup() {
     unified_sched_init(core, queue, 1, ledger)
 
     assert_eq(unified_sched_submit(core, runnable(1, 0)), ADMIT_OK)
+    assert_eq(cleanup_reserve_admit(ledger, ADMISSION_NORMAL), ADMIT_OVERLOADED)
     assert_eq(unified_sched_submit(core, runnable(2, 0)), ADMIT_OVERLOADED)
     assert_eq(unified_sched_submit(core, runnable(3, 1)), ADMIT_OK)
     assert_eq(unified_sched_submit(core, runnable(4, 1)), ADMIT_OVERLOADED)
@@ -143,5 +144,33 @@ fn one_entry_queue_with_cleanup() {
     assert_eq(unified_sched_submit(core, runnable(4, 1)), ADMIT_OK)
     poll_task(core, out, 2)
     poll_task(core, out, 4)
+    assert_eq(unified_sched_poll_next(core, out), 0)
+}
+
+@test("the normal ledger limits a larger queue and normal dequeue restores admission")
+fn normal_admission_below_queue_capacity() {
+    let core = __alloc_state(sizeof[UnifiedSchedCore]())
+    let queue = __alloc_state(4 * sizeof[UnifiedTaskDesc]())
+    let out = __alloc_state(sizeof[UnifiedTaskDesc]())
+    let ledger = __alloc_state(sizeof[CleanupReserveLedger]())
+    defer { __free_state(core); __free_state(queue); __free_state(out); __free_state(ledger) }
+    let normal = AdmissionLane { limit: 2, inflight: 0 }
+    let cleanup = AdmissionLane { limit: 1, inflight: 0 }
+    unsafe { ptr_store[CleanupReserveLedger](ledger, 0, CleanupReserveLedger { lanes: [normal, cleanup, cleanup, cleanup] }) }
+    unified_sched_init(core, queue, 4, ledger)
+
+    assert_eq(unified_sched_submit(core, runnable(1, 0)), ADMIT_OK)
+    assert_eq(unified_sched_submit(core, runnable(2, 0)), ADMIT_OK)
+    assert_eq(unified_sched_submit(core, runnable(3, 0)), ADMIT_OVERLOADED)
+    assert_eq(unified_sched_submit(core, runnable(4, 1)), ADMIT_OK)
+
+    poll_task(core, out, 1)
+    assert_eq(unified_sched_submit(core, runnable(3, 0)), ADMIT_OK)
+    poll_task(core, out, 2)
+    assert_eq(unified_sched_submit(core, runnable(5, 0)), ADMIT_OK)
+    poll_task(core, out, 4)
+    assert_eq(unified_sched_submit(core, runnable(6, 0)), ADMIT_OVERLOADED)
+    poll_task(core, out, 3)
+    poll_task(core, out, 5)
     assert_eq(unified_sched_poll_next(core, out), 0)
 }
