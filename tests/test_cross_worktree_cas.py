@@ -198,12 +198,42 @@ def test_cross_worktree(compiler, work):
         assert "unconsumed" in report.stdout and f"{checkout.name}/src/main.keel" in report.stdout, report.stdout
 
 
+def test_unmapped_source_symlink(compiler, work):
+    shared = work / "shared-cache"
+    shared.mkdir(parents=True)
+    traces = []
+    for index, exit_code in ((1, 17), (2, 29)):
+        checkout = work / f"wt-{index}"
+        external = work / f"external-{index}"
+        write(checkout / "keel.mod", '{ name: "symlinked", paths: ["src"] }\n')
+        write(checkout / "src/main.keel",
+              "import helper.{helper_value}\nfn main() -> i64 { return helper_value() }\n")
+        values = checkout / "src/values.keel"
+        write(values, "package values\npub fn fixture_value() -> i64 { return 17 }\n")
+        helper = external / "helper.keel"
+        write(helper, "package helper\nimport values.{fixture_value}\n"
+              "pub fn helper_value() -> i64 { return fixture_value() }\n")
+        (checkout / "src/helper.keel").symlink_to(helper)
+        sibling = external / "values.keel"
+        if index == 1:
+            # The cold build's sibling is recorded by the checkout scanner.
+            sibling.symlink_to(values)
+        else:
+            write(sibling, f"package values\npub fn fixture_value() -> i64 {{ return {exit_code} }}\n")
+        binary, env = checkout_env(work, compiler, checkout, shared)
+        traces.extend(build(binary, env, checkout, work, 0, "1", exit_code))
+
+    assert not any(row["hits"] for row in traces if row["layer"] == "frontend"), traces
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("compiler", type=Path)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="kova-cross-worktree-") as temp:
-        test_cross_worktree(args.compiler.resolve(), Path(temp).resolve())
+        work = Path(temp).resolve()
+        test_cross_worktree(args.compiler.resolve(), work)
+        test_unmapped_source_symlink(args.compiler.resolve(), work / "symlink")
 
 
 if __name__ == "__main__":
