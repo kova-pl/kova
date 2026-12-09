@@ -12,6 +12,9 @@ const CLEANUP_PAYLOAD_WORD: i64 = 4
 const CLEANUP_ARMED_U32: i64 = 7
 
 fn emit_cleanup_runtime(st: CompilerState) {
+    if read_state_cell(st.err_site_used) != 0 && lookup_fn(st, "keel_obs_record_err_propagation") < 0 {
+        emit_line(st, "EXT keel_obs_record_err_propagation void u32")
+    }
     if read_state_cell(st.error_cleanup_used) != 0 && lookup_fn(st, "keel_task_is_canceled") < 0 {
         emit_line(st, "EXT keel_task_is_canceled bool")
     }
@@ -27,6 +30,26 @@ fn emit_cleanup_runtime(st: CompilerState) {
         emit_line(st, f"EXPR (call keel_island_unpin_mut (PTR_LOAD ptr_mut:void (var $node){island_handle_field(st)}) (cast u64 (PTR_LOAD i64 (var $node) (int 5))))")
         emit_line(st, "ENDFN")
     }
+}
+
+fn error_site_call(st: CompilerState, pos: i64) -> String {
+    if read_state_cell(st.err_site_recording) == 0 { return "" }
+    write_state_cell(st.err_site_used, 1)
+    let file = path_basename(svec_get(st.tok_files, pos))
+    let key = f"{package_name(st, pos)}:{file}:{i64_text(token_offset(st, pos))}:err"
+    let hash = sym_index_hash(key) & 4294967295
+    let site = if hash == 0 { 1 } else { hash }
+    return f" (call keel_obs_record_err_propagation (scalar u32 {i64_text(site)}))"
+}
+
+fn prepare_returning_error(st: CompilerState, pos: i64, ty: i64, value: String) -> String {
+    let prepared = preserve_returning_cold_error(st, ty, value)
+    if aggregate_kind(st, ty) != AGG_RESULT || !str_starts_with(value, "(wrap err ") { return prepared }
+    let call = error_site_call(st, pos)
+    if call == "" { return prepared }
+    let saved = new_temporary(st)
+    let kir = ty_to_kir(st, ty)
+    return f"(with_expr {kir} none (block (let {saved} {kir} {prepared}) (expr{call}) (tail (var {saved}))))"
 }
 
 fn cleanup_callback(st: CompilerState, pos: i64, callback: String) -> String {
