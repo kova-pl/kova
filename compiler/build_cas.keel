@@ -154,16 +154,54 @@ fn build_cas_trace(layer: String, root: String, hits: i64, misses: i64, key: Str
 fn build_cas_path(digest: String) -> String { return "cas/" + build_str_slice(digest, 0, 2) + "/" + digest }
 fn build_cache_path(area: String, key: String) -> String { return area + "/" + build_str_slice(key, 0, 2) + "/" + key }
 
+const BUILD_CACHE_BLOB_HEADERS: String = "cas/v2/integrity"
+
+fn build_cache_blob_header(bytes: Bytes) -> String {
+    let crc = unsafe { keel_fs_cache_crc32(bytes.runtime_handle()) }
+    return f"keel.blob.v2\t{bytes.len()}\t{crc}\n"
+}
+
+fn build_cache_publish_blob_header(fs: BuildCacheFs, digest: String, bytes: Bytes) -> Result[void, String] {
+    let header = Bytes.from_str(build_cache_blob_header(bytes)) catch { return Err("cannot allocate CAS integrity header") }
+    defer header.destroy()
+    return fs.publish_cache_file(build_cache_path(BUILD_CACHE_BLOB_HEADERS, digest), header)
+}
+
+fn build_cache_publish_blob(fs: BuildCacheFs, digest: String, bytes: Bytes) -> Result[void, String] {
+    // Keep the integrity header detached so clonefile can deliver the raw
+    // payload unchanged. The manifest is published after both files.
+    try fs.publish_cache_file(build_cas_path(digest), bytes)
+    return build_cache_publish_blob_header(fs, digest, bytes)
+}
+
+fn build_cache_blob_valid(fs: BuildCacheFs, digest: String, bytes: Bytes) -> bool {
+    if build_blake3_bytes(bytes) != digest { return false }
+    let path = build_cache_path(BUILD_CACHE_BLOB_HEADERS, digest)
+    // The address verifies pre-v2 blobs and complete blobs left by an
+    // interrupted publisher before the detached header became visible.
+    if !fs.is_file(path) { return true }
+    let header = fs.read_bytes(path, 128) catch { return false }
+    defer header.destroy()
+    if header.index_of_byte(0, 0).is_some() { return false }
+    return (header.to_str() catch { return false }) == build_cache_blob_header(bytes)
+}
+
 pub fn build_cas_put(cache: BuildCas, bytes: Bytes) -> Result[String, String] {
     if bytes.len() > 268435456 { return Err("CAS blob exceeds read limit") }
-    let digest = build_blake3_bytes(bytes); let path = build_cas_path(digest)
+    let digest = build_blake3_bytes(bytes)
     // A corrupt blob is repairable by publishing its actual content again.
     let existing = try build_cas_get(cache, digest)
     match existing {
-        Some(data) => { data.destroy(); return Ok(digest) },
+        Some(data) => {
+            data.destroy()
+            if !cache.fs.is_file(build_cache_path(BUILD_CACHE_BLOB_HEADERS, digest)) {
+                try build_cache_publish_blob_header(cache.fs, digest, bytes)
+            }
+            return Ok(digest)
+        },
         None => {},
     }
-    try cache.fs.publish_cache_file(path, bytes)
+    try build_cache_publish_blob(cache.fs, digest, bytes)
     return Ok(digest)
 }
 // Native cache reads fail closed: missing, oversized, unreadable, truncated
@@ -175,7 +213,7 @@ pub fn build_cas_get(cache: BuildCas, digest: String) -> Result[Option[Bytes], S
     let path = build_cas_path(digest)
     if !cache.fs.is_file(path) { return Ok(None) }
     let data = cache.fs.read_bytes(path, 268435456) catch { return Ok(None) }
-    if !build_str_eq(build_blake3_bytes(data), digest) { data.destroy(); return Ok(None) }
+    if !build_cache_blob_valid(cache.fs, digest, data) { data.destroy(); return Ok(None) }
     cache.fs.touch_cache_hit(path)
     return Ok(Some(data))
 }
@@ -599,6 +637,7 @@ extern "C" fn keel_fs_os_open(root: String) -> i64
 extern "C" fn keel_fs_os_mkdir_all(fs: i64, path: String) -> i64
 extern "C" fn keel_fs_os_write_atomic(fs: i64, path: String, text: String) -> i64
 extern "C" fn keel_fs_os_write_bytes_atomic(fs: i64, path: String, bytes: i64) -> i64
+extern "C" fn keel_fs_cache_crc32(bytes: i64) -> i64
 extern "C" fn keel_fs_os_cache_publish(fs: i64, path: String, digest: String, bytes: i64) -> i64
 extern "C" fn keel_fs_os_materialize(from: i64, source: String, to: i64, path: String, limit: i64, mode: i64) -> i64
 extern "C" fn keel_fs_os_cache_lock(fs: i64, path: String, exclusive: i64) -> i64

@@ -2,6 +2,7 @@
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_types.h"
 #include "keel/runtime/rt_collections.h"
+#include "rt_crc32.h"
 
 #include <limits.h>
 #include <stdio.h>
@@ -1446,6 +1447,14 @@ static keel_io_err_t osfs_write_atomic(void* ctx, bool read_only, keel_path_view
     }
     osfs_walk_close(&walk);
     return result;
+}
+
+int64_t keel_fs_cache_crc32(int64_t bytes_handle) {
+    if (!bytes_handle) return -1;
+    const uint8_t* data = (const uint8_t*)keel_bytes_data(bytes_handle);
+    int64_t len = keel_bytes_len(bytes_handle);
+    if (len < 0 || (len && !data) || (uint64_t)len > SIZE_MAX) return -1;
+    return (int64_t)keel_crc32(data, (size_t)len);
 }
 
 /* Cache files are reconstructible. A sealed sibling on the same filesystem

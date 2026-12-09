@@ -154,7 +154,8 @@ fn host_cache_gc_sweep(fs: BuildCacheFs, root: String, entries: Vec[HostCacheEnt
         let stage = path_dirname(entry.path) == CACHE_GC_TMP
         if stage && now - host_cache_gc_seconds(entry.stamp) > options.stale && fs.remove(entry.path).is_ok() { continue }
         if !stage && path_dirname(entry.path) != CACHE_GC_GENERATIONS &&
-            !host_cache_gc_blob(entry.path) && !host_cache_gc_manifest(entry.path) { continue }
+            !host_cache_gc_blob(entry.path) && !host_cache_gc_manifest(entry.path) &&
+            !host_cache_shard(entry.path, BUILD_CACHE_BLOB_HEADERS) { continue }
         total += entry.size
         let _ = files.insert(entry.path, entry)
     }
@@ -180,7 +181,10 @@ fn host_cache_gc_sweep(fs: BuildCacheFs, root: String, entries: Vec[HostCacheEnt
     }
     let mut projected = total
     for entry in entries {
-        if host_cache_gc_blob(entry.path) && (counts.get(entry.path) ?? 0) == 0 { projected -= entry.size }
+        let blob = if host_cache_shard(entry.path, BUILD_CACHE_BLOB_HEADERS) {
+            build_cas_path(path_basename(entry.path))
+        } else if host_cache_gc_blob(entry.path) { entry.path } else { continue }
+        if (counts.get(blob) ?? 0) == 0 { projected -= entry.size }
     }
     for slot in 0..actions.len() {
         if (counts.get(actions.index_get(slot).file.path) ?? 0) == 0 { host_cache_gc_enqueue(queue, actions, slot) }
@@ -196,7 +200,13 @@ fn host_cache_gc_sweep(fs: BuildCacheFs, root: String, entries: Vec[HostCacheEnt
             let _ = counts.insert(path, remaining)
             if remaining != 0 { continue }
             if let Some(next) = slots.get(path) { host_cache_gc_enqueue(queue, actions, next) }
-            else if let Some(blob) = files.get(path) { projected -= blob.size }
+            else if let Some(blob) = files.get(path) {
+                projected -= blob.size
+                if host_cache_shard(path, "cas") {
+                    let header = build_cache_path(BUILD_CACHE_BLOB_HEADERS, path_basename(path))
+                    if let Some(info) = files.get(header) { projected -= info.size }
+                }
+            }
         }
     }
     // Unlink blobs only after every removed manifest has left the namespace.
@@ -207,6 +217,12 @@ fn host_cache_gc_sweep(fs: BuildCacheFs, root: String, entries: Vec[HostCacheEnt
             fs.remove(entry.path).is_ok() { total -= entry.size; continue }
         if host_cache_shard(entry.path, "cas") { cas += 1 }
         if host_cache_shard(entry.path, "ac") && fs.is_file(entry.path) { ac += 1 }
+    }
+    for entry in entries {
+        if host_cache_shard(entry.path, BUILD_CACHE_BLOB_HEADERS) &&
+            !fs.is_file(build_cas_path(path_basename(entry.path))) && fs.remove(entry.path).is_ok() {
+            total -= entry.size
+        }
     }
     if opportunistic { return }
     if json { host_cache_gc_audit(fs.handle, root, entries, counts, options.high, cas, ac) }

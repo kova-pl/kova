@@ -111,7 +111,7 @@ class AtomicCacheTest(unittest.TestCase):
         self.invoke([self.harness])
 
     def test_corrupt_or_truncated_records_and_missing_blobs_are_misses(self):
-        for failure in ("record", "same-size", "truncated", "missing", "metadata"):
+        for failure in ("record", "same-size", "truncated", "missing", "metadata", "integrity"):
             data = ("payload-" + failure).encode()
             action, blob = self.seed(failure, data)
             self.assertEqual(self.run_harness("hit", failure), "hit")
@@ -124,6 +124,8 @@ class AtomicCacheTest(unittest.TestCase):
                 blob.unlink()
             else:
                 corrupt = action if failure == "record" else blob
+                if failure == "integrity":
+                    corrupt = self.cache / "cas/v2/integrity" / blob.parent.name / blob.name
                 original = corrupt.read_bytes()
                 corrupt.chmod(0o600)
                 corrupt.write_bytes(original[:-1] if failure in ("record", "truncated")
