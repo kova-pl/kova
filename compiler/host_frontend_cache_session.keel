@@ -514,8 +514,9 @@ pub fn host_frontend_begin_exact(frontend: Option[HfcScope], project: i64, optio
 
 // The check driver reads only the diagnostics and lints. Store their source
 // IDs and resolve them against the current checkout when serving the report.
-fn hfc_check_report(report: String, session: HfcSession, root: String, restore: bool) -> Result[String, JsonDecodeErr] {
-    if report == "ok" { return Ok(report) }
+fn hfc_check_report(report: String, session: HfcSession, root: String, relocate: bool,
+                    restore: bool) -> Result[String, JsonDecodeErr] {
+    if !relocate { return Ok(report) }
     let cursor = JsonCursor.create(report)
     let mut json = JsonBuilder.create()
     defer json.close()
@@ -549,10 +550,18 @@ fn hfc_check_report(report: String, session: HfcSession, root: String, restore: 
     return Ok(json.finish())
 }
 
-pub fn host_frontend_check(frontend: Option[HfcScope], project: i64, path: String, options_key: String, check: fn() -> (String, bool)) -> String {
-    if hfc_begin(frontend, project, options_key, false, path, false) == 0 { return check().0 }
+pub struct HfcCheckResult {
+    pub report: String,
+    pub hit: bool = false,
+}
+
+pub fn host_frontend_check(frontend: Option[HfcScope], project: i64, path: String, options_key: String,
+                           relocate: bool, check: fn() -> (String, bool)) -> HfcCheckResult {
+    if hfc_begin(frontend, project, options_key, false, path, false) == 0 {
+        return HfcCheckResult { report: check().0 }
+    }
     defer host_frontend_end(frontend)
-    let session = hfc_session(frontend) ?? { return check().0 }
+    let session = hfc_session(frontend) ?? { return HfcCheckResult { report: check().0 } }
     let root = path_dirname(host_root_path(path))
     let fs = session.fs
     let slot = hfc_blob("checks", session.key, ".ref")
@@ -564,11 +573,12 @@ pub fn host_frontend_check(frontend: Option[HfcScope], project: i64, path: Strin
             if let Ok(report) = cached {
                 if starts_with(report, session.key) {
                     let payload = build_str_slice(report, session.key.len, report.len)
-                    if let Ok(replay) = hfc_check_report(payload, session, root, true) {
+                    let replay = hfc_check_report(payload, session, root, relocate, true)
+                    if let Ok(report) = replay {
                         fs.touch_cache_hit(slot)
                         hfc_debug("frontend check snapshot hit")
                         build_cas_trace("frontend", session.cache_root, 1, 0, session.key, "check snapshot")
-                        return replay
+                        return HfcCheckResult { report: report, hit: true }
                     }
                 }
             }
@@ -580,13 +590,14 @@ pub fn host_frontend_check(frontend: Option[HfcScope], project: i64, path: Strin
     if checked {
         if let Some(current) = hfc_session(frontend) {
             if current.cacheable && current.loaded.len() > 0 {
-                if let Ok(payload) = hfc_check_report(report, current, root, false) {
+                let encoded = hfc_check_report(report, current, root, relocate, false)
+                if let Ok(payload) = encoded {
                     hfc_publish_check(fs, slot, session.key + payload) catch error { hfc_debug(error) }
                 }
             }
         }
     }
-    return report
+    return HfcCheckResult { report: report }
 }
 
 pub fn host_frontend_mode(frontend: Option[HfcScope]) -> i64 {

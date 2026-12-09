@@ -35,3 +35,14 @@ anchors in the same order.
 
 LLVM coroutine frame verification runs during backend lowering for
 commands that request backend output.
+
+The direct check cache stores successful status results and the full JSON
+diagnostic envelope when JSON is requested. JSON and human output have
+separate keys. The JSON key also binds the checkout paths used in the
+diagnostics. The frontend input fingerprint includes source, workspace and
+lock files, dependency bmeta and comptime companions, and the compiler
+binary. Artifact-producing checks run the frontend to write their outputs.
+
+Timing requests share the regular check cache. On a hit, the timing report
+counts the replay in `check_cache_hits` and records no load, parse, comptime,
+or semantic work for that target.

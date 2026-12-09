@@ -667,6 +667,48 @@ fn main() -> i64 { return legacy() }
         assert "warning[deprecated]" in warned.stderr, warned.stderr
         assert "frontend check snapshot hit" not in warned.stderr, warned.stderr
 
+    cold = run([*command, "--json"], work, env)
+    assert [item["code"] for item in json.loads(cold.stdout)["diagnostics"]] == ["deprecated"]
+    warm = run([*command, "--json"], work, env)
+    assert warm.stdout == cold.stdout, (cold.stdout, warm.stdout)
+    assert "frontend check snapshot hit" in warm.stderr, warm.stderr
+
+    timed = run([*command, "--format=json", "--timings"], work, env)
+    diagnostic, timing = timed.stdout.splitlines()
+    assert diagnostic + "\n" == cold.stdout, timed.stdout
+    timing = json.loads(timing)
+    assert timing["check_cache_hits"] == 1, timing
+    assert timing["kir_materialization_skipped"] is True, timing
+    assert timing["load_lex_us"] == timing["sema_emit_kir_us"] == 0, timing
+
+    write(source, source.read_text().replace("return legacy()", 'return "invalid"'))
+    broken = run([*command, "--json", "--timings"], work, env, expect=1)
+    reference = run([*command, "--json"], work, {**env, "KEEL_FRONTEND_CACHE": "0"}, expect=1)
+    diagnostic, timing = broken.stdout.splitlines()
+    assert diagnostic + "\n" == reference.stdout, broken.stdout
+    assert json.loads(timing)["check_cache_hits"] == 0, timing
+
+
+def test_check_metadata_cache_key(work, env):
+    producer = work / "metadata-producer" / "dependency.keel"
+    consumer = work / "metadata-consumer" / "main.keel"
+    dependency = consumer.with_name("dependency.bmeta")
+    write(producer, "package dependency\npub fn value() -> i64 { return 1 }\n")
+    write(consumer, "package consumer\nimport dependency\nfn main() -> i64 { return value() }\n")
+    env = {**env, "KEEL_CACHE_DIR": str(work / "metadata-cache")}
+    metadata = [compiler, "check", producer, "--emit-bmeta"]
+    write(dependency, run(metadata, work, env).stdout)
+
+    checked = [compiler, "check", consumer, "--format=json", "--timings"]
+    assert json.loads(run(checked, work, env).stdout.splitlines()[-1])["check_cache_hits"] == 0
+    assert json.loads(run(checked, work, env).stdout.splitlines()[-1])["check_cache_hits"] == 1
+
+    write(producer, 'package dependency\npub fn value() -> String { return "other" }\n')
+    write(dependency, run(metadata, work, env).stdout)
+    diagnostic, timing = map(json.loads, run(checked, work, env, expect=1).stdout.splitlines())
+    assert diagnostic["error_count"] > 0, diagnostic
+    assert timing["check_cache_hits"] == 0, timing
+
 
 def test_scc_package_planning(work, env):
     root = work / "scc-planning"
@@ -723,5 +765,6 @@ with tempfile.TemporaryDirectory(prefix="keel-native-test-") as directory:
     test_package_patch_json_diagnostics(work, env)
     test_check_without_text_kir(work, env)
     test_check_snapshot_cache(work, env)
+    test_check_metadata_cache_key(work, env)
     test_scc_package_planning(work, env)
     test_live_json_field_table(work, env)

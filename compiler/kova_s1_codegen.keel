@@ -112,18 +112,42 @@ fn stage1_compile_check(st: CompilerState, starts: i64, input: String, opts: Cli
     return status
 }
 
-fn stage1_check_target(input: String, project: i64, opts: CliOptions) -> i64 {
-    let key = frontend_cache_options_key("check-target", opts, project, input)
-    let status = host_frontend_check(opts.frontend, project, input, key, || {
+fn stage1_check_target(input: String, project: i64, opts: CliOptions, timings: i64) -> i64 {
+    // Direct diagnostics can contain absolute paths or virtual paths in
+    // source spans and messages. Bind the presentation to the checkout.
+    let key = cacheable_environment_fingerprint("check-target-report", [
+        frontend_cache_options_key("check-target", opts, project, input),
+        if opts.json_diagnostics { "json" } else { "human" }, input, host_project_root(project),
+        host_std_root(), host_source_root(), host_installed_root(), hps_real("."), opts.libc_mode,
+    ])
+    let result = host_frontend_check(opts.frontend, project, input, key, false, || {
         let diagnosed = Vec[bool].with_capacity(1)
         defer diagnosed.destroy()
         diagnosed.push(false)
+        let capture = Vec[String].with_capacity(1)
+        defer capture.destroy()
         let mut check_options = opts
         check_options.check_diagnostics = Some(diagnosed)
-        let kir = compile_input(input, project, false, check_options, 0, 0, 0, true)
+        if opts.json_diagnostics { check_options.check_capture = Some(capture) }
+        let kir = compile_input(input, project, false, check_options, timings, 0, 0, !opts.json_diagnostics)
+        if opts.json_diagnostics {
+            let diagnostic = capture.get(0) ?? "null"
+            let status = if kir == "" { "1" } else { "0" }
+            let report = "{\"status\":" + status + ",\"diagnostic\":" + diagnostic + "}"
+            return (report, kir != "" && diagnostic != "null")
+        }
         return if kir == "" { ("failed", false) } else { ("ok", !diagnosed.index_get(0)) }
     })
-    return if status == "ok" { 0 } else { 1 }
+    if result.hit && timings != 0 {
+        ivec_set(timings, 15, 1)
+        ivec_set(timings, 16, ivec_get(timings, 16) + 1)
+    }
+    if opts.json_diagnostics {
+        let diagnostic = build_json_raw(result.report, "diagnostic")
+        if diagnostic != "" && diagnostic != "null" { println(diagnostic) }
+        return if build_json_raw(result.report, "status") == "0" { 0 } else { 1 }
+    }
+    return if result.report == "ok" { 0 } else { 1 }
 }
 
 fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions, timings: i64,
@@ -203,7 +227,9 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
     if opts.emit_sema_json {
         println(semantic_snapshot(st, opts.syntax_only))
     } else if !patching && (emit_success_json || (opts.json_diagnostics && error_count(st) != 0)) {
-        println(diagnostic_json(st, in_path))
+        let diagnostic = diagnostic_json(st, in_path)
+        if let Some(capture) = opts.check_capture { capture.push(diagnostic) }
+        else { println(diagnostic) }
     }
     if error_count(st) != 0 { return "" }
     if opts.header_path != "" && !opts.syntax_only && kir != "" {
@@ -371,10 +397,9 @@ fn compile_target_with_backend(command: String, mut opts: CliOptions, project: i
         opts.kir_path == "" && !opts.emit_obj && !opts.emit_llvm && !opts.dump_ir && opts.graph == "" &&
         opts.header_path == "" && !opts.emit_sema_json && opts.wasm_chunks == "single" &&
         !opts.wasm_trace && opts.probe == "" && opts.obs_anchors == "" && !opts.verify_perf_lock
-    if command == "check" && !opts.verify_llvm &&
-        !standard_input_path(input) && frontend_cache_outputs_eligible(opts) &&
-        !opts.timings && !opts.json_diagnostics && opts.kir_path == "" && opts.probe == "" {
-        return stage1_check_target(input, project, opts)
+    if opts.check_without_kir && !opts.verify_llvm && !standard_input_path(input) &&
+        frontend_cache_outputs_eligible(opts) && opts.depfile_path == "" {
+        return stage1_check_target(input, project, opts, timings)
     }
     let mut cache_open: i64 = 0
     if !standard_input_path(input) && frontend_cache_eligible(command, opts) {
