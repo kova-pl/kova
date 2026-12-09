@@ -479,6 +479,7 @@ set(_keel_wasm_micro_sources
     runtime/native/rt_mem_island.c
     runtime/native/rt_types_core.c
     runtime/native/rt_stackless.c
+    runtime/native/rt_task_local.c
 )
 set(_keel_wasm_gc_sources runtime/mem/gc_pal.c)
 set(_keel_wasm_collections_sources runtime/native/rt_collections.c)
@@ -1953,6 +1954,13 @@ foreach(_case IN ITEMS word-width stdin managers)
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stage1_v044.py"
                 "${_keel_public_exe}" "${_case}")
     set_tests_properties(kova_stage1_${_case} PROPERTIES TIMEOUT 120)
+endforeach()
+
+keel_source_path(_keel_task_local_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/task_local_test")
+foreach(_opt IN ITEMS 0 3)
+    add_test(NAME kova_task_local_O${_opt}
+        COMMAND "${_keel_public_exe}" run --opt=${_opt} "${_keel_task_local_test}")
+    set_tests_properties(kova_task_local_O${_opt} PROPERTIES TIMEOUT 120)
 endforeach()
 
 foreach(_fixture IN ITEMS wa55_pos_comptime_bitwise wb56_pos_comptime_composites)

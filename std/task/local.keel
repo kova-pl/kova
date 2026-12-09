@@ -1,0 +1,99 @@
+//! Read-only metadata inherited at task spawn.
+
+package std.task
+
+import std.fmt.{fmt_i64}
+import std.mem.{__alloc_state, __free_state}
+import std.text.{parse_i64}
+
+@no_suspend
+extern "C" fn keel_task_local_create() -> i64
+@no_suspend
+extern "C" fn keel_task_local_push(id: i64, value_address: i64) -> i64
+@no_suspend
+extern "C" fn keel_task_local_pop(binding: i64) -> void
+@no_suspend
+extern "C" fn keel_task_local_get(id: i64, out_address: i64) -> bool
+@no_suspend
+extern "C" fn keel_task_deadline_ns() -> u64
+
+/// A value codec for task metadata. The runtime keeps an independent copy of
+/// the encoded bytes and decodes a fresh value on every read.
+pub trait LocalValue {
+    fn encode_local(self) -> String
+    fn decode_local(value: String) -> Self
+}
+
+impl LocalValue for String {
+    fn encode_local(self) -> String { return self }
+    fn decode_local(value: String) -> String { return value }
+}
+
+impl LocalValue for i64 {
+    fn encode_local(self) -> String { return fmt_i64(self) }
+    fn decode_local(value: String) -> i64 { return parse_i64(value) ?? 0 }
+}
+
+impl LocalValue for u64 {
+    fn encode_local(self) -> String { return fmt_i64(builtin.bitcast[i64](self)) }
+    fn decode_local(value: String) -> u64 { return builtin.bitcast[u64](parse_i64(value) ?? 0) }
+}
+
+impl LocalValue for bool {
+    fn encode_local(self) -> String { return if self { "1" } else { "0" } }
+    fn decode_local(value: String) -> bool { return value == "1" }
+}
+
+/// A typed slot identity. Pass a copy to code that reads or binds the same slot.
+pub struct Local[T] {
+    id: i64,
+}
+
+impl[T: LocalValue] Local[T] {
+    /// Allocates a fresh identity independent of other slots of the same type.
+    pub fn create() -> Local[T] {
+        return Local[T] { id: unsafe { keel_task_local_create() } }
+    }
+
+    /// Returns the closest binding in the current task snapshot.
+    pub fn get(self) -> Option[T] {
+        let address = __alloc_state(sizeof[String]())
+        assert_msg(address != 0, "cannot allocate task-local read storage")
+        defer __free_state(address)
+        if !unsafe { keel_task_local_get(self.id, address) } { return None }
+        let value = unsafe { ptr_load[String](address, 0) }
+        return Some(T.decode_local(value))
+    }
+
+    pub fn get_or(self, fallback: T) -> T {
+        return self.get() ?? fallback
+    }
+
+    /// Shadows this slot for the duration of body. A child spawned by body
+    /// inherits the binding even if it begins running after body returns.
+    pub fn with[R](self, value: T, body: fn() -> R) -> R {
+        let encoded = value.encode_local()
+        let address = __alloc_state(sizeof[String]())
+        assert_msg(address != 0, "cannot allocate task-local binding storage")
+        unsafe { ptr_store[String](address, 0, encoded) }
+        let binding = unsafe { keel_task_local_push(self.id, address) }
+        __free_state(address)
+        let result: Result[R, i64] = Ok(body())
+        unsafe { keel_task_local_pop(binding) }
+        return result catch {
+            assert_msg(false, "invalid task-local body result")
+            body()
+        }
+    }
+}
+
+/// Standard slots share their identity across modules and tasks.
+pub fn trace_id() -> Local[String] { return Local[String] { id: 1 } }
+pub fn request_id() -> Local[String] { return Local[String] { id: 2 } }
+pub fn locale() -> Local[String] { return Local[String] { id: 3 } }
+
+/// The effective absolute monotonic deadline in nanoseconds, including shields.
+pub fn deadline() -> Option[u64] {
+    let value = unsafe { keel_task_deadline_ns() }
+    return if value == 0 { None } else { Some(value) }
+}

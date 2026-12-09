@@ -1,0 +1,102 @@
+import std.err.{isolate}
+import std.sync.{Completion}
+import std.task.{Local, TaskMgr, cancel_current, deadline, is_cancelled, request_id, scope}
+import std.time.{MonoInstant}
+
+fn early_return(slot: Local[i64]) -> i64 {
+    return slot.get_or(-1)
+}
+
+fn fail(slot: Local[i64]) -> Result[i64, i64] {
+    return Err(slot.get_or(-1))
+}
+
+fn lexical() -> void {
+    let slot = Local[i64].create()
+    let other = Local[i64].create()
+    assert_msg(slot.get().is_none(), "unbound slot")
+    assert_eq(slot.get_or(42), 42)
+    slot.with(1, || {
+        assert_msg(other.get().is_none(), "slot identities are distinct")
+        assert_eq(slot.with(2, || { return early_return(slot) }), 2)
+        assert_eq(slot.get_or(-1), 1)
+        let result = slot.with(3, || -> Result[i64, i64] {
+            let value = try fail(slot)
+            return Ok(value)
+        })
+        match result {
+            Err(value) => assert_eq(value, 3),
+            Ok(_) => assert_msg(false, "expected propagated error"),
+        }
+        assert_eq(slot.get_or(-1), 1)
+        let trapped = isolate[i64](|| {
+            return slot.with(4, || -> i64 {
+                assert_msg(false, "task-local trap")
+                return 0
+            })
+        })
+        assert_msg(trapped.is_err(), "expected isolated trap")
+        assert_eq(slot.get_or(-1), 1)
+    })
+    assert_msg(slot.get().is_none(), "outer binding restored")
+}
+
+fn parallel() -> void {
+    let slot = request_id()
+    let ready = Completion.create()
+    defer ready.destroy()
+    let examined = Completion.create()
+    defer examined.destroy()
+    let mgr = TaskMgr.isolated(2, 4)
+    defer mgr.destroy()
+    let limit = MonoInstant.now().mono_ns + 10000000000
+    assert_msg(deadline().is_none(), "root deadline unset")
+    assert_msg(!is_cancelled(), "root starts live")
+
+    let result = slot.with("a long immutable request identifier", || {
+        return scope[void](mgr, builtin.bitcast[i64](limit), |children| {
+            assert_msg(children.spawn(move || {
+                assert_msg(slot.get_or("") == "a long immutable request identifier", "first child snapshot")
+                slot.with("first child's private binding", || {
+                    ready.complete()
+                    assert_msg(examined.wait().is_ok(), "second child examined")
+                    assert_msg(slot.get_or("") == "first child's private binding", "private child value")
+                })
+                assert_msg(slot.get_or("") == "a long immutable request identifier", "first child restored")
+            }).is_ok(), "first child admitted")
+
+            assert_msg(children.spawn(move || {
+                assert_msg(ready.wait().is_ok(), "first child ready")
+                assert_msg(slot.get_or("") == "a long immutable request identifier", "sibling snapshot")
+                assert_msg((deadline() ?? 0) == limit, "scope deadline inherited")
+                assert_msg(!is_cancelled(), "sibling starts live")
+                cancel_current()
+                assert_msg(is_cancelled(), "sibling observes its cancellation")
+                examined.complete()
+            }).is_ok(), "second child admitted")
+        })
+    })
+    assert_msg(result.is_ok(), "both children joined")
+    assert_msg(slot.get().is_none(), "parent snapshot restored")
+    assert_msg(!is_cancelled(), "sibling cancellation stays in the child")
+}
+
+fn deferred_start() -> void {
+    let slot = request_id()
+    let mgr = TaskMgr.local(1)
+    defer mgr.destroy()
+    slot.with("snapshot outlives parent binding", || {
+        assert_msg(mgr.spawn(move || {
+            assert_msg(slot.get_or("") == "snapshot outlives parent binding", "spawn retained snapshot")
+        }).is_ok(), "child admitted")
+    })
+    assert_msg(slot.get().is_none(), "binding was removed before the child runs")
+    assert_msg(mgr.join(0), "deferred child joined")
+}
+
+fn main() -> i64 {
+    lexical()
+    parallel()
+    deferred_start()
+    return 0
+}
