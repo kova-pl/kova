@@ -5,6 +5,7 @@
 
 #include <errno.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,12 +18,37 @@ static uint64_t flight_monotonic_now(void) {
     return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
 }
 
-/* The lock protects explicitly opened handles from global cold-path reporters.
- * Publication itself never waits for a competing reporter. */
+typedef struct flight_writer {
+    keel_obs_shm_oob_handle_t* handle;
+    uint64_t cursor;
+    uint64_t fatal_sequence;
+    uint32_t restart_gen;
+    struct flight_writer* next;
+} flight_writer_t;
+
+/* Open and close take both guards in this order. Ordinary events only take
+ * flight_lock. Fatal writers try their own atomic guard, including when a
+ * fault interrupts an ordinary writer on the same thread. */
 static pthread_mutex_t flight_lock = PTHREAD_MUTEX_INITIALIZER;
-static keel_obs_shm_oob_handle_t* g_keel_active_oob_shm;
+static atomic_flag flight_fatal_busy = ATOMIC_FLAG_INIT;
+static flight_writer_t* flight_writers;
+static flight_writer_t* flight_active;
+static flight_writer_t* process_flight_writer;
 static keel_obs_shm_oob_handle_t process_flight;
-static keel_obs_shm_oob_handle_t* process_flight_open;
+
+static bool flight_try_fatal(void) {
+    return !atomic_flag_test_and_set_explicit(&flight_fatal_busy, memory_order_acquire);
+}
+
+static void flight_release_fatal(void) {
+    atomic_flag_clear_explicit(&flight_fatal_busy, memory_order_release);
+}
+
+static flight_writer_t* flight_find_writer(const keel_obs_shm_oob_handle_t* handle) {
+    for (flight_writer_t* writer = flight_writers; writer; writer = writer->next)
+        if (writer->handle == handle) return writer;
+    return NULL;
+}
 
 static int keel_obs_open_private_dir(const char* path) {
     if (!path) return -1;
@@ -157,6 +183,8 @@ int keel_obs_shm_oob_open(keel_obs_shm_oob_handle_t* out, const char* dir_path,
     if (!out) return -1;
     memset(out, 0, sizeof(*out));
     out->fd = -1;
+    flight_writer_t* writer = calloc(1, sizeof(*writer));
+    if (!writer) return -1;
 
     size_t map_bytes = requested_bytes;
     if (map_bytes < KEEL_OBS_SHM_MIN_BYTES) map_bytes = KEEL_OBS_SHM_MIN_BYTES;
@@ -198,7 +226,10 @@ int keel_obs_shm_oob_open(keel_obs_shm_oob_handle_t* out, const char* dir_path,
     if (!shared_ok) {
         /* Honest fallback to MAP_PRIVATE | MAP_ANON so K8s /dev/shm exhaustion never causes SIGBUS. */
         void* p = mmap(NULL, map_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-        if (p == MAP_FAILED) return -1;
+        if (p == MAP_FAILED) {
+            free(writer);
+            return -1;
+        }
         out->hdr = (keel_obs_shm_header_t*)p;
         out->mapped_bytes = map_bytes;
         out->fd = -1;
@@ -232,9 +263,15 @@ int keel_obs_shm_oob_open(keel_obs_shm_oob_handle_t* out, const char* dir_path,
     for (uint32_t i = 0; i < KEEL_OBS_MAX_CARRIERS; ++i)
         out->hdr->carriers[i].carrier_id = i;
     __atomic_store_n(&out->hdr->magic, KEEL_OBS_SHM_MAGIC, __ATOMIC_RELEASE);
+    writer->handle = out;
+    writer->restart_gen = restart_gen;
     pthread_mutex_lock(&flight_lock);
-    g_keel_active_oob_shm = out;
-    if (out == &process_flight) process_flight_open = out;
+    while (!flight_try_fatal()) sched_yield();
+    writer->next = flight_writers;
+    flight_writers = writer;
+    flight_active = writer;
+    if (out == &process_flight) process_flight_writer = writer;
+    flight_release_fatal();
     pthread_mutex_unlock(&flight_lock);
     return 0;
 }
@@ -267,9 +304,11 @@ void keel_obs_flight_start(void) {
     pthread_once(&once, flight_open_process);
 }
 
-static void flight_publish_event(keel_obs_shm_header_t* hdr, const keel_obs_shm_event64_t* ev) {
-    uint64_t idx = atomic_load_explicit(&hdr->write_cursor, memory_order_relaxed);
+static void flight_publish_event(flight_writer_t* writer, const keel_obs_shm_event64_t* ev) {
+    keel_obs_shm_header_t* hdr = writer->handle->hdr;
+    uint64_t idx = writer->cursor;
     if (idx == UINT64_MAX) return;
+    writer->cursor = idx + 1u;
     keel_obs_shm_event64_t* slot = &hdr->ring[idx % KEEL_OBS_SHM_EVENT_SLOTS];
     __atomic_store_n(&slot->seq, 0u, __ATOMIC_RELAXED);
     atomic_thread_fence(memory_order_release);
@@ -282,41 +321,44 @@ static void flight_publish_event(keel_obs_shm_header_t* hdr, const keel_obs_shm_
 
 void keel_obs_shm_oob_publish_event(keel_obs_shm_oob_handle_t* h, const keel_obs_shm_event64_t* ev) {
     if (!h || !ev || pthread_mutex_trylock(&flight_lock) != 0) return;
-    if (h->hdr) flight_publish_event(h->hdr, ev);
+    flight_writer_t* writer = flight_find_writer(h);
+    if (writer) flight_publish_event(writer, ev);
     pthread_mutex_unlock(&flight_lock);
 }
 
 void keel_obs_record_err_site(uint32_t site_id) {
     if (pthread_mutex_trylock(&flight_lock) != 0) return;
-    if (g_keel_active_oob_shm) {
+    if (flight_active) {
         const keel_obs_shm_event64_t event = {
             .mono_ns = flight_monotonic_now(), .kind = KEEL_FLIGHT_ERR_BREADCRUMB, .site_id = site_id,
         };
-        flight_publish_event(g_keel_active_oob_shm->hdr, &event);
+        flight_publish_event(flight_active, &event);
     }
     pthread_mutex_unlock(&flight_lock);
 }
 
 void keel_obs_flight_log_anchor(const keel_obs_log_anchor_t* anchor) {
     if (pthread_mutex_trylock(&flight_lock) != 0) return;
-    if (g_keel_active_oob_shm) {
+    if (flight_active) {
         const keel_obs_shm_event64_t event = {
             .mono_ns = anchor->mono_ns, .task_id_gen = anchor->task_id_gen, .span_id = anchor->span_id,
             .kind = anchor->severity == 2u ? KEEL_FLIGHT_LOG_WARN : KEEL_FLIGHT_LOG_ERROR,
             .site_id = anchor->site_id, .arg0 = anchor->log_seq,
             .arg1 = anchor->trace_id_hi, .arg2 = anchor->trace_id_lo,
         };
-        flight_publish_event(g_keel_active_oob_shm->hdr, &event);
+        flight_publish_event(flight_active, &event);
     }
     pthread_mutex_unlock(&flight_lock);
 }
 
-static void flight_publish_fatal(keel_obs_shm_header_t* hdr, keel_obs_shm_fatal_v1_t fatal) {
-    uint64_t seq = atomic_load_explicit(&hdr->seqlock, memory_order_relaxed);
+static void flight_publish_fatal(flight_writer_t* writer, keel_obs_shm_fatal_v1_t fatal) {
+    keel_obs_shm_header_t* hdr = writer->handle->hdr;
+    uint64_t seq = writer->fatal_sequence;
+    writer->fatal_sequence = seq + 2u;
     atomic_store_explicit(&hdr->seqlock, seq + 1u, memory_order_relaxed);
     atomic_thread_fence(memory_order_release);
     fatal.valid = 1u;
-    fatal.restart_gen = hdr->restart_gen;
+    fatal.restart_gen = writer->restart_gen;
 #define STORE_FATAL(field) __atomic_store_n(&hdr->fatal_packet.field, fatal.field, __ATOMIC_RELAXED)
     KEEL_FLIGHT_FATAL_FIELDS(STORE_FATAL);
 #undef STORE_FATAL
@@ -326,19 +368,20 @@ static void flight_publish_fatal(keel_obs_shm_header_t* hdr, keel_obs_shm_fatal_
 void keel_obs_shm_oob_record_fatal_trap(keel_obs_shm_oob_handle_t* h, uint32_t trap_kind,
                                         uint32_t site_id, uint64_t mono_ns,
                                         uint64_t task_id_gen, uint64_t lhs_val, uint64_t rhs_val) {
-    if (!h || pthread_mutex_trylock(&flight_lock) != 0) return;
-    if (h->hdr) flight_publish_fatal(h->hdr, (keel_obs_shm_fatal_v1_t){
+    if (!h || !flight_try_fatal()) return;
+    flight_writer_t* writer = flight_find_writer(h);
+    if (writer) flight_publish_fatal(writer, (keel_obs_shm_fatal_v1_t){
         .trap_kind = trap_kind, .site_id = site_id, .active_site_id = site_id,
         .mono_ns = mono_ns, .task_id_gen = task_id_gen, .lhs_val = lhs_val, .rhs_val = rhs_val,
     });
-    pthread_mutex_unlock(&flight_lock);
+    flight_release_fatal();
 }
 
-static void flight_publish_invariant(keel_obs_shm_header_t* hdr,
+static void flight_publish_invariant(flight_writer_t* writer,
                                      uint32_t site_id, uint32_t build_id_fold32,
                                      uint64_t chaos_seed, uint64_t transcript_hash,
                                      uint64_t lhs_val, uint64_t rhs_val) {
-    flight_publish_fatal(hdr, (keel_obs_shm_fatal_v1_t){
+    flight_publish_fatal(writer, (keel_obs_shm_fatal_v1_t){
         .trap_kind = KEEL_OBS_TRAP_INVARIANT_VIOLATION, .site_id = site_id, .active_site_id = site_id,
         .mono_ns = flight_monotonic_now(), .build_id_fold32 = build_id_fold32,
         .chaos_seed = chaos_seed, .transcript_hash = transcript_hash, .lhs_val = lhs_val, .rhs_val = rhs_val,
@@ -352,21 +395,22 @@ void keel_obs_shm_oob_record_invariant_fatal(keel_obs_shm_oob_handle_t* h,
                                              uint64_t transcript_hash,
                                              uint64_t lhs_val,
                                              uint64_t rhs_val) {
-    if (!h || pthread_mutex_trylock(&flight_lock) != 0) return;
-    if (h->hdr)
-        flight_publish_invariant(h->hdr, active_site_id, build_id_fold32, chaos_seed,
-                                  transcript_hash, lhs_val, rhs_val);
-    pthread_mutex_unlock(&flight_lock);
+    if (!h || !flight_try_fatal()) return;
+    flight_writer_t* writer = flight_find_writer(h);
+    if (writer)
+        flight_publish_invariant(writer, active_site_id, build_id_fold32, chaos_seed,
+                                 transcript_hash, lhs_val, rhs_val);
+    flight_release_fatal();
 }
 
 void keel_obs_record_global_invariant_fatal(uint32_t active_site_id, uint32_t build_id_fold32,
                                             uint64_t chaos_seed, uint64_t transcript_hash,
                                             uint64_t lhs_val, uint64_t rhs_val) {
-    if (pthread_mutex_trylock(&flight_lock) != 0) return;
-    keel_obs_shm_oob_handle_t* h = g_keel_active_oob_shm;
-    if (h) flight_publish_invariant(h->hdr, active_site_id, build_id_fold32, chaos_seed,
-                                    transcript_hash, lhs_val, rhs_val);
-    pthread_mutex_unlock(&flight_lock);
+    if (!flight_try_fatal()) return;
+    if (flight_active)
+        flight_publish_invariant(flight_active, active_site_id, build_id_fold32, chaos_seed,
+                                 transcript_hash, lhs_val, rhs_val);
+    flight_release_fatal();
 }
 
 /* R-Frag: Low-frequency (250ms-1s) background allocator fragmentation update (0 fast-path CAS). */
@@ -407,12 +451,23 @@ int keel_obs_shm_oob_read_ro(const char* file_path, keel_obs_shm_fatal_v1_t* out
 void keel_obs_shm_oob_close(keel_obs_shm_oob_handle_t* h) {
     if (!h) return;
     pthread_mutex_lock(&flight_lock);
-    if (process_flight_open == h) process_flight_open = NULL;
-    if (g_keel_active_oob_shm == h) g_keel_active_oob_shm = process_flight_open;
-    if (h->hdr && h->mapped_bytes > 0) munmap(h->hdr, h->mapped_bytes);
-    if (h->fd >= 0) close(h->fd);
-    memset(h, 0, sizeof(*h));
-    h->fd = -1;
+    while (!flight_try_fatal()) sched_yield();
+    flight_writer_t** link = &flight_writers;
+    while (*link && (*link)->handle != h) link = &(*link)->next;
+    flight_writer_t* writer = *link;
+    if (writer) {
+        *link = writer->next;
+        if (process_flight_writer == writer) process_flight_writer = NULL;
+        if (flight_active == writer) flight_active = process_flight_writer;
+    }
+    flight_release_fatal();
+    if (writer) {
+        munmap(h->hdr, h->mapped_bytes);
+        if (h->fd >= 0) close(h->fd);
+        memset(h, 0, sizeof(*h));
+        h->fd = -1;
+        free(writer);
+    }
     pthread_mutex_unlock(&flight_lock);
 }
 
