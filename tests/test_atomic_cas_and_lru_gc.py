@@ -2,6 +2,7 @@
 """Stress the Stage-1 CAS and verify filesystem-level materialization and GC."""
 
 import ctypes
+from concurrent.futures import ThreadPoolExecutor
 import errno
 import json
 import os
@@ -123,7 +124,7 @@ class AtomicCacheTest(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "darwin", "requires macOS dyld interposition")
     def test_manifest_publication_requires_payload_and_header_barriers(self):
         shim = self.work / "cache_publish_fault.dylib"
-        self.invoke(["cc", "-dynamiclib", ROOT / "tests/cache_publish_fault.c", "-o", shim])
+        self.invoke(["cc", "-dynamiclib", ROOT / "tests/cache_fs_probe.c", "-o", shim])
         data = self.work / "durable-payload"
         data.write_bytes(b"durability")
         for fault in ("staged", "directory"):
@@ -226,6 +227,36 @@ class AtomicCacheTest(unittest.TestCase):
             time.sleep(0.01)
         self.assertFalse(action.exists() or blob.exists())
 
+    @unittest.skipIf(os.name == "nt", "requires POSIX locks")
+    def test_concurrent_hits_only_refresh_a_stale_entry_once(self):
+        import fcntl
+
+        action, _ = self.seed("concurrent-hit", b"debounce")
+        set_mtime(action, time.time() - 7200)
+        old = action.stat().st_mtime_ns
+        env = self.env
+        if sys.platform == "darwin":
+            shim = self.work / "cache_fs.dylib"
+            self.invoke(["cc", "-dynamiclib", ROOT / "tests/cache_fs_probe.c", "-o", shim])
+            trace = self.work / "touch.log"
+            env = {**env, "DYLD_INSERT_LIBRARIES": str(shim), "KOVA_TEST_TOUCH_LOG": str(trace)}
+
+        def hit(_):
+            return self.run_harness("hit", "concurrent-hit", env=env)
+
+        with ThreadPoolExecutor(max_workers=8) as readers:
+            with action.open("rb") as entry:
+                fcntl.flock(entry, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.assertEqual(list(readers.map(hit, range(8))), ["hit"] * 8)
+                self.assertEqual(action.stat().st_mtime_ns, old)
+            self.assertEqual(list(readers.map(hit, range(8))), ["hit"] * 8)
+            new = action.stat().st_mtime_ns
+            self.assertGreater(new, old)
+            self.assertEqual(list(readers.map(hit, range(8))), ["hit"] * 8)
+        self.assertEqual(action.stat().st_mtime_ns, new)
+        if sys.platform == "darwin":
+            self.assertEqual(trace.read_text(), "touch\n")
+
     def test_developer_gc_respects_compiler_publication_pin(self):
         data = self.work / "payload"
         data.write_bytes(b"blob awaiting its manifest")
@@ -262,7 +293,7 @@ class AtomicCacheTest(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "darwin", "requires macOS dyld interposition")
     def test_free_space_floor_rechecks_after_shared_payload_unlinks(self):
         shim = self.work / "cache_fs.dylib"
-        self.invoke(["cc", "-dynamiclib", ROOT / "tests/cache_publish_fault.c", "-o", shim])
+        self.invoke(["cc", "-dynamiclib", ROOT / "tests/cache_fs_probe.c", "-o", shim])
         entries = []
         for index in range(3):
             action, blob = self.seed(str(index), os.urandom(256 * 1024))

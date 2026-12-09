@@ -1739,6 +1739,23 @@ done:
     return lock;
 }
 
+#if defined(_WIN32)
+static bool osfs_cache_stale(osfs_handle_t file, int64_t debounce, FILETIME* now) {
+    FILETIME modified;
+    if (!GetFileTime(file, NULL, NULL, &modified)) return false;
+    GetSystemTimeAsFileTime(now);
+    uint64_t current = ((uint64_t)now->dwHighDateTime << 32) | now->dwLowDateTime;
+    uint64_t last = ((uint64_t)modified.dwHighDateTime << 32) | modified.dwLowDateTime;
+    return current > last && (current - last) / 10000000 > (uint64_t)debounce;
+}
+#else
+static bool osfs_cache_stale(const struct stat* info, int64_t debounce) {
+    time_t now = time(NULL);
+    return S_ISREG(info->st_mode) && now != (time_t)-1 &&
+           difftime(now, info->st_mtime) > (double)debounce;
+}
+#endif
+
 void keel_fs_os_cache_touch(int64_t fs, const char* path, int64_t debounce) {
     if (!path || debounce < 0 || !keel_cap_require(KEEL_CAP_FS_WRITE)) return;
     osfs_walk_t walk = {0};
@@ -1748,29 +1765,37 @@ void keel_fs_os_cache_touch(int64_t fs, const char* path, int64_t debounce) {
 #if defined(_WIN32)
     osfs_handle_t file;
     bool directory;
-    result = osfs_nt_child(walk.root, walk.parent, walk.leaf, FILE_WRITE_ATTRIBUTES,
+    result = osfs_nt_child(walk.root, walk.parent, walk.leaf, FILE_READ_DATA | FILE_WRITE_ATTRIBUTES,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, OSFS_NT_OPEN,
         OSFS_NT_OPEN_REPARSE, &file, &directory);
     if (result == KEEL_IO_OK) {
-        FILETIME now, modified;
-        GetSystemTimeAsFileTime(&now);
-        if (!directory && GetFileTime(file, NULL, NULL, &modified)) {
-            uint64_t current = ((uint64_t)now.dwHighDateTime << 32) | now.dwLowDateTime;
-            uint64_t last = ((uint64_t)modified.dwHighDateTime << 32) | modified.dwLowDateTime;
-            if (current > last && (current - last) / 10000000 > (uint64_t)debounce)
+        FILETIME now;
+        if (!directory && osfs_cache_stale(file, debounce, &now)) {
+            // Lock a byte beyond the data so normal Windows reads can proceed.
+            OVERLAPPED range = {0};
+            range.OffsetHigh = 0x40000000;
+            if (LockFileEx(file, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                           0, 1, 0, &range) && osfs_cache_stale(file, debounce, &now)) {
                 SetFileTime(file, NULL, NULL, &now);
+            }
         }
         osfs_close(file);
     }
 #else
     struct stat info;
     if (osfs_check_parent(walk.root, walk.parent, walk.storage, walk.leaf) == KEEL_IO_OK &&
-        fstatat(walk.parent, walk.leaf, &info, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(info.st_mode)) {
-        time_t now = time(NULL);
-        if (now != (time_t)-1 && difftime(now, info.st_mtime) > (double)debounce) {
+        fstatat(walk.parent, walk.leaf, &info, AT_SYMLINK_NOFOLLOW) == 0 &&
+        osfs_cache_stale(&info, debounce)) {
+        osfs_handle_t file;
+        result = osfs_open_file(walk.root, walk.parent, walk.leaf, walk.storage, false, false, &file);
+        if (result != KEEL_IO_OK) goto done;
+        // Check the opened inode under its lock and update that same inode.
+        if (flock(file, LOCK_EX | LOCK_NB) == 0 && fstat(file, &info) == 0 &&
+            osfs_cache_stale(&info, debounce)) {
             struct timespec times[2] = {{0, UTIME_OMIT}, {0, UTIME_NOW}};
-            utimensat(walk.parent, walk.leaf, times, AT_SYMLINK_NOFOLLOW);
+            futimens(file, times);
         }
+        osfs_close(file);
     }
 #endif
 

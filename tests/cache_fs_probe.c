@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
 
@@ -36,6 +37,20 @@ static int cache_fstatvfs(int fd, struct statvfs *info) {
     return result;
 }
 
+static int cache_futimens(int fd, const struct timespec times[2]) {
+    const char *log = getenv("KOVA_TEST_TOUCH_LOG");
+    if (log) {
+        int trace = open(log, O_WRONLY | O_CREAT | O_APPEND, 0600);
+        if (trace >= 0) {
+            (void)write(trace, "touch\n", 6);
+            close(trace);
+        }
+        // Keep the first refresher in its critical section while hits race.
+        usleep(100000);
+    }
+    return futimens(fd, times);
+}
+
 #define INTERPOSE(replacement, original) \
     __attribute__((used, section("__DATA,__interpose"))) \
     static const void *const interpose_##original[2] = {replacement, original}
@@ -43,3 +58,4 @@ static int cache_fstatvfs(int fd, struct statvfs *info) {
 INTERPOSE(cache_renameat, renameat);
 INTERPOSE(cache_fsync, fsync);
 INTERPOSE(cache_fstatvfs, fstatvfs);
+INTERPOSE(cache_futimens, futimens);
