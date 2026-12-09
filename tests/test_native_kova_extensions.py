@@ -17,7 +17,8 @@ WASM_TARGET = "--target=wasm32-unknown-unknown"
 def write(root, name, text):
     path = root / name
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
+    # Dependency digests cover the exact fixture bytes on disk.
+    path.write_text(text, encoding="utf-8", newline="\n")
     return path
 
 
@@ -269,7 +270,7 @@ fn main() -> i64 { value() - 7 }
     invoke(compiler, env, app, "fetch", "--offline")
     invoke(compiler, env, app, "build")
     # Resolving through the real dependency directory must also select lib.keel.
-    main.write_text(read(main).replace("import olddep.lib", "import physical.src.lib"), encoding="utf-8")
+    write(main.parent, main.name, read(main).replace("import olddep.lib", "import physical.src.lib"))
     invoke(compiler, env, app, "build")
     assert read(lock) == original
 
@@ -278,7 +279,7 @@ fn main() -> i64 { value() - 7 }
     write(reference.parent, reference.name, "package olddep.lib\npub fn value() -> i64 { 9 }\n")
     invoke(compiler, env, app, "fetch", "--offline", status=1, diagnostic=mismatch)
     invoke(compiler, env, app, "build", status=1, diagnostic=mismatch)
-    reference.write_text(inert, encoding="utf-8")
+    write(reference.parent, reference.name, inert)
 
     added = write(dep, "src/.keel-cache/extra.kova",
                   "// Reference-only Kova surface\npackage olddep.extra\npub fn extra() -> i64 { 1 }\n")
