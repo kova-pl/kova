@@ -96,7 +96,7 @@ class IoContract(unittest.TestCase):
             foreign = root / "foreign.keel"
             foreign_metadata = root / "foreign.bmeta"
             foreign_metadata.write_text(self.emit(
-                foreign, 'package foreign\n@pure @no_alloc pub extern "C" fn opaque(x: f64) -> f64\n',
+                foreign, 'package foreign\n@pure\n@no_alloc\npub extern "C" fn opaque(x: f64) -> f64\n',
             ))
             foreign.unlink()
 
