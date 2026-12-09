@@ -247,6 +247,10 @@ async function verifyLinkedMath(work, compiler, clang, objdump, wasmFlags, stage
   const wasmPath = join(work, "linked-math.wasm")
   await writeFile(join(work, "linked-math.c"), `
 static int calls;
+${stage1 ? `double sqrt(double value) {
+    calls += 1;
+    return value + 2000.0;
+}` : ""}
 float sqrtf(float value) {
     calls += 1;
     return value + 1000.0f;
@@ -254,8 +258,9 @@ float sqrtf(float value) {
 int linked_sqrtf_calls(void) { return calls; }
 `)
   await writeFile(source, `
-import std.math.{sqrt}
+import std.math.{${stage1 ? "FloatMath" : "sqrt"}}
 
+${stage1 ? 'extern "C" fn sqrt(value: f64) -> f64' : ""}
 extern "${stage1 ? "C" : "c"}" fn sqrtf(value: f32) -> f32
 extern "${stage1 ? "C" : "c"}" fn linked_sqrtf_calls() -> i32
 
@@ -269,16 +274,22 @@ fn linked_calls() -> i32 {
 }
 @export(symbol: "native_sqrt")
 fn native_sqrt(value: f64) -> f64 {
-    return unsafe { sqrt(value) }
+    return ${stage1 ? "value.sqrt()" : "unsafe { sqrt(value) }"}
 }
+${stage1 ? `@export(symbol: "linked_sqrt")
+fn linked_sqrt(value: f64) -> f64 {
+    return unsafe { sqrt(value) }
+}` : ""}
 `)
   run(clang, [...wasmFlags, "-c", join(work, "linked-math.c"), "-o", object], work)
   run(compiler, ["build", source, `--target=${wasmTarget}`, "--wasm-chunks=single", "-O0",
     `--link-lib=${object}`, "--link-lib=--export=linked_sqrtf_calls", "-o", wasmPath], work)
   const {exports} = await WebAssembly.instantiate(await loadModule(wasmPath))
+  if (stage1) assert.equal(exports.linked_sqrt(81), 2081)
   assert.equal(exports.linked_sqrtf(81), 1081)
-  assert.equal(exports.linked_calls(), 1)
+  assert.equal(exports.linked_calls(), stage1 ? 2 : 1)
   assert.equal(exports.native_sqrt(81), 9)
+  assert.equal(exports.linked_calls(), stage1 ? 2 : 1)
   const {stdout} = run(objdump, ["-d", wasmPath], work)
   assert.match(stdout, /\bf64\.sqrt\b/, wasmTarget)
   assert.doesNotMatch(stdout, /\bf32\.sqrt\b/, wasmTarget)

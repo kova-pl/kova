@@ -49,14 +49,15 @@ static double_parts renormalize(double a, double b) {
     return (double_parts){hi, b - (hi - a)};
 }
 
-double sqrt(double x) { return __builtin_sqrt(x); }
-double floor(double x) { return __builtin_floor(x); }
-double ceil(double x) { return __builtin_ceil(x); }
+/* Public C fallbacks yield to definitions supplied by the application. */
+__attribute__((weak)) double sqrt(double x) { return __builtin_sqrt(x); }
+__attribute__((weak)) double floor(double x) { return __builtin_floor(x); }
+__attribute__((weak)) double ceil(double x) { return __builtin_ceil(x); }
 double trunc(double x) { return __builtin_trunc(x); }
 double fabs(double x) { return __builtin_fabs(x); }
 double copysign(double x, double y) { return __builtin_copysign(x, y); }
 
-double round(double x) {
+__attribute__((weak)) double round(double x) {
     const double magnitude = __builtin_fabs(x);
     const double integer = __builtin_floor(magnitude);
     return __builtin_copysign(integer + (magnitude - integer >= 0.5), x);
