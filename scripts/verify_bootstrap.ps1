@@ -52,7 +52,7 @@ function Build-Stage {
         throw 'Expected one CGU timings record.'
     }
     $total = $timings[0].cgu_total
-    $members = @(Invoke-CheckedNative $archiver $archiveListArgs).Count
+    $members = @(Invoke-CheckedNative $archiver $archiveListArgs | Where-Object { $_ -cnotin @('__.SYMDEF', '__.SYMDEF SORTED', '__.SYMDEF_64', '__.SYMDEF_64 SORTED') }).Count
     # Single-object codegen reports zero sharded CGUs and retains one member.
     # Explicit counts require exactly that many members. Auto may choose 1..64.
     if ($members -ne [Math]::Max(1, $total) -or $members -lt 1 -or $members -gt 64 -or
