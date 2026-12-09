@@ -14,7 +14,7 @@ import std.bytes.{Bytes}
 import std.collections.{Vec}
 import build_cas
 import std.process.{Cmd, env_or}
-import std.text.{replace_all}
+import std.text.{replace_all, to_lower}
 import std.internal.rt
 
 // Only filesystem and process primitives cross the runtime boundary. Validation, framing,
@@ -66,6 +66,31 @@ fn fetch_check_native_header(bytes: Bytes, path: String) -> Result[void, String]
     }
     // Thin archives refer to member files outside their own hashed contents.
     return Err("thin archives are not supported as native inputs: " + path)
+}
+
+fn fetch_native_library_key(name: String) -> Result[String, String] {
+    let os = fetch_host_os()
+    let framework = build_text_starts(name, "framework:") || build_text_ends(name, ".framework")
+    let mut library = if build_text_starts(name, "framework:") { build_text_slice(name, 10, name.len) }
+        else if framework { build_text_slice(name, 0, name.len - 10) }
+        else if os != "windows" && build_text_starts(name, "-l") { build_text_slice(name, 2, name.len) }
+        else { name }
+    if os == "windows" && !framework {
+        library = to_lower(library)
+        if build_text_ends(library, ".lib") { library = build_text_slice(library, 0, library.len - 4) }
+    }
+    if library == "" || build_text_starts(library, "-") { return Err("invalid native library " + name) }
+    for i in 0..library.len {
+        let c = build_text_at(library, i)
+        if !script_letter(c) && !script_digit(c) && c != 45 && c != 43 && c != 46 {
+            return Err("invalid native library " + name)
+        }
+    }
+    if framework {
+        if os != "macos" { return Err("Apple framework requires a macOS target: " + name) }
+        return Ok("framework:" + library)
+    }
+    return Ok(library)
 }
 pub fn fetch_commit_id(text: String) -> bool { return text.len == 40 && manifest_lower_hex(text) }
 // Normalize before opening a capability. Parent components are permitted for
@@ -749,6 +774,18 @@ fn fetch_native_conflict(kind: String, name: String, left: String, right: String
     return "native pre-link conflict: " + kind + " `" + name + "` claimed by packages `" + first + "` and `" + second + "`"
 }
 
+fn fetch_claim_native_library(links: Vec[ManifestEntry], library: String, owner: String) -> Result[void, String] {
+    if library == "" { return Ok(void) }
+    let key = try fetch_native_library_key(library)
+    for prior in links {
+        if prior.name != key { continue }
+        if prior.value != owner { return Err(fetch_native_conflict("links_native singleton", key, prior.value, owner)) }
+        return Ok(void)
+    }
+    links.push(ManifestEntry { name: key, value: owner })
+    return Ok(void)
+}
+
 fn fetch_requester(manifest: BuildManifest, dep: ManifestDependency) -> String {
     let requested = if dep.version == "" { dep.alias } else { dep.alias + "@" + dep.version }
     return manifest.name + "@" + manifest.version + " (" + requested + ")"
@@ -852,13 +889,7 @@ fn fetch_visit_in_domain(state: FetchState, root: String, manifest: BuildManifes
     let deps = Vec[ManifestEntry].new(); let mut success = false; defer { if !success { deps.destroy() } }
     state.visiting.push(root); defer { let _root = state.visiting.pop() }
     // A native library may have only one package identity in the closure.
-    if manifest.links_native != "" { let mut i = 0
-        while i < state.links.len() { let owner = state.links.index_get(i)
-            if owner.name == manifest.links_native && owner.value != manifest.name {
-                return Err(fetch_native_conflict("links_native singleton", manifest.links_native, owner.value, manifest.name))
-            }; i += 1 }
-        state.links.push(ManifestEntry { name: manifest.links_native, value: manifest.name })
-    }
+    try fetch_claim_native_library(state.links, manifest.links_native, manifest.name)
     let mut group = 0
     while group < 3 {
         let items = if group == 0 { manifest.deps } else if group == 1 { manifest.build_deps } else { manifest.dev_deps }

@@ -34,21 +34,10 @@ fn hpb_link_destroy(link: HpbLink) {
 }
 
 fn hpb_library(link: HpbLink, name: String) -> Result[void, String] {
-    let framework = build_text_starts(name, "framework:") || build_text_ends(name, ".framework")
-    let library = if build_text_starts(name, "framework:") { build_text_slice(name, 10, name.len) }
-        else if framework { build_text_slice(name, 0, name.len - 10) } else { name }
-    if library == "" || build_text_starts(library, "-") { return Err("invalid native library " + name) }
-    let mut i = 0
-    while i < library.len {
-        let c = build_text_at(library, i)
-        if !script_letter(c) && !script_digit(c) && c != 45 && c != 43 && c != 46 {
-            return Err("invalid native library " + name)
-        }
-        i += 1
-    }
-    if framework {
-        if hpb_os() != "macos" { return Err("Apple framework requires a macOS target: " + name) }
-        i = 1
+    let key = try fetch_native_library_key(name)
+    if build_text_starts(key, "framework:") {
+        let library = build_text_slice(key, 10, key.len)
+        let mut i = 1
         while i < link.libraries.len() {
             if link.libraries.index_get(i - 1) == "-framework" && link.libraries.index_get(i) == library { return Ok(void) }
             i += 1
@@ -56,9 +45,9 @@ fn hpb_library(link: HpbLink, name: String) -> Result[void, String] {
         link.libraries.push("-framework")
         link.libraries.push(library)
     } else if hpb_os() == "windows" {
-        hpb_unique(link.libraries, library + (if build_text_ends(library, ".lib") { "" } else { ".lib" }))
+        hpb_unique(link.libraries, key + ".lib")
     } else {
-        hpb_unique(link.libraries, "-l" + library)
+        hpb_unique(link.libraries, "-l" + key)
     }
     return Ok(void)
 }
@@ -409,13 +398,13 @@ fn hpb_package(root: String, file: String, workspace: Option[HpbWorkspace], defi
     hpb_flags(definitions, project.flags)
     try hpb_load_dependencies(root, file, parsed, workspace, project.dependencies)
     let mounted = HashSet[String].create()
-    defer mounted.destroy()
+    let links = Vec[ManifestEntry].new()
+    defer { mounted.destroy(); links.destroy() }
+    try fetch_claim_native_library(links, project.manifest.links_native, project.manifest.name)
     let mut i = 0
     while i < project.dependencies.len() {
         let dep = project.dependencies.index_get(i)
-        if dep.manifest.links_native != "" && dep.manifest.links_native == project.manifest.links_native {
-            return Err(fetch_native_conflict("links_native singleton", dep.manifest.links_native, project.manifest.name, dep.package))
-        }
+        try fetch_claim_native_library(links, dep.manifest.links_native, dep.package)
         let alias = path_join(hpb_dependency_mount_dir(project, dep.importer), dep.alias)
         let binding = script_entry_index(project.dependency_aliases, alias)
         if binding < 0 {

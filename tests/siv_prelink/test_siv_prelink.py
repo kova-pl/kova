@@ -247,6 +247,22 @@ fn main() -> i64 { return if from_left() + from_right() == 42 { 0 } else { 1 } }
             result.stderr,
         )
 
+    def test_equivalent_links_native_spellings_share_one_owner(self):
+        if os.name == "nt":
+            spellings = [("siv_runtime", "SIV_RUNTIME.LIB", "siv_runtime")]
+        else:
+            spellings = [("siv_runtime", "-lsiv_runtime", "siv_runtime")]
+            if sys.platform == "darwin":
+                spellings.append(("framework:SivRuntime", "SivRuntime.framework", "framework:SivRuntime"))
+        for left, right, key in spellings:
+            with self.subTest(left=left, right=right):
+                self.project(modern=True, first_links=left, second_links=right)
+                expected = (f"native pre-link conflict: links_native singleton `{key}` "
+                            "claimed by packages `pkg` and `pkg/v2`")
+                self.assertIn(expected, self.kova("fetch", code=1).stderr)
+                self.assertIn(expected, self.kova("build", "-o", self.program, code=1).stderr)
+                self.assertFalse(self.program.exists())
+
 
 if __name__ == "__main__":
     SivPrelinkTests.compiler = Path(sys.argv.pop(1)).resolve(strict=True)
