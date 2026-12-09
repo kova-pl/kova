@@ -263,9 +263,22 @@ fn bmeta_public_field(meta: CompilerState, owner: i64, name: String) -> i64 {
     return 0
 }
 
-fn bmeta_read_struct(meta: CompilerState, out: i64, node: i64) {
+fn bmeta_record_invariant(meta: CompilerState, node: i64) -> bool {
+    let annotations = bmeta_array(bmeta_field(meta, node, "annotations"))
+    let mut i = 0
+    while i < ivec_len(annotations) {
+        if bmeta_string(meta, bmeta_field(meta, ivec_get(annotations, i), "name")) == "invariant" { return true }
+        i += 1
+    }
+    return false
+}
+
+fn bmeta_read_struct(st: CompilerState, meta: CompilerState, out: i64, node: i64, owner: String) {
     let name = bmeta_string(meta, bmeta_field(meta, node, "name"))
     if !bmeta_identifier(name, false) { return }
+    if bmeta_flag(meta, bmeta_field(meta, node, "invariant_sealed")) || bmeta_record_invariant(meta, node) {
+        sym_index_insert(st.bmeta_invariant_types, package_symbol(owner, name), 0)
+    }
     if bmeta_flag(meta, bmeta_field(meta, node, "unique")) { buf_push_str(out, "@unique ") }
     if bmeta_flag(meta, bmeta_field(meta, node, "view")) { buf_push_str(out, "@view ") }
     bmeta_read_layout(meta, out, node, true)
@@ -273,7 +286,9 @@ fn bmeta_read_struct(meta: CompilerState, out: i64, node: i64) {
     bmeta_read_wire_annotations(meta, out, node)
     let schema = bmeta_field(meta, node, "annotation_schema")
     if schema != 0 { bmeta_read_schema(meta, out, schema) }
-    buf_push_str(out, "pub struct " + name)
+    let visibility = bmeta_field(meta, node, "public")
+    if visibility == 0 || bmeta_flag(meta, visibility) { buf_push_str(out, "pub ") }
+    buf_push_str(out, "struct " + name)
     bmeta_read_type_parameters(meta, out, node)
     buf_push_str(out, " { ")
     let layout = bmeta_field(meta, node, "layout")
@@ -293,20 +308,22 @@ fn bmeta_read_struct(meta: CompilerState, out: i64, node: i64) {
             if align >= 0 { buf_push_str(out, "@align(" + i64_text(align) + ") ") }
             if bmeta_identifier(field_name, false) {
                 let visibility = bmeta_field(meta, field, "public")
+                let attributes = if layout != 0 { bmeta_public_field(meta, node, field_name) } else { field }
                 if visibility == 0 || bmeta_flag(meta, visibility) {
-                    let wire = if layout != 0 { bmeta_public_field(meta, node, field_name) } else { field }
-                    bmeta_read_wire_annotations(meta, out, wire)
+                    bmeta_read_wire_annotations(meta, out, attributes)
                     buf_push_str(out, "pub ")
                 }
                 buf_push_str(out, field_name + ": " + ty)
-                let value = bmeta_field(meta, field, "default")
+                let value = bmeta_field(meta, attributes, "default")
                 if value != 0 {
                     let default_value = bmeta_decoded(meta, value)
                     buf_push_str(out, " = " + default_value)
                 }
                 buf_push_str(out, ", ")
             } else {
-                buf_push_str(out, "__bmeta_private_" + i64_text(i) + ": " + ty + ", ")
+                let mut placeholder = "__bmeta_private_" + i64_text(i)
+                while bmeta_public_field(meta, node, placeholder) != 0 { placeholder = placeholder + "_" }
+                buf_push_str(out, placeholder + ": " + ty + ", ")
             }
         }
         i += 1
@@ -324,7 +341,9 @@ fn bmeta_read_enum(meta: CompilerState, out: i64, node: i64) {
     bmeta_read_layout(meta, out, node, false)
     bmeta_read_new_policies(meta, out, node)
     bmeta_read_wire_annotations(meta, out, node)
-    buf_push_str(out, "pub enum " + name)
+    let visibility = bmeta_field(meta, node, "public")
+    if visibility == 0 || bmeta_flag(meta, visibility) { buf_push_str(out, "pub ") }
+    buf_push_str(out, "enum " + name)
     bmeta_read_type_parameters(meta, out, node)
     buf_push_str(out, " { ")
     let variants = bmeta_array(bmeta_field(meta, node, "variants"))
@@ -462,7 +481,7 @@ fn bmeta_read_trait(meta: CompilerState, out: i64, node: i64) {
     let mut bound = 0
     while bound < ivec_len(supers) {
         let name = bmeta_string(meta, ivec_get(supers, bound))
-        if bmeta_identifier(name, false) {
+        if bmeta_identifier(name, true) {
             if bound == 0 { buf_push_str(out, ": ") } else { buf_push_str(out, " + ") }
             buf_push_str(out, name)
         }
@@ -477,7 +496,7 @@ fn bmeta_read_trait(meta: CompilerState, out: i64, node: i64) {
         let bound = bmeta_string(meta, bmeta_field(meta, entry, "bound"))
         if bmeta_identifier(associated_name, false) {
             buf_push_str(out, "type " + associated_name)
-            if bmeta_identifier(bound, false) { buf_push_str(out, ": " + bound) }
+            if bmeta_identifier(bound, true) { buf_push_str(out, ": " + bound) }
             buf_push_str(out, ";\n")
         }
         i += 1
@@ -678,8 +697,23 @@ fn bmeta_module_source(st: CompilerState, data: String, file: String,
         sym_index_insert(read_state_cell(st.bmeta_contracts), owner, index)
     }
     let out = buf_new()
+    let qualified = bmeta_flag(meta, bmeta_field(meta, summary, "qualified_imports"))
+    if qualified { buf_push_str(out, "@qualified_imports\n") }
     buf_push_str(out, "package " + owner + "\n")
     if !str_eq(imports, "") { buf_push_str(out, imports + "\n") }
+    if qualified {
+        let dependencies = bmeta_array(bmeta_field(meta, summary, "dependencies"))
+        let mut i = 0
+        while i < ivec_len(dependencies) {
+            let path = bmeta_string(meta, ivec_get(dependencies, i))
+            if !bmeta_identifier(path, true) {
+                report_error(st, "E0891", file, 1, 1, "invalid qualified metadata dependency")
+                return ""
+            }
+            buf_push_str(out, "import " + path + " as __bmeta_dep_" + i64_text(i) + "\n")
+            i += 1
+        }
+    }
     let categories = svec_new()
     let _aliases = svec_push(categories, "aliases")
     let _structs = svec_push(categories, "structs")
@@ -697,15 +731,22 @@ fn bmeta_module_source(st: CompilerState, data: String, file: String,
         let mut i = 0
         while i < ivec_len(records) {
             let node = ivec_get(records, i)
-            if !bmeta_compatible_record(meta, node, category) {
+            if !bmeta_compatible_record(meta, node, category) ||
+                (qualified && !bmeta_qualified_record(meta, node, owner, category)) {
                 let name = bmeta_string(meta, bmeta_field(meta, node, "name"))
                 report_error(st, "E0891", file, 1, 1, "incompatible metadata layout or signature for `" + name + "`")
                 return ""
             }
             if category == 0 {
+                if qualified {
+                    let name = bmeta_string(meta, bmeta_field(meta, node, "name"))
+                    let identity = bmeta_string(meta, bmeta_field(meta, node, "canonical_id"))
+                    let index = svec_push(st.bmeta_alias_identities, identity)
+                    sym_index_insert(st.bmeta_alias_index, package_symbol(owner, name), index)
+                }
                 bmeta_read_alias(meta, out, node)
             } else if category == 1 {
-                bmeta_read_struct(meta, out, node)
+                bmeta_read_struct(st, meta, out, node, owner)
             } else if category == 2 {
                 bmeta_read_enum(meta, out, node)
             } else if category == 3 {
@@ -724,6 +765,23 @@ fn bmeta_module_source(st: CompilerState, data: String, file: String,
             i += 1
         }
         category += 1
+    }
+    if qualified {
+        let layout = bmeta_array(bmeta_field(meta, summary, "private_layout"))
+        let mut i = 0
+        while i < ivec_len(layout) {
+            let node = ivec_get(layout, i)
+            let kind = bmeta_string(meta, bmeta_field(meta, node, "kind"))
+            let visibility = bmeta_field(meta, node, "public")
+            if (kind != "struct" && kind != "enum") || visibility == 0 || bmeta_flag(meta, visibility) ||
+                !bmeta_qualified_record(meta, node, owner, 1) || !bmeta_validate_layout(meta, node) {
+                report_error(st, "E0891", file, 1, 1, "invalid private layout in qualified metadata")
+                return ""
+            }
+            if kind == "enum" { bmeta_read_enum(meta, out, node) }
+            else { bmeta_read_struct(st, meta, out, node, owner) }
+            i += 1
+        }
     }
     bmeta_read_private_list(st, meta, out, summary, "private_comptime_fns", "fn", file)
     bmeta_read_private_list(st, meta, out, summary, "private_consts", "const", file)
@@ -988,7 +1046,7 @@ fn bmeta_valid_comptime_body(body: String) -> bool {
 
 fn bmeta_known_extension(feature: String) -> bool {
     return str_eq(feature, "annotations") || str_eq(feature, "comptime") || str_eq(feature, "target_layout") ||
-        str_eq(feature, "const_generics") || str_eq(feature, "dyn_trait")
+        str_eq(feature, "const_generics") || str_eq(feature, "dyn_trait") || feature == "qualified_imports"
 }
 
 fn bmeta_check_extensions(st: CompilerState, meta: CompilerState, requirements: i64, file: String) -> bool {
@@ -1119,6 +1177,25 @@ fn bmeta_validate_trait(meta: CompilerState, node: i64) -> bool {
     while i < ivec_len(slots) {
         if !contains_number(slots, i) { return false }
         i += 1
+    }
+    return true
+}
+
+fn bmeta_qualified_record(meta: CompilerState, node: i64, owner: String, category: i64) -> bool {
+    let name = bmeta_string(meta, bmeta_field(meta, node, "name"))
+    let kind = bmeta_string(meta, bmeta_field(meta, node, "identity_kind"))
+    let identity = bmeta_string(meta, bmeta_field(meta, node, "canonical_id"))
+    if category == 0 {
+        return kind == "transparent" && ivec_get(bmeta_field(meta, node, "canonical_id"), 0) == TOK_STR
+    }
+    if category >= 1 && category <= 3 {
+        return kind == "opaque" && identity == package_symbol(owner, name)
+    }
+    if category == 4 {
+        let abi = bmeta_string(meta, bmeta_field(meta, node, "extern_abi"))
+        let symbol = bmeta_string(meta, bmeta_field(meta, node, "symbol"))
+        if abi == "c" || abi == "C" { return symbol == name }
+        return symbol == package_symbol(owner, name) || (name == "main" && symbol == "main")
     }
     return true
 }

@@ -1,4 +1,5 @@
 """Stage-1 package import and artifact conformance."""
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -90,6 +91,110 @@ fn main() {
         self.kova("check", "main.keel")
         self.source("main.keel", source.replace("dep.{Value as V, Measure as M, Choice.Number as Num}", "dep.*"))
         self.kova("check", "main.keel", error="wildcard imports")
+
+    def package_artifact(self, name, source, *, object_file=False):
+        path = self.source(f"{name}.keel", source)
+        summary = self.kova("check", path.name, "--emit-bmeta").stdout
+        record = json.loads(summary)["summary"]
+        if object_file:
+            self.kova("build", path.name, "--emit-obj", "-o", f"{name}.o")
+        self.source(f"{name}.bmeta", summary)
+        path.unlink()
+        return record
+
+    def test_metadata_only_functions_link_without_name_collisions(self):
+        a = self.package_artifact("a", """\
+@qualified_imports
+package a
+pub fn parse() -> i64 { return 10 }
+pub fn b_c() -> i64 { return 1 }
+""", object_file=True)
+        a_b = self.package_artifact("a_b", """\
+@qualified_imports
+package a_b
+pub fn parse() -> i64 { return 20 }
+pub fn c() -> i64 { return 2 }
+""", object_file=True)
+        self.assertEqual(
+            {record["symbol"] for package in (a, a_b) for record in package["fns"]},
+            {"$pkg.1_a5_parse", "$pkg.1_a3_b_c", "$pkg.3_a_b5_parse", "$pkg.3_a_b1_c"},
+        )
+        self.source("main.keel", """\
+@qualified_imports
+package downstream
+import a
+import a_b
+fn main() { print_i64(a.parse() + a_b.parse() + a.b_c() + a_b.c()) }
+""")
+        self.kova("build", "main.keel", "--link-lib=a.o", "--link-lib=a_b.o", "-o", "downstream")
+        result = subprocess.run(
+            [self.root / ("downstream.exe" if os.name == "nt" else "downstream")],
+            cwd=self.root, text=True, capture_output=True, timeout=30, check=True,
+        )
+        self.assertEqual(result.stdout.strip(), "33")
+
+    def test_transparent_reexport_and_opaque_newtype(self):
+        a = self.package_artifact("a", """\
+@qualified_imports
+package a
+struct Hidden { data: i32 }
+@invariant(true)
+pub struct T { secret: Hidden, pub value: i64 }
+@invariant(true)
+pub struct Sealed { pub value: i64 }
+pub fn checked(value: i64) -> T { return T { secret: Hidden { data: 1 }, value: value } }
+""", object_file=True)
+        b = self.package_artifact("b", """\
+@qualified_imports
+package b
+import a
+pub type T = a.T
+pub type Sealed = a.Sealed
+pub struct Wrapped { inner: a.T }
+pub fn checked(value: i64) -> T { return a.checked(value) }
+""", object_file=True)
+        aliases = {record["name"]: record for record in b["aliases"]}
+        wrapped, = b["structs"]
+        original = next(record for record in a["structs"] if record["name"] == "T")
+        self.assertEqual(aliases["T"]["identity_kind"], "transparent")
+        self.assertEqual(aliases["T"]["canonical_id"], original["canonical_id"])
+        self.assertEqual(wrapped["identity_kind"], "opaque")
+        self.assertNotEqual(wrapped["canonical_id"], original["canonical_id"])
+        self.assertNotIn("secret", json.dumps(original["layout"]))
+
+        prelude = "@qualified_imports\npackage consumer\nimport b\n"
+        self.source("main.keel", prelude + """\
+pub fn forward(value: b.T) -> b.T { return value }
+fn main() { print_i64(forward(b.checked(42)).value) }
+""")
+        self.kova("build", "main.keel", "--link-lib=a.o", "--link-lib=b.o", "-o", "consumer")
+        result = subprocess.run(
+            [self.root / ("consumer.exe" if os.name == "nt" else "consumer")],
+            cwd=self.root, text=True, capture_output=True, timeout=30, check=True,
+        )
+        self.assertEqual(result.stdout.strip(), "42")
+        for body, diagnostic in (
+            ("fn main() { let x = b.T { value: 1 } }", "private field"),
+            ("fn main() { let x = bind[b.Sealed](value: 1) }", "INVARIANT_SEAL"),
+            ("fn main() { let x = b.Sealed { value: 1 } }", "INVARIANT_SEAL"),
+            ("fn bad(x: b.T) -> b.Wrapped { return x }", "expected"),
+            ("fn bad(x: b.Wrapped) -> b.T { return x }", "expected"),
+        ):
+            with self.subTest(body=body):
+                self.source("main.keel", prelude + body + "\n")
+                self.kova("check", "main.keel", error=diagnostic)
+
+    def test_public_contract_cannot_expose_private_nominal_type(self):
+        header = "@qualified_imports\npackage api\nstruct Hidden { value: i64 }\n"
+        for declaration in (
+            "pub type Leaked = Hidden",
+            "pub fn leak(value: Option[Hidden]) -> Option[Hidden] { return value }",
+            "pub struct Leak { pub value: Hidden }",
+            "pub enum Leak { Entry(Hidden) }",
+        ):
+            with self.subTest(declaration=declaration):
+                self.source("api.keel", header + declaration + "\n")
+                self.kova("check", "api.keel", "--emit-bmeta", error="public contract exposes private type")
 
 
 if __name__ == "__main__":
