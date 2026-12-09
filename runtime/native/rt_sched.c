@@ -27,6 +27,7 @@ typedef struct ready_task {
     ready_sched_t* sched;
     keel_exec_rec_t* rec;
     uint64_t sim_id;
+    uint8_t admission_lane;
     keel_sched_obs_worker_t* obs_owner;
     obs_slot_t* obs_slot;
     uint64_t request_tag;
@@ -96,7 +97,7 @@ typedef struct {
     keel_os_cond_t drained;
     keel_task_stats_t stats;
     _Atomic uint64_t steal_count;
-    size_t max_tasks;
+    keel_cleanup_reserve_t slots;
     bool closing;
 } admission_t;
 
@@ -532,7 +533,12 @@ int64_t keel_vthread_worker_index(void) {
 }
 
 static bool admission_init(admission_t* admission, size_t max_tasks) {
-    admission->max_tasks = max_tasks;
+    admission->slots = (keel_cleanup_reserve_t){.lanes = {
+        [KEEL_ADMISSION_NORMAL] = {.limit = max_tasks ? max_tasks : UINT64_MAX},
+        [KEEL_CLEANUP_CANCEL_PROPAGATION] = {.limit = 1},
+        [KEEL_CLEANUP_IO_DRAIN] = {.limit = 1},
+        [KEEL_CLEANUP_RESOURCE_RELEASE] = {.limit = 1},
+    }};
     atomic_init(&admission->steal_count, 0);
     if (!keel_os_mutex_init(&admission->gate)) return false;
     if (keel_os_cond_init(&admission->drained)) return true;
@@ -545,12 +551,15 @@ static void admission_destroy(admission_t* admission) {
     keel_os_mutex_destroy(&admission->gate);
 }
 
-static keel_spawn_err_t admission_status(const admission_t* admission) {
+static keel_spawn_err_t admission_acquire(admission_t* admission, uint8_t lane) {
     if (admission->closing) return KEEL_SPAWN_SHUTTING_DOWN;
-    if (admission->max_tasks && admission->stats.active_tasks >= admission->max_tasks) {
-        return KEEL_SPAWN_OVERLOADED;
-    }
-    return KEEL_SPAWN_OK;
+    return keel_wait_cleanup_reserve_acquire(&admission->slots, lane) == KEEL_ADMIT_OVERLOADED
+        ? KEEL_SPAWN_OVERLOADED : KEEL_SPAWN_OK;
+}
+
+static void admission_release(admission_t* admission, uint8_t lane) {
+    if (!keel_wait_cleanup_reserve_release(&admission->slots, lane))
+        keel_rt_fatal_trap("scheduler admission release without a slot");
 }
 
 static void admission_accept(admission_t* admission) {
@@ -558,15 +567,10 @@ static void admission_accept(admission_t* admission) {
     ++admission->stats.active_tasks;
 }
 
-static void admission_complete_locked(admission_t* admission) {
+static void admission_complete_locked(admission_t* admission, uint8_t lane) {
+    admission_release(admission, lane);
     ++admission->stats.completed_total;
     if (--admission->stats.active_tasks == 0) keel_os_cond_broadcast(&admission->drained);
-}
-
-static void admission_complete(admission_t* admission) {
-    keel_os_mutex_lock(&admission->gate);
-    admission_complete_locked(admission);
-    keel_os_mutex_unlock(&admission->gate);
 }
 
 static bool admission_wait(admission_t* admission, uint64_t deadline_ns) {
@@ -1016,10 +1020,10 @@ static const keel_exec_scheduler_ops_t ready_ops = {
 };
 
 static keel_spawn_err_t ready_sched_spawn(ready_sched_t* sched, keel_coro_fn_t fn, void* arg,
-                                         keel_exec_cache_t* cache) {
+                                         keel_exec_cache_t* cache, uint8_t lane) {
     admission_t* admission = &sched->admission;
     keel_os_mutex_lock(&admission->gate);
-    keel_spawn_err_t status = admission_status(admission);
+    keel_spawn_err_t status = admission_acquire(admission, lane);
     if (status == KEEL_SPAWN_OK) {
         ready_task_t* task = sched->free_tasks;
         if (task) {
@@ -1043,6 +1047,7 @@ static keel_spawn_err_t ready_sched_spawn(ready_sched_t* sched, keel_coro_fn_t f
         if (task && task->rec) {
             obs_register(obs, task);
             task->sched = sched;
+            task->admission_lane = lane;
             keel_exec_attach(task->rec, task, &ready_ops);
             admission_accept(admission);
             if (sched->chaos) {
@@ -1053,6 +1058,7 @@ static keel_spawn_err_t ready_sched_spawn(ready_sched_t* sched, keel_coro_fn_t f
             publish_task_locked(sched, task, false);
         } else {
             free(task);
+            admission_release(admission, lane);
             status = KEEL_SPAWN_OVERLOADED;
         }
     }
@@ -1062,13 +1068,13 @@ static keel_spawn_err_t ready_sched_spawn(ready_sched_t* sched, keel_coro_fn_t f
 
 static void ready_task_complete(ready_sched_t* sched, ready_task_t* task) {
     keel_os_mutex_lock(&sched->admission.gate);
+    admission_complete_locked(&sched->admission, task->admission_lane);
     if (sched->cached_tasks < READY_TASK_CACHE_CAPACITY) {
         task->next = sched->free_tasks;
         sched->free_tasks = task;
         ++sched->cached_tasks;
         task = NULL;
     }
-    admission_complete_locked(&sched->admission);
     keel_os_mutex_unlock(&sched->admission.gate);
     free(task);
 }
@@ -1475,11 +1481,20 @@ fail:
     return NULL;
 }
 
-keel_spawn_err_t keel_ws_sched_spawn(keel_ws_sched_t* sched, keel_coro_fn_t fn, void* arg) {
+static keel_spawn_err_t ws_sched_spawn(keel_ws_sched_t* sched, keel_coro_fn_t fn, void* arg, uint8_t lane) {
     if (!sched) return KEEL_SPAWN_SHUTTING_DOWN;
     ws_worker_t* worker = current_worker;
     keel_exec_cache_t* cache = worker && worker->sched == &sched->ready ? &worker->fibers : NULL;
-    return ready_sched_spawn(&sched->ready, fn, arg, cache);
+    return ready_sched_spawn(&sched->ready, fn, arg, cache, lane);
+}
+
+keel_spawn_err_t keel_ws_sched_spawn(keel_ws_sched_t* sched, keel_coro_fn_t fn, void* arg) {
+    return ws_sched_spawn(sched, fn, arg, KEEL_ADMISSION_NORMAL);
+}
+
+void keel_ws_sched_run_cleanup(keel_ws_sched_t* sched, uint8_t lane, keel_coro_fn_t fn, void* arg) {
+    if (lane == KEEL_ADMISSION_NORMAL || ws_sched_spawn(sched, fn, arg, lane) != KEEL_SPAWN_OK)
+        fn(arg);
 }
 
 bool keel_ws_sched_wait_idle(keel_ws_sched_t* sched, uint64_t deadline_ns) {
@@ -1557,10 +1572,19 @@ keel_local_sched_t* keel_local_sched_create(size_t max_tasks) {
     return sched;
 }
 
-keel_spawn_err_t keel_local_sched_spawn(keel_local_sched_t* sched, keel_coro_fn_t fn, void* arg) {
+static keel_spawn_err_t local_sched_spawn(keel_local_sched_t* sched, keel_coro_fn_t fn, void* arg, uint8_t lane) {
     if (!sched) return KEEL_SPAWN_SHUTTING_DOWN;
     keel_exec_cache_t* cache = keel_os_thread_is_current(sched->owner) ? &sched->ready.local_fibers : NULL;
-    return ready_sched_spawn(&sched->ready, fn, arg, cache);
+    return ready_sched_spawn(&sched->ready, fn, arg, cache, lane);
+}
+
+keel_spawn_err_t keel_local_sched_spawn(keel_local_sched_t* sched, keel_coro_fn_t fn, void* arg) {
+    return local_sched_spawn(sched, fn, arg, KEEL_ADMISSION_NORMAL);
+}
+
+void keel_local_sched_run_cleanup(keel_local_sched_t* sched, uint8_t lane, keel_coro_fn_t fn, void* arg) {
+    if (lane == KEEL_ADMISSION_NORMAL || local_sched_spawn(sched, fn, arg, lane) != KEEL_SPAWN_OK)
+        fn(arg);
 }
 
 bool keel_sim_chaos_attach(keel_local_sched_t* manager, keel_sim_chaos_t* chaos) {
@@ -1679,6 +1703,7 @@ void keel_local_sched_set_freeze(keel_local_sched_t* sched, bool enabled) {
 typedef struct {
     keel_os_sched_t* sched;
     keel_exec_rec_t* rec;
+    uint8_t admission_lane;
 } os_task_t;
 
 static void os_task_main(void* arg) {
@@ -1688,7 +1713,10 @@ static void os_task_main(void* arg) {
     keel_exec_run_thread(task.rec);
     keel_exec_dispose(task.rec);
     current_os_mgr = NULL;
-    admission_complete(&task.sched->admission);
+    admission_t* admission = &task.sched->admission;
+    keel_os_mutex_lock(&admission->gate);
+    admission_complete_locked(admission, task.admission_lane);
+    keel_os_mutex_unlock(&admission->gate);
 }
 
 keel_os_sched_t* keel_os_sched_create(size_t max_tasks) {
@@ -1699,15 +1727,16 @@ keel_os_sched_t* keel_os_sched_create(size_t max_tasks) {
     return NULL;
 }
 
-keel_spawn_err_t keel_os_sched_spawn(keel_os_sched_t* sched, keel_coro_fn_t fn, void* arg) {
+static keel_spawn_err_t os_sched_spawn(keel_os_sched_t* sched, keel_coro_fn_t fn, void* arg, uint8_t lane) {
     if (!sched) return KEEL_SPAWN_SHUTTING_DOWN;
     admission_t* admission = &sched->admission;
     keel_os_mutex_lock(&admission->gate);
-    keel_spawn_err_t status = admission_status(admission);
+    keel_spawn_err_t status = admission_acquire(admission, lane);
     if (status == KEEL_SPAWN_OK) {
         os_task_t* task = calloc(1, sizeof(*task));
         if (task) {
             task->sched = sched;
+            task->admission_lane = lane;
             task->rec = keel_exec_create_thread(fn, arg);
         }
         keel_os_thread_t thread;
@@ -1717,11 +1746,21 @@ keel_spawn_err_t keel_os_sched_spawn(keel_os_sched_t* sched, keel_coro_fn_t fn, 
         } else {
             if (task && task->rec) keel_exec_dispose(task->rec);
             free(task);
+            admission_release(admission, lane);
             status = KEEL_SPAWN_OVERLOADED;
         }
     }
     keel_os_mutex_unlock(&admission->gate);
     return status;
+}
+
+keel_spawn_err_t keel_os_sched_spawn(keel_os_sched_t* sched, keel_coro_fn_t fn, void* arg) {
+    return os_sched_spawn(sched, fn, arg, KEEL_ADMISSION_NORMAL);
+}
+
+void keel_os_sched_run_cleanup(keel_os_sched_t* sched, uint8_t lane, keel_coro_fn_t fn, void* arg) {
+    if (lane == KEEL_ADMISSION_NORMAL || os_sched_spawn(sched, fn, arg, lane) != KEEL_SPAWN_OK)
+        fn(arg);
 }
 
 bool keel_os_sched_wait_idle(keel_os_sched_t* sched, uint64_t deadline_ns) {

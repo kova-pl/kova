@@ -5,7 +5,7 @@
 
 package rt.sched.core
 
-import rt.sync.wait_core.{WaitIdentity, WAIT_STATE_COMPLETED, WAIT_STATE_PARKED, wait_slot_park, wait_slot_settle, cleanup_reserve_admit, ADMIT_OVERLOADED}
+import rt.sync.wait_core.{WaitIdentity, WAIT_STATE_COMPLETED, WAIT_STATE_PARKED, wait_slot_park, wait_slot_settle, cleanup_reserve_admit, cleanup_reserve_release, ADMISSION_NORMAL, CLEANUP_RELEASE, ADMIT_OVERLOADED}
 
 pub const TASK_MODE_STACKFUL: u8 = 1
 pub const TASK_MODE_STACKLESS: u8 = 2
@@ -59,12 +59,15 @@ pub fn unified_sched_init(core_addr: i64, queue_buf_addr: i64, queue_cap: i64, c
 pub fn unified_sched_submit(core_addr: i64, desc: UnifiedTaskDesc) -> i32 {
     if core_addr == 0 { return ADMIT_OVERLOADED }
     let cur = unsafe { ptr_load[UnifiedSchedCore](core_addr, 0) }
+    let queued = cur.queue_tail - cur.queue_head
+    if queued >= cur.queue_cap { return ADMIT_OVERLOADED }
     if cur.cleanup_ledger_addr != 0 {
-        let rc = cleanup_reserve_admit(cur.cleanup_ledger_addr, desc.is_cleanup != 0)
-        if rc == ADMIT_OVERLOADED { return ADMIT_OVERLOADED }
-    }
-    if cur.queue_cap <= 0 || (cur.queue_tail - cur.queue_head) >= cur.queue_cap {
-        return ADMIT_OVERLOADED
+        let lane = if desc.is_cleanup != 0 { CLEANUP_RELEASE } else { ADMISSION_NORMAL }
+        // This FIFO needs one physical entry for its cleanup lane.
+        if lane == ADMISSION_NORMAL && queued >= cur.queue_cap - 1 { return ADMIT_OVERLOADED }
+        if cleanup_reserve_admit(cur.cleanup_ledger_addr, lane) == ADMIT_OVERLOADED {
+            return ADMIT_OVERLOADED
+        }
     }
     let idx = cur.queue_tail % cur.queue_cap
     unsafe {
@@ -92,6 +95,10 @@ pub fn unified_sched_poll_next(core_addr: i64, out_desc_addr: i64) -> i32 {
     }
     let idx = cur.queue_head % cur.queue_cap
     let desc = unsafe { ptr_load[UnifiedTaskDesc](cur.queue_buf_addr, idx) }
+    if cur.cleanup_ledger_addr != 0 {
+        let lane = if desc.is_cleanup != 0 { CLEANUP_RELEASE } else { ADMISSION_NORMAL }
+        cleanup_reserve_release(cur.cleanup_ledger_addr, lane)
+    }
     unsafe {
         ptr_store[UnifiedTaskDesc](out_desc_addr, 0, desc)
         ptr_store[UnifiedSchedCore](core_addr, 0, UnifiedSchedCore {

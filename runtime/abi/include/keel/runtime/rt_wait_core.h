@@ -48,6 +48,32 @@ int32_t keel_wait_core_wake(keel_wait_slot_core_t*, uint64_t gen, uint64_t token
 int32_t keel_wait_core_cancel(keel_wait_slot_core_t*, uint64_t gen, uint64_t token, uint64_t op);
 int32_t keel_wait_core_complete_io(keel_wait_slot_core_t*, uint64_t gen, uint64_t token, uint64_t op);
 
+enum {
+    KEEL_ADMISSION_NORMAL,
+    KEEL_CLEANUP_CANCEL_PROPAGATION,
+    KEEL_CLEANUP_IO_DRAIN,
+    KEEL_CLEANUP_RESOURCE_RELEASE,
+    KEEL_ADMISSION_LANES,
+};
+
+enum {
+    KEEL_ADMIT_OK,
+    KEEL_ADMIT_OVERLOADED,
+    KEEL_ADMIT_CLEANUP_RESERVE,
+};
+
+typedef struct {
+    uint64_t limit; /* Immutable after the ledger is published. */
+    uint64_t inflight;
+} keel_admission_lane_t;
+
+typedef struct {
+    keel_admission_lane_t lanes[KEEL_ADMISSION_LANES];
+} keel_cleanup_reserve_t;
+
+int32_t keel_wait_cleanup_reserve_acquire(keel_cleanup_reserve_t*, uint8_t lane);
+bool keel_wait_cleanup_reserve_release(keel_cleanup_reserve_t*, uint8_t lane);
+
 /* Semantic event kinds pack the family and operation codes from rt.obs.events. */
 enum {
     KEEL_WAIT_OBS_PARK = 0x020b,      /* WaitProtocol / WaitCommit */
@@ -62,6 +88,9 @@ void keel_wait_obs_set_thread_sink(keel_wait_obs_sink_t sink, void* context);
 #ifdef __cplusplus
 }
 #else
+_Static_assert(sizeof(keel_admission_lane_t) == 16, "AdmissionLane ABI");
+_Static_assert(offsetof(keel_admission_lane_t, inflight) == 8, "AdmissionLane counter ABI");
+_Static_assert(sizeof(keel_cleanup_reserve_t) == 64, "CleanupReserveLedger ABI");
 _Static_assert(sizeof(keel_wait_identity_t) == 24, "WaitIdentity ABI");
 _Static_assert(offsetof(keel_wait_slot_core_t, identity) == 8, "WaitSlotCore data ABI");
 _Static_assert(sizeof(keel_wait_slot_core_t) == 40, "WaitSlotCore ABI");

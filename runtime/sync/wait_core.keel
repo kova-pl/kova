@@ -3,7 +3,7 @@
 
 package rt.sync.wait_core
 
-import rt.atomic.{atomic_cmpxchg_u32_raw, atomic_load_u32, atomic_store_u32}
+import rt.atomic.{atomic_cmpxchg_u32_raw, atomic_load_u32, atomic_store_u32, atomic_cmpxchg_u64_raw, atomic_load_u64}
 
 pub const WAIT_STATE_EMPTY: i32 = 0
 pub const WAIT_STATE_IDLE: i32 = 1
@@ -19,6 +19,11 @@ pub const WAIT_IO_QUIESCED: i32 = 2
 pub const ADMIT_OK: i32 = 0
 pub const ADMIT_OVERLOADED: i32 = 1
 pub const ADMIT_CLEANUP_RESERVE: i32 = 2
+
+pub const ADMISSION_NORMAL: u8 = 0
+pub const CLEANUP_CANCEL: u8 = 1
+pub const CLEANUP_IO_DRAIN: u8 = 2
+pub const CLEANUP_RELEASE: u8 = 3
 
 @repr(.c)
 pub struct WaitIdentity {
@@ -42,11 +47,14 @@ pub struct WaitSlotCore {
 }
 
 @repr(.c)
+pub struct AdmissionLane {
+    pub limit: u64,
+    pub inflight: u64,
+}
+
+@repr(.c)
 pub struct CleanupReserveLedger {
-    pub normal_limit: i64,
-    pub normal_inflight: i64,
-    pub reserve_limit: i64,
-    pub reserve_inflight: i64,
+    pub lanes: [4]AdmissionLane,
 }
 
 // Validate the whole identity under the same gate as settlement and rearm.
@@ -178,38 +186,37 @@ pub fn wait_slot_complete_io(slot: i64, id: WaitIdentity) -> i32 {
     return action
 }
 
-// CleanupReserve bypass: cancellation/drain/release tasks are admitted from dedicated reserve
-// even when normal admission is 100% overloaded.
+// One independent lane per cleanup class. Normal work never consumes a
+// reserve slot and a stage cannot exhaust the next stage's admission.
 @no_alloc
 @no_suspend
-pub fn cleanup_reserve_admit(ledger_addr: i64, is_cleanup: bool) -> i32 {
-    if ledger_addr == 0 { return ADMIT_OVERLOADED }
-    let cur = unsafe { ptr_load[CleanupReserveLedger](ledger_addr, 0) }
-    if cur.normal_inflight < cur.normal_limit {
-        unsafe {
-            ptr_store[CleanupReserveLedger](ledger_addr, 0, CleanupReserveLedger {
-                normal_limit: cur.normal_limit,
-                normal_inflight: cur.normal_inflight + 1,
-                reserve_limit: cur.reserve_limit,
-                reserve_inflight: cur.reserve_inflight,
-            })
+pub fn cleanup_reserve_admit(ledger: i64, lane: u8) -> i32 {
+    if ledger == 0 || lane > CLEANUP_RELEASE { return ADMIT_OVERLOADED }
+    let cell = ledger + builtin.to[i64](lane) * 16
+    let limit = unsafe { ptr_load[u64](cell, 0) }
+    let count = builtin.lossy_to[usize](cell + 8)
+    while true {
+        let active = atomic_load_u64(count, .Relaxed)
+        if active >= limit { return ADMIT_OVERLOADED }
+        if atomic_cmpxchg_u64_raw(count, active, active + 1, 0) {
+            return if lane == ADMISSION_NORMAL { ADMIT_OK } else { ADMIT_CLEANUP_RESERVE }
         }
-        return ADMIT_OK
-    }
-    if is_cleanup && cur.reserve_inflight < cur.reserve_limit {
-        unsafe {
-            ptr_store[CleanupReserveLedger](ledger_addr, 0, CleanupReserveLedger {
-                normal_limit: cur.normal_limit,
-                normal_inflight: cur.normal_inflight,
-                reserve_limit: cur.reserve_limit,
-                reserve_inflight: cur.reserve_inflight + 1,
-            })
-        }
-        return ADMIT_CLEANUP_RESERVE
     }
     return ADMIT_OVERLOADED
 }
 
+@no_alloc
+@no_suspend
+pub fn cleanup_reserve_release(ledger: i64, lane: u8) -> bool {
+    if ledger == 0 || lane > CLEANUP_RELEASE { return false }
+    let count = builtin.lossy_to[usize](ledger + builtin.to[i64](lane) * 16 + 8)
+    while true {
+        let active = atomic_load_u64(count, .Relaxed)
+        if active == 0 { return false }
+        if atomic_cmpxchg_u64_raw(count, active, active - 1, 0) { return true }
+    }
+    return false
+}
 
 // R-Holder (KOV-1318-ext): Single 64-byte cache-line exclusive lock/lease header co-locating
 // `state` (offset 0) and `owner_task_id_gen` (offset 8) in the SAME 64B cache line.

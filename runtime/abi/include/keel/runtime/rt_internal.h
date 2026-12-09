@@ -354,6 +354,8 @@ KEEL_WAIT_COFF_FALLBACK(keel_wait_core_park)
 KEEL_WAIT_COFF_FALLBACK(keel_wait_core_settle)
 KEEL_WAIT_COFF_FALLBACK(keel_wait_core_cancel)
 KEEL_WAIT_COFF_FALLBACK(keel_wait_core_complete_io)
+KEEL_WAIT_COFF_FALLBACK(keel_wait_cleanup_reserve_acquire)
+KEEL_WAIT_COFF_FALLBACK(keel_wait_cleanup_reserve_release)
 #undef KEEL_WAIT_COFF_FALLBACK
 #endif
 
@@ -417,6 +419,11 @@ keel_wait_outcome_t keel_wait_op_park_resource(keel_wait_op_t* op, uint64_t dead
                                                  const void* resource);
 keel_wait_outcome_t keel_wait_op_outcome(keel_wait_op_t* op);
 bool keel_wait_op_begin_park(keel_wait_op_t* op);
+/* Cleanup callbacks must be bounded and runnable on the calling carrier.
+ * If their reserved slot is occupied or allocation fails, they run inline. */
+void keel_local_sched_run_cleanup(keel_local_sched_t*, uint8_t lane, keel_coro_fn_t, void*);
+void keel_ws_sched_run_cleanup(keel_ws_sched_t*, uint8_t lane, keel_coro_fn_t, void*);
+void keel_os_sched_run_cleanup(keel_os_sched_t*, uint8_t lane, keel_coro_fn_t, void*);
 uint64_t keel_wait_next_token(void);
 void keel_wait_obs_emit(uint16_t kind, keel_wait_identity_t identity);
 /* Called with op->gate held. On success the caller owns the returned
