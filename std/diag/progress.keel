@@ -1,8 +1,9 @@
-//! KOV-1323 (S2-1): Monotonic background debt sentinel (`ProgressProvider`),
-//! narrow `@repr(.transparent)` capability handles (`ConnCap`, `TxCap`),
-//! and cross-boundary causal propagation with shared `RetryBudget` & bounded `N:1` `SpanLink`.
+//! Monotonic background debt sentinel and incident admission.
 
 package std.diag
+
+// Keep causal handles available to callers of the original progress module.
+import std.sync.narrow_cap.{BoundedSpanLinks4, ConnCap, SharedRetryBudget, TxCap}
 
 import rt.obs.incident_sink.{PreReservedIncidentSink, admit_incident_bundle_sink}
 
@@ -111,69 +112,5 @@ impl ProgressProvider {
             })
         } else { None }
         return (next, snapshot, ProgressIncidentReport { sink: admit.sink, record: record })
-    }
-}
-
-// Explicit narrow capability handles replacing god-object AppEnv parameters.
-@repr(.transparent)
-pub struct ConnCap {
-    pub conn_id: u64,
-}
-
-@repr(.transparent)
-pub struct TxCap {
-    pub tx_id: u64,
-}
-
-// Shared retry budget token (fanout debits the same budget; never amplifies retries).
-pub struct SharedRetryBudget {
-    pub remaining: i64,
-    pub spent: i64,
-}
-
-impl SharedRetryBudget {
-    @no_alloc
-    @no_suspend
-    pub fn create(limit: i64) -> SharedRetryBudget {
-        return SharedRetryBudget { remaining: if limit > 0 { limit } else { 0 }, spent: 0 }
-    }
-
-    @must_use("retry budget debit must be checked before retrying")
-    @no_alloc
-    @no_suspend
-    pub fn try_debit(mut self) -> (SharedRetryBudget, bool) {
-        if self.remaining <= 0 {
-            return (self, false)
-        }
-        self.remaining -= 1
-        self.spent += 1
-        return (self, true)
-    }
-}
-
-// Bounded N:1 batch SpanLink collector (capped at 4 parent links to guarantee constant memory).
-pub struct BoundedSpanLinks4 {
-    pub parent_spans: [4]u64,
-    pub count: i64,
-    pub overflowed: i64,
-}
-
-impl BoundedSpanLinks4 {
-    @no_alloc
-    @no_suspend
-    pub fn empty() -> BoundedSpanLinks4 {
-        return BoundedSpanLinks4 { parent_spans: [0; 4], count: 0, overflowed: 0 }
-    }
-
-    @no_alloc
-    @no_suspend
-    pub fn link_parent(mut self, span_id: u64) -> BoundedSpanLinks4 {
-        if self.count < 4 {
-            self.parent_spans[self.count] = span_id
-            self.count += 1
-        } else {
-            self.overflowed += 1
-        }
-        return self
     }
 }

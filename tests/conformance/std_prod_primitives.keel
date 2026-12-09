@@ -19,13 +19,13 @@ import rt.obs.incident_sink.{init_pre_reserved_incident_sink}
 import rt.obs.ledger.{can_reclaim_canceled_region, init_owner_ledger}
 import std.mem.foreign_lease.{ForeignMemoryLedger, SUB_BUCKET_DATA, SUB_BUCKET_FFI_ARROW}
 
-import std.diag.progress.{
-    BoundedSpanLinks4, ConnCap, PROGRESS_INCIDENT_STALLED, ProgressIncident, ProgressProvider, SharedRetryBudget, TxCap,
-}
+import std.diag.progress.{PROGRESS_INCIDENT_STALLED, ProgressIncident, ProgressProvider}
+import std.sync.narrow_cap.{BoundedSpanLinks4, CausalContext, ConnCap, NarrowCap, RetryBudget, TxCap}
 import std.sync.byte_channel.{
     ByteBoundedChannel, ByteChanErr, HOLD_REASON_BYTE_QUOTA_FULL,
 }
 import std.sync.permit_pool.{HOLD_REASON_PERMIT_EXHAUSTED, PermitErr, PermitPool}
+import std.sync.{Mutex}
 import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
 
 fn verify_byte_quota_conservation() -> bool {
@@ -318,4 +318,74 @@ fn test_progress_stall_incident() {
     assert(second_trip.tripped_now && dropped.record == None)
     assert_eq(dropped.sink.dropped_io_backpressure, 1)
     assert_eq(dropped.sink.hourly_bytes_used, record_bytes)
+}
+
+@test("KOV-1323 narrow capabilities preserve layout and batch links stay bounded")
+fn test_narrow_cap_and_span_links() {
+    let conn = ConnCap { conn_id: 10 }
+    let tx = TxCap { tx_id: 20 }
+    let narrow = NarrowCap[ConnCap].from_handle(conn)
+    assert_eq(sizeof[ConnCap](), sizeof[u64]())
+    assert_eq(sizeof[TxCap](), sizeof[u64]())
+    assert_eq(sizeof[NarrowCap[ConnCap]](), sizeof[ConnCap]())
+    assert_eq(alignof[NarrowCap[ConnCap]](), alignof[ConnCap]())
+    assert_eq(narrow.handle().conn_id, 10)
+    assert_eq(tx.tx_id, 20)
+
+    let budget = RetryBudget.create(1)
+    defer budget.destroy()
+    let root = CausalContext.root(7, 10, budget)
+    let local = root.branch(20)
+    let rpc = local.rpc_context()
+    let remote = CausalContext.from_rpc(rpc, 30, budget)
+    assert_eq(remote.trace_id, 7)
+    assert_eq(remote.parent_span_id, 20)
+    let links = BoundedSpanLinks4.empty().link(root.span_link()).link(local.span_link())
+        .link(remote.span_link()).link_parent(40).link_parent(50).link_parent(60)
+    assert_eq(links.count, 4)
+    assert_eq(links.parent_traces[2], 7)
+    assert_eq(links.parent_spans[0], 10)
+    assert_eq(links.parent_spans[2], 30)
+    assert_eq(links.parent_spans[3], 40)
+    assert_eq(links.overflowed, 2)
+    let Some(retry) = remote.prepare_rpc_retry() else { assert(false); return }
+    assert_eq(retry.parent_span_id, 30)
+    assert(local.prepare_rpc_retry() == None)
+}
+
+@test("KOV-1323 task branches debit one retry budget across fan-out")
+fn test_retry_budget_fanout() {
+    let budget = RetryBudget.create(257)
+    defer budget.destroy()
+    let root = CausalContext.root(71, 1, budget)
+    let manager = TaskMgr.isolated(4, 32)
+    defer manager.destroy()
+    let successes = Mutex[i64].create(0)
+    defer successes.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 5000000000)
+    defer scope.destroy()
+    let mut index: u64 = 0
+    while index < 16 {
+        let child = root.branch(index + 2)
+        scope.spawn(move || {
+            let mut attempt = 0
+            let mut admitted: i64 = 0
+            while attempt < 64 {
+                if let Some(rpc) = child.prepare_rpc_retry() {
+                    assert_eq(rpc.trace_id, 71)
+                    assert_eq(rpc.parent_span_id, child.span_id)
+                    admitted += 1
+                }
+                attempt += 1
+            }
+            let _ = successes.update(|count| { return count + admitted })
+        }) catch { assert(false) }
+        index += 1
+    }
+    assert_eq(scope.join(), 0)
+    let settled = budget.snapshot()
+    assert_eq(settled.remaining, 0)
+    assert_eq(settled.spent, 257)
+    assert_eq(successes.get(), 257)
+    assert(root.prepare_rpc_retry() == None)
 }
