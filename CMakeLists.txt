@@ -2893,7 +2893,8 @@ add_test(NAME kova_stackless_coro_tests
          COMMAND kova_stackless_coro_tests "${_keel_public_exe}"
                  "${_keel_coro_stackless_demo}"
          WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/stackless-coro-tests")
-set_tests_properties(kova_stackless_coro_tests PROPERTIES TIMEOUT 180)
+# The Debug compiler runs the parity matrix and fallback fixtures serially.
+set_tests_properties(kova_stackless_coro_tests PROPERTIES TIMEOUT 660)
 
 if(KEEL_LINUX_CI_TEST_SHARDS)
     # Wall times rounded from CI run 47804971234. CTest starts heavier tests first.
