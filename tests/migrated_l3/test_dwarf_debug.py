@@ -2,8 +2,8 @@
 
 Run as test_dwarf_debug.py <kova> [--llvm-opt <opt>]. The CLI exposes the
 deserializer's file mapping through emitted IR, with no direct access to its
-in-memory table. The relocated fixture changes the leading path in @file to
-../src/alpha.keel. The original suite's absolute KIR input has no CLI equivalent.
+in-memory table. The relocated fixture preserves the source layout under a
+different project root.
 """
 
 import argparse
@@ -19,11 +19,10 @@ from tempfile import TemporaryDirectory
 
 ENTRY_RECORD = '; @file 1 "entry.keel"'
 FILE_RECORD = '; @file 0 "src/alpha.keel"'
-RELOCATED_RECORD = '; @file 0 "../src/alpha.keel"'
 HELPERS = 18
 
 
-def write_fixture(root, entry_dir=""):
+def write_fixture(root):
     lines = []
 
     def at(line, *statements):
@@ -40,9 +39,7 @@ def write_fixture(root, entry_dir=""):
     source.parent.mkdir(parents=True)
     source.write_text("\n".join(lines) + "\n", encoding="utf-8")
     (root / "keel.mod").write_text('.{ name: "dwarf_fixture", }\n', encoding="utf-8")
-    # The import keeps src/alpha.keel in the KIR table. Moving the entry one
-    # level deeper changes that record while leaving the source bytes alone.
-    entry = root / entry_dir / "entry.keel"
+    entry = root / "entry.keel"
     entry.parent.mkdir(parents=True, exist_ok=True)
     entry.write_text("import alpha\n", encoding="utf-8")
     return entry
@@ -87,7 +84,7 @@ def test_llvm_metadata(compiler, entry, work, env, llvm_opt):
     assert unit, "Debug IR lacks a DICompileUnit with a file"
     unit_id, file_id = unit.groups()
     assert f"!llvm.dbg.cu = !{{{unit_id}}}" in ir, "DICompileUnit is not registered"
-    assert re.search(rf'(?m)^{file_id} = !DIFile\(filename: "alpha\.keel", directory: "src"\)', ir), (
+    assert re.search(rf'(?m)^{file_id} = !DIFile\(filename: "src/alpha\.keel", directory: "\."\)', ir), (
         "Debug IR does not preserve the KIR file in the compile unit's DIFile"
     )
     flag = re.search(r'(?m)^(!\d+) = !\{i32 \d+, !"Dwarf Version", i32 5\}$', ir)
@@ -189,14 +186,12 @@ def test_sharded_debug(compiler, entry, work, env, cache):
     assert kir_path.read_text(encoding="utf-8") == original_kir, "Warm build changed the KIR"
     assert warm == (total, total, 0), ("warm CGUs", warm, total)
 
-    relocated = write_fixture(work / "other-workspace", "nested")
+    relocated = write_fixture(work / "other-workspace")
     moved_exe = work / "dwarf-sharded-relocated.exe"
     moved_kir_path = work / "relocated.kir"
     moved = build(compiler, relocated, moved_exe, work, env, f"--emit-kir={moved_kir_path}")
     moved_kir = moved_kir_path.read_text(encoding="utf-8")
-    assert moved_kir == original_kir.replace(FILE_RECORD, RELOCATED_RECORD, 1), (
-        "Relocation must change the KIR file record and preserve all other KIR"
-    )
+    assert moved_kir == original_kir, "Relocation changed the KIR source records"
     assert moved == (total, total, 0), ("relocated CGUs", moved, total)
 
     if sys.platform == "darwin":
@@ -228,7 +223,7 @@ def main():
         env = {
             **os.environ,
             "TMPDIR": str(work), "TMP": str(work), "TEMP": str(work),
-            "KEEL_CACHE_DIR": str(cache), "KEEL_GLOBAL_CACHE_DIR": str(cache),
+            "KOVA_CACHE_DIR": str(cache), "KEEL_CACHE_DIR": str(cache), "KEEL_GLOBAL_CACHE_DIR": str(cache),
             "KEEL_LOCAL_CACHE_DIR": str(work / "local-cache"),
             "KEEL_FRONTEND_CACHE": "0", "KEEL_CGU_CACHE": "1", "KEEL_CGU_COUNT": "4",
             "KEEL_KIR_LOCS": "1",

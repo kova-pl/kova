@@ -197,8 +197,47 @@ void keel_cancel_init_shielded(keel_cancel_state_t* cs, int64_t own_deadline_ns)
     cs->shielded = true;
 }
 
-static void cancel_trigger(keel_cancel_state_t* cs, keel_exec_rec_t* task) {
-    if (!cs) return;
+/* Task groups publish heap-owned states. Standalone C tokens still borrow
+ * their parents according to the caller's lifetime contract. */
+struct keel_cancel_owner {
+    keel_cancel_state_t state;
+    struct keel_cancel_owner* parent;
+    atomic_size_t refs;
+};
+
+struct keel_cancel_owner* keel_cancel_owner_retain(const keel_cancel_state_t* state) {
+    struct keel_cancel_owner* owner = state ? state->owner : NULL;
+    if (owner) atomic_fetch_add_explicit(&owner->refs, 1, memory_order_relaxed);
+    return owner;
+}
+
+void keel_cancel_owner_release(struct keel_cancel_owner* owner) {
+    while (owner && atomic_fetch_sub_explicit(&owner->refs, 1, memory_order_acq_rel) == 1) {
+        struct keel_cancel_owner* parent = owner->parent;
+        free(owner);
+        owner = parent;
+    }
+}
+
+static keel_cancel_state_t* cancel_create_owned(keel_cancel_state_t* parent, int64_t deadline_ns) {
+    struct keel_cancel_owner* owner = malloc(sizeof(*owner));
+    if (!owner) return NULL;
+    keel_cancel_init(&owner->state, parent, deadline_ns);
+    owner->state.owner = owner;
+    owner->parent = keel_cancel_owner_retain(parent);
+    atomic_init(&owner->refs, 1);
+    return &owner->state;
+}
+
+typedef struct {
+    keel_cancel_state_t* state;
+    keel_exec_rec_t* task;
+} cancel_dispatch_t;
+
+static void cancel_propagate(void* arg) {
+    const cancel_dispatch_t* dispatch = arg;
+    keel_cancel_state_t* cs = dispatch->state;
+    keel_exec_rec_t* task = dispatch->task;
     sync_ensure_init();
     keel_os_mutex_lock(&cancel_gate);
     bool first = !cs->canceled;
@@ -235,6 +274,12 @@ static void cancel_trigger(keel_cancel_state_t* cs, keel_exec_rec_t* task) {
         keel_os_mutex_unlock(&cancel_gate);
     }
     keel_wait_queue_wake_all(&legacy_waiters);
+}
+
+static void cancel_trigger(keel_cancel_state_t* cs, keel_exec_rec_t* task) {
+    if (!cs) return;
+    cancel_dispatch_t dispatch = {cs, task};
+    keel_sched_run_cleanup_inline(KEEL_CLEANUP_CANCEL_PROPAGATION, cancel_propagate, &dispatch);
 }
 
 void keel_cancel_trigger(keel_cancel_state_t* cs) { cancel_trigger(cs, NULL); }
@@ -468,13 +513,13 @@ static keel_carrier_waker_t sync_claim_ready(sync_waiter_t* waiter, bool* retire
     size_t arm = KEEL_WAIT_NO_ARM;
     keel_wait_outcome_t outcome = keel_sync_interrupted(sync_op_limits(op), &arm);
     keel_wait_gate_lock(&op->gate);
-    if (op->outcome == KEEL_WAIT_PENDING) {
+    if (keel_wait_op_outcome(op) == KEEL_WAIT_PENDING) {
         if (outcome == KEEL_WAIT_PENDING) outcome = sync_try_apply(waiter, &arm);
         if (outcome != KEEL_WAIT_PENDING) {
             notification = keel_wait_op_claim_locked(op, outcome, arm, 0);
         }
     }
-    *retired = op->outcome != KEEL_WAIT_PENDING;
+    *retired = keel_wait_op_outcome(op) != KEEL_WAIT_PENDING;
     keel_wait_gate_unlock(&op->gate);
     return notification;
 }
@@ -537,7 +582,16 @@ static void sync_unregister(sync_waiter_t* waiter) {
     if (atomic_load_explicit(&waiter->node->done, memory_order_acquire)) return;
     sync_source_t* source = waiter->source;
     keel_os_mutex_lock(&source->gate);
-    if (!atomic_load_explicit(&waiter->node->done, memory_order_relaxed)) sync_retire(waiter);
+    if (!atomic_load_explicit(&waiter->node->done, memory_order_relaxed)) {
+        const void* owner = waiter->owner;
+        bool pump = waiter->native_predicate && waiter->node->queue == &source->queue;
+        sync_retire(waiter);
+        /* A canceled or expired native waiter can be gating its successors. */
+        if (pump) {
+            sync_pump_unlock(source, owner);
+            return;
+        }
+    }
     keel_os_mutex_unlock(&source->gate);
 }
 
@@ -556,16 +610,10 @@ void keel_sched_obs_end_resource_wait(void);
 static keel_wait_outcome_t sync_park(sync_waiter_t* waiter, const sync_request_t* request) {
     /* A retired waiter has published a terminal outcome with its done store.
      * Registration can complete the operation without ever needing to park. */
-    if (atomic_load_explicit(&waiter->node->done, memory_order_acquire)) return request->op->outcome;
-    bool observed = waiter->wait_kind &&
-        keel_sched_obs_begin_resource_wait(waiter->wait_kind, waiter->owner);
-    keel_wait_outcome_t outcome = request->limits.uninterruptible
-        ? keel_wait_op_park_uninterruptible(request->op)
-        : keel_wait_op_park(request->op, request->limits.deadline);
-    /* A wake can complete the operation before the carrier switches out.
-     * In that case the scheduler's READY callback never runs. */
-    if (observed) keel_sched_obs_end_resource_wait();
-    return outcome;
+    if (atomic_load_explicit(&waiter->node->done, memory_order_acquire)) return keel_wait_op_outcome(request->op);
+    return keel_wait_op_park_resource(request->op, request->limits.deadline,
+                                        !request->limits.uninterruptible, waiter->wait_kind,
+                                        waiter->owner);
 }
 
 static keel_wait_outcome_t sync_run_wait(sync_waiter_t* waiter, sync_request_t* request,
@@ -828,8 +876,8 @@ bool keel_sync_channel_pair(sync_waiter_t* waiter, sync_waiter_t* peer,
     keel_wait_gate_lock(&first->gate);
     if (second) keel_wait_gate_lock(&second->gate);
 
-    bool stale = other->outcome != KEEL_WAIT_PENDING;
-    bool matched = !stale && (!actor || actor->outcome == KEEL_WAIT_PENDING);
+    bool stale = keel_wait_op_outcome(other) != KEEL_WAIT_PENDING;
+    bool matched = !stale && (!actor || keel_wait_op_outcome(actor) == KEEL_WAIT_PENDING);
     if (matched) {
         if (out) *out = value;
         wakes[0] = actor ? keel_wait_op_claim_locked(actor, KEEL_WAIT_COMPLETED, waiter->arm, 0)
@@ -848,7 +896,7 @@ int32_t keel_sync_channel_direct_commit(keel_mpmc_chan_t* ch, sync_waiter_t* wai
     size_t interrupted_arm = KEEL_WAIT_NO_ARM;
     if (keel_sync_interrupted(sync_op_limits(op), &interrupted_arm) != KEEL_WAIT_PENDING) return -1;
     keel_wait_gate_lock(&op->gate);
-    if (op->outcome != KEEL_WAIT_PENDING) {
+    if (keel_wait_op_outcome(op) != KEEL_WAIT_PENDING) {
         keel_wait_gate_unlock(&op->gate);
         sync_retire(waiter);
         return -1;
@@ -1407,7 +1455,7 @@ typedef struct {
     sync_source_t drain;
     keel_ws_sched_t* ws;
     keel_local_sched_t* local;
-    keel_cancel_state_t cancel;
+    keel_cancel_state_t* cancel;
     size_t active;
     size_t limit;
     bool detached;
@@ -1441,8 +1489,15 @@ static bool task_group_init(task_group_t* group, keel_ws_sched_t* ws, keel_local
     if ((!ws && !local) || !source_init(&group->drain)) return false;
     group->ws = ws;
     group->local = local;
-    keel_cancel_init(&group->cancel, parent, deadline_ns);
-    return true;
+    group->cancel = cancel_create_owned(parent, deadline_ns);
+    if (group->cancel) return true;
+    keel_os_mutex_destroy(&group->drain.gate);
+    return false;
+}
+
+static void task_group_deinit(task_group_t* group) {
+    keel_os_mutex_destroy(&group->drain.gate);
+    keel_cancel_owner_release(group->cancel->owner);
 }
 
 keel_cancel_state_t* keel_cancel_current(void) {
@@ -1471,8 +1526,8 @@ static void group_child_run(void* arg) {
     group_child_t* child = arg;
     task_group_t* group = child->group;
     keel_context_frame_t* frame = keel_current_frame();
-    frame->cancel_state = &group->cancel;
-    frame->deadline_ns = group->cancel.deadline_ns > 0 ? (uint64_t)group->cancel.deadline_ns : 0;
+    frame->cancel_state = group->cancel;
+    frame->deadline_ns = group->cancel->deadline_ns > 0 ? (uint64_t)group->cancel->deadline_ns : 0;
     if (group->detached) {
         /* The adopter's scoped allocator and domain may end before this task. */
         frame->mem_mgr = NULL;
@@ -1480,11 +1535,11 @@ static void group_child_run(void* arg) {
     }
 
     if (group->sticky_children) {
-        cancel_attach(&child->task_cancellation, &group->cancel, NULL, group_cancel_child,
+        cancel_attach(&child->task_cancellation, group->cancel, NULL, group_cancel_child,
                       keel_task_current_exec());
     }
     int64_t result = 0;
-    int status = child->fn(&group->cancel, child->arg, &result);
+    int status = child->fn(group->cancel, child->arg, &result);
     if (group->sticky_children) cancel_detach(&child->task_cancellation);
     if (status && !group->detached) {
         keel_os_mutex_lock(&group->drain.gate);
@@ -1495,7 +1550,7 @@ static void group_child_run(void* arg) {
         }
         if (status < 0) group->canceled_child = true;
         keel_os_mutex_unlock(&group->drain.gate);
-        if (fail_fast) keel_cancel_trigger(&group->cancel);
+        if (fail_fast) keel_cancel_trigger(group->cancel);
     }
     frame->cancel_state = NULL;
     frame->deadline_ns = 0;
@@ -1507,8 +1562,8 @@ static void group_child_run(void* arg) {
 
 keel_spawn_err_t keel_sync_task_group_spawn(task_group_t* group, keel_scoped_task_fn fn, void* arg) {
     keel_os_mutex_lock(&group->drain.gate);
-    if (group->closing || scope_deadline_expired(group->cancel.deadline_ns) ||
-        keel_cancel_is_canceled(&group->cancel)) {
+    if (group->closing || scope_deadline_expired(group->cancel->deadline_ns) ||
+        keel_cancel_is_canceled(group->cancel)) {
         keel_os_mutex_unlock(&group->drain.gate);
         return KEEL_SPAWN_SHUTTING_DOWN;
     }
@@ -1577,7 +1632,7 @@ keel_spawn_err_t keel_vscope_spawn(keel_vscope_t* scope, keel_scoped_task_fn fn,
 }
 
 void keel_vscope_cancel(keel_vscope_t* scope) {
-    keel_cancel_trigger(&scope->group.cancel);
+    keel_cancel_trigger(scope->group.cancel);
 }
 
 void keel_vthread_scope_record_error(int64_t handle, int64_t error, bool fail_fast) {
@@ -1594,23 +1649,23 @@ void keel_vthread_scope_record_error(int64_t handle, int64_t error, bool fail_fa
         group->closing = true;
     }
     keel_os_mutex_unlock(&group->drain.gate);
-    if (cancel) keel_cancel_trigger(&group->cancel);
+    if (cancel) keel_cancel_trigger(group->cancel);
 }
 
 int keel_vscope_join(keel_vscope_t* scope) {
     task_group_t* group = &scope->group;
     task_group_close(group);
-    int64_t deadline = group->cancel.deadline_ns;
+    int64_t deadline = group->cancel->deadline_ns;
     keel_wait_status_t status = sync_wait(&group->drain, group, task_group_drained, NULL, NULL, deadline);
     if (status == KEEL_SYNC_WAIT_TIMED_OUT || status == KEEL_SYNC_WAIT_CANCELED) {
-        keel_cancel_trigger(&group->cancel);
+        keel_cancel_trigger(group->cancel);
         keel_sync_task_group_wait(group);
     } else if (status != KEEL_WAIT_OK) {
         abort();
     }
     if (group->first_error) return group->first_error;
     if (group->has_failure) return 1;
-    if (group->canceled_child || keel_cancel_is_canceled(&group->cancel)) return -1;
+    if (group->canceled_child || keel_cancel_is_canceled(group->cancel)) return -1;
     return 0;
 }
 
@@ -1635,14 +1690,14 @@ void keel_vscope_destroy(keel_vscope_t* scope) {
     if (!scope) return;
     task_group_t* group = &scope->group;
     task_group_close(group);
-    keel_cancel_trigger(&group->cancel);
+    keel_cancel_trigger(group->cancel);
     keel_sync_task_group_wait(group);
     for (keel_cold_err_t error = group->first_failure; error;) {
         keel_cold_err_t next = keel_cold_err_next_cause(error);
         keel_cold_err_free(error);
         error = next;
     }
-    keel_os_mutex_destroy(&group->drain.gate);
+    task_group_deinit(group);
     free(scope);
 }
 
@@ -1651,7 +1706,7 @@ static void task_scope_guard_cleanup(void* ctx, keel_cleanup_reason_t reason) {
     keel_vscope_t* scope = guard->scope;
     if (reason != KEEL_CLEANUP_NORMAL) keel_vscope_cancel(scope);
     guard->result = keel_vscope_join(scope);
-    keel_os_mutex_destroy(&scope->group.drain.gate);
+    task_group_deinit(&scope->group);
     free(scope);
     guard->scope = NULL;
     if (guard->pinned) keel_coro_unpin_freeze();
@@ -1705,11 +1760,11 @@ keel_vsupervisor_t* keel_sync_vsupervisor_create(keel_ws_sched_t* ws, keel_local
 
 void keel_sync_task_group_stop(task_group_t* group) {
     task_group_close(group);
-    keel_cancel_trigger(&group->cancel);
+    keel_cancel_trigger(group->cancel);
 }
 
 void keel_sync_task_group_destroy(task_group_t* group) {
-    keel_os_mutex_destroy(&group->drain.gate);
+    task_group_deinit(group);
     free(group);
 }
 
@@ -1865,15 +1920,6 @@ void keel_rwlock_mark_poisoned(keel_rwlock_t* rw) {
         rwlock_write_cleanup(rw, keel_trap_unwinding() ? KEEL_CLEANUP_TRAP : KEEL_CLEANUP_NORMAL);
     }
 }
-
-/* KOV-1318 (S1-5): Thin C-ABI hinge declarations delegated to pure-Kova rt.sync.wait_core. */
-extern void keel_wait_core_init(void* slot, uint64_t resource_gen, uint64_t wait_token, uint64_t op_id);
-extern int32_t keel_wait_core_park(void* slot, uint64_t resource_gen, uint64_t wait_token, uint64_t op_id, uint32_t hold_reason);
-extern int32_t keel_wait_core_wake(void* slot, uint64_t resource_gen, uint64_t wait_token, uint64_t op_id);
-extern int32_t keel_wait_core_cancel(void* slot, uint64_t resource_gen, uint64_t wait_token, uint64_t op_id);
-extern int32_t keel_wait_core_retire_late_io(void* slot, uint64_t op_id);
-extern int32_t keel_wait_cleanup_reserve_acquire(void* ledger, bool is_cleanup);
-
 
 /* R-Holder (KOV-1318-ext): Same-64B-cache-line `owner_task_id_gen` with slow-path-only self-reentrancy check. */
 _Static_assert(offsetof(keel_mutex_holder64_t, state) == 0, "state must be at byte 0");

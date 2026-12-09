@@ -82,20 +82,6 @@ KEEL_WASM_ABI int strcmp(const char* lhs, const char* rhs) {
     return (unsigned char)*lhs - (unsigned char)*rhs;
 }
 
-#if defined(__SIZEOF_INT128__)
-/* LLVM lowers checked i64 multiplication to a wide multiply on Wasm.
- * Compute the low 128 bits with four 32x32 products and two cross terms. */
-KEEL_WASM_ABI __uint128_t __multi3(__uint128_t lhs, __uint128_t rhs) {
-    const uint64_t a = (uint64_t)lhs, b = (uint64_t)rhs;
-    const uint64_t low = (uint64_t)(uint32_t)a * (uint32_t)b;
-    const uint64_t middle = (a >> 32) * (uint32_t)b + (low >> 32);
-    const uint64_t carry = (uint64_t)(uint32_t)a * (b >> 32) + (uint32_t)middle;
-    const uint64_t high = (a >> 32) * (b >> 32) + (middle >> 32) + (carry >> 32) +
-        (uint64_t)(lhs >> 64) * b + a * (uint64_t)(rhs >> 64);
-    return ((__uint128_t)high << 64) | (carry << 32) | (uint32_t)low;
-}
-#endif
-
 enum { WASM_PAGE_SIZE = 65536 };
 _Static_assert(WASM_PAGE_SIZE == KEEL_CHUNK_SIZE, "a chunk must fit one WASM page");
 
@@ -492,7 +478,8 @@ KEEL_WASM_ABI void keel_evidence_ctx_pop(keel_evidence_frame_t* frame, keel_clea
     wasm_remove_scope(cleanup);
 }
 
-KEEL_WASM_ABI const void* keel_ctx_get(uint64_t type_id) {
+/* The compiler admits built-in manager slots and its private evidence sites. */
+KEEL_WASM_ABI const void* keel_scope_get(uint64_t type_id) {
     for (keel_cleanup_node_t* node = keel_wasm_cleanup_chain; node; node = node->prev) {
         if (node->fn != wasm_ctx_scope_end) continue;
         const keel_evidence_frame_t* frame = node->ctx;
@@ -503,7 +490,7 @@ KEEL_WASM_ABI const void* keel_ctx_get(uint64_t type_id) {
 }
 
 KEEL_WASM_ABI int64_t keel_wasm_stack_address(uint64_t type_id) {
-    const void* address = keel_ctx_get(type_id);
+    const void* address = keel_scope_get(type_id);
     if (!address) keel_trap(KEEL_RT_TRAP_TEXT("missing Wasm stack evidence"));
     return (int64_t)(uintptr_t)address;
 }
@@ -559,22 +546,59 @@ KEEL_WASM_ABI void* keel_wasm_alloc_bytes(size_t len) { return malloc(len ? len 
 
 KEEL_WASM_ABI void keel_wasm_free_bytes(void* ptr) { free(ptr); }
 
-/* KOV-1319 (S1-6): 64B TaskEnvelope folds to 0B under KEEL_WASM_MINIMAL to guard <= 8,192B Wasm L0. */
+#if defined(__wasm__) && !defined(__wasm_atomics__)
+/* Resource gates protect non-suspending operations on the event-loop thread. */
+KEEL_WASM_ABI uintptr_t keel_sync_resource_lock(uintptr_t owner) { return owner; }
+KEEL_WASM_ABI void keel_sync_resource_unlock(uintptr_t source) { (void)source; }
+#endif
+
+/* Minimal Wasm tasks carry no observation envelope. */
+#if defined(__wasm__)
 #if defined(KEEL_WASM_MINIMAL)
 #define KEEL_TASK_ENVELOPE_BYTES 0u
 #else
-typedef struct keel_task_envelope_64b {
-    uint64_t task_id_gen;
-    uint64_t scope_id_gen;
-    uint64_t trace_id_hi;
-    uint64_t trace_id_lo;
-    uint64_t span_id;
-    uint64_t deadline_mono_ns;
-    uint64_t retry_budget_ptr;
-    uint32_t owner_ledger_id;
-    uint16_t workload_id;
-    uint16_t flags;
-} keel_task_envelope_64b_t;
-_Static_assert(sizeof(keel_task_envelope_64b_t) == 64, "TaskEnvelope must be exactly 64B");
-#define KEEL_TASK_ENVELOPE_BYTES 64u
+#include "../obs/task_envelope.h"
+#endif
+
+#if defined(KEEL_WASM_MINIMAL)
+typedef struct keel_task_envelope_64b keel_task_envelope_64b_t;
+#endif
+KEEL_WASM_ABI const keel_task_envelope_64b_t* keel_obs_task_envelope_current(void) { return NULL; }
+KEEL_WASM_ABI bool keel_obs_task_trace_set(uint64_t trace_hi, uint64_t trace_lo, uint64_t span_id) {
+    (void)trace_hi;
+    (void)trace_lo;
+    (void)span_id;
+    return false;
+}
+#endif
+
+#if defined(__wasm__)
+#include "../obs/log_export.h"
+
+/* Freestanding Wasm has no output stream. Link the bounded mailbox only when
+ * the application submits or polls logs. Host adapters can call an
+ * application export that polls this mailbox. */
+static keel_obs_log_record_t wasm_logs[KEEL_LOG_EXPORT_CAPACITY];
+static uint64_t wasm_log_sequence, wasm_log_dropped;
+static uint32_t wasm_log_head, wasm_log_count;
+
+keel_obs_log_submit_t keel_obs_log_wasm_push(keel_obs_log_record_t record, uint32_t limit) {
+    record.anchor.log_seq = ++wasm_log_sequence;
+    if (wasm_log_count >= limit || wasm_log_count >= KEEL_LOG_EXPORT_CAPACITY) {
+        ++wasm_log_dropped;
+        return (keel_obs_log_submit_t){.anchor = record.anchor};
+    }
+    wasm_logs[(wasm_log_head + wasm_log_count) % KEEL_LOG_EXPORT_CAPACITY] = record;
+    return (keel_obs_log_submit_t){.anchor = record.anchor, .depth = ++wasm_log_count};
+}
+
+keel_obs_log_record_t keel_obs_log_wasm_take(void) {
+    if (!wasm_log_count) return (keel_obs_log_record_t){0};
+    uint32_t head = wasm_log_head;
+    wasm_log_head = (head + 1) % KEEL_LOG_EXPORT_CAPACITY;
+    --wasm_log_count;
+    return wasm_logs[head];
+}
+
+uint64_t keel_obs_log_wasm_dropped(void) { return wasm_log_dropped; }
 #endif

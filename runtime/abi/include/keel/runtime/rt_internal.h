@@ -2,6 +2,7 @@
 
 /* Private C11 contract shared by the runtime modules. Keep platform and
  * scheduler representations out of the compiler-facing ABI. */
+#include "keel/runtime/rt_wait_core.h"
 #include "keel/runtime/rt_coro.h"
 #include "keel/runtime/rt_core.h"
 #include "keel/runtime/rt_mem.h"
@@ -179,6 +180,7 @@ bool keel_osfs_same_file_entry(int file, int parent, const char* name);
 #endif
 
 struct keel_cancel_state;
+struct keel_cancel_owner;
 
 typedef struct keel_context_frame {
     int shared_write_lock_depth;
@@ -191,18 +193,12 @@ typedef struct keel_context_frame {
 /* The old push ABI has no caller-provided storage. Reserve its original
  * capacities with the execution, and use stack nodes for the new ABI. */
 #define KEEL_SCOPE_MEM_MAX 128
-#define KEEL_SCOPE_CTX_MAX 256
 #define KEEL_ERR_MGR_MAX 32
 
 typedef struct {
     keel_evidence_frame_t frame;
     keel_cleanup_node_t cleanup;
 } keel_evidence_binding_t;
-
-typedef struct {
-    keel_evidence_binding_t binding;
-    keel_ctx_evidence_t entry;
-} keel_legacy_ctx_evidence_t;
 
 typedef struct {
     keel_evidence_binding_t binding;
@@ -217,10 +213,8 @@ typedef struct {
     keel_evidence_frame_t* err_top;
     keel_evidence_frame_t* task_top;
     size_t mem_depth;
-    size_t ctx_depth;
     size_t err_depth;
     keel_evidence_binding_t legacy_mem[KEEL_SCOPE_MEM_MAX];
-    keel_legacy_ctx_evidence_t legacy_ctx[KEEL_SCOPE_CTX_MAX];
     keel_legacy_err_evidence_t legacy_err[KEEL_ERR_MGR_MAX];
 } keel_scope_stacks_t;
 
@@ -282,6 +276,8 @@ keel_exec_rec_t* keel_task_interruptible_exec(void);
 void keel_cancel_notify_task(keel_exec_rec_t* task, struct keel_cancel_state* task_state);
 struct keel_cancel_state* keel_task_io_cancel(void);
 struct keel_cancel_state* keel_task_ambient_cancel(void);
+struct keel_cancel_owner* keel_cancel_owner_retain(const struct keel_cancel_state* state);
+void keel_cancel_owner_release(struct keel_cancel_owner* owner);
 
 keel_cleanup_node_t** keel_carrier_cleanup_slot(keel_exec_rec_t* rec);
 
@@ -363,7 +359,10 @@ typedef enum {
 
 typedef struct keel_wait_op {
     keel_wait_gate_t gate;
-    keel_wait_outcome_t outcome;
+    keel_wait_slot_core_t core;
+    uint64_t token;
+    /* Delivery-specific status, such as Closed or Lagged, for Completed. */
+    keel_wait_outcome_t completed_outcome;
     size_t winning_arm;
     uintptr_t result;
     keel_carrier_waker_t waker;
@@ -396,7 +395,22 @@ struct keel_carrier_wait_queue {
 bool keel_wait_op_init(keel_wait_op_t* op);
 void keel_wait_op_destroy(keel_wait_op_t* op);
 keel_wait_outcome_t keel_wait_op_park(keel_wait_op_t* op, uint64_t deadline_ns);
-keel_wait_outcome_t keel_wait_op_park_uninterruptible(keel_wait_op_t* op);
+keel_wait_outcome_t keel_wait_op_park_resource(keel_wait_op_t* op, uint64_t deadline_ns,
+                                                 bool interruptible, uint16_t kind,
+                                                 const void* resource);
+keel_wait_outcome_t keel_wait_op_outcome(keel_wait_op_t* op);
+bool keel_wait_op_begin_park(keel_wait_op_t* op);
+/* Cleanup callbacks must be bounded and runnable on the calling carrier.
+ * If their reserved slot is occupied or allocation fails, they run inline. */
+void keel_local_sched_run_cleanup(keel_local_sched_t*, uint8_t lane, keel_coro_fn_t, void*);
+void keel_ws_sched_run_cleanup(keel_ws_sched_t*, uint8_t lane, keel_coro_fn_t, void*);
+void keel_os_sched_run_cleanup(keel_os_sched_t*, uint8_t lane, keel_coro_fn_t, void*);
+/* For callbacks that borrow caller storage or must finish under a caller lock.
+ * Runs synchronously with the current scheduler's reserve or a process reserve
+ * for callers outside a scheduler. A busy lane falls back to running directly. */
+void keel_sched_run_cleanup_inline(uint8_t lane, keel_coro_fn_t fn, void*);
+uint64_t keel_wait_next_token(void);
+void keel_wait_obs_emit(uint16_t kind, keel_wait_identity_t identity);
 /* Called with op->gate held. On success the caller owns the returned
  * notification and must wake and release it after dropping its locks. */
 keel_carrier_waker_t keel_wait_op_claim_locked(keel_wait_op_t* op, keel_wait_outcome_t outcome,

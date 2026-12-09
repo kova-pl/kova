@@ -1,0 +1,229 @@
+package main
+
+import std.collections.{HashMap}
+import std.decimal.{Decimal, DecimalErr, RoundingMode}
+
+extern "C" fn keel_rt_audit_alloc_total() -> i64
+
+@pure
+@no_alloc
+fn parsed(text: String) -> Decimal {
+    return must(Decimal.from_str(text))
+}
+
+@pure
+@no_alloc
+fn must(result: Result[Decimal, DecimalErr]) -> Decimal {
+    match result {
+        Ok(value) => { return value },
+        Err(_) => { assert(false); return Decimal.zero() },
+    }
+}
+
+fn expect_error(result: Result[Decimal, DecimalErr], expected: DecimalErr) -> void {
+    match result {
+        Ok(_) => assert(false),
+        Err(error) => assert(error == expected),
+    }
+}
+
+fn expect_text(value: Decimal, expected: String) -> void {
+    let text = value.to_str()
+    assert(text.len == expected.len)
+    let mut i = 0
+    while i < text.len {
+        assert(text.bytes[i] == expected[i])
+        i += 1
+    }
+}
+
+fn expect_round(input: String, scale: i64, mode: RoundingMode, expected: String) -> void {
+    expect_text(must(parsed(input).round_dp(scale, mode)), expected)
+}
+
+@test("Decimal is 16 bytes and normalizes signed zero at all scales")
+fn layout_and_constructors() {
+    assert(sizeof[Decimal]() == 16)
+    assert(Decimal.zero().eq(parsed("-0.0")))
+    expect_text(parsed("-0.0").neg(), "0.0")
+    let zero = must(Decimal.from_parts(0, 0, true, 28))
+    assert(!zero.is_negative() && zero.scale() == 28)
+    assert(zero.cmp(Decimal.zero()) == 0)
+    assert(Decimal.one().eq(parsed("+1.000")))
+    expect_text(Decimal.from_i64(-9223372036854775807 - 1), "-9223372036854775808")
+    expect_text(must(Decimal.from_i128_with_scale(-4175, 3)), "-4.175")
+    expect_text(must(Decimal.from_parts(0xffffffffffffffff, 0xffffffff, true, 1)),
+        "-7922816251426433759354395033.5")
+    let one: i128 = 1
+    expect_error(Decimal.from_i128_with_scale(one << 127, 0), DecimalErr.Overflow)
+    expect_error(Decimal.from_i128_with_scale(one << 96, 0), DecimalErr.Overflow)
+    expect_error(Decimal.from_i128_with_scale(0, -1), DecimalErr.InvalidScale)
+    expect_error(Decimal.from_parts(0, 0, false, 29), DecimalErr.InvalidScale)
+}
+
+@test("Decimal validates ASCII syntax and formats into bounded storage")
+fn parsing_and_formatting() {
+    expect_text(parsed("-0.0000000000000000000000000001"), "-0.0000000000000000000000000001")
+    expect_text(parsed("+000012.00300"), "12.00300")
+    expect_error(Decimal.from_str("79228162514264337593543950336"), DecimalErr.Overflow)
+    expect_error(Decimal.from_str("0.00000000000000000000000000001"), DecimalErr.InvalidScale)
+    for input in ["", "-", ".1", "1.", "1.2.3", " 1", "1e3", "1é"] {
+        expect_error(Decimal.from_str(input), DecimalErr.InvalidSyntax)
+    }
+    let value = parsed("-10.20")
+    let tiny: []mut u8 = [42, 42, 42]
+    match value.format_into(tiny) {
+        Ok(_) => assert(false),
+        Err(error) => assert(error == DecimalErr.BufferTooSmall),
+    }
+    assert(tiny[0] == 42 && tiny[2] == 42)
+    let bytes: []mut u8 = [42, 42, 42, 42, 42, 42, 42]
+    let length = value.format_into(bytes) catch -1
+    assert(length == 6)
+    assert(bytes[0] == 45 && bytes[3] == 46 && bytes[5] == 48 && bytes[6] == 42)
+}
+
+@test("Decimal aligns widely separated scales and preserves cancellation")
+fn add_sub_cmp() {
+    let max = parsed("79228162514264337593543950335")
+    let tiny = parsed("0.0000000000000000000000000001")
+    assert(max.cmp(tiny) > 0 && max.neg().cmp(tiny.neg()) < 0)
+    assert(max.neg().abs().eq(max))
+    assert(must(max.checked_add(tiny)).eq(max))
+    expect_text(must(parsed("4.000").checked_sub(parsed("4.0"))), "0.000")
+    expect_text(must(parsed("-0.1").checked_add(parsed("1.02"))), "0.92")
+    expect_text(must(parsed("1.0").checked_sub(parsed("10.01"))), "-9.01")
+    expect_text(must(parsed("7922816251426433759354395034")
+        .checked_sub(parsed("7922816251426433759354395033.5"))), "0.5")
+    expect_error(max.checked_add(Decimal.one()), DecimalErr.Overflow)
+    expect_error(max.neg().checked_sub(Decimal.one()), DecimalErr.Overflow)
+    expect_error(max.checked_add(parsed("0.5")), DecimalErr.Overflow)
+    expect_text(must(parsed("79228162514264337593543950334").checked_add(parsed("0.5"))),
+        "79228162514264337593543950334")
+}
+
+@test("Decimal multiplication rounds a full-width product once")
+fn mul() {
+    let max = parsed("79228162514264337593543950335")
+    expect_error(max.checked_mul(max), DecimalErr.Overflow)
+    expect_error(max.neg().checked_mul(Decimal.from_i64(2)), DecimalErr.Overflow)
+    expect_text(must(parsed("1.25").checked_mul(parsed("-0.32"))), "-0.4000")
+    let large_scaled = parsed("7.9228162514264337593543950335")
+    expect_text(must(large_scaled.checked_mul(large_scaled)), "62.771017353866807638357894230")
+    let half = parsed("0.5")
+    expect_text(must(parsed("0.0000000000000000000000000001").checked_mul(half)),
+        "0.0000000000000000000000000000")
+    expect_text(must(parsed("0.0000000000000000000000000003").checked_mul(half)),
+        "0.0000000000000000000000000002")
+}
+
+@test("Decimal rounds to the nearest value across a coefficient boundary")
+fn boundary_rounding() {
+    let boundary_text = "7922816251426433759354395033.5"
+    let coarse_text = "7922816251426433759354395034"
+    let boundary = parsed(boundary_text)
+    expect_text(must(boundary.checked_add(parsed("0.05"))), boundary_text)
+    expect_text(must(boundary.checked_add(parsed("0.06"))), boundary_text)
+    expect_text(must(boundary.neg().checked_sub(parsed("0.06"))),
+        "-7922816251426433759354395033.5")
+    expect_text(must(boundary.checked_add(parsed("0.249"))), boundary_text)
+    expect_text(must(boundary.checked_add(parsed("0.25"))), coarse_text)
+    expect_text(must(boundary.checked_add(parsed("0.251"))), coarse_text)
+
+    // These quotients end in .714285..., .75, and .777777... respectively.
+    expect_text(must(parsed("55459713759985036315480765236").checked_div(Decimal.from_i64(7))), boundary_text)
+    expect_text(must(parsed("63382530011411470074835160270").checked_div(Decimal.from_i64(8))), coarse_text)
+    expect_text(must(parsed("71305346262837903834189555304").checked_div(Decimal.from_i64(9))), coarse_text)
+
+    let max_text = "79228162514264337593543950335"
+    let max = parsed(max_text)
+    expect_text(must(max.checked_add(parsed("0.49"))), max_text)
+    expect_error(max.checked_add(parsed("0.5")), DecimalErr.Overflow)
+    expect_error(max.neg().checked_sub(parsed("0.5")), DecimalErr.Overflow)
+}
+
+@test("Decimal division and remainder honor scale, sign, and checked errors")
+fn div_rem() {
+    let max = parsed("79228162514264337593543950335")
+    let tiny = parsed("0.0000000000000000000000000001")
+    expect_error(max.checked_div(tiny), DecimalErr.Overflow)
+    expect_error(max.checked_div(Decimal.zero()), DecimalErr.DivisionByZero)
+    expect_error(max.checked_rem(parsed("-0.00")), DecimalErr.DivisionByZero)
+    expect_text(must(Decimal.one().checked_div(parsed("6"))), "0.1666666666666666666666666667")
+    expect_text(must(Decimal.one().checked_div(parsed("0.00001"))), "100000")
+    expect_text(must(parsed("1.00").checked_div(parsed("2"))), "0.50")
+    expect_text(must(tiny.checked_div(parsed("2"))), "0.0000000000000000000000000000")
+    expect_text(must(tiny.checked_div(parsed("1.99"))), "0.0000000000000000000000000001")
+    expect_text(must(parsed("-8").checked_rem(parsed("0.3"))), "-0.2")
+    expect_text(must(parsed("8.00").checked_rem(parsed("-3"))), "2.00")
+    expect_text(must(tiny.checked_rem(max)), "0.0000000000000000000000000001")
+}
+
+@test("Decimal rounds ties, directed values, and extreme scales")
+fn rounding() {
+    expect_round("2.5", 0, RoundingMode.HalfEven, "2")
+    expect_round("3.5", 0, RoundingMode.HalfEven, "4")
+    expect_round("-2.5001", 0, RoundingMode.HalfEven, "-3")
+    expect_round("2.4999", 0, RoundingMode.HalfEven, "2")
+    expect_round("-2.5", 0, RoundingMode.HalfUp, "-3")
+    expect_round("2.5", 0, RoundingMode.HalfUp, "3")
+    expect_round("-2.99", 0, RoundingMode.Down, "-2")
+    expect_round("-2.01", 0, RoundingMode.Ceiling, "-2")
+    expect_round("2.0001", 0, RoundingMode.Ceiling, "3")
+    expect_round("-2.0001", 0, RoundingMode.Floor, "-3")
+    expect_round("2.01", 0, RoundingMode.Floor, "2")
+    expect_round("-0.0000000000000000000000000001", 0, RoundingMode.Ceiling, "0")
+    expect_round("-0.0000000000000000000000000001", 0, RoundingMode.Floor, "-1")
+    expect_round("1.20", 28, RoundingMode.HalfEven, "1.20")
+    expect_round("9.995", 2, RoundingMode.HalfEven, "10.00")
+    expect_error(Decimal.zero().round_dp(29, RoundingMode.Down), DecimalErr.InvalidScale)
+    expect_error(Decimal.zero().round_dp(-1, RoundingMode.Down), DecimalErr.InvalidScale)
+}
+
+@test("Decimal map keys compare numerically across scales and signed zero")
+fn hash_map_keys() {
+    let map = HashMap[Decimal, i64].create()
+    defer map.destroy()
+    let _ = map.insert(parsed("1"), 11)
+    assert((map.get(parsed("1.0")) ?? -1) == 11)
+    assert((map.get(parsed("1.00")) ?? -1) == 11)
+    assert((map.insert(parsed("1.00"), 12) ?? -1) == 11)
+    assert((map.get(parsed("1")) ?? -1) == 12)
+
+    let _ = map.insert(parsed("+0.0"), 21)
+    assert((map.get(parsed("-0.0")) ?? -1) == 21)
+    assert((map.get(parsed("0.00")) ?? -1) == 21)
+    assert((map.insert(parsed("-0.000"), 22) ?? -1) == 21)
+    assert((map.get(Decimal.zero()) ?? -1) == 22)
+
+    let _ = map.insert(parsed("-123456789012345678901.2500"), 31)
+    assert((map.get(parsed("-123456789012345678901.25")) ?? -1) == 31)
+    assert((map.get(parsed("123456789012345678901.25")) ?? -1) == -1)
+    assert(map.len() == 3)
+}
+
+@pure
+@no_alloc
+fn arithmetic_path(a: Decimal, b: Decimal) -> Decimal {
+    let sum = must(a.checked_add(b))
+    let restored = must(sum.checked_sub(b))
+    let product = must(restored.checked_mul(b))
+    let quotient = must(product.checked_div(b))
+    let remainder = must(quotient.checked_rem(b))
+    return must(remainder.neg().abs().round_dp(2, RoundingMode.HalfEven))
+}
+
+@test("Decimal hot paths perform zero heap allocations")
+fn no_alloc() {
+    let buffer: []mut u8 = [0, 0, 0, 0]
+    let before = unsafe { keel_rt_audit_alloc_total() }
+    let value = arithmetic_path(parsed("123.45"), parsed("10.00"))
+    let text = value.to_str()
+    let length = value.format_into(buffer) catch -1
+    let hash = parsed("3.4500").hash()
+    let after = unsafe { keel_rt_audit_alloc_total() }
+    assert(before == after)
+    assert(value.eq(parsed("3.45")))
+    assert(hash == value.hash())
+    assert(length == 4 && text.len == 4 && buffer[3] == 53)
+}

@@ -831,6 +831,11 @@ fn lil_expr(b: LilBody, at: i64) -> Result[LilValue, String] {
         return lil_arithmetic(b, op, a, c)
     }
     if head == "cast" { return lil_cast(b, try lil_operand(b, at, 1), try lil_type_arg(m, at, 0)) }
+    if head == "bitcast" {
+        let ty = try lil_type_arg(m, at, 0)
+        let value = try lil_operand(b, at, 1)
+        return Ok(lil_value(b, ty, "bitcast " + (try lil_typed(m, value)) + " to " + (try lil_type(m, ty))))
+    }
     if head == "sizeof" {
         let ty = try lil_type(m, try lil_type_arg(m, at, 0))
         if ty == "void" { return Err("sizeof requires a value type") }
@@ -872,6 +877,8 @@ fn lil_expr(b: LilBody, at: i64) -> Result[LilValue, String] {
         let kind = try lil_word(m, at, 0)
         let ty = try lil_type_arg(m, at, 1)
         let payload = if lil_arg(m, at, 2) >= 0 { try lil_operand(b, at, 2) } else { lil_void() }
+        let hook = if kind == "err" { lil_arg(m, at, 3) } else { -1 }
+        if hook >= 0 && !lil_dead(b) { let _recorded = try lil_expr(b, hook) }
         return lil_wrap(b, ty, kind, payload)
     }
     if head == "ifexpr" { return lil_if_expr(b, at) }
@@ -943,15 +950,24 @@ fn lil_expr(b: LilBody, at: i64) -> Result[LilValue, String] {
         lil_block(b, next)
         return Ok(lil_void())
     }
-    if head == "ctx_get" {
+    if head == "ctx_get" || head == "evidence_get" {
         let id = try lil_context_id(m, try lil_word(m, at, 0))
         let ty = try lil_type_arg(m, at, 1)
-        try lil_declare(m, "keel_ctx_get", "ptr", "i64", " nounwind willreturn memory(read)")
-        let pointer = lil_value(b, "ptr:" + ty, "call ptr @keel_ctx_get(i64 " + id + ")")
+        let option = "opt:" + ty
+        let compiler_evidence = head == "evidence_get"
+        let wasm = m.options.target.kind != 1
+        if wasm {
+            let slot = parse_i64(id) ?? 0
+            let valid = if compiler_evidence { lil_compiler_evidence_site(slot) } else { lil_manager_context_slot(slot) }
+            if !valid { return Ok(LilValue { ty: option, ir: "zeroinitializer" }) }
+        }
+        let reader = if wasm { "keel_scope_get" }
+            else if compiler_evidence { "keel_evidence_compiler_get" } else { "keel_evidence_manager_get" }
+        try lil_declare(m, reader, "ptr", "i64", " nounwind willreturn memory(read)")
+        let pointer = lil_value(b, "ptr:" + ty, "call ptr @" + reader + "(i64 " + id + ")")
         let found = lil_value(b, "bool", "icmp ne ptr " + pointer.ir + ", null")
         let yes = lil_label(b)
         let join = lil_label(b)
-        let option = "opt:" + ty
         let slot = try lil_alloca(b, option)
         try lil_store(b, slot, LilValue { ty: option, ir: "zeroinitializer" })
         try lil_branch(b, found, yes, join)

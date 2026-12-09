@@ -3,6 +3,28 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
+raise_stack_headroom() {
+    local hard_kib soft_kib target_kib=32768
+    hard_kib="$(ulimit -Hs)" || return 0
+    soft_kib="$(ulimit -Ss)" || return 0
+    if [[ "$hard_kib" =~ ^[0-9]+$ ]] && (( hard_kib < target_kib )); then
+        target_kib="$hard_kib"
+    fi
+    if [[ "$soft_kib" =~ ^[0-9]+$ ]] && (( soft_kib < target_kib )); then
+        ulimit -Ss "$target_kib" 2>/dev/null || true
+    fi
+}
+
+if [[ "${1:-}" == "--test-stack-headroom" ]]; then
+    (
+        ulimit -Ss 4096
+        ulimit -Hs 8192
+        raise_stack_headroom
+        test "$(ulimit -Ss)" = 8192
+    )
+    exit 0
+fi
+
 if [[ "${1:-}" == "--test-publication-recovery" ]]; then
     exec python3 - "$ROOT_DIR" "$BASH" <<'PY'
 import hashlib
@@ -161,22 +183,15 @@ fi
 BUILD_DIR="$(cd "${1:-$ROOT_DIR/build}" && pwd -P)"
 source "$ROOT_DIR/scripts/extract_bootstrap_seed.sh"
 
+# Mach-O LLD leaves the executable stack size unset. The cold Debug parser
+# needs more than the macOS default, so raise the inherited soft limit.
+if [[ "$(uname -s)" == "Darwin" ]]; then
+    raise_stack_headroom
+fi
+
 # Bash holds this lock across CMake and both self-builds.
 exec 9>> "$BUILD_DIR/.verify-bootstrap.lock"
 python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)'
-
-echo "[1/5] Build public kova (Stage-1)"
-seed_publication "$ROOT_DIR/bootstrap" -- cmake --build "$BUILD_DIR" --target kova
-cmp "$BUILD_DIR/kova" "$BUILD_DIR/stage1-bin/kova"
-
-WORK_DIR="$(mktemp -d "$BUILD_DIR/bootstrap.XXXXXXXX")"
-trap 'rm -rf -- "$WORK_DIR"' EXIT
-export TMPDIR="$WORK_DIR"
-export KEEL_BACKEND_RSP="$BUILD_DIR/keel_backend_libs.rsp"
-cd "$WORK_DIR"
-
-hello="$ROOT_DIR/examples/hello.keel"
-source="compiler/kova_s1.keel"
 
 # Keep Stage-2 and Stage-3 at the same optimization level as the Stage-1 seed
 # produced by CMake. Release/RelWithDebInfo seeds are built with --release.
@@ -188,13 +203,40 @@ if [[ -f "$BUILD_DIR/CMakeCache.txt" ]]; then
     fi
     static_tc="$(sed -n 's/^KOVA_STATIC_TOOLCHAIN:BOOL=//p' "$BUILD_DIR/CMakeCache.txt")"
     musl_root="$(sed -n 's/^KOVA_MUSL_SYSROOT:PATH=//p' "$BUILD_DIR/CMakeCache.txt")"
-    if [[ "$static_tc" == "ON" && -n "$musl_root" && -d "$musl_root/lib" ]]; then
-        export KOVA_STATIC_TOOLCHAIN_SYSROOT="$musl_root/lib"
-    fi
+    cgu_count="$(sed -n 's/^KOVA_BOOTSTRAP_CGU_COUNT:STRING=//p' "$BUILD_DIR/CMakeCache.txt")"
+fi
+OPT_FLAG="${2:-$OPT_FLAG}"
+cgu_count="${KEEL_CGU_COUNT:-${cgu_count:-4}}"
+if [[ ! "$cgu_count" =~ ^(auto|[1-9]|[1-5][0-9]|6[0-4])$ ]]; then
+    echo "KEEL_CGU_COUNT must be an integer from 1 to 64 or auto" >&2
+    exit 1
+fi
+
+echo "[1/5] Build public kova (Stage-1)"
+seed_publication "$ROOT_DIR/bootstrap" -- cmake --build "$BUILD_DIR" --target kova
+cmp "$BUILD_DIR/kova" "$BUILD_DIR/stage1-bin/kova"
+
+WORK_DIR="$(mktemp -d "$BUILD_DIR/bootstrap.XXXXXXXX")"
+trap 'rm -rf -- "$WORK_DIR"' EXIT
+export TMPDIR="$WORK_DIR"
+export KEEL_BACKEND_RSP="$BUILD_DIR/keel_backend_libs.rsp"
+export KEEL_SOURCE_ROOT="$ROOT_DIR" KOVA_STD_DIR="$ROOT_DIR/std" KEEL_STD_DIR="$ROOT_DIR/std"
+cd "$WORK_DIR"
+
+hello="$ROOT_DIR/examples/hello.keel"
+source="compiler/kova_s1.keel"
+if [[ "${static_tc:-}" == "ON" && -n "$musl_root" && -d "$musl_root/lib" ]]; then
+    export KOVA_STATIC_TOOLCHAIN_SYSROOT="$musl_root/lib"
+fi
+export KEEL_CGU_COUNT="$cgu_count"
+# Deeply nested expressions in an unoptimized compiler need the caller's
+# stack. A single worker still emits and compares every requested CGU.
+if [[ "$OPT_FLAG" == "--opt=0" || "${build_type:-}" == "Debug" ]]; then
+    export KEEL_CGU_JOBS="${KEEL_CGU_JOBS:-1}"
 fi
 
 echo "[2/5] Functional check of public kova"
-"$BUILD_DIR/kova" --version | grep -E '^kova [0-9]+\.[0-9]+\.[0-9]+ \(stage1 self-hosted\)$'
+"$BUILD_DIR/kova" --version | grep -E '^kova [0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)? \(stage1 self-hosted\)$'
 "$BUILD_DIR/kova" check "$hello" --emit-sema-json | python3 -c '
 import json, sys
 snapshot = json.load(sys.stdin)
@@ -204,25 +246,49 @@ assert any(symbol["kind"] == "fn" and symbol["name"] == "main" for symbol in sna
 test "$("$BUILD_DIR/kova" run "$hello")" = "Hello, World!"
 
 # Mach-O signatures include the executable basename, and Debug maps record
-# the absolute object path. Link both stages through the same paths and leave
-# the final object at the linked path for the debugger.
+# the absolute archive path. Link both stages through the same paths and leave
+# the final archive at the linked path for the debugger.
 link_output="$WORK_DIR/kova"
-link_object="$BUILD_DIR/stage3.o"
+link_archive="$BUILD_DIR/stage3.a"
 build_stage() {
     local compiler="$1" stage="$2"
-    (cd "$ROOT_DIR" && "$compiler" build "$source" \
+    local report="$WORK_DIR/$stage.jsonl"
+    (cd "$ROOT_DIR" && KEEL_KEEP_SELF_LINK_ARCHIVE=1 KEEL_CGU_CACHE=0 KEEL_FRONTEND_CACHE=0 \
+        "$compiler" build "$source" \
         -o "$link_output" \
         --emit-kir="$WORK_DIR/bootstrap.kir" \
-        --keep-obj="$link_object" \
+        --keep-obj="$link_archive" \
         "$OPT_FLAG" \
-        --self-link)
+        --self-link --timings --format=json > "$report" 2>&1) || { tail -n 80 "$report"; return 1; }
+    python3 - "$report" "$KEEL_CGU_COUNT" "$link_archive" <<'PYTHON'
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+report, requested, archive = sys.argv[1:]
+records = [json.loads(line) for line in Path(report).read_text().splitlines() if line.startswith("{")]
+timings, = [record for record in records if "cgu_total" in record]
+total = timings["cgu_total"]
+listing = subprocess.check_output(["ar", "t", archive], text=True).splitlines()
+# Some ar implementations include the Mach-O archive symbol table in the listing.
+symbol_tables = {"__.SYMDEF", "__.SYMDEF SORTED", "__.SYMDEF_64", "__.SYMDEF_64 SORTED"}
+members = sum(name not in symbol_tables for name in listing)
+# Single-object codegen reports zero sharded CGUs and retains one member.
+# Explicit counts require exactly that many members. Auto may choose 1..64.
+if members != max(1, total) or not 1 <= members <= 64 or (
+    requested != "auto" and members != int(requested)
+):
+    sys.exit(f"requested {requested} CGUs, emitted {members} archive members (cgu_total={total})")
+print(f"CGUs: {members}, object cache hits: {timings['cgu_hits']}")
+PYTHON
     mv -f -- "$WORK_DIR/bootstrap.kir" "$BUILD_DIR/$stage.kir"
     mv -f -- "$link_output" "$BUILD_DIR/kova-$stage"
 }
 
 echo "[3/5] public kova (Stage-1) -> kova-stage2"
 build_stage "$BUILD_DIR/kova" stage2
-mv -f -- "$link_object" "$BUILD_DIR/stage2.o"
+mv -f -- "$link_archive" "$BUILD_DIR/stage2.a"
 
 echo "[4/5] kova-stage2 -> kova-stage3"
 build_stage "$BUILD_DIR/kova-stage2" stage3
@@ -235,8 +301,8 @@ else
     SHA256_CMD=(shasum -a 256)
 fi
 "${SHA256_CMD[@]}" "$BUILD_DIR/stage2.kir" "$BUILD_DIR/stage3.kir" \
-    "$BUILD_DIR/stage2.o" "$BUILD_DIR/stage3.o" "$BUILD_DIR/kova-stage2" "$BUILD_DIR/kova-stage3"
+    "$BUILD_DIR/stage2.a" "$BUILD_DIR/stage3.a" "$BUILD_DIR/kova-stage2" "$BUILD_DIR/kova-stage3"
 cmp "$BUILD_DIR/stage2.kir" "$BUILD_DIR/stage3.kir"
-cmp "$BUILD_DIR/stage2.o" "$BUILD_DIR/stage3.o"
+cmp "$BUILD_DIR/stage2.a" "$BUILD_DIR/stage3.a"
 cmp "$BUILD_DIR/kova-stage2" "$BUILD_DIR/kova-stage3"
-echo "Bootstrap fixed point verified: Stage-2 and Stage-3 KIR, objects, and executables are byte-identical"
+echo "Bootstrap fixed point verified: Stage-2 and Stage-3 KIR, object archives, and executables are byte-identical"

@@ -86,6 +86,8 @@ impl[T] PriorityQueue[T] {
         return Ok(void)
     }
 
+    @no_alloc
+    @no_suspend
     @requires(expr: "self.priorities.handle > 0 && self.priorities.handle < 1048576 && buf_alive(self.priorities.handle) && self.sequences.handle > 0 && self.sequences.handle < 1048576 && buf_alive(self.sequences.handle) && buf_len(self.sequences.handle) == buf_len(self.priorities.handle) && left >= 0 && left < buf_len(self.priorities.handle) && right >= 0 && right < buf_len(self.priorities.handle)")
     @requires(expr: "buf_at(self.sequences.handle, left) >= 0 && buf_at(self.sequences.handle, right) >= 0")
     @ensures(expr: "(buf_at(self.priorities.handle, left) == buf_at(self.priorities.handle, right) ==> result == (buf_at(self.sequences.handle, left) < buf_at(self.sequences.handle, right))) && (buf_at(self.priorities.handle, left) != buf_at(self.priorities.handle, right) && self.max_first ==> result == (buf_at(self.priorities.handle, left) > buf_at(self.priorities.handle, right))) && (buf_at(self.priorities.handle, left) != buf_at(self.priorities.handle, right) && !self.max_first ==> result == (buf_at(self.priorities.handle, left) < buf_at(self.priorities.handle, right)))")
@@ -172,6 +174,31 @@ impl[T] PriorityQueue[T] {
         self.sift_up(self.len() - 1)
     }
 
+    pub fn push_observed(self, priority: i64, value: T, observer: CollectionObserver) -> Result[void, CapacityRejected[PriorityItem[T]]] {
+        let cur = builtin.bitcast[u64](load_word(self.seq_state.raw(), 0))
+        if pq_next_sequence(cur).is_err() {
+            return Err(CapacityRejected[PriorityItem[T]] {
+                kind: CollectionErrorKind.SequenceExhausted, value: PriorityItem[T] { priority: priority, value: value },
+            })
+        }
+        self.reserve_push_observed(self.len(), observer) catch kind {
+            return Err(CapacityRejected[PriorityItem[T]] {
+                kind: kind, value: PriorityItem[T] { priority: priority, value: value },
+            })
+        }
+        return self.push_reserved(priority, value)
+    }
+
+    fn reserve_push_observed(self, count: i64, observer: CollectionObserver) -> Result[void, CollectionErrorKind] {
+        let priorities = self.priorities.capacity()
+        if count >= priorities { try self.priorities.reserve_observed(vec_push_capacity(count, priorities), observer) }
+        let sequences = self.sequences.capacity()
+        if count >= sequences { try self.sequences.reserve_observed(vec_push_capacity(count, sequences), observer) }
+        let values = self.values.capacity()
+        if count >= values { try self.values.reserve_observed(vec_push_capacity(count, values), observer) }
+        return Ok(void)
+    }
+
     /// COL-00 / COL-13 `push_reserved`: strictly prohibits container backing growth.
     /// Returns unconsumed `PriorityItem[T]` on `CapacityExceeded` or `SequenceExhausted`.
     pub fn push_reserved(self, priority: i64, value: T) -> Result[void, CapacityRejected[PriorityItem[T]]] {
@@ -195,6 +222,17 @@ impl[T] PriorityQueue[T] {
         self.values.push_reserved(value) catch {}
         self.sift_up(self.len() - 1)
         return Ok(void)
+    }
+
+    pub fn push_reserved_observed(self, priority: i64, value: T, observer: CollectionObserver) -> Result[void, CapacityRejected[PriorityItem[T]]] {
+        let outcome = self.push_reserved(priority, value)
+        if let Err(rejected) = outcome {
+            match rejected.kind {
+                CollectionErrorKind.CapacityExceeded => { observer.reject(CollectionResourceOp.CapacityRejected) },
+                _ => {},
+            }
+        }
+        return outcome
     }
 
     pub fn peek(self) -> Option[PriorityItem[T]] {

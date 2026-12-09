@@ -438,6 +438,7 @@ size_t keel_obs_uds_exchange(int directory_fd, const char *name,
 #define KEEL_OBS_RECOVERY_RUNNING_SNAPSHOT 2u
 #define KEEL_OBS_TRAP_ARITH_OVERFLOW 101u
 #define KEEL_OBS_TRAP_INVARIANT_VIOLATION 102u
+#define KEEL_OBS_TRAP_SIGABRT 103u
 
 #define KEEL_BOOT_FLAG_DEGRADED_OPT_O0 (1u << 0)
 #define KEEL_BOOT_FLAG_MEM_QUOTA_INVERSION (1u << 1)
@@ -569,11 +570,16 @@ typedef struct keel_obs_shm_header {
 
 int keel_obs_resolve_xdg_runtime_dir(char *out_dir, size_t cap);
 void keel_err_breadcrumbs_record_cold(keel_err_breadcrumbs_16b_t *ring, uint32_t *cursor, uint32_t site_id);
+void keel_obs_record_err_propagation(uint32_t site_id);
+/* Age 0 is the newest breadcrumb for this thread. Zero denotes an empty slot. */
+uint32_t keel_obs_err_breadcrumb_at(uint32_t age);
 void keel_obs_record_global_invariant_fatal(uint32_t active_site_id, uint32_t build_id_fold32,
                                             uint64_t chaos_seed, uint64_t transcript_hash,
                                             uint64_t lhs_val, uint64_t rhs_val);
 
 #if defined(__linux__)
+void keel_obs_record_process_fatal(uint32_t trap_kind, uint64_t task_id);
+
 typedef struct keel_obs_shm_oob_handle {
     keel_obs_shm_header_t* hdr;
     size_t mapped_bytes;

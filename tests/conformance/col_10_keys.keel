@@ -1,0 +1,107 @@
+import std.collections.{HashKey, HashMap, HashSeed, PriorityQueue, StableHashKey, StableKey, hash_key_laws}
+import std.collections.btree.{BTreeKey, BTreeMap, StableOrdKey, ordered_key_laws}
+import std.contracts.collections.{KeyDependencies, spec_eq_laws}
+
+pub struct FixtureIdentity { id: i64, payload: i64 }
+
+impl StableHashKey for FixtureIdentity {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn stable_hash(self) -> i64 { return self.id }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn stable_equal(self, other: FixtureIdentity) -> bool { return self.id == other.id }
+}
+
+impl StableOrdKey for FixtureIdentity {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn stable_compare(self, other: FixtureIdentity) -> i64 {
+        if self.id < other.id { return -1 }
+        if self.id > other.id { return 1 }
+        return 0
+    }
+}
+
+pub struct InconsistentHash { id: i64 }
+
+impl HashKey for InconsistentHash {
+    pub fn hash(self) -> i64 { return self.id }
+    pub fn equal(self, other: InconsistentHash) -> bool { return self.id % 2 == other.id % 2 }
+}
+
+pub struct CyclicOrder { id: i64 }
+
+impl BTreeKey for CyclicOrder {
+    pub fn compare(self, other: CyclicOrder) -> i64 {
+        if self.id == other.id { return 0 }
+        return if (self.id + 1) % 3 == other.id { -1 } else { 1 }
+    }
+}
+
+fn key(id: i64, payload: i64) -> StableKey[FixtureIdentity] {
+    return StableKey[FixtureIdentity].try_create(FixtureIdentity { id: id, payload: payload }, KeyDependencies.ImmutableValue) catch {
+        assert_msg(false, "immutable key rejected")
+        return key(id, payload)
+    }
+}
+
+fn main() {
+    let seed = HashSeed.from_bits(13)
+    assert_msg(seed.mix(3) != HashSeed.from_bits(0).mix(3), "nondefault seed")
+    let integers: [3]i64 = [-9223372036854775807 - 1, 0, 9223372036854775807]
+    for a in integers {
+        for b in integers {
+            for c in integers {
+                assert_msg(hash_key_laws[i64](a, b, c, seed), "integer Eq/Hash laws")
+                assert_msg(ordered_key_laws[i64](a, b, c, a == b), "integer Ord laws")
+            }
+        }
+    }
+    assert_msg(hash_key_laws[bool](true, true, false, seed), "boolean Eq/Hash laws")
+    assert_msg(ordered_key_laws[bool](false, true, true, false), "boolean Ord laws")
+    assert_msg(hash_key_laws[String]("a", "a", "aa", seed), "string Eq/Hash laws")
+    assert_msg(ordered_key_laws[String]("a", "aa", "ä", false), "bytewise string order")
+
+    let first = key(1, 9)
+    let equal = key(1, 99)
+    let later = key(2, 50)
+    assert_msg(hash_key_laws[StableKey[FixtureIdentity]](first, equal, later, seed), "custom Eq/Hash laws")
+    assert_msg(ordered_key_laws[StableKey[FixtureIdentity]](first, equal, later, true), "custom Ord/Eq laws")
+    assert_msg(StableKey[FixtureIdentity].try_create(FixtureIdentity { id: 1, payload: 9 }, KeyDependencies.MutableStorage).is_err(), "mutable identity")
+    assert_msg(StableKey[FixtureIdentity].try_create(FixtureIdentity { id: 1, payload: 9 }, KeyDependencies.ExternalState).is_err(), "external identity")
+
+    let map = HashMap[StableKey[FixtureIdentity], i64].with_capacity_and_seed(0, seed)
+    assert_msg(map.insert(first, 10).is_none(), "insert with explicit seed")
+    for id in 2..20 { assert_msg(map.insert(key(id, 0), id).is_none(), "rehash insert") }
+    assert_eq(map.insert(equal, 20) ?? 0, 10)
+    assert_eq(map.get(first) ?? 0, 20)
+    if let Some(stored) = map.get_index(0) { assert_eq(stored.key.value().payload, 9) }
+    assert_eq(map.remove(equal) ?? 0, 20)
+    map.destroy()
+
+    let mut tree = BTreeMap[StableKey[FixtureIdentity], i64].create()
+    assert_msg(tree.insert(later, 20).is_none(), "tree insertion")
+    assert_msg(tree.insert(first, 10).is_none(), "tree insertion")
+    assert_eq(tree.insert(equal, 30) ?? 0, 10)
+    assert_eq(tree.get(first) ?? 0, 30)
+    tree.destroy()
+
+    let a = InconsistentHash { id: 1 }
+    let b = InconsistentHash { id: 3 }
+    assert_msg(!hash_key_laws[InconsistentHash](a, b, a, seed), "inconsistent hash rejected")
+    assert_msg(!ordered_key_laws[CyclicOrder](CyclicOrder { id: 0 }, CyclicOrder { id: 1 },
+        CyclicOrder { id: 2 }, false), "cyclic order rejected")
+    assert_msg(!spec_eq_laws(true, true, true, true, false), "nontransitive equality rejected")
+
+    let queue = PriorityQueue[i64].create()
+    queue.push(5, 70)
+    queue.push(5, 71)
+    if let Some(item) = queue.pop() { assert_eq(item.value, 70) } else { assert_msg(false, "queue pop") }
+    if let Some(item) = queue.pop() { assert_eq(item.value, 71) } else { assert_msg(false, "queue pop") }
+    queue.destroy()
+}

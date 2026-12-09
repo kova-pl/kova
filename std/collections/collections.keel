@@ -17,6 +17,9 @@ import map
 import deque_heap
 import priority
 import slotmap
+import slice
+import key
+import resource
 
 /// COL-01 unified container error classification (never conflates missing `Option`,
 /// resource/capacity `Result`, trap, or cancellation into a single `false`).
@@ -68,6 +71,21 @@ pub struct DequeSliceRanges {
     pub second_len: i64,
 }
 
+/// Physical segments of a circular buffer, in logical iteration order.
+/// The descriptors are valid for the current layout.
+@no_alloc
+@no_suspend
+pub fn circular_slice_ranges(head: i64, len: i64, capacity: i64) -> DequeSliceRanges {
+    if len == 0 {
+        return DequeSliceRanges { first_start: 0, first_len: 0, second_start: 0, second_len: 0 }
+    }
+    let available = capacity - head
+    let first = if len < available { len } else { available }
+    return DequeSliceRanges {
+        first_start: head, first_len: first, second_start: 0, second_len: len - first,
+    }
+}
+
 /// COL-16 pure deterministic container resource & occupancy observation snapshot
 /// (zero hidden I/O, zero allocation, zero mutation).
 pub struct CollectionResourceStats {
@@ -86,21 +104,30 @@ extern "C" fn keel_collection_word_load(address: i64, index: i64) -> i64
 extern "C" fn keel_collection_word_store(address: i64, index: i64, value: i64) -> void
 extern "C" fn keel_typed_buf_create(elem_size: i64, elem_align: i64, initial_cap: i64) -> TypedBuffer
 extern "C" fn keel_typed_buf_create_owned(elem_size: i64, elem_align: i64, initial_cap: i64) -> TypedBuffer
+@no_alloc
 @no_suspend
 extern "C" fn keel_typed_buf_data(buffer: TypedBuffer) -> i64
 @no_suspend
 extern "C" fn keel_typed_buf_len(buffer: TypedBuffer) -> i64
+@no_alloc
 @no_suspend
 extern "C" fn keel_typed_buf_cap(buffer: TypedBuffer) -> i64
 @no_suspend
 extern "C" fn keel_typed_buf_reserve(buffer: TypedBuffer, needed_cap: i64) -> i64
+@no_alloc
 @no_suspend
 extern "C" fn keel_typed_buf_set_len(buffer: TypedBuffer, new_len: i64) -> void
 @no_suspend
 extern "C" fn keel_typed_buf_clear(buffer: TypedBuffer) -> void
 extern "C" fn keel_typed_buf_destroy(buffer: TypedBuffer) -> void
 extern "C" fn keel_typed_buf_is_arena_backed(buffer: TypedBuffer) -> i32
+@pure
+@no_alloc
+@no_suspend
 extern "C" fn keel_collection_hash_string(text: String) -> i64
+@pure
+@no_alloc
+@no_suspend
 extern "C" fn keel_collection_mix_hash(hash: i64) -> i64
 
 // Both compilers lower Vec evacuation using its first field as an ABI word.
@@ -134,16 +161,25 @@ fn allocate_words(count: i64) -> i64 {
     return address
 }
 
+@pure
+@no_alloc
+@no_suspend
 fn contiguous_size[T]() -> i64 {
     let size = sizeof[T]()
     return if size > 0 { size } else { 1 }
 }
 
+@pure
+@no_alloc
+@no_suspend
 fn contiguous_align[T]() -> i64 {
     let alignment = alignof[T]()
     return if alignment > 0 { alignment } else { 1 }
 }
 
+@pure
+@no_alloc
+@no_suspend
 fn contiguous_stride[T]() -> i64 {
     let size = contiguous_size[T]()
     let alignment = contiguous_align[T]()
@@ -267,48 +303,98 @@ pub fn resource_utilization_permille(live_len: i64, reserved_capacity: i64) -> i
     return (live_len * 1000) / reserved_capacity
 }
 
+/// Hash and equality must depend only on stable key data, with equal keys
+/// producing equal hashes. StableKey enables effect checks for custom keys.
 pub trait HashKey {
     fn hash(self) -> i64
     fn equal(self, other: Self) -> bool
 }
 
 impl HashKey for i64 {
+    @pure
+    @no_alloc
+    @no_suspend
     fn hash(self) -> i64 { return self }
+    @pure
+    @no_alloc
+    @no_suspend
     fn equal(self, other: i64) -> bool { return self == other }
 }
 
 impl HashKey for i32 {
+    @pure
+    @no_alloc
+    @no_suspend
     fn hash(self) -> i64 { return builtin.to[i64](self) }
+    @pure
+    @no_alloc
+    @no_suspend
     fn equal(self, other: i32) -> bool { return self == other }
 }
 
 impl HashKey for u32 {
+    @pure
+    @no_alloc
+    @no_suspend
     fn hash(self) -> i64 { return builtin.to[i64](self) }
+    @pure
+    @no_alloc
+    @no_suspend
     fn equal(self, other: u32) -> bool { return self == other }
 }
 
 impl HashKey for u64 {
+    @pure
+    @no_alloc
+    @no_suspend
     fn hash(self) -> i64 { return builtin.bitcast[i64](self) }
+    @pure
+    @no_alloc
+    @no_suspend
     fn equal(self, other: u64) -> bool { return self == other }
 }
 
 impl HashKey for usize {
+    @pure
+    @no_alloc
+    @no_suspend
     fn hash(self) -> i64 { return builtin.bitcast[i64](builtin.to[u64](self)) }
+    @pure
+    @no_alloc
+    @no_suspend
     fn equal(self, other: usize) -> bool { return self == other }
 }
 
 impl HashKey for isize {
+    @pure
+    @no_alloc
+    @no_suspend
     fn hash(self) -> i64 { return builtin.to[i64](self) }
+    @pure
+    @no_alloc
+    @no_suspend
     fn equal(self, other: isize) -> bool { return self == other }
 }
 
 impl HashKey for bool {
+    @pure
+    @no_alloc
+    @no_suspend
     fn hash(self) -> i64 { return if self { 1 } else { 0 } }
+    @pure
+    @no_alloc
+    @no_suspend
     fn equal(self, other: bool) -> bool { return self == other }
 }
 
 impl HashKey for String {
+    @pure
+    @no_alloc
+    @no_suspend
     fn hash(self) -> i64 { return unsafe { keel_collection_hash_string(self) } }
+    @pure
+    @no_alloc
+    @no_suspend
     fn equal(self, other: String) -> bool { return self == other }
 }
 

@@ -63,22 +63,13 @@ fn snapshot_body_declarations(st: CompilerState, body: SnapshotBody) {
     }
 }
 
-fn snapshot_body_keys(st: CompilerState, body: SnapshotBody) {
+fn snapshot_body_keys(body: SnapshotBody) {
     let builtins = ["ctx", "io", "clock", "rng", "fs", "net", "deadline", "budget", "trace", "mem", "task", "err"]
     let mut i = 0
     while i < 12 {
         let key = i64_text(i)
         sym_index_insert(body.slots, key, i)
         let _name = svec_push(body.slot_names, builtins[i])
-        i += 1
-    }
-    i = 0
-    while i < ivec_len(st.context_keys) {
-        let entry = ivec_get(st.context_keys, i)
-        let id = context_key_id(st, ivec_get(entry, 2))
-        let pos = ivec_get(entry, 0)
-        let name = svec_push(body.slot_names, token_text(st, pos))
-        sym_index_insert(body.slots, unsigned_text(builtin.bitcast[u64](id)), name)
         i += 1
     }
 }
@@ -94,7 +85,7 @@ fn snapshot_body_facts(st: CompilerState, syntax_only: bool) -> String {
     }
     let body = body_new()
     snapshot_body_declarations(st, body)
-    snapshot_body_keys(st, body)
+    snapshot_body_keys(body)
     body_collect(body, st.snapshot_body_forms)
     if svec_len(body.problem) != 0 {
         save_error(st, "E0916", svec_get(st.snapshot_files, 0), 1, 1, 0,
@@ -224,7 +215,7 @@ fn append_snapshot_diagnostics(st: CompilerState, legacy: bool, output: i64) {
     }
 }
 
-fn snapshot_files_json(st: CompilerState) -> String {
+fn snapshot_files_json(st: CompilerState, include_kir_paths: bool) -> String {
     let output: i64 = svec_new()
     let mut lazy_index = 0
     let mut i: i64 = 0
@@ -258,7 +249,10 @@ fn snapshot_files_json(st: CompilerState) -> String {
                 ",\"resolved_path\":" + bmeta_quote(resolved) + "}")
             j += 1
         }
-        let _file: i64 = svec_push(output, "{\"path\":" + bmeta_quote(svec_get(st.snapshot_files, i)) +
+        let path = svec_get(st.snapshot_files, i)
+        let kir_path = if include_kir_paths { st.kir_source_paths.get(path) ?? path } else { "" }
+        let kir_field = if kir_path == "" { "" } else { ",\"kir_path\":" + bmeta_quote(kir_path) }
+        let _file: i64 = svec_push(output, "{\"path\":" + bmeta_quote(path) + kir_field +
             ",\"package\":" + bmeta_quote(svec_get(ivec_get(record, 0), 1)) +
             ",\"module_doc\":" + bmeta_quote(snapshot_module_doc(record)) +
             ",\"imports\":[" + bmeta_join(names, ",") + "]" +
@@ -536,16 +530,6 @@ fn snapshot_symbols(st: CompilerState, anchors: SnapshotObsAnchors, sensitive: i
         let type_text: String = snapshot_type(st, ty, -1, -1)
         snapshot_symbol(st, output, pos, "const", name, "", "const " + name + ": " + type_text, type_text,
             has_decl_flag(ivec_get(entry, 6), 16), true, "[]", snapshot_deprecated(st, pos))
-        i += 1
-    }
-    i = 0
-    while i < ivec_len(st.context_keys) {
-        let entry: i64 = ivec_get(st.context_keys, i)
-        let pos: i64 = ivec_get(entry, 0)
-        let name: String = token_text(st, pos)
-        let ty: String = bmeta_type(st, ivec_get(entry, 2))
-        snapshot_symbol(st, output, pos, "const", name, "", "const " + name + ": " + ty, ty,
-            has_decl_flag(ivec_get(entry, 1), 16), true, "[]", snapshot_deprecated(st, pos))
         i += 1
     }
     i = 0
@@ -1348,20 +1332,24 @@ fn hir_modal_check_trap_decisions(st: CompilerState) {
 fn semantic_check_snapshot(st: CompilerState, include_lints: bool) -> String {
     hir_modal_check_trap_decisions(st)
     return "{\"schema_version\":" + i64_text(read_state_cell(st.snapshot_schema)) +
-        ",\"check_only\":true,\"files\":" + snapshot_files_json(st) +
+        ",\"check_only\":true,\"files\":" + snapshot_files_json(st, false) +
         ",\"symbols\":[],\"obs_anchors\":[],\"sensitive_types\":[],\"evacuate_sites\":[],\"bind_projections\":[" + bmeta_join(st.bind_sites, ",") + "],\"references\":[]" +
         ",\"diagnostics\":" + snapshot_diagnostics(st, false) +
         ",\"lints\":" + (if include_lints { snapshot_lints(st) } else { "[]" }) + "}"
 }
 
 fn semantic_snapshot(st: CompilerState, syntax_only: bool) -> String {
+    return semantic_snapshot_with_paths(st, syntax_only, false)
+}
+
+fn semantic_snapshot_with_paths(st: CompilerState, syntax_only: bool, include_kir_paths: bool) -> String {
     hir_modal_check_trap_decisions(st)
     let anchors = SnapshotObsAnchors { records: svec_new(), seen: pair_index_new() }
     let sensitive = svec_new()
     let symbols = snapshot_symbols(st, anchors, sensitive)
     let body_facts = snapshot_body_facts(st, syntax_only)
     return "{\"schema_version\":" + i64_text(read_state_cell(st.snapshot_schema)) +
-        ",\"files\":" + snapshot_files_json(st) +
+        ",\"files\":" + snapshot_files_json(st, include_kir_paths) +
         ",\"symbols\":" + symbols +
         ",\"obs_anchors\":[" + bmeta_join(anchors.records, ",") + "]" +
         ",\"sensitive_types\":[" + bmeta_join(sensitive, ",") + "]" +

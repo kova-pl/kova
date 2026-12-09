@@ -20,11 +20,11 @@ pub fn hcc_publish(layout: HacCacheLayout, key: String, object: String, dwo: Str
     return hac_cgu_store(layout, key, bytes, Some(debug), false)
 }
 
-fn hcc_configure(options: LilBackendOptions, target: LilTarget, kind: u32) -> LilCacheConfig {
+fn hcc_configure(frontend: Option[HfcScope], options: LilBackendOptions, target: LilTarget, kind: u32) -> LilCacheConfig {
     let mode = unsafe { keel_env_get("KEEL_CGU_CACHE") }
     if mode == "0" || mode == "false" || mode == "off" { return LilCacheConfig {} }
-    let compiler = hfc_cached_compiler_digest() catch { return LilCacheConfig {} }
-    let override = if options.global_cache_dir != "" { options.global_cache_dir } else { context.get(LIL_CACHE_OVERRIDE) ?? "" }
+    let compiler = hfc_cached_compiler_digest(frontend) catch { return LilCacheConfig {} }
+    let override = options.global_cache_dir
     let root = hac_cgu_cache_root(true, compiler, override)
     let dev_mode = unsafe { keel_env_get("KOVA_COMPILER_DEV") }
     let debug = if options.opt_level == 0 && target.kind == 1 && unsafe { keel_rt_host_os() } == "linux" {
@@ -43,9 +43,11 @@ fn hcc_configure(options: LilBackendOptions, target: LilTarget, kind: u32) -> Li
     return LilCacheConfig { root: root, fingerprint: fingerprint }
 }
 
-pub fn hcc_cache_services() -> LilCacheServices {
+pub fn hcc_cache_services(frontend: Option[HfcScope]) -> LilCacheServices {
     return LilCacheServices {
-        configure: hcc_configure,
+        configure: |options: LilBackendOptions, target: LilTarget, kind: u32| {
+            return hcc_configure(frontend, options, target, kind)
+        },
         object_path: |root: String, key: String| { return hac_cgu_object_path(hac_cache_layout(root), key) },
         lookup: |root: String, key: String, dwarf: bool| { return hac_cgu_lookup(hac_cache_layout(root), key, dwarf) },
         lock: |root: String, key: String| { return hac_lock_file(hac_lock_path(hac_cache_layout(root), key)) },
@@ -53,7 +55,9 @@ pub fn hcc_cache_services() -> LilCacheServices {
         publish: |root: String, key: String, object: String, dwo: String, release: bool| {
             return hcc_publish(hac_cache_layout(root), key, object, dwo, release)
         },
-        link_action: Some(hac_cached_link),
+        link_action: Some(|request: LilLinkAction, link: LilLinkFn| {
+            return hac_cached_link(frontend, request, link)
+        }),
         manifest_key: hac_kir_key,
         manifest_lookup: |root: String, key: String, count: i64, dwarf: bool| {
             return hac_kir_lookup(hac_cache_layout(root), key, count, dwarf)

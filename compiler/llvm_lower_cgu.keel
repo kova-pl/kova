@@ -3,6 +3,7 @@ package kova_stage1
 
 import runtime_abi
 import build_dag
+import build_cas
 import llvm_kir_parse
 import llvm_ir_stackless
 import std.mem.{ArenaMgr, __alloc_state, __free_state}
@@ -264,13 +265,20 @@ fn lil_emit_object(backend: LilBackend, cgu: LilCgu, options: LilBackendOptions,
     return lil_emit_loaded_object(cgu, options, object, storage)
 }
 
-fn lil_requested_cgus(options: LilBackendOptions, kind: u32, coro: String, target: LilTarget) -> i64 {
+fn lil_configured_cgus() -> Result[i64, String] {
+    let configured = unsafe { keel_env_get("KEEL_CGU_COUNT") }
+    if configured == "" || configured == "auto" { return Ok(0) }
+    let error = "KEEL_CGU_COUNT must be an integer from 1 to 64 or auto"
+    let requested = parse_i64(configured) ?? { return Err(error) }
+    if requested < 1 || requested > 64 || i64_text(requested) != configured { return Err(error) }
+    return Ok(if requested == 1 { -1 } else { requested })
+}
+
+fn lil_requested_cgus(options: LilBackendOptions, kind: u32, coro: String, target: LilTarget, configured: i64) -> i64 {
     if options.macho_hotpatch || (options.keep_object != "" && !lil_retain_cgu_archive(options)) ||
        options.split_dwarf_name != "" || options.release_symbols || kind == 4 ||
        (target.kind != 1 && (options.opt_level != 0 || coro == "stackless")) { return -1 }
-    let configured = unsafe { keel_env_get("KEEL_CGU_COUNT") }
-    let requested = parse_i64(configured) ?? { return 0 }
-    return if requested <= 1 { -1 } else { requested }
+    return configured
 }
 
 fn lil_can_shard_release(options: LilBackendOptions, kind: u32, target: LilTarget) -> bool {
@@ -336,7 +344,7 @@ fn lil_claim_shard(work: LilShardWork, cache: LilCacheConfig, ops: Option[LilCac
         claimed.lock = try access.lock(cache.root, key)
         if let Some(path) = access.lookup(cache.root, key, dwarf) { claimed.cached = path }
         else if dwarf {
-            claimed.options.split_dwarf_name = access.object_path(cache.root, key) + ".dwo"
+            claimed.options.split_dwarf_name = path_basename(access.object_path(cache.root, key)) + ".dwo"
             claimed.options.split_dwarf_output = work.object + ".dwo"
         }
     }
@@ -460,7 +468,7 @@ fn lil_compile_batch(mut backend: LilBackend, nodes: Vec[LilKirNode], parsed: Lk
 fn lil_link_shard_batch(mut backend: LilBackend, nodes: Vec[LilKirNode], parsed: LkpModule, shards: Vec[LkpShard],
                         first: i64, end: i64, options: LilBackendOptions, kind: u32, target: LilTarget,
                         scratch: String, cache: LilCacheConfig, ops: Option[LilCacheServices], dwarf: bool,
-                        objects: Vec[String], keys: Vec[String]) -> Result[void, String] {
+                        objects: Vec[String], keys: Vec[String]) -> Result[String, String] {
     let batch = Vec[LilShardWork].new()
     defer batch.destroy()
     defer {
@@ -476,16 +484,18 @@ fn lil_link_shard_batch(mut backend: LilBackend, nodes: Vec[LilKirNode], parsed:
         batch.push(try lil_claim_shard(LilShardWork { shard: shard, options: options, object: object }, cache, ops, dwarf))
     }
     try lil_compile_batch(backend, nodes, parsed, batch, kind, target)
+    let mut first_miss = ""
     for work in batch {
         let path = if work.cached != "" { work.cached } else if let Some(access) = ops {
             try access.publish(cache.root, work.shard.key, work.object, work.options.split_dwarf_output, work.options.opt_level != 0)
         } else { work.object }
+        if first_miss == "" && work.cached == "" { first_miss = work.shard.key }
         let timing = if work.cached != "" { 5 } else { 6 }
         backend.timings.index_set(timing, backend.timings.index_get(timing) + 1)
         objects.push(path)
         keys.push(work.shard.key)
     }
-    return Ok(void)
+    return Ok(first_miss)
 }
 
 fn lil_link_shards(mut backend: LilBackend, cgu: LilCgu, kind: u32, output: String, options: LilBackendOptions,
@@ -496,7 +506,7 @@ fn lil_link_shards(mut backend: LilBackend, cgu: LilCgu, kind: u32, output: Stri
     defer nodes.destroy()
     lil_scan(kir, nodes) catch message { return lil_backend_status(3, message) }
     lil_template_types(nodes) catch message { return lil_backend_status(3, message) }
-    let scratch = lil_normal_path(unsafe { keel_make_temp_dir("keel-cgu-") })
+    let scratch = lil_object_scratch("keel-cgu-", options)
     if scratch == "" { return lil_backend_status(3, "cannot create CGU scratch directory") }
     let objects = Vec[String].new()
     let keys = Vec[String].new()
@@ -516,13 +526,20 @@ fn lil_link_shards(mut backend: LilBackend, cgu: LilCgu, kind: u32, output: Stri
     let ops: Option[LilCacheServices] = if cache.root != "" { services } else { None }
     let jobs = lil_shard_jobs()
     let mut first = 0
+    let mut first_miss = ""
     while first < shards.len() {
         let end = if shards.len() - first < jobs { shards.len() } else { first + jobs }
-        lil_link_shard_batch(backend, nodes, parsed, shards, first, end, options, kind, cgu.target,
+        let missed = lil_link_shard_batch(backend, nodes, parsed, shards, first, end, options, kind, cgu.target,
             scratch, cache, ops, dwarf, objects, keys) catch message {
             return lil_backend_status(3, "kir CGU codegen error: " + message)
         }
+        if first_miss == "" { first_miss = missed }
         first = end
+    }
+    if ops.is_some() && build_cas_trace_enabled() {
+        let key = if manifest != "" { manifest } else { cache.fingerprint }
+        let hint = if first_miss == "" { "all shard objects available" } else { "first missing or invalid object " + first_miss }
+        build_cas_trace("cgu", cache.root, backend.timings.index_get(5), backend.timings.index_get(6), key, hint)
     }
     lil_link_objects(backend, cgu, kind, output, options, objects, storage) catch message {
         return lil_backend_status(4, message)
@@ -531,6 +548,7 @@ fn lil_link_shards(mut backend: LilBackend, cgu: LilCgu, kind: u32, output: Stri
         if manifest != "" { access.manifest_store(cache.root, manifest, keys) catch {} }
     }
     // Mach-O debug maps reference each input object after linking.
-    retain = cache.root == "" && options.opt_level == 0 && unsafe { keel_rt_host_os() } == "macos" && kind != 0
+    retain = cache.root == "" && options.opt_level == 0 && unsafe { keel_rt_host_os() } == "macos" &&
+        kind != 0 && !lil_retain_cgu_archive(options)
     return lil_backend_status(0, "")
 }

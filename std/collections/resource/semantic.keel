@@ -1,0 +1,73 @@
+//! Collection event producer for the runtime semantic ring and owner ledger.
+
+package std.collections.resource.semantic
+
+import rt.obs.event_ring.{ProducerRingHeader, try_publish_ring_slot}
+import rt.obs.events.{PrivacyClass, RtSemanticEvent, SemanticEventFamily, SemanticEventOp, make_semantic_event}
+import rt.obs.ledger.{OwnerResourceLedger, account_pause_duration, advance_retained_integral}
+import std.collections.{CollectionObserver, CollectionResourceOp, CollectionResourceSink}
+
+/// The producer's build and site identity. The semantic event carries the site
+/// and code epoch. The collector resolves that epoch within this build.
+pub struct CollectionEventSite {
+    pub build_id: [32]u8,
+    pub code_epoch_id: u32,
+    pub site_id: u32,
+    pub worker_id: u16,
+    pub subject_id: u64,
+    pub subject_gen: u64,
+}
+
+struct SemanticCollectionSink {
+    ledger: []mut OwnerResourceLedger,
+    ring: []mut ProducerRingHeader,
+    slots: []mut RtSemanticEvent,
+    site: CollectionEventSite,
+}
+
+impl CollectionResourceSink for SemanticCollectionSink {
+    @no_alloc
+    @no_suspend
+    fn publish(self, operation: CollectionResourceOp, timestamp_ns: u64, elapsed_ns: u64) -> void {
+        let accounted = advance_retained_integral(self.ledger[0], timestamp_ns)
+        let ledger = account_pause_duration(accounted, elapsed_ns)
+        self.ledger[0] = ledger
+        let admitted = try_publish_ring_slot(self.ring[0], PrivacyClass.SafeMetadata, false)
+        if admitted.admitted {
+            let site = self.site
+            let mut event = make_semantic_event(admitted.assigned_seq, timestamp_ns, site.site_id, site.worker_id,
+                SemanticEventFamily.ResourceOwnership, SemanticEventOp.ResourceBindOwner, PrivacyClass.SafeMetadata,
+                site.code_epoch_id, site.subject_id, site.subject_gen, ledger.owner_id, elapsed_ns)
+            // Flags carry the collection operation inside the owner-attributed event.
+            event.flags = collection_resource_op_code(operation)
+            self.slots[builtin.to[i64](admitted.slot_index)] = event
+        }
+        self.ring[0] = admitted.ring
+    }
+}
+
+/// Bind one serialized producer. The sink is boxed once during setup.
+@no_suspend
+pub fn bind_collection_observer(ledger: []mut OwnerResourceLedger, ring: []mut ProducerRingHeader,
+    slots: []mut RtSemanticEvent, site: CollectionEventSite, backing_limit: u64) -> CollectionObserver {
+    assert_msg(ledger.len == 1 && ring.len == 1, "collection observer requires one ledger and ring header")
+    assert_msg(slots.len == builtin.to[i64](ring[0].capacity_slots), "collection observer ring storage mismatch")
+    let sink: dyn CollectionResourceSink = SemanticCollectionSink { ledger: ledger, ring: ring, slots: slots, site: site }
+    return CollectionObserver.with_sink(sink, backing_limit)
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn collection_resource_op_code(operation: CollectionResourceOp) -> u8 {
+    return match operation {
+        CollectionResourceOp.Grow => 1,
+        CollectionResourceOp.Spill => 2,
+        CollectionResourceOp.Rehash => 3,
+        CollectionResourceOp.Compact => 4,
+        CollectionResourceOp.CapacityRejected => 5,
+        CollectionResourceOp.BudgetRejected => 6,
+        CollectionResourceOp.AllocationRejected => 7,
+        CollectionResourceOp.StaleHandleRejected => 8,
+    }
+}

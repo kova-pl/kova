@@ -7,6 +7,7 @@ import state
 import aggregates
 import lexer
 import kinds
+import std.collections.{Vec}
 
 fn bmeta_hex_digit(value: i64) -> i64 {
     if value < 10 {
@@ -129,9 +130,6 @@ fn bmeta_type(st: CompilerState, ty: i64) -> String {
     }
     if kind == AGG_REF {
         return managed_ref_prefix(managed_ref_kind(st, ty)) + bmeta_type(st, pointee_type(st, ty))
-    }
-    if kind == AGG_KEY {
-        return "Key[" + bmeta_type(st, type_component(st, ty, 0)) + "]"
     }
     if kind == AGG_FN {
         let mask = function_effects(st, ty)
@@ -372,7 +370,7 @@ fn bmeta_annotations(st: CompilerState, subject: i64, wire_only: bool) -> String
         let entry = ivec_get(annotations, i)
         let name = annotation_name(entry)
         let encoded = str_eq(name, "pure") || str_eq(name, "no_alloc") ||
-            str_eq(name, "no_suspend") || str_eq(name, "effects_of") ||
+            str_eq(name, "no_suspend") || str_eq(name, "effects_of") || str_eq(name, "io") ||
             str_eq(name, "deprecated") || str_eq(name, "must_use") ||
             str_eq(name, "repr") || str_eq(name, "align") || str_eq(name, "annotation") ||
             str_eq(name, "unique") || str_eq(name, "view")
@@ -400,7 +398,53 @@ fn bmeta_annotations(st: CompilerState, subject: i64, wire_only: bool) -> String
     return ",\"annotations\":[" + bmeta_join(records, ",") + "]"
 }
 
-fn bmeta_struct(st: CompilerState, entry: i64, parameters: i64) -> String {
+// Fold embedded nominal declarations into the entry ABI. Reference and
+// pointer targets do not contribute their layout to the containing value.
+fn bmeta_append_embedded_layout(st: CompilerState, ty: i64, seen: i64, out: i64) {
+    let kind = aggregate_kind(st, ty)
+    if (kind < AGG_STRUCT || kind > AGG_ENUM) && kind != AGG_OPTION && kind != AGG_RESULT &&
+        kind != AGG_ERROR_UNION && kind != AGG_ARRAY && kind != AGG_TUPLE { return }
+    let key = i64_text(ty)
+    if sym_index_find(seen, key) >= 0 { return }
+    sym_index_insert(seen, key, 0)
+    let members = member_types(st, ty)
+    if kind <= AGG_ENUM {
+        let entry = aggregate_entry(st, ty)
+        bmeta_insert(out, svec_get(ivec_get(entry, 4), 1) + type_layout_attributes(st, ty, false) + "\n")
+    }
+    if kind == AGG_ARRAY || kind == AGG_OPTION {
+        bmeta_append_embedded_layout(st, ivec_get(members, 0), seen, out)
+        return
+    }
+    let mut i = 0
+    while i < ivec_len(members) {
+        let member = ivec_get(members, i)
+        if kind == AGG_ENUM {
+            let mut j = 0
+            while j < ivec_len(member) {
+                bmeta_append_embedded_layout(st, ivec_get(member, j), seen, out)
+                j += 1
+            }
+        } else {
+            bmeta_append_embedded_layout(st, member, seen, out)
+        }
+        i += 1
+    }
+}
+
+fn bmeta_embedded_layout_digest(st: CompilerState, types: i64) -> String {
+    let seen = sym_index_new()
+    let out = svec_new()
+    let mut i = 0
+    while i < ivec_len(types) {
+        bmeta_append_embedded_layout(st, ivec_get(types, i), seen, out)
+        i += 1
+    }
+    if svec_len(out) == 0 { return "" }
+    return bmeta_fingerprint(bmeta_join(out, ""))
+}
+
+fn bmeta_struct(st: CompilerState, entry: i64, parameters: i64, contracts: i64) -> String {
     let flags = ivec_get(entry, 7)
     let names = ivec_get(entry, 2)
     let types = ivec_get(entry, 3)
@@ -409,6 +453,7 @@ fn bmeta_struct(st: CompilerState, entry: i64, parameters: i64) -> String {
     let field_infos = ivec_get(entry, 12)
     let fields = svec_new()
     let field_types = svec_new()
+    let public_indices = svec_new()
     let mut has_private = false
     let mut i = 0
     while i < svec_len(names) {
@@ -416,6 +461,7 @@ fn bmeta_struct(st: CompilerState, entry: i64, parameters: i64) -> String {
         let _type = svec_push(field_types, field_type)
         let public = has_decl_flag(ivec_get(field_flags, i), 16)
         if public {
+            let _index = svec_push(public_indices, i64_text(i))
             let info = ivec_get(field_infos, i)
             let mut default_source = ""
             if info != 0 && ivec_get(info, 1) >= 0 {
@@ -430,19 +476,31 @@ fn bmeta_struct(st: CompilerState, entry: i64, parameters: i64) -> String {
         }
         i += 1
     }
-    return "{\"name\":" + bmeta_quote(token_text(st, ivec_get(entry, 0))) +
+    let head = "{\"name\":" + bmeta_quote(token_text(st, ivec_get(entry, 0))) +
         ",\"repr_c\":" + bmeta_bool(has_decl_flag(flags, 1)) +
         bmeta_nominal_fields(st, entry, parameters) +
         ",\"type_params\":" + bmeta_type_parameters(st, parameters) +
-        ",\"has_private_fields\":" + bmeta_bool(has_private) +
+        ",\"has_private_fields\":" + bmeta_bool(has_private)
+    let public_fields = ",\"pub_fields\":[" + bmeta_join(fields, ",") + "]"
+    let annotations = bmeta_layout_annotations(st, entry) +
+        bmeta_policy(st, ivec_get(entry, 0) - 1)
+    let explicit = bmeta_explicit_annotations(st, ivec_get(entry, 0) - 1)
+    let schema = bmeta_schema_extensions(st, entry, parameters)
+    let contract_schema = if annotation_named(st, ivec_get(entry, 0) - 1, "annotation") != 0 { schema } else { "" }
+    bmeta_insert(contracts, head + public_fields + annotations + contract_schema + explicit + "}")
+    let embedded_digest = bmeta_embedded_layout_digest(st, types)
+    let embedded_layout = if embedded_digest == "" { "" }
+        else { ",\"embedded_layout_fingerprint\":" + bmeta_quote(embedded_digest) }
+    // Readers verify layout_fingerprint against the ordered field types.
+    let public_slots = if has_private && svec_len(public_indices) > 0 {
+        ",\"public_field_indices\":[" + bmeta_join(public_indices, ",") + "]"
+    } else { "" }
+    return head +
         ",\"layout_fingerprint\":" + bmeta_quote(bmeta_fingerprint("[" + bmeta_join(field_types, ",") + "]")) +
-        ",\"pub_fields\":[" + bmeta_join(fields, ",") + "]" +
-        bmeta_layout_annotations(st, entry) +
-        bmeta_policy(st, ivec_get(entry, 0) - 1) +
-        bmeta_schema_extensions(st, entry, parameters) + bmeta_explicit_annotations(st, ivec_get(entry, 0) - 1) + "}"
+        embedded_layout + public_slots + public_fields + annotations + schema + explicit + "}"
 }
 
-fn bmeta_enum(st: CompilerState, entry: i64, parameters: i64) -> String {
+fn bmeta_enum(st: CompilerState, entry: i64, parameters: i64, layout_roots: i64) -> String {
     let names = ivec_get(entry, 2)
     let types = ivec_get(entry, 3)
     let variants = svec_new()
@@ -462,7 +520,9 @@ fn bmeta_enum(st: CompilerState, entry: i64, parameters: i64) -> String {
         let spans = ivec_get(ivec_get(entry, 9), i)
         let mut j = 0
         while j < ivec_len(payload_types) {
-            let _type = svec_push(payload, bmeta_type_or_tokens(st, ivec_get(payload_types, j), ivec_get(spans, j * 2), ivec_get(spans, j * 2 + 1)))
+            let ty = ivec_get(payload_types, j)
+            let _root = ivec_push(layout_roots, ty)
+            let _type = svec_push(payload, bmeta_type_or_tokens(st, ty, ivec_get(spans, j * 2), ivec_get(spans, j * 2 + 1)))
             j += 1
         }
         let _payload = svec_push(payloads, variant + ":[" + bmeta_join(payload, ",") + "]")
@@ -534,13 +594,15 @@ fn bmeta_signature(st: CompilerState, name: String, signature: i64, flags: i64, 
     if is_extern_c(flags) { abi = ",\"extern_abi\":\"c\"" }
     let subject = function_subject(st, pos)
     let higher_order = bmeta_effects_of(st, subject, signature)
-    let l3_abi_class: String = if has_decl_flag(flags, 128) { "direct_l1_no_suspend" } else { "resumable_l1_anchored" }
+    let io = if has_decl_flag(flags, DECL_IO) { ",\"io\":true" } else { "" }
+    let l3_abi_class = if has_decl_flag(effect_mask(flags), 1) { "direct_l1_no_suspend" }
+        else { "resumable_l1_anchored" }
     return "{\"name\":" + bmeta_quote(name) +
         ",\"pure\":" + bmeta_bool(has_decl_flag(flags, 32)) +
         ",\"no_alloc\":" + bmeta_bool(has_decl_flag(flags, 64)) +
         ",\"no_suspend\":" + bmeta_bool(has_decl_flag(flags, 128)) +
         ",\"may_suspend\":" + bmeta_bool(!has_decl_flag(flags, 128)) +
-        ",\"effect_mask\":" + i64_text(declared_effect_mask(flags)) +
+        ",\"effect_mask\":" + i64_text(declared_effect_mask(flags)) + io +
         ",\"l3_entry_abi\":" + bmeta_quote(l3_abi_class) +
         ",\"l3_abi_anchored_to_l1\":true" +
         ",\"receiver\":" + bmeta_bool(ivec_get(signature, 3) != 0) +
@@ -617,21 +679,23 @@ fn bmeta_collect_aliases(st: CompilerState, owner: i64, aliases: i64) {
     }
 }
 
-fn bmeta_collect_type(st: CompilerState, owner: i64, entry: i64, parameters: i64, structs: i64, enums: i64, traits: i64) {
+fn bmeta_collect_type(st: CompilerState, owner: i64, entry: i64, parameters: i64, structs: i64,
+                      contracts: i64, enums: i64, traits: i64, layout_roots: i64) {
     if !bmeta_is_export(st, owner, ivec_get(entry, 0), ivec_get(entry, 7)) {
         return
     }
     let kind = ivec_get(entry, 1)
     if kind == AGG_ENUM {
-        bmeta_insert(enums, bmeta_enum(st, entry, parameters))
+        bmeta_insert(enums, bmeta_enum(st, entry, parameters, layout_roots))
     } else if kind == AGG_TRAIT {
         bmeta_insert(traits, bmeta_trait(st, entry))
     } else {
-        bmeta_insert(structs, bmeta_struct(st, entry, parameters))
+        bmeta_insert(structs, bmeta_struct(st, entry, parameters, contracts))
     }
 }
 
-fn bmeta_collect_function(st: CompilerState, owner: i64, functions: i64, methods: i64, pos: i64, signature: i64, flags: i64, template: i64, implementation: bool) {
+fn bmeta_collect_function(st: CompilerState, owner: i64, functions: i64, methods: i64, pos: i64,
+                          signature: i64, flags: i64, template: i64, implementation: bool, layout_roots: i64) {
     if !bmeta_is_export(st, owner, pos, flags) {
         return
     }
@@ -655,22 +719,33 @@ fn bmeta_collect_function(st: CompilerState, owner: i64, functions: i64, methods
         exports = methods
     }
     bmeta_insert(exports, bmeta_signature(st, name, signature, flags, parameters, pos, implementation))
+    let types = ivec_get(signature, 0)
+    let mut i = 0
+    while i < ivec_len(types) {
+        let _root = ivec_push(layout_roots, ivec_get(types, i))
+        i += 1
+    }
+    let _ret = ivec_push(layout_roots, ivec_get(signature, 6))
 }
 
-fn bmeta_collect_functions(st: CompilerState, owner: i64, functions: i64, methods: i64, implementation: bool) {
+fn bmeta_collect_functions(st: CompilerState, owner: i64, functions: i64, methods: i64,
+                           implementation: bool, layout_roots: i64) {
     let mut i = 0
     while i < ivec_len(st.declarations) {
         let declaration = ivec_get(st.declarations, i)
         let id = ivec_get(declaration, 0)
         if ivec_get(declaration, 4) == 0 {
-            bmeta_collect_function(st, owner, functions, methods, ivec_get(st.fn_positions, id), ivec_get(declaration, 1), ivec_get(st.fn_flags, id), 0, implementation)
+            bmeta_collect_function(st, owner, functions, methods, ivec_get(st.fn_positions, id),
+                                   ivec_get(declaration, 1), body_effect_signature_flags(st, id, ivec_get(st.fn_flags, id)),
+                                   0, implementation, layout_roots)
         }
         i += 1
     }
     i = 0
     while i < ivec_len(st.fn_templates) {
         let template = ivec_get(st.fn_templates, i)
-        bmeta_collect_function(st, owner, functions, methods, ivec_get(template, 0), ivec_get(template, 3), ivec_get(template, 6), template, implementation)
+        bmeta_collect_function(st, owner, functions, methods, ivec_get(template, 0), ivec_get(template, 3),
+                               ivec_get(template, 6), template, implementation, layout_roots)
         i += 1
     }
 }
@@ -709,6 +784,146 @@ fn bmeta_fn_body_end(st: CompilerState, signature: i64) -> i64 {
     let end = cur_pos(st)
     set_pos(st, saved)
     return end
+}
+
+struct BmetaSharedBody {
+    pos: i64,
+    end: i64,
+    symbol: String,
+}
+
+struct BmetaBodyIndex {
+    names: i64,
+    bodies: Vec[BmetaSharedBody],
+    pending: i64,
+    seen: i64,
+}
+
+fn bmeta_body_index() -> BmetaBodyIndex {
+    return BmetaBodyIndex {
+        names: sym_index_new(), bodies: Vec[BmetaSharedBody].new(),
+        pending: ivec_new(), seen: pair_index_new(),
+    }
+}
+
+fn bmeta_index_body(st: CompilerState, index: BmetaBodyIndex, pos: i64,
+                    end: i64, symbol: String, shared: bool) {
+    let name = token_text(st, pos)
+    let mut matches = sym_index_find(index.names, name)
+    if matches < 0 {
+        matches = ivec_new()
+        sym_index_insert(index.names, name, matches)
+    }
+    let body = index.bodies.len()
+    index.bodies.push(BmetaSharedBody { pos: pos, end: end, symbol: symbol })
+    let _match = ivec_push(matches, body)
+    if shared { bmeta_queue_body(index, body) }
+}
+
+fn bmeta_shareable_body(st: CompilerState, pos: i64, flags: i64) -> bool {
+    if !has_decl_flag(flags, 16) { return false }
+    let inline = annotation_named(st, function_subject(st, pos), "inline")
+    return has_decl_flag(flags, 1024) || (inline != 0 && !str_eq(annotation_mode(st, inline), "never"))
+}
+
+fn bmeta_queue_body(index: BmetaBodyIndex, body: i64) {
+    if pair_index_find(index.seen, body, 0) != 0 { return }
+    pair_index_insert(index.seen, body, 0, 1)
+    let _body = ivec_push(index.pending, body)
+}
+
+fn bmeta_index_function_body(st: CompilerState, index: BmetaBodyIndex, declaration: i64) {
+    let id = ivec_get(declaration, 0)
+    let end = bmeta_fn_body_end(st, ivec_get(declaration, 1))
+    if end >= 0 {
+        let pos = ivec_get(st.fn_positions, id)
+        let shared = bmeta_shareable_body(st, pos, ivec_get(st.fn_flags, id))
+        bmeta_index_body(st, index, pos, end, svec_get(st.fn_names, id), shared)
+    }
+}
+
+fn bmeta_index_template_body(st: CompilerState, index: BmetaBodyIndex, template_id: i64) {
+    let template = ivec_get(st.fn_templates, template_id)
+    let end = bmeta_fn_body_end(st, ivec_get(template, 3))
+    if end >= 0 {
+        let shared = has_decl_flag(ivec_get(template, 6), 16)
+        bmeta_index_body(st, index, ivec_get(template, 0), end, svec_get(st.fn_template_names, template_id), shared)
+    }
+}
+
+fn bmeta_index_const_body(st: CompilerState, index: BmetaBodyIndex, entry: i64) {
+    if !has_decl_flag(ivec_get(entry, 6), 16) {
+        let pos = ivec_get(entry, 0)
+        bmeta_index_body(st, index, pos, ivec_get(entry, 2), "$const." + token_text(st, pos), false)
+    }
+}
+
+fn bmeta_body_summary_for(st: CompilerState, owner: i64) -> String {
+    let index = bmeta_body_index()
+    defer index.bodies.destroy()
+    let mut i = 0
+    while i < ivec_len(st.declarations) {
+        let declaration = ivec_get(st.declarations, i)
+        let id = ivec_get(declaration, 0)
+        let pos = ivec_get(st.fn_positions, id)
+        if pos >= 0 && ivec_get(declaration, 4) == 0 && same_package(st, owner, token_package(st, pos)) {
+            bmeta_index_function_body(st, index, declaration)
+        }
+        i += 1
+    }
+    i = 0
+    while i < ivec_len(st.fn_templates) {
+        let template = ivec_get(st.fn_templates, i)
+        let pos = ivec_get(template, 0)
+        if same_package(st, owner, token_package(st, pos)) {
+            bmeta_index_template_body(st, index, i)
+        }
+        i += 1
+    }
+    i = 0
+    while i < ivec_len(st.comptime_constants) {
+        let entry = ivec_get(st.comptime_constants, i)
+        let pos = ivec_get(entry, 0)
+        if same_package(st, owner, token_package(st, pos)) {
+            bmeta_index_const_body(st, index, entry)
+        }
+        i += 1
+    }
+
+    return bmeta_body_summary(st, index)
+}
+
+fn bmeta_body_summary(st: CompilerState, index: BmetaBodyIndex) -> String {
+    // An importing unit can observe shareable bodies and the declarations
+    // they reference. Follow identifiers conservatively for overloaded
+    // methods and unresolved generic calls. Registered symbols distinguish
+    // receivers and trait implementations when recording their digests.
+    let summaries = svec_new()
+    let mut i = 0
+    while i < ivec_len(index.pending) {
+        let body = index.bodies.index_get(ivec_get(index.pending, i))
+        let start = body.pos
+        let end = body.end
+        let digest = bmeta_fingerprint(source_tokens(st, start, end))
+        let identity = package_name(st, start) + ":" + body.symbol
+        bmeta_insert(summaries, bmeta_quote(identity + ":" + digest))
+        let mut pos = start + 1
+        while pos < end {
+            if ivec_get(st.tok_kinds, pos) == TOK_IDENT {
+                let referenced = sym_index_find(index.names, token_text(st, pos))
+                if referenced >= 0 {
+                    let mut j = 0
+                    while j < ivec_len(referenced) {
+                        bmeta_queue_body(index, ivec_get(referenced, j))
+                        j += 1
+                    }
+                }
+            }
+            pos += 1
+        }
+        i += 1
+    }
+    return bmeta_join(summaries, ",")
 }
 
 fn bmeta_trace_range(st: CompilerState, start: i64, end: i64, owner: i64,
@@ -945,25 +1160,6 @@ fn bmeta_collect_impls(st: CompilerState, owner: i64, impls: i64) {
     let mut i = 0
     while i < ivec_len(st.trait_implementations) {
         bmeta_collect_impl(st, owner, ivec_get(st.trait_implementations, i), impls)
-        i += 1
-    }
-}
-
-fn bmeta_collect_key(st: CompilerState, owner: i64, entry: i64, keys: i64) {
-    let pos = ivec_get(entry, 0)
-    if bmeta_is_export(st, owner, pos, ivec_get(entry, 1)) {
-        let ty = ivec_get(entry, 2)
-        bmeta_insert(keys, "{\"name\":" + bmeta_quote(token_text(st, pos)) +
-            ",\"owner\":" + bmeta_quote(package_name(st, pos)) +
-            ",\"id\":" + unsigned_text(builtin.bitcast[u64](context_key_id(st, ty))) +
-            ",\"payload\":" + bmeta_quote(bmeta_type(st, type_component(st, ty, 0))) + "}")
-    }
-}
-
-fn bmeta_collect_keys(st: CompilerState, owner: i64, keys: i64) {
-    let mut i = 0
-    while i < ivec_len(st.context_keys) {
-        bmeta_collect_key(st, owner, ivec_get(st.context_keys, i), keys)
         i += 1
     }
 }

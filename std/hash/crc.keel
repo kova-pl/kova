@@ -14,43 +14,71 @@ const CRC32_IEEE_POLYNOMIAL: u32 = 0xedb88320
 const CRC32C_POLYNOMIAL: u32 = 0x82f63b78
 const CRC32_INITIAL_REMAINDER: u32 = 0xffffffff
 
-fn crc32_update_byte(remainder: u32, byte: u8, polynomial: u32) -> u32 {
-    let mut value = remainder ^ builtin.to[u32](byte)
-    let mut bit = 0
-    while bit < 8 {
-        if (value & 1) != 0 {
-            value = (value >> 1) ^ polynomial
-        } else {
-            value >>= 1
+// Reflected CRC table, generated once at compile time for each polynomial.
+comptime fn crc32_table(polynomial: u32) -> [256]u32 {
+    let mut table: [256]u32 = [0; 256]
+    let mut index: u32 = 0
+    let mut slot = 0
+    while index < 256 {
+        let mut value = index
+        let mut bit = 0
+        while bit < 8 {
+            value = if (value & 1) != 0 { (value >> 1) ^ polynomial } else { value >> 1 }
+            bit += 1
         }
-        bit += 1
+        table[slot] = value
+        index += 1
+        slot += 1
+    }
+    return table
+}
+
+const CRC32_IEEE_TABLE = comptime crc32_table(CRC32_IEEE_POLYNOMIAL)
+const CRC32C_TABLE = comptime crc32_table(CRC32C_POLYNOMIAL)
+
+// Shared reflected update path for every CRC-32 variant in this module.
+@pure
+@no_alloc
+fn crc32_update_byte(remainder: u32, byte: u8, table: []u32) -> u32 {
+    let index = builtin.to[i64]((remainder ^ builtin.to[u32](byte)) & 255)
+    return (remainder >> 8) ^ table[index]
+}
+
+// ByteString readers are allocation-free but do not carry effect annotations.
+fn crc32_update(remainder: u32, input: ByteString, table: []u32) -> u32 {
+    let mut value = remainder
+    let mut cursor = input.reader()
+    while cursor.remaining() > 0 {
+        value = crc32_update_byte(value, cursor.byte() ?? 0, table)
+        cursor = cursor.advance()
     }
     return value
 }
 
-// Shared reflected update path for every CRC-32 variant in this module.
-fn crc32_update(remainder: u32, input: ByteString, polynomial: u32) -> u32 {
-    let mut value = remainder
-    let mut cursor = input.reader()
-    while cursor.remaining() > 0 {
-        value = crc32_update_byte(value, cursor.byte() ?? 0, polynomial)
-        cursor = cursor.advance()
-    }
-    return value
+fn crc32_ieee_update(remainder: u32, input: ByteString) -> u32 {
+    let table = CRC32_IEEE_TABLE
+    let lookup: []u32 = table[0..256]
+    return crc32_update(remainder, input, lookup)
+}
+
+fn crc32c_update(remainder: u32, input: ByteString) -> u32 {
+    let table = CRC32C_TABLE
+    let lookup: []u32 = table[0..256]
+    return crc32_update(remainder, input, lookup)
 }
 
 // Standard CRC-32/IEEE (ISO-HDLC), check value 0xcbf43926 for "123456789".
 // Non-cryptographic; see the package documentation before using it in a
 // security-sensitive design.
 pub fn crc32_ieee(input: ByteString) -> u32 {
-    return builtin.to[u32](~crc32_update(CRC32_INITIAL_REMAINDER, input, CRC32_IEEE_POLYNOMIAL))
+    return builtin.to[u32](~crc32_ieee_update(CRC32_INITIAL_REMAINDER, input))
 }
 
 // Standard CRC-32C (Castagnoli), check value 0xe3069283 for "123456789".
 // Non-cryptographic; see the package documentation before using it in a
 // security-sensitive design.
 pub fn crc32c(input: ByteString) -> u32 {
-    return builtin.to[u32](~crc32_update(CRC32_INITIAL_REMAINDER, input, CRC32C_POLYNOMIAL))
+    return builtin.to[u32](~crc32c_update(CRC32_INITIAL_REMAINDER, input))
 }
 
 // Streaming CRC-32/IEEE state. The state keeps the pre-final-XOR remainder so
@@ -65,7 +93,7 @@ impl Crc32IeeeState {
     }
 
     pub fn update(mut self, input: ByteString) -> void {
-        self.remainder = crc32_update(self.remainder, input, CRC32_IEEE_POLYNOMIAL)
+        self.remainder = crc32_ieee_update(self.remainder, input)
     }
 
     pub fn digest(self) -> u32 {
@@ -85,7 +113,7 @@ impl Crc32cState {
     }
 
     pub fn update(mut self, input: ByteString) -> void {
-        self.remainder = crc32_update(self.remainder, input, CRC32C_POLYNOMIAL)
+        self.remainder = crc32c_update(self.remainder, input)
     }
 
     pub fn digest(self) -> u32 {

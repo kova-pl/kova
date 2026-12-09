@@ -3,9 +3,15 @@
 package std.obs
 
 import std.fmt
-import std.json
+import std.json.{JsonBuilder, JsonCursor, JsonDecodeErr}
 import std.task
 import std.text
+
+import rt.obs.log_export.{
+    ExportLogRecord, ExportLogField, ExportLogText, LOG_EXPORT_CAPACITY, LOG_TEXT_CAPACITY,
+    empty_export_record, empty_export_text, export_log_submit_bounded, export_log_poll, export_log_dropped,
+    export_log_set_manual_polling,
+}
 
 pub enum LogLevel {
     Debug,
@@ -20,78 +26,135 @@ pub enum LogValue {
     Bool(bool),
 }
 
-struct LogFieldNode {
+pub const OBS_MAX_INLINE_FIELDS: i64 = 8
+
+struct TextLogField {
     key: String,
     value: LogValue,
-    sequence: i64,
-    next: Option[ref LogFieldNode],
 }
 
 pub struct LogFields {
-    head: Option[ref LogFieldNode],
+    entries: [8]TextLogField,
     size: i64,
 }
 
 impl LogFields {
+    @pure
+    @no_alloc
     pub fn empty() -> LogFields {
-        return LogFields { head: None, size: 0 }
+        let blank = TextLogField { key: "", value: LogValue.Bool(false) }
+        return LogFields { entries: [blank; 8], size: 0 }
     }
 
-    // A repeated key replaces its earlier value.
+    @pure
+    @no_alloc
     pub fn field(self, key: String, value: LogValue) -> LogFields {
-        let field = new LogFieldNode { key: key, value: value, sequence: self.size, next: self.head }
-        return LogFields { head: Some(field), size: self.size + 1 }
+        let mut next = self
+        let mut index = 0
+        while index < next.size && next.entries[index].key != key { index += 1 }
+        if index < next.size {
+            while index + 1 < next.size {
+                next.entries[index] = next.entries[index + 1]
+                index += 1
+            }
+        } else {
+            if next.size == OBS_MAX_INLINE_FIELDS { return next }
+            next.size += 1
+        }
+        next.entries[index] = TextLogField { key: key, value: value }
+        return next
     }
 
+    @pure
     pub fn str(self, key: String, val: String) -> LogFields {
         return self.field(key, LogValue.Text(val))
     }
 
+    @pure
     pub fn int(self, key: String, val: i64) -> LogFields {
         return self.field(key, LogValue.Int(val))
     }
 
+    @pure
     pub fn bool_val(self, key: String, val: bool) -> LogFields {
         return self.field(key, LogValue.Bool(val))
     }
 
     // Extra fields override matching keys without mutating either input.
+    @pure
+    @no_alloc
     pub fn merge(self, extra: LogFields) -> LogFields {
-        let mut merged = self
-        let mut cursor = obs_reverse_fields(extra.head)
-        while true {
-            let Some(node) = cursor else { return merged }
-            merged = merged.field(node.key, node.value)
-            cursor = node.next
+        let mut next = self
+        let mut index = 0
+        while index < extra.size {
+            let field = extra.entries[index]
+            next = next.field(field.key, field.value)
+            index += 1
         }
-        return merged
-    }
-
-    fn is_latest(self, key: String, sequence: i64) -> bool {
-        let mut cursor = self.head
-        while true {
-            let Some(node) = cursor else { return false }
-            if node.key == key {
-                return node.sequence == sequence
-            }
-            cursor = node.next
-        }
-        return false
+        return next
     }
 }
 
-fn obs_reverse_fields(mut cursor: Option[ref LogFieldNode]) -> Option[ref LogFieldNode] {
-    let mut reversed: Option[ref LogFieldNode] = None
-    while true {
-        let Some(node) = cursor else { return reversed }
-        reversed = Some(new LogFieldNode {
-            key: node.key, value: node.value, sequence: node.sequence, next: reversed,
-        })
-        cursor = node.next
+/// Binds an immutable snapshot of fields for all logs emitted in body and its children.
+pub fn with_log_fields[R](fields: LogFields, body: fn() -> R) -> R {
+    let mut snapshot = JsonBuilder.create()
+    defer snapshot.close()
+    snapshot.begin_object()
+    let mut index = 0
+    while index < fields.size {
+        let field = fields.entries[index]
+        match field.value {
+            LogValue.Text(text) => snapshot.field_str(field.key, text),
+            LogValue.Int(value) => snapshot.field_i64(field.key, value),
+            LogValue.Bool(value) => snapshot.field_bool(field.key, value),
+        };
+        index += 1
     }
-    return reversed
+    snapshot.end_object()
+    let encoded = snapshot.finish()
+    return __with_log_fields[R](encoded, body)
 }
 
+fn decode_scoped_log_fields(encoded: String) -> Result[LogFields, JsonDecodeErr] {
+    let cursor = JsonCursor.create(encoded)
+    try cursor.expect_object_start()
+    let mut fields = LogFields.empty()
+    while let Some(key) = try cursor.next_object_key() {
+        let value = match cursor.peek_byte() {
+            34 => LogValue.Text(try cursor.read_string()),
+            116 => LogValue.Bool(try cursor.read_bool()),
+            102 => LogValue.Bool(try cursor.read_bool()),
+            _ => LogValue.Int(try cursor.read_i64()),
+        }
+        fields = fields.field(key, value)
+    }
+    return Ok(fields)
+}
+
+fn scoped_log_fields(mut explicit: LogFields) -> LogFields {
+    let mut fields = LogFields.empty()
+    if let Some(trace) = trace_id().get() { fields = fields.str("trace_id", trace) }
+    if let Some(span) = span_id().get() { fields = fields.str("span_id", span) }
+    if let Some(encoded) = __log_fields() {
+        match decode_scoped_log_fields(encoded) {
+            Ok(extra) => { fields = fields.merge(extra) },
+            Err(_) => {},
+        };
+    }
+    let mut index = 0
+    while index < fields.size && explicit.size < OBS_MAX_INLINE_FIELDS {
+        let field = fields.entries[index]
+        let mut existing = 0
+        while existing < explicit.size && explicit.entries[existing].key != field.key { existing += 1 }
+        if existing == explicit.size { explicit = explicit.field(field.key, field.value) }
+        index += 1
+    }
+    return explicit
+}
+
+@pure
+@no_alloc
+@no_suspend
 fn level_rank(level: LogLevel) -> i64 {
     return match level {
         LogLevel.Debug => 0,
@@ -147,16 +210,57 @@ fn write_json_value(buffer: i64, value: LogValue) -> void {
     }
 }
 
+fn copy_export_text(text: String) -> ExportLogText {
+    let length = byte_len(text)
+    let count = if length < LOG_TEXT_CAPACITY { length } else { LOG_TEXT_CAPACITY }
+    let mut copied = empty_export_text()
+    copied.len = builtin.lossy_to[u32](count)
+    copied.truncated = if count < length { 1 } else { 0 }
+    let mut i = 0
+    while i < count {
+        copied.bytes[i] = builtin.truncate[u8](unsafe { keel_str_byte_at(text, i) })
+        i += 1
+    }
+    return copied
+}
+
+fn export_field(field: TextLogField) -> ExportLogField {
+    let key = copy_export_text(field.key)
+    return match field.value {
+        LogValue.Text(text) => ExportLogField {
+            key_id: 0, kind: 0, number: 0, key: key, text: copy_export_text(text),
+        },
+        LogValue.Int(number) => ExportLogField {
+            key_id: 0, kind: 1, number: number, key: key, text: empty_export_text(),
+        },
+        LogValue.Bool(flag) => ExportLogField {
+            key_id: 0, kind: 2, number: if flag { 1 } else { 0 }, key: key, text: empty_export_text(),
+        },
+    }
+}
+
+/// Select polling before emitting records for a custom consumer. On native
+/// targets, false returns the queue to the default stderr drain.
+pub fn set_log_manual_polling(manual: bool) { export_log_set_manual_polling(manual) }
+
+/// Take one record. On native targets this also selects manual polling.
+pub fn poll_log() -> Option[ExportLogRecord] { return export_log_poll() }
+
+pub fn dropped_logs() -> u64 { return export_log_dropped() }
+
 pub struct Logger {
     minimum: LogLevel,
     base_fields: LogFields,
 }
 
 impl Logger {
+    @pure
     pub fn create(minimum: LogLevel) -> Logger {
         return Logger { minimum: minimum, base_fields: LogFields.empty() }
     }
 
+    @pure
+    @no_alloc
     pub fn enabled(self, level: LogLevel) -> bool {
         return level_rank(level) >= level_rank(self.minimum)
     }
@@ -176,7 +280,7 @@ impl Logger {
         if !self.enabled(level) {
             return ""
         }
-        let merged_fields = self.base_fields.merge(fields)
+        let merged_fields = scoped_log_fields(self.base_fields.merge(fields))
         let buffer = unsafe { keel_buf_new() }
         defer { unsafe { keel_buf_free(buffer) } }
         unsafe { keel_buf_push_str(buffer, "{\"level\":") }
@@ -184,20 +288,14 @@ impl Logger {
         unsafe { keel_buf_push_str(buffer, ",\"msg\":") }
         write_json_string(buffer, msg)
         unsafe { keel_buf_push_str(buffer, ",\"fields\":{") }
-        let mut cursor = merged_fields.head
-        let mut first = true
-        while true {
-            let Some(node) = cursor else { break }
-            if merged_fields.is_latest(node.key, node.sequence) {
-                if !first {
-                    unsafe { keel_buf_push_byte(buffer, 44) }
-                }
-                first = false
-                write_json_string(buffer, node.key)
-                unsafe { keel_buf_push_byte(buffer, 58) }
-                write_json_value(buffer, node.value)
-            }
-            cursor = node.next
+        let mut index = merged_fields.size
+        while index > 0 {
+            if index < merged_fields.size { unsafe { keel_buf_push_byte(buffer, 44) } }
+            index -= 1
+            let field = merged_fields.entries[index]
+            write_json_string(buffer, field.key)
+            unsafe { keel_buf_push_byte(buffer, 58) }
+            write_json_value(buffer, field.value)
         }
         unsafe { keel_buf_push_str(buffer, "}}\n") }
         return unsafe { keel_buf_as_str(buffer) } + ""
@@ -219,24 +317,34 @@ impl Logger {
         return self.log_line(LogLevel.Error, msg, fields)
     }
 
+    pub fn emit_at(self, level: LogLevel, site_id: u32, msg: String, fields: LogFields) -> void {
+        if !self.enabled(level) { return }
+        let merged = scoped_log_fields(self.base_fields.merge(fields))
+        let mut record = empty_export_record(builtin.lossy_to[u32](level_rank(level)), site_id)
+        record.message = copy_export_text(msg)
+        record.field_count = builtin.lossy_to[u32](merged.size)
+        let mut index = 0
+        while index < merged.size {
+            record.fields[index] = export_field(merged.entries[merged.size - index - 1])
+            index += 1
+        }
+        let _ = export_log_submit_bounded(record, LOG_EXPORT_CAPACITY)
+    }
+
     pub fn debug(self, msg: String, fields: LogFields) -> void {
-        if !self.enabled(LogLevel.Debug) { return }
-        print_str(self.log_line(LogLevel.Debug, msg, fields))
+        self.emit_at(LogLevel.Debug, 0, msg, fields)
     }
 
     pub fn info(self, msg: String, fields: LogFields) -> void {
-        if !self.enabled(LogLevel.Info) { return }
-        print_str(self.log_line(LogLevel.Info, msg, fields))
+        self.emit_at(LogLevel.Info, 0, msg, fields)
     }
 
     pub fn warn(self, msg: String, fields: LogFields) -> void {
-        if !self.enabled(LogLevel.Warn) { return }
-        print_str(self.log_line(LogLevel.Warn, msg, fields))
+        self.emit_at(LogLevel.Warn, 0, msg, fields)
     }
 
     pub fn error(self, msg: String, fields: LogFields) -> void {
-        if !self.enabled(LogLevel.Error) { return }
-        print_str(self.log_line(LogLevel.Error, msg, fields))
+        self.emit_at(LogLevel.Error, 0, msg, fields)
     }
 
     pub fn debug_msg(self, msg: String) -> void {
@@ -494,15 +602,8 @@ impl Histogram {
     }
 }
 
-// ============================================================================
-// KOV-1319 (S1-6): Self-Bounded Heap-Free `std.obs` Core
-// Replaces heap `new LogFieldNode` chains, O(N^2) dedup, and synchronous blocking
-// stdout writes with stack `InlineFields[8]`, bounded async ring, `__overflow__`
-// cardinality cap, and 64B `(SiteID, SpanId, LogSeq)` bridge anchor to `rt.obs`.
-// ============================================================================
-
-pub const OBS_MAX_INLINE_FIELDS: i64 = 8
 pub const OBS_OVERFLOW_LABEL: String = "__overflow__"
+pub const OBS_MAX_LABEL_VALUES: i64 = 64
 
 pub struct InlineLogField {
     pub key_id: u32,
@@ -516,6 +617,7 @@ pub struct InlineFields8 {
 }
 
 impl InlineFields8 {
+    @pure
     @no_alloc
     @no_suspend
     pub fn empty() -> InlineFields8 {
@@ -541,27 +643,43 @@ pub struct BoundedCardinalityTable {
     pub max_unique: i64,
     pub observed_unique: i64,
     pub overflow_hits: i64,
+    labels: [64]String,
 }
 
 impl BoundedCardinalityTable {
     pub fn new(max_unique: i64) -> BoundedCardinalityTable {
         return BoundedCardinalityTable {
-            max_unique: if max_unique > 0 { max_unique } else { 64 },
+            max_unique: if max_unique > 0 && max_unique < OBS_MAX_LABEL_VALUES { max_unique } else { OBS_MAX_LABEL_VALUES },
             observed_unique: 0,
             overflow_hits: 0,
+            labels: [""; 64],
         }
     }
 
-    pub fn admit_label(mut self, label: String, is_known: bool) -> (BoundedCardinalityTable, String) {
+    pub fn fold_label(self, label: String) -> (BoundedCardinalityTable, String) {
+        return self.admit_label(label, true)
+    }
+
+    pub fn admit_label(self, label: String, is_known: bool) -> (BoundedCardinalityTable, String) {
+        let mut next = self
+        if label == OBS_OVERFLOW_LABEL || byte_len(label) > LOG_TEXT_CAPACITY {
+            next.overflow_hits = next.overflow_hits.wrapping_add(1)
+            return (next, OBS_OVERFLOW_LABEL)
+        }
         if is_known {
-            return (self, label)
+            let mut i = 0
+            while i < next.observed_unique && i < OBS_MAX_LABEL_VALUES {
+                if next.labels[i] == label { return (next, label) }
+                i += 1
+            }
         }
-        if self.observed_unique < self.max_unique {
-            self.observed_unique += 1
-            return (self, label)
+        if next.observed_unique < next.max_unique && next.observed_unique < OBS_MAX_LABEL_VALUES {
+            next.labels[next.observed_unique] = label
+            next.observed_unique += 1
+            return (next, label)
         }
-        self.overflow_hits += 1
-        return (self, OBS_OVERFLOW_LABEL)
+        next.overflow_hits = next.overflow_hits.wrapping_add(1)
+        return (next, OBS_OVERFLOW_LABEL)
     }
 }
 
@@ -585,11 +703,13 @@ pub struct SelfBoundedLogger {
 }
 
 impl SelfBoundedLogger {
+    @pure
     @no_alloc
     @no_suspend
     pub fn create(ring_capacity: i64, trace_hi: u64, trace_lo: u64, span_id: u64) -> SelfBoundedLogger {
+        let maximum = builtin.to[i64](LOG_EXPORT_CAPACITY)
         return SelfBoundedLogger {
-            ring_capacity: if ring_capacity > 0 { ring_capacity } else { 256 },
+            ring_capacity: if ring_capacity > 0 && ring_capacity < maximum { ring_capacity } else { maximum },
             queued: 0,
             dropped_total: 0,
             log_seq: 0,
@@ -606,29 +726,37 @@ impl SelfBoundedLogger {
         }
     }
 
-    // Non-blocking bounded enqueue: drops visibly when exporter stalls, never blocks business thread.
-    // Warn/Error records a 64B `(SiteID, SpanId, LogSeq)` bridge anchor for OOB SHM recovery.
     @no_alloc
     @no_suspend
-    pub fn emit_bounded(mut self, level: LogLevel, site_id: u32, _fields: InlineFields8) -> SelfBoundedLogger {
-        self.log_seq += 1
-        if self.queued < self.ring_capacity {
-            self.queued += 1
+    pub fn emit_bounded(mut self, level: LogLevel, site_id: u32, fields: InlineFields8) -> SelfBoundedLogger {
+        let severity = builtin.lossy_to[u32](level_rank(level))
+        let mut record = empty_export_record(severity, site_id)
+        record.anchor.span_id = self.span_id
+        record.anchor.trace_id_hi = self.trace_id_hi
+        record.anchor.trace_id_lo = self.trace_id_lo
+        let mut i = 0
+        while i < fields.len && i < OBS_MAX_INLINE_FIELDS {
+            let field = fields.fields[i]
+            if field.occupied {
+                let at = builtin.to[i64](record.field_count)
+                record.fields[at].key_id = field.key_id
+                record.fields[at].kind = 1
+                record.fields[at].number = field.value_i64
+                record.field_count += 1
+            }
+            i += 1
+        }
+        let receipt = export_log_submit_bounded(record, builtin.lossy_to[u32](self.ring_capacity))
+        self.log_seq = receipt.log_seq
+        if receipt.depth > 0 {
+            self.queued = builtin.lossy_to[i64](receipt.depth)
         } else {
-            self.dropped_total += 1
+            self.dropped_total = self.dropped_total.wrapping_add(1)
         }
-        let is_warn_or_err = match level {
-            LogLevel.Warn => true,
-            LogLevel.Error => true,
-            _ => false,
-        }
-        if is_warn_or_err {
+        if severity >= 2 {
             self.last_error_anchor = ObsAnchorRecord {
-                site_id: site_id,
-                span_id: self.span_id,
-                log_seq: self.log_seq,
-                trace_id_hi: self.trace_id_hi,
-                trace_id_lo: self.trace_id_lo,
+                site_id: receipt.site_id, span_id: receipt.span_id, log_seq: receipt.log_seq,
+                trace_id_hi: receipt.trace_id_hi, trace_id_lo: receipt.trace_id_lo,
             }
         }
         return self

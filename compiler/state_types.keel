@@ -63,11 +63,6 @@ fn configured_integer_bit_width(st: CompilerState, ty: i64) -> i64 {
     return integer_bit_width_for_target(ty, configured_pointer_width(st))
 }
 
-fn integer_bit_width(ty: i64) -> i64 {
-    if ty == 13 || ty == 14 { return unsafe { host_pointer_width() } }
-    return integer_bit_width_for_target(ty, 64)
-}
-
 fn integer_bit_width_for_target(ty: i64, pointer_width: i64) -> i64 {
     if ty == 6 || ty == 9 { return 8 }
     if ty == 7 || ty == 10 { return 16 }
@@ -201,8 +196,8 @@ fn append_type_name(st: CompilerState, out: i64, ty: i64) -> void {
             append_type_names(st, out, args, 0, ", ")
             buf_push_str(out, "]")
         }
-    } else if kind == AGG_OPTION || kind == AGG_RESULT || kind == AGG_KEY {
-        let prefix = if kind == AGG_OPTION { "Option[" } else if kind == AGG_RESULT { "Result[" } else { "Key[" }
+    } else if kind == AGG_OPTION || kind == AGG_RESULT {
+        let prefix = if kind == AGG_OPTION { "Option[" } else { "Result[" }
         buf_push_str(out, prefix)
         append_type_name(st, out, type_component(st, ty, 0))
         if kind == AGG_RESULT {
@@ -310,7 +305,7 @@ fn require_type(st: CompilerState, pos: i64, expected: i64, actual: i64, site: S
     if expected < 0 || actual < 0 {
         return false
     }
-    if expected == actual || key_compatible(st, expected, actual) || function_compatible(st, expected, actual) ||
+    if expected == actual || function_compatible(st, expected, actual) ||
         pointer_compatible(st, expected, actual) || managed_ref_compatible(st, expected, actual) {
         return true
     }
@@ -634,7 +629,10 @@ fn function_value_type(st: CompilerState, id: i64) -> i64 {
             pi += 1
         }
     }
-    if is_extern_c(flags) { effects += 8 }
+    if is_extern_c(flags) {
+        if !modeled_non_io_foreign(st, id, flags) { effects = effects & ~4 }
+        effects += 8
+    }
     return function_type(st, ivec_get(st.fn_positions, id), fn_param_types(st, id),
         fn_ret(st, id), effects)
 }
@@ -685,33 +683,6 @@ fn function_compatible(st: CompilerState, expected: i64, actual: i64) -> bool {
     return same_function_shape(st, expected, actual) &&
         c_function_pointer(st, expected) == c_function_pointer(st, actual) &&
         effect_superset(function_effects(st, actual), function_effects(st, expected))
-}
-
-fn key_type(st: CompilerState, pos: i64, payload: i64, id: i64) -> i64 {
-    if payload < 0 {
-        return payload
-    }
-    let components: i64 = ivec_new()
-    let _payload: i64 = ivec_push(components, payload)
-    let _id: i64 = ivec_push(components, id)
-    let ty: i64 = intern_type(st, pos, 11, components)
-    if id != 0 && !contains_number(st.context_key_types, ty) {
-        let _key: i64 = ivec_push(st.context_key_types, ty)
-    }
-    return ty
-}
-
-fn context_key_id(st: CompilerState, ty: i64) -> i64 {
-    if aggregate_kind(st, ty) == 11 {
-        return type_component(st, ty, 1)
-    }
-    return 0
-}
-
-fn key_compatible(st: CompilerState, expected: i64, actual: i64) -> bool {
-    return aggregate_kind(st, expected) == 11 && aggregate_kind(st, actual) == 11 &&
-        type_component(st, expected, 0) == type_component(st, actual, 0) &&
-        (context_key_id(st, expected) == 0 || context_key_id(st, actual) == 0)
 }
 
 fn qualified_name(owner: String, name: String) -> String {
@@ -882,7 +853,7 @@ fn assignable(st: CompilerState, expected: i64, actual: i64) -> bool {
     // not become assignable merely because their sentinel values match.
     if expected == TY_ERROR || actual == TY_ERROR { return true }
     if expected < 0 || actual < 0 { return false }
-    return expected == actual || key_compatible(st, expected, actual) ||
+    return expected == actual ||
         function_compatible(st, expected, actual) || pointer_compatible(st, expected, actual) ||
         managed_ref_compatible(st, expected, actual) || error_member_index(st, expected, actual) >= 0
 }

@@ -198,6 +198,31 @@ class EphemeralProbeMigration(unittest.TestCase):
         self.work = Path(scratch.name)
         self.env = probe_env(self.work)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "musl is selected by the Linux linker")
+    def test_observed_and_probe_links_honor_explicit_musl(self):
+        source = make_fixture(self.work)
+        sysroot = self.work / "empty-sysroot"
+        sysroot.mkdir()
+        env = dict(self.env, KOVA_SYSROOT_DIR=str(sysroot), KOVA_STATIC_TOOLCHAIN_SYSROOT="")
+        expected = "musl link requested but no musl sysroot was found"
+
+        for opt in ("-O0", "-O3"):
+            with self.subTest(opt=opt):
+                result = run(
+                    [COMPILER, "build", source, "--obs-anchors=explicit", "--libc=musl",
+                     opt, "-o", self.work / "observed"],
+                    self.work, env,
+                )
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(expected.encode(), result.stderr)
+
+        result = probe("run", source, "at rfc6_p1_sensitive_anchors::observe capture {count}",
+                       self.work, env, "-O0", "--libc=musl")
+        self.assertEqual(result.returncode, 1, (result.stdout, result.stderr))
+        report = json_stdout(result)
+        self.assertEqual(report["status"], "unavailable", report)
+        self.assertIn(expected, report["data"]["reason"])
+
     def test_parser_admission(self):
         source = make_order_fixture(self.work)
         exact = ("at pkg::order::settle when qty > 100 && (!verified || status != -2) "
@@ -329,6 +354,40 @@ class EphemeralProbeMigration(unittest.TestCase):
         self.assertEqual(missing["data"]["status"], "site_unavailable")
         self.assertEqual(missing["data"]["candidates"], [])
         self.assertIsNone(missing["build_id"])
+
+    def test_resolution_repo_relative_source(self):
+        (self.work / "keel.mod").write_text('{ name: "probe_fixture", paths: ["src"] }\n', encoding="utf-8")
+        source_dir = self.work / "src"
+        source_dir.mkdir()
+        source = make_order_fixture(source_dir)
+        result = probe_result(
+            "run", source, "at pkg.order::settle capture {qty}", self.work, self.env,
+        )
+        self.assert_status_ok(result)
+        self.assertEqual(hit_values(result), [[42], [150], [150], [-(2**63)]])
+
+    def test_resolution_unmapped_import(self):
+        project = self.work / "project"
+        project.mkdir()
+        (project / "keel.mod").write_text('{ name: "probe_fixture", paths: ["."] }\n', encoding="utf-8")
+        source = project / "main.keel"
+        source.write_text(
+            "import x.probe_fixture.{observe}\n"
+            "fn main() { assert_eq(observe(42), 42) }\n",
+            encoding="utf-8",
+        )
+        # Ancestor x imports are outside the project and toolchain mappings.
+        package = self.work / "x" / "probe_fixture"
+        package.mkdir(parents=True)
+        (package / "probe_fixture.keel").write_text(
+            "package x.probe_fixture\npub fn observe(count: i64) -> i64 { return count }\n",
+            encoding="utf-8",
+        )
+        result = probe_result(
+            "run", source, "at x.probe_fixture::observe capture {count}", self.work, self.env,
+        )
+        self.assert_status_ok(result)
+        self.assertEqual(hit_values(result), [[42]])
 
     def test_resolution_same_cgu_ambiguity(self):
         source = self.work / "order.keel"

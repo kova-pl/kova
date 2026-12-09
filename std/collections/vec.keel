@@ -2,7 +2,29 @@
 
 package std.collections
 
+import std.contracts.collections.{spec_slice_range_valid}
+
 extern "C" fn keel_typed_buf_clone_owned(buffer: TypedBuffer) -> TypedBuffer
+
+@no_alloc
+@no_suspend
+extern "C" fn keel_typed_buf_check_unpinned(buffer: TypedBuffer) -> void
+
+@no_alloc
+@no_suspend
+extern "C" fn keel_typed_buf_iter_begin(buffer: TypedBuffer) -> void
+@no_alloc
+@no_suspend
+extern "C" fn keel_typed_buf_iter_end(buffer: TypedBuffer) -> void
+
+@no_alloc
+@no_suspend
+fn vec_push_capacity(count: i64, capacity: i64) -> i64 {
+    let doubled = if capacity <= 0 { 8 } else {
+        if capacity > 4611686018427387903 { count + 1 } else { capacity * 2 }
+    }
+    return if doubled > count { doubled } else { count + 1 }
+}
 
 // Elements live in one aligned contiguous allocation. Growth preserves all
 // initialized elements. With mem scoped to an arena, both the header and its
@@ -56,6 +78,7 @@ impl[T] Vec[T] {
         return Some(Vec[T] { handle: handle })
     }
 
+    @no_alloc
     @no_suspend
     @requires(expr: "self.handle == 0 || (self.handle > 0 && self.handle < 1048576 && buf_alive(self.handle))")
     @ensures(expr: "(self.handle == 0 ==> result == 0) && (self.handle != 0 ==> (result == buf_len(self.handle) && result >= 0))")
@@ -66,6 +89,7 @@ impl[T] Vec[T] {
         return if self.handle == 0 { 0 } else { unsafe { ptr_load[i64](self.handle, 1) } }
     }
 
+    @no_alloc
     @no_suspend
     pub fn capacity(self) -> i64 {
         return unsafe { keel_typed_buf_cap(self.handle) }
@@ -96,12 +120,21 @@ impl[T] Vec[T] {
     @proves(fact: "std.collections.Vec.reserve: capacity_monotonic_and_elements_preserved")
     @complexity(steps: "O(N)_on_realloc", max_allocs: 1)
     pub fn reserve(self, needed: i64) -> void {
+        self.check_unpinned()
         assert_eq(if needed >= 0 { 1 } else { 0 }, 1)
         typed_buffer_reserve(self.handle, needed)
     }
 
     pub fn try_reserve(self, needed: i64) -> bool {
+        self.check_unpinned()
         return unsafe { keel_typed_buf_reserve(self.handle, needed) } != 0
+    }
+
+    /// Reserve backing storage with explicit owner-attributed diagnostics.
+    @no_suspend
+    pub fn reserve_observed(self, needed: i64, observer: CollectionObserver) -> Result[void, CollectionErrorKind] {
+        self.check_unpinned()
+        return reserve_observed_storage(self.handle, needed, contiguous_stride[T](), observer)
     }
 
     /// COL-00 / COL-06: Overflow-checked `reserve_additional(additional)` ensuring
@@ -113,6 +146,7 @@ impl[T] Vec[T] {
     @proves(fact: "std.collections.Vec.reserve_additional: checked_overflow_and_fallible_reservation")
     @complexity(steps: "O(N)_on_realloc", max_allocs: 1)
     pub fn reserve_additional(self, additional: i64) -> Result[void, CollectionErrorKind] {
+        self.check_unpinned()
         if additional < 0 {
             return Err(CollectionErrorKind.IndexOutOfRange)
         }
@@ -130,11 +164,20 @@ impl[T] Vec[T] {
         return Ok(void)
     }
 
+    @no_alloc
     @no_suspend
     fn read(self, index: i64) -> T {
         return unsafe { ptr_load[T](ptr_load[i64](self.handle, 0), index) }
     }
 
+    @no_alloc
+    @no_suspend
+    fn check_unpinned(self) -> void {
+        unsafe { keel_typed_buf_check_unpinned(self.handle) }
+    }
+
+    // The caller must check the pin before writing or hold the mutable range pin.
+    @no_alloc
     @no_suspend
     fn write(self, index: i64, value: T) -> void {
         unsafe { ptr_store[T](ptr_load[i64](self.handle, 0), index, value) }
@@ -147,6 +190,7 @@ impl[T] Vec[T] {
     @proves(fact: "std.collections.Vec.push: initializes_slot_before_set_len_and_preserves_prefix")
     @complexity(steps: "O(1)_amortized", max_allocs: 1)
     pub fn push(self, value: T) -> void {
+        self.check_unpinned()
         let index = self.len()
         if index == self.capacity() {
             let next = if index == 0 { 8 } else { index * 2 }
@@ -165,13 +209,11 @@ impl[T] Vec[T] {
     @proves(fact: "std.collections.Vec.try_push: strong_exception_safety_returns_unconsumed_value_on_oom")
     @complexity(steps: "O(1)_amortized", max_allocs: 1)
     pub fn try_push(self, value: T) -> Result[void, CapacityRejected[T]] {
+        self.check_unpinned()
         let index = self.len()
         let cap = self.capacity()
         if index >= cap {
-            let doubled = if cap <= 0 { 8 } else {
-                if cap > 4611686018427387903 { index + 1 } else { cap * 2 }
-            }
-            let next = if doubled > index { doubled } else { index + 1 }
+            let next = vec_push_capacity(index, cap)
             if unsafe { keel_typed_buf_reserve(self.handle, next) } == 0 {
                 return Err(CapacityRejected[T] {
                     kind: CollectionErrorKind.AllocationFailed,
@@ -184,10 +226,36 @@ impl[T] Vec[T] {
         return Ok(void)
     }
 
+    /// Fallible push that reports an actual growth or rejection to the observer.
+    @no_suspend
+    pub fn try_push_observed(self, value: T, observer: CollectionObserver) -> Result[void, CapacityRejected[T]] {
+        self.check_unpinned()
+        if !observer.enabled() { return self.try_push(value) }
+        let count = self.len()
+        let cap = self.capacity()
+        if count >= cap {
+            let needed = vec_push_capacity(count, cap)
+            self.reserve_observed(needed, observer) catch kind {
+                return Err(CapacityRejected[T] { kind: kind, value: value })
+            }
+        }
+        return self.push_reserved(value)
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn push_reserved_observed(self, value: T, observer: CollectionObserver) -> Result[void, CapacityRejected[T]] {
+        self.check_unpinned()
+        let outcome = self.push_reserved(value)
+        if outcome.is_err() { observer.reject(CollectionResourceOp.CapacityRejected) }
+        return outcome
+    }
+
     /// COL-00 / COL-01 / COL-06 canonical `Vec.push_reserved`:
     /// Strictly prohibits container backing growth (`max_allocs: 0`, zero relocation).
     /// On `len == cap`, preserves logical contents & capacity and returns `value`
     /// unconsumed inside `CapacityRejected[T]`.
+    @no_alloc
     @no_suspend
     @requires(expr: "self.handle > 0 && self.handle < 1048576 && buf_alive(self.handle)")
     @ensures(expr: "buf_alive(self.handle) && buf_cap(self.handle) == old(buf_cap(self.handle)) && buf_frame_range(self.handle, 0, old(buf_len(self.handle)))")
@@ -195,6 +263,7 @@ impl[T] Vec[T] {
     @proves(fact: "std.collections.Vec.push_reserved: zero_alloc_zero_relocation_and_returns_unconsumed_value_when_full")
     @complexity(steps: "O(1)", max_allocs: 0)
     pub fn push_reserved(self, value: T) -> Result[void, CapacityRejected[T]] {
+        self.check_unpinned()
         let index = self.len()
         if index >= self.capacity() {
             return Err(CapacityRejected[T] {
@@ -217,6 +286,7 @@ impl[T] Vec[T] {
     @proves(fact: "std.collections.Vec.insert_reserved: zero_alloc_order_preserving_shift_right_and_unconsumed_value_on_error")
     @complexity(steps: "O(n)", max_allocs: 0)
     pub fn insert_reserved(self, index: i64, value: T) -> Result[void, InsertRejected[T]] {
+        self.check_unpinned()
         let count = self.len()
         if index < 0 || index > count {
             return Err(InsertRejected[T] {
@@ -243,6 +313,7 @@ impl[T] Vec[T] {
     /// COL-00 / COL-06: Fallible growing `insert(index, value)` returning unconsumed
     /// `value` on out-of-range index or allocation failure.
     pub fn insert(self, index: i64, value: T) -> Result[void, InsertRejected[T]] {
+        self.check_unpinned()
         let count = self.len()
         if index < 0 || index > count {
             return Err(InsertRejected[T] {
@@ -273,6 +344,7 @@ impl[T] Vec[T] {
     @proves(fact: "std.collections.Vec.replace: returns_old_owner_without_implicit_drop_or_returns_input_on_oob")
     @complexity(steps: "O(1)", max_allocs: 0)
     pub fn replace(self, index: i64, value: T) -> Result[T, ReplaceRejected[T]] {
+        self.check_unpinned()
         if !self.contains_index(index) {
             return Err(ReplaceRejected[T] {
                 kind: CollectionErrorKind.IndexOutOfRange,
@@ -291,6 +363,7 @@ impl[T] Vec[T] {
     @proves(fact: "std.collections.Vec.pop: never_reads_uninitialized_or_oob_memory_and_never_shrinks")
     @complexity(steps: "O(1)", max_allocs: 0)
     pub fn pop(self) -> Option[T] {
+        self.check_unpinned()
         let len = self.len()
         if len == 0 { return None }
         let value = self.read(len - 1)
@@ -313,6 +386,7 @@ impl[T] Vec[T] {
     @proves(fact: "std.collections.Vec.remove: preserves_prefix_and_shifts_suffix_left_exactly_without_shrinking")
     @complexity(steps: "O(n)", max_allocs: 0)
     pub fn remove(self, index: i64) -> Option[T] {
+        self.check_unpinned()
         let count = self.len()
         if index < 0 || index >= count { return None }
         let value = self.read(index)
@@ -330,6 +404,7 @@ impl[T] Vec[T] {
     @proves(fact: "std.collections.Vec.swap_remove: o1_removal_in_bounds_and_initialized")
     @complexity(steps: "O(1)", max_allocs: 0)
     pub fn swap_remove(self, index: i64) -> Option[T] {
+        self.check_unpinned()
         let count = self.len()
         if index < 0 || index >= count { return None }
         let value = self.read(index)
@@ -348,6 +423,7 @@ impl[T] Vec[T] {
     @proves(fact: "std.collections.Vec.reverse: exact_in_place_element_reversal_and_termination")
     @complexity(steps: "O(n)", max_allocs: 0)
     pub fn reverse(self) -> void {
+        self.check_unpinned()
         let count = self.len()
         let mut left = 0
         let mut right = count - 1
@@ -361,6 +437,7 @@ impl[T] Vec[T] {
     }
 
     pub fn extend(self, other: Vec[T]) -> void {
+        self.check_unpinned()
         let count = other.len()
         let mut index = 0
         while index < count {
@@ -383,6 +460,7 @@ impl[T] Vec[T] {
     /// whose capacity matches `len()`, releasing the oversized backing buffer
     /// (pop/remove/clear never shrink implicitly).
     pub fn shrink_to_fit(self) -> Vec[T] {
+        self.check_unpinned()
         let count = self.len()
         if self.capacity() <= count {
             return self
@@ -395,6 +473,62 @@ impl[T] Vec[T] {
         }
         self.destroy()
         return compact
+    }
+
+    pub fn shrink_to_fit_observed(self, observer: CollectionObserver) -> Vec[T] {
+        self.check_unpinned()
+        if !observer.enabled() { return self.shrink_to_fit() }
+        if self.capacity() <= self.len() { return self }
+        let started = observer.begin()
+        let compact = self.shrink_to_fit()
+        observer.complete(CollectionResourceOp.Compact, started)
+        return compact
+    }
+
+    /// Visit the live elements of a half-open range. The runtime iteration
+    /// pin rejects changes through any Vec alias during the visit.
+    pub fn for_each_range(self, start: i64, end: i64, visit: fn(T) -> void) -> Result[void, CollectionErrorKind] {
+        if !spec_slice_range_valid(self.len(), start, end) {
+            return Err(CollectionErrorKind.IndexOutOfRange)
+        }
+        unsafe { keel_typed_buf_iter_begin(self.handle) }
+        defer unsafe { keel_typed_buf_iter_end(self.handle) }
+        for index in start..end { visit(self.read(index)) }
+        return Ok(void)
+    }
+
+    /// Transform a half-open range in place while pinning it against alias writes.
+    pub fn for_each_range_mut(mut self, start: i64, end: i64, transform: fn(T) -> T) -> Result[void, CollectionErrorKind] {
+        self.check_unpinned()
+        if !spec_slice_range_valid(self.len(), start, end) {
+            return Err(CollectionErrorKind.IndexOutOfRange)
+        }
+        unsafe { keel_typed_buf_iter_begin(self.handle) }
+        defer unsafe { keel_typed_buf_iter_end(self.handle) }
+        for index in start..end { self.write(index, transform(self.read(index))) }
+        return Ok(void)
+    }
+
+    /// Consume the vector from last to first, blocking alias writes during each visit.
+    pub fn into_each(move self, visit: fn(T) -> void) {
+        self.check_unpinned()
+        while let Some(value) = self.pop() {
+            // Pop changes the length, so pin after removing the element.
+            unsafe { keel_typed_buf_iter_begin(self.handle) }
+            visit(value)
+            unsafe { keel_typed_buf_iter_end(self.handle) }
+        }
+        self.destroy()
+    }
+
+    @no_suspend
+    pub fn swap(self, first: i64, second: i64) -> bool {
+        self.check_unpinned()
+        if !self.contains_index(first) || !self.contains_index(second) { return false }
+        let saved = self.read(first)
+        self.write(first, self.read(second))
+        self.write(second, saved)
+        return true
     }
 
     pub fn filter(self, pred: fn(T) -> bool) -> Vec[T] {
@@ -440,6 +574,7 @@ impl[T] Vec[T] {
     }
 
     fn sort_by_callable[F](self, less: F) -> void {
+        self.check_unpinned()
         let count = self.len()
         if count < 2 { return }
         let mut root = count / 2
@@ -480,6 +615,7 @@ impl[T] Vec[T] {
         }
     }
 
+    @no_alloc
     @no_suspend
     fn contains_index(self, index: i64) -> bool {
         // A negative index becomes larger than any valid length.
@@ -503,6 +639,7 @@ impl[T] Vec[T] {
     @proves(fact: "std.collections.Vec.set: in_place_write_preserves_len_and_other_slots")
     @complexity(steps: "O(1)", max_allocs: 0)
     pub fn set(self, index: i64, value: T) -> bool {
+        self.check_unpinned()
         if !self.contains_index(index) { return false }
         self.write(index, value)
         return true
@@ -513,12 +650,14 @@ impl[T] Vec[T] {
     @ensures(expr: "buf_len(self.handle) == 0 && buf_cap(self.handle) == old(buf_cap(self.handle))")
     @complexity(steps: "O(1)", max_allocs: 0)
     pub fn clear(self) -> void {
+        self.check_unpinned()
         unsafe { keel_typed_buf_clear(self.handle) }
     }
 
     /// Explicit element cleanup before resetting length (`COL-00` / `COL-06`),
     /// preserving backing capacity.
     pub fn clear_with(self, cleanup: fn(T) -> void) -> void {
+        self.check_unpinned()
         while let Some(value) = self.pop() {
             cleanup(value)
         }
@@ -531,10 +670,12 @@ impl[T] Vec[T] {
     @proves(fact: "std.collections.Vec.release: consumes_owner_and_frees_backing_once")
     @complexity(steps: "O(1)", max_allocs: 0)
     pub fn release(self) -> void {
+        self.check_unpinned()
         unsafe { keel_typed_buf_destroy(self.handle) }
     }
 
     pub fn release_with(self, cleanup: fn(T) -> void) -> void {
+        self.check_unpinned()
         self.clear_with(cleanup)
         self.release()
     }
@@ -544,9 +685,11 @@ impl[T] Vec[T] {
     @proves(fact: "std.collections.Vec.destroy: single_release_no_double_free")
     @complexity(steps: "O(1)", max_allocs: 0)
     pub fn destroy(self) -> void {
+        self.check_unpinned()
         unsafe { keel_typed_buf_destroy(self.handle) }
     }
 
+    @no_alloc
     @no_suspend
     pub fn index_get(self, index: i64) -> T {
         return self.iter_get(index)
@@ -554,6 +697,7 @@ impl[T] Vec[T] {
 
     @no_suspend
     pub fn index_set(mut self, index: i64, value: T) -> void {
+        self.check_unpinned()
         if !self.contains_index(index) {
             assert_msg(false, "Vec index out of bounds")
             return
@@ -563,6 +707,7 @@ impl[T] Vec[T] {
 
     pub fn iter_len(self) -> i64 { return self.len() }
 
+    @no_alloc
     @no_suspend
     pub fn iter_get(self, index: i64) -> T {
         if !self.contains_index(index) {

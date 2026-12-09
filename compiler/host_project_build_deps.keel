@@ -14,12 +14,13 @@ import opt.package_prelink_plan.{PrelinkConfig, PrelinkObject, PrelinkPackage, p
 import build_engine
 import build_fetch
 import build_script
-import std.collections.{Vec, HashSet}
+import std.collections.{Vec, HashMap, HashSet}
 import std.bytes.{Bytes}
 import std.mem.{malloc, free}
 import std.internal.rt.{keel_buf_free}
 
 import host_project_build_manifest
+import host_project_native_ownership
 
 fn hpb_legacy_sources(root: String, parsed: FetchManifest, sources: Vec[DependencySource]) -> Result[void, String] {
     let lock = read_fetch_lock(path_join(root, "keel.lock")) catch error { return Err(error + "; run kova fetch") }
@@ -66,7 +67,7 @@ fn hpb_needs_sources(manifest: BuildManifest) -> bool {
 }
 
 fn hpb_walk_dependencies(state: HpbDependencyState, root: String, parsed: FetchManifest,
-    git_root: String, fetch: FetchState) -> Result[void, String] {
+    git_root: String, fetch: FetchState, domain: BuildManifest) -> Result[void, String] {
     if state.visiting.len() >= 128 { return Err("dependency graph nesting limit") }
     state.visiting.push(root)
     defer { let _root = state.visiting.pop() }
@@ -76,7 +77,8 @@ fn hpb_walk_dependencies(state: HpbDependencyState, root: String, parsed: FetchM
         let deps = hpb_dependency_group(parsed.manifest, group)
         let mut i = 0
         while i < deps.len() {
-            try hpb_visit_dependency(state, root, deps.index_get(i), label, parsed.git_sources, git_root, fetch)
+            let dep = deps.index_get(i)
+            try hpb_visit_dependency(state, root, domain, parsed.manifest, dep, label, parsed.git_sources, git_root, fetch)
             i += 1
         }
         group += 1
@@ -100,7 +102,8 @@ fn hpb_dependency_files(root: String, dir: String, git: bool, files: Vec[String]
         }
         if hpb_is_dir(path) { try hpb_dependency_files(root, relative, git, files, depth + 1) }
         else if !hpb_is_file(path) { return Err("non-regular dependency tree entry: " + path) }
-        else if git || name == "keel.mod" || name == "mod.kova" || build_text_ends(name, ".keel") || build_text_ends(name, ".kova") {
+        else if git || name == "keel.mod" || name == "mod.kova" || build_text_ends(name, ".keel") ||
+            build_text_ends(name, ".kova") || fetch_native_input(relative) || relative == "native/singletons" {
             files.push(relative)
         }
     }
@@ -124,6 +127,7 @@ fn hpb_dependency_digest(root: String, git: bool) -> Result[String, String] {
         let path = files.index_get(i)
         let data = fs.read_bytes(path, HPB_ARTIFACT_LIMIT) catch { return Err("cannot read dependency file " + path) }
         defer data.destroy()
+        if fetch_native_input(path) { try fetch_check_native_header(data, path) }
         let name_length = path.len
         let data_length = data.len()
         build_append_text(framed, f"{name_length}:" + path + f"{data_length}:")
@@ -133,8 +137,9 @@ fn hpb_dependency_digest(root: String, git: bool) -> Result[String, String] {
     return Ok("blake3-" + build_blake3_bytes(framed))
 }
 
-fn hpb_visit_dependency(state: HpbDependencyState, declaring: String, dep: ManifestDependency,
+fn hpb_visit_dependency(state: HpbDependencyState, declaring: String, domain: BuildManifest, importer: BuildManifest, dep: ManifestDependency,
     group: String, git: Vec[FetchGitSource], git_root: String, fetch: FetchState) -> Result[void, String] {
+    let requester = fetch_requester(importer, dep)
     let mut root = ""
     let mut checkout_root = git_root
     let mut pin: Option[FetchLockEntry] = None
@@ -187,8 +192,7 @@ fn hpb_visit_dependency(state: HpbDependencyState, declaring: String, dep: Manif
     let mut retained = false
     defer { if !retained { build_manifest_destroy(parsed.manifest) } }
     let m = parsed.manifest
-    if m.name != dep.package || (dep.fingerprint != 0 && dep.fingerprint != m.fingerprint) ||
-        !fetch_version_matches(dep.version, m.version) {
+    if m.name != dep.package || (dep.fingerprint != 0 && dep.fingerprint != m.fingerprint) {
         return Err("package identity or version mismatch for " + dep.alias)
     }
     if let Some(locked) = pin {
@@ -196,29 +200,37 @@ fn hpb_visit_dependency(state: HpbDependencyState, declaring: String, dep: Manif
             return Err("Git package identity differs from lockfile pin: " + dep.alias)
         }
     }
+    let compatible = fetch_version_matches(dep.version, m.version)
+    let version = if compatible { m.version } else { dep.version }
+    if m.name == domain.name {
+        return Err(if domain.version != version {
+            fetch_version_conflict(m.name, domain.version, domain.name + " (project root)", version, requester)
+        } else { "conflicting dependency selections for " + m.name })
+    }
     let options = fetch_options_json(dep.options)
     let mut known = false
     let mut i = 0
     while i < state.sources.len() {
         let prior = state.sources.index_get(i)
-        if prior.package == m.name && fetch_family(prior.manifest.version) == fetch_family(m.version) {
+        if prior.package == m.name {
+            if prior.manifest.version != version {
+                return Err(fetch_version_conflict(m.name, prior.manifest.version, prior.requester, version, requester))
+            }
             if prior.root != root || state.options.index_get(i) != options {
                 return Err("conflicting dependency selections for " + m.name)
             }
             known = true
-            if prior.alias == dep.alias { return Ok(void) }
-        }
-        if m.links_native != "" && prior.root != root && prior.manifest.links_native == m.links_native {
-            return Err("duplicate links_native owner: " + m.links_native)
+            if prior.importer == importer.name && prior.alias == dep.alias && compatible { return Ok(void) }
         }
         i += 1
     }
+    if !compatible { return Err("package identity or version mismatch for " + dep.alias) }
     // Consumers precede providers in the source closure and in native link order.
     state.sources.push(DependencySource { root: root, alias: dep.alias, package: m.name, manifest: m,
-        legacy_path_pin: false })
+        legacy_path_pin: false, importer: importer.name, requester: requester })
     state.options.push(options)
     retained = true
-    if !known { try hpb_walk_dependencies(state, root, parsed, checkout_root, fetch) }
+    if !known { try hpb_walk_dependencies(state, root, parsed, checkout_root, fetch, domain) }
     return Ok(void)
 }
 
@@ -237,7 +249,7 @@ fn hpb_load_dependencies(root: String, file: String, parsed: FetchManifest,
     let options = Vec[String].new()
     defer options.destroy()
     let state = HpbDependencyState { sources: sources, visiting: visiting, options: options, workspace: workspace }
-    return hpb_walk_dependencies(state, root, parsed, "", fetch)
+    return hpb_walk_dependencies(state, root, parsed, "", fetch, parsed.manifest)
 }
 
 pub fn host_fetch_project(input: String, options: FetchOptions) -> Result[void, String] {
@@ -487,6 +499,16 @@ fn hpb_execute(project: HpbProject, script: HpbScript, target: i64, skip: i64) -
     return Ok(void)
 }
 
+fn hpb_add_native_input(link: HpbLink, path: String) -> Result[void, String] {
+    let fs = try hpb_open_parent(path)
+    defer fs.destroy()
+    let header = fs.read_range(path_basename(path), 0, 8) catch { return Err("cannot read native link input: " + path) }
+    defer header.destroy()
+    try fetch_check_native_header(header, path)
+    link.objects.push(path)
+    return Ok(void)
+}
+
 fn hpb_prepare_script(project: HpbProject, script: HpbScript, id: i64, link: HpbLink) -> Result[void, String] {
     let step = script.graph.steps.index_get(id)
     let mut i = 0
@@ -518,7 +540,11 @@ fn hpb_prepare_script(project: HpbProject, script: HpbScript, id: i64, link: Hpb
     while i < step.native_sources.len() {
         let native = step.native_sources.index_get(i)
         let path = hpb_input_path(project.root, generated, ScriptInput { path: native.path, producer: native.producer })
-        try hpb_compile_c(path, native.flags, includes, project.root, cache, scratch, link)
+        if fetch_native_input(path) {
+            try hpb_add_native_input(link, path)
+        } else {
+            try hpb_compile_c(path, native.flags, includes, project.root, cache, scratch, link)
+        }
         i += 1
     }
     return Ok(void)
@@ -586,30 +612,32 @@ fn hpb_prelink_digest(path: String) -> Result[String, String] {
     return Ok(build_blake3_bytes(bytes))
 }
 
-fn hpb_prelink_c_objects(name: String, target: String, cache: String, scratch: String,
-                        mut objects: Vec[String], first: i64) -> Result[void, String] {
-    if objects.len() - first < 2 { return Ok(void) }
+struct HpbPrelinkRange { name: String, cache: String, first: i64, end: i64, }
+
+fn hpb_prelink_c_objects(range: HpbPrelinkRange, target: String, objects: Vec[String]) -> Result[String, String] {
     let inputs = Vec[PrelinkObject].new()
     let packages = Vec[PrelinkPackage].new()
     let first_inputs = Vec[String].new()
     let cached = HashSet[String].create()
     defer { inputs.destroy(); packages.destroy(); first_inputs.destroy(); cached.destroy() }
-    for i in first..objects.len() {
+    for i in range.first..range.end {
         let path = objects.index_get(i)
         inputs.push(PrelinkObject { path: path, digest: try hpb_prelink_digest(path) })
     }
-    packages.push(PrelinkPackage { name: name, objects: inputs, active: false })
+    packages.push(PrelinkPackage { name: range.name, objects: inputs, active: false })
     let compiler = try hpb_prelink_digest(unsafe { keel_rt_host_executable() })
     let config = PrelinkConfig {
         target: if target == "" { hpb_host_target() } else { target }, linker: "ld.lld",
-        linker_fingerprint: compiler, cache_dir: cache,
+        linker_fingerprint: compiler, cache_dir: range.cache,
     }
     let plan = plan_package_prelink(config, first_inputs, packages, cached) catch { return Err("cannot plan ELF prelink") }
     defer plan.destroy()
-    let job = plan.jobs.get(0) ?? { return Ok(void) }
+    let job = plan.jobs.get(0) ?? { return Ok("") }
     let expected = hpb_read(job.artifact_path + ".digest", 64) catch { "" }
     let present = hpb_prelink_digest(job.artifact_path) catch { "" }
     if expected == "" || expected != present {
+        let scratch = try hpb_scratch(range.cache)
+        defer hpb_remove_scratch(scratch)
         let temporary = path_join(scratch, "package.ro")
         let arguments = job.partial_link_args(temporary) catch { return Err("cannot prepare ELF prelink arguments") }
         defer arguments.destroy()
@@ -623,14 +651,13 @@ fn hpb_prelink_c_objects(name: String, target: String, cache: String, scratch: S
         }
         try hpb_write(job.artifact_path + ".digest", digest)
     }
-    while objects.len() > first { let _loose = objects.pop() }
-    objects.push(job.artifact_path)
-    return Ok(void)
+    return Ok(job.artifact_path)
 }
 
 fn hpb_prepare_package(project: HpbProject, loaded: Vec[ManifestEntry], target: String, cache: String,
-    testing: bool, dependency: bool, link: HpbLink) -> Result[void, String] {
+    testing: bool, dependency: bool, link: HpbLink) -> Result[i64, String] {
     let root = project.root
+    let mut compiled = 0
     if let Some(input) = try hpb_build_source(root) {
         let script = try hpb_script_new(project, input, target)
         defer hpb_script_destroy(script)
@@ -655,13 +682,21 @@ fn hpb_prepare_package(project: HpbProject, loaded: Vec[ManifestEntry], target: 
                 try hpb_compile_c(sources.index_get(i), flags, includes, root, cache, scratch, link)
                 i += 1
             }
-            if dependency && link.prelink {
-                hpb_prelink_c_objects(project.manifest.name, target, cache, scratch, link.objects, first) catch {}
+            compiled = link.objects.len() - first
+        }
+        let native = path_join(root, "native")
+        let names = try hpb_list(native)
+        defer names.destroy()
+        for name in names {
+            let path = path_join(native, name)
+            if fetch_native_input(name) && manifest_path_valid(name, false, false) && hpb_is_file(path) {
+                if !hpb_native_target(target) { return Err("native inputs require the host target, got " + target) }
+                try hpb_add_native_input(link, path)
             }
         }
     }
     if project.manifest.links_native != "" { try hpb_library(link, project.manifest.links_native) }
-    return Ok(void)
+    return Ok(compiled)
 }
 
 fn hpb_direct_dependency(manifest: BuildManifest, dependency: String) -> bool {
@@ -693,23 +728,21 @@ fn hpb_native_dependencies(project: HpbProject, target: String, cache: String, l
     }
     let dag = build_dag_new()
     defer build_dag_destroy(dag)
-    let owners = Vec[String].new()
-    defer owners.destroy()
-    let own = project.manifest.links_native
-    if own != "" { owners.push(own) }
+    let domains = HashMap[String, String].new()
+    let artifacts = Vec[ManifestEntry].new()
+    let prelinks = Vec[HpbPrelinkRange].new()
+    defer { domains.destroy(); artifacts.destroy(); prelinks.destroy() }
+    try hpb_claim_domains(project, domains)
+    hpb_claim_artifacts(artifacts, project, link.objects, 0)
     let mut i = 0
     while i < roots.len() {
         let root = roots.index_get(i)
         let file = hpb_manifest_file(root)
         let manifest = try hpb_native_manifest(project, root, file)
-        let library = manifest.links_native
         let workspace = try hpb_find_workspace(root)
         defer { if let Some(w) = workspace { workspace_manifest_destroy(w.manifest) } }
         packages.push(hpb_project_cache(hpb_new_project(root, manifest, project.compile), workspace))
-        if library != "" {
-            if hpb_contains(owners, library) { return Err("duplicate links_native owner: " + library) }
-            owners.push(library)
-        }
+        try hpb_claim_domains(packages.index_get(i), domains)
         let _id = build_dag_add(dag, root)
         i += 1
     }
@@ -735,10 +768,34 @@ fn hpb_native_dependencies(project: HpbProject, target: String, cache: String, l
         let id = plan.order.index_get(i)
         if id != all {
             let child = packages.index_get(id)
-            try hpb_prepare_package(child, loaded, target, hpb_cache(child, cache), false, true, link)
+            let first = link.objects.len()
+            let child_cache = hpb_cache(child, cache)
+            let compiled = try hpb_prepare_package(child, loaded, target, child_cache, false, true, link)
+            hpb_claim_artifacts(artifacts, child, link.objects, first)
+            if link.prelink && compiled >= 2 {
+                prelinks.push(HpbPrelinkRange { name: child.manifest.name, cache: child_cache,
+                    first: first, end: first + compiled })
+            }
         }
         i += 1
     }
+    // Partial linking can resolve or discard definitions. Check every original
+    // package input before running the first prelink job.
+    try hpb_check_native_symbols(artifacts)
+    if prelinks.is_empty() { return Ok(void) }
+    let linked = Vec[String].new()
+    defer linked.destroy()
+    let mut next = 0
+    for range in prelinks {
+        let artifact = hpb_prelink_c_objects(range, target, link.objects) catch { "" }
+        if artifact == "" { continue }
+        for j in next..range.first { linked.push(link.objects.index_get(j)) }
+        linked.push(artifact)
+        next = range.end
+    }
+    for j in next..link.objects.len() { linked.push(link.objects.index_get(j)) }
+    link.objects.clear()
+    link.objects.extend(linked)
     return Ok(void)
 }
 
@@ -810,7 +867,7 @@ fn hpb_compile_prerequisite(project: HpbProject, script: HpbScript, id: i64) -> 
     let output = path_join(try hpb_script_generated(project, script), step.output)
     try hpb_mkdir(path_dirname(output))
     let mut link = hpb_new_link()
-    link.musl_libdir = host_native_musl_libdir(step.shared)
+    link.musl_libdir = host_native_musl_libdir(step.shared, project.libc_mode)
     defer hpb_link_destroy(link)
     try hpb_prepare_script(view, script, id, link)
     if project.manifest.links_native != "" { try hpb_library(link, project.manifest.links_native) }
@@ -820,7 +877,7 @@ fn hpb_compile_prerequisite(project: HpbProject, script: HpbScript, id: i64) -> 
     let opt = if step.optimize == "release_small" { 4 }
         else if step.optimize == "release_fast" || step.optimize == "release_safe" { 3 } else { 0 }
     let status = host_link_kir(kir, output, LilBackendOptions {
-        opt_level: opt, libraries: args, verify_llvm: false,
+        libc_mode: project.libc_mode, opt_level: opt, libraries: args, verify_llvm: false,
     }, step.shared, archive)
     if status != 0 || !hpb_is_file(output) { return Err("failed to link build prerequisite " + step.name) }
     return Ok(void)

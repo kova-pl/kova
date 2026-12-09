@@ -1,0 +1,114 @@
+import std.bytes.{ByteBuffer}
+import std.crypto
+import std.encoding.{ByteString, hex_decode, hex_encode_bytes}
+
+type Aead = fn(ByteBuffer, ByteBuffer, ByteBuffer, ByteBuffer) -> Result[ByteBuffer, CryptoErr]
+
+fn decode_hex(text: String) -> Result[ByteBuffer, CryptoErr] {
+    let view = hex_decode(text) catch { return Err(CryptoErr.InvalidArgument) }
+    let bytes = view.to_bytes() catch { return Err(CryptoErr.System) }
+    return Ok(bytes)
+}
+
+fn hex(bytes: ByteBuffer) -> String {
+    return hex_encode_bytes(ByteString.from_bytes(bytes))
+}
+
+fn reject(result: Result[ByteBuffer, CryptoErr], expected: CryptoErr) {
+    match result {
+        Ok(bytes) => {
+            bytes.destroy()
+            assert(false)
+        },
+        Err(err) => { assert_eq(err, expected) },
+    }
+}
+
+fn check_aead(encrypt: Aead, decrypt: Aead, key_hex: String, nonce_hex: String,
+              aad_hex: String, plaintext_hex: String, expected: String) -> Result[void, CryptoErr] {
+    let key = try decode_hex(key_hex)
+    defer key.destroy()
+    let nonce = try decode_hex(nonce_hex)
+    defer nonce.destroy()
+    let aad = try decode_hex(aad_hex)
+    defer aad.destroy()
+    let plaintext = try decode_hex(plaintext_hex)
+    defer plaintext.destroy()
+
+    let sealed = try encrypt(key, nonce, aad, plaintext)
+    defer sealed.destroy()
+    assert_eq(hex(sealed), expected)
+    let opened = try decrypt(key, nonce, aad, sealed)
+    defer opened.destroy()
+    assert(opened.eq(plaintext))
+
+    let empty = try decode_hex("")
+    defer empty.destroy()
+    reject(encrypt(empty, nonce, aad, plaintext), CryptoErr.InvalidArgument)
+    reject(encrypt(key, empty, aad, plaintext), CryptoErr.InvalidArgument)
+    reject(decrypt(key, nonce, aad, empty), CryptoErr.InvalidArgument)
+
+    for buffer in [key, nonce, aad, sealed] {
+        if buffer.len() > 0 {
+            let index = buffer.len() - 1
+            let original = buffer.at(index) ?? 0
+            buffer.set(index, original ^ 1) catch { return Err(CryptoErr.System) }
+            reject(decrypt(key, nonce, aad, sealed), CryptoErr.AuthenticationFailed)
+            buffer.set(index, original) catch { return Err(CryptoErr.System) }
+        }
+    }
+    if plaintext.len() > 0 {
+        let original = sealed.at(0) ?? 0
+        sealed.set(0, original ^ 1) catch { return Err(CryptoErr.System) }
+        reject(decrypt(key, nonce, aad, sealed), CryptoErr.AuthenticationFailed)
+    }
+    return Ok(void)
+}
+
+fn check_sha(input_hex: String, expected384: String, expected512: String) -> Result[void, CryptoErr] {
+    let input = try decode_hex(input_hex)
+    defer input.destroy()
+    let digest384 = try sha384(input)
+    defer digest384.destroy()
+    let digest512 = try sha512(input)
+    defer digest512.destroy()
+    assert_eq(hex(digest384), expected384)
+    assert_eq(hex(digest512), expected512)
+    return Ok(void)
+}
+
+fn run_vectors() -> Result[void, CryptoErr] {
+    try check_aead(seal, open,
+        "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+        "070000004041424344454647", "50515253c0c1c2c3c4c5c6c7",
+        "4c616469657320616e642047656e746c656d656e206f662074686520636c617373206f66202739393a20" +
+        "4966204920636f756c64206f6666657220796f75206f6e6c79206f6e652074697020666f722074686520" +
+        "6675747572652c2073756e73637265656e20776f756c642062652069742e",
+        "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282" +
+        "fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab3" +
+        "24e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b61161ae10b594f09e26a7e902ecbd0600691")
+    let zeros = "0000000000000000000000000000000000000000000000000000000000000000"
+    try check_aead(aes256_gcm_seal, aes256_gcm_open, zeros, "000000000000000000000000", "", "",
+        "530f8afbc74536b9a963b4f1c4cb738b")
+    try check_aead(aes256_gcm_seal, aes256_gcm_open,
+        "feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308",
+        "cafebabefacedbaddecaf888", "feedfacedeadbeeffeedfacedeadbeefabaddad2",
+        "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a72" +
+        "1c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39",
+        "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa" +
+        "8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f66276fc6ece0f4e1768cddf8853bb2d551b")
+    try check_sha("616263", "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7",
+        "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a" +
+        "2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f")
+    return Ok(void)
+}
+
+@test("portable AEAD and SHA-512 family vectors")
+fn portable_vectors() {
+    run_vectors() catch { assert(false) }
+}
+
+fn main() -> i64 {
+    run_vectors() catch { return 1 }
+    return 0
+}

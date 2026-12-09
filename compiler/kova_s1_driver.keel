@@ -5,7 +5,8 @@ import host_codegen_backend
 import direct_aarch64.{DIRECT_AARCH64_LINUX, direct_aarch64_linux_target, direct_aarch64_object}
 import direct_wasm32.{direct_wasm32_object}
 import host_codegen_cache
-import llvm_ir_lower.{LIL_LIBC_MODE, LilBackendOptions, LilBackend, LilInspectOptions, lil_backend_destroy, lil_backend_emit_native_object, lil_backend_inspect_kir_target, lil_backend_last_timing_us, lil_backend_link_wasm_kir_ex}
+import llvm_ir_lower.{LilBackendOptions, LilBackend, LilInspectOptions, lil_backend_destroy, lil_backend_emit_native_object, lil_backend_inspect_kir_target, lil_backend_last_timing_us, lil_backend_link_wasm_kir_ex}
+import llvm_lower_cgu
 import target_abi.{lil_c_native_data_layout}
 import host_project_build
 import host_obs_cli
@@ -20,7 +21,6 @@ import host_test_runner.{
 import host_platform_services
 
 import host_frontend_cache
-import opt.cacheable_env_key.{cacheable_environment_fingerprint}
 import host_noop_fastpath.{host_noop_build}
 
 import runtime_abi
@@ -72,8 +72,9 @@ import std.text.{find_byte_offset, split_vec}
 import kova_s1_frontend
 import kova_s1_codegen
 
-fn stage1_compiler_options(plan: DriverCommandPlan) -> CliOptions {
+fn stage1_compiler_options(frontend: Option[HfcScope], plan: DriverCommandPlan) -> CliOptions {
     let mut opts = default_cli_options(plan.args_start)
+    opts.frontend = frontend
     if !plan.inputs.is_empty() { opts.input = plan.inputs.index_get(0) }
     if plan.output_specified { opts.output = plan.output }
     opts.depfile_path = driver_option(plan, "--emit-depfile") ?? { "" }
@@ -83,11 +84,16 @@ fn stage1_compiler_options(plan: DriverCommandPlan) -> CliOptions {
     opts.object_path = driver_option(plan, "--keep-obj") ?? { "" }
     opts.header_path = if plan.command == "emit-header" { opts.output } else { driver_option(plan, "--emit-c-header") ?? { "" } }
     opts.global_cache_dir = driver_option(plan, "--global-cache-dir") ?? { "" }
+    if let Some(mut scope) = frontend {
+        scope.cache_override = opts.global_cache_dir
+        opts.frontend = Some(scope)
+    }
     opts.graph = driver_option(plan, "--emit-mgr-graph") ?? { "" }
     opts.target = driver_option(plan, "--target") ?? { "" }
     opts.backend = driver_option(plan, "--backend") ?? { "llvm" }
     opts.wasm_bridge_full = driver_option(plan, "--wasm-bridge") == Some("full")
-    opts.workspace = HpbWorkspaceScope { all: driver_has_option(plan, "--workspace"),
+    opts.libc_mode = driver_option(plan, "--libc") ?? ""
+    opts.workspace = HpbWorkspaceScope { libc_mode: opts.libc_mode, all: driver_has_option(plan, "--workspace"),
         packages: driver_option_lines(plan, "-p") + driver_option_lines(plan, "--package") }
     opts.wasm_chunks = driver_option(plan, "--wasm-chunks") ?? { "single" }
     opts.wasm_debug = driver_has_option(plan, "--wasm-debug")
@@ -144,33 +150,41 @@ fn stage1_format_available() -> i64 {
     return 1
 }
 
-fn stage1_dispatch_compiler(plan: DriverCommandPlan) -> i64 {
+fn stage1_dispatch_compiler(frontend: Option[HfcScope], plan: DriverCommandPlan) -> i64 {
+    if plan.command == "build" || plan.command == "run" || plan.command == "test" {
+        let _configured = lil_configured_cgus() catch message {
+            let _written = stage1_stderr("error: " + message + "\n")
+            return 2
+        }
+    }
     if plan.command == "check" {
         if driver_has_option(plan, "--watch") || driver_has_option(plan, "--watch-once") ||
             driver_has_option(plan, "--watch-cycles") || driver_has_option(plan, "--all-targets") || plan.inputs.len() > 1 {
-            return stage1_check_report(plan)
+            return stage1_check_report(frontend, plan)
         }
-        if plan.inputs.len() == 1 && driver_check_is_collection(plan.inputs.index_get(0)) { return stage1_check_report(plan) }
+        if plan.inputs.len() == 1 && driver_check_is_collection(plan.inputs.index_get(0)) { return stage1_check_report(frontend, plan) }
     }
     if plan.command == "test" && driver_has_option(plan, "--json") && !driver_has_option(plan, "--probe") {
         return stage1_special(plan)
     }
-    let opts = stage1_compiler_options(plan)
+    let opts = stage1_compiler_options(frontend, plan)
     defer { unsafe { keel_buf_free(opts.definitions); keel_buf_free(opts.libraries) } }
-    with (LIL_LIBC_MODE: driver_option(plan, "--libc") ?? { "" }) {
-        if stage1_verify_lowering(opts, plan.command == "test") {
-            return stage1_compile_command(plan.command, opts)
-        }
-        return host_noop_build(plan, || { return stage1_compile_command(plan.command, opts) })
+    if stage1_verify_lowering(opts, plan.command == "test") {
+        return stage1_compile_command(plan.command, opts)
     }
+    return host_noop_build(opts.frontend, plan, |active: Option[HfcScope]| {
+        let mut options = opts
+        options.frontend = active
+        return stage1_compile_command(plan.command, options)
+    })
 }
 
-fn stage1_compile_command(command: String, opts: CliOptions) -> i64 {
+fn stage1_compile_command(command: String, mut opts: CliOptions) -> i64 {
     let report = host_begin_build_timings()
     defer host_close_build_timings(report)
-    with (STAGE1_BUILD_TIMINGS: report, LIL_CACHE_SERVICES: hcc_cache_services(), LIL_CACHE_OVERRIDE: opts.global_cache_dir) {
-        return stage1_compile_command_with_timings(command, opts, report)
-    }
+    opts.build_timings = Some(report)
+    opts.backend_cache = Some(hcc_cache_services(opts.frontend))
+    return stage1_compile_command_with_timings(command, opts, report)
 }
 
 fn stage1_compile_command_with_timings(command: String, mut opts: CliOptions, report: HostBuildTimings) -> i64 {
@@ -224,7 +238,7 @@ fn stage1_compile_command_with_timings(command: String, mut opts: CliOptions, re
         }
         return 1
     }
-    if timings != 0 { timing_mark(timings, 1) }
+    if timings != 0 { timing_mark(opts.build_timings, timings, 1) }
     defer host_close_project(project)
     let count = host_project_input_count(project)
     if opts.depfile_path != "" && count != 1 && !opts.help {
@@ -241,7 +255,7 @@ fn stage1_compile_command_with_timings(command: String, mut opts: CliOptions, re
         let input = if count == 1 { host_project_input(project, 0) } else { "" }
         codegen_project = stage1_codegen_project(project)
         if codegen_project == 0 { return 1 }
-        let status = unsafe { hcd_prepare_wasm_split(codegen_project, input, project,
+        let status = unsafe { hcd_prepare_wasm_split(hcb_hooks(), codegen_project, input, project,
             opts.wasm_split_plan, opts.target, flag(opts.apply_plan), flag(opts.dry_run)) }
         if status != 0 { return if status < 0 { 0 } else { status } }
     }
@@ -262,18 +276,19 @@ fn stage1_compile_command_with_timings(command: String, mut opts: CliOptions, re
             if timings != 0 {
                 let now: i64 = unsafe { keel_monotonic_now_ns() }
                 ivec_set(timings, 10, (now - ivec_get(timings, 11)) / 1000)
-                print_timings(timings, opts.json_diagnostics)
+                print_timings(opts.frontend, timings, opts.json_diagnostics)
             }
-            unsafe { host_frontend_end() }
+            unsafe { host_frontend_end(opts.frontend) }
             return batched
         }
     }
     let depfile_targets = Vec[String].new()
     defer depfile_targets.destroy()
-    let mut result = with (STAGE1_WASM_SPLIT: codegen_project, STAGE1_DEPFILE_TARGETS: depfile_targets) {
-        build_engine_execute_project(count, opts.analysis_path != "",
-            |index: i64| { return compile_target(command, opts, project, index, timings) }, stage1_stderr)
-    }
+    opts.wasm_split_project = codegen_project
+    opts.depfile_targets = Some(depfile_targets)
+    let build_options = opts
+    let mut result = build_engine_execute_project(count, opts.analysis_path != "",
+        |index: i64| { return compile_target(command, build_options, project, index, timings) }, stage1_stderr)
     let depfile_sources = if opts.depfile_path == "" { Vec[String].new() } else { host_loaded_sources(project) }
     defer depfile_sources.destroy()
     if timings != 0 {
@@ -284,9 +299,9 @@ fn stage1_compile_command_with_timings(command: String, mut opts: CliOptions, re
             let timing_status: i64 = host_finish_build_timings(report, opts.timings_chrome, format,
                 ivec_get(timings, 10), false, ivec_get(timings, 6), ivec_get(timings, 7), ivec_get(timings, 8),
                 ivec_get(timings, 9), ivec_get(timings, 13), ivec_get(timings, 14))
-            if format == 0 { print_timings(timings, true) }
+            if format == 0 { print_timings(opts.frontend, timings, true) }
             if result == 0 { result = timing_status }
-        } else { print_timings(timings, opts.json_diagnostics) }
+        } else { print_timings(opts.frontend, timings, opts.json_diagnostics) }
     }
     if result == 0 && opts.depfile_path != "" {
         if depfile_targets.len() == 0 {
@@ -297,7 +312,7 @@ fn stage1_compile_command_with_timings(command: String, mut opts: CliOptions, re
             result = DRIVER_USAGE
         }
     }
-    unsafe { host_frontend_end() }
+    unsafe { host_frontend_end(opts.frontend) }
     return result
 }
 
@@ -361,7 +376,7 @@ fn host_test_execute_aggregate(opts: CliOptions, project: i64, plan: TestBatchPl
     let staged = host_test_stage_batch(host_project_cache_dir(project), paths, plan, sources, host_project_modern(project)) catch {
         return -1
     }
-    let libc = context.get(LIL_LIBC_MODE) ?? ""
+    let libc = opts.libc_mode
     let variant = host_test_batch_variant(opts, libc)
     let cached = host_test_cached_image(staged.root, staged.aggregate_path, variant)
     if cached != "" {
@@ -420,8 +435,8 @@ fn host_test_execute_aggregate(opts: CliOptions, project: i64, plan: TestBatchPl
     return 0
 }
 
-fn stage1_check_report(plan: DriverCommandPlan) -> i64 {
-    let opts = stage1_compiler_options(plan)
+fn stage1_check_report(frontend: Option[HfcScope], plan: DriverCommandPlan) -> i64 {
+    let opts = stage1_compiler_options(frontend, plan)
     defer { unsafe { keel_buf_free(opts.definitions); keel_buf_free(opts.libraries) } }
     if opts.target != "" && !wasm_target(opts.target) && !stage1_native_ir_check("check", opts) &&
        (unsafe { keel_llvm_bridge_is_host_target(opts.target) }) == 0 {
@@ -473,8 +488,7 @@ fn stage1_check_source(path: String, opts: CliOptions) -> Result[String, String]
             check().0
         } else {
             let options = frontend_cache_options_key("check-report", opts, project, path)
-            let identity = cacheable_environment_fingerprint("check-source", [options, path])
-            host_frontend_check(project, path, identity, check)
+            host_frontend_check(opts.frontend, project, path, options, check)
         }
         snapshot.append_str(report) catch { return Err("cannot retain check snapshot") }
     }
@@ -483,7 +497,8 @@ fn stage1_check_source(path: String, opts: CliOptions) -> Result[String, String]
 }
 
 fn stage1_check_source_snapshot(path: String, opts: CliOptions, project: i64) -> (String, bool) {
-    let st = st_new(false)
+    let mut st = st_new(false)
+    st.frontend = opts.frontend
     configure_annotation_target_triple(st, opts.target)
     write_state_cell(st.check_only, 1)
     write_state_cell(st.structured_output, flag(!opts.syntax_only))
@@ -491,12 +506,10 @@ fn stage1_check_source_snapshot(path: String, opts: CliOptions, project: i64) ->
     write_state_cell(st.snapshot_schema, 2)
     write_state_cell(st.emit_lints, flag(!opts.syntax_only))
     let starts = ivec_new()
-    let previous_width = unsafe { host_set_pointer_width(configured_pointer_width(st)) }
-    defer { let _width = unsafe { host_set_pointer_width(previous_width) } }
     if load_program(st, path, starts, project) && error_count(st) == 0 {
         if opts.syntax_only { parse_program_syntax(st, starts, false) }
         else {
-            let kir = compile_program_to_kir(st, starts, 0, true)
+            let kir = compile_program_to_kir(st, starts, 0, true, None)
             if kir != "" && stage1_verify_lowering(opts, false) {
                 let emitted = kir_remove_unreachable(kir)
                 if stage1_verify_emitted_kir(st, emitted, path, true) {
@@ -554,18 +567,16 @@ fn stage1_special(plan: DriverCommandPlan) -> i64 {
         return host_test_report(hps_compiler_path(argv.index_get(0)), argv)
     }
     if plan.command == "wasm" || plan.command == "bench" || plan.command == "profile" || plan.command == "debug" {
-        return unsafe { hcd_codegen_tool(keel_argc()) }
+        return unsafe { hcd_codegen_tool(hcb_hooks(), keel_argc()) }
     }
     cli_error("unsupported command " + plan.command)
     return DRIVER_USAGE
 }
 
-fn stage1_compile_target(plan: DriverCommandPlan, project: i64, index: i64) -> i64 {
-    let opts = stage1_compiler_options(plan)
+fn stage1_compile_target(frontend: Option[HfcScope], plan: DriverCommandPlan, project: i64, index: i64) -> i64 {
+    let opts = stage1_compiler_options(frontend, plan)
     defer { unsafe { keel_buf_free(opts.definitions); keel_buf_free(opts.libraries) } }
-    with (LIL_LIBC_MODE: driver_option(plan, "--libc") ?? { "" }) {
-        return compile_target(plan.command, opts, project, index, 0)
-    }
+    return compile_target(plan.command, opts, project, index, 0)
 }
 
 fn stage1_analysis(path: String) -> Result[String, String] {
@@ -621,10 +632,8 @@ fn stage1_worker_analyze(request: HostAnalysisRequest) -> Result[HostAnalysisRes
     defer document.destroy()
     let path = if request.output == "" { request.entry } else { request.output }
     let sink = |text: String| -> i64 { document.push(text); return 0 }
-    let diagnostics = stage1_frontend(|| {
-        return host_analysis_scope(sink, || {
-            return stage1_check_analysis(request.entry, project, request.target, request.filter, path)
-        })
+    let diagnostics = stage1_frontend(|_frontend: HfcScope| {
+        return stage1_check_analysis_with_sink(request.entry, project, request.target, request.filter, path, Some(sink))
     })
     return Ok(HostAnalysisResult { document: document.get(0) ?? { "" }, diagnostics: diagnostics })
 }

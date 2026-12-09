@@ -35,6 +35,8 @@
 
 #include "keel/runtime/rt_stackless.h"
 #include "keel/runtime/rt_io.h"
+#include "keel/runtime/rt_keel_abi.h"
+#include "keel/runtime/rt_types.h"
 
 #include <inttypes.h>
 #include <stdarg.h>
@@ -51,9 +53,6 @@
 #include <unistd.h>
 #endif
 
-int64_t keel_vthread_local_create(int64_t max_tasks);
-int64_t keel_vthread_spawn_native(int64_t manager, void (*fn)(void*), void* arg);
-void keel_vthread_destroy(int64_t manager);
 uint64_t keel_monotonic_now_ns(void);
 
 static void require(bool condition, const char* message, ...) {
@@ -544,6 +543,42 @@ static void test_scheduler_destroy_cancels_channel_wait(void) {
             "canceling a channel wait must release the task frame slab");
 }
 
+typedef struct {
+    int64_t id;
+    bool inherited;
+} task_local_probe_t;
+
+static void* stackless_task_local_probe(void* arg) {
+    const task_local_probe_t* probe = arg;
+    keel_str_t value;
+    const int64_t address = (int64_t)(intptr_t)&value;
+    require(keel_task_local_get(probe->id, address) == probe->inherited, "stackless snapshot visibility");
+    if (probe->inherited) require(keel_str_eq(value, keel_str_from_static("parent", 6)), "inherited value");
+    value = keel_str_from_static("child", 5);
+    const int64_t binding = keel_task_local_push(probe->id, address);
+    require(keel_task_local_get(probe->id, address), "stackless binding");
+    require(keel_str_eq(value, keel_str_from_static("child", 5)), "stackless child value");
+    keel_task_local_pop(binding);
+    return NULL;
+}
+
+static void test_stackless_task_local_snapshot(void) {
+    keel_sl_sched_t* sched = keel_sl_sched_create_local(2);
+    require(sched != NULL, "stackless scheduler for task locals");
+    const int64_t id = keel_task_local_create();
+    keel_str_t value = keel_str_from_static("parent", 6);
+    const int64_t address = (int64_t)(intptr_t)&value;
+    task_local_probe_t first = {id, true};
+    task_local_probe_t second = {id, false};
+    const int64_t binding = keel_task_local_push(id, address);
+    require(keel_sl_sched_spawn(sched, stackless_task_local_probe, &first) == KEEL_SPAWN_OK, "bound spawn");
+    keel_task_local_pop(binding);
+    require(keel_sl_sched_spawn(sched, stackless_task_local_probe, &second) == KEEL_SPAWN_OK, "unbound spawn");
+    require(keel_sl_sched_wait_idle(sched, 0), "stackless task-local children drained");
+    require(!keel_task_local_get(id, address), "stackless child bindings did not escape");
+    keel_sl_sched_destroy(sched);
+}
+
 static void test_negative_sleep_status(void) {
     require(keel_sl_sleep_try(-1) == KEEL_IO_OTHER,
             "negative sleep try must return KEEL_IO_OTHER");
@@ -972,9 +1007,8 @@ static void test_conservative_fallback(char* compiler) {
             "fallback scopes ok",
             "package fallback_scopes\n"
             "import std.mem.{ArenaMgr}\n"
-            "import std.task.{TaskMgr, SpawnErr}\n"
+            "import std.task.{Local, TaskMgr, SpawnErr}\n"
             "extern \"c\" fn keel_sl_stats_spawned() -> i64\n"
-            "const REQUEST: Key[i64] = Key[i64] {}\n"
             "struct Box { value: i64 }\n"
             "fn scoped(arena: ArenaMgr) -> i64 {\n"
             "    let value = with (mem: arena) {\n"
@@ -990,10 +1024,9 @@ static void test_conservative_fallback(char* compiler) {
             "        let arena = ArenaMgr.create(4096)\n"
             "        defer arena.destroy()\n"
             "        let mem_value = scoped(arena)\n"
-            "        let ctx_value = with (REQUEST: 5) {\n"
-            "            context.get(REQUEST) ?? 0\n"
-            "        }\n"
-            "        assert_eq(mem_value + ctx_value, 12)\n"
+            "        let request = Local[i64].create()\n"
+            "        let request_value = request.with(5, || { return request.get_or(0) })\n"
+            "        assert_eq(mem_value + request_value, 12)\n"
             "    }) catch { assert_eq(0, 1) }\n"
             "    assert_eq(if mgr.join(0) { 1 } else { 0 }, 1)\n"
             "    assert_eq(unsafe { keel_sl_stats_spawned() }, 0)\n"
@@ -1118,6 +1151,7 @@ int main(int argc, char** argv) {
     test_scheduler_destroy_releases_parked_task();
     test_scheduler_destroy_drains_ready_and_timer_tasks();
     test_scheduler_destroy_cancels_channel_wait();
+    test_stackless_task_local_snapshot();
     test_negative_sleep_status();
     test_manager_destroy_drains_native_tasks();
     test_scheduler_sleep_boundaries();

@@ -150,10 +150,13 @@ pub struct HacCoroFrame {
 }
 fn hac_virtual_file(path: String, input: String, root: String, prefix: String) -> String {
     if hac_obs_virtual_path(path) { return path }
-    let absolute = hps_canonical(hpb_absolute(path_dirname(input), path))
-    if starts_with(absolute, path_join(root, "")) && absolute.len > path_join(root, "").len {
-        let virtual = path_join(prefix, str_slice(absolute, path_join(root, "").len, absolute.len))
-        if hac_obs_virtual_path(virtual) { return virtual }
+    let real_root = host_root_path(root)
+    let absolute = host_root_path(hpb_absolute(path_dirname(input), path))
+    if let Some(suffix) = hac_path_suffix(real_root, absolute) {
+        if suffix != "" {
+            let virtual = path_join(prefix, suffix)
+            if hac_obs_virtual_path(virtual) { return virtual }
+        }
     }
     return path_join(prefix, path_basename(path))
 }
@@ -185,7 +188,8 @@ pub fn hac_obs_extract(snapshot: String, root: String, input: String, build_id: 
             hac_u32(anchor, "line") ?? { 0 }))
     }
     for frame in frames {
-        let mut file = hac_virtual_file(if frame.file == "" { input } else { frame.file }, input, root, prefix)
+        let source = if frame.file == "" { input } else { hpb_absolute(root, frame.file) }
+        let mut file = hac_virtual_file(source, input, root, prefix)
         let mut line = frame.line
         let mut symbol = frame.symbol
         let specialization = frame.generic_specialization
@@ -777,7 +781,7 @@ pub fn hac_probe_symbols_destroy(symbols: Vec[HacProbeSymbol]) {
 fn hac_probe_file(input: String, file: String) -> String {
     return hps_canonical(hpb_absolute(path_dirname(input), file))
 }
-pub fn hac_probe_bind(kir: String, input: String, snapshot: String, target: String) -> Vec[HacProbeSymbol] {
+pub fn hac_probe_bind(kir: String, input: String, root: String, snapshot: String, target: String) -> Vec[HacProbeSymbol] {
     let bound = Vec[HacProbeSymbol].new()
     let declarations = hps_gov_array(snapshot, "symbols")
     defer declarations.destroy()
@@ -787,7 +791,20 @@ pub fn hac_probe_bind(kir: String, input: String, snapshot: String, target: Stri
     }
     if declaration == "" { return bound }
     let name = hac_text(declaration, "name")
-    let file = hac_probe_file(input, hac_text(declaration, "file"))
+    let display = hac_text(declaration, "file")
+    let file = hac_probe_file(input, display)
+    let sources = hps_gov_array(snapshot, "files")
+    defer sources.destroy()
+    let mut kir_file = ""
+    for row in sources {
+        if hac_text(row, "path") == display { kir_file = hac_text(row, "kir_path"); break }
+    }
+    if kir_file == "" {
+        let mappings = hac_source_mappings(0, root, host_std_root())
+        defer mappings.destroy()
+        let virtual = hac_virtualize_path(mappings, file)
+        kir_file = if starts_with(virtual, "@project/") { str_slice(virtual, 9, virtual.len) } else { virtual }
+    }
     let line = hac_u32(declaration, "line") ?? { 0 }
     let key = blake3_hex(kir)
     let lines = hpb_lines(kir)
@@ -821,7 +838,7 @@ pub fn hac_probe_bind(kir: String, input: String, snapshot: String, target: Stri
                 defer parts.destroy()
                 let symbol = parts.get(1) ?? { "" }
                 let path = paths.get(file_id) ?? { "" }
-                if path != "" && hac_probe_file(input, path) == file &&
+                if path != "" && (path == kir_file || hac_probe_file(input, path) == file) &&
                     (symbol == name || symbol == target || location == line) {
                     bound.push(HacProbeSymbol { qualified_name: target, symbol: symbol, cgu_key: key, site_id: 0,
                         fields: hac_probe_bind_fields(parts, symbol, types, declarations) })
@@ -930,11 +947,14 @@ pub fn hac_probe_report(recorder: HacProbeRecorder, build_id: String, start: u64
 // command. The callbacks borrow all request data and fill caller-owned output.
 pub struct HacObservedLink {
     pub kir: String, pub output: String, pub object: String, pub opt_level: i64,
-    pub libraries: String, pub self_link: bool, pub release_symbols: bool,
+    pub libraries: String, pub libc_mode: String, pub self_link: bool, pub release_symbols: bool,
 }
 pub struct HacProbeCompile {
     pub kir: String, pub object: String, pub site: HacProbeSite,
     pub spec: HacProbeSpec, pub fields: Vec[HacProbeField],
+}
+pub struct HacProbeLink {
+    pub object: String, pub output: String, pub libraries: String, pub libc_mode: String,
 }
 pub struct HacBackend {
     // Verify LLVM, compile the object, link the output, then return frame
@@ -942,13 +962,9 @@ pub struct HacBackend {
     pub observed_link: fn(HacObservedLink, Vec[HacCoroFrame]) -> Result[void, String],
     // Instrument only the selected function, at -O0 with CGU caching disabled.
     pub probe_compile: fn(HacProbeCompile) -> Result[void, String],
-    pub probe_link: fn(String, String, String) -> Result[void, String],
+    pub probe_link: fn(HacProbeLink) -> Result[void, String],
     // Optional build ID decoder for executable formats outside ELF and Mach-O.
     pub build_id: Option[fn(String) -> String],
-}
-const HAC_BACKEND: Key[HacBackend] = Key[HacBackend] {}
-pub fn hac_with_backend[T](backend: HacBackend, body: fn() -> T) -> T {
-    with (HAC_BACKEND: backend) { return body() }
 }
 fn hac_native_libraries(libraries: String) -> String {
     if host_os() != "linux" { return libraries }
@@ -1003,8 +1019,7 @@ pub fn hac_observed_finish(request: HcdObservedRequest, build_id: String, frames
     return Ok(result)
 }
 // HcdHooks.observed_build. The public driver validates --obs-anchors.
-pub fn hac_observed_build(request: HcdObservedRequest) -> Result[i64, String] {
-    let backend = context.get(HAC_BACKEND) ?? { return Err("observed linking requires a frame-evidence adapter") }
+pub fn hac_observed_build(backend: HacBackend, request: HcdObservedRequest) -> Result[i64, String] {
     let link = backend.observed_link
     let scratch = if request.keep_object == "" { hcd_scratch_dir("keel-observed-") } else { "" }
     if scratch == "" && request.keep_object == "" { return Err("cannot create observed build scratch directory") }
@@ -1015,7 +1030,7 @@ pub fn hac_observed_build(request: HcdObservedRequest) -> Result[i64, String] {
     let object = if request.keep_object == "" { path_join(scratch, "program.o") } else { request.keep_object }
     try link(HacObservedLink { kir: request.kir, output: request.output, object: object,
         opt_level: request.opt_level, self_link: request.self_link, libraries: hac_native_libraries(request.libraries),
-        release_symbols: request.release_symbols }, frames)
+        libc_mode: request.libc_mode, release_symbols: request.release_symbols }, frames)
     let id = try hac_executable_id(request.output, backend, true)
     return hac_observed_finish(request, id, frames)
 }
@@ -1085,7 +1100,7 @@ fn hac_probe_prepare(request: HcdProbeRequest, backend: HacBackend, spec: HacPro
     return hac_probe_store(request.root, shadow, bytes)
 }
 fn hac_probe_execute(request: HcdProbeRequest, spec: HacProbeSpec, backend: HacBackend) -> Result[i64, String] {
-    let bound = hac_probe_bind(request.kir, request.input, request.snapshot, spec.target)
+    let bound = hac_probe_bind(request.kir, request.input, request.root, request.snapshot, spec.target)
     defer hac_probe_symbols_destroy(bound)
     let resolution = hac_probe_resolve(spec, request.snapshot, bound)
     defer resolution.candidates.destroy()
@@ -1107,7 +1122,8 @@ fn hac_probe_execute(request: HcdProbeRequest, spec: HacProbeSpec, backend: HacB
     let hits = path_join(scratch, "hits")
     try hac_probe_prepare(request, backend, spec, shadow, bound.index_get(0), object)
     let link = backend.probe_link
-    try link(hac_probe_object_path(shadow), program, hac_native_libraries(request.libraries))
+    try link(HacProbeLink { object: hac_probe_object_path(shadow), output: program,
+        libraries: hac_native_libraries(request.libraries), libc_mode: request.libc_mode })
     let child = try hcd_probe_execute(request, program, hits)
     let start = builtin.lossy_to[u64](child.start_ns)
     let end = builtin.lossy_to[u64](child.end_ns)
@@ -1123,16 +1139,12 @@ fn hac_probe_execute(request: HcdProbeRequest, spec: HacProbeSpec, backend: HacB
     return Ok(process.exit_code)
 }
 // HcdHooks.run_probe. The public driver validates -O0 and input count.
-pub fn hac_run_probe(request: HcdProbeRequest) -> i64 {
+pub fn hac_run_probe(backend: HacBackend, request: HcdProbeRequest) -> i64 {
     let Some(spec) = hac_probe_parse(request.probe) else {
         hac_probe_status("denied", "{\"reason\":\"invalid probe specification\"}")
         return 2
     }
     defer hac_probe_spec_destroy(spec)
-    let backend = context.get(HAC_BACKEND) ?? {
-        hac_probe_status("unavailable", "{\"reason\":\"ephemeral probe instrumentation is unavailable\"}")
-        return 1
-    }
     return hac_probe_execute(request, spec, backend) catch error {
         hac_probe_status("unavailable", "{\"reason\":" + hdd_json_string(error) + "}")
         1

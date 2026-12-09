@@ -180,6 +180,9 @@ void* keel_evidence_task_current(void);
 void keel_evidence_ctx_push(keel_evidence_frame_t* frame, keel_cleanup_node_t* cleanup,
                             keel_ctx_evidence_t* entry);
 void keel_evidence_ctx_pop(keel_evidence_frame_t* frame, keel_cleanup_node_t* cleanup);
+const void* keel_evidence_manager_get(uint64_t slot);
+/* Reserved source-site identities emitted for compiler-owned evidence. */
+const void* keel_evidence_compiler_get(uint64_t site);
 
 typedef enum {
     KEEL_SHUTDOWN_CLOSE_ADMISSION = 1,
@@ -291,9 +294,6 @@ void keel_rt_reset_fatal_packet_for_test(void);
 
 void keel_rt_domain_boot(void);
 void keel_rt_domain_shutdown(void);
-void keel_ctx_push(uint64_t type_id, const void* ptr);
-void keel_ctx_pop(uint64_t type_id);
-const void* keel_ctx_get(uint64_t type_id);
 
 void keel_rt_enter_shared_write_lock(void);
 void keel_rt_exit_shared_write_lock(void);

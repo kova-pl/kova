@@ -3,6 +3,19 @@
 #endif
 #include "rt_mem_internal.h"
 
+static KEEL_RT_ATOMIC(uint64_t) last_resource_incarnation;
+
+KEEL_WASM_ABI uint64_t keel_resource_next_incarnation(void) {
+    uint64_t last = keel_rt_atomic_load(&last_resource_incarnation, memory_order_relaxed);
+    do {
+        if (last == UINT64_MAX) {
+            keel_trap(KEEL_RT_TRAP_TEXT("resource incarnation counter exhausted"));
+        }
+    } while (!keel_rt_atomic_cas_weak(&last_resource_incarnation, &last, last + 1,
+                                     memory_order_relaxed, memory_order_relaxed));
+    return last + 1;
+}
+
 #if defined(KEEL_NATIVE_ARENA_OBS) && !defined(__APPLE__) && !defined(_WIN32)
 #if defined(__GLIBC__)
 #include <execinfo.h>

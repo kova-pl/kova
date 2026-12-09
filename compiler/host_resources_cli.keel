@@ -11,7 +11,6 @@ import arg_governor.g03_pressure_sampler.{g03_compute_effective_cpu_capacity_mil
 import arg_governor.g13_status_explain.{g13_format_local_resources_json}
 import arg_governor.g15_acceptance_gate.{g15_local_test_job_limit}
 import std.collections.{Vec}
-import std.math.{min_i64, max_i64}
 import std.process.{Cmd, env_get}
 import std.text.{contains, parse_i64, split_vec, split_once, starts_with, trim}
 
@@ -60,8 +59,17 @@ fn resources_counter(text: String, label: String, suffix: String) -> i64 {
     return ARG_METRIC_UNSUPPORTED
 }
 
+// The bootstrap compiler builds this module before it can use std.math's LLVM bitcasts.
+fn resources_min(a: i64, b: i64) -> i64 {
+    return if a < b { a } else { b }
+}
+
+fn resources_max(a: i64, b: i64) -> i64 {
+    return if a > b { a } else { b }
+}
+
 fn resources_tighten(value: i64, limit: i64) -> i64 {
-    return if value < 0 { limit } else { min_i64(value, limit) }
+    return if value < 0 { limit } else { resources_min(value, limit) }
 }
 
 fn resources_linux() -> ResourceHostSample {
@@ -94,13 +102,13 @@ fn resources_linux() -> ResourceHostSample {
             let (limit, period) = parts
             let cap = resources_number(limit)
             let window = resources_number(period)
-            if cap > 0 && window > 0 { quota = resources_tighten(quota, max_i64(1, cap * 1000 / window)) }
+            if cap > 0 && window > 0 { quota = resources_tighten(quota, resources_max(1, cap * 1000 / window)) }
         }
         let limit = resources_number(resources_read_linux(directory + "/memory.max"))
         if limit >= 0 {
             sample.total_bytes = resources_tighten(sample.total_bytes, limit)
             let used = resources_number(resources_read_linux(directory + "/memory.current"))
-            if used >= 0 { sample.available_bytes = resources_tighten(sample.available_bytes, max_i64(0, limit - used)) }
+            if used >= 0 { sample.available_bytes = resources_tighten(sample.available_bytes, resources_max(0, limit - used)) }
         }
         if directory == root { break }
         directory = path_dirname(directory)
@@ -123,7 +131,7 @@ fn resources_macos() -> ResourceHostSample {
         cpu_milli: if cpus > 0 { cpus * 1000 } else { ARG_METRIC_UNSUPPORTED },
         total_bytes: total,
         available_bytes: if page > 0 && free_pages >= 0 && inactive_pages >= 0 {
-            min_i64(total, (free_pages + inactive_pages) * page)
+            resources_min(total, (free_pages + inactive_pages) * page)
         } else { ARG_METRIC_UNSUPPORTED },
     }
 }
@@ -164,7 +172,7 @@ pub fn host_resources_cli(args: Vec[String], out: fn(String) -> bool, err: fn(St
         else { resources_unknown_host() }
     let max_jobs = resources_number(env_get("KOVA_MAX_JOBS") ?? { "" })
     let policy = g01_synthesize_effective_policy(
-        if sample.cpu_milli > 0 { sample.cpu_milli } else { 1000 }, max_i64(0, sample.total_bytes), false, false,
+        if sample.cpu_milli > 0 { sample.cpu_milli } else { 1000 }, resources_max(0, sample.total_bytes), false, false,
         UserGlobalPolicyInput {
             schema_version: ARG_PROTOCOL_SCHEMA_V1, root_mode: GOV_MODE_ADAPTIVE, profile: PROF_BALANCED,
             has_custom_target_util: false, custom_target_util_milli: 0, user_max_cpu_milli: 0,
@@ -178,7 +186,7 @@ pub fn host_resources_cli(args: Vec[String], out: fn(String) -> bool, err: fn(St
             outer_jobserver_cpu_milli: 0,
         }, 1,
     )
-    let test_memory = min_i64(policy.effective_mem_ceiling_bytes, max_i64(0, sample.available_bytes - policy.host_reserve_bytes))
+    let test_memory = resources_min(policy.effective_mem_ceiling_bytes, resources_max(0, sample.available_bytes - policy.host_reserve_bytes))
     let jobs = g15_local_test_job_limit(sample.cpu_milli, sample.available_bytes, policy.effective_session_cpu_milli, test_memory)
     let report = if option == "--json" {
         g13_format_local_resources_json(os, sample.cpu_milli, sample.total_bytes, sample.available_bytes, policy, test_memory, jobs)

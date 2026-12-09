@@ -189,6 +189,30 @@ impl[T] SlotMap[T] {
         return self.make_key(index, builtin.bitcast[u64](self.generations.index_get(index)))
     }
 
+    @no_suspend
+    pub fn insert_observed(self, value: T, observer: CollectionObserver) -> Result[SlotKey, CapacityRejected[T]] {
+        if self.free.len() == 0 {
+            let index = self.values.len()
+            if index >= 4294967296 {
+                observer.reject(CollectionResourceOp.CapacityRejected)
+                return Err(CapacityRejected[T] { kind: CollectionErrorKind.CapacityExceeded, value: value })
+            }
+            let target = if index == 0 && self.values.capacity() == 0 { 8 } else { index + 1 }
+            self.reserve_fresh_observed(target, observer) catch kind {
+                return Err(CapacityRejected[T] { kind: kind, value: value })
+            }
+        }
+        return self.insert_reserved(value)
+    }
+
+    @no_suspend
+    fn reserve_fresh_observed(self, target: i64, observer: CollectionObserver) -> Result[void, CollectionErrorKind] {
+        try self.values.reserve_observed(target, observer)
+        try self.generations.reserve_observed(target, observer)
+        try self.occupied.reserve_observed(target, observer)
+        return Ok(void)
+    }
+
     /// COL-00 / COL-14 `insert_reserved`: inserts into a free slot or pre-reserved
     /// backing slot strictly without allocating (`max_allocs: 0`). Returns unconsumed
     /// `value` if capacity or 32-bit handle space is full.
@@ -212,6 +236,13 @@ impl[T] SlotMap[T] {
         self.occupied.push_reserved(1) catch {}
         store_word(self.state.raw(), 0, self.len() + 1)
         return Ok(self.make_key(index, 1))
+    }
+
+    @no_suspend
+    pub fn insert_reserved_observed(self, value: T, observer: CollectionObserver) -> Result[SlotKey, CapacityRejected[T]] {
+        let outcome = self.insert_reserved(value)
+        if outcome.is_err() { observer.reject(CollectionResourceOp.CapacityRejected) }
+        return outcome
     }
 
     // Resolve a live index when walking an internal index-linked structure.
@@ -284,14 +315,52 @@ impl[T] SlotMap[T] {
         if !self.valid(key) {
             return None
         }
-        let value = self.values.index_get(key.index)
         self.free.reserve(self.free.len() + 1)
-        let _ = self.occupied.set(key.index, 0)
-        if self.bump(key.index) {
-            self.free.push(key.index)
+        return Some(self.remove_live(key.index))
+    }
+
+    @no_suspend
+    fn remove_live(self, index: i64) -> T {
+        let value = self.values.index_get(index)
+        let _ = self.occupied.set(index, 0)
+        if self.bump(index) {
+            self.free.push(index)
         }
         store_word(self.state.raw(), 0, self.len() - 1)
-        return Some(value)
+        return value
+    }
+
+    @no_suspend
+    pub fn get_observed(self, key: SlotKey, observer: CollectionObserver) -> Option[T] {
+        if !self.valid(key) {
+            observer.reject(CollectionResourceOp.StaleHandleRejected)
+            return None
+        }
+        return Some(self.values.index_get(key.index))
+    }
+
+    @no_suspend
+    pub fn remove_observed(self, key: SlotKey, observer: CollectionObserver) -> Result[Option[T], CollectionErrorKind] {
+        if !self.valid(key) {
+            observer.reject(CollectionResourceOp.StaleHandleRejected)
+            return Ok(None)
+        }
+        try self.free.reserve_observed(self.free.len() + 1, observer)
+        return Ok(Some(self.remove_live(key.index)))
+    }
+
+    @no_suspend
+    pub fn replace_observed(self, key: SlotKey, value: T, observer: CollectionObserver) -> Result[T, ReplaceRejected[T]] {
+        let outcome = self.replace(key, value)
+        if outcome.is_err() { observer.reject(CollectionResourceOp.StaleHandleRejected) }
+        return outcome
+    }
+
+    @no_suspend
+    pub fn set_observed(self, key: SlotKey, value: T, observer: CollectionObserver) -> bool {
+        let updated = self.set(key, value)
+        if !updated { observer.reject(CollectionResourceOp.StaleHandleRejected) }
+        return updated
     }
 
     pub fn clear(self) -> void {

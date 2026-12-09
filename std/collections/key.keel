@@ -1,0 +1,87 @@
+//! Effect-checked key adapters and per-map hash seed.
+
+package std.collections
+
+import std.contracts.collections.{
+    KeyDependencies, spec_eq_laws, spec_hash_eq_law, spec_key_dependencies_stable,
+}
+
+pub struct HashSeed {
+    bits: i64,
+}
+
+impl HashSeed {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn from_bits(bits: i64) -> HashSeed { return HashSeed { bits: bits } }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn mix(self, hash: i64) -> i64 {
+        return unsafe { keel_collection_mix_hash(hash ^ self.bits) }
+    }
+}
+
+/// Custom key methods on this path must carry all three effect guarantees.
+/// Implementations must also satisfy the algebraic laws in std.contracts.collections.
+pub trait StableHashKey {
+    @pure
+    @no_alloc
+    @no_suspend
+    fn stable_hash(self) -> i64
+
+    @pure
+    @no_alloc
+    @no_suspend
+    fn stable_equal(self, other: Self) -> bool
+}
+
+/// Captures a key whose comparison and hashing inputs are immutable values.
+/// The dependency declaration describes the data actually used by the methods.
+pub struct StableKey[T] {
+    item: T,
+}
+
+impl[T] StableKey[T] {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn try_create(item: T, dependencies: KeyDependencies) -> Result[StableKey[T], CollectionErrorKind] {
+        if !spec_key_dependencies_stable(dependencies) {
+            return Err(CollectionErrorKind.UnsupportedCapability)
+        }
+        return Ok(StableKey[T] { item: item })
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn value(self) -> T { return self.item }
+}
+
+impl[T: StableHashKey] HashKey for StableKey[T] {
+    @pure
+    @no_alloc
+    @no_suspend
+    fn hash(self) -> i64 { return self.item.stable_hash() }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    fn equal(self, other: StableKey[T]) -> bool {
+        return self.item.stable_equal(other.item)
+    }
+}
+
+/// Samples the actual equality and hash implementations. Check each ordered
+/// triple of a representative domain, including distinct equal keys.
+pub fn hash_key_laws[T: HashKey](a: T, b: T, c: T, seed: HashSeed) -> bool {
+    let equal = a.equal(b)
+    let a_hash = a.hash()
+    let b_hash = b.hash()
+    return spec_eq_laws(a.equal(a), equal, b.equal(a), b.equal(c), a.equal(c)) &&
+        spec_hash_eq_law(equal, a_hash, b_hash) &&
+        spec_hash_eq_law(equal, seed.mix(a_hash), seed.mix(b_hash))
+}

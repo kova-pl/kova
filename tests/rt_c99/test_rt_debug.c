@@ -407,17 +407,18 @@ typedef struct {
 
 static int64_t trap_with_evidence(void* arg) {
     evidence_probe_t* probe = arg;
-    evidence_binding_t mem, err, task, ctx;
+    evidence_binding_t mem, err, task, ctx, nested;
     keel_error_manager_t manager = {inspect_trap, &probe->inner};
     keel_ctx_evidence_t entry = {7, &probe->inner_value};
     keel_evidence_mem_push(&mem.frame, &mem.cleanup, &probe->inner_value);
     keel_evidence_err_push(&err.frame, &err.cleanup, &manager);
     keel_evidence_task_push(&task.frame, &task.cleanup, &probe->inner_value);
     keel_evidence_ctx_push(&ctx.frame, &ctx.cleanup, &entry);
-    keel_ctx_push(8, &probe->inner_value);
+    keel_ctx_evidence_t nested_entry = {8, &probe->inner_value};
+    keel_evidence_ctx_push(&nested.frame, &nested.cleanup, &nested_entry);
     keel_mem_push(NULL);
     require(!keel_mem_current() && keel_evidence_task_current() == &probe->inner_value &&
-            keel_ctx_get(7) == &probe->inner_value && keel_ctx_get(8) == &probe->inner_value,
+            keel_evidence_manager_get(7) == &probe->inner_value && keel_evidence_manager_get(8) == &probe->inner_value,
             "inner evidence did not shadow the outer scope");
     return trap_from_local_message(NULL);
 }
@@ -434,13 +435,13 @@ static void test_evidence_frames(void) {
 #endif
     for (unsigned repeat = 0; repeat < 3; ++repeat) {
         for (unsigned i = 0; i < depth; ++i) {
-            entries[i] = (keel_ctx_evidence_t){i, &value};
+            entries[i] = (keel_ctx_evidence_t){1 + i % 11, &value};
             keel_evidence_mem_push(&mem[i].frame, &mem[i].cleanup, &value);
             keel_evidence_err_push(&err[i].frame, &err[i].cleanup, NULL);
             keel_evidence_task_push(&task[i].frame, &task[i].cleanup, &value);
             keel_evidence_ctx_push(&ctx[i].frame, &ctx[i].cleanup, &entries[i]);
         }
-        require(keel_mem_current() == &value && keel_ctx_get(0) == &value &&
+        require(keel_mem_current() == &value && keel_evidence_manager_get(1) == &value &&
                 keel_evidence_task_current() == &value, "deep stack evidence lookup failed");
         for (unsigned i = depth; i-- > 0;) {
             keel_evidence_ctx_pop(&ctx[i].frame, &ctx[i].cleanup);
@@ -449,16 +450,15 @@ static void test_evidence_frames(void) {
             keel_evidence_mem_pop(&mem[i].frame, &mem[i].cleanup);
         }
         for (unsigned i = 0; i < 128; ++i) keel_mem_push(&value);
-        for (unsigned i = 0; i < 256; ++i) keel_ctx_push(i, &value);
         for (unsigned i = 0; i < 32; ++i) keel_err_mgr_push(NULL, NULL);
-        require(keel_mem_current() == &value && keel_ctx_get(0) == &value, "legacy evidence lookup failed");
+        require(keel_mem_current() == &value, "legacy memory lookup failed");
         for (unsigned i = 0; i < 32; ++i) keel_err_mgr_pop();
-        for (unsigned i = 256; i-- > 0;) keel_ctx_pop(i);
         for (unsigned i = 0; i < 128; ++i) keel_mem_pop();
     }
 
     keel_mem_push(&probe.outer_value);
-    keel_ctx_push(7, &probe.outer_value);
+    entries[0] = (keel_ctx_evidence_t){7, &probe.outer_value};
+    keel_evidence_ctx_push(&ctx[0].frame, &ctx[0].cleanup, &entries[0]);
     keel_evidence_task_push(&task[0].frame, &task[0].cleanup, &probe.outer_value);
     keel_cleanup_node_t* outer = keel_cleanup_top();
     trap_policy_probe_t boundary = {0};
@@ -466,11 +466,11 @@ static void test_evidence_frames(void) {
     require(!keel_rt_isolate_call(trap_with_evidence, &probe, inspect_trap, &boundary, NULL, &info) &&
             probe.inner.calls == 1 && boundary.calls == 0, "scoped ErrorManager did not decide");
     require(keel_cleanup_top() == outer && keel_mem_current() == &probe.outer_value &&
-            keel_ctx_get(7) == &probe.outer_value && !keel_ctx_get(8) &&
+            keel_evidence_manager_get(7) == &probe.outer_value && !keel_evidence_manager_get(8) &&
             keel_evidence_task_current() == &probe.outer_value,
             "trap did not restore all outer evidence slots");
     keel_evidence_task_pop(&task[0].frame, &task[0].cleanup);
-    keel_ctx_pop(7);
+    keel_evidence_ctx_pop(&ctx[0].frame, &ctx[0].cleanup);
     keel_mem_pop();
     require(keel_cleanup_top() == original, "evidence left stale cleanup nodes");
 #if defined(__APPLE__) || defined(__GLIBC__)

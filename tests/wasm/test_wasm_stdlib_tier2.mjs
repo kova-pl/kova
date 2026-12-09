@@ -243,21 +243,27 @@ async function verifyNativeMath(work, compiler, targets, objdump) {
 
 async function verifyLinkedMath(work, compiler, clang, objdump, wasmFlags, stage1) {
   const object = join(work, "linked-math.o")
+  const cSource = join(work, "linked-math.c")
   const source = join(work, "linked-math.keel")
   const wasmPath = join(work, "linked-math.wasm")
-  await writeFile(join(work, "linked-math.c"), `
+  await writeFile(cSource, `
 static int calls;
+${stage1 ? `double sqrt(double value) {
+    calls += 1;
+    return value + 2000.0;
+}` : ""}
 float sqrtf(float value) {
     calls += 1;
     return value + 1000.0f;
 }
-int linked_sqrtf_calls(void) { return calls; }
+int linked_math_calls(void) { return calls; }
 `)
   await writeFile(source, `
-import std.math.{sqrt}
+import std.math.{${stage1 ? "FloatMath" : "sqrt"}}
 
+${stage1 ? 'extern "C" fn sqrt(value: f64) -> f64' : ""}
 extern "${stage1 ? "C" : "c"}" fn sqrtf(value: f32) -> f32
-extern "${stage1 ? "C" : "c"}" fn linked_sqrtf_calls() -> i32
+extern "${stage1 ? "C" : "c"}" fn linked_math_calls() -> i32
 
 @export(symbol: "linked_sqrtf")
 fn linked_sqrtf(value: f32) -> f32 {
@@ -265,23 +271,43 @@ fn linked_sqrtf(value: f32) -> f32 {
 }
 @export(symbol: "linked_calls")
 fn linked_calls() -> i32 {
-    return unsafe { linked_sqrtf_calls() }
+    return unsafe { linked_math_calls() }
 }
 @export(symbol: "native_sqrt")
 fn native_sqrt(value: f64) -> f64 {
+    return ${stage1 ? "value.sqrt()" : "unsafe { sqrt(value) }"}
+}
+${stage1 ? `@export(symbol: "linked_sqrt")
+fn linked_sqrt(value: f64) -> f64 {
     return unsafe { sqrt(value) }
 }
+fn main() -> i64 {
+    assert_msg(unsafe { sqrt(81.0) } == 2081.0, "linked sqrt with constant input")
+    assert_msg(unsafe { sqrtf(81.0) } == 1081.0, "linked sqrtf with constant input")
+    assert_msg((81.0).sqrt() == 9.0, "FloatMath.sqrt with constant input")
+    assert_eq(unsafe { linked_math_calls() }, 2)
+    return 0
+}` : ""}
 `)
-  run(clang, [...wasmFlags, "-c", join(work, "linked-math.c"), "-o", object], work)
+  run(clang, [...wasmFlags, "-c", cSource, "-o", object], work)
   run(compiler, ["build", source, `--target=${wasmTarget}`, "--wasm-chunks=single", "-O0",
-    `--link-lib=${object}`, "--link-lib=--export=linked_sqrtf_calls", "-o", wasmPath], work)
+    `--link-lib=${object}`, "--link-lib=--export=linked_math_calls", "-o", wasmPath], work)
   const {exports} = await WebAssembly.instantiate(await loadModule(wasmPath))
+  if (stage1) assert.equal(exports.linked_sqrt(81), 2081)
   assert.equal(exports.linked_sqrtf(81), 1081)
-  assert.equal(exports.linked_calls(), 1)
+  assert.equal(exports.linked_calls(), stage1 ? 2 : 1)
   assert.equal(exports.native_sqrt(81), 9)
+  assert.equal(exports.linked_calls(), stage1 ? 2 : 1)
   const {stdout} = run(objdump, ["-d", wasmPath], work)
   assert.match(stdout, /\bf64\.sqrt\b/, wasmTarget)
   assert.doesNotMatch(stdout, /\bf32\.sqrt\b/, wasmTarget)
+  if (stage1) {
+    const nativeObject = join(work, "linked-math-native.o")
+    run(clang, ["-std=c11", "-fno-builtin", "-c", cSource, "-o", nativeObject], work)
+    for (const opt of ["-O0", "-O2"]) {
+      run(compiler, ["run", source, opt, `--link-lib=${nativeObject}`], work)
+    }
+  }
 }
 
 function wasm64Probe() {
@@ -413,21 +439,31 @@ async function verifyExhaustedWasiRandom(module) {
 
 const pureFixture = `
 import std.collections.{Vec}
-import std.math.{sin, sqrt, pow, total_cmp_f64, Decimal}
+import std.decimal.{Decimal}
+import std.math.{sin, sqrt, pow, total_cmp_f64}
 import std.rand.{Rng}
 import std.time.{Duration, DateTime}
+
+fn decimal_formats_as(value: Decimal, expected: String) -> bool {
+    let text = value.to_str()
+    if text.len != expected.len { return false }
+    for index in 0..text.len {
+        if text.bytes[index] != expected[index] { return false }
+    }
+    return true
+}
 
 fn main() -> i64 {
     if unsafe { sqrt(81.0) } != 9.0 || unsafe { sin(0.0) } != 0.0 || unsafe { pow(2.0, 10.0) } != 1024.0 {
         return 1
     }
     if total_cmp_f64(-0.0, 0.0) != -1 { return 2 }
-    let decimal = Decimal.parse("42.010") catch { return 3 }
-    let one = Decimal.parse("1") catch { return 4 }
-    let product = decimal.mul(one) catch { return 5 }
-    if product.format() != "42.010" { return 6 }
-    let sum = product.add(one) catch { return 7 }
-    if sum.format() != "43.010" { return 8 }
+    let decimal = Decimal.from_str("42.010") catch { return 3 }
+    let one = Decimal.from_str("1") catch { return 4 }
+    let product = decimal.checked_mul(one) catch { return 5 }
+    if !decimal_formats_as(product, "42.010") { return 6 }
+    let sum = product.checked_add(one) catch { return 7 }
+    if !decimal_formats_as(sum, "43.010") { return 8 }
     let mut rng = Rng.seeded(1)
     let items = Vec[i64].new()
     defer items.destroy()
@@ -522,15 +558,24 @@ test("Tier 2 WebAssembly stdlib", async t => {
   const mathObject = join(work, "rt_wasm_math.o")
   const wasmFlags = [`--target=${wasmTarget}`, "-std=c11", "-ffreestanding", "-fno-builtin", "-Oz",
     "-Wall", "-Wextra", "-Werror", "-pedantic", "-ffunction-sections", "-fdata-sections"]
-  await t.test("freestanding binary64 math and stripped object budget", async t => {
+  await t.test("freestanding math and stripped size budgets", async t => {
     const stripped = join(work, "rt_wasm_math.stripped.o")
     const wasmPath = join(work, "math.wasm")
     run(clang, [...wasmFlags, "-c", join(root, "runtime/native/rt_wasm_math.c"), "-o", mathObject], work)
     run(strip, ["--strip-all", "-o", stripped, mathObject], work)
     const size = gzipSync(await readFile(stripped), {level: 9}).length
     t.diagnostic(`stripped rt_wasm_math.o gzip size is ${size} bytes`)
-    assert.ok(size <= 3_500, `${size} bytes exceeds the 3.5 KB stripped object budget`)
-    run(linker, ["--no-entry", "--export-all", mathObject, "-o", wasmPath], work)
+    assert.ok(size <= 4_500, `${size} bytes exceeds the 4.5 KB binary32 and binary64 object budget`)
+
+    // Keep the original size cap for clients of the existing binary64 API.
+    const binary64 = ["sin", "cos", "tan", "asin", "acos", "atan", "atan2", "sinh", "cosh", "tanh",
+      "exp", "exp2", "log", "log2", "log10", "pow", "sqrt", "cbrt", "hypot", "fmod", "fabs",
+      "floor", "ceil", "trunc", "round", "copysign"]
+    run(linker, ["--no-entry", "--gc-sections", "--strip-all", ...binary64.map(name => `--export=${name}`),
+      mathObject, "-o", wasmPath], work)
+    const binary64Size = gzipSync(await readFile(wasmPath), {level: 9}).length
+    t.diagnostic(`linked binary64 math gzip size is ${binary64Size} bytes`)
+    assert.ok(binary64Size <= 3_500, `${binary64Size} bytes exceeds the 3.5 KB binary64 budget`)
     const {exports} = await WebAssembly.instantiate(await loadModule(wasmPath))
     verifyMath(exports)
   })
@@ -582,6 +627,37 @@ test("Tier 2 WebAssembly stdlib", async t => {
       assert.deepEqual(state.lengths, [10, 10, 8])
     })
   }
+  await t.test("Stage-1 ChaCha8 drains its final block before trapping", async () => {
+    const source = join(work, "chacha8-exhaustion.keel")
+    const rand = await readFile(join(root, "std/rand/rand.keel"), "utf8")
+    const chacha = rand.indexOf("\nstruct ChaChaLane {")
+    assert.ok(chacha >= 0, "ChaCha8 implementation is present in std.rand")
+    // Compile the generator beside the test so it can seed the private counter.
+    await writeFile(source, "import std.err.{isolate}\n" + rand.slice(chacha) + `
+@test("ChaCha8 exhausts its 64-bit block counter")
+fn chacha8_exhaustion() {
+    let mut rng = ChaCha8.from_seed(0, 0, 0, 0, 0, 0, 0, 0)
+    rng.counter = 0xffffffffffffffff
+    let expected: [8]u64 = [
+        0x11bb2fcace0b8adf, 0x0744a6a98f97291f, 0x245af55f97ed8cc6, 0xef6a7e68d0657270,
+        0xa7b0e446ac7e59b3, 0x5a77f1b0c8493a9b, 0xcb9b6d6aebd7edc3, 0x14e0797a5176f238,
+    ]
+    for i in 0..8 {
+        assert_msg(rng.next_u64() == expected[i], "ChaCha8 final block word")
+    }
+    let drained = rng
+    let result = isolate(|| -> u32 {
+        let mut exhausted = drained
+        return exhausted.next_u32()
+    })
+    match result {
+        Ok(_) => assert_msg(false, "ChaCha8 reused the keystream after its final block"),
+        Err(trap) => assert_eq(trap.message, "ChaCha8 block counter exhausted"),
+    }
+}
+`)
+    run(stage1, ["test", source], work)
+  })
   await t.test("Stage-1 UUID and ULID on native and WASIp2", async () => {
     const fixtures = await mkdtemp(join(work, "fixtures-"))
     await writeFile(join(fixtures, "uuid.keel"), uuidFixture)

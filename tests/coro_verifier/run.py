@@ -86,15 +86,15 @@ def cached_callee(compiler, work, env, opt, scalar_view):
     (project / "src" / "leaf").mkdir(parents=True)
     (project / "keel.mod").write_text('.{ name: "borrow_cache", }\n', encoding="utf-8")
     if scalar_view:
-        main = ("struct Window { value: i64 }\nfn main() -> i64 {\n"
+        main = ("struct Window { value: i64 }\n@io\nfn main() -> i64 {\n"
                 "    let scalar = 41\n    let view = bind[Window](value: scalar)\n"
                 "    step()\n    return view.value\n}\n")
     else:
-        main = ("fn main() -> i64 {\n    let data: [2]i64 = [41, 42]\n"
+        main = ("@io\nfn main() -> i64 {\n    let data: [2]i64 = [41, 42]\n"
                 "    let view = data[0..2]\n    step()\n    return view[0]\n}\n")
     (project / "src" / "main.keel").write_text("package borrow_cache\nimport leaf\n" + main, encoding="utf-8")
     leaf = project / "src" / "leaf" / "leaf.keel"
-    prefix = 'package leaf\nextern "C" fn keel_coro_yield()\npub fn step() '
+    prefix = 'package leaf\nextern "C" fn keel_coro_yield()\n@io\npub fn step() '
     leaf.write_text(prefix + "{}\n", encoding="utf-8")
     env = dict(env, KEEL_CACHE_ACCEL="1", KEEL_FRONTEND_CACHE="1", KEEL_NOOP_FASTPATH="0",
                KEEL_NO_CACHE="0", KEEL_VERIFY_MIDEND="0", KEEL_DEBUG_FRONTEND="1",

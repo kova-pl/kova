@@ -66,13 +66,7 @@ fn start_child(children: TaskScope) -> i64 {
     return 23
 }
 
-const READY: Key[Completion] = Key[Completion] {}
-
-fn trap_with_child(children: TaskScope) -> i64 {
-    let Some(ready) = context.get(READY) else {
-        assert_msg(false, "readiness context missing")
-        return 0
-    }
+fn trap_with_child(children: TaskScope, ready: Completion) -> i64 {
     match children.spawn(2, ready.task_arg()) {
         Ok(_) => {},
         Err(_) => assert_msg(false, "scope child should be admitted"),
@@ -85,20 +79,13 @@ fn trap_with_child(children: TaskScope) -> i64 {
     return 0
 }
 
-fn fail_scope() -> i64 {
-    // A separate manager outlives the scoped body. Its owner is main.
-    let Some(manager) = context.get(MANAGER) else {
-        assert_msg(false, "task manager context missing")
-        return 0
-    }
-    match scope[i64](manager, 0, trap_with_child) {
+fn fail_scope(manager: TaskMgr, ready: Completion) -> i64 {
+    match scope[i64](manager, 0, |children| { return trap_with_child(children, ready) }) {
         Ok(_) => {},
         Err(_) => assert_msg(false, "scope setup failed"),
     }
     return 0
 }
-
-const MANAGER: Key[TaskMgr] = Key[TaskMgr] {}
 
 fn main() -> i64 {
     let manager = TaskMgr.isolated(1, 4)
@@ -115,11 +102,9 @@ fn main() -> i64 {
     println("scope joined")
     let ready = Completion.create()
     defer ready.destroy()
-    with (MANAGER: manager, READY: ready) {
-        match isolate[i64](fail_scope) {
-            Ok(_) => assert_msg(false, "scope trap should be isolated"),
-            Err(info) => assert_msg(info.message == "scope body trapped", "trap preserved"),
-        }
+    match isolate[i64](|| { return fail_scope(manager, ready) }) {
+        Ok(_) => assert_msg(false, "scope trap should be isolated"),
+        Err(info) => assert_msg(info.message == "scope body trapped", "trap preserved"),
     }
     println("scope unwind joined")
 

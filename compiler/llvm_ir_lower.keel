@@ -5,6 +5,7 @@ package kova_stage1
 import runtime_abi
 import host_directory
 import build_dag
+import build_cas
 import llvm_kir_parse
 import llvm_ir_analysis
 import llvm_ir_stackless
@@ -191,9 +192,8 @@ pub struct LilHooks {
     pub release_sidecar: Option[fn(String) -> Result[void, String]] = None,
 }
 
-pub const LIL_LIBC_MODE: Key[String] = Key[String] {}
-
 pub struct LilBackendOptions {
+    pub libc_mode: String = "",
     pub target: String = "",
     pub opt_level: i64 = 0,
     pub keep_object: String = "",
@@ -230,6 +230,8 @@ pub struct LilLinkAction {
     pub macho_hotpatch: bool = false,
 }
 
+pub type LilLinkFn = fn(Vec[String]) -> Result[void, String]
+
 pub struct LilCacheServices {
     pub configure: fn(LilBackendOptions, LilTarget, u32) -> LilCacheConfig,
     pub object_path: fn(String, String) -> String,
@@ -240,11 +242,8 @@ pub struct LilCacheServices {
     pub manifest_key: fn(String, i64, bool, String) -> String,
     pub manifest_lookup: fn(String, String, i64, bool) -> Option[Vec[String]],
     pub manifest_store: fn(String, String, Vec[String]) -> Result[void, String],
-    pub link_action: Option[fn(LilLinkAction, fn(Vec[String]) -> Result[void, String]) -> Result[void, String]] = None,
+    pub link_action: Option[fn(LilLinkAction, LilLinkFn) -> Result[void, String]] = None,
 }
-
-pub const LIL_CACHE_SERVICES: Key[LilCacheServices] = Key[LilCacheServices] {}
-pub const LIL_CACHE_OVERRIDE: Key[String] = Key[String] {}
 
 pub struct LilBackendResult {
     pub status: i64,
@@ -252,6 +251,7 @@ pub struct LilBackendResult {
 }
 
 pub struct LilBackend {
+    pub cache_services: Option[LilCacheServices] = None,
     pub roots: LilRoots,
     pub hooks: LilHooks,
     timings: Vec[i64],
@@ -294,6 +294,7 @@ fn lil_backend_status(status: i64, diagnostic: String) -> LilBackendResult {
 fn lil_backend_build(backend: LilBackend, kir: String, output: String,
                      options: LilBackendOptions, kind: u32) -> LilBackendResult {
     lil_reset(backend)
+    let configured = lil_configured_cgus() catch message { return lil_backend_status(1, message) }
     let target_kind = lil_target_kind(options.target)
     if output == "" || (kind <= 2 && target_kind != 1) || (kind >= 3 && target_kind == 1) {
         return lil_backend_status(1, "backend output path and target must match the link mode")
@@ -325,10 +326,10 @@ fn lil_backend_build(backend: LilBackend, kir: String, output: String,
 
     let coro = unsafe { keel_env_get("KEEL_CORO_MODE") }
     let release = lil_can_shard_release(options, kind, cgu.target)
-    let requested = lil_requested_cgus(options, kind, coro, cgu.target)
+    let requested = lil_requested_cgus(options, kind, coro, cgu.target, configured)
     let shardable = requested >= 0 && backend.hooks.transform.is_none()
     let services: Option[LilCacheServices] = if shardable && (options.opt_level == 0 || release) {
-        context.get(LIL_CACHE_SERVICES)
+        backend.cache_services
     } else { None }
     let mut cache = if let Some(access) = services { access.configure(options, cgu.target, kind) } else { LilCacheConfig {} }
     if cache.fingerprint != "" && options.self_link { cache.fingerprint = cache.fingerprint + "\nself-link" }
@@ -343,6 +344,7 @@ fn lil_backend_build(backend: LilBackend, kir: String, output: String,
                 defer objects.destroy()
                 if let Ok(_) = lil_link_objects(backend, cgu, kind, output, options, objects, storage) {
                     lil_cached_timings(backend, objects.len())
+                    build_cas_trace("cgu", cache.root, objects.len(), 0, manifest, "KIR manifest")
                     return lil_backend_status(0, "")
                 }
                 lil_reset(backend)
@@ -391,20 +393,14 @@ fn lil_backend_build(backend: LilBackend, kir: String, output: String,
     let keep_single = options.keep_object != "" && !retain_archive
     let keep_debug = options.retain_debug_object && options.opt_level == 0 && !retain_archive
     let scratch = if keep_single || keep_debug { "" }
-                  else { unsafe { keel_make_temp_dir("keel-lil-") } }
+                  else { lil_object_scratch("keel-lil-", options) }
     let object = if keep_single { options.keep_object }
                  else if keep_debug { output + ".o" }
-                 else if scratch != "" { path_join(lil_normal_path(scratch), "module.o") } else { "" }
+                 else if scratch != "" { path_join(scratch, "module.o") } else { "" }
     if object == "" { return lil_backend_status(3, "cannot create LLVM object scratch directory") }
     defer {
         if scratch != "" {
-            let names = Vec[String].new()
-            hps_list_names(scratch, names) catch {}
-            for name in names {
-                let _file = unsafe { keel_remove_file(scratch + "/" + name) }
-            }
-            names.destroy()
-            let _dir = unsafe { keel_remove_dir(scratch) }
+            unsafe { keel_remove_file(object); keel_remove_dir(scratch) }
         }
     }
     if object == options.split_dwarf_output { return lil_backend_status(1, "object and split DWARF outputs must be distinct") }

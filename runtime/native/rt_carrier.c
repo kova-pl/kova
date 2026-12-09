@@ -3,8 +3,13 @@
 #endif
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_conc.h"
+#include "keel/runtime/rt_types.h"
 #include "rt_sched_sync_internal.h"
+#include "rt_task_local_internal.h"
 #include "rt_stackless_internal.h"
+#include "../obs/carrier_heartbeat.h"
+#include "../obs/task_envelope.h"
+#include "../obs/log_export.h"
 #if !defined(KEEL_WASM_MINIMAL)
 #include "keel/runtime/rt_debug.h"
 #endif
@@ -16,6 +21,43 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <poll.h>
+#include <sched.h>
+#include <signal.h>
+#include <unistd.h>
+#endif
+
+#if defined(__linux__)
+#include "../obs/flight_recorder.inc"
+
+void keel_obs_record_process_fatal(uint32_t trap_kind, uint64_t task_id) {
+    flight_record_process_fatal(trap_kind, task_id);
+}
+
+static void carrier_flight_abort(int sig) {
+    keel_obs_record_process_fatal(KEEL_OBS_TRAP_SIGABRT, 0);
+    /* SA_RESETHAND restores the default disposition before this runs. */
+    if (raise(sig) != 0) _Exit(128 + sig);
+}
+
+__attribute__((constructor))
+static void carrier_flight_init(void) {
+    keel_obs_flight_start();
+    if (process_flight_pid == getpid()) {
+        struct sigaction action, previous;
+        if (sigaction(SIGABRT, NULL, &previous) == 0 && previous.sa_handler == SIG_DFL) {
+            memset(&action, 0, sizeof(action));
+            action.sa_handler = carrier_flight_abort;
+            action.sa_flags = SA_RESETHAND;
+            sigemptyset(&action.sa_mask);
+            (void)sigaction(SIGABRT, &action, NULL);
+        }
+    }
+}
+#endif
 
 #define NS_PER_SEC UINT64_C(1000000000)
 #define NS_PER_MS UINT64_C(1000000)
@@ -238,9 +280,10 @@ struct keel_exec_rec {
     keel_cancel_state_t shield_cancel;
     uint64_t episode_id;
     uint64_t deadline_ns;
-    uint64_t owner_id;
+    keel_task_envelope_64b_t envelope;
     keel_wake_target_t* episode;
     keel_context_frame_t root_frame;
+    struct keel_cancel_owner* inherited_cancel;
     keel_context_frame_t* frame;
     keel_stack_pool_t* pool;
     keel_stack_t* stack;
@@ -251,6 +294,7 @@ struct keel_exec_rec {
     void* observer_arg;
     keel_cleanup_node_t* cleanup_top;
     keel_scope_stacks_t* scopes;
+    keel_task_local_t* task_local;
     keel_isolation_state_t isolation;
     keel_wake_target_t park_target;
     /* Tier 3 home-worker fixed-VA freeze state. */
@@ -281,6 +325,94 @@ _Static_assert(offsetof(keel_exec_rec_t, machine) == 0, "legacy coroutine view")
 _Static_assert(offsetof(keel_machine_ctx_t, coro) == 0, "legacy coroutine view");
 
 static KEEL_THREAD_LOCAL keel_exec_rec_t* bound_rec;
+static KEEL_THREAD_LOCAL keel_task_envelope_64b_t thread_envelope;
+static KEEL_THREAD_LOCAL keel_task_envelope_64b_t* active_envelope;
+static keel_exec_rec_t* thread_root(void);
+
+keel_task_local_t** keel_task_local_current(void) {
+    keel_task_local_t** stackless = keel_stackless_task_local_slot();
+    if (stackless) return stackless;
+    return &(bound_rec ? bound_rec : thread_root())->task_local;
+}
+
+typedef struct {
+    _Atomic uint64_t remaining;
+    _Atomic size_t refs;
+} keel_retry_budget_t;
+
+keel_task_envelope_64b_t keel_task_envelope_inherit(const keel_task_envelope_64b_t* parent) {
+    keel_task_envelope_64b_t child = *parent;
+    child.task_id_gen = 0;
+    keel_retry_budget_t* budget = (keel_retry_budget_t*)child.retry_budget_ptr.counter;
+    if (budget) atomic_fetch_add_explicit(&budget->refs, 1, memory_order_relaxed);
+    return child;
+}
+
+void keel_task_envelope_release(keel_task_envelope_64b_t* envelope) {
+    keel_retry_budget_t* budget = (keel_retry_budget_t*)envelope->retry_budget_ptr.counter;
+    envelope->retry_budget_ptr.address = 0;
+    if (budget && atomic_fetch_sub_explicit(&budget->refs, 1, memory_order_acq_rel) == 1)
+        free(budget);
+}
+
+keel_task_envelope_64b_t* keel_task_envelope_swap(keel_task_envelope_64b_t* next) {
+    keel_task_envelope_64b_t* previous = active_envelope;
+    active_envelope = next;
+    return previous;
+}
+
+static keel_task_envelope_64b_t* current_task_envelope(void) {
+    return active_envelope ? active_envelope : &thread_envelope;
+}
+
+const keel_task_envelope_64b_t* keel_obs_task_envelope_current(void) {
+    return current_task_envelope();
+}
+
+bool keel_obs_task_trace_set(uint64_t trace_hi, uint64_t trace_lo, uint64_t span_id) {
+    keel_task_envelope_64b_t* env = current_task_envelope();
+    env->trace_id_hi = trace_hi;
+    env->trace_id_lo = trace_lo;
+    env->span_id = span_id;
+    return true;
+}
+
+bool keel_task_bind_retry_budget(uint64_t retries) {
+    keel_retry_budget_t* budget = malloc(sizeof(*budget));
+    if (!budget) return false;
+    atomic_init(&budget->remaining, retries);
+    atomic_init(&budget->refs, 1);
+    /* Borrow the root record's ownership from TLS so a host thread that
+     * exits without clearing the binding still releases its reference. */
+    keel_task_envelope_64b_t* owner = active_envelope;
+    if (!owner) owner = &thread_root()->envelope;
+    keel_task_envelope_release(owner);
+    owner->retry_budget_ptr.counter = &budget->remaining;
+    if (!active_envelope) thread_envelope.retry_budget_ptr = owner->retry_budget_ptr;
+    return true;
+}
+
+void keel_task_clear_retry_budget(void) {
+    if (active_envelope) {
+        keel_task_envelope_release(active_envelope);
+    } else if (thread_envelope.retry_budget_ptr.counter) {
+        thread_envelope.retry_budget_ptr.address = 0;
+        keel_task_envelope_release(&thread_root()->envelope);
+    }
+}
+
+bool keel_task_debit_retry_budget(void) {
+    _Atomic uint64_t* counter = current_task_envelope()->retry_budget_ptr.counter;
+    if (!counter) return false;
+    uint64_t remaining = atomic_load_explicit(counter, memory_order_relaxed);
+    while (remaining) {
+        if (atomic_compare_exchange_weak_explicit(counter, &remaining, remaining - 1,
+                                                  memory_order_relaxed, memory_order_relaxed))
+            return true;
+    }
+    return false;
+}
+
 static KEEL_THREAD_LOCAL keel_context_frame_t thread_frame;
 static KEEL_THREAD_LOCAL keel_context_frame_t* thread_frame_current;
 
@@ -301,8 +433,15 @@ bool keel_carrier_on_coro_stack(void) {
     return bound_rec && bound_rec->coroutine && bound_rec != systemstack_running;
 }
 
+static void* carrier_systemstack_invoke(void* (*fn)(void*), void* arg) {
+    uint32_t previous = keel_heartbeat_systemstack(1);
+    void* result = fn(arg);
+    (void)keel_heartbeat_systemstack(previous);
+    return result;
+}
+
 void* keel_carrier_call_on_native_stack(void* (*fn)(void*), void* arg) {
-    if (!keel_carrier_on_coro_stack()) return fn(arg);
+    if (!keel_carrier_on_coro_stack()) return carrier_systemstack_invoke(fn, arg);
     if (!native_scheduler || systemstack_pending) abort();
     keel_exec_rec_t* rec = bound_rec;
     systemstack_request_t request = {rec, fn, arg, NULL};
@@ -322,15 +461,16 @@ static keel_exec_rec_t* exec_alloc(bool coroutine, keel_exec_rec_t* rec) {
         rec->scopes = scopes;
         if (scopes) memset(scopes, 0, offsetof(keel_scope_stacks_t, legacy_mem));
     } else {
-        rec = calloc(1, sizeof(*rec));
+        rec = keel_task_aligned_alloc(sizeof(*rec));
         if (!rec) return NULL;
+        memset(rec, 0, sizeof(*rec));
         if (!keel_os_mutex_init(&rec->gate)) {
-            free(rec);
+            keel_task_aligned_free(rec);
             return NULL;
         }
         if (!coroutine && !keel_os_cond_init(&rec->thread_cond)) {
             keel_os_mutex_destroy(&rec->gate);
-            free(rec);
+            keel_task_aligned_free(rec);
             return NULL;
         }
     }
@@ -353,7 +493,10 @@ void keel_exec_release(keel_exec_rec_t* rec) {
     if (!rec->coroutine) keel_os_cond_destroy(&rec->thread_cond);
     keel_os_mutex_destroy(&rec->gate);
     free(rec->scopes);
-    free(rec);
+    keel_cancel_owner_release(rec->inherited_cancel);
+    keel_task_local_release(rec->task_local);
+    keel_task_envelope_release(&rec->envelope);
+    keel_task_aligned_free(rec);
 }
 
 keel_scope_stacks_t* keel_carrier_scopes(keel_exec_rec_t* rec) {
@@ -414,9 +557,7 @@ keel_exec_rec_t* keel_task_current_exec(void) { return bound_rec; }
 
 uint64_t keel_carrier_current_owner_id(void) {
     static _Atomic uint64_t next_id = 1;
-    static KEEL_THREAD_LOCAL uint64_t thread_id;
-    uint64_t* id = keel_stackless_owner_id_slot();
-    if (!id) id = bound_rec ? &bound_rec->owner_id : &thread_id;
+    uint64_t* id = &current_task_envelope()->task_id_gen;
     /* Each task lease receives a fresh identity even when its record is reused. */
     if (*id == 0) *id = atomic_fetch_add_explicit(&next_id, 1, memory_order_relaxed);
     return *id;
@@ -498,6 +639,11 @@ void keel_cancel_shield_leave(uint64_t prev_deadline_ns) {
 
 keel_cancel_state_t* keel_task_ambient_cancel(void) {
     return bound_rec && bound_rec->cancel_shield_depth ? NULL : keel_current_frame()->cancel_state;
+}
+
+uint64_t keel_task_deadline_ns(void) {
+    const keel_cancel_state_t* cancel = keel_task_io_cancel();
+    return cancel && cancel->deadline_ns > 0 ? (uint64_t)cancel->deadline_ns : 0;
 }
 
 keel_cancel_state_t* keel_task_io_cancel(void) {
@@ -692,6 +838,8 @@ static void mark_done(keel_exec_rec_t* rec) {
 
 static void root_dispose(void* arg) {
     keel_exec_rec_t* rec = arg;
+    if (thread_envelope.retry_budget_ptr.counter == rec->envelope.retry_budget_ptr.counter)
+        thread_envelope.retry_budget_ptr.address = 0;
     mark_done(rec);
     keel_exec_release(rec);
 }
@@ -773,6 +921,31 @@ void keel_coro_disarm_waker(keel_carrier_waker_t waker) {
     current.hooks->disarm(current.carrier, waker);
 }
 
+static _Thread_local keel_wait_obs_sink_t wait_obs_sink;
+static _Thread_local void* wait_obs_context;
+
+void keel_wait_obs_set_thread_sink(keel_wait_obs_sink_t sink, void* context) {
+    wait_obs_context = context;
+    wait_obs_sink = sink;
+}
+
+void keel_wait_obs_emit(uint16_t kind, keel_wait_identity_t identity) {
+    if (wait_obs_sink) {
+        wait_obs_sink(wait_obs_context, kind, identity);
+        return;
+    }
+#if defined(__linux__)
+    flight_publish_wait(kind, identity);
+#endif
+}
+
+uint64_t keel_wait_next_token(void) {
+    static _Atomic uint64_t next = 1;
+    uint64_t token = atomic_fetch_add_explicit(&next, 1, memory_order_relaxed);
+    if (!token) keel_rt_fatal_trap("wait token exhausted");
+    return token;
+}
+
 bool keel_wait_op_init(keel_wait_op_t* op) {
     keel_wait_op_reset(op);
     op->waker = keel_coro_arm_waker();
@@ -787,39 +960,69 @@ void keel_wait_op_destroy(keel_wait_op_t* op) {
     keel_wait_gate_destroy(&op->gate);
 }
 
-static keel_wait_outcome_t wait_op_park(keel_wait_op_t* op, uint64_t deadline_ns,
-                                        bool interruptible) {
-    keel_wait_gate_lock(&op->gate);
-    bool pending = op->outcome == KEEL_WAIT_PENDING;
-    keel_wait_gate_unlock(&op->gate);
-    bool notified = pending && (interruptible
+bool keel_sched_obs_begin_resource_wait(uint16_t wait_kind, const void* resource);
+void keel_sched_obs_end_resource_wait(void);
+
+bool keel_wait_op_begin_park(keel_wait_op_t* op) {
+    if (keel_wait_core_park(&op->core, 0, op->token, 0) != KEEL_WAIT_CORE_PARKED) return false;
+    keel_wait_obs_emit(KEEL_WAIT_OBS_PARK, (keel_wait_identity_t){.wait_token = op->token});
+    return true;
+}
+
+/* Read under the carrier gate or after retirement publishes the result. */
+keel_wait_outcome_t keel_wait_op_outcome(keel_wait_op_t* op) {
+    switch (keel_wait_core_state(&op->core, 0, op->token, 0)) {
+    case KEEL_WAIT_CORE_IDLE:
+    case KEEL_WAIT_CORE_PARKED: return KEEL_WAIT_PENDING;
+    case KEEL_WAIT_CORE_COMPLETED: return op->completed_outcome;
+    case KEEL_WAIT_CORE_TIMED_OUT: return KEEL_WAIT_TIMED_OUT;
+    case KEEL_WAIT_CORE_CANCELED: return KEEL_WAIT_CANCELED;
+    default: keel_rt_fatal_trap("invalid carrier wait identity");
+    }
+    return KEEL_WAIT_CLOSED;
+}
+
+keel_wait_outcome_t keel_wait_op_park_resource(keel_wait_op_t* op, uint64_t deadline_ns,
+                                                 bool interruptible, uint16_t kind,
+                                                 const void* resource) {
+    bool parking = keel_wait_op_begin_park(op);
+    bool observed = parking && kind && keel_sched_obs_begin_resource_wait(kind, resource);
+    bool notified = parking && (interruptible
         ? keel_coro_park_interruptible(op->waker, deadline_ns)
         : keel_coro_park_with_waker(op->waker, deadline_ns));
+    /* A wake can arrive before the carrier switches out. It still resolves
+     * the arm, even when the scheduler's READY callback never runs. */
+    if (observed) keel_sched_obs_end_resource_wait();
+
     keel_wait_gate_lock(&op->gate);
-    if (pending && op->outcome == KEEL_WAIT_PENDING && !notified) {
-        op->outcome = interruptible && keel_task_is_canceled() ? KEEL_WAIT_CANCELED : KEEL_WAIT_TIMED_OUT;
+    if (parking && !notified) {
+        int32_t terminal = interruptible && keel_task_is_canceled()
+            ? KEEL_WAIT_CORE_CANCELED : KEEL_WAIT_CORE_TIMED_OUT;
+        keel_wait_core_settle(&op->core, 0, op->token, 0, terminal);
     }
-    keel_wait_outcome_t outcome = op->outcome;
+    keel_wait_outcome_t outcome = keel_wait_op_outcome(op);
     keel_wait_gate_unlock(&op->gate);
     return outcome;
 }
 
 keel_wait_outcome_t keel_wait_op_park(keel_wait_op_t* op, uint64_t deadline_ns) {
-    return wait_op_park(op, deadline_ns, true);
-}
-
-keel_wait_outcome_t keel_wait_op_park_uninterruptible(keel_wait_op_t* op) {
-    return wait_op_park(op, 0, false);
+    return keel_wait_op_park_resource(op, deadline_ns, true, 0, NULL);
 }
 
 keel_carrier_waker_t keel_wait_op_claim_locked(keel_wait_op_t* op, keel_wait_outcome_t outcome,
                                                size_t arm_index, uintptr_t result) {
-    if (op->outcome != KEEL_WAIT_PENDING || outcome == KEEL_WAIT_PENDING) {
-        return (keel_carrier_waker_t){0};
+    int32_t terminal;
+    switch (outcome) {
+    case KEEL_WAIT_PENDING: return (keel_carrier_waker_t){0};
+    case KEEL_WAIT_CANCELED: terminal = KEEL_WAIT_CORE_CANCELED; break;
+    case KEEL_WAIT_TIMED_OUT: terminal = KEEL_WAIT_CORE_TIMED_OUT; break;
+    default: terminal = KEEL_WAIT_CORE_COMPLETED; break;
     }
+    if (!keel_wait_core_settle(&op->core, 0, op->token, 0, terminal))
+        return (keel_carrier_waker_t){0};
     op->winning_arm = arm_index;
     op->result = result;
-    op->outcome = outcome;
+    if (terminal == KEEL_WAIT_CORE_COMPLETED) op->completed_outcome = outcome;
     keel_waker_retain(op->waker);
     return op->waker;
 }
@@ -867,10 +1070,13 @@ static keel_exec_rec_t* exec_create(bool coroutine, keel_coro_fn_t fn, void* arg
                                    keel_exec_rec_t* recycled) {
     keel_exec_rec_t* rec = exec_alloc(coroutine, recycled);
     if (!rec) return NULL;
+    rec->envelope = keel_task_envelope_inherit(current_task_envelope());
+    rec->task_local = keel_task_local_retain(*keel_task_local_current());
     rec->machine.coro.fn = fn;
     rec->machine.coro.arg = arg;
     const keel_context_frame_t* parent = keel_current_frame();
     rec->root_frame = *parent;
+    rec->inherited_cancel = keel_cancel_owner_retain(parent->cancel_state);
     // A virtual thread can start after the parent's scoped arena is disposed.
     if (coroutine) rec->root_frame.mem_mgr = NULL;
     rec->root_frame.shared_write_lock_depth = 0;
@@ -977,7 +1183,9 @@ keel_exec_rec_t* keel_exec_create_thread(keel_coro_fn_t fn, void* arg) {
 void keel_exec_run_thread(keel_exec_rec_t* rec) {
     keel_exec_rec_t* root = bound_rec;
     bound_rec = rec;
+    keel_task_envelope_64b_t* previous_envelope = keel_task_envelope_swap(&rec->envelope);
     if (rec->machine.coro.fn) rec->machine.coro.fn(rec->machine.coro.arg);
+    keel_task_envelope_swap(previous_envelope);
     bound_rec = root;
     mark_done(rec);
 }
@@ -1004,6 +1212,11 @@ void keel_exec_recycle(keel_exec_rec_t* rec, keel_exec_cache_t* cache) {
         keel_exec_dispose(rec);
         return;
     }
+    keel_task_envelope_release(&rec->envelope);
+    keel_task_local_release(rec->task_local);
+    rec->task_local = NULL;
+    keel_cancel_owner_release(rec->inherited_cancel);
+    rec->inherited_cancel = NULL;
     bool full;
     keel_os_mutex_lock(&cache->gate);
     keel_exec_rec_t* head = cache->head;
@@ -1115,6 +1328,7 @@ bool keel_exec_dispatch(keel_exec_rec_t* rec, keel_machine_ctx_t* scheduler) {
     keel_machine_ctx_t* previous_native = native_scheduler;
     if (scheduler->native_stack) native_scheduler = scheduler;
     bound_rec = rec;
+    keel_task_envelope_64b_t* previous_envelope = keel_task_envelope_swap(&rec->envelope);
     keel_stack_switch(scheduler, &rec->machine, false);
     /* The native dispatcher services requests directly, including those
      * from a coroutine nested inside another local scheduler. Keep the
@@ -1129,12 +1343,13 @@ bool keel_exec_dispatch(keel_exec_rec_t* rec, keel_machine_ctx_t* scheduler) {
          * terminates. A callback may create its own isolation boundary. */
         struct keel_isolation_frame* boundary = caller->isolation.isolation_top;
         caller->isolation.isolation_top = NULL;
-        request->result = request->fn(request->arg);
+        request->result = carrier_systemstack_invoke(request->fn, request->arg);
         caller->isolation.isolation_top = boundary;
         systemstack_running = previous_running;
         keel_stack_switch(scheduler, &caller->machine, false);
     }
     native_scheduler = previous_native;
+    keel_task_envelope_swap(previous_envelope);
     bound_rec = root;
     if (rec->observer) rec->observer(rec->observer_arg, KEEL_SWITCH_AFTER_RETURN);
 
@@ -1263,3 +1478,5 @@ keel_carrier_phase_t keel_carrier_waker_phase(keel_carrier_waker_t waker) {
     keel_os_mutex_unlock(&rec->gate);
     return phase;
 }
+
+#include "../obs/log_export.inc"

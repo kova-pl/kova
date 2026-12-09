@@ -1,0 +1,281 @@
+//! Pointer-free records owned by the asynchronous log exporter.
+package rt.obs.log_export
+
+import rt.obs.task_envelope.{ObsLogBridgeAnchor64}
+
+pub const LOG_EXPORT_CAPACITY: u32 = 128
+pub const LOG_TEXT_CAPACITY: i64 = 128
+
+@repr(.c)
+pub struct ExportLogText {
+    pub len: u32,
+    pub truncated: u32,
+    pub bytes: [128]u8,
+}
+
+@repr(.c)
+pub struct ExportLogField {
+    pub key_id: u32,
+    pub kind: u32,
+    pub number: i64,
+    pub key: ExportLogText,
+    pub text: ExportLogText,
+}
+
+@repr(.c)
+pub struct ExportLogRecord {
+    pub anchor: ObsLogBridgeAnchor64,
+    pub field_count: u32,
+    reserved: u32,
+    pub message: ExportLogText,
+    pub fields: [8]ExportLogField,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn empty_export_text() -> ExportLogText {
+    let zero: u8 = 0
+    return ExportLogText { len: 0, truncated: 0, bytes: [zero; 128] }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn empty_export_record(severity: u32, site_id: u32) -> ExportLogRecord {
+    let empty = empty_export_text()
+    let field = ExportLogField { key_id: 0, kind: 0, number: 0, key: empty, text: empty }
+    return ExportLogRecord {
+        anchor: ObsLogBridgeAnchor64 {
+            severity: severity, site_id: site_id, span_id: 0, log_seq: 0,
+            trace_id_hi: 0, trace_id_lo: 0, mono_ns: 0, task_id_gen: 0, reserved0: 0,
+        },
+        field_count: 0, reserved: 0, message: empty, fields: [field; 8],
+    }
+}
+
+@repr(.c)
+struct LogSubmission {
+    anchor: ObsLogBridgeAnchor64,
+    depth: u64,
+}
+
+// The bounded diagnostic API projects this result down to queue bookkeeping.
+// Access to the full anchor is exposed separately through an @io contract.
+@pure
+@no_alloc
+@no_suspend
+extern "C" fn keel_obs_log_submit(record: ExportLogRecord, limit: u32) -> LogSubmission
+
+@no_alloc
+@no_suspend
+extern "C" fn keel_obs_log_poll() -> ExportLogRecord
+
+@no_alloc
+@no_suspend
+extern "C" fn keel_obs_log_dropped() -> u64
+
+@no_alloc
+@no_suspend
+fn export_log_submit_native(record: ExportLogRecord, limit: u32) -> (ObsLogBridgeAnchor64, u64) {
+    let submitted = unsafe { keel_obs_log_submit(record, limit) }
+    return (submitted.anchor, submitted.depth)
+}
+
+@no_alloc
+@no_suspend
+fn export_log_poll_native() -> Option[ExportLogRecord] {
+    let record = unsafe { keel_obs_log_poll() }
+    if record.anchor.log_seq == 0 { return None }
+    return Some(record)
+}
+
+@no_alloc
+@no_suspend
+fn export_log_dropped_native() -> u64 {
+    return unsafe { keel_obs_log_dropped() }
+}
+
+@io
+@no_alloc
+@no_suspend
+pub fn export_log_submit(record: ExportLogRecord, limit: u32) -> (ObsLogBridgeAnchor64, u64) {
+    return export_log_submit_impl(record, limit)
+}
+
+pub struct ExportLogReceipt {
+    pub site_id: u32,
+    pub span_id: u64,
+    pub log_seq: u64,
+    pub trace_id_hi: u64,
+    pub trace_id_lo: u64,
+    pub depth: u64,
+}
+
+// Submit a bounded diagnostic and return its queue and correlation fields.
+@no_alloc
+@no_suspend
+pub fn export_log_submit_bounded(record: ExportLogRecord, limit: u32) -> ExportLogReceipt {
+    let (anchor, depth) = export_log_submit_impl(record, limit)
+    return ExportLogReceipt {
+        site_id: anchor.site_id, span_id: anchor.span_id, log_seq: anchor.log_seq,
+        trace_id_hi: anchor.trace_id_hi, trace_id_lo: anchor.trace_id_lo, depth: depth,
+    }
+}
+
+@cfg(target_os: "linux")
+@no_alloc
+@no_suspend
+fn export_log_submit_impl(record: ExportLogRecord, limit: u32) -> (ObsLogBridgeAnchor64, u64) {
+    return export_log_submit_native(record, limit)
+}
+
+@cfg(target_os: "linux")
+@no_alloc
+@no_suspend
+pub fn export_log_poll() -> Option[ExportLogRecord] {
+    return export_log_poll_native()
+}
+
+@cfg(target_os: "linux")
+@no_alloc
+@no_suspend
+pub fn export_log_dropped() -> u64 {
+    return export_log_dropped_native()
+}
+
+
+@cfg(target_os: "macos")
+@no_alloc
+@no_suspend
+fn export_log_submit_impl(record: ExportLogRecord, limit: u32) -> (ObsLogBridgeAnchor64, u64) {
+    return export_log_submit_native(record, limit)
+}
+
+@cfg(target_os: "macos")
+@no_alloc
+@no_suspend
+pub fn export_log_poll() -> Option[ExportLogRecord] {
+    return export_log_poll_native()
+}
+
+@cfg(target_os: "macos")
+@no_alloc
+@no_suspend
+pub fn export_log_dropped() -> u64 {
+    return export_log_dropped_native()
+}
+
+
+@cfg(target_os: "windows")
+@no_alloc
+@no_suspend
+fn export_log_submit_impl(record: ExportLogRecord, limit: u32) -> (ObsLogBridgeAnchor64, u64) {
+    return export_log_submit_native(record, limit)
+}
+
+@cfg(target_os: "windows")
+@no_alloc
+@no_suspend
+pub fn export_log_poll() -> Option[ExportLogRecord] {
+    return export_log_poll_native()
+}
+
+@cfg(target_os: "windows")
+@no_alloc
+@no_suspend
+pub fn export_log_dropped() -> u64 {
+    return export_log_dropped_native()
+}
+
+
+@pure
+@no_alloc
+@no_suspend
+extern "C" fn keel_obs_log_wasm_push(record: ExportLogRecord, limit: u32) -> LogSubmission
+
+@no_alloc
+@no_suspend
+extern "C" fn keel_obs_log_wasm_take() -> ExportLogRecord
+
+@no_alloc
+@no_suspend
+extern "C" fn keel_obs_log_wasm_dropped() -> u64
+
+// Freestanding hosts can expose export_log_poll through their Wasm application
+// exports. The queue is linked only into applications that use observability.
+@cfg(target_os: "unknown")
+@no_alloc
+@no_suspend
+fn export_log_submit_impl(record: ExportLogRecord, limit: u32) -> (ObsLogBridgeAnchor64, u64) {
+    let submitted = unsafe { keel_obs_log_wasm_push(record, limit) }
+    return (submitted.anchor, submitted.depth)
+}
+
+@cfg(target_os: "unknown")
+@no_alloc
+@no_suspend
+pub fn export_log_poll() -> Option[ExportLogRecord] {
+    let record = unsafe { keel_obs_log_wasm_take() }
+    if record.anchor.log_seq != 0 { return Some(record) }
+    return None
+}
+
+@cfg(target_os: "unknown")
+@no_alloc
+@no_suspend
+pub fn export_log_dropped() -> u64 {
+    return unsafe { keel_obs_log_wasm_dropped() }
+}
+
+@no_alloc
+@no_suspend
+extern "C" fn keel_obs_log_wasi_write(record: ExportLogRecord)
+
+@cfg(target_os: "wasip2")
+@no_alloc
+@no_suspend
+fn export_log_submit_impl(record: ExportLogRecord, limit: u32) -> (ObsLogBridgeAnchor64, u64) {
+    if limit == 0 { return (record.anchor, 0) }
+    unsafe { keel_obs_log_wasi_write(record) }
+    return (record.anchor, 1)
+}
+
+@cfg(target_os: "wasip2")
+@no_alloc
+@no_suspend
+pub fn export_log_poll() -> Option[ExportLogRecord] {
+    return None
+}
+
+@cfg(target_os: "wasip2")
+@no_alloc
+@no_suspend
+pub fn export_log_dropped() -> u64 {
+    return 0
+}
+
+@no_alloc
+@no_suspend
+extern "C" fn keel_obs_log_set_manual_polling(manual: bool)
+
+@cfg(target_os: "linux")
+pub fn export_log_set_manual_polling(manual: bool) {
+    unsafe { keel_obs_log_set_manual_polling(manual) }
+}
+
+@cfg(target_os: "macos")
+pub fn export_log_set_manual_polling(manual: bool) {
+    unsafe { keel_obs_log_set_manual_polling(manual) }
+}
+
+@cfg(target_os: "windows")
+pub fn export_log_set_manual_polling(manual: bool) {
+    unsafe { keel_obs_log_set_manual_polling(manual) }
+}
+
+@cfg(target_os: "unknown")
+pub fn export_log_set_manual_polling(manual: bool) {}
+
+@cfg(target_os: "wasip2")
+pub fn export_log_set_manual_polling(manual: bool) {}

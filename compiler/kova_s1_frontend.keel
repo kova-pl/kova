@@ -5,7 +5,7 @@ import host_codegen_backend
 import direct_aarch64.{DIRECT_AARCH64_LINUX, direct_aarch64_linux_target, direct_aarch64_object}
 import direct_wasm32.{direct_wasm32_object}
 import host_codegen_cache
-import llvm_ir_lower.{LIL_LIBC_MODE, LilBackendOptions, LilBackend, LilInspectOptions, lil_backend_destroy, lil_backend_emit_native_object, lil_backend_inspect_kir_target, lil_backend_last_timing_us, lil_backend_link_wasm_kir_ex}
+import llvm_ir_lower.{LilBackendOptions, LilBackend, LilInspectOptions, lil_backend_destroy, lil_backend_emit_native_object, lil_backend_inspect_kir_target, lil_backend_last_timing_us, lil_backend_link_wasm_kir_ex}
 import target_abi.{lil_c_native_data_layout}
 import host_project_build
 import host_obs_cli
@@ -76,12 +76,6 @@ extern "C" fn keel_llvm_bridge_worker_entry(request_path: String) -> i32
 
 extern "C" fn keel_rt_set_env(name: String, value: String)
 
-const STAGE1_WASM_SPLIT: Key[i64] = Key[i64] {}
-
-const STAGE1_BUILD_TIMINGS: Key[HostBuildTimings] = Key[HostBuildTimings] {}
-
-const STAGE1_DEPFILE_TARGETS: Key[Vec[String]] = Key[Vec[String]] {}
-
 fn stage1_frontend_overlays(project: i64) -> Vec[HostFrontendOverlay] {
     let project_overlays = host_project_overlays(project)
     defer project_overlays.destroy()
@@ -92,7 +86,7 @@ fn stage1_frontend_overlays(project: i64) -> Vec[HostFrontendOverlay] {
     return overlays
 }
 
-fn stage1_frontend[T](body: fn() -> T) -> T {
+fn stage1_frontend[T](body: fn(HfcScope) -> T) -> T {
     return host_frontend_scope(HostFrontendServices {
         project_root: host_project_root, project_cache_dir: host_project_cache_dir, std_root: host_std_root,
         overlays: stage1_frontend_overlays, native_source: host_project_native_source,
@@ -109,19 +103,19 @@ fn register_builtin(st: CompilerState, name: String, ret: i64, first: i64, secon
     let _id: i64 = reg_fn(st, name, ret, param_types, -1, 0)
 }
 
-fn timing_mark(timings: i64, index: i64) {
+fn timing_mark(build_timings: Option[HostBuildTimings], timings: i64, index: i64) {
     let now: i64 = unsafe { keel_monotonic_now_ns() }
     let previous: i64 = ivec_get(timings, 0)
     ivec_set(timings, index, ivec_get(timings, index) + (now - previous) / 1000)
     ivec_set(timings, 0, now)
-    if let Some(report) = context.get(STAGE1_BUILD_TIMINGS) {
+    if let Some(report) = build_timings {
         host_build_timing_span(report, index, previous - ivec_get(timings, 11), now - previous)
     }
 }
 
-fn backend_timing_span(timings: i64, start: i64) {
+fn backend_timing_span(build_timings: Option[HostBuildTimings], timings: i64, start: i64) {
     let now: i64 = unsafe { keel_monotonic_now_ns() }
-    if let Some(report) = context.get(STAGE1_BUILD_TIMINGS) {
+    if let Some(report) = build_timings {
         host_build_timing_span(report, 6, start - ivec_get(timings, 11), now - start)
     }
     ivec_set(timings, 0, now)
@@ -160,7 +154,7 @@ fn print_timing_row(name: String, value: String) {
     unsafe { keel_eprintln("  " + name + "  " + value) }
 }
 
-fn print_timings(timings: i64, json: bool) {
+fn print_timings(frontend: Option[HfcScope], timings: i64, json: bool) {
     let deserialize_us: i64 = ivec_get(timings, 6)
     let skipped: String = if ivec_get(timings, 15) > 0 && deserialize_us == 0 { "true" } else { "false" }
     if json {
@@ -181,11 +175,11 @@ fn print_timings(timings: i64, json: bool) {
             ",\"cgu_total\":" + timing_value(timings, 12) +
             ",\"cgu_hits\":" + timing_value(timings, 13) +
             ",\"cgu_misses\":" + timing_value(timings, 14) +
-            ",\"frontend_whole_hits\":" + unsafe { host_frontend_stat("whole_hits") } +
-            ",\"frontend_patch_hits\":" + unsafe { host_frontend_stat("patch_hits") } +
-            ",\"frontend_package_hits\":" + unsafe { host_frontend_stat("package_hits") } +
-            ",\"frontend_package_misses\":" + unsafe { host_frontend_stat("package_misses") } +
-            ",\"frontend_invalidations\":" + unsafe { host_frontend_stat("invalidations") } +
+            ",\"frontend_whole_hits\":" + unsafe { host_frontend_stat(frontend, "whole_hits") } +
+            ",\"frontend_patch_hits\":" + unsafe { host_frontend_stat(frontend, "patch_hits") } +
+            ",\"frontend_package_hits\":" + unsafe { host_frontend_stat(frontend, "package_hits") } +
+            ",\"frontend_package_misses\":" + unsafe { host_frontend_stat(frontend, "package_misses") } +
+            ",\"frontend_invalidations\":" + unsafe { host_frontend_stat(frontend, "invalidations") } +
             ",\"total_us\":" + timing_value(timings, 10) + "}")
         return
     }
@@ -203,14 +197,14 @@ fn print_timings(timings: i64, json: bool) {
     print_timing_row("cgu_total       ", timing_value(timings, 12))
     print_timing_row("cgu_hits        ", timing_value(timings, 13))
     print_timing_row("cgu_misses      ", timing_value(timings, 14))
-    print_timing_row("frontend_hits   ", unsafe { host_frontend_stat("patch_hits") })
-    print_timing_row("frontend_whole  ", unsafe { host_frontend_stat("whole_hits") })
-    print_timing_row("frontend_pkg_hit", unsafe { host_frontend_stat("package_hits") })
-    print_timing_row("frontend_pkg_mis", unsafe { host_frontend_stat("package_misses") })
+    print_timing_row("frontend_hits   ", unsafe { host_frontend_stat(frontend, "patch_hits") })
+    print_timing_row("frontend_whole  ", unsafe { host_frontend_stat(frontend, "whole_hits") })
+    print_timing_row("frontend_pkg_hit", unsafe { host_frontend_stat(frontend, "package_hits") })
+    print_timing_row("frontend_pkg_mis", unsafe { host_frontend_stat(frontend, "package_misses") })
     print_timing_row("total           ", timing_value(timings, 10))
 }
 
-fn compile_program_to_kir(st: CompilerState, starts: i64, timings: i64, check_result_only: bool) -> String {
+fn compile_program_to_kir(st: CompilerState, starts: i64, timings: i64, check_result_only: bool, build_timings: Option[HostBuildTimings]) -> String {
     // Materialization keeps source anchors for verification and diagnostics.
     write_state_cell(st.emit_kir_locs, 1)
     if read_state_cell(st.structured_output) != 0 && read_state_cell(st.check_only) == 0 {
@@ -267,9 +261,9 @@ fn compile_program_to_kir(st: CompilerState, starts: i64, timings: i64, check_re
     if error_count(st) != 0 {
         return ""
     }
-    if timings != 0 { timing_mark(timings, 3) }
+    if timings != 0 { timing_mark(build_timings, timings, 3) }
     fold_comptime_constants(st)
-    if timings != 0 { timing_mark(timings, 4) }
+    if timings != 0 { timing_mark(build_timings, timings, 4) }
     validate_schema_fields(st)
     validate_schema_applications(st)
     generate_recipes(st)
@@ -291,6 +285,7 @@ fn compile_program_to_kir(st: CompilerState, starts: i64, timings: i64, check_re
         emit_declaration(st, ivec_get(declarations, i))
         i += 1
     }
+    if error_count(st) == 0 { validate_body_effects(st) }
     if error_count(st) != 0 {
         return ""
     }
@@ -310,7 +305,8 @@ fn compile_program_to_kir(st: CompilerState, starts: i64, timings: i64, check_re
         i += 1
     }
     emit_value_equality_functions(st)
-    emit_context_dispatchers(st)
+    check_with_err_suspension(st)
+    emit_manager_ffi_externs(st)
     emit_isolate_runtime(st)
     emit_cleanup_runtime(st)
     emit_typed_evidence_runtime(st)
@@ -336,38 +332,6 @@ fn compile_program_to_kir(st: CompilerState, starts: i64, timings: i64, check_re
         emit_line(st, svec_get(st.closure_structs, i))
         i += 1
     }
-    let keys: i64 = ivec_new()
-    i = 0
-    while i < ivec_len(st.context_key_types) {
-        let ty: i64 = ivec_get(st.context_key_types, i)
-        let id = context_key_id(st, ty).bitcast[u64]()
-        let mut j: i64 = ivec_push(keys, ty)
-        while j > 0 && id < (context_key_id(st, ivec_get(keys, j - 1)).bitcast[u64]()) {
-            ivec_set(keys, j, ivec_get(keys, j - 1))
-            j -= 1
-        }
-        ivec_set(keys, j, ty)
-        i += 1
-    }
-    i = 0
-    while i < ivec_len(keys) {
-        let ty: i64 = ivec_get(keys, i)
-        let id = context_key_id(st, ty)
-        let mut operand = unsigned_text(id.bitcast[u64]())
-        let mut j = 0
-        while j < st.context_slots.len() {
-            let slot = st.context_slots.index_get(j)
-            if slot.id == id {
-                operand = "$ctx." + operand
-                emit_line(st, "CTX_SLOT " + operand + " " + bmeta_quote(slot.fingerprint) +
-                    " " + bmeta_quote(slot.canonical))
-                break
-            }
-            j += 1
-        }
-        emit_line(st, "CTX_KEY " + operand + " " + ty_to_kir(st, type_component(st, ty, 0)))
-        i += 1
-    }
     // Header helpers can precede the first user function. Give synthetic
     // instructions an entry-source anchor before they inherit later locations.
     emit_kir_location(st, 0)
@@ -377,7 +341,7 @@ fn compile_program_to_kir(st: CompilerState, starts: i64, timings: i64, check_re
     buf_push_str(read_state_cell(st.kir_buf), program)
     if error_count(st) != 0 { return "" }
     write_state_cell(st.snapshot_body_complete, 1)
-    if timings != 0 { timing_mark(timings, 5) }
+    if timings != 0 { timing_mark(build_timings, timings, 5) }
     let kir = buf_as_str(read_state_cell(st.kir_buf))
     return if check_result_only { kir } else { kir_deduplicate_locations(kir) }
 }
@@ -385,6 +349,13 @@ fn compile_program_to_kir(st: CompilerState, starts: i64, timings: i64, check_re
 // ── CLI Driver ────────────────────────────────────────────────────────────────
 
 struct CliOptions {
+    frontend: Option[HfcScope] = None,
+    check_diagnostics: Option[Vec[bool]] = None,
+    build_timings: Option[HostBuildTimings] = None,
+    depfile_targets: Option[Vec[String]] = None,
+    wasm_split_project: i64 = 0,
+    libc_mode: String = "",
+    backend_cache: Option[LilCacheServices] = None,
     input: String,
     output: String,
     depfile_path: String,
@@ -490,18 +461,13 @@ fn stage1_native_ir_check(command: String, opts: CliOptions) -> bool {
 }
 
 fn frontend_cache_options_key(command: String, opts: CliOptions, project: i64, input: String) -> String {
-    let root: String = unsafe { host_project_root(project) }
-    let entry: String = canonical_file(input)
-    let mut relative_entry: String = entry
-    if !str_eq(root, "") && !str_eq(entry, "") {
-        relative_entry = path_relative(root, entry)
-    }
     return cacheable_environment_fingerprint("frontend-options", [
         command, opts.target, buf_as_str(opts.definitions), i64_text(flag(opts.system_libs)),
         i64_text(opts.opt_level), i64_text(flag(opts.shared)), opts.coro_mode,
         unsafe { keel_env_get("KEEL_KIR_LOCS") }, unsafe { keel_env_get("KEEL_PREVIEWS") },
         if str_starts_with(command, "check-") && stage1_verify_lowering(opts, false) { "verify" } else { "" },
-        relative_entry,
+        unsafe { keel_env_get("KEEL_ERR_BREADCRUMBS") },
+        hac_frontend_source_path(project, input),
     ])
 }
 
@@ -664,10 +630,11 @@ fn stage1_lint_snapshot(st: CompilerState, path: String) -> String {
 }
 
 fn stage1_analyze_snapshot(entry_path: String, overlay_handle: i64, include_lints: i64) -> String {
-    return stage1_analyze_project_snapshot(entry_path, 0, overlay_handle, include_lints)
+    return stage1_analyze_project_snapshot(entry_path, 0, overlay_handle, include_lints, false)
 }
 
-fn stage1_analyze_project_snapshot(entry_path: String, project: i64, overlay_handle: i64, include_lints: i64) -> String {
+fn stage1_analyze_project_snapshot(entry_path: String, project: i64, overlay_handle: i64, include_lints: i64,
+                                   include_kir_paths: bool) -> String {
     let want_lints = include_lints % 2 != 0
     let is_check_only = (include_lints / 2) % 2 != 0
     let st: CompilerState = st_new(false)
@@ -677,13 +644,15 @@ fn stage1_analyze_project_snapshot(entry_path: String, project: i64, overlay_han
     write_state_cell(st.overlay_handle, overlay_handle)
     write_state_cell(st.snapshot_schema, 2)
     write_state_cell(st.emit_lints, flag(want_lints))
+    // Backend snapshots use the same loader source identities as the compiled KIR.
+    write_state_cell(st.emit_kir_locs, flag(include_kir_paths))
     let starts: i64 = ivec_new()
     if load_program(st, entry_path, starts, project) {
         if error_count(st) == 0 {
-            let _kir: String = compile_program_to_kir(st, starts, 0, false)
+            let _kir: String = compile_program_to_kir(st, starts, 0, false, None)
         }
     }
     if is_check_only { return semantic_check_snapshot(st, want_lints) }
     if include_lints == 5 { return stage1_lint_snapshot(st, entry_path) }
-    return semantic_snapshot(st, false)
+    return semantic_snapshot_with_paths(st, false, include_kir_paths)
 }
