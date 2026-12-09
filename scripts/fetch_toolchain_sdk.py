@@ -222,6 +222,27 @@ def has_openssl_threads(path: Path) -> bool:
     return False
 
 
+def _response_socket(response: object):
+    raw = getattr(getattr(response, "fp", None), "raw", None)
+    candidate = getattr(raw, "_sock", None)
+    if candidate is not None:
+        return candidate
+
+    raw = getattr(response, "raw", None)
+    for attribute in ("_fp", "fp", "raw"):
+        if raw is None:
+            return None
+        raw = getattr(raw, attribute, None)
+    return getattr(raw, "_sock", None)
+
+
+def _cap_response_socket_timeout(response: object, timeout: float) -> None:
+    socket = _response_socket(response)
+    settimeout = getattr(socket, "settimeout", None)
+    if settimeout is not None:
+        settimeout(timeout)
+
+
 def download_record(
     record: dict,
     destination: Path,
@@ -237,28 +258,36 @@ def download_record(
         # urllib copies ordinary headers to redirects, including cross-host redirects.
         request.add_unredirected_header("Authorization", f"Bearer {token}")
 
+    clock = time.monotonic
+
+    def timeout_error() -> TimeoutError:
+        return TimeoutError(
+            f"download attempt exceeded {attempt_timeout:g}-second wall-clock deadline"
+        )
+
     for attempt in range(4):
-        deadline = time.monotonic() + attempt_timeout
+        deadline = clock() + attempt_timeout
         try:
+            remaining = deadline - clock()
+            if remaining <= 0:
+                raise timeout_error()
             with urllib.request.urlopen(
-                request, timeout=min(DOWNLOAD_SOCKET_TIMEOUT_SECONDS, attempt_timeout)
+                request, timeout=min(DOWNLOAD_SOCKET_TIMEOUT_SECONDS, remaining)
             ) as response, destination.open("wb") as stream:
                 read_chunk = getattr(response, "read1", response.read)
                 while True:
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError(
-                            f"download attempt exceeded {attempt_timeout:g}-second "
-                            "wall-clock deadline"
-                        )
+                    remaining = deadline - clock()
+                    if remaining <= 0:
+                        raise timeout_error()
+                    _cap_response_socket_timeout(
+                        response, min(DOWNLOAD_SOCKET_TIMEOUT_SECONDS, remaining)
+                    )
                     chunk = read_chunk(DOWNLOAD_CHUNK_SIZE)
+                    if clock() > deadline:
+                        raise timeout_error()
                     if not chunk:
                         break
                     stream.write(chunk)
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError(
-                            f"download attempt exceeded {attempt_timeout:g}-second "
-                            "wall-clock deadline"
-                        )
                 content_length = response.headers.get("Content-Length")
                 if content_length and stream.tell() < int(content_length):
                     raise ConnectionError("incomplete HTTP response")

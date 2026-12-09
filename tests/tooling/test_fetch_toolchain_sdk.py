@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 import urllib.error
@@ -523,15 +524,50 @@ class ReleaseDownloadTests(unittest.TestCase):
             self.now += seconds
 
     class _TrickleResponse(io.BytesIO):
-        def __init__(self, payload, clock, delay_per_read):
+        def __init__(self, payload, clock, delay_per_read=0.0, delays=None):
             super().__init__(payload)
             self.headers = Message()
             self.clock = clock
             self.delay_per_read = delay_per_read
+            self.delays = list(delays or ())
 
         def read1(self, size):
-            self.clock.advance(self.delay_per_read)
+            delay = self.delays.pop(0) if self.delays else self.delay_per_read
+            self.clock.advance(delay)
             return super().read1(size)
+
+    class _SteppingClock:
+        def __init__(self, step):
+            self.now = 0.0
+            self.step = step
+
+        def monotonic(self):
+            now = self.now
+            self.now += self.step
+            return now
+
+    class _RecordingSocket:
+        def __init__(self):
+            self.timeouts = []
+
+        def settimeout(self, timeout):
+            self.timeouts.append(timeout)
+
+    class _SocketResponse(io.BytesIO):
+        def __init__(self, payload, *, fp_socket_path=True):
+            super().__init__(payload)
+            self.headers = Message()
+            self.socket = ReleaseDownloadTests._RecordingSocket()
+            if fp_socket_path:
+                self.fp = SimpleNamespace(
+                    raw=SimpleNamespace(_sock=self.socket)
+                )
+            else:
+                self.raw = SimpleNamespace(
+                    _fp=SimpleNamespace(
+                        fp=SimpleNamespace(raw=SimpleNamespace(_sock=self.socket))
+                    )
+                )
 
     def test_bearer_header_is_scoped_to_the_initial_github_request(self):
         with tempfile.TemporaryDirectory() as temporary, patch.dict(
@@ -600,6 +636,42 @@ class ReleaseDownloadTests(unittest.TestCase):
         self.assertEqual(destination.read_bytes(), b"asset")
         self.assertIn(destination, removed)
         self.assertEqual([call.args[0] for call in sleep.call_args_list], [1])
+
+    def test_deadline_expiry_on_final_eof_read_is_rejected_and_retried(self):
+        url = "https://github.com/asset"
+        clock = self._FakeClock()
+        slow_response = self._TrickleResponse(b"asset", clock, delays=(0.6, 0.6))
+        success_response = io.BytesIO(b"asset")
+        success_response.headers = Message()
+        success_response.headers["Content-Length"] = "5"
+
+        with tempfile.TemporaryDirectory() as temporary, patch.object(
+            fetcher.time, "monotonic", clock.monotonic
+        ), patch.object(
+            urllib.request, "urlopen", side_effect=[slow_response, success_response]
+        ), patch.object(fetcher.time, "sleep") as sleep:
+            destination = Path(temporary) / "asset"
+            fetcher.download_record({"url": url}, destination, attempt_timeout=1.0)
+            self.assertEqual(destination.read_bytes(), b"asset")
+
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [1])
+
+    def test_open_and_read_timeouts_are_capped_by_attempt_deadline(self):
+        url = "https://github.com/asset"
+        for fp_socket_path in (True, False):
+            with self.subTest(fp_socket_path=fp_socket_path):
+                clock = self._SteppingClock(step=0.2)
+                response = self._SocketResponse(b"asset", fp_socket_path=fp_socket_path)
+                with tempfile.TemporaryDirectory() as temporary, patch.object(
+                    fetcher.time, "monotonic", clock.monotonic
+                ), patch.object(urllib.request, "urlopen", return_value=response) as open_url:
+                    destination = Path(temporary) / "asset"
+                    fetcher.download_record({"url": url}, destination, attempt_timeout=1.0)
+
+                self.assertAlmostEqual(open_url.call_args.kwargs["timeout"], 0.8)
+                self.assertEqual(len(response.socket.timeouts), 2)
+                self.assertAlmostEqual(response.socket.timeouts[0], 0.6)
+                self.assertAlmostEqual(response.socket.timeouts[1], 0.2)
 
     def test_every_expired_attempt_fails_with_a_clear_timeout_message(self):
         url = "https://github.com/asset"
