@@ -35,9 +35,13 @@ def write_project(root):
     for package in packages:
         functions = [f"fn {package}_{i}() -> i64 {{ return {i} }}" for i in range(8)]
         total = " + ".join(f"{package}_{i}()" for i in range(8))
+        imports = ""
+        if package == "alpha":
+            imports = "".join(f"import {dep}.{{{dep}_total}}\n" for dep in packages[1:])
+            total += " + beta_total() + gamma_total() + delta_total() - 84"
         write(
             root / f"src/{package}/{package}.keel",
-            f"package relocated.{package}\n" + "\n".join(functions)
+            f"package relocated.{package}\n" + imports + "\n".join(functions)
             + f"\npub fn {package}_total() -> i64 {{ return {total} }}\n",
         )
     write(
