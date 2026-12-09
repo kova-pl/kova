@@ -541,10 +541,20 @@ double asinh(double x) {
     return __builtin_copysign(result, x);
 }
 
-double acosh(double x) {
+static double acosh_in_domain(double x) {
     if (x >= 0x1p28) return log(x) + ln2.hi;
     const double d = x - 1.0;
     return log1p(d + __builtin_sqrt(d * (x + 1.0)));
+}
+
+double acosh(double x) {
+    if (!(x >= 1.0)) return NAN_VALUE;
+    return acosh_in_domain(x);
+}
+
+float acoshf(float x) {
+    if (!(x >= 1.0f)) return (float)NAN_VALUE;
+    return (float)acosh_in_domain(x);
 }
 
 double atanh(double x) {
@@ -606,7 +616,6 @@ FLOAT_UNARY(sinh)
 FLOAT_UNARY(cosh)
 FLOAT_UNARY(tanh)
 FLOAT_UNARY(asinh)
-FLOAT_UNARY(acosh)
 FLOAT_UNARY(atanh)
 FLOAT_UNARY(exp)
 FLOAT_UNARY(exp2)
