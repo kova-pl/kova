@@ -456,6 +456,10 @@ async function externalBase(compiler, work, t, stage1) {
   }
   const baseLoader = await createLoader(mapForBase, {
     fetch: async file => new Response(baseFiles.get(file), {headers: {"Content-Type": "application/wasm"}}),
+    // The catalog links the simulation clock, but this fixture never calls it.
+    env: {
+      keel_sim_cap_clock_now_ns: () => { throw Error("unexpected simulation clock call") },
+    },
   })
   for (const pack of packages) await baseLoader.loadChunk(pack.logical_id)
   const app = join(work, "external-app")
