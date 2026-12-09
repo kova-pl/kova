@@ -1,6 +1,7 @@
 package kova_stage1
 
 import host_artifact_cache
+import build_cas
 import host_codegen_driver
 import host_debug_decode
 import host_project_build
@@ -264,7 +265,7 @@ fn hcb_link_trace(state: HcbWasmState, request: HwsTraceRequest) -> Result[void,
     return Ok(void)
 }
 
-fn hcb_wasm_backend(state: Option[HcbWasmState]) -> HwsBackend {
+fn hcb_wasm_backend(state: Option[HcbWasmState], queue: Option[HostCacheGcQueue]) -> HwsBackend {
     let infer = |request: HwsBuildRequest, plan: HwsChunkPlan| -> Result[HwsAbiEvidence, String] {
         let active = state ?? { return Err("missing WASM symbol locations") }
         return hcb_infer_wasm(active, request, plan)
@@ -274,12 +275,12 @@ fn hcb_wasm_backend(state: Option[HcbWasmState]) -> HwsBackend {
         let active = state ?? { return Err("missing WASM symbol locations") }
         return hcb_link_trace(active, request)
     }
-    return HwsBackend { runtime_dir: lie_wasm_runtime_dir(),
+    return HwsBackend { runtime_dir: lie_wasm_runtime_dir(), gc_queue: queue,
         verify_sources: Some(stage1_verify_split_sources), infer_chunk_abi: Some(infer),
         link_chunk: Some(link_chunk), link_trace: Some(link_trace), gzip_size: Some(lie_gzip_size) }
 }
 
-fn hcb_wasm_build(request: HcdWasmRequest) -> Result[i64, String] {
+fn hcb_wasm_build(request: HcdWasmRequest, queue: Option[HostCacheGcQueue]) -> Result[i64, String] {
     let overlays = hcd_project_overlays(request.project)
     defer overlays.destroy()
     let functions = try hcb_functions(request.kir, request.input, request.snapshot)
@@ -291,11 +292,11 @@ fn hcb_wasm_build(request: HcdWasmRequest) -> Result[i64, String] {
         output: request.output, emit: request.emit, manifest: request.manifest, base_url: request.base_url,
         wasm_debug: request.wasm_debug, kir: request.kir, snapshot: request.snapshot, trace: request.trace,
         keep_object: request.keep_object, libraries: request.libraries, split: request.split, overlays: overlays,
-    }, hcb_wasm_backend(Some(state)))
+    }, hcb_wasm_backend(Some(state), queue))
 }
 
-fn hcb_pack_base(request: HcdWasmPackRequest) -> Result[i64, String] {
-    return hws_pack_base(request.target, request.output, request.base_url, request.include, hcb_wasm_backend(None))
+fn hcb_pack_base(request: HcdWasmPackRequest, queue: Option[HostCacheGcQueue]) -> Result[i64, String] {
+    return hws_pack_base(request.target, request.output, request.base_url, request.include, hcb_wasm_backend(None, queue))
 }
 
 fn hcb_analyze_trace(request: HcdWasmTraceRequest) -> Result[i64, String] {
@@ -360,12 +361,15 @@ fn hcb_artifact_backend() -> HacBackend {
         probe_link: hcb_link_probe, build_id: None }
 }
 
-fn hcb_hooks() -> HcdHooks {
+fn hcb_hooks(frontend: Option[HfcScope]) -> HcdHooks {
     let backend = hcb_artifact_backend()
+    let queue = hfc_gc_queue(frontend)
     let observed = |request: HcdObservedRequest| { return hac_observed_build(backend, request) }
     let probe = |request: HcdProbeRequest| { return hac_run_probe(backend, request) }
+    let wasm_build = |request: HcdWasmRequest| { return hcb_wasm_build(request, queue) }
+    let wasm_pack = |request: HcdWasmPackRequest| { return hcb_pack_base(request, queue) }
     return HcdHooks { prepare_split: Some(hcb_prepare_split), frontend_overlay: Some(stage1_codegen_overlay_project),
-        wasm_build: Some(hcb_wasm_build), wasm_pack_base: Some(hcb_pack_base), wasm_analyze_trace: Some(hcb_analyze_trace),
+        wasm_build: Some(wasm_build), wasm_pack_base: Some(wasm_pack), wasm_analyze_trace: Some(hcb_analyze_trace),
         debug_decode: Some(hdd_decode_crash_packet_json), gzip_size: Some(lie_gzip_size), wasm_size: Some(hws_wasm_size),
         observed_build: Some(observed), run_probe: Some(probe) }
 }

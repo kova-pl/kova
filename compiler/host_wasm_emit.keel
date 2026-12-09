@@ -500,6 +500,7 @@ pub struct HwsTraceRequest {
     pub symbols: HwsTraceSymbols, pub scratch: String, pub baseline: String,
 }
 pub struct HwsBackend {
+    gc_queue: Option[HostCacheGcQueue] = None,
     pub runtime_dir: String,
     pub verify_sources: Option[fn(HwsVerifyRequest) -> String],
     pub infer_chunk_abi: Option[fn(HwsBuildRequest, HwsChunkPlan) -> Result[HwsAbiEvidence, String]],
@@ -746,11 +747,12 @@ fn hws_write_bytes(path: String, bytes: Bytes) -> Result[void, String] {
     return fs.write_bytes_atomic(file, bytes)
 }
 
-fn hws_link_cached(root: String, request: HwsLinkRequest, linker: fn(HwsLinkRequest) -> Result[Bytes, String]) -> Result[Bytes, String] {
+fn hws_link_cached(root: String, request: HwsLinkRequest, linker: fn(HwsLinkRequest) -> Result[Bytes, String],
+    queue: Option[HostCacheGcQueue]) -> Result[Bytes, String] {
     let name = request.chunk.package.name
     let cached = try hac_cached_wasm_chunk(hac_cache_layout(root), HacWasmChunk { name: name, key: request.chunk.key },
         HacCacheLock { acquire: hac_lock_file, release: hac_unlock_file },
-        |_chunk: HacWasmChunk| { return linker(request) })
+        |_chunk: HacWasmChunk| { return linker(request) }, queue)
     if unsafe { keel_env_get("KEEL_DEBUG_WASM_CACHE") } != "" {
         let _written = stage1_stderr("[wasm-cache] " + (if cached.hit { "hit " } else { "miss " }) + name + "\n")
     }
@@ -786,7 +788,8 @@ fn hws_emit_chunks(request: HwsBuildRequest, base: HwsBaseInputs, plan: HwsChunk
         let chunk = hws_chunk(plan, name)
         if chunk.external { continue }
         let cache = if chunk.layer == 3 { local } else { global_cache }
-        let bytes = try hws_link_cached(cache, HwsLinkRequest { build: request, base: base, plan: plan, chunk: chunk, scratch: scratch }, link)
+        let bytes = try hws_link_cached(cache, HwsLinkRequest { build: request, base: base, plan: plan, chunk: chunk, scratch: scratch },
+            link, backend.gc_queue)
         defer bytes.destroy()
         hws_write_bytes(path_join(destination, chunk.url), bytes) catch {
             return Err("cannot materialize WASM chunk `" + chunk.url + "`")

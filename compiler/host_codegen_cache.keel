@@ -1,6 +1,7 @@
 package kova_stage1
 
 import host_artifact_cache
+import build_cas
 import host_frontend_cache
 import host_platform
 import host_macho_hotpatch
@@ -40,7 +41,24 @@ fn hcc_configure(frontend: Option[HfcScope], options: LilBackendOptions, target:
         coro_mode: unsafe { keel_env_get("KEEL_CORO_MODE") }, shared: kind == 2,
         symbols: if options.release_symbols { 1 } else { 0 }, wasm_debug: options.wasm_debug,
     }, env_get("KEEL_SANITIZE_MEM"), env_get("KEEL_SANITIZE_QUARANTINE"))
-    return LilCacheConfig { root: root, fingerprint: fingerprint }
+    return LilCacheConfig { root: root, fingerprint: fingerprint, gc_queue: hfc_gc_queue(frontend) }
+}
+
+// Keep a complete KIR manifest as the seed for each compiler ABI generation.
+// Other actions from the same generation remain eligible for LRU eviction.
+fn hcc_register_generation(frontend: Option[HfcScope], root: String, key: String) {
+    let compiler = hfc_cached_compiler_digest(frontend) catch { return }
+    if !build_digest_valid(compiler) { return }
+    let cache = build_cas_open(root) catch { return }
+    defer build_cas_close(cache)
+    hcc_register_generation_seed(cache, compiler, key)
+}
+
+fn hcc_register_generation_seed(cache: BuildCas, compiler: String, key: String) {
+    let marker = CACHE_GC_GENERATIONS + "/" + compiler
+    let previous = build_read_cache_text(cache, marker)
+    if previous == key || hac_generation_complete(cache.fs, previous) || !hac_generation_complete(cache.fs, key) { return }
+    build_publish_cache_text(cache, marker, key) catch {}
 }
 
 pub fn hcc_cache_services(frontend: Option[HfcScope]) -> LilCacheServices {
@@ -60,10 +78,14 @@ pub fn hcc_cache_services(frontend: Option[HfcScope]) -> LilCacheServices {
         }),
         manifest_key: hac_kir_key,
         manifest_lookup: |root: String, key: String, count: i64, dwarf: bool| {
-            return hac_kir_lookup(hac_cache_layout(root), key, count, dwarf)
+            let hit = hac_kir_lookup(hac_cache_layout(root), key, count, dwarf)
+            if hit.is_some() { hcc_register_generation(frontend, root, key) }
+            return hit
         },
         manifest_store: |root: String, key: String, keys: Vec[String]| {
-            return hac_kir_store(hac_cache_layout(root), key, keys)
+            try hac_kir_store(hac_cache_layout(root), key, keys)
+            hcc_register_generation(frontend, root, key)
+            return Ok(void)
         },
     }
 }

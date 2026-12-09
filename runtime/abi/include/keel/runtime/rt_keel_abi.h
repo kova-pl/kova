@@ -171,6 +171,16 @@ int64_t keel_fs_os_mkdir_all(int64_t fs, const char* path);
 const char* keel_fs_os_temp_dir(int64_t fs);
 int64_t keel_fs_os_write_atomic(int64_t fs, const char* path, const char* content);
 int64_t keel_fs_os_write_bytes_atomic(int64_t fs, const char* path, int64_t bytes_handle);
+int64_t keel_fs_cache_crc32(int64_t bytes_handle);
+int64_t keel_fs_os_cache_publish(int64_t fs, const char* path, const char* digest, int64_t bytes_handle);
+int64_t keel_fs_os_cache_sync_parent(int64_t fs, const char* path);
+/* Returns 1 for copy-on-write clone, 0 for a byte copy, and -1 on failure. */
+int64_t keel_fs_os_materialize(int64_t from, const char* source, int64_t to, const char* path,
+                               int64_t limit, int64_t mode);
+/* Nonblocking shared/exclusive lock. Release with keel_rt_host_unlock_file. */
+int64_t keel_fs_os_cache_lock(int64_t fs, const char* path, int64_t exclusive);
+void keel_fs_os_cache_touch(int64_t fs, const char* path, int64_t debounce_seconds);
+int64_t keel_fs_os_cache_available(int64_t fs);
 const char* keel_fs_os_read_string(int64_t fs, const char* path, int64_t max_bytes);
 int64_t keel_fs_os_exists(int64_t fs, const char* path);
 int64_t keel_fs_os_is_dir(int64_t fs, const char* path);

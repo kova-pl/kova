@@ -475,13 +475,15 @@ pub fn leaf_value() -> i64 { return make_middle().base.value + bias() }
     assert timings["kir_deserialize_us"] == 0, (timings, trace)
 
     entries = list((Path(env["KEEL_CACHE_DIR"]) / "frontend-v1/entries").glob("*/*.json"))
-    entry = json.loads(max(entries, key=lambda path: path.stat().st_mtime_ns).read_text())
+    record = max(entries, key=lambda path: path.stat().st_mtime_ns).read_bytes()
+    entry = json.loads(record.split(b"\n", 1)[1] if record.startswith(b"keel.cache.v2\t") else record)
     assert entry["format"] == "keel.frontend.v2", entry
     assert any(pkg["name"] == "incremental" for pkg in entry["packages"]), entry
     digest = entry["kir"]
     snapshot = Path(env["KEEL_CACHE_DIR"]) / f"frontend-v1/kir/{digest[:2]}/{digest}.kbir"
     original = snapshot.read_bytes()
     assert original.startswith(b"KBIR\x02\x01\0\0"), original[:16]
+    snapshot.chmod(0o600)
     snapshot.write_bytes(original[:11])
     timings, trace = build(mirror, 16)
     assert timings["frontend_whole_hits"] == 0, (timings, trace)
@@ -491,6 +493,7 @@ pub fn leaf_value() -> i64 { return make_middle().base.value + bias() }
     metadata = next(pkg["bmeta"] for pkg in entry["packages"] if pkg["name"] == "middle")
     projection = Path(env["KEEL_CACHE_DIR"]) / f"cas/{metadata[:2]}/{metadata}"
     original = projection.read_bytes()
+    projection.chmod(0o600)
     projection.write_bytes(original[:-1])
     mirror_leaf = mirror / leaf.relative_to(root)
     write(mirror_leaf, mirror_leaf.read_text().replace("return 5", "return 6", 1))

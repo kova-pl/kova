@@ -140,7 +140,8 @@ fn hno_line(body: String, start: i64) -> Result[i64, String] {
 
 // Returns true when delivery required a restore. Existing modified outputs
 // always miss, even when a verified blob is available.
-fn hno_hit(local: BuildCacheFs, root: String, slot: String, cwd: String, key: String) -> Result[bool, String] {
+fn hno_hit(local: BuildCacheFs, root: String, slot: String, cwd: String, key: String,
+    queue: Option[HostCacheGcQueue]) -> Result[bool, String] {
     let body = try hno_open_manifest(try local.read_to_string(slot, HNO_MANIFEST_LIMIT))
     let header_end = try hno_line(body, 0)
     let header = str_slice(body, 0, header_end)
@@ -167,14 +168,9 @@ fn hno_hit(local: BuildCacheFs, root: String, slot: String, cwd: String, key: St
         start = end + 1
     }
     if restoring {
-        let fs = try BuildCacheFs.open(root)
-        defer fs.destroy()
-        let bytes = (try build_cas_get(BuildCas { fs: fs }, blob)) ?? { return Err("missing no-op executable blob") }
-        defer bytes.destroy()
-        if bytes.len() != file.stamp.size || sha256_hex_bytes_buf(bytes) != file.sha256 {
-            return Err("no-op executable blob changed")
-        }
-        try hac_deliver_link(path, bytes, true)
+        let cache = try build_cas_open_with_gc(root, queue)
+        defer build_cas_close(cache)
+        try hac_deliver_cached_link(cache, blob, path, file.stamp.size, file.sha256, true)
         let updated = HnoFile { path: path, stamp: try hca_file_stamp(path), sha256: file.sha256 }
         hno_write_manifest(local, slot, header, HnoLink { output: updated, blob: blob },
             str_slice(body, blob_end + 1, body.len)) catch {}
@@ -294,7 +290,7 @@ pub fn host_noop_build(frontend: Option[HfcScope], plan: DriverCommandPlan, buil
     let slot = build_cache_path("noop-builds-v1", key)
     let root = hac_global_cache_root(driver_option(plan, "--global-cache-dir") ?? { "" })
     if let Ok(fs) = BuildCacheFs.open(local) {
-        let hit = hno_hit(fs, root, slot, cwd, key)
+        let hit = hno_hit(fs, root, slot, cwd, key, scope.gc_queue)
         fs.destroy()
         if let Ok(restored) = hit {
             build_cas_trace("noop", root, 1, 0, key, "checkout-local stat memo")

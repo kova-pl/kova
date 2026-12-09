@@ -390,7 +390,7 @@ fn compile_target_with_backend(command: String, opts: CliOptions, project: i64, 
             let root = host_project_root(project)
             hws_output_dir(if root == "" { hps_real(".") } else { root })
         } else { opts.output }
-        let status: i64 = unsafe { hcd_wasm_chunks(hcb_hooks(), codegen_project, input, opts.target, opts.opt_level,
+        let status: i64 = unsafe { hcd_wasm_chunks(hcb_hooks(opts.frontend), codegen_project, input, opts.target, opts.opt_level,
             output, flag(str_eq(command, "build")), opts.wasm_static_manifest, opts.wasm_base_url, flag(opts.wasm_debug), kir, snapshot) }
         if timings != 0 { backend_timing_span(opts.build_timings, timings, started) }
         return stage1_record_depfile_target(status, opts, output)
@@ -437,7 +437,7 @@ fn compile_target_with_backend(command: String, opts: CliOptions, project: i64, 
     }
     if !str_eq(opts.probe, "") {
         if opts.sanitize_mem { unsafe { keel_rt_set_env("KEEL_SANITIZE_MEM", "1") } }
-        return unsafe { hcd_run_probe(hcb_hooks(), codegen_project, input, kir, opts.probe, libraries, opts.libc_mode, opts.args_start, flag(testing),
+        return unsafe { hcd_run_probe(hcb_hooks(opts.frontend), codegen_project, input, kir, opts.probe, libraries, opts.libc_mode, opts.args_start, flag(testing),
             flag(opts.test_sim), opts.test_seed, flag(opts.test_shrink), opts.track_alloc, flag(opts.sanitize_quarantine), snapshot) }
     }
     if str_eq(command, "build") {
@@ -491,10 +491,10 @@ fn compile_target_with_backend(command: String, opts: CliOptions, project: i64, 
                 !wasm_target(opts.target) && opts.release_symbols != "line-tables",
         }
         let rc = if opts.wasm_trace {
-            unsafe { hcd_wasm_trace(hcb_hooks(), codegen_project, input, opts.target, opts.opt_level,
+            unsafe { hcd_wasm_trace(hcb_hooks(opts.frontend), codegen_project, input, opts.target, opts.opt_level,
                 output, object_path, flag(opts.wasm_debug), libraries, kir, snapshot) }
         } else if opts.verify_perf_lock || !str_eq(opts.obs_anchors, "") {
-            unsafe { hcd_observed_build(hcb_hooks(), codegen_project, input, kir, output, object_path, opts.opt_level, libraries,
+            unsafe { hcd_observed_build(hcb_hooks(opts.frontend), codegen_project, input, kir, output, object_path, opts.opt_level, libraries,
                 opts.libc_mode, flag(opts.self_link), opts.obs_anchors, flag(opts.verify_perf_lock), flag(str_eq(opts.release_symbols, "line-tables")), snapshot) }
         } else if wasm_target(opts.target) {
             host_kir_status(lil_backend_link_wasm_kir_ex(backend, kir, output, options, false))
@@ -587,9 +587,15 @@ fn stage1_check_analysis_with_sink(input: String, project: i64, target: String, 
 
 @export(symbol: "keel_stage1_compile_build_artifact")
 fn stage1_compile_build_artifact(input: String, project: i64, target: String, testing: i64) -> String {
+    return stage1_build_artifact(None, input, project, target, testing)
+}
+
+fn stage1_build_artifact(parent: Option[HfcScope], input: String, project: i64, target: String, testing: i64) -> String {
     let mut opts = default_cli_options(0)
     opts.target = target
-    return stage1_frontend(|frontend: HfcScope| {
+    return stage1_frontend(|scope: HfcScope| {
+        let mut frontend = scope
+        frontend.gc_queue = hfc_gc_queue(parent)
         let mut options = opts
         options.frontend = Some(frontend)
         return compile_input(input, project, testing != 0, options, 0, 0, 0, false)
