@@ -86,7 +86,7 @@ class TestWave1ToWave3Kov1314To1327(unittest.TestCase):
         permit_pool = (ROOT / "std/sync/permit_pool.keel").read_text()
         foreign_lease = (ROOT / "std/mem/foreign_lease.keel").read_text()
         progress = (ROOT / "std/diag/progress.keel").read_text()
-        narrow_cap = (ROOT / "std/diag/narrow_cap.keel").read_text()
+        narrow_cap = (ROOT / "std/sync/narrow_cap.keel").read_text()
         sched_core = (ROOT / "runtime/sched/core.keel").read_text()
         sched_abi = (ROOT / "runtime/sched/c_abi_exports.keel").read_text()
         rt_sched = (ROOT / "runtime/native/rt_sched.c").read_text()
