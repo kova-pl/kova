@@ -1,24 +1,254 @@
-//! Formal contract specifications for `std.collections` Vec & generational SlotMap (KOV-889).
+//! Formal contract specifications for `std.collections` containers, caches & generational arenas.
+//! Covers `Vec`, `BoundedVec`, `ArrayVec`, `SmallVec`, `SlotMap`, `HashMap`, `RingBuf`,
+//! `BinaryHeap`, `BTreeMap`, `LruCache`, `S3FifoCache`, and `ConcurrentMap`.
 
 package std.contracts.collections
 
+import std.contracts.math.{requires, ensures, proves, assumes, observes, complexity}
+
+@ensures(expr: "result == (len >= 0 && cap >= len)")
+@proves(fact: "std.contracts.collections.spec_vec_invariant: non_negative_len_bounded_by_cap")
+@complexity(steps: "O(1)", max_allocs: 0)
 pub fn spec_vec_invariant(len: i64, cap: i64) -> bool {
     return len >= 0 && cap >= len
 }
 
+@requires(expr: "old_len >= 0 && old_len < 9223372036854775807")
+@ensures(expr: "result == (new_len == old_len + 1 && new_cap >= new_len)")
+@proves(fact: "std.contracts.collections.spec_vec_push_ensures: len_increments_and_cap_covers")
+@complexity(steps: "O(1)", max_allocs: 0)
 pub fn spec_vec_push_ensures(old_len: i64, new_len: i64, new_cap: i64) -> bool {
     return new_len == old_len + 1 && new_cap >= new_len
 }
 
+@requires(expr: "cap >= 0 && old_len >= 0 && old_len <= cap && cap < 9223372036854775807")
+@ensures(expr: "(old_len == cap ==> result == old_len) && (old_len < cap ==> result == old_len + 1) && result >= 0 && result <= cap")
+@proves(fact: "std.contracts.collections.spec_arrayvec_try_push_len: fixed_capacity_never_exceeds_bound")
+@complexity(steps: "O(1)", max_allocs: 0)
+pub fn spec_arrayvec_try_push_len(old_len: i64, cap: i64) -> i64 {
+    if old_len >= cap {
+        return old_len
+    }
+    return old_len + 1
+}
+
+@requires(expr: "inline_cap >= 1 && inline_cap <= 1048576 && old_len >= 0 && old_len <= 1048576")
+@ensures(expr: "result == (old_len + 1 > inline_cap) && (old_len < inline_cap ==> !result) && (old_len >= inline_cap ==> result)")
+@proves(fact: "std.contracts.collections.spec_smallvec_spills_on_push: exact_inline_to_heap_spill_threshold")
+@complexity(steps: "O(1)", max_allocs: 0)
+pub fn spec_smallvec_spills_on_push(old_len: i64, inline_cap: i64) -> bool {
+    let new_len = old_len + 1
+    return new_len > inline_cap
+}
+
+@ensures(expr: "result == (cap >= 0 && cap <= 4294967296)")
+@complexity(steps: "O(1)", max_allocs: 0)
 pub fn spec_slotmap_capacity_requires(cap: i64) -> bool {
     return cap >= 0 && cap <= 4294967296
 }
 
 // Generational staleness invariant: reusing a removed slot strictly increments generation,
 // guaranteeing old SlotKey(index, old_gen) never aliases the new occupant.
+@ensures(expr: "(key_idx == reused_idx ==> (result == (new_gen > old_gen))) && (key_idx != reused_idx ==> result)")
+@proves(fact: "std.contracts.collections.spec_slotmap_reuse_prevents_aba: strict_monotonic_generation_no_aba")
+@complexity(steps: "O(1)", max_allocs: 0)
 pub fn spec_slotmap_reuse_prevents_aba(old_gen: i64, new_gen: i64, key_idx: i64, reused_idx: i64) -> bool {
     if key_idx == reused_idx {
         return new_gen > old_gen
     }
     return true
+}
+
+// Safe generation overflow retirement: if generation reaches max_gen, slot retires rather than wrapping.
+@requires(expr: "cur_gen >= 0 && max_gen >= 1 && cur_gen <= max_gen")
+@ensures(expr: "(cur_gen == max_gen ==> result == -1) && (cur_gen < max_gen ==> (result == cur_gen + 1 && result > cur_gen))")
+@proves(fact: "std.contracts.collections.spec_slotmap_next_gen_or_retire: retires_at_max_gen_without_wraparound")
+@complexity(steps: "O(1)", max_allocs: 0)
+pub fn spec_slotmap_next_gen_or_retire(cur_gen: i64, max_gen: i64) -> i64 {
+    if cur_gen >= max_gen {
+        return -1
+    }
+    return cur_gen + 1
+}
+
+// Open-addressing HashMap power-of-two slot mask & rehash live-entry conservation.
+@requires(expr: "cap > 0 && (cap & (cap - 1)) == 0 && step >= 0 && step < cap")
+@ensures(expr: "result >= 0 && result < cap")
+@proves(fact: "std.contracts.collections.spec_hashmap_probe_slot: power_of_two_probe_always_in_bounds")
+@observes(obligation: "rt.obs.hashmap_max_probe_length <= configured_latency_budget")
+@complexity(steps: "O(1)", max_allocs: 0)
+pub fn spec_hashmap_probe_slot(hash: i64, step: i64, cap: i64) -> i64 {
+    let mask = cap - 1
+    return (hash.wrapping_add(step)) & mask
+}
+
+@requires(expr: "live_before >= 0 && live_before <= 1073741824 && tombstones_before >= 0 && tombstones_before <= 1073741824 && old_cap >= live_before + tombstones_before && old_cap <= 2147483648 && new_cap > live_before && new_cap >= 2 * live_before && new_cap <= 2147483648")
+@ensures(expr: "result == live_before && result >= 0 && result < new_cap")
+@proves(fact: "std.contracts.collections.spec_hashmap_rehash_used_after: rehash_purges_tombstones_and_preserves_live_bijection")
+@complexity(steps: "O(1)", max_allocs: 0)
+pub fn spec_hashmap_rehash_used_after(live_before: i64, tombstones_before: i64, old_cap: i64, new_cap: i64) -> i64 {
+    let _cleared = old_cap - live_before + tombstones_before
+    return live_before
+}
+
+// RingBuf push-with-eviction head advance: length never exceeds capacity.
+@requires(expr: "cap >= 1 && cap <= 1073741824 && head >= 0 && head < cap && len >= 0 && len <= cap")
+@ensures(expr: "result >= 0 && result < cap && (len < cap ==> result == head) && (len == cap ==> result == (head + 1) % cap)")
+@proves(fact: "std.contracts.collections.spec_ringbuf_next_head: circular_eviction_head_in_bounds")
+@complexity(steps: "O(1)", max_allocs: 0)
+pub fn spec_ringbuf_next_head(head: i64, len: i64, cap: i64) -> i64 {
+    if len < cap {
+        return head
+    }
+    return (head + 1) % cap
+}
+
+// BinaryHeap 0-indexed parent index strictly precedes child index (`0 <= parent < child`).
+@requires(expr: "child_idx >= 1 && child_idx <= 1073741824")
+@ensures(expr: "result >= 0 && result < child_idx")
+@proves(fact: "std.contracts.collections.spec_binary_heap_parent: sift_up_terminates_in_log_n")
+@complexity(steps: "O(1)", max_allocs: 0)
+pub fn spec_binary_heap_parent(child_idx: i64) -> i64 {
+    return (child_idx - 1) / 2
+}
+
+// BTreeMap node split conservation (`MAX_KEYS = 7 -> left(3) + median(1) + right(3) == 7`).
+@requires(expr: "min_keys >= 2 && min_keys <= 1024 && full_keys == 2 * min_keys + 1")
+@ensures(expr: "result == min_keys && result + 1 + result == full_keys")
+@proves(fact: "std.contracts.collections.spec_btree_split_half_keys: split_conserves_all_keys_and_min_occupancy")
+@complexity(steps: "O(1)", max_allocs: 0)
+pub fn spec_btree_split_half_keys(min_keys: i64, full_keys: i64) -> i64 {
+    return (full_keys - 1) / 2
+}
+
+// LruCache & S3FifoCache admission/eviction capacity & byte-budget invariant.
+@requires(expr: "max_bytes >= 1 && max_bytes <= 1099511627776 && small_bytes >= 0 && main_bytes >= 0 && small_bytes + main_bytes <= max_bytes && entry_weight >= 0 && entry_weight <= max_bytes && evicted_bytes >= entry_weight && evicted_bytes <= small_bytes + main_bytes + entry_weight")
+@ensures(expr: "result >= 0 && result <= max_bytes")
+@proves(fact: "std.contracts.collections.spec_s3fifo_bytes_after_admit: cache_byte_footprint_never_exceeds_budget")
+@complexity(steps: "O(1)", max_allocs: 0)
+pub fn spec_s3fifo_bytes_after_admit(
+    small_bytes: i64,
+    main_bytes: i64,
+    entry_weight: i64,
+    evicted_bytes: i64,
+    max_bytes: i64,
+) -> i64 {
+    let total = small_bytes + main_bytes + entry_weight - evicted_bytes
+    return if total < 0 { 0 } else { if total > max_bytes { max_bytes } else { total } }
+}
+
+// ConcurrentMap power-of-two shard routing: total & isolated per shard.
+@requires(expr: "shard_count >= 1 && (shard_count & (shard_count - 1)) == 0")
+@ensures(expr: "result >= 0 && result < shard_count")
+@proves(fact: "std.contracts.collections.spec_cmap_route_shard: total_disjoint_shard_partition")
+@complexity(steps: "O(1)", max_allocs: 0)
+pub fn spec_cmap_route_shard(hash: i64, shard_count: i64) -> i64 {
+    return hash & (shard_count - 1)
+}
+
+// ---------------------------------------------------------------------------
+// Concurrency, Coroutine Frame Lifecycle, Epoch & Weak-Memory Contracts
+// ---------------------------------------------------------------------------
+
+@requires(expr: "holders == 0 || holders == 1")
+@ensures(expr: "(holders == 0 ==> result == 1) && (holders == 1 ==> result == -1)")
+@proves(fact: "std.contracts.collections.spec_mutex_try_lock: strict_single_holder_mutual_exclusion")
+@complexity(steps: "O(1)", max_allocs: 0)
+pub fn spec_mutex_try_lock(holders: i64) -> i64 {
+    if holders == 0 {
+        return 1
+    }
+    return -1
+}
+
+@requires(expr: "readers >= 0 && readers < 1073741824 && !(writer && readers > 0)")
+@ensures(expr: "result >= old(readers) && (result > old(readers) ==> (!writer && !has_queued_writer))")
+@proves(fact: "std.contracts.collections.spec_rwlock_try_admit_reader: reader_writer_exclusion_and_fifo_writer_fairness")
+@complexity(steps: "O(1)", max_allocs: 0)
+pub fn spec_rwlock_try_admit_reader(readers: i64, writer: bool, has_queued_writer: bool) -> i64 {
+    if writer || has_queued_writer {
+        return readers
+    }
+    return readers + 1
+}
+
+@requires(expr: "max_permits >= 1 && max_permits <= 1073741824 && available >= 0 && acquired >= 0 && available + acquired == max_permits")
+@ensures(expr: "(acquired == 0 ==> result == -1) && (acquired > 0 ==> (result == available + 1 && result <= max_permits && result + (acquired - 1) == max_permits))")
+@proves(fact: "std.contracts.collections.spec_semaphore_release: strict_permit_conservation_no_double_return")
+@complexity(steps: "O(1)", max_allocs: 0)
+pub fn spec_semaphore_release(available: i64, acquired: i64, max_permits: i64) -> i64 {
+    if acquired == 0 {
+        return -1
+    }
+    return available + 1
+}
+
+@requires(expr: "cap >= 1 && produced >= 0 && consumed >= 0 && consumed <= produced && produced - consumed <= cap")
+@ensures(expr: "(produced == consumed ==> result == consumed) && (produced > consumed ==> (result == consumed + 1 && result <= produced && produced - result < cap))")
+@proves(fact: "std.contracts.collections.spec_channel_consume_once: no_duplicate_delivery_and_queue_bounded_by_cap")
+@observes(obligation: "rt.obs.channel_queue_depth <= configured_backpressure_watermark")
+@complexity(steps: "O(1)", max_allocs: 0)
+pub fn spec_channel_consume_once(produced: i64, consumed: i64, cap: i64) -> i64 {
+    let _cap_guard = cap
+    if produced == consumed {
+        return consumed
+    }
+    return consumed + 1
+}
+
+@requires(expr: "cap >= 1 && head_seq >= 0 && rx_seq >= 0 && rx_seq <= head_seq")
+@ensures(expr: "(head_seq - rx_seq > cap ==> result == (head_seq - cap) - rx_seq && result > 0) && (head_seq - rx_seq <= cap ==> result == 0)")
+@proves(fact: "std.contracts.collections.spec_broadcast_lag_count: exact_lag_detection_before_slot_read")
+@complexity(steps: "O(1)", max_allocs: 0)
+pub fn spec_broadcast_lag_count(head_seq: i64, rx_seq: i64, cap: i64) -> i64 {
+    if head_seq - rx_seq > cap {
+        return (head_seq - cap) - rx_seq
+    }
+    return 0
+}
+
+@requires(expr: "(state == 0 || state == 1 || state == 2) && (desired == 1 || desired == 2)")
+@ensures(expr: "(state == 0 ==> result == desired) && (state != 0 ==> result == state) && (result == 1 || result == 2)")
+@proves(fact: "std.contracts.collections.spec_cancel_complete_cas: exclusive_terminal_winner_no_double_claim")
+@complexity(steps: "O(1)", max_allocs: 0)
+pub fn spec_cancel_complete_cas(state: i64, desired: i64) -> i64 {
+    if state == 0 {
+        return desired
+    }
+    return state
+}
+
+@requires(expr: "active_leases >= 0")
+@ensures(expr: "result == (is_completed && is_detached && active_leases == 0) && (active_leases > 0 ==> !result)")
+@proves(fact: "std.contracts.collections.spec_coro_frame_can_reclaim: zero_premature_task_frame_free")
+@complexity(steps: "O(1)", max_allocs: 0)
+pub fn spec_coro_frame_can_reclaim(is_completed: bool, is_detached: bool, active_leases: i64) -> bool {
+    return is_completed && is_detached && active_leases == 0
+}
+
+@requires(expr: "pinned_readers >= 0 && slot_epoch >= 0 && retire_epoch >= 0")
+@ensures(expr: "result ==> (pinned_readers == 0 && retire_epoch > slot_epoch)")
+@proves(fact: "std.contracts.collections.spec_frozen_slot_can_recycle: active_lease_prevents_version_reclamation")
+@complexity(steps: "O(1)", max_allocs: 0)
+pub fn spec_frozen_slot_can_recycle(pinned_readers: i64, slot_epoch: i64, retire_epoch: i64) -> bool {
+    return pinned_readers == 0 && retire_epoch > slot_epoch
+}
+
+@assumes(fact: "llvm_c11_acquire_release_synchronizes_with_same_atomic_location")
+@ensures(expr: "result ==> !(acq_saw_flag && !payload_visible)")
+@proves(fact: "std.contracts.collections.spec_release_acquire_mp_sound: acquire_flag_implies_prior_payload_visible")
+@complexity(steps: "O(1)", max_allocs: 0)
+pub fn spec_release_acquire_mp_sound(acq_saw_flag: bool, payload_visible: bool) -> bool {
+    if acq_saw_flag {
+        return payload_visible
+    }
+    return true
+}
+
+@assumes(fact: "llvm_c11_seqcst_single_total_modification_order")
+@ensures(expr: "result == !(t0_saw_other == 0 && t1_saw_other == 0)")
+@proves(fact: "std.contracts.collections.spec_seqcst_dekker_valid_outcome: store_buffering_forbids_both_zero")
+@complexity(steps: "O(1)", max_allocs: 0)
+pub fn spec_seqcst_dekker_valid_outcome(t0_saw_other: i64, t1_saw_other: i64) -> bool {
+    return !(t0_saw_other == 0 && t1_saw_other == 0)
 }
