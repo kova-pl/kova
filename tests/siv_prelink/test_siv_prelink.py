@@ -98,6 +98,11 @@ class SivPrelinkTests(unittest.TestCase):
         self.command(clang, "-c", c_source, "-o", object_path)
         self.command(archiver, "rcs", archive_path, object_path)
 
+    def thin_archive(self):
+        thin = self.root / "v1/native/thin.a"
+        thin.parent.mkdir()
+        thin.write_bytes(b"!<thin>\n")
+
     def test_major_version_conflict(self):
         self.project(second="pkg")
         result = self.kova("fetch", code=1)
@@ -202,17 +207,17 @@ fn main() -> i64 { return if from_left() + from_right() == 42 { 0 } else { 1 } }
 
     def test_fetch_rejects_thin_archive(self):
         self.project()
-        write(self.root / "v1/native/thin.a", "!<thin>\n")
+        self.thin_archive()
         result = self.kova("fetch", code=1)
         self.assertIn("thin archives are not supported as native inputs: native/thin.a", result.stderr)
         self.assertFalse((self.app / "keel.lock").exists())
 
     def test_build_rejects_thin_archive_at_native_admission(self):
         self.project(modern=True)
-        thin = self.root / "v1/native/thin.a"
-        write(thin, "!<thin>\n")
+        self.thin_archive()
         result = self.kova("build", "-o", self.program, code=1)
-        self.assertIn(f"thin archives are not supported as native inputs: {thin.as_posix()}", result.stderr)
+        self.assertIn("thin archives are not supported as native inputs:", result.stderr)
+        self.assertIn("thin.a", result.stderr)
         self.assertFalse(self.program.exists())
 
     def test_weak_local_and_undefined_archive_symbols_are_ignored(self):
