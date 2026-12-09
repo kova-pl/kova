@@ -42,7 +42,7 @@ class LiveDevCache(unittest.TestCase):
                "KEEL_SOURCE_ROOT": str(ROOT),
                "KOVA_CACHE_DIR": str(self.work / "global"),
                "KEEL_GLOBAL_CACHE_DIR": str(self.work / "global"),
-               "KEEL_CACHE_DIR": str(self.work / "frontend"), **overrides}
+               "KEEL_CACHE_DIR": str(self.work / "global"), **overrides}
         result = subprocess.run([str(COMPILER), *args], cwd=self.work, env=env,
                                 capture_output=True, text=True, timeout=120)
         self.assertEqual(result.returncode, status, result.stdout + result.stderr)
@@ -92,7 +92,7 @@ class LiveDevCache(unittest.TestCase):
         env = {"KEEL_NOOP_FASTPATH": "0", "KEEL_FRONTEND_CACHE": "1", "KEEL_DEBUG_FRONTEND": "1"}
         cold = self.invoke(*cmd, **env)
         self.assertIn("frontend pass fingerprint active", cold.stderr)
-        frame, = (self.work / "frontend" / "frontend-v1" / "kir").glob("*/*.kir")
+        frame, = (self.work / "global" / "frontend-v1" / "kir").glob("*/*.kir")
         before = frame.read_bytes()
         self.assertEqual(int.from_bytes(before[8:16], "little"), 2)
         self.assertEqual(int.from_bytes(before[16:24], "little"), len(before) - 24)
@@ -103,6 +103,8 @@ class LiveDevCache(unittest.TestCase):
 
         broken = frame.with_suffix(".replacement")
         broken.write_bytes(before[:8] + (3).to_bytes(8, "little") + before[16:])
+        if os.name == "nt":
+            frame.chmod(0o600)
         broken.replace(frame)
         recovered = self.invoke(*cmd, **env)
         self.assertNotIn("whole-program frontend cache hit", recovered.stderr)
