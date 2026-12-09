@@ -884,11 +884,22 @@ fn hpb_scoped_dependency_candidate(project: HpbProject, scope: String, relative:
     return ""
 }
 
-fn hpb_scoped_source(project: HpbProject, path: String) -> String {
-    let mount = hpb_dependency_mount_root(project) + "/"
+fn hpb_root_importer(project: HpbProject, dir: String, mount_root: String) -> bool {
+    if !fetch_within(project.root, dir) || fetch_within(mount_root, dir) { return false }
+    for dep in project.dependencies {
+        if fetch_within(project.root, dep.root) && fetch_within(dep.root, dir) { return false }
+    }
+    return true
+}
+
+fn hpb_scoped_source(project: HpbProject, path: String, importer_dir: String) -> String {
+    let mount_root = hpb_dependency_mount_root(project)
+    let mount = mount_root + "/"
     if !build_text_starts(path, mount) {
         let source = path_join(project.root, "src") + "/"
         if !build_text_starts(path, source) { return "" }
+        // A fallback candidate under src does not change the importer's package.
+        if !hpb_root_importer(project, importer_dir, mount_root) { return "" }
         let scope = hpb_dependency_mount_dir(project, project.manifest.name)
         return hpb_dependency_candidate(project, scope, build_text_slice(path, source.len, path.len))
     }
@@ -896,6 +907,7 @@ fn hpb_scoped_source(project: HpbProject, path: String) -> String {
     let mut start = mount.len
     while start < path.len && build_text_at(path, start) != 47 { start += 1 }
     let scope = build_text_slice(path, 0, start)
+    if !fetch_within(scope, importer_dir) { return "" }
     // A dependency's source tree may contain nested modules. Try the path
     // relative to its source root as well as the importing module's directory.
     while start < path.len {
@@ -913,14 +925,14 @@ fn hpb_scoped_source(project: HpbProject, path: String) -> String {
     return ""
 }
 
-pub fn host_source_path(project: i64, candidate: String) -> String {
+pub fn host_source_path(project: i64, candidate: String, importer_dir: String) -> String {
     let handle = hpb_active(project)
     if handle == 0 { return "" }
     let p = hpb_get(handle)
     let path = hpb_source_key(candidate)
     if hpb_overlay_index(p.analysis, path) >= 0 || hpb_overlay_index(p.modules, path) >= 0 ||
         hpb_overlay_index(p.overlays, path) >= 0 { return path }
-    return hpb_scoped_source(p, path)
+    return hpb_scoped_source(p, path, importer_dir)
 }
 
 pub fn host_legacy_pin_blocks_source(project: i64, path: String) -> bool {

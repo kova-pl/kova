@@ -179,6 +179,37 @@ fn main() -> i64 { return if from_left() + from_right() == 42 { 0 } else { 1 } }
     def test_transitive_aliases_are_scoped_in_modern_builds(self):
         self.transitive_aliases(modern=True)
 
+    def undeclared_sibling_alias(self, modern):
+        manifest = "mod.kova" if modern else "keel.mod"
+        prefix = "Mod " if modern else ""
+        for package in ("a", "b"):
+            write(self.root / package / manifest, prefix + f'{{name: "{package}", version: "1.0.0"}}')
+        write(self.root / "a/src/lib.keel", """package a
+import sib.{value_b}
+pub fn value_a() -> i64 { return value_b() }
+""")
+        write(self.root / "b/src/lib.keel", "package b\npub fn value_b() -> i64 { return 42 }\n")
+        write(self.app / manifest, prefix + '''{
+            name: "app", version: "1.0.0",
+            deps: {a: {path: "../a"}, sib: {package: "b", path: "../b"}}
+        }''')
+        write(self.app / "src/main.keel", """package app
+import a.{value_a}
+fn main() -> i64 { return value_a() - 42 }
+""")
+        self.kova("fetch")
+        first = self.kova("build", "-o", self.program, code=1)
+        second = self.kova("build", "-o", self.program, code=1)
+        self.assertIn("cannot resolve imported module `sib`", first.stderr)
+        self.assertEqual(first.stderr, second.stderr)
+        self.assertFalse(self.program.exists())
+
+    def test_legacy_dependency_cannot_import_undeclared_sibling_alias(self):
+        self.undeclared_sibling_alias(modern=False)
+
+    def test_modern_dependency_cannot_import_undeclared_sibling_alias(self):
+        self.undeclared_sibling_alias(modern=True)
+
     def test_duplicate_strong_symbol_in_compiled_objects(self):
         self.project()
         for alias in ("v1", "v2"):
