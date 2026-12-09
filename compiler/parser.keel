@@ -2553,26 +2553,29 @@ fn capture_borrowed_argument(st: CompilerState, pos: i64, operands: i64, expecte
 
 fn capture_call_operand(st: CompilerState, operands: i64, expected: i64, defer_numbers: bool,
                         index: i64, effect_param: i64) {
-    let required = if effect_param_selected(effect_param, index) { call_effect_requirements(st) } else { 0 }
-    if required == 0 {
+    if !effect_param_selected(effect_param, index) {
         capture_operand(st, operands, expected, defer_numbers)
         return
     }
+    let required = call_effect_requirements(st)
     let pos = cur_pos(st)
     let mut start = pos
     while ivec_get(st.tok_kinds, start) == 40 { start += 1 }
     let kind = ivec_get(st.tok_kinds, start)
     let previous = read_state_cell(st.checking_effect_argument)
     let closure = kind == 124 || kind == 16
-    write_state_cell(st.checking_effect_argument, 1)
-    capture_operand(st, operands, if closure { effect_callback_expectation(st, pos, expected, required) } else { expected },
-        defer_numbers)
+    if required != 0 { write_state_cell(st.checking_effect_argument, 1) }
+    let callback_expected = if required != 0 && closure {
+        effect_callback_expectation(st, pos, expected, required)
+    } else { expected }
+    capture_operand(st, operands, callback_expected, defer_numbers)
     write_state_cell(st.checking_effect_argument, previous)
     let ty = get_last_ty(st)
     if callable_type(st, ty) {
         let signature = if aggregate_kind(st, ty) == 17 { type_component(st, ty, 0) } else { ty }
         let value = svec_get(ivec_get(operands, 0), index)
         let effects = conditional_callback_effects(st, value, function_effects(st, signature))
+        note_indirect_io(st, pos, "callback", value, effects)
         if !effect_superset(effects, required) {
             let target = effect_callable(st, value)
             if target > 0 && infer_private_effects(st, pos, target - 1) && read_state_cell(st.guard_depth) == 0 {

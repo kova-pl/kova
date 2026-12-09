@@ -361,14 +361,16 @@ fn call_effect_requirements(st: CompilerState) -> i64 {
     return if read_state_cell(st.guard_depth) > 0 { add_decl_flag(effects, 1) } else { effects }
 }
 
-fn conditional_callback_effects(st: CompilerState, value: String, effects: i64) -> i64 {
+fn forwarded_effect_parameter(st: CompilerState, value: String) -> bool {
     let id = read_state_cell(st.current_fn_id)
     let mask = effect_parameter_index(st, id)
-    if mask != 0 && current_suspend_scope(st) == id {
-        let binding = operand_binding(st, value, false)
-        if effect_param_selected(mask, binding) {
-            return effects | declared_effect_mask(read_state_cell(st.current_fn_flags))
-        }
+    return mask != 0 && current_suspend_scope(st) == id &&
+        effect_param_selected(mask, operand_binding(st, value, false))
+}
+
+fn conditional_callback_effects(st: CompilerState, value: String, effects: i64) -> i64 {
+    if forwarded_effect_parameter(st, value) {
+        return effects | declared_effect_mask(read_state_cell(st.current_fn_flags))
     }
     return effects
 }
@@ -883,7 +885,7 @@ fn check_indirect_call_effects(st: CompilerState, pos: i64, name: String, value:
         if !has_decl_flag(effects, 1) { check_live_sync_lock_guards(st, pos, name) }
         if read_state_cell(st.guard_depth) > 0 { validate_call_effects(st, pos, name, effects) }
     } else {
-        if !has_decl_flag(effects, 4) || has_decl_flag(effects, 8) {
+        if !forwarded_effect_parameter(st, value) && (!has_decl_flag(effects, 4) || has_decl_flag(effects, 8)) {
             note_body_effect(st, pos, name + " (unknown callback)", BODY_EFFECT_IO)
         }
         check_call_effects(st, pos, name, effects)
@@ -891,6 +893,7 @@ fn check_indirect_call_effects(st: CompilerState, pos: i64, name: String, value:
 }
 
 fn note_indirect_io(st: CompilerState, pos: i64, name: String, value: String, effects: i64) {
+    if forwarded_effect_parameter(st, value) { return }
     let target = effect_callable(st, value)
     if target > 0 {
         let id = target - 1

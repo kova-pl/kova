@@ -24,13 +24,14 @@ class EffectPolarity(unittest.TestCase):
         )
 
     def test_accepted_contracts(self):
-        for fixture in ("io_positive", "scc_positive", "log_positive"):
+        for fixture in ("io_positive", "scc_positive", "log_positive", "callback_positive"):
             with self.subTest(fixture=fixture):
                 result = self.invoke(fixture, "check")
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_rejected_contracts(self):
         expectations = {
+            "callback_negative": {"E0238": ["publish -> callback -> println"]},
             "io_negative": {
                 "E0238": [
                     "write_message -> println", "process_id -> getpid",
