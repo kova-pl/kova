@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from fractions import Fraction
 import json
 import os
 from pathlib import Path
@@ -142,17 +143,29 @@ def measure_timing(binaries: dict[str, Path], work: Path, repetitions: int, env:
         samples.append({key: timed(binaries[key]) for key in order})
     off = statistics.median(row["off"] for row in samples)
     default = statistics.median(row["default"] for row in samples)
-    overhead = statistics.median(100 * (row["default"] / row["off"] - 1) for row in samples)
+    overhead = statistics.median(
+        Fraction(100 * (row["default"] - row["off"]), row["off"]) for row in samples
+    )
     rss = {mode: sample_idle(path, work, env) for mode, path in binaries.items()}
     return {
         "pairs": repetitions,
         "median_ms": {"off": off / 1_000_000, "default": default / 1_000_000},
-        "always_on_overhead_pct": overhead,
+        "always_on_overhead_pct": float(overhead),
         "overhead_budget_pct": MAX_DEFAULT_OBS_OVERHEAD_PCT,
         "always_on_overhead_within_2pct": overhead < MAX_DEFAULT_OBS_OVERHEAD_PCT,
         "idle_rss_samples_bytes": rss,
         "idle_rss_drift_bytes": {mode: max(values) - min(values) for mode, values in rss.items()},
     }
+
+
+def gates_pass(report: dict) -> bool:
+    return (
+        report["instruction_parity"]
+        and report["optimized"]["instruction_parity"]
+        and report["always_on_overhead_within_2pct"]
+        and not any(report["idle_rss_drift_bytes"].values())
+        and report["wasm_l0_bytes"] <= WASM_L0_MAX_BYTES
+    )
 
 
 def measure(compiler: Path, work: Path, args: argparse.Namespace) -> dict:
@@ -202,9 +215,7 @@ def measure(compiler: Path, work: Path, args: argparse.Namespace) -> dict:
 
     timing = measure_timing(binaries, work, args.runs, base_env)
     timing_status = "below_budget" if timing["always_on_overhead_within_2pct"] else "over_budget"
-    if timing_status == "over_budget" and optimized["instruction_parity"]:
-        timing_status = "structural_parity_fallback"
-    return {
+    report = {
         **structure,
         "optimized": optimized,
         **timing,
@@ -213,13 +224,8 @@ def measure(compiler: Path, work: Path, args: argparse.Namespace) -> dict:
         "wasm_l0_task_envelope_present": False,
         "timing_status": timing_status,
         "oob_recovery": recovery,
-        "passed": (
-            structure["instruction_parity"]
-            and optimized["instruction_parity"]
-            and not any(timing["idle_rss_drift_bytes"].values())
-            and wasm_bytes <= WASM_L0_MAX_BYTES
-        ),
     }
+    return dict(report, passed=gates_pass(report))
 
 
 def main() -> int:

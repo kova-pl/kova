@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import pathlib
@@ -12,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
@@ -27,6 +30,39 @@ def _load_module(name: str, rel_path: str):
 
 
 class TestWave4Kov1320To1328(unittest.TestCase):
+    def test_kov_1322_step1_rejects_timing_at_or_above_budget(self) -> None:
+        script = ROOT / "benchmarks/b12_err_obs_overhead/p0_step1_gate.py"
+        with patch.object(sys, "path", [str(script.parent), *sys.path]):
+            gate = _load_module("p0_step1_gate", str(script))
+        report = {
+            "instruction_parity": True,
+            "optimized": {"instruction_parity": True},
+            "idle_rss_drift_bytes": {"off": 0, "default": 0},
+            "wasm_l0_bytes": 8192,
+        }
+        for overhead, expected in ((1.99, 0), (2.0, 1), (2.01, 1)):
+            with self.subTest(overhead=overhead):
+                samples = [10000, 10000]
+                for index in range(5):
+                    pair = [10000, round(10000 * (1 + overhead / 100))]
+                    samples.extend(pair if index % 2 == 0 else reversed(pair))
+                ticks = [tick for duration in samples for tick in (0, duration)]
+                with (
+                    patch.object(gate, "logged"),
+                    patch.object(gate, "sample_idle", return_value=[0]),
+                    patch.object(gate.time, "perf_counter_ns", side_effect=ticks),
+                ):
+                    timing = gate.measure_timing({"off": "off", "default": "default"}, None, 5, {})
+                measured = dict(report, **timing)
+                measured["passed"] = gate.gates_pass(measured)
+                with (
+                    patch.object(sys, "argv", [str(script)]),
+                    patch.object(gate, "compiler_path"),
+                    patch.object(gate, "measure", return_value=measured),
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    self.assertEqual(gate.main(), expected)
+
     def test_kov_1322_step1_p0_gates_harness(self) -> None:
         if sys.platform not in ("linux", "darwin"):
             self.skipTest("Step 1 recovery requires a POSIX host")
@@ -50,7 +86,9 @@ class TestWave4Kov1320To1328(unittest.TestCase):
         self.assertEqual(report["fast_path_extra_insns"], 0)
         self.assertTrue(report["instruction_parity"])
         self.assertEqual(report["optimized"]["llvm_optimization_level"], 2)
-        self.assertEqual(report["passed"], report["optimized"]["instruction_parity"])
+        self.assertEqual(
+            report["passed"], report["optimized"]["instruction_parity"] and report["always_on_overhead_within_2pct"]
+        )
         self.assertEqual(report["idle_rss_drift_bytes"], {"off": 0, "default": 0})
         self.assertLessEqual(report["wasm_l0_bytes"], 8192)
         self.assertFalse(report["wasm_l0_task_envelope_present"])
