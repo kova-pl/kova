@@ -1643,7 +1643,13 @@ endif()
 if(KEEL_PREBUILT_STAGE1_COMPILER)
     keel_stage_cached_file("${KEEL_PREBUILT_STAGE1_COMPILER}" "${_keel_stage1_exe}")
 else()
+set(_keel_stage1_debug_opt --opt=0)
 if(KEEL_BOOTSTRAP_FROM_SEED)
+    if(UNIX)
+        # The portable seed emits suspension attributes after debug metadata.
+        # O2 omits that metadata until the current compiler takes over.
+        set(_keel_stage1_debug_opt --opt=2)
+    endif()
     set(_keel_seed_obj "${_keel_seed_dir}/seed.o")
     add_custom_command(
         OUTPUT "${_keel_seed_exe}"
@@ -1671,7 +1677,7 @@ if(KEEL_CACHE_STAGE1_OBJECTS OR TARGET keel_bootstrap_wait_core)
             "$<$<CONFIG:Debug>:KEEL_CGU_JOBS=1>"
             "KOVA_BOOTSTRAP_WITHOUT_RT_CORE=1" ${_keel_seed_worker_env}
         COMPILE ${_keel_stage1_bootstrap_command} build "${_keel_stage1_entry}"
-            --self-link "$<$<CONFIG:Debug>:--opt=0>$<$<NOT:$<CONFIG:Debug>>:--release>"
+            --self-link "$<$<CONFIG:Debug>:${_keel_stage1_debug_opt}>$<$<NOT:$<CONFIG:Debug>>:--release>"
         DEPENDS ${_keel_stage1_bootstrap_dep} "${_keel_bootstrap_link_rsp}" ${_keel_stage1_dll})
 else()
 add_custom_command(
@@ -1685,8 +1691,7 @@ add_custom_command(
             build "${_keel_stage1_entry}"
             -o "${_keel_stage1_exe}"
             --self-link
-            # Keep Debug bootstrap builds at -O0 and optimize all other configurations.
-            "$<$<CONFIG:Debug>:--opt=0>$<$<NOT:$<CONFIG:Debug>>:--release>"
+            "$<$<CONFIG:Debug>:${_keel_stage1_debug_opt}>$<$<NOT:$<CONFIG:Debug>>:--release>"
             ${_keel_bootstrap_depfile_arg}
     ${_keel_bootstrap_rewrite}
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
