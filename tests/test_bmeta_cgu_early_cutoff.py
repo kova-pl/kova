@@ -66,10 +66,13 @@ class BmetaCguEarlyCutoffTest(unittest.TestCase):
         return self.run_command(compiler, "build", ".", opt, "-o", self.output,
                                 cwd=checkout, env={**self.env, **overrides})
 
-    def counts(self, result):
+    def traces(self, result, layer):
         traces = [json.loads(line.removeprefix(TRACE_PREFIX))
                   for line in result.stderr.splitlines() if line.startswith(TRACE_PREFIX)]
-        cgus = [trace for trace in traces if trace["layer"] == "cgu"]
+        return [trace for trace in traces if trace["layer"] == layer]
+
+    def counts(self, result):
+        cgus = self.traces(result, "cgu")
         self.assertEqual(len(cgus), 1, result.stderr)
         trace, = cgus
         self.assertEqual(Path(trace["cache_root"]), self.cache)
@@ -253,12 +256,16 @@ fn main() -> i64 { return inline_client_value() + generic_client_value() + plain
         relative = Path("runtime/abi/include/keel/runtime")
         headers = toolchain / relative
         shutil.copytree(ROOT / relative, headers)
-        options = {"KEEL_SOURCE_ROOT": str(toolchain)}
+        options = {"KEEL_SOURCE_ROOT": str(toolchain), "KEEL_INSTALLED_ROOT": str(toolchain),
+                   "KEEL_CACHE_ACCEL": "1", "KEEL_NOOP_FASTPATH": "1"}
         self.assertEqual(self.counts(self.build(**options)), (27, 0))
+        warm = self.build(**options)
+        self.assertEqual([trace["hits"] for trace in self.traces(warm, "noop")], [1], warm.stderr)
         with (headers / "rt_types.h").open("a", encoding="utf-8") as stream:
             stream.write("\n/* Test runtime ABI header fingerprint. */\n")
         self.assertEqual(self.counts(self.build(**options)), (0, 27))
-        self.assertEqual(self.counts(self.build(**options)), (27, 0))
+        warm = self.build(**options)
+        self.assertEqual([trace["hits"] for trace in self.traces(warm, "noop")], [1], warm.stderr)
         self.run_program(10)
 
     @unittest.skipIf(os.name == "nt", "release CGUs are disabled for COFF")
