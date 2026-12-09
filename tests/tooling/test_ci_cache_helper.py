@@ -152,6 +152,25 @@ class KeysTests(RepositoryFixture):
         with self.assertRaisesRegex(helper.CacheError, "no Stage-0 SDK for macos-x86_64"):
             helper.stage1_keys(self.root, keys, "llvm-23")
 
+    def test_promoting_bootstrap_lock_invalidates_stage1_cache_keys(self):
+        keys = helper.compute_keys(self.root, "macos", "aarch64", "Release")
+        identity = {"compatibility": "fixture"}
+
+        def stage1_keys():
+            return helper.stage1_keys(
+                self.root, keys, "llvm-23", executable_identity=identity,
+            )
+
+        baseline = stage1_keys()
+        self.assertEqual(baseline["stage0_version"], "0.4.3")
+        promoted = self.lock_document(stage0_version="v0.4.5-nightly.20261209")
+        promoted["artifacts"]["macos-arm64"]["sha256"] = "f" * 64
+        self.write("bootstrap.lock", json.dumps(promoted))
+        changed = stage1_keys()
+        self.assertEqual(changed["stage0_version"], "0.4.5-nightly.20261209")
+        for key in ("stage1_exe_action_key", "stage1_objects_action_key"):
+            self.assertNotEqual(baseline[key], changed[key])
+
     def test_stage1_object_keys_track_codegen_inputs_without_the_linker_inputs(self):
         options = ("--stage1-toolchain", "llvm-23")
         self.write("std/bytes.keel", "package std.bytes\n")
