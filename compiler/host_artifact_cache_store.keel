@@ -85,10 +85,10 @@ pub fn hac_workspace_virtual_prefix(package_name: String) -> String {
     return "/keel-ws/" + package_name
 }
 pub fn hac_add_path_mapping(mappings: Vec[HacPathMapping], real: String, virtual: String) {
-    let real = hac_normalize_cache_path(real)
+    let real = host_root_path(real)
     let normalized = hac_normalize_cache_path(virtual)
     if real == "" || normalized == "" { return }
-    let virtual = if starts_with(normalized, "/") { normalized } else { "/" + normalized }
+    let virtual = if starts_with(normalized, "/") || starts_with(normalized, "@") { normalized } else { "/" + normalized }
     let mut kept = 0
     let mut i = 0
     while i < mappings.len() {
@@ -102,22 +102,52 @@ pub fn hac_add_path_mapping(mappings: Vec[HacPathMapping], real: String, virtual
     while mappings.len() > kept { let _removed = mappings.pop() }
     mappings.push(HacPathMapping { real_prefix: real, virtual_prefix: virtual })
 }
-pub fn hac_virtualize_path(mappings: Vec[HacPathMapping], path: String) -> String {
-    let path = hac_normalize_cache_path(path)
-    let mut result = path
+fn hac_path_suffix(root: String, path: String) -> Option[String] {
+    if root == "" || path == "" { return None }
+    if path == root { return Some("") }
+    let prefix = path_join(root, "")
+    if !starts_with(path, prefix) { return None }
+    return Some(str_slice(path, prefix.len, path.len))
+}
+
+fn hac_mapped_path(mappings: Vec[HacPathMapping], canonical: String) -> String {
+    let mut result = ""
     let mut length = -1
     for row in mappings {
         if row.real_prefix.len <= length { continue }
-        let prefix = row.real_prefix
-        if path == prefix { result = row.virtual_prefix }
-        else if prefix == "/" && starts_with(path, "/") {
-            result = row.virtual_prefix + str_slice(path, 1, path.len)
-        } else if starts_with(path, prefix + "/") {
-            result = row.virtual_prefix + str_slice(path, prefix.len, path.len)
-        } else { continue }
-        length = prefix.len
+        let Some(suffix) = hac_path_suffix(row.real_prefix, canonical) else { continue }
+        result = if suffix == "" { row.virtual_prefix } else { path_join(row.virtual_prefix, suffix) }
+        length = row.real_prefix.len
     }
     return result
+}
+
+pub fn hac_virtualize_path(mappings: Vec[HacPathMapping], path: String) -> String {
+    let virtual = hac_mapped_path(mappings, host_root_path(path))
+    return if virtual != "" { virtual } else { hac_normalize_cache_path(path) }
+}
+
+fn hac_source_mappings(project: i64, root: String, standard: String) -> Vec[HacPathMapping] {
+    let mappings = Vec[HacPathMapping].new()
+    let executable = host_root_path(unsafe { keel_rt_host_executable() })
+    let toolchain = host_source_root()
+    if executable != "" { hac_add_path_mapping(mappings, path_dirname(executable), "@toolchain/bin") }
+    hac_add_path_mapping(mappings, toolchain, "@toolchain")
+    hac_add_path_mapping(mappings, root, "@project")
+    let response = host_root_path(unsafe { keel_env_get("KEEL_BACKEND_RSP") })
+    if response != "" && path_dirname(response) != host_root_path(root) {
+        hac_add_path_mapping(mappings, path_dirname(response), "@build")
+    }
+    hac_add_path_mapping(mappings, host_project_cache_dir(project), "@build/cache")
+    hac_add_path_mapping(mappings, standard, "@std")
+    return mappings
+}
+
+fn hac_frontend_source_path(project: i64, path: String) -> String {
+    let mappings = hac_source_mappings(project, host_project_root(project), host_std_root())
+    defer mappings.destroy()
+    let virtual = hac_mapped_path(mappings, host_root_path(path))
+    return if virtual != "" { virtual } else { "@external/" + path_basename(path) }
 }
 pub fn hac_global_cache_root(override: String) -> String {
     return hac_normalize_cache_path(build_cas_global_root(override, host_os()))

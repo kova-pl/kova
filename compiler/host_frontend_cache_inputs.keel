@@ -95,20 +95,6 @@ fn hfc_join(dir: String, name: String) -> String {
     return if ends_with(dir, "/") { dir + name } else { dir + "/" + name }
 }
 
-fn hfc_relative(root: String, path: String) -> String {
-    let mut base = root
-    let mut up = ""
-    while true {
-        let prefix = hfc_join(base, "")
-        if starts_with(path, prefix) { return up + build_str_slice(path, prefix.len, path.len) }
-        let parent = hfc_dirname(base)
-        if parent == base { return path }
-        base = parent
-        up = up + "../"
-    }
-    return path
-}
-
 fn hfc_run_write(path: String, text: String) -> Result[void, String] {
     let normalized = if hfc_os() == "windows" { replace_all(path, "\\", "/") } else { path }
     let parent = try build_cache_directory(hfc_dirname(normalized))
@@ -301,6 +287,7 @@ fn hfc_input_digest(inputs: HfcInputs, path: String) -> Result[String, String] {
 
 fn hfc_walk(inputs: HfcInputs, root: String, directory: String, relative: String,
             namespace: String, bundled: bool, aliased: bool, ancestors: HashSet[String],
+            mappings: Vec[HacPathMapping],
             frozen: Option[Vec[HfcFile]]) -> Result[void, String] {
     let entries = Vec[HfcDirEntry].new()
     defer entries.destroy()
@@ -336,19 +323,19 @@ fn hfc_walk(inputs: HfcInputs, root: String, directory: String, relative: String
         }
         if let Some(active) = capture { hno_discover_entry(active, child, target, !dir) }
         if link {
-            let prefix = hfc_join(root, "")
-            let identity = if starts_with(target, prefix) { build_str_slice(target, prefix.len, target.len) } else { target }
+            let virtual = hac_mapped_path(mappings, target)
+            let identity = if virtual != "" { virtual } else { namespace + id }
             inputs.dependencies.push(HfcFile {
-                id: namespace + id + "\0target", path: "", digest: host_frontend_digest(identity),
+                id: namespace + id + "\0target", path: "", digest: host_content_sha256(identity),
             })
         }
         if dir {
             if !ancestors.contains(target) {
-                try hfc_walk(inputs, root, target, id, namespace, bundled, aliased || link, ancestors, frozen)
+                try hfc_walk(inputs, root, target, id, namespace, bundled, aliased || link, ancestors, mappings, frozen)
             }
         } else {
             let external = bundled || aliased || link
-            let source_id = if external { namespace + id } else { id }
+            let source_id = namespace + id
             hfc_record_path(inputs, target, source_id)
             // Windows' loader can retain a junction's lexical spelling.
             if target != hfc_join(root, id) { hfc_record_path(inputs, hfc_join(root, id), source_id) }
@@ -410,10 +397,11 @@ fn hfc_extension_root(roots: Vec[String], path: String, probe: bool) {
         (!probe || hfc_extension_candidate(root)) { roots.push(root) }
 }
 
-fn hfc_read_std(inputs: HfcInputs, fs: BuildCacheFs, root: String, ancestors: HashSet[String]) -> Result[void, String] {
+fn hfc_read_std(inputs: HfcInputs, fs: BuildCacheFs, root: String, ancestors: HashSet[String],
+                mappings: Vec[HacPathMapping]) -> Result[void, String] {
     let files = Vec[HfcFile].new()
     defer files.destroy()
-    try hfc_walk(inputs, root, root, "", "@stdlib/", true, false, ancestors, Some(files))
+    try hfc_walk(inputs, root, root, "", "@std/", true, false, ancestors, mappings, Some(files))
     files.sort_by(|a: HfcFile, b: HfcFile| { return build_less(a.id, b.id) })
     let exports = Vec[StdKbm3Export].new()
     defer exports.destroy()
@@ -442,11 +430,13 @@ fn hfc_inputs_read(inputs: HfcInputs, fs: BuildCacheFs, root: String, services: 
                    project: i64) -> Result[String, String] {
     let ancestors = HashSet[String].with_capacity(8)
     defer ancestors.destroy()
-    try hfc_walk(inputs, root, root, "", "@project/", false, false, ancestors, None)
+    let std_root = host_root_path(services.std_root())
+    let mappings = hac_source_mappings(project, root, std_root)
+    defer mappings.destroy()
+    try hfc_walk(inputs, root, root, "", "@project/", false, false, ancestors, mappings, None)
     if inputs.files.len() == 0 { return Err("frontend project has no source files") }
     inputs.files.sort_by(|a: HfcFile, b: HfcFile| { return build_less(a.id, b.id) })
-    let std_root = hfc_canonical(services.std_root())
-    if std_root != "" { try hfc_read_std(inputs, fs, std_root, ancestors) }
+    if std_root != "" { try hfc_read_std(inputs, fs, std_root, ancestors, mappings) }
 
     let roots = Vec[String].new()
     defer roots.destroy()
@@ -466,13 +456,15 @@ fn hfc_inputs_read(inputs: HfcInputs, fs: BuildCacheFs, root: String, services: 
     for x_root in roots {
         let prefix = if contributing == 0 { "@x/" } else { "@x-" + build_i64_text(contributing) + "/" }
         let before = inputs.dependencies.len()
-        try hfc_walk(inputs, x_root, x_root, "", prefix, true, false, ancestors, None)
+        try hfc_walk(inputs, x_root, x_root, "", prefix, true, false, ancestors, mappings, None)
         if inputs.dependencies.len() != before { contributing += 1 }
     }
     let overlays = services.overlays(project)
     defer overlays.destroy()
     for overlay in overlays {
-        let id = "@overlay/" + hfc_relative(root, overlay.path)
+        let virtual = hac_mapped_path(mappings, hps_canonical(overlay.path))
+        if virtual == "" { return Err("overlay outside frontend input roots") }
+        let id = "@overlay/" + virtual
         inputs.dependencies.push(HfcFile { id: id, path: overlay.path, digest: host_content_sha256(overlay.text) })
         hfc_record_path(inputs, overlay.path, id)
     }
