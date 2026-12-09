@@ -3,8 +3,7 @@
 
 #include "keel/runtime/rt_obs_stub.h"
 
-#if defined(__linux__)
-#include "carrier_heartbeat.h"
+#if defined(__linux__) || defined(__APPLE__)
 #include <fcntl.h>
 #include <stdatomic.h>
 #include <sys/mman.h>
@@ -19,6 +18,9 @@ enum {
     KEEL_FLIGHT_LOG_WARN,
     KEEL_FLIGHT_LOG_ERROR,
 };
+
+#if defined(__linux__)
+#include "carrier_heartbeat.h"
 
 void keel_obs_flight_start(void);
 void keel_obs_record_err_site(uint32_t site_id);
@@ -72,6 +74,7 @@ static inline bool keel_flight_read_heartbeat(const keel_obs_shm_header_t* hdr, 
     return before == atomic_load_explicit(&state->sequence, memory_order_relaxed) &&
            atomic_load_explicit(&state->registered, memory_order_relaxed) == 1u;
 }
+#endif
 
 #define KEEL_FLIGHT_EVENT_FIELDS(field) \
     field(mono_ns); field(task_id_gen); field(span_id); field(kind); \
