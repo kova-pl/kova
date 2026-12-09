@@ -134,7 +134,8 @@ def public(compiler, work, opt):
     for fixture in ("coro_dual_entry_borrow_live.keel", "coro_dual_entry_arena_live.keel",
                     "coro_dual_entry_view_live.keel", "coro_borrow_ifexpr.keel",
                     "coro_borrow_catch_return.keel", "coro_borrow_indirect.keel",
-                    "coro_borrow_yielding_closure.keel"):
+                    "coro_borrow_yielding_closure.keel",
+                    "coro_borrow_channel_reserve.keel"):
         source = FIXTURES / fixture
         result = run(compiler, "build", source, *flags, "-o", exe, expected=1, env=env)
         assert "[E0912]" in result.stderr, result.stderr
