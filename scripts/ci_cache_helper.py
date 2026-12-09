@@ -785,7 +785,8 @@ def stage1_keys(
             ),
             # The split link rule uses the seed helper even when Stage-0 produced kova.o.
             "link_config": tree_hash(root, (), (
-                "bootstrap.lock", "bootstrap/boot_from_kir.c", "toolchain-sdk.lock.json",
+                "bootstrap.lock", "bootstrap/boot_from_kir.c", "bootstrap/seed_wait_stubs.c",
+                "cmake/prepare_stage0_std.py", "toolchain-sdk.lock.json",
             )),
             "bridge": keys.get("bridge_shared_action_key", keys["native_bridge_key"]),
         }
