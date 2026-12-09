@@ -89,7 +89,10 @@ class ToolingFFI(unittest.TestCase):
         return self.bootstrap
 
     def test_public_cli_tools(self):
-        self.assertIn("kova 0.4.5 (stage1 self-hosted)", self.check("--version"))
+        self.assertRegex(
+            self.check("--version"),
+            r"^kova \d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)? \(stage1 self-hosted\)$",
+        )
         project = self.root / "cli_project"
         self.write("cli_project/keel.mod", """{
     name: "cli_project",

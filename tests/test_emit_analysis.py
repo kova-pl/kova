@@ -151,7 +151,7 @@ fn main() {
     filtered = temp / "filtered.json"
     report = export(source, unfiltered)
     assert report["schema"] == "keel.analysis.v1"
-    assert re.fullmatch(r"\d+\.\d+\.\d+", report["compiler_version"])
+    assert report["compiler_version"] == run("--version").split()[1]
     assert str(report["pointer_bytes"]) in ("4", "8")
     assert report["target_triple"]
     assert report["sources"] == [{
