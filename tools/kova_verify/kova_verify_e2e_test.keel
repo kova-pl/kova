@@ -11,7 +11,16 @@
 
 package kova_verify
 
-import std.collections.{Vec}
+import std.collections.{
+    BitSet, CollectionErrorKind, HashKey, HashMap, HashSet, PriorityQueue,
+    SlotKey, SlotMap, UpsertReplaced, Vec, inline_vec_can_push, map_can_insert_reserved,
+    map_has_probe_headroom, resource_utilization_permille, resource_within_watermark_permille,
+    slotmap_instance_tag, slotmap_pack_generation,
+    small_vec_cap_after_clear, small_vec_needs_spill,
+}
+import std.collections.btree.{BTreeKey, BTreeMap, BTreeSet, btree_merge_step_action}
+import std.collections.inline_vec.index_map.{IndexMap, IndexSet}
+import std.collections.ring_buf.{RingBuf}
 import std.fmt.{fmt_i64}
 import std.fs.{path_join}
 import std.process.{current_pid}
@@ -323,8 +332,17 @@ fn e2e_p_kov_153_tamper_and_proof_kernel_rejection() -> void {
     let c_err = check_z3_proof_certificate("unsat\n(error \"timeout\")\n(proof (asserted false))")
     assert_msg(!c_err.valid, "proof kernel must reject solver error lines")
 
+    let c_forged = check_z3_proof_certificate("unsat\n(proof (forged_rule (asserted true) false))")
+    assert_msg(!c_forged.valid, "proof kernel must reject unrecognized root inference rule")
+
+    let c_trust = check_z3_proof_certificate("unsat\n(proof (let ((a1 (trust false))) a1))")
+    assert_msg(!c_trust.valid, "proof kernel must reject (trust ...) hole inside DAG")
+
     let c_ok = check_z3_proof_certificate("unsat\n(proof (let ((a1 (asserted false))) a1))")
     assert_msg(c_ok.valid && c_ok.step_count >= 1 && c_ok.cert_digest.len > 0, "proof kernel must accept well-formed refutation DAG")
+
+    let c_ok2 = check_z3_proof_certificate("unsat\n(proof (let ((a2 (asserted false))) a2))")
+    assert_msg(c_ok2.valid && c_ok2.cert_digest != c_ok.cert_digest, "full-DAG rolling FNV-1a digest must change on internal byte edit")
 }
 
 
@@ -356,9 +374,9 @@ fn e2e_col_00_01_unified_container_apis_runtime_and_refinement() -> void {
 
     // 2. Execute full Z3 refinement verification across COL-00/COL-01 unified APIs
     let col_src = "package fv_col_00_01\n" +
-        "import std.collections.{BitSet, BoundedVec, Deque, HashMap, HashSet, PriorityQueue, SlotMap, Vec, VecDeque, bitset_tail_word_mask, bitset_word_count, checked_needed_capacity, map_has_probe_headroom, popcount_u64, pq_next_sequence}\n" +
+        "import std.collections.{BitSet, BoundedVec, Deque, HashMap, HashSet, PriorityQueue, SlotMap, Vec, VecDeque, bitset_tail_word_mask, bitset_word_count, checked_needed_capacity, inline_vec_can_push, map_can_insert_reserved, map_has_probe_headroom, popcount_u64, pq_next_sequence, resource_utilization_permille, resource_within_watermark_permille, slotmap_instance_tag, slotmap_pack_generation, small_vec_cap_after_clear, small_vec_needs_spill}\n" +
         "import std.collections.ring_buf.{RingBuf, RingBuffer, ring_can_push}\n" +
-        "import std.collections.btree.{BTreeMap, BTreeSet}\n" +
+        "import std.collections.btree.{BTreeMap, BTreeSet, btree_merge_step_action}\n" +
         "pub fn run_all() -> void {\n" +
         "    // COL-07 BoundedVec\n" +
         "    let bv = BoundedVec[i64].with_capacity(1)\n" +
@@ -450,6 +468,13 @@ fn e2e_col_00_01_unified_container_apis_runtime_and_refinement() -> void {
         "    let _ = popcount_u64(7)\n" +
         "    let _ = map_has_probe_headroom(2, 8)\n" +
         "    assert(pq_next_sequence(1).is_ok())\n" +
+        "    assert(map_can_insert_reserved(2, 8, 3, 8))\n" +
+        "    assert(inline_vec_can_push(2, 4))\n" +
+        "    assert(small_vec_needs_spill(3, 2, 4).is_ok())\n" +
+        "    assert(small_vec_cap_after_clear(true, 4, 16) == 16)\n" +
+        "    assert(resource_utilization_permille(3, 4) == 750 && resource_within_watermark_permille(3, 4, 750))\n" +
+        "    assert(slotmap_pack_generation(slotmap_instance_tag(64), 1) != 0)\n" +
+        "    assert(btree_merge_step_action(-5) == -1)\n" +
         "}\n"
 
     let ana = emit_and_load_analysis(col_src, "col0001")
@@ -468,4 +493,288 @@ fn e2e_col_00_01_unified_container_apis_runtime_and_refinement() -> void {
         return
     }
     assert_msg(kc.all_passed && kc.kernel_checked_functions >= 1, "AUFBV Vec[i64].push_reserved must pass independent proof kernel check")
+}
+
+pub struct CollideKey {
+    pub id: i64,
+}
+
+impl HashKey for CollideKey {
+    pub fn hash(self) -> i64 {
+        let _ignore = self.id
+        return 0
+    }
+    pub fn equal(self, other: CollideKey) -> bool {
+        return self.id == other.id
+    }
+}
+
+pub struct CyclicOrdKey {
+    pub id: i64,
+}
+
+impl BTreeKey for CyclicOrdKey {
+    pub fn compare(self, other: CyclicOrdKey) -> i64 {
+        if self.id == other.id { return 0 }
+        // Non-transitive rock-paper-scissors cycle on {0, 1, 2}: 0 < 1 < 2 < 0
+        if self.id >= 0 && self.id <= 2 && other.id >= 0 && other.id <= 2 {
+            if (self.id + 1) % 3 == other.id { return -1 }
+            return 1
+        }
+        return if self.id < other.id { -1 } else { 1 }
+    }
+}
+
+fn prng_next(state: u64) -> u64 {
+    let mut x = state
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    return x
+}
+
+@test("e2e_col_11_14_audit_fixes_headroom_and_cross_map_forgery")
+fn e2e_col_11_14_audit_fixes_headroom_and_cross_map_forgery() -> void {
+    // 1. Audit Fix #1: HashMap.insert_reserved exact 75% probe headroom boundary
+    // capacity = 5 -> buckets = 8 (75% threshold = 6, max live items preserving < 6 is 5).
+    let hm = HashMap[i64, i64].with_capacity(8)
+    // Note: with_capacity(5) allocates entries_cap=5, buckets=8; let's reserve entries=8 while buckets=8 via with_capacity(5) + entry check:
+    hm.release()
+    let hm5 = HashMap[i64, i64].with_capacity(5)
+    assert_msg(hm5.bucket_capacity() == 8, "5 items maps to 8 open-addressed buckets")
+    let mut k = 0
+    while k < 5 {
+        assert_msg(hm5.insert_reserved(k + 100, k * 10).is_ok(), "first 5 insert_reserved calls must succeed")
+        k += 1
+    }
+    let st5 = hm5.resource_stats()
+    assert_msg(st5.live_len == 5 && st5.backing_units == 8, "resource_stats tracks 5 live entries in 8 buckets")
+    assert_msg(map_has_probe_headroom(5, 8), "75% probe headroom invariant still holds at 5/8")
+    // Even if entries had spare slots, 6th distinct key into 8 buckets would violate 75% probe headroom (< 6):
+    assert_msg(!map_can_insert_reserved(5, 8, 6, 8), "map_can_insert_reserved must reject 6th bucket occupation in 8-bucket table")
+    match hm5.insert_reserved(999, 777) {
+        Ok(_) => assert_msg(false, "6th insert_reserved must be rejected without growing"),
+        Err(rej) => assert_msg(rej.value.key == 999 && rej.value.value == 777, "rejected insert_reserved returns unconsumed (key, value)"),
+    }
+    assert_msg(hm5.reserve(1).is_ok(), "reserve(1) at 5/8 must grow bucket table to 16")
+    assert_msg(hm5.bucket_capacity() == 16, "bucket table expanded to 16")
+    assert_msg(hm5.insert_reserved(999, 777).is_ok(), "6th insert_reserved succeeds after reserve(1)")
+    hm5.release()
+
+    // 2. Audit Fix #2: Cross-instance SlotMap handle forgery defense (COL-14 / KOV-404)
+    let map_a = SlotMap[i64].with_capacity(4)
+    let map_b = SlotMap[i64].with_capacity(4)
+    let key_a = map_a.insert(111)
+    let key_b = map_b.insert(222)
+    assert_msg(key_a.index == 0 && key_b.index == 0, "both maps allocate slot index 0")
+    assert_msg(map_a.instance_tag() != map_b.instance_tag() || !key_a.eq(key_b), "distinct live SlotMaps produce distinct provenance tags")
+    assert_msg(!map_b.contains(key_a), "map_b must reject key_a transplanted from map_a")
+    assert_msg(map_b.get(key_a).is_none(), "map_b.get(key_a) must return None")
+    match map_b.replace(key_a, 999) {
+        Ok(_) => assert_msg(false, "map_b.replace(key_a) must reject cross-map forged handle"),
+        Err(rej) => assert_msg(rej.value == 999, "forged replace returns unconsumed value 999"),
+    }
+    assert_msg(map_b.remove(key_a).is_none(), "map_b.remove(key_a) must not delete map_b's live slot 0")
+    assert_msg((map_b.get(key_b) ?? 0) == 222, "map_b's own key_b remains intact")
+    map_a.release()
+    map_b.release()
+
+    // 3. Audit Fix #3: Vec.try_with_capacity (BC-02), IndexMap/IndexSet COL-01 APIs, BTreeSet O(N+M) sorted merge, COL-16 stats
+    assert_msg(Vec[i64].try_with_capacity(-1).is_err(), "negative capacity rejected without trap")
+    if let Ok(v_ok) = Vec[i64].try_with_capacity(8) {
+        v_ok.push(42)
+        let vst = v_ok.resource_stats()
+        assert_msg(vst.live_len == 1 && vst.reserved_capacity >= 8, "Vec resource_stats accurate")
+        assert_msg(resource_utilization_permille(2, 8) == 250, "utilization permille 2/8 == 250")
+        v_ok.release()
+    } else {
+        assert_msg(false, "Vec.try_with_capacity(8) must succeed")
+    }
+
+    let im = IndexMap[i64, i64].with_capacity(4)
+    assert_msg(im.upsert(10, 100).is_none(), "IndexMap fresh upsert")
+    if let Some(rep) = im.upsert(10, 105) {
+        assert_msg(rep.unadopted_key == 10 && rep.old_value == 100, "IndexMap upsert returns unadopted key & old value")
+    }
+    assert_msg(im.replace(99, 1).is_err() && im.replace(10, 110).is_ok(), "IndexMap replace semantics")
+    im.release()
+
+    let mut s1 = BTreeSet[i64].create()
+    let mut s2 = BTreeSet[i64].create()
+    let mut x = 0
+    while x < 10 {
+        let _ = s1.insert(x * 2)       // {0,2,4,6,8,10,12,14,16,18}
+        let _ = s2.insert(x * 3)       // {0,3,6,9,12,15,18,21,24,27}
+        x += 1
+    }
+    let mut su = s1.union(s2)
+    let mut sn = s1.intersection(s2)
+    let mut sd = s1.difference(s2)
+    assert_msg(sn.len() == 4 && sn.contains(0) && sn.contains(6) && sn.contains(12) && sn.contains(18), "BTreeSet O(N+M) intersection")
+    assert_msg(su.len() == 16 && sd.len() == 6 && !sd.contains(6) && sd.contains(2), "BTreeSet O(N+M) union & difference")
+    su.release()
+    sn.release()
+    sd.release()
+    s1.release()
+    s2.release()
+}
+
+@test("e2e_col_10_adversarial_hash_and_ord_memory_safety")
+fn e2e_col_10_adversarial_hash_and_ord_memory_safety() -> void {
+    // 1. Worst-case 100%-colliding HashKey: zero OOB, zero hang, exact insertion order preserved
+    let cmap = HashMap[CollideKey, i64].with_capacity(4)
+    assert_msg(cmap.reserve(20).is_ok(), "reserve(20) on colliding map")
+    let mut i = 0
+    while i < 20 {
+        assert_msg(cmap.insert_reserved(CollideKey { id: i }, i * 100).is_ok(), "colliding insert_reserved must succeed within reserved budget")
+        i += 1
+    }
+    assert_msg((cmap.get(CollideKey { id: 13 }) ?? -1) == 1300, "linear probe resolves 14th colliding key")
+    assert_msg((cmap.remove(CollideKey { id: 5 }) ?? -1) == 500, "order-preserving remove under 100% hash collision")
+    assert_msg((cmap.get(CollideKey { id: 19 }) ?? -1) == 1900, "tombstone probe chain stays intact for tail colliding keys")
+    if let Some(first_after) = cmap.get_index(5) {
+        assert_msg(first_after.key.id == 6 && first_after.value == 600, "dense insertion order preserved under collision removal")
+    }
+    assert_msg(cmap.rehash().is_ok(), "rehash clears tombstones under 100% hash collision")
+    cmap.release()
+
+    // 2. Cyclic/non-transitive BTreeKey: memory-safe execution (no OOB, no crash, clean release)
+    let mut bmap = BTreeMap[CyclicOrdKey, i64].create()
+    let mut c = 0
+    while c < 15 {
+        let _ = bmap.upsert(CyclicOrdKey { id: c % 5 }, c)
+        c += 1
+    }
+    let _ = bmap.get(CyclicOrdKey { id: 1 })
+    let _rep_ok = bmap.replace(CyclicOrdKey { id: 2 }, 99).is_ok()
+    let _ = bmap.remove(CyclicOrdKey { id: 0 })
+    bmap.release()
+
+    // 3. Verifier must REFUTE a broken non-antisymmetric Ord comparison claiming strict total order
+    let bad_ord_src = "package fv_bad_ord\n" +
+        "import std.contracts.math.{ensures}\n" +
+        "@ensures(expr: \"(a < b ==> result == -1) && (a > b ==> result == 1) && (a == b ==> result == 0)\")\n" +
+        "pub fn broken_ord_compare(a: i64, b: i64) -> i64 {\n" +
+        "    if a <= b { return -1 }\n" +
+        "    return 1\n" +
+        "}\n"
+    let bad_ana = emit_and_load_analysis(bad_ord_src, "bad_ord")
+    let bad_res = verify_analysis_json_str(bad_ana, "broken_ord_compare", default_z3_bin(), default_tmp_dir()) catch {
+        assert_msg(false, "broken_ord_compare verify errored")
+        return
+    }
+    assert_msg(!bad_res.all_passed && bad_res.refuted_functions == 1, "Z3 must REFUTE non-reflexive Ord comparator (a == b returning -1)")
+}
+
+@test("e2e_col_17_differential_fuzz_traces_across_containers")
+fn e2e_col_17_differential_fuzz_traces_across_containers() -> void {
+    let mut seed: u64 = 98765432101234567
+    // Differential trace 1: HashMap & BTreeMap & BitSet vs dense array model over domain [0..32)
+    let model_present = Vec[bool].with_capacity(32)
+    let model_vals = Vec[i64].with_capacity(32)
+    let mut d = 0
+    while d < 32 {
+        model_present.push(false)
+        model_vals.push(0)
+        d += 1
+    }
+    let hm = HashMap[i64, i64].with_capacity(8)
+    let mut bt = BTreeMap[i64, i64].create()
+    let bs = BitSet.with_bit_len(32)
+
+    let mut step = 0
+    while step < 240 {
+        seed = prng_next(seed)
+        let op = builtin.bitcast[i64](seed % 4)
+        seed = prng_next(seed)
+        let key = builtin.bitcast[i64](seed % 32)
+        seed = prng_next(seed)
+        let val = builtin.bitcast[i64](seed % 10000) - 5000
+
+        let was_in = model_present.index_get(key)
+        let old_v = model_vals.index_get(key)
+
+        if op == 0 {
+            // upsert / insert
+            let hm_up = hm.upsert(key, val)
+            let bt_up = bt.upsert(key, val)
+            let bs_in = bs.insert(key)
+            assert_msg(bs_in.is_ok(), "BitSet in-domain insert must succeed")
+            if was_in {
+                assert_msg(hm_up.is_some() && bt_up.is_some(), "both maps report replacement")
+                if let Some(hu) = hm_up { assert_msg(hu.old_value == old_v, "HashMap old_value matches model") }
+                if let Some(bu) = bt_up { assert_msg(bu.old_value == old_v, "BTreeMap old_value matches model") }
+            } else {
+                assert_msg(hm_up.is_none() && bt_up.is_none(), "both maps report fresh insertion")
+            }
+            let _ = model_present.set(key, true)
+            let _ = model_vals.set(key, val)
+        } else if op == 1 {
+            // replace
+            let hm_rep = hm.replace(key, val)
+            let bt_rep = bt.replace(key, val)
+            if was_in {
+                assert_msg(hm_rep.is_ok() && bt_rep.is_ok(), "replace on live key succeeds")
+                let _ = model_vals.set(key, val)
+            } else {
+                assert_msg(hm_rep.is_err() && bt_rep.is_err(), "replace on absent key rejects")
+            }
+        } else if op == 2 {
+            // remove
+            let hm_rm = hm.remove(key)
+            let bt_rm = bt.remove(key)
+            assert_msg(bs.remove(key).is_ok(), "BitSet in-domain remove must succeed")
+            if was_in {
+                assert_msg((hm_rm ?? -999999) == old_v && (bt_rm ?? -999999) == old_v, "removed value matches model")
+            } else {
+                assert_msg(hm_rm.is_none() && bt_rm.is_none(), "remove on absent key returns None")
+            }
+            let _ = model_present.set(key, false)
+        } else {
+            // query parity
+            assert_msg(hm.contains(key) == was_in && bt.contains(key) == was_in && bs.contains(key) == was_in, "contains parity across HashMap/BTreeMap/BitSet/model")
+            if was_in {
+                let cur = model_vals.index_get(key)
+                assert_msg((hm.get(key) ?? -999999) == cur && (bt.get(key) ?? -999999) == cur, "get value parity")
+            }
+        }
+        step += 1
+    }
+    assert_msg(hm.len() == bt.len() && hm.len() == bs.count(), "final cardinality parity across HashMap, BTreeMap, and BitSet")
+
+    // Differential trace 2: RingBuf fixed-capacity FIFO vs Vec queue model
+    let rb = RingBuf[i64].with_capacity(6)
+    let q_model = Vec[i64].with_capacity(16)
+    let mut rstep = 0
+    while rstep < 150 {
+        seed = prng_next(seed)
+        let rop = builtin.bitcast[i64](seed % 3)
+        let rval = builtin.bitcast[i64](seed % 5000)
+        if rop <= 1 {
+            let res = rb.push(rval)
+            if q_model.len() >= 6 {
+                assert_msg(res.is_err(), "RingBuf rejects when full (cap=6)")
+            } else {
+                assert_msg(res.is_ok(), "RingBuf accepts below capacity")
+                q_model.push(rval)
+            }
+        } else {
+            let got = rb.pop()
+            let exp = q_model.remove(0)
+            assert_msg(got.is_some() == exp.is_some(), "RingBuf pop presence matches FIFO model")
+            if got.is_some() {
+                assert_msg((got ?? -1) == (exp ?? -2), "RingBuf FIFO value order matches model")
+            }
+        }
+        assert_msg(rb.len() == q_model.len(), "RingBuf length matches FIFO model")
+        rstep += 1
+    }
+
+    q_model.release()
+    rb.release()
+    bs.release()
+    bt.release()
+    hm.release()
+    model_present.release()
+    model_vals.release()
 }

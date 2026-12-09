@@ -1337,6 +1337,93 @@ impl[K: BTreeKey, V] BTreeMap[K, V] {
 }
 
 // Ordered set layered on BTreeMap with deterministic ascending iteration.
+@ensures(expr: "(cmp < 0 ==> result == -1) && (cmp == 0 ==> result == 0) && (cmp > 0 ==> result == 1)")
+@proves(fact: "std.collections.btree.btree_merge_step_action: trichotomous_linear_set_merge_cursor_advance")
+@complexity(steps: "O(1)", max_allocs: 0)
+pub fn btree_merge_step_action(cmp: i64) -> i64 {
+    if cmp < 0 { return -1 }
+    if cmp > 0 { return 1 }
+    return 0
+}
+
+fn btree_merge_union_keys[T: BTreeKey](left: Vec[T], right: Vec[T]) -> Vec[T] {
+    let out = Vec[T].with_capacity(left.len() + right.len())
+    let mut i = 0
+    let mut j = 0
+    while i < left.len() && j < right.len() {
+        let a = left.index_get(i)
+        let b = right.index_get(j)
+        let act = btree_merge_step_action(a.compare(b))
+        if act < 0 {
+            out.push(a)
+            i += 1
+        } else if act > 0 {
+            out.push(b)
+            j += 1
+        } else {
+            out.push(a)
+            i += 1
+            j += 1
+        }
+    }
+    while i < left.len() {
+        out.push(left.index_get(i))
+        i += 1
+    }
+    while j < right.len() {
+        out.push(right.index_get(j))
+        j += 1
+    }
+    return out
+}
+
+fn btree_merge_intersection_keys[T: BTreeKey](left: Vec[T], right: Vec[T]) -> Vec[T] {
+    let cap = if left.len() < right.len() { left.len() } else { right.len() }
+    let out = Vec[T].with_capacity(cap)
+    let mut i = 0
+    let mut j = 0
+    while i < left.len() && j < right.len() {
+        let a = left.index_get(i)
+        let b = right.index_get(j)
+        let act = btree_merge_step_action(a.compare(b))
+        if act < 0 {
+            i += 1
+        } else if act > 0 {
+            j += 1
+        } else {
+            out.push(a)
+            i += 1
+            j += 1
+        }
+    }
+    return out
+}
+
+fn btree_merge_difference_keys[T: BTreeKey](left: Vec[T], right: Vec[T]) -> Vec[T] {
+    let out = Vec[T].with_capacity(left.len())
+    let mut i = 0
+    let mut j = 0
+    while i < left.len() && j < right.len() {
+        let a = left.index_get(i)
+        let b = right.index_get(j)
+        let act = btree_merge_step_action(a.compare(b))
+        if act < 0 {
+            out.push(a)
+            i += 1
+        } else if act > 0 {
+            j += 1
+        } else {
+            i += 1
+            j += 1
+        }
+    }
+    while i < left.len() {
+        out.push(left.index_get(i))
+        i += 1
+    }
+    return out
+}
+
 pub struct BTreeSet[T] {
     map: BTreeMap[T, bool],
 }
@@ -1481,56 +1568,54 @@ impl[T: BTreeKey] BTreeSet[T] {
     pub fn lower_bound(self, value: T) -> Option[T] { return self.first_ge(value) }
     pub fn upper_bound(self, value: T) -> Option[T] { return self.first_gt(value) }
 
-    /// COL-01 / COL-12 total-order set `union`: outputs strictly ascending unique keys
-    /// without mutating either input set.
+    /// COL-01 / COL-12 total-order set `union` via O(N + M) sorted two-pointer merge.
     pub fn union(self, other: BTreeSet[T]) -> BTreeSet[T] {
-        let mut out = BTreeSet[T].create()
         let left_keys = self.keys()
-        let mut i = 0
-        while i < left_keys.len() {
-            let _ = out.insert(left_keys.index_get(i))
-            i += 1
-        }
-        left_keys.destroy()
         let right_keys = other.keys()
-        let mut j = 0
-        while j < right_keys.len() {
-            let _ = out.insert(right_keys.index_get(j))
-            j += 1
-        }
+        let merged = btree_merge_union_keys[T](left_keys, right_keys)
+        left_keys.destroy()
         right_keys.destroy()
+        let mut out = BTreeSet[T].create()
+        let mut i = 0
+        while i < merged.len() {
+            let _ = out.insert(merged.index_get(i))
+            i += 1
+        }
+        merged.destroy()
         return out
     }
 
-    /// COL-01 / COL-12 total-order set `intersection`: outputs strictly ascending shared keys.
+    /// COL-01 / COL-12 total-order set `intersection` via O(N + M) sorted two-pointer merge.
     pub fn intersection(self, other: BTreeSet[T]) -> BTreeSet[T] {
-        let mut out = BTreeSet[T].create()
         let left_keys = self.keys()
+        let right_keys = other.keys()
+        let merged = btree_merge_intersection_keys[T](left_keys, right_keys)
+        left_keys.destroy()
+        right_keys.destroy()
+        let mut out = BTreeSet[T].create()
         let mut i = 0
-        while i < left_keys.len() {
-            let item = left_keys.index_get(i)
-            if other.contains(item) {
-                let _ = out.insert(item)
-            }
+        while i < merged.len() {
+            let _ = out.insert(merged.index_get(i))
             i += 1
         }
-        left_keys.destroy()
+        merged.destroy()
         return out
     }
 
-    /// COL-01 / COL-12 total-order set `difference`: outputs strictly ascending keys in `self \ other`.
+    /// COL-01 / COL-12 total-order set `difference` (`self \ other`) via O(N + M) sorted two-pointer merge.
     pub fn difference(self, other: BTreeSet[T]) -> BTreeSet[T] {
-        let mut out = BTreeSet[T].create()
         let left_keys = self.keys()
+        let right_keys = other.keys()
+        let merged = btree_merge_difference_keys[T](left_keys, right_keys)
+        left_keys.destroy()
+        right_keys.destroy()
+        let mut out = BTreeSet[T].create()
         let mut i = 0
-        while i < left_keys.len() {
-            let item = left_keys.index_get(i)
-            if !other.contains(item) {
-                let _ = out.insert(item)
-            }
+        while i < merged.len() {
+            let _ = out.insert(merged.index_get(i))
             i += 1
         }
-        left_keys.destroy()
+        merged.destroy()
         return out
     }
 

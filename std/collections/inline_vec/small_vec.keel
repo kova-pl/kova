@@ -5,6 +5,7 @@ package std.collections.inline_vec
 import std.collections.inline_vec.array_vec.{ArrayVec, InsertError}
 import std.collections.{
     CapacityRejected, CollectionErrorKind, InsertRejected, ReplaceRejected, Vec,
+    checked_needed_capacity, inline_cap_to_i64,
 }
 
 @unique
@@ -46,7 +47,7 @@ impl[T, const N: usize] SmallVec[T, N] {
     }
 
     pub fn inline_capacity(self) -> i64 {
-        return builtin.lossy_to[i64](N)
+        return inline_cap_to_i64(N)
     }
 
     pub fn inline_len(self) -> i64 {
@@ -57,7 +58,7 @@ impl[T, const N: usize] SmallVec[T, N] {
         if let Some(heap) = self.heap {
             return heap.capacity()
         }
-        return builtin.lossy_to[i64](N)
+        return inline_cap_to_i64(N)
     }
 
     pub fn spilled(self) -> bool {
@@ -65,7 +66,7 @@ impl[T, const N: usize] SmallVec[T, N] {
     }
 
     fn spill(mut self) -> Vec[T] {
-        let target = if N < 4 { 8 } else { builtin.lossy_to[i64](N) * 2 }
+        let target = if N < 4 { 8 } else { inline_cap_to_i64(N) * 2 }
         let heap = Vec[T].with_capacity(target)
         let mut index = 0
         while index < self.inline.len() {
@@ -80,23 +81,14 @@ impl[T, const N: usize] SmallVec[T, N] {
     /// COL-00 / COL-07: Explicit `reserve(additional)` — spills to heap only when
     /// `len + additional > inline_capacity`, checking arithmetic overflow.
     pub fn reserve(mut self, additional: i64) -> Result[void, CollectionErrorKind] {
-        if additional < 0 {
-            return Err(CollectionErrorKind.IndexOutOfRange)
-        }
-        let cur_len = self.len()
-        if cur_len > 9223372036854775807 - additional {
-            return Err(CollectionErrorKind.CapacityExceeded)
-        }
-        let target = cur_len + additional
+        let target = try checked_needed_capacity(self.len(), additional)
         if let Some(heap) = self.heap {
             return heap.reserve_additional(additional)
         }
-        if target <= builtin.lossy_to[i64](N) {
+        if target <= inline_cap_to_i64(N) {
             return Ok(void)
         }
-        let Some(heap) = Vec[T].try_owned_with_capacity(target) else {
-            return Err(CollectionErrorKind.AllocationFailed)
-        }
+        let heap = try Vec[T].try_with_capacity(target)
         let mut index = 0
         while index < self.inline.len() {
             heap.push(self.inline.index_get(index))
@@ -112,7 +104,7 @@ impl[T, const N: usize] SmallVec[T, N] {
             heap.push(value)
             return
         }
-        if self.inline.len() < builtin.lossy_to[i64](N) {
+        if self.inline.len() < inline_cap_to_i64(N) {
             let pushed = self.inline.try_push(value)
             assert_msg(pushed.is_ok(), "SmallVec inline push failed below capacity")
             return
@@ -159,7 +151,7 @@ impl[T, const N: usize] SmallVec[T, N] {
             heap_insert(heap, index, value)
             return Ok(void)
         }
-        if self.inline.len() < builtin.lossy_to[i64](N) {
+        if self.inline.len() < inline_cap_to_i64(N) {
             return self.inline.insert(index, value)
         }
         let heap = self.spill()
@@ -238,7 +230,7 @@ impl[T, const N: usize] SmallVec[T, N] {
             None => { return true },
         }
         let length = heap.len()
-        if length > builtin.lossy_to[i64](N) {
+        if length > inline_cap_to_i64(N) {
             return false
         }
         let mut index = 0

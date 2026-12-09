@@ -52,6 +52,17 @@ pub fn map_has_probe_headroom(used: i64, capacity: i64) -> bool {
     return used < capacity - capacity / 4
 }
 
+/// COL-11 exact admission predicate for `HashMap.insert_reserved`: verifies BOTH
+/// pre-reserved dense `entries` capacity AND post-insert 75% open-addressed bucket headroom.
+@no_suspend
+@requires(expr: "entries_len >= 0 && entries_cap >= 0 && capacity >= 8 && next_used >= 0 && next_used <= capacity")
+@ensures(expr: "result == (entries_len < entries_cap && next_used < capacity - capacity / 4)")
+@proves(fact: "std.collections.map_can_insert_reserved: preserves_both_dense_capacity_and_75pct_probe_headroom")
+@complexity(steps: "O(1)", max_allocs: 0)
+pub fn map_can_insert_reserved(entries_len: i64, entries_cap: i64, next_used: i64, capacity: i64) -> bool {
+    return entries_len < entries_cap && map_has_probe_headroom(next_used, capacity)
+}
+
 fn map_load_header(header: i64) -> MapHeader {
     return unsafe { ptr_load[MapHeader](keel_typed_buf_data(header), 0) }
 }
@@ -156,6 +167,17 @@ impl[K: HashKey, V] HashMap[K, V] {
 
     pub fn bucket_capacity(self) -> i64 {
         return map_load_header(self.header.raw()).capacity
+    }
+
+    pub fn resource_stats(self) -> CollectionResourceStats {
+        let state = map_load_header(self.header.raw())
+        return CollectionResourceStats {
+            live_len: state.length,
+            reserved_capacity: unsafe { keel_typed_buf_cap(state.entries) },
+            backing_units: state.capacity,
+            reclaimable_slots: state.used - state.length,
+            arena_backed: self.is_arena_backed(),
+        }
     }
 
     @requires(expr: "self.header.word > 0 && self.header.word < 1048576 && buf_alive(self.header.word)")
@@ -308,7 +330,7 @@ impl[K: HashKey, V] HashMap[K, V] {
         let entries_cap = unsafe { keel_typed_buf_cap(state.entries) }
         let was_empty = dense == map_empty_slot()
         let next_used = if was_empty { state.used + 1 } else { state.used }
-        if next >= entries_cap || !map_has_probe_headroom(next_used - 1, state.capacity) {
+        if !map_can_insert_reserved(next, entries_cap, next_used, state.capacity) {
             return Err(CapacityRejected[MapEntryView[K, V]] {
                 kind: CollectionErrorKind.CapacityExceeded,
                 value: MapEntryView[K, V] { key: key, value: value },
