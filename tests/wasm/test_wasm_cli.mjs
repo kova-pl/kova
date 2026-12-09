@@ -831,8 +831,16 @@ async function layeredCrypto(compiler, work) {
   const source = join(work, "crypto_app.keel")
   const output = join(work, "crypto-bundle")
   await writeFile(source, `import std.bytes.{Bytes}
-import std.crypto.{aes256_gcm_open, aes256_gcm_seal, sha512, zeroize}
+import std.crypto.{CryptoErr, aes256_gcm_open, aes256_gcm_seal, random_bytes, sha512, zeroize}
 import std.encoding.{ByteString, hex_encode_bytes}
+
+pub fn entropy_status() -> i64 {
+    let bytes = random_bytes(1) catch error {
+        return if error == CryptoErr.BackendUnavailable { 1 } else { 2 }
+    }
+    defer bytes.destroy()
+    return 0
+}
 
 fn main() -> i64 {
     let input = Bytes.from_str("abc") catch { return 1 }
@@ -869,10 +877,17 @@ fn main() -> i64 {
     assert.ok(WebAssembly.Module.exports(module).every(item => !item.name.startsWith("keel_rt_crypto_")))
   }
   const {createLoader} = await import(pathToFileURL(join(output, "keel-loader.mjs")).href)
-  const loader = await createLoader(bundle.map, {
-    fetch: async file => new Response(bundle.files[file], {headers: {"Content-Type": "application/wasm"}}),
-  })
+  const fetch = async file => new Response(bundle.files[file], {headers: {"Content-Type": "application/wasm"}})
+  const loader = await createLoader(bundle.map, {fetch})
   assert.equal(await loader.run(), 42n)
+  assert.equal((await loader.loadChunk(bundle.map.entry)).keel_fn_entropy_status(), 1n)
+
+  let called = false
+  const withHostEntropy = await createLoader(bundle.map, {fetch, env: {
+    keel_crypto_random_buffer: () => { called = true; return -2 },
+  }})
+  assert.equal((await withHostEntropy.loadChunk(bundle.map.entry)).keel_fn_entropy_status(), 2n)
+  assert.ok(called)
 }
 
 const LAYERED_SCENARIO_GROUPS = {
