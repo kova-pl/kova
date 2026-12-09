@@ -1,8 +1,9 @@
 import assert from "node:assert/strict"
 import {spawnSync} from "node:child_process"
 import {createHash} from "node:crypto"
+import {existsSync} from "node:fs"
 import {cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile} from "node:fs/promises"
-import {basename, join} from "node:path"
+import {basename, dirname, join} from "node:path"
 import test from "node:test"
 import {fileURLToPath, pathToFileURL} from "node:url"
 import {gzipSync} from "node:zlib"
@@ -14,14 +15,14 @@ const decoder = new TextDecoder()
 const hash = bytes => createHash("sha256").update(bytes).digest("hex")
 const layeredGroups = {
   "layered-1": ["layered", "stage1ComptimeLoop", "genericHomes", "layeredCrypto", "projectSourceNamespace"],
-  "layered-2": ["externalBase", "trappedWaker", "layeredBuffer"],
+  "layered-2": ["externalBase", "trappedWaker", "layeredBuffer", "incompleteModularRuntime"],
   "layered-3": ["nestedSuspension", "selectiveLazyType", "entryResultLayouts"],
 }
 const layeredOriginalOrder = [
   "layered", "externalBase", "nestedSuspension", "stage1ComptimeLoop",
   "selectiveLazyType", "genericHomes", "entryResultLayouts", "trappedWaker",
   "layeredBuffer", "layeredCrypto",
-  "projectSourceNamespace",
+  "projectSourceNamespace", "incompleteModularRuntime",
 ]
 const layeredUnion = Object.values(layeredGroups).flat()
 const layeredSelection = target === "layered"
@@ -673,6 +674,53 @@ fn main() -> i64 {
   assert.equal(await loader.run(), 42n)
 }
 
+async function incompleteModularRuntime(compiler, work) {
+  const compilerDir = dirname(compiler)
+  const coreArchive = "libkeel_rt_core_wasm32.a"
+  const archives = [coreArchive, ...["micro", "gc", "collections", "bytes", "err", "json", "debug"]
+    .map(pack => `libkeel_rt_${pack}_wasm32_pic.a`)]
+  const runtimeDir = [compilerDir, join(compilerDir, "..", "lib"), dirname(compilerDir)]
+    .find(dir => existsSync(join(dir, "libkeel_rt_math_wasm32_pic.a")))
+  assert.ok(runtimeDir, "the source toolchain has a PIC math archive to omit")
+  const isolated = join(work, "incomplete-runtime")
+  await mkdir(isolated)
+  const executable = join(isolated, basename(compiler))
+  await cp(compiler, executable, {dereference: true})
+  for (const name of archives) await cp(join(runtimeDir, name), join(isolated, name))
+  for (const dir of new Set([compilerDir, runtimeDir])) {
+    for (const name of await readdir(dir)) {
+      if (/^(?:lib)?keel_llvm_bridge\.(?:dll|dylib|so(?:\..+)?)$/.test(name))
+        await cp(join(dir, name), join(isolated, name), {dereference: true})
+    }
+  }
+
+  const input = join(work, "checked-multiply.keel")
+  await writeFile(input, `package checked_multiply
+extern "C" fn wasm_test_factor(index: i32) -> i64
+fn main() -> i64 {
+    let left = unsafe { wasm_test_factor(0) }
+    let right = unsafe { wasm_test_factor(1) }
+    return left * right
+}
+`)
+  const output = join(work, "compat-output")
+  build(executable, input, output, work, [`--target=${browserTarget}`, "--wasm-chunks=layered"], {
+    KEEL_SOURCE_ROOT: fileURLToPath(new URL("../../", import.meta.url)),
+    KEEL_BACKEND_RSP: "", KEEL_RT_LIB: "", KEEL_WASM_RUNTIME_DIR: "",
+  })
+  const bundle = await readBundle(output)
+  const core = bundle.modules[logicalId(bundle, "keel_rt_core")].module
+  assert.ok(WebAssembly.Module.imports(bundle.modules[bundle.map.entry].module)
+    .some(({module, name}) => module === "env" && name === "__multi3"), "checked i64 multiply needs __multi3")
+  assert.ok(WebAssembly.Module.exports(core).some(({name}) => name === "__multi3"), "the compatibility core supplies __multi3")
+  const {createLoader} = await import(pathToFileURL(join(output, "keel-loader.mjs")).href)
+  const loader = await createLoader(bundle.map, {
+    env: {wasm_test_factor: index => [6n, 7n][index]},
+    fetch: async name => new Response(bundle.files[name], {headers: {"Content-Type": "application/wasm"}}),
+  })
+  assert.equal(await loader.run(), 42n)
+}
+
 async function selectiveLazyType(compiler, work) {
   const input = join(work, "selective.keel")
   await writeFile(join(work, "widgets.keel"), `package widgets
@@ -1005,6 +1053,11 @@ const LAYERED_SCENARIO_GROUPS = {
   projectSourceNamespace: {
     run: projectSourceNamespace,
     title: "project source paths cannot shadow bundled KIR source identities",
+    requiresStage1: true,
+  },
+  incompleteModularRuntime: {
+    run: incompleteModularRuntime,
+    title: "missing PIC math falls back to the compatibility core for checked i64 multiplication",
     requiresStage1: true,
   },
 }

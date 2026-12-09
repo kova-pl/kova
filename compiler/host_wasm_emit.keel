@@ -387,25 +387,30 @@ pub fn hws_base_inputs(target: String, compiler: String, runtime_dir: String) ->
     if arch == "" { return Err(missing) }
     let compiler_dir = path_dirname(hps_path(compiler))
     let micro = hws_archive("libkeel_rt_micro_" + arch + "_pic.a", compiler_dir, runtime_dir)
-    let modular = micro != ""
-    let core = if modular { micro } else { hws_archive("libkeel_rt_core_" + arch + ".a", compiler_dir, runtime_dir) }
-    if core == "" { return Err(missing) }
+    // Compiler builtins and portable math/crypto are linked on demand by each chunk.
+    let math = hws_archive("libkeel_rt_math_" + arch + "_pic.a", compiler_dir, runtime_dir)
+    let required = ["gc", "collections", "bytes", "err", "json", "debug"]
     let packages = HashMap[String, String].new()
     let mut complete = false
     defer { if !complete { packages.destroy() } }
-    let mut material = "keel-wasm-abi.v12\n" + target + "\n" +
-        (if modular { "modular\n" } else { "legacy\n" }) + (try hws_file_digest(core))
+    let mut modular = micro != "" && math != ""
     if modular {
-        for name in ["gc", "collections", "bytes", "err", "json", "debug"] {
+        for name in required {
             let archive = hws_archive("libkeel_rt_" + name + "_" + arch + "_pic.a", compiler_dir, runtime_dir)
-            if archive != "" {
-                material = material + name + (try hws_file_digest(archive))
-                packages.insert(name, archive)
-            }
+            if archive == "" { modular = false; break }
+            packages.insert(name, archive)
         }
     }
-    // Compiler builtins and portable math/crypto are linked on demand by each chunk.
-    let math = hws_archive("libkeel_rt_math_" + arch + "_pic.a", compiler_dir, runtime_dir)
+    if !modular { packages.clear() }
+    let core = if modular { micro } else { hws_archive("libkeel_rt_core_" + arch + ".a", compiler_dir, runtime_dir) }
+    if core == "" { return Err(missing) }
+    let mut material = "keel-wasm-abi.v12\n" + target + "\n" +
+        (if modular { "modular\n" } else { "legacy\n" }) + (try hws_file_digest(core))
+    for name in required {
+        if let Some(archive) = packages.get(name) {
+            material = material + name + (try hws_file_digest(archive))
+        }
+    }
     if math != "" { material = material + "math" + (try hws_file_digest(math)) }
     complete = true
     return Ok(HwsBaseInputs { target: target, abi: blake3_hex(material), core: core, packages: packages,
