@@ -1,5 +1,6 @@
 """Exercise kova depfiles through a standalone CMake+Ninja build."""
 
+import json
 import os
 from pathlib import Path
 import shutil
@@ -88,7 +89,7 @@ set(membership "${membership}\\n")
 string(SHA256 membership_hash "${membership}")
 add_custom_command(
     OUTPUT "${output}"
-    COMMAND "${compiler}" build "${entry}" -o "${output}" --emit-depfile "${output}.d"
+    COMMAND "${compiler}" build "${entry}" -o "${output}" --emit-depfile "${output}.d" ${build_args}
     COMMAND "${python_executable}" "${rewriter}" --membership-hash "${membership_hash}"
         "${output}.d" "${output}"
     COMMAND "${CMAKE_COMMAND}" "-DLOG=${CMAKE_CURRENT_BINARY_DIR}/invocations.txt"
@@ -99,12 +100,13 @@ add_custom_command(
 add_custom_target(program ALL DEPENDS "${output}")
 """)
 
-    def configure_exact_project(self):
+    def configure_exact_project(self, *options):
         self.run_command(self.cmake, "-S", self.work, "-B", self.build_dir, "-G", "Ninja",
                          f"-DCMAKE_MAKE_PROGRAM={self.ninja.as_posix()}",
                          f"-Dcompiler={self.compiler.as_posix()}", f"-Dhost_exe_suffix={EXE_SUFFIX}",
                          f"-Dpython_executable={Path(sys.executable).as_posix()}",
-                         f"-Drewriter={(ROOT / 'cmake' / 'rewrite_kova_depfile.py').as_posix()}")
+                         f"-Drewriter={(ROOT / 'cmake' / 'rewrite_kova_depfile.py').as_posix()}",
+                         *options)
 
     def run_command(self, *args, status=0):
         result = subprocess.run(
@@ -128,6 +130,31 @@ add_custom_target(program ALL DEPENDS "${output}")
         before = self.output.stat().st_mtime_ns
         self.assertIn("ninja: no work to do", self.build(count))
         self.assertEqual(self.output.stat().st_mtime_ns, before)
+
+    def test_private_body_edit_reuses_other_cgus(self):
+        self.env.update(KEEL_NO_CACHE="0", KEEL_CGU_COUNT="4", KEEL_CGU_CACHE="1",
+                        KEEL_NOOP_FASTPATH="0", KEEL_GLOBAL_CACHE_DIR=str(self.work / "cache"))
+        self.write("main.keel", "import alpha.{answer}\nimport beta.{extra}\n"
+                                "fn main() -> i64 { return answer() + extra() }\n")
+        alpha_source = ("package alpha\nfn private_value() -> i64 { return 11 }\n"
+                        "pub fn answer() -> i64 { return private_value() }\n")
+        alpha = self.write("alpha.keel", alpha_source)
+        self.write("beta.keel", "package beta\npub fn extra() -> i64 { return 10 }\n")
+        self.write_exact_project()
+        self.configure_exact_project("-Dbuild_args=--opt=0;--timings;--format=json")
+
+        def build_stats(invocations):
+            log = self.build(invocations)
+            records = [json.loads(line) for line in log.splitlines() if line.startswith("{")]
+            stats, = [record for record in records if "cgu_misses" in record]
+            return stats["cgu_hits"], stats["cgu_misses"]
+
+        self.assertEqual(build_stats(1), (0, 4))
+        self.run_command(self.output, status=21)
+        self.edit(alpha, alpha_source.replace("return 11", "return 22"))
+        self.assertEqual(build_stats(2), (3, 1))
+        self.run_command(self.output, status=32)
+        self.assert_no_rebuild(2)
 
     def test_ninja_rebuilds_only_the_current_import_closure(self):
         self.write("main.keel", "import dep_a.{answer}\nimport std.internal.opaque\n"

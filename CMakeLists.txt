@@ -2,6 +2,15 @@ cmake_minimum_required(VERSION 3.20)
 
 set(KOVA_BOOTSTRAP "" CACHE FILEPATH
     "Optional path to an existing kova executable or Python wrapper to bootstrap Stage-1")
+set(_keel_bootstrap_cgu_default 4)
+if(NOT "$ENV{KEEL_CGU_COUNT}" STREQUAL "")
+    set(_keel_bootstrap_cgu_default "$ENV{KEEL_CGU_COUNT}")
+endif()
+set(KOVA_BOOTSTRAP_CGU_COUNT "${_keel_bootstrap_cgu_default}" CACHE STRING
+    "Compiler bootstrap CGU count (0/1 for one unit, or auto); defaults to KEEL_CGU_COUNT or 4")
+if(NOT KOVA_BOOTSTRAP_CGU_COUNT MATCHES "^([0-9]+|auto)$")
+    message(FATAL_ERROR "KOVA_BOOTSTRAP_CGU_COUNT must be a nonnegative integer or auto")
+endif()
 set(KEEL_BOOTSTRAP_BACKEND_RSP "" CACHE FILEPATH
     "Prebuilt backend linker response file for a compiler-only build with KOVA_BOOTSTRAP")
 
@@ -1876,7 +1885,7 @@ if(KEEL_CACHE_STAGE1_OBJECTS)
         PREPARE "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage_stage1_test_harness.py"
             "${_keel_stage1_test_sources}" ${_keel_stage1_test_fixtures}
         ENV
-            "KEEL_KEEP_SELF_LINK_ARCHIVE=1" "KEEL_CGU_COUNT=2" "KEEL_CGU_JOBS=1"
+            "KEEL_KEEP_SELF_LINK_ARCHIVE=1" "KEEL_CGU_COUNT=${KOVA_BOOTSTRAP_CGU_COUNT}" "KEEL_CGU_JOBS=1"
             "KEEL_INSTALLED_ROOT=${_keel_stage1_test_sources}"
             "KEEL_STD_DIR=${_keel_stage1_test_sources}/std"
             "KOVA_STD_DIR=${_keel_stage1_test_sources}/std"
@@ -1890,7 +1899,7 @@ add_custom_command(
     OUTPUT "${_keel_stage1_test_exe}"
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage_stage1_test_harness.py"
         "${_keel_stage1_test_sources}" ${_keel_stage1_test_fixtures}
-    COMMAND ${_keel_stage1_bootstrap_env} "KEEL_CGU_COUNT=2"
+    COMMAND ${_keel_stage1_bootstrap_env} "KEEL_CGU_COUNT=${KOVA_BOOTSTRAP_CGU_COUNT}"
         "KEEL_INSTALLED_ROOT=${_keel_stage1_test_sources}"
         "KEEL_STD_DIR=${_keel_stage1_test_sources}/std" "KOVA_STD_DIR=${_keel_stage1_test_sources}/std"
         "${_keel_public_exe}" build "${_keel_stage1_test_entry}"
@@ -2160,7 +2169,7 @@ set(_keel_scalar_stage2 "${_keel_scalar_stage2_dir}/kova-stage2${CMAKE_EXECUTABL
 if(KEEL_CACHE_STAGE1_OBJECTS)
     keel_link_stage1("${_keel_scalar_stage2}" kova-stage2 CGU_ARCHIVE LINK_RUNTIME_CORE
         ENV
-            "KEEL_KEEP_SELF_LINK_ARCHIVE=1" "KEEL_CGU_COUNT=2" "KEEL_CGU_JOBS=1"
+            "KEEL_KEEP_SELF_LINK_ARCHIVE=1" "KEEL_CGU_COUNT=${KOVA_BOOTSTRAP_CGU_COUNT}" "KEEL_CGU_JOBS=1"
         COMPILE "${_keel_public_exe}" build "${_keel_stage1_entry}"
             --self-link --opt=0
         DEPENDS ${_keel_self_hosted_compiler_deps})
@@ -2169,7 +2178,7 @@ keel_depfile_args("${_keel_scalar_stage2}.d")
 add_custom_command(
     OUTPUT "${_keel_scalar_stage2}"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_scalar_stage2_dir}"
-    COMMAND ${_keel_stage1_bootstrap_env} "KEEL_CGU_COUNT=2"
+    COMMAND ${_keel_stage1_bootstrap_env} "KEEL_CGU_COUNT=${KOVA_BOOTSTRAP_CGU_COUNT}"
         "${_keel_public_exe}" build "${_keel_stage1_entry}"
         -o "${_keel_scalar_stage2}" --self-link --opt=0 ${depfile_arg}
     ${_keel_stage2_rewrite}
@@ -2198,7 +2207,7 @@ import tempfile
 
 compilers = [pathlib.Path(path).resolve() for path in sys.argv[1:3]]
 root = pathlib.Path(sys.argv[3]).resolve()
-environment = {**os.environ, "KEEL_BACKEND_RSP": sys.argv[4], "KEEL_CGU_COUNT": "2"}
+environment = {**os.environ, "KEEL_BACKEND_RSP": sys.argv[4], "KEEL_CGU_COUNT": sys.argv[5]}
 message = "integer literal is out of range for u8"
 
 
@@ -2252,7 +2261,7 @@ fn main() {
 ]=])
 add_test(NAME kova_scalar_diagnostics COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_BINARY_DIR}/scalar_diagnostics.py" "${_keel_public_exe}" "${_keel_scalar_stage2}"
-    "${CMAKE_CURRENT_SOURCE_DIR}" "${_keel_backend_rsp}")
+    "${CMAKE_CURRENT_SOURCE_DIR}" "${_keel_backend_rsp}" "${KOVA_BOOTSTRAP_CGU_COUNT}")
 set_tests_properties(kova_scalar_diagnostics PROPERTIES TIMEOUT 90
     ENVIRONMENT "${_keel_library_conformance_env}")
 
