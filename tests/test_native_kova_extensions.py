@@ -31,9 +31,13 @@ def stage_distribution(work):
                             for path in (ROOT / "std").rglob("*")
                             if path.suffix in {".keel", ".kova"} and path.is_file()}):
         original = ROOT / "std" / relative
+        legacy = original.with_suffix(".keel")
         if not original.is_file():
-            original = original.with_suffix(".keel")
-        write(distribution / "std", relative, read(original))
+            original = legacy
+        text = read(original)
+        if legacy.is_file() and text.startswith(("// Reference-only ", "// Keel public API reference ")):
+            text = read(legacy)
+        write(distribution / "std", relative, text)
     for loader in (ROOT / "std/wasm/loader").glob("*.mjs"):
         write(distribution / "std/wasm/loader", loader.name, read(loader))
     write(distribution, "compiler/cutover_compiler.kova",
@@ -111,9 +115,11 @@ pub fn build(mut b: Build) -> void {
 import helper.{total}
 import answer.lib.{dependency_value}
 import std.text.{starts_with}
+import std.unicode.text.{default_nfc_limits}
 
 fn main() -> i64 {
-    if starts_with("kova", "ko") && total() + dependency_value() == 56 { return 0 }
+    if starts_with("kova", "ko") && total() + dependency_value() == 56 &&
+        default_nfc_limits().max_input_bytes > 0 { return 0 }
     return 1
 }
 """)
@@ -163,6 +169,13 @@ pub fn total() -> i64 {
 
     # In a mixed checkout the resolver must use the modern sibling.
     write(app, "src/helper.keel", "invalid legacy source\n")
+    invoke(compiler, env, app, "check", main)
+
+    # Existing std packages can have a reference beside the implementation.
+    std = Path(env["KOVA_STD_DIR"])
+    unicode_source = "unicode/text/text.kova"
+    write(std, "unicode/text/text.keel", read(std / unicode_source))
+    write(std, unicode_source, "// Reference-only Kova surface\ninvalid reference\n")
     invoke(compiler, env, app, "check", main)
 
 
