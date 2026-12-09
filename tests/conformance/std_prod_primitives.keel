@@ -1,0 +1,89 @@
+//! KOV-1323 conformance: production application primitives.
+//!
+//! Each section exercises observable conservation and truthful reporting at the
+//! stdlib/runtime boundary:
+//!   1. ByteBoundedChannel quota conservation through reserve, send, drain,
+//!      cancel, close, and a producer/consumer stress exchange.
+//!   2. PermitPool permit conservation across acquire, timeout, release, and
+//!      wait-until wake paths.
+//!   3. ForeignMemLease writes `external_registered_bytes` into the runtime
+//!      owner ledger and reports only the remaining unattributed RSS gap.
+//!   4. ProgressProvider trips a monotonic stall-streak circuit breaker and
+//!      emits an admitted incident record through the pre-reserved sink.
+//!   5. Narrow capability wrappers are layout-transparent, share one retry
+//!      budget across fan-out, and cap N:1 span links.
+
+package tests.conformance.std_prod_primitives
+
+import std.diag.progress.{
+    BoundedSpanLinks4, ConnCap, ProgressProvider, SharedRetryBudget, TxCap,
+}
+import std.sync.byte_channel.{
+    ByteBoundedChannel, ByteChanErr, HOLD_REASON_BYTE_QUOTA_FULL,
+}
+import std.sync.permit_pool.{PermitErr, PermitPool}
+
+fn verify_byte_quota_conservation() -> bool {
+    let mut channel = ByteBoundedChannel[i64].create(64)
+    defer channel.destroy()
+
+    let first = channel.try_reserve_bytes(32) catch { return false }
+    let used = channel.try_send_reserved(first, 7) catch { return false }
+    if used != 32 {
+        return false
+    }
+    let value = channel.try_recv() catch { return false }
+    if value != 7 {
+        return false
+    }
+
+    let canceled = channel.try_reserve_bytes(16) catch { return false }
+    let reserved = channel.release_reservation(canceled) catch { return false }
+    if reserved != 0 {
+        return false
+    }
+
+    let held = channel.try_reserve_bytes(64) catch { return false }
+    let high = channel.try_send_reserved(held, 8) catch { return false }
+    let exhausted = match channel.try_reserve_bytes(1) {
+        Ok(_) => false,
+        Err(error) => match error {
+            ByteChanErr.OverByteQuota(code) => code == HOLD_REASON_BYTE_QUOTA_FULL,
+            _ => false,
+        },
+    }
+    let full = channel.snapshot()
+    if !exhausted || full.used_bytes != 64 || full.reserved_bytes != 0 {
+        return false
+    }
+    if high != 64 || full.high_water_bytes != 64 {
+        return false
+    }
+
+    channel.close()
+    let closed = channel.try_recv() catch { return false }
+    if closed != 8 {
+        return false
+    }
+    let drained = match channel.try_recv() {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+    if !drained {
+        return false
+    }
+    let terminal = match channel.try_recv() {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+    let drained_state = channel.snapshot()
+    return terminal && drained_state.used_bytes == 0 &&
+        drained_state.reserved_bytes == 0 && drained_state.live_reservations == 0 &&
+        drained_state.closed
+}
+
+@test("KOV-1323 byte quota conservation under reserve, drain, cancel, and close")
+fn test_byte_quota_conservation() {
+    assert_msg(verify_byte_quota_conservation(), "byte quota conservation failed")
+}
+

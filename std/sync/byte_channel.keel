@@ -1,88 +1,384 @@
 //! KOV-1323 (S2-1): Byte-quota bounded async channel (`ByteBoundedChannel[T]`).
-//! Prevents unbounded snapshot/message heap OOM; every send/try_send is `@must_use`
-//! and carries upstream `HoldReason` codes without copying `TaskEnvelope` on uncontended fast paths.
+//! Prevents unbounded snapshot/message heap OOM; every send/try_send/reserve is
+//! `@must_use` and carries the upstream `HoldReason` without copying a
+//! `TaskEnvelope`. A linear reservation token owns the quota between reserve and
+//! send/cancel, so fill/drain/drop/close conserve the byte balance exactly.
 
 package std.sync
 
 import std.collections.{Vec}
+import std.internal.rt.{keel_task_ambient_cancel}
+import std.mem.{__alloc_state, __free_state}
 
 pub const HOLD_REASON_BYTE_QUOTA_FULL: u32 = 4001
+
+// keel_wait_status_t values from rt_sync.h.
+const BYTE_WAIT_OK: i32 = 1
+const BYTE_WAIT_CANCELED: i32 = 2
+const BYTE_WAIT_TIMED_OUT: i32 = 3
+const BYTE_WAIT_CLOSED: i32 = 4
+
+const BYTE_APPLY_RECV: usize = 1
+const BYTE_APPLY_SEND: usize = 2
+
+@no_alloc
+@no_suspend
+extern "C" fn keel_sync_resource_lock(owner: usize) -> usize
+@no_alloc
+@no_suspend
+extern "C" fn keel_sync_resource_unlock(source: usize) -> void
+@no_alloc
+@no_suspend
+extern "C" fn keel_sync_resource_publish(source: usize, owner: usize, waiters: usize) -> void
+extern "C" fn keel_sync_wait_resource(
+    owner: usize,
+    predicate: extern "C" fn(usize, usize, usize, usize, usize) -> i32,
+    first: usize,
+    second: usize,
+    third: usize,
+    cancel: *mut void,
+    deadline: i64,
+    fast: bool,
+    lock_wait: bool,
+    pin_data: bool,
+) -> i32
 
 pub enum ByteChanErr {
     OverByteQuota(u32),
     Closed,
     Empty,
+    Canceled,
+    TimedOut,
     InvalidReservation,
 }
 
+@repr(.c)
+struct ByteQuotaState {
+    limit_bytes: i64,
+    used_bytes: i64,
+    reserved_bytes: i64,
+    high_water_bytes: i64,
+    closed: i64,
+    next_reservation_seq: u64,
+    live_reservations: i64,
+}
+
+fn byte_state_load(address: i64) -> ByteQuotaState {
+    return unsafe { ptr_load[ByteQuotaState](address, 0) }
+}
+
+fn byte_state_store(address: i64, state: ByteQuotaState) -> void {
+    unsafe { ptr_store[ByteQuotaState](address, 0, state) }
+}
+
+fn byte_state_init(address: i64, limit_bytes: i64) -> void {
+    byte_state_store(address, ByteQuotaState {
+        limit_bytes: limit_bytes,
+        used_bytes: 0,
+        reserved_bytes: 0,
+        high_water_bytes: 0,
+        closed: 0,
+        next_reservation_seq: 1,
+        live_reservations: 0,
+    })
+}
+
+fn byte_charge_pop(charges: Vec[i64]) -> i64 {
+    let Some(bytes) = charges.pop() else { return 0 }
+    return bytes
+}
+
+fn byte_quota_error(err: ByteChanErr) -> ByteChanErr {
+    return err
+}
+
+fn byte_wait_error(status: i32) -> ByteChanErr {
+    if status == BYTE_WAIT_CANCELED { return ByteChanErr.Canceled }
+    if status == BYTE_WAIT_TIMED_OUT { return ByteChanErr.TimedOut }
+    return ByteChanErr.Closed
+}
+
+fn byte_apply(owner: usize, op: usize, first: usize, _second: usize, _third: usize) -> i32 {
+    if owner == 0 { return 0 }
+    let state = byte_state_load(builtin.lossy_to[i64](owner))
+    if op == BYTE_APPLY_RECV {
+        if state.used_bytes > 0 { return BYTE_WAIT_OK }
+        if state.closed != 0 { return BYTE_WAIT_CLOSED }
+        return 0
+    }
+    if op == BYTE_APPLY_SEND {
+        if state.closed != 0 { return BYTE_WAIT_CLOSED }
+        let bytes = builtin.lossy_to[i64](first)
+        if state.used_bytes + state.reserved_bytes + bytes <= state.limit_bytes {
+            return BYTE_WAIT_OK
+        }
+        return 0
+    }
+    return 0
+}
+
+// A byte-quota claim that is linear until consumed. The channel revalidates
+// `issued_seq`; stale or copied tokens cannot double-charge the channel.
+@must_use("byte reservation must be sent or explicitly released")
 pub struct ByteReservation {
     pub bytes: i64,
     pub hold_reason: u32,
+    pub issued_seq: u64,
+    active: bool,
+}
+
+impl ByteReservation {
+    pub fn byte_count(self) -> i64 {
+        return self.bytes
+    }
 }
 
 pub struct ByteBoundedChannel[T] {
     pub byte_limit: i64,
     pub used_bytes: i64,
+    pub reserved_bytes: i64,
     pub closed: bool,
     pub high_water_bytes: i64,
     items: Vec[T],
     item_sizes: Vec[i64],
+    state: i64,
+}
+
+// Live channel accounting read under the same resource gate as mutations.
+pub struct ByteChanSnapshot {
+    pub byte_limit: i64,
+    pub used_bytes: i64,
+    pub reserved_bytes: i64,
+    pub high_water_bytes: i64,
+    pub live_reservations: i64,
+    pub closed: bool,
 }
 
 impl[T] ByteBoundedChannel[T] {
     pub fn create(byte_limit: i64) -> ByteBoundedChannel[T] {
+        let limit = if byte_limit > 0 { byte_limit } else { 65536 }
+        let address = __alloc_state(sizeof[ByteQuotaState]())
+        assert_msg(address != 0, "ByteBoundedChannel state allocation failed")
+        byte_state_init(address, limit)
         return ByteBoundedChannel[T] {
-            byte_limit: if byte_limit > 0 { byte_limit } else { 65536 },
+            byte_limit: limit,
             used_bytes: 0,
+            reserved_bytes: 0,
             closed: false,
             high_water_bytes: 0,
-            items: Vec[T].new(),
-            item_sizes: Vec[i64].new(),
+            items: Vec[T].with_capacity(8),
+            item_sizes: Vec[i64].with_capacity(8),
+            state: address,
+        }
+    }
+
+    fn refresh(self) -> ByteBoundedChannel[T] {
+        let state = byte_state_load(self.state)
+        return ByteBoundedChannel[T] {
+            byte_limit: state.limit_bytes,
+            used_bytes: state.used_bytes,
+            reserved_bytes: state.reserved_bytes,
+            closed: state.closed != 0,
+            high_water_bytes: state.high_water_bytes,
+            items: self.items,
+            item_sizes: self.item_sizes,
+            state: self.state,
+        }
+    }
+
+    pub fn snapshot(self) -> ByteChanSnapshot {
+        let source = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](self.state)) }
+        let state = byte_state_load(self.state)
+        unsafe { keel_sync_resource_unlock(source) }
+        return ByteChanSnapshot {
+            byte_limit: state.limit_bytes,
+            used_bytes: state.used_bytes,
+            reserved_bytes: state.reserved_bytes,
+            high_water_bytes: state.high_water_bytes,
+            live_reservations: state.live_reservations,
+            closed: state.closed != 0,
         }
     }
 
     @must_use("byte quota reservation must be checked to enforce upstream backpressure")
     pub fn try_reserve_bytes(self, payload_bytes: i64) -> Result[ByteReservation, ByteChanErr] {
-        if self.closed { return Err(ByteChanErr.Closed) }
-        let req = if payload_bytes > 0 { payload_bytes } else { 1 }
-        if self.used_bytes + req > self.byte_limit {
+        let source = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](self.state)) }
+        let mut state = byte_state_load(self.state)
+        if state.closed != 0 {
+            unsafe { keel_sync_resource_unlock(source) }
+            return Err(ByteChanErr.Closed)
+        }
+        let request = if payload_bytes > 0 { payload_bytes } else { 1 }
+        if state.reserved_bytes > state.limit_bytes - state.used_bytes ||
+            request > state.limit_bytes - state.used_bytes - state.reserved_bytes {
+            unsafe { keel_sync_resource_unlock(source) }
             return Err(ByteChanErr.OverByteQuota(HOLD_REASON_BYTE_QUOTA_FULL))
         }
-        return Ok(ByteReservation { bytes: req, hold_reason: 0 })
+        let sequence = state.next_reservation_seq
+        state.next_reservation_seq = if sequence == 18446744073709551615 { 1 } else { sequence + 1 }
+        state.reserved_bytes += request
+        state.live_reservations += 1
+        byte_state_store(self.state, state)
+        unsafe { keel_sync_resource_unlock(source) }
+        return Ok(ByteReservation {
+            bytes: request,
+            hold_reason: 0,
+            issued_seq: sequence,
+            active: true,
+        })
     }
 
     @must_use("channel send result must be handled; do not silently drop backpressure")
-    pub fn try_send_reserved(mut self, res: ByteReservation, value: T) -> Result[i64, ByteChanErr] {
-        if self.closed { return Err(ByteChanErr.Closed) }
-        if res.bytes <= 0 || self.used_bytes + res.bytes > self.byte_limit {
+    pub fn try_send(self, payload_bytes: i64, value: T) -> Result[i64, ByteChanErr] {
+        let reservation = self.try_reserve_bytes(payload_bytes) catch error {
+            return Err(byte_quota_error(error))
+        }
+        return self.try_send_reserved(reservation, value)
+    }
+
+    @must_use("channel send result must be handled; do not silently drop backpressure")
+    pub fn try_send_reserved(mut self, reservation: ByteReservation, value: T) -> Result[i64, ByteChanErr] {
+        if !reservation.active || reservation.bytes <= 0 {
+            return Err(ByteChanErr.InvalidReservation)
+        }
+        let source = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](self.state)) }
+        let mut state = byte_state_load(self.state)
+        if state.closed != 0 {
+            byte_state_store(self.state, byte_cancel_reservation(state, reservation))
+            unsafe { keel_sync_resource_unlock(source) }
+            return Err(ByteChanErr.Closed)
+        }
+        if reservation.bytes > state.limit_bytes - state.used_bytes {
+            byte_state_store(self.state, byte_cancel_reservation(state, reservation))
+            unsafe { keel_sync_resource_unlock(source) }
+            return Err(ByteChanErr.OverByteQuota(HOLD_REASON_BYTE_QUOTA_FULL))
+        }
+        if self.items.len() >= self.items.capacity() {
+            byte_state_store(self.state, byte_cancel_reservation(state, reservation))
+            unsafe { keel_sync_resource_unlock(source) }
             return Err(ByteChanErr.OverByteQuota(HOLD_REASON_BYTE_QUOTA_FULL))
         }
         self.items.push(value)
-        self.item_sizes.push(res.bytes)
-        self.used_bytes += res.bytes
-        if self.used_bytes > self.high_water_bytes {
-            self.high_water_bytes = self.used_bytes
+        self.item_sizes.push_reserved(reservation.bytes) catch {
+            return Err(ByteChanErr.InvalidReservation)
         }
-        return Ok(self.used_bytes)
+        state.reserved_bytes -= reservation.bytes
+        state.live_reservations = if state.live_reservations > 0 { state.live_reservations - 1 } else { 0 }
+        state.used_bytes += reservation.bytes
+        if state.used_bytes > state.high_water_bytes {
+            state.high_water_bytes = state.used_bytes
+        }
+        byte_state_store(self.state, state)
+        unsafe { keel_sync_resource_publish(source, builtin.lossy_to[usize](self.state), 0) }
+        return Ok(state.used_bytes)
     }
 
+    pub fn release_reservation(self, reservation: ByteReservation) -> Result[i64, ByteChanErr] {
+        if !reservation.active || reservation.bytes <= 0 {
+            return Err(ByteChanErr.InvalidReservation)
+        }
+        let source = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](self.state)) }
+        let next = byte_cancel_reservation(byte_state_load(self.state), reservation)
+        byte_state_store(self.state, next)
+        unsafe { keel_sync_resource_unlock(source) }
+        return Ok(next.reserved_bytes)
+    }
+
+    @must_use("channel receive result must be handled")
     pub fn try_recv(mut self) -> Result[T, ByteChanErr] {
-        if self.items.len() == 0 {
-            if self.closed { return Err(ByteChanErr.Closed) }
+        let source = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](self.state)) }
+        let immediate = self.take_item()
+        unsafe { keel_sync_resource_unlock(source) }
+        let Some(value) = immediate else {
+            let state = byte_state_load(self.state)
+            if state.closed != 0 { return Err(ByteChanErr.Closed) }
             return Err(ByteChanErr.Empty)
         }
-        let Some(val) = self.items.pop() else { return Err(ByteChanErr.Empty) }
-        let Some(sz) = self.item_sizes.pop() else { return Err(ByteChanErr.Empty) }
-        self.used_bytes -= sz
-        return Ok(val)
+        return Ok(value)
     }
 
-    pub fn close(mut self) -> void {
-        self.closed = true
+    pub fn recv(self) -> Result[T, ByteChanErr] {
+        return self.recv_until(0)
     }
 
-    pub fn destroy(move self) -> void {
-        self.items.destroy()
-        self.item_sizes.destroy()
+    // Wake-before-park is owned by the runtime wait core. The apply callback
+    // only reports readiness; quota is transferred exactly once after wake.
+    pub fn recv_until(mut self, deadline_ns: i64) -> Result[T, ByteChanErr] {
+        let source = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](self.state)) }
+        let immediate = self.take_item()
+        unsafe { keel_sync_resource_unlock(source) }
+        let Some(value) = immediate else {
+            let status = unsafe {
+                keel_sync_wait_resource(
+                    builtin.lossy_to[usize](self.state),
+                    byte_apply,
+                    BYTE_APPLY_RECV,
+                    0,
+                    0,
+                    keel_task_ambient_cancel(),
+                    deadline_ns,
+                    true,
+                    false,
+                    false,
+                )
+            }
+            if status != BYTE_WAIT_OK {
+                return Err(byte_wait_error(status))
+            }
+            let source = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](self.state)) }
+            let woken = self.take_item()
+            unsafe { keel_sync_resource_unlock(source) }
+            let Some(value) = woken else {
+                return Err(ByteChanErr.Empty)
+            }
+            return Ok(value)
+        }
+        return Ok(value)
     }
+
+    fn take_item(mut self) -> Option[T] {
+        let mut state = byte_state_load(self.state)
+        if self.items.len() == 0 || self.items.len() != self.item_sizes.len() {
+            return None
+        }
+        let Some(value) = self.items.pop() else { return None }
+        let bytes = byte_charge_pop(self.item_sizes)
+        state.used_bytes = if state.used_bytes >= bytes { state.used_bytes - bytes } else { 0 }
+        byte_state_store(self.state, state)
+        return Some(value)
+    }
+
+    pub fn close(mut self) {
+        let source = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](self.state)) }
+        let mut state = byte_state_load(self.state)
+        state.closed = 1
+        byte_state_store(self.state, state)
+        unsafe { keel_sync_resource_publish(source, builtin.lossy_to[usize](self.state), 0) }
+    }
+
+    pub fn destroy(self) {
+        let state = self.state
+        let items = self.items
+        items.destroy()
+        let sizes = self.item_sizes
+        sizes.destroy()
+        __free_state(state)
+    }
+}
+
+fn byte_cancel_reservation(mut state: ByteQuotaState, reservation: ByteReservation) -> ByteQuotaState {
+    if reservation.bytes <= 0 {
+        return state
+    }
+    state.reserved_bytes = if state.reserved_bytes >= reservation.bytes {
+        state.reserved_bytes - reservation.bytes
+    } else {
+        0
+    }
+    state.live_reservations = if state.live_reservations > 0 {
+        state.live_reservations - 1
+    } else {
+        0
+    }
+    return state
 }
