@@ -516,15 +516,24 @@ test("Tier 2 WebAssembly stdlib", async t => {
   const mathObject = join(work, "rt_wasm_math.o")
   const wasmFlags = [`--target=${wasmTarget}`, "-std=c11", "-ffreestanding", "-fno-builtin", "-Oz",
     "-Wall", "-Wextra", "-Werror", "-pedantic", "-ffunction-sections", "-fdata-sections"]
-  await t.test("freestanding binary64 math and stripped object budget", async t => {
+  await t.test("freestanding math and stripped size budgets", async t => {
     const stripped = join(work, "rt_wasm_math.stripped.o")
     const wasmPath = join(work, "math.wasm")
     run(clang, [...wasmFlags, "-c", join(root, "runtime/native/rt_wasm_math.c"), "-o", mathObject], work)
     run(strip, ["--strip-all", "-o", stripped, mathObject], work)
     const size = gzipSync(await readFile(stripped), {level: 9}).length
     t.diagnostic(`stripped rt_wasm_math.o gzip size is ${size} bytes`)
-    assert.ok(size <= 3_500, `${size} bytes exceeds the 3.5 KB stripped object budget`)
-    run(linker, ["--no-entry", "--export-all", mathObject, "-o", wasmPath], work)
+    assert.ok(size <= 4_500, `${size} bytes exceeds the 4.5 KB binary32 and binary64 object budget`)
+
+    // Keep the original size cap for clients of the existing binary64 API.
+    const binary64 = ["sin", "cos", "tan", "asin", "acos", "atan", "atan2", "sinh", "cosh", "tanh",
+      "exp", "exp2", "log", "log2", "log10", "pow", "sqrt", "cbrt", "hypot", "fmod", "fabs",
+      "floor", "ceil", "trunc", "round", "copysign"]
+    run(linker, ["--no-entry", "--gc-sections", "--strip-all", ...binary64.map(name => `--export=${name}`),
+      mathObject, "-o", wasmPath], work)
+    const binary64Size = gzipSync(await readFile(wasmPath), {level: 9}).length
+    t.diagnostic(`linked binary64 math gzip size is ${binary64Size} bytes`)
+    assert.ok(binary64Size <= 3_500, `${binary64Size} bytes exceeds the 3.5 KB binary64 budget`)
     const {exports} = await WebAssembly.instantiate(await loadModule(wasmPath))
     verifyMath(exports)
   })
