@@ -111,6 +111,17 @@ class GateTests(unittest.TestCase):
         self.assertEqual(report["checks_run"], ["hygiene", "wasm_l0"])
         self.assertIn("--target kova keel_rt_wasm", report["failures"][0])
 
+    def test_invalid_template_source_does_not_skip_hygiene(self) -> None:
+        self.put("bootstrap.lock", '{"stage0_version": "v0.4.5"}\n')
+        self.put("scripts/gen.py", 'write(root / "mod.kova",\n')
+        self.put("new.cc", "int x;\n")
+        self.commit()
+        status, report = self.run_gate()
+        self.assertEqual(status, 1)
+        self.assertEqual(report["checks_run"], ["hygiene", "migration_workflow_lock"])
+        self.assertTrue(any("cannot inspect generator" in failure for failure in report["failures"]))
+        self.assertTrue(any("Strict De-C++" in failure for failure in report["failures"]))
+
     def test_cold_seed_parity_and_stage1_cache_invalidation(self) -> None:
         for path in ("bootstrap.lock", "scripts/ci_cache_helper.py", "scripts/bootstrap_lock.py",
                      gate.PREPARATION, gate.WAIT_EXPORTS + ".keel", gate.SEED_STUBS):

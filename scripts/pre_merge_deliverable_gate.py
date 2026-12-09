@@ -417,9 +417,13 @@ def evaluate(revisions: RevisionRange, dry_run: bool, verdict: Verdict) -> None:
     # the path-based gates because they can break the corresponding contracts.
     deleted = set(split_paths(revisions.diff("--name-only", "-z", "--no-renames", "--diff-filter=D")))
     templates = []
+    template_errors = []
     for path in paths:
         if path.startswith(("scripts/", "tests/")) and path not in deleted:
-            templates.extend(generated_templates(path, revisions.read(path)))
+            try:
+                templates.extend(generated_templates(path, revisions.read(path)))
+            except SyntaxError as error:
+                template_errors.append(f"migration_workflow_lock: cannot inspect generator {path}: {error}")
 
     checks = [("hygiene", lambda: check_hygiene(revisions, verdict))]
     if any(path.startswith(WASM_DIRS) or any(fnmatchcase(path, glob) for glob in WASM_CODE)
@@ -427,11 +431,13 @@ def evaluate(revisions: RevisionRange, dry_run: bool, verdict: Verdict) -> None:
         checks.append(("wasm_l0", lambda: check_wasm(revisions, verdict)))
     if any(path.startswith(COLD_DIRS) or path in COLD_FILES for path in paths):
         checks.append(("cold_seed_bootstrap", lambda: check_cold_seed(revisions, verdict)))
-    if templates or any(path == "bootstrap.lock" or path.startswith(WORKFLOW_DIR) for path in paths):
+    if templates or template_errors or any(path == "bootstrap.lock" or path.startswith(WORKFLOW_DIR)
+                                            for path in paths):
         checks.append(("migration_workflow_lock", lambda: check_migration(revisions, templates, verdict)))
 
     verdict.checks_run.extend(name for name, _ in checks)
     if not dry_run:
+        verdict.failures.extend(template_errors)
         for name, check in checks:
             try:
                 check()
