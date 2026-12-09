@@ -6,7 +6,7 @@
 package kova_stage1.cli
 
 import std.collections.{Vec}
-import std.fmt.{fmt_i64}
+import std.json.{JsonBuilder}
 
 pub const MVS_IMPLICIT_COPY_WARN_BYTES: i64 = 256
 pub const EXPLAIN_TOP_CROSS_SUSPEND_VARS: i64 = 5
@@ -100,7 +100,9 @@ pub fn build_explain_report_from_l2_bmeta(rec: FnL2BmetaExplainRecord) -> Explai
         c += 1
     }
 
-    let carrier = if rec.is_stackless { "stackless" } else { "stackful_fallback:" + rec.stackful_fallback_reason }
+    let carrier = if rec.is_stackless { "stackless" } else if rec.stackful_fallback_reason != "" {
+        "stackful_fallback:" + rec.stackful_fallback_reason
+    } else { "stackful_fallback" }
     return ExplainReport {
         symbol: rec.symbol,
         carrier_kind: carrier,
@@ -112,36 +114,38 @@ pub fn build_explain_report_from_l2_bmeta(rec: FnL2BmetaExplainRecord) -> Explai
 }
 
 pub fn format_explain_report_json(rep: ExplainReport) -> String {
-    let mut vars_json = ""
-    let mut i: i64 = 0
-    while i < rep.top5_cross_suspend_vars.len() {
-        let v = rep.top5_cross_suspend_vars.index_get(i)
-        if i > 0 { vars_json = vars_json + "," }
-        vars_json = vars_json + "{\"name\":\"" + v.var_name + "\",\"type\":\"" + v.type_name +
-            "\",\"bytes\":" + fmt_i64(v.size_bytes) + "}"
-        i += 1
+    let ExplainReport { symbol, carrier_kind, stackless_frame_bytes, top5_cross_suspend_vars,
+        suspend_site_ids, large_mvs_implicit_copies } = move rep
+    defer { top5_cross_suspend_vars.destroy(); suspend_site_ids.destroy(); large_mvs_implicit_copies.destroy() }
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_object()
+    json.field_str("schema", "kova.explain.v1")
+    json.field_str("symbol", symbol)
+    json.field_str("carrier", carrier_kind)
+    json.field_i64("stackless_frame_bytes", stackless_frame_bytes)
+    json.begin_field_array("top5_cross_suspend_vars")
+    for v in top5_cross_suspend_vars {
+        json.begin_object()
+        json.field_str("name", v.var_name)
+        json.field_str("type", v.type_name)
+        json.field_i64("bytes", v.size_bytes)
+        json.end_object()
     }
-    let mut sites_json = ""
-    let mut s: i64 = 0
-    while s < rep.suspend_site_ids.len() {
-        if s > 0 { sites_json = sites_json + "," }
-        sites_json = sites_json + fmt_i64(builtin.to[i64](rep.suspend_site_ids.index_get(s)))
-        s += 1
+    json.end_array()
+    json.begin_field_array("suspend_site_ids")
+    for site in suspend_site_ids { json.elem_i64(builtin.to[i64](site)) }
+    json.end_array()
+    json.begin_field_array("mvs_implicit_copies_over_256b")
+    for copy in large_mvs_implicit_copies {
+        json.begin_object()
+        json.field_i64("site_id", builtin.to[i64](copy.site_id))
+        json.field_str("type", copy.type_name)
+        json.field_i64("bytes", copy.size_bytes)
+        json.field_str("blocked_by", copy.blocking_alias_edge)
+        json.end_object()
     }
-    let mut copies_json = ""
-    let mut c: i64 = 0
-    while c < rep.large_mvs_implicit_copies.len() {
-        let cp = rep.large_mvs_implicit_copies.index_get(c)
-        if c > 0 { copies_json = copies_json + "," }
-        copies_json = copies_json + "{\"site_id\":" + fmt_i64(builtin.to[i64](cp.site_id)) +
-            ",\"type\":\"" + cp.type_name + "\",\"bytes\":" + fmt_i64(cp.size_bytes) +
-            ",\"blocked_by\":\"" + cp.blocking_alias_edge + "\"}"
-        c += 1
-    }
-    return "{\"schema\":\"kova.explain.v1\",\"symbol\":\"" + rep.symbol +
-        "\",\"carrier\":\"" + rep.carrier_kind +
-        "\",\"stackless_frame_bytes\":" + fmt_i64(rep.stackless_frame_bytes) +
-        ",\"top5_cross_suspend_vars\":[" + vars_json +
-        "],\"suspend_site_ids\":[" + sites_json +
-        "],\"mvs_implicit_copies_over_256b\":[" + copies_json + "]}"
+    json.end_array()
+    json.end_object()
+    return json.finish()
 }

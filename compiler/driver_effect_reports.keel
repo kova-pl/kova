@@ -1,0 +1,151 @@
+package kova_stage1
+
+import bmeta_emit
+import cli.explain.{CrossSuspendVarFact, FnL2BmetaExplainRecord, MvsCopyFact, SuspendPointSiteFact,
+    build_explain_report_from_l2_bmeta, format_explain_report_json}
+import diagnostics.effect_diff_cli.{EscapeHatchCounts, FnEffectSnapshot, compute_effect_diff, count_escape_hatches_in_source}
+import driver_cli
+import driver_lsp
+import host_artifact_cache_store
+import host_platform
+import host_platform_governance
+import process
+import std.collections.{Vec}
+import std.json.{JsonBuilder}
+
+fn explain_metadata(symbol: String, metadata: String) -> Result[String, String] {
+    let manifest = hac_text(metadata, "schema") == "keel.obs-manifest.v1"
+    let rows = try hps_required_items(metadata, if manifest { "sites" } else { "summary.explain" })
+    defer rows.destroy()
+    let mut selected = ""
+    for row in rows {
+        if hac_text(row, "symbol") != symbol { continue }
+        if manifest && lsp_integer(row, "coro_frame_bytes").is_none() &&
+            lsp_raw(row, "stackful_fallback") != "true" { continue }
+        if selected != "" { return Err("multiple records for " + symbol + "; select metadata for one specialization") }
+        selected = row
+    }
+    if selected == "" { return Err("no frame evidence for " + symbol) }
+
+    let vars = Vec[CrossSuspendVarFact].new()
+    let sites = Vec[SuspendPointSiteFact].new()
+    let copies = Vec[MvsCopyFact].new()
+    defer { vars.destroy(); sites.destroy(); copies.destroy() }
+    let var_rows = hps_gov_array(selected, "cross_suspend_vars")
+    let site_rows = hps_gov_array(selected, "suspend_sites")
+    let copy_rows = hps_gov_array(selected, "mvs_copies")
+    defer { var_rows.destroy(); site_rows.destroy(); copy_rows.destroy() }
+    for row in var_rows {
+        vars.push(CrossSuspendVarFact { var_name: hac_text(row, "var_name"), type_name: hac_text(row, "type_name"),
+            size_bytes: lsp_integer(row, "size_bytes") ?? { 0 },
+            crossed_suspend_count: lsp_integer(row, "crossed_suspend_count") ?? { 0 } })
+    }
+    for row in site_rows {
+        let site = hac_u32(row, "site_id") ?? { return Err("invalid suspend site ID") }
+        sites.push(SuspendPointSiteFact { site_id: site, callee_symbol: hac_text(row, "callee_symbol"),
+            source_line: lsp_integer(row, "source_line") ?? { 0 } })
+    }
+    for row in copy_rows {
+        let site = hac_u32(row, "site_id") ?? { return Err("invalid MVS copy site ID") }
+        copies.push(MvsCopyFact { site_id: site, value_expr: hac_text(row, "value_expr"),
+            type_name: hac_text(row, "type_name"), size_bytes: lsp_integer(row, "size_bytes") ?? { 0 },
+            lowering_tier: hac_text(row, "lowering_tier"), blocking_alias_edge: hac_text(row, "blocking_alias_edge") })
+    }
+    let frame = lsp_integer(selected, if manifest { "coro_frame_bytes" } else { "stackless_frame_bytes" })
+    let stackless = if manifest { lsp_raw(selected, "stackful_fallback") != "true" }
+        else { lsp_raw(selected, "is_stackless") == "true" }
+    if stackless && frame.is_none() { return Err("missing frame size for " + symbol) }
+    let report = build_explain_report_from_l2_bmeta(FnL2BmetaExplainRecord {
+        symbol: symbol, l2_digest: hac_text(selected, "l2_digest"), is_stackless: stackless,
+        stackful_fallback_reason: hac_text(selected, "stackful_fallback_reason"),
+        stackless_frame_bytes: frame ?? { 0 }, cross_suspend_vars: vars, suspend_sites: sites, mvs_copies: copies,
+    })
+    return Ok(format_explain_report_json(report))
+}
+
+fn effect_report_snapshots(text: String, functions: Vec[FnEffectSnapshot]) -> Result[void, String] {
+    if hac_text(text, "schema") != "keel.analysis.v1" { return Err("expected kova --emit-analysis JSON") }
+    let rows = try hps_required_items(text, "functions")
+    defer rows.destroy()
+    for row in rows {
+        let symbol = hac_text(row, "qualified_name")
+        if symbol == "" { return Err("missing function name in analysis") }
+        let effects = lsp_raw(row, "effects")
+        let mask = (if lsp_raw(effects, "no_suspend") == "true" { 1 } else { 0 }) |
+            (if lsp_raw(effects, "no_alloc") == "true" { 2 } else { 0 }) |
+            (if lsp_raw(effects, "is_pure") == "true" { 4 } else { 0 })
+        let body = lsp_raw(row, "kir_body")
+        let covered = body != "" && body != "null"
+        let params = try hps_required_items(row, "params")
+        defer params.destroy()
+        let mut signature = hac_text(row, "return_type") + "("
+        for param in params { signature = signature + hac_text(param, "type") + "," }
+        functions.push(FnEffectSnapshot { symbol: symbol, is_public: lsp_raw(row, "pub") == "true",
+            l1_effect_mask: mask, l2_impl_hash: if covered { bmeta_fingerprint(body) } else { "" },
+            l3_abi_class: signature + ")", analysis_covered: covered })
+    }
+    return Ok(void)
+}
+
+fn effect_report_diff(args: Vec[String]) -> Result[String, String] {
+    let before = try driver_tool_read(args.index_get(1))
+    let after = try driver_tool_read(args.index_get(2))
+    let old_functions = Vec[FnEffectSnapshot].new()
+    let new_functions = Vec[FnEffectSnapshot].new()
+    defer { old_functions.destroy(); new_functions.destroy() }
+    try effect_report_snapshots(before, old_functions)
+    try effect_report_snapshots(after, new_functions)
+    let with_sources = args.len() == 5
+    let empty = EscapeHatchCounts { unsafe_blocks: 0, wrapping_ops: 0, lossy_casts: 0,
+        fixed_truncations: 0, discarded_results: 0 }
+    let before_esc = if with_sources { count_escape_hatches_in_source(try driver_tool_read(args.index_get(3))) }
+        else { empty }
+    let after_esc = if with_sources { count_escape_hatches_in_source(try driver_tool_read(args.index_get(4))) }
+        else { empty }
+    let diff = compute_effect_diff(old_functions, new_functions, before_esc, after_esc)
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_object()
+    json.field_str("schema", "kova.effect-diff.v1")
+    json.field_i64("public_promise_widened", diff.public_promise_widened)
+    json.field_i64("private_impl_changed", diff.private_impl_changed)
+    json.field_i64("l3_abi_drifted", diff.l3_abi_drifted)
+    json.field_i64("analysis_coverage_dropped", diff.analysis_coverage_dropped)
+    if with_sources {
+        json.begin_field_object("escape_hatch_delta")
+        json.field_i64("unsafe_blocks", diff.escape_hatch_delta.unsafe_blocks)
+        json.field_i64("wrapping_ops", diff.escape_hatch_delta.wrapping_ops)
+        json.field_i64("lossy_casts", diff.escape_hatch_delta.lossy_casts)
+        json.field_i64("fixed_truncations", diff.escape_hatch_delta.fixed_truncations)
+        json.field_i64("discarded_results", diff.escape_hatch_delta.discarded_results)
+        json.end_object()
+    } else { json.field_null("escape_hatch_delta") }
+    json.end_object()
+    return Ok(json.finish())
+}
+
+pub fn driver_effect_report(plan: DriverCommandPlan) -> i64 {
+    let args = plan.program_args
+    let first = args.get(0) ?? { "" }
+    let explain = plan.command == "explain"
+    let usage = if explain { "kova explain <symbol> [metadata.json]" }
+        else { "kova diff effects <before.analysis.json> <after.analysis.json> [<before-source> <after-source>]" }
+    if first == "--help" || first == "-h" || (!explain && first == "effects" && args.len() == 2 &&
+        (args.index_get(1) == "--help" || args.index_get(1) == "-h")) {
+        println(usage)
+        return DRIVER_SUCCESS
+    }
+    if (explain && (first == "" || args.len() > 2)) ||
+        (!explain && (first != "effects" || (args.len() != 3 && args.len() != 5))) {
+        cli_error("usage: " + usage)
+        return DRIVER_USAGE
+    }
+    let report = if explain {
+        let path = args.get(1) ?? { "a.out.obs-manifest.json" }
+        let metadata = driver_tool_read(path) catch error { cli_error(error); return DRIVER_FAILURE }
+        explain_metadata(first, metadata)
+    } else { effect_report_diff(args) }
+    let output = report catch error { cli_error(error); return DRIVER_FAILURE }
+    println(output)
+    return DRIVER_SUCCESS
+}
