@@ -1186,6 +1186,19 @@ if(KEEL_BOOTSTRAP_BACKEND_RSP)
     if(NOT "${_keel_unexpanded_link_entries}" STREQUAL "")
         message(FATAL_ERROR "Unexpanded generator expression in ${_keel_backend_rsp}")
     endif()
+    if(KOVA_STATIC_TOOLCHAIN)
+        set(_keel_rsp_validator "${CMAKE_CURRENT_SOURCE_DIR}/scripts/gen_backend_rsp.py")
+        execute_process(
+            COMMAND "${Python3_EXECUTABLE}" "${_keel_rsp_validator}" --validate-static-response "${_keel_backend_rsp}"
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+            RESULT_VARIABLE _keel_rsp_status OUTPUT_VARIABLE _keel_rsp_files ERROR_VARIABLE _keel_rsp_error
+            OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_STRIP_TRAILING_WHITESPACE)
+        if(NOT _keel_rsp_status STREQUAL "0")
+            message(FATAL_ERROR "${_keel_rsp_error}")
+        endif()
+        string(REPLACE "\n" ";" _keel_rsp_files "${_keel_rsp_files}")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_keel_rsp_validator}" ${_keel_rsp_files})
+    endif()
     # The backend reads one optionally quoted linker argument per line.
     file(STRINGS "${_keel_backend_rsp}" _keel_backend_entries ENCODING UTF-8)
     set(_keel_skip_backend_entry OFF)

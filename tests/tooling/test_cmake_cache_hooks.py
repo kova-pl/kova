@@ -276,6 +276,33 @@ class CMakeCacheHooksTests(unittest.TestCase):
         )
         self.assertIn("Unexpanded generator expression in", result.stderr)
 
+    def test_static_compiler_only_rejects_shared_backend_response(self):
+        rsp = self.work / "backend.rsp"
+        nested = self.work / "nested backend.rsp"
+        options = ["-DKEEL_BOOTSTRAP_FROM_SEED=OFF", f"-DKOVA_BOOTSTRAP={sys.executable}",
+                   f"-DKEEL_BOOTSTRAP_BACKEND_RSP={rsp}"]
+        if sys.platform.startswith("linux"):
+            sysroot = self.work / "musl"
+            (sysroot / "lib").mkdir(parents=True)
+            for name in ("libc.a", "crt1.o"):
+                (sysroot / "lib" / name).touch()
+            options.extend(("-DKOVA_BOOTSTRAP_ALLOW_PREBUILT_STATIC=ON", f"-DKOVA_MUSL_SYSROOT={sysroot}"))
+        for mode, library in (("KOVA_STATIC_DIST", "libkeel_llvm_bridge.dylib"),
+                              ("KOVA_STATIC_TOOLCHAIN", "libLLVM.so.23.1")):
+            with self.subTest(mode=mode):
+                entry = f'"{self.work / library}"\n'
+                if mode == "KOVA_STATIC_TOOLCHAIN":
+                    nested.write_text(entry, encoding="utf-8")
+                    entry = f'"@{nested}"\n'
+                rsp.write_text(entry, encoding="utf-8")
+                build = self.work / mode
+                result = self.configure(build, *options, f"-D{mode}=ON", succeeds=False)
+                self.assertIn("forbids shared backend input", result.stderr)
+                self.assertIn(library, result.stderr)
+
+                rsp.write_text(f'"{self.work / "libkeel_llvm_bridge.a"}"\n', encoding="utf-8")
+                self.configure(build, *options, f"-D{mode}=ON")
+
     def build_cached_compiler_fixture(self):
         source = self.work / "compiler fixture"
         source.mkdir()

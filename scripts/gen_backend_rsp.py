@@ -200,6 +200,39 @@ def enforce_static_entries(entries, search_dirs):
     return filtered
 
 
+def validate_static_response(response):
+    responses = set()
+
+    def arguments(path, active):
+        path = path.resolve()
+        if path in active:
+            raise ValueError(f"recursive backend response file: {path}")
+        responses.add(path)
+        for entry in split_command(path.read_text(encoding="utf-8")):
+            if entry.startswith("@") and not entry.startswith(("@loader_path/", "@rpath/", "@executable_path/")):
+                yield from arguments(Path(entry[1:]), active | {path})
+            else:
+                yield entry
+
+    shared_input = re.compile(r"\.(?:dylib|tbd|dll|so(?:\.[\w-]+)*)$", re.IGNORECASE)
+
+    def reject(entry):
+        raise ValueError(f"static toolchain mode forbids shared backend input {entry!r} in {response}")
+
+    for entry in arguments(response, set()):
+        if shared_input.search(entry) or entry in {"-Bdynamic", "-dy", "-call_shared"}:
+            reject(entry)
+        if entry.startswith("-"):
+            continue
+        # COFF archive options can carry a file argument after the colon.
+        candidate = Path(re.sub(r"^/(?:wholearchive|defaultlib):", "", entry, flags=re.IGNORECASE))
+        if candidate.is_file() and shared_input.search(candidate.resolve().name):
+            reject(entry)
+        if sys.platform == "win32" and candidate.suffix.lower() == ".lib" and candidate.with_suffix(".dll").is_file():
+            reject(entry)
+    return sorted(responses)
+
+
 def shared_bridge_inputs(entries, bridge_dir=None):
     bridge_name = {
         "darwin": "libkeel_llvm_bridge.dylib",
@@ -320,6 +353,8 @@ def main():
                         help="Emit purely static archive inputs without shared runtime dependencies")
     linkage.add_argument("--shared-bridge", action="store_true",
                         help="Require the shared LLVM bridge and emit relative runtime search paths")
+    linkage.add_argument("--validate-static-response", type=Path,
+                        help="Check supplied backend inputs without rewriting the response file")
     parser.add_argument("--bridge-dir", help="Preferred runtime search path for the selected shared bridge")
     parser.add_argument("--bootstrap-archive", type=Path,
                         help="Add a bootstrap-only archive to keel_bootstrap_libs.rsp")
@@ -328,6 +363,13 @@ def main():
     parser.add_argument("--musl-sysroot", default="",
                         help="Optional musl sysroot prefix on Linux")
     args = parser.parse_args()
+    if args.validate_static_response:
+        try:
+            for response in validate_static_response(args.validate_static_response):
+                print(response)
+        except (OSError, ValueError) as error:
+            parser.exit(1, f"gen_backend_rsp: {error}\n")
+        return
     build_dir = args.build_dir.resolve()
     target = "kova-seed-boot"
     search_dirs = []
