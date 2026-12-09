@@ -539,7 +539,7 @@ fn main() -> i64 {
   t.diagnostic(`immutable base: ${packages.length} packs, ${Object.keys(v1.external).length} external app imports, 0 base bytes emitted per version`)
 }
 
-async function nestedSuspension(compiler, work) {
+async function nestedSuspension(compiler, work, stage1) {
   const input = join(work, "main.keel")
   await writeFile(input, [
     "package nested_app",
@@ -933,7 +933,7 @@ const LAYERED_SCENARIO_GROUPS = {
     title: "immutable base across live application revisions",
   },
   nestedSuspension: {
-    run: (compiler, work, t, stage1) => nestedSuspension(compiler, work),
+    run: (compiler, work, t, stage1) => nestedSuspension(compiler, work, stage1),
   },
   stage1ComptimeLoop: {
     run: (compiler, work, t, stage1) => stage1ComptimeLoop(compiler, work),
