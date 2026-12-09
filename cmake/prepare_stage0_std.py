@@ -33,6 +33,7 @@ def main():
     shutil.copytree(standard, args.destination / "std")
     (args.destination / "std" / mem).write_text(compatible, encoding="utf-8")
     if args.seed:
+        link_source(args.source / "core", args.destination / "core")
         link_source(args.source / "runtime", args.destination / "rt")
         link_source(args.source / "runtime", args.destination / "runtime")
         link_source(args.source / "compiler", args.destination / "stage1")

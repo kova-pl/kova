@@ -1109,6 +1109,7 @@ keel_source_path(_keel_obsd_entry "compiler/obsd_main")
 list(FILTER _keel_stage1_sources EXCLUDE REGEX "/compiler/tests/")
 file(GLOB_RECURSE _keel_std_sources CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/std/*.kova" "${CMAKE_CURRENT_SOURCE_DIR}/std/*.keel")
+file(GLOB_RECURSE _keel_shared_core_sources CONFIGURE_DEPENDS "core/*.keel" "core/*.kova")
 file(GLOB_RECURSE _kova_rt_sources CONFIGURE_DEPENDS
     "runtime/*.keel" "runtime/*.kova" "runtime/*.bmeta" "runtime/*.comptime")
 file(GLOB_RECURSE _keel_extension_sources CONFIGURE_DEPENDS "x/*.kova" "x/*.keel")
@@ -1116,7 +1117,8 @@ file(GLOB_RECURSE _keel_extension_sources CONFIGURE_DEPENDS "x/*.kova" "x/*.keel
 set(_keel_std_source_manifest "${CMAKE_CURRENT_BINARY_DIR}/keel_std_sources.txt")
 list(JOIN _keel_std_sources "\n" _keel_std_source_list)
 file(CONFIGURE OUTPUT "${_keel_std_source_manifest}" CONTENT "@_keel_std_source_list@\n" @ONLY)
-set(_keel_bootstrap_source_deps ${_keel_stage1_sources} ${_keel_std_sources} "${_keel_std_source_manifest}")
+set(_keel_bootstrap_source_deps ${_keel_stage1_sources} ${_keel_std_sources}
+    ${_keel_shared_core_sources} "${_keel_std_source_manifest}")
 set(_keel_backend_rsp "${CMAKE_CURRENT_BINARY_DIR}/keel_backend_libs.rsp")
 set(_keel_prebuilt_backend_inputs "")
 if(KEEL_BOOTSTRAP_BACKEND_RSP)
@@ -1292,7 +1294,8 @@ if(KOVA_USE_EXACT_DEPFILE)
     # Track source additions and removals even when all current prerequisites
     # in the import closure still exist.
     keel_source_membership_hash(_keel_stage_source_membership_hash
-        ${_keel_stage1_sources} ${_keel_std_sources} ${_kova_rt_sources} ${_keel_extension_sources})
+        ${_keel_stage1_sources} ${_keel_std_sources} ${_keel_shared_core_sources}
+        ${_kova_rt_sources} ${_keel_extension_sources})
     set(_keel_stage_source_membership_args --membership-hash "${_keel_stage_source_membership_hash}")
     # The checked-in seed and compatibility wrappers may predate --emit-depfile.
     if(KOVA_BOOTSTRAP AND NOT KEEL_PREBUILT_STAGE1_COMPILER AND NOT KOVA_BOOTSTRAP MATCHES "\\.py$")
@@ -1576,7 +1579,8 @@ if(NOT _keel_compiler_only AND NOT KOVA_BOOTSTRAP MATCHES "\\.py$")
     if(KEEL_BOOTSTRAP_FROM_SEED)
         set(_keel_bootstrap_source_root "${_keel_bootstrap_inputs}")
         set(_keel_bootstrap_prepare_args --seed)
-        list(APPEND _keel_bootstrap_prepare_deps ${_keel_stage1_sources} ${_kova_rt_sources})
+        list(APPEND _keel_bootstrap_prepare_deps ${_keel_stage1_sources}
+            ${_kova_rt_sources} ${_keel_shared_core_sources})
     endif()
     add_custom_command(
         OUTPUT "${_keel_bootstrap_std_dep}"
@@ -1714,7 +1718,7 @@ keel_source_path(_kova_rt_gc_exports "${CMAKE_CURRENT_SOURCE_DIR}/runtime/mem/gc
 set(_kova_rt_source_membership_args)
 if(KOVA_USE_EXACT_DEPFILE)
     keel_source_membership_hash(_kova_rt_source_membership_hash
-        ${_kova_rt_sources} ${_keel_std_sources})
+        ${_kova_rt_sources} ${_keel_std_sources} ${_keel_shared_core_sources})
     set(_kova_rt_source_membership_args
         --membership-hash "${_kova_rt_source_membership_hash}")
 endif()
@@ -1883,6 +1887,7 @@ if(_keel_wasm_archives)
     install(FILES ${_keel_wasm_archives} DESTINATION lib)
 endif()
 install(DIRECTORY std/ DESTINATION std)
+install(DIRECTORY core/ DESTINATION core FILES_MATCHING PATTERN "*.kova" PATTERN "*.keel")
 install(DIRECTORY x/ DESTINATION x FILES_MATCHING PATTERN "*.kova" PATTERN "*.keel")
 install(DIRECTORY runtime/ DESTINATION runtime FILES_MATCHING PATTERN "*.kova" PATTERN "*.keel" PATTERN "*.def")
 install(DIRECTORY runtime/abi/include/keel/runtime DESTINATION include/keel)
