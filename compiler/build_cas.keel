@@ -33,7 +33,7 @@ pub fn build_cas_open(root: String) -> Result[BuildCas, String] {
 }
 
 pub fn build_cas_close(cache: BuildCas) { cache.fs.destroy() }
-pub struct BuildCasRoot { pub path: String, pub source: String, }
+pub struct BuildCasRoot { pub path: String, pub source: String, pub configured: String, }
 
 const BUILD_CAS_ROOT_VARIABLES: [3]String = ["KOVA_CACHE_DIR", "KEEL_CACHE_DIR", "KEEL_GLOBAL_CACHE_DIR"]
 
@@ -44,36 +44,37 @@ fn build_cas_has_explicit_root() -> bool {
     return false
 }
 
-fn build_cas_canonical_root(path: String) -> String {
+fn build_cas_root(path: String, source: String) -> BuildCasRoot {
     let normalized = if unsafe { keel_rt_host_os() } == "windows" { replace_all(path, "\\", "/") } else { path }
     let absolute = if str_starts_with(normalized, "/") || has_drive_root(normalized) { normalized }
         else { path_join(host_root_path("."), normalized) }
-    return host_weak_path(absolute)
+    return BuildCasRoot { path: host_weak_path(absolute), source: source, configured: absolute }
 }
 
 pub fn build_cas_resolve_root(override: String, host_os: String) -> BuildCasRoot {
-    let explicit = if override == "" { "" } else { build_cas_canonical_root(override) }
-    let mut selected = BuildCasRoot { path: "", source: "" }
+    let unset = BuildCasRoot { path: "", source: "", configured: "" }
+    let explicit = if override == "" { unset } else { build_cas_root(override, "explicit") }
+    let mut selected = unset
     for name in BUILD_CAS_ROOT_VARIABLES {
         let value = unsafe { keel_env_get(name) }
         if value == "" { continue }
-        let path = build_cas_canonical_root(value)
-        if selected.path == "" { selected = BuildCasRoot { path: path, source: name } }
-        else if selected.path != path {
-            let winner = if explicit == "" { selected.source + "='" + selected.path + "'" }
-                else { "explicit cache root '" + explicit + "'" }
+        let candidate = build_cas_root(value, name)
+        if selected.path == "" { selected = candidate }
+        else if selected.path != candidate.path {
+            let winner = if explicit.path == "" { selected.source + "='" + selected.path + "'" }
+                else { "explicit cache root '" + explicit.path + "'" }
             let _written = stage1_stderr("warning: conflicting cache roots " + selected.source + "='" +
-                selected.path + "' and " + name + "='" + path + "'. Using " + winner + "\n")
+                selected.path + "' and " + name + "='" + candidate.path + "'. Using " + winner + "\n")
         }
     }
-    if explicit != "" { return BuildCasRoot { path: explicit, source: "explicit" } }
+    if explicit.path != "" { return explicit }
     if selected.path != "" { return selected }
     let home_name = if host_os == "windows" && unsafe { keel_env_get("HOME") } == "" { "USERPROFILE" } else { "HOME" }
     let home = unsafe { keel_env_get(home_name) }
-    if home != "" { return BuildCasRoot { path: build_cas_canonical_root(home + "/.cache/kova"), source: home_name } }
+    if home != "" { return build_cas_root(home + "/.cache/kova", home_name) }
     let temporary = unsafe { keel_env_get("TMPDIR") }
     let fallback = if temporary != "" { temporary } else if host_os == "windows" { "." } else { "/tmp" }
-    return BuildCasRoot { path: build_cas_canonical_root(fallback + "/kova-cache"), source: "fallback" }
+    return build_cas_root(fallback + "/kova-cache", "fallback")
 }
 
 pub fn build_cas_global_root(override: String, host_os: String) -> String {
