@@ -199,7 +199,9 @@ class WasmTests(unittest.TestCase):
                       patch.object(revisions, "extract"),
                       patch.object(gate, "run_logged", return_value=(0, output)) as run):
                     gate.check_wasm(revisions, verdict)
-                self.assertEqual(run.call_args.args[0][2:], ["layered-1", str(compiler)])
+                command = run.call_args.args[0]
+                self.assertEqual(command[1], "--test-reporter=tap")
+                self.assertEqual(command[3:], ["layered-1", str(compiler)])
                 self.assertEqual(bool(verdict.warnings), warns)
                 self.assertEqual(bool(verdict.failures), fails)
 

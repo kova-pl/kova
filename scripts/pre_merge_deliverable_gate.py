@@ -181,8 +181,10 @@ def check_wasm(revisions: RevisionRange, verdict: Verdict) -> None:
         env = {**os.environ, "STD_DIR": str(root / "std"), "KEEL_SOURCE_ROOT": str(root),
                "KEEL_WASM_RUNTIME_DIR": str(runtime),
                "FORCE_COLOR": "0", "NODE_OPTIONS": ""}
-        status, output = run_logged([node, str(root / WASM_TEST), "layered-1", str(compiler)],
-                                    root, env=env)
+        status, output = run_logged(
+            [node, "--test-reporter=tap", str(root / WASM_TEST), "layered-1", str(compiler)],
+            root, env=env,
+        )
     sizes = [int(size) for size in re.findall(r"L0 raw/gzip bytes: .*?total \d+/(\d+)", output)]
     sizes.extend(int(size) for size in re.findall(r"L0 gzip: (\d+)", output))
     if sizes:
