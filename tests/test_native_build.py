@@ -179,6 +179,7 @@ def test_imported_native_package(work, env):
     write(package / "wave_native.keel", """
 package x.wave_native
 extern "c" fn wave_native_value() -> i32
+@io
 pub fn value() -> i32 { return unsafe { wave_native_value() } }
 """)
     native = package / "native/impl.c"
