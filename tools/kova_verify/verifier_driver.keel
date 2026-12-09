@@ -238,13 +238,12 @@ fn render_batch_smt2(bundle: VcBundle) -> String {
         return ""
     }
     hdr_buf.destroy()
+    buf.append_str(hdr) catch {}
+    buf.append_str("(assert " + bundle.pre_conj + ")\n(check-sat)\n") catch {}
     let mut oi = 0
     while oi < bundle.obligations.len() {
-        if oi > 0 {
-            buf.append_str("(reset)\n") catch {}
-        }
         let ob = bundle.obligations.index_get(oi)
-        buf.append_str(hdr) catch {}
+        buf.append_str("(reset)\n" + hdr) catch {}
         buf.append_str("(assert " + ob.assertion_negated + ")\n(check-sat)\n") catch {}
         oi += 1
     }
@@ -336,18 +335,14 @@ fn render_batch_proof_cert_smt2(bundle: VcBundle) -> String {
         return ""
     }
     hdr_buf.destroy()
-    let mut emitted: i64 = 0
     let mut oi = 0
     while oi < bundle.obligations.len() {
         let ob = bundle.obligations.index_get(oi)
-        if !ob.check_feasibility {
-            if emitted > 0 {
-                buf.append_str("(reset)\n") catch {}
-            }
-            buf.append_str(hdr) catch {}
-            buf.append_str("(assert " + ob.assertion_negated + ")\n(check-sat)\n(get-proof)\n(echo \"@@KOVA_PROOF_SEP@@\")\n") catch {}
-            emitted += 1
+        if oi > 0 {
+            buf.append_str("(reset)\n") catch {}
         }
+        buf.append_str(hdr) catch {}
+        buf.append_str("(assert " + ob.assertion_negated + ")\n(check-sat)\n(get-proof)\n(echo \"@@KOVA_PROOF_SEP@@\")\n") catch {}
         oi += 1
     }
     let s = buf.to_str() catch {
@@ -522,7 +517,8 @@ fn verify_single_bundle(bundle: VcBundle, z3_bin: String, tmp_dir: String, seq_i
     }
 
     // Check `@complexity(max_allocs: M)` budget if declared
-    if bundle.contracts.has_complexity && bundle.contracts.max_allocs >= 0 {
+    let checks_alloc_budget = bundle.has_real_kir_body && bundle.contracts.has_complexity && bundle.contracts.max_allocs >= 0
+    if checks_alloc_budget {
         if bundle.alloc_calls_count > bundle.contracts.max_allocs {
             return FnVerifyReport {
                 qualified_name: bundle.fn_qualified_name,
@@ -550,35 +546,6 @@ fn verify_single_bundle(bundle: VcBundle, z3_bin: String, tmp_dir: String, seq_i
                 observed_allocs: bundle.alloc_calls_count,
                 no_alloc_effect: bundle.fn_no_alloc_effect,
             }
-        }
-    }
-
-    if bundle.obligations.len() == 0 {
-        return FnVerifyReport {
-            qualified_name: bundle.fn_qualified_name,
-            file_path: bundle.file_path,
-            line: bundle.line,
-            verdict: "PROVED",
-            evidence_tier: "StaticallyChecked",
-            kernel_checked: false,
-            solver_proof_parsed: false,
-            proof_cert_steps: 0,
-            proof_cert_digest: "",
-            smt_logic: logic_name,
-            total_vcs: 0,
-            discharged_vcs: 0,
-            failure_detail: "",
-            counterexample_model: "",
-            pre_clauses: pre_c,
-            post_clauses: post_c,
-            proven_facts: proven,
-            assumptions: assumes,
-            residual_obligations: residual,
-            tcb_assumptions: tcb,
-            complexity_steps: bundle.contracts.complexity_steps,
-            max_allocs: bundle.contracts.max_allocs,
-            observed_allocs: bundle.alloc_calls_count,
-            no_alloc_effect: bundle.fn_no_alloc_effect,
         }
     }
 
@@ -613,109 +580,107 @@ fn verify_single_bundle(bundle: VcBundle, z3_bin: String, tmp_dir: String, seq_i
     }
 
     let verdicts = split_lines_nonempty(raw_out)
+    let feasibility = if verdicts.len() > 0 { verdicts.index_get(0) } else { "unknown" }
+    if feasibility != "sat" {
+        return FnVerifyReport {
+            qualified_name: bundle.fn_qualified_name,
+            file_path: bundle.file_path,
+            line: bundle.line,
+            verdict: "VACUOUS_PRECONDITION",
+            evidence_tier: "Refuted",
+            kernel_checked: false,
+            solver_proof_parsed: false,
+            proof_cert_steps: 0,
+            proof_cert_digest: "",
+            smt_logic: logic_name,
+            total_vcs: bundle.obligations.len(),
+            discharged_vcs: 0,
+            failure_detail: "precondition is unsatisfiable (vacuous contract): " + bundle.pre_conj,
+            counterexample_model: "",
+            pre_clauses: pre_c,
+            post_clauses: post_c,
+            proven_facts: Vec[String].create(),
+            assumptions: assumes,
+            residual_obligations: residual,
+            tcb_assumptions: tcb,
+            complexity_steps: bundle.contracts.complexity_steps,
+            max_allocs: bundle.contracts.max_allocs,
+            observed_allocs: bundle.alloc_calls_count,
+            no_alloc_effect: bundle.fn_no_alloc_effect,
+        }
+    }
+
     let mut discharged: i64 = 0
     let mut idx = 0
     while idx < bundle.obligations.len() {
         let ob = bundle.obligations.index_get(idx)
-        let vline = if idx < verdicts.len() { verdicts.index_get(idx) } else { "unknown" }
-        if ob.check_feasibility {
-            if vline != "sat" {
-                return FnVerifyReport {
-                    qualified_name: bundle.fn_qualified_name,
-                    file_path: bundle.file_path,
-                    line: bundle.line,
-                    verdict: "VACUOUS_PRECONDITION",
-                    evidence_tier: "Refuted",
-                    kernel_checked: false,
-                    solver_proof_parsed: false,
-                    proof_cert_steps: 0,
-                    proof_cert_digest: "",
-                    smt_logic: logic_name,
-                    total_vcs: bundle.obligations.len(),
-                    discharged_vcs: discharged,
-                    failure_detail: "precondition is unsatisfiable (vacuous contract): " + bundle.pre_conj,
-                    counterexample_model: "",
-                    pre_clauses: pre_c,
-                    post_clauses: post_c,
-                    proven_facts: Vec[String].create(),
-                    assumptions: assumes,
-                    residual_obligations: residual,
-                    tcb_assumptions: tcb,
-                    complexity_steps: bundle.contracts.complexity_steps,
-                    max_allocs: bundle.contracts.max_allocs,
-                    observed_allocs: bundle.alloc_calls_count,
-                    no_alloc_effect: bundle.fn_no_alloc_effect,
-                }
+        let vline = if idx + 1 < verdicts.len() { verdicts.index_get(idx + 1) } else { "unknown" }
+        let mut eff_vline = vline
+        if eff_vline != "unsat" && ob.fallback_negated.len > 0 {
+            let fb_script = render_fallback_aufbv_check_smt2(bundle, idx, false)
+            let fb_out = invoke_z3_on_script(z3_bin, tmp_dir, fb_script, seq_id * 100 + 2 + idx) catch { "" }
+            let fb_lines = split_lines_nonempty(fb_out)
+            if fb_lines.len() > 0 {
+                eff_vline = fb_lines.index_get(0)
             }
+        }
+        if eff_vline == "unsat" {
             discharged += 1
-        } else {
-            let mut eff_vline = vline
-            if eff_vline != "unsat" && ob.fallback_negated.len > 0 {
-                let fb_script = render_fallback_aufbv_check_smt2(bundle, idx, false)
-                let fb_out = invoke_z3_on_script(z3_bin, tmp_dir, fb_script, seq_id * 100 + 2 + idx) catch { "" }
-                let fb_lines = split_lines_nonempty(fb_out)
-                if fb_lines.len() > 0 {
-                    eff_vline = fb_lines.index_get(0)
-                }
+        } else if eff_vline == "unknown" || eff_vline == "timeout" {
+            return FnVerifyReport {
+                qualified_name: bundle.fn_qualified_name,
+                file_path: bundle.file_path,
+                line: bundle.line,
+                verdict: "UNKNOWN",
+                evidence_tier: "Unknown",
+                kernel_checked: false,
+                solver_proof_parsed: false,
+                proof_cert_steps: 0,
+                proof_cert_digest: "",
+                smt_logic: logic_name,
+                total_vcs: bundle.obligations.len(),
+                discharged_vcs: discharged,
+                failure_detail: ob.kind + " returned solver unknown: " + ob.label,
+                counterexample_model: "",
+                pre_clauses: pre_c,
+                post_clauses: post_c,
+                proven_facts: Vec[String].create(),
+                assumptions: assumes,
+                residual_obligations: residual,
+                tcb_assumptions: tcb,
+                complexity_steps: bundle.contracts.complexity_steps,
+                max_allocs: bundle.contracts.max_allocs,
+                observed_allocs: bundle.alloc_calls_count,
+                no_alloc_effect: bundle.fn_no_alloc_effect,
             }
-            if eff_vline == "unsat" {
-                discharged += 1
-            } else if eff_vline == "unknown" || eff_vline == "timeout" {
-                return FnVerifyReport {
-                    qualified_name: bundle.fn_qualified_name,
-                    file_path: bundle.file_path,
-                    line: bundle.line,
-                    verdict: "UNKNOWN",
-                    evidence_tier: "Unknown",
-                    kernel_checked: false,
-                    solver_proof_parsed: false,
-                    proof_cert_steps: 0,
-                    proof_cert_digest: "",
-                    smt_logic: logic_name,
-                    total_vcs: bundle.obligations.len(),
-                    discharged_vcs: discharged,
-                    failure_detail: ob.kind + " returned solver unknown: " + ob.label,
-                    counterexample_model: "",
-                    pre_clauses: pre_c,
-                    post_clauses: post_c,
-                    proven_facts: Vec[String].create(),
-                    assumptions: assumes,
-                    residual_obligations: residual,
-                    tcb_assumptions: tcb,
-                    complexity_steps: bundle.contracts.complexity_steps,
-                    max_allocs: bundle.contracts.max_allocs,
-                    observed_allocs: bundle.alloc_calls_count,
-                    no_alloc_effect: bundle.fn_no_alloc_effect,
-                }
-            } else {
-                let cex_script = render_counterexample_smt2(bundle, idx)
-                let cex_out = invoke_z3_on_script(z3_bin, tmp_dir, cex_script, seq_id * 100 + 1) catch { vline }
-                return FnVerifyReport {
-                    qualified_name: bundle.fn_qualified_name,
-                    file_path: bundle.file_path,
-                    line: bundle.line,
-                    verdict: "REFUTED",
-                    evidence_tier: "Refuted",
-                    kernel_checked: false,
-                    solver_proof_parsed: false,
-                    proof_cert_steps: 0,
-                    proof_cert_digest: "",
-                    smt_logic: logic_name,
-                    total_vcs: bundle.obligations.len(),
-                    discharged_vcs: discharged,
-                    failure_detail: ob.kind + " failed: " + ob.label,
-                    counterexample_model: str_trim(cex_out),
-                    pre_clauses: pre_c,
-                    post_clauses: post_c,
-                    proven_facts: Vec[String].create(),
-                    assumptions: assumes,
-                    residual_obligations: residual,
-                    tcb_assumptions: tcb,
-                    complexity_steps: bundle.contracts.complexity_steps,
-                    max_allocs: bundle.contracts.max_allocs,
-                    observed_allocs: bundle.alloc_calls_count,
-                    no_alloc_effect: bundle.fn_no_alloc_effect,
-                }
+        } else {
+            let cex_script = render_counterexample_smt2(bundle, idx)
+            let cex_out = invoke_z3_on_script(z3_bin, tmp_dir, cex_script, seq_id * 100 + 1) catch { vline }
+            return FnVerifyReport {
+                qualified_name: bundle.fn_qualified_name,
+                file_path: bundle.file_path,
+                line: bundle.line,
+                verdict: "REFUTED",
+                evidence_tier: "Refuted",
+                kernel_checked: false,
+                solver_proof_parsed: false,
+                proof_cert_steps: 0,
+                proof_cert_digest: "",
+                smt_logic: logic_name,
+                total_vcs: bundle.obligations.len(),
+                discharged_vcs: discharged,
+                failure_detail: ob.kind + " failed: " + ob.label,
+                counterexample_model: str_trim(cex_out),
+                pre_clauses: pre_c,
+                post_clauses: post_c,
+                proven_facts: Vec[String].create(),
+                assumptions: assumes,
+                residual_obligations: residual,
+                tcb_assumptions: tcb,
+                complexity_steps: bundle.contracts.complexity_steps,
+                max_allocs: bundle.contracts.max_allocs,
+                observed_allocs: bundle.alloc_calls_count,
+                no_alloc_effect: bundle.fn_no_alloc_effect,
             }
         }
         idx += 1
@@ -724,69 +689,66 @@ fn verify_single_bundle(bundle: VcBundle, z3_bin: String, tmp_dir: String, seq_i
     // Record solver transcript metadata for refutation obligations.
     let mut total_cert_steps: i64 = 0
     let mut cert_acc = ""
-    if solver_proof {
+    if solver_proof && discharged > 0 {
         let batch_pscript = render_batch_proof_cert_smt2(bundle)
         let batch_pout = invoke_z3_on_script(z3_bin, tmp_dir, batch_pscript, seq_id * 100 + 9) catch { "" }
         let batch_segs = split_proof_segments(batch_pout, "@@KOVA_PROOF_SEP@@")
-        let mut seg_cursor: i64 = 0
         let mut kidx = 0
         while kidx < bundle.obligations.len() {
             let ob = bundle.obligations.index_get(kidx)
-            if !ob.check_feasibility {
-                let mut pres = if seg_cursor < batch_segs.len() {
-                    parse_z3_proof_transcript(batch_segs.index_get(seg_cursor))
-                } else {
-                    SolverProofTranscript { parsed: false, reason: "missing batch segment", step_count: 0, asserted_count: 0, cert_digest: "" }
-                }
-                seg_cursor += 1
-                if !pres.parsed {
-                    let pscript = render_proof_cert_smt2(bundle, kidx)
-                    let pout = invoke_z3_on_script(z3_bin, tmp_dir, pscript, seq_id * 100 + 10 + kidx) catch { "" }
-                    pres = parse_z3_proof_transcript(pout)
-                }
-                if !pres.parsed {
-                    return FnVerifyReport {
-                        qualified_name: bundle.fn_qualified_name,
-                        file_path: bundle.file_path,
-                        line: bundle.line,
-                        verdict: "SOLVER_PROOF_PARSE_FAILED",
-                        evidence_tier: "Unknown",
-                        kernel_checked: false,
-                        solver_proof_parsed: false,
-                        proof_cert_steps: total_cert_steps,
-                        proof_cert_digest: "",
-                        smt_logic: logic_name,
-                        total_vcs: bundle.obligations.len(),
-                        discharged_vcs: discharged,
-                        failure_detail: "could not parse solver proof transcript for " + ob.label + ": " + pres.reason,
-                        counterexample_model: "",
-                        pre_clauses: pre_c,
-                        post_clauses: post_c,
-                        proven_facts: Vec[String].create(),
-                        assumptions: assumes,
-                        residual_obligations: residual,
-                        tcb_assumptions: tcb,
-                        complexity_steps: bundle.contracts.complexity_steps,
-                        max_allocs: bundle.contracts.max_allocs,
-                        observed_allocs: bundle.alloc_calls_count,
-                        no_alloc_effect: bundle.fn_no_alloc_effect,
-                    }
-                }
-                total_cert_steps += pres.step_count
-                cert_acc = cert_acc + pres.cert_digest + ";"
+            let mut pres = if kidx < batch_segs.len() {
+                parse_z3_proof_transcript(batch_segs.index_get(kidx))
+            } else {
+                SolverProofTranscript { parsed: false, reason: "missing batch segment", step_count: 0, asserted_count: 0, cert_digest: "" }
             }
+            if !pres.parsed {
+                let pscript = render_proof_cert_smt2(bundle, kidx)
+                let pout = invoke_z3_on_script(z3_bin, tmp_dir, pscript, seq_id * 100 + 10 + kidx) catch { "" }
+                pres = parse_z3_proof_transcript(pout)
+            }
+            if !pres.parsed {
+                return FnVerifyReport {
+                    qualified_name: bundle.fn_qualified_name,
+                    file_path: bundle.file_path,
+                    line: bundle.line,
+                    verdict: "SOLVER_PROOF_PARSE_FAILED",
+                    evidence_tier: "Unknown",
+                    kernel_checked: false,
+                    solver_proof_parsed: false,
+                    proof_cert_steps: total_cert_steps,
+                    proof_cert_digest: "",
+                    smt_logic: logic_name,
+                    total_vcs: bundle.obligations.len(),
+                    discharged_vcs: discharged,
+                    failure_detail: "could not parse solver proof transcript for " + ob.label + ": " + pres.reason,
+                    counterexample_model: "",
+                    pre_clauses: pre_c,
+                    post_clauses: post_c,
+                    proven_facts: Vec[String].create(),
+                    assumptions: assumes,
+                    residual_obligations: residual,
+                    tcb_assumptions: tcb,
+                    complexity_steps: bundle.contracts.complexity_steps,
+                    max_allocs: bundle.contracts.max_allocs,
+                    observed_allocs: bundle.alloc_calls_count,
+                    no_alloc_effect: bundle.fn_no_alloc_effect,
+                }
+            }
+            total_cert_steps += pres.step_count
+            cert_acc = cert_acc + pres.cert_digest + ";"
             kidx += 1
         }
     }
     let solver_proof_parsed = cert_acc.len > 0
     let final_cert_digest = if solver_proof_parsed { fnv1a_64_hex(bundle.fn_qualified_name + "|" + cert_acc) } else { "" }
 
+    let proved = discharged > 0 || checks_alloc_budget
     return FnVerifyReport {
         qualified_name: bundle.fn_qualified_name,
         file_path: bundle.file_path,
         line: bundle.line,
-        verdict: "PROVED",
-        evidence_tier: classify_proved_tier(bundle),
+        verdict: if proved { "PROVED" } else { "NO_PROOF_OBLIGATIONS" },
+        evidence_tier: if discharged > 0 { classify_proved_tier(bundle) } else if checks_alloc_budget { "StaticallyChecked" } else { "Unknown" },
         kernel_checked: false,
         solver_proof_parsed: solver_proof_parsed,
         proof_cert_steps: total_cert_steps,
@@ -794,11 +756,11 @@ fn verify_single_bundle(bundle: VcBundle, z3_bin: String, tmp_dir: String, seq_i
         smt_logic: logic_name,
         total_vcs: bundle.obligations.len(),
         discharged_vcs: discharged,
-        failure_detail: "",
+        failure_detail: if proved { "" } else { "no proof obligations or checked allocation budget" },
         counterexample_model: "",
         pre_clauses: pre_c,
         post_clauses: post_c,
-        proven_facts: proven,
+        proven_facts: if discharged > 0 { proven } else { Vec[String].create() },
         assumptions: assumes,
         residual_obligations: residual,
         tcb_assumptions: tcb,
