@@ -678,12 +678,46 @@ fn lis_poll_only(plan: LisPlan, wasm_entry: bool) -> HashMap[String, bool] {
     return only
 }
 
+fn lis_mark_native_body(plan: LisPlan, fnc: LisFunction, native: HashMap[String, bool], queue: Vec[i64], clone: bool) {
+    for block in fnc.blocks {
+        for inst in block.instructions {
+            if let LisInst.Call(call) = inst {
+                if clone && starts_with(call.callee, "llvm.dbg.") { continue }
+                if clone {
+                    match lis_rewrite(plan, call) {
+                        LisRewrite.Keep => {},
+                        _ => {
+                            for arg in call.args { lis_mark_native(plan, arg.operand, native, queue) }
+                            continue
+                        },
+                    }
+                }
+                if lis_spawn_target(call, plan) != "" {
+                    lis_mark_native(plan, call.args.index_get(0).operand, native, queue)
+                    lis_mark_native(plan, call.args.index_get(2).operand, native, queue)
+                    continue
+                }
+            }
+            let text = lis_inst_text(inst)
+            if !clone || !starts_with(trim_ascii(text), "#dbg_") { lis_mark_native(plan, text, native, queue) }
+            if let LisInst.Phi(phi) = inst {
+                for incoming in phi.incoming { lis_mark_native(plan, incoming.value, native, queue) }
+            }
+        }
+    }
+}
+
 fn lis_native_entries(plan: LisPlan, preamble: String, poll_only: HashMap[String, bool]) -> HashMap[String, bool] {
     if plan.ordered.len() == 0 && poll_only.len() == 0 { return HashMap[String, bool].new() }
     let native = HashMap[String, bool].new()
     let queue = Vec[i64].new()
     defer queue.destroy()
     lis_mark_native(plan, preamble, native, queue)
+    for index in plan.ordered {
+        if plan.clones.index_get(index) != "" {
+            lis_mark_native_body(plan, lis_function(plan, index), native, queue, true)
+        }
+    }
     for i in 0..plan.functions.len() {
         let fnc = lis_function(plan, i)
         // Ordinary externally visible entries also serve callers in other
@@ -698,21 +732,7 @@ fn lis_native_entries(plan: LisPlan, preamble: String, poll_only: HashMap[String
     while cursor < queue.len() {
         let fnc = lis_function(plan, queue.index_get(cursor))
         cursor += 1
-        for block in fnc.blocks {
-            for inst in block.instructions {
-                if let Some(call) = lis_is_call(inst) {
-                    if lis_spawn_target(call, plan) != "" {
-                        lis_mark_native(plan, call.args.index_get(0).operand, native, queue)
-                        lis_mark_native(plan, call.args.index_get(2).operand, native, queue)
-                        continue
-                    }
-                }
-                lis_mark_native(plan, lis_inst_text(inst), native, queue)
-                if let LisInst.Phi(phi) = inst {
-                    for incoming in phi.incoming { lis_mark_native(plan, incoming.value, native, queue) }
-                }
-            }
-        }
+        lis_mark_native_body(plan, fnc, native, queue, false)
     }
     let removed = HashMap[String, bool].new()
     for i in 0..plan.functions.len() {

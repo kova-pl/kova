@@ -35,6 +35,23 @@ fn verify_dual_entry() {
     }
 }
 
+fn verify_resumable_function_address() {
+    let source = "declare void @keel_coro_yield()\n" +
+        "define internal void @helper() nounwind {\nentry:\n  call void @keel_coro_yield()\n  ret void\n}\n" +
+        "define ptr @poll_root() nounwind \"keel.may_suspend\"=\"poll_root\" {\nentry:\n" +
+        "  call void @helper()\n  ret ptr @helper\n}\n"
+    let options = LisOptions { word_bits: 64, wasm: false, legacy_spawn: false, wasm_entry: false,
+        compact_wasm: false, collect_frames: false }
+    match lis_lower_assembly(source, options, None) {
+        Ok(ir) => {
+            assert_msg(contains(ir, "define internal void @helper()"), "missing native function address");
+            assert_msg(contains(ir, "call ptr @helper.sl("), "missing resumable helper call");
+            assert_msg(contains(ir, "store ptr @helper, ptr %keel.sl.out"), "missing function pointer result");
+        },
+        Err(reason) => { assert_msg(false, reason) },
+    }
+}
+
 fn verify_frame_fixture(assembly: String, slot: String, valid: bool) {
     let lines = split_vec(assembly, "\n")
     defer lines.destroy()
@@ -76,6 +93,7 @@ fn main() -> i64 {
     let trap_check = kir_verify_stage(trap_exit, "trap", KIR_VERIFY_CLEANUP)
     assert_msg(trap_check.valid, trap_check.message)
     verify_dual_entry()
+    verify_resumable_function_address()
     verify_frame_fixture(unsafe { keel_read_file(root + "/uninitialized_resume.ll") }, "%keel.sl.b0.i0.slot", false)
     let source_frame = unsafe { keel_read_file(root + "/uninitialized_source_resume.ll") }
     verify_frame_fixture(source_frame, "%source.local", false)
