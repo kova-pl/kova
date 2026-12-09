@@ -271,6 +271,43 @@ fn main() {
 """)
         self.assertEqual(self.kova("run", "main.keel", "--link-lib=dep.o").stdout.strip(), "42")
 
+    def test_aggregate_constants_round_trip_through_metadata(self):
+        self.package_artifact("types/shape", """\
+@qualified_imports
+package types.shape
+pub enum Shape { Empty, Number(i64) }
+""")
+        records = self.package_artifact("dep", """\
+@qualified_imports
+package dep
+import types.shape as shapes
+pub enum Mode { Active, Idle }
+pub struct Value { pub shape: shapes.Shape, pub mode: Mode }
+pub const MODE: Mode = comptime Mode.Active
+pub const VALUE: Value = comptime Value { shape: shapes.Shape.Number(42), mode: MODE }
+""")
+        constants = {record["name"]: record["value"] for record in records["consts"]}
+        self.assertEqual(constants["MODE"], "dep.Mode.Active")
+        self.assertEqual(constants["VALUE"], "dep.Value { shape: types.shape.Shape.Number(42), mode: dep.Mode.Active, }")
+        self.source("main.keel", """\
+@qualified_imports
+package consumer
+import dep
+import types.shape
+fn main() {
+    match dep.MODE {
+        dep.Mode.Active => {
+            match dep.VALUE.shape {
+                shape.Shape.Number(n) => { print_i64(n) }
+                shape.Shape.Empty => { print_i64(0) }
+            }
+        }
+        dep.Mode.Idle => { print_i64(0) }
+    }
+}
+""")
+        self.assertEqual(self.kova("run", "main.keel").stdout.strip(), "42")
+
     def test_transparent_reexport_and_opaque_newtype(self):
         a = self.package_artifact("a", """\
 @qualified_imports
