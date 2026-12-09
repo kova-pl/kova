@@ -97,9 +97,11 @@ fn main() -> i64 {
     let bytes = Bytes.owned_with_capacity(1) catch { return 0 }
     defer bytes.destroy()
     let data = bytes.as_mut_ptr()
-    unsafe { *data = 42 as u8 }
+    let value: u8 = 42
+    let fallback: u8 = 0
+    unsafe { *data = value }
     bytes.set_len(1)
-    return (bytes.at(0) ${stage1 ? "??" : "orelse"} 0 as u8) as i64
+    return (bytes.at(0) ${stage1 ? "??" : "orelse"} fallback) as i64
 }
 `)
   build(compiler, bufferSource, bufferOutput, work, [`--target=${target}`, "--wasm-chunks=single"])
@@ -825,9 +827,11 @@ pub fn read() -> i64 {
     let bytes = Bytes.owned_with_capacity(1) catch { return 0 }
     defer bytes.destroy()
     let data = bytes.as_mut_ptr()
-    unsafe { *data = 42 as u8 }
+    let value: u8 = 42
+    let fallback: u8 = 0
+    unsafe { *data = value }
     bytes.set_len(1)
-    return (bytes.at(0) ${stage1 ? "??" : "orelse"} 0 as u8) as i64
+    return (bytes.at(0) ${stage1 ? "??" : "orelse"} fallback) as i64
 }
 `)
   build(compiler, source, output, work, [`--target=${browserTarget}`, "--wasm-chunks=layered"])
