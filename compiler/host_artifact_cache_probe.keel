@@ -946,10 +946,6 @@ pub struct HacBackend {
     // Optional build ID decoder for executable formats outside ELF and Mach-O.
     pub build_id: Option[fn(String) -> String],
 }
-const HAC_BACKEND: Key[HacBackend] = Key[HacBackend] {}
-pub fn hac_with_backend[T](backend: HacBackend, body: fn() -> T) -> T {
-    with (HAC_BACKEND: backend) { return body() }
-}
 fn hac_native_libraries(libraries: String) -> String {
     if host_os() != "linux" { return libraries }
     if libraries == "" || ends_with(libraries, "\n") { return libraries + "--build-id" }
@@ -1003,8 +999,7 @@ pub fn hac_observed_finish(request: HcdObservedRequest, build_id: String, frames
     return Ok(result)
 }
 // HcdHooks.observed_build. The public driver validates --obs-anchors.
-pub fn hac_observed_build(request: HcdObservedRequest) -> Result[i64, String] {
-    let backend = context.get(HAC_BACKEND) ?? { return Err("observed linking requires a frame-evidence adapter") }
+pub fn hac_observed_build(backend: HacBackend, request: HcdObservedRequest) -> Result[i64, String] {
     let link = backend.observed_link
     let scratch = if request.keep_object == "" { hcd_scratch_dir("keel-observed-") } else { "" }
     if scratch == "" && request.keep_object == "" { return Err("cannot create observed build scratch directory") }
@@ -1123,16 +1118,12 @@ fn hac_probe_execute(request: HcdProbeRequest, spec: HacProbeSpec, backend: HacB
     return Ok(process.exit_code)
 }
 // HcdHooks.run_probe. The public driver validates -O0 and input count.
-pub fn hac_run_probe(request: HcdProbeRequest) -> i64 {
+pub fn hac_run_probe(backend: HacBackend, request: HcdProbeRequest) -> i64 {
     let Some(spec) = hac_probe_parse(request.probe) else {
         hac_probe_status("denied", "{\"reason\":\"invalid probe specification\"}")
         return 2
     }
     defer hac_probe_spec_destroy(spec)
-    let backend = context.get(HAC_BACKEND) ?? {
-        hac_probe_status("unavailable", "{\"reason\":\"ephemeral probe instrumentation is unavailable\"}")
-        return 1
-    }
     return hac_probe_execute(request, spec, backend) catch error {
         hac_probe_status("unavailable", "{\"reason\":" + hdd_json_string(error) + "}")
         1
