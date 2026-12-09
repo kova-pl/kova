@@ -297,6 +297,7 @@ class KovaDepfileConfigurationTest(unittest.TestCase):
 
         bootstrap = cmake.split('OUTPUT "${_keel_stage1_exe}"', 1)[1].split("endif()", 1)[0]
         self.assertIn("${_keel_stage1_source_deps}", bootstrap)
+        self.assertIn('"KEEL_CGU_COUNT=${KOVA_BOOTSTRAP_CGU_COUNT}"', bootstrap)
         self.assertIn("${_keel_bootstrap_depfile_arg}", bootstrap)
         self.assertIn("${_keel_bootstrap_depfile_keyword}", bootstrap)
         self.assertIn("set(_keel_stage1_source_deps ${_keel_bootstrap_source_deps})", cmake)
