@@ -66,7 +66,7 @@ fn hpb_needs_sources(manifest: BuildManifest) -> bool {
 }
 
 fn hpb_walk_dependencies(state: HpbDependencyState, root: String, parsed: FetchManifest,
-    git_root: String, fetch: FetchState) -> Result[void, String] {
+    git_root: String, fetch: FetchState, domain: BuildManifest) -> Result[void, String] {
     if state.visiting.len() >= 128 { return Err("dependency graph nesting limit") }
     state.visiting.push(root)
     defer { let _root = state.visiting.pop() }
@@ -76,7 +76,8 @@ fn hpb_walk_dependencies(state: HpbDependencyState, root: String, parsed: FetchM
         let deps = hpb_dependency_group(parsed.manifest, group)
         let mut i = 0
         while i < deps.len() {
-            try hpb_visit_dependency(state, root, deps.index_get(i), label, parsed.git_sources, git_root, fetch)
+            let dep = deps.index_get(i)
+            try hpb_visit_dependency(state, root, domain, fetch_requester(parsed.manifest, dep), dep, label, parsed.git_sources, git_root, fetch)
             i += 1
         }
         group += 1
@@ -133,7 +134,7 @@ fn hpb_dependency_digest(root: String, git: bool) -> Result[String, String] {
     return Ok("blake3-" + build_blake3_bytes(framed))
 }
 
-fn hpb_visit_dependency(state: HpbDependencyState, declaring: String, dep: ManifestDependency,
+fn hpb_visit_dependency(state: HpbDependencyState, declaring: String, domain: BuildManifest, requester: String, dep: ManifestDependency,
     group: String, git: Vec[FetchGitSource], git_root: String, fetch: FetchState) -> Result[void, String] {
     let mut root = ""
     let mut checkout_root = git_root
@@ -187,8 +188,7 @@ fn hpb_visit_dependency(state: HpbDependencyState, declaring: String, dep: Manif
     let mut retained = false
     defer { if !retained { build_manifest_destroy(parsed.manifest) } }
     let m = parsed.manifest
-    if m.name != dep.package || (dep.fingerprint != 0 && dep.fingerprint != m.fingerprint) ||
-        !fetch_version_matches(dep.version, m.version) {
+    if m.name != dep.package || (dep.fingerprint != 0 && dep.fingerprint != m.fingerprint) {
         return Err("package identity or version mismatch for " + dep.alias)
     }
     if let Some(locked) = pin {
@@ -196,29 +196,40 @@ fn hpb_visit_dependency(state: HpbDependencyState, declaring: String, dep: Manif
             return Err("Git package identity differs from lockfile pin: " + dep.alias)
         }
     }
+    let compatible = fetch_version_matches(dep.version, m.version)
+    let version = if compatible { m.version } else { dep.version }
+    if m.name == domain.name {
+        return Err(if domain.version != version {
+            fetch_version_conflict(m.name, domain.version, domain.name + " (project root)", version, requester)
+        } else { "conflicting dependency selections for " + m.name })
+    }
     let options = fetch_options_json(dep.options)
     let mut known = false
     let mut i = 0
     while i < state.sources.len() {
         let prior = state.sources.index_get(i)
-        if prior.package == m.name && fetch_family(prior.manifest.version) == fetch_family(m.version) {
+        if prior.package == m.name {
+            if prior.manifest.version != version {
+                return Err(fetch_version_conflict(m.name, prior.manifest.version, prior.requester, version, requester))
+            }
             if prior.root != root || state.options.index_get(i) != options {
                 return Err("conflicting dependency selections for " + m.name)
             }
             known = true
-            if prior.alias == dep.alias { return Ok(void) }
+            if prior.alias == dep.alias && compatible { return Ok(void) }
         }
         if m.links_native != "" && prior.root != root && prior.manifest.links_native == m.links_native {
             return Err("duplicate links_native owner: " + m.links_native)
         }
         i += 1
     }
+    if !compatible { return Err("package identity or version mismatch for " + dep.alias) }
     // Consumers precede providers in the source closure and in native link order.
     state.sources.push(DependencySource { root: root, alias: dep.alias, package: m.name, manifest: m,
-        legacy_path_pin: false })
+        legacy_path_pin: false, requester: requester })
     state.options.push(options)
     retained = true
-    if !known { try hpb_walk_dependencies(state, root, parsed, checkout_root, fetch) }
+    if !known { try hpb_walk_dependencies(state, root, parsed, checkout_root, fetch, domain) }
     return Ok(void)
 }
 
@@ -237,7 +248,7 @@ fn hpb_load_dependencies(root: String, file: String, parsed: FetchManifest,
     let options = Vec[String].new()
     defer options.destroy()
     let state = HpbDependencyState { sources: sources, visiting: visiting, options: options, workspace: workspace }
-    return hpb_walk_dependencies(state, root, parsed, "", fetch)
+    return hpb_walk_dependencies(state, root, parsed, "", fetch, parsed.manifest)
 }
 
 pub fn host_fetch_project(input: String, options: FetchOptions) -> Result[void, String] {
