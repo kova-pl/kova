@@ -1,0 +1,49 @@
+package kova_verify
+
+import verifier_driver.{default_tmp_dir, default_z3_bin, verify_analysis_json_str}
+import verify_test_support.{emit_and_load_analysis}
+
+@test("adjusted buffer pointers retain identity and exact slots in Z3")
+fn e2e_adjusted_buffer_pointers() -> void {
+    let source = "package fv_pointer_arithmetic\n" +
+        "import std.contracts.math.{requires, ensures}\n" +
+        "extern \"C\" fn keel_typed_buf_data(handle: i64) -> usize\n" +
+        "@requires(expr: \"buf_alive(h) && buf_cap(h) >= 2\")\n" +
+        "@ensures(expr: \"result == 7 && buf_at(h, 0) == 3 && buf_at(h, 1) == 7\")\n" +
+        "@io\n" +
+        "pub fn adjusted_slots(h: i64, flag: bool) -> u8 {\n" +
+        "    let p = builtin.bitcast[i64](unsafe { keel_typed_buf_data(h) })\n" +
+        "    unsafe { ptr_store[u8](p, 0, 3) }\n" +
+        "    unsafe { ptr_store[u8](p + 1, 0, 7) }\n" +
+        "    let q = if flag { p + 1 } else { 1 + p }\n" +
+        "    assert(unsafe { ptr_load[u8](q, 0) } == 7)\n" +
+        "    assert(unsafe { ptr_load[u8](q - 1, 0) } == 3)\n" +
+        "    assert(unsafe { ptr_load[u8](p, 1) } == 7)\n" +
+        "    return unsafe { ptr_load[u8](p + 2, -1) }\n" +
+        "}\n" +
+        "@requires(expr: \"buf_alive(h) && buf_cap(h) == 2\")\n" +
+        "@io\n" +
+        "pub fn out_of_bounds(h: i64) {\n" +
+        "    let p = builtin.bitcast[i64](unsafe { keel_typed_buf_data(h) })\n" +
+        "    unsafe { ptr_store[u8](p + 2, 0, 7) }\n" +
+        "}\n" +
+        "@requires(expr: \"buf_alive(h) && buf_cap(h) == 2\")\n" +
+        "@io\n" +
+        "pub fn before_base(h: i64) {\n" +
+        "    let p = builtin.bitcast[i64](unsafe { keel_typed_buf_data(h) })\n" +
+        "    unsafe { ptr_store[u8](p - 1, 0, 7) }\n" +
+        "}\n"
+    let analysis = emit_and_load_analysis(source, "pointer_arithmetic")
+    let good = verify_analysis_json_str(analysis, "adjusted_slots", default_z3_bin(), default_tmp_dir()) catch {
+        assert_msg(false, "failed to check adjusted pointer slots")
+        return
+    }
+    assert_msg(good.all_passed && good.proved_functions == 1, "adjusted pointers must access the original buffer at base offset plus index")
+    for name in ["out_of_bounds", "before_base"] {
+        let bad = verify_analysis_json_str(analysis, name, default_z3_bin(), default_tmp_dir()) catch {
+            assert_msg(false, "failed to check adjusted pointer bounds")
+            return
+        }
+        assert_msg(!bad.all_passed && bad.refuted_functions == 1, "Z3 must reject invalid adjusted pointer access in " + name)
+    }
+}

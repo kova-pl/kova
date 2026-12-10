@@ -441,6 +441,15 @@ fn merge_bv(cond: String, then_val: SmtVal, else_val: SmtVal) -> SmtVal {
     return val
 }
 
+// The bits retain the displacement while data_handle retains the allocation.
+// Never decode a handle from the address: large slots can cross address regions.
+fn pointer_slot_index(ptr: SmtVal, index: String) -> String {
+    if ptr.data_handle == "" { return index }
+    let base = heap_data_region_expr(ptr.data_handle)
+    if ptr.expr == base { return index }
+    return "(bvadd (bvsub " + ptr.expr + " " + base + ") " + index + ")"
+}
+
 fn merge_two_envs(ctx: VcCtx, cond_expr: String, then_env: SymEnv, else_env: SymEnv) -> SymEnv {
     let merged = sym_env_clone(else_env)
     let mut i = 0
@@ -1405,9 +1414,10 @@ fn eval_kir_expr(ctx: VcCtx, node: i64, start_env: SymEnv, start_pc: String) -> 
         if data_h == "" {
             constrain_live_handle(ctx, ptr64)
         } else {
-            let key = heap_slot_key_expr(data_h, idx64)
-            let slot_init = "(or (select " + init_arr + " " + key + ") (bvslt " + idx64 + " (select " + len_arr + " " + data_h + ")))"
-            let data_access = "(and (select " + alive_arr + " " + data_h + ") (bvsge " + idx64 + " (_ bv0 64)) (bvslt " + idx64 + " (select " + cap_arr + " " + data_h + ")) " + slot_init + ")"
+            let slot = pointer_slot_index(po.val, idx64)
+            let key = heap_slot_key_expr(data_h, slot)
+            let slot_init = "(or (select " + init_arr + " " + key + ") (bvslt " + slot + " (select " + len_arr + " " + data_h + ")))"
+            let data_access = "(and (select " + alive_arr + " " + data_h + ") (bvsge " + slot + " (_ bv0 64)) (bvslt " + slot + " (select " + cap_arr + " " + data_h + ")) " + slot_init + ")"
             let is_data = "(not (= " + data_h + " (_ bv0 64)))"
             safe = "(ite " + is_data + " " + data_access + " " + hdr_access + ")"
             let data_val = smt_bv_expr("(select " + mem_arr + " " + key + ")", meta_i64())
@@ -1435,10 +1445,11 @@ fn eval_kir_expr(ctx: VcCtx, node: i64, start_env: SymEnv, start_pc: String) -> 
             emit_safety_vc(ctx, pc, "ptr_store_safety", "ptr_store needs a modeled buffer data base", "false")
             return ExprOut { val: smt_bv_zero(64, true), env: env, continuing_pc: pc }
         }
-        let key = heap_slot_key_expr(data_h, idx64)
+        let slot = pointer_slot_index(po.val, idx64)
+        let key = heap_slot_key_expr(data_h, slot)
         emit_safety_vc(ctx, pc, "ptr_store_safety",
             "ptr_store live & within allocated capacity",
-            "(and (not (= " + data_h + " (_ bv0 64))) (select " + alive_arr + " " + data_h + ") (bvsge " + idx64 + " (_ bv0 64)) (bvslt " + idx64 + " (select " + cap_arr + " " + data_h + ")))")
+            "(and (not (= " + data_h + " (_ bv0 64))) (select " + alive_arr + " " + data_h + ") (bvsge " + slot + " (_ bv0 64)) (bvslt " + slot + " (select " + cap_arr + " " + data_h + ")))")
         sym_env_set(env, "__heap_mem", smt_array_expr("(store " + mem_arr + " " + key + " " + val64 + ")", "arr_i64"))
         sym_env_set(env, "__heap_init", smt_array_expr("(store " + init_arr + " " + key + " true)", "arr_bool"))
         return ExprOut { val: smt_bv_zero(64, true), env: env, continuing_pc: pc }
@@ -1550,14 +1561,19 @@ fn eval_kir_expr(ctx: VcCtx, node: i64, start_env: SymEnv, start_pc: String) -> 
             if lv.signed {
                 emit_safety_vc(ctx, pc, "arith_overflow", "signed addition no overflow", signed_add_no_overflow(lv, rv, e))
             }
-            return ExprOut { val: smt_bv_expr(e, m), env: env, continuing_pc: pc }
+            let mut val = smt_bv_expr(e, m)
+            if lv.data_handle != "" && rv.data_handle == "" { val.data_handle = lv.data_handle }
+            if lv.data_handle == "" && rv.data_handle != "" { val.data_handle = rv.data_handle }
+            return ExprOut { val: val, env: env, continuing_pc: pc }
         }
         if op == "-" {
             let e = "(bvsub " + lv.expr + " " + rv.expr + ")"
             if lv.signed {
                 emit_safety_vc(ctx, pc, "arith_overflow", "signed subtraction no overflow", signed_sub_no_overflow(lv, rv, e))
             }
-            return ExprOut { val: smt_bv_expr(e, m), env: env, continuing_pc: pc }
+            let mut val = smt_bv_expr(e, m)
+            if lv.data_handle != "" && rv.data_handle == "" { val.data_handle = lv.data_handle }
+            return ExprOut { val: val, env: env, continuing_pc: pc }
         }
         if op == "*" {
             let e = "(bvmul " + lv.expr + " " + rv.expr + ")"
