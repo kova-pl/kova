@@ -994,21 +994,14 @@ static keel_path_view_t cstr_path(const char* path) {
 }
 
 int64_t keel_fs_os_open(const char* root) {
-    keel_osfs_t* fs = malloc(sizeof(*fs));
-    if (!fs) {
-        fs_os_error = KEEL_IO_OTHER;
-        return 0;
-    }
-    fs_os_error = keel_osfs_init(fs, root);
-    if (fs_os_error != KEEL_IO_OK) {
-        free(fs);
-        return 0;
-    }
-    return (int64_t)(intptr_t)fs;
+    return keel_osfs_open_handle(root, &fs_os_error);
 }
 
 int64_t keel_fs_os_mkdir_all(int64_t fs, const char* path) {
-    return keel_osfs_mkdir_all((keel_osfs_t*)(intptr_t)fs, cstr_path(path));
+    keel_osfs_t* handle = keel_osfs_acquire_handle(fs);
+    keel_io_err_t result = keel_osfs_mkdir_all(handle, cstr_path(path));
+    keel_osfs_release_handle(handle);
+    return result;
 }
 
 const char* keel_fs_os_temp_dir(int64_t fs) {
@@ -1018,17 +1011,23 @@ const char* keel_fs_os_temp_dir(int64_t fs) {
         fs_os_error = KEEL_IO_OTHER;
         return "";
     }
-    fs_os_error = keel_osfs_temp_dir((keel_osfs_t*)(intptr_t)fs, name, capacity);
+    keel_osfs_t* handle = keel_osfs_acquire_handle(fs);
+    fs_os_error = keel_osfs_temp_dir(handle, name, capacity);
+    keel_osfs_release_handle(handle);
     if (fs_os_error == KEEL_IO_OK) return name;
+    if (!keel_mem_has_scoped_arena()) free(name);
     return "";
 }
 
 int64_t keel_fs_os_write_atomic(int64_t fs, const char* path, const char* content) {
     if (!fs) return KEEL_IO_CLOSED;
     if (!content) return KEEL_IO_OTHER;
-    keel_fs_t view = keel_osfs_as_fs((keel_osfs_t*)(intptr_t)fs);
-    return view.write_atomic(view.ctx, view.read_only, cstr_path(path),
-                             (const uint8_t*)content, strlen(content));
+    keel_osfs_t* handle = keel_osfs_acquire_handle(fs);
+    keel_fs_t view = keel_osfs_as_fs(handle);
+    keel_io_err_t result = view.write_atomic(view.ctx, view.read_only, cstr_path(path),
+                                            (const uint8_t*)content, strlen(content));
+    keel_osfs_release_handle(handle);
+    return result;
 }
 
 int64_t keel_fs_os_write_bytes_atomic(int64_t fs, const char* path, int64_t bytes_handle) {
@@ -1038,22 +1037,16 @@ int64_t keel_fs_os_write_bytes_atomic(int64_t fs, const char* path, int64_t byte
     const uint8_t* data = (const uint8_t*)keel_bytes_data(bytes_handle);
     int64_t len = keel_bytes_len(bytes_handle);
     if (len < 0 || (!data && len > 0)) return KEEL_IO_OTHER;
-    keel_fs_t view = keel_osfs_as_fs((keel_osfs_t*)(intptr_t)fs);
-    return view.write_atomic(view.ctx, view.read_only, cstr_path(path), data, (size_t)len);
+    keel_osfs_t* handle = keel_osfs_acquire_handle(fs);
+    keel_fs_t view = keel_osfs_as_fs(handle);
+    keel_io_err_t result = view.write_atomic(view.ctx, view.read_only, cstr_path(path), data, (size_t)len);
+    keel_osfs_release_handle(handle);
+    return result;
 }
 
-const char* keel_fs_os_read_string(int64_t fs, const char* path, int64_t max_bytes) {
-    if (!fs) {
-        fs_os_error = KEEL_IO_CLOSED;
-        return "";
-    }
-    if (!fits_size(max_bytes) || (uint64_t)max_bytes == SIZE_MAX) {
-        fs_os_error = KEEL_IO_LIMIT_EXCEEDED;
-        return "";
-    }
-    keel_fs_t view = keel_osfs_as_fs((keel_osfs_t*)(intptr_t)fs);
+static const char* osfs_read_string(keel_osfs_t* fs, const char* path, size_t limit) {
+    keel_fs_t view = keel_osfs_as_fs(fs);
     keel_path_view_t name = cstr_path(path);
-    size_t limit = (size_t)max_bytes;
     size_t capacity;
     fs_os_error = view.read_bounded(view.ctx, name, NULL, limit, &capacity);
     if (fs_os_error != KEEL_IO_OK) return "";
@@ -1083,15 +1076,26 @@ const char* keel_fs_os_read_string(int64_t fs, const char* path, int64_t max_byt
     }
 }
 
-int64_t keel_fs_os_remove(int64_t fs, const char* path) {
-    return keel_osfs_remove((keel_osfs_t*)(intptr_t)fs, cstr_path(path));
+const char* keel_fs_os_read_string(int64_t fs, const char* path, int64_t max_bytes) {
+    if (!fs) {
+        fs_os_error = KEEL_IO_CLOSED;
+        return "";
+    }
+    if (!fits_size(max_bytes) || (uint64_t)max_bytes == SIZE_MAX) {
+        fs_os_error = KEEL_IO_LIMIT_EXCEEDED;
+        return "";
+    }
+    keel_osfs_t* handle = keel_osfs_acquire_handle(fs);
+    const char* result = osfs_read_string(handle, path, (size_t)max_bytes);
+    keel_osfs_release_handle(handle);
+    return result;
 }
 
-void keel_fs_os_destroy(int64_t fs) {
-    keel_osfs_t* root = (keel_osfs_t*)(intptr_t)fs;
-    if (!root) return;
-    keel_osfs_destroy(root);
-    free(root);
+int64_t keel_fs_os_remove(int64_t fs, const char* path) {
+    keel_osfs_t* handle = keel_osfs_acquire_handle(fs);
+    keel_io_err_t result = keel_osfs_remove(handle, cstr_path(path));
+    keel_osfs_release_handle(handle);
+    return result;
 }
 
 int64_t keel_fs_os_last_err(void) {

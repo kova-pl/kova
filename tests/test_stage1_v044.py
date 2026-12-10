@@ -101,12 +101,14 @@ def stdin_cli(compiler, work):
     invoke(compiler, ["check", "-"], work, source=large)
 
 
-def compile_fail_blocks(compiler, work, fixture, cwd):
+def compile_fail_blocks(compiler, work, fixture, cwd, *, support=()):
     for block in fixture.read_text().split("// BEGIN compile-fail ")[1:]:
         header, _, tail = block.partition("\n")
         name, *expected = header.split()
         directory = work / name
         directory.mkdir()
+        for dependency in support:
+            shutil.copy2(dependency, directory)
         source = directory / "main.keel"
         fragments = {}
         for line in tail.split("// END compile-fail", 1)[0].splitlines():
@@ -140,7 +142,12 @@ def main():
             invoke(compiler, ["run", fixture], work)
             compile_fail_blocks(compiler, work, fixture, work)
         elif case == "sql-compile-fail":
-            compile_fail_blocks(compiler, work, ROOT / "tests/fixtures/std_sql_comprehensive.keel", ROOT)
+            demo = ROOT / "examples/sql_demo"
+            support = [demo / f"{name}.keel" for name in ("engine", "file", "parser", "sql", "storage", "wal")]
+            compile_fail_blocks(compiler, work, demo / "std_sql_comprehensive.keel", ROOT, support=support)
+        elif case == "fs-streaming-compile-fail":
+            fixture = ROOT / "tests/conformance/fs_streaming_file_p0.keel"
+            compile_fail_blocks(compiler, work, fixture, ROOT)
         elif case == "diag_type_name_stdin_test.keel":
             diag_type_name_stdin(Path(sys.argv[3]).resolve(), work)
         else:

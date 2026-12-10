@@ -204,6 +204,23 @@ void keel_fs_os_destroy(int64_t fs);
  * Empty files return "" with KEEL_IO_OK. Strings outlive the Fs handle. */
 int64_t keel_fs_os_last_err(void);
 
+/* Native streaming handles. Failures are negative status codes. Open and
+ * readdir return owned handles. Transfer offsets -1 and -2 select the
+ * sequential cursor and append, respectively. Metadata returns byte size
+ * for regular files and -1 for directories. Directory names borrow storage
+ * from the snapshot and are empty on invalid UTF-8. */
+int64_t keel_fs_stream_open(int64_t fs, const char* path, int64_t path_len, int64_t mode);
+int64_t keel_fs_stream_read(int64_t file, int64_t offset, int64_t len, int64_t bytes);
+int64_t keel_fs_stream_write(int64_t file, int64_t offset, int64_t bytes);
+int64_t keel_fs_stream_sync(int64_t file, bool data_only);
+int64_t keel_fs_stream_metadata(int64_t file);
+int64_t keel_fs_stream_readdir(int64_t file, int64_t limit);
+int64_t keel_fs_stream_dir_count(int64_t snapshot);
+const char* keel_fs_stream_dir_name(int64_t snapshot, int64_t index);
+int64_t keel_fs_stream_dir_kind(int64_t snapshot, int64_t index);
+void keel_fs_stream_dir_destroy(int64_t snapshot);
+int64_t keel_fs_stream_close(int64_t file);
+
 int64_t keel_os_args_count(void);
 const char* keel_os_arg(int64_t index);
 const char* keel_os_cwd(void);
