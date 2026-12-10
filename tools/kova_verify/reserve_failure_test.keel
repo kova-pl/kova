@@ -67,3 +67,57 @@ fn e2e_reserve_failure_keeps_old_capacity() -> void {
     }
     assert_msg(fits.all_passed && fits.proved_functions == 1, "reserve within capacity must succeed without changing it")
 }
+
+@test("large typed buffer slots stay separate in Z3")
+fn e2e_large_typed_buffers_do_not_alias() -> void {
+    let source = "package fv_buffer_slots\n" +
+        "import std.contracts.math.{requires, ensures}\n" +
+        "extern \"C\" fn typed_buffer_reserve(handle: i64, capacity: i64)\n" +
+        "extern \"C\" fn keel_typed_buf_data(handle: i64) -> usize\n" +
+        "@requires(expr: \"buf_alive(a) && buf_alive(b) && a < b && buf_cap(a) == 8 && buf_cap(b) == 8\")\n" +
+        "@io\n" +
+        "fn write_slots(a: i64, b: i64) -> u8 {\n" +
+        "    let i = (b - a) * 1048576\n" +
+        "    unsafe { typed_buffer_reserve(a, i + 1) }\n" +
+        "    let pa = builtin.bitcast[i64](unsafe { keel_typed_buf_data(a) })\n" +
+        "    let pb = builtin.bitcast[i64](unsafe { ptr_load[usize](b, 0) })\n" +
+        "    unsafe { ptr_store[u8](pb, 0, 7) }\n" +
+        "    unsafe { ptr_store[u8](pa, i, 9) }\n" +
+        "    return unsafe { ptr_load[u8](pb, 0) }\n" +
+        "}\n" +
+        "@requires(expr: \"buf_alive(a) && buf_alive(b) && a < b && buf_cap(a) == 8 && buf_cap(b) == 8\")\n" +
+        "@ensures(expr: \"result == 7 && buf_at(b, 0) == 7 && buf_at(a, (b - a) * 1048576) == 9\")\n" +
+        "@io\n" +
+        "pub fn separate_slots(a: i64, b: i64) -> u8 { return write_slots(a, b) }\n" +
+        "@requires(expr: \"buf_alive(a) && buf_alive(b) && a < b && buf_cap(a) == 8 && buf_cap(b) == 8\")\n" +
+        "@ensures(expr: \"result == 9\")\n" +
+        "@io\n" +
+        "pub fn bogus_alias(a: i64, b: i64) -> u8 { return write_slots(a, b) }\n" +
+        "@requires(expr: \"buf_alive(a) && buf_alive(b) && a < b && buf_cap(a) == 8 && buf_cap(b) == 8 && buf_len(b) == 0\")\n" +
+        "@io\n" +
+        "pub fn bogus_initialization(a: i64, b: i64) -> u8 {\n" +
+        "    let i = (b - a) * 1048576\n" +
+        "    unsafe { typed_buffer_reserve(a, i + 1) }\n" +
+        "    let pa = builtin.bitcast[i64](unsafe { keel_typed_buf_data(a) })\n" +
+        "    let pb = builtin.bitcast[i64](unsafe { keel_typed_buf_data(b) })\n" +
+        "    unsafe { ptr_store[u8](pa, i, 9) }\n" +
+        "    return unsafe { ptr_load[u8](pb, 0) }\n" +
+        "}\n"
+    let analysis = emit_and_load_analysis(source, "buffer_slots")
+    let good = verify_analysis_json_str(analysis, "separate_slots", default_z3_bin(), default_tmp_dir()) catch {
+        assert_msg(false, "failed to check large buffer slot separation")
+        return
+    }
+    assert_msg(good.all_passed && good.proved_functions == 1, "writing a large index must leave the other buffer unchanged")
+    let bad = verify_analysis_json_str(analysis, "bogus_alias", default_z3_bin(), default_tmp_dir()) catch {
+        assert_msg(false, "failed to check bogus large buffer alias")
+        return
+    }
+    assert_msg(!bad.all_passed && bad.refuted_functions == 1, "Z3 must refute the aliased read")
+    assert(bad.reports.index_get(0).verdict == "REFUTED")
+    let uninitialized = verify_analysis_json_str(analysis, "bogus_initialization", default_z3_bin(), default_tmp_dir()) catch {
+        assert_msg(false, "failed to check buffer initialization separation")
+        return
+    }
+    assert_msg(!uninitialized.all_passed && uninitialized.refuted_functions == 1, "a large write must not initialize another buffer")
+}

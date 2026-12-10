@@ -24,6 +24,8 @@ pub struct SmtVal {
     pub signed: bool,
     pub is_bool: bool,
     pub is_array: bool,
+    // Buffer identity of a modeled data base, if this value carries one.
+    pub data_handle: String,
 }
 
 pub struct TypeMeta {
@@ -155,6 +157,7 @@ pub fn smt_bool(b: bool) -> SmtVal {
         signed: false,
         is_bool: true,
         is_array: false,
+        data_handle: "",
     }
 }
 
@@ -166,6 +169,7 @@ pub fn smt_bool_expr(expr: String) -> SmtVal {
         signed: false,
         is_bool: true,
         is_array: false,
+        data_handle: "",
     }
 }
 
@@ -177,6 +181,7 @@ pub fn smt_array_expr(expr: String, ty: String) -> SmtVal {
         signed: true,
         is_bool: false,
         is_array: true,
+        data_handle: "",
     }
 }
 
@@ -188,6 +193,7 @@ pub fn smt_bv_expr(expr: String, tm: TypeMeta) -> SmtVal {
         signed: tm.signed,
         is_bool: false,
         is_array: false,
+        data_handle: "",
     }
 }
 
@@ -209,6 +215,7 @@ pub fn smt_bv_zero(bits: i64, signed: bool) -> SmtVal {
         signed: signed,
         is_bool: false,
         is_array: false,
+        data_handle: "",
     }
 }
 
@@ -224,8 +231,8 @@ pub fn heap_data_region_expr(h_expr: String) -> String {
     return "(bvadd (_ bv4294967296 64) (bvshl " + h_expr + " (_ bv20 64)))"
 }
 
-pub fn heap_slot_addr_expr(h_expr: String, idx_expr: String) -> String {
-    return "(bvadd " + heap_data_region_expr(h_expr) + " " + idx_expr + ")"
+pub fn heap_slot_key_expr(h_expr: String, idx_expr: String) -> String {
+    return "(concat " + h_expr + " " + idx_expr + ")"
 }
 
 pub fn word_data_region_expr(h_expr: String) -> String {
@@ -251,7 +258,9 @@ pub fn smt_cast_bv(src: SmtVal, dst: TypeMeta) -> SmtVal {
         return smt_bv_expr("(ite " + src.expr + " (_ bv1 " + fmt_i64(dst.bits) + ") (_ bv0 " + fmt_i64(dst.bits) + "))", dst)
     }
     if src.bits == dst.bits {
-        return smt_bv_expr(src.expr, dst)
+        let mut val = smt_bv_expr(src.expr, dst)
+        val.data_handle = src.data_handle
+        return val
     }
     if dst.bits > src.bits {
         let diff = dst.bits - src.bits
@@ -692,7 +701,7 @@ fn c_parse_primary(toks: Vec[String], cur: Vec[i64], env: SymEnv, old_env: SymEn
         let hi64 = smt_cast_bv(hi_val, meta_i64())
         let cur_arr = lookup_heap_arr(env, "__heap_mem", "heap_mem_0")
         let old_arr = lookup_heap_arr(old_env, "__heap_mem", "heap_mem_0")
-        let addr = heap_slot_addr_expr(h64.expr, "q_fr")
+        let addr = heap_slot_key_expr(h64.expr, "q_fr")
         let eq = "(= (select " + cur_arr + " " + addr + ") (select " + old_arr + " " + addr + "))"
         let guard = "(and (bvsle " + lo64.expr + " q_fr) (bvslt q_fr " + hi64.expr + "))"
         return Ok(smt_bool_expr("(forall ((q_fr (_ BitVec 64))) (=> " + guard + " " + eq + "))"))
@@ -750,7 +759,7 @@ fn c_parse_primary(toks: Vec[String], cur: Vec[i64], env: SymEnv, old_env: SymEn
         }
         let h64 = smt_cast_bv(h_val, meta_i64())
         let i64v = smt_cast_bv(idx_val, meta_i64())
-        let addr = heap_slot_addr_expr(h64.expr, i64v.expr)
+        let addr = heap_slot_key_expr(h64.expr, i64v.expr)
         if tok == "buf_at" || tok == "view_at" {
             let arr = lookup_heap_arr(env, "__heap_mem", "heap_mem_0")
             return Ok(smt_bv_expr("(select " + arr + " " + addr + ")", meta_i64()))
