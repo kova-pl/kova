@@ -3,7 +3,11 @@
 package std.http
 
 import std.net
-import std.task.{TaskMgr, monotonic_now_ns}
+import std.task.{TaskMgr, TaskScope, TraceParent, TraceState, TaskLogFields, monotonic_now_ns,
+    scope, trace_id, span_id, parse_traceparent, format_traceparent, parse_tracestate, format_tracestate}
+import std.obs.{LogFields, with_log_fields}
+import std.crypto.{random_hex}
+import std.collections.{Vec}
 import std.tls
 import std.mem.{ArenaMgr}
 import std.bytes.{Bytes}
@@ -25,11 +29,6 @@ impl HttpConn {
         return self.conn.respond(response, false)
     }
 
-    pub fn respond_with_headers(self, response: HttpResponseWithHeaders) -> Result[void, HttpErr] {
-        defer self.conn.close()
-        return self.conn.respond_with_headers(response, false)
-    }
-
     pub fn close(mut self) -> void {
         self.conn.close()
     }
@@ -37,13 +36,14 @@ impl HttpConn {
 
 pub struct HttpServer {
     listener: TcpListener,
+    limits: HttpLimits,
 }
 
 impl HttpServer {
     pub fn bind(host: String, port: i64) -> Result[HttpServer, HttpErr] {
         if port < 0 || port > 65535 { return Err(HttpErr.InvalidPort) }
         let listener = TcpListener.bind(host, port) catch error { return Err(HttpErr.Network(error)) }
-        return Ok(HttpServer { listener: listener })
+        return Ok(HttpServer { listener: listener, limits: HttpLimits.defaults() })
     }
 
     pub fn bind_loopback() -> Result[HttpServer, HttpErr] {
@@ -52,11 +52,16 @@ impl HttpServer {
             listener.close()
             return Err(HttpErr.Network(NetErr.BindFailed))
         }
-        return Ok(HttpServer { listener: listener })
+        return Ok(HttpServer { listener: listener, limits: HttpLimits.defaults() })
     }
 
     pub fn bind_tls(host: String, port: i64, config: TlsServerConfig) -> Result[HttpsServer, HttpErr] {
         return HttpsServer.bind(host, port, config)
+    }
+
+    pub fn with_limits(mut self, limits: HttpLimits) -> HttpServer {
+        self.limits = limits
+        return self
     }
 
     pub fn port(self) -> i64 {
@@ -69,7 +74,7 @@ impl HttpServer {
     }
 
     pub fn accept_conn(self) -> Result[HttpKeepAliveConn, HttpErr] {
-        let conn = HttpKeepAliveConn.from_stream(try self.accept_stream())
+        let conn = HttpKeepAliveConn.from_stream(try self.accept_stream()).with_limits(self.limits)
         try conn.socket.check()
         return Ok(conn)
     }
@@ -78,14 +83,14 @@ impl HttpServer {
     pub fn accept_until(self, shutdown: ServerShutdown) -> Result[Option[HttpKeepAliveConn], HttpErr] {
         let peer = try shutdown.accept_peer(self.listener.fd)
         if peer == 0 { return Ok(None) }
-        return Ok(Some(try HttpSocket.open_peer(peer, 0)))
+        return Ok(Some((try HttpSocket.open_peer(peer, 0)).with_limits(self.limits)))
     }
 
     // Owns and closes the listener. Use an isolated manager. The manager and
     // handler state must live until the connection workers have returned.
-    pub fn serve_with_shutdown(self, shutdown: ServerShutdown, manager: TaskMgr,
-        timeouts: HttpTimeouts, handler: HttpServeHandler, state: i64) -> Result[void, HttpErr] {
-        return http_serve_listener(self, None, shutdown, manager, timeouts, handler, state)
+    pub fn serve_with_shutdown[Ctx](self, shutdown: ServerShutdown, manager: TaskMgr,
+        timeouts: HttpTimeouts, handler: HttpServeHandler[Ctx], ctx: Ctx) -> Result[void, HttpErr] {
+        return http_serve_listener(self, None, shutdown, manager, timeouts, handler, ctx)
     }
 
     pub fn accept_request(self) -> Result[HttpConn, HttpErr] {
@@ -117,6 +122,11 @@ impl HttpsServer {
         return Ok(HttpsServer { server: server, config: config })
     }
 
+    pub fn with_limits(mut self, limits: HttpLimits) -> HttpsServer {
+        self.server = self.server.with_limits(limits)
+        return self
+    }
+
     pub fn port(self) -> i64 {
         return self.server.port()
     }
@@ -128,20 +138,20 @@ impl HttpsServer {
             return Err(http_tls_error(error))
         }
         let socket = try HttpSocket.try_open(stream, tls.runtime_handle(), "127.0.0.1")
-        return Ok(HttpKeepAliveConn { socket: socket })
+        return Ok(HttpKeepAliveConn { socket: socket }.with_limits(self.server.limits))
     }
 
     pub fn accept_until(self, shutdown: ServerShutdown) -> Result[Option[HttpKeepAliveConn], HttpErr] {
         let peer = try shutdown.accept_peer(self.server.listener.fd)
         if peer == 0 { return Ok(None) }
-        return Ok(Some(try http_accept_tls_peer(peer, self.config)))
+        return Ok(Some((try http_accept_tls_peer(peer, self.config)).with_limits(self.server.limits)))
     }
 
     // TLS handshakes run on connection workers. This closes the listener.
     // Keep the TLS config and handler state alive through worker completion.
-    pub fn serve_with_shutdown(self, shutdown: ServerShutdown, manager: TaskMgr,
-        timeouts: HttpTimeouts, handler: HttpServeHandler, state: i64) -> Result[void, HttpErr] {
-        return http_serve_listener(self.server, Some(self.config), shutdown, manager, timeouts, handler, state)
+    pub fn serve_with_shutdown[Ctx](self, shutdown: ServerShutdown, manager: TaskMgr,
+        timeouts: HttpTimeouts, handler: HttpServeHandler[Ctx], ctx: Ctx) -> Result[void, HttpErr] {
+        return http_serve_listener(self.server, Some(self.config), shutdown, manager, timeouts, handler, ctx)
     }
 
     pub fn close(mut self) -> void {
@@ -194,7 +204,17 @@ impl ServerShutdown {
     }
 }
 
-pub type HttpServeHandler = fn(HttpRequest, i64) -> Result[HttpResponse, HttpErr]
+pub struct HttpTraceContext {
+    pub parent: TraceParent,
+    pub state: Option[TraceState],
+}
+
+pub struct RequestScope {
+    pub tasks: TaskScope,
+    pub trace: Option[HttpTraceContext],
+}
+
+pub type HttpServeHandler[Ctx] = fn(HttpRequest, Ctx, RequestScope) -> Result[HttpResponse, HttpErr]
 
 fn http_accept_tls_peer(peer: i64, config: TlsServerConfig) -> Result[HttpKeepAliveConn, HttpErr] {
     let stream = TcpStream { fd: unsafe { keel_http_peer_fd(peer) } }
@@ -213,58 +233,152 @@ fn http_handshake_config(mut config: TlsServerConfig, timeout_ns: u64) -> TlsSer
     return config
 }
 
-fn http_serve_exchange(conn: HttpKeepAliveConn, handler: HttpServeHandler, state: i64) -> bool {
+fn http_dispatch[Ctx](manager: TaskMgr, request: HttpRequest, trace: Option[HttpTraceContext],
+    handler: HttpServeHandler[Ctx], ctx: Ctx) -> HttpResponse {
+    return http_with_trace[HttpResponse](trace, || {
+        return scope[HttpResponse](manager, 0, |children: TaskScope| {
+            return handler(request, ctx, RequestScope { tasks: children, trace: trace }) catch {
+                HttpResponse.internal_error("Internal Server Error")
+            }
+        }) catch { HttpResponse.internal_error("Internal Server Error") }
+    })
+}
+
+fn http_serve_exchange[Ctx](conn: HttpKeepAliveConn, manager: TaskMgr, handler: HttpServeHandler[Ctx], ctx: Ctx) -> bool {
     let readable = conn.wait_readable() catch { return false }
     if !readable { return false }
-    // The request arena holds the receive frame (the body aliases its tail),
-    // the parsed headers, and the response. Reserve three body-sized copies so
-    // a near-limit request body plus a near-limit response never trips the cap.
-    let arena = ArenaMgr.create(max_body_bytes() * 3 + 65536)
+    let limit = conn.socket.limits.body_bytes
+    let budget = if limit > (9223372036854775807 - 262144) / 4 { 9223372036854775807 } else { limit * 4 + 262144 }
+    let Some(arena) = ArenaMgr.try_create(budget) else { return false }
     defer arena.destroy()
     with (mem: arena) {
         let next = conn.next_request() catch { return false }
         let Some(request) = next else { return false }
-        let response = handler(request, state) catch {
-            HttpResponse { status: 500, content_type: "text/plain; charset=utf-8", body: "Internal Server Error" }
-        }
-        conn.respond(response, true) catch { return false }
+        let trace = http_request_trace(request.headers)
+        let response = http_dispatch(manager, request, trace, handler, ctx)
+        conn.respond(http_trace_response(response, trace), true) catch { return false }
     }
     return true
 }
 
-fn http_serve_peer(peer: i64, tls: Option[TlsServerConfig], timeouts: HttpTimeouts, handler: HttpServeHandler, state: i64) -> void {
-    let conn = match tls {
+fn http_serve_peer[Ctx](peer: i64, tls: Option[TlsServerConfig], limits: HttpLimits, manager: TaskMgr,
+    timeouts: HttpTimeouts, handler: HttpServeHandler[Ctx], ctx: Ctx) -> void {
+    let mut accepted = match tls {
         Some(config) => http_accept_tls_peer(peer, http_handshake_config(config, timeouts.read_header_ns)),
         None => HttpSocket.open_peer(peer, 0),
     } catch { return }
+    let conn = accepted.with_limits(limits)
     defer conn.close()
     conn.set_timeouts(timeouts)
-    while http_serve_exchange(conn, handler, state) {}
+    while http_serve_exchange(conn, manager, handler, ctx) {}
 }
 
-fn http_admit_peers(server: HttpServer, tls: Option[TlsServerConfig], shutdown: ServerShutdown, manager: TaskMgr,
-    timeouts: HttpTimeouts, handler: HttpServeHandler, state: i64) -> Result[void, HttpErr] {
+fn http_admit_peers[Ctx](server: HttpServer, tls: Option[TlsServerConfig], shutdown: ServerShutdown, manager: TaskMgr,
+    peers: TaskScope, timeouts: HttpTimeouts, handler: HttpServeHandler[Ctx], ctx: Ctx) -> Result[void, HttpErr] {
+    let limits = server.limits
     while true {
         let peer = try shutdown.accept_peer(server.listener.fd)
         if peer == 0 { return Ok(void) }
-        manager.spawn(move || { http_serve_peer(peer, tls, timeouts, handler, state) }) catch {
+        peers.spawn(move || { http_serve_peer(peer, tls, limits, manager, timeouts, handler, ctx) }) catch {
             unsafe { keel_http_peer_close(peer) }
-            return Err(HttpErr.Network(NetErr.IoFailed))
         }
     }
     return Ok(void)
 }
 
-fn http_serve_listener(mut server: HttpServer, tls: Option[TlsServerConfig], shutdown: ServerShutdown, manager: TaskMgr,
-    timeouts: HttpTimeouts, handler: HttpServeHandler, state: i64) -> Result[void, HttpErr] {
-    let admission = http_admit_peers(server, tls, shutdown, manager, timeouts, handler, state)
-    server.close()
-    admission catch error {
-        shutdown.signal(monotonic_now_ns())
-        shutdown.wait_drained() catch {}
-        return Err(error)
+fn http_serve_listener[Ctx](mut server: HttpServer, tls: Option[TlsServerConfig], shutdown: ServerShutdown, manager: TaskMgr,
+    timeouts: HttpTimeouts, handler: HttpServeHandler[Ctx], ctx: Ctx) -> Result[void, HttpErr] {
+    defer server.close()
+    let result = scope[Result[void, HttpErr]](manager, 0, |peers: TaskScope| {
+        let admission = http_admit_peers(server, tls, shutdown, manager, peers, timeouts, handler, ctx)
+        admission catch error {
+            shutdown.signal(monotonic_now_ns())
+            shutdown.wait_drained() catch {}
+            return Err(error)
+        }
+        return shutdown.wait_drained()
+    }) catch {
+        return Err(HttpErr.Network(NetErr.IoFailed))
     }
-    return shutdown.wait_drained()
+    return result
+}
+
+fn http_request_trace(headers: String) -> Option[HttpTraceContext] {
+    let mut trace = ""
+    let mut flags = "00"
+    let mut state: Option[TraceState] = None
+    if let Some(field) = find_http_header(headers, "traceparent", 0) {
+        if find_http_header(headers, "traceparent", field.next) == None {
+            if parse_traceparent(field.value).is_ok() {
+                trace = http_slice(field.value, 3, 35)
+                flags = http_slice(field.value, 53, 55)
+                let mut wire = ""
+                let mut pos = 0
+                while let Some(member) = find_http_header(headers, "tracestate", pos) {
+                    wire = if wire == "" { member.value } else { wire + "," + member.value }
+                    pos = member.next
+                }
+                state = (match parse_tracestate(wire) { Ok(value) => Some(value), Err(_) => None })
+            }
+        }
+    }
+    if trace == "" { trace = random_hex(16) catch { return None } }
+    let span = random_hex(8) catch { return None }
+    let parent = parse_traceparent("00-" + trace + "-" + span + "-" + flags) catch { return None }
+    return Some(HttpTraceContext { parent: parent, state: state })
+}
+
+fn http_trace_state(trace: HttpTraceContext) -> String {
+    return match trace.state { Some(value) => format_tracestate(value), None => "" }
+}
+
+fn http_with_trace[T](trace: Option[HttpTraceContext], body: fn() -> T) -> T {
+    let Some(ctx) = trace else { return body() }
+    let wire = format_traceparent(ctx.parent) catch { return body() }
+    let fields = LogFields.empty().str("tracestate", http_trace_state(ctx))
+        .str("trace_flags", http_slice(wire, 53, 55))
+    return trace_id().with[T](http_slice(wire, 3, 35), || {
+        return span_id().with[T](http_slice(wire, 36, 52), || {
+            return with_log_fields[T](fields, body)
+        })
+    })
+}
+
+fn http_trace_request_headers(headers: String) -> String {
+    if header_value(headers, "traceparent") != None { return headers }
+    let Some(trace) = trace_id().get() else { return headers }
+    let Some(span) = span_id().get() else { return headers }
+    let fields = TaskLogFields.current()
+    defer fields.destroy()
+    let mut flags = "00"
+    let mut state = ""
+    let mut i = 0
+    while i < fields.len() {
+        let field = fields.at(i)
+        if field.key == "trace_flags" { flags = field.text }
+        if field.key == "tracestate" { state = field.text }
+        i += 1
+    }
+    let parent = "00-" + trace + "-" + span + "-" + flags
+    if !parse_traceparent(parent).is_ok() { return headers }
+    let output = headers + "\r\ntraceparent: " + parent
+    if state != "" && header_value(headers, "tracestate") == None && parse_tracestate(state).is_ok() {
+        return output + "\r\ntracestate: " + state
+    }
+    return output
+}
+
+fn http_trace_response(mut response: HttpResponse, trace: Option[HttpTraceContext]) -> HttpResponse {
+    let Some(ctx) = trace else { return response }
+    if header_value(response.headers, "traceparent") == None {
+        let wire = format_traceparent(ctx.parent) catch { return response }
+        response = response.with_header("traceparent", wire)
+    }
+    let state = http_trace_state(ctx)
+    if state != "" && header_value(response.headers, "tracestate") == None {
+        response = response.with_header("tracestate", state)
+    }
+    return response
 }
 
 fn http_query_decode(text: String) -> Option[String] {
@@ -339,6 +453,16 @@ fn find_http_header(headers: String, name: String, start: i64) -> Option[HttpHea
 pub fn header_value(headers: String, name: String) -> Option[String] {
     let Some(field) = find_http_header(headers, name, 0) else { return None }
     return Some(field.value)
+}
+
+pub fn header_values(headers: String, name: String) -> Vec[String] {
+    let values = Vec[String].with_capacity(1)
+    let mut offset = 0
+    while let Some(field) = find_http_header(headers, name, offset) {
+        values.push(field.value)
+        offset = field.next
+    }
+    return values
 }
 
 fn http_cookie_value(cookies: String, name: String) -> Option[String] {

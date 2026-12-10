@@ -2,6 +2,7 @@
 
 package std.http
 
+import std.bytes.{Bytes}
 import std.net
 import std.tls
 import std.fmt
@@ -12,6 +13,14 @@ import octets
 import parse
 import wire
 import router
+import server
+
+pub struct HttpIncomingResponse {
+    pub status: i64,
+    pub content_type: String,
+    pub headers: String,
+    pub body: HttpBodyReader,
+}
 
 pub struct HttpClientConn {
     socket: HttpSocket,
@@ -54,24 +63,53 @@ impl HttpClientConn {
         self.socket.set_timeouts(timeouts)
     }
 
-    fn receive(self, method: String) -> Result[HttpResponse, HttpErr] {
-        let head_only = method == "HEAD"
+    pub fn with_limits(mut self, limits: HttpLimits) -> HttpClientConn {
+        self.socket.limits = limits
+        return self
+    }
+
+    fn read_response_head(self, method: String) -> Result[HttpIncomingResponse, HttpErr] {
         while true {
-            let raw = try self.socket.receive(if head_only { 2 } else { 1 })
-            if raw == "" { return Err(HttpErr.Incomplete) }
-            let head = try split_head(raw)
+            let Some(head) = try self.socket.receive_head(false) else { return Err(HttpErr.Incomplete) }
             let status = try status_from_line(head.line)
-            let mut body = try response_body(raw, head, status, head_only)
+            let length = try response_length(status, head.fields)
             if status >= 200 || status == 101 {
-                if !head_only && !no_content(status) && !head.fields.chunked && head.fields.content_length < 0 {
-                    if !head.fields.close_connection { return Err(HttpErr.Incomplete) }
-                    body = try self.socket.receive_to_close()
-                }
-                if head.fields.close_connection || status == 101 { self.socket.disconnect() }
-                return Ok(HttpResponse { status: status, content_type: head.fields.content_type, body: body })
+                let with_body = method != "HEAD" && !no_content(status)
+                let chunked = with_body && head.fields.chunked
+                let close_delimited = with_body && !chunked && length < 0
+                if close_delimited && !head.fields.close_connection { return Err(HttpErr.Incomplete) }
+                let body = try HttpBodyReader.open(self.socket, if with_body && length >= 0 { length } else { 0 },
+                    chunked, close_delimited, head.fields.close_connection || status == 101)
+                return Ok(HttpIncomingResponse {
+                    status: status, content_type: head.fields.content_type,
+                    headers: additional_response_headers(head), body: body,
+                })
             }
         }
         return Err(HttpErr.Incomplete)
+    }
+
+    // Call after sending a request and finish the body before reusing the connection.
+    pub fn receive_stream(self, method: String) -> Result[HttpIncomingResponse, HttpErr] {
+        return Ok(self.read_response_head(method) catch error {
+            self.socket.disconnect()
+            return Err(error)
+        })
+    }
+
+    fn receive(self, method: String) -> Result[HttpResponse, HttpErr] {
+        let mut incoming = try self.receive_stream(method)
+        let body = Bytes.with_capacity(incoming.body.remaining) catch {
+            self.socket.disconnect()
+            return Err(HttpErr.OutOfMemory)
+        }
+        incoming.body.collect(body) catch error {
+            body.destroy()
+            return Err(error)
+        }
+        return Ok(HttpResponse {
+            status: incoming.status, content_type: incoming.content_type, headers: incoming.headers, body: body,
+        })
     }
 
     fn request_head(self, content_type: String) -> Result[String, HttpErr] {
@@ -94,49 +132,83 @@ impl HttpClientConn {
         return Ok(headers)
     }
 
-    fn exchange(self, wire: String, method: String) -> Result[HttpResponse, HttpErr] {
-        try self.socket.send(wire)
-        let response = self.receive(method) catch error {
-            self.socket.disconnect()
-            return Err(error)
+    fn send_request(self, method: String, path: String, headers: String, body: Bytes,
+        keep_alive: bool) -> Result[void, HttpErr] {
+        try self.socket.check()
+        let parts = split_target(path)
+        let request = HttpRequest { method: method, path: parts.path, query: parts.query,
+            headers: http_trace_request_headers(headers), body: body }
+        let fields = try inspect_headers(request.headers)
+        let head = try format_request_head(request, fields, keep_alive, self.socket.limits.body_bytes)
+        if fields.chunked {
+            try self.socket.send_text(head)
+            let mut writer = self.chunk_writer()
+            try writer.write_chunk(body)
+            return writer.finish()
         }
-        return Ok(response)
+        return self.socket.send_spans(head, http_bytes_address(body), body.len())
     }
 
     fn request_with_connection(self, method: String, path: String, content_type: String,
         body: String, keep_alive: bool) -> Result[HttpResponse, HttpErr] {
-        try self.socket.check()
-        let headers = try self.request_head(content_type)
-        let parts = split_target(path)
-        let request = HttpRequest { method: method, path: parts.path, query: parts.query, headers: headers, body: body }
-        return self.exchange(try format_http_request_with_connection(request, keep_alive), method)
+        let bytes = try http_bytes_from_text(body)
+        defer bytes.destroy()
+        try self.send_request(method, path, try self.request_head(content_type), bytes, keep_alive)
+        return self.receive(method)
     }
 
     pub fn request(self, method: String, path: String, content_type: String, body: String) -> Result[HttpResponse, HttpErr] {
         return self.request_with_connection(method, path, content_type, body, true)
     }
 
-    // extra_headers contains pre-formatted `Name: Value\r\n` lines. A single
-    // trailing CRLF is optional. Invalid lines are rejected before I/O.
+    pub fn request_bytes(self, method: String, path: String, content_type: String, body: Bytes) -> Result[HttpResponse, HttpErr] {
+        try self.send_request(method, path, try self.request_head(content_type), body, true)
+        return self.receive(method)
+    }
+
     pub fn request_with_headers(self, method: String, path: String, extra_headers: String,
         content_type: String, body: String) -> Result[HttpResponse, HttpErr] {
+        let bytes = try http_bytes_from_text(body)
+        defer bytes.destroy()
+        try self.send_request(method, path, try self.request_headers(extra_headers, content_type), bytes, true)
+        return self.receive(method)
+    }
+
+    pub fn request_stream(self, method: String, path: String, extra_headers: String,
+        content_type: String, body: Bytes) -> Result[HttpIncomingResponse, HttpErr] {
+        try self.send_request(method, path, try self.request_headers(extra_headers, content_type), body, true)
+        return self.receive_stream(method)
+    }
+
+    fn chunk_writer(self) -> HttpBodyWriter {
+        return HttpBodyWriter { socket: self.socket, remaining: self.socket.limits.body_bytes, keep: true,
+            head_only: false, response_status: 0, done: false }
+    }
+
+    pub fn begin_chunked_request(self, method: String, path: String, content_type: String) -> Result[HttpBodyWriter, HttpErr] {
         try self.socket.check()
-        let headers = try self.request_headers(extra_headers, content_type)
         let parts = split_target(path)
+        let headers = http_trace_request_headers(try self.request_head(content_type) + "\r\nTransfer-Encoding: chunked")
+        let body = Bytes.create() catch { return Err(HttpErr.OutOfMemory) }
+        defer body.destroy()
         let request = HttpRequest { method: method, path: parts.path, query: parts.query, headers: headers, body: body }
-        return self.exchange(try format_http_request_with_connection(request, true), method)
+        let fields = try inspect_headers(headers)
+        try self.socket.send_text(try format_request_head(request, fields, true, self.socket.limits.body_bytes))
+        return Ok(self.chunk_writer())
     }
 
     pub fn request_chunked(self, method: String, path: String, content_type: String,
         chunks: []String) -> Result[HttpResponse, HttpErr] {
-        try self.socket.check()
-        let parts = split_target(path)
-        if !is_token(method) || !valid_target(method, parts.path, parts.query) { return Err(HttpErr.Malformed) }
-        let headers = try self.request_head(content_type)
-        let head = method + " " + path + " HTTP/1.1\r\n" + headers +
-            "\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n"
-        try inspect_headers(headers)
-        return self.exchange(try join_http_chunks(head, try encode_http_chunks(chunks)), method)
+        let mut writer = try self.begin_chunked_request(method, path, content_type)
+        let mut i = 0
+        while i < chunks.len {
+            let bytes = try http_bytes_from_text(chunks[i])
+            defer bytes.destroy()
+            try writer.write_chunk(bytes)
+            i += 1
+        }
+        try writer.finish()
+        return self.receive(method)
     }
 
     pub fn get(self, path: String) -> Result[HttpResponse, HttpErr] {
@@ -355,7 +427,7 @@ impl HttpTestClient {
             headers = headers + "Content-Length: " + fmt_i64(byte_len(body)) + "\r\n"
         }
         let request = HttpRequest {
-            method: method, path: target.path, query: target.query, headers: headers, body: body,
+            method: method, path: target.path, query: target.query, headers: headers, body: http_text_bytes(body),
         }
         if self.router.dyn_routes == None {
             match self.static_handler {

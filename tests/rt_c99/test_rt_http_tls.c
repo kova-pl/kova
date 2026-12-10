@@ -310,6 +310,22 @@ static void reject_frame(const char* bytes, int64_t size, int32_t expected, int6
     close_peers(&peers);
 }
 
+static void test_receive_binary_chunk(void) {
+    const char expected[] = REQUEST_HEAD "Transfer-Encoding: chunked\r\n\r\n"
+                           "3\r\na\0\xff\r\n0\r\n\r\n";
+    const int64_t size = sizeof(expected) - 1;
+    peers_t peers = open_peers();
+    const int64_t wire = open_wire(&peers.server, 0);
+    require(keel_tcp_send_bytes(peers.client, expected, size) == size, "send counted binary chunk");
+    const int64_t count = keel_test_http_frame_length(wire, max_frame, 0);
+    require(count == size, "measure binary chunk frame");
+    const char* frame = keel_http_wire_scan_take(wire, count);
+    require(frame && memcmp(frame, expected, (size_t)count) == 0, "receive counted binary chunk");
+    free((void*)frame);
+    keel_http_wire_destroy(wire);
+    close_peers(&peers);
+}
+
 static void test_rejection(void) {
 #define TE "Transfer-Encoding: chunked\r\n"
 #define CL "Content-Length: 0\r\n"
@@ -320,9 +336,8 @@ static void test_rejection(void) {
     REJECT(REQUEST_HEAD CL CL "\r\n", KEEL_HTTP_MALFORMED);
     REJECT(REQUEST_HEAD TE "\r\ng\r\n", KEEL_HTTP_MALFORMED);
     REJECT(REQUEST_HEAD TE "\r\n1\r\na\n0\r\n\r\n", KEEL_HTTP_MALFORMED);
-    REJECT(REQUEST_HEAD TE "\r\n1\r\n\0\r\n0\r\n\r\n", KEEL_HTTP_MALFORMED);
     REJECT(REQUEST_HEAD TE "\r\n0\r\n" CL "\r\n", KEEL_HTTP_MALFORMED);
-    REJECT(REQUEST_HEAD TE "\r\n100001\r\n", KEEL_HTTP_TOO_LARGE);
+    REJECT(REQUEST_HEAD TE "\r\n200000\r\n", KEEL_HTTP_TOO_LARGE);
     reject_frame(chunked, sizeof(chunked) - 1, KEEL_HTTP_TOO_LARGE, sizeof(chunked) - 2);
     REJECT(REQUEST_HEAD TE "\r\n0\r\n", KEEL_HTTP_INCOMPLETE);
 
@@ -1070,6 +1085,7 @@ int main(void) {
     test_pipelined(chunked);
     test_fragmented_pipeline();
     test_rejection();
+    test_receive_binary_chunk();
     test_send_parts();
     test_send_binary_parts();
     test_known_byte_bounds();

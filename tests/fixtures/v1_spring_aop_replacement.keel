@@ -1,6 +1,6 @@
-import std.http.middleware.{PostRoute, RouteRejection, auth, post, rate_limit}
+import std.http.middleware.{auth, post, rate_limit}
 import std.mem.{ArenaMgr, UnsafeCell}
-import std.resilience.{RetryPolicy, retry_sync}
+import std.resilience.{RetryPolicy, TokenBucket, retry_sync}
 import std.sql.{SqlDb, SqlRuntimeErr, TxGuard, in_tx}
 
 import std.task.{span_id}
@@ -41,25 +41,24 @@ fn create_order(tenant: i64) -> Result[i64, SqlRuntimeErr] {
     return Ok(inserted)
 }
 
-fn route_orders(route: PostRoute, method: String, path: String, role: String) -> i64 {
-    route.admit(method, path, role, 1000000) catch reason {
-        return match reason {
-            RouteRejection.NotFound => 404,
-            RouteRejection.MethodNotAllowed => 405,
-            RouteRejection.Forbidden => 403,
-            RouteRejection.TooManyRequests => 429,
-        }
-    }
+fn run_create_order() -> i64 {
+    let inserted = create_order(7) catch { return 500 }
+    assert_eq(inserted, 1)
+    return 201
+}
+
+fn route_orders(bucket: TokenBucket, method: String, path: String, role: String) -> i64 {
+    if path != "/orders" { return 404 }
+    if method != "POST" { return 405 }
+    if role != "member" { return 403 }
+    if !bucket.allow(1000000) { return 429 }
 
     let request_arena = ArenaMgr.create(65536)
     defer request_arena.destroy()
     with (mem: request_arena) {
         let scratch = UnsafeCell[i64].create(1)
-        let status = span_id().with[i64]("42", || {
-            let inserted = create_order(7) catch { return 500 }
-            assert_eq(inserted, scratch.get())
-            return 201
-        })
+        assert_eq(scratch.get(), 1)
+        let status = span_id().with[i64]("42", run_create_order)
         assert_msg(request_arena.live() > 0, "request scratch belongs to the arena")
         return status
     }
@@ -72,8 +71,7 @@ fn reject_order(tx: TxGuard) -> Result[i64, SqlRuntimeErr] {
 }
 
 fn main() -> i64 {
-    let route = PostRoute.create(post { path: "/orders" }, auth { role: "member" },
-        rate_limit { rps: 500 }, 1)
+    let route = TokenBucket.create(1, 500)
     defer route.destroy()
     assert_eq(route_orders(route, "POST", "/missing", "member"), 404)
     assert_eq(route_orders(route, "GET", "/orders", "member"), 405)

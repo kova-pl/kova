@@ -5,8 +5,8 @@ package std.net
 import std.internal.opaque.{OpaqueHandle}
 
 import std.bytes.{ByteBuffer, Bytes}
-import std.fmt.{StringWriter, FormatWriter}
 import std.sync.{CoMutex}
+import std.internal.rt.{string_base}
 import std.text.scan.{byte_len, byte_slice, find_byte_offset}
 
 // Deliberately not `@unique`: `std.http` stores a listener inside its server
@@ -64,6 +64,46 @@ impl TcpStream {
 
     pub fn recv_bounded(self, max_bytes: i64) -> String {
         return unsafe { keel_tcp_recv_str(self.fd, max_bytes) }
+    }
+
+    // One reader and one writer per connection. Close after a framing error.
+    pub fn send_frame(self, payload: Bytes, max_bytes: i64) -> Result[void, NetErr] {
+        let size = payload.len()
+        if max_bytes < 0 || size > max_bytes || size > net_frame_limit() { return Err(NetErr.FrameTooLarge) }
+        if self.fd < 0 { return Err(NetErr.IoFailed) }
+        let prefix = Bytes.with_capacity(4) catch { return Err(NetErr.OutOfMemory) }
+        defer prefix.destroy()
+        let address = net_bytes_address(prefix)
+        unsafe {
+            ptr_store[u8](address, 0, builtin.truncate[u8](size >> 24))
+            ptr_store[u8](address, 1, builtin.truncate[u8](size >> 16))
+            ptr_store[u8](address, 2, builtin.truncate[u8](size >> 8))
+            ptr_store[u8](address, 3, builtin.truncate[u8](size))
+        }
+        try net_send_all(self.fd, address, 4)
+        return net_send_all(self.fd, net_bytes_address(payload), size)
+    }
+
+    pub fn recv_frame(self, max_bytes: i64) -> Result[Bytes, NetErr] {
+        if max_bytes < 0 { return Err(NetErr.FrameTooLarge) }
+        let prefix = Bytes.with_capacity(4) catch { return Err(NetErr.OutOfMemory) }
+        defer prefix.destroy()
+        try net_recv_exact(self.fd, net_bytes_address(prefix), 4)
+        prefix.set_len(4)
+        let mut length = 0
+        let mut index = 0
+        while index < 4 {
+            length = length * 256 + builtin.to[i64](prefix.at(index) ?? 0)
+            index += 1
+        }
+        if length > max_bytes || length > net_frame_limit() { return Err(NetErr.FrameTooLarge) }
+        let data = Bytes.with_capacity(length) catch { return Err(NetErr.OutOfMemory) }
+        net_recv_exact(self.fd, net_bytes_address(data), length) catch error {
+            data.destroy()
+            return Err(error)
+        }
+        data.set_len(length)
+        return Ok(data)
     }
 
     pub fn close(mut self) -> void {
@@ -154,14 +194,13 @@ pub fn http_parse_status(resp: String) -> Result[i64, NetErr] {
 }
 // Byte-counted socket I/O keeps framing independent of the legacy
 // NUL-terminated recv_bounded API.
-extern "C" fn strrchr(text: String, byte: i32) -> i64
 extern "C" fn memchr(address: i64, byte: i32, count: i64) -> i64
 
 fn net_frame_limit() -> i64 { return 16777216 }
 fn net_chunk_size() -> i64 { return 4096 }
 
-fn net_text_address(text: String, size: i64) -> i64 {
-    return unsafe { strrchr(text, 0) } - size
+fn net_bytes_address(data: Bytes) -> i64 {
+    return builtin.lossy_to[i64](builtin.addr(data.as_mut_ptr()))
 }
 
 fn net_send_all(fd: i64, address: i64, size: i64) -> Result[void, NetErr] {
@@ -186,114 +225,17 @@ fn net_recv_exact(fd: i64, address: i64, size: i64) -> Result[void, NetErr] {
     return Ok(void)
 }
 
-struct NetScratchTag {}
-
-struct NetScratch {
-    handle: OpaqueHandle[NetScratchTag],
-    address: i64,
-    text: String,
-}
-
-impl NetScratch {
-    fn create() -> Result[NetScratch, NetErr] {
-        let handle = unsafe { keel_buf_new() }
-        if handle == 0 { return Err(NetErr.IoFailed) }
-        let padding = "                                                                "
-        let mut filled = 0
-        while filled < net_chunk_size() {
-            unsafe { keel_buf_push_str(handle, padding) }
-            filled += 64
-        }
-        let text = unsafe { keel_buf_as_str(handle) }
-        // The buffer owns one extra byte for the terminator. Its address
-        // remains fixed until close because no builder operation grows it.
-        return Ok(NetScratch { handle: OpaqueHandle[NetScratchTag].from_raw(handle), address: net_text_address(text, filled), text: text })
-    }
-
-    fn close(self) -> void {
-        unsafe { keel_buf_free(self.handle.raw()) }
-    }
-
-    fn terminate(self, count: i64) -> void {
-        unsafe { ptr_store[u8](self.address + count, 0, 0) }
-    }
-
-    fn append_to(self, mut output: StringWriter, size: i64) -> Result[void, NetErr] {
-        if unsafe { memchr(self.address, 0, size) } != 0 { return Err(NetErr.BadFrame) }
-        self.terminate(size)
-        output.write_str(self.text) catch { return Err(NetErr.IoFailed) }
-        return Ok(void)
-    }
-
-    fn length_word(self) -> i64 {
-        // Remember embedded zero bytes before exposing the four octets to
-        // the bootstrap's NUL-terminated byte accessor.
-        let mut zero_mask = 0
-        let mut i = 0
-        while i < 4 {
-            if unsafe { memchr(self.address + i, 0, 1) } != 0 {
-                unsafe { ptr_store[u8](self.address + i, 0, 63) } // ASCII `?`
-                zero_mask |= 1 << i
-            }
-            i += 1
-        }
-        self.terminate(4)
-        let mut value = 0
-        i = 0
-        while i < 4 {
-            let digit = if (zero_mask & (1 << i)) != 0 { 0 } else { unsafe { keel_str_byte_at(self.text, i) } }
-            value = value * 256 + digit
-            i += 1
-        }
-        return value
-    }
-}
-
-// A frame is a four-byte unsigned big-endian length followed by String
-// bytes. Each stream must have at most one reader and one writer. A framing
-// or I/O failure may leave a partial message; discard that connection.
+// Text adapters retained for the compiler's test-host protocol.
 pub fn tcp_send_frame(stream: TcpStream, payload: String, max_frame_bytes: i64) -> Result[void, NetErr] {
-    let size = byte_len(payload)
-    if max_frame_bytes < 0 || size > max_frame_bytes || size > net_frame_limit() {
-        return Err(NetErr.FrameTooLarge)
-    }
-    if stream.fd < 0 { return Err(NetErr.IoFailed) }
-    let prefix = unsafe { keel_buf_new() }
-    if prefix == 0 { return Err(NetErr.IoFailed) }
-    defer { unsafe { keel_buf_free(prefix) } }
-    let address = net_text_address(unsafe { keel_buf_as_str(prefix) }, 0)
-    unsafe {
-        keel_buf_push_byte(prefix, (size >> 24) & 255)
-        keel_buf_push_byte(prefix, (size >> 16) & 255)
-        keel_buf_push_byte(prefix, (size >> 8) & 255)
-        keel_buf_push_byte(prefix, size & 255)
-    }
-    try net_send_all(stream.fd, address, 4)
-    if size > 0 {
-        try net_send_all(stream.fd, net_text_address(payload, size), size)
-    }
-    return Ok(void)
+    let bytes = Bytes.from_str(payload) catch { return Err(NetErr.OutOfMemory) }
+    defer bytes.destroy()
+    return stream.send_frame(bytes, max_frame_bytes)
 }
 
 pub fn tcp_recv_frame(stream: TcpStream, max_frame_bytes: i64) -> Result[String, NetErr] {
-    if max_frame_bytes < 0 { return Err(NetErr.FrameTooLarge) }
-    if stream.fd < 0 { return Err(NetErr.IoFailed) }
-    let scratch = try NetScratch.create()
-    defer scratch.close()
-    try net_recv_exact(stream.fd, scratch.address, 4)
-    let length = scratch.length_word()
-    if length > max_frame_bytes || length > net_frame_limit() { return Err(NetErr.FrameTooLarge) }
-    if length == 0 { return Ok("") }
-    let mut output = StringWriter.create()
-    defer output.close()
-    let mut remaining = length
-    while remaining > 0 {
-        let chunk = if remaining < net_chunk_size() { remaining } else { net_chunk_size() }
-        let received = try net_recv_into(stream.fd, scratch.address, chunk, 0)
-        try scratch.append_to(output, received)
-        remaining -= received
-    }
-    return Ok(output.finish())
+    let bytes = try stream.recv_frame(max_frame_bytes)
+    defer bytes.destroy()
+    return Ok(bytes.to_str() catch { return Err(NetErr.BadFrame) })
 }
 
 pub fn tcp_send_line(stream: TcpStream, line: String, max_line_bytes: i64) -> Result[void, NetErr] {
@@ -306,9 +248,9 @@ pub fn tcp_send_line(stream: TcpStream, line: String, max_line_bytes: i64) -> Re
     }
     if stream.fd < 0 { return Err(NetErr.IoFailed) }
     if size > 0 {
-        try net_send_all(stream.fd, net_text_address(line, size), size)
+        try net_send_all(stream.fd, string_base(line), size)
     }
-    return net_send_all(stream.fd, net_text_address("\n", 1), 1)
+    return net_send_all(stream.fd, string_base("\n"), 1)
 }
 
 // Read a single LF or CRLF line, leaving bytes from the next line queued.
@@ -316,26 +258,28 @@ pub fn tcp_recv_line(stream: TcpStream, max_line_bytes: i64) -> Result[String, N
     if max_line_bytes < 0 { return Err(NetErr.FrameTooLarge) }
     if stream.fd < 0 { return Err(NetErr.IoFailed) }
     let bound = if max_line_bytes < net_frame_limit() { max_line_bytes } else { net_frame_limit() }
-    let scratch = try NetScratch.create()
-    defer scratch.close()
-    let mut text = StringWriter.create()
-    defer text.close()
+    let scratch = Bytes.with_capacity(net_chunk_size()) catch { return Err(NetErr.OutOfMemory) }
+    defer scratch.destroy()
+    let address = net_bytes_address(scratch)
+    let text = Bytes.create() catch { return Err(NetErr.OutOfMemory) }
+    defer text.destroy()
     let mut size = 0
     while true {
         let remaining = bound + 2 - size
         let peek_size = if remaining < net_chunk_size() { remaining } else { net_chunk_size() }
-        let peeked = try net_recv_into(stream.fd, scratch.address, peek_size, 1)
-        let delimiter = unsafe { memchr(scratch.address, 10, peeked) }
-        let payload = if delimiter != 0 { delimiter - scratch.address } else { peeked }
+        let peeked = try net_recv_into(stream.fd, address, peek_size, 1)
+        let delimiter = unsafe { memchr(address, 10, peeked) }
+        let payload = if delimiter != 0 { delimiter - address } else { peeked }
         if size + payload > bound + 1 { return Err(NetErr.FrameTooLarge) }
         let take = if delimiter != 0 { payload + 1 } else { payload }
-        try net_recv_exact(stream.fd, scratch.address, take)
+        try net_recv_exact(stream.fd, address, take)
         if payload > 0 {
-            try scratch.append_to(text, payload)
+            scratch.set_len(payload)
+            text.append_bytes(scratch) catch { return Err(NetErr.OutOfMemory) }
             size += payload
         }
         if delimiter != 0 {
-            let line = text.finish()
+            let line = text.to_str() catch { return Err(NetErr.BadFrame) }
             let end = if size > 0 && byte_slice(line, size - 1, size) == "\r" { size - 1 } else { size }
             if end > bound { return Err(NetErr.FrameTooLarge) }
             return Ok(if end == size { line } else { byte_slice(line, 0, end) })
