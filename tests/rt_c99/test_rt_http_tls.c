@@ -920,9 +920,18 @@ static void test_prepared_tls(const certs_t* certs) {
     require(keel_tls_server_config_create(certs->cert, certs->key, NULL, KEEL_TLS_VERSION_1_3,
                                            alpn) == KEEL_TLS_BAD_CONFIG, "reject truncated ALPN list");
     keel_bytes_commit(alpn, sizeof(protocols) - 1);
+
+    char parked_key[PATH_CAPACITY];
+    scratch_path(parked_key, sizeof(parked_key), "retry.key");
+    require(rename(certs->key, parked_key) == 0, "hide key for failed config construction");
+    const int64_t missing_key = keel_tls_server_config_create(certs->cert, certs->key, NULL,
+                                                               KEEL_TLS_VERSION_1_3, alpn);
+    require(rename(parked_key, certs->key) == 0, "restore key for config retry");
+    require(missing_key == KEEL_TLS_BAD_CONFIG, "reject missing private key after loading certificate");
+
     const int64_t server = keel_tls_server_config_create(certs->cert, certs->key, NULL,
                                                           KEEL_TLS_VERSION_1_3, alpn);
-    require(server > 0, "retry server config with valid ALPN");
+    require(server > 0, "retry server config after restoring its key");
     memcpy(keel_bytes_data(alpn), offered, sizeof(offered) - 1);
     const int64_t client = keel_tls_client_config_create("localhost", certs->ca, NULL, NULL,
                                                           KEEL_TLS_VERSION_1_3, alpn);
