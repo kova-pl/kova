@@ -62,6 +62,42 @@ pub struct Logger {
     source: dyn LogContextSource,
 }
 
+struct ContextLayout {
+    layout: dyn LogLayout,
+    source: dyn LogContextSource,
+}
+
+impl LogLayout for ContextLayout {
+    fn write_record(self, record: LogRecord, sink: dyn LogSink) -> Result[void, LogErr] {
+        let fields = record.fields
+        let mut inherited = scoped_log_fields()
+        defer inherited.destroy()
+        let mut overlay = LogFields.empty()
+        defer overlay.destroy()
+        let mut index = 0
+        while let Some(entry) = inherited.entry_at(index) {
+            if fields.get(entry.key).is_none() {
+                assert(overlay.set(entry.key, entry.value))
+            }
+            index += 1
+        }
+        if let Some(current) = self.source.current() {
+            if current.trace_id != "" && fields.get("trace_id").is_none() {
+                let _ = overlay.set_if_absent("trace_id", LogValue.Text(current.trace_id))
+            }
+            if current.span_id != "" && fields.get("span_id").is_none() {
+                let _ = overlay.set_if_absent("span_id", LogValue.Text(current.span_id))
+            }
+        }
+        if let Some(request) = request_id().get() {
+            if fields.get("request_id").is_none() {
+                let _ = overlay.set_if_absent("request_id", LogValue.Text(request))
+            }
+        }
+        return self.layout.write_record(record.with_overlay(overlay), sink)
+    }
+}
+
 impl Logger {
     // The logger takes ownership of filter and registry copies. Destroy the
     // logger once after emission; the sink remains owned by its creator.
@@ -102,43 +138,19 @@ impl Logger {
         return self.registry.lookup_count()
     }
 
-    // The caller has already passed `enabled`. Context is read exactly once,
-    // and explicit fields win over automatic correlation fields without
-    // mutating the caller's field storage.
+    // The caller has already passed `enabled`. Read context once for each
+    // admitted record. Explicit fields win without mutating caller storage.
     pub fn emit_enabled(mut self, level: LogLevel, callsite: Callsite,
-        message: String, mut fields: LogFields) -> Result[void, LoggerErr] {
+        message: String, fields: LogFields) -> Result[void, LoggerErr] {
         let Some(target) = self.registry.lookup(callsite) else { return Err(LoggerErr.UnknownCallsite) }
-        let mut inherited = scoped_log_fields()
-        defer inherited.destroy()
-        let mut overlay = LogFields.empty()
-        defer overlay.destroy()
-        let mut index = 0
-        while let Some(entry) = inherited.entry_at(index) {
-            if fields.get(entry.key).is_none() {
-                assert(overlay.set(entry.key, entry.value))
-            }
-            index += 1
-        }
-        if let Some(current) = self.source.current() {
-            if current.trace_id != "" && fields.get("trace_id").is_none() {
-                let _ = overlay.set_if_absent("trace_id", LogValue.Text(current.trace_id))
-            }
-            if current.span_id != "" && fields.get("span_id").is_none() {
-                let _ = overlay.set_if_absent("span_id", LogValue.Text(current.span_id))
-            }
-        }
-        if let Some(request) = request_id().get() {
-            if fields.get("request_id").is_none() {
-                let _ = overlay.set_if_absent("request_id", LogValue.Text(request))
-            }
-        }
-        let record = LogRecord.create(level, target, callsite.id, message, fields).with_overlay(overlay)
+        let record = LogRecord.create(level, target, callsite.id, message, fields)
+        let layout = ContextLayout { layout: self.layout, source: self.source }
         let written = if let Some(queue) = self.owned_stream {
-            queue.write_record(self.layout, record)
+            queue.write_record(layout, record)
         } else {
             match self.sink.delivery() {
-                LogDelivery.Queued(queue) => queue.write_record(self.layout, record),
-                _ => self.layout.write_record(record, self.sink),
+                LogDelivery.Queued(queue) => queue.write_record(layout, record),
+                _ => layout.write_record(record, self.sink),
             }
         }
         let result: Result[void, LoggerErr] = match written {
