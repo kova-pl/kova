@@ -2262,6 +2262,26 @@ add_test(NAME kova_bc01_package_conformance
             "${_keel_public_exe}")
 set_tests_properties(kova_bc01_package_conformance PROPERTIES TIMEOUT 240)
 
+add_test(NAME kova_effect_report_cli
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_effect_report_cli.py"
+            "${_keel_public_exe}")
+set_tests_properties(kova_effect_report_cli PROPERTIES TIMEOUT 180)
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(kova_flight_recorder_tests runtime/obs/tests/flight_recorder_test.c)
+    set_target_properties(kova_flight_recorder_tests PROPERTIES C_STANDARD 11)
+    target_include_directories(kova_flight_recorder_tests PRIVATE runtime/abi/include runtime/native)
+    target_link_libraries(kova_flight_recorder_tests PRIVATE Threads::Threads)
+    keel_enable_warnings(kova_flight_recorder_tests)
+    add_test(NAME kova_flight_recorder_tests COMMAND kova_flight_recorder_tests)
+    set_tests_properties(kova_flight_recorder_tests PROPERTIES TIMEOUT 30)
+
+    add_test(NAME kova_comutex_postmortem
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_comutex_postmortem.py"
+                "${_keel_public_exe}" "${CMAKE_C_COMPILER}")
+    set_tests_properties(kova_comutex_postmortem PROPERTIES TIMEOUT 180)
+endif()
+
 add_test(NAME kova_stage1_check_snapshot
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stage1_check_snapshot.py"
             "${_keel_public_exe}" "${_keel_stage1_test_exe}")
@@ -2372,6 +2392,7 @@ foreach(_fixture IN ITEMS
     rt_coro_stack_carrier
     rt_sched_steal_timer_park
     rt_sync_mutex_sem_channel
+    sync_guard_short_circuit
     rt_wait_core_races
     rt_io_sys_poller_token
     rt_io_reactor_orphan_sched

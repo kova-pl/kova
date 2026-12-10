@@ -2742,7 +2742,9 @@ fn parse_unary(st: CompilerState) -> String {
             report_error_at(st, pos, "E0202", "unary `-` requires a numeric operand")
             set_last_ty(st, -1)
         }
-        return "(un " + op + " " + inner + ")"
+        let result: String = "(un " + op + " " + inner + ")"
+        if kind == 33 { flow_boolean_not(st, inner, result) }
+        return result
     }
     return parse_postfix(st)
 }
@@ -2843,12 +2845,37 @@ fn parse_binary_tail(st: CompilerState, min_prec: i64, initial: String) -> Strin
             }
             let short_circuit: bool = kind == 15 || kind == 16
             let previous_inline: i64 = read_state_cell(st.inline_mode)
-            if short_circuit { write_state_cell(st.inline_mode, 1) }
+            let mut skipped: i64 = 0
+            if short_circuit {
+                let other: i64 = flow_split(st, lhs)
+                if str_eq(token_text(st, pos), "||") {
+                    skipped = flow_current(st)
+                    flow_select(st, other)
+                } else {
+                    skipped = other
+                }
+                write_state_cell(st.inline_mode, 1)
+            }
             let rhs: String = parse_binary(st, prec + 1)
-            if short_circuit { write_state_cell(st.inline_mode, previous_inline) }
+            let mut true_exit: i64 = -1
+            let mut false_exit: i64 = -1
+            if short_circuit {
+                false_exit = flow_split(st, rhs)
+                true_exit = flow_current(st)
+                if kind == 16 {
+                    flow_join(st, skipped)
+                    true_exit = flow_current(st)
+                } else {
+                    flow_select(st, false_exit)
+                    flow_join(st, skipped)
+                    false_exit = flow_current(st)
+                }
+                write_state_cell(st.inline_mode, previous_inline)
+            }
             write_state_cell(st.expected_expr_ty, expected)
             let prelude: String = end_capture(st, previous)
             lhs = combine_binary(st, pos, kind, lhs, left_ty, rhs, prelude)
+            if short_circuit { flow_boolean_result(st, lhs, true_exit, false_exit) }
         }
         left_ty = get_last_ty(st)
     }

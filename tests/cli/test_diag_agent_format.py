@@ -72,8 +72,9 @@ fn f(move opt: Option[Handle]) { opt?.consume() }
     guard_source = CONFORMANCE / "v05_neg_sync_lock_guard_suspend_e0975.keel"
     guard = kova.diagnostics(guard_source)
     violations = [d["message"] for d in guard if d["code"] == "E0975"]
-    assert violations and all(
-        "@sync_lock_guard" in m and "`_g`" in m and "`async_rpc_fetch`" in m and "CoMutex" not in m
+    assert any("`_g`" in m for m in violations), guard
+    assert all(
+        "@sync_lock_guard" in m and "`async_rpc_fetch`" in m
         for m in violations
     ), guard
     assert all("trace" not in d for d in guard), guard

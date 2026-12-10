@@ -21,8 +21,19 @@ enum {
 
 #if defined(__linux__)
 #include "carrier_heartbeat.h"
+#include "keel/runtime/rt_sync.h"
 
 void keel_obs_flight_start(void);
+bool keel_obs_flight_lock_wait(const keel_mutex_holder64_t* lock, uint64_t waiter, uint32_t site,
+                               uint64_t* owner);
+bool keel_obs_flight_lock_tracking(void);
+typedef enum {
+    KEEL_FLIGHT_MUTEX_ACQUIRE,
+    KEEL_FLIGHT_MUTEX_WAIT,
+    KEEL_FLIGHT_MUTEX_RETIRE,
+    KEEL_FLIGHT_MUTEX_RELEASE,
+} keel_flight_mutex_action_t;
+void keel_obs_flight_comutex(const void* lock, uint64_t task, keel_flight_mutex_action_t action);
 void keel_obs_record_err_site(uint32_t site_id);
 
 typedef struct {
@@ -100,7 +111,10 @@ static inline const keel_obs_shm_header_t* keel_flight_map_readonly(const char* 
     close(fd);
     if (hdr == MAP_FAILED) return NULL;
     if (__atomic_load_n(&hdr->magic, __ATOMIC_ACQUIRE) == KEEL_OBS_SHM_MAGIC &&
-        hdr->version == 1u && hdr->capacity_slots == KEEL_OBS_SHM_EVENT_SLOTS &&
+        (hdr->version == KEEL_OBS_SHM_VERSION_V1 || hdr->version == KEEL_OBS_SHM_VERSION_V2) &&
+        hdr->boot.magic == KEEL_BOOT_CONTRACT_MAGIC_V1 &&
+        hdr->boot.header_bytes == sizeof(hdr->boot) &&
+        hdr->capacity_slots == KEEL_OBS_SHM_EVENT_SLOTS &&
         hdr->recovery_class == KEEL_OBS_RECOVERY_POSTMORTEM_SHM &&
         hdr->boot.shm_mapped_bytes == *bytes)
         return hdr;
