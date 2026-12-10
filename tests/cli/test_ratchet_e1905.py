@@ -40,6 +40,16 @@ fn green_case() {}
 @test("pending case", todo: "pending implementation")
 fn pending_case() { assert(false) }
 
+@cfg(target_os: "linux", pointer_width: 64)
+@test
+fn target_case() {}
+
+@cfg(target_os: "macos", pointer_width: 64)
+@test
+fn target_case() {}
+
+test "legacy case" { assert(true) }
+
 @requires(x >= 0)
 @ensures(result >= 0 && result <= 10)
 fn bounded(x: i64) -> i64 { return x }
@@ -133,10 +143,23 @@ def check_ratchet(compiler, directory, environment):
     removed = BASE.replace('@test("deleted case")\nfn deleted_case() {}\n', "")
     degraded = BASE.replace('@test("green case")', '@test("green case", todo: "known failure")')
     extra_unsafe = "\n@unsafe\nfn example_escape() {}\n"
+    linux_cfg = '@cfg(target_os: "linux", pointer_width: 64)'
     for change, evidence in (
         (removed, "deleted_case"),
         (BASE.replace("fn deleted_case", "fn renamed_case"), "deleted_case"),
         (degraded, "downgraded green"),
+        (BASE.replace('@test("green case")', '@cfg(target_os: "linux")\n@test("green case")'),
+         "narrowed @cfg target coverage for @test fn ratchet_fixture::green_case"),
+        (BASE.replace(linux_cfg, '@cfg(target_os: "linux", pointer_width: 64, target_arch: "aarch64")'),
+         "narrowed @cfg target coverage for @test fn ratchet_fixture::target_case"),
+        (BASE.replace(linux_cfg + "\n@test\nfn target_case() {}\n", ""),
+         "narrowed @cfg target coverage for @test fn ratchet_fixture::target_case"),
+        (BASE.replace('test "legacy case" { assert(true) }\n', ""),
+         'removed or renamed test ratchet_fixture::"legacy case"'),
+        (BASE.replace('test "legacy case" { assert(true) }', 'test "renamed legacy" { assert(true) }'),
+         'removed or renamed test ratchet_fixture::"legacy case"'),
+        (BASE.replace('test "legacy case"', '@cfg(target_os: "linux")\ntest "legacy case"'),
+         'narrowed @cfg target coverage for test ratchet_fixture::"legacy case"'),
         (BASE.replace("@ensures(result >= 0 && result <= 10)\n", ""), "@ensures"),
         (BASE.replace(" && result <= 10", ""), "@ensures"),
         (BASE.replace("fn bounded(x: i64) -> i64 { return x }", "fn renamed_bounded(x: i64) -> i64 { return x }"),
@@ -174,6 +197,10 @@ def check_ratchet(compiler, directory, environment):
     check(*explicit, expected="net increase in unsafe")
     new_test.unlink()
     source.write_text(BASE.replace("result <= 10", "result <= 10 && result != 5"))
+    check(*explicit)
+    source.write_text(BASE.replace(linux_cfg, '@cfg(pointer_width = 64)\n@cfg(target_os: "linux")'))
+    check(*explicit)
+    source.write_text(BASE.replace(linux_cfg, '@cfg(target_os: "linux")'))
     check(*explicit)
 
     source.write_text(degraded)

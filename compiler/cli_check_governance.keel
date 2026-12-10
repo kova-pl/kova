@@ -127,25 +127,30 @@ fn governance_base(dir: String, ref: String, exact: bool) -> Result[GovernanceBa
 
 struct GovContract { subject: String, annotation: String, predicate: String, }
 struct GovEscapes { unsafe_count: i64, allow_count: i64, }
+struct GovTest { todo: bool, targets: HashSet[String], }
 struct GovSource {
-    declarations: HashMap[String, i64],
+    tests: HashMap[String, Vec[GovTest]],
     contracts: Vec[GovContract],
     acknowledgements: HashSet[String],
     escapes: GovEscapes,
 }
 
 fn gov_source_destroy(source: GovSource) {
-    let declarations = source.declarations
+    let tests = source.tests
     let contracts = source.contracts
     let acknowledgements = source.acknowledgements
-    declarations.destroy()
+    for entry in tests {
+        let variants = entry.value
+        for variant in variants {
+            let targets = variant.targets
+            targets.destroy()
+        }
+        variants.destroy()
+    }
+    tests.destroy()
     contracts.destroy()
     acknowledgements.destroy()
 }
-
-const GOV_PRODUCTION: i64 = 0
-const GOV_GREEN: i64 = 1
-const GOV_TODO: i64 = 2
 
 fn gov_token(st: CompilerState, pos: i64) -> i64 { return ivec_get(st.tok_kinds, pos) }
 
@@ -202,18 +207,38 @@ fn gov_contract_terms(st: CompilerState, contracts: Vec[GovContract], subject: S
     }
 }
 
+fn gov_record_test(st: CompilerState, source: GovSource, subject: String, todo: bool, records: Vec[i64]) {
+    let targets = HashSet[String].create()
+    for entry in records {
+        if annotation_name(entry) != "cfg" { continue }
+        let mut pos = ivec_get(entry, 1)
+        let end = ivec_get(entry, 2)
+        // cfg_matches combines each key/value pair with AND. Keep the
+        // predicates independent of order, punctuation, and annotation grouping.
+        while pos + 2 < end {
+            let term = token_text(st, pos) + ":" + gov_token_key(st, pos + 2, pos + 3)
+            let _added = targets.insert(term)
+            pos += 4
+        }
+    }
+    let variants = source.tests.get(subject) ?? {
+        let first = Vec[GovTest].new()
+        let _inserted = source.tests.upsert(subject, first)
+        first
+    }
+    variants.push(GovTest { todo: todo, targets: targets })
+}
+
 fn gov_record_declaration(st: CompilerState, source: GovSource, subject: String, fn_decl: bool, records: Vec[i64]) {
-    let mut test = GOV_PRODUCTION
     for entry in records {
         let annotation = annotation_name(entry)
         if fn_decl && annotation == "test" {
-            test = if test_todo_reason(st, entry) == "" { GOV_GREEN } else { GOV_TODO }
+            gov_record_test(st, source, "@test " + subject, test_todo_reason(st, entry) != "", records)
         }
         if annotation == "requires" || annotation == "ensures" || annotation == "invariant" {
             gov_contract_terms(st, source.contracts, subject, annotation, ivec_get(entry, 1), ivec_get(entry, 2))
         }
     }
-    let _previous = source.declarations.upsert(subject, test)
 }
 
 // Only declaration scopes are traversed. Bodies can contain statement
@@ -255,6 +280,13 @@ fn gov_collect_declarations(st: CompilerState, source: GovSource, owner: String)
             if kind == "trait" { gov_collect_members(st, source, scope, start) }
         } else if consume_kw(st, "impl") {
             gov_collect_members(st, source, scope, start)
+        } else if owner == "" && at_kw(st, "test") && peek_kind_at(st, 1) == TOK_STR {
+            advance(st)
+            let subject = "test " + scope + "\"" + peek_text(st) + "\""
+            advance(st)
+            if peek_kind(st) == TOK_LBRACE && skip_braced_body(st) {
+                gov_record_test(st, source, subject, false, records)
+            }
         } else if peek_kind(st) == TOK_LBRACE {
             let _body = skip_braced_body(st)
         } else {
@@ -285,7 +317,7 @@ fn gov_collect_members(st: CompilerState, source: GovSource, owner: String, star
 }
 
 fn gov_source(text: String, path: String) -> GovSource {
-    let mut source = GovSource { declarations: HashMap[String, i64].new(), contracts: Vec[GovContract].new(),
+    let mut source = GovSource { tests: HashMap[String, Vec[GovTest]].new(), contracts: Vec[GovContract].new(),
         acknowledgements: HashSet[String].create(), escapes: GovEscapes { unsafe_count: 0, allow_count: 0 } }
     if text == "" { return source }
     let st = st_new(false)
@@ -319,16 +351,37 @@ fn gov_source(text: String, path: String) -> GovSource {
     return source
 }
 
+fn gov_targets_cover(before: HashSet[String], after: HashSet[String]) -> bool {
+    for predicate in after {
+        if !before.contains(predicate) { return false }
+    }
+    return true
+}
+
+fn gov_compare_test_variants(path: String, subject: String, before: Vec[GovTest], after: Vec[GovTest],
+    findings: Vec[HpsGovFinding]) {
+    for previous in before {
+        let mut covered = false
+        let mut retained = false
+        for candidate in after {
+            if !gov_targets_cover(previous.targets, candidate.targets) { continue }
+            covered = true
+            if previous.todo || !candidate.todo { retained = true; break }
+        }
+        if retained { continue }
+        let message = if covered { "downgraded green " + subject + " to todo:" }
+            else { "narrowed @cfg target coverage for " + subject }
+        hps_gov_finding(findings, "E1905", path, message)
+        return
+    }
+}
+
 fn gov_compare(path: String, before: GovSource, after: GovSource, findings: Vec[HpsGovFinding]) {
-    for declaration in before.declarations {
-        let subject = declaration.key
-        let old = declaration.value
-        if old == GOV_PRODUCTION { continue }
-        let current = after.declarations.get(subject) ?? { GOV_PRODUCTION }
-        if current == GOV_PRODUCTION {
-            hps_gov_finding(findings, "E1905", path, "removed or renamed @test " + subject)
-        } else if old == GOV_GREEN && current == GOV_TODO {
-            hps_gov_finding(findings, "E1905", path, "downgraded green @test " + subject + " to todo:")
+    for entry in before.tests {
+        if let Some(current) = after.tests.get(entry.key) {
+            gov_compare_test_variants(path, entry.key, entry.value, current, findings)
+        } else {
+            hps_gov_finding(findings, "E1905", path, "removed or renamed " + entry.key)
         }
     }
     for old in before.contracts {
