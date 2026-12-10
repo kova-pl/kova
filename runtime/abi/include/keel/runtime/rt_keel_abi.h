@@ -34,6 +34,7 @@ int64_t keel_vthread_offload_cpu(int64_t manager, keel_cpu_entry_fn_t entry, int
  * Both compilers emit keel_fn_keel_vthread_entry for that definition. The
  * caller must keep any resources referenced by arg alive until tasks drain. */
 int64_t keel_vthread_spawn_dispatch(int64_t manager, int64_t entry, int64_t arg);
+void keel_vthread_call_entry(int64_t entry, int64_t arg);
 int64_t keel_vthread_spawn_native(int64_t manager, keel_coro_fn_t fn, void* arg);
 /* Tier 4 spawn: drives an LLVM switched-resume coroutine on the
  * manager's stackless scheduler. Returns a KEEL_SPAWN_* status. */

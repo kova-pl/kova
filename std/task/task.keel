@@ -7,14 +7,13 @@ import local
 import std.collections.{Vec}
 import std.err.{AnyError}
 import std.internal.opaque.{OpaqueHandle}
-import std.mem.{__alloc_state, __free_state}
-import std.internal.sync.{CoMutex}
+import std.mem.{__alloc_state, __free_state, keel_sync_resource_lock, keel_sync_resource_unlock}
 import std.internal.task.{is_canceled, is_cancelled}
 
 extern "C" fn keel_vthread_isolated_create(workers: i64, max_tasks: i64) -> i64
 extern "C" fn keel_vthread_local_create(max_tasks: i64) -> i64
 extern "C" fn keel_vthread_spawn_dispatch(manager: i64, entry: i64, arg: i64) -> i64
-extern "C" fn keel_fn_keel_vthread_entry(entry: i64, arg: i64) -> void
+extern "C" fn keel_vthread_call_entry(entry: i64, arg: i64) -> void
 extern "C" fn keel_vthread_join(manager: i64, deadline_ns: i64) -> i64
 extern "C" fn keel_vthread_spawned(manager: i64) -> i64
 extern "C" fn keel_vthread_completed(manager: i64) -> i64
@@ -250,7 +249,6 @@ fn limit_store(address: i64, state: LimitState) -> void {
 // entry returns, independently of when the caller joins the manager.
 pub struct LimitMgr {
     inner: TaskMgr,
-    gate: CoMutex,
     state: OpaqueHandle[LimitState],
 }
 
@@ -266,24 +264,28 @@ impl LimitMgr {
             inflight: 0,
             max_concurrent: limit,
         })
-        return LimitMgr { inner: inner, gate: CoMutex.create(), state: OpaqueHandle[LimitState].from_raw(address) }
+        return LimitMgr { inner: inner, state: OpaqueHandle[LimitState].from_raw(address) }
+    }
+
+    fn lock(self) -> i64 {
+        return unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](self.state.raw())) }
     }
 
     pub fn admitted_count(self) -> i64 {
-        self.gate.lock()
-        defer self.gate.unlock()
+        let gate = self.lock()
+        defer { unsafe { keel_sync_resource_unlock(gate) } }
         return limit_state(self.state.raw()).admitted
     }
 
     pub fn rejected_count(self) -> i64 {
-        self.gate.lock()
-        defer self.gate.unlock()
+        let gate = self.lock()
+        defer { unsafe { keel_sync_resource_unlock(gate) } }
         return limit_state(self.state.raw()).rejected
     }
 
     pub fn max_concurrent(self) -> i64 {
-        self.gate.lock()
-        defer self.gate.unlock()
+        let gate = self.lock()
+        defer { unsafe { keel_sync_resource_unlock(gate) } }
         return limit_state(self.state.raw()).max_concurrent
     }
 
@@ -292,16 +294,14 @@ impl LimitMgr {
     }
 
     pub fn destroy(self) -> void {
-        let gate = self.gate
         let state = self.state.raw()
         self.inner.destroy()
-        gate.destroy()
         __free_state(state)
     }
 
     fn release_slot(self) -> void {
-        self.gate.lock()
-        defer self.gate.unlock()
+        let gate = self.lock()
+        defer { unsafe { keel_sync_resource_unlock(gate) } }
         let mut state = limit_state(self.state.raw())
         state.inflight -= 1
         limit_store(self.state.raw(), state)
@@ -310,27 +310,27 @@ impl LimitMgr {
 
 impl TaskManager for LimitMgr {
     pub fn spawn_entry(self, entry: i64, arg: i64) -> Result[void, SpawnErr] {
-        self.gate.lock()
+        let gate = self.lock()
         let mut state = limit_state(self.state.raw())
         if state.inflight >= state.max_concurrent {
             state.rejected += 1
             limit_store(self.state.raw(), state)
-            self.gate.unlock()
+            unsafe { keel_sync_resource_unlock(gate) }
             return Err(SpawnErr.Overloaded)
         }
         state.inflight += 1
         limit_store(self.state.raw(), state)
-        self.gate.unlock()
+        unsafe { keel_sync_resource_unlock(gate) }
 
         self.inner.spawn(move || {
             defer self.release_slot()
-            unsafe { keel_fn_keel_vthread_entry(entry, arg) }
+            unsafe { keel_vthread_call_entry(entry, arg) }
         }) catch error {
             self.release_slot()
             return Err(error)
         }
-        self.gate.lock()
-        defer self.gate.unlock()
+        let completion_gate = self.lock()
+        defer { unsafe { keel_sync_resource_unlock(completion_gate) } }
         let mut admitted = limit_state(self.state.raw())
         admitted.admitted += 1
         limit_store(self.state.raw(), admitted)
@@ -342,8 +342,8 @@ impl TaskManager for LimitMgr {
     }
 
     pub fn active_count(self) -> i64 {
-        self.gate.lock()
-        defer self.gate.unlock()
+        let gate = self.lock()
+        defer { unsafe { keel_sync_resource_unlock(gate) } }
         return limit_state(self.state.raw()).inflight
     }
 }

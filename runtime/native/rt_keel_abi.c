@@ -408,6 +408,10 @@ void KEEL_ENTRY_FALLBACK(int64_t entry, int64_t arg) {
 }
 #undef KEEL_ENTRY_FALLBACK
 
+void keel_vthread_call_entry(int64_t entry, int64_t arg) {
+    keel_fn_keel_vthread_entry(entry, arg);
+}
+
 typedef struct {
     int64_t entry;
     int64_t arg;
