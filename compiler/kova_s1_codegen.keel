@@ -12,7 +12,7 @@ import host_obs_cli
 import host_hotpatch_uds
 import host_driver_tools
 import host_test_runner.{
-    TEST_IMAGE_ROOT_ENV, TestBatchDecision, TestBatchPlan, TestBatchStaging,
+    TEST_IMAGE_ROOT_ENV, TEST_BATCH_AGGREGATE_ENV, TestTodoCase, TestBatchDecision, TestBatchPlan, TestBatchStaging,
     host_test_batch_probe, host_test_batch_plan, host_test_cached_image, host_test_image_path,
     host_test_ensure_parent, host_test_host_enabled, host_test_record_image, host_test_stage_batch,
 }
@@ -129,7 +129,7 @@ fn stage1_check_target(input: String, project: i64, opts: CliOptions, timings: i
         let mut check_options = opts
         check_options.check_diagnostics = Some(diagnosed)
         if opts.json_diagnostics { check_options.check_capture = Some(capture) }
-        let kir = compile_input(input, project, false, check_options, timings, 0, 0, !opts.json_diagnostics)
+        let kir = compile_input(input, project, false, check_options, timings, 0, 0, !opts.json_diagnostics, None)
         if opts.json_diagnostics {
             let diagnostic = capture.get(0) ?? "null"
             let status = if kir == "" { "1" } else { "0" }
@@ -151,8 +151,10 @@ fn stage1_check_target(input: String, project: i64, opts: CliOptions, timings: i
 }
 
 fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions, timings: i64,
-                 cache_open: i64, patch_diagnostics: i64, check_result_only: bool) -> String {
+                 cache_open: i64, patch_diagnostics: i64, check_result_only: bool,
+                 todos: Option[Vec[TestTodoCase]]) -> String {
     let mut st: CompilerState = st_new(testing)
+    if let Some(cases) = todos { st.test_todos.destroy(); st.test_todos = cases }
     st.check_diagnostics = opts.check_diagnostics
     st.frontend = opts.frontend
     let retain_locations = read_state_cell(st.emit_kir_locs) != 0
@@ -222,7 +224,7 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
             unsafe { keel_eprintln("[frontend-cache] partial frontend failed " + diagnostic_json(st, in_path)) }
         }
         unsafe { host_frontend_disable_patch(opts.frontend) }
-        return compile_input(in_path, project, testing, opts, timings, cache_open, 0, false)
+        return compile_input(in_path, project, testing, opts, timings, cache_open, 0, false, todos)
     }
     if opts.emit_sema_json {
         println(semantic_snapshot(st, opts.syntax_only))
@@ -242,7 +244,7 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
             let patched = unsafe { host_frontend_patch(opts.frontend, kir, changed_meta) }
             if patched == 0 {
                 unsafe { host_frontend_disable_patch(opts.frontend) }
-                return compile_input(in_path, project, testing, opts, timings, cache_open, 0, false)
+                return compile_input(in_path, project, testing, opts, timings, cache_open, 0, false, todos)
             }
             let mut diagnostics = patch_diagnostics
             if emit_success_json {
@@ -250,7 +252,7 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
                 append_snapshot_diagnostics(st, true, diagnostics)
             }
             if patched == 2 {
-                return compile_input(in_path, project, testing, opts, timings, cache_open, diagnostics, false)
+                return compile_input(in_path, project, testing, opts, timings, cache_open, diagnostics, false, todos)
             }
             if emit_success_json {
                 println(diagnostic_envelope(in_path, 0, "[" + bmeta_join(diagnostics, ",") + "]"))
@@ -417,10 +419,14 @@ fn compile_target_with_backend(command: String, mut opts: CliOptions, project: i
             else { host_frontend_begin_exact(opts.frontend, project, key) }
     }
     let cache_mode = if cache_open != 0 { unsafe { host_frontend_mode(opts.frontend) } } else { 0 }
+    let todos = Vec[TestTodoCase].new()
+    defer todos.destroy()
     let kir = if cache_mode == 1 { unsafe { host_frontend_kir(opts.frontend) } }
-        else { compile_input(input, project, testing, opts, timings, cache_open, 0, false) }
+        else { compile_input(input, project, testing, opts, timings, cache_open, 0, false, Some(todos)) }
     if str_eq(kir, "") { return 1 }
     if opts.syntax_only { return 0 }
+    // The aggregate caller retries per input if any imported test requires isolation.
+    if !todos.is_empty() && unsafe { keel_env_get(TEST_BATCH_AGGREGATE_ENV) } == "1" { return 1 }
     // compile_input verifies fresh KIR before stripping location comments.
     // Cache hits, spliced programs and appended Wasm contracts need their
     // final form verified here.
@@ -597,7 +603,7 @@ fn compile_target_with_backend(command: String, mut opts: CliOptions, project: i
         if opts.sanitize_mem { unsafe { keel_rt_set_env("KEEL_SANITIZE_MEM", "1") } }
         if testing {
             rc = unsafe { host_run_test(executable, cwd, flag(opts.test_sim),
-                opts.test_seed, flag(opts.test_shrink), opts.track_alloc, flag(opts.sanitize_quarantine)) }
+                opts.test_seed, flag(opts.test_shrink), opts.track_alloc, flag(opts.sanitize_quarantine), Some(todos)) }
         } else {
             rc = unsafe { host_run_inherited(executable, opts.args_start, cwd) }
         }
@@ -665,7 +671,7 @@ fn stage1_build_artifact(parent: Option[HfcScope], input: String, project: i64, 
         frontend.gc_queue = hfc_gc_queue(parent)
         let mut options = opts
         options.frontend = Some(frontend)
-        return compile_input(input, project, testing != 0, options, 0, 0, 0, false)
+        return compile_input(input, project, testing != 0, options, 0, 0, 0, false, None)
     })
 }
 

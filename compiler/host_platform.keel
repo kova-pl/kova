@@ -6,6 +6,7 @@ import driver_stdio
 import build_cas
 import build_dag
 import build_options
+import host_test_runner.{TestTodoCase, host_test_run_todos}
 import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.text.{split_vec, replace_all}
@@ -19,6 +20,7 @@ extern "C" fn fclose(file: i64) -> i32
 extern "C" fn fputs(text: String, file: i64) -> i32
 extern "C" fn keel_rt_host_environ() -> i64
 extern "C" fn keel_rt_host_spawn(path: String, cwd: String, argv: i64, envp: i64) -> i64
+extern "C" fn keel_rt_host_spawn_quiet(path: String, cwd: String, argv: i64, envp: i64) -> i64
 extern "C" fn keel_rt_host_spawn_background(path: String, argv: i64, envp: i64) -> i64
 extern "C" fn keel_rt_host_executable_access(path: String) -> i32
 extern "C" fn keel_rt_host_file_stamp(path: String) -> i64
@@ -217,10 +219,10 @@ fn hps_windows_argument(text: String) -> String {
 }
 
 fn hps_run(path: String, cwd: String, args: Vec[String], env: Vec[HpsEnvironment]) -> i64 {
-    return hps_start(path, cwd, args, env, false)
+    return hps_start(path, cwd, args, env, false, false)
 }
 
-fn hps_start(path: String, cwd: String, args: Vec[String], env: Vec[HpsEnvironment], background: bool) -> i64 {
+fn hps_start(path: String, cwd: String, args: Vec[String], env: Vec[HpsEnvironment], background: bool, quiet: bool) -> i64 {
     if path == "" || hps_has_nul(path) || hps_has_nul(cwd) { return -1 }
     let program = hps_absolute(path)
     let storage = Vec[i64].new()
@@ -246,6 +248,7 @@ fn hps_start(path: String, cwd: String, args: Vec[String], env: Vec[HpsEnvironme
     if envp == 0 { return -1 }
     defer { unsafe { free(envp) } }
     if background { return unsafe { keel_rt_host_spawn_background(program, argv, envp) } }
+    if quiet { return unsafe { keel_rt_host_spawn_quiet(program, cwd, argv, envp) } }
     return unsafe { keel_rt_host_spawn(program, cwd, argv, envp) }
 }
 
@@ -288,7 +291,8 @@ fn hps_record_test_image(path: String) {
     let _closed = unsafe { fclose(file) }
 }
 
-pub fn host_run_test(path: String, cwd: String, sim: i64, seed: String, shrink: i64, track_alloc: String, quarantine: i64) -> i64 {
+pub fn host_run_test(path: String, cwd: String, sim: i64, seed: String, shrink: i64, track_alloc: String,
+    quarantine: i64, todos: Option[Vec[TestTodoCase]]) -> i64 {
     let env = Vec[HpsEnvironment].new()
     defer env.destroy()
     if sim != 0 { env.push(HpsEnvironment { name: "KEEL_SIM_ENABLED", value: "1" }) }
@@ -300,7 +304,15 @@ pub fn host_run_test(path: String, cwd: String, sim: i64, seed: String, shrink: 
     hps_record_test_image(executable)
     let args = Vec[String].new()
     defer args.destroy()
-    return hps_program_status(executable, hps_run(executable, cwd, args, env))
+    let green = hps_program_status(executable, hps_run(executable, cwd, args, env))
+    if let Some(cases) = todos {
+        return host_test_run_todos(cases, |selector: String| {
+            args.clear()
+            args.push(selector)
+            return hps_start(executable, cwd, args, env, false, true)
+        }, green, stage1_stdout, stage1_stderr)
+    }
+    return green
 }
 
 fn hps_executable(path: String) -> String {
