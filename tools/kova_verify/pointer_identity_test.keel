@@ -25,6 +25,85 @@ fn e2e_cross_width_pointer_slots() -> void {
     assert_msg(bad.reports.index_get(0).verdict == "REFUTED", "cross-width pointer alias must be REFUTED")
 }
 
+@test("buffer widths reject punning in both directions and preserve typed allocations in Z3")
+fn e2e_buffer_width_consistency() -> void {
+    let header = "package fv_buffer_width_consistency\n" +
+        "import std.contracts.math.{requires, ensures, loop_invariant}\n" +
+        "extern \"C\" fn keel_typed_buf_data(handle: i64) -> usize\n" +
+        "extern \"C\" fn keel_bytes_data(handle: i64) -> usize\n" +
+        "extern \"C\" fn keel_typed_buf_create(size: i64, alignment: i64, capacity: i64) -> i64\n" +
+        "@io\n" +
+        "fn save_wide(s: i64) { unsafe { ptr_store[usize](s + 8, 0, 7) } }\n"
+    let pre = "@requires(expr: \"buf_alive(slots) && buf_cap(slots) == 2 && buf_len(slots) == 2\")\n" +
+        "@ensures(expr: \"result == 7\")\n@io\n"
+    let base = "    let s = builtin.bitcast[i64](unsafe { keel_typed_buf_data(slots) })\n"
+    let source = header + pre +
+        "pub fn byte_store_wide_load(slots: i64) -> usize {\n" + base +
+        "    unsafe { ptr_store[u8](s + 1, 0, 7) }\n" +
+        "    return unsafe { ptr_load[usize](s + 8, 0) }\n}\n" + pre +
+        "pub fn wide_store_byte_same_address(slots: i64) -> u8 {\n" + base +
+        "    unsafe { ptr_store[usize](s, 0, 7) }\n" +
+        "    return unsafe { ptr_load[u8](s, 0) }\n}\n" + pre +
+        "pub fn byte_store_wide_same_address(slots: i64) -> usize {\n" + base +
+        "    unsafe { ptr_store[u8](s, 0, 7) }\n" +
+        "    return unsafe { ptr_load[usize](s, 0) }\n}\n" + pre +
+        "pub fn inlined_width(slots: i64) -> u8 {\n" + base +
+        "    save_wide(s)\n" +
+        "    return unsafe { ptr_load[u8](s + 1, 0) }\n}\n" + pre +
+        "pub fn merged_width(slots: i64, flag: bool) -> u8 {\n" + base +
+        "    if flag { unsafe { ptr_store[usize](s + 8, 0, 7) } }\n" +
+        "    else { unsafe { ptr_store[u8](s + 1, 0, 7) } }\n" +
+        "    return unsafe { ptr_load[u8](s + 1, 0) }\n}\n" +
+        "@requires(expr: \"buf_alive(slots) && buf_cap(slots) == 2 && buf_len(slots) == 2\")\n" +
+        "@loop_invariant(expr: \"i >= 0 && i <= 1\")\n@io\n" +
+        "pub fn loop_width(slots: i64) -> u8 {\n" + base +
+        "    let mut i: i64 = 0\n" +
+        "    while i < 1 {\n" +
+        "        unsafe { ptr_store[usize](s + 8, 0, 7) }\n" +
+        "        i += 1\n    }\n" +
+        "    return unsafe { ptr_load[u8](s + 1, 0) }\n}\n" + pre +
+        "pub fn known_byte_handle(slots: i64) -> usize {\n" +
+        "    let s = builtin.bitcast[i64](unsafe { keel_bytes_data(slots) })\n" +
+        "    unsafe { ptr_store[usize](s + 8, 0, 7) }\n" +
+        "    return unsafe { ptr_load[usize](s + 8, 0) }\n}\n" +
+        "@ensures(expr: \"result == 7\")\n@io\n" +
+        "pub fn allocated_byte_punning() -> usize {\n" +
+        "    let slots = unsafe { keel_typed_buf_create(1, 1, 16) }\n" + base +
+        "    unsafe { ptr_store[usize](s + 8, 0, 7) }\n" +
+        "    return unsafe { ptr_load[usize](s + 8, 0) }\n}\n" +
+        "@ensures(expr: \"result == 7\")\n@io\n" +
+        "pub fn allocated_wide_punning() -> u8 {\n" +
+        "    let slots = unsafe { keel_typed_buf_create(8, 8, 2) }\n" + base +
+        "    unsafe { ptr_store[u8](s + 1, 0, 7) }\n" +
+        "    return unsafe { ptr_load[u8](s + 1, 0) }\n}\n" +
+        "@ensures(expr: \"result == 7\")\n@io\n" +
+        "pub fn allocated_wide_slots() -> usize {\n" +
+        "    let slots = unsafe { keel_typed_buf_create(8, 8, 2) }\n" + base +
+        "    unsafe { ptr_store[usize](s + 8, 0, 7) }\n" +
+        "    return unsafe { ptr_load[usize](s, 1) }\n}\n" +
+        "@ensures(expr: \"result == 7\")\n@io\n" +
+        "pub fn allocated_byte_slots() -> u8 {\n" +
+        "    let slots = unsafe { keel_typed_buf_create(1, 1, 2) }\n" + base +
+        "    unsafe { ptr_store[u8](s + 1, 0, 7) }\n" +
+        "    return unsafe { ptr_load[u8](s, 1) }\n}\n"
+    let analysis = emit_and_load_analysis(source, "buffer_width_consistency")
+    for name in ["byte_store_wide_load", "wide_store_byte_same_address", "byte_store_wide_same_address", "inlined_width", "merged_width", "loop_width", "known_byte_handle", "allocated_byte_punning", "allocated_wide_punning"] {
+        let bad = verify_analysis_json_str(analysis, name, default_z3_bin(), default_tmp_dir()) catch {
+            assert_msg(false, "failed to check buffer width in " + name)
+            return
+        }
+        assert_msg(!bad.all_passed && bad.refuted_functions == 1, "cross-width buffer access must fail closed in " + name)
+        assert_msg(bad.reports.index_get(0).verdict == "REFUTED", "cross-width buffer access must be REFUTED in " + name)
+    }
+    for name in ["allocated_wide_slots", "allocated_byte_slots"] {
+        let good = verify_analysis_json_str(analysis, name, default_z3_bin(), default_tmp_dir()) catch {
+            assert_msg(false, "failed to check matching allocation width in " + name)
+            return
+        }
+        assert_msg(good.all_passed && good.proved_functions == 1, "matching allocation and access widths must prove in " + name)
+    }
+}
+
 @test("adjusted buffer pointers retain identity and exact slots in Z3")
 fn e2e_adjusted_buffer_pointers() -> void {
     let source = "package fv_pointer_arithmetic\n" +
