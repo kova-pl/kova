@@ -16,6 +16,7 @@ fn move_flow_start(st: CompilerState) {
     let _defer_count: i64 = ivec_push(graph, 0)
     let _capture: i64 = ivec_push(graph, 0)
     let _obligations: i64 = ivec_push(graph, ivec_new())
+    let _suspend_calls: i64 = ivec_push(graph, svec_new())
     write_state_cell(st.move_flow, graph)
     write_state_cell(st.placed_refs, svec_new())
     write_state_cell(st.placement_depths, ivec_new())
@@ -26,7 +27,8 @@ fn move_flow_start(st: CompilerState) {
 
 // Operations are read (1), move (2), initialize (3), move during a
 // live defer borrow (4), run defer (5), exit (6), overwrite (7),
-// copy (8), observe a Result (9), and initialize a borrowed parameter (10).
+// copy (8), observe a Result (9), initialize a borrowed parameter (10),
+// and check a sync guard at a potentially suspending call (13).
 fn flow_node(graph: i64, op: i64, binding: i64, pos: i64) -> i64 {
     let node: i64 = ivec_new()
     let _op: i64 = ivec_push(node, op)
@@ -239,6 +241,29 @@ fn flow_binding_event(st: CompilerState, id: i64, op: i64, pos: i64) {
         }
     }
     flow_step(st, flow_node(graph, operation, binding, pos))
+}
+
+fn report_live_sync_guard(st: CompilerState, binding: i64, pos: i64, callee: String) {
+    report_error_at(st, pos, "E0975",
+        "cannot call potentially suspending function `" + callee + "` while `@sync_lock_guard` `" +
+        token_text(st, binding) + "` is live in lexical scope; drop/unlock guard first or use cooperative `CoMutex`")
+}
+
+fn flow_check_sync_guard(st: CompilerState, binding: i64, pos: i64, callee: String) {
+    let graph: i64 = read_state_cell(st.move_flow)
+    if graph == 0 {
+        report_live_sync_guard(st, binding, pos, callee)
+        return
+    }
+    let tracked: i64 = ivec_get(graph, 2)
+    if !contains_number(tracked, binding) {
+        let _binding: i64 = ivec_push(tracked, binding)
+        let _obligation: i64 = ivec_push(ivec_get(graph, 8), 0)
+    }
+    let node: i64 = flow_node(graph, 13, binding, pos)
+    let call: i64 = svec_push(ivec_get(graph, 9), callee)
+    let _call: i64 = ivec_push(ivec_get(ivec_get(graph, 0), node), call)
+    flow_step(st, node)
 }
 
 fn flow_reg_var(st: CompilerState, pos: i64, ty: i64, is_mut: i64) -> String {
@@ -570,7 +595,12 @@ fn solve_move_region(st: CompilerState, analysis: MoveAnalysis, first: i64, limi
             let deferred = defer_move_states(st, analysis, ivec_get(node, 1), moved)
             states = if op == 12 { states | deferred } else { deferred }
         } else if ivec_get(node, 1) == analysis.binding {
-            if op == 1 && moved == 1 {
+            if op == 13 && moved == 0 {
+                if !contains_number(analysis.reported, pos) {
+                    let _reported: i64 = ivec_push(analysis.reported, pos)
+                    report_live_sync_guard(st, analysis.binding, pos, svec_get(ivec_get(analysis.graph, 9), ivec_get(node, 4)))
+                }
+            } else if op == 1 && moved == 1 {
                 let code = if analysis.obligation == FLOW_USING { "E0910" } else { "E0208" }
                 report_move_failure(st, analysis, pos, code, "use of moved value")
             } else if op == 2 || op == 4 {
