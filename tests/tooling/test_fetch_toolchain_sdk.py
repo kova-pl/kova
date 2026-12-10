@@ -169,6 +169,70 @@ class CliTests(unittest.TestCase):
             self.assertRegex(completed.stderr, "missing")
 
 
+class SdkValidationTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.dest = Path(temporary.name)
+        self.target = "linux-x86_64"
+        self.lock = {"tag": "fixture-sdk"}
+        self.record = {"sha256": "a" * 64, "required_artifacts": ["lib/libssl.a"]}
+        (self.dest / fetcher.MARKER).write_text(self.record["sha256"], encoding="utf-8")
+        (self.dest / "sdk-metadata.json").write_text(
+            json.dumps({"tag": self.lock["tag"], "target": self.target, "schema_version": 2}),
+            encoding="utf-8",
+        )
+        for artifact in (*self.record["required_artifacts"], *fetcher.AWS_LC_ARTIFACTS):
+            self.write_sdk_file(artifact, "fixture\n")
+        self.write_sdk_file("include/openssl/base.h", "#define OPENSSL_IS_AWSLC\n")
+        self.write_sdk_file("include/openssl/opensslconf.h", "/* compatibility flags */\n")
+        self.write_sdk_file("include/openssl/target.h", "# define OPENSSL_THREADS\n")
+
+    def write_sdk_file(self, path, contents):
+        artifact = self.dest / path
+        artifact.parent.mkdir(parents=True, exist_ok=True)
+        artifact.write_text(contents, encoding="utf-8")
+
+    def validate(self):
+        fetcher.validate_sdk(self.dest, self.target, self.lock, self.record)
+
+    def test_aws_lc_enables_threads_in_target_header(self):
+        self.validate()
+
+    def test_aws_lc_accepts_thread_define_in_configuration(self):
+        (self.dest / "include/openssl/target.h").unlink()
+        self.write_sdk_file("include/openssl/opensslconf.h", "#define OPENSSL_THREADS 1\n")
+        self.validate()
+
+    def test_aws_lc_requires_thread_support(self):
+        self.write_sdk_file("include/openssl/target.h", "// #define OPENSSL_THREADS\n")
+        with self.assertRaisesRegex(fetcher.SdkError, "lacks AWS-LC thread support"):
+            self.validate()
+
+    def test_aws_lc_rejects_disabled_threads(self):
+        self.write_sdk_file(
+            "include/openssl/opensslconf.h",
+            "#define OPENSSL_NO_THREADS_CORRUPT_MEMORY_AND_LEAK_SECRETS_IF_THREADED\n",
+        )
+        with self.assertRaisesRegex(fetcher.SdkError, "lacks AWS-LC thread support"):
+            self.validate()
+
+    def test_aws_lc_requires_provider_artifacts(self):
+        for artifact in fetcher.AWS_LC_ARTIFACTS:
+            with self.subTest(artifact=artifact):
+                path = self.dest / artifact
+                contents = path.read_text(encoding="utf-8")
+                path.unlink()
+                with self.assertRaisesRegex(fetcher.SdkError, f"missing {artifact}"):
+                    self.validate()
+                self.write_sdk_file(artifact, contents)
+
+    def test_aws_lc_rejects_wrong_provider_header(self):
+        self.write_sdk_file("include/openssl/base.h", "/* different provider */\n")
+        with self.assertRaisesRegex(fetcher.SdkError, "lacks OPENSSL_IS_AWSLC"):
+            self.validate()
+
+
 class ExtractionTests(unittest.TestCase):
     def setUp(self):
         if shutil.which("zstd") is None:
