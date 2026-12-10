@@ -5,7 +5,9 @@
 #endif
 
 #include "keel/runtime/rt_http_tls.h"
+#include "keel/runtime/rt_collections.h"
 #include "keel/runtime/rt_tls_dyn.h"
+#include "../../runtime/native/rt_tls_config.h"
 
 #include <stdbool.h>
 #include <stdio.h>
@@ -14,10 +16,13 @@
 
 #ifdef _WIN32
 #include <process.h>
+#include <winsock2.h>
 #include <windows.h>
 #else
 #include <errno.h>
 #include <pthread.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 #endif
@@ -56,9 +61,13 @@ int64_t keel_tcp_connect_loopback(int64_t port);
 int64_t keel_tcp_accept(int64_t listen_fd);
 int64_t keel_tcp_send_str(int64_t fd, const char* text);
 int64_t keel_tcp_send_bytes(int64_t fd, const char* data, int64_t len);
+int64_t keel_tcp_recv_bytes(int64_t fd, char* data, int64_t len, int32_t peek);
 void keel_tcp_close(int64_t fd);
 uint64_t keel_monotonic_now_ns(void);
 const char* keel_http_wire_tail(const char* text, int64_t start);
+int64_t keel_net_dns_burst_for_test(void);
+int64_t keel_str_byte_at(const char* text, int64_t index);
+int64_t keel_str_byte_at_known(const char* bytes, int64_t length, int64_t index);
 
 #define REQUEST_HEAD "POST / HTTP/1.1\r\nHost: localhost\r\n"
 #define CHUNKED_REQUEST REQUEST_HEAD "Transfer-Encoding: Chunked\r\n\r\n" \
@@ -350,6 +359,51 @@ static void test_send_parts(void) {
                      "Connection: keep-alive\r\n\r\n", "hello", 2);
 }
 
+static void test_send_binary_parts(void) {
+    const char payload[] = {'h', '\0', 'b', (char)0xff};
+    peers_t peers = open_peers();
+    const int64_t fd = peers.server;
+    const int64_t wire = open_wire(&peers.server, 0);
+    require(keel_http_wire_send_parts(wire, NULL, 0, NULL, 0) == 0, "send empty parts");
+    require(keel_http_wire_send_parts(wire, NULL, 0, NULL, 1) == KEEL_HTTP_IO_FAILED,
+            "reject null bytes for a nonempty part");
+    require(keel_http_wire_send_parts(wire, payload, INT64_MAX, payload, 1) == KEEL_HTTP_IO_FAILED,
+            "reject overflowing part lengths");
+    require(keel_http_wire_send_parts(wire, payload, 2, payload + 2, 2) == sizeof(payload),
+            "send parts with embedded NUL and unsigned bytes");
+    char received[sizeof(payload)];
+    size_t used = 0;
+    while (used < sizeof(received)) {
+        int64_t count = keel_tcp_recv_bytes(peers.client, received + used, sizeof(received) - used, 0);
+        require(count > 0, "read scatter/gather payload");
+        used += (size_t)count;
+    }
+    require(memcmp(received, payload, sizeof(payload)) == 0, "receive the exact byte concatenation");
+#ifdef _WIN32
+    require(shutdown((SOCKET)fd, SD_SEND) == 0, "close scatter/gather send side");
+#else
+    require(shutdown((int)fd, SHUT_WR) == 0, "close scatter/gather send side");
+#endif
+    require(keel_tcp_recv_bytes(peers.client, received, sizeof(received), 0) == 0,
+            "receive EOF immediately after the expected bytes");
+    require(keel_http_wire_send_parts(wire, payload, 2, payload + 2, 2) == KEEL_HTTP_IO_FAILED,
+            "propagate the terminal scatter/gather error");
+    keel_http_wire_destroy(wire);
+    close_peers(&peers);
+}
+
+static void test_known_byte_bounds(void) {
+    const char bytes[] = {'a', '\0', (char)0xff};
+    require(keel_str_byte_at_known(bytes, sizeof(bytes), 1) == 0, "read an embedded NUL");
+    require(keel_str_byte_at_known(bytes, sizeof(bytes), 2) == 255, "read the last unsigned byte");
+    require(keel_str_byte_at_known(bytes, sizeof(bytes), sizeof(bytes)) == -1, "reject past the byte span");
+    require(keel_str_byte_at_known(bytes, sizeof(bytes), -1) == -1, "reject a negative index");
+    require(keel_str_byte_at_known(bytes, 0, 0) == -1, "reject access into an empty span");
+    require(keel_str_byte_at_known(NULL, 1, 0) == -1, "reject null storage");
+    require(keel_str_byte_at(bytes, 0) == 'a' && keel_str_byte_at(bytes, 1) == -1 &&
+            keel_str_byte_at(bytes, INT64_MAX) == -1, "legacy C string access stops at NUL");
+}
+
 static char* make_body(const char* head, size_t body_size, int fill) {
     const size_t head_size = strlen(head);
     char* bytes = malloc(head_size + body_size + 1);
@@ -384,6 +438,16 @@ static void test_response_writer_large_body(void) {
     char* body = make_body("", body_size, 'a');
     char* expected = make_body(head, body_size, 'a');
     peers_t peers = open_peers();
+    /* This makes the first vector write cross the head/body boundary
+     * without fitting the whole response in the socket send buffer. */
+    const int send_buffer = 4096;
+#ifdef _WIN32
+    require(setsockopt((SOCKET)peers.server, SOL_SOCKET, SO_SNDBUF, (const char*)&send_buffer,
+                       sizeof(send_buffer)) == 0, "limit scatter/gather send buffer");
+#else
+    require(setsockopt((int)peers.server, SOL_SOCKET, SO_SNDBUF, &send_buffer,
+                       sizeof(send_buffer)) == 0, "limit scatter/gather send buffer");
+#endif
     const int64_t server = open_wire(&peers.server, 0);
     const int64_t client = open_wire(&peers.client, 0);
     large_response_t response = {server, body, (int64_t)strlen(expected)};
@@ -391,6 +455,8 @@ static void test_response_writer_large_body(void) {
     start_worker(&worker, send_large_response, &response);
     expect_frame(client, expected, 1);
     join_worker(&worker);
+    keel_http_wire_disconnect(server);
+    expect_frame(client, "", 1);
     keel_http_wire_destroy(client);
     keel_http_wire_destroy(server);
     close_peers(&peers);
@@ -587,9 +653,12 @@ static void cleanup_scratch(void) {
         scratch_path(path, sizeof(path), files[i]);
         remove(path);
     }
+    scratch_path(path, sizeof(path), "empty");
 #ifdef _WIN32
+    RemoveDirectoryA(path);
     RemoveDirectoryA(scratch_dir);
 #else
+    rmdir(path);
     rmdir(scratch_dir);
 #endif
 }
@@ -777,6 +846,43 @@ static void test_https(const certs_t* certs, const char* host, const char* ca, b
     close_peers(&peers);
 }
 
+static void test_relative_tls_paths(void) {
+    const certs_t relative = { .ca = "ca.pem", .cert = "server.pem", .key = "server.key" };
+    char original[PATH_CAPACITY];
+    char empty[PATH_CAPACITY];
+    scratch_path(empty, sizeof(empty), "empty");
+#ifdef _WIN32
+    DWORD length = GetCurrentDirectoryA(sizeof(original), original);
+    require(length > 0 && length < sizeof(original), "save current directory");
+    require(CreateDirectoryA(empty, NULL), "create empty TLS directory");
+    require(SetCurrentDirectoryA(scratch_dir), "enter TLS credential directory");
+#else
+    require(getcwd(original, sizeof(original)) != NULL, "save current directory");
+    require(mkdir(empty, 0700) == 0, "create empty TLS directory");
+    require(chdir(scratch_dir) == 0, "enter TLS credential directory");
+#endif
+    test_https(&relative, "localhost", relative.ca, true);
+
+#ifdef _WIN32
+    require(SetCurrentDirectoryA("empty"), "enter empty TLS directory");
+#else
+    require(chdir("empty") == 0, "enter empty TLS directory");
+#endif
+    peers_t peers = open_peers();
+    const uint64_t deadline = keel_monotonic_now_ns() + second;
+    const int64_t server = keel_tls_accept_fd(peers.server, relative.cert, relative.key, deadline);
+    const int64_t client = keel_tls_connect_fd(peers.client, "localhost", relative.ca,
+                                               keel_monotonic_now_ns() + second);
+    close_peers(&peers);
+#ifdef _WIN32
+    require(SetCurrentDirectoryA(original), "restore current directory");
+#else
+    require(chdir(original) == 0, "restore current directory");
+#endif
+    require(server == KEEL_TLS_BAD_CONFIG, "relative cert and key are resolved in the current directory");
+    require(client == KEEL_TLS_BAD_CONFIG, "relative CA is resolved in the current directory");
+}
+
 static const char managed_reply[] = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
 
 typedef struct {
@@ -826,11 +932,147 @@ static void test_idle_https_shutdown(const certs_t* certs) {
     keel_http_shutdown_close(stop);
 }
 
+typedef struct {
+    int64_t fd;
+    int64_t config;
+    uint64_t deadline;
+    int64_t stream;
+} prepared_accept_t;
+
+static void accept_prepared(void* arg) {
+    prepared_accept_t* accept = arg;
+    accept->stream = keel_tls_accept_config(accept->fd, accept->config, accept->deadline);
+}
+
+static void expect_alpn(int64_t stream) {
+    char protocol[2];
+    require(keel_tls_selected_alpn(stream, NULL, 0) == sizeof(protocol), "query negotiated ALPN size");
+    require(keel_tls_selected_alpn(stream, protocol, sizeof(protocol)) == sizeof(protocol) &&
+            memcmp(protocol, "h2", sizeof(protocol)) == 0, "negotiate server-preferred ALPN");
+}
+
+static void test_prepared_alpn(const certs_t* certs) {
+    const int64_t alpn = keel_bytes_create_owned(9);
+    require(alpn > 0, "allocate ALPN offer");
+    memcpy(keel_bytes_data(alpn), "\x02" "h2", 3);
+    keel_bytes_commit(alpn, 3);
+    const int64_t server = keel_tls_server_config_create(certs->cert, certs->key, NULL,
+                                                         KEEL_TLS_VERSION_1_3, alpn);
+    require(server > 0, "prepare h2-only server");
+    memcpy(keel_bytes_data(alpn), "\x08" "http/1.1", 9);
+    keel_bytes_commit(alpn, 9);
+
+    for (int offer = 0; offer <= 1; ++offer) {
+        const int64_t client = keel_tls_client_config_create("localhost", certs->ca, NULL, NULL,
+                                                             KEEL_TLS_VERSION_1_3, offer ? alpn : 0);
+        require(client > 0, "prepare client for ALPN handshake");
+        peers_t peers = open_peers();
+        const uint64_t deadline = keel_monotonic_now_ns() + 5 * second;
+        prepared_accept_t accept = { peers.server, server, deadline, 0 };
+        worker_t worker;
+        start_worker(&worker, accept_prepared, &accept);
+        const int64_t stream = keel_tls_connect_config(peers.client, client, deadline);
+        join_worker(&worker);
+        if (offer) {
+            require(stream == KEEL_TLS_HANDSHAKE_FAILED && accept.stream == KEEL_TLS_HANDSHAKE_FAILED,
+                    "reject disjoint ALPN offers");
+        } else {
+            require(stream > 0 && accept.stream > 0, "handshake without a client ALPN offer");
+            require(keel_tls_selected_alpn(stream, NULL, 0) == 0 &&
+                    keel_tls_selected_alpn(accept.stream, NULL, 0) == 0, "report absent ALPN selection");
+            /* Drain the TLS 1.3 session tickets before closing the client. */
+            char payload = 0;
+            require(keel_tls_write(accept.stream, "x", 1, deadline) == 1 &&
+                    keel_tls_read(stream, &payload, 1, deadline) == 1 && payload == 'x',
+                    "exchange application data without negotiated ALPN");
+            require(keel_tls_close(stream, deadline) == KEEL_TLS_OK, "shut down client without ALPN");
+            require(keel_tls_close(accept.stream, deadline) == KEEL_TLS_OK, "shut down server without ALPN");
+            peers.client = -1;
+            peers.server = -1;
+        }
+        close_peers(&peers);
+        keel_tls_config_release(client);
+    }
+    keel_bytes_destroy(alpn);
+    keel_tls_config_release(server);
+}
+
+static void test_prepared_tls(const certs_t* certs) {
+    const char protocols[] = "\x02" "h2" "\x08" "http/1.1";
+    const char offered[] = "\x08" "http/1.1" "\x02" "h2";
+    const int64_t alpn = keel_bytes_create_owned(sizeof(protocols) - 1);
+    require(alpn > 0, "allocate ALPN list");
+    memcpy(keel_bytes_data(alpn), protocols, sizeof(protocols) - 1);
+    keel_bytes_commit(alpn, sizeof(protocols) - 2);
+    require(keel_tls_server_config_create(certs->cert, certs->key, NULL, KEEL_TLS_VERSION_1_3,
+                                           alpn) == KEEL_TLS_BAD_CONFIG, "reject truncated ALPN list");
+    keel_bytes_commit(alpn, sizeof(protocols) - 1);
+
+    char parked_key[PATH_CAPACITY];
+    scratch_path(parked_key, sizeof(parked_key), "retry.key");
+    require(rename(certs->key, parked_key) == 0, "hide key for failed config construction");
+    const int64_t missing_key = keel_tls_server_config_create(certs->cert, certs->key, NULL,
+                                                               KEEL_TLS_VERSION_1_3, alpn);
+    require(rename(parked_key, certs->key) == 0, "restore key for config retry");
+    require(missing_key == KEEL_TLS_BAD_CONFIG, "reject missing private key after loading certificate");
+
+    const int64_t server = keel_tls_server_config_create(certs->cert, certs->key, NULL,
+                                                          KEEL_TLS_VERSION_1_3, alpn);
+    require(server > 0, "retry server config after restoring its key");
+    memcpy(keel_bytes_data(alpn), offered, sizeof(offered) - 1);
+    const int64_t client = keel_tls_client_config_create("localhost", certs->ca, NULL, NULL,
+                                                          KEEL_TLS_VERSION_1_3, alpn);
+    require(client > 0, "prepare verified client config");
+    keel_bytes_destroy(alpn);
+    require(remove(certs->cert) == 0 && remove(certs->key) == 0 && remove(certs->ca) == 0,
+            "unlink credentials and trust fixture before opening connections");
+    require(keel_tls_server_config_create(certs->cert, certs->key, NULL, KEEL_TLS_VERSION_1_3, 0)
+                == KEEL_TLS_BAD_CONFIG,
+            "fresh server config still requires credentials");
+    require(keel_tls_client_config_create("localhost", certs->ca, NULL, NULL, KEEL_TLS_VERSION_1_3, 0)
+                == KEEL_TLS_BAD_CONFIG,
+            "fresh verified client config still requires its CA");
+
+    const int64_t listener = open_socket(keel_tcp_listen_loopback(0));
+    const int64_t port = keel_tcp_local_port(listener);
+    keel_tls_config_retain(server);
+    keel_tls_config_release(server);
+    for (int connection = 0; connection < 3; ++connection) {
+        const int64_t fd = open_socket(keel_tcp_connect_loopback(port));
+        const uint64_t deadline = keel_monotonic_now_ns() + 5 * second;
+        prepared_accept_t accept = { open_socket(keel_tcp_accept(listener)), server, deadline, 0 };
+        worker_t worker;
+        start_worker(&worker, accept_prepared, &accept);
+        int64_t stream = keel_tls_connect_config(fd, client, deadline);
+        join_worker(&worker);
+        require(stream > 0 && accept.stream > 0, "handshake using prepared TLS contexts");
+        require(keel_tls_session_reused(stream) == (connection != 0) &&
+                keel_tls_session_reused(accept.stream) == (connection != 0), "resume the TLS 1.3 session");
+        if (connection == 2) {
+            keel_tls_config_release(server);
+            keel_tls_config_release(client);
+        }
+        expect_alpn(stream);
+        expect_alpn(accept.stream);
+        /* Reading an application record processes the preceding TLS 1.3 tickets. */
+        char payload = 0;
+        require(keel_tls_write(accept.stream, "x", 1, deadline) == 1 &&
+                keel_tls_read(stream, &payload, 1, deadline) == 1 && payload == 'x',
+                "exchange application data after handshake and process session tickets");
+        require(keel_tls_close(stream, deadline) == KEEL_TLS_OK, "shut down prepared client");
+        require(keel_tls_close(accept.stream, deadline) == KEEL_TLS_OK, "shut down prepared server");
+    }
+    keel_tcp_close(listener);
+}
+
 int main(void) {
+    require(keel_net_dns_burst_for_test() == 256, "complete all 256 queued DNS requests");
     test_pipelined(chunked);
     test_fragmented_pipeline();
     test_rejection();
     test_send_parts();
+    test_send_binary_parts();
+    test_known_byte_bounds();
     test_response_writer_large_body();
     test_wire_tail_aliases();
     test_idle_wire_borrows_no_buffer();
@@ -856,6 +1098,9 @@ int main(void) {
         test_https(&certs, "localhost", certs.other, false);
         test_https(&certs, "wrong.localhost", certs.ca, false);
         test_idle_https_shutdown(&certs);
+        test_relative_tls_paths();
+        test_prepared_alpn(&certs);
+        test_prepared_tls(&certs);
     } else {
         puts("HTTPS skipped because the dynamic OpenSSL 3 backend is unavailable");
     }

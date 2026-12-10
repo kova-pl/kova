@@ -417,10 +417,20 @@ impl MiddlewareChain {
     fn run_invoke(self, request: HttpRequest, route: RouteMatch, invoker: RouteInvoker,
         forced_allow: String) -> RoutedResponse {
         let mut state = MiddlewareContext { request: request, request_id: "", started_ns: monotonic_now_ns() }
+        let recover = self.recover
+        // Callbacks can suspend. Copy the hooks before calling any of them
+        // so the borrowed slice can end before dispatch.
+        let hooks = Vec[HttpMiddleware].try_owned_with_capacity(self.hooks.len) ?? {
+            return RoutedResponse { response: recover(state, HttpErr.OutOfMemory), allow: "" }
+        }
+        defer hooks.destroy()
+        for hook in self.hooks {
+            hooks.push(hook)
+        }
         let mut index = 0
         let mut reply: Option[HttpResponse] = None
-        while index < self.hooks.len {
-            let before = self.hooks[index].before
+        while index < hooks.len() {
+            let before = hooks.index_get(index).before
             index += 1
             match before(state) {
                 MiddlewareStep.Continue(updated) => { state = updated },
@@ -435,11 +445,9 @@ impl MiddlewareChain {
             } else {
                 match invoker {
                     RouteInvoker.Handler(handler) => {
-                        let recover = self.recover
                         handler(route, state) catch error { recover(state, error) }
                     },
                     RouteInvoker.Closure(route_closure) => {
-                        let recover = self.recover
                         route_closure.handler(state.request, route.params) catch error { recover(state, error) }
                     },
                     RouteInvoker.None => {
@@ -453,7 +461,7 @@ impl MiddlewareChain {
         }
         while index > 0 {
             index -= 1
-            let after = self.hooks[index].after
+            let after = hooks.index_get(index).after
             response = after(state, response)
         }
         let allow = if forced_allow != "" && response.status == 405 { forced_allow }
