@@ -7,6 +7,7 @@
 #if defined(__linux__)
 #include "../obs/flight_recorder.h"
 #pragma weak keel_obs_flight_lock_wait
+#pragma weak keel_obs_flight_lock_tracking
 #endif
 
 #include <stdatomic.h>
@@ -1937,17 +1938,41 @@ void keel_mutex_holder64_init(keel_mutex_holder64_t* m, uint32_t resource_id, ui
     m->resource_gen = resource_gen;
 }
 
+static inline void holder64_publish_owner(keel_mutex_holder64_t* m, uint64_t task, uint32_t site) {
+    atomic_store_explicit(&m->owner_task_id_gen, task, memory_order_relaxed);
+    atomic_store_explicit(&m->hold_site_id, site, memory_order_relaxed);
+    atomic_store_explicit(&m->state, 1u, memory_order_release);
+}
+
 __attribute__((cold, noinline))
 static int32_t keel_mutex_holder64_contended_slow(keel_mutex_holder64_t* m,
                                                   uint64_t self_task_id_gen,
                                                   uint32_t site_id) {
+    uint64_t owner;
+    for (;;) {
+        uint32_t state = atomic_load_explicit(&m->state, memory_order_acquire);
+        if (state == 3u) {
+            keel_wait_spin_yield();
+            continue;
+        }
+        if (state == 0u) {
+            if (!atomic_compare_exchange_strong_explicit(
+                    &m->state, &state, 3u, memory_order_acquire, memory_order_relaxed))
+                continue;
+            holder64_publish_owner(m, self_task_id_gen, site_id);
+            return KEEL_HOLDER_LOCK_OK;
+        }
+        owner = atomic_load_explicit(&m->owner_task_id_gen, memory_order_relaxed);
 #if defined(__linux__)
-    if (self_task_id_gen && keel_obs_flight_lock_wait)
-        keel_obs_flight_lock_wait(m, self_task_id_gen, site_id);
-#else
-    (void)site_id;
+        // Recheck under the recorder lock in case release started after the
+        // state load. Retry until acquisition or an owner snapshot is possible.
+        if (self_task_id_gen && keel_obs_flight_lock_wait && keel_obs_flight_lock_tracking &&
+            keel_obs_flight_lock_tracking() &&
+            !keel_obs_flight_lock_wait(m, self_task_id_gen, site_id, &owner))
+            continue;
 #endif
-    uint64_t owner = atomic_load_explicit(&m->owner_task_id_gen, memory_order_acquire);
+        break;
+    }
     if (owner != 0u && owner == self_task_id_gen) {
         return KEEL_HOLDER_LOCK_SELF_REENTRANT;
     }
@@ -1963,9 +1988,7 @@ int32_t keel_mutex_holder64_try_or_contend(keel_mutex_holder64_t* m,
     /* Reserve state 3 until the owner and site are visible to contenders. */
     if (__builtin_expect(atomic_compare_exchange_strong_explicit(
             &m->state, &expected, 3u, memory_order_acquire, memory_order_relaxed), 1)) {
-        atomic_store_explicit(&m->owner_task_id_gen, self_task_id_gen, memory_order_relaxed);
-        atomic_store_explicit(&m->hold_site_id, site_id, memory_order_relaxed);
-        atomic_store_explicit(&m->state, 1u, memory_order_release);
+        holder64_publish_owner(m, self_task_id_gen, site_id);
         return KEEL_HOLDER_LOCK_OK;
     }
     return keel_mutex_holder64_contended_slow(m, self_task_id_gen, site_id);
@@ -1974,8 +1997,8 @@ int32_t keel_mutex_holder64_try_or_contend(keel_mutex_holder64_t* m,
 void keel_mutex_holder64_unlock(keel_mutex_holder64_t* m) {
 #if defined(__linux__)
     atomic_store_explicit(&m->state, 3u, memory_order_release);
-    if (keel_obs_flight_lock_wait)
-        keel_obs_flight_lock_wait(m, 0u, 0u);
+    if (keel_obs_flight_lock_wait && keel_obs_flight_lock_tracking && keel_obs_flight_lock_tracking())
+        keel_obs_flight_lock_wait(m, 0u, 0u, NULL);
 #endif
     atomic_store_explicit(&m->owner_task_id_gen, 0u, memory_order_relaxed);
     atomic_store_explicit(&m->state, 0u, memory_order_release);

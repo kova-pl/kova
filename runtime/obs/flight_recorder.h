@@ -24,7 +24,9 @@ enum {
 #include "keel/runtime/rt_sync.h"
 
 void keel_obs_flight_start(void);
-void keel_obs_flight_lock_wait(const keel_mutex_holder64_t* lock, uint64_t waiter, uint32_t site);
+bool keel_obs_flight_lock_wait(const keel_mutex_holder64_t* lock, uint64_t waiter, uint32_t site,
+                               uint64_t* owner);
+bool keel_obs_flight_lock_tracking(void);
 void keel_obs_record_err_site(uint32_t site_id);
 
 typedef struct {

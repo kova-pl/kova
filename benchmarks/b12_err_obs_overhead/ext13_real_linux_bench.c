@@ -754,14 +754,37 @@ static double run_kov1322_always_on_overhead_pct(keel_obs_shm_oob_handle_t* shm)
 /* ============================================================================
  * Wave A.5 Live Child Modes for Cross-Process PROT_READ Autopsy
  * ============================================================================ */
+typedef struct {
+    keel_mutex_holder64_t* holder;
+    atomic_bool contending;
+} pending_holder_t;
+
+static void* publish_pending_holder(void* arg) {
+    pending_holder_t* pending = arg;
+    while (!atomic_load_explicit(&pending->contending, memory_order_acquire)) sched_yield();
+    // Keep the holder in its reserved state while the contender enters the slow path.
+    struct timespec delay = {.tv_nsec = 30000000};
+    while (nanosleep(&delay, &delay) != 0 && errno == EINTR) {}
+    atomic_store_explicit(&pending->holder->owner_task_id_gen, 0xB002u, memory_order_relaxed);
+    atomic_store_explicit(&pending->holder->hold_site_id, 0x131800u, memory_order_relaxed);
+    atomic_store_explicit(&pending->holder->state, 1u, memory_order_release);
+    return NULL;
+}
+
 static int run_child_deadlock(void) {
     keel_mutex_holder64_t first;
     keel_mutex_holder64_t second;
     keel_mutex_holder64_init(&first, 101u, 1u);
     keel_mutex_holder64_init(&second, 202u, 2u);
-    if (keel_mutex_holder64_try_or_contend(&first, 0xA001u, 0x131800u) != KEEL_HOLDER_LOCK_OK ||
-        keel_mutex_holder64_try_or_contend(&second, 0xB002u, 0x131800u) != KEEL_HOLDER_LOCK_OK ||
-        keel_mutex_holder64_try_or_contend(&second, 0xA001u, 0x131801u) != KEEL_HOLDER_LOCK_CONTENDED ||
+    if (keel_mutex_holder64_try_or_contend(&first, 0xA001u, 0x131800u) != KEEL_HOLDER_LOCK_OK)
+        return 1;
+    atomic_store_explicit(&second.state, 3u, memory_order_relaxed);
+    pending_holder_t pending = {.holder = &second};
+    pthread_t publisher;
+    if (pthread_create(&publisher, NULL, publish_pending_holder, &pending) != 0) return 1;
+    atomic_store_explicit(&pending.contending, true, memory_order_release);
+    int32_t status = keel_mutex_holder64_try_or_contend(&second, 0xA001u, 0x131801u);
+    if (pthread_join(publisher, NULL) != 0 || status != KEEL_HOLDER_LOCK_CONTENDED ||
         keel_mutex_holder64_try_or_contend(&first, 0xB002u, 0x131802u) != KEEL_HOLDER_LOCK_CONTENDED)
         return 1;
     puts("READY_DEADLOCK");

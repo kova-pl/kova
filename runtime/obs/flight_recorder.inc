@@ -368,49 +368,61 @@ static inline void flight_publish_wait(uint16_t kind, keel_wait_identity_t id) {
     pthread_mutex_unlock(&flight_lock);
 }
 
-/* Serialize the lock table with fatal publication. A lock's release removes
- * its edges before the lock can acquire a new owner. */
-void keel_obs_flight_lock_wait(const keel_mutex_holder64_t* lock, uint64_t waiter, uint32_t site) {
-    if (!atomic_load_explicit(&flight_events_enabled, memory_order_relaxed)) return;
-    pthread_mutex_lock(&flight_lock);
-    flight_writer_t* writer = process_flight_writer;
-    if (writer && flight_try_fatal()) {
-        if (!atomic_flag_test_and_set_explicit(&flight_process_fatal_busy, memory_order_acquire)) {
-            keel_obs_shm_header_t* hdr = writer->handle->hdr;
-            uint64_t seq = atomic_load_explicit(&hdr->seqlock, memory_order_relaxed);
-            atomic_store_explicit(&hdr->seqlock, seq + 1u, memory_order_relaxed);
-            atomic_thread_fence(memory_order_release);
-            if (!waiter) {
-                uint32_t i = 0;
-                while (i < hdr->lock_edge_count) {
-                    if (writer->edge_locks[i] == lock) {
-                        uint32_t last = --hdr->lock_edge_count;
-                        hdr->lock_edges[i] = hdr->lock_edges[last];
-                        writer->edge_locks[i] = writer->edge_locks[last];
-                    } else {
-                        ++i;
-                    }
-                }
-            } else if (atomic_load_explicit(&lock->state, memory_order_acquire) == 1u) {
-                uint64_t owner = atomic_load_explicit(&lock->owner_task_id_gen, memory_order_relaxed);
-                uint32_t i = 0;
-                while (i < hdr->lock_edge_count && hdr->lock_edges[i].waiter_task_id_gen != waiter) ++i;
-                if (owner && i < KEEL_OBS_MAX_LOCK_EDGES) {
-                    hdr->lock_edges[i] = (keel_obs_shm_lock_edge_t){
-                        .valid = 1u, .resource_id = lock->resource_id,
-                        .hold_site_id = atomic_load_explicit(&lock->hold_site_id, memory_order_relaxed),
-                        .wait_site_id = site, .owner_task_id_gen = owner, .waiter_task_id_gen = waiter,
-                    };
-                    writer->edge_locks[i] = lock;
-                    if (i == hdr->lock_edge_count) ++hdr->lock_edge_count;
+/* Called under flight_lock. A zero owner clears matching edges. A zero
+ * waiter clears every edge for the resource on release. */
+static void flight_update_lock_edges(flight_writer_t* writer, const keel_mutex_holder64_t* lock,
+                                     keel_obs_shm_lock_edge_t edge) {
+    if (!flight_try_fatal()) return;
+    if (!atomic_flag_test_and_set_explicit(&flight_process_fatal_busy, memory_order_acquire)) {
+        keel_obs_shm_header_t* hdr = writer->handle->hdr;
+        uint64_t seq = atomic_load_explicit(&hdr->seqlock, memory_order_relaxed);
+        atomic_store_explicit(&hdr->seqlock, seq + 1u, memory_order_relaxed);
+        atomic_thread_fence(memory_order_release);
+        uint32_t i = 0;
+        if (edge.owner_task_id_gen) {
+            while (i < hdr->lock_edge_count && hdr->lock_edges[i].waiter_task_id_gen != edge.waiter_task_id_gen) ++i;
+            if (i < KEEL_OBS_MAX_LOCK_EDGES) {
+                hdr->lock_edges[i] = edge;
+                writer->edge_locks[i] = lock;
+                if (i == hdr->lock_edge_count) ++hdr->lock_edge_count;
+            }
+        } else {
+            while (i < hdr->lock_edge_count) {
+                if (writer->edge_locks[i] == lock && (!edge.waiter_task_id_gen ||
+                    hdr->lock_edges[i].waiter_task_id_gen == edge.waiter_task_id_gen)) {
+                    uint32_t last = --hdr->lock_edge_count;
+                    hdr->lock_edges[i] = hdr->lock_edges[last];
+                    writer->edge_locks[i] = writer->edge_locks[last];
+                } else {
+                    ++i;
                 }
             }
-            atomic_store_explicit(&hdr->seqlock, seq + 2u, memory_order_release);
-            atomic_flag_clear_explicit(&flight_process_fatal_busy, memory_order_release);
         }
-        flight_release_fatal();
+        atomic_store_explicit(&hdr->seqlock, seq + 2u, memory_order_release);
+        atomic_flag_clear_explicit(&flight_process_fatal_busy, memory_order_release);
+    }
+    flight_release_fatal();
+}
+
+bool keel_obs_flight_lock_tracking(void) {
+    return atomic_load_explicit(&flight_events_enabled, memory_order_relaxed);
+}
+
+bool keel_obs_flight_lock_wait(const keel_mutex_holder64_t* lock, uint64_t waiter, uint32_t site,
+                               uint64_t* owner) {
+    pthread_mutex_lock(&flight_lock);
+    bool published = !waiter || atomic_load_explicit(&lock->state, memory_order_acquire) == 1u;
+    if (published && waiter) *owner = atomic_load_explicit(&lock->owner_task_id_gen, memory_order_relaxed);
+    flight_writer_t* writer = process_flight_writer;
+    if (writer && published && (!waiter || *owner)) {
+        flight_update_lock_edges(writer, lock, (keel_obs_shm_lock_edge_t){
+            .valid = 1u, .resource_id = lock->resource_id,
+            .hold_site_id = atomic_load_explicit(&lock->hold_site_id, memory_order_relaxed),
+            .wait_site_id = site, .owner_task_id_gen = waiter ? *owner : 0, .waiter_task_id_gen = waiter,
+        });
     }
     pthread_mutex_unlock(&flight_lock);
+    return published;
 }
 
 void keel_obs_record_err_site(uint32_t site_id) {

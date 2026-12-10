@@ -586,6 +586,7 @@ int keel_obs_serve_once(keel_obs_stub_t *stub) {
 #pragma weak keel_obs_shm_oob_open
 #pragma weak keel_obs_flight_start
 #pragma weak keel_obs_flight_lock_wait
+#pragma weak keel_obs_flight_lock_tracking
 #pragma weak keel_obs_flight_attach
 #pragma weak keel_obs_flight_detach
 #pragma weak keel_obs_shm_oob_publish_event
