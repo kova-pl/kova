@@ -2364,6 +2364,7 @@ foreach(_fixture IN ITEMS
     rt_coro_stack_carrier
     rt_sched_steal_timer_park
     rt_sync_mutex_sem_channel
+    sync_guard_short_circuit
     rt_wait_core_races
     rt_io_sys_poller_token
     rt_io_reactor_orphan_sched

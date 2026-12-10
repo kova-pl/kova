@@ -17,6 +17,14 @@ fn move_flow_start(st: CompilerState) {
     let _capture: i64 = ivec_push(graph, 0)
     let _obligations: i64 = ivec_push(graph, ivec_new())
     let _suspend_calls: i64 = ivec_push(graph, svec_new())
+    // The most recent boolean result keeps detached true/false exits. Its
+    // join is used by value consumers; condition consumers reuse the exits.
+    let condition: i64 = svec_new()
+    let _value: i64 = svec_push(condition, "")
+    let _condition: i64 = ivec_push(graph, condition)
+    let _condition_join: i64 = ivec_push(graph, -1)
+    let _true_exit: i64 = ivec_push(graph, -1)
+    let _false_exit: i64 = ivec_push(graph, -1)
     write_state_cell(st.move_flow, graph)
     write_state_cell(st.placed_refs, svec_new())
     write_state_cell(st.placement_depths, ivec_new())
@@ -81,6 +89,12 @@ fn flow_step(st: CompilerState, target: i64) {
 }
 
 fn flow_split(st: CompilerState, condition: String) -> i64 {
+    let graph: i64 = read_state_cell(st.move_flow)
+    if graph != 0 && flow_current(st) == ivec_get(graph, 11) &&
+        !str_eq(condition, "") && str_eq(condition, svec_get(ivec_get(graph, 10), 0)) {
+        flow_select(st, ivec_get(graph, 12))
+        return ivec_get(graph, 13)
+    }
     let start: i64 = flow_current(st)
     let yes: i64 = flow_label(st)
     let no: i64 = flow_label(st)
@@ -98,6 +112,24 @@ fn flow_join(st: CompilerState, other: i64) {
     let join: i64 = flow_label(st)
     flow_link(st, other, join)
     flow_step(st, join)
+}
+
+fn flow_boolean_result(st: CompilerState, condition: String, yes: i64, no: i64) {
+    flow_select(st, yes)
+    flow_join(st, no)
+    let graph: i64 = read_state_cell(st.move_flow)
+    if graph != 0 {
+        svec_set(ivec_get(graph, 10), 0, condition)
+        ivec_set(graph, 11, flow_current(st))
+        ivec_set(graph, 12, yes)
+        ivec_set(graph, 13, no)
+    }
+}
+
+fn flow_boolean_not(st: CompilerState, operand: String, result: String) {
+    let no: i64 = flow_split(st, operand)
+    let yes: i64 = flow_current(st)
+    flow_boolean_result(st, result, no, yes)
 }
 
 fn literal_match_key(scrutinee: String) -> String {
