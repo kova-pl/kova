@@ -76,7 +76,7 @@ class StdCoreBoundaryTests(unittest.TestCase):
         self.assertIn(report["roots"]["runtime"], {"rt", "runtime"})
         self.assertIn(report["roots"]["compiler"], {"compiler", "stage1"})
         self.assertGreaterEqual(report["inventory"]["top_level_packages"], 56)
-        self.assertEqual(report["inventory"]["keel_files"]["std"], 224)
+        self.assertEqual(report["inventory"]["keel_files"]["std"], 229)
         self.assertEqual(report["inventory"]["keel_files"]["x"], 2)
         self.assertEqual(report["summary"], {"violations": 0, "warnings": 0})
         self.assertEqual(
@@ -116,7 +116,7 @@ class StdCoreBoundaryTests(unittest.TestCase):
                 B as C }
             """
         )
-        fixture = self.write("std/foo/foo.keel", source)
+        fixture = self.write("std/foo/foo.kova", source)
         self.write_manifest()
         self.replace_manifest(
             lambda manifest: manifest["packages"].__setitem__(
@@ -129,9 +129,9 @@ class StdCoreBoundaryTests(unittest.TestCase):
                 },
             )
         )
-        self.write("x/yaml/yaml.keel", "package x.yaml\n")
-        self.write("rt/boot.keel", "package rt\n")
-        self.write("stage1/main.keel", "package kova\nimport std.foo\n")
+        self.write("x/yaml/yaml.kova", "package x.yaml\n")
+        self.write("rt/boot.kova", "package rt\n")
+        self.write("stage1/main.kova", "package kova\nimport std.foo\n")
 
         loaded = subprocess.run(
             [
@@ -161,11 +161,11 @@ class StdCoreBoundaryTests(unittest.TestCase):
 
     def test_synthetic_baseline_passes_and_compiler_rename_fallback(self):
         self.write_manifest()
-        self.write("std/text/text.keel", "package std.text\n")
-        self.write("std/mem/mem.keel", "package std.mem\n")
-        self.write("x/yaml/yaml.keel", "package x.yaml\n")
-        self.write("rt/boot.keel", "package rt\nimport rt.mem\n")
-        self.write("stage1/main.keel", "package kova\nimport std.text\n")
+        self.write("std/text/text.kova", "package std.text\n")
+        self.write("std/mem/mem.kova", "package std.mem\n")
+        self.write("x/yaml/yaml.kova", "package x.yaml\n")
+        self.write("rt/boot.kova", "package rt\nimport rt.mem\n")
+        self.write("stage1/main.kova", "package kova\nimport std.text\n")
         result, report = self.audit_json()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(report["ok"])
@@ -179,9 +179,9 @@ class StdCoreBoundaryTests(unittest.TestCase):
 
     def test_synthetic_runtime_rename_fallback(self):
         self.write_manifest()
-        self.write("std/text/text.keel", "package std.text\n")
-        self.write("rt/boot.keel", "package rt\n")
-        self.write("stage1/main.keel", "package kova\nimport std.text\n")
+        self.write("std/text/text.kova", "package std.text\n")
+        self.write("rt/boot.kova", "package rt\n")
+        self.write("stage1/main.kova", "package kova\nimport std.text\n")
         result, report = self.audit_json()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(report["roots"]["runtime"], "rt")
@@ -195,10 +195,10 @@ class StdCoreBoundaryTests(unittest.TestCase):
 
     def test_populated_legacy_and_new_runtime_roots_fail_closed(self):
         self.write_manifest()
-        self.write("std/text/text.keel", "package std.text\n")
-        self.write("rt/boot.keel", "package rt\nimport std.text\n")
-        self.write("runtime/live.keel", "package runtime\nimport std.text\n")
-        self.write("stage1/main.keel", "package kova\nimport std.text\n")
+        self.write("std/text/text.kova", "package std.text\n")
+        self.write("rt/boot.kova", "package rt\nimport std.text\n")
+        self.write("runtime/live.kova", "package runtime\nimport std.text\n")
+        self.write("stage1/main.kova", "package kova\nimport std.text\n")
         result, report = self.audit_json()
         self.assertNotEqual(result.returncode, 0)
         self.assert_violation(report, "runtime_root_coexistence")
@@ -207,18 +207,18 @@ class StdCoreBoundaryTests(unittest.TestCase):
         self.assertEqual(
             report["checks"]["runtime_boundary"]["imports"],
             [
-                {"path": "rt/boot.keel", "imported": "std.text"},
-                {"path": "runtime/live.keel", "imported": "std.text"},
+                {"path": "rt/boot.kova", "imported": "std.text"},
+                {"path": "runtime/live.kova", "imported": "std.text"},
             ],
         )
 
     def test_populated_legacy_and_new_compiler_roots_fail_closed(self):
         self.write_manifest()
-        self.write("std/text/text.keel", "package std.text\n")
-        self.write("x/yaml/yaml.keel", "package x.yaml\n")
-        self.write("rt/boot.keel", "package rt\n")
-        self.write("stage1/main.keel", "package kova\nimport x.yaml\n")
-        self.write("compiler/live.keel", "package compiler\nimport x.yaml\n")
+        self.write("std/text/text.kova", "package std.text\n")
+        self.write("x/yaml/yaml.kova", "package x.yaml\n")
+        self.write("rt/boot.kova", "package rt\n")
+        self.write("stage1/main.kova", "package kova\nimport x.yaml\n")
+        self.write("compiler/live.kova", "package compiler\nimport x.yaml\n")
         result, report = self.audit_json()
         self.assertNotEqual(result.returncode, 0)
         self.assert_violation(report, "compiler_root_coexistence")
@@ -227,16 +227,16 @@ class StdCoreBoundaryTests(unittest.TestCase):
         self.assertEqual(
             report["checks"]["compiler_boundary"]["x_imports"],
             [
-                {"path": "compiler/live.keel", "imported": "x.yaml"},
-                {"path": "stage1/main.keel", "imported": "x.yaml"},
+                {"path": "compiler/live.kova", "imported": "x.yaml"},
+                {"path": "stage1/main.kova", "imported": "x.yaml"},
             ],
         )
 
     def test_empty_legacy_directory_is_ignored(self):
         self.write_manifest()
-        self.write("std/text/text.keel", "package std.text\n")
-        self.write("runtime/boot.keel", "package rt\n")
-        self.write("compiler/main.keel", "package kova\nimport std.text\n")
+        self.write("std/text/text.kova", "package std.text\n")
+        self.write("runtime/boot.kova", "package rt\n")
+        self.write("compiler/main.kova", "package kova\nimport std.text\n")
         (self.fixture / "rt").mkdir()
         (self.fixture / "stage1").mkdir()
         result, report = self.audit_json()
@@ -247,9 +247,9 @@ class StdCoreBoundaryTests(unittest.TestCase):
 
     def test_singleton_self_import_fails_closed(self):
         self.write_manifest()
-        self.write("std/foo/foo.keel", "package std.foo\nimport std.foo\n")
-        self.write("rt/boot.keel", "package rt\n")
-        self.write("stage1/main.keel", "package kova\n")
+        self.write("std/foo/foo.kova", "package std.foo\nimport std.foo\n")
+        self.write("rt/boot.kova", "package rt\n")
+        self.write("stage1/main.kova", "package kova\n")
         self.replace_manifest(
             lambda manifest: manifest["packages"].__setitem__(
                 "std.foo",
@@ -268,13 +268,13 @@ class StdCoreBoundaryTests(unittest.TestCase):
 
     def test_nested_module_self_import_fails_closed(self):
         self.write_manifest()
-        self.write("std/foo/foo.keel", "package std.foo\n")
+        self.write("std/foo/foo.kova", "package std.foo\n")
         self.write(
-            "std/foo/parser.keel",
+            "std/foo/parser.kova",
             "package std.foo.parser\nimport std.foo.parser\n",
         )
-        self.write("rt/boot.keel", "package rt\n")
-        self.write("stage1/main.keel", "package kova\n")
+        self.write("rt/boot.kova", "package rt\n")
+        self.write("stage1/main.kova", "package kova\n")
         self.replace_manifest(
             lambda manifest: manifest["packages"].__setitem__(
                 "std.foo",
@@ -293,14 +293,14 @@ class StdCoreBoundaryTests(unittest.TestCase):
 
     def test_intra_package_submodule_import_is_not_a_self_edge(self):
         self.write_manifest()
-        self.write("std/foo/foo.keel", "package std.foo\n")
+        self.write("std/foo/foo.kova", "package std.foo\n")
         self.write(
-            "std/foo/parser.keel",
+            "std/foo/parser.kova",
             "package std.foo.parser\nimport std.foo.lexer\n",
         )
-        self.write("std/foo/lexer.keel", "package std.foo.lexer\n")
-        self.write("rt/boot.keel", "package rt\n")
-        self.write("stage1/main.keel", "package kova\n")
+        self.write("std/foo/lexer.kova", "package std.foo.lexer\n")
+        self.write("rt/boot.kova", "package rt\n")
+        self.write("stage1/main.kova", "package kova\n")
         self.replace_manifest(
             lambda manifest: manifest["packages"].__setitem__(
                 "std.foo",
@@ -319,9 +319,9 @@ class StdCoreBoundaryTests(unittest.TestCase):
 
     def test_unclassified_package_fails_closed(self):
         self.write_manifest()
-        self.write("std/text/text.keel", "package std.text\n")
-        self.write("std/foo/foo.keel", "package std.foo\n")
-        self.write("rt/boot.keel", "package rt\n")
+        self.write("std/text/text.kova", "package std.text\n")
+        self.write("std/foo/foo.kova", "package std.foo\n")
+        self.write("rt/boot.kova", "package rt\n")
         result, report = self.audit_json()
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(report["ok"])
@@ -330,34 +330,34 @@ class StdCoreBoundaryTests(unittest.TestCase):
 
     def test_runtime_import_of_std_text_fails(self):
         self.write_manifest()
-        self.write("std/text/text.keel", "package std.text\n")
-        self.write("rt/boot.keel", "package rt\nimport std.text\n")
+        self.write("std/text/text.kova", "package std.text\n")
+        self.write("rt/boot.kova", "package rt\nimport std.text\n")
         result, report = self.audit_json()
         self.assertNotEqual(result.returncode, 0)
         self.assert_violation(report, "runtime_std_import")
         self.assertEqual(
             report["checks"]["runtime_boundary"]["imports"],
-            [{"path": "rt/boot.keel", "imported": "std.text"}],
+            [{"path": "rt/boot.kova", "imported": "std.text"}],
         )
 
     def test_compiler_import_of_x_yaml_fails(self):
         self.write_manifest()
-        self.write("std/text/text.keel", "package std.text\n")
-        self.write("x/yaml/yaml.keel", "package x.yaml\n")
-        self.write("compiler/main.keel", "package kova\nimport x.yaml\n")
+        self.write("std/text/text.kova", "package std.text\n")
+        self.write("x/yaml/yaml.kova", "package x.yaml\n")
+        self.write("compiler/main.kova", "package kova\nimport x.yaml\n")
         result, report = self.audit_json()
         self.assertNotEqual(result.returncode, 0)
         self.assert_violation(report, "compiler_x_import")
         self.assertEqual(
             report["checks"]["compiler_boundary"]["x_imports"],
-            [{"path": "compiler/main.keel", "imported": "x.yaml"}],
+            [{"path": "compiler/main.kova", "imported": "x.yaml"}],
         )
 
     def test_new_internal_opaque_import_fails(self):
         self.write_manifest()
-        self.write("std/text/text.keel", "package std.text\n")
-        self.write("rt/boot.keel", "package rt\n")
-        self.write("compiler/main.keel", "package kova\n")
+        self.write("std/text/text.kova", "package std.text\n")
+        self.write("rt/boot.kova", "package rt\n")
+        self.write("compiler/main.kova", "package kova\n")
         self.replace_manifest(
             lambda manifest: manifest["packages"].__setitem__(
                 "std.foo",
@@ -378,20 +378,20 @@ class StdCoreBoundaryTests(unittest.TestCase):
             "lazy import internal.opaque.secret",
         ):
             with self.subTest(statement=statement):
-                self.write("std/foo/foo.keel", f"package std.foo\n{statement}\n")
+                self.write("std/foo/foo.kova", f"package std.foo\n{statement}\n")
                 result, report = self.audit_json()
                 self.assertNotEqual(result.returncode, 0)
                 self.assert_violation(report, "internal_opaque_import")
                 self.assertEqual(
                     report["checks"]["internal_opaque"]["imports"],
-                    [{"path": "std/foo/foo.keel", "package": "std.foo"}],
+                    [{"path": "std/foo/foo.kova", "package": "std.foo"}],
                 )
 
     def test_new_scc_cycle_fails(self):
         self.write_manifest()
-        self.write("std/foo/foo.keel", "package std.foo\nimport std.bar\n")
-        self.write("std/bar/bar.keel", "package std.bar\nimport std.foo\n")
-        self.write("rt/boot.keel", "package rt\n")
+        self.write("std/foo/foo.kova", "package std.foo\nimport std.bar\n")
+        self.write("std/bar/bar.kova", "package std.bar\nimport std.foo\n")
+        self.write("rt/boot.kova", "package rt\n")
 
         def classify(manifest):
             for package in ("std.foo", "std.bar"):

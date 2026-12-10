@@ -2,7 +2,7 @@
 
 This suite exercises the Kova `std.fs.capability` contract through a
 deterministic in-memory backend. It performs no host filesystem I/O. The
-checked-in test source remains `.keel` only while the current bridge compiler
+checked-in test source remains `.kova` only while the current bridge compiler
 is used; the intended Kova extension is `.kova`.
 
 ## Run

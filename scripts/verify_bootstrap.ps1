@@ -56,8 +56,8 @@ $kir2 = Join-Path $BuildDir 'stage2.kir'
 $kir3 = Join-Path $BuildDir 'stage3.kir'
 $obj2 = Join-Path $BuildDir 'stage2.o'
 $obj3 = Join-Path $BuildDir 'stage3.o'
-$compilerSource = Join-Path $rootDir 'compiler/kova_s1.keel'
-$hello = Join-Path $rootDir 'examples/hello.keel'
+$compilerSource = Join-Path $rootDir 'compiler/kova_s1.kova'
+$hello = Join-Path $rootDir 'examples/hello.kova'
 
 Write-Host '[1/5] Build public kova (Stage-1)'
 Invoke-CheckedNative 'cmake' @('--build', $BuildDir, '--target', 'kova')

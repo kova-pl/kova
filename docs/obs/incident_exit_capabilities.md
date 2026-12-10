@@ -2,8 +2,8 @@
 
 ## 1. 纯 Kovar 消费边界与 256 KiB 预留区原子落盘
 
-- `compiler/diagnostics/incident_consumer_adapter.keel` 严格作为 `KOV-295` 已提交事件环的只读消费者，绝不篡改 ring 布局、writer 或丢弃策略。
-- `runtime/obs/incident_sink.keel`（`@repr(.c) @no_suspend`）在启动期预留内存块上核算单包硬上限（`256 KiB`）与每小时总字节预算：超限或遇磁盘 I/O 背压时立即转入 `DroppedBudget` / `DroppedIoBackpressure` 并递增丢弃计数，绝不阻塞业务线程。
+- `compiler/diagnostics/incident_consumer_adapter.kova` 严格作为 `KOV-295` 已提交事件环的只读消费者，绝不篡改 ring 布局、writer 或丢弃策略。
+- `runtime/obs/incident_sink.kova`（`@repr(.c) @no_suspend`）在启动期预留内存块上核算单包硬上限（`256 KiB`）与每小时总字节预算：超限或遇磁盘 I/O 背压时立即转入 `DroppedBudget` / `DroppedIoBackpressure` 并递增丢弃计数，绝不阻塞业务线程。
 - 落盘统一调用 `rt.sys` 原始原子系统调用（POSIX `openat / write / fsync / renameat`、Windows `FlushFileBuffers + MoveFileExW` + VEH `@no_suspend` 回调），零 C 信号处理器与零 C 录制器。
 
 ## 2. 五态退出/崩溃恢复能力回执（`ExitRecoveryClass`）

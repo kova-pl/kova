@@ -33,8 +33,8 @@ def structural_workflow_check(text: str, name: str) -> None:
     assert trigger, f"{name} has no 'on' block"
     jobs = re.search(r"(?m)^jobs:$", text)
     assert jobs, f"{name} has no jobs block"
-    for section in ("jobs", "steps"):
-        assert f"{section}:" in text, f"{name} has no {section} block"
+    job_body = text[jobs.end():]
+    assert re.search(r"(?m)^    (steps|uses):", job_body), f"{name} has no job steps or reusable workflow"
 
 
 class RulesetPayloadTests(unittest.TestCase):

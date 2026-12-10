@@ -11,7 +11,7 @@ from source import InvalidParams, Source, identifier, lex
 from syntax import Binding, Scope, Syntax
 
 
-EXTENSIONS = {".keel", ".kova"}
+EXTENSIONS = {".kova"}
 REPO_ROOT = Path(__file__).resolve().parents[3]
 TYPE_KINDS = {"struct", "enum", "trait"}
 TYPE_REFERENCES = TYPE_KINDS | {"type", "generic", "module"}
@@ -81,11 +81,11 @@ class Workspace:
     @staticmethod
     def project_root(directory):
         return next((parent for parent in (directory, *directory.parents)
-                     if (parent / "keel.mod").is_file()), None)
+                     if (parent / "mod.kova").is_file()), None)
 
     @staticmethod
     def has_x_dependency(project):
-        manifest = project / "keel.mod"
+        manifest = project / "mod.kova"
         try:
             words = [token.word for token in lex(manifest.read_text(encoding="utf-8"))
                      if token.kind != "newline"]
@@ -114,18 +114,18 @@ class Workspace:
         nested = relative / leaf
         if parts[0] == "std" or extension_package:
             if extension_package and project and self.has_x_dependency(project):
-                for extension in (".keel", ".bmeta"):
+                for extension in (".kova", ".bmeta"):
                     for layout in (relative, nested):
                         yield project / "src" / layout.with_suffix(extension)
             roots = [*path.parents]
             roots.extend((project, *project.parents) if extension_package and project else (Path.cwd(),))
             roots.append(REPO_ROOT)
             layouts = (nested, relative) if extension_package else (nested,)
-            for extension in (".keel", ".bmeta"):
+            for extension in (".kova", ".bmeta"):
                 for layout in layouts:
                     yield from (root / layout.with_suffix(extension) for root in roots)
             if not extension_package:
-                for extension in (".keel", ".bmeta"):
+                for extension in (".kova", ".bmeta"):
                     yield from (root / relative.with_suffix(extension) for root in roots)
             return
         candidates = [path.parent / relative, entry_dir / relative, entry_dir / leaf]
@@ -135,8 +135,8 @@ class Workspace:
             source = project / "src"
             candidates.extend((source / relative, source / (nested if stage1 else leaf)))
             if stage1:
-                candidates.append(project / ".keel-cache" / relative)
-        for extension in (".keel", ".bmeta"):
+                candidates.append(project / ".kova-cache" / relative)
+        for extension in (".kova", ".bmeta"):
             yield from (candidate.with_suffix(extension) for candidate in candidates)
 
 

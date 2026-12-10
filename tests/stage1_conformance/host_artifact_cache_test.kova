@@ -1,0 +1,138 @@
+package kova_stage1
+
+// Copy this harness beside private copies of the Stage 1 sources. Rename
+// kova_s1.kova's main and build this file with --self-link.
+import kova_s1
+import host_artifact_cache
+import std.bytes.{Bytes}
+import std.mem.{ArenaMgr}
+import std.collections.{Vec}
+import std.crypto.{blake3_hex, blake3_hex_bytes_buf}
+import std.text.{contains}
+
+fn hac_test_index(root: String) -> Result[void, String] {
+    let layout = hac_cache_layout(root)
+    let key = blake3_hex("cgu")
+    let object = Bytes.from_str("object") catch { return Err("allocate object fixture") }
+    let dwo = Bytes.from_str("") catch { return Err("allocate debug fixture") }
+    defer { object.destroy(); dwo.destroy() }
+    let path = try hac_cgu_store(layout, key, object, Some(dwo), false)
+    assert_msg((hac_cgu_lookup(layout, key, true) ?? { "" }) == path, "CGU and zero-length DWO verified")
+    assert_msg(hac_cgu_lookup(layout, key, false).is_none(), "index records the sidecar")
+    let manifest = blake3_hex("module")
+    let keys = Vec[String].new()
+    defer keys.destroy()
+    keys.push(key)
+    keys.push(key)
+    try hac_kir_store(layout, manifest, keys)
+    let cached = hac_kir_lookup(layout, manifest, 2, true) ?? { return Err("read verified module index") }
+    defer cached.destroy()
+    assert_msg(cached.len() == 2, "module index returns both objects")
+    let digests = hac_read_index(path + ".digests")
+    defer digests.destroy()
+    try hac_write_index(path + ".other", digests)
+    let theft = try hpb_read(path + ".other", 1024)
+    try hpb_write(path + ".digests", theft)
+    assert_msg(hac_cgu_lookup(layout, key, true).is_none(), "index checksum binds the filename")
+    return Ok(void)
+}
+
+fn hac_test_wasm(root: String) -> Result[void, String] {
+    let layout = hac_cache_layout(root)
+    let key = blake3_hex("base-chunk")
+    let wasm = Bytes.with_capacity(8) catch { return Err("allocate Wasm fixture") }
+    defer wasm.destroy()
+    let header: [8]u8 = [0, 97, 115, 109, 1, 0, 0, 0]
+    for byte in header { wasm.push_byte(byte) catch { return Err("write Wasm fixture") } }
+    try hac_wasm_store(layout, HacWasmChunk { name: "std_core", key: key }, wasm)
+    let cached = hac_wasm_lookup(layout, key) ?? { return Err("read v2 Wasm action") }
+    defer cached.destroy()
+    assert_msg(cached.eq(wasm), "v2 action resolves its binary CAS object")
+    let digest = blake3_hex_bytes_buf(wasm)
+    let action = hac_action_path(layout, key)
+    try hpb_write(action, "keel.action.v1\n-\n" + digest + "\tchunk.wasm\n")
+    let legacy = hac_wasm_lookup(layout, key) ?? { return Err("read legacy Wasm action") }
+    defer legacy.destroy()
+    assert_msg(legacy.eq(wasm), "v1 action resolves the same object")
+    try hpb_write(action, "keel.action.v2\n-\t-\n" + digest + "\tchunk.wasm\t9\n")
+    assert_msg(hac_wasm_lookup(layout, key).is_none(), "v2 length mismatch is a miss")
+    let sri = try hac_wasm_sri("0000000000000000000000000000000000000000000000000000000000000000")
+    assert_msg(sri == "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "SHA-256 SRI encoding")
+    return Ok(void)
+}
+
+fn hac_test_manifest(root: String) -> Result[void, String] {
+    let snapshot = "{\"files\":[{\"package\":\"demo\"}],\"symbols\":[],\"diagnostics\":[]," +
+        "\"obs_anchors\":[{\"site_id\":9,\"tier\":1,\"qualified_name\":\"demo.live\",\"file\":\"main.kova\",\"line\":3}," +
+        "{\"site_id\":12,\"tier\":2,\"qualified_name\":\"demo.hidden\",\"file\":\"main.kova\"}]," +
+        "\"inferred_effects\":[{\"function\":\"demo.live\",\"may_allocate\":false}]}"
+    let frames = Vec[HacCoroFrame].new()
+    defer frames.destroy()
+    frames.push(HacCoroFrame { symbol: "demo.live", generic_specialization: "", file: "main.kova", line: 3,
+        frame_bytes: Some(128), stackful_fallback: false })
+    let manifest = try hac_obs_extract(snapshot, root, path_join(root, "main.kova"), "image", "test-target", frames)
+    defer hac_obs_destroy(manifest)
+    assert_msg(manifest.sites.len() == 2, "explicit anchor and coroutine frame")
+    let text = try hac_obs_json(manifest)
+    assert_msg(contains(text, "\"coro_frame_includes_header_align\":true"), "frame alignment emitted")
+    assert_msg(contains(text, "\"virtual_file\":\"/keel-ws/demo/main.kova\""), "source virtualized")
+    let parsed = try hac_obs_parse(text)
+    defer hac_obs_destroy(parsed)
+    assert_msg((try hac_obs_json(parsed)) == text, "manifest JSON round trip")
+
+    let lock = "{\"schema\":\"keel.perf-lock.v1\",\"forbid_effects\":[{\"symbol\":\"demo.live\",\"forbid\":[\"alloc\",\"suspend\"]}]," +
+        "\"frame_budgets\":[{\"symbol\":\"demo.live\",\"target\":\"test-target\",\"opt_mode\":\"-O3\"," +
+        "\"max_coro_frame_bytes\":127,\"require_zero_stackful_fallbacks\":true}]}"
+    let effects = Vec[HacPerfEffectCheck].new()
+    let checks = Vec[HacPerfFrameCheck].new()
+    defer { effects.destroy(); checks.destroy() }
+    try hac_perf_checks(lock, snapshot, parsed, "test-target", "-O3", false, effects, checks)
+    assert_msg(!(effects.index_get(0).observed ?? { true }), "explicit negative effect evidence")
+    assert_msg(effects.index_get(1).observed.is_none(), "missing effect evidence stays unknown")
+    assert_msg(checks.index_get(0).status == "exceeded", "bytes checked against selected frame budget")
+    return Ok(void)
+}
+
+fn hac_test_probe(root: String) -> Result[void, String] {
+    let snapshot = "{\"symbols\":[{\"kind\":\"fn\",\"name\":\"observe\",\"qualified_name\":\"demo.observe\"," +
+        "\"file\":\"main.kova\",\"line\":4},{\"kind\":\"struct\",\"name\":\"Record\",\"qualified_name\":\"demo.Record\"}]," +
+        "\"sensitive_types\":[{\"type_name\":\"demo.Record\",\"sensitive_field_mask\":2}],\"diagnostics\":[]}"
+    let kir = "KIR 2\nSTRUCT Record count:i64 credential:i64\nATTR struct Record package_fingerprint \"" +
+        hac_package_fingerprint("demo") + "\"\n; @file 0 \"main.kova\"\n; @loc 0 4 1\n" +
+        "FN observe i64 record:struct:Record enabled:bool\nRET (scalar i64 0)\nENDFN\n"
+    let symbols = hac_probe_bind(kir, path_join(root, "main.kova"), snapshot, "demo.observe")
+    defer hac_probe_symbols_destroy(symbols)
+    assert_msg(symbols.len() == 1, "source and KIR bind one symbol")
+    let spec = hac_probe_parse("at demo.observe when count >= -9223372036854775808 && !enabled capture {count} max_hits=9000") ??
+        { return Err("parse signed limit and compound predicate") }
+    defer hac_probe_spec_destroy(spec)
+    assert_msg(hac_probe_canonical(spec) ==
+        "at demo::observe when ((count>=-9223372036854775808)&&!enabled) capture {count} max_hits=1024", "canonical probe")
+    let allowed = hac_probe_resolve(spec, snapshot, symbols)
+    defer allowed.candidates.destroy()
+    assert_msg(allowed.status == "ok", hac_probe_resolution_json(allowed))
+    assert_msg(hac_probe_shadow(root, allowed, 1, "compiler").is_some(), "permitted probe plans a shadow")
+
+    let denied_spec = hac_probe_parse("at demo::observe when credential == 0 capture {count}") ??
+        { return Err("parse sensitive projection") }
+    defer hac_probe_spec_destroy(denied_spec)
+    let denied = hac_probe_resolve(denied_spec, snapshot, symbols)
+    defer denied.candidates.destroy()
+    assert_msg(hac_probe_resolution_json(denied) == "{\"status\":\"denied\",\"candidates\":[]}", "sensitive predicate denied")
+    return Ok(void)
+}
+
+fn main() -> i64 {
+    let arena = ArenaMgr.create(67108864)
+    defer arena.destroy()
+    with (mem: arena) {
+        let scratch = hps_canonical(hcd_scratch_dir("keel-hac-test-"))
+        assert_msg(scratch != "", "create private scratch")
+        defer hpb_remove_scratch(scratch)
+        hac_test_index(scratch) catch error { assert_msg(false, error) }
+        hac_test_wasm(scratch) catch error { assert_msg(false, error) }
+        hac_test_manifest(scratch) catch error { assert_msg(false, error) }
+        hac_test_probe(scratch) catch error { assert_msg(false, error) }
+    }
+    return 0
+}

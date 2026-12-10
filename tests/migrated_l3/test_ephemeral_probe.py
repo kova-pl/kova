@@ -20,7 +20,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[2]
-FIXTURE = ROOT / "tests/stage1_conformance/rfc6_p1_sensitive_anchors.keel"
+FIXTURE = ROOT / "tests/stage1_conformance/rfc6_p1_sensitive_anchors.kova"
 COMPILER = None
 STAGE0_BMETA = None
 
@@ -143,13 +143,13 @@ fn main() {
 
 
 def make_fixture(work):
-    path = work / "live.keel"
+    path = work / "live.kova"
     path.write_bytes(FIXTURE.read_bytes())
     return path
 
 
 def make_order_fixture(work):
-    path = work / "order.keel"
+    path = work / "order.kova"
     path.write_text(ORDER_FIXTURE, encoding="utf-8", newline="\n")
     return path
 
@@ -208,7 +208,7 @@ class EphemeralProbeMigration(unittest.TestCase):
                      "capture {qty,status} max_hits=16")
         minimum = ("at pkg.order::settle when qty >= -9223372036854775808 "
                    "capture {qty}")
-        root = self.work / ".keel-cache/ephemeral-probes"
+        root = self.work / ".kova-cache/ephemeral-probes"
         expected = [[150, -2], [150, 3]]
         for spec in (exact, alternate, canonical):
             with self.subTest(spec=spec):
@@ -256,7 +256,7 @@ class EphemeralProbeMigration(unittest.TestCase):
 
         limits_dir = self.work / "limits"
         limits_dir.mkdir()
-        limits_source = limits_dir / "limits.keel"
+        limits_source = limits_dir / "limits.kova"
         limits_source.write_text(
             "package pkg\n"
             "fn f(value: i64) -> i64 { return value }\n"
@@ -331,7 +331,7 @@ class EphemeralProbeMigration(unittest.TestCase):
         self.assertIsNone(missing["build_id"])
 
     def test_resolution_same_cgu_ambiguity(self):
-        source = self.work / "order.keel"
+        source = self.work / "order.kova"
         source.write_text(
             "package pkg.order\n"
             "fn settle[T](qty: T) -> T { return qty }\n"
@@ -350,7 +350,7 @@ class EphemeralProbeMigration(unittest.TestCase):
         self.assertEqual(len(candidates), 2)
         self.assertEqual([c["symbol"].rstrip("$") for c in candidates], ["settle$bool", "settle$i64"])
         self.assertEqual(candidates[0]["cgu_key"], candidates[1]["cgu_key"])
-        self.assertFalse((self.work / ".keel-cache/ephemeral-probes").exists())
+        self.assertFalse((self.work / ".kova-cache/ephemeral-probes").exists())
 
     def test_shadow_cache_public_effects(self):
         source = make_fixture(self.work)
@@ -361,7 +361,7 @@ class EphemeralProbeMigration(unittest.TestCase):
         cas.mkdir()
         original = cas / "original-object"
         original.write_text("original-object", encoding="utf-8")
-        root = self.work / ".keel-cache/ephemeral-probes"
+        root = self.work / ".kova-cache/ephemeral-probes"
         spec = "at rfc6_p1_sensitive_anchors::observe capture {count}"
         optimized = probe("run", source, spec, self.work, self.env, "-O2")
         self.assertEqual(optimized.returncode, 2, optimized.stderr)
@@ -403,7 +403,7 @@ class EphemeralProbeMigration(unittest.TestCase):
 
         deny_project = self.work / "deny-project"
         deny_project.mkdir()
-        denied_source = deny_project / "live.keel"
+        denied_source = deny_project / "live.kova"
         denied_source.write_bytes(source.read_bytes())
         denied = probe_result(
             "run", denied_source,
@@ -411,12 +411,12 @@ class EphemeralProbeMigration(unittest.TestCase):
             deny_project, probe_env(deny_project), expect=1,
         )
         self.assert_denied(denied)
-        self.assertFalse((deny_project / ".keel-cache/ephemeral-probes").exists(),
+        self.assertFalse((deny_project / ".kova-cache/ephemeral-probes").exists(),
                          "denial must not create a shadow root")
 
     def test_shadow_key_changes(self):
         source = make_order_fixture(self.work)
-        root = self.work / ".keel-cache/ephemeral-probes"
+        root = self.work / ".kova-cache/ephemeral-probes"
         spec = "at pkg::order::settle capture {qty}"
         first = probe_result("run", source, spec, self.work, self.env)
         expected = [[42], [150], [150], [-(2**63)]]
@@ -446,10 +446,10 @@ class EphemeralProbeMigration(unittest.TestCase):
         marker.write_text("original-object", encoding="utf-8")
         project = self.work / "linked-project"
         project.mkdir()
-        linked_source = project / "live.keel"
+        linked_source = project / "live.kova"
         linked_source.write_bytes(source.read_bytes())
         try:
-            os.symlink(cas, project / ".keel-cache", target_is_directory=True)
+            os.symlink(cas, project / ".kova-cache", target_is_directory=True)
         except OSError as error:
             self.skipTest(f"directory symlinks are unavailable: {error}")
         result = probe("run", linked_source,
@@ -463,7 +463,7 @@ class EphemeralProbeMigration(unittest.TestCase):
         self.assertFalse((cas / "ephemeral-probes").exists())
 
     def test_recorder_public_hits(self):
-        source = self.work / "recorder.keel"
+        source = self.work / "recorder.kova"
         source.write_text(
             "package probe_recorder\n"
             "fn observe(value: i64) -> i64 { return value }\n"
@@ -494,7 +494,7 @@ class EphemeralProbeMigration(unittest.TestCase):
 
     def test_live_probe_cli(self):
         source = FIXTURE.read_bytes()
-        file = self.work / "live.keel"
+        file = self.work / "live.kova"
         file.write_bytes(source)
         bmeta = self.work / "live.bmeta"
         bmeta.write_text("original ABI metadata", encoding="utf-8")
@@ -521,7 +521,7 @@ class EphemeralProbeMigration(unittest.TestCase):
         self.assertEqual(masks, [{"type_name": "rfc6_p1_sensitive_anchors.Record",
                                   "sensitive_field_mask": 2,
                                   "all_fields_sensitive": False}])
-        test_file = self.work / "live_test.keel"
+        test_file = self.work / "live_test.kova"
         test_file.write_text(
             'package probe_fixture\n'
             'fn observe(value: i64) -> i64 { return value }\n'
@@ -539,7 +539,7 @@ class EphemeralProbeMigration(unittest.TestCase):
         self.assertFalse((self.work / "global-cache").exists())
 
     def test_live_sensitive_variant_tag(self):
-        source = self.work / "live.keel"
+        source = self.work / "live.kova"
         fixture = FIXTURE.read_text(encoding="utf-8")
         source.write_text(
             fixture.replace("observe(record: Record)", "observe(record: Record, tag: RecordState)")
@@ -556,7 +556,7 @@ class EphemeralProbeMigration(unittest.TestCase):
                 self.assert_denied(denied)
 
     def test_stage1_snapshot(self):
-        source = self.work / "live.keel"
+        source = self.work / "live.kova"
         source.write_bytes(FIXTURE.read_bytes())
         first = run([COMPILER, "check", source, "--emit-sema-json"], self.work, self.env)
         second = run([COMPILER, "check", source, "--emit-sema-json"], self.work, self.env)
@@ -592,7 +592,7 @@ class EphemeralProbeMigration(unittest.TestCase):
         observed = next(s for s in doc["symbols"]
                         if s["kind"] == "fn" and
                         s["qualified_name"] == "rfc6_p1_sensitive_anchors.observe")
-        self.assertEqual(observed["file"], "live.keel")
+        self.assertEqual(observed["file"], "live.kova")
         self.assertEqual(observed["line"], 40)
         masks = {t["type_name"]: t for t in doc["sensitive_types"]}
         self.assertEqual(masks[pkg + ".Record"]["sensitive_field_mask"], 2)
@@ -619,7 +619,7 @@ class EphemeralProbeMigration(unittest.TestCase):
             self.skipTest("C++ 286: pass --stage0-bmeta for this fixture. The legacy "
                           "compiler rejects the current std/mem pointer syntax and "
                           "produces no bmeta for the fixture.")
-        source = self.work / "live.keel"
+        source = self.work / "live.kova"
         source.write_bytes(FIXTURE.read_bytes())
         stage1 = run([COMPILER, "check", source, "--emit-bmeta"], self.work, self.env)
         self.assertEqual(stage1.returncode, 0, (stage1.stdout, stage1.stderr))

@@ -1,0 +1,77 @@
+package compiler_opt
+
+import stage1.opt.compiler_pgo_layout.{plan_compiler_pgo_layout, verify_pgo_split_disjoint, PgoLinker}
+import std.collections.{Vec}
+
+@test("pgo_split_requires_nonempty_disjoint_canonical_identities")
+fn pgo_split_requires_nonempty_disjoint_canonical_identities() {
+    let train = Vec[String].new()
+    defer train.destroy()
+    let holdout = Vec[String].new()
+    defer holdout.destroy()
+
+    assert(!verify_pgo_split_disjoint(train, holdout))
+    train.push("examples/parse.kova")
+    assert(!verify_pgo_split_disjoint(train, holdout))
+    holdout.push("stage1/parse.kova")
+    assert(verify_pgo_split_disjoint(train, holdout))
+
+    train.push("examples/parse.kova")
+    assert(verify_pgo_split_disjoint(train, holdout))
+    holdout.push("examples/parse.kova")
+    assert(!verify_pgo_split_disjoint(train, holdout))
+    let _overlap = holdout.pop()
+    holdout.push("")
+    assert(!verify_pgo_split_disjoint(train, holdout))
+    let _empty = holdout.pop()
+    train.push("")
+    assert(!verify_pgo_split_disjoint(train, holdout))
+}
+
+@test("profiled_release_forwards_exttsp_at_the_thinlto_link")
+fn profiled_release_forwards_exttsp_at_the_thinlto_link() -> Result[void, String] {
+    let plan = try plan_compiler_pgo_layout(PgoLinker.LldElf, Some("work dir/train.profdata"))
+    defer plan.destroy()
+    assert_eq(plan.instrument_flags.len(), 2)
+    assert_eq(plan.instrument_flags.index_get(0), "-O2")
+    assert_eq(plan.instrument_flags.index_get(1), "-fprofile-instr-generate")
+    assert_eq(plan.release_flags.len(), 5)
+    assert_eq(plan.release_flags.index_get(0), "-O3")
+    assert_eq(plan.release_flags.index_get(1), "-flto=thin")
+    assert_eq(plan.release_flags.index_get(2), "-fprofile-instr-use=work dir/train.profdata")
+    assert_eq(plan.release_flags.index_get(3), "-Wno-profile-instr-unprofiled")
+    assert_eq(plan.release_flags.index_get(4), "-ffunction-sections")
+    assert_eq(plan.linker_flag, "-fuse-ld=lld")
+    assert_eq(plan.release_link_flags.len(), 1)
+    assert_eq(plan.release_link_flags.index_get(0), "-Wl,--mllvm=-enable-ext-tsp-block-placement=1")
+
+    let macho = try plan_compiler_pgo_layout(PgoLinker.LldMachO, Some("train.profdata"))
+    defer macho.destroy()
+    assert_eq(macho.linker_flag, "-fuse-ld=lld")
+    assert_eq(macho.release_link_flags.index_get(0), "-Wl,-mllvm,-enable-ext-tsp-block-placement=1")
+
+    let gold = try plan_compiler_pgo_layout(PgoLinker.Gold, Some("train.profdata"))
+    defer gold.destroy()
+    assert_eq(gold.linker_flag, "-fuse-ld=gold")
+    assert_eq(gold.release_link_flags.index_get(0), "-Wl,-plugin-opt=-enable-ext-tsp-block-placement=1")
+    return Ok(void)
+}
+
+@test("missing_profile_tool_selects_plain_thinlto")
+fn missing_profile_tool_selects_plain_thinlto() -> Result[void, String] {
+    let plan = try plan_compiler_pgo_layout(PgoLinker.LldElf, None)
+    defer plan.destroy()
+    assert(plan.instrument_flags.is_empty())
+    assert(plan.release_link_flags.is_empty())
+    assert_eq(plan.release_flags.len(), 2)
+    assert_eq(plan.release_flags.index_get(0), "-O3")
+    assert_eq(plan.release_flags.index_get(1), "-flto=thin")
+    match plan_compiler_pgo_layout(PgoLinker.LldElf, Some("")) {
+        Ok(invalid) => {
+            invalid.destroy()
+            assert(false)
+        },
+        Err(_) => {},
+    }
+    return Ok(void)
+}

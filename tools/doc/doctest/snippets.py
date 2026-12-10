@@ -7,7 +7,7 @@ from pathlib import Path
 
 from extract import Line, erase_block_docs, lexemes
 
-SOURCE = "_keel_doctest_example.keel"
+SOURCE = "_kova_doctest_example.kova"
 PACKAGE = re.compile(r"[ \t]*package\b")
 PACKAGE_NAME = re.compile(r"(\s*package\s+)([A-Za-z_]\w*(?:\s*\.\s*[A-Za-z_]\w*)*)")
 IMPORT = re.compile(r"\s*(?:lazy\s+)?import\s+([A-Za-z_]\w*(?:\s*\.\s*[A-Za-z_]\w*)*)")
@@ -41,7 +41,7 @@ class Context:
 def sources_with_block_docs(src):
     sources = {}
     has_block_docs = False
-    for path in src.rglob("*.keel"):
+    for path in src.rglob("*.kova"):
         if not path.is_file():
             continue
         text = path.read_text(encoding="utf-8")
@@ -60,11 +60,11 @@ def mount_sources(context, directory):
         # the generated caller. Expose siblings in the caller's directory too.
         for sibling in original.parent.iterdir():
             if sibling != original and sibling.name != SOURCE and not sibling.name.startswith(".") and (
-                sibling.is_dir() or sibling.suffix in {".keel", ".bmeta"}
+                sibling.is_dir() or sibling.suffix in {".kova", ".bmeta"}
             ):
                 (directory / sibling.name).symlink_to(sibling)
 
-        mounted = directory / f"{context.module}.keel"
+        mounted = directory / f"{context.module}.kova"
         compatible = erase_block_docs(original.read_text(encoding="utf-8"))
         mounted.write_text(compatible, encoding="utf-8")
         source_paths[mounted] = original
@@ -82,7 +82,7 @@ def mount_sources(context, directory):
     for alias, original in context.aliases:
         relative = original.relative_to(src)
         shadow = directory / relative
-        mounted = directory / f"{alias}.keel"
+        mounted = directory / f"{alias}.kova"
         if not mounted.exists():
             mounted.symlink_to(shadow if shadow in source_paths else original)
         native = ".".join(relative.with_suffix("").parts)
@@ -93,31 +93,31 @@ def mount_sources(context, directory):
 
 def context_for(file, package_root):
     root = package_root or next(
-        (parent for parent in file.parents if (parent / "keel.mod").is_file()), None
+        (parent for parent in file.parents if (parent / "mod.kova").is_file()), None
     )
     if root is None:
-        if file.suffix == ".keel":
+        if file.suffix == ".kova":
             module = file.stem
             if not re.fullmatch(r"[A-Za-z_]\w*", module) or module == "std" or file.name == SOURCE:
                 module = "_keel_documented"
-                while (file.parent / f"{module}.keel").exists():
+                while (file.parent / f"{module}.kova").exists():
                     module += "_"
             return Context(None, module, (), file)
         return Context(None, None, ())
 
-    manifest = (root / "keel.mod").read_text(encoding="utf-8")
+    manifest = (root / "mod.kova").read_text(encoding="utf-8")
     match = MANIFEST_NAME.search(manifest)
     name = match[1] if match else None
     src = root / "src"
-    native_entry = src / f"{name}.keel" if name else None
-    entry = next((p for p in (native_entry, src / "lib.keel", src / "main.keel")
+    native_entry = src / f"{name}.kova" if name else None
+    entry = next((p for p in (native_entry, src / "lib.kova", src / "main.kova")
                   if p is not None and p.is_file()), None)
     aliases = []
     if name and entry and entry != native_entry:
         aliases.append((name, entry))
 
     module = None
-    if file.suffix == ".keel" and file.is_relative_to(src):
+    if file.suffix == ".kova" and file.is_relative_to(src):
         module = ".".join(file.relative_to(src).with_suffix("").parts)
         if file == entry and name:
             module = name

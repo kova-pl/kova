@@ -68,8 +68,8 @@ cd "$work"
 
 if [[ "$mode" == bootstrap || "$mode" == both ]]; then
     mkdir bootstrap
-    cp "$root"/std/semver/kernel/*.keel "$here"/bootstrap.keel "$here"/*_cases.keel bootstrap/
-    "$compiler" test bootstrap/bootstrap.keel
+    cp "$root"/std/semver/kernel/*.kova "$here"/bootstrap.kova "$here"/*_cases.kova bootstrap/
+    "$compiler" test bootstrap/bootstrap.kova
 fi
 
 if [[ "$mode" == standard || "$mode" == both ]]; then
@@ -81,9 +81,9 @@ if [[ "$mode" == standard || "$mode" == both ]]; then
     fi
     staged_compiler="toolchain/bin/$(basename "$compiler")"
     cp "$compiler" "$staged_compiler"
-    cp "$here"/standard.keel "$here"/*_cases.keel standard/
+    cp "$here"/standard.kova "$here"/*_cases.kova standard/
 
-    standard_args=(test standard/standard.keel)
+    standard_args=(test standard/standard.kova)
     if [[ -f "$runtime_dir/libkeel_rt.a" ]]; then
         # A baked-in build path can mask a missing staged archive during linking.
         if [[ ! -f toolchain/lib/libkeel_rt.a ]]; then

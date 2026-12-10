@@ -137,7 +137,7 @@ def verify_native(path):
 
 
 def verify(fixture):
-    direct = fixture.compile("wasm.keel", "direct.wasm", WASM, "direct")
+    direct = fixture.compile("wasm.kova", "direct.wasm", WASM, "direct")
     assert "backend: direct (wasm32)" in direct.stderr, direct.stderr
     wasm_assertions = """
 assert.equal(exp.keel_fn_main(), 42);
@@ -145,43 +145,43 @@ assert.equal(exp.wrap32(2147483647), -2147483630);
 assert.equal(exp.wide(1n), -9223372036854775808n);
 """
     fixture.wasm("direct.wasm", wasm_assertions)
-    fixture.compile("wasm.keel", "llvm.wasm", WASM)
+    fixture.compile("wasm.kova", "llvm.wasm", WASM)
     default_wasm = (fixture.root / "llvm.wasm").read_bytes()
-    llvm = fixture.compile("wasm.keel", "llvm.wasm", WASM, "llvm")
+    llvm = fixture.compile("wasm.kova", "llvm.wasm", WASM, "llvm")
     assert "backend: direct" not in llvm.stderr, llvm.stderr
     fixture.wasm("llvm.wasm", wasm_assertions)
     assert (fixture.root / "llvm.wasm").read_bytes() == default_wasm
 
-    native = fixture.compile("native.keel", "direct.o", ELF, "direct")
+    native = fixture.compile("native.kova", "direct.o", ELF, "direct")
     assert "backend: direct (aarch64 ELF64)" in native.stderr, native.stderr
     verify_native(fixture.root / "direct.o")
-    implicit = fixture.compile("native.keel", "implicit.o", ("--target=aarch64",), "direct")
+    implicit = fixture.compile("native.kova", "implicit.o", ("--target=aarch64",), "direct")
     assert "backend: direct (aarch64 ELF64)" in implicit.stderr, implicit.stderr
     assert (fixture.root / "implicit.o").read_bytes() == (fixture.root / "direct.o").read_bytes()
 
-    fallback = fixture.compile("fallback.keel", "fallback.wasm", WASM, "direct")
+    fallback = fixture.compile("fallback.kova", "fallback.wasm", WASM, "direct")
     assert "backend: direct -> llvm (unsupported KIR" in fallback.stderr, fallback.stderr
     fixture.wasm("fallback.wasm", "assert.equal(exp.keel_fn_main(), 23); assert.equal(exp.choose(1), 87);")
     fallback_wasm = (fixture.root / "fallback.wasm").read_bytes()
-    fixture.compile("fallback.keel", "fallback.wasm", WASM, "llvm")
+    fixture.compile("fallback.kova", "fallback.wasm", WASM, "llvm")
     assert (fixture.root / "fallback.wasm").read_bytes() == fallback_wasm
     if ARM_HOST:
-        fallback = fixture.compile("fallback.keel", "fallback.o", ELF, "direct")
+        fallback = fixture.compile("fallback.kova", "fallback.o", ELF, "direct")
         assert "backend: direct -> llvm (unsupported KIR" in fallback.stderr, fallback.stderr
         sections = elf_sections(fixture.root / "fallback.o")
         assert any(data for name, data in sections.items() if name == ".text" or name.startswith(".text."))
-        native = fixture.compile("native.keel", "native.o", ("--emit-obj",), "direct")
+        native = fixture.compile("native.kova", "native.o", ("--emit-obj",), "direct")
         assert "backend: direct (aarch64 ELF64)" in native.stderr, native.stderr
         verify_native(fixture.root / "native.o")
 
-    invalid = fixture.compile("wasm.keel", "invalid.wasm", WASM, "invalid", status=2)
+    invalid = fixture.compile("wasm.kova", "invalid.wasm", WASM, "invalid", status=2)
     assert "--backend" in invalid.stderr and not (fixture.root / "invalid.wasm").exists()
 
 
 def benchmark(fixture, runs):
-    cases = [("Wasm32", "wasm.keel", "bench.wasm", (*WASM, "--wasm-bridge=none"))]
+    cases = [("Wasm32", "wasm.kova", "bench.wasm", (*WASM, "--wasm-bridge=none"))]
     if ARM_HOST:
-        cases.append(("AArch64 ELF64", "native.keel", "bench.o", ELF))
+        cases.append(("AArch64 ELF64", "native.kova", "bench.o", ELF))
     for label, source, output, target in cases:
         samples = {"llvm": [], "direct": []}
         for i in range(runs + 3):
@@ -205,7 +205,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="kova-direct-backend-") as directory:
         root = Path(directory)
         for name, source in (("wasm", WASM_SOURCE), ("native", NATIVE_SOURCE), ("fallback", FALLBACK_SOURCE)):
-            (root / f"{name}.keel").write_text(source, encoding="utf-8")
+            (root / f"{name}.kova").write_text(source, encoding="utf-8")
         fixture = Fixture(args.compiler.absolute(), args.node.absolute(), root)
         verify(fixture)
         print("Direct Wasm32 execution, AArch64 ELF64/DWARF5, and LLVM fallback verified")

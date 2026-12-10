@@ -253,7 +253,7 @@ def run_profile(
             generators.edit_root_interface(workspace)
         elif scenario == "worktree2_cold":
             source = shutil.copytree(
-                source, base / "worktree2", ignore=shutil.ignore_patterns(".keel-cache"),
+                source, base / "worktree2", ignore=shutil.ignore_patterns(".kova-cache"),
             )
 
         executable = base / f"{source.name}-app"

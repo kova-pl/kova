@@ -19,7 +19,7 @@ DATA = TOOLS / "data" / "16.0.0"
 GRAPHEME_TEST = DATA / "auxiliary" / "GraphemeBreakTest.txt"
 NORMALIZATION_TEST = DATA / "NormalizationTest.txt"
 GENERATOR = ROOT / "std" / "unicode" / "text" / "generate_tables.py"
-TABLES = ROOT / "std" / "unicode" / "text" / "tables.keel"
+TABLES = ROOT / "std" / "unicode" / "text" / "tables.kova"
 KOVA = os.environ.get("KOVA", "")
 NFC_SHARD_ROWS = 1000
 
@@ -500,7 +500,7 @@ fn main() -> i64 {
 
 
 def test_table_provenance(temporary: Path) -> None:
-    generated = temporary / "tables.keel"
+    generated = temporary / "tables.kova"
     completed = subprocess.run(
         [
             sys.executable,
@@ -530,7 +530,7 @@ def test_table_provenance(temporary: Path) -> None:
 
 def test_graphemes(temporary: Path) -> int:
     cases = parse_grapheme_vectors()
-    fixture = temporary / "grapheme_conformance.keel"
+    fixture = temporary / "grapheme_conformance.kova"
     fixture.write_text(grapheme_fixture(cases), encoding="utf-8")
     run_keel(fixture, temporary / "tmp", "grapheme conformance")
     return len(cases)
@@ -544,20 +544,20 @@ def test_normalization(temporary: Path) -> tuple[int, int]:
     for shard in range(shard_count):
         start = shard * NFC_SHARD_ROWS
         chunk = assertions[start : start + NFC_SHARD_ROWS]
-        fixture = fixture_dir / f"shard_{shard:02d}.keel"
+        fixture = fixture_dir / f"shard_{shard:02d}.kova"
         fixture.write_text(normalization_fixture(chunk), encoding="utf-8")
         run_keel(fixture, temporary / "tmp", f"NFC shard {shard + 1}/{shard_count}")
     return row_count, len(assertions)
 
 
 def test_edges(temporary: Path) -> None:
-    fixture = temporary / "edges.keel"
+    fixture = temporary / "edges.kova"
     fixture.write_text(EDGE_SOURCE, encoding="utf-8")
     run_keel(fixture, temporary / "tmp", "bounded edge cases", "--sanitize=mem")
 
 
 def test_private_helpers(temporary: Path) -> None:
-    fixture = temporary / "private_helpers.keel"
+    fixture = temporary / "private_helpers.kova"
     fixture.write_text(PRIVATE_HELPERS_SOURCE, encoding="utf-8")
     completed = subprocess.run(
         [KOVA, "check", str(fixture)],

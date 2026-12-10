@@ -1,0 +1,97 @@
+package kova_stage1
+
+// Import with the Stage-1 driver in a private harness, then call
+// host_wasm_split_tests from the harness main.
+
+import host_wasm_split
+import build_options
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+
+fn hws_test_ok[T](result: Result[T, String]) -> T {
+    return match result {
+        Ok(value) => value,
+        Err(reason) => { assert_msg(false, reason); hws_test_ok(result) },
+    }
+}
+
+fn hws_test_chunks() {
+    let fingerprint = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let mut runtime = hws_new_package("keel_rt_core")
+    let mut core = hws_new_package("std_core")
+    let mut util = hws_new_package("util")
+    let mut route = hws_new_package("route")
+    let mut entry = hws_new_package("app")
+    runtime.semantic_fingerprint = fingerprint
+    core.semantic_fingerprint = fingerprint
+    util.semantic_fingerprint = fingerprint
+    route.semantic_fingerprint = fingerprint
+    entry.semantic_fingerprint = fingerprint
+    entry.eager_imports.push("util")
+    entry.lazy_imports.push("route")
+    route.eager_imports.push("util")
+    let packages = Vec[HwsPackage].new()
+    defer packages.destroy()
+    for package in [entry, route, util, core, runtime] { packages.push(package) }
+    defer { for package in packages { hws_destroy_package(package) } }
+    let plan = hws_test_ok(hws_plan_chunks("app", fingerprint, 5, packages))
+    defer hws_destroy_chunk_plan(plan)
+    let app = hws_chunk(plan, "app")
+    assert_msg(app.layer == 3 && hws_chunk(plan, "route").layer == 3, "lazy route and entry are leaves")
+    assert_msg(app.preload.len() == 3 && app.preload.index_get(2) == "keel:util@0123456789abcdef", "dependency-ordered preload")
+    assert_msg(!build_text_contains(hws_importmap_json(plan), "\"preload\":{\"keel:route@0123456789abcdef\":[\"keel:app"), "no reverse route dependency")
+    assert_msg(hws_test_ok(hws_sri("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")) ==
+        "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=", "SRI base64")
+    util.eager_imports.push("route")
+    let rejected = hws_plan_chunks("app", fingerprint, 5, packages)
+    match rejected {
+        Ok(invalid) => { hws_destroy_chunk_plan(invalid); assert_msg(false, "eager import of a leaf accepted") },
+        Err(reason) => assert_msg(reason == "invalid eager WASM import `util` -> `route`", reason),
+    }
+}
+
+fn hws_test_source() {
+    let source = "//! Module\n@label(\"(\" )\npackage app\n/* import fake */\n" +
+        "lazy\timport route as r\nimport pdf.{\nExport as E,\n}\nfn main() { let x = f\"{(1)}\" }\n"
+    let parsed = hws_test_ok(hws_scan_source_imports(source, "main.kova"))
+    defer parsed.imports.destroy()
+    assert_msg(parsed.package == "app" && parsed.imports.len() == 2, "source preamble")
+    let first = parsed.imports.index_get(0)
+    let second = parsed.imports.index_get(1)
+    assert_msg(first.target == "route" && first.line == 5, "lazy import location")
+    assert_msg(build_text_slice(source, first.start, first.end) == "lazy\timport route as r", "lazy span includes modifier")
+    assert_msg(build_text_slice(source, first.import_offset, first.end) == "import route as r", "original import span")
+    assert_msg(second.target == "pdf" && build_text_slice(source, second.start, second.end) == "import pdf.{\nExport as E,\n}", "multiline import span")
+    let invalid = hws_scan_source_imports("package app\nimport route\nfn main() { [) }", "main.kova")
+    match invalid {
+        Ok(result) => { result.imports.destroy(); assert_msg(false, "unbalanced source accepted") },
+        Err(reason) => assert_msg(build_text_contains(reason, "invalid Keel"), reason),
+    }
+}
+
+fn hws_test_binary() {
+    // One () -> () function named "run" by the export section.
+    let made = Bytes.create() catch { assert_msg(false, "cannot allocate Wasm fixture"); return }
+    defer made.destroy()
+    for value in [0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0,
+        7, 7, 1, 3, 114, 117, 110, 0, 0, 10, 4, 1, 2, 0, 11] {
+        made.push_byte(builtin.lossy_to[u8](value)) catch { assert_msg(false, "cannot append Wasm fixture"); return }
+    }
+    let module = hws_test_ok(hws_parse_binary_sizes(made))
+    defer hws_destroy_binary_sizes(module)
+    assert_msg(module.raw_bytes == 33 && module.sections.len() == 4, "module section accounting")
+    let body = module.functions.index_get(0)
+    assert_msg(body.name == "run" && body.index == 0 && body.offset == 31 && body.raw_bytes == 2, "function body accounting")
+    made.set_len(32)
+    let invalid = hws_parse_binary_sizes(made)
+    match invalid {
+        Ok(result) => { hws_destroy_binary_sizes(result); assert_msg(false, "truncated Wasm accepted") },
+        Err(reason) => assert_msg(build_text_contains(reason, "truncated field"), reason),
+    }
+}
+
+pub fn host_wasm_split_tests() {
+    hws_test_chunks()
+    hws_test_source()
+    hws_test_binary()
+}

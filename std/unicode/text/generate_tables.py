@@ -22,7 +22,7 @@ sys.dont_write_bytecode = True
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_REPO_ROOT = SCRIPT_DIR.parents[2]
-DEFAULT_OUTPUT = SCRIPT_DIR / "tables.keel"
+DEFAULT_OUTPUT = SCRIPT_DIR / "tables.kova"
 
 GCB_VALUES = {
     "Other": "GCB_OTHER",
@@ -260,13 +260,13 @@ def render(result: dict[str, object]) -> bytes:
 
 def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Generate std/unicode/text/tables.keel from tools/unicode16"
+        description="Generate std/unicode/text/tables.kova from tools/unicode16"
     )
     parser.add_argument("--repo-root", help="checkout root containing tools/unicode16")
     parser.add_argument(
         "--output",
         default=str(DEFAULT_OUTPUT),
-        help="output .keel path (defaults to std/unicode/text/tables.keel)",
+        help="output .kova path (defaults to std/unicode/text/tables.kova)",
     )
     return parser.parse_args(argv)
 

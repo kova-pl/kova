@@ -23,22 +23,22 @@ class TestKov760G13Status(unittest.TestCase):
             pkg = Path(tmp) / "arg_governor"
             pkg.mkdir()
             for name in (
-                "g00_baseline_contract.keel",
-                "g01_config_policy.keel",
-                "g02_broker_discovery.keel",
-                "g03_pressure_sampler.keel",
-                "g04_whole_profile_ledger.keel",
-                "g05_feedback_controller.keel",
-                "g06_recoverable_wal.keel",
-                "g07_compiler_pipeline_adapter.keel",
-                "g08_test_runner_adapter.keel",
-                "g13_status_explain.keel",
+                "g00_baseline_contract.kova",
+                "g01_config_policy.kova",
+                "g02_broker_discovery.kova",
+                "g03_pressure_sampler.kova",
+                "g04_whole_profile_ledger.kova",
+                "g05_feedback_controller.kova",
+                "g06_recoverable_wal.kova",
+                "g07_compiler_pipeline_adapter.kova",
+                "g08_test_runner_adapter.kova",
+                "g13_status_explain.kova",
             ):
                 shutil.copy2(REPO_ROOT / "compiler/arg_governor" / name, pkg / name)
-            shutil.copy2(REPO_ROOT / "tests/arg_governor/test_kov760_g13_status.keel", pkg / "test_kov760_g13_status.keel")
+            shutil.copy2(REPO_ROOT / "tests/arg_governor/test_kov760_g13_status.kova", pkg / "test_kov760_g13_status.kova")
             env = dict(os.environ, TMPDIR=str(EXEC_TMP_ROOT))
             r = subprocess.run(
-                [str(KOVA_BIN), "test", "--sanitize=mem", str(pkg / "test_kov760_g13_status.keel")],
+                [str(KOVA_BIN), "test", "--sanitize=mem", str(pkg / "test_kov760_g13_status.kova")],
                 cwd=pkg,
                 env=env,
                 capture_output=True,

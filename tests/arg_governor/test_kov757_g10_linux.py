@@ -27,16 +27,16 @@ class TestKov757G10Linux(unittest.TestCase):
             pkg = Path(tmp) / "arg_governor"
             pkg.mkdir()
             for name in (
-                "g00_baseline_contract.keel",
-                "g01_config_policy.keel",
-                "g03_pressure_sampler.keel",
-                "g10_linux_cgroup_psi.keel",
+                "g00_baseline_contract.kova",
+                "g01_config_policy.kova",
+                "g03_pressure_sampler.kova",
+                "g10_linux_cgroup_psi.kova",
             ):
                 shutil.copy2(REPO_ROOT / "compiler/arg_governor" / name, pkg / name)
-            shutil.copy2(REPO_ROOT / "tests/arg_governor/test_kov757_g10_linux.keel", pkg / "test_kov757_g10_linux.keel")
+            shutil.copy2(REPO_ROOT / "tests/arg_governor/test_kov757_g10_linux.kova", pkg / "test_kov757_g10_linux.kova")
             env = dict(os.environ, TMPDIR=str(EXEC_TMP_ROOT))
             r = subprocess.run(
-                [str(KOVA_BIN), "test", "--sanitize=mem", str(pkg / "test_kov757_g10_linux.keel")],
+                [str(KOVA_BIN), "test", "--sanitize=mem", str(pkg / "test_kov757_g10_linux.kova")],
                 cwd=pkg,
                 env=env,
                 capture_output=True,

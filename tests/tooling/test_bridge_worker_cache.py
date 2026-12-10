@@ -58,7 +58,7 @@ class BridgeWorkerCacheTests(unittest.TestCase):
             self.assertEqual(worker.returncode, 69, worker.stderr)
             self.assertIn(b"cannot read LLVM worker request", worker.stderr)
 
-            source = root / "main.keel"
+            source = root / "main.kova"
             source.write_text("fn main() -> i64 { return 42 }\n", encoding="utf-8")
             output = root / ("hello.exe" if os.name == "nt" else "hello")
             subprocess.run([kova, "build", source.name, "--release", "-o", output.name],

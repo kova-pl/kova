@@ -12,7 +12,7 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-STATE_SOURCES = tuple(sorted((ROOT / 'compiler').glob('state*.keel')))
+STATE_SOURCES = tuple(sorted((ROOT / 'compiler').glob('state*.kova')))
 SCRIPT = ROOT / 'scripts/migrate_bc04_as.py'
 SPEC = importlib.util.spec_from_file_location('migrate_bc04_as', SCRIPT)
 MIGRATION = importlib.util.module_from_spec(SPEC)
@@ -209,7 +209,7 @@ class MigrationTests(unittest.TestCase):
 
     def test_cli_modes_preserve_bytes_and_are_idempotent(self):
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / 'input.keel'
+            path = Path(directory) / 'input.kova'
             original = b'// \xe4\xbf\x9d\xe7\x95\x99\r\nfn f(x: i64) { return x as u8 }\r\n'
             path.write_bytes(original)
             self.assertEqual(self.cli('check', path).returncode, 1)
@@ -228,21 +228,21 @@ class MigrationTests(unittest.TestCase):
     def test_cli_ambiguities_errors_and_directories(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            path = root / 'input.keel'
+            path = root / 'input.kova'
             path.write_text('fn f(x: Alias) { return x as u8 }')
             self.assertEqual(self.cli('apply', root).returncode, 1)
             self.assertIn('ambiguous', self.cli('check', root).stdout)
             self.assertEqual(self.cli('check', root / 'missing').returncode, 2)
-            safe = root / 'a.keel'
+            safe = root / 'a.kova'
             safe.write_text('fn f(x: i64) { return x as u8 }')
-            malformed = root / 'z.keel'
+            malformed = root / 'z.kova'
             malformed.write_text('fn f() { let x = "unterminated')
             self.assertEqual(self.cli('apply', root).returncode, 2)
             self.assertIn('x as u8', safe.read_text())
 
     def test_cli_continued_initializer_requires_review(self):
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / 'input.keel'
+            path = Path(directory) / 'input.kova'
             original = (b'fn f(x: i64) {\r\n let x: u32 = 1 + // continued\r\n'
                         b' x as u32\r\n return x as i64\r\n}\r\n')
             path.write_bytes(original)
@@ -263,7 +263,7 @@ class MigrationTests(unittest.TestCase):
 
     def test_cli_multiline_else_initializer_requires_review(self):
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / 'input.keel'
+            path = Path(directory) / 'input.kova'
             original = (b'fn f(x: i64, flag: bool) {\r\n'
                         b' let x: u32 = if flag { 0 as u32 } // continued\r\n'
                         b' else { x as u32 }\r\n return x as i64\r\n}\r\n')
@@ -299,7 +299,7 @@ class MigrationTests(unittest.TestCase):
         functions = []
         for name in ('sym_index_hash', 'pair_index_hash'):
             functions.append(re.search(r'fn ' + name + r'\([^\n]*\n.*?\n}', source, re.S).group())
-        abi = (ROOT / 'compiler/runtime_abi.keel').read_text(encoding='utf-8')
+        abi = (ROOT / 'compiler/runtime_abi.kova').read_text(encoding='utf-8')
         functions.append(re.search(r'fn str_len\([^\n]*\n.*?\n}', abi, re.S).group())
         mask = (1 << 64) - 1
 
@@ -356,7 +356,7 @@ fn migrated_pointer(p: *mut u8) -> *const u32 { return unsafe { p as *const u32 
                    'fn state_hash_bit_patterns() -> void {\n'
                    + '\n'.join(checks) + '\n}\n')
         with tempfile.TemporaryDirectory(prefix='keel-bc04-hash-') as directory:
-            path = Path(directory) / 'hash_test.keel'
+            path = Path(directory) / 'hash_test.kova'
             path.write_text(harness, encoding='utf-8')
             result = subprocess.run([COMPILER, 'test', path], cwd=ROOT,
                                     capture_output=True, encoding='utf-8', timeout=120)

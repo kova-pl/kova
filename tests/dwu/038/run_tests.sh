@@ -35,8 +35,8 @@ export TMPDIR="$scratch"
 cd "$root"
 
 "$compiler" fmt --check \
-    std/unicode/properties/properties.keel \
-    std/unicode/properties/tables.keel \
-    tests/dwu/038/vectors.keel
+    std/unicode/properties/properties.kova \
+    std/unicode/properties/tables.kova \
+    tests/dwu/038/vectors.kova
 
 python3 -B "$here/run_tests.py" --compiler "$compiler" --scratch "$scratch"

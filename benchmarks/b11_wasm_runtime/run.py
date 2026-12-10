@@ -275,7 +275,7 @@ def build_artifacts(kova: Path, work: Path) -> dict[str, dict[str, Path]]:
     for profile, optimization in KEEL_PROFILES:
         artifacts[profile] = {}
         for artifact in ("minimal", "compute"):
-            source = SUITE / "keel" / f"{artifact}.keel"
+            source = SUITE / "keel" / f"{artifact}.kova"
             output = work / f"{profile}-{artifact}.wasm"
             print(f"B11 build {profile} {artifact}", file=sys.stderr, flush=True)
             run_capture(

@@ -29,7 +29,7 @@ cleanup() {
 }
 trap cleanup EXIT HUP INT TERM
 
-"$compiler" build tests/dwu/008/rfc7541_test.keel -o "$work/rfc7541_test"
+"$compiler" build tests/dwu/008/rfc7541_test.kova -o "$work/rfc7541_test"
 "$work/rfc7541_test"
-"$compiler" build tests/dwu/008/rejection_test.keel -o "$work/rejection_test"
+"$compiler" build tests/dwu/008/rejection_test.kova -o "$work/rejection_test"
 "$work/rejection_test"

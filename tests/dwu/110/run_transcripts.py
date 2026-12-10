@@ -80,7 +80,7 @@ def check_edit_order(edit_groups):
 
 def snapshot(root):
     return {path.relative_to(root): (path.read_bytes(), path.stat().st_mode)
-            for path in root.rglob("*.keel") if path.is_file()}
+            for path in root.rglob("*.kova") if path.is_file()}
 
 
 def main():
@@ -91,10 +91,10 @@ def main():
         root = sandbox / "workspace"
         outside = sandbox / "outside"
         second = sandbox / "second"
-        (root / "outside.keel").symlink_to(outside / "outside.keel")
+        (root / "outside.kova").symlink_to(outside / "outside.kova")
         for client in (outside, second):
-            (client / "model.keel").symlink_to(root / "model.keel")
-        (root / "readonly.keel").chmod(0o444)
+            (client / "model.kova").symlink_to(root / "model.kova")
+        (root / "readonly.kova").chmod(0o444)
         files = {"@ROOT@": root, "@OUTSIDE@": outside, "@SECOND@": second}
         disk_before = snapshot(sandbox)
         for transcript in sorted(FIXTURES.glob("*.requests.jsonl")):

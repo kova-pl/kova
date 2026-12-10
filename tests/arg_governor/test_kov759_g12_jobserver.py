@@ -47,12 +47,12 @@ class TestKov759G12Jobserver(unittest.TestCase):
 
             pkg = Path(tmp) / "arg_governor"
             pkg.mkdir()
-            for name in ("g00_baseline_contract.keel", "g01_config_policy.keel", "g04_whole_profile_ledger.keel", "g12_jobserver_bridge.keel"):
+            for name in ("g00_baseline_contract.kova", "g01_config_policy.kova", "g04_whole_profile_ledger.kova", "g12_jobserver_bridge.kova"):
                 shutil.copy2(REPO_ROOT / "compiler/arg_governor" / name, pkg / name)
-            shutil.copy2(REPO_ROOT / "tests/arg_governor/test_kov759_g12_jobserver.keel", pkg / "test_kov759_g12_jobserver.keel")
+            shutil.copy2(REPO_ROOT / "tests/arg_governor/test_kov759_g12_jobserver.kova", pkg / "test_kov759_g12_jobserver.kova")
             env = dict(os.environ, TMPDIR=str(EXEC_TMP_ROOT))
             r = subprocess.run(
-                [str(KOVA_BIN), "test", "--sanitize=mem", str(pkg / "test_kov759_g12_jobserver.keel")],
+                [str(KOVA_BIN), "test", "--sanitize=mem", str(pkg / "test_kov759_g12_jobserver.kova")],
                 cwd=pkg,
                 env=env,
                 capture_output=True,

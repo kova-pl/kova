@@ -25,15 +25,15 @@ This suite covers the Kova `std.archive.tar` reader and writer:
 
 ## Tests
 
-- `header_test.keel`: header round-trip, base-256 size, path splitting, and
+- `header_test.kova`: header round-trip, base-256 size, path splitting, and
   checksum rejection/repair.
-- `pax_test.keel`: record sizing, large sizes, high-resolution and negative
+- `pax_test.kova`: record sizing, large sizes, high-resolution and negative
   mtimes, overlay precedence, unknown binary attributes, and malformed input.
-- `reader_test.keel`: USTAR and PAX sequences, binary payloads, directories,
+- `reader_test.kova`: USTAR and PAX sequences, binary payloads, directories,
   symlinks, empty files, global PAX state, and bounded large sizes.
-- `writer_test.keel`: USTAR/PAX round-trips, long paths and link targets,
+- `writer_test.kova`: USTAR/PAX round-trips, long paths and link targets,
   high-resolution timestamps, global PAX output, and empty archives.
-- `rejection_test.keel`: truncation, bad checksum, corrupt PAX, padding,
+- `rejection_test.kova`: truncation, bad checksum, corrupt PAX, padding,
   invalid typeflags, invalid sizes, and EOF rules.
 
 ## Run

@@ -18,11 +18,11 @@ outside your `PATH`.
    demo="$repo/examples/wasm_split_demo"
    mkdir -p "$repo/build"
    work="$(mktemp -d "$repo/build/wasm-split-demo.XXXXXX")"
-   cp -R "$demo/keel.mod" "$demo/src" "$work/"
+   cp -R "$demo/mod.kova" "$demo/src" "$work/"
    cd "$work"
    mkdir dist
-   "$KOVA" build src/main.keel --target=wasm32-unknown-unknown -Oz --wasm-trace -o dist/trace.wasm
-   "$KOVA" build src/main.keel --target=wasm32-unknown-unknown -Oz --wasm-chunks=layered -o dist/eager
+   "$KOVA" build src/main.kova --target=wasm32-unknown-unknown -Oz --wasm-trace -o dist/trace.wasm
+   "$KOVA" build src/main.kova --target=wasm32-unknown-unknown -Oz --wasm-chunks=layered -o dist/eager
    ```
 
 2. **Record browser interactions.** Start the local server in the background.
@@ -47,12 +47,12 @@ outside your `PATH`.
    ```
 
 4. **Apply the plan and measure the new layout.** The build rewrites
-   `src/main.keel` in your working copy. In the browser, click **Refresh sizes**
+   `src/main.kova` in your working copy. In the browser, click **Refresh sizes**
    to compare raw startup bytes from the two import maps. Expand **Profile-guided
    chunk sizes** to see startup and deferred chunks individually.
 
    ```sh
-   "$KOVA" build src/main.keel --target=wasm32-unknown-unknown -Oz --wasm-chunks=layered \
+   "$KOVA" build src/main.kova --target=wasm32-unknown-unknown -Oz --wasm-chunks=layered \
      --wasm-split-plan=wasm-split-plan.json --apply-plan -o dist/split
    ```
 

@@ -7,7 +7,7 @@ import sys
 
 
 ROOT = Path(__file__).resolve().parents[1]
-FIXTURE = ROOT / "tests/stage1_conformance/abi_contract_records.keel"
+FIXTURE = ROOT / "tests/stage1_conformance/abi_contract_records.kova"
 TARGETS = {
     "x86_64-unknown-linux-gnu": "sysv",
     "x86_64-unknown-linux-musl": "sysv",

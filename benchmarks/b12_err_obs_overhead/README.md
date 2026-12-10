@@ -59,7 +59,7 @@ The five profiles are:
 
 | Profile | Build |
 | --- | --- |
-| `keel-o3` | `kova build main.keel -O3` |
+| `keel-o3` | `kova build main.kova -O3` |
 | `rust-release` | `rustc --edition=2024 -C opt-level=3 -C debug-assertions=no` |
 | `go` | `go build -trimpath` |
 | `cpp-expected` | Apple `clang++ -std=c++23 -O3` with `std::expected` |
@@ -90,7 +90,7 @@ the median ratio to Keel.
 
 ## Workload B · Live HTTP observability
 
-`obs_overhead/server.keel` mirrors B3's order workload: the same POST
+`obs_overhead/server.kova` mirrors B3's order workload: the same POST
 `/orders` validation and response construction with `HttpKeepAliveConn` and an
 isolated 32-worker task manager. The load generator opens 32 keep-alive
 connections, performs 16 warmup requests per connection, then measures 2,000

@@ -1,0 +1,263 @@
+package kova_stage1
+
+// Copy this file and compiler/llvm_ir_stackless.kova into the same directory
+// before running kova check or kova test.
+import llvm_ir_stackless
+import std.collections.{HashMap, Vec}
+import std.mem.{ArenaMgr}
+import std.text.{contains}
+
+fn lis_test_vec[T](items: []T) -> Vec[T] {
+    let result = Vec[T].new()
+    for i in 0..items.len() { result.push(items[i]) }
+    return result
+}
+
+fn lis_test_value(ty: String, operand: String) -> LisValue {
+    return LisValue { ty: ty, operand: operand, attrs: "" }
+}
+
+fn lis_test_call(callee: String, result: String, text: String, args: Vec[LisValue]) -> LisInst {
+    return LisInst.Call(LisCall { callee: callee, result: result, text: text, args: args, trampoline: "" })
+}
+
+fn lis_test_block(label: String, instructions: Vec[LisInst]) -> LisBlock {
+    return LisBlock { label: label, instructions: instructions }
+}
+
+fn lis_test_fn(name: String, ret: String, params: Vec[LisValue], blocks: Vec[LisBlock],
+               poll: Option[String]) -> LisFunction {
+    return LisFunction { name: name, ret: ret, params: params, blocks: blocks, linkage: "", cc: "", attrs: "",
+        variadic: false, poll_export: poll, poll_linkage: "", poll_attrs: "", no_suspend: false, result_layout: None }
+}
+
+fn lis_test_options(wasm: bool, compact: bool) -> LisOptions {
+    return LisOptions { word_bits: if wasm { 32 } else { 64 }, wasm: wasm, legacy_spawn: !wasm,
+        wasm_entry: wasm, compact_wasm: compact, collect_frames: true }
+}
+
+fn lis_test_spawn(root: String, result: String) -> LisInst {
+    let args = Vec[LisValue].new()
+    args.push(lis_test_value("i64", "0"))
+    args.push(lis_test_value("ptr", "@" + root))
+    args.push(lis_test_value("ptr", "null"))
+    return LisInst.Call(LisCall { callee: "keel_vthread_spawn_native", args: args, result: result, trampoline: root,
+        text: result + " = call i64 @keel_vthread_spawn_native(i64 0, ptr @" + root + ", ptr null)" })
+}
+
+fn lis_test_native() -> LisOutput {
+    let functions = Vec[LisFunction].new()
+    let empty = Vec[LisValue].new()
+    let pointer = Vec[LisValue].new()
+    pointer.push(lis_test_value("ptr", "%capture"))
+    let none = Vec[LisBlock].new()
+    let two = Vec[LisValue].new()
+    two.push(lis_test_value("i64", "%chan"))
+    two.push(lis_test_value("i64", "%value"))
+    let three = Vec[LisValue].new()
+    three.push(lis_test_value("i64", "0"))
+    three.push(lis_test_value("ptr", "null"))
+    three.push(lis_test_value("ptr", "null"))
+    functions.push(lis_test_fn("keel_coro_yield", "void", empty, none, None))
+    functions.push(lis_test_fn("keel_io_reactor_sleep_ns", "i64", two, none, None))
+    functions.push(lis_test_fn("keel_sync_chan_recv", "i64", two, none, None))
+    functions.push(lis_test_fn("keel_sync_chan_send", "i64", two, none, None))
+    functions.push(lis_test_fn("keel_abi_select_wait", "i64", lis_test_vec[LisValue]([lis_test_value("i64", "0")]), none, None))
+    functions.push(lis_test_fn("keel_vthread_spawn_native", "i64", three, none, None))
+
+    let helper = lis_test_vec[LisBlock]([lis_test_block("entry", lis_test_vec[LisInst]([
+        lis_test_call("keel_coro_yield", "", "call void @keel_coro_yield()", empty),
+        LisInst.Return("17"),
+    ]))])
+    functions.push(lis_test_fn("keel_fn_helper", "i64", empty, helper, None))
+    let return_phi = LisInst.Phi(LisPhi { result: "%answer", ty: "i64", incoming: lis_test_vec[LisIncoming]([
+        LisIncoming { value: "%sum", block: "entry" },
+    ]) })
+    let child = lis_test_vec[LisBlock]([lis_test_block("entry", lis_test_vec[LisInst]([
+        LisInst.Alloca("%local = alloca i64"),
+        lis_test_call("keel_fn_helper", "%n", "%n = call i64 @keel_fn_helper()", empty),
+        lis_test_call("keel_io_reactor_sleep_ns", "%slept", "%slept = call i64 @keel_io_reactor_sleep_ns(i64 0, i64 4)",
+            lis_test_vec[LisValue]([lis_test_value("i64", "0"), lis_test_value("i64", "4")])),
+        LisInst.Raw("%slot = ptrtoint ptr %local to i64"),
+        lis_test_call("keel_sync_chan_recv", "%received", "%received = call i64 @keel_sync_chan_recv(i64 0, i64 %slot)",
+            lis_test_vec[LisValue]([lis_test_value("i64", "0"), lis_test_value("i64", "%slot")])),
+        lis_test_call("keel_sync_chan_send", "%sent", "%sent = call i64 @keel_sync_chan_send(i64 0, i64 %n)",
+            lis_test_vec[LisValue]([lis_test_value("i64", "0"), lis_test_value("i64", "%n")])),
+        LisInst.Raw("%sum = add i64 %n, %slept"),
+        LisInst.Raw("br label %exit"),
+    ])), lis_test_block("exit", lis_test_vec[LisInst]([return_phi, LisInst.Return("%answer")]))])
+    functions.push(lis_test_fn("keel_fn_child", "i64", empty, child, Some("child")))
+    let parent = lis_test_vec[LisBlock]([lis_test_block("entry", lis_test_vec[LisInst]([
+        lis_test_call("keel_fn_child", "%n", "%n = call i64 @keel_fn_child()", empty),
+        LisInst.Return("%n"),
+    ]))])
+    functions.push(lis_test_fn("keel_fn_parent", "i64", empty, parent, Some("parent")))
+    let trampoline = lis_test_vec[LisBlock]([lis_test_block("entry", lis_test_vec[LisInst]([
+        lis_test_call("keel_coro_yield", "", "call void @keel_coro_yield()", empty),
+        LisInst.Return(""),
+    ]))])
+    functions.push(lis_test_fn("trampoline", "void", pointer, trampoline, None))
+    let select_body = lis_test_vec[LisBlock]([lis_test_block("entry", lis_test_vec[LisInst]([
+        lis_test_call("keel_abi_select_wait", "%n", "%n = call i64 @keel_abi_select_wait(i64 0)",
+            lis_test_vec[LisValue]([lis_test_value("i64", "0")])),
+        LisInst.Return(""),
+    ]))])
+    functions.push(lis_test_fn("select_root", "void", pointer, select_body, None))
+    let dispatch = lis_test_vec[LisBlock]([lis_test_block("entry", lis_test_vec[LisInst]([
+        lis_test_spawn("trampoline", "%spawned"),
+        lis_test_spawn("select_root", "%fallback"),
+        LisInst.Return("%spawned"),
+    ]))])
+    functions.push(lis_test_fn("dispatch", "i64", empty, dispatch, None))
+
+    let inferred = lis_infer_stackless_functions(functions)
+    assert_eq(inferred.len(), 4)
+    return lis_lower_module("", functions, lis_test_options(false, false)) catch error {
+        assert_msg(false, error)
+        return LisOutput { ir: "", suspend_sites: Vec[LisSuspendSite].new() }
+    }
+}
+
+fn lis_test_wasm(compact: bool) -> LisOutput {
+    let empty = Vec[LisValue].new()
+    let functions = Vec[LisFunction].new()
+    let args = lis_test_vec[LisValue]([lis_test_value("ptr", "@chunk")])
+    functions.push(lis_test_fn("keel_wasm_require_chunk", "void", args, Vec[LisBlock].new(), None))
+    let mut imported = lis_test_fn("keel_fn_imported", "i32", empty, Vec[LisBlock].new(), Some("imported"))
+    imported.poll_attrs = "\"wasm-import-module\"=\"keel:example\""
+    functions.push(imported)
+    let body = lis_test_vec[LisBlock]([lis_test_block("entry", lis_test_vec[LisInst]([
+        lis_test_call("keel_wasm_require_chunk", "", "call void @keel_wasm_require_chunk(ptr @chunk)", args),
+        lis_test_call("keel_fn_imported", "%n", "%n = call i32 @keel_fn_imported()", empty),
+        LisInst.Raw("%wide = sitofp i32 %n to double"),
+        LisInst.Return("%wide"),
+    ]))])
+    let mut main_fn = lis_test_fn("keel_fn_main", "double", empty, body, Some("main"))
+    main_fn.result_layout = Some(LisLayout { size: 8, align: 8 })
+    functions.push(main_fn)
+    let preamble = "target triple = \"wasm32-unknown-unknown\"\n" +
+        "target datalayout = \"e-m:e-p:32:32-i64:64-n32:64-S128\"\n" +
+        "@chunk = private constant [2 x i8] c\"x\\00\"\n"
+    return lis_lower_module(preamble, functions, lis_test_options(true, compact)) catch error {
+        assert_msg(false, error)
+        return LisOutput { ir: "", suspend_sites: Vec[LisSuspendSite].new() }
+    }
+}
+
+fn lis_test_native_assertions() {
+    let lowered = lis_test_native()
+    assert_eq(lowered.suspend_sites.len(), 7)
+    assert(contains(lowered.ir, "presplitcoroutine"))
+    assert(contains(lowered.ir, "@keel_vthread_spawn_stackless(i64 0, ptr @trampoline.sl, ptr null)"))
+    assert(contains(lowered.ir, "@keel_vthread_spawn_native(i64 0, ptr @select_root, ptr null)"))
+    assert(contains(lowered.ir, "phi i64 [ %sum, %keel.sl.b0.i5.cont ]"))
+    assert(contains(lowered.ir, "inttoptr (i64 1 to ptr)"))
+    assert(!contains(lowered.ir, "define i64 @keel_fn_child("))
+    assert(contains(lowered.ir, "@keel_sl_fn_child(ptr %keel.sl.slab, ptr %keel.sl.context, ptr"))
+}
+
+fn lis_test_wasm_assertions() {
+    let debug = lis_test_wasm(false)
+    let compact = lis_test_wasm(true)
+    assert_eq(debug.suspend_sites.index_get(0).point, 1)
+    assert_eq(compact.suspend_sites.index_get(0).point, 0)
+    assert(contains(debug.ir, "call void @keel_async_frame_push"))
+    assert(!contains(compact.ir, "call void @keel_async_frame_push"))
+    assert(!contains(compact.ir, "call ptr @keel_async_slab_alloc"))
+    assert(contains(debug.ir, "call ptr @keel_wasm_aligned_alloc(i32 8, i32 16)"))
+    assert(contains(debug.ir, "declare i32 @keel_sl_fn_imported(ptr, ptr, ptr) nounwind \"wasm-import-module\"=\"keel:example\""))
+    assert(!contains(debug.ir, "declare i32 @keel_fn_imported"))
+}
+
+fn lis_test_metadata_assertions() {
+    let ir = "define internal ptr @keel_fn_child.sl() #0 {\nentry:\n" +
+        "  %a = tail call ptr @keel_async_frame_alloc(i64 40)\n" +
+        "  %b = call ptr @keel_async_slab_alloc(ptr null, i64 48)\n" +
+        "  %c = call ptr @keel_async_frame_alloc(i64 %nonconstant)\n" +
+        "  call void @keel_async_frame_set_point(ptr %p, i32 2)\n" +
+        "  call void @keel_async_frame_set_point(ptr %p, i32 1)\n" +
+        "  call void @keel_async_frame_set_point(ptr %p, i32 2)\n}\n" +
+        "define void @dispatch() {\nentry:\n" +
+        "  %spawned = call i64 @keel_vthread_spawn_native(i64 0, ptr @select_root, ptr null)\n}\n" +
+        "attributes #0 = { \"keel.coro.frame.origin\"=\"keel_fn_child\" }\n"
+    let specializations = HashMap[String, String].new()
+    let _added = specializations.insert("child", "child[i64]")
+    let records = lis_collect_frame_evidence(ir, specializations)
+    assert_eq(records.len(), 2)
+    let child = records.index_get(0)
+    assert_eq(child.symbol, "child")
+    assert_eq(child.frame_bytes ?? 0, builtin.lossy_to[u64](48))
+    assert_eq(child.generic_specialization, "child[i64]")
+    assert_eq(child.suspend_points.len(), 2)
+    assert_eq(child.suspend_points.index_get(0), 1)
+    assert_eq(child.suspend_points.index_get(1), 2)
+    assert(records.index_get(1).stackful_fallback)
+    assert(records.index_get(1).frame_bytes.is_none())
+}
+
+fn lis_test_required_rejection() {
+    let functions = Vec[LisFunction].new()
+    let select_body = lis_test_vec[LisBlock]([lis_test_block("entry", lis_test_vec[LisInst]([
+        lis_test_call("keel_abi_select_wait", "%n", "%n = call i64 @keel_abi_select_wait(i64 0)",
+            lis_test_vec[LisValue]([lis_test_value("i64", "0")])),
+        LisInst.Return(""),
+    ]))])
+    functions.push(lis_test_fn("needs_poll", "void", Vec[LisValue].new(), select_body, Some("select")))
+    match lis_lower_module("", functions, lis_test_options(false, false)) {
+        Ok(_) => { assert_msg(false, "blocking select was accepted in a required coroutine") },
+        Err(reason) => { assert(contains(reason, "blocking callee `keel_abi_select_wait` requires stackful fallback")) },
+    }
+}
+
+fn lis_test_scope(test: fn() -> void) {
+    let arena = ArenaMgr.create(67108864)
+    defer arena.destroy()
+    with (mem: arena) { test() }
+}
+
+@test("native switched-resume lowering")
+fn lis_native_test() { lis_test_scope(lis_test_native_assertions) }
+
+@test("Wasm exported poll entry and compact frames")
+fn lis_wasm_test() { lis_test_scope(lis_test_wasm_assertions) }
+
+@test("post-split coroutine frame evidence")
+fn lis_metadata_test() { lis_test_scope(lis_test_metadata_assertions) }
+
+@test("required poll entries reject blocking select")
+fn lis_select_test() { lis_test_scope(lis_test_required_rejection) }
+
+fn lis_test_effect_contracts() {
+    let no_params = Vec[LisValue].new()
+    let functions = Vec[LisFunction].new()
+    let contract = lis_test_fn("keel_fn_remote", "void", no_params, Vec[LisBlock].new(), Some("remote"))
+    functions.push(contract)
+    let body = lis_test_vec[LisBlock]([lis_test_block("entry", lis_test_vec[LisInst]([
+        lis_test_call("keel_fn_remote", "", "call void @keel_fn_remote()", no_params),
+        LisInst.Return(""),
+    ]))])
+    let mut caller = lis_test_fn("caller", "void", no_params, body, None)
+    functions.push(caller)
+    match lis_lower_module("", functions, lis_test_options(false, false)) {
+        Ok(_) => { assert_msg(false, "caller crossed the poll ABI without a contract") },
+        Err(reason) => { assert(contains(reason, "caller requires a may_suspend contract")) },
+    }
+
+    caller.no_suspend = true
+    let _marked = functions.set(1, caller)
+    match lis_lower_module("", functions, lis_test_options(false, false)) {
+        Ok(_) => { assert_msg(false, "no_suspend caller was allowed to suspend") },
+        Err(reason) => { assert_eq(reason, "no_suspend function caller can suspend") },
+    }
+
+    caller.no_suspend = false
+    caller.poll_export = Some("caller")
+    let _updated = functions.set(1, caller)
+    match lis_lower_module("@saved = global ptr @\"keel_fn_\\72emote\"\n", functions, lis_test_options(false, false)) {
+        Ok(_) => { assert_msg(false, "address of old synchronous function escaped") },
+        Err(reason) => { assert_eq(reason, "synchronous reference to suspendable function keel_fn_remote") },
+    }
+}
+
+@test("stackless effect contracts and removed synchronous references")
+fn lis_effect_contract_test() { lis_test_scope(lis_test_effect_contracts) }

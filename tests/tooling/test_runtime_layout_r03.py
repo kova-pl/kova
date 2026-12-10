@@ -5,7 +5,7 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
-LOADER = ROOT / "compiler" / "loader.keel"
+LOADER = ROOT / "compiler" / "loader.kova"
 
 
 class RuntimeLayoutTests(unittest.TestCase):
@@ -20,8 +20,8 @@ class RuntimeLayoutTests(unittest.TestCase):
 
     def test_consolidated_trees_exist(self):
         for relative in (
-            "runtime/arch.keel",
-            "runtime/mem.keel",
+            "runtime/arch.kova",
+            "runtime/mem.kova",
             "runtime/native/keel_rt.c",
             "runtime/native/obs_windows/transport.inc",
             "compiler/backend/llvm/bridge/llvm_bridge.cpp",
@@ -38,14 +38,14 @@ class RuntimeLayoutTests(unittest.TestCase):
         runtime = helper.index('path_join(path_join(source, "runtime"), logical')
         legacy = helper.index('path_join(path_join(source, "rt"), logical')
         self.assertLess(runtime, legacy)
-        resolution = source.split("if str_eq(first, \"std\") || rt_package", 1)[1]
-        self.assertIn('resolve_logical_runtime_import(st, relative, ".keel")', resolution)
-        self.assertIn('resolve_logical_runtime_import(st, relative, ".bmeta")', resolution)
+        resolution = source.split("fn resolve_module_import", 1)[1]
+        self.assertIn('let extensions = [".kova", ".bmeta"]', resolution)
+        self.assertIn("resolve_logical_runtime_import(st, relative, extension)", resolution)
         bundled = source.split("fn resolve_bundled_path", 1)[1].split("\n}\n", 1)[0]
         self.assertIn("resolve_logical_runtime_import(st, suffix", bundled)
 
     def test_native_build_resolves_installed_and_source_runtime_headers(self):
-        source = (ROOT / "compiler/host_project_build_link.keel").read_text(
+        source = (ROOT / "compiler/host_project_build_link.kova").read_text(
             encoding="utf-8"
         )
         lookup = source.split("fn hpb_runtime_include()", 1)[1].split("\n}\n", 1)[0]

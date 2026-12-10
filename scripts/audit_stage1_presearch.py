@@ -8,7 +8,7 @@ import re
 
 ROOT = Path(__file__).resolve().parents[1]
 STAGE1 = ROOT / "compiler"
-ENTRY = STAGE1 / "kova_s1.keel"
+ENTRY = STAGE1 / "kova_s1.kova"
 CENSUS = ("arg_governor", "compile_baseline", "dev_cache", "opt")
 EXCLUDED_OPT = {"compiler_pgo_layout", "coro_cgu_unlock", "modal_escape", "outline_tape_dag", "target_layout"}
 
@@ -42,7 +42,7 @@ BRACE = re.compile(r"[{}]")
 
 
 def source(module):
-    return STAGE1 / (module + ".keel")
+    return STAGE1 / (module + ".kova")
 
 
 def clean_code(text):
@@ -64,7 +64,7 @@ def import_graph():
             continue
         graph[path] = set()
         for name in IMPORT.findall(path.read_text()):
-            module = name.replace(".", "/") + ".keel"
+            module = name.replace(".", "/") + ".kova"
             for parent in (path.parent, STAGE1, ROOT):
                 candidate = parent / module
                 if candidate.is_file():
@@ -146,19 +146,19 @@ def audit():
             chain.append(caller[1])
         print(f"PASS {module}: {' -> '.join(reversed(chain))}")
 
-    census = {path for folder in CENSUS for path in (STAGE1 / folder).glob("*.keel")}
+    census = {path for folder in CENSUS for path in (STAGE1 / folder).glob("*.kova")}
     excluded = {source(f"opt/{name}") for name in EXCLUDED_OPT}
     missing = census - graph.keys() - excluded
     print(f"\nW16 live call sites: {len(TARGETS) - len(failures)}/{len(TARGETS)}")
     print(f"Research census import closure: {len(census & graph.keys())}/{len(census)}")
     for path in sorted(missing):
         print(f"Unreached census module: {path.relative_to(ROOT)}")
-    lowering = set(STAGE1.glob("llvm_lower_*.keel"))
+    lowering = set(STAGE1.glob("llvm_lower_*.kova"))
     missing_lowering = lowering - graph.keys()
     print(f"LLVM lowering import closure: {len(lowering & graph.keys())}/{len(lowering)}")
     for path in sorted(missing_lowering):
         print(f"Unreached LLVM lowering module: {path.relative_to(ROOT)}")
-    other = set(STAGE1.rglob("*.keel")) - graph.keys() - census - lowering
+    other = set(STAGE1.rglob("*.kova")) - graph.keys() - census - lowering
     for path in sorted(other):
         print(f"Unreached source outside census: {path.relative_to(ROOT)}")
     return bool(failures or missing_lowering) or not abi_reached

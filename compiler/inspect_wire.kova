@@ -1,0 +1,102 @@
+package kova_stage1
+
+import host_project_build
+
+fn inspect_wire_types(st: CompilerState, owner: i64) -> String {
+    let types = svec_new()
+    let mut ty = first_aggregate_type()
+    while ty < first_aggregate_type() + ivec_len(aggregate_table(st)) {
+        if wire_is_nominal(st, ty) && aggregate_arguments(st, ty) == 0 {
+            let entry = aggregate_entry(st, ty)
+            let pos = ivec_get(entry, 0)
+            if bmeta_is_export(st, owner, pos, ivec_get(entry, 7)) {
+                let write = wire_shape_json(st, ty, WIRE_WRITE, wire_member_indices(st, ty, WIRE_WRITE))
+                let read = wire_shape_json(st, ty, WIRE_READ, wire_member_indices(st, ty, WIRE_READ))
+                bmeta_insert(types, "{\"name\":" + bmeta_quote(aggregate_name(st, ty)) +
+                    ",\"derived_json\":" + bmeta_bool(wire_derived_json(st, ty)) +
+                    ",\"serialize\":" + write + ",\"deserialize\":" + read + "}")
+            }
+        }
+        ty += 1
+    }
+    return "[" + bmeta_join(types, ",") + "]"
+}
+
+fn inspect_wire_package_name(input: String) -> bool {
+    let mut start = true
+    let mut i = 0
+    while i < str_len(input) {
+        let byte = str_at(input, i)
+        if byte == BYTE_DOT {
+            if start { return false }
+            start = true
+        } else {
+            if !is_alpha(byte) && byte != 95 && (start || !lexer_is_digit(byte)) { return false }
+            start = false
+        }
+        i += 1
+    }
+    return !start
+}
+
+fn inspect_wire_project(project: i64, selected: String) -> i64 {
+    if unsafe { host_project_input_count(project) } != 1 {
+        cli_error("wire-shape requires one package entry")
+        return 1
+    }
+    let input = unsafe { host_project_input(project, 0) }
+    let st = st_new(false)
+    configure_annotation_target_triple(st, "")
+    let starts = ivec_new()
+    if !load_program(st, input, starts, project) || error_count(st) != 0 { return 1 }
+    if str_eq(compile_program_to_kir(st, starts, 0, true), "") || error_count(st) != 0 { return 1 }
+
+    let mut owner = 0
+    if !str_eq(selected, "") {
+        owner = find_member_name(st.module_packages, selected)
+    }
+    if owner < 0 || owner >= svec_len(st.module_packages) {
+        cli_error("package `" + selected + "` is absent from the checked project")
+        return 1
+    }
+    println("{\"schema_major\":1,\"schema_minor\":0,\"kind\":\"wire-shape\",\"package\":" +
+        bmeta_quote(svec_get(st.module_packages, owner)) + ",\"types\":" + inspect_wire_types(st, owner) + "}")
+    return 0
+}
+
+fn inspect_wire_cli(argc: i64) -> i64 {
+    let usage = "kova inspect wire-shape <package|file.kova|project> --json"
+    let mut input = ""
+    let mut i = 3
+    while i < argc {
+        let arg = unsafe { keel_argv(i) }
+        if str_eq(arg, "-h") || str_eq(arg, "--help") {
+            println(usage)
+            return 0
+        }
+        if !str_eq(arg, "--json") && !str_eq(arg, "--format=json") {
+            if !str_eq(input, "") || str_starts_with(arg, "-") {
+                cli_error("use " + usage)
+                return 2
+            }
+            input = arg
+        }
+        i += 1
+    }
+    if str_eq(input, "") {
+        cli_error("use " + usage)
+        return 2
+    }
+    let mut selected = ""
+    if unsafe { keel_file_exists(input) } == 0 && !source_has_extension(input, ".kova") &&
+        !source_has_extension(input, ".bmeta") && inspect_wire_package_name(input) {
+        selected = input
+        input = "."
+    }
+    let project = host_resolve_project(input, "check", "", 0, 0, 0, "") catch error {
+        cli_error(error)
+        return 1
+    }
+    defer { unsafe { host_close_project(project) } }
+    return inspect_wire_project(project, selected)
+}

@@ -119,7 +119,7 @@ class Ed25519Tests(unittest.TestCase):
             "KEEL_GLOBAL_CACHE": "0",
         }
         subprocess.run(
-            [compiler, "build", ROOT / "tests/fixtures/ed25519_harness.keel",
+            [compiler, "build", ROOT / "tests/fixtures/ed25519_harness.kova",
              "--release", "-o", cls.harness],
             check=True,
             env=env,
@@ -212,7 +212,7 @@ class Ed25519Tests(unittest.TestCase):
         self.assertFalse(self.verify(forged_with_identity, KEY_ONE, b"k"), "identity R")
 
     def test_appended_zero(self):
-        # std_crypto_ed25519.keel check_vector appends a zero byte to TEST 1 and TEST 2.
+        # std_crypto_ed25519.kova check_vector appends a zero byte to TEST 1 and TEST 2.
         for name, _, seed, _, message, _ in RFC_VECTORS[:2]:
             with self.subTest(vector=name):
                 self.assertFalse(self.verify(self.sign(seed, message), self.public_key(seed), message + b"\0"))

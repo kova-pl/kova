@@ -98,8 +98,8 @@ def check_annotation_identity(root):
             "pub struct Foo {}\n"
         )
         check_declaration_annotation_layout(schema_source, "annotation")
-        schema.with_suffix(".keel").write_text(schema_source, newline="\n")
-        entry = project / "main.keel"
+        schema.with_suffix(".kova").write_text(schema_source, newline="\n")
+        entry = project / "main.kova"
         entry_source = (
             f"package app\nimport {package}.{{Foo}}\n"
             f"@{package}.Foo\nfn qualified() -> i64 {{ return 1 }}\n"
@@ -165,9 +165,9 @@ def analysis_worker():
 def check_overlay_parity(root):
     source = root / "src"
     source.mkdir(parents=True)
-    manifest = root / "keel.mod"
-    manifest.write_text('.{name: "app", version: "0.1.0"}\n')
-    entry = source / "main.keel"
+    manifest = root / "mod.kova"
+    manifest.write_text('Mod {name: "app", version: "0.1.0"}\n')
+    entry = source / "main.kova"
     entry.write_text("""package app
 import leaf.{leaf_value}
 import marker
@@ -178,12 +178,12 @@ fn caller(item: Payload) -> i64 { return calculate(item) + SEED }
 fn from_leaf() -> i64 { return leaf_value() }
 fn main() -> i64 { return 0 }
 """, newline="\n")
-    leaf = source / "leaf.keel"
+    leaf = source / "leaf.kova"
     leaf_original = "package leaf\npub fn leaf_value() -> i64 { return 1 }\n"
     leaf.write_text(leaf_original, newline="\n")
-    marker = source / "marker.keel"
+    marker = source / "marker.kova"
     marker.write_text("package marker\npub fn marker_value() -> i64 { return 1 }\n", newline="\n")
-    shared = source / "shared.keel"
+    shared = source / "shared.kova"
     shared_original = """package shared
 pub comptime fn seed() -> i64 { return 5 }
 pub struct Payload { pub number: i64 }
@@ -296,14 +296,14 @@ pub fn calculate(item: Payload) -> i64 {
         manifest.write_text("invalid manifest\n")
         _, failed = check("invalid manifest")
         assert failed["ok"] is False, failed
-        manifest.write_text('.{name: "app", version: "0.1.1"}\n')
+        manifest.write_text('Mod {name: "app", version: "0.1.1"}\n')
         compare("restored manifest")
         _, shutdown = send({"id": "done", "cmd": "shutdown"})
         assert shutdown == {"id": "done", "ok": True}, shutdown
 
 
 def check_unsaved_entry(root):
-    entry = root / "new.keel"
+    entry = root / "new.kova"
     text = "package app\nfn main() -> i64 { return 23 }\n"
     with analysis_worker() as send:
         _, result = send({"id": 1, "entry": str(entry), "overlays": {str(entry): text}})
@@ -318,7 +318,7 @@ def check_unsaved_entry(root):
 
 def check_failed_graph_cache(root):
     root.mkdir()
-    entry = root / "main.keel"
+    entry = root / "main.kova"
     entry.write_text("fn main() {}\n")
     request = {"entry": str(entry)}
     payload = "// " + " " * (1024 * 1024) + "\n"
@@ -328,7 +328,7 @@ def check_failed_graph_cache(root):
 
         def fail(index):
             name = f"bad{index}"
-            (root / f"{name}.keel").write_text(f"package {name}\n" + payload + "pub fn broken(\n")
+            (root / f"{name}.kova").write_text(f"package {name}\n" + payload + "pub fn broken(\n")
             _, result = send({**request, "id": index,
                               "overlays": {str(entry): f"import {name}\nfn main() {{}}\n"}})
             assert not result["ok"] and result["diagnostics"], result
@@ -357,8 +357,8 @@ pub struct settings {}
 pub struct Counter { pub count: i64 }
 """
     check_declaration_annotation_layout(markers_source, "annotation", "annotation")
-    (root / "markers.keel").write_text(markers_source, newline="\n")
-    entry = root / "main.keel"
+    (root / "markers.kova").write_text(markers_source, newline="\n")
+    entry = root / "main.kova"
     entry_source = """package app
 import markers
 import leaf.{child}
@@ -377,7 +377,7 @@ import markers
 pub fn child() -> Counter { return Counter { count: 42 } }
 """
     check_declaration_annotation_layout(leaf_source, "markers.entrypoint")
-    (root / "leaf.keel").write_text(leaf_source, newline="\n")
+    (root / "leaf.kova").write_text(leaf_source, newline="\n")
     selection = "markers.entrypoint,markers.settings"
     full = json.loads(export(entry, root / "full.json", selection))
     assert {"app", "leaf", "markers"} <= {p["name"] for p in full["packages"]}
@@ -391,8 +391,8 @@ pub fn child() -> Counter { return Counter { count: 42 } }
 def check_warm_edit_latency(project):
     source = project / "src"
     source.mkdir(parents=True)
-    (project / "keel.mod").write_text('.{name: "p000", version: "0.1.0"}\n')
-    entry = source / "main.keel"
+    (project / "mod.kova").write_text('Mod {name: "p000", version: "0.1.0"}\n')
+    entry = source / "main.kova"
     entry.write_text("package p000\n" + "".join(f"import p{i:03}.{{value_{i:03}}}\n" for i in range(1, 50))
                      + "fn main() -> i64 { return value_017() }\n")
 
@@ -400,8 +400,8 @@ def check_warm_edit_latency(project):
         return f"package p{package:03}\npub fn value_{package:03}() -> i64 {{ return {value} }}\n"
 
     for i in range(1, 50):
-        (source / f"p{i:03}.keel").write_text(module(i, i))
-    edited = source / "p017.keel"
+        (source / f"p{i:03}.kova").write_text(module(i, i))
+    edited = source / "p017.kova"
     output = project / "worker.json"
     request = {"entry": str(entry), "project_root": str(project), "output": str(output)}
 

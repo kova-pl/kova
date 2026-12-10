@@ -42,7 +42,7 @@ trap cleanup EXIT HUP INT TERM
 
 cd "$ROOT"
 
-for fixture in tests/dwu/043/*_test.keel; do
+for fixture in tests/dwu/043/*_test.kova; do
     printf '== %s\n' "$fixture"
     TMPDIR="$BUILD_TMP" "$KOVA" check "$fixture"
     TMPDIR="$BUILD_TMP" "$KOVA" run "$fixture"

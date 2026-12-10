@@ -1,0 +1,175 @@
+package kova_stage1
+
+import llvm_kir_parse
+import std.collections.{HashSet}
+import std.text.{byte_at, byte_len, contains}
+
+fn parse_tree() {
+    let text = "KIR 2\nPACKAGE \"fixture\"\n" +
+        "STRUCT_C Pair [ first:u8 second:i64 ]\n" +
+        "ENUM Fault [ Missing Invalid(str) ]\n" +
+        "TRAIT Reader [ get()->i64 ]\n" +
+        "ATTR trait Reader private\n" +
+        "VTABLE read_pair Reader Pair [ read ]\n" +
+        "; @file 3 \"/checkout/one/source.kova\"\n" +
+        "; @loc 3 9 1 pub\n" +
+        "FN read i64 [ pair:struct:Pair ]\n" +
+        "; @loc 3 10 5\n" +
+        "RET (field (var pair) second 1)\nENDFN\n" +
+        "; @file 4 \"/checkout/two/main.kova\"\n" +
+        "; @loc 4 40 1\n" +
+        "FN main i64 [ ]\n" +
+        "LET _ str (str \"a\\0b\\n\")\n" +
+        "LET value i64 (int 2)\n" +
+        "DEFER\nEXPR (call print_i64 (var value))\nENDDEFER\n" +
+        "RET (var value)\nENDFN\n"
+    let m = lkp_parse_kir(text) catch error { assert_msg(false, error); return }
+    defer lkp_free_module(m)
+    assert_msg(m.package_name == "fixture", "package directive")
+    let read = m.functions.index_get(0)
+    assert_msg(read.location.is_pub && read.location.line == 9, "declaration location")
+    let read_body = m.blocks.index_get(read.body)
+    let ret = m.instructions.index_get(read_body.instructions.index_get(0))
+    assert_eq(ret.location.line, 10)
+    let main = m.functions.index_get(1)
+    let body = m.blocks.index_get(main.body)
+    let ignored = m.instructions.index_get(body.instructions.index_get(0))
+    let literal = m.instructions.index_get(ignored.operands.index_get(1).index)
+    let value = literal.operands.index_get(0).text
+    assert_msg(byte_len(value) == 4 && byte_at(value, 1) == 0 && byte_at(value, 3) == 10, "decoded NUL and newline")
+    let exit = m.instructions.index_get(body.instructions.index_get(3))
+    assert_eq(exit.cleanups.len(), 1)
+    assert_eq(exit.cleanups.index_get(0), body.instructions.index_get(2))
+
+    let shards = lkp_partition_cgus(m, 2, LkpCguOptions {})
+    defer lkp_free_shards(shards)
+    assert_eq(shards.len(), 2)
+    let zero = shards.index_get(0)
+    let one = shards.index_get(1)
+    assert_msg(zero.defines_vtables && !one.defines_vtables, "vtable ownership")
+    assert_msg(contains(zero.key_source, "function main\n") && !contains(one.key_source, "function main\n"), "main belongs to shard zero")
+    assert_msg(contains(zero.key_source + one.key_source, "decl-loc one/source.kova 9 1"), "location key normalization")
+    let cross = if zero.symbols.index_get(0).declaration { zero.symbols.index_get(0) } else { one.symbols.index_get(0) }
+    assert_msg(cross.from_metadata && cross.symbol == "keel_fn_read" && cross.visibility == "hidden", "cross-shard declaration")
+}
+
+fn parse_rejections() {
+    let wrong_type = lkp_parse_error(lkp_parse_kir("KIR 2\nFN main i64\nRET (bool 1)\nENDFN\n"))
+    assert_msg(wrong_type == "line 3: expected i64, got bool", "return type validation")
+    let bad_branch = lkp_parse_error(lkp_parse_kir("KIR 2\nFN main i64\nIF (bool 1)\nRET (int 1)\nENDFN\n"))
+    assert_msg(contains(bad_branch, "unexpected statement ENDFN"), "unclosed branch")
+    let legacy = lkp_parse_kir("KIR 1\nFN main i64\nRET (int 42suffix)\nENDFN\n") catch error { assert_msg(false, error); return }
+    defer lkp_free_module(legacy)
+    assert_eq(legacy.version, 1)
+}
+
+fn self_link_shard_order() {
+    let text = "KIR 2\n" +
+        "FN first i64\nRET (int 1)\nENDFN\n" +
+        "FN second i64\nRET (call first)\nENDFN\n" +
+        "EXT ignored void\n" +
+        "FN third i64\nRET (call second)\nENDFN\n" +
+        "FN fourth i64\nRET (call third)\nENDFN\n" +
+        "FN fifth i64\nRET (call fourth)\nENDFN\n" +
+        "FN main i64\nRET (call fifth)\nENDFN\n"
+    let module = lkp_parse_kir(text) catch error { assert_msg(false, error); return }
+    defer lkp_free_module(module)
+    let shards = lkp_partition_cgus(module, 3, LkpCguOptions { balance_bodies: true })
+    defer lkp_free_shards(shards)
+    assert_eq(shards.len(), 3)
+    let mut next = 0
+    for shard in shards {
+        let mut definitions = 0
+        for symbol in shard.symbols {
+            if symbol.declaration { continue }
+            definitions += 1
+            let name = module.functions.index_get(symbol.function_id).signature.name
+            if name == "main" { assert_eq(shard.index, 0) }
+            else {
+                if next == 2 { next += 1 } // Skip the extern declaration.
+                assert_eq(symbol.function_id, next)
+                next += 1
+            }
+        }
+        assert_msg(definitions > 0, "each CGU owns a definition")
+    }
+    assert_eq(next, 6)
+}
+
+fn guarded_matches() {
+    let text = "KIR 2\nFN guarded i64 [ value:opt:i64 ]\n" +
+        "RET (ifexpr i64 (match_expr bool (var value) (arm some:_:i64 (bool 1)) (default (bool 0))) " +
+        "(match_expr i64 (var value) (arm some:item:i64 (var item))) (int 0))\nENDFN\n" +
+        "FN fallback i64 [ value:opt:i64 ]\n" +
+        "RET (match_expr i64 (var value) (arm none (int 0)) " +
+        "(default (match_expr i64 (var value) (arm some:item:i64 (var item)))))\nENDFN\n"
+    let m = lkp_parse_kir(text) catch error { assert_msg(false, error); return }
+    defer lkp_free_module(m)
+    assert_eq(m.functions.len(), 2)
+    let invalid = lkp_parse_error(lkp_parse_kir("KIR 2\nFN f i64 [ v:opt:i64 ]\n" +
+        "RET (match_expr i64 (var v) (arm some:item:i64 (var item)))\nENDFN\n"))
+    assert_msg(contains(invalid, "non-exhaustive value match"), "unguarded value match")
+}
+
+fn typed_literals() {
+    let text = "KIR 2\nFN f u64\nLET _ f32 (scalar f32 0x1.8p0)\n" +
+        "LET _ str (FMT_SPEC \"\" \".2f\" (scalar f64 1.5) \"\" )\n" +
+        "RET (scalar u64 0xffffffffffffffff)\nENDFN\n"
+    let m = lkp_parse_kir(text) catch error { assert_msg(false, error); return }
+    defer lkp_free_module(m)
+    let body = m.blocks.index_get(m.functions.index_get(0).body)
+    let ret = m.instructions.index_get(body.instructions.index_get(2))
+    let integer = m.instructions.index_get(ret.operands.index_get(0).index)
+    let max: u64 = 18446744073709551615
+    assert_msg(integer.operands.index_get(1).integer_bits == Some(max), "unsigned literal bits")
+    let invalid = lkp_parse_error(lkp_parse_kir("KIR 2\nFN f f32\nRET (scalar f32 1e100)\nENDFN\n"))
+    assert_msg(contains(invalid, "float literal out of range for f32"), "float overflow")
+}
+
+fn cached_body_selection() {
+    let source = "KIR 2\nCTX_SLOT alias \"fingerprint\" \"Example\"\n" +
+        "FN cached i64\nRET (int 1)\nENDFN\n" +
+        "FN missed i64\nRET (int 2)\nENDFN\n" +
+        "FN context_value opt:i64\nRET (ctx_get alias i64)\nENDFN\n"
+    let declarations = lkp_parse_kir_declarations(source) catch error { assert_msg(false, error); return }
+    defer lkp_free_module(declarations)
+    assert_msg(lkp_can_defer_bodies(declarations) && declarations.blocks.is_empty(), "declaration-only parse")
+    let misses = HashSet[String].create()
+    defer misses.destroy()
+    let _added = misses.insert("missed")
+    let m = lkp_parse_kir_selected(source, misses) catch error { assert_msg(false, error); return }
+    defer lkp_free_module(m)
+    assert_eq(m.functions.index_get(0).body, -1)
+    assert_msg(m.functions.index_get(1).body >= 0, "cache-miss body")
+    assert_msg(m.functions.index_get(2).body >= 0, "context slot types from a cached body")
+    assert_msg(m.globals.index_get(0).kind == "CTX_SLOT" && m.globals.index_get(0).context_id != 0, "context alias")
+}
+
+fn layout_queries() {
+    let decls = "KIR 2\nSTRUCT Pair [ first:u8 second:i64 ]\nATTR field Pair second align 16\n" +
+        "STRUCT Four\nATTR struct Four c_array 4 struct:Pair\n"
+    let pair = lkp_query_type_layout(decls, "arm64-apple-darwin", "", "struct:Pair") catch error { assert_msg(false, error); return }
+    defer lkp_free_type_layout(pair)
+    assert_msg(pair.size == 32 && pair.alignment == 16 && pair.fields.len() == 2, "record layout")
+    let second = pair.fields.index_get(1)
+    assert_msg(second.offset == 16 && second.size == 8 && second.alignment == 16, "logical field layout")
+    let array = lkp_query_type_layout(decls, "arm64-apple-darwin", "", "struct:Four") catch error { assert_msg(false, error); return }
+    defer lkp_free_type_layout(array)
+    assert_msg(array.size == 128 && array.alignment == 16 && array.fields.is_empty(), "fixed array layout")
+    let view = lkp_query_type_layout("KIR 2\n", "wasm32-unknown-unknown", "", "slice:u8") catch error { assert_msg(false, error); return }
+    defer lkp_free_type_layout(view)
+    assert_msg(view.size == 8 && view.alignment == 4 && view.fields.index_get(1).offset == 4, "Wasm32 pointer width")
+    let llvm = lkp_emit_layout_probe_ll(decls, "arm64-apple-darwin", "")
+    assert_msg(contains(llvm, "[15 x i8]") && contains(llvm, "[0 x <16 x i8>]"), "physical layout probe")
+}
+
+fn main() -> i64 {
+    parse_tree()
+    parse_rejections()
+    self_link_shard_order()
+    guarded_matches()
+    typed_literals()
+    cached_body_selection()
+    layout_queries()
+    return 0
+}

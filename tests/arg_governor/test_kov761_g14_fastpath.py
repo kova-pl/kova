@@ -64,12 +64,12 @@ class TestKov761G14Fastpath(unittest.TestCase):
 
             pkg = Path(tmp) / "arg_governor"
             pkg.mkdir()
-            for name in ("g00_baseline_contract.keel", "g01_config_policy.keel", "g04_whole_profile_ledger.keel", "g14_fastpath_idle.keel"):
+            for name in ("g00_baseline_contract.kova", "g01_config_policy.kova", "g04_whole_profile_ledger.kova", "g14_fastpath_idle.kova"):
                 shutil.copy2(REPO_ROOT / "compiler/arg_governor" / name, pkg / name)
-            shutil.copy2(REPO_ROOT / "tests/arg_governor/test_kov761_g14_fastpath.keel", pkg / "test_kov761_g14_fastpath.keel")
+            shutil.copy2(REPO_ROOT / "tests/arg_governor/test_kov761_g14_fastpath.kova", pkg / "test_kov761_g14_fastpath.kova")
             env = dict(os.environ, TMPDIR=str(EXEC_TMP_ROOT))
             r = subprocess.run(
-                [str(KOVA_BIN), "test", "--sanitize=mem", str(pkg / "test_kov761_g14_fastpath.keel")],
+                [str(KOVA_BIN), "test", "--sanitize=mem", str(pkg / "test_kov761_g14_fastpath.kova")],
                 cwd=pkg,
                 env=env,
                 capture_output=True,

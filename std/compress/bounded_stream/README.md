@@ -1,7 +1,7 @@
 # `std.compress.bounded_stream`
 
 Bounded, chunk-oriented adapters over the repository's Deflate and gzip
-codecs. Sources use the `*.keel` extension for the active bootstrap toolchain;
+codecs. Sources use the `*.kova` extension for the active bootstrap toolchain;
 the package contract is written in [Kova](https://github.com/kova-pl/kova)
 `*.kova` sources.
 

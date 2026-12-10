@@ -24,7 +24,7 @@ sys.dont_write_bytecode = True
 
 
 ROOT = Path(__file__).resolve().parents[2]
-CORO_FIXTURE = ROOT / "tests/fixtures/coro_stackless_demo.keel"
+CORO_FIXTURE = ROOT / "tests/fixtures/coro_stackless_demo.kova"
 GOVERNANCE_ENV = (
     "KEEL_CI_GOVERNANCE_BASE",
     "KEEL_CI_GOVERNANCE_EVIDENCE",
@@ -128,7 +128,7 @@ def sample_manifest():
             "site_id": 42,
             "tier": 2,
             "symbol": "app::hot",
-            "virtual_file": "/keel-ws/app/main.keel",
+            "virtual_file": "/keel-ws/app/main.kova",
             "line": 12,
             "generic_specialization": "hot[String]",
             "coro_resume_point": 0,
@@ -262,12 +262,12 @@ impl ErrorManagerV1 for Policy {
     pub fn decide(self, info: TrapInfo, holding_shared_lock: bool) -> Decision {
 """
     cases = {
-        "local_trap.keel": (local, False),
-        "unsafe_trap.keel": (
+        "local_trap.kova": (local, False),
+        "unsafe_trap.kova": (
             standard + "        return TrapDecision.IsolateTask\n    }\n}\n", True),
-        "alias_trap.keel": (
+        "alias_trap.kova": (
             standard + "        Decision.IsolateTask\n    }\n}\n", True),
-        "guarded_trap.keel": (
+        "guarded_trap.kova": (
             standard + "        if holding_shared_lock { return .PoisonAndAbort }\n"
                        "        return .IsolateTask\n    }\n}\n", False),
     }
@@ -305,8 +305,8 @@ extern "c" fn opaque() -> i64
 fn invoke_opaque() -> i64 { return unsafe { opaque() } }
 fn main() -> i64 { return 0 }
 """
-    write(work / "effects.keel", effects)
-    result = checked([compiler, "check", "effects.keel", "--emit-sema-json"], cwd=work)
+    write(work / "effects.kova", effects)
+    result = checked([compiler, "check", "effects.kova", "--emit-sema-json"], cwd=work)
     snapshot = json.loads(result.stdout)
     assert snapshot["body_facts_available"] is True, snapshot
 
@@ -355,7 +355,7 @@ fn main() -> i64 { return 0 }
         "frame_budgets": [],
     }))
     locked = run(
-        [compiler, "build", "effects.keel", "-O2", "--verify-perf-lock",
+        [compiler, "build", "effects.kova", "-O2", "--verify-perf-lock",
          "-o", "effects-probe"], cwd=work)
     assert locked.returncode == 1, transcript(locked)
     failures = [
@@ -376,7 +376,7 @@ fn main() -> i64 { return 0 }
         "frame_budgets": [],
     }))
     passed = checked(
-        [compiler, "build", "effects.keel", "-O2", "--verify-perf-lock",
+        [compiler, "build", "effects.kova", "-O2", "--verify-perf-lock",
          "-o", "effects-probe"], cwd=work)
     assert not any(
         line.startswith("perf-lock: effects.")
@@ -438,8 +438,8 @@ fn place() -> i64 {
     return if holder.interior.is_some() { 1 } else { 0 }
 }
 """
-    write(work / "retention.keel", retention)
-    result = checked([compiler, "check", "retention.keel", "--emit-sema-json"], cwd=work)
+    write(work / "retention.kova", retention)
+    result = checked([compiler, "check", "retention.kova", "--emit-sema-json"], cwd=work)
     snapshot = json.loads(result.stdout)
     assert snapshot["body_facts_available"] is True, snapshot
     edges = snapshot["mgr_graph"]["edges"]
@@ -467,7 +467,7 @@ fn place() -> i64 {
         for item in edges
     ), edges
 
-    write(work / "by_value.keel", """package by_value
+    write(work / "by_value.kova", """package by_value
 
 struct Node { value: i64 }
 struct Held { interior: Option[ref frozen Node] }
@@ -478,7 +478,7 @@ fn read_held(value: Held) -> i64 {
     return if holder.interior.is_some() { 1 } else { 0 }
 }
 """)
-    result = checked([compiler, "check", "by_value.keel", "--emit-sema-json"], cwd=work)
+    result = checked([compiler, "check", "by_value.kova", "--emit-sema-json"], cwd=work)
     snapshot = json.loads(result.stdout)
     assert snapshot["body_facts_available"] is True, snapshot
     assert any(
@@ -502,15 +502,15 @@ pub fn build_batch(items: i64) -> String {
     return text
 }
 """
-    write(work / "keel.mod", '.{name: "app"}\n')
-    write(work / "src/main.keel", program)
-    source = work / "src/main.keel"
+    write(work / "mod.kova", 'Mod {name: "app"}\n')
+    write(work / "src/main.kova", program)
+    source = work / "src/main.kova"
     profile_path = work / "profile with spaces.json"
     manifest_path = work / "keel.obs-manifest.json"
     manifest = sample_manifest()
     site = manifest["sites"][0]
     site["symbol"] = "app.main.build_batch"
-    site["virtual_file"] = "/keel-ws/app/src/main.keel"
+    site["virtual_file"] = "/keel-ws/app/src/main.kova"
     site["line"] = 7
 
     def write_profile(build_id, site_id):
@@ -549,7 +549,7 @@ pub fn build_batch(items: i64) -> String {
         for name, text, reason in (
             ("trailing", base_manifest + " trailing", "trailing content"),
             ("unsafe", json.dumps({**manifest, "sites": [{
-                **site, "virtual_file": "/keel-ws/app/../../real.keel",
+                **site, "virtual_file": "/keel-ws/app/../../real.kova",
             }]}), "invalid or missing virtual_file"),
             ("duplicate", json.dumps({**manifest, "sites": [site, site]}),
              "invalid or missing duplicate site_id"),
@@ -603,7 +603,7 @@ pub fn build_batch(items: i64) -> String {
         write_profile(manifest["build_id"], site["site_id"])
 
         package = "/keel-pkg/app@0.1.0-aabbccdd"
-        site["virtual_file"] = package + "/src/main.keel"
+        site["virtual_file"] = package + "/src/main.kova"
         write(manifest_path, json.dumps(manifest))
         packaged = json.loads(invoke(["--json"]).stdout)
         packaged_sites = packaged["profile"]["hot_sites"]
@@ -611,7 +611,7 @@ pub fn build_batch(items: i64) -> String {
         assert packaged_sites[0]["virtual_file"] == site["virtual_file"], packaged
         assert packaged_sites[0]["hir_hints"], packaged
 
-        site["virtual_file"] = package + "/src/missing.keel"
+        site["virtual_file"] = package + "/src/missing.kova"
         write(manifest_path, json.dumps(manifest))
         missing = json.loads(invoke(["--json"]).stdout)
         assert missing["status"] == "partial", missing
@@ -623,7 +623,7 @@ pub fn build_batch(items: i64) -> String {
             assert filtered["status"] == "ok", filtered
 
         site["symbol"] = "other.main.build_batch"
-        site["virtual_file"] = "/keel-pkg/other@0.1.0-aabbccdd/src/main.keel"
+        site["virtual_file"] = "/keel-pkg/other@0.1.0-aabbccdd/src/main.kova"
         write(manifest_path, json.dumps(manifest))
         write_profile(manifest["build_id"], site["site_id"])
         unrelated = json.loads(invoke(["--json"]).stdout)
@@ -631,22 +631,22 @@ pub fn build_batch(items: i64) -> String {
         assert unrelated["profile"]["hot_sites"] == [], unrelated
 
         site["symbol"] = "app.main.build_batch"
-        site["virtual_file"] = "/keel-ws/app/src/main.keel"
+        site["virtual_file"] = "/keel-ws/app/src/main.kova"
         write(manifest_path, json.dumps(manifest))
         write_profile(manifest["build_id"], site["site_id"])
 
 
 def check_manifest_cli(compiler, work):
-    write(work / "observed.keel", CORO_FIXTURE.read_text(encoding="utf-8"))
+    write(work / "observed.kova", CORO_FIXTURE.read_text(encoding="utf-8"))
     unsupported = run(
-        [compiler, "build", "observed.keel", "-O3",
+        [compiler, "build", "observed.kova", "-O3",
          "--obs-anchors=service-boundaries", "-o", "observed"], cwd=work)
     assert unsupported.returncode == 2, transcript(unsupported)
     assert "Tier 2 probes" in unsupported.stderr, transcript(unsupported)
     assert not (work / "observed.obs-manifest.json").exists()
 
     checked(
-        [compiler, "build", "observed.keel", "-O3",
+        [compiler, "build", "observed.kova", "-O3",
          "--obs-anchors=explicit", "-o", "observed"], cwd=work)
     observed = json.loads((work / "observed.obs-manifest.json").read_text())
     assert observed["schema"] == "keel.obs-manifest.v1", observed
@@ -678,7 +678,7 @@ def check_manifest_cli(compiler, work):
 
     def build_verify():
         return run(
-            [compiler, "build", "observed.keel", "-O3", "--verify-perf-lock",
+            [compiler, "build", "observed.kova", "-O3", "--verify-perf-lock",
              "-o", "observed"], cwd=work)
 
     lock(frame["coro_frame_bytes"])
@@ -741,16 +741,16 @@ def check_manifest_cli(compiler, work):
     lock_frame()
     assert build_verify().returncode == 0
 
-    generic_source = (work / "observed.keel").read_text()
+    generic_source = (work / "observed.kova").read_text()
     declaration = "fn spill_child("
     call = "spill_child(reactor, 700)"
     assert declaration in generic_source and call in generic_source, generic_source
     generic_source = generic_source.replace(
         declaration, "fn spill_child[T](", 1).replace(
         call, "spill_child[i64](reactor, 700)", 1)
-    write(work / "observed.keel", generic_source)
+    write(work / "observed.kova", generic_source)
     checked(
-        [compiler, "build", "observed.keel", "-O3",
+        [compiler, "build", "observed.kova", "-O3",
          "--obs-anchors=explicit", "-o", "observed"], cwd=work)
     generic = json.loads((work / "observed.obs-manifest.json").read_text())
     specialization = next(
@@ -767,7 +767,7 @@ def check_manifest_cli(compiler, work):
 
 
 def check_evidence_cli(compiler, work):
-    write(work / "test-evidence.keel", """import std.os.{env_get}
+    write(work / "test-evidence.kova", """import std.os.{env_get}
 
 extern "c" fn keel_write_file(path: String, content: String) -> i64
 
@@ -784,7 +784,7 @@ fn large_evidence() -> void {
     assert_eq(unsafe { keel_write_file(path, records) }, 0)
 }
 """)
-    result = checked([compiler, "test", "test-evidence.keel", "--json"],
+    result = checked([compiler, "test", "test-evidence.kova", "--json"],
                      cwd=work, env=fixture_environment(work))
     document = json.loads(result.stdout)
     assert document["status"] == "partial", document

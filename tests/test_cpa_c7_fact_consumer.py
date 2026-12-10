@@ -5,7 +5,7 @@ from pathlib import Path
 class TestCpaC7FactConsumer(unittest.TestCase):
     def test_fact_consumer_rejects_weak_stale_and_cross_domain_certs(self) -> None:
         root = Path(__file__).resolve().parents[1]
-        mod = (root / "compiler/cpa_fact_consumer.keel").read_text(encoding="utf-8")
+        mod = (root / "compiler/cpa_fact_consumer.kova").read_text(encoding="utf-8")
         for tok in (
             "CPA_CONSUME_REJECT_DECLARATION_ONLY",
             "CPA_CONSUME_REJECT_WEAK_EVIDENCE",

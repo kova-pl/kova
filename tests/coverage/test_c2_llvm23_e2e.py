@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """C2 (KOV-929): Real Pure-Kovar -> LLVM 23 (`opt-23`, `clang-23 -x ir`, `llvm-profdata-23`, `llvm-cov-23`) E2E Test.
 
-Compiles and runs a pure-Kovar generator program that invokes `compiler/coverage/llvm23_instrprof_covmap.keel`
+Compiles and runs a pure-Kovar generator program that invokes `compiler/coverage/llvm23_instrprof_covmap.kova`
 to emit a complete LLVM 23 IR module (with `__llvm_covfun`, `__llvm_covmap`, `@llvm.instrprof.increment`,
 and zero-C runtime counter dumper), executes the instrumented native binary on the host, merges via
 `llvm-profdata-23`, and verifies `llvm-cov-23 show --show-branches=count` + `llvm-cov-23 export --format=lcov`.
@@ -30,14 +30,14 @@ class TestC2Llvm23InstrProfE2E(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=EXEC_TMP_ROOT) as tmp:
             pkg = Path(tmp) / "coverage"
             pkg.mkdir()
-            for name in ("region_contract.keel", "llvm23_instrprof_covmap.keel"):
+            for name in ("region_contract.kova", "llvm23_instrprof_covmap.kova"):
                 shutil.copy2(REPO_ROOT / "compiler" / "coverage" / name, pkg / name)
-            shutil.copy2(REPO_ROOT / "tests" / "coverage" / "test_c2_llvm23_instrprof.keel", pkg / "test_c2_llvm23_instrprof.keel")
+            shutil.copy2(REPO_ROOT / "tests" / "coverage" / "test_c2_llvm23_instrprof.kova", pkg / "test_c2_llvm23_instrprof.kova")
 
             env = os.environ.copy()
             env["TMPDIR"] = str(EXEC_TMP_ROOT)
             res = subprocess.run(
-                [str(KOVA_BIN), "test", "--sanitize=mem", str(pkg / "test_c2_llvm23_instrprof.keel")],
+                [str(KOVA_BIN), "test", "--sanitize=mem", str(pkg / "test_c2_llvm23_instrprof.kova")],
                 cwd=pkg,
                 env=env,
                 capture_output=True,
@@ -49,7 +49,7 @@ class TestC2Llvm23InstrProfE2E(unittest.TestCase):
         EXEC_TMP_ROOT.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=EXEC_TMP_ROOT) as tmp:
             tmp_path = Path(tmp)
-            src_keel = tmp_path / "sample_target.keel"
+            src_keel = tmp_path / "sample_target.kova"
             src_keel.write_text(
                 "fn classify(x: i64) -> i64 {\n"
                 "    if x > 0 {\n"
@@ -64,11 +64,11 @@ class TestC2Llvm23InstrProfE2E(unittest.TestCase):
             # Build a pure-Kovar CLI binary that invokes C1 + C2 to emit the exact LLVM 23 IR!
             gen_dir = tmp_path / "gen_pkg"
             gen_dir.mkdir()
-            for name in ("region_contract.keel", "llvm23_instrprof_covmap.keel"):
+            for name in ("region_contract.kova", "llvm23_instrprof_covmap.kova"):
                 shutil.copy2(REPO_ROOT / "compiler" / "coverage" / name, gen_dir / name)
 
             escaped_src = str(src_keel)
-            (gen_dir / "main.keel").write_text(
+            (gen_dir / "main.kova").write_text(
                 f"""package coverage
 
 import region_contract
@@ -131,7 +131,7 @@ pub fn main() -> i32 {{
             env["TMPDIR"] = str(EXEC_TMP_ROOT)
             gen_bin = tmp_path / "cov_ir_gen"
             b_res = subprocess.run(
-                [str(KOVA_BIN), "build", str(gen_dir / "main.keel"), "-o", str(gen_bin)],
+                [str(KOVA_BIN), "build", str(gen_dir / "main.kova"), "-o", str(gen_bin)],
                 cwd=gen_dir,
                 env=env,
                 capture_output=True,

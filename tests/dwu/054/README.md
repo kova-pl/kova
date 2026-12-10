@@ -50,21 +50,21 @@ returns an error that identifies the closed lease.
 
 ## Phase 2B integration
 
-Import `host_obs_cli` from `compiler/kova_s1.keel` and call
+Import `host_obs_cli` from `compiler/kova_s1.kova` and call
 `pub fn host_obs_cli(argv: Vec[String]) -> Option[i64]` at command dispatch.
 Pass the full vector with the executable at index 0 and the command at index 1.
 Return the exit status when the handler returns `Some`. Continue normal
 dispatch when it returns `None`.
 
 The `keel-obsd` build target must generate the native executable from
-`compiler/obsd_main.keel` using the bootstrapped Kova compiler and its standard
+`compiler/obsd_main.kova` using the bootstrapped Kova compiler and its standard
 library and runtime. Include the Stage-1 source dependencies and
 `keel_rt_obs_stub` in the target dependencies. Link the C99 archive via
 `--link-lib=$<TARGET_FILE:keel_rt_obs_stub>` for instance routing and stop
 signals.
 
 ```sh
-"$KOVA_EXECUTABLE" build compiler/obsd_main.keel \
+"$KOVA_EXECUTABLE" build compiler/obsd_main.kova \
   --link-lib="$KEEL_OBS_STUB_ARCHIVE" -o "$KEEL_OBSD_EXECUTABLE"
 ```
 
@@ -76,6 +76,6 @@ For `tests/obsd_windows/register.cmake`, pass `KEEL_OBSD_EXECUTABLE` as the
 generated executable path when `keel-obsd` is a custom target. The registration
 can use the integrated build's `_keel_public_exe` for the compiler. Native
 Windows acceptance requires a Windows build of the pure-Kova daemon with
-instance routing. The current `compiler/obsd_main.keel` entry point uses POSIX
+instance routing. The current `compiler/obsd_main.kova` entry point uses POSIX
 directory, socket and signal primitives, so the gate requires a Windows port
 of the daemon.

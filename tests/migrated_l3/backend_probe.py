@@ -23,7 +23,7 @@ def build_probe(compiler, work, source, *, env=None, opt=0):
     environment["KEEL_INSTALLED_ROOT"] = str(source_root)
     environment.setdefault("KEEL_STD_DIR", str(source_root / "std"))
     if "import kova_s1\n" in source:
-        driver = stage1 / "kova_s1.keel"
+        driver = stage1 / "kova_s1.kova"
         driver.write_text(driver.read_text(encoding="utf-8").replace(
             "\nfn main(", "\nfn compiler_main(", 1,
         ), encoding="utf-8")
@@ -38,7 +38,7 @@ def build_probe(compiler, work, source, *, env=None, opt=0):
         return builtin.to[i64](unsafe { keel_llvm_bridge_worker_entry(keel_argv(2)) })
     }
 """, 1)
-    entry = stage1 / "backend-probe.keel"
+    entry = stage1 / "backend-probe.kova"
     entry.write_text(source, encoding="utf-8")
     output = work / ("backend-probe" + compiler.suffix)
     result = subprocess.run(

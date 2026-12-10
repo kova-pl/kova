@@ -1,0 +1,479 @@
+package kova_stage1
+
+import host_resources_cli.{host_resources_cli}
+import host_platform_services
+
+import driver_inspect
+import driver_cli
+import driver_check
+import driver_fmt_lint
+import driver_doc
+import driver_c_bindgen
+import driver_lsp
+import dev_cache.feature_gate.{dev_cache_mode_name}
+import dev_cache.pipeline_bridge.{pipeline_parse_cli_plan}
+import runtime_abi
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.json.{JsonBuilder}
+import std.process.{env_get}
+import std.text.{split_vec, replace_all, starts_with}
+
+extern "C" fn keel_rt_host_setenv(name: String, value: String) -> i32
+extern "C" fn keel_rt_host_unsetenv(name: String) -> i32
+extern "C" fn keel_rt_host_getenv(name: String, found: *mut i64) -> String
+
+fn driver_env_get(name: String) -> Option[String] {
+    if host_os() != "windows" { return env_get(name) }
+    let slot = Bytes.with_capacity(8) catch { return None }
+    defer slot.destroy()
+    let found = unsafe { builtin.ptr_cast[*mut i64](slot.as_mut_ptr()) }
+    let value = unsafe { keel_rt_host_getenv(name, found) }
+    return if unsafe { *found } != 0 { Some(value) } else { None }
+}
+
+fn driver_env_write(name: String, value: Option[String]) -> bool {
+    return match value {
+        Some(text) => unsafe { keel_rt_host_setenv(name, text) } == 0,
+        None => unsafe { keel_rt_host_unsetenv(name) } == 0,
+    }
+}
+
+struct DriverSavedEnv { name: String, value: Option[String], }
+
+fn driver_env_set(saved: Vec[DriverSavedEnv], name: String, value: String) -> Result[void, String] {
+    saved.push(DriverSavedEnv { name: name, value: driver_env_get(name) })
+    if !driver_env_write(name, Some(value)) { return Err("cannot set " + name) }
+    return Ok(void)
+}
+
+// Keep legacy native consumers in sync while the public environment moves to KOVA_*.
+// Both names are saved so library calls restore the caller's environment exactly.
+fn driver_env_set_compat(saved: Vec[DriverSavedEnv], suffix: String, value: String) -> Result[void, String] {
+    try driver_env_set(saved, "KOVA_" + suffix, value)
+    try driver_env_set(saved, "KEEL_" + suffix, value)
+    return Ok(void)
+}
+
+fn driver_env_restore(saved: Vec[DriverSavedEnv]) {
+    let mut i = saved.len()
+    while i > 0 { i -= 1; let entry = saved.index_get(i); let _restored = driver_env_write(entry.name, entry.value) }
+    saved.destroy()
+}
+
+fn driver_prepare_environment(mut plan: DriverCommandPlan, saved: Vec[DriverSavedEnv]) -> Result[DriverCommandPlan, String] {
+    for suffix in ["KIR_LOCS", "SANITIZE_MEM", "SIM_ENABLED", "SIM_SHRINK", "SANITIZE_QUARANTINE", "SIM_SEED", "TRACK_ALLOC"] {
+        let value = match driver_env_get("KOVA_" + suffix) { Some(text) => Some(text), None => driver_env_get("KEEL_" + suffix) }
+        if value.is_some() { try driver_env_set_compat(saved, suffix, value ?? { "" }) }
+    }
+    let mut mode = driver_option(plan, "--coro-mode") ?? { driver_env_get("KOVA_CORO_MODE") ?? { driver_env_get("KEEL_CORO_MODE") ?? { "auto" } } }
+    if mode != "stackful" && mode != "stackless" { mode = "auto" }
+    if !driver_has_option(plan, "--coro-mode") { plan.options.push(DriverOption { name: "--coro-mode", value: mode }) }
+    try driver_env_set_compat(saved, "CORO_MODE", mode)
+    let target = driver_option(plan, "--target") ?? { "" }
+    let chunks = driver_option(plan, "--wasm-chunks") ?? { "single" }
+    if target == "wasm32-unknown-unknown" || target == "wasm64-unknown-unknown" ||
+       target == "wasm32-wasip2" || target == "wasm32-unknown-wasip2" {
+        let bridge = driver_option(plan, "--wasm-bridge") ?? { "full" }
+        try driver_env_set_compat(saved, "WASM_BRIDGE", if bridge == "none" { "cli:none" } else { "cli:full" })
+    }
+    if ((target == "wasm32-unknown-unknown" || target == "wasm64-unknown-unknown" ||
+        target == "wasm32-wasip2" || target == "wasm32-unknown-wasip2") && (driver_has_option(plan, "--emit-kir") || chunks == "layered")) ||
+        (driver_option(plan, "--backend") == Some("direct") && plan.command == "build" && !starts_with(target, "wasm")) ||
+        driver_has_option(plan, "--wasm-trace") || driver_option(plan, "--release-symbols") == Some("line-tables") ||
+        driver_has_option(plan, "--verify-perf-lock") || driver_has_option(plan, "--obs-anchors") || driver_has_option(plan, "--probe") {
+        try driver_env_set_compat(saved, "KIR_LOCS", "1")
+    }
+    let sanitize = driver_option(plan, "--sanitize") ?? { "" }
+    if sanitize != "" { try driver_env_set_compat(saved, "SANITIZE_MEM", "1") }
+    let dev_mode = driver_option(plan, "--compiler-dev") ?? { "" }
+    let env_dev_mode = driver_env_get("KOVA_COMPILER_DEV") ?? { "" }
+    let dev_quota = driver_option(plan, "--dev-cache-max-bytes") ?? { "" }
+    if dev_mode != "" || env_dev_mode != "" || dev_quota != "" {
+        let quota_text = if dev_quota != "" { dev_quota } else { driver_env_get("KOVA_DEV_CACHE_MAX_BYTES") ?? { "" } }
+        let quota = if quota_text == "" { 0 } else {
+            let Some(size) = driver_unsigned(quota_text) else { return Err("invalid dev cache byte quota") }
+            if size > 9223372036854775807 { return Err("invalid dev cache byte quota") }
+            builtin.bitcast[i64](size)
+        }
+        let cache_plan = try pipeline_parse_cli_plan(true, plan.command, "", false, dev_mode, env_dev_mode, quota, 0, false)
+        let effective_mode = dev_cache_mode_name(cache_plan.config.runtime_mode)
+        if effective_mode != env_dev_mode && (dev_mode != "" || env_dev_mode != "") {
+            try driver_env_set(saved, "KOVA_COMPILER_DEV", effective_mode)
+        }
+        if dev_quota != "" { try driver_env_set(saved, "KOVA_DEV_CACHE_MAX_BYTES", dev_quota) }
+    }
+    if driver_has_option(plan, "--update-wire-ratchet") { try driver_env_set(saved, "KOVA_UPDATE_WIRE_RATCHET", "1") }
+    if plan.command == "test" {
+        if driver_has_option(plan, "--sim") { try driver_env_set_compat(saved, "SIM_ENABLED", "1") }
+        if driver_has_option(plan, "--shrink") { try driver_env_set_compat(saved, "SIM_SHRINK", "1") }
+        if sanitize == "mem,quarantine" { try driver_env_set_compat(saved, "SANITIZE_QUARANTINE", "1") }
+        let seed = driver_option(plan, "--seed")
+        if seed.is_some() { try driver_env_set_compat(saved, "SIM_SEED", seed ?? { "" }) }
+        let track = driver_option(plan, "--track-alloc")
+        if track.is_some() { try driver_env_set_compat(saved, "TRACK_ALLOC", track ?? { "" }) }
+    }
+    return Ok(plan)
+}
+
+// The frontend owns semantic state and C ABI extraction. The entry point owns
+// routing, output and report lifetimes; it never reparses source or shells out
+// to a second driver. Streams are borrowed and write receives exact bytes.
+pub struct DriverCInterface { records: Vec[CHeaderRecord], exports: Vec[CHeaderExport], }
+pub struct DriverServices {
+    version: String,
+    compiler: String,
+    compile: fn(DriverCommandPlan, i64, i64) -> i64,
+    // Dispatch host tools and external keel-<tool> plugins using compiler,
+    // KOVA_TOOL_PATH (KEEL_TOOL_PATH fallback) and PATH. Owns their grammar, streams and child status;
+    // program_args contains the exact operands following the command.
+    special: fn(DriverCommandPlan) -> i64,
+    format: fn(String) -> String,
+    analyze: fn(String) -> Result[String, String],
+    c_interface: fn(String) -> Result[DriverCInterface, String],
+    read: fn() -> Result[Option[String], String],
+    out: fn(String) -> bool,
+    err: fn(String) -> bool,
+    query: fn(String, String, Vec[LspDocument]) -> Result[String, String],
+}
+pub struct DriverExecutable {
+    compile: fn(DriverCommandPlan) -> i64,
+    analyze_overlay: fn(String, String) -> Result[String, String],
+    fetch: fn(Vec[String], fn(String) -> bool, fn(String) -> bool) -> i64,
+    lsp: fn() -> i64,
+}
+
+pub fn driver_usage() -> String {
+    return "Usage: kova <command> [options]\n" +
+        "  check [file|directory|./...] [--syntax-only] [--format=json]\n" +
+        "  build [file|project] [-o <output>] [--release] [--self-link]\n" +
+        "  run [file|project] [-- <args...>]\n" +
+        "  test [file|project] [--doc] [--json] [--seed=N]\n" +
+        "  fmt <file|directory> [--check] [--diff], fmt --stdin\n" +
+        "  lint [file|directory|./...] [--deny-warnings] [--format=json]\n" +
+        "  doc [file|directory] [--html] [-o <output>] [--json]\n" +
+        "  emit-header <file> -o <header>\n" +
+        "  init [dir] [--lib|--bin|--work]\n" +
+        "  fetch [project_dir] [--update] [--offline]\n" +
+        "  bindgen <file.h> [-o <out.kova>]\n" +
+        "  inspect <file.kova>, inspect ai-context <file.kova> [--symbol <name>] [--format=json]\n" +
+        "  inspect wire-shape <package|file.kova|project> --json\n" +
+        "  tidy [project_dir] [--check] [--format=json]\n" +
+        "  cache [info|gc|verify|clean] [--global-cache-dir <dir>] [--format=json]\n" +
+        "  resources status [--json]\n" +
+        "  wasm pack-base --target=<triple> --out <dir>\n" +
+        "  bench <fixture> [--iterations=N] [--warmup=N] [--baseline <path>] [--pmu] [--json]\n" +
+        "  profile <fixture> [--metric <metric>] --json\n" +
+        "  debug decode <packet> --symbols <dir> [--json]\n" +
+        "  obs {overview|probe open|drill-down|causal-slice|probe close} --target <socket>\n" +
+        "  lsp\n" +
+        "  <tool> [args...] (kova-<tool> beside compiler, in KOVA_TOOL_PATH (KEEL_TOOL_PATH fallback), or PATH)\n" +
+        "  help, --help, -h, --version\n" +
+        "Sources: .kova; projects: mod.kova.\n" +
+        "Optimization: -O0 (default), -O2, -O3, -Os, -Oz, --opt=0/2/3/s/z; --release defaults to -O3.\n" +
+        "Compiler options: --target=<triple>, --backend=llvm|direct (default llvm), --coro-mode=auto|stackful|stackless (KOVA_CORO_MODE, then KEEL_CORO_MODE fallback),\n" +
+        "  --global-cache-dir <dir>, -Dname[=value], --link-lib=<lib>, --system-libs, --eject-build,\n" +
+        "  --dump-ast, --dump-ir, --emit-llvm, --emit-bmeta, --emit-sema-json, --emit-mgr-graph[=format],\n" +
+        "  --emit-kir <path>, --keep-obj <path>, --emit-analysis <path>, --analysis-filter <filter>,\n" +
+        "  --timings, --time-report, --verify-llvm, --json, --format=json.\n" +
+        "Build options: --emit-obj [--export-only], --emit-depfile <path>, --shared, --emit-c-header <path>,\n" +
+        "  --release-symbols=none|line-tables, --timings-chrome <path>,\n" +
+        "  --hotpatch, --hotpatch-sock=<path>, --obs-anchors=explicit, --verify-perf-lock,\n" +
+        "  --wasm-chunks=single|layered, --wasm-bridge=full|none, --wasm-debug, --wasm-trace,\n" +
+        "  --wasm-split-plan=<path>, --apply-plan, --dry-run, --wasm-static-manifest=<path>, --wasm-base-url=<url>.\n" +
+        "Run/test options: --probe <spec> (requires -O0), --sanitize=mem (test also accepts mem,quarantine).\n" +
+        "Workspace options for build, run and test: --workspace or -p <package|glob> (--package).\n" +
+        "Test options: --batch, --sim, --shrink, --track-alloc=<category>, --compiler <kova> (with --doc).\n" +
+        "Check options: --all-targets, --watch, --watch-once, --watch-cycles=N, --ci-governance,\n" +
+        "  --governance-base=<ref>, --governance-evidence=<path>, --analysis-worker (standalone).\n" +
+        "Lint options: --fix, --ai-hints, --strict-ai, --baseline <path>, --no-baseline,\n" +
+        "  --ack <id>, --ack-all, --reason <text>, --update-baseline, --show-acked.\n" +
+        "Exit status: 0 success, 1 command failure, 2 invalid usage or output failure.\n"
+}
+
+fn driver_write(text: String, write: fn(String) -> bool, status: i64) -> i64 {
+    if text != "" && !write(text) { return DRIVER_USAGE }; return status
+}
+
+fn driver_json_diagnostic(mut json: JsonBuilder, code: String, message: String, argument: i64) {
+    json.begin_object(); json.field_str("code", code); json.field_str("severity", "error")
+    json.field_str("message", message); json.field_i64("argument", argument); json.end_object()
+}
+
+fn driver_main_error(plan: DriverCommandPlan, services: DriverServices, message: String, status: i64) -> i64 {
+    if plan.json_diagnostics {
+        let mut json = JsonBuilder.create(); defer json.close()
+        json.begin_object(); json.begin_field_array("diagnostics")
+        driver_json_diagnostic(json, "E0000", message, -1); json.end_array(); json.end_object()
+        return driver_write(json.finish() + "\n", services.out, status)
+    }
+    return driver_write("kova: error[E0000]: " + message + "\n", services.err, status)
+}
+
+fn driver_usage_errors(plan: DriverCommandPlan, services: DriverServices) -> i64 {
+    let mut i = 0
+    if plan.json_diagnostics && !driver_has_option(plan, "--probe") {
+        let mut json = JsonBuilder.create(); defer json.close()
+        json.begin_object(); json.begin_field_array("diagnostics")
+        while i < plan.diagnostics.len() { let item = plan.diagnostics.index_get(i); i += 1
+            driver_json_diagnostic(json, item.code, item.message, item.argument)
+        }
+        json.end_array(); json.end_object(); return driver_write(json.finish() + "\n", services.out, DRIVER_USAGE)
+    }
+    while i < plan.diagnostics.len() { let item = plan.diagnostics.index_get(i); i += 1
+        if !services.err("kova: error[" + item.code + "]: " + item.message + "\n") { return DRIVER_USAGE }
+    }
+    if plan.command == "" { return driver_write(driver_usage(), services.err, DRIVER_USAGE) }
+    return DRIVER_USAGE
+}
+
+fn driver_tool_output(plan: DriverCommandPlan, services: DriverServices, status: i64,
+    output: String, diagnostics: Vec[DriverToolDiagnostic]) -> i64 {
+    if plan.json_diagnostics {
+        let mut json = JsonBuilder.create(); defer json.close()
+        json.begin_object(); json.field_str("output", output); json.begin_field_array("diagnostics")
+        for item in diagnostics {
+            json.begin_object(); json.field_str("file", item.file); json.field_str("code", item.code)
+            json.field_str("severity", item.severity); json.field_str("message", item.message)
+            json.field_str("rule", item.rule); json.field_i64("line", item.line); json.field_i64("col", item.col)
+            json.end_object()
+        }
+        json.end_array(); json.end_object(); return driver_write(json.finish() + "\n", services.out, status)
+    }
+    for item in diagnostics {
+        let location = if item.file == "" { "kova" } else { item.file + ":" + i64_text(item.line) + ":" + i64_text(item.col) }
+        if !services.err(location + ": " + item.severity + "[" + item.code + "]: " + item.message + "\n") { return DRIVER_USAGE }
+    }
+    return driver_write(output, services.out, status)
+}
+
+fn driver_format_stdin(plan: DriverCommandPlan, services: DriverServices) -> i64 {
+    let mut source = ""
+    while true { let Some(chunk) = (services.read() catch error { return driver_main_error(plan, services, error, DRIVER_USAGE) }) else { break }
+        if chunk == "" { return driver_main_error(plan, services, "empty stdin read", DRIVER_USAGE) }
+        source = source + chunk
+    }
+    let report = driver_format_stdin_source(source, DriverFmtOptions {
+        check: driver_has_option(plan, "--check"), diff: driver_has_option(plan, "--diff"),
+    }, services.format)
+    defer driver_fmt_report_destroy(report)
+    return driver_fmt_output(services, report)
+}
+
+fn driver_fmt_output(services: DriverServices, report: DriverFmtReport) -> i64 {
+    for diagnostic in report.diagnostics {
+        if !services.err("error: " + diagnostic.message + "\n") { return DRIVER_USAGE }
+    }
+    return driver_write(report.output, services.out, report.status)
+}
+
+fn driver_lint(plan: DriverCommandPlan, services: DriverServices,
+    analyze: fn(String, String) -> Result[String, String]) -> i64 {
+    let options = DriverLintOptions {
+        deny_warnings: driver_has_option(plan, "--deny-warnings"),
+        ai_hints: driver_has_option(plan, "--ai-hints"),
+        strict_ai: driver_has_option(plan, "--strict-ai"),
+        show_acked: driver_has_option(plan, "--show-acked"),
+        no_baseline: driver_has_option(plan, "--no-baseline"),
+        baseline: driver_option(plan, "--baseline") ?? { "" },
+        ack: driver_option(plan, "--ack") ?? { "" },
+        ack_all: driver_has_option(plan, "--ack-all"),
+        reason: driver_option(plan, "--reason") ?? { "" },
+        reason_set: driver_has_option(plan, "--reason"),
+        update_baseline: driver_has_option(plan, "--update-baseline"),
+        fix: driver_has_option(plan, "--fix"),
+    }
+    let profile = driver_option(plan, "--profile") ?? { "" }
+    let manifest = driver_option(plan, "--obs-manifest") ?? { "" }
+    if (profile != "" || manifest != "") && (profile == "" || (!options.ai_hints && !options.strict_ai)) {
+        return driver_write("error: profile attribution requires --ai-hints --profile <file>\n", services.err, DRIVER_USAGE)
+    }
+    let report = driver_lint_run_overlay(plan.inputs, options, analyze)
+    defer driver_lint_run_destroy(report)
+    if report.status == DRIVER_USAGE {
+        for error in report.errors {
+            if !services.err("error: " + error.message + "\n") { return DRIVER_USAGE }
+        }
+        return DRIVER_USAGE
+    }
+    if profile != "" {
+        let attribution = inspect_lint_profile_report(driver_lint_json(report, options), profile,
+            manifest, plan.json_diagnostics)
+        if starts_with(attribution, "error: ") { return driver_write(attribution, services.err, DRIVER_FAILURE) }
+        let output = if plan.json_diagnostics { attribution } else { driver_lint_text_report(report, options) + attribution }
+        return driver_write(output, services.out, report.status)
+    }
+    if plan.json_diagnostics { return driver_write(driver_lint_json(report, options), services.out, report.status) }
+    return driver_write(driver_lint_text_report(report, options), services.out, report.status)
+}
+
+fn driver_header(plan: DriverCommandPlan, services: DriverServices) -> i64 {
+    let interface = services.c_interface(plan.inputs.index_get(0)) catch error { return driver_main_error(plan, services, error, DRIVER_FAILURE) }
+    let records = interface.records; let exports = interface.exports
+    defer {
+        for record in records { let fields = record.fields; fields.destroy() }
+        for function in exports { let params = function.params; params.destroy() }
+        records.destroy(); exports.destroy()
+    }
+    let header = driver_emit_c_header(records, exports) catch error { return driver_main_error(plan, services, error, DRIVER_FAILURE) }
+    driver_tool_write(plan.output, header) catch error { return driver_main_error(plan, services, error, DRIVER_USAGE) }
+    return DRIVER_SUCCESS
+}
+
+fn driver_bindgen(plan: DriverCommandPlan, services: DriverServices) -> i64 {
+    let mut file = ""
+    let mut output = ""
+    let mut index = 0
+    while index < plan.program_args.len() {
+        let argument = plan.program_args.index_get(index)
+        index += 1
+        if argument == "--help" || argument == "-h" {
+            return driver_write("Usage: kova bindgen <file.h> [-o <out.kova>]\n", services.out, DRIVER_SUCCESS)
+        }
+        if argument == "-o" && index < plan.program_args.len() {
+            output = plan.program_args.index_get(index)
+            index += 1
+        } else if argument != "" && !starts_with(argument, "-") && file == "" {
+            file = argument
+        } else {
+            return driver_write("error: invalid bindgen argument: " + argument + "\n", services.err, DRIVER_USAGE)
+        }
+    }
+    let source = driver_tool_read(file) catch {
+        return driver_write("error: cannot open C header `" + file + "`\n", services.err, DRIVER_FAILURE)
+    }
+    let bindings = driver_bind_c_header(source, file) catch error {
+        return driver_write("error: " + error + "\n", services.err, DRIVER_FAILURE)
+    }
+    if output == "" { return driver_write(bindings, services.out, DRIVER_SUCCESS) }
+    driver_tool_write(output, bindings) catch error {
+        return driver_write("error: " + error + "\n", services.err, DRIVER_FAILURE)
+    }
+    return DRIVER_SUCCESS
+}
+
+// The host adapter executes the plugin and enforces executable permissions.
+// Resolve candidates here so embedders retain the missing-tool diagnostic
+// even when their special callback only implements built-in tools.
+fn driver_external_available(command: String, compiler: String) -> bool {
+    let name = "keel-" + command
+    let suffix = unsafe { host_executable_suffix() }
+    let beside = path_join(path_dirname(replace_all(compiler, "\\", "/")), name)
+    if compiler != "" && canonical_file(compiler) != "" && (canonical_file(beside + suffix) != "" || canonical_file(beside) != "") { return true }
+    for key in ["KOVA_TOOL_PATH", "PATH"] {
+        let value = if key == "KOVA_TOOL_PATH" { driver_env_get(key) ?? { driver_env_get("KEEL_TOOL_PATH") ?? { "" } } }
+            else { driver_env_get(key) ?? { "" } }
+        if value == "" { continue }
+        let separator = if suffix == ".exe" { ";" } else { ":" }
+        let paths = split_vec(if key == "KOVA_TOOL_PATH" { replace_all(value, ";", separator) } else { value }, separator)
+        defer paths.destroy()
+        for directory in paths {
+            let candidate = path_join(if directory == "" { "." } else { directory }, name)
+            if canonical_file(candidate + suffix) != "" || canonical_file(candidate) != "" { return true }
+        }
+    }
+    return false
+}
+
+// argv includes argv[0]. All callbacks and their backing state are borrowed.
+// This library entry can be embedded without a second process-global main.
+pub fn driver_main(argv: Vec[String], services: DriverServices) -> i64 {
+    return driver_main_with_compiler(argv, services, None)
+}
+
+pub fn driver_main_with_compiler(argv: Vec[String], services: DriverServices,
+    executable: Option[DriverExecutable]) -> i64 {
+    if executable.is_some() {
+        let result = driver_doc_cli(argv, services.compiler, services.analyze,
+            |text: String| -> Result[void, String] {
+                if !services.out(text) { return Err("stdout write failed") }
+                return Ok(void)
+            },
+            |text: String| -> Result[void, String] {
+                if !services.err(text) { return Err("stderr write failed") }
+                return Ok(void)
+            })
+        if let Some(status) = result { return status }
+    }
+    let mut plan = driver_parse_cli(argv); defer driver_plan_destroy(plan)
+    if driver_plan_status(plan) != DRIVER_SUCCESS { return driver_usage_errors(plan, services) }
+    if executable.is_some() && plan.command == "resources" && plan.action == "host" {
+        return host_resources_cli(plan.program_args, services.out, services.err)
+    }
+    let saved = Vec[DriverSavedEnv].new(); defer driver_env_restore(saved)
+    // Host tool dispatch still reads the legacy variable. Mirror the preferred
+    // path for the duration of this call, including built-in host commands.
+    let tool_path = driver_env_get("KOVA_TOOL_PATH")
+    if plan.action != "help" && plan.action != "version" && tool_path.is_some() {
+        driver_env_set(saved, "KEEL_TOOL_PATH", tool_path ?? { "" }) catch error {
+            return driver_main_error(plan, services, error, DRIVER_USAGE)
+        }
+    }
+    if executable.is_some() && plan.command == "check" && driver_has_option(plan, "--ci-governance") {
+        return host_run_governance(plan, services.compiler, services.out, services.err)
+    }
+    if plan.command == "bindgen" && plan.action == "host" && executable.is_some() {
+        return driver_bindgen(plan, services)
+    }
+    if plan.command == "fetch" && plan.action == "host" {
+        if let Some(adapter) = executable { return adapter.fetch(plan.program_args, services.out, services.err) }
+    }
+    if plan.action == "host" && (plan.command != "lint" || executable.is_none()) {
+        if executable.is_some() && !driver_command_known(plan.command) {
+            return host_dispatch_external_tool(plan.command, services.compiler, plan.program_args)
+        }
+        if driver_command_known(plan.command) || driver_external_available(plan.command, services.compiler) { return services.special(plan) }
+        let name = "keel-" + plan.command
+        return driver_write("kova: unknown subcommand '" + plan.command + "' " +
+            "(external tool '" + name + "' not found beside kova or in PATH; install '" + name +
+            "' to enable 'kova " + plan.command + "')\n", services.err, 127)
+    }
+    // Explicit build targets resolve project options through the compiler dispatcher.
+    if plan.action == "help" && (plan.command != "build" || plan.inputs.is_empty()) {
+        return driver_write(driver_usage(), services.out, DRIVER_SUCCESS)
+    }
+    if plan.action == "version" { return driver_write("kova " + services.version + " (stage1 self-hosted)\n", services.out, DRIVER_SUCCESS) }
+    if driver_compile_command(plan.command) && plan.action != "help" {
+        plan = driver_prepare_environment(plan, saved) catch error { return driver_main_error(plan, services, error, DRIVER_USAGE) }
+    }
+    if plan.command == "fmt" {
+        if driver_has_option(plan, "--stdin") { return driver_format_stdin(plan, services) }
+        let report = driver_format_paths(plan.inputs, DriverFmtOptions { check: driver_has_option(plan, "--check"), diff: driver_has_option(plan, "--diff") }, services.format)
+        defer driver_fmt_report_destroy(report)
+        return driver_fmt_output(services, report)
+    }
+    if plan.command == "lint" {
+        if let Some(adapter) = executable { return driver_lint(plan, services, adapter.analyze_overlay) }
+        let report = driver_lint_paths(plan.inputs, driver_has_option(plan, "--deny-warnings"), services.analyze)
+        defer driver_lint_report_destroy(report)
+        return driver_tool_output(plan, services, report.status, "", report.diagnostics)
+    }
+    if plan.command == "doc" {
+        let report = driver_doc_paths(plan.inputs, driver_has_option(plan, "--html"), services.analyze)
+        defer driver_doc_report_destroy(report)
+        if plan.output_specified && report.status == DRIVER_SUCCESS {
+            driver_tool_write(plan.output, report.output) catch error { return driver_main_error(plan, services, error, DRIVER_USAGE) }
+        }
+        return driver_tool_output(plan, services, report.status, if plan.output_specified { "" } else { report.output }, report.diagnostics)
+    }
+    if plan.command == "emit-header" && executable.is_none() { return driver_header(plan, services) }
+    if plan.command == "lsp" {
+        if let Some(adapter) = executable { return adapter.lsp() }
+        return lsp_run(services.read, services.out, services.query) catch error {
+            return driver_main_error(plan, services, error, if error == "LSP write failed" { DRIVER_USAGE } else { DRIVER_FAILURE })
+        }
+    }
+    if plan.command == "test" && driver_has_option(plan, "--doc") && !driver_has_option(plan, "--json") {
+        let report = driver_test_doc_paths(plan.inputs, driver_option(plan, "--compiler") ?? { services.compiler })
+        let diagnostics = Vec[DriverToolDiagnostic].new(); defer diagnostics.destroy()
+        return driver_tool_output(plan, services, report.status, report.output, diagnostics)
+    }
+    if driver_compile_command(plan.command) {
+        if let Some(adapter) = executable { return adapter.compile(plan) }
+    }
+    if plan.action == "tool" && driver_compile_command(plan.command) { return services.special(plan) }
+    if driver_compile_command(plan.command) {
+        return driver_dispatch_compiler(plan, services.compile) catch error { return driver_main_error(plan, services, error, DRIVER_FAILURE) }
+    }
+    return services.special(plan)
+}

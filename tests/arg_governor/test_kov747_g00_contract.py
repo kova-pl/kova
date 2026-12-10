@@ -30,11 +30,11 @@ class TestKov747G00Contract(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=EXEC_TMP_ROOT) as tmp:
             pkg = Path(tmp) / "arg_governor"
             pkg.mkdir()
-            shutil.copy2(REPO_ROOT / "compiler/arg_governor/g00_baseline_contract.keel", pkg / "g00_baseline_contract.keel")
-            shutil.copy2(REPO_ROOT / "tests/arg_governor/test_kov747_g00_contract.keel", pkg / "test_kov747_g00_contract.keel")
+            shutil.copy2(REPO_ROOT / "compiler/arg_governor/g00_baseline_contract.kova", pkg / "g00_baseline_contract.kova")
+            shutil.copy2(REPO_ROOT / "tests/arg_governor/test_kov747_g00_contract.kova", pkg / "test_kov747_g00_contract.kova")
             env = dict(os.environ, TMPDIR=str(EXEC_TMP_ROOT))
             r = subprocess.run(
-                [str(KOVA_BIN), "test", "--sanitize=mem", str(pkg / "test_kov747_g00_contract.keel")],
+                [str(KOVA_BIN), "test", "--sanitize=mem", str(pkg / "test_kov747_g00_contract.kova")],
                 cwd=pkg,
                 env=env,
                 capture_output=True,

@@ -172,7 +172,7 @@ class CMakeCacheHooksTests(unittest.TestCase):
                     "ninja", "-C", cached, "-t", "commands", f"stage1-bin/kova{suffix}",
                 ).stdout
                 self.assertRegex(stage1, r"-E copy .*stage1-bin[/\\]kova")
-                self.assertNotIn("compiler/kova_s1.keel", stage1)
+                self.assertNotIn("compiler/kova_s1.kova", stage1)
                 self.assertNotIn("--link-object", stage1)
                 public = self.command("ninja", "-C", cached, "-t", "commands", "kova").stdout
                 self.assertIn("gen_backend_rsp.py", public)
@@ -522,7 +522,7 @@ int main(int argc, char **argv) {
             (runtime / f"lib{archive}.a").write_bytes(b"!<arch>\n")
         bridge = runtime / "libkeel_llvm_bridge.a"
         bridge.write_bytes(b"!<arch>\n")
-        probe = source / "runtime/cache_probe.keel"
+        probe = source / "runtime/cache_probe.kova"
         probe.write_text("package rt.cache_probe\n", encoding="utf-8")
 
         def configure(build, producer="producer", *options):
@@ -560,7 +560,7 @@ int main(int argc, char **argv) {
         configure(build, "producer", option)
         self.command("cmake", "--build", build, "--target", "kova")
 
-        added = source / "runtime/cache_added.keel"
+        added = source / "runtime/cache_added.kova"
         added.write_text("package rt.cache_added\n", encoding="utf-8")
         assert_recompiled()
         added.unlink()

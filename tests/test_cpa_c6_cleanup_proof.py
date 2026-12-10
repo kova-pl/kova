@@ -8,8 +8,8 @@ from tools.fv_verify.lean4_replay_checker import replay_lean4_file
 class TestCpaC6CleanupProof(unittest.TestCase):
     def test_real_hir_cfg_unwind_and_lean4_proofs(self) -> None:
         root = Path(__file__).resolve().parents[1]
-        u_unwind = extract_stage1_unit_v2(root, "compiler/hir_cfg.keel", "hir_cfg_unwind")
-        u_leave = extract_stage1_unit_v2(root, "compiler/hir_cfg.keel", "hir_cfg_leave")
+        u_unwind = extract_stage1_unit_v2(root, "compiler/hir_cfg.kova", "hir_cfg_unwind")
+        u_leave = extract_stage1_unit_v2(root, "compiler/hir_cfg.kova", "hir_cfg_leave")
         self.assertTrue(u_unwind.coverage_complete, msg=str(u_unwind))
         self.assertEqual(u_unwind.profile, "S2_LOCAL_STATE_CLEANUP")
         self.assertIn("hir_cfg_leave", u_leave.symbol)

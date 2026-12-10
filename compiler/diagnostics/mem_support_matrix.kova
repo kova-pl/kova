@@ -1,0 +1,776 @@
+//! Kovar v0.5.1 Memory M0 Baseline Inventory, 4-Target Support Matrix, Single-Writer Registry,
+//! M1-M7 Finite Delivery Scope, and Verifiable Capability/Query Receipt Oracle (KOV-401).
+//!
+//! Safety & honesty contracts (Memory Strategy Docs 00 & 03, aligned with KOV-280 / KOV-386 / KOV-421):
+//! 1. Anchors on the post-C++/syntax-migration main baseline (`8bea5cd6179acd7510cce291e7e3dad055606f1b`)
+//!    and pure-Kovar `rt.{atomic,arch,sys} -> rt.{mem,coro,sched,obs}` foundation without treating
+//!    legacy C unit tests or old `main` audits as active language guarantees.
+//! 2. Evaluates `target x carrier_backend x BuildProfile x MemShape x MemOperation` explicitly into
+//!    `Supported | Guarded | Unsupported | Experimental` — never defaulting unknown combinations to `Ok`,
+//!    never returning silent empty `Ok` on unsupported cells, and never substituting `stackful` demos
+//!    to claim `stackless` suspend-frame memory support while `KOV-283 / KOV-286 / KOV-324` are pending.
+//! 3. Explicitly marks full `LocalGC`, `try_thaw`, `DPS`, and automatic online background `reclaim`
+//!    as `Unsupported` (`Deferred`) in `v0.5.1` default profiles.
+//! 4. Provides a real executable read-only query path (`execute_mem_m0_readonly_probe`) backed by
+//!    pure-Kovar `rt.mem` + `rt.obs.ledger` producing `kov.runtime-capabilities.v1` and `kov.runtime-result.v1`.
+
+package stage1.diagnostics.mem_support_matrix
+
+import std.collections.{Vec}
+import std.text.scan.{byte_len}
+
+import rt.mem.arena.{init_arena_chunk, init_arena_state, try_arena_alloc}
+import rt.mem.frozen_slot.{
+    compute_slot_resident_bytes, explain_version_entry_retention, init_frozen_version_slot,
+    retention_reason_code, slot_acquire_lease, slot_admit_candidate, slot_publish_candidate,
+}
+import rt.mem.island.{IslandCluster4, compute_deduped_retained_bytes_4, init_arena_island}
+import rt.obs.ledger.{account_retain_alloc, init_owner_ledger}
+import stage1.obs_runtime_contract.{
+    AdoptionState, AvailabilityState, BuildProfile, CaptureConsistency, CaptureLifecycle,
+    CaptureScope, CodeEpochRef, CoverageSummary, DroppedRange, EntityKind, EntityRef,
+    ImplementationStage, ProviderCapability, ResultCost, ResultStatus, RuntimeCapabilityReceipt,
+    RuntimeResultEnvelope, ShardSampleMeta, baseline_commit_sha, build_profile_name,
+    capability_receipt_schema_v1, runtime_result_schema_v1,
+}
+
+pub const MEM_M0_CONTRACT_VERSION: String = "kov.mem-baseline-matrix.v0.5.1"
+pub const MEM_RUNTIME_ABI_EPOCH: String = "kovar-rt-pure-v052-epoch1"
+
+pub enum MemSupportVerdict {
+    Supported,
+    Guarded,
+    Unsupported,
+    Experimental,
+}
+
+pub fn mem_support_verdict_name(v: MemSupportVerdict) -> String {
+    return match v {
+        MemSupportVerdict.Supported => "supported",
+        MemSupportVerdict.Guarded => "guarded",
+        MemSupportVerdict.Unsupported => "unsupported",
+        MemSupportVerdict.Experimental => "experimental",
+    }
+}
+
+pub enum NativeTargetTriple {
+    LinuxX86_64,
+    LinuxAarch64,
+    DarwinAarch64,
+    WindowsX86_64,
+    UnknownTarget,
+}
+
+pub fn native_target_triple_name(t: NativeTargetTriple) -> String {
+    return match t {
+        NativeTargetTriple.LinuxX86_64 => "x86_64-unknown-linux-gnu",
+        NativeTargetTriple.LinuxAarch64 => "aarch64-unknown-linux-gnu",
+        NativeTargetTriple.DarwinAarch64 => "aarch64-apple-darwin",
+        NativeTargetTriple.WindowsX86_64 => "x86_64-pc-windows-msvc",
+        NativeTargetTriple.UnknownTarget => "unknown-target",
+    }
+}
+
+pub fn parse_native_target_triple(raw: String) -> NativeTargetTriple {
+    if raw == "x86_64-unknown-linux-gnu" { return NativeTargetTriple.LinuxX86_64 }
+    if raw == "aarch64-unknown-linux-gnu" { return NativeTargetTriple.LinuxAarch64 }
+    if raw == "aarch64-apple-darwin" { return NativeTargetTriple.DarwinAarch64 }
+    if raw == "x86_64-pc-windows-msvc" { return NativeTargetTriple.WindowsX86_64 }
+    return NativeTargetTriple.UnknownTarget
+}
+
+pub enum CarrierBackendKind {
+    Llvm23Stackful,
+    Llvm23Stackless,
+    UnknownBackend,
+}
+
+pub fn carrier_backend_name(b: CarrierBackendKind) -> String {
+    return match b {
+        CarrierBackendKind.Llvm23Stackful => "llvm23_stackful",
+        CarrierBackendKind.Llvm23Stackless => "llvm23_stackless",
+        CarrierBackendKind.UnknownBackend => "unknown_backend",
+    }
+}
+
+pub enum MemResourceShape {
+    ArenaChunkSlice,
+    LinearBytesBuilder,
+    InstanceSlotMapHandle,
+    FrozenIslandDag,
+    FrozenVersionSlotLease,
+    SuspendFrameBorrowRoot,
+    LocalGcGraph,
+}
+
+pub fn mem_resource_shape_name(s: MemResourceShape) -> String {
+    return match s {
+        MemResourceShape.ArenaChunkSlice => "arena_chunk_slice",
+        MemResourceShape.LinearBytesBuilder => "linear_bytes_builder",
+        MemResourceShape.InstanceSlotMapHandle => "instance_slot_map_handle",
+        MemResourceShape.FrozenIslandDag => "frozen_island_dag",
+        MemResourceShape.FrozenVersionSlotLease => "frozen_version_slot_lease",
+        MemResourceShape.SuspendFrameBorrowRoot => "suspend_frame_borrow_root",
+        MemResourceShape.LocalGcGraph => "local_gc_graph",
+    }
+}
+
+pub enum MemOperationKind {
+    BumpAllocAndColdReclaim,
+    FreezeAndDedupRetain,
+    VersionSlotLeaseAcquirePublish,
+    CancelCleanupQuiescenceGate,
+    ReadonlyProviderSummaryQuery,
+    TryThawInPlace,
+    DestinationPassingDps,
+    AutoOnlineBackgroundReclaim,
+    FullLocalGcCollect,
+}
+
+pub fn mem_operation_name(op: MemOperationKind) -> String {
+    return match op {
+        MemOperationKind.BumpAllocAndColdReclaim => "bump_alloc_and_cold_reclaim",
+        MemOperationKind.FreezeAndDedupRetain => "freeze_and_dedup_retain",
+        MemOperationKind.VersionSlotLeaseAcquirePublish => "version_slot_lease_acquire_publish",
+        MemOperationKind.CancelCleanupQuiescenceGate => "cancel_cleanup_quiescence_gate",
+        MemOperationKind.ReadonlyProviderSummaryQuery => "readonly_provider_summary_query",
+        MemOperationKind.TryThawInPlace => "try_thaw_in_place",
+        MemOperationKind.DestinationPassingDps => "destination_passing_dps",
+        MemOperationKind.AutoOnlineBackgroundReclaim => "auto_online_background_reclaim",
+        MemOperationKind.FullLocalGcCollect => "full_local_gc_collect",
+    }
+}
+
+pub struct PipelineStageBaseline {
+    pub pipeline_stage: String,
+    pub verdict: MemSupportVerdict,
+    pub authority_module: String,
+    pub upstream_blocker_issues: String,
+    pub dirty_or_legacy_note: String,
+}
+
+pub struct MemMatrixEvaluation {
+    pub target: NativeTargetTriple,
+    pub backend: CarrierBackendKind,
+    pub profile: BuildProfile,
+    pub shape: MemResourceShape,
+    pub operation: MemOperationKind,
+    pub verdict: MemSupportVerdict,
+    pub availability: AvailabilityState,
+    pub adoption: AdoptionState,
+    pub verify_entry: String,
+    pub reason_code: String,
+    pub upstream_blocker: String,
+}
+
+pub struct MilestoneScopeItem {
+    pub milestone_id: String,
+    pub owner_issue: String,
+    pub concrete_types_and_ops: String,
+    pub non_generic_boundary: String,
+    pub upstream_blockers: String,
+}
+
+pub struct SharedEntrySingleWriterRule {
+    pub shared_path_glob: String,
+    pub designated_writer_issue: String,
+    pub preserved_inflight_issues: String,
+    pub serial_gate_command: String,
+}
+
+pub struct MemProviderFieldCoverage {
+    pub provider_kind: String,
+    pub field_name: String,
+    pub availability: AvailabilityState,
+    pub source_authority: String,
+    pub note: String,
+}
+
+pub fn build_pipeline_stage_inventory() -> Vec[PipelineStageBaseline] {
+    let stages = Vec[PipelineStageBaseline].create()
+    stages.push(
+        PipelineStageBaseline {
+            pipeline_stage: "source_to_stage1_sema_and_kir",
+            verdict: MemSupportVerdict.Supported,
+            authority_module: "compiler/loader.kova + compiler/rt_pkg_policy.kova + compiler/annotation_effects.kova",
+            upstream_blocker_issues: "none",
+            dirty_or_legacy_note: "Clean baseline 8bea5cd6 + KOV-525 enforces @no_suspend/@no_alloc and rt.* E0925 one-way layering.",
+        },
+    )
+    stages.push(
+        PipelineStageBaseline {
+            pipeline_stage: "typed_hir_and_cfg_fact_table",
+            verdict: MemSupportVerdict.Guarded,
+            authority_module: "pending KOV-324 / KOV-108 W4 TypedHIR",
+            upstream_blocker_issues: "KOV-324,KOV-108,KOV-293",
+            dirty_or_legacy_note: "Not yet wired on baseline; M1-M3/M5 compiler-side escape & live-root facts wait on KOV-324.",
+        },
+    )
+    stages.push(
+        PipelineStageBaseline {
+            pipeline_stage: "pure_kovar_rt_mem_coro_sched_obs",
+            verdict: MemSupportVerdict.Supported,
+            authority_module: "runtime/mem.kova + runtime/coro.kova + runtime/sched.kova + runtime/obs/ledger.kova",
+            upstream_blocker_issues: "none",
+            dirty_or_legacy_note: "Zero-C pure-Kovar kernels verified on x86_64 Linux; runtime/native/*.c stays untouched until cutover.",
+        },
+    )
+    stages.push(
+        PipelineStageBaseline {
+            pipeline_stage: "cli_and_mcp_memory_provider",
+            verdict: MemSupportVerdict.Guarded,
+            authority_module: "compiler/diagnostics/live_provider_adapter.kova + compiler/diagnostics/mem_support_matrix.kova",
+            upstream_blocker_issues: "KOV-407,KOV-324",
+            dirty_or_legacy_note: "M0 offline/in-process read-only summary probe available; live CLI/MCP wire slice owned by KOV-407.",
+        },
+    )
+    return stages
+}
+
+pub fn build_m1_to_m7_finite_scope() -> Vec[MilestoneScopeItem] {
+    let items = Vec[MilestoneScopeItem].create()
+    items.push(
+        MilestoneScopeItem {
+            milestone_id: "M1",
+            owner_issue: "KOV-402",
+            concrete_types_and_ops: "ArenaSliceU8, FrozenBytes, SlotHandle; explicit keepalive & cross-domain return/capture rejection",
+            non_generic_boundary: "Finite concrete modal carriers only; no arbitrary higher-kinded or unconstrained generic region polymorphism.",
+            upstream_blockers: "KOV-324,KOV-293",
+        },
+    )
+    items.push(
+        MilestoneScopeItem {
+            milestone_id: "M2",
+            owner_issue: "KOV-403",
+            concrete_types_and_ops: "ByteBuilder linear append/reserve -> zero-copy freeze() -> FrozenBytes slice view",
+            non_generic_boundary: "Byte/UTF-8 buffer family only in v0.5.1; excludes general try_thaw or DPS in-place graph rewrite.",
+            upstream_blockers: "KOV-402,KOV-324",
+        },
+    )
+    items.push(
+        MilestoneScopeItem {
+            milestone_id: "M3",
+            owner_issue: "KOV-404",
+            concrete_types_and_ops: "Instance-scoped SlotMap with (slot_index, generation) anti-ABA handle & bounded capacity",
+            non_generic_boundary: "Single-owner instance table; excludes lock-free multi-shard GC WeakTable.",
+            upstream_blockers: "KOV-402,KOV-293",
+        },
+    )
+    items.push(
+        MilestoneScopeItem {
+            milestone_id: "M4",
+            owner_issue: "KOV-405",
+            concrete_types_and_ops: "Out-of-GC FrozenVersionSlot + operation-scoped FrozenLease (acquire/admit/publish/release/close)",
+            non_generic_boundary: "Kernel primitives landed in KOV-632; surface API binds immutable FrozenIsland roots only.",
+            upstream_blockers: "KOV-632,KOV-402",
+        },
+    )
+    items.push(
+        MilestoneScopeItem {
+            milestone_id: "M5",
+            owner_issue: "KOV-406",
+            concrete_types_and_ops: "Suspend-frame borrow root pinning, T09 child cleanup drain, and external I/O orphan quiescence",
+            non_generic_boundary: "Stackless cells require KOV-283/KOV-286 frame layout; stackful carrier demos NEVER count as stackless signoff.",
+            upstream_blockers: "KOV-631,KOV-283,KOV-286,KOV-324,KOV-328",
+        },
+    )
+    items.push(
+        MilestoneScopeItem {
+            milestone_id: "M6",
+            owner_issue: "KOV-407",
+            concrete_types_and_ops: "mem.island_summary.v1, mem.frozen_slot_summary.v1, mem.owner_ledger.v1 over read-only CLI/MCP",
+            non_generic_boundary: "Bounded O(1)/paginated summaries; no full heap object graph dump in production default.",
+            upstream_blockers: "KOV-401,KOV-396,KOV-405",
+        },
+    )
+    items.push(
+        MilestoneScopeItem {
+            milestone_id: "M7",
+            owner_issue: "KOV-414",
+            concrete_types_and_ops: "Streaming HTTP/RPC request Arena + hot FrozenVersionSlot config reload + Agent diagnosis receipt",
+            non_generic_boundary: "End-to-end canonical workload on supported Tier-1 targets with reproducible capability & cost receipts.",
+            upstream_blockers: "KOV-401,KOV-403,KOV-405,KOV-406,KOV-407",
+        },
+    )
+    return items
+}
+
+pub fn build_shared_entry_single_writer_registry() -> Vec[SharedEntrySingleWriterRule] {
+    let rules = Vec[SharedEntrySingleWriterRule].create()
+    rules.push(
+        SharedEntrySingleWriterRule {
+            shared_path_glob: "CMakeLists.txt, runtime/native/*.c, src/obs/*.cpp, src/driver/obs_tool.cpp",
+            designated_writer_issue: "Swarm Host Integration Cutover (post-0.4.x)",
+            preserved_inflight_issues: "KOV-175,KOV-176,KOV-328",
+            serial_gate_command: "ctest --test-dir build --output-on-failure",
+        },
+    )
+    rules.push(
+        SharedEntrySingleWriterRule {
+            shared_path_glob: "std/mem/**, compiler/mem_modal/**",
+            designated_writer_issue: "KOV-293 -> KOV-402 (serial)",
+            preserved_inflight_issues: "KOV-293,KOV-175,KOV-176",
+            serial_gate_command: "keel_verify . --sema compiler/kova_s1.kova compiler",
+        },
+    )
+    rules.push(
+        SharedEntrySingleWriterRule {
+            shared_path_glob: "runtime/mem/**, runtime/coro/**, runtime/sched/**",
+            designated_writer_issue: "KOV-632 -> KOV-631 -> KOV-633 (lane/rt-subsystems-v052)",
+            preserved_inflight_issues: "KOV-295,KOV-328",
+            serial_gate_command: "keel_verify . --test-sema tests/conformance/rt_mem_arena_frozen_slot.kova",
+        },
+    )
+    rules.push(
+        SharedEntrySingleWriterRule {
+            shared_path_glob: "compiler/diagnostics/obs_readonly_router.kova, compiler/diagnostics/live_provider_adapter.kova",
+            designated_writer_issue: "KOV-396 -> KOV-407 (serial)",
+            preserved_inflight_issues: "KOV-396,KOV-400",
+            serial_gate_command: "keel_verify . --test-sema tests/conformance/mem_v051_support_matrix.kova",
+        },
+    )
+    return rules
+}
+
+pub fn build_mem_provider_field_coverage() -> Vec[MemProviderFieldCoverage] {
+    let fields = Vec[MemProviderFieldCoverage].create()
+    fields.push(
+        MemProviderFieldCoverage {
+            provider_kind: "mem.owner_ledger.v1",
+            field_name: "requested_bytes,committed_bytes,retained_bytes_current,retained_byte_ns_accum",
+            availability: AvailabilityState.Available,
+            source_authority: "rt.obs.ledger.OwnerResourceLedger",
+            note: "Exact monotonic byte-time integral; available in minimal & production profiles.",
+        },
+    )
+    fields.push(
+        MemProviderFieldCoverage {
+            provider_kind: "mem.owner_ledger.v1",
+            field_name: "known_dead_lower_bound_bytes",
+            availability: AvailabilityState.Available,
+            source_authority: "rt.obs.ledger.OwnerResourceLedger",
+            note: "Strictly separated lower bound (exact_live_known == 0); never subtracted from live_bytes.",
+        },
+    )
+    fields.push(
+        MemProviderFieldCoverage {
+            provider_kind: "mem.island_summary.v1",
+            field_name: "deduped_retained_bytes,temp_ro_borrow_count,cleanup_pending_count",
+            availability: AvailabilityState.Available,
+            source_authority: "rt.mem.island.IslandHeader",
+            note: "Diamond DAG physical bytes deduplicated via iterative worklist.",
+        },
+    )
+    fields.push(
+        MemProviderFieldCoverage {
+            provider_kind: "mem.frozen_slot_summary.v1",
+            field_name: "current_version_id,retired_version_id,resident_bytes,retention_reason",
+            availability: AvailabilityState.Available,
+            source_authority: "rt.mem.frozen_slot.FrozenVersionSlot",
+            note: "Explains HeldByReaderLease vs HeldByCleanupDrain vs ImportedByNewerVersion vs HeldByExternalRetain.",
+        },
+    )
+    fields.push(
+        MemProviderFieldCoverage {
+            provider_kind: "mem.suspend_frame_roots.v1",
+            field_name: "stackless_live_borrow_slot_offsets",
+            availability: AvailabilityState.Unsupported,
+            source_authority: "blocked on KOV-324 / KOV-283 / KOV-286",
+            note: "Explicitly surfaced as unsupported until stackless TypedHIR frame fact table lands.",
+        },
+    )
+    return fields
+}
+
+pub fn evaluate_mem_matrix_cell(
+    target: NativeTargetTriple,
+    backend: CarrierBackendKind,
+    profile: BuildProfile,
+    shape: MemResourceShape,
+    op: MemOperationKind,
+) -> MemMatrixEvaluation {
+    if native_target_triple_name(target) == "unknown-target" ||
+    carrier_backend_name(backend) == "unknown_backend" {
+        return MemMatrixEvaluation {
+            target: target,
+            backend: backend,
+            profile: profile,
+            shape: shape,
+            operation: op,
+            verdict: MemSupportVerdict.Unsupported,
+            availability: AvailabilityState.Unsupported,
+            adoption: AdoptionState.Rejected,
+            verify_entry: "",
+            reason_code: "UNKNOWN_TARGET_OR_BACKEND_DENIED",
+            upstream_blocker: "KOV-421",
+        }
+    }
+
+    let deferred_post_051 = match op {
+        MemOperationKind.TryThawInPlace => true,
+        MemOperationKind.DestinationPassingDps => true,
+        MemOperationKind.AutoOnlineBackgroundReclaim => true,
+        MemOperationKind.FullLocalGcCollect => true,
+        _ => false,
+    }
+    if deferred_post_051 || mem_resource_shape_name(shape) == "local_gc_graph" {
+        return MemMatrixEvaluation {
+            target: target,
+            backend: backend,
+            profile: profile,
+            shape: shape,
+            operation: op,
+            verdict: MemSupportVerdict.Unsupported,
+            availability: AvailabilityState.Unsupported,
+            adoption: AdoptionState.Deferred,
+            verify_entry: "",
+            reason_code: "DEFERRED_POST_V051_CAPABILITY",
+            upstream_blocker: "KOV-328",
+        }
+    }
+
+    if carrier_backend_name(backend) == "llvm23_stackless" &&
+    mem_resource_shape_name(shape) == "suspend_frame_borrow_root" {
+        return MemMatrixEvaluation {
+            target: target,
+            backend: backend,
+            profile: profile,
+            shape: shape,
+            operation: op,
+            verdict: MemSupportVerdict.Guarded,
+            availability: AvailabilityState.Unsupported,
+            adoption: AdoptionState.Controlled,
+            verify_entry: "tests/conformance/rt_coro_stack_carrier.kova (carrier state machine only; compiler frame lowering blocked)",
+            reason_code: "STACKLESS_FRAME_FACT_BLOCKED_UPSTREAM",
+            upstream_blocker: "KOV-283,KOV-286,KOV-324",
+        }
+    }
+
+    if mem_resource_shape_name(shape) == "linear_bytes_builder" ||
+    mem_resource_shape_name(shape) == "instance_slot_map_handle" {
+        return MemMatrixEvaluation {
+            target: target,
+            backend: backend,
+            profile: profile,
+            shape: shape,
+            operation: op,
+            verdict: MemSupportVerdict.Guarded,
+            availability: AvailabilityState.Partial,
+            adoption: AdoptionState.Controlled,
+            verify_entry: "tests/conformance/mem_v051_support_matrix.kova",
+            reason_code: "AWAITING_TYPED_HIR_AND_SEALED_MEM_MANAGER",
+            upstream_blocker: "KOV-324,KOV-293,KOV-403,KOV-404",
+        }
+    }
+
+    if mem_operation_name(op) == "readonly_provider_summary_query" &&
+    build_profile_name(profile) == "minimal" {
+        return MemMatrixEvaluation {
+            target: target,
+            backend: backend,
+            profile: profile,
+            shape: shape,
+            operation: op,
+            verdict: MemSupportVerdict.Guarded,
+            availability: AvailabilityState.Partial,
+            adoption: AdoptionState.Controlled,
+            verify_entry: "tests/conformance/mem_v051_support_matrix.kova",
+            reason_code: "MINIMAL_PROFILE_LEDGER_COUNTERS_ONLY",
+            upstream_blocker: "none",
+        }
+    }
+
+    if native_target_triple_name(target) == "x86_64-unknown-linux-gnu" {
+        return MemMatrixEvaluation {
+            target: target,
+            backend: backend,
+            profile: profile,
+            shape: shape,
+            operation: op,
+            verdict: MemSupportVerdict.Supported,
+            availability: AvailabilityState.Available,
+            adoption: AdoptionState.DefaultEnabled,
+            verify_entry: "tests/conformance/rt_mem_arena_frozen_slot.kova",
+            reason_code: "SUPPORTED_VERIFIED_LINUX_X86_64",
+            upstream_blocker: "none",
+        }
+    }
+
+    return MemMatrixEvaluation {
+        target: target,
+        backend: backend,
+        profile: profile,
+        shape: shape,
+        operation: op,
+        verdict: MemSupportVerdict.Guarded,
+        availability: AvailabilityState.NotTested,
+        adoption: AdoptionState.Controlled,
+        verify_entry: "tests/conformance/rt_sys_windows.kova + tests/conformance/rt_sys_posix.kova",
+        reason_code: "CODE_VERIFIED_AWAITING_TARGET_RUNNER_SIGNOFF",
+        upstream_blocker: "KOV-421",
+    }
+}
+
+fn target_os_label(target: NativeTargetTriple) -> String {
+    return match target {
+        NativeTargetTriple.LinuxX86_64 => "linux",
+        NativeTargetTriple.LinuxAarch64 => "linux",
+        NativeTargetTriple.DarwinAarch64 => "macos",
+        NativeTargetTriple.WindowsX86_64 => "windows",
+        NativeTargetTriple.UnknownTarget => "unknown",
+    }
+}
+
+fn target_arch_label(target: NativeTargetTriple) -> String {
+    return match target {
+        NativeTargetTriple.LinuxX86_64 => "x86_64",
+        NativeTargetTriple.LinuxAarch64 => "aarch64",
+        NativeTargetTriple.DarwinAarch64 => "aarch64",
+        NativeTargetTriple.WindowsX86_64 => "x86_64",
+        NativeTargetTriple.UnknownTarget => "unknown",
+    }
+}
+
+pub fn build_mem_m0_capability_receipt(
+    process_incarnation: String,
+    build_id: String,
+    target: NativeTargetTriple,
+    backend: CarrierBackendKind,
+    profile: BuildProfile,
+) -> RuntimeCapabilityReceipt {
+    let req_features = Vec[String].create()
+    req_features.push("mem.arena.v1")
+    req_features.push("mem.frozen_slot.v1")
+    req_features.push("mem.owner_ledger.v1")
+
+    let epochs = Vec[CodeEpochRef].create()
+    epochs.push(
+        CodeEpochRef {
+            epoch_id: MEM_RUNTIME_ABI_EPOCH,
+            authority: "stage1.diagnostics.mem_support_matrix",
+            available: true,
+        },
+    )
+
+    let providers = Vec[ProviderCapability].create()
+    let query_eval = evaluate_mem_matrix_cell(
+        target,
+        backend,
+        profile,
+        MemResourceShape.FrozenVersionSlotLease,
+        MemOperationKind.ReadonlyProviderSummaryQuery,
+    )
+    let slot_fields = Vec[String].create()
+    slot_fields.push("requested_bytes")
+    slot_fields.push("committed_bytes")
+    slot_fields.push("deduped_island_bytes")
+    slot_fields.push("slot_resident_bytes")
+    slot_fields.push("retired_retention_reason")
+    let is_linux_x64 = native_target_triple_name(target) == "x86_64-unknown-linux-gnu"
+    providers.push(
+        ProviderCapability {
+            kind: "mem.frozen_slot_summary.v1",
+            version: 1,
+            stage: if is_linux_x64 {
+                ImplementationStage.ExecutableProbed
+            } else {
+                ImplementationStage.CodeExists
+            },
+            availability: query_eval.availability,
+            adoption: query_eval.adoption,
+            has_registered_provider: is_linux_x64,
+            has_executable_probe: is_linux_x64,
+            probe_entry: "stage1.diagnostics.mem_support_matrix.execute_mem_m0_readonly_probe",
+            reason: query_eval.reason_code,
+            fields: slot_fields,
+        },
+    )
+
+    let stackless_fields = Vec[String].create()
+    stackless_fields.push("stackless_live_borrow_slot_offsets")
+    providers.push(
+        ProviderCapability {
+            kind: "mem.suspend_frame_roots.v1",
+            version: 1,
+            stage: ImplementationStage.DesignOnly,
+            availability: AvailabilityState.Unsupported,
+            adoption: AdoptionState.Controlled,
+            has_registered_provider: false,
+            has_executable_probe: false,
+            probe_entry: "",
+            reason: "STACKLESS_FRAME_FACT_BLOCKED_UPSTREAM:KOV-283,KOV-286,KOV-324",
+            fields: stackless_fields,
+        },
+    )
+
+    let cap_schema = capability_receipt_schema_v1()
+    return RuntimeCapabilityReceipt {
+        schema: cap_schema,
+        min_compatible_schema: cap_schema,
+        required_features: req_features,
+        baseline_commit: baseline_commit_sha(),
+        process_incarnation: process_incarnation,
+        build_id: build_id,
+        code_epochs: epochs,
+        target_os: target_os_label(target),
+        target_arch: target_arch_label(target),
+        runtime_abi: f"{MEM_RUNTIME_ABI_EPOCH}:{carrier_backend_name(backend)}",
+        build_profile: profile,
+        inspectable_enabled: build_profile_name(profile) == "production",
+        providers: providers,
+        capture_site_manifest: "unavailable:KOV-324",
+        projection_manifest_state: "unavailable:KOV-324",
+        max_sessions: 1,
+        max_pred_insns: 32,
+        max_page_bytes: 16384,
+        max_work_units: 64,
+        history_recording: true,
+        history_available_window: "in_process_bounded_ring",
+        history_loss_reason: "none",
+        symbols_digest: "sha256:mem-m0-baseline",
+        source_map_digest: "unavailable:KOV-294",
+        symbols_available: false,
+    }
+}
+
+pub fn execute_mem_m0_readonly_probe(
+    process_incarnation: String,
+    build_id: String,
+    target: NativeTargetTriple,
+    backend: CarrierBackendKind,
+    profile: BuildProfile,
+    shape: MemResourceShape,
+    op: MemOperationKind,
+) -> RuntimeResultEnvelope {
+    let eval = evaluate_mem_matrix_cell(target, backend, profile, shape, op)
+    let subject = EntityRef {
+        process_incarnation: process_incarnation,
+        kind: EntityKind.Island,
+        local_id: 1,
+        generation: 1,
+    }
+    let shards = Vec[ShardSampleMeta].create()
+    let missing = Vec[String].create()
+    let dropped = Vec[DroppedRange].create()
+    let queries = Vec[String].create()
+
+    if mem_support_verdict_name(eval.verdict) != "supported" {
+        missing.push(eval.reason_code)
+        if byte_len(eval.upstream_blocker) > 0 && eval.upstream_blocker != "none" {
+            missing.push(eval.upstream_blocker)
+        }
+        let err_status = if mem_support_verdict_name(eval.verdict) == "unsupported" {
+            ResultStatus.Unsupported
+        } else {
+            ResultStatus.Unavailable
+        }
+        return RuntimeResultEnvelope {
+            schema: runtime_result_schema_v1(),
+            status: err_status,
+            error_code: eval.reason_code,
+            lifecycle: CaptureLifecycle.Sealed,
+            subject: subject,
+            build_id: build_id,
+            code_epoch: MEM_RUNTIME_ABI_EPOCH,
+            symbolization_available: false,
+            window_start_ns: 1000,
+            window_end_ns: 1000,
+            scope: CaptureScope.SingleEntity,
+            consistency: CaptureConsistency.EntityConsistent,
+            shards: shards,
+            coverage: CoverageSummary {
+                missing: missing,
+                dropped_ranges: dropped,
+                truncation: "none",
+            },
+            data_summary_json: "",
+            next_cursor: "",
+            available_queries: queries,
+            cost: ResultCost { work_units: 1, copied_bytes: 0, charged_attempts: 1 },
+        }
+    }
+
+    let chunk = init_arena_chunk(0x100000 as usize, 8192 as usize, 1 as u64, false)
+    let arena0 = init_arena_state(1 as u64, 1 as u64, 8192 as u64, 4096 as usize, chunk)
+    let alloc_res = try_arena_alloc(arena0, 512 as usize, 16 as usize)
+    let ledger0 = init_owner_ledger(1 as u64, 1 as u64, 1 as u64, 1000 as u64)
+    let ledger1 = account_retain_alloc(
+        ledger0,
+        alloc_res.next_state.requested_bytes,
+        alloc_res.next_state.committed_bytes,
+        2000 as u64,
+    )
+
+    let n0 = init_arena_island(1 as u64, 1 as u64, 1024 as u64)
+    let empty_i = init_arena_island(0 as u64, 0 as u64, 0 as u64)
+    let cluster = IslandCluster4 { n0: n0, n1: empty_i, n2: empty_i, n3: empty_i }
+    let dedup_bytes = compute_deduped_retained_bytes_4(cluster, 0 as usize)
+
+    let slot0 = init_frozen_version_slot(9 as u64, 1 as u64, 16384 as u64)
+    let adm1 = slot_admit_candidate(slot0, 2048 as u64, false)
+    let pub1 = slot_publish_candidate(
+        adm1.slot,
+        adm1.ticket,
+        1 as u64,
+        10 as u64,
+        1 as u64,
+        0 as u32,
+    )
+    let acq1 = slot_acquire_lease(pub1.slot, 9 as u64, 1 as u64)
+    let adm2 = slot_admit_candidate(acq1.slot, 1024 as u64, false)
+    let pub2 = slot_publish_candidate(
+        adm2.slot,
+        adm2.ticket,
+        2 as u64,
+        11 as u64,
+        1 as u64,
+        0 as u32,
+    )
+    let resident_bytes = compute_slot_resident_bytes(pub2.slot)
+    let retired_reason = retention_reason_code(explain_version_entry_retention(pub2.slot.retired))
+
+    shards.push(
+        ShardSampleMeta {
+            producer_id: 0,
+            epoch: 1,
+            sampled_at_ns: 2000,
+            stale: false,
+            in_systemstack: false,
+            missed_slots: false,
+        },
+    )
+    queries.push("mem.owner_ledger.v1")
+    queries.push("mem.island_summary.v1")
+    queries.push("mem.frozen_slot_summary.v1")
+
+    let req_i64 = ledger1.requested_bytes as i64
+    let dedup_i64 = dedup_bytes as i64
+    let res_i64 = resident_bytes as i64
+    let reason_i64 = retired_reason as i64
+    let summary = f"{{\"contract\":\"{MEM_M0_CONTRACT_VERSION}\",\"arena_requested_bytes\":{req_i64},\"island_deduped_bytes\":{dedup_i64},\"slot_resident_bytes\":{res_i64},\"retired_reason_code\":{reason_i64}}}"
+
+    return RuntimeResultEnvelope {
+        schema: runtime_result_schema_v1(),
+        status: ResultStatus.Ok,
+        error_code: "",
+        lifecycle: CaptureLifecycle.Sealed,
+        subject: subject,
+        build_id: build_id,
+        code_epoch: MEM_RUNTIME_ABI_EPOCH,
+        symbolization_available: false,
+        window_start_ns: 1000,
+        window_end_ns: 2000,
+        scope: CaptureScope.SingleEntity,
+        consistency: CaptureConsistency.EntityConsistent,
+        shards: shards,
+        coverage: CoverageSummary {
+            missing: missing,
+            dropped_ranges: dropped,
+            truncation: "none",
+        },
+        data_summary_json: summary,
+        next_cursor: "",
+        available_queries: queries,
+        cost: ResultCost { work_units: 4, copied_bytes: 192, charged_attempts: 1 },
+    }
+}

@@ -1,0 +1,135 @@
+package kova_stage1
+
+// Run with runtime_abi.kova, llvm_kir_parse.kova and llvm_ir_lower.kova
+// available as sibling modules.
+import llvm_ir_lower
+import std.mem.{ArenaMgr}
+import std.text.{contains}
+
+fn lil_fixture_options(kind: u32, split: String) -> LilLowerOptions {
+    let target = if kind == 2 {
+        LilTarget { kind: kind, triple: "wasm32-unknown-unknown",
+            data_layout: "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20" }
+    } else if kind == 3 {
+        LilTarget { kind: kind, triple: "wasm64-unknown-unknown",
+            data_layout: "e-m:e-p:64:64-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20" }
+    } else {
+        LilTarget { kind: kind, triple: "arm64-apple-macosx13.0.0",
+            data_layout: "e-m:o-i64:64-i128:128-n32:64-S128-Fn32" }
+    }
+    return LilLowerOptions { target: target, entry: true, line_tables: true,
+        optimized: false, split_dwarf_name: split }
+}
+
+fn lil_core_fixture() -> String {
+    return "KIR 2\n" +
+        "; @file 1 \"fixture.kova\"\n" +
+        "STRUCT Pair a:i64 b:i64\n" +
+        "ENUM Fault Invalid\n" +
+        "EXT puts i32 str\n" +
+        "FN sum res:i64:enum:Fault n:i64\n" +
+        "LET acc i64 (int 0)\n" +
+        "FOR i (int 0) (var n) 0\n" +
+        "UPDATE += acc (var i)\n" +
+        "ENDFOR\n" +
+        "IF (bin < (var n) (int 0))\n" +
+        "RET (wrap err res:i64:enum:Fault (enum Fault Invalid 0))\n" +
+        "ENDIF\n" +
+        "RET (wrap ok res:i64:enum:Fault (var acc))\n" +
+        "ENDFN\n" +
+        "; @loc 1 11 2\n" +
+        "FN main i64\n" +
+        "; @loc 1 12 5\n" +
+        "LET pair struct:Pair (struct Pair a=(int 5) b=(int 2))\n" +
+        "LET val i64 (catch (call sum (field (var pair) a 0)) _ enum:Fault (int 99))\n" +
+        "EXPR (call puts (str \"hello\"))\n" +
+        "RET (bin - (var val) (int 10))\n" +
+        "ENDFN\n"
+}
+
+fn lil_core_checks() {
+    let result = lil_lower_module_to_ll(lil_core_fixture(), lil_fixture_options(1, ""))
+    assert_msg(result.diagnostic == "", result.diagnostic)
+    assert(contains(result.ll, "define i32 @main"))
+    assert(contains(result.ll, "llvm.sadd.with.overflow.i64"))
+    assert(contains(result.ll, "add nsw i64"))
+    assert(contains(result.ll, "declare i32 @\"puts\"(ptr)"))
+    assert(contains(result.ll, "keel_str_value_cstr"))
+    assert(contains(result.ll, "!DICompileUnit"))
+    assert(contains(result.ll, "!DILocation(line: 12, column: 5"))
+}
+
+fn lil_wasm_checks() {
+    let kir = "KIR 2\nFN main usize\nLET len i64 (SLICE_LEN (str \"abcd\"))\nRET (cast usize (var len))\nENDFN\n"
+    let wasm32 = lil_lower_module_to_ll(kir, lil_fixture_options(2, "module.dwo"))
+    assert_msg(wasm32.diagnostic == "", wasm32.diagnostic)
+    assert(contains(wasm32.ll, "define i32 @\"keel_fn_main\""))
+    assert(contains(wasm32.ll, "%keel.text = type { ptr, i32, ptr, i32, i32"))
+    assert(contains(wasm32.ll, "splitDebugFilename: \"module.dwo\""))
+    let wasm64 = lil_lower_module_to_ll(kir, lil_fixture_options(3, ""))
+    assert_msg(wasm64.diagnostic == "", wasm64.diagnostic)
+    assert(contains(wasm64.ll, "define i64 @\"keel_fn_main\""))
+    assert(contains(wasm64.ll, "%keel.text = type { ptr, ptr, i32"))
+}
+
+fn lil_reject_checks() {
+    let bad = lil_lower_module_to_ll("KIR 2\nFN main i64\nRET (var absent)\nENDFN\n", lil_fixture_options(1, ""))
+    assert(bad.ll == "")
+    assert(contains(bad.diagnostic, "absent"))
+}
+
+fn lil_test_scope(run: fn() -> void) {
+    let arena = ArenaMgr.create(67108864)
+    defer arena.destroy()
+    with (mem: arena) { run() }
+}
+
+@test("KIR native lowering emits checked arithmetic, FFI and line tables")
+fn lil_native_lower_test() { lil_test_scope(lil_core_checks) }
+
+@test("KIR Wasm lowering uses the requested word and String layouts")
+fn lil_wasm_lower_test() { lil_test_scope(lil_wasm_checks) }
+
+@test("KIR lowering rejects a malformed input without emitting IR")
+fn lil_invalid_lower_test() { lil_test_scope(lil_reject_checks) }
+
+fn lil_tagged_checks() {
+    let kir = "KIR 2\n" +
+        "ENUM Fault Code((i64))\n" +
+        "ENUM Failure Other\n" +
+        "FN main i64\n" +
+        "LET a errunion:enum:Fault,enum:Failure " +
+            "(widen errunion:enum:Fault,enum:Failure 0 (enum Fault Code 0 (int 7)))\n" +
+        "LET b errunion:enum:Fault,enum:Failure " +
+            "(widen errunion:enum:Fault,enum:Failure 0 (enum Fault Code 0 (int 8)))\n" +
+        "RET (ifexpr i64 (bin == (var a) (var b)) (int 1) (int 0))\n" +
+        "ENDFN\n"
+    let result = lil_lower_module_to_ll(kir, lil_fixture_options(1, ""))
+    assert_msg(result.diagnostic == "", result.diagnostic)
+    assert(contains(result.ll, "switch i32"))
+    assert(contains(result.ll, "icmp eq i64"))
+}
+
+@test("KIR error union equality compares active enum payloads")
+fn lil_tagged_lower_test() { lil_test_scope(lil_tagged_checks) }
+
+fn lil_legacy_aggregate_checks() {
+    let kir = "KIR 2\n" +
+        "STRUCT Box value:i64\n" +
+        "STRUCT Words\nATTR struct Words c_array 1 (str)\n" +
+        "FN make_box struct:Box value:i64\nRET (struct Box value=(var value))\nENDFN\n" +
+        "FN read_box i64 self:struct:Box\nRET (field (var self) value 0)\nENDFN\n" +
+        "ATTR fn read_box borrow_mut_self\n" +
+        "FN main i64\n" +
+        "LET words struct:Words (ARRAY_LIT Words (str \"hello\"))\n" +
+        "LET make (fnptr:((i64)):(struct:Box)) (FN_ADDR (fnptr:((i64)):(struct:Box)) make_box)\n" +
+        "RET (call read_box (INVOKE (var make) (int 42)))\nENDFN\n"
+    let result = lil_lower_module_to_ll(kir, lil_fixture_options(1, ""))
+    assert_msg(result.diagnostic == "", result.diagnostic)
+    assert(contains(result.ll, "insertvalue [1 x %keel.text]"))
+    assert(contains(result.ll, "call %\"struct.Box\" %"))
+    assert(contains(result.ll, "call i64 @\"keel_fn_read_box\"(ptr "))
+}
+
+@test("KIR legacy arrays, record callbacks and temporary borrowed receivers")
+fn lil_legacy_aggregate_test() { lil_test_scope(lil_legacy_aggregate_checks) }

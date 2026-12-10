@@ -27,13 +27,13 @@ class Fixture(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name).resolve()
         self.suites = ["tests/conformance", "tests/std_utils", "tests/dev_cache"]
-        self.write("tests/conformance/zeta.keel", '@test("z")\nfn z() { assert_eq(1, 1) }\n')
-        self.write("tests/conformance/alpha.keel", 'package alpha\n@test("a")\nfn a() { assert_eq(1, 1) }\n')
-        self.write("tests/conformance/library.keel", 'package library\nfn helper() -> i64 { return 1 }\n')
-        self.write("tests/conformance/nested/deep.keel", '@test\nfn deep() { assert_eq(1, 1) }\n')
-        self.write("tests/std_utils/multiple.keel", '@test("a")\nfn a() {}\n@test("b")\nfn b() {}\n')
-        self.write("tests/dev_cache/test_runner.keel", '@test\nfn runner() {}\n')
-        self.write("docs/not_a_suite.keel", '@test\nfn nope() {}\n')
+        self.write("tests/conformance/zeta.kova", '@test("z")\nfn z() { assert_eq(1, 1) }\n')
+        self.write("tests/conformance/alpha.kova", 'package alpha\n@test("a")\nfn a() { assert_eq(1, 1) }\n')
+        self.write("tests/conformance/library.kova", 'package library\nfn helper() -> i64 { return 1 }\n')
+        self.write("tests/conformance/nested/deep.kova", '@test\nfn deep() { assert_eq(1, 1) }\n')
+        self.write("tests/std_utils/multiple.kova", '@test("a")\nfn a() {}\n@test("b")\nfn b() {}\n')
+        self.write("tests/dev_cache/test_runner.kova", '@test\nfn runner() {}\n')
+        self.write("docs/not_a_suite.kova", '@test\nfn nope() {}\n')
 
     def write(self, relative: str, contents: str, *, executable: bool = False) -> Path:
         path = self.root / relative
@@ -79,11 +79,11 @@ class DiscoveryTests(Fixture):
     def test_only_files_with_test_attributes_are_discovered(self):
         suites = discover.discover(self.root, self.suites)
         expected = [
-            "tests/conformance/alpha.keel",
-            "tests/conformance/nested/deep.keel",
-            "tests/conformance/zeta.keel",
-            "tests/dev_cache/test_runner.keel",
-            "tests/std_utils/multiple.keel",
+            "tests/conformance/alpha.kova",
+            "tests/conformance/nested/deep.kova",
+            "tests/conformance/zeta.kova",
+            "tests/dev_cache/test_runner.kova",
+            "tests/std_utils/multiple.kova",
         ]
         self.assertEqual(
             [suite.relative_to(self.root).as_posix() for suite in suites],
@@ -94,12 +94,12 @@ class DiscoveryTests(Fixture):
         suites = discover.discover(self.root, self.suites, filter_glob="nested/*")
         self.assertEqual(
             [suite.relative_to(self.root).as_posix() for suite in suites],
-            ["tests/conformance/nested/deep.keel"],
+            ["tests/conformance/nested/deep.kova"],
         )
-        suites = discover.discover(self.root, self.suites, filter_glob="alpha.keel")
+        suites = discover.discover(self.root, self.suites, filter_glob="alpha.kova")
         self.assertEqual(
             [suite.relative_to(self.root).as_posix() for suite in suites],
-            ["tests/conformance/alpha.keel"],
+            ["tests/conformance/alpha.kova"],
         )
 
     def test_optional_suite_directories_are_skipped(self):
@@ -126,10 +126,10 @@ class DiscoveryTests(Fixture):
             ]), 0)
         lines = output.getvalue().splitlines()
         self.assertEqual(lines, [
-            "tests/conformance/alpha.keel",
-            "tests/conformance/nested/deep.keel",
-            "tests/conformance/zeta.keel",
-            "tests/std_utils/multiple.keel",
+            "tests/conformance/alpha.kova",
+            "tests/conformance/nested/deep.kova",
+            "tests/conformance/zeta.kova",
+            "tests/std_utils/multiple.kova",
         ])
         with redirect_stdout(io.StringIO()) as output:
             self.assertEqual(discover.main([
@@ -137,7 +137,7 @@ class DiscoveryTests(Fixture):
             ]), 0)
         document = json.loads(output.getvalue())
         self.assertEqual(document["schema_version"], 1)
-        self.assertEqual(document["files"][0], "tests/conformance/alpha.keel")
+        self.assertEqual(document["files"][0], "tests/conformance/alpha.kova")
 
     def test_shards_are_disjoint_and_cover_the_sorted_list(self):
         all_suites = discover.discover(self.root, self.suites)
@@ -177,7 +177,7 @@ class DiscoveryTests(Fixture):
         document = json.loads(output.getvalue())
         self.assertEqual(
             document["files"],
-            ["tests/conformance/nested/deep.keel"],
+            ["tests/conformance/nested/deep.kova"],
         )
 
     def test_shard_rejects_malformed_or_out_of_range_specs(self):
@@ -286,7 +286,7 @@ class RunnerTests(Fixture):
     @unittest.skipIf(os.name == "nt", "fixture requires executable shebangs")
     def test_independent_runners_share_slots_even_with_different_temp_roots(self):
         compiler = self.fake_compiler(jobs=1, delay=0.25, active=self.root / "active")
-        self.write("other/tests/conformance/other.keel", "@test\nfn other() {}\n")
+        self.write("other/tests/conformance/other.kova", "@test\nfn other() {}\n")
         runners = []
         for root in (self.root, self.root / "other"):
             temporary = root / "tmp"
@@ -319,7 +319,7 @@ class RunnerTests(Fixture):
                 "--compiler", str(compiler), "--parallel", "2",
             ]), 0)
         text = output.getvalue()
-        for suite in ("alpha.keel", "nested/deep.keel", "zeta.keel"):
+        for suite in ("alpha.kova", "nested/deep.kova", "zeta.kova"):
             self.assertIn(f"PASS tests/conformance/{suite}", text)
         self.assertIn("3 passed, 0 failed, 3 total", text)
         with redirect_stdout(io.StringIO()) as output:
@@ -333,12 +333,12 @@ class RunnerTests(Fixture):
         self.assertGreaterEqual(document["summary"]["wall_seconds"], 0.0)
         self.assertEqual(
             [result["suite"] for result in document["results"]],
-            ["tests/conformance/alpha.keel", "tests/conformance/nested/deep.keel",
-             "tests/conformance/zeta.keel"],
+            ["tests/conformance/alpha.kova", "tests/conformance/nested/deep.kova",
+             "tests/conformance/zeta.kova"],
         )
 
     def test_failure_report_order_and_exit_status(self):
-        compiler = self.fake_compiler(fail={"tests/conformance/zeta.keel"})
+        compiler = self.fake_compiler(fail={"tests/conformance/zeta.kova"})
         with tempfile.TemporaryDirectory() as temporary:
             json_path = Path(temporary) / "report.json"
             output = io.StringIO()
@@ -350,25 +350,25 @@ class RunnerTests(Fixture):
             document = json.loads(output.getvalue())
             self.assertEqual(document["summary"]["passed"], 2)
             self.assertEqual(document["summary"]["failed"], 1)
-            self.assertEqual(document["summary"]["failures"][0]["suite"], "tests/conformance/zeta.keel")
+            self.assertEqual(document["summary"]["failures"][0]["suite"], "tests/conformance/zeta.kova")
             json_path.write_text(output.getvalue())
             report = json.loads(json_path.read_text())
             self.assertIn("assertion failed", report["summary"]["failures"][0]["stderr"])
 
     def test_dev_cache_suite_runs_with_sibling_modules(self):
-        self.write("compiler/dev_cache/helper.keel", "package dev_cache\n")
+        self.write("compiler/dev_cache/helper.kova", "package dev_cache\n")
         compiler = self.write("build/kova", f"""#!{sys.executable}
 from pathlib import Path
 import sys
 entry = Path(sys.argv[2])
 assert entry.is_file()
-assert entry.with_name("helper.keel").read_text() == "package dev_cache\\n"
+assert entry.with_name("helper.kova").read_text() == "package dev_cache\\n"
 """, executable=True)
-        suite = self.root / "tests/dev_cache/test_runner.keel"
+        suite = self.root / "tests/dev_cache/test_runner.kova"
         [result] = discover.run_all(self.root, [suite], compiler, parallel=1)
         self.assertTrue(result["passed"], result["stderr"])
-        self.assertEqual(result["suite"], "tests/dev_cache/test_runner.keel")
-        self.assertFalse(suite.with_name("helper.keel").exists())
+        self.assertEqual(result["suite"], "tests/dev_cache/test_runner.kova")
+        self.assertFalse(suite.with_name("helper.kova").exists())
 
     def test_parallelism_is_bounded_and_timeout_is_reported(self):
         compiler = self.fake_compiler(delay=0.2)
@@ -397,7 +397,7 @@ assert entry.with_name("helper.keel").read_text() == "package dev_cache\\n"
         with redirect_stderr(io.StringIO()) as error:
             self.assertEqual(discover.main([
                 "--root", str(self.root), "--suite", "tests/conformance",
-                "--filter", "no-match.keel", "--compiler", str(compiler),
+                "--filter", "no-match.kova", "--compiler", str(compiler),
             ]), 2)
         self.assertIn("no pure-Kova test suites matched", error.getvalue())
 
@@ -412,11 +412,11 @@ assert entry.with_name("helper.keel").read_text() == "package dev_cache\\n"
             text=True, capture_output=True, check=False,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("tests/conformance/alpha.keel", result.stdout)
+        self.assertIn("tests/conformance/alpha.kova", result.stdout)
 
     def test_direct_check_rejects_malformed_attributes(self):
         malformed = self.write(
-            "tests/conformance/malformed.keel",
+            "tests/conformance/malformed.kova",
             '@test("bad"\nfn bad() {}\n',
         )
         with redirect_stdout(io.StringIO()) as output:
@@ -435,7 +435,7 @@ assert entry.with_name("helper.keel").read_text() == "package dev_cache\\n"
                 ]), 0)
         self.assertEqual(
             discover.check_suite(
-                self.root, self.root / "tests/conformance/alpha.keel"
+                self.root, self.root / "tests/conformance/alpha.kova"
             )["exit_code"],
             0,
         )

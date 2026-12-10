@@ -115,11 +115,11 @@ def make_workspace(workspace, packages, engine):
     source = workspace / "src"
     source.mkdir(parents=True)
     if engine == "keel":
-        (workspace / "keel.mod").write_text('.{name: "p000", version: "0.1.0"}\n')
+        (workspace / "mod.kova").write_text('Mod {name: "p000", version: "0.1.0"}\n')
         imports = "".join(f"import p{i:03}.{{card_{i:03}}}\n" for i in range(1, packages))
-        (source / "main.keel").write_text(keel_source(0, imports=imports) + "fn main() -> i64 { return 0 }\n")
+        (source / "main.kova").write_text(keel_source(0, imports=imports) + "fn main() -> i64 { return 0 }\n")
         for i in range(1, packages):
-            (source / f"p{i:03}.keel").write_text(keel_source(i))
+            (source / f"p{i:03}.kova").write_text(keel_source(i))
     else:
         imports = "".join(f'import {{card{i:03}}} from "./p{i:03}.mjs"\n' for i in range(packages))
         exports = "export const views = [" + ", ".join(f"card{i:03}" for i in range(packages)) + "]\n"
@@ -319,7 +319,7 @@ def run_refresh(kova, node, work, env, rounds, warmup, smoke):
                 require(b"event" not in initial and b"data" not in initial,
                         "unexpected initial preview SSE event")
                 verify = lambda event, edit: verify_keel_event(response, sse_socket, port, event, edit)
-                keel, keel_hashes = saves(next_message, keel_src / f"p{packages - 1:03}.keel",
+                keel, keel_hashes = saves(next_message, keel_src / f"p{packages - 1:03}.kova",
                                          keel_source, verify, packages, rounds, warmup, iterations)
 
         bundle = root / "patch.mjs"

@@ -22,12 +22,12 @@ class TestKov751G04Ledger(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=EXEC_TMP_ROOT) as tmp:
             pkg = Path(tmp) / "arg_governor"
             pkg.mkdir()
-            for name in ("g00_baseline_contract.keel", "g01_config_policy.keel", "g04_whole_profile_ledger.keel"):
+            for name in ("g00_baseline_contract.kova", "g01_config_policy.kova", "g04_whole_profile_ledger.kova"):
                 shutil.copy2(REPO_ROOT / "compiler/arg_governor" / name, pkg / name)
-            shutil.copy2(REPO_ROOT / "tests/arg_governor/test_kov751_g04_ledger.keel", pkg / "test_kov751_g04_ledger.keel")
+            shutil.copy2(REPO_ROOT / "tests/arg_governor/test_kov751_g04_ledger.kova", pkg / "test_kov751_g04_ledger.kova")
             env = dict(os.environ, TMPDIR=str(EXEC_TMP_ROOT))
             r = subprocess.run(
-                [str(KOVA_BIN), "test", "--sanitize=mem", str(pkg / "test_kov751_g04_ledger.keel")],
+                [str(KOVA_BIN), "test", "--sanitize=mem", str(pkg / "test_kov751_g04_ledger.kova")],
                 cwd=pkg,
                 env=env,
                 capture_output=True,

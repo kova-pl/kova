@@ -195,9 +195,9 @@ class AgentStreamTests(unittest.TestCase):
             TMP=str(cls.work),
             TEMP=str(cls.work),
         )
-        for name in ("obs_agent_stream.keel", "runtime_abi.keel"):
+        for name in ("obs_agent_stream.kova", "runtime_abi.kova"):
             (cls.work / name).write_bytes((STAGE1 / name).read_bytes())
-        cls.source = cls.work / "main.keel"
+        cls.source = cls.work / "main.kova"
         cls.source.write_text(PROBE, encoding="utf-8")
         cls.binary = cls.work / ("probe" + cls.compiler.suffix)
         result = subprocess.run(

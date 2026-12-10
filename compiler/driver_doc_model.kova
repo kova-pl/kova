@@ -1,0 +1,965 @@
+package kova_stage1
+
+import std.workspace.{build_manifest_destroy, parse_manifest}
+import driver_fmt_lint
+import driver_check
+import runtime_abi
+import std.collections.{Vec}
+import std.json.{JsonCursor, JsonDecodeErr, JsonBuilder}
+import std.text.{starts_with, ends_with, contains, split_vec, trim, to_lower, find_byte_offset, replace_all}
+import std.text.{lines as text_lines}
+import std.process.{Cmd, env_get}
+import std.internal.rt.{keel_buf_free}
+
+extern "C" fn keel_fs_os_temp_dir(fs: i64) -> String
+extern "C" fn keel_fs_os_remove(fs: i64, path: String) -> i64
+
+pub struct DriverDocItem {
+    file: String, name: String, kind: String, owner: String, signature: String, doc: String, public: bool,
+    type_text: String = "", line: i64 = 0, col: i64 = 0,
+    effects: String = "", deprecated: String = "", since: String = "", note: String = "", replacement: String = "",
+}
+pub struct DriverDocModule { file: String, doc: String, items: Vec[DriverDocItem], }
+pub struct DriverDocReport { status: i64, output: String, diagnostics: Vec[DriverToolDiagnostic], }
+pub struct DriverDocTest { file: String, line: i64, mode: String, code: String, }
+pub struct DriverDocTestReport { status: i64, passed: i64, failed: i64, ignored: i64, output: String, }
+struct DriverDocLine { line: i64, text: String, module: bool, }
+
+pub fn driver_doc_module_destroy(module: DriverDocModule) { let items = module.items; items.destroy() }
+pub fn driver_doc_report_destroy(report: DriverDocReport) { let diagnostics = report.diagnostics; diagnostics.destroy() }
+
+fn driver_doc_effect_add(effects: String, effect: String) -> String {
+    if effect == "" || contains("," + effects + ",", "," + effect + ",") { return effects }
+    return if effects == "" { effect } else { effects + "," + effect }
+}
+
+fn driver_doc_item(cursor: JsonCursor) -> Result[DriverDocItem, JsonDecodeErr] {
+    try cursor.expect_object_start()
+    let mut item = DriverDocItem { file: "", name: "", kind: "", owner: "", signature: "", doc: "", public: false }
+    while true { let Some(key) = (try cursor.next_object_field()) else { break }
+        if key == "file" { item.file = try cursor.read_string() }
+        else if key == "name" { item.name = try cursor.read_string() }
+        else if key == "kind" { item.kind = try cursor.read_string() }
+        else if key == "owner" { item.owner = try cursor.read_string() }
+        else if key == "signature" { item.signature = try cursor.read_string() }
+        else if key == "doc" { item.doc = try cursor.read_string() }
+        else if key == "type" { item.type_text = try cursor.read_string() }
+        else if key == "line" { item.line = try cursor.read_i64() }
+        else if key == "col" { item.col = try cursor.read_i64() }
+        else if key == "deprecated" { item.deprecated = try cursor.read_string() }
+        else if key == "effects" {
+            try cursor.expect_array_start()
+            while try cursor.next_array_elem() { item.effects = driver_doc_effect_add(item.effects, try cursor.read_string()) }
+        }
+        else if key == "is_pub" { item.public = try cursor.read_bool() }
+        else { try cursor.skip_value() }
+    }
+    if item.kind == "function" { item.kind = "fn" }
+    return Ok(item)
+}
+
+// Snapshot paths can be relative to the project, the entry, or the cwd.
+// Resolve an existing path before considering another base, so equal basenames
+// in different modules cannot leak declarations into each other.
+fn driver_doc_matches_file(raw: String, file: String) -> bool {
+    if raw == "" { return false }
+    let project = driver_find_project_root(file)
+    let root = if project == "" { path_dirname(file) } else { project }
+    for base in [root, path_dirname(file), ""] {
+        let candidate = driver_graph_path(base, raw)
+        if candidate == file { return true }
+        if canonical_file(candidate) != "" { return false }
+    }
+    return false
+}
+
+fn driver_doc_item_less(a: DriverDocItem, b: DriverDocItem) -> bool {
+    if a.name != b.name { return driver_string_less(a.name, b.name) }
+    if a.owner != b.owner { return driver_string_less(a.owner, b.owner) }
+    if a.kind != b.kind { return driver_string_less(a.kind, b.kind) }
+    if a.signature != b.signature { return driver_string_less(a.signature, b.signature) }
+    if a.doc != b.doc { return driver_string_less(a.doc, b.doc) }
+    if a.public != b.public { return !a.public }
+    if a.line != b.line { return a.line < b.line }
+    if a.col != b.col { return a.col < b.col }
+    if a.type_text != b.type_text { return driver_string_less(a.type_text, b.type_text) }
+    if a.effects != b.effects { return driver_string_less(a.effects, b.effects) }
+    return driver_string_less(a.deprecated, b.deprecated)
+}
+
+fn driver_doc_snapshot(snapshot: String, module: DriverDocModule) -> Result[String, JsonDecodeErr] {
+    let cursor = JsonCursor.create(snapshot); try cursor.expect_object_start()
+    let mut found = false; let mut files_seen = false; let mut module_doc = ""
+    while true { let Some(key) = (try cursor.next_object_field()) else { break }
+        if key == "symbols" {
+            if found { return Err(JsonDecodeErr.InvalidSyntax) }; found = true; try cursor.expect_array_start()
+            while try cursor.next_array_elem() { let item = try driver_doc_item(cursor)
+                if driver_doc_matches_file(item.file, module.file) { module.items.push(item) }
+            }
+        } else if key == "files" {
+            if files_seen { return Err(JsonDecodeErr.InvalidSyntax) }; files_seen = true
+            try cursor.expect_array_start()
+            while try cursor.next_array_elem() {
+                try cursor.expect_object_start(); let mut path = ""; let mut doc = ""
+                while true { let Some(field) = (try cursor.next_object_field()) else { break }
+                    if field == "path" { path = try cursor.read_string() }
+                    else if field == "module_doc" { doc = try cursor.read_string() }
+                    else { try cursor.skip_value() }
+                }
+                if driver_doc_matches_file(path, module.file) { module_doc = doc }
+            }
+        } else { try cursor.skip_value() }
+    }
+    try cursor.expect_eof(); if !found { return Err(JsonDecodeErr.InvalidSyntax) }
+    module.items.sort_by(driver_doc_item_less)
+    let mut i = 1
+    while i < module.items.len() {
+        let a = module.items.index_get(i - 1); let b = module.items.index_get(i)
+        if !driver_doc_item_less(a, b) && !driver_doc_item_less(b, a) { let _removed = module.items.remove(i) }
+        else { i += 1 }
+    }
+    return Ok(module_doc)
+}
+
+fn driver_doc_space(ch: i64) -> bool { return ch == 32 || ch == 9 || ch == 13 || ch == 10 }
+fn driver_doc_ident(ch: i64) -> bool {
+    return (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) || ch == 95
+}
+
+// Skip literals and nested block comments before recognizing doc comments.
+// A Markdown-looking line inside a string or a /* comment */ is not a test.
+fn driver_doc_scan(source: String, lines: Vec[DriverDocLine]) -> String {
+    let mask = buf_new(); defer { unsafe { keel_buf_free(mask) } }; let mut i = 0; let mut line = 1; let mut line_begin = 0
+    while i < str_len(source) { let start = i; let ch = str_at(source, i); let next = str_at(source, i + 1)
+        if ch == 34 || ch == 39 {
+            i += 1
+            while i < str_len(source) { let c = str_at(source, i); i += 1
+                if c == 92 && i < str_len(source) { i += 1 } else if c == ch { break }
+            }
+        } else if ch == 47 && next == 42 {
+            let mut depth = 1; i += 2
+            while i < str_len(source) && depth > 0 {
+                if str_at(source, i) == 47 && str_at(source, i + 1) == 42 { depth += 1; i += 2 }
+                else if str_at(source, i) == 42 && str_at(source, i + 1) == 47 { depth -= 1; i += 2 }
+                else { i += 1 }
+            }
+        } else if ch == 47 && next == 47 {
+            while i < str_len(source) && str_at(source, i) != 10 { i += 1 }
+            let marker = str_at(source, start + 2)
+            if (marker == 47 || marker == 33) && trim(str_slice(source, line_begin, start)) == "" {
+                let mut text = str_slice(source, start + 3, i)
+                if starts_with(text, " ") { text = str_slice(text, 1, str_len(text)) }
+                if str_len(text) > 0 && str_at(text, str_len(text) - 1) == 13 { text = str_slice(text, 0, str_len(text) - 1) }
+                lines.push(DriverDocLine { line: line, text: text, module: marker == 33 })
+            }
+        } else {
+            buf_push_byte(mask, ch); i += 1
+            if ch == 10 { line += 1; line_begin = i }; continue
+        }
+        let mut p = start
+        while p < i { let c = str_at(source, p)
+            buf_push_byte(mask, if c == 10 { 10 } else { 32 })
+            if c == 10 { line += 1; line_begin = p + 1 }; p += 1
+        }
+    }
+    return buf_as_str(mask) + ""
+}
+
+pub fn driver_doc_from_snapshot(file: String, source: String, snapshot: String) -> Result[DriverDocModule, String] {
+    let canonical = canonical_file(file)
+    let mut module = DriverDocModule { file: if canonical == "" { file } else { canonical }, doc: "", items: Vec[DriverDocItem].new() }
+    module.doc = driver_doc_snapshot(snapshot, module) catch { driver_doc_module_destroy(module); return Err("invalid documentation snapshot") }
+    module.doc = driver_doc_enrich(module.items, module.file, module.doc, source)
+    return Ok(module)
+}
+
+fn driver_doc_owner_target(owner: String) -> String {
+    let start = find_byte_offset(owner, " for ", 0)
+    let mut target = if let Some(at) = start { str_slice(owner, at + 5, str_len(owner)) } else { owner }
+    let end = find_byte_offset(target, "[", 0) ?? { str_len(target) }
+    target = str_slice(target, 0, end)
+    let mut begin = 0
+    let mut at = 0
+    while at < end {
+        if str_at(target, at) == 46 || str_at(target, at) == 58 { begin = at + 1 }
+        at += 1
+    }
+    return trim(str_slice(target, begin, end))
+}
+
+fn driver_doc_visible(item: DriverDocItem, items: Vec[DriverDocItem]) -> bool {
+    if item.kind == "local" || item.kind == "param" || item.kind == "reference" { return false }
+    if item.owner == "" {
+        return item.public && (item.kind == "fn" || item.kind == "const" || item.kind == "type" ||
+            item.kind == "struct" || item.kind == "enum" || item.kind == "trait")
+    }
+    if (item.kind == "fn" && starts_with(item.name, "_")) ||
+        (item.kind != "fn" && item.kind != "field" && item.kind != "type" && item.kind != "variant") { return false }
+    let target = driver_doc_owner_target(item.owner)
+    let mut i = 0
+    while i < items.len() { let owner = items.index_get(i); i += 1
+        if owner.owner != "" || (owner.kind != "struct" && owner.kind != "enum" && owner.kind != "trait") { continue }
+        if owner.kind == "enum" && item.kind == "field" && starts_with(item.owner, owner.name + ".") {
+            return owner.public && item.public
+        }
+        if owner.name == target {
+            return owner.public && (item.public || owner.kind == "trait" ||
+                (owner.kind == "enum" && item.kind == "variant") ||
+                (item.kind == "fn" && contains(item.owner, " for ")))
+        }
+    }
+    return false
+}
+
+pub fn driver_doc_escape(text: String) -> String {
+    let result = buf_new(); defer { unsafe { keel_buf_free(result) } }; let mut i = 0
+    while i < str_len(text) { let c = str_at(text, i); i += 1
+        if c == 38 { buf_push_str(result, "&amp;") } else if c == 60 { buf_push_str(result, "&lt;") }
+        else if c == 62 { buf_push_str(result, "&gt;") } else if c == 34 { buf_push_str(result, "&quot;") }
+        else if c == 39 { buf_push_str(result, "&#39;") } else { buf_push_byte(result, c) }
+    }
+    return buf_as_str(result) + ""
+}
+
+// Encode the full module path to keep anchors unique even for equal stems.
+fn driver_doc_module_anchor(file: String) -> String {
+    let output = buf_new(); defer { unsafe { keel_buf_free(output) } }
+    let hex = "0123456789abcdef"; buf_push_str(output, "module-"); let mut i = 0
+    while i < str_len(file) { let ch = str_at(file, i); i += 1
+        buf_push_byte(output, str_at(hex, ch / 16)); buf_push_byte(output, str_at(hex, ch % 16))
+    }
+    return buf_as_str(output) + ""
+}
+
+fn driver_doc_anchor(item: DriverDocItem) -> String {
+    let text = item.kind + "." + (if item.owner == "" { "" } else { item.owner + "." }) + item.name
+    let output = buf_new(); defer { unsafe { keel_buf_free(output) } }; let mut i = 0
+    while i < str_len(text) { let ch = str_at(text, i); i += 1
+        if driver_doc_ident(ch) || ch == 46 || ch == 45 { buf_push_byte(output, ch) }
+        else if ch == 32 { buf_push_byte(output, 45) }
+    }
+    return buf_as_str(output) + ""
+}
+
+fn driver_doc_signature_fence(signature: String) -> String {
+    let mut longest = 3; let mut run = 0; let mut i = 0
+    while i < str_len(signature) { let ch = str_at(signature, i); i += 1
+        if ch == 96 { run += 1; if run > longest { longest = run } } else { run = 0 }
+    }
+    let mut fence = ""; i = 0; while i <= longest { fence = fence + "`"; i += 1 }; return fence
+}
+
+// Native doc directory discovery omits tests; an explicit test file is still
+// documentable. Doc-tests use driver_tool_sources, which includes tests.
+pub fn driver_doc_sources(inputs: Vec[String], errors: Vec[DriverToolDiagnostic]) -> Vec[String] {
+    let files = Vec[String].new(); let one = Vec[String].new(); defer one.destroy(); let mut i = 0
+    while i < inputs.len() { let input = inputs.index_get(i); i += 1
+        one.clear(); one.push(input); let found = driver_tool_sources(one, errors)
+        let explicit = canonical_file(input) != ""
+        let mut base = input
+        if base == "..." || base == "./..." { base = "." }
+        else if ends_with(base, "/...") { base = str_slice(base, 0, str_len(base) - 4) }
+        let root = unsafe { keel_path_realpath(base) }; let mut f = 0
+        while f < found.len() { let file = found.index_get(f); f += 1
+            let relative = if explicit { "" } else { str_slice(file, str_len(root) + 1, str_len(file)) }
+            if explicit || (!starts_with(relative, "tests/") && !contains(relative, "/tests/")) { driver_unique_push(files, file) }
+        }; found.destroy()
+    }
+    files.sort_by(|a: String, b: String| { return driver_string_less(a, b) }); return files
+}
+
+fn driver_doc_ticks(text: String) -> i64 {
+    let mut count = 0; while count < str_len(text) && str_at(text, count) == 96 { count += 1 }; return count
+}
+
+fn driver_doc_dedent(code: String) -> String {
+    let lines = split_vec(code, "\n"); defer lines.destroy(); let mut indent = 9223372036854775807; let mut i = 0
+    while i < lines.len() { let line = lines.index_get(i); i += 1
+        if trim(line) == "" { continue }; let mut at = 0
+        while at < str_len(line) && (str_at(line, at) == 32 || str_at(line, at) == 9) { at += 1 }
+        if at < indent { indent = at }
+    }
+    if indent == 9223372036854775807 || indent == 0 { return code }
+    let mut output = ""; i = 0
+    while i < lines.len() { let line = lines.index_get(i); if i > 0 { output = output + "\n" }; i += 1
+        if str_len(line) > indent { output = output + str_slice(line, indent, str_len(line)) }
+    }
+    return output
+}
+
+fn driver_doc_declaration(line: String) -> bool {
+    let text = if starts_with(line, "pub ") { trim(str_slice(line, 4, str_len(line))) } else { line }
+    for prefix in ["import ", "package ", "struct ", "enum ", "trait ", "impl ", "fn ", "const ", "type ", "extern "] {
+        if starts_with(text, prefix) { return true }
+    }; return false
+}
+
+fn driver_doc_delimiter_depth(ch: i64, depth: i64) -> i64 {
+    if ch == 123 || ch == 91 || ch == 40 { return depth + 1 }
+    if (ch == 125 || ch == 93 || ch == 41) && depth > 0 { return depth - 1 }
+    return depth
+}
+
+fn driver_doc_depth(text: String, initial: i64) -> i64 {
+    let mut depth = initial; let mut p = 0
+    while p < str_len(text) { let ch = str_at(text, p); p += 1
+        depth = driver_doc_delimiter_depth(ch, depth)
+    }
+    return depth
+}
+
+struct DriverDocTestResult { status: i64, diagnostics: String, }
+
+// Source supplements the semantic snapshot with the fields that its current
+// schema does not carry, and restores docs above multi-line annotations.
+fn driver_doc_doc_before(lines: Vec[DriverDocLine], declaration: i64) -> String {
+    let mut low = 0
+    let mut high = lines.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if lines.index_get(middle).line < declaration { low = middle + 1 } else { high = middle }
+    }
+    let mut first = low
+    while first > 0 && lines.index_get(first - 1).line == declaration - (low - first) - 1 { first -= 1 }
+    let mut doc = ""
+    while first < low {
+        doc = doc + lines.index_get(first).text
+        first += 1
+        if first < low { doc = doc + "\n" }
+    }
+    return doc
+}
+
+fn driver_doc_skip_space(text: String, at: i64, end: i64) -> i64 {
+    let mut pos = at
+    while pos < end && driver_doc_space(str_at(text, pos)) { pos += 1 }
+    return pos
+}
+
+fn driver_doc_balanced(mask: String, at: i64, end: i64) -> i64 {
+    let mut depth = 1
+    let mut pos = at + 1
+    while pos < end {
+        depth = driver_doc_delimiter_depth(str_at(mask, pos), depth)
+        pos += 1
+        if depth == 0 { break }
+    }
+    return pos
+}
+
+fn driver_doc_unquote(text: String) -> String {
+    let quote = str_at(text, 0)
+    let end = str_len(text) - 1
+    if end < 1 || (quote != 34 && quote != 39) || str_at(text, end) != quote { return "" }
+    let output = buf_new()
+    defer { unsafe { keel_buf_free(output) } }
+    let mut at = 1
+    while at < end {
+        let mut ch = str_at(text, at)
+        at += 1
+        if ch == 92 && at < end {
+            ch = str_at(text, at)
+            at += 1
+            if ch == 110 { ch = 10 }
+            else if ch == 116 { ch = 9 }
+            else if ch == 114 { ch = 13 }
+        }
+        buf_push_byte(output, ch)
+    }
+    return buf_as_str(output) + ""
+}
+
+fn driver_doc_parse_annotation(item: DriverDocItem, source: String, mask: String, start: i64, end: i64) -> DriverDocItem {
+    let mut item = item
+    let mut at = start + 1
+    while at < end && driver_doc_ident(str_at(mask, at)) { at += 1 }
+    let name = str_slice(mask, start + 1, at)
+    if name == "pure" || name == "no_alloc" || name == "no_suspend" {
+        item.effects = driver_doc_effect_add(item.effects, name)
+    }
+    if name != "deprecated" { return item }
+    at = driver_doc_skip_space(mask, at, end)
+    if str_at(mask, at) == 40 {
+        let close = driver_doc_balanced(mask, at, end) - 1
+        let mut begin = at + 1
+        let mut depth = 0
+        at = begin
+        while at <= close {
+            let ch = str_at(mask, at)
+            if at == close || (ch == 44 && depth == 0) {
+                let colon = find_byte_offset(mask, ":", begin) ?? { at }
+                if colon < at {
+                    let key = trim(str_slice(mask, begin, colon))
+                    let value = driver_doc_unquote(trim(str_slice(source, colon + 1, at)))
+                    if key == "since" { item.since = value }
+                    else if key == "note" { item.note = value }
+                    else if key == "replace_with" { item.replacement = value }
+                }
+                begin = at + 1
+            } else {
+                depth = driver_doc_delimiter_depth(ch, depth)
+            }
+            at += 1
+        }
+    }
+    if item.since != "" || item.note != "" || item.replacement != "" {
+        item.deprecated = if item.since == "" { "" } else { "since " + item.since }
+        if item.note != "" { item.deprecated = item.deprecated + (if item.deprecated == "" { "" } else { ". " }) + item.note }
+        if item.replacement != "" {
+            item.deprecated = item.deprecated + (if item.deprecated == "" { "" } else { ". " }) + "Use `" + item.replacement + "`"
+        }
+    } else if item.deprecated == "" { item.deprecated = "deprecated" }
+    return item
+}
+
+fn driver_doc_source_item(item: DriverDocItem, source: String, mask: String, offsets: Vec[i64],
+    docs: Vec[DriverDocLine]) -> DriverDocItem {
+    if item.line <= 0 || item.line >= offsets.len() { return item }
+    let mut item = item
+    let mut line = item.line - 1
+    while line > 0 {
+        let end = offsets.index_get(line)
+        let mut at = end - 1
+        while at >= 0 && driver_doc_space(str_at(mask, at)) && at >= offsets.index_get(line - 1) { at -= 1 }
+        if at < offsets.index_get(line - 1) { break }
+        // An annotation can end on a continuation line. Walk back to its
+        // opening parenthesis, then require an annotation at the line start.
+        if str_at(mask, at) == 41 {
+            let mut depth = 1
+            at -= 1
+            while at >= 0 && depth > 0 {
+                if str_at(mask, at) == 40 { depth -= 1 }
+                else if str_at(mask, at) == 41 { depth += 1 }
+                if depth > 0 { at -= 1 }
+            }
+        }
+        if at < 0 { break }
+        let mut first = line - 1
+        while first > 0 && offsets.index_get(first) > at { first -= 1 }
+        let start = driver_doc_skip_space(mask, offsets.index_get(first), end)
+        if str_at(mask, start) != 64 { break }
+        let mut pos = start
+        while pos < end && str_at(mask, pos) == 64 {
+            item = driver_doc_parse_annotation(item, source, mask, pos, end)
+            pos += 1
+            while pos < end && driver_doc_ident(str_at(mask, pos)) { pos += 1 }
+            pos = driver_doc_skip_space(mask, pos, end)
+            if pos < end && str_at(mask, pos) == 40 {
+                pos = driver_doc_skip_space(mask, driver_doc_balanced(mask, pos, end), end)
+            }
+        }
+        line = first
+    }
+    if item.doc == "" { item.doc = driver_doc_doc_before(docs, line + 1) }
+    return item
+}
+
+fn driver_doc_annotated_signature(item: DriverDocItem) -> String {
+    if item.effects == "" { return item.signature }
+    return "@" + replace_all(item.effects, ",", "\n@") + "\n" + item.signature
+}
+
+fn driver_doc_enrich(mut items: Vec[DriverDocItem], file: String, module_doc: String, source: String) -> String {
+    let docs = Vec[DriverDocLine].new()
+    defer docs.destroy()
+    let mask = driver_doc_scan(source, docs)
+    let offsets = Vec[i64].new()
+    defer offsets.destroy()
+    offsets.push(0)
+    let mut i = 0
+    while i < str_len(source) {
+        if str_at(source, i) == 10 { offsets.push(i + 1) }
+        i += 1
+    }
+    offsets.push(str_len(source))
+    let count = items.len()
+    i = 0
+    while i < count {
+        let mut item = items.index_get(i)
+        item.file = file
+        item = driver_doc_source_item(item, source, mask, offsets, docs)
+        items.index_set(i, item)
+        if item.kind == "enum" && item.owner == "" && item.public {
+            driver_doc_source_variants(items, item, source, mask, offsets, docs)
+        }
+        i += 1
+    }
+    if module_doc != "" { return module_doc }
+    let mut doc = ""
+    let first_code = driver_doc_skip_space(mask, 0, str_len(mask))
+    for line in docs {
+        if offsets.index_get(line.line - 1) > first_code { break }
+        if !line.module { continue }
+        doc = doc + (if doc == "" { "" } else { "\n" }) + line.text
+    }
+    return trim(doc)
+}
+
+fn driver_doc_source_variants(mut items: Vec[DriverDocItem], enumeration: DriverDocItem, source: String,
+    mask: String, offsets: Vec[i64], docs: Vec[DriverDocLine]) {
+    if enumeration.line <= 0 || enumeration.line >= offsets.len() { return }
+    let length = str_len(mask)
+    let start = offsets.index_get(enumeration.line - 1) + (if enumeration.col > 0 { enumeration.col - 1 } else { 0 })
+    let mut at = start
+    while at < length {
+        let ch = str_at(mask, at)
+        if ch == 123 { break }
+        if ch == 59 || ch == 125 { return }
+        if ch == 91 { at = driver_doc_balanced(mask, at, length) } else { at += 1 }
+    }
+    if at == length { return }
+    let end = driver_doc_balanced(mask, at, length) - 1
+    at += 1
+    let mut line = enumeration.line
+    while at < end {
+        at = driver_doc_skip_space(mask, at, end)
+        if str_at(mask, at) == 44 || str_at(mask, at) == 59 { at += 1; continue }
+        if str_at(mask, at) == 64 {
+            at += 1
+            while at < end && driver_doc_ident(str_at(mask, at)) { at += 1 }
+            at = driver_doc_skip_space(mask, at, end)
+            if str_at(mask, at) == 40 { at = driver_doc_balanced(mask, at, end) }
+            continue
+        }
+        if !driver_doc_ident(str_at(mask, at)) { break }
+        let begin = at
+        while at < end && driver_doc_ident(str_at(mask, at)) { at += 1 }
+        let name = str_slice(mask, begin, at)
+        at = driver_doc_skip_space(mask, at, end)
+        let mut signature = name
+        let payload = at
+        if str_at(mask, at) == 40 || str_at(mask, at) == 123 {
+            at = driver_doc_balanced(mask, at, end)
+            signature = name + (if str_at(mask, payload) == 123 { " " } else { "" }) + trim(str_slice(source, payload, at))
+        }
+        while line + 1 < offsets.len() && offsets.index_get(line) <= begin { line += 1 }
+        let item = driver_doc_source_item(DriverDocItem { file: "", name: name, kind: "variant",
+            owner: enumeration.name, signature: signature, doc: "", public: enumeration.public, line: line },
+            source, mask, offsets, docs)
+        let mut index = 0
+        while index < items.len() {
+            let mut existing = items.index_get(index)
+            if existing.kind == "variant" && existing.name == name && existing.owner == enumeration.name {
+                if existing.signature == "" || existing.signature == name { existing.signature = signature }
+                if existing.doc == "" { existing.doc = item.doc }
+                if existing.deprecated == "" {
+                    existing.deprecated = item.deprecated
+                    existing.since = item.since
+                    existing.note = item.note
+                    existing.replacement = item.replacement
+                }
+                existing.public = enumeration.public
+                items.index_set(index, existing)
+                break
+            }
+            index += 1
+        }
+        if index == items.len() { items.push(item) }
+        if str_at(mask, payload) == 123 {
+            driver_doc_variant_fields(items, item, mask, payload + 1, at - 1)
+        }
+    }
+}
+
+fn driver_doc_variant_fields(items: Vec[DriverDocItem], variant: DriverDocItem, mask: String, start: i64, end: i64) {
+    let owner = variant.owner + "." + variant.name
+    let mut first = start
+    let mut depth = 0
+    let mut at = start
+    while at <= end {
+        let ch = str_at(mask, at)
+        if at == end || (ch == 44 && depth == 0) {
+            let colon = find_byte_offset(mask, ":", first) ?? { at }
+            if colon < at {
+                let name = trim(str_slice(mask, first, colon))
+                let type_text = trim(str_slice(mask, colon + 1, at))
+                let mut exists = false
+                for item in items {
+                    if item.kind == "field" && item.owner == owner && item.name == name { exists = true; break }
+                }
+                if !exists && name != "" {
+                    items.push(DriverDocItem { file: "", kind: "field", owner: owner, name: name, type_text: type_text,
+                        signature: name + ": " + type_text, doc: "", public: true, line: variant.line })
+                }
+            }
+            first = at + 1
+        } else { depth = driver_doc_delimiter_depth(ch, depth) }
+        at += 1
+    }
+}
+
+struct DriverDocImport { path: String, alias: String = "", resolved: String = "", offset: i64 = -1, length: i64 = 0, selectors: String = "", }
+struct DriverDocNode {
+    item: DriverDocItem, parent: i64, anchor: String,
+    first_child: i64 = -1, last_child: i64 = -1, next_sibling: i64 = -1,
+}
+struct DriverDocPage {
+    file: String, name: String, qualifier: String, slug: String = "", package_name: String = "", doc: String = "",
+    loaded: bool = false, imports: Vec[DriverDocImport], symbols: Vec[DriverDocItem], nodes: Vec[DriverDocNode],
+}
+struct DriverDocSite { name: String, doc: String, intro: i64, pages: Vec[DriverDocPage], }
+
+fn driver_doc_pages_destroy(pages: Vec[DriverDocPage]) {
+    for page in pages {
+        let imports = page.imports; let symbols = page.symbols; let nodes = page.nodes
+        imports.destroy(); symbols.destroy(); nodes.destroy()
+    }
+    pages.destroy()
+}
+
+fn driver_doc_page_index(pages: Vec[DriverDocPage], path: String) -> i64 {
+    let mut at = 0
+    while at < pages.len() {
+        if pages.index_get(at).file == path { return at }
+        at += 1
+    }
+    return -1
+}
+
+fn driver_doc_resolve_file(pages: Vec[DriverDocPage], mut raw: String, root: String, entry: String) -> i64 {
+    if raw == "" { return -1 }
+    for base in [root, path_dirname(entry), ""] {
+        let candidate = driver_graph_path(base, raw)
+        let index = driver_doc_page_index(pages, candidate)
+        if index >= 0 || canonical_file(candidate) != "" { return index }
+    }
+    while starts_with(raw, "./") { raw = str_slice(raw, 2, str_len(raw)) }
+    let mut found = -1
+    let mut at = 0
+    while at < pages.len() {
+        if ends_with(pages.index_get(at).file, "/" + raw) {
+            if found >= 0 { return -1 }
+            found = at
+        }
+        at += 1
+    }
+    return found
+}
+
+fn driver_doc_read_imports(raw: String, decls: String, imports: Vec[DriverDocImport]) -> Result[void, JsonDecodeErr] {
+    let cursor = JsonCursor.create(if decls == "" { raw } else { decls })
+    try cursor.expect_array_start()
+    while try cursor.next_array_elem() {
+        let mut dependency = DriverDocImport { path: "" }
+        if decls == "" { dependency.path = try cursor.read_string() }
+        else {
+            try cursor.expect_object_start()
+            while true {
+                let Some(key) = (try cursor.next_object_field()) else { break }
+                if key == "path" { dependency.path = try cursor.read_string() }
+                else if key == "alias" { dependency.alias = try cursor.read_string() }
+                else if key == "resolved_path" { dependency.resolved = try cursor.read_string() }
+                else if key == "offset" { dependency.offset = try cursor.read_i64() }
+                else if key == "length" { dependency.length = try cursor.read_i64() }
+                else { try cursor.skip_value() }
+            }
+        }
+        if dependency.path != "" { imports.push(dependency) }
+    }
+    return Ok(void)
+}
+
+fn driver_doc_read_site_snapshot(snapshot: String, mut pages: Vec[DriverDocPage], root: String,
+    entry: String) -> Result[void, JsonDecodeErr] {
+    let cursor = JsonCursor.create(snapshot)
+    try cursor.expect_object_start()
+    let mut records = ""
+    let mut symbols = ""
+    while true {
+        let Some(key) = (try cursor.next_object_field()) else { break }
+        if key == "symbols" && symbols == "" { symbols = try cursor.read_raw_value() }
+        else if key == "files" && records == "" { records = try cursor.read_raw_value() }
+        else if key == "symbols" || key == "files" { return Err(JsonDecodeErr.InvalidSyntax) }
+        else { try cursor.skip_value() }
+    }
+    try cursor.expect_eof()
+    if symbols == "" { return Err(JsonDecodeErr.InvalidSyntax) }
+
+    let selected = Vec[i64].new()
+    defer selected.destroy()
+    let entries = JsonCursor.create(if records == "" { "[]" } else { records })
+    try entries.expect_array_start()
+    while try entries.next_array_elem() {
+        try entries.expect_object_start()
+        let mut path = ""
+        let mut package_name = ""
+        let mut doc = ""
+        let mut imports = "[]"
+        let mut declarations = ""
+        while true {
+            let Some(key) = (try entries.next_object_field()) else { break }
+            if key == "path" { path = try entries.read_string() }
+            else if key == "package" { package_name = try entries.read_string() }
+            else if key == "module_doc" { doc = try entries.read_string() }
+            else if key == "imports" { imports = try entries.read_raw_value() }
+            else if key == "import_decls" { declarations = try entries.read_raw_value() }
+            else { try entries.skip_value() }
+        }
+        let at = driver_doc_resolve_file(pages, path, root, entry)
+        if at < 0 { continue }
+        let mut page = pages.index_get(at)
+        if page.loaded { continue }
+        page.package_name = package_name
+        page.doc = doc
+        try driver_doc_read_imports(imports, declarations, page.imports)
+        let mut dependencies = page.imports
+        let mut i = 0
+        while i < dependencies.len() {
+            let mut dependency = dependencies.index_get(i)
+            let target = driver_doc_resolve_file(pages, dependency.resolved, root, entry)
+            if target >= 0 {
+                dependency.resolved = pages.index_get(target).file
+                dependencies.index_set(i, dependency)
+            }
+            i += 1
+        }
+        page.loaded = true
+        pages.index_set(at, page)
+        selected.push(at)
+    }
+    if records == "" {
+        let at = driver_doc_page_index(pages, entry)
+        let mut page = pages.index_get(at)
+        page.loaded = true
+        pages.index_set(at, page)
+        selected.push(at)
+    }
+    let declarations = JsonCursor.create(symbols)
+    try declarations.expect_array_start()
+    let mut last_file = ""
+    let mut page_index = -1
+    while try declarations.next_array_elem() {
+        let item = try driver_doc_item(declarations)
+        if item.kind == "param" || item.kind == "local" || item.kind == "reference" { continue }
+        if item.file != last_file {
+            last_file = item.file
+            page_index = driver_doc_resolve_file(pages, last_file, root, entry)
+        }
+        if page_index >= 0 {
+            for at in selected {
+                if at == page_index { pages.index_get(at).symbols.push(item); break }
+            }
+        }
+    }
+    return Ok(void)
+}
+
+fn driver_doc_slug(text: String) -> String {
+    let mut slug = ""
+    let text = to_lower(text)
+    let mut at = 0
+    while at < str_len(text) {
+        let ch = str_at(text, at)
+        if driver_doc_ident(ch) || ch == 45 { slug = slug + str_slice(text, at, at + 1) }
+        else if slug != "" && !ends_with(slug, "-") { slug = slug + "-" }
+        at += 1
+    }
+    while ends_with(slug, "-") { slug = str_slice(slug, 0, str_len(slug) - 1) }
+    return if slug == "" { "module" } else { slug }
+}
+
+fn driver_doc_assign_slugs(mut pages: Vec[DriverDocPage], root: String) {
+    let used = Vec[String].new()
+    defer used.destroy()
+    used.push("index")
+    let mut at = 0
+    while at < pages.len() {
+        let mut page = pages.index_get(at)
+        let mut count = 0
+        for other in pages { if other.name == page.name { count += 1 } }
+        let relative = path_relative(root, page.file)
+        let base = if count <= 1 || starts_with(relative, "../") { page.name }
+            else { str_slice(relative, 0, str_len(relative) - 5) }
+        let slug = driver_doc_slug(base)
+        page.slug = slug
+        let mut suffix = 2
+        while driver_string_index(used, page.slug) >= 0 {
+            page.slug = slug + "-" + i64_text(suffix)
+            suffix += 1
+        }
+        used.push(page.slug)
+        pages.index_set(at, page)
+        at += 1
+    }
+}
+
+fn driver_doc_public_top(item: DriverDocItem) -> bool {
+    return item.owner == "" && item.public && (item.kind == "struct" || item.kind == "enum" ||
+        item.kind == "trait" || item.kind == "type" || item.kind == "const" || item.kind == "fn")
+}
+
+fn driver_doc_add_node(mut nodes: Vec[DriverDocNode], item: DriverDocItem, parent: i64) {
+    let mut named = item
+    named.owner = if parent < 0 { "" } else { nodes.index_get(parent).item.name }
+    let base = driver_doc_anchor(named)
+    let mut anchor = base
+    let mut suffix = 2
+    while true {
+        let mut used = false
+        for node in nodes { if node.anchor == anchor { used = true; break } }
+        if !used { break }
+        anchor = base + "-" + i64_text(suffix)
+        suffix += 1
+    }
+    if parent >= 0 {
+        let mut owner = nodes.index_get(parent)
+        let index = nodes.len()
+        if owner.first_child < 0 { owner.first_child = index }
+        else {
+            let mut previous = nodes.index_get(owner.last_child)
+            previous.next_sibling = index
+            nodes.index_set(owner.last_child, previous)
+        }
+        owner.last_child = index
+        nodes.index_set(parent, owner)
+    }
+    nodes.push(DriverDocNode { item: item, parent: parent, anchor: anchor })
+}
+
+fn driver_doc_nominal_index(nodes: Vec[DriverDocNode], target: String) -> i64 {
+    let mut at = 0
+    for node in nodes {
+        if node.parent == -1 && node.item.name == target &&
+            (node.item.kind == "struct" || node.item.kind == "enum" || node.item.kind == "trait") { return at }
+        at += 1
+    }
+    return -1
+}
+
+fn driver_doc_variant_index(nodes: Vec[DriverDocNode], parent: i64, name: String) -> i64 {
+    let mut at = 0
+    for node in nodes {
+        if node.parent == parent && node.item.kind == "variant" && node.item.name == name { return at }
+        at += 1
+    }
+    return -1
+}
+
+fn driver_doc_build_nodes(page: DriverDocPage) {
+    for item in page.symbols {
+        if driver_doc_public_top(item) { driver_doc_add_node(page.nodes, item, -1) }
+    }
+    for item in page.symbols {
+        if item.kind != "variant" { continue }
+        let parent = driver_doc_nominal_index(page.nodes, item.owner)
+        if parent >= 0 { driver_doc_add_node(page.nodes, item, parent) }
+    }
+    for kind in ["field", "type", "fn", "impl"] {
+        for symbol in page.symbols {
+            if symbol.kind != kind || (symbol.owner == "" && kind != "impl") { continue }
+            let mut item = symbol
+            let dot = find_byte_offset(item.owner, ".", 0) ?? { str_len(item.owner) }
+            let target = if kind == "impl" { driver_doc_owner_target(item.name) }
+                else if kind == "field" { str_slice(item.owner, 0, dot) }
+                else { driver_doc_owner_target(item.owner) }
+            let mut parent = driver_doc_nominal_index(page.nodes, target)
+            if parent < 0 {
+                // Include inherent and trait impl blocks whose target is imported
+                // on their own module page. Private local types stay hidden.
+                if kind == "impl" {
+                    let mut local = false
+                    for candidate in page.symbols {
+                        if candidate.owner == "" && candidate.name == target { local = true; break }
+                    }
+                    if !local { driver_doc_add_node(page.nodes, item, -1) }
+                }
+                continue
+            }
+            let nominal = page.nodes.index_get(parent).item.kind
+            if kind == "field" && nominal == "enum" && dot < str_len(item.owner) {
+                let name = str_slice(item.owner, dot + 1, str_len(item.owner))
+                let variant = driver_doc_variant_index(page.nodes, parent, name)
+                if variant < 0 {
+                    driver_doc_add_node(page.nodes, DriverDocItem { file: "", name: name, kind: "variant",
+                        owner: target, signature: name, doc: "", public: true }, parent)
+                    parent = page.nodes.len() - 1
+                } else { parent = variant }
+            } else if kind == "field" && nominal != "struct" { continue }
+            else if kind == "type" && nominal != "trait" { continue }
+            else if kind == "fn" && (starts_with(item.name, "_") ||
+                (!item.public && nominal != "trait" && !contains(item.owner, " for "))) { continue }
+            if nominal == "trait" && kind != "impl" { item.public = true }
+            driver_doc_add_node(page.nodes, item, parent)
+        }
+    }
+}
+
+fn driver_doc_entry_less(a: String, b: String) -> bool {
+    let left = path_stem(a)
+    let right = path_stem(b)
+    if left == right { return driver_string_less(a, b) }
+    if left == "lib" || right == "lib" { return left == "lib" }
+    if left == "main" || right == "main" { return left == "main" }
+    return driver_string_less(a, b)
+}
+
+fn driver_doc_load_site(input: String, mut pages: Vec[DriverDocPage], analyze: fn(String) -> Result[String, String]) -> Result[DriverDocSite, String] {
+    let inputs = Vec[String].new()
+    defer inputs.destroy()
+    inputs.push(input)
+    let errors = Vec[DriverToolDiagnostic].new()
+    defer errors.destroy()
+    let files = driver_doc_sources(inputs, errors)
+    defer files.destroy()
+    if !errors.is_empty() || files.is_empty() { return Err("no Keel sources found in `" + input + "`") }
+    let project = driver_find_project_root(input)
+    let root = if canonical_file(input) == "" && !ends_with(input, "/...") && input != "..." {
+        unsafe { keel_path_realpath(input) }
+    } else if project != "" { project } else { path_dirname(files.index_get(0)) }
+    for file in files {
+        let relative = path_relative(root, file)
+        let qualifier = if starts_with(relative, "../") { path_stem(file) }
+            else { replace_all(str_slice(relative, 0, str_len(relative) - 5), "/", ".") }
+        pages.push(DriverDocPage { file: file, name: path_stem(file), qualifier: qualifier, imports: Vec[DriverDocImport].new(),
+            symbols: Vec[DriverDocItem].new(), nodes: Vec[DriverDocNode].new() })
+    }
+    files.sort_by(driver_doc_entry_less)
+    for file in files {
+        if pages.index_get(driver_doc_page_index(pages, file)).loaded { continue }
+        // As in the host implementation, an unanalyzable file can still have a
+        // module page. Other entries may provide its symbols through imports.
+        let snapshot = analyze(file) catch { continue }
+        driver_doc_read_site_snapshot(snapshot, pages, root, file) catch { return Err("invalid documentation snapshot for `" + file + "`") }
+    }
+    driver_doc_assign_slugs(pages, root)
+    let mut doc = ""
+    let mut intro = 0
+    let mut package_name = ""
+    let manifest = driver_tool_read(path_join(root, "mod.kova")) catch { "" }
+    if manifest != "" {
+        let parsed = parse_manifest(manifest)
+        if let Ok(value) = parsed { package_name = value.name; build_manifest_destroy(value) }
+    }
+    let mut i = 0
+    while i < pages.len() {
+        let mut page = pages.index_get(i)
+        let source = try driver_tool_read(page.file)
+        page.doc = driver_doc_enrich(page.symbols, page.file, page.doc, source)
+        driver_doc_import_selectors(page.imports, source)
+        driver_doc_build_nodes(page)
+        if package_name == "" && page.package_name != "" { package_name = page.package_name }
+        if doc == "" && page.doc != "" { doc = page.doc; intro = i }
+        pages.index_set(i, page)
+        i += 1
+    }
+    if package_name == "" { package_name = path_basename(root) }
+    if package_name == "" { package_name = "package" }
+    return Ok(DriverDocSite { name: package_name, doc: doc, intro: intro, pages: pages })
+}
+
+fn driver_doc_import_selectors(mut imports: Vec[DriverDocImport], source: String) {
+    let mut i = 0
+    while i < imports.len() {
+        let mut dependency = imports.index_get(i)
+        let end = dependency.offset + dependency.length
+        if dependency.offset >= 0 && end <= str_len(source) && end > dependency.offset {
+            let text = str_slice(source, dependency.offset, end)
+            if let Some(open) = find_byte_offset(text, "{", 0) {
+                let close = find_byte_offset(text, "}", open + 1) ?? { str_len(text) }
+                dependency.selectors = str_slice(text, open + 1, close)
+                imports.index_set(i, dependency)
+            }
+        }
+        i += 1
+    }
+}

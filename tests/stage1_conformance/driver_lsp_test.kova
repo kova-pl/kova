@@ -1,0 +1,233 @@
+package kova_stage1
+
+// Copy this file and the Stage-1 modules into a private directory and
+// remove the CLI main from kova_s1.kova and build with --self-link.
+// --header prints the C99 fixture for
+// `cc -std=c99 -pedantic-errors -x c -fsyntax-only -`.
+import driver_lsp
+import kova_s1
+import driver_c_bindgen
+import std.collections.{Vec}
+import std.mem.{ArenaMgr}
+import runtime_abi
+import std.json.{json_get_raw, json_get_i64, json_get_string}
+import std.text.{byte_len, byte_slice, contains}
+
+fn test_raw(json: String, path: String) -> String {
+    return (json_get_raw(json, path) catch { assert_msg(false, "valid JSON"); return "" }) ?? { "" }
+}
+fn test_error(json: String, code: i64) {
+    assert_msg((json_get_i64(json, "error.code") catch { assert_msg(false, "invalid error JSON"); return }) == Some(code), "JSON-RPC error code")
+}
+fn test_query(method: String, params: String, documents: Vec[LspDocument]) -> Result[String, String] {
+    if method == "textDocument/didOpen" || method == "textDocument/didChange" {
+        assert_eq(documents.len(), 1); return Ok("[]")
+    }
+    if method == "textDocument/hover" {
+        assert_msg(documents.index_get(0).text == "new é😀", "latest overlay supplied to semantic hook")
+        assert_msg(test_raw(params, "position.character") == "7", "UTF-16 position preserved")
+        return Ok("{\"contents\":\"hover\"}")
+    }
+    if method == "textDocument/definition" { return Err("analysis failed\n\"") }
+    if method == "textDocument/formatting" { return Ok("invalid JSON") }
+    if method == "textDocument/semanticTokens/full" { return Ok("{\"data\":[]}") }
+    return Ok("[]")
+}
+fn test_frame(body: String) -> String {
+    return lsp_encode_frame(body) catch { assert_msg(false, "encode"); return "" }
+}
+fn test_protocol() {
+    let body = "{\"text\":\"é😀\"}"; let wire = test_frame(body)
+    assert_msg(contains(wire, f"Content-Length: {byte_len(body)}\r\n\r\n"), "UTF-8 byte length")
+    for i in 0..byte_len(wire) {
+        let short = lsp_decode_frame(byte_slice(wire, 0, i)) catch { assert_msg(false, "valid partial frame"); return }
+        assert_msg(short.is_none(), "partial frame needs more input")
+    }
+    let Some(frame) = (lsp_decode_frame(wire + test_frame("{}")) catch { return }) else { assert_msg(false, "decode"); return }
+    assert_msg(frame.body == body, "body round trip"); assert_eq(frame.consumed, byte_len(wire))
+    let Some(mixed) = (lsp_decode_frame("content-LENGTH:\t2 \r\nContent-Type: application/vscode-jsonrpc; charset=utf-8\r\n\r\n{}") catch { return }) else { return }
+    assert_msg(mixed.body == "{}", "case insensitive headers and optional content type")
+    for invalid in ["X: y\r\n\r\n", "Content-Length: -1\r\n\r\n", "Content-Length: 1x\r\n\r\n",
+        "Content-Length: 67108865\r\n\r\n", "Content-Length: 999999999999999999999999999999\r\n\r\n",
+        "Content-Length: 2\r\ncontent-length: 2\r\n\r\n{}", "Content-Length:\r\n\r\n",
+        "bad header\r\n\r\n", "Content-Length : 2\r\n\r\n{}", "Content-Length: 2\nX: y\r\n\r\n{}"] {
+        assert_msg(lsp_decode_frame(invalid).is_err(), "malformed frame rejected")
+    }
+    let Some(zero) = (lsp_decode_frame(test_frame("")) catch { return }) else { return }
+    assert_msg(zero.body == "", "zero length frame reaches JSON parse error")
+    let mut oversized = "header"
+    while byte_len(oversized) <= LSP_MAX_HEADER { oversized = oversized + oversized }
+    assert_msg(lsp_decode_frame(oversized).is_err(), "header memory bound")
+    assert_msg(lsp_decode_frame(oversized + "\r\n\r\n").is_err(), "complete oversized header")
+}
+fn test_routes() {
+    let server = lsp_server_new(); defer lsp_server_destroy(server)
+    test_error(lsp_dispatch(server, "{", test_query), -32700)
+    for invalid in ["[]", "null", "{}", "{\"jsonrpc\":\"1.0\",\"method\":\"initialize\",\"id\":1}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"initialize\",\"id\":true}"] {
+        test_error(lsp_dispatch(server, invalid, test_query), -32600)
+    }
+    test_error(lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"unknown\"}", test_query), -32002)
+    assert_msg(lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}", test_query) == "", "notification is silent")
+    let initialized = lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"id\":\"a\\\"b\",\"method\":\"initialize\"}", test_query)
+    assert_msg(test_raw(initialized, "id") == "\"a\\\"b\"", "string id exact spelling")
+    assert_msg(test_raw(initialized, "result.capabilities.textDocumentSync") == "1", "full synchronization")
+    test_error(lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\"}", test_query), -32600)
+    let opened = lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.kova\",\"version\":1,\"text\":\"old\"}}}", test_query)
+    assert_msg(test_raw(opened, "params.diagnostics") == "[]", "open publishes diagnostics")
+    let changed = lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.kova\",\"version\":2},\"contentChanges\":[{\"text\":\"intermediate\"},{\"text\":\"new é😀\"}]}}", test_query)
+    assert_msg(test_raw(changed, "params.diagnostics") == "[]", "change publishes diagnostics")
+    let stale = lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.kova\",\"version\":1},\"contentChanges\":[{\"text\":\"stale\"}]}}", test_query)
+    assert_msg(stale == "" && server.documents.index_get(0).version == 2, "stale version ignored")
+    let invalid_change = lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.kova\",\"version\":3},\"contentChanges\":[{\"text\":\"partial\"},{\"text\":7}]}}", test_query)
+    assert_msg(invalid_change == "" && server.documents.index_get(0).version == 2, "invalid update is atomic")
+    assert_msg(lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"method\":\"unknown\",\"params\":1}", test_query) == "", "invalid notification params are silent")
+    test_error(lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"unknown\",\"params\":1}", test_query), -32600)
+    let hover = lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"id\":9007199254740993,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.kova\"},\"position\":{\"line\":0,\"character\":7}}}", test_query)
+    assert_msg(test_raw(hover, "id") == "9007199254740993" && test_raw(hover, "result.contents") == "\"hover\"", "numeric id preserved without floating conversion")
+    for method in ["textDocument/references", "textDocument/completion", "textDocument/documentSymbol", "workspace/symbol",
+        "textDocument/signatureHelp", "textDocument/prepareRename", "textDocument/rename", "textDocument/codeAction", "textDocument/inlayHint"] {
+        let reply = lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"" + method + "\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.kova\"}}}", test_query)
+        assert_msg(test_raw(reply, "result") == "[]" && test_raw(reply, "id") == "null", "core route and null id")
+    }
+    for method in ["textDocument/definition", "textDocument/formatting"] {
+        test_error(lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"" + method + "\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.kova\"}}}", test_query), -32603)
+    }
+    let tokens = lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"textDocument/semanticTokens/full\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.kova\"}}}", test_query)
+    assert_msg(test_raw(tokens, "result.data") == "[]", "semantic tokens route")
+    test_error(lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"unknown\"}", test_query), -32601)
+    test_error(lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"textDocument/hover\",\"params\":[]}", test_query), -32602)
+    let closed = lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.kova\"}}}", test_query)
+    assert_msg(test_raw(closed, "params.diagnostics") == "[]" && server.documents.is_empty(), "close clears overlays and diagnostics")
+    assert_msg(test_raw(lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"shutdown\"}", test_query), "result") == "null", "shutdown response")
+    test_error(lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"workspace/symbol\"}", test_query), -32600)
+    let _exit = lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}", test_query)
+    assert_msg(lsp_exited(server) && lsp_exit_status(server) == 0, "clean shutdown")
+    let early = lsp_server_new(); defer lsp_server_destroy(early)
+    let _early = lsp_dispatch(early, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}", test_query)
+    assert_msg(lsp_exited(early) && lsp_exit_status(early) == 1, "exit without shutdown")
+}
+fn test_transport() {
+    let stream = test_frame("{\"jsonrpc\":\"2.0\",\"id\":\"é😀\",\"method\":\"initialize\"}") +
+        test_frame("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\"}") +
+        test_frame("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}")
+    let chunks = Vec[String].new(); defer chunks.destroy()
+    let replies = Vec[String].new(); defer replies.destroy()
+    // Include every header/body split and multiple frames in the same read.
+    for split in 1..byte_len(stream) {
+        chunks.push(byte_slice(stream, 0, split)); chunks.push(byte_slice(stream, split, byte_len(stream)))
+        let status = lsp_run(|| -> Result[Option[String], String] { return Ok(chunks.remove(0)) },
+            |wire: String| -> bool { replies.push(wire); return true }, test_query) catch error { assert_msg(false, error); return }
+        assert_eq(status, 0); assert_eq(replies.len(), 2)
+        for reply in replies {
+            let Some(frame) = (lsp_decode_frame(reply) catch { assert_msg(false, "response frame"); return }) else { assert_msg(false, "complete response"); return }
+            assert_msg(test_raw(frame.body, "jsonrpc") == "\"2.0\"", "wire contains only protocol output")
+        }
+        replies.clear(); chunks.clear()
+    }
+    chunks.push("Content-Length: 20\r\n\r\n{")
+    assert_msg(lsp_run(|| -> Result[Option[String], String] { return Ok(chunks.remove(0)) },
+        |wire: String| -> bool { return true }, test_query).is_err(), "truncated body at EOF")
+    assert_msg(lsp_run(|| -> Result[Option[String], String] { return Err("read failed") },
+        |wire: String| -> bool { return true }, test_query).is_err(), "read error propagated")
+    chunks.push(stream)
+    assert_msg(lsp_run(|| -> Result[Option[String], String] { return Ok(chunks.remove(0)) },
+        |wire: String| -> bool { return false }, test_query).is_err(), "write error propagated")
+    chunks.push("")
+    assert_msg(lsp_run(|| -> Result[Option[String], String] { return Ok(chunks.remove(0)) },
+        |wire: String| -> bool { return true }, test_query).is_err(), "empty successful read cannot spin")
+    let eof = lsp_run(|| -> Result[Option[String], String] { return Ok(None) },
+        |wire: String| -> bool { return true }, test_query) catch error { assert_msg(false, error); return }
+    assert_eq(eof, 1)
+}
+fn test_c_records_destroy(records: Vec[CHeaderRecord]) {
+    for record in records { record.fields.destroy() }; records.destroy()
+}
+fn test_c_exports_destroy(exports: Vec[CHeaderExport]) {
+    for function in exports { function.params.destroy() }; exports.destroy()
+}
+fn test_c_header() -> String {
+    let records = Vec[CHeaderRecord].new(); defer test_c_records_destroy(records)
+    let outer = Vec[CHeaderField].new(); outer.push(CHeaderField { name: "value", type_name: "Inner" })
+    outer.push(CHeaderField { name: "items", type_name: "[2][3]u16" })
+    outer.push(CHeaderField { name: "next", type_name: "*mut Outer" })
+    outer.push(CHeaderField { name: "table", type_name: "*const [4]u8" })
+    outer.push(CHeaderField { name: "pointer", type_name: "*const *mut i32" })
+    outer.push(CHeaderField { name: "label", type_name: "String" })
+    records.push(CHeaderRecord { name: "Outer", fields: outer, repr_c: true })
+    let inner = Vec[CHeaderField].new(); inner.push(CHeaderField { name: "number", type_name: "i64" })
+    inner.push(CHeaderField { name: "owner", type_name: "*const Outer" })
+    records.push(CHeaderRecord { name: "Inner", fields: inner, repr_c: true })
+    let exports = Vec[CHeaderExport].new(); defer test_c_exports_destroy(exports)
+    let params = Vec[CHeaderField].new(); params.push(CHeaderField { name: "value", type_name: "*const Outer" })
+    params.push(CHeaderField { name: "size", type_name: "usize" })
+    exports.push(CHeaderExport { symbol: "consume", result: "bool", params: params })
+    exports.push(CHeaderExport { symbol: "reset", result: "void", params: Vec[CHeaderField].new() })
+    exports.push(CHeaderExport { symbol: "table", result: "*mut [4]u8", params: Vec[CHeaderField].new() })
+    let header = driver_emit_c_header(records, exports) catch error { assert_msg(false, error); return "" }
+    assert_msg(contains(header, "uint16_t items[2][3];"), "nested array declarator")
+    assert_msg(contains(header, "const uint8_t (*table)[4];"), "pointer to const array")
+    assert_msg(contains(header, "int32_t * const *pointer;"), "nested pointer const layer")
+    assert_msg(contains(header, "bool consume(const Outer *value, size_t size);"), "export prototype")
+    assert_msg(contains(header, "void reset(void);"), "explicit void parameter list")
+    assert_msg(contains(header, "uint8_t (*table(void))[4];"), "function returning pointer to array")
+    assert_msg((driver_emit_c_header(records, exports) catch { return "" }) == header, "deterministic header")
+    assert_msg(records.index_get(0).name == "Outer", "input order remains unchanged")
+    return header
+}
+fn test_c_bad_type(ty: String) {
+    let records = Vec[CHeaderRecord].new(); defer test_c_records_destroy(records)
+    let fields = Vec[CHeaderField].new(); fields.push(CHeaderField { name: "field", type_name: ty })
+    records.push(CHeaderRecord { name: "Record", fields: fields, repr_c: true })
+    let exports = Vec[CHeaderExport].new(); defer test_c_exports_destroy(exports)
+    assert_msg(driver_emit_c_header(records, exports).is_err(), "unsupported C field type rejected")
+}
+fn test_c_errors() {
+    for ty in ["void", "[0]u8", "[x]u8", "[999999999999999999999999]u8", "[]u8", "[4]void",
+        "Missing", "Result[i32,String]", "ref i32", "u8; injected", "*mut Missing", "Record", "*mut [2]Record"] {
+        test_c_bad_type(ty)
+    }
+    for name in ["", "0bad", "two words", "bad-name", "int", "restrict", "_Bool", "_private", "uint64_t", "NULL"] {
+        assert_msg(!c_header_identifier(name), "invalid or reserved C name")
+    }
+    for name in ["SIZE_MAX", "UINT64_C", "INT_FAST8_MAX", "intmax_t", "uint_least16_t", "KEEL_GENERATED_C_HEADER_0"] {
+        assert_msg(!c_header_identifier(name), "standard headers and include guards cannot capture declarations")
+    }
+    let records = Vec[CHeaderRecord].new(); defer test_c_records_destroy(records)
+    let exports = Vec[CHeaderExport].new(); defer test_c_exports_destroy(exports)
+    let fields = Vec[CHeaderField].new()
+    records.push(CHeaderRecord { name: "Empty", fields: fields, repr_c: true })
+    assert_msg(driver_emit_c_header(records, exports).is_err(), "empty C99 record")
+    fields.push(CHeaderField { name: "n", type_name: "i32" })
+    records.set(0, CHeaderRecord { name: "Empty", fields: fields, repr_c: false })
+    assert_msg(driver_emit_c_header(records, exports).is_err(), "repr(c) required")
+    records.set(0, CHeaderRecord { name: "Record", fields: fields, repr_c: true })
+    exports.push(CHeaderExport { symbol: "Record", result: "void", params: Vec[CHeaderField].new() })
+    assert_msg(driver_emit_c_header(records, exports).is_err(), "export and typedef name collision")
+    let parameters = exports.index_get(0).params
+    exports.set(0, CHeaderExport { symbol: "api", result: "[2]u8", params: parameters })
+    assert_msg(driver_emit_c_header(records, exports).is_err(), "array return rejected")
+    exports.set(0, CHeaderExport { symbol: "api", result: "void", params: parameters })
+    for ty in ["void", "[2]u8"] {
+        parameters.push(CHeaderField { name: "value", type_name: ty })
+        assert_msg(driver_emit_c_header(records, exports).is_err(), "invalid parameter type")
+        let _removed = parameters.pop()
+    }
+    parameters.push(CHeaderField { name: "Record", type_name: "i32" })
+    assert_msg(driver_emit_c_header(records, exports).is_err(), "parameter cannot shadow typedef")
+    let _removed = parameters.pop()
+    fields.push(CHeaderField { name: "n", type_name: "u8" })
+    assert_msg(driver_emit_c_header(records, exports).is_err(), "duplicate field name")
+    let _duplicate = fields.pop()
+    exports.push(CHeaderExport { symbol: "api", result: "void", params: Vec[CHeaderField].new() })
+    assert_msg(driver_emit_c_header(records, exports).is_err(), "duplicate exports")
+}
+fn main() -> i64 {
+    let arena = ArenaMgr.create(67108864); defer arena.destroy()
+    with (mem: arena) {
+        let header = test_c_header()
+        if unsafe { keel_argc() } > 1 && (unsafe { keel_argv(1) }) == "--header" { println(header); return 0 }
+        test_protocol(); test_routes(); test_transport(); test_c_errors()
+    }
+    return 0
+}

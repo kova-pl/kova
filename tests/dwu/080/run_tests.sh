@@ -32,7 +32,7 @@ expect_success() {
     fi
 }
 
-"$compiler" fmt --check "$package/src/parts.keel"
+"$compiler" fmt --check "$package/src/parts.kova"
 expect_success "$scratch/pass.json"
 expect_success "$scratch/sanitize.json" --sanitize=mem
 "${runner[@]}" --json "$fixtures/standalone" > "$scratch/standalone.json" || {
@@ -79,14 +79,14 @@ assert [item["mode"] for item in examples].count("run") == 3, examples
 assert [item["mode"] for item in examples].count("no_run") == 4, examples
 assert [item["status"] for item in examples if item["mode"] == "ignore"] == ["skipped"]
 
-lib = "package/src/lib.keel"
+lib = "package/src/lib.kova"
 guide = "package/guide.md"
 list_start = next(index for index, item in enumerate(examples)
                   if item["file"].endswith("guide.md") and item["mode"] == "should_panic") + 1
 for item, marker in zip(examples[list_start:list_start + 3],
                         ("let list_example", "let top_level_example", "let quoted_list_example"), strict=True):
     location(item, guide, marker)
-block = next(item for item in examples if item["file"].endswith("lib.keel") and item["mode"] == "run")
+block = next(item for item in examples if item["file"].endswith("lib.kova") and item["mode"] == "run")
 location(block, lib, "let base = 21")
 panic = next(item for item in examples if item["mode"] == "should_panic")
 assert panic["expected"] == "assertion failed" and panic["isolation"] == "process", panic
@@ -99,10 +99,10 @@ substring = next(item for item in examples if item["expected"] == "private funct
 assert substring["diagnostics"][0]["code"] == "E0211", substring
 
 standalone = report("standalone.json", {"checked": 2, "passed": 2, "failed": 0, "skipped": 0})
-location(standalone[0], "standalone/example.keel", "import nested.offset")
+location(standalone[0], "standalone/example.kova", "import nested.offset")
 private = standalone[1]["diagnostics"][0]
 assert private["code"] == "E0211", private
-location(private, "standalone/example.keel", "/// hidden_value()", "hidden_value()")
+location(private, "standalone/example.kova", "/// hidden_value()", "hidden_value()")
 
 failures = report("fail.json", {"checked": 11, "passed": 0, "failed": 11, "skipped": 0})
 (untyped, false_pass, wrong_error, missing_panic, exit_status, unexpected_panic,

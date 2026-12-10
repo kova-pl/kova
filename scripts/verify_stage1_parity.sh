@@ -72,11 +72,11 @@ primary_diagnostic() {
             code = substr($0, 7, index($0, "]") - 7)
             next
         }
-        code != "" && /^  --> .*\.keel:[1-9][0-9]*:[1-9][0-9]*$/ {
+        code != "" && /^  --> .*\.kova:[1-9][0-9]*:[1-9][0-9]*$/ {
             print code
             exit
         }
-        /\.keel:[1-9][0-9]*:[1-9][0-9]*: error\[E[0-9]+\]:/ {
+        /\.kova:[1-9][0-9]*:[1-9][0-9]*: error\[E[0-9]+\]:/ {
             match($0, /: error\[E[0-9]+\]:/)
             print substr($0, RSTART + 8, RLENGTH - 10)
             exit
@@ -93,7 +93,7 @@ verify_marked_diagnostics() {
         }
         /^error\[E[0-9]+\]:/ { active = index($0, "error[" code "]:") == 1 }
         /^  --> / || /: error\[E[0-9]+\]:/ {
-            if (!match($0, /[^ \/:]+\.keel:[0-9]+:[0-9]+/)) next
+            if (!match($0, /[^ \/:]+\.kova:[0-9]+:[0-9]+/)) next
             split(substr($0, RSTART, RLENGTH), span, ":")
             if (span[1] == name &&
                 ((/^  --> / && active) || index($0, ": error[" code "]:") != 0)) {
@@ -132,8 +132,8 @@ verify_stage1() {
         label="$label ($compiler_flag)"
         command_line+=("$compiler_flag")
     fi
-    if [[ -z $expected_stdout && -f ${source%.keel}.stdout ]]; then
-        expected_stdout="${source%.keel}.stdout"
+    if [[ -z $expected_stdout && -f ${source%.kova}.stdout ]]; then
+        expected_stdout="${source%.kova}.stdout"
     fi
     ((total += 1))
 
@@ -187,12 +187,12 @@ verify_stage1() {
 }
 
 verify_issue3() {
-    verify run "$fixtures/core_i3_pos_scalars.keel" 0
-    verify check "$fixtures/core_i3_neg_implicit_conv.keel" 1 E0202
-    verify check "$fixtures/core_i3_neg_lit_overflow.keel" 1 E0202
-    verify run "$fixtures/core_i3_pos_error_unions.keel" 0
-    verify check "$fixtures/core_i3_neg_ambiguous_dot.keel" 1 E0205
-    verify check "$fixtures/core_i3_neg_distinct_unions.keel" 1 E0202
+    verify run "$fixtures/core_i3_pos_scalars.kova" 0
+    verify check "$fixtures/core_i3_neg_implicit_conv.kova" 1 E0202
+    verify check "$fixtures/core_i3_neg_lit_overflow.kova" 1 E0202
+    verify run "$fixtures/core_i3_pos_error_unions.kova" 0
+    verify check "$fixtures/core_i3_neg_ambiguous_dot.kova" 1 E0205
+    verify check "$fixtures/core_i3_neg_distinct_unions.kova" 1 E0202
 }
 
 bmeta_fingerprint() {
@@ -212,18 +212,18 @@ verify_bmeta() (
 
     emit_bmeta "$source" baseline.bmeta || exit 1
     sed -e 's/A public price quote\./A price quote with an internal adjustment./' \
-        -e 's/return amount + 1/return amount + 2/' "$source" > edited.keel || exit 1
-    if ! grep -Fxq '// A price quote with an internal adjustment.' edited.keel ||
-       ! grep -Fxq '    return amount + 2' edited.keel; then
+        -e 's/return amount + 1/return amount + 2/' "$source" > edited.kova || exit 1
+    if ! grep -Fxq '// A price quote with an internal adjustment.' edited.kova ||
+       ! grep -Fxq '    return amount + 2' edited.kova; then
         printf '  Could not apply the comment and private body edits\n' >&2
         exit 1
     fi
-    mv -- edited.keel "$source" || exit 1
+    mv -- edited.kova "$source" || exit 1
     emit_bmeta "$source" private.bmeta || exit 1
 
     sed 's/pub fn quote(amount: i64)/pub fn quote(amount: i64, quantity: i64)/' \
-        "$source" > edited.keel || exit 1
-    mv -- edited.keel "$source" || exit 1
+        "$source" > edited.kova || exit 1
+    mv -- edited.kova "$source" || exit 1
     emit_bmeta "$source" public.bmeta || exit 1
 
     baseline=$(bmeta_fingerprint baseline.bmeta) || exit 1
@@ -245,13 +245,13 @@ verify_bmeta() (
 )
 
 verify_issue4() {
-    verify run "$fixtures/core_i4_pos_pkg_vis/main.keel" 0
-    verify check "$fixtures/core_i4_neg_priv_fn/main.keel" 1 E0211
-    verify check "$fixtures/core_i4_neg_priv_struct_lit/main.keel" 1 E0212
-    verify check "$fixtures/core_i4_neg_priv_struct_spread/main.keel" 1 E0212
-    verify check "$fixtures/core_i4_neg_mut_global.keel" 1 E0213
+    verify run "$fixtures/core_i4_pos_pkg_vis/main.kova" 0
+    verify check "$fixtures/core_i4_neg_priv_fn/main.kova" 1 E0211
+    verify check "$fixtures/core_i4_neg_priv_struct_lit/main.kova" 1 E0212
+    verify check "$fixtures/core_i4_neg_priv_struct_spread/main.kova" 1 E0212
+    verify check "$fixtures/core_i4_neg_mut_global.kova" 1 E0213
 
-    local fixture="$fixtures/core_i4_pos_bmeta.keel"
+    local fixture="$fixtures/core_i4_pos_bmeta.kova"
     ((total += 1))
     if verify_bmeta "$fixture"; then
         ((passed_metadata += 1))
@@ -263,47 +263,47 @@ verify_issue4() {
 }
 
 verify_issue5() {
-    verify run "$fixtures/core_i5_pos_value_eq.keel" 0
-    verify check "$fixtures/core_i5_neg_value_mut_field.keel" 1 E0203
-    verify check "$fixtures/core_i5_neg_value_float_eq.keel" 1 E0715
-    verify run "$fixtures/core_i5_pos_view_local.keel" 0
-    verify check "$fixtures/core_i5_neg_view_new.keel" 1 E0712
-    verify check "$fixtures/core_i5_neg_view_escape.keel" 1 E0712
-    verify run "$fixtures/core_i5_pos_move_reinit.keel" 0
-    verify check "$fixtures/core_i5_neg_move_straight.keel" 1 E0208
-    verify check "$fixtures/core_i5_neg_move_branch.keel" 1 E0208
-    verify check "$fixtures/core_i5_neg_move_loop.keel" 1 E0208
-    verify check "$fixtures/core_i5_neg_move_defer.keel" 1 E0208
+    verify run "$fixtures/core_i5_pos_value_eq.kova" 0
+    verify check "$fixtures/core_i5_neg_value_mut_field.kova" 1 E0203
+    verify check "$fixtures/core_i5_neg_value_float_eq.kova" 1 E0715
+    verify run "$fixtures/core_i5_pos_view_local.kova" 0
+    verify check "$fixtures/core_i5_neg_view_new.kova" 1 E0712
+    verify check "$fixtures/core_i5_neg_view_escape.kova" 1 E0712
+    verify run "$fixtures/core_i5_pos_move_reinit.kova" 0
+    verify check "$fixtures/core_i5_neg_move_straight.kova" 1 E0208
+    verify check "$fixtures/core_i5_neg_move_branch.kova" 1 E0208
+    verify check "$fixtures/core_i5_neg_move_loop.kova" 1 E0208
+    verify check "$fixtures/core_i5_neg_move_defer.kova" 1 E0208
 }
 
 verify_issue6() {
-    verify run "$fixtures/core_i6_pos_effects_context.keel" 0
-    verify check "$fixtures/core_i6_neg_orphan/main.keel" 1 E0720
-    verify check "$fixtures/core_i6_neg_overlap.keel" 1 E0721
-    verify check "$fixtures/core_i6_neg_missing_assoc.keel" 1 E0722
-    verify check "$fixtures/core_i6_neg_missing_method.keel" 1 E0723
-    verify check "$fixtures/core_i6_neg_weakened_effects.keel" 1 E0724
-    verify check "$fixtures/core_i6_neg_impl_signature.keel" 1 E0724
-    verify check "$fixtures/core_i6_neg_no_suspend.keel" 1 E0886
-    verify check "$fixtures/core_i6_neg_no_alloc.keel" 1 E0219
-    verify check "$fixtures/core_i6_neg_pure.keel" 1 E0209
-    verify check "$fixtures/core_i6_neg_function_effect.keel" 1 E0729
-    verify check "$fixtures/core_i6_neg_domain_rebind.keel" 1 E0730
-    verify check "$fixtures/core_i6_neg_key_payload.keel" 1 E0731
-    verify check "$fixtures/core_i6_neg_key_duplicate.keel" 1 E0732
-    verify check "$fixtures/core_i6_neg_key_lookup.keel" 1 E0733
-    verify check "$fixtures/core_i6_neg_key_binding.keel" 1 E0733
+    verify run "$fixtures/core_i6_pos_effects_context.kova" 0
+    verify check "$fixtures/core_i6_neg_orphan/main.kova" 1 E0720
+    verify check "$fixtures/core_i6_neg_overlap.kova" 1 E0721
+    verify check "$fixtures/core_i6_neg_missing_assoc.kova" 1 E0722
+    verify check "$fixtures/core_i6_neg_missing_method.kova" 1 E0723
+    verify check "$fixtures/core_i6_neg_weakened_effects.kova" 1 E0724
+    verify check "$fixtures/core_i6_neg_impl_signature.kova" 1 E0724
+    verify check "$fixtures/core_i6_neg_no_suspend.kova" 1 E0886
+    verify check "$fixtures/core_i6_neg_no_alloc.kova" 1 E0219
+    verify check "$fixtures/core_i6_neg_pure.kova" 1 E0209
+    verify check "$fixtures/core_i6_neg_function_effect.kova" 1 E0729
+    verify check "$fixtures/core_i6_neg_domain_rebind.kova" 1 E0730
+    verify check "$fixtures/core_i6_neg_key_payload.kova" 1 E0731
+    verify check "$fixtures/core_i6_neg_key_duplicate.kova" 1 E0732
+    verify check "$fixtures/core_i6_neg_key_lookup.kova" 1 E0733
+    verify check "$fixtures/core_i6_neg_key_binding.kova" 1 E0733
     verify_issue6_bmeta
 }
 
 verify_issue6_bmeta() {
     local fixture_dir="$fixtures/core_i6_bmeta"
     local package_dir=issue6-bmeta
-    local label="${fixture_dir#"$root_dir"/}/api.keel"
+    local label="${fixture_dir#"$root_dir"/}/api.kova"
     mkdir -- "$package_dir"
 
     ((total += 1))
-    if emit_bmeta "$fixture_dir/api.keel" "$package_dir/api.bmeta"; then
+    if emit_bmeta "$fixture_dir/api.kova" "$package_dir/api.bmeta"; then
         ((passed_metadata += 1))
         printf 'PASS check --emit-bmeta %s\n' "$label"
     else
@@ -312,40 +312,40 @@ verify_issue6_bmeta() {
         return
     fi
 
-    cp -- "$fixture_dir/consumer.keel" "$fixture_dir/overlap.keel" "$package_dir/"
-    verify check "$package_dir/consumer.keel" 0
-    verify check "$package_dir/overlap.keel" 1 E0721
+    cp -- "$fixture_dir/consumer.kova" "$fixture_dir/overlap.kova" "$package_dir/"
+    verify check "$package_dir/consumer.kova" 0
+    verify check "$package_dir/overlap.kova" 1 E0721
 }
 
 verify_issue7() {
-    verify run "$fixtures/core_i7_pos_annotations_comptime.keel" 0
-    verify check "$fixtures/core_i7_neg_unknown_annotation.keel" 1 E0800
-    verify check "$fixtures/core_i7_neg_annotation_target.keel" 1 E0801
-    verify check "$fixtures/core_i7_neg_annotation_conflict.keel" 1 E0802
-    verify check "$fixtures/core_i7_neg_annotation_argument.keel" 1 E0803
-    verify check "$fixtures/core_i7_neg_annotation_schema.keel" 1 E0804
-    verify check "$fixtures/core_i7_neg_allow_reason.keel" 1 E0805
-    verify check "$fixtures/core_i7_neg_allow_forbidden.keel" 1 E0806
-    verify check "$fixtures/core_i7_neg_policy_hard_error.keel" 1 E0807
-    verify check "$fixtures/core_i7_neg_policy_unknown_rule.keel" 1 E0808
-    KEEL_PREVIEWS= verify check "$fixtures/core_i7_neg_preview_disabled.keel" 1 E0809
-    verify check "$fixtures/core_i7_neg_must_use_denied.keel" 1 E0809
-    verify check "$fixtures/core_i7_neg_comptime_effect.keel" 1 E0811
-    verify check "$fixtures/core_i7_neg_comptime_budget.keel" 1 E0812
-    verify check "$fixtures/core_i7_neg_comptime_arithmetic.keel" 1 E0813
-    verify check "$fixtures/core_i7_neg_comptime_parse.keel" 1 E0814
-    verify check "$fixtures/core_i7_neg_repr_transparent.keel" 1 E0815
-    verify check "$fixtures/core_i7_neg_alignment.keel" 1 E0816
-    verify check "$fixtures/core_i7_neg_export_duplicate.keel" 1 E0818
-    verify check "$fixtures/core_i7_neg_tail_pending_defer.keel" 1 E0819
-    verify check "$fixtures/core_i7_neg_validate_constraint.keel" 1 E0820
-    verify check "$fixtures/core_i7_neg_invariant_type.keel" 1 E0821
-    verify check "$fixtures/core_i7_neg_error_payload.keel" 1 E0822
-    verify check "$fixtures/core_i7_neg_unknown_derive.keel" 1 E0827
+    verify run "$fixtures/core_i7_pos_annotations_comptime.kova" 0
+    verify check "$fixtures/core_i7_neg_unknown_annotation.kova" 1 E0800
+    verify check "$fixtures/core_i7_neg_annotation_target.kova" 1 E0801
+    verify check "$fixtures/core_i7_neg_annotation_conflict.kova" 1 E0802
+    verify check "$fixtures/core_i7_neg_annotation_argument.kova" 1 E0803
+    verify check "$fixtures/core_i7_neg_annotation_schema.kova" 1 E0804
+    verify check "$fixtures/core_i7_neg_allow_reason.kova" 1 E0805
+    verify check "$fixtures/core_i7_neg_allow_forbidden.kova" 1 E0806
+    verify check "$fixtures/core_i7_neg_policy_hard_error.kova" 1 E0807
+    verify check "$fixtures/core_i7_neg_policy_unknown_rule.kova" 1 E0808
+    KEEL_PREVIEWS= verify check "$fixtures/core_i7_neg_preview_disabled.kova" 1 E0809
+    verify check "$fixtures/core_i7_neg_must_use_denied.kova" 1 E0809
+    verify check "$fixtures/core_i7_neg_comptime_effect.kova" 1 E0811
+    verify check "$fixtures/core_i7_neg_comptime_budget.kova" 1 E0812
+    verify check "$fixtures/core_i7_neg_comptime_arithmetic.kova" 1 E0813
+    verify check "$fixtures/core_i7_neg_comptime_parse.kova" 1 E0814
+    verify check "$fixtures/core_i7_neg_repr_transparent.kova" 1 E0815
+    verify check "$fixtures/core_i7_neg_alignment.kova" 1 E0816
+    verify check "$fixtures/core_i7_neg_export_duplicate.kova" 1 E0818
+    verify check "$fixtures/core_i7_neg_tail_pending_defer.kova" 1 E0819
+    verify check "$fixtures/core_i7_neg_validate_constraint.kova" 1 E0820
+    verify check "$fixtures/core_i7_neg_invariant_type.kova" 1 E0821
+    verify check "$fixtures/core_i7_neg_error_payload.kova" 1 E0822
+    verify check "$fixtures/core_i7_neg_unknown_derive.kova" 1 E0827
 }
 
 verify_plain_ref_codegen() {
-    local source="$fixtures/pos_v1_plain_ref.keel"
+    local source="$fixtures/pos_v1_plain_ref.kova"
     ((total += 1))
     if "$stage1" check "$source" --emit-llvm >plain-ref.ll 2>plain-ref.stderr &&
         grep -Eq '^define .*@keel_fn_read_entry\(ptr ' plain-ref.ll &&
@@ -360,67 +360,67 @@ verify_plain_ref_codegen() {
 }
 
 verify_issue37() {
-    verify run "$fixtures/core_i37_pos_ownership.keel" 0
+    verify run "$fixtures/core_i37_pos_ownership.kova" 0
     verify_plain_ref_codegen
-    verify check "$fixtures/core_i37_neg_retired_value.keel" 1 E0700
+    verify check "$fixtures/core_i37_neg_retired_value.kova" 1 E0700
     local signature
     for signature in fn extern trait impl fn_type; do
-        verify check "$fixtures/core_i37_neg_arrowless_$signature.keel" 1 E0701
+        verify check "$fixtures/core_i37_neg_arrowless_$signature.kova" 1 E0701
     done
-    verify check "$fixtures/core_i37_neg_retired_context_value.keel" 1 E0702
-    verify check "$fixtures/core_i37_neg_retired_arena.keel" 1 E0703
-    verify check "$fixtures/core_i37_neg_bad_manager.keel" 1 E0705
-    verify check "$fixtures/core_i37_neg_ref_write.keel" 1 E0706
-    verify check "$fixtures/core_i37_neg_ref_escape.keel" 1 E0707
-    verify check "$fixtures/core_i37_neg_unique_leak.keel" 1 E0709
-    verify check "$fixtures/core_i37_neg_result_copy.keel" 1 E0710
-    verify check "$fixtures/core_i37_neg_result_discard.keel" 1 E0711
-    verify check "$fixtures/core_i37_neg_view_storage.keel" 1 E0712
-    verify check "$fixtures/core_i37_neg_unique_copy.keel" 1 E0713
-    verify check "$fixtures/core_i37_neg_unique_new.keel" 1 E0714
-    verify check "$fixtures/core_i37_neg_unique_equality.keel" 1 E0715
-    verify check "$fixtures/core_i37_neg_unique_use_after_move.keel" 1 E0208
-    verify check "$fixtures/core_i37_neg_retired_may_suspend.keel" 1 E0725
+    verify check "$fixtures/core_i37_neg_retired_context_value.kova" 1 E0702
+    verify check "$fixtures/core_i37_neg_retired_arena.kova" 1 E0703
+    verify check "$fixtures/core_i37_neg_bad_manager.kova" 1 E0705
+    verify check "$fixtures/core_i37_neg_ref_write.kova" 1 E0706
+    verify check "$fixtures/core_i37_neg_ref_escape.kova" 1 E0707
+    verify check "$fixtures/core_i37_neg_unique_leak.kova" 1 E0709
+    verify check "$fixtures/core_i37_neg_result_copy.kova" 1 E0710
+    verify check "$fixtures/core_i37_neg_result_discard.kova" 1 E0711
+    verify check "$fixtures/core_i37_neg_view_storage.kova" 1 E0712
+    verify check "$fixtures/core_i37_neg_unique_copy.kova" 1 E0713
+    verify check "$fixtures/core_i37_neg_unique_new.kova" 1 E0714
+    verify check "$fixtures/core_i37_neg_unique_equality.kova" 1 E0715
+    verify check "$fixtures/core_i37_neg_unique_use_after_move.kova" 1 E0208
+    verify check "$fixtures/core_i37_neg_retired_may_suspend.kova" 1 E0725
 }
 
 verify_issue38() {
     local template="$fixtures/core_i38_pos_templates"
-    KEEL_LOG=0 verify run "$template.keel" 0 '' "$template.stdout"
-    KEEL_LOG=1 verify run "$template.keel" 0 '' "$template.enabled.stdout"
-    verify check "$fixtures/core_i38_neg_stray_brace.keel" 1 E0830
-    verify check "$fixtures/core_i38_neg_empty_hole.keel" 1 E0831
-    verify check "$fixtures/core_i38_neg_precision.keel" 1 E0832
-    verify check "$fixtures/core_i38_neg_alloc.keel" 1 E0834
-    verify check "$fixtures/core_i38_neg_sql_comment.keel" 1 E0835
-    verify check "$fixtures/core_i38_neg_cmd_program.keel" 1 E0836
+    KEEL_LOG=0 verify run "$template.kova" 0 '' "$template.stdout"
+    KEEL_LOG=1 verify run "$template.kova" 0 '' "$template.enabled.stdout"
+    verify check "$fixtures/core_i38_neg_stray_brace.kova" 1 E0830
+    verify check "$fixtures/core_i38_neg_empty_hole.kova" 1 E0831
+    verify check "$fixtures/core_i38_neg_precision.kova" 1 E0832
+    verify check "$fixtures/core_i38_neg_alloc.kova" 1 E0834
+    verify check "$fixtures/core_i38_neg_sql_comment.kova" 1 E0835
+    verify check "$fixtures/core_i38_neg_cmd_program.kova" 1 E0836
 }
 
 verify_issue39() {
-    verify run "$fixtures/core_i39_pos_const_generics.keel" 0
-    verify check "$fixtures/core_i39_neg_const_param_type.keel" 1 E0870
-    verify check "$fixtures/core_i39_neg_const_arithmetic.keel" 1 E0871
-    verify check "$fixtures/core_i39_neg_const_nonconstant.keel" 1 E0872
-    verify check "$fixtures/core_i39_neg_const_negative.keel" 1 E0873
-    verify check "$fixtures/core_i39_neg_const_overflow.keel" 1 E0873
-    verify check "$fixtures/core_i39_neg_const_conflict.keel" 1 E0874
+    verify run "$fixtures/core_i39_pos_const_generics.kova" 0
+    verify check "$fixtures/core_i39_neg_const_param_type.kova" 1 E0870
+    verify check "$fixtures/core_i39_neg_const_arithmetic.kova" 1 E0871
+    verify check "$fixtures/core_i39_neg_const_nonconstant.kova" 1 E0872
+    verify check "$fixtures/core_i39_neg_const_negative.kova" 1 E0873
+    verify check "$fixtures/core_i39_neg_const_overflow.kova" 1 E0873
+    verify check "$fixtures/core_i39_neg_const_conflict.kova" 1 E0874
 }
 
 verify_issue40() {
     verify_enum_dyn_trait
-    verify run "$fixtures/core_i40_pos_dyn_trait.keel" 0
-    verify check "$fixtures/core_i40_neg_dyn_no_impl.keel" 1 E0880
-    verify check "$fixtures/core_i40_neg_dyn_missing_assoc.keel" 1 E0882
-    verify check "$fixtures/core_i40_neg_dyn_object_safety.keel" 1 E0884
-    verify check "$fixtures/core_i40_neg_dyn_empty.keel" 1 E0885
-    verify check "$fixtures/core_i40_neg_dyn_mutability.keel" 1 E0886
-    verify check "$fixtures/core_i40_neg_dyn_no_suspend.keel" 1 E0886
-    verify check "$fixtures/core_i40_neg_dyn_no_alloc.keel" 1 E0886
-    verify check "$fixtures/core_i40_neg_dyn_pure.keel" 1 E0886
+    verify run "$fixtures/core_i40_pos_dyn_trait.kova" 0
+    verify check "$fixtures/core_i40_neg_dyn_no_impl.kova" 1 E0880
+    verify check "$fixtures/core_i40_neg_dyn_missing_assoc.kova" 1 E0882
+    verify check "$fixtures/core_i40_neg_dyn_object_safety.kova" 1 E0884
+    verify check "$fixtures/core_i40_neg_dyn_empty.kova" 1 E0885
+    verify check "$fixtures/core_i40_neg_dyn_mutability.kova" 1 E0886
+    verify check "$fixtures/core_i40_neg_dyn_no_suspend.kova" 1 E0886
+    verify check "$fixtures/core_i40_neg_dyn_no_alloc.kova" 1 E0886
+    verify check "$fixtures/core_i40_neg_dyn_pure.kova" 1 E0886
 }
 
 verify_enum_dyn_trait() {
-    local source="$fixtures/enum_dyn_trait.keel"
-    local negative="$fixtures/enum_dyn_trait_neg.keel"
+    local source="$fixtures/enum_dyn_trait.kova"
+    local negative="$fixtures/enum_dyn_trait_neg.kova"
     local expected="$fixtures/enum_dyn_trait.stdout"
     local optimizer label status
 
@@ -457,25 +457,25 @@ verify_enum_dyn_trait() {
 }
 
 verify_issue41() {
-    verify run "$fixtures/core_i41_pos_patterns_guards.keel" 0
-    verify check "$fixtures/core_i41_neg_or_bindings.keel" 1 E0840
-    verify check "$fixtures/core_i41_neg_struct_field.keel" 1 E0841
-    verify check "$fixtures/core_i41_neg_slice_rest.keel" 1 E0842
-    verify check "$fixtures/core_i41_neg_byte_width.keel" 1 E0843
-    verify check "$fixtures/core_i41_neg_byte_subject.keel" 1 E0843
-    verify check "$fixtures/core_i41_neg_guard_move.keel" 1 E0845
-    verify check "$fixtures/core_i41_neg_guard_mutation.keel" 1 E0845
-    verify check "$fixtures/core_i41_neg_guard_exhaustiveness.keel" 1 E0846
-    verify check "$fixtures/core_i41_neg_unreachable_arm.keel" 1 E0847
+    verify run "$fixtures/core_i41_pos_patterns_guards.kova" 0
+    verify check "$fixtures/core_i41_neg_or_bindings.kova" 1 E0840
+    verify check "$fixtures/core_i41_neg_struct_field.kova" 1 E0841
+    verify check "$fixtures/core_i41_neg_slice_rest.kova" 1 E0842
+    verify check "$fixtures/core_i41_neg_byte_width.kova" 1 E0843
+    verify check "$fixtures/core_i41_neg_byte_subject.kova" 1 E0843
+    verify check "$fixtures/core_i41_neg_guard_move.kova" 1 E0845
+    verify check "$fixtures/core_i41_neg_guard_mutation.kova" 1 E0845
+    verify check "$fixtures/core_i41_neg_guard_exhaustiveness.kova" 1 E0846
+    verify check "$fixtures/core_i41_neg_unreachable_arm.kova" 1 E0847
 }
 
 verify_select() {
-    verify run "$fixtures/core_m2_pos_select.keel" 0
-    verify check "$fixtures/core_m2_neg_select_empty.keel" 1 E0850
-    verify check "$fixtures/core_m2_neg_select_channel.keel" 1 E0851
-    verify check "$fixtures/core_m2_neg_select_payload.keel" 1 E0852
-    verify check "$fixtures/core_m2_neg_select_tick.keel" 1 E0853
-    verify check "$fixtures/core_m2_neg_select_arm_types.keel" 1 E0854
+    verify run "$fixtures/core_m2_pos_select.kova" 0
+    verify check "$fixtures/core_m2_neg_select_empty.kova" 1 E0850
+    verify check "$fixtures/core_m2_neg_select_channel.kova" 1 E0851
+    verify check "$fixtures/core_m2_neg_select_payload.kova" 1 E0852
+    verify check "$fixtures/core_m2_neg_select_tick.kova" 1 E0853
+    verify check "$fixtures/core_m2_neg_select_arm_types.kova" 1 E0854
 }
 
 verify_format_roundtrip() {
@@ -490,7 +490,7 @@ verify_format_roundtrip() {
 
 verify_fmt() {
     local source label
-    local retired="$fixtures/neg_v1_legacy_error_union.keel"
+    local retired="$fixtures/neg_v1_legacy_error_union.kova"
     ((total += 1))
     if ! "$stage1" fmt --check "$retired" >fmt.stdout 2>fmt.stderr &&
         grep -Fq 'use `Result[T, E]`' fmt.stderr; then
@@ -501,13 +501,13 @@ verify_fmt() {
         ((failures += 1))
     fi
     mkdir -- formatter
-    for source in "$fixtures"/core_{m2,i39,i40}_*.keel \
-        "$fixtures/core_i7_pos_annotations_comptime.keel" \
-        "$fixtures/core_i38_pos_templates.keel" \
-        "$fixtures/core_i41_pos_patterns_guards.keel" \
-        "$fixtures/struct_field_defaults.keel" \
-        "$fixtures/generic_static_trait_call.keel" \
-        "$examples/backend_service/main.keel"; do
+    for source in "$fixtures"/core_{m2,i39,i40}_*.kova \
+        "$fixtures/core_i7_pos_annotations_comptime.kova" \
+        "$fixtures/core_i38_pos_templates.kova" \
+        "$fixtures/core_i41_pos_patterns_guards.kova" \
+        "$fixtures/struct_field_defaults.kova" \
+        "$fixtures/generic_static_trait_call.kova" \
+        "$examples/backend_service/main.kova"; do
         label="${source#"$root_dir"/}"
         ((total += 1))
         # Each fmt invocation parses both its input and the formatted output.
@@ -526,47 +526,47 @@ verify_struct_field_defaults_bmeta() {
     local package_dir=struct-defaults-bmeta
     local baseline changed_fingerprint
     mkdir -- "$package_dir"
-    cp -- "$fixture_dir/lib.keel" "$fixture_dir/main.keel" "$fixture_dir/neg_private.keel" "$package_dir/"
+    cp -- "$fixture_dir/lib.kova" "$fixture_dir/main.kova" "$fixture_dir/neg_private.kova" "$package_dir/"
 
     ((total += 1))
-    if emit_bmeta "$package_dir/lib.keel" "$package_dir/lib.bmeta" &&
+    if emit_bmeta "$package_dir/lib.kova" "$package_dir/lib.bmeta" &&
         grep -Fq '"name":"port","type":"i64","default":"5432"' "$package_dir/lib.bmeta" &&
         grep -Fq '"name":"tls","type":"bool","default":"false"' "$package_dir/lib.bmeta"; then
         ((passed_metadata += 1))
-        printf 'PASS check --emit-bmeta %s\n' "${fixture_dir#"$root_dir"/}/lib.keel"
+        printf 'PASS check --emit-bmeta %s\n' "${fixture_dir#"$root_dir"/}/lib.kova"
     else
-        printf 'FAIL check --emit-bmeta %s (default metadata missing)\n' "${fixture_dir#"$root_dir"/}/lib.keel" >&2
+        printf 'FAIL check --emit-bmeta %s (default metadata missing)\n' "${fixture_dir#"$root_dir"/}/lib.kova" >&2
         ((failures += 1))
         return
     fi
 
-    mv -- "$package_dir/lib.keel" "$package_dir/lib.source"
-    verify run "$package_dir/main.keel" 0 '' "$fixture_dir/main.stdout"
-    verify check "$package_dir/neg_private.keel" 1 E0212
+    mv -- "$package_dir/lib.kova" "$package_dir/lib.source"
+    verify run "$package_dir/main.kova" 0 '' "$fixture_dir/main.stdout"
+    verify check "$package_dir/neg_private.kova" 1 E0212
 
-    sed 's/pub port: i64 = 5432,/pub port: i64 = 5433,/' "$package_dir/lib.source" > "$package_dir/changed.keel"
-    if ! grep -Fxq '    pub port: i64 = 5433,' "$package_dir/changed.keel"; then
-        printf 'FAIL check --emit-bmeta %s (could not edit the public default)\n' "${fixture_dir#"$root_dir"/}/lib.keel" >&2
+    sed 's/pub port: i64 = 5432,/pub port: i64 = 5433,/' "$package_dir/lib.source" > "$package_dir/changed.kova"
+    if ! grep -Fxq '    pub port: i64 = 5433,' "$package_dir/changed.kova"; then
+        printf 'FAIL check --emit-bmeta %s (could not edit the public default)\n' "${fixture_dir#"$root_dir"/}/lib.kova" >&2
         ((failures += 1))
         return
     fi
     ((total += 1))
-    if ! emit_bmeta "$package_dir/changed.keel" "$package_dir/changed.bmeta"; then
-        printf 'FAIL check --emit-bmeta %s (changed default)\n' "${fixture_dir#"$root_dir"/}/lib.keel" >&2
+    if ! emit_bmeta "$package_dir/changed.kova" "$package_dir/changed.bmeta"; then
+        printf 'FAIL check --emit-bmeta %s (changed default)\n' "${fixture_dir#"$root_dir"/}/lib.kova" >&2
         ((failures += 1))
         return
     fi
     baseline=$(bmeta_fingerprint "$package_dir/lib.bmeta") || baseline=
     changed_fingerprint=$(bmeta_fingerprint "$package_dir/changed.bmeta") || changed_fingerprint=
     if [[ ! $baseline =~ ^[[:xdigit:]]{16}$ || ! $changed_fingerprint =~ ^[[:xdigit:]]{16}$ ]]; then
-        printf 'FAIL check --emit-bmeta %s (missing fingerprint)\n' "${fixture_dir#"$root_dir"/}/lib.keel" >&2
+        printf 'FAIL check --emit-bmeta %s (missing fingerprint)\n' "${fixture_dir#"$root_dir"/}/lib.kova" >&2
         ((failures += 1))
     elif [[ $baseline == "$changed_fingerprint" ]]; then
-        printf 'FAIL check --emit-bmeta %s (default edit kept fingerprint %s)\n' "${fixture_dir#"$root_dir"/}/lib.keel" "$baseline" >&2
+        printf 'FAIL check --emit-bmeta %s (default edit kept fingerprint %s)\n' "${fixture_dir#"$root_dir"/}/lib.kova" "$baseline" >&2
         ((failures += 1))
     else
         ((passed_metadata += 1))
-        printf 'PASS check --emit-bmeta %s (default edit changed fingerprint)\n' "${fixture_dir#"$root_dir"/}/lib.keel"
+        printf 'PASS check --emit-bmeta %s (default edit changed fingerprint)\n' "${fixture_dir#"$root_dir"/}/lib.kova"
     fi
 }
 
@@ -575,10 +575,10 @@ verify_struct_field_defaults_bmeta_forms() {
     local package_dir=struct-defaults-bmeta-forms
     local metadata="$package_dir/lib.bmeta" fingerprint
     mkdir -- "$package_dir"
-    cp -- "$fixture_dir/lib.keel" "$fixture_dir/main.keel" "$package_dir/"
+    cp -- "$fixture_dir/lib.kova" "$fixture_dir/main.kova" "$package_dir/"
 
     ((total += 1))
-    if emit_bmeta "$package_dir/lib.keel" "$metadata" &&
+    if emit_bmeta "$package_dir/lib.kova" "$metadata" &&
         grep -Fq '"name":"port","type":"i64","default":"5432"' "$metadata" &&
         grep -Fq '"name":"internal","type":"i64","default":"6543"' "$metadata" &&
         grep -Fq '"name":"computed_port","type":"i64","default":"5432"' "$metadata" &&
@@ -592,10 +592,10 @@ verify_struct_field_defaults_bmeta_forms() {
         grep -Fq '"name":"none","type":"Option[i64]","default":"None"' "$metadata"; then
         ((passed_metadata += 1))
         printf 'PASS check --emit-bmeta %s (const/enum/layout/cast/Option defaults)\n' \
-            "${fixture_dir#"$root_dir"/}/lib.keel"
+            "${fixture_dir#"$root_dir"/}/lib.kova"
     else
         printf 'FAIL check --emit-bmeta %s (default metadata mismatch)\n' \
-            "${fixture_dir#"$root_dir"/}/lib.keel" >&2
+            "${fixture_dir#"$root_dir"/}/lib.kova" >&2
         ((failures += 1))
         return
     fi
@@ -604,52 +604,52 @@ verify_struct_field_defaults_bmeta_forms() {
     ((total += 1))
     if [[ $fingerprint =~ ^[[:xdigit:]]{16}$ ]]; then
         ((passed_metadata += 1))
-        printf 'PASS check --emit-bmeta %s (fingerprint)\n' "${fixture_dir#"$root_dir"/}/lib.keel"
+        printf 'PASS check --emit-bmeta %s (fingerprint)\n' "${fixture_dir#"$root_dir"/}/lib.kova"
     else
-        printf 'FAIL check --emit-bmeta %s (missing fingerprint)\n' "${fixture_dir#"$root_dir"/}/lib.keel" >&2
+        printf 'FAIL check --emit-bmeta %s (missing fingerprint)\n' "${fixture_dir#"$root_dir"/}/lib.kova" >&2
         ((failures += 1))
     fi
 
-    rm -- "$package_dir/lib.keel"
-    verify run "$package_dir/main.keel" 0 '' "$fixture_dir/main.stdout"
+    rm -- "$package_dir/lib.kova"
+    verify run "$package_dir/main.kova" 0 '' "$fixture_dir/main.stdout"
 }
 
 verify_struct_field_defaults() {
-    verify run "$fixtures/struct_field_defaults.keel" 0
-    verify run "$fixtures/struct_field_defaults_generic.keel" 0
-    verify run "$fixtures/struct_field_defaults_forward_const.keel" 0
-    verify run "$fixtures/struct_field_defaults_wrapped.keel" 0
-    verify run "$fixtures/struct_field_defaults_result.keel" 0
-    verify run "$fixtures/struct_field_defaults_nested.keel" 0
-    verify run "$fixtures/struct_field_defaults_array.keel" 0
-    verify check "$fixtures/struct_field_defaults_neg.keel" 1 E0202
-    verify check "$fixtures/struct_field_defaults_neg_missing.keel" 1 E0202
-    verify check "$fixtures/struct_field_defaults_neg_impure.keel" 1 E0804
-    verify check "$fixtures/struct_field_defaults_neg_try.keel" 1 E0804
-    verify check "$fixtures/struct_field_defaults_neg_concat.keel" 1 E0804
-    verify check "$fixtures/struct_field_defaults_neg_divzero.keel" 1 E0804
-    verify check "$fixtures/struct_field_defaults_neg_divzero_const.keel" 1 E0804
-    verify check "$fixtures/struct_field_defaults_neg_divzero_expr.keel" 1 E0804
-    verify check "$fixtures/struct_field_defaults_neg_float_to_int.keel" 1 E0202
-    verify check "$fixtures/struct_field_defaults_cycle.keel" 1 E0804
-    verify check "$fixtures/struct_field_defaults_cycle_expr.keel" 1 E0804
+    verify run "$fixtures/struct_field_defaults.kova" 0
+    verify run "$fixtures/struct_field_defaults_generic.kova" 0
+    verify run "$fixtures/struct_field_defaults_forward_const.kova" 0
+    verify run "$fixtures/struct_field_defaults_wrapped.kova" 0
+    verify run "$fixtures/struct_field_defaults_result.kova" 0
+    verify run "$fixtures/struct_field_defaults_nested.kova" 0
+    verify run "$fixtures/struct_field_defaults_array.kova" 0
+    verify check "$fixtures/struct_field_defaults_neg.kova" 1 E0202
+    verify check "$fixtures/struct_field_defaults_neg_missing.kova" 1 E0202
+    verify check "$fixtures/struct_field_defaults_neg_impure.kova" 1 E0804
+    verify check "$fixtures/struct_field_defaults_neg_try.kova" 1 E0804
+    verify check "$fixtures/struct_field_defaults_neg_concat.kova" 1 E0804
+    verify check "$fixtures/struct_field_defaults_neg_divzero.kova" 1 E0804
+    verify check "$fixtures/struct_field_defaults_neg_divzero_const.kova" 1 E0804
+    verify check "$fixtures/struct_field_defaults_neg_divzero_expr.kova" 1 E0804
+    verify check "$fixtures/struct_field_defaults_neg_float_to_int.kova" 1 E0202
+    verify check "$fixtures/struct_field_defaults_cycle.kova" 1 E0804
+    verify check "$fixtures/struct_field_defaults_cycle_expr.kova" 1 E0804
 
     local fixture_dir="$fixtures/struct_field_defaults_cross_pkg"
-    verify run "$fixture_dir/main.keel" 0
-    verify check "$fixture_dir/neg_private.keel" 1 E0212
+    verify run "$fixture_dir/main.kova" 0
+    verify check "$fixture_dir/neg_private.kova" 1 E0212
     verify_struct_field_defaults_bmeta
     verify_struct_field_defaults_bmeta_forms
-    verify run "$fixtures/struct_field_defaults_bmeta_forms/main.keel" 0
-    verify run "$fixtures/struct_field_defaults_scope_cross_pkg/main.keel" 0
+    verify run "$fixtures/struct_field_defaults_bmeta_forms/main.kova" 0
+    verify run "$fixtures/struct_field_defaults_scope_cross_pkg/main.kova" 0
 
-    verify_stage1 run "$fixtures/struct_field_defaults_context.keel" 0
+    verify_stage1 run "$fixtures/struct_field_defaults_context.kova" 0
 
     ((total += 1))
-    if "$stage1" fmt --check "$fixtures/struct_field_defaults.keel" >fmt.stdout 2>fmt.stderr; then
+    if "$stage1" fmt --check "$fixtures/struct_field_defaults.kova" >fmt.stdout 2>fmt.stderr; then
         ((passed_fmt += 1))
-        printf 'PASS fmt --check %s\n' "${fixtures#"$root_dir"/}/struct_field_defaults.keel"
+        printf 'PASS fmt --check %s\n' "${fixtures#"$root_dir"/}/struct_field_defaults.kova"
     else
-        printf 'FAIL fmt --check %s\n' "${fixtures#"$root_dir"/}/struct_field_defaults.keel" >&2
+        printf 'FAIL fmt --check %s\n' "${fixtures#"$root_dir"/}/struct_field_defaults.kova" >&2
         cat -- fmt.stderr >&2
         ((failures += 1))
     fi
@@ -658,95 +658,95 @@ verify_struct_field_defaults() {
 verify_runtime() {
     local module runtime="$root_dir/tests/fixtures/runtime_vthread"
     for module in task sync io mem; do
-        verify check "$root_dir/std/$module/$module.keel" 0
+        verify check "$root_dir/std/$module/$module.kova" 0
     done
-    verify_stage1 check "$root_dir/std/fs/fs.keel" 0
-    verify run "$runtime/vthread_demo.keel" 0
-    verify_stage1 run "$runtime/std_runtime_demo.keel" 0
-    verify run "$runtime/legacy_spawn_arena.keel" 0
-    verify run "$root_dir/compiler/tests/native_spawn.keel" 0
-    verify run "$root_dir/compiler/tests/generic_channel.keel" 0
+    verify_stage1 check "$root_dir/std/fs/fs.kova" 0
+    verify run "$runtime/vthread_demo.kova" 0
+    verify_stage1 run "$runtime/std_runtime_demo.kova" 0
+    verify run "$runtime/legacy_spawn_arena.kova" 0
+    verify run "$root_dir/compiler/tests/native_spawn.kova" 0
+    verify run "$root_dir/compiler/tests/generic_channel.kova" 0
     mkdir -- external
-    cp -- "$fixtures/pos_context_mem.keel" external/context.keel
-    verify run external/context.keel 0
+    cp -- "$fixtures/pos_context_mem.kova" external/context.kova
+    verify run external/context.kova 0
 }
 
 verify_stdlib_batteries() {
-    verify_stage1 check "$root_dir/std/alloc/alloc.keel" 0
-    verify_stage1 check "$root_dir/std/bytes/bytes.keel" 0
+    verify_stage1 check "$root_dir/std/alloc/alloc.kova" 0
+    verify_stage1 check "$root_dir/std/bytes/bytes.kova" 0
     local civil_wire="$root_dir/tests/issues/085_civil_wire"
-    verify_stage1 test "$civil_wire/wire.keel" 0
-    verify_stage1 test "$civil_wire/wire.keel" 0 '' '' '' --sanitize=mem
-    verify_stage1 check "$civil_wire/compile_fail/copy_view.keel" 1 '' E0713
-    verify_stage1 check "$civil_wire/compile_fail/destroy_view_twice.keel" 1 '' E0208
-    verify_stage1 check "$root_dir/std/collections/collections.keel" 0
-    verify_stage1 check "$root_dir/std/http/http.keel" 0
-    verify_stage1 check "$root_dir/std/process/process.keel" 0
-    verify_stage1 check "$root_dir/std/rand/rand.keel" 0
-    verify_stage1 check "$root_dir/std/regex/regex.keel" 0
-    verify_stage1 check "$root_dir/std/signal/signal.keel" 0
-    verify_stage1 check "$root_dir/std/testing/testing.keel" 0
-    verify_stage1 check "$root_dir/std/tls/tls.keel" 0
-    verify_stage1 check "$root_dir/std/url/url.keel" 0
-    verify_stage1 check "$root_dir/std/uuid/uuid.keel" 0
+    verify_stage1 test "$civil_wire/wire.kova" 0
+    verify_stage1 test "$civil_wire/wire.kova" 0 '' '' '' --sanitize=mem
+    verify_stage1 check "$civil_wire/compile_fail/copy_view.kova" 1 '' E0713
+    verify_stage1 check "$civil_wire/compile_fail/destroy_view_twice.kova" 1 '' E0208
+    verify_stage1 check "$root_dir/std/collections/collections.kova" 0
+    verify_stage1 check "$root_dir/std/http/http.kova" 0
+    verify_stage1 check "$root_dir/std/process/process.kova" 0
+    verify_stage1 check "$root_dir/std/rand/rand.kova" 0
+    verify_stage1 check "$root_dir/std/regex/regex.kova" 0
+    verify_stage1 check "$root_dir/std/signal/signal.kova" 0
+    verify_stage1 check "$root_dir/std/testing/testing.kova" 0
+    verify_stage1 check "$root_dir/std/tls/tls.kova" 0
+    verify_stage1 check "$root_dir/std/url/url.kova" 0
+    verify_stage1 check "$root_dir/std/uuid/uuid.kova" 0
     local demo fixture
     for demo in std_ergonomics_demo std_core_backend_demo std_services_demo std_net_demo; do
         fixture="$root_dir/tests/fixtures/$demo"
-        verify_stage1 run "$fixture.keel" 0 "$fixture.stdout"
+        verify_stage1 run "$fixture.kova" 0 "$fixture.stdout"
     done
-    verify_stage1 run "$root_dir/tests/fixtures/std_resilience_demo.keel" 0
-    verify_stage1 run "$root_dir/tests/fixtures/std_sql_real_demo.keel" 0
-    verify_stage1 run "$root_dir/tests/fixtures/std_eco_demo.keel" 0
-    verify_stage1 run "$root_dir/tests/fixtures/std_http_prod_demo.keel" 0
-    verify_stage1 run "$root_dir/tests/fixtures/std_http_wire_demo.keel" 0
-    verify_stage1 run "$root_dir/tests/fixtures/std_os_crypto_time_demo.keel" 0
-    verify_stage1 run "$root_dir/tests/fixtures/std_json_typed_demo.keel" 0
-    verify_stage1 run "$root_dir/tests/fixtures/std_unique_resources_demo.keel" 0
-    verify_stage1 run "$root_dir/tests/fixtures/std_v02_integration_demo.keel" 0
-    verify_stage1 run "$root_dir/tests/fixtures/wg_lang_alloc_demo.keel" 0
-    verify_stage1 run "$root_dir/tests/fixtures/std_foundations_demo.keel" 0
-    verify_stage1 run "$root_dir/tests/fixtures/std_regex_url_os_demo.keel" 0
-    verify_stage1 run "$root_dir/tests/fixtures/std_t0_ergo_demo.keel" 0
-    verify_stage1 run "$root_dir/tests/fixtures/std_cli_pro_demo.keel" 0
-    verify_stage1 run "$root_dir/tests/fixtures/std_sync_col_demo.keel" 0
-    verify_stage1 run "$root_dir/tests/fixtures/std_http_sse_test_demo.keel" 0
-    verify_stage1 run "$root_dir/tests/fixtures/std_ux_core_demo.keel" 0
-    verify_stage1 run "$root_dir/tests/fixtures/std_ux_backend_demo.keel" 0
-    verify_stage1 run "$root_dir/std/std_test.keel" 0
+    verify_stage1 run "$root_dir/tests/fixtures/std_resilience_demo.kova" 0
+    verify_stage1 run "$root_dir/tests/fixtures/std_sql_real_demo.kova" 0
+    verify_stage1 run "$root_dir/tests/fixtures/std_eco_demo.kova" 0
+    verify_stage1 run "$root_dir/tests/fixtures/std_http_prod_demo.kova" 0
+    verify_stage1 run "$root_dir/tests/fixtures/std_http_wire_demo.kova" 0
+    verify_stage1 run "$root_dir/tests/fixtures/std_os_crypto_time_demo.kova" 0
+    verify_stage1 run "$root_dir/tests/fixtures/std_json_typed_demo.kova" 0
+    verify_stage1 run "$root_dir/tests/fixtures/std_unique_resources_demo.kova" 0
+    verify_stage1 run "$root_dir/tests/fixtures/std_v02_integration_demo.kova" 0
+    verify_stage1 run "$root_dir/tests/fixtures/wg_lang_alloc_demo.kova" 0
+    verify_stage1 run "$root_dir/tests/fixtures/std_foundations_demo.kova" 0
+    verify_stage1 run "$root_dir/tests/fixtures/std_regex_url_os_demo.kova" 0
+    verify_stage1 run "$root_dir/tests/fixtures/std_t0_ergo_demo.kova" 0
+    verify_stage1 run "$root_dir/tests/fixtures/std_cli_pro_demo.kova" 0
+    verify_stage1 run "$root_dir/tests/fixtures/std_sync_col_demo.kova" 0
+    verify_stage1 run "$root_dir/tests/fixtures/std_http_sse_test_demo.kova" 0
+    verify_stage1 run "$root_dir/tests/fixtures/std_ux_core_demo.kova" 0
+    verify_stage1 run "$root_dir/tests/fixtures/std_ux_backend_demo.kova" 0
+    verify_stage1 run "$root_dir/std/std_test.kova" 0
 }
 
 verify_cross_wave() {
-    verify_stage1 run "$root_dir/tests/fixtures/coro_stackless_demo.keel" 0
-    verify_stage1 check "$fixtures/coro_neg_with_err_suspend.keel" 1 E0220
-    verify_stage1 run "$fixtures/generic_static_trait_call.keel" 0
-    verify_stage1 check "$fixtures/generic_static_trait_neg.keel" 1 E0201
-    verify_stage1 run "$fixtures/std_flat_submodule_import.keel" 0
+    verify_stage1 run "$root_dir/tests/fixtures/coro_stackless_demo.kova" 0
+    verify_stage1 check "$fixtures/coro_neg_with_err_suspend.kova" 1 E0220
+    verify_stage1 run "$fixtures/generic_static_trait_call.kova" 0
+    verify_stage1 check "$fixtures/generic_static_trait_neg.kova" 1 E0201
+    verify_stage1 run "$fixtures/std_flat_submodule_import.kova" 0
 }
 
 verify_extension_imports() {
     local project="$work_dir/extension-imports"
-    local source="$project/x/probe/probe.keel"
+    local source="$project/x/probe/probe.kova"
     mkdir -p "$project/src" "$project/x/probe"
     cat > "$source" <<'KEEL'
 package x.probe
 pub struct ExtensionProbe { pub value: i64 }
 KEEL
-    cat > "$project/src/main.keel" <<'KEEL'
+    cat > "$project/src/main.kova" <<'KEEL'
 package app
 import x.probe.{ExtensionProbe}
 pub fn read_probe(probe: ExtensionProbe) -> i64 { return probe.value }
 KEEL
     # A nested source takes precedence over a flat source in the same root.
-    printf 'package x.probe\n' > "$project/x/probe.keel"
-    verify check "$project/src/main.keel" 0
-    mv "$source" "$project/x/probe.keel"
-    verify check "$project/src/main.keel" 0
+    printf 'package x.probe\n' > "$project/x/probe.kova"
+    verify check "$project/src/main.kova" 0
+    mv "$source" "$project/x/probe.kova"
+    verify check "$project/src/main.kova" 0
     # Keep the exported type available when only nested metadata is present.
-    "$stage1" check "$project/x/probe.keel" --emit-bmeta > "${source%.keel}.bmeta"
-    mv "$project/x/probe.keel" "$project/probe-source.keel"
-    verify check "$project/src/main.keel" 0
-    mv "${source%.keel}.bmeta" "$project/x/probe.bmeta"
-    verify check "$project/src/main.keel" 0
+    "$stage1" check "$project/x/probe.kova" --emit-bmeta > "${source%.kova}.bmeta"
+    mv "$project/x/probe.kova" "$project/probe-source.kova"
+    verify check "$project/src/main.kova" 0
+    mv "${source%.kova}.bmeta" "$project/x/probe.bmeta"
+    verify check "$project/src/main.kova" 0
 }
 
 verify_bundled_extension_imports() {
@@ -757,20 +757,20 @@ verify_bundled_extension_imports() {
     ln -s "$root_dir/std" "$bundle/std"
     ln -s "$build_dir" "$bundle/lib"
     local stage1="$bundle/bin/kova$suffix"
-    cat > "$bundle/x/bundle_probe/bundle_probe.keel" <<'KEEL'
+    cat > "$bundle/x/bundle_probe/bundle_probe.kova" <<'KEEL'
 package x.bundle_probe
 pub fn bundled_answer() -> i64 { return 42 }
 KEEL
-    printf '{name: "bundled_extension", version: "0.1.0"}\n' > "$project/keel.mod"
-    cat > "$project/src/main.keel" <<'KEEL'
+    printf 'Mod {name: "bundled_extension", version: "0.1.0"}\n' > "$project/mod.kova"
+    cat > "$project/src/main.kova" <<'KEEL'
 package bundled_extension
 import x.bundle_probe.{bundled_answer}
 pub fn main() -> i64 {
     return bundled_answer() - 42
 }
 KEEL
-    printf 'package x.bundle_probe\n' > "$caller/x/bundle_probe/bundle_probe.keel"
-    verify_stage1 check "$project/src/main.keel" 0
+    printf 'package x.bundle_probe\n' > "$caller/x/bundle_probe/bundle_probe.kova"
+    verify_stage1 check "$project/src/main.kova" 0
     cd "$project"
     verify_stage1 build "$project" 0
     cd "$caller"
@@ -781,19 +781,19 @@ KEEL
 verify_x_dependency() {
     local project="$work_dir/x-alias" dependency="$work_dir/x-dependency"
     mkdir -p "$project/src" "$dependency/src"
-    cat > "$project/keel.mod" <<'KEEL'
-{name: "x_alias", version: "0.1.0", deps: {x: {package: "x_dependency", path: "../x-dependency"}}}
+    cat > "$project/mod.kova" <<'KEEL'
+Mod {name: "x_alias", version: "0.1.0", deps: {x: {package: "x_dependency", path: "../x-dependency"}}}
 KEEL
-    printf '{name: "x_dependency", version: "0.1.0"}\n' > "$dependency/keel.mod"
-    cat > "$dependency/src/lib.keel" <<'KEEL'
+    printf 'Mod {name: "x_dependency", version: "0.1.0"}\n' > "$dependency/mod.kova"
+    cat > "$dependency/src/lib.kova" <<'KEEL'
 package x_dependency
 pub fn x_answer() -> i64 { return 42 }
 KEEL
-    cat > "$dependency/src/pg.keel" <<'KEEL'
+    cat > "$dependency/src/pg.kova" <<'KEEL'
 package x_dependency.pg
 pub fn x_pg_answer() -> i64 { return 42 }
 KEEL
-    cat > "$project/src/main.keel" <<'KEEL'
+    cat > "$project/src/main.kova" <<'KEEL'
 package x_alias
 import x
 import x.pg
@@ -835,7 +835,7 @@ verify_stage1_v02_case() {
         if ((status != 101)) || ! grep -Fxq -- "keel runtime trap: $expected" v02.stderr; then failed=1; fi
     elif ((status != 0)); then
         failed=1
-    elif [[ -f ${source%.keel}.stdout ]] && ! diff -u "${source%.keel}.stdout" v02.stdout; then
+    elif [[ -f ${source%.kova}.stdout ]] && ! diff -u "${source%.kova}.stdout" v02.stdout; then
         failed=1
     fi
     if ((failed)); then
@@ -852,18 +852,18 @@ verify_wa55_bmeta_closure() (
     local fixture="$fixtures/wa55_bmeta_closure"
     local package_dir=wa55-bmeta
     mkdir -- "$package_dir" || exit 1
-    "$stage1" check "$fixture/upstream.keel" --emit-bmeta > "$package_dir/upstream.bmeta" || exit 1
-    "$stage1" check "$fixture/upstream_changed.keel" --emit-bmeta > "$package_dir/changed.bmeta" || exit 1
+    "$stage1" check "$fixture/upstream.kova" --emit-bmeta > "$package_dir/upstream.bmeta" || exit 1
+    "$stage1" check "$fixture/upstream_changed.kova" --emit-bmeta > "$package_dir/changed.bmeta" || exit 1
     if ! cmp -s "$package_dir/upstream.bmeta" "$package_dir/changed.bmeta" ||
        ! cmp -s "$package_dir/upstream.comptime" "$package_dir/changed.comptime"; then
         printf '  Unreferenced private pure helper changed the metadata bytes\n' >&2
         exit 1
     fi
-    cp -- "$fixture/downstream.keel" "$fixture/leak.keel" "$package_dir/" || exit 1
+    cp -- "$fixture/downstream.kova" "$fixture/leak.kova" "$package_dir/" || exit 1
     cd -- "$package_dir" || exit 1
-    "$stage1" run downstream.keel >/dev/null 2>&1 || exit 1
+    "$stage1" run downstream.kova >/dev/null 2>&1 || exit 1
     local status=0
-    "$stage1" check leak.keel >leak.stdout 2>leak.stderr || status=$?
+    "$stage1" check leak.kova >leak.stdout 2>leak.stderr || status=$?
     if ((status != 1)) || [[ $(primary_diagnostic leak.stderr) != E0211 ]]; then
         printf '  Imported private comptime helper leaked into downstream scope\n' >&2
         exit 1
@@ -872,7 +872,7 @@ verify_wa55_bmeta_closure() (
 
 verify_wa55_kir_locs() (
     local package_dir=wa55-kir
-    local source="$fixtures/wa55_pos_comptime_bitwise.keel"
+    local source="$fixtures/wa55_pos_comptime_bitwise.kova"
     mkdir -- "$package_dir" || exit 1
     cd -- "$package_dir" || exit 1
     "$stage1" check "$source" --emit-kir=plain.kir || exit 1
@@ -888,20 +888,20 @@ verify_wb56_bmeta_composites() (
     local fixture="$fixtures/wb56_bmeta_composites"
     local package_dir=wb56-bmeta
     mkdir -- "$package_dir" || exit 1
-    cp -- "$fixture/upstream.keel" "$package_dir/producer.keel" || exit 1
-    "$stage1" check "$package_dir/producer.keel" --emit-bmeta > "$package_dir/wb56_producer.bmeta" || exit 1
-    "$stage1" check "$package_dir/producer.keel" --emit-bmeta > "$package_dir/wb56_producer_again.bmeta" || exit 1
+    cp -- "$fixture/upstream.kova" "$package_dir/producer.kova" || exit 1
+    "$stage1" check "$package_dir/producer.kova" --emit-bmeta > "$package_dir/wb56_producer.bmeta" || exit 1
+    "$stage1" check "$package_dir/producer.kova" --emit-bmeta > "$package_dir/wb56_producer_again.bmeta" || exit 1
     cmp -s "$package_dir/wb56_producer.bmeta" "$package_dir/wb56_producer_again.bmeta" || exit 1
     grep -q '"consts":\[' "$package_dir/wb56_producer.bmeta" || exit 1
     grep -q '"name":"WINDOWS"' "$package_dir/wb56_producer.bmeta" || exit 1
     grep -q '"name":"TABLE"' "$package_dir/wb56_producer.bmeta" || exit 1
-    cp -- "$fixture/downstream.keel" "$package_dir/" || exit 1
+    cp -- "$fixture/downstream.kova" "$package_dir/" || exit 1
     cd -- "$package_dir" || exit 1
-    "$stage1" run downstream.keel >/dev/null 2>&1 || exit 1
+    "$stage1" run downstream.kova >/dev/null 2>&1 || exit 1
 )
 
 verify_wb56_static_kir() (
-    local source="$fixtures/wb56_pos_comptime_static_kir.keel"
+    local source="$fixtures/wb56_pos_comptime_static_kir.kova"
     "$stage1" check "$source" --emit-kir=wb56-static.kir || exit 1
     grep -Fq '(struct IpPrefix addr=(scalar u32 3232235520) prefix=(scalar u8 8))' wb56-static.kir || exit 1
     grep -Fq 'ARRAY_LIT $array' wb56-static.kir || exit 1
@@ -910,105 +910,105 @@ verify_wb56_static_kir() (
 )
 
 verify_s1_sound_ergo_demo() {
-    local source="$root_dir/tests/fixtures/s1_sound_ergo_demo.keel" status=0 failed=0
+    local source="$root_dir/tests/fixtures/s1_sound_ergo_demo.kova" status=0 failed=0
     ((total += 1))
     "$stage1" run "$source" >demo.stdout 2>demo.stderr || status=$?
     if ((status != 0)); then
         failed=1
-    elif ! cmp -s "${source%.keel}.stdout" demo.stdout; then
+    elif ! cmp -s "${source%.kova}.stdout" demo.stdout; then
         printf '  Demo stdout differs from the fixture\n' >&2
-        diff -u -L Expected -L Stage-1 "${source%.keel}.stdout" demo.stdout >&2 || true
+        diff -u -L Expected -L Stage-1 "${source%.kova}.stdout" demo.stdout >&2 || true
         failed=1
     fi
     if ((failed)); then
-        printf 'FAIL Stage-1 run tests/fixtures/s1_sound_ergo_demo.keel (exit %d)\n' "$status" >&2
+        printf 'FAIL Stage-1 run tests/fixtures/s1_sound_ergo_demo.kova (exit %d)\n' "$status" >&2
         cat -- demo.stderr >&2
         ((failures += 1))
     else
         ((passed_stage1 += 1))
-        printf 'PASS Stage-1 run tests/fixtures/s1_sound_ergo_demo.keel\n'
+        printf 'PASS Stage-1 run tests/fixtures/s1_sound_ergo_demo.kova\n'
     fi
 }
 
 verify_s1_sound_ergo() {
-    verify_stage1_v02_case run s1_pos_mut_self_persists.keel
-    verify_stage1_v02_case check s1_neg_mut_self_immutable.keel E0203
-    verify_stage1_v02_case check s1_neg_dyn_ref_immutable.keel E0886
-    verify_stage1_v02_case check s1_neg_closure_unique_leak.keel E0709
-    verify_stage1_v02_case check s1_neg_closure_unhandled_result.keel E0711
-    verify_stage1_v02_case check s1_neg_closure_capture_mutation.keel E0203
-    verify_stage1_v02_case check s1_neg_closure_param_uninferrable.keel E0202
-    verify_stage1_v02_case run s1_pos_for_in_slice_array.keel
-    verify_stage1_v02_case run s1_pos_while_let.keel
-    verify_stage1_v02_case run s1_pos_struct_shorthand.keel
-    verify_stage1_v02_case run s1_pos_open_ranges.keel
-    verify_stage1_v02_case run s1_pos_postfix_try.keel
-    verify_stage1_v02_case run s1_pos_builtin_methods.keel
-    verify_stage1_v02_case run s1_pos_assert_eq_eprintln.keel
-    verify_stage1_v02_case run s1_pos_derive_json_wide.keel
+    verify_stage1_v02_case run s1_pos_mut_self_persists.kova
+    verify_stage1_v02_case check s1_neg_mut_self_immutable.kova E0203
+    verify_stage1_v02_case check s1_neg_dyn_ref_immutable.kova E0886
+    verify_stage1_v02_case check s1_neg_closure_unique_leak.kova E0709
+    verify_stage1_v02_case check s1_neg_closure_unhandled_result.kova E0711
+    verify_stage1_v02_case check s1_neg_closure_capture_mutation.kova E0203
+    verify_stage1_v02_case check s1_neg_closure_param_uninferrable.kova E0202
+    verify_stage1_v02_case run s1_pos_for_in_slice_array.kova
+    verify_stage1_v02_case run s1_pos_while_let.kova
+    verify_stage1_v02_case run s1_pos_struct_shorthand.kova
+    verify_stage1_v02_case run s1_pos_open_ranges.kova
+    verify_stage1_v02_case run s1_pos_postfix_try.kova
+    verify_stage1_v02_case run s1_pos_builtin_methods.kova
+    verify_stage1_v02_case run s1_pos_assert_eq_eprintln.kova
+    verify_stage1_v02_case run s1_pos_derive_json_wide.kova
     verify_s1_sound_ergo_demo
 }
 
 verify_stage1_v02() {
-    verify_stage1_v02_case run lang1_slicing_intrinsics.keel
-    verify_stage1_v02_case run v02_neg_string_slice_bounds.keel 'slice range out of bounds'
-    verify_stage1_v02_case run v02_neg_string_slice_utf8.keel 'slice range is not on UTF-8 character boundary'
-    verify_stage1_v02_case run v02_neg_array_slice_bounds.keel 'slice range out of bounds'
-    verify_stage1_v02_case run v02_neg_slice_reversed.keel 'slice range out of bounds'
-    verify_stage1_v02_case run v02_neg_vec_iter_get_bounds.keel 'Vec index out of bounds'
-    verify_stage1_v02_case run v02_neg_map_iter_get_bounds.keel 'HashMap index out of bounds'
-    verify_stage1_v02_case check v02_neg_array_slice_escape.keel E0707
-    verify_stage1_v02_case check v02_neg_typed_access_unsafe.keel E0223
-    verify_stage1_v02_case run v02_neg_typed_allocation_size.keel 'typed allocation size out of range'
-    verify_stage1_v02_case run lang3_closures_sugar.keel
-    verify_stage1_v02_case run v02_neg_assert.keel 'assertion failed'
-    verify_stage1_v02_case run v02_neg_assert_msg.keel 'invalid number: 42'
-    verify_stage1_v02_case check v02_neg_try_conversion.keel E0202
-    verify_stage1_v02_case check v02_neg_closure_conflicting_returns.keel E0202
-    verify_stage1_v02_case check v02_neg_index_immutable.keel E0203
-    verify_stage1_v02_case check v02_neg_iter_destructure.keel E0202
-    verify_stage1_v02_case check v02_neg_capturing_callback.keel E0729
-    verify_stage1_v02_case check v02_neg_closure_arena_escape.keel E0707
-    verify_stage1_v02_case check v02_neg_indexed_vec_closure_escape.keel E0707
-    verify_stage1_v02_case check v02_neg_indexed_slice_closure_escape.keel E0707
-    verify_stage1_v02_case check v02_neg_method_receiver_closure_escape.keel E0707
-    verify_stage1_v02_case check v02_neg_method_push_closure_escape.keel E0707
-    verify_stage1_v02_case run v02_pos_closure_arena_placement.keel
-    verify_stage1_v02_case run lang2_derive_macros.keel
-    verify_stage1_v02_case check v02_neg_derive_display_trait.keel E0827
-    verify_stage1_v02_case check v02_neg_derive_json_field.keel E0827
-    verify_stage1_v02_case check v02_neg_derive_generic.keel E0827
-    verify_stage1_v02_case run wa55_pos_comptime_bitwise.keel
-    verify_stage1_v02_case check wa55_neg_comptime_shift_width.keel E0813
-    verify_stage1_v02_case check wa55_neg_comptime_shift_negative.keel E0813
-    verify_stage1_v02_case check wa55_neg_comptime_shift_u32.keel E0813
-    verify_stage1_v02_case check wa55_neg_comptime_depth.keel E0813
-    verify_stage1_v02_case check wa55_neg_comptime_private_noncomptime.keel E0811
-    verify_stage1_v02_case run wb56_pos_comptime_result_struct.keel
-    verify_stage1_v02_case run wb56_pos_comptime_crc_table.keel
-    verify_stage1_v02_case run wb56_pos_comptime_composites.keel
-    verify_stage1_v02_case check wb56_neg_comptime_unique.keel E0811
-    verify_stage1_v02_case check wb56_neg_comptime_view.keel E0811
-    verify_stage1_v02_case check wb56_neg_comptime_new.keel E0812
-    verify_stage1_v02_case check wb56_neg_comptime_ref.keel E0812
-    verify_stage1_v02_case check wb56_neg_comptime_quota.keel E0813
-    verify_stage1_v02_case check wb56_neg_comptime_index_bounds.keel E0813
-    verify_stage1_v02_case check wb56_neg_comptime_err.keel E0814
-    verify_stage1_v02_case run wb56_pos_comptime_static_kir.keel
-    verify_stage1_v02_case run wg_pos_multi_tuples.keel
-    verify_stage1_v02_case check wg_neg_tuple_bounds.keel E0201
-    verify_stage1_v02_case check wg_neg_tuple_arity.keel E0202
-    verify_stage1_v02_case run wg_pos_annotation_option_field.keel
-    verify_stage1_v02_case check wg_neg_annotation_option_type.keel E0803
-    verify_stage1_v02_case run wg_pos_no_alloc_clean.keel
-    verify_stage1_v02_case check wg_neg_no_alloc_violation.keel E0219
-    verify_stage1_v02_case check wg_neg_no_alloc_new.keel E0219
-    verify_stage1_v02_case check wg_neg_no_alloc_concat.keel E0219
-    verify_stage1_v02_case check wg_neg_no_alloc_typed_alloc.keel E0219
-    verify_stage1_v02_case check wg_neg_no_suspend_violation.keel E0220
-    verify_stage1_v02_case run wg_pos_unique_handle.keel
-    verify_stage1_v02_case check wg_neg_unique_forget_close.keel E0709
-    verify_stage1_v02_case check wg_neg_unique_use_after_close.keel E0208
+    verify_stage1_v02_case run lang1_slicing_intrinsics.kova
+    verify_stage1_v02_case run v02_neg_string_slice_bounds.kova 'slice range out of bounds'
+    verify_stage1_v02_case run v02_neg_string_slice_utf8.kova 'slice range is not on UTF-8 character boundary'
+    verify_stage1_v02_case run v02_neg_array_slice_bounds.kova 'slice range out of bounds'
+    verify_stage1_v02_case run v02_neg_slice_reversed.kova 'slice range out of bounds'
+    verify_stage1_v02_case run v02_neg_vec_iter_get_bounds.kova 'Vec index out of bounds'
+    verify_stage1_v02_case run v02_neg_map_iter_get_bounds.kova 'HashMap index out of bounds'
+    verify_stage1_v02_case check v02_neg_array_slice_escape.kova E0707
+    verify_stage1_v02_case check v02_neg_typed_access_unsafe.kova E0223
+    verify_stage1_v02_case run v02_neg_typed_allocation_size.kova 'typed allocation size out of range'
+    verify_stage1_v02_case run lang3_closures_sugar.kova
+    verify_stage1_v02_case run v02_neg_assert.kova 'assertion failed'
+    verify_stage1_v02_case run v02_neg_assert_msg.kova 'invalid number: 42'
+    verify_stage1_v02_case check v02_neg_try_conversion.kova E0202
+    verify_stage1_v02_case check v02_neg_closure_conflicting_returns.kova E0202
+    verify_stage1_v02_case check v02_neg_index_immutable.kova E0203
+    verify_stage1_v02_case check v02_neg_iter_destructure.kova E0202
+    verify_stage1_v02_case check v02_neg_capturing_callback.kova E0729
+    verify_stage1_v02_case check v02_neg_closure_arena_escape.kova E0707
+    verify_stage1_v02_case check v02_neg_indexed_vec_closure_escape.kova E0707
+    verify_stage1_v02_case check v02_neg_indexed_slice_closure_escape.kova E0707
+    verify_stage1_v02_case check v02_neg_method_receiver_closure_escape.kova E0707
+    verify_stage1_v02_case check v02_neg_method_push_closure_escape.kova E0707
+    verify_stage1_v02_case run v02_pos_closure_arena_placement.kova
+    verify_stage1_v02_case run lang2_derive_macros.kova
+    verify_stage1_v02_case check v02_neg_derive_display_trait.kova E0827
+    verify_stage1_v02_case check v02_neg_derive_json_field.kova E0827
+    verify_stage1_v02_case check v02_neg_derive_generic.kova E0827
+    verify_stage1_v02_case run wa55_pos_comptime_bitwise.kova
+    verify_stage1_v02_case check wa55_neg_comptime_shift_width.kova E0813
+    verify_stage1_v02_case check wa55_neg_comptime_shift_negative.kova E0813
+    verify_stage1_v02_case check wa55_neg_comptime_shift_u32.kova E0813
+    verify_stage1_v02_case check wa55_neg_comptime_depth.kova E0813
+    verify_stage1_v02_case check wa55_neg_comptime_private_noncomptime.kova E0811
+    verify_stage1_v02_case run wb56_pos_comptime_result_struct.kova
+    verify_stage1_v02_case run wb56_pos_comptime_crc_table.kova
+    verify_stage1_v02_case run wb56_pos_comptime_composites.kova
+    verify_stage1_v02_case check wb56_neg_comptime_unique.kova E0811
+    verify_stage1_v02_case check wb56_neg_comptime_view.kova E0811
+    verify_stage1_v02_case check wb56_neg_comptime_new.kova E0812
+    verify_stage1_v02_case check wb56_neg_comptime_ref.kova E0812
+    verify_stage1_v02_case check wb56_neg_comptime_quota.kova E0813
+    verify_stage1_v02_case check wb56_neg_comptime_index_bounds.kova E0813
+    verify_stage1_v02_case check wb56_neg_comptime_err.kova E0814
+    verify_stage1_v02_case run wb56_pos_comptime_static_kir.kova
+    verify_stage1_v02_case run wg_pos_multi_tuples.kova
+    verify_stage1_v02_case check wg_neg_tuple_bounds.kova E0201
+    verify_stage1_v02_case check wg_neg_tuple_arity.kova E0202
+    verify_stage1_v02_case run wg_pos_annotation_option_field.kova
+    verify_stage1_v02_case check wg_neg_annotation_option_type.kova E0803
+    verify_stage1_v02_case run wg_pos_no_alloc_clean.kova
+    verify_stage1_v02_case check wg_neg_no_alloc_violation.kova E0219
+    verify_stage1_v02_case check wg_neg_no_alloc_new.kova E0219
+    verify_stage1_v02_case check wg_neg_no_alloc_concat.kova E0219
+    verify_stage1_v02_case check wg_neg_no_alloc_typed_alloc.kova E0219
+    verify_stage1_v02_case check wg_neg_no_suspend_violation.kova E0220
+    verify_stage1_v02_case run wg_pos_unique_handle.kova
+    verify_stage1_v02_case check wg_neg_unique_forget_close.kova E0709
+    verify_stage1_v02_case check wg_neg_unique_use_after_close.kova E0208
 
     ((total += 1))
     if verify_wa55_bmeta_closure; then
@@ -1043,7 +1043,7 @@ verify_stage1_v02() {
 }
 
 verify_we57_native_kir() (
-    local source="$fixtures/we57_pos_native_arrays.keel"
+    local source="$fixtures/we57_pos_native_arrays.kova"
     local kir=we57-native.kir
     "$stage1" check "$source" --emit-kir="$kir" >/dev/null 2>&1 || exit 1
     grep -q 'ARRAY_LIT ' "$kir" || exit 1
@@ -1056,16 +1056,16 @@ verify_we57_native_kir() (
 )
 
 verify_we57() {
-    verify_stage1_v02_case run we57_pos_native_arrays.keel
-    verify_stage1_v02_case check we57_neg_array_const_oob.keel E0202
-    verify_stage1_v02_case run we57_neg_array_dynamic_oob.keel 'fixed array index is out of bounds'
+    verify_stage1_v02_case run we57_pos_native_arrays.kova
+    verify_stage1_v02_case check we57_neg_array_const_oob.kova E0202
+    verify_stage1_v02_case run we57_neg_array_dynamic_oob.kova 'fixed array index is out of bounds'
 
-    verify_stage1_v02_case run we57_pos_meta_fields_variants.keel
-    verify_stage1_v02_case run we57_pos_meta_builder.keel
-    verify_stage1_v02_case check we57_neg_builder_missing_field.keel E0816
-    verify_stage1_v02_case check we57_neg_meta_non_struct.keel E0815
+    verify_stage1_v02_case run we57_pos_meta_fields_variants.kova
+    verify_stage1_v02_case run we57_pos_meta_builder.kova
+    verify_stage1_v02_case check we57_neg_builder_missing_field.kova E0816
+    verify_stage1_v02_case check we57_neg_meta_non_struct.kova E0815
 
-    verify_stage1 run "$root_dir/tests/fixtures/table_row_meta_demo.keel" 0
+    verify_stage1 run "$root_dir/tests/fixtures/table_row_meta_demo.kova" 0
 
     ((total += 1))
     if verify_we57_native_kir; then
@@ -1077,59 +1077,59 @@ verify_we57() {
 }
 
 verify_wf() {
-    verify_stage1_v02_case check wf_neg_mut_self_nested_immut.keel E0203
-    verify_stage1_v02_case run wf_pos_mut_self_nested.keel
-    verify_stage1_v02_case run wf_pos_comptime_for_zero_trip.keel
-    verify_stage1_v02_case run wf_pos_builder_comptime_for.keel
-    verify_stage1_v02_case check wf_neg_builder_conditional_init.keel E0816
-    verify_stage1_v02_case run wf_pos_comptime_p2.keel
-    verify_stage1_v02_case run wf_pos_derive_json_usize.keel
+    verify_stage1_v02_case check wf_neg_mut_self_nested_immut.kova E0203
+    verify_stage1_v02_case run wf_pos_mut_self_nested.kova
+    verify_stage1_v02_case run wf_pos_comptime_for_zero_trip.kova
+    verify_stage1_v02_case run wf_pos_builder_comptime_for.kova
+    verify_stage1_v02_case check wf_neg_builder_conditional_init.kova E0816
+    verify_stage1_v02_case run wf_pos_comptime_p2.kova
+    verify_stage1_v02_case run wf_pos_derive_json_usize.kova
 }
 
 verify_mgr() {
-    verify_stage1 run "$root_dir/tests/fixtures/custom_managers_demo.keel" 0
-    verify_stage1 run "$fixtures/wg2_mgr_pos_quota.keel" 0
-    verify_stage1 run "$fixtures/wg2_mgr_pos_pool.keel" 0
-    verify_stage1 run "$fixtures/wg2_mgr_pos_task_limit.keel" 0
-    verify_stage1 run "$fixtures/wg2_mgr_pos_err_isolate.keel" 0
-    verify_stage1 run "$fixtures/wg2_mgr_pos_composite.keel" 0
-    verify_stage1_v02_case run wg2_mgr_trap_strict_propagates.keel 'fatal via strict manager'
-    verify_stage1 check "$fixtures/wg2_mgr_neg_not_a_manager.keel" 1 E0733
-    verify_stage1 check "$fixtures/wg2_mgr_neg_mem_not_manager.keel" 1 E0202
-    verify_stage1 check "$fixtures/wg2_mgr_neg_task_not_manager.keel" 1 E0202
-    verify_stage1 check "$fixtures/wg2_mgr_neg_err_not_manager.keel" 1 E0202
+    verify_stage1 run "$root_dir/tests/fixtures/custom_managers_demo.kova" 0
+    verify_stage1 run "$fixtures/wg2_mgr_pos_quota.kova" 0
+    verify_stage1 run "$fixtures/wg2_mgr_pos_pool.kova" 0
+    verify_stage1 run "$fixtures/wg2_mgr_pos_task_limit.kova" 0
+    verify_stage1 run "$fixtures/wg2_mgr_pos_err_isolate.kova" 0
+    verify_stage1 run "$fixtures/wg2_mgr_pos_composite.kova" 0
+    verify_stage1_v02_case run wg2_mgr_trap_strict_propagates.kova 'fatal via strict manager'
+    verify_stage1 check "$fixtures/wg2_mgr_neg_not_a_manager.kova" 1 E0733
+    verify_stage1 check "$fixtures/wg2_mgr_neg_mem_not_manager.kova" 1 E0202
+    verify_stage1 check "$fixtures/wg2_mgr_neg_task_not_manager.kova" 1 E0202
+    verify_stage1 check "$fixtures/wg2_mgr_neg_err_not_manager.kova" 1 E0202
 }
 
 verify_wfix_d() {
-    verify_stage1_v02_case run wfixd_pos_short_circuit_rhs.keel
-    verify_stage1_v02_case check wfixd_neg_with_err_return.keel E0202
-    verify_stage1_v02_case run wfixd_pos_with_err_nested_capture.keel
-    verify_stage1_v02_case check wfixd_neg_annotation_option_err.keel E0803
+    verify_stage1_v02_case run wfixd_pos_short_circuit_rhs.kova
+    verify_stage1_v02_case check wfixd_neg_with_err_return.kova E0202
+    verify_stage1_v02_case run wfixd_pos_with_err_nested_capture.kova
+    verify_stage1_v02_case check wfixd_neg_annotation_option_err.kova E0803
 }
 
 verify_v1() {
     local source name code
     for source in \
-        "$fixtures"/v1_p0_s1_*.keel \
-        "$fixtures"/v1_p1_s1_*.keel \
-        "$fixtures"/v1_p1_std_*.keel \
-        "$fixtures"/v1_p1_bmeta_*.keel \
-        "$fixtures"/v1_hardening_s1_*.keel \
-        "$fixtures/v1_p0_s0_enum_snapshot.keel" \
-        "$fixtures/v1_p0_s0_mvs.keel" \
-        "$root_dir/tests/fixtures/v1_spring_aop_replacement.keel"; do
+        "$fixtures"/v1_p0_s1_*.kova \
+        "$fixtures"/v1_p1_s1_*.kova \
+        "$fixtures"/v1_p1_std_*.kova \
+        "$fixtures"/v1_p1_bmeta_*.kova \
+        "$fixtures"/v1_hardening_s1_*.kova \
+        "$fixtures/v1_p0_s0_enum_snapshot.kova" \
+        "$fixtures/v1_p0_s0_mvs.kova" \
+        "$root_dir/tests/fixtures/v1_spring_aop_replacement.kova"; do
         name=${source##*/}
         case "$name" in
-            v1_hardening_s1_bounded_containers.keel)
+            v1_hardening_s1_bounded_containers.kova)
                 verify run "$source" 0
                 continue
                 ;;
-            v1_hardening_s1_bounded_containers*_e[0-9][0-9][0-9][0-9].keel)
-                code=${name%.keel}
+            v1_hardening_s1_bounded_containers*_e[0-9][0-9][0-9][0-9].kova)
+                code=${name%.kova}
                 verify check "$source" 1 "E${code##*_e}" '' '' true
                 continue
                 ;;
-            v1_hardening_s1_effects_bmeta.keel)
+            v1_hardening_s1_effects_bmeta.kova)
                 ((total += 1))
                 if emit_bmeta "$source" v1-effects.bmeta &&
                     grep -Fq '"effect_mask":7' v1-effects.bmeta; then
@@ -1141,29 +1141,29 @@ verify_v1() {
                 fi
                 continue
                 ;;
-            v1_hardening_s1_*_e[0-9][0-9][0-9][0-9].keel)
-                code=${name%.keel}
+            v1_hardening_s1_*_e[0-9][0-9][0-9][0-9].kova)
+                code=${name%.kova}
                 code=$(printf '%s' "${code##*_}" | tr e E)
                 ;;
-            v1_p0_s1_neg_ref_storage.keel) code=E0901 ;;
-            v1_p0_s1_neg_frozen_write.keel|v1_p0_s1_neg_ref_upgrade.keel) code=E0902 ;;
-            v1_p0_s1_neg_downgrade.keel|v1_p1_s1_isolate_tempro_neg.keel) code=E0903 ;;
-            v1_p0_s1_neg_pinned.keel) code=E0904 ;;
-            v1_p0_s1_neg_buffer_escape.keel|v1_p0_s1_neg_evacuate_reference.keel|\
-            v1_p0_s1_neg_mode_crossing.keel|v1_p0_s1_neg_spawn_result.keel) code=E0905 ;;
-            v1_p0_s1_neg_slice_storage.keel) code=E0906 ;;
-            v1_p0_s1_neg_arena_error.keel) code=E0907 ;;
-            v1_p0_s1_neg_cross_island.keel|v1_p0_s1_neg_cross_write.keel|\
-            v1_p0_s1_neg_parallel_allocation.keel|v1_p0_s1_neg_spawn_capture.keel) code=E0908 ;;
-            v1_p0_s1_neg_overlap.keel) code=E0909 ;;
-            v1_p1_s1_using_neg.keel) code=E0910 ;;
-            v1_p1_s1_isolate_crossing_neg.keel|v1_p1_s1_isolate_mut_neg.keel) code=E0911 ;;
-            v1_p1_s1_error_manager_neg.keel) code=E0912 ;;
-            v1_p1_s1_generic_bound_neg.keel) code=E0913 ;;
-            v1_p1_s1_effects_header_neg.keel|v1_p1_s1_effects_of_neg.keel) code=E0914 ;;
-            v1_p1_s1_meta_fields_neg.keel) code=E0915 ;;
+            v1_p0_s1_neg_ref_storage.kova) code=E0901 ;;
+            v1_p0_s1_neg_frozen_write.kova|v1_p0_s1_neg_ref_upgrade.kova) code=E0902 ;;
+            v1_p0_s1_neg_downgrade.kova|v1_p1_s1_isolate_tempro_neg.kova) code=E0903 ;;
+            v1_p0_s1_neg_pinned.kova) code=E0904 ;;
+            v1_p0_s1_neg_buffer_escape.kova|v1_p0_s1_neg_evacuate_reference.kova|\
+            v1_p0_s1_neg_mode_crossing.kova|v1_p0_s1_neg_spawn_result.kova) code=E0905 ;;
+            v1_p0_s1_neg_slice_storage.kova) code=E0906 ;;
+            v1_p0_s1_neg_arena_error.kova) code=E0907 ;;
+            v1_p0_s1_neg_cross_island.kova|v1_p0_s1_neg_cross_write.kova|\
+            v1_p0_s1_neg_parallel_allocation.kova|v1_p0_s1_neg_spawn_capture.kova) code=E0908 ;;
+            v1_p0_s1_neg_overlap.kova) code=E0909 ;;
+            v1_p1_s1_using_neg.kova) code=E0910 ;;
+            v1_p1_s1_isolate_crossing_neg.kova|v1_p1_s1_isolate_mut_neg.kova) code=E0911 ;;
+            v1_p1_s1_error_manager_neg.kova) code=E0912 ;;
+            v1_p1_s1_generic_bound_neg.kova) code=E0913 ;;
+            v1_p1_s1_effects_header_neg.kova|v1_p1_s1_effects_of_neg.kova) code=E0914 ;;
+            v1_p1_s1_meta_fields_neg.kova) code=E0915 ;;
             *)
-                if [[ -f ${source%.keel}.stdout ]]; then
+                if [[ -f ${source%.kova}.stdout ]]; then
                     verify_stage1 run "$source" 0
                 else
                     printf 'FAIL v1 fixture %s has no expected stdout or diagnostic\n' "$name" >&2
@@ -1219,30 +1219,30 @@ fi
 
 if [[ $gate == all ]]; then
     positives=(
-        "$fixtures"/pos_*.keel
-        "$fixtures"/pos_*/main.keel
-        "$examples"/*.keel
-        "$examples/multifile_app/main.keel"
-        "$root_dir"/tests/pass/*.keel
+        "$fixtures"/pos_*.kova
+        "$fixtures"/pos_*/main.kova
+        "$examples"/*.kova
+        "$examples/multifile_app/main.kova"
+        "$root_dir"/tests/pass/*.kova
     )
 else
     positives=(
-        "$fixtures/pos_import_diamond/main.keel"
-        "$fixtures/pos_structs.keel"
-        "$fixtures/pos_enum_match.keel"
-        "$examples/hello.keel"
-        "$examples/ffi_demo.keel"
-        "$examples/test_suite_demo.keel"
+        "$fixtures/pos_import_diamond/main.kova"
+        "$fixtures/pos_structs.kova"
+        "$fixtures/pos_enum_match.kova"
+        "$examples/hello.kova"
+        "$examples/ffi_demo.kova"
+        "$examples/test_suite_demo.kova"
     )
 fi
 
 for source in "${positives[@]}"; do
     case "$source" in
-        "$examples/test_suite_demo.keel") verify test "$source" 0 ;;
+        "$examples/test_suite_demo.kova") verify test "$source" 0 ;;
         *) verify run "$source" 0 ;;
     esac
 done
-verify_stage1 run "$examples/backend_service/main.keel" 0
+verify_stage1 run "$examples/backend_service/main.kova" 0
 
 if [[ $gate == all ]]; then
     verify_core
@@ -1255,40 +1255,40 @@ if [[ $gate == all ]]; then
     verify_struct_field_defaults
     verify_wfix_d
     verify_v1
-    verify check "$fixtures/rfc2_pos_lazy_type.keel" 0
-    verify check "$fixtures/rfc2_neg_lazy_type.keel" 1 E0920
-    verify run "$fixtures/rfc2_context_identity.keel" 0
-    verify check "$root_dir/tests/fail/bad_syntax.keel" 1 E0120
-    verify check "$root_dir/tests/fail/move_and_pure.keel" 1 E0209
-    verify check "$root_dir/tests/fail/unhandled_result.keel" 1 E0203
+    verify check "$fixtures/rfc2_pos_lazy_type.kova" 0
+    verify check "$fixtures/rfc2_neg_lazy_type.kova" 1 E0920
+    verify run "$fixtures/rfc2_context_identity.kova" 0
+    verify check "$root_dir/tests/fail/bad_syntax.kova" 1 E0120
+    verify check "$root_dir/tests/fail/move_and_pure.kova" 1 E0209
+    verify check "$root_dir/tests/fail/unhandled_result.kova" 1 E0203
 fi
 
-verify check "$fixtures/neg_import_cycle/a.keel" 1 E0150
-for source in "$fixtures"/neg_*.keel; do
+verify check "$fixtures/neg_import_cycle/a.kova" 1 E0150
+for source in "$fixtures"/neg_*.kova; do
     case "${source##*/}" in
-        neg_v1_gen.keel|neg_v1_yield.keel|neg_v1_yield_type.keel) verify check "$source" 1 E0860 ;;
-        neg_v1_unbound_generic.keel|neg_v1_unbound_none.keel) verify check "$source" 1 E0202 ;;
-        neg_v1_derive_copy_from.keel) verify check "$source" 1 E0827 ;;
-        neg_v1_derive_cli.keel) verify check "$source" 1 E0827 ;;
-        neg_v1_arg.keel|neg_v1_cli.keel|neg_v1_config.keel) verify check "$source" 1 E0800 ;;
-        neg_v1_unroll.keel|neg_v1_simd.keel|neg_v1_prefetch.keel|neg_v1_multiversion.keel)
+        neg_v1_gen.kova|neg_v1_yield.kova|neg_v1_yield_type.kova) verify check "$source" 1 E0860 ;;
+        neg_v1_unbound_generic.kova|neg_v1_unbound_none.kova) verify check "$source" 1 E0202 ;;
+        neg_v1_derive_copy_from.kova) verify check "$source" 1 E0827 ;;
+        neg_v1_derive_cli.kova) verify check "$source" 1 E0827 ;;
+        neg_v1_arg.kova|neg_v1_cli.kova|neg_v1_config.kova) verify check "$source" 1 E0800 ;;
+        neg_v1_unroll.kova|neg_v1_simd.kova|neg_v1_prefetch.kova|neg_v1_multiversion.kova)
             verify check "$source" 1 E0800 '' "suspended in the v1.0 kernel" ;;
-        neg_v1_legacy_error_union.keel) verify check "$source" 1 E0121 ;;
-        neg_sema_immut.keel) verify check "$source" 1 E0203 ;;
-        neg_sema_undef.keel) verify check "$source" 1 E0201 ;;
-        neg_sema_type.keel) verify check "$source" 1 E0202 ;;
-        neg_match_arity.keel) verify check "$source" 1 E0844 ;;
-        neg_match_nonexhaustive.keel) verify check "$source" 1 E0846 ;;
-        neg_struct_bad_field.keel) verify check "$source" 1 E0201 ;;
-        neg_struct_immut_field.keel) verify check "$source" 1 E0203 ;;
+        neg_v1_legacy_error_union.kova) verify check "$source" 1 E0121 ;;
+        neg_sema_immut.kova) verify check "$source" 1 E0203 ;;
+        neg_sema_undef.kova) verify check "$source" 1 E0201 ;;
+        neg_sema_type.kova) verify check "$source" 1 E0202 ;;
+        neg_match_arity.kova) verify check "$source" 1 E0844 ;;
+        neg_match_nonexhaustive.kova) verify check "$source" 1 E0846 ;;
+        neg_struct_bad_field.kova) verify check "$source" 1 E0201 ;;
+        neg_struct_immut_field.kova) verify check "$source" 1 E0203 ;;
         *) verify check "$source" 1 ;;
     esac
 done
 
 mkdir -- 'path with spaces'
-cp -- "$examples/hello.keel" "$examples/test_suite_demo.keel" 'path with spaces/'
-verify check 'path with spaces/hello.keel' 0
-verify run 'path with spaces/hello.keel' 0
-verify test 'path with spaces/test_suite_demo.keel' 0
+cp -- "$examples/hello.kova" "$examples/test_suite_demo.kova" 'path with spaces/'
+verify check 'path with spaces/hello.kova' 0
+verify run 'path with spaces/hello.kova' 0
+verify test 'path with spaces/test_suite_demo.kova' 0
 
 report_summary

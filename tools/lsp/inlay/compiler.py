@@ -16,7 +16,7 @@ class AnalysisError(Exception):
 
 def project_root(entry, workspace):
     for directory in entry.parents:
-        if (directory / "keel.mod").is_file():
+        if (directory / "mod.kova").is_file():
             return directory
     if workspace and workspace in entry.parents and workspace != workspace.parent:
         return workspace
@@ -52,7 +52,7 @@ def mirror(root, scratch, relative, overlays, stamps):
             )
         elif path.is_dir():
             mirror(root, scratch, relative / name, {}, stamps)
-        elif path.is_file() and (path.suffix in (".keel", ".bmeta") or name == "keel.mod"):
+        elif path.is_file() and (path.suffix in (".kova", ".bmeta") or name == "mod.kova"):
             stamps[path] = disk_stamp(path)
             shutil.copyfile(path, destination)
         else:
@@ -66,7 +66,7 @@ def mirror(root, scratch, relative, overlays, stamps):
 
 
 def disk_dependencies(report, root, scratch, relative, overlays, stamps):
-    paths = {root / "keel.mod"}
+    paths = {root / "mod.kova"}
     for item in report["files"]:
         loaded = (scratch / relative.parent / item["path"]).resolve()
         if loaded.is_relative_to(scratch):

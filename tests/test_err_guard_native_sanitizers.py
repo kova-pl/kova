@@ -15,7 +15,7 @@ from tempfile import TemporaryDirectory
 
 def main():
     compiler, clang, runtime, runtime_core = (Path(arg).resolve() for arg in sys.argv[1:])
-    fixture = Path(__file__).resolve().parent / "issues/071_err_tree/guard_fault.keel"
+    fixture = Path(__file__).resolve().parent / "issues/071_err_tree/guard_fault.kova"
     flags = ["-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-fno-omit-frame-pointer"]
     with TemporaryDirectory(prefix="keel-err-guard-sanitizers-") as directory:
         work = Path(directory)

@@ -32,7 +32,7 @@ Starting revision `55492472`; measured after `8c23d7dd` on
 
 `bootstrap/stage1_seed.bc` still imports `keel_obs_uds_identify`,
 `keel_obs_uds_exchange`, and `keel_rt_host_audit_write`. The first two remain
-in `rt_obs_stub.c`; the audit writer remains for `compiler/host_obs_cli.keel`.
+in `rt_obs_stub.c`; the audit writer remains for `compiler/host_obs_cli.kova`.
 
 The residual C observation engine remains because B12, the mTLS fixture, the C
 runtime tests, the Windows transport, and the pinned UDS client still call it:

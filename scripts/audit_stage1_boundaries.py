@@ -240,7 +240,7 @@ def import_records(path):
 
 
 def keel_files(base):
-    return sorted(base.rglob("*.keel")) if base.is_dir() else []
+    return sorted(base.rglob("*.kova")) if base.is_dir() else []
 
 
 def module_name(path, base):
@@ -255,13 +255,13 @@ def first_module_path(candidates):
 
 
 def module_candidates(base, parts):
-    flat = base.joinpath(*parts[:-1], parts[-1] + ".keel")
-    nested = base.joinpath(*parts, parts[-1] + ".keel")
+    flat = base.joinpath(*parts[:-1], parts[-1] + ".kova")
+    nested = base.joinpath(*parts, parts[-1] + ".kova")
     return nested, flat
 
 
 def relative_import_candidates(source, parts, stage1):
-    leaf = parts[-1] + ".keel"
+    leaf = parts[-1] + ".kova"
     return tuple(dict.fromkeys((
         source.parent.joinpath(*parts[:-1], leaf),
         stage1.joinpath(*parts[:-1], leaf),
@@ -273,7 +273,7 @@ def relative_import_candidates(source, parts, stage1):
 
 def stage1_import_candidates(source, parts, stage1):
     relative = parts[1:]
-    leaf = parts[-1] + ".keel"
+    leaf = parts[-1] + ".kova"
     return tuple(dict.fromkeys((
         stage1.joinpath(*relative[:-1], leaf),
         *relative_import_candidates(source, parts, stage1),

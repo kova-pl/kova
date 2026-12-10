@@ -1,7 +1,7 @@
 # DWU w1-013: JSON Schema 2020-12
 
 This gate validates the Keel `std.schema.json2020` package. Sources use the
-`.keel` suffix.
+`.kova` suffix.
 
 ## Run
 

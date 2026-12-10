@@ -37,7 +37,7 @@ class RegistrationTests(unittest.TestCase):
         self.fixture_dir = self.source / "tests/fixtures"
         self.fixture_dir.mkdir(parents=True)
         for fixture in FIXTURES:
-            (self.fixture_dir / f"{fixture}.keel").write_text("fixture\n", encoding="utf-8")
+            (self.fixture_dir / f"{fixture}.kova").write_text("fixture\n", encoding="utf-8")
             (self.fixture_dir / f"{fixture}.stdout").write_text(
                 f"{fixture} PASS\n", encoding="utf-8")
 
@@ -176,8 +176,8 @@ class RegistrationTests(unittest.TestCase):
         )
         self.configure()
         self.ctest("-V", "--no-tests=error")
-        self.assertFalse((self.source / ".keel-cache").exists())
-        self.assertFalse((self.source / "tests/fixtures/.keel-cache").exists())
+        self.assertFalse((self.source / ".kova-cache").exists())
+        self.assertFalse((self.source / "tests/fixtures/.kova-cache").exists())
 
     def test_missing_compiler_executable_fails_the_case(self):
         self.configure()
@@ -192,7 +192,7 @@ class RegistrationTests(unittest.TestCase):
 
     def test_each_fixture_has_source_and_expected_output(self):
         for fixture in FIXTURES:
-            self.assertTrue((ROOT / f"tests/fixtures/{fixture}.keel").is_file())
+            self.assertTrue((ROOT / f"tests/fixtures/{fixture}.kova").is_file())
             self.assertTrue((ROOT / f"tests/fixtures/{fixture}.stdout").is_file())
 
 

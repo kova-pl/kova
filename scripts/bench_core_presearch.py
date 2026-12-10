@@ -58,7 +58,7 @@ def exercise(compiler, root, base, count, release, testing=False):
                KEEL_GLOBAL_CACHE_DIR=str(base / "global-cache"),
                KEEL_BRIDGE_WORKER_CACHE_DIR=str(base.parent / "bridge-worker"))
     if testing:
-        main = workspace / "src/main.keel"
+        main = workspace / "src/main.kova"
         main.write_text(main.read_text() + '\n@test\nfn bench_smoke() { assert_eq(1, 1) }\n')
         return {"test": run([compiler, "test", "."], workspace, env)}
     command = [compiler, "build", ".", "-o", "program", "--timings", "--format=json"]

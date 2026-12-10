@@ -19,13 +19,13 @@ class TestVerificationConformance(unittest.TestCase):
         fixtures = sorted(
             fixture
             for prefix in ("fv_", "fv3_", "cpa_", "abi_verif_", "rt_verif_")
-            for fixture in directory.glob(f"{prefix}*_test.keel")
+            for fixture in directory.glob(f"{prefix}*_test.kova")
         )
         self.assertTrue(fixtures, "No verification conformance fixtures found")
         fixtures.append(root / "tests" / "fv_kova_corpus" / "verified_algorithms.kova")
         with tempfile.TemporaryDirectory(prefix="keel-fv-") as scratch:
             source_dir = Path(scratch)
-            for module in (root / "compiler").glob("*.keel"):
+            for module in (root / "compiler").glob("*.kova"):
                 shutil.copy2(module, source_dir / module.name)
             for fixture in fixtures:
                 with self.subTest(fixture=fixture.name):

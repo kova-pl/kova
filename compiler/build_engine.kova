@@ -1,0 +1,441 @@
+package kova_stage1
+
+import std.workspace.{ManifestDependency, BuildManifest, ManifestEntry, WorkspaceManifest,
+    manifest_dependency_destroy, build_manifest_destroy, workspace_manifest_destroy,
+    parse_mod_kova, inherit_workspace_dependency, BuildOptionValue}
+import build_options
+import build_dag
+import build_cas
+import build_script
+import std.collections.{Vec}
+import std.bytes.{Bytes}
+
+// This layer orchestrates resolved packages; it does not fetch sources or run a
+// host compiler. Manifests, option registries and evaluated script results are
+// borrowed until destroy. Executors borrow each step and its script-local IDs.
+// source_digest covers the complete source/generated/non-bmeta input closure.
+pub struct BuildEngineStep { manifest: BuildManifest, options: BuildOptions, source_digest: String, link: bool,
+    name: String, script: Option[ScriptStep], }
+pub struct BuildEngine {
+    steps: Vec[BuildEngineStep], dag: BuildDag, toolchain: String,
+    target: TargetTriple, profile: BuildProfile, include_dev: bool,
+    targets: Vec[ScriptTarget],
+}
+
+// Return an owned package, resolving workspace aliases in every dependency
+// class. Diagnostics retain the parser's file/line/column information.
+pub fn build_check_manifest(source: String, file: String, workspace: Option[WorkspaceManifest]) -> Result[BuildManifest, String] {
+    if file != "mod.kova" { return Err("unsupported manifest file `" + file + "`") }
+    let parsed = try parse_mod_kova(source)
+    defer { match parsed.workspace { Some(w) => { workspace_manifest_destroy(w) }, None => {} } }
+    let Some(package) = parsed.package else { return Err("mod.kova: missing Mod declaration") }
+    let pool = match workspace { Some(w) => Some(w), None => parsed.workspace }
+    let mut success = false; defer { if !success { build_manifest_destroy(package) } }
+    try build_engine_inherit(package.deps, pool)
+    try build_engine_inherit(package.build_deps, pool)
+    try build_engine_inherit(package.dev_deps, pool)
+    success = true; return Ok(package)
+}
+fn build_engine_inherit(deps: Vec[ManifestDependency], pool: Option[WorkspaceManifest]) -> Result[void, String] {
+    let mut i = 0
+    while i < deps.len() { let dep = deps.index_get(i)
+        if dep.workspace_alias.is_some() {
+            let Some(workspace) = pool else { return Err("dependency `" + dep.alias + "` requires a workspace") }
+            let resolved = try inherit_workspace_dependency(dep, workspace)
+            manifest_dependency_destroy(dep); deps.set(i, resolved)
+        }
+        i += 1
+    }
+    return Ok(void)
+}
+pub fn build_engine_new(toolchain: String, target: String, release: bool, optimization: String,
+    symbols: String, include_dev: bool) -> Result[BuildEngine, String] {
+    if toolchain == "" { return Err("build toolchain identity is empty") }
+    let triple = try build_target_parse(target); let profile = try build_profile(release, optimization, symbols)
+    return Ok(BuildEngine { steps: Vec[BuildEngineStep].new(), dag: build_dag_new(), toolchain: toolchain,
+        target: triple, profile: profile, include_dev: include_dev, targets: Vec[ScriptTarget].new() })
+}
+pub fn build_engine_destroy(engine: BuildEngine) {
+    let steps = engine.steps; let targets = engine.targets; build_dag_destroy(engine.dag); steps.destroy(); targets.destroy()
+}
+fn build_engine_find(engine: BuildEngine, name: String) -> i64 { let mut i = 0
+    while i < engine.steps.len() { if engine.steps.index_get(i).name == name { return i }; i += 1 }
+    return -1
+}
+pub fn build_engine_add(engine: BuildEngine, manifest: BuildManifest, options: BuildOptions,
+    source_digest: String, link: bool) -> Result[i64, String] {
+    if !build_name_valid(manifest.name) { return Err("invalid build package name") }
+    if build_engine_find(engine, manifest.name) >= 0 { return Err("duplicate build package `" + manifest.name + "`") }
+    if !build_digest_valid(source_digest) { return Err("invalid source digest for `" + manifest.name + "`") }
+    engine.steps.push(BuildEngineStep { manifest: manifest, options: options, source_digest: source_digest, link: link,
+        name: manifest.name, script: None })
+    return Ok(build_dag_add(engine.dag, manifest.name))
+}
+// The default action keeps the package name; other actions use package:localID.
+// Register all actions so even an unreachable cycle remains a graph error.
+// Failure leaves the engine unchanged. No vector owned by result is transferred.
+pub fn build_engine_add_script(engine: BuildEngine, manifest: BuildManifest, result: BuildScriptResult,
+    source_digest: String) -> Result[i64, String] {
+    if !build_name_valid(manifest.name) { return Err("invalid build package name") }
+    if build_engine_find(engine, manifest.name) >= 0 { return Err("duplicate build package `" + manifest.name + "`") }
+    if !build_digest_valid(source_digest) { return Err("invalid source digest for `" + manifest.name + "`") }
+    if result.default_target < 0 || result.default_target >= result.steps.len() { return Err("invalid script default target") }
+    let graph = build_dag_new(); defer build_dag_destroy(graph); let mut i = 0
+    while i < result.targets.len() { let target = result.targets.index_get(i)
+        if !build_name_valid(target.name) || target.step < 0 || target.step >= result.steps.len() { return Err("invalid script target") }
+        let mut j = 0
+        while j < i { if result.targets.index_get(j).name == target.name { return Err("duplicate script target") }; j += 1 }
+        i += 1
+    }
+    i = 0
+    while i < result.steps.len() {
+        let name = if i == result.default_target { manifest.name } else { manifest.name + ":" + build_i64_text(i) }
+        if build_engine_find(engine, name) >= 0 { return Err("duplicate build action `" + name + "`") }
+        let _id = build_dag_add(graph, name); i += 1
+    }
+    i = 0
+    while i < result.steps.len() { let action = result.steps.index_get(i); let mut j = 0
+        while j < action.dependencies.len() { try build_dag_depend(graph, i, action.dependencies.index_get(j)); j += 1 }
+        j = 0
+        while j < action.inputs.len() { let producer = action.inputs.index_get(j).producer
+            if producer < -1 { return Err("invalid generated input producer") }
+            if producer >= 0 { try build_dag_depend(graph, i, producer) }; j += 1
+        }
+        j = 0
+        while j < action.native_sources.len() { let producer = action.native_sources.index_get(j).producer
+            if producer < -1 { return Err("invalid generated source producer") }
+            if producer >= 0 { try build_dag_depend(graph, i, producer) }; j += 1
+        }
+        i += 1
+    }
+    let offset = try build_dag_append(engine.dag, graph); i = 0
+    while i < result.steps.len() { let action = result.steps.index_get(i)
+        engine.steps.push(BuildEngineStep { manifest: manifest, options: result.options, source_digest: source_digest,
+            link: action.kind == "exe" || action.kind == "test" || action.kind == "bench" || (action.kind == "lib" && action.shared),
+            name: graph.names.index_get(i), script: Some(action) }); i += 1
+    }
+    i = 0
+    while i < result.targets.len() { let target = result.targets.index_get(i)
+        engine.targets.push(ScriptTarget { name: manifest.name + ":" + target.name, step: offset + target.step }); i += 1
+    }
+    return Ok(offset + result.default_target)
+}
+fn build_engine_compiles(step: BuildEngineStep) -> bool {
+    return match step.script { None => true, Some(s) => s.kind == "exe" || s.kind == "lib" || s.kind == "test" || s.kind == "bench" }
+}
+fn build_engine_uses_dev(step: BuildEngineStep) -> bool {
+    return match step.script { Some(s) => {
+        if s.kind == "test" || s.kind == "bench" { return true }
+        let mut i = 0
+        while i < s.packages.len() { let mut j = 0
+            while j < step.manifest.dev_deps.len() {
+                if s.packages.index_get(i).value == step.manifest.dev_deps.index_get(j).package { return true }; j += 1
+            }; i += 1
+        }
+        false
+    }, None => false }
+}
+fn build_engine_effect(step: BuildEngineStep) -> bool {
+    return match step.script { None => false, Some(s) => s.side_effect || s.kind == "install" || s.kind == "update-source" }
+}
+// Explicit edges also model generated inputs and activate lazy dependencies.
+pub fn build_engine_depend(engine: BuildEngine, consumer: i64, producer: i64) -> Result[void, String] {
+    return build_dag_depend(engine.dag, consumer, producer)
+}
+fn build_engine_value(value: BuildOptionValue) -> String {
+    return match value {
+        BuildOptionValue.Bool(v) => if v { "bool:true" } else { "bool:false" },
+        BuildOptionValue.Integer(v) => "int:" + build_i64_text(v),
+        BuildOptionValue.Text(v) => "text:" + v,
+        BuildOptionValue.Tag(v) => "tag:" + v,
+    }
+}
+fn build_engine_require(engine: BuildEngine, dag: BuildDag, id: i64, dep: ManifestDependency) -> Result[void, String] {
+    let owner = engine.steps.index_get(id).manifest.name
+    if dep.workspace_alias.is_some() { return Err("unresolved workspace dependency `" + dep.alias + "` in `" + owner + "`") }
+    let name = if dep.package == "" { dep.alias } else { dep.package }; let producer = build_engine_find(engine, name)
+    if dep.lazy {
+        // Only an explicit edge from this consumer activates a lazy requirement.
+        let explicit = engine.dag.dependencies.index_get(id); let mut d = 0; let mut active = false
+        while d < explicit.len() { if explicit.index_get(d) == producer { active = true }; d += 1 }
+        if !active { return Ok(void) }
+    }
+    if producer < 0 { return Err("missing build dependency `" + name + "` required by `" + owner + "`") }
+    let step = engine.steps.index_get(producer)
+    if dep.fingerprint != 0 && dep.fingerprint != step.manifest.fingerprint { return Err("dependency fingerprint mismatch for `" + name + "`") }
+    let mut i = 0
+    while i < dep.options.len() { let option = dep.options.index_get(i); let slot = build_option_find(step.options, option.name)
+        if slot < 0 { return Err("unknown dependency option `" + option.name + "` for `" + name + "`") }
+        let definition = step.options.definitions.index_get(slot); try build_option_check(definition, option.value)
+        if build_engine_value(definition.current_value) != build_engine_value(option.value) { return Err("dependency option conflict for `" + name + "." + option.name + "`") }
+        i += 1
+    }
+    return build_dag_depend(dag, id, producer)
+}
+fn build_engine_edges(engine: BuildEngine) -> Result[BuildDag, String] {
+    let dag = build_dag_new(); let mut success = false; defer { if !success { build_dag_destroy(dag) } }; let mut i = 0
+    while i < engine.steps.len() { let _id = build_dag_add(dag, engine.steps.index_get(i).name); i += 1 }
+    i = 0
+    while i < engine.steps.len() { let m = engine.steps.index_get(i).manifest; let mut d = 0
+        while d < engine.dag.dependencies.index_get(i).len() { try build_dag_depend(dag, i, engine.dag.dependencies.index_get(i).index_get(d)); d += 1 }
+        if !build_engine_compiles(engine.steps.index_get(i)) { i += 1; continue }
+        d = 0
+        while d < m.dependencies.len() { let name = m.dependencies.index_get(d); let producer = build_engine_find(engine, name)
+            if producer < 0 { return Err("missing build dependency `" + name + "` required by `" + m.name + "`") }
+            try build_dag_depend(dag, i, producer); d += 1
+        }
+        d = 0
+        while d < m.deps.len() { try build_engine_require(engine, dag, i, m.deps.index_get(d)); d += 1 }
+        d = 0
+        while d < m.build_deps.len() { try build_engine_require(engine, dag, i, m.build_deps.index_get(d)); d += 1 }
+        if engine.include_dev || build_engine_uses_dev(engine.steps.index_get(i)) { d = 0
+            while d < m.dev_deps.len() { try build_engine_require(engine, dag, i, m.dev_deps.index_get(d)); d += 1 }
+        }
+        i += 1
+    }
+    success = true; return Ok(dag)
+}
+fn build_engine_plan_dag(engine: BuildEngine, dag: BuildDag, target: String) -> Result[BuildPlan, String] {
+    let mut id = if target == "" { -1 } else { build_engine_find(engine, target) }; let mut t = 0
+    while id < 0 && target != "" && t < engine.targets.len() { let alias = engine.targets.index_get(t)
+        if alias.name == target { id = alias.step }; t += 1
+    }
+    if id < 0 && target != "" { return Err("unknown build target `" + target + "`") }
+    let plan = try build_dag_plan(dag, id); let mut success = false; defer { if !success { build_plan_destroy(plan) } }; let mut i = 0
+    while i < plan.order.len() { let current = engine.steps.index_get(plan.order.index_get(i)).manifest; let mut j = 0
+        while j < i { let previous = engine.steps.index_get(plan.order.index_get(j)).manifest
+            if current.name != previous.name && current.links_native != "" && current.links_native == previous.links_native { return Err("duplicate links_native `" + current.links_native + "` claimed by `" + previous.name + "` and `" + current.name + "`") }
+            j += 1
+        }
+        i += 1
+    }
+    success = true; return Ok(plan)
+}
+// Empty target plans all packages; package:target selects a named script target.
+// Graph errors are checked before pruning.
+pub fn build_engine_plan(engine: BuildEngine, target: String) -> Result[BuildPlan, String] {
+    let dag = try build_engine_edges(engine); defer build_dag_destroy(dag)
+    return build_engine_plan_dag(engine, dag, target)
+}
+fn build_engine_strings(out: Bytes, values: Vec[String]) {
+    build_frame(out, build_i64_text(values.len())); let mut i = 0
+    while i < values.len() { build_frame(out, values.index_get(i)); i += 1 }
+}
+fn build_engine_entries(out: Bytes, entries: Vec[ManifestEntry]) {
+    build_frame(out, build_i64_text(entries.len())); let mut i = 0
+    while i < entries.len() { let entry = entries.index_get(i); build_frame(out, entry.name); build_frame(out, entry.value); i += 1 }
+}
+fn build_engine_script_key(out: Bytes, script: ScriptStep) {
+    build_frame(out, script.kind); build_frame(out, script.name); build_frame(out, script.root); build_frame(out, script.output)
+    build_frame(out, script.target); build_frame(out, script.optimize); build_frame(out, build_bool(script.shared)); build_frame(out, build_bool(script.side_effect))
+    build_engine_strings(out, script.arguments); build_engine_strings(out, script.outputs)
+    build_engine_entries(out, script.files); build_engine_entries(out, script.modules); build_engine_entries(out, script.packages)
+    build_engine_strings(out, script.include_paths); build_engine_strings(out, script.libraries)
+    build_frame(out, build_i64_text(script.inputs.len())); let mut i = 0
+    while i < script.inputs.len() { let input = script.inputs.index_get(i)
+        build_frame(out, input.path); build_frame(out, build_i64_text(input.producer)); i += 1
+    }
+    build_frame(out, build_i64_text(script.native_sources.len())); i = 0
+    while i < script.native_sources.len() { let source = script.native_sources.index_get(i)
+        build_frame(out, source.path); build_frame(out, build_i64_text(source.producer)); build_engine_strings(out, source.flags); i += 1
+    }
+}
+fn build_engine_deps(out: Bytes, deps: Vec[ManifestDependency]) {
+    build_frame(out, build_i64_text(deps.len())); let mut i = 0
+    while i < deps.len() { let dep = deps.index_get(i)
+        build_frame(out, dep.alias); build_frame(out, dep.package); build_frame(out, dep.version); build_frame(out, f"{dep.fingerprint}")
+        build_frame(out, dep.path); build_frame(out, dep.url); build_frame(out, dep.git); build_frame(out, dep.rev); build_frame(out, dep.hash)
+        build_frame(out, build_bool(dep.lazy)); build_frame(out, dep.workspace_alias ?? "")
+        let options = Vec[String].new(); defer options.destroy(); let mut j = 0
+        while j < dep.options.len() { let option = dep.options.index_get(j)
+            options.push(build_quote(option.name) + ":" + build_quote(build_engine_value(option.value))); j += 1
+        }
+        options.sort_by(|a: String, b: String| { return build_less(a, b) }); build_engine_strings(out, options); i += 1
+    }
+}
+// Length-framed keys include manifest semantics, effective typed options and
+// the complete target/profile/toolchain identity. Declaration order is ignored
+// for options; descriptions/defaults do not affect the selected build.
+pub fn build_engine_input_key(engine: BuildEngine, id: i64) -> Result[String, String] {
+    if id < 0 || id >= engine.steps.len() { return Err("invalid build step") }
+    let step = engine.steps.index_get(id); let m = step.manifest; let data = build_hash_frame("keel.stage1.engine.v1"); defer data.destroy()
+    build_frame(data, engine.toolchain); build_frame(data, engine.target.arch); build_frame(data, engine.target.os); build_frame(data, engine.target.abi)
+    build_frame(data, build_bool(engine.target.system_libs)); build_frame(data, build_i64_text(engine.profile.opt_level)); build_frame(data, engine.profile.release_symbols)
+    build_frame(data, build_bool(engine.include_dev)); build_frame(data, build_bool(step.link)); build_frame(data, step.source_digest)
+    build_frame(data, m.name); build_frame(data, m.version); build_frame(data, f"{m.fingerprint}"); build_frame(data, m.min_keel_version); build_frame(data, m.links_native)
+    build_engine_strings(data, m.paths); build_engine_strings(data, m.capabilities); build_engine_strings(data, m.dependencies)
+    build_engine_deps(data, m.deps); build_engine_deps(data, m.build_deps)
+    if engine.include_dev || build_engine_uses_dev(step) { build_engine_deps(data, m.dev_deps) }
+    let values = Vec[String].new(); defer values.destroy(); let mut i = 0
+    while i < step.options.definitions.len() { let definition = step.options.definitions.index_get(i)
+        try build_option_check(definition, definition.current_value)
+        values.push(build_quote(definition.name) + ":" + build_quote(build_engine_value(definition.current_value))); i += 1
+    }
+    values.sort_by(|a: String, b: String| { return build_less(a, b) }); build_engine_strings(data, values)
+    match step.script { Some(script) => { build_frame(data, "script.v1"); build_frame(data, step.name); build_engine_script_key(data, script) }, None => {} }
+    return Ok(build_blake3_bytes(data))
+}
+
+// The executor transfers both byte buffers and usage vectors on success. Its
+// dependency results are borrowed, in stable step order. Metadata must use
+// step.name as its package identity. Effects run on every request; other actions
+// run only on misses. The executor restores files from returned artifact bytes.
+pub struct BuildEngineArtifact { bytes: Bytes, bmeta: Bytes, used: Vec[BuildUsedSymbols], }
+pub struct BuildEngineResult { step: i64, bytes: Bytes, digest: String, metadata: BuildBmeta, hit: bool, cutoff: i64, }
+pub fn build_engine_results_destroy(results: Vec[BuildEngineResult]) { let mut i = 0
+    while i < results.len() { let result = results.index_get(i); let bytes = result.bytes; let symbols = result.metadata.symbols
+        bytes.destroy(); symbols.destroy(); i += 1
+    }
+    results.destroy()
+}
+fn build_engine_usage_destroy(used: Vec[BuildUsedSymbols]) { let mut i = 0
+    while i < used.len() { let entry = used.index_get(i); let referenced = entry.referenced; let negative = entry.negative
+        referenced.destroy(); negative.destroy(); i += 1
+    }
+    used.destroy()
+}
+fn build_engine_upstreams(engine: BuildEngine, id: i64, dependencies: Vec[BuildEngineResult], out: Vec[BuildBmeta]) -> Result[String, String] {
+    let base = try build_engine_input_key(engine, id); let data = build_hash_frame("keel.stage1.engine.inputs.v1"); defer data.destroy(); build_frame(data, base)
+    let names = Vec[String].new(); defer names.destroy(); let mut i = 0
+    while i < dependencies.len() { let dependency = dependencies.index_get(i)
+        if dependency.step < 0 || dependency.step >= engine.steps.len() || dependency.step == id { return Err("invalid build dependency result") }
+        if dependency.metadata.pkg != engine.steps.index_get(dependency.step).name { return Err("dependency metadata package mismatch") }
+        out.push(dependency.metadata)
+        // Generated files, commands and aggregate actions have no semantic
+        // export contract. Their bytes must participate even in compile keys.
+        if engine.steps.index_get(id).link || !build_engine_compiles(engine.steps.index_get(dependency.step)) || !build_engine_compiles(engine.steps.index_get(id)) {
+            if !build_digest_valid(dependency.digest) { return Err("invalid dependency artifact digest") }
+            names.push(build_quote(dependency.metadata.pkg) + ":" + dependency.digest + ":" + dependency.metadata.link)
+        }
+        i += 1
+    }
+    names.sort_by(|a: String, b: String| { return build_less(a, b) }); build_engine_strings(data, names)
+    return Ok(build_blake3_bytes(data))
+}
+fn build_engine_unpack(engine: BuildEngine, id: i64, cached: BuildCachedOutput) -> Result[BuildEngineResult, String] {
+    let packed = cached.bytes
+    if packed.len() < 8 || build_byte(packed, 0) != 75 || build_byte(packed, 1) != 69 || build_byte(packed, 2) != 66 || build_byte(packed, 3) != 49 { return Err("invalid cached build envelope") }
+    let size = build_uint(packed, 4, 4)
+    if size > packed.len() - 8 { return Err("truncated cached build metadata") }
+    let bmeta = packed.slice(8, 8 + size) catch { return Err("cannot read cached build metadata") }; defer bmeta.destroy()
+    let metadata = try build_bmeta_decode(bmeta); let mut success = false; defer { if !success { metadata.symbols.destroy() } }
+    if metadata.pkg != engine.steps.index_get(id).name { return Err("build metadata package mismatch") }
+    let bytes = packed.slice(8 + size, packed.len()) catch { return Err("cannot read cached build artifact") }
+    success = true; return Ok(BuildEngineResult { step: id, bytes: bytes, digest: build_blake3_bytes(bytes), metadata: metadata, hit: cached.hit, cutoff: cached.cutoff })
+}
+// Query a single resolved action without executing or publishing anything.
+// dependencies must contain its direct producer results, as passed to execute.
+pub fn build_engine_cache_lookup(engine: BuildEngine, cache: BuildCas, id: i64,
+    dependencies: Vec[BuildEngineResult]) -> Result[Option[BuildEngineResult], String] {
+    if id < 0 || id >= engine.steps.len() { return Err("invalid build step") }
+    if build_engine_effect(engine.steps.index_get(id)) { return Ok(None) }
+    let upstreams = Vec[BuildBmeta].new(); defer upstreams.destroy(); let key = try build_engine_upstreams(engine, id, dependencies, upstreams)
+    let found = try build_cache_lookup(cache, key, upstreams)
+    match found {
+        Some(cached) => { let bytes = cached.bytes; defer bytes.destroy(); return Ok(Some(try build_engine_unpack(engine, id, cached))) },
+        None => { return Ok(None) },
+    }
+}
+fn build_engine_run_step(engine: BuildEngine, cache: BuildCas, id: i64, dependencies: Vec[BuildEngineResult],
+    execute: fn(BuildEngineStep, Vec[BuildEngineResult]) -> Result[BuildEngineArtifact, String]) -> Result[BuildEngineResult, String] {
+    let upstreams = Vec[BuildBmeta].new(); defer upstreams.destroy(); let key = try build_engine_upstreams(engine, id, dependencies, upstreams)
+    let emitted = Vec[Vec[BuildUsedSymbols]].new()
+    defer { let mut i = 0
+        while i < emitted.len() { build_engine_usage_destroy(emitted.index_get(i)); i += 1 }
+        emitted.destroy()
+    }
+    let step = engine.steps.index_get(id)
+    let compile: fn() -> Result[BuildActionOutput, String] = || {
+        let output = try execute(step, dependencies); let artifact = output.bytes; let bmeta = output.bmeta; let used = output.used
+        defer artifact.destroy(); defer bmeta.destroy(); emitted.push(used)
+        let mut metadata = try build_bmeta_decode(bmeta); defer metadata.symbols.destroy()
+        if metadata.pkg != step.name { return Err("build metadata package mismatch") }
+        // The actual artifact binds link identity even when a legacy producer
+        // omits its artifact digest. Compile cutoff still uses semantic/usage.
+        metadata.link = build_link_fingerprint(metadata.semantic, build_blake3_bytes(artifact))
+        let normalized = try build_bmeta_encode(metadata); defer normalized.destroy()
+        let packed = build_hash_frame("KEB1"); build_put(packed, normalized.len(), 4)
+        packed.append_bytes(normalized) catch { packed.destroy(); return Err("cannot pack build metadata") }
+        packed.append_bytes(artifact) catch { packed.destroy(); return Err("cannot pack build artifact") }
+        return Ok(BuildActionOutput { bytes: packed, used: used })
+    }
+    let cached = if build_engine_effect(step) {
+        let output = try compile()
+        BuildCachedOutput { bytes: output.bytes, digest: build_blake3_bytes(output.bytes), hit: false, cutoff: 0 }
+    } else { try build_cached_action(cache, key, upstreams, compile) }
+    let bytes = cached.bytes; defer bytes.destroy()
+    return build_engine_unpack(engine, id, cached)
+}
+// Execute the dependency closure in the deterministic DAG order. A failing
+// step stops its consumers; successful predecessors remain cached for retries.
+// The caller owns every result, including bytes restored from the global CAS.
+pub fn build_engine_run(engine: BuildEngine, cache: BuildCas, target: String,
+    execute: fn(BuildEngineStep, Vec[BuildEngineResult]) -> Result[BuildEngineArtifact, String]) -> Result[Vec[BuildEngineResult], String] {
+    let dag = try build_engine_edges(engine); defer build_dag_destroy(dag)
+    let plan = try build_engine_plan_dag(engine, dag, target); defer build_plan_destroy(plan)
+    let results = Vec[BuildEngineResult].new(); let mut success = false; defer { if !success { build_engine_results_destroy(results) } }
+    let slots = Vec[i64].new(); defer slots.destroy(); let mut i = 0
+    while i < engine.steps.len() { slots.push(-1); i += 1 }
+    i = 0
+    while i < plan.order.len() { let id = plan.order.index_get(i); let dependencies = Vec[BuildEngineResult].new(); defer dependencies.destroy()
+        let producers = dag.dependencies.index_get(id); producers.sort_by(|a: i64, b: i64| { return a < b }); let mut j = 0
+        while j < producers.len() { let slot = slots.index_get(producers.index_get(j))
+            if slot < 0 { return Err("build plan is missing a producer") }
+            dependencies.push(results.index_get(slot)); j += 1
+        }
+        let result = build_engine_run_step(engine, cache, id, dependencies, execute) catch error { return Err("build `" + engine.steps.index_get(id).name + "`: " + error) }
+        slots.set(id, results.len()); results.push(result); i += 1
+    }
+    success = true; return Ok(results)
+}
+
+// The compiler supplies the ordered targets selected by its project adapter.
+pub fn build_engine_execute_project(count: i64, single_input: bool,
+    execute: fn(i64) -> i64, err: fn(String) -> bool) -> i64 {
+    if single_input && count != 1 {
+        let _written = err("kova error: --emit-analysis requires one checked input\n")
+        return 2
+    }
+    let mut result = 0
+    for index in 0..count {
+        let status = execute(index)
+        if status != 0 && result != 2 { result = status }
+    }
+    return result
+}
+
+pub fn build_engine_fetch_cli(args: Vec[String], fetch: fn(String, bool, bool) -> Result[void, String],
+    out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
+    let mut project = ""
+    let mut update = false
+    let mut offline = false
+    for arg in args {
+        if arg == "--update" { update = true }
+        else if arg == "--offline" { offline = true }
+        else if arg == "--help" || arg == "-h" {
+            return if out("Usage: kova fetch [project_dir] [--update] [--offline]\n") { 0 } else { 2 }
+        } else if project == "" && arg != "" && !build_text_starts(arg, "-") {
+            project = arg
+        } else {
+            let _written = err("invalid fetch argument: " + arg + "\n")
+            return 2
+        }
+    }
+    fetch(if project == "" { "." } else { project }, update, offline) catch error {
+        return if err("error: " + error + "\n") { 1 } else { 2 }
+    }
+    return 0
+}
+
+// Optional compiler-dev early-cutoff firewall predicate (D7 / KOV-921):
+// short-circuits Native / LLVM 23 (`23.1.6`) codegen when Sema recomputation
+// yields an identical canonical `LogicBlob` digest and unchanged backend PassDigest.
+pub fn build_engine_dev_early_cutoff_hit(
+    old_logic_digest: String,
+    new_logic_digest: String,
+    old_backend_pass_digest: String,
+    new_backend_pass_digest: String
+) -> bool {
+    if old_logic_digest == "" || new_logic_digest == "" { return false }
+    return old_logic_digest == new_logic_digest && old_backend_pass_digest == new_backend_pass_digest
+}

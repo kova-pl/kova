@@ -18,4 +18,4 @@ cleanup() {
 trap cleanup EXIT HUP INT TERM
 
 cd "$ROOT"
-TMPDIR="$TMP" "$KOVA" test tests/dwu/005/deflate_test.keel "$@"
+TMPDIR="$TMP" "$KOVA" test tests/dwu/005/deflate_test.kova "$@"

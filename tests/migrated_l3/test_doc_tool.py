@@ -30,11 +30,11 @@ from pathlib import Path
 
 
 MANIFEST = """\
-{
+Mod {
     name: "doc_demo_pkg",
     version: "0.2.0",
     keel: "0.2.0",
-    paths: ["src", "keel.mod"],
+    paths: ["src", "mod.kova"],
     capabilities: [],
 }
 """
@@ -275,10 +275,10 @@ class DocToolTests(unittest.TestCase):
         self._temporary = tempfile.TemporaryDirectory(prefix="keel-doc-python-")
         self.temp = Path(self._temporary.name)
         self.package = self.temp / "doc_demo_pkg"
-        self.library = self.package / "src" / "lib.keel"
-        self.write(self.package / "keel.mod", MANIFEST)
+        self.library = self.package / "src" / "lib.kova"
+        self.write(self.package / "mod.kova", MANIFEST)
         self.write(self.library, LIB)
-        self.write(self.package / "src" / "utils.keel", UTILS)
+        self.write(self.package / "src" / "utils.kova", UTILS)
 
     def tearDown(self):
         self._temporary.cleanup()
@@ -466,7 +466,7 @@ class DocToolTests(unittest.TestCase):
         self.assert_contains(result.stdout, " ... ignored\n")
         self.assertNotIn(" ... FAILED", result.stdout)
 
-        broken = self.temp / "broken" / "lib.keel"
+        broken = self.temp / "broken" / "lib.kova"
         self.write(
             broken,
             "//! Broken documentation fixture.\n"
@@ -486,7 +486,7 @@ class DocToolTests(unittest.TestCase):
         # The native scanner source is observable through runner outcomes:
         # no_run only type-checks, ignore skips, and compile_fail accepts the
         # deliberate type error.
-        parsing = self.temp / "fences.keel"
+        parsing = self.temp / "fences.kova"
         self.write(
             parsing,
             "//! ````keel no_run\n"
@@ -520,7 +520,7 @@ class DocToolTests(unittest.TestCase):
         # Public substitutes for the scanner and wrapper assertions, split into
         # observable exit/summary behavior because three-backtick literal text
         # inside a four-backtick fence cannot be type-checked by any mode.
-        four_backtick = self.temp / "four_backtick.keel"
+        four_backtick = self.temp / "four_backtick.kova"
         self.write(
             four_backtick,
             "//! ````keel\n"
@@ -533,7 +533,7 @@ class DocToolTests(unittest.TestCase):
         self.assert_status(result, 1)
         self.assert_contains(result.stdout, "running 1 doc-tests")
 
-        no_run = self.temp / "no_run.keel"
+        no_run = self.temp / "no_run.kova"
         self.write(
             no_run,
             "//! ```keel no_run\n"
@@ -546,7 +546,7 @@ class DocToolTests(unittest.TestCase):
         self.assert_status(no_run_result, 0)
         self.assert_contains(no_run_result.stdout, "1 passed; 0 failed; 0 ignored")
 
-        run = self.temp / "run.keel"
+        run = self.temp / "run.kova"
         self.write(
             run,
             "//! ```keel\n"
@@ -559,7 +559,7 @@ class DocToolTests(unittest.TestCase):
         self.assert_status(run_result, 1)
         self.assert_contains(run_result.stdout, "0 passed; 1 failed; 0 ignored")
 
-        ignore = self.temp / "ignore.keel"
+        ignore = self.temp / "ignore.kova"
         self.write(
             ignore,
             "//! ```ignore\n"
@@ -571,7 +571,7 @@ class DocToolTests(unittest.TestCase):
         self.assert_status(ignore_result, 0)
         self.assert_contains(ignore_result.stdout, "0 passed; 0 failed; 1 ignored")
 
-        compile_fail = self.temp / "compile_fail.keel"
+        compile_fail = self.temp / "compile_fail.kova"
         self.write(
             compile_fail,
             "//! ```keel,compile_fail\n"
@@ -585,7 +585,7 @@ class DocToolTests(unittest.TestCase):
 
         # A comments-and-string-only mention of fn main must not suppress the
         # wrapper; the declarations are hoisted and the runtime assertion passes.
-        fn_main_detection = self.temp / "fn_main_detection.keel"
+        fn_main_detection = self.temp / "fn_main_detection.kova"
         self.write(
             fn_main_detection,
             "//! ```keel\n"
@@ -600,7 +600,7 @@ class DocToolTests(unittest.TestCase):
         self.assert_status(fn_main_detection_result, 0)
         self.assert_contains(fn_main_detection_result.stdout, "1 passed; 0 failed; 0 ignored")
 
-        declaration_placement = self.temp / "declaration_placement.keel"
+        declaration_placement = self.temp / "declaration_placement.kova"
         self.write(
             declaration_placement,
             "//! ```keel\n"
@@ -615,7 +615,7 @@ class DocToolTests(unittest.TestCase):
         self.assert_status(placement_result, 0)
         self.assert_contains(placement_result.stdout, "1 passed; 0 failed; 0 ignored")
 
-        wrapped_declaration = self.temp / "wrapped_declaration.keel"
+        wrapped_declaration = self.temp / "wrapped_declaration.kova"
         self.write(
             wrapped_declaration,
             "//! ```keel\n"
@@ -635,11 +635,11 @@ class DocToolTests(unittest.TestCase):
     def test_doctest_package_import(self):
         package = self.temp / "doc_import_pkg"
         self.write(
-            package / "keel.mod",
-            '{name: "doc_import_pkg", version: "0.1.0", keel: "0.2.0", paths: ["src"]}\n',
+            package / "mod.kova",
+            'Mod {name: "doc_import_pkg", version: "0.1.0", keel: "0.2.0", paths: ["src"]}\n',
         )
         self.write(
-            package / "src" / "doc_import_pkg.keel",
+            package / "src" / "doc_import_pkg.kova",
             "//! Package-import doc test.\n"
             "//!\n"
             "//! ```keel\n"
@@ -657,11 +657,11 @@ class DocToolTests(unittest.TestCase):
     def test_doctest_positional_names(self):
         directory = self.temp / "doc"
         self.write(
-            directory / "keel.mod",
-            '{name: "doc_paths", version: "0.1.0", keel: "0.2.0", paths: ["src"]}\n',
+            directory / "mod.kova",
+            'Mod {name: "doc_paths", version: "0.1.0", keel: "0.2.0", paths: ["src"]}\n',
         )
         self.write(
-            directory / "src" / "doc_paths.keel",
+            directory / "src" / "doc_paths.kova",
             "//! Positional path handling.\n"
             "//!\n"
             "//! ```keel\n"

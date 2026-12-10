@@ -1,0 +1,417 @@
+package kova_stage1
+
+// Independent harness: copy this file and compiler/{driver_doc,driver_fmt_lint,
+// driver_check,driver_cli,runtime_abi,build_manifest,build_options}.kova to a private directory, then run
+// `kova check driver_doc_parity_test.kova` and `kova run driver_doc_parity_test.kova`.
+import driver_doc
+import driver_check
+import driver_fmt_lint
+import runtime_abi
+import std.collections.{Vec}
+import std.process.{Cmd}
+import std.mem.{ArenaMgr}
+import std.text.{contains, starts_with, ends_with}
+import std.json.{JsonBuilder, JsonCursor, json_get_raw}
+
+fn parity_ok[T](value: Result[T, String]) -> T {
+    return value catch error { assert_msg(false, error); parity_ok(value) }
+}
+
+fn parity_snapshot(file: String) -> String {
+    let mut json = JsonBuilder.create(); defer json.close()
+    json.begin_object(); json.begin_field_array("symbols")
+    for name in ["zebra", "alpha", "alpha"] {
+        json.begin_object(); json.field_str("file", file); json.field_str("name", name)
+        json.field_str("kind", "function"); json.field_str("signature", "pub fn " + name + "()")
+        json.field_str("doc", "Use `<x>` & \"quotes\"."); json.field_bool("is_pub", true); json.end_object()
+    }
+    json.begin_object(); json.field_str("file", "other.kova"); json.field_str("name", "foreign")
+    json.field_str("kind", "function"); json.field_bool("is_pub", true); json.end_object()
+    json.end_array(); json.end_object(); return json.finish()
+}
+
+fn parity_modules(root: String) {
+    let file = root + "/api.kova"
+    let module = parity_ok(driver_doc_from_snapshot(file, "//! Module <safe>\n", parity_snapshot("api.kova")))
+    defer driver_doc_module_destroy(module)
+    assert_eq(module.items.len(), 2)
+    assert_msg(module.items.index_get(0).name == "alpha", "stable symbol order and deduplication")
+    assert_msg(module.items.index_get(0).kind == "fn", "native function kind")
+    assert_msg(contains(module.doc, "Module <safe>"), "source module documentation fallback")
+    assert_msg(!contains(driver_render_doc(module, false), "foreign"), "module isolation")
+    for invalid in ["{}", "{\"symbols\":0}", "{\"symbols\":[],\"symbols\":[]}", "{\"symbols\":[]} trailing"] {
+        assert_msg(driver_doc_from_snapshot(file, "", invalid).is_err(), "malformed snapshot rejected")
+    }
+    let metadata = parity_ok(driver_doc_from_snapshot(file, "//! fallback\n",
+        "{\"files\":[{\"path\":\"api.kova\",\"module_doc\":\"snapshot docs\"}],\"symbols\":[]}"))
+    assert_msg(metadata.doc == "snapshot docs", "snapshot module docs take precedence")
+    driver_doc_module_destroy(metadata)
+}
+
+fn parity_item(name: String, kind: String, owner: String, public: bool) -> DriverDocItem {
+    return DriverDocItem { file: "", name: name, kind: kind, owner: owner, public: public,
+        signature: "pub fn " + name + "()", doc: "Use `<x>` & \"quotes\".\n</script><script>bad()</script>" }
+}
+
+fn parity_rendering(root: String) {
+    assert_msg(driver_doc_escape("<>&\"'") == "&lt;&gt;&amp;&quot;&#39;", "all HTML metacharacters escaped")
+    let module = DriverDocModule { file: root + "/a/api.kova", items: Vec[DriverDocItem].new(),
+        doc: "# Guide\n\n中文 `示例` & café\n\n- `one`\n- <two>\n\nline one\nline two\n\n````keel\n```\n<script>&\n````\n" }
+    defer driver_doc_module_destroy(module)
+    module.items.push(parity_item("Visible", "struct", "", true))
+    module.items.push(parity_item("Hidden", "struct", "", false))
+    module.items.push(parity_item("Trait", "trait", "", true))
+    module.items.push(parity_item("method", "fn", "Trait", false))
+    module.items.push(parity_item("private_method", "fn", "Visible", false))
+    module.items.push(parity_item("_internal", "fn", "Visible", true))
+    module.items.push(parity_item("secret", "field", "Hidden", true))
+    module.items.push(parity_item("local", "local", "", true))
+    let mut item = parity_item("alpha", "fn", "", true); item.signature = "pub fn alpha() // ````"; module.items.push(item)
+    let html = driver_render_doc(module, true); let markdown = driver_render_doc(module, false)
+    assert_msg(contains(html, "<h3>Guide</h3>") && contains(html, "<li><code>one</code></li>"), "headings, lists and inline code")
+    assert_msg(contains(html, "中文 <code>示例</code> &amp; café"), "UTF-8 documentation preserved")
+    assert_msg(contains(html, "line one<br>\nline two"), "paragraph line breaks")
+    assert_msg(contains(html, "```\n&lt;script&gt;&amp;"), "wider fence preserves nested backticks and escapes code")
+    assert_msg(contains(html, "&lt;/script&gt;&lt;script&gt;bad()"), "raw HTML remains text")
+    assert_msg(!contains(html, "<script>bad()") && contains(html, "\\u003c/script>"), "embedded JSON cannot terminate its script element")
+    assert_msg(contains(markdown, "`````keel\npub fn alpha() // ````\n`````"), "signature fence exceeds source fence width")
+    for hidden in ["private_method", "_internal", "secret", "## local", "## Hidden"] {
+        assert_msg(!contains(markdown, hidden), "private owners, implementation details and locals excluded")
+    }
+    assert_msg(contains(markdown, "## Trait.method"), "trait members inherit visibility")
+    let other = DriverDocModule { file: root + "/b/api.kova", doc: "", items: Vec[DriverDocItem].new() }
+    defer driver_doc_module_destroy(other); other.items.push(parity_item("alpha", "fn", "", true))
+    let modules = Vec[DriverDocModule].new(); defer modules.destroy(); modules.push(other); modules.push(module)
+    let first = driver_doc_search_index(modules); modules.clear(); modules.push(module); modules.push(other)
+    assert_msg(first == driver_doc_search_index(modules), "index independent of module order")
+    assert_msg(!contains(first, "private_method") && !contains(first, "secret"), "index obeys rendering visibility")
+    let other_html = driver_render_doc(other, true)
+    let cursor = JsonCursor.create(first)
+    cursor.expect_array_start() catch { assert_msg(false, "index is JSON") }
+    let mut count = 0; let mut alpha_urls = ""
+    while cursor.next_array_elem() catch { false } {
+        cursor.expect_object_start() catch { assert_msg(false, "index entry") }
+        let mut name = ""; let mut url = ""
+        while true { let Some(key) = (cursor.next_object_field() catch { None }) else { break }
+            if key == "name" { name = cursor.read_string() catch { "" } }
+            else if key == "url" { url = cursor.read_string() catch { "" } }
+            else { cursor.skip_value() catch { assert_msg(false, "valid entry value") } }
+        }
+        if name == "alpha" {
+            assert_msg(alpha_urls != url, "equal module stems have distinct search URLs"); alpha_urls = url
+            assert_msg(contains(html, "id=\"" + str_slice(url, 1, str_len(url)) + "\"") || contains(other_html, "id=\"" + str_slice(url, 1, str_len(url)) + "\""), "search URL targets rendered symbol")
+        }
+        count += 1
+    }
+    assert_eq(count, 5)
+    cursor.expect_eof() catch { assert_msg(false, "complete JSON document") }
+}
+
+fn parity_doc_tests() {
+    let fake = "/* outer /* nested */\n/// ```keel\n/// fake()\n/// ```\n*/\n" +
+        "let s = \"escaped \\\" quote\n/// ```keel\n/// fake()\n/// ```\n\"\n" +
+        "// ordinary /// ```keel\nlet x = 1 // /// ```keel\n"
+    let source = fake + "//! ````KeEl, no_run\r\n//!   let s = \"```\"\r\n//! ````\r\n" +
+        "/// ```compile_fail,keel\n///   let n: i64 = \"bad\"\n/// ```\n" +
+        "/// ```ignore,keel,no_run,compile_fail\n/// bad code\n/// ```\n" +
+        "/// ```python\n/// print(1)\n/// ```\n" +
+        "/// ```\n///   assert_eq(1, 1)\n/// ```\n" +
+        "/// ```keel\tno_run\n/// let n = 1\nfn gap() {}\n" +
+        "/// ```keel\n/// assert_eq(2, 2)"
+    let tests = driver_scan_doc_tests(source, "modes.kova"); defer tests.destroy()
+    assert_eq(tests.len(), 6)
+    let mut opening_line = 1; let mut i = 0
+    while i < str_len(fake) { if str_at(fake, i) == 10 { opening_line += 1 }; i += 1 }
+    assert_eq(tests.index_get(0).line, opening_line)
+    assert_msg(tests.index_get(0).file == "modes.kova" && tests.index_get(0).mode == "no_run", "position and normalized mode")
+    assert_msg(tests.index_get(0).code == "let s = \"```\"", "dedent and CRLF normalization without extra newline")
+    assert_msg(tests.index_get(1).mode == "compile_fail" && tests.index_get(2).mode == "ignore", "flags and ignore precedence")
+    assert_msg(tests.index_get(3).mode == "run" && tests.index_get(5).mode == "run", "bare and unterminated fences")
+    assert_msg(tests.index_get(4).code == "let n = 1", "source gap flushes an open example")
+    let explicit = "// fake fn main() {}\nfn /* comment */ main() {}"
+    assert_msg(driver_prepare_doc_test(explicit) == explicit, "explicit main with comments preserved")
+    let wrapped = driver_prepare_doc_test("// fn main() {}\nlet s = \"fn main() {}\"\n/* fn main() {} */\nassert_eq(1, 1)")
+    assert_msg(starts_with(wrapped, "fn main() {\n"), "comments and strings do not suppress main generation")
+    let declarations = driver_prepare_doc_test("import std.io\n@deprecated(\n    \"old { text }\"\n)\nfn helper() -> i64 {\n    /* } */ let s = \"}\"\n    return 1\n}\n@pure\nfn other() -> i64 { return 2 }\nlet n = helper()\nassert_eq(n, 1)")
+    assert_msg(starts_with(declarations, "import std.io\n@deprecated(\n"), "multiline annotation remains with declaration")
+    assert_msg(contains(declarations, "@pure\nfn other() -> i64 { return 2 }\n\nfn main() {\n    let n"), "nested declarations and statements partitioned")
+    assert_msg(contains(driver_prepare_doc_test(""), "// empty doc-test"), "empty snippet has a main")
+    let pass = driver_run_doc_tests(tests, |test: DriverDocTest, snippet: String| {
+        assert_msg(test.mode != "ignore", "ignored tests never invoke runner")
+        assert_msg(contains(snippet, "fn main()"), "runner receives wrapped snippet")
+        return Ok(if test.mode == "compile_fail" { 1 } else { 0 })
+    })
+    assert_eq(pass.status, 0); assert_eq(pass.passed, 5); assert_eq(pass.failed, 0); assert_eq(pass.ignored, 1)
+    assert_msg(contains(pass.output, "modes.kova:" + i64_text(opening_line) + " ... ok"), "report retains source location")
+    assert_msg(contains(pass.output, "5 passed; 0 failed; 1 ignored"), "success summary")
+    let failure = driver_run_doc_tests(tests, |test: DriverDocTest, snippet: String| { return Err("spawn failed") })
+    assert_eq(failure.status, 1); assert_eq(failure.failed, 5); assert_eq(failure.ignored, 1)
+    assert_msg(contains(failure.output, "spawn failed") && contains(failure.output, "doc-test result: FAILED."), "infrastructure error fails compile_fail too")
+    let missing = driver_run_doc_tests(tests, |test: DriverDocTest, snippet: String| { return Ok(127) })
+    assert_eq(missing.failed, 5)
+    let zero = driver_run_doc_tests(tests, |test: DriverDocTest, snippet: String| { return Ok(0) })
+    assert_eq(zero.passed, 4); assert_eq(zero.failed, 1)
+    let empty = Vec[DriverDocTest].new(); defer empty.destroy()
+    let none = driver_run_doc_tests(empty, |test: DriverDocTest, snippet: String| { return Err("unreachable") })
+    assert_eq(none.status, 0); assert_eq(none.passed, 0)
+}
+
+extern "C" fn keel_fs_os_mkdir_all(fs: i64, path: String) -> i64
+
+fn parity_paths(root: String) {
+    let fs = unsafe { keel_fs_os_open(root) }; assert_msg(fs != 0, "fixture filesystem")
+    defer { unsafe { keel_fs_os_destroy(fs) } }
+    assert_eq(unsafe { keel_fs_os_mkdir_all(fs, "a/tests") }, 0)
+    assert_eq(unsafe { keel_fs_os_mkdir_all(fs, "b") }, 0)
+    assert_eq(unsafe { keel_fs_os_write_atomic(fs, "mod.kova", "Mod {name: \"parity\", version: \"0.4.2\", paths: [\"a\", \"b\"]}") }, 0)
+    for path in ["a/api.kova", "b/api.kova", "a/tests/skip.kova"] {
+        assert_eq(unsafe { keel_fs_os_write_atomic(fs, path, "//! Module docs\npub fn alpha() {}\n") }, 0)
+    }
+    let inputs = Vec[String].new(); defer inputs.destroy(); inputs.push(root); inputs.push(root + "/a/api.kova")
+    let report = driver_doc_paths(inputs, true, |file: String| { return Ok(parity_snapshot(file)) })
+    defer driver_doc_report_destroy(report)
+    assert_eq(report.status, 0); assert_eq(report.diagnostics.len(), 0)
+    assert_msg(!contains(report.output, "skip.kova"), "directory documentation omits tests")
+    let reordered = Vec[String].new(); defer reordered.destroy(); reordered.push(root + "/b"); reordered.push(root + "/a")
+    let again = driver_doc_paths(reordered, true, |file: String| { return Ok(parity_snapshot(file)) })
+    assert_msg(report.output == again.output, "aggregate output independent of input ordering and overlap")
+    driver_doc_report_destroy(again)
+    let snapshot = "{\"symbols\":[{\"file\":\"a/api.kova\",\"name\":\"left\",\"kind\":\"fn\",\"is_pub\":true}," +
+        "{\"file\":\"b/api.kova\",\"name\":\"right\",\"kind\":\"fn\",\"is_pub\":true}]}"
+    let left = parity_ok(driver_doc_from_snapshot(root + "/a/api.kova", "", snapshot))
+    let right = parity_ok(driver_doc_from_snapshot(root + "/b/api.kova", "", snapshot))
+    assert_eq(left.items.len(), 1); assert_eq(right.items.len(), 1)
+    assert_msg(left.items.index_get(0).name == "left" && right.items.index_get(0).name == "right", "project-relative snapshot keeps equal module basenames separate")
+    driver_doc_module_destroy(left); driver_doc_module_destroy(right)
+    let bad = driver_doc_paths(inputs, false, |file: String| { return Err("analyzer unavailable") })
+    assert_eq(bad.status, 1); assert_eq(bad.diagnostics.len(), 2); driver_doc_report_destroy(bad)
+    inputs.clear(); inputs.push(root + "/missing.kova")
+    let missing = driver_test_doc_paths(inputs, "unused-compiler")
+    assert_eq(missing.status, 1)
+    assert_msg(contains(missing.output, "doc-test result: FAILED.") && !contains(missing.output, "doc-test result: ok."), "discovery failure agrees with summary")
+    for path in ["a/tests/skip.kova", "a/api.kova", "b/api.kova", "a/tests", "a", "b", "mod.kova"] {
+        assert_eq(unsafe { keel_fs_os_remove(fs, path) }, 0)
+    }
+}
+
+fn parity_site_symbol(mut json: JsonBuilder, file: String, name: String, kind: String, owner: String,
+    type_text: String, signature: String, line: i64, public: bool) {
+    json.begin_object()
+    json.field_str("file", file)
+    json.field_str("name", name)
+    json.field_str("kind", kind)
+    json.field_str("owner", owner)
+    json.field_str("type", type_text)
+    json.field_str("signature", signature)
+    json.field_i64("line", line)
+    json.field_i64("col", if line > 0 { 10 } else { 0 })
+    json.field_bool("is_pub", public)
+    json.end_object()
+}
+
+fn parity_site_snapshot() -> String {
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_object()
+    json.begin_field_array("files")
+    for path in ["lib.kova", "a/api.kova", "b/api.kova", "index.kova"] {
+        json.begin_object()
+        json.field_str("path", path)
+        json.field_str("package", "site_demo")
+        if path == "lib.kova" {
+            json.begin_field_array("import_decls")
+            json.begin_object()
+            json.field_str("path", "b.api")
+            json.field_str("alias", "remote")
+            json.field_str("resolved_path", "b/api.kova")
+            json.end_object()
+            json.end_array()
+        }
+        json.end_object()
+    }
+    json.end_array()
+    json.begin_field_array("symbols")
+    parity_site_symbol(json, "lib.kova", "make", "function", "", "fn() -> Label", "fn make() -> Label", 10, true)
+    parity_site_symbol(json, "lib.kova", "fresh", "fn", "", "fn() -> Label", "fn fresh() -> Label", 11, true)
+    parity_site_symbol(json, "lib.kova", "State", "enum", "", "State", "enum State", 12, true)
+    parity_site_symbol(json, "lib.kova", "code", "field", "State.Done", "i64", "code: i64", 0, true)
+    parity_site_symbol(json, "lib.kova", "Hidden", "struct", "", "Hidden", "struct Hidden", 0, false)
+    parity_site_symbol(json, "a/api.kova", "Label", "struct", "", "Label", "struct Label", 0, true)
+    parity_site_symbol(json, "b/api.kova", "Label", "struct", "", "Label", "struct Label", 0, true)
+    parity_site_symbol(json, "index.kova", "finish", "fn", "", "fn() -> void", "fn finish() -> void", 0, true)
+    json.end_array()
+    json.end_object()
+    return json.finish()
+}
+
+fn parity_json(text: String, path: String) -> String {
+    let value = json_get_raw(text, path) catch { assert_msg(false, "invalid JSON at " + path); return "" }
+    return value ?? { assert_msg(false, "missing JSON at " + path); "" }
+}
+
+fn parity_site(root: String) {
+    let fs = unsafe { keel_fs_os_open(root) }
+    assert_msg(fs != 0, "site fixture filesystem")
+    defer { unsafe { keel_fs_os_destroy(fs) } }
+    assert_eq(unsafe { keel_fs_os_mkdir_all(fs, "source/a") }, 0)
+    assert_eq(unsafe { keel_fs_os_mkdir_all(fs, "source/b") }, 0)
+    assert_eq(unsafe { keel_fs_os_write_atomic(fs, "source/mod.kova",
+        "Mod {name: \"site_demo\", version: \"0.4.2\"}") }, 0)
+    let source = "//! Package docs <safe>\n" +
+        "/// Create a [`remote.Label`]. See [`site_demo.b.api.Label`].\n" +
+        "@deprecated(\n    since: \"1.2.3\",\n    note: \"Say \\\"hello\\\"\",\n    replace_with: \"fresh\"\n)\n" +
+        "@pure\n@no_alloc\n" +
+        "pub fn make() -> Label { return fresh() }\n" +
+        "pub fn fresh() -> Label { return Label {} }\n" +
+        "pub enum State {\n    /// Ready to go.\n    Ready,\n    Done { code: i64 },\n}\n"
+    assert_eq(unsafe { keel_fs_os_write_atomic(fs, "source/lib.kova", source) }, 0)
+    assert_eq(unsafe { keel_fs_os_write_atomic(fs, "source/a/api.kova", "//! Left API\n") }, 0)
+    assert_eq(unsafe { keel_fs_os_write_atomic(fs, "source/b/api.kova", "//! Right API\n") }, 0)
+    assert_eq(unsafe { keel_fs_os_write_atomic(fs, "source/index.kova", "//! Reserved index name\n") }, 0)
+
+    let messages = Vec[String].new()
+    let errors = Vec[String].new()
+    let calls = Vec[String].new()
+    defer messages.destroy(); defer errors.destroy(); defer calls.destroy()
+    let analyze = |file: String| -> Result[String, String] {
+        calls.push(file)
+        return Ok(parity_site_snapshot())
+    }
+    let write = |text: String| -> Result[void, String] { messages.push(text); return Ok(void) }
+    let err = |text: String| -> Result[void, String] { errors.push(text); return Ok(void) }
+    let mut argv = Vec[String].new()
+    defer argv.destroy()
+    for arg in ["kova", "doc", root + "/source", "--format=json"] { argv.push(arg) }
+    assert_msg(driver_doc_cli(argv, "", analyze, write, err) == Some(0), "bdoc through CLI")
+    assert_eq(calls.len(), 1)
+    assert_msg(ends_with(calls.index_get(0), "/lib.kova"), "one analysis snapshot covers all imported pages")
+    assert_eq(messages.len(), 1)
+    let bdoc = messages.index_get(0)
+    assert_msg(parity_json(bdoc, "schema_major") == "1" && parity_json(bdoc, "schema_minor") == "0", "bdoc schema version")
+    assert_msg(parity_json(bdoc, "kind") == "\"bdoc\"" && parity_json(bdoc, "payload.package") == "\"site_demo\"", "package bdoc envelope")
+    assert_msg(contains(parity_json(bdoc, "payload.package_doc"), "Left API"), "package docs follow sorted modules")
+    assert_msg(parity_json(bdoc, "payload.modules.0.slug") == "\"a-api\"" &&
+        parity_json(bdoc, "payload.modules.1.slug") == "\"b-api\"" &&
+        parity_json(bdoc, "payload.modules.2.slug") == "\"index-2\"", "stable unique module slugs")
+    let prefix = "payload.modules.3.symbols."
+    assert_msg(parity_json(bdoc, prefix + "0.kind") == "\"function\"" &&
+        parity_json(bdoc, prefix + "0.type") == "\"fn() -> Label\"" &&
+        parity_json(bdoc, prefix + "0.line") == "10" && parity_json(bdoc, prefix + "0.col") == "10", "signature metadata")
+    assert_msg(parity_json(bdoc, prefix + "0.effect_mask") == "6" &&
+        contains(parity_json(bdoc, prefix + "0.effects"), "\"pure\""), "effects recovered from standalone annotation lines")
+    assert_msg(parity_json(bdoc, prefix + "0.deprecated.since") == "\"1.2.3\"" &&
+        parity_json(bdoc, prefix + "0.deprecated.replace_with") == "\"fresh\"" &&
+        contains(parity_json(bdoc, prefix + "0.deprecated.note"), "hello") &&
+        parity_json(bdoc, prefix + "1.deprecated") == "null", "deprecation fields belong to one declaration")
+    assert_msg(parity_json(bdoc, prefix + "2.members.0.name") == "\"Ready\"" &&
+        parity_json(bdoc, prefix + "2.members.1.members.0.name") == "\"code\"" &&
+        !contains(bdoc, "Hidden"), "variant and field hierarchy with private top-level filtering")
+    argv.push("--out=" + root + "/json/doc.bdoc")
+    assert_msg(driver_doc_cli(argv, "", analyze, write, err) == Some(0), "bdoc file output")
+    assert_msg(parity_ok(driver_tool_read(root + "/json/doc.bdoc")) == bdoc, "JSON stdout equals file bytes")
+
+    let _removed = argv.pop()
+    argv.index_set(3, "--format=html")
+    argv.push("--out"); argv.push(root + "/html")
+    assert_msg(driver_doc_cli(argv, "", analyze, write, err) == Some(0), "HTML site output")
+    let index = parity_ok(driver_tool_read(root + "/html/index.html"))
+    let lib = parity_ok(driver_tool_read(root + "/html/lib.html"))
+    let right = parity_ok(driver_tool_read(root + "/html/b-api.html"))
+    let search = parity_ok(driver_tool_read(root + "/html/search-index.json"))
+    assert_msg(contains(index, "id=\"search\"") && contains(index, "index-2.html") &&
+        contains(index, "&lt;safe&gt;"), "index navigation and escaped docs")
+    assert_msg(contains(lib, "class=\"effect\">@pure") && contains(lib, "class=\"deprecated\"") &&
+        contains(lib, "Say &quot;hello&quot;"), "HTML effects and deprecation markup")
+    assert_msg(contains(lib, "href=\"b-api.html#struct.Label\">Label</a>") &&
+        contains(lib, "href=\"b-api.html#struct.Label\"><code>remote.Label</code></a>") &&
+        contains(lib, "href=\"b-api.html#struct.Label\"><code>site_demo.b.api.Label</code></a>") &&
+        !contains(lib, "a-api.html#struct.Label"), "import disambiguates signature and qualified doc links")
+    assert_msg(contains(right, "id=\"struct.Label\"") &&
+        contains(search, "\"b-api.html#struct.Label\"") && contains(search, "\"lib.html#field.Done.code\"") &&
+        contains(lib, "id=\"field.Done.code\""), "search URLs point to emitted declaration anchors")
+    assert_msg(contains(parity_ok(driver_tool_read(root + "/html/search.js")), "search-index.json") &&
+        contains(parity_ok(driver_tool_read(root + "/html/style.css")), ".signature"), "site assets shipped")
+
+    argv.index_set(3, "--format=markdown")
+    argv.index_set(5, root + "/markdown")
+    assert_msg(driver_doc_cli(argv, "", analyze, write, err) == Some(0), "Markdown site output")
+    let markdown = parity_ok(driver_tool_read(root + "/markdown/lib.md"))
+    assert_msg(contains(markdown, "**Deprecated since 1.2.3.**") && contains(markdown, "@pure\n") &&
+        contains(markdown, "[`remote.Label`](b-api.md#struct.Label)"), "Markdown effects, metadata and link targets")
+    assert_msg(contains(parity_ok(driver_tool_read(root + "/markdown/INDEX.md")), "[lib](lib.md)"), "Markdown package index")
+    argv.index_set(5, root + "/combined.md")
+    assert_msg(driver_doc_cli(argv, "", analyze, write, err) == Some(0), "Markdown aggregate file")
+    let aggregate = parity_ok(driver_tool_read(root + "/combined.md"))
+    assert_msg(contains(aggregate, "](#module-b-api-struct.Label)") && contains(aggregate, "id=\"module-b-api-struct.Label\""),
+        "aggregate links stay on the page")
+    assert_eq(errors.len(), 0)
+    for path in ["html/index.html", "html/a-api.html", "html/b-api.html", "html/index-2.html", "html/lib.html",
+        "html/search-index.json", "html/style.css", "html/search.js", "html", "markdown/INDEX.md",
+        "markdown/a-api.md", "markdown/b-api.md", "markdown/index-2.md", "markdown/lib.md", "markdown",
+        "json/doc.bdoc", "json", "combined.md", "source/lib.kova", "source/index.kova", "source/a/api.kova",
+        "source/b/api.kova", "source/a", "source/b", "source/mod.kova", "source"] {
+        assert_eq(unsafe { keel_fs_os_remove(fs, path) }, 0)
+    }
+}
+
+// Optional argv[1] exercises the live analyzer and snippet compiler.
+fn parity_live(root: String, compiler: String) {
+    let fs = unsafe { keel_fs_os_open(root) }; assert_msg(fs != 0, "live fixture filesystem")
+    defer { unsafe { keel_fs_os_destroy(fs) } }
+    let source = "/// ```keel\n/// import std.os.{cwd}\n/// import std.text.{contains}\n" +
+        "/// fn helper() -> i64 {\n/// return 2\n/// }\n/// assert_eq(helper(), 2)\n" +
+        "/// let dir = cwd() catch { \"\" }\n/// assert_msg(contains(dir, \"keel-doc-\"), dir)\n/// ```\n" +
+        "/// ```keel,no_run\n/// fn main() -> i64 { return 9 }\n/// ```\n" +
+        "/// ```keel,compile_fail\n/// let n: i64 = \"bad\"\n/// ```\n" +
+        "/// ```ignore\n/// invalid source\n/// ```\n" +
+        "@deprecated(since: \"2.0\", replace_with: \"fresh\")\n" +
+        "@pure\n@no_alloc\n@no_suspend\npub fn api() -> i64 { return 42 }\npub fn fresh() -> i64 { return 42 }\n"
+    assert_eq(unsafe { keel_fs_os_write_atomic(fs, "live.kova", source) }, 0)
+    defer { let _removed = unsafe { keel_fs_os_remove(fs, "live.kova") } }
+    let output = Vec[String].new(); defer output.destroy()
+    let errors = Vec[String].new(); defer errors.destroy()
+    let argv = Vec[String].new(); defer argv.destroy()
+    let out = |text: String| -> Result[void, String] { output.push(text); return Ok(void) }
+    let err = |text: String| -> Result[void, String] { errors.push(text); return Ok(void) }
+    let analyze = |path: String| -> Result[String, String] {
+        let arguments = Vec[String].new(); defer arguments.destroy()
+        for arg in ["check", path, "--emit-sema-json"] { arguments.push(arg) }
+        let command = Cmd.new(compiler) catch { return Err("cannot start analyzer") }
+        let child = command.args(arguments).timeout_ms(60000).output() catch { return Err("cannot start analyzer") }
+        defer child.destroy()
+        let snapshot = child.stdout_str() catch { return Err("snapshot is not UTF-8") }
+        return Ok(snapshot)
+    }
+    for arg in ["kova", "test", "--doc", root + "/live.kova"] { argv.push(arg) }
+    assert_msg(driver_doc_cli(argv, compiler, analyze, out, err) == Some(0), "test --doc through CLI")
+    assert_eq(output.len(), 1)
+    assert_msg(contains(output.index_get(0), "3 passed; 0 failed; 1 ignored"), output.index_get(0))
+    output.clear(); argv.clear()
+    for arg in ["kova", "doc", root + "/live.kova", "--json"] { argv.push(arg) }
+    assert_msg(driver_doc_cli(argv, compiler, analyze, out, err) == Some(0), "doc uses live semantic snapshot")
+    assert_eq(output.len(), 1)
+    let bdoc = output.index_get(0)
+    assert_msg(parity_json(bdoc, "payload.symbols.0.effect_mask") == "7" &&
+        parity_json(bdoc, "payload.symbols.0.deprecated.since") == "\"2.0\"", "live effects and deprecation")
+    assert_eq(errors.len(), 0)
+    let parent = unsafe { keel_fs_os_open(path_dirname(root)) }; assert_msg(parent != 0, "parent capability")
+    defer { unsafe { keel_fs_os_destroy(parent) } }
+    let remaining = unsafe { keel_fs_os_read_dir(parent, path_basename(root)) }
+    assert_msg(remaining == "live.kova\n", "temporary snippets and directories released: [" + remaining + "]")
+}
+
+fn parity_suite() -> i64 {
+    let root = unsafe { keel_make_temp_dir("keel-doc-parity.") }
+    assert_msg(root != "", "private fixture directory")
+    defer { let _removed = unsafe { keel_remove_dir(root) } }
+    let root = unsafe { keel_path_realpath(root) }
+    parity_modules(root); parity_rendering(root); parity_doc_tests(); parity_paths(root); parity_site(root)
+    if unsafe { keel_argc() } > 1 { parity_live(root, unsafe { keel_argv(1) }) }
+    return 0
+}
+
+fn main() -> i64 {
+    let arena = ArenaMgr.create(16777216)
+    defer arena.destroy()
+    with (mem: arena) { return parity_suite() }
+}

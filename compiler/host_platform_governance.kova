@@ -1,0 +1,576 @@
+//! Governance change review, policy evaluation, and baseline checks.
+package kova_stage1
+
+import host_platform_timings
+
+import std.workspace.{ManifestOption, ManifestDependency, BuildManifest, ManifestEntry,
+    manifest_lower_hex, build_manifest_destroy, workspace_manifest_destroy,
+    BuildOptionValue}
+import runtime_abi
+import compile_baseline.s0_perf_baseline.{s0_compile_timing_json}
+import llvm_ir_lower
+import host_platform
+import driver_stdio
+import driver_cli
+import driver_check
+import driver_fmt_lint
+import driver_lsp
+import build_dag
+import build_fetch
+import build_cas
+import build_options
+import bmeta
+import lexer
+import kinds
+import state
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.crypto.{sha256_hex}
+import std.json.{JsonCursor, JsonDecodeErr}
+import std.mem.{ArenaMgr}
+import std.process.{Cmd}
+import std.text.{split_vec, replace_all, trim, ends_with}
+
+struct HpsGovChange { path: String, before: String, after: String, }
+struct HpsGovFinding { code: String, scope: String, message: String, }
+struct HpsGovProcess { text: String, error: String, status: i64, }
+
+fn hps_args(values: []String) -> Vec[String] {
+    let args = Vec[String].new()
+    for arg in values { args.push(arg) }
+    return args
+}
+
+fn hps_gov_capture(program: String, args: Vec[String]) -> Result[HpsGovProcess, String] {
+    let cmd = Cmd.new(program) catch { return Err("cannot create process for " + program) }
+    let limit = 134217728
+    let output = cmd.args(args).max_output_bytes(limit).output() catch { return Err("cannot run " + program) }
+    defer output.destroy()
+    if output.stdout_len() + output.stderr_len() >= limit { return Err("governance output limit exceeded for " + program) }
+    let error = output.stderr_str() catch { "" }
+    let code = if output.signaled { 128 + output.signal_num } else { output.exit_code }
+    let text = output.stdout_str() catch { return Err("invalid UTF-8 output from " + program) }
+    return Ok(HpsGovProcess { text: text, error: error, status: code })
+}
+
+fn hps_gov_git(dir: String, argv: Vec[String]) -> Result[HpsGovProcess, String] {
+    defer argv.destroy()
+    let args = Vec[String].new()
+    defer args.destroy()
+    args.push("-C")
+    args.push(dir)
+    args.push("-c")
+    args.push("core.quotePath=true")
+    for arg in argv { args.push(arg) }
+    return hps_gov_capture("git", args)
+}
+
+// Git C-quotes paths that contain control characters, backslashes, quotes,
+// or non-ASCII bytes. Decode its octal byte escapes, including newline names.
+fn hps_git_name(raw: String) -> Result[String, String] {
+    if !str_starts_with(raw, "\"") { return Ok(raw) }
+    if !ends_with(raw, "\"") { return Err("invalid quoted Git path") }
+    let out = buf_new()
+    defer { unsafe { keel_buf_free(out) } }
+    let end = str_len(raw) - 1
+    let mut i = 1
+    while i < end {
+        let mut byte = str_at(raw, i)
+        i += 1
+        if byte == 92 {
+            if i == end { return Err("invalid escape in Git path") }
+            let escape = str_at(raw, i)
+            i += 1
+            if escape >= 48 && escape <= 55 {
+                byte = escape - 48
+                let mut j = 0
+                while j < 2 {
+                    if i == end || str_at(raw, i) < 48 || str_at(raw, i) > 55 { return Err("invalid octal escape in Git path") }
+                    byte = byte * 8 + str_at(raw, i) - 48
+                    i += 1
+                    j += 1
+                }
+                if byte == 0 || byte > 255 { return Err("invalid byte in Git path") }
+            } else {
+                byte = match escape {
+                    34 => 34, 92 => 92, 97 => 7, 98 => 8, 102 => 12, 110 => 10, 114 => 13, 116 => 9, 118 => 11, _ => -1,
+                }
+                if byte < 0 { return Err("invalid escape in Git path") }
+            }
+        }
+        buf_push_byte(out, byte)
+    }
+    return Ok(buf_as_str(out) + "")
+}
+
+fn hps_gov_evidence(path: String) -> Result[String, String] {
+    let path = hps_canonical(path)
+    let fs = BuildCacheFs.open(path_dirname(path)) catch { return Err("unreadable governance evidence " + path) }
+    defer fs.destroy()
+    let text = fetch_read_text(fs, path_basename(path), 8388608) catch { return Err("unreadable governance evidence " + path) }
+    return Ok(text)
+}
+
+fn hps_gov_baseline(name: String) -> bool {
+    return name == "keel.baseline.json" || name == "keel.bench.baseline.json" || name == "keel.perf-lock.json"
+}
+
+fn hps_gov_bmeta(name: String) -> bool { return ends_with(name, ".bmeta") || ends_with(name, ".bmeta.json") }
+
+fn hps_gov_review(dir: String, base: String, changes: Vec[HpsGovChange]) -> Result[String, String] {
+    let origin = hps_gov_git(dir, hps_args(["rev-parse", "--show-toplevel"])) catch {
+        if base != "" { return Err("governance base requires a Git worktree") }
+        return Ok("")
+    }
+    if origin.status != 0 {
+        if base != "" { return Err("governance base requires a Git worktree") }
+        return Ok("")
+    }
+    let root = hps_trim_newlines(origin.text)
+    let mut id = "HEAD"
+    if base != "" {
+        let commit = try hps_gov_git(root, hps_args(["rev-parse", "--verify", "--end-of-options", base + "^{commit}"]))
+        if commit.status != 0 { return Err("cannot resolve governance base " + base) }
+        let merge = try hps_gov_git(root, hps_args(["merge-base", hps_trim_newlines(commit.text), "HEAD"]))
+        if merge.status != 0 { return Err("cannot compute merge-base for governance base " + base) }
+        id = hps_trim_newlines(merge.text)
+    }
+    let diff = try hps_gov_git(root, hps_args(["diff", "--no-ext-diff", "--binary", id, "--"]))
+    let listing = try hps_gov_git(root, hps_args(["diff", "--name-only", "--no-renames", id, "--"]))
+    if diff.status != 0 || listing.status != 0 { return Err("cannot read the reviewed Git diff") }
+    let names = split_vec(listing.text, "\n")
+    defer names.destroy()
+    for raw in names {
+        if raw == "" { continue }
+        let path = try hps_git_name(hps_trim_newlines(raw))
+        let name = path_basename(path)
+        if !hps_gov_baseline(name) && !hps_gov_bmeta(name) { continue }
+        let before = try hps_gov_git(root, hps_args(["show", id + ":" + path]))
+        let source = path_join(root, path)
+        let after = if canonical_file(source) == "" { "" } else { try hps_gov_evidence(source) }
+        changes.push(HpsGovChange { path: path,
+            before: if before.status == 0 { build_quote(before.text) } else { "" },
+            after: if canonical_file(source) != "" { build_quote(after) } else { "" } })
+    }
+    return Ok(diff.text)
+}
+
+fn hps_trim_newlines(text: String) -> String {
+    let mut end = str_len(text)
+    while end > 0 && (str_at(text, end - 1) == 10 || str_at(text, end - 1) == 13) { end -= 1 }
+    return str_slice(text, 0, end)
+}
+
+fn hps_gov_field(raw: String, name: String) -> String {
+    return hps_json_string(lsp_raw(raw, name)) ?? { "" }
+}
+
+fn hps_gov_snapshot(raw: String) -> String { return hps_json_string(raw) ?? { raw } }
+
+fn hps_gov_array(raw: String, name: String) -> Vec[String] {
+    let items = Vec[String].new()
+    let field = lsp_raw(raw, name)
+    if field != "" { hps_json_items(field, items) catch { items.clear() } }
+    return items
+}
+
+fn hps_required_items(raw: String, key: String) -> Result[Vec[String], String] {
+    let items = Vec[String].new()
+    hps_json_items(lsp_raw(raw, key), items) catch { items.destroy(); return Err("invalid " + key) }
+    return Ok(items)
+}
+
+fn hps_required_string(raw: String, key: String) -> Result[String, String] {
+    let Some(text) = hps_json_string(lsp_raw(raw, key)) else { return Err("invalid " + key) }
+    if text == "" { return Err("invalid " + key) }
+    return Ok(text)
+}
+
+fn hps_required_bool(raw: String, key: String) -> Result[bool, String] {
+    let field = lsp_raw(raw, key)
+    if field == "true" { return Ok(true) }
+    if field == "false" { return Ok(false) }
+    return Err("invalid " + key)
+}
+
+fn hps_gov_ids(raw: String, ids: Vec[String], config: Vec[HpsJsonField]) -> Result[void, String] {
+    if raw == "" { return Ok(void) }
+    let fields = Vec[HpsJsonField].new()
+    defer fields.destroy()
+    hps_json_fields(raw, fields) catch { return Err("invalid baseline") }
+    if hps_json_find(fields, "schema_version") != "1" { return Err("invalid baseline schema_version") }
+    let entries = try hps_required_items(raw, "entries")
+    defer entries.destroy()
+    for entry in entries {
+        let id = try hps_required_string(entry, "id")
+        if hps_has(ids, id) { return Err("invalid duplicate baseline id") }
+        ids.push(id)
+    }
+    for field in fields {
+        if field.key != "schema_version" && field.key != "entries" { config.push(field) }
+    }
+    return Ok(void)
+}
+
+fn hps_gov_bound(key: String, thresholds: bool) -> i64 {
+    if key == "min" || str_starts_with(key, "min_") { return 1 }
+    if thresholds || key == "max" || str_starts_with(key, "max_") { return -1 }
+    return 0
+}
+
+fn hps_gov_number(raw: String) -> Option[f64] {
+    let reader = JsonCursor.create(raw)
+    let value = reader.read_f64() catch { return None }
+    reader.expect_eof() catch { return None }
+    return Some(value)
+}
+
+fn hps_gov_tightened(old: String, new_value: String, bound: i64) -> bool {
+    if let Some(a) = hps_unsigned(old) {
+        if let Some(b) = hps_unsigned(new_value) { return if bound < 0 { b < a } else { b > a } }
+    }
+    let Some(a) = hps_gov_number(old) else { return false }
+    let Some(b) = hps_gov_number(new_value) else { return false }
+    return if bound < 0 { b < a } else { b > a }
+}
+
+fn hps_gov_bench_fields(old: Vec[HpsJsonField], current: Vec[HpsJsonField], thresholds: bool) -> Result[bool, String] {
+    for field in old {
+        let next = hps_json_find(current, field.key)
+        if next == "" { return Ok(true) }
+        if try hps_gov_bench(field.value, next, hps_gov_bound(field.key, thresholds), thresholds || field.key == "thresholds") {
+            return Ok(true)
+        }
+    }
+    for field in current {
+        if hps_json_find(old, field.key) == "" &&
+            (hps_gov_bound(field.key, thresholds) == 0 || !hps_gov_number(field.value).is_some()) { return Ok(true) }
+    }
+    return Ok(false)
+}
+
+fn hps_gov_bench(old: String, current: String, bound: i64, thresholds: bool) -> Result[bool, String] {
+    if (try build_canonical_json(old)) == (try build_canonical_json(current)) { return Ok(false) }
+    if bound != 0 && hps_gov_number(old).is_some() { return Ok(!hps_gov_tightened(old, current, bound)) }
+    let prior = Vec[HpsJsonField].new()
+    let after = Vec[HpsJsonField].new()
+    defer { prior.destroy(); after.destroy() }
+    hps_json_fields(old, prior) catch { return Ok(true) }
+    hps_json_fields(current, after) catch { return Ok(true) }
+    return hps_gov_bench_fields(prior, after, thresholds)
+}
+
+struct HpsGovFrame { key: String, limit: u64, aligned: bool, fallback_free: bool, }
+
+fn hps_gov_perf(raw: String, effects: Vec[String], frames: Vec[HpsGovFrame]) -> Result[void, String] {
+    if raw == "" { return Ok(void) }
+    if hps_gov_field(raw, "schema") != "keel.perf-lock.v1" { return Err("invalid perf-lock schema") }
+    let rules = try hps_required_items(raw, "forbid_effects")
+    defer rules.destroy()
+    for rule in rules {
+        let symbol = try hps_required_string(rule, "symbol")
+        let forbidden = try hps_required_items(rule, "forbid")
+        defer forbidden.destroy()
+        for value in forbidden {
+            let effect = hps_json_string(value) ?? { "" }
+            if effect != "alloc" && effect != "suspend" && effect != "evacuate" && effect != "cold_err" {
+                return Err("invalid forbidden effect")
+            }
+            hps_add(effects, bmeta_quote(symbol) + ":" + effect)
+        }
+    }
+    let budgets = try hps_required_items(raw, "frame_budgets")
+    defer budgets.destroy()
+    for rule in budgets {
+        let symbol = try hps_required_string(rule, "symbol")
+        let target = try hps_required_string(rule, "target")
+        let opt = try hps_required_string(rule, "opt_mode")
+        let generic = lsp_raw(rule, "generic_specialization")
+        let specialization = if generic == "" { "" } else { hps_json_string(generic) ?? { return Err("invalid generic_specialization") } }
+        let key = bmeta_quote(symbol) + "," + bmeta_quote(target) + "," + bmeta_quote(opt) + "," + bmeta_quote(specialization)
+        let limit = hps_unsigned(lsp_raw(rule, "max_coro_frame_bytes")) ?? { return Err("invalid max_coro_frame_bytes") }
+        let fallback = try hps_required_bool(rule, "require_zero_stackful_fallbacks")
+        let aligned = if lsp_raw(rule, "coro_frame_includes_header_align") == "" { true }
+            else { try hps_required_bool(rule, "coro_frame_includes_header_align") }
+        for frame in frames { if frame.key == key { return Err("invalid duplicate frame budget") } }
+        frames.push(HpsGovFrame { key: key, limit: limit, aligned: aligned, fallback_free: fallback })
+    }
+    return Ok(void)
+}
+
+fn hps_gov_relaxed(before: String, after: String, name: String) -> Result[bool, String] {
+    if name == "keel.perf-lock.json" {
+        let old_effects = Vec[String].new()
+        let new_effects = Vec[String].new()
+        let old_frames = Vec[HpsGovFrame].new()
+        let new_frames = Vec[HpsGovFrame].new()
+        defer { old_effects.destroy(); new_effects.destroy(); old_frames.destroy(); new_frames.destroy() }
+        try hps_gov_perf(before, old_effects, old_frames)
+        try hps_gov_perf(after, new_effects, new_frames)
+        for effect in old_effects { if !hps_has(new_effects, effect) { return Ok(true) } }
+        for previous in old_frames {
+            let mut kept = false
+            for current in new_frames {
+                if current.key != previous.key { continue }
+                kept = current.limit <= previous.limit && current.aligned == previous.aligned &&
+                    (!previous.fallback_free || current.fallback_free)
+                break
+            }
+            if !kept { return Ok(true) }
+        }
+        return Ok(false)
+    }
+    if name == "keel.baseline.json" {
+        let old_ids = Vec[String].new()
+        let new_ids = Vec[String].new()
+        let old_config = Vec[HpsJsonField].new()
+        let new_config = Vec[HpsJsonField].new()
+        defer { old_ids.destroy(); new_ids.destroy(); old_config.destroy(); new_config.destroy() }
+        try hps_gov_ids(before, old_ids, old_config)
+        try hps_gov_ids(after, new_ids, new_config)
+        for id in new_ids { if !hps_has(old_ids, id) { return Ok(true) } }
+        return hps_gov_bench_fields(old_config, new_config, false)
+    }
+    for snapshot in [before, after] {
+        if snapshot != "" {
+            let fields = Vec[HpsJsonField].new()
+            defer fields.destroy()
+            hps_json_fields(snapshot, fields) catch { return Err("invalid bench baseline") }
+        }
+    }
+    if before == "" { return Ok(false) }
+    if after == "" { return Ok(true) }
+    return hps_gov_bench(before, after, 0, false)
+}
+
+struct HpsGovMask { name: String, effects: u64, }
+
+fn hps_gov_add_masks(summary: String, field: String, prefix: String, masks: Vec[HpsGovMask]) -> Result[void, String] {
+    let functions = try hps_required_items(summary, field)
+    defer functions.destroy()
+    for function in functions {
+        let name = prefix + (try hps_required_string(function, "name"))
+        let effects = hps_unsigned(lsp_raw(function, "effect_mask")) ?? { return Err("invalid effect_mask") }
+        if effects > 4294967295 { return Err("invalid effect_mask") }
+        for old in masks { if old.name == name { return Err("invalid duplicate public symbol") } }
+        masks.push(HpsGovMask { name: name, effects: effects })
+    }
+    return Ok(void)
+}
+
+fn hps_gov_masks(text: String, masks: Vec[HpsGovMask]) -> Result[void, String] {
+    if text == "" { return Ok(void) }
+    if lsp_raw(text, "version") != "1" { return Err("invalid bmeta version") }
+    let summary = lsp_raw(text, "summary")
+    let package = hps_json_string(lsp_raw(summary, "package")) ?? { return Err("invalid package") }
+    let prefix = package + "::"
+    try hps_gov_add_masks(summary, "fns", prefix, masks)
+    if lsp_raw(summary, "methods") != "" { try hps_gov_add_masks(summary, "methods", prefix, masks) }
+    if lsp_raw(summary, "traits") != "" {
+        let traits = try hps_required_items(summary, "traits")
+        defer traits.destroy()
+        for trait_value in traits {
+            let name = try hps_required_string(trait_value, "name")
+            try hps_gov_add_masks(trait_value, "methods", prefix + name + ".", masks)
+        }
+    }
+    return Ok(void)
+}
+
+fn hps_gov_finding(findings: Vec[HpsGovFinding], code: String, scope: String, message: String) {
+    findings.push(HpsGovFinding { code: code, scope: scope, message: message })
+}
+
+fn hps_gov_ack(acks: Vec[String], scope: String, hash: String, now: i64) -> bool {
+    if hash == "" { return false }
+    for ack in acks {
+        if trim(hps_gov_field(ack, "ack_id")) != "" && trim(hps_gov_field(ack, "author")) != "" &&
+            trim(hps_gov_field(ack, "reason")) != "" && hps_gov_field(ack, "scope") == scope &&
+            (lsp_integer(ack, "expires_epoch") ?? { 0 }) > now && hps_gov_field(ack, "diff_sha256") == hash {
+            return true
+        }
+    }
+    return false
+}
+
+fn hps_gov_artifact_snapshot(raw: String) -> String {
+    if raw == "" || raw == "null" { return "" }
+    let decoded = hps_gov_snapshot(raw)
+    // An explicitly supplied empty file is a malformed artifact.
+    return if decoded == "" { " " } else { decoded }
+}
+
+fn hps_gov_artifact(change: HpsGovChange, acks: Vec[String], hash: String, now: i64, findings: Vec[HpsGovFinding]) {
+    let name = path_basename(change.path)
+    let before = hps_gov_artifact_snapshot(change.before)
+    let after = hps_gov_artifact_snapshot(change.after)
+    if hps_gov_baseline(name) {
+        let relaxed = hps_gov_relaxed(before, after, name) catch error {
+            hps_gov_finding(findings, "E1901", change.path, error)
+            return
+        }
+        if relaxed && !hps_gov_ack(acks, change.path, hash, now) {
+            hps_gov_finding(findings, "E1901", change.path, "baseline relaxation requires a bound human acknowledgement")
+        }
+    } else if hps_gov_bmeta(name) {
+        let old = Vec[HpsGovMask].new()
+        let current = Vec[HpsGovMask].new()
+        defer { old.destroy(); current.destroy() }
+        hps_gov_masks(before, old) catch error { hps_gov_finding(findings, "E1904", change.path, error); return }
+        hps_gov_masks(after, current) catch error { hps_gov_finding(findings, "E1904", change.path, error); return }
+        old.sort_by(|a: HpsGovMask, b: HpsGovMask| { return build_less(a.name, b.name) })
+        for mask in old {
+            let mut remaining: u64 = 0
+            for next in current { if next.name == mask.name { remaining = next.effects; break } }
+            let lost = mask.effects & (7 ^ (remaining & 7))
+            let scope = change.path + ":" + mask.name
+            if lost == 0 || hps_gov_ack(acks, scope, hash, now) { continue }
+            let mut message = "public contract lost"
+            if (lost & 2) != 0 { message = message + " @no_alloc" }
+            if (lost & 1) != 0 { message = message + " @no_suspend" }
+            if (lost & 4) != 0 { message = message + " @pure" }
+            hps_gov_finding(findings, "E1904", scope, message)
+        }
+    }
+}
+
+fn hps_gov_fixture(raw: String) -> Result[String, String] {
+    let hash = try hps_required_string(raw, "semantic_output_sha256")
+    if str_len(hash) != 64 || !manifest_lower_hex(hash) { return Err("invalid semantic_output_sha256") }
+    let buckets = lsp_raw(raw, "expected_error_buckets")
+    let fields = Vec[HpsJsonField].new()
+    defer fields.destroy()
+    hps_json_fields(buckets, fields) catch { return Err("invalid expected_error_buckets") }
+    for field in fields {
+        if field.key == "" || !hps_unsigned(field.value).is_some() { return Err("invalid expected_error_buckets") }
+    }
+    let cancelled = try hps_required_bool(raw, "cancel_delivery_verified")
+    let clean = try hps_required_bool(raw, "test_domain_audit_clean")
+    return Ok(hash + bmeta_bool(cancelled) + bmeta_bool(clean) + (try build_canonical_json(buckets)))
+}
+
+fn hps_gov_evaluate(input: String, base: String, evidence_path: String, compiler: String, ack_all: bool,
+    findings: Vec[HpsGovFinding]) -> Result[void, String] {
+    let entry = hps_canonical(if input == "" { "." } else { input })
+    let dir = if hps_is_dir(entry) { entry } else { path_dirname(entry) }
+    let changes = Vec[HpsGovChange].new()
+    defer changes.destroy()
+    let diff = try hps_gov_review(dir, base, changes)
+    let evidence = if evidence_path == "" { "{}" } else { try hps_gov_evidence(evidence_path) }
+    let _validated = try build_canonical_json(evidence)
+    let artifacts = hps_gov_array(evidence, "artifacts")
+    defer artifacts.destroy()
+    for item in artifacts {
+        changes.push(HpsGovChange { path: hps_gov_field(item, "path"), before: lsp_raw(item, "before"), after: lsp_raw(item, "after") })
+    }
+    let reviewed = if diff == "" && base == "" { hps_gov_field(evidence, "diff") } else { diff }
+    let trusted_path = unsafe { keel_env_get("KEEL_CI_GOVERNANCE_ACKS") }
+    let acks = Vec[String].new()
+    defer acks.destroy()
+    if trusted_path != "" {
+        let text = try hps_gov_evidence(trusted_path)
+        let _checked = try build_canonical_json(text)
+        hps_json_items(text, acks) catch { acks.clear() }
+    }
+    let mut blanket = ack_all
+    for ack in acks { if lsp_raw(ack, "ack_all") == "true" { blanket = true; break } }
+    if blanket { hps_gov_finding(findings, "E1901", "--ack-all", "blanket acknowledgement is prohibited in CI") }
+    let hash = if blanket || reviewed == "" || acks.is_empty() { "" } else { sha256_hex(reviewed) }
+    let now = unsafe { keel_wall_now_ns() } / 1000000000
+    for change in changes { hps_gov_artifact(change, acks, hash, now, findings) }
+    let traps = hps_gov_array(evidence, "trap_paths")
+    defer traps.destroy()
+    for trap in traps {
+        let symbol = hps_gov_field(trap, "symbol")
+        if hps_gov_field(trap, "decision") == "IsolateTask" && lsp_raw(trap, "holding_shared_lock") != "false" {
+            hps_gov_finding(findings, "E1902", symbol, "recovery can run while holding a shared lock")
+        }
+        let fields = hps_gov_array(trap, "preserved_trap_fields")
+        defer fields.destroy()
+        for field in ["kind", "message", "pcs", "pc_count", "holding_shared_lock"] {
+            let mut found = false
+            for item in fields { if hps_json_string(item) == Some(field) { found = true; break } }
+            if !found { hps_gov_finding(findings, "E1902", symbol, "TrapInfo drops " + field) }
+        }
+    }
+    let fixtures = hps_gov_array(evidence, "fixtures")
+    defer fixtures.destroy()
+    for item in fixtures {
+        let name = hps_gov_field(item, "fixture")
+        let before = hps_gov_snapshot(lsp_raw(item, "protected_manifest"))
+        let after = hps_gov_snapshot(lsp_raw(item, "observed_manifest"))
+        let expected = hps_gov_fixture(before) catch error { hps_gov_finding(findings, "E1903", name, error); continue }
+        let observed = hps_gov_fixture(after) catch error { hps_gov_finding(findings, "E1903", name, error); continue }
+        if expected != observed || lsp_raw(after, "cancel_delivery_verified") != "true" ||
+            lsp_raw(after, "test_domain_audit_clean") != "true" {
+            hps_gov_finding(findings, "E1903", name, "fixture output, error buckets, cancellation, or domain audit changed")
+        }
+    }
+    if input != "" || hpb_manifest_file(entry) != "" {
+        let args = hps_args(["check", entry, "--emit-sema-json"])
+        defer args.destroy()
+        let report = try hps_gov_capture(hps_compiler_path(compiler), args)
+        if report.text != "" {
+            let _snapshot = try build_canonical_json(report.text)
+            let issues = hps_gov_array(report.text, "diagnostics")
+            defer issues.destroy()
+            for issue in issues {
+                if hps_gov_field(issue, "severity") == "error" {
+                    let file = hps_json_string(lsp_raw(issue, "file")) ?? { input }
+                    hps_gov_finding(findings, hps_gov_field(issue, "code"), file, hps_gov_field(issue, "message"))
+                }
+            }
+        }
+        if report.status != 0 && findings.is_empty() { return Err("semantic governance check failed\n" + report.error) }
+    }
+    if base == "" && reviewed == "" && findings.is_empty() {
+        return Err("governance base is required on a clean checkout; pass --governance-base=<ref> or set KEEL_CI_GOVERNANCE_BASE")
+    }
+    return Ok(void)
+}
+
+fn hps_governance_write(text: String, stream: fn(String) -> bool, status: i64) -> i64 {
+    return if stream(text) { status } else { 2 }
+}
+
+pub fn host_run_governance(plan: DriverCommandPlan, compiler: String, out_stream: fn(String) -> bool,
+    err_stream: fn(String) -> bool) -> i64 {
+    if plan.action == "help" {
+        return hps_governance_write("usage: kova check [file|project] --ci-governance [--governance-base=<ref>] " +
+            "[--governance-evidence=<path>] [--json]\n", out_stream, 0)
+    }
+    let mut base = unsafe { keel_env_get("KEEL_CI_GOVERNANCE_BASE") }
+    if base == "" { base = unsafe { keel_env_get("GITHUB_BASE_SHA") } }
+    if base == "" {
+        let branch = unsafe { keel_env_get("GITHUB_BASE_REF") }
+        if branch != "" { base = "origin/" + branch }
+    }
+    base = driver_option(plan, "--governance-base") ?? { base }
+    let evidence = driver_option(plan, "--governance-evidence") ?? { unsafe { keel_env_get("KEEL_CI_GOVERNANCE_EVIDENCE") } }
+    let findings = Vec[HpsGovFinding].new()
+    defer findings.destroy()
+    let input = plan.inputs.get(0) ?? { "" }
+    hps_gov_evaluate(input, base, evidence, compiler, driver_has_option(plan, "--ack-all"), findings) catch error {
+        return hps_governance_write("error: " + error + "\n", err_stream, 2)
+    }
+    let status = if findings.is_empty() { 0 } else { 1 }
+    if plan.json_diagnostics {
+        let out = buf_new()
+        defer { unsafe { keel_buf_free(out) } }
+        buf_push_str(out, "{\"ok\":" + bmeta_bool(status == 0) + ",\"findings\":[")
+        let mut i = 0
+        while i < findings.len() {
+            let item = findings.index_get(i)
+            if i != 0 { buf_push_str(out, ",") }
+            buf_push_str(out, "{\"code\":" + bmeta_quote(item.code) + ",\"scope\":" + bmeta_quote(item.scope) +
+                ",\"message\":" + bmeta_quote(item.message) + "}")
+            i += 1
+        }
+        buf_push_str(out, "]}\n")
+        return hps_governance_write(buf_as_str(out), out_stream, status)
+    }
+    for item in findings {
+        if !err_stream(item.code + " " + item.scope + ": " + item.message + "\n") { return 2 }
+    }
+    return status
+}

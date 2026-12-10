@@ -1,0 +1,105 @@
+package kova_stage1
+
+// Copy beside the Stage-1 sources, import this module from a private copy of
+// kova_s1.kova, and call hdd_conformance_main() from its main. Build with
+// --self-link and KEEL_BACKEND_RSP pointing to the existing backend response.
+import host_debug_decode
+import driver_c_bindgen
+import std.collections.{Vec}
+import std.bytes.{Bytes}
+import std.text.{contains}
+
+fn hdd_fixture_put(wire: Bytes, offset: i64, width: i64, mut value: u64) {
+    for i in 0..width {
+        wire.set(offset + i, builtin.truncate[u8](value)) catch { assert_msg(false, "fixture write") }
+        value >>= 8
+    }
+}
+
+fn hdd_test_packets() {
+    let wire = Bytes.with_capacity(637) catch { assert_msg(false, "fixture allocation"); return }
+    defer wire.destroy()
+    wire.set_len(636)
+    hdd_fixture_put(wire, 0, 4, 0x4c45454b)
+    hdd_fixture_put(wire, 4, 4, 1)
+    hdd_fixture_put(wire, 24, 8, 7)
+    hdd_fixture_put(wire, 36, 4, 1)
+    hdd_fixture_put(wire, 368, 8, 0x1234)
+    hdd_fixture_put(wire, 624, 8, 0x1000)
+    hdd_fixture_put(wire, 632, 4, 0xcdc69cf4)
+    let expected = "{\"build_id\":\"\",\"coverage\":{\"dropped\":0,\"missing\":[{\"frame_index\":0,\"image_id\":0," +
+        "\"reason\":\"build_id_missing\"}],\"window\":null},\"data\":{\"carrier_kind\":0,\"domain_id\":0,\"kind\":\"\"," +
+        "\"message\":\"\",\"module_base\":4096,\"task_id\":0,\"thread_id\":7},\"frames\":[{\"image_id\":0," +
+        "\"inline_chain\":[],\"module\":null,\"pc\":4660,\"rel_addr\":null}],\"packet_kind\":\"crash_v1\"," +
+        "\"schema_version\":1,\"status\":\"partial\"}"
+    assert_msg(hdd_decode_crash_bytes(wire, "") == expected, "legacy report matches the native decoder")
+    wire.set_len(637)
+    assert_msg(contains(hdd_decode_crash_bytes(wire, ""), "\"reason\":\"unexpected_packet_size\""), "extra byte")
+    wire.set_len(636)
+    hdd_fixture_put(wire, 48, 1, 1)
+    assert_msg(contains(hdd_decode_crash_bytes(wire, ""), "\"reason\":\"bad_crc32\""), "checksum validation")
+    wire.set_len(7)
+    assert_msg(contains(hdd_decode_crash_bytes(wire, ""), "\"reason\":\"truncated_packet\""), "truncated header")
+}
+
+fn hdd_test_diagnostics() {
+    assert_msg(hdd_json_string("a\n\t\"\\é") == "\"a\\u000a\\u0009\\\"\\\\é\"", "probe JSON escaping")
+    let diagnostics = Vec[HddDiagnostic].new()
+    defer diagnostics.destroy()
+    diagnostics.push(HddDiagnostic { code: "A", offset: 5, length: 2, message: "a\tb", hint: "try again" })
+    diagnostics.push(HddDiagnostic { code: "B", severity: HddSeverity.Warning, offset: 8, message: "end" })
+    let source = "é\r\nabc\n"
+    let human = "error[A]: a\tb\n  --> src:2:2\n   |\n   | abc\n   |  ^^\n   = hint: try again\n" +
+        "warning[B]: end\n  --> src:3:1\n"
+    assert_msg(hdd_emit_diagnostics_human("src", source, diagnostics) == human, "byte-based positions and carets")
+    let json = "{\n  \"file\": \"src\",\n  \"error_count\": 1,\n  \"diagnostics\": [" +
+        "\n    {\"code\": \"A\", \"severity\": \"error\", \"line\": 2, \"col\": 2, \"end_line\": 2, \"end_col\": 4," +
+        " \"message\": \"a\\tb\", \"hint\": \"try again\"}," +
+        "\n    {\"code\": \"B\", \"severity\": \"warning\", \"line\": 3, \"col\": 1, \"end_line\": 3, \"end_col\": 1," +
+        " \"message\": \"end\"}\n  ]\n}\n"
+    assert_msg(hdd_emit_diagnostics_json("src", source, diagnostics) == json, "native diagnostics JSON layout")
+}
+
+fn hdd_test_snapshot() {
+    let text = "{\"files\":[{\"path\":\"app.kova\",\"package\":\"app\",\"import_decls\":[" +
+        "{\"resolved_path\":\"dep.kova\",\"is_lazy\":true},{\"is_lazy\":\"true\"}]}]," +
+        "\"references\":[{\"file\":\"app.kova\",\"name\":\"f\",\"target_name\":\"dep.f\"}]}"
+    let parsed = hdd_parse_stage1_wasm_files(text) catch { assert_msg(false, "valid snapshot"); return }
+    let Some(snapshot) = parsed else { assert_msg(false, "snapshot files"); return }
+    defer hdd_destroy_wasm_snapshot(snapshot)
+    let file = snapshot.files.index_get(0)
+    assert_msg(file.package_name == "app" && file.path == "app.kova", "snapshot file")
+    let first = file.imports.index_get(0)
+    let second = file.imports.index_get(1)
+    assert_msg(first.is_lazy && first.resolved_path == "dep.kova", "lazy import")
+    assert_msg(!second.is_lazy && second.resolved_path == "", "type defaults")
+    assert_msg(snapshot.references.index_get(0).target_name == "dep.f", "cross-file reference")
+    assert_msg(hdd_parse_stage1_wasm_files("{\"files\":[],\"ignored\":{\"a\":0,\"a\":1}}").is_err(), "duplicate nested key")
+    let missing = hdd_parse_stage1_wasm_files("{\"files\":null}") catch { assert_msg(false, "valid non-array"); return }
+    assert_msg(missing.is_none(), "optional snapshot")
+}
+
+fn hdd_test_interop() {
+    let records = Vec[CHeaderRecord].new()
+    let exports = Vec[CHeaderExport].new()
+    let params = Vec[CHeaderField].new()
+    defer {
+        params.destroy()
+        exports.destroy()
+        records.destroy()
+    }
+    params.push(CHeaderField { name: "data", type_name: "*u8" })
+    exports.push(CHeaderExport { symbol: "visit", result: "i32", params: params })
+    let header = hdd_emit_c_header(records, exports) catch error { assert_msg(false, error); return }
+    assert_msg(contains(header, "int32_t visit(const uint8_t *data);"), "C pointer declarator")
+    let bindings = hdd_parse_c_header(header, "visit.h") catch error { assert_msg(false, error); return }
+    assert_msg(contains(bindings, "fn visit(data: *u8) -> i32"), "bindgen preserves pointee constness")
+}
+
+pub fn hdd_conformance_main() -> i64 {
+    hdd_test_packets()
+    hdd_test_diagnostics()
+    hdd_test_snapshot()
+    hdd_test_interop()
+    return 0
+}

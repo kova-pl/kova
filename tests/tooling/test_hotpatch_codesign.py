@@ -40,7 +40,7 @@ class Fixture:
     def __init__(self, compiler: Path, root: Path):
         self.compiler = compiler
         self.root = root
-        self.source = root / "main.keel"
+        self.source = root / "main.kova"
         self.env = dict(
             os.environ,
             KEEL_GLOBAL_CACHE_DIR=str(root / "cache"),

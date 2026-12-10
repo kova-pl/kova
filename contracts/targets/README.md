@@ -136,7 +136,7 @@ cross musl target, a host-SDK shortcut, or a descriptor/runner mismatch.
 
 ## Reference executable fixture
 
-[reference.keel](fixtures/reference.keel) is the common executable probe. It
+[reference.kova](fixtures/reference.kova) is the common executable probe. It
 uses `@cfg` to select the target architecture and OS, checks `usize` size and
 alignment, checks the 64-bit scalar layout, and returns 0. It deliberately uses
 no I/O so the WASI probe has no accidental host imports.

@@ -22,7 +22,7 @@ SUITE = Path(__file__).resolve().parent
 REPO_ROOT = Path(__file__).resolve().parents[2]
 ROOT = REPO_ROOT
 SOURCES = {
-    "keel-o3": "keel/main.keel",
+    "keel-o3": "keel/main.kova",
     "go": "go/main.go",
     "rust-release": "rust/main.rs",
     "c": "c/main.c",

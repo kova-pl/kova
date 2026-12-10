@@ -17,8 +17,8 @@ if [[ -z ${KOVA:-} ]]; then
     fi
 fi
 
-"$KOVA" fmt --check "$suite/hints.keel" "$suite/call_boundaries.keel"
-for source in "$suite/hints.keel" "$suite/call_boundaries.keel"; do
+"$KOVA" fmt --check "$suite/hints.kova" "$suite/call_boundaries.kova"
+for source in "$suite/hints.kova" "$suite/call_boundaries.kova"; do
     "$KOVA" run "$source" --sanitize=mem
 done
 python3 -B "$suite/replay.py" "$KOVA"

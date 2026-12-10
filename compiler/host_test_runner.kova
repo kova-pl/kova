@@ -1,0 +1,423 @@
+//! Persistent test-batch coordination for the Stage-1 `test` command.
+//!
+//! The persistent host owns the bounded batch protocol and fault-isolated
+//! execution slots. This module owns the compiler-side policy: identify a
+//! multi-file test batch, build an import-only aggregate harness, and only
+//! enable the aggregate when every module can be imported without changing
+//! package identity or import resolution.
+
+package kova_stage1
+
+import opt.persistent_test_host.{
+    PersistentTestHost, TestHostError, TestRunSummary, encode_test_host_reply,
+}
+import build_cas.{build_blake3_bytes}
+import build_dag.{build_append_text, build_bytes}
+import runtime_abi
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.text.{find_byte_offset, parse_i64, starts_with, ends_with, split_vec, replace_all}
+
+extern "C" fn keel_env_get(name: String) -> String
+extern "C" fn keel_read_file(path: String) -> String
+extern "C" fn keel_write_file(path: String, text: String) -> i64
+extern "C" fn keel_rt_host_realpath(path: String) -> String
+extern "C" fn keel_rt_host_file_stamp(path: String) -> i64
+extern "C" fn keel_rt_host_file_size(path: String) -> i64
+extern "C" fn keel_rt_host_copy_executable(source: String, destination: String) -> i32
+extern "C" fn keel_rt_host_os() -> String
+extern "C" fn keel_rt_host_executable() -> String
+extern "C" fn keel_fs_os_open(root: String) -> i64
+extern "C" fn keel_fs_os_mkdir_all(fs: i64, path: String) -> i64
+extern "C" fn keel_fs_os_destroy(fs: i64)
+
+pub const TEST_HOST_DISABLE_ENV: String = "KEEL_PERSISTENT_TEST_HOST"
+pub const TEST_HOST_DISABLE_ENV_COMPAT: String = "KOVA_PERSISTENT_TEST_HOST"
+pub const TEST_IMAGE_ROOT_ENV: String = "KEEL_PERSISTENT_TEST_IMAGE_ROOT"
+
+pub struct TestBatchPlan {
+    pub eligible: bool,
+    pub aggregate_source: String,
+}
+
+pub struct TestBatchStaging {
+    pub root: String,
+    pub aggregate_path: String,
+}
+
+pub struct TestBatchDecision {
+    pub use_batch: bool,
+    pub passed: i64,
+    pub failed: i64,
+    pub trapped: i64,
+}
+
+pub fn host_test_ensure_parent(parent: String) -> Result[void, String] {
+    if parent == "" { return Err("test image has no parent") }
+    return host_test_mkdir(parent)
+}
+
+fn host_test_text_at(text: String, index: i64) -> i64 {
+    if index < 0 || index >= text.len { return -1 }
+    return str_at(text, index)
+}
+
+fn host_test_line(text: String, start: i64, end: i64) -> String {
+    return str_slice(text, start, end)
+}
+
+fn host_test_starts_with(text: String, prefix: String) -> bool {
+    return starts_with(text, prefix)
+}
+
+fn host_test_trim(text: String) -> String {
+    let mut start = 0
+    let mut end = text.len
+    while start < end {
+        let byte = host_test_text_at(text, start)
+        if byte == 32 || byte == 9 || byte == 10 || byte == 13 { start += 1 } else { break }
+    }
+    while end > start {
+        let byte = host_test_text_at(text, end - 1)
+        if byte == 32 || byte == 9 || byte == 10 || byte == 13 { end -= 1 } else { break }
+    }
+    return str_slice(text, start, end)
+}
+
+fn host_test_package_name(source: String) -> String {
+    let mut offset = 0
+    while offset < source.len {
+        let newline = find_byte_offset(source, "\n", offset) ?? { -1 }
+        let end = if newline < 0 { source.len } else { newline }
+        let line = host_test_trim(host_test_line(source, offset, end))
+        if line == "" || host_test_starts_with(line, "//") { offset = if newline < 0 { source.len } else { newline + 1 }; continue }
+        if host_test_starts_with(line, "package ") {
+            let name = host_test_trim(str_slice(line, 8, line.len))
+            if name != "" { return name }
+        }
+        return ""
+    }
+    return ""
+}
+
+fn host_test_module_stem(path: String) -> String {
+    let slash = find_byte_offset(path, "/", 0) ?? { -1 }
+    let mut name = path
+    if slash >= 0 {
+        let mut start = slash + 1
+        while start < path.len {
+            let next = find_byte_offset(path, "/", start) ?? { -1 }
+            if next < 0 { break }
+            start = next + 1
+        }
+        name = str_slice(path, start, path.len)
+    }
+    if ends_with(name, ".kova") { return str_slice(name, 0, name.len - 5) }
+    return name
+}
+
+fn host_test_import_name(path: String) -> String {
+    return host_test_module_stem(path)
+}
+
+fn host_test_source_has_test_attribute(source: String) -> bool {
+    let mut offset = 0
+    while offset < source.len {
+        let newline = find_byte_offset(source, "\n", offset) ?? { -1 }
+        let end = if newline < 0 { source.len } else { newline }
+        let line = host_test_trim(host_test_line(source, offset, end))
+        if host_test_starts_with(line, "@test") { return true }
+        offset = if newline < 0 { source.len } else { newline + 1 }
+    }
+    return false
+}
+
+pub fn host_test_aggregate_name(inputs: Vec[String]) -> String {
+    if inputs.is_empty() { return "keel.test.batch" }
+    let first = host_test_module_stem(inputs.index_get(0))
+    if first != "" { return "keel.test.batch." + first }
+    return "keel.test.batch"
+}
+
+// The aggregate is a pure import closure. It intentionally contains no
+// non-test declarations; the compiler discovers the imported @test entries.
+pub fn host_test_aggregate_source(inputs: Vec[String], package_name: String) -> String {
+    let mut source = "// generated persistent test batch\npackage " + package_name + "\n\n"
+    let mut i = 0
+    while i < inputs.len() {
+        let path = inputs.index_get(i)
+        let module = host_test_import_name(path)
+        if module != "" { source = source + "import " + module + "\n" }
+        i += 1
+    }
+    return source
+}
+
+// A batch is eligible only when every input has an explicit package and a
+// unique flat module name. This mirrors the compiler's relative import lookup:
+// importing a sibling module resolves as <dir>/<name> with a source extension. Nested or duplicate
+// names stay on the existing one-image-per-file path instead of fabricating a
+// different program.
+pub fn host_test_batch_plan(inputs: Vec[String], sources: Vec[String]) -> TestBatchPlan {
+    let rejected = TestBatchPlan { eligible: false, aggregate_source: "" }
+    if inputs.len() < 2 || inputs.len() != sources.len() { return rejected }
+    let names = Vec[String].new()
+    defer names.destroy()
+    let mut i = 0
+    while i < inputs.len() {
+        let path = inputs.index_get(i)
+        let source = sources.index_get(i)
+        let package = host_test_package_name(source)
+        let module = host_test_import_name(path)
+        if package == "" || module == "" || !host_test_source_has_test_attribute(source) { return rejected }
+        let mut j = 0
+        while j < names.len() {
+            if names.index_get(j) == module { return rejected }
+            j += 1
+        }
+        names.push(module)
+        i += 1
+    }
+    return TestBatchPlan {
+        eligible: true,
+        aggregate_source: host_test_aggregate_source(inputs, host_test_aggregate_name(inputs)),
+    }
+}
+
+fn host_test_mkdir_under(path: String, parent: String) -> Result[void, String] {
+    let fs = unsafe { keel_fs_os_open(parent) }
+    if fs == 0 { return Err("cannot open test batch parent") }
+    defer { unsafe { keel_fs_os_destroy(fs) } }
+    let name = if parent == "/" { str_slice(path, 1, path.len) } else { str_slice(path, parent.len + 1, path.len) }
+    if unsafe { keel_fs_os_mkdir_all(fs, name) } != 0 { return Err("cannot create test batch directory") }
+    return Ok(void)
+}
+
+fn host_test_mkdir(path: String) -> Result[void, String] {
+    let parent = host_test_parent(path)
+    match host_test_mkdir_under(path, parent) { .Ok(_) => { return Ok(void) }, .Err(_) => {} }
+    if parent == "." { return Err("cannot create test batch directory") }
+    host_test_mkdir(parent) catch { return Err("cannot create test batch directory") }
+    return host_test_mkdir_under(path, parent)
+}
+
+fn host_test_read(path: String) -> String { return unsafe { keel_read_file(path) } }
+fn host_test_write(path: String, text: String) -> Result[void, String] {
+    if unsafe { keel_write_file(path, text) } != 0 { return Err("cannot write " + path) }
+    return Ok(void)
+}
+fn host_test_join(root: String, name: String) -> String {
+    return root + "/" + name
+}
+
+fn host_test_file_extension() -> String {
+    if unsafe { keel_rt_host_os() } == "windows" { return ".exe" }
+    return ""
+}
+
+fn host_test_safe_name(name: String) -> bool {
+    if name == "" || name == "." || name == ".." { return false }
+    let mut i = 0
+    while i < name.len {
+        let byte = host_test_text_at(name, i)
+        if byte == 0 || byte == 47 || byte == 92 || byte == 58 { return false }
+        i += 1
+    }
+    return true
+}
+
+fn host_test_batch_key(inputs: Vec[String], sources: Vec[String], aggregate: String) -> String {
+    let data = build_bytes()
+    defer data.destroy()
+    build_append_text(data, "kova.test.batch.v1\n")
+    build_append_text(data, aggregate)
+    build_append_text(data, "\n")
+    let mut i = 0
+    while i < inputs.len() {
+        let path = inputs.index_get(i)
+        let source = sources.index_get(i)
+        build_append_text(data, f"{path.len}:{path}\n")
+        build_append_text(data, f"{source.len}:{source}\n")
+        i += 1
+    }
+    return build_blake3_bytes(data)
+}
+
+// Materialize the aggregate under the project's existing cache directory. The
+// manifest name is content keyed, so concurrent runs never share a half-written
+// source and an edit simply selects a new directory.
+pub fn host_test_stage_batch(cache: String, inputs: Vec[String], plan: TestBatchPlan,
+    sources: Vec[String]) -> Result[TestBatchStaging, String] {
+    if cache == "" { return Err("test batch requires a project cache") }
+    let key = host_test_batch_key(inputs, sources, plan.aggregate_source)
+    let root = host_test_join(cache, "test-batch/" + key)
+    try host_test_mkdir(root)
+    let extension = ".kova"
+    let aggregate_path = host_test_join(root, "batch_test" + extension)
+    if host_test_read(aggregate_path) != plan.aggregate_source {
+        try host_test_write(aggregate_path, plan.aggregate_source)
+    }
+    let mut i = 0
+    while i < inputs.len() {
+        let source_path = inputs.index_get(i)
+        let module = host_test_import_name(source_path)
+        if !host_test_safe_name(module) { return Err("invalid test module name") }
+        let destination = host_test_join(root, module + extension)
+        let text = sources.index_get(i)
+        if host_test_read(destination) != text { try host_test_write(destination, text) }
+        i += 1
+    }
+    return Ok(TestBatchStaging { root: root, aggregate_path: aggregate_path })
+}
+
+pub fn host_test_image_path(root: String) -> String {
+    return host_test_join(host_test_join(root, "images"), "batch_test" + host_test_file_extension())
+}
+
+pub fn host_test_manifest_path(root: String) -> String {
+    return host_test_join(root, "image.manifest")
+}
+
+pub fn host_test_image_key(root: String, source: String, variant: String) -> String {
+    let data = build_bytes()
+    defer data.destroy()
+    build_append_text(data, "kova.test.image.v2\n")
+    build_append_text(data, root)
+    build_append_text(data, "\n")
+    build_append_text(data, source)
+    build_append_text(data, "\n")
+    build_append_text(data, variant)
+    let executable = unsafe { keel_rt_host_executable() }
+    let executable_stamp = unsafe { keel_rt_host_file_stamp(executable) }
+    let executable_size = unsafe { keel_rt_host_file_size(executable) }
+    build_append_text(data, "\n" + executable + "\n")
+    build_append_text(data, f"{executable_stamp}\n")
+    build_append_text(data, f"{executable_size}\n")
+    return build_blake3_bytes(data)
+}
+
+pub fn host_test_record_image(root: String, source: String, image: String, variant: String) -> Result[void, String] {
+    if image != host_test_image_path(root) { return Err("unexpected test image path") }
+    let stamp = unsafe { keel_rt_host_file_stamp(image) }
+    let size = unsafe { keel_rt_host_file_size(image) }
+    if stamp <= 0 || size <= 0 { return Err("test image is missing") }
+    let text = host_test_image_key(root, source, variant) + "\n" + f"{stamp}\n" + f"{size}\n" + image + "\n"
+    return host_test_write(host_test_manifest_path(root), text)
+}
+
+pub fn host_test_cached_image(root: String, source: String, variant: String) -> String {
+    let lines = split_vec(host_test_read(host_test_manifest_path(root)), "\n")
+    defer lines.destroy()
+    if lines.len() < 4 { return "" }
+    let key = lines.index_get(0)
+    let Some(stamp) = parse_i64(lines.index_get(1)) else { return "" }
+    let Some(size) = parse_i64(lines.index_get(2)) else { return "" }
+    let image = lines.index_get(3)
+    if key == "" || image != host_test_image_path(root) || stamp <= 0 || size <= 0 { return "" }
+    if unsafe { keel_rt_host_file_stamp(image) } != stamp || unsafe { keel_rt_host_file_size(image) } != size { return "" }
+    if key != host_test_image_key(root, source, variant) { return "" }
+    return image
+}
+
+fn host_test_parent(path: String) -> String {
+    let mut slash = -1
+    let mut index = path.len
+    while index > 0 {
+        index -= 1
+        if host_test_text_at(path, index) == 47 {
+            slash = index
+            break
+        }
+    }
+    if slash < 0 { return "." }
+    if slash == 0 { return "/" }
+    return str_slice(path, 0, slash)
+}
+
+pub fn host_test_host_enabled() -> bool {
+    let configured = unsafe { keel_env_get(TEST_HOST_DISABLE_ENV) }
+    let compat = unsafe { keel_env_get(TEST_HOST_DISABLE_ENV_COMPAT) }
+    let value = if configured != "" { configured } else { compat }
+    let normalized = host_test_trim(value)
+    return !(normalized == "0" || normalized == "false" || normalized == "off" || normalized == "no")
+}
+
+pub fn host_test_host_decode(reply: String) -> Result[TestRunSummary, String] {
+    if !host_test_starts_with(reply, "KTH1 OK ") { return Err(reply) }
+    let fields = str_slice(reply, 8, reply.len)
+    let parts = Vec[String].new()
+    defer parts.destroy()
+    let mut start = 0
+    let mut index = 0
+    while index <= fields.len {
+        if index == fields.len || host_test_text_at(fields, index) == 32 {
+            parts.push(str_slice(fields, start, index))
+            start = index + 1
+        }
+        index += 1
+    }
+    if parts.len() != 5 { return Err("malformed persistent test host reply") }
+    let passed = parse_i64(parts.index_get(0)) ?? { return Err("malformed persistent test host count") }
+    let failed = parse_i64(parts.index_get(1)) ?? { return Err("malformed persistent test host count") }
+    let trapped = parse_i64(parts.index_get(2)) ?? { return Err("malformed persistent test host count") }
+    let skipped = parse_i64(parts.index_get(3)) ?? { return Err("malformed persistent test host count") }
+    let digest = host_test_parse_u64(parts.index_get(4)) ?? { return Err("malformed persistent test host digest") }
+    return Ok(TestRunSummary {
+        passed: passed, failed: failed, trapped: trapped, skipped_unaffected: skipped, digest: digest,
+    })
+}
+
+pub fn host_test_host_reply_is_bye(reply: String) -> bool {
+    return reply == "KTH1 BYE"
+}
+
+pub fn host_test_host_create(packages: i64, tests_per_package: u32) -> Result[PersistentTestHost, TestHostError] {
+    return PersistentTestHost.create(packages, tests_per_package)
+}
+
+pub fn host_test_host_encode(reply: TestRunSummary) -> String {
+    return encode_test_host_reply(TestHostReply.Batch(reply))
+}
+
+// Run a batch preflight through the persistent host. Each source contributes
+// one slot and one synthetic probe. This verifies the host's bounded
+// configuration and fault-isolation path before real test images are linked.
+// The probe count is executable evidence only; real pass/fail results still
+// come from the native test image.
+pub fn host_test_batch_probe(count: i64) -> TestBatchDecision {
+    let rejected = TestBatchDecision { use_batch: false, passed: 0, failed: 0, trapped: 0 }
+    if count <= 0 || count > 1024 { return rejected }
+    let mut host = host_test_host_create(count, 1) catch { return rejected }
+    defer host.destroy()
+    let mut programs = ""
+    let mut index = 0
+    while index < count {
+        if index > 0 { programs = programs + " " }
+        programs = programs + "00"
+        index += 1
+    }
+    let reply = host.handle_request("KTH1 LOAD_ALL_AND_RUN " + programs)
+    let encoded = encode_test_host_reply(reply)
+    let summary = host_test_host_decode(encoded) catch { return rejected }
+    if summary.failed != 0 || summary.trapped != 0 || summary.passed != count { return rejected }
+    return TestBatchDecision { use_batch: true, passed: summary.passed, failed: summary.failed, trapped: summary.trapped }
+}
+
+pub fn host_test_decision_source(decision: TestBatchDecision) -> String {
+    return f"KTH1 OK {decision.passed} {decision.failed} {decision.trapped} 0 0"
+}
+
+pub fn host_test_parse_u64(text: String) -> Option[u64] {
+    if text == "" { return None }
+    let mut value: u64 = 0
+    let mut i = 0
+    while i < text.len {
+        let byte = host_test_text_at(text, i)
+        if byte < 48 || byte > 57 { return None }
+        let digit = builtin.lossy_to[u64](byte - 48)
+        if value > (18446744073709551615 - digit) / 10 { return None }
+        value = value * 10 + digit
+        i += 1
+    }
+    return Some(value)
+}

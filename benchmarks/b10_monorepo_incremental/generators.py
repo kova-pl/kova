@@ -12,11 +12,11 @@ from pathlib import Path
 MIX_COUNT = 24
 GO_MODULE = "example.com/bench-monorepo"
 
-KEEL_MANIFEST = """{
+KEEL_MANIFEST = """Mod {
     name: "bench_monorepo",
     version: "0.1.0",
-    keel: "0.2.0",
-    paths: ["src", "keel.mod"],
+    kova: "0.2.0",
+    paths: ["src", "mod.kova"],
     capabilities: [],
 }
 """
@@ -460,8 +460,8 @@ def cargo_package(name: str, deps: list[int]) -> str:
 def write_workspace(language: str, root: Path, graph: tuple[list[int], ...]) -> Workspace:
     leaves = leaf_packages(graph)
     if language == "keel":
-        write_source(root / "keel.mod", KEEL_MANIFEST)
-        write_source(root / "src/main.keel", keel_main(leaves))
+        write_source(root / "mod.kova", KEEL_MANIFEST)
+        write_source(root / "src/main.kova", keel_main(leaves))
         generate_package = keel_package
     elif language == "go":
         write_source(root / "go.mod", f"module {GO_MODULE}\n\ngo 1.20\n")
@@ -485,7 +485,7 @@ def write_workspace(language: str, root: Path, graph: tuple[list[int], ...]) -> 
     for index, deps in enumerate(graph):
         name = package_name(index)
         if language == "keel":
-            path = root / "src" / name / f"{name}.keel"
+            path = root / "src" / name / f"{name}.kova"
         elif language == "go":
             path = root / name / f"{name}.go"
         else:

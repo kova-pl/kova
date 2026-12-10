@@ -1,0 +1,75 @@
+package kova_stage1
+
+// FV2-03 (KOV-892): Collision-safe built-in contract annotation schema table.
+// Kept in a dedicated pure-Kovar module so `compiler/annotations.kova` (`v0.4.2-syntax` migration)
+// experiences zero rebase conflicts while exposing exact target/repeatability/validate-isolation rules.
+
+const FV_ANN_OK: i64 = 0
+const FV_ANN_ERR_UNKNOWN: i64 = 1
+const FV_ANN_ERR_BAD_TARGET: i64 = 2
+const FV_ANN_ERR_DUPLICATE_NON_REPEATABLE: i64 = 3
+const FV_ANN_DIAG_STRUCT_INV_IS_VALIDATE_ONLY: i64 = 4
+
+// Target kinds
+const FV_TARGET_FN: i64 = 1
+const FV_TARGET_STRUCT: i64 = 2
+const FV_TARGET_WHILE_STMT: i64 = 3
+const FV_TARGET_TRAIT_FN: i64 = 4
+const FV_TARGET_FIELD: i64 = 5
+
+// Annotation IDs
+const FV_ANN_REQUIRES: i64 = 101
+const FV_ANN_ENSURES: i64 = 102
+const FV_ANN_LOOP_INVARIANT: i64 = 103
+const FV_ANN_DECREASES: i64 = 104
+const FV_ANN_MODIFIES: i64 = 105
+const FV_ANN_TRUSTED: i64 = 106
+const FV_ANN_SPEC: i64 = 107
+const FV_ANN_INVARIANT: i64 = 108
+
+fn fv_annotation_allows_target(ann_id: i64, target_kind: i64) -> bool {
+    if ann_id == FV_ANN_REQUIRES || ann_id == FV_ANN_ENSURES || ann_id == FV_ANN_MODIFIES {
+        return target_kind == FV_TARGET_FN || target_kind == FV_TARGET_TRAIT_FN
+    }
+    if ann_id == FV_ANN_LOOP_INVARIANT {
+        return target_kind == FV_TARGET_WHILE_STMT
+    }
+    if ann_id == FV_ANN_DECREASES {
+        return target_kind == FV_TARGET_WHILE_STMT || target_kind == FV_TARGET_FN
+    }
+    if ann_id == FV_ANN_TRUSTED || ann_id == FV_ANN_SPEC {
+        return target_kind == FV_TARGET_FN
+    }
+    if ann_id == FV_ANN_INVARIANT {
+        return target_kind == FV_TARGET_STRUCT || target_kind == FV_TARGET_FN
+    }
+    return false
+}
+
+fn fv_annotation_is_repeatable(ann_id: i64) -> bool {
+    return ann_id == FV_ANN_REQUIRES || ann_id == FV_ANN_ENSURES ||
+        ann_id == FV_ANN_LOOP_INVARIANT || ann_id == FV_ANN_MODIFIES ||
+        ann_id == FV_ANN_INVARIANT
+}
+
+fn fv_validate_contract_annotation(
+    ann_id: i64,
+    target_kind: i64,
+    occurrence_count: i64,
+    claimed_as_static_proof_fact: bool,
+) -> i64 {
+    if ann_id < FV_ANN_REQUIRES || ann_id > FV_ANN_INVARIANT {
+        return FV_ANN_ERR_UNKNOWN
+    }
+    if !fv_annotation_allows_target(ann_id, target_kind) {
+        return FV_ANN_ERR_BAD_TARGET
+    }
+    if occurrence_count > 1 && !fv_annotation_is_repeatable(ann_id) {
+        return FV_ANN_ERR_DUPLICATE_NON_REPEATABLE
+    }
+    // `struct @invariant` generates runtime `validate()` on mainline; never silently treat as proved static fact!
+    if ann_id == FV_ANN_INVARIANT && target_kind == FV_TARGET_STRUCT && claimed_as_static_proof_fact {
+        return FV_ANN_DIAG_STRUCT_INV_IS_VALIDATE_ONLY
+    }
+    return FV_ANN_OK
+}

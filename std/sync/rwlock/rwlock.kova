@@ -1,75 +1,1029 @@
-// Keel public API reference for the fair upgradable RwLock.
-// See rwlock.keel for the compilable implementation.
+//! Fair upgradable reader/writer lock for Keel.
+//!
+//! `RwLock[T]` grants queued acquisitions in FIFO order. A queued writer
+//! blocks later readers, and releasing a writer admits compatible requests at
+//! the head of the queue. Only one upgradable-read guard may exist at a time.
+//! It can coexist with ordinary readers. A pending `upgrade` takes priority
+//! over queued requests and waits for existing readers to release their guards.
+//!
+//! `RwLock` values copy the shared handle. Guards are `@unique`: transfer them
+//! with `move`, and release them with `using` or an explicit `destroy`.
 
-enum RwLockErr {
+package std.sync.rwlock
+
+import std.collections.{Vec}
+import std.internal.opaque.{OpaqueHandle}
+import std.internal.rt.{
+    keel_sync_completion_create,
+    keel_sync_completion_complete,
+    keel_sync_completion_destroy,
+}
+import std.internal.rt.{keel_task_ambient_cancel}
+import std.mem.{__alloc_state, __free_state}
+import std.sync.{Completion, SyncErr}
+import std.task.{is_canceled}
+
+const RW_READ: i64 = 1
+const RW_WRITE: i64 = 2
+const RW_UPGRADABLE: i64 = 3
+const RW_UPGRADE: i64 = 4
+
+const WAIT_PENDING: i64 = 0
+const WAIT_GRANTED: i64 = 1
+const WAIT_POISONED: i64 = 2
+const WAIT_CANCELED: i64 = 3
+
+const MEM_ACQUIRE: i32 = 1
+const MEM_RELEASE: i32 = 2
+const MEM_ACQ_REL: i32 = 3
+
+const GATE_HELD: i64 = 1
+const GATE_UPGRADE: i64 = 2
+const GATE_TICKET_STEP: i64 = 4
+
+// Native select kind from rt_sync.h.
+const SELECT_COMPLETION: i32 = 2
+
+// rt_coro.h takes addresses here. Keel passes them as 64-bit register values
+// on the supported targets.
+extern "C" fn keel_atomic_i64_load(value: i64, order: i32) -> i64
+extern "C" fn keel_atomic_i64_fetch_add(value: i64, delta: i64, order: i32) -> i64
+extern "C" fn keel_atomic_i64_cas(value: i64, expected: i64, desired: i64, order: i32) -> bool
+extern "C" fn keel_select_wait(arms: i64, count: u64, cancel: *mut void, deadline_ns: i64,
+    winner: i64,
+) -> i32
+
+pub enum RwLockErr {
     Poisoned,
     Canceled,
     TimedOut,
     Other,
 }
 
-struct RwLockSnapshot {
+pub struct RwLockSnapshot {
+    pub readers: i64,
+    pub writer: bool,
+    pub upgrader: bool,
+    pub waiting: i64,
+    pub poisoned: bool,
+}
+
+struct RwLockState {
     readers: i64,
-    writer: bool,
-    upgrader: bool,
-    waiting: i64,
-    poisoned: bool,
+    writer: i64,
+    upgrader: i64,
+    upgrading: i64,
+    upgrade_record: i64,
+    poisoned: i64,
 }
 
-struct RwLock[T] {
-    // Private FIFO queue, ticket gate, state record, and protected cell.
+struct WaitRecord {
+    mode: i64,
+    status: i64,
+    completion: Completion,
 }
 
-fn create(initial: T) -> RwLock[T]
-fn read(self) -> Result[ReadGuard[T], RwLockErr]
-fn read_until(self, deadline_ns: i64) -> Result[ReadGuard[T], RwLockErr]
-fn try_read(self) -> Option[ReadGuard[T]]
-fn write(self) -> Result[WriteGuard[T], RwLockErr]
-fn write_until(self, deadline_ns: i64) -> Result[WriteGuard[T], RwLockErr]
-fn try_write(self) -> Option[WriteGuard[T]]
-fn upgradable_read(self) -> Result[UpgradableReadGuard[T], RwLockErr]
-fn upgradable_read_until(self, deadline_ns: i64) -> Result[UpgradableReadGuard[T], RwLockErr]
-fn try_upgradable_read(self) -> Option[UpgradableReadGuard[T]]
-fn snapshot(self) -> RwLockSnapshot
-fn is_poisoned(self) -> bool
-fn poison(self) -> void
-fn destroy(self) -> void
+struct RwLockStateTag {}
+struct GateTag {}
+struct AdmissionProbeTag {}
+
+// keel_select_arm_t has a 32-bit kind and a two-word payload union.
+@repr(.c)
+struct SelectCompletionArm {
+    kind: i32,
+    completion: i64,
+    padding: i64,
+}
+
+struct AdmissionProbe {
+    address: OpaqueHandle[AdmissionProbeTag],
+}
+
+impl AdmissionProbe {
+    fn create() -> AdmissionProbe {
+        let address = __alloc_state(sizeof[SelectCompletionArm]())
+        assert_msg(address != 0, "std.sync.rwlock: out of memory")
+        errdefer __free_state(address)
+        let completion = unsafe { keel_sync_completion_create() }
+        assert_msg(completion != 0, "std.sync.rwlock: out of memory")
+        unsafe {
+            keel_sync_completion_complete(completion)
+            ptr_store[SelectCompletionArm](address, 0, SelectCompletionArm {
+                kind: SELECT_COMPLETION,
+                completion: completion,
+                padding: 0,
+            },
+            )
+        }
+        return AdmissionProbe { address: OpaqueHandle[AdmissionProbeTag].from_raw(address) }
+    }
+
+    fn check(self, deadline_ns: i64) -> Result[void, RwLockErr] {
+        // The completed arm needs no registration or parking. The runtime
+        // checks task cancellation and the explicit, inherited, and shield
+        // deadlines before it can select the arm.
+        let status = unsafe {
+            keel_select_wait(self.address.raw(), 1, keel_task_ambient_cancel(), deadline_ns, 0)
+        }
+        // KEEL_WAIT_* statuses from rt_sync.h.
+        return match builtin.to[i64](status) {
+            1 => Ok(void),
+            2 => Err(RwLockErr.Canceled),
+            3 => Err(RwLockErr.TimedOut),
+            _ => Err(RwLockErr.Other),
+        }
+    }
+
+    fn destroy(self) -> void {
+        let address = self.address.raw()
+        unsafe {
+            let arm = ptr_load[SelectCompletionArm](address, 0)
+            keel_sync_completion_destroy(arm.completion)
+        }
+        __free_state(address)
+    }
+}
+
+@repr(.c)
+struct GateWords {
+    next: i64,
+    serving: i64,
+    expected: i64,
+}
+
+// Tickets are multiples of four. In the serving word, GATE_HELD marks a
+// ticket holder and GATE_UPGRADE marks a try_upgrade attempt. The latter
+// owns the gate by itself, or requests a reservation release if a ticket
+// holder was already inside. Neither path suspends or invokes user code.
+struct SpinGate {
+    address: OpaqueHandle[GateTag],
+}
+
+impl SpinGate {
+    fn create() -> SpinGate {
+        let address = __alloc_state(sizeof[GateWords]())
+        assert_msg(address != 0, "std.sync.rwlock: out of memory")
+        unsafe {
+            ptr_store[GateWords](address, 0, GateWords { next: 0, serving: 0, expected: 0 })
+        }
+        return SpinGate { address: OpaqueHandle[GateTag].from_raw(address) }
+    }
+
+    fn lock(self) -> void {
+        let base = self.address.raw()
+        let ticket = unsafe { keel_atomic_i64_fetch_add(base, GATE_TICKET_STEP, MEM_ACQ_REL) }
+        let serving = base + sizeof[i64]()
+        let expected = serving + sizeof[i64]()
+        while true {
+            if unsafe { keel_atomic_i64_load(serving, MEM_ACQUIRE) } == ticket {
+                // Only the caller whose ticket is serving uses the CAS scratch.
+                let locked = unsafe {
+                    ptr_store[i64](expected, 0, ticket)
+                    keel_atomic_i64_cas(serving, expected, ticket + GATE_HELD, MEM_ACQUIRE)
+                }
+                if locked {
+                    return
+                }
+            }
+        }
+    }
+
+    fn try_unlock(self) -> bool {
+        let serving = self.address.raw() + sizeof[i64]()
+        let expected = serving + sizeof[i64]()
+        return unsafe {
+            let ticket = keel_atomic_i64_load(serving, MEM_ACQUIRE) & -GATE_TICKET_STEP
+            ptr_store[i64](expected, 0, ticket + GATE_HELD)
+            keel_atomic_i64_cas(serving, expected, ticket + GATE_TICKET_STEP, MEM_RELEASE)
+        }
+    }
+
+    fn unlock_after_deferred_release(self) -> void {
+        let serving = self.address.raw() + sizeof[i64]()
+        let step = GATE_TICKET_STEP - GATE_HELD - GATE_UPGRADE
+        let _ = unsafe { keel_atomic_i64_fetch_add(serving, step, MEM_ACQ_REL) }
+    }
+
+    fn try_lock_for_upgrade(self) -> bool {
+        let serving = self.address.raw() + sizeof[i64]()
+        // Only one upgradable guard can publish this bit. The atomic update
+        // either takes the free gate or hands release to its current owner.
+        let previous = unsafe { keel_atomic_i64_fetch_add(serving, GATE_UPGRADE, MEM_ACQ_REL) }
+        return (previous & GATE_HELD) == 0
+    }
+
+    fn unlock_after_try_upgrade(self) -> void {
+        let serving = self.address.raw() + sizeof[i64]()
+        let _ = unsafe { keel_atomic_i64_fetch_add(serving, -GATE_UPGRADE, MEM_RELEASE) }
+    }
+
+    fn destroy(self) {
+        __free_state(self.address.raw())
+    }
+}
+
+fn state_load(address: i64) -> RwLockState {
+    return unsafe { ptr_load[RwLockState](address, 0) }
+}
+
+fn state_store(address: i64, state: RwLockState) -> void {
+    unsafe { ptr_store[RwLockState](address, 0, state) }
+}
+
+fn wait_load(address: i64) -> WaitRecord {
+    return unsafe { ptr_load[WaitRecord](address, 0) }
+}
+
+fn wait_store(address: i64, record: WaitRecord) -> void {
+    unsafe { ptr_store[WaitRecord](address, 0, record) }
+}
+
+fn wait_mark(address: i64, status: i64) -> void {
+    let mut record = wait_load(address)
+    if record.status != WAIT_PENDING {
+        return
+    }
+    record.status = status
+    wait_store(address, record)
+    record.completion.complete()
+}
+
+fn wait_free(address: i64) -> void {
+    let record = wait_load(address)
+    record.completion.destroy()
+    __free_state(address)
+}
+
+fn wait_index(waiters: Vec[i64], address: i64) -> i64 {
+    let mut index = 0
+    while index < waiters.len() {
+        if waiters.index_get(index) == address {
+            return index
+        }
+        index += 1
+    }
+    return -1
+}
+
+fn wait_queue_remove(waiters: Vec[i64], address: i64) -> void {
+    let index = wait_index(waiters, address)
+    if index >= 0 {
+        let _ = waiters.remove(index)
+    }
+}
+
+fn wait_queue_has_exclusive(waiters: Vec[i64]) -> bool {
+    let mut index = 0
+    while index < waiters.len() {
+        let record = wait_load(waiters.index_get(index))
+        if record.status == WAIT_PENDING &&
+        (record.mode == RW_WRITE || record.mode == RW_UPGRADE) {
+            return true
+        }
+        index += 1
+    }
+    return false
+}
+
+fn grant_record(address: i64) -> void {
+    wait_mark(address, WAIT_GRANTED)
+}
+
+fn owned_vec[T](capacity: i64) -> Vec[T] {
+    return match Vec[T].try_owned_with_capacity(capacity) {
+        Some(move vector) => vector,
+        None => {
+            assert_msg(false, "std.sync.rwlock: out of memory")
+            owned_vec[T](0)
+        },
+    }
+}
+
+fn cell_create[T](value: T) -> Vec[T] {
+    let cell = owned_vec[T](1)
+    cell.push(value)
+    return cell
+}
+
+fn cell_get[T](cell: Vec[T]) -> T {
+    return cell.index_get(0)
+}
+
+fn cell_set[T](cell: Vec[T], value: T) -> void {
+    let _ = cell.set(0, value)
+}
+
+fn sync_wait_error(error: SyncErr) -> RwLockErr {
+    return match error {
+        SyncErr.Canceled => RwLockErr.Canceled,
+        SyncErr.TimedOut => RwLockErr.TimedOut,
+        _ => RwLockErr.Other,
+    }
+}
+
+fn pump[T](lock: RwLock[T], mut state: RwLockState) -> RwLockState {
+    if state.poisoned != 0 {
+        return state
+    }
+
+    // An upgrade is already exclusive in intent. It must not queue behind a
+    // writer that is itself blocked by this upgrader's reservation.
+    if state.upgrading != 0 {
+        if state.upgrade_record == 0 {
+            state.upgrading = 0
+        } else if state.writer == 0 && state.readers == 0 {
+            let address = state.upgrade_record
+            grant_record(address)
+            state.upgrader = 0
+            state.writer = 1
+            state.upgrading = 0
+            state.upgrade_record = 0
+        }
+        return state
+    }
+
+    while lock.waiters.len() > 0 {
+        let address = lock.waiters.index_get(0)
+        let record = wait_load(address)
+        if record.status != WAIT_PENDING {
+            let _ = lock.waiters.remove(0)
+            continue
+        }
+
+        if record.mode == RW_READ {
+            if state.writer != 0 {
+                break
+            }
+            state.readers += 1
+            let _ = lock.waiters.remove(0)
+            grant_record(address)
+            continue
+        }
+
+        if record.mode == RW_UPGRADABLE {
+            if state.writer != 0 || state.upgrader != 0 {
+                break
+            }
+            state.upgrader = 1
+            let _ = lock.waiters.remove(0)
+            grant_record(address)
+            continue
+        }
+
+        if record.mode == RW_WRITE {
+            if state.writer != 0 || state.upgrader != 0 || state.readers != 0 {
+                break
+            }
+            state.writer = 1
+            let _ = lock.waiters.remove(0)
+            grant_record(address)
+            break
+        }
+
+        // RW_UPGRADE is tracked separately from the ordinary queue.
+        let _ = lock.waiters.remove(0)
+        wait_mark(address, WAIT_CANCELED)
+    }
+    return state
+}
+
+fn release_mode[T](lock: RwLock[T], mut state: RwLockState, mode: i64) -> RwLockState {
+    if mode == RW_READ {
+        if state.readers > 0 {
+            state.readers -= 1
+        }
+    } else if mode == RW_UPGRADABLE {
+        state.upgrader = 0
+    } else {
+        state.writer = 0
+    }
+    return pump(lock, state)
+}
+
+fn poison_locked[T](lock: RwLock[T], mut state: RwLockState) -> RwLockState {
+    state.poisoned = 1
+    if state.upgrading != 0 {
+        if state.upgrade_record != 0 {
+            wait_mark(state.upgrade_record, WAIT_POISONED)
+        }
+        state.upgrading = 0
+        state.upgrade_record = 0
+    }
+    while lock.waiters.len() > 0 {
+        let address = lock.waiters.index_get(0)
+        let _ = lock.waiters.remove(0)
+        wait_mark(address, WAIT_POISONED)
+    }
+    return state
+}
+
+fn enqueue_wait[T](lock: RwLock[T], mut state: RwLockState, mode: i64) -> i64 {
+    let address = __alloc_state(sizeof[WaitRecord]())
+    assert_eq(if address != 0 { 1 } else { 0 }, 1)
+    let completion = Completion.create()
+    wait_store(address, WaitRecord {
+        mode: mode,
+        status: WAIT_PENDING,
+        completion: completion,
+    },
+    )
+    lock.waiters.push(address)
+    state = pump(lock, state)
+    state_store(lock.state.raw(), state)
+    return address
+}
+
+fn acquire_until[T](lock: RwLock[T], mode: i64, deadline_ns: i64) -> Result[void, RwLockErr] {
+    lock.gate.lock()
+    if is_canceled() {
+        lock.unlock_gate()
+        return Err(RwLockErr.Canceled)
+    }
+    let mut state = state_load(lock.state.raw())
+    if state.poisoned != 0 {
+        lock.unlock_gate()
+        return Err(RwLockErr.Poisoned)
+    }
+    lock.probe.check(deadline_ns) catch error {
+        lock.unlock_gate()
+        return Err(error)
+    }
+
+    // Uncontended fast path, and the only barging opportunity: once a waiter
+    // exists, admission follows FIFO order.
+    if lock.waiters.len() == 0 {
+        if mode == RW_READ && state.writer == 0 && state.upgrading == 0 {
+            state.readers += 1
+            state_store(lock.state.raw(), state)
+            lock.unlock_gate()
+            return Ok(void)
+        }
+        if mode == RW_WRITE && state.writer == 0 && state.upgrader == 0 &&
+        state.readers == 0 && state.upgrading == 0 {
+            state.writer = 1
+            state_store(lock.state.raw(), state)
+            lock.unlock_gate()
+            return Ok(void)
+        }
+        if mode == RW_UPGRADABLE && state.writer == 0 && state.upgrader == 0 &&
+        state.upgrading == 0 {
+            state.upgrader = 1
+            state_store(lock.state.raw(), state)
+            lock.unlock_gate()
+            return Ok(void)
+        }
+    }
+
+    let address = enqueue_wait(lock, state, mode)
+    let mut record = wait_load(address)
+    if record.status == WAIT_GRANTED {
+        lock.probe.check(deadline_ns) catch error {
+            let released = release_mode(lock, state_load(lock.state.raw()), mode)
+            state_store(lock.state.raw(), released)
+            lock.unlock_gate()
+            wait_free(address)
+            return Err(error)
+        }
+        lock.unlock_gate()
+        wait_free(address)
+        return Ok(void)
+    }
+    lock.unlock_gate()
+
+    let mut interrupted = 0
+    let mut interrupted_error = RwLockErr.Other
+    match record.completion.wait_until(deadline_ns) {
+        Ok(_) => {},
+        Err(error) => {
+            interrupted = 1
+            interrupted_error = sync_wait_error(error)
+        },
+    }
+
+    lock.gate.lock()
+    state = state_load(lock.state.raw())
+    record = wait_load(address)
+    if record.status == WAIT_PENDING {
+        wait_queue_remove(lock.waiters, address)
+        wait_mark(address, WAIT_CANCELED)
+        state = pump(lock, state)
+        state_store(lock.state.raw(), state)
+        lock.unlock_gate()
+        wait_free(address)
+        if interrupted != 0 {
+            return Err(interrupted_error)
+        }
+        return Err(RwLockErr.Other)
+    }
+
+    if record.status == WAIT_POISONED {
+        lock.unlock_gate()
+        wait_free(address)
+        return Err(RwLockErr.Poisoned)
+    }
+
+    // The grant can race cancellation/deadline. If the waiter is already
+    // interrupted, give the admission back before reporting the error.
+    if interrupted == 0 {
+        lock.probe.check(deadline_ns) catch error {
+            interrupted = 1
+            interrupted_error = error
+        }
+    }
+    if interrupted != 0 {
+        state = release_mode(lock, state, mode)
+        state_store(lock.state.raw(), state)
+        lock.unlock_gate()
+        wait_free(address)
+        return Err(interrupted_error)
+    }
+    lock.unlock_gate()
+    wait_free(address)
+    return Ok(void)
+}
+
+fn upgrade_until[T](lock: RwLock[T], deadline_ns: i64) -> Result[void, RwLockErr] {
+    lock.gate.lock()
+    let mut state = state_load(lock.state.raw())
+    if is_canceled() {
+        state = release_mode(lock, state, RW_UPGRADABLE)
+        state_store(lock.state.raw(), state)
+        lock.unlock_gate()
+        return Err(RwLockErr.Canceled)
+    }
+    if state.poisoned != 0 {
+        state = release_mode(lock, state, RW_UPGRADABLE)
+        state_store(lock.state.raw(), state)
+        lock.unlock_gate()
+        return Err(RwLockErr.Poisoned)
+    }
+    lock.probe.check(deadline_ns) catch error {
+        state = release_mode(lock, state, RW_UPGRADABLE)
+        state_store(lock.state.raw(), state)
+        lock.unlock_gate()
+        return Err(error)
+    }
+
+    if state.writer == 0 && state.readers == 0 {
+        state.upgrader = 0
+        state.writer = 1
+        state_store(lock.state.raw(), state)
+        lock.unlock_gate()
+        return Ok(void)
+    }
+
+    assert_eq(state.upgrader, 1)
+    assert_eq(state.upgrading, 0)
+    let address = __alloc_state(sizeof[WaitRecord]())
+    assert_eq(if address != 0 { 1 } else { 0 }, 1)
+    let completion = Completion.create()
+    wait_store(address, WaitRecord {
+        mode: RW_UPGRADE,
+        status: WAIT_PENDING,
+        completion: completion,
+    },
+    )
+    state.upgrading = 1
+    state.upgrade_record = address
+    state = pump(lock, state)
+    state_store(lock.state.raw(), state)
+
+    let mut record = wait_load(address)
+    if record.status == WAIT_GRANTED {
+        lock.probe.check(deadline_ns) catch error {
+            let released = release_mode(lock, state_load(lock.state.raw()), RW_WRITE)
+            state_store(lock.state.raw(), released)
+            lock.unlock_gate()
+            wait_free(address)
+            return Err(error)
+        }
+        lock.unlock_gate()
+        wait_free(address)
+        return Ok(void)
+    }
+    lock.unlock_gate()
+
+    let mut interrupted = 0
+    let mut interrupted_error = RwLockErr.Other
+    match record.completion.wait_until(deadline_ns) {
+        Ok(_) => {},
+        Err(error) => {
+            interrupted = 1
+            interrupted_error = sync_wait_error(error)
+        },
+    }
+
+    lock.gate.lock()
+    state = state_load(lock.state.raw())
+    record = wait_load(address)
+    if record.status == WAIT_PENDING {
+        state.upgrading = 0
+        state.upgrade_record = 0
+        wait_mark(address, WAIT_CANCELED)
+        state = release_mode(lock, state, RW_UPGRADABLE)
+        state_store(lock.state.raw(), state)
+        lock.unlock_gate()
+        wait_free(address)
+        if interrupted != 0 {
+            return Err(interrupted_error)
+        }
+        return Err(RwLockErr.Other)
+    }
+
+    if record.status == WAIT_POISONED {
+        state.upgrader = 0
+        state.upgrading = 0
+        state.upgrade_record = 0
+        state = pump(lock, state)
+        state_store(lock.state.raw(), state)
+        lock.unlock_gate()
+        wait_free(address)
+        return Err(RwLockErr.Poisoned)
+    }
+
+    if interrupted == 0 {
+        lock.probe.check(deadline_ns) catch error {
+            interrupted = 1
+            interrupted_error = error
+        }
+    }
+    if interrupted != 0 {
+        state = release_mode(lock, state, RW_WRITE)
+        state_store(lock.state.raw(), state)
+        lock.unlock_gate()
+        wait_free(address)
+        return Err(interrupted_error)
+    }
+    lock.unlock_gate()
+    wait_free(address)
+    return Ok(void)
+}
+
+// Copies share the same gate, queue, protected cell, and poison state. Destroy
+// one copy only after every guard and every other copy is no longer in use.
+pub struct RwLock[T] {
+    gate: SpinGate,
+    probe: AdmissionProbe,
+    waiters: Vec[i64],
+    state: OpaqueHandle[RwLockStateTag],
+    cell: Vec[T],
+}
+
+impl[T] RwLock[T] {
+    pub fn create(initial: T) -> RwLock[T] {
+        let state_address = __alloc_state(sizeof[RwLockState]())
+        assert_eq(if state_address != 0 { 1 } else { 0 }, 1)
+        errdefer __free_state(state_address)
+        state_store(state_address, RwLockState {
+            readers: 0,
+            writer: 0,
+            upgrader: 0,
+            upgrading: 0,
+            upgrade_record: 0,
+            poisoned: 0,
+        },
+        )
+        let gate = SpinGate.create()
+        errdefer gate.destroy()
+        let probe = AdmissionProbe.create()
+        errdefer probe.destroy()
+        let waiters = owned_vec[i64](8)
+        errdefer waiters.destroy()
+        return RwLock[T] {
+            gate: gate,
+            probe: probe,
+            waiters: waiters,
+            state: OpaqueHandle[RwLockStateTag].from_raw(state_address),
+            cell: cell_create[T](initial),
+        }
+    }
+
+    // Wait using the task's cancellation and inherited deadline.
+    pub fn read(self) -> Result[ReadGuard[T], RwLockErr] {
+        return self.read_until(0)
+    }
+
+    // Absolute monotonic deadline in nanoseconds. Zero adds no explicit deadline.
+    pub fn read_until(self, deadline_ns: i64) -> Result[ReadGuard[T], RwLockErr] {
+        try acquire_until(self, RW_READ, deadline_ns)
+        return Ok(ReadGuard[T] { lock: self })
+    }
+
+    pub fn try_read(self) -> Option[ReadGuard[T]] {
+        self.gate.lock()
+        let mut state = state_load(self.state.raw())
+        if state.poisoned != 0 || state.writer != 0 || state.upgrading != 0 ||
+        wait_queue_has_exclusive(self.waiters) {
+            self.unlock_gate()
+            return None
+        }
+        state.readers += 1
+        state_store(self.state.raw(), state)
+        self.unlock_gate()
+        return Some(ReadGuard[T] { lock: self })
+    }
+
+    pub fn write(self) -> Result[WriteGuard[T], RwLockErr] {
+        return self.write_until(0)
+    }
+
+    pub fn write_until(self, deadline_ns: i64) -> Result[WriteGuard[T], RwLockErr] {
+        try acquire_until(self, RW_WRITE, deadline_ns)
+        return Ok(WriteGuard[T] { lock: self })
+    }
+
+    pub fn try_write(self) -> Option[WriteGuard[T]] {
+        self.gate.lock()
+        let mut state = state_load(self.state.raw())
+        if state.poisoned != 0 || state.writer != 0 || state.upgrader != 0 ||
+        state.readers != 0 || state.upgrading != 0 || self.waiters.len() != 0 {
+            self.unlock_gate()
+            return None
+        }
+        state.writer = 1
+        state_store(self.state.raw(), state)
+        self.unlock_gate()
+        return Some(WriteGuard[T] { lock: self })
+    }
+
+    pub fn upgradable_read(self) -> Result[UpgradableReadGuard[T], RwLockErr] {
+        return self.upgradable_read_until(0)
+    }
+
+    pub fn upgradable_read_until(
+        self,
+        deadline_ns: i64,
+    ) -> Result[UpgradableReadGuard[T], RwLockErr] {
+        try acquire_until(self, RW_UPGRADABLE, deadline_ns)
+        return Ok(UpgradableReadGuard[T] { lock: self })
+    }
+
+    pub fn try_upgradable_read(self) -> Option[UpgradableReadGuard[T]] {
+        self.gate.lock()
+        let mut state = state_load(self.state.raw())
+        if state.poisoned != 0 || state.writer != 0 || state.upgrader != 0 ||
+        state.upgrading != 0 || wait_queue_has_exclusive(self.waiters) {
+            self.unlock_gate()
+            return None
+        }
+        state.upgrader = 1
+        state_store(self.state.raw(), state)
+        self.unlock_gate()
+        return Some(UpgradableReadGuard[T] { lock: self })
+    }
+
+    pub fn snapshot(self) -> RwLockSnapshot {
+        self.gate.lock()
+        let state = state_load(self.state.raw())
+        let waiting = self.waiters.len() + state.upgrading
+        self.unlock_gate()
+        return RwLockSnapshot {
+            readers: state.readers,
+            writer: state.writer != 0,
+            upgrader: state.upgrader != 0,
+            waiting: waiting,
+            poisoned: state.poisoned != 0,
+        }
+    }
+
+    pub fn is_poisoned(self) -> bool {
+        return self.snapshot().poisoned
+    }
+
+    // Existing guards retain their access and must still be released. Every
+    // parked acquisition and pending upgrade wakes with `Poisoned`.
+    pub fn poison(self) -> void {
+        self.gate.lock()
+        let state = state_load(self.state.raw())
+        let poisoned = poison_locked(self, state)
+        state_store(self.state.raw(), poisoned)
+        self.unlock_gate()
+    }
+
+    fn release_read(self) -> void {
+        self.gate.lock()
+        let state = state_load(self.state.raw())
+        let released = release_mode(self, state, RW_READ)
+        state_store(self.state.raw(), released)
+        self.unlock_gate()
+    }
+
+    fn release_write(self) -> void {
+        self.gate.lock()
+        let state = state_load(self.state.raw())
+        let released = release_mode(self, state, RW_WRITE)
+        state_store(self.state.raw(), released)
+        self.unlock_gate()
+    }
+
+    fn release_upgradable(self) -> void {
+        self.gate.lock()
+        let state = state_load(self.state.raw())
+        let released = release_mode(self, state, RW_UPGRADABLE)
+        state_store(self.state.raw(), released)
+        self.unlock_gate()
+    }
+
+    fn downgrade_upgradable(self) -> void {
+        self.gate.lock()
+        let mut state = state_load(self.state.raw())
+        state.upgrader = 0
+        state.readers += 1
+        state = pump(self, state)
+        state_store(self.state.raw(), state)
+        self.unlock_gate()
+    }
+
+    fn downgrade_write(self) -> void {
+        self.gate.lock()
+        let mut state = state_load(self.state.raw())
+        state.writer = 0
+        state.readers += 1
+        state = pump(self, state)
+        state_store(self.state.raw(), state)
+        self.unlock_gate()
+    }
+
+    fn unlock_gate(self) -> void {
+        if !self.gate.try_unlock() {
+            let state = state_load(self.state.raw())
+            let released = release_mode(self, state, RW_UPGRADABLE)
+            state_store(self.state.raw(), released)
+            self.gate.unlock_after_deferred_release()
+        }
+    }
+
+    fn try_upgrade_to_write(self) -> bool {
+        if !self.gate.try_lock_for_upgrade() {
+            return false
+        }
+        let mut state = state_load(self.state.raw())
+        let upgraded = state.poisoned == 0 && state.writer == 0 && state.readers == 0
+        if upgraded {
+            state.upgrader = 0
+            state.writer = 1
+        } else {
+            state = release_mode(self, state, RW_UPGRADABLE)
+        }
+        state_store(self.state.raw(), state)
+        self.gate.unlock_after_try_upgrade()
+        return upgraded
+    }
+
+    // The caller must have dropped every guard and every copy. An active
+    // waiter means teardown would free storage still referenced by a parked
+    // task, so this traps instead of creating a use-after-free.
+    pub fn destroy(self) {
+        self.gate.lock()
+        let state = state_load(self.state.raw())
+        assert_msg(state.readers == 0 && state.writer == 0 && state.upgrader == 0 &&
+            state.upgrading == 0 && self.waiters.len() == 0,
+            "RwLock.destroy requires all guards, copies, and waiters to be gone",
+        )
+        let state_address = self.state.raw()
+        let gate = self.gate
+        let waiters = self.waiters
+        let cell = self.cell
+        self.unlock_gate()
+        gate.destroy()
+        self.probe.destroy()
+        waiters.destroy()
+        cell.destroy()
+        __free_state(state_address)
+    }
+}
 
 @unique
-struct ReadGuard[T] {
-    // Private owner of one shared-read admission.
+pub struct ReadGuard[T] {
+    lock: RwLock[T],
 }
 
-fn get(self) -> T
-fn with[R](self, f: fn(T) -> R) -> R
-fn release(move self) -> void
-fn destroy(move self) -> void
+impl[T] ReadGuard[T] {
+    pub fn get(self) -> T {
+        return cell_get[T](self.lock.cell)
+    }
+
+    pub fn with [R](self, f: fn(T) -> R) -> R {
+        return f(cell_get[T](self.lock.cell))
+    }
+
+    pub fn release(move self) -> void {
+        self.destroy()
+    }
+
+    pub fn destroy(move self) -> void {
+        let lock = move self.lock
+        lock.release_read()
+    }
+}
 
 @unique
-struct WriteGuard[T] {
-    // Private owner of one exclusive admission.
+pub struct WriteGuard[T] {
+    lock: RwLock[T],
 }
 
-fn get(self) -> T
-fn set(self, value: T) -> void
-fn replace(self, value: T) -> T
-fn update(self, f: fn(T) -> T) -> T
-fn with[R](self, f: fn(T) -> R) -> R
-fn downgrade(move self) -> ReadGuard[T]
-fn poison(move self) -> void
-fn release(move self) -> void
-fn destroy(move self) -> void
+impl[T] WriteGuard[T] {
+    pub fn get(self) -> T {
+        return cell_get[T](self.lock.cell)
+    }
+
+    pub fn set(self, value: T) -> void {
+        cell_set[T](self.lock.cell, value)
+    }
+
+    pub fn replace(self, value: T) -> T {
+        let previous = cell_get[T](self.lock.cell)
+        cell_set[T](self.lock.cell, value)
+        return previous
+    }
+
+    pub fn update(self, f: fn(T) -> T) -> T {
+        let next = f(cell_get[T](self.lock.cell))
+        cell_set[T](self.lock.cell, next)
+        return next
+    }
+
+    pub fn with [R](self, f: fn(T) -> R) -> R {
+        return f(cell_get[T](self.lock.cell))
+    }
+
+    // Atomically replace the exclusive guard with a shared reader.
+    pub fn downgrade(move self) -> ReadGuard[T] {
+        let lock = move self.lock
+        lock.downgrade_write()
+        return ReadGuard[T] { lock: lock }
+    }
+
+    // Mark the lock poisoned and release this writer in one linear handoff.
+    pub fn poison(move self) -> void {
+        let lock = move self.lock
+        lock.poison()
+        lock.release_write()
+    }
+
+    pub fn release(move self) -> void {
+        self.destroy()
+    }
+
+    pub fn destroy(move self) -> void {
+        let lock = move self.lock
+        lock.release_write()
+    }
+}
 
 @unique
-struct UpgradableReadGuard[T] {
-    // Private owner of the single upgradable-read reservation.
+pub struct UpgradableReadGuard[T] {
+    lock: RwLock[T],
 }
 
-fn get(self) -> T
-fn with[R](self, f: fn(T) -> R) -> R
-fn upgrade(move self) -> Result[WriteGuard[T], RwLockErr]
-fn upgrade_until(move self, deadline_ns: i64) -> Result[WriteGuard[T], RwLockErr]
-fn try_upgrade(move self) -> Option[WriteGuard[T]]
-fn downgrade(move self) -> ReadGuard[T]
-fn release(move self) -> void
-fn destroy(move self) -> void
+impl[T] UpgradableReadGuard[T] {
+    pub fn get(self) -> T {
+        return cell_get[T](self.lock.cell)
+    }
+
+    pub fn with [R](self, f: fn(T) -> R) -> R {
+        return f(cell_get[T](self.lock.cell))
+    }
+
+    // Wait for readers that already coexist with this guard to drain. New
+    // readers cannot overtake the upgrade. On cancellation, timeout, or
+    // poisoning this guard is released and no lock count leaks.
+    pub fn upgrade(move self) -> Result[WriteGuard[T], RwLockErr] {
+        let lock = move self.lock
+        try upgrade_until(lock, 0)
+        return Ok(WriteGuard[T] { lock: lock })
+    }
+
+    pub fn upgrade_until(move self, deadline_ns: i64) -> Result[WriteGuard[T], RwLockErr] {
+        let lock = move self.lock
+        try upgrade_until(lock, deadline_ns)
+        return Ok(WriteGuard[T] { lock: lock })
+    }
+
+    // One non-blocking attempt. On success this is now a writer; on failure
+    // the upgradable reservation is released and None is returned.
+    pub fn try_upgrade(move self) -> Option[WriteGuard[T]] {
+        let lock = move self.lock
+        if lock.try_upgrade_to_write() {
+            return Some(WriteGuard[T] { lock: lock })
+        }
+        return None
+    }
+
+    // Atomically turn the upgrade reservation into an ordinary reader. A
+    // writer that was already queued remains blocked until this reader drops.
+    pub fn downgrade(move self) -> ReadGuard[T] {
+        let lock = move self.lock
+        lock.downgrade_upgradable()
+        return ReadGuard[T] { lock: lock }
+    }
+
+    pub fn release(move self) -> void {
+        self.destroy()
+    }
+
+    pub fn destroy(move self) -> void {
+        let lock = move self.lock
+        lock.release_upgradable()
+    }
+}

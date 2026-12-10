@@ -54,11 +54,11 @@ PHASES = [
     "total_us",
 ]
 
-MANIFEST = """{
+MANIFEST = """Mod {
     name: "bench_monorepo",
     version: "0.1.0",
-    keel: "0.2.0",
-    paths: ["src", "keel.mod"],
+    kova: "0.2.0",
+    paths: ["src", "mod.kova"],
     capabilities: [],
 }
 """
@@ -268,14 +268,14 @@ def generate_main(package_count: int) -> str:
 def write_workspace(root: Path, package_count: int) -> tuple[list[Path], int]:
     src = root / "src"
     src.mkdir(parents=True, exist_ok=True)
-    (root / "keel.mod").write_text(MANIFEST, encoding="utf-8")
-    (src / "main.keel").write_text(generate_main(package_count), encoding="utf-8")
+    (root / "mod.kova").write_text(MANIFEST, encoding="utf-8")
+    (src / "main.kova").write_text(generate_main(package_count), encoding="utf-8")
     files: list[Path] = []
     total_lines = 0
     for index in range(package_count):
         directory = src / package_name(index)
         directory.mkdir(parents=True, exist_ok=True)
-        path = directory / f"{package_name(index)}.keel"
+        path = directory / f"{package_name(index)}.kova"
         text = generate_package(index, dependencies(index))
         path.write_text(text, encoding="utf-8")
         files.append(path)
@@ -304,6 +304,8 @@ def run_build(
     command += extra_args or []
     started = time.perf_counter()
     environment = os.environ.copy()
+    # Keep warm builds on the path that reports frontend and CGU cache counters.
+    environment["KEEL_NOOP_FASTPATH"] = "0"
     environment["KEEL_CACHE_DIR"] = str(cache_dir)
     environment.pop("KEEL_GLOBAL_CACHE_DIR", None)
     environment.update(env_extra or {})
@@ -535,7 +537,7 @@ def cache_self_test(kova: str, packages: int = 12) -> list[str]:
         # (e) multi-worktree reuse: identical sources in a different directory
         # must hit the entries the first worktree produced.
         shutil.copytree(workspace / "src", mirror / "src")
-        shutil.copy2(workspace / "keel.mod", mirror / "keel.mod")
+        shutil.copy2(workspace / "mod.kova", mirror / "mod.kova")
         mirror_output = mirror / "bin" / "app"
         mirror_output.parent.mkdir(parents=True, exist_ok=True)
         _, mirror_timings = run_build(kova, mirror, mirror_output, cache)
@@ -574,7 +576,7 @@ def bundled_invalidation_test(kova: str, packages: int = 4) -> list[str]:
         namespaces = ("std", "x")
         for namespace in namespaces:
             (prefix / namespace).mkdir()
-            (prefix / namespace / "dummy.keel").write_text("// bundled placeholder\n", encoding="utf-8")
+            (prefix / namespace / "dummy.kova").write_text("// bundled placeholder\n", encoding="utf-8")
         probe = subprocess.run([str(binary), "--version"], capture_output=True, text=True)
         if probe.returncode != 0 or not probe.stdout.startswith("kova "):
             return ["bundled edit: skipped (relocated compiler copy cannot run here)"]
@@ -594,14 +596,14 @@ def bundled_invalidation_test(kova: str, packages: int = 4) -> list[str]:
                 "bundled edit: unchanged sources did not hit the whole-program cache"
             )
         for namespace in namespaces:
-            placeholder = prefix / namespace / "dummy.keel"
+            placeholder = prefix / namespace / "dummy.kova"
             placeholder.write_text("// bundled placeholder, edited\n", encoding="utf-8")
             edited = build()
             if edited["frontend_whole_hits"] != 0 or edited["frontend_patch_hits"] != 0:
                 raise SystemExit(f"bundled edit: editing {namespace}/* reused a stale frontend entry")
             if build()["frontend_whole_hits"] != 1:
                 raise SystemExit(f"bundled edit: the rebuilt entry for {namespace} was not reusable")
-            notes.append(f"bundled edit: {namespace}/*.keel changes invalidate the frontend cache")
+            notes.append(f"bundled edit: {namespace}/*.kova changes invalidate the frontend cache")
         return notes
     finally:
         for directory in (prefix, workspace, cache):
@@ -622,10 +624,10 @@ def bundled_symlink_invalidation_test(kova: str) -> list[str]:
         # A dotted directory name cannot be a component of a bundled import.
         clone = root / "x/com.example.code_sign_clone/Contents"
         clone.mkdir(parents=True)
-        unrelated_source = clone / "ignored.keel"
+        unrelated_source = clone / "ignored.kova"
         unrelated_source.write_text("// unrelated\n", encoding="utf-8")
-        (workspace / "keel.mod").write_text(MANIFEST, encoding="utf-8")
-        (workspace / "src/main.keel").write_text(
+        (workspace / "mod.kova").write_text(MANIFEST, encoding="utf-8")
+        (workspace / "src/main.kova").write_text(
             "package bench_monorepo\nimport x.probe\n"
             "pub fn main() -> i64 { println(marker())\nreturn 0 }\n",
             encoding="utf-8",
@@ -639,7 +641,7 @@ def bundled_symlink_invalidation_test(kova: str) -> list[str]:
                 return ["bundled symlink: skipped (Windows symlink privilege required)"]
             raise
 
-        source = target / "probe.keel"
+        source = target / "probe.kova"
         template = 'package x.probe\npub fn marker() -> String { return "%s" }\n'
         source.write_text(template % "original", encoding="utf-8")
         output = workspace / ("probe.exe" if os.name == "nt" else "probe")
@@ -674,15 +676,15 @@ def bundled_symlink_invalidation_test(kova: str) -> list[str]:
         if os.name != "nt":
             # Stage-1 resolves a file link before looking for relative imports.
             # A file alias can therefore reach into the skipped tree.
-            alias_source = clone / "alias.keel"
+            alias_source = clone / "alias.kova"
             alias_source.write_text("package alias\nimport helper\n", encoding="utf-8")
-            (workspace / "src/alias.keel").symlink_to(alias_source)
-            (workspace / "src/main.keel").write_text(
+            (workspace / "src/alias.kova").symlink_to(alias_source)
+            (workspace / "src/main.kova").write_text(
                 "package bench_monorepo\nimport alias\n"
                 "pub fn main() -> i64 { println(helper_marker())\nreturn 0 }\n",
                 encoding="utf-8",
             )
-            helper = clone / "helper.keel"
+            helper = clone / "helper.kova"
             helper_template = 'package helper\npub fn helper_marker() -> String { return "%s" }\n'
             helper.write_text(helper_template % "before", encoding="utf-8")
             build()
@@ -702,10 +704,10 @@ def import_resolution_cache_test(kova: str) -> list[str]:
         def write_app(workspace: Path, *imports: tuple[str, str]) -> None:
             src = workspace / "src"
             src.mkdir(parents=True)
-            (workspace / "keel.mod").write_text(MANIFEST, encoding="utf-8")
+            (workspace / "mod.kova").write_text(MANIFEST, encoding="utf-8")
             header = "".join(f"import {name}\n" for name, _ in imports)
             body = "".join(f"    println({marker}())\n" for _, marker in imports)
-            (src / "main.keel").write_text(
+            (src / "main.kova").write_text(
                 f"package bench_monorepo\n{header}pub fn main() -> i64 {{\n{body}    return 0\n}}\n",
                 encoding="utf-8",
             )
@@ -732,8 +734,8 @@ def import_resolution_cache_test(kova: str) -> list[str]:
         uneven = shared / "empty/skipped/app"
         for workspace in (plain, uneven):
             write_app(workspace, ("x.probe", "probe_marker"))
-        write_probe(shared / "x/probe.keel", "x.probe", "probe_marker", "shared")
-        write_probe(uneven.parent / "x/vendor.bundle/unused.keel", "unused", "unused_marker", "skipped")
+        write_probe(shared / "x/probe.kova", "x.probe", "probe_marker", "shared")
+        write_probe(uneven.parent / "x/vendor.bundle/unused.kova", "unused", "unused_marker", "skipped")
         empty = uneven.parent.parent / "x/node_modules"
         empty.mkdir(parents=True)
         (empty / "package.json").write_text("{}\n", encoding="utf-8")
@@ -743,7 +745,7 @@ def import_resolution_cache_test(kova: str) -> list[str]:
         notes = ["asymmetric ancestors: skipped and empty roots preserved the shared-cache hit"]
 
         bundled = root / "bundled/app"
-        node_probe = bundled.parent / "x/node_modules/probe.keel"
+        node_probe = bundled.parent / "x/node_modules/probe.kova"
         write_app(bundled, ("x.node_modules.probe", "node_marker"))
         write_probe(node_probe, "x.node_modules.probe", "node_marker", "node original")
         (node_probe.parent / "package.json").write_text("{}\n", encoding="utf-8")
@@ -758,20 +760,20 @@ def import_resolution_cache_test(kova: str) -> list[str]:
         linked = root / "linked/app"
         for workspace in (local, linked):
             write_app(workspace, ("link.probe", "probe_marker"))
-            write_probe(workspace / "reference/probe.keel", "link.probe", "probe_marker", "local")
-        write_probe(local.parent / "x/vendor.bundle/unused.keel", "unused", "unused_marker", "skipped")
+            write_probe(workspace / "reference/probe.kova", "link.probe", "probe_marker", "local")
+        write_probe(local.parent / "x/vendor.bundle/unused.kova", "unused", "unused_marker", "skipped")
         mount = linked.parent / "x/vendor.bundle"
         mount.mkdir(parents=True)
-        external = root / "external/probe.keel"
+        external = root / "external/probe.kova"
         write_probe(external, "link.probe", "probe_marker", "external")
         std_target = root / "stdlib-probe"
-        std_source = std_target / "probe.keel"
+        std_source = std_target / "probe.kova"
         write_probe(std_source, "std.probe", "std_marker", "std original")
         (bundled.parent / "std").mkdir()
         try:
             (local / "src/link").symlink_to("../reference", target_is_directory=True)
             (linked / "src/link").symlink_to(mount, target_is_directory=True)
-            (mount / "probe.keel").symlink_to(external)
+            (mount / "probe.kova").symlink_to(external)
             (bundled.parent / "std/probe").symlink_to(std_target, target_is_directory=True)
             (std_target / "cycle").symlink_to(std_target, target_is_directory=True)
         except OSError as error:
@@ -789,7 +791,7 @@ def import_resolution_cache_test(kova: str) -> list[str]:
 
         replacement = mount.parent / "replacement.bundle"
         replacement.mkdir()
-        (replacement / "probe.keel").symlink_to(external)
+        (replacement / "probe.kova").symlink_to(external)
         (linked / "src/link").unlink()
         (linked / "src/link").symlink_to(replacement, target_is_directory=True)
         check_build("project directory alias retarget", linked, cache, "external edited")
@@ -890,7 +892,7 @@ def main() -> int:
         )
 
         shutil.copytree(workspace / "src", workspace2 / "src")
-        shutil.copy2(workspace / "keel.mod", workspace2 / "keel.mod")
+        shutil.copy2(workspace / "mod.kova", workspace2 / "mod.kova")
         output2 = workspace2 / "bin" / "app"
         output2.parent.mkdir(parents=True, exist_ok=True)
         worktree2, worktree2_warm = first_and_warm_build(

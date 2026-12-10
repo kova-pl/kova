@@ -1,0 +1,255 @@
+package kova_stage1
+
+// Copy this file and compiler/{driver_cli,driver_check,driver_c_bindgen,runtime_abi}.kova
+// to a private directory, then `kova check <harness>`. With KEEL_BACKEND_RSP
+// pointing to <build>/keel_backend_libs.rsp, run `kova run <harness> --self-link
+// -- <compiler>` to test real snapshots and the C++ header emitter.
+// --header prints the header fixture for cc -std=c99 -pedantic-errors.
+// Fixture vectors use owned heap storage even within the string arena. Free
+// every nested Vec and process result, including error paths and partial decodes.
+import driver_cli
+import driver_check
+import driver_c_bindgen
+import runtime_abi
+import std.collections.{Vec}
+import std.json.{json_get_i64, json_get_string}
+import std.os.{args, run_process}
+import std.mem.{ArenaMgr}
+import std.text.{contains, ends_with, find_byte_offset}
+
+extern "C" fn keel_fs_os_mkdir_all(fs: i64, path: String) -> i64
+extern "C" fn keel_fs_os_write_atomic(fs: i64, path: String, content: String) -> i64
+extern "C" fn keel_fs_os_remove(fs: i64, path: String) -> i64
+extern "C" fn keel_fs_os_read_string(fs: i64, path: String, max_bytes: i64) -> String
+
+fn parity_vec[T]() -> Vec[T] {
+    return Vec[T].try_owned_with_capacity(0) ?? { assert_msg(false, "owned fixture vector"); parity_vec[T]() }
+}
+fn parity_ok[T](result: Result[T, String]) -> T {
+    return result catch error { assert_msg(false, error); parity_ok(result) }
+}
+fn parity_records_destroy(records: Vec[CHeaderRecord]) {
+    for record in records { let fields = record.fields; fields.destroy() }; records.destroy()
+}
+fn parity_exports_destroy(exports: Vec[CHeaderExport]) {
+    for function in exports { let params = function.params; params.destroy() }; exports.destroy()
+}
+fn parity_header() -> String {
+    let records = parity_vec[CHeaderRecord](); defer parity_records_destroy(records)
+    let exports = parity_vec[CHeaderExport](); defer parity_exports_destroy(exports)
+    let envelope = parity_vec[CHeaderField](); let node = parity_vec[CHeaderField]()
+    envelope.push(CHeaderField { name: "nodes", type_name: "[2]Node" })
+    node.push(CHeaderField { name: "next", type_name: "*Node" })
+    node.push(CHeaderField { name: "value", type_name: "i32" })
+    node.push(CHeaderField { name: "label", type_name: "String" })
+    records.push(CHeaderRecord { name: "Envelope", fields: envelope, repr_c: true })
+    records.push(CHeaderRecord { name: "Node", fields: node, repr_c: true })
+    let params = parity_vec[CHeaderField]()
+    params.push(CHeaderField { name: "nodes", type_name: "*[2]Node" })
+    params.push(CHeaderField { name: "cursor", type_name: "*mut *Node" })
+    params.push(CHeaderField { name: "label", type_name: "*String" })
+    exports.push(CHeaderExport { symbol: "visit", result: "*Node", params: params })
+    let header = parity_ok(driver_emit_c_header(records, exports))
+    assert_msg(contains(header, "const Node *next;"), "Keel read-only pointer")
+    assert_msg(contains(header, "const Node (*nodes)[2]"), "pointer to array")
+    assert_msg(contains(header, "const Node **cursor"), "pointer qualifier belongs to the pointee")
+    assert_msg(contains(header, "const char * const *label"), "String pointee constness")
+    assert_msg(contains(header, "const Node *visit("), "read-only pointer result")
+    let Some(producer) = find_byte_offset(header, "struct Node {", 0) else { assert_msg(false, "Node definition"); return "" }
+    let Some(consumer) = find_byte_offset(header, "struct Envelope {", 0) else { assert_msg(false, "Envelope definition"); return "" }
+    assert_msg(producer < consumer, "complete record before its array consumer")
+    assert_msg(parity_ok(driver_emit_c_header(records, exports)) == header, "repeatable generation borrows input")
+    assert_eq(records.len(), 2); assert_eq(params.len(), 3)
+    return header
+}
+fn parity_header_errors() {
+    let records = parity_vec[CHeaderRecord](); defer parity_records_destroy(records)
+    let exports = parity_vec[CHeaderExport](); defer parity_exports_destroy(exports)
+    let fields = parity_vec[CHeaderField](); fields.push(CHeaderField { name: "data", type_name: "i32" })
+    records.push(CHeaderRecord { name: "Record", fields: fields, repr_c: true })
+    let params = parity_vec[CHeaderField]()
+    exports.push(CHeaderExport { symbol: "api", result: "void", params: params })
+    for ty in ["void", "[0]u8", "[]u8", "[-1]u8", "[9223372036854775808]u8", "[2]void", "*", "*mut Missing",
+        "*mut [2]Record", "[2]Record", "Result[i32,String]", "ref i32", "u8; injected"] {
+        fields.set(0, CHeaderField { name: "data", type_name: ty })
+        assert_msg(driver_emit_c_header(records, exports).is_err(), "reject unsupported or cyclic C field")
+    }
+    fields.set(0, CHeaderField { name: "data", type_name: "*[2]*Record" })
+    assert_msg(driver_emit_c_header(records, exports).is_ok(), "array of pointers permits recursion")
+    fields.set(0, CHeaderField { name: "data", type_name: "i32" })
+    for ty in ["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "isize", "usize", "f32", "f64", "bool", "char",
+        "String", "*void", "*mut void", "*const i32", "[2][3]u8", "[2]*Record"] {
+        fields.set(0, CHeaderField { name: "data", type_name: ty })
+        assert_msg(driver_emit_c_header(records, exports).is_ok(), "supported C scalar or declarator")
+    }
+    let mut nested = "u8"
+    for i in 0..65 { nested = "*" + nested }
+    fields.set(0, CHeaderField { name: "data", type_name: nested })
+    assert_msg(driver_emit_c_header(records, exports).is_err(), "type recursion is bounded")
+    fields.set(0, CHeaderField { name: "data", type_name: "i32" })
+    for name in ["", "Record", "int32_t", "_private", "restrict", "bad-name"] {
+        params.push(CHeaderField { name: name, type_name: "i32" })
+        assert_msg(driver_emit_c_header(records, exports).is_err(), "parameter name validation")
+        let _removed = params.pop()
+    }
+    for ty in ["void", "[2]u8", "[]u8"] {
+        params.push(CHeaderField { name: "arg", type_name: ty })
+        assert_msg(driver_emit_c_header(records, exports).is_err(), "invalid parameter object type")
+        let _removed = params.pop()
+    }
+    exports.set(0, CHeaderExport { symbol: "api", result: "[2]u8", params: params })
+    assert_msg(driver_emit_c_header(records, exports).is_err(), "array return rejected")
+    exports.set(0, CHeaderExport { symbol: "Record", result: "void", params: params })
+    assert_msg(driver_emit_c_header(records, exports).is_err(), "typedef/export collision")
+    exports.set(0, CHeaderExport { symbol: "api", result: "void", params: params })
+    records.set(0, CHeaderRecord { name: "Record", fields: fields, repr_c: false })
+    assert_msg(driver_emit_c_header(records, exports).is_err(), "repr(c) required")
+    records.set(0, CHeaderRecord { name: "Record", fields: fields, repr_c: true })
+    fields.clear(); assert_msg(driver_emit_c_header(records, exports).is_err(), "empty C99 record")
+}
+fn parity_graph() {
+    let snapshot = "{\"files\":[" +
+        "{\"path\":\"a\",\"package\":\"app\",\"import_decls\":[{\"resolved_path\":\"b\"},{\"resolved_path\":\"b\"},{\"resolved_path\":\"\"},{\"resolved_path\":\"lazy\"}]}," +
+        "{\"path\":\"b\",\"import_decls\":[{\"resolved_path\":\"d\"}]}," +
+        "{\"path\":\"c\",\"import_decls\":[{\"resolved_path\":\"d\"}]},{\"path\":\"d\"}]}"
+    let graph = parity_ok(driver_collect_module_graph(snapshot, "")); defer driver_graph_destroy(graph)
+    assert_eq(graph.modules.len(), 4); assert_eq(graph.order.len(), 4)
+    assert_eq(graph.modules.index_get(0).imports.len(), 2)
+    assert_msg(graph.modules.index_get(0).package_name == "app", "package identity")
+    for i in 0..graph.order.len() {
+        let module = graph.modules.index_get(graph.order.index_get(i))
+        for dependency in module.imports {
+            for j in 0..graph.modules.len() {
+                if graph.modules.index_get(j).path == dependency {
+                    let mut earlier = false
+                    for k in 0..i { if graph.order.index_get(k) == j { earlier = true } }
+                    assert_msg(earlier, "diamond dependencies precede each consumer")
+                }
+            }
+        }
+    }
+    let cycle = driver_collect_module_graph("{\"files\":[{\"path\":\"a\",\"import_decls\":[{\"resolved_path\":\"b\"}]},{\"path\":\"b\",\"import_decls\":[{\"resolved_path\":\"c\"}]},{\"path\":\"c\",\"import_decls\":[{\"resolved_path\":\"b\"}]}]}", "")
+    match cycle { Ok(value) => { driver_graph_destroy(value); assert_msg(false, "cycle accepted") },
+        Err(error) => { assert_msg(error == "module import cycle: b -> c -> b", "actual cycle excludes blocked consumers") } }
+    for malformed in ["", "{}", "{\"files\":[{}]}", "{\"files\":[{\"path\":\"x\",\"import_decls\":[{}]},false]}",
+        "{\"files\":[{\"path\":\"x\",\"import_decls\":[{\"resolved_path\":\"x\"}]}]}",
+        "{\"files\":[{\"path\":\"same\"},{\"path\":\"same\"}]}", "{\"files\":[],\"files\":[]}", "{\"files\":[]} tail"] {
+        assert_msg(driver_collect_module_graph(malformed, "").is_err(), "graph failure cleans partial nested vectors")
+    }
+    let normalized = driver_collect_module_graph("{\"files\":[{\"path\":\"sub/../missing.kova\"},{\"path\":\"missing.kova\"}]}", "/nonexistent-keel-parity-root")
+    match normalized {
+        Ok(value) => { driver_graph_destroy(value); assert_msg(false, "normalized duplicate accepted") },
+        Err(error) => { assert_msg(contains(error, "duplicate module path"), "normalize nonexistent paths") },
+    }
+    assert_msg(driver_graph_path("C:/", "../../missing.kova") == "C:/missing.kova", "dot segments preserve drive roots")
+}
+fn parity_diagnostics() {
+    let target = "/nonexistent-keel-parity-root/main.kova"
+    let outcome = parity_ok(driver_check_snapshot("{\"diagnostics\":[{\"code\":\"E0202\",\"severity\":\"error\",\"message\":\"bad \\\"value\\\"\\n\",\"hint\":\"use i64\",\"file\":\"dep.kova\",\"offset\":7,\"length\":2,\"line\":3,\"col\":4,\"end_line\":3,\"end_col\":6}]," +
+        "\"lints\":[{\"rule\":\"entry\",\"file\":\"main.kova\",\"fix\":{\"replacement\":\"x\"}},{\"rule\":\"dep\",\"file\":\"dep.kova\"}]}", target))
+    let report = DriverCheckReport { outcomes: parity_vec[DriverCheckOutcome](), status: 1 }
+    report.outcomes.push(outcome); defer driver_check_report_destroy(report)
+    assert_msg(!outcome.passed, "error fails target"); assert_eq(outcome.lints.len(), 1)
+    let text = driver_check_human(report)
+    assert_msg(contains(text, "dep.kova:3:4: error[E0202]: bad \"value\"\n (use i64)"), "human diagnostic and hint")
+    assert_msg(ends_with(text, "checked 1 target(s): 0 passed, 1 failed\n"), "human counts")
+    let json = driver_check_json(report)
+    assert_msg((json_get_i64(json, "failed") catch { assert_msg(false, "JSON counts"); return }) == Some(1), "JSON failure count")
+    assert_msg((json_get_i64(json, "targets.0.diagnostics.0.end_col") catch { assert_msg(false, "JSON range"); return }) == Some(6), "full source range")
+    assert_msg((json_get_string(json, "targets.0.lints.0.fix.replacement") catch { assert_msg(false, "lint payload"); return }) == Some("x"), "lint fix payload retained")
+    let warning = parity_ok(driver_check_snapshot("{\"diagnostics\":[{\"severity\":\"warning\",\"message\":\"warning\"}]}", target))
+    assert_msg(warning.passed, "warnings pass"); driver_check_outcome_destroy(warning)
+    for malformed in ["{}", "{\"diagnostics\":0}", "{\"diagnostics\":[{},false]}", "{\"diagnostics\":[],\"diagnostics\":[]}",
+        "{\"diagnostics\":[],\"lints\":[{\"file\":0}]}", "{\"diagnostics\":[]} tail"] {
+        assert_msg(driver_check_snapshot(malformed, target).is_err(), "failed decode frees partial diagnostics and lints")
+    }
+}
+fn parity_sources(root: String, fs: i64) {
+    for directory in ["src/nested", "src/build", "src/.git", "src/kova-out", "src/.kova-cache", "src/node_modules", "tests", "examples", "empty"] {
+        assert_eq(unsafe { keel_fs_os_mkdir_all(fs, directory) }, 0)
+    }
+    assert_eq(unsafe { keel_fs_os_write_atomic(fs, "mod.kova", "Mod { name: \"parity\", }\n") }, 0)
+    for file in ["src/z.kova", "src/nested/a.kova", "tests/t.kova", "examples/e.kova", "outside.kova",
+        "src/build/skip.kova", "src/.git/skip.kova", "src/kova-out/skip.kova", "src/.kova-cache/skip.kova", "src/node_modules/skip.kova"] {
+        assert_eq(unsafe { keel_fs_os_write_atomic(fs, file, "package parity\n") }, 0)
+    }
+    let inputs = parity_vec[String](); defer inputs.destroy()
+    inputs.push(root + "/src/..."); inputs.push(root + "/src/nested/../z.kova")
+    let sources = parity_ok(driver_discover_sources(inputs)); defer driver_sources_destroy(sources)
+    assert_eq(sources.files.len(), 2); assert_msg(sources.project_root == root, "project root")
+    assert_msg(ends_with(sources.files.index_get(0), "/nested/a.kova"), "sorted canonical discovery")
+    let all = parity_ok(driver_all_project_targets(root)); defer driver_sources_destroy(all); assert_eq(all.files.len(), 4)
+    assert_msg(driver_find_project_root(root + "/missing/nested.kova") == root, "project lookup walks nonexistent descendants")
+    let seen = parity_vec[String](); defer seen.destroy()
+    let analyze: fn(String) -> Result[String, String] = |target: String| {
+        seen.push(target)
+        if ends_with(target, "/a.kova") { return Err("analyzer failed") }
+        return Ok("{\"diagnostics\":[]}")
+    }
+    let report = parity_ok(driver_check_paths(inputs, false, analyze)); defer driver_check_report_destroy(report)
+    assert_eq(report.status, 1); assert_eq(seen.len(), 2); assert_eq(report.outcomes.len(), 2)
+    assert_msg(report.outcomes.index_get(0).diagnostics.index_get(0).code == "E0000", "infrastructure failure diagnostic")
+    assert_msg(report.outcomes.index_get(1).passed, "continue after failed analysis")
+    inputs.clear(); inputs.push(root + "/src/z.kova/...")
+    let file = parity_ok(driver_discover_sources(inputs)); assert_eq(file.files.len(), 1); driver_sources_destroy(file)
+    inputs.clear(); inputs.push(root + "/empty"); assert_msg(driver_discover_sources(inputs).is_err(), "empty discovery")
+    inputs.clear(); inputs.push(root + "/mod.kova"); assert_msg(driver_discover_sources(inputs).is_err(), "non-source file")
+    inputs.clear(); inputs.push(root + "/missing/..."); assert_msg(driver_discover_sources(inputs).is_err(), "missing directory")
+    for file in ["src/z.kova", "src/nested/a.kova", "tests/t.kova", "examples/e.kova", "outside.kova", "mod.kova",
+        "src/build/skip.kova", "src/.git/skip.kova", "src/kova-out/skip.kova", "src/.kova-cache/skip.kova", "src/node_modules/skip.kova",
+        "src/nested", "src/build", "src/.git", "src/kova-out", "src/.kova-cache", "src/node_modules", "src", "tests", "examples", "empty"] {
+        assert_eq(unsafe { keel_fs_os_remove(fs, file) }, 0)
+    }
+}
+fn parity_live(compiler: String, root: String, fs: i64) {
+    assert_eq(unsafe { keel_fs_os_write_atomic(fs, "main.kova", "package parity\nimport helper\nfn main() -> i64 { return answer() }\n") }, 0)
+    assert_eq(unsafe { keel_fs_os_write_atomic(fs, "helper.kova", "package parity\npub fn answer() -> i64 { return 0 }\n") }, 0)
+    defer { let _main = unsafe { keel_fs_os_remove(fs, "main.kova") }; let _helper = unsafe { keel_fs_os_remove(fs, "helper.kova") } }
+    let flags = parity_vec[String](); defer flags.destroy()
+    flags.push("check"); flags.push(root + "/main.kova"); flags.push("--emit-sema-json")
+    let process = run_process(compiler, flags, 1048576, 30000000000) catch { assert_msg(false, "reference compiler"); return }; defer process.destroy()
+    assert_eq(process.exit_code, 0)
+    let snapshot = process.stdout.to_str() catch { assert_msg(false, "snapshot UTF-8"); return }
+    let graph = parity_ok(driver_collect_module_graph(snapshot, root)); defer driver_graph_destroy(graph)
+    assert_eq(graph.modules.len(), 2)
+    assert_msg(ends_with(graph.modules.index_get(graph.order.index_get(0)).path, "/helper.kova"), "native loader order")
+    let outcome = parity_ok(driver_check_snapshot(snapshot, root + "/main.kova")); defer driver_check_outcome_destroy(outcome)
+    assert_msg(outcome.passed, "native diagnostics parsed")
+    flags.clear(); flags.push("check"); flags.push(root); flags.push("--format=json")
+    let native = run_process(compiler, flags, 1048576, 30000000000) catch { assert_msg(false, "native check JSON"); return }; defer native.destroy()
+    assert_eq(native.exit_code, 0)
+    let json = native.stdout.to_str() catch { assert_msg(false, "check UTF-8"); return }
+    assert_msg((json_get_i64(json, "checked") catch { assert_msg(false, "native schema"); return }) == Some(2), "native directory check schema")
+    // Exercise the C++ emitter through its public tool boundary, then compare
+    // declarators rather than include-guard formatting.
+    let abi = "package abi\n@repr(.c) pub struct Node { next: *Node, value: i32, label: String }\n" +
+        "@repr(.c) pub struct Envelope { nodes: [2]Node }\n" +
+        "@export fn visit(nodes: *[2]Node, cursor: *mut *Node, label: *String) -> *Node { unsafe { return *cursor } }\n"
+    assert_eq(unsafe { keel_fs_os_write_atomic(fs, "abi.kova", abi) }, 0)
+    defer { let _source = unsafe { keel_fs_os_remove(fs, "abi.kova") }; let _header = unsafe { keel_fs_os_remove(fs, "abi.h") } }
+    flags.clear(); flags.push("emit-header"); flags.push(root + "/abi.kova"); flags.push("-o"); flags.push(root + "/abi.h")
+    let emitted = run_process(compiler, flags, 1048576, 30000000000) catch { assert_msg(false, "native C header"); return }
+    defer emitted.destroy(); assert_eq(emitted.exit_code, 0)
+    let declarations = unsafe { keel_fs_os_read_string(fs, "abi.h", 1048576) }
+    let generated = parity_header()
+    for fragment in ["const Node *next;", "int32_t value;", "const char *label;", "Node nodes[2];",
+        "const Node *visit(const Node (*nodes)[2], const Node **cursor, const char * const *label);"] {
+        assert_msg(contains(declarations, fragment) && contains(generated, fragment), "native/stage1 C declarator parity")
+    }
+}
+fn main() -> i64 {
+    let arena = ArenaMgr.create(67108864); defer arena.destroy()
+    with (mem: arena) {
+        let arguments = args(); defer arguments.destroy(); let header = parity_header()
+        if arguments.len() > 1 && arguments.index_get(1) == "--header" { println(header); return 0 }
+        parity_header_errors(); parity_graph(); parity_diagnostics()
+        let root = unsafe { keel_make_temp_dir("keel-check-bindgen-parity.") }; assert_msg(root != "", "fixture directory")
+        defer { let _removed = unsafe { keel_remove_dir(root) } }
+        let fs = unsafe { keel_fs_os_open(root) }; assert_msg(fs != 0, "fixture filesystem")
+        defer { unsafe { keel_fs_os_destroy(fs) } }
+        parity_sources(root, fs)
+        if arguments.len() > 1 { parity_live(arguments.index_get(1), root, fs) }
+        println("driver check/bindgen parity passed")
+    }
+    return 0
+}

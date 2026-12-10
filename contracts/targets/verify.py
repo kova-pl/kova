@@ -1467,7 +1467,7 @@ def check_relocation(
 
 
 def check_reference_sources(findings: Findings, root: Path) -> None:
-    fixture = root / "fixtures" / "reference.keel"
+    fixture = root / "fixtures" / "reference.kova"
     harness = root / "fixtures" / "run_wasm.mjs"
     findings.require(fixture.is_file(), "reference fixture source is missing")
     findings.require(harness.is_file(), "WASM execution harness is missing")
@@ -1950,7 +1950,7 @@ def verify_contract(root: Path = ROOT) -> tuple[Findings, Contract]:
             set(REQUIRED_TARGETS),
             "reference expectation target set",
         )
-        findings.equal(at(contract.expected, "fixture"), "fixtures/reference.keel", "reference fixture path")
+        findings.equal(at(contract.expected, "fixture"), "fixtures/reference.kova", "reference fixture path")
     except (OSError, json.JSONDecodeError) as error:
         findings.require(False, f"{expected_path}: cannot load expected fixture: {error}")
 

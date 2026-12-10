@@ -20,7 +20,7 @@ FIXTURES = ROOT / "tests" / "stage1_conformance"
 MANIFEST = Path(__file__).with_name("stage1_golden_manifest.json")
 SENTINEL_COUNT = 228
 # Sorted invocation identities from the expanded parity gate.
-SENTINEL_INVENTORY_SHA256 = "6b1e4187367990734451012478115abef4922b394e4b1687082df5080c044129"
+SENTINEL_INVENTORY_SHA256 = "f9ca948aab8441d716f505cbb1e9c6adb9643d5c8d59ea0f25be65953a90059d"
 WORK_PREFIX = "@work/"
 LOCATION = r"(.+):([1-9][0-9]*):([1-9][0-9]*)"
 ERROR = r"error\[([^\]]*)\]:"
@@ -59,7 +59,7 @@ def load_manifest():
         if cwd and not relative_path(cwd):
             raise ValueError(f"invalid working directory for {source}: {cwd!r}")
         variant = case.get("variant", "")
-        if source == "@work/extension-imports/src/main.keel":
+        if source == "@work/extension-imports/src/main.kova":
             if variant not in EXTENSION_LAYOUTS:
                 raise ValueError(f"invalid extension layout: {variant!r}")
         elif variant:
@@ -127,9 +127,9 @@ def legacy_metadata_for_host(document):
 
 
 def prepare_extension_imports(project, variant, metadata):
-    flat = project / "x/probe.keel"
-    nested = project / "x/probe/probe.keel"
-    write_fixture(project / "src/main.keel", """package app
+    flat = project / "x/probe.kova"
+    nested = project / "x/probe/probe.kova"
+    write_fixture(project / "src/main.kova", """package app
 import x.probe.{ExtensionProbe}
 pub fn read_probe(probe: ExtensionProbe) -> i64 { return probe.value }
 """)
@@ -142,7 +142,7 @@ pub fn read_probe(probe: ExtensionProbe) -> i64 { return probe.value }
     else:
         output = nested if variant == "nested-bmeta" else flat
         write_fixture(output.with_suffix(".bmeta"), metadata)
-        write_fixture(project / "probe-source.keel", probe)
+        write_fixture(project / "probe-source.kova", probe)
 
 
 def stage_bundled_compiler(compiler, destination):
@@ -167,12 +167,12 @@ def prepare_bundled_extension(compiler, work, project):
     else:
         (bundle / "std").symlink_to(ROOT / "std", target_is_directory=True)
         (bundle / "lib").symlink_to(compiler.parent, target_is_directory=True)
-    write_fixture(bundle / "x/bundle_probe/bundle_probe.keel",
+    write_fixture(bundle / "x/bundle_probe/bundle_probe.kova",
                   "package x.bundle_probe\npub fn bundled_answer() -> i64 { return 42 }\n")
-    write_fixture(work / "extension-caller/x/bundle_probe/bundle_probe.keel",
+    write_fixture(work / "extension-caller/x/bundle_probe/bundle_probe.kova",
                   "package x.bundle_probe\n")
-    write_fixture(project / "keel.mod", '{name: "bundled_extension", version: "0.1.0"}\n')
-    write_fixture(project / "src/main.keel", """package bundled_extension
+    write_fixture(project / "mod.kova", 'Mod {name: "bundled_extension", version: "0.1.0"}\n')
+    write_fixture(project / "src/main.kova", """package bundled_extension
 import x.bundle_probe.{bundled_answer}
 pub fn main() -> i64 {
     return bundled_answer() - 42
@@ -183,12 +183,12 @@ pub fn main() -> i64 {
 
 def prepare_x_dependency(compiler, work, project, env):
     dependency = work / "x-dependency"
-    write_fixture(project / "keel.mod",
-                  '{name: "x_alias", version: "0.1.0", deps: {x: {package: "x_dependency", path: "../x-dependency"}}}\n')
-    write_fixture(dependency / "keel.mod", '{name: "x_dependency", version: "0.1.0"}\n')
-    write_fixture(dependency / "src/lib.keel", "package x_dependency\npub fn x_answer() -> i64 { return 42 }\n")
-    write_fixture(dependency / "src/pg.keel", "package x_dependency.pg\npub fn x_pg_answer() -> i64 { return 42 }\n")
-    write_fixture(project / "src/main.keel", """package x_alias
+    write_fixture(project / "mod.kova",
+                  'Mod {name: "x_alias", version: "0.1.0", deps: {x: {package: "x_dependency", path: "../x-dependency"}}}\n')
+    write_fixture(dependency / "mod.kova", 'Mod {name: "x_dependency", version: "0.1.0"}\n')
+    write_fixture(dependency / "src/lib.kova", "package x_dependency\npub fn x_answer() -> i64 { return 42 }\n")
+    write_fixture(dependency / "src/pg.kova", "package x_dependency.pg\npub fn x_pg_answer() -> i64 { return 42 }\n")
+    write_fixture(project / "src/main.kova", """package x_alias
 import x
 import x.pg
 pub fn main() -> i64 {
@@ -213,26 +213,26 @@ def prepare_case(compiler, case, work, env, frozen_metadata):
     project = work / scenario
     if scenario == "issue6-bmeta":
         fixture = FIXTURES / "core_i6_bmeta"
-        compile_metadata(compiler, fixture / "api.keel", project / "api.bmeta", work, env)
+        compile_metadata(compiler, fixture / "api.kova", project / "api.bmeta", work, env)
         copy_fixture(fixture / path.name, path)
     elif scenario == "struct-defaults-bmeta":
         fixture = FIXTURES / "struct_field_defaults_cross_pkg"
-        copy_fixture(fixture / "lib.keel", project / "lib.keel")
-        compile_metadata(compiler, project / "lib.keel", project / "lib.bmeta", work, env)
-        (project / "lib.keel").rename(project / "lib.source")
+        copy_fixture(fixture / "lib.kova", project / "lib.kova")
+        compile_metadata(compiler, project / "lib.kova", project / "lib.bmeta", work, env)
+        (project / "lib.kova").rename(project / "lib.source")
         copy_fixture(fixture / path.name, path)
     elif scenario == "struct-defaults-bmeta-forms":
         fixture = FIXTURES / "struct_field_defaults_bmeta_forms"
-        copy_fixture(fixture / "main.keel", path)
+        copy_fixture(fixture / "main.kova", path)
         metadata = path.with_name("lib.bmeta")
         if path.parent.name == "stage0":
             write_fixture(metadata, frozen_metadata["struct_defaults"])
         else:
-            library = project / "lib.keel"
-            copy_fixture(fixture / "lib.keel", library)
+            library = project / "lib.kova"
+            copy_fixture(fixture / "lib.kova", library)
             compile_metadata(compiler, library, metadata, work, env)
     elif scenario == "external":
-        copy_fixture(FIXTURES / "pos_context_mem.keel", path)
+        copy_fixture(FIXTURES / "pos_context_mem.kova", path)
     elif scenario == "path with spaces":
         copy_fixture(ROOT / "examples" / path.name, path)
     elif scenario == "extension-imports":

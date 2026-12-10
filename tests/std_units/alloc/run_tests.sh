@@ -15,7 +15,7 @@ cd -- "$suite_dir/../../.."
 tests=()
 while IFS= read -r -d '' source; do
     tests+=("$source")
-done < <(find "$suite_dir" -type f -name '*_test.keel' -print0)
+done < <(find "$suite_dir" -type f -name '*_test.kova' -print0)
 if [[ ${#tests[@]} -eq 0 ]]; then
     printf 'No std.alloc unit test files found.\n' >&2
     exit 1

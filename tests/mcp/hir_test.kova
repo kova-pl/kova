@@ -1,0 +1,107 @@
+package mcp_test
+
+import std.collections.{Vec}
+import std.fs.{OsFs}
+import std.json.{json_get_bool, json_get_i64, json_get_raw, json_get_string}
+import std.mcp.hir
+import std.mem.{ArenaMgr}
+import std.process.{Cmd, env_get}
+import std.text.{find_byte_offset}
+
+fn fixture_hir() -> Result[McpHir, String] {
+    let compiler = env_get("KOVA") ?? { "kova" }
+    let fs = OsFs.open(".") catch { return Err("cannot open fixture directory") }
+    defer fs.destroy()
+    let path = if fs.is_file("fixtures/model.kova") { "fixtures/model.kova" } else { "tests/mcp/fixtures/model.kova" }
+    let source = fs.read_to_string(path, 8192) catch { return Err("cannot read MCP source fixture") }
+    let command = Cmd.new(compiler) catch { return Err("cannot create compiler command") }
+    let output = command.arg("check").arg(path).arg("--emit-sema-json").timeout_ms(30000).output() catch {
+        return Err("cannot run kova for the MCP fixture")
+    }
+    defer output.destroy()
+    let snapshot = output.stdout_str() catch { return Err("invalid snapshot output") }
+    if !output.success() { return Err(snapshot + (output.stderr_str() catch { "" })) }
+    let workspace = try mcp_hir_open(snapshot)
+    mcp_hir_add_source(workspace, "model.kova", source)
+    return Ok(workspace)
+}
+
+fn mcp_test_string(json: String, path: String) -> String {
+    return (json_get_string(json, path) catch { None }) ?? { "" }
+}
+
+fn mcp_test_raw(json: String, path: String) -> String {
+    return (json_get_raw(json, path) catch { None }) ?? { "" }
+}
+
+fn mcp_test_bool(json: String, path: String) -> bool {
+    return (json_get_bool(json, path) catch { None }) ?? { false }
+}
+
+@test("MCP Typed HIR primitives query the real Stage-1 snapshot")
+fn test_hir_snapshot_primitives() {
+    let arena = ArenaMgr.create(8388608)
+    defer arena.destroy()
+    with (mem: arena) { check_hir_snapshot_primitives() }
+}
+
+fn check_hir_snapshot_primitives() {
+    let workspace = fixture_hir() catch message { assert_msg(false, message); return }
+    defer mcp_hir_close(workspace)
+    let access = Vec[String].new()
+    defer access.destroy()
+    let refs = mcp_hir_refs(workspace, "Entry.amount", access) catch { "" }
+    assert_eq(mcp_test_string(refs, "/0/target"), "demo.model.Entry.amount")
+    assert_eq(mcp_test_string(refs, "/0/enclosingSymbol"), "demo.model.Amount for Entry.read")
+    assert_eq(mcp_test_string(refs, "/0/access"), "unknown")
+    assert(find_byte_offset(mcp_test_string(refs, "/0/snippet"), "self.amount", 0).is_some())
+    let variant = mcp_hir_refs(workspace, "State.Ready", access) catch { "" }
+    assert_eq(mcp_test_string(variant, "/0/target"), "demo.model.State.Ready")
+    assert_eq(mcp_test_string(variant, "/0/enclosingSymbol"), "demo.model.ready")
+    access.push("mutate")
+    assert_eq(mcp_hir_refs(workspace, "Entry.amount", access) catch { "" }, "[]")
+
+    let impls = mcp_hir_impls(workspace, "Amount") catch { "" }
+    assert_eq(mcp_test_string(impls, "/0/forType"), "Entry")
+    assert_eq(mcp_test_string(impls, "/0/methods/0/name"), "read")
+
+    let graph = mcp_hir_call_graph(workspace, "root", "both", 1) catch { "" }
+    assert_eq(mcp_test_string(graph, "/edges/0/callee"), "demo.model.leaf")
+    assert(find_byte_offset(mcp_test_raw(graph, "/reachable"), "demo.model.result", 0).is_some())
+    let zero = mcp_hir_call_graph(workspace, "root", "callees", 0) catch { "" }
+    assert_eq(mcp_test_raw(zero, "/edges"), "[]")
+    assert(match mcp_hir_call_graph(workspace, "read", "callees", 1) { Err(_) => true, _ => false })
+
+    let contexts = mcp_hir_context_chain(workspace, "root") catch { "" }
+    assert_eq(mcp_test_string(contexts, "/transitiveChains/0/slot"), "TENANT")
+    assert_eq(mcp_test_string(contexts, "/transitiveChains/0/chain/1"), "demo.model.leaf")
+    let errors = mcp_hir_error_flow(workspace, "result") catch { "" }
+    assert(mcp_test_bool(errors, "/returnsResult"))
+    assert(mcp_test_bool(errors, "/sourceAvailable"))
+    assert_eq((json_get_i64(errors, "/errOrigins/0/line") catch { None }) ?? { 0 }, 14)
+    assert_eq(mcp_test_raw(errors, "/trySites"), "[]")
+    let propagation = mcp_hir_error_flow(workspace, "unwrap") catch { "" }
+    assert_eq((json_get_i64(propagation, "/trySites/0/line") catch { None }) ?? { 0 }, 28)
+    assert_eq(mcp_test_raw(propagation, "/catchSites"), "[]")
+    assert_eq(mcp_test_raw(propagation, "/errOrigins"), "[]")
+    let fallback = mcp_hir_error_flow(workspace, "leaf") catch { "" }
+    assert_eq((json_get_i64(fallback, "/orelseSites/0/line") catch { None }) ?? { 0 }, 10)
+
+    let islands = mcp_hir_island_flow(workspace, "leaf") catch { "" }
+    assert_eq(mcp_test_raw(islands, "/evacuates"), "false")
+    assert_eq(mcp_test_raw(islands, "/allocations"), "[]")
+    let impact = mcp_hir_field_impact(workspace, "Entry", "amount") catch { "" }
+    assert(find_byte_offset(mcp_test_raw(impact, "/impactedFunctions"), "demo.model.root", 0).is_some())
+    assert_eq(mcp_test_string(impact, "/impactedTests/0"), "demo.model.smoke")
+    let purity = mcp_hir_purity_audit(workspace, "root") catch { "" }
+    assert_eq(mcp_test_raw(purity, "/canBePure"), "false")
+    assert(mcp_test_bool(purity, "/canBeNoAlloc"))
+    assert_eq(mcp_test_string(purity, "/blockers/0/reason"), "side_effect")
+}
+
+@test("MCP refuses incomplete, invalid, and incompatible semantic snapshots")
+fn test_hir_invalid_snapshot() {
+    assert(match mcp_hir_open("{\"schema_version\":2,\"body_facts_available\":true}") { Err(_) => true, _ => false })
+    assert(match mcp_hir_open("{\"schema_version\":1,\"body_facts_available\":false}") { Err(_) => true, _ => false })
+    assert(match mcp_hir_open("{\"schema_version\":1,\"body_facts_available\":true,\"symbols\":[null]}") { Err(_) => true, _ => false })
+}

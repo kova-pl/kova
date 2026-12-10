@@ -34,7 +34,7 @@ fi
 
 cd "$root"
 "$compiler" fmt --check \
-    "$root/std/time/tzdb/tzdb.keel" \
-    "$root/tests/dwu/010/tzdb_test.keel"
-TMPDIR="$work" "$compiler" build tests/dwu/010/tzdb_test.keel -o "$work/tzdb_test"
+    "$root/std/time/tzdb/tzdb.kova" \
+    "$root/tests/dwu/010/tzdb_test.kova"
+TMPDIR="$work" "$compiler" build tests/dwu/010/tzdb_test.kova -o "$work/tzdb_test"
 "$work/tzdb_test"

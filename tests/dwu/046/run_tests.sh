@@ -45,8 +45,8 @@ trap cleanup EXIT HUP INT TERM
 cd "$ROOT"
 export TMPDIR="$BUILD_TMP"
 
-SOURCE=std/sync/broadcast/broadcast.keel
-TEST=tests/dwu/046/broadcast_test.keel
+SOURCE=std/sync/broadcast/broadcast.kova
+TEST=tests/dwu/046/broadcast_test.kova
 
 "$KOVA" fmt --check "$SOURCE" "$TEST"
 "$KOVA" check "$SOURCE"

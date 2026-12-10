@@ -66,7 +66,7 @@ def compiler_fixture(compiler, build, work, name):
 
 
 def diag_type_name_stdin(harness, work):
-    (work / "diag_stdin_dep.keel").write_text(
+    (work / "diag_stdin_dep.kova").write_text(
         "package diag_stdin_dep\npub fn value() -> i64 { return 42 }\n", encoding="utf-8"
     )
     payload = "package stdin\r\nfn main() -> void {}\n// 中文\n".encode("utf-8")
@@ -75,7 +75,7 @@ def diag_type_name_stdin(harness, work):
 
 
 def word_width(compiler, work):
-    fixture = FIXTURES / "target_usize_width_test.keel"
+    fixture = FIXTURES / "target_usize_width_test.kova"
     invoke(compiler, ["test", fixture], work)
     for bits in (32, 64):
         target = f"wasm{bits}-unknown-unknown"
@@ -85,7 +85,7 @@ def word_width(compiler, work):
 
 
 def stdin_cli(compiler, work):
-    (work / "dep.keel").write_text("package dep\npub fn value() -> i64 { return 42 }\n")
+    (work / "dep.kova").write_text("package dep\npub fn value() -> i64 { return 42 }\n")
     source = b"import dep.{value}\nfn main() -> i64 { let v: String = value(); return 0 }\n"
     for alias in ("-", "<stdin>", "/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"):
         output = invoke(compiler, ["check", alias, "--emit-sema-json"], work, source=source, status=1)
@@ -103,7 +103,7 @@ def compile_fail_blocks(compiler, work, fixture, cwd):
         name, *expected = header.split()
         directory = work / name
         directory.mkdir()
-        source = directory / "main.keel"
+        source = directory / "main.kova"
         fragments = {}
         for line in tail.split("// END compile-fail", 1)[0].splitlines():
             if line.startswith("// FILE "):
@@ -112,7 +112,7 @@ def compile_fail_blocks(compiler, work, fixture, cwd):
                 fragments.setdefault(source, []).append(line.removeprefix("//| "))
         for path, lines in fragments.items():
             path.write_text("\n".join(lines) + "\n")
-        output = invoke(compiler, ["check", directory / "main.keel", "--format=json"], cwd, status=1)
+        output = invoke(compiler, ["check", directory / "main.kova", "--format=json"], cwd, status=1)
         report = json.loads(output)
         diagnostics = report.get("diagnostics", [])
         for target in report.get("targets", []):
@@ -132,12 +132,12 @@ def main():
         elif case == "stdin":
             stdin_cli(compiler, work)
         elif case == "managers":
-            fixture = ROOT / "tests/fixtures/custom_managers_demo.keel"
+            fixture = ROOT / "tests/fixtures/custom_managers_demo.kova"
             invoke(compiler, ["run", fixture], work)
             compile_fail_blocks(compiler, work, fixture, work)
         elif case == "sql-compile-fail":
-            compile_fail_blocks(compiler, work, ROOT / "tests/fixtures/std_sql_comprehensive.keel", ROOT)
-        elif case == "diag_type_name_stdin_test.keel":
+            compile_fail_blocks(compiler, work, ROOT / "tests/fixtures/std_sql_comprehensive.kova", ROOT)
+        elif case == "diag_type_name_stdin_test.kova":
             diag_type_name_stdin(Path(sys.argv[3]).resolve(), work)
         else:
             compiler_fixture(compiler, build, work, case)

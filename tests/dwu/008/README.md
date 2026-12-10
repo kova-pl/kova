@@ -29,8 +29,8 @@ for encoding. The dynamic table copies inserted fields into its own storage.
 
 ## Run
 
-The compilable test sources use the `.keel` suffix because the current bootstrap
-`kova` consumes `.keel`; documentation for the Kova project uses `.kova`.
+The compilable test sources use the `.kova` suffix because the current bootstrap
+`kova` consumes `.kova`; documentation for the Kova project uses `.kova`.
 
 ```sh
 tests/dwu/008/run.sh

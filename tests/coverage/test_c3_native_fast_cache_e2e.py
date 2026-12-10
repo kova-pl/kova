@@ -33,14 +33,14 @@ class TestC3NativeFastCacheE2E(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=EXEC_TMP_ROOT) as tmp:
             pkg = Path(tmp) / "coverage"
             pkg.mkdir()
-            for name in ("region_contract.keel", "llvm23_instrprof_covmap.keel", "native_fast_counter_cache.keel"):
+            for name in ("region_contract.kova", "llvm23_instrprof_covmap.kova", "native_fast_counter_cache.kova"):
                 shutil.copy2(REPO_ROOT / "compiler" / "coverage" / name, pkg / name)
-            shutil.copy2(REPO_ROOT / "tests" / "coverage" / "test_c3_native_fast_cache.keel", pkg / "test_c3_native_fast_cache.keel")
+            shutil.copy2(REPO_ROOT / "tests" / "coverage" / "test_c3_native_fast_cache.kova", pkg / "test_c3_native_fast_cache.kova")
 
             env = os.environ.copy()
             env["TMPDIR"] = str(EXEC_TMP_ROOT)
             res = subprocess.run(
-                [str(KOVA_BIN), "test", "--sanitize=mem", str(pkg / "test_c3_native_fast_cache.keel")],
+                [str(KOVA_BIN), "test", "--sanitize=mem", str(pkg / "test_c3_native_fast_cache.kova")],
                 cwd=pkg,
                 env=env,
                 capture_output=True,
@@ -64,7 +64,7 @@ class TestC3NativeFastCacheE2E(unittest.TestCase):
 
             pkg = tmp_path / "bench_pkg"
             pkg.mkdir()
-            for name in ("region_contract.keel", "llvm23_instrprof_covmap.keel", "native_fast_counter_cache.keel"):
+            for name in ("region_contract.kova", "llvm23_instrprof_covmap.kova", "native_fast_counter_cache.kova"):
                 shutil.copy2(REPO_ROOT / "compiler" / "coverage" / name, pkg / name)
 
             push_lines = "\n".join(
@@ -73,7 +73,7 @@ class TestC3NativeFastCacheE2E(unittest.TestCase):
                 f"    match cov_merge_counter_shards(acc, r{idx}) {{ Ok(nx) => {{ cov_destroy_shard_record(acc); cov_destroy_shard_record(r{idx}); acc = nx }}, Err(_) => {{ return 2 }} }}"
                 for idx, (c0, c1) in enumerate(pairs)
             )
-            (pkg / "main.keel").write_text(
+            (pkg / "main.kova").write_text(
                 f"""package coverage
 import region_contract
 import llvm23_instrprof_covmap
@@ -104,7 +104,7 @@ pub fn main() -> i32 {{
             env = os.environ.copy()
             env["TMPDIR"] = str(EXEC_TMP_ROOT)
             exe = tmp_path / "fast_eval_bin"
-            subprocess.run([str(KOVA_BIN), "build", str(pkg / "main.keel"), "-o", str(exe)], cwd=pkg, env=env, check=True)
+            subprocess.run([str(KOVA_BIN), "build", str(pkg / "main.kova"), "-o", str(exe)], cwd=pkg, env=env, check=True)
 
             out = subprocess.run([str(exe)], capture_output=True, text=True, check=True).stdout
             merged, elapsed = out.splitlines()

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""C4 (KOV-931): LCOV Cross-Verification with `llvm-cov-23` + Self-Hosting Coverage Gate (`compiler/coverage/*.keel`).
+"""C4 (KOV-931): LCOV Cross-Verification with `llvm-cov-23` + Self-Hosting Coverage Gate (`compiler/coverage/*.kova`).
 
 Verifies:
 1. Zero C/C++ files across `compiler/coverage/**` and `tests/coverage/**`.
@@ -7,7 +7,7 @@ Verifies:
 3. 1-to-1 LCOV parity: pure-Kovar `cov_export_lcov_info` produces identical `FNDA:`, `DA:`, and `BRDA:`
    records to official LLVM 23 `llvm-cov-23 export --format=lcov` on the same instrumented program.
 4. Self-Coverage Gate (`KIR 2` + pure LLVM 23 IR hardware counters): measures exact Function, Line,
-   and Decision-Branch coverage across ALL 4 `compiler/coverage/*.keel` modules and enforces:
+   and Decision-Branch coverage across ALL 4 `compiler/coverage/*.kova` modules and enforces:
    - Function coverage == 100.0%
    - Executable line coverage >= 98.0%
    - Decision-branch coverage >= 95.0%
@@ -362,12 +362,12 @@ class TestC4FullCoverageGate(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=EXEC_TMP_ROOT) as tmp:
             pkg = Path(tmp) / "coverage"
             pkg.mkdir()
-            for m in (REPO_ROOT / "compiler" / "coverage").glob("*.keel"):
+            for m in (REPO_ROOT / "compiler" / "coverage").glob("*.kova"):
                 shutil.copy2(m, pkg / m.name)
-            shutil.copy2(REPO_ROOT / "tests" / "coverage" / "test_c4_lcov_lsp_e2e.keel", pkg / "test_c4_lcov_lsp_e2e.keel")
+            shutil.copy2(REPO_ROOT / "tests" / "coverage" / "test_c4_lcov_lsp_e2e.kova", pkg / "test_c4_lcov_lsp_e2e.kova")
 
             res = subprocess.run(
-                [str(KOVA_BIN), "test", "--sanitize=mem", str(pkg / "test_c4_lcov_lsp_e2e.keel")],
+                [str(KOVA_BIN), "test", "--sanitize=mem", str(pkg / "test_c4_lcov_lsp_e2e.kova")],
                 cwd=pkg,
                 env=self._env(),
                 capture_output=True,
@@ -378,7 +378,7 @@ class TestC4FullCoverageGate(unittest.TestCase):
     def test_2_kovar_lcov_vs_llvm_cov_23_exact_parity(self) -> None:
         with tempfile.TemporaryDirectory(dir=EXEC_TMP_ROOT) as tmp:
             td = Path(tmp)
-            src_keel = td / "parity.keel"
+            src_keel = td / "parity.kova"
             src_keel.write_text(
                 "fn decide(x: i64) -> i64 {\n"
                 "    if x > 0 {\n"
@@ -391,10 +391,10 @@ class TestC4FullCoverageGate(unittest.TestCase):
             )
             pkg = td / "pkg"
             pkg.mkdir()
-            for m in (REPO_ROOT / "compiler" / "coverage").glob("*.keel"):
+            for m in (REPO_ROOT / "compiler" / "coverage").glob("*.kova"):
                 shutil.copy2(m, pkg / m.name)
 
-            (pkg / "main.keel").write_text(
+            (pkg / "main.kova").write_text(
                 f"""package coverage
 import region_contract
 import llvm23_instrprof_covmap
@@ -464,7 +464,7 @@ pub fn main() -> i32 {{
             )
 
             gen_bin = td / "parity_gen"
-            subprocess.run([str(KOVA_BIN), "build", str(pkg / "main.keel"), "-o", str(gen_bin)], cwd=pkg, env=self._env(), check=True)
+            subprocess.run([str(KOVA_BIN), "build", str(pkg / "main.kova"), "-o", str(gen_bin)], cwd=pkg, env=self._env(), check=True)
             out = subprocess.run([str(gen_bin)], capture_output=True, text=True, check=True).stdout
 
             ir_part = out.split("===IR===\n", 1)[1].split("\n===PTXT===", 1)[0]
@@ -501,9 +501,9 @@ pub fn main() -> i32 {{
 
     def test_3_self_hosting_coverage_gate_all_4_modules(self) -> None:
         env = self._env()
-        mod_files = sorted((REPO_ROOT / "compiler" / "coverage").glob("*.keel"))
+        mod_files = sorted((REPO_ROOT / "compiler" / "coverage").glob("*.kova"))
         target_modules = {m.name for m in mod_files}
-        test_files = sorted((REPO_ROOT / "tests" / "coverage").glob("*.keel"))
+        test_files = sorted((REPO_ROOT / "tests" / "coverage").glob("*.kova"))
         self.assertEqual(len(mod_files), 4)
         self.assertEqual(len(test_files), 4)
 
