@@ -12,6 +12,8 @@ pub struct HttpRoute {
     pub method: String,
     pub pattern: String,
     pub id: i64,
+    // Routes dispatched by ID through dispatch() can omit the handler.
+    pub handler: Option[HttpHandler] = None,
 }
 
 pub struct RouteParams {
@@ -24,19 +26,18 @@ pub struct RouteMatch {
     pub route_id: i64,
     pub params: RouteParams,
     methods: i64,
+    extra_allow: String,
 }
 
 pub type HttpHandler = fn(HttpRequest, RouteParams) -> Result[HttpResponse, HttpErr]
 
-struct ClosureRoute {
-    method: String,
-    pattern: String,
-    handler: HttpHandler,
+struct RouteSelection {
+    matched: RouteMatch,
+    handler: Option[HttpHandler],
 }
 
 pub struct HttpRouter {
-    routes: Option[Vec[HttpRoute]],
-    dyn_routes: Option[Vec[ClosureRoute]],
+    routes: Vec[HttpRoute],
 }
 
 fn http_method_bit(method: String) -> i64 {
@@ -126,7 +127,10 @@ impl RouteMatch {
     }
 
     pub fn allow(self) -> String {
-        return http_method_allow(self.methods)
+        let standard = http_method_allow(self.methods)
+        if self.extra_allow == "" { return standard }
+        if standard == "" { return self.extra_allow }
+        return standard + ", " + self.extra_allow
     }
 }
 
@@ -165,27 +169,22 @@ fn http_allow_add(allowed: String, method: String) -> String {
 }
 
 impl HttpRouter {
-    // Own the route table so it stays available across handler suspension.
-    // The strings must outlive the router. Equally specific routes are tried in order.
-    pub fn create(routes: []HttpRoute) -> HttpRouter {
-        let owned = Vec[HttpRoute].create()
-        for route in routes {
-            owned.push(route)
-        }
-        return HttpRouter { routes: Some(owned), dyn_routes: None }
+    // Copy the route table. Its strings and captures must outlive the router.
+    // Equally specific routes are tried in registration order.
+    pub fn from_routes(routes: []HttpRoute) -> HttpRouter {
+        let owned = Vec[HttpRoute].with_capacity(routes.len)
+        for route in routes { owned.push(route) }
+        return HttpRouter { routes: owned }
     }
 
     pub fn new() -> HttpRouter {
-        return HttpRouter { routes: None, dyn_routes: Some(Vec[ClosureRoute].create()) }
+        return HttpRouter { routes: Vec[HttpRoute].create() }
     }
 
+    // Routes registered this way use their one-based position as their ID.
     pub fn route(mut self, method: String, pattern: String, handler: HttpHandler) -> void {
-        match self.dyn_routes {
-            Some(routes) => {
-                routes.push(ClosureRoute { method: method, pattern: pattern, handler: handler })
-            },
-            None => { assert_msg(false, "HttpRouter.route requires HttpRouter.new()") },
-        }
+        let routes = self.routes
+        routes.push(HttpRoute { method: method, pattern: pattern, id: routes.len() + 1, handler: Some(handler) })
     }
 
     pub fn get(mut self, pattern: String, handler: HttpHandler) -> void {
@@ -208,160 +207,71 @@ impl HttpRouter {
         self.route("DELETE", pattern, handler)
     }
 
-    pub fn handle(self, request: HttpRequest) -> RoutedResponse {
-        let routes = match self.dyn_routes {
-            Some(found) => found,
-            None => {
-                return RoutedResponse {
-                    response: HttpResponse.not_found("Not Found"),
-                    allow: "",
-                }
-            },
+    fn select(self, method: String, path: String) -> RouteSelection {
+        let mut matched = RouteMatch {
+            status: 404, route_id: 0, params: RouteParams { pattern: "", path: path },
+            methods: 0, extra_allow: "",
         }
-        let mut chosen: Option[ClosureRoute] = None
+        let mut handler: Option[HttpHandler] = None
         let mut best = -1
-        let mut methods = 0
-        let mut extra_allow = ""
-        let mut path_matched = false
-        let mut index = 0
-        while index < routes.len() {
-            let route = routes.iter_get(index)
-            index += 1
-            let score = http_route_score(route.pattern, request.path)
+        for route in self.routes {
+            let score = http_route_score(route.pattern, path)
             if score < 0 { continue }
-            path_matched = true
+            if matched.status == 404 { matched.status = 405 }
             let bit = http_method_bit(route.method)
             if bit != 0 {
-                methods = methods | bit
+                matched.methods = matched.methods | bit
             } else {
-                extra_allow = http_allow_add(extra_allow, route.method)
+                matched.extra_allow = http_allow_add(matched.extra_allow, route.method)
             }
-            if route.method == request.method && score > best {
+            if route.method == method && score > best {
                 best = score
-                chosen = Some(route)
+                matched.status = 200
+                matched.route_id = route.id
+                matched.params = RouteParams { pattern: route.pattern, path: path }
+                handler = route.handler
             }
         }
-        let Some(selected) = chosen else {
-            if path_matched {
-                let standard = http_method_allow(methods)
-                let allow = if extra_allow == "" { standard }
-                    else if standard == "" { extra_allow }
-                    else { standard + ", " + extra_allow }
-                return RoutedResponse {
-                    response: HttpResponse.text(405, "Method Not Allowed"),
-                    allow: allow,
-                }
-            }
-            return RoutedResponse {
-                response: HttpResponse.not_found("Not Found"),
-                allow: "",
-            }
+        return RouteSelection { matched: matched, handler: handler }
+    }
+
+    pub fn lookup(self, method: String, path: String) -> RouteMatch {
+        return self.select(method, path).matched
+    }
+
+    // Use dispatch() for routes with an ID and a shared handler.
+    pub fn handle(self, request: HttpRequest) -> RoutedResponse {
+        let selection = self.select(request.method, request.path)
+        let route = selection.matched
+        if route.status == 404 {
+            return RoutedResponse { response: HttpResponse.not_found("Not Found"), allow: "" }
         }
-        let params = RouteParams { pattern: selected.pattern, path: request.path }
-        let response = selected.handler(request, params) catch {
-            HttpResponse.text(500, "Internal Server Error")
+        if route.status == 405 {
+            return RoutedResponse { response: HttpResponse.text(405, "Method Not Allowed"), allow: route.allow() }
+        }
+        let response = if let Some(handler) = selection.handler {
+            handler(request, route.params) catch { HttpResponse.internal_error("Internal Server Error") }
+        } else {
+            HttpResponse.internal_error("Internal Server Error")
         }
         return RoutedResponse { response: response, allow: "" }
     }
 
-    // Dispatch a dynamic HttpRouter.new() route table through middleware.
-    // The route handler runs after before hooks and before after hooks.
     pub fn handle_with_middleware(self, request: HttpRequest, chain: MiddlewareChain) -> RoutedResponse {
-        let routes = match self.dyn_routes {
-            Some(found) => found,
-            None => {
-                return RoutedResponse {
-                    response: HttpResponse.not_found("Not Found"),
-                    allow: "",
-                }
-            },
+        let selection = self.select(request.method, request.path)
+        let invoker = match selection.handler {
+            Some(handler) => RouteInvoker.Closure(handler),
+            None => RouteInvoker.None,
         }
-        let mut chosen: Option[ClosureRoute] = None
-        let mut best = -1
-        let mut methods = 0
-        let mut extra_allow = ""
-        let mut path_matched = false
-        let mut index = 0
-        while index < routes.len() {
-            let route = routes.iter_get(index)
-            index += 1
-            let score = http_route_score(route.pattern, request.path)
-            if score < 0 { continue }
-            path_matched = true
-            let bit = http_method_bit(route.method)
-            if bit != 0 {
-                methods = methods | bit
-            } else {
-                extra_allow = http_allow_add(extra_allow, route.method)
-            }
-            if route.method == request.method && score > best {
-                best = score
-                chosen = Some(route)
-            }
-        }
-        let Some(selected) = chosen else {
-            if path_matched {
-                let standard = http_method_allow(methods)
-                let allow = if extra_allow == "" { standard }
-                    else if standard == "" { extra_allow }
-                    else { standard + ", " + extra_allow }
-                let route = RouteMatch {
-                    status: 405, route_id: 0, params: RouteParams { pattern: "", path: request.path },
-                    methods: methods,
-                }
-                return chain.run_invoke(request, route, RouteInvoker.None, allow)
-            }
-            let route = RouteMatch {
-                status: 404, route_id: 0, params: RouteParams { pattern: "", path: request.path }, methods: 0,
-            }
-            return chain.run_invoke(request, route, RouteInvoker.None, "")
-        }
-        let route = RouteMatch {
-            status: 200, route_id: index, params: RouteParams { pattern: selected.pattern, path: request.path },
-            methods: http_method_bit(selected.method),
-        }
-        return chain.run_invoke(request, route, RouteInvoker.Closure(selected), "")
-    }
-
-    pub fn destroy(mut self) -> void {
-        if let Some(routes) = self.routes {
-            routes.destroy()
-            self.routes = None
-        }
-        match self.dyn_routes {
-            Some(routes) => {
-                routes.destroy()
-                self.dyn_routes = None
-            },
-            None => {},
-        }
-    }
-
-    pub fn lookup(self, method: String, path: String) -> RouteMatch {
-        let mut chosen = RouteMatch {
-            status: 404, route_id: 0, params: RouteParams { pattern: "", path: "" }, methods: 0,
-        }
-        let Some(routes) = self.routes else { return chosen }
-        let mut best = -1
-        let mut index = 0
-        while index < routes.len() {
-            let route = routes.iter_get(index)
-            index += 1
-            let score = http_route_score(route.pattern, path)
-            if score < 0 { continue }
-            chosen.methods = chosen.methods | http_method_bit(route.method)
-            if route.method == method && score > best {
-                best = score
-                chosen.route_id = route.id
-                chosen.params = RouteParams { pattern: route.pattern, path: path }
-            }
-        }
-        chosen.status = if best >= 0 { 200 } else if chosen.methods != 0 { 405 } else { 404 }
-        return chosen
+        return chain.run_invoke(request, selection.matched, invoker)
     }
 
     pub fn dispatch(self, request: HttpRequest, chain: MiddlewareChain, handler: HttpRouteHandler) -> RoutedResponse {
-        return chain.run(request, self.lookup(request.method, request.path), handler)
+        return chain.run_invoke(request, self.lookup(request.method, request.path), RouteInvoker.Handler(handler))
+    }
+
+    pub fn destroy(self) -> void {
+        self.routes.destroy()
     }
 }
 
@@ -396,7 +306,7 @@ pub struct HttpMiddleware {
 enum RouteInvoker {
     None,
     Handler(HttpRouteHandler),
-    Closure(ClosureRoute),
+    Closure(HttpHandler),
 }
 
 pub struct MiddlewareChain {
@@ -420,12 +330,7 @@ impl MiddlewareChain {
         if let Some(hooks) = self.hooks { hooks.destroy() }
     }
 
-    fn run(self, request: HttpRequest, route: RouteMatch, handler: HttpRouteHandler) -> RoutedResponse {
-        return self.run_invoke(request, route, RouteInvoker.Handler(handler), "")
-    }
-
-    fn run_invoke(self, request: HttpRequest, route: RouteMatch, invoker: RouteInvoker,
-        forced_allow: String) -> RoutedResponse {
+    fn run_invoke(self, request: HttpRequest, route: RouteMatch, invoker: RouteInvoker) -> RoutedResponse {
         let mut state = MiddlewareContext { request: request, request_id: "", started_ns: monotonic_now_ns() }
         let recover = self.recover
         let mut index = 0
@@ -450,8 +355,8 @@ impl MiddlewareChain {
                     RouteInvoker.Handler(handler) => {
                         handler(route, state) catch error { recover(state, error) }
                     },
-                    RouteInvoker.Closure(route_closure) => {
-                        route_closure.handler(state.request, route.params) catch error { recover(state, error) }
+                    RouteInvoker.Closure(handler) => {
+                        handler(state.request, route.params) catch error { recover(state, error) }
                     },
                     RouteInvoker.None => {
                         HttpResponse.text(500, "Internal Server Error")
@@ -466,14 +371,7 @@ impl MiddlewareChain {
                 response = after(state, response)
             }
         }
-        let allow = if forced_allow != "" && response.status == 405 { forced_allow }
-            else if route.status == 405 && response.status == 405 { route.allow() } else { "" }
+        let allow = if route.status == 405 && response.status == 405 { route.allow() } else { "" }
         return RoutedResponse { response: response, allow: allow }
     }
 }
-
-// ---------------------------------------------------------------------------
-// Server-Sent Events (WHATWG event stream format)
-
-
-pub type Router = HttpRouter
