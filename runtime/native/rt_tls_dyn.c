@@ -451,13 +451,18 @@ static bool tls_verify_hostname(SSL* ssl, const char* hostname) {
 #endif
 }
 
-static bool tls_missing_peer_certificate(void) {
+static bool tls_peer_verification_failed(const SSL* ssl, bool server) {
 #if defined(KEEL_TLS_STATIC_AWS_LC)
+    /* Until a session exists, SSL_get_verify_result reports INVALID_CALL. */
+    (void)ssl;
     uint32_t error = ERR_peek_last_error();
+    int reason = ERR_GET_REASON(error);
     return ERR_GET_LIB(error) == ERR_LIB_SSL &&
-           ERR_GET_REASON(error) == SSL_R_PEER_DID_NOT_RETURN_A_CERTIFICATE;
+           (reason == SSL_R_CERTIFICATE_VERIFY_FAILED ||
+            (server && reason == SSL_R_PEER_DID_NOT_RETURN_A_CERTIFICATE));
 #else
-    return TLS_CALL(ERR_peek_last_error)() == SSL_MISSING_PEER_CERT_ERROR;
+    return TLS_CALL(SSL_get_verify_result)(ssl) != X509_V_OK ||
+           (server && TLS_CALL(ERR_peek_last_error)() == SSL_MISSING_PEER_CERT_ERROR);
 #endif
 }
 
@@ -560,13 +565,9 @@ static int64_t tls_handshake(int64_t fd, const char* hostname, const char* ca_fi
             return (int64_t)(intptr_t)stream;
         }
         int error = TLS_CALL(SSL_get_error)(stream->ssl, result);
-        if (verify_peer && (TLS_CALL(SSL_get_verify_result)(stream->ssl) != X509_V_OK ||
-                            (server && tls_missing_peer_certificate()))) {
-            status = KEEL_TLS_VERIFICATION_FAILED;
-            break;
-        }
         if (error != SSL_ERROR_WANT_READ && error != SSL_ERROR_WANT_WRITE) {
-            status = KEEL_TLS_HANDSHAKE_FAILED;
+            status = verify_peer && tls_peer_verification_failed(stream->ssl, server)
+                ? KEEL_TLS_VERIFICATION_FAILED : KEEL_TLS_HANDSHAKE_FAILED;
             break;
         }
         status = tls_wait(stream, error, deadline);
@@ -649,6 +650,11 @@ static int64_t tls_transfer(int64_t handle, char* output, const char* input, int
     tls_stream_t* stream = (tls_stream_t*)(intptr_t)handle;
     if (stream->failed) return KEEL_TLS_IO_FAILED;
     if (!length) return 0;
+    size_t transfer_length = (size_t)length;
+#if defined(KEEL_TLS_STATIC_AWS_LC)
+    /* AWS-LC 5.16 forwards the _ex calls to int-sized read and write. */
+    if (transfer_length > INT_MAX) transfer_length = INT_MAX;
+#endif
     /* Keep one operation's arguments unchanged across WANT_READ/WANT_WRITE.
      * A successful write may consume just one TLS record. */
     keel_tls_status_t status;
@@ -657,8 +663,8 @@ static int64_t tls_transfer(int64_t handle, char* output, const char* input, int
         if (status != KEEL_TLS_OK) break;
         TLS_CALL(ERR_clear_error)();
         size_t count = 0;
-        int result = input ? TLS_CALL(SSL_write_ex)(stream->ssl, input, (size_t)length, &count)
-                           : TLS_CALL(SSL_read_ex)(stream->ssl, output, (size_t)length, &count);
+        int result = input ? TLS_CALL(SSL_write_ex)(stream->ssl, input, transfer_length, &count)
+                           : TLS_CALL(SSL_read_ex)(stream->ssl, output, transfer_length, &count);
         if (result == 1) return (int64_t)count;
         int error = TLS_CALL(SSL_get_error)(stream->ssl, result);
         if (!input && error == SSL_ERROR_ZERO_RETURN) return 0;
