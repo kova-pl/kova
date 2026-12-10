@@ -172,6 +172,9 @@ def check_ratchet(compiler, directory, environment):
     check(expected="downgraded green")  # HEAD~1 fallback
     git("commit", "--allow-empty", "-qm", "advance the branch tip")
     check()
+    git("update-ref", "refs/heads/origin/main", base)
+    check(expected="downgraded green")
+    git("update-ref", "-d", "refs/heads/origin/main")
     git("update-ref", "refs/remotes/origin/main", base)
     check(expected="downgraded green")  # merge-base with origin/main wins
 
