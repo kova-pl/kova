@@ -1,25 +1,27 @@
 package main
 
 import std.fmt.{fmt_i64}
-import std.http.{HttpRequest, HttpResponse, HttpServer, HttpKeepAliveConn}
-import std.json.{
+import std.http.server.{HttpServer}
+import std.http.types.{HttpRequest, HttpResponse}
+import std.http.wire.{HttpKeepAliveConn}
+import std.internal.rt.{
     keel_str_byte_len, keel_buf_new, keel_buf_free, keel_buf_as_str,
     keel_buf_push_str, keel_buf_push_byte, keel_buf_push_i64,
 }
 import std.mem.{ArenaMgr}
 import std.task.{TaskMgr, worker_index, monotonic_now_ns}
 
-extern "c" fn fflush(stream: i64) -> i32
-extern "c" fn getenv(name: String) -> String
-extern "c" fn atoi(value: String) -> i32
-extern "c" fn index(s: String, byte: i32) -> i64
-extern "c" fn strncmp(address: i64, literal: String, count: i64) -> i32
-extern "c" fn keel_arena_alloc(manager: i64, size: i64) -> i64
-extern "c" fn bcopy(src: i64, dst: i64, size: i64) -> void
-extern "c" fn memset(dst: i64, byte: i32, size: i64) -> String
+extern "C" fn fflush(stream: i64) -> i32
+extern "C" fn getenv(name: String) -> String
+extern "C" fn atoi(value: String) -> i32
+extern "C" fn index(s: String, byte: i32) -> i64
+extern "C" fn strncmp(address: i64, literal: String, count: i64) -> i32
+extern "C" fn keel_arena_alloc(manager: i64, size: i64) -> i64
+extern "C" fn bcopy(src: i64, dst: i64, size: i64) -> void
+extern "C" fn memset(dst: i64, byte: i32, size: i64) -> String
 
-extern "c" fn bench_obs_start(socket_path: String, build_id: String, token: String, workers: i64) -> i64
-extern "c" fn bench_obs_event(worker: i64, tag: i64) -> i64
+extern "C" fn bench_obs_start(socket_path: String, build_id: String, token: String, workers: i64) -> i64
+extern "C" fn bench_obs_event(worker: i64, tag: i64) -> i64
 
 struct Order {
     id: i64,
@@ -83,7 +85,7 @@ fn format_order(order: Order) -> String {
         keel_buf_push_str(buffer, "\",\"total\":")
         keel_buf_push_i64(buffer, order.qty * order.unit)
         keel_buf_push_byte(buffer, 125)
-        keel_buf_as_str(buffer) ++ ""
+        keel_buf_as_str(buffer) + ""
     }
 }
 
@@ -91,7 +93,7 @@ fn response(request: HttpRequest) -> HttpResponse {
     if request.method != "POST" || request.path != "/orders" || request.query != "" {
         return HttpResponse.not_found("not found")
     }
-    let order = parse_order(request.body) orelse {
+    let Some(order) = parse_order(request.body) else {
         return HttpResponse.bad_request("invalid order")
     }
     return HttpResponse {
@@ -109,24 +111,24 @@ fn workers() -> i64 {
 }
 
 fn ready(port: i64) -> void {
-    println("ready " ++ fmt_i64(port))
+    println("ready " + fmt_i64(port))
     unsafe { fflush(0) }
 }
 
 fn exchange(conn: HttpKeepAliveConn, observed: bool) -> bool {
-    let readable = conn.wait_readable() catch |_| { return false }
+    let readable = conn.wait_readable() catch { return false }
     if !readable { return false }
     let arena = ArenaMgr.create(65536)
     defer arena.destroy()
     with (mem: arena) {
-        let next = conn.next_request() catch |_| { return false }
-        let request = next orelse { return false }
+        let next = conn.next_request() catch { return false }
+        let Some(request) = next else { return false }
         let reply = response(request)
         if observed {
             let event = unsafe { bench_obs_event(worker_index(), monotonic_now_ns()) }
             if event < 0 { return false }
         }
-        conn.respond(reply, true) catch |_| { return false }
+        conn.respond(reply, true) catch { return false }
     }
     return true
 }
@@ -151,14 +153,14 @@ fn main() -> i64 {
         if status != 0 { return 1 }
     }
 
-    let mut server = HttpServer.bind_loopback() catch |_| { return 1 }
+    let mut server = HttpServer.bind_loopback() catch { return 1 }
     defer server.close()
     let manager = TaskMgr.isolated(worker_count, 0)
     defer manager.destroy()
     ready(server.port())
     while true {
-        let conn = server.accept_conn() catch |_| { return 1 }
-        manager.spawn(move || { serve(conn, observed) }) catch |_| {
+        let conn = server.accept_conn() catch { return 1 }
+        manager.spawn(move || { serve(conn, observed) }) catch {
             conn.close()
             return 1
         }

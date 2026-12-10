@@ -215,12 +215,19 @@ def isolate_toolchain(work, compiler, runtime, compact):
     shutil.copy2(runtime, runtime_copy)
     if compact:
         shutil.copy2(compact, compact_copy)
+    for name in ("libkeel_crypto_rt.a", "libkova_rt_core.a"):
+        archive = runtime.parent / name
+        if archive.is_file():
+            shutil.copy2(archive, runtime_copy.parent / name)
+    bridge = compiler.parent / "libkeel_llvm_bridge.dylib"
+    if bridge.is_file():
+        shutil.copy2(bridge, binary.parent / bridge.name)
     return root, binary, runtime_copy, compact_copy
 
 
 def extract_stdlib(work, env, head, toolchain):
     archive = work / "stdlib.tar"
-    command(["git", "-C", ROOT, "archive", "-o", archive, head, "std"], cwd=work, env=env)
+    command(["git", "-C", ROOT, "archive", "-o", archive, head, "std", "core"], cwd=work, env=env)
     command(["/usr/bin/tar", "-xf", archive, "-C", toolchain], cwd=work, env=env)
     require((toolchain / "std").is_dir(), f"{head}:std did not extract into the isolated toolchain")
 
