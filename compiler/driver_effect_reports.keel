@@ -124,10 +124,60 @@ fn effect_report_diff(args: Vec[String]) -> Result[String, String] {
     return Ok(json.finish())
 }
 
+fn diagnostic_rule_card(code: String) -> Option[(String, String, String)] {
+    let cards = [
+        ("E0209", "A pure function may only perform pure operations.",
+            "Call an impure function from a pure function.", "Move the impure call outside the pure function."),
+        ("E0219", "A no_alloc function must have a proven allocation-free call chain.",
+            "Allocate an object from a no_alloc function.", "Prepare the object before calling the no_alloc function."),
+        ("E0220", "A no_suspend function must have a proven non-suspending call chain.",
+            "Wait for a task inside a no_suspend function.", "Wait before entering the no_suspend function."),
+        ("E0238", "An I/O effect must be permitted by the function or trait contract.",
+            "Read a file in a method of a non-I/O trait.", "Read the file before the method call and pass its contents."),
+        ("E0707", "A projected view or arena reference must stay within its origin's lifetime.",
+            "Return a local bind[T] projection.", "Use the projection within its lexical scope."),
+        ("E0709", "A live unique resource needs an explicit owner until it is consumed.",
+            "Overwrite a live unique resource.", "Consume the current resource before assigning a replacement."),
+        ("E0713", "A unique resource can move only from a place you own.",
+            "Move a borrowed unique resource.", "Borrow it for the operation, or move it from its owner after the borrow ends."),
+        ("E0714", "A unique resource cannot be placed behind a shared reference.",
+            "Allocate a unique resource with new in shared storage.", "Keep the unique resource in an owned binding."),
+        ("E0846", "A match must cover every possible input.",
+            "Match only Some(x) for an Option.", "Add a None arm."),
+        ("E0907", "AnyError cannot be stored in arena-backed memory.",
+            "Put AnyError in an arena allocation.", "Store a typed error value that supports arena placement."),
+        ("E0975", "A sync_lock_guard must not be live across a potentially suspending call.",
+            "Call wait while a guard is live.", "Put the guarded work in a scope that ends before the call."),
+    ]
+    for card in cards {
+        let (id, invariant, wrong, right) = card
+        if id == code { return Some((invariant, wrong, right)) }
+    }
+    return None
+}
+
+fn explain_diagnostic(args: Vec[String]) -> i64 {
+    let code = args.get(1) ?? ""
+    let header = "{\"schema\":\"kova.diag-explain.v1\",\"code\":" + bmeta_quote(code)
+    if args.len() != 2 || code == "" {
+        println(header + ",\"error\":\"expected one diagnostic code\"}")
+        return DRIVER_USAGE
+    }
+    let Some(rule) = diagnostic_rule_card(code) else {
+        println(header + ",\"error\":\"unknown diagnostic code\"}")
+        return DRIVER_FAILURE
+    }
+    let (invariant, wrong, right) = rule
+    println(header + ",\"invariant\":" + bmeta_quote(invariant) +
+        ",\"wrong\":" + bmeta_quote(wrong) + ",\"right\":" + bmeta_quote(right) + "}")
+    return DRIVER_SUCCESS
+}
+
 pub fn driver_effect_report(plan: DriverCommandPlan) -> i64 {
     let args = plan.program_args
     let first = args.get(0) ?? { "" }
     let explain = plan.command == "explain"
+    if explain && first == "--diagnostic" { return explain_diagnostic(args) }
     let usage = if explain { "kova explain <symbol> [metadata.json]" }
         else { "kova diff effects <before.analysis.json> <after.analysis.json> [<before-source> <after-source>]" }
     if first == "--help" || first == "-h" || (!explain && first == "effects" && args.len() == 2 &&

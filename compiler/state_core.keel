@@ -192,6 +192,7 @@ struct CompilerState {
     expect_fulfilled: i64,
     diagnostic_strings: i64,
     diagnostic_spans: i64,
+    diagnostic_traces: HashMap[i64, String],
 
     annotations: i64,
     schema_applications: i64,
@@ -316,6 +317,7 @@ struct CompilerState {
     ambient_manager_depth: StateCell,
     placed_refs: StateCell,
     placement_depths: StateCell,
+    placement_origins: StateCell,
     max_copy_budget: StateCell,
 
     kir_buf: StateCell,
@@ -674,6 +676,7 @@ fn st_new(running_tests: bool) -> CompilerState {
         expect_fulfilled: ivec_new(),
         diagnostic_strings: svec_new(),
         diagnostic_spans: ivec_new(),
+        diagnostic_traces: HashMap[i64, String].new(),
         annotations: ivec_new(),
         schema_applications: ivec_new(),
         checked_applications: new_state_cell(0),
@@ -801,6 +804,7 @@ fn st_new(running_tests: bool) -> CompilerState {
         ambient_manager_depth: new_state_cell(0),
         placed_refs: new_state_cell(0),
         placement_depths: new_state_cell(0),
+        placement_origins: new_state_cell(0),
         max_copy_budget: new_state_cell(-1),
         kir_buf: new_state_cell(buf_new()),
         next_temporary: new_state_cell(0),
@@ -1073,10 +1077,10 @@ fn check_live_sync_lock_guards(st: CompilerState, pos: i64, callee_name: String)
                     if !binding_moved_in_flow(st, binding) {
                         let g_name: String = svec_get(st.var_names, i)
                         let g_ty: String = svec_get(ivec_get(entry, 4), 0)
-                        report_error_at(st, pos, "E0975",
+                        report_error_at_with_trace(st, pos, "E0975",
                             "cannot call potentially suspending function `" + callee_name +
                             "` while `@sync_lock_guard` `" + g_name + "` (`" + g_ty +
-                            "`) is live in lexical scope; drop/unlock guard first or use cooperative `CoMutex`")
+                            "`) is live in lexical scope", callee_name)
                         return
                     }
                 }
@@ -1219,6 +1223,10 @@ fn save_diagnostic(st: CompilerState, severity: String, code: String, file: Stri
 }
 
 fn report_error_at(st: CompilerState, pos: i64, code: String, msg: String) {
+    report_error_at_with_trace(st, pos, code, msg, "")
+}
+
+fn report_error_at_with_trace(st: CompilerState, pos: i64, code: String, msg: String, trace: String) {
     let diagnostic_kind: i64 = read_state_cell(st.diagnostic_context)
     let origin: i64 = read_state_cell(st.diagnostic_origin)
     let mut diagnostic: String = code
@@ -1234,7 +1242,11 @@ fn report_error_at(st: CompilerState, pos: i64, code: String, msg: String) {
     if diagnostic_kind != 0 && origin >= 0 { location = origin }
     let mut length: i64 = str_len(token_text(st, location))
     if ivec_get(st.tok_kinds, location) == 3 { length += 2 }
+    let span = ivec_len(st.diagnostic_spans)
     save_error(st, diagnostic, svec_get(st.tok_files, location), token_line(st, location), ivec_get(st.tok_cols, location), length, msg)
+    if trace != "" && ivec_len(st.diagnostic_spans) > span {
+        let _stored = st.diagnostic_traces.insert(span, trace)
+    }
 }
 
 fn skip_braced_body(st: CompilerState) -> bool {

@@ -445,11 +445,17 @@ fn check_call_arity(st: CompilerState, pos: i64, name: String, arity: i64, argc:
     }
 }
 
-fn remember_placement(st: CompilerState, value: String, depth: i64) {
-    if depth > 0 {
-        let _value: i64 = svec_push(read_state_cell(st.placed_refs), value)
-        let _depth: i64 = ivec_push(read_state_cell(st.placement_depths), depth)
+// The low bit distinguishes a lexical projection at the same scope depth.
+fn remember_placement_origin(st: CompilerState, value: String, origin: i64) {
+    if origin / 2 > 0 {
+        let _value = svec_push(read_state_cell(st.placed_refs), value)
+        let _depth = ivec_push(read_state_cell(st.placement_depths), origin / 2)
+        let _origin = ivec_push(read_state_cell(st.placement_origins), origin)
     }
+}
+
+fn remember_placement(st: CompilerState, value: String, depth: i64) {
+    remember_placement_origin(st, value, depth * 2)
 }
 
 fn track_scoped_allocation(st: CompilerState, value: String) -> String {
@@ -463,35 +469,45 @@ fn track_scoped_allocation(st: CompilerState, value: String) -> String {
     return temporary
 }
 
-fn placement_depth(st: CompilerState, ty: i64, value: String) -> i64 {
+fn placement_origin(st: CompilerState, ty: i64, value: String) -> i64 {
     if ty < first_aggregate_type() && !type_reaches(st, ty, 3, 0) {
         return 0
     }
     let values: i64 = read_state_cell(st.placed_refs)
-    let depths: i64 = read_state_cell(st.placement_depths)
-    let mut depth: i64 = 0
+    let origins = read_state_cell(st.placement_origins)
+    let mut result: i64 = 0
     let mut i: i64 = 0
     while i < svec_len(values) {
-        let origin: i64 = ivec_get(depths, i)
-        if origin > depth && contains_expression(value, svec_get(values, i)) {
-            depth = origin
+        let origin: i64 = ivec_get(origins, i)
+        if origin > result && contains_expression(value, svec_get(values, i)) {
+            result = origin
         }
         i += 1
     }
     i = 0
     while i < var_count(st) {
         let origin: i64 = ivec_get(st.var_managers, i)
-        if origin > depth && contains_expression(value, var_kir_value(st, i)) {
-            depth = origin
+        if origin > result && contains_expression(value, var_kir_value(st, i)) {
+            result = origin
         }
         i += 1
     }
-    return depth
+    return result
+}
+
+fn placement_depth(st: CompilerState, ty: i64, value: String) -> i64 {
+    return placement_origin(st, ty, value) / 2
 }
 
 fn check_placement_escape(st: CompilerState, pos: i64, origin: i64, destination: i64) {
-    if origin > destination {
-        report_error_at(st, pos, "E0707", "managed reference escapes its local arena manager")
+    check_placement_origin_escape(st, pos, origin * 2, destination)
+}
+
+fn check_placement_origin_escape(st: CompilerState, pos: i64, origin: i64, destination: i64) {
+    if origin / 2 > destination {
+        let message = if origin % 2 == 1 { "`bind[T]` projected view cannot escape its lexical scope" }
+            else { "managed reference escapes its local arena manager" }
+        report_error_at(st, pos, "E0707", message)
     }
 }
 
