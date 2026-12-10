@@ -14,6 +14,14 @@ extern "C" fn keel_vthread_isolated_create(workers: i64, max_tasks: i64) -> i64
 extern "C" fn keel_vthread_local_create(max_tasks: i64) -> i64
 extern "C" fn keel_vthread_spawn_dispatch(manager: i64, entry: i64, arg: i64) -> i64
 extern "C" fn keel_vthread_call_entry(entry: i64, arg: i64) -> void
+@no_suspend
+extern "C" fn keel_vthread_spawn_prepare(manager: i64, size: i64, alignment: i64) -> i64
+@no_suspend
+extern "C" fn keel_vthread_spawn_permit_storage(permit: i64) -> i64
+@no_suspend
+extern "C" fn keel_vthread_spawn_permit_commit(permit: i64, run: extern "C" fn(i64) -> void, drop: extern "C" fn(i64) -> void) -> void
+@no_suspend
+extern "C" fn keel_vthread_spawn_permit_abort(permit: i64) -> void
 extern "C" fn keel_vthread_join(manager: i64, deadline_ns: i64) -> i64
 extern "C" fn keel_vthread_spawned(manager: i64) -> i64
 extern "C" fn keel_vthread_completed(manager: i64) -> i64
@@ -42,6 +50,28 @@ pub enum SpawnErr {
 // The callable form of TaskMgr.spawn and TaskScope.spawn takes a zero-argument
 // task. Use `move || { ... }` when the task captures local values.
 pub type TaskEntry = fn() -> void
+
+// The payload type is the captured type, a tuple of captured types in order
+// of first use, or TaskEntry for a non-capturing callable. Resolve the permit before join.
+// A `using let` reservation rolls back if it leaves scope before commit.
+@unique
+pub struct SpawnPermit[Payload] {
+    handle: i64,
+}
+
+impl[Payload] SpawnPermit[Payload] {
+    pub fn destroy(move self) -> void {
+        let SpawnPermit { handle: handle } = move self
+        unsafe { keel_vthread_spawn_permit_abort(handle) }
+    }
+
+    // The compiler moves captures into the reserved storage and publishes
+    // the task. This operation has no admission error.
+    pub fn spawn_with_permit(move self, body: TaskEntry) -> void {
+        self.destroy()
+        assert_msg(false, "spawn_with_permit requires a direct call")
+    }
+}
 
 fn spawn_result(status: i64) -> Result[void, SpawnErr] {
     // KEEL_SPAWN_* in rt_coro.h.
@@ -84,6 +114,13 @@ impl TaskMgr {
     // Requires the application to define keel_vthread_entry(entry, arg).
     pub fn spawn(self, entry: i64, arg: i64) -> Result[void, SpawnErr] {
         return spawn_result(unsafe { keel_vthread_spawn_dispatch(self.handle, entry, arg) })
+    }
+
+    pub fn try_spawn_permit[Payload](self) -> Result[SpawnPermit[Payload], SpawnErr] {
+        let handle = unsafe { keel_vthread_spawn_prepare(self.handle, sizeof[Payload](), alignof[Payload]()) }
+        if handle == -1 { return Err(SpawnErr.Overloaded) }
+        if handle == -2 { return Err(SpawnErr.ShuttingDown) }
+        return Ok(SpawnPermit[Payload] { handle: handle })
     }
 
     // Runs a CPU callback on this manager's separate, bounded OS thread

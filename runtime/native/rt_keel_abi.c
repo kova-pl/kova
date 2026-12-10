@@ -275,6 +275,63 @@ int64_t keel_vthread_spawn_native(int64_t handle, keel_coro_fn_t fn, void* arg) 
                              : keel_local_sched_spawn(manager->sched.local, fn, arg);
 }
 
+typedef struct {
+    void* reservation;
+    void* payload;
+    keel_spawn_permit_callback_t run;
+    keel_spawn_permit_callback_t drop;
+    bool canceled;
+} vthread_spawn_permit_t;
+
+static void run_permitted_task(void* arg) {
+    vthread_spawn_permit_t* permit = arg;
+    keel_spawn_permit_callback_t entry = permit->canceled || keel_task_is_cancelled() ? permit->drop : permit->run;
+    /* Both callbacks take the payload and free the permit before invoking Keel code. */
+    entry((int64_t)(intptr_t)permit);
+}
+
+int64_t keel_vthread_spawn_prepare(int64_t handle, int64_t size, int64_t alignment) {
+    vthread_manager_t* manager = (vthread_manager_t*)(intptr_t)handle;
+    if (!manager || keel_task_is_cancelled() ||
+        atomic_load_explicit(&manager->shutting_down, memory_order_acquire))
+        return -KEEL_SPAWN_SHUTTING_DOWN;
+    if (size < 0 || alignment <= 0 || (alignment & (alignment - 1)) != 0 ||
+        (uint64_t)alignment > SIZE_MAX - sizeof(vthread_spawn_permit_t) ||
+        (uint64_t)size > SIZE_MAX - sizeof(vthread_spawn_permit_t) - (size_t)alignment)
+        return -KEEL_SPAWN_OVERLOADED;
+
+    vthread_spawn_permit_t* permit = malloc(sizeof(*permit) + (size_t)size + (size_t)alignment);
+    if (!permit) return -KEEL_SPAWN_OVERLOADED;
+    uintptr_t mask = (uintptr_t)alignment - 1;
+    permit->payload = (void*)(((uintptr_t)(permit + 1) + mask) & ~mask);
+    keel_spawn_err_t status = keel_sched_prepare_spawn(manager->isolated ? manager->sched.ws : NULL,
+        manager->isolated ? NULL : manager->sched.local, run_permitted_task, permit, &permit->reservation);
+    if (status != KEEL_SPAWN_OK) {
+        free(permit);
+        return -(int64_t)status;
+    }
+    return (int64_t)(intptr_t)permit;
+}
+
+int64_t keel_vthread_spawn_permit_storage(int64_t handle) {
+    return (int64_t)(intptr_t)((vthread_spawn_permit_t*)(intptr_t)handle)->payload;
+}
+
+void keel_vthread_spawn_permit_commit(int64_t handle, keel_spawn_permit_callback_t run,
+                                      keel_spawn_permit_callback_t drop) {
+    vthread_spawn_permit_t* permit = (vthread_spawn_permit_t*)(intptr_t)handle;
+    permit->run = run;
+    permit->drop = drop;
+    permit->canceled = keel_task_is_cancelled();
+    keel_sched_commit_spawn(permit->reservation);
+}
+
+void keel_vthread_spawn_permit_abort(int64_t handle) {
+    vthread_spawn_permit_t* permit = (vthread_spawn_permit_t*)(intptr_t)handle;
+    keel_sched_abort_spawn(permit->reservation);
+    free(permit);
+}
+
 int64_t keel_vthread_spawn_stackless(int64_t handle, keel_sl_entry_fn_t entry, void* arg) {
     vthread_manager_t* manager = (vthread_manager_t*)(intptr_t)handle;
     if (!manager || !entry) return KEEL_SPAWN_SHUTTING_DOWN;

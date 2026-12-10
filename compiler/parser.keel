@@ -1476,10 +1476,10 @@ fn parse_indirect_call(st: CompilerState, pos: i64, ty: i64, value: String) -> S
 }
 
 fn parse_closure(st: CompilerState) -> String {
-    return parse_closure_with_policy(st, false, false)
+    return parse_closure_with_policy(st, false, false, false)
 }
 
-fn parse_closure_with_policy(st: CompilerState, spawning: bool, isolating: bool) -> String {
+fn parse_closure_with_policy(st: CompilerState, spawning: bool, isolating: bool, owned_captures: bool) -> String {
     let pos: i64 = cur_pos(st)
     let expected: i64 = read_state_cell(st.expected_expr_ty)
     let mut ret: i64 = -1
@@ -1497,6 +1497,7 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool, isolating: bool)
     let id: i64 = next_closure_id(st)
 
     let base: i64 = var_count(st)
+    let using_slots = if owned_captures { suspend_spawn_capture_guards(st, base) } else { 0 }
     let captures: i64 = ivec_new()
     let old_captures: i64 = read_state_cell(st.closure_captures)
     let old_base: i64 = read_state_cell(st.closure_base)
@@ -1589,6 +1590,16 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool, isolating: bool)
     } else if ret != 3 && !block_exits(st) {
         report_error_at(st, pos, "E0202", "closure must produce a return value")
     }
+    if owned_captures {
+        // Returns and `try` already emit exit events for enclosing bindings.
+        // Check fallthrough as well and treat unique captures as owned inputs.
+        flow_exit_bindings(st, 0, cur_pos(st) - 1)
+        let mut capture = 0
+        while capture < ivec_len(captures) {
+            own_spawn_capture(st, ivec_get(captures, capture))
+            capture += 1
+        }
+    }
     move_flow_finish(st)
     let body: String = end_capture(st, previous)
     write_state_cell(st.inline_mode, mode)
@@ -1596,6 +1607,7 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool, isolating: bool)
         report_error_at(st, pos, "E0712", "a closure cannot return an `@view` value")
     }
     restore_vars(st, base)
+    if owned_captures { restore_spawn_capture_guards(st, using_slots) }
     write_state_cell(st.closure_captures, old_captures)
     write_state_cell(st.closure_base, old_base)
     write_state_cell(st.return_ty, old_ret)
@@ -1644,7 +1656,11 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool, isolating: bool)
         let _type: i64 = ivec_push(shape, ty)
         record_closure_capture(st, binding)
         flow_binding_event(st, binding, 1, pos)
-        flow_binding_event(st, binding, 8, pos)
+        if owned_captures && type_is_unique(st, ty) {
+            flow_binding_event(st, binding, 2, pos)
+        } else {
+            flow_binding_event(st, binding, 8, pos)
+        }
         if type_contains_view(st, ty) { stack_only = true }
         if spawning { check_spawn_buffer_capture(st, pos, binding, ty) }
         if isolating && var_mutable(st, binding) {
@@ -2251,9 +2267,12 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
         target = method_name(st, owner, name)
         id = lookup_fn(st, target)
     }
-    if instance && id >= 0 && explicit == 0 && str_eq(name, "spawn") &&
-        task_spawn_owner(st, owner) && spawn_has_one_argument(st) {
-        return parse_spawn_call(st, pos, owner, receiver_ty, receiver, id)
+    if instance && explicit == 0 {
+        let permitted = str_eq(name, "spawn_with_permit") && declaration_in_package(st, owner, "std.task", "SpawnPermit")
+        if permitted && id < 0 { id = container_method(st, pos, receiver, owner, name) }
+        if id >= 0 && (permitted || (str_eq(name, "spawn") && task_spawn_owner(st, owner) && spawn_has_one_argument(st))) {
+            return parse_spawn_call(st, pos, owner, receiver_ty, receiver, id, permitted)
+        }
     }
     if !bound_error && (id < 0 || through_bound) {
         let trait_id: i64 = lookup_trait_method_function(st, pos, owner, name, bound)
