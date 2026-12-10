@@ -4,10 +4,13 @@ import bmeta_emit
 import driver_check
 import driver_cli
 import driver_lsp
+import host_platform
 import host_platform_governance
+import runtime_abi
+import sema_json.{AGENT_TRACE_ENV}
 import std.collections.{HashMap, HashSet, Vec}
 import std.process.{Cmd}
-import std.text.{byte_at, byte_len, byte_slice, contains, split, split_once, starts_with}
+import std.text.{byte_at, byte_len, byte_slice, contains, split, split_once, starts_with, trim}
 
 const AGENT_BYTES: i64 = 1024
 
@@ -18,6 +21,7 @@ struct AgentDiagnostic {
     line: i64,
     col: i64,
     message: String,
+    trace: String,
     warning: bool,
     order: i64,
     cascade: bool,
@@ -32,9 +36,10 @@ fn agent_read_diagnostics(envelope: String, diagnostics: Vec[AgentDiagnostic]) {
         if code != "" && (severity == "error" || severity == "warning") {
             diagnostics.push(AgentDiagnostic {
                 original: entry, code: code, warning: severity == "warning",
-                file: lsp_string(entry, "file") ?? "",
+                file: lsp_string(entry, "file") ?? "<cli>",
                 line: lsp_integer(entry, "line") ?? 1, col: lsp_integer(entry, "col") ?? 1,
-                message: lsp_string(entry, "message") ?? "", order: diagnostics.len(), cascade: false,
+                message: lsp_string(entry, "message") ?? "", trace: lsp_string(entry, "trace") ?? "",
+                order: diagnostics.len(), cascade: false,
             })
         }
     }
@@ -45,7 +50,8 @@ fn agent_read_output(output: String, diagnostics: Vec[AgentDiagnostic]) {
     while let Some(part) = lines.next() {
         lines = part.rest
         let line = part.value
-        if starts_with(line, "{\"file\":") && lsp_integer(line, "error_count").is_some() {
+        if starts_with(line, "{\"diagnostics\":[") ||
+            (starts_with(line, "{\"file\":") && lsp_integer(line, "error_count").is_some()) {
             agent_read_diagnostics(line, diagnostics)
         } else if starts_with(line, "{\"schema_version\":1,\"command\":\"check\",") {
             let targets = hps_gov_array(line, "targets")
@@ -79,11 +85,14 @@ fn agent_message(value: String) -> String {
 }
 
 fn agent_effect_chain(d: AgentDiagnostic) -> String {
+    if d.trace != "" { return d.trace }
+    if d.code == "E0975" {
+        let (_, chain) = split_once(d.message, "; suspend chain: ") ?? ("", "")
+        return chain
+    }
     if !contains(d.message, " -> ") { return "" }
-    let separator = if d.code == "E0209" || d.code == "E0219" || d.code == "E0220" || d.code == "E0238" {
-        ": "
-    } else if d.code == "E0975" { "; suspend chain: " } else { return "" }
-    let (_, chain) = split_once(d.message, separator) ?? ("", "")
+    if d.code != "E0209" && d.code != "E0219" && d.code != "E0220" && d.code != "E0238" { return "" }
+    let (_, chain) = split_once(d.message, ": ") ?? ("", "")
     return chain
 }
 
@@ -275,7 +284,7 @@ fn agent_page(diagnostics: Vec[AgentDiagnostic], errors: i64, ok: bool, requeste
     return agent_summary(ok, errors, 0, 0, 0)
 }
 
-fn agent_trace(diagnostics: Vec[AgentDiagnostic], code: String) -> String {
+fn agent_trace(diagnostics: Vec[AgentDiagnostic], code: String, error: String) -> String {
     let mut output = "{\"schema\":\"kova.agent-trace/1\",\"code\":" + bmeta_quote(code) + ",\"traces\":["
     let mut separator = ""
     for d in diagnostics {
@@ -285,23 +294,48 @@ fn agent_trace(diagnostics: Vec[AgentDiagnostic], code: String) -> String {
         output = output + separator + "{\"loc\":" + bmeta_quote(agent_location(d)) + ",\"trace\":" + bmeta_quote(chain) + "}"
         separator = ","
     }
-    return output + "]}\n"
+    return output + "]" + (if error != "" { ",\"error\":" + bmeta_quote(agent_message(error)) } else { "" }) + "}\n"
+}
+
+fn agent_cli_error(message: String, write: fn(String) -> bool, status: i64) -> i64 {
+    let line = "{\"code\":\"E0000\",\"loc\":\"<cli>:1:1\",\"msg\":" + bmeta_quote(agent_message(message)) + "}\n"
+    let _written = write(line + agent_summary(false, 1, 1, 0, 0))
+    return status
 }
 
 pub fn driver_agent_usage(plan: DriverCommandPlan, write: fn(String) -> bool) -> i64 {
-    let message = plan.diagnostics.index_get(0).message
-    let line = "{\"code\":\"E0000\",\"loc\":\"<cli>:1:1\",\"msg\":" + bmeta_quote(agent_message(message)) + "}\n"
-    let _written = write(line + agent_summary(false, 1, 1, 0, 0))
-    return DRIVER_USAGE
+    return agent_cli_error(plan.diagnostics.index_get(0).message, write, DRIVER_USAGE)
 }
 
-// The normal driver owns compilation and test execution. Use its JSON mode
-// as the input stream and publish one agent report for the whole invocation.
+fn agent_add_driver_failure(diagnostics: Vec[AgentDiagnostic], message: String) {
+    let original = "{\"code\":\"E0000\",\"severity\":\"error\",\"message\":" + bmeta_quote(message) +
+        ",\"file\":\"<cli>\",\"offset\":0,\"length\":0,\"line\":1,\"col\":1,\"end_line\":1,\"end_col\":1}"
+    diagnostics.push(AgentDiagnostic { original: original, code: "E0000", file: "<cli>", line: 1, col: 1,
+        message: message, trace: "", warning: false, order: diagnostics.len(), cascade: false })
+}
+
+// Test executables inherit stdout. Read their compiler's envelopes from a
+// private file so fixture output cannot become part of the diagnostic report.
 pub fn driver_agent_run(plan: DriverCommandPlan, compiler: String, write: fn(String) -> bool) -> i64 {
+    let doc_test = driver_has_option(plan, "--doc")
+    let testing = plan.command == "test" && !doc_test
+    let directory = if testing { unsafe { keel_make_temp_dir("kova-agent-") } } else { "" }
+    if testing && directory == "" { return agent_cli_error("cannot create agent diagnostic channel", write, DRIVER_FAILURE) }
+    let sink = if testing { path_join(directory, "diagnostics.jsonl") } else { "" }
+    defer {
+        if testing {
+            let _file = unsafe { keel_remove_file(sink) }
+            let _dir = unsafe { keel_remove_dir(directory) }
+        }
+    }
     let args = Vec[String].new()
     defer args.destroy()
     args.push(plan.command)
-    args.push(if driver_has_option(plan, "--doc") { "--json" } else { "--format=json" })
+    args.push(if doc_test { "--json" } else { "--format=json" })
+    if testing {
+        driver_tool_write(sink, "") catch error { return agent_cli_error(error, write, DRIVER_FAILURE) }
+        args.push("--internal-agent-test-diagnostics=" + sink)
+    }
     for option in plan.options {
         let name = option.name
         if name == "--format" || name == "--diagnostic-page" || name == "--explain-trace" { continue }
@@ -315,21 +349,34 @@ pub fn driver_agent_run(plan: DriverCommandPlan, compiler: String, write: fn(Str
     }
     let diagnostics = Vec[AgentDiagnostic].new()
     defer diagnostics.destroy()
+    let trace = driver_option(plan, "--explain-trace")
+    let saved = Vec[DriverSavedEnv].new()
+    defer driver_env_restore(saved)
+    if trace.is_some() {
+        driver_env_set(saved, AGENT_TRACE_ENV, "1") catch error { return agent_cli_error(error, write, DRIVER_FAILURE) }
+    }
     let command = Cmd.new(compiler) catch {
-        let _written = write(agent_summary(false, 0, 0, 0, 0))
-        return DRIVER_FAILURE
+        return agent_cli_error("cannot start compiler", write, DRIVER_FAILURE)
     }
     let result = command.args(args).max_output_bytes(9223372036854775807).output() catch {
-        let _written = write(agent_summary(false, 0, 0, 0, 0))
-        return DRIVER_FAILURE
+        return agent_cli_error("cannot run compiler", write, DRIVER_FAILURE)
     }
     defer result.destroy()
-    agent_read_output(result.stdout_str() catch { "" }, diagnostics)
+    let output = if testing { driver_tool_read(sink) catch { "" } } else { result.stdout_str() catch { "" } }
+    agent_read_output(output, diagnostics)
+    let status = if result.signaled { 128 + result.signal_num } else { result.exit_code }
     let mut errors = 0
     for d in diagnostics { if !d.warning { errors += 1 } }
-    let status = if result.signaled { 128 + result.signal_num } else { result.exit_code }
+    let mut failure = ""
+    if status != 0 && errors == 0 {
+        let stderr = trim(result.stderr_str() catch { "" })
+        let (first, _) = split_once(stderr, "\n") ?? (stderr, "")
+        failure = if first != "" { trim(first) } else { f"kova {plan.command} exited with status {status}" }
+        agent_add_driver_failure(diagnostics, failure)
+        errors += 1
+    }
     let ok = status == 0 && errors == 0 && diagnostics.is_empty()
-    let report = if let Some(code) = driver_option(plan, "--explain-trace") { agent_trace(diagnostics, code) }
+    let report = if let Some(code) = trace { agent_trace(diagnostics, code, failure) }
         else if let Some(page) = driver_option(plan, "--diagnostic-page") {
             agent_page(diagnostics, errors, ok, builtin.bitcast[i64](driver_unsigned(page) ?? 1))
         } else { agent_compact(diagnostics, errors, ok) }

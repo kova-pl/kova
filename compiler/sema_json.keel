@@ -1,6 +1,7 @@
 package kova_stage1
 
 import runtime_abi
+import host_platform.{fopen, fputs, fclose}
 import state
 import loader
 import bmeta
@@ -12,6 +13,9 @@ import kinds
 import hir_modal
 
 import snapshot_body
+
+const AGENT_TEST_DIAGNOSTICS_ENV: String = "KOVA_INTERNAL_AGENT_TEST_DIAGNOSTICS"
+const AGENT_TRACE_ENV: String = "KOVA_INTERNAL_AGENT_TRACE"
 
 fn snapshot_body_declarations(st: CompilerState, body: SnapshotBody) {
     let mut id = 0
@@ -192,6 +196,7 @@ fn snapshot_diagnostics(st: CompilerState, legacy: bool) -> String {
 }
 
 fn append_snapshot_diagnostics(st: CompilerState, legacy: bool, output: i64) {
+    let include_trace = str_eq(unsafe { keel_env_get(AGENT_TRACE_ENV) }, "1")
     let mut i: i64 = 0
     while i < ivec_len(st.diagnostic_spans) {
         let text: i64 = i / 3 * 4
@@ -208,6 +213,9 @@ fn append_snapshot_diagnostics(st: CompilerState, legacy: bool, output: i64) {
         } else {
             location = ",\"hint\":\"\"" + location +
                 ",\"end_line\":" + i64_text(line) + ",\"end_col\":" + i64_text(col + length)
+        }
+        if include_trace {
+            if let Some(trace) = st.diagnostic_traces.get(i) { location = location + ",\"trace\":" + bmeta_quote(trace) }
         }
         let _diag: i64 = svec_push(output, "{\"code\":" + bmeta_quote(code) + ",\"severity\":" + bmeta_quote(severity) + ",\"message\":" +
             bmeta_quote(message) + location + "}")
@@ -1368,6 +1376,17 @@ fn diagnostic_json(st: CompilerState, path: String) -> String {
 }
 
 fn diagnostic_envelope(file: String, errors: i64, diagnostics: String) -> String {
-    return "{\"file\":" + bmeta_quote(file) + ",\"error_count\":" + i64_text(errors) +
+    let envelope = "{\"file\":" + bmeta_quote(file) + ",\"error_count\":" + i64_text(errors) +
         ",\"diagnostics\":" + diagnostics + "}"
+    agent_capture_test_diagnostics(envelope)
+    return envelope
+}
+
+fn agent_capture_test_diagnostics(envelope: String) {
+    let path = unsafe { keel_env_get(AGENT_TEST_DIAGNOSTICS_ENV) }
+    if path == "" { return }
+    let file = unsafe { fopen(path, "ab") }
+    if file == 0 { return }
+    let _written = unsafe { fputs(envelope + "\n", file) }
+    let _closed = unsafe { fclose(file) }
 }

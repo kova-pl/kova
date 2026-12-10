@@ -67,12 +67,25 @@ fn f(move opt: Option[Handle]) { opt?.consume() }
     move = [d["message"] for d in kova.diagnostics(source) if d["code"] == "E0713"]
     assert move and all("cannot move borrowed" in m and "`?.`" not in m for m in move), move
 
-    guard = kova.diagnostics(CONFORMANCE / "v05_neg_sync_lock_guard_suspend_e0975.keel")
+    guard_source = CONFORMANCE / "v05_neg_sync_lock_guard_suspend_e0975.keel"
+    guard = kova.diagnostics(guard_source)
     violations = [d["message"] for d in guard if d["code"] == "E0975"]
     assert violations and all(
         "@sync_lock_guard" in m and "`_g`" in m and "`async_rpc_fetch`" in m and "CoMutex" not in m
         for m in violations
     ), guard
+    assert all("trace" not in d for d in guard), guard
+
+    for sources in ((guard_source,), (guard_source, source)):
+        traces = json.loads(kova.run(
+            "check", "--format=agent", "--explain-trace=E0975", *sources, status=1,
+        ).stdout)
+        assert traces["schema"] == "kova.agent-trace/1" and traces["code"] == "E0975", traces
+        assert traces["traces"] and all(
+            entry["trace"] == "async_rpc_fetch" and guard_source.name + ":" in entry["loc"]
+            for entry in traces["traces"]
+        ), traces
+    assert kova.diagnostics(guard_source) == guard
 
 
 def read_pages(kova, originals, *sources):
@@ -227,8 +240,48 @@ fn fails() { assert(false) }
         assert records[0]["code"] == "E0201" and summary["total_errors"] == 1, (records, summary)
 
     legacy = kova.run("test", "--format=json", failed_test, status=None)
-    _, summary = ndjson(kova.run("test", "--format=agent", failed_test, status=legacy.returncode))
-    assert summary["ok"] is False, summary
+    records, summary = ndjson(kova.run("test", "--format=agent", failed_test, status=legacy.returncode))
+    assert records[0]["code"] == "E0000" and summary["total_errors"] == 1, (records, summary)
+
+    envelope = json.dumps({
+        "file": "fixture.keel", "error_count": 1, "diagnostics": [{
+            "code": "E1234", "severity": "error", "file": "fixture.keel", "line": 1,
+            "col": 2, "message": "fixture output that looks like a compiler error",
+        }],
+    }, separators=(",", ":"))
+    printing_test = kova.source("printing_test.keel", f'''
+@test("prints a diagnostic fixture")
+fn print_fixture() {{ println({json.dumps(envelope)}) }}
+''')
+    legacy = kova.run("test", "--format=json", printing_test)
+    assert envelope.encode() in legacy.stdout, legacy.stdout
+    assert kova.run("test", "--format=agent", printing_test).stdout == SUCCESS
+
+    doc = kova.source("sample_doc.keel", "/// ```keel,no_run\n/// assert_eq(1, 1)\n/// ```\nfn documented() {}\n")
+    assert kova.run("test", "--format=agent", "--doc", doc).stdout == SUCCESS
+
+
+def test_watch_and_driver_failures(kova):
+    source = kova.source("watch.keel", "fn f() -> i64 { return missing }\n")
+    records, summary = ndjson(kova.run("check", "--format=agent", "--watch", source, status=2))
+    assert summary["total_errors"] == 1 and records[0]["code"] == "E0000", (records, summary)
+    assert "--watch-once" in records[0]["msg"], records
+    for flag in ("--watch-once", "--watch-cycles=1"):
+        records, summary = ndjson(kova.run("check", "--format=agent", "--watch", flag, source, status=1))
+        assert summary["total_errors"] == 1 and records[0]["code"] == "E0201", (records, summary)
+
+    (kova.directory / "collection").mkdir()
+    kova.source("collection/valid.keel", "fn f() -> i64 { return 0 }\n")
+    inputs = ("--target=unknown-unknown-unknown", "collection")
+    legacy = kova.run("check", "--format=json", *inputs, status=2)
+    assert not legacy.stdout and b"unsupported target" in legacy.stderr, legacy
+    for options in ((), ("--diagnostic-page=1",)):
+        records, summary = ndjson(kova.run("check", "--format=agent", *options, *inputs, status=2))
+        assert summary["ok"] is False and summary["total_errors"] == 1, summary
+        assert records[0]["code"] == "E0000" and "unsupported target" in records[0]["msg"], records
+    result = kova.run("check", "--format=agent", "--explain-trace=E0975", *inputs, status=2)
+    trace = json.loads(result.stdout)
+    assert not result.stderr and trace["traces"] == [] and "unsupported target" in trace["error"], trace
 
 
 def test_explain_and_trace(kova):
@@ -280,5 +333,6 @@ if __name__ == "__main__":
         test_selection_and_warnings(kova)
         test_legacy_json_bytes(kova)
         test_entry_points(kova)
+        test_watch_and_driver_failures(kova)
         test_explain_and_trace(kova)
     print("Agent diagnostic CLI regression tests passed")
