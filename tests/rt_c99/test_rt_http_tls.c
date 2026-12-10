@@ -16,10 +16,12 @@
 
 #ifdef _WIN32
 #include <process.h>
+#include <winsock2.h>
 #include <windows.h>
 #else
 #include <errno.h>
 #include <pthread.h>
+#include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
 #endif
@@ -58,10 +60,13 @@ int64_t keel_tcp_connect_loopback(int64_t port);
 int64_t keel_tcp_accept(int64_t listen_fd);
 int64_t keel_tcp_send_str(int64_t fd, const char* text);
 int64_t keel_tcp_send_bytes(int64_t fd, const char* data, int64_t len);
+int64_t keel_tcp_recv_bytes(int64_t fd, char* data, int64_t len, int32_t peek);
 void keel_tcp_close(int64_t fd);
 uint64_t keel_monotonic_now_ns(void);
 const char* keel_http_wire_tail(const char* text, int64_t start);
 int64_t keel_net_dns_burst_for_test(void);
+int64_t keel_str_byte_at(const char* text, int64_t index);
+int64_t keel_str_byte_at_known(const char* bytes, int64_t length, int64_t index);
 
 #define REQUEST_HEAD "POST / HTTP/1.1\r\nHost: localhost\r\n"
 #define CHUNKED_REQUEST REQUEST_HEAD "Transfer-Encoding: Chunked\r\n\r\n" \
@@ -353,6 +358,51 @@ static void test_send_parts(void) {
                      "Connection: keep-alive\r\n\r\n", "hello", 2);
 }
 
+static void test_send_binary_parts(void) {
+    const char payload[] = {'h', '\0', 'b', (char)0xff};
+    peers_t peers = open_peers();
+    const int64_t fd = peers.server;
+    const int64_t wire = open_wire(&peers.server, 0);
+    require(keel_http_wire_send_parts(wire, NULL, 0, NULL, 0) == 0, "send empty parts");
+    require(keel_http_wire_send_parts(wire, NULL, 0, NULL, 1) == KEEL_HTTP_IO_FAILED,
+            "reject null bytes for a nonempty part");
+    require(keel_http_wire_send_parts(wire, payload, INT64_MAX, payload, 1) == KEEL_HTTP_IO_FAILED,
+            "reject overflowing part lengths");
+    require(keel_http_wire_send_parts(wire, payload, 2, payload + 2, 2) == sizeof(payload),
+            "send parts with embedded NUL and unsigned bytes");
+    char received[sizeof(payload)];
+    size_t used = 0;
+    while (used < sizeof(received)) {
+        int64_t count = keel_tcp_recv_bytes(peers.client, received + used, sizeof(received) - used, 0);
+        require(count > 0, "read scatter/gather payload");
+        used += (size_t)count;
+    }
+    require(memcmp(received, payload, sizeof(payload)) == 0, "receive the exact byte concatenation");
+#ifdef _WIN32
+    require(shutdown((SOCKET)fd, SD_SEND) == 0, "close scatter/gather send side");
+#else
+    require(shutdown((int)fd, SHUT_WR) == 0, "close scatter/gather send side");
+#endif
+    require(keel_tcp_recv_bytes(peers.client, received, sizeof(received), 0) == 0,
+            "receive EOF immediately after the expected bytes");
+    require(keel_http_wire_send_parts(wire, payload, 2, payload + 2, 2) == KEEL_HTTP_IO_FAILED,
+            "propagate the terminal scatter/gather error");
+    keel_http_wire_destroy(wire);
+    close_peers(&peers);
+}
+
+static void test_known_byte_bounds(void) {
+    const char bytes[] = {'a', '\0', (char)0xff};
+    require(keel_str_byte_at_known(bytes, sizeof(bytes), 1) == 0, "read an embedded NUL");
+    require(keel_str_byte_at_known(bytes, sizeof(bytes), 2) == 255, "read the last unsigned byte");
+    require(keel_str_byte_at_known(bytes, sizeof(bytes), sizeof(bytes)) == -1, "reject past the byte span");
+    require(keel_str_byte_at_known(bytes, sizeof(bytes), -1) == -1, "reject a negative index");
+    require(keel_str_byte_at_known(bytes, 0, 0) == -1, "reject access into an empty span");
+    require(keel_str_byte_at_known(NULL, 1, 0) == -1, "reject null storage");
+    require(keel_str_byte_at(bytes, 0) == 'a' && keel_str_byte_at(bytes, 1) == -1 &&
+            keel_str_byte_at(bytes, INT64_MAX) == -1, "legacy C string access stops at NUL");
+}
+
 static char* make_body(const char* head, size_t body_size, int fill) {
     const size_t head_size = strlen(head);
     char* bytes = malloc(head_size + body_size + 1);
@@ -387,6 +437,16 @@ static void test_response_writer_large_body(void) {
     char* body = make_body("", body_size, 'a');
     char* expected = make_body(head, body_size, 'a');
     peers_t peers = open_peers();
+    /* This makes the first vector write cross the head/body boundary
+     * without fitting the whole response in the socket send buffer. */
+    const int send_buffer = 4096;
+#ifdef _WIN32
+    require(setsockopt((SOCKET)peers.server, SOL_SOCKET, SO_SNDBUF, (const char*)&send_buffer,
+                       sizeof(send_buffer)) == 0, "limit scatter/gather send buffer");
+#else
+    require(setsockopt((int)peers.server, SOL_SOCKET, SO_SNDBUF, &send_buffer,
+                       sizeof(send_buffer)) == 0, "limit scatter/gather send buffer");
+#endif
     const int64_t server = open_wire(&peers.server, 0);
     const int64_t client = open_wire(&peers.client, 0);
     large_response_t response = {server, body, (int64_t)strlen(expected)};
@@ -394,6 +454,8 @@ static void test_response_writer_large_body(void) {
     start_worker(&worker, send_large_response, &response);
     expect_frame(client, expected, 1);
     join_worker(&worker);
+    keel_http_wire_disconnect(server);
+    expect_frame(client, "", 1);
     keel_http_wire_destroy(client);
     keel_http_wire_destroy(server);
     close_peers(&peers);
@@ -913,6 +975,8 @@ int main(void) {
     test_fragmented_pipeline();
     test_rejection();
     test_send_parts();
+    test_send_binary_parts();
+    test_known_byte_bounds();
     test_response_writer_large_body();
     test_wire_tail_aliases();
     test_idle_wire_borrows_no_buffer();

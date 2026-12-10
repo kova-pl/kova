@@ -517,6 +517,8 @@ void keel_http_wire_destroy(int64_t handle) {
 }
 
 int64_t keel_http_wire_tcp_writer(int64_t handle) {
+    /* Compatibility with the legacy std/http binding. Writes go through
+     * the wire so TLS and the request lifetime stay attached to it. */
     (void)handle;
     return 0;
 }
@@ -847,10 +849,7 @@ void keel_http_wire_scan_fail(int64_t handle, int32_t error) {
     if (wire) frame_error(wire, error);
 }
 
-static int64_t wire_send_span(http_wire_t* wire, const char* data, int64_t bytes) {
-    if (!wire->tls) {
-        return keel_tcp_send_bytes(wire->fd, data, bytes) == bytes ? bytes : KEEL_HTTP_IO_FAILED;
-    }
+static int64_t wire_send_tls_span(http_wire_t* wire, const char* data, int64_t bytes) {
     uint64_t deadline = deadline_after(wire->idle_ns);
     int64_t sent = 0;
     while (sent < bytes) {
@@ -861,78 +860,75 @@ static int64_t wire_send_span(http_wire_t* wire, const char* data, int64_t bytes
     return sent;
 }
 
-int64_t keel_http_wire_send(int64_t handle, const char* data, int64_t bytes) {
-    http_wire_t* wire = wire_handle(handle);
-    if (!wire || wire->fd < 0 || !data || bytes < 0) return KEEL_HTTP_IO_FAILED;
-    return wire_send_span(wire, data, bytes);
+/* Cap each syscall at INT_MAX bytes, including on Winsock where vector
+ * element lengths are narrower than size_t on 64-bit targets. */
+static int64_t wire_send_vector(keel_socket_t socket, const char* head, size_t head_size,
+                                 const char* body, size_t body_size) {
+    if (head_size > INT_MAX) head_size = INT_MAX;
+    if (body_size > INT_MAX - head_size) body_size = INT_MAX - head_size;
+    if (!head_size) return send(socket, body, (int)body_size, KEEL_SEND_FLAGS);
+    if (!body_size) return send(socket, head, (int)head_size, KEEL_SEND_FLAGS);
+#if defined(_WIN32)
+    WSABUF parts[] = {{(ULONG)head_size, (char*)head}, {(ULONG)body_size, (char*)body}};
+    DWORD sent = 0;
+    return WSASend(socket, parts, 2, &sent, 0, NULL, NULL) == 0 ? (int64_t)sent : -1;
+#else
+    struct iovec parts[] = {{(void*)head, head_size}, {(void*)body, body_size}};
+    struct msghdr message = {.msg_iov = parts, .msg_iovlen = 2};
+    return sendmsg(socket, &message, KEEL_SEND_FLAGS);
+#endif
 }
 
-/* Head and body go out together in one scatter/gather syscall on the hot
- * cleartext path, so splitting the join never costs an extra packet. */
 static int64_t wire_send_parts(http_wire_t* wire, const char* head, size_t head_size,
                                const char* body, size_t body_size) {
-#if !defined(_WIN32)
-    if (wire->tls)
-#endif
-    {
-        int64_t sent = wire_send_span(wire, head, (int64_t)head_size);
-        if (sent < 0) return sent;
-        if (body_size) {
-            int64_t more = wire_send_span(wire, body, (int64_t)body_size);
-            if (more < 0) return more;
-            sent += more;
-        }
-        return sent;
+    if (wire->tls) {
+        int64_t first = wire_send_tls_span(wire, head, (int64_t)head_size);
+        if (first < 0) return first;
+        int64_t second = wire_send_tls_span(wire, body, (int64_t)body_size);
+        return second < 0 ? second : first + second;
     }
-#if !defined(_WIN32)
-    struct iovec iov[] = {{(void*)head, head_size}, {(void*)body, body_size}};
-    size_t total = head_size + body_size;
-    struct msghdr msg = {0};
-    msg.msg_iov = iov;
-    msg.msg_iovlen = body_size ? 2 : 1;
-#if defined(__linux__)
-    const int flags = KEEL_SEND_FLAGS;
-#else
-    const int flags = 0;
-#endif
+
+    const size_t total = head_size + body_size;
+    keel_cancel_state_t* cancel = keel_cancel_current();
+    uint64_t deadline = deadline_after(wire->idle_ns);
     size_t sent = 0;
     while (sent < total) {
-        ssize_t n = sendmsg((int)wire->fd, &msg, flags);
+        if (keel_cancel_is_canceled(cancel)) return KEEL_HTTP_IO_FAILED;
+        size_t first = sent < head_size ? sent : head_size;
+        size_t second = sent - first;
+        int64_t n = wire_send_vector((keel_socket_t)wire->fd, head_size ? head + first : NULL,
+                                      head_size - first, body_size ? body + second : NULL,
+                                      body_size - second);
         if (n > 0) {
-            size_t left = (size_t)n;
-            sent += left;
-            while (msg.msg_iovlen && left >= msg.msg_iov->iov_len) {
-                left -= msg.msg_iov->iov_len;
-                ++msg.msg_iov;
-                --msg.msg_iovlen;
-            }
-            if (left && msg.msg_iovlen) {
-                msg.msg_iov->iov_base = (char*)msg.msg_iov->iov_base + left;
-                msg.msg_iov->iov_len -= left;
-            }
+            sent += (size_t)n;
+            deadline = deadline_after(wire->idle_ns);
             continue;
         }
-        if (n < 0 && errno == EINTR) continue;
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            keel_io_err_t ready = keel_reactor_wait_fd(
-                keel_default_reactor(), (intptr_t)wire->fd, KEEL_REACTOR_WRITE,
-                keel_cancel_current(), deadline_after(wire->idle_ns));
-            if (ready == KEEL_IO_OK) continue;
+        if (n == 0) return KEEL_HTTP_IO_FAILED;
+        int error = socket_error();
+        if (socket_interrupted(error)) continue;
+        if (!socket_would_block(error)) return KEEL_HTTP_IO_FAILED;
+        keel_io_err_t ready = keel_reactor_wait_fd(
+            keel_default_reactor(), (intptr_t)wire->fd, KEEL_REACTOR_WRITE, cancel, deadline);
+        if (ready != KEEL_IO_OK) {
             return ready == KEEL_IO_WOULD_BLOCK ? KEEL_HTTP_TIMED_OUT : KEEL_HTTP_IO_FAILED;
         }
-        return KEEL_HTTP_IO_FAILED;
     }
     return (int64_t)sent;
-#endif
 }
 
 int64_t keel_http_wire_send_parts(int64_t handle, const char* head, int64_t head_size,
                                   const char* body, int64_t body_size) {
     http_wire_t* wire = wire_handle(handle);
-    if (!wire || wire->fd < 0) return KEEL_HTTP_IO_FAILED;
-    if (!head || head_size < 0 || (!body && body_size) || body_size < 0 ||
-        head_size > INT64_MAX - body_size) return KEEL_HTTP_IO_FAILED;
+    if (!wire || wire->fd < 0 || head_size < 0 || (head_size && !head) ||
+        body_size < 0 || (body_size && !body) || head_size > INT64_MAX - body_size ||
+        (uint64_t)head_size + (uint64_t)body_size > SIZE_MAX) return KEEL_HTTP_IO_FAILED;
     return wire_send_parts(wire, head, (size_t)head_size, body, (size_t)body_size);
+}
+
+int64_t keel_http_wire_send(int64_t handle, const char* data, int64_t bytes) {
+    if (!data) return KEEL_HTTP_IO_FAILED;
+    return keel_http_wire_send_parts(handle, data, bytes, NULL, 0);
 }
 
 /* The frame produced by the scanner already carries a terminator, so
