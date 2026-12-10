@@ -6,6 +6,7 @@ import rt.obs.task_context.{
 }
 import std.bytes.{ByteBuffer}
 import std.collections.{Vec}
+import std.mem.{ArenaMgr}
 import std.obs.{
     Counter, Gauge, Histogram, LogFields, Logger, LogLevel, MetricKind, MetricLabel,
     MetricsRegistry, ObsErr, OtlpMetrics, OtlpMetricsExporter, OtlpPointData,
@@ -16,6 +17,12 @@ import std.task.{
     request_id, span_id, trace_id,
 }
 import std.text.{byte_at, byte_len, contains}
+
+fn with_test_arena(check: fn() -> void) {
+    let arena = ArenaMgr.create(1048576)
+    defer arena.destroy()
+    with (mem: arena) { check() }
+}
 
 @test("task locals and the envelope share identifiers across spawn")
 fn test_trace_inheritance() {
@@ -108,7 +115,9 @@ fn test_invalid_trace_bindings() {
 }
 
 @test("W3C trace context validates and preserves wire values")
-fn test_w3c_trace_context() {
+fn test_w3c_trace_context() { with_test_arena(assert_w3c_trace_context) }
+
+fn assert_w3c_trace_context() {
     let wire = "00-f123456789abcdef0123456789abcdef-fedcba9876543210-a5"
     let Ok(parent) = parse_traceparent(wire) else { assert(false); return }
     assert(parent.flags == 165)
@@ -149,7 +158,9 @@ fn test_w3c_trace_context() {
 }
 
 @test("metric family series limits preserve existing label tuples")
-fn test_metric_series_limit() {
+fn test_metric_series_limit() { with_test_arena(assert_metric_series_limit) }
+
+fn assert_metric_series_limit() {
     let registry = MetricsRegistry.create_with_series_limit(2) catch { assert(false); return }
     defer registry.destroy()
     let labels = Vec[MetricLabel].with_capacity(1)
@@ -171,7 +182,9 @@ fn test_metric_series_limit() {
 }
 
 @test("OpenMetrics registry counters use a base family name and a suffixed sample")
-fn test_registry_counter_openmetrics() {
+fn test_registry_counter_openmetrics() { with_test_arena(assert_registry_counter_openmetrics) }
+
+fn assert_registry_counter_openmetrics() {
     let registry = MetricsRegistry.create()
     defer registry.destroy()
     let labels = Vec[MetricLabel].with_capacity(1)
@@ -232,7 +245,9 @@ impl OtlpMetricsExporter for TestOtlpExporter {
 }
 
 @test("labeled series share updates and export coherent metric snapshots")
-fn test_registry() {
+fn test_registry() { with_test_arena(assert_registry) }
+
+fn assert_registry() {
     let registry = MetricsRegistry.create()
     defer registry.destroy()
     let get = Vec[MetricLabel].new()
@@ -406,12 +421,16 @@ fn assert_drained_trace_ids() {
     let fallback = "{\"level\":\"info\",\"msg\":\"anchor fallback\",\"fields\":{\"trace_id\":\"f123456789abcdef0123456789abcdef\",\"span_id\":\"fedcba9876543210\"}}\n"
     let explicit = "{\"level\":\"info\",\"msg\":\"explicit trace\",\"fields\":{\"trace_id\":\"override\",\"span_id\":\"fedcba9876543210\"}}\n"
     let deadline = monotonic_now_ns() + 2000000000
+    let mut previous_size: isize = 0
     while monotonic_now_ns() < deadline {
         let size = unsafe { pread(fd, output.as_mut_ptr(), 1024, 0) }
         assert(size >= 0)
-        output.set_len(builtin.to[i64](size))
-        let line = output.to_str() catch { assert(false); return }
-        if contains(line, fallback) && contains(line, explicit) { return }
+        if size > previous_size {
+            previous_size = size
+            output.set_len(builtin.to[i64](size))
+            let line = output.to_str() catch { assert(false); return }
+            if contains(line, fallback) && contains(line, explicit) { return }
+        }
         let _ = unsafe { sched_yield() }
     }
     assert_msg(false, "expected drained JSON with anchor IDs and explicit field precedence")
@@ -419,11 +438,11 @@ fn assert_drained_trace_ids() {
 
 @cfg(target_os: "macos")
 @test("stderr JSON includes canonical trace and span IDs from the anchor")
-fn test_drained_trace_ids_macos() { assert_drained_trace_ids() }
+fn test_drained_trace_ids_macos() { with_test_arena(assert_drained_trace_ids) }
 
 @cfg(target_os: "linux")
 @test("stderr JSON includes canonical trace and span IDs from the anchor")
-fn test_drained_trace_ids_linux() { assert_drained_trace_ids() }
+fn test_drained_trace_ids_linux() { with_test_arena(assert_drained_trace_ids) }
 
 @cfg(target_os: "linux")
 extern "C" fn keel_obs_flight_check_drop_accounting() -> bool
