@@ -18,6 +18,47 @@ extern "C" fn keel_obs_err_breadcrumb_at(age: u32) -> u32
 @no_suspend
 extern "C" fn keel_task_causal_breadcrumb_occurrence_at(age: u32) -> u64
 
+fn independent_error(first: bool) -> Result[i64, i64] {
+    if first { return Err(11) }
+    Err(22)
+}
+
+fn propagate_independent_error(first: bool) -> Result[i64, i64] {
+    let value = independent_error(first)?
+    return Ok(value)
+}
+
+@test("successive Err returns in one task start distinct causal occurrences")
+fn test_independent_error_origins() {
+    let Err(first_error) = propagate_independent_error(true) else { assert(false); return }
+    let first = current_failure_cause()
+    assert(first_error == 11 && first.occurrence_id != 0)
+    assert(first.site_id != 0 && first.site_id == unsafe { keel_obs_err_breadcrumb_at(1) })
+    assert(first.root_occurrence_id == first.occurrence_id)
+
+    let Err(second_error) = propagate_independent_error(false) else { assert(false); return }
+    let second = current_failure_cause()
+    assert(second_error == 22 && second.occurrence_id > first.occurrence_id)
+    assert(second.site_id != first.site_id && second.site_id == unsafe { keel_obs_err_breadcrumb_at(1) })
+    assert(second.root_occurrence_id == second.occurrence_id)
+    assert(unsafe { keel_task_causal_breadcrumb_occurrence_at(0) } == second.occurrence_id)
+    assert(unsafe { keel_task_causal_breadcrumb_occurrence_at(1) } == second.occurrence_id)
+    assert(unsafe { keel_task_causal_breadcrumb_occurrence_at(2) } == first.occurrence_id)
+    assert(unsafe { keel_task_causal_breadcrumb_occurrence_at(3) } == first.occurrence_id)
+}
+
+@test("a new Err on retry keeps the first occurrence as its root")
+fn test_retry_error_origins() {
+    let result = retry_sync[i64, i64](RetryPolicy.create(2, 0, 0), |attempt| {
+        return propagate_independent_error(attempt == 0)
+    })
+    let Err(error) = result else { assert(false); return }
+    let last = current_failure_cause()
+    let first = unsafe { keel_task_causal_breadcrumb_occurrence_at(3) }
+    assert(error == 22 && first != 0 && last.occurrence_id > first)
+    assert(last.root_occurrence_id == first)
+}
+
 fn fail_at(site: u32) -> Result[i64, i64] {
     let _ = record_failure_cause(site, 77)
     return Err(17)

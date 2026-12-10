@@ -571,6 +571,7 @@ typedef struct keel_obs_shm_header {
 int keel_obs_resolve_xdg_runtime_dir(char *out_dir, size_t cap);
 void keel_err_breadcrumbs_record_cold(keel_err_breadcrumbs_16b_t *ring, uint32_t *cursor, uint32_t site_id);
 void keel_obs_record_err_propagation(uint32_t site_id);
+void keel_obs_record_err_origin(uint32_t site_id);
 /* Age 0 is the newest breadcrumb for this thread. Zero denotes an empty slot. */
 uint32_t keel_obs_err_breadcrumb_at(uint32_t age);
 void keel_obs_record_global_invariant_fatal(uint32_t active_site_id, uint32_t build_id_fold32,

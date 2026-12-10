@@ -53,6 +53,7 @@ void keel_task_causal_retry_leave(uint64_t enclosing_root, bool succeeded) {
     keel_task_causal_slot_t* slot = current_causal_slot();
     slot->retry_root = enclosing_root;
     slot->start_next = succeeded;
+    slot->explicit_origin_pending = false;
 }
 
 static void causal_start(keel_task_causal_slot_t* slot, uint32_t site_id,
@@ -73,6 +74,7 @@ const keel_task_causal_slot_t* keel_task_causal_note_site(uint32_t site_id) {
     keel_task_causal_slot_t* slot = current_causal_slot();
     if (slot->start_next || !slot->failure.occurrence_id)
         causal_start(slot, site_id, 0, 0);
+    slot->explicit_origin_pending = false;
     uint32_t index = slot->cursor++ & 3u;
     slot->sites[index] = site_id;
     slot->breadcrumb_occurrences[index] = slot->failure.occurrence_id;
@@ -84,6 +86,7 @@ uint64_t keel_task_causal_fail(uint32_t site_id, uint64_t cause_tag, uint64_t re
     keel_task_causal_slot_t* slot = current_causal_slot();
     causal_start(slot, site_id, cause_tag, related_occurrence_id);
     keel_obs_record_err_propagation(site_id);
+    slot->explicit_origin_pending = true;
     return slot->failure.occurrence_id;
 }
 
@@ -103,6 +106,17 @@ void keel_obs_record_err_propagation(uint32_t site_id) {
 #else
     keel_task_causal_note_site(site_id);
 #endif
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((cold, noinline))
+#endif
+void keel_obs_record_err_origin(uint32_t site_id) {
+    keel_task_causal_slot_t* slot = current_causal_slot();
+    /* An explicit cause can label the Err returned for that failure once. */
+    if (!slot->explicit_origin_pending || slot->start_next)
+        causal_start(slot, site_id, 0, 0);
+    keel_obs_record_err_propagation(site_id);
 }
 
 uint32_t keel_obs_err_breadcrumb_at(uint32_t age) {

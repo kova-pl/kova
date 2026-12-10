@@ -20,6 +20,7 @@ typedef struct {
     uint32_t cursor;
     uint32_t count;
     bool start_next;
+    bool explicit_origin_pending;
 } keel_task_causal_slot_t;
 
 keel_task_causal_slot_t* keel_carrier_causal_slot(void);
