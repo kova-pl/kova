@@ -10,6 +10,7 @@ import fmt_rules
 import state
 import annotations
 import annotation_effects
+import host_test_runner.{host_test_todo_selector}
 import aggregates
 import generics
 import scalar_literals
@@ -747,9 +748,32 @@ fn test_pass_literal(name: String) -> String {
 }
 
 fn emit_test_main(st: CompilerState, tests: i64) {
+    let todos = st.test_todos
+    if !todos.is_empty() {
+        if lookup_fn(st, "keel_argv") < 0 { emit_line(st, "EXT keel_argv str i64") }
+    }
     emit_line(st, "FN main i64")
+    if !todos.is_empty() {
+        emit_line(st, "LET $test_selector str (call keel_argv (int 1))")
+        for item in todos {
+            let selector = "(str \"" + host_test_todo_selector(item.index) + "\")"
+            emit_line(st, "IF " + value_equality_expr(st, 1, "(var $test_selector)", selector))
+            emit_test_call(st, tests, item.index)
+            emit_line(st, "RET (int 0)")
+            emit_line(st, "ENDIF")
+        }
+        emit_line(st, "IF (un ! " + value_equality_expr(st, 1, "(var $test_selector)", "(str \"\")") + ")")
+        emit_line(st, "RET (int 2)")
+        emit_line(st, "ENDIF")
+    }
     let mut i: i64 = 0
+    let mut todo_index = 0
     while i < ivec_len(tests) {
+        if todo_index < todos.len() && todos.index_get(todo_index).index == i / 2 {
+            todo_index += 1
+            i += 2
+            continue
+        }
         let name: String = token_text(st, ivec_get(tests, i))
         let body = ivec_get(tests, i + 1)
         let id = if body < 0 { -1 - body } else { -1 }
@@ -759,21 +783,26 @@ fn emit_test_main(st: CompilerState, tests: i64) {
             i += 2
             continue
         }
-        let call = "(call " + discovered_test_function(st, tests, i / 2) + ")"
-        let ret = if id >= 0 { fn_ret(st, id) } else { 3 }
-        if aggregate_kind(st, ret) == 5 {
-            let ok = ty_to_kir(st, type_component(st, ret, 0))
-            let err = ty_to_kir(st, type_component(st, ret, 1))
-            emit_line(st, "EXPR (match_expr void " + call + " (arm ok:_:" + ok +
-                " (void)) (arm err:_:" + err + " (call keel_trap (str \"annotated test returned Err\"))))")
-        } else {
-            emit_line(st, "EXPR " + call)
-        }
+        emit_test_call(st, tests, i / 2)
         emit_line(st, "EXPR (call println " + test_pass_literal(name) + ")")
         i += 2
     }
     emit_line(st, "RET (int 0)")
     emit_line(st, "ENDFN")
+}
+
+fn emit_test_call(st: CompilerState, tests: i64, index: i64) {
+    let body = ivec_get(tests, index * 2 + 1)
+    let ret = if body < 0 { fn_ret(st, -1 - body) } else { 3 }
+    let call = "(call " + discovered_test_function(st, tests, index) + ")"
+    if aggregate_kind(st, ret) == 5 {
+        let ok = ty_to_kir(st, type_component(st, ret, 0))
+        let err = ty_to_kir(st, type_component(st, ret, 1))
+        emit_line(st, "EXPR (match_expr void " + call + " (arm ok:_:" + ok +
+            " (void)) (arm err:_:" + err + " (call keel_trap (str \"annotated test returned Err\"))))")
+    } else {
+        emit_line(st, "EXPR " + call)
+    }
 }
 
 fn branch_hint_start(st: CompilerState) -> bool {

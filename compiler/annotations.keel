@@ -131,6 +131,39 @@ fn annotation_arg(st: CompilerState, entry: i64, name: String) -> i64 {
     return -1
 }
 
+fn test_todo_reason(st: CompilerState, entry: i64) -> String {
+    if entry == 0 { return "" }
+    let todo = annotation_argument_named(st, annotation_arguments(st, entry), "todo")
+    return if annotation_string_argument(st, todo) { token_text(st, ivec_get(todo, 1)) } else { "" }
+}
+
+fn validate_todo_argument(st: CompilerState, entry: i64, target: String) {
+    let name = annotation_name(entry)
+    if name == "todo" {
+        report_error_at(st, ivec_get(entry, 0), "E0801", "`@todo` is not supported. Use `std.todo(...)` in production or `@test(..., todo: \"reason\")` for a test")
+        return
+    }
+    if (target != "fn" && name != "test") || ivec_get(entry, 1) + 1 >= ivec_get(entry, 2) { return }
+    let args = annotation_arguments(st, entry)
+    let mut seen = false
+    let mut i = 0
+    while i < ivec_len(args) {
+        let arg = ivec_get(args, i)
+        let label = ivec_get(arg, 0)
+        if label >= 0 && token_text(st, label) == "todo" {
+            if name != "test" {
+                report_error_at(st, label, "E0803", "`todo:` is only supported on `@test` functions")
+            } else if seen {
+                report_error_at(st, label, "E0803", "duplicate `todo:` in `@test`")
+            } else if !annotation_string_argument(st, arg) || annotation_blank(token_text(st, ivec_get(arg, 1))) {
+                report_error_at(st, label, "E0803", "`@test` requires a non-empty quoted `todo:` reason")
+            }
+            seen = true
+        }
+        i += 1
+    }
+}
+
 fn annotation_first_int(st: CompilerState, entry: i64) -> i64 {
     if entry == 0 { return -1 }
     let named = annotation_arg(st, entry, "bytes")
@@ -424,6 +457,7 @@ fn parse_annotation_prefix(st: CompilerState, host: String) -> i64 {
         let pos: i64 = ivec_get(entry, 0)
         let name: String = annotation_name(entry)
         let targets: String = annotation_targets(name)
+        validate_todo_argument(st, entry, target)
         if !str_eq(targets, "") && !annotation_has_target(targets, target) &&
             str_eq(annotation_import_package(st, name, pos), "") {
             report_error_at(st, pos, "E0801", "`@" + name + "` cannot target " + target)
