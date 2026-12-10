@@ -630,6 +630,7 @@ def run(args):
         )
         head = value("git", "-C", ROOT, "rev-parse", "HEAD")
         extract_stdlib(work, env, head, toolchain)
+        env.update(KEEL_INSTALLED_ROOT=str(toolchain), KEEL_STD_DIR=str(toolchain / "std"))
         meta = provenance(
             args, source_compiler, source_runtime, source_compact,
             compiler, runtime, compact, toolchain, cores, work, env,
