@@ -4,11 +4,12 @@ import json_ast.{str_contains}
 import verifier_driver.{default_tmp_dir, default_z3_bin, verify_analysis_json_str}
 import verify_test_support.{emit_and_load_analysis}
 
-@test("reserve failure preserves capacity even when success is impossible")
+@test("typed buffer reserve permits large growth and preserves capacity on failure")
 fn e2e_reserve_failure_keeps_old_capacity() -> void {
     let source = "package fv_reserve_failure\n" +
         "import std.contracts.math.{requires, ensures}\n" +
         "extern \"C\" fn keel_typed_buf_reserve(handle: i64, capacity: i64) -> i64\n" +
+        "extern \"C\" fn typed_buffer_reserve(handle: i64, capacity: i64)\n" +
         "@requires(expr: \"buf_alive(h) && buf_cap(h) == 8\")\n" +
         "@ensures(expr: \"result != 0 || buf_cap(h) == old(buf_cap(h))\")\n" +
         "@io\n" +
@@ -19,6 +20,25 @@ fn e2e_reserve_failure_keeps_old_capacity() -> void {
         "@ensures(expr: \"result != 0 || buf_cap(h) >= 1048577\")\n" +
         "@io\n" +
         "pub fn bogus_failure_capacity(h: i64) -> i64 {\n" +
+        "    return unsafe { keel_typed_buf_reserve(h, 1048577) }\n" +
+        "}\n" +
+        "@requires(expr: \"buf_alive(h) && buf_cap(h) == 8\")\n" +
+        "@ensures(expr: \"result == 0\")\n" +
+        "@io\n" +
+        "pub fn bogus_always_fails(h: i64) -> i64 {\n" +
+        "    return unsafe { keel_typed_buf_reserve(h, 1048577) }\n" +
+        "}\n" +
+        "@requires(expr: \"buf_alive(h) && buf_cap(h) == 8\")\n" +
+        "@ensures(expr: \"result == 0\")\n" +
+        "@io\n" +
+        "pub fn bogus_wrapper_continuation(h: i64) -> i64 {\n" +
+        "    unsafe { typed_buffer_reserve(h, 1048577) }\n" +
+        "    return 1\n" +
+        "}\n" +
+        "@requires(expr: \"buf_alive(h) && buf_cap(h) == 1048577\")\n" +
+        "@ensures(expr: \"result == 1 && buf_cap(h) == old(buf_cap(h))\")\n" +
+        "@io\n" +
+        "pub fn already_fits(h: i64) -> i64 {\n" +
         "    return unsafe { keel_typed_buf_reserve(h, 1048577) }\n" +
         "}\n"
     let analysis = emit_and_load_analysis(source, "reserve_failure")
@@ -34,4 +54,16 @@ fn e2e_reserve_failure_keeps_old_capacity() -> void {
     assert_msg(!bad.all_passed && bad.refuted_functions == 1, "Z3 must refute capacity growth on allocation failure")
     let report = bad.reports.index_get(0)
     assert(report.verdict == "REFUTED" && str_contains(report.counterexample_model, "res_ok_"))
+    for name in ["bogus_always_fails", "bogus_wrapper_continuation"] {
+        let rejected = verify_analysis_json_str(analysis, name, default_z3_bin(), default_tmp_dir()) catch {
+            assert_msg(false, "failed to check " + name)
+            return
+        }
+        assert_msg(!rejected.all_passed && rejected.refuted_functions == 1, "Z3 must allow large reserves in " + name)
+    }
+    let fits = verify_analysis_json_str(analysis, "already_fits", default_z3_bin(), default_tmp_dir()) catch {
+        assert_msg(false, "failed to check reserve within existing capacity")
+        return
+    }
+    assert_msg(fits.all_passed && fits.proved_functions == 1, "reserve within capacity must succeed without changing it")
 }

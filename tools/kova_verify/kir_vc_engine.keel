@@ -723,7 +723,7 @@ fn get_heap_expr(env: SymEnv, key: String, fallback: String) -> String {
 }
 
 fn constrain_live_handle(ctx: VcCtx, h_expr: String) -> void {
-    ctx.assumptions.push("(=> (select heap_alive_0 " + h_expr + ") (and (bvsgt " + h_expr + " (_ bv0 64)) (bvslt " + h_expr + " (_ bv1048576 64)) (bvsge (select heap_len_0 " + h_expr + ") (_ bv0 64)) (bvsle (select heap_len_0 " + h_expr + ") (select heap_cap_0 " + h_expr + ")) (bvsle (select heap_cap_0 " + h_expr + ") (_ bv1048576 64))))")
+    ctx.assumptions.push("(=> (select heap_alive_0 " + h_expr + ") (and (bvsgt " + h_expr + " (_ bv0 64)) (bvslt " + h_expr + " (_ bv1048576 64)) (bvsge (select heap_len_0 " + h_expr + ") (_ bv0 64)) (bvsle (select heap_len_0 " + h_expr + ") (select heap_cap_0 " + h_expr + "))))")
 }
 
 fn constrain_live_word_handle(ctx: VcCtx, h_expr: String) -> void {
@@ -921,21 +921,28 @@ fn eval_kir_call(ctx: VcCtx, expr_node: i64, start_env: SymEnv, start_pc: String
         emit_safety_vc(ctx, pc, "heap_reserve", link_name + " live & non-negative needed_cap",
             "(and (select " + alive_arr + " " + h + ") (bvsge " + needed_cap + " (_ bv0 64)))")
         let old_cap = "(select " + cap_arr + " " + h + ")"
+        let fits = "(bvsle " + needed_cap + " " + old_cap + ")"
         let ncap_sym = "res_cap_" + fmt_i64(vc_next_id(ctx, CNT_SYM))
-        let ok_sym = "res_ok_" + fmt_i64(vc_next_id(ctx, CNT_SYM))
+        let alloc_ok = "res_ok_" + fmt_i64(vc_next_id(ctx, CNT_SYM))
         ctx.decls.push("(declare-const " + ncap_sym + " (_ BitVec 64))")
-        ctx.decls.push("(declare-const " + ok_sym + " Bool)")
-        let success = "(and (bvsge " + ncap_sym + " " + old_cap + ") (bvsge " + ncap_sym + " " +
-            needed_cap + ") (bvsle " + ncap_sym + " (_ bv1048576 64)))"
-        ctx.assumptions.push("(=> " + smt_and(pc, ok_sym) + " " + success + ")")
-        let grown = "(store " + cap_arr + " " + h + " " + ncap_sym + ")"
+        ctx.decls.push("(declare-const " + alloc_ok + " Bool)")
+        let grows = smt_and("(not " + fits + ")", alloc_ok)
+        let succeeded = "(or " + fits + " " + alloc_ok + ")"
+        // Native growth uses the request or doubles the old capacity when
+        // that fits the byte budget. Element size and platform limits are
+        // abstract here, so allow requests through the signed i64 limit.
+        let doubled = "(bvadd " + old_cap + " " + old_cap + ")"
+        let growth = "(or (= " + ncap_sym + " " + needed_cap + ") (and (bvsle " +
+            old_cap + " (_ bv4611686018427387903 64)) (= " + ncap_sym + " " + doubled +
+            ") (bvsge " + ncap_sym + " " + needed_cap + ")))"
+        ctx.assumptions.push("(=> " + smt_and(pc, grows) + " " + growth + ")")
+        let grown = "(ite " + grows + " (store " + cap_arr + " " + h + " " + ncap_sym + ") " + cap_arr + ")"
+        sym_env_set(env, "__heap_cap", smt_array_expr(grown, "arr_i64"))
         if link_name == "typed_buffer_reserve" {
             // The void wrapper asserts that reserve succeeded.
-            sym_env_set(env, "__heap_cap", smt_array_expr(grown, "arr_i64"))
-            return ExprOut { val: smt_bv_zero(64, true), env: env, continuing_pc: smt_and(pc, ok_sym) }
+            return ExprOut { val: smt_bv_zero(64, true), env: env, continuing_pc: smt_and(pc, succeeded) }
         }
-        sym_env_set(env, "__heap_cap", smt_array_expr("(ite " + ok_sym + " " + grown + " " + cap_arr + ")", "arr_i64"))
-        let ret_expr = "(ite " + ok_sym + " (_ bv1 64) (_ bv0 64))"
+        let ret_expr = "(ite " + succeeded + " (_ bv1 64) (_ bv0 64))"
         return ExprOut { val: smt_bv_expr(ret_expr, meta_i64()), env: env, continuing_pc: pc }
     }
     if link_name == "keel_bytes_reserve" {
