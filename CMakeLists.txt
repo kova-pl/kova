@@ -2259,6 +2259,11 @@ add_test(NAME kova_bc01_package_conformance
             "${_keel_public_exe}")
 set_tests_properties(kova_bc01_package_conformance PROPERTIES TIMEOUT 240)
 
+add_test(NAME kova_effect_report_cli
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_effect_report_cli.py"
+            "${_keel_public_exe}")
+set_tests_properties(kova_effect_report_cli PROPERTIES TIMEOUT 180)
+
 add_test(NAME kova_stage1_check_snapshot
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stage1_check_snapshot.py"
             "${_keel_public_exe}" "${_keel_stage1_test_exe}")
