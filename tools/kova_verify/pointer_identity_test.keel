@@ -3,6 +3,28 @@ package kova_verify
 import verifier_driver.{default_tmp_dir, default_z3_bin, verify_analysis_json_str}
 import verify_test_support.{emit_and_load_analysis}
 
+@test("cross-width pointer accesses cannot alias typed heap slots in Z3")
+fn e2e_cross_width_pointer_slots() -> void {
+    let source = "package fv_pointer_cross_width\n" +
+        "import std.contracts.math.{requires, ensures}\n" +
+        "extern \"C\" fn keel_typed_buf_data(handle: i64) -> usize\n" +
+        "@requires(expr: \"buf_alive(slots) && buf_cap(slots) >= 2\")\n" +
+        "@ensures(expr: \"result == 7\")\n" +
+        "@io\n" +
+        "pub fn wide_store_byte_load(slots: i64) -> u8 {\n" +
+        "    let s = builtin.bitcast[i64](unsafe { keel_typed_buf_data(slots) })\n" +
+        "    unsafe { ptr_store[usize](s + 8, 0, 7) }\n" +
+        "    return unsafe { ptr_load[u8](s + 1, 0) }\n" +
+        "}\n"
+    let analysis = emit_and_load_analysis(source, "pointer_cross_width")
+    let bad = verify_analysis_json_str(analysis, "wide_store_byte_load", default_z3_bin(), default_tmp_dir()) catch {
+        assert_msg(false, "failed to check cross-width pointer slots")
+        return
+    }
+    assert_msg(!bad.all_passed && bad.refuted_functions == 1, "different byte addresses and widths must not prove equality")
+    assert_msg(bad.reports.index_get(0).verdict == "REFUTED", "cross-width pointer alias must be REFUTED")
+}
+
 @test("adjusted buffer pointers retain identity and exact slots in Z3")
 fn e2e_adjusted_buffer_pointers() -> void {
     let source = "package fv_pointer_arithmetic\n" +

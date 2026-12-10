@@ -88,6 +88,11 @@ const CNT_WORD_USED: i64 = 4
 const CNT_MIX_HASH_USED: i64 = 5
 const CNT_AUFBV_USED: i64 = 6
 
+struct BufferWidth {
+    handle: String,
+    elem_size: String,
+}
+
 struct VcCtx {
     arena: JsonArena,
     fn_node: i64,
@@ -99,6 +104,7 @@ struct VcCtx {
     counters: Vec[i64],
     contracts: FnContracts,
     inline_depth: i64,
+    buffer_widths: Vec[BufferWidth],
 }
 
 fn vc_next_id(ctx: VcCtx, slot: i64) -> i64 {
@@ -444,21 +450,46 @@ fn merge_bv(cond: String, then_val: SmtVal, else_val: SmtVal) -> SmtVal {
 struct PointerSlot {
     index: String,
     in_bounds: String,
+    width_compatible: String,
+}
+
+// A typed slot array has one element width per buffer. Allocation/Bytes metadata
+// fixes it when known; opaque handles infer it from their first typed access.
+// Conservatively keep witnesses for the whole bundle (including all branches,
+// inlined calls and loop bodies), so merges, loop exits and heap havoc cannot
+// forget an earlier width. Mutually exclusive mixed-width paths may be rejected.
+// Compatibility is a proof obligation, never an assumption that could make a
+// mixed-width path inconsistent and thus prove an arbitrary postcondition.
+fn record_buffer_width(ctx: VcCtx, handle: String, elem_size: String) -> String {
+    let mut compatible = "true"
+    let mut i = 0
+    while i < ctx.buffer_widths.len() {
+        let prior = ctx.buffer_widths.index_get(i)
+        if prior.elem_size != elem_size {
+            compatible = smt_and(compatible, "(or (not (= " + handle + " " + prior.handle + ")) (= " + elem_size + " " + prior.elem_size + "))")
+        }
+        i += 1
+    }
+    ctx.buffer_widths.push(BufferWidth { handle: handle, elem_size: elem_size })
+    return compatible
 }
 
 // Addresses carry byte displacements; heap arrays and buf_at use typed elements.
 // Widen before scaling so an overflowing byte offset cannot become a valid slot.
-fn pointer_slot_index(ptr: SmtVal, index: String, elem_ty: String, capacity: String) -> PointerSlot {
+fn pointer_slot_index(ctx: VcCtx, ptr: SmtVal, index: String, elem_ty: String, capacity: String) -> PointerSlot {
     let base = heap_data_region_expr(ptr.data_handle)
     let elem_meta = resolve_machine_type(elem_ty)
+    // Opaque aggregate slots have no byte layout and cannot mix with scalars.
+    let elem_size = if !elem_meta.is_supported { -1 } else { if elem_meta.bits < 8 { 1 } else { elem_meta.bits / 8 } }
+    let width = if elem_size < 0 { "(_ bv18446744073709551615 64)" } else { "(_ bv" + fmt_i64(elem_size) + " 64)" }
+    let width_compatible = record_buffer_width(ctx, ptr.data_handle, width)
     if !elem_meta.is_supported {
         // Aggregate values use opaque element slots, with no modeled byte layout.
         // Only an unadjusted base can safely address those slots.
         return PointerSlot { index: index, in_bounds: if ptr.expr == base {
             "(and (bvsge " + index + " (_ bv0 64)) (bvslt " + index + " " + capacity + "))"
-        } else { "false" } }
+        } else { "false" }, width_compatible: width_compatible }
     }
-    let elem_size = if elem_meta.bits < 8 { 1 } else { elem_meta.bits / 8 }
     let size = "(_ bv" + fmt_i64(elem_size) + " 128)"
     let displacement = if ptr.expr == base { "(_ bv0 128)" }
         else { "((_ sign_extend 64) (bvsub " + ptr.expr + " " + base + "))" }
@@ -468,6 +499,7 @@ fn pointer_slot_index(ptr: SmtVal, index: String, elem_ty: String, capacity: Str
     return PointerSlot {
         index: "((_ extract 63 0) (bvsdiv " + offset + " " + size + "))",
         in_bounds: "(and (bvsge " + offset + " (_ bv0 128)) (bvsle (bvadd " + offset + " " + size + ") " + cap_bytes + ") " + aligned + ")",
+        width_compatible: width_compatible,
     }
 }
 
@@ -893,6 +925,12 @@ fn eval_kir_call(ctx: VcCtx, expr_node: i64, start_env: SymEnv, start_pc: String
     }
 
     // TypedBuffer & Bytes runtime FFI heap model (`QF_ABV`)
+    if str_has_prefix(link_name, "keel_bytes_") && link_name != "keel_bytes_create" && link_name != "keel_bytes_create_owned" && arg_vals.len() > 0 {
+        vc_mark_heap(ctx)
+        let h = smt_cast_bv(arg_vals.index_get(0), meta_i64()).expr
+        let compatible = record_buffer_width(ctx, h, "(_ bv1 64)")
+        emit_safety_vc(ctx, pc, "heap_element_width", "Bytes requires one-byte heap elements", compatible)
+    }
     if link_name == "keel_typed_buf_len" || link_name == "keel_bytes_len" {
         vc_mark_heap(ctx)
         let h = smt_cast_bv(arg_vals.index_get(0), meta_i64()).expr
@@ -1149,6 +1187,8 @@ fn eval_kir_call(ctx: VcCtx, expr_node: i64, start_env: SymEnv, start_pc: String
         sym_env_set(env, "__heap_alive", smt_array_expr("(store " + alive_arr + " " + nh + " true)", "arr_bool"))
         sym_env_set(env, "__heap_len", smt_array_expr("(store " + len_arr + " " + nh + " (_ bv0 64))", "arr_i64"))
         sym_env_set(env, "__heap_cap", smt_array_expr("(store " + cap_arr + " " + nh + " " + cap64 + ")", "arr_i64"))
+        let elem_size = if arg_vals.len() == 3 { smt_cast_bv(arg_vals.index_get(0), meta_i64()).expr } else { "(_ bv1 64)" }
+        let _width = record_buffer_width(ctx, nh, elem_size)
         return ExprOut { val: smt_bv_expr(nh, meta_i64()), env: env, continuing_pc: pc }
     }
 
@@ -1195,6 +1235,7 @@ fn eval_kir_call(ctx: VcCtx, expr_node: i64, start_env: SymEnv, start_pc: String
                 counters: ctx.counters,
                 contracts: callee_contracts,
                 inline_depth: ctx.inline_depth + 1,
+                buffer_widths: ctx.buffer_widths,
             }
             let sub_exec = exec_kir_stmt_range(sub_ctx, callee_kir, 1, j_len(a, callee_kir), callee_env, pc)
             if sub_exec.fallthrough_pc != "false" && callee_ret_ty == "void" {
@@ -1440,20 +1481,26 @@ fn eval_kir_expr(ctx: VcCtx, node: i64, start_env: SymEnv, start_pc: String) -> 
         if data_h == "" {
             constrain_live_handle(ctx, ptr64)
         } else {
-            let access = pointer_slot_index(po.val, idx64, elem_ty, "(select " + cap_arr + " " + data_h + ")")
+            let is_data = "(not (= " + data_h + " (_ bv0 64)))"
+            let access = pointer_slot_index(ctx, po.val, idx64, elem_ty, "(select " + cap_arr + " " + data_h + ")")
             let slot = access.index
             let key = heap_slot_key_expr(data_h, slot)
             let slot_init = "(or (select " + init_arr + " " + key + ") (bvslt " + slot + " (select " + len_arr + " " + data_h + ")))"
-            let data_access = "(and (select " + alive_arr + " " + data_h + ") " + access.in_bounds + " " + slot_init + ")"
-            let is_data = "(not (= " + data_h + " (_ bv0 64)))"
+            let data_access = "(and (select " + alive_arr + " " + data_h + ") " + access.width_compatible + " " + access.in_bounds + " " + slot_init + ")"
             safe = "(ite " + is_data + " " + data_access + " " + hdr_access + ")"
             let mut data_val = smt_bv_expr("(select " + mem_arr + " " + key + ")", meta_i64())
             // The bits retain adjusted offsets; the parallel array retains identity.
             let ptr_arr = get_heap_expr(env, "__heap_ptr", "heap_ptr_0")
             data_val.data_handle = "(select " + ptr_arr + " " + key + ")"
+            if access.width_compatible != "true" {
+                // An incompatible read must not inherit either bits or pointer
+                // identity from a differently sized typed slot.
+                let unknown = declare_fresh_value(ctx, env, "$cross_width_load", "cross_width_load", "i64", 0)
+                data_val = merge_bv(access.width_compatible, data_val, unknown)
+            }
             raw64 = merge_bv(is_data, data_val, header_val)
         }
-        emit_safety_vc(ctx, pc, "ptr_load_safety", "ptr_load live, in-bounds & initialized", safe)
+        emit_safety_vc(ctx, pc, "ptr_load_safety", "ptr_load live, width-compatible, in-bounds & initialized", safe)
         let res_v = if dst_m.is_supported { smt_cast_bv(raw64, dst_m) } else { raw64 }
         return ExprOut { val: res_v, env: env, continuing_pc: pc }
     }
@@ -1477,17 +1524,20 @@ fn eval_kir_expr(ctx: VcCtx, node: i64, start_env: SymEnv, start_pc: String) -> 
             emit_safety_vc(ctx, pc, "ptr_store_safety", "ptr_store needs a modeled buffer data base", "false")
             return ExprOut { val: smt_bv_zero(64, true), env: env, continuing_pc: pc }
         }
-        let access = pointer_slot_index(po.val, idx64, elem_ty, "(select " + cap_arr + " " + data_h + ")")
+        let access = pointer_slot_index(ctx, po.val, idx64, elem_ty, "(select " + cap_arr + " " + data_h + ")")
         let slot = access.index
         let key = heap_slot_key_expr(data_h, slot)
         emit_safety_vc(ctx, pc, "ptr_store_safety",
-            "ptr_store live, aligned & within allocated byte capacity",
-            "(and (not (= " + data_h + " (_ bv0 64))) (select " + alive_arr + " " + data_h + ") " + access.in_bounds + ")")
-        sym_env_set(env, "__heap_mem", smt_array_expr("(store " + mem_arr + " " + key + " " + val64 + ")", "arr_i64"))
-        sym_env_set(env, "__heap_init", smt_array_expr("(store " + init_arr + " " + key + " true)", "arr_bool"))
+            "ptr_store live, width-compatible, aligned & within allocated byte capacity",
+            "(and (not (= " + data_h + " (_ bv0 64))) (select " + alive_arr + " " + data_h + ") " + access.width_compatible + " " + access.in_bounds + ")")
+        let stored_mem = "(store " + mem_arr + " " + key + " " + val64 + ")"
+        let stored_init = "(store " + init_arr + " " + key + " true)"
+        sym_env_set(env, "__heap_mem", smt_array_expr(if access.width_compatible == "true" { stored_mem } else { "(ite " + access.width_compatible + " " + stored_mem + " " + mem_arr + ")" }, "arr_i64"))
+        sym_env_set(env, "__heap_init", smt_array_expr(if access.width_compatible == "true" { stored_init } else { "(ite " + access.width_compatible + " " + stored_init + " " + init_arr + ")" }, "arr_bool"))
         let ptr_arr = get_heap_expr(env, "__heap_ptr", "heap_ptr_0")
         let stored_handle = if stored.data_handle == "" { "(_ bv0 64)" } else { stored.data_handle }
-        sym_env_set(env, "__heap_ptr", smt_array_expr("(store " + ptr_arr + " " + key + " " + stored_handle + ")", "arr_i64"))
+        let stored_ptr = "(store " + ptr_arr + " " + key + " " + stored_handle + ")"
+        sym_env_set(env, "__heap_ptr", smt_array_expr(if access.width_compatible == "true" { stored_ptr } else { "(ite " + access.width_compatible + " " + stored_ptr + " " + ptr_arr + ")" }, "arr_i64"))
         return ExprOut { val: smt_bv_zero(64, true), env: env, continuing_pc: pc }
     }
     if tag == "intop" {
@@ -2257,6 +2307,7 @@ pub fn build_function_vc_bundle(a: JsonArena, fn_node: i64) -> Result[VcBundle, 
         counters: counters,
         contracts: contracts,
         inline_depth: 0,
+        buffer_widths: Vec[BufferWidth].create(),
     }
 
     let env = sym_env_new()
