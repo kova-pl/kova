@@ -1,6 +1,7 @@
-"""Run with python3 tests/cli/test_diag_agent_format.py path/to/kova."""
+"""Run with python3 tests/cli/test_diag_agent_format.py path/to/kova or set KOVA_BIN."""
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -11,8 +12,8 @@ from pathlib import Path
 CONFORMANCE = Path(__file__).resolve().parents[1] / "stage1_conformance"
 SUCCESS = b'{"schema":"kova.agent/1","ok":true,"total_errors":0,"shown":0,"suppressed":0}\n'
 RULES = (
-    "E0209", "E0219", "E0220", "E0238", "E0707", "E0709", "E0713", "E0714",
-    "E0846", "E0907", "E0975",
+    "E0201", "E0202", "E0209", "E0212", "E0219", "E0220", "E0238", "E0707", "E0709",
+    "E0711", "E0713", "E0714", "E0846", "E0907", "E0935", "E0973", "E0975",
 )
 
 
@@ -290,7 +291,7 @@ def test_explain_and_trace(kova):
         card = json.loads(result.stdout)
         assert set(card) == {"schema", "code", "invariant", "wrong", "right"}, card
         assert card["schema"] == "kova.diag-explain.v1" and card["code"] == code, card
-        assert all(card[key] for key in ("invariant", "wrong", "right")), card
+        assert all(isinstance(card[key], str) and card[key] for key in ("invariant", "wrong", "right")), card
         assert len(re.findall(rb"\w+|[^\w\s]", result.stdout)) <= 160, card
     unknown = json.loads(kova.run("explain", "--diagnostic", "E9999", status=1).stdout)
     assert unknown["schema"] == "kova.diag-explain.v1" and unknown["code"] == "E9999" and unknown["error"]
@@ -322,9 +323,10 @@ pub fn outer() { middle() }
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
+    args = sys.argv[1:] or [os.environ.get("KOVA_BIN", "")]
+    if len(args) != 1 or not args[0]:
         raise SystemExit(__doc__)
-    binary = Path(sys.argv[1]).resolve(strict=True)
+    binary = Path(args[0]).resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="agent-") as directory:
         kova = Compiler(binary, Path(directory))
         test_native_messages(kova)
