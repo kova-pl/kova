@@ -1942,7 +1942,7 @@ static int32_t keel_mutex_holder64_contended_slow(keel_mutex_holder64_t* m,
                                                   uint64_t self_task_id_gen,
                                                   uint32_t site_id) {
 #if defined(__linux__)
-    if (keel_obs_flight_lock_wait)
+    if (self_task_id_gen && keel_obs_flight_lock_wait)
         keel_obs_flight_lock_wait(m, self_task_id_gen, site_id);
 #else
     (void)site_id;

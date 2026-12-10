@@ -328,7 +328,7 @@ keel_wait_status_t keel_once_map_get_wait(keel_once_map_t* map, int64_t key, kee
 
 /* R-Holder (KOV-1318-ext): Single 64-byte cache-line mutex/lease header co-locating
  * `state` (offset 0) and `owner_task_id_gen` (offset 8) in the SAME 64B cache line.
- * Uncontended CAS(0->1) runs FIRST with zero pre-CAS `owner == self` branch;
+ * Uncontended acquire reserves the state with CAS before inspecting the owner;
  * O(1) self-reentrant deadlock check runs strictly in the `state != 0` slow path. */
 #define KEEL_HOLDER_LOCK_OK 1
 #define KEEL_HOLDER_LOCK_CONTENDED 0

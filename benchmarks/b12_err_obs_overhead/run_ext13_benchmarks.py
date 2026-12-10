@@ -153,8 +153,6 @@ def run_all_benchmarks_and_slices(*, postmortem_only: bool = False) -> Dict[str,
 
         # Execute Wave A.5 Cross-Process PROT_READ Postmortem Slices
         kova_uid_dir = xdg_dir / "kova" / str(os.geteuid())
-        kova_uid_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        os.chmod(kova_uid_dir, 0o700)
 
         production_env = dict(env, KEEL_OBS_FLIGHT_RECORDER="1")
         previous = set(kova_uid_dir.glob("flight-*.shm"))
