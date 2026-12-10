@@ -594,6 +594,13 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
     file(GLOB _keel_runtime_headers CONFIGURE_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/runtime/abi/include/keel/runtime/*.h"
         "${CMAKE_CURRENT_SOURCE_DIR}/runtime/native/*.h")
+    set(_keel_atomic_ir "${CMAKE_CURRENT_SOURCE_DIR}/runtime/arch/atomic.ll")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_keel_atomic_ir}")
+    file(READ "${_keel_atomic_ir}" _keel_atomic_wasm32_ir)
+    # rt.atomic uses usize for its addresses. The native IR uses 64-bit addresses.
+    string(REGEX REPLACE "i64 %(addr|out_addr)" "i32 %\\1" _keel_atomic_wasm32_ir "${_keel_atomic_wasm32_ir}")
+    set(_keel_atomic_wasm32 "${CMAKE_CURRENT_BINARY_DIR}/atomic-wasm32.ll")
+    file(CONFIGURE OUTPUT "${_keel_atomic_wasm32}" CONTENT "${_keel_atomic_wasm32_ir}" @ONLY)
     file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/keel-wasm-probe.c" "int keel_wasm_probe;\n")
     set(pic_flags -fPIC -DKEEL_WASM_LAYERED=1)
     foreach(arch IN ITEMS wasm32 wasm64 wasip2)
@@ -620,6 +627,19 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
             continue()
         endif()
 
+        set(atomic_ir "${_keel_atomic_ir}")
+        if(arch STREQUAL "wasm32")
+            set(atomic_ir "${_keel_atomic_wasm32}")
+        endif()
+        set(atomic_object "${directory}/atomic.o")
+        set(atomic_pic_object "${directory}/atomic-pic.o")
+        add_custom_command(OUTPUT "${atomic_object}" "${atomic_pic_object}"
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "${directory}"
+            COMMAND "${KEEL_WASM_CLANG}" "--target=${triple}" -Wno-override-module -Oz
+                -c "${atomic_ir}" -o "${atomic_object}"
+            COMMAND "${KEEL_WASM_CLANG}" "--target=${triple}" -Wno-override-module -Oz -fPIC
+                -c "${atomic_ir}" -o "${atomic_pic_object}"
+            DEPENDS "${atomic_ir}" VERBATIM)
         set(compat_objects "")
         foreach(pack IN ITEMS micro gc collections bytes err json debug task)
             set(sources ${_keel_wasm_${pack}_sources})
@@ -633,6 +653,9 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
             endif()
             keel_compile_wasm_objects(objects "${triple}" "${directory}/standalone"
                 SOURCES ${standalone_sources} EXTRA_DEPENDS ${extra_depends})
+            if(pack STREQUAL "micro")
+                list(APPEND objects "${atomic_object}")
+            endif()
             if(pack STREQUAL "gc")
                 list(APPEND objects "${directory}/standalone/gc_exports.o")
             endif()
@@ -659,7 +682,8 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
         keel_compile_wasm_objects(math_pic_objects "${triple}" "${directory}/pic"
             SOURCES ${math_sources} runtime/native/rt_wasm_builtins.c FLAGS ${pic_flags}
             EXTRA_DEPENDS ${_keel_wasm_crypto_headers})
-        keel_add_wasm_archive("math_${arch}_pic" ${math_pic_objects})
+        # Layered chunks link atomics on demand, leaving L0 unchanged.
+        keel_add_wasm_archive("math_${arch}_pic" ${math_pic_objects} "${atomic_pic_object}")
 
         # The existing layered compiler loads this single archive and expects
         # the backtrace entry point. Keep those callers working during migration.
@@ -667,7 +691,7 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
             SOURCES ${_keel_wasm_debug_sources} FLAGS ${pic_flags} -DKEEL_WASM_BACKTRACE_ONLY=1)
         keel_compile_wasm_objects(compat_builtins "${triple}" "${directory}/compat"
             SOURCES runtime/native/rt_wasm_builtins.c FLAGS ${pic_flags} -fvisibility=default)
-        keel_add_wasm_archive("core_${arch}" ${compat_objects} ${backtrace} ${compat_builtins})
+        keel_add_wasm_archive("core_${arch}" ${compat_objects} ${backtrace} ${compat_builtins} "${atomic_pic_object}")
         keel_compile_wasm_objects(trace "${triple}" "${directory}/standalone"
             SOURCES runtime/native/rt_wasm_trace.c)
         keel_add_wasm_archive("trace_${arch}" ${trace})
