@@ -14,6 +14,7 @@ import std.internal.task.{is_canceled, is_cancelled}
 extern "C" fn keel_vthread_isolated_create(workers: i64, max_tasks: i64) -> i64
 extern "C" fn keel_vthread_local_create(max_tasks: i64) -> i64
 extern "C" fn keel_vthread_spawn_dispatch(manager: i64, entry: i64, arg: i64) -> i64
+extern "C" fn keel_fn_keel_vthread_entry(entry: i64, arg: i64) -> void
 extern "C" fn keel_vthread_join(manager: i64, deadline_ns: i64) -> i64
 extern "C" fn keel_vthread_spawned(manager: i64) -> i64
 extern "C" fn keel_vthread_completed(manager: i64) -> i64
@@ -245,8 +246,8 @@ fn limit_store(address: i64, state: LimitState) -> void {
     unsafe { ptr_store[LimitState](address, 0, state) }
 }
 
-// Concurrency-capped TaskManager. A batch remains "in flight" until
-// `join_all`, so admission is deterministic for local and isolated managers.
+// Concurrency-capped TaskManager. Each admitted task owns one slot until its
+// entry returns, independently of when the caller joins the manager.
 pub struct LimitMgr {
     inner: TaskMgr,
     gate: CoMutex,
@@ -297,67 +298,47 @@ impl LimitMgr {
         gate.destroy()
         __free_state(state)
     }
+
+    fn release_slot(self) -> void {
+        self.gate.lock()
+        defer self.gate.unlock()
+        let mut state = limit_state(self.state.raw())
+        state.inflight -= 1
+        limit_store(self.state.raw(), state)
+    }
 }
 
 impl TaskManager for LimitMgr {
     pub fn spawn_entry(self, entry: i64, arg: i64) -> Result[void, SpawnErr] {
         self.gate.lock()
-        defer self.gate.unlock()
-        let state = limit_state(self.state.raw())
+        let mut state = limit_state(self.state.raw())
         if state.inflight >= state.max_concurrent {
-            limit_store(self.state.raw(), LimitState {
-                admitted: state.admitted,
-                rejected: state.rejected + 1,
-                inflight: state.inflight,
-                max_concurrent: state.max_concurrent,
-            })
+            state.rejected += 1
+            limit_store(self.state.raw(), state)
+            self.gate.unlock()
             return Err(SpawnErr.Overloaded)
         }
-        limit_store(self.state.raw(), LimitState {
-            admitted: state.admitted,
-            rejected: state.rejected,
-            inflight: state.inflight + 1,
-            max_concurrent: state.max_concurrent,
-        })
-        let admitted = self.inner.spawn(entry, arg)
-        return match admitted {
-            Ok(_) => {
-                let reserved = limit_state(self.state.raw())
-                limit_store(self.state.raw(), LimitState {
-                    admitted: reserved.admitted + 1,
-                    rejected: reserved.rejected,
-                    inflight: reserved.inflight,
-                    max_concurrent: reserved.max_concurrent,
-                })
-                Ok(void)
-            },
-            Err(error) => {
-                let reserved = limit_state(self.state.raw())
-                limit_store(self.state.raw(), LimitState {
-                    admitted: reserved.admitted,
-                    rejected: reserved.rejected,
-                    inflight: reserved.inflight - 1,
-                    max_concurrent: reserved.max_concurrent,
-                })
-                Err(error)
-            },
+        state.inflight += 1
+        limit_store(self.state.raw(), state)
+        self.gate.unlock()
+
+        self.inner.spawn(move || {
+            defer self.release_slot()
+            unsafe { keel_fn_keel_vthread_entry(entry, arg) }
+        }) catch error {
+            self.release_slot()
+            return Err(error)
         }
+        self.gate.lock()
+        defer self.gate.unlock()
+        let mut admitted = limit_state(self.state.raw())
+        admitted.admitted += 1
+        limit_store(self.state.raw(), admitted)
+        return Ok(void)
     }
 
     pub fn join_all(self, deadline_ns: i64) -> bool {
-        let drained = self.inner.join(deadline_ns)
-        if drained {
-            self.gate.lock()
-            defer self.gate.unlock()
-            let state = limit_state(self.state.raw())
-            limit_store(self.state.raw(), LimitState {
-                admitted: state.admitted,
-                rejected: state.rejected,
-                inflight: 0,
-                max_concurrent: state.max_concurrent,
-            })
-        }
-        return drained
+        return self.inner.join(deadline_ns)
     }
 
     pub fn active_count(self) -> i64 {
