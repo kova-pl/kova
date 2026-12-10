@@ -58,6 +58,62 @@ static keel_os_thread_t start(keel_os_thread_fn_t function, void* context) {
     return thread;
 }
 
+extern int32_t keel_wait_exclusive_try_or_reentrant(void*, uint64_t, uint32_t);
+
+typedef struct {
+    uint32_t state;
+    uint32_t waiters;
+    uint64_t owner;
+    uint32_t resource;
+    uint32_t site;
+    uint64_t generation;
+    uint64_t ticket;
+    uint64_t padding[3];
+} exclusive_header_t;
+
+typedef struct {
+    rendezvous_t* barrier;
+    exclusive_header_t* header;
+    uint64_t task;
+    int32_t result;
+} exclusive_attempt_t;
+
+static void try_exclusive(void* context) {
+    exclusive_attempt_t* attempt = context;
+    rendezvous(attempt->barrier, 2);
+    attempt->result = keel_wait_exclusive_try_or_reentrant(
+        attempt->header, attempt->task, (uint32_t)attempt->task);
+}
+
+static void exclusive_contention(void) {
+    rendezvous_t barrier;
+    rendezvous_init(&barrier);
+    for (unsigned race = 0; race < RACES; ++race) {
+        _Alignas(64) exclusive_header_t header = {.resource = 3, .generation = 7};
+        exclusive_attempt_t first = {&barrier, &header, 11, -99};
+        exclusive_attempt_t second = {&barrier, &header, 12, -99};
+        keel_os_thread_t a = start(try_exclusive, &first);
+        keel_os_thread_t b = start(try_exclusive, &second);
+        keel_os_thread_join(a);
+        keel_os_thread_join(b);
+
+        CHECK((first.result == 1 && second.result == 0) ||
+              (first.result == 0 && second.result == 1));
+        uint64_t winner = first.result == 1 ? first.task : second.task;
+        uint64_t loser = first.result == 0 ? first.task : second.task;
+        CHECK(header.owner == winner && header.site == winner);
+        CHECK(header.state == 2 && header.waiters == 1 && header.ticket == loser);
+        CHECK(header.resource == 3 && header.generation == 7);
+        CHECK(keel_wait_exclusive_try_or_reentrant(&header, winner, 20) == -1);
+
+        /* Both threads have joined, so the holder can reset the state directly. */
+        header.state = 0;
+        CHECK(keel_wait_exclusive_try_or_reentrant(&header, loser, 21) == 1);
+        CHECK(header.owner == loser && header.site == 21);
+    }
+    rendezvous_destroy(&barrier);
+}
+
 typedef struct {
     keel_obs_stub_t* stub;
     uint32_t site;
@@ -400,6 +456,7 @@ static void run_races(bool full) {
 }
 
 int main(void) {
+    exclusive_contention();
     run_races(false);
     run_races(true);
     return 0;
