@@ -1,7 +1,91 @@
 package kova_verify
 
-import verifier_driver.{default_tmp_dir, default_z3_bin, verify_analysis_json_str}
+import std.collections.{Vec}
+import json_ast.{j_at, j_get, j_get_str, j_len, json_parse_doc, str_contains}
+import kir_vc_engine.{VcObligation, build_function_vc_bundle}
+import verifier_driver.{default_tmp_dir, default_z3_bin, verify_analysis_json_str, verify_single_bundle}
 import verify_test_support.{emit_and_load_analysis}
+
+fn assert_store_postconditions_refuted(analysis: String) -> void {
+    let arena = json_parse_doc(analysis) catch {
+        assert_msg(false, "failed to parse invalid-store analysis")
+        return
+    }
+    let functions = j_get(arena, arena.root, "functions")
+    let mut checked = 0
+    let mut i = 0
+    while i < j_len(arena, functions) {
+        let node = j_at(arena, functions, i)
+        let name = j_get_str(arena, node, "qualified_name")
+        if str_contains(name, "stale_") {
+            let bad = verify_analysis_json_str(analysis, name, default_z3_bin(), default_tmp_dir()) catch {
+                assert_msg(false, "failed to verify invalid store in " + name)
+                return
+            }
+            assert_msg(bad.reports.index_get(0).verdict == "REFUTED", "invalid store must be REFUTED in " + name)
+            let mut bundle = build_function_vc_bundle(arena, node) catch {
+                assert_msg(false, "failed to compile invalid-store VCs in " + name)
+                return
+            }
+            let obligations = bundle.obligations
+            bundle.obligations = Vec[VcObligation].create()
+            let mut posts = 0
+            for ob in obligations {
+                if ob.kind == "ensures_postcondition" {
+                    // The driver stops at the first failing safety VC. Check each
+                    // postcondition alone so ptr_store_safety cannot mask a stale proof.
+                    bundle.obligations.push(ob)
+                    let report = verify_single_bundle(bundle, default_z3_bin(), default_tmp_dir(), checked, false)
+                    assert_msg(report.verdict == "REFUTED", "postcondition must independently be REFUTED in " + name + ": " + ob.label)
+                    bundle.obligations.clear()
+                    posts += 1
+                    checked += 1
+                }
+            }
+            assert_msg(posts > 0, "invalid-store fixture must contain a postcondition in " + name)
+        }
+        i += 1
+    }
+    assert_eq(checked, 8)
+}
+
+@test("invalid pointer stores independently refute stale value, initialization and identity postconditions in Z3")
+fn e2e_invalid_store_havoc() -> void {
+    let header = "package fv_invalid_store_havoc\n" +
+        "import std.contracts.math.{requires, ensures}\n" +
+        "extern \"C\" fn keel_typed_buf_data(handle: i64) -> usize\n"
+    let pre = "@requires(expr: \"buf_alive(slots) && buf_cap(slots) >= 1 && buf_len(slots) == 0\")\n"
+    let base = "    let s = builtin.bitcast[i64](unsafe { keel_typed_buf_data(slots) })\n"
+    let mut source = header
+    for mode in ["cross_width", "unknown_base"] {
+        let overwrite = if mode == "cross_width" {
+            "    unsafe { ptr_store[u8](s, 0, 0) }\n"
+        } else {
+            "    unsafe { ptr_store[u8](raw, 0, 0) }\n"
+        }
+        source = source + pre +
+            "@ensures(expr: \"result == 7 && buf_at(slots, 0) == 7\")\n@io\n" +
+            "pub fn stale_value_" + mode + "(slots: i64, raw: i64) -> usize {\n" + base +
+            "    unsafe { ptr_store[usize](s, 0, 7) }\n" + overwrite +
+            "    return unsafe { ptr_load[usize](s, 0) }\n}\n" + pre +
+            "@ensures(expr: \"buf_init(slots, 0)\")\n@io\n" +
+            "pub fn stale_init_" + mode + "(slots: i64, raw: i64) {\n" + base +
+            "    unsafe { ptr_store[usize](s, 0, 7) }\n" + overwrite + "}\n" +
+            "@requires(expr: \"buf_alive(slots) && buf_cap(slots) >= 1 && buf_len(slots) == 0 && buf_alive(h) && buf_cap(h) >= 1 && h != slots\")\n" +
+            "@ensures(expr: \"!result || buf_at(h, 0) == 9\")\n@io\n" +
+            "pub fn stale_identity_" + mode + "(slots: i64, h: i64, raw: i64) -> bool {\n" + base +
+            "    let p = builtin.bitcast[i64](unsafe { keel_typed_buf_data(h) })\n" +
+            "    unsafe { ptr_store[u8](p, 0, 7) }\n" +
+            "    unsafe { ptr_store[usize](s, 0, builtin.bitcast[usize](p)) }\n" + overwrite +
+            "    let r = builtin.bitcast[i64](unsafe { ptr_load[usize](s, 0) })\n" +
+            "    let same = r == p\n" +
+            "    if same {\n" +
+            "        unsafe { ptr_store[u8](r, 0, 9) }\n" +
+            "    }\n" +
+            "    return same\n}\n"
+    }
+    assert_store_postconditions_refuted(emit_and_load_analysis(source, "invalid_store_havoc"))
+}
 
 @test("cross-width pointer accesses cannot alias typed heap slots in Z3")
 fn e2e_cross_width_pointer_slots() -> void {
