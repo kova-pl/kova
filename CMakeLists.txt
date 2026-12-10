@@ -2330,7 +2330,7 @@ set_tests_properties(kova_std_http_wire_demo PROPERTIES TIMEOUT 120
     ENVIRONMENT "KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std")
 keel_source_path(_keel_http_backend_service_demo "${CMAKE_CURRENT_SOURCE_DIR}/examples/backend_service/main")
 add_test(NAME kova_http_backend_service_demo COMMAND "${_keel_public_exe}" run
-    "${_keel_http_backend_service_demo}")
+    "${_keel_http_backend_service_demo}" --sanitize=mem)
 set_tests_properties(kova_http_backend_service_demo PROPERTIES TIMEOUT 120
     ENVIRONMENT "KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
     PASS_REGULAR_EXPRESSION "Order API PASS")

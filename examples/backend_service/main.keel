@@ -16,6 +16,7 @@ import std.validate
 
 struct OrderService {
     cache: Cache,
+    cache_mem: ArenaMgr,
     limiter: TokenBucket,
     checkout: CircuitBreaker,
 }
@@ -72,7 +73,10 @@ impl OrderService {
             return order_error(503, "checkout inventory unavailable")
         }
         let body = order_json(id, quantity)
-        self.cache.put("/orders/" + fmt_i64(id), lz_compress(body), now, 60000000000)
+        // Cached buffers must outlive the arena of the request that creates them.
+        with (mem: self.cache_mem) {
+            self.cache.put("/orders/" + fmt_i64(id), lz_compress(body), now, 60000000000)
+        }
         self.checkout.record_success()
         return HttpResponse.json_with_status(201, body)
     }
@@ -97,8 +101,9 @@ impl OrderService {
         return HttpResponse.not_found("route absent")
     }
     fn destroy(self) -> void {
-        let OrderService { cache, limiter, checkout } = self
+        let OrderService { cache, cache_mem, limiter, checkout } = self
         cache.destroy()
+        cache_mem.destroy()
         limiter.destroy()
         checkout.destroy()
     }
@@ -108,7 +113,7 @@ fn serve_orders(ready: Channel) -> Result[void, HttpErr] {
     defer ready.close()
     let mut server = try HttpServer.bind_loopback()
     defer server.close()
-    let svc = OrderService { cache: Cache.create(16), limiter: TokenBucket.create(8, 4),
+    let svc = OrderService { cache: Cache.create(16), cache_mem: ArenaMgr.create(65536), limiter: TokenBucket.create(8, 4),
         checkout: CircuitBreaker.create(2, 1000000000) }
     defer svc.destroy()
     let logger = Logger.create(LogLevel.Info)
