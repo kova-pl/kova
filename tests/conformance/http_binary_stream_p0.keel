@@ -3,6 +3,7 @@ package tests.conformance.http_binary_stream_p0
 import std.bytes.{Bytes}
 import std.http
 import std.io.{BufReader, Writer, MemoryReader, IoErr, io_copy}
+import std.mem.{ArenaMgr}
 import std.net.{TcpStream, UdpSocket, tcp_listen_loopback, tcp_connect_loopback}
 import std.sync.{Channel, Completion}
 import std.task.{TaskMgr, monotonic_now_ns, parse_traceparent, trace_id}
@@ -139,6 +140,8 @@ fn check_writer_limit(mut writer: HttpBodyWriter, peer: TcpStream, copy: bool) -
         })
     }
     assert(writer.write_bytes(first).is_err())
+    try writer.finish()
+    try writer.finish()
     let wire = Bytes.with_capacity(512) catch { return Err(HttpErr.OutOfMemory) }
     defer wire.destroy()
     while true {
@@ -166,7 +169,7 @@ fn check_writer_limit(mut writer: HttpBodyWriter, peer: TcpStream, copy: bool) -
     return Ok(void)
 }
 
-fn writer_limit_exchange(response: bool, copy: bool) -> Result[void, HttpErr] {
+fn writer_limit_exchange(response: bool, copy: bool, temporary_arena: bool) -> Result[void, HttpErr] {
     let mut listener = tcp_listen_loopback() catch error { return Err(HttpErr.Network(error)) }
     defer listener.close()
     if response {
@@ -177,21 +180,80 @@ fn writer_limit_exchange(response: bool, copy: bool) -> Result[void, HttpErr] {
         defer peer.close()
         let empty = HttpResponse.ok("")
         defer empty.body.destroy()
-        return check_writer_limit(try conn.begin_chunked(empty, false), peer, copy)
+        let writer = if temporary_arena {
+            let arena = ArenaMgr.create(65536)
+            let result = with (mem: arena) { conn.begin_chunked(empty, false) }
+            arena.destroy()
+            try result
+        } else { try conn.begin_chunked(empty, false) }
+        return check_writer_limit(writer, peer, copy)
     }
     let client = (try HttpClientConn.connect_loopback(listener.port)).with_limits(HttpLimits { body_bytes: 4 })
     defer client.close()
     let mut peer = listener.accept() catch error { return Err(HttpErr.Network(error)) }
     defer peer.close()
-    return check_writer_limit(try client.begin_chunked_request("POST", "/limited", "application/octet-stream"), peer, copy)
+    let writer = if temporary_arena {
+        let arena = ArenaMgr.create(65536)
+        let result = with (mem: arena) { client.begin_chunked_request("POST", "/limited", "application/octet-stream") }
+        arena.destroy()
+        try result
+    } else { try client.begin_chunked_request("POST", "/limited", "application/octet-stream") }
+    return check_writer_limit(writer, peer, copy)
 }
 
 @test("HTTP writers share their cumulative four-byte limit across copies and io_copy")
 fn test_writer_limit() {
-    assert_msg(writer_limit_exchange(false, true).is_ok(), "request io_copy limit")
-    assert_msg(writer_limit_exchange(true, true).is_ok(), "response io_copy limit")
-    assert_msg(writer_limit_exchange(false, false).is_ok(), "request helper and direct write limit")
-    assert_msg(writer_limit_exchange(true, false).is_ok(), "response helper and direct write limit")
+    assert_msg(writer_limit_exchange(false, true, false).is_ok(), "request io_copy limit")
+    assert_msg(writer_limit_exchange(true, true, false).is_ok(), "response io_copy limit")
+    assert_msg(writer_limit_exchange(false, false, false).is_ok(), "request helper and direct write limit")
+    assert_msg(writer_limit_exchange(true, false, false).is_ok(), "response helper and direct write limit")
+}
+
+@test("HTTP writer limits survive destruction of their construction arena")
+fn test_writer_limit_after_arena_destroy() {
+    assert_msg(writer_limit_exchange(false, true, true).is_ok(), "request io_copy limit after arena destruction")
+    assert_msg(writer_limit_exchange(true, true, true).is_ok(), "response io_copy limit after arena destruction")
+    assert_msg(writer_limit_exchange(false, false, true).is_ok(), "request alias limit after arena destruction")
+    assert_msg(writer_limit_exchange(true, false, true).is_ok(), "response alias limit after arena destruction")
+}
+
+fn writer_completion_after_arena_destroy() -> Result[void, HttpErr] {
+    let mut listener = tcp_listen_loopback() catch error { return Err(HttpErr.Network(error)) }
+    defer listener.close()
+    let stream = tcp_connect_loopback(listener.port) catch error { return Err(HttpErr.Network(error)) }
+    let conn = HttpKeepAliveConn.from_stream(stream).with_limits(HttpLimits { body_bytes: 4 })
+    defer conn.close()
+    let mut peer = listener.accept() catch error { return Err(HttpErr.Network(error)) }
+    defer peer.close()
+    let response = HttpResponse.ok("")
+    defer response.body.destroy()
+    let payload = try binary_block(3)
+    defer payload.destroy()
+
+    let arena = ArenaMgr.create(65536)
+    let result = with (mem: arena) { conn.begin_chunked(response, true) }
+    arena.destroy()
+    let mut first = try result
+    let mut alias = first
+    try first.write_chunk(payload)
+    try alias.finish()
+    assert(match first.write_chunk(payload) { Err(HttpErr.Malformed) => true, _ => false })
+    try first.finish()
+
+    let mut second = try conn.begin_chunked(response, false)
+    // Retired copies cannot spend the next exchange's budget or finish it.
+    assert(match alias.write_chunk(payload) { Err(HttpErr.Malformed) => true, _ => false })
+    try alias.finish()
+    try second.write_chunk(payload)
+    try second.finish()
+    try second.finish()
+    assert(match second.write_chunk(payload) { Err(HttpErr.Malformed) => true, _ => false })
+    return Ok(void)
+}
+
+@test("HTTP writer completion survives arena destruction and retires old copies")
+fn test_writer_completion_after_arena_destroy() {
+    assert_msg(writer_completion_after_arena_destroy().is_ok(), "writer completion and later exchange")
 }
 
 fn serve_streams(server: HttpServer, block: Bytes, request_started: Completion,
