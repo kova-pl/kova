@@ -631,16 +631,17 @@ bool keel_obs_flight_check_drop_accounting(void) {
     keel_obs_shm_oob_handle_t handle;
     if (flight_open(&handle, NULL, NULL, 0, 1, 0) != 0) return false;
     keel_obs_shm_event64_t event = {.site_id = 1};
-    for (uint32_t i = 0; i < handle.hdr->capacity_slots; ++i)
-        flight_submit_event(&handle, &event);
-    bool ok = atomic_load(&handle.hdr->write_cursor) == handle.hdr->capacity_slots &&
-              atomic_load(&handle.hdr->dropped_events) == 0u;
-
     pthread_mutex_lock(&flight_lock);
     flight_submit_event(&handle, &event);
     flight_submit_event(NULL, &event);
     pthread_mutex_unlock(&flight_lock);
-    ok = ok && atomic_load(&handle.hdr->dropped_events) == 2u;
+    bool ok = atomic_load(&handle.hdr->dropped_events) == 2u &&
+              atomic_load(&handle.hdr->write_cursor) == 0u;
+
+    for (uint32_t i = 0; i < handle.hdr->capacity_slots; ++i)
+        flight_submit_event(&handle, &event);
+    ok = ok && atomic_load(&handle.hdr->write_cursor) == handle.hdr->capacity_slots &&
+         atomic_load(&handle.hdr->dropped_events) == 2u;
 
     flight_submit_event(&handle, &event);
     flight_publish_wait(KEEL_WAIT_OBS_PARK, (keel_wait_identity_t){0});
