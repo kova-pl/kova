@@ -253,6 +253,37 @@ fn discard_owned_parallel_results() {
     assert_eq(AnyError.live_count(), baseline)
 }
 
+@test("par reports enclosing cancellation and discards both published results")
+fn enclosing_cancellation() {
+    let manager = TaskMgr.isolated(3, 0)
+    defer manager.destroy()
+    let ready = Channel.create(1)
+    defer ready.destroy()
+    let waiting = Channel.create(0)
+    defer waiting.destroy()
+    let baseline = AnyError.live_count()
+
+    let outer = scope[void](manager, 0, |parent| {
+        assert(parent.spawn(move || {
+            let result = par[i64, Bytes, AnyError](manager,
+                move || { owned_error_on_cancel(ready, waiting) },
+                move || {
+                    assert(ready.recv().is_ok())
+                    let bytes = Bytes.owned_with_capacity(64) catch { assert(false); return Err(AnyError.msg("allocation failed")) }
+                    parent.cancel()
+                    return Ok(bytes)
+                },
+                discard_owned_error, discard_owned_bytes,
+            )
+            assert_msg(match result { Err(SpawnErr.ShuttingDown) => true, _ => false },
+                "enclosing cancellation must return SpawnErr.ShuttingDown")
+            assert_eq(AnyError.live_count(), baseline)
+        }).is_ok())
+    })
+    assert(match outer { Err(SpawnErr.ShuttingDown) => true, _ => false })
+    assert_eq(AnyError.live_count(), baseline)
+}
+
 @test("par_settled discards published results when its enclosing scope is canceled")
 fn discard_owned_settled_results() {
     let manager = TaskMgr.isolated(3, 0)
