@@ -2,6 +2,7 @@ package std.mem
 
 import control_alloc
 import foreign_lease
+import rt.atomic.{atomic_cmpxchg_u64_raw, atomic_fetch_add_u64, atomic_load_u64, atomic_store_u64}
 import std.internal.opaque.{OpaqueHandle}
 import std.internal.rt.{ManagedRef, keel_chunk_mgr_create, keel_chunk_mgr_alloc}
 import std.internal.rt.{keel_chunk_validate, keel_borrow_write_begin_ref, keel_borrow_write_end}
@@ -908,7 +909,7 @@ pub fn __block_slab_create(capacity: i64, elem_size: i64, alignment: i64) -> i64
     mem_state_store(ctrl, raw_data)
     mem_state_store(ctrl + 8, aligned_data)
     mem_state_store(ctrl + 16, capacity)
-    mem_state_store(ctrl + 24, 1)
+    atomic_store_u64(builtin.lossy_to[usize](ctrl + 24), 1, .Relaxed)
     return ctrl
 }
 
@@ -919,23 +920,26 @@ pub fn __block_slab_data_addr(ctrl: i64) -> i64 {
 
 pub fn __block_slab_ref_count(ctrl: i64) -> i64 {
     if ctrl == 0 { return 0 }
-    return mem_state_load(ctrl + 24)
+    return builtin.lossy_to[i64](atomic_load_u64(builtin.lossy_to[usize](ctrl + 24), .Acquire))
 }
 
 pub fn __block_slab_retain(ctrl: i64) -> i64 {
     if ctrl == 0 { return 0 }
-    let next = mem_state_load(ctrl + 24) + 1
-    mem_state_store(ctrl + 24, next)
-    return next
+    let count = builtin.lossy_to[usize](ctrl + 24)
+    while true {
+        let refs = atomic_load_u64(count, .Relaxed)
+        if builtin.lossy_to[i64](refs) <= 0 { return 0 }
+        if atomic_cmpxchg_u64_raw(count, refs, refs + 1, 0) {
+            return builtin.lossy_to[i64](refs + 1)
+        }
+    }
 }
 
 pub fn __block_slab_release(ctrl: i64) -> bool {
     if ctrl == 0 { return false }
-    let next = mem_state_load(ctrl + 24) - 1
-    if next > 0 {
-        mem_state_store(ctrl + 24, next)
-        return false
-    }
+    // Adding the unsigned representation of -1 performs an acq_rel decrement.
+    let previous = atomic_fetch_add_u64(builtin.lossy_to[usize](ctrl + 24), 18446744073709551615)
+    if previous != 1 { return false }
     let raw_data = mem_state_load(ctrl)
     if raw_data != 0 { __free_state(raw_data) }
     __free_state(ctrl)
