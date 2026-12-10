@@ -15,23 +15,26 @@ fn expect_setup_error[T](result: Result[T, RwLockErr]) -> void {
 
 fn exercise_failures() -> Result[void, RwLockErr] {
     let lock = RwLock[i64].create(0)
-    using let reader = try lock.read()
+    let reader = try lock.read()
     expect_setup_error(lock.write())
     let after_write = lock.snapshot()
     assert_msg(!after_write.poisoned && !after_write.writer && after_write.waiting == 0,
         "failed write setup must detach its waiter without poisoning the lock",
     )
 
-    using let upgrader = try lock.upgradable_read()
-    expect_setup_error(upgrader.upgrade())
-    let after_upgrade = lock.snapshot()
-    assert_msg(!after_upgrade.poisoned && !after_upgrade.upgrader && !after_upgrade.writer &&
-        after_upgrade.readers == 1 && after_upgrade.waiting == 0,
-        "failed upgrade setup must detach its waiter and release its reservation",
-    )
+    {
+        let upgrader = lock.upgradable_read() catch error { reader.destroy(); return Err(error) }
+        defer upgrader.destroy()
+        expect_setup_error(upgrader.upgrade())
+        let after_upgrade = lock.snapshot()
+        assert_msg(!after_upgrade.poisoned && !after_upgrade.upgrader && !after_upgrade.writer &&
+            after_upgrade.readers == 1 && after_upgrade.waiting == 0,
+            "failed upgrade setup must detach its waiter and release its reservation",
+        )
+    }
     reader.destroy()
 
-    using let writer = try lock.write()
+    let writer = try lock.write()
     writer.set(1)
     writer.destroy()
     lock.destroy()

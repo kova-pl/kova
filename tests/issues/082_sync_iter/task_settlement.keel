@@ -1,118 +1,4 @@
-import std.err.{AnyError}
-import std.sync.{Channel, SyncErr}
-import std.task.{TaskMgr, TaskScope, cancel_current, monotonic_now_ns, scope, scope_result, with_cancel_shield}
-
-@test("settled siblings complete and preserve every cause")
-fn settled_siblings_complete_and_preserve_every_cause() -> void {
-    let before = AnyError.live_count()
-    let manager = TaskMgr.isolated(2, 0)
-    defer manager.destroy()
-    let completed = Channel.create(3)
-    defer completed.destroy()
-
-    let result = scope_result[i64](manager, 0, |children| {
-        children.spawn_settled(move || {
-            completed.send(1) catch {}
-            return Err(AnyError.coded("FIRST", "first failure"))
-        }) catch { assert(false) }
-        children.spawn_settled(move || {
-            completed.send(2) catch {}
-            return Err(AnyError.coded("SECOND", "second failure"))
-        }) catch { assert(false) }
-        children.spawn_settled(move || {
-            completed.send(3) catch {}
-            return Ok(void)
-        }) catch { assert(false) }
-        return 42
-    })
-    match result {
-        Ok(_) => { assert(false) },
-        Err(failure) => {
-            let error = failure.error
-            defer error.destroy()
-            assert_eq(failure.body catch { -1 }, 42)
-            assert_eq(error.cause_count(), 2)
-            assert(error.has_code("FIRST"))
-            assert(error.has_code("SECOND"))
-        },
-    };
-    let mut total = 0
-    for _ in 0..3 { total += completed.try_recv() ?? -100 }
-    assert_eq(total, 6)
-    assert_eq(AnyError.live_count(), before)
-}
-
-@test("try failure cancels an admitted sibling")
-fn try_failure_cancels_an_admitted_sibling() -> void {
-    let before = AnyError.live_count()
-    let manager = TaskMgr.local(0)
-    defer manager.destroy()
-    using let children = TaskScope.create(manager, 0)
-    let waiting = Channel.create(0)
-    defer waiting.destroy()
-    let observed = Channel.create(1)
-    defer observed.destroy()
-
-    children.spawn(move || {
-        assert(match waiting.recv() { Err(SyncErr.Canceled) => true, _ => false })
-        with_cancel_shield[void](1000, || { observed.send(1) catch { assert(false) } })
-    }) catch { assert(false); return }
-    children.spawn_try(|| {
-        return Err(AnyError.coded("FAIL_FAST", "cancel the sibling"))
-    }) catch { assert(false); return }
-    assert(manager.join(0))
-
-    match children.join_result() {
-        Ok(_) => { assert(false) },
-        Err(error) => {
-            defer error.destroy()
-            assert(error.has_code("FAIL_FAST"))
-        },
-    };
-    assert_eq(observed.try_recv() ?? -1, 1)
-    assert_eq(AnyError.live_count(), before)
-}
-
-@test("concurrent scope joins transfer the recorded error once")
-fn concurrent_scope_joins_transfer_the_recorded_error_once() -> void {
-    let before = AnyError.live_count()
-    let manager = TaskMgr.isolated(2, 0)
-    defer manager.destroy()
-    let children = TaskScope.create(manager, 0)
-    defer children.destroy()
-    children.spawn_settled(|| { return Err(AnyError.coded("CHILD", "child failed")) })
-        catch { assert(false); return }
-    assert(manager.join(monotonic_now_ns() + 2000000000))
-
-    let ready = Channel.create(2)
-    defer ready.destroy()
-    let start = Channel.create(2)
-    defer start.destroy()
-    let results = Channel.create(2)
-    defer results.destroy()
-    for _ in 0..2 {
-        manager.spawn(move || {
-            ready.send(1) catch { assert(false); return }
-            let _ = start.recv() catch { assert(false); return }
-            match children.join_result() {
-                Ok(_) => { assert(false) },
-                Err(error) => {
-                    defer error.destroy()
-                    let recorded = error.has_code("CHILD")
-                    assert(recorded || error.has_code("TASK_FAILED"))
-                    results.send(if recorded { 1 } else { 0 }) catch { assert(false) }
-                },
-            };
-        }) catch { assert(false); return }
-    }
-    for _ in 0..2 { let _ = ready.recv() catch { assert(false); return } }
-    for _ in 0..2 { start.send(1) catch { assert(false); return } }
-    assert(manager.join(monotonic_now_ns() + 2000000000))
-    assert_eq((results.try_recv() ?? -10) + (results.try_recv() ?? -10), 1)
-    assert_eq(children.join(), 1)
-    assert_eq(AnyError.live_count(), before)
-}
-
+import std.task.{SpawnErr, TaskMgr, cancel_current, monotonic_now_ns, scope}
 
 @test("lexical scopes support void bodies")
 fn lexical_scopes_support_void_bodies() -> void {
@@ -122,60 +8,18 @@ fn lexical_scopes_support_void_bodies() -> void {
         children.spawn(|| {}) catch { assert(false) }
     }) catch { assert(false) }
 
-    match scope_result[void](manager, 0, |children| {
-        children.spawn_settled(|| { return Err(AnyError.coded("VOID", "void scope child failed")) })
-            catch { assert(false) }
-    }) {
-        Ok(_) => { assert(false) },
-        Err(failure) => {
-            let error = failure.error
-            defer error.destroy()
-            failure.body catch { assert(false) }
-            assert(error.has_code("VOID"))
-        },
-    };
 }
 
-@test("lexical result scope preserves an owned body value on child failure")
-fn lexical_result_scope_preserves_an_owned_body_value_on_child_failure() -> void {
-    let before = AnyError.live_count()
-    let manager = TaskMgr.isolated(1, 0)
-    defer manager.destroy()
-    match scope_result[AnyError](manager, 0, |children| {
-        children.spawn_settled(|| { return Err(AnyError.coded("CHILD", "child failed")) })
-            catch { assert(false) }
-        return AnyError.coded("BODY", "owned body value")
-    }) {
-        Ok(value) => { value.destroy(); assert(false) },
-        Err(failure) => {
-            let error = failure.error
-            defer error.destroy()
-            let value = failure.body catch { assert(false); return }
-            defer value.destroy()
-            assert(value.has_code("BODY"))
-            assert(error.has_code("CHILD"))
-        },
-    };
-    assert_eq(AnyError.live_count(), before)
-}
-
-@test("a canceled lexical result scope reports that its body did not run")
-fn a_canceled_lexical_result_scope_reports_that_its_body_did_not_run() -> void {
-    let before = AnyError.live_count()
+@test("a canceled lexical scope skips its body")
+fn canceled_lexical_scope_skips_its_body() {
     let manager = TaskMgr.local(0)
     defer manager.destroy()
     manager.spawn(move || {
         cancel_current()
-        match scope_result[i64](manager, 0, |_| { assert(false); return 42 }) {
-            Ok(_) => { assert(false) },
-            Err(failure) => {
-                let error = failure.error
-                defer error.destroy()
-                assert(error.has_code("TASK_CANCELED"))
-                assert(match failure.body { Err(_) => true, Ok(_) => false })
-            },
-        };
+        assert(match scope[i64](manager, 0, |_| { assert(false); return 42 }) {
+            Err(SpawnErr.ShuttingDown) => true,
+            _ => false,
+        })
     }) catch { assert(false); return }
     assert(manager.join(monotonic_now_ns() + 2000000000))
-    assert_eq(AnyError.live_count(), before)
 }

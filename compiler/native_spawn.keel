@@ -62,27 +62,6 @@ fn check_spawn_buffer_capture(st: CompilerState, pos: i64, binding: i64, ty: i64
 
 // The closure owns independent bindings. Its moves must not disarm the
 // caller's cleanup records. The caller's records are disarmed at commit.
-fn suspend_spawn_capture_guards(st: CompilerState, base: i64) -> i64 {
-    let saved = svec_new()
-    let mut i = 0
-    while i < base {
-        let record = if type_is_unique(st, var_type(st, i)) { using_record(st, i) } else { "" }
-        let _saved = svec_push(saved, record)
-        if record != "" { svec_set(st.var_using_records, i, "") }
-        i += 1
-    }
-    return saved
-}
-
-fn restore_spawn_capture_guards(st: CompilerState, saved: i64) {
-    let mut i = 0
-    while i < svec_len(saved) {
-        let record = svec_get(saved, i)
-        if record != "" { svec_set(st.var_using_records, i, record) }
-        i += 1
-    }
-}
-
 fn own_spawn_capture(st: CompilerState, binding: i64) {
     if !type_is_unique(st, var_type(st, binding)) { return }
     let graph = read_state_cell(st.move_flow)
@@ -249,6 +228,18 @@ fn spawn_permit_take_env(st: CompilerState, ty: i64, load: bool) -> String {
     return body + "EXPR (BOX_FREE (var $raw_env))\n"
 }
 
+fn spawn_capture_destructor(st: CompilerState, pos: i64, ty: i64, value: String) -> i64 {
+    let owner = pointee_type(st, ty)
+    let mut id = container_method(st, pos, value, owner, "destroy")
+    if id < 0 { id = container_method(st, pos, value, owner, "close") }
+    if id < 0 || !has_receiver(st, id) || ivec_len(fn_param_types(st, id)) != 1 || fn_ret(st, id) != TY_VOID {
+        report_error_at(st, pos, "E0910", "owned spawn capture requires a resource with a `destroy()` or `close()` method returning void")
+        return -1
+    }
+    let _valid = validate_container_method(st, pos, id, token_text(st, ivec_get(st.fn_positions, id)), owner, 1)
+    return id
+}
+
 fn emit_spawn_permit_commit(st: CompilerState, pos: i64, ty: i64, value: String, handle: String, run: String) -> String {
     let drop = run + "_drop"
     let has_env = aggregate_kind(st, ty) == 17
@@ -261,7 +252,7 @@ fn emit_spawn_permit_commit(st: CompilerState, pos: i64, ty: i64, value: String,
             if type_is_unique(st, captured) {
                 let index = i64_text(i - 2)
                 let field = "(field (var $env) capture" + index + " " + index + ")"
-                let destructor = using_destructor(st, pos, captured, field)
+                let destructor = spawn_capture_destructor(st, pos, captured, field)
                 if destructor >= 0 { body = body + "EXPR " + container_call(st, destructor, field, "") + "\n" }
             }
             i += 1

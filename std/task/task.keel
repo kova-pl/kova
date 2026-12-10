@@ -5,7 +5,6 @@ package std.task
 import local
 
 import std.collections.{Vec}
-import std.err.{AnyError}
 import std.internal.opaque.{OpaqueHandle}
 import std.mem.{__alloc_state, __free_state, keel_sync_resource_lock, keel_sync_resource_unlock}
 import std.internal.task.{is_canceled, is_cancelled}
@@ -37,8 +36,6 @@ extern "C" fn keel_vthread_scope_create(manager: i64, deadline_ns: i64) -> i64
 extern "C" fn keel_vthread_scope_spawn_dispatch(scope: i64, entry: i64, arg: i64) -> i64
 extern "C" fn keel_vthread_scope_cancel(scope: i64) -> void
 extern "C" fn keel_vthread_scope_join(scope: i64) -> i64
-extern "C" fn keel_vthread_scope_join_error(scope: i64) -> i64
-extern "C" fn keel_vthread_scope_record_error(scope: i64, error: i64, fail_fast: bool) -> void
 extern "C" fn keel_vthread_scope_destroy(scope: i64) -> void
 
 pub enum SpawnErr {
@@ -53,7 +50,6 @@ pub type TaskEntry = fn() -> void
 
 // The payload type is the captured type, a tuple of captured types in order
 // of first use, or TaskEntry for a non-capturing callable. Resolve the permit before join.
-// A `using let` reservation rolls back if it leaves scope before commit.
 @unique
 pub struct SpawnPermit[Payload] {
     handle: i64,
@@ -182,39 +178,6 @@ impl TaskScope {
     // Uses the same application entry point as TaskMgr.spawn.
     pub fn spawn(self, entry: i64, arg: i64) -> Result[void, SpawnErr] {
         return spawn_result(unsafe { keel_vthread_scope_spawn_dispatch(self.handle, entry, arg) })
-    }
-
-    // A failing try child closes admission and cancels its siblings.
-    pub fn spawn_try(self, body: fn() -> Result[void, AnyError]) -> Result[void, SpawnErr] {
-        return self.spawn_result_child(body, true)
-    }
-
-    // Settled children report failures without initiating cancellation.
-    pub fn spawn_settled(self, body: fn() -> Result[void, AnyError]) -> Result[void, SpawnErr] {
-        return self.spawn_result_child(body, false)
-    }
-
-    fn spawn_result_child(self, body: fn() -> Result[void, AnyError], fail_fast: bool) -> Result[void, SpawnErr] {
-        let scope = self.handle
-        return self.spawn(move || {
-            if fail_fast && is_canceled() { return }
-            match body() {
-                Ok(_) => {},
-                Err(error) => {
-                    let packet = error.__take_raw()
-                    unsafe { keel_vthread_scope_record_error(scope, packet, fail_fast) }
-                },
-            };
-        })
-    }
-
-    // Joins and transfers the recorded failures to one caller. Later joins
-    // still report failure. Each caller owns the error it receives.
-    pub fn join_result(self) -> Result[void, AnyError] {
-        let handle = unsafe { keel_vthread_scope_join_error(self.handle) }
-        if handle == 0 { return Ok(void) }
-        let adopt = AnyError.__adopt_raw()
-        return Err(unsafe { adopt(handle) })
     }
 
     pub fn cancel(self) -> void {
@@ -470,31 +433,6 @@ pub fn __scope_workers(mgr: TaskMgr, count: i64, worker: fn(TaskScope) -> void) 
         }
     }) catch error { return Err(admission.index_get(0) ?? error) }
     return Ok(void)
-}
-
-pub struct ScopeErr[T] {
-    pub error: AnyError,
-    // Err(void) means the scope could not start and the body did not run.
-    pub body: Result[T, void],
-}
-
-// Runs a lexical scope. Once the body has returned, the caller receives its
-// value even if joining the children fails, along with the owned child error.
-pub fn scope_result[T](mgr: TaskMgr, deadline_ns: i64, body: fn(TaskScope) -> T) -> Result[T, ScopeErr[T]] {
-    let outcome = with_task_scope[Result[T, ScopeErr[T]]](mgr, deadline_ns, |children| {
-        let result: Result[T, ScopeErr[T]] = Ok(body(children))
-        children.join_result() catch error {
-            return Err(ScopeErr[T] { error: move error, body: Ok(try result) })
-        }
-        return result
-    }) catch status {
-        let error = match status {
-            SpawnErr.ShuttingDown => AnyError.coded("TASK_CANCELED", "task scope canceled"),
-            _ => AnyError.coded("TASK_FAILED", "could not create task scope"),
-        }
-        return Err(ScopeErr[T] { error: error, body: Err(void) })
-    }
-    return outcome
 }
 
 fn with_task_scope[T](mgr: TaskMgr, deadline_ns: i64, body: fn(TaskScope) -> T) -> Result[T, SpawnErr] {

@@ -9,7 +9,6 @@ import state
 
 // Stage-1 reserves four i64 slots for the runtime cleanup header.
 const CLEANUP_PAYLOAD_WORD: i64 = 4
-const CLEANUP_ARMED_U32: i64 = 7
 
 fn emit_cleanup_runtime(st: CompilerState) {
     if read_state_cell(st.err_site_used) != 0 && lookup_fn(st, "keel_obs_record_err_propagation") < 0 {
@@ -75,8 +74,7 @@ fn cleanup_addressing_needed(st: CompilerState, start: i64) -> i64 {
         if kind == TOK_RBRACE { depth -= 1 }
         if kind == TOK_IDENT {
             let word = token_text(st, pos)
-            if str_eq(word, "defer") || str_eq(word, "errdefer") ||
-                (str_eq(word, "using") && str_eq(token_text(st, pos + 1), "let")) { return 1 }
+            if str_eq(word, "defer") || str_eq(word, "errdefer") { return 1 }
         }
         pos += 1
     }
@@ -97,56 +95,17 @@ fn emit_cleanup_place(st: CompilerState, binding: i64) {
     svec_set(st.var_cleanup_places, binding, ptr)
 }
 
-fn using_record(st: CompilerState, binding: i64) -> String {
-    return svec_get(st.var_using_records, binding)
-}
-
-fn using_set_armed(st: CompilerState, record: String, armed: bool) {
-    if str_eq(record, "") { return }
-    if armed {
-        let index = if configured_pointer_width(st) == 32 { 4 } else { CLEANUP_ARMED_U32 }
-        emit_stmt(st, "EXPR", "expr", f" (PTR_STORE u32 (var {record}){cleanup_field(index)} (scalar u32 1))")
-    } else {
-        emit_stmt(st, "EXPR", "expr", f" (call keel_cleanup_disarm (var {record}))")
-    }
-}
-
-fn using_update_snapshot(st: CompilerState, binding: i64) {
-    if !str_eq(cleanup_place_name(st, binding), "") { return }
-    let record = using_record(st, binding)
-    let ty = ty_to_kir(st, var_type(st, binding))
-    let snapshot = f"(PTR_LOAD i64 (var {record}){cleanup_field(CLEANUP_PAYLOAD_WORD)})"
-    emit_stmt(st, "EXPR", "expr", f" (PTR_STORE {ty} {snapshot} (int 0) {var_kir_value(st, binding)})")
-}
-
-fn using_destructor(st: CompilerState, pos: i64, ty: i64, value: String) -> i64 {
-    let owner = pointee_type(st, ty)
-    let mut id = container_method(st, pos, value, owner, "destroy")
-    if id < 0 { id = container_method(st, pos, value, owner, "close") }
-    if id < 0 || !has_receiver(st, id) || ivec_len(fn_param_types(st, id)) != 1 || fn_ret(st, id) != TY_VOID {
-        report_error_at(st, pos, "E0910", "`using` requires a resource with a `destroy()` or `close()` method returning void")
-        return -1
-    }
-    let _valid = validate_container_method(st, pos, id, token_text(st, ivec_get(st.fn_positions, id)), owner, 1)
-    return id
-}
-
-fn register_cleanup_for(st: CompilerState, pos: i64, ty: i64, value: String, place: String,
-                        id: i64) -> String {
+fn register_cold_error_guard(st: CompilerState, pos: i64, ty: i64, value: String, id: i64) -> String {
     write_state_cell(st.cleanup_runtime, 1)
     let kir = ty_to_kir(st, ty)
-    let callback = f"$using.cleanup.{new_temporary(st)}"
+    let callback = f"$cold_error.cleanup.{new_temporary(st)}"
     let mark = new_temporary(st)
     let record = new_temporary(st)
     let snapshot = new_temporary(st)
     let _callback = svec_push(st.closure_functions, f"FN {callback} void $record:i64 $reason:i32\nLET $snapshot i64 (PTR_LOAD i64 (var $record){cleanup_field(CLEANUP_PAYLOAD_WORD)})\nLET $resource {kir} (PTR_LOAD {kir} (var $snapshot) (int 0))\nEXPR {container_call(st, id, "(var $resource)", "")}\nENDFN")
     emit_stmt(st, "LET", "let", f" {mark} i64 (call keel_cleanup_top)")
-    emit_stmt(st, "LET", "let", f" {record} i64 {stack_words(st, pos, "using_node", 5)}")
-    let payload = if str_eq(place, "") {
-        stack_slot(st, pos, f"using_payload:{kir}", value)
-    } else {
-        f"(PTR_LOAD i64 {stack_slot(st, pos, f"using_pointer:{kir}", f"(var {place})")} (int 0))"
-    }
+    emit_stmt(st, "LET", "let", f" {record} i64 {stack_words(st, pos, "cold_error_node", 5)}")
+    let payload = stack_slot(st, pos, f"cold_error_payload:{kir}", value)
     emit_stmt(st, "LET", "let", f" {snapshot} i64 {payload}")
     emit_stmt(st, "EXPR", "expr", f" (PTR_STORE i64 (var {record}){cleanup_field(CLEANUP_PAYLOAD_WORD)} (var {snapshot}))")
     emit_stmt(st, "EXPR", "expr", f" (call keel_cleanup_push (var {record}) (scalar i32 2) {cleanup_callback(st, pos, callback)} (var {record}))")
@@ -156,12 +115,6 @@ fn register_cleanup_for(st: CompilerState, pos: i64, ty: i64, value: String, pla
     return record
 }
 
-fn register_resource_cleanup(st: CompilerState, pos: i64, ty: i64, value: String, place: String) -> String {
-    let id = using_destructor(st, pos, ty, value)
-    if id < 0 { return "" }
-    return register_cleanup_for(st, pos, ty, value, place, id)
-}
-
 fn register_cold_error_cleanup(st: CompilerState, pos: i64, ty: i64, value: String) -> String {
     let owner = pointee_type(st, ty)
     let id = container_method(st, pos, value, owner, "__unpin_and_destroy")
@@ -169,15 +122,7 @@ fn register_cold_error_cleanup(st: CompilerState, pos: i64, ty: i64, value: Stri
         report_error_at(st, pos, "E0910", "cold error guards require an ownership release")
         return ""
     }
-    return register_cleanup_for(st, pos, ty, value, "", id)
-}
-
-fn emit_using_cleanup(st: CompilerState, pos: i64, binding: i64) {
-    let record = register_resource_cleanup(st, pos, var_type(st, binding), var_kir_value(st, binding),
-        cleanup_place_name(st, binding))
-    if str_eq(record, "") { return }
-    svec_set(st.var_using_records, binding, record)
-    flow_defer_finish(st, flow_defer_start(st))
+    return register_cold_error_guard(st, pos, ty, value, id)
 }
 
 fn track_cold_error_guard(st: CompilerState, record: String, original: String) -> i64 {
@@ -303,14 +248,6 @@ fn emit_defer_callback(st: CompilerState, pos: i64, captures: i64, body: String,
         buf_push_str(initializers, f" {field}=(var {name})")
         buf_push_str(locals, f"LET {name} {kir} (field (var $env) {field} {i64_text(index)})\n")
         index += 1
-        let guard = using_record(st, binding)
-        if !str_eq(guard, "") {
-            let field = f"capture{i64_text(index)}"
-            buf_push_str(fields, f" {field}:i64")
-            buf_push_str(initializers, f" {field}=(var {guard})")
-            buf_push_str(locals, f"LET {guard} i64 (field (var $env) {field} {i64_text(index)})\n")
-            index += 1
-        }
         i += 1
     }
     let mut entry = f"FN {callback} void $record:i64 $reason:i32\n"
@@ -372,7 +309,7 @@ fn enable_unwind_defers(st: CompilerState) {
     while pos < ivec_len(st.tok_kinds) {
         if ivec_get(st.tok_kinds, pos) == TOK_IDENT {
             let word = token_text(st, pos)
-            if str_eq(word, "errdefer") || (str_eq(word, "using") && str_eq(token_text(st, pos + 1), "let")) ||
+            if str_eq(word, "errdefer") ||
                 isolate_call_prefix(st, pos) > 0 ||
                 (str_eq(word, "with") && ivec_get(st.tok_kinds, pos + 1) == TOK_LPAREN &&
                  str_eq(token_text(st, pos + 2), "err") && ivec_get(st.tok_kinds, pos + 3) == TOK_COLON) {
