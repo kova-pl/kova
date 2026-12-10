@@ -61,6 +61,7 @@ int64_t keel_tcp_send_bytes(int64_t fd, const char* data, int64_t len);
 void keel_tcp_close(int64_t fd);
 uint64_t keel_monotonic_now_ns(void);
 const char* keel_http_wire_tail(const char* text, int64_t start);
+int64_t keel_net_dns_burst_for_test(void);
 
 #define REQUEST_HEAD "POST / HTTP/1.1\r\nHost: localhost\r\n"
 #define CHUNKED_REQUEST REQUEST_HEAD "Transfer-Encoding: Chunked\r\n\r\n" \
@@ -907,6 +908,7 @@ static void test_prepared_tls(const certs_t* certs) {
 }
 
 int main(void) {
+    require(keel_net_dns_burst_for_test() == 256, "complete all 256 queued DNS requests");
     test_pipelined(chunked);
     test_fragmented_pipeline();
     test_rejection();
