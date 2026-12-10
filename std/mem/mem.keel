@@ -72,6 +72,10 @@ impl ArenaMgr {
     pub fn live(self) -> i64 {
         return unsafe { keel_arena_live(self.handle) }
     }
+
+    pub fn limit_bytes(self) -> i64 {
+        return island_arena_budget(self.handle)
+    }
 }
 
 // Borrows the current arena for lexical code that joins all its workers.
@@ -204,10 +208,10 @@ pub enum IslandCreateErr {
     OutOfMemory,
 }
 
-// The runtime owns modal backing through freeze, import and adoption. Transfer
-// an exclusively owned manager's budget before constructing that native arena.
+// The runtime owns modal backing through freeze, import and adoption. A
+// caller-owned manager supplies the budget for a separate native arena.
 pub trait IslandManager {
-    fn into_island_budget(move self) -> i64
+    fn island_budget(self) -> i64
 }
 
 // Prefixes of keel_island_t and keel_chunk_mgr_t in rt_mem.h. The compiler
@@ -246,10 +250,8 @@ fn island_backing_stats(manager: i64) -> IslandBackingStats {
 }
 
 impl IslandManager for ArenaMgr {
-    pub fn into_island_budget(move self) -> i64 {
-        let budget = island_arena_budget(self.handle)
-        unsafe { self.destroy() }
-        return budget
+    pub fn island_budget(self) -> i64 {
+        return self.limit_bytes()
     }
 }
 
@@ -267,18 +269,26 @@ pub struct FrozenIsland[Root] {
 }
 
 impl[Root, Mgr: IslandManager] MutIsland[Root, Mgr] {
-    /// Consumes the supplied manager and gives its allocation budget to the
-    /// modal arena. Use a dedicated manager with no outstanding allocations.
-    pub fn create(move mgr: Mgr, value: Root) -> MutIsland[Root, Mgr] {
-        return MutIsland[Root, Mgr].try_create(move mgr, value) catch {
+    /// Creates an island with the manager's configured limit. The caller owns
+    /// the manager and remains responsible for destroying it.
+    pub fn create(mgr: Mgr, value: Root) -> MutIsland[Root, Mgr] {
+        return MutIsland[Root, Mgr].create_with_budget(mgr.island_budget(), value)
+    }
+
+    /// The caller owns the manager on both success and failure.
+    pub fn try_create(mgr: Mgr, value: Root) -> Result[MutIsland[Root, Mgr], IslandCreateErr] {
+        return MutIsland[Root, Mgr].try_create_with_budget(mgr.island_budget(), value)
+    }
+
+    /// Creates an island directly from a byte budget.
+    pub fn create_with_budget(budget: i64, value: Root) -> MutIsland[Root, Mgr] {
+        return MutIsland[Root, Mgr].try_create_with_budget(budget, value) catch {
             assert_msg(false, "island root allocation failed")
             MutIsland[Root, Mgr] { handle: unsafe { ptr.from_addr[*mut void](0) }, mgr_handle: 0 }
         }
     }
 
-    /// The manager is consumed even when the root cannot be allocated.
-    pub fn try_create(move mgr: Mgr, value: Root) -> Result[MutIsland[Root, Mgr], IslandCreateErr] {
-        let budget = (move mgr).into_island_budget()
+    pub fn try_create_with_budget(budget: i64, value: Root) -> Result[MutIsland[Root, Mgr], IslandCreateErr] {
         if budget <= 0 || sizeof[Root]() > budget { return Err(IslandCreateErr.BudgetExceeded) }
 
         let handle = unsafe { keel_island_create(budget) }
@@ -501,10 +511,8 @@ impl QuotaArenaMgr {
 }
 
 impl IslandManager for QuotaArenaMgr {
-    pub fn into_island_budget(move self) -> i64 {
-        let budget = self.limit_bytes()
-        unsafe { self.destroy() }
-        return budget
+    pub fn island_budget(self) -> i64 {
+        return self.limit_bytes()
     }
 }
 
@@ -721,11 +729,9 @@ impl PoolMgr {
 }
 
 impl IslandManager for PoolMgr {
-    pub fn into_island_budget(move self) -> i64 {
+    pub fn island_budget(self) -> i64 {
         let state = pool_state(self.state.raw())
-        let budget = state.slot_size * state.slot_count
-        unsafe { self.destroy() }
-        return budget
+        return state.slot_size * state.slot_count
     }
 }
 
@@ -867,11 +873,9 @@ impl BudgetArenaMgr {
 }
 
 impl IslandManager for BudgetArenaMgr {
-    pub fn into_island_budget(move self) -> i64 {
+    pub fn island_budget(self) -> i64 {
         let state = unsafe { ptr_load[BudgetArenaState](self.state.raw(), 0) }
-        let budget = state.backing.limit_bytes()
-        unsafe { self.destroy() }
-        return budget
+        return state.backing.limit_bytes()
     }
 }
 
@@ -977,11 +981,9 @@ impl GenPool64Mgr {
 }
 
 impl IslandManager for GenPool64Mgr {
-    pub fn into_island_budget(move self) -> i64 {
+    pub fn island_budget(self) -> i64 {
         let state = unsafe { ptr_load[GenPool64State](self.state.raw(), 0) }
-        let budget = state.end_slot_addr - state.aligned_base
-        unsafe { self.destroy() }
-        return budget
+        return state.end_slot_addr - state.aligned_base
     }
 }
 

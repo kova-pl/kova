@@ -3,7 +3,7 @@
 package tests.conformance.rt_mem_modal_mt_stress
 
 import rt.atomic.{atomic_fetch_add_u64, atomic_load_u64, atomic_store_u64}
-import std.mem.{ArenaMgr, BufferBuilder, FrozenIsland, MutIsland, SharedBuffer, __alloc_state, __free_state}
+import std.mem.{ArenaMgr, BufferBuilder, FrozenIsland, MutIsland, QuotaArenaMgr, SharedBuffer, __alloc_state, __free_state}
 import std.mem.frozen_version_slot.{FrozenVersionSlot, FrozenVersionSlotRef, VersionSlotValue}
 import std.task.{TaskMgr, cancel_current, is_cancelled, monotonic_now_ns, worker_index}
 
@@ -242,7 +242,7 @@ fn exercise_scalar_workers() -> i64 {
         let _ = (move buffer).release()
         return 4
     }
-    let island = MutIsland[i64, ArenaMgr].create(ArenaMgr.create(65536), 123).freeze()
+    let island = MutIsland[i64, ArenaMgr].create_with_budget(65536, 123).freeze()
     let raw = __alloc_state(40)
     assert(raw != 0)
     defer __free_state(raw)
@@ -387,9 +387,8 @@ extern "C" fn keel_mem_cell_alloc(size: i64, align: i64) -> *mut void
 impl OwnedPayload for FrozenIsland[OwnedRoot] {
     @io
     pub fn allocate(marker: u8) -> Result[FrozenIsland[OwnedRoot], BackingErr] {
-        let Some(arena) = ArenaMgr.try_create(BACKING_BYTES) else { return Err(BackingErr.AllocationFailed) }
         let initial = OwnedRoot { marker: marker, first_chunk: 0, second_chunk: 0 }
-        let island = MutIsland[OwnedRoot, ArenaMgr].try_create(arena, initial) catch {
+        let island = MutIsland[OwnedRoot, ArenaMgr].try_create_with_budget(BACKING_BYTES, initial) catch {
             return Err(BackingErr.AllocationFailed)
         }
         island.with_mut(|root: ref mut OwnedRoot| -> void {
@@ -727,12 +726,12 @@ fn test_owned_islands() -> void {
     let before = native_backings()
     assert_eq(before.0, 0)
     assert_eq(before.1, 0)
-    assert(match MutIsland[i64, ArenaMgr].try_create(ArenaMgr.create(1), 42) {
+    assert(match MutIsland[i64, ArenaMgr].try_create_with_budget(1, 42) {
         Ok(move unexpected) => { unexpected.destroy(); false },
         Err(.BudgetExceeded) => true,
         Err(_) => false,
     })
-    assert(match MutIsland[i64, ArenaMgr].try_create(ArenaMgr.create(8), 42) {
+    assert(match MutIsland[i64, ArenaMgr].try_create_with_budget(8, 42) {
         Ok(move unexpected) => { unexpected.destroy(); false },
         Err(.OutOfMemory) => true,
         Err(_) => false,
@@ -747,9 +746,43 @@ fn test_owned_islands() -> void {
     assert_eq(after_workers.1, 0)
 }
 
+@test("island creation preserves caller-owned arena aliases")
+fn test_island_manager_aliases() -> void {
+    for limit in [1, 65536] {
+        let arena = ArenaMgr.create(limit)
+        let arena_alias = arena
+        defer arena_alias.destroy()
+        assert_msg(match MutIsland[i64, ArenaMgr].try_create(arena, 42) {
+            Ok(move island) => {
+                let root = island.root()
+                island.destroy()
+                limit == 65536 && root == 42
+            },
+            Err(.BudgetExceeded) => limit == 1,
+            Err(_) => false,
+        }, "unexpected island result for ArenaMgr")
+        assert_msg(arena_alias.limit_bytes() == limit, "ArenaMgr alias lost its configured limit")
+
+        let quota = QuotaArenaMgr.create(limit)
+        let quota_alias = quota
+        defer unsafe { quota_alias.destroy() }
+        assert_msg(match MutIsland[i64, QuotaArenaMgr].try_create(quota, 42) {
+            Ok(move island) => {
+                let root = island.root()
+                island.destroy()
+                limit == 65536 && root == 42
+            },
+            Err(.BudgetExceeded) => limit == 1,
+            Err(_) => false,
+        }, "unexpected island result for QuotaArenaMgr")
+        assert_msg(quota_alias.limit_bytes() == limit, "QuotaArenaMgr alias lost its configured limit")
+    }
+}
+
 fn main() -> i64 {
     test_scalar_workers()
     test_owned_slabs()
     test_owned_islands()
+    test_island_manager_aliases()
     return 0
 }
