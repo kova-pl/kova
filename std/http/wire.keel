@@ -4,7 +4,7 @@ package std.http
 
 import std.bytes.{Bytes}
 import std.io.{Reader, Writer, IoErr}
-import std.mem.{ArenaMgr, UnsafeCell}
+import std.mem.{ArenaMgr}
 import std.fmt.{fmt_hex_lower}
 import std.net
 import std.tls
@@ -307,16 +307,11 @@ impl Reader for HttpBodyReader {
     }
 }
 
-struct HttpBodyWriterState {
-    remaining: i64,
-    done: bool,
-}
-
 pub struct HttpBodyWriter {
     socket: HttpSocket,
-    // Writer helpers copy values. Keep budget and completion shared by every
-    // copy in the creating memory scope, just like the underlying connection.
-    state: UnsafeCell[HttpBodyWriterState],
+    // Budget and completion live on the connection, independent of the
+    // creating arena. The generation retires copies from earlier exchanges.
+    generation: u64,
     keep: bool,
     head_only: bool,
     response_status: i64,
@@ -326,36 +321,27 @@ impl HttpBodyWriter {
     fn open(socket: HttpSocket, keep: bool, head_only: bool, response_status: i64) -> HttpBodyWriter {
         return HttpBodyWriter {
             socket: socket,
-            state: UnsafeCell[HttpBodyWriterState].create(HttpBodyWriterState {
-                remaining: socket.limits.body_bytes, done: false,
-            }),
+            generation: unsafe { keel_http_wire_writer_begin(socket.handle.raw(), socket.limits.body_bytes) },
             keep: keep, head_only: head_only, response_status: response_status,
         }
     }
 
     pub fn write_chunk(mut self, block: Bytes) -> Result[void, HttpErr] {
-        let mut state = self.state.get()
-        if state.done { return Err(HttpErr.Malformed) }
         let size = block.len()
-        if size == 0 || self.head_only { return Ok(void) }
-        if size > state.remaining {
-            state.done = true
-            self.state.set(state)
-            self.socket.disconnect()
-            return Err(HttpErr.MessageTooLarge)
+        let status = unsafe { keel_http_wire_writer_take(self.socket.handle.raw(), self.generation,
+            if self.head_only { 0 } else { size }) }
+        if status < 0 {
+            if status == -3 { self.socket.disconnect() }
+            return Err(http_wire_error(builtin.to[i64](status)))
         }
+        if size == 0 || self.head_only { return Ok(void) }
         try self.socket.send_spans(fmt_hex_lower(size) + "\r\n", http_bytes_address(block), size)
         try self.socket.send_text("\r\n")
-        state.remaining -= size
-        self.state.set(state)
         return Ok(void)
     }
 
     pub fn finish(mut self) -> Result[void, HttpErr] {
-        let mut state = self.state.get()
-        if state.done { return Ok(void) }
-        state.done = true
-        self.state.set(state)
+        if unsafe { keel_http_wire_writer_finish(self.socket.handle.raw(), self.generation) } == 0 { return Ok(void) }
         if !self.head_only { try self.socket.send_text("0\r\n\r\n") }
         if self.response_status != 0 { self.socket.finish_response(self.keep, self.response_status) }
         return Ok(void)

@@ -58,6 +58,9 @@ typedef struct {
     int64_t tls;
     http_peer_t* peer;
     int64_t flags;
+    uint64_t writer_generation;
+    int64_t writer_remaining;
+    bool writer_done;
     uint64_t header_ns;
     uint64_t idle_ns;
     uint64_t scan_deadline;
@@ -537,6 +540,35 @@ int64_t keel_http_wire_flags(int64_t handle) {
 void keel_http_wire_set_flags(int64_t handle, int64_t flags) {
     http_wire_t* wire = wire_handle(handle);
     wire->flags = flags;
+}
+
+uint64_t keel_http_wire_writer_begin(int64_t handle, int64_t limit) {
+    http_wire_t* wire = wire_handle(handle);
+    if (!wire) return 0;
+    ++wire->writer_generation;
+    wire->writer_remaining = limit;
+    wire->writer_done = false;
+    return wire->writer_generation;
+}
+
+int32_t keel_http_wire_writer_take(int64_t handle, uint64_t generation, int64_t size) {
+    http_wire_t* wire = wire_handle(handle);
+    if (!wire || wire->writer_generation != generation || wire->writer_done || size < 0)
+        return KEEL_HTTP_MALFORMED;
+    if (size == 0) return 0;
+    if (size > wire->writer_remaining) {
+        wire->writer_done = true;
+        return KEEL_HTTP_TOO_LARGE;
+    }
+    wire->writer_remaining -= size;
+    return 0;
+}
+
+int32_t keel_http_wire_writer_finish(int64_t handle, uint64_t generation) {
+    http_wire_t* wire = wire_handle(handle);
+    if (!wire || wire->writer_generation != generation || wire->writer_done) return 0;
+    wire->writer_done = true;
+    return 1;
 }
 
 int32_t keel_http_wire_error(int64_t handle) {
