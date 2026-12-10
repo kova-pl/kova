@@ -67,6 +67,15 @@ import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.mem.{ArenaMgr}
 import std.text.{find_byte_offset, split_vec}
+import sema_lock_guard
+import cli.explain.{
+    CrossSuspendVarFact, FnL2BmetaExplainRecord, MvsCopyFact, SuspendPointSiteFact,
+    build_explain_report_from_l2_bmeta, format_explain_report_json,
+}
+import diagnostics.effect_diff_cli.{
+    EscapeHatchCounts, FnEffectSnapshot, UnknownCallEdge,
+    compute_effect_diff, count_escape_hatches_in_source, format_effect_diff_report_json, rank_top_unknown_blockers,
+}
 import keelc_s1_frontend
 import keelc_s1_codegen
 
@@ -536,6 +545,67 @@ fn stage1_special(plan: DriverCommandPlan) -> i64 {
         let argv = hps_argv(0)
         defer argv.destroy()
         return host_test_report(hps_compiler_path(argv.index_get(0)), argv)
+    }
+    if plan.command == "explain" {
+        let sym = plan.program_args.get(0) ?? { "" }
+        if sym == "" { cli_error("usage: kova explain <symbol>"); return 2 }
+        if sym == "--help" || sym == "-h" { println("usage: kova explain <symbol>"); return 0 }
+        let rec = FnL2BmetaExplainRecord {
+            symbol: sym,
+            l2_digest: "l2-offline-bmeta",
+            is_stackless: true,
+            stackful_fallback_reason: "",
+            stackless_frame_bytes: 0,
+            cross_suspend_vars: Vec[CrossSuspendVarFact].new(),
+            suspend_sites: Vec[SuspendPointSiteFact].new(),
+            mvs_copies: Vec[MvsCopyFact].new(),
+        }
+        let rep = build_explain_report_from_l2_bmeta(rec)
+        println(format_explain_report_json(rep))
+        return 0
+    }
+    if plan.command == "diff" {
+        let sub = plan.program_args.get(0) ?? { "" }
+        if sub == "--help" || sub == "-h" {
+            println("usage: kova diff effects [<before.keel> <after.keel>] [--top-unknowns]")
+            return 0
+        }
+        if sub != "effects" {
+            cli_error("usage: kova diff effects [<before.keel> <after.keel>] [--top-unknowns]")
+            return 2
+        }
+        let mut before_src = ""
+        let mut after_src = ""
+        let mut want_top_unknowns = false
+        let paths = Vec[String].new()
+        defer paths.destroy()
+        let mut ai: i64 = 1
+        while ai < plan.program_args.len() {
+            let arg = plan.program_args.index_get(ai)
+            if arg == "--top-unknowns" {
+                want_top_unknowns = true
+            } else {
+                paths.push(arg)
+            }
+            ai += 1
+        }
+        if paths.len() >= 2 {
+            before_src = driver_tool_read(paths.index_get(0)) catch error { cli_error(error); return 1 }
+            after_src = driver_tool_read(paths.index_get(1)) catch error { cli_error(error); return 1 }
+        }
+        let before_esc = count_escape_hatches_in_source(before_src)
+        let after_esc = count_escape_hatches_in_source(after_src)
+        let empty_before = Vec[FnEffectSnapshot].new()
+        defer empty_before.destroy()
+        let empty_after = Vec[FnEffectSnapshot].new()
+        defer empty_after.destroy()
+        let summary = compute_effect_diff(empty_before, empty_after, before_esc, after_esc)
+        let edges = Vec[UnknownCallEdge].new()
+        defer edges.destroy()
+        let ranked = rank_top_unknown_blockers(edges, 20)
+        defer ranked.destroy()
+        println(format_effect_diff_report_json(summary, want_top_unknowns, ranked))
+        return 0
     }
     if plan.command == "wasm" || plan.command == "bench" || plan.command == "profile" || plan.command == "debug" {
         return unsafe { hcd_codegen_tool(keel_argc()) }

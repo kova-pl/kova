@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import importlib.util
 import pathlib
+import sys
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -17,7 +18,6 @@ def _load_module(name: str, rel_path: str):
     spec = importlib.util.spec_from_file_location(name, ROOT / rel_path)
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
-    import sys
     sys.modules[name] = mod
     spec.loader.exec_module(mod)
     return mod
@@ -29,14 +29,18 @@ class TestV05xObsEffectExtensions13(unittest.TestCase):
         sc = (ROOT / "compiler/state_core.keel").read_text()
         sema_lg = (ROOT / "compiler/sema_lock_guard.keel").read_text()
         locks = (ROOT / "std/sync/locks.keel").read_text()
+        sync_lg = (ROOT / "std/sync/sync_lock_guard.keel").read_text()
 
         self.assertIn('"sync_lock_guard"', ann)
         self.assertIn("DECL_SYNC_LOCK_GUARD", sc)
         self.assertIn("check_live_sync_lock_guards", sc)
+        self.assertIn("suspend chain: ", sc)
         self.assertIn('"E0975"', sc)
         self.assertIn("lock_guard_exit_block", sema_lg)
         self.assertIn("lock_guard_explicit_release", sema_lg)
-        self.assertIn("@sync_lock_guard", locks)
+        self.assertIn("pub fn unlock(move self)", locks)
+        self.assertIn("@sync_lock_guard", sync_lg)
+        self.assertIn("pub fn unlock(move self)", sync_lg)
         # Ensure research-only annotations are never leaked prematurely into production compiler
         self.assertNotIn('"no_block"', ann)
         self.assertNotIn('"no_panic"', ann)
@@ -62,6 +66,7 @@ class TestV05xObsEffectExtensions13(unittest.TestCase):
 
         self.assertIn("@repr(.transparent)\npub struct ClockCap", caps)
         self.assertIn("@repr(.transparent)\npub struct RngCap", caps)
+        self.assertIn('@no_alloc\n@no_suspend\nextern "C" fn keel_sim_cap_clock_now_ns', caps)
         self.assertIn("check_scalar_invariant_oob", caps)
         self.assertIn("keel_sim_cap_clock_now_ns", dbg)
         self.assertIn("keel_sim_cap_rng_next_u64", dbg)
@@ -76,18 +81,22 @@ class TestV05xObsEffectExtensions13(unittest.TestCase):
         self.assertIn("err_breadcrumbs_record_site", werr)
         self.assertNotIn("import std.", werr)
 
-    def test_05_c_unknown_escape_hatch_diff_and_c_explain_bmeta(self) -> None:
+    def test_05_c_unknown_escape_hatch_diff_and_c_explain_bmeta_cli_dispatch(self) -> None:
         ediff = (ROOT / "compiler/diagnostics/effect_diff_cli.keel").read_text()
         expl = (ROOT / "compiler/cli/explain.keel").read_text()
         dcli = (ROOT / "compiler/driver_cli.keel").read_text()
+        s1_drv = (ROOT / "compiler/keelc_s1_driver.keel").read_text()
 
         self.assertIn("--top-unknowns", ediff)
         self.assertIn("lossy_to", ediff)
         self.assertIn("wrapping_", ediff)
         self.assertIn("rank_top_unknown_blockers", ediff)
+        self.assertIn("format_effect_diff_report_json", ediff)
         self.assertIn("build_explain_report_from_l2_bmeta", expl)
         self.assertIn("MVS_IMPLICIT_COPY_WARN_BYTES: i64 = 256", expl)
         self.assertIn('"explain"', dcli)
+        self.assertIn('plan.command == "explain"', s1_drv)
+        self.assertIn('plan.command == "diff"', s1_drv)
 
     def test_06_r_boot_r_spin_r_frag_r_holder_s_subbucket_s_netslow_s_digest(self) -> None:
         obs_h = (ROOT / "runtime/abi/include/keel/runtime/rt_obs_stub.h").read_text()
@@ -97,13 +106,16 @@ class TestV05xObsEffectExtensions13(unittest.TestCase):
         insp_k = (ROOT / "cmd/kova_inspect/main.keel").read_text()
         insp_c = (ROOT / "cmd/kova_inspect/kova_inspect_linux.c").read_text()
 
-        self.assertIn('sizeof(keel_boot_contract_header_v1_t) == 512', obs_h)
-        self.assertIn('sizeof(keel_carrier_heartbeat_128b_t) == 128', obs_h)
+        self.assertIn("sizeof(keel_boot_contract_header_v1_t) == 512", obs_h)
+        self.assertIn("sizeof(keel_carrier_heartbeat_128b_t) == 128", obs_h)
+        self.assertIn("keel_carrier_hb128_publish_tasks_relaxed", obs_h)
         self.assertIn("allocator_fragmentation_bytes", obs_h)
-        self.assertIn('sizeof(keel_mutex_holder64_t) == 64', sync_h)
+        self.assertIn("sizeof(keel_mutex_holder64_t) == 64", sync_h)
         self.assertIn("FOREIGN_SUB_BUCKET_COUNT: u8 = 16", fl)
+        self.assertIn("pub fn register_foreign(mut self", fl)
         self.assertIn("unattributed_offheap_gap_bytes", fl)
         self.assertIn("NET_DIAG_CLASS_KEEPALIVE_LATE_FIN_RACE", ns)
+        self.assertIn("keel_net_probe_tcp_info_pack_a", ns)
         self.assertIn("CompletenessContractV1", insp_k)
         self.assertIn("PROT_READ", insp_c)
 
@@ -143,7 +155,7 @@ class TestV05xObsEffectExtensions13(unittest.TestCase):
         self.assertGreater(bench["trap3_rholder"]["speedup_ratio"], 1.10)
 
         # Trap 4: S-NetSlow 0 fast-path getsockopt beats per-IO getsockopt & captures real EOF TCP_INFO
-        self.assertGreater(bench["trap4_snetslow"]["throughput_gain_ratio"], 1.05)
+        self.assertGreater(bench["trap4_snetslow"]["throughput_gain_ratio"], 1.08)
         self.assertGreater(bench["trap4_snetslow"]["captured_local_port"], 0)
 
         # Wave A.5 live cross-process PROT_READ postmortem slices

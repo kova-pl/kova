@@ -498,6 +498,10 @@ typedef struct keel_carrier_heartbeat_128b {
     uint8_t pad_to_128[128 - 64];
 } keel_carrier_heartbeat_128b_t;
 _Static_assert(sizeof(keel_carrier_heartbeat_128b_t) == 128, "CarrierHeartbeatSlot must be 128B");
+static inline void keel_carrier_hb128_publish_tasks_relaxed(
+    keel_carrier_heartbeat_128b_t *slot, uint64_t local_tasks_polled) {
+    __atomic_store_n((uint64_t *)&slot->tasks_polled_total, local_tasks_polled, __ATOMIC_RELAXED);
+}
 
 typedef struct keel_obs_shm_event64 {
     uint64_t seq;

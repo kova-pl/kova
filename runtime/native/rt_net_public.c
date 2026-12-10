@@ -617,3 +617,27 @@ int32_t keel_net_capture_tcp_slowpath_info(int64_t fd, uint32_t trigger_kind, in
 #endif
     return -1;
 }
+
+static _Thread_local uint64_t g_tls_tcp_slow_pack_b = 0u;
+static _Thread_local uint64_t g_tls_tcp_slow_pack_c = 0u;
+
+__attribute__((cold, noinline))
+uint64_t keel_net_probe_tcp_info_pack_a(int64_t fd) {
+    keel_tcp_slowpath_info_abi_t info;
+    (void)keel_net_capture_tcp_slowpath_info(fd, 0u, 0, 0u, 0u, (int64_t)(intptr_t)&info);
+    g_tls_tcp_slow_pack_b = ((uint64_t)info.rttvar_us) | (((uint64_t)info.snd_cwnd) << 32);
+    g_tls_tcp_slow_pack_c = ((uint64_t)info.total_retrans) | (((uint64_t)info.lost_packets) << 32);
+    return ((uint64_t)(info.tcp_state & 0xFFu)) |
+           (((uint64_t)(info.local_port & 0xFFFFu)) << 8) |
+           (((uint64_t)info.rtt_us) << 32);
+}
+
+__attribute__((cold, noinline))
+uint64_t keel_net_probe_tcp_info_pack_b(void) {
+    return g_tls_tcp_slow_pack_b;
+}
+
+__attribute__((cold, noinline))
+uint64_t keel_net_probe_tcp_info_pack_c(void) {
+    return g_tls_tcp_slow_pack_c;
+}

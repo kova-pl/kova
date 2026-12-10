@@ -983,6 +983,16 @@ fn binding_moved_in_flow(st: CompilerState, binding: i64) -> bool {
     return false
 }
 
+fn is_sync_lock_guard_entry(st: CompilerState, entry: i64) -> bool {
+    if entry == 0 { return false }
+    if has_decl_flag(ivec_get(entry, 7), DECL_SYNC_LOCK_GUARD) { return true }
+    let g_ty: String = svec_get(ivec_get(entry, 4), 0)
+    if str_eq(g_ty, "SyncMutexGuard") || str_eq(g_ty, "SyncRwLockWriteGuard") {
+        return str_eq(package_name(st, ivec_get(entry, 0)), "std.sync")
+    }
+    return false
+}
+
 fn check_live_sync_lock_guards(st: CompilerState, pos: i64, callee_name: String) {
     let mut i: i64 = read_state_cell(st.var_count) - 1
     while i >= 0 {
@@ -991,15 +1001,22 @@ fn check_live_sync_lock_guards(st: CompilerState, pos: i64, callee_name: String)
             let slot: i64 = ty - 19
             if slot < ivec_len(st.aggregates) {
                 let entry: i64 = ivec_get(st.aggregates, slot)
-                if entry != 0 && has_decl_flag(ivec_get(entry, 7), DECL_SYNC_LOCK_GUARD) {
+                if is_sync_lock_guard_entry(st, entry) {
                     let binding: i64 = ivec_get(st.var_positions, i)
                     if !binding_moved_in_flow(st, binding) {
                         let g_name: String = svec_get(st.var_names, i)
                         let g_ty: String = svec_get(ivec_get(entry, 4), 0)
+                        let fn_id: i64 = read_state_cell(st.current_fn_id)
+                        let caller_fn: String = if fn_id >= 0 && fn_id < svec_len(st.fn_names) {
+                            svec_get(st.fn_names, fn_id)
+                        } else {
+                            "<fn>"
+                        }
                         report_error_at(st, pos, "E0975",
                             "cannot call potentially suspending function `" + callee_name +
                             "` while `@sync_lock_guard` `" + g_name + "` (`" + g_ty +
-                            "`) is live in lexical scope; drop/unlock guard first or use cooperative `CoMutex`")
+                            "`) is live in lexical scope; suspend chain: " + caller_fn + " -> " + callee_name +
+                            "; drop/unlock guard first or use cooperative `CoMutex`")
                         return
                     }
                 }

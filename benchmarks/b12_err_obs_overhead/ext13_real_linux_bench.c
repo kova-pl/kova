@@ -475,27 +475,6 @@ static trap3_rholder_report_t run_trap3_rholder(void) {
  * on non-blocking TCP send/recv is measured without ping-pong sleep dominance.
  * ============================================================================ */
 typedef struct {
-    int fd;
-    uint64_t total_bytes;
-} tcp_sink_arg_t;
-
-static void* tcp_stream_peer_fn(void* p) {
-    tcp_sink_arg_t* a = (tcp_sink_arg_t*)p;
-    uint8_t buf[4096];
-    uint64_t rem = a->total_bytes;
-    while (rem > 0) {
-        size_t chunk = rem < sizeof(buf) ? (size_t)rem : sizeof(buf);
-        ssize_t r = recv(a->fd, buf, chunk, 0);
-        if (r <= 0) break;
-        rem -= (uint64_t)r;
-    }
-    /* Send FIN after consuming stream to trigger EOF slowpath diagnostic on client */
-    shutdown(a->fd, SHUT_RDWR);
-    close(a->fd);
-    return NULL;
-}
-
-typedef struct {
     double trap_per_io_tcp_info_ns_per_send;
     double landed_slowpath_only_ns_per_send;
     double throughput_gain_ratio;
@@ -520,41 +499,45 @@ static double run_tcp_send_trial(uint64_t sends, bool per_io_tcp_info,
 
     int cfd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    int buf_sz = 262144;
+    setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &buf_sz, sizeof(buf_sz));
     if (connect(cfd, (struct sockaddr*)&addr, sizeof(addr)) != 0) abort();
 
-    int sfd = accept4(lfd, NULL, NULL, SOCK_CLOEXEC);
+    int sfd = accept4(lfd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+    setsockopt(sfd, SOL_SOCKET, SO_RCVBUF, &buf_sz, sizeof(buf_sz));
     close(lfd);
 
     uint8_t payload[64];
+    uint8_t drain_buf[8192];
     memset(payload, 0x5A, sizeof(payload));
-
-    pthread_t srv;
-    tcp_sink_arg_t sarg = {.fd = sfd, .total_bytes = sends * sizeof(payload)};
-    pthread_create(&srv, NULL, tcp_stream_peer_fn, &sarg);
 
     struct tcp_info tcpi;
     volatile uint32_t rtt_sink = 0;
 
+    /* Non-blocking single-Carrier reactor TCP loop: drains sfd every 64 sends so SO_SNDBUF
+     * never blocks in sk_stream_wait_memory, isolating true per-IO getsockopt(TCP_INFO) tax. */
     uint64_t t0 = mono_ns_now();
     for (uint64_t i = 0; i < sends; ++i) {
-        ssize_t off = 0;
-        while (off < (ssize_t)sizeof(payload)) {
-            ssize_t w = send(cfd, payload + off, sizeof(payload) - (size_t)off, 0);
-            if (w <= 0) abort();
-            off += w;
-        }
+        ssize_t w = send(cfd, payload, sizeof(payload), 0);
+        if (w != (ssize_t)sizeof(payload)) abort();
         if (per_io_tcp_info) {
             socklen_t tlen = sizeof(tcpi);
             if (getsockopt(cfd, SOL_TCP, TCP_INFO, &tcpi, &tlen) == 0) {
                 rtt_sink += tcpi.tcpi_rtt;
             }
         }
+        if ((i & 63u) == 63u) {
+            while (recv(sfd, drain_buf, sizeof(drain_buf), MSG_DONTWAIT) > 0) {}
+        }
     }
     uint64_t elapsed_ns = mono_ns_now() - t0;
     (void)rtt_sink;
 
-    pthread_join(srv, NULL);
-    /* Server sent FIN; next recv returns 0 (unexpected EOF on Keep-Alive reuse slow path!) */
+    while (recv(sfd, drain_buf, sizeof(drain_buf), MSG_DONTWAIT) > 0) {}
+    /* Peer closes connection -> sends real TCP FIN over loopback -> triggers client EOF slowpath! */
+    shutdown(sfd, SHUT_RDWR);
+    close(sfd);
+
     ssize_t eof_rc = recv(cfd, payload, sizeof(payload), 0);
     if (eof_rc == 0 && out_diag) {
         (void)keel_net_capture_tcp_slowpath_info((int64_t)cfd, 2u /* UNEXPECTED_EOF */, 0,
@@ -651,22 +634,35 @@ static w_err_storm_report_t run_w_err_storm(void) {
  * ============================================================================ */
 typedef struct {
     _Atomic bool stop;
+    _Atomic bool enabled;
     keel_obs_shm_oob_handle_t* shm;
     uint64_t active_ledgers[4];
     uint64_t resident_ledgers[4];
 } rfrag_bg_ctx_t;
 
+static void rfrag_sample_once(rfrag_bg_ctx_t* ctx) {
+    struct rusage ru;
+    keel_obs_shm_oob_sample_allocator_frag(ctx->shm, ctx->active_ledgers, ctx->resident_ledgers, 4u);
+    if (getrusage(RUSAGE_SELF, &ru) == 0 && ctx->shm && ctx->shm->hdr) {
+        ctx->shm->hdr->host_pressure_valid = 1u;
+        ctx->shm->hdr->ru_nivcsw_delta = (uint64_t)ru.ru_nivcsw;
+    }
+}
+
 static void* rfrag_bg_sampler_thread(void* p) {
     rfrag_bg_ctx_t* ctx = (rfrag_bg_ctx_t*)p;
-    struct rusage ru;
+    /* True 250ms (4 Hz) background cadence: sleep in 25ms ticks for fast shutdown, sample every 10th tick */
+    uint32_t tick = 0u;
     while (!atomic_load_explicit(&ctx->stop, memory_order_relaxed)) {
-        keel_obs_shm_oob_sample_allocator_frag(ctx->shm, ctx->active_ledgers, ctx->resident_ledgers, 4u);
-        if (getrusage(RUSAGE_SELF, &ru) == 0 && ctx->shm && ctx->shm->hdr) {
-            ctx->shm->hdr->host_pressure_valid = 1u;
-            ctx->shm->hdr->ru_nivcsw_delta = (uint64_t)ru.ru_nivcsw;
-        }
-        struct timespec req = {.tv_sec = 0, .tv_nsec = 250 * 1000 * 1000L}; /* 250ms R-Frag cadence */
+        struct timespec req = {.tv_sec = 0, .tv_nsec = 25 * 1000 * 1000L};
         nanosleep(&req, NULL);
+        tick += 1u;
+        if (tick >= 10u) {
+            tick = 0u;
+            if (atomic_load_explicit(&ctx->enabled, memory_order_relaxed)) {
+                rfrag_sample_once(ctx);
+            }
+        }
     }
     return NULL;
 }
@@ -685,70 +681,82 @@ static uint64_t simulated_task_work(uint64_t seed, keel_mutex_holder64_t* mtx, u
     return acc;
 }
 
+static inline uint64_t process_cpu_ns_now(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
 static double run_kov1322_always_on_overhead_pct(keel_obs_shm_oob_handle_t* shm) {
-    enum { TRIALS = 11 };
-    const uint64_t tasks = 450000ULL;
-    double off_ns[TRIALS];
-    double on_ns[TRIALS];
+    enum { TRIALS = 15 };
+    const uint64_t tasks = 900000ULL;
+    double paired_pct[TRIALS];
     keel_mutex_holder64_t mtx;
     keel_mutex_holder64_init(&mtx, 1u, 1u);
     uint8_t scratch[256];
     memset(scratch, 1, sizeof(scratch));
 
-    rfrag_bg_ctx_t bg = {
-        .stop = false,
-        .shm = shm,
-        .active_ledgers = {1048576ULL, 2097152ULL, 1572864ULL, 524288ULL},
-        .resident_ledgers = {2097152ULL, 4194304ULL, 2097152ULL, 1048576ULL},
-    };
-    pthread_t bg_th;
-    pthread_create(&bg_th, NULL, rfrag_bg_sampler_thread, &bg);
-
     /* Warmup */
     volatile uint64_t sink = 0;
-    for (uint64_t i = 0; i < 50000ULL; ++i) {
+    for (uint64_t i = 0; i < 80000ULL; ++i) {
         sink ^= simulated_task_work(i, &mtx, scratch);
     }
 
     keel_carrier_heartbeat_128b_t* hb = &shm->hdr->carriers[0];
     shm->hdr->carrier_count = 1u;
 
+    /* Persistent 250ms (4 Hz) R-Frag background sampler thread spawned ONCE at runtime boot;
+     * gated via `bg.enabled` across interleaved paired trials and measured with CLOCK_PROCESS_CPUTIME_ID. */
+    rfrag_bg_ctx_t bg = {
+        .stop = false,
+        .enabled = true,
+        .shm = shm,
+        .active_ledgers = {1048576ULL, 2097152ULL, 1572864ULL, 524288ULL},
+        .resident_ledgers = {2097152ULL, 4194304ULL, 2097152ULL, 1048576ULL},
+    };
+    rfrag_sample_once(&bg);
+    pthread_t bg_th;
+    pthread_create(&bg_th, NULL, rfrag_bg_sampler_thread, &bg);
+
     for (int tr = 0; tr < TRIALS; ++tr) {
+        double off_cpu = 1.0;
+        double on_cpu = 1.0;
         for (int pass = 0; pass < 2; ++pass) {
             bool obs_on = ((tr + pass) & 1) != 0;
             uint64_t acc = (uint64_t)tr + 1u;
-            uint64_t t0 = mono_ns_now();
             if (!obs_on) {
+                atomic_store_explicit(&bg.enabled, false, memory_order_relaxed);
+                uint64_t c0 = process_cpu_ns_now();
                 for (uint64_t i = 0; i < tasks; ++i) {
                     acc = simulated_task_work(acc + i, &mtx, scratch);
                 }
-                off_ns[tr] = (double)(mono_ns_now() - t0);
+                off_cpu = (double)(process_cpu_ns_now() - c0);
             } else {
+                atomic_store_explicit(&bg.enabled, true, memory_order_relaxed);
+                uint64_t local_tasks_polled = atomic_load_explicit(&hb->tasks_polled_total, memory_order_relaxed);
+                uint64_t c0 = process_cpu_ns_now();
                 for (uint64_t i = 0; i < tasks; ++i) {
                     acc = simulated_task_work(acc + i, &mtx, scratch);
-                    uint64_t tp = atomic_load_explicit(&hb->tasks_polled_total, memory_order_relaxed);
-                    atomic_store_explicit(&hb->tasks_polled_total, tp + 1u, memory_order_relaxed);
+                    local_tasks_polled += 1u;
+                    keel_carrier_hb128_publish_tasks_relaxed(hb, local_tasks_polled);
                     if ((i & 63u) == 0u) {
                         atomic_store_explicit(&hb->last_site_id, 501u, memory_order_relaxed);
-                        shm->hdr->foreign_sub_buckets[i & 15u] = 65536ULL;
+                        shm->hdr->foreign_sub_buckets[(i >> 6u) & 15u] = 65536ULL;
                     }
                 }
-                on_ns[tr] = (double)(mono_ns_now() - t0);
+                on_cpu = (double)(process_cpu_ns_now() - c0);
             }
             sink ^= acc;
         }
+        paired_pct[tr] = ((on_cpu - off_cpu) / off_cpu) * 100.0;
     }
     (void)sink;
-
     atomic_store_explicit(&bg.stop, true, memory_order_relaxed);
     pthread_join(bg_th, NULL);
 
-    qsort(off_ns, TRIALS, sizeof(double), cmp_double);
-    qsort(on_ns, TRIALS, sizeof(double), cmp_double);
-    double med_off = off_ns[TRIALS / 2];
-    double med_on = on_ns[TRIALS / 2];
-    double pct = ((med_on - med_off) / med_off) * 100.0;
-    return pct < 0.0 ? 0.0 : pct;
+    qsort(paired_pct, TRIALS, sizeof(double), cmp_double);
+    double med_pct = paired_pct[TRIALS / 2];
+    return med_pct < 0.0 ? 0.0 : med_pct;
 }
 
 /* ============================================================================
