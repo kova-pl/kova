@@ -38,14 +38,30 @@ fn main() -> i64 { return if is_canceled() { 1 } else { 0 } }
 ])
 def test_annotated_symbols(kova, source_text):
     kova.source("library.keel", """package library
-@internal pub fn hidden() -> i64 { return 1 }
-@internal pub fn hidden_generic[T](x: T) -> T { return x }
-@internal pub type HiddenType = i64
+@internal
+pub fn hidden() -> i64 { return 1 }
+@internal
+pub fn hidden_generic[T](x: T) -> T { return x }
+@internal
+pub type HiddenType = i64
 
 pub struct Visible {}
 impl Visible {
-    @internal pub fn hidden_method() -> i64 { return 1 }
+    @internal
+    pub fn hidden_method() -> i64 { return 1 }
 }
 """)
     source = kova.source("consumer.keel", source_text + "\n")
+    assert {diagnostic["code"] for diagnostic in kova.diagnostics(source)} == {"E0925"}
+
+
+def test_metadata_preserves_internal_visibility(kova):
+    library = kova.source("library.keel", """package library
+@internal
+pub fn hidden() -> i64 { return 1 }
+""")
+    metadata = kova.run("check", "--emit-bmeta", library).stdout
+    (kova.directory / library).unlink()
+    (kova.directory / "library.bmeta").write_bytes(metadata)
+    source = kova.source("consumer.keel", "import library.{hidden}\nfn main() -> i64 { return 0 }\n")
     assert {diagnostic["code"] for diagnostic in kova.diagnostics(source)} == {"E0925"}

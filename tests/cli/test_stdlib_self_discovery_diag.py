@@ -14,7 +14,13 @@ from test_stdlib_internal_visibility import kova
     ("alloc", "mem"), ("arena", "mem"),
     ("string", "text"), ("str", "text"),
 ])
-def test_module_hints(kova, guess, module):
+def test_module_hints(kova, monkeypatch, guess, module):
+    if guess == "alloc":
+        # The source checkout still ships std.alloc. Test the hint when
+        # the selected standard library omits that low-level module.
+        std = kova.directory / "std"
+        std.mkdir()
+        monkeypatch.setenv("KOVA_STD_DIR", str(std))
     source = kova.source("discovery.keel", f"import std.{guess}\nfn main() -> i64 {{ return 0 }}\n")
     assert_agent(kova, source, "E0151", f"cannot resolve imported module `std.{guess}`", f"Try `std.{module}`")
 
