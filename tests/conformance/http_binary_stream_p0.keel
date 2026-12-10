@@ -256,6 +256,48 @@ fn test_writer_completion_after_arena_destroy() {
     assert_msg(writer_completion_after_arena_destroy().is_ok(), "writer completion and later exchange")
 }
 
+fn writer_after_connection_close() -> Result[void, HttpErr] {
+    let mut listener = tcp_listen_loopback() catch error { return Err(HttpErr.Network(error)) }
+    defer listener.close()
+    let stream = tcp_connect_loopback(listener.port) catch error { return Err(HttpErr.Network(error)) }
+    let conn = HttpKeepAliveConn.from_stream(stream)
+    defer conn.close()
+    let mut peer = listener.accept() catch error { return Err(HttpErr.Network(error)) }
+    defer peer.close()
+    let response = HttpResponse.ok("")
+    defer response.body.destroy()
+    let payload = try binary_block(3)
+    defer payload.destroy()
+    let empty = try binary_block(0)
+    defer empty.destroy()
+
+    let arena = ArenaMgr.create(65536)
+    let result = with (mem: arena) { conn.begin_chunked(response, false) }
+    arena.destroy()
+    let mut writer = try result
+    let mut stale = writer
+    let mut stale_finish_first = writer
+    try writer.write_chunk(payload)
+    try writer.finish()
+    conn.close()
+
+    // The completed value and both unfinished copies outlive all wire storage.
+    try writer.finish()
+    assert(match writer.write_chunk(payload) { Err(HttpErr.Malformed) => true, _ => false })
+    assert(match stale.write_chunk(payload) { Err(HttpErr.Malformed) => true, _ => false })
+    assert(match stale.write_chunk(empty) { Err(HttpErr.Malformed) => true, _ => false })
+    try stale.finish()
+    try stale.finish()
+    try stale_finish_first.finish()
+    assert(match stale_finish_first.write_chunk(payload) { Err(HttpErr.Malformed) => true, _ => false })
+    return Ok(void)
+}
+
+@test("HTTP writer copies safely reject use after arena destruction and connection close")
+fn test_writer_after_connection_close() {
+    assert_msg(writer_after_connection_close().is_ok(), "stale writer after connection close")
+}
+
 fn serve_streams(server: HttpServer, block: Bytes, request_started: Completion,
     response_started: Completion, first_event: Completion) -> Result[void, HttpErr] {
     let conn = try server.accept_conn()

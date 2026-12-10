@@ -266,6 +266,66 @@ static void close_peers(const peers_t* peers) {
     keel_tcp_close(peers->listener);
 }
 
+static void expect_closed_writer(int64_t wire, uint64_t generation) {
+    require(keel_http_wire_writer_begin(wire, 4) == 0, "closed wire cannot start a writer");
+    require(keel_http_wire_writer_take(wire, generation, 0) == KEEL_HTTP_MALFORMED,
+            "stale writer rejects even an empty chunk");
+    require(keel_http_wire_writer_take(wire, generation, 1) == KEEL_HTTP_MALFORMED,
+            "stale writer rejects a payload chunk");
+    require(keel_http_wire_writer_finish(wire, generation) == 0,
+            "stale writer completion is harmless");
+}
+
+static void test_writer_after_wire_destroy(void) {
+    const int64_t handles = keel_rt_audit_live_handles();
+    const int64_t bytes = keel_rt_audit_live_bytes();
+    peers_t peers = open_peers();
+    const int64_t wire = open_wire(&peers.server, 0);
+    const uint64_t generation = keel_http_wire_writer_begin(wire, 4);
+    require(generation != 0, "start writer before destroying wire");
+    require(keel_http_wire_writer_take(wire, generation, 3) == 0, "spend live writer budget");
+    require(keel_http_wire_writer_finish(wire, generation) == 1, "finish writer before close");
+    keel_http_wire_destroy(wire);
+    expect_closed_writer(wire, generation);
+    require(!keel_http_wire_opened(wire) && keel_http_wire_flags(wire) == -1,
+            "destroyed wire is closed");
+    require(strcmp(keel_http_wire_host(wire), "") == 0, "destroyed wire has no borrowed host");
+    require(!keel_http_wire_claim(wire) && !keel_http_wire_can_keep_alive(wire) &&
+            !keel_http_wire_complete(wire), "destroyed wire rejects keep-alive gates");
+    require(keel_http_wire_send(wire, "x", 1) == KEEL_HTTP_IO_FAILED,
+            "destroyed wire rejects transport writes");
+    keel_http_wire_set_flags(wire, 7);
+    keel_http_wire_timeouts(wire, second, second);
+    keel_http_wire_scan_fail(wire, KEEL_HTTP_MALFORMED);
+    keel_http_wire_disconnect(wire);
+    keel_http_wire_destroy(wire);
+    close_peers(&peers);
+
+    // Cross registry bucket reuse as well as allocator address reuse. A stale
+    // ID must never resolve to a replacement, even with the same generation.
+    for (int i = 0; i < 512; ++i) {
+        peers = open_peers();
+        const int64_t replacement = open_wire(&peers.server, 0);
+        require(replacement != wire, "wire IDs are never reused");
+        const uint64_t current = keel_http_wire_writer_begin(replacement, 4);
+        require(current == generation, "replacement has the same writer generation");
+        expect_closed_writer(wire, generation);
+        keel_http_wire_destroy(wire);
+        require(keel_http_wire_writer_take(replacement, current, 4) == 0,
+                "stale copy cannot consume replacement writer budget");
+        require(keel_http_wire_writer_finish(replacement, current) == 1,
+                "stale copy cannot finish replacement writer");
+        const uint64_t unfinished = keel_http_wire_writer_begin(replacement, 4);
+        keel_http_wire_disconnect(replacement);
+        expect_closed_writer(replacement, unfinished);
+        keel_http_wire_destroy(replacement);
+        expect_closed_writer(replacement, unfinished);
+        close_peers(&peers);
+    }
+    require(keel_rt_audit_live_handles() == handles && keel_rt_audit_live_bytes() == bytes,
+            "retiring wire IDs leaks no handles or connection storage");
+}
+
 static void test_pipelined(const char* first) {
     const size_t first_size = strlen(first);
     const size_t size = first_size + sizeof(fixed) - 1;
@@ -1153,6 +1213,7 @@ static void test_prepared_tls(const certs_t* certs) {
 
 int main(void) {
     require(keel_net_dns_burst_for_test() == 256, "complete all 256 queued DNS requests");
+    test_writer_after_wire_destroy();
     test_pipelined(chunked);
     test_fragmented_pipeline();
     test_rejection();
