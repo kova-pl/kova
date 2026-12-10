@@ -4,6 +4,11 @@
 #include "keel/runtime/rt_types.h"
 #include "rt_sched_sync_internal.h"
 
+#if defined(__linux__)
+#include "../obs/flight_recorder.h"
+#pragma weak keel_obs_flight_lock_wait
+#endif
+
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1936,7 +1941,12 @@ __attribute__((cold, noinline))
 static int32_t keel_mutex_holder64_contended_slow(keel_mutex_holder64_t* m,
                                                   uint64_t self_task_id_gen,
                                                   uint32_t site_id) {
+#if defined(__linux__)
+    if (keel_obs_flight_lock_wait)
+        keel_obs_flight_lock_wait(m, self_task_id_gen, site_id);
+#else
     (void)site_id;
+#endif
     uint64_t owner = atomic_load_explicit(&m->owner_task_id_gen, memory_order_acquire);
     if (owner != 0u && owner == self_task_id_gen) {
         return KEEL_HOLDER_LOCK_SELF_REENTRANT;
@@ -1950,17 +1960,23 @@ int32_t keel_mutex_holder64_try_or_contend(keel_mutex_holder64_t* m,
                                            uint64_t self_task_id_gen,
                                            uint32_t site_id) {
     uint32_t expected = 0u;
-    /* Uncontended fast path: CAS(0 -> 1) executes FIRST without reading/branching on owner_task_id_gen. */
+    /* Reserve state 3 until the owner and site are visible to contenders. */
     if (__builtin_expect(atomic_compare_exchange_strong_explicit(
-            &m->state, &expected, 1u, memory_order_acquire, memory_order_relaxed), 1)) {
+            &m->state, &expected, 3u, memory_order_acquire, memory_order_relaxed), 1)) {
         atomic_store_explicit(&m->owner_task_id_gen, self_task_id_gen, memory_order_relaxed);
-        m->hold_site_id = site_id;
+        atomic_store_explicit(&m->hold_site_id, site_id, memory_order_relaxed);
+        atomic_store_explicit(&m->state, 1u, memory_order_release);
         return KEEL_HOLDER_LOCK_OK;
     }
     return keel_mutex_holder64_contended_slow(m, self_task_id_gen, site_id);
 }
 
 void keel_mutex_holder64_unlock(keel_mutex_holder64_t* m) {
+#if defined(__linux__)
+    atomic_store_explicit(&m->state, 3u, memory_order_release);
+    if (keel_obs_flight_lock_wait)
+        keel_obs_flight_lock_wait(m, 0u, 0u);
+#endif
     atomic_store_explicit(&m->owner_task_id_gen, 0u, memory_order_relaxed);
     atomic_store_explicit(&m->state, 0u, memory_order_release);
 }

@@ -21,8 +21,10 @@ enum {
 
 #if defined(__linux__)
 #include "carrier_heartbeat.h"
+#include "keel/runtime/rt_sync.h"
 
 void keel_obs_flight_start(void);
+void keel_obs_flight_lock_wait(const keel_mutex_holder64_t* lock, uint64_t waiter, uint32_t site);
 void keel_obs_record_err_site(uint32_t site_id);
 
 typedef struct {

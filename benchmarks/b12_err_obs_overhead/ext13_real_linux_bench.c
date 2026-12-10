@@ -754,64 +754,22 @@ static double run_kov1322_always_on_overhead_pct(keel_obs_shm_oob_handle_t* shm)
 /* ============================================================================
  * Wave A.5 Live Child Modes for Cross-Process PROT_READ Autopsy
  * ============================================================================ */
-typedef struct {
-    pthread_mutex_t* first;
-    pthread_mutex_t* second;
-    pthread_barrier_t* bar;
-} abba_arg_t;
-
-static void* abba_deadlock_thread(void* p) {
-    abba_arg_t* a = (abba_arg_t*)p;
-    pthread_mutex_lock(a->first);
-    pthread_barrier_wait(a->bar);
-    pthread_mutex_lock(a->second);
-    return NULL;
-}
-
-static int run_child_deadlock(const char* dir_path, const char* file_path) {
-    keel_obs_shm_oob_handle_t shm;
-    if (keel_obs_shm_oob_open(&shm, dir_path, file_path, 4u * 1024u * 1024u, 1u, 0) != 0) return 1;
-
-    uint64_t seq = atomic_load_explicit(&shm.hdr->seqlock, memory_order_relaxed);
-    atomic_store_explicit(&shm.hdr->seqlock, seq + 1u, memory_order_release);
-    shm.hdr->carrier_count = 2u;
-    shm.hdr->carriers[0].active_state = 1u;
-    shm.hdr->carriers[0].last_site_id = 0x131801u;
-    shm.hdr->carriers[1].active_state = 1u;
-    shm.hdr->carriers[1].last_site_id = 0x131802u;
-    shm.hdr->lock_edge_count = 2u;
-    shm.hdr->lock_edges[0] = (keel_obs_shm_lock_edge_t){
-        .valid = 1u,
-        .resource_id = 202u,
-        .hold_site_id = 0x131800u,
-        .wait_site_id = 0x131801u,
-        .owner_task_id_gen = 0xB002ULL,
-        .waiter_task_id_gen = 0xA001ULL,
-    };
-    shm.hdr->lock_edges[1] = (keel_obs_shm_lock_edge_t){
-        .valid = 1u,
-        .resource_id = 101u,
-        .hold_site_id = 0x131800u,
-        .wait_site_id = 0x131802u,
-        .owner_task_id_gen = 0xA001ULL,
-        .waiter_task_id_gen = 0xB002ULL,
-    };
-    atomic_store_explicit(&shm.hdr->seqlock, seq + 2u, memory_order_release);
-
-    printf("READY_DEADLOCK\n");
+static int run_child_deadlock(void) {
+    keel_mutex_holder64_t first;
+    keel_mutex_holder64_t second;
+    keel_mutex_holder64_init(&first, 101u, 1u);
+    keel_mutex_holder64_init(&second, 202u, 2u);
+    if (keel_mutex_holder64_try_or_contend(&first, 0xA001u, 0x131800u) != KEEL_HOLDER_LOCK_OK ||
+        keel_mutex_holder64_try_or_contend(&second, 0xB002u, 0x131800u) != KEEL_HOLDER_LOCK_OK ||
+        keel_mutex_holder64_try_or_contend(&second, 0xA001u, 0x131801u) != KEEL_HOLDER_LOCK_CONTENDED ||
+        keel_mutex_holder64_try_or_contend(&first, 0xB002u, 0x131802u) != KEEL_HOLDER_LOCK_CONTENDED)
+        return 1;
+    puts("READY_DEADLOCK");
     fflush(stdout);
-
-    static pthread_mutex_t m1 = PTHREAD_MUTEX_INITIALIZER;
-    static pthread_mutex_t m2 = PTHREAD_MUTEX_INITIALIZER;
-    pthread_barrier_t bar;
-    pthread_barrier_init(&bar, NULL, 2);
-    pthread_t t1, t2;
-    abba_arg_t a1 = {.first = &m1, .second = &m2, .bar = &bar};
-    abba_arg_t a2 = {.first = &m2, .second = &m1, .bar = &bar};
-    pthread_create(&t1, NULL, abba_deadlock_thread, &a1);
-    pthread_create(&t2, NULL, abba_deadlock_thread, &a2);
-    pthread_join(t1, NULL);
-    pthread_join(t2, NULL);
+    /* The inspector reads the live wait cycle before either holder releases. */
+    if (getchar() == EOF) return 1;
+    keel_mutex_holder64_unlock(&first);
+    keel_mutex_holder64_unlock(&second);
     return 0;
 }
 
@@ -850,19 +808,13 @@ static int run_child_livelock(const char* dir_path, const char* file_path) {
     return 0;
 }
 
-static int run_child_invariant(const char* dir_path, const char* file_path) {
-    keel_obs_shm_oob_handle_t shm;
-    if (keel_obs_shm_oob_open(&shm, dir_path, file_path, 4u * 1024u * 1024u, 3u, 0) != 0) return 1;
-    shm.hdr->carrier_count = 1u;
-    shm.hdr->carriers[0].active_state = 1u;
-    keel_obs_record_global_invariant_fatal(
-        0x132577u,
-        0x89E4B24Eu,
-        0xC0FFEE42D57ULL,
-        0x7A1B2C3D4E5F6071ULL,
-        105ULL,
-        99ULL
-    );
+extern void keel_sim_cap_invariant_fatal(uint32_t site_id, uint32_t build_id_fold32,
+                                         uint64_t chaos_seed, uint64_t transcript_hash,
+                                         uint64_t lhs_val, uint64_t rhs_val);
+
+static int run_child_invariant(void) {
+    keel_sim_cap_invariant_fatal(0x132577u, 0x89E4B24Eu, 0xC0FFEE42D57ULL,
+                                0x7A1B2C3D4E5F6071ULL, 105ULL, 99ULL);
     _exit(134);
 }
 
@@ -876,45 +828,18 @@ static int run_child_torn_seqlock(const char* dir_path, const char* file_path) {
     _exit(137);
 }
 
-static int run_child_boot_check(const char* dir_path, const char* file_path) {
-    keel_obs_shm_oob_handle_t shm;
-    if (keel_obs_shm_oob_open(&shm, dir_path, file_path, 4u * 1024u * 1024u, 5u, 0) != 0) return 1;
-    /* Also simulate container quota inversion (configured 512 MiB > cgroup 256 MiB) on same boot header */
-    uint8_t compiled_opt =
-#if defined(__OPTIMIZE__)
-        2u;
-#else
-        0u;
-#endif
-    keel_obs_populate_boot_contract_v1(&shm.hdr->boot, compiled_opt, (uint8_t)shm.recovery_class,
-                                       1, shm.mapped_bytes,
-                                       512LL * 1024LL * 1024LL /* configured_mem_cap */,
-                                       4u /* carriers */,
-                                       10000000ULL /* required_min_fds > rlimit */,
-                                       0x89E4B24Eu, 0x123456789ABCDEF0ULL,
-                                       256LL * 1024LL * 1024LL /* cgroup_mem_max */);
-    shm.hdr->carrier_count = 1u;
-    shm.hdr->carriers[0].active_state = 1u;
-    keel_obs_shm_oob_close(&shm);
-    return 0;
-}
-
 int main(int argc, char** argv) {
-    if (argc >= 4 && strcmp(argv[1], "--mode") == 0) {
-        if (strcmp(argv[2], "child-deadlock") == 0 && argc >= 5) {
-            return run_child_deadlock(argv[3], argv[4]);
-        }
-        if (strcmp(argv[2], "child-livelock") == 0 && argc >= 5) {
+    if (argc == 3 && strcmp(argv[1], "--mode") == 0) {
+        if (strcmp(argv[2], "child-deadlock") == 0) return run_child_deadlock();
+        if (strcmp(argv[2], "child-invariant") == 0) return run_child_invariant();
+        if (strcmp(argv[2], "child-boot-check") == 0) return 0;
+    }
+    if (argc == 5 && strcmp(argv[1], "--mode") == 0) {
+        if (strcmp(argv[2], "child-livelock") == 0) {
             return run_child_livelock(argv[3], argv[4]);
         }
-        if (strcmp(argv[2], "child-invariant") == 0 && argc >= 5) {
-            return run_child_invariant(argv[3], argv[4]);
-        }
-        if (strcmp(argv[2], "child-torn-seqlock") == 0 && argc >= 5) {
+        if (strcmp(argv[2], "child-torn-seqlock") == 0) {
             return run_child_torn_seqlock(argv[3], argv[4]);
-        }
-        if (strcmp(argv[2], "child-boot-check") == 0 && argc >= 5) {
-            return run_child_boot_check(argv[3], argv[4]);
         }
     }
 

@@ -340,7 +340,7 @@ typedef struct keel_mutex_holder64 {
     _Atomic uint32_t waiter_count;
     _Atomic uint64_t owner_task_id_gen;
     uint32_t resource_id;
-    uint32_t hold_site_id;
+    _Atomic uint32_t hold_site_id;
     uint64_t resource_gen;
     _Atomic uint64_t last_waiter_task_id_gen;
     uint64_t pad[3];

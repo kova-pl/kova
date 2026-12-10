@@ -9,6 +9,7 @@ import json
 import os
 import pathlib
 import re
+import resource
 import shutil
 import signal
 import subprocess
@@ -48,6 +49,17 @@ def _extract_fn_insns(objdump_text: str, symbol: str) -> List[str]:
     return insns
 
 
+def _process_flight(directory: pathlib.Path, pid: int) -> pathlib.Path:
+    paths = list(directory.glob(f"flight-{pid}-*.shm"))
+    assert len(paths) == 1, paths
+    return paths[0]
+
+
+def _limit_boot_descriptors() -> None:
+    _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (32, hard))
+
+
 def run_all_benchmarks_and_slices() -> Dict[str, Any]:
     work = _pick_exec_dir()
     xdg_dir = work / "xdg"
@@ -60,15 +72,16 @@ def run_all_benchmarks_and_slices() -> Dict[str, Any]:
         inc_flags = [f"-I{ROOT / 'runtime/abi/include'}", f"-I{ROOT / 'runtime/native'}"]
         common_cflags = ["-std=c11", "-pthread", "-D_GNU_SOURCE", "-Wall", "-Wextra", "-Werror"]
 
-        objs_o2: List[str] = []
-        for src_name in ("rt_obs_stub.c", "rt_sync.c", "rt_io.c", "rt_net_public.c"):
+        objs_o2 = {}
+        for src_name in ("rt_obs_stub.c", "rt_sync.c", "rt_io.c", "rt_net_public.c",
+                         "rt_carrier.c", "rt_debug.c", "rt_types_core.c"):
             obj = work / f"{src_name[:-2]}_o2.o"
             subprocess.run(
                 ["gcc", *common_cflags, "-O2", "-ffunction-sections", "-fdata-sections", *inc_flags,
                  "-c", str(ROOT / "runtime/native" / src_name), "-o", str(obj)],
                 check=True,
             )
-            objs_o2.append(str(obj))
+            objs_o2[src_name] = str(obj)
 
         bench_src = ROOT / "benchmarks/b12_err_obs_overhead/ext13_real_linux_bench.c"
         bench_obj = work / "ext13_bench.o"
@@ -80,21 +93,22 @@ def run_all_benchmarks_and_slices() -> Dict[str, Any]:
         bench_bin = work / "ext13_real_linux_bench"
         subprocess.run(
             ["gcc", *common_cflags, "-O2", "-ffunction-sections", "-fdata-sections", *inc_flags,
-             str(bench_src), *objs_o2, "-Wl,--gc-sections", "-o", str(bench_bin)],
+             str(bench_src), *objs_o2.values(), "-Wl,--gc-sections", "-o", str(bench_bin)],
             check=True,
         )
 
-        # Build -O0 runtime probe binary for R-Boot -O0 detection verification
-        obs_o0 = work / "rt_obs_stub_o0.o"
+        # Build the production recorder at -O0 for the boot diagnostic.
+        obs_o0 = work / "rt_carrier_o0.o"
         subprocess.run(
             ["gcc", *common_cflags, "-O0", "-ffunction-sections", "-fdata-sections", *inc_flags,
-             "-c", str(ROOT / "runtime/native/rt_obs_stub.c"), "-o", str(obs_o0)],
+             "-c", str(ROOT / "runtime/native/rt_carrier.c"), "-o", str(obs_o0)],
             check=True,
         )
         bench_o0_bin = work / "ext13_real_linux_bench_o0"
         subprocess.run(
             ["gcc", *common_cflags, "-O0", "-ffunction-sections", "-fdata-sections", *inc_flags,
-             str(bench_src), str(obs_o0), *objs_o2[1:], "-Wl,--gc-sections", "-o", str(bench_o0_bin)],
+             str(bench_src), *{**objs_o2, "rt_carrier.c": str(obs_o0)}.values(),
+             "-Wl,--gc-sections", "-o", str(bench_o0_bin)],
             check=True,
         )
 
@@ -143,21 +157,25 @@ def run_all_benchmarks_and_slices() -> Dict[str, Any]:
         kova_uid_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(kova_uid_dir, 0o700)
 
-        # Slice 1: Live frozen 2-thread AB-BA deadlock child
-        dl_shm = kova_uid_dir / "slice_deadlock.shm"
-        dl_proc = subprocess.Popen(
-            [str(bench_bin), "--mode", "child-deadlock", str(kova_uid_dir), str(dl_shm)],
-            stdout=subprocess.PIPE, text=True, env=env,
-        )
-        try:
-            ready = dl_proc.stdout.readline().strip() if dl_proc.stdout else ""
-            assert ready == "READY_DEADLOCK", f"Unexpected child deadlock ready line: {ready}"
-            dl_digest = json.loads(subprocess.check_output([str(inspect_bin), str(dl_shm)], text=True))
-        finally:
-            if dl_proc.stdout:
-                dl_proc.stdout.close()
-            dl_proc.send_signal(signal.SIGKILL)
-            dl_proc.wait(timeout=5)
+        production_env = dict(env, KEEL_OBS_FLIGHT_RECORDER="1")
+        # Slice 1: Inspect the production recorder while two holders are contended.
+        with subprocess.Popen(
+            [str(bench_bin), "--mode", "child-deadlock"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=production_env,
+        ) as dl_proc:
+            try:
+                ready = dl_proc.stdout.readline().strip()
+                assert ready == "READY_DEADLOCK", ready
+                dl_shm = _process_flight(kova_uid_dir, dl_proc.pid)
+                dl_digest = json.loads(subprocess.check_output([str(inspect_bin), str(dl_shm)], text=True))
+                dl_proc.communicate(input="\n", timeout=5)
+                assert dl_proc.returncode == 0
+                released = json.loads(subprocess.check_output([str(inspect_bin), str(dl_shm)], text=True))
+                assert released["completeness_contract"]["has_lock_owner_table"] is False
+            finally:
+                if dl_proc.poll() is None:
+                    dl_proc.kill()
+                    dl_proc.wait(timeout=5)
 
         # Slice 2: Live < 5ms empty-spin livelock child
         ll_shm = kova_uid_dir / "slice_livelock.shm"
@@ -176,12 +194,9 @@ def run_all_benchmarks_and_slices() -> Dict[str, Any]:
             ll_proc.wait(timeout=5)
 
         # Slice 3: @invariant DST FatalPacketV1 crash child
-        inv_shm = kova_uid_dir / "slice_invariant.shm"
-        inv_rc = subprocess.run(
-            [str(bench_bin), "--mode", "child-invariant", str(kova_uid_dir), str(inv_shm)],
-            env=env,
-        ).returncode
-        assert inv_rc == 134
+        inv_proc = subprocess.Popen([str(bench_bin), "--mode", "child-invariant"], env=production_env)
+        assert inv_proc.wait(timeout=5) == 134
+        inv_shm = _process_flight(kova_uid_dir, inv_proc.pid)
         inv_digest = json.loads(subprocess.check_output([str(inspect_bin), str(inv_shm)], text=True))
 
         # Slice 4: Torn odd SeqLock anti-hallucination child
@@ -193,13 +208,15 @@ def run_all_benchmarks_and_slices() -> Dict[str, Any]:
         assert torn_rc == 137
         torn_digest = json.loads(subprocess.check_output([str(inspect_bin), str(torn_shm)], text=True))
 
-        # Slice 5: Genuine -O0 + quota inversion BootContractHeaderV1 check
-        o0_shm = kova_uid_dir / "slice_boot_o0.shm"
-        subprocess.run(
-            [str(bench_o0_bin), "--mode", "child-boot-check", str(kova_uid_dir), str(o0_shm)],
-            check=True, env=env,
+        # Slice 5: The runtime constructor writes genuine -O0 boot evidence.
+        o0_proc = subprocess.Popen(
+            [str(bench_o0_bin), "--mode", "child-boot-check"], env=production_env,
+            preexec_fn=_limit_boot_descriptors,
         )
+        assert o0_proc.wait(timeout=5) == 0
+        o0_shm = _process_flight(kova_uid_dir, o0_proc.pid)
         o0_digest = json.loads(subprocess.check_output([str(inspect_bin), str(o0_shm)], text=True))
+        assert o0_digest["pid"] == o0_proc.pid
 
         report = {
             "benchmarks": bench_json,
