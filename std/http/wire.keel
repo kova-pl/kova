@@ -312,6 +312,7 @@ pub struct HttpBodyWriter {
     // Budget and completion live on the connection, independent of the
     // creating arena. The generation retires copies from earlier exchanges.
     generation: u64,
+    finished: bool,
     keep: bool,
     head_only: bool,
     response_status: i64,
@@ -322,11 +323,13 @@ impl HttpBodyWriter {
         return HttpBodyWriter {
             socket: socket,
             generation: unsafe { keel_http_wire_writer_begin(socket.handle.raw(), socket.limits.body_bytes) },
+            finished: false,
             keep: keep, head_only: head_only, response_status: response_status,
         }
     }
 
     pub fn write_chunk(mut self, block: Bytes) -> Result[void, HttpErr] {
+        if self.finished { return Err(HttpErr.Malformed) }
         let size = block.len()
         let status = unsafe { keel_http_wire_writer_take(self.socket.handle.raw(), self.generation,
             if self.head_only { 0 } else { size }) }
@@ -341,6 +344,8 @@ impl HttpBodyWriter {
     }
 
     pub fn finish(mut self) -> Result[void, HttpErr] {
+        if self.finished { return Ok(void) }
+        self.finished = true
         if unsafe { keel_http_wire_writer_finish(self.socket.handle.raw(), self.generation) } == 0 { return Ok(void) }
         if !self.head_only { try self.socket.send_text("0\r\n\r\n") }
         if self.response_status != 0 { self.socket.finish_response(self.keep, self.response_status) }

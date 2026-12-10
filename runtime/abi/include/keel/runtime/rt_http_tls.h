@@ -18,8 +18,10 @@ enum {
     KEEL_HTTP_OUT_OF_MEMORY = -7,
 };
 
-/* Creates a serialized, owning connection. With tls > 0 the TLS stream
- * already owns fd. On allocation failure the input stream is closed. */
+/* Creates a serialized, owning connection with an opaque, non-reused ID.
+ * Destroy removes the ID before freeing storage; stale IDs fail lookup.
+ * With tls > 0 the TLS stream already owns fd. On allocation failure the
+ * input stream is closed. */
 int64_t keel_http_wire_open(int64_t fd, int64_t tls, const char* host);
 /* The checked form returns a negative KEEL_HTTP_* error code. */
 int64_t keel_http_wire_try_open(int64_t fd, int64_t tls, const char* host);
@@ -33,7 +35,8 @@ void keel_http_wire_set_flags(int64_t handle, int64_t flags);
  * caller's arena. Copies share a generation; starting another writer retires
  * earlier copies. take reserves payload bytes (0 only checks completion),
  * returning zero or KEEL_HTTP_MALFORMED/KEEL_HTTP_TOO_LARGE. finish returns 1
- * only on the first completion of the current writer. No extra allocation. */
+ * only on the first completion of the current writer. Closed or destroyed
+ * wires reject take and make finish a no-op. No extra allocation. */
 uint64_t keel_http_wire_writer_begin(int64_t handle, int64_t limit);
 int32_t keel_http_wire_writer_take(int64_t handle, uint64_t generation, int64_t size);
 int32_t keel_http_wire_writer_finish(int64_t handle, uint64_t generation);

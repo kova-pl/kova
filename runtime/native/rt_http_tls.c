@@ -53,7 +53,9 @@ struct http_shutdown {
     bool stopping;
 };
 
-typedef struct {
+typedef struct http_wire {
+    struct http_wire* registry_next;
+    int64_t handle;
     int64_t fd;
     int64_t tls;
     http_peer_t* peer;
@@ -428,8 +430,58 @@ void keel_http_peer_close(int64_t handle) {
     release_peer(peer);
 }
 
+/* Only live wires occupy the registry: no tombstones or arena-owned state.
+ * IDs never repeat, even when malloc reuses a wire's address. As with the
+ * transport itself, callers serialize operations on each connection. The
+ * gate permits independent connections to register/retire on other threads. */
+#define HTTP_WIRE_BUCKETS 256
+static http_wire_t* http_wires[HTTP_WIRE_BUCKETS];
+static uint64_t http_wire_next_handle = 1;
+static atomic_flag http_wire_gate = ATOMIC_FLAG_INIT;
+
+static void wire_registry_lock(void) {
+    while (atomic_flag_test_and_set_explicit(&http_wire_gate, memory_order_acquire)) {}
+}
+
+static void wire_registry_unlock(void) {
+    atomic_flag_clear_explicit(&http_wire_gate, memory_order_release);
+}
+
+static http_wire_t** wire_slot(int64_t handle) {
+    http_wire_t** slot = &http_wires[(uint64_t)handle % HTTP_WIRE_BUCKETS];
+    while (*slot && (*slot)->handle != handle) slot = &(*slot)->registry_next;
+    return slot;
+}
+
 static http_wire_t* wire_handle(int64_t handle) {
-    return (http_wire_t*)(intptr_t)handle;
+    if (handle <= 0) return NULL;
+    wire_registry_lock();
+    http_wire_t* wire = *wire_slot(handle);
+    wire_registry_unlock();
+    return wire;
+}
+
+static int64_t wire_register(http_wire_t* wire) {
+    wire_registry_lock();
+    if (http_wire_next_handle > INT64_MAX) {
+        wire_registry_unlock();
+        return 0;
+    }
+    wire->handle = (int64_t)http_wire_next_handle++;
+    http_wire_t** bucket = &http_wires[(uint64_t)wire->handle % HTTP_WIRE_BUCKETS];
+    wire->registry_next = *bucket;
+    *bucket = wire;
+    wire_registry_unlock();
+    return wire->handle;
+}
+
+static http_wire_t* wire_unregister(int64_t handle) {
+    wire_registry_lock();
+    http_wire_t** slot = wire_slot(handle);
+    http_wire_t* wire = *slot;
+    if (wire) *slot = wire->registry_next;
+    wire_registry_unlock();
+    return wire;
 }
 
 static int64_t wire_open(int64_t fd, int64_t tls, const char* host, http_peer_t* peer) {
@@ -451,8 +503,13 @@ static int64_t wire_open(int64_t fd, int64_t tls, const char* host, http_peer_t*
         keel_os_mutex_unlock(&peer->owner->mutex);
     }
     memcpy(wire->host, host, host_capacity);
+    int64_t handle = wire_register(wire);
+    if (!handle) {
+        keel_rt_audit_free(wire, allocation_size);
+        goto failed;
+    }
     keel_rt_audit_change_handles(1);
-    return (int64_t)(intptr_t)wire;
+    return handle;
 
 failed:
     if (peer) retire_peer(peer);
@@ -492,8 +549,7 @@ static void wire_release_data(http_wire_t* wire) {
     wire->pooled = false;
 }
 
-void keel_http_wire_disconnect(int64_t handle) {
-    http_wire_t* wire = wire_handle(handle);
+static void wire_disconnect(http_wire_t* wire) {
     if (!wire) return;
     if (wire->fd < 0) {
         wire_release_data(wire);
@@ -512,10 +568,14 @@ void keel_http_wire_disconnect(int64_t handle) {
     }
 }
 
+void keel_http_wire_disconnect(int64_t handle) {
+    wire_disconnect(wire_handle(handle));
+}
+
 void keel_http_wire_destroy(int64_t handle) {
-    http_wire_t* wire = wire_handle(handle);
+    http_wire_t* wire = wire_unregister(handle);
     if (!wire) return;
-    keel_http_wire_disconnect(handle);
+    wire_disconnect(wire);
     keel_rt_audit_free(wire, wire->allocation_size);
     keel_rt_audit_change_handles(-1);
 }
@@ -539,12 +599,12 @@ int64_t keel_http_wire_flags(int64_t handle) {
 
 void keel_http_wire_set_flags(int64_t handle, int64_t flags) {
     http_wire_t* wire = wire_handle(handle);
-    wire->flags = flags;
+    if (wire) wire->flags = flags;
 }
 
 uint64_t keel_http_wire_writer_begin(int64_t handle, int64_t limit) {
     http_wire_t* wire = wire_handle(handle);
-    if (!wire) return 0;
+    if (!wire || wire->fd < 0 || wire->writer_generation == UINT64_MAX) return 0;
     ++wire->writer_generation;
     wire->writer_remaining = limit;
     wire->writer_done = false;
@@ -553,7 +613,7 @@ uint64_t keel_http_wire_writer_begin(int64_t handle, int64_t limit) {
 
 int32_t keel_http_wire_writer_take(int64_t handle, uint64_t generation, int64_t size) {
     http_wire_t* wire = wire_handle(handle);
-    if (!wire || wire->writer_generation != generation || wire->writer_done || size < 0)
+    if (!wire || wire->fd < 0 || !generation || wire->writer_generation != generation || wire->writer_done || size < 0)
         return KEEL_HTTP_MALFORMED;
     if (size == 0) return 0;
     if (size > wire->writer_remaining) {
@@ -566,7 +626,7 @@ int32_t keel_http_wire_writer_take(int64_t handle, uint64_t generation, int64_t 
 
 int32_t keel_http_wire_writer_finish(int64_t handle, uint64_t generation) {
     http_wire_t* wire = wire_handle(handle);
-    if (!wire || wire->writer_generation != generation || wire->writer_done) return 0;
+    if (!wire || wire->fd < 0 || !generation || wire->writer_generation != generation || wire->writer_done) return 0;
     wire->writer_done = true;
     return 1;
 }
@@ -599,6 +659,7 @@ void keel_http_wire_timeouts(int64_t handle, uint64_t header_ns, uint64_t idle_n
 
 int32_t keel_http_wire_claim(int64_t handle) {
     http_wire_t* wire = wire_handle(handle);
+    if (!wire || wire->fd < 0) return 0;
     http_peer_t* peer = wire->peer;
     if (!peer) return 1;
     http_shutdown_t* shutdown = peer->owner;
@@ -615,6 +676,7 @@ int32_t keel_http_wire_claim(int64_t handle) {
 
 int32_t keel_http_wire_can_keep_alive(int64_t handle) {
     http_wire_t* wire = wire_handle(handle);
+    if (!wire || wire->fd < 0) return 0;
     http_peer_t* peer = wire->peer;
     if (!peer) return 1;
     http_shutdown_t* shutdown = peer->owner;
@@ -626,6 +688,7 @@ int32_t keel_http_wire_can_keep_alive(int64_t handle) {
 
 int32_t keel_http_wire_complete(int64_t handle) {
     http_wire_t* wire = wire_handle(handle);
+    if (!wire || wire->fd < 0) return 0;
     http_peer_t* peer = wire->peer;
     if (!peer) return 1;
     http_shutdown_t* shutdown = peer->owner;
