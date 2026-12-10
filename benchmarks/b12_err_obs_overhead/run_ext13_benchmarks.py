@@ -91,7 +91,7 @@ def _check_shm_versions(inspect_bin: pathlib.Path, v2_file: pathlib.Path, v2: di
         assert prefixed[field] == v2[field], (prefixed, v2)
 
 
-def run_all_benchmarks_and_slices() -> Dict[str, Any]:
+def run_all_benchmarks_and_slices(*, postmortem_only: bool = False) -> Dict[str, Any]:
     work = _pick_exec_dir()
     xdg_dir = work / "xdg"
     xdg_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -150,38 +150,6 @@ def run_all_benchmarks_and_slices() -> Dict[str, Any]:
              str(ROOT / "cmd/kova_inspect/kova_inspect_linux.c"), "-o", str(inspect_bin)],
             check=True,
         )
-
-        # Build Wasm Minimal object for KOV-1322 <= 8 KiB budget verification
-        wasm_min_obj = work / "rt_obs_stub_wasm_min.o"
-        subprocess.run(
-            ["gcc", "-std=c11", "-Os", "-DKEEL_WASM_MINIMAL", "-ffunction-sections", "-fdata-sections",
-             "-Wall", "-Wextra", "-Werror", *inc_flags,
-             "-c", str(ROOT / "runtime/native/rt_obs_stub.c"), "-o", str(wasm_min_obj)],
-            check=True,
-        )
-        size_out = subprocess.check_output(["size", str(wasm_min_obj)], text=True)
-        size_lines = [ln.strip() for ln in size_out.strip().splitlines() if ln.strip()]
-        wasm_dec_bytes = int(size_lines[-1].split()[3])
-
-        # Inspect objdump -d for KOV-1322 zero fast-path instruction delta & Trap 2/3 assembly proof
-        objdump_obj = subprocess.check_output(["objdump", "-d", str(bench_obj)], text=True)
-        objdump_bin = subprocess.check_output(["objdump", "-d", str(bench_bin)], text=True)
-
-        ok_base_insns = _extract_fn_insns(objdump_obj, "fastpath_ok_baseline")
-        ok_werr_insns = _extract_fn_insns(objdump_obj, "fastpath_ok_with_w_err")
-        fast_path_extra_insns = len(ok_werr_insns) - len(ok_base_insns)
-
-        rspin_trap_insns = _extract_fn_insns(objdump_bin, "rspin_trap_64b_atomic_fetch_add")
-        rspin_landed_insns = _extract_fn_insns(objdump_bin, "rspin_landed_128b_single_writer")
-        rspin_trap_locks = sum(1 for i in rspin_trap_insns if i.startswith("lock "))
-        rspin_landed_locks = sum(1 for i in rspin_landed_insns if i.startswith("lock "))
-
-        rholder_trap_insns = _extract_fn_insns(objdump_bin, "rholder_trap_2line_precas_lock")
-        rholder_landed_insns = _extract_fn_insns(objdump_bin, "keel_mutex_holder64_try_or_contend")
-
-        # Run full C11 Linux performance benchmarks
-        bench_stdout = subprocess.check_output([str(bench_bin)], env=env, text=True)
-        bench_json = json.loads(bench_stdout)
 
         # Execute Wave A.5 Cross-Process PROT_READ Postmortem Slices
         kova_uid_dir = xdg_dir / "kova" / str(os.geteuid())
@@ -250,6 +218,63 @@ def run_all_benchmarks_and_slices() -> Dict[str, Any]:
         o0_digest = json.loads(subprocess.check_output([str(inspect_bin), str(o0_shm)], text=True))
         assert o0_digest["pid"] == o0_proc.pid
 
+        slices = {
+            "deadlock_abba": dl_digest,
+            "sub_5ms_livelock": ll_digest,
+            "invariant_fatal": inv_digest,
+            "torn_seqlock_negative": torn_digest,
+            "boot_o0_and_quota_inversion": o0_digest,
+        }
+
+        assert dl_digest["verdict"] == "deadlock_cycle_detected"
+        assert dl_digest["deadlock_cycle_len"] == 2
+        assert dl_digest["completeness_contract"]["attribution_permitted"] is True
+        assert ll_digest["verdict"] == "sub_5ms_empty_spin_livelock"
+        assert ll_digest["completeness_contract"]["attribution_permitted"] is True
+        assert inv_digest["verdict"] == "invariant_fatal_violation"
+        assert inv_digest["fatal_chaos_seed"] == 0xC0FFEE42D57
+        assert inv_digest["fatal_transcript_hash"] == 0x7A1B2C3D4E5F6071
+        assert torn_digest["verdict"] == "unknown"
+        assert torn_digest["completeness_contract"]["seqlock_consistent"] is False
+        assert torn_digest["completeness_contract"]["attribution_permitted"] is False
+        assert o0_digest["boot_contract"]["degraded_o0"] is True
+        assert o0_digest["boot_contract"]["quota_inversion"] is True
+
+        if postmortem_only:
+            return slices
+
+        # Build Wasm Minimal object for KOV-1322 <= 8 KiB budget verification
+        wasm_min_obj = work / "rt_obs_stub_wasm_min.o"
+        subprocess.run(
+            ["gcc", "-std=c11", "-Os", "-DKEEL_WASM_MINIMAL", "-ffunction-sections", "-fdata-sections",
+             "-Wall", "-Wextra", "-Werror", *inc_flags,
+             "-c", str(ROOT / "runtime/native/rt_obs_stub.c"), "-o", str(wasm_min_obj)],
+            check=True,
+        )
+        size_out = subprocess.check_output(["size", str(wasm_min_obj)], text=True)
+        size_lines = [ln.strip() for ln in size_out.strip().splitlines() if ln.strip()]
+        wasm_dec_bytes = int(size_lines[-1].split()[3])
+
+        # Inspect objdump -d for KOV-1322 zero fast-path instruction delta & Trap 2/3 assembly proof
+        objdump_obj = subprocess.check_output(["objdump", "-d", str(bench_obj)], text=True)
+        objdump_bin = subprocess.check_output(["objdump", "-d", str(bench_bin)], text=True)
+
+        ok_base_insns = _extract_fn_insns(objdump_obj, "fastpath_ok_baseline")
+        ok_werr_insns = _extract_fn_insns(objdump_obj, "fastpath_ok_with_w_err")
+        fast_path_extra_insns = len(ok_werr_insns) - len(ok_base_insns)
+
+        rspin_trap_insns = _extract_fn_insns(objdump_bin, "rspin_trap_64b_atomic_fetch_add")
+        rspin_landed_insns = _extract_fn_insns(objdump_bin, "rspin_landed_128b_single_writer")
+        rspin_trap_locks = sum(1 for i in rspin_trap_insns if i.startswith("lock "))
+        rspin_landed_locks = sum(1 for i in rspin_landed_insns if i.startswith("lock "))
+
+        rholder_trap_insns = _extract_fn_insns(objdump_bin, "rholder_trap_2line_precas_lock")
+        rholder_landed_insns = _extract_fn_insns(objdump_bin, "keel_mutex_holder64_try_or_contend")
+
+        # Run full C11 Linux performance benchmarks
+        bench_stdout = subprocess.check_output([str(bench_bin)], env=env, text=True)
+        bench_json = json.loads(bench_stdout)
+
         report = {
             "benchmarks": bench_json,
             "objdump_audit": {
@@ -266,13 +291,7 @@ def run_all_benchmarks_and_slices() -> Dict[str, Any]:
                 "budget_max_bytes": 8192,
                 "within_budget": wasm_dec_bytes <= 8192,
             },
-            "wave_a5_slices": {
-                "deadlock_abba": dl_digest,
-                "sub_5ms_livelock": ll_digest,
-                "invariant_fatal": inv_digest,
-                "torn_seqlock_negative": torn_digest,
-                "boot_o0_and_quota_inversion": o0_digest,
-            },
+            "wave_a5_slices": slices,
         }
 
         # Enforce hard assertions
@@ -281,19 +300,6 @@ def run_all_benchmarks_and_slices() -> Dict[str, Any]:
         assert len(rholder_landed_insns) < len(rholder_trap_insns)
         assert wasm_dec_bytes <= 8192
         assert bench_json["kov1322_budgets"]["always_on_overhead_pct"] < 2.0
-        assert dl_digest["verdict"] == "deadlock_cycle_detected"
-        assert dl_digest["deadlock_cycle_len"] == 2
-        assert dl_digest["completeness_contract"]["attribution_permitted"] is True
-        assert ll_digest["verdict"] == "sub_5ms_empty_spin_livelock"
-        assert ll_digest["completeness_contract"]["attribution_permitted"] is True
-        assert inv_digest["verdict"] == "invariant_fatal_violation"
-        assert inv_digest["fatal_chaos_seed"] == 0xC0FFEE42D57
-        assert inv_digest["fatal_transcript_hash"] == 0x7A1B2C3D4E5F6071
-        assert torn_digest["verdict"] == "unknown"
-        assert torn_digest["completeness_contract"]["seqlock_consistent"] is False
-        assert torn_digest["completeness_contract"]["attribution_permitted"] is False
-        assert o0_digest["boot_contract"]["degraded_o0"] is True
-        assert o0_digest["boot_contract"]["quota_inversion"] is True
 
         return report
     finally:
@@ -301,6 +307,6 @@ def run_all_benchmarks_and_slices() -> Dict[str, Any]:
 
 
 if __name__ == "__main__":
-    rep = run_all_benchmarks_and_slices()
+    rep = run_all_benchmarks_and_slices(postmortem_only=sys.argv[1:] == ["--postmortem-only"])
     json.dump(rep, sys.stdout, indent=2)
     sys.stdout.write("\n")
