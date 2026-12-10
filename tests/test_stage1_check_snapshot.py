@@ -43,6 +43,21 @@ def assert_syntax_clean(compiler, entry):
     assert snapshot["diagnostics"] == [], snapshot["diagnostics"]
 
 
+def assert_sync_guard_move_flow(compiler):
+    entry = ROOT / "tests/stage1_conformance/v05_neg_sync_lock_guard_suspend_e0975.keel"
+    expected = [number for number, line in enumerate(entry.read_text().splitlines(), 1)
+                if line.endswith("// expect E0975")]
+    result = subprocess.run(
+        [compiler, "check", "--format=json", entry],
+        capture_output=True, encoding="utf-8", cwd=ROOT, timeout=60,
+    )
+    assert result.returncode == 1, (result.stdout, result.stderr)
+    diagnostics = json.loads(result.stdout)["diagnostics"]
+    errors = sorted((item["line"], item["code"]) for item in diagnostics
+                    if item["severity"] == "error")
+    assert errors == [(line, "E0975") for line in expected], diagnostics
+
+
 def assert_check_cache_source_mutation(harness, root):
     project = root / "cache-mutation"
     project.mkdir()
@@ -110,6 +125,7 @@ def assert_const_continuations(compiler, harness, root):
 def main():
     compiler = Path(sys.argv[1]).resolve()
     harness = Path(sys.argv[2]).resolve()
+    assert_sync_guard_move_flow(compiler)
     with TemporaryDirectory() as directory:
         root = Path(directory)
         assert_check_cache_source_mutation(harness, root)
