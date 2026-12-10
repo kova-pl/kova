@@ -24,10 +24,7 @@ struct keel_task_local {
     size_t size;
     size_t field_count;
 #if !defined(__wasm__)
-    uint64_t previous_trace_hi;
-    uint64_t previous_trace_lo;
-    uint64_t previous_span;
-    bool envelope_binding;
+    uint64_t previous_id[2];
 #endif
     _Alignas(size_t) uint8_t bytes[];
 };
@@ -100,39 +97,20 @@ static void format_id(uint8_t* bytes, uint64_t bits) {
     }
 }
 
-static void bind_envelope_id(keel_task_local_t* local) {
-    if (local->id != TASK_LOCAL_TRACE && local->id != TASK_LOCAL_SPAN) return;
-    const keel_task_envelope_64b_t* envelope = keel_obs_task_envelope_current();
-    uint64_t hi = envelope->trace_id_hi;
-    uint64_t lo = envelope->trace_id_lo;
-    uint64_t span = envelope->span_id;
-    if (local->id == TASK_LOCAL_TRACE) {
-        local->previous_trace_hi = hi;
-        local->previous_trace_lo = lo;
-        if (local->size != 32 || !parse_id(local->bytes, &hi) || !parse_id(local->bytes + 16, &lo))
-            hi = lo = 0;
-        local->envelope_binding = hi != 0 || lo != 0;
-    } else {
-        local->previous_span = span;
-        if (local->size != 16 || !parse_id(local->bytes, &span)) span = 0;
-        local->envelope_binding = span != 0;
-    }
-    // Numeric IDs are owned by the envelope. The byte chain retains only
-    // legacy string aliases and the values needed to restore a scope.
-    if (local->envelope_binding) local->size = 0;
-    keel_obs_task_trace_set(hi, lo, span);
+static bool is_envelope_id(int64_t id) {
+    return id == TASK_LOCAL_TRACE || id == TASK_LOCAL_SPAN;
 }
 
 static void restore_envelope_id(const keel_task_local_t* local) {
+    if (!is_envelope_id(local->id)) return;
     const keel_task_envelope_64b_t* envelope = keel_obs_task_envelope_current();
     if (local->id == TASK_LOCAL_TRACE)
-        keel_obs_task_trace_set(local->previous_trace_hi, local->previous_trace_lo, envelope->span_id);
-    else if (local->id == TASK_LOCAL_SPAN)
-        keel_obs_task_trace_set(envelope->trace_id_hi, envelope->trace_id_lo, local->previous_span);
+        keel_obs_task_trace_set(local->previous_id[0], local->previous_id[1], envelope->span_id);
+    else
+        keel_obs_task_trace_set(envelope->trace_id_hi, envelope->trace_id_lo, local->previous_id[0]);
 }
 
 static bool read_envelope_id(int64_t id, keel_str_t* out) {
-    if (id != TASK_LOCAL_TRACE && id != TASK_LOCAL_SPAN) return false;
     const keel_task_envelope_64b_t* envelope = keel_obs_task_envelope_current();
     uint8_t bytes[32];
     if (id == TASK_LOCAL_TRACE && (envelope->trace_id_hi || envelope->trace_id_lo)) {
@@ -186,7 +164,6 @@ static keel_task_local_t* push_local(int64_t id, size_t size) {
     keel_task_local_t** current = keel_task_local_current();
     local->previous = *current;
     *current = local;
-    local->envelope_binding = false;
 #endif
     local->id = id;
     local->size = size;
@@ -196,18 +173,47 @@ static keel_task_local_t* push_local(int64_t id, size_t size) {
     return local;
 }
 
+#if !defined(__wasm__)
+static keel_task_local_t* push_envelope_id(int64_t id, const uint8_t* bytes, size_t size) {
+    uint64_t first, second;
+    if (id == TASK_LOCAL_TRACE) {
+        if (size != 32 || !parse_id(bytes, &first) || !parse_id(bytes + 16, &second) ||
+            !(first || second)) return NULL;
+    } else {
+        if (size != 16 || !parse_id(bytes, &first) || !first) return NULL;
+    }
+
+    // The envelope owns the active IDs. The cleanup node only saves the
+    // previous value of the identifier this binding shadows.
+    const keel_task_envelope_64b_t* envelope = keel_obs_task_envelope_current();
+    keel_task_local_t* local = push_local(id, 0);
+    if (id == TASK_LOCAL_TRACE) {
+        local->previous_id[0] = envelope->trace_id_hi;
+        local->previous_id[1] = envelope->trace_id_lo;
+        keel_obs_task_trace_set(first, second, envelope->span_id);
+    } else {
+        local->previous_id[0] = envelope->span_id;
+        keel_obs_task_trace_set(envelope->trace_id_hi, envelope->trace_id_lo, first);
+    }
+    return local;
+}
+#endif
+
 KEEL_WASM_ABI int64_t keel_task_local_push(int64_t id, int64_t value_address) {
     const keel_str_t* value = (const keel_str_t*)(intptr_t)value_address;
     const size_t size = keel_str_len(*value);
+#if !defined(__wasm__)
+    if (is_envelope_id(id)) return (int64_t)(intptr_t)push_envelope_id(id, keel_str_data(value), size);
+#endif
     keel_task_local_t* local = push_local(id, size);
     if (size) memcpy(local->bytes, keel_str_data(value), size);
-#if !defined(__wasm__)
-    bind_envelope_id(local);
-#endif
     return (int64_t)(intptr_t)local;
 }
 
 KEEL_WASM_ABI void keel_task_local_pop(int64_t binding) {
+#if !defined(__wasm__)
+    if (!binding) return;  // A rejected trace or span binding installed no scope.
+#endif
     keel_task_local_t* local = (keel_task_local_t*)(intptr_t)binding;
     if (current_local() != local)
         keel_rt_fatal_trap(KEEL_RT_TRAP_TEXT("task-local scope out of order"));
@@ -224,13 +230,10 @@ static const keel_task_local_t* find_local(int64_t id) {
 KEEL_WASM_ABI bool keel_task_local_get(int64_t id, int64_t out_address) {
     keel_str_t* out = (keel_str_t*)(intptr_t)out_address;
 #if !defined(__wasm__)
-    if (read_envelope_id(id, out)) return true;
+    if (is_envelope_id(id)) return read_envelope_id(id, out);
 #endif
     const keel_task_local_t* local = find_local(id);
     if (!local) return false;
-#if !defined(__wasm__)
-    if (local->envelope_binding) return false;
-#endif
     keel_str_value_copy(out, local->bytes, local->size, 0);
     return true;
 }

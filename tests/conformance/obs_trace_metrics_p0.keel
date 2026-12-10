@@ -66,6 +66,47 @@ fn test_trace_inheritance() {
     assert(request_id().get() == current_task_request_id())
 }
 
+@test("invalid trace and span bindings preserve envelope agreement across spawn")
+fn test_invalid_trace_bindings() {
+    let initial = current_task_envelope()
+    defer { let _ = set_current_task_trace(initial.trace_id_hi, initial.trace_id_lo, initial.span_id) }
+    assert(set_current_task_trace(0, 0, 0))
+    let manager = TaskMgr.local(2)
+    defer manager.destroy()
+
+    trace_id().with("legacy-alias", || {
+        span_id().with("0000000000000000", || {
+            assert(trace_id().get().is_none() && span_id().get().is_none())
+            assert(manager.spawn(|| {
+                let envelope = current_task_envelope()
+                assert(envelope.trace_id_hi == 0 && envelope.trace_id_lo == 0 && envelope.span_id == 0)
+                assert(trace_id().get().is_none() && span_id().get().is_none())
+            }).is_ok())
+        })
+    })
+
+    let trace = "f123456789abcdef0123456789abcdef"
+    let span = "fedcba9876543210"
+    trace_id().with(trace, || {
+        span_id().with(span, || {
+            trace_id().with("00000000000000000000000000000000", || {
+                span_id().with("Fedcba9876543210", || {
+                    assert(trace_id().get_or("") == trace && span_id().get_or("") == span)
+                    assert(manager.spawn(move || {
+                        let envelope = current_task_envelope()
+                        assert(envelope.trace_id_hi == 17375808098319191535)
+                        assert(envelope.trace_id_lo == 81985529216486895)
+                        assert(envelope.span_id == 18364758544493064720)
+                        assert(trace_id().get_or("") == trace && span_id().get_or("") == span)
+                    }).is_ok())
+                })
+            })
+        })
+    })
+    assert(trace_id().get().is_none() && span_id().get().is_none())
+    assert(manager.join(0))
+}
+
 @test("W3C trace context validates and preserves wire values")
 fn test_w3c_trace_context() {
     let wire = "00-f123456789abcdef0123456789abcdef-fedcba9876543210-a5"
