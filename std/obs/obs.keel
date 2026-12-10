@@ -439,6 +439,8 @@ pub enum ObsErr {
     ExportFailed,
     NegativeValue,
     Overflow,
+    InvalidSeriesLimit,
+    SeriesLimitExceeded,
 }
 
 fn ascii_letter(byte: i64) -> bool {
@@ -979,11 +981,27 @@ fn destroy_metric_descriptor(descriptor: MetricDescriptor) -> void {
 pub struct MetricsRegistry {
     gate: CoMutex,
     families: Vec[MetricFamily],
+    max_series_per_family: i64,
 }
 
+const DEFAULT_MAX_SERIES_PER_FAMILY: i64 = 1024
+
 impl MetricsRegistry {
+    /// Create a registry with at most 1024 series per family.
     pub fn create() -> MetricsRegistry {
-        return MetricsRegistry { gate: CoMutex.create(), families: metric_vector[MetricFamily](0) }
+        return MetricsRegistry.allocate(DEFAULT_MAX_SERIES_PER_FAMILY)
+    }
+
+    pub fn create_with_series_limit(max_series_per_family: i64) -> Result[MetricsRegistry, ObsErr] {
+        if max_series_per_family <= 0 { return Err(ObsErr.InvalidSeriesLimit) }
+        return Ok(MetricsRegistry.allocate(max_series_per_family))
+    }
+
+    fn allocate(max_series_per_family: i64) -> MetricsRegistry {
+        return MetricsRegistry {
+            gate: CoMutex.create(), families: metric_vector[MetricFamily](0),
+            max_series_per_family: max_series_per_family,
+        }
     }
 
     fn register(self, name: String, help: String, kind: MetricKind,
@@ -1029,6 +1047,9 @@ impl MetricsRegistry {
                     let series = family.series.index_get(j)
                     if series.matches(labels) { return Ok(series) }
                     j += 1
+                }
+                if family.series.len() >= self.max_series_per_family {
+                    return Err(ObsErr.SeriesLimitExceeded)
                 }
                 let added = MetricSeries.create(descriptor, labels)
                 family.series.push(added)
