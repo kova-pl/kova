@@ -9,6 +9,7 @@ import std.fmt
 import std.task
 import std.text
 import std.time.{unix_now_ms}
+import rt.obs.task_context.{current_task_envelope}
 
 import core.obs.log_export.{
     ExportLogRecord, ExportLogField, ExportLogText, LOG_EXPORT_CAPACITY, LOG_TEXT_CAPACITY,
@@ -144,10 +145,14 @@ pub fn with_log_fields[R](fields: LogFields, body: fn() -> R) -> R {
     return snapshot.bind[R](body)
 }
 
-fn scoped_log_fields(mut explicit: LogFields) -> LogFields {
+fn scoped_log_fields(mut explicit: LogFields, include_trace: bool, include_span: bool) -> LogFields {
     let mut fields = LogFields.empty()
-    if let Some(trace) = trace_id().get() { fields = fields.str("trace_id", trace) }
-    if let Some(span) = span_id().get() { fields = fields.str("span_id", span) }
+    if include_trace {
+        if let Some(trace) = trace_id().get() { fields = fields.str("trace_id", trace) }
+    }
+    if include_span {
+        if let Some(span) = span_id().get() { fields = fields.str("span_id", span) }
+    }
     if let Some(request) = request_id().get() { fields = fields.str("request_id", request) }
     fields = fields.merge(inherited_log_fields())
     let mut index = 0
@@ -260,6 +265,14 @@ pub fn poll_log() -> Option[ExportLogRecord] { return export_log_poll() }
 
 pub fn dropped_logs() -> u64 { return export_log_dropped() }
 
+@inline(.never)
+fn log_anchor_context() -> i64 {
+    let envelope = current_task_envelope()
+    let trace = if envelope.trace_id_hi != 0 || envelope.trace_id_lo != 0 { 1 } else { 0 }
+    let span = if envelope.span_id != 0 { 2 } else { 0 }
+    return trace | span
+}
+
 pub struct Logger {
     minimum: LogLevel,
     base_fields: LogFields,
@@ -292,7 +305,7 @@ impl Logger {
         if !self.enabled(level) {
             return ""
         }
-        let merged_fields = scoped_log_fields(self.base_fields.merge(fields))
+        let merged_fields = scoped_log_fields(self.base_fields.merge(fields), true, true)
         let buffer = unsafe { keel_buf_new() }
         defer { unsafe { keel_buf_free(buffer) } }
         unsafe { keel_buf_push_str(buffer, "{\"level\":") }
@@ -331,7 +344,9 @@ impl Logger {
 
     pub fn emit_at(self, level: LogLevel, site_id: u32, msg: String, fields: LogFields) -> void {
         if !self.enabled(level) { return }
-        let merged = scoped_log_fields(self.base_fields.merge(fields))
+        // Native anchors already carry numeric correlation without consuming field slots.
+        let anchor = log_anchor_context()
+        let merged = scoped_log_fields(self.base_fields.merge(fields), (anchor & 1) == 0, (anchor & 2) == 0)
         let mut record = empty_export_record(builtin.lossy_to[u32](level_rank(level)), site_id)
         record.message = copy_export_text(msg)
         record.field_count = builtin.lossy_to[u32](merged.size)
