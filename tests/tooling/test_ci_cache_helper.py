@@ -49,7 +49,7 @@ class RepositoryFixture(unittest.TestCase):
             "toolchain-sdk.lock.json",
             json.dumps({
                 "schema_version": 1,
-                "tag": "llvm-23.1.6-sdk-v1",
+                "tag": "llvm-23.1.6-sdk-v2",
                 "llvm_version": "23.1.6",
                 "targets": {},
             }),
@@ -119,7 +119,8 @@ set(_keel_bridge_libs ${_keel_bridge_libs})
         sdk = self.root / "sdk"
         sdk.mkdir(parents=True, exist_ok=True)
         document = {
-            "tag": "llvm-23.1.6-sdk-v1",
+            "schema_version": 2,
+            "tag": "llvm-23.1.6-sdk-v2",
             "target": "macos-arm64",
             "llvm_version": "23.1.6",
         }
@@ -637,8 +638,8 @@ class NativeKeysTests(RepositoryFixture):
             "toolchain-sdk.lock.json",
             json.dumps({
                 "schema_version": 1,
-                "tag": "llvm-23.1.6-sdk-v2",
-                "llvm_version": "23.1.6",
+                "tag": "llvm-23.1.7-sdk-v2",
+                "llvm_version": "23.1.7",
                 "targets": {},
             }),
         )
