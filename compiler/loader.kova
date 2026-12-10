@@ -195,20 +195,42 @@ fn has_bundled_import_namespace(name: String) -> bool {
     return str_starts_with(name, "std.") || is_rt_package_name(name) || str_starts_with(name, "x.")
 }
 
-fn package_local_bare_imports(project: i64, file: String, dir: String, root: String,
-                              logical_name: String, package_name: String, origin: i64) -> bool {
-    if origin == 2 || has_bundled_import_namespace(logical_name) || has_bundled_import_namespace(package_name) {
-        return true
+fn in_extension_tree(st: CompilerState, project: i64, dir: String, root: String) -> bool {
+    let mut ancestor = dir
+    while ancestor != root {
+        if path_basename(ancestor) == "x" { return true }
+        let parent = path_dirname(ancestor)
+        if parent == root && path_basename(root) == "x" {
+            // The entry may itself be in x/. Look for the extension's entry
+            // file so ordinary subdirectories can still use the entry root.
+            let nested = path_join(ancestor, path_basename(ancestor))
+            for extension in [".kova", ".bmeta"] {
+                if source_candidate(st, project, nested + extension) != "" ||
+                    source_candidate(st, project, ancestor + extension) != "" { return true }
+            }
+        }
+        ancestor = parent
     }
+    return false
+}
+
+fn package_local_bare_imports(st: CompilerState, project: i64, file: String, dir: String, root: String,
+                              declared_package: String, origin: i64) -> bool {
+    if origin == 2 || has_bundled_import_namespace(declared_package) { return true }
     if project != 0 {
         // Dependency mounts can be inside the entry project's source tree.
         if host_mounted_source(project, file) != "" { return true }
+    }
+    if dir == root || str_starts_with(dir, path_join(root, "")) {
+        return in_extension_tree(st, project, dir, root)
+    }
+    if project != 0 {
         let project_root = unsafe { host_project_root(project) }
         if project_root != "" && (dir == project_root || str_starts_with(dir, path_join(project_root, ""))) {
-            return false
+            return in_extension_tree(st, project, dir, project_root)
         }
     }
-    return dir != root && !str_starts_with(dir, path_join(root, "")) && stage1_import_root(dir, root) == root
+    return stage1_import_root(dir, root) == root
 }
 
 fn resolve_relative_import(st: CompilerState, project: i64, dir: String, root: String, relative: String,
@@ -323,11 +345,11 @@ fn snapshot_source(st: CompilerState, file: String, source: String, package_name
 // Paths and completion marks share an index. A path
 // without a completion mark is on the active DFS stack.
 fn load_module(st: CompilerState, loader: i64, root: String, file: String, logical_name: String) -> bool {
-    return load_module_exports(st, loader, root, file, logical_name, false, false)
+    return load_module_exports(st, loader, root, file, logical_name, false)
 }
 
 fn load_module_exports(st: CompilerState, loader: i64, root: String, file: String,
-                       logical_name: String, eprintln_only: bool, package_local_parent: bool) -> bool {
+                       logical_name: String, eprintln_only: bool) -> bool {
     let paths = ivec_get(loader, 0)
     let loaded = ivec_get(loader, 1)
     let starts = ivec_get(loader, 2)
@@ -406,7 +428,8 @@ fn load_module_exports(st: CompilerState, loader: i64, root: String, file: Strin
         }
         attributes = cur_pos(st)
     }
-    if consume_kw(st, "package") {
+    let has_package_declaration = consume_kw(st, "package")
+    if has_package_declaration {
         package_name = peek_text(st)
         if !expect_kind(st, TOK_IDENT, "a package name") {
             return false
@@ -433,8 +456,10 @@ fn load_module_exports(st: CompilerState, loader: i64, root: String, file: Strin
 
     let dir = if from_stdin { root } else { path_dirname(file) }
     let runtime_source = is_rt_package_name(package_name)
-    let package_local = package_local_parent ||
-        package_local_bare_imports(project, file, dir, root, logical_name, package_name, origin)
+    // The DFS cache is keyed by file. Its import scope must be the same
+    // regardless of which import reaches the file first.
+    let declared_package = if has_package_declaration { package_name } else { "" }
+    let package_local = package_local_bare_imports(st, project, file, dir, root, declared_package, origin)
     let import_start = cur_pos(st)
     while at_kw(st, "import") {
         let import_pos = cur_pos(st)
@@ -519,7 +544,7 @@ fn load_module_exports(st: CompilerState, loader: i64, root: String, file: Strin
             }
             let previous = find_indexed_loaded_path(path_index, paths, resolved)
             if previous < 0 {
-                if !load_module_exports(st, loader, root, resolved, name, false, local_bare_import) {
+                if !load_module(st, loader, root, resolved, name) {
                     return false
                 }
                 set_pos(st, next)
@@ -629,7 +654,7 @@ fn load_implicit_module(st: CompilerState, loader: i64, root: String, relative: 
     let path: String = resolve_bundled_source(st, root, relative, leaf)
     if str_eq(path, "") { return false }
     if find_indexed_loaded_path(ivec_get(loader, 4), ivec_get(loader, 0), path) >= 0 { return true }
-    return load_module_exports(st, loader, root, path, logical, true, false)
+    return load_module_exports(st, loader, root, path, logical, true)
 }
 
 fn load_implicit_path(st: CompilerState, loader: i64, root: String, path: String, logical: String) -> bool {
