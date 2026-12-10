@@ -73,6 +73,17 @@ uint64_t keel_task_causal_take_admission(int64_t breaker_id) {
     return watermark;
 }
 
+uint64_t keel_task_causal_test_admission_count(void) {
+    const keel_task_causal_slot_t* slot = keel_carrier_causal_slot();
+    if (!slot) slot = keel_carrier_thread_causal_slot(false);
+    if (!slot) return 0;
+
+    uint64_t count = 0;
+    for (const keel_task_admission_t* admission = slot->admissions; admission; admission = admission->next)
+        ++count;
+    return count;
+}
+
 void keel_task_causal_clear_admissions(keel_task_causal_slot_t* slot) {
     while (slot->admissions) {
         keel_task_admission_t* admission = slot->admissions;

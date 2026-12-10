@@ -18,6 +18,9 @@ extern "C" fn keel_obs_err_breadcrumb_at(age: u32) -> u32
 @no_alloc
 @no_suspend
 extern "C" fn keel_task_causal_breadcrumb_occurrence_at(age: u32) -> u64
+@no_alloc
+@no_suspend
+extern "C" fn keel_task_causal_test_admission_count() -> u64
 
 fn independent_error(first: bool) -> Result[i64, i64] {
     if first { return Err(11) }
@@ -224,6 +227,19 @@ fn test_nested_breaker_admissions_keep_outer_watermark() {
     assert_msg(trip.occurrence_id > earlier.occurrence_id,
         "the outer failure must trip with a fresh cause after the inner success")
     assert(trip.cause_tag == CAUSE_CIRCUIT_TRIPPED)
+}
+
+@test("destroy drains both outstanding admissions to the same breaker")
+fn test_breaker_destroy_drains_admissions() {
+    let breaker = CircuitBreaker.create(1, 100)
+    let before = unsafe { keel_task_causal_test_admission_count() }
+    let _ = record_failure_cause(412, 52)
+    assert(breaker.allow(10))
+    assert(breaker.allow(11))
+    assert(unsafe { keel_task_causal_test_admission_count() } == before + 2)
+    breaker.destroy()
+    assert_msg(unsafe { keel_task_causal_test_admission_count() } == before,
+        "destroy must release both admissions before task exit")
 }
 
 @test("a fresh cause can trip a breaker without an admission")
