@@ -44,17 +44,18 @@ static keel_task_admission_t** admission_link(keel_task_causal_slot_t* slot, int
 uint64_t keel_task_causal_admit(int64_t breaker_id) {
     keel_task_causal_slot_t* slot = keel_carrier_causal_slot();
     uint64_t watermark = (slot ? slot : &thread_causal)->failure.occurrence_id;
-    /* A task with no failure has no older admission to replace. */
+    /* A task with no failure has no earlier occurrence to exclude. */
     if (!watermark) return 0;
     if (!slot) slot = keel_carrier_thread_causal_slot(true);
 
-    keel_task_admission_t** link = admission_link(slot, breaker_id);
-    if (!*link) {
-        *link = malloc(sizeof(**link));
-        if (!*link) keel_rt_fatal_trap("cannot allocate breaker admission");
-        **link = (keel_task_admission_t){.breaker_id = breaker_id};
-    }
-    (*link)->watermark = watermark;
+    keel_task_admission_t* admission = malloc(sizeof(*admission));
+    if (!admission) keel_rt_fatal_trap("cannot allocate breaker admission");
+    *admission = (keel_task_admission_t){
+        .next = slot->admissions,
+        .breaker_id = breaker_id,
+        .watermark = watermark,
+    };
+    slot->admissions = admission;
     return watermark;
 }
 
