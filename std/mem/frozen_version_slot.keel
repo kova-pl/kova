@@ -15,6 +15,7 @@ pub enum VersionSlotErr {
     ConcurrentPublishRejected,
     BudgetBackpressure,
     InvalidCandidateBytes,
+    OutOfMemory,
 }
 
 /// The sole owner. Call retain before handing slot access to another task.
@@ -87,8 +88,13 @@ impl[T] FrozenVersionSlot[T] {
             return Err(VersionSlotErr.BudgetBackpressure)
         }
         let ctrl = __alloc_state(FVS_METADATA_LOCK + 8)
+        if ctrl == 0 { return Err(VersionSlotErr.OutOfMemory) }
         let elem_sz = if sizeof[T]() > 0 { sizeof[T]() } else { 8 }
         let box0 = __alloc_state(elem_sz)
+        if box0 == 0 {
+            __free_state(ctrl)
+            return Err(VersionSlotErr.OutOfMemory)
+        }
         unsafe {
             ptr_store[T](box0, 0, initial)
             ptr_store[i64](ctrl, 0, 1)
@@ -191,13 +197,9 @@ impl[T] FrozenVersionSlotRef[T] {
             if closed { return Err(VersionSlotErr.SlotClosed) }
             return Err(VersionSlotErr.ConcurrentPublishRejected)
         }
-        let elem_sz = if sizeof[T]() > 0 { sizeof[T]() } else { 8 }
-        let new_box = __alloc_state(elem_sz)
-        unsafe { ptr_store[T](new_box, 0, candidate) }
         __fvs_lock(ctrl)
         defer __fvs_finish_publish(ctrl, gate)
         if unsafe { ptr_load[i64](ctrl, 1) } != 0 {
-            __free_state(new_box)
             return Err(VersionSlotErr.SlotClosed)
         }
 
@@ -210,9 +212,15 @@ impl[T] FrozenVersionSlotRef[T] {
         let retained_old_bytes = if cur_leases > 0 { cur_bytes } else { 0 }
         let live_ret_bytes = if ret_leases > 0 { ret_bytes } else { 0 }
         if (ret_leases > 0 && cur_leases > 0) || candidate_bytes > budget - retained_old_bytes - live_ret_bytes {
-            __free_state(new_box)
             return Err(VersionSlotErr.BudgetBackpressure)
         }
+
+        // Keep metadata locked through allocation and commit, so close and lease
+        // changes cannot invalidate admission. Rejections never allocate a box.
+        let elem_sz = if sizeof[T]() > 0 { sizeof[T]() } else { 8 }
+        let new_box = __alloc_state(elem_sz)
+        if new_box == 0 { return Err(VersionSlotErr.OutOfMemory) }
+        unsafe { ptr_store[T](new_box, 0, candidate) }
 
         let old_box = unsafe { ptr_load[i64](ctrl, 9) }
         let next_epoch = unsafe { ptr_load[i64](ctrl, 3) } + 1

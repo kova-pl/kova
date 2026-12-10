@@ -181,6 +181,51 @@ fn exercise_publish_teardown() -> void {
     assert_eq(tasks.completed(), TEARDOWN_RACES)
 }
 
+fn exercise_publish_rejections() -> void {
+    let owner = FrozenVersionSlot[i64].create(3, 16, 10, 8) catch {
+        assert_msg(false, "could not create rejection test slot")
+        return
+    }
+    assert(match owner.try_admit_and_publish(20, -1) {
+        Err(.InvalidCandidateBytes) => true, _ => false,
+    })
+    assert(match owner.try_admit_and_publish(20, 17) {
+        Err(.BudgetBackpressure) => true, _ => false,
+    })
+    assert_eq(owner.active_budget_bytes(), 8)
+    let old = owner.acquire_lease() catch {
+        (move owner).release_slot_owner()
+        assert_msg(false, "could not acquire initial rejection test lease")
+        return
+    }
+    assert(match owner.try_admit_and_publish(20, 8) { Ok(_) => true, _ => false })
+    let current = owner.acquire_lease() catch {
+        (move old).release()
+        (move owner).release_slot_owner()
+        assert_msg(false, "could not acquire current rejection test lease")
+        return
+    }
+    // Both cohorts are leased: reject even a zero-byte candidate without
+    // changing either snapshot or leaving the publisher gate set.
+    assert(match owner.try_admit_and_publish(30, 0) {
+        Err(.BudgetBackpressure) => true, _ => false,
+    })
+    assert_eq(old.get(), 10)
+    assert_eq(current.get(), 20)
+    assert_eq(owner.active_budget_bytes(), 16)
+    (move old).release()
+    assert(match owner.try_admit_and_publish(30, 8) { Ok(_) => true, _ => false })
+    (move current).release()
+    assert(match owner.try_admit_and_publish(40, 8) { Ok(_) => true, _ => false })
+    assert(match owner.close() { Ok(_) => true, _ => false })
+    assert(match owner.try_admit_and_publish(50, 8) { Err(.SlotClosed) => true, _ => false })
+    assert(match owner.close() { Err(.AlreadyClosed) => true, _ => false })
+    let retained = owner.retain()
+    (move owner).release_slot_owner()
+    assert(match retained.try_admit_and_publish(60, 8) { Err(.SlotClosed) => true, _ => false })
+    assert_msg((move retained).release(), "closed slot was not reclaimed")
+}
+
 fn main() -> i64 {
     let mut builder = BufferBuilder[i64].create(1, 1, 2, 64) catch { return 1 }
     let written = match builder.write_next(7) { Ok(_) => true, Err(_) => false }
@@ -244,6 +289,7 @@ fn main() -> i64 {
     assert_eq(tasks.completed(), 4)
     assert(atomic_load_u64(state + 32, .Acquire) == 1)
     exercise_publish_teardown()
+    exercise_publish_rejections()
     println("std/mem modal stress PASS (4 workers, 16000 iterations, 1 final slab release, 128 slot teardown races)")
     return 0
 }
