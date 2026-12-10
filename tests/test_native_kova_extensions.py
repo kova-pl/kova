@@ -268,7 +268,8 @@ def rejects_legacy_paths(compiler, env, work):
     source = 'fn main() -> i64 { println("cutover"); return 0 }\n'
     modern = write(unpacked, "main.kova", source)
     legacy = write(unpacked, "main.keel", source)
-    assert invoke(compiler, env, unpacked, "run", modern) == b"cutover\n"
+    output = invoke(compiler, env, unpacked, "run", modern)
+    assert output.replace(b"\r\n", b"\n") == b"cutover\n"
     for command in (("build", legacy), ("run", legacy), ("check", legacy), (legacy,)):
         invoke(compiler, env, unpacked, *command, status=None,
                diagnostic="unsupported file extension: expected .kova source")
@@ -278,7 +279,8 @@ def rejects_legacy_paths(compiler, env, work):
     invoke(compiler, env, unpacked, "fmt", legacy.name, status=2,
            diagnostic="unsupported file extension: expected .kova source")
     assert legacy.read_bytes() == unformatted
-    assert invoke(compiler, env, unpacked, "fmt", "--stdin", stdin=unformatted) == b"fn main() -> i64 { 0 }\n"
+    output = invoke(compiler, env, unpacked, "fmt", "--stdin", stdin=unformatted)
+    assert output.replace(b"\r\n", b"\n") == b"fn main() -> i64 { 0 }\n"
     rejects_legacy_lsp(compiler, env, unpacked, legacy)
 
     write(unpacked, "keel.mod", '.{ name: "legacy" }\n')
