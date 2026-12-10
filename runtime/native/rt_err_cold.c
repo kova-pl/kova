@@ -9,6 +9,7 @@
 
 #if !defined(__wasm__)
 #include "keel/runtime/rt_internal.h"
+#include "keel/runtime/rt_keel_abi.h"
 #include <stdlib.h>
 #include <string.h>
 #endif
@@ -26,6 +27,69 @@ static _Atomic uint64_t next_failure_id = 1;
 static keel_task_causal_slot_t* current_causal_slot(void) {
     keel_task_causal_slot_t* slot = keel_carrier_causal_slot();
     return slot ? slot : &thread_causal;
+}
+
+struct keel_task_admission {
+    keel_task_admission_t* next;
+    int64_t breaker_id;
+    uint64_t watermark;
+};
+
+static keel_task_admission_t** admission_link(keel_task_causal_slot_t* slot, int64_t breaker_id) {
+    keel_task_admission_t** link = &slot->admissions;
+    while (*link && (*link)->breaker_id != breaker_id) link = &(*link)->next;
+    return link;
+}
+
+uint64_t keel_task_causal_admit(int64_t breaker_id) {
+    keel_task_causal_slot_t* slot = keel_carrier_causal_slot();
+    uint64_t watermark = (slot ? slot : &thread_causal)->failure.occurrence_id;
+    /* A task with no failure has no earlier occurrence to exclude. */
+    if (!watermark) return 0;
+    if (!slot) slot = keel_carrier_thread_causal_slot(true);
+
+    keel_task_admission_t* admission = malloc(sizeof(*admission));
+    if (!admission) keel_rt_fatal_trap("cannot allocate breaker admission");
+    *admission = (keel_task_admission_t){
+        .next = slot->admissions,
+        .breaker_id = breaker_id,
+        .watermark = watermark,
+    };
+    slot->admissions = admission;
+    return watermark;
+}
+
+uint64_t keel_task_causal_take_admission(int64_t breaker_id) {
+    keel_task_causal_slot_t* slot = keel_carrier_causal_slot();
+    if (!slot) slot = keel_carrier_thread_causal_slot(false);
+    if (!slot) return 0;
+
+    keel_task_admission_t** link = admission_link(slot, breaker_id);
+    keel_task_admission_t* admission = *link;
+    if (!admission) return 0;
+    uint64_t watermark = admission->watermark;
+    *link = admission->next;
+    free(admission);
+    return watermark;
+}
+
+uint64_t keel_task_causal_test_admission_count(void) {
+    const keel_task_causal_slot_t* slot = keel_carrier_causal_slot();
+    if (!slot) slot = keel_carrier_thread_causal_slot(false);
+    if (!slot) return 0;
+
+    uint64_t count = 0;
+    for (const keel_task_admission_t* admission = slot->admissions; admission; admission = admission->next)
+        ++count;
+    return count;
+}
+
+void keel_task_causal_clear_admissions(keel_task_causal_slot_t* slot) {
+    while (slot->admissions) {
+        keel_task_admission_t* admission = slot->admissions;
+        slot->admissions = admission->next;
+        free(admission);
+    }
 }
 
 const keel_failure_cause_t* keel_task_causal_current(void) {
@@ -130,6 +194,8 @@ uint64_t keel_task_causal_breadcrumb_occurrence_at(uint32_t age) {
 }
 #elif defined(__wasm__)
 /* Wasm has no native task causal plane. These are only linked by resilience. */
+KEEL_WASM_ABI uint64_t keel_task_causal_admit(int64_t breaker_id) { (void)breaker_id; return 0; }
+KEEL_WASM_ABI uint64_t keel_task_causal_take_admission(int64_t breaker_id) { (void)breaker_id; return 0; }
 KEEL_WASM_ABI const keel_failure_cause_t* keel_task_causal_current(void) { return NULL; }
 KEEL_WASM_ABI uint64_t keel_task_causal_related_occurrence(void) { return 0; }
 KEEL_WASM_ABI uint64_t keel_task_causal_retry_enter(void) { return 0; }

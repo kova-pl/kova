@@ -10,6 +10,8 @@ typedef struct {
     uint32_t site_id;
 } keel_failure_cause_t;
 
+typedef struct keel_task_admission keel_task_admission_t;
+
 /* Owned by one logical task lease, outside the compiler's coroutine frames. */
 typedef struct {
     keel_failure_cause_t failure;
@@ -21,10 +23,13 @@ typedef struct {
     uint32_t count;
     bool start_next;
     bool explicit_origin_pending;
+    keel_task_admission_t* admissions;
 } keel_task_causal_slot_t;
 
 keel_task_causal_slot_t* keel_carrier_causal_slot(void);
+keel_task_causal_slot_t* keel_carrier_thread_causal_slot(bool create);
 keel_task_causal_slot_t* keel_stackless_causal_slot(void);
+void keel_task_causal_clear_admissions(keel_task_causal_slot_t* slot);
 
 const keel_failure_cause_t* keel_task_causal_current(void);
 const keel_task_causal_slot_t* keel_task_causal_note_site(uint32_t site_id);
