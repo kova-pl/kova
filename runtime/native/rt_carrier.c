@@ -333,9 +333,19 @@ static KEEL_THREAD_LOCAL keel_task_envelope_64b_t thread_envelope;
 static KEEL_THREAD_LOCAL keel_task_envelope_64b_t* active_envelope;
 static keel_exec_rec_t* thread_root(void);
 
+#if defined(__linux__)
+/* Standalone flight recorder clients can link the carrier without stackless tasks. */
+#pragma weak keel_stackless_causal_slot
+#endif
+
 keel_task_causal_slot_t* keel_carrier_causal_slot(void) {
-    keel_task_causal_slot_t* stackless = keel_stackless_causal_slot();
-    if (stackless) return stackless;
+#if defined(__linux__)
+    if (keel_stackless_causal_slot)
+#endif
+    {
+        keel_task_causal_slot_t* stackless = keel_stackless_causal_slot();
+        if (stackless) return stackless;
+    }
     return bound_rec ? &bound_rec->causal : NULL;
 }
 
