@@ -1156,7 +1156,6 @@ verify_v1() {
             v1_p0_s1_neg_cross_island.keel|v1_p0_s1_neg_cross_write.keel|\
             v1_p0_s1_neg_parallel_allocation.keel|v1_p0_s1_neg_spawn_capture.keel) code=E0908 ;;
             v1_p0_s1_neg_overlap.keel) code=E0909 ;;
-            v1_p1_s1_using_neg.keel) code=E0910 ;;
             v1_p1_s1_isolate_crossing_neg.keel|v1_p1_s1_isolate_mut_neg.keel) code=E0911 ;;
             v1_p1_s1_error_manager_neg.keel) code=E0912 ;;
             v1_p1_s1_generic_bound_neg.keel) code=E0913 ;;

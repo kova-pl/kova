@@ -1497,7 +1497,6 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool, isolating: bool,
     let id: i64 = next_closure_id(st)
 
     let base: i64 = var_count(st)
-    let using_slots = if owned_captures { suspend_spawn_capture_guards(st, base) } else { 0 }
     let captures: i64 = ivec_new()
     let old_captures: i64 = read_state_cell(st.closure_captures)
     let old_base: i64 = read_state_cell(st.closure_base)
@@ -1608,7 +1607,6 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool, isolating: bool,
         report_error_at(st, pos, "E0712", "a closure cannot return an `@view` value")
     }
     restore_vars(st, base)
-    if owned_captures { restore_spawn_capture_guards(st, using_slots) }
     write_state_cell(st.closure_captures, old_captures)
     write_state_cell(st.closure_base, old_base)
     write_state_cell(st.return_ty, old_ret)
@@ -2039,7 +2037,7 @@ fn parse_result_error_context(st: CompilerState, pos: i64, ty: i64, receiver: St
         if unpin >= 0 {
             emit_stmt(st, "EXPR", "expr", " " + container_call(st, unpin, original, ""))
         }
-        using_set_armed(st, guard, false)
+        emit_stmt(st, "EXPR", "expr", f" (call keel_cleanup_disarm (var {guard}))")
     }
     let prelude = end_capture(st, capture)
     write_state_cell(st.inline_mode, inline_mode)
@@ -2355,8 +2353,7 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
         check_mut_self_receiver(st, pos, name, receiver_expr, receiver_ty)
         place_call = true
     }
-    if instance && id >= 0 && (receiver_moves(ivec_get(st.fn_moves, id), name) ||
-        (str_eq(name, "close") && !str_eq(using_record(st, operand_binding(st, receiver, false)), ""))) {
+    if instance && id >= 0 && receiver_moves(ivec_get(st.fn_moves, id), name) {
         flow_value_use(st, pos, receiver, receiver_ty, 2)
     }
     let previous = open_receiver_loan(st, if place_call { projection } else { 0 }, pos)
@@ -2709,7 +2706,9 @@ fn parse_unary(st: CompilerState) -> String {
             set_last_ty(st, -1)
             return operand
         }
-        return lower_try_result(st, pos, operand_pos, operand, "`try`")
+        let result = lower_try_result(st, pos, operand_pos, operand, "`try`")
+        serial_observe_try(st, operand, result)
+        return result
     }
     let kind: i64 = peek_kind(st)
     if kind == 45 && peek_kind_at(st, 1) == 2 && peek_kind_at(st, 2) != 46 && !str_eq(token_text(st, pos + 2), "as") {
@@ -3318,8 +3317,8 @@ fn parse_container_for(st: CompilerState, pos: i64, ty: i64, value: String, firs
     emit_activation_loop_exit(st)
 }
 
-fn parse_let(st: CompilerState, using_slot: bool) {
-    if !using_slot && destructuring_start(st) {
+fn parse_let(st: CompilerState) {
+    if destructuring_start(st) {
         parse_destructuring_let(st)
         return
     }
@@ -3347,7 +3346,7 @@ fn parse_let(st: CompilerState, using_slot: bool) {
             token_text(st, name_pos) + " = bind[...](...)`")
     }
     if peek_kind(st) == 1 && str_eq(peek_text(st), "meta") && peek_kind_at(st, 1) == 46 &&
-        str_eq(token_text(st, cur_pos(st) + 2), "builder") && !using_slot {
+        str_eq(token_text(st, cur_pos(st) + 2), "builder") {
         parse_builder_decl(st, name_pos, ty)
         return
     }
@@ -3388,7 +3387,7 @@ fn parse_let(st: CompilerState, using_slot: bool) {
         }
     }
     if str_eq(token_text(st, name_pos), "_") {
-        if using_slot { report_error_at(st, name_pos, "E0910", "`using` requires a named resource binding") }
+        serial_observe_value(st, init, -1)
         check_discard(st, init_pos, init, ty)
         emit_stmt(st, "EXPR", "expr", " " + init)
         return
@@ -3401,13 +3400,14 @@ fn parse_let(st: CompilerState, using_slot: bool) {
     } else { 0 }
     let name = reg_var(st, name_pos, ty, is_mut)
     let binding = var_count(st) - 1
+    serial_observe_value(st, init, binding)
     ivec_set(st.var_effect_nodes, binding, target)
     if is_bind_rhs {
         st.bind_locals.push(var_kir_value(st, binding))
     }
     ivec_set(st.var_sensitive, binding, sensitivity)
     ivec_set(st.var_island_origins, binding, origin)
-    flow_binding_event(st, binding, if using_slot { 11 } else { 3 }, name_pos)
+    flow_binding_event(st, binding, 3, name_pos)
     ivec_set(st.var_evacuation, var_count(st) - 1, evacuation)
     let placement = placement_origin(st, ty, init)
     ivec_set(st.var_managers, binding, placement)
@@ -3419,7 +3419,6 @@ fn parse_let(st: CompilerState, using_slot: bool) {
     ivec_set(st.var_type_parameters, var_count(st) - 1, type_parameter)
     emit_stmt(st, "LET", "let", " " + name + " " + ty_to_kir(st, ty) + " " + init)
     emit_cleanup_place(st, binding)
-    if using_slot && ty >= 0 { emit_using_cleanup(st, name_pos, binding) }
 }
 
 fn parse_raw_assignment(st: CompilerState, op: i64) {
@@ -3584,13 +3583,11 @@ fn parse_assignment(st: CompilerState, op: i64) {
         value = string_update_value(st, old_string, value)
         emit_stmt(st, "SET", "set", " " + place + " " + value)
         write_fixed_array_places(st, array_places)
-        if id >= 0 && !str_eq(using_record(st, id), "") { using_update_snapshot(st, id) }
         return
     }
     if op != 61 {
         emit_stmt(st, "UPDATE", "update", " " + token_text(st, op_pos) + " " + place + " " + value)
         write_fixed_array_places(st, array_places)
-        if id >= 0 && !str_eq(using_record(st, id), "") { using_update_snapshot(st, id) }
         return
     }
     if indexed && id >= 0 {
@@ -3605,13 +3602,8 @@ fn parse_assignment(st: CompilerState, op: i64) {
             ivec_set(st.var_managers, id, placement)
         }
         check_placement_origin_escape(st, rhs_pos, placement, ivec_get(st.var_depths, id))
-        let using_slot = using_record(st, id)
-        if whole_binding || str_eq(using_slot, "") { flow_binding_event(st, id, 7, pos) }
+        flow_binding_event(st, id, 7, pos)
         if whole_binding { flow_binding_event(st, id, 3, pos) }
-        if !str_eq(using_slot, "") {
-            using_update_snapshot(st, id)
-            if whole_binding { using_set_armed(st, using_slot, true) }
-        }
     }
 }
 
@@ -3696,10 +3688,8 @@ fn parse_annotated_stmt(st: CompilerState, allow_tail: bool) -> String {
         parse_comptime_if(st, pos)
         return ""
     }
-    let using_slot = using_let_start(st)
-    if using_slot { advance(st) }
     if consume_kw(st, "let") {
-        parse_let(st, using_slot)
+        parse_let(st)
         return ""
     }
     if at_kw(st, "defer") || at_kw(st, "errdefer") {
@@ -3891,10 +3881,12 @@ fn parse_annotated_stmt(st: CompilerState, allow_tail: bool) -> String {
     }
     if allow_tail && peek_kind(st) == 125 && !block_exits(st) {
         let tail: String = resolve_numeric(st, expr, read_state_cell(st.expected_expr_ty))
+        serial_observe_value(st, tail, -1)
         flow_transfer_return(st, expr_pos, tail, get_last_ty(st))
         return tail
     }
     expr = resolve_numeric(st, expr, -1)
+    serial_observe_value(st, expr, -1)
     check_discard(st, expr_pos, expr, get_last_ty(st))
     if !str_eq(expr, "(void)") {
         emit_stmt(st, "EXPR", "expr", " " + expr)
@@ -3974,9 +3966,16 @@ fn parse_block_impl(st: CompilerState, allow_tail: bool, returning: bool) -> Str
     let mut tail: String = ""
     let mut tail_pos = cur_pos(st)
     let mut exits: bool = false
+    let mut previous = SerialHirCall {}
     while peek_kind(st) != 125 && peek_kind(st) != 0 {
         tail_pos = cur_pos(st)
-        tail = parse_stmt(st, allow_tail)
+        if st.serial_perf.is_some() {
+            let (value, statement) = serial_parse_stmt(st, allow_tail, previous)
+            previous = statement
+            tail = value
+        } else {
+            tail = parse_stmt(st, allow_tail)
+        }
         exits = exits || block_exits(st)
     }
     let _close: bool = expect_kind(st, 125, "`}`")

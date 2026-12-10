@@ -187,7 +187,6 @@ fn flow_pattern_match_end(st: CompilerState, match_graph: i64, routes: i64) {
     flow_select(st, ivec_get(match_graph, 1))
 }
 
-const FLOW_USING: i64 = 4
 const FLOW_OWNED_CAPTURE: i64 = 5
 const FLOW_EXIT_UNKNOWN: i64 = -1
 
@@ -200,7 +199,6 @@ fn flow_binding_event(st: CompilerState, id: i64, op: i64, pos: i64) {
     // scopes have released or reused their variable table slots.
     let binding: i64 = ivec_get(st.var_positions, id)
     let mut operation: i64 = op
-    let record = using_record(st, id)
     if op == 2 {
         let pin = active_island_pin(st, id)
         if pin >= 0 {
@@ -209,16 +207,9 @@ fn flow_binding_event(st: CompilerState, id: i64, op: i64, pos: i64) {
             return
         }
     }
-    if op == 2 && !str_eq(record, "") {
-        if id < read_state_cell(st.closure_base) {
-            report_error_at(st, pos, "E0910", "cannot consume a using binding captured from an enclosing scope")
-        } else {
-            using_set_armed(st, record, false)
-        }
-    }
     if op == 1 {
         flow_capture_read(graph, id, binding)
-    } else if op == 2 || op == 3 || op == 10 || op == 11 {
+    } else if op == 2 || op == 3 || op == 10 {
         let tracked: i64 = ivec_get(graph, 2)
         let mut obligation: i64 = 0
         if op == 3 || op == 10 {
@@ -227,10 +218,6 @@ fn flow_binding_event(st: CompilerState, id: i64, op: i64, pos: i64) {
                 obligation = 3
                 operation = 3
             }
-        }
-        if op == 11 {
-            obligation = FLOW_USING
-            operation = 3
         }
         if (obligation != 0 || op == 2) && !contains_number(tracked, binding) {
             let _binding: i64 = ivec_push(tracked, binding)
@@ -293,10 +280,6 @@ fn operand_binding(st: CompilerState, operand: String, allow_field: bool) -> i64
 
 fn flow_move_operand(st: CompilerState, pos: i64, operand: String) {
     let binding = operand_binding(st, operand, true)
-    if !str_eq(using_record(st, binding), "") && operand_binding(st, operand, false) < 0 {
-        report_error_at(st, pos, "E0910", "cannot partially move a using binding")
-        return
-    }
     flow_binding_event(st, binding, 2, pos)
 }
 
@@ -333,9 +316,6 @@ fn flow_value_use(st: CompilerState, pos: i64, value: String, ty: i64, use: i64)
         flow_move_operand(st, pos, value)
     } else if linear_obligation(st, ty) != 0 {
         flow_binding_event(st, operand_binding(st, value, true), use, pos)
-    } else {
-        let binding = operand_binding(st, value, false)
-        if !str_eq(using_record(st, binding), "") { flow_binding_event(st, binding, use, pos) }
     }
 }
 
@@ -576,12 +556,9 @@ fn solve_move_region(st: CompilerState, analysis: MoveAnalysis, first: i64, limi
             states = if op == 12 { states | deferred } else { deferred }
         } else if ivec_get(node, 1) == analysis.binding {
             if op == 1 && moved == 1 {
-                let code = if analysis.obligation == FLOW_USING { "E0910" } else { "E0208" }
-                report_move_failure(st, analysis, pos, code, "use of moved value")
+                report_move_failure(st, analysis, pos, "E0208", "use of moved value")
             } else if op == 2 || op == 4 {
-                if analysis.obligation == FLOW_USING && moved == 1 {
-                    report_move_failure(st, analysis, pos, "E0910", "use of moved value")
-                } else if op == 4 {
+                if op == 4 {
                     report_move_failure(st, analysis, pos, "E0208", "active `defer` reads the moved value")
                 } else if analysis.obligation == 3 {
                     report_move_failure(st, analysis, pos, "E0713", "cannot move borrowed `@unique` value")
@@ -590,17 +567,13 @@ fn solve_move_region(st: CompilerState, analysis: MoveAnalysis, first: i64, limi
             } else if op == 3 {
                 states = 1
             } else if (op == 6 || op == 7) && moved == 0 {
-                if analysis.obligation == FLOW_USING && op == 7 {
-                    report_move_failure(st, analysis, pos, "E0910", "overwriting armed using binding")
-                } else if analysis.obligation == 1 || analysis.obligation == FLOW_OWNED_CAPTURE {
+                if analysis.obligation == 1 || analysis.obligation == FLOW_OWNED_CAPTURE {
                     report_move_failure(st, analysis, pos, "E0709", "live `@unique` resource would be lost")
                 } else if analysis.obligation == 2 {
                     report_move_failure(st, analysis, pos, "E0711", "unobserved Result would be lost")
                 }
             } else if op == 8 && moved == 0 {
-                if analysis.obligation == FLOW_USING {
-                    report_move_failure(st, analysis, pos, "E0910", "implicit copy of a using binding")
-                } else if analysis.obligation == 1 || analysis.obligation == 3 || analysis.obligation == FLOW_OWNED_CAPTURE {
+                if analysis.obligation == 1 || analysis.obligation == 3 || analysis.obligation == FLOW_OWNED_CAPTURE {
                     report_move_failure(st, analysis, pos, "E0713", "implicit copy of `@unique` value")
                 } else if analysis.obligation == 2 {
                     report_move_failure(st, analysis, pos, "E0710", "implicit copy of unobserved Result")
