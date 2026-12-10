@@ -939,21 +939,22 @@ void keel_osfs_destroy(keel_osfs_t* fs) {
     fs->root = NULL;
 }
 
-/* Keep fs first for the borrowed C APIs that accept the Keel pointer handle.
- * The registry serializes stream admission with destruction without reading
- * through a handle that might already have been freed. */
+/* Keep fs first so releasing a pinned pointer can recover its owner.
+ * The registry gate serializes ID allocation, pinning and removal. */
 typedef struct osfs_owned {
     keel_osfs_t fs;
     struct osfs_owned* next;
     size_t references;
+    uint64_t id;
 } osfs_owned_t;
 
 static keel_wait_gate_t osfs_owned_gate;
 static osfs_owned_t* osfs_owned_roots;
+static uint64_t osfs_last_root_id;
 
-static osfs_owned_t** osfs_owned_link(int64_t fs) {
+static osfs_owned_t** osfs_owned_link(uint64_t id) {
     osfs_owned_t** link = &osfs_owned_roots;
-    while (*link && (int64_t)(intptr_t)&(*link)->fs != fs) link = &(*link)->next;
+    while (*link && (*link)->id != id) link = &(*link)->next;
     return link;
 }
 
@@ -970,21 +971,33 @@ int64_t keel_osfs_open_handle(const char* root_path, keel_io_err_t* status) {
     }
     owned->references = 1;
     keel_wait_gate_lock(&osfs_owned_gate);
+    if (osfs_last_root_id == INT64_MAX) {
+        keel_wait_gate_unlock(&osfs_owned_gate);
+        keel_osfs_destroy(&owned->fs);
+        free(owned);
+        *status = KEEL_IO_OTHER;
+        return 0;
+    }
+    uint64_t id = ++osfs_last_root_id;
+    owned->id = id;
     owned->next = osfs_owned_roots;
     osfs_owned_roots = owned;
     keel_wait_gate_unlock(&osfs_owned_gate);
-    return (int64_t)(intptr_t)&owned->fs;
+    return (int64_t)id;
 }
 
-static osfs_owned_t* osfs_pin(int64_t fs) {
+keel_osfs_t* keel_osfs_acquire_handle(int64_t id) {
+    if (id <= 0) return NULL;
     keel_wait_gate_lock(&osfs_owned_gate);
-    osfs_owned_t* owned = *osfs_owned_link(fs);
+    osfs_owned_t* owned = *osfs_owned_link((uint64_t)id);
     if (owned) ++owned->references;
     keel_wait_gate_unlock(&osfs_owned_gate);
-    return owned;
+    return owned ? &owned->fs : NULL;
 }
 
-static void osfs_release(osfs_owned_t* owned) {
+void keel_osfs_release_handle(keel_osfs_t* fs) {
+    if (!fs) return;
+    osfs_owned_t* owned = (osfs_owned_t*)fs;
     keel_wait_gate_lock(&osfs_owned_gate);
     size_t remaining = --owned->references;
     keel_wait_gate_unlock(&osfs_owned_gate);
@@ -994,13 +1007,13 @@ static void osfs_release(osfs_owned_t* owned) {
     }
 }
 
-void keel_fs_os_destroy(int64_t fs) {
+void keel_fs_os_destroy(int64_t id) {
     keel_wait_gate_lock(&osfs_owned_gate);
-    osfs_owned_t** link = osfs_owned_link(fs);
+    osfs_owned_t** link = osfs_owned_link((uint64_t)id);
     osfs_owned_t* owned = *link;
     if (owned) *link = owned->next;
     keel_wait_gate_unlock(&osfs_owned_gate);
-    if (owned) osfs_release(owned);
+    if (owned) keel_osfs_release_handle(&owned->fs);
 }
 
 typedef struct {
@@ -1227,9 +1240,13 @@ keel_io_err_t keel_osfs_read_at(keel_osfs_t* fs, keel_path_view_t path, uint64_t
     return result;
 }
 
-keel_io_err_t keel_osfs_read_at_bytes(keel_osfs_t* fs, const char* path, size_t path_len,
+keel_io_err_t keel_osfs_read_at_bytes(int64_t fs, const char* path, size_t path_len,
                                     uint64_t offset, uint8_t* data, size_t len, size_t* out_n) {
-    return keel_osfs_read_at(fs, (keel_path_view_t){path, path_len}, offset, data, len, out_n);
+    keel_osfs_t* handle = keel_osfs_acquire_handle(fs);
+    keel_io_err_t result = keel_osfs_read_at(handle, (keel_path_view_t){path, path_len},
+                                           offset, data, len, out_n);
+    keel_osfs_release_handle(handle);
+    return result;
 }
 
 keel_io_err_t keel_osfs_write_at(keel_osfs_t* fs, keel_path_view_t path, uint64_t offset,
@@ -1341,13 +1358,15 @@ static keel_io_err_t osfs_entry_kind(keel_osfs_root_t* root, osfs_handle_t paren
 
 static int osfs_kind(int64_t fs, const char* path) {
     if (!fs || !path || !keel_cap_require(KEEL_CAP_FS_READ)) return 0;
+    keel_osfs_t* handle = keel_osfs_acquire_handle(fs);
     osfs_walk_t walk = {0};
-    keel_io_err_t result = osfs_walk((keel_osfs_t*)(intptr_t)fs,
+    keel_io_err_t result = osfs_walk(handle,
                                      (keel_path_view_t){path, strlen(path)}, false, &walk);
     int kind = 0;
     if (result == KEEL_IO_OK)
         result = osfs_entry_kind(walk.root, walk.parent, walk.storage, walk.leaf, &kind);
     osfs_walk_close(&walk);
+    keel_osfs_release_handle(handle);
     return result == KEEL_IO_OK ? kind : 0;
 }
 
@@ -1358,7 +1377,7 @@ int64_t keel_fs_os_is_file(int64_t fs, const char* path) { return osfs_kind(fs, 
 int64_t keel_fs_os_rename(int64_t fs, const char* from, const char* to) {
     if (!keel_cap_require(KEEL_CAP_FS_WRITE)) return KEEL_IO_PERMISSION_DENIED;
     if (!fs || !from || !to) return KEEL_IO_OTHER;
-    keel_osfs_t* handle = (keel_osfs_t*)(intptr_t)fs;
+    keel_osfs_t* handle = keel_osfs_acquire_handle(fs);
     keel_path_view_t source = {.ptr = from, .len = strlen(from)};
     keel_path_view_t target = {.ptr = to, .len = strlen(to)};
     osfs_walk_t source_walk = {0}, target_walk = {0};
@@ -1389,6 +1408,7 @@ int64_t keel_fs_os_rename(int64_t fs, const char* from, const char* to) {
     }
     osfs_walk_close(&source_walk);
     osfs_walk_close(&target_walk);
+    keel_osfs_release_handle(handle);
     return result;
 }
 
@@ -1518,10 +1538,12 @@ static keel_io_err_t osfs_read_names(osfs_handle_t dir, osfs_names_t* names) {
 const char* keel_fs_os_read_dir(int64_t fs, const char* path) {
     if (!keel_cap_require(KEEL_CAP_FS_READ) || !fs || !path) return "";
     keel_path_view_t view = {.ptr = path, .len = strlen(path)};
+    keel_osfs_t* handle = keel_osfs_acquire_handle(fs);
     osfs_walk_t walk = {0};
-    keel_io_err_t result = osfs_walk((keel_osfs_t*)(intptr_t)fs, view, false, &walk);
+    keel_io_err_t result = osfs_walk(handle, view, false, &walk);
     if (result != KEEL_IO_OK) {
         osfs_walk_close(&walk);
+        keel_osfs_release_handle(handle);
         return "";
     }
     osfs_handle_t dir;
@@ -1533,6 +1555,7 @@ const char* keel_fs_os_read_dir(int64_t fs, const char* path) {
     result = osfs_open_dir(walk.root, walk.parent, walk.leaf, walk.storage, &dir);
 #endif
     osfs_walk_close(&walk);
+    keel_osfs_release_handle(handle);
     if (result != KEEL_IO_OK) return "";
     osfs_names_t names = {.limit = SIZE_MAX};
     result = osfs_read_names(dir, &names);
@@ -1702,11 +1725,11 @@ int64_t keel_fs_stream_open(int64_t fs, const char* path, int64_t path_len, int6
     if (((mode & STREAM_READ) && !keel_cap_require(KEEL_CAP_FS_READ)) ||
         ((mode & (STREAM_WRITE | STREAM_CREATE)) && !keel_cap_require(KEEL_CAP_FS_WRITE)))
         return -KEEL_IO_PERMISSION_DENIED;
-    osfs_owned_t* owned = osfs_pin(fs);
-    if (!owned) return -KEEL_IO_CLOSED;
-    osfs_stream_open_t job = {&owned->fs, {path, (size_t)path_len}, mode};
+    keel_osfs_t* handle = keel_osfs_acquire_handle(fs);
+    if (!handle) return -KEEL_IO_CLOSED;
+    osfs_stream_open_t job = {handle, {path, (size_t)path_len}, mode};
     int64_t result = keel_ffi_offload_blocking(osfs_stream_open_job, &job);
-    osfs_release(owned);
+    keel_osfs_release_handle(handle);
     return result;
 }
 
@@ -2023,7 +2046,7 @@ int64_t keel_fs_os_cache_publish(int64_t fs, const char* path, const char* diges
     int64_t len = keel_bytes_len(bytes_handle);
     if (len < 0 || (len && !data) || (uint64_t)len > SIZE_MAX) return KEEL_IO_OTHER;
 
-    keel_osfs_t* handle = (keel_osfs_t*)(intptr_t)fs;
+    keel_osfs_t* handle = keel_osfs_acquire_handle(fs);
     osfs_walk_t stage = {0}, target = {0};
     keel_io_err_t result = osfs_walk_path(handle, (keel_path_view_t){path, strlen(path)},
                                          false, true, &target);
@@ -2098,17 +2121,20 @@ int64_t keel_fs_os_cache_publish(int64_t fs, const char* path, const char* diges
 done:
     osfs_walk_close(&target);
     osfs_walk_close(&stage);
+    keel_osfs_release_handle(handle);
     return result;
 }
 
 int64_t keel_fs_os_cache_sync_parent(int64_t fs, const char* path) {
     if (!path) return KEEL_IO_INVALID_PATH;
     if (!keel_cap_require(KEEL_CAP_FS_WRITE)) return KEEL_IO_PERMISSION_DENIED;
+    keel_osfs_t* handle = keel_osfs_acquire_handle(fs);
     osfs_walk_t walk = {0};
-    keel_io_err_t result = osfs_walk_path((keel_osfs_t*)(intptr_t)fs,
+    keel_io_err_t result = osfs_walk_path(handle,
         (keel_path_view_t){path, strlen(path)}, false, true, &walk);
     if (result == KEEL_IO_OK) result = osfs_commit_cache_parent(walk.parent);
     osfs_walk_close(&walk);
+    keel_osfs_release_handle(handle);
     return result;
 }
 
@@ -2138,10 +2164,13 @@ int64_t keel_fs_os_materialize(int64_t from, const char* source, int64_t to, con
                                int64_t limit, int64_t mode) {
     if (!source || !path || limit < 0 || mode < 0 || mode > 0777 ||
         !keel_cap_require(KEEL_CAP_FS_WRITE)) return -1;
+    keel_osfs_t* source_fs = keel_osfs_acquire_handle(from);
     osfs_handle_t input;
-    keel_io_err_t result = osfs_open_read((keel_osfs_t*)(intptr_t)from,
+    keel_io_err_t result = osfs_open_read(source_fs,
         (keel_path_view_t){source, strlen(source)}, &input);
+    keel_osfs_release_handle(source_fs);
     if (result != KEEL_IO_OK) return -1;
+    keel_osfs_t* target_fs = keel_osfs_acquire_handle(to);
     uint64_t size = 0;
     bool cloned = false;
     osfs_walk_t target = {0};
@@ -2150,7 +2179,7 @@ int64_t keel_fs_os_materialize(int64_t from, const char* source, int64_t to, con
         result = KEEL_IO_LIMIT_EXCEEDED;
         goto done;
     }
-    result = osfs_walk((keel_osfs_t*)(intptr_t)to, (keel_path_view_t){path, strlen(path)}, false, &target);
+    result = osfs_walk(target_fs, (keel_path_view_t){path, strlen(path)}, false, &target);
     if (result != KEEL_IO_OK) goto done;
     result = osfs_target(target.root, target.parent, target.storage, target.leaf, false, false);
     if (result != KEEL_IO_OK && result != KEEL_IO_NOT_FOUND) goto done;
@@ -2211,14 +2240,16 @@ int64_t keel_fs_os_materialize(int64_t from, const char* source, int64_t to, con
 
 done:
     osfs_walk_close(&target);
+    keel_osfs_release_handle(target_fs);
     osfs_close(input);
     return result == KEEL_IO_OK ? (int64_t)cloned : -1;
 }
 
 int64_t keel_fs_os_cache_lock(int64_t fs, const char* path, int64_t exclusive) {
     if (!path || !keel_cap_require(KEEL_CAP_FS_WRITE)) return 0;
+    keel_osfs_t* handle = keel_osfs_acquire_handle(fs);
     osfs_walk_t walk = {0};
-    keel_io_err_t result = osfs_walk((keel_osfs_t*)(intptr_t)fs,
+    keel_io_err_t result = osfs_walk(handle,
         (keel_path_view_t){path, strlen(path)}, false, &walk);
     int64_t lock = 0;
     if (result != KEEL_IO_OK) goto done;
@@ -2249,6 +2280,7 @@ int64_t keel_fs_os_cache_lock(int64_t fs, const char* path, int64_t exclusive) {
 
 done:
     osfs_walk_close(&walk);
+    keel_osfs_release_handle(handle);
     return lock;
 }
 
@@ -2271,8 +2303,9 @@ static bool osfs_cache_stale(const struct stat* info, int64_t debounce) {
 
 void keel_fs_os_cache_touch(int64_t fs, const char* path, int64_t debounce) {
     if (!path || debounce < 0 || !keel_cap_require(KEEL_CAP_FS_WRITE)) return;
+    keel_osfs_t* handle = keel_osfs_acquire_handle(fs);
     osfs_walk_t walk = {0};
-    keel_io_err_t result = osfs_walk((keel_osfs_t*)(intptr_t)fs,
+    keel_io_err_t result = osfs_walk(handle,
         (keel_path_view_t){path, strlen(path)}, false, &walk);
     if (result != KEEL_IO_OK) goto done;
 #if defined(_WIN32)
@@ -2314,11 +2347,10 @@ void keel_fs_os_cache_touch(int64_t fs, const char* path, int64_t debounce) {
 
 done:
     osfs_walk_close(&walk);
+    keel_osfs_release_handle(handle);
 }
 
-int64_t keel_fs_os_cache_available(int64_t fs) {
-    keel_osfs_t* handle = (keel_osfs_t*)(intptr_t)fs;
-    if (!handle || !handle->root || !keel_cap_require(KEEL_CAP_FS_READ)) return -1;
+static int64_t osfs_cache_available(keel_osfs_t* handle) {
 #if defined(_WIN32)
     ULARGE_INTEGER length;
     if (!GetDiskFreeSpaceExW(handle->root->canonical, &length, NULL, NULL)) return -1;
@@ -2331,6 +2363,15 @@ int64_t keel_fs_os_cache_available(int64_t fs) {
     uint64_t available = (uint64_t)info.f_bavail * block;
 #endif
     return available > INT64_MAX ? INT64_MAX : (int64_t)available;
+}
+
+int64_t keel_fs_os_cache_available(int64_t fs) {
+    if (!keel_cap_require(KEEL_CAP_FS_READ)) return -1;
+    keel_osfs_t* handle = keel_osfs_acquire_handle(fs);
+    if (!handle) return -1;
+    int64_t available = osfs_cache_available(handle);
+    keel_osfs_release_handle(handle);
+    return available;
 }
 
 static keel_io_err_t osfs_remove_file(void* ctx, bool read_only, keel_path_view_t path) {
