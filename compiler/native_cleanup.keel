@@ -10,10 +10,16 @@ import state
 // Stage-1 reserves four i64 slots for the runtime cleanup header.
 const CLEANUP_PAYLOAD_WORD: i64 = 4
 const CLEANUP_ARMED_U32: i64 = 7
+const ERR_SITE_PROPAGATION: i64 = 1
+const ERR_SITE_ORIGIN: i64 = 2
 
 fn emit_cleanup_runtime(st: CompilerState) {
-    if read_state_cell(st.err_site_used) != 0 && lookup_fn(st, "keel_obs_record_err_propagation") < 0 {
+    let err_sites = read_state_cell(st.err_site_used)
+    if (err_sites & ERR_SITE_PROPAGATION) != 0 && lookup_fn(st, "keel_obs_record_err_propagation") < 0 {
         emit_line(st, "EXT keel_obs_record_err_propagation void u32")
+    }
+    if (err_sites & ERR_SITE_ORIGIN) != 0 && lookup_fn(st, "keel_obs_record_err_origin") < 0 {
+        emit_line(st, "EXT keel_obs_record_err_origin void u32")
     }
     if read_state_cell(st.error_cleanup_used) != 0 && lookup_fn(st, "keel_task_is_canceled") < 0 {
         emit_line(st, "EXT keel_task_is_canceled bool")
@@ -32,20 +38,22 @@ fn emit_cleanup_runtime(st: CompilerState) {
     }
 }
 
-fn error_site_call(st: CompilerState, pos: i64) -> String {
+fn error_site_call(st: CompilerState, pos: i64, is_origin: bool) -> String {
     if read_state_cell(st.err_site_recording) == 0 { return "" }
-    write_state_cell(st.err_site_used, 1)
+    let flag = if is_origin { ERR_SITE_ORIGIN } else { ERR_SITE_PROPAGATION }
+    let hook = if is_origin { "keel_obs_record_err_origin" } else { "keel_obs_record_err_propagation" }
+    write_state_cell(st.err_site_used, read_state_cell(st.err_site_used) | flag)
     let file = path_basename(svec_get(st.tok_files, pos))
     let key = f"{package_name(st, pos)}:{file}:{i64_text(ivec_get(st.tok_offsets, pos))}:err"
     let hash = sym_index_hash(key) & 4294967295
     let site = if hash == 0 { 1 } else { hash }
-    return f" (call keel_obs_record_err_propagation (scalar u32 {i64_text(site)}))"
+    return f" (call {hook} (scalar u32 {i64_text(site)}))"
 }
 
 fn prepare_returning_error(st: CompilerState, pos: i64, ty: i64, value: String) -> String {
     let mut returned = value
     if aggregate_kind(st, ty) == AGG_RESULT && str_starts_with(value, "(wrap err ") {
-        let call = error_site_call(st, pos)
+        let call = error_site_call(st, pos, true)
         if call != "" { returned = str_slice(value, 0, str_len(value) - 1) + call + ")" }
     }
     return preserve_returning_cold_error(st, ty, returned)
