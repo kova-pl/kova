@@ -50,6 +50,9 @@ fn lazy_import_call_name(path: String, item: String) -> String {
     if str_eq(path, "std.io") && str_eq(item, "eprintln") {
         return "$export.std.io.eprintln"
     }
+    if path == "std.task" && item == "is_canceled" {
+        return "$export.std.task.is_canceled"
+    }
     return item
 }
 
@@ -378,12 +381,43 @@ fn imported_enum_type(st: CompilerState, import: PackageImport, dot: i64) -> i64
     return if aggregate_kind(st, ty) == AGG_ENUM { ty } else { -1 }
 }
 
+fn internal_import_symbol(st: CompilerState, import: PackageImport, item: String) -> bool {
+    let name = package_member_name(st, import.owner, item, false)
+    let fn_id = lookup_fn(st, name)
+    if fn_id >= 0 {
+        return check_internal_access(st, import.position, ivec_get(st.fn_positions, fn_id), ivec_get(st.fn_flags, fn_id))
+    }
+    let function = lookup_function_template(st, name)
+    if function != 0 {
+        return check_internal_access(st, import.position, ivec_get(function, 0), ivec_get(function, 6))
+    }
+    let alias = lookup_type_alias(st, name)
+    if alias != 0 {
+        return check_internal_access(st, import.position, ivec_get(alias, 0), ivec_get(alias, 3))
+    }
+    let template = lookup_aggregate_template(st, name)
+    if template != 0 {
+        return check_internal_access(st, import.position, ivec_get(template, 0), ivec_get(template, 4))
+    }
+    let constant = comptime_constant_named(st, name)
+    if constant != 0 {
+        return check_internal_access(st, import.position, ivec_get(constant, 0), ivec_get(constant, 6))
+    }
+    let ty = lookup_aggregate(st, name)
+    let entry = aggregate_entry(st, if ty >= 0 { ty } else { lookup_trait(st, name) })
+    return entry == 0 || check_internal_access(st, import.position, ivec_get(entry, 0), ivec_get(entry, 7))
+}
+
 fn validate_selective_package_imports(st: CompilerState) {
     let mut i = 0
     while i < st.package_imports.len() {
         let import = st.package_imports.index_get(i)
-        if qualified_package(st, import.module) && import.item != "" {
-            let dot = import_variant_dot(import.item)
+        i += 1
+        if import.item == "" { continue }
+        let dot = import_variant_dot(import.item)
+        let item = if dot < 0 { import.item } else { str_slice(import.item, 0, dot) }
+        if !internal_import_symbol(st, import, item) { continue }
+        if qualified_package(st, import.module) {
             if dot >= 0 {
                 let ty = imported_enum_type(st, import, dot)
                 if ty < 0 || lookup_member(st, ty, str_slice(import.item, dot + 1, str_len(import.item))) < 0 {
@@ -411,6 +445,5 @@ fn validate_selective_package_imports(st: CompilerState) {
                 }
             }
         }
-        i += 1
     }
 }
