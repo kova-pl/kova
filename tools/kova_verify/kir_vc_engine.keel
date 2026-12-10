@@ -796,6 +796,19 @@ fn init_heap_env(env: SymEnv) -> void {
     sym_env_set(env, "__word_init", smt_array_expr("word_init_0", "arr_bool"))
 }
 
+fn havoc_heap_contents(ctx: VcCtx, env: SymEnv) -> void {
+    let id = fmt_i64(vc_next_id(ctx, CNT_SYM))
+    let mem = "__havoc_mem_" + id
+    let init = "__havoc_init_" + id
+    let ptr = "__havoc_ptr_" + id
+    ctx.decls.push("(declare-const " + mem + " (Array (_ BitVec 128) (_ BitVec 64)))")
+    ctx.decls.push("(declare-const " + init + " (Array (_ BitVec 128) Bool))")
+    ctx.decls.push("(declare-const " + ptr + " (Array (_ BitVec 128) (_ BitVec 64)))")
+    sym_env_set(env, "__heap_mem", smt_array_expr(mem, "arr_i64"))
+    sym_env_set(env, "__heap_init", smt_array_expr(init, "arr_bool"))
+    sym_env_set(env, "__heap_ptr", smt_array_expr(ptr, "arr_i64"))
+}
+
 fn get_heap_expr(env: SymEnv, key: String, fallback: String) -> String {
     if let Some(v) = sym_env_find(env, key) {
         return v.expr
@@ -1522,6 +1535,7 @@ fn eval_kir_expr(ctx: VcCtx, node: i64, start_env: SymEnv, start_pc: String) -> 
         let data_h = po.val.data_handle
         if data_h == "" {
             emit_safety_vc(ctx, pc, "ptr_store_safety", "ptr_store needs a modeled buffer data base", "false")
+            havoc_heap_contents(ctx, env)
             return ExprOut { val: smt_bv_zero(64, true), env: env, continuing_pc: pc }
         }
         let access = pointer_slot_index(ctx, po.val, idx64, elem_ty, "(select " + cap_arr + " " + data_h + ")")
@@ -1532,12 +1546,17 @@ fn eval_kir_expr(ctx: VcCtx, node: i64, start_env: SymEnv, start_pc: String) -> 
             "(and (not (= " + data_h + " (_ bv0 64))) (select " + alive_arr + " " + data_h + ") " + access.width_compatible + " " + access.in_bounds + ")")
         let stored_mem = "(store " + mem_arr + " " + key + " " + val64 + ")"
         let stored_init = "(store " + init_arr + " " + key + " true)"
-        sym_env_set(env, "__heap_mem", smt_array_expr(if access.width_compatible == "true" { stored_mem } else { "(ite " + access.width_compatible + " " + stored_mem + " " + mem_arr + ")" }, "arr_i64"))
-        sym_env_set(env, "__heap_init", smt_array_expr(if access.width_compatible == "true" { stored_init } else { "(ite " + access.width_compatible + " " + stored_init + " " + init_arr + ")" }, "arr_bool"))
         let ptr_arr = get_heap_expr(env, "__heap_ptr", "heap_ptr_0")
         let stored_handle = if stored.data_handle == "" { "(_ bv0 64)" } else { stored.data_handle }
         let stored_ptr = "(store " + ptr_arr + " " + key + " " + stored_handle + ")"
-        sym_env_set(env, "__heap_ptr", smt_array_expr(if access.width_compatible == "true" { stored_ptr } else { "(ite " + access.width_compatible + " " + stored_ptr + " " + ptr_arr + ")" }, "arr_i64"))
+        if access.width_compatible != "true" {
+            // Safety VCs do not constrain later VCs. An incompatible store
+            // must forget bits, initialization and identity independently.
+            havoc_heap_contents(ctx, env)
+        }
+        sym_env_set(env, "__heap_mem", smt_array_expr(if access.width_compatible == "true" { stored_mem } else { "(ite " + access.width_compatible + " " + stored_mem + " " + get_heap_expr(env, "__heap_mem", "heap_mem_0") + ")" }, "arr_i64"))
+        sym_env_set(env, "__heap_init", smt_array_expr(if access.width_compatible == "true" { stored_init } else { "(ite " + access.width_compatible + " " + stored_init + " " + get_heap_expr(env, "__heap_init", "heap_init_0") + ")" }, "arr_bool"))
+        sym_env_set(env, "__heap_ptr", smt_array_expr(if access.width_compatible == "true" { stored_ptr } else { "(ite " + access.width_compatible + " " + stored_ptr + " " + get_heap_expr(env, "__heap_ptr", "heap_ptr_0") + ")" }, "arr_i64"))
         return ExprOut { val: smt_bv_zero(64, true), env: env, continuing_pc: pc }
     }
     if tag == "intop" {
