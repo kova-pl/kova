@@ -1,0 +1,426 @@
+//! Source verification monotonicity for `check --ci-governance`.
+package kova_stage1
+
+import annotations
+import build_fetch
+import host_platform
+import kinds
+import lexer
+import runtime_abi
+import state
+import std.collections.{HashMap, HashSet, Vec}
+import std.fmt.{Buf}
+import std.process.{Cmd}
+import std.text.{split_vec, starts_with, ends_with, trim, find_byte_offset}
+
+struct HpsGovFinding { code: String, scope: String, message: String, }
+struct HpsGovProcess { text: String, error: String, status: i64, }
+
+fn hps_args(values: []String) -> Vec[String] {
+    let args = Vec[String].new()
+    for arg in values { args.push(arg) }
+    return args
+}
+
+fn hps_gov_capture(program: String, args: Vec[String]) -> Result[HpsGovProcess, String] {
+    let cmd = Cmd.new(program) catch { return Err("cannot create process for " + program) }
+    let limit = 134217728
+    let output = cmd.args(args).max_output_bytes(limit).output() catch { return Err("cannot run " + program) }
+    defer output.destroy()
+    if output.stdout_len() + output.stderr_len() >= limit { return Err("governance output limit exceeded for " + program) }
+    let error = output.stderr_str() catch { "" }
+    let code = if output.signaled { 128 + output.signal_num } else { output.exit_code }
+    let text = output.stdout_str() catch { return Err("invalid UTF-8 output from " + program) }
+    return Ok(HpsGovProcess { text: text, error: error, status: code })
+}
+
+fn hps_gov_git(dir: String, argv: Vec[String]) -> Result[HpsGovProcess, String] {
+    defer argv.destroy()
+    let args = Vec[String].new()
+    defer args.destroy()
+    args.push("-C")
+    args.push(dir)
+    args.push("-c")
+    args.push("core.quotePath=true")
+    for arg in argv { args.push(arg) }
+    return hps_gov_capture("git", args)
+}
+
+// Git C-quotes paths that contain control characters, backslashes, quotes,
+// or non-ASCII bytes. Decode its octal byte escapes, including newline names.
+fn hps_git_name(raw: String) -> Result[String, String] {
+    if !str_starts_with(raw, "\"") { return Ok(raw) }
+    if !ends_with(raw, "\"") { return Err("invalid quoted Git path") }
+    let out = buf_new()
+    defer { unsafe { keel_buf_free(out) } }
+    let end = str_len(raw) - 1
+    let mut i = 1
+    while i < end {
+        let mut byte = str_at(raw, i)
+        i += 1
+        if byte == 92 {
+            if i == end { return Err("invalid escape in Git path") }
+            let escape = str_at(raw, i)
+            i += 1
+            if escape >= 48 && escape <= 55 {
+                byte = escape - 48
+                let mut j = 0
+                while j < 2 {
+                    if i == end || str_at(raw, i) < 48 || str_at(raw, i) > 55 { return Err("invalid octal escape in Git path") }
+                    byte = byte * 8 + str_at(raw, i) - 48
+                    i += 1
+                    j += 1
+                }
+                if byte == 0 || byte > 255 { return Err("invalid byte in Git path") }
+            } else {
+                byte = match escape {
+                    34 => 34, 92 => 92, 97 => 7, 98 => 8, 102 => 12, 110 => 10, 114 => 13, 116 => 9, 118 => 11, _ => -1,
+                }
+                if byte < 0 { return Err("invalid escape in Git path") }
+            }
+        }
+        buf_push_byte(out, byte)
+    }
+    return Ok(buf_as_str(out) + "")
+}
+
+fn hps_gov_evidence(path: String) -> Result[String, String] {
+    let path = hps_canonical(path)
+    let fs = BuildCacheFs.open(path_dirname(path)) catch { return Err("unreadable governance evidence " + path) }
+    defer fs.destroy()
+    let text = fetch_read_text(fs, path_basename(path), 8388608) catch { return Err("unreadable governance evidence " + path) }
+    return Ok(text)
+}
+
+fn hps_trim_newlines(text: String) -> String {
+    let mut end = str_len(text)
+    while end > 0 && (str_at(text, end - 1) == 10 || str_at(text, end - 1) == 13) { end -= 1 }
+    return str_slice(text, 0, end)
+}
+
+fn hps_gov_finding(findings: Vec[HpsGovFinding], code: String, scope: String, message: String) {
+    findings.push(HpsGovFinding { code: code, scope: scope, message: message })
+}
+
+struct GovernanceBase { root: String, revision: String, }
+
+fn governance_base(dir: String, ref: String, exact: bool) -> Result[GovernanceBase, String] {
+    let origin = try hps_gov_git(dir, hps_args(["rev-parse", "--show-toplevel"]))
+    if origin.status != 0 {
+        if ref != "" { return Err("governance base requires a Git worktree") }
+        return Ok(GovernanceBase { root: "", revision: "" })
+    }
+    let root = hps_trim_newlines(origin.text)
+    if ref == "" {
+        let main = try hps_gov_git(root, hps_args(["merge-base", "HEAD", "refs/remotes/origin/main"]))
+        if main.status == 0 { return Ok(GovernanceBase { root: root, revision: hps_trim_newlines(main.text) }) }
+    }
+    let candidate = if ref == "" { "HEAD~1" } else { ref }
+    let commit = try hps_gov_git(root, hps_args(["rev-parse", "--verify", "--end-of-options", candidate + "^{commit}"]))
+    if commit.status != 0 { return Err("cannot resolve governance base " + candidate) }
+    let revision = hps_trim_newlines(commit.text)
+    if ref == "" || exact { return Ok(GovernanceBase { root: root, revision: revision }) }
+    let merge = try hps_gov_git(root, hps_args(["merge-base", revision, "HEAD"]))
+    if merge.status != 0 { return Err("cannot compute merge-base for governance base " + ref) }
+    return Ok(GovernanceBase { root: root, revision: hps_trim_newlines(merge.text) })
+}
+
+struct GovContract { subject: String, annotation: String, predicate: String, }
+struct GovEscapes { unsafe_count: i64, allow_count: i64, }
+struct GovSource {
+    declarations: HashMap[String, i64],
+    contracts: Vec[GovContract],
+    acknowledgements: HashSet[String],
+    escapes: GovEscapes,
+}
+
+fn gov_source_destroy(source: GovSource) {
+    let declarations = source.declarations
+    let contracts = source.contracts
+    let acknowledgements = source.acknowledgements
+    declarations.destroy()
+    contracts.destroy()
+    acknowledgements.destroy()
+}
+
+const GOV_PRODUCTION: i64 = 0
+const GOV_GREEN: i64 = 1
+const GOV_TODO: i64 = 2
+
+fn gov_token(st: CompilerState, pos: i64) -> i64 { return ivec_get(st.tok_kinds, pos) }
+
+fn gov_token_key(st: CompilerState, start: i64, end: i64) -> String {
+    let mut out = Buf.create()
+    defer out.close()
+    let mut pos = start
+    while pos < end {
+        let value = token_text(st, pos)
+        out.append(f"{gov_token(st, pos)}:{str_len(value)}:{value}")
+        pos += 1
+    }
+    return out.finish()
+}
+
+fn gov_group_open(kind: i64) -> bool {
+    return kind == TOK_LPAREN || kind == TOK_LBRACKET || kind == TOK_LBRACE || kind == TOK_TEMPLATE_START
+}
+
+fn gov_group_close(kind: i64) -> bool {
+    return kind == TOK_RPAREN || kind == TOK_RBRACKET || kind == TOK_RBRACE || kind == TOK_TEMPLATE_END
+}
+
+fn gov_contract_terms(st: CompilerState, contracts: Vec[GovContract], subject: String, annotation: String,
+    first: i64, end: i64) {
+    if first >= end { return }
+    let mut depth = 0
+    let mut split = -1
+    let mut outer_close = -1
+    let mut pos = first
+    // Only split an outer conjunction. A disjunction or lower-precedence
+    // expression remains a single predicate, even if it contains `&&`.
+    while pos < end {
+        let kind = gov_token(st, pos)
+        if gov_group_open(kind) { depth += 1 }
+        if gov_group_close(kind) {
+            depth -= 1
+            if depth == 0 && outer_close < 0 { outer_close = pos }
+        }
+        if depth == 0 && kind == TOK_ANDAND && split < 0 { split = pos }
+        if depth == 0 && (kind == TOK_OROR || kind == TOK_QUESTION_QUESTION || kind == TOK_ORELSE || kind == TOK_CATCH) {
+            split = -1
+            break
+        }
+        pos += 1
+    }
+    if gov_token(st, first) == TOK_LPAREN && outer_close == end - 1 {
+        gov_contract_terms(st, contracts, subject, annotation, first + 1, end - 1)
+    } else if split >= 0 {
+        gov_contract_terms(st, contracts, subject, annotation, first, split)
+        gov_contract_terms(st, contracts, subject, annotation, split + 1, end)
+    } else {
+        contracts.push(GovContract { subject: subject, annotation: annotation, predicate: gov_token_key(st, first, end) })
+    }
+}
+
+fn gov_record_declaration(st: CompilerState, source: GovSource, subject: String, fn_decl: bool, records: Vec[i64]) {
+    let mut test = GOV_PRODUCTION
+    for entry in records {
+        let annotation = annotation_name(entry)
+        if fn_decl && annotation == "test" {
+            test = if test_todo_reason(st, entry) == "" { GOV_GREEN } else { GOV_TODO }
+        }
+        if annotation == "requires" || annotation == "ensures" || annotation == "invariant" {
+            gov_contract_terms(st, source.contracts, subject, annotation, ivec_get(entry, 1), ivec_get(entry, 2))
+        }
+    }
+    let _previous = source.declarations.upsert(subject, test)
+}
+
+// Only declaration scopes are traversed. Bodies can contain statement
+// annotations and closures, which cannot acquire a top-level identity.
+fn gov_collect_declarations(st: CompilerState, source: GovSource, owner: String) {
+    let records = Vec[i64].new()
+    defer records.destroy()
+    let mut scope = owner
+    while peek_kind(st) != TOK_EOF && peek_kind(st) != TOK_RBRACE {
+        if consume_kind(st, TOK_AT) {
+            let start = cur_pos(st)
+            let entry = read_annotation(st)
+            if entry != 0 { records.push(entry) } else { records.clear() }
+            if cur_pos(st) == start { advance(st) }
+            continue
+        }
+        if consume_kw(st, "pub") || consume_kw(st, "comptime") { continue }
+        if consume_kw(st, "extern") {
+            let _abi = consume_kind(st, TOK_STR)
+            continue
+        }
+        let start = cur_pos(st)
+        let kind = peek_text(st)
+        if owner == "" && consume_kw(st, "package") {
+            scope = ""
+            while peek_kind(st) == TOK_IDENT {
+                scope = scope + peek_text(st)
+                advance(st)
+                if !consume_kind(st, TOK_DOT) { break }
+                scope = scope + "."
+            }
+            scope = scope + "::"
+        } else if peek_kind(st) == TOK_IDENT && (kind == "fn" || kind == "struct" || kind == "enum" || kind == "trait" || kind == "type") &&
+            peek_kind_at(st, 1) == TOK_IDENT {
+            advance(st)
+            let subject = (if kind == "fn" { "fn " } else { "type " }) + scope + peek_text(st)
+            gov_record_declaration(st, source, subject, kind == "fn", records)
+            advance(st)
+            if kind == "trait" { gov_collect_members(st, source, scope, start) }
+        } else if consume_kw(st, "impl") {
+            gov_collect_members(st, source, scope, start)
+        } else if peek_kind(st) == TOK_LBRACE {
+            let _body = skip_braced_body(st)
+        } else {
+            advance(st)
+        }
+        records.clear()
+    }
+}
+
+fn gov_collect_members(st: CompilerState, source: GovSource, owner: String, start: i64) {
+    let mut depth = 0
+    while peek_kind(st) != TOK_EOF {
+        let kind = peek_kind(st)
+        if depth == 0 && (kind == TOK_AT || kind == TOK_RBRACE || kind == TOK_SEMI) { return }
+        if depth == 0 && kind == TOK_LBRACE {
+            let mut scope = owner + "[" + token_text(st, start)
+            let mut pos = start + 1
+            while pos < cur_pos(st) { scope = scope + " " + token_text(st, pos); pos += 1 }
+            advance(st)
+            gov_collect_declarations(st, source, scope + "]::")
+            let _close = consume_kind(st, TOK_RBRACE)
+            return
+        }
+        if gov_group_open(kind) { depth += 1 }
+        if gov_group_close(kind) { depth -= 1 }
+        advance(st)
+    }
+}
+
+fn gov_source(text: String, path: String) -> GovSource {
+    let mut source = GovSource { declarations: HashMap[String, i64].new(), contracts: Vec[GovContract].new(),
+        acknowledgements: HashSet[String].create(), escapes: GovEscapes { unsafe_count: 0, allow_count: 0 } }
+    if text == "" { return source }
+    let st = st_new(false)
+    // Revisions can contain deliberate syntax-error fixtures. The ratchet
+    // needs the token stream, while ordinary `check` owns syntax diagnostics.
+    write_state_cell(st.json_diagnostics, 1)
+    let comments = Vec[String].new()
+    defer comments.destroy()
+    lex_source_with_comments(st, text, path, Some(comments))
+    let marker = "@governance-ack:"
+    for comment in comments {
+        let line = trim(comment)
+        if starts_with(line, marker) {
+            let reason = trim(str_slice(line, str_len(marker), str_len(line)))
+            if reason != "" { let _added = source.acknowledgements.insert(reason) }
+        }
+    }
+    let mut pos = 0
+    while gov_token(st, pos) != TOK_EOF {
+        if gov_token(st, pos) == TOK_IDENT {
+            let word = token_text(st, pos)
+            let annotation = gov_token(st, pos - 1) == TOK_AT && gov_token(st, pos + 1) != TOK_DOT
+            if annotation && word == "allow" { source.escapes.allow_count += 1 }
+            if word == "unsafe" && (annotation || gov_token(st, pos + 1) == TOK_LBRACE) {
+                source.escapes.unsafe_count += 1
+            }
+        }
+        pos += 1
+    }
+    gov_collect_declarations(st, source, "")
+    return source
+}
+
+fn gov_compare(path: String, before: GovSource, after: GovSource, findings: Vec[HpsGovFinding]) {
+    for declaration in before.declarations {
+        let subject = declaration.key
+        let old = declaration.value
+        if old == GOV_PRODUCTION { continue }
+        let current = after.declarations.get(subject) ?? { GOV_PRODUCTION }
+        if current == GOV_PRODUCTION {
+            hps_gov_finding(findings, "E1905", path, "removed or renamed @test " + subject)
+        } else if old == GOV_GREEN && current == GOV_TODO {
+            hps_gov_finding(findings, "E1905", path, "downgraded green @test " + subject + " to todo:")
+        }
+    }
+    for old in before.contracts {
+        if !after.declarations.contains(old.subject) { continue }
+        let mut retained = false
+        for current in after.contracts {
+            if current.subject == old.subject && current.annotation == old.annotation && current.predicate == old.predicate {
+                retained = true
+                break
+            }
+        }
+        if !retained {
+            hps_gov_finding(findings, "E1905", path, "removed or changed @" + old.annotation + " on " + old.subject)
+        }
+    }
+}
+
+struct GovFile { path: String, in_base: bool, in_tree: bool, }
+
+fn gov_source_changes(base: GovernanceBase, files: Vec[GovFile]) -> Result[void, String] {
+    let tracked = try hps_gov_git(base.root, hps_args(["diff", "--no-ext-diff", "--name-status", "--no-renames",
+        base.revision, "--", "*.keel", "*.kova"]))
+    let untracked = try hps_gov_git(base.root, hps_args(["ls-files", "--others", "--exclude-standard", "--", "*.keel", "*.kova"]))
+    if tracked.status != 0 || untracked.status != 0 { return Err("cannot list reviewed Kova sources") }
+    let pending = HashSet[String].create()
+    defer pending.destroy()
+    let additions = split_vec(untracked.text, "\n")
+    defer additions.destroy()
+    for raw in additions {
+        if raw != "" { let _added = pending.insert(try hps_git_name(raw)) }
+    }
+    let changes = split_vec(tracked.text, "\n")
+    defer changes.destroy()
+    for raw in changes {
+        if raw == "" { continue }
+        let tab = find_byte_offset(raw, "\t", 0) ?? { return Err("malformed Git source change") }
+        let status = str_slice(raw, 0, tab)
+        let path = try hps_git_name(str_slice(raw, tab + 1, str_len(raw)))
+        let untracked_now = pending.remove_value(path).is_some()
+        files.push(GovFile { path: path, in_base: status != "A", in_tree: status != "D" || untracked_now })
+    }
+    for path in pending { files.push(GovFile { path: path, in_base: false, in_tree: true }) }
+    return Ok(void)
+}
+
+fn governance_verify_sources(base: GovernanceBase, acknowledge: fn(String) -> bool,
+    findings: Vec[HpsGovFinding]) -> Result[void, String] {
+    if base.root == "" { return Ok(void) }
+    let files = Vec[GovFile].new()
+    defer files.destroy()
+    try gov_source_changes(base, files)
+    let mut old = GovEscapes { unsafe_count: 0, allow_count: 0 }
+    let mut current = old
+    let mut acknowledged = old
+    for file in files {
+        let old_text = if file.in_base {
+            let blob = try hps_gov_git(base.root, hps_args(["show", base.revision + ":" + file.path]))
+            if blob.status != 0 { return Err("cannot read base source " + file.path) }
+            blob.text
+        } else { "" }
+        let new_text = if file.in_tree { try hps_gov_evidence(path_join(base.root, file.path)) } else { "" }
+        let before = gov_source(old_text, file.path)
+        let after = gov_source(new_text, file.path)
+        defer gov_source_destroy(before)
+        defer gov_source_destroy(after)
+        let mut approved = acknowledge(file.path)
+        for reason in after.acknowledgements {
+            if !before.acknowledgements.contains(reason) { approved = true; break }
+        }
+        old.unsafe_count += before.escapes.unsafe_count
+        old.allow_count += before.escapes.allow_count
+        current.unsafe_count += after.escapes.unsafe_count
+        current.allow_count += after.escapes.allow_count
+        if approved {
+            let added_unsafe = after.escapes.unsafe_count - before.escapes.unsafe_count
+            let added_allow = after.escapes.allow_count - before.escapes.allow_count
+            if added_unsafe > 0 { acknowledged.unsafe_count += added_unsafe }
+            if added_allow > 0 { acknowledged.allow_count += added_allow }
+        } else {
+            gov_compare(file.path, before, after, findings)
+        }
+    }
+    if !acknowledge("verification:escape-hatches") {
+        gov_escape_finding(findings, "unsafe", old.unsafe_count, current.unsafe_count, acknowledged.unsafe_count)
+        gov_escape_finding(findings, "@allow", old.allow_count, current.allow_count, acknowledged.allow_count)
+    }
+    return Ok(void)
+}
+
+fn gov_escape_finding(findings: Vec[HpsGovFinding], name: String, before: i64, after: i64, acknowledged: i64) {
+    if after - before > acknowledged {
+        hps_gov_finding(findings, "E1905", "verification:escape-hatches",
+            f"net increase in {name} escape hatches ({before} to {after}, {acknowledged} acknowledged)")
+    }
+}
