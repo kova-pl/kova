@@ -492,6 +492,7 @@ static uint64_t next_timer_deadline(keel_sl_sched_t* sched) {
 static void task_release(keel_sl_task_t* task) {
     keel_task_envelope_release(&task->envelope);
     keel_task_local_release(task->task_local);
+    keel_task_causal_clear_admissions(&task->causal);
     keel_task_aligned_free(task);
 }
 

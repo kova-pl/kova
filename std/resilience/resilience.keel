@@ -47,6 +47,13 @@ extern "C" fn keel_task_causal_prepare(root_occurrence_id: u64) -> void
 @no_alloc
 @no_suspend
 extern "C" fn keel_task_causal_ensure_failure(site_id: u32, cause_tag: u64) -> u64
+@no_suspend
+extern "C" fn keel_task_local_create() -> i64
+@no_suspend
+extern "C" fn keel_task_causal_admit(breaker_id: i64) -> u64
+@no_alloc
+@no_suspend
+extern "C" fn keel_task_causal_take_admission(breaker_id: i64) -> u64
 
 fn no_failure_cause() -> FailureCause {
     return FailureCause {
@@ -130,6 +137,7 @@ pub enum CircuitState {
 pub struct CircuitBreaker {
     failure_threshold: i64,
     open_duration_ns: i64,
+    admission_id: i64,
     // State tag, consecutive failures, opening time, trip cause, probe watermark.
     words: CacheWordStorage,
 }
@@ -139,6 +147,7 @@ impl CircuitBreaker {
         return CircuitBreaker {
             failure_threshold: if failure_threshold > 0 { failure_threshold } else { 1 },
             open_duration_ns: if open_duration_ns > 0 { open_duration_ns } else { 0 },
+            admission_id: unsafe { keel_task_local_create() },
             words: CacheWordStorage.create(8),
         }
     }
@@ -153,20 +162,24 @@ impl CircuitBreaker {
 
     pub fn allow(self, now_ns: i64) -> bool {
         let state = self.state()
-        if state == CircuitState.Closed { return true }
+        if state == CircuitState.Closed {
+            let _ = unsafe { keel_task_causal_admit(self.admission_id) }
+            return true
+        }
         let elapsed = builtin.to[i128](now_ns) - builtin.to[i128](self.words.load(2))
         if state == CircuitState.HalfOpen || elapsed < builtin.to[i128](self.open_duration_ns) {
             let trip = builtin.bitcast[u64](self.words.load(3))
             let _ = unsafe { keel_task_causal_fail(CIRCUIT_OPEN_SITE, CAUSE_CIRCUIT_OPEN, trip) }
             return false
         }
-        let watermark = current_failure_cause().occurrence_id
+        let watermark = unsafe { keel_task_causal_admit(self.admission_id) }
         self.words.store(7, builtin.bitcast[i64](watermark))
         self.words.store(0, 2)
         return true
     }
 
     pub fn record_success(self) -> void {
+        let _ = unsafe { keel_task_causal_take_admission(self.admission_id) }
         let state = self.state()
         if state == CircuitState.Open { return }
         if state == CircuitState.HalfOpen {
@@ -190,21 +203,27 @@ impl CircuitBreaker {
         }
     }
 
-    /// Use the current task's failure, or record a new trip cause.
-    /// A half-open probe must observe its failure after admission.
+    /// Use a failure observed by the admitting task after admission, or record a new trip cause.
     pub fn record_failure(self, now_ns: i64) -> void {
+        let watermark = unsafe { keel_task_causal_take_admission(self.admission_id) }
         let cause = current_failure_cause()
         let own_rejection = cause.cause_tag == CAUSE_CIRCUIT_OPEN &&
             current_failure_related_occurrence_id() == builtin.bitcast[u64](self.words.load(3))
-        let observed = if !own_rejection && (self.state() != CircuitState.HalfOpen ||
+        let observed = if !own_rejection && cause.occurrence_id > watermark &&
+            (self.state() != CircuitState.HalfOpen ||
             cause.occurrence_id > builtin.bitcast[u64](self.words.load(7))) {
             cause
         } else { no_failure_cause() }
-        self.record_failure_with_cause(now_ns, observed)
+        self.finish_failure(now_ns, observed)
     }
 
     /// Use the admitted operation's captured cause even if other errors intervened.
     pub fn record_failure_with_cause(self, now_ns: i64, cause: FailureCause) -> void {
+        let _ = unsafe { keel_task_causal_take_admission(self.admission_id) }
+        self.finish_failure(now_ns, cause)
+    }
+
+    fn finish_failure(self, now_ns: i64, cause: FailureCause) -> void {
         match self.state() {
             CircuitState.Open => { return },
             CircuitState.Closed => {
@@ -233,7 +252,10 @@ impl CircuitBreaker {
         self.record_failure(monotonic_now_ns())
     }
 
-    pub fn destroy(self) -> void { self.words.destroy() }
+    pub fn destroy(self) -> void {
+        let _ = unsafe { keel_task_causal_take_admission(self.admission_id) }
+        self.words.destroy()
+    }
 }
 
 // Attempt zero returns the base. Double each time and cap before overflow.

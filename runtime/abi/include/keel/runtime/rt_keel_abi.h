@@ -17,6 +17,11 @@ bool keel_task_local_get(int64_t id, int64_t out_address);
 uint64_t keel_task_deadline_ns(void);
 bool keel_task_is_cancelled(void);
 
+/* Non-inherited breaker admissions keyed by a task-local identity. Taking
+ * the admission consumes it and returns zero when there is no watermark. */
+uint64_t keel_task_causal_admit(int64_t breaker_id);
+uint64_t keel_task_causal_take_admission(int64_t breaker_id);
+
 /* Opaque i64 handles. Creation returns zero on failure. Pass live handles of
  * the corresponding kind, and serialize destruction with all other calls.
  * Zero selects the default worker count or an unlimited task count. */

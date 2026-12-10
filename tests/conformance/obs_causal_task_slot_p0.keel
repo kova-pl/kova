@@ -139,8 +139,7 @@ fn test_circuit_trip() {
     assert(breaker.state() == CircuitState.Closed && breaker.trip_cause().occurrence_id == 0)
 }
 
-@test("a successful closed request preserves another request's trip cause")
-fn test_closed_requests_keep_trip_cause() {
+fn interleave_closed_requests(record_new_cause: bool) {
     let breaker = CircuitBreaker.create(1, 100)
     defer breaker.destroy()
     let first_failed = Completion.create()
@@ -152,18 +151,25 @@ fn test_closed_requests_keep_trip_cause() {
     let deadline = monotonic_now_ns() + 5000000000
 
     assert(manager.spawn(move || {
+        let earlier = record_failure_cause(405, 45)
         assert(breaker.allow(10))
-        let Err(error) = independent_error(true) else { assert(false); return }
-        assert(error == 11)
+        if record_new_cause {
+            let _ = record_failure_cause(409, 49)
+        }
         let cause = current_failure_cause()
-        assert(cause.occurrence_id != 0 && cause.site_id != 0)
         first_failed.complete()
         assert(second_succeeded.wait_until(deadline).is_ok())
         breaker.record_failure(12)
         assert(breaker.state() == CircuitState.Open)
         let trip = breaker.trip_cause()
-        assert_msg(trip.site_id == cause.site_id && trip.occurrence_id == cause.occurrence_id,
-            "the trip must retain the failing request's breadcrumb")
+        if record_new_cause {
+            assert(cause.occurrence_id > earlier.occurrence_id)
+            assert_msg(trip.site_id == cause.site_id && trip.occurrence_id == cause.occurrence_id,
+                "the trip must retain the failing request's breadcrumb")
+        } else {
+            assert(trip.occurrence_id > earlier.occurrence_id)
+            assert(trip.cause_tag == CAUSE_CIRCUIT_TRIPPED)
+        }
     }).is_ok())
     assert(manager.spawn(move || {
         assert(first_failed.wait_until(deadline).is_ok())
@@ -173,6 +179,45 @@ fn test_closed_requests_keep_trip_cause() {
         second_succeeded.complete()
     }).is_ok())
     assert(manager.join(deadline))
+}
+
+@test("a successful closed request preserves another request's trip cause")
+fn test_closed_requests_keep_trip_cause() {
+    interleave_closed_requests(true)
+}
+
+@test("a closed request without a breadcrumb trips with a fresh cause")
+fn test_closed_request_ignores_pre_admission_cause() {
+    interleave_closed_requests(false)
+}
+
+@test("one task retains separate admissions for overlapping breakers")
+fn test_overlapping_breaker_admissions() {
+    let first = CircuitBreaker.create(1, 100)
+    defer first.destroy()
+    let second = CircuitBreaker.create(1, 100)
+    defer second.destroy()
+    let earlier = record_failure_cause(406, 46)
+    assert(first.allow(10))
+    let failure = record_failure_cause(407, 47)
+    assert(second.allow(11))
+    first.record_failure(12)
+    assert(failure.occurrence_id > earlier.occurrence_id)
+    assert(first.trip_cause().occurrence_id == failure.occurrence_id)
+    second.record_failure(13)
+    let trip = second.trip_cause()
+    assert(trip.occurrence_id > failure.occurrence_id)
+    assert(trip.cause_tag == CAUSE_CIRCUIT_TRIPPED)
+}
+
+@test("a fresh cause can trip a breaker without an admission")
+fn test_failure_without_admission() {
+    let breaker = CircuitBreaker.create(1, 100)
+    defer breaker.destroy()
+    let cause = record_failure_cause(408, 48)
+    breaker.record_failure(10)
+    assert(breaker.state() == CircuitState.Open)
+    assert(breaker.trip_cause().occurrence_id == cause.occurrence_id)
 }
 
 @test("a probe without a breadcrumb trips with a fresh cause")

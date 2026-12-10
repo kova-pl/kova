@@ -515,6 +515,7 @@ void keel_exec_release(keel_exec_rec_t* rec) {
     free(rec->scopes);
     keel_cancel_owner_release(rec->inherited_cancel);
     keel_task_local_release(rec->task_local);
+    keel_task_causal_clear_admissions(&rec->causal);
     keel_task_envelope_release(&rec->envelope);
     keel_task_aligned_free(rec);
 }
@@ -877,10 +878,10 @@ static BOOL CALLBACK root_init(PINIT_ONCE once, PVOID param, PVOID* ctx) {
     return root_key != FLS_OUT_OF_INDEXES;
 }
 
-static keel_exec_rec_t* thread_root(void) {
+static keel_exec_rec_t* thread_root_get(bool create) {
     if (!InitOnceExecuteOnce(&root_once, root_init, NULL, NULL)) abort();
     keel_exec_rec_t* rec = FlsGetValue(root_key);
-    if (!rec) {
+    if (!rec && create) {
         rec = exec_alloc(false, NULL);
         if (!rec || !FlsSetValue(root_key, rec)) abort();
     }
@@ -894,16 +895,24 @@ static void root_init(void) {
     if (pthread_key_create(&root_key, root_dispose)) abort();
 }
 
-static keel_exec_rec_t* thread_root(void) {
+static keel_exec_rec_t* thread_root_get(bool create) {
     if (pthread_once(&root_once, root_init)) abort();
     keel_exec_rec_t* rec = pthread_getspecific(root_key);
-    if (!rec) {
+    if (!rec && create) {
         rec = exec_alloc(false, NULL);
         if (!rec || pthread_setspecific(root_key, rec)) abort();
     }
     return rec;
 }
 #endif
+
+static keel_exec_rec_t* thread_root(void) { return thread_root_get(true); }
+
+keel_task_causal_slot_t* keel_carrier_thread_causal_slot(bool create) {
+    /* The thread root owns admissions made outside a managed task. */
+    keel_exec_rec_t* root = thread_root_get(create);
+    return root ? &root->causal : NULL;
+}
 
 keel_current_carrier_t keel_current_carrier(void) {
     keel_exec_rec_t* rec = bound_rec;
@@ -1234,6 +1243,7 @@ void keel_exec_recycle(keel_exec_rec_t* rec, keel_exec_cache_t* cache) {
     }
     keel_task_envelope_release(&rec->envelope);
     keel_task_local_release(rec->task_local);
+    keel_task_causal_clear_admissions(&rec->causal);
     rec->task_local = NULL;
     keel_cancel_owner_release(rec->inherited_cancel);
     rec->inherited_cancel = NULL;
