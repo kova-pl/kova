@@ -1,6 +1,7 @@
 package tests.conformance.kov_1414_residual_p0_p1
 
-import std.collections.{TaggedSlotMap, Vec}
+import std.collections.{TaggedSlotMap}
+import std.mem.{__alloc_state, __free_state}
 import std.collections.inline_vec.array_vec.{ArrayVec}
 import std.collections.btree.{BTreeKey, BTreeSet}
 
@@ -43,13 +44,15 @@ fn tagged_slotmap_instance_provenance() {
 
 pub struct CountedSetKey {
     value: i64,
-    comparisons: Vec[i64],
+    comparisons: i64,
 }
 
 impl BTreeKey for CountedSetKey {
     pub fn compare(self, other: CountedSetKey) -> i64 {
-        let mut counter = self.comparisons
-        counter.index_set(0, counter.index_get(0) + 1)
+        unsafe {
+            let count = ptr_load[i64](self.comparisons, 0)
+            ptr_store[i64](self.comparisons, 0, count + 1)
+        }
         return self.value - other.value
     }
 }
@@ -73,9 +76,9 @@ fn check_sorted_set_keys(set: BTreeSet[CountedSetKey], count: i64, operation: i6
 }
 
 fn check_set_merge_comparisons(count: i64) {
-    let mut comparisons = Vec[i64].with_capacity(1)
-    comparisons.push(0)
-    defer comparisons.destroy()
+    let comparisons = __alloc_state(sizeof[i64]())
+    defer { __free_state(comparisons) }
+    unsafe { ptr_store[i64](comparisons, 0, 0) }
     let mut a = BTreeSet[CountedSetKey].create()
     let mut b = BTreeSet[CountedSetKey].create()
     defer { a.destroy(); b.destroy() }
@@ -84,22 +87,22 @@ fn check_set_merge_comparisons(count: i64) {
         assert(b.insert(CountedSetKey { value: 4 * (i / 2) + 1 + i % 2, comparisons: comparisons }))
     }
 
-    comparisons.index_set(0, 0)
+    unsafe { ptr_store[i64](comparisons, 0, 0) }
     let mut union = a.union(b)
     defer union.destroy()
-    assert(comparisons.index_get(0) <= 2 * count)
+    assert(unsafe { ptr_load[i64](comparisons, 0) } <= 2 * count)
     check_sorted_set_keys(union, count, 0)
 
-    comparisons.index_set(0, 0)
+    unsafe { ptr_store[i64](comparisons, 0, 0) }
     let mut overlap = a.intersection(b)
     defer overlap.destroy()
-    assert(comparisons.index_get(0) <= 2 * count)
+    assert(unsafe { ptr_load[i64](comparisons, 0) } <= 2 * count)
     check_sorted_set_keys(overlap, count, 1)
 
-    comparisons.index_set(0, 0)
+    unsafe { ptr_store[i64](comparisons, 0, 0) }
     let mut nonoverlap = a.difference(b)
     defer nonoverlap.destroy()
-    assert(comparisons.index_get(0) <= 2 * count)
+    assert(unsafe { ptr_load[i64](comparisons, 0) } <= 2 * count)
     check_sorted_set_keys(nonoverlap, count, 2)
 
     let key = CountedSetKey { value: 1, comparisons: comparisons }
