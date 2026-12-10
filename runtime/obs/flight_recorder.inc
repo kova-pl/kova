@@ -37,12 +37,14 @@ typedef struct flight_writer {
     keel_obs_shm_oob_handle_t* handle;
     uint64_t cursor;
     _Atomic(struct flight_writer*) next;
+    _Atomic unsigned pins;
 } flight_writer_t;
 
-/* Writers are linked and unlinked under flight_lock. Publishers pin the
- * list before selecting a writer, even when trylock fails. Close detaches a
- * writer before waiting for those pins and reclaiming its mapping. */
+/* A lookup epoch protects the list until a publisher pins its chosen writer.
+ * Serialize epoch advances so closes can drain the old lookup slot before
+ * reusing it. Publication holds only the chosen writer's pin. */
 static pthread_mutex_t flight_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t flight_retire_lock = PTHREAD_MUTEX_INITIALIZER;
 static atomic_flag flight_fatal_busy = ATOMIC_FLAG_INIT;
 static atomic_flag flight_process_fatal_busy = ATOMIC_FLAG_INIT;
 static _Atomic(keel_obs_shm_header_t*) flight_process_fatal_mapping;
@@ -51,7 +53,8 @@ _Static_assert(ATOMIC_POINTER_LOCK_FREE == 2 && ATOMIC_LLONG_LOCK_FREE == 2 &&
                "flight fatal publication requires lock-free atomics");
 static _Atomic(flight_writer_t*) flight_writers;
 static _Atomic(flight_writer_t*) flight_active;
-static _Atomic unsigned flight_pins;
+static _Atomic unsigned flight_lookup_epoch;
+static _Atomic unsigned flight_lookup_pins[2];
 static flight_writer_t* process_flight_writer;
 static keel_obs_shm_oob_handle_t process_flight;
 static pid_t process_flight_pid;
@@ -71,16 +74,25 @@ static flight_writer_t* flight_find_writer(const keel_obs_shm_oob_handle_t* hand
     return NULL;
 }
 
-static void flight_unpin(void) {
-    atomic_fetch_sub(&flight_pins, 1u);
+static void flight_unpin(flight_writer_t* writer) {
+    atomic_fetch_sub(&writer->pins, 1u);
 }
 
 static flight_writer_t* flight_pin(const keel_obs_shm_oob_handle_t* handle) {
     if (!atomic_load_explicit(handle ? &flight_writers : &flight_active, memory_order_relaxed))
         return NULL;
-    atomic_fetch_add(&flight_pins, 1u);
+    unsigned epoch;
+    _Atomic unsigned* lookups;
+    for (;;) {
+        epoch = atomic_load(&flight_lookup_epoch);
+        lookups = &flight_lookup_pins[epoch % 2u];
+        atomic_fetch_add(lookups, 1u);
+        if (epoch == atomic_load(&flight_lookup_epoch)) break;
+        atomic_fetch_sub(lookups, 1u);
+    }
     flight_writer_t* writer = handle ? flight_find_writer(handle) : atomic_load(&flight_active);
-    if (!writer) flight_unpin();
+    if (writer) atomic_fetch_add(&writer->pins, 1u);
+    atomic_fetch_sub(lookups, 1u);
     return writer;
 }
 
@@ -316,6 +328,7 @@ static int flight_open(keel_obs_shm_oob_handle_t* out, const char* dir_path,
 #endif
     __atomic_store_n(&out->hdr->magic, KEEL_OBS_SHM_MAGIC, __ATOMIC_RELEASE);
     writer->handle = out;
+    atomic_init(&writer->pins, 0u);
     pthread_mutex_lock(&flight_lock);
     while (!flight_try_fatal()) sched_yield();
     atomic_init(&writer->next, atomic_load(&flight_writers));
@@ -396,14 +409,14 @@ static inline flight_writer_t* flight_try_event(const keel_obs_shm_oob_handle_t*
     if (!writer) return NULL;
     if (pthread_mutex_trylock(&flight_lock) == 0) return writer;
     flight_drop(writer->handle->hdr);
-    flight_unpin();
+    flight_unpin(writer);
     return NULL;
 }
 
 static inline void flight_finish_event(flight_writer_t* writer, const keel_obs_shm_event64_t* event) {
     flight_publish_event(writer, event);
     pthread_mutex_unlock(&flight_lock);
-    flight_unpin();
+    flight_unpin(writer);
 }
 
 static void flight_submit_event(const keel_obs_shm_oob_handle_t* h, const keel_obs_shm_event64_t* ev) {
@@ -490,7 +503,7 @@ static flight_writer_t* flight_begin_fatal(const keel_obs_shm_oob_handle_t* hand
     if (!writer) return NULL;
     if (flight_try_fatal()) return writer;
     flight_drop(writer->handle->hdr);
-    flight_unpin();
+    flight_unpin(writer);
     return NULL;
 }
 
@@ -505,7 +518,7 @@ void keel_obs_shm_oob_record_fatal_trap(keel_obs_shm_oob_handle_t* h, uint32_t t
         .mono_ns = mono_ns, .task_id_gen = task_id_gen, .lhs_val = lhs_val, .rhs_val = rhs_val,
     });
     flight_release_fatal();
-    flight_unpin();
+    flight_unpin(writer);
 }
 
 static void flight_publish_invariant(flight_writer_t* writer,
@@ -532,7 +545,7 @@ void keel_obs_shm_oob_record_invariant_fatal(keel_obs_shm_oob_handle_t* h,
     flight_publish_invariant(writer, active_site_id, build_id_fold32, chaos_seed,
                                  transcript_hash, lhs_val, rhs_val);
     flight_release_fatal();
-    flight_unpin();
+    flight_unpin(writer);
 }
 
 void keel_obs_record_global_invariant_fatal(uint32_t active_site_id, uint32_t build_id_fold32,
@@ -543,7 +556,7 @@ void keel_obs_record_global_invariant_fatal(uint32_t active_site_id, uint32_t bu
     flight_publish_invariant(writer, active_site_id, build_id_fold32, chaos_seed,
                                  transcript_hash, lhs_val, rhs_val);
     flight_release_fatal();
-    flight_unpin();
+    flight_unpin(writer);
 }
 
 /* R-Frag: Low-frequency (250ms-1s) background allocator fragmentation update (0 fast-path CAS). */
@@ -583,6 +596,7 @@ int keel_obs_shm_oob_read_ro(const char* file_path, keel_obs_shm_fatal_v1_t* out
 
 static void flight_close(keel_obs_shm_oob_handle_t* h) {
     if (!h) return;
+    pthread_mutex_lock(&flight_retire_lock);
     pthread_mutex_lock(&flight_lock);
     while (!flight_try_fatal()) sched_yield();
     _Atomic(flight_writer_t*)* link = &flight_writers;
@@ -591,29 +605,37 @@ static void flight_close(keel_obs_shm_oob_handle_t* h) {
         link = &writer->next;
         writer = atomic_load(link);
     }
+    unsigned epoch = 0;
     if (writer) {
         atomic_store(link, atomic_load(&writer->next));
         if (process_flight_writer == writer) process_flight_writer = NULL;
         if (atomic_load(&flight_active) == writer)
             atomic_store(&flight_active, process_flight_writer);
+        epoch = atomic_fetch_add(&flight_lookup_epoch, 1u);
     }
     flight_release_fatal();
-    if (writer) {
-        while (atomic_load(&flight_pins) != 0u) sched_yield();
-        if (h == &process_flight) {
-            // Signal handlers and carriers can still use the mapping during exit.
-#if defined(__linux__)
-            flight_stop_watchdog();
-#endif
-        } else {
-            munmap(h->hdr, h->mapped_bytes);
-        }
-        if (h->fd >= 0) close(h->fd);
-        memset(h, 0, sizeof(*h));
-        h->fd = -1;
-        free(writer);
-    }
     pthread_mutex_unlock(&flight_lock);
+    if (writer) {
+        while (atomic_load(&flight_lookup_pins[epoch % 2u]) != 0u) sched_yield();
+    }
+    pthread_mutex_unlock(&flight_retire_lock);
+    if (!writer) return;
+
+    while (atomic_load(&writer->pins) != 0u) sched_yield();
+    if (h == &process_flight) {
+        // Signal handlers and carriers can still use the mapping during exit.
+#if defined(__linux__)
+        flight_stop_watchdog();
+#endif
+        pthread_mutex_lock(&flight_lock);
+    } else {
+        munmap(h->hdr, h->mapped_bytes);
+    }
+    if (h->fd >= 0) close(h->fd);
+    memset(h, 0, sizeof(*h));
+    h->fd = -1;
+    if (h == &process_flight) pthread_mutex_unlock(&flight_lock);
+    free(writer);
 }
 
 void keel_obs_shm_oob_close(keel_obs_shm_oob_handle_t* h) {
