@@ -2370,11 +2370,16 @@ foreach(_fixture IN ITEMS std_json_typed_demo std_sync_col_demo)
         "${_test_source}")
     set_tests_properties(kova_${_fixture} PROPERTIES TIMEOUT 120)
 endforeach()
-keel_source_path(_keel_std_http_wire_demo "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/std_http_wire_demo")
-add_test(NAME kova_std_http_wire_demo COMMAND "${_keel_public_exe}" run
-    "${_keel_std_http_wire_demo}")
-set_tests_properties(kova_std_http_wire_demo PROPERTIES TIMEOUT 120
-    ENVIRONMENT "KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std")
+foreach(_fixture IN ITEMS std_http_wire_demo std_http_sse_test_demo)
+    keel_source_path(_test_source "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/${_fixture}")
+    add_test(NAME kova_${_fixture} COMMAND "${_keel_public_exe}" run "${_test_source}")
+    set_tests_properties(kova_${_fixture} PROPERTIES TIMEOUT 120
+        ENVIRONMENT "KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std")
+endforeach()
+add_test(NAME kova_std_external_import_gate
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_std_external_import_gate.py"
+        "${_keel_public_exe}")
+set_tests_properties(kova_std_external_import_gate PROPERTIES TIMEOUT 300 COST 30)
 foreach(_fixture IN ITEMS std_sql_real_demo std_sql_comprehensive)
     keel_source_path(_test_source "${CMAKE_CURRENT_SOURCE_DIR}/examples/sql_demo/${_fixture}")
     add_test(NAME kova_${_fixture} COMMAND "${_keel_public_exe}" run "${_test_source}")
