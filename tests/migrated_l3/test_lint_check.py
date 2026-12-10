@@ -282,6 +282,7 @@ class LintCheckMigrationTests(unittest.TestCase):
         installed_std = self.fixture / 'install/std'
         shutil.copytree(ROOT / 'std', installed_std)
         shutil.copytree(ROOT / 'core', self.fixture / 'install/core')
+        shutil.copytree(ROOT / 'runtime', self.fixture / 'install/runtime')
         verify(self.env(KEEL_STD_DIR=''), relocated)
         shutil.rmtree(installed_std)
         configured = self.fixture / 'configured-std'
