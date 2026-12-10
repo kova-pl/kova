@@ -80,13 +80,16 @@ pub fn set_current_task_trace(trace_hi: u64, trace_lo: u64, span_id: u64) -> boo
 }
 
 @no_suspend
-extern "C" fn keel_obs_task_request_bound() -> bool
+extern "C" fn keel_obs_task_request_scratch() -> i64
 
 @no_suspend
-extern "C" fn keel_obs_task_request_get() -> String
+extern "C" fn keel_obs_task_request_scratch_free(address: i64) -> void
 
 @no_suspend
-extern "C" fn keel_obs_task_request_push(value: String) -> i64
+extern "C" fn keel_obs_task_request_get(address: i64) -> bool
+
+@no_suspend
+extern "C" fn keel_obs_task_request_push(address: i64) -> i64
 
 @no_suspend
 extern "C" fn keel_task_local_pop(binding: i64) -> void
@@ -94,14 +97,23 @@ extern "C" fn keel_task_local_pop(binding: i64) -> void
 /// Request IDs live in the inherited task-local chain so the fixed-size
 /// envelope can keep its native ABI and accept arbitrary request strings.
 pub fn current_task_request_id() -> Option[String] {
-    if !unsafe { keel_obs_task_request_bound() } { return None }
-    return Some(unsafe { keel_obs_task_request_get() })
+    let address = unsafe { keel_obs_task_request_scratch() }
+    defer { unsafe { keel_obs_task_request_scratch_free(address) } }
+    if !unsafe { keel_obs_task_request_get(address) } { return None }
+    return Some(unsafe { ptr_load[String](address, 0) })
 }
 
 pub fn with_current_task_request_id[R](value: String, body: fn() -> R) -> R {
-    let binding = unsafe { keel_obs_task_request_push(value) }
-    defer { unsafe { keel_task_local_pop(binding) } }
-    return body()
+    let address = unsafe { keel_obs_task_request_scratch() }
+    unsafe { ptr_store[String](address, 0, value) }
+    let binding = unsafe { keel_obs_task_request_push(address) }
+    unsafe { keel_obs_task_request_scratch_free(address) }
+    let result: Result[R, i64] = Ok(body())
+    unsafe { keel_task_local_pop(binding) }
+    return result catch {
+        assert_msg(false, "invalid task request body result")
+        body()
+    }
 }
 
 @no_suspend

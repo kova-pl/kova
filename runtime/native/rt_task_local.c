@@ -235,18 +235,22 @@ KEEL_WASM_ABI bool keel_task_local_get(int64_t id, int64_t out_address) {
     return true;
 }
 
-KEEL_WASM_ABI bool keel_obs_task_request_bound(void) {
-    return find_local(TASK_LOCAL_REQUEST) != NULL;
+KEEL_WASM_ABI int64_t keel_obs_task_request_scratch(void) {
+    keel_str_t* slot = malloc(sizeof(*slot));
+    if (!slot) keel_trap(KEEL_RT_TRAP_TEXT("task request scratch allocation failed"));
+    return (int64_t)(intptr_t)slot;
 }
 
-KEEL_WASM_ABI keel_str_t keel_obs_task_request_get(void) {
-    keel_str_t value = {0};
-    keel_task_local_get(TASK_LOCAL_REQUEST, (int64_t)(intptr_t)&value);
-    return value;
+KEEL_WASM_ABI void keel_obs_task_request_scratch_free(int64_t address) {
+    free((void*)(intptr_t)address);
 }
 
-KEEL_WASM_ABI int64_t keel_obs_task_request_push(keel_str_t value) {
-    return keel_task_local_push(TASK_LOCAL_REQUEST, (int64_t)(intptr_t)&value);
+KEEL_WASM_ABI bool keel_obs_task_request_get(int64_t address) {
+    return keel_task_local_get(TASK_LOCAL_REQUEST, address);
+}
+
+KEEL_WASM_ABI int64_t keel_obs_task_request_push(int64_t address) {
+    return keel_task_local_push(TASK_LOCAL_REQUEST, address);
 }
 
 /* Native snapshot rows contain scalar values and offsets into the owned
