@@ -422,7 +422,9 @@ def validate_archive(path, target, extension):
                     raise ValueError(f"archive contains legacy or disallowed binary in bin/: {name!r}")
             elif len(parts) == 2 and parts[1] in {"README.md", "LICENSE", "LICENSE-APACHE", "LICENSE-MIT"}:
                 pass
-            elif len(parts) == 4 and parts[1:3] == ("share", "licenses") and parts[3] in {"OpenSSL-LICENSE.txt", "OpenSSL.txt"}:
+            elif len(parts) == 4 and parts[1:3] == ("share", "licenses") and parts[3] in {
+                "AWS-LC.txt", "OpenSSL-LICENSE.txt", "OpenSSL.txt"
+            }:
                 pass
             elif len(parts) >= 3 and parts[1] in {"std", "include", "x"}:
                 pass

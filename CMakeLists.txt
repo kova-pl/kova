@@ -424,12 +424,18 @@ foreach(package IN LISTS _keel_windows_sdk_packages)
     set(CMAKE_DISABLE_FIND_PACKAGE_${package} "${_keel_disable_${package}}")
 endforeach()
 
-# Static musl executables cannot load OpenSSL with dlopen. Locate the static
+# Static musl executables cannot load the TLS provider with dlopen. Locate the static
 # archives once before the runtime targets so the native crypto provider and
 # the libkeel_crypto_rt.a handoff always describe the same SDK.
 if(NOT _keel_compiler_only AND _keel_musl_triple)
     find_file(_keel_static_ssl libssl.a PATHS ${LLVM_LIBRARY_DIRS} NO_DEFAULT_PATH REQUIRED)
     find_file(_keel_static_crypto libcrypto.a PATHS ${LLVM_LIBRARY_DIRS} NO_DEFAULT_PATH REQUIRED)
+    get_filename_component(_keel_static_lib_dir "${_keel_static_ssl}" DIRECTORY)
+    get_filename_component(_keel_static_sdk_root "${_keel_static_lib_dir}" DIRECTORY)
+    set(_keel_static_sdk_include "${_keel_static_sdk_root}/include")
+    if(EXISTS "${_keel_static_sdk_include}/openssl/base.h")
+        set(_keel_static_aws_lc ON)
+    endif()
 endif()
 
 # Static zlib config packages can use a different target name from FindZLIB.
@@ -1211,11 +1217,19 @@ endfunction()
 set(_keel_rewrite_depfile "${CMAKE_CURRENT_SOURCE_DIR}/cmake/rewrite_kova_depfile.py")
 
 if(NOT _keel_compiler_only AND _keel_musl_triple)
-    # Static musl executables cannot load OpenSSL with dlopen. Select the
-    # statically bound TLS object before the general runtime archive.
-    get_filename_component(_keel_static_ssl_dir "${_keel_static_ssl}" DIRECTORY)
-    configure_file("${_keel_static_ssl_dir}/../share/licenses/OpenSSL.txt" OpenSSL-LICENSE.txt COPYONLY)
-    install(FILES "${CMAKE_CURRENT_BINARY_DIR}/OpenSSL-LICENSE.txt" DESTINATION share/licenses)
+    # Select the statically bound TLS object before the general runtime archive.
+    if(_keel_static_aws_lc)
+        set(_keel_crypto_license AWS-LC.txt)
+        set(_keel_packaged_crypto_license AWS-LC.txt)
+        file(REMOVE "${CMAKE_CURRENT_BINARY_DIR}/OpenSSL-LICENSE.txt")
+    else()
+        set(_keel_crypto_license OpenSSL.txt)
+        set(_keel_packaged_crypto_license OpenSSL-LICENSE.txt)
+        file(REMOVE "${CMAKE_CURRENT_BINARY_DIR}/AWS-LC.txt")
+    endif()
+    configure_file("${_keel_static_sdk_root}/share/licenses/${_keel_crypto_license}"
+        "${_keel_packaged_crypto_license}" COPYONLY)
+    install(FILES "${CMAKE_CURRENT_BINARY_DIR}/${_keel_packaged_crypto_license}" DESTINATION share/licenses)
     add_library(keel_rt_tls_static STATIC runtime/native/rt_tls_dyn.c)
     target_include_directories(keel_rt_tls_static PRIVATE runtime/abi/include)
     target_compile_definitions(keel_rt_tls_static PRIVATE _GNU_SOURCE KEEL_TLS_STATIC_OPENSSL)
