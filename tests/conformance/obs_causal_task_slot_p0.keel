@@ -8,6 +8,7 @@ import std.resilience.{
     CAUSE_CIRCUIT_OPEN, CAUSE_CIRCUIT_TRIPPED, CircuitBreaker, CircuitState, RetryPolicy,
     current_failure_cause, current_failure_related_occurrence_id, record_failure_cause, retry_sync, retry_with_budget,
 }
+import std.sync.{Completion}
 import std.task.{TaskMgr, monotonic_now_ns}
 
 extern "C" fn keel_coro_yield()
@@ -136,6 +137,41 @@ fn test_circuit_trip() {
     assert(breaker.allow(211))
     breaker.record_success()
     assert(breaker.state() == CircuitState.Closed && breaker.trip_cause().occurrence_id == 0)
+}
+
+@test("a successful closed request preserves another request's trip cause")
+fn test_closed_requests_keep_trip_cause() {
+    let breaker = CircuitBreaker.create(1, 100)
+    defer breaker.destroy()
+    let first_admitted = Completion.create()
+    defer first_admitted.destroy()
+    let second_succeeded = Completion.create()
+    defer second_succeeded.destroy()
+    let manager = TaskMgr.local(2)
+    defer manager.destroy()
+    let deadline = monotonic_now_ns() + 5000000000
+
+    assert(manager.spawn(move || {
+        assert(breaker.allow(10))
+        first_admitted.complete()
+        assert(second_succeeded.wait_until(deadline).is_ok())
+        let Err(error) = independent_error(true) else { assert(false); return }
+        assert(error == 11)
+        let cause = current_failure_cause()
+        assert(cause.occurrence_id != 0 && cause.site_id != 0)
+        breaker.record_failure(12)
+        assert(breaker.state() == CircuitState.Open)
+        let trip = breaker.trip_cause()
+        assert_msg(trip.site_id == cause.site_id && trip.occurrence_id == cause.occurrence_id,
+            "the trip must retain the failing request's breadcrumb")
+    }).is_ok())
+    assert(manager.spawn(move || {
+        assert(first_admitted.wait_until(deadline).is_ok())
+        assert(breaker.allow(11))
+        breaker.record_success()
+        second_succeeded.complete()
+    }).is_ok())
+    assert(manager.join(deadline))
 }
 
 @test("a probe without a breadcrumb trips with a fresh cause")

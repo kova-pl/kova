@@ -125,12 +125,12 @@ pub enum CircuitState {
     HalfOpen,
 }
 
-// Use serially and report the outcome of an admitted operation. One owner
-// calls destroy once. Only one probe may be in flight while HalfOpen.
+// Serialize breaker calls and report the outcome of each admitted operation.
+// One owner calls destroy once. Only one probe may be in flight while HalfOpen.
 pub struct CircuitBreaker {
     failure_threshold: i64,
     open_duration_ns: i64,
-    // State tag, consecutive failures, opening time, trip cause, admission watermark.
+    // State tag, consecutive failures, opening time, trip cause, probe watermark.
     words: CacheWordStorage,
 }
 
@@ -153,18 +153,16 @@ impl CircuitBreaker {
 
     pub fn allow(self, now_ns: i64) -> bool {
         let state = self.state()
-        if state != CircuitState.Closed {
-            let elapsed = builtin.to[i128](now_ns) - builtin.to[i128](self.words.load(2))
-            if state == CircuitState.HalfOpen || elapsed < builtin.to[i128](self.open_duration_ns) {
-                let trip = builtin.bitcast[u64](self.words.load(3))
-                let _ = unsafe { keel_task_causal_fail(CIRCUIT_OPEN_SITE, CAUSE_CIRCUIT_OPEN, trip) }
-                return false
-            }
-            self.words.store(0, 2)
+        if state == CircuitState.Closed { return true }
+        let elapsed = builtin.to[i128](now_ns) - builtin.to[i128](self.words.load(2))
+        if state == CircuitState.HalfOpen || elapsed < builtin.to[i128](self.open_duration_ns) {
+            let trip = builtin.bitcast[u64](self.words.load(3))
+            let _ = unsafe { keel_task_causal_fail(CIRCUIT_OPEN_SITE, CAUSE_CIRCUIT_OPEN, trip) }
+            return false
         }
-        // Encode the empty task snapshot as one, leaving zero for no admission.
-        let watermark = current_failure_cause().occurrence_id.wrapping_add(1)
+        let watermark = current_failure_cause().occurrence_id
         self.words.store(7, builtin.bitcast[i64](watermark))
+        self.words.store(0, 2)
         return true
     }
 
@@ -176,8 +174,8 @@ impl CircuitBreaker {
             self.words.store(4, 0)
             self.words.store(5, 0)
             self.words.store(6, 0)
+            self.words.store(7, 0)
         }
-        self.words.store(7, 0)
         self.words.store(0, 0)
         self.words.store(1, 0)
     }
@@ -192,13 +190,14 @@ impl CircuitBreaker {
         }
     }
 
-    /// Use a failure observed after admission, or record a new trip cause.
+    /// Use the current task's failure, or record a new trip cause.
+    /// A half-open probe must observe its failure after admission.
     pub fn record_failure(self, now_ns: i64) -> void {
-        let watermark = builtin.bitcast[u64](self.words.load(7))
         let cause = current_failure_cause()
         let own_rejection = cause.cause_tag == CAUSE_CIRCUIT_OPEN &&
             current_failure_related_occurrence_id() == builtin.bitcast[u64](self.words.load(3))
-        let observed = if watermark != 0 && cause.occurrence_id >= watermark && !own_rejection {
+        let observed = if !own_rejection && (self.state() != CircuitState.HalfOpen ||
+            cause.occurrence_id > builtin.bitcast[u64](self.words.load(7))) {
             cause
         } else { no_failure_cause() }
         self.record_failure_with_cause(now_ns, observed)
@@ -206,7 +205,6 @@ impl CircuitBreaker {
 
     /// Use the admitted operation's captured cause even if other errors intervened.
     pub fn record_failure_with_cause(self, now_ns: i64, cause: FailureCause) -> void {
-        self.words.store(7, 0)
         match self.state() {
             CircuitState.Open => { return },
             CircuitState.Closed => {
@@ -214,7 +212,7 @@ impl CircuitBreaker {
                 self.words.store(1, failures)
                 if failures < self.failure_threshold { return }
             },
-            CircuitState.HalfOpen => {},
+            CircuitState.HalfOpen => { self.words.store(7, 0) },
         }
         let trip = if cause.occurrence_id == 0 {
             record_failure_cause(CIRCUIT_TRIP_SITE, CAUSE_CIRCUIT_TRIPPED)
