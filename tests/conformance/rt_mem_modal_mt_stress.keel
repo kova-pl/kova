@@ -3,17 +3,22 @@
 package tests.conformance.rt_mem_modal_mt_stress
 
 import rt.atomic.{atomic_fetch_add_u64, atomic_load_u64, atomic_store_u64}
-import std.mem.{ArenaMgr, BufferBuilder, FrozenIsland, MutIsland, SharedBuffer, __alloc_state, __free_state}
-import std.mem.frozen_version_slot.{FrozenVersionSlot, FrozenVersionSlotRef}
-import std.task.{TaskMgr, monotonic_now_ns, worker_index}
+import std.mem.{ArenaMgr, BufferBuilder, FrozenIsland, MutIsland, QuotaArenaMgr, SharedBuffer, __alloc_state, __free_state}
+import std.mem.frozen_version_slot.{FrozenVersionSlot, FrozenVersionSlotRef, VersionSlotValue}
+import std.task.{TaskMgr, cancel_current, is_cancelled, monotonic_now_ns, worker_index}
 
 const WORKERS: u64 = 4
 const ITERATIONS: i64 = 4000
 const TEARDOWN_RACES: i64 = 128
 
-struct Snapshot {
+pub struct Snapshot {
     value: i64,
     check: i64,
+}
+
+impl VersionSlotValue for Snapshot {
+    pub fn retain_version(self) -> Snapshot { return self }
+    pub fn release_version(move self) -> void {}
 }
 
 @unique
@@ -226,7 +231,7 @@ fn exercise_publish_rejections() -> void {
     assert_msg((move retained).release(), "closed slot was not reclaimed")
 }
 
-fn main() -> i64 {
+fn exercise_scalar_workers() -> i64 {
     let mut builder = BufferBuilder[i64].create(1, 1, 2, 64) catch { return 1 }
     let written = match builder.write_next(7) { Ok(_) => true, Err(_) => false }
     let appended = match builder.write_next(42) { Ok(_) => true, Err(_) => false }
@@ -237,7 +242,7 @@ fn main() -> i64 {
         let _ = (move buffer).release()
         return 4
     }
-    let island = MutIsland[i64, ArenaMgr].create(ArenaMgr.create(65536), 123).freeze()
+    let island = MutIsland[i64, ArenaMgr].create_with_budget(65536, 123).freeze()
     let raw = __alloc_state(40)
     assert(raw != 0)
     defer __free_state(raw)
@@ -291,5 +296,505 @@ fn main() -> i64 {
     exercise_publish_teardown()
     exercise_publish_rejections()
     println("std/mem modal stress PASS (4 workers, 16000 iterations, 1 final slab release, 128 slot teardown races)")
+    return 0
+}
+
+const BACKING_BYTES: i64 = 128 * 1024
+const OWNED_BUDGET: i64 = 3 * BACKING_BYTES
+const ISLAND_CHUNK_PAYLOAD: i64 = 60 * 1024
+const READERS: i64 = 8
+const OWNED_PUBLISHES: i64 = 512
+
+pub enum BackingErr {
+    BudgetExceeded,
+    AllocationFailed,
+}
+
+pub trait OwnedPayload {
+    @io
+    fn allocate(marker: u8) -> Result[Self, BackingErr]
+    @io
+    fn marker(self) -> u8
+    @io
+    fn release_final(move self) -> void
+}
+
+// Admission counts physical backings. Retains and publishes reuse storage.
+struct BackingBudget {
+    used: i64,
+}
+
+impl BackingBudget {
+    fn allocate[T: OwnedPayload](mut self, marker: u8) -> Result[T, BackingErr] {
+        if self.used > OWNED_BUDGET - BACKING_BYTES { return Err(BackingErr.BudgetExceeded) }
+        let payload = try T.allocate(marker)
+        self.used += BACKING_BYTES
+        return Ok(move payload)
+    }
+
+    fn reclaimed(mut self) -> void {
+        assert(self.used >= BACKING_BYTES)
+        self.used -= BACKING_BYTES
+    }
+}
+
+fn allocate_test_buffer(marker: u8) -> Result[SharedBuffer[u8], BackingErr] {
+    let mut builder = BufferBuilder[u8].create(builtin.lossy_to[u64](marker), 1, BACKING_BYTES, 64) catch {
+        return Err(BackingErr.AllocationFailed)
+    }
+    let mut index = 0
+    while index < BACKING_BYTES {
+        builder.write_next(marker) catch {
+            (move builder).destroy()
+            return Err(BackingErr.AllocationFailed)
+        }
+        index += 1
+    }
+    let block = (move builder).finish() catch { return Err(BackingErr.AllocationFailed) }
+    let buffer = (move block).freeze() catch { return Err(BackingErr.AllocationFailed) }
+    return Ok(move buffer)
+}
+
+impl OwnedPayload for SharedBuffer[u8] {
+    @io
+    pub fn allocate(marker: u8) -> Result[SharedBuffer[u8], BackingErr] {
+        return allocate_test_buffer(marker)
+    }
+
+    @io
+    pub fn marker(self) -> u8 {
+        let first = self.get(0) catch { 0 }
+        let last = self.get(BACKING_BYTES - 1) catch { 0 }
+        assert(first != 0)
+        assert_eq(first, last)
+        return first
+    }
+
+    @io
+    pub fn release_final(move self) -> void {
+        assert_msg((move self).release(), "a slab still had an unreleased reference")
+    }
+}
+
+pub struct OwnedRoot {
+    marker: u8,
+    first_chunk: i64,
+    second_chunk: i64,
+}
+
+extern "C" fn keel_mem_cell_alloc(size: i64, align: i64) -> *mut void
+
+impl OwnedPayload for FrozenIsland[OwnedRoot] {
+    @io
+    pub fn allocate(marker: u8) -> Result[FrozenIsland[OwnedRoot], BackingErr] {
+        let initial = OwnedRoot { marker: marker, first_chunk: 0, second_chunk: 0 }
+        let island = MutIsland[OwnedRoot, ArenaMgr].try_create_with_budget(BACKING_BYTES, initial) catch {
+            return Err(BackingErr.AllocationFailed)
+        }
+        island.with_mut(|root: ref mut OwnedRoot| -> void {
+            // Two requests fit the 128 KiB modal arena in two 64 KiB chunks.
+            let first = unsafe { keel_mem_cell_alloc(ISLAND_CHUNK_PAYLOAD, 16) }
+            let second = unsafe { keel_mem_cell_alloc(ISLAND_CHUNK_PAYLOAD, 16) }
+            root.first_chunk = builtin.lossy_to[i64](builtin.addr(first))
+            root.second_chunk = builtin.lossy_to[i64](builtin.addr(second))
+            unsafe {
+                ptr_store[u8](root.first_chunk, 0, marker)
+                ptr_store[u8](root.second_chunk + ISLAND_CHUNK_PAYLOAD - 1, 0, marker)
+            }
+        })
+        let before = island.backing_stats()
+        assert_eq(before.budget_bytes, BACKING_BYTES)
+        assert_eq(before.live_allocations, 3)
+        assert(before.used_bytes >= 2 * ISLAND_CHUNK_PAYLOAD && before.used_bytes <= BACKING_BYTES)
+        let frozen = island.freeze()
+        let after = frozen.backing_stats()
+        assert_eq(after.budget_bytes, before.budget_bytes)
+        assert_eq(after.used_bytes, before.used_bytes)
+        assert_eq(after.live_allocations, before.live_allocations)
+        let (islands, chunks) = native_backings()
+        assert(islands >= 1 && islands <= 3)
+        assert_eq(chunks, 2 * islands)
+        return Ok(move frozen)
+    }
+
+    @io
+    pub fn marker(self) -> u8 {
+        let root = self.root()
+        assert(root.marker != 0)
+        assert_eq(unsafe { ptr_load[u8](root.first_chunk, 0) }, root.marker)
+        assert_eq(unsafe { ptr_load[u8](root.second_chunk + ISLAND_CHUNK_PAYLOAD - 1, 0) }, root.marker)
+        return root.marker
+    }
+
+    @io
+    pub fn release_final(move self) -> void {
+        let (islands, chunks) = native_backings()
+        self.destroy()
+        let (live_islands, live_chunks) = native_backings()
+        assert_eq(live_islands, islands - 1)
+        assert_eq(live_chunks, chunks - 2)
+    }
+}
+
+fn expect_backing_exhaustion[T: OwnedPayload + VersionSlotValue](mut budget: BackingBudget) -> void {
+    assert_eq(budget.used, OWNED_BUDGET)
+    let refused = match budget.allocate[T](99) {
+        Ok(move extra) => { (move extra).release_version(); false },
+        Err(.BudgetExceeded) => true,
+        Err(_) => false,
+    }
+    assert_msg(refused, "the allocator admitted a fourth 128 KiB backing")
+}
+
+fn exercise_owned_lifetime[T: OwnedPayload + VersionSlotValue]() -> void {
+    let mut budget = BackingBudget { used: 0 }
+    let initial = budget.allocate[T](1) catch { assert(false); return }
+    assert(match FrozenVersionSlot[T].create(4, BACKING_BYTES - 1, initial.retain_version(), BACKING_BYTES) {
+        Ok(move unexpected) => { (move unexpected).destroy(); false },
+        Err(.BudgetBackpressure) => true,
+        _ => false,
+    })
+    let slot = FrozenVersionSlot[T].create(4, OWNED_BUDGET, move initial, BACKING_BYTES) catch {
+        assert(false)
+        return
+    }
+    let old = slot.acquire_lease() catch { assert(false); return }
+    let first = old.get()
+    let survivor = old.get()
+    assert_eq(first.marker(), 1)
+    (move first).release_version()
+    assert_eq(survivor.marker(), 1)
+
+    let next = budget.allocate[T](2) catch { assert(false); return }
+    let next_observer = next.retain_version()
+    assert(match slot.try_admit_and_publish(move next, BACKING_BYTES) { Ok(_) => true, _ => false })
+    let current = slot.acquire_lease() catch { assert(false); return }
+
+    let rejected = budget.allocate[T](3) catch { assert(false); return }
+    let rejected_observer = rejected.retain_version()
+    expect_backing_exhaustion[T](budget)
+    assert(match slot.try_admit_and_publish(rejected.retain_version(), -1) {
+        Err(.InvalidCandidateBytes) => true,
+        _ => false,
+    })
+    assert(match slot.try_admit_and_publish(move rejected, BACKING_BYTES) {
+        Err(.BudgetBackpressure) => true,
+        _ => false,
+    })
+    (move rejected_observer).release_final()
+    budget.reclaimed()
+    let preserved = current.get()
+    assert_eq(preserved.marker(), 2)
+    (move preserved).release_version()
+    (move current).release()
+
+    let retry = budget.allocate[T](4) catch { assert(false); return }
+    let retry_observer = retry.retain_version()
+    assert(match slot.try_admit_and_publish(move retry, BACKING_BYTES) { Ok(_) => true, _ => false })
+    (move next_observer).release_final()
+    budget.reclaimed()
+    let installed = slot.acquire_lease() catch { assert(false); return }
+    let retained_slot = slot.retain()
+    (move slot).destroy()
+    assert(match retained_slot.try_admit_and_publish(retry_observer.retain_version(), BACKING_BYTES) {
+        Err(.SlotClosed) => true,
+        _ => false,
+    })
+    assert(!(move retained_slot).release())
+    let latest = installed.get()
+    assert_eq(latest.marker(), 4)
+    (move latest).release_version()
+    (move installed).release()
+    (move retry_observer).release_final()
+    budget.reclaimed()
+
+    let after_close = old.get()
+    assert_eq(after_close.marker(), 1)
+    (move after_close).release_version()
+    (move old).release()
+    assert_eq(survivor.marker(), 1)
+    (move survivor).release_final()
+    budget.reclaimed()
+    assert_eq(budget.used, 0)
+}
+
+@unique
+struct OwnedPublisher[T] {
+    slot: FrozenVersionSlotRef[T],
+    source: T,
+}
+
+fn publish_owned[T: OwnedPayload + VersionSlotValue](address: i64, state: usize, cancel_after: bool) -> void {
+    let pointer = unsafe { ptr.from_addr[*const OwnedPublisher[T]](builtin.lossy_to[usize](address)) }
+    let input = unsafe { *pointer }
+    __free_state(address)
+    let OwnedPublisher { slot: move slot, source: move source } = move input
+
+    let _ = atomic_fetch_add_u64(state, 1)
+    wait_for(state, WORKERS, "owned publishers did not reach four carriers")
+    let mut i = 0
+    while i < OWNED_PUBLISHES {
+        match slot.try_admit_and_publish(source.retain_version(), BACKING_BYTES) {
+            Ok(_) => { let _ = atomic_fetch_add_u64(state + 8, 1) },
+            Err(.ConcurrentPublishRejected) => {},
+            Err(.BudgetBackpressure) => {},
+            Err(_) => assert_msg(false, "unexpected owned publish failure"),
+        }
+        i += 1
+    }
+    let _ = atomic_fetch_add_u64(state + 16, 1)
+    if cancel_after {
+        wait_for(state + 16, WORKERS, "owned publishers did not finish")
+        cancel_current()
+        assert(is_cancelled())
+        assert(match slot.try_admit_and_publish(source.retain_version(), BACKING_BYTES) {
+            Err(.Cancelled) => true,
+            _ => false,
+        })
+        atomic_store_u64(state + 24, 1, .Release)
+    }
+    (move source).release_version()
+    assert(!(move slot).release())
+}
+
+fn read_owned_slowly[T: OwnedPayload + VersionSlotValue](address: i64, state: usize, cancel: bool) -> void {
+    let pointer = unsafe { ptr.from_addr[*const FrozenVersionSlotRef[T]](builtin.lossy_to[usize](address)) }
+    let slot = unsafe { *pointer }
+    __free_state(address)
+    let lease = slot.acquire_lease() catch {
+        let _ = (move slot).release()
+        assert(false)
+        return
+    }
+    assert(!(move slot).release())
+    let value = lease.get()
+    assert_eq(value.marker(), 1)
+
+    let _ = atomic_fetch_add_u64(state + 32, 1)
+    if cancel {
+        cancel_current()
+        assert(is_cancelled())
+    }
+    wait_for(state + 40, 1, "an owned reader did not see slot teardown")
+    let again = lease.get()
+    assert_eq(again.marker(), 1)
+    (move again).release_version()
+    (move lease).release()
+    assert_eq(value.marker(), 1)
+    (move value).release_version()
+}
+
+fn start_owned_publisher[T: OwnedPayload + VersionSlotValue](tasks: TaskMgr, move slot: FrozenVersionSlotRef[T], move source: T, state: usize, cancel: bool) -> void {
+    let address = __alloc_state(sizeof[OwnedPublisher[T]]())
+    assert(address != 0)
+    let pointer = unsafe { ptr.from_addr[*mut OwnedPublisher[T]](builtin.lossy_to[usize](address)) }
+    unsafe { *pointer = OwnedPublisher[T] { slot: move slot, source: move source } }
+    tasks.spawn(move || { publish_owned[T](address, state, cancel) }) catch {
+        let input = unsafe { *pointer }
+        __free_state(address)
+        let OwnedPublisher { slot: move rejected, source: move value } = move input
+        let _ = (move rejected).release()
+        (move value).release_version()
+        assert_msg(false, "could not start an owned publisher")
+    }
+}
+
+fn exercise_owned_workers[T: OwnedPayload + VersionSlotValue]() -> void {
+    let mut budget = BackingBudget { used: 0 }
+    let initial = budget.allocate[T](1) catch { assert(false); return }
+    let second = budget.allocate[T](2) catch { assert(false); return }
+    let third = budget.allocate[T](3) catch { assert(false); return }
+    expect_backing_exhaustion[T](budget)
+    let slot = FrozenVersionSlot[T].create(5, OWNED_BUDGET, initial.retain_version(), BACKING_BYTES) catch {
+        assert(false)
+        return
+    }
+
+    let raw = __alloc_state(48)
+    assert(raw != 0)
+    defer __free_state(raw)
+    let state = builtin.lossy_to[usize](raw)
+    let mut offset: usize = 0
+    while offset < 48 {
+        atomic_store_u64(state + offset, 0, .Relaxed)
+        offset += 8
+    }
+    let readers = TaskMgr.isolated(READERS, 0)
+    defer readers.destroy()
+    let publishers = TaskMgr.isolated(4, 0)
+    defer publishers.destroy()
+
+    let mut r = 0
+    while r < READERS {
+        let address = __alloc_state(sizeof[FrozenVersionSlotRef[T]]())
+        assert(address != 0)
+        let pointer = unsafe { ptr.from_addr[*mut FrozenVersionSlotRef[T]](builtin.lossy_to[usize](address)) }
+        unsafe { *pointer = slot.retain() }
+        let cancel = r % 2 == 0
+        readers.spawn(move || { read_owned_slowly[T](address, state, cancel) }) catch {
+            let rejected = unsafe { *pointer }
+            __free_state(address)
+            let _ = (move rejected).release()
+            assert_msg(false, "could not start an owned reader")
+        }
+        r += 1
+    }
+    wait_for(state + 32, builtin.lossy_to[u64](READERS), "eight slow readers did not acquire leases")
+    start_owned_publisher[T](publishers, slot.retain(), second.retain_version(), state, true)
+    start_owned_publisher[T](publishers, slot.retain(), third.retain_version(), state, false)
+    start_owned_publisher[T](publishers, slot.retain(), second.retain_version(), state, false)
+    start_owned_publisher[T](publishers, slot.retain(), third.retain_version(), state, false)
+    assert(publishers.join(monotonic_now_ns() + 10000000000))
+    assert_eq(publishers.completed(), 4)
+    assert(atomic_load_u64(state + 8, .Acquire) > 0)
+    assert_eq(atomic_load_u64(state + 24, .Acquire), 1)
+
+    (move slot).destroy()
+    (move second).release_final()
+    budget.reclaimed()
+    (move third).release_final()
+    budget.reclaimed()
+    atomic_store_u64(state + 40, 1, .Release)
+    assert(readers.join(monotonic_now_ns() + 10000000000))
+    assert_eq(readers.completed(), READERS)
+    (move initial).release_final()
+    budget.reclaimed()
+    assert_eq(budget.used, 0)
+}
+
+// Native tracker ABI from rt_test.h. The two tracked categories count
+// live islands and their live arena chunks independently of fixture admission.
+@repr(.c)
+struct BackingTrackSummary {
+    enabled: u32,
+    live: usize,
+    transferred: usize,
+    unattributed: u64,
+}
+
+@repr(.c)
+struct BackingTrackEntry {
+    resource: u64,
+    generation: u32,
+    category: u32,
+    bytes: usize,
+    owner: u64,
+    creator: u64,
+    pcs: [4]usize,
+}
+
+extern "C" fn keel_std_test_domain_track_alloc(category: String) -> i32
+extern "C" fn keel_std_test_domain_stop_tracking() -> void
+extern "C" fn keel_alloc_track_snapshot(summary: *mut BackingTrackSummary, entries: *mut BackingTrackEntry, cap: usize) -> usize
+
+fn native_backings() -> (i64, i64) {
+    let entries = __alloc_state(sizeof[BackingTrackEntry]() * 64)
+    assert(entries != 0)
+    defer __free_state(entries)
+    let pointer = unsafe { ptr.from_addr[*mut BackingTrackEntry](builtin.lossy_to[usize](entries)) }
+    let null_summary = unsafe { ptr.from_addr[*mut BackingTrackSummary](0) }
+    let count = unsafe { keel_alloc_track_snapshot(null_summary, pointer, 64) }
+    assert(count < 64)
+    let mut islands: i64 = 0
+    let mut chunks: i64 = 0
+    let mut i: i64 = 0
+    while i < builtin.lossy_to[i64](count) {
+        let entry = unsafe { ptr_load[BackingTrackEntry](entries, i) }
+        if entry.category == 2 { islands += 1 }
+        if entry.category == 1 { chunks += 1 }
+        i += 1
+    }
+    return (islands, chunks)
+}
+
+@test("scalar slot and modal memory worker stress")
+fn test_scalar_workers() -> void {
+    assert_eq(exercise_scalar_workers(), 0)
+}
+
+@test("owned slabs retain across rollback, cancellation and slow-reader teardown")
+fn test_owned_slabs() -> void {
+    exercise_owned_lifetime[SharedBuffer[u8]]()
+    exercise_owned_workers[SharedBuffer[u8]]()
+}
+
+@test("owned islands retain across rollback, cancellation and slow-reader teardown")
+fn test_owned_islands() -> void {
+    assert_eq(unsafe { keel_std_test_domain_track_alloc("all") }, 1)
+    defer unsafe { keel_std_test_domain_stop_tracking() }
+
+    let before = native_backings()
+    assert_eq(before.0, 0)
+    assert_eq(before.1, 0)
+    assert(match MutIsland[i64, ArenaMgr].try_create_with_budget(1, 42) {
+        Ok(move unexpected) => { unexpected.destroy(); false },
+        Err(.BudgetExceeded) => true,
+        Err(_) => false,
+    })
+    assert(match MutIsland[i64, ArenaMgr].try_create_with_budget(8, 42) {
+        Ok(move unexpected) => { unexpected.destroy(); false },
+        Err(.BudgetExceeded) => true,
+        Err(_) => false,
+    })
+    let sample = MutIsland[i64, ArenaMgr].create_with_budget(65536, 42)
+    let root_charge = sample.backing_stats().used_bytes
+    sample.destroy()
+    assert(match MutIsland[i64, ArenaMgr].try_create_with_budget(root_charge - 1, 42) {
+        Ok(move unexpected) => { unexpected.destroy(); false },
+        Err(.BudgetExceeded) => true,
+        Err(_) => false,
+    })
+    let exact = MutIsland[i64, ArenaMgr].create_with_budget(root_charge, 42)
+    assert_eq(exact.root(), 42)
+    assert_eq(exact.backing_stats().used_bytes, root_charge)
+    exact.destroy()
+    exercise_owned_lifetime[FrozenIsland[OwnedRoot]]()
+    let after_retry = native_backings()
+    assert_eq(after_retry.0, 0)
+    assert_eq(after_retry.1, 0)
+    exercise_owned_workers[FrozenIsland[OwnedRoot]]()
+    let after_workers = native_backings()
+    assert_eq(after_workers.0, 0)
+    assert_eq(after_workers.1, 0)
+}
+
+@test("island creation preserves caller-owned arena aliases")
+fn test_island_manager_aliases() -> void {
+    for limit in [1, 65536] {
+        let arena = ArenaMgr.create(limit)
+        let arena_alias = arena
+        defer arena_alias.destroy()
+        assert_msg(match MutIsland[i64, ArenaMgr].try_create(arena, 42) {
+            Ok(move island) => {
+                let root = island.root()
+                island.destroy()
+                limit == 65536 && root == 42
+            },
+            Err(.BudgetExceeded) => limit == 1,
+            Err(_) => false,
+        }, "unexpected island result for ArenaMgr")
+        assert_msg(arena_alias.limit_bytes() == limit, "ArenaMgr alias lost its configured limit")
+
+        let quota = QuotaArenaMgr.create(limit)
+        let quota_alias = quota
+        defer unsafe { quota_alias.destroy() }
+        assert_msg(match MutIsland[i64, QuotaArenaMgr].try_create(quota, 42) {
+            Ok(move island) => {
+                let root = island.root()
+                island.destroy()
+                limit == 65536 && root == 42
+            },
+            Err(.BudgetExceeded) => limit == 1,
+            Err(_) => false,
+        }, "unexpected island result for QuotaArenaMgr")
+        assert_msg(quota_alias.limit_bytes() == limit, "QuotaArenaMgr alias lost its configured limit")
+    }
+}
+
+fn main() -> i64 {
+    test_scalar_workers()
+    test_owned_slabs()
+    test_owned_islands()
+    test_island_manager_aliases()
     return 0
 }
