@@ -598,6 +598,31 @@ class LintCheckMigrationTests(unittest.TestCase):
         self.assertEqual(baseline_errors.returncode, 1, 'a baseline entry must never suppress a hard error')
         self.assertIn('"E0202"', baseline_errors.stdout, 'hard E* diagnostics must survive baseline matching')
 
+    def test_inspect_ai_context_slim(self):
+        params = ', '.join(f'argument_with_really_long_name_{i}: i64' for i in range(16))
+        source = self.write('sample.kova', 'package demo.slim\n'
+                            'fn sample(value: i64) -> i64 { return value }\n'
+                            f'fn wide({params}) -> i64 {{ return argument_with_really_long_name_0 }}\n')
+        expected = dict(pkg='demo.slim', symbol='sample', signature='fn sample(value: i64) -> i64', ownership='')
+        args = (source, '--format=json', '--slim')
+        one = self.run_ai_context(*args, '--symbol', 'demo.slim.sample')
+        self.assertEqual(one.returncode, 0, one.stderr)
+        self.assertLessEqual(len(one.stdout.encode('utf-8')), 512)
+        self.assertEqual(json.loads(one.stdout), expected)
+        self.assertEqual(self.run_ai_context(*args, '--symbol', 'sample').stdout, one.stdout)
+
+        wide = self.run_ai_context(*args, '--symbol', 'wide')
+        self.assertEqual(wide.returncode, 0, wide.stderr)
+        full = self.run_ai_context(source, '--format=json', '--symbol', 'wide')
+        self.assertEqual(full.returncode, 0, full.stderr)
+        signature = json.loads(full.stdout)['symbols'][0]['signature']
+        self.assertGreater(len(signature), 512)
+        oversize = dict(expected, symbol='wide', signature=signature, oversize=True)
+        self.assertEqual(json.loads(wide.stdout), oversize)
+        all_symbols = self.run_ai_context(*args)
+        self.assertEqual(all_symbols.returncode, 0, all_symbols.stderr)
+        self.assertCountEqual(json.loads(all_symbols.stdout), [expected, oversize])
+
     def test_inspect_ai_context_json(self):
         """C++ 1073-1169: ai-context JSON, symbol filtering, human output, and acking."""
         self.write('keel.mod', '.{name: "demo"}\n')
