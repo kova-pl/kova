@@ -13,10 +13,9 @@
 #include <string.h>
 #endif
 #include "rt_alloc_alignment.h"
-
-#if !defined(__wasm__) && !defined(KEEL_WASM_MINIMAL)
 #include "rt_causal_internal.h"
 
+#if !defined(__wasm__) && !defined(KEEL_WASM_MINIMAL)
 #if defined(__linux__)
 #include "../obs/flight_recorder.h"
 #endif
@@ -38,6 +37,12 @@ void keel_task_causal_prepare(uint64_t root_occurrence_id) {
     keel_task_causal_slot_t* slot = current_causal_slot();
     slot->next_root = root_occurrence_id;
     slot->start_next = true;
+}
+
+uint64_t keel_task_causal_retry_enter(void) {
+    keel_task_causal_slot_t* slot = current_causal_slot();
+    slot->start_next = true;
+    return slot->next_root;
 }
 
 static void causal_start(keel_task_causal_slot_t* slot, uint32_t site_id,
@@ -97,6 +102,24 @@ uint32_t keel_obs_err_breadcrumb_at(uint32_t age) {
 uint64_t keel_task_causal_breadcrumb_occurrence_at(uint32_t age) {
     const keel_task_causal_slot_t* slot = current_causal_slot();
     return age < slot->count ? slot->breadcrumb_occurrences[(slot->cursor - 1u - age) & 3u] : 0;
+}
+#elif defined(__wasm__)
+/* Wasm has no native task causal plane. These are only linked by resilience. */
+KEEL_WASM_ABI const keel_failure_cause_t* keel_task_causal_current(void) { return NULL; }
+KEEL_WASM_ABI uint64_t keel_task_causal_retry_enter(void) { return 0; }
+KEEL_WASM_ABI void keel_task_causal_prepare(uint64_t root_occurrence_id) {
+    (void)root_occurrence_id;
+}
+KEEL_WASM_ABI uint64_t keel_task_causal_fail(uint32_t site_id, uint64_t cause_tag,
+                                           uint64_t root_occurrence_id) {
+    (void)site_id;
+    (void)cause_tag;
+    return root_occurrence_id;
+}
+KEEL_WASM_ABI uint64_t keel_task_causal_ensure_failure(uint32_t site_id, uint64_t cause_tag) {
+    (void)site_id;
+    (void)cause_tag;
+    return 0;
 }
 #endif
 

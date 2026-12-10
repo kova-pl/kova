@@ -27,6 +27,7 @@ keel_task_causal_slot_t* keel_stackless_causal_slot(void);
 const keel_failure_cause_t* keel_task_causal_current(void);
 const keel_failure_cause_t* keel_task_causal_note_site(uint32_t site_id);
 void keel_task_causal_prepare(uint64_t root_occurrence_id);
+uint64_t keel_task_causal_retry_enter(void);
 uint64_t keel_task_causal_fail(uint32_t site_id, uint64_t cause_tag, uint64_t root_occurrence_id);
 uint64_t keel_task_causal_ensure_failure(uint32_t site_id, uint64_t cause_tag);
 uint64_t keel_task_causal_breadcrumb_occurrence_at(uint32_t age);
