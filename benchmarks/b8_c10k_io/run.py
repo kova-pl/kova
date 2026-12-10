@@ -227,7 +227,8 @@ def isolate_toolchain(work, compiler, runtime, compact):
 
 def extract_stdlib(work, env, head, toolchain):
     archive = work / "stdlib.tar"
-    command(["git", "-C", ROOT, "archive", "-o", archive, head, "std", "core"], cwd=work, env=env)
+    command(["git", "-C", ROOT, "archive", "-o", archive, head, "std", "core", "runtime"],
+            cwd=work, env=env)
     command(["/usr/bin/tar", "-xf", archive, "-C", toolchain], cwd=work, env=env)
     require((toolchain / "std").is_dir(), f"{head}:std did not extract into the isolated toolchain")
 
