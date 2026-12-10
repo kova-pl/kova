@@ -120,8 +120,10 @@ def check_ratchet(compiler, directory, environment):
     git("config", "commit.gpgsign", "false")
     source = directory / "tracked contract.kova"
     legacy = directory / "legacy.keel"
+    contract_only = directory / "contract_only.keel"
     source.write_text(BASE)
     legacy.write_text("fn original_escape() { unsafe {} }\n")
+    contract_only.write_text("@ensures(result >= 0)\nfn nonnegative() -> i64 { return 0 }\n")
     git("add", ".")
     git("commit", "-qm", "verification baseline")
     base = git("rev-parse", "HEAD")
@@ -137,6 +139,8 @@ def check_ratchet(compiler, directory, environment):
         (degraded, "downgraded green"),
         (BASE.replace("@ensures(result >= 0 && result <= 10)\n", ""), "@ensures"),
         (BASE.replace(" && result <= 10", ""), "@ensures"),
+        (BASE.replace("fn bounded(x: i64) -> i64 { return x }", "fn renamed_bounded(x: i64) -> i64 { return x }"),
+         "@ensures on fn ratchet_fixture::bounded"),
         (BASE.replace("@requires(x >= 0)", "@requires(x >= -1)"), "@requires"),
         (BASE.replace("@invariant(self.value >= 0)\n", ""), "@invariant"),
         (BASE + extra_unsafe, "net increase in unsafe"),
@@ -148,6 +152,11 @@ def check_ratchet(compiler, directory, environment):
 
     source.unlink()
     check(*explicit, expected="deleted_case")
+    source.write_text(BASE)
+
+    git("rm", "--", contract_only.name)
+    check(*explicit, expected="@ensures on fn nonnegative")
+    git("checkout", base, "--", contract_only.name)
 
     source.write_text(BASE + extra_unsafe)
     legacy.write_text("fn original_escape() {}\n")
