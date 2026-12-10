@@ -1,0 +1,158 @@
+package tests.conformance.obs_causal_task_slot_p0
+
+import rt.obs.task_context.{
+    bind_retry_budget, clear_retry_budget, current_task_envelope, debit_retry_budget, set_current_task_trace,
+}
+import std.cache.{CacheWordStorage}
+import std.resilience.{
+    CAUSE_CIRCUIT_OPEN, CircuitBreaker, CircuitState, RetryPolicy,
+    current_failure_cause, record_failure_cause, retry_sync, retry_with_budget,
+}
+import std.task.{TaskMgr, monotonic_now_ns}
+
+extern "C" fn keel_coro_yield()
+@no_alloc
+@no_suspend
+extern "C" fn keel_obs_err_breadcrumb_at(age: u32) -> u32
+@no_alloc
+@no_suspend
+extern "C" fn keel_task_causal_breadcrumb_occurrence_at(age: u32) -> u64
+
+fn fail_at(site: u32) -> Result[i64, i64] {
+    let _ = record_failure_cause(site, 77)
+    return Err(17)
+}
+
+fn yield_then_propagate(site: u32, shared: CacheWordStorage, slot: i64) -> Result[i64, i64] {
+    let failure = fail_at(site)
+    let own = current_failure_cause()
+    assert(own.occurrence_id != 0 && own.site_id == site)
+    shared.store(slot, builtin.bitcast[i64](own.occurrence_id))
+    unsafe { keel_coro_yield() }
+    let value = failure?
+    return Ok(value)
+}
+
+fn interleave_failure(site: u32, other_site: u32, shared: CacheWordStorage, slot: i64) {
+    assert(current_failure_cause().occurrence_id == 0)
+    assert(unsafe { keel_obs_err_breadcrumb_at(0) } == 0)
+    let Err(err) = yield_then_propagate(site, shared, slot) else { assert(false); return }
+    assert(err == 17)
+    let own = builtin.bitcast[u64](shared.load(slot))
+    let other = builtin.bitcast[u64](shared.load(1 - slot))
+    assert(other != 0 && other != own)
+    assert(current_failure_cause().occurrence_id == own)
+    assert(current_failure_cause().root_occurrence_id == own)
+    assert(unsafe { keel_obs_err_breadcrumb_at(2) } == site)
+    assert(unsafe { keel_obs_err_breadcrumb_at(1) } != other_site)
+    assert(unsafe { keel_obs_err_breadcrumb_at(3) } == 0)
+    assert(unsafe { keel_task_causal_breadcrumb_occurrence_at(0) } == own)
+    assert(unsafe { keel_task_causal_breadcrumb_occurrence_at(2) } == own)
+}
+
+@test("interleaved logical tasks retain independent causal occurrences and breadcrumbs")
+fn test_interleaved_errors() {
+    let parent = record_failure_cause(301, 30)
+    let shared = CacheWordStorage.create(2)
+    defer shared.destroy()
+    let manager = TaskMgr.local(2)
+    defer manager.destroy()
+    assert(manager.spawn(move || { interleave_failure(101, 202, shared, 0) }).is_ok())
+    assert(manager.spawn(move || { interleave_failure(202, 101, shared, 1) }).is_ok())
+    assert(manager.join(monotonic_now_ns() + 5000000000))
+    assert(current_failure_cause().occurrence_id == parent.occurrence_id)
+    assert(unsafe { keel_obs_err_breadcrumb_at(0) } == 301)
+}
+
+@test("circuit rejection links to the latched trip through half-open recovery")
+fn test_circuit_trip() {
+    let breaker = CircuitBreaker.create(1, 100)
+    defer breaker.destroy()
+    let trigger = record_failure_cause(401, 41)
+    breaker.record_failure(10)
+    assert(breaker.state() == CircuitState.Open)
+    let _ = record_failure_cause(402, 42)
+    breaker.record_failure(11)
+    assert(!breaker.allow(109))
+    let rejection = current_failure_cause()
+    assert(rejection.occurrence_id > trigger.occurrence_id)
+    assert(rejection.root_occurrence_id == trigger.occurrence_id)
+    assert(rejection.cause_tag == CAUSE_CIRCUIT_OPEN)
+    let trip = breaker.trip_cause()
+    assert(trip.occurrence_id == trigger.occurrence_id)
+    assert(trip.site_id == 401 && trip.cause_tag == 41)
+
+    assert(breaker.allow(110))
+    assert(!breaker.allow(110))
+    assert(current_failure_cause().root_occurrence_id == trigger.occurrence_id)
+    let probe = record_failure_cause(403, 43)
+    breaker.record_failure_with_cause(111, probe)
+    assert(!breaker.allow(210))
+    assert(current_failure_cause().root_occurrence_id == probe.occurrence_id)
+    assert(breaker.trip_cause().site_id == 403)
+    assert(breaker.allow(211))
+    breaker.record_success()
+    assert(breaker.state() == CircuitState.Closed && breaker.trip_cause().occurrence_id == 0)
+}
+
+fn fail_attempt(attempt: i64) -> Result[i64, i64] {
+    let previous = current_failure_cause().occurrence_id
+    let cause = record_failure_cause(builtin.lossy_to[u32](501 + attempt), 51)
+    assert(cause.occurrence_id > previous)
+    if attempt == 1 {
+        assert(cause.root_occurrence_id == previous)
+        assert(unsafe { keel_task_causal_breadcrumb_occurrence_at(1) } == previous)
+    } else {
+        assert(cause.root_occurrence_id == cause.occurrence_id)
+    }
+    return Err(attempt)
+}
+
+@test("retry spends one shared debit per extra attempt and preserves the first cause")
+fn test_retry_budget() {
+    let manager = TaskMgr.local(1)
+    defer manager.destroy()
+    assert(bind_retry_budget(1))
+    defer clear_retry_budget()
+    assert(manager.spawn(|| {
+        let result = retry_with_budget[i64, i64](RetryPolicy.create(5, 0, 0), fail_attempt)
+        let Err(last) = result else { assert(false); return }
+        assert(last == 1)
+        let failure = current_failure_cause()
+        assert(failure.site_id == 502)
+        assert(failure.root_occurrence_id < failure.occurrence_id && failure.root_occurrence_id != 0)
+        assert(!debit_retry_budget())
+
+        let Err(first) = retry_sync[i64, i64](RetryPolicy.create(5, 0, 0), fail_attempt) else {
+            assert(false)
+            return
+        }
+        assert(first == 0)
+    }).is_ok())
+    assert(manager.join(monotonic_now_ns() + 5000000000))
+    assert(!debit_retry_budget())
+}
+
+@cfg(target_os: "linux")
+extern "C" fn keel_obs_flight_check_err_attribution(emit: extern "C" fn() -> u64,
+                                                    site: u32, span: u64, cause_tag: u64) -> bool
+
+@cfg(target_os: "linux")
+@test("flight recorder commits logical task, span and failure occurrence IDs")
+fn test_flight_attribution() {
+    let emit: extern "C" fn() -> u64 = || {
+        let shared = CacheWordStorage.create(1)
+        defer shared.destroy()
+        let manager = TaskMgr.local(1)
+        defer manager.destroy()
+        assert(manager.spawn(move || {
+            assert(set_current_task_trace(1, 2, 303))
+            let failure = record_failure_cause(601, 61)
+            assert(current_task_envelope().task_id_gen != 0)
+            shared.store(0, builtin.bitcast[i64](failure.occurrence_id))
+        }).is_ok())
+        assert(manager.join(monotonic_now_ns() + 5000000000))
+        return builtin.bitcast[u64](shared.load(0))
+    }
+    assert(unsafe { keel_obs_flight_check_err_attribution(emit, 601, 303, 61) })
+}

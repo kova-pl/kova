@@ -653,6 +653,31 @@ void keel_obs_shm_oob_close(keel_obs_shm_oob_handle_t* h) {
     flight_close(h);
 }
 
+#if defined(KEEL_FLIGHT_TASK_CAUSAL)
+/* Conformance probe. The callback runs a task against a private recorder. */
+bool keel_obs_flight_check_err_attribution(uint64_t (*emit_error)(void), uint32_t site_id,
+                                           uint64_t span_id, uint64_t cause_tag) {
+    keel_obs_shm_oob_handle_t handle;
+    if (flight_open(&handle, NULL, NULL, 0, 1, 0) != 0) return false;
+    uint64_t occurrence = emit_error();
+    uint64_t cursor = atomic_load_explicit(&handle.hdr->write_cursor, memory_order_acquire);
+    bool found = false;
+    for (uint64_t age = 0; age < cursor && age < handle.hdr->capacity_slots; ++age) {
+        keel_obs_shm_event64_t event;
+        if (keel_flight_read_event(handle.hdr, cursor - age, &event) &&
+            event.kind == KEEL_FLIGHT_ERR_BREADCRUMB && event.site_id == site_id &&
+            event.task_id_gen != 0 && event.span_id == span_id &&
+            occurrence != 0 && event.arg0 == occurrence && event.arg1 == occurrence &&
+            event.arg2 == cause_tag) {
+            found = true;
+            break;
+        }
+    }
+    flight_close(&handle);
+    return found;
+}
+#endif
+
 /* Conformance probe with a private recorder and deterministic contention. */
 #if defined(__linux__)
 __attribute__((weak))
