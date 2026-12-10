@@ -4,7 +4,6 @@ import std.io.{BufWriter, IoErr, MemoryReader, Writer, io_copy, io_copy_n}
 struct CountingWriter {
     next: u8,
     end: u8,
-    last_flush: u8,
 }
 
 impl Writer for CountingWriter {
@@ -18,15 +17,17 @@ impl Writer for CountingWriter {
     }
 
     pub fn flush(mut self) -> Result[void, IoErr] {
-        assert_msg(self.next == self.end, "flush lost the writer's cursor")
-        assert_msg(self.last_flush == 0 || self.last_flush == self.next, "inconsistent flush cursor")
-        self.last_flush = self.next
+        if self.end == 104 && self.next == 100 {
+            self.next += 1
+        } else {
+            assert_msg(self.next == self.end, "flush lost the writer's cursor")
+        }
         return Ok(void)
     }
 }
 
 fn check_buffered(capacity: i64) -> Result[void, IoErr] {
-    let mut writer = BufWriter[CountingWriter].create(CountingWriter { next: 97, end: 103, last_flush: 0 }, capacity)
+    let mut writer = BufWriter[CountingWriter].create(CountingWriter { next: 97, end: 103 }, capacity)
     defer writer.destroy()
     let _ = try writer.write_str("abc")
     let _ = try writer.write_str("def")
@@ -34,10 +35,20 @@ fn check_buffered(capacity: i64) -> Result[void, IoErr] {
     return Ok(void)
 }
 
+fn check_flush_writeback() -> Result[void, IoErr] {
+    let mut writer = BufWriter[CountingWriter].create(CountingWriter { next: 97, end: 104 }, 8)
+    defer writer.destroy()
+    let _ = try writer.write_str("abc")
+    try writer.flush()
+    let _ = try writer.write_str("efg")
+    try writer.flush()
+    return Ok(void)
+}
+
 fn check_copy() -> Result[void, IoErr] {
     let reader = try MemoryReader.from_str("abcdef")
     defer reader.destroy()
-    let writer = CountingWriter { next: 97, end: 103, last_flush: 0 }
+    let writer = CountingWriter { next: 97, end: 103 }
     assert_eq(try io_copy(reader, writer, 3), 6)
     assert_eq(try io_copy_n(reader, writer, 6), 6)
     return Ok(void)
@@ -46,6 +57,7 @@ fn check_copy() -> Result[void, IoErr] {
 fn main() -> i64 {
     check_buffered(8) catch { assert_msg(false, "buffered partial writes") }
     check_buffered(3) catch { assert_msg(false, "direct partial writes") }
+    check_flush_writeback() catch { assert_msg(false, "flush write-back") }
     check_copy() catch { assert_msg(false, "copy partial writes") }
     println("stateful Writer PASS")
     return 0
