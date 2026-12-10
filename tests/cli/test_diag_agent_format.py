@@ -14,7 +14,7 @@ SUCCESS = b'{"schema":"kova.agent/1","ok":true,"total_errors":0,"shown":0,"suppr
 RULES = (
     "E0101", "E0151", "E0201", "E0202", "E0203", "E0208", "E0209", "E0212", "E0219",
     "E0220", "E0238", "E0707", "E0709", "E0710", "E0711", "E0713", "E0714", "E0844",
-    "E0846", "E0850", "E0851", "E0852", "E0853", "E0854", "E0935", "E0973", "E0975",
+    "E0846", "E0850", "E0851", "E0852", "E0853", "E0854", "E0907", "E0935", "E0973", "E0975",
 )
 
 
@@ -294,11 +294,12 @@ def test_explain_and_trace(kova):
         assert card["schema"] == "kova.diag-explain.v1" and card["code"] == code, card
         assert all(isinstance(card[key], str) and card[key] for key in ("invariant", "wrong", "right")), card
         assert len(re.findall(rb"\w+|[^\w\s]", result.stdout)) <= 160, card
-    for code in ("E0907", "E9999"):
-        unknown = json.loads(kova.run("explain", "--diagnostic", code, status=1).stdout)
-        assert unknown == {
-            "schema": "kova.diag-explain.v1", "code": code, "error": "unknown diagnostic code",
-        }
+    arena_errors = kova.diagnostics(CONFORMANCE / "v1_hardening_s1_arena_error_e0907.keel")
+    assert any(error["code"] == "E0907" for error in arena_errors), arena_errors
+    unknown = json.loads(kova.run("explain", "--diagnostic", "E9999", status=1).stdout)
+    assert unknown == {
+        "schema": "kova.diag-explain.v1", "code": "E9999", "error": "unknown diagnostic code",
+    }
 
     metadata = kova.source("a.out.obs-manifest.json", json.dumps({
         "schema": "keel.obs-manifest.v1", "sites": [

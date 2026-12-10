@@ -304,6 +304,13 @@ fn snapshot_doc(record: i64, line: i64) -> String {
 fn snapshot_symbol(st: CompilerState, output: i64, pos: i64, kind: String, name: String, owner: String,
                    signature: String, ty: String, is_pub: bool, has_doc: bool,
                    effects: String, deprecated: String) {
+    snapshot_symbol_with_ownership(st, output, pos, kind, name, owner, signature, ty, is_pub, has_doc,
+        effects, deprecated, "")
+}
+
+fn snapshot_symbol_with_ownership(st: CompilerState, output: i64, pos: i64, kind: String, name: String, owner: String,
+                                  signature: String, ty: String, is_pub: bool, has_doc: bool,
+                                  effects: String, deprecated: String, ownership: String) {
     if pos < 0 { return }
     let file: String = svec_get(st.tok_files, pos)
     let record: i64 = snapshot_record(st, file)
@@ -318,6 +325,7 @@ fn snapshot_symbol(st: CompilerState, output: i64, pos: i64, kind: String, name:
         ",\"signature\":" + bmeta_quote(signature) +
         ",\"type\":" + bmeta_quote(ty) + ",\"doc\":" + bmeta_quote(doc) + ",\"is_pub\":" + bmeta_bool(is_pub) +
         ",\"effects\":" + effects + ",\"deprecated\":" + bmeta_quote(deprecated) +
+        (if ownership == "" { "" } else { ",\"ownership\":" + bmeta_quote(ownership) }) +
         snapshot_location(st, file, line, col, str_len(token_text(st, pos))) +
         snapshot_end(st, pos, file, line, col, str_len(token_text(st, pos))) + "}")
 }
@@ -345,34 +353,59 @@ fn snapshot_impl_owner(st: CompilerState, pos: i64) -> String {
     return ""
 }
 
-fn snapshot_fn(st: CompilerState, output: i64, pos: i64, owner: String, sig: i64, flags: i64) {
+fn snapshot_type_ownership(st: CompilerState, ty: i64) -> String {
+    let qualifier = managed_ref_kind(st, ty)
+    if qualifier == HIR_REF_MUT { return "ref mut" }
+    if qualifier == HIR_REF_FROZEN { return "ref frozen" }
+    if qualifier != HIR_REF_NONE { return "ref" }
+    return if type_is_unique(st, ty) { "unique" } else { "" }
+}
+
+fn snapshot_fn(st: CompilerState, output: i64, pos: i64, owner: String, sig: i64, flags: i64, include_ownership: bool) {
     if pos < 0 || sig == 0 { return }
     let name: String = token_text(st, pos)
     let params: i64 = ivec_get(sig, 1)
     let types: i64 = svec_new()
     let declarations: i64 = svec_new()
+    let ownership = if include_ownership { svec_new() } else { 0 }
+    let moves = ivec_get(sig, 11)
     let mut i: i64 = 0
     while i < ivec_len(params) {
         let param: i64 = ivec_get(params, i)
         let param_name: String = token_text(st, param)
-        let mut ty: String = snapshot_type(st, ivec_get(ivec_get(sig, 0), i),
+        let param_type = ivec_get(ivec_get(sig, 0), i)
+        let mut ty: String = snapshot_type(st, param_type,
             ivec_get(ivec_get(sig, 4), i), ivec_get(ivec_get(sig, 8), i))
         if str_eq(ty, "") && str_eq(param_name, "self") { ty = "Self" }
         let declaration: String = param_name + ": " + ty
         let _type: i64 = svec_push(types, ty)
         let _decl: i64 = svec_push(declarations, declaration)
+        if include_ownership {
+            let receiver = i == 0 && ivec_get(sig, 3) != 0
+            let mode = if ivec_get(moves, i) != 0 || (receiver && receiver_moves(moves, name)) { "move" }
+                else if receiver && ivec_get(ivec_get(sig, 2), i) != 0 { "mut" }
+                else if receiver { "read-only" }
+                else { snapshot_type_ownership(st, param_type) }
+            if mode != "" { let _fact = svec_push(ownership, param_name + ": " + mode) }
+        }
         snapshot_symbol(st, output, param, "param", param_name, qualified_name(owner, name), declaration, ty, false,
             token_line(st, param) != token_line(st, pos), "[]", "")
         i += 1
     }
-    let result: String = snapshot_type(st, ivec_get(sig, 6), ivec_get(sig, 5), ivec_get(sig, 9))
+    let result_type = ivec_get(sig, 6)
+    let result: String = snapshot_type(st, result_type, ivec_get(sig, 5), ivec_get(sig, 9))
+    if include_ownership {
+        let mode = snapshot_type_ownership(st, result_type)
+        if mode != "" { let _fact = svec_push(ownership, "return: " + mode) }
+    }
     let mut end_name: i64 = pos + 1
     while end_name < ivec_get(sig, 9) && ivec_get(st.tok_kinds, end_name) != 40 { end_name += 1 }
     let display_name: String = bmeta_type_tokens(st, pos, end_name)
     let signature: String = "fn " + display_name + "(" + bmeta_join(declarations, ", ") + ") -> " + result
-    snapshot_symbol(st, output, pos, "fn", name, owner, signature,
+    snapshot_symbol_with_ownership(st, output, pos, "fn", name, owner, signature,
         "fn(" + bmeta_join(types, ", ") + ") -> " + result, has_decl_flag(flags, 16), true,
-        snapshot_effects(flags), snapshot_deprecated_function(st, pos))
+        snapshot_effects(flags), snapshot_deprecated_function(st, pos),
+        if include_ownership { bmeta_join(ownership, ", ") } else { "" })
 }
 
 fn snapshot_fields(st: CompilerState, output: i64, owner: String, entry: i64) {
@@ -418,7 +451,7 @@ fn snapshot_enum_fields(st: CompilerState, output: i64, owner: String, entry: i6
     }
 }
 
-fn snapshot_nominal(st: CompilerState, output: i64, entry: i64) {
+fn snapshot_nominal(st: CompilerState, output: i64, entry: i64, include_ownership: bool) {
     let pos: i64 = ivec_get(entry, 0)
     if entry == 0 || pos < 0 { return }
     let name: String = token_text(st, pos)
@@ -438,7 +471,7 @@ fn snapshot_nominal(st: CompilerState, output: i64, entry: i64) {
         let mut i: i64 = 0
         while i < ivec_len(methods) {
             let sig: i64 = ivec_get(methods, i)
-            snapshot_fn(st, output, ivec_get(sig, 13), name, sig, ivec_get(ivec_get(entry, 8), i))
+            snapshot_fn(st, output, ivec_get(sig, 13), name, sig, ivec_get(ivec_get(entry, 8), i), include_ownership)
             i += 1
         }
         let associated: i64 = ivec_get(entry, 14)
@@ -459,20 +492,20 @@ fn snapshot_nominal(st: CompilerState, output: i64, entry: i64) {
 }
 
 fn snapshot_fn_with_anchors(st: CompilerState, output: i64, anchors: SnapshotObsAnchors,
-                            pos: i64, sig: i64, flags: i64) {
+                            pos: i64, sig: i64, flags: i64, include_ownership: bool) {
     let owner = snapshot_impl_owner(st, pos)
-    snapshot_fn(st, output, pos, owner, sig, flags)
+    snapshot_fn(st, output, pos, owner, sig, flags, include_ownership)
     snapshot_function_anchors(st, anchors, pos, owner, sig)
 }
 
-fn snapshot_fns(st: CompilerState, output: i64, anchors: SnapshotObsAnchors) {
+fn snapshot_fns(st: CompilerState, output: i64, anchors: SnapshotObsAnchors, include_ownership: bool) {
     let mut i: i64 = 0
     while i < ivec_len(st.declarations) {
         let declaration: i64 = ivec_get(st.declarations, i)
         if ivec_get(declaration, 4) == 0 {
             let id: i64 = ivec_get(declaration, 0)
             let pos: i64 = ivec_get(st.fn_positions, id)
-            snapshot_fn_with_anchors(st, output, anchors, pos, ivec_get(declaration, 1), ivec_get(st.fn_flags, id))
+            snapshot_fn_with_anchors(st, output, anchors, pos, ivec_get(declaration, 1), ivec_get(st.fn_flags, id), include_ownership)
         }
         i += 1
     }
@@ -480,7 +513,7 @@ fn snapshot_fns(st: CompilerState, output: i64, anchors: SnapshotObsAnchors) {
     while i < ivec_len(st.fn_templates) {
         let template: i64 = ivec_get(st.fn_templates, i)
         let pos: i64 = ivec_get(template, 0)
-        snapshot_fn_with_anchors(st, output, anchors, pos, ivec_get(template, 3), ivec_get(template, 6))
+        snapshot_fn_with_anchors(st, output, anchors, pos, ivec_get(template, 3), ivec_get(template, 6), include_ownership)
         i += 1
     }
     i = 0
@@ -491,14 +524,14 @@ fn snapshot_fns(st: CompilerState, output: i64, anchors: SnapshotObsAnchors) {
         while ivec_get(entry, 8) == 0 && j < ivec_len(methods) {
             let method: i64 = ivec_get(methods, j)
             let pos: i64 = ivec_get(method, 0)
-            snapshot_fn_with_anchors(st, output, anchors, pos, ivec_get(method, 2), ivec_get(method, 1))
+            snapshot_fn_with_anchors(st, output, anchors, pos, ivec_get(method, 2), ivec_get(method, 1), include_ownership)
             j += 1
         }
         i += 1
     }
 }
 
-fn snapshot_symbols(st: CompilerState, anchors: SnapshotObsAnchors, sensitive: i64) -> String {
+fn snapshot_symbols(st: CompilerState, anchors: SnapshotObsAnchors, sensitive: i64, include_ownership: bool) -> String {
     let output: i64 = svec_new()
     let table: i64 = aggregate_table(st)
     let mut i: i64 = 0
@@ -506,7 +539,7 @@ fn snapshot_symbols(st: CompilerState, anchors: SnapshotObsAnchors, sensitive: i
         let entry: i64 = ivec_get(table, i)
         let kind: i64 = ivec_get(entry, 1)
         if ((kind >= 1 && kind <= 3) || kind == 7) && ivec_get(entry, 5) == 0 {
-            snapshot_nominal(st, output, entry)
+            snapshot_nominal(st, output, entry, include_ownership)
             snapshot_sensitive_type(st, sensitive, entry)
         }
         i += 1
@@ -514,7 +547,7 @@ fn snapshot_symbols(st: CompilerState, anchors: SnapshotObsAnchors, sensitive: i
     i = 0
     while i < ivec_len(st.aggregate_templates) {
         let entry = ivec_get(ivec_get(st.aggregate_templates, i), 5)
-        snapshot_nominal(st, output, entry)
+        snapshot_nominal(st, output, entry, include_ownership)
         snapshot_sensitive_type(st, sensitive, entry)
         i += 1
     }
@@ -548,7 +581,7 @@ fn snapshot_symbols(st: CompilerState, anchors: SnapshotObsAnchors, sensitive: i
             has_decl_flag(ivec_get(st.snapshot_impls, i + 2), 16), true, "[]", "")
         i += 3
     }
-    snapshot_fns(st, output, anchors)
+    snapshot_fns(st, output, anchors, include_ownership)
     snapshot_locals(st, output)
     return "[" + bmeta_join(output, ",") + "]"
 }
@@ -1347,14 +1380,14 @@ fn semantic_check_snapshot(st: CompilerState, include_lints: bool) -> String {
 }
 
 fn semantic_snapshot(st: CompilerState, syntax_only: bool) -> String {
-    return semantic_snapshot_with_paths(st, syntax_only, false)
+    return semantic_snapshot_with_paths(st, syntax_only, false, false)
 }
 
-fn semantic_snapshot_with_paths(st: CompilerState, syntax_only: bool, include_kir_paths: bool) -> String {
+fn semantic_snapshot_with_paths(st: CompilerState, syntax_only: bool, include_kir_paths: bool, include_ownership: bool) -> String {
     hir_modal_check_trap_decisions(st)
     let anchors = SnapshotObsAnchors { records: svec_new(), seen: pair_index_new() }
     let sensitive = svec_new()
-    let symbols = snapshot_symbols(st, anchors, sensitive)
+    let symbols = snapshot_symbols(st, anchors, sensitive, include_ownership)
     let body_facts = snapshot_body_facts(st, syntax_only)
     return "{\"schema_version\":" + i64_text(read_state_cell(st.snapshot_schema)) +
         ",\"files\":" + snapshot_files_json(st, include_kir_paths) +

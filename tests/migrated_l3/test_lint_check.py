@@ -602,6 +602,10 @@ class LintCheckMigrationTests(unittest.TestCase):
         params = ', '.join(f'argument_with_really_long_name_{i}: i64' for i in range(16))
         source = self.write('sample.kova', 'package demo.slim\n'
                             'fn sample(value: i64) -> i64 { return value }\n'
+                            'struct Counter { value: i64 }\n'
+                            'impl Counter {\n'
+                            '    fn consume(move self, other: ref Counter) -> i64 { return self.value + other.value }\n'
+                            '}\n'
                             f'fn wide({params}) -> i64 {{ return argument_with_really_long_name_0 }}\n')
         expected = dict(pkg='demo.slim', symbol='sample', signature='fn sample(value: i64) -> i64', ownership='')
         args = (source, '--format=json', '--slim')
@@ -610,6 +614,14 @@ class LintCheckMigrationTests(unittest.TestCase):
         self.assertLessEqual(len(one.stdout.encode('utf-8')), 512)
         self.assertEqual(json.loads(one.stdout), expected)
         self.assertEqual(self.run_ai_context(*args, '--symbol', 'sample').stdout, one.stdout)
+
+        method = self.run_ai_context(*args, '--symbol', 'demo.slim.Counter.consume')
+        self.assertEqual(method.returncode, 0, method.stderr)
+        self.assertLessEqual(len(method.stdout.encode('utf-8')), 512)
+        expected_method = dict(expected, symbol='consume',
+                               signature='fn consume(self: Counter, other: ref Counter) -> i64',
+                               ownership='self: move, other: ref')
+        self.assertEqual(json.loads(method.stdout), expected_method)
 
         wide = self.run_ai_context(*args, '--symbol', 'wide')
         self.assertEqual(wide.returncode, 0, wide.stderr)
@@ -621,7 +633,35 @@ class LintCheckMigrationTests(unittest.TestCase):
         self.assertEqual(json.loads(wide.stdout), oversize)
         all_symbols = self.run_ai_context(*args)
         self.assertEqual(all_symbols.returncode, 0, all_symbols.stderr)
-        self.assertCountEqual(json.loads(all_symbols.stdout), [expected, oversize])
+        self.assertCountEqual(json.loads(all_symbols.stdout), [
+            expected, expected_method, oversize,
+            dict(expected, symbol='Counter', signature='struct Counter'),
+            dict(expected, symbol='Counter', signature='impl Counter'),
+        ])
+
+    def test_inspect_ai_context_slim_rejects_profile_options(self):
+        source = self.write('sample.kova', 'fn sample() -> i64 { return 1 }\n')
+        missing = self.path('missing.json')
+        for options, flag in (
+            (('--slim', '--with-profile', missing), '--with-profile'),
+            ((f'--with-profile={missing}', '--slim'), '--with-profile'),
+            (('--slim', '--with-profile='), '--with-profile'),
+            ((f'--obs-manifest={missing}', '--slim'), '--obs-manifest'),
+        ):
+            with self.subTest(options=options):
+                result = self.run_ai_context(source, '--format=json', *options)
+                self.assertEqual(result.returncode, 2, result.stderr + result.stdout)
+                self.assertEqual(result.stdout, '')
+                self.assertIn(f'--slim cannot be used with {flag}', result.stderr)
+
+        help_result = self.run_ai_context('--help')
+        self.assertEqual(help_result.returncode, 0, help_result.stderr)
+        self.assertIn('--slim | --with-profile <file> [--obs-manifest <file>]', help_result.stdout)
+        full = self.run_ai_context(source, '--format=json', '--with-profile', missing)
+        self.assertEqual(full.returncode, 0, full.stderr)
+        attribution = json.loads(full.stdout)
+        self.assertEqual(attribution['status'], 'partial')
+        self.assertTrue(attribution['profile']['coverage']['missing'][0].startswith('profile report unavailable:'))
 
     def test_inspect_ai_context_json(self):
         """C++ 1073-1169: ai-context JSON, symbol filtering, human output, and acking."""
