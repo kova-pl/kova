@@ -5,6 +5,7 @@ import host_platform_services
 
 import driver_inspect
 import driver_cli
+import driver_diag_agent
 import driver_check
 import driver_fmt_lint
 import driver_doc
@@ -145,10 +146,10 @@ pub struct DriverExecutable {
 
 pub fn driver_usage() -> String {
     return "Usage: kova <command> [options]\n" +
-        "  check [file|directory|./...] [--syntax-only] [--format=json]\n" +
-        "  build [file|project] [-o <output>] [--release] [--self-link]\n" +
+        "  check [file|directory|./...] [--syntax-only] [--format=json|agent]\n" +
+        "  build [file|project] [-o <output>] [--release] [--self-link] [--format=agent]\n" +
         "  run [file|project] [-- <args...>]\n" +
-        "  test [file|project] [--doc] [--json] [--seed=N]\n" +
+        "  test [file|project] [--doc] [--json|--format=agent] [--seed=N]\n" +
         "  fmt <file|directory> [--check] [--diff], fmt --stdin\n" +
         "  lint [file|directory|./...] [--deny-warnings] [--format=json]\n" +
         "  doc [file|directory] [--html] [-o <output>] [--json]\n" +
@@ -162,6 +163,8 @@ pub fn driver_usage() -> String {
         "  cache [info|gc|verify|clean] [--global-cache-dir <dir>] [--format=json]\n" +
         "  resources status [--json]\n" +
         "  explain <symbol> [metadata.json]\n" +
+        "  explain --diagnostic <E-code>\n" +
+        "  check --format=agent [--diagnostic-page=N|--explain-trace=E-code]\n" +
         "  diff effects <before.analysis.json> <after.analysis.json> [<before-source> <after-source>]\n" +
         "  wasm pack-base --target=<triple> --out <dir>\n" +
         "  bench <fixture> [--iterations=N] [--warmup=N] [--baseline <path>] [--pmu] [--json]\n" +
@@ -385,7 +388,9 @@ pub fn driver_main(argv: Vec[String], services: DriverServices) -> i64 {
 
 pub fn driver_main_with_compiler(argv: Vec[String], services: DriverServices,
     executable: Option[DriverExecutable]) -> i64 {
-    if executable.is_some() {
+    let mut plan = driver_parse_cli(argv); defer driver_plan_destroy(plan)
+    let agent = driver_option(plan, "--format") == Some("agent")
+    if executable.is_some() && !agent {
         let result = driver_doc_cli(argv, services.compiler, services.analyze,
             |text: String| -> Result[void, String] {
                 if !services.out(text) { return Err("stdout write failed") }
@@ -397,8 +402,13 @@ pub fn driver_main_with_compiler(argv: Vec[String], services: DriverServices,
             })
         if let Some(status) = result { return status }
     }
-    let mut plan = driver_parse_cli(argv); defer driver_plan_destroy(plan)
-    if driver_plan_status(plan) != DRIVER_SUCCESS { return driver_usage_errors(plan, services) }
+    if driver_plan_status(plan) != DRIVER_SUCCESS {
+        if agent { return driver_agent_usage(plan, services.out) }
+        return driver_usage_errors(plan, services)
+    }
+    if agent && plan.action != "help" {
+        return driver_agent_run(plan, services.compiler, services.out)
+    }
     if executable.is_some() && plan.command == "resources" && plan.action == "host" {
         return host_resources_cli(plan.program_args, services.out, services.err)
     }

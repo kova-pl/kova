@@ -103,7 +103,7 @@ fn driver_value_option(name: String) -> bool {
         name == "--wasm-base-url" || name == "--coro-mode" || name == "--sanitize" ||
         name == "--timings-chrome" || name == "--watch-cycles" || name == "--compiler" ||
         name == "--governance-base" || name == "--governance-evidence" ||
-        name == "--compiler-dev" || name == "--dev-cache-max-bytes" || name == "--emit-ir-diff" || name == "--libc"
+        name == "--diagnostic-page" || name == "--explain-trace" || name == "--compiler-dev" || name == "--dev-cache-max-bytes" || name == "--emit-ir-diff" || name == "--libc"
 }
 
 fn driver_flag_option(name: String) -> bool {
@@ -121,6 +121,7 @@ fn driver_flag_option(name: String) -> bool {
 
 fn driver_option_allowed(command: String, name: String) -> bool {
     if name == "--backend" { return driver_compile_command(command) }
+    if name == "--diagnostic-page" || name == "--explain-trace" { return command == "check" }
     if name == "--emit-obj" || name == "--emit-depfile" || name == "--export-only" { return command == "build" }
     if name == "--workspace" || name == "-p" || name == "--package" {
         return command == "build" || command == "run" || command == "test"
@@ -139,7 +140,14 @@ fn driver_option_allowed(command: String, name: String) -> bool {
 
 fn driver_valid_value(command: String, name: String, value: String) -> bool {
     if value == "" || contains(value, "\n") || contains(value, "\r") || contains(value, "\0") { return false }
-    if name == "--format" { return value == "json" || (command == "doc" && (value == "markdown" || value == "md")) }
+    if name == "--format" {
+        return value == "json" || (value == "agent" && (command == "check" || command == "build" || command == "test")) ||
+            (command == "doc" && (value == "markdown" || value == "md"))
+    }
+    if name == "--diagnostic-page" {
+        let Some(page) = driver_unsigned(value) else { return false }
+        return page > 0 && page <= 9223372036854775807
+    }
     if name == "--seed" { return driver_unsigned(value).is_some() }
     if name == "--watch-cycles" {
         let Some(cycles) = driver_unsigned(value) else { return false }; return cycles > 0 && cycles <= 2147483647
@@ -166,6 +174,14 @@ fn driver_valid_value(command: String, name: String, value: String) -> bool {
 
 fn driver_validate_plan(plan: DriverCommandPlan) {
     if plan.action == "help" { return }
+    let agent = driver_option(plan, "--format") == Some("agent")
+    let page = driver_has_option(plan, "--diagnostic-page")
+    let trace = driver_has_option(plan, "--explain-trace")
+    if (page || trace) && !agent { driver_bad(plan, -1, "diagnostic expansion requires --format=agent") }
+    if page && trace { driver_bad(plan, -1, "--diagnostic-page and --explain-trace are mutually exclusive") }
+    if agent && (driver_has_option(plan, "--json") || driver_has_option(plan, "--emit-sema-json")) {
+        driver_bad(plan, -1, "--format=agent cannot be combined with another diagnostic format")
+    }
     let target = driver_option(plan, "--target") ?? { "" }
     let chunks = driver_option(plan, "--wasm-chunks") ?? { "single" }
     let wasm = starts_with(target, "wasm32-") || starts_with(target, "wasm64-")

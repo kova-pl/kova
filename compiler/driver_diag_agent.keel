@@ -1,0 +1,338 @@
+package kova_stage1
+
+import bmeta_emit
+import driver_check
+import driver_cli
+import driver_lsp
+import host_platform_governance
+import std.collections.{HashMap, HashSet, Vec}
+import std.process.{Cmd}
+import std.text.{byte_at, byte_len, byte_slice, contains, split, split_once, starts_with}
+
+const AGENT_BYTES: i64 = 1024
+
+struct AgentDiagnostic {
+    original: String,
+    code: String,
+    file: String,
+    line: i64,
+    col: i64,
+    message: String,
+    warning: bool,
+    order: i64,
+    cascade: bool,
+}
+
+fn agent_read_diagnostics(envelope: String, diagnostics: Vec[AgentDiagnostic]) {
+    let entries = hps_gov_array(envelope, "diagnostics")
+    defer entries.destroy()
+    for entry in entries {
+        let code = lsp_string(entry, "code") ?? ""
+        let severity = lsp_string(entry, "severity") ?? ""
+        if code != "" && (severity == "error" || severity == "warning") {
+            diagnostics.push(AgentDiagnostic {
+                original: entry, code: code, warning: severity == "warning",
+                file: lsp_string(entry, "file") ?? "",
+                line: lsp_integer(entry, "line") ?? 1, col: lsp_integer(entry, "col") ?? 1,
+                message: lsp_string(entry, "message") ?? "", order: diagnostics.len(), cascade: false,
+            })
+        }
+    }
+}
+
+fn agent_read_output(output: String, diagnostics: Vec[AgentDiagnostic]) {
+    let mut lines = split(output, "\n")
+    while let Some(part) = lines.next() {
+        lines = part.rest
+        let line = part.value
+        if starts_with(line, "{\"file\":") && lsp_integer(line, "error_count").is_some() {
+            agent_read_diagnostics(line, diagnostics)
+        } else if starts_with(line, "{\"schema_version\":1,\"command\":\"check\",") {
+            let targets = hps_gov_array(line, "targets")
+            defer targets.destroy()
+            for target in targets { agent_read_diagnostics(target, diagnostics) }
+        }
+    }
+}
+
+fn agent_summary(ok: bool, errors: i64, shown: i64, suppressed: i64, next: i64) -> String {
+    return "{\"schema\":\"kova.agent/1\",\"ok\":" + bmeta_bool(ok) +
+        f",\"total_errors\":{errors},\"shown\":{shown},\"suppressed\":{suppressed}" +
+        (if next > 0 { f",\"next_page\":{next}" } else { "" }) + "}\n"
+}
+
+fn agent_location(d: AgentDiagnostic) -> String {
+    let line = if d.line > 0 { d.line } else { 1 }
+    let col = if d.col > 0 { d.col } else { 1 }
+    return d.file + f":{line}:{col}"
+}
+
+fn agent_utf8_end(value: String, end: i64) -> i64 {
+    let mut at = end
+    while at < byte_len(value) && byte_at(value, at) >= 128 && byte_at(value, at) < 192 { at -= 1 }
+    return at
+}
+
+fn agent_message(value: String) -> String {
+    if byte_len(value) <= 96 { return value }
+    return byte_slice(value, 0, agent_utf8_end(value, 93)) + "…"
+}
+
+fn agent_effect_chain(d: AgentDiagnostic) -> String {
+    if !contains(d.message, " -> ") { return "" }
+    let separator = if d.code == "E0209" || d.code == "E0219" || d.code == "E0220" || d.code == "E0238" {
+        ": "
+    } else if d.code == "E0975" { "; suspend chain: " } else { return "" }
+    let (_, chain) = split_once(d.message, separator) ?? ("", "")
+    return chain
+}
+
+fn agent_syntax(d: AgentDiagnostic) -> bool { return !d.warning && (d.code == "E0001" || d.code == "E0101") }
+
+fn agent_source_less(a: AgentDiagnostic, b: AgentDiagnostic) -> bool {
+    if a.warning != b.warning { return !a.warning }
+    if a.cascade != b.cascade { return !a.cascade }
+    if a.file != b.file { return driver_string_less(a.file, b.file) }
+    if a.line != b.line { return a.line < b.line }
+    if a.col != b.col { return a.col < b.col }
+    return a.order < b.order
+}
+
+fn agent_group(d: AgentDiagnostic) -> String { return bmeta_quote(d.file) + d.code }
+
+fn agent_representatives(diagnostics: Vec[AgentDiagnostic], selected: Vec[AgentDiagnostic]) {
+    let syntax_files = HashSet[String].create()
+    let seen = HashSet[String].create()
+    let groups = HashMap[String, i64].new()
+    let unique = Vec[AgentDiagnostic].new()
+    let second = Vec[AgentDiagnostic].new()
+    defer { syntax_files.destroy(); seen.destroy(); groups.destroy(); unique.destroy(); second.destroy() }
+    for d in diagnostics { if agent_syntax(d) { let _inserted = syntax_files.insert(d.file) } }
+    for d in diagnostics {
+        let group = agent_group(d)
+        let key = group + f":{d.line}:{d.col}:" + bmeta_bool(d.warning) + d.message
+        if seen.contains(key) { continue }
+        let _inserted = seen.insert(key)
+        let mut entry = d
+        entry.cascade = !agent_syntax(d) && syntax_files.contains(d.file)
+        unique.push(entry)
+    }
+    unique.sort_by(agent_source_less)
+    for warning in [false, true] {
+        second.clear()
+        for d in unique {
+            if d.warning != warning { continue }
+            let group = agent_group(d)
+            let prior = groups.get(group) ?? 0
+            if prior == 0 { selected.push(d) }
+            if prior == 1 { second.push(d) }
+            let _count = groups.insert(group, prior + 1)
+        }
+        for d in second { selected.push(d) }
+    }
+}
+
+fn agent_group_summary(diagnostics: Vec[AgentDiagnostic], selected: Vec[AgentDiagnostic],
+                       index: i64, count: i64) -> String {
+    let d = selected.index_get(index)
+    for i in 0..index {
+        let other = selected.index_get(i)
+        if other.file == d.file && other.code == d.code { return "" }
+    }
+    let lines = Vec[i64].new()
+    defer lines.destroy()
+    let mut suppressed = 0
+    for other in diagnostics {
+        if other.file != d.file || other.code != d.code { continue }
+        let mut shown = false
+        for i in index..count {
+            if selected.index_get(i).order == other.order { shown = true; break }
+        }
+        if shown { continue }
+        suppressed += 1
+        if lines.len() < 8 {
+            let mut repeated = false
+            for line in lines { if line == other.line { repeated = true; break } }
+            if !repeated { lines.push(other.line) }
+        }
+    }
+    if suppressed == 0 { return "" }
+    lines.sort_by(|a: i64, b: i64| { return a < b })
+    let mut array = ""
+    for line in lines { array = array + (if array == "" { "" } else { "," }) + f"{line}" }
+    return f",\"suppressed\":{suppressed},\"more_lines\":[" + array + "]"
+}
+
+fn agent_compact_line(d: AgentDiagnostic, group: String) -> String {
+    let chain = agent_effect_chain(d)
+    let mut message = d.message
+    let mut callee = ""
+    if chain != "" {
+        let (head, _) = split_once(message, " -> ") ?? (message, "")
+        message = head
+        if d.code != "E0975" {
+            let (first, rest) = split_once(chain, " -> ") ?? (chain, "")
+            // E0238 starts its trace at the violating declaration.
+            let (next, _) = split_once(rest, " -> ") ?? (rest, "")
+            callee = ",\"callee\":" + bmeta_quote(if d.code == "E0238" { next } else { first })
+        }
+    }
+    return "{\"code\":" + bmeta_quote(d.code) + ",\"loc\":" + bmeta_quote(agent_location(d)) +
+        (if d.warning { ",\"sev\":\"warn\"" } else { "" }) + ",\"msg\":" + bmeta_quote(agent_message(message)) +
+        callee + group + "}\n"
+}
+
+fn agent_compact(diagnostics: Vec[AgentDiagnostic], errors: i64, ok: bool) -> String {
+    let candidates = Vec[AgentDiagnostic].new()
+    let selected = Vec[AgentDiagnostic].new()
+    defer { candidates.destroy(); selected.destroy() }
+    agent_representatives(diagnostics, candidates)
+    let total = diagnostics.len()
+    let mut report = agent_summary(ok, errors, 0, total, if total > 0 { 2 } else { 0 })
+    for diagnostic in candidates {
+        selected.push(diagnostic)
+        let count = selected.len()
+        let suppressed = total - count
+        let summary = agent_summary(ok, errors, count, suppressed, if suppressed > 0 { 2 } else { 0 })
+        let mut output = ""
+        let mut fits = true
+        for i in 0..count {
+            let line = agent_compact_line(selected.index_get(i), agent_group_summary(diagnostics, selected, i, count))
+            if byte_len(output) + byte_len(line) + byte_len(summary) > AGENT_BYTES { fits = false; break }
+            output = output + line
+        }
+        if fits {
+            report = output + summary
+            if count == 5 { break }
+        } else { let _removed = selected.pop() }
+    }
+    return report
+}
+
+fn agent_expanded(d: AgentDiagnostic) -> String {
+    return byte_slice(d.original, 0, byte_len(d.original) - 1) +
+        ",\"loc\":" + bmeta_quote(agent_location(d)) + ",\"msg\":" + bmeta_quote(d.message) +
+        (if d.warning { ",\"sev\":\"warn\"" } else { "" }) + "}"
+}
+
+// An oversized diagnostic uses consecutive fragments of the expanded JSON.
+// Offsets are UTF-8 byte offsets within the record, and last closes the record.
+fn agent_fragment(record: i64, offset: i64, text: String, last: bool) -> String {
+    return f"{{\"record\":{record},\"offset\":{offset},\"fragment\":" + bmeta_quote(text) +
+        ",\"last\":" + bmeta_bool(last) + "}\n"
+}
+
+fn agent_fragment_end(text: String, offset: i64, budget: i64) -> i64 {
+    let mut at = offset
+    let mut used = 0
+    while at < byte_len(text) && used < budget {
+        let byte = byte_at(text, at)
+        let width = if byte < 32 { 6 } else if byte == 34 || byte == 92 { 2 } else { 1 }
+        if used + width > budget { break }
+        used += width
+        at += 1
+    }
+    return agent_utf8_end(text, at)
+}
+
+fn agent_page(diagnostics: Vec[AgentDiagnostic], errors: i64, ok: bool, requested: i64) -> String {
+    let total = diagnostics.len()
+    let mut page = 1
+    let mut index = 0
+    let mut offset = 0
+    let mut record = ""
+    while page <= requested && index < total {
+        let mut output = ""
+        let mut shown = 0
+        while index < total {
+            if record == "" { record = agent_expanded(diagnostics.index_get(index)) }
+            let next = if index + 1 < total { page + 1 } else { 0 }
+            let summary = agent_summary(ok, errors, shown + 1, total - index - 1, next)
+            let line = if offset == 0 { record + "\n" }
+                else { agent_fragment(index + 1, offset, byte_slice(record, offset, byte_len(record)), true) }
+            if byte_len(output) + byte_len(line) + byte_len(summary) <= AGENT_BYTES {
+                output = output + line
+                shown += 1
+                index += 1
+                record = ""
+                offset = 0
+                continue
+            }
+            if shown > 0 { break }
+            let partial = agent_summary(ok, errors, 1, total - index, page + 1)
+            let overhead = byte_len(partial) + byte_len(agent_fragment(index + 1, offset, "", false))
+            let end = agent_fragment_end(record, offset, AGENT_BYTES - overhead)
+            output = agent_fragment(index + 1, offset, byte_slice(record, offset, end), false)
+            shown = 1
+            offset = end
+            break
+        }
+        if page == requested {
+            return output + agent_summary(ok, errors, shown, total - index, if index < total { page + 1 } else { 0 })
+        }
+        page += 1
+    }
+    return agent_summary(ok, errors, 0, 0, 0)
+}
+
+fn agent_trace(diagnostics: Vec[AgentDiagnostic], code: String) -> String {
+    let mut output = "{\"schema\":\"kova.agent-trace/1\",\"code\":" + bmeta_quote(code) + ",\"traces\":["
+    let mut separator = ""
+    for d in diagnostics {
+        if d.code != code { continue }
+        let chain = agent_effect_chain(d)
+        if chain == "" { continue }
+        output = output + separator + "{\"loc\":" + bmeta_quote(agent_location(d)) + ",\"trace\":" + bmeta_quote(chain) + "}"
+        separator = ","
+    }
+    return output + "]}\n"
+}
+
+pub fn driver_agent_usage(plan: DriverCommandPlan, write: fn(String) -> bool) -> i64 {
+    let message = plan.diagnostics.index_get(0).message
+    let line = "{\"code\":\"E0000\",\"loc\":\"<cli>:1:1\",\"msg\":" + bmeta_quote(agent_message(message)) + "}\n"
+    let _written = write(line + agent_summary(false, 1, 1, 0, 0))
+    return DRIVER_USAGE
+}
+
+// The normal driver owns compilation and test execution. Use its JSON mode
+// as the input stream and publish one agent report for the whole invocation.
+pub fn driver_agent_run(plan: DriverCommandPlan, compiler: String, write: fn(String) -> bool) -> i64 {
+    let args = Vec[String].new()
+    defer args.destroy()
+    args.push(plan.command)
+    args.push(if driver_has_option(plan, "--doc") { "--json" } else { "--format=json" })
+    for option in plan.options {
+        let name = option.name
+        if name == "--format" || name == "--diagnostic-page" || name == "--explain-trace" { continue }
+        if name == "-D" { args.push("-D" + option.value) }
+        else if driver_flag_option(name) { args.push(name) }
+        else { args.push(name + "=" + option.value) }
+    }
+    if !plan.inputs.is_empty() {
+        args.push("--")
+        for input in plan.inputs { args.push(input) }
+    }
+    let diagnostics = Vec[AgentDiagnostic].new()
+    defer diagnostics.destroy()
+    let command = Cmd.new(compiler) catch {
+        let _written = write(agent_summary(false, 0, 0, 0, 0))
+        return DRIVER_FAILURE
+    }
+    let result = command.args(args).max_output_bytes(9223372036854775807).output() catch {
+        let _written = write(agent_summary(false, 0, 0, 0, 0))
+        return DRIVER_FAILURE
+    }
+    defer result.destroy()
+    agent_read_output(result.stdout_str() catch { "" }, diagnostics)
+    let mut errors = 0
+    for d in diagnostics { if !d.warning { errors += 1 } }
+    let status = if result.signaled { 128 + result.signal_num } else { result.exit_code }
+    let ok = status == 0 && errors == 0 && diagnostics.is_empty()
+    let report = if let Some(code) = driver_option(plan, "--explain-trace") { agent_trace(diagnostics, code) }
+        else if let Some(page) = driver_option(plan, "--diagnostic-page") {
+            agent_page(diagnostics, errors, ok, builtin.bitcast[i64](driver_unsigned(page) ?? 1))
+        } else { agent_compact(diagnostics, errors, ok) }
+    let _written = write(report)
+    return status
+}
