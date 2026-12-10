@@ -759,6 +759,141 @@ fn parse_named_variant_arguments(st: CompilerState, pos: i64, target: String, na
     return buf_as_str(out)
 }
 
+const MEMBER_HINT_BYTES: i64 = 120
+
+fn member_spelling_distance(query: String, name: String, row: i64) -> i64 {
+    let width = str_len(name)
+    let mut j = 0
+    while j <= width {
+        ivec_set(row, j, j)
+        j += 1
+    }
+    let mut i = 1
+    while i <= str_len(query) {
+        let mut diagonal = ivec_get(row, 0)
+        ivec_set(row, 0, i)
+        j = 1
+        while j <= width {
+            let above = ivec_get(row, j)
+            let change = diagonal + (if str_at(query, i - 1) == str_at(name, j - 1) { 0 } else { 1 })
+            let insert = ivec_get(row, j - 1) + 1
+            let delete = above + 1
+            let edit = if insert < delete { insert } else { delete }
+            ivec_set(row, j, if change < edit { change } else { edit })
+            diagonal = above
+            j += 1
+        }
+        i += 1
+    }
+    return ivec_get(row, width)
+}
+
+fn public_hint_member(flags: i64) -> bool {
+    return has_decl_flag(flags, 16) && !has_decl_flag(flags, DECL_INTERNAL)
+}
+
+fn constructor_returns(st: CompilerState, owner: i64, output: i64) -> bool {
+    let kind = aggregate_kind(st, output)
+    let ty = if kind == AGG_RESULT || kind == AGG_OPTION { type_component(st, output, 0) } else { output }
+    return ty == owner || (ty >= first_aggregate_type() &&
+        ivec_get(aggregate_entry(st, ty), 0) == ivec_get(aggregate_entry(st, owner), 0))
+}
+
+fn public_member_names(st: CompilerState, owner: i64, instance: bool, constructors: bool) -> Vec[String] {
+    let names = Vec[String].new()
+    let seen = HashSet[String].create()
+    defer seen.destroy()
+    let method_prefix = method_name(st, owner, "")
+    let template_prefix = impl_template_name(package_declaration_name(st, ivec_get(aggregate_entry(st, owner), 0)), "")
+    let mut i = 0
+    while i < svec_len(st.fn_names) {
+        if str_starts_with(svec_get(st.fn_names, i), method_prefix) &&
+            public_hint_member(ivec_get(st.fn_flags, i)) && has_receiver(st, i) == instance &&
+            (!constructors || constructor_returns(st, owner, fn_ret(st, i))) {
+            let name = token_text(st, ivec_get(st.fn_positions, i))
+            if seen.insert(name) { names.push(name) }
+        }
+        i += 1
+    }
+    i = 0
+    while i < svec_len(st.fn_template_names) {
+        let symbol = svec_get(st.fn_template_names, i)
+        let template = ivec_get(st.fn_templates, i)
+        let signature = ivec_get(template, 3)
+        if (str_starts_with(symbol, method_prefix) || str_starts_with(symbol, template_prefix)) &&
+            public_hint_member(ivec_get(template, 6)) && (ivec_get(signature, 3) != 0) == instance &&
+            (!constructors || constructor_returns(st, owner, ivec_get(signature, 6))) {
+            let name = token_text(st, ivec_get(template, 0))
+            if seen.insert(name) { names.push(name) }
+        }
+        i += 1
+    }
+    return names
+}
+
+fn append_member_hint(hint: String, separator: String, name: String) -> String {
+    if str_len(hint) + str_len(separator) + str_len(name) > MEMBER_HINT_BYTES { return hint }
+    return hint + separator + name
+}
+
+fn member_discovery_hint(st: CompilerState, owner: i64, query: String, instance: bool, constructors: bool) -> String {
+    let kind = aggregate_kind(st, owner)
+    if kind < AGG_STRUCT || kind > AGG_ENUM { return "" }
+    let prefix = if instance { "" } else { aggregate_base_name(st, owner) + "." }
+    let methods = public_member_names(st, owner, instance, constructors)
+    defer methods.destroy()
+    let nearby = Vec[String].new()
+    defer nearby.destroy()
+    if query != "" && str_len(query) <= MEMBER_HINT_BYTES {
+        let candidates = Vec[String].new()
+        defer candidates.destroy()
+        for method in methods { candidates.push(method) }
+        let fields = member_names(st, owner)
+        let flags = ivec_get(aggregate_entry(st, owner), 8)
+        if instance {
+            let mut i = 0
+            while i < svec_len(fields) {
+                if public_hint_member(ivec_get(flags, i)) { candidates.push(svec_get(fields, i)) }
+                i += 1
+            }
+        }
+        let row = ivec_new()
+        for _ in 0..(MEMBER_HINT_BYTES + 1) { let _entry = ivec_push(row, 0) }
+        let distances = ivec_new()
+        for name in candidates {
+            let distance = if str_len(name) <= MEMBER_HINT_BYTES { member_spelling_distance(query, name, row) } else { 3 }
+            let _distance = ivec_push(distances, distance)
+        }
+        for _ in 0..3 {
+            let mut best = -1
+            let mut distance = 3
+            for i in 0..candidates.len() {
+                let score = ivec_get(distances, i)
+                if score < distance {
+                    distance = score
+                    best = i
+                }
+            }
+            if best < 0 { break }
+            nearby.push(candidates.index_get(best))
+            ivec_set(distances, best, 3)
+        }
+    }
+    let mut hint = ""
+    for name in nearby {
+        hint = append_member_hint(hint, if hint == "" { ". Try " } else { ", " }, prefix + name)
+    }
+    let mut listed = 0
+    for name in methods {
+        if listed >= 8 { break }
+        let separator = if hint == "" { ". Try " } else if nearby.len() > 0 && listed == 0 { ". Available " } else { ", " }
+        let next = append_member_hint(hint, separator, prefix + name)
+        if next != hint { listed += 1 }
+        hint = next
+    }
+    return hint
+}
+
 fn parse_struct_literal(st: CompilerState, pos: i64, ty: i64) -> String {
     check_arena_collection(st, pos, ty)
     let declaration = ivec_get(aggregate_entry(st, ty), 0)
@@ -767,6 +902,7 @@ fn parse_struct_literal(st: CompilerState, pos: i64, ty: i64) -> String {
     }
     advance(st)
     let name: String = aggregate_name(st, ty)
+    let display = diagnostic_type_name(st, ty)
     let owner: i64 = token_package(st, ivec_get(aggregate_entry(st, ty), 0))
     if !same_package(st, token_package(st, pos), owner) {
         let flags: i64 = ivec_get(aggregate_entry(st, ty), 8)
@@ -774,7 +910,9 @@ fn parse_struct_literal(st: CompilerState, pos: i64, ty: i64) -> String {
         while i < ivec_len(flags) {
             if !has_decl_flag(ivec_get(flags, i), 16) {
                 let field: String = svec_get(member_names(st, ty), i)
-                report_error_at(st, pos, "E0212", "cannot construct struct `" + name + "` with private field `" + field + "` outside package `" + svec_get(st.module_packages, owner) + "`; use a public constructor")
+                let constructors = member_discovery_hint(st, ty, "", false, true)
+                report_error_at(st, pos, "E0212", "cannot construct struct `" + display + "` with private field `" +
+                    field + "` outside package `" + svec_get(st.module_packages, owner) + "`" + constructors)
                 break
             }
             i += 1
@@ -835,7 +973,8 @@ fn parse_struct_literal(st: CompilerState, pos: i64, ty: i64) -> String {
         }
         let mut coerced: String = value
         if index < 0 {
-            report_error_at(st, field_pos, "E0201", "unknown field `" + field + "` on `" + name + "`")
+            report_error_at(st, field_pos, "E0201", "unknown field `" + field + "` on `" + display + "`" +
+                member_discovery_hint(st, ty, field, true, false))
         } else if contains_number(seen, index) {
             report_error_at(st, field_pos, "E0200", "duplicate field `" + field + "`")
         } else {
@@ -2316,7 +2455,10 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
     if bound_error {
         ret_ty = -1
     } else if id < 0 {
-        report_error_at(st, pos, "E0201", "unknown method `" + name + "` on " + type_name(st, owner))
+        if owner != TY_ERROR {
+            report_error_at(st, pos, "E0201", "unknown method `" + name + "` on " +
+                diagnostic_type_name(st, owner) + member_discovery_hint(st, owner, name, instance, false))
+        }
     } else if has_receiver(st, id) != instance {
         report_error_at(st, pos, "E0202", "incorrect receiver for method `" + name + "`")
     } else if explicit != 0 {
