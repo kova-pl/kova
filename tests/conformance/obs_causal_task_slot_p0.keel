@@ -143,8 +143,8 @@ fn test_circuit_trip() {
 fn test_closed_requests_keep_trip_cause() {
     let breaker = CircuitBreaker.create(1, 100)
     defer breaker.destroy()
-    let first_admitted = Completion.create()
-    defer first_admitted.destroy()
+    let first_failed = Completion.create()
+    defer first_failed.destroy()
     let second_succeeded = Completion.create()
     defer second_succeeded.destroy()
     let manager = TaskMgr.local(2)
@@ -153,12 +153,12 @@ fn test_closed_requests_keep_trip_cause() {
 
     assert(manager.spawn(move || {
         assert(breaker.allow(10))
-        first_admitted.complete()
-        assert(second_succeeded.wait_until(deadline).is_ok())
         let Err(error) = independent_error(true) else { assert(false); return }
         assert(error == 11)
         let cause = current_failure_cause()
         assert(cause.occurrence_id != 0 && cause.site_id != 0)
+        first_failed.complete()
+        assert(second_succeeded.wait_until(deadline).is_ok())
         breaker.record_failure(12)
         assert(breaker.state() == CircuitState.Open)
         let trip = breaker.trip_cause()
@@ -166,7 +166,8 @@ fn test_closed_requests_keep_trip_cause() {
             "the trip must retain the failing request's breadcrumb")
     }).is_ok())
     assert(manager.spawn(move || {
-        assert(first_admitted.wait_until(deadline).is_ok())
+        assert(first_failed.wait_until(deadline).is_ok())
+        let _ = record_failure_cause(404, 44)
         assert(breaker.allow(11))
         breaker.record_success()
         second_succeeded.complete()
