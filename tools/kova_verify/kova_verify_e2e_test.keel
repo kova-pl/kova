@@ -178,6 +178,36 @@ fn e2e_negative_counterexample_vacuity_and_budget_rejection() -> void {
     assert_msg(!s3.all_passed && s3.reports.index_get(0).verdict == "COMPLEXITY_VIOLATION", "allocation under max_allocs: 0 must fail as COMPLEXITY_VIOLATION")
 }
 
+@test("reserve failure preserves capacity even when success is impossible")
+fn e2e_reserve_failure_keeps_old_capacity() -> void {
+    let source = "package fv_reserve_failure\n" +
+        "import std.contracts.math.{requires, ensures}\n" +
+        "extern \"C\" fn keel_typed_buf_reserve(handle: i64, capacity: i64) -> i64\n" +
+        "@requires(expr: \"buf_alive(h) && buf_cap(h) == 8\")\n" +
+        "@ensures(expr: \"result != 0 || buf_cap(h) == old(buf_cap(h))\")\n" +
+        "pub fn preserves_capacity(h: i64) -> i64 {\n" +
+        "    return unsafe { keel_typed_buf_reserve(h, 1048577) }\n" +
+        "}\n" +
+        "@requires(expr: \"buf_alive(h) && buf_cap(h) == 8\")\n" +
+        "@ensures(expr: \"result != 0 || buf_cap(h) >= 1048577\")\n" +
+        "pub fn bogus_failure_capacity(h: i64) -> i64 {\n" +
+        "    return unsafe { keel_typed_buf_reserve(h, 1048577) }\n" +
+        "}\n"
+    let analysis = emit_and_load_analysis(source, "reserve_failure")
+    let good = verify_analysis_json_str(analysis, "preserves_capacity", default_z3_bin(), default_tmp_dir()) catch {
+        assert_msg(false, "failed to check remaining capacity after reserve failure")
+        return
+    }
+    assert(good.all_passed && good.proved_functions == 1)
+    let bad = verify_analysis_json_str(analysis, "bogus_failure_capacity", default_z3_bin(), default_tmp_dir()) catch {
+        assert_msg(false, "failed to check bogus reserve postcondition")
+        return
+    }
+    assert(!bad.all_passed && bad.refuted_functions == 1)
+    let report = bad.reports.index_get(0)
+    assert(report.verdict == "REFUTED" && str_contains(report.counterexample_model, "res_ok_"))
+}
+
 @test("e2e_p_kov_153_all_containers_refinement_and_solver_proof")
 fn e2e_p_kov_153_all_containers_refinement_and_solver_proof() -> void {
     let src = "package fv_p_kov_153\n" +

@@ -920,17 +920,21 @@ fn eval_kir_call(ctx: VcCtx, expr_node: i64, start_env: SymEnv, start_pc: String
         let cap_arr = get_heap_expr(env, "__heap_cap", "heap_cap_0")
         emit_safety_vc(ctx, pc, "heap_reserve", link_name + " live & non-negative needed_cap",
             "(and (select " + alive_arr + " " + h + ") (bvsge " + needed_cap + " (_ bv0 64)))")
+        let old_cap = "(select " + cap_arr + " " + h + ")"
         let ncap_sym = "res_cap_" + fmt_i64(vc_next_id(ctx, CNT_SYM))
-        ctx.decls.push("(declare-const " + ncap_sym + " (_ BitVec 64))")
-        ctx.assumptions.push("(and (bvsge " + ncap_sym + " (select " + cap_arr + " " + h + ")) (bvsge " + ncap_sym + " " + needed_cap + ") (bvsle " + ncap_sym + " (_ bv1048576 64)))")
-        if link_name == "typed_buffer_reserve" {
-            sym_env_set(env, "__heap_cap", smt_array_expr("(store " + cap_arr + " " + h + " " + ncap_sym + ")", "arr_i64"))
-            return ExprOut { val: smt_bv_lit_decimal("1", meta_i64()), env: env, continuing_pc: pc }
-        }
         let ok_sym = "res_ok_" + fmt_i64(vc_next_id(ctx, CNT_SYM))
+        ctx.decls.push("(declare-const " + ncap_sym + " (_ BitVec 64))")
         ctx.decls.push("(declare-const " + ok_sym + " Bool)")
-        let next_cap_expr = "(ite " + ok_sym + " " + ncap_sym + " (select " + cap_arr + " " + h + "))"
-        sym_env_set(env, "__heap_cap", smt_array_expr("(store " + cap_arr + " " + h + " " + next_cap_expr + ")", "arr_i64"))
+        let success = "(and (bvsge " + ncap_sym + " " + old_cap + ") (bvsge " + ncap_sym + " " +
+            needed_cap + ") (bvsle " + ncap_sym + " (_ bv1048576 64)))"
+        ctx.assumptions.push("(=> " + smt_and(pc, ok_sym) + " " + success + ")")
+        let grown = "(store " + cap_arr + " " + h + " " + ncap_sym + ")"
+        if link_name == "typed_buffer_reserve" {
+            // The void wrapper asserts that reserve succeeded.
+            sym_env_set(env, "__heap_cap", smt_array_expr(grown, "arr_i64"))
+            return ExprOut { val: smt_bv_zero(64, true), env: env, continuing_pc: smt_and(pc, ok_sym) }
+        }
+        sym_env_set(env, "__heap_cap", smt_array_expr("(ite " + ok_sym + " " + grown + " " + cap_arr + ")", "arr_i64"))
         let ret_expr = "(ite " + ok_sym + " (_ bv1 64) (_ bv0 64))"
         return ExprOut { val: smt_bv_expr(ret_expr, meta_i64()), env: env, continuing_pc: pc }
     }
@@ -949,7 +953,12 @@ fn eval_kir_call(ctx: VcCtx, expr_node: i64, start_env: SymEnv, start_pc: String
         let ncap_sym = "bytes_res_cap_" + fmt_i64(vc_next_id(ctx, CNT_SYM))
         ctx.decls.push("(declare-const " + ok_sym + " Bool)")
         ctx.decls.push("(declare-const " + ncap_sym + " (_ BitVec 64))")
-        ctx.assumptions.push("(and (bvsge " + ncap_sym + " (select " + cap_arr + " " + h + ")) (bvsge " + ncap_sym + " (bvadd (select " + len_arr + " " + h + ") " + extra + ")) (bvsle " + ncap_sym + " (_ bv1048576 64)))")
+        let old_len = "(select " + len_arr + " " + h + ")"
+        let needed_cap = "(bvadd " + old_len + " " + extra + ")"
+        let success = "(and (bvsge " + needed_cap + " " + old_len + ") (bvsge " + ncap_sym +
+            " (select " + cap_arr + " " + h + ")) (bvsge " + ncap_sym + " " + needed_cap +
+            ") (bvsle " + ncap_sym + " (_ bv1048576 64)))"
+        ctx.assumptions.push("(=> " + smt_and(pc, ok_sym) + " " + success + ")")
         sym_env_set(env, "__heap_cap", smt_array_expr("(ite " + ok_sym + " (store " + cap_arr + " " + h + " " + ncap_sym + ") " + cap_arr + ")", "arr_i64"))
         return ExprOut {
             val: smt_bv_expr("(ite " + ok_sym + " (_ bv1 64) (_ bv0 64))", meta_i64()),
