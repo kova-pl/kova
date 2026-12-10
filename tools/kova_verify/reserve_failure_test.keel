@@ -1,0 +1,37 @@
+package kova_verify
+
+import json_ast.{str_contains}
+import verifier_driver.{default_tmp_dir, default_z3_bin, verify_analysis_json_str}
+import verify_test_support.{emit_and_load_analysis}
+
+@test("reserve failure preserves capacity even when success is impossible")
+fn e2e_reserve_failure_keeps_old_capacity() -> void {
+    let source = "package fv_reserve_failure\n" +
+        "import std.contracts.math.{requires, ensures}\n" +
+        "extern \"C\" fn keel_typed_buf_reserve(handle: i64, capacity: i64) -> i64\n" +
+        "@requires(expr: \"buf_alive(h) && buf_cap(h) == 8\")\n" +
+        "@ensures(expr: \"result != 0 || buf_cap(h) == old(buf_cap(h))\")\n" +
+        "@io\n" +
+        "pub fn preserves_capacity(h: i64) -> i64 {\n" +
+        "    return unsafe { keel_typed_buf_reserve(h, 1048577) }\n" +
+        "}\n" +
+        "@requires(expr: \"buf_alive(h) && buf_cap(h) == 8\")\n" +
+        "@ensures(expr: \"result != 0 || buf_cap(h) >= 1048577\")\n" +
+        "@io\n" +
+        "pub fn bogus_failure_capacity(h: i64) -> i64 {\n" +
+        "    return unsafe { keel_typed_buf_reserve(h, 1048577) }\n" +
+        "}\n"
+    let analysis = emit_and_load_analysis(source, "reserve_failure")
+    let good = verify_analysis_json_str(analysis, "preserves_capacity", default_z3_bin(), default_tmp_dir()) catch {
+        assert_msg(false, "failed to check remaining capacity after reserve failure")
+        return
+    }
+    assert_msg(good.all_passed && good.proved_functions == 1, "failed reserve must preserve capacity")
+    let bad = verify_analysis_json_str(analysis, "bogus_failure_capacity", default_z3_bin(), default_tmp_dir()) catch {
+        assert_msg(false, "failed to check bogus reserve postcondition")
+        return
+    }
+    assert_msg(!bad.all_passed && bad.refuted_functions == 1, "Z3 must refute capacity growth on allocation failure")
+    let report = bad.reports.index_get(0)
+    assert(report.verdict == "REFUTED" && str_contains(report.counterexample_model, "res_ok_"))
+}

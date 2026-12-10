@@ -21,42 +21,12 @@ import std.collections.{
 import std.collections.btree.{BTreeKey, BTreeMap, BTreeSet, btree_merge_step_action}
 import std.collections.inline_vec.index_map.{IndexMap, IndexSet}
 import std.collections.ring_buf.{RingBuf}
-import std.fmt.{fmt_i64}
-import std.fs.{path_join}
-import std.process.{current_pid}
+import verify_test_support.{emit_and_load_analysis}
 import json_ast.{str_contains}
 import verifier_driver.{
-    default_kova_bin, default_tmp_dir, default_z3_bin,
-    diagnose_incident_from_receipt, fs_read_any, fs_remove_any, fs_write_any,
-    render_receipt_json, run_kova_emit_analysis, verify_analysis_json_str,
+    default_tmp_dir, default_z3_bin,
+    diagnose_incident_from_receipt, render_receipt_json, verify_analysis_json_str,
     verify_analysis_json_str_opts, verify_receipt_matches_analysis,
-}
-
-fn emit_and_load_analysis(src_code: String, tag: String) -> String {
-    let tmp = default_tmp_dir()
-    let pid = fmt_i64(current_pid())
-    let src_path = path_join(tmp, "fv_e2e_" + tag + "_" + pid + ".keel")
-    let json_path = path_join(tmp, "fv_e2e_" + tag + "_" + pid + ".json")
-    fs_write_any(src_path, src_code) catch {
-        assert_msg(false, "failed to write temp keel fixture")
-        return ""
-    }
-    let files = Vec[String].create()
-    files.push(src_path)
-    if let Err(e) = run_kova_emit_analysis(default_kova_bin(), files, json_path) {
-        fs_remove_any(src_path)
-        assert_msg(false, "emit-analysis failed: " + e)
-        return ""
-    }
-    let txt = fs_read_any(json_path) catch {
-        fs_remove_any(src_path)
-        fs_remove_any(json_path)
-        assert_msg(false, "failed to read emitted analysis JSON")
-        return ""
-    }
-    fs_remove_any(src_path)
-    fs_remove_any(json_path)
-    return txt
 }
 
 @test("e2e_positive_stdlib_and_unsafe_containers_z3_proofs")
@@ -176,38 +146,6 @@ fn e2e_negative_counterexample_vacuity_and_budget_rejection() -> void {
         return
     }
     assert_msg(!s3.all_passed && s3.reports.index_get(0).verdict == "COMPLEXITY_VIOLATION", "allocation under max_allocs: 0 must fail as COMPLEXITY_VIOLATION")
-}
-
-@test("reserve failure preserves capacity even when success is impossible")
-fn e2e_reserve_failure_keeps_old_capacity() -> void {
-    let source = "package fv_reserve_failure\n" +
-        "import std.contracts.math.{requires, ensures}\n" +
-        "extern \"C\" fn keel_typed_buf_reserve(handle: i64, capacity: i64) -> i64\n" +
-        "@requires(expr: \"buf_alive(h) && buf_cap(h) == 8\")\n" +
-        "@ensures(expr: \"result != 0 || buf_cap(h) == old(buf_cap(h))\")\n" +
-        "@io\n" +
-        "pub fn preserves_capacity(h: i64) -> i64 {\n" +
-        "    return unsafe { keel_typed_buf_reserve(h, 1048577) }\n" +
-        "}\n" +
-        "@requires(expr: \"buf_alive(h) && buf_cap(h) == 8\")\n" +
-        "@ensures(expr: \"result != 0 || buf_cap(h) >= 1048577\")\n" +
-        "@io\n" +
-        "pub fn bogus_failure_capacity(h: i64) -> i64 {\n" +
-        "    return unsafe { keel_typed_buf_reserve(h, 1048577) }\n" +
-        "}\n"
-    let analysis = emit_and_load_analysis(source, "reserve_failure")
-    let good = verify_analysis_json_str(analysis, "preserves_capacity", default_z3_bin(), default_tmp_dir()) catch {
-        assert_msg(false, "failed to check remaining capacity after reserve failure")
-        return
-    }
-    assert(good.all_passed && good.proved_functions == 1)
-    let bad = verify_analysis_json_str(analysis, "bogus_failure_capacity", default_z3_bin(), default_tmp_dir()) catch {
-        assert_msg(false, "failed to check bogus reserve postcondition")
-        return
-    }
-    assert(!bad.all_passed && bad.refuted_functions == 1)
-    let report = bad.reports.index_get(0)
-    assert(report.verdict == "REFUTED" && str_contains(report.counterexample_model, "res_ok_"))
 }
 
 @test("e2e_p_kov_153_all_containers_refinement_and_solver_proof")
