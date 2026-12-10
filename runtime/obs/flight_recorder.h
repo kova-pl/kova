@@ -27,6 +27,13 @@ void keel_obs_flight_start(void);
 bool keel_obs_flight_lock_wait(const keel_mutex_holder64_t* lock, uint64_t waiter, uint32_t site,
                                uint64_t* owner);
 bool keel_obs_flight_lock_tracking(void);
+typedef enum {
+    KEEL_FLIGHT_MUTEX_ACQUIRE,
+    KEEL_FLIGHT_MUTEX_WAIT,
+    KEEL_FLIGHT_MUTEX_RETIRE,
+    KEEL_FLIGHT_MUTEX_RELEASE,
+} keel_flight_mutex_action_t;
+void keel_obs_flight_comutex(const void* lock, uint64_t task, keel_flight_mutex_action_t action);
 void keel_obs_record_err_site(uint32_t site_id);
 
 typedef struct {

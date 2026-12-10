@@ -21,10 +21,17 @@ static uint64_t flight_monotonic_now(void) {
     return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
 }
 
+typedef struct flight_mutex_owner {
+    const void* lock;
+    uint64_t task;
+    struct flight_mutex_owner* next;
+} flight_mutex_owner_t;
+
 typedef struct flight_writer {
     keel_obs_shm_oob_handle_t* handle;
     uint64_t cursor;
-    const keel_mutex_holder64_t* edge_locks[KEEL_OBS_MAX_LOCK_EDGES];
+    const void* edge_locks[KEEL_OBS_MAX_LOCK_EDGES];
+    flight_mutex_owner_t* mutex_owners[64];
     struct flight_writer* next;
 } flight_writer_t;
 
@@ -370,7 +377,7 @@ static inline void flight_publish_wait(uint16_t kind, keel_wait_identity_t id) {
 
 /* Called under flight_lock. A zero owner clears matching edges. A zero
  * waiter clears every edge for the resource on release. */
-static void flight_update_lock_edges(flight_writer_t* writer, const keel_mutex_holder64_t* lock,
+static void flight_update_lock_edges(flight_writer_t* writer, const void* lock,
                                      keel_obs_shm_lock_edge_t edge) {
     if (!flight_try_fatal()) return;
     if (!atomic_flag_test_and_set_explicit(&flight_process_fatal_busy, memory_order_acquire)) {
@@ -423,6 +430,41 @@ bool keel_obs_flight_lock_wait(const keel_mutex_holder64_t* lock, uint64_t waite
     }
     pthread_mutex_unlock(&flight_lock);
     return published;
+}
+
+void keel_obs_flight_comutex(const void* lock, uint64_t task, keel_flight_mutex_action_t action) {
+    if (!keel_obs_flight_lock_tracking()) return;
+    pthread_mutex_lock(&flight_lock);
+    flight_writer_t* writer = process_flight_writer;
+    if (writer) {
+        // CoMutex keeps its one-byte C ABI. Track ownership out of band only
+        // while the process recorder is active.
+        uint64_t address = (uintptr_t)lock;
+        size_t bucket = ((address >> 4) ^ (address >> 12)) % 64;
+        flight_mutex_owner_t** entry = &writer->mutex_owners[bucket];
+        while (*entry && (*entry)->lock != lock) entry = &(*entry)->next;
+        if (action == KEEL_FLIGHT_MUTEX_ACQUIRE) {
+            if (!*entry) {
+                *entry = malloc(sizeof(**entry));
+                if (*entry) **entry = (flight_mutex_owner_t){.lock = lock};
+            }
+            if (*entry) (*entry)->task = task;
+        } else if (action == KEEL_FLIGHT_MUTEX_RELEASE) {
+            if (*entry) {
+                flight_mutex_owner_t* held = *entry;
+                *entry = held->next;
+                free(held);
+                flight_update_lock_edges(writer, lock, (keel_obs_shm_lock_edge_t){0});
+            }
+        } else if (*entry) {
+            const uint64_t owner = action == KEEL_FLIGHT_MUTEX_WAIT ? (*entry)->task : 0;
+            flight_update_lock_edges(writer, lock, (keel_obs_shm_lock_edge_t){
+                .valid = 1u, .resource_id = (uint32_t)(address ^ (address >> 32)),
+                .owner_task_id_gen = owner, .waiter_task_id_gen = task,
+            });
+        }
+    }
+    pthread_mutex_unlock(&flight_lock);
 }
 
 void keel_obs_record_err_site(uint32_t site_id) {
@@ -591,6 +633,14 @@ void keel_obs_shm_oob_close(keel_obs_shm_oob_handle_t* h) {
         if (h->fd >= 0) close(h->fd);
         memset(h, 0, sizeof(*h));
         h->fd = -1;
+        for (size_t i = 0; i < sizeof(writer->mutex_owners) / sizeof(writer->mutex_owners[0]); ++i) {
+            flight_mutex_owner_t* entry = writer->mutex_owners[i];
+            while (entry) {
+                flight_mutex_owner_t* next = entry->next;
+                free(entry);
+                entry = next;
+            }
+        }
         free(writer);
     }
     pthread_mutex_unlock(&flight_lock);

@@ -857,8 +857,15 @@ void keel_sync_mutex_unlock(int64_t mutex) {
     if (mutex) keel_comutex_unlock((keel_comutex_t*)(intptr_t)mutex);
 }
 
+#if defined(__linux__)
+extern void keel_sync_comutex_observe(const void* mutex, bool acquired);
+#endif
+
 void keel_sync_mutex_destroy(int64_t mutex) {
     unshare_sync_handle(mutex, KEEL_SYNC_SHARE_MUTEX);
+#if defined(__linux__)
+    if (mutex) keel_sync_comutex_observe((void*)(intptr_t)mutex, false);
+#endif
     free((void*)(intptr_t)mutex);
 }
 

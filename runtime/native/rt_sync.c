@@ -8,6 +8,7 @@
 #include "../obs/flight_recorder.h"
 #pragma weak keel_obs_flight_lock_wait
 #pragma weak keel_obs_flight_lock_tracking
+#pragma weak keel_obs_flight_comutex
 #endif
 
 #include <stdatomic.h>
@@ -391,6 +392,9 @@ struct sync_waiter {
     atomic_size_t* parked_counter;
     sync_native_predicate_fn native_predicate;
     uintptr_t native_args[3];
+#if defined(__linux__)
+    uint64_t flight_task;
+#endif
     uint16_t wait_kind;
 };
 
@@ -661,6 +665,9 @@ static keel_wait_status_t sync_wait_blocking(sync_waiter_t* waiter, sync_limits_
     frame->waiter.retire = waiter->retire;
     frame->waiter.native_predicate = waiter->native_predicate;
     memcpy(frame->waiter.native_args, waiter->native_args, sizeof(waiter->native_args));
+#if defined(__linux__)
+    frame->waiter.flight_task = waiter->flight_task;
+#endif
     frame->waiter.wait_kind = waiter->wait_kind;
     if (transfer) {
         frame->transfer = *transfer;
@@ -1034,6 +1041,59 @@ static bool sync_native_apply(sync_waiter_t* waiter, keel_wait_outcome_t* outcom
     *outcome = (keel_wait_outcome_t)waiter->native_predicate((uintptr_t)waiter->owner,
         waiter->native_args[0], waiter->native_args[1], waiter->native_args[2], (uintptr_t)waiter->node);
     return *outcome != KEEL_WAIT_PENDING;
+}
+
+#if defined(__linux__)
+static bool sync_comutex_tracking(void) {
+    return keel_obs_flight_comutex && keel_obs_flight_lock_tracking && keel_obs_flight_lock_tracking();
+}
+
+static bool sync_comutex_apply(sync_waiter_t* waiter, keel_wait_outcome_t* outcome) {
+    bool ready = sync_native_apply(waiter, outcome);
+    if (ready || waiter->node->queue) {
+        keel_obs_flight_comutex(waiter->owner, waiter->flight_task,
+                               ready ? KEEL_FLIGHT_MUTEX_ACQUIRE : KEEL_FLIGHT_MUTEX_WAIT);
+    }
+    return ready;
+}
+
+static void sync_comutex_retire(sync_waiter_t* waiter) {
+    keel_obs_flight_comutex(waiter->owner, waiter->flight_task, KEEL_FLIGHT_MUTEX_RETIRE);
+}
+#endif
+
+void keel_sync_comutex_observe(const void* mutex, bool acquired) {
+#if defined(__linux__)
+    if (sync_comutex_tracking()) {
+        keel_obs_flight_comutex(mutex, acquired ? keel_carrier_current_owner_id() : 0,
+                               acquired ? KEEL_FLIGHT_MUTEX_ACQUIRE : KEEL_FLIGHT_MUTEX_RELEASE);
+    }
+#else
+    (void)mutex;
+    (void)acquired;
+#endif
+}
+
+int32_t keel_sync_wait_comutex(const void* mutex, sync_native_predicate_fn predicate,
+                              keel_cancel_state_t* cancel, int64_t deadline) {
+    if (keel_task_is_canceled()) return KEEL_SYNC_WAIT_CANCELED;
+    sync_waiter_t waiter;
+    sync_waiter_init(&waiter, source_for(mutex), mutex, sync_native_apply, NULL, KEEL_WAIT_NO_ARM);
+    waiter.native_predicate = predicate;
+    waiter.wait_kind = KEEL_OBS_WAIT_LOCK;
+#if defined(__linux__)
+    if (sync_comutex_tracking()) {
+        // The unlocker can commit the predicate on behalf of this waiter.
+        waiter.flight_task = keel_carrier_current_owner_id();
+        waiter.apply = sync_comutex_apply;
+        waiter.retire = sync_comutex_retire;
+    }
+#endif
+    sync_limits_t limits = sync_limits(cancel, deadline);
+    size_t arm;
+    keel_wait_outcome_t outcome = sync_probe(&waiter, &limits, &arm);
+    if (outcome != KEEL_WAIT_PENDING) return outcome;
+    return sync_wait_blocking(&waiter, limits, sync_register, false, NULL);
 }
 
 int32_t keel_sync_wait_resource(const void* resource, sync_native_predicate_fn predicate,
