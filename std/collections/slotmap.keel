@@ -2,6 +2,8 @@
 
 package std.collections
 
+import std.internal.rt.{keel_resource_next_incarnation}
+
 pub struct SlotKey {
     pub index: i64,
     pub generation: u64,
@@ -413,11 +415,11 @@ impl[T] SlotMap[T] {
 
 
 // The tag distinguishes handle domains at compile time. The state identity
-// distinguishes live maps within the same domain.
+// distinguishes map incarnations within the same domain.
 pub struct Handle[Tag] {
     pub idx: u32,
     pub generation: u32,
-    instance: i64 = 0,
+    instance: u64 = 0,
 }
 
 impl[Tag] Handle[Tag] {
@@ -433,15 +435,19 @@ impl[Tag] Handle[Tag] {
 // SlotMap[T] remains available for callers of the legacy SlotKey API.
 pub struct TaggedSlotMap[Tag, T] {
     slots: SlotMap[T],
+    instance: u64,
 }
 
 impl[Tag, T] TaggedSlotMap[Tag, T] {
     pub fn create() -> TaggedSlotMap[Tag, T] {
-        return TaggedSlotMap[Tag, T] { slots: SlotMap[T].create() }
+        return TaggedSlotMap[Tag, T].with_capacity(0)
     }
 
     pub fn with_capacity(cap: i64) -> TaggedSlotMap[Tag, T] {
-        return TaggedSlotMap[Tag, T] { slots: SlotMap[T].with_capacity(cap) }
+        return TaggedSlotMap[Tag, T] {
+            slots: SlotMap[T].with_capacity(cap),
+            instance: unsafe { keel_resource_next_incarnation() },
+        }
     }
 
     pub fn len(self) -> i64 { return self.slots.len() }
@@ -453,7 +459,7 @@ impl[Tag, T] TaggedSlotMap[Tag, T] {
         return Handle[Tag] {
             idx: builtin.truncate[u32](key.index),
             generation: builtin.truncate[u32](key.generation),
-            instance: self.slots.state.raw(),
+            instance: self.instance,
         }
     }
 
@@ -469,12 +475,10 @@ impl[Tag, T] TaggedSlotMap[Tag, T] {
     }
 
     fn scoped_key(self, key: Handle[Tag]) -> SlotKey {
-        if key.generation == 0 || key.instance != self.slots.state.raw() {
+        if key.generation == 0 || key.instance != self.instance {
             return SlotKey { index: -1, generation: 0 }
         }
-        return SlotKey { index: builtin.to[i64](key.idx),
-            generation: slotmap_pack_generation(slotmap_instance_tag(key.instance), builtin.to[u64](key.generation)),
-        }
+        return self.slots.make_key(builtin.to[i64](key.idx), builtin.to[u64](key.generation))
     }
 
     pub fn contains(self, key: Handle[Tag]) -> bool { return self.slots.contains(self.scoped_key(key)) }
