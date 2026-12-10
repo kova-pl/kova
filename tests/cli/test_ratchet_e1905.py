@@ -99,6 +99,11 @@ def check_todo(compiler, directory, environment):
     assert "[TODO/XFAIL] known trap" not in result.stdout, result.stdout
     assert "[TODO/XFAIL] known_error" in result.stdout, result.stdout
 
+    result = run((compiler, "test", source, "--format=agent"), directory, environment, expected=1)
+    diagnostic, summary = map(json.loads, result.stdout.splitlines())
+    assert summary["total_errors"] == 1 and summary["ok"] is False, summary
+    assert diagnostic["code"] == "E0810" and "isolation_test.keel:" in diagnostic["loc"], diagnostic
+
     for declaration, diagnostic in (
         ('@test("empty", todo: "  ")', "non-empty quoted"),
         ('@test(todo: 3)', "non-empty quoted"),
