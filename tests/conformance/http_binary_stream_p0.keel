@@ -2,7 +2,7 @@ package tests.conformance.http_binary_stream_p0
 
 import std.bytes.{Bytes}
 import std.http
-import std.io.{BufReader, Writer}
+import std.io.{BufReader, Writer, MemoryReader, IoErr, io_copy}
 import std.net.{TcpStream, UdpSocket, tcp_listen_loopback, tcp_connect_loopback}
 import std.sync.{Channel, Completion}
 import std.task.{TaskMgr, monotonic_now_ns, parse_traceparent, trace_id}
@@ -117,6 +117,81 @@ fn framed_sockets() -> Result[void, HttpErr] {
 @test("TCP frames and UDP datagrams preserve zero and high bytes")
 fn test_socket_bytes() {
     assert_msg(framed_sockets().is_ok(), "binary socket framing")
+}
+
+fn check_writer_limit(mut writer: HttpBodyWriter, peer: TcpStream, copy: bool) -> Result[void, HttpErr] {
+    let payload = try binary_block(6)
+    defer payload.destroy()
+    let first = payload.slice(0, 3) catch { return Err(HttpErr.OutOfMemory) }
+    defer first.destroy()
+    if copy {
+        assert(match io_copy(MemoryReader.create(payload), writer, 3) {
+            Err(IoErr.BufferFull) => true,
+            _ => false,
+        })
+    } else {
+        // A successful helper call must also update the caller's budget.
+        assert_eq(io_copy(MemoryReader.create(first), writer, 3) catch { return Err(HttpErr.Incomplete) }, 3)
+        let mut alias = writer
+        assert(match alias.write_chunk(first) {
+            Err(HttpErr.MessageTooLarge) => true,
+            _ => false,
+        })
+    }
+    assert(writer.write_bytes(first).is_err())
+    let wire = Bytes.with_capacity(512) catch { return Err(HttpErr.OutOfMemory) }
+    defer wire.destroy()
+    while true {
+        let part = peer.recv_bytes(512) catch error { return Err(HttpErr.Network(error)) }
+        let count = part.len()
+        wire.append_bytes(part) catch { part.destroy(); return Err(HttpErr.OutOfMemory) }
+        part.destroy()
+        if count == 0 { break }
+    }
+    let mut start = 0
+    while start + 3 < wire.len() {
+        if wire.at(start) == Some(13) && wire.at(start + 1) == Some(10) &&
+            wire.at(start + 2) == Some(13) && wire.at(start + 3) == Some(10) { break }
+        start += 1
+    }
+    assert(start + 3 < wire.len())
+    let body = wire.slice(start + 4, wire.len()) catch { return Err(HttpErr.OutOfMemory) }
+    defer body.destroy()
+    let expected = Bytes.from_str("3\r\n") catch { return Err(HttpErr.OutOfMemory) }
+    defer expected.destroy()
+    expected.append_bytes(first) catch { return Err(HttpErr.OutOfMemory) }
+    expected.append_str("\r\n") catch { return Err(HttpErr.OutOfMemory) }
+    // Only three payload bytes reached the peer; the second chunk was rejected.
+    assert(body.eq(expected))
+    return Ok(void)
+}
+
+fn writer_limit_exchange(response: bool, copy: bool) -> Result[void, HttpErr] {
+    let mut listener = tcp_listen_loopback() catch error { return Err(HttpErr.Network(error)) }
+    defer listener.close()
+    if response {
+        let stream = tcp_connect_loopback(listener.port) catch error { return Err(HttpErr.Network(error)) }
+        let conn = HttpKeepAliveConn.from_stream(stream).with_limits(HttpLimits { body_bytes: 4 })
+        defer conn.close()
+        let mut peer = listener.accept() catch error { return Err(HttpErr.Network(error)) }
+        defer peer.close()
+        let empty = HttpResponse.ok("")
+        defer empty.body.destroy()
+        return check_writer_limit(try conn.begin_chunked(empty, false), peer, copy)
+    }
+    let client = (try HttpClientConn.connect_loopback(listener.port)).with_limits(HttpLimits { body_bytes: 4 })
+    defer client.close()
+    let mut peer = listener.accept() catch error { return Err(HttpErr.Network(error)) }
+    defer peer.close()
+    return check_writer_limit(try client.begin_chunked_request("POST", "/limited", "application/octet-stream"), peer, copy)
+}
+
+@test("HTTP writers share their cumulative four-byte limit across copies and io_copy")
+fn test_writer_limit() {
+    assert_msg(writer_limit_exchange(false, true).is_ok(), "request io_copy limit")
+    assert_msg(writer_limit_exchange(true, true).is_ok(), "response io_copy limit")
+    assert_msg(writer_limit_exchange(false, false).is_ok(), "request helper and direct write limit")
+    assert_msg(writer_limit_exchange(true, false).is_ok(), "response helper and direct write limit")
 }
 
 fn serve_streams(server: HttpServer, block: Bytes, request_started: Completion,

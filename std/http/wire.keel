@@ -4,7 +4,7 @@ package std.http
 
 import std.bytes.{Bytes}
 import std.io.{Reader, Writer, IoErr}
-import std.mem.{ArenaMgr}
+import std.mem.{ArenaMgr, UnsafeCell}
 import std.fmt.{fmt_hex_lower}
 import std.net
 import std.tls
@@ -307,33 +307,55 @@ impl Reader for HttpBodyReader {
     }
 }
 
-pub struct HttpBodyWriter {
-    socket: HttpSocket,
+struct HttpBodyWriterState {
     remaining: i64,
-    keep: bool,
-    head_only: bool,
-    response_status: i64,
     done: bool,
 }
 
+pub struct HttpBodyWriter {
+    socket: HttpSocket,
+    // Writer helpers copy values. Keep budget and completion shared by every
+    // copy in the creating memory scope, just like the underlying connection.
+    state: UnsafeCell[HttpBodyWriterState],
+    keep: bool,
+    head_only: bool,
+    response_status: i64,
+}
+
 impl HttpBodyWriter {
+    fn open(socket: HttpSocket, keep: bool, head_only: bool, response_status: i64) -> HttpBodyWriter {
+        return HttpBodyWriter {
+            socket: socket,
+            state: UnsafeCell[HttpBodyWriterState].create(HttpBodyWriterState {
+                remaining: socket.limits.body_bytes, done: false,
+            }),
+            keep: keep, head_only: head_only, response_status: response_status,
+        }
+    }
+
     pub fn write_chunk(mut self, block: Bytes) -> Result[void, HttpErr] {
-        if self.done { return Err(HttpErr.Malformed) }
+        let mut state = self.state.get()
+        if state.done { return Err(HttpErr.Malformed) }
         let size = block.len()
         if size == 0 || self.head_only { return Ok(void) }
-        if size > self.remaining {
+        if size > state.remaining {
+            state.done = true
+            self.state.set(state)
             self.socket.disconnect()
             return Err(HttpErr.MessageTooLarge)
         }
         try self.socket.send_spans(fmt_hex_lower(size) + "\r\n", http_bytes_address(block), size)
         try self.socket.send_text("\r\n")
-        self.remaining -= size
+        state.remaining -= size
+        self.state.set(state)
         return Ok(void)
     }
 
     pub fn finish(mut self) -> Result[void, HttpErr] {
-        if self.done { return Ok(void) }
-        self.done = true
+        let mut state = self.state.get()
+        if state.done { return Ok(void) }
+        state.done = true
+        self.state.set(state)
         if !self.head_only { try self.socket.send_text("0\r\n\r\n") }
         if self.response_status != 0 { self.socket.finish_response(self.keep, self.response_status) }
         return Ok(void)
@@ -463,10 +485,7 @@ impl HttpKeepAliveConn {
         let keep = keep_alive && (flags & 1) != 0 && self.socket.can_keep_alive()
         let head = try format_response_head(response, keep, "", true, self.socket.limits.body_bytes)
         try self.socket.send_text(head)
-        return Ok(HttpBodyWriter {
-            socket: self.socket, remaining: self.socket.limits.body_bytes, keep: keep,
-            head_only: (flags & 2) != 0, response_status: response.status, done: false,
-        })
+        return Ok(HttpBodyWriter.open(self.socket, keep, (flags & 2) != 0, response.status))
     }
 
     pub fn respond_chunked(self, status: i64, content_type: String, chunks: []String, keep_alive: bool) -> Result[void, HttpErr] {
