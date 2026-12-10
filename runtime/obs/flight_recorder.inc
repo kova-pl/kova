@@ -438,9 +438,16 @@ static inline void flight_publish_wait(uint16_t kind, keel_wait_identity_t id) {
     flight_finish_event(writer, &event);
 }
 
+#if defined(KEEL_FLIGHT_TASK_CAUSAL)
+// Companion to KEEL_FLIGHT_ERR_BREADCRUMB. The first two payload words carry
+// the occurrence and root IDs. The third carries the related occurrence ID.
+enum { KEEL_FLIGHT_ERR_CAUSAL_LINK = 0x103 };
+#endif
+
 void keel_obs_record_err_site(uint32_t site_id) {
 #if defined(KEEL_FLIGHT_TASK_CAUSAL)
-    const keel_failure_cause_t* failure = keel_task_causal_note_site(site_id);
+    const keel_task_causal_slot_t* causal = keel_task_causal_note_site(site_id);
+    const keel_failure_cause_t* failure = &causal->failure;
 #endif
     flight_writer_t* writer = flight_try_event(NULL);
     if (!writer) return;
@@ -455,6 +462,14 @@ void keel_obs_record_err_site(uint32_t site_id) {
         .arg2 = failure->cause_tag,
 #endif
     };
+#if defined(KEEL_FLIGHT_TASK_CAUSAL)
+    if (causal->related_occurrence_id && site_id == failure->site_id) {
+        keel_obs_shm_event64_t link = event;
+        link.kind = KEEL_FLIGHT_ERR_CAUSAL_LINK;
+        link.arg2 = causal->related_occurrence_id;
+        flight_publish_event(writer, &link);
+    }
+#endif
     flight_finish_event(writer, &event);
 }
 
@@ -656,25 +671,31 @@ void keel_obs_shm_oob_close(keel_obs_shm_oob_handle_t* h) {
 #if defined(KEEL_FLIGHT_TASK_CAUSAL)
 /* Conformance probe. The callback runs a task against a private recorder. */
 bool keel_obs_flight_check_err_attribution(uint64_t (*emit_error)(void), uint32_t site_id,
-                                           uint64_t span_id, uint64_t cause_tag) {
+                                           uint64_t span_id, uint64_t cause_tag,
+                                           uint32_t root_site, uint32_t related_site) {
     keel_obs_shm_oob_handle_t handle;
     if (flight_open(&handle, NULL, NULL, 0, 1, 0) != 0) return false;
     uint64_t occurrence = emit_error();
     uint64_t cursor = atomic_load_explicit(&handle.hdr->write_cursor, memory_order_acquire);
-    bool found = false;
-    for (uint64_t age = 0; age < cursor && age < handle.hdr->capacity_slots; ++age) {
+    uint64_t root = 0, related = 0;
+    keel_obs_shm_event64_t breadcrumb = {0}, link = {0};
+    uint64_t count = cursor < handle.hdr->capacity_slots ? cursor : handle.hdr->capacity_slots;
+    for (uint64_t age = count; age > 0; --age) {
         keel_obs_shm_event64_t event;
-        if (keel_flight_read_event(handle.hdr, cursor - age, &event) &&
-            event.kind == KEEL_FLIGHT_ERR_BREADCRUMB && event.site_id == site_id &&
-            event.task_id_gen != 0 && event.span_id == span_id &&
-            occurrence != 0 && event.arg0 == occurrence && event.arg1 == occurrence &&
-            event.arg2 == cause_tag) {
-            found = true;
-            break;
+        if (!keel_flight_read_event(handle.hdr, cursor - age + 1u, &event) ||
+            !event.task_id_gen || event.span_id != span_id) continue;
+        if (event.kind == KEEL_FLIGHT_ERR_BREADCRUMB) {
+            if (event.site_id == root_site) root = event.arg0;
+            if (event.site_id == related_site) related = event.arg0;
+            if (event.site_id == site_id && event.arg0 == occurrence) breadcrumb = event;
         }
+        if (event.kind == KEEL_FLIGHT_ERR_CAUSAL_LINK && event.site_id == site_id &&
+            event.arg0 == occurrence) link = event;
     }
     flight_close(&handle);
-    return found;
+    return occurrence && root && breadcrumb.arg1 == root && breadcrumb.arg2 == cause_tag &&
+        (!related_site || (related && link.task_id_gen == breadcrumb.task_id_gen &&
+                          link.arg1 == root && link.arg2 == related));
 }
 #endif
 

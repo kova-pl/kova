@@ -5,8 +5,8 @@ import rt.obs.task_context.{
 }
 import std.cache.{CacheWordStorage}
 import std.resilience.{
-    CAUSE_CIRCUIT_OPEN, CircuitBreaker, CircuitState, RetryPolicy,
-    current_failure_cause, record_failure_cause, retry_sync, retry_with_budget,
+    CAUSE_CIRCUIT_OPEN, CAUSE_CIRCUIT_TRIPPED, CircuitBreaker, CircuitState, RetryPolicy,
+    current_failure_cause, current_failure_related_occurrence_id, record_failure_cause, retry_sync, retry_with_budget,
 }
 import std.task.{TaskMgr, monotonic_now_ns}
 
@@ -68,6 +68,7 @@ fn test_interleaved_errors() {
 fn test_circuit_trip() {
     let breaker = CircuitBreaker.create(1, 100)
     defer breaker.destroy()
+    assert(breaker.allow(10))
     let trigger = record_failure_cause(401, 41)
     breaker.record_failure(10)
     assert(breaker.state() == CircuitState.Open)
@@ -77,6 +78,7 @@ fn test_circuit_trip() {
     let rejection = current_failure_cause()
     assert(rejection.occurrence_id > trigger.occurrence_id)
     assert(rejection.root_occurrence_id == trigger.occurrence_id)
+    assert(current_failure_related_occurrence_id() == trigger.occurrence_id)
     assert(rejection.cause_tag == CAUSE_CIRCUIT_OPEN)
     let trip = breaker.trip_cause()
     assert(trip.occurrence_id == trigger.occurrence_id)
@@ -93,6 +95,33 @@ fn test_circuit_trip() {
     assert(breaker.allow(211))
     breaker.record_success()
     assert(breaker.state() == CircuitState.Closed && breaker.trip_cause().occurrence_id == 0)
+}
+
+@test("a probe without a breadcrumb trips with a fresh cause")
+fn test_uninstrumented_probe() {
+    let breaker = CircuitBreaker.create(1, 100)
+    defer breaker.destroy()
+    assert(breaker.allow(10))
+    let original = record_failure_cause(411, 41)
+    breaker.record_failure(10)
+    assert(!breaker.allow(109))
+    let old_rejection = current_failure_cause()
+    assert(current_failure_related_occurrence_id() == original.occurrence_id)
+    assert(breaker.allow(110))
+    breaker.record_failure(111)
+    let probe = breaker.trip_cause()
+    assert(probe.occurrence_id > old_rejection.occurrence_id)
+    assert(probe.cause_tag == CAUSE_CIRCUIT_TRIPPED)
+    assert(probe.site_id != 0 && probe.site_id != old_rejection.site_id)
+    assert(!breaker.allow(112))
+    assert(current_failure_related_occurrence_id() == probe.occurrence_id)
+
+    assert(breaker.allow(211))
+    assert(!breaker.allow(211))
+    let concurrent_rejection = current_failure_cause()
+    breaker.record_failure(212)
+    assert(breaker.trip_cause().occurrence_id > concurrent_rejection.occurrence_id)
+    assert(breaker.trip_cause().cause_tag == CAUSE_CIRCUIT_TRIPPED)
 }
 
 fn fail_attempt(attempt: i64) -> Result[i64, i64] {
@@ -133,9 +162,47 @@ fn test_retry_budget() {
     assert(!debit_retry_budget())
 }
 
+fn retry_circuit_rejection() -> u64 {
+    let breaker = CircuitBreaker.create(1, 100)
+    defer breaker.destroy()
+    let first = CacheWordStorage.create(1)
+    defer first.destroy()
+    let trip = record_failure_cause(701, 71)
+    breaker.record_failure_with_cause(10, trip)
+    assert(bind_retry_budget(1))
+    defer clear_retry_budget()
+
+    let result = retry_with_budget[i64, i64](RetryPolicy.create(2, 0, 0), |attempt| {
+        if attempt == 0 {
+            let root = record_failure_cause(702, 72)
+            first.store(0, builtin.bitcast[i64](root.occurrence_id))
+        } else {
+            assert(!breaker.allow(11))
+        }
+        return Err(attempt)
+    })
+    let Err(last) = result else { assert(false); return 0 }
+    assert(last == 1 && !debit_retry_budget())
+    let rejection = current_failure_cause()
+    let root = builtin.bitcast[u64](first.load(0))
+    assert(root != 0 && rejection.root_occurrence_id == root)
+    assert(current_failure_related_occurrence_id() == trip.occurrence_id)
+    assert(rejection.cause_tag == CAUSE_CIRCUIT_OPEN)
+    return rejection.occurrence_id
+}
+
+@test("a circuit rejection keeps the retry root and links the trip separately")
+fn test_retry_circuit_rejection() {
+    assert(retry_circuit_rejection() != 0)
+    let independent = record_failure_cause(703, 73)
+    assert(independent.root_occurrence_id == independent.occurrence_id)
+    assert(current_failure_related_occurrence_id() == 0)
+}
+
 @cfg(target_os: "linux")
 extern "C" fn keel_obs_flight_check_err_attribution(emit: extern "C" fn() -> u64,
-                                                    site: u32, span: u64, cause_tag: u64) -> bool
+                                                    site: u32, span: u64, cause_tag: u64,
+                                                    root_site: u32, related_site: u32) -> bool
 
 @cfg(target_os: "linux")
 @test("flight recorder commits logical task, span and failure occurrence IDs")
@@ -154,5 +221,23 @@ fn test_flight_attribution() {
         assert(manager.join(monotonic_now_ns() + 5000000000))
         return builtin.bitcast[u64](shared.load(0))
     }
-    assert(unsafe { keel_obs_flight_check_err_attribution(emit, 601, 303, 61) })
+    assert(unsafe { keel_obs_flight_check_err_attribution(emit, 601, 303, 61, 601, 0) })
+}
+
+@cfg(target_os: "linux")
+@test("flight recorder keeps both links from a circuit rejection on retry")
+fn test_flight_retry_links() {
+    let emit: extern "C" fn() -> u64 = || {
+        let shared = CacheWordStorage.create(1)
+        defer shared.destroy()
+        let manager = TaskMgr.local(1)
+        defer manager.destroy()
+        assert(manager.spawn(move || {
+            assert(set_current_task_trace(1, 2, 303))
+            shared.store(0, builtin.bitcast[i64](retry_circuit_rejection()))
+        }).is_ok())
+        assert(manager.join(monotonic_now_ns() + 5000000000))
+        return builtin.bitcast[u64](shared.load(0))
+    }
+    assert(unsafe { keel_obs_flight_check_err_attribution(emit, 0xde72c302, 303, CAUSE_CIRCUIT_OPEN, 702, 701) })
 }

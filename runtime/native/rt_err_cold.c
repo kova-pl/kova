@@ -32,46 +32,57 @@ const keel_failure_cause_t* keel_task_causal_current(void) {
     return &current_causal_slot()->failure;
 }
 
+uint64_t keel_task_causal_related_occurrence(void) {
+    return current_causal_slot()->related_occurrence_id;
+}
+
 /* Explicit boundaries start the next chain without discarding past breadcrumbs. */
 void keel_task_causal_prepare(uint64_t root_occurrence_id) {
     keel_task_causal_slot_t* slot = current_causal_slot();
-    slot->next_root = root_occurrence_id;
+    slot->retry_root = root_occurrence_id;
     slot->start_next = true;
 }
 
 uint64_t keel_task_causal_retry_enter(void) {
     keel_task_causal_slot_t* slot = current_causal_slot();
     slot->start_next = true;
-    return slot->next_root;
+    return slot->retry_root;
+}
+
+void keel_task_causal_retry_leave(uint64_t enclosing_root, bool succeeded) {
+    keel_task_causal_slot_t* slot = current_causal_slot();
+    slot->retry_root = enclosing_root;
+    slot->start_next = succeeded;
 }
 
 static void causal_start(keel_task_causal_slot_t* slot, uint32_t site_id,
-                         uint64_t cause_tag, uint64_t root_occurrence_id) {
+                         uint64_t cause_tag, uint64_t related_occurrence_id) {
     uint64_t id = atomic_fetch_add_explicit(&next_failure_id, 1, memory_order_relaxed);
+    uint64_t root = slot->retry_root ? slot->retry_root : related_occurrence_id;
     slot->failure = (keel_failure_cause_t){
         .occurrence_id = id,
-        .root_occurrence_id = root_occurrence_id ? root_occurrence_id : id,
+        .root_occurrence_id = root ? root : id,
         .cause_tag = cause_tag,
         .site_id = site_id,
     };
-    slot->next_root = 0;
+    slot->related_occurrence_id = related_occurrence_id;
     slot->start_next = false;
 }
 
-const keel_failure_cause_t* keel_task_causal_note_site(uint32_t site_id) {
+const keel_task_causal_slot_t* keel_task_causal_note_site(uint32_t site_id) {
     keel_task_causal_slot_t* slot = current_causal_slot();
     if (slot->start_next || !slot->failure.occurrence_id)
-        causal_start(slot, site_id, 0, slot->next_root);
+        causal_start(slot, site_id, 0, 0);
     uint32_t index = slot->cursor++ & 3u;
     slot->sites[index] = site_id;
     slot->breadcrumb_occurrences[index] = slot->failure.occurrence_id;
     if (slot->count < 4u) ++slot->count;
-    return &slot->failure;
+    return slot;
 }
 
-uint64_t keel_task_causal_fail(uint32_t site_id, uint64_t cause_tag, uint64_t root_occurrence_id) {
+uint64_t keel_task_causal_fail(uint32_t site_id, uint64_t cause_tag, uint64_t related_occurrence_id) {
     keel_task_causal_slot_t* slot = current_causal_slot();
-    causal_start(slot, site_id, cause_tag, root_occurrence_id ? root_occurrence_id : slot->next_root);
+    causal_start(slot, site_id, cause_tag, related_occurrence_id);
     keel_obs_record_err_propagation(site_id);
     return slot->failure.occurrence_id;
 }
@@ -79,7 +90,7 @@ uint64_t keel_task_causal_fail(uint32_t site_id, uint64_t cause_tag, uint64_t ro
 uint64_t keel_task_causal_ensure_failure(uint32_t site_id, uint64_t cause_tag) {
     keel_task_causal_slot_t* slot = current_causal_slot();
     if (slot->start_next || !slot->failure.occurrence_id)
-        keel_task_causal_fail(site_id, cause_tag, slot->next_root);
+        keel_task_causal_fail(site_id, cause_tag, 0);
     return slot->failure.root_occurrence_id;
 }
 
@@ -106,15 +117,20 @@ uint64_t keel_task_causal_breadcrumb_occurrence_at(uint32_t age) {
 #elif defined(__wasm__)
 /* Wasm has no native task causal plane. These are only linked by resilience. */
 KEEL_WASM_ABI const keel_failure_cause_t* keel_task_causal_current(void) { return NULL; }
+KEEL_WASM_ABI uint64_t keel_task_causal_related_occurrence(void) { return 0; }
 KEEL_WASM_ABI uint64_t keel_task_causal_retry_enter(void) { return 0; }
+KEEL_WASM_ABI void keel_task_causal_retry_leave(uint64_t enclosing_root, bool succeeded) {
+    (void)enclosing_root;
+    (void)succeeded;
+}
 KEEL_WASM_ABI void keel_task_causal_prepare(uint64_t root_occurrence_id) {
     (void)root_occurrence_id;
 }
 KEEL_WASM_ABI uint64_t keel_task_causal_fail(uint32_t site_id, uint64_t cause_tag,
-                                           uint64_t root_occurrence_id) {
+                                           uint64_t related_occurrence_id) {
     (void)site_id;
     (void)cause_tag;
-    return root_occurrence_id;
+    return related_occurrence_id;
 }
 KEEL_WASM_ABI uint64_t keel_task_causal_ensure_failure(uint32_t site_id, uint64_t cause_tag) {
     (void)site_id;
