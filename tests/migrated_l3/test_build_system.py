@@ -59,9 +59,9 @@ def compiler() -> Path:
     )
 
 
-def write(path: Path, text: str) -> None:
+def write(path: Path, text: str, *, newline: str | None = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
+    path.write_text(text, encoding="utf-8", newline=newline)
 
 
 def read(path: Path) -> str:
@@ -323,7 +323,7 @@ class GitFetchTests(Case):
             "GIT_CONFIG_NOSYSTEM": "1",
         }
         result = subprocess.run(
-            ["git", *args], cwd=cwd or self.work, env=env, text=True,
+            ["git", "-c", "core.autocrlf=false", *args], cwd=cwd or self.work, env=env, text=True,
             capture_output=True, timeout=60,
         )
         self.assertEqual(result.returncode, 0, f"{result.stdout}{result.stderr}")
@@ -335,8 +335,10 @@ class GitFetchTests(Case):
         work = self.work / "work"
         self.git("init", "-q", "--bare", str(self.remote))
         self.git("init", "-q", "-b", "main", str(work))
-        write(work / "mod.kova", 'Mod {name: "remote"}')
-        write(work / "src" / "lib.kova", "package remote\npub fn answer() -> i64 { 42 }\n")
+        # The pinned tree digests cover the exact bytes committed to the remote.
+        write(work / "mod.kova", 'Mod {name: "remote"}', newline="\n")
+        write(work / "src" / "lib.kova", "package remote\npub fn answer() -> i64 { 42 }\n",
+              newline="\n")
         self.git("-C", str(work), "add", ".")
         self.git("-C", str(work), "-c", "commit.gpgsign=false", "commit", "-qm", "first")
         self.git("-C", str(work), "tag", "v1")
@@ -362,7 +364,7 @@ class GitFetchTests(Case):
         self.assertTrue((checkout / "src" / "lib.kova").is_file())
         self.assertFalse((checkout / ".git").exists())
         write(self.worktree / "src" / "lib.kova",
-              "package remote\npub fn answer() -> i64 { 43 }\n")
+              "package remote\npub fn answer() -> i64 { 43 }\n", newline="\n")
         self.git("-C", str(self.worktree), "add", ".")
         self.git("-C", str(self.worktree), "-c", "commit.gpgsign=false", "commit", "-qm", "second")
         self.git("-C", str(self.worktree), "push", "-q", str(self.remote), "main")
