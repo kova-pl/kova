@@ -3,7 +3,7 @@
 package std.obs.logging.logger
 
 import std.obs.logging.fields.{LogFields, scoped_log_fields}
-import std.obs.logging.output.{LogErr, LogLayout, LogRecord, LogSink}
+import std.obs.logging.output.{LogDelivery, LogErr, LogLayout, LogRecord, LogSink, LogSinkErr, QueuedStreamSink}
 import std.obs.logging.routing.{Callsite, CallsiteRegistry, LogFilter}
 import std.obs.logging.types.{LogLevel, LogValue}
 import std.task.{trace_id, span_id, request_id}
@@ -58,6 +58,7 @@ pub struct Logger {
     registry: CallsiteRegistry,
     layout: dyn LogLayout,
     sink: dyn LogSink,
+    owned_stream: Option[QueuedStreamSink],
     source: dyn LogContextSource,
 }
 
@@ -66,11 +67,16 @@ impl Logger {
     // logger once after emission; the sink remains owned by its creator.
     pub fn create(filter: LogFilter, registry: CallsiteRegistry,
         layout: dyn LogLayout, sink: dyn LogSink) -> Logger {
+        let owned_stream: Option[QueuedStreamSink] = match sink.delivery() {
+            LogDelivery.Stream(writer) => Some(QueuedStreamSink.create_default(writer)),
+            _ => None,
+        }
         return Logger {
             filter: filter,
             registry: registry,
             layout: layout,
             sink: sink,
+            owned_stream: owned_stream,
             source: ScopedContextSource {},
         }
     }
@@ -81,6 +87,7 @@ impl Logger {
             registry: self.registry,
             layout: self.layout,
             sink: self.sink,
+            owned_stream: self.owned_stream,
             source: source,
         }
     }
@@ -126,14 +133,30 @@ impl Logger {
             }
         }
         let record = LogRecord.create(level, target, callsite.id, message, fields).with_overlay(overlay)
-        let result: Result[void, LoggerErr] = match self.layout.write_record(record, self.sink) {
+        let written = if let Some(queue) = self.owned_stream {
+            queue.write_record(self.layout, record)
+        } else {
+            match self.sink.delivery() {
+                LogDelivery.Queued(queue) => queue.write_record(self.layout, record),
+                _ => self.layout.write_record(record, self.sink),
+            }
+        }
+        let result: Result[void, LoggerErr] = match written {
             Ok(_) => Ok(void),
             Err(error) => Err(LoggerErr.Layout(error)),
         }
         return result
     }
 
+    /// Run from the stream consumer. It may wait for the underlying writer.
+    pub fn drain_one(self) -> Result[bool, LogSinkErr] {
+        if let Some(queue) = self.owned_stream { return queue.drain_one() }
+        if let LogDelivery.Queued(queue) = self.sink.delivery() { return queue.drain_one() }
+        return Ok(false)
+    }
+
     pub fn destroy(self) -> void {
+        if let Some(queue) = self.owned_stream { queue.destroy() }
         let filter = self.filter
         let registry = self.registry
         filter.destroy()

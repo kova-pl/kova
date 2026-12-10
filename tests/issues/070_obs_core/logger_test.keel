@@ -8,11 +8,13 @@ import std.obs.logging.logger.{
     with_log_context, LogContext, LogContextSource, Logger, LoggerErr,
 }
 import std.obs.logging.output.{
-    JsonLayout, LogSink, LogSinkErr,
+    JsonLayout, LogDelivery, LogErr, LogSink, LogSinkErr, LogWriteFn, QueuedStreamSink, StreamSink,
 }
 import std.obs.logging.routing.{Callsite, CallsiteRegistry, LogFilter}
 import std.obs.logging.types.{LogLevel, LogValue}
 import std.text.{contains}
+import std.sync.{Channel}
+import std.task.{TaskMgr, monotonic_now_ns}
 
 extern "C" fn keel_rt_audit_live_bytes() -> i64
 extern "C" fn keel_rt_audit_live_handles() -> i64
@@ -54,6 +56,8 @@ impl CountingSink {
 }
 
 impl LogSink for CountingSink {
+    fn delivery(self) -> LogDelivery { return LogDelivery.Direct }
+
     pub fn write(self, frame: Bytes) -> Result[void, LogSinkErr] {
         let count = self.write_count()
         let _ = self.writes.set(0, count + 1)
@@ -335,4 +339,76 @@ fn eight_inline_fields_emit_without_promotion_or_leak() -> void {
     assert_eq(unsafe { keel_rt_audit_live_bytes() }, live_bytes)
     assert_eq(source.read_count(), 1)
     assert_eq(sink.write_count(), 1)
+}
+
+@test("stream producers finish while a consumer stalls and reject frames before enqueue")
+fn test_queued_stream_logger() {
+    let started = Channel.create(1)
+    defer started.destroy()
+    let release = Channel.create(1)
+    defer release.destroy()
+    let writer: LogWriteFn = move |frame| {
+        started.send(frame.len()) catch { return Err(LogSinkErr.WriteFailed) }
+        let _ = release.recv() catch { return Err(LogSinkErr.WriteFailed) }
+        return Ok(void)
+    }
+    let queue = QueuedStreamSink.create(writer, 1, 128) catch { assert(false); return }
+    defer queue.destroy()
+    let manager = TaskMgr.isolated(1, 1)
+    defer manager.destroy()
+    defer release.close()
+    let mut registry = CallsiteRegistry.create()
+    let site = Callsite.create(42)
+    assert(registry.register(site, "test").is_ok())
+    let mut logger = Logger.create(LogFilter.create(LogLevel.Info), registry, JsonLayout.create(), queue)
+    defer logger.destroy()
+
+    assert(logger.emit_enabled(LogLevel.Info, site, "first", LogFields.empty()).is_ok())
+    assert(manager.spawn(move || {
+        let drained = queue.drain_one() catch { assert(false); return }
+        assert(drained)
+    }).is_ok())
+    let deadline = monotonic_now_ns() + 2000000000
+    let mut first = started.try_recv()
+    while first.is_none() && monotonic_now_ns() < deadline { first = started.try_recv() }
+    let Some(written) = first else { assert(false); return }
+    assert(written > 0 && written <= 128)
+
+    // The raw message fits, but JSON escaping pushes the frame past its budget.
+    let mut escaped = ""
+    for _i in 0..48 { escaped = escaped + "\n" }
+    match logger.emit_enabled(LogLevel.Info, site, escaped, LogFields.empty()) {
+        Err(LoggerErr.Layout(LogErr.Sink(LogSinkErr.FrameTooLarge))) => {},
+        _ => assert(false),
+    }
+    assert(logger.emit_enabled(LogLevel.Info, site, "pending", LogFields.empty()).is_ok())
+    match logger.emit_enabled(LogLevel.Info, site, escaped, LogFields.empty()) {
+        Err(LoggerErr.Layout(LogErr.Sink(LogSinkErr.QueueFull))) => {},
+        _ => assert(false),
+    }
+    assert(release.send(1).is_ok())
+    assert(manager.join(monotonic_now_ns() + 2000000000))
+
+    assert(release.send(1).is_ok())
+    let drained = logger.drain_one() catch { assert(false); return }
+    assert(drained)
+    assert(started.try_recv().is_some())
+    let empty = logger.drain_one() catch { assert(false); return }
+    assert(!empty)
+}
+
+@test("logger defers StreamSink writer failures to the consumer")
+fn test_stream_sink_logger() {
+    let mut registry = CallsiteRegistry.create()
+    let site = Callsite.create(42)
+    assert(registry.register(site, "test").is_ok())
+    let writer: LogWriteFn = |_frame| { return Err(LogSinkErr.WriteFailed) }
+    let sink = StreamSink.create(writer)
+    let mut logger = Logger.create(LogFilter.create(LogLevel.Info), registry, JsonLayout.create(), sink)
+    defer logger.destroy()
+    assert(logger.emit_enabled(LogLevel.Info, site, "deferred", LogFields.empty()).is_ok())
+    match logger.drain_one() {
+        Err(LogSinkErr.WriteFailed) => {},
+        _ => assert(false),
+    }
 }
