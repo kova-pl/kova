@@ -97,6 +97,10 @@ pub struct TaskMgr {
 }
 
 impl TaskMgr {
+    pub fn new(workers: i64) -> TaskMgr {
+        return TaskMgr.isolated(workers, 0)
+    }
+
     // Zero workers selects the host default. Zero max_tasks is unlimited.
     pub fn isolated(workers: i64, max_tasks: i64) -> TaskMgr {
         let handle = unsafe { keel_vthread_isolated_create(workers, max_tasks) }
@@ -111,7 +115,13 @@ impl TaskMgr {
     }
 
     // Requires the application to define keel_vthread_entry(entry, arg).
-    pub fn spawn(self, entry: i64, arg: i64) -> Result[void, SpawnErr] {
+    pub fn spawn(self, body: TaskEntry) -> Result[void, SpawnErr] {
+        assert_msg(false, "spawn requires a direct call")
+        return Err(SpawnErr.Other)
+    }
+
+    @internal
+    pub fn __spawn_entry(self, entry: i64, arg: i64) -> Result[void, SpawnErr] {
         return spawn_result(unsafe { keel_vthread_spawn_dispatch(self.handle, entry, arg) })
     }
 
@@ -178,8 +188,13 @@ impl TaskScope {
         return TaskScope { handle: handle, guarded: false }
     }
 
-    // Uses the same application entry point as TaskMgr.spawn.
-    pub fn spawn(self, entry: i64, arg: i64) -> Result[void, SpawnErr] {
+    pub fn spawn(self, body: TaskEntry) -> Result[void, SpawnErr] {
+        assert_msg(false, "spawn requires a direct call")
+        return Err(SpawnErr.Other)
+    }
+
+    @internal
+    pub fn __spawn_entry(self, entry: i64, arg: i64) -> Result[void, SpawnErr] {
         return spawn_result(unsafe { keel_vthread_scope_spawn_dispatch(self.handle, entry, arg) })
     }
 
@@ -210,9 +225,8 @@ pub fn monotonic_now_ns() -> i64 {
     return unsafe { builtin.bitcast[i64](keel_monotonic_now_ns()) }
 }
 
-// The object-safe task admission contract. `spawn_entry` uses the same
-// application entry point as `TaskMgr.spawn`; `join_all` closes a batch and
-// waits until the manager has drained it.
+// The object-safe task admission contract. `spawn_entry` dispatches to
+// `keel_vthread_entry`. `join_all` closes a batch and waits until it drains.
 pub trait TaskManager {
     pub fn spawn_entry(self, entry: i64, arg: i64) -> Result[void, SpawnErr]
     pub fn join_all(self, deadline_ns: i64) -> bool
@@ -221,7 +235,7 @@ pub trait TaskManager {
 
 impl TaskManager for TaskMgr {
     pub fn spawn_entry(self, entry: i64, arg: i64) -> Result[void, SpawnErr] {
-        return self.spawn(entry, arg)
+        return self.__spawn_entry(entry, arg)
     }
 
     pub fn join_all(self, deadline_ns: i64) -> bool {
@@ -302,6 +316,33 @@ impl LimitMgr {
         __free_state(state)
     }
 
+    pub fn spawn(self, body: TaskEntry) -> Result[void, SpawnErr] {
+        assert_msg(false, "spawn requires a direct call")
+        return Err(SpawnErr.Other)
+    }
+
+    fn reserve_slot(self) -> Result[void, SpawnErr] {
+        let gate = self.lock()
+        defer { unsafe { keel_sync_resource_unlock(gate) } }
+        let mut state = limit_state(self.state.raw())
+        if state.inflight >= state.max_concurrent {
+            state.rejected += 1
+            limit_store(self.state.raw(), state)
+            return Err(SpawnErr.Overloaded)
+        }
+        state.inflight += 1
+        limit_store(self.state.raw(), state)
+        return Ok(void)
+    }
+
+    fn record_admission(self) -> void {
+        let gate = self.lock()
+        defer { unsafe { keel_sync_resource_unlock(gate) } }
+        let mut state = limit_state(self.state.raw())
+        state.admitted += 1
+        limit_store(self.state.raw(), state)
+    }
+
     fn release_slot(self) -> void {
         let gate = self.lock()
         defer { unsafe { keel_sync_resource_unlock(gate) } }
@@ -311,33 +352,22 @@ impl LimitMgr {
     }
 }
 
+fn limit_spawn_closure(manager: LimitMgr, run: fn(i64) -> void, env: i64) -> Result[void, SpawnErr] {
+    try manager.reserve_slot()
+    manager.inner.spawn(move || {
+        defer manager.release_slot()
+        run(env)
+    }) catch error {
+        manager.release_slot()
+        return Err(error)
+    }
+    manager.record_admission()
+    return Ok(void)
+}
+
 impl TaskManager for LimitMgr {
     pub fn spawn_entry(self, entry: i64, arg: i64) -> Result[void, SpawnErr] {
-        let gate = self.lock()
-        let mut state = limit_state(self.state.raw())
-        if state.inflight >= state.max_concurrent {
-            state.rejected += 1
-            limit_store(self.state.raw(), state)
-            unsafe { keel_sync_resource_unlock(gate) }
-            return Err(SpawnErr.Overloaded)
-        }
-        state.inflight += 1
-        limit_store(self.state.raw(), state)
-        unsafe { keel_sync_resource_unlock(gate) }
-
-        self.inner.spawn(move || {
-            defer self.release_slot()
-            unsafe { keel_vthread_call_entry(entry, arg) }
-        }) catch error {
-            self.release_slot()
-            return Err(error)
-        }
-        let completion_gate = self.lock()
-        defer { unsafe { keel_sync_resource_unlock(completion_gate) } }
-        let mut admitted = limit_state(self.state.raw())
-        admitted.admitted += 1
-        limit_store(self.state.raw(), admitted)
-        return Ok(void)
+        return self.spawn(move || { unsafe { keel_vthread_call_entry(entry, arg) } })
     }
 
     pub fn join_all(self, deadline_ns: i64) -> bool {
