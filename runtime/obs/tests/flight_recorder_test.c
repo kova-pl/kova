@@ -1,5 +1,9 @@
 // Linux: cc -std=c11 -pthread -Iruntime/abi/include -Iruntime/native runtime/obs/tests/flight_recorder_test.c
 #define _GNU_SOURCE
+// Test assertions also execute setup calls in Release CTest builds.
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include <assert.h>
 #include <pthread.h>
 #include <signal.h>
