@@ -1,0 +1,300 @@
+package tests.conformance.obs_trace_metrics_p0
+
+import core.obs.log_export.{ExportLogRecord, ExportLogText, LOG_EXPORT_CAPACITY}
+import rt.obs.task_context.{
+    current_task_envelope, current_task_request_id, set_current_task_trace, with_current_task_request_id,
+}
+import std.collections.{Vec}
+import std.obs.{
+    Counter, Gauge, Histogram, LogFields, Logger, LogLevel, MetricKind, MetricLabel,
+    MetricsRegistry, ObsErr, OtlpMetrics, OtlpMetricsExporter, OtlpPointData,
+    dropped_logs, poll_log, set_log_manual_polling, with_log_fields,
+}
+import std.task.{
+    TaskMgr, format_traceparent, format_tracestate, parse_traceparent, parse_tracestate,
+    request_id, span_id, trace_id,
+}
+import std.text.{byte_at, byte_len, contains}
+
+@test("task locals and the envelope share identifiers across spawn")
+fn test_trace_inheritance() {
+    let initial = current_task_envelope()
+    defer { let _ = set_current_task_trace(initial.trace_id_hi, initial.trace_id_lo, initial.span_id) }
+    let manager = TaskMgr.local(1)
+    defer manager.destroy()
+    let trace = "f123456789abcdef0123456789abcdef"
+    let span = "fedcba9876543210"
+    let request = "request-42-long-enough-for-owned-storage"
+    trace_id().with(trace, || {
+        span_id().with(span, || {
+            request_id().with(request, || {
+                let local = current_task_envelope()
+                assert(local.trace_id_hi == 17375808098319191535)
+                assert(local.trace_id_lo == 81985529216486895)
+                assert(local.span_id == 18364758544493064720)
+                assert((current_task_request_id() ?? "") == request)
+            })
+        })
+    })
+    assert(set_current_task_trace(17375808098319191535, 81985529216486895, 18364758544493064720))
+    assert(trace_id().get_or("") == trace && span_id().get_or("") == span)
+    with_current_task_request_id(request, || {
+        assert(request_id().get_or("") == request)
+        assert(manager.spawn(move || {
+            let inherited = current_task_envelope()
+            assert(inherited.trace_id_hi == 17375808098319191535)
+            assert(inherited.trace_id_lo == 81985529216486895)
+            assert(inherited.span_id == 18364758544493064720)
+            assert(trace_id().get_or("") == trace && span_id().get_or("") == span)
+            assert((current_task_request_id() ?? "") == request)
+            assert(request_id().get_or("") == request)
+            assert(set_current_task_trace(8, 9, 10))
+            assert(span_id().get_or("") == "000000000000000a")
+            with_current_task_request_id("child", || {
+                assert(request_id().get_or("") == "child")
+            })
+            assert(request_id().get_or("") == request)
+        }).is_ok())
+        assert(set_current_task_trace(11, 12, 13))
+    })
+    request_id().with("parent after spawn", || {
+        assert(manager.join(0))
+        assert((current_task_request_id() ?? "") == "parent after spawn")
+    })
+    assert(current_task_envelope().span_id == 13)
+    assert(request_id().get() == current_task_request_id())
+}
+
+@test("W3C trace context validates and preserves wire values")
+fn test_w3c_trace_context() {
+    let wire = "00-f123456789abcdef0123456789abcdef-fedcba9876543210-a5"
+    let Ok(parent) = parse_traceparent(wire) else { assert(false); return }
+    assert(parent.flags == 165)
+    let Ok(formatted) = format_traceparent(parent) else { assert(false); return }
+    assert(formatted == wire)
+    let invalid = [
+        "00-00000000000000000000000000000000-fedcba9876543210-01",
+        "00-f123456789abcdef0123456789abcdef-0000000000000000-01",
+        "ff-f123456789abcdef0123456789abcdef-fedcba9876543210-01",
+        "01-f123456789abcdef0123456789abcdef-fedcba9876543210-01",
+        "00-F123456789abcdef0123456789abcdef-fedcba9876543210-01",
+        "00-f123456789abcdef0123456789abcdef-fedcba987654321g-01",
+        "00-f123456789abcdef0123456789abcdef-fedcba9876543210-1",
+        "00-f123456789abcdef0123456789abcdef-fedcba9876543210-0g",
+        "00-f123456789abcdef0123456789abcdef_fedcba9876543210-01",
+    ]
+    for candidate in invalid {
+        assert(parse_traceparent(candidate).is_err())
+    }
+
+    let state_wire = "alpha=1 tenant,9foo@bar=two,rojo=3"
+    let Ok(state) = parse_tracestate(" alpha=1 tenant,\t9foo@bar=two, , rojo=3 ") else { assert(false); return }
+    assert(format_tracestate(state) == state_wire)
+    let Ok(again) = parse_tracestate(format_tracestate(state)) else { assert(false); return }
+    assert(format_tracestate(again) == state_wire)
+    let Ok(empty) = parse_tracestate(" , ") else { assert(false); return }
+    assert(format_tracestate(empty) == "")
+    assert(parse_tracestate("alpha=1,alpha=2").is_err())
+    assert(parse_tracestate("Alpha=1").is_err())
+    assert(parse_tracestate("name@9vendor=1").is_err())
+    assert(parse_tracestate("alpha=x=y").is_err())
+    assert(parse_tracestate("alpha=x\ty").is_err())
+    assert(parse_tracestate("alpha=").is_err())
+    let mut oversized = "vendor=x"
+    let mut i = 0
+    while i < 32 { oversized = oversized + ","; i += 1 }
+    assert(parse_tracestate(oversized).is_err())
+}
+
+fn observe_metrics(mut counter: Counter, mut gauge: Gauge, mut histogram: Histogram) -> void {
+    let mut i = 0
+    while i < 40 {
+        assert(counter.add(2).is_ok())
+        assert(gauge.add(-3).is_ok())
+        assert(histogram.observe(-3).is_ok())
+        assert(histogram.observe(5).is_ok())
+        assert(histogram.observe(31).is_ok())
+        i += 1
+    }
+}
+
+struct TestOtlpExporter {}
+
+impl OtlpMetricsExporter for TestOtlpExporter {
+    fn export(self, payload: OtlpMetrics) -> Result[void, ObsErr] {
+        assert(payload.time_unix_nano > 0)
+        assert(payload.metrics.len() == 3)
+        let counter = payload.metrics.index_get(0)
+        assert(counter.kind == MetricKind.Counter && counter.name == "http_requests_total")
+        let point = counter.points.index_get(1)
+        let OtlpPointData.Number(value) = point.data else { return Err(ObsErr.ExportFailed) }
+        assert(point.start_time_unix_nano > 0 && point.start_time_unix_nano <= payload.time_unix_nano)
+        assert(value == 320 && point.labels.index_get(0).value == "POST")
+
+        let metric = payload.metrics.index_get(2)
+        assert(metric.name == "response_size" && metric.kind == MetricKind.Histogram)
+        assert(metric.points.len() == 2)
+        let mut i = 0
+        while i < metric.points.len() {
+            let point = metric.points.index_get(i)
+            let OtlpPointData.Histogram(hist) = point.data else { return Err(ObsErr.ExportFailed) }
+            assert(point.labels.len() == 2)
+            assert(point.labels.index_get(0).key == "method" && point.labels.index_get(1).key == "route")
+            assert(hist.count == 480 && hist.sum == 5280 && hist.bounds.len() == 5)
+            assert(hist.bounds.index_get(0) == -3 && hist.bounds.index_get(4) == 30)
+            assert(hist.bucket_counts.len() == 6)
+            assert(hist.bucket_counts.index_get(0) == 160 && hist.bucket_counts.index_get(1) == 0)
+            assert(hist.bucket_counts.index_get(2) == 160 && hist.bucket_counts.index_get(3) == 0)
+            assert(hist.bucket_counts.index_get(4) == 0 && hist.bucket_counts.index_get(5) == 160)
+            i += 1
+        }
+        return Ok(void)
+    }
+}
+
+@test("labeled series share updates and export coherent metric snapshots")
+fn test_registry() {
+    let registry = MetricsRegistry.create()
+    defer registry.destroy()
+    let get = Vec[MetricLabel].new()
+    defer get.destroy()
+    let post = Vec[MetricLabel].new()
+    defer post.destroy()
+    get.push(MetricLabel.create("route", "/v1/\"a\"\\b\nend"))
+    get.push(MetricLabel.create("method", "GET"))
+    post.push(MetricLabel.create("method", "POST"))
+    post.push(MetricLabel.create("route", "/v2"))
+    let bounds = Vec[i64].new()
+    defer bounds.destroy()
+    for boundary in [-3, 0, 5, 9, 30] { bounds.push(boundary) }
+
+    let help = "Requests\\route\nby method"
+    let Ok(get_counter) = registry.counter("http_requests", help, get) else { assert(false); return }
+    let Ok(post_counter) = registry.counter("http_requests_total", help, post) else { assert(false); return }
+    let Ok(get_gauge) = registry.gauge("net_active", "Active connections", get) else { assert(false); return }
+    let Ok(post_gauge) = registry.gauge("net_active", "Active connections", post) else { assert(false); return }
+    let Ok(get_hist) = registry.histogram("response_size", "Response bytes", get, bounds) else { assert(false); return }
+    let Ok(post_hist) = registry.histogram("response_size", "Response bytes", post, bounds) else { assert(false); return }
+    assert(registry.counter("http_requests", "Different help", get).is_err())
+    assert(registry.gauge("response_size_bucket", "Conflicting sample name", get).is_err())
+    bounds.push(30)
+    assert(registry.histogram("invalid_bounds", "Invalid bounds", get, bounds).is_err())
+    let reordered = Vec[MetricLabel].new()
+    defer reordered.destroy()
+    reordered.push(get.index_get(1))
+    reordered.push(get.index_get(0))
+    let Ok(shared) = registry.counter("http_requests_total", help, reordered) else { assert(false); return }
+    reordered.push(get.index_get(0))
+    assert(registry.counter("duplicate_labels", "", reordered).is_err())
+
+    let manager = TaskMgr.isolated(4, 8)
+    defer manager.destroy()
+    let mut i = 0
+    while i < 4 {
+        assert(manager.spawn(move || { observe_metrics(get_counter, get_gauge, get_hist) }).is_ok())
+        assert(manager.spawn(move || { observe_metrics(post_counter, post_gauge, post_hist) }).is_ok())
+        i += 1
+    }
+    assert(manager.join(0))
+    assert(shared.value() == 320 && post_counter.value() == 320)
+    assert(get_gauge.value() == -480 && post_gauge.value() == -480)
+    assert(get_hist.count() == 480 && post_hist.sum() == 5280)
+
+    let text = registry.render_prometheus()
+    assert(contains(text, "# HELP http_requests_total Requests\\\\route\\nby method\n"))
+    assert(contains(text, "# TYPE http_requests_total counter\n"))
+    assert(contains(text, "# TYPE net_active gauge\n"))
+    assert(contains(text, "# TYPE response_size histogram\n"))
+    assert(contains(text, "http_requests_total{method=\"GET\",route=\"/v1/\\\"a\\\"\\\\b\\nend\"} 320\n"))
+    assert(contains(text, "net_active{method=\"POST\",route=\"/v2\"} -480\n"))
+    assert(contains(text, "response_size_bucket{method=\"POST\",route=\"/v2\",le=\"-3\"} 160\n"))
+    assert(contains(text, "response_size_bucket{method=\"POST\",route=\"/v2\",le=\"5\"} 320\n"))
+    assert(contains(text, "response_size_bucket{method=\"POST\",route=\"/v2\",le=\"+Inf\"} 480\n"))
+    assert(contains(text, "response_size_sum{method=\"POST\",route=\"/v2\"} 5280\n"))
+    assert(contains(text, "response_size_count{method=\"POST\",route=\"/v2\"} 480\n"))
+    assert(registry.export_otlp(TestOtlpExporter {}).is_ok())
+}
+
+fn export_text_equals(field: ExportLogText, expected: String) -> bool {
+    if field.truncated != 0 || builtin.to[i64](field.len) != byte_len(expected) { return false }
+    let mut i = 0
+    while i < byte_len(expected) {
+        if builtin.to[i64](field.bytes[i]) != byte_at(expected, i) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn assert_scoped_record(record: ExportLogRecord, escaped: String) -> void {
+    let mut text = false
+    let mut status = false
+    let mut cached = false
+    let mut i = 0
+    while i < builtin.to[i64](record.field_count) {
+        let field = record.fields[i]
+        if export_text_equals(field.key, "escaped") {
+            text = field.kind == 0 && export_text_equals(field.text, escaped)
+        }
+        if export_text_equals(field.key, "status") {
+            status = field.kind == 1 && field.number == 429
+        }
+        if export_text_equals(field.key, "cached") {
+            cached = field.kind == 2 && field.number == 1
+        }
+        i += 1
+    }
+    assert(text && status && cached)
+}
+
+@test("typed log scopes propagate and producers finish with a stalled consumer")
+fn test_log_queue() {
+    set_log_manual_polling(true)
+    defer set_log_manual_polling(false)
+    while poll_log().is_some() {}
+    let logger = Logger.create(LogLevel.Info)
+    let manager = TaskMgr.local(1)
+    defer manager.destroy()
+    let escaped = "quote \" and slash \\ and line\n\t猫"
+    let outer = LogFields.empty().str("escaped", escaped).int("status", 200)
+    let inner = LogFields.empty().int("status", 429).bool_val("cached", true)
+    with_log_fields(outer, || {
+        with_log_fields(inner, || {
+            assert(manager.spawn(move || {
+                logger.info_msg("child")
+            }).is_ok())
+        })
+        let line = logger.info_line("parent", LogFields.empty())
+        assert(contains(line, "\"status\":200") && !contains(line, "\"cached\""))
+    })
+    assert(!contains(logger.info_line("unscoped", LogFields.empty()), "\"escaped\""))
+    assert(manager.join(0))
+    let Some(child) = poll_log() else { assert(false); return }
+    assert(export_text_equals(child.message, "child"))
+    assert_scoped_record(child, escaped)
+    assert(poll_log().is_none())
+
+    let producer = TaskMgr.isolated(1, 1)
+    defer producer.destroy()
+    let before = dropped_logs()
+    assert(producer.spawn(move || {
+        let mut i: u32 = 0
+        while i < LOG_EXPORT_CAPACITY + 7 {
+            logger.info_msg("queue fill")
+            i += 1
+        }
+    }).is_ok())
+    assert(producer.join(0))
+    assert(dropped_logs() == before + 7)
+    let mut admitted: u32 = 0
+    while poll_log().is_some() { admitted += 1 }
+    assert(admitted == LOG_EXPORT_CAPACITY)
+}
+
+@cfg(target_os: "linux")
+extern "C" fn keel_obs_flight_check_drop_accounting() -> bool
+
+@cfg(target_os: "linux")
+@test("flight recorder counts lock contention and full-ring rejection exactly once")
+fn test_flight_drops() {
+    assert(unsafe { keel_obs_flight_check_drop_accounting() })
+}
