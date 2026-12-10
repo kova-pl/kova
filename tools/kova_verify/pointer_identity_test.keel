@@ -47,3 +47,78 @@ fn e2e_adjusted_buffer_pointers() -> void {
         assert_msg(!bad.all_passed && bad.refuted_functions == 1, "Z3 must reject invalid adjusted pointer access in " + name)
     }
 }
+
+@test("pointer-sized heap stores round-trip buffer identity and offsets in Z3")
+fn e2e_buffer_pointer_roundtrip() -> void {
+    let source = "package fv_pointer_roundtrip\n" +
+        "import std.contracts.math.{requires, ensures}\n" +
+        "extern \"C\" fn keel_typed_buf_data(handle: i64) -> usize\n" +
+        "@io\n" +
+        "fn save_pointer(slots: i64, p: usize) {\n" +
+        "    let s = builtin.bitcast[i64](unsafe { keel_typed_buf_data(slots) })\n" +
+        "    unsafe { ptr_store[usize](s + 1, 0, p) }\n" +
+        "}\n" +
+        "@io\n" +
+        "fn restore_pointer(slots: i64) -> usize {\n" +
+        "    let s = builtin.bitcast[i64](unsafe { keel_typed_buf_data(slots) })\n" +
+        "    return unsafe { ptr_load[usize](s, 1) }\n" +
+        "}\n" +
+        "@requires(expr: \"buf_alive(h) && buf_cap(h) >= 3 && buf_alive(slots) && buf_cap(slots) >= 2 && h != slots\")\n" +
+        "@ensures(expr: \"result == 7 && buf_at(h, 0) == 3 && (flag ==> buf_at(h, 1) == 7) && (!flag ==> buf_at(h, 2) == 7)\")\n" +
+        "@io\n" +
+        "pub fn adjusted_roundtrip(h: i64, slots: i64, flag: bool) -> u8 {\n" +
+        "    let p = builtin.bitcast[i64](unsafe { keel_typed_buf_data(h) })\n" +
+        "    unsafe { ptr_store[u8](p, 0, 3) }\n" +
+        "    let q = if flag { p + 1 } else { p + 2 }\n" +
+        "    save_pointer(slots, builtin.bitcast[usize](q))\n" +
+        "    let r = builtin.bitcast[i64](restore_pointer(slots))\n" +
+        "    unsafe { ptr_store[u8](r, 0, 7) }\n" +
+        "    return unsafe { ptr_load[u8](q, 0) }\n" +
+        "}\n" +
+        "@requires(expr: \"buf_alive(h) && buf_cap(h) >= 1 && buf_alive(slots) && buf_cap(slots) >= 2 && h != slots\")\n" +
+        "@ensures(expr: \"result == 7 && buf_at(h, 0) == 7\")\n" +
+        "@io\n" +
+        "pub fn base_roundtrip(h: i64, slots: i64) -> u8 {\n" +
+        "    let p = unsafe { keel_typed_buf_data(h) }\n" +
+        "    save_pointer(slots, p)\n" +
+        "    let r = builtin.bitcast[i64](restore_pointer(slots))\n" +
+        "    let s = builtin.bitcast[i64](unsafe { keel_typed_buf_data(slots) })\n" +
+        "    unsafe { ptr_store[i64](s, 0, 1) }\n" +
+        "    let delta = unsafe { ptr_load[i64](s, 0) }\n" +
+        "    unsafe { ptr_store[u8](r + delta - 1, 0, 7) }\n" +
+        "    return unsafe { ptr_load[u8](builtin.bitcast[i64](p), 0) }\n" +
+        "}\n" +
+        "@requires(expr: \"buf_alive(h) && buf_cap(h) == 2 && buf_alive(slots) && buf_cap(slots) >= 2 && h != slots\")\n" +
+        "@io\n" +
+        "pub fn roundtrip_out_of_bounds(h: i64, slots: i64) {\n" +
+        "    let p = builtin.bitcast[i64](unsafe { keel_typed_buf_data(h) })\n" +
+        "    save_pointer(slots, builtin.bitcast[usize](p + 2))\n" +
+        "    let r = builtin.bitcast[i64](restore_pointer(slots))\n" +
+        "    unsafe { ptr_store[u8](r, 0, 7) }\n" +
+        "}\n" +
+        "@requires(expr: \"buf_alive(h) && buf_cap(h) >= 1 && buf_alive(slots) && buf_cap(slots) >= 2 && h != slots\")\n" +
+        "@io\n" +
+        "pub fn scalar_overwrite(h: i64, slots: i64) {\n" +
+        "    let p = builtin.bitcast[i64](unsafe { keel_typed_buf_data(h) })\n" +
+        "    save_pointer(slots, builtin.bitcast[usize](p))\n" +
+        "    let s = builtin.bitcast[i64](unsafe { keel_typed_buf_data(slots) })\n" +
+        "    unsafe { ptr_store[usize](s, 1, builtin.bitcast[usize](p | 0)) }\n" +
+        "    let r = builtin.bitcast[i64](restore_pointer(slots))\n" +
+        "    unsafe { ptr_store[u8](r, 0, 7) }\n" +
+        "}\n"
+    let analysis = emit_and_load_analysis(source, "pointer_roundtrip")
+    for name in ["base_roundtrip", "adjusted_roundtrip"] {
+        let good = verify_analysis_json_str(analysis, name, default_z3_bin(), default_tmp_dir()) catch {
+            assert_msg(false, "failed to check pointer round-trip")
+            return
+        }
+        assert_msg(good.all_passed && good.proved_functions == 1, "heap pointer identity and offset must survive stores, loads and inlined calls in " + name)
+    }
+    for name in ["roundtrip_out_of_bounds", "scalar_overwrite"] {
+        let bad = verify_analysis_json_str(analysis, name, default_z3_bin(), default_tmp_dir()) catch {
+            assert_msg(false, "failed to check invalid round-trip pointer")
+            return
+        }
+        assert_msg(!bad.all_passed && bad.refuted_functions == 1, "Z3 must reject invalid restored pointer access in " + name)
+    }
+}
