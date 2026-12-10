@@ -33,6 +33,11 @@ DEFAULT_LOCKFILE = ROOT / "toolchain-sdk.lock.json"
 HOST_TOOLS_LOCKFILE = ROOT / "toolchain-host-tools.lock.json"
 MARKER = ".kova-sdk-sha256"
 HOST_TOOLS_MARKER = ".kova-host-tools-sha256"
+AWS_LC_ARTIFACTS = (
+    "include/openssl/base.h",
+    "include/openssl/service_indicator.h",
+    "share/licenses/AWS-LC.txt",
+)
 TARGET_ALIASES = {
     "linux-x86_64": "linux-x86_64",
     "linux-x64": "linux-x86_64",
@@ -175,13 +180,26 @@ def validate_sdk(dest: Path, target: str, lock: dict, record: dict) -> None:
         raise SdkError(
             f"sdk-metadata.json target {actual_target!r} does not match {target!r}"
         )
-    for artifact in record["required_artifacts"]:
+    artifacts = record["required_artifacts"]
+    aws_lc = metadata.get("schema_version") == 2 or AWS_LC_ARTIFACTS[0] in artifacts
+    provider_artifacts = AWS_LC_ARTIFACTS if aws_lc else ()
+    for artifact in dict.fromkeys((*artifacts, *provider_artifacts)):
         path = dest / artifact
         if not path.is_file():
             raise SdkError(f"SDK at {dest} is missing {artifact}")
-    if target.startswith("linux-") and not has_openssl_threads(
-        dest / "include" / "openssl" / "configuration.h"
-    ):
+    headers = dest / "include" / "openssl"
+    if aws_lc:
+        if not header_defines(headers / "base.h", "OPENSSL_IS_AWSLC"):
+            raise SdkError(f"SDK at {dest} lacks OPENSSL_IS_AWSLC in include/openssl/base.h")
+        # For these desktop targets, AWS-LC enables threads in target.h.
+        config = headers / "opensslconf.h"
+        no_threads = "OPENSSL_NO_THREADS_CORRUPT_MEMORY_AND_LEAK_SECRETS_IF_THREADED"
+        if header_defines(config, no_threads) or not (
+            header_defines(config, "OPENSSL_THREADS")
+            or header_defines(headers / "target.h", "OPENSSL_THREADS")
+        ):
+            raise SdkError(f"SDK at {dest} lacks AWS-LC thread support (OPENSSL_THREADS)")
+    elif target.startswith("linux-") and not header_defines(headers / "configuration.h", "OPENSSL_THREADS"):
         raise SdkError(f"SDK at {dest} lacks OPENSSL_THREADS")
 
 
@@ -210,21 +228,12 @@ def validate_host_tools(dest: Path, record: dict) -> None:
             raise SdkError(f"host tools at {dest} are missing a usable {artifact}")
 
 
-def has_openssl_threads(path: Path) -> bool:
+def header_defines(path: Path, name: str) -> bool:
     try:
         text = path.read_text(encoding="utf-8")
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return False
-    for line in text.splitlines():
-        stripped = line.strip()
-        if "OPENSSL_THREADS" not in stripped:
-            continue
-        words = re.findall(r"[\w#]+", stripped)
-        for index, word in enumerate(words):
-            if word in {"#define", "define"} and index + 1 < len(words):
-                if words[index + 1] == "OPENSSL_THREADS":
-                    return True
-    return False
+    return re.search(rf"^[ \t]*#[ \t]*define[ \t]+{name}\b", text, re.MULTILINE) is not None
 
 
 class _DeadlineReader(io.RawIOBase):

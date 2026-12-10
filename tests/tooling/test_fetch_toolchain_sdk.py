@@ -29,23 +29,27 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import fetch_toolchain_sdk as fetcher
 
 
+def write_sdk_tree(destination: Path, target: str, tag: str, record: dict) -> None:
+    destination.mkdir(parents=True)
+    (destination / "sdk-metadata.json").write_text(
+        json.dumps({"tag": tag, "target": target, "schema_version": 2}),
+        encoding="utf-8",
+    )
+    for artifact in record["required_artifacts"]:
+        path = destination / artifact
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"fixture")
+    headers = destination / "include" / "openssl"
+    (headers / "base.h").write_text("#define OPENSSL_IS_AWSLC\n", encoding="utf-8")
+    (headers / "opensslconf.h").write_text("/* compatibility flags */\n", encoding="utf-8")
+    (headers / "target.h").write_text("#define OPENSSL_THREADS\n", encoding="utf-8")
+
+
 def build_sdk_archive(directory: Path, target: str, *, nested: bool = True) -> tuple[Path, dict]:
     lock = json.loads(LOCKFILE.read_text(encoding="utf-8"))
     record = dict(lock["targets"][target])
     staging = directory / "sdk"
-    staging.mkdir(parents=True)
-    (staging / "sdk-metadata.json").write_text(
-        json.dumps({"tag": lock["tag"], "target": target}),
-        encoding="utf-8",
-    )
-    for artifact in record["required_artifacts"]:
-        path = staging / artifact
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(b"fixture")
-    (staging / "include" / "openssl").mkdir(parents=True)
-    (staging / "include" / "openssl" / "configuration.h").write_text(
-        "#define OPENSSL_THREADS 1\n", encoding="utf-8",
-    )
+    write_sdk_tree(staging, target, lock["tag"], record)
     payload = directory / "fixture.tar"
     with tarfile.open(payload, "w") as archive:
         archive.add(staging, arcname="package-root" if nested else ".")
@@ -68,7 +72,7 @@ class LockfileTests(unittest.TestCase):
         lock = fetcher.load_lockfile(LOCKFILE)
         self.assertEqual(lock["schema_version"], 1)
         self.assertEqual(lock["repo"], "kova-pl/kova-toolchain")
-        self.assertEqual(lock["tag"], "llvm-23.1.6-sdk-v1")
+        self.assertEqual(lock["tag"], "llvm-23.1.6-sdk-v2")
         self.assertEqual(lock["llvm_version"], "23.1.6")
         self.assertEqual(
             set(lock["targets"]),
@@ -83,11 +87,20 @@ class LockfileTests(unittest.TestCase):
                     f"{lock['tag']}/{record['archive']}",
                 )
                 self.assertGreater(record["bytes"], 0)
-                self.assertTrue(record["required_artifacts"])
+                for artifact in fetcher.AWS_LC_ARTIFACTS:
+                    self.assertIn(artifact, record["required_artifacts"])
 
-    def test_macos_record_uses_manifest_size(self):
+    def test_records_use_manifest_sizes(self):
         lock = fetcher.load_lockfile(LOCKFILE)
-        self.assertEqual(lock["targets"]["macos-arm64"]["bytes"], 50190223)
+        self.assertEqual(
+            {target: record["bytes"] for target, record in lock["targets"].items()},
+            {
+                "linux-x86_64": 63058102,
+                "linux-aarch64": 60570928,
+                "macos-arm64": 51973869,
+                "windows-x86_64": 1055682034,
+            },
+        )
 
     def test_host_tools_lock_pins_the_three_posix_targets(self):
         lock = fetcher.load_lockfile(fetcher.HOST_TOOLS_LOCKFILE, host_tools=True)
@@ -129,28 +142,16 @@ class CliTests(unittest.TestCase):
         self.assertEqual(completed.returncode, 0, completed.stderr)
         plan = json.loads(completed.stdout)
         self.assertEqual(plan["target"], "linux-x86_64")
-        self.assertEqual(plan["tag"], "llvm-23.1.6-sdk-v1")
-        self.assertEqual(plan["bytes"], 64026913)
+        self.assertEqual(plan["tag"], "llvm-23.1.6-sdk-v2")
+        self.assertEqual(plan["bytes"], 63058102)
 
     def test_verify_only_cli_accepts_full_layout_and_rejects_missing_artifact(self):
         lock = fetcher.load_lockfile(LOCKFILE)
         record = lock["targets"]["linux-x86_64"]
         with tempfile.TemporaryDirectory() as temporary:
             dest = Path(temporary) / "sdk"
-            dest.mkdir()
+            write_sdk_tree(dest, "linux-x86_64", lock["tag"], record)
             (dest / fetcher.MARKER).write_text(record["sha256"] + "\n", encoding="utf-8")
-            (dest / "sdk-metadata.json").write_text(
-                json.dumps({"tag": lock["tag"], "target": "linux-x86_64"}),
-                encoding="utf-8",
-            )
-            for artifact in record["required_artifacts"]:
-                path = dest / artifact
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(b"stub")
-            (dest / "include" / "openssl").mkdir(parents=True)
-            (dest / "include" / "openssl" / "configuration.h").write_text(
-                "#define OPENSSL_THREADS 1\n", encoding="utf-8"
-            )
             command = [
                 sys.executable,
                 "-B",
@@ -167,6 +168,80 @@ class CliTests(unittest.TestCase):
             completed = subprocess.run(command, capture_output=True, text=True, check=False)
             self.assertNotEqual(completed.returncode, 0)
             self.assertRegex(completed.stderr, "missing")
+
+
+class SdkValidationTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.dest = Path(temporary.name)
+        self.target = "linux-x86_64"
+        self.lock = {"tag": "fixture-sdk"}
+        self.record = {"sha256": "a" * 64, "required_artifacts": ["lib/libssl.a"]}
+        (self.dest / fetcher.MARKER).write_text(self.record["sha256"], encoding="utf-8")
+        (self.dest / "sdk-metadata.json").write_text(
+            json.dumps({"tag": self.lock["tag"], "target": self.target, "schema_version": 2}),
+            encoding="utf-8",
+        )
+        for artifact in (*self.record["required_artifacts"], *fetcher.AWS_LC_ARTIFACTS):
+            self.write_sdk_file(artifact, "fixture\n")
+        self.write_sdk_file("include/openssl/base.h", "#define OPENSSL_IS_AWSLC\n")
+        self.write_sdk_file("include/openssl/opensslconf.h", "/* compatibility flags */\n")
+        self.write_sdk_file("include/openssl/target.h", "# define OPENSSL_THREADS\n")
+
+    def write_sdk_file(self, path, contents):
+        artifact = self.dest / path
+        artifact.parent.mkdir(parents=True, exist_ok=True)
+        artifact.write_text(contents, encoding="utf-8")
+
+    def validate(self):
+        fetcher.validate_sdk(self.dest, self.target, self.lock, self.record)
+
+    def test_aws_lc_enables_threads_in_target_header(self):
+        self.validate()
+
+    def test_aws_lc_accepts_thread_define_in_configuration(self):
+        (self.dest / "include/openssl/target.h").unlink()
+        self.write_sdk_file("include/openssl/opensslconf.h", "#define OPENSSL_THREADS 1\n")
+        self.validate()
+
+    def test_aws_lc_requires_thread_support(self):
+        self.write_sdk_file("include/openssl/target.h", "// #define OPENSSL_THREADS\n")
+        with self.assertRaisesRegex(fetcher.SdkError, "lacks AWS-LC thread support"):
+            self.validate()
+
+    def test_aws_lc_rejects_disabled_threads(self):
+        self.write_sdk_file(
+            "include/openssl/opensslconf.h",
+            "#define OPENSSL_NO_THREADS_CORRUPT_MEMORY_AND_LEAK_SECRETS_IF_THREADED\n",
+        )
+        with self.assertRaisesRegex(fetcher.SdkError, "lacks AWS-LC thread support"):
+            self.validate()
+
+    def test_aws_lc_requires_provider_artifacts(self):
+        for artifact in fetcher.AWS_LC_ARTIFACTS:
+            with self.subTest(artifact=artifact):
+                path = self.dest / artifact
+                contents = path.read_text(encoding="utf-8")
+                path.unlink()
+                with self.assertRaisesRegex(fetcher.SdkError, f"missing {artifact}"):
+                    self.validate()
+                self.write_sdk_file(artifact, contents)
+
+    def test_aws_lc_rejects_wrong_provider_header(self):
+        self.write_sdk_file("include/openssl/base.h", "/* different provider */\n")
+        with self.assertRaisesRegex(fetcher.SdkError, "lacks OPENSSL_IS_AWSLC"):
+            self.validate()
+
+    def test_legacy_linux_sdk_checks_openssl_configuration(self):
+        self.write_sdk_file(
+            "sdk-metadata.json",
+            json.dumps({"tag": self.lock["tag"], "target": self.target, "schema_version": 1}),
+        )
+        with self.assertRaisesRegex(fetcher.SdkError, "lacks OPENSSL_THREADS"):
+            self.validate()
+        self.write_sdk_file("include/openssl/configuration.h", "#define OPENSSL_THREADS 1\n")
+        self.validate()
 
 
 class ExtractionTests(unittest.TestCase):

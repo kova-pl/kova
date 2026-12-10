@@ -301,10 +301,11 @@ class ManifestTests(unittest.TestCase):
         self.assertIn(debug_tar.name, records)
         self.assertIn(win_debug_zip.name, records)
 
-    def test_linux_sdk_archive_allows_only_named_openssl_licenses(self):
+    def test_linux_sdk_archive_allows_only_named_crypto_licenses(self):
         make_bundle(self.directory)
         target = "linux-aarch64"
         licenses = {
+            "{root}/share/licenses/AWS-LC.txt": b"AWS-LC license",
             "{root}/share/licenses/OpenSSL-LICENSE.txt": b"OpenSSL license",
             "{root}/share/licenses/OpenSSL.txt": b"OpenSSL license",
         }

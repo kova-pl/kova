@@ -424,12 +424,18 @@ foreach(package IN LISTS _keel_windows_sdk_packages)
     set(CMAKE_DISABLE_FIND_PACKAGE_${package} "${_keel_disable_${package}}")
 endforeach()
 
-# Static musl executables cannot load OpenSSL with dlopen. Locate the static
+# Static musl executables cannot load the TLS provider with dlopen. Locate the static
 # archives once before the runtime targets so the native crypto provider and
 # the libkeel_crypto_rt.a handoff always describe the same SDK.
 if(NOT _keel_compiler_only AND _keel_musl_triple)
     find_file(_keel_static_ssl libssl.a PATHS ${LLVM_LIBRARY_DIRS} NO_DEFAULT_PATH REQUIRED)
     find_file(_keel_static_crypto libcrypto.a PATHS ${LLVM_LIBRARY_DIRS} NO_DEFAULT_PATH REQUIRED)
+    get_filename_component(_keel_static_lib_dir "${_keel_static_ssl}" DIRECTORY)
+    get_filename_component(_keel_static_sdk_root "${_keel_static_lib_dir}" DIRECTORY)
+    set(_keel_static_sdk_include "${_keel_static_sdk_root}/include")
+    if(EXISTS "${_keel_static_sdk_include}/openssl/base.h")
+        set(_keel_static_aws_lc ON)
+    endif()
 endif()
 
 # Static zlib config packages can use a different target name from FindZLIB.
@@ -659,10 +665,14 @@ add_library(keel_rt_sys_objects OBJECT
     runtime/native/rt_debug.c
 )
 if(_keel_musl_triple AND NOT KEEL_PREBUILT_RUNTIME_DIR)
-    # The static-musl crypto unit must bind OpenSSL symbols at link time;
-    # dlopen is unavailable in these generated executables. Keep the OS and
-    # CSPRNG unit independent so non-crypto targets never extract OpenSSL.
-    target_compile_definitions(keel_rt_sys_objects PRIVATE KEEL_CRYPTO_STATIC_OPENSSL)
+    # The static-musl crypto unit binds the SDK provider at link time.
+    # Keep OS and CSPRNG shims independent of the provider archive.
+    if(_keel_static_aws_lc)
+        target_compile_definitions(keel_rt_sys_objects PRIVATE KEEL_CRYPTO_STATIC_AWS_LC)
+        target_include_directories(keel_rt_sys_objects SYSTEM PRIVATE "${_keel_static_sdk_include}")
+    else()
+        target_compile_definitions(keel_rt_sys_objects PRIVATE KEEL_CRYPTO_STATIC_OPENSSL)
+    endif()
 endif()
 # Release executables can select these entry objects ahead of keel_rt.
 # The full runtime remains available to diagnostics clients and embedders.
@@ -739,7 +749,7 @@ endif()
 if(_keel_musl_triple AND NOT KEEL_PREBUILT_RUNTIME_DIR)
     # Generated musl binaries link libkeel_rt.a followed by
     # libkeel_crypto_rt.a. Export the SDK's libcrypto archive under that name
-    # so OpenSSL objects are pulled only when a user program references them.
+    # so crypto objects are pulled only when a user program references them.
     set(_keel_crypto_archive
         "${CMAKE_CURRENT_BINARY_DIR}/${CMAKE_STATIC_LIBRARY_PREFIX}keel_crypto_rt${CMAKE_STATIC_LIBRARY_SUFFIX}")
     add_custom_command(OUTPUT "${_keel_crypto_archive}"
@@ -1211,14 +1221,28 @@ endfunction()
 set(_keel_rewrite_depfile "${CMAKE_CURRENT_SOURCE_DIR}/cmake/rewrite_kova_depfile.py")
 
 if(NOT _keel_compiler_only AND _keel_musl_triple)
-    # Static musl executables cannot load OpenSSL with dlopen. Select the
-    # statically bound TLS object before the general runtime archive.
-    get_filename_component(_keel_static_ssl_dir "${_keel_static_ssl}" DIRECTORY)
-    configure_file("${_keel_static_ssl_dir}/../share/licenses/OpenSSL.txt" OpenSSL-LICENSE.txt COPYONLY)
-    install(FILES "${CMAKE_CURRENT_BINARY_DIR}/OpenSSL-LICENSE.txt" DESTINATION share/licenses)
+    # Select the statically bound TLS object before the general runtime archive.
+    if(_keel_static_aws_lc)
+        set(_keel_crypto_license AWS-LC.txt)
+        set(_keel_packaged_crypto_license AWS-LC.txt)
+        file(REMOVE "${CMAKE_CURRENT_BINARY_DIR}/OpenSSL-LICENSE.txt")
+    else()
+        set(_keel_crypto_license OpenSSL.txt)
+        set(_keel_packaged_crypto_license OpenSSL-LICENSE.txt)
+        file(REMOVE "${CMAKE_CURRENT_BINARY_DIR}/AWS-LC.txt")
+    endif()
+    configure_file("${_keel_static_sdk_root}/share/licenses/${_keel_crypto_license}"
+        "${_keel_packaged_crypto_license}" COPYONLY)
+    install(FILES "${CMAKE_CURRENT_BINARY_DIR}/${_keel_packaged_crypto_license}" DESTINATION share/licenses)
     add_library(keel_rt_tls_static STATIC runtime/native/rt_tls_dyn.c)
     target_include_directories(keel_rt_tls_static PRIVATE runtime/abi/include)
-    target_compile_definitions(keel_rt_tls_static PRIVATE _GNU_SOURCE KEEL_TLS_STATIC_OPENSSL)
+    target_compile_definitions(keel_rt_tls_static PRIVATE _GNU_SOURCE)
+    if(_keel_static_aws_lc)
+        target_compile_definitions(keel_rt_tls_static PRIVATE KEEL_TLS_STATIC_AWS_LC)
+        target_include_directories(keel_rt_tls_static SYSTEM PRIVATE "${_keel_static_sdk_include}")
+    else()
+        target_compile_definitions(keel_rt_tls_static PRIVATE KEEL_TLS_STATIC_OPENSSL)
+    endif()
     target_compile_options(keel_rt_tls_static PRIVATE -ffunction-sections -fdata-sections -fvisibility=hidden
         ${_keel_rt_atomic_flags})
     keel_enable_warnings(keel_rt_tls_static)

@@ -145,7 +145,7 @@ class SetupPosixStaticLlvmTests(unittest.TestCase):
             encoding="utf-8"
         )
         self.assertIn("keel_crypto_random_bytes", os_crypto)
-        for binding in ("EVP_Q_mac", "EVP_CIPHER_fetch", "KEEL_CRYPTO_STATIC_OPENSSL"):
+        for binding in ("EVP_Q_mac", "EVP_CIPHER_fetch", "KEEL_CRYPTO_STATIC_OPENSSL", "KEEL_CRYPTO_STATIC_AWS_LC"):
             self.assertNotIn(binding, os_crypto)
 
         openssl = (ROOT / "runtime" / "native" / "rt_crypto_openssl.c").read_text(
@@ -177,6 +177,14 @@ class SetupPosixStaticLlvmTests(unittest.TestCase):
         self.assertIn(
             "target_compile_definitions(keel_rt_sys_objects PRIVATE KEEL_CRYPTO_STATIC_OPENSSL)",
             static_binding.group(1),
+        )
+        self.assertIn(
+            "target_compile_definitions(keel_rt_sys_objects PRIVATE KEEL_CRYPTO_STATIC_AWS_LC)",
+            static_binding.group(1),
+        )
+        self.assertIn(
+            "target_compile_definitions(keel_rt_tls_static PRIVATE KEEL_TLS_STATIC_AWS_LC)",
+            cmake,
         )
         crypto = re.search(
             r"if\(_keel_musl_triple AND NOT KEEL_PREBUILT_RUNTIME_DIR\)\n"
