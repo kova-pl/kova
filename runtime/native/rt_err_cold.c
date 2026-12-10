@@ -15,32 +15,88 @@
 #include "rt_alloc_alignment.h"
 
 #if !defined(__wasm__) && !defined(KEEL_WASM_MINIMAL)
-#include "keel/runtime/rt_obs_stub.h"
-
-static KEEL_THREAD_LOCAL keel_err_breadcrumbs_16b_t propagation_breadcrumbs;
-static KEEL_THREAD_LOCAL uint32_t propagation_cursor;
+#include "rt_causal_internal.h"
 
 #if defined(__linux__)
-/* Publish if the application links the flight recorder. */
-#pragma weak keel_err_breadcrumbs_record_cold
+#include "../obs/flight_recorder.h"
 #endif
+
+static KEEL_THREAD_LOCAL keel_task_causal_slot_t thread_causal;
+static _Atomic uint64_t next_failure_id = 1;
+
+static keel_task_causal_slot_t* current_causal_slot(void) {
+    keel_task_causal_slot_t* slot = keel_carrier_causal_slot();
+    return slot ? slot : &thread_causal;
+}
+
+const keel_failure_cause_t* keel_task_causal_current(void) {
+    return &current_causal_slot()->failure;
+}
+
+/* Explicit boundaries start the next chain without discarding past breadcrumbs. */
+void keel_task_causal_prepare(uint64_t root_occurrence_id) {
+    keel_task_causal_slot_t* slot = current_causal_slot();
+    slot->next_root = root_occurrence_id;
+    slot->start_next = true;
+}
+
+static void causal_start(keel_task_causal_slot_t* slot, uint32_t site_id,
+                         uint64_t cause_tag, uint64_t root_occurrence_id) {
+    uint64_t id = atomic_fetch_add_explicit(&next_failure_id, 1, memory_order_relaxed);
+    slot->failure = (keel_failure_cause_t){
+        .occurrence_id = id,
+        .root_occurrence_id = root_occurrence_id ? root_occurrence_id : id,
+        .cause_tag = cause_tag,
+        .site_id = site_id,
+    };
+    slot->next_root = 0;
+    slot->start_next = false;
+}
+
+const keel_failure_cause_t* keel_task_causal_note_site(uint32_t site_id) {
+    keel_task_causal_slot_t* slot = current_causal_slot();
+    if (slot->start_next || !slot->failure.occurrence_id)
+        causal_start(slot, site_id, 0, slot->next_root);
+    uint32_t index = slot->cursor++ & 3u;
+    slot->sites[index] = site_id;
+    slot->breadcrumb_occurrences[index] = slot->failure.occurrence_id;
+    if (slot->count < 4u) ++slot->count;
+    return &slot->failure;
+}
+
+uint64_t keel_task_causal_fail(uint32_t site_id, uint64_t cause_tag, uint64_t root_occurrence_id) {
+    keel_task_causal_slot_t* slot = current_causal_slot();
+    causal_start(slot, site_id, cause_tag, root_occurrence_id ? root_occurrence_id : slot->next_root);
+    keel_obs_record_err_propagation(site_id);
+    return slot->failure.occurrence_id;
+}
+
+uint64_t keel_task_causal_ensure_failure(uint32_t site_id, uint64_t cause_tag) {
+    keel_task_causal_slot_t* slot = current_causal_slot();
+    if (slot->start_next || !slot->failure.occurrence_id)
+        keel_task_causal_fail(site_id, cause_tag, slot->next_root);
+    return slot->failure.root_occurrence_id;
+}
+
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((cold, noinline))
 #endif
 void keel_obs_record_err_propagation(uint32_t site_id) {
 #if defined(__linux__)
-    if (keel_err_breadcrumbs_record_cold) {
-        keel_err_breadcrumbs_record_cold(&propagation_breadcrumbs, &propagation_cursor, site_id);
-        return;
-    }
+    keel_obs_record_err_site(site_id);
+#else
+    keel_task_causal_note_site(site_id);
 #endif
-    propagation_breadcrumbs.sites[propagation_cursor & 3u] = site_id;
-    ++propagation_cursor;
 }
 
 uint32_t keel_obs_err_breadcrumb_at(uint32_t age) {
-    if (age >= 4u) return 0;
-    return propagation_breadcrumbs.sites[(propagation_cursor - 1u - age) & 3u];
+    const keel_task_causal_slot_t* slot = current_causal_slot();
+    return age < slot->count ? slot->sites[(slot->cursor - 1u - age) & 3u] : 0;
+}
+
+uint64_t keel_task_causal_breadcrumb_occurrence_at(uint32_t age) {
+    const keel_task_causal_slot_t* slot = current_causal_slot();
+    return age < slot->count ? slot->breadcrumb_occurrences[(slot->cursor - 1u - age) & 3u] : 0;
 }
 #endif
 

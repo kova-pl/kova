@@ -439,10 +439,21 @@ static inline void flight_publish_wait(uint16_t kind, keel_wait_identity_t id) {
 }
 
 void keel_obs_record_err_site(uint32_t site_id) {
+#if defined(KEEL_FLIGHT_TASK_CAUSAL)
+    const keel_failure_cause_t* failure = keel_task_causal_note_site(site_id);
+#endif
     flight_writer_t* writer = flight_try_event(NULL);
     if (!writer) return;
     const keel_obs_shm_event64_t event = {
         .mono_ns = flight_monotonic_now(), .kind = KEEL_FLIGHT_ERR_BREADCRUMB, .site_id = site_id,
+#if defined(KEEL_FLIGHT_TASK_CAUSAL)
+        .task_id_gen = keel_carrier_current_owner_id(),
+        .span_id = keel_obs_task_envelope_current()->span_id,
+        /* KEEL_FLIGHT_ERR_BREADCRUMB payload in the fixed 64-byte event ABI. */
+        .arg0 = failure->occurrence_id,
+        .arg1 = failure->root_occurrence_id,
+        .arg2 = failure->cause_tag,
+#endif
     };
     flight_finish_event(writer, &event);
 }

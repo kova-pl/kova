@@ -1,0 +1,32 @@
+#pragma once
+
+#include <stdbool.h>
+#include <stdint.h>
+
+typedef struct {
+    uint64_t occurrence_id;
+    uint64_t root_occurrence_id;
+    uint64_t cause_tag;
+    uint32_t site_id;
+} keel_failure_cause_t;
+
+/* Owned by one logical task lease, outside the compiler's coroutine frames. */
+typedef struct {
+    keel_failure_cause_t failure;
+    uint64_t next_root;
+    uint64_t breadcrumb_occurrences[4];
+    uint32_t sites[4];
+    uint32_t cursor;
+    uint32_t count;
+    bool start_next;
+} keel_task_causal_slot_t;
+
+keel_task_causal_slot_t* keel_carrier_causal_slot(void);
+keel_task_causal_slot_t* keel_stackless_causal_slot(void);
+
+const keel_failure_cause_t* keel_task_causal_current(void);
+const keel_failure_cause_t* keel_task_causal_note_site(uint32_t site_id);
+void keel_task_causal_prepare(uint64_t root_occurrence_id);
+uint64_t keel_task_causal_fail(uint32_t site_id, uint64_t cause_tag, uint64_t root_occurrence_id);
+uint64_t keel_task_causal_ensure_failure(uint32_t site_id, uint64_t cause_tag);
+uint64_t keel_task_causal_breadcrumb_occurrence_at(uint32_t age);

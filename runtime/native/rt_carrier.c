@@ -4,6 +4,7 @@
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_conc.h"
 #include "keel/runtime/rt_types.h"
+#include "rt_causal_internal.h"
 #include "rt_sched_sync_internal.h"
 #include "rt_task_local_internal.h"
 #include "rt_stackless_internal.h"
@@ -31,7 +32,9 @@
 #endif
 
 #if defined(__linux__)
+#define KEEL_FLIGHT_TASK_CAUSAL
 #include "../obs/flight_recorder.inc"
+#undef KEEL_FLIGHT_TASK_CAUSAL
 
 void keel_obs_record_process_fatal(uint32_t trap_kind, uint64_t task_id) {
     flight_record_process_fatal(trap_kind, task_id);
@@ -281,6 +284,7 @@ struct keel_exec_rec {
     uint64_t episode_id;
     uint64_t deadline_ns;
     keel_task_envelope_64b_t envelope;
+    keel_task_causal_slot_t causal;
     keel_wake_target_t* episode;
     keel_context_frame_t root_frame;
     struct keel_cancel_owner* inherited_cancel;
@@ -328,6 +332,12 @@ static KEEL_THREAD_LOCAL keel_exec_rec_t* bound_rec;
 static KEEL_THREAD_LOCAL keel_task_envelope_64b_t thread_envelope;
 static KEEL_THREAD_LOCAL keel_task_envelope_64b_t* active_envelope;
 static keel_exec_rec_t* thread_root(void);
+
+keel_task_causal_slot_t* keel_carrier_causal_slot(void) {
+    keel_task_causal_slot_t* stackless = keel_stackless_causal_slot();
+    if (stackless) return stackless;
+    return bound_rec ? &bound_rec->causal : NULL;
+}
 
 keel_task_local_t** keel_task_local_current(void) {
     keel_task_local_t** stackless = keel_stackless_task_local_slot();
