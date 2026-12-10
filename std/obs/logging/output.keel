@@ -1,8 +1,10 @@
-//! Log record layouts and synchronous byte sinks.
+//! Log record layouts, byte sinks, and a bounded stream queue.
 
 package std.obs.logging.output
 
 import std.bytes.{Bytes, BytesErr}
+import std.collections.{Vec}
+import std.internal.sync.{CoMutex}
 import std.fmt.{fmt_i64, fmt_u64}
 import std.obs.logging.fields.{LogFieldView, LogFields}
 import std.obs.logging.types.{LogLevel, LogValue, level_name, level_rank}
@@ -13,6 +15,9 @@ pub enum LogSinkErr {
     WriteFailed,
     OutOfMemory,
     InvalidText,
+    QueueFull,
+    FrameTooLarge,
+    InvalidCapacity,
 }
 
 pub enum LogErr {
@@ -148,6 +153,85 @@ impl StreamSink {
 impl LogSink for StreamSink {
     pub fn write(self, frame: Bytes) -> Result[void, LogSinkErr] {
         return self.writer(frame)
+    }
+}
+
+/// One consumer drains owned frames through its writer. Producers try the
+/// gate once and never execute the writer. Destroy after all callers stop.
+pub struct QueuedStreamSink {
+    writer: LogWriteFn,
+    gate: CoMutex,
+    slots: Vec[Option[Bytes]],
+    // Head and pending count share the same gate as the slots.
+    cursor: Vec[i64],
+    capacity: i64,
+    max_frame_bytes: i64,
+}
+
+impl QueuedStreamSink {
+    pub fn create(writer: LogWriteFn, capacity: i64, max_frame_bytes: i64) -> Result[QueuedStreamSink, LogSinkErr] {
+        if capacity <= 0 || max_frame_bytes <= 0 { return Err(LogSinkErr.InvalidCapacity) }
+        let slots = Vec[Option[Bytes]].with_capacity(capacity)
+        let mut index = 0
+        while index < capacity {
+            slots.push(None)
+            index += 1
+        }
+        let cursor = Vec[i64].with_capacity(2)
+        cursor.push(0)
+        cursor.push(0)
+        return Ok(QueuedStreamSink {
+            writer: writer, gate: CoMutex.create(), slots: slots, cursor: cursor,
+            capacity: capacity, max_frame_bytes: max_frame_bytes,
+        })
+    }
+
+    fn take(self) -> Option[Bytes] {
+        self.gate.lock()
+        defer self.gate.unlock()
+        let count = self.cursor.index_get(1)
+        if count == 0 { return None }
+        let head = self.cursor.index_get(0)
+        let frame = self.slots.index_get(head)
+        let _ = self.slots.set(head, None)
+        let _ = self.cursor.set(0, (head + 1) % self.capacity)
+        let _ = self.cursor.set(1, count - 1)
+        return frame
+    }
+
+    /// Writes one admitted frame and returns false if the queue was empty.
+    pub fn drain_one(self) -> Result[bool, LogSinkErr] {
+        let Some(frame) = self.take() else { return Ok(false) }
+        defer frame.destroy()
+        try self.writer(frame)
+        return Ok(true)
+    }
+
+    pub fn destroy(self) -> void {
+        while let Some(frame) = self.take() {
+            frame.destroy()
+        }
+        let slots = self.slots
+        let cursor = self.cursor
+        let gate = self.gate
+        slots.destroy()
+        cursor.destroy()
+        gate.destroy()
+    }
+}
+
+impl LogSink for QueuedStreamSink {
+    fn write(self, frame: Bytes) -> Result[void, LogSinkErr] {
+        if frame.len() > self.max_frame_bytes { return Err(LogSinkErr.FrameTooLarge) }
+        if !self.gate.try_lock() { return Err(LogSinkErr.QueueFull) }
+        defer self.gate.unlock()
+        let count = self.cursor.index_get(1)
+        if count == self.capacity { return Err(LogSinkErr.QueueFull) }
+        let Ok(owned) = frame.slice_owned(0, frame.len()) else { return Err(LogSinkErr.OutOfMemory) }
+        let tail = (self.cursor.index_get(0) + count) % self.capacity
+        let _ = self.slots.set(tail, Some(owned))
+        let _ = self.cursor.set(1, count + 1)
+        return Ok(void)
     }
 }
 

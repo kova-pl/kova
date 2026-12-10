@@ -2,11 +2,11 @@
 
 package std.obs.logging.logger
 
-import std.obs.logging.fields.{LogFields}
+import std.obs.logging.fields.{LogFields, scoped_log_fields}
 import std.obs.logging.output.{LogErr, LogLayout, LogRecord, LogSink}
 import std.obs.logging.routing.{Callsite, CallsiteRegistry, LogFilter}
 import std.obs.logging.types.{LogLevel, LogValue}
-import std.task.{trace_id, span_id}
+import std.task.{trace_id, span_id, request_id}
 
 pub struct LogContext {
     pub trace_id: String,
@@ -101,13 +101,28 @@ impl Logger {
     pub fn emit_enabled(mut self, level: LogLevel, callsite: Callsite,
         message: String, mut fields: LogFields) -> Result[void, LoggerErr] {
         let Some(target) = self.registry.lookup(callsite) else { return Err(LoggerErr.UnknownCallsite) }
+        let mut inherited = scoped_log_fields()
+        defer inherited.destroy()
         let mut overlay = LogFields.empty()
+        defer overlay.destroy()
+        let mut index = 0
+        while let Some(entry) = inherited.entry_at(index) {
+            if fields.get(entry.key).is_none() {
+                assert(overlay.set(entry.key, entry.value))
+            }
+            index += 1
+        }
         if let Some(current) = self.source.current() {
             if current.trace_id != "" && fields.get("trace_id").is_none() {
-                let _ = overlay.set_inline("trace_id", LogValue.Text(current.trace_id))
+                let _ = overlay.set_if_absent("trace_id", LogValue.Text(current.trace_id))
             }
             if current.span_id != "" && fields.get("span_id").is_none() {
-                let _ = overlay.set_inline("span_id", LogValue.Text(current.span_id))
+                let _ = overlay.set_if_absent("span_id", LogValue.Text(current.span_id))
+            }
+        }
+        if let Some(request) = request_id().get() {
+            if fields.get("request_id").is_none() {
+                let _ = overlay.set_if_absent("request_id", LogValue.Text(request))
             }
         }
         let record = LogRecord.create(level, target, callsite.id, message, fields).with_overlay(overlay)
@@ -115,7 +130,6 @@ impl Logger {
             Ok(_) => Ok(void),
             Err(error) => Err(LoggerErr.Layout(error)),
         }
-        overlay.destroy()
         return result
     }
 

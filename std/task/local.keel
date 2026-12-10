@@ -97,17 +97,6 @@ pub fn span_id() -> Local[String] { return Local[String] { id: 5 } }
 // inherited markers from affecting a child that runs its own callback.
 pub fn __cache_callback_owner() -> Local[i64] { return Local[i64] { id: 4 } }
 
-// Log producers bind through std.obs. Sinks read the immutable snapshot.
-pub fn __with_log_fields[R](encoded: String, body: fn() -> R) -> R {
-    let slot = Local[String] { id: 6 }
-    return slot.with[R](encoded, body)
-}
-
-pub fn __log_fields() -> Option[String] {
-    let slot = Local[String] { id: 6 }
-    return slot.get()
-}
-
 /// The effective absolute monotonic deadline in nanoseconds, including shields.
 pub fn deadline() -> Option[u64] {
     let value = unsafe { keel_task_deadline_ns() }
@@ -243,3 +232,68 @@ pub fn parse_tracestate(wire: String) -> Result[TraceState, TraceContextErr] {
 }
 
 pub fn format_tracestate(state: TraceState) -> String { return state.wire }
+
+@repr(.c)
+pub struct TaskLogField {
+    pub key: String,
+    pub text: String,
+    pub number: i64,
+    pub kind: i64,
+}
+
+@no_suspend
+extern "C" fn keel_task_log_fields_push(address: i64, count: i64) -> i64
+@no_suspend
+extern "C" fn keel_task_log_fields_count() -> i64
+@no_suspend
+extern "C" fn keel_task_log_fields_read(address: i64, count: i64) -> void
+
+/// Temporary storage for the standard loggers' task-local field snapshots.
+pub struct TaskLogFields {
+    address: i64,
+    count: i64,
+}
+
+impl TaskLogFields {
+    pub fn create(count: i64) -> TaskLogFields {
+        if count == 0 { return TaskLogFields { address: 0, count: 0 } }
+        let address = __alloc_state(count * sizeof[TaskLogField]())
+        assert_msg(address != 0, "cannot allocate task log field storage")
+        return TaskLogFields { address: address, count: count }
+    }
+
+    pub fn current() -> TaskLogFields {
+        let count = unsafe { keel_task_log_fields_count() }
+        let fields = TaskLogFields.create(count)
+        if count > 0 { unsafe { keel_task_log_fields_read(fields.address, count) } }
+        return fields
+    }
+
+    pub fn len(self) -> i64 { return self.count }
+
+    pub fn at(self, index: i64) -> TaskLogField {
+        assert(index >= 0 && index < self.count)
+        return unsafe { ptr_load[TaskLogField](self.address, index) }
+    }
+
+    pub fn set(self, index: i64, field: TaskLogField) -> void {
+        assert(index >= 0 && index < self.count)
+        unsafe { ptr_store[TaskLogField](self.address, index, field) }
+    }
+
+    pub fn destroy(self) -> void {
+        if self.address != 0 { __free_state(self.address) }
+    }
+
+    // Consumes the temporary storage after the native task has copied it.
+    pub fn bind[R](self, body: fn() -> R) -> R {
+        let binding = unsafe { keel_task_log_fields_push(self.address, self.count) }
+        self.destroy()
+        let result: Result[R, i64] = Ok(body())
+        unsafe { keel_task_local_pop(binding) }
+        return result catch {
+            assert_msg(false, "invalid task log field body result")
+            body()
+        }
+    }
+}

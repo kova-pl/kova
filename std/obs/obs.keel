@@ -3,7 +3,6 @@
 package std.obs
 
 import std.fmt
-import std.json.{JsonBuilder, JsonCursor, JsonDecodeErr}
 import std.task
 import std.text
 
@@ -95,52 +94,58 @@ impl LogFields {
     }
 }
 
-/// Binds an immutable snapshot of fields for all logs emitted in body and its children.
-pub fn with_log_fields[R](fields: LogFields, body: fn() -> R) -> R {
-    let mut snapshot = JsonBuilder.create()
-    defer snapshot.close()
-    snapshot.begin_object()
-    let mut index = 0
-    while index < fields.size {
-        let field = fields.entries[index]
-        match field.value {
-            LogValue.Text(text) => snapshot.field_str(field.key, text),
-            LogValue.Int(value) => snapshot.field_i64(field.key, value),
-            LogValue.Bool(value) => snapshot.field_bool(field.key, value),
-        };
-        index += 1
+fn inherited_log_fields() -> LogFields {
+    let inherited = TaskLogFields.current()
+    defer inherited.destroy()
+    let mut fields = LogFields.empty()
+    let mut position = 0
+    while position < inherited.len() && fields.size < OBS_MAX_INLINE_FIELDS {
+        let field = inherited.at(position)
+        let value = match field.kind {
+            1 => LogValue.Int(field.number),
+            2 => LogValue.Bool(field.number != 0),
+            _ => LogValue.Text(field.text),
+        }
+        fields = fields.field(field.key, value)
+        position += 1
     }
-    snapshot.end_object()
-    let encoded = snapshot.finish()
-    return __with_log_fields[R](encoded, body)
+    return fields
 }
 
-fn decode_scoped_log_fields(encoded: String) -> Result[LogFields, JsonDecodeErr] {
-    let cursor = JsonCursor.create(encoded)
-    try cursor.expect_object_start()
-    let mut fields = LogFields.empty()
-    while let Some(key) = try cursor.next_object_key() {
-        let value = match cursor.peek_byte() {
-            34 => LogValue.Text(try cursor.read_string()),
-            116 => LogValue.Bool(try cursor.read_bool()),
-            102 => LogValue.Bool(try cursor.read_bool()),
-            _ => LogValue.Int(try cursor.read_i64()),
-        }
-        fields = fields.field(key, value)
+/// Binds an immutable snapshot of fields for all logs emitted in body and its children.
+pub fn with_log_fields[R](fields: LogFields, body: fn() -> R) -> R {
+    if fields.size == 0 { return body() }
+    let mut merged = fields
+    let inherited = inherited_log_fields()
+    let mut index = 0
+    while index < inherited.size && merged.size < OBS_MAX_INLINE_FIELDS {
+        let field = inherited.entries[index]
+        let mut existing = 0
+        while existing < merged.size && merged.entries[existing].key != field.key { existing += 1 }
+        if existing == merged.size { merged = merged.field(field.key, field.value) }
+        index += 1
     }
-    return Ok(fields)
+    let snapshot = TaskLogFields.create(merged.size)
+    index = 0
+    while index < merged.size {
+        let field = merged.entries[index]
+        let row = match field.value {
+            LogValue.Text(text) => TaskLogField { key: field.key, text: text, number: 0, kind: 0 },
+            LogValue.Int(value) => TaskLogField { key: field.key, text: "", number: value, kind: 1 },
+            LogValue.Bool(value) => TaskLogField { key: field.key, text: "", number: if value { 1 } else { 0 }, kind: 2 },
+        }
+        snapshot.set(index, row)
+        index += 1
+    }
+    return snapshot.bind[R](body)
 }
 
 fn scoped_log_fields(mut explicit: LogFields) -> LogFields {
     let mut fields = LogFields.empty()
     if let Some(trace) = trace_id().get() { fields = fields.str("trace_id", trace) }
     if let Some(span) = span_id().get() { fields = fields.str("span_id", span) }
-    if let Some(encoded) = __log_fields() {
-        match decode_scoped_log_fields(encoded) {
-            Ok(extra) => { fields = fields.merge(extra) },
-            Err(_) => {},
-        };
-    }
+    if let Some(request) = request_id().get() { fields = fields.str("request_id", request) }
+    fields = fields.merge(inherited_log_fields())
     let mut index = 0
     while index < fields.size && explicit.size < OBS_MAX_INLINE_FIELDS {
         let field = fields.entries[index]
@@ -212,7 +217,10 @@ fn write_json_value(buffer: i64, value: LogValue) -> void {
 
 fn copy_export_text(text: String) -> ExportLogText {
     let length = byte_len(text)
-    let count = if length < LOG_TEXT_CAPACITY { length } else { LOG_TEXT_CAPACITY }
+    let mut count = if length < LOG_TEXT_CAPACITY { length } else { LOG_TEXT_CAPACITY }
+    if count < length {
+        while count > 0 && (byte_at(text, count) & 192) == 128 { count -= 1 }
+    }
     let mut copied = empty_export_text()
     copied.len = builtin.lossy_to[u32](count)
     copied.truncated = if count < length { 1 } else { 0 }

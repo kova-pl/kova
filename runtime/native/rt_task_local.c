@@ -22,13 +22,14 @@ struct keel_task_local {
     _Atomic size_t refs;
     int64_t id;
     size_t size;
+    size_t field_count;
 #if !defined(__wasm__)
     uint64_t previous_trace_hi;
     uint64_t previous_trace_lo;
     uint64_t previous_span;
     bool envelope_binding;
 #endif
-    uint8_t bytes[];
+    _Alignas(size_t) uint8_t bytes[];
 };
 
 #if defined(__wasm__)
@@ -73,6 +74,7 @@ enum {
     TASK_LOCAL_TRACE = 1,
     TASK_LOCAL_REQUEST = 2,
     TASK_LOCAL_SPAN = 5,
+    TASK_LOCAL_LOG_FIELDS = 6,
 };
 
 #if !defined(__wasm__)
@@ -99,7 +101,6 @@ static void format_id(uint8_t* bytes, uint64_t bits) {
 }
 
 static void bind_envelope_id(keel_task_local_t* local) {
-    local->envelope_binding = false;
     if (local->id != TASK_LOCAL_TRACE && local->id != TASK_LOCAL_SPAN) return;
     const keel_task_envelope_64b_t* envelope = keel_obs_task_envelope_current();
     uint64_t hi = envelope->trace_id_hi;
@@ -174,9 +175,7 @@ static void restore_local(void* context, keel_cleanup_reason_t reason) {
     keel_task_local_release(local);
 }
 
-KEEL_WASM_ABI int64_t keel_task_local_push(int64_t id, int64_t value_address) {
-    const keel_str_t* value = (const keel_str_t*)(intptr_t)value_address;
-    size_t size = keel_str_len(*value);
+static keel_task_local_t* push_local(int64_t id, size_t size) {
     if (size > SIZE_MAX - sizeof(keel_task_local_t))
         keel_trap(KEEL_RT_TRAP_TEXT("task-local value too large"));
     keel_task_local_t* local = malloc(sizeof(*local) + size);
@@ -187,15 +186,24 @@ KEEL_WASM_ABI int64_t keel_task_local_push(int64_t id, int64_t value_address) {
     keel_task_local_t** current = keel_task_local_current();
     local->previous = *current;
     *current = local;
+    local->envelope_binding = false;
 #endif
     local->id = id;
     local->size = size;
+    local->field_count = 0;
     atomic_init(&local->refs, 1);
+    keel_cleanup_push(&local->cleanup, KEEL_CLEANUP_KIND_EVIDENCE, restore_local, local);
+    return local;
+}
+
+KEEL_WASM_ABI int64_t keel_task_local_push(int64_t id, int64_t value_address) {
+    const keel_str_t* value = (const keel_str_t*)(intptr_t)value_address;
+    const size_t size = keel_str_len(*value);
+    keel_task_local_t* local = push_local(id, size);
     if (size) memcpy(local->bytes, keel_str_data(value), size);
 #if !defined(__wasm__)
     bind_envelope_id(local);
 #endif
-    keel_cleanup_push(&local->cleanup, KEEL_CLEANUP_KIND_EVIDENCE, restore_local, local);
     return (int64_t)(intptr_t)local;
 }
 
@@ -239,4 +247,72 @@ KEEL_WASM_ABI keel_str_t keel_obs_task_request_get(void) {
 
 KEEL_WASM_ABI int64_t keel_obs_task_request_push(keel_str_t value) {
     return keel_task_local_push(TASK_LOCAL_REQUEST, (int64_t)(intptr_t)&value);
+}
+
+/* Native snapshot rows contain scalar values and offsets into the owned
+ * byte tail. No task inherits a pointer into its parent's string arena. */
+typedef struct {
+    keel_str_t key;
+    keel_str_t text;
+    int64_t number;
+    int64_t kind;
+} scoped_log_field_io_t;
+
+typedef struct {
+    int64_t kind;
+    int64_t number;
+    size_t offset;
+    size_t key_size;
+    size_t text_size;
+} scoped_log_field_t;
+
+KEEL_WASM_ABI int64_t keel_task_log_fields_push(int64_t address, int64_t count) {
+    if (count < 0 || (uint64_t)count > SIZE_MAX / sizeof(scoped_log_field_t))
+        keel_trap(KEEL_RT_TRAP_TEXT("too many task-local log fields"));
+    const scoped_log_field_io_t* input = (const scoped_log_field_io_t*)(intptr_t)address;
+    size_t offset = (size_t)count * sizeof(scoped_log_field_t);
+    size_t size = offset;
+    for (int64_t i = 0; i < count; ++i) {
+        size_t key_size = keel_str_len(input[i].key);
+        size_t text_size = keel_str_len(input[i].text);
+        if (key_size > SIZE_MAX - size || text_size > SIZE_MAX - size - key_size)
+            keel_trap(KEEL_RT_TRAP_TEXT("task-local log fields too large"));
+        size += key_size + text_size;
+    }
+
+    keel_task_local_t* local = push_local(TASK_LOCAL_LOG_FIELDS, size);
+    local->field_count = (size_t)count;
+    for (int64_t i = 0; i < count; ++i) {
+        const scoped_log_field_t field = {
+            input[i].kind, input[i].number, offset,
+            keel_str_len(input[i].key), keel_str_len(input[i].text),
+        };
+        memcpy(local->bytes + i * sizeof(field), &field, sizeof(field));
+        if (field.key_size) memcpy(local->bytes + offset, keel_str_data(&input[i].key), field.key_size);
+        offset += field.key_size;
+        if (field.text_size) memcpy(local->bytes + offset, keel_str_data(&input[i].text), field.text_size);
+        offset += field.text_size;
+    }
+    return (int64_t)(intptr_t)local;
+}
+
+KEEL_WASM_ABI int64_t keel_task_log_fields_count(void) {
+    const keel_task_local_t* local = find_local(TASK_LOCAL_LOG_FIELDS);
+    return local ? (int64_t)local->field_count : 0;
+}
+
+KEEL_WASM_ABI void keel_task_log_fields_read(int64_t address, int64_t count) {
+    const keel_task_local_t* local = find_local(TASK_LOCAL_LOG_FIELDS);
+    if (!local || count < 0 || (uint64_t)count != local->field_count)
+        keel_trap(KEEL_RT_TRAP_TEXT("invalid task-local log field read"));
+    scoped_log_field_io_t* output = (scoped_log_field_io_t*)(intptr_t)address;
+    for (int64_t i = 0; i < count; ++i) {
+        scoped_log_field_t field;
+        memcpy(&field, local->bytes + i * sizeof(field), sizeof(field));
+        const uint8_t* key = local->bytes + field.offset;
+        keel_str_value_copy(&output[i].key, key, field.key_size, 0);
+        keel_str_value_copy(&output[i].text, key + field.key_size, field.text_size, 0);
+        output[i].kind = field.kind;
+        output[i].number = field.number;
+    }
 }
