@@ -4,6 +4,7 @@ import core.obs.log_export.{ExportLogRecord, ExportLogText, LOG_EXPORT_CAPACITY}
 import rt.obs.task_context.{
     current_task_envelope, current_task_request_id, set_current_task_trace, with_current_task_request_id,
 }
+import std.bytes.{ByteBuffer}
 import std.collections.{Vec}
 import std.obs.{
     Counter, Gauge, Histogram, LogFields, Logger, LogLevel, MetricKind, MetricLabel,
@@ -11,7 +12,7 @@ import std.obs.{
     dropped_logs, poll_log, set_log_manual_polling, with_log_fields,
 }
 import std.task.{
-    TaskMgr, format_traceparent, format_tracestate, parse_traceparent, parse_tracestate,
+    TaskMgr, format_traceparent, format_tracestate, monotonic_now_ns, parse_traceparent, parse_tracestate,
     request_id, span_id, trace_id,
 }
 import std.text.{byte_at, byte_len, contains}
@@ -289,6 +290,62 @@ fn test_log_queue() {
     while poll_log().is_some() { admitted += 1 }
     assert(admitted == LOG_EXPORT_CAPACITY)
 }
+
+extern "C" fn tmpfile() -> *mut void
+extern "C" fn fileno(stream: *mut void) -> i32
+extern "C" fn fclose(stream: *mut void) -> i32
+extern "C" fn dup(fd: i32) -> i32
+extern "C" fn dup2(source: i32, destination: i32) -> i32
+extern "C" fn close(fd: i32) -> i32
+extern "C" fn pread(fd: i32, buffer: *mut u8, count: usize, offset: i64) -> isize
+extern "C" fn sched_yield() -> i32
+
+fn assert_drained_trace_ids() {
+    let capture = unsafe { tmpfile() }
+    assert(unsafe { builtin.addr(capture) } != 0)
+    defer { let _ = unsafe { fclose(capture) } }
+    let fd = unsafe { fileno(capture) }
+    assert(fd >= 0)
+    let saved = unsafe { dup(2) }
+    assert(saved >= 0)
+    defer { let _ = unsafe { close(saved) } }
+    assert(unsafe { dup2(fd, 2) } == 2)
+    defer { let _ = unsafe { dup2(saved, 2) } }
+
+    set_log_manual_polling(true)
+    defer set_log_manual_polling(false)
+    let logger = Logger.create(LogLevel.Info)
+    trace_id().with("f123456789abcdef0123456789abcdef", || {
+        span_id().with("fedcba9876543210", || {
+            logger.info_msg("anchor fallback")
+            logger.info("explicit trace", LogFields.empty().str("trace_id", "override"))
+        })
+    })
+    set_log_manual_polling(false)
+
+    let output = ByteBuffer.owned_with_capacity(1024) catch { assert(false); return }
+    defer output.destroy()
+    let fallback = "{\"level\":\"info\",\"msg\":\"anchor fallback\",\"fields\":{\"trace_id\":\"f123456789abcdef0123456789abcdef\",\"span_id\":\"fedcba9876543210\"}}\n"
+    let explicit = "{\"level\":\"info\",\"msg\":\"explicit trace\",\"fields\":{\"trace_id\":\"override\",\"span_id\":\"fedcba9876543210\"}}\n"
+    let deadline = monotonic_now_ns() + 2000000000
+    while monotonic_now_ns() < deadline {
+        let size = unsafe { pread(fd, output.as_mut_ptr(), 1024, 0) }
+        assert(size >= 0)
+        output.set_len(builtin.to[i64](size))
+        let line = output.to_str() catch { assert(false); return }
+        if contains(line, fallback) && contains(line, explicit) { return }
+        let _ = unsafe { sched_yield() }
+    }
+    assert_msg(false, "expected drained JSON with anchor IDs and explicit field precedence")
+}
+
+@cfg(target_os: "macos")
+@test("stderr JSON includes canonical trace and span IDs from the anchor")
+fn test_drained_trace_ids_macos() { assert_drained_trace_ids() }
+
+@cfg(target_os: "linux")
+@test("stderr JSON includes canonical trace and span IDs from the anchor")
+fn test_drained_trace_ids_linux() { assert_drained_trace_ids() }
 
 @cfg(target_os: "linux")
 extern "C" fn keel_obs_flight_check_drop_accounting() -> bool
