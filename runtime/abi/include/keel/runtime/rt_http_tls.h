@@ -62,6 +62,8 @@ int64_t keel_http_wire_scan_begin(int64_t handle, int32_t track_progress, int64_
 int64_t keel_http_wire_scan_next(int64_t handle, int32_t header, int64_t limit);
 int64_t keel_http_wire_scan_data(int64_t handle);
 const char* keel_http_wire_scan_take(int64_t handle, int64_t length);
+/* Streaming body and chunk-line reads retain scan_begin's exchange deadline
+ * and cumulative rate budget, including bytes already consumed by take. */
 int64_t keel_http_wire_read_to_close(int64_t handle, int64_t max_bytes);
 void keel_http_wire_scan_fail(int64_t handle, int32_t error);
 

@@ -591,6 +591,77 @@ static void test_request_progress_timeout(const char* prefix) {
     close_peers(&peers);
 }
 
+typedef struct {
+    int64_t fd;
+    int size;
+    int rounds;
+} body_trickle_t;
+
+static void send_body_trickle(void* arg) {
+    body_trickle_t* trickle = arg;
+    char bytes[1024];
+    memset(bytes, 0, sizeof(bytes));
+    for (int i = 0; i < trickle->rounds; ++i) {
+        sleep_us(20000);
+        if (keel_tcp_send_bytes(trickle->fd, bytes, trickle->size) != trickle->size) return;
+    }
+#ifdef _WIN32
+    shutdown((SOCKET)trickle->fd, SD_SEND);
+#else
+    shutdown((int)trickle->fd, SHUT_WR);
+#endif
+}
+
+/* Consume the header and every body fragment separately, like HttpBodyReader.
+ * Idle timeout is deliberately longer than both progress deadlines. The sender
+ * is bounded, so bypassing either guard fails rather than hanging the suite. */
+static void test_streaming_body_progress(bool chunk_line, bool fast, bool exchange_timeout) {
+    peers_t peers = open_peers();
+    const int64_t wire = open_wire(&peers.server, 0);
+    const char* head = chunk_line ? REQUEST_HEAD "Transfer-Encoding: chunked\r\n\r\n" :
+                                   REQUEST_HEAD "Content-Length: 1000000\r\n\r\n";
+    const int64_t head_size = (int64_t)strlen(head);
+    keel_http_wire_timeouts(wire, 30 * second, 30 * second);
+    require(keel_tcp_send_str(peers.client, head) == head_size, "write streaming header");
+    int64_t available = keel_http_wire_scan_begin(wire, 1, max_frame);
+    require(available > 0, "begin streaming exchange");
+    while (available < head_size) {
+        available = keel_http_wire_scan_next(wire, 1, max_frame);
+        require(available > 0, "finish streaming header");
+    }
+    const char* header = keel_http_wire_scan_take(wire, head_size);
+    require(header != NULL, "consume streaming header");
+    free((void*)header);
+
+    body_trickle_t trickle = {peers.client, fast ? 1024 : 1, exchange_timeout ? 850 : 30};
+    worker_t worker;
+    start_worker(&worker, send_body_trickle, &trickle);
+    const uint64_t start = keel_monotonic_now_ns();
+    int64_t total = 0;
+    int64_t count;
+    while ((count = chunk_line ? keel_http_wire_scan_next(wire, 0, max_frame) :
+                                keel_http_wire_read_to_close(wire, 1024)) > 0) {
+        const char* bytes = keel_http_wire_scan_take(wire, count);
+        require(bytes && bytes[0] == '\0', "streaming reads preserve embedded NULs");
+        total += count;
+        free((void*)bytes);
+    }
+    const uint64_t elapsed = keel_monotonic_now_ns() - start;
+    if (fast && !exchange_timeout) {
+        require(count == 0 && total == trickle.size * trickle.rounds,
+                "consumed bytes retain their rate credit across reads");
+    } else {
+        require(count == KEEL_HTTP_TIMED_OUT && keel_http_wire_error(wire) == KEEL_HTTP_TIMED_OUT,
+                "streaming body preserves progress timeout");
+        require(exchange_timeout ? elapsed >= 14 * second && elapsed < 17 * second : elapsed < 2 * second,
+                "body fails at the exchange or rate deadline rather than the idle timeout");
+        require(keel_http_wire_buffer_capacity(wire) == 0, "stream timeout releases its buffer");
+    }
+    keel_http_wire_destroy(wire);
+    join_worker(&worker);
+    close_peers(&peers);
+}
+
 static int64_t open_shutdown(void) {
     const int64_t stop = keel_http_shutdown_open();
     require(stop > 0, "open shutdown controller");
@@ -1099,6 +1170,10 @@ int main(void) {
     test_request_progress_timeout("GET / HTTP/1.1\r\nHost: localhost");
     test_request_progress_timeout("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 8\r\n\r\na");
     test_request_progress_timeout("POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n8\r\na");
+    test_streaming_body_progress(false, false, false);
+    test_streaming_body_progress(true, false, false);
+    test_streaming_body_progress(false, true, false);
+    test_streaming_body_progress(false, true, true);
     test_drain_deadline();
     test_managed_wait_readable_shutdown();
 

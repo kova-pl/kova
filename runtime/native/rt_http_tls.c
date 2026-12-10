@@ -63,6 +63,7 @@ typedef struct {
     uint64_t scan_deadline;
     uint64_t scan_first_byte;
     uint64_t scan_progress_deadline;
+    uint64_t scan_consumed_bytes;
     int32_t error;
     bool received;
     bool pooled;
@@ -735,18 +736,22 @@ static int64_t fill(http_wire_t* wire, size_t limit, uint64_t deadline) {
     return n;
 }
 
-/* Buffered bytes belong to the current frame until take() consumes it.
- * Use their rate budget as a readiness deadline even if the peer goes silent. */
-static int64_t fill_frame(http_wire_t* wire, size_t limit, uint64_t header_deadline) {
+/* Consumed headers, payload and chunk lines still count toward this exchange's
+ * rate budget. Streaming take() calls must not restart or shrink that budget. */
+static uint64_t frame_deadline(http_wire_t* wire, uint64_t header_deadline) {
     uint64_t deadline = earlier_deadline(header_deadline, deadline_after(wire->idle_ns));
     if (wire->scan_progress_deadline) {
-        uint64_t bytes = wire->end - wire->start;
+        uint64_t bytes = wire->scan_consumed_bytes + wire->end - wire->start;
         uint64_t rate_ns = bytes * UINT64_C(1000000000) / HTTP_MIN_READ_BYTES_PER_SEC;
         if (rate_ns < HTTP_RATE_GRACE_NS) rate_ns = HTTP_RATE_GRACE_NS;
         deadline = earlier_deadline(deadline, wire->scan_progress_deadline);
         deadline = earlier_deadline(deadline, deadline_from(wire->scan_first_byte, rate_ns));
     }
-    return fill(wire, limit, deadline);
+    return deadline;
+}
+
+static int64_t fill_frame(http_wire_t* wire, size_t limit, uint64_t header_deadline) {
+    return fill(wire, limit, frame_deadline(wire, header_deadline));
 }
 
 static const char* frame_error(http_wire_t* wire, int64_t error) {
@@ -763,6 +768,7 @@ static const char* take(http_wire_t* wire, size_t bytes) {
     memcpy(text, wire->data + wire->start, bytes);
     text[bytes] = '\0';
     wire->received = true;
+    wire->scan_consumed_bytes += bytes;
     wire->start += bytes;
     if (wire->start == wire->end) wire_release_data(wire);
     return text;
@@ -779,6 +785,7 @@ int64_t keel_http_wire_scan_begin(int64_t handle, int32_t track_progress, int64_
     uint64_t now = keel_monotonic_now_ns();
     wire->scan_deadline = wire->received ? 0 : deadline_from(now, wire->header_ns);
     wire->scan_progress_deadline = track_progress ? deadline_from(now, HTTP_EXCHANGE_NS) : 0;
+    wire->scan_consumed_bytes = 0;
     uint64_t first_wait = earlier_deadline(wire->scan_deadline, deadline_from(now, wire->idle_ns));
     first_wait = earlier_deadline(first_wait, wire->scan_progress_deadline);
     if (wire->peer) {
@@ -832,8 +839,13 @@ int64_t keel_http_wire_read_to_close(int64_t handle, int64_t max_bytes) {
     if (!wire || wire->fd < 0 || max_bytes <= 0) return 0;
     if (wire->error) return wire->error;
     size_t limit = max_bytes < HTTP_BUFFER_SIZE ? (size_t)max_bytes : HTTP_BUFFER_SIZE;
+    uint64_t deadline = frame_deadline(wire, 0);
+    if (deadline && keel_monotonic_now_ns() >= deadline) {
+        frame_error(wire, KEEL_HTTP_TIMED_OUT);
+        return wire->error;
+    }
     if (wire->start == wire->end) {
-        int64_t n = fill(wire, limit, deadline_after(wire->idle_ns));
+        int64_t n = fill_frame(wire, limit, 0);
         if (n <= 0) {
             if (n < 0) frame_error(wire, n);
             else wire_release_data(wire);
