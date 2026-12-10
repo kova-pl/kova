@@ -129,14 +129,34 @@ fn stage1_check_target(input: String, project: i64, opts: CliOptions, timings: i
         let mut check_options = opts
         check_options.check_diagnostics = Some(diagnosed)
         if opts.json_diagnostics { check_options.check_capture = Some(capture) }
-        let kir = compile_input(input, project, false, check_options, timings, 0, 0, !opts.json_diagnostics)
-        if opts.json_diagnostics {
-            let diagnostic = capture.get(0) ?? "null"
-            let status = if kir == "" { "1" } else { "0" }
-            let report = "{\"status\":" + status + ",\"diagnostic\":" + diagnostic + "}"
-            return (report, kir != "" && diagnostic != "null")
+        let frontend_arena = ArenaMgr.create(9223372036854775807)
+        let (ok, diag_bytes, loaded_bytes) = with (mem: frontend_arena) {
+            let kir = compile_input(input, project, false, check_options, timings, 0, 0, !opts.json_diagnostics)
+            let diag = if opts.json_diagnostics { capture.get(0) ?? "null" } else { "" }
+            let loaded = host_snapshot_loaded_sources(project)
+            (kir != "", Bytes.owned_from_str(diag), loaded)
         }
-        return if kir == "" { ("failed", false) } else { ("ok", !diagnosed.index_get(0)) }
+        host_reset_loaded_sources(project)
+        frontend_arena.destroy()
+        for item in loaded_bytes {
+            if let Ok(text) = item.to_str() { host_record_loaded_source(project, text) }
+            item.destroy()
+        }
+        loaded_bytes.destroy()
+        if opts.json_diagnostics {
+            let diagnostic = match diag_bytes {
+                Ok(copy) => {
+                    defer copy.destroy()
+                    copy.to_str() catch { "null" }
+                },
+                Err(_) => "null",
+            }
+            let status = if ok { "0" } else { "1" }
+            let report = "{\"status\":" + status + ",\"diagnostic\":" + diagnostic + "}"
+            return (report, ok && diagnostic != "null")
+        }
+        if let Ok(copy) = diag_bytes { copy.destroy() }
+        return if !ok { ("failed", false) } else { ("ok", !diagnosed.index_get(0)) }
     })
     if result.hit && timings != 0 {
         ivec_set(timings, 15, 1)
@@ -417,22 +437,49 @@ fn compile_target_with_backend(command: String, mut opts: CliOptions, project: i
             else { host_frontend_begin_exact(opts.frontend, project, key) }
     }
     let cache_mode = if cache_open != 0 { unsafe { host_frontend_mode(opts.frontend) } } else { 0 }
-    let kir = if cache_mode == 1 { unsafe { host_frontend_kir(opts.frontend) } }
-        else { compile_input(input, project, testing, opts, timings, cache_open, 0, false) }
+    let kir = if cache_mode == 1 {
+        unsafe { host_frontend_kir(opts.frontend) }
+    } else {
+        let frontend_arena = ArenaMgr.create(9223372036854775807)
+        let (kir_bytes, loaded_bytes) = with (mem: frontend_arena) {
+            let emitted = compile_input(input, project, testing, opts, timings, cache_open, 0, false)
+            let copied = Bytes.owned_from_str(emitted)
+            let loaded = host_snapshot_loaded_sources(project)
+            if cache_open != 0 { unsafe { host_frontend_end(opts.frontend) } }
+            (copied, loaded)
+        }
+        host_reset_loaded_sources(project)
+        frontend_arena.destroy()
+        for item in loaded_bytes {
+            if let Ok(text) = item.to_str() { host_record_loaded_source(project, text) }
+            item.destroy()
+        }
+        loaded_bytes.destroy()
+        let copied = kir_bytes catch { return 1 }
+        defer copied.destroy()
+        copied.to_str() catch { return 1 }
+    }
     if str_eq(kir, "") { return 1 }
     if opts.syntax_only { return 0 }
     // compile_input verifies fresh KIR before stripping location comments.
     // Cache hits, spliced programs and appended Wasm contracts need their
     // final form verified here.
     if cache_mode != 0 || opts.wasm_chunks == "layered" || opts.wasm_trace {
-        let verification = st_new(false)
-        write_state_cell(verification.json_diagnostics, flag(opts.json_diagnostics))
-        // A patch can introduce suspension in a callee whose caller was reused.
-        if !stage1_verify_emitted_kir(verification, kir, input, stage1_verify_lowering(opts, testing)) ||
-            (cache_mode != 0 && !kir_verify_suspend_borrows(verification, kir, input)) {
-            if opts.json_diagnostics { println(diagnostic_json(verification, input)) }
-            return 1
+        let verify_arena = ArenaMgr.create(9223372036854775807)
+        let verified = with (mem: verify_arena) {
+            let verification = st_new(false)
+            write_state_cell(verification.json_diagnostics, flag(opts.json_diagnostics))
+            // A patch can introduce suspension in a callee whose caller was reused.
+            if !stage1_verify_emitted_kir(verification, kir, input, stage1_verify_lowering(opts, testing)) ||
+                (cache_mode != 0 && !kir_verify_suspend_borrows(verification, kir, input)) {
+                if opts.json_diagnostics { println(diagnostic_json(verification, input)) }
+                false
+            } else {
+                true
+            }
         }
+        verify_arena.destroy()
+        if !verified { return 1 }
     }
     let uses_codegen_project = opts.wasm_chunks == "layered" || opts.wasm_trace ||
         opts.obs_anchors != "" || opts.verify_perf_lock || opts.probe != ""
