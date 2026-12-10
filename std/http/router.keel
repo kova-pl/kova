@@ -35,7 +35,7 @@ struct ClosureRoute {
 }
 
 pub struct HttpRouter {
-    routes: []HttpRoute,
+    routes: Option[Vec[HttpRoute]],
     dyn_routes: Option[Vec[ClosureRoute]],
 }
 
@@ -165,15 +165,18 @@ fn http_allow_add(allowed: String, method: String) -> String {
 }
 
 impl HttpRouter {
-    // The route table and its strings must outlive the router. Among
-    // equally specific routes for the same method, the first route wins.
+    // Own the route table so it stays available across handler suspension.
+    // The strings must outlive the router. Equally specific routes are tried in order.
     pub fn create(routes: []HttpRoute) -> HttpRouter {
-        return HttpRouter { routes: routes, dyn_routes: None }
+        let owned = Vec[HttpRoute].create()
+        for route in routes {
+            owned.push(route)
+        }
+        return HttpRouter { routes: Some(owned), dyn_routes: None }
     }
 
     pub fn new() -> HttpRouter {
-        let empty: []HttpRoute = []
-        return HttpRouter { routes: empty, dyn_routes: Some(Vec[ClosureRoute].create()) }
+        return HttpRouter { routes: None, dyn_routes: Some(Vec[ClosureRoute].create()) }
     }
 
     pub fn route(mut self, method: String, pattern: String, handler: HttpHandler) -> void {
@@ -245,10 +248,7 @@ impl HttpRouter {
                     else if standard == "" { extra_allow }
                     else { standard + ", " + extra_allow }
                 return RoutedResponse {
-                    response: HttpResponse {
-                        status: 405, content_type: "text/plain; charset=utf-8",
-                        body: "Method Not Allowed",
-                    },
+                    response: HttpResponse.text(405, "Method Not Allowed"),
                     allow: allow,
                 }
             }
@@ -259,10 +259,7 @@ impl HttpRouter {
         }
         let params = RouteParams { pattern: selected.pattern, path: request.path }
         let response = selected.handler(request, params) catch {
-            HttpResponse {
-                status: 500, content_type: "text/plain; charset=utf-8",
-                body: "Internal Server Error",
-            }
+            HttpResponse.text(500, "Internal Server Error")
         }
         return RoutedResponse { response: response, allow: "" }
     }
@@ -327,6 +324,10 @@ impl HttpRouter {
     }
 
     pub fn destroy(mut self) -> void {
+        if let Some(routes) = self.routes {
+            routes.destroy()
+            self.routes = None
+        }
         match self.dyn_routes {
             Some(routes) => {
                 routes.destroy()
@@ -340,10 +341,11 @@ impl HttpRouter {
         let mut chosen = RouteMatch {
             status: 404, route_id: 0, params: RouteParams { pattern: "", path: "" }, methods: 0,
         }
+        let Some(routes) = self.routes else { return chosen }
         let mut best = -1
         let mut index = 0
-        while index < self.routes.len {
-            let route = self.routes[index]
+        while index < routes.len() {
+            let route = routes.iter_get(index)
             index += 1
             let score = http_route_score(route.pattern, path)
             if score < 0 { continue }
@@ -398,16 +400,24 @@ enum RouteInvoker {
 }
 
 pub struct MiddlewareChain {
-    hooks: []HttpMiddleware,
+    hooks: Option[Vec[HttpMiddleware]],
     recover: HttpRecover,
 }
 
 impl MiddlewareChain {
-    // Use function items (or non-capturing callables) and keep the hook slice
-    // alive through dispatch. Before hooks run in registration order.
+    // Use function items (or non-capturing callables). Before hooks run in registration order.
     // After hooks unwind in reverse order, including after early replies.
     pub fn create(hooks: []HttpMiddleware, recover: HttpRecover) -> MiddlewareChain {
-        return MiddlewareChain { hooks: hooks, recover: recover }
+        if hooks.len == 0 { return MiddlewareChain { hooks: None, recover: recover } }
+        let owned = Vec[HttpMiddleware].create()
+        for hook in hooks {
+            owned.push(hook)
+        }
+        return MiddlewareChain { hooks: Some(owned), recover: recover }
+    }
+
+    pub fn destroy(self) -> void {
+        if let Some(hooks) = self.hooks { hooks.destroy() }
     }
 
     fn run(self, request: HttpRequest, route: RouteMatch, handler: HttpRouteHandler) -> RoutedResponse {
@@ -417,44 +427,44 @@ impl MiddlewareChain {
     fn run_invoke(self, request: HttpRequest, route: RouteMatch, invoker: RouteInvoker,
         forced_allow: String) -> RoutedResponse {
         let mut state = MiddlewareContext { request: request, request_id: "", started_ns: monotonic_now_ns() }
+        let recover = self.recover
         let mut index = 0
         let mut reply: Option[HttpResponse] = None
-        while index < self.hooks.len {
-            let before = self.hooks[index].before
-            index += 1
-            match before(state) {
-                MiddlewareStep.Continue(updated) => { state = updated },
-                MiddlewareStep.Reply(response) => { reply = Some(response); break },
+        if let Some(hooks) = self.hooks {
+            while index < hooks.len() {
+                let before = hooks.index_get(index).before
+                index += 1
+                match before(state) {
+                    MiddlewareStep.Continue(updated) => { state = updated },
+                    MiddlewareStep.Reply(response) => { reply = Some(response); break },
+                }
             }
         }
         let mut response = reply ?? {
             if route.status == 404 {
                 HttpResponse.not_found("Not Found")
             } else if route.status == 405 {
-                HttpResponse { status: 405, content_type: "text/plain; charset=utf-8", body: "Method Not Allowed" }
+                HttpResponse.text(405, "Method Not Allowed")
             } else {
                 match invoker {
                     RouteInvoker.Handler(handler) => {
-                        let recover = self.recover
                         handler(route, state) catch error { recover(state, error) }
                     },
                     RouteInvoker.Closure(route_closure) => {
-                        let recover = self.recover
                         route_closure.handler(state.request, route.params) catch error { recover(state, error) }
                     },
                     RouteInvoker.None => {
-                        HttpResponse {
-                            status: 500, content_type: "text/plain; charset=utf-8",
-                            body: "Internal Server Error",
-                        }
+                        HttpResponse.text(500, "Internal Server Error")
                     },
                 }
             }
         }
-        while index > 0 {
-            index -= 1
-            let after = self.hooks[index].after
-            response = after(state, response)
+        if let Some(hooks) = self.hooks {
+            while index > 0 {
+                index -= 1
+                let after = hooks.index_get(index).after
+                response = after(state, response)
+            }
         }
         let allow = if forced_allow != "" && response.status == 405 { forced_allow }
             else if route.status == 405 && response.status == 405 { route.allow() } else { "" }

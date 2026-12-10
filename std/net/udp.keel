@@ -2,9 +2,41 @@
 
 package std.net
 
+import std.bytes.{Bytes}
+import std.mem.{ArenaMgr}
 import std.encoding.{ByteString, hex_decode, hex_encode, hex_encode_bytes, u16_encode_be}
 import std.fmt.{fmt_i64}
 import std.text.scan.{byte_len, byte_slice, find_byte_offset}
+
+extern "C" fn keel_buf_push_span(handle: i64, data: i64, size: usize) -> void
+extern "C" fn keel_buf_byte_len(handle: i64) -> usize
+@pure
+extern "C" fn keel_buf_take_text_value(handle: i64) -> i64
+
+// The native datagram calls take a pointer and an explicit byte count. The
+// builder supplies the counted value for their existing String FFI signatures.
+fn udp_send(fd: i64, host: String, port: i64, data: Bytes, loopback: bool) -> Result[i64, NetErr] {
+    let size = data.len()
+    if size > 65535 { return Err(NetErr.FrameTooLarge) }
+    let Some(arena) = ArenaMgr.try_create(4 * size + 4096) else { return Err(NetErr.OutOfMemory) }
+    defer arena.destroy()
+    with (mem: arena) {
+        let buffer = unsafe { keel_buf_new() }
+        if buffer == 0 { return Err(NetErr.OutOfMemory) }
+        defer { unsafe { keel_buf_free(buffer) } }
+        unsafe { keel_buf_push_span(buffer, net_bytes_address(data), builtin.lossy_to[usize](size)) }
+        if unsafe { keel_buf_byte_len(buffer) } != builtin.lossy_to[usize](size) { return Err(NetErr.OutOfMemory) }
+        let payload = unsafe { ptr_load[String](keel_buf_take_text_value(buffer), 0) }
+        if byte_len(payload) != size { return Err(NetErr.OutOfMemory) }
+        let count = if loopback {
+            unsafe { keel_udp_send_to_loopback(fd, port, payload, size) }
+        } else {
+            unsafe { keel_udp_send_to_addr(fd, host, port, payload, size) }
+        }
+        if count < 0 { return Err(NetErr.IoFailed) }
+        return Ok(count)
+    }
+}
 
 // Owns the underlying UDP socket. Transfer ownership with `move` and release
 // it with `close`, either directly or from a `defer`. A socket that is dropped
@@ -27,10 +59,8 @@ impl UdpSocket {
         return Ok(UdpSocket { fd: fd, port: actual_port })
     }
 
-    pub fn send_to(self, host: String, port: i64, data: String) -> Result[i64, NetErr] {
-        let count = unsafe { keel_udp_send_to_addr(self.fd, host, port, data, byte_len(data)) }
-        if count < 0 { return Err(NetErr.IoFailed) }
-        return Ok(count)
+    pub fn send_to(self, host: String, port: i64, data: Bytes) -> Result[i64, NetErr] {
+        return udp_send(self.fd, host, port, data, false)
     }
 
     pub fn bind_loopback(port_hint: i64) -> Result[UdpSocket, NetErr] {
@@ -41,16 +71,23 @@ impl UdpSocket {
         return self.port
     }
 
-    pub fn send_to_loopback(self, port: i64, data: String) -> Result[i64, NetErr] {
-        let n = unsafe { keel_udp_send_to_loopback(self.fd, port, data, byte_len(data)) }
-        if n < 0 {
-            return Err(NetErr.IoFailed)
-        }
-        return Ok(n)
+    pub fn send_to_loopback(self, port: i64, data: Bytes) -> Result[i64, NetErr] {
+        return udp_send(self.fd, "127.0.0.1", port, data, true)
     }
 
-    pub fn recv_from(self, max_bytes: i64) -> String {
-        return unsafe { keel_udp_recv_from(self.fd, max_bytes) }
+    // Reads one datagram, including an empty datagram.
+    pub fn recv_from(self, max_bytes: i64) -> Result[Bytes, NetErr] {
+        if max_bytes <= 0 || max_bytes > 65535 { return Err(NetErr.FrameTooLarge) }
+        // Read a full UDP datagram before applying the caller's bound. This
+        // also avoids platform-specific errors on a truncated datagram.
+        let data = Bytes.with_capacity(65535) catch { return Err(NetErr.OutOfMemory) }
+        let count = unsafe { keel_tcp_recv_bytes(self.fd, net_bytes_address(data), 65535, 0) }
+        if count < 0 {
+            data.destroy()
+            return Err(NetErr.IoFailed)
+        }
+        data.set_len(if count < max_bytes { count } else { max_bytes })
+        return Ok(data)
     }
 
     pub fn close(move self) -> void { self.destroy() }

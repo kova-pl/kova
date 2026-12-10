@@ -9,6 +9,7 @@
 #include "keel/runtime/rt_collections.h"
 #include "keel/runtime/rt_internal.h"
 #include "rt_socket_internal.h"
+#include "rt_tls_config.h"
 
 #include <limits.h>
 #include <stdio.h>
@@ -21,14 +22,17 @@
 typedef HMODULE tls_module_t;
 typedef FARPROC tls_symbol_t;
 #define TLS_PATH_SEPARATOR "\\"
+#define TLS_CA_DIR_SEPARATOR ';'
 #define TLS_INET_PTON InetPtonA
 #else
 #include <arpa/inet.h>
+#include <dirent.h>
+#define TLS_PATH_SEPARATOR "/"
+#define TLS_CA_DIR_SEPARATOR ':'
 #if !defined(KEEL_TLS_STATIC_OPENSSL)
 #include <dlfcn.h>
 typedef void* tls_module_t;
 typedef void* tls_symbol_t;
-#define TLS_PATH_SEPARATOR "/"
 #endif
 #define TLS_INET_PTON inet_pton
 #endif
@@ -37,6 +41,7 @@ typedef void* tls_symbol_t;
 typedef struct ossl_init_settings_st OPENSSL_INIT_SETTINGS;
 typedef struct ssl_st SSL;
 typedef struct ssl_ctx_st SSL_CTX;
+typedef struct ssl_session_st SSL_SESSION;
 typedef struct ssl_method_st SSL_METHOD;
 typedef struct x509_st X509;
 typedef struct X509_name_st tls_x509_name_t;
@@ -56,10 +61,17 @@ enum {
     SSL_ERROR_ZERO_RETURN = 6,
     SSL_FILETYPE_PEM = 1,
     SSL_CTRL_MODE = 33,
+    SSL_CTRL_SET_SESS_CACHE_MODE = 44,
     SSL_CTRL_SET_TLSEXT_HOSTNAME = 55,
     SSL_CTRL_SET_VERIFY_CERT_STORE = 106,
     SSL_CTRL_SET_MIN_PROTO_VERSION = 123,
     SSL_MODE_ENABLE_PARTIAL_WRITE = 1,
+    SSL_SESS_CACHE_CLIENT = 1,
+    SSL_SESS_CACHE_SERVER = 2,
+    SSL_SESS_CACHE_NO_INTERNAL_STORE = 0x200,
+    OPENSSL_NPN_NEGOTIATED = 1,
+    SSL_TLSEXT_ERR_OK = 0,
+    SSL_TLSEXT_ERR_ALERT_FATAL = 2,
     /* ERR_PACK(ERR_LIB_SSL, 0, SSL_R_PEER_DID_NOT_RETURN_A_CERTIFICATE). */
     SSL_MISSING_PEER_CERT_ERROR = (20 << 23) | 199,
     X509_V_OK = 0,
@@ -81,16 +93,27 @@ enum {
     X(void, SSL_CTX_free, (SSL_CTX*)) \
     X(long, SSL_CTX_ctrl, (SSL_CTX*, int, long, void*)) \
     X(void, SSL_CTX_set_verify, (SSL_CTX*, int, int (*)(int, X509_STORE_CTX*))) \
-    X(int, SSL_CTX_set_default_verify_paths, (SSL_CTX*)) \
     X(int, SSL_CTX_load_verify_locations, (SSL_CTX*, const char*, const char*)) \
     X(int, SSL_CTX_use_certificate_chain_file, (SSL_CTX*, const char*)) \
     X(int, SSL_CTX_use_PrivateKey_file, (SSL_CTX*, const char*, int)) \
     X(int, SSL_CTX_check_private_key, (const SSL_CTX*)) \
     X(void, SSL_CTX_set_default_passwd_cb, (SSL_CTX*, int (*)(char*, int, int, void*))) \
     X(X509_STORE*, SSL_CTX_get_cert_store, (const SSL_CTX*)) \
+    X(int, SSL_CTX_set_session_id_context, (SSL_CTX*, const unsigned char*, unsigned int)) \
+    X(void, SSL_CTX_sess_set_new_cb, (SSL_CTX*, int (*)(SSL*, SSL_SESSION*))) \
+    X(int, SSL_CTX_set_alpn_protos, (SSL_CTX*, const unsigned char*, unsigned int)) \
+    X(void, SSL_CTX_set_alpn_select_cb, (SSL_CTX*, int (*)(SSL*, const unsigned char**, unsigned char*, const unsigned char*, unsigned int, void*), void*)) \
+    X(int, SSL_select_next_proto, (unsigned char**, unsigned char*, const unsigned char*, unsigned int, const unsigned char*, unsigned int)) \
     X(SSL*, SSL_new, (SSL_CTX*)) \
     X(void, SSL_free, (SSL*)) \
     X(void, SSL_set_bio, (SSL*, BIO*, BIO*)) \
+    X(BIO*, SSL_get_rbio, (const SSL*)) \
+    X(int, SSL_set_session, (SSL*, SSL_SESSION*)) \
+    X(int, SSL_session_reused, (const SSL*)) \
+    X(SSL_SESSION*, SSL_SESSION_dup, (const SSL_SESSION*)) \
+    X(int, SSL_SESSION_is_resumable, (const SSL_SESSION*)) \
+    X(void, SSL_SESSION_free, (SSL_SESSION*)) \
+    X(void, SSL_get0_alpn_selected, (const SSL*, const unsigned char**, unsigned int*)) \
     X(long, SSL_ctrl, (SSL*, int, long, void*)) \
     X(X509_VERIFY_PARAM*, SSL_get0_param, (SSL*)) \
     X(long, SSL_get_verify_result, (const SSL*)) \
@@ -104,6 +127,7 @@ enum {
 
 #define TLS_CRYPTO_SYMBOLS(X) \
     X(unsigned int, OPENSSL_version_major, (void)) \
+    X(int, OPENSSL_issetugid, (void)) \
     X(void, ERR_clear_error, (void)) \
     X(unsigned long, ERR_peek_last_error, (void)) \
     X(void, CRYPTO_free, (void*, const char*, int)) \
@@ -117,8 +141,14 @@ enum {
     X(void, X509_VERIFY_PARAM_set_hostflags, (X509_VERIFY_PARAM*, unsigned int)) \
     X(X509*, d2i_X509, (X509**, const unsigned char**, long)) \
     X(void, X509_free, (X509*)) \
+    X(unsigned long, X509_subject_name_hash, (X509*)) \
+    X(X509*, PEM_read_bio_X509_AUX, (BIO*, X509**, int (*)(char*, int, int, void*), void*)) \
     X(X509_STORE*, X509_STORE_new, (void)) \
     X(void, X509_STORE_free, (X509_STORE*)) \
+    X(const char*, X509_get_default_cert_file, (void)) \
+    X(const char*, X509_get_default_cert_file_env, (void)) \
+    X(const char*, X509_get_default_cert_dir, (void)) \
+    X(const char*, X509_get_default_cert_dir_env, (void)) \
     X(int, X509_STORE_load_file, (X509_STORE*, const char*)) \
     X(int, X509_STORE_add_cert, (X509_STORE*, X509*)) \
     X(int, BIO_get_new_index, (void)) \
@@ -128,6 +158,8 @@ enum {
     X(int, BIO_meth_set_write, (BIO_METHOD*, int (*)(BIO*, const char*, int))) \
     X(int, BIO_meth_set_ctrl, (BIO_METHOD*, long (*)(BIO*, int, long, void*))) \
     X(BIO*, BIO_new, (const BIO_METHOD*)) \
+    X(BIO*, BIO_new_file, (const char*, const char*)) \
+    X(int, BIO_free, (BIO*)) \
     X(void, BIO_set_init, (BIO*, int)) \
     X(void, BIO_set_data, (BIO*, void*)) \
     X(void*, BIO_get_data, (BIO*)) \
@@ -143,11 +175,47 @@ static struct {
 } tls;
 
 typedef struct {
+    const char* hostname;
+    const char* ca_file;
+    const char* cert_file;
+    const char* key_file;
+    const char* default_ca_file;
+    const char* default_ca_dirs;
+    int32_t minimum_version;
+    bool server;
+} tls_settings_t;
+
+typedef struct {
+    atomic_uint refs;
+    SSL_CTX* ctx;
+    tls_settings_t settings;
+    bool verify_peer;
+    unsigned int alpn_length;
+    keel_os_mutex_t session_gate;
+    SSL_SESSION* session;
+    uint16_t session_port;
+    unsigned char alpn[];
+} tls_config_t;
+
+typedef struct {
     int64_t fd;
     SSL* ssl;
+    tls_config_t* config;
+    uint16_t peer_port;
     bool peer_verified;
     bool failed;
 } tls_stream_t;
+
+enum { TLS_CACHE_CAPACITY = 16 };
+static const uint64_t tls_cache_ttl_ns = UINT64_C(60) * 1000000000;
+static struct {
+    tls_config_t* config;
+    uint64_t expires;
+} tls_cache[TLS_CACHE_CAPACITY];
+static keel_os_mutex_t tls_cache_gate;
+static bool tls_cache_available;
+static bool tls_cache_closed;
+static void tls_cache_clear(void);
 
 #if !defined(KEEL_TLS_STATIC_OPENSSL)
 static tls_module_t tls_open_in(const char* directory, const char* name) {
@@ -325,11 +393,18 @@ static void tls_initialize(void) {
 }
 #endif
 
+static void tls_initialize_backend(void) {
+    tls_initialize();
+    if (!tls.socket_method || !keel_os_mutex_init(&tls_cache_gate)) return;
+    tls_cache_available = atexit(tls_cache_clear) == 0;
+    if (!tls_cache_available) keel_os_mutex_destroy(&tls_cache_gate);
+}
+
 #if defined(_WIN32)
 static INIT_ONCE tls_once = INIT_ONCE_STATIC_INIT;
 static BOOL CALLBACK tls_init_once(PINIT_ONCE once, PVOID arg, PVOID* ctx) {
     (void)once; (void)arg; (void)ctx;
-    tls_initialize();
+    tls_initialize_backend();
     return TRUE;
 }
 #else
@@ -342,7 +417,7 @@ int32_t keel_tls_backend_status(void) {
 #if defined(_WIN32)
     if (!InitOnceExecuteOnce(&tls_once, tls_init_once, NULL, NULL)) return KEEL_TLS_BACKEND_UNAVAILABLE;
 #else
-    if (pthread_once(&tls_once, tls_initialize) != 0) return KEEL_TLS_BACKEND_UNAVAILABLE;
+    if (pthread_once(&tls_once, tls_initialize_backend) != 0) return KEEL_TLS_BACKEND_UNAVAILABLE;
 #endif
     return tls.socket_method ? KEEL_TLS_OK : KEEL_TLS_BACKEND_UNAVAILABLE;
 }
@@ -383,9 +458,84 @@ static bool tls_windows_roots(SSL_CTX* ctx) {
 }
 #endif
 
-static bool tls_trust(SSL_CTX* ctx, const char* ca_file) {
-    if (ca_file && ca_file[0]) return tls.SSL_CTX_load_verify_locations(ctx, ca_file, NULL) == 1;
-    bool loaded = tls.SSL_CTX_set_default_verify_paths(ctx) == 1;
+static bool tls_hash_cert_name(const char* name) {
+    if (strspn(name, "0123456789abcdef") != 8 || name[8] != '.') return false;
+    size_t digits = strspn(name + 9, "0123456789");
+    return digits && name[9 + digits] == '\0';
+}
+
+static int tls_no_password(char* buffer, int size, int writing, void* userdata) {
+    (void)buffer; (void)size; (void)writing; (void)userdata;
+    return 0; /* Keys are unencrypted PEM; never prompt on a carrier. */
+}
+
+static bool tls_load_ca_dir(X509_STORE* store, const char* dir, size_t length) {
+    /* Default CA directories contain OpenSSL subject-hash links. Load them
+     * now, since registering a directory lookup opens files during verify. */
+    char path[4096];
+    if (!length || length >= sizeof(path) - 2) return false;
+    memcpy(path, dir, length);
+    path[length++] = TLS_PATH_SEPARATOR[0];
+    char* filename = path + length;
+    bool loaded = false;
+#if defined(_WIN32)
+    strcpy(filename, "*");
+    WIN32_FIND_DATAA entry;
+    HANDLE search = FindFirstFileA(path, &entry);
+    if (search == INVALID_HANDLE_VALUE) return false;
+    do {
+        const char* name = entry.cFileName;
+#else
+    path[length - 1] = '\0';
+    DIR* search = opendir(path);
+    if (!search) return false;
+    path[length - 1] = TLS_PATH_SEPARATOR[0];
+    struct dirent* entry;
+    while ((entry = readdir(search)) != NULL) {
+        const char* name = entry->d_name;
+#endif
+        size_t size = strlen(name);
+        if (size >= sizeof(path) - length || !tls_hash_cert_name(name)) continue;
+        memcpy(filename, name, size + 1);
+        BIO* pem = tls.BIO_new_file(path, "r");
+        if (!pem) continue;
+        X509* cert = tls.PEM_read_bio_X509_AUX(pem, NULL, tls_no_password, NULL);
+        tls.BIO_free(pem);
+        if (!cert) continue;
+        if (tls.X509_subject_name_hash(cert) == strtoul(name, NULL, 16) &&
+            tls.X509_STORE_add_cert(store, cert) == 1) loaded = true;
+        tls.X509_free(cert);
+#if defined(_WIN32)
+    } while (FindNextFileA(search, &entry));
+    FindClose(search);
+#else
+    }
+    closedir(search);
+#endif
+    return loaded;
+}
+
+static void tls_default_trust_paths(tls_settings_t* settings) {
+    if (settings->server || settings->ca_file) return;
+    const bool privileged = tls.OPENSSL_issetugid() != 0;
+    const char* file = privileged ? NULL : getenv(tls.X509_get_default_cert_file_env());
+    const char* dirs = privileged ? NULL : getenv(tls.X509_get_default_cert_dir_env());
+    settings->default_ca_file = file ? file : tls.X509_get_default_cert_file();
+    settings->default_ca_dirs = dirs ? dirs : tls.X509_get_default_cert_dir();
+}
+
+static bool tls_trust(SSL_CTX* ctx, const tls_settings_t* settings) {
+    if (settings->ca_file) {
+        return tls.SSL_CTX_load_verify_locations(ctx, settings->ca_file, NULL) == 1;
+    }
+    bool loaded = tls.SSL_CTX_load_verify_locations(ctx, settings->default_ca_file, NULL) == 1;
+    const char* dirs = settings->default_ca_dirs;
+    X509_STORE* store = tls.SSL_CTX_get_cert_store(ctx);
+    for (const char* end; *dirs; dirs = end + 1) {
+        end = strchr(dirs, TLS_CA_DIR_SEPARATOR);
+        if (tls_load_ca_dir(store, dirs, end ? (size_t)(end - dirs) : strlen(dirs))) loaded = true;
+        if (!end) break;
+    }
 #if defined(__APPLE__)
     if (tls.SSL_CTX_load_verify_locations(ctx, "/etc/ssl/cert.pem", NULL) == 1) loaded = true;
 #elif defined(_WIN32)
@@ -416,11 +566,6 @@ static bool tls_verify_hostname(SSL* ssl, const char* hostname) {
         tls.SSL_ctrl(ssl, SSL_CTRL_SET_TLSEXT_HOSTNAME, 0, (void*)hostname) == 1;
 }
 
-static int tls_no_password(char* buffer, int size, int writing, void* userdata) {
-    (void)buffer; (void)size; (void)writing; (void)userdata;
-    return 0; /* Keys are unencrypted PEM; never prompt on a carrier. */
-}
-
 static keel_tls_status_t tls_ready(uint64_t deadline) {
     keel_cancel_state_t* cancel = keel_cancel_current();
     if (keel_cancel_is_canceled(cancel)) return KEEL_TLS_CANCELED;
@@ -444,21 +589,213 @@ static keel_tls_status_t tls_wait(const tls_stream_t* stream, int ssl_error, uin
     return KEEL_TLS_IO_FAILED;
 }
 
-static int64_t tls_handshake(int64_t fd, const char* hostname, const char* ca_file,
-                             const char* cert_file, const char* key_file,
-                             int32_t minimum_version, uint64_t deadline, bool server) {
-    keel_tls_status_t status = keel_tls_backend_status();
-    if (status != KEEL_TLS_OK) return status;
-    bool has_cert = cert_file != NULL;
-    bool has_key = key_file != NULL;
-    bool verify_peer = !server || ca_file != NULL;
-    if (fd < 0 || has_cert != has_key ||
-        (has_cert && !cert_file[0]) || (has_key && !key_file[0]) ||
-        (server ? (!has_cert || (ca_file && !ca_file[0])) : (!hostname || !hostname[0])) ||
-        (minimum_version != KEEL_TLS_VERSION_1_2 && minimum_version != KEEL_TLS_VERSION_1_3)) {
+static tls_config_t* tls_config_retain(tls_config_t* config) {
+    atomic_fetch_add_explicit(&config->refs, 1, memory_order_relaxed);
+    return config;
+}
+
+static void tls_config_release(tls_config_t* config) {
+    if (!config || atomic_fetch_sub_explicit(&config->refs, 1, memory_order_acq_rel) != 1) return;
+    tls.SSL_SESSION_free(config->session);
+    tls.SSL_CTX_free(config->ctx);
+    keel_os_mutex_destroy(&config->session_gate);
+    free(config);
+}
+
+static int tls_select_alpn(SSL* ssl, const unsigned char** out, unsigned char* out_length,
+                           const unsigned char* peer, unsigned int peer_length, void* arg) {
+    (void)ssl;
+    const tls_config_t* config = arg;
+    unsigned char* selected = NULL;
+    if (tls.SSL_select_next_proto(&selected, out_length, config->alpn, config->alpn_length,
+                                  peer, peer_length) != OPENSSL_NPN_NEGOTIATED) {
+        return SSL_TLSEXT_ERR_ALERT_FATAL;
+    }
+    *out = selected;
+    return SSL_TLSEXT_ERR_OK;
+}
+
+static int tls_save_session(SSL* ssl, SSL_SESSION* session) {
+    tls_stream_t* stream = tls.BIO_get_data(tls.SSL_get_rbio(ssl));
+    if (!stream->peer_port || tls.SSL_get_verify_result(ssl) != X509_V_OK ||
+        !tls.SSL_get0_peer_certificate(ssl)) return 0;
+    /* The original connection can still change its session on shutdown.
+     * Keep an independent ticket for the next connection. */
+    SSL_SESSION* ticket = tls.SSL_SESSION_dup(session);
+    if (!ticket) return 0;
+    tls_config_t* config = stream->config;
+    keel_os_mutex_lock(&config->session_gate);
+    SSL_SESSION* previous = config->session;
+    config->session = ticket;
+    config->session_port = stream->peer_port;
+    keel_os_mutex_unlock(&config->session_gate);
+    tls.SSL_SESSION_free(previous);
+    return 0;
+}
+
+static uint16_t tls_peer_port(int64_t fd) {
+    struct sockaddr_storage addr;
+    keel_socklen_t size = sizeof(addr);
+    if (getpeername((keel_socket_t)fd, (struct sockaddr*)&addr, &size) != 0) return 0;
+    if (addr.ss_family == AF_INET) return ((const struct sockaddr_in*)&addr)->sin_port;
+    if (addr.ss_family == AF_INET6) return ((const struct sockaddr_in6*)&addr)->sin6_port;
+    return 0;
+}
+
+static void tls_offer_session(tls_stream_t* stream) {
+    if (!stream->peer_port) return;
+    tls_config_t* config = stream->config;
+    keel_os_mutex_lock(&config->session_gate);
+    SSL_SESSION* session = NULL;
+    if (config->session_port == stream->peer_port) {
+        session = config->session;
+        config->session = NULL;
+    }
+    keel_os_mutex_unlock(&config->session_gate);
+    /* Consume tickets once, including when two connections race to resume. */
+    if (session && tls.SSL_SESSION_is_resumable(session)) {
+        (void)tls.SSL_set_session(stream->ssl, session);
+    }
+    tls.SSL_SESSION_free(session);
+}
+
+static bool tls_valid_settings(const tls_settings_t* settings) {
+    const char* cert_file = settings->cert_file;
+    const char* key_file = settings->key_file;
+    const char* ca_file = settings->ca_file;
+    return (cert_file != NULL) == (key_file != NULL) &&
+        (!cert_file || (cert_file[0] && key_file[0])) &&
+        (settings->server ? (cert_file && (!ca_file || ca_file[0]))
+                          : (settings->hostname && settings->hostname[0])) &&
+        (settings->minimum_version == KEEL_TLS_VERSION_1_2 ||
+         settings->minimum_version == KEEL_TLS_VERSION_1_3);
+}
+
+static int64_t tls_config_create(const tls_settings_t* settings, const char* alpn,
+                                 int64_t alpn_length) {
+    const char* cert_file = settings->cert_file;
+    const char* key_file = settings->key_file;
+    const char* ca_file = settings->ca_file;
+    const bool server = settings->server;
+    if (alpn_length < 0 || alpn_length > UINT16_MAX || (alpn_length && !alpn)) {
         return KEEL_TLS_BAD_CONFIG;
     }
-    status = tls_ready(deadline);
+    for (int64_t offset = 0; offset < alpn_length;) {
+        unsigned char length = (unsigned char)alpn[offset++];
+        if (!length || length > alpn_length - offset) return KEEL_TLS_BAD_CONFIG;
+        offset += length;
+    }
+
+    const char* strings[] = { settings->hostname, ca_file, cert_file, key_file,
+                              settings->default_ca_file, settings->default_ca_dirs };
+    size_t sizes[sizeof(strings) / sizeof(*strings)];
+    size_t total = sizeof(tls_config_t) + (size_t)alpn_length;
+    for (size_t i = 0; i < sizeof(strings) / sizeof(*strings); ++i) {
+        sizes[i] = strings[i] ? strlen(strings[i]) + 1 : 0;
+        if (sizes[i] > SIZE_MAX - total) return KEEL_TLS_IO_FAILED;
+        total += sizes[i];
+    }
+    tls_config_t* config = calloc(1, total);
+    if (!config) return KEEL_TLS_IO_FAILED;
+    if (!keel_os_mutex_init(&config->session_gate)) {
+        free(config);
+        return KEEL_TLS_IO_FAILED;
+    }
+    atomic_init(&config->refs, 1);
+    config->settings = *settings;
+    config->verify_peer = !server || ca_file != NULL;
+    config->alpn_length = (unsigned int)alpn_length;
+    if (alpn_length) memcpy(config->alpn, alpn, (size_t)alpn_length);
+    char* storage = (char*)config->alpn + alpn_length;
+    const char** destinations[] = { &config->settings.hostname, &config->settings.ca_file,
+                                    &config->settings.cert_file, &config->settings.key_file,
+                                    &config->settings.default_ca_file, &config->settings.default_ca_dirs };
+    for (size_t i = 0; i < sizeof(strings) / sizeof(*strings); ++i) {
+        if (!sizes[i]) continue;
+        memcpy(storage, strings[i], sizes[i]);
+        *destinations[i] = storage;
+        storage += sizes[i];
+    }
+
+    tls.ERR_clear_error();
+    SSL_CTX* ctx = tls.SSL_CTX_new(server ? tls.TLS_server_method() : tls.TLS_client_method());
+    config->ctx = ctx;
+    if (!ctx || tls.SSL_CTX_ctrl(ctx, SSL_CTRL_SET_MIN_PROTO_VERSION, settings->minimum_version, NULL) != 1) {
+        goto fail;
+    }
+    tls.SSL_CTX_ctrl(ctx, SSL_CTRL_MODE, SSL_MODE_ENABLE_PARTIAL_WRITE, NULL);
+    if (cert_file) {
+        tls.SSL_CTX_set_default_passwd_cb(ctx, tls_no_password);
+        if (tls.SSL_CTX_use_certificate_chain_file(ctx, cert_file) != 1 ||
+            tls.SSL_CTX_use_PrivateKey_file(ctx, key_file, SSL_FILETYPE_PEM) != 1 ||
+            tls.SSL_CTX_check_private_key(ctx) != 1) goto fail;
+    }
+    if (config->verify_peer) {
+        bool loaded = server ? tls_trust_client_certificates(ctx, ca_file) : tls_trust(ctx, settings);
+        if (!loaded) goto fail;
+        tls.SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER | (server ? SSL_VERIFY_FAIL_IF_NO_PEER_CERT : 0), NULL);
+    }
+    if (server) {
+        static const unsigned char session_id_context[] = "keel-tls";
+        if (!tls.SSL_CTX_set_session_id_context(ctx, session_id_context, sizeof(session_id_context) - 1)) {
+            goto fail;
+        }
+        tls.SSL_CTX_ctrl(ctx, SSL_CTRL_SET_SESS_CACHE_MODE, SSL_SESS_CACHE_SERVER, NULL);
+        if (alpn_length) tls.SSL_CTX_set_alpn_select_cb(ctx, tls_select_alpn, config);
+    } else {
+        tls.SSL_CTX_ctrl(ctx, SSL_CTRL_SET_SESS_CACHE_MODE,
+                         SSL_SESS_CACHE_CLIENT | SSL_SESS_CACHE_NO_INTERNAL_STORE, NULL);
+        tls.SSL_CTX_sess_set_new_cb(ctx, tls_save_session);
+        if (alpn_length && tls.SSL_CTX_set_alpn_protos(ctx, config->alpn, config->alpn_length) != 0) {
+            goto fail;
+        }
+    }
+    tls.ERR_clear_error();
+    return (int64_t)(intptr_t)config;
+fail:
+    tls_config_release(config);
+    tls.ERR_clear_error();
+    return KEEL_TLS_BAD_CONFIG;
+}
+
+static int64_t tls_prepare_config(tls_settings_t settings, int64_t alpn) {
+    keel_tls_status_t status = keel_tls_backend_status();
+    if (status != KEEL_TLS_OK) return status;
+    if (!tls_valid_settings(&settings)) return KEEL_TLS_BAD_CONFIG;
+    tls_default_trust_paths(&settings);
+    return tls_config_create(&settings, alpn ? keel_bytes_data(alpn) : NULL, alpn ? keel_bytes_len(alpn) : 0);
+}
+
+int64_t keel_tls_client_config_create(const char* hostname, const char* ca_file,
+                                      const char* cert_file, const char* key_file,
+                                      int32_t minimum_version, int64_t alpn) {
+    return tls_prepare_config((tls_settings_t){
+        .hostname = hostname, .ca_file = ca_file && ca_file[0] ? ca_file : NULL,
+        .cert_file = cert_file && cert_file[0] ? cert_file : NULL,
+        .key_file = key_file && key_file[0] ? key_file : NULL, .minimum_version = minimum_version,
+    }, alpn);
+}
+
+int64_t keel_tls_server_config_create(const char* cert_file, const char* key_file,
+                                      const char* client_ca_file, int32_t minimum_version,
+                                      int64_t alpn) {
+    return tls_prepare_config((tls_settings_t){
+        .ca_file = client_ca_file && client_ca_file[0] ? client_ca_file : NULL,
+        .cert_file = cert_file, .key_file = key_file, .minimum_version = minimum_version, .server = true,
+    }, alpn);
+}
+
+void keel_tls_config_retain(int64_t handle) {
+    if (handle > 0) tls_config_retain((tls_config_t*)(intptr_t)handle);
+}
+
+void keel_tls_config_release(int64_t handle) {
+    if (handle > 0) tls_config_release((tls_config_t*)(intptr_t)handle);
+}
+
+static int64_t tls_handshake(int64_t fd, tls_config_t* config, uint64_t deadline, bool server) {
+    if (fd < 0 || !config || config->settings.server != server) return KEEL_TLS_BAD_CONFIG;
+    keel_tls_status_t status = tls_ready(deadline);
     if (status != KEEL_TLS_OK) return status;
     keel_socket_t socket = (keel_socket_t)fd;
     if (!keel_default_reactor() || !socket_nonblocking(socket) || !socket_disable_sigpipe(socket)) {
@@ -468,30 +805,22 @@ static int64_t tls_handshake(int64_t fd, const char* hostname, const char* ca_fi
     tls_stream_t* stream = calloc(1, sizeof(*stream));
     if (!stream) return KEEL_TLS_IO_FAILED;
     stream->fd = fd;
-    tls.ERR_clear_error();
-    SSL_CTX* ctx = tls.SSL_CTX_new(server ? tls.TLS_server_method() : tls.TLS_client_method());
+    stream->config = tls_config_retain(config);
+    const bool verify_peer = config->verify_peer;
     status = KEEL_TLS_BAD_CONFIG;
-    if (!ctx || tls.SSL_CTX_ctrl(ctx, SSL_CTRL_SET_MIN_PROTO_VERSION, minimum_version, NULL) != 1) goto fail;
-    tls.SSL_CTX_ctrl(ctx, SSL_CTRL_MODE, SSL_MODE_ENABLE_PARTIAL_WRITE, NULL);
-    if (has_cert) {
-        tls.SSL_CTX_set_default_passwd_cb(ctx, tls_no_password);
-        if (tls.SSL_CTX_use_certificate_chain_file(ctx, cert_file) != 1 ||
-            tls.SSL_CTX_use_PrivateKey_file(ctx, key_file, SSL_FILETYPE_PEM) != 1 ||
-            tls.SSL_CTX_check_private_key(ctx) != 1) goto fail;
-    }
-    if (verify_peer) {
-        bool loaded = server ? tls_trust_client_certificates(ctx, ca_file) : tls_trust(ctx, ca_file);
-        if (!loaded) goto fail;
-        int mode = SSL_VERIFY_PEER | (server ? SSL_VERIFY_FAIL_IF_NO_PEER_CERT : 0);
-        tls.SSL_CTX_set_verify(ctx, mode, NULL);
-    }
-    stream->ssl = tls.SSL_new(ctx);
-    if (!stream->ssl || (!server && !tls_verify_hostname(stream->ssl, hostname))) goto fail;
+    tls.ERR_clear_error();
+    stream->ssl = tls.SSL_new(config->ctx);
+    if (!stream->ssl ||
+        (!server && !tls_verify_hostname(stream->ssl, config->settings.hostname))) goto fail;
     BIO* bio = tls.BIO_new(tls.socket_method);
     if (!bio) goto fail;
     tls.BIO_set_data(bio, stream);
     tls.BIO_set_init(bio, 1);
     tls.SSL_set_bio(stream->ssl, bio, bio);
+    if (!server) {
+        stream->peer_port = tls_peer_port(fd);
+        tls_offer_session(stream);
+    }
 
     for (;;) {
         status = tls_ready(deadline);
@@ -505,7 +834,6 @@ static int64_t tls_handshake(int64_t fd, const char* hostname, const char* ca_fi
                 break;
             }
             stream->peer_verified = verify_peer;
-            tls.SSL_CTX_free(ctx);
             return (int64_t)(intptr_t)stream;
         }
         int error = tls.SSL_get_error(stream->ssl, result);
@@ -532,10 +860,140 @@ fail:
         }
     }
     if (stream->ssl) tls.SSL_free(stream->ssl);
-    if (ctx) tls.SSL_CTX_free(ctx);
+    tls_config_release(stream->config);
     free(stream);
     tls.ERR_clear_error();
     return status;
+}
+
+int64_t keel_tls_connect_config(int64_t fd, int64_t config, uint64_t deadline) {
+    if (config <= 0) return KEEL_TLS_BAD_CONFIG;
+    return tls_handshake(fd, (tls_config_t*)(intptr_t)config, deadline, false);
+}
+
+int64_t keel_tls_accept_config(int64_t fd, int64_t config, uint64_t deadline) {
+    if (config <= 0) return KEEL_TLS_BAD_CONFIG;
+    return tls_handshake(fd, (tls_config_t*)(intptr_t)config, deadline, true);
+}
+
+int32_t keel_tls_session_reused(int64_t handle) {
+    if (handle <= 0) return KEEL_TLS_BAD_CONFIG;
+    const tls_stream_t* stream = (const tls_stream_t*)(intptr_t)handle;
+    return tls.SSL_session_reused(stream->ssl);
+}
+
+int64_t keel_tls_selected_alpn(int64_t handle, char* output, int64_t capacity) {
+    if (handle <= 0 || capacity < 0 || (!output && capacity)) return KEEL_TLS_BAD_CONFIG;
+    const tls_stream_t* stream = (const tls_stream_t*)(intptr_t)handle;
+    const unsigned char* protocol;
+    unsigned int length;
+    tls.SSL_get0_alpn_selected(stream->ssl, &protocol, &length);
+    if (output && capacity < length) return KEEL_TLS_BAD_CONFIG;
+    if (output && length) memcpy(output, protocol, length);
+    return length;
+}
+
+static void tls_cache_clear(void) {
+    tls_config_t* configs[TLS_CACHE_CAPACITY];
+    keel_os_mutex_lock(&tls_cache_gate);
+    tls_cache_closed = true;
+    for (size_t i = 0; i < TLS_CACHE_CAPACITY; ++i) {
+        configs[i] = tls_cache[i].config;
+        tls_cache[i].config = NULL;
+    }
+    keel_os_mutex_unlock(&tls_cache_gate);
+    for (size_t i = 0; i < TLS_CACHE_CAPACITY; ++i) tls_config_release(configs[i]);
+}
+
+static bool tls_same_text(const char* left, const char* right) {
+    return left == right || (left && right && strcmp(left, right) == 0);
+}
+
+static bool tls_same_settings(const tls_settings_t* left, const tls_settings_t* right) {
+    return left->server == right->server && left->minimum_version == right->minimum_version &&
+        tls_same_text(left->hostname, right->hostname) && tls_same_text(left->ca_file, right->ca_file) &&
+        tls_same_text(left->cert_file, right->cert_file) && tls_same_text(left->key_file, right->key_file) &&
+        tls_same_text(left->default_ca_file, right->default_ca_file) &&
+        tls_same_text(left->default_ca_dirs, right->default_ca_dirs);
+}
+
+static bool tls_path_cacheable(const char* path, size_t length) {
+    if (!length) return true;
+#if defined(_WIN32)
+    /* Drive-relative and root-relative paths depend on the working directory. */
+    return length >= 3 && strchr("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz", path[0]) &&
+           path[1] == ':' && (path[2] == '/' || path[2] == '\\');
+#else
+    return path[0] == '/';
+#endif
+}
+
+static bool tls_settings_cacheable(const tls_settings_t* settings) {
+    const char* files[] = { settings->cert_file, settings->key_file, settings->ca_file,
+                            settings->default_ca_file };
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); ++i) {
+        if (files[i] && !tls_path_cacheable(files[i], strlen(files[i]))) return false;
+    }
+    const char* dir = settings->default_ca_dirs;
+    while (dir && *dir) {
+        const char* end = strchr(dir, TLS_CA_DIR_SEPARATOR);
+        if (!tls_path_cacheable(dir, end ? (size_t)(end - dir) : strlen(dir))) return false;
+        dir = end ? end + 1 : NULL;
+    }
+    return true;
+}
+
+/* A cache reference is separate from the caller and stream references.
+ * Expired credentials are rebuilt on demand. Construction can race without
+ * holding the cache gate across filesystem access or OpenSSL calls. */
+static tls_config_t* tls_cache_get(const tls_settings_t* settings, tls_config_t* candidate) {
+    tls_config_t* chosen = NULL;
+    tls_config_t* evicted = NULL;
+    const uint64_t now = keel_monotonic_now_ns();
+    keel_os_mutex_lock(&tls_cache_gate);
+    if (!tls_cache_closed) {
+        size_t oldest = 0;
+        for (size_t i = 0; i < TLS_CACHE_CAPACITY; ++i) {
+            if (tls_cache[i].expires < tls_cache[oldest].expires) oldest = i;
+            if (tls_cache[i].config && tls_cache[i].expires > now &&
+                tls_same_settings(settings, &tls_cache[i].config->settings)) {
+                chosen = tls_config_retain(tls_cache[i].config);
+                break;
+            }
+        }
+        if (!chosen && candidate) {
+            evicted = tls_cache[oldest].config;
+            tls_cache[oldest].config = tls_config_retain(candidate);
+            tls_cache[oldest].expires = now + tls_cache_ttl_ns;
+        }
+    }
+    keel_os_mutex_unlock(&tls_cache_gate);
+    tls_config_release(evicted);
+    return chosen;
+}
+
+static int64_t tls_legacy_handshake(int64_t fd, tls_settings_t settings, uint64_t deadline) {
+    keel_tls_status_t status = keel_tls_backend_status();
+    if (status != KEEL_TLS_OK) return status;
+    if (fd < 0 || !tls_valid_settings(&settings)) return KEEL_TLS_BAD_CONFIG;
+    status = tls_ready(deadline);
+    if (status != KEEL_TLS_OK) return status;
+    tls_default_trust_paths(&settings);
+    const bool cacheable = tls_cache_available && tls_settings_cacheable(&settings);
+    tls_config_t* config = cacheable ? tls_cache_get(&settings, NULL) : NULL;
+    if (!config) {
+        int64_t built = tls_config_create(&settings, NULL, 0);
+        if (built < 0) return built;
+        config = (tls_config_t*)(intptr_t)built;
+        tls_config_t* existing = cacheable ? tls_cache_get(&settings, config) : NULL;
+        if (existing) {
+            tls_config_release(config);
+            config = existing;
+        }
+    }
+    int64_t result = tls_handshake(fd, config, deadline, settings.server);
+    tls_config_release(config);
+    return result;
 }
 
 int64_t keel_tls_connect_fd(int64_t fd, const char* hostname, const char* ca_file, uint64_t deadline_ns) {
@@ -549,13 +1007,19 @@ int64_t keel_tls_accept_fd(int64_t fd, const char* cert_file, const char* key_fi
 int64_t keel_tls_connect_fd_ex(int64_t fd, const char* hostname, const char* ca_file,
                                const char* cert_file, const char* key_file,
                                int32_t minimum_version, uint64_t deadline_ns) {
-    return tls_handshake(fd, hostname, ca_file, cert_file, key_file, minimum_version, deadline_ns, false);
+    return tls_legacy_handshake(fd, (tls_settings_t){
+        .hostname = hostname, .ca_file = ca_file && ca_file[0] ? ca_file : NULL,
+        .cert_file = cert_file, .key_file = key_file, .minimum_version = minimum_version,
+    }, deadline_ns);
 }
 
 int64_t keel_tls_accept_fd_ex(int64_t fd, const char* cert_file, const char* key_file,
                               const char* client_ca_file, int32_t minimum_version,
                               uint64_t deadline_ns) {
-    return tls_handshake(fd, NULL, client_ca_file, cert_file, key_file, minimum_version, deadline_ns, true);
+    return tls_legacy_handshake(fd, (tls_settings_t){
+        .ca_file = client_ca_file, .cert_file = cert_file, .key_file = key_file,
+        .minimum_version = minimum_version, .server = true,
+    }, deadline_ns);
 }
 
 int64_t keel_tls_peer_cn(int64_t handle, char* output, int64_t capacity) {
@@ -660,6 +1124,7 @@ int32_t keel_tls_close(int64_t handle, uint64_t deadline) {
         if (status != KEEL_TLS_OK) break;
     }
     tls.SSL_free(stream->ssl);
+    tls_config_release(stream->config);
     keel_tcp_close(stream->fd);
     free(stream);
     tls.ERR_clear_error();

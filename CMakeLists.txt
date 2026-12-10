@@ -2337,6 +2337,12 @@ foreach(_fixture IN ITEMS std_sql_real_demo std_sql_comprehensive)
     set_tests_properties(kova_${_fixture} PROPERTIES TIMEOUT 120
         ENVIRONMENT "KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}")
 endforeach()
+keel_source_path(_keel_http_backend_service_demo "${CMAKE_CURRENT_SOURCE_DIR}/examples/backend_service/main")
+add_test(NAME kova_http_backend_service_demo COMMAND "${_keel_public_exe}" run
+    "${_keel_http_backend_service_demo}" --sanitize=mem)
+set_tests_properties(kova_http_backend_service_demo PROPERTIES TIMEOUT 120
+    ENVIRONMENT "KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    PASS_REGULAR_EXPRESSION "Order API PASS")
 add_test(NAME kova_std_sql_compile_fail
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stage1_v044.py"
             "${_keel_public_exe}" sql-compile-fail)
