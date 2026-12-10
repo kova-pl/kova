@@ -379,35 +379,37 @@ static inline void flight_publish_wait(uint16_t kind, keel_wait_identity_t id) {
  * waiter clears every edge for the resource on release. */
 static void flight_update_lock_edges(flight_writer_t* writer, const void* lock,
                                      keel_obs_shm_lock_edge_t edge) {
-    if (!flight_try_fatal()) return;
-    if (!atomic_flag_test_and_set_explicit(&flight_process_fatal_busy, memory_order_acquire)) {
-        keel_obs_shm_header_t* hdr = writer->handle->hdr;
-        uint64_t seq = atomic_load_explicit(&hdr->seqlock, memory_order_relaxed);
-        atomic_store_explicit(&hdr->seqlock, seq + 1u, memory_order_relaxed);
-        atomic_thread_fence(memory_order_release);
-        uint32_t i = 0;
-        if (edge.owner_task_id_gen) {
-            while (i < hdr->lock_edge_count && hdr->lock_edges[i].waiter_task_id_gen != edge.waiter_task_id_gen) ++i;
-            if (i < KEEL_OBS_MAX_LOCK_EDGES) {
-                hdr->lock_edges[i] = edge;
-                writer->edge_locks[i] = lock;
-                if (i == hdr->lock_edge_count) ++hdr->lock_edge_count;
-            }
-        } else {
-            while (i < hdr->lock_edge_count) {
-                if (writer->edge_locks[i] == lock && (!edge.waiter_task_id_gen ||
-                    hdr->lock_edges[i].waiter_task_id_gen == edge.waiter_task_id_gen)) {
-                    uint32_t last = --hdr->lock_edge_count;
-                    hdr->lock_edges[i] = hdr->lock_edges[last];
-                    writer->edge_locks[i] = writer->edge_locks[last];
-                } else {
-                    ++i;
-                }
+    // Unlike ring events, edge updates cannot be dropped: retirement and
+    // release finish after this call and cannot retry a stale dependency.
+    // Fatal publishers only try these guards and never acquire flight_lock.
+    while (!flight_try_fatal()) sched_yield();
+    while (atomic_flag_test_and_set_explicit(&flight_process_fatal_busy, memory_order_acquire)) sched_yield();
+    keel_obs_shm_header_t* hdr = writer->handle->hdr;
+    uint64_t seq = atomic_load_explicit(&hdr->seqlock, memory_order_relaxed);
+    atomic_store_explicit(&hdr->seqlock, seq + 1u, memory_order_relaxed);
+    atomic_thread_fence(memory_order_release);
+    uint32_t i = 0;
+    if (edge.owner_task_id_gen) {
+        while (i < hdr->lock_edge_count && hdr->lock_edges[i].waiter_task_id_gen != edge.waiter_task_id_gen) ++i;
+        if (i < KEEL_OBS_MAX_LOCK_EDGES) {
+            hdr->lock_edges[i] = edge;
+            writer->edge_locks[i] = lock;
+            if (i == hdr->lock_edge_count) ++hdr->lock_edge_count;
+        }
+    } else {
+        while (i < hdr->lock_edge_count) {
+            if (writer->edge_locks[i] == lock && (!edge.waiter_task_id_gen ||
+                hdr->lock_edges[i].waiter_task_id_gen == edge.waiter_task_id_gen)) {
+                uint32_t last = --hdr->lock_edge_count;
+                hdr->lock_edges[i] = hdr->lock_edges[last];
+                writer->edge_locks[i] = writer->edge_locks[last];
+            } else {
+                ++i;
             }
         }
-        atomic_store_explicit(&hdr->seqlock, seq + 2u, memory_order_release);
-        atomic_flag_clear_explicit(&flight_process_fatal_busy, memory_order_release);
     }
+    atomic_store_explicit(&hdr->seqlock, seq + 2u, memory_order_release);
+    atomic_flag_clear_explicit(&flight_process_fatal_busy, memory_order_release);
     flight_release_fatal();
 }
 

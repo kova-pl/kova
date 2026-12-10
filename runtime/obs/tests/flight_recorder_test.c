@@ -3,8 +3,17 @@
 #include <assert.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
+#include <stdbool.h>
 
 static unsigned recorder_lock_attempts;
+static atomic_bool fatal_guard_contended;
+
+static bool observe_fatal_guard(volatile atomic_flag* flag, memory_order order) {
+    bool busy = atomic_flag_test_and_set_explicit(flag, order);
+    if (busy) atomic_store_explicit(&fatal_guard_contended, true, memory_order_release);
+    return busy;
+}
 
 static int count_recorder_trylock(pthread_mutex_t* mutex) {
     ++recorder_lock_attempts;
@@ -12,8 +21,11 @@ static int count_recorder_trylock(pthread_mutex_t* mutex) {
 }
 
 #define pthread_mutex_trylock count_recorder_trylock
+#undef atomic_flag_test_and_set_explicit
+#define atomic_flag_test_and_set_explicit observe_fatal_guard
 #include "../flight_recorder.inc"
 #undef pthread_mutex_trylock
+#undef atomic_flag_test_and_set_explicit
 
 static void test_wait_recorder_lock(void) {
     keel_obs_shm_oob_handle_t handle;
@@ -117,6 +129,62 @@ static void test_fatal_during_secondary_close(keel_obs_shm_header_t* mapping) {
     assert(sigaction(SIGABRT, &previous, NULL) == 0);
 }
 
+typedef struct {
+    const void* lock;
+    keel_flight_mutex_action_t action;
+} edge_removal_t;
+
+static void* remove_mutex_edges(void* arg) {
+    edge_removal_t* removal = arg;
+    keel_obs_flight_comutex(removal->lock, 2, removal->action);
+    return NULL;
+}
+
+static void test_edge_removal_during_fatal(keel_obs_shm_header_t* mapping) {
+    const unsigned char locks[2] = {0};
+    atomic_flag* guards[] = {&flight_fatal_busy, &flight_process_fatal_busy};
+    const keel_flight_mutex_action_t actions[] = {KEEL_FLIGHT_MUTEX_RETIRE, KEEL_FLIGHT_MUTEX_RELEASE};
+    for (unsigned guard = 0; guard < 2; ++guard) {
+        for (unsigned action = 0; action < 2; ++action) {
+            keel_obs_flight_comutex(&locks[0], 1, KEEL_FLIGHT_MUTEX_ACQUIRE);
+            keel_obs_flight_comutex(&locks[0], 2, KEEL_FLIGHT_MUTEX_WAIT);
+            keel_obs_flight_comutex(&locks[0], 3, KEEL_FLIGHT_MUTEX_WAIT);
+            keel_obs_flight_comutex(&locks[1], 4, KEEL_FLIGHT_MUTEX_ACQUIRE);
+            keel_obs_flight_comutex(&locks[1], 5, KEEL_FLIGHT_MUTEX_WAIT);
+            assert(mapping->lock_edge_count == 3);
+
+            assert(!observe_fatal_guard(guards[guard], memory_order_acquire));
+            atomic_store_explicit(&fatal_guard_contended, false, memory_order_relaxed);
+            edge_removal_t removal = {.lock = &locks[0], .action = actions[action]};
+            pthread_t remover;
+            assert(pthread_create(&remover, NULL, remove_mutex_edges, &removal) == 0);
+            // Wait until removal actually attempts the held fatal guard. The
+            // old best-effort path drops the update after this failed attempt.
+            for (unsigned i = 0; i < 1000 && !atomic_load_explicit(&fatal_guard_contended, memory_order_acquire); ++i)
+                usleep(1000);
+            assert(atomic_load_explicit(&fatal_guard_contended, memory_order_acquire));
+            flight_publish_fatal(mapping, (keel_obs_shm_fatal_v1_t){.site_id = 97});
+            atomic_flag_clear_explicit(guards[guard], memory_order_release);
+            assert(pthread_join(remover, NULL) == 0);
+
+            assert(mapping->lock_edge_count == (action == 0 ? 2u : 1u));
+            bool other_waiter = false;
+            for (unsigned i = 0; i < mapping->lock_edge_count; ++i) {
+                uint64_t waiter = mapping->lock_edges[i].waiter_task_id_gen;
+                assert(waiter == 5 || (action == 0 && waiter == 3));
+                if (waiter == 5) other_waiter = true;
+            }
+            assert(other_waiter);
+            keel_obs_shm_fatal_v1_t fatal;
+            assert(keel_flight_read_fatal(mapping, &fatal) && fatal.valid && fatal.site_id == 97);
+            assert(!(atomic_load_explicit(&mapping->seqlock, memory_order_acquire) & 1u));
+            keel_obs_flight_comutex(&locks[0], 1, KEEL_FLIGHT_MUTEX_RELEASE);
+            keel_obs_flight_comutex(&locks[1], 4, KEEL_FLIGHT_MUTEX_RELEASE);
+            assert(mapping->lock_edge_count == 0);
+        }
+    }
+}
+
 static void test_process_recorder(const char* dir, const char* path) {
     assert(unsetenv("KEEL_OBS_FLIGHT_RECORDER") == 0);
     keel_obs_flight_start();
@@ -125,6 +193,7 @@ static void test_process_recorder(const char* dir, const char* path) {
     const int fd = process_flight.fd;
     assert(fd >= 0);
     test_fatal_during_secondary_close(mapping);
+    test_edge_removal_during_fatal(mapping);
     flight_start_watchdog(mapping);
     const int wake = flight_watchdog_wake;
     assert(wake >= 0);
