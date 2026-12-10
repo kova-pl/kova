@@ -5,7 +5,9 @@
 #endif
 
 #include "keel/runtime/rt_http_tls.h"
+#include "keel/runtime/rt_collections.h"
 #include "keel/runtime/rt_tls_dyn.h"
+#include "../../runtime/native/rt_tls_config.h"
 
 #include <stdbool.h>
 #include <stdio.h>
@@ -826,6 +828,84 @@ static void test_idle_https_shutdown(const certs_t* certs) {
     keel_http_shutdown_close(stop);
 }
 
+typedef struct {
+    int64_t fd;
+    int64_t config;
+    uint64_t deadline;
+    int64_t stream;
+} prepared_accept_t;
+
+static void accept_prepared(void* arg) {
+    prepared_accept_t* accept = arg;
+    accept->stream = keel_tls_accept_config(accept->fd, accept->config, accept->deadline);
+}
+
+static void expect_alpn(int64_t stream) {
+    char protocol[2];
+    require(keel_tls_selected_alpn(stream, NULL, 0) == sizeof(protocol), "query negotiated ALPN size");
+    require(keel_tls_selected_alpn(stream, protocol, sizeof(protocol)) == sizeof(protocol) &&
+            memcmp(protocol, "h2", sizeof(protocol)) == 0, "negotiate server-preferred ALPN");
+}
+
+static void test_prepared_tls(const certs_t* certs) {
+    const char protocols[] = "\x02" "h2" "\x08" "http/1.1";
+    const char offered[] = "\x08" "http/1.1" "\x02" "h2";
+    const int64_t alpn = keel_bytes_create_owned(sizeof(protocols) - 1);
+    require(alpn > 0, "allocate ALPN list");
+    memcpy(keel_bytes_data(alpn), protocols, sizeof(protocols) - 1);
+    keel_bytes_commit(alpn, sizeof(protocols) - 2);
+    require(keel_tls_server_config_create(certs->cert, certs->key, NULL, KEEL_TLS_VERSION_1_3,
+                                           alpn) == KEEL_TLS_BAD_CONFIG, "reject truncated ALPN list");
+    keel_bytes_commit(alpn, sizeof(protocols) - 1);
+    const int64_t server = keel_tls_server_config_create(certs->cert, certs->key, NULL,
+                                                          KEEL_TLS_VERSION_1_3, alpn);
+    require(server > 0, "retry server config with valid ALPN");
+    memcpy(keel_bytes_data(alpn), offered, sizeof(offered) - 1);
+    const int64_t client = keel_tls_client_config_create("localhost", certs->ca, NULL, NULL,
+                                                          KEEL_TLS_VERSION_1_3, alpn);
+    require(client > 0, "prepare verified client config");
+    keel_bytes_destroy(alpn);
+    require(remove(certs->cert) == 0 && remove(certs->key) == 0 && remove(certs->ca) == 0,
+            "unlink credentials and trust fixture before opening connections");
+    require(keel_tls_server_config_create(certs->cert, certs->key, NULL, KEEL_TLS_VERSION_1_3, 0)
+                == KEEL_TLS_BAD_CONFIG,
+            "fresh server config still requires credentials");
+    require(keel_tls_client_config_create("localhost", certs->ca, NULL, NULL, KEEL_TLS_VERSION_1_3, 0)
+                == KEEL_TLS_BAD_CONFIG,
+            "fresh verified client config still requires its CA");
+
+    const int64_t listener = open_socket(keel_tcp_listen_loopback(0));
+    const int64_t port = keel_tcp_local_port(listener);
+    keel_tls_config_retain(server);
+    keel_tls_config_release(server);
+    for (int connection = 0; connection < 3; ++connection) {
+        const int64_t fd = open_socket(keel_tcp_connect_loopback(port));
+        const uint64_t deadline = keel_monotonic_now_ns() + 5 * second;
+        prepared_accept_t accept = { open_socket(keel_tcp_accept(listener)), server, deadline, 0 };
+        worker_t worker;
+        start_worker(&worker, accept_prepared, &accept);
+        int64_t stream = keel_tls_connect_config(fd, client, deadline);
+        join_worker(&worker);
+        require(stream > 0 && accept.stream > 0, "handshake using prepared TLS contexts");
+        require(keel_tls_session_reused(stream) == (connection != 0) &&
+                keel_tls_session_reused(accept.stream) == (connection != 0), "resume the TLS 1.3 session");
+        if (connection == 2) {
+            keel_tls_config_release(server);
+            keel_tls_config_release(client);
+        }
+        expect_alpn(stream);
+        expect_alpn(accept.stream);
+        /* Reading an application record processes the preceding TLS 1.3 tickets. */
+        char payload = 0;
+        require(keel_tls_write(accept.stream, "x", 1, deadline) == 1 &&
+                keel_tls_read(stream, &payload, 1, deadline) == 1 && payload == 'x',
+                "exchange application data after handshake and process session tickets");
+        require(keel_tls_close(stream, deadline) == KEEL_TLS_OK, "shut down prepared client");
+        require(keel_tls_close(accept.stream, deadline) == KEEL_TLS_OK, "shut down prepared server");
+    }
+    keel_tcp_close(listener);
+}
+
 int main(void) {
     test_pipelined(chunked);
     test_fragmented_pipeline();
@@ -856,6 +936,7 @@ int main(void) {
         test_https(&certs, "localhost", certs.other, false);
         test_https(&certs, "wrong.localhost", certs.ca, false);
         test_idle_https_shutdown(&certs);
+        test_prepared_tls(&certs);
     } else {
         puts("HTTPS skipped because the dynamic OpenSSL 3 backend is unavailable");
     }

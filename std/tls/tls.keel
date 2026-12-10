@@ -10,10 +10,18 @@ import std.net.{TcpStream}
 extern "C" fn keel_tls_backend_status() -> i32
 extern "C" fn keel_tls_connect_fd(fd: i64, host: String, ca_file: String, deadline_ns: u64) -> i64
 extern "C" fn keel_tls_accept_fd(fd: i64, cert_file: String, key_file: String, deadline_ns: u64) -> i64
+extern "C" fn keel_tls_client_config_create(host: String, ca_file: String, cert_file: String, key_file: String, minimum: i32, alpn: i64) -> i64
+extern "C" fn keel_tls_server_config_create(cert_file: String, key_file: String, client_ca_file: String, minimum: i32, alpn: i64) -> i64
+extern "C" fn keel_tls_config_retain(handle: i64) -> void
+extern "C" fn keel_tls_config_release(handle: i64) -> void
+extern "C" fn keel_tls_connect_config(fd: i64, config: i64, deadline_ns: u64) -> i64
+extern "C" fn keel_tls_accept_config(fd: i64, config: i64, deadline_ns: u64) -> i64
 extern "C" fn keel_tls_send_str(handle: i64, text: String, deadline_ns: u64) -> i64
 extern "C" fn keel_tls_send_buffer(handle: i64, data: i64, deadline_ns: u64) -> i64
 extern "C" fn keel_tls_recv_buffer(handle: i64, data: i64, deadline_ns: u64) -> i64
 extern "C" fn keel_tls_close(handle: i64, deadline_ns: u64) -> i32
+
+const TLS_VERSION_1_2: i32 = 771
 
 pub enum TlsErr {
     BackendUnavailable,
@@ -40,6 +48,42 @@ pub fn backend_available() -> bool {
     return unsafe { keel_tls_backend_status() } == 0
 }
 
+struct TlsClientConfigTag {}
+struct TlsServerConfigTag {}
+
+// Prepared configs own a native context and are safe to reuse across
+// connections. Call destroy once per owned reference. Use share when
+// another owner needs a reference that it can destroy independently.
+pub struct SharedTlsClientConfig {
+    handle: OpaqueHandle[TlsClientConfigTag],
+}
+
+impl SharedTlsClientConfig {
+    pub fn share(self) -> SharedTlsClientConfig {
+        unsafe { keel_tls_config_retain(self.handle.raw()) }
+        return self
+    }
+
+    pub fn destroy(self) -> void {
+        unsafe { keel_tls_config_release(self.handle.raw()) }
+    }
+}
+
+pub struct SharedTlsServerConfig {
+    handle: OpaqueHandle[TlsServerConfigTag],
+}
+
+impl SharedTlsServerConfig {
+    pub fn share(self) -> SharedTlsServerConfig {
+        unsafe { keel_tls_config_retain(self.handle.raw()) }
+        return self
+    }
+
+    pub fn destroy(self) -> void {
+        unsafe { keel_tls_config_release(self.handle.raw()) }
+    }
+}
+
 pub struct TlsClientConfig {
     pub hostname: String,
     pub ca_file: String,
@@ -55,6 +99,22 @@ impl TlsClientConfig {
     pub fn with_ca(self, ca_file: String) -> TlsClientConfig {
         return TlsClientConfig { hostname: self.hostname, ca_file: ca_file, deadline_ns: self.deadline_ns }
     }
+
+    // Load and validate trust material before accepting connection work.
+    pub fn prepare(self) -> Result[SharedTlsClientConfig, TlsErr] {
+        return self.prepare_protocols(0)
+    }
+
+    // ALPN uses one length byte followed by the bytes of each protocol.
+    pub fn prepare_with_alpn(self, protocols: ByteBuffer) -> Result[SharedTlsClientConfig, TlsErr] {
+        return self.prepare_protocols(protocols.runtime_handle())
+    }
+
+    fn prepare_protocols(self, alpn: i64) -> Result[SharedTlsClientConfig, TlsErr] {
+        let handle = unsafe { keel_tls_client_config_create(self.hostname, self.ca_file, "", "", TLS_VERSION_1_2, alpn) }
+        if handle < 0 { return Err(tls_error(handle)) }
+        return Ok(SharedTlsClientConfig { handle: OpaqueHandle[TlsClientConfigTag].from_raw(handle) })
+    }
 }
 
 pub struct TlsServerConfig {
@@ -67,6 +127,22 @@ impl TlsServerConfig {
     pub fn create(cert_file: String, key_file: String) -> TlsServerConfig {
         return TlsServerConfig { cert_file: cert_file, key_file: key_file, deadline_ns: 0 }
     }
+
+    // Load and validate the certificate and key before accepting connection work.
+    pub fn prepare(self) -> Result[SharedTlsServerConfig, TlsErr] {
+        return self.prepare_protocols(0)
+    }
+
+    // Protocols are ordered by server preference in the ALPN wire format.
+    pub fn prepare_with_alpn(self, protocols: ByteBuffer) -> Result[SharedTlsServerConfig, TlsErr] {
+        return self.prepare_protocols(protocols.runtime_handle())
+    }
+
+    fn prepare_protocols(self, alpn: i64) -> Result[SharedTlsServerConfig, TlsErr] {
+        let handle = unsafe { keel_tls_server_config_create(self.cert_file, self.key_file, "", TLS_VERSION_1_2, alpn) }
+        if handle < 0 { return Err(tls_error(handle)) }
+        return Ok(SharedTlsServerConfig { handle: OpaqueHandle[TlsServerConfigTag].from_raw(handle) })
+    }
 }
 
 // Owns its TCP socket after a successful upgrade. Serialize operations and
@@ -78,6 +154,20 @@ pub struct TlsStream {
 }
 
 impl TlsStream {
+    // The deadline is absolute monotonic time in nanoseconds, or zero.
+    // On failure the caller still owns the TCP stream.
+    pub fn connect_prepared(stream: TcpStream, config: SharedTlsClientConfig, deadline_ns: u64) -> Result[TlsStream, TlsErr] {
+        let handle = unsafe { keel_tls_connect_config(stream.fd, config.handle.raw(), deadline_ns) }
+        if handle < 0 { return Err(tls_error(handle)) }
+        return Ok(TlsStream { handle: OpaqueHandle[TlsStreamTag].from_raw(handle) })
+    }
+
+    pub fn accept_prepared(stream: TcpStream, config: SharedTlsServerConfig, deadline_ns: u64) -> Result[TlsStream, TlsErr] {
+        let handle = unsafe { keel_tls_accept_config(stream.fd, config.handle.raw(), deadline_ns) }
+        if handle < 0 { return Err(tls_error(handle)) }
+        return Ok(TlsStream { handle: OpaqueHandle[TlsStreamTag].from_raw(handle) })
+    }
+
     // On failure the caller must close the original TCP stream.
     pub fn connect(stream: TcpStream, config: TlsClientConfig) -> Result[TlsStream, TlsErr] {
         let handle = unsafe { keel_tls_connect_fd(stream.fd, config.hostname, config.ca_file, config.deadline_ns) }
