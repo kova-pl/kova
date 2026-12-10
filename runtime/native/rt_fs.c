@@ -684,6 +684,11 @@ static keel_io_err_t osfs_configure_root(keel_osfs_root_t* root, const char* pat
     return KEEL_IO_OK;
 }
 
+static keel_io_err_t osfs_stat_on_device(osfs_handle_t handle, dev_t device, struct stat* out) {
+    if (fstat(handle, out) != 0) return osfs_error(errno);
+    return out->st_dev == device ? KEEL_IO_OK : KEEL_IO_PERMISSION_DENIED;
+}
+
 #if defined(__linux__)
 static int osfs_open_beneath_resolve(osfs_handle_t root, const char* relative, int flags, mode_t mode,
                                      uint64_t extra_resolve) {
@@ -934,6 +939,70 @@ void keel_osfs_destroy(keel_osfs_t* fs) {
     fs->root = NULL;
 }
 
+/* Keep fs first for the borrowed C APIs that accept the Keel pointer handle.
+ * The registry serializes stream admission with destruction without reading
+ * through a handle that might already have been freed. */
+typedef struct osfs_owned {
+    keel_osfs_t fs;
+    struct osfs_owned* next;
+    size_t references;
+} osfs_owned_t;
+
+static keel_wait_gate_t osfs_owned_gate;
+static osfs_owned_t* osfs_owned_roots;
+
+static osfs_owned_t** osfs_owned_link(int64_t fs) {
+    osfs_owned_t** link = &osfs_owned_roots;
+    while (*link && (int64_t)(intptr_t)&(*link)->fs != fs) link = &(*link)->next;
+    return link;
+}
+
+int64_t keel_osfs_open_handle(const char* root_path, keel_io_err_t* status) {
+    osfs_owned_t* owned = malloc(sizeof(*owned));
+    if (!owned) {
+        *status = KEEL_IO_OTHER;
+        return 0;
+    }
+    *status = keel_osfs_init(&owned->fs, root_path);
+    if (*status != KEEL_IO_OK) {
+        free(owned);
+        return 0;
+    }
+    owned->references = 1;
+    keel_wait_gate_lock(&osfs_owned_gate);
+    owned->next = osfs_owned_roots;
+    osfs_owned_roots = owned;
+    keel_wait_gate_unlock(&osfs_owned_gate);
+    return (int64_t)(intptr_t)&owned->fs;
+}
+
+static osfs_owned_t* osfs_pin(int64_t fs) {
+    keel_wait_gate_lock(&osfs_owned_gate);
+    osfs_owned_t* owned = *osfs_owned_link(fs);
+    if (owned) ++owned->references;
+    keel_wait_gate_unlock(&osfs_owned_gate);
+    return owned;
+}
+
+static void osfs_release(osfs_owned_t* owned) {
+    keel_wait_gate_lock(&osfs_owned_gate);
+    size_t remaining = --owned->references;
+    keel_wait_gate_unlock(&osfs_owned_gate);
+    if (remaining == 0) {
+        keel_osfs_destroy(&owned->fs);
+        free(owned);
+    }
+}
+
+void keel_fs_os_destroy(int64_t fs) {
+    keel_wait_gate_lock(&osfs_owned_gate);
+    osfs_owned_t** link = osfs_owned_link(fs);
+    osfs_owned_t* owned = *link;
+    if (owned) *link = owned->next;
+    keel_wait_gate_unlock(&osfs_owned_gate);
+    if (owned) osfs_release(owned);
+}
+
 typedef struct {
     keel_osfs_root_t* root;
     osfs_handle_t parent;
@@ -942,6 +1011,9 @@ typedef struct {
 #if defined(_WIN32)
     osfs_handle_t* ancestors;
     size_t depth;
+#else
+    bool same_device;
+    dev_t root_device;
 #endif
 } osfs_walk_t;
 
@@ -1029,6 +1101,13 @@ static keel_io_err_t osfs_walk_path(keel_osfs_t* fs, keel_path_view_t path, bool
     walk->parent = fs->root->handle;
     keel_io_err_t result = osfs_copy_path(path, walk);
     if (result != KEEL_IO_OK) return result;
+#if !defined(_WIN32)
+    if (walk->same_device) {
+        struct stat st;
+        if (fstat(walk->parent, &st) != 0) return osfs_error(errno);
+        walk->root_device = st.st_dev;
+    }
+#endif
     for (char* name = walk->storage; *name;) {
         char* slash = strchr(name, '/');
         if (!slash && !mkdir_all) {
@@ -1049,6 +1128,17 @@ static keel_io_err_t osfs_walk_path(keel_osfs_t* fs, keel_path_view_t path, bool
         }
         if (slash) *slash = '/';
         if (result != KEEL_IO_OK) return result;
+#if !defined(_WIN32)
+        // Check the held directory before a fallback openat can create a leaf.
+        if (walk->same_device) {
+            struct stat st;
+            result = osfs_stat_on_device(child, walk->root_device, &st);
+            if (result != KEEL_IO_OK) {
+                osfs_close(child);
+                return result;
+            }
+        }
+#endif
         if (durable) {
             // Persist each directory's binding, including newly created shards.
             result = osfs_flush_directory(walk->parent);
@@ -1544,15 +1634,15 @@ static int64_t osfs_stream_open_leaf(osfs_walk_t* walk, osfs_stream_t* file) {
         if (errno == EISDIR) return -STREAM_NOT_A_FILE;
         return -(int64_t)osfs_error(errno);
     }
-    struct stat st, root_stat;
-    if (fstat(fd, &st) != 0 || fstat(walk->root->handle, &root_stat) != 0) {
-        keel_io_err_t result = osfs_error(errno);
+    struct stat st;
+    keel_io_err_t result = osfs_stat_on_device(fd, walk->root_device, &st);
+    if (result != KEEL_IO_OK) {
         osfs_close(fd);
         return -(int64_t)result;
     }
-    if (st.st_dev != root_stat.st_dev || (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode))) {
+    if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) {
         osfs_close(fd);
-        return st.st_dev != root_stat.st_dev ? -KEEL_IO_PERMISSION_DENIED : -STREAM_NOT_A_FILE;
+        return -STREAM_NOT_A_FILE;
     }
     file->directory = S_ISDIR(st.st_mode);
     file->handle = fd;
@@ -1585,7 +1675,11 @@ static int64_t osfs_stream_open_job(void* argument) {
         result = job->mode == STREAM_READ ? -(int64_t)osfs_stream_open_root(job->fs->root, &file->handle)
                                           : -STREAM_NOT_A_FILE;
     } else {
+#if defined(_WIN32)
         osfs_walk_t walk = {0};
+#else
+        osfs_walk_t walk = {.same_device = true};
+#endif
         result = -(int64_t)osfs_walk(job->fs, job->path, false, &walk);
         if (result == 0) result = osfs_stream_open_leaf(&walk, file);
         osfs_walk_close(&walk);
@@ -1597,8 +1691,7 @@ static int64_t osfs_stream_open_job(void* argument) {
 }
 
 int64_t keel_fs_stream_open(int64_t fs, const char* path, int64_t path_len, int64_t mode) {
-    keel_osfs_t* root = (keel_osfs_t*)(intptr_t)fs;
-    if (!root || !root->root) return -KEEL_IO_CLOSED;
+    if (!fs) return -KEEL_IO_CLOSED;
     if (!path || path_len <= 0 || (uint64_t)path_len > SIZE_MAX) return -KEEL_IO_INVALID_PATH;
     if ((mode & ~(STREAM_READ | STREAM_WRITE | STREAM_CREATE | STREAM_EXCLUSIVE |
                   STREAM_TRUNCATE | STREAM_APPEND)) ||
@@ -1609,8 +1702,12 @@ int64_t keel_fs_stream_open(int64_t fs, const char* path, int64_t path_len, int6
     if (((mode & STREAM_READ) && !keel_cap_require(KEEL_CAP_FS_READ)) ||
         ((mode & (STREAM_WRITE | STREAM_CREATE)) && !keel_cap_require(KEEL_CAP_FS_WRITE)))
         return -KEEL_IO_PERMISSION_DENIED;
-    osfs_stream_open_t job = {root, {path, (size_t)path_len}, mode};
-    return keel_ffi_offload_blocking(osfs_stream_open_job, &job);
+    osfs_owned_t* owned = osfs_pin(fs);
+    if (!owned) return -KEEL_IO_CLOSED;
+    osfs_stream_open_t job = {&owned->fs, {path, (size_t)path_len}, mode};
+    int64_t result = keel_ffi_offload_blocking(osfs_stream_open_job, &job);
+    osfs_release(owned);
+    return result;
 }
 
 static keel_io_err_t osfs_stream_append(osfs_handle_t handle, const uint8_t* data,

@@ -43,6 +43,8 @@ typedef struct {
 
 keel_io_err_t keel_osfs_init(keel_osfs_t* fs, const char* root_path);
 void keel_osfs_destroy(keel_osfs_t* fs);
+/* Creates the owned pointer handle used by the Keel OsFs ABI. */
+int64_t keel_osfs_open_handle(const char* root_path, keel_io_err_t* status);
 /* Atomic replacement flushes the new file before publishing its directory
  * entry. Crash persistence of the directory entry is filesystem-dependent. */
 keel_fs_t keel_osfs_as_fs(keel_osfs_t* fs);

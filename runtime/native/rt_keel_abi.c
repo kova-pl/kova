@@ -933,17 +933,7 @@ static keel_path_view_t cstr_path(const char* path) {
 }
 
 int64_t keel_fs_os_open(const char* root) {
-    keel_osfs_t* fs = malloc(sizeof(*fs));
-    if (!fs) {
-        fs_os_error = KEEL_IO_OTHER;
-        return 0;
-    }
-    fs_os_error = keel_osfs_init(fs, root);
-    if (fs_os_error != KEEL_IO_OK) {
-        free(fs);
-        return 0;
-    }
-    return (int64_t)(intptr_t)fs;
+    return keel_osfs_open_handle(root, &fs_os_error);
 }
 
 int64_t keel_fs_os_mkdir_all(int64_t fs, const char* path) {
@@ -1024,13 +1014,6 @@ const char* keel_fs_os_read_string(int64_t fs, const char* path, int64_t max_byt
 
 int64_t keel_fs_os_remove(int64_t fs, const char* path) {
     return keel_osfs_remove((keel_osfs_t*)(intptr_t)fs, cstr_path(path));
-}
-
-void keel_fs_os_destroy(int64_t fs) {
-    keel_osfs_t* root = (keel_osfs_t*)(intptr_t)fs;
-    if (!root) return;
-    keel_osfs_destroy(root);
-    free(root);
 }
 
 int64_t keel_fs_os_last_err(void) {
