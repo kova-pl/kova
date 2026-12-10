@@ -169,6 +169,7 @@ impl LocalGcMgr {
 
 extern "C" fn keel_mem_cell_alloc(size: i64, align: i64) -> *mut void
 extern "C" fn keel_island_create(budget: i64) -> *mut void
+extern "C" fn keel_island_root_fits_budget(budget: i64, size: usize, align: usize) -> bool
 extern "C" fn keel_island_set_root(handle: *mut void, root: *mut void) -> void
 extern "C" fn keel_chunk_mgr_alloc_aligned(handle: *mut void, size: usize, align: usize) -> *mut void
 extern "C" fn keel_island_get_root(handle: *mut void) -> *mut void
@@ -289,14 +290,16 @@ impl[Root, Mgr: IslandManager] MutIsland[Root, Mgr] {
     }
 
     pub fn try_create_with_budget(budget: i64, value: Root) -> Result[MutIsland[Root, Mgr], IslandCreateErr] {
-        if budget <= 0 || sizeof[Root]() > budget { return Err(IslandCreateErr.BudgetExceeded) }
+        let align = builtin.lossy_to[usize](alignof[Root]())
+        let size = builtin.lossy_to[usize](sizeof[Root]())
+        if !unsafe { keel_island_root_fits_budget(budget, size, align) } {
+            return Err(IslandCreateErr.BudgetExceeded)
+        }
 
         let handle = unsafe { keel_island_create(budget) }
         let address = builtin.lossy_to[i64](builtin.addr(handle))
         if address == 0 { return Err(IslandCreateErr.OutOfMemory) }
         let manager = unsafe { ptr_load[IslandHeader](address, 0) }.manager
-        let align = builtin.lossy_to[usize](alignof[Root]())
-        let size = builtin.lossy_to[usize](sizeof[Root]())
         let allocation = unsafe { keel_chunk_mgr_alloc_aligned(manager, size, align) }
         if builtin.addr(allocation) == 0 {
             unsafe { keel_island_destroy(handle) }
