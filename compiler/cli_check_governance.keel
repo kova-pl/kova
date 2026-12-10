@@ -398,7 +398,7 @@ fn gov_compare(path: String, before: GovSource, after: GovSource, findings: Vec[
     }
 }
 
-struct GovFile { path: String, in_base: bool, in_tree: bool, }
+struct GovFile { path: String, in_base: bool, in_tree: bool, in_reviewed_diff: bool, }
 
 fn gov_source_changes(base: GovernanceBase, files: Vec[GovFile]) -> Result[void, String] {
     let tracked = try hps_gov_git(base.root, hps_args(["diff", "--no-ext-diff", "--name-status", "--no-renames",
@@ -419,10 +419,13 @@ fn gov_source_changes(base: GovernanceBase, files: Vec[GovFile]) -> Result[void,
         let tab = find_byte_offset(raw, "\t", 0) ?? { return Err("malformed Git source change") }
         let status = str_slice(raw, 0, tab)
         let path = try hps_git_name(str_slice(raw, tab + 1, str_len(raw)))
-        let untracked_now = pending.remove_value(path).is_some()
-        files.push(GovFile { path: path, in_base: status != "A", in_tree: status != "D" || untracked_now })
+        // A staged deletion can leave a replacement that Git ignores.
+        let untracked_now = pending.remove_value(path).is_some() ||
+            (status == "D" && canonical_file(path_join(base.root, path)) != "")
+        files.push(GovFile { path: path, in_base: status != "A", in_tree: status != "D" || untracked_now,
+            in_reviewed_diff: !untracked_now })
     }
-    for path in pending { files.push(GovFile { path: path, in_base: false, in_tree: true }) }
+    for path in pending { files.push(GovFile { path: path, in_base: false, in_tree: true, in_reviewed_diff: false }) }
     return Ok(void)
 }
 
@@ -435,6 +438,7 @@ fn governance_verify_sources(base: GovernanceBase, acknowledge: fn(String) -> bo
     let mut old = GovEscapes { unsafe_count: 0, allow_count: 0 }
     let mut current = old
     let mut acknowledged = old
+    let mut all_reviewed = true
     for file in files {
         let old_text = if file.in_base {
             let blob = try hps_gov_git(base.root, hps_args(["show", base.revision + ":" + file.path]))
@@ -446,7 +450,10 @@ fn governance_verify_sources(base: GovernanceBase, acknowledge: fn(String) -> bo
         let after = gov_source(new_text, file.path)
         defer gov_source_destroy(before)
         defer gov_source_destroy(after)
-        let mut approved = acknowledge(file.path)
+        // The trusted acknowledgement digest covers the tracked diff. Git
+        // can report both a tracked deletion and an untracked file at its path.
+        all_reviewed = all_reviewed && file.in_reviewed_diff
+        let mut approved = file.in_reviewed_diff && acknowledge(file.path)
         for reason in after.acknowledgements {
             if !before.acknowledgements.contains(reason) { approved = true; break }
         }
@@ -463,7 +470,7 @@ fn governance_verify_sources(base: GovernanceBase, acknowledge: fn(String) -> bo
             gov_compare(file.path, before, after, findings)
         }
     }
-    if !acknowledge("verification:escape-hatches") {
+    if !all_reviewed || !acknowledge("verification:escape-hatches") {
         gov_escape_finding(findings, "unsafe", old.unsafe_count, current.unsafe_count, acknowledged.unsafe_count)
         gov_escape_finding(findings, "@allow", old.allow_count, current.allow_count, acknowledged.allow_count)
     }

@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Exercise TODO execution and E1905 against disposable CLI fixtures."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 
 
 TRAP = 'assert_msg(false, "deliberate trap from TODO child")'
@@ -179,6 +181,33 @@ def check_ratchet(compiler, directory, environment):
 
     git("rm", "--", contract_only.name)
     check(*explicit, expected="@ensures on fn nonnegative")
+    patch = run(("git", "-c", "core.quotePath=true", "diff", "--no-ext-diff", "--binary", base, "--"),
+                directory, environment, expected=0).stdout
+    deletion_ack = {
+        "ack_id": "approved-deletion",
+        "author": "A. Reviewer",
+        "reason": "Reviewed the tracked deletion",
+        "scope": contract_only.name,
+        "expires_epoch": int(time.time()) + 3600,
+        "diff_sha256": hashlib.sha256(patch.encode()).hexdigest(),
+    }
+    acks = directory / "acks.json"
+    acks.write_text(json.dumps([deletion_ack]))
+    environment["KEEL_CI_GOVERNANCE_ACKS"] = str(acks)
+    check(*explicit)
+    contract_only.write_text("fn nonnegative() -> i64 { return -1 }\n" + extra_unsafe)
+    check(*explicit, expected="@ensures on fn nonnegative")
+    check(*explicit, expected="net increase in unsafe")
+    acks.write_text(json.dumps([deletion_ack, {
+        **deletion_ack, "ack_id": "escape-review", "scope": "verification:escape-hatches",
+    }]))
+    check(*explicit, expected="net increase in unsafe")
+
+    # Git omits ignored replacements from both the diff and the untracked list.
+    (directory / ".git" / "info" / "exclude").write_text(f"/{contract_only.name}\n")
+    check(*explicit, expected="@ensures on fn nonnegative")
+    check(*explicit, expected="net increase in unsafe")
+    del environment["KEEL_CI_GOVERNANCE_ACKS"]
     git("checkout", base, "--", contract_only.name)
 
     source.write_text(BASE + extra_unsafe)
