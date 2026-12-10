@@ -2369,6 +2369,12 @@ foreach(_fixture IN ITEMS
         ENVIRONMENT "${_keel_library_conformance_env}")
 endforeach()
 
+keel_source_path(_keel_mem_modal_mt_stress "${CMAKE_CURRENT_SOURCE_DIR}/tests/conformance/rt_mem_modal_mt_stress")
+add_test(NAME kova_rt_mem_modal_mt_stress COMMAND "${_keel_public_exe}" run
+    "${_keel_mem_modal_mt_stress}" --coro-mode=stackful --sanitize=mem)
+set_tests_properties(kova_rt_mem_modal_mt_stress PROPERTIES TIMEOUT 120
+    ENVIRONMENT "${_keel_library_conformance_env}")
+
 foreach(_kernel IN ITEMS
     cgu_partition
     link_action_input

@@ -1,0 +1,176 @@
+//! Real-worker stress for shared slab ownership and frozen slot lease reclamation.
+
+package tests.conformance.rt_mem_modal_mt_stress
+
+import rt.atomic.{atomic_fetch_add_u64, atomic_load_u64, atomic_store_u64}
+import std.mem.{ArenaMgr, BufferBuilder, FrozenIsland, MutIsland, SharedBuffer, __alloc_state, __free_state}
+import std.mem.frozen_version_slot.{FrozenVersionSlot}
+import std.task.{TaskMgr, monotonic_now_ns, worker_index}
+
+const WORKERS: u64 = 4
+const ITERATIONS: i64 = 4000
+
+struct Snapshot {
+    value: i64,
+    check: i64,
+}
+
+@unique
+struct WorkerInput {
+    buffer: SharedBuffer[i64],
+    island: FrozenIsland[i64],
+}
+
+fn wait_for(word: usize, expected: u64, message: String) -> void {
+    let deadline = monotonic_now_ns() + 10000000000
+    while atomic_load_u64(word, .Acquire) < expected {
+        assert_msg(monotonic_now_ns() < deadline, message)
+    }
+}
+
+fn exercise_buffer(move retained: SharedBuffer[i64]) -> void {
+    let slice = retained.slice(1, 1) catch {
+        let _ = (move retained).release()
+        assert_msg(false, "could not slice shared buffer")
+        return
+    }
+    let value = slice.get(0) catch { 0 }
+    assert_eq(value, 42)
+    assert(!(move retained).release())
+    assert(!(move slice).release())
+}
+
+fn take_worker_input(address: i64) -> WorkerInput {
+    let pointer = unsafe { ptr.from_addr[*const WorkerInput](builtin.lossy_to[usize](address)) }
+    let input = unsafe { *pointer }
+    __free_state(address)
+    return move input
+}
+
+fn worker(slot: FrozenVersionSlot[Snapshot], address: i64, state: usize) -> void {
+    let input = take_worker_input(address)
+    let WorkerInput { buffer: move buffer, island: move island } = input
+    assert(worker_index() >= 0)
+    let _ = atomic_fetch_add_u64(state, 1)
+    // Each task occupies its carrier until all four have entered.
+    wait_for(state, WORKERS, "workers did not start on four carriers")
+
+    let mut previous_epoch: u64 = 0
+    let mut i = 0
+    while i < ITERATIONS {
+        exercise_buffer(buffer.retain())
+        let retained = island.retain()
+        assert_eq(retained.root(), 123)
+        retained.destroy()
+
+        let lease = slot.acquire_lease() catch {
+            let _ = (move buffer).release()
+            island.destroy()
+            assert_msg(false, "could not acquire a lease on the open slot")
+            return
+        }
+        let before = lease.get()
+        assert(lease.epoch >= previous_epoch)
+        previous_epoch = lease.epoch
+        let value = worker_index() * ITERATIONS + i + 1
+        match slot.try_admit_and_publish(Snapshot { value: value, check: 0 - value }, 16) {
+            Ok(epoch) => {
+                assert(epoch > lease.epoch)
+                let _ = atomic_fetch_add_u64(state + 8, 1)
+            },
+            Err(.ConcurrentPublishRejected) => {},
+            Err(.BudgetBackpressure) => {},
+            Err(_) => assert_msg(false, "unexpected publish failure"),
+        }
+        let after = lease.get()
+        assert_eq(after.value, before.value)
+        assert_eq(after.check, 0 - before.value)
+        let bytes = slot.active_budget_bytes()
+        assert(bytes == 16 || bytes == 32)
+        (move lease).release()
+        i += 1
+    }
+
+    let _ = atomic_fetch_add_u64(state + 16, 1)
+    wait_for(state + 16, WORKERS, "workers did not finish the stress loop")
+    let final_lease = slot.acquire_lease() catch {
+        let _ = (move buffer).release()
+        island.destroy()
+        assert_msg(false, "could not acquire the final lease")
+        return
+    }
+    let _ = atomic_fetch_add_u64(state + 16, 1)
+    wait_for(state + 24, 1, "slot owner did not signal release")
+    let snapshot = final_lease.get()
+    assert_eq(snapshot.check, 0 - snapshot.value)
+    (move final_lease).release()
+    if (move buffer).release() {
+        let _ = atomic_fetch_add_u64(state + 32, 1)
+    }
+    island.destroy()
+}
+
+fn main() -> i64 {
+    let mut builder = BufferBuilder[i64].create(1, 1, 2, 64) catch { return 1 }
+    let written = match builder.write_next(7) { Ok(_) => true, Err(_) => false }
+    let appended = match builder.write_next(42) { Ok(_) => true, Err(_) => false }
+    assert(written && appended)
+    let block = (move builder).finish() catch { return 2 }
+    let buffer = (move block).freeze() catch { return 3 }
+    let slot = FrozenVersionSlot[Snapshot].create(1, 32, Snapshot { value: 0, check: 0 }, 16) catch {
+        let _ = (move buffer).release()
+        return 4
+    }
+    let island = MutIsland[i64, ArenaMgr].create(ArenaMgr.create(65536), 123).freeze()
+    let raw = __alloc_state(40)
+    assert(raw != 0)
+    defer __free_state(raw)
+    let state = builtin.lossy_to[usize](raw)
+    atomic_store_u64(state, 0, .Relaxed)
+    atomic_store_u64(state + 8, 0, .Relaxed)
+    atomic_store_u64(state + 16, 0, .Relaxed)
+    atomic_store_u64(state + 24, 0, .Relaxed)
+    atomic_store_u64(state + 32, 0, .Relaxed)
+
+    let tasks = TaskMgr.isolated(4, 0)
+    defer tasks.destroy()
+    let mut spawned: u64 = 0
+    while spawned < WORKERS {
+        // The worker takes the retained handles on admission. The caller owns them on failure.
+        let address = __alloc_state(sizeof[WorkerInput]())
+        assert(address != 0)
+        unsafe {
+            let pointer = ptr.from_addr[*mut WorkerInput](builtin.lossy_to[usize](address))
+            *pointer = WorkerInput { buffer: buffer.retain(), island: island.retain() }
+        }
+        tasks.spawn(move || { worker(slot, address, state) }) catch {
+            let input = take_worker_input(address)
+            let WorkerInput { buffer: move rejected_buffer, island: move rejected_island } = input
+            let _ = (move rejected_buffer).release()
+            rejected_island.destroy()
+            assert_msg(false, "could not admit worker")
+        }
+        spawned += 1
+    }
+
+    wait_for(state + 16, 2 * WORKERS, "workers did not acquire their final leases")
+    assert(atomic_load_u64(state + 8, .Acquire) > 0)
+    assert_eq(buffer.ref_count(), 5)
+    assert_eq(slot.active_budget_bytes(), 16)
+    assert(match slot.close() { Ok(_) => true, Err(_) => false })
+    assert(match slot.acquire_lease() {
+        Ok(move lease) => { (move lease).release(); false },
+        Err(.SlotClosed) => true,
+        Err(_) => false,
+    })
+    (move slot).release_slot_owner()
+    assert(!(move buffer).release())
+    island.destroy()
+    atomic_store_u64(state + 24, 1, .Release)
+
+    assert(tasks.join(monotonic_now_ns() + 10000000000))
+    assert_eq(tasks.completed(), 4)
+    assert(atomic_load_u64(state + 32, .Acquire) == 1)
+    println("std/mem modal stress PASS (4 workers, 16000 iterations, 1 final slab release)")
+    return 0
+}
