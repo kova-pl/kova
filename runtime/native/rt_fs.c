@@ -1,5 +1,6 @@
 #include "keel/runtime/rt_fs.h"
 #include "keel/runtime/rt_internal.h"
+#include "keel/runtime/rt_keel_abi.h"
 #include "keel/runtime/rt_types.h"
 #include "keel/runtime/rt_collections.h"
 #include "rt_crc32.h"
@@ -33,6 +34,7 @@ struct open_how {
 };
 #define RESOLVE_NO_SYMLINKS 0x04ULL
 #define RESOLVE_BENEATH     0x08ULL
+#define RESOLVE_NO_XDEV     0x01ULL
 #endif
 #include <sys/random.h>
 #include <sys/syscall.h>
@@ -683,11 +685,12 @@ static keel_io_err_t osfs_configure_root(keel_osfs_root_t* root, const char* pat
 }
 
 #if defined(__linux__)
-static int osfs_open_beneath(osfs_handle_t root, const char* relative, int flags, mode_t mode) {
+static int osfs_open_beneath_resolve(osfs_handle_t root, const char* relative, int flags, mode_t mode,
+                                     uint64_t extra_resolve) {
     const struct open_how how = {
         .flags = (uint64_t)flags,
         .mode = mode,
-        .resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS,
+        .resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | extra_resolve,
     };
     int fd;
     do {
@@ -695,6 +698,10 @@ static int osfs_open_beneath(osfs_handle_t root, const char* relative, int flags
     } while (fd < 0 && errno == EINTR);
     if (fd < 0 && errno == EAGAIN) errno = EACCES;
     return fd;
+}
+
+static int osfs_open_beneath(osfs_handle_t root, const char* relative, int flags, mode_t mode) {
+    return osfs_open_beneath_resolve(root, relative, flags, mode, 0);
 }
 #endif
 
@@ -1295,38 +1302,55 @@ int64_t keel_fs_os_rename(int64_t fs, const char* from, const char* to) {
     return result;
 }
 
-static int osfs_name_compare(const void* left, const void* right) {
-    return strcmp(*(const char* const*)left, *(const char* const*)right);
-}
+/* These tags are shared with the streaming directory adapter in std.fs. */
+enum { OSFS_KIND_OTHER, OSFS_KIND_FILE, OSFS_KIND_DIR, OSFS_KIND_SYMLINK };
 
 typedef struct {
-    char** entries;
-    size_t count, capacity, bytes;
+    char* name;
+    int kind;
+} osfs_name_t;
+
+typedef struct {
+    osfs_name_t* entries;
+    size_t count, capacity, bytes, limit;
 } osfs_names_t;
 
-static bool osfs_add_name(osfs_names_t* names, const char* name, size_t len) {
-    if (len >= SIZE_MAX - names->bytes) return false;
+static int osfs_name_compare(const void* left, const void* right) {
+    return strcmp(((const osfs_name_t*)left)->name, ((const osfs_name_t*)right)->name);
+}
+
+static void osfs_free_names(osfs_names_t* names) {
+    for (size_t i = 0; i < names->count; ++i) free(names->entries[i].name);
+    free(names->entries);
+}
+
+static keel_io_err_t osfs_add_name(osfs_names_t* names, const char* name, size_t len, int kind) {
+    if (names->count == names->limit || len >= SIZE_MAX - names->bytes)
+        return KEEL_IO_LIMIT_EXCEEDED;
     if (names->count == names->capacity) {
-        if (names->capacity > SIZE_MAX / 2 / sizeof(*names->entries)) return false;
+        if (names->capacity > SIZE_MAX / 2 / sizeof(*names->entries)) return KEEL_IO_LIMIT_EXCEEDED;
         size_t next = names->capacity ? names->capacity * 2 : 16;
-        char** grown = realloc(names->entries, next * sizeof(*grown));
-        if (!grown) return false;
+        if (next > names->limit) next = names->limit;
+        osfs_name_t* grown = realloc(names->entries, next * sizeof(*grown));
+        if (!grown) return KEEL_IO_OTHER;
         names->entries = grown;
         names->capacity = next;
     }
-    char* entry = malloc(len + 1);
-    if (!entry) return false;
-    memcpy(entry, name, len);
-    entry[len] = '\0';
-    names->entries[names->count++] = entry;
+    char* copy = malloc(len + 1);
+    if (!copy) return KEEL_IO_OTHER;
+    memcpy(copy, name, len);
+    copy[len] = '\0';
+    names->entries[names->count++] = (osfs_name_t){copy, kind};
     names->bytes += len + 1;
-    return true;
+    return KEEL_IO_OK;
 }
 
 #if defined(_WIN32)
-static bool osfs_read_win_names(osfs_handle_t dir, osfs_names_t* names) {
+static keel_io_err_t osfs_read_names(osfs_handle_t dir, osfs_names_t* names) {
     _Alignas(FILE_ID_BOTH_DIR_INFO) unsigned char buffer[16384];
-    while (GetFileInformationByHandleEx(dir, FileIdBothDirectoryInfo, buffer, sizeof(buffer))) {
+    FILE_INFO_BY_HANDLE_CLASS query = FileIdBothDirectoryRestartInfo;
+    while (GetFileInformationByHandleEx(dir, query, buffer, sizeof(buffer))) {
+        query = FileIdBothDirectoryInfo;
         const unsigned char* cursor = buffer;
         for (;;) {
             const FILE_ID_BOTH_DIR_INFO* entry = (const FILE_ID_BOTH_DIR_INFO*)cursor;
@@ -1338,13 +1362,66 @@ static bool osfs_read_win_names(osfs_handle_t dir, osfs_names_t* names) {
                 char name[MAX_PATH * 4];
                 const int len = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, units,
                                                     name, sizeof(name), NULL, NULL);
-                if (!len || !osfs_add_name(names, name, (size_t)len)) return false;
+                if (!len) return KEEL_IO_INVALID_PATH;
+                const DWORD attributes = entry->FileAttributes;
+                const int kind = attributes & FILE_ATTRIBUTE_REPARSE_POINT ? OSFS_KIND_SYMLINK :
+                                 attributes & FILE_ATTRIBUTE_DIRECTORY ? OSFS_KIND_DIR : OSFS_KIND_FILE;
+                keel_io_err_t result = osfs_add_name(names, name, (size_t)len, kind);
+                if (result != KEEL_IO_OK) return result;
             }
             if (!entry->NextEntryOffset) break;
             cursor += entry->NextEntryOffset;
         }
     }
-    return GetLastError() == ERROR_NO_MORE_FILES;
+    DWORD error = GetLastError();
+    return error == ERROR_NO_MORE_FILES ? KEEL_IO_OK : osfs_error(error);
+}
+#else
+static int osfs_dirent_kind(int dir, const struct dirent* entry) {
+    switch (entry->d_type) {
+        case DT_REG: return OSFS_KIND_FILE;
+        case DT_DIR: return OSFS_KIND_DIR;
+        case DT_LNK: return OSFS_KIND_SYMLINK;
+        case DT_UNKNOWN: {
+            struct stat st;
+            if (fstatat(dir, entry->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) return OSFS_KIND_OTHER;
+            if (S_ISREG(st.st_mode)) return OSFS_KIND_FILE;
+            if (S_ISDIR(st.st_mode)) return OSFS_KIND_DIR;
+            if (S_ISLNK(st.st_mode)) return OSFS_KIND_SYMLINK;
+            return OSFS_KIND_OTHER;
+        }
+        default: return OSFS_KIND_OTHER;
+    }
+}
+
+static keel_io_err_t osfs_read_names(osfs_handle_t dir, osfs_names_t* names) {
+    /* fdopendir owns its descriptor. Reset the cursor on each enumeration. */
+    int scan;
+    do {
+        scan = fcntl(dir, F_DUPFD_CLOEXEC, 0);
+    } while (scan < 0 && errno == EINTR);
+    if (scan < 0) return osfs_error(errno);
+    DIR* stream = fdopendir(scan);
+    if (!stream) {
+        keel_io_err_t result = osfs_error(errno);
+        osfs_close(scan);
+        return result;
+    }
+    rewinddir(stream);
+    keel_io_err_t result;
+    for (;;) {
+        errno = 0;
+        struct dirent* entry = readdir(stream);
+        if (!entry) {
+            result = errno ? osfs_error(errno) : KEEL_IO_OK;
+            break;
+        }
+        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+        result = osfs_add_name(names, entry->d_name, strlen(entry->d_name), osfs_dirent_kind(scan, entry));
+        if (result != KEEL_IO_OK) break;
+    }
+    closedir(stream);
+    return result;
 }
 #endif
 
@@ -1367,47 +1444,386 @@ const char* keel_fs_os_read_dir(int64_t fs, const char* path) {
 #endif
     osfs_walk_close(&walk);
     if (result != KEEL_IO_OK) return "";
-    osfs_names_t names = {0};
-#if defined(_WIN32)
-    const bool complete = osfs_read_win_names(dir, &names);
+    osfs_names_t names = {.limit = SIZE_MAX};
+    result = osfs_read_names(dir, &names);
     osfs_close(dir);
-#else
-    DIR* stream = fdopendir(dir);
-    if (!stream) {
-        osfs_close(dir);
-        return "";
-    }
-    bool complete = true;
-    for (;;) {
-        errno = 0;
-        struct dirent* entry = readdir(stream);
-        if (!entry) {
-            complete = errno == 0;
-            break;
-        }
-        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
-        if (!osfs_add_name(&names, entry->d_name, strlen(entry->d_name))) {
-            complete = false;
-            break;
-        }
-    }
-    closedir(stream);
-#endif
-    char* out = complete ? keel_rt_alloc_cstr(names.bytes) : NULL;
+    char* out = result == KEEL_IO_OK ? keel_rt_alloc_cstr(names.bytes) : NULL;
     if (out) {
         if (names.count) qsort(names.entries, names.count, sizeof(*names.entries), osfs_name_compare);
         char* dest = out;
         for (size_t i = 0; i < names.count; ++i) {
-            size_t len = strlen(names.entries[i]);
-            memcpy(dest, names.entries[i], len);
+            size_t len = strlen(names.entries[i].name);
+            memcpy(dest, names.entries[i].name, len);
             dest += len;
             *dest++ = '\n';
         }
         *dest = '\0';
     }
-    for (size_t i = 0; i < names.count; ++i) free(names.entries[i]);
-    free(names.entries);
+    osfs_free_names(&names);
     return out ? out : "";
+}
+
+/* The unique Keel File owns one stream. Workers borrow its handle and buffer
+ * until synchronous offload returns. Capability checks run on the caller. */
+enum {
+    STREAM_READ = 1,
+    STREAM_WRITE = 2,
+    STREAM_CREATE = 4,
+    STREAM_EXCLUSIVE = 8,
+    STREAM_TRUNCATE = 16,
+    STREAM_APPEND = 32,
+    STREAM_INVALID_OPTIONS = 11,
+    STREAM_ALREADY_EXISTS = 12,
+    STREAM_NOT_A_FILE = 13,
+    STREAM_NOT_A_DIRECTORY = 14,
+};
+
+typedef struct {
+    osfs_handle_t handle;
+    uint64_t cursor;
+    int64_t mode;
+    bool directory;
+} osfs_stream_t;
+
+typedef struct {
+    keel_osfs_t* fs;
+    keel_path_view_t path;
+    int64_t mode;
+} osfs_stream_open_t;
+
+static keel_io_err_t osfs_stream_open_root(keel_osfs_root_t* root, osfs_handle_t* out) {
+#if defined(_WIN32)
+    *out = ReOpenFile(root->handle, FILE_LIST_DIRECTORY, OSFS_SHARE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS);
+    return *out == OSFS_BAD_HANDLE ? osfs_error(GetLastError()) : KEEL_IO_OK;
+#else
+    do {
+        *out = openat(root->handle, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    } while (*out < 0 && errno == EINTR);
+    return *out < 0 ? osfs_error(errno) : KEEL_IO_OK;
+#endif
+}
+
+static int64_t osfs_stream_open_leaf(osfs_walk_t* walk, osfs_stream_t* file) {
+    bool read = (file->mode & STREAM_READ) != 0;
+    bool write = (file->mode & STREAM_WRITE) != 0;
+    bool create = (file->mode & STREAM_CREATE) != 0;
+    bool exclusive = (file->mode & STREAM_EXCLUSIVE) != 0;
+#if defined(_WIN32)
+    ACCESS_MASK access = (read ? FILE_READ_DATA : 0) | (write ? FILE_WRITE_DATA | FILE_APPEND_DATA : 0);
+    ULONG disposition = exclusive ? OSFS_NT_CREATE : create ? OSFS_NT_OPEN_IF : OSFS_NT_OPEN;
+    keel_io_err_t result = osfs_nt_child(walk->root, walk->parent, walk->leaf, access,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, disposition, OSFS_NT_OPEN_REPARSE,
+        &file->handle, &file->directory);
+    if (result == KEEL_IO_WOULD_BLOCK) return -STREAM_ALREADY_EXISTS;
+    if (result != KEEL_IO_OK) return -(int64_t)result;
+#else
+    int flags = O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | O_NOCTTY;
+    flags |= write ? (read ? O_RDWR : O_WRONLY) : O_RDONLY;
+    if (create) flags |= O_CREAT;
+    if (exclusive) flags |= O_EXCL;
+    int fd;
+#if defined(__linux__)
+    fd = osfs_open_beneath_resolve(walk->root->handle, walk->storage, flags, create ? 0600 : 0,
+                                  RESOLVE_NO_XDEV);
+    if (fd < 0 && errno != ENOSYS) {
+        if (errno == EEXIST) return -STREAM_ALREADY_EXISTS;
+        if (errno == EISDIR) return -STREAM_NOT_A_FILE;
+        return -(int64_t)osfs_error(errno);
+    }
+    if (fd < 0)
+#endif
+    {
+        keel_io_err_t confinement = osfs_check_parent(walk->root, walk->parent, walk->storage, walk->leaf);
+        if (confinement != KEEL_IO_OK) return -(int64_t)confinement;
+        do {
+            fd = openat(walk->parent, walk->leaf, flags, 0600);
+        } while (fd < 0 && errno == EINTR);
+    }
+    if (fd < 0) {
+        if (errno == EEXIST) return -STREAM_ALREADY_EXISTS;
+        if (errno == EISDIR) return -STREAM_NOT_A_FILE;
+        return -(int64_t)osfs_error(errno);
+    }
+    struct stat st, root_stat;
+    if (fstat(fd, &st) != 0 || fstat(walk->root->handle, &root_stat) != 0) {
+        keel_io_err_t result = osfs_error(errno);
+        osfs_close(fd);
+        return -(int64_t)result;
+    }
+    if (st.st_dev != root_stat.st_dev || (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode))) {
+        osfs_close(fd);
+        return st.st_dev != root_stat.st_dev ? -KEEL_IO_PERMISSION_DENIED : -STREAM_NOT_A_FILE;
+    }
+    file->directory = S_ISDIR(st.st_mode);
+    file->handle = fd;
+#endif
+    if (file->directory && (write || create)) return -STREAM_NOT_A_FILE;
+    if (file->mode & STREAM_TRUNCATE) {
+#if defined(_WIN32)
+        /* A newly opened synchronous handle starts at offset zero. */
+        if (!SetEndOfFile(file->handle)) return -(int64_t)osfs_error(GetLastError());
+#else
+        int result;
+        do {
+            result = ftruncate(file->handle, 0);
+        } while (result < 0 && errno == EINTR);
+        if (result < 0) return -(int64_t)osfs_error(errno);
+#endif
+    }
+    return 0;
+}
+
+static int64_t osfs_stream_open_job(void* argument) {
+    osfs_stream_open_t* job = argument;
+    osfs_stream_t* file = calloc(1, sizeof(*file));
+    if (!file) return -KEEL_IO_OTHER;
+    file->handle = OSFS_BAD_HANDLE;
+    file->mode = job->mode;
+    int64_t result;
+    if (job->path.len == 1 && job->path.ptr[0] == '.') {
+        file->directory = true;
+        result = job->mode == STREAM_READ ? -(int64_t)osfs_stream_open_root(job->fs->root, &file->handle)
+                                          : -STREAM_NOT_A_FILE;
+    } else {
+        osfs_walk_t walk = {0};
+        result = -(int64_t)osfs_walk(job->fs, job->path, false, &walk);
+        if (result == 0) result = osfs_stream_open_leaf(&walk, file);
+        osfs_walk_close(&walk);
+    }
+    if (result == 0) return (int64_t)(intptr_t)file;
+    if (file->handle != OSFS_BAD_HANDLE) osfs_close(file->handle);
+    free(file);
+    return result;
+}
+
+int64_t keel_fs_stream_open(int64_t fs, const char* path, int64_t path_len, int64_t mode) {
+    keel_osfs_t* root = (keel_osfs_t*)(intptr_t)fs;
+    if (!root || !root->root) return -KEEL_IO_CLOSED;
+    if (!path || path_len <= 0 || (uint64_t)path_len > SIZE_MAX) return -KEEL_IO_INVALID_PATH;
+    if ((mode & ~(STREAM_READ | STREAM_WRITE | STREAM_CREATE | STREAM_EXCLUSIVE |
+                  STREAM_TRUNCATE | STREAM_APPEND)) ||
+        !(mode & (STREAM_READ | STREAM_WRITE)) ||
+        ((mode & (STREAM_TRUNCATE | STREAM_APPEND)) && !(mode & STREAM_WRITE)) ||
+        ((mode & STREAM_EXCLUSIVE) && !(mode & STREAM_CREATE)))
+        return -STREAM_INVALID_OPTIONS;
+    if (((mode & STREAM_READ) && !keel_cap_require(KEEL_CAP_FS_READ)) ||
+        ((mode & (STREAM_WRITE | STREAM_CREATE)) && !keel_cap_require(KEEL_CAP_FS_WRITE)))
+        return -KEEL_IO_PERMISSION_DENIED;
+    osfs_stream_open_t job = {root, {path, (size_t)path_len}, mode};
+    return keel_ffi_offload_blocking(osfs_stream_open_job, &job);
+}
+
+static keel_io_err_t osfs_stream_append(osfs_handle_t handle, const uint8_t* data,
+                                        size_t len, size_t* count) {
+#if defined(_WIN32)
+    OVERLAPPED end = {.Offset = UINT32_MAX, .OffsetHigh = UINT32_MAX};
+    DWORD written;
+    if (!WriteFile(handle, data, (DWORD)len, &written, &end)) return osfs_error(GetLastError());
+    *count = written;
+#else
+    ssize_t written;
+    do {
+        written = write(handle, data, len);
+    } while (written < 0 && errno == EINTR);
+    if (written < 0) return osfs_error(errno);
+    *count = (size_t)written;
+#endif
+    return KEEL_IO_OK;
+}
+
+#if !defined(_WIN32)
+/* Linux pwrite inherits O_APPEND. Switch modes on this private file
+ * description before writing so positional writes still honor their offset. */
+static keel_io_err_t osfs_stream_set_append(osfs_handle_t handle, bool append) {
+    int flags;
+    do {
+        flags = fcntl(handle, F_GETFL);
+    } while (flags < 0 && errno == EINTR);
+    if (flags < 0) return osfs_error(errno);
+    int wanted = append ? flags | O_APPEND : flags & ~O_APPEND;
+    if (flags == wanted) return KEEL_IO_OK;
+    int result;
+    do {
+        result = fcntl(handle, F_SETFL, wanted);
+    } while (result < 0 && errno == EINTR);
+    return result < 0 ? osfs_error(errno) : KEEL_IO_OK;
+}
+#endif
+
+typedef struct {
+    osfs_stream_t* file;
+    int64_t offset;
+    size_t length;
+    uint8_t* data;
+    bool write;
+} osfs_stream_transfer_t;
+
+static int64_t osfs_stream_transfer_job(void* argument) {
+    osfs_stream_transfer_t* job = argument;
+    osfs_stream_t* file = job->file;
+    bool sequential = job->offset == -1;
+    bool append = job->write && (job->offset == -2 || (sequential && (file->mode & STREAM_APPEND)));
+    uint64_t offset = sequential ? file->cursor : (uint64_t)job->offset;
+    if (!append && !osfs_valid_range(offset, job->length)) return -KEEL_IO_LIMIT_EXCEEDED;
+    size_t count = 0;
+    keel_io_err_t result;
+    if (job->write) {
+#if !defined(_WIN32)
+        result = osfs_stream_set_append(file->handle, append);
+        if (result != KEEL_IO_OK) return -(int64_t)result;
+#endif
+        result = append ? osfs_stream_append(file->handle, job->data, job->length, &count)
+                        : osfs_write_chunk(file->handle, offset, job->data, job->length, &count);
+        if (result == KEEL_IO_OK && !count) result = KEEL_IO_OTHER;
+    } else {
+        result = osfs_read_chunk(file->handle, offset, job->data, job->length, &count);
+    }
+    if (result != KEEL_IO_OK) return -(int64_t)result;
+    if (sequential && !append) file->cursor += count;
+    return (int64_t)count;
+}
+
+static int64_t osfs_stream_transfer(int64_t raw, int64_t offset, int64_t len,
+                                    int64_t bytes, bool write) {
+    osfs_stream_t* file = (osfs_stream_t*)(intptr_t)raw;
+    if (!file) return -KEEL_IO_CLOSED;
+    if (file->directory) return -STREAM_NOT_A_FILE;
+    if (write ? !(file->mode & STREAM_WRITE) || !keel_cap_require(KEEL_CAP_FS_WRITE)
+              : !(file->mode & STREAM_READ) || !keel_cap_require(KEEL_CAP_FS_READ))
+        return -KEEL_IO_PERMISSION_DENIED;
+    if (offset < (write ? -2 : -1) || len < 0 || !bytes ||
+        len > (write ? keel_bytes_len(bytes) : keel_bytes_capacity(bytes)))
+        return -KEEL_IO_LIMIT_EXCEEDED;
+    if (!len) return 0;
+    size_t chunk = (uint64_t)len > OSFS_CHUNK_LIMIT ? OSFS_CHUNK_LIMIT : (size_t)len;
+    uint8_t* data = (uint8_t*)keel_bytes_data(bytes);
+    if (!data) return -KEEL_IO_OTHER;
+    osfs_stream_transfer_t job = {file, offset, chunk, data, write};
+    return keel_ffi_offload_blocking(osfs_stream_transfer_job, &job);
+}
+
+int64_t keel_fs_stream_read(int64_t file, int64_t offset, int64_t len, int64_t bytes) {
+    return osfs_stream_transfer(file, offset, len, bytes, false);
+}
+
+int64_t keel_fs_stream_write(int64_t file, int64_t offset, int64_t bytes) {
+    return osfs_stream_transfer(file, offset, bytes ? keel_bytes_len(bytes) : 0, bytes, true);
+}
+
+typedef struct {
+    osfs_handle_t handle;
+    bool data_only;
+} osfs_stream_sync_t;
+
+static int64_t osfs_stream_sync_job(void* argument) {
+    osfs_stream_sync_t* job = argument;
+#if defined(__linux__)
+    if (job->data_only) {
+        int result;
+        do {
+            result = fdatasync(job->handle);
+        } while (result < 0 && errno == EINTR);
+        return result < 0 ? -(int64_t)osfs_error(errno) : 0;
+    }
+#endif
+    /* Darwin and Win32 use their full flush when data-only sync is requested. */
+    return -(int64_t)osfs_flush(job->handle);
+}
+
+int64_t keel_fs_stream_sync(int64_t raw, bool data_only) {
+    osfs_stream_t* file = (osfs_stream_t*)(intptr_t)raw;
+    if (!file) return -KEEL_IO_CLOSED;
+    if (file->directory) return -STREAM_NOT_A_FILE;
+    if (!(file->mode & STREAM_WRITE) || !keel_cap_require(KEEL_CAP_FS_WRITE))
+        return -KEEL_IO_PERMISSION_DENIED;
+    osfs_stream_sync_t job = {file->handle, data_only};
+    return keel_ffi_offload_blocking(osfs_stream_sync_job, &job);
+}
+
+static int64_t osfs_stream_size_job(void* argument) {
+    osfs_stream_t* file = argument;
+    uint64_t size;
+    keel_io_err_t result = osfs_file_size(file->handle, &size);
+    if (result != KEEL_IO_OK) return -(int64_t)result;
+    return size > INT64_MAX ? -KEEL_IO_LIMIT_EXCEEDED : (int64_t)size;
+}
+
+int64_t keel_fs_stream_metadata(int64_t raw) {
+    osfs_stream_t* file = (osfs_stream_t*)(intptr_t)raw;
+    if (!file) return -KEEL_IO_CLOSED;
+    uint64_t caps = keel_cap_current().mask;
+    if (!(((file->mode & STREAM_READ) && (caps & KEEL_CAP_FS_READ)) ||
+          ((file->mode & STREAM_WRITE) && (caps & KEEL_CAP_FS_WRITE))))
+        return -KEEL_IO_PERMISSION_DENIED;
+    if (file->directory) return -1;
+    return keel_ffi_offload_blocking(osfs_stream_size_job, file);
+}
+
+typedef struct {
+    osfs_handle_t handle;
+    size_t limit;
+} osfs_stream_scan_t;
+
+static int64_t osfs_stream_scan_job(void* argument) {
+    osfs_stream_scan_t* job = argument;
+    osfs_names_t* names = calloc(1, sizeof(*names));
+    if (!names) return -KEEL_IO_OTHER;
+    names->limit = job->limit;
+    keel_io_err_t result = osfs_read_names(job->handle, names);
+    if (result == KEEL_IO_OK) return (int64_t)(intptr_t)names;
+    osfs_free_names(names);
+    free(names);
+    return -(int64_t)result;
+}
+
+int64_t keel_fs_stream_readdir(int64_t raw, int64_t limit) {
+    osfs_stream_t* file = (osfs_stream_t*)(intptr_t)raw;
+    if (!file) return -KEEL_IO_CLOSED;
+    if (!file->directory) return -STREAM_NOT_A_DIRECTORY;
+    if (!keel_cap_require(KEEL_CAP_FS_READ)) return -KEEL_IO_PERMISSION_DENIED;
+    if (limit < 0 || (uint64_t)limit > SIZE_MAX) return -KEEL_IO_LIMIT_EXCEEDED;
+    osfs_stream_scan_t job = {file->handle, (size_t)limit};
+    return keel_ffi_offload_blocking(osfs_stream_scan_job, &job);
+}
+
+int64_t keel_fs_stream_dir_count(int64_t raw) {
+    const osfs_names_t* names = (const osfs_names_t*)(intptr_t)raw;
+    return (int64_t)names->count;
+}
+
+const char* keel_fs_stream_dir_name(int64_t raw, int64_t index) {
+    const osfs_names_t* names = (const osfs_names_t*)(intptr_t)raw;
+    const char* name = names->entries[index].name;
+    return keel_utf8_validate((const uint8_t*)name, strlen(name)) ? name : "";
+}
+
+int64_t keel_fs_stream_dir_kind(int64_t raw, int64_t index) {
+    const osfs_names_t* names = (const osfs_names_t*)(intptr_t)raw;
+    return names->entries[index].kind;
+}
+
+void keel_fs_stream_dir_destroy(int64_t raw) {
+    osfs_names_t* names = (osfs_names_t*)(intptr_t)raw;
+    osfs_free_names(names);
+    free(names);
+}
+
+static int64_t osfs_stream_close_job(void* argument) {
+    osfs_stream_t* file = argument;
+#if defined(_WIN32)
+    return CloseHandle(file->handle) ? 0 : -(int64_t)osfs_error(GetLastError());
+#else
+    /* Never retry close on EINTR. The descriptor may already be reused. */
+    return close(file->handle) == 0 ? 0 : -(int64_t)osfs_error(errno);
+#endif
+}
+
+int64_t keel_fs_stream_close(int64_t raw) {
+    osfs_stream_t* file = (osfs_stream_t*)(intptr_t)raw;
+    if (!file) return -KEEL_IO_CLOSED;
+    int64_t result = keel_ffi_offload_blocking(osfs_stream_close_job, file);
+    free(file);
+    return result;
 }
 
 static keel_io_err_t osfs_read_bounded(void* ctx, keel_path_view_t path, uint8_t* data,

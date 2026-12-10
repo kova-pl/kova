@@ -2338,6 +2338,13 @@ add_test(NAME kova_std_sql_compile_fail
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stage1_v044.py"
             "${_keel_public_exe}" sql-compile-fail)
 set_tests_properties(kova_std_sql_compile_fail PROPERTIES TIMEOUT 120)
+keel_source_path(_keel_fs_streaming_file "${CMAKE_CURRENT_SOURCE_DIR}/tests/conformance/fs_streaming_file_p0")
+add_test(NAME kova_fs_streaming_file_p0 COMMAND "${_keel_public_exe}" test
+    "${_keel_fs_streaming_file}" --sanitize=mem)
+add_test(NAME kova_fs_streaming_compile_fail
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stage1_v044.py"
+            "${_keel_public_exe}" fs-streaming-compile-fail)
+set_tests_properties(kova_fs_streaming_file_p0 kova_fs_streaming_compile_fail PROPERTIES TIMEOUT 120)
 foreach(_fixture IN ITEMS cmap frozen)
     keel_source_path(_test_source "${CMAKE_CURRENT_SOURCE_DIR}/tests/issues/77/${_fixture}")
     add_test(NAME kova_std_${_fixture}_publication COMMAND "${_keel_public_exe}" test

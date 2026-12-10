@@ -145,6 +145,9 @@ def main():
             demo = ROOT / "examples/sql_demo"
             support = [demo / f"{name}.keel" for name in ("engine", "file", "parser", "sql", "storage", "wal")]
             compile_fail_blocks(compiler, work, demo / "std_sql_comprehensive.keel", ROOT, support=support)
+        elif case == "fs-streaming-compile-fail":
+            fixture = ROOT / "tests/conformance/fs_streaming_file_p0.keel"
+            compile_fail_blocks(compiler, work, fixture, ROOT)
         elif case == "diag_type_name_stdin_test.keel":
             diag_type_name_stdin(Path(sys.argv[3]).resolve(), work)
         else:
