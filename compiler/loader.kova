@@ -191,10 +191,36 @@ fn resolve_logical_stage1_import(st: CompilerState, relative: String, extension:
     return resolved
 }
 
-fn resolve_relative_import(st: CompilerState, project: i64, dir: String, root: String, relative: String, leaf: String, extension: String) -> String {
+fn has_bundled_import_namespace(name: String) -> bool {
+    return str_starts_with(name, "std.") || is_rt_package_name(name) || str_starts_with(name, "x.")
+}
+
+fn package_local_bare_imports(project: i64, file: String, dir: String, root: String,
+                              logical_name: String, package_name: String, origin: i64) -> bool {
+    if origin == 2 || has_bundled_import_namespace(logical_name) || has_bundled_import_namespace(package_name) {
+        return true
+    }
+    if project != 0 {
+        // Dependency mounts can be inside the entry project's source tree.
+        if host_mounted_source(project, file) != "" { return true }
+        let project_root = unsafe { host_project_root(project) }
+        if project_root != "" && (dir == project_root || str_starts_with(dir, path_join(project_root, ""))) {
+            return false
+        }
+    }
+    return dir != root && !str_starts_with(dir, path_join(root, "")) && stage1_import_root(dir, root) == root
+}
+
+fn resolve_relative_import(st: CompilerState, project: i64, dir: String, root: String, relative: String,
+                           leaf: String, extension: String, package_local: bool) -> String {
     let flat = relative + extension
     let nested = relative + "/" + leaf + extension
     let mut candidate = source_candidate(st, project, path_join(dir, flat))
+    if package_local {
+        // Let the extension loop exhaust the package's own candidates.
+        if candidate != "" { return candidate }
+        return source_candidate(st, project, path_join(dir, nested))
+    }
     if str_eq(candidate, "") {
         let compiler_root = stage1_import_root(dir, root)
         if !str_eq(compiler_root, root) { candidate = source_candidate(st, project, path_join(compiler_root, flat)) }
@@ -219,7 +245,7 @@ fn resolve_relative_import(st: CompilerState, project: i64, dir: String, root: S
 }
 
 fn resolve_module_import(st: CompilerState, project: i64, dir: String, root: String,
-                         first: String, name: String, relative: String, leaf: String) -> String {
+                         first: String, name: String, relative: String, leaf: String, package_local: bool) -> String {
     let x_package = first == "x" && name != first
     let project_root = if x_package && project != 0 { unsafe { host_project_root(project) } } else { "" }
     let local_x = project_root != "" && unsafe { host_project_x_dependency(project) } != 0
@@ -232,14 +258,16 @@ fn resolve_module_import(st: CompilerState, project: i64, dir: String, root: Str
     }
     for extension in extensions {
         let mut resolved = ""
-        if first == "std" || first == "rt" || x_package {
+        if package_local {
+            resolved = resolve_relative_import(st, project, dir, root, relative, leaf, extension, true)
+        } else if first == "std" || first == "rt" || x_package {
             if first == "rt" { resolved = resolve_logical_runtime_import(st, relative, extension) }
             if resolved == "" { resolved = resolve_bundled_import(st, dir, relative, leaf, extension, project_root) }
         } else {
             if first == "stage1" && name != first {
                 resolved = resolve_logical_stage1_import(st, relative, extension)
             }
-            if resolved == "" { resolved = resolve_relative_import(st, project, dir, root, relative, leaf, extension) }
+            if resolved == "" { resolved = resolve_relative_import(st, project, dir, root, relative, leaf, extension, false) }
             if resolved == "" && first == "core" {
                 resolved = resolve_bundled_import(st, dir, relative, leaf, extension, "")
             }
@@ -295,11 +323,11 @@ fn snapshot_source(st: CompilerState, file: String, source: String, package_name
 // Paths and completion marks share an index. A path
 // without a completion mark is on the active DFS stack.
 fn load_module(st: CompilerState, loader: i64, root: String, file: String, logical_name: String) -> bool {
-    return load_module_exports(st, loader, root, file, logical_name, false)
+    return load_module_exports(st, loader, root, file, logical_name, false, false)
 }
 
 fn load_module_exports(st: CompilerState, loader: i64, root: String, file: String,
-                       logical_name: String, eprintln_only: bool) -> bool {
+                       logical_name: String, eprintln_only: bool, package_local_parent: bool) -> bool {
     let paths = ivec_get(loader, 0)
     let loaded = ivec_get(loader, 1)
     let starts = ivec_get(loader, 2)
@@ -405,6 +433,8 @@ fn load_module_exports(st: CompilerState, loader: i64, root: String, file: Strin
 
     let dir = if from_stdin { root } else { path_dirname(file) }
     let runtime_source = is_rt_package_name(package_name)
+    let package_local = package_local_parent ||
+        package_local_bare_imports(project, file, dir, root, logical_name, package_name, origin)
     let import_start = cur_pos(st)
     while at_kw(st, "import") {
         let import_pos = cur_pos(st)
@@ -476,7 +506,8 @@ fn load_module_exports(st: CompilerState, loader: i64, root: String, file: Strin
                 return false
             }
         }
-        let resolved = resolve_module_import(st, project, dir, root, first, name, relative, leaf)
+        let local_bare_import = package_local && name == first && first != "std" && first != "rt"
+        let resolved = resolve_module_import(st, project, dir, root, first, name, relative, leaf, local_bare_import)
         if str_eq(resolved, "") {
             if !has_virtual_import(name) {
                 report_error_at(st, import_pos, "E0151", "cannot resolve imported module `" + name + "`")
@@ -488,7 +519,7 @@ fn load_module_exports(st: CompilerState, loader: i64, root: String, file: Strin
             }
             let previous = find_indexed_loaded_path(path_index, paths, resolved)
             if previous < 0 {
-                if !load_module(st, loader, root, resolved, name) {
+                if !load_module_exports(st, loader, root, resolved, name, false, local_bare_import) {
                     return false
                 }
                 set_pos(st, next)
@@ -598,7 +629,7 @@ fn load_implicit_module(st: CompilerState, loader: i64, root: String, relative: 
     let path: String = resolve_bundled_source(st, root, relative, leaf)
     if str_eq(path, "") { return false }
     if find_indexed_loaded_path(ivec_get(loader, 4), ivec_get(loader, 0), path) >= 0 { return true }
-    return load_module_exports(st, loader, root, path, logical, true)
+    return load_module_exports(st, loader, root, path, logical, true, false)
 }
 
 fn load_implicit_path(st: CompilerState, loader: i64, root: String, path: String, logical: String) -> bool {
