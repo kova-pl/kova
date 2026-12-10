@@ -41,6 +41,7 @@ static void test_publication(const char* dir, const char* path) {
     keel_obs_shm_oob_handle_t handle;
     assert(keel_obs_shm_oob_open(&handle, dir, path, 0, 42, 0) == 0);
     assert(handle.is_shared_file);
+    assert(handle.hdr->version == KEEL_OBS_SHM_VERSION_V2);
 
     keel_obs_shm_event64_t event = {.site_id = 11};
     keel_obs_shm_oob_publish_event(&handle, &event);

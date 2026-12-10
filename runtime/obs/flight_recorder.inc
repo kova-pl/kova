@@ -253,7 +253,7 @@ int keel_obs_shm_oob_open(keel_obs_shm_oob_handle_t* out, const char* dir_path,
 #endif
     keel_obs_populate_boot_contract_v1(&out->hdr->boot, compiled_opt, (uint8_t)out->recovery_class,
                                        shared_ok, map_bytes, 0, 1u, 64u, 0u, 0u, -1);
-    out->hdr->version = 1u;
+    out->hdr->version = KEEL_OBS_SHM_VERSION_V2;
     out->hdr->restart_gen = restart_gen;
     out->hdr->recovery_class = out->recovery_class;
     out->hdr->capacity_slots = KEEL_OBS_SHM_EVENT_SLOTS;

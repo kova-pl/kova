@@ -102,7 +102,10 @@ static inline const keel_obs_shm_header_t* keel_flight_map_readonly(const char* 
     close(fd);
     if (hdr == MAP_FAILED) return NULL;
     if (__atomic_load_n(&hdr->magic, __ATOMIC_ACQUIRE) == KEEL_OBS_SHM_MAGIC &&
-        hdr->version == 1u && hdr->capacity_slots == KEEL_OBS_SHM_EVENT_SLOTS &&
+        (hdr->version == KEEL_OBS_SHM_VERSION_V1 || hdr->version == KEEL_OBS_SHM_VERSION_V2) &&
+        hdr->boot.magic == KEEL_BOOT_CONTRACT_MAGIC_V1 &&
+        hdr->boot.header_bytes == sizeof(hdr->boot) &&
+        hdr->capacity_slots == KEEL_OBS_SHM_EVENT_SLOTS &&
         hdr->recovery_class == KEEL_OBS_RECOVERY_POSTMORTEM_SHM &&
         hdr->boot.shm_mapped_bytes == *bytes)
         return hdr;

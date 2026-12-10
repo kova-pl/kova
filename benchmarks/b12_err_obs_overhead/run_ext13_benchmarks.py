@@ -12,6 +12,7 @@ import re
 import resource
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -58,6 +59,36 @@ def _process_flight(directory: pathlib.Path, pid: int) -> pathlib.Path:
 def _limit_boot_descriptors() -> None:
     _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     resource.setrlimit(resource.RLIMIT_NOFILE, (32, hard))
+
+
+def _check_shm_versions(inspect_bin: pathlib.Path, v2_file: pathlib.Path, v2: dict) -> None:
+    assert v2["wire_version"] == 2 and v2["boot_contract"]["present"] is True, v2
+    assert v2["primary_site_id"] == 0x132577, v2
+
+    # Frozen little-endian v1 prefix and FatalPacketV1 at byte 232.
+    legacy_file = v2_file.with_name("legacy-v1.shm")
+    fixture = bytearray(304)
+    struct.pack_into("<QIIII", fixture, 0, 0x4B4F5653484D3031, 1, 37, 1, 4096)
+    struct.pack_into("<IIII", fixture, 232, 1, 102, 0x132577, 37)
+    with legacy_file.open("wb") as stream:
+        stream.write(fixture)
+        stream.truncate(4 * 1024 * 1024)
+    legacy = json.loads(subprocess.check_output([str(inspect_bin), str(legacy_file)], text=True))
+    assert legacy["wire_version"] == 1 and legacy["boot_contract"]["present"] is False, legacy
+    assert legacy["restart_gen"] == 37, legacy
+    for field in ("verdict", "primary_site_id"):
+        assert legacy[field] == v2[field], (legacy, v2)
+
+    # Early boot-prefixed writers also stamped v1 at byte 520.
+    prefixed_file = v2_file.with_name("boot-prefixed-v1.shm")
+    shutil.copyfile(v2_file, prefixed_file)
+    with prefixed_file.open("r+b") as stream:
+        stream.seek(520)
+        stream.write(struct.pack("<I", 1))
+    prefixed = json.loads(subprocess.check_output([str(inspect_bin), str(prefixed_file)], text=True))
+    assert prefixed["wire_version"] == 1, prefixed
+    for field in ("boot_contract", "verdict", "primary_site_id"):
+        assert prefixed[field] == v2[field], (prefixed, v2)
 
 
 def run_all_benchmarks_and_slices() -> Dict[str, Any]:
@@ -198,6 +229,7 @@ def run_all_benchmarks_and_slices() -> Dict[str, Any]:
         assert inv_proc.wait(timeout=5) == 134
         inv_shm = _process_flight(kova_uid_dir, inv_proc.pid)
         inv_digest = json.loads(subprocess.check_output([str(inspect_bin), str(inv_shm)], text=True))
+        _check_shm_versions(inspect_bin, inv_shm, inv_digest)
 
         # Slice 4: Torn odd SeqLock anti-hallucination child
         torn_shm = kova_uid_dir / "slice_torn.shm"
