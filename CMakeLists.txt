@@ -665,10 +665,14 @@ add_library(keel_rt_sys_objects OBJECT
     runtime/native/rt_debug.c
 )
 if(_keel_musl_triple AND NOT KEEL_PREBUILT_RUNTIME_DIR)
-    # The static-musl crypto unit must bind OpenSSL symbols at link time;
-    # dlopen is unavailable in these generated executables. Keep the OS and
-    # CSPRNG unit independent so non-crypto targets never extract OpenSSL.
-    target_compile_definitions(keel_rt_sys_objects PRIVATE KEEL_CRYPTO_STATIC_OPENSSL)
+    # The static-musl crypto unit binds the SDK provider at link time.
+    # Keep OS and CSPRNG shims independent of the provider archive.
+    if(_keel_static_aws_lc)
+        target_compile_definitions(keel_rt_sys_objects PRIVATE KEEL_CRYPTO_STATIC_AWS_LC)
+        target_include_directories(keel_rt_sys_objects SYSTEM PRIVATE "${_keel_static_sdk_include}")
+    else()
+        target_compile_definitions(keel_rt_sys_objects PRIVATE KEEL_CRYPTO_STATIC_OPENSSL)
+    endif()
 endif()
 # Release executables can select these entry objects ahead of keel_rt.
 # The full runtime remains available to diagnostics clients and embedders.
@@ -745,7 +749,7 @@ endif()
 if(_keel_musl_triple AND NOT KEEL_PREBUILT_RUNTIME_DIR)
     # Generated musl binaries link libkeel_rt.a followed by
     # libkeel_crypto_rt.a. Export the SDK's libcrypto archive under that name
-    # so OpenSSL objects are pulled only when a user program references them.
+    # so crypto objects are pulled only when a user program references them.
     set(_keel_crypto_archive
         "${CMAKE_CURRENT_BINARY_DIR}/${CMAKE_STATIC_LIBRARY_PREFIX}keel_crypto_rt${CMAKE_STATIC_LIBRARY_SUFFIX}")
     add_custom_command(OUTPUT "${_keel_crypto_archive}"
@@ -1232,7 +1236,13 @@ if(NOT _keel_compiler_only AND _keel_musl_triple)
     install(FILES "${CMAKE_CURRENT_BINARY_DIR}/${_keel_packaged_crypto_license}" DESTINATION share/licenses)
     add_library(keel_rt_tls_static STATIC runtime/native/rt_tls_dyn.c)
     target_include_directories(keel_rt_tls_static PRIVATE runtime/abi/include)
-    target_compile_definitions(keel_rt_tls_static PRIVATE _GNU_SOURCE KEEL_TLS_STATIC_OPENSSL)
+    target_compile_definitions(keel_rt_tls_static PRIVATE _GNU_SOURCE)
+    if(_keel_static_aws_lc)
+        target_compile_definitions(keel_rt_tls_static PRIVATE KEEL_TLS_STATIC_AWS_LC)
+        target_include_directories(keel_rt_tls_static SYSTEM PRIVATE "${_keel_static_sdk_include}")
+    else()
+        target_compile_definitions(keel_rt_tls_static PRIVATE KEEL_TLS_STATIC_OPENSSL)
+    endif()
     target_compile_options(keel_rt_tls_static PRIVATE -ffunction-sections -fdata-sections -fvisibility=hidden
         ${_keel_rt_atomic_flags})
     keel_enable_warnings(keel_rt_tls_static)

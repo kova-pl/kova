@@ -18,7 +18,15 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(_WIN32)
+#if defined(KEEL_CRYPTO_STATIC_AWS_LC)
+#include <openssl/crypto.h>
+#include <openssl/evp.h>
+#include <openssl/hmac.h>
+#if !defined(OPENSSL_IS_AWSLC) || !defined(OPENSSL_THREADS)
+#error "Static AWS-LC crypto requires thread-enabled AWS-LC headers"
+#endif
+#define CRYPTO_CALL(name) name
+#elif defined(_WIN32)
 #include <wchar.h>
 #else
 #if !defined(KEEL_CRYPTO_STATIC_OPENSSL)
@@ -34,7 +42,10 @@ static void crypto_wipe(uint8_t* bytes, size_t len) {
     }
 }
 
-/* OpenSSL 3 ABI shared by the dynamic and static crypto bindings. */
+#if !defined(KEEL_CRYPTO_STATIC_AWS_LC)
+#define CRYPTO_CALL(name) crypto.name
+
+/* OpenSSL 3 ABI shared by the dynamic and legacy static crypto bindings. */
 typedef struct evp_cipher_st EVP_CIPHER;
 typedef struct evp_cipher_ctx_st EVP_CIPHER_CTX;
 typedef struct ossl_lib_ctx_st OSSL_LIB_CTX;
@@ -187,15 +198,22 @@ static bool crypto_ready(void) {
 #endif
     return crypto.ready;
 }
+#endif
 
 static int32_t crypto_hmac_sha256(const uint8_t* key, size_t key_len, const uint8_t* data,
                                   size_t len, uint8_t out[KEEL_SHA256_SIZE]) {
-    if (!crypto_ready()) return KEEL_CRYPTO_BACKEND;
     const uint8_t empty = 0;
+#if defined(KEEL_CRYPTO_STATIC_AWS_LC)
+    unsigned int written = 0;
+    bool ok = HMAC(EVP_sha256(), key ? key : &empty, key_len, data ? data : &empty, len,
+                   out, &written) && written == KEEL_SHA256_SIZE;
+#else
+    if (!crypto_ready()) return KEEL_CRYPTO_BACKEND;
     size_t written = 0;
     bool ok = crypto.EVP_Q_mac(NULL, "HMAC", "provider=default", "SHA256", NULL,
                                key ? key : &empty, key_len, data ? data : &empty, len,
                                out, KEEL_SHA256_SIZE, &written) && written == KEEL_SHA256_SIZE;
+#endif
     if (ok) return 0;
     crypto_wipe(out, KEEL_SHA256_SIZE);
     return KEEL_CRYPTO_BACKEND;
@@ -254,7 +272,7 @@ static bool crypto_cipher_update(EVP_CIPHER_CTX* ctx, uint8_t* out, const uint8_
     while (len > 0) {
         int chunk = len > INT_MAX / 2 ? INT_MAX / 2 : (int)len;
         int written = 0;
-        if (crypto.EVP_CipherUpdate(ctx, out, &written, in, chunk) != 1) return false;
+        if (CRYPTO_CALL(EVP_CipherUpdate)(ctx, out, &written, in, chunk) != 1) return false;
         if (out) {
             if (written != chunk) return false;
             out += written;
@@ -268,38 +286,45 @@ static bool crypto_cipher_update(EVP_CIPHER_CTX* ctx, uint8_t* out, const uint8_
 static int32_t crypto_aead(bool seal, const uint8_t key[32], const uint8_t nonce[12],
                            const uint8_t* aad, size_t aad_len, const uint8_t* in, size_t payload_len,
                            uint8_t* out) {
-    enum { EVP_CTRL_AEAD_GET_TAG = 0x10, EVP_CTRL_AEAD_SET_TAG = 0x11 };
     if (!key || !nonce || (!aad && aad_len) || (!in && payload_len) || (!out && payload_len) ||
         payload_len > UINT64_C(0xffffffff) * 64) return KEEL_CRYPTO_INVALID;
-    if (!crypto_ready()) return KEEL_CRYPTO_BACKEND;
     int32_t result = KEEL_CRYPTO_BACKEND;
+#if defined(KEEL_CRYPTO_STATIC_AWS_LC)
+    EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();
+    if (!ctx || EVP_CipherInit_ex(ctx, EVP_chacha20_poly1305(), NULL, key, nonce, seal) != 1) goto done;
+#else
+    enum { EVP_CTRL_AEAD_GET_TAG = 0x10, EVP_CTRL_AEAD_SET_TAG = 0x11 };
+    if (!crypto_ready()) return KEEL_CRYPTO_BACKEND;
     EVP_CIPHER* cipher = crypto.EVP_CIPHER_fetch(NULL, "CHACHA20-POLY1305", "provider=default");
     EVP_CIPHER_CTX* ctx = cipher ? crypto.EVP_CIPHER_CTX_new() : NULL;
     if (!ctx || crypto.EVP_CipherInit_ex2(ctx, cipher, key, nonce, seal, NULL) != 1) goto done;
+#endif
     uint8_t tag[KEEL_POLY1305_TAG_SIZE];
     if (!seal) {
         memcpy(tag, in + payload_len, sizeof(tag));
-        if (crypto.EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_TAG, sizeof(tag), tag) != 1) goto done;
+        if (CRYPTO_CALL(EVP_CIPHER_CTX_ctrl)(ctx, EVP_CTRL_AEAD_SET_TAG, sizeof(tag), tag) != 1) goto done;
     }
     if (!crypto_cipher_update(ctx, NULL, aad, aad_len) ||
         !crypto_cipher_update(ctx, out, in, payload_len)) goto done;
 
     uint8_t tail[KEEL_CHACHA20_KEY_SIZE];
     int written = 0;
-    int ok = crypto.EVP_CipherFinal_ex(ctx, tail, &written);
+    int ok = CRYPTO_CALL(EVP_CipherFinal_ex)(ctx, tail, &written);
     crypto_wipe(tail, sizeof(tail));
     if (!seal && ok != 1) {
         result = KEEL_CRYPTO_AUTH;
         goto done;
     }
     if (ok != 1 || written != 0) goto done;
-    if (seal && crypto.EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_GET_TAG, sizeof(tag), out + payload_len) != 1)
+    if (seal && CRYPTO_CALL(EVP_CIPHER_CTX_ctrl)(ctx, EVP_CTRL_AEAD_GET_TAG, sizeof(tag), out + payload_len) != 1)
         goto done;
     result = 0;
 
 done:
-    crypto.EVP_CIPHER_CTX_free(ctx);
+    CRYPTO_CALL(EVP_CIPHER_CTX_free)(ctx);
+#if !defined(KEEL_CRYPTO_STATIC_AWS_LC)
     crypto.EVP_CIPHER_free(cipher);
+#endif
     if (result != 0) crypto_wipe(out, payload_len + (seal ? KEEL_POLY1305_TAG_SIZE : 0));
     return result;
 }
@@ -468,7 +493,7 @@ int32_t keel_crypto_jwt_verify_signature(const char* token, int64_t token_len, i
         return KEEL_CRYPTO_AUTH;
     uint8_t expected[JWT_HS256_SIGNATURE_LEN];
     int32_t status = jwt_signature(token, input_len, secret, secret_len, expected);
-    if (status == 0 && crypto.CRYPTO_memcmp(expected, token + input_len + 1, sizeof(expected)) != 0)
+    if (status == 0 && CRYPTO_CALL(CRYPTO_memcmp)(expected, token + input_len + 1, sizeof(expected)) != 0)
         status = KEEL_CRYPTO_AUTH;
     crypto_wipe(expected, sizeof(expected));
     return status;
