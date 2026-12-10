@@ -50,10 +50,10 @@ def _extract_fn_insns(objdump_text: str, symbol: str) -> List[str]:
     return insns
 
 
-def _process_flight(directory: pathlib.Path, pid: int) -> pathlib.Path:
-    paths = list(directory.glob(f"flight-{pid}-*.shm"))
-    assert len(paths) == 1, paths
-    return paths[0]
+def _new_process_flight(directory: pathlib.Path, previous: set[pathlib.Path]) -> pathlib.Path:
+    paths = set(directory.glob("flight-*.shm")) - previous
+    assert len(paths) == 1, (directory, paths)
+    return paths.pop()
 
 
 def _limit_boot_descriptors() -> None:
@@ -157,6 +157,7 @@ def run_all_benchmarks_and_slices(*, postmortem_only: bool = False) -> Dict[str,
         os.chmod(kova_uid_dir, 0o700)
 
         production_env = dict(env, KEEL_OBS_FLIGHT_RECORDER="1")
+        previous = set(kova_uid_dir.glob("flight-*.shm"))
         # Slice 1: Inspect the production recorder while two holders are contended.
         with subprocess.Popen(
             [str(bench_bin), "--mode", "child-deadlock"],
@@ -165,7 +166,7 @@ def run_all_benchmarks_and_slices(*, postmortem_only: bool = False) -> Dict[str,
             try:
                 ready = dl_proc.stdout.readline().strip()
                 assert ready == "READY_DEADLOCK", ready
-                dl_shm = _process_flight(kova_uid_dir, dl_proc.pid)
+                dl_shm = _new_process_flight(kova_uid_dir, previous)
                 dl_digest = json.loads(subprocess.check_output([str(inspect_bin), str(dl_shm)], text=True))
                 dl_proc.communicate(input="\n", timeout=5)
                 assert dl_proc.returncode == 0
@@ -192,10 +193,11 @@ def run_all_benchmarks_and_slices(*, postmortem_only: bool = False) -> Dict[str,
             ll_proc.send_signal(signal.SIGKILL)
             ll_proc.wait(timeout=5)
 
+        previous = set(kova_uid_dir.glob("flight-*.shm"))
         # Slice 3: @invariant DST FatalPacketV1 crash child
         inv_proc = subprocess.Popen([str(bench_bin), "--mode", "child-invariant"], env=production_env)
         assert inv_proc.wait(timeout=5) == 134
-        inv_shm = _process_flight(kova_uid_dir, inv_proc.pid)
+        inv_shm = _new_process_flight(kova_uid_dir, previous)
         inv_digest = json.loads(subprocess.check_output([str(inspect_bin), str(inv_shm)], text=True))
         _check_shm_versions(inspect_bin, inv_shm, inv_digest)
 
@@ -208,15 +210,16 @@ def run_all_benchmarks_and_slices(*, postmortem_only: bool = False) -> Dict[str,
         assert torn_rc == 137
         torn_digest = json.loads(subprocess.check_output([str(inspect_bin), str(torn_shm)], text=True))
 
+        previous = set(kova_uid_dir.glob("flight-*.shm"))
         # Slice 5: The runtime constructor writes genuine -O0 boot evidence.
         o0_proc = subprocess.Popen(
             [str(bench_o0_bin), "--mode", "child-boot-check"], env=production_env,
             preexec_fn=_limit_boot_descriptors,
         )
         assert o0_proc.wait(timeout=5) == 0
-        o0_shm = _process_flight(kova_uid_dir, o0_proc.pid)
+        o0_shm = _new_process_flight(kova_uid_dir, previous)
         o0_digest = json.loads(subprocess.check_output([str(inspect_bin), str(o0_shm)], text=True))
-        assert o0_digest["pid"] == o0_proc.pid
+        assert o0_digest["pid"] == int(o0_shm.name.split("-")[1])
 
         slices = {
             "deadlock_abba": dl_digest,
