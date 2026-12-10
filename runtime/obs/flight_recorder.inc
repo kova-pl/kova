@@ -379,12 +379,9 @@ void keel_obs_flight_start(void) {
 static void flight_publish_event(flight_writer_t* writer, const keel_obs_shm_event64_t* ev) {
     keel_obs_shm_header_t* hdr = writer->handle->hdr;
     uint64_t idx = writer->cursor;
-    if (idx >= hdr->capacity_slots) {
-        flight_drop(hdr);
-        return;
-    }
+    if (idx >= hdr->capacity_slots) flight_drop(hdr);
     writer->cursor = idx + 1u;
-    keel_obs_shm_event64_t* slot = &hdr->ring[idx];
+    keel_obs_shm_event64_t* slot = &hdr->ring[idx % KEEL_OBS_SHM_EVENT_SLOTS];
     __atomic_store_n(&slot->seq, 0u, __ATOMIC_RELAXED);
     atomic_thread_fence(memory_order_release);
 #define STORE_EVENT(field) __atomic_store_n(&slot->field, ev->field, __ATOMIC_RELAXED)
@@ -643,10 +640,17 @@ bool keel_obs_flight_check_drop_accounting(void) {
     ok = ok && atomic_load(&handle.hdr->write_cursor) == handle.hdr->capacity_slots &&
          atomic_load(&handle.hdr->dropped_events) == 2u;
 
+    event.site_id = 2;
     flight_submit_event(&handle, &event);
-    flight_publish_wait(KEEL_WAIT_OBS_PARK, (keel_wait_identity_t){0});
+    flight_publish_wait(KEEL_WAIT_OBS_PARK, (keel_wait_identity_t){7, 8, 9});
+    const uint64_t newest = handle.hdr->capacity_slots + 2u;
+    keel_obs_shm_event64_t readback;
     ok = ok && atomic_load(&handle.hdr->dropped_events) == 4u &&
-         atomic_load(&handle.hdr->write_cursor) == handle.hdr->capacity_slots;
+         atomic_load(&handle.hdr->write_cursor) == newest &&
+         !keel_flight_read_event(handle.hdr, 1, &readback) &&
+         keel_flight_read_event(handle.hdr, newest - 1u, &readback) && readback.site_id == 2u &&
+         keel_flight_read_event(handle.hdr, newest, &readback) &&
+         readback.kind == KEEL_WAIT_OBS_PARK && readback.arg0 == 7u;
     flight_close(&handle);
     return ok;
 }
