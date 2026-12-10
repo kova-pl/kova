@@ -16,6 +16,7 @@ extern "C" fn keel_tls_config_retain(handle: i64) -> void
 extern "C" fn keel_tls_config_release(handle: i64) -> void
 extern "C" fn keel_tls_connect_config(fd: i64, config: i64, deadline_ns: u64) -> i64
 extern "C" fn keel_tls_accept_config(fd: i64, config: i64, deadline_ns: u64) -> i64
+extern "C" fn keel_tls_selected_alpn(handle: i64, output: *mut u8, capacity: i64) -> i64
 extern "C" fn keel_tls_send_str(handle: i64, text: String, deadline_ns: u64) -> i64
 extern "C" fn keel_tls_send_buffer(handle: i64, data: i64, deadline_ns: u64) -> i64
 extern "C" fn keel_tls_recv_buffer(handle: i64, data: i64, deadline_ns: u64) -> i64
@@ -185,6 +186,23 @@ impl TlsStream {
     // become the sole owner and close it in place of this TlsStream.
     pub fn runtime_handle(self) -> i64 {
         return self.handle.raw()
+    }
+
+    // Returns None if the handshake selected no ALPN protocol. The caller owns
+    // the returned protocol bytes and must destroy the buffer after use.
+    pub fn selected_alpn(self) -> Result[Option[ByteBuffer], TlsErr] {
+        let handle = self.handle.raw()
+        let length = unsafe { keel_tls_selected_alpn(handle, ptr.from_addr[*mut u8](0), 0) }
+        if length < 0 { return Err(tls_error(length)) }
+        if length == 0 { return Ok(None) }
+        let protocol = Bytes.owned_with_capacity(length) catch { return Err(TlsErr.OutOfMemory) }
+        let count = unsafe { keel_tls_selected_alpn(handle, protocol.as_mut_ptr(), length) }
+        if count < 0 {
+            protocol.destroy()
+            return Err(tls_error(count))
+        }
+        protocol.set_len(count)
+        return Ok(Some(protocol))
     }
 
     // Writes return actual progress, in bytes. The current task deadline and

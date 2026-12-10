@@ -71,7 +71,7 @@ enum {
     SSL_SESS_CACHE_NO_INTERNAL_STORE = 0x200,
     OPENSSL_NPN_NEGOTIATED = 1,
     SSL_TLSEXT_ERR_OK = 0,
-    SSL_TLSEXT_ERR_NOACK = 3,
+    SSL_TLSEXT_ERR_ALERT_FATAL = 2,
     /* ERR_PACK(ERR_LIB_SSL, 0, SSL_R_PEER_DID_NOT_RETURN_A_CERTIFICATE). */
     SSL_MISSING_PEER_CERT_ERROR = (20 << 23) | 199,
     X509_V_OK = 0,
@@ -609,7 +609,7 @@ static int tls_select_alpn(SSL* ssl, const unsigned char** out, unsigned char* o
     unsigned char* selected = NULL;
     if (tls.SSL_select_next_proto(&selected, out_length, config->alpn, config->alpn_length,
                                   peer, peer_length) != OPENSSL_NPN_NEGOTIATED) {
-        return SSL_TLSEXT_ERR_NOACK;
+        return SSL_TLSEXT_ERR_ALERT_FATAL;
     }
     *out = selected;
     return SSL_TLSEXT_ERR_OK;
@@ -917,6 +917,32 @@ static bool tls_same_settings(const tls_settings_t* left, const tls_settings_t* 
         tls_same_text(left->default_ca_dirs, right->default_ca_dirs);
 }
 
+static bool tls_path_cacheable(const char* path, size_t length) {
+    if (!length) return true;
+#if defined(_WIN32)
+    /* Drive-relative and root-relative paths depend on the working directory. */
+    return length >= 3 && strchr("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz", path[0]) &&
+           path[1] == ':' && (path[2] == '/' || path[2] == '\\');
+#else
+    return path[0] == '/';
+#endif
+}
+
+static bool tls_settings_cacheable(const tls_settings_t* settings) {
+    const char* files[] = { settings->cert_file, settings->key_file, settings->ca_file,
+                            settings->default_ca_file };
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); ++i) {
+        if (files[i] && !tls_path_cacheable(files[i], strlen(files[i]))) return false;
+    }
+    const char* dir = settings->default_ca_dirs;
+    while (dir && *dir) {
+        const char* end = strchr(dir, TLS_CA_DIR_SEPARATOR);
+        if (!tls_path_cacheable(dir, end ? (size_t)(end - dir) : strlen(dir))) return false;
+        dir = end ? end + 1 : NULL;
+    }
+    return true;
+}
+
 /* A cache reference is separate from the caller and stream references.
  * Expired credentials are rebuilt on demand. Construction can race without
  * holding the cache gate across filesystem access or OpenSSL calls. */
@@ -953,12 +979,13 @@ static int64_t tls_legacy_handshake(int64_t fd, tls_settings_t settings, uint64_
     status = tls_ready(deadline);
     if (status != KEEL_TLS_OK) return status;
     tls_default_trust_paths(&settings);
-    tls_config_t* config = tls_cache_available ? tls_cache_get(&settings, NULL) : NULL;
+    const bool cacheable = tls_cache_available && tls_settings_cacheable(&settings);
+    tls_config_t* config = cacheable ? tls_cache_get(&settings, NULL) : NULL;
     if (!config) {
         int64_t built = tls_config_create(&settings, NULL, 0);
         if (built < 0) return built;
         config = (tls_config_t*)(intptr_t)built;
-        tls_config_t* existing = tls_cache_available ? tls_cache_get(&settings, config) : NULL;
+        tls_config_t* existing = cacheable ? tls_cache_get(&settings, config) : NULL;
         if (existing) {
             tls_config_release(config);
             config = existing;

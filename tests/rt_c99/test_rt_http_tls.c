@@ -22,6 +22,7 @@
 #include <errno.h>
 #include <pthread.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 #endif
@@ -652,9 +653,12 @@ static void cleanup_scratch(void) {
         scratch_path(path, sizeof(path), files[i]);
         remove(path);
     }
+    scratch_path(path, sizeof(path), "empty");
 #ifdef _WIN32
+    RemoveDirectoryA(path);
     RemoveDirectoryA(scratch_dir);
 #else
+    rmdir(path);
     rmdir(scratch_dir);
 #endif
 }
@@ -842,6 +846,43 @@ static void test_https(const certs_t* certs, const char* host, const char* ca, b
     close_peers(&peers);
 }
 
+static void test_relative_tls_paths(void) {
+    const certs_t relative = { .ca = "ca.pem", .cert = "server.pem", .key = "server.key" };
+    char original[PATH_CAPACITY];
+    char empty[PATH_CAPACITY];
+    scratch_path(empty, sizeof(empty), "empty");
+#ifdef _WIN32
+    DWORD length = GetCurrentDirectoryA(sizeof(original), original);
+    require(length > 0 && length < sizeof(original), "save current directory");
+    require(CreateDirectoryA(empty, NULL), "create empty TLS directory");
+    require(SetCurrentDirectoryA(scratch_dir), "enter TLS credential directory");
+#else
+    require(getcwd(original, sizeof(original)) != NULL, "save current directory");
+    require(mkdir(empty, 0700) == 0, "create empty TLS directory");
+    require(chdir(scratch_dir) == 0, "enter TLS credential directory");
+#endif
+    test_https(&relative, "localhost", relative.ca, true);
+
+#ifdef _WIN32
+    require(SetCurrentDirectoryA("empty"), "enter empty TLS directory");
+#else
+    require(chdir("empty") == 0, "enter empty TLS directory");
+#endif
+    peers_t peers = open_peers();
+    const uint64_t deadline = keel_monotonic_now_ns() + second;
+    const int64_t server = keel_tls_accept_fd(peers.server, relative.cert, relative.key, deadline);
+    const int64_t client = keel_tls_connect_fd(peers.client, "localhost", relative.ca,
+                                               keel_monotonic_now_ns() + second);
+    close_peers(&peers);
+#ifdef _WIN32
+    require(SetCurrentDirectoryA(original), "restore current directory");
+#else
+    require(chdir(original) == 0, "restore current directory");
+#endif
+    require(server == KEEL_TLS_BAD_CONFIG, "relative cert and key are resolved in the current directory");
+    require(client == KEEL_TLS_BAD_CONFIG, "relative CA is resolved in the current directory");
+}
+
 static const char managed_reply[] = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
 
 typedef struct {
@@ -908,6 +949,52 @@ static void expect_alpn(int64_t stream) {
     require(keel_tls_selected_alpn(stream, NULL, 0) == sizeof(protocol), "query negotiated ALPN size");
     require(keel_tls_selected_alpn(stream, protocol, sizeof(protocol)) == sizeof(protocol) &&
             memcmp(protocol, "h2", sizeof(protocol)) == 0, "negotiate server-preferred ALPN");
+}
+
+static void test_prepared_alpn(const certs_t* certs) {
+    const int64_t alpn = keel_bytes_create_owned(9);
+    require(alpn > 0, "allocate ALPN offer");
+    memcpy(keel_bytes_data(alpn), "\x02" "h2", 3);
+    keel_bytes_commit(alpn, 3);
+    const int64_t server = keel_tls_server_config_create(certs->cert, certs->key, NULL,
+                                                         KEEL_TLS_VERSION_1_3, alpn);
+    require(server > 0, "prepare h2-only server");
+    memcpy(keel_bytes_data(alpn), "\x08" "http/1.1", 9);
+    keel_bytes_commit(alpn, 9);
+
+    for (int offer = 0; offer <= 1; ++offer) {
+        const int64_t client = keel_tls_client_config_create("localhost", certs->ca, NULL, NULL,
+                                                             KEEL_TLS_VERSION_1_3, offer ? alpn : 0);
+        require(client > 0, "prepare client for ALPN handshake");
+        peers_t peers = open_peers();
+        const uint64_t deadline = keel_monotonic_now_ns() + 5 * second;
+        prepared_accept_t accept = { peers.server, server, deadline, 0 };
+        worker_t worker;
+        start_worker(&worker, accept_prepared, &accept);
+        const int64_t stream = keel_tls_connect_config(peers.client, client, deadline);
+        join_worker(&worker);
+        if (offer) {
+            require(stream == KEEL_TLS_HANDSHAKE_FAILED && accept.stream == KEEL_TLS_HANDSHAKE_FAILED,
+                    "reject disjoint ALPN offers");
+        } else {
+            require(stream > 0 && accept.stream > 0, "handshake without a client ALPN offer");
+            require(keel_tls_selected_alpn(stream, NULL, 0) == 0 &&
+                    keel_tls_selected_alpn(accept.stream, NULL, 0) == 0, "report absent ALPN selection");
+            /* Drain the TLS 1.3 session tickets before closing the client. */
+            char payload = 0;
+            require(keel_tls_write(accept.stream, "x", 1, deadline) == 1 &&
+                    keel_tls_read(stream, &payload, 1, deadline) == 1 && payload == 'x',
+                    "exchange application data without negotiated ALPN");
+            require(keel_tls_close(stream, deadline) == KEEL_TLS_OK, "shut down client without ALPN");
+            require(keel_tls_close(accept.stream, deadline) == KEEL_TLS_OK, "shut down server without ALPN");
+            peers.client = -1;
+            peers.server = -1;
+        }
+        close_peers(&peers);
+        keel_tls_config_release(client);
+    }
+    keel_bytes_destroy(alpn);
+    keel_tls_config_release(server);
 }
 
 static void test_prepared_tls(const certs_t* certs) {
@@ -1011,6 +1098,8 @@ int main(void) {
         test_https(&certs, "localhost", certs.other, false);
         test_https(&certs, "wrong.localhost", certs.ca, false);
         test_idle_https_shutdown(&certs);
+        test_relative_tls_paths();
+        test_prepared_alpn(&certs);
         test_prepared_tls(&certs);
     } else {
         puts("HTTPS skipped because the dynamic OpenSSL 3 backend is unavailable");
