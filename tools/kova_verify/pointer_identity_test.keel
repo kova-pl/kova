@@ -56,7 +56,7 @@ fn e2e_buffer_pointer_roundtrip() -> void {
         "@io\n" +
         "fn save_pointer(slots: i64, p: usize) {\n" +
         "    let s = builtin.bitcast[i64](unsafe { keel_typed_buf_data(slots) })\n" +
-        "    unsafe { ptr_store[usize](s + 1, 0, p) }\n" +
+        "    unsafe { ptr_store[usize](s + 8, 0, p) }\n" +
         "}\n" +
         "@io\n" +
         "fn restore_pointer(slots: i64) -> usize {\n" +
@@ -120,5 +120,71 @@ fn e2e_buffer_pointer_roundtrip() -> void {
             return
         }
         assert_msg(!bad.all_passed && bad.refuted_functions == 1, "Z3 must reject invalid restored pointer access in " + name)
+    }
+}
+
+@test("pointer-sized accesses reject byte misalignment and invalid byte ranges in Z3")
+fn e2e_pointer_byte_bounds() -> void {
+    // The verifier's machine model uses 64-bit usize/i64 and 8-byte slots.
+    let source = "package fv_pointer_byte_bounds\n" +
+        "import std.contracts.math.{requires, ensures}\n" +
+        "extern \"C\" fn keel_typed_buf_data(handle: i64) -> usize\n" +
+        "@requires(expr: \"buf_alive(slots) && buf_cap(slots) == 2 && buf_len(slots) == 2\")\n" +
+        "@ensures(expr: \"result == p\")\n" +
+        "@io\n" +
+        "pub fn misaligned_store(slots: i64, p: usize) -> usize {\n" +
+        "    let s = builtin.bitcast[i64](unsafe { keel_typed_buf_data(slots) })\n" +
+        "    unsafe { ptr_store[usize](s + 1, 0, p) }\n" +
+        "    return unsafe { ptr_load[usize](s, 1) }\n" +
+        "}\n" +
+        "@requires(expr: \"buf_alive(slots) && buf_cap(slots) == 2 && buf_len(slots) == 2\")\n" +
+        "@ensures(expr: \"result == p\")\n" +
+        "@io\n" +
+        "pub fn misaligned_load(slots: i64, p: usize) -> usize {\n" +
+        "    let s = builtin.bitcast[i64](unsafe { keel_typed_buf_data(slots) })\n" +
+        "    unsafe { ptr_store[usize](s, 1, p) }\n" +
+        "    return unsafe { ptr_load[usize](s + 1, 0) }\n" +
+        "}\n" +
+        "@requires(expr: \"buf_alive(slots) && buf_cap(slots) == 2\")\n" +
+        "@ensures(expr: \"result == p && buf_at(slots, 1) == p\")\n" +
+        "@io\n" +
+        "pub fn aligned_bytes(slots: i64, p: usize) -> usize {\n" +
+        "    let s = builtin.bitcast[i64](unsafe { keel_typed_buf_data(slots) })\n" +
+        "    unsafe { ptr_store[usize](s + 8, 0, p) }\n" +
+        "    assert(unsafe { ptr_load[usize](s, 1) } == p)\n" +
+        "    assert(unsafe { ptr_load[usize](s - 8, 2) } == p)\n" +
+        "    return unsafe { ptr_load[usize](s + 16, -1) }\n" +
+        "}\n" +
+        "@requires(expr: \"buf_alive(slots) && buf_cap(slots) == 2\")\n" +
+        "@io\n" +
+        "pub fn past_byte_end(slots: i64) {\n" +
+        "    let s = builtin.bitcast[i64](unsafe { keel_typed_buf_data(slots) })\n" +
+        "    unsafe { ptr_store[usize](s + 16, 0, 7) }\n" +
+        "}\n" +
+        "@requires(expr: \"buf_alive(slots) && buf_cap(slots) == 2\")\n" +
+        "@io\n" +
+        "pub fn before_byte_base(slots: i64) {\n" +
+        "    let s = builtin.bitcast[i64](unsafe { keel_typed_buf_data(slots) })\n" +
+        "    unsafe { ptr_store[usize](s - 8, 0, 7) }\n" +
+        "}\n" +
+        "@requires(expr: \"buf_alive(slots) && buf_cap(slots) == 2\")\n" +
+        "@io\n" +
+        "pub fn scaled_index_overflow(slots: i64) {\n" +
+        "    let s = builtin.bitcast[i64](unsafe { keel_typed_buf_data(slots) })\n" +
+        "    unsafe { ptr_store[usize](s, 2305843009213693952, 7) }\n" +
+        "}\n"
+    let analysis = emit_and_load_analysis(source, "pointer_byte_bounds")
+    let good = verify_analysis_json_str(analysis, "aligned_bytes", default_z3_bin(), default_tmp_dir()) catch {
+        assert_msg(false, "failed to check aligned byte offsets")
+        return
+    }
+    assert_msg(good.all_passed && good.proved_functions == 1, "8-byte displacements must agree with usize element indices and buf_at")
+    for name in ["misaligned_store", "misaligned_load", "past_byte_end", "before_byte_base", "scaled_index_overflow"] {
+        let bad = verify_analysis_json_str(analysis, name, default_z3_bin(), default_tmp_dir()) catch {
+            assert_msg(false, "failed to check pointer byte range in " + name)
+            return
+        }
+        assert_msg(!bad.all_passed && bad.refuted_functions == 1, "Z3 must reject invalid byte access in " + name)
+        assert_msg(bad.reports.index_get(0).verdict == "REFUTED", "invalid byte access must be REFUTED in " + name)
     }
 }
