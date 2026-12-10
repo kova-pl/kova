@@ -8,6 +8,7 @@ import std.collections.{Vec}
 import std.internal.opaque.{OpaqueHandle}
 import std.mem.{__alloc_state, __free_state, keel_sync_resource_lock, keel_sync_resource_unlock}
 import std.internal.task.{is_canceled, is_cancelled}
+import std.sync.{Completion}
 
 extern "C" fn keel_vthread_isolated_create(workers: i64, max_tasks: i64) -> i64
 extern "C" fn keel_vthread_local_create(max_tasks: i64) -> i64
@@ -458,4 +459,164 @@ fn with_task_scope[T](mgr: TaskMgr, deadline_ns: i64, body: fn(TaskScope) -> T) 
     unsafe { keel_cleanup_pop(guard) }
     drain_and_destroy_scope(guard)
     return Ok(move result)
+}
+
+struct ParBatch {
+    start: Completion,
+    winner: i64,
+}
+
+fn par_batch() -> i64 {
+    let address = __alloc_state(sizeof[ParBatch]())
+    if address == 0 { return 0 }
+    let Some(start) = Completion.try_create() else {
+        __free_state(address)
+        return 0
+    }
+    unsafe { ptr_store[ParBatch](address, 0, ParBatch { start: start, winner: 0 }) }
+    return address
+}
+
+fn par_batch_destroy(address: i64) {
+    let batch = unsafe { ptr_load[ParBatch](address, 0) }
+    batch.start.destroy()
+    __free_state(address)
+}
+
+fn par_slot[T, E]() -> i64 {
+    let mask = alignof[Option[Result[T, E]]]() - 1
+    let storage = __alloc_state(sizeof[Option[Result[T, E]]]() + mask)
+    if storage != 0 {
+        unsafe { ptr_store[Option[Result[T, E]]]((storage + mask) & ~mask, 0, None) }
+    }
+    return storage
+}
+
+fn par_output[T, E](storage: i64) -> Result[T, E] {
+    let mask = alignof[Option[Result[T, E]]]() - 1
+    let slot = unsafe { ptr_load[Option[Result[T, E]]]((storage + mask) & ~mask, 0) }
+    match move slot {
+        Some(move result) => { return move result },
+        None => { return par_invariant[Result[T, E]]("drained parallel branch did not publish a result") },
+    };
+}
+
+fn par_spawn[T, E](children: TaskScope, batch_address: i64, storage: i64, index: i64,
+                   body: fn() -> Result[T, E]) -> Result[void, SpawnErr] {
+    let start = unsafe { ptr_load[ParBatch](batch_address, 0) }.start
+    return children.spawn(move || {
+        // No branch executes until the entire batch has been admitted.
+        start.wait() catch { return }
+        let result = body()
+        let failed = result.is_err()
+        let mask = alignof[Option[Result[T, E]]]() - 1
+        unsafe { ptr_store[Option[Result[T, E]]]((storage + mask) & ~mask, 0, Some(move result)) }
+        if failed && index != 0 {
+            // Publish the winning index before cancellation wakes its siblings.
+            let gate = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](batch_address)) }
+            let mut batch = unsafe { ptr_load[ParBatch](batch_address, 0) }
+            let first = batch.winner == 0
+            if first {
+                batch.winner = index
+                unsafe { ptr_store[ParBatch](batch_address, 0, batch) }
+            }
+            unsafe { keel_sync_resource_unlock(gate) }
+            if first { children.cancel() }
+        }
+    })
+}
+
+fn par_join(children: TaskScope, address: i64) -> Result[i64, SpawnErr] {
+    let start = unsafe { ptr_load[ParBatch](address, 0) }.start
+    start.complete()
+    let status = children.join()
+    let batch = unsafe { ptr_load[ParBatch](address, 0) }
+    if batch.winner != 0 { return Ok(batch.winner) }
+    if status != 0 { return Err(if status < 0 { SpawnErr.ShuttingDown } else { SpawnErr.Other }) }
+    return Ok(0)
+}
+
+fn par_invariant[T](message: String) -> T {
+    assert_msg(false, message)
+    return par_invariant[T](message)
+}
+
+fn par_failure[T, E](storage: i64) -> E {
+    match par_output[T, E](storage) {
+        Ok(_) => { return par_invariant[E]("parallel failure slot contains a success") },
+        Err(move error) => { return move error },
+    };
+}
+
+fn par_pair[A, B, E](mgr: TaskMgr, first: fn() -> Result[A, E], second: fn() -> Result[B, E],
+                     a: i64, b: i64, fail_fast: bool) -> Result[i64, SpawnErr] {
+    let batch = par_batch()
+    if batch == 0 { return Err(SpawnErr.Overloaded) }
+    defer par_batch_destroy(batch)
+    return try with_task_scope[Result[i64, SpawnErr]](mgr, 0, |children| {
+        try par_spawn[A, E](children, batch, a, if fail_fast { 1 } else { 0 }, first)
+        try par_spawn[B, E](children, batch, b, if fail_fast { 2 } else { 0 }, second)
+        return par_join(children, batch)
+    })
+}
+
+fn par_values[A, B, E](a: i64, b: i64) -> Result[(A, B), E] {
+    return Ok((try par_output[A, E](a), try par_output[B, E](b)))
+}
+
+fn par_values3[A, B, C, E](a: i64, b: i64, c: i64) -> Result[(A, B, C), E] {
+    return Ok((try par_output[A, E](a), try par_output[B, E](b), try par_output[C, E](c)))
+}
+
+// Runs both branches in one scope. The outer result reports admission or
+// scope failure. The inner result preserves the first observed branch error.
+// Branches should clean up owned resources before returning a discarded value.
+pub fn par[A, B, E](mgr: TaskMgr, first: fn() -> Result[A, E], second: fn() -> Result[B, E]) -> Result[Result[(A, B), E], SpawnErr] {
+    let a = par_slot[A, E]()
+    defer __free_state(a)
+    let b = par_slot[B, E]()
+    defer __free_state(b)
+    if a == 0 || b == 0 { return Err(SpawnErr.Overloaded) }
+    let winner = try par_pair[A, B, E](mgr, first, second, a, b, true)
+    let result: Result[(A, B), E] = if winner == 1 { Err(par_failure[A, E](a)) }
+        else if winner == 2 { Err(par_failure[B, E](b)) }
+        else { par_values[A, B, E](a, b) }
+    return Ok(move result)
+}
+
+pub fn par3[A, B, C, E](mgr: TaskMgr, first: fn() -> Result[A, E], second: fn() -> Result[B, E],
+                        third: fn() -> Result[C, E]) -> Result[Result[(A, B, C), E], SpawnErr] {
+    let a = par_slot[A, E]()
+    defer __free_state(a)
+    let b = par_slot[B, E]()
+    defer __free_state(b)
+    let c = par_slot[C, E]()
+    defer __free_state(c)
+    if a == 0 || b == 0 || c == 0 { return Err(SpawnErr.Overloaded) }
+    let batch = par_batch()
+    if batch == 0 { return Err(SpawnErr.Overloaded) }
+    defer par_batch_destroy(batch)
+    let winner = try (try with_task_scope[Result[i64, SpawnErr]](mgr, 0, |children| {
+        try par_spawn[A, E](children, batch, a, 1, first)
+        try par_spawn[B, E](children, batch, b, 2, second)
+        try par_spawn[C, E](children, batch, c, 3, third)
+        return par_join(children, batch)
+    }))
+    let result: Result[(A, B, C), E] = if winner == 1 { Err(par_failure[A, E](a)) }
+        else if winner == 2 { Err(par_failure[B, E](b)) }
+        else if winner == 3 { Err(par_failure[C, E](c)) }
+        else { par_values3[A, B, C, E](a, b, c) }
+    return Ok(move result)
+}
+
+// Business errors settle independently. Both results retain argument order.
+pub fn par_settled[A, B, E](mgr: TaskMgr, first: fn() -> Result[A, E],
+                            second: fn() -> Result[B, E]) -> Result[(Result[A, E], Result[B, E]), SpawnErr] {
+    let a = par_slot[A, E]()
+    defer __free_state(a)
+    let b = par_slot[B, E]()
+    defer __free_state(b)
+    if a == 0 || b == 0 { return Err(SpawnErr.Overloaded) }
+    let _joined = try par_pair[A, B, E](mgr, first, second, a, b, false)
+    return Ok((par_output[A, E](a), par_output[B, E](b)))
 }
