@@ -247,7 +247,7 @@ class LintCheckMigrationTests(unittest.TestCase):
             demo = self.run_lint(fixtures / name, '--format=json', compiler=relocated)
             self.assertEqual(demo.returncode, 0, f'split stdlib demo lint must succeed for {name}: {demo.stderr}')
             self.assertNotIn('unused_imports', warning_rules(json.loads(demo.stdout)), f'split stdlib imports in {name} must not be reported as unused')
-        backend = self.run_lint(fixtures / 'std_ux_backend_demo.keel', '--format=json', compiler=relocated)
+        backend = self.run_lint(ROOT / 'examples/sql_demo/std_ux_backend_demo.keel', '--format=json', compiler=relocated)
         self.assertEqual(backend.returncode, 0, f'split stdlib backend demo lint must succeed: {backend.stderr}')
         unused_imports = 0
         for warning in json.loads(backend.stdout)['warnings']:
