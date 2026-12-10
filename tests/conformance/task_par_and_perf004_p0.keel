@@ -1,6 +1,7 @@
 package conformance.task_par_and_perf004_p0
 
 import std.bytes.{Bytes}
+import std.err.{AnyError}
 import std.fs.{FsErr, OsFs}
 import std.http.types.{HttpErr, HttpResponse}
 import std.http.wire.{HttpKeepAliveConn}
@@ -8,7 +9,7 @@ import std.internal.opaque.{OpaqueHandle}
 import std.io.{IoErr, Reactor}
 import std.net.{NetErr, TcpStream}
 import std.sync.{Channel, ChannelOf, SyncErr}
-import std.task.{SpawnErr, TaskMgr, monotonic_now_ns, par, par3, par_settled, with_cancel_shield}
+import std.task.{SpawnErr, TaskMgr, monotonic_now_ns, par, par3, par_settled, scope, with_cancel_shield}
 
 enum BranchErr {
     ReadFailed,
@@ -40,6 +41,7 @@ fn parallel_reads() {
     let pair_start = monotonic_now_ns()
     let pair = par[i64, bool, BranchErr](manager,
         || { slow_read(11, READ_DELAY) }, || { Ok((try slow_read(22, READ_DELAY)) == 22) },
+        |_result| { assert(false) }, |_result| { assert(false) },
     ) catch { assert(false); return }
     let (first, second) = pair catch { assert(false); return }
     let pair_elapsed = monotonic_now_ns() - pair_start
@@ -52,6 +54,7 @@ fn parallel_reads() {
         || { slow_read(3, READ_DELAY) },
         || { Ok((try slow_read(2, READ_DELAY)) == 2) },
         || { Ok((1, try slow_read(4, READ_DELAY))) },
+        |_result| { assert(false) }, |_result| { assert(false) }, |_result| { assert(false) },
     ) catch { assert(false); return }
     let (a, b, c) = triple catch { assert(false); return }
     let triple_elapsed = monotonic_now_ns() - triple_start
@@ -93,6 +96,7 @@ fn settled_reads() {
             }
             return result
         },
+        |_result| { assert(false) }, |_result| { assert(false) },
     ) catch { assert(false); return }
     let elapsed = monotonic_now_ns() - start
     assert_eq(first catch { assert(false); return }, 42)
@@ -133,8 +137,9 @@ fn cancel_and_drain() {
     defer cleaned.destroy()
 
     let pair = par[i64, i64, BranchErr](manager,
-        move || { canceled_read(ready, waiting, cleaned) }, move || { fail_when_ready(ready, 1) })
-        catch { assert(false); return }
+        move || { canceled_read(ready, waiting, cleaned) }, move || { fail_when_ready(ready, 1) },
+        |_result| {}, |_result| {},
+    ) catch { assert(false); return }
     assert(match pair { Err(BranchErr.FirstFailure) => true, _ => false })
     assert_eq(cleaned.try_recv() ?? -1, 1)
     assert(cleaned.try_recv().is_none())
@@ -143,6 +148,7 @@ fn cancel_and_drain() {
         move || { canceled_read(ready, waiting, cleaned) },
         move || { canceled_read(ready, waiting, cleaned) },
         move || { fail_when_ready(ready, 2) },
+        |_result| {}, |_result| {}, |_result| {},
     ) catch { assert(false); return }
     assert(match triple { Err(BranchErr.FirstFailure) => true, _ => false })
     assert_eq(cleaned.try_recv() ?? -1, 1)
@@ -159,11 +165,124 @@ fn unadmitted() -> Result[i64, BranchErr] {
 fn partial_admission() {
     let manager = TaskMgr.isolated(1, 1)
     defer manager.destroy()
-    assert(match par[i64, i64, BranchErr](manager, unadmitted, unadmitted) {
+    assert(match par[i64, i64, BranchErr](manager, unadmitted, unadmitted,
+        |_result| { assert(false) }, |_result| { assert(false) }) {
         Err(SpawnErr.Overloaded) => true,
         _ => false,
     })
     assert(manager.join(monotonic_now_ns() + 2000000000))
+}
+
+fn owned_error_on_cancel(ready: Channel, waiting: Channel) -> Result[i64, AnyError] {
+    let error = AnyError.coded("DISCARDED", "independent branch failure")
+    assert(ready.send(1).is_ok())
+    assert(match waiting.recv() { Err(SyncErr.Canceled) => true, _ => false })
+    return Err(move error)
+}
+
+fn owned_winner(ready: Channel, count: i64) -> Result[i64, AnyError] {
+    for _ in 0..count {
+        assert(ready.recv().is_ok())
+    }
+    return Err(AnyError.coded("WINNER", "first observed failure"))
+}
+
+fn discard_owned_error(result: Result[i64, AnyError]) {
+    match result {
+        Err(move error) => {
+            assert_eq(error.code(), "DISCARDED")
+            error.destroy()
+        },
+        Ok(_) => assert(false),
+    };
+}
+
+fn discard_owned_bytes(result: Result[Bytes, AnyError]) {
+    match result {
+        Ok(bytes) => {
+            assert_eq(bytes.capacity(), 64)
+            bytes.destroy()
+        },
+        Err(move error) => { error.destroy(); assert(false) },
+    };
+}
+
+@test("par and par3 discard owned losing results and transfer the winning error")
+fn discard_owned_parallel_results() {
+    let manager = TaskMgr.isolated(3, 0)
+    defer manager.destroy()
+    let ready = Channel.create(2)
+    defer ready.destroy()
+    let waiting = Channel.create(0)
+    defer waiting.destroy()
+    let baseline = AnyError.live_count()
+
+    let pair = par[i64, i64, AnyError](manager,
+        move || { owned_error_on_cancel(ready, waiting) },
+        move || { owned_winner(ready, 1) },
+        discard_owned_error, |_result| { assert(false) },
+    ) catch { assert(false); return }
+    match pair {
+        Err(move error) => {
+            assert_eq(AnyError.live_count(), baseline + 1)
+            assert_eq(error.code(), "WINNER")
+            error.destroy()
+        },
+        Ok(_) => assert(false),
+    };
+    assert_eq(AnyError.live_count(), baseline)
+
+    let triple = par3[i64, Bytes, i64, AnyError](manager,
+        move || { owned_error_on_cancel(ready, waiting) },
+        move || {
+            let bytes = Bytes.owned_with_capacity(64) catch { assert(false); return Err(AnyError.msg("allocation failed")) }
+            assert(ready.send(1).is_ok())
+            return Ok(bytes)
+        },
+        move || { owned_winner(ready, 2) },
+        discard_owned_error, discard_owned_bytes, |_result| { assert(false) },
+    ) catch { assert(false); return }
+    match triple {
+        Err(move error) => {
+            assert_eq(AnyError.live_count(), baseline + 1)
+            assert_eq(error.code(), "WINNER")
+            error.destroy()
+        },
+        Ok(_) => assert(false),
+    };
+    assert_eq(AnyError.live_count(), baseline)
+}
+
+@test("par_settled discards published results when its enclosing scope is canceled")
+fn discard_owned_settled_results() {
+    let manager = TaskMgr.isolated(3, 0)
+    defer manager.destroy()
+    let ready = Channel.create(1)
+    defer ready.destroy()
+    let baseline = AnyError.live_count()
+
+    let outer = scope[void](manager, 0, |parent| {
+        assert(parent.spawn(move || {
+            let result = par_settled[i64, Bytes, AnyError](manager,
+                move || {
+                    let error = AnyError.coded("DISCARDED", "settled branch failure")
+                    assert(ready.send(1).is_ok())
+                    return Err(move error)
+                },
+                move || {
+                    assert(ready.recv().is_ok())
+                    let bytes = Bytes.owned_with_capacity(64) catch { assert(false); return Err(AnyError.msg("allocation failed")) }
+                    parent.cancel()
+                    return Ok(bytes)
+                },
+                discard_owned_error, discard_owned_bytes,
+            )
+            assert(match result { Err(SpawnErr.ShuttingDown) => true, _ => false })
+            assert_eq(AnyError.live_count(), baseline)
+        }).is_ok())
+    })
+    assert(match outer { Err(SpawnErr.ShuttingDown) => true, _ => false })
+    assert_eq(AnyError.live_count(), baseline)
 }
 
 // check_task_par_perf004.py checks every case in default and enabled mode.
