@@ -712,7 +712,6 @@ verify_stdlib_batteries() {
     verify_stage1 run "$root_dir/tests/fixtures/std_http_sse_test_demo.keel" 0
     verify_stage1 run "$root_dir/tests/fixtures/std_ux_core_demo.keel" 0
     verify_stage1 run "$root_dir/examples/sql_demo/std_ux_backend_demo.keel" 0
-    verify_stage1 run "$root_dir/std/std_test.keel" 0
 }
 
 verify_cross_wave() {

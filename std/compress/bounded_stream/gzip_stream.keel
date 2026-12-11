@@ -172,38 +172,24 @@ fn bounded_gzip_append_range(
     return Ok(void)
 }
 
-fn bounded_gzip_copy_output(source: ByteBuffer) -> Result[ByteBuffer, GzipError] {
-    let output = source.slice_owned(0, source.len()) catch {
+// Allocate the result independently of the codec arena. Copy the bytes while
+// the arena is live, then return only the caller-owned destination.
+fn bounded_gzip_transcode_owned(data: ByteString, limits: GzipLimits, encode_header: Option[GzipHeader])
+-> Result[ByteBuffer, GzipError] {
+    let Some(scratch) = ArenaMgr.try_create(9223372036854775807) else {
         return Err(GzipError.AllocationFailed)
+    }
+    defer scratch.destroy()
+    let output = Bytes.owned_with_capacity(0) catch { return Err(GzipError.AllocationFailed) }
+    errdefer output.destroy()
+    with (mem: scratch) {
+        let source = try match encode_header {
+            Some(header) => encode_stored(data, header, limits),
+            None => decode(data, limits),
+        }
+        output.append_bytes(source) catch { return Err(GzipError.AllocationFailed) }
     }
     return Ok(output)
-}
-
-// The codec allocates in the active scope. Give each call a private arena
-// that is destroyed after the copy. The wire size preflight and decoder quota
-// bound output independently of scratch space used by buffer growth.
-fn bounded_gzip_encode_owned(data: ByteString, limits: GzipLimits)
--> Result[ByteBuffer, GzipError] {
-    let Some(scratch) = ArenaMgr.try_create(9223372036854775807) else {
-        return Err(GzipError.AllocationFailed)
-    }
-    defer scratch.destroy()
-    with (mem: scratch) {
-        let encoded = try encode_stored(data, GzipHeader.new(), limits)
-        return bounded_gzip_copy_output(encoded)
-    }
-}
-
-fn bounded_gzip_decode_owned(data: ByteString, limits: GzipLimits)
--> Result[ByteBuffer, GzipError] {
-    let Some(scratch) = ArenaMgr.try_create(9223372036854775807) else {
-        return Err(GzipError.AllocationFailed)
-    }
-    defer scratch.destroy()
-    with (mem: scratch) {
-        let decoded = try decode(data, limits)
-        return bounded_gzip_copy_output(decoded)
-    }
 }
 
 fn bounded_gzip_stored_wire_size(payload_bytes: i64)
@@ -451,9 +437,10 @@ impl GzipWriter {
             return Err(self.fail(BoundedError.CompressedLimitExceeded))
         }
         let input = self.input
-        let encoded = bounded_gzip_encode_owned(
+        let encoded = bounded_gzip_transcode_owned(
             ByteString.from_bytes(input),
             bounded_gzip_wire_limits(self.limits, self.limits.max_expanded_bytes),
+            Some(GzipHeader.new()),
         ) catch error {
             return Err(self.fail(bounded_gzip_map_error(error)))
         }
@@ -680,9 +667,10 @@ impl GzipReader {
         let scan = bounded_gzip_scan(source, self.limits, self.policy) catch error {
             return Err(self.fail(error))
         }
-        let decoded = bounded_gzip_decode_owned(
+        let decoded = bounded_gzip_transcode_owned(
             source,
             bounded_gzip_wire_limits(self.limits, ceiling),
+            None,
         ) catch error {
             if error == GzipError.QuotaExceeded {
                 return Err(self.fail(self.expansion_failure()))
