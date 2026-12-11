@@ -227,6 +227,20 @@ endif()
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 include(cmake/KeelToolchainCache.cmake)
 
+function(keel_enable_warnings target)
+    if(MSVC)
+        target_compile_options(${target} PRIVATE
+            $<$<COMPILE_LANGUAGE:CXX>:/W4 /utf-8>
+            $<$<COMPILE_LANGUAGE:C>:/W3 /utf-8 /experimental:c11atomics>
+        )
+    else()
+        target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+    if(WIN32)
+        target_compile_definitions(${target} PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    endif()
+endfunction()
+
 # The legacy compiler-only build gets its native inputs from the response file.
 if(NOT _keel_compiler_only)
 set(CMAKE_CXX_STANDARD 23)
@@ -562,20 +576,6 @@ elseif(_keel_lld_is_shared)
 else()
     message(STATUS "Found LLVM ${LLVM_PACKAGE_VERSION} (static) + LLD (${LLD_DIR})")
 endif()
-
-function(keel_enable_warnings target)
-    if(MSVC)
-        target_compile_options(${target} PRIVATE
-            $<$<COMPILE_LANGUAGE:CXX>:/W4 /utf-8>
-            $<$<COMPILE_LANGUAGE:C>:/W3 /utf-8 /experimental:c11atomics>
-        )
-    else()
-        target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
-    endif()
-    if(WIN32)
-        target_compile_definitions(${target} PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
-    endif()
-endfunction()
 
 # 0. runtime: Share source lists between the native core and WASM packs.
 set(_keel_wasm_micro_sources
@@ -1852,9 +1852,18 @@ if(KEEL_PREBUILT_STAGE1_COMPILER)
     keel_stage_cached_file("${KEEL_PREBUILT_STAGE1_COMPILER}" "${_keel_stage1_exe}")
 else()
 set(_keel_stage1_debug_opt --opt=0)
-if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
+if(NOT KEEL_BOOTSTRAP_BACKEND_RSP OR (_keel_compiler_only AND NOT KOVA_BOOTSTRAP MATCHES "\\.py$"))
+    # The compiler-only path gets the backend and runtime from its response
+    # file. Build only the private compatibility archive for the staged code.
+    if(_keel_compiler_only)
+        enable_language(C)
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+            set(_keel_rt_atomic_flags -mno-outline-atomics)
+        endif()
+    endif()
     set(_keel_seed_context_source "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_context_compat.c")
     add_library(keel_seed_context_compat STATIC "${_keel_seed_context_source}")
+    set_target_properties(keel_seed_context_compat PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
     target_include_directories(keel_seed_context_compat PRIVATE runtime/abi/include)
     target_compile_options(keel_seed_context_compat PRIVATE ${_keel_rt_atomic_flags})
     if(MSVC)
@@ -1868,7 +1877,7 @@ set(_keel_bootstrap_std_dir "${CMAKE_CURRENT_SOURCE_DIR}/std")
 set(_keel_bootstrap_source_root "${CMAKE_CURRENT_SOURCE_DIR}")
 set(_keel_bootstrap_entry "${_keel_stage1_entry}")
 set(_keel_bootstrap_std_dep)
-if(NOT _keel_compiler_only AND NOT KOVA_BOOTSTRAP MATCHES "\\.py$")
+if(NOT KOVA_BOOTSTRAP MATCHES "\\.py$")
     # The bootstrap compilers only need the shared memory managers in std.mem.
     # Stage the subset supported by their provider contracts and loader.
     set(_keel_bootstrap_inputs "${CMAKE_CURRENT_BINARY_DIR}/stage0-sources")
@@ -1881,7 +1890,8 @@ if(NOT _keel_compiler_only AND NOT KOVA_BOOTSTRAP MATCHES "\\.py$")
     set(_keel_bootstrap_std_dep "${_keel_bootstrap_std_dir}/mem/${_keel_bootstrap_mem_name}")
     add_custom_command(
         OUTPUT "${_keel_bootstrap_std_dep}"
-        BYPRODUCTS "${_keel_bootstrap_inputs}/runtime/atomic.kova"
+        BYPRODUCTS "${_keel_bootstrap_inputs}/core/atomic.kova"
+                   "${_keel_bootstrap_inputs}/runtime/atomic.kova"
                    "${_keel_bootstrap_inputs}/rt/atomic.kova"
                    "${_keel_bootstrap_entry}"
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/prepare_stage0_std.py"
@@ -1891,6 +1901,34 @@ if(NOT _keel_compiler_only AND NOT KOVA_BOOTSTRAP MATCHES "\\.py$")
                 cmake/prepare_stage0_std.py bootstrap/stage0_atomic.kova
         VERBATIM
         COMMENT "Preparing the Stage-0 standard library")
+    if(_keel_compiler_only)
+        # Retired bundled annotations are accepted only inside the running
+        # compiler's distribution, which must contain the staged sources.
+        set(_keel_bootstrap_bin "${_keel_bootstrap_inputs}/bin")
+        set(_keel_staged_bootstrap "${_keel_bootstrap_bin}/kova${CMAKE_EXECUTABLE_SUFFIX}")
+        get_filename_component(_keel_original_bootstrap_dir "${KOVA_BOOTSTRAP}" DIRECTORY)
+        set(_keel_bootstrap_bridge
+            "${_keel_original_bootstrap_dir}/${CMAKE_SHARED_LIBRARY_PREFIX}keel_llvm_bridge${CMAKE_SHARED_LIBRARY_SUFFIX}")
+        set(_keel_bootstrap_bridge_command)
+        set(_keel_bootstrap_bridge_output)
+        set(_keel_bootstrap_bridge_dep)
+        if(EXISTS "${_keel_bootstrap_bridge}")
+            get_filename_component(_keel_bootstrap_bridge_name "${_keel_bootstrap_bridge}" NAME)
+            set(_keel_bootstrap_bridge_output "${_keel_bootstrap_bin}/${_keel_bootstrap_bridge_name}")
+            set(_keel_bootstrap_bridge_command COMMAND "${CMAKE_COMMAND}" -E copy
+                "${_keel_bootstrap_bridge}" "${_keel_bootstrap_bridge_output}")
+            set(_keel_bootstrap_bridge_dep "${_keel_bootstrap_bridge}")
+        endif()
+        add_custom_command(OUTPUT "${_keel_staged_bootstrap}" ${_keel_bootstrap_bridge_output}
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_bootstrap_bin}"
+            COMMAND "${CMAKE_COMMAND}" -E copy "${KOVA_BOOTSTRAP}" "${_keel_staged_bootstrap}"
+            ${_keel_bootstrap_bridge_command}
+            DEPENDS "${KOVA_BOOTSTRAP}" "${_keel_bootstrap_std_dep}" ${_keel_bootstrap_bridge_dep}
+            VERBATIM
+            COMMENT "Staging the prebuilt compiler with its bootstrap sources")
+        set(_keel_stage1_bootstrap_command "${_keel_staged_bootstrap}")
+        list(APPEND _keel_stage1_bootstrap_dep "${_keel_staged_bootstrap}" ${_keel_bootstrap_bridge_output})
+    endif()
 endif()
 set(_keel_bootstrap_std_env
     "KEEL_INSTALLED_ROOT=${_keel_bootstrap_source_root}"
