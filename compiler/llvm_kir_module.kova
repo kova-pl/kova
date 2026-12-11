@@ -699,7 +699,7 @@ fn lkp_frontend_branch(p: LkpParser, body: HirFrontendBody, index: i64, scope: L
         defer lkp_restore(scope, binding_base, cleanup_base)
         let id = lkp_frontend_block(p, body, body.inline_blocks, cursor, location.kir_line, scope) catch { return LkpOperand { kind: "invalid" } }
         let mut block = p.module.blocks.index_get(id)
-        if tail >= 0 {
+        if tail >= 0 && lkp_block_falls_through(p.module, id) {
             let value = lkp_frontend_expr(p, body, tail, scope, location)
             if effect {
                 let operands = Vec[LkpOperand].with_capacity(1)
@@ -992,20 +992,37 @@ fn lkp_frontend_expr(p: LkpParser, body: HirFrontendBody, index: i64, scope: Lkp
     return id
 }
 
+fn lkp_frontend_skip_dead(statements: Vec[HirFrontendStmt], cursor: Vec[i64]) {
+    let mut i = cursor.index_get(0)
+    let mut depth = 0
+    while i < cursor.index_get(1) {
+        let opcode = statements.index_get(i).opcode
+        if starts_with(opcode, "END") {
+            if depth == 0 { break }
+            depth -= 1
+        } else if opcode == "ELSE" && depth == 0 { break }
+        if opcode == "IF" || opcode == "FOR" || opcode == "WHILE" || opcode == "DEFER" { depth += 1 }
+        i += 1
+    }
+    let _next = cursor.set(0, i)
+}
+
 fn lkp_frontend_block(p: LkpParser, body: HirFrontendBody, statements: Vec[HirFrontendStmt], cursor: Vec[i64], first: i64,
                       scope: LkpScope) -> Result[i64, String] {
     let id = lkp_new_block(p)
     let block = p.module.blocks.index_get(id)
     let cleanup_base = scope.cleanups.len()
-    let mut live = true
     while cursor.index_get(0) < cursor.index_get(1) {
         let i = cursor.index_get(0)
         let stmt = statements.index_get(i)
         if starts_with(stmt.opcode, "END") || stmt.opcode == "ELSE" { break }
         let _next = cursor.set(0, i + 1)
         let instruction = try lkp_frontend_stmt(p, body, statements, cursor, first, scope, stmt)
-        if live { block.instructions.push(instruction) }
-        if stmt.opcode == "RET" || stmt.opcode == "BREAK" || stmt.opcode == "CONTINUE" { live = false }
+        block.instructions.push(instruction)
+        if !lkp_node_falls_through(p.module, instruction) {
+            lkp_frontend_skip_dead(statements, cursor)
+            break
+        }
     }
     lkp_exits(scope, cleanup_base, block.cleanups)
     return Ok(id)

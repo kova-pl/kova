@@ -317,6 +317,80 @@ fn main() -> i64 {
         for symbol in symbols:
             self.assertIn(f"{TYPED_BODY}{symbol}\n", tail)
 
+    def test_typed_unreachable_defers_do_not_suspend(self):
+        source = self.directory / "typed-unreachable-defer.kova"
+        source.write_text(
+            """package frontend_hir_dead_cleanup
+
+// PIR models this runtime primitive as suspending even with this declaration.
+@no_suspend
+extern "C" fn keel_coro_yield()
+
+@no_suspend
+fn after_return() -> i64 {
+    return 0
+    defer { if true { unsafe { keel_coro_yield() } } }
+}
+
+@no_suspend
+fn after_loop_exit() -> i64 {
+    for i in 0..2 {
+        if i == 0 {
+            continue
+            defer unsafe { keel_coro_yield() }
+        } else {
+            break
+            defer unsafe { keel_coro_yield() }
+        }
+    }
+    return 0
+}
+
+@no_suspend
+fn after_inline_return(flag: bool) -> i64 {
+    let result = if flag {
+        return 0
+        defer unsafe { keel_coro_yield() }
+        1
+    } else { 0 }
+    return result
+}
+
+fn main() -> i64 { return after_return() + after_loop_exit() + after_inline_return(true) }
+""",
+            encoding="utf-8",
+        )
+        env = dict(self.env, KEEL_FRONTEND_CACHE="0", KOVA_STAGE_MEM_TRACE="1")
+        trace = self.command(self.compiler, "check", source, env=env, read=True)
+        for symbol in ("after_return", "after_loop_exit", "after_inline_return"):
+            self.assertIn(f"{TYPED_BODY}{symbol}\n", trace)
+
+    def test_typed_unreachable_errdefer_registers_no_cleanup(self):
+        source = self.directory / "typed-unreachable-errdefer.kova"
+        source.write_text(
+            """package frontend_hir_dead_errdefer
+
+@no_suspend
+extern "C" fn keel_coro_yield()
+
+enum Fault { Invalid }
+
+@no_suspend
+fn after_return() -> Result[i64, Fault] {
+    return Ok(42)
+    errdefer unsafe { keel_coro_yield() }
+}
+""",
+            encoding="utf-8",
+        )
+        env = dict(self.env, KEEL_FRONTEND_CACHE="0", KOVA_STAGE_MEM_TRACE="1")
+        trace = self.command(self.compiler, "check", source, env=env, read=True)
+        self.assertIn(f"{TYPED_BODY}after_return\n", trace)
+        sema = json.loads(self.command(self.compiler, "check", source, "--emit-sema-json", read=True))
+        effect, = (entry for entry in sema["inferred_effects"] if entry["function"].endswith(".after_return"))
+        self.assertFalse(effect["may_suspend"])
+        self.assertFalse(effect["has_side_effects"])
+
     def test_typed_suspension_rejects_borrow_live_across_recursive_call(self):
         self.assert_typed_pir_diagnostic(
             "typed-recursion",
