@@ -100,6 +100,8 @@ fn script_lex_segment(script: BuildScript, tokens: Vec[ScriptToken], offset: i64
             while script_letter(build_text_at(script.source, i)) || script_digit(build_text_at(script.source, i)) { i += 1 }
             text = build_text_slice(script.source, start, i)
             if text == "gen" || text == "yield" { return Err(script_diagnostic(script, start, "invalid token")) }
+            // Keep older build files readable while using current operators in the AST.
+            if text == "orelse" { text = "??"; kind = "symbol" }
         } else if script_digit(c) {
             kind = "integer"; i += 1
             while script_letter(build_text_at(script.source, i)) || script_digit(build_text_at(script.source, i)) { i += 1 }
@@ -107,8 +109,9 @@ fn script_lex_segment(script: BuildScript, tokens: Vec[ScriptToken], offset: i64
         } else {
             i += 1; text = build_text_slice(script.source, start, i)
             let pair = build_text_slice(script.source, start, start + 2)
-            if pair == "->" || pair == "==" || pair == "!=" || pair == "&&" || pair == "||" || pair == "++" { text = pair; i += 1 }
-            else if !build_text_contains("\n;.,:(){}[]=-!", text) { return Err(script_diagnostic(script, start, "invalid token")) }
+            if pair == "->" || pair == "==" || pair == "!=" || pair == "&&" || pair == "||" || pair == "??" { text = pair; i += 1 }
+            else if pair == "++" { text = "+"; i += 1 }
+            else if !build_text_contains("\n;.,:(){}[]=-!+", text) { return Err(script_diagnostic(script, start, "invalid token")) }
             if c == 40 || c == 91 || c == 123 {
                 closes.push(if c == 40 { 41 } else if c == 91 { 93 } else { 125 })
                 if closes.len() > script.limits.depth { return Err(script_diagnostic(script, start, "delimiter nesting limit exceeded")) }
@@ -255,14 +258,14 @@ fn script_primary(r: ScriptReader, depth: i64) -> Result[i64, String] {
     return script_leaf(r, "ident", try script_name(r), t.offset)
 }
 fn script_precedence(op: String) -> i64 {
-    if op == "orelse" { return 1 }; if op == "||" { return 2 }; if op == "&&" { return 3 }
-    if op == "==" || op == "!=" { return 4 }; if op == "++" { return 5 }; return 0
+    if op == "??" { return 1 }; if op == "||" { return 2 }; if op == "&&" { return 3 }
+    if op == "==" || op == "!=" { return 4 }; if op == "+" { return 5 }; return 0
 }
 fn script_expr(r: ScriptReader, minimum: i64, depth: i64) -> Result[i64, String] {
     try script_depth(r, depth); let mut left = try script_primary(r, depth)
     while true {
         let saved = r.position.index_get(0); script_lines(r)
-        if !script_is(r, ".") && !script_is(r, "orelse") { r.position.set(0, saved) }
+        if !script_is(r, ".") && !script_is(r, "??") { r.position.set(0, saved) }
         if script_take(r, ".") {
             let offset = r.script.nodes.index_get(left).offset; let name = try script_name(r); let mut type_arg = ""
             if script_take(r, "[") { type_arg = try script_type(r, depth + 1); try script_expect(r, "]") }
@@ -281,7 +284,9 @@ fn script_expr(r: ScriptReader, minimum: i64, depth: i64) -> Result[i64, String]
         }
         let op = script_peek(r); let precedence = script_precedence(op.text)
         if op.kind == "string" || precedence == 0 || precedence < minimum { break }
-        let _token = script_next(r); let right = try script_expr(r, precedence + 1, depth + 1); let ids = Vec[i64].new(); ids.push(left); ids.push(right)
+        let _token = script_next(r)
+        let right = try script_expr(r, if op.text == "??" { precedence } else { precedence + 1 }, depth + 1)
+        let ids = Vec[i64].new(); ids.push(left); ids.push(right)
         left = try script_node(r, "binary", op.text, "", r.script.nodes.index_get(left).offset, ids, false)
     }
     return Ok(left)
@@ -326,7 +331,10 @@ fn script_read(r: ScriptReader) -> Result[void, String] {
         } else {
             try script_expect(r, "fn"); let name = try script_name(r); try script_expect(r, "(")
             script_lines(r)
-            let _own = script_take(r, "own"); let _mut = script_take(r, "mut"); let _owned = script_take(r, "own")
+            // Older build files used `own` on either side of `mut`.
+            let _leading_ownership = script_take(r, "own")
+            let _mutable = script_take(r, "mut")
+            let _trailing_ownership = script_take(r, "own")
             let param_start = script_peek(r).offset; let param = try script_name(r); try script_expect(r, ":"); let param_type = try script_type(r, 0)
             script_lines(r); let _comma = script_take(r, ","); script_lines(r); try script_expect(r, ")"); let mut ret = "void"
             if script_take(r, "->") { ret = try script_type(r, 0) }; script_lines(r)
@@ -593,12 +601,12 @@ fn script_eval(e: ScriptEvaluator, id: i64, depth: i64) -> Result[i64, String] {
     return Err(script_fail(e, n, "expression is outside the build domain"))
 }
 fn script_binary(e: ScriptEvaluator, n: BuildScriptNode, depth: i64) -> Result[i64, String] {
-    if n.text == "orelse" {
+    if n.text == "??" {
         let call = e.script.nodes.index_get(n.children.index_get(0))
         if call.kind == "call" {
             let method = e.script.nodes.index_get(call.children.index_get(0))
             if method.kind == "field" && method.text == "option" { return script_call(e, call, depth + 1, n.children.index_get(1)) }
-        }; return Err(script_fail(e, n, "orelse is supported only for a build option default"))
+        }; return Err(script_fail(e, n, "`??` is supported only for a build option default"))
     }
     let left_id = try script_eval(e, n.children.index_get(0), depth + 1); let left = e.result.values.index_get(left_id)
     if n.text == "&&" || n.text == "||" {
@@ -613,7 +621,7 @@ fn script_binary(e: ScriptEvaluator, n: BuildScriptNode, depth: i64) -> Result[i
             let equal = left.number == right.number && left.text == right.text
             return Ok(script_value(e, "bool", "", if equal == (n.text == "==") { 1 } else { 0 }))
         }
-        if n.text == "++" && left.kind == "string" {
+        if n.text == "+" && left.kind == "string" {
             if left.text.len + right.text.len > e.script.limits.source_bytes { return Err(script_fail(e, n, "build string exceeds size limit")) }
             try script_charge(e, n.offset, left.text.len + right.text.len)
             return Ok(script_value(e, "string", left.text + right.text, 0))
@@ -694,7 +702,7 @@ fn script_arg(e: ScriptEvaluator, args: Vec[i64], index: i64) -> ScriptValue {
 fn script_option(e: ScriptEvaluator, n: BuildScriptNode, method: BuildScriptNode, args: Vec[i64], fallback: i64, depth: i64) -> Result[i64, String] {
     let name = script_arg(e, args, 0); let description = script_arg(e, args, 1)
     if method.extra == "" || args.len() != (if fallback >= 0 { 2 } else { 3 }) || name.kind != "string" || description.kind != "string" {
-        return Err(script_fail(e, n, "expected b.option[T](name, description) orelse default"))
+        return Err(script_fail(e, n, "expected b.option[T](name, description) ?? default"))
     }
     let value = if fallback >= 0 { try script_eval(e, fallback, depth + 1) } else { args.index_get(2) }
     let Some(default_value) = script_to_scalar(e.result.values.index_get(value)) else { return Err(script_fail(e, n, "build option default must be a scalar")) }
