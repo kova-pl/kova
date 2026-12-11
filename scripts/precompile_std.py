@@ -1,6 +1,8 @@
 """Precompile battery packages into a target-specific offline SDK overlay."""
 
 import argparse
+from contextlib import contextmanager
+import errno
 import gzip
 import json
 import os
@@ -10,6 +12,7 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import time
 
 from generate_std_capability_index import FILE_LIST, generate, scan_std, signatures_in_module
 
@@ -129,6 +132,45 @@ def write_archive(output, cache, index, triple):
                     archive.addfile(info, contents)
 
 
+@contextmanager
+def publication_lock(path):
+    # Leave the lock file in place so waiters always lock the same inode.
+    with path.open("a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+
+            lock.seek(0)
+            while True:
+                try:
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError as error:
+                    if error.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                        raise
+                    time.sleep(0.1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def publish(cache, archive, final_cache, final_archive):
+    previous = archive.with_name("previous")
+    with publication_lock(final_cache.parent / f".{final_cache.name}.lock"):
+        if final_cache.exists():
+            final_cache.rename(previous)
+        try:
+            cache.rename(final_cache)
+            archive.replace(final_archive)
+        except OSError:
+            if final_cache.exists():
+                final_cache.rename(cache)
+            if previous.exists():
+                previous.rename(final_cache)
+            raise
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=ROOT)
@@ -158,18 +200,7 @@ def main():
                 generate(root, index)
             archive = staging / archive_name
             write_archive(archive, cache, index, args.target)
-            previous = staging / "previous"
-            if final_cache.exists():
-                final_cache.rename(previous)
-            try:
-                cache.rename(final_cache)
-                archive.replace(output / archive_name)
-            except OSError:
-                if final_cache.exists():
-                    final_cache.rename(cache)
-                if previous.exists():
-                    previous.rename(final_cache)
-                raise
+            publish(cache, archive, final_cache, output / archive_name)
     except (OSError, ValueError, RuntimeError) as error:
         parser.exit(1, f"{error}\n")
     print(f"Precompiled {count} std battery packages for {args.target}")
