@@ -194,6 +194,10 @@ class KovaQueryTests(unittest.TestCase):
         self.assertIsNone(enum["card"]["constructor"])
 
     def test_layer_routing_usage_and_misses(self):
+        for name in ("std.collections.Vec.push", "std.collections.vec.Vec.push"):
+            row, = self.query_json(name)["results"]
+            self.assertEqual(row["symbol"], "std.collections.Vec")
+            self.assertTrue(row["card"]["members"][0].startswith("push("))
         l0 = self.query_json("offload")
         l1 = self.query_json("offload", "--layer=all")
         self.assertEqual(l0, self.query_json("offload", "--layer=l0"))

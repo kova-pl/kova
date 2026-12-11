@@ -369,6 +369,10 @@ def build_rows(root):
         for symbol in paths:
             short = declarations[symbol][1].name
             exact[f"{module}.{short}".lower()][symbol] = cards[symbol]
+            for member in members[symbol]:
+                exact[f"{module}.{short}.{member.name}".lower()][symbol] = result(
+                    *declarations[symbol], members[symbol], preferred=member.name
+                )
         for key in words(module.removeprefix("std.")):
             package = ".".join(module.split(".")[:2])
             summary[key][package] = {"symbol": package, "kind": "module", "module": package}
