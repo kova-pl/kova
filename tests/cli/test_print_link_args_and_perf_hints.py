@@ -213,6 +213,18 @@ pub fn exercise(value: Huge, exact: Boundary, addr: i64) -> i64 {
         self.assertTrue(all("560 bytes" in item["message"] and item["ai_hint"] for item in findings))
         self.assertIn("[hint: Pass a ref", self.lint(source, "--perf-hints", "--ai-hints"))
 
+    def test_deferred_call_inside_loop_is_hot(self):
+        source = self.write("deferred.kova", """struct Huge { words: [20]i64 }
+fn consume(value: Huge) -> void { }
+pub fn exercise(value: Huge) -> void {
+    for i in 0..3 {
+        defer consume(value)
+    }
+}
+""")
+        findings = self.warnings(source, "--perf-hints", "--format=agent")
+        self.assertTrue(any(item["code"] == "KOV-PERF-001" and item["line"] == 5 for item in findings), findings)
+
     def test_sixty_four_byte_copies_stay_silent(self):
         source = self.write("small.kova", """struct Small { words: [8]i64 }
 
