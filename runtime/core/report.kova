@@ -1,0 +1,105 @@
+//! Bounded, allocation-free report writer. Length includes truncated bytes.
+
+package rt.core.report
+
+extern "C" fn keel_str_byte_len(text: String) -> i64
+extern "C" fn keel_str_byte_at(text: String, index: i64) -> i64
+extern "C" fn kova_core_build_id() -> KovaBuildId
+
+@repr(.c)
+pub struct KovaBuildId { bytes: [64]u8 }
+
+pub struct KovaReport {
+    pub output: i64,
+    pub capacity: usize,
+    pub length: usize,
+}
+
+pub fn kova_report(output: i64, capacity: usize) -> KovaReport {
+    if output != 0 && capacity != 0 { unsafe { ptr_store[u8](output, 0, 0) } }
+    return KovaReport { output: output, capacity: capacity, length: 0 }
+}
+
+impl KovaReport {
+    pub fn byte(mut self, byte: u8) {
+        if self.output != 0 && self.length + 1 < self.capacity {
+            let offset = builtin.lossy_to[i64](self.length)
+            unsafe {
+                ptr_store[u8](self.output, offset, byte)
+                ptr_store[u8](self.output, offset + 1, 0)
+            }
+        }
+        self.length += 1
+    }
+
+    pub fn text(mut self, text: String) {
+        let length = unsafe { keel_str_byte_len(text) }
+        for index in 0..length {
+            self.byte(builtin.lossy_to[u8](unsafe { keel_str_byte_at(text, index) }))
+        }
+    }
+
+    pub fn unsigned(mut self, value: u64) {
+        let mut divisor: u64 = 1
+        while value / divisor >= 10 { divisor *= 10 }
+        while divisor != 0 {
+            self.byte(builtin.lossy_to[u8](48 + value / divisor % 10))
+            divisor /= 10
+        }
+    }
+
+    pub fn signed(mut self, value: i64) {
+        let bits = builtin.bitcast[u64](value)
+        if value < 0 { self.byte(45) }
+        self.unsigned(if value < 0 { (0 as u64).wrapping_sub(bits) } else { bits })
+    }
+
+    pub fn hex(mut self, value: u64, minimum_width: i64) {
+        let mut shift = 60
+        while shift > 0 && shift / 4 + 1 > minimum_width &&
+            ((value >> builtin.lossy_to[u64](shift)) & 15) == 0 {
+            shift -= 4
+        }
+        while shift >= 0 {
+            let digit = builtin.lossy_to[u8]((value >> builtin.lossy_to[u64](shift)) & 15)
+            self.byte(if digit < 10 { 48 + digit } else { 87 + digit })
+            shift -= 4
+        }
+    }
+
+    pub fn boolean(mut self, value: bool) {
+        self.text(if value { "true" } else { "false" })
+    }
+
+    pub fn envelope(mut self, build_id: KovaBuildId, status: String) {
+        self.text("{\"schema_version\":1,\"build_id\":")
+        if build_id.bytes[0] == 0 {
+            self.text("null")
+        } else {
+            self.byte(34)
+            for index in 0..64 {
+                let byte = build_id.bytes[index]
+                if byte == 0 { break }
+                self.byte(byte)
+            }
+            self.byte(34)
+        }
+        self.text(",\"status\":\"")
+        self.text(status)
+        self.text("\",\"coverage\":{")
+    }
+
+    pub fn missing(mut self, name: String, preceded: bool) -> bool {
+        if preceded { self.byte(44) }
+        self.byte(34)
+        self.text(name)
+        self.byte(34)
+        return true
+    }
+}
+
+pub fn kova_report_build_id() -> KovaBuildId {
+    return unsafe { kova_core_build_id() }
+}
+
+pub fn kova_report_has_build_id(id: KovaBuildId) -> bool { return id.bytes[0] != 0 }

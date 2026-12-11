@@ -789,9 +789,13 @@ def stage1_keys(
                 root, ("runtime/native", "runtime/mem"), (),
                 suffixes=NATIVE_SOURCE_SUFFIXES,
             ),
+            "native_kova_core": tree_hash(
+                root, ("runtime/core",), (), suffixes=SOURCE_EXTENSIONS,
+            ),
             # The split link rule uses the seed helper even when Stage-0 produced kova.o.
             "link_config": tree_hash(root, (), (
                 "bootstrap.lock", "bootstrap/boot_from_kir.c", "bootstrap/seed_wait_stubs.c",
+                "bootstrap/seed_core_compat.c", "bootstrap/seed_sim_stubs.c",
                 *stage0_std_inputs, "toolchain-sdk.lock.json",
             )),
             "bridge": keys.get("bridge_shared_action_key", keys["native_bridge_key"]),

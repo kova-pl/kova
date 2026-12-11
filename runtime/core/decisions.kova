@@ -1,0 +1,556 @@
+//! Canonical decision transcript storage and formatting for rt_sim.h.
+
+package rt.core.decisions
+
+import rt.core.replay.{KOVA_REPLAY_HASH_OFFSET, kova_replay_hash_word}
+import rt.core.report.{kova_report, kova_report_build_id, kova_report_has_build_id}
+
+extern "C" fn malloc(bytes: usize) -> i64
+extern "C" fn free(address: i64)
+extern "C" fn memset(address: i64, value: i32, bytes: usize) -> i64
+extern "C" fn keel_bytes_len(handle: i64) -> i64
+extern "C" fn keel_bytes_data(handle: i64) -> i64
+extern "C" fn keel_rt_alloc_cstr(bytes: usize) -> i64
+extern "C" fn kova_core_empty_cstr() -> i64
+
+pub const KOVA_DECISION_CAP: i64 = 256
+pub const KOVA_DECISION_BYTES: i64 = 40
+pub const KOVA_DECISIONS: i64 = 16
+pub const KOVA_LOG_BYTES: i64 = KOVA_DECISIONS + KOVA_DECISION_CAP * KOVA_DECISION_BYTES
+pub const KOVA_LOG_HASH: i64 = 8
+pub const KOVA_LOG_DROPPED: i64 = 4
+pub const KOVA_DECISION_STEP: u32 = 1
+pub const KOVA_DECISION_PAYLOAD: u32 = 12
+
+@repr(.c)
+pub struct KovaDecision {
+    pub kind: u32,
+    pub payload_len: u32,
+    pub subject: u64,
+    pub value: u64,
+    pub payload: [16]u8,
+}
+
+pub fn kova_decision_count(log: i64) -> i64 {
+    return if log == 0 { 0 } else { builtin.to[i64](unsafe { ptr_load[u32](log, 0) }) }
+}
+
+pub fn kova_decision_address(log: i64, index: i64) -> i64 {
+    return log + KOVA_DECISIONS + index * KOVA_DECISION_BYTES
+}
+
+pub fn kova_decision_at(log: i64, index: i64) -> KovaDecision {
+    return unsafe { ptr_load[KovaDecision](kova_decision_address(log, index), 0) }
+}
+
+fn kova_valid_decision(decision: KovaDecision) -> bool {
+    return decision.kind >= KOVA_DECISION_STEP && decision.kind <= KOVA_DECISION_PAYLOAD &&
+        (decision.kind != KOVA_DECISION_STEP || decision.value > 0) &&
+        decision.payload_len <= (if decision.kind == KOVA_DECISION_PAYLOAD { 16 } else { 0 })
+}
+
+fn kova_hash_decision(initial: u64, decision: KovaDecision) -> u64 {
+    let kind = kova_replay_hash_word(initial, builtin.to[u64](decision.kind))
+    let subject = kova_replay_hash_word(kind, decision.subject)
+    let value = kova_replay_hash_word(subject, decision.value)
+    let mut hash = kova_replay_hash_word(value, builtin.to[u64](decision.payload_len))
+    for index in 0..builtin.to[i64](decision.payload_len) {
+        hash = (hash ^ builtin.to[u64](decision.payload[index])).wrapping_mul(1099511628211)
+    }
+    return hash
+}
+
+@export("keel_sim_decision_log_init")
+fn kova_decision_init(log: i64) {
+    if log == 0 { return }
+    unsafe {
+        let _zeroed = memset(log, 0, KOVA_LOG_BYTES as usize)
+        ptr_store[u64](log + KOVA_LOG_HASH, 0, KOVA_REPLAY_HASH_OFFSET)
+    }
+}
+
+@export("keel_sim_decision_log_push")
+fn kova_decision_push(log: i64, mut decision: KovaDecision) -> bool {
+    if log == 0 || !kova_valid_decision(decision) { return false }
+    let count = kova_decision_count(log)
+    if count >= KOVA_DECISION_CAP {
+        let dropped = unsafe { ptr_load[u32](log + KOVA_LOG_DROPPED, 0) }
+        if dropped < 0xffffffff { unsafe { ptr_store[u32](log + KOVA_LOG_DROPPED, 0, dropped + 1) } }
+        return false
+    }
+    for index in builtin.to[i64](decision.payload_len)..16 { decision.payload[index] = 0 }
+    unsafe {
+        ptr_store[KovaDecision](kova_decision_address(log, count), 0, decision)
+        ptr_store[u32](log, 0, builtin.lossy_to[u32](count + 1))
+        let hash = ptr_load[u64](log + KOVA_LOG_HASH, 0)
+        ptr_store[u64](log + KOVA_LOG_HASH, 0, kova_hash_decision(hash, decision))
+    }
+    return true
+}
+
+@export("keel_sim_decision_log_hash")
+pub fn kova_decision_hash(log: i64) -> u64 {
+    let count = kova_decision_count(log)
+    if log == 0 || count > KOVA_DECISION_CAP { return 0 }
+    let mut hash = KOVA_REPLAY_HASH_OFFSET
+    for index in 0..count {
+        let decision = kova_decision_at(log, index)
+        if !kova_valid_decision(decision) { return 0 }
+        hash = kova_hash_decision(hash, decision)
+    }
+    return hash
+}
+
+@export("keel_sim_decision_log_format_json")
+fn kova_decision_json(log: i64, out: i64, cap: usize) -> usize {
+    let mut report = kova_report(out, cap)
+    let build = kova_report_build_id()
+    let build_id = kova_report_has_build_id(build)
+    let hash = kova_decision_hash(log)
+    let recorded: u64 = if log == 0 { 0 } else { unsafe { ptr_load[u64](log + KOVA_LOG_HASH, 0) } }
+    let dropped: u32 = if log == 0 { 0 } else { unsafe { ptr_load[u32](log + KOVA_LOG_DROPPED, 0) } }
+    let valid = hash != 0 && hash == recorded
+    let count = if hash == 0 { 0 } else { kova_decision_count(log) }
+    let status = if log == 0 { "unavailable" } else if !build_id || !valid || dropped != 0 { "partial" } else { "ok" }
+    report.envelope(build, status)
+    report.text("\"window\":{\"start_step\":0,\"end_step\":")
+    report.unsigned(builtin.lossy_to[u64](count))
+    report.text("},\"shard_epochs\":[],\"dropped\":")
+    report.unsigned(builtin.to[u64](dropped))
+    report.text(",\"missing\":[")
+    let mut preceding = false
+    if !build_id { preceding = report.missing("build_id", preceding) }
+    if !valid { preceding = report.missing("valid_transcript", preceding) }
+    if dropped != 0 { let _written = report.missing("dropped_decisions", preceding) }
+    report.text("]},\"data\":{\"transcript_hash\":\"")
+    report.hex(recorded, 16)
+    report.text("\",\"hash_verified\":")
+    report.boolean(valid)
+    report.text(",\"decisions\":[")
+    let names: [12]String = [
+        "STEP_TASK", "YIELD_JITTER", "INJECT_CANCEL", "INJECT_QUOTA_TRAP", "INJECT_LOCK_CONTEND",
+        "NET_DELIVER", "NET_DROP", "NET_PARTITION", "NODE_CRASH", "NODE_REBOOT", "CLOCK_ADVANCE", "PAYLOAD_BYTES",
+    ]
+    for index in 0..count {
+        let decision = kova_decision_at(log, index)
+        if index != 0 { report.byte(44) }
+        report.text("{\"kind\":\"")
+        report.text(names[builtin.to[i64](decision.kind) - 1])
+        report.text("\",\"subject\":")
+        report.unsigned(decision.subject)
+        report.text(",\"value\":")
+        report.unsigned(decision.value)
+        if decision.kind == KOVA_DECISION_PAYLOAD {
+            report.text(",\"payload_hex\":\"")
+            for byte in 0..builtin.to[i64](decision.payload_len) {
+                report.hex(builtin.to[u64](decision.payload[byte]), 2)
+            }
+            report.byte(34)
+        }
+        report.byte(125)
+    }
+    report.text("]}}")
+    return report.length
+}
+
+@export("keel_std_decision_log_create")
+fn kova_std_decision_create() -> i64 {
+    let log = unsafe { malloc(KOVA_LOG_BYTES as usize) }
+    kova_decision_init(log)
+    return log
+}
+
+@export("keel_std_decision_log_destroy")
+fn kova_std_decision_destroy(log: i64) { unsafe { free(log) } }
+
+@export("keel_std_decision_log_push")
+fn kova_std_decision_push(log: i64, kind: u32, subject: u64, value: u64) -> i32 {
+    return if kova_decision_push(log, KovaDecision {
+        kind: kind, payload_len: 0, subject: subject, value: value, payload: [0; 16],
+    }) { 1 } else { 0 }
+}
+
+@export("keel_std_decision_log_push_payload")
+fn kova_std_decision_push_payload(log: i64, subject: u64, bytes: i64) -> i32 {
+    let len = unsafe { keel_bytes_len(bytes) }
+    if len < 0 || len > 16 { return 0 }
+    let mut payload: [16]u8 = [0; 16]
+    if len != 0 {
+        let data = unsafe { keel_bytes_data(bytes) }
+        for index in 0..len { payload[index] = unsafe { ptr_load[u8](data, index) } }
+    }
+    return if kova_decision_push(log, KovaDecision {
+        kind: KOVA_DECISION_PAYLOAD, payload_len: builtin.lossy_to[u32](len), subject: subject, value: 0,
+        payload: payload,
+    }) { 1 } else { 0 }
+}
+
+fn kova_decision_index_valid(log: i64, index: i64) -> bool {
+    return index >= 0 && index < kova_decision_count(log)
+}
+
+@export("keel_std_decision_log_count")
+fn kova_std_decision_count(log: i64) -> i64 { return kova_decision_count(log) }
+
+@export("keel_std_decision_log_kind")
+fn kova_std_decision_kind(log: i64, index: i64) -> u32 {
+    return if kova_decision_index_valid(log, index) { kova_decision_at(log, index).kind } else { 0 }
+}
+
+@export("keel_std_decision_log_subject")
+fn kova_std_decision_subject(log: i64, index: i64) -> u64 {
+    return if kova_decision_index_valid(log, index) { kova_decision_at(log, index).subject } else { 0 }
+}
+
+@export("keel_std_decision_log_value")
+fn kova_std_decision_value(log: i64, index: i64) -> u64 {
+    return if kova_decision_index_valid(log, index) { kova_decision_at(log, index).value } else { 0 }
+}
+
+@export("keel_std_decision_log_payload_len")
+fn kova_std_decision_payload_len(log: i64, index: i64) -> i64 {
+    return if kova_decision_index_valid(log, index) { builtin.to[i64](kova_decision_at(log, index).payload_len) } else { 0 }
+}
+
+@export("keel_std_decision_log_payload_byte")
+fn kova_std_decision_payload_byte(log: i64, index: i64, offset: i64) -> i64 {
+    if !kova_decision_index_valid(log, index) || offset < 0 { return -1 }
+    let decision = kova_decision_at(log, index)
+    return if offset < builtin.to[i64](decision.payload_len) { builtin.to[i64](decision.payload[offset]) } else { -1 }
+}
+
+@export("keel_std_decision_log_hash")
+fn kova_std_decision_hash(log: i64) -> u64 { return kova_decision_hash(log) }
+
+@export("keel_std_decision_log_format_json")
+@io
+pub fn kova_std_decision_json(log: i64) -> i64 {
+    let len = kova_decision_json(log, 0, 0)
+    let out = unsafe { keel_rt_alloc_cstr(len) }
+    if out == 0 { return unsafe { kova_core_empty_cstr() } }
+    let _written = kova_decision_json(log, out, len + 1)
+    return out
+}
+
+type KovaNativeReplay = extern "C" fn(i64, i64, i64) -> bool
+type KovaStdReplay = extern "C" fn(i64, i64, i64) -> i32
+type KovaShrinkWork = extern "C" fn(i64, usize, i64, u64, u64, i64, bool, i64) -> bool
+
+extern "C" fn memcpy(destination: i64, source: i64, bytes: usize) -> i64
+extern "C" fn memmove(destination: i64, source: i64, bytes: usize) -> i64
+extern "C" fn getenv(name: String) -> i64
+extern "C" fn kova_core_with_shrink_scratch(work: KovaShrinkWork, initial: i64, replay: usize, ctx: i64,
+    invariant_id: u64, fail_site: u64, output: i64, scalar: bool) -> bool
+extern "C" fn kova_core_append_evidence(text: i64)
+
+const KOVA_OUTCOME: i64 = KOVA_LOG_BYTES
+const KOVA_OUTCOME_INVARIANT: i64 = 8
+const KOVA_OUTCOME_SITE: i64 = 16
+const KOVA_REPLAY_CALLBACK: i64 = KOVA_OUTCOME + 24
+const KOVA_RESULT_ORIGINAL: i64 = KOVA_LOG_BYTES
+const KOVA_RESULT_STEPS: i64 = KOVA_RESULT_ORIGINAL + 8
+const KOVA_RESULT_CANDIDATES: i64 = KOVA_RESULT_STEPS + 8
+const KOVA_RESULT_HASH: i64 = KOVA_RESULT_CANDIDATES + 8
+const KOVA_RESULT_VERIFIED: i64 = KOVA_RESULT_HASH + 8
+const KOVA_RESULT_BYTES: i64 = KOVA_RESULT_VERIFIED + 8
+
+struct KovaShrink {
+    callback_ctx: i64,
+    scalar: bool,
+    invariant_id: u64,
+    fail_site: u64,
+    output: i64,
+    candidate: i64,
+}
+
+fn kova_shrink_reproduces(work: KovaShrink, log: i64) -> bool {
+    let outcome = work.candidate + KOVA_OUTCOME
+    let callback = work.candidate + KOVA_REPLAY_CALLBACK
+    unsafe {
+        let _zeroed = memset(outcome, 0, 24)
+        let legal = if work.scalar {
+            let replay = ptr_load[KovaStdReplay](callback, 0)
+            replay(log, work.callback_ctx, outcome) == 1
+        } else {
+            let replay = ptr_load[KovaNativeReplay](callback, 0)
+            replay(log, work.callback_ctx, outcome)
+        }
+        return legal && ptr_load[bool](outcome, 0) &&
+            ptr_load[u64](outcome + KOVA_OUTCOME_INVARIANT, 0) == work.invariant_id &&
+            ptr_load[u64](outcome + KOVA_OUTCOME_SITE, 0) == work.fail_site
+    }
+}
+
+fn kova_try_candidate(work: KovaShrink) -> bool {
+    let hash = kova_decision_hash(work.candidate)
+    if hash == 0 { return false }
+    unsafe {
+        ptr_store[u64](work.candidate + KOVA_LOG_HASH, 0, hash)
+        let count = ptr_load[usize](work.output + KOVA_RESULT_CANDIDATES, 0)
+        ptr_store[usize](work.output + KOVA_RESULT_CANDIDATES, 0, count + 1)
+    }
+    if !kova_shrink_reproduces(work, work.candidate) { return false }
+    let _copied = unsafe { memcpy(work.output, work.candidate, KOVA_LOG_BYTES as usize) }
+    return true
+}
+
+fn kova_removable(kind: u32) -> bool {
+    return (kind >= 2 && kind <= 5) || (kind >= 7 && kind <= 11)
+}
+
+fn kova_shrink_faults(work: KovaShrink) -> bool {
+    let mut changed = false
+    let mut granularity = 1
+    while true {
+        let mut eligible = 0
+        let count = kova_decision_count(work.output)
+        for index in 0..count {
+            if kova_removable(kova_decision_at(work.output, index).kind) { eligible += 1 }
+        }
+        if eligible == 0 { break }
+        if granularity > eligible { granularity = eligible }
+        let width = (eligible + granularity - 1) / granularity
+        let mut accepted = false
+        let mut first = 0
+        while first < eligible {
+            let mut ordinal = 0
+            let mut kept = 0
+            for index in 0..count {
+                let decision = kova_decision_at(work.output, index)
+                if kova_removable(decision.kind) {
+                    let pos = ordinal
+                    ordinal += 1
+                    if pos >= first && pos - first < width { continue }
+                }
+                unsafe { ptr_store[KovaDecision](kova_decision_address(work.candidate, kept), 0, decision) }
+                kept += 1
+            }
+            unsafe { ptr_store[u32](work.candidate, 0, builtin.lossy_to[u32](kept)) }
+            if kova_try_candidate(work) {
+                changed = true
+                accepted = true
+                break
+            }
+            first += width
+        }
+        if accepted {
+            if granularity > 1 { granularity -= 1 }
+        } else {
+            if granularity == eligible { break }
+            granularity *= 2
+        }
+    }
+    return changed
+}
+
+fn kova_join_steps(work: KovaShrink, first: i64, end: i64, steps: u64) -> bool {
+    let count = kova_decision_count(work.output)
+    unsafe {
+        let _copied = memcpy(work.candidate, work.output, KOVA_LOG_BYTES as usize)
+        ptr_store[u64](kova_decision_address(work.candidate, first) + 16, 0, steps)
+        let _moved = memmove(kova_decision_address(work.candidate, first + 1), kova_decision_address(work.candidate, end),
+            builtin.lossy_to[usize]((count - end) * KOVA_DECISION_BYTES))
+        ptr_store[u32](work.candidate, 0, builtin.lossy_to[u32](count - (end - first - 1)))
+    }
+    return kova_try_candidate(work)
+}
+
+fn kova_shrink_steps(work: KovaShrink) -> bool {
+    let mut changed = false
+    let mut first = 0
+    while first + 1 < kova_decision_count(work.output) {
+        let initial = kova_decision_at(work.output, first)
+        let mut end = first + 1
+        let mut steps = initial.value
+        while initial.kind == KOVA_DECISION_STEP && end < kova_decision_count(work.output) {
+            let next = kova_decision_at(work.output, end)
+            if next.kind != initial.kind || next.subject != initial.subject || ~(0 as u64) - steps < next.value { break }
+            steps += next.value
+            end += 1
+        }
+        if end > first + 1 && kova_join_steps(work, first, end, steps) {
+            changed = true
+            continue
+        }
+        if end > first + 2 && kova_join_steps(work, first, first + 2,
+            initial.value + kova_decision_at(work.output, first + 1).value) {
+            changed = true
+            continue
+        }
+        first += 1
+    }
+    return changed
+}
+
+fn kova_shrink_payload(work: KovaShrink, index: i64) -> bool {
+    let mut changed = false
+    let mut width = builtin.to[i64](kova_decision_at(work.output, index).payload_len)
+    while width != 0 {
+        let mut first = 0
+        let mut length = builtin.to[i64](kova_decision_at(work.output, index).payload_len)
+        while first + width <= length {
+            let reduced = kova_decision_address(work.candidate, index)
+            let reduced_len = length - width
+            let payload = reduced + 24
+            unsafe {
+                let _copied = memcpy(work.candidate, work.output, KOVA_LOG_BYTES as usize)
+                ptr_store[u32](reduced + 4, 0, builtin.lossy_to[u32](reduced_len))
+                let _moved = memmove(payload + first, payload + first + width, builtin.lossy_to[usize](reduced_len - first))
+                let _zeroed = memset(payload + reduced_len, 0, builtin.lossy_to[usize](width))
+            }
+            if kova_try_candidate(work) {
+                changed = true
+                length = reduced_len
+            } else {
+                first += 1
+            }
+        }
+        width = if width == 1 { 0 } else { (width + 1) / 2 }
+    }
+    return changed
+}
+
+fn kova_shrink_values(work: KovaShrink) -> bool {
+    let mut changed = false
+    for index in 0..kova_decision_count(work.output) {
+        let decision = kova_decision_at(work.output, index)
+        let kind = decision.kind
+        if kind == KOVA_DECISION_PAYLOAD && kova_shrink_payload(work, index) { changed = true }
+        if kind != KOVA_DECISION_STEP && kind != 2 && kind != 4 && kind != 5 && kind != 11 { continue }
+        let mut low: u64 = if kind == KOVA_DECISION_STEP { 1 } else { 0 }
+        let mut high = decision.value
+        let mut probe = low
+        while low < high {
+            unsafe {
+                let _copied = memcpy(work.candidate, work.output, KOVA_LOG_BYTES as usize)
+                ptr_store[u64](kova_decision_address(work.candidate, index) + 16, 0, probe)
+            }
+            if kova_try_candidate(work) {
+                changed = true
+                high = probe
+            } else {
+                low = probe + 1
+            }
+            probe = low + (high - low) / 2
+        }
+    }
+    return changed
+}
+
+fn kova_shrink_with_scratch(initial: i64, replay: usize, ctx: i64, invariant_id: u64, fail_site: u64,
+                          output: i64, scalar: bool, candidate: i64) -> bool {
+    let work = KovaShrink {
+        callback_ctx: ctx, scalar: scalar, invariant_id: invariant_id,
+        fail_site: fail_site, output: output, candidate: candidate,
+    }
+    // Copy the input before clearing the output, which may alias its log.
+    unsafe {
+        if initial != 0 { let _copied = memcpy(candidate, initial, KOVA_LOG_BYTES as usize) }
+        let _zeroed = memset(output, 0, KOVA_RESULT_BYTES as usize)
+        ptr_store[usize](candidate + KOVA_REPLAY_CALLBACK, 0, replay)
+    }
+    if initial == 0 || replay == 0 || unsafe { ptr_load[u32](candidate + KOVA_LOG_DROPPED, 0) } != 0 { return false }
+    let hash = kova_decision_hash(candidate)
+    if hash == 0 || hash != unsafe { ptr_load[u64](candidate + KOVA_LOG_HASH, 0) } { return false }
+    let count = builtin.lossy_to[usize](kova_decision_count(candidate))
+    unsafe {
+        let _copied = memcpy(output, candidate, KOVA_LOG_BYTES as usize)
+        ptr_store[usize](output + KOVA_RESULT_ORIGINAL, 0, count)
+        ptr_store[usize](output + KOVA_RESULT_STEPS, 0, count)
+        ptr_store[u64](output + KOVA_RESULT_HASH, 0, hash)
+    }
+    if !kova_shrink_reproduces(work, output) { return false }
+    while true {
+        let faults_changed = kova_shrink_faults(work)
+        let steps_changed = kova_shrink_steps(work)
+        let values_changed = kova_shrink_values(work)
+        if !faults_changed && !steps_changed && !values_changed { break }
+    }
+    unsafe {
+        ptr_store[usize](output + KOVA_RESULT_STEPS, 0, builtin.lossy_to[usize](kova_decision_count(output)))
+        ptr_store[u64](output + KOVA_RESULT_HASH, 0, ptr_load[u64](output + KOVA_LOG_HASH, 0))
+    }
+    let verified = kova_shrink_reproduces(work, output)
+    unsafe { ptr_store[bool](output + KOVA_RESULT_VERIFIED, 0, verified) }
+    return verified
+}
+
+fn kova_shrink(initial: i64, replay: usize, callback_ctx: i64, invariant_id: u64,
+               fail_site: u64, output: i64, scalar: bool) -> bool {
+    if output == 0 { return false }
+    let work: KovaShrinkWork = |log: i64, cb: usize, ctx: i64, id: u64, site: u64, out: i64, std: bool, scratch: i64| {
+        return kova_shrink_with_scratch(log, cb, ctx, id, site, out, std, scratch)
+    }
+    return unsafe { kova_core_with_shrink_scratch(work, initial, replay, callback_ctx, invariant_id, fail_site, output, scalar) }
+}
+
+@export("keel_sim_shrink_decisions")
+fn kova_sim_shrink_decisions(initial: i64, replay: usize, callback_ctx: i64, invariant_id: u64,
+                             fail_site: u64, output: i64) -> bool {
+    return kova_shrink(initial, replay, callback_ctx, invariant_id, fail_site, output, false)
+}
+
+fn kova_shrink_evidence(result: i64, invariant_id: u64, fail_site: u64, output: i64, capacity: usize) -> usize {
+    let mut report = kova_report(output, capacity)
+    report.text("{\"kind\":\"schedule_shrink\",\"invariant_id\":")
+    report.unsigned(invariant_id)
+    report.text(",\"fail_site\":")
+    report.unsigned(fail_site)
+    report.text(",\"original_steps\":")
+    report.unsigned(builtin.to[u64](unsafe { ptr_load[usize](result + KOVA_RESULT_ORIGINAL, 0) }))
+    report.text(",\"shrunk_steps\":")
+    report.unsigned(builtin.lossy_to[u64](kova_decision_count(result)))
+    report.text(",\"replay_verified\":true,\"log\":")
+    let at = if output == 0 { 0 } else { output + builtin.lossy_to[i64](report.length) }
+    let remaining = if report.length < capacity { capacity - report.length } else { 0 }
+    report.length += kova_decision_json(result, at, remaining)
+    report.text("}\n")
+    return report.length
+}
+
+@export("keel_std_sim_report_failure")
+fn kova_std_report_failure(outcome: i64, invariant_id: u64, fail_site: u64) {
+    if outcome == 0 { return }
+    unsafe {
+        ptr_store[bool](outcome, 0, true)
+        ptr_store[u64](outcome + KOVA_OUTCOME_INVARIANT, 0, invariant_id)
+        ptr_store[u64](outcome + KOVA_OUTCOME_SITE, 0, fail_site)
+    }
+}
+
+@export("keel_std_sim_shrink")
+fn kova_std_sim_shrink(log: i64, replay: usize, callback_ctx: i64, invariant_id: u64, fail_site: u64) -> i64 {
+    if log == 0 || replay == 0 { return 0 }
+    let result = unsafe { malloc(KOVA_RESULT_BYTES as usize) }
+    if result == 0 { return 0 }
+    if !kova_shrink(log, replay, callback_ctx, invariant_id, fail_site, result, true) {
+        unsafe { free(result) }
+        return 0
+    }
+    if unsafe { getenv("KEEL_SIM_SHRINK") } != 0 {
+        let length = kova_shrink_evidence(result, invariant_id, fail_site, 0, 0)
+        let evidence = unsafe { malloc(length + 1) }
+        if evidence != 0 {
+            let written = kova_shrink_evidence(result, invariant_id, fail_site, evidence, length + 1)
+            if written <= length { unsafe { kova_core_append_evidence(evidence) } }
+            unsafe { free(evidence) }
+        }
+    }
+    return result
+}
+
+@export("keel_std_sim_shrink_destroy")
+fn kova_std_sim_shrink_destroy(result: i64) { unsafe { free(result) } }
+
+@export("keel_std_sim_shrink_log")
+fn kova_std_sim_shrink_log(result: i64) -> i64 { return result }
+
+@export("keel_std_sim_shrink_original_steps")
+fn kova_std_sim_shrink_original(result: i64) -> i64 {
+    return builtin.lossy_to[i64](unsafe { ptr_load[usize](result + KOVA_RESULT_ORIGINAL, 0) })
+}
+
+@export("keel_std_sim_shrink_candidates_tested")
+fn kova_std_sim_shrink_candidates(result: i64) -> i64 {
+    return builtin.lossy_to[i64](unsafe { ptr_load[usize](result + KOVA_RESULT_CANDIDATES, 0) })
+}

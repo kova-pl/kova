@@ -52,6 +52,33 @@ int64_t keel_arena_live(void* arena);
 const char* keel_str_concat(const char* a, const char* b);
 const char* keel_str_slice_cstr(const char* s, int64_t start, int64_t end);
 #define ARRAY_COUNT(items) (sizeof(items) / sizeof((items)[0]))
+
+static void test_runtime_core_native_layout(void) {
+    /* Native records accessed by the Kova core are caller-owned C structs. */
+    assert(sizeof(keel_budget_ledger_t) == 32);
+    assert(offsetof(keel_budget_ledger_t, direct_used) == 16);
+    assert(sizeof(keel_domain_t) == 504 && offsetof(keel_domain_t, shutdown_hooks) == 80);
+    assert(offsetof(keel_domain_t, capability_ceiling) == 464 && offsetof(keel_domain_t, budget_ledger) == 472);
+    assert(sizeof(keel_task_scope_t) == 80 && offsetof(keel_task_scope_t, budget_ledger) == 48);
+    assert(offsetof(keel_cleanup_node_t, armed) == 28);
+    assert(offsetof(keel_scoped_slot_t, dispose) == 48 && sizeof(keel_cap_scope_t) == 72);
+    assert(sizeof(keel_fatal_packet_t) == 416 && offsetof(keel_fatal_packet_t, pcs) == 344);
+    assert(offsetof(keel_fatal_packet_t, holding_shared_lock) == 408);
+    assert(sizeof(keel_timer_entry_t) == 40 && offsetof(keel_manual_clock_t, timer_count) == 2568);
+    assert(sizeof(keel_test_domain_t) == 3168 && offsetof(keel_test_domain_t, domain) == 2632);
+    assert(offsetof(keel_test_domain_t, prev_domain) == 3160);
+    assert(sizeof(keel_alloc_track_entry_t) == 72 && offsetof(keel_alloc_track_entry_t, create_site_pcs) == 40);
+    assert(sizeof(keel_alloc_track_summary_t) == 32);
+    assert(sizeof(keel_sim_node_t) == 48 && sizeof(keel_sim_event_t) == 72);
+    assert(offsetof(keel_sim_universe_t, nodes) == 32 && offsetof(keel_sim_universe_t, events) == 1064);
+    assert(offsetof(keel_sim_universe_t, trace_hash) == 20544 && sizeof(keel_sim_universe_t) == 20560);
+    assert(sizeof(keel_sim_file_t) == 131122 && offsetof(keel_sim_storage_t, file_count) == 2097952);
+    assert(sizeof(keel_sim_decision_t) == 40 && offsetof(keel_sim_decision_log_t, decisions) == 16);
+    assert(sizeof(keel_sim_decision_log_t) == 10256 && sizeof(keel_sim_replay_outcome_t) == 24);
+    assert(sizeof(keel_sim_shrink_result_t) == 10296);
+    assert(sizeof(keel_ephemeral_probe_hit_t) == 144);
+}
+
 static size_t checked_out_chunks(void) { return keel_global_chunk_pool_stats().checked_out; }
 
 static keel_os_thread_t start_thread(keel_os_thread_fn_t fn, void* arg) { keel_os_thread_t thread; assert(keel_os_thread_start(&thread, fn, arg)); return thread; }
@@ -102,6 +129,30 @@ static void test_atomic_budget(void) {
     join_threads(workers, ARRAY_COUNT(workers)); assert(atomic_load(&race.accepted) == 1 && keel_domain_budget_used(&domain) == 1 && shared_scope.budget_used == 1);
     assert(!keel_task_budget_charge(&shared_scope, INT64_MAX)); assert(keel_task_budget_release(&shared_scope, 1) && keel_domain_budget_used(&domain) == 0);
     assert(!keel_task_budget_release(&shared_scope, 1)); keel_domain_shutdown(&domain); assert(!keel_task_budget_charge(&shared_scope, 1));
+}
+
+static void test_budget_ledger_rolls_back_ancestors(void) {
+    keel_budget_ledger_t root, branch, first, second;
+    keel_budget_ledger_init(&root, NULL, 10);
+    keel_budget_ledger_init(&branch, &root, INT64_MAX);
+    keel_budget_ledger_init(&first, &branch, 9);
+    keel_budget_ledger_init(&second, &branch, 9);
+
+    assert(keel_budget_ledger_try_charge(&first, 7));
+    assert(!keel_budget_ledger_try_charge(&second, 4));
+    assert(keel_budget_ledger_used(&second) == 0);
+    assert(keel_budget_ledger_used(&branch) == 7 && keel_budget_ledger_used(&root) == 7);
+    assert(keel_budget_ledger_remaining(&first) == 2 && keel_budget_ledger_remaining(&second) == 3);
+    assert(!keel_budget_ledger_release(&branch, 1) && !keel_budget_ledger_release(&second, 1));
+    assert(keel_budget_ledger_try_charge(&second, 3) && keel_budget_ledger_remaining(&branch) == 0);
+    assert(keel_budget_ledger_release(&first, 7) && keel_budget_ledger_release(&second, 3));
+    assert(keel_budget_ledger_used(&branch) == 0 && keel_budget_ledger_used(&root) == 0);
+
+    keel_budget_ledger_init(&root, NULL, INT64_MAX);
+    assert(keel_budget_ledger_try_charge(&root, INT64_MAX));
+    assert(!keel_budget_ledger_try_charge(&root, 1));
+    assert(keel_budget_ledger_release(&root, INT64_MAX));
+    assert(keel_budget_ledger_remaining(&root) == INT64_MAX);
 }
 typedef struct { keel_task_scope_t* scope; atomic_uint *start, *ready; } FullScopeWorker;
 static void charge_full_scope(void* arg) {
@@ -676,6 +727,45 @@ static void set_track_alloc_env(const char* category) {
 #endif
 }
 
+/* Leak sanitizers exercise this with no scoped arena, where report strings use malloc. */
+#if defined(__has_feature)
+#if __has_feature(leak_sanitizer) || (__has_feature(address_sanitizer) && defined(__linux__))
+#define KOVA_TEST_LSAN 1
+#endif
+#endif
+#if defined(__SANITIZE_ADDRESS__) && defined(__linux__)
+#define KOVA_TEST_LSAN 1
+#endif
+#if defined(KOVA_TEST_LSAN)
+extern int __lsan_do_recoverable_leak_check(void);
+#endif
+static void test_tracking_only_domain_destroy(void) {
+    char* saved = save_track_alloc_env();
+    const char* path = getenv("KEEL_TEST_EVIDENCE_OUT");
+    char* saved_path = NULL;
+    if (path) { saved_path = malloc(strlen(path) + 1); assert(saved_path); strcpy(saved_path, path); }
+#if defined(_WIN32)
+    assert(_putenv_s("KEEL_TEST_EVIDENCE_OUT", "") == 0);
+#else
+    assert(unsetenv("KEEL_TEST_EVIDENCE_OUT") == 0);
+#endif
+    set_track_alloc_env("1");
+    for (int i = 0; i < 32; ++i) {
+        const int64_t domain = keel_std_test_domain_create(19); assert(domain);
+        keel_std_test_domain_destroy(domain);
+    }
+    keel_alloc_track_disable(); keel_alloc_track_reset(); set_track_alloc_env(saved); free(saved);
+#if defined(_WIN32)
+    assert(_putenv_s("KEEL_TEST_EVIDENCE_OUT", saved_path ? saved_path : "") == 0);
+#else
+    assert((saved_path ? setenv("KEEL_TEST_EVIDENCE_OUT", saved_path, 1) : unsetenv("KEEL_TEST_EVIDENCE_OUT")) == 0);
+#endif
+    free(saved_path);
+#if defined(KOVA_TEST_LSAN)
+    assert(__lsan_do_recoverable_leak_check() == 0);
+#endif
+}
+
 static void test_allocation_tracking_environment(void) {
     char* saved = save_track_alloc_env(); keel_test_domain_t td = {0}; set_track_alloc_env("heap"); keel_test_domain_init(&td, 19);
     keel_allocator_t allocator = keel_test_domain_allocator(&td); void* ptr = allocator.alloc(allocator.ctx, (keel_layout_t){16, 8}, NULL); char json[audit_json_capacity]; assert(ptr);
@@ -806,8 +896,59 @@ static bool same_deliveries(const SimReplay* a, const SimReplay* b) {
 }
 
 static void test_deterministic_sim_replay(void) {
-    SimReplay first = run_sim_replay(2026, 0x51); SimReplay second = run_sim_replay(2026, 0x51); assert(first.hash && first.hash == second.hash && first.drops == second.drops && same_deliveries(&first, &second));
+    SimReplay first = run_sim_replay(2026, 0x51);
+    SimReplay second = run_sim_replay(2026, 0x51);
+    assert(first.hash == UINT64_C(15384028677881716744));
+    assert(first.drops == 252 && first.delivery_count == 268);
+    assert(first.hash == second.hash && first.drops == second.drops && same_deliveries(&first, &second));
     assert(first.hash != run_sim_replay(2027, 0x51).hash); assert(first.hash != run_sim_replay(2026, 0x52).hash);
+}
+
+static void test_decision_log_canonical_hash(void) {
+    keel_sim_decision_log_t log;
+    keel_sim_decision_log_init(&log);
+    assert(keel_sim_decision_log_push(&log, (keel_sim_decision_t){KEEL_SIM_STEP_TASK, 0, 42, 4, {0}}));
+    assert(keel_sim_decision_log_push(&log, (keel_sim_decision_t){
+        KEEL_SIM_PAYLOAD_BYTES, 3, 7, 0, {0, 255, 42, 99},
+    }));
+    assert(log.decisions[1].payload[3] == 0);
+    assert(log.transcript_hash == UINT64_C(15716018144929430051));
+    assert(log.transcript_hash == keel_sim_decision_log_hash(&log));
+    log.decisions[1].payload_len = KEEL_SIM_DECISION_PAYLOAD_CAP + 1;
+    assert(keel_sim_decision_log_hash(&log) == 0);
+}
+
+static uint64_t fuzz_replay_hash;
+static size_t fuzz_replay_calls;
+static bool fuzz_fail_at_four;
+
+static bool fuzz_replay_probe(const uint8_t* bytes, size_t length, keel_test_domain_t* domain) {
+    assert(domain->seed == (99 ^ fuzz_replay_calls));
+    fuzz_replay_hash = (fuzz_replay_hash ^ length) * UINT64_C(1099511628211);
+    for (size_t i = 0; i < length; ++i) {
+        fuzz_replay_hash = (fuzz_replay_hash ^ bytes[i]) * UINT64_C(1099511628211);
+    }
+    return fuzz_replay_calls++ != 4 || !fuzz_fail_at_four;
+}
+
+static void test_fuzz_replay_and_bench_percentiles(void) {
+    int64_t samples[] = {7, INT64_MAX, 2, -9, 0, INT64_MIN, -4, 3, 2, 1};
+    const keel_bench_stats_t stats = keel_bench_compute_percentiles(samples, ARRAY_COUNT(samples));
+    assert(stats.iterations == ARRAY_COUNT(samples) && stats.p50_ns == 2);
+    assert(stats.p99_ns == INT64_MAX && stats.p999_ns == INT64_MAX);
+    assert(samples[0] == INT64_MIN && samples[ARRAY_COUNT(samples) - 1] == INT64_MAX);
+    assert(keel_black_box_i64(INT64_MIN) == INT64_MIN);
+
+    uint64_t failed = UINT64_MAX;
+    fuzz_replay_hash = UINT64_C(14695981039346656037);
+    assert(keel_fuzz_run(99, 32, fuzz_replay_probe, &failed));
+    assert(fuzz_replay_calls == 32 && failed == UINT64_MAX);
+    assert(fuzz_replay_hash == UINT64_C(8374620358459105130));
+
+    fuzz_replay_calls = 0;
+    fuzz_fail_at_four = true;
+    assert(!keel_fuzz_run(99, 32, fuzz_replay_probe, &failed));
+    assert(fuzz_replay_calls == 5 && failed == 4);
 }
 typedef struct { int handler_calls; const char *kind, *message; int64_t holding_lock; bool ran_after_trap; } TrapProbe;
 static const TrapProbe empty_trap_probe = {.holding_lock = -1};
@@ -1192,12 +1333,14 @@ static void test_json_string_runs(void) {
 
 int main(void) {
     static void (*const tests[])(void) = {
+        test_runtime_core_native_layout,
 #if defined(_WIN32)
         test_other_fiber_exit_preserves_cache,
 #else
         test_chunk_quarantine,
 #endif
-        test_thread_exit_with_cached_and_live_arenas, test_atomic_budget, test_exhausted_scopes_leave_domain_capacity,
+        test_thread_exit_with_cached_and_live_arenas, test_atomic_budget, test_budget_ledger_rolls_back_ancestors,
+        test_exhausted_scopes_leave_domain_capacity,
         test_domain_shutdown, test_concurrent_allocator_audit, test_fatal_packet,
         test_fatal_emission, test_private_arena_reuse, test_private_arena_promotion,
         test_private_arena_thread_caches, test_cross_thread_arena_sharing, test_private_retirement_race,
@@ -1206,8 +1349,9 @@ int main(void) {
         test_scoped_string_scalar_helpers, test_scoped_byte_alignment, test_scoped_string_buffers,
         test_os_task_inherited_arena, test_migrating_context,
         test_shared_root_string, test_manual_clock_and_audit, test_allocation_sites_and_audit_json,
-        test_allocation_tracking_environment, test_domain_resource_tracking, test_public_test_domain_frame_binding,
-        test_deterministic_sim_replay, test_trap_isolation, test_nested_trap_isolation,
+        test_allocation_tracking_environment, test_tracking_only_domain_destroy, test_domain_resource_tracking, test_public_test_domain_frame_binding,
+        test_deterministic_sim_replay, test_decision_log_canonical_hash, test_fuzz_replay_and_bench_percentiles,
+        test_trap_isolation, test_nested_trap_isolation,
         test_err_mgr_scope, test_nested_err_depth_restore,
 #if !defined(_WIN32)
         test_shared_write_lock_forces_abort, test_recursive_trap_handler_aborts,

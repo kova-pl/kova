@@ -37,6 +37,11 @@ def compiler_path(argument: str | None) -> Path:
     return path
 
 
+def runtime_path(compiler: Path) -> Path | None:
+    candidates = (compiler.parent, compiler.parent.parent, compiler.parent.parent / "lib")
+    return next((path for path in candidates if (path / "libkeel_rt.a").is_file()), None)
+
+
 def check_breadcrumb_ir(module: str) -> None:
     declaration = re.search(rf"^declare void {HOOK}\(i32\) #(\d+)$", module, re.M)
     attrs = re.search(rf"^attributes #{declaration[1]} = \{{ (.*) \}}$", module, re.M) if declaration else None
@@ -260,13 +265,14 @@ def measure(compiler: Path, work: Path, args: argparse.Namespace) -> dict:
 
     recovery_dir = work / "recovery-tests"
     recovery_dir.mkdir()
-    local = recover(args.cc, recovery_dir)
+    runtime = runtime_path(compiler)
+    local = recover(args.cc, recovery_dir, runtime)
     recovery = {local["platform"]: local}
     if args.linux_container:
         data = logged([
             "docker", "run", "--rm", "--network", "none", "-v", f"{ROOT}:/repo:ro",
             "-w", "/repo", args.linux_container, "python3", "benchmarks/b12_err_obs_overhead/p0_recovery.py",
-            "--cc", args.linux_cc,
+            "--cc", args.linux_cc, "--runtime-dir", args.linux_runtime_dir,
         ], work, output=True)
         recovery["linux"] = json.loads(data)
 
@@ -298,6 +304,8 @@ def main() -> int:
     parser.add_argument("--runs", type=int, default=9, help="number of alternating timing pairs")
     parser.add_argument("--linux-container", help="also run the Linux recovery cases in this Docker image")
     parser.add_argument("--linux-cc", default="cc", help="C compiler inside --linux-container")
+    parser.add_argument("--linux-runtime-dir", default="/repo/build",
+                        help="built Linux runtime archives inside --linux-container")
     parser.add_argument("--receipt", type=Path, help="write the JSON report to this path")
     args = parser.parse_args()
     if args.runs < 5:

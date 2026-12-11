@@ -1,0 +1,337 @@
+//! Process-wide allocation capture with domain and task attribution.
+
+package rt.core.allocation
+
+import rt.atomic.{atomic_cmpxchg_u32_raw, atomic_load_u32, atomic_store_u32}
+
+extern "C" fn strcmp(left: i64, right: String) -> i32
+extern "C" fn getenv(name: String) -> i64
+extern "C" fn memset(address: i64, fill: i32, length: usize) -> i64
+extern "C" fn kova_core_track_storage() -> i64
+extern "C" fn kova_core_capture_allocation_pcs(out: i64)
+extern "C" fn keel_carrier_bound() -> u64
+extern "C" fn keel_current_frame() -> i64
+extern "C" fn keel_monotonic_now_ns() -> u64
+
+pub const KOVA_TRACK_CAP: i64 = 4096
+pub const KOVA_TRACK_HEAP: u32 = 16
+const KOVA_TRACK_ALL: u32 = 63
+const KOVA_TRACK_INSTRUMENTED: u32 = 27
+const KOVA_TRACK_LIVE: u32 = 0x80000000
+const KOVA_TRACK_INDEX_MASK: i64 = KOVA_TRACK_CAP - 1
+
+// See kova_track_storage_t in the platform adapter.
+pub const KOVA_TRACK_START_TIME: i64 = 24
+pub const KOVA_TRACK_DROPPED: i64 = 16
+pub const KOVA_TRACK_MISSING: i64 = 36
+const KOVA_TRACK_GATE: i64 = 4
+const KOVA_TRACK_COUNT: i64 = 8
+const KOVA_TRACK_GENERATION: i64 = 32
+const KOVA_TRACK_TABLE: i64 = 40
+const KOVA_TRACK_SLOT_BYTES: i64 = 88
+const KOVA_FRAME_DOMAIN: i64 = 8
+
+@repr(.c)
+pub struct KovaAllocation {
+    pub id: u64,
+    pub generation: u32,
+    pub category: u32,
+    pub bytes: usize,
+    pub owner: u64,
+    pub creator: u64,
+    pub pcs: [4]u64,
+}
+
+@repr(.c)
+pub struct KovaAllocationSlot {
+    pub allocation: KovaAllocation,
+    pub domain: i64,
+    pub key: u32,
+}
+
+@repr(.c)
+struct KovaAllocationSummary {
+    mask: u32,
+    live: usize,
+    transferred: usize,
+    dropped: u64,
+}
+
+pub fn kova_track_read[T](address: i64) -> T { return unsafe { ptr_load[T](address, 0) } }
+pub fn kova_track_write[T](address: i64, value: T) { unsafe { ptr_store[T](address, 0, value) } }
+
+pub fn kova_core_lock(address: i64) {
+    while !atomic_cmpxchg_u32_raw(builtin.lossy_to[usize](address), 0, 1, 0) {}
+}
+
+pub fn kova_core_unlock(address: i64) {
+    atomic_store_u32(builtin.lossy_to[usize](address), 0, .Release)
+}
+
+@io
+pub fn kova_track_storage() -> i64 { return unsafe { kova_core_track_storage() } }
+pub fn kova_track_lock(storage: i64) { kova_core_lock(storage + KOVA_TRACK_GATE) }
+pub fn kova_track_unlock(storage: i64) { kova_core_unlock(storage + KOVA_TRACK_GATE) }
+pub fn kova_track_flags(storage: i64) -> u32 {
+    return atomic_load_u32(builtin.lossy_to[usize](storage), .Relaxed)
+}
+pub fn kova_track_has_live(storage: i64) -> bool { return (kova_track_flags(storage) & KOVA_TRACK_LIVE) != 0 }
+
+fn kova_track_publish(storage: i64, categories: u32) {
+    let live = kova_track_read[i64](storage + KOVA_TRACK_COUNT) != 0
+    let mask = categories | if live { KOVA_TRACK_LIVE } else { 0 }
+    atomic_store_u32(builtin.lossy_to[usize](storage), mask, .Relaxed)
+}
+
+pub fn kova_track_category(index: i64) -> String {
+    let names: [6]String = ["chunk", "island", "iobuf", "cold_err", "heap", "pin"]
+    return names[index]
+}
+
+fn kova_track_valid_category(category: u32) -> bool {
+    return category != 0 && category <= 32 && (category & (category - 1)) == 0
+}
+
+@export("keel_alloc_track_enable")
+@io
+pub fn kova_track_enable(category: i64) -> bool {
+    if category == 0 { return false }
+    let mut mask: u32 = 0
+    if unsafe { strcmp(category, "all") } == 0 {
+        mask = KOVA_TRACK_ALL
+    } else {
+        for index in 0..6 {
+            if unsafe { strcmp(category, kova_track_category(index)) } == 0 {
+                mask = (1 as u32) << builtin.lossy_to[u32](index)
+                break
+            }
+        }
+    }
+    if mask == 0 { return false }
+    let storage = kova_track_storage()
+    kova_track_lock(storage)
+    if kova_track_read[u64](storage + KOVA_TRACK_START_TIME) == 0 {
+        kova_track_write[u64](storage + KOVA_TRACK_START_TIME, unsafe { keel_monotonic_now_ns() })
+    }
+    let missing = kova_track_read[u32](storage + KOVA_TRACK_MISSING)
+    kova_track_write[u32](storage + KOVA_TRACK_MISSING, missing | (mask & ~KOVA_TRACK_INSTRUMENTED))
+    kova_track_publish(storage, mask)
+    kova_track_unlock(storage)
+    return true
+}
+
+@export("keel_alloc_track_start_from_env")
+@io
+pub fn kova_track_start() {
+    let category = unsafe { getenv("KEEL_TRACK_ALLOC") }
+    let _enabled = kova_track_enable(category)
+}
+
+@export("keel_alloc_track_disable")
+@io
+pub fn kova_track_disable() {
+    let storage = kova_track_storage()
+    kova_track_lock(storage)
+    kova_track_publish(storage, 0)
+    kova_track_unlock(storage)
+}
+
+@export("keel_alloc_track_reset")
+fn kova_track_reset() {
+    let storage = kova_track_storage()
+    kova_track_lock(storage)
+    let _cleared = unsafe { memset(storage + KOVA_TRACK_TABLE, 0, (KOVA_TRACK_CAP * KOVA_TRACK_SLOT_BYTES) as usize) }
+    kova_track_write[i64](storage + KOVA_TRACK_COUNT, 0)
+    kova_track_write[u64](storage + KOVA_TRACK_DROPPED, 0)
+    let mask = kova_track_flags(storage) & KOVA_TRACK_ALL
+    kova_track_write[u32](storage + KOVA_TRACK_MISSING, mask & ~KOVA_TRACK_INSTRUMENTED)
+    kova_track_write[u64](storage + KOVA_TRACK_START_TIME, if mask == 0 { 0 } else { unsafe { keel_monotonic_now_ns() } })
+    kova_track_publish(storage, mask)
+    kova_track_unlock(storage)
+}
+
+fn kova_track_home(id: u64) -> i64 {
+    let mixed = (id ^ (id >> 33)).wrapping_mul(0xff51afd7ed558ccd)
+    return builtin.lossy_to[i64](mixed ^ (mixed >> 33)) & KOVA_TRACK_INDEX_MASK
+}
+
+fn kova_track_address(storage: i64, index: i64) -> i64 {
+    return storage + KOVA_TRACK_TABLE + index * KOVA_TRACK_SLOT_BYTES
+}
+
+pub fn kova_track_slot(storage: i64, index: i64) -> KovaAllocationSlot {
+    return kova_track_read[KovaAllocationSlot](kova_track_address(storage, index))
+}
+
+// Manual records and runtime resources occupy distinct key spaces. Resources
+// cannot reuse their live address and category before releasing their record.
+fn kova_track_find(storage: i64, id: u64, generation: u32, key: u32) -> i64 {
+    let mut index = kova_track_home(id)
+    for _ in 0..KOVA_TRACK_CAP {
+        let slot = kova_track_slot(storage, index)
+        if slot.allocation.category == 0 ||
+            (slot.allocation.id == id && slot.key == key && (key != 0 || slot.allocation.generation == generation)) {
+            return index
+        }
+        index = (index + 1) & KOVA_TRACK_INDEX_MASK
+    }
+    return KOVA_TRACK_CAP
+}
+
+fn kova_track_change_count(storage: i64, delta: i64) {
+    let count = kova_track_read[i64](storage + KOVA_TRACK_COUNT)
+    kova_track_write[i64](storage + KOVA_TRACK_COUNT, count + delta)
+    if count == 0 || count + delta == 0 { kova_track_publish(storage, kova_track_flags(storage) & KOVA_TRACK_ALL) }
+}
+
+fn kova_track_remove(storage: i64, initial_hole: i64) {
+    let mut hole = initial_hole
+    for probe in 1..KOVA_TRACK_CAP {
+        let index = (initial_hole + probe) & KOVA_TRACK_INDEX_MASK
+        let slot = kova_track_slot(storage, index)
+        if slot.allocation.category == 0 { break }
+        let home = kova_track_home(slot.allocation.id)
+        if ((hole - home) & KOVA_TRACK_INDEX_MASK) < ((index - home) & KOVA_TRACK_INDEX_MASK) {
+            kova_track_write[KovaAllocationSlot](kova_track_address(storage, hole), slot)
+            hole = index
+        }
+    }
+    let _cleared = unsafe { memset(kova_track_address(storage, hole), 0, KOVA_TRACK_SLOT_BYTES as usize) }
+    kova_track_change_count(storage, -1)
+}
+
+fn kova_track_insert(storage: i64, slot: KovaAllocationSlot) {
+    let allocation = slot.allocation
+    let index = kova_track_find(storage, allocation.id, allocation.generation, slot.key)
+    if index == KOVA_TRACK_CAP {
+        let dropped = kova_track_read[u64](storage + KOVA_TRACK_DROPPED)
+        kova_track_write[u64](storage + KOVA_TRACK_DROPPED, dropped.wrapping_add(1))
+        return
+    }
+    if kova_track_slot(storage, index).allocation.category != 0 { return }
+    let address = kova_track_address(storage, index)
+    kova_track_write[KovaAllocationSlot](address, slot)
+    unsafe { kova_core_capture_allocation_pcs(address + 40) }
+    kova_track_change_count(storage, 1)
+}
+
+fn kova_track_new(id: u64, generation: u32, category: u32, bytes: usize, owner: u64) -> KovaAllocation {
+    return KovaAllocation { id: id, generation: generation, category: category, bytes: bytes,
+        owner: owner, creator: owner, pcs: [0, 0, 0, 0] }
+}
+
+@export("keel_alloc_track_record")
+fn kova_track_record(id: u64, generation: u32, category: u32, bytes: usize, owner: u64) {
+    let storage = kova_track_storage()
+    if (kova_track_flags(storage) & category & KOVA_TRACK_ALL) == 0 || !kova_track_valid_category(category) { return }
+    kova_track_lock(storage)
+    if (kova_track_flags(storage) & category) != 0 {
+        let allocation = kova_track_new(id, generation, category, bytes, owner)
+        kova_track_insert(storage, KovaAllocationSlot { allocation: allocation, domain: 0, key: 0 })
+    }
+    kova_track_unlock(storage)
+}
+
+@io
+pub fn kova_track_record_in_domain(storage: i64, domain: i64, id: u64, category: u32, bytes: usize) {
+    kova_track_lock(storage)
+    if (kova_track_flags(storage) & category) != 0 {
+        let previous = kova_track_read[u32](storage + KOVA_TRACK_GENERATION)
+        let next = previous.wrapping_add(1)
+        let generation: u32 = if next == 0 { 1 } else { next }
+        kova_track_write[u32](storage + KOVA_TRACK_GENERATION, generation)
+        let allocation = kova_track_new(id, generation, category, bytes, unsafe { keel_carrier_bound() })
+        kova_track_insert(storage, KovaAllocationSlot { allocation: allocation, domain: domain, key: category })
+    }
+    kova_track_unlock(storage)
+}
+
+@export("keel_alloc_track_domain_record")
+fn kova_track_domain_record(id: u64, category: u32, bytes: usize) {
+    let storage = kova_track_storage()
+    if (kova_track_flags(storage) & category & KOVA_TRACK_ALL) == 0 || !kova_track_valid_category(category) { return }
+    let frame = unsafe { keel_current_frame() }
+    kova_track_record_in_domain(storage, kova_track_read[i64](frame + KOVA_FRAME_DOMAIN), id, category, bytes)
+}
+
+fn kova_track_release_key(id: u64, generation: u32, key: u32) {
+    let storage = kova_track_storage()
+    if !kova_track_has_live(storage) { return }
+    kova_track_lock(storage)
+    let index = kova_track_find(storage, id, generation, key)
+    if index < KOVA_TRACK_CAP && kova_track_slot(storage, index).allocation.category != 0 {
+        kova_track_remove(storage, index)
+    }
+    kova_track_unlock(storage)
+}
+
+@export("keel_alloc_track_release")
+fn kova_track_release(id: u64, generation: u32) { kova_track_release_key(id, generation, 0) }
+
+@export("keel_alloc_track_domain_release")
+@io
+pub fn kova_track_domain_release(id: u64, category: u32) { kova_track_release_key(id, 0, category) }
+
+fn kova_track_transfer_key(id: u64, generation: u32, key: u32, owner: u64) {
+    let storage = kova_track_storage()
+    if !kova_track_has_live(storage) { return }
+    kova_track_lock(storage)
+    let index = kova_track_find(storage, id, generation, key)
+    if index < KOVA_TRACK_CAP && kova_track_slot(storage, index).allocation.category != 0 {
+        kova_track_write[u64](kova_track_address(storage, index) + 24, owner)
+    }
+    kova_track_unlock(storage)
+}
+
+@export("keel_alloc_track_transfer")
+fn kova_track_transfer(id: u64, generation: u32, owner: u64) { kova_track_transfer_key(id, generation, 0, owner) }
+
+@export("keel_alloc_track_domain_transfer")
+fn kova_track_domain_transfer(id: u64, category: u32) {
+    kova_track_transfer_key(id, 0, category, unsafe { keel_carrier_bound() })
+}
+
+@export("keel_alloc_track_snapshot")
+fn kova_track_snapshot(out: i64, entries: i64, capacity: usize) -> usize {
+    let storage = kova_track_storage()
+    kova_track_lock(storage)
+    let mut summary = KovaAllocationSummary {
+        mask: kova_track_flags(storage) & KOVA_TRACK_ALL,
+        live: builtin.lossy_to[usize](kova_track_read[i64](storage + KOVA_TRACK_COUNT)),
+        transferred: 0,
+        dropped: kova_track_read[u64](storage + KOVA_TRACK_DROPPED),
+    }
+    let mut copied: usize = 0
+    for index in 0..KOVA_TRACK_CAP {
+        let entry = kova_track_slot(storage, index).allocation
+        if entry.category == 0 { continue }
+        if entry.owner != entry.creator { summary.transferred += 1 }
+        if entries != 0 && copied < capacity {
+            unsafe { ptr_store[KovaAllocation](entries, builtin.lossy_to[i64](copied), entry) }
+            copied += 1
+        }
+    }
+    kova_track_unlock(storage)
+    if out != 0 { kova_track_write[KovaAllocationSummary](out, summary) }
+    return copied
+}
+
+// The allocation gate remains held over a moving realloc so the previous
+// address cannot be entered by another thread before its record moves.
+@io
+pub fn kova_track_heap_resize(storage: i64, old_id: u64, new_id: u64, bytes: usize) {
+    let index = kova_track_find(storage, old_id, 0, KOVA_TRACK_HEAP)
+    if index == KOVA_TRACK_CAP { return }
+    let mut slot = kova_track_slot(storage, index)
+    if slot.allocation.category == 0 { return }
+    slot.allocation.bytes = bytes
+    if old_id == new_id {
+        kova_track_write[KovaAllocationSlot](kova_track_address(storage, index), slot)
+        return
+    }
+    kova_track_remove(storage, index)
+    slot.allocation.id = new_id
+    let destination = kova_track_find(storage, new_id, 0, KOVA_TRACK_HEAP)
+    kova_track_write[KovaAllocationSlot](kova_track_address(storage, destination), slot)
+    kova_track_change_count(storage, 1)
+}

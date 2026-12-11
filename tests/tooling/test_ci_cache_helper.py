@@ -443,6 +443,7 @@ class NativeKeysTests(RepositoryFixture):
         for path in (
             "compiler/compiler.kova", "compiler/asset.txt", "std/bytes.kova",
             "runtime/mem/arena.kova", "runtime/native/runtime.c", "runtime/mem/gc_pal.c",
+            "runtime/core/domain.kova", "bootstrap/seed_core_compat.c", "bootstrap/seed_sim_stubs.c",
             "runtime/arch/atomic.ll", "runtime/abi/include/keel/runtime/rt.h",
             "compiler/backend/llvm/bridge/llvm_bridge.cpp", "bootstrap/boot_from_kir.c",
             "scripts/gen_backend_rsp.py", "cmake/host.cmake",

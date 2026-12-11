@@ -50,7 +50,7 @@ class TestWave1ToWave3Kov1314To1327(unittest.TestCase):
         obs_stub = (ROOT / "runtime/native/rt_obs_stub.c").read_text()
         flight_recorder = (ROOT / "runtime/native/flight_recorder.inc").read_text()
         flight_watchdog = (ROOT / "runtime/native/flight_watchdog.inc").read_text()
-        rt_core = (ROOT / "runtime/native/rt_core.c").read_text()
+        fatal_core = (ROOT / "runtime/core/fatal.kova").read_text()
         rt_sl = (ROOT / "runtime/native/rt_stackless.c").read_text()
         host_sampler = (ROOT / "runtime/obs/host_sampler_linux.kova").read_text()
         wait_core = (ROOT / "runtime/sync/wait_core.kova").read_text()
@@ -64,7 +64,7 @@ class TestWave1ToWave3Kov1314To1327(unittest.TestCase):
         self.assertIn("posix_fallocate", flight_recorder)
         self.assertIn("KEEL_OBS_RECOVERY_RUNNING_SNAPSHOT", flight_recorder)
         self.assertIn("keel_obs_shm_oob_read_ro", flight_recorder)
-        self.assertIn("KEEL_OBS_TRAP_ARITH_OVERFLOW", rt_core)
+        self.assertIn("KOVA_OBS_ARITH_OVERFLOW", fatal_core)
 
         # KOV-1315 (including E0925 zero-std check on runtime/obs/host_sampler_linux.kova)
         self.assertIn("keel_sl_heartbeat_flatten_sites", rt_sl)
