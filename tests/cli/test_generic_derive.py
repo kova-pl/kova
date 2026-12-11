@@ -44,6 +44,27 @@ class GenericDeriveTests(unittest.TestCase):
             )
             self.assertFalse(any(entry.get("code") == "E0827" for entry in records), records)
 
+    def test_nested_json_custom_decoder_keeps_writer(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "nested_json.kova"
+            source.write_text('''\
+@derive(Json)
+@json(decoder: "decode")
+struct Inner { value: i64 }
+impl Inner {
+    fn decode(raw: String) -> Result[Inner, String] { return Ok(Inner { value: 9 }) }
+}
+@derive(Json)
+struct Outer { inner: Inner }
+fn main() {
+    let value = Outer { inner: Inner { value: 7 } }
+    println(value.to_json())
+}
+''', encoding="utf-8")
+            result = self.invoke(["run"], source)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(json.loads(result.stdout), {"inner": {"value": 7}})
+
     def test_distribution_generic_derive_keeps_provenance(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
