@@ -630,7 +630,11 @@ int64_t keel_net_recv_buffer(int64_t fd, int64_t buffer) {
 #endif
 #endif
 
+#if defined(__GNUC__) || defined(__clang__)
 __attribute__((cold, noinline))
+#elif defined(_MSC_VER)
+__declspec(noinline)
+#endif
 int32_t keel_net_capture_tcp_slowpath_info(int64_t fd, uint32_t trigger_kind, int32_t os_errno,
                                            uint64_t conn_idle_ms, uint64_t reuse_count,
                                            int64_t out_info_addr) {
