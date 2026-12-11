@@ -4,6 +4,7 @@ import itertools
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -40,19 +41,33 @@ extern "C" fn __kova_atomic_cmpxchg_weak_u64(addr: usize, old: u64, new: u64, ou
 
 
 class InlineLLVMAtomics(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.kova = Path(os.environ.get("KOVA_BIN", ROOT / "build/kova")).resolve()
+        distribution = tempfile.TemporaryDirectory(prefix="kov1432-dist-")
+        cls.addClassCleanup(distribution.cleanup)
+        cls.distribution = Path(distribution.name)
+        cls.bundled_kova = cls.distribution / "bin" / cls.kova.name
+        cls.bundled_kova.parent.mkdir()
+        shutil.copy2(cls.kova, cls.bundled_kova)
+        # The compiler identifies its distribution from its executable path.
+        (cls.distribution / "std").mkdir()
+        (cls.distribution / "runtime").mkdir()
+
     def setUp(self):
-        self.kova = Path(os.environ.get("KOVA_BIN", ROOT / "build/kova")).resolve()
         self.temp = tempfile.TemporaryDirectory(prefix="kov1432-")
         self.addCleanup(self.temp.cleanup)
         self.directory = Path(self.temp.name)
 
-    def run_kova(self, *args, diagnostic=None):
+    def run_kova(self, *args, diagnostic=None, bundled=True, source_root=ROOT):
         stdout = self.directory / "stdout.log"
         stderr = self.directory / "stderr.log"
+        compiler = self.bundled_kova if bundled else self.kova
         with stdout.open("wb") as output, stderr.open("wb") as errors:
             result = subprocess.run(
-                [self.kova, *args], cwd=self.directory, stdout=output, stderr=errors,
-                env={**os.environ, "KEEL_SOURCE_ROOT": str(ROOT), "KEEL_INSTALLED_ROOT": str(ROOT)},
+                [compiler, *args], cwd=self.directory, stdout=output, stderr=errors,
+                env={**os.environ, "KEEL_SOURCE_ROOT": str(source_root),
+                     "KEEL_INSTALLED_ROOT": str(source_root)},
                 timeout=120, check=False,
             )
         if diagnostic is not None or result.returncode:
@@ -65,19 +80,20 @@ class InlineLLVMAtomics(unittest.TestCase):
             self.fail(f"{args} exited {result.returncode}\n{tail}")
         return stdout.read_text(errors="replace")
 
-    def source(self, text):
-        path = self.directory / "test.kova"
+    def source(self, text, *, bundled=True):
+        path = (self.distribution / "runtime" if bundled else self.directory) / "test.kova"
         path.write_text(text, encoding="utf-8")
         return path
 
     def test_native_all_widths_and_adapters(self):
-        self.run_kova("run", FIXTURE)
-        self.run_kova("test", ADAPTERS)
+        self.run_kova("run", self.source(FIXTURE.read_text(encoding="utf-8")))
+        self.run_kova("test", ADAPTERS, bundled=False)
 
     def test_inline_ir_on_four_targets(self):
+        fixture = self.source(FIXTURE.read_text(encoding="utf-8"))
         for target, (bits, hint) in TARGETS.items():
             with self.subTest(target=target):
-                ir = self.run_kova("check", FIXTURE, "--emit-llvm", "--opt=0", f"--target={target}")
+                ir = self.run_kova("check", fixture, "--emit-llvm", "--opt=0", f"--target={target}")
                 for width in (8, 16, 32, 64):
                     self.assertRegex(ir, rf"load atomic i{width}, ptr [^\n]+ acquire, align {width // 8}")
                     self.assertRegex(ir, rf"store atomic i{width} [^\n]+ release, align {width // 8}")
@@ -96,7 +112,8 @@ class InlineLLVMAtomics(unittest.TestCase):
 
     def test_wasm_links_without_atomic_helpers(self):
         artifact = self.directory / "atomic.wasm"
-        self.run_kova("build", FIXTURE, "--target=wasm32-unknown-unknown", "-o", artifact)
+        fixture = self.source(FIXTURE.read_text(encoding="utf-8"))
+        self.run_kova("build", fixture, "--target=wasm32-unknown-unknown", "-o", artifact)
         binary = artifact.read_bytes()
         self.assertEqual(binary[:4], b"\0asm")
         self.assertNotIn(b"__kovar_llvm_atomic_", binary)
@@ -156,8 +173,20 @@ extern "C" fn __kova_atomic_load_u128(addr: usize, order: MemoryOrder) -> u128
         self.run_kova("check", path, diagnostic="E0923")
 
     def test_rejects_unauthorized_intrinsic_declaration(self):
-        path = self.source('extern "C" fn __kova_atomic_spin_hint()\n')
+        path = self.source('extern "C" fn __kova_atomic_spin_hint()\n', bundled=False)
         self.run_kova("check", path, diagnostic="E0926")
+
+    def test_rejects_external_rt_atomic_package(self):
+        path = self.source(PREAMBLE + """
+fn read(addr: usize) -> u64 {
+    return unsafe { __kova_atomic_load_u64(addr, .Acquire) }
+}
+""", bundled=False)
+        self.run_kova("check", path, diagnostic="E0926")
+
+    def test_source_override_cannot_confer_atomic_provenance(self):
+        path = self.source(PREAMBLE)
+        self.run_kova("check", path, diagnostic="E0926", bundled=False, source_root=self.distribution)
 
     def test_threaded_wasm_requires_atomics_and_shared_memory(self):
         path = self.source(PREAMBLE + """

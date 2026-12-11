@@ -2776,9 +2776,10 @@ foreach(_fixture IN ITEMS
 endforeach()
 
 add_test(NAME kova_rt_atomic_inline
-    COMMAND "${_keel_public_exe}" run "${CMAKE_CURRENT_SOURCE_DIR}/tests/conformance/rt_atomic_inline.kova")
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test_inline_llvm_atomics_kov1432.py"
+        InlineLLVMAtomics.test_native_all_widths_and_adapters)
 set_tests_properties(kova_rt_atomic_inline PROPERTIES TIMEOUT 120
-    ENVIRONMENT "${_keel_library_conformance_env}")
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};${_keel_library_conformance_env}")
 
 keel_source_path(_keel_mem_modal_mt_stress "${CMAKE_CURRENT_SOURCE_DIR}/tests/conformance/rt_mem_modal_mt_stress")
 add_test(NAME kova_rt_mem_modal_mt_stress COMMAND "${_keel_public_exe}" run

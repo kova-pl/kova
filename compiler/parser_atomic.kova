@@ -3,23 +3,27 @@ package kova_stage1
 
 import hir
 import kinds.{AGG_ENUM}
-import hir_frontend
 import hir_kir
 import runtime_abi
 import rt_atomic_intrinsics
 import state
 
+fn atomic_intrinsic_source(st: CompilerState, pos: i64) -> bool {
+    let owner = package_name(st, pos)
+    return (owner == "core.atomic" || owner == "rt.atomic") &&
+        contains_number(st.distribution_source_modules, token_package(st, pos))
+}
+
 fn atomic_memory_order_type(st: CompilerState, ty: i64) -> bool {
     return aggregate_kind(st, ty) == AGG_ENUM &&
-        (declaration_in_package(st, ty, "core.atomic", "MemoryOrder") ||
-        declaration_in_package(st, ty, "rt.atomic", "MemoryOrder"))
+        aggregate_base_name(st, ty) == "MemoryOrder" &&
+        atomic_intrinsic_source(st, ivec_get(aggregate_entry(st, ty), 0))
 }
 
 fn validate_atomic_declaration(st: CompilerState, id: i64, external: bool) {
     let pos = ivec_get(st.fn_positions, id)
     let name = svec_get(st.fn_names, id)
-    let owner = package_name(st, pos)
-    if !external || !is_extern_c(ivec_get(st.fn_flags, id)) || (owner != "core.atomic" && owner != "rt.atomic") {
+    if !external || !is_extern_c(ivec_get(st.fn_flags, id)) || !atomic_intrinsic_source(st, pos) {
         report_error_at(st, pos, "E0926", "unauthorized atomic intrinsic declaration `" + name + "`")
         return
     }
@@ -76,6 +80,10 @@ fn parse_atomic_call(st: CompilerState, pos: i64, name: String, id: i64, operand
     let mut success = "none"
     let mut failure = "none"
     let mut valid = op != ""
+    if !atomic_intrinsic_source(st, pos) || !atomic_intrinsic_source(st, ivec_get(st.fn_positions, id)) {
+        report_error_at(st, pos, "E0926", "unauthorized atomic intrinsic call `" + name + "`")
+        valid = false
+    }
     let mut argc = 0
     while peek_kind(st) != 41 && peek_kind(st) != 0 {
         let arg_pos = cur_pos(st)
