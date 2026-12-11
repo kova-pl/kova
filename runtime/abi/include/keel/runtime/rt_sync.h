@@ -7,8 +7,14 @@
 
 #if defined(__cplusplus)
 #include <atomic>
+#define KEEL_SYNC_ATOMIC(T) std::atomic<T>
+#define KEEL_SYNC_ALIGNAS(N) alignas(N)
+#define KEEL_SYNC_ASSERT static_assert
 #else
 #include <stdatomic.h>
+#define KEEL_SYNC_ATOMIC(T) _Atomic(T)
+#define KEEL_SYNC_ALIGNAS(N) _Alignas(N)
+#define KEEL_SYNC_ASSERT _Static_assert
 #endif
 
 #ifdef __cplusplus
@@ -336,20 +342,24 @@ keel_wait_status_t keel_once_map_get_wait(keel_once_map_t* map, int64_t key, kee
 #define KEEL_HOLDER_LOCK_CYCLE_DEADLOCK (-2)
 
 typedef struct keel_mutex_holder64 {
-    _Alignas(64) _Atomic uint32_t state;
-    _Atomic uint32_t waiter_count;
-    _Atomic uint64_t owner_task_id_gen;
+    KEEL_SYNC_ALIGNAS(64) KEEL_SYNC_ATOMIC(uint32_t) state;
+    KEEL_SYNC_ATOMIC(uint32_t) waiter_count;
+    KEEL_SYNC_ATOMIC(uint64_t) owner_task_id_gen;
     uint32_t resource_id;
-    _Atomic uint32_t hold_site_id;
+    KEEL_SYNC_ATOMIC(uint32_t) hold_site_id;
     uint64_t resource_gen;
-    _Atomic uint64_t last_waiter_task_id_gen;
+    KEEL_SYNC_ATOMIC(uint64_t) last_waiter_task_id_gen;
     uint64_t pad[3];
 } keel_mutex_holder64_t;
-_Static_assert(sizeof(keel_mutex_holder64_t) == 64, "keel_mutex_holder64_t must fit in one 64B cache line");
+KEEL_SYNC_ASSERT(sizeof(keel_mutex_holder64_t) == 64, "keel_mutex_holder64_t must fit in one 64B cache line");
 
 void keel_mutex_holder64_init(keel_mutex_holder64_t* m, uint32_t resource_id, uint64_t resource_gen);
 int32_t keel_mutex_holder64_try_or_contend(keel_mutex_holder64_t* m, uint64_t self_task_id_gen, uint32_t site_id);
 void keel_mutex_holder64_unlock(keel_mutex_holder64_t* m);
+
+#undef KEEL_SYNC_ATOMIC
+#undef KEEL_SYNC_ALIGNAS
+#undef KEEL_SYNC_ASSERT
 
 #ifdef __cplusplus
 }
