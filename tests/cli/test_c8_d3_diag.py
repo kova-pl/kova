@@ -1,0 +1,51 @@
+"""Run with python3 tests/cli/test_c8_d3_diag.py path/to/kova."""
+
+import json
+import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from test_diag_agent_format import CONFORMANCE, Compiler, ndjson
+
+
+def test_d3_repairs(kova):
+    tail = kova.source("borrowed_tail.keel", """
+fn leak() -> []i64 {
+    let items: [2]i64 = [10, 20]
+    items[..]
+}
+""")
+    cases = [
+        ("E0712", CONFORMANCE / "v02_neg_array_slice_escape.keel",
+         ("Span", "ValidatedFrame", "SharedBuffer[u8].slice(offset, len)")),
+        ("E0712", tail, ("Span", "ValidatedFrame")),
+        ("E0906", CONFORMANCE / "v1_hardening_s1_bounded_containers_e0906.keel",
+         ("borrow", "view", "mutating", "evacuating")),
+        ("E0936", CONFORMANCE / "v05_neg_view_struct_retired_e0936.keel",
+         ("@unique", "defer cap.destroy()", "cap.release()")),
+    ]
+    for code, source, terms in cases:
+        records, _ = ndjson(kova.run("check", "--format=agent", source, status=1))
+        matching = [d for d in records if d["code"] == code]
+        assert matching and all(term in matching[0]["hint"] for term in terms), records
+        legacy = kova.diagnostics(source)
+        assert any(d["code"] == code and "hint" not in d for d in legacy), legacy
+        assert all(d["code"] != "E0980" for d in legacy), legacy
+
+
+def test_rule_cards(kova):
+    for code in ("E0712", "E0906", "E0936", "E0981", "E0982", "E0948"):
+        result = kova.run("explain", "--diagnostic", code)
+        assert len(result.stdout) <= 1024, result.stdout
+        card = json.loads(result.stdout)
+        assert card["schema"] == "kova.diag-explain.v1" and card["code"] == code, card
+        assert all(card[key] for key in ("invariant", "wrong", "right")), card
+    assert json.loads(kova.run("explain", "--diagnostic", "E0980", status=1).stdout)["error"] == "unknown diagnostic code"
+
+
+if __name__ == "__main__":
+    with TemporaryDirectory() as directory:
+        compiler = Compiler(Path(sys.argv[1]).resolve(), Path(directory))
+        test_d3_repairs(compiler)
+        test_rule_cards(compiler)
+    print("C8 D3 diagnostic CLI tests passed")
