@@ -11,6 +11,19 @@ TYPED_BODY = "kova stage memory body: frontend_typed_hir_without_kir "
 
 
 class FrontendHirToPirWaves(CompilerTest):
+    def test_wide_parameter_list_uses_typed_body_in_check(self):
+        source = self.directory / "wide-parameters.kova"
+        # Binding this many parameters exceeded the former 2 MB body arena cap.
+        count = 16_384
+        params = ", ".join(f"p{i}: i64" for i in range(count))
+        source.write_text(
+            f"package frontend_hir_wide\n\npub fn wide({params}) -> i64 {{ return p{count - 1} }}\n",
+            encoding="utf-8",
+        )
+        env = dict(self.env, KEEL_FRONTEND_CACHE="0", KOVA_STAGE_MEM_TRACE="1")
+        trace = self.command(self.compiler, "check", source, env=env, read=True)
+        self.assertIn(f"{TYPED_BODY}wide\n", trace)
+
     def test_scalar_return_uses_typed_body_in_check(self):
         source = self.directory / "scalar-return.kova"
         source.write_text(
