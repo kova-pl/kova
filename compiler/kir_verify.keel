@@ -397,8 +397,10 @@ fn kir_verify_operation(w: KirVerifyWalk, form: SnapshotForm, head: String, firs
     let erased_call = str_eq(head, "dyn_call") || str_eq(head, "dyn_call_nosuspend")
     let binding = str_eq(head, "let") || str_eq(head, "LET")
     let returning = str_eq(head, "ret") || str_eq(head, "RET") || str_eq(head, "MUST_TAIL_CALL") || str_eq(head, "must_tail_call")
-    let loop = str_eq(head, "while") || str_eq(head, "for")
-    let scoped = str_eq(head, "catch") || str_eq(head, "arm") || str_eq(head, "for")
+    let inline_while = str_eq(head, "while")
+    let inline_for = str_eq(head, "for")
+    let loop = inline_while || inline_for
+    let scoped = str_eq(head, "catch") || str_eq(head, "arm") || inline_for
     let conditional = str_eq(head, "if") || str_eq(head, "ifexpr")
     let match_expression = str_eq(head, "match_expr")
     let short_circuit = str_eq(head, "catch") || str_eq(head, "orelse") || (str_eq(head, "bin") &&
@@ -410,7 +412,8 @@ fn kir_verify_operation(w: KirVerifyWalk, form: SnapshotForm, head: String, firs
         (loop || scoped || str_eq(head, "if") || str_eq(head, "ifexpr") || str_eq(head, "match_expr")) {
         kir_verify_cleanup_exit(w)
     }
-    if loop { walk.loop_break = new_state_cell(0) }
+    let body_break = if loop { new_state_cell(0) } else { w.loop_break }
+    let body_operand = if inline_while { 1 } else if inline_for { 2 } else { -1 }
     if str_eq(head, "defer") { walk.deferred = true; walk.loop_break = StateCell { storage: 0 } }
     let mut operand_start = if calling { first + 1 } else { first }
     let mut declared = KirVerifyType { text: "", next: first }
@@ -437,7 +440,7 @@ fn kir_verify_operation(w: KirVerifyWalk, form: SnapshotForm, head: String, firs
         kir_verify_pattern(w, pattern.text)
         operand_start = pattern.next
     }
-    if str_eq(head, "for") {
+    if inline_for {
         kir_verify_bind(w, body_token(form, first), "i64")
         operand_start += 1
     }
@@ -457,6 +460,8 @@ fn kir_verify_operation(w: KirVerifyWalk, form: SnapshotForm, head: String, firs
         }
         if str_eq(body_token(form, i), "(") {
             let mut operand = walk
+            // Lowering evaluates the condition or bounds in the enclosing loop.
+            if values.len() == body_operand { operand.loop_break = body_break }
             let branch = cleanup_branches && values.len() > 0
             if branch { operand.cleanup = kir_verify_cleanup_copy(walk.cleanup) }
             let value = kir_verify_form(operand, form, i)
@@ -608,9 +613,9 @@ fn kir_verify_operation(w: KirVerifyWalk, form: SnapshotForm, head: String, firs
         else if !str_eq(a.ty, "") { kir_verify_problem(w, "orelse requires an optional operand") }
         // A terminating fallback has no value to compare with the payload.
         if !b.stops { kir_verify_check_type(w, result.ty, b.ty, "orelse fallback") }
-    } else if str_eq(head, "while") {
+    } else if inline_while {
         // Inline loops in captured blocks have the same exit edges as WHILE.
-        result.stops = kir_verify_true(form, first) && read_state_cell(walk.loop_break) == 0
+        result.stops = kir_verify_true(form, first) && read_state_cell(body_break) == 0
     } else if str_eq(head, "arm") || str_eq(head, "default") {
         result = a
     } else if str_eq(head, "wrap") {
