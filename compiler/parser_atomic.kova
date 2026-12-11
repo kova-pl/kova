@@ -1,0 +1,172 @@
+//! Type and validate inline atomic expressions before they reach KIR.
+package kova_stage1
+
+import hir
+import kinds.{AGG_ENUM}
+import hir_kir
+import runtime_abi
+import rt_atomic_intrinsics
+import snapshot_forms
+import state
+
+fn atomic_intrinsic_source(st: CompilerState, pos: i64) -> bool {
+    let owner = package_name(st, pos)
+    return (owner == "core.atomic" || owner == "rt.atomic") &&
+        contains_number(st.distribution_source_modules, token_package(st, pos))
+}
+
+fn atomic_memory_order_type(st: CompilerState, ty: i64) -> bool {
+    return aggregate_kind(st, ty) == AGG_ENUM &&
+        aggregate_base_name(st, ty) == "MemoryOrder" &&
+        atomic_intrinsic_source(st, ivec_get(aggregate_entry(st, ty), 0))
+}
+
+fn validate_atomic_declaration(st: CompilerState, id: i64, external: bool) {
+    let pos = ivec_get(st.fn_positions, id)
+    let name = svec_get(st.fn_names, id)
+    if !external || !is_extern_c(ivec_get(st.fn_flags, id)) || !atomic_intrinsic_source(st, pos) {
+        report_error_at(st, pos, "E0926", "unauthorized atomic intrinsic declaration `" + name + "`")
+        return
+    }
+    let intrinsic = inline_atomic_intrinsic(name)
+    if intrinsic.op == "" {
+        report_error_at(st, pos, "E0923", "unsupported atomic operation or integer width in `" + name + "`")
+        return
+    }
+    let params = fn_param_types(st, id)
+    let arity = atomic_runtime_arity(intrinsic.op)
+    let orders = if atomic_is_compare_exchange(intrinsic.op) { 2 } else if intrinsic.op == "spin_hint" { 0 } else { 1 }
+    let mut valid = ivec_len(params) == arity + orders &&
+        fn_ret(st, id) == scalar_type(atomic_result_type(intrinsic.op, intrinsic.width))
+    let mut i = 0
+    while valid && i < arity + orders {
+        let ty = ivec_get(params, i)
+        valid = if i < arity { ty == scalar_type(atomic_operand_type(intrinsic.op, intrinsic.width, i)) }
+            else { atomic_memory_order_type(st, ty) }
+        i += 1
+    }
+    if !valid { report_error_at(st, pos, "E0923", "invalid atomic intrinsic signature for `" + name + "`") }
+}
+
+fn atomic_constant_order(st: CompilerState, ty: i64, value: String) -> String {
+    if !atomic_memory_order_type(st, ty) { return "" }
+    let prefix = "(enum " + aggregate_name(st, ty) + " "
+    if !str_starts_with(value, prefix) { return "" }
+    let start = str_len(prefix)
+    let mut end = start
+    while end < str_len(value) && str_at(value, end) != 32 { end += 1 }
+    let variant = str_slice(value, start, end)
+    let tag = lookup_member(st, ty, variant)
+    if tag < 0 || value != prefix + variant + " " + i64_text(tag) + ")" { return "" }
+    return atomic_order(variant)
+}
+
+fn atomic_constant_address_bits(form: SnapshotForm, at: i64) -> Option[i64] {
+    let head = body_token(form, at + 1)
+    let ty = scalar_type(body_token(form, at + 2))
+    if head == "scalar" && is_integer_type(ty) {
+        let digits = body_token(form, at + 3)
+        if str_starts_with(digits, "-") {
+            return Some(-const_decimal_bits(str_slice(digits, 1, str_len(digits))))
+        }
+        return Some(const_decimal_bits(digits))
+    }
+    // Integer conversions preserve the low bits used for natural alignment.
+    // A conversion wraps its cast in a block to keep argument evaluation local.
+    if head == "cast" && is_integer_type(ty) {
+        return atomic_constant_address_bits(form, at + 3)
+    }
+    if head == "with_expr" && is_integer_type(ty) && body_token(form, at + 3) == "none" &&
+        body_token(form, at + 5) == "block" && body_token(form, at + 7) == "tail" &&
+        body_next(form, at + 6) == body_next(form, at + 4) - 1 {
+        return atomic_constant_address_bits(form, at + 8)
+    }
+    return None
+}
+
+fn atomic_aligned_address(value: String, alignment: i64) -> bool {
+    // A dynamic address is an unsafe caller obligation.
+    if !str_starts_with(value, "(scalar ") && !str_starts_with(value, "(with_expr ") { return true }
+    let form = snapshot_form(value)
+    if form.valid {
+        if let Some(bits) = atomic_constant_address_bits(form, 0) {
+            return bits % alignment == 0
+        }
+    }
+    return true
+}
+
+fn parse_atomic_call(st: CompilerState, pos: i64, name: String, id: i64, operands: i64) -> String {
+    let intrinsic = inline_atomic_intrinsic(name)
+    let op = intrinsic.op
+    let arity = atomic_runtime_arity(op)
+    let params = fn_param_types(st, id)
+    let compare = atomic_is_compare_exchange(op)
+    let min_args = arity + if op == "spin_hint" { 0 } else { 1 }
+    let max_args = min_args + if compare { 1 } else { 0 }
+    let mut success = "none"
+    let mut failure = "none"
+    let mut valid = op != ""
+    if !atomic_intrinsic_source(st, pos) || !atomic_intrinsic_source(st, ivec_get(st.fn_positions, id)) {
+        report_error_at(st, pos, "E0926", "unauthorized atomic intrinsic call `" + name + "`")
+        valid = false
+    }
+    let mut argc = 0
+    while peek_kind(st) != 41 && peek_kind(st) != 0 {
+        let arg_pos = cur_pos(st)
+        let expected = if argc < ivec_len(params) { ivec_get(params, argc) } else { -1 }
+        if argc < arity {
+            capture_operand(st, operands, expected, false)
+            let value = svec_get(ivec_get(operands, 0), argc)
+            let actual = get_last_ty(st)
+            flow_value_use(st, arg_pos, value, actual, 8)
+            if actual != scalar_type(atomic_operand_type(op, intrinsic.width, argc)) {
+                report_error_at(st, arg_pos, "E0923", "invalid atomic operand type")
+                valid = false
+            } else if argc == 0 || argc == 3 {
+                let alignment = configured_integer_bit_width(st, scalar_type(intrinsic.width)) / 8
+                if alignment > 0 && !atomic_aligned_address(value, alignment) {
+                    report_error_at(st, arg_pos, "E0923", "atomic address requires " + i64_text(alignment) + "-byte alignment")
+                    valid = false
+                }
+            }
+        } else {
+            let order_operand = operand_list()
+            capture_operand(st, order_operand, expected, false)
+            let value = svec_get(ivec_get(order_operand, 0), 0)
+            let prelude = svec_get(ivec_get(order_operand, 1), 0)
+            let order = if prelude == "" { atomic_constant_order(st, get_last_ty(st), value) } else { "" }
+            if order == "" {
+                report_error_at(st, arg_pos, "E0923", "atomic ordering must be a constant MemoryOrder variant")
+                valid = false
+            }
+            if argc == arity { success = order } else { failure = order }
+        }
+        argc += 1
+        if !consume_kind(st, 44) { break }
+    }
+    let _close = expect_kind(st, 41, "`)` after atomic arguments")
+    if argc < min_args || argc > max_args {
+        report_error_at(st, pos, "E0923", "incorrect number of arguments for `" + name + "`")
+        valid = false
+    }
+    if compare && argc == min_args { failure = atomic_default_failure(success) }
+    if valid && !atomic_valid_orders(op, success, failure) {
+        report_error_at(st, pos, "E0923", "invalid MemoryOrder for `" + name + "`")
+        valid = false
+    }
+    let triple = svec_get(st.target_config, 3)
+    // The existing Wasm targets use unshared memory and omit +atomics.
+    // A threaded target must not silently compile with those settings.
+    if valid && op != "spin_hint" && op != "compiler_fence" &&
+        threaded_wasm_atomic_target(triple) {
+        report_error_at(st, pos, "E0938", "multithreaded Wasm atomics require +atomics and shared memory")
+        valid = false
+    }
+    set_last_ty(st, fn_ret(st, id))
+    if !valid { return "(void)" }
+    // Atomic instructions guarantee @no_suspend and @no_alloc and access memory.
+    check_call_effects(st, pos, name, 3)
+    return hir_kir_atomic(HirAtomic { op: op, width: intrinsic.width, success: success, failure: failure },
+        emit_arguments(st, operands))
+}

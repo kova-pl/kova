@@ -6,7 +6,7 @@ import lexer
 import move_flow
 import kinds
 import lint.registry
-import rt_atomic_intrinsics.{is_rt_atomic_intrinsic_symbol, rt_atomic_llvm_op_kind}
+import rt_atomic_intrinsics.{is_rt_atomic_intrinsic_symbol}
 import rt_pkg_policy.{is_rt_package_name}
 import std.collections.{Vec}
 import opt.scc_batch_switch.{scc_dependency_batches}
@@ -579,19 +579,13 @@ fn emit_function_attributes(st: CompilerState, id: i64, external: bool) {
     if external && is_extern_c(flags) && str_eq(defining_pkg, "std.math") {
         emit_line(st, prefix + "wasm_math_intrinsic")
     }
-    if is_rt_atomic_intrinsic_symbol(name) {
-        let op = rt_atomic_llvm_op_kind(name)
-        if !external || !is_extern_c(flags) || (!str_eq(defining_pkg, "rt.atomic") && !str_eq(defining_pkg, "core.atomic")) || str_eq(op, "") {
-            report_error_at(st, pos, "E0926", "unauthorized or unknown `rt.atomic` LLVM intrinsic `" + name + "`")
-        } else {
-            emit_line(st, "; @rt-atomic-intrinsic " + signature_name + " " + op)
-        }
-    }
     if has_decl_flag(flags, 128) && is_rt_package_name(defining_pkg) {
         emit_line(st, prefix + "no_suspend")
     }
     let hint = function_annotation(st, id, "inline")
-    if hint != 0 {
+    if function_annotation(st, id, "no_sanitize") != 0 {
+        emit_line(st, prefix + "no_sanitize")
+    } else if hint != 0 {
         let mode = annotation_mode(st, hint)
         let mut attr = "inlinehint"
         if str_eq(mode, "always") { attr = "alwaysinline" }
@@ -1103,6 +1097,11 @@ fn validate_body_effects(st: CompilerState) {
     }
     for index in 0..st.effect_nodes.len() {
         let node = st.effect_nodes.index_get(index)
+        if (node.mask & BODY_EFFECT_SUSPEND) != 0 && node.pos >= 0 &&
+            annotation_named(st, function_subject(st, node.pos), "no_sanitize") != 0 {
+            report_error_at(st, node.pos, "E0922", "`@no_sanitize` function may suspend: " +
+                node.name + " -> " + effect_trace(st, index + 1, BODY_EFFECT_SUSPEND))
+        }
         if bundled_effect_declaration(st, node.pos) { continue }
         if node.generic_definition { validate_generic_body_effects(st, node, index + 1) }
         if (node.mask & BODY_EFFECT_IO) == 0 { continue }

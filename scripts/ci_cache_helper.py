@@ -595,6 +595,8 @@ def import_candidates(
                 continue
             yield nested
             yield flat
+            if name == "core.atomic":
+                yield Path("runtime") / ("atomic" + extension)
         elif namespace == "x" and len(parts) > 1:
             for suffix in (nested, flat):
                 # A staged harness uses the distribution first. For the in-tree
@@ -754,7 +756,9 @@ def stage1_keys(
     compiler = hashlib.sha256(
         f'{keys["native_bridge_key"]}\n{sources}\n{bootstrap_sources}\n'.encode()
     ).hexdigest()[:24]
-    stage0_std_inputs = ("cmake/prepare_stage0_std.py", "cmake/std_bootstrap_tier0.txt")
+    stage0_std_inputs = (
+        "cmake/prepare_stage0_std.py", "cmake/std_bootstrap_tier0.txt", "bootstrap/stage0_atomic.kova",
+    )
     stage0_std_preparation = tree_hash(root, (), stage0_std_inputs)
     objects = hashlib.sha256(
         f"{compiler}\n{stage0_std_preparation}\n".encode()
@@ -795,7 +799,7 @@ def stage1_keys(
             # The split link rule uses the seed helper even when Stage-0 produced kova.o.
             "link_config": tree_hash(root, (), (
                 "bootstrap.lock", "bootstrap/boot_from_kir.c", "bootstrap/seed_wait_stubs.c",
-                "bootstrap/seed_core_compat.c", "bootstrap/seed_sim_stubs.c",
+                "bootstrap/seed_context_compat.c", "bootstrap/seed_core_compat.c", "bootstrap/seed_sim_stubs.c",
                 *stage0_std_inputs, "toolchain-sdk.lock.json",
             )),
             "bridge": keys.get("bridge_shared_action_key", keys["native_bridge_key"]),
@@ -813,7 +817,15 @@ def stage1_keys(
                 {"stage0": digest, "imports": bootstrap_sources}, "stage0",
             )
         if bootstrap == "seed" or seed_fallback:
-            regular_file(root / "bootstrap/stage1_seed.bc", "Stage-1 seed")
+            seed_file = root / "bootstrap/stage1_seed.bc"
+            if not seed_file.is_file():
+                # After release cutover, the pinned manifest represents the
+                # seed in the source-tree hash without downloading at key time.
+                manifest = regular_file(root / "bootstrap/SEED_MANIFEST.txt", "Stage-1 seed manifest")
+                fields = dict(line.split("=", 1) for line in manifest.read_text().splitlines()
+                              if "=" in line and not line.lstrip().startswith("#"))
+                if not re.fullmatch(r"[0-9a-f]{64}", fields.get("bitcode_sha256", "")):
+                    raise ValueError("Stage-1 seed manifest lacks a valid bitcode_sha256")
             # The pinned bitcode has the legacy loader even after the Stage-0 pin moves.
             legacy_sources = bootstrap_sources if stage0_version == "0.4.3" else stage1_import_hash(root, entry, legacy=True)
             seed_key = executable_key({

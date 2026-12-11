@@ -65,16 +65,10 @@ def main():
     # The compiler canonicalizes source paths to verify that bundled modules
     # belong to the selected distribution. Keep their sources inside it.
     shutil.copytree(args.source / "core", args.destination / "core")
-    # The seed and the prebuilt Stage-0 authorize atomic intrinsics in rt.atomic.
     staged_rt = args.destination / "runtime"
     shutil.copytree(args.source / "runtime", staged_rt)
-    atomic = (args.source / "core" / "atomic.kova").read_text(encoding="utf-8")
-    # Older bootstrap compilers classify unannotated foreign atomics as I/O.
-    # This compatibility annotation is confined to the generated Stage-0 copy;
-    # the current compiler models these intrinsics as non-I/O without claiming
-    # their memory operations are pure.
-    atomic = atomic.replace('extern "C" fn __kovar_llvm_atomic_',
-                            '@pure\nextern "C" fn __kovar_llvm_atomic_')
+    atomic = (args.source / "bootstrap" / "stage0_atomic.kova").read_text(encoding="utf-8")
+    (args.destination / "core" / "atomic.kova").write_text(atomic, encoding="utf-8")
     (staged_rt / "atomic.kova").write_text(
         atomic.replace("package core.atomic", "package rt.atomic"), encoding="utf-8",
     )
@@ -88,6 +82,19 @@ def main():
         source = path.read_text(encoding="utf-8")
         path.write_text(re.sub(r"^@effects_of\([^\n]*, [^\n]*\)\n", "", source, flags=re.MULTILINE),
                         encoding="utf-8")
+    # The portable seed still assigns the arena provenance to the whole
+    # `with` expression after evacuate. Compute this digest in the caller's
+    # arena for Stage-0. Stage-1 retains the scratch arena of the original.
+    digest = compiler / "bmeta_emit.kova"
+    source = digest.read_text(encoding="utf-8")
+    digest.write_text(source.replace(
+        "    let scratch = ArenaMgr.create(9223372036854775807)\n"
+        "    defer scratch.destroy()\n"
+        "    return with (mem: scratch) {\n"
+        "        scratch.evacuate(bmeta_shared_body_digest_impl(st, index, root))\n"
+        "    }",
+        "    return bmeta_shared_body_digest_impl(st, index, root)",
+    ), encoding="utf-8")
     link_source(compiler, args.destination / "stage1")
 
 

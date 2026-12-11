@@ -1,5 +1,7 @@
 package kova_stage1
 
+import parser_atomic
+import rt_atomic_intrinsics.{is_rt_atomic_intrinsic_symbol}
 import opt.generic_gec.{GenericExactEntry, gec_exact_instance}
 
 import host_frontend_cache
@@ -9,6 +11,7 @@ import fmt_rules
 import state
 import annotations
 import annotation_effects
+import thread_local
 import aggregates
 import generics
 import scalar_literals
@@ -243,6 +246,11 @@ fn parse_primary(st: CompilerState) -> String {
         if strict && !has_import && var_id < 0 &&
             type_parameter_index(st, read_state_cell(st.active_type_params), name) < 0 {
             name = local_package_name(st, pos, name, false)
+        }
+        if var_id < 0 && !compiler_builtin {
+            if let Some(declaration) = tls_lookup(st, pos, name) {
+                return tls_value(st, declaration)
+            }
         }
         let mut type_args: i64 = 0
         // `TABLE[2]` indexes a folded array constant; only treat `[...]` as a
@@ -1506,6 +1514,10 @@ fn parse_call(st: CompilerState, pos: i64, name: String, type_args: i64, importe
         validate_extern_call(st, pos, flags, name)
         validate_mem_operation(st, pos, id)
         check_function_access(st, pos, id, "call")
+        let resolved_name = svec_get(st.fn_names, id)
+        if is_rt_atomic_intrinsic_symbol(resolved_name) {
+            return parse_atomic_call(st, pos, resolved_name, id, operands)
+        }
         if is_suspend_primitive(name) {
             check_err_boundary_suspend(st, pos, name)
         } else {
@@ -3071,6 +3083,19 @@ fn collect_effect_arguments(st: CompilerState, name: String, params: i64, moves:
 fn parse_unary(st: CompilerState) -> String {
     set_block_exit(st, false)
     let pos: i64 = cur_pos(st)
+    if consume_kind(st, TOK_AMP) {
+        let name = peek_text(st)
+        if consume_kind(st, TOK_IDENT) && lookup_var(st, name) < 0 {
+            if let Some(declaration) = tls_lookup(st, pos, name) {
+                tls_require_pinned(st, pos)
+                set_last_ty(st, declaration.pointer)
+                return tls_address(st, declaration)
+            }
+        }
+        report_error_at(st, pos, "E0202", "`&` requires a thread-local binding")
+        set_last_ty(st, -1)
+        return "(void)"
+    }
     if consume_kind(st, 42) {
         return raw_dereference(st, pos, parse_unary(st), false)
     }
@@ -3934,7 +3959,11 @@ fn parse_assignment(st: CompilerState, op: i64) {
     }
     let mut place: String = "(int 0)"
     set_last_ty(st, -1)
-    if id < 0 {
+    let tls: Option[ThreadLocalDecl] = if id < 0 { tls_lookup(st, pos, name) } else { None }
+    if let Some(declaration) = tls {
+        tls_require_pinned(st, pos)
+        place = tls_value(st, declaration)
+    } else if id < 0 {
         report_error_at(st, pos, "E0201", "undefined variable `" + name + "`")
     } else {
         place = var_kir_value(st, id)
@@ -3943,7 +3972,7 @@ fn parse_assignment(st: CompilerState, op: i64) {
             let _place = hir_frontend_record(st, place, get_last_ty(st), HirFrontendValue.Binding(var_kir_name(st, id)))
         }
     }
-    let mut writable: bool = id >= 0 && var_mutable(st, id)
+    let mut writable = if let Some(declaration) = tls { declaration.mutable } else { id >= 0 && var_mutable(st, id) }
     let mut through_heap: bool = false
     let mut read_only_ref = HIR_REF_NONE
     let mut indexed: bool = false
@@ -5117,6 +5146,10 @@ fn emit_declaration(mut st: CompilerState, declaration: i64, cgu_bodies: BmetaBo
     let param_mut: i64 = ivec_get(declaration_signature, 2)
     let pos = ivec_get(st.fn_positions, id)
     let name: String = svec_get(st.fn_names, id)
+    if is_rt_atomic_intrinsic_symbol(name) {
+        validate_atomic_declaration(st, id, start < 0)
+        return
+    }
     let sdk_import = st.std_sdk_entries.is_some() && ivec_len(ivec_get(declaration, 3)) == 0 &&
         function_annotation(st, id, "export") == 0 && function_annotation(st, id, "may_suspend") == 0 &&
         sdk_function_import(st, pos, name)
