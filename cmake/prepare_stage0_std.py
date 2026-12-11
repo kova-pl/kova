@@ -17,6 +17,19 @@ def link_source(source, destination):
             shutil.copy2(source, destination)
 
 
+def strip_doc_hidden(text):
+    # Documentation visibility has no effect on Stage-0 compilation.
+    return re.sub(r"(?m)^[ \t]*@doc\(hidden\)[ \t]*\n", "", text)
+
+
+def stage_std_source(source, destination):
+    if source.suffix != ".kova":
+        shutil.copy2(source, destination)
+        return
+    text = source.read_text(encoding="utf-8")
+    destination.write_text(strip_doc_hidden(text), encoding="utf-8")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
@@ -43,8 +56,8 @@ def main():
                 continue
             destination = args.destination / path.relative_to(args.source)
             destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(path, destination)
-    (args.destination / "std" / mem).write_text(compatible, encoding="utf-8")
+            stage_std_source(path, destination)
+    (args.destination / "std" / mem).write_text(strip_doc_hidden(compatible), encoding="utf-8")
 
     link_source(args.source / "core", args.destination / "core")
     # The seed and the prebuilt Stage-0 authorize atomic intrinsics in rt.atomic.

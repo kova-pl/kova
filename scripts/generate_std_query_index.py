@@ -163,6 +163,7 @@ def enum_variants(source, masked, start, owner):
 def scan_exports(source, masked):
     index = 0
     internal = False
+    hidden = False
     forbidden = set()
     exports = set()
     scopes = []
@@ -173,7 +174,9 @@ def scan_exports(source, masked):
             internal |= match[0] == "@internal"
             suffix = re.match(r"\s*\(", masked[index:])
             if suffix:
-                index = balanced_end(masked, index + suffix.end() - 1)
+                end = balanced_end(masked, index + suffix.end() - 1)
+                hidden |= match[0] == "@doc" and masked[index + suffix.end():end - 1].strip() == "hidden"
+                index = end
             continue
         if match[0] == "impl" and not scopes:
             index += len(masked[index:]) - len(masked[index:].lstrip())
@@ -199,7 +202,7 @@ def scan_exports(source, masked):
             signature = compact(source[match.start():end])
             if kind == "const":
                 signature = signature.split("=", 1)[0].rstrip()
-            if ("pub" in visibility and not external and not internal
+            if ("pub" in visibility and not external and not internal and not hidden
                     and public_text(signature) and (not owner or kind == "fn")):
                 if owner:
                     signature = signature.removeprefix("pub fn ")
@@ -208,6 +211,7 @@ def scan_exports(source, masked):
                     exports.update(enum_variants(source, masked, end, name))
             index = end
         internal = False
+        hidden = False
     return exports, forbidden
 
 
