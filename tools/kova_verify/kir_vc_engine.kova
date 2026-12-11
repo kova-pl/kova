@@ -110,6 +110,7 @@ struct VcCtx {
     contracts: FnContracts,
     inline_depth: i64,
     buffer_widths: Vec[BufferWidth],
+    errors: Vec[String],
     contract_old: Option[SymEnv] = None,
     contract_depth: i64 = 0,
 }
@@ -340,6 +341,21 @@ fn find_fn_by_link_name(a: JsonArena, link_name: String) -> i64 {
         i += 1
     }
     return -1
+}
+
+// Scan nested expression blocks as well as the flat statement stream.
+fn unsupported_loop_control(a: JsonArena, node: i64) -> String {
+    if j_kind(a, node) != J_ARR { return "" }
+    let tag = j_str(a, j_at(a, node, 0))
+    if tag == "BREAK" || tag == "break" || tag == "CONTINUE" || tag == "continue" ||
+        tag == "FOR" || tag == "for" || tag == "while" {
+        return "unsupported loop control in verification: " + tag
+    }
+    for i in 0..j_len(a, node) {
+        let error = unsupported_loop_control(a, j_at(a, node, i))
+        if error != "" { return error }
+    }
+    return ""
 }
 
 fn collect_struct_model_invariants(a: JsonArena, type_ref: String, out: Vec[String]) -> void {
@@ -1246,6 +1262,11 @@ fn eval_kir_call(ctx: VcCtx, expr_node: i64, start_env: SymEnv, start_pc: String
         let callee_kir = j_get(a, callee_node, "kir_body")
 
         if ctx.inline_depth < 4 && !j_get_bool(a, callee_effects, "has_while") && j_kind(a, callee_kir) == J_ARR && j_len(a, callee_kir) > 0 && link_name != j_get_str(a, ctx.fn_node, "link_name") {
+            let error = unsupported_loop_control(a, callee_kir)
+            if error != "" {
+                ctx.errors.push(link_name + ": " + error)
+                return ExprOut { val: smt_bv_zero(64, true), env: env, continuing_pc: "false" }
+            }
             let callee_env = sym_env_new()
             sym_env_set(callee_env, "__heap_len", smt_array_expr(get_heap_expr(env, "__heap_len", "heap_len_0"), "arr_i64"))
             sym_env_set(callee_env, "__heap_cap", smt_array_expr(get_heap_expr(env, "__heap_cap", "heap_cap_0"), "arr_i64"))
@@ -1281,6 +1302,7 @@ fn eval_kir_call(ctx: VcCtx, expr_node: i64, start_env: SymEnv, start_pc: String
                 contracts: callee_contracts,
                 inline_depth: ctx.inline_depth + 1,
                 buffer_widths: ctx.buffer_widths,
+                errors: ctx.errors,
             }
             let sub_exec = exec_kir_stmt_range(sub_ctx, callee_kir, 1, j_len(a, callee_kir), callee_env, pc)
             if sub_exec.fallthrough_pc != "false" && callee_ret_ty == "void" {
@@ -2459,6 +2481,7 @@ pub fn build_function_vc_bundle(a: JsonArena, fn_node: i64) -> Result[VcBundle, 
         contracts: contracts,
         inline_depth: 0,
         buffer_widths: Vec[BufferWidth].create(),
+        errors: Vec[String].create(),
     }
 
     let env = sym_env_new()
@@ -2545,6 +2568,8 @@ pub fn build_function_vc_bundle(a: JsonArena, fn_node: i64) -> Result[VcBundle, 
     let kir = j_get(a, fn_node, "kir_body")
     let has_real_kir = j_kind(a, kir) == J_ARR && j_len(a, kir) > 1
     if has_real_kir {
+        let error = unsupported_loop_control(a, kir)
+        if error != "" { return Err(error) }
         let exec_out = exec_kir_stmt_range(ctx, kir, 1, j_len(a, kir), env, pre_conj)
         if exec_out.fallthrough_pc != "false" && ret_ty == "void" {
             let fenv = sym_env_clone(exec_out.env)
@@ -2589,6 +2614,8 @@ pub fn build_function_vc_bundle(a: JsonArena, fn_node: i64) -> Result[VcBundle, 
         }
         rpi += 1
     }
+
+    if ctx.errors.len() > 0 { return Err(ctx.errors.index_get(0)) }
 
     let uses_heap = counters.index_get(CNT_HEAP_USED) != 0
     let uses_word = counters.index_get(CNT_WORD_USED) != 0
