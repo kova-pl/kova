@@ -419,7 +419,7 @@ fn parse_primary(st: CompilerState) -> String {
             if constant != 0 {
                 check_decl_access(st, pos, ivec_get(constant, 0), ivec_get(constant, 6), "constant", "read")
                 record_reference(st, pos, name, ivec_get(constant, 0), name, "const", ivec_get(constant, 3))
-                return comptime_kir(st, pos, comptime_load(ivec_get(constant, 5)), -1)
+                return comptime_kir(st, pos, comptime_load(st, ivec_get(constant, 5)), -1)
             }
             let function: i64 = lookup_fn(st, name)
             if function >= 0 {
@@ -701,6 +701,7 @@ fn parse_slice_literal(st: CompilerState) -> String {
     }
     let ty: i64 = slice_type(st, pos, element, slice_is_mutable(st, expected))
     let args: String = emit_arguments(st, items)
+    if svec_len(ivec_get(items, 0)) != 0 { lint_record_allocation(st, pos, "SLICE_LITERAL", false) }
     set_last_ty(st, ty)
     return "(SLICE_LITERAL " + ty_to_kir(st, ty) + args + ")"
 }
@@ -1374,6 +1375,11 @@ fn parse_numeric_conversion(st: CompilerState, pos: i64, name: String, types: i6
     let original: String = svec_get(ivec_get(operands, 0), 0)
     let checked: bool = name == "try_to" || name == "narrow"
     if !checked {
+        if floating_bits {
+            hir_lint_report(st, "W1107", "floating-point bitcast reinterprets bits; use a numeric conversion for the value", pos)
+        } else if name == "lossy_to" && integers {
+            lint_integer_cast(st, pos, original, source, target)
+        }
         set_last_ty(st, target)
         let value = if floating_bits { "(bitcast " + ty_to_kir(st, target) + " " + original + ")" }
             else { numeric_cast(st, target, original) }
@@ -1515,6 +1521,9 @@ fn parse_call(st: CompilerState, pos: i64, name: String, type_args: i64, importe
         validate_mem_operation(st, pos, id)
         check_function_access(st, pos, id, "call")
         let resolved_name = svec_get(st.fn_names, id)
+        if name == "todo" && package_name(st, ivec_get(st.fn_positions, id)) == "std" {
+            lint_production_placeholder(st, pos)
+        }
         if is_rt_atomic_intrinsic_symbol(resolved_name) {
             return parse_atomic_call(st, pos, resolved_name, id, operands)
         }
@@ -1535,6 +1544,8 @@ fn parse_call(st: CompilerState, pos: i64, name: String, type_args: i64, importe
         check_lazy_call_effects(st, pos, id, name, effects, -1)
     }
     set_last_ty(st, ret_ty)
+    lint_record_blocking(st, pos, id)
+    lint_allocation_call(st, pos, id)
     let value = finish_mutable_call(st, pos, id, kir_function_name(st, name), args, operands)
     // The runtime's C trap entry never resumes this binding scope. Match the
     // resolved ABI rather than treating an arbitrary user function as a trap.
@@ -1591,6 +1602,9 @@ fn parse_assertion(st: CompilerState, pos: i64, name: String, operands: i64) -> 
     let has_message: bool = str_eq(name, "assert_msg")
     if has_message { let _message: i64 = ivec_push(params, 1) }
     let mut args: String = parse_arguments(st, pos, name, params, 0, operands)
+    if !has_message && args == " (bool 1)" {
+        lint_production_placeholder(st, pos)
+    }
     if !has_message { args = args + " (str \"assertion failed\")" }
     // Record divergence before a branch can treat this call as its tail.
     if str_starts_with(args, " (bool 0) ") {
@@ -2208,6 +2222,7 @@ fn parse_specialized_call(st: CompilerState, pos: i64, name: String, template: i
     }
     if owner >= 0 {
         check_island_method_storage(st, pos, owner, operands, has_receiver(st, id))
+        lint_legacy_close(st, pos, owner, id, svec_get(ivec_get(operands, 0), 0))
     }
     if owner >= 0 {
         let expressions: i64 = ivec_get(operands, 0)
@@ -2786,6 +2801,8 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
         emit_arguments(st, operands)
     }
     if id >= 0 {
+        lint_record_blocking(st, pos, id)
+        if instance { lint_legacy_close(st, pos, owner, id, receiver) }
         let effects = resolved_scoped_call_effects(st, id, call_effects, operands)
         check_scoped_suspend(st, pos, name, effects)
         check_lazy_call_effects(st, pos, id, name, effects, owner)
@@ -2982,6 +2999,7 @@ fn capture_borrowed_argument(st: CompilerState, pos: i64, operands: i64, expecte
         return
     }
     let binding = ivec_get(place, 0)
+    lint_flow_binding_event(st, LINT_FLOW_WRITE, binding, pos)
     let qualifier = managed_ref_kind(st, var_type(st, binding))
     if ivec_len(place) > 1 && qualifier != HIR_REF_NONE && qualifier != HIR_REF_MUT {
         report_error_at(st, pos, modal_view_error(qualifier), "cannot borrow a field through a read-only reference")
@@ -3225,6 +3243,10 @@ fn parse_new(st: CompilerState, pos: i64) -> String {
         return allocation
     }
     set_last_ty(st, ref_ty)
+    if lint_source_rule(st, pos) && read_state_cell(st.loop_depth) > 0 && !arena && manager_depth == 0 {
+        let size = estimate_static_type_bytes(st, inner, 0)
+        lint_record_allocation(st, pos, "new", size >= 0 && size <= 1024)
+    }
     let allocation: String = "(new " + value + ")"
     if manager_depth > 0 {
         let reference: String = temporary_value(st, ref_ty, allocation)
@@ -3296,6 +3318,10 @@ fn parse_binary_tail(st: CompilerState, min_prec: i64, initial: String) -> Strin
             }
             write_state_cell(st.expected_expr_ty, expected)
             let prelude: String = end_capture(st, previous)
+            if short_circuit && lint_flow_active(st) && prelude == "" && lint_guards_opposite(lhs, rhs) {
+                if kind == 15 { true_exit = flow_label(st) }
+                else { false_exit = flow_label(st) }
+            }
             lhs = combine_binary(st, pos, kind, lhs, left_ty, rhs, prelude)
             if short_circuit { flow_boolean_result(st, lhs, true_exit, false_exit) }
         }
@@ -3373,6 +3399,7 @@ fn parse_recovery(st: CompilerState, pos: i64, op: i64, lhs: String, ty: i64, mi
     restore_vars(st, base)
     let tail: String = svec_get(ivec_get(parts, 0), 0)
     let body: String = svec_get(ivec_get(parts, 1), 0)
+    lint_recovery(st, pos, lhs, catching, body, tail, branch_pos)
     if str_eq(tail, "") && !handler_exits && payload >= 0 && payload != 3 {
         report_error_at(st, branch_pos, "E0202", "recovery branch must produce a value or diverge")
     }
@@ -3552,7 +3579,7 @@ fn parse_tuple_destructuring_let(st: CompilerState) {
     let base: i64 = var_count(st)
     let moved: bool = register_pattern_bindings(st, bindings)
     flow_tuple_binding_use(st, value_pos, value, ty, moved)
-    activate_pattern_bindings(st, bindings, base, false)
+    activate_pattern_bindings(st, bindings, base, false, true)
     emit_pattern_bindings(st, bindings, "(int 0)")
 }
 
@@ -3605,7 +3632,7 @@ fn parse_destructuring_let(st: CompilerState) {
     } else if moved {
         flow_value_use(st, subject_pos, value, ty, 2)
     }
-    activate_pattern_bindings(st, group.bindings, base, false)
+    activate_pattern_bindings(st, group.bindings, base, false, true)
     emit_pattern_bindings(st, group.bindings, selector)
 }
 
@@ -3826,6 +3853,7 @@ fn parse_let(st: CompilerState) {
     let init_pos: i64 = cur_pos(st)
     let enclosing = begin_sensitive_expression(st)
     let mut init: String = parse_expected(st, ty)
+    lint_record_initializer(st, name_pos, init_pos, cur_pos(st), init)
     let sensitivity = end_sensitive_value(st, enclosing, init_pos)
     if sensitivity != 0 { mark_sensitive_expression(st) }
     let is_bind_rhs = is_bind_projection(st, init)
@@ -3874,6 +3902,7 @@ fn parse_let(st: CompilerState) {
     let bytes = if is_mut == 0 { owned_bytes_evidence(st, ty, init) } else { -1 }
     let name = reg_var(st, name_pos, ty, is_mut)
     let binding = var_count(st) - 1
+    hir_lint_local(st, binding, false, false)
     ivec_set(st.var_bytes_evidence, binding, bytes)
     serial_observe_value(st, init, binding)
     ivec_set(st.var_effect_nodes, binding, target)
@@ -3946,6 +3975,7 @@ fn parse_assignment(st: CompilerState, op: i64) {
     advance(st)
     let id: i64 = lookup_var(st, name)
     flow_capture_assignment(st, id)
+    lint_flow_binding_event(st, LINT_FLOW_WRITE, id, pos)
     record_closure_capture(st, id)
     let whole_binding: bool = peek_kind(st) != 46 && peek_kind(st) != PARAMETER_VALUE_DOT && peek_kind(st) != 91
     let modal_projection = id >= 0 && !whole_binding && modal_binding_downgraded(st, id) &&
@@ -4024,6 +4054,10 @@ fn parse_assignment(st: CompilerState, op: i64) {
     let previous: i64 = begin_capture(st)
     let sensitivity = begin_sensitive_expression(st)
     let rhs: String = parse_expected(st, ty)
+    if whole_binding { lint_string_update(st, pos, id, ty, op, rhs_pos, rhs) }
+    if op == 61 && whole_binding && id >= 0 && lint_flow_active(st) && operand_binding(st, rhs, false) == id {
+        hir_lint_report(st, "W1006", "assignment writes the binding back to itself", pos)
+    }
     check_scoped_borrow_transfer(st, rhs_pos, get_last_ty(st), rhs)
     if end_sensitive_expression(st, sensitivity) {
         mark_sensitive_expression(st)
@@ -4125,6 +4159,7 @@ fn parse_defer_stmt(st: CompilerState, on_error: bool) {
     }
     if on_error { ivec_set(cleanup, 8, 1) }
     flow_defer_finish(st, cleanup)
+    if lint_flow_active(st) { let _site = lint_flow_event(st, LINT_FLOW_REGISTER, cleanup, origin) }
     write_state_cell(st.return_ty, return_ty)
     write_state_cell(st.loop_depth, depth)
     write_state_cell(st.perf_lint_condition, perf_condition)
@@ -4141,6 +4176,14 @@ fn parse_defer_stmt(st: CompilerState, on_error: bool) {
 
 // A nonempty return value is the last expression of a value block.
 fn parse_stmt(st: CompilerState, allow_tail: bool) -> String {
+    let first = cur_pos(st)
+    let site = if lint_flow_active(st) && peek_kind(st) != 59 { lint_flow_event(st, LINT_FLOW_STMT, -1, first) } else { 0 }
+    let value = parse_stmt_with_policy(st, allow_tail)
+    if site != 0 { ivec_set(site, 1, cur_pos(st)) }
+    return value
+}
+
+fn parse_stmt_with_policy(st: CompilerState, allow_tail: bool) -> String {
     write_state_cell(st.kir_stmt_pos, cur_pos(st))
     if peek_kind(st) != 64 || branch_hint_start(st) {
         return parse_annotated_stmt(st, allow_tail)
@@ -4442,7 +4485,7 @@ fn parse_while_let(st: CompilerState) {
     } else if aggregate_kind(st, ty) == 5 {
         flow_value_use(st, subject_pos, subject_value, ty, 9)
     }
-    activate_pattern_bindings(st, group.bindings, base, false)
+    activate_pattern_bindings(st, group.bindings, base, false, true)
     emit_pattern_bindings(st, group.bindings, selector)
     let _body: String = parse_block(st, false)
     flow_exit_bindings(st, base, cur_pos(st) - 1)
@@ -4473,7 +4516,8 @@ fn parse_block_impl(st: CompilerState, allow_tail: bool, returning: bool, activa
     let mut previous = SerialHirCall {}
     while peek_kind(st) != 125 && peek_kind(st) != 0 {
         tail_pos = cur_pos(st)
-        if exits && !reported_unreachable && peek_kind(st) != 59 && read_state_cell(st.emit_lints) != 0 {
+        if exits && !reported_unreachable && peek_kind(st) != 59 && read_state_cell(st.emit_lints) != 0 &&
+            st.hir_lint_findings.is_none() {
             let policy = effective_policy(st, tail_pos, "unreachable_code")
             if policy == POLICY_EXPECT || policy >= POLICY_DENY {
                 warn_policy(st, tail_pos, "unreachable_code", "unreachable statement")
@@ -4945,6 +4989,9 @@ fn parse_if_pattern_branches(st: CompilerState, cond: String, mode: i64, binding
             no = effect_branch(arms, 1)
         }
     }
+    if has_else && bindings == 0 && yes == no && yes != "(block)" {
+        hir_lint_report(st, "W1006", "both if branches have the same body", then_pos)
+    }
     let rendered = "(ifexpr " + ty_to_kir(st, ty) + " " + cond + " " + yes + " " + no + ")"
     let value = hir_frontend_if(st, rendered, ty, cond, yes, no)
     let else_exits: bool = has_else && block_exits(st)
@@ -5002,6 +5049,9 @@ fn parse_match(st: CompilerState, mode: i64) -> String {
         }
 
         let guarded: bool = consume_kw(st, "if")
+        if !guarded && token_text(st, arm_pos) == "_" {
+            lint_match_wildcard(st, ty, arm_pos, routes, plans)
+        }
         if typed && patterns.len() == HIR_FRONTEND_CAPTURE_LIMIT { typed = false }
         if typed {
             if let Some(pattern) = hir_frontend_match_pattern(st, group, ty, guarded) { patterns.push(pattern) }
@@ -5023,7 +5073,7 @@ fn parse_match(st: CompilerState, mode: i64) -> String {
         let mut guard: String = ""
         if guarded {
             // The guard reads initialized pattern bindings without moving the subject.
-            activate_pattern_bindings(st, group.bindings, base, true)
+            activate_pattern_bindings(st, group.bindings, base, true, false)
             let guard_pos: i64 = cur_pos(st)
             let depth: i64 = read_state_cell(st.guard_depth)
             write_state_cell(st.guard_depth, depth + 1)
@@ -5042,7 +5092,7 @@ fn parse_match(st: CompilerState, mode: i64) -> String {
         } else if aggregate_kind(st, ty) == 5 {
             flow_value_use(st, subject_pos, scrutinee, ty, 9)
         }
-        activate_pattern_bindings(st, group.bindings, base, false)
+        activate_pattern_bindings(st, group.bindings, base, false, view == HIR_REF_NONE)
         let mut i: i64 = 0
         let mut reachable: bool = false
         i = 0
@@ -5062,6 +5112,9 @@ fn parse_match(st: CompilerState, mode: i64) -> String {
             missing = pattern_missing(st, coverage, ty)
         }
         parse_branch(st, arms)
+        if lint_source_rule(st, arm_pos) && !guarded && ivec_len(group.bindings) == 0 {
+            lint_identical_match_arm(st, arms, plans, arm_pos)
+        }
         flow_exit_bindings(st, base, arm_pos)
         flow_match_arm_end(st, match_flow)
         restore_vars(st, base)
@@ -5189,6 +5242,7 @@ fn emit_declaration(mut st: CompilerState, declaration: i64, cgu_bodies: BmetaBo
             }
             let moves: bool = ivec_get(ivec_get(declaration_signature, 11), i) != 0
             let binding: String = flow_reg_parameter(st, pos, param_ty, ivec_get(param_mut, i), moves)
+            hir_lint_local(st, var_count(st) - 1, true, i == 0 && container_mut_receiver(st, id))
             track_borrowed_parameter(st, pos, param_ty)
             let type_pos: i64 = ivec_get(ivec_get(declaration_signature, 4), i)
             let type_end: i64 = ivec_get(ivec_get(declaration_signature, 8), i)
