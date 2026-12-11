@@ -6,7 +6,7 @@ from pathlib import Path
 
 
 # KOV-1435 migrates cold errors and cancellation to Kova and budgets the seed stubs.
-DEFAULT_MAX_LINES = 41_955
+DEFAULT_MAX_LINES = 41_902
 
 
 def main():

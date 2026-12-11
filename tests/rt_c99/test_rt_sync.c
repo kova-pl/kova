@@ -153,11 +153,16 @@ static void count_cancel(void* arg) { TEST_ATOMIC(int)* hits = arg;
 static void test_cancel_subscriptions(void) { keel_cancel_state_t root, branch, shield;
     keel_cancel_init(&root, NULL, 0); keel_cancel_init(&branch, &root, 0); keel_cancel_init_shielded(&shield, 0); keel_cancel_state_t leaves[40];
     keel_cancel_subscription_t* subscriptions[40]; TEST_ATOMIC(int) hits = 0;
+    TEST_ATOMIC(int) legacy_hits = 0;
+    keel_wait_node_t legacy[] = {{.waker = {&legacy_hits, count_cancel}}, {.waker = {&legacy_hits, count_cancel}}};
+    for (size_t i = 0; i < ARRAY_COUNT(legacy); ++i) keel_wait_queue_push(&root.waiters, &legacy[i]);
     for (size_t i = 0; i < ARRAY_COUNT(leaves); ++i) {
         keel_cancel_init(&leaves[i], &branch, 0); subscriptions[i] = keel_cancel_subscribe(&leaves[i], count_cancel, &hits); CHECK(44, subscriptions[i] != NULL); }
     keel_cancel_unsubscribe(subscriptions[0]); keel_cancel_subscription_t* shield_subscription = keel_cancel_subscribe(&shield, count_cancel, &hits);
     keel_os_thread_t ancestor = start_thread(trigger_cancel, &root); keel_os_thread_t descendant = start_thread(trigger_cancel, &branch); keel_os_thread_join(ancestor);
     keel_os_thread_join(descendant); CHECK(52, test_load(&hits) == 39); CHECK(53, !keel_cancel_is_canceled(&shield)); keel_cancel_unsubscribe(shield_subscription);
+    CHECK(3212, test_load(&legacy_hits) == 2 && !root.waiters.head && !root.waiters.tail && !root.waiters.count);
+    CHECK(3213, legacy[0].woken && legacy[1].woken && !legacy[0].next && !legacy[1].next);
     for (size_t i = 1; i < ARRAY_COUNT(leaves); ++i) keel_cancel_unsubscribe(subscriptions[i]);
     CHECK(56, keel_cancel_subscribe(&leaves[0], count_cancel, &hits) == NULL && test_load(&hits) == 40); }
 static const int64_t second = INT64_C(1000000000);

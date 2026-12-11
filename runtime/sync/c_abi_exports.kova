@@ -5,8 +5,9 @@ import rt.sync.shared_lock.{shared_acquire}
 import rt.sync.wait_core.{exclusive_lease_try_or_check_reentrant}
 import rt.sync.task_scope.{scope_init, scope_spawn}
 import rt.sync.cancel_owner.{kova_cancel_init, kova_cancel_owner_retain, kova_cancel_owner_release, kova_cancel_create_owned}
-import rt.sync.cancel_registry.{kova_cancel_is_set_locked, kova_cancel_unlink_locked, kova_cancel_attach, kova_cancel_detach,
-                                kova_cancel_is_canceled, kova_cancel_subscribe, kova_cancel_unsubscribe}
+import rt.sync.cancel_registry.{kova_cancel_is_set_locked, kova_cancel_attach, kova_cancel_detach,
+                                kova_cancel_is_canceled, kova_cancel_subscribe, kova_cancel_unsubscribe, kova_cancel_trigger}
+import rt.sync.legacy_wait_queue.{KovaLegacyWaitQueue, kova_wait_queue_empty, kova_wait_queue_push, kova_wait_queue_remove}
 import rt.sync.once.{once_elect, once_publish, flight_init, flight_apply, flight_publish,
                      once_map_enter, once_map_leave, once_map_destroy}
 import rt.sync.select.{select_wait}
@@ -32,31 +33,26 @@ extern "C" fn keel_sync_wait_resource(
 ) -> i32
 
 @repr(.c)
-struct WaitQueue { head: usize, tail: usize, count: usize }
-
-@repr(.c)
 struct KovaOneshotState { value: i64, sent: bool, closed: bool }
 
 @repr(.c)
-struct Oneshot { state: KovaOneshotState, waiters: WaitQueue }
+struct Oneshot { state: KovaOneshotState, waiters: KovaLegacyWaitQueue }
 
 @repr(.c)
 struct KovaWatchState { value: i64, version: u64 }
 
 @repr(.c)
-struct Watch { state: KovaWatchState, waiters: WaitQueue }
+struct Watch { state: KovaWatchState, waiters: KovaLegacyWaitQueue }
 
 @repr(.c)
 struct KovaBroadcastState { ring: [16]i64, head_seq: u64 }
 
 @repr(.c)
-struct Broadcast { state: KovaBroadcastState, waiters: WaitQueue }
-
-fn empty_queue() -> WaitQueue { return WaitQueue { head: 0, tail: 0, count: 0 } }
+struct Broadcast { state: KovaBroadcastState, waiters: KovaLegacyWaitQueue }
 
 @export("keel_oneshot_i64_init")
 fn oneshot_init(ch: *mut Oneshot) {
-    unsafe { *ch = Oneshot { state: KovaOneshotState { value: 0, sent: false, closed: false }, waiters: empty_queue() } }
+    unsafe { *ch = Oneshot { state: KovaOneshotState { value: 0, sent: false, closed: false }, waiters: kova_wait_queue_empty() } }
 }
 
 @export("keel_oneshot_i64_send")
@@ -124,7 +120,7 @@ fn oneshot_recv_wait(ch: *mut Oneshot, out: *mut i64, cancel: *mut void, deadlin
 
 @export("keel_watch_i64_init")
 fn watch_init(ch: *mut Watch, initial: i64) {
-    unsafe { *ch = Watch { state: KovaWatchState { value: initial, version: 1 }, waiters: empty_queue() } }
+    unsafe { *ch = Watch { state: KovaWatchState { value: initial, version: 1 }, waiters: kova_wait_queue_empty() } }
 }
 
 @export("keel_watch_i64_send")
@@ -173,7 +169,7 @@ fn watch_changed_wait(ch: *const Watch, cursor: *mut u64, out: *mut i64,
 
 @export("keel_broadcast_i64_init")
 fn broadcast_init(ch: *mut Broadcast) {
-    unsafe { *ch = Broadcast { state: KovaBroadcastState { ring: [0; 16], head_seq: 0 }, waiters: empty_queue() } }
+    unsafe { *ch = Broadcast { state: KovaBroadcastState { ring: [0; 16], head_seq: 0 }, waiters: kova_wait_queue_empty() } }
 }
 
 @export("keel_broadcast_i64_send")
@@ -291,11 +287,11 @@ fn comutex_unlock(mutex: *mut bool) {
 }
 
 @repr(.c)
-struct Semaphore { permits: i64, waiters: WaitQueue }
+struct Semaphore { permits: i64, waiters: KovaLegacyWaitQueue }
 
 @export("keel_semaphore_init")
 fn semaphore_init(sem: *mut Semaphore, permits: i64) {
-    unsafe { *sem = Semaphore { permits: permits, waiters: empty_queue() } }
+    unsafe { *sem = Semaphore { permits: permits, waiters: kova_wait_queue_empty() } }
 }
 
 fn semaphore_take(owner: usize) -> i32 {
@@ -615,65 +611,17 @@ extern "C" fn keel_sync_task_group_stop(group: *mut void)
 extern "C" fn keel_sync_task_group_wait(group: *mut void)
 extern "C" fn keel_sync_task_group_destroy(group: *mut void)
 
-// The queue owns these links. The caller owns the waker and wait metadata.
-@repr(.c)
-struct KovaWaitNodePrefix { carrier: usize, wake: usize, span: u64, deadline: i64 }
-
-@repr(.c)
-struct KovaWaitNodeLinks { woken: bool, next: usize }
-
-fn kova_wait_node_links(node: usize) -> *mut KovaWaitNodeLinks {
-    return unsafe { ptr.from_addr[*mut KovaWaitNodeLinks](node + sizeof[KovaWaitNodePrefix]() as usize) }
-}
-
-fn kova_wait_node_set_next(node: usize, next: usize) {
-    let links = kova_wait_node_links(node)
-    unsafe {
-        let mut state = *links
-        state.next = next
-        *links = state
-    }
-}
-
 @export("keel_wait_queue_init")
-fn wait_queue_init_abi(queue: *mut WaitQueue) { unsafe { *queue = empty_queue() } }
+fn wait_queue_init_abi(queue: *mut KovaLegacyWaitQueue) { unsafe { *queue = kova_wait_queue_empty() } }
 
 @export("keel_wait_queue_push")
-fn wait_queue_push_abi(queue: *mut WaitQueue, node: *mut void) {
-    unsafe {
-        let address = builtin.addr(node)
-        let mut state = *queue
-        let links = kova_wait_node_links(address)
-        *links = KovaWaitNodeLinks { woken: false, next: 0 }
-        if state.tail != 0 { kova_wait_node_set_next(state.tail, address) }
-        else { state.head = address }
-        state.tail = address
-        state.count = state.count.wrapping_add(1)
-        *queue = state
-    }
+fn wait_queue_push_abi(queue: *mut KovaLegacyWaitQueue, node: *mut void) {
+    kova_wait_queue_push(queue, builtin.addr(node))
 }
 
 @export("keel_wait_queue_remove")
-fn wait_queue_remove_abi(queue: *mut WaitQueue, node: *mut void) -> bool {
-    let address = builtin.addr(node)
-    let mut state = unsafe { *queue }
-    let mut cursor = state.head
-    let mut prior: usize = 0
-    while cursor != 0 {
-        let next = unsafe { (*kova_wait_node_links(cursor)).next }
-        if cursor == address {
-            if prior != 0 { kova_wait_node_set_next(prior, next) }
-            else { state.head = next }
-            if state.tail == cursor { state.tail = prior }
-            kova_wait_node_set_next(cursor, 0)
-            state.count = state.count.wrapping_sub(1)
-            unsafe { *queue = state }
-            return true
-        }
-        prior = cursor
-        cursor = next
-    }
-    return false
+fn wait_queue_remove_abi(queue: *mut KovaLegacyWaitQueue, node: *mut void) -> bool {
+    return kova_wait_queue_remove(queue, builtin.addr(node))
 }
 
 @export("keel_completion_is_done")
@@ -732,11 +680,6 @@ fn kova_cancel_is_set_locked_abi(state: *const void) -> bool {
     return kova_cancel_is_set_locked(builtin.addr(state))
 }
 
-@export("kova_cancel_unlink_locked")
-fn kova_cancel_unlink_locked_abi(head: *mut usize, sub: *mut void) {
-    kova_cancel_unlink_locked(head, builtin.addr(sub))
-}
-
 @export("kova_cancel_attach")
 fn kova_cancel_attach_abi(sub: *mut void, state: *mut void, task: *mut void, notify: *const void, arg: *mut void) -> bool {
     return kova_cancel_attach(builtin.addr(sub), builtin.addr(state), builtin.addr(task), builtin.addr(notify), builtin.addr(arg))
@@ -755,6 +698,16 @@ fn kova_cancel_subscribe_abi(state: *mut void, notify: *const void, arg: *mut vo
 
 @export("keel_cancel_unsubscribe")
 fn kova_cancel_unsubscribe_abi(sub: *mut void) { kova_cancel_unsubscribe(builtin.addr(sub)) }
+
+@export("keel_cancel_trigger")
+fn kova_cancel_trigger_abi(state: *mut void) { kova_cancel_trigger(builtin.addr(state), 0) }
+
+// The carrier publishes the sticky bit before scanning. An attach either
+// enters the scan or observes the bit itself.
+@export("keel_cancel_notify_task")
+fn kova_cancel_notify_task_abi(task: *mut void, state: *mut void) {
+    kova_cancel_trigger(builtin.addr(state), builtin.addr(task))
+}
 
 @export("keel_task_scope_spawn")
 fn task_scope_spawn_abi(group: *mut void, entry: *const void, arg: *mut void) -> i32 {

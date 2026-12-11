@@ -42,12 +42,6 @@ bool kova_cancel_attach(keel_cancel_subscription_t* sub, keel_cancel_state_t* st
 
 void kova_cancel_detach(keel_cancel_subscription_t* sub) { if (sub->state) abort(); }
 
-void kova_cancel_unlink_locked(keel_cancel_subscription_t** head, keel_cancel_subscription_t* sub) {
-    (void)head;
-    (void)sub;
-    abort();
-}
-
 keel_cancel_subscription_t* keel_cancel_subscribe(keel_cancel_state_t* state, keel_cancel_notify_fn notify, void* arg) {
     (void)arg;
     if (state && notify) abort();
@@ -55,3 +49,14 @@ keel_cancel_subscription_t* keel_cancel_subscribe(keel_cancel_state_t* state, ke
 }
 
 void keel_cancel_unsubscribe(keel_cancel_subscription_t* sub) { if (sub) abort(); }
+
+void keel_cancel_trigger(keel_cancel_state_t* state) {
+    if (!state) return;
+    if (state->waiters.head) abort();
+    state->canceled = true;
+}
+
+void keel_cancel_notify_task(keel_exec_rec_t* task, keel_cancel_state_t* state) {
+    (void)task;
+    keel_cancel_trigger(state);
+}

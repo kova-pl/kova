@@ -146,67 +146,6 @@ const kova_cancel_registry_t* kova_cancel_registry(void) {
     return &registry;
 }
 
-typedef struct {
-    keel_cancel_state_t* state;
-    keel_exec_rec_t* task;
-} cancel_dispatch_t;
-
-static void cancel_propagate(void* arg) {
-    const cancel_dispatch_t* dispatch = arg;
-    keel_cancel_state_t* cs = dispatch->state;
-    keel_exec_rec_t* task = dispatch->task;
-    sync_ensure_init();
-    keel_os_mutex_lock(&cancel_gate);
-    bool first = !cs->canceled;
-    if (!first && !task) {
-        keel_os_mutex_unlock(&cancel_gate);
-        return;
-    }
-    keel_wait_queue_t legacy_waiters = {0};
-    if (first) {
-        cs->canceled = true;
-        legacy_waiters = cs->waiters;
-        cs->waiters = (keel_wait_queue_t){0};
-    }
-    keel_cancel_subscription_t* pending = NULL;
-    for (keel_cancel_subscription_t* sub = subscriptions; sub;) {
-        keel_cancel_subscription_t* next = sub->next;
-        if ((task && sub->task == task) || (first && kova_cancel_is_set_locked(sub->state))) {
-            kova_cancel_unlink_locked(&subscriptions, sub);
-            sub->firing = true;
-            sub->next = pending;
-            pending = sub;
-        }
-        sub = next;
-    }
-    keel_os_mutex_unlock(&cancel_gate);
-
-    while (pending) {
-        keel_cancel_subscription_t* sub = pending;
-        pending = sub->next;
-        sub->notify(sub->arg);
-        keel_os_mutex_lock(&cancel_gate);
-        sub->firing = false;
-        keel_os_cond_broadcast(&cancel_drained);
-        keel_os_mutex_unlock(&cancel_gate);
-    }
-    keel_wait_queue_wake_all(&legacy_waiters);
-}
-
-static void cancel_trigger(keel_cancel_state_t* cs, keel_exec_rec_t* task) {
-    if (!cs) return;
-    cancel_dispatch_t dispatch = {cs, task};
-    keel_sched_run_cleanup_inline(KEEL_CLEANUP_CANCEL_PROPAGATION, cancel_propagate, &dispatch);
-}
-
-void keel_cancel_trigger(keel_cancel_state_t* cs) { cancel_trigger(cs, NULL); }
-
-void keel_cancel_notify_task(keel_exec_rec_t* task, keel_cancel_state_t* task_state) {
-    /* The carrier publishes sticky cancellation before we scan. Concurrent
-     * attaches either join this scan or observe cancellation themselves. */
-    cancel_trigger(task_state, task);
-}
-
 _Static_assert((int)KEEL_WAIT_OK == (int)KEEL_WAIT_COMPLETED, "wait status mismatch");
 _Static_assert((int)KEEL_SYNC_WAIT_CANCELED == (int)KEEL_WAIT_CANCELED, "wait status mismatch");
 _Static_assert((int)KEEL_SYNC_WAIT_TIMED_OUT == (int)KEEL_WAIT_TIMED_OUT, "wait status mismatch");
