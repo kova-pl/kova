@@ -2468,6 +2468,16 @@ add_test(NAME kova_fs_streaming_compile_fail
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stage1_v044.py"
             "${_keel_public_exe}" fs-streaming-compile-fail)
 set_tests_properties(kova_fs_streaming_file_p0 kova_fs_streaming_compile_fail PROPERTIES TIMEOUT 120)
+
+keel_source_path(_kova_pir_roundtrip "${CMAKE_CURRENT_SOURCE_DIR}/tests/conformance/pir_roundtrip_and_hash")
+add_test(NAME kova_pir_roundtrip_and_hash
+    COMMAND "${_keel_public_exe}" test "${_kova_pir_roundtrip}")
+add_test(NAME kova_kpir_binary_protocol
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test_kpir_binary_protocol.py")
+set_tests_properties(kova_kpir_binary_protocol PROPERTIES
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_TEST_CC=${CMAKE_C_COMPILER}")
+set_tests_properties(kova_pir_roundtrip_and_hash kova_kpir_binary_protocol PROPERTIES TIMEOUT 180)
+
 foreach(_fixture IN ITEMS cmap frozen)
     keel_source_path(_test_source "${CMAKE_CURRENT_SOURCE_DIR}/tests/issues/77/${_fixture}")
     add_test(NAME kova_std_${_fixture}_publication COMMAND "${_keel_public_exe}" test
