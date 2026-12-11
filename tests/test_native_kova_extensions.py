@@ -54,10 +54,10 @@ def stage_distribution(work):
     }
 
 
-def invoke(compiler, env, project, *args, status=0, stdin=None, diagnostic=None):
+def invoke(compiler, env, project, *args, status=0, stdin=None, diagnostic=None, timeout=180):
     command = [compiler, *args]
     result = subprocess.run(command, cwd=project, env=env, input=stdin,
-                            capture_output=True, timeout=180)
+                            capture_output=True, timeout=timeout)
     success = result.returncode != 0 if status is None else result.returncode == status
     assert success, (command, result.returncode, result.stdout.decode(), result.stderr.decode())
     if diagnostic is not None:
@@ -228,7 +228,8 @@ pub fn total() -> i64 {
     assert json.loads(read(lock))["packages"][0]["url"] == "path:../answer"
     invoke(compiler, env, app, "tidy", "--check", "--json")
 
-    invoke(compiler, env, app, "build")
+    # The first build compiles the manifest runner and app with cold caches.
+    invoke(compiler, env, app, "build", timeout=360)
     exe = app / "kova-out" / "bin" / ("cutover.exe" if os.name == "nt" else "cutover")
     assert exe.is_file(), exe
     subprocess.run([exe], cwd=app, check=True, timeout=30, capture_output=True)

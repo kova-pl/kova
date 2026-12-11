@@ -9,12 +9,20 @@ import re
 def verify(text, allowed, known):
     if not text.strip():
         raise ValueError("empty Release link map")
-    if re.search(r"(?:lib)?LLVM(?:[-.][\d.]+)?(?:\.(?:a|lib|dylib|so|dll)\b|:)", text):
+    # Only the COFF Lib:Object column uses extensionless library names.
+    # ELF symbols and Mach-O literal strings can also contain "LLVM:".
+    coff_libraries = set(re.findall(
+        r"^[ \t]*[0-9a-fA-F]+:[0-9a-fA-F]+[ \t]+\S+[ \t]+[0-9a-fA-F]+"
+        r"(?:[ \t]+[fi])*[ \t]+(?:lib)?(LLVM[\w.-]*):[^:\s][^\r\n]*$",
+        text, re.MULTILINE,
+    ))
+    if (re.search(r"(?:lib)?LLVM(?:[-.][\d.]+)?\.(?:a|lib|dylib|so|dll)\b", text)
+            or any(re.fullmatch(r"LLVM(?:[-.][\d.]+)?", lib) for lib in coff_libraries)):
         raise ValueError("monolithic LLVM is present in the Release link map")
     if re.search(r"(?:lib)?(?:LLVM|lld)\w*(?:[-.][\d.]+)?\.(?:dylib|so|dll)\b", text):
         raise ValueError("shared LLVM/LLD is present in the Release link map")
-    # MSVC's Lib:Object column omits the .lib extension.
-    libraries = set(re.findall(r"(?:lib)?LLVM(\w+)(?:\.(?:a|lib)\b|:)", text))
+    libraries = set(re.findall(r"(?:lib)?LLVM(\w+)\.(?:a|lib)\b", text))
+    libraries.update(lib.removeprefix("LLVM") for lib in coff_libraries)
     observed = set()
     for library in libraries:
         for family in known:
