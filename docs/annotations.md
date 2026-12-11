@@ -1,10 +1,11 @@
 # Public annotations
 
-Application source in v0.4.7 can use these 17 built-in annotations.
+Application source can use these 18 built-in annotations.
 
 | Annotation | Purpose |
 | --- | --- |
 | `@allow` | Suppress a lint in the annotated scope. |
+| `@annotation` | Declare a user-defined annotation schema on a pure struct. |
 | `@cfg` | Include a declaration for the matching build configuration. |
 | `@deny` | Promote a matching lint to an error. |
 | `@deprecated` | Warn when callers use a declaration scheduled for removal. |

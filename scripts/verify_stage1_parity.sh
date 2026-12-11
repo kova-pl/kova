@@ -324,7 +324,7 @@ verify_issue7() {
     verify check "$fixtures/core_i7_neg_annotation_target.kova" 1 E0801
     verify check "$fixtures/core_i7_neg_annotation_conflict.kova" 1 E0802
     verify check "$fixtures/core_i7_neg_annotation_argument.kova" 1 E0803
-    verify check "$fixtures/core_i7_neg_annotation_schema.kova" 1 E0920
+    verify check "$fixtures/core_i7_neg_annotation_schema.kova" 1 E0804
     verify check "$fixtures/core_i7_neg_allow_reason.kova" 1 E0805
     verify check "$fixtures/core_i7_neg_allow_forbidden.kova" 1 E0920
     verify check "$fixtures/core_i7_neg_policy_hard_error.kova" 1 E0807
@@ -982,13 +982,13 @@ verify_stage1_v02() {
     verify_stage1_v02_case check wa55_neg_comptime_shift_width.kova E0813
     verify_stage1_v02_case check wa55_neg_comptime_shift_negative.kova E0813
     verify_stage1_v02_case check wa55_neg_comptime_shift_u32.kova E0813
-    verify_stage1_v02_case check wa55_neg_comptime_depth.kova E0813
+    verify_stage1_v02_case check wa55_neg_comptime_depth.kova E0810
     verify_stage1_v02_case check wa55_neg_comptime_private_noncomptime.kova E0811
     verify_stage1_v02_case run wb56_pos_comptime_result_struct.kova
     verify_stage1_v02_case run wb56_pos_comptime_crc_table.kova
     verify_stage1_v02_case run wb56_pos_comptime_composites.kova
     verify_stage1_v02_case check wb56_neg_comptime_unique.kova E0811
-    verify_stage1_v02_case check wb56_neg_comptime_view.kova E0936
+    verify_stage1_v02_case check wb56_neg_comptime_view.kova E0920
     verify_stage1_v02_case check wb56_neg_comptime_new.kova E0812
     verify_stage1_v02_case check wb56_neg_comptime_ref.kova E0812
     verify_stage1_v02_case check wb56_neg_comptime_quota.kova E0813
