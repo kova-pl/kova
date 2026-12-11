@@ -678,8 +678,7 @@ fn stage1_write_c_header(st: CompilerState, declarations: LkpModule, pir: PirMod
     return driver_tool_write(output, header)
 }
 
-fn stage1_progressive_lints(st: CompilerState) -> String {
-    let output = Vec[DriverToolDiagnostic].new(); defer output.destroy()
+fn stage1_progressive_lints(st: CompilerState, output: Vec[DriverToolDiagnostic]) {
     let mut index = 0
     while index < svec_len(st.snapshot_files) {
         let file = svec_get(st.snapshot_files, index)
@@ -699,11 +698,12 @@ fn stage1_progressive_lints(st: CompilerState) -> String {
         findings.destroy(); symbols.destroy(); tokens.destroy()
         index += 1
     }
-    return lint_snapshot_json(output)
 }
 
 fn stage1_lint_snapshot(st: CompilerState, path: String) -> String {
-    let progressive = stage1_progressive_lints(st)
+    let progressive = Vec[DriverToolDiagnostic].new()
+    defer progressive.destroy()
+    stage1_progressive_lints(st, progressive)
     let perf = if read_state_cell(st.perf_lint_sites) != 0 && error_count(st) == 0 {
         let sites = Vec[DriverToolDiagnostic].new()
         defer sites.destroy()
@@ -711,7 +711,23 @@ fn stage1_lint_snapshot(st: CompilerState, path: String) -> String {
         ",\"perf_lints\":" + lint_snapshot_json(sites)
     } else { "" }
     let snapshot = semantic_snapshot_with_paths(st, false, false, true)
-    return str_slice(snapshot, 0, str_len(snapshot) - 1) + ",\"progressive_lints\":" + progressive + perf + "}"
+    return str_slice(snapshot, 0, str_len(snapshot) - 1) + ",\"progressive_lints\":" + lint_snapshot_json(progressive) + perf + "}"
+}
+
+fn stage1_lint_context(st: CompilerState, path: String, findings: Vec[DriverToolDiagnostic]) -> String {
+    let body = snapshot_body_facts(st, false)
+    let perf = read_state_cell(st.perf_lint_sites) != 0 && error_count(st) == 0
+    if perf { stage1_perf_copy_lints(st, path, findings) }
+    stage1_progressive_lints(st, findings)
+    hir_lint_collect(st, findings)
+    lint_unfulfilled_expects(st)
+    lint_compiler_diagnostics(st, findings)
+
+    let anchors = SnapshotObsAnchors { records: svec_new(), seen: pair_index_new() }
+    let symbols = snapshot_symbols(st, anchors, svec_new(), false)
+    return "{\"schema_version\":2,\"files\":" + snapshot_files_json(st, false) +
+        ",\"symbols\":" + symbols + ",\"progressive_lints\":[]" +
+        (if perf { ",\"perf_lints\":[]" } else { "" }) + body + "}"
 }
 
 fn stage1_analyze_snapshot(entry_path: String, overlay_handle: i64, include_lints: i64) -> String {
@@ -720,6 +736,11 @@ fn stage1_analyze_snapshot(entry_path: String, overlay_handle: i64, include_lint
 
 fn stage1_analyze_project_snapshot(entry_path: String, project: i64, overlay_handle: i64, include_lints: i64,
                                    include_kir_paths: bool) -> String {
+    return stage1_analyze_project(entry_path, project, overlay_handle, include_lints, include_kir_paths, None)
+}
+
+fn stage1_analyze_project(entry_path: String, project: i64, overlay_handle: i64, include_lints: i64,
+                          include_kir_paths: bool, lint_output: Option[Vec[DriverToolDiagnostic]]) -> String {
     let want_lints = include_lints % 2 != 0
     let is_check_only = (include_lints / 2) % 2 != 0
     let mut st: CompilerState = st_new(false)
@@ -744,6 +765,7 @@ fn stage1_analyze_project_snapshot(entry_path: String, project: i64, overlay_han
             let _kir: String = compile_program_to_kir(st, starts, 0, false, None)
         }
     }
+    if let Some(findings) = lint_output { return stage1_lint_context(st, entry_path, findings) }
     if is_check_only { return semantic_check_snapshot(st, want_lints) }
     if include_lints == 5 || include_lints == 13 { return stage1_lint_snapshot(st, entry_path) }
     return semantic_snapshot_with_paths(st, false, include_kir_paths, false)
