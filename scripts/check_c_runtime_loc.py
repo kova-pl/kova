@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
-"""Report physical C/ASM runtime lines and optionally enforce a CI budget."""
+"""Report physical C/ASM runtime lines and enforce the runtime LOC budget."""
 
 import argparse
 from pathlib import Path
 
 
+DEFAULT_MAX_LINES = 42_718
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--max-lines", type=int, metavar="N", help="fail if the combined total exceeds N"
+        "--max-lines", type=int, metavar="N", default=DEFAULT_MAX_LINES,
+        help=f"fail if the combined total exceeds N (default: {DEFAULT_MAX_LINES})",
     )
     args = parser.parse_args()
-    if args.max_lines is not None and args.max_lines < 0:
+    if args.max_lines < 0:
         parser.error("--max-lines must be non-negative")
 
     root = Path(__file__).resolve().parent.parent
@@ -45,11 +49,10 @@ def main():
         total += subtotal
 
     print(f"{total:6}  Combined runtime LOC")
-    if args.max_lines is not None:
-        print(f"{args.max_lines:6}  Combined runtime LOC budget")
-        if total > args.max_lines:
-            print(f"Runtime LOC budget exceeded by {total - args.max_lines} lines")
-            return 1
+    print(f"{args.max_lines:6}  Combined runtime LOC budget")
+    if total > args.max_lines:
+        print(f"Runtime LOC budget exceeded by {total - args.max_lines} lines")
+        return 1
     return 0
 
 
