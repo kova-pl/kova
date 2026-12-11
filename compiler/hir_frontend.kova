@@ -13,10 +13,15 @@ const HIR_FRONTEND_CAPTURE_LIMIT: i64 = 128
 // identity key so that an unconverted coercion or cleanup cannot silently
 // substitute a different expression for the recorded node.
 fn hir_frontend_record(st: CompilerState, rendered: String, ty: i64, value: HirFrontendValue) -> String {
+    if ty < 0 || st.hir_frontend_capture.is_none() { return rendered }
+    return hir_frontend_record_type(st, rendered, ty_to_kir(st, ty), value)
+}
+
+fn hir_frontend_record_type(st: CompilerState, rendered: String, ty: String, value: HirFrontendValue) -> String {
     if let Some(capture) = st.hir_frontend_capture {
         // Keep the typed handoff small even for generated source programs.
-        if ty >= 0 && capture.expressions.len() < HIR_FRONTEND_CAPTURE_LIMIT {
-            capture.expressions.push((rendered, HirFrontendExpr { type_name: ty_to_kir(st, ty), value: value }))
+        if capture.expressions.len() < HIR_FRONTEND_CAPTURE_LIMIT {
+            capture.expressions.push((rendered, HirFrontendExpr { type_name: ty, value: value }))
         }
     }
     return rendered
@@ -30,6 +35,12 @@ fn hir_frontend_find(capture: HirFrontendCapture, rendered: String) -> Option[i6
         if text == rendered { return Some(i) }
     }
     return None
+}
+
+fn hir_frontend_binding(st: CompilerState, binding: i64, ty: i64) -> String {
+    let value = var_kir_value(st, binding)
+    if st.hir_frontend_capture.is_none() || cleanup_place_name(st, binding) != "" { return value }
+    return hir_frontend_record(st, value, ty, HirFrontendValue.Binding(var_kir_name(st, binding)))
 }
 
 fn hir_frontend_unary(st: CompilerState, rendered: String, ty: i64, op: String, operand: String) -> String {
@@ -81,6 +92,49 @@ fn hir_frontend_call(st: CompilerState, rendered: String, ty: i64, target: Strin
     return hir_frontend_record(st, rendered, ty, HirFrontendValue.Call(target, start, count))
 }
 
+fn hir_frontend_operand_form(st: CompilerState, rendered: String, ty: i64, op: String, values: i64) -> String {
+    let Some(capture) = st.hir_frontend_capture else { return rendered }
+    let count = svec_len(values)
+    if count > HIR_FRONTEND_CAPTURE_LIMIT { return rendered }
+    let mut expected = "(" + op
+    for i in 0..count { expected = expected + " " + svec_get(values, i) }
+    if rendered != expected + ")" { return rendered }
+    let start = hir_frontend_arguments(capture, values, 0, 0, count) ?? { return rendered }
+    return hir_frontend_record(st, rendered, ty, HirFrontendValue.OperandForm(op, start, count))
+}
+
+fn hir_frontend_cast(st: CompilerState, ty: i64, operand: String) -> String {
+    let rendered = "(cast " + ty_to_kir(st, ty) + " " + operand + ")"
+    let Some(capture) = st.hir_frontend_capture else { return rendered }
+    let child = hir_frontend_find(capture, operand) ?? { return rendered }
+    return hir_frontend_record(st, rendered, ty, HirFrontendValue.Cast(child))
+}
+
+fn hir_frontend_render_call(st: CompilerState, ty: i64, target: String, args: i64) -> String {
+    let mut rendered = "(call " + target
+    for i in 0..svec_len(args) { rendered = rendered + " " + svec_get(args, i) }
+    return hir_frontend_call(st, rendered + ")", ty, target, args)
+}
+
+fn hir_frontend_closure(st: CompilerState, rendered: String, ty: i64, target: String, env: String,
+                         bindings: i64) -> String {
+    let Some(capture) = st.hir_frontend_capture else { return rendered }
+    let count = ivec_len(bindings)
+    if count >= HIR_FRONTEND_CAPTURE_LIMIT { return rendered }
+    let values = svec_new()
+    let fields = svec_new()
+    for i in 0..count {
+        let binding = ivec_get(bindings, i)
+        if cleanup_place_name(st, binding) != "" { return rendered }
+        let name = var_kir_name(st, binding)
+        let value = hir_frontend_record(st, var_kir_value(st, binding), var_type(st, binding), HirFrontendValue.Binding(name))
+        let _value = svec_push(values, value)
+        let _field = svec_push(fields, "capture" + i64_text(i))
+    }
+    let start = hir_frontend_arguments(capture, values, fields, 0, count) ?? { return rendered }
+    return hir_frontend_record(st, rendered, ty, HirFrontendValue.Closure("CLOSURE", target, env, start, count))
+}
+
 fn hir_frontend_construct(st: CompilerState, rendered: String, ty: i64, opcode: String,
                           name: String, variant: String, tag: i64, fields: i64,
                           values: i64, first: i64, count: i64) -> String {
@@ -111,6 +165,16 @@ fn hir_frontend_length(st: CompilerState, rendered: String, base: String) -> Str
 fn hir_frontend_index_literal(st: CompilerState, value: i64) -> String {
     return hir_frontend_record(st, "(int " + i64_text(value) + ")", 0,
         HirFrontendValue.IndexLiteral(builtin.bitcast[u64](value)))
+}
+
+fn hir_frontend_bool(st: CompilerState, value: bool) -> String {
+    let rendered = if value { "(bool 1)" } else { "(bool 0)" }
+    return hir_frontend_record(st, rendered, TY_BOOL, HirFrontendValue.Boolean(value))
+}
+
+fn hir_frontend_integer(st: CompilerState, ty: i64, value: i64) -> String {
+    let rendered = "(scalar " + ty_to_kir(st, ty) + " " + i64_text(value) + ")"
+    return hir_frontend_record(st, rendered, ty, HirFrontendValue.Integer(builtin.bitcast[u64](value)))
 }
 
 fn hir_frontend_if(st: CompilerState, rendered: String, ty: i64, cond: String, yes: String, no: String) -> String {
@@ -151,6 +215,17 @@ fn hir_frontend_scoped_expr(st: CompilerState, rendered: String, ty: i64, branch
     let Some(capture) = st.hir_frontend_capture else { return rendered }
     let block = hir_frontend_find(capture, branch) ?? { return rendered }
     return hir_frontend_record(st, rendered, ty, HirFrontendValue.With(block))
+}
+
+fn hir_frontend_memory_scope(st: CompilerState, rendered: String, ty: i64, manager: String,
+                             manager_ty: i64, branch: String) -> String {
+    let Some(capture) = st.hir_frontend_capture else { return rendered }
+    let source = hir_frontend_find(capture, manager) ?? { return rendered }
+    let block = hir_frontend_find(capture, branch) ?? { return rendered }
+    let field = if is_arena_manager(st, manager_ty) {
+        i64_text(find_member_name(member_names(st, manager_ty), "handle"))
+    } else { "" }
+    return hir_frontend_record(st, rendered, ty, HirFrontendValue.WithMemory(source, field, block))
 }
 
 fn hir_frontend_match_pattern(st: CompilerState, group: PatternGroup, ty: i64,
@@ -199,6 +274,18 @@ fn hir_frontend_match(st: CompilerState, rendered: String, ty: i64, subject: Str
         capture.match_arms.push(pattern)
     }
     return hir_frontend_record(st, rendered, ty, HirFrontendValue.Match(selector, first, patterns.len()))
+}
+
+fn hir_frontend_error_flag(st: CompilerState, rendered: String, subject: String) -> String {
+    let Some(capture) = st.hir_frontend_capture else { return rendered }
+    let selector = hir_frontend_find(capture, subject) ?? { return rendered }
+    let first = capture.match_arms.len()
+    if first + 2 > HIR_FRONTEND_CAPTURE_LIMIT { return rendered }
+    let yes = hir_frontend_find(capture, hir_frontend_bool(st, true)) ?? { return rendered }
+    let no = hir_frontend_find(capture, hir_frontend_bool(st, false)) ?? { return rendered }
+    capture.match_arms.push(HirFrontendMatchArm { pattern: "err", branch: yes })
+    capture.match_arms.push(HirFrontendMatchArm { pattern: "default", branch: no })
+    return hir_frontend_record(st, rendered, TY_BOOL, HirFrontendValue.Match(selector, first, 2))
 }
 
 fn hir_frontend_statement(st: CompilerState, opcode: String, form: String, args: String,
@@ -287,6 +374,23 @@ fn hir_frontend_finish(st: CompilerState, symbol: String, result_type: i64, firs
         inline_blocks: capture.inline_blocks.clone(), match_arms: capture.match_arms.clone(),
         result_type: ty_to_kir(st, result_type), without_kir: st.omit_frontend_body_kir,
     })
+}
+
+fn hir_frontend_lift(st: CompilerState, symbol: String, result_type: i64, block: String) -> bool {
+    let Some(capture) = st.hir_frontend_capture else { return false }
+    let Some(bodies) = st.hir_frontend_bodies else { return false }
+    let id = hir_frontend_find(capture, block) ?? { return false }
+    let expressions = Vec[HirFrontendExpr].with_capacity(capture.expressions.len() + 1)
+    for (_, expr) in capture.expressions { expressions.push(expr) }
+    let statements = Vec[HirFrontendStmt].with_capacity(1)
+    statements.push(HirFrontendStmt { opcode: "EXPR", value: expressions.len(), line: 0 })
+    expressions.push(HirFrontendExpr { type_name: "void", value: HirFrontendValue.With(id) })
+    bodies.push(HirFrontendBody {
+        symbol: symbol, expressions: expressions, statements: statements,
+        arguments: capture.arguments.clone(), inline_blocks: capture.inline_blocks.clone(),
+        match_arms: capture.match_arms.clone(), result_type: ty_to_kir(st, result_type), without_kir: st.omit_frontend_body_kir,
+    })
+    return st.omit_frontend_body_kir
 }
 
 fn hir_frontend_begin() -> Option[HirFrontendCapture] {

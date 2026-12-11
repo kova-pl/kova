@@ -7,6 +7,9 @@ import unittest
 from test_direct_x86_64_pir_diff import CompilerTest
 
 
+TYPED_BODY = "kova stage memory body: frontend_typed_hir_without_kir "
+
+
 class FrontendHirToPirWaves(CompilerTest):
     def test_scalar_return_uses_typed_body_in_check(self):
         source = self.directory / "scalar-return.kova"
@@ -110,8 +113,8 @@ fn main() -> i64 {
         )
         env = dict(self.env, KEEL_FRONTEND_CACHE="0", KOVA_STAGE_MEM_TRACE="1")
         trace = self.command(self.compiler, "check", source, env=env, read=True)
-        self.assertIn("kova stage memory body: frontend_typed_hir_without_kir identity$i64$\n", trace)
-        self.assertIn("kova stage memory body: frontend_typed_hir_without_kir choose\n", trace)
+        self.assertIn(f"{TYPED_BODY}identity$i64$\n", trace)
+        self.assertIn(f"{TYPED_BODY}choose\n", trace)
         self.command(self.compiler, "run", source)
 
     def test_typed_loops_and_pattern_matching(self):
@@ -149,7 +152,7 @@ fn main() -> i64 {
         )
         env = dict(self.env, KEEL_FRONTEND_CACHE="0", KOVA_STAGE_MEM_TRACE="1")
         trace = self.command(self.compiler, "check", source, env=env, read=True)
-        self.assertIn("kova stage memory body: frontend_typed_hir_without_kir main\n", trace)
+        self.assertIn(f"{TYPED_BODY}main\n", trace)
         self.command(self.compiler, "run", source)
 
     def test_pattern_matching_still_requires_exhaustiveness(self):
@@ -198,12 +201,75 @@ fn main() -> i64 {
         )
         env = dict(self.env, KEEL_FRONTEND_CACHE="0", KOVA_STAGE_MEM_TRACE="1")
         trace = self.command(self.compiler, "check", source, env=env, read=True)
-        self.assertIn("kova stage memory body: frontend_typed_hir_without_kir source\n", trace)
-        self.assertIn("kova stage memory body: frontend_typed_hir_without_kir propagate\n", trace)
-        self.assertIn("kova stage memory body: frontend_typed_hir_without_kir main\n", trace)
+        self.assertIn(f"{TYPED_BODY}source\n", trace)
+        self.assertIn(f"{TYPED_BODY}propagate\n", trace)
+        self.assertIn(f"{TYPED_BODY}main\n", trace)
         self.command(self.compiler, "run", source)
 
-    def assert_mixed_pir_diagnostic(self, name, text, code):
+    def test_typed_closures_select_and_memory_cleanup(self):
+        source = self.directory / "typed-task.kova"
+        source.write_text(
+            """package frontend_hir_scopes
+
+import std.mem.{ArenaMgr}
+
+fn task(arena: ArenaMgr, bias: i64) -> i64 {
+    let add: fn(i64) -> i64 = |n: i64| n + bias
+    let identity: fn(i64) -> i64 = |n: i64| n
+    return with (mem: arena) {
+        let selected = select { tick_ns(0) => 40, tick_ns(100_000_000) => 1 }
+        identity(add(selected))
+    }
+}
+
+fn main() -> i64 {
+    let arena = ArenaMgr.create(65536)
+    defer arena.destroy()
+    return task(arena, 2) - 42
+}
+""",
+            encoding="utf-8",
+        )
+        env = dict(self.env, KEEL_FRONTEND_CACHE="0", KOVA_STAGE_MEM_TRACE="1")
+        trace = self.command(self.compiler, "check", source, env=env, read=True)
+        self.assertIn(f"{TYPED_BODY}task\n", trace)
+        self.assertIn(f"{TYPED_BODY}$closure.1\n", trace)
+        self.assertIn(f"{TYPED_BODY}main\n", trace)
+        self.command(self.compiler, "run", source, "--sanitize=mem")
+
+    def test_typed_errdefer_callback_runs_only_on_error(self):
+        source = self.directory / "typed-errdefer.kova"
+        source.write_text(
+            """package frontend_hir_errdefer
+
+extern "C" fn putchar(ch: i32) -> i32
+
+enum Fault { Invalid }
+
+fn cleanup() { let _ = unsafe { putchar(69) } }
+
+fn work(ok: bool) -> Result[i64, Fault] {
+    errdefer cleanup()
+    if !ok { return Err(Fault.Invalid) }
+    return Ok(40)
+}
+
+fn main() -> i64 {
+    let normal = work(true) catch { 0 }
+    let failure = work(false) catch { 2 }
+    return normal + failure - 42
+}
+""",
+            encoding="utf-8",
+        )
+        env = dict(self.env, KEEL_FRONTEND_CACHE="0", KOVA_STAGE_MEM_TRACE="1")
+        trace = self.command(self.compiler, "check", source, env=env, read=True)
+        self.assertRegex(trace, rf"{TYPED_BODY}\$unwind\.cleanup\.\$tmp\.\d+\n")
+        self.assertIn(f"{TYPED_BODY}work\n", trace)
+        output = self.command(self.compiler, "run", source, "--sanitize=mem", read=True)
+        self.assertEqual(output, "E")
+
+    def assert_typed_pir_diagnostic(self, name, text, code, *symbols):
         source = self.directory / f"{name}.kova"
         source.write_text(text, encoding="utf-8")
         env = dict(self.env, KEEL_FRONTEND_CACHE="0", KOVA_STAGE_MEM_TRACE="1")
@@ -218,9 +284,11 @@ fn main() -> i64 {
         self.assertIn(f"error[{code}]", tail)
         self.assertIn("kova stage memory: frontend_typed_hir_to_pir ", tail)
         self.assertIn("kova stage memory: frontend_typed_hir_without_kir ", tail)
+        for symbol in symbols:
+            self.assertIn(f"{TYPED_BODY}{symbol}\n", tail)
 
-    def test_scc_follows_typed_call_to_compatibility_body(self):
-        self.assert_mixed_pir_diagnostic(
+    def test_typed_suspension_rejects_borrow_live_across_recursive_call(self):
+        self.assert_typed_pir_diagnostic(
             "typed-recursion",
             """package frontend_hir_recursive
 
@@ -241,10 +309,11 @@ fn main() -> i64 {
 }
 """,
             "E0912",
+            "left", "right", "main",
         )
 
     def test_effect_contract_follows_typed_ffi_call(self):
-        self.assert_mixed_pir_diagnostic(
+        self.assert_typed_pir_diagnostic(
             "typed-allocation",
             """package frontend_hir_allocation
 
@@ -261,6 +330,25 @@ fn main() -> i64 {
 }
 """,
             "E0219",
+            "allocate", "main",
+        )
+
+    def test_effect_contract_follows_typed_coroutine_yield(self):
+        self.assert_typed_pir_diagnostic(
+            "typed-no-suspend",
+            """package frontend_hir_suspension
+
+@no_alloc
+@no_suspend
+extern "C" fn keel_coro_yield()
+
+@no_suspend
+fn suspend() { unsafe { keel_coro_yield() } }
+
+fn main() -> i64 { suspend(); return 0 }
+""",
+            "E0220",
+            "suspend", "main",
         )
 
 
