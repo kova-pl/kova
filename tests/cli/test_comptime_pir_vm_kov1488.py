@@ -183,6 +183,30 @@ const C = f()
         diagnostic = self.reject(fixture, "E0810", "dependency cycle", ".C44 -> ", ".C0")
         self.assertNotIn("error[E0813]", diagnostic)
 
+    def test_long_short_circuit_constant_ring(self):
+        length = 45
+        for literal, operator in (("true", "&&"), ("false", "||")):
+            with self.subTest(operator=operator):
+                fixture = self.source("short_circuit_ring", "".join(
+                    f"const C{i} = {literal} {operator} C{(i + 1) % length}\n"
+                    for i in range(length)
+                ))
+                diagnostic = self.reject(fixture, "E0810", "dependency cycle", ".C44 -> ", ".C0")
+                self.assertNotIn("error[E0813]", diagnostic)
+
+        fixture = self.source("short_circuit_skipped", """\
+const A = false && B
+const B = true || A
+fn main() -> i64 { return 0 }
+""")
+        self.command(self.compiler, "check", fixture)
+
+        fixture = self.source("long_short_circuit_skipped", "".join(
+            f"const C{i} = true && C{i + 1}\n" for i in range(length - 1)
+        ) + "const C44 = false && C0\n")
+        diagnostic = self.reject(fixture, "E0813", "recursion depth")
+        self.assertNotIn("error[E0810]", diagnostic)
+
     def test_long_type_alias_dependency_ring(self):
         length = 2048
         fixture = self.source("alias_ring", "".join(
