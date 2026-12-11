@@ -2032,7 +2032,13 @@ elseif(APPLE)
     if(NOT _kova_rt_macos_min)
         set(_kova_rt_macos_min "14.0")
     endif()
-    list(APPEND _kova_rt_target_args "--target=${CMAKE_SYSTEM_PROCESSOR}-apple-macosx${_kova_rt_macos_min}")
+    if(KOVA_RT_PURE_TYPES)
+        # Kova reads the second component for cfg unless it is a recognized
+        # vendor. LLVM reads the versioned macOS component for deployment.
+        list(APPEND _kova_rt_target_args "--target=${CMAKE_SYSTEM_PROCESSOR}-macos-macosx${_kova_rt_macos_min}")
+    else()
+        list(APPEND _kova_rt_target_args "--target=${CMAKE_SYSTEM_PROCESSOR}-apple-macosx${_kova_rt_macos_min}")
+    endif()
 endif()
 # Use relative paths and content digests so this stamp survives a checkout
 # move and detects file additions, edits, and removals before using an archive.
