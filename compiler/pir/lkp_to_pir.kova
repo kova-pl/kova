@@ -1,6 +1,6 @@
 package stage1.pir.lkp_to_pir
 
-import stage1.hir_to_pir.{FN_HIR_ARENA_LIMIT, HirLoweringKind, HirLoweringNode, hir_lowering_node, hir_monomorphization_worklist}
+import stage1.hir_to_pir.{FN_HIR_ARENA_LIMIT, HirLoweringKind, HirLoweringNode, HirMatchForm, hir_lowering_node, hir_monomorphization_worklist}
 import std.mem.{ArenaMgr}
 
 import stage1.llvm_kir_parse.{
@@ -401,24 +401,24 @@ fn lkpp_switch_target(body: LkpPirBody, arm_id: i64) -> Option[(LkpPattern, u32)
     return Some((pattern, block))
 }
 
-fn lkpp_lower_switch(body: LkpPirBody, index: i64, node: LkpInst, mut row: PirInst) -> Result[Option[PirInst], PirError] {
+fn lkpp_lower_switch(body: LkpPirBody, index: i64, form: HirMatchForm, mut row: PirInst) -> Result[Option[PirInst], PirError] {
     let pools = body.builder.pools
-    let args = node.operands
+    let args = form.operands
     if args.len() < 2 { return Ok(None) }
     let Some(fallback) = lkpp_switch_target(body, args.index_get(args.len() - 1).index) else { return Ok(None) }
     let otherwise = fallback.1
     if fallback.0.kind != "default" { return Ok(None) }
-    for i in 1..(args.len() - 1) {
+    for i in form.arms_start..(args.len() - 1) {
         if lkpp_switch_target(body, args.index_get(i).index).is_none() { return Ok(None) }
     }
-    let selector = args.index_get(0).index
+    let selector = form.selector
     let selector_type = body.builder.module.instructions.index_get(selector).type_id
     let ty = try lkpp_type_id(selector_type)
     row.opcode = PIR_SWITCH
     row.op0 = try lkpp_id32(pools.extra_u32_pool.len())
     try lkpp_extra(pools, try lkpp_as_value(body, selector))
     try lkpp_extra(pools, otherwise)
-    for i in 1..(args.len() - 1) {
+    for i in form.arms_start..(args.len() - 1) {
         let Some(arm) = lkpp_switch_target(body, args.index_get(i).index) else { return Err(PirError.InvalidRecord) }
         let target = arm.1
         try lkpp_extra(pools, try lkpp_number(pools, ty, builtin.bitcast[u64](arm.0.tag), 8))
@@ -496,8 +496,10 @@ fn lkpp_lower_node(body: LkpPirBody, index: i64, typed: HirLoweringNode) -> Resu
         try lkpp_add_edge(body, index, row.op2)
         return Ok(row)
     }
-    if typed.kind == HirLoweringKind.Match && op == "MATCH" {
-        if let Some(selected) = try lkpp_lower_switch(body, index, node, row) { return Ok(selected) }
+    if op == "MATCH" {
+        if let HirLoweringKind.Match(form) = typed.kind {
+            if let Some(selected) = try lkpp_lower_switch(body, index, form, row) { return Ok(selected) }
+        }
     }
 
     row.opcode = PIR_CALL
@@ -555,8 +557,9 @@ fn lkpp_stage_body(body: LkpPirBody) -> Result[Vec[HirLoweringNode], PirError] {
     let count = body.instruction_order.len()
     if count > FN_HIR_ARENA_LIMIT / sizeof[HirLoweringNode]() { return Err(PirError.TooLarge) }
     let nodes = Vec[HirLoweringNode].try_with_capacity(count) catch { return Err(PirError.TooLarge) }
+    let module = body.builder.module
     for id in body.instruction_order {
-        try lkpp_push(nodes, hir_lowering_node(body.builder.module.instructions.index_get(id)))
+        try lkpp_push(nodes, hir_lowering_node(module, module.instructions.index_get(id)))
     }
     return Ok(nodes)
 }

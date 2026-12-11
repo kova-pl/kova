@@ -93,12 +93,37 @@ ENDFN
 
 PIR_DRIVER = """package verify_pir_scc
 
+import stage1.hir_to_pir.{HirLoweringKind, hir_lowering_node}
 import stage1.llvm_kir_parse.{lkp_parse_kir, lkp_free_module}
 import stage1.pir.lkp_to_pir.{PirVerification, lkp_pir_verify, lkp_to_pir_lowered}
 import stage1.pir.pir_verify_scc.{PIR_EFFECT_ALLOC, PirEffectContract}
 import std.collections.{HashSet, Vec}
 import std.fs.{OsFs}
 import std.process.{env_get}
+
+fn typed_forms(text: String) -> bool {
+    let parsed = lkp_parse_kir(text) catch { return false }
+    defer lkp_free_module(parsed)
+    let mut captures = false
+    let mut matches = false
+    let mut selects = false
+    let mut scoped = false
+    for node in parsed.instructions {
+        let typed = hir_lowering_node(parsed, node)
+        match typed.kind {
+            HirLoweringKind.Closure(form) => {
+                captures = captures || (form.environment >= 0 && form.signature >= 0 && form.entry != "")
+            },
+            HirLoweringKind.Match(form) => {
+                matches = matches || (form.selector >= 0 && form.operands.len() - form.arms_start == 2)
+            },
+            HirLoweringKind.Select(form) => { selects = selects || (form.dispatch >= 0 && form.fair) },
+            HirLoweringKind.With(form) => { scoped = scoped || form.body >= 0 },
+            _ => {},
+        }
+    }
+    return captures && matches && selects && scoped
+}
 
 @io
 fn main() -> i64 {
@@ -132,6 +157,8 @@ fn main() -> i64 {
     let verified = lkp_pir_verify(parsed, pir, views, Some(contracts)) catch { return 7 }
     match verified { PirVerification.Published => {}, _ => { return 8 }, }
     assert(pir.is_publishable())
+    let typed = fs.read_to_string("typed.kir", 2097152) catch { return 9 }
+    assert(typed_forms(typed))
     return 0
 }
 """
@@ -166,6 +193,9 @@ class PirSccAndTooling(CompilerTest):
         self.check_failure(allocation, "E0219")
 
     def test_effect_masks_and_publication_cover_the_entire_component(self):
+        source = self.source("typed.kova", TYPED_SOURCE)
+        kir = self.directory / "typed.kir"
+        self.command(self.compiler, "emit-header", source, "-o", self.directory / "typed.h", f"--emit-kir={kir}")
         self.source("scc.kir", SCC_KIR)
         driver = self.source("scc.kova", PIR_DRIVER)
         binary = self.directory / "verify-scc"
@@ -195,7 +225,7 @@ class PirSccAndTooling(CompilerTest):
         kir = self.directory / "typed.kir"
         self.command(self.compiler, "emit-header", source, "-o", header, f"--emit-kir={kir}")
         forms = kir.read_text()
-        for term in ("(CLOSURE ", "match", "(SELECT_WAIT_FAIR ", "(with_expr "):
+        for term in ("(CLOSURE ", "(match_expr ", "(SELECT_WAIT_FAIR ", "(with_expr "):
             self.assertIn(term, forms)
         content = header.read_text()
         self.assertRegex(content, r"int8_t tag;")
