@@ -7,7 +7,7 @@ import host_platform
 import runtime_abi
 import lint.model
 import lint.registry
-import std.collections.{HashSet, Vec}
+import std.collections.{HashMap, HashSet, Vec}
 import std.json.{JsonCursor, JsonDecodeErr, JsonBuilder}
 
 extern "C" fn keel_fs_os_mkdir_all(fs: i64, path: String) -> i64
@@ -101,21 +101,26 @@ fn driver_lint_apply_baseline(report: DriverLintRun, entries: Vec[DriverLintBase
 }
 
 fn driver_lint_baseline_covered(entry: DriverLintBaselineEntry, analyzed: Vec[String],
-    perf_analyzed: Vec[String], options: DriverLintOptions) -> bool {
+    perf_analyzed: Vec[String], policies: HashMap[String, DriverLintOptions]) -> bool {
+    let Some(options) = policies.get(entry.file) else { return false }
     if !driver_lint_rule_active(entry.rule, options) { return false }
     let coverage = if driver_lint_perf_rule(entry.rule) { perf_analyzed } else { analyzed }
     return driver_string_index(coverage, entry.file) >= 0
 }
 
 pub fn driver_lint_prune_baseline(entries: Vec[DriverLintBaselineEntry], warnings: Vec[DriverLintFinding], analyzed: Vec[String]) {
-    driver_lint_prune_active_baseline(entries, warnings, analyzed, analyzed, DriverLintOptions { ai_hints: true, perf_hints: true })
+    let policies = HashMap[String, DriverLintOptions].new(); defer policies.destroy()
+    for file in analyzed {
+        let _prior = policies.insert(file, DriverLintOptions { ai_hints: true, perf_hints: true })
+    }
+    driver_lint_prune_active_baseline(entries, warnings, analyzed, analyzed, policies)
 }
 
 fn driver_lint_prune_active_baseline(entries: Vec[DriverLintBaselineEntry], warnings: Vec[DriverLintFinding],
-    analyzed: Vec[String], perf_analyzed: Vec[String], options: DriverLintOptions) {
+    analyzed: Vec[String], perf_analyzed: Vec[String], policies: HashMap[String, DriverLintOptions]) {
     let keep = Vec[DriverLintBaselineEntry].new(); defer keep.destroy()
     for entry in entries {
-        let mut current = !driver_lint_baseline_covered(entry, analyzed, perf_analyzed, options)
+        let mut current = !driver_lint_baseline_covered(entry, analyzed, perf_analyzed, policies)
         for warning in warnings { if !warning.stale && driver_lint_entry_matches(entry, warning) { current = true; break } }
         if current { keep.push(entry) }
     }
