@@ -1992,28 +1992,44 @@ pub fn direct_x86_64_object_from_pir(abi_module: LkpModule, pir: PirModule, inpu
 
 fn dx_pir_err(stage: String) -> String { return "direct_x86_64 PIR " + stage + " failed" }
 
-fn dx_try_pir(module: LkpModule, input: String, abi: DxTargetAbi, out_hits: Option[Vec[i64]],
-    trace: bool, parse: i64, parse_ns: i64) -> Result[ByteBuffer, String] {
+struct DxPirAttempt {
+    object: Result[ByteBuffer, String],
+    bridge_ns: i64,
+    ingest_ns: i64 = 0,
+    emit_ns: i64 = 0,
+}
+
+fn dx_try_pir(module: LkpModule, input: String, abi: DxTargetAbi, out_hits: Option[Vec[i64]]) -> DxPirAttempt {
     let bridge = dx_pir_now()
-    let pir = lkp_to_pir(module, input) catch { return Err(dx_pir_err("bridge")) }
+    let bridged = lkp_to_pir(module, input)
     let bridge_ns = dx_pir_now() - bridge
+    let pir = bridged catch {
+        return DxPirAttempt { object: Err(dx_pir_err("bridge")), bridge_ns: bridge_ns }
+    }
     defer pir.destroy()
 
     let ingest = dx_pir_now()
-    let projected = try dx_pir_ingest(module, pir)
+    let ingested = dx_pir_ingest(module, pir)
     let ingest_ns = dx_pir_now() - ingest
+    let projected = ingested catch message {
+        return DxPirAttempt { object: Err(message), bridge_ns: bridge_ns, ingest_ns: ingest_ns }
+    }
     defer dx_pir_destroy(projected)
 
     let emit = dx_pir_now()
-    let object = try dx_emit_module(projected, input, abi, out_hits)
-    let emit_ns = dx_pir_now() - emit
-    if trace {
-        dx_pir_log("[direct-x86_64] route=pir" +
-            " parse_ns=" + fmt_i64(parse_ns) + " bridge_ns=" + fmt_i64(bridge_ns) +
-            " ingest_ns=" + fmt_i64(ingest_ns) + " emit_ns=" + fmt_i64(emit_ns) +
-            " total_ns=" + fmt_i64(dx_pir_now() - parse))
+    let mut attempt = DxPirAttempt {
+        object: dx_emit_module(projected, input, abi, out_hits), bridge_ns: bridge_ns, ingest_ns: ingest_ns,
     }
-    return Ok(object)
+    attempt.emit_ns = dx_pir_now() - emit
+    return attempt
+}
+
+fn dx_pir_log_timings(route: String, parse: i64, parse_ns: i64, bridge_ns: i64, ingest_ns: i64, emit_ns: i64) {
+    let total_ns = dx_pir_now() - parse
+    dx_pir_log("[direct-x86_64] route=" + route +
+        " parse_ns=" + fmt_i64(parse_ns) + " bridge_ns=" + fmt_i64(bridge_ns) +
+        " ingest_ns=" + fmt_i64(ingest_ns) + " emit_ns=" + fmt_i64(emit_ns) +
+        " total_ns=" + fmt_i64(total_ns))
 }
 
 pub fn direct_x86_64_object_for_target_with_stats(
@@ -2033,9 +2049,19 @@ pub fn direct_x86_64_object_for_target_with_stats(
     defer lkp_free_module(module)
     if module.version != 2 { return Err("direct_x86_64 requires KIR 2") }
 
+    let mut bridge_ns: i64 = 0
+    let mut ingest_ns: i64 = 0
+    let mut emit_ns: i64 = 0
     if mode != "lkp" {
-        match dx_try_pir(module, input, abi, out_hits, trace, parse, parse_ns) {
-            Ok(object) => { return Ok(object) },
+        let attempt = dx_try_pir(module, input, abi, out_hits)
+        bridge_ns = attempt.bridge_ns
+        ingest_ns = attempt.ingest_ns
+        emit_ns = attempt.emit_ns
+        match attempt.object {
+            Ok(object) => {
+                if trace { dx_pir_log_timings("pir", parse, parse_ns, bridge_ns, ingest_ns, emit_ns) }
+                return Ok(object)
+            },
             Err(message) => {
                 if mode == "pir" { return Err(message) }
                 if trace { dx_pir_log("[direct-x86_64] fallback=" + message) }
@@ -2046,9 +2072,7 @@ pub fn direct_x86_64_object_for_target_with_stats(
     let emit = dx_pir_now()
     let object = try dx_emit_module(module, input, abi, out_hits)
     if trace {
-        dx_pir_log("[direct-x86_64] route=lkp parse_ns=" + fmt_i64(parse_ns) +
-            " bridge_ns=0 ingest_ns=0 emit_ns=" + fmt_i64(dx_pir_now() - emit) +
-            " total_ns=" + fmt_i64(dx_pir_now() - parse))
+        dx_pir_log_timings("lkp", parse, parse_ns, bridge_ns, ingest_ns, emit_ns + (dx_pir_now() - emit))
     }
     return Ok(object)
 }

@@ -101,11 +101,9 @@ ENDFN
 DRIVER = """package direct_pir_diff
 
 import stage1.direct_x86_64.dir_lower.{direct_x86_64_object_for_target, direct_x86_64_object_from_pir}
-import stage1.llvm_ir_lower.{LilLowerOptions, LilTarget, lil_lower_module_to_ll}
 import stage1.llvm_kir_parse.{LkpBlock, LkpInst, lkp_free_module, lkp_parse_kir}
 import stage1.pir.kpir_codec.{kpir_decode, kpir_encode}
 import stage1.pir.lkp_to_pir.{lkp_to_pir}
-import stage1.target_abi.{lil_c_native_data_layout}
 import std.collections.{Vec}
 import std.fs.{OsFs}
 import std.io.{eprintln}
@@ -161,20 +159,6 @@ fn main() -> i64 {
         } else {
             fs.write_bytes_atomic("slice.kpir", bytes) catch { return 7 }
         }
-    } else if action == "llvm" {
-        let layout = if target == "x86_64-apple-darwin" {
-            "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
-        } else { lil_c_native_data_layout(target) }
-        let options = LilLowerOptions {
-            target: LilTarget { kind: 1, triple: target, data_layout: layout },
-            entry: false, line_tables: true, optimized: false, split_dwarf_name: "",
-        }
-        let lowered = lil_lower_module_to_ll(kir, options)
-        if lowered.diagnostic != "" {
-            eprintln(lowered.diagnostic)
-            return 8
-        }
-        fs.write_atomic("reference.ll", lowered.ll) catch { return 9 }
     } else {
         let obj = direct_x86_64_object_for_target(kir, "main.kova", target) catch message {
             eprintln(message)
@@ -183,6 +167,37 @@ fn main() -> i64 {
         defer obj.destroy()
         fs.write_bytes_atomic("direct.o", obj) catch { return 11 }
     }
+    return 0
+}
+"""
+
+LLVM_DRIVER = """package direct_pir_llvm_reference
+
+import stage1.llvm_ir_lower.{LilLowerOptions, LilTarget, lil_lower_module_to_ll}
+import stage1.target_abi.{lil_c_native_data_layout}
+import std.fs.{OsFs}
+import std.io.{eprintln}
+import std.process.{env_get}
+
+@io
+fn main() -> i64 {
+    let fs = OsFs.open(env_get("KOVA_PIR_DIFF_DIR") ?? "") catch { return 2 }
+    defer fs.destroy()
+    let kir = fs.read_to_string("slice.kir", 32768) catch { return 3 }
+    let target = env_get("KOVA_PIR_DIFF_TARGET") ?? ""
+    let layout = if target == "x86_64-apple-darwin" {
+        "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+    } else { lil_c_native_data_layout(target) }
+    let options = LilLowerOptions {
+        target: LilTarget { kind: 1, triple: target, data_layout: layout },
+        entry: false, line_tables: true, optimized: false, split_dwarf_name: "",
+    }
+    let lowered = lil_lower_module_to_ll(kir, options)
+    if lowered.diagnostic != "" {
+        eprintln(lowered.diagnostic)
+        return 8
+    }
+    fs.write_atomic("reference.ll", lowered.ll) catch { return 9 }
     return 0
 }
 """
@@ -281,21 +296,31 @@ class DirectPirDifferential(CompilerTest):
         actual = self.directory / f"{route}-{target}.o"
         (self.directory / "direct.o").replace(actual)
         self.assertNotIn("fallback=", trace)
+        durations = self.route_timings(trace, route)
+        for name in ("bridge_ns", "ingest_ns"):
+            self.assertEqual(durations[name] > 0, route != "lkp", name)
+        return actual
+
+    def route_timings(self, trace, route):
         timing, = re.findall(r"^\[direct-x86_64\] route=(\S+) (.*)$", trace, re.MULTILINE)
         self.assertEqual(timing[0], route)
         durations = {name: int(value) for name, value in re.findall(r"(\w+)=(\d+)", timing[1])}
         self.assertGreater(durations["parse_ns"], 0)
         self.assertGreater(durations["emit_ns"], 0)
-        for name in ("bridge_ns", "ingest_ns"):
-            self.assertEqual(durations[name] > 0, route != "lkp", name)
         total = durations.pop("total_ns")
         self.assertLessEqual(sum(durations.values()), total)
-        return actual
+        return durations
 
     def llvm_object(self, target):
-        self.command(self.binary, env=dict(
-            self.env, KOVA_PIR_DIFF_ACTION="llvm", KOVA_PIR_DIFF_TARGET=target,
-        ))
+        # Compile the reference separately to limit peak compiler memory.
+        reference_dir = self.directory / "llvm-reference"
+        reference = reference_dir / self.binary.name
+        if not reference.is_file():
+            reference_dir.mkdir(exist_ok=True)
+            source = reference_dir / "driver.kova"
+            source.write_text(LLVM_DRIVER)
+            self.command(self.compiler, "build", source, "-o", reference)
+        self.command(reference, env=dict(self.env, KOVA_PIR_DIFF_TARGET=target))
         obj = self.directory / f"llvm-{target}.o"
         # Match the direct writer's DWARF surface (.debug_info and .debug_line).
         self.command(self.llc, "-filetype=obj", "-O0", "--accel-tables=Disable",
@@ -402,7 +427,9 @@ class DirectPirDifferential(CompilerTest):
             KEEL_DIRECT_X86_64_IR="", KEEL_DIRECT_X86_64_IR_TIMINGS="1",
         ), read=True)
         self.assertIn("fallback=direct_x86_64 PIR bridge failed", trace)
-        self.assertIn("route=lkp", trace)
+        durations = self.route_timings(trace, "lkp")
+        self.assertGreater(durations["bridge_ns"], 0)
+        self.assertEqual(durations["ingest_ns"], 0)
         self.assertEqual((self.directory / "direct.o").read_bytes(), legacy.read_bytes())
 
     def test_pir_contains_fixed_width_instructions_and_extra_operands(self):
