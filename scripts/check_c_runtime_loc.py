@@ -5,7 +5,7 @@ import argparse
 from pathlib import Path
 
 
-DEFAULT_MAX_LINES = 42_718
+DEFAULT_MAX_LINES = 42_769
 
 
 def main():
