@@ -33,10 +33,29 @@ fn skip_retired_call_arguments(st: CompilerState) {
     if end >= 0 { set_pos(st, end) }
 }
 
+fn internal_annotation_repair(name: String) -> String {
+    if name == "forbid" { return "use `@deny(RULE)` to promote a lint" }
+    if name == "effects_of" { return "use explicit effect annotations on the callback type" }
+    if name == "wire_tag" || name == "wire_tombstone" { return "use an explicit wire codec" }
+    if name == "validate" || name == "invariant" || name == "requires" || name == "ensures" {
+        return "use an explicit validation function"
+    }
+    if name == "view" { return "use an immutable value binding" }
+    if name == "bench" || name == "fuzz" { return "use `@test` for the test entry point" }
+    return "remove `@" + name + "`"
+}
+
+fn check_public_annotation(st: CompilerState, pos: i64) {
+    let name = token_text(st, pos)
+    if ivec_get(st.tok_kinds, pos + 1) == TOK_DOT || !internal_annotation(name) { return }
+    report_error_at(st, pos, "E0920",
+        "`@" + name + "` is retired in application source; " + internal_annotation_repair(name))
+}
+
 // Legacy syntax migration diagnostics and token repair.
 // Run once per freshly lexed file, before semantic passes can stop at the
 // first invalid declaration. Keep tokens intact for formatter/parser recovery.
-fn check_migration_syntax(st: CompilerState, first: i64, source: String) {
+fn check_migration_syntax(st: CompilerState, first: i64, source: String, bundled: bool) {
     let saved = cur_pos(st)
     let scopes = ivec_new()
     let arrowless_returns = ivec_new()
@@ -48,6 +67,7 @@ fn check_migration_syntax(st: CompilerState, first: i64, source: String) {
         let kind = ivec_get(st.tok_kinds, pos)
         let word = token_text(st, pos)
         let in_enum = depth > 0 && ivec_get(scopes, depth - 1) == 1
+        if kind == TOK_AT && !bundled { check_public_annotation(st, pos + 1) }
         if kind == TOK_AT && pos >= annotation_end {
             let next = migration_annotation_prefix(st, pos, source, in_enum)
             // Visit arguments too: retired operators inside annotation values
