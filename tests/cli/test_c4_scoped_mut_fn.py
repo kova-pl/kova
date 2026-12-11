@@ -25,6 +25,7 @@ pub struct Item {
     pub count: i64,
     pub padding: [1024]i64,
 }
+@effects_of(callback)
 pub fn visit(callback: fn(mut Item, i64) -> i64) -> i64 {
     let mut item = Item { count: 2, padding: [0; 1024] }
     let result = callback(mut item, 3)
