@@ -317,8 +317,52 @@ fn has_mutable_arguments(operands: i64) -> bool {
     return false
 }
 
+const PERF_COPY_ARG: i64 = 1
+const PERF_COPY_RETURN: i64 = 2
+const PERF_COPY_LOAD: i64 = 3
+const PERF_COPY_STORE: i64 = 4
+
+fn perf_lint_annotated(st: CompilerState, id: i64) -> bool {
+    return function_annotation(st, id, "hot") != 0 || function_annotation(st, id, "no_alloc") != 0
+}
+
+fn perf_lint_in_loop(st: CompilerState) -> bool {
+    let scope = current_suspend_scope(st)
+    return read_state_cell(st.loop_depth) > 0 ||
+        (scope != -1 && scope == read_state_cell(st.perf_lint_condition))
+}
+
+fn perf_lint_active(st: CompilerState) -> bool {
+    return read_state_cell(st.perf_lint_sites) != 0 &&
+        (perf_lint_in_loop(st) || perf_lint_annotated(st, current_suspend_scope(st)))
+}
+
+fn perf_lint_record(st: CompilerState, pos: i64, ty: i64, kind: i64, argument: i64) {
+    if !is_struct_type(st, ty) || pos < 0 { return }
+    let sites = read_state_cell(st.perf_lint_sites)
+    let _pos = ivec_push(sites, pos)
+    let _ty = ivec_push(sites, ty)
+    let _kind = ivec_push(sites, kind)
+    let _argument = ivec_push(sites, argument)
+}
+
+fn perf_lint_call(st: CompilerState, pos: i64, params: i64, moves: i64, ret: i64, operands: i64, first: i64) {
+    if !perf_lint_active(st) { return }
+    let borrows = ivec_get(operands, 3)
+    for index in first..ivec_len(params) {
+        if ivec_get(moves, index) == 0 && ivec_get(borrows, index) == 0 {
+            perf_lint_record(st, pos, ivec_get(params, index), PERF_COPY_ARG, index - first + 1)
+        }
+    }
+    perf_lint_record(st, pos, ret, PERF_COPY_RETURN, 0)
+}
+
 fn finish_mutable_call(st: CompilerState, pos: i64, id: i64, target: String, args: String, operands: i64) -> String {
     check_arena_collection(st, pos, get_last_ty(st))
+    if id >= 0 && read_state_cell(st.perf_lint_sites) != 0 {
+        let first = if source_has_extension(target, ".$place") { 1 } else { 0 }
+        perf_lint_call(st, pos, fn_param_types(st, id), ivec_get(st.fn_moves, id), fn_ret(st, id), operands, first)
+    }
     let call = "(call " + target + args + ")"
     let record = read_state_cell(st.analysis_site_index) != 0 && id >= 0
     if !has_mutable_arguments(operands) || id < 0 {

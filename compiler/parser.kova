@@ -1581,6 +1581,9 @@ fn parse_storage_intrinsic(st: CompilerState, pos: i64, name: String, op: String
     }
     let args: String = parse_arguments(st, pos, name, params, 0, operand_list())
     set_last_ty(st, result)
+    if op != "TYPED_ALLOC" && op != "ALIGNOF" && perf_lint_active(st) {
+        perf_lint_record(st, pos, ty, if result == 3 { PERF_COPY_STORE } else { PERF_COPY_LOAD }, 0)
+    }
     return "(" + op + " " + ty_to_kir(st, ty) + args + ")"
 }
 
@@ -1740,6 +1743,7 @@ fn parse_indirect_call(st: CompilerState, pos: i64, ty: i64, value: String) -> S
     }
     set_last_ty(st, ivec_get(types, 0))
     check_arena_collection(st, pos, get_last_ty(st))
+    if !scoped { perf_lint_call(st, pos, params, 0, get_last_ty(st), operands, 1) }
     let op = if has_decl_flag(contract, 1) { "INVOKE_NOSUSPEND" } else { "INVOKE" }
     let call = "(" + op + arguments + ")"
     if read_state_cell(st.analysis_site_index) != 0 {
@@ -2038,6 +2042,7 @@ fn parse_captured_call(st: CompilerState, pos: i64, ty: i64, value: String) -> S
     let arguments: String = parse_arguments(st, pos, name, params, 0, args)
     set_last_ty(st, ivec_get(sig_types, 0))
     check_arena_collection(st, pos, get_last_ty(st))
+    perf_lint_call(st, pos, params, 0, get_last_ty(st), args, ivec_len(params) - (ivec_len(sig_types) - 2))
     let call = "(call " + name + arguments + ")"
     if read_state_cell(st.analysis_site_index) != 0 {
         record_analysis_site(st, ANALYSIS_CLOSURE, pos, cur_pos(st) - 1, type_component(st, ty, 1), effects, call)
@@ -2814,6 +2819,7 @@ fn parse_dyn_call(st: CompilerState, pos: i64, dyn_ty: i64, receiver: String, na
     let ret: i64 = normalize_dyn_type(st, pos, dyn_ty, ivec_get(signature, 6))
     set_last_ty(st, ret)
     check_arena_collection(st, pos, ret)
+    perf_lint_call(st, pos, params, ivec_get(signature, 11), ret, operands, 1)
     let slot: i64 = dyn_contract_slot(st, dyn_ty, index)
     let op = if has_decl_flag(guarantees, 1) { "dyn_call_nosuspend" } else { "dyn_call" }
     let call = "(" + op + " " + dyn_contract_name(st, dyn_ty) + " " + i64_text(slot) + " " + ty_to_kir(st, ret) + args + ")"
@@ -4043,6 +4049,10 @@ fn parse_defer_stmt(st: CompilerState, on_error: bool) {
     let native = on_error || read_state_cell(st.unwind_defers) != 0
     let mode = read_state_cell(st.inline_mode)
     let mut previous = 0
+    let perf_condition = read_state_cell(st.perf_lint_condition)
+    if depth > 0 && read_state_cell(st.perf_lint_sites) != 0 {
+        write_state_cell(st.perf_lint_condition, current_suspend_scope(st))
+    }
     write_state_cell(st.loop_depth, 0)
     write_state_cell(st.return_ty, -2)
     if native {
@@ -4063,6 +4073,7 @@ fn parse_defer_stmt(st: CompilerState, on_error: bool) {
     flow_defer_finish(st, cleanup)
     write_state_cell(st.return_ty, return_ty)
     write_state_cell(st.loop_depth, depth)
+    write_state_cell(st.perf_lint_condition, perf_condition)
     if native {
         let body = end_capture(st, previous)
         write_state_cell(st.inline_mode, mode)
@@ -4138,7 +4149,11 @@ fn parse_annotated_stmt(st: CompilerState, allow_tail: bool) -> String {
         flow_step(st, head)
         let previous: i64 = begin_capture(st)
         let cond_pos: i64 = cur_pos(st)
+        let perf = read_state_cell(st.perf_lint_sites) != 0
+        let prior_condition = read_state_cell(st.perf_lint_condition)
+        if perf { write_state_cell(st.perf_lint_condition, current_suspend_scope(st)) }
         let cond: String = parse_expected(st, 2)
+        if perf { write_state_cell(st.perf_lint_condition, prior_condition) }
         let prelude: String = end_capture(st, previous)
         let _bool: bool = require_type(st, cond_pos, 2, get_last_ty(st), "while condition")
         let exit: i64 = flow_split(st, cond)
@@ -4246,6 +4261,9 @@ fn parse_annotated_stmt(st: CompilerState, allow_tail: bool) -> String {
             let expected: i64 = if inferring { -1 } else { ret_ty }
             let value: String = parse_expected(st, expected)
             let actual: i64 = get_last_ty(st)
+            if read_state_cell(st.perf_lint_sites) != 0 && perf_lint_in_loop(st) {
+                perf_lint_record(st, pos, if inferring { actual } else { ret_ty }, PERF_COPY_RETURN, 0)
+            }
             if inferring {
                 record_closure_return(st, pos, actual)
             }
