@@ -213,16 +213,25 @@ fn lkpp_callee(builder: LkpPirBuilder, name: String, intrinsic: bool, ty: u32) -
     return Ok(id)
 }
 
-fn lkpp_span(body: LkpPirBody, location: LkpLocation) -> Result[u32, PirError] {
+fn lkpp_decl_path(body: LkpPirBody) -> String {
+    let f = body.function
+    let builder = body.builder
+    if f.source_file != "" { return f.source_file }
+    if f.location.line > 0 && f.location.file_id >= 0 {
+        if let Some(path) = builder.module.files.get(f.location.file_id) {
+            return if path == "" { "module.kova" } else { path }
+        }
+    }
+    return builder.fallback_file
+}
+
+fn lkpp_span(body: LkpPirBody, location: LkpLocation, declaration: bool) -> Result[u32, PirError] {
     if location.line <= 0 { return Ok(PIR_NONE) }
     if location.column <= 0 || location.column > 65535 { return Err(PirError.InvalidRecord) }
     let builder = body.builder
-    let mut path = builder.module.files.get(location.file_id) ?? ""
-    if path == "" { path = body.function.source_file }
-    if path == "" {
-        path = builder.module.files.get(body.function.location.file_id) ?? builder.fallback_file
-    }
-    if path == "" { path = builder.fallback_file }
+    let statement_path = if declaration || location.file_id < 0 { "" }
+        else { builder.module.files.get(location.file_id) ?? "" }
+    let path = if statement_path == "" { lkpp_decl_path(body) } else { statement_path }
     let file = match builder.files.get(path) {
         Some(id) => id,
         None => {
@@ -423,7 +432,7 @@ fn lkpp_lower_node(body: LkpPirBody, index: i64) -> Result[PirInst, PirError] {
     let ty = if node.type_id < 0 { PIR_NONE } else { try lkpp_type_id(node.type_id) }
     let mut row = PirInst {
         opcode: PIR_NOP, flags: 0, result_id: if ty == PIR_NONE { PIR_NONE } else { try lkpp_local_id(body, index) },
-        type_id: ty, op0: 0, op1: 0, op2: 0, span_id: try lkpp_span(body, node.location), scope_id: 0,
+        type_id: ty, op0: 0, op1: 0, op2: 0, span_id: try lkpp_span(body, node.location, false), scope_id: 0,
     }
     if op == "bin" && lkpp_binary_opcode(args.index_get(0).text) != PIR_NOP {
         row.opcode = lkpp_binary_opcode(args.index_get(0).text)
@@ -558,7 +567,7 @@ fn lkpp_lower_function(builder: LkpPirBuilder, f: LkpFunc) -> Result[void, PirEr
     let insts = pools.insts.len()
     let edges = pools.edges.len()
     let scopes = pools.scopes.len()
-    let decl = try lkpp_span(body, f.location)
+    let decl = try lkpp_span(body, f.location, true)
     try lkpp_push(pools.scopes, PirScope { parent_id: PIR_NONE, span_id: decl })
     for i in instruction_order {
         try lkpp_push(pools.insts, try lkpp_lower_node(body, i))

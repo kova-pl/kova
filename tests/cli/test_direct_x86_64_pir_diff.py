@@ -378,6 +378,15 @@ class DirectPirDifferential(CompilerTest):
                 ), read=True)
                 self.assertEqual(error.strip(), "direct_x86_64 PIR ABI identity mismatch")
 
+    def test_explicitly_empty_declaration_file_uses_module_kova(self):
+        source = self.directory / "slice.kir"
+        source.write_text(KIR.replace('@file 1 "math.kova"', '@file 1 ""'))
+        self.addCleanup(source.write_text, KIR)
+        legacy = self.direct("lkp")
+        pir = self.direct("pir")
+        self.assertEqual(pir.read_bytes(), legacy.read_bytes())
+        self.assertIn("module.kova", self.command(self.dwarfdump, "--debug-line", pir, read=True))
+
     def test_llvm_elf_and_macho_reference_structure(self):
         for target in (LINUX, MACOS):
             with self.subTest(target=target):
