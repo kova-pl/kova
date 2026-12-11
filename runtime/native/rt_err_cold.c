@@ -737,6 +737,7 @@ KEEL_WASM_ABI keel_cold_err_t keel_cold_err_with_field(keel_cold_err_t h, const 
     return (keel_cold_err_t)(uintptr_t)&record->view;
 }
 
+#if !defined(KOVA_RT_PURE_COLD_VIEW)
 KEEL_WASM_ABI const char* keel_cold_err_code(keel_cold_err_t h) {
     return h ? cold_err_view(h)->frame.code : "";
 }
@@ -798,6 +799,7 @@ KEEL_WASM_ABI bool keel_cold_err_has_code(keel_cold_err_t h, const char* code) {
     }
     return false;
 }
+#endif
 
 typedef struct {
     char* data;
