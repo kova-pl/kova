@@ -29,8 +29,20 @@ class ComptimePirVM(CompilerTest):
         fixture = ROOT / "tests/conformance/comptime_pir_vm_pure_fn_values.kova"
         self.command(self.compiler, "run", fixture)
 
+    def emit_metadata(self, source, metadata):
+        log = self.directory / "metadata.log"
+        with metadata.open("wb") as output, log.open("wb") as errors:
+            result = subprocess.run(
+                [self.compiler, "check", source, "--emit-bmeta"],
+                cwd=self.directory, env=self.env, stdout=output, stderr=errors,
+                timeout=60, check=False,
+            )
+        if result.returncode:
+            self.fail("\n".join(log.read_text(errors="replace").splitlines()[-80:]))
+        return metadata.read_bytes(), metadata.with_suffix(".comptime").read_bytes()
+
     def test_cross_package_layout_and_metadata(self):
-        upstream = self.source("producer", """\
+        source = self.source("sizing", """\
 package sizing
 pub comptime fn width(value: i64) -> i64 { return adjust(value) }
 comptime fn adjust(value: i64) -> i64 { return value * 2 }
@@ -45,15 +57,15 @@ fn main() -> i64 {
     return 0
 }
 """
-        source = upstream.with_name("sizing.kova")
-        source.write_bytes(upstream.read_bytes())
         app = self.source("consumer", consumer)
         self.command(self.compiler, "run", app)
-        first = self.command(self.compiler, "check", upstream, "--emit-bmeta", read=True)
-        second = self.command(self.compiler, "check", upstream, "--emit-bmeta", read=True)
+        metadata = source.with_suffix(".bmeta")
+        first = self.emit_metadata(source, metadata)
+        second = self.emit_metadata(source, self.directory / "repeated.bmeta")
         self.assertEqual(first, second)
+        (self.directory / "repeated.bmeta").unlink()
+        (self.directory / "repeated.comptime").unlink()
         source.unlink()
-        source.with_suffix(".bmeta").write_text(first, encoding="utf-8")
         self.command(self.compiler, "run", app)
 
     def test_dependency_cycles(self):
