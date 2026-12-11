@@ -4,7 +4,8 @@ import llvm_kir_types
 import llvm_kir_module
 import stage1.pir.lkp_to_pir.{PirVerification, lkp_to_pir_lowered, lkp_pir_verify}
 import stage1.pir.pir_model.{PirModule}
-import stage1.pir.pir_verify_scc.{PIR_EFFECT_ALLOC}
+import stage1.pir.pir_verify_scc.{PIR_EFFECT_ALLOC, PIR_EFFECT_SUSPEND, PirEffectContract}
+import annotation_effects.{bundled_effect_declaration}
 import state
 import std.bytes.{Bytes}
 import std.collections.{HashSet, Vec}
@@ -12,8 +13,11 @@ import std.mem.{ArenaMgr}
 import std.text.{contains}
 
 fn kir_may_suspend(text: String) -> bool {
-    return contains(text, "keel_coro_yield") || contains(text, "keel_io_reactor_sleep_ns") ||
-        contains(text, "keel_sync_chan_") || contains(text, "keel_wasm_require_chunk") ||
+    return contains(text, "keel_coro_yield") || contains(text, "keel_io_reactor_") ||
+        contains(text, "keel_sync_chan_") || contains(text, "keel_vthread_") ||
+        contains(text, "keel_mpmc_chan_") || contains(text, "keel_reactor_") ||
+        contains(text, "keel_ffi_offload_blocking") || contains(text, "keel_wasm_require_chunk") ||
+        contains(text, "keel_select_wait") || contains(text, "keel_abi_select_wait") || contains(text, "(SELECT_WAIT_FAIR ") ||
         contains(text, " may_suspend") || contains(text, "(INVOKE ") || contains(text, "(dyn_call ")
 }
 
@@ -22,15 +26,16 @@ struct KirBorrowError {
     line: i64,
     column: i64,
     message: String,
+    code: String = "E0912",
 }
 
 fn kir_borrow_report_copied(st: CompilerState, failed: bool, file_buf: Bytes, has_file: bool,
-                            line: i64, column: i64, msg_buf: Bytes, has_msg: bool,
+                            line: i64, column: i64, msg_buf: Bytes, has_msg: bool, code: String,
                             fallback: String) -> bool {
     if !failed { return true }
     let file = if has_file { (file_buf.to_str() catch { fallback }) + "" } else { fallback }
     let message = if has_msg { (msg_buf.to_str() catch { "" }) + "" } else { "" }
-    report_error(st, "E0912", file, line, column, message)
+    report_error(st, code, file, line, column, message)
     return false
 }
 
@@ -41,21 +46,21 @@ fn kir_verify_suspend_borrows(st: CompilerState, text: String, fallback: String)
     let msg_buf = Bytes.owned_with_capacity(0) catch { return false }
     defer msg_buf.destroy()
     let scratch = ArenaMgr.create(9223372036854775807)
-    let (failed, has_file, line, column, has_msg) = with (mem: scratch) {
+    let (failed, has_file, line, column, has_msg, code) = with (mem: scratch) {
         let parsed = lkp_parse_kir(text)
         match parsed {
             Ok(kir) => {
                 defer lkp_free_module(kir)
                 match kir_verify_borrow_module(st, kir, fallback) {
-                    Some(err) => (true, file_buf.append_str(err.file).is_ok(), err.line, err.column, msg_buf.append_str(err.message).is_ok()),
-                    None => (false, false, 0, 0, false),
+                    Some(err) => (true, file_buf.append_str(err.file).is_ok(), err.line, err.column, msg_buf.append_str(err.message).is_ok(), err.code),
+                    None => (false, false, 0, 0, false, ""),
                 }
             },
-            Err(_) => (false, false, 0, 0, false),
+            Err(_) => (false, false, 0, 0, false, ""),
         }
     }
     scratch.destroy()
-    return kir_borrow_report_copied(st, failed, file_buf, has_file, line, column, msg_buf, has_msg, fallback)
+    return kir_borrow_report_copied(st, failed, file_buf, has_file, line, column, msg_buf, has_msg, code, fallback)
 }
 
 fn kir_verify_line_borrows(st: CompilerState, forms: Vec[String], fallback: String) -> bool {
@@ -69,27 +74,31 @@ fn kir_verify_line_borrows(st: CompilerState, forms: Vec[String], fallback: Stri
     let msg_buf = Bytes.owned_with_capacity(0) catch { return false }
     defer msg_buf.destroy()
     let scratch = ArenaMgr.create(9223372036854775807)
-    let (failed, has_file, line, column, has_msg) = with (mem: scratch) {
+    let (failed, has_file, line, column, has_msg, code) = with (mem: scratch) {
         let parsed = lkp_parse_kir_lines(forms)
         match parsed {
             Ok(kir) => {
                 defer lkp_free_module(kir)
                 match kir_verify_borrow_module(st, kir, fallback) {
-                    Some(err) => (true, file_buf.append_str(err.file).is_ok(), err.line, err.column, msg_buf.append_str(err.message).is_ok()),
-                    None => (false, false, 0, 0, false),
+                    Some(err) => (true, file_buf.append_str(err.file).is_ok(), err.line, err.column, msg_buf.append_str(err.message).is_ok(), err.code),
+                    None => (false, false, 0, 0, false, ""),
                 }
             },
-            Err(_) => (false, false, 0, 0, false),
+            Err(_) => (false, false, 0, 0, false, ""),
         }
     }
     scratch.destroy()
-    return kir_borrow_report_copied(st, failed, file_buf, has_file, line, column, msg_buf, has_msg, fallback)
+    return kir_borrow_report_copied(st, failed, file_buf, has_file, line, column, msg_buf, has_msg, code, fallback)
 }
 
 fn kir_verify_borrow_module(st: CompilerState, kir: LkpModule, fallback: String) -> Option[KirBorrowError] {
-    let pir = lkp_to_pir_lowered(kir, fallback) catch { return None }
+    let pir = lkp_to_pir_lowered(kir, fallback) catch {
+        return Some(KirBorrowError { file: fallback, line: 1, column: 1, code: "E0916", message: "PIR body lowering failed" })
+    }
     defer pir.destroy()
-    let verification = stage1_verify_lowered_pir(st, kir, pir) catch { return None }
+    let verification = stage1_verify_lowered_pir(st, kir, pir) catch error {
+        return Some(KirBorrowError { file: fallback, line: 1, column: 1, code: "E0916", message: error })
+    }
     match verification {
         PirVerification.Borrow(issue) => {
             let location = issue.location
@@ -100,8 +109,23 @@ fn kir_verify_borrow_module(st: CompilerState, kir: LkpModule, fallback: String)
             return Some(KirBorrowError { file: file, line: location.line, column: location.column,
                 message: "short-lived borrow or Arena view is live across a suspension point in " + issue.symbol })
         },
-        _ => { return None },
+        PirVerification.Effect(issue) => {
+            for f in kir.functions {
+                if f.signature.name != issue.symbol { continue }
+                let loc = f.location
+                return Some(KirBorrowError { file: kir.files.get(loc.file_id) ?? fallback, line: loc.line,
+                    column: loc.column, code: pir_effect_diagnostic(issue.effects), message: "effect contract violated in " + issue.symbol })
+            }
+            return None
+        },
+        PirVerification.Published => { return None },
     }
+}
+
+fn pir_effect_diagnostic(effects: u64) -> String {
+    if (effects & PIR_EFFECT_SUSPEND) != 0 { return "E0220" }
+    if (effects & PIR_EFFECT_ALLOC) != 0 { return "E0219" }
+    return "E0209"
 }
 
 fn stage1_verify_lowered_pir(st: CompilerState, kir: LkpModule, pir: PirModule) -> Result[PirVerification, String] {
@@ -112,7 +136,23 @@ fn stage1_verify_lowered_pir(st: CompilerState, kir: LkpModule, pir: PirModule) 
         let ty = begin + slot
         if is_view_struct(st, ty) { let _view = views.insert(aggregate_name(st, ty)) }
     }
-    let verified = lkp_pir_verify(kir, pir, views, None) catch { return Err("PIR module verification failed") }
+    let contracts = Vec[PirEffectContract].new()
+    defer contracts.destroy()
+    for id in 0..svec_len(st.fn_names) {
+        let flags = ivec_get(st.fn_flags, id)
+        let node = ivec_get(st.fn_effect_nodes, id)
+        let roots = if node > 0 { builtin.bitcast[u64](st.effect_nodes.index_get(node - 1).mask) } else { 0 }
+        let pos = ivec_get(st.fn_positions, id)
+        let forbidden = if pos >= 0 && !bundled_effect_declaration(st, pos) {
+            builtin.bitcast[u64](effect_mask(flags)) & PIR_EFFECT_ALLOC
+        } else { 0 }
+        if roots != 0 || forbidden != 0 {
+            contracts.push(PirEffectContract {
+                symbol: kir_function_name(st, svec_get(st.fn_names, id)), roots: roots, forbidden: forbidden,
+            })
+        }
+    }
+    let verified = lkp_pir_verify(kir, pir, views, Some(contracts)) catch { return Err("PIR module verification failed") }
     return Ok(verified)
 }
 
@@ -126,8 +166,7 @@ fn stage1_open_pir(st: CompilerState, kir: LkpModule, fallback: String) -> Resul
     defer pir.destroy()
     match verification {
         PirVerification.Effect(issue) => {
-            let allocation = (issue.effects & PIR_EFFECT_ALLOC) != 0
-            let code = if allocation { "E0219" } else { "E0220" }
+            let code = pir_effect_diagnostic(issue.effects)
             let file = fallback
             for f in kir.functions {
                 if f.signature.name != issue.symbol { continue }
