@@ -71,17 +71,14 @@ class CoreImportResolutionTests(unittest.TestCase):
         # `import core.helpers` from src/main.kova must first probe the
         # project-local src/core/helpers.kova before the bundled core tree.
         relative = self.resolution.index(
-            "resolve_relative_import(st, project, dir, root, relative, leaf, extension)"
+            "resolve_relative_import(st, project, dir, root, relative, leaf, extension, package_local)"
         )
         bundled = self.resolution.index(
             'resolve_bundled_import(st, dir, relative, leaf, extension, "")'
         )
         self.assertLess(relative, bundled)
 
-    def test_project_core_keel_wins_over_bundled_kova(self):
-        # A project-local `core/helpers.kova` must be found while probing the
-        # full project-local extension list, before a bundled
-        # `core/helpers.kova` gets a chance to shadow it.
+    def test_project_core_extensions_precede_bundled_lookup(self):
         core = self.resolution.index('if first == "core" && !bundled_core {')
         bundled = self.resolution.index(
             'resolve_bundled_import(st, dir, relative, leaf, extension, "")', core
@@ -89,7 +86,7 @@ class CoreImportResolutionTests(unittest.TestCase):
         project_local = self.resolution[core:bundled]
         self.assertIn("for extension in extensions", project_local)
         self.assertIn(
-            "resolve_relative_import(st, project, dir, root, relative, leaf, extension)",
+            "resolve_relative_import(st, project, dir, root, relative, leaf, extension, package_local)",
             project_local,
         )
         self.assertNotIn("resolve_bundled_import", project_local)
