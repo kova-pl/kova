@@ -594,6 +594,13 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
     file(GLOB _keel_runtime_headers CONFIGURE_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/runtime/abi/include/keel/runtime/*.h"
         "${CMAKE_CURRENT_SOURCE_DIR}/runtime/native/*.h")
+    set(_keel_atomic_ir "${CMAKE_CURRENT_SOURCE_DIR}/runtime/arch/atomic.ll")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_keel_atomic_ir}")
+    file(READ "${_keel_atomic_ir}" _keel_atomic_wasm32_ir)
+    # rt.atomic uses usize for its addresses. The native IR uses 64-bit addresses.
+    string(REGEX REPLACE "i64 %(addr|out_addr)" "i32 %\\1" _keel_atomic_wasm32_ir "${_keel_atomic_wasm32_ir}")
+    set(_keel_atomic_wasm32 "${CMAKE_CURRENT_BINARY_DIR}/atomic-wasm32.ll")
+    file(CONFIGURE OUTPUT "${_keel_atomic_wasm32}" CONTENT "${_keel_atomic_wasm32_ir}" @ONLY)
     file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/keel-wasm-probe.c" "int keel_wasm_probe;\n")
     set(pic_flags -fPIC -DKEEL_WASM_LAYERED=1)
     foreach(arch IN ITEMS wasm32 wasm64 wasip2)
@@ -620,6 +627,19 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
             continue()
         endif()
 
+        set(atomic_ir "${_keel_atomic_ir}")
+        if(arch STREQUAL "wasm32")
+            set(atomic_ir "${_keel_atomic_wasm32}")
+        endif()
+        set(atomic_object "${directory}/atomic.o")
+        set(atomic_pic_object "${directory}/atomic-pic.o")
+        add_custom_command(OUTPUT "${atomic_object}" "${atomic_pic_object}"
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "${directory}"
+            COMMAND "${KEEL_WASM_CLANG}" "--target=${triple}" -Wno-override-module -Oz
+                -c "${atomic_ir}" -o "${atomic_object}"
+            COMMAND "${KEEL_WASM_CLANG}" "--target=${triple}" -Wno-override-module -Oz -fPIC
+                -c "${atomic_ir}" -o "${atomic_pic_object}"
+            DEPENDS "${atomic_ir}" VERBATIM)
         set(compat_objects "")
         foreach(pack IN ITEMS micro gc collections bytes err json debug task)
             set(sources ${_keel_wasm_${pack}_sources})
@@ -633,6 +653,9 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
             endif()
             keel_compile_wasm_objects(objects "${triple}" "${directory}/standalone"
                 SOURCES ${standalone_sources} EXTRA_DEPENDS ${extra_depends})
+            if(pack STREQUAL "micro")
+                list(APPEND objects "${atomic_object}")
+            endif()
             if(pack STREQUAL "gc")
                 list(APPEND objects "${directory}/standalone/gc_exports.o")
             endif()
@@ -659,7 +682,8 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
         keel_compile_wasm_objects(math_pic_objects "${triple}" "${directory}/pic"
             SOURCES ${math_sources} runtime/native/rt_wasm_builtins.c FLAGS ${pic_flags}
             EXTRA_DEPENDS ${_keel_wasm_crypto_headers})
-        keel_add_wasm_archive("math_${arch}_pic" ${math_pic_objects})
+        # Layered chunks link atomics on demand, leaving L0 unchanged.
+        keel_add_wasm_archive("math_${arch}_pic" ${math_pic_objects} "${atomic_pic_object}")
 
         # The existing layered compiler loads this single archive and expects
         # the backtrace entry point. Keep those callers working during migration.
@@ -667,7 +691,7 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
             SOURCES ${_keel_wasm_debug_sources} FLAGS ${pic_flags} -DKEEL_WASM_BACKTRACE_ONLY=1)
         keel_compile_wasm_objects(compat_builtins "${triple}" "${directory}/compat"
             SOURCES runtime/native/rt_wasm_builtins.c FLAGS ${pic_flags} -fvisibility=default)
-        keel_add_wasm_archive("core_${arch}" ${compat_objects} ${backtrace} ${compat_builtins})
+        keel_add_wasm_archive("core_${arch}" ${compat_objects} ${backtrace} ${compat_builtins} "${atomic_pic_object}")
         keel_compile_wasm_objects(trace "${triple}" "${directory}/standalone"
             SOURCES runtime/native/rt_wasm_trace.c)
         keel_add_wasm_archive("trace_${arch}" ${trace})
@@ -2067,6 +2091,9 @@ if(UNIX OR WIN32)
         DEPENDS "${_keel_obsd_exe}"
         VERBATIM
     )
+    # Keep the historical build target spelling for benchmark callers.
+    add_custom_target(keel-obsd)
+    add_dependencies(keel-obsd kova-obsd)
     if(KEEL_PREBUILT_STAGE1_COMPILER)
         add_dependencies(kova-obsd kova)
     endif()
@@ -2259,6 +2286,26 @@ add_test(NAME kova_bc01_package_conformance
             "${_keel_public_exe}")
 set_tests_properties(kova_bc01_package_conformance PROPERTIES TIMEOUT 240)
 
+add_test(NAME kova_effect_report_cli
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_effect_report_cli.py"
+            "${_keel_public_exe}")
+set_tests_properties(kova_effect_report_cli PROPERTIES TIMEOUT 180)
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(kova_flight_recorder_tests runtime/obs/tests/flight_recorder_test.c)
+    set_target_properties(kova_flight_recorder_tests PROPERTIES C_STANDARD 11)
+    target_include_directories(kova_flight_recorder_tests PRIVATE runtime/abi/include runtime/native)
+    target_link_libraries(kova_flight_recorder_tests PRIVATE Threads::Threads)
+    keel_enable_warnings(kova_flight_recorder_tests)
+    add_test(NAME kova_flight_recorder_tests COMMAND kova_flight_recorder_tests)
+    set_tests_properties(kova_flight_recorder_tests PROPERTIES TIMEOUT 30)
+
+    add_test(NAME kova_comutex_postmortem
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_comutex_postmortem.py"
+                "${_keel_public_exe}" "${CMAKE_C_COMPILER}")
+    set_tests_properties(kova_comutex_postmortem PROPERTIES TIMEOUT 180)
+endif()
+
 add_test(NAME kova_stage1_check_snapshot
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stage1_check_snapshot.py"
             "${_keel_public_exe}" "${_keel_stage1_test_exe}")
@@ -2317,7 +2364,7 @@ foreach(_fixture IN ITEMS wa55_pos_comptime_bitwise wb56_pos_comptime_composites
     set_tests_properties(kova_${_fixture} PROPERTIES TIMEOUT 120)
 endforeach()
 
-foreach(_fixture IN ITEMS std_json_typed_demo std_sync_col_demo std_sql_real_demo std_sql_comprehensive)
+foreach(_fixture IN ITEMS std_json_typed_demo std_sync_col_demo)
     keel_source_path(_test_source "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/${_fixture}")
     add_test(NAME kova_${_fixture} COMMAND "${_keel_public_exe}" run
         "${_test_source}")
@@ -2328,12 +2375,29 @@ add_test(NAME kova_std_http_wire_demo COMMAND "${_keel_public_exe}" run
     "${_keel_std_http_wire_demo}")
 set_tests_properties(kova_std_http_wire_demo PROPERTIES TIMEOUT 120
     ENVIRONMENT "KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std")
-set_tests_properties(kova_std_sql_real_demo kova_std_sql_comprehensive
-    PROPERTIES ENVIRONMENT "KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}")
+foreach(_fixture IN ITEMS std_sql_real_demo std_sql_comprehensive)
+    keel_source_path(_test_source "${CMAKE_CURRENT_SOURCE_DIR}/examples/sql_demo/${_fixture}")
+    add_test(NAME kova_${_fixture} COMMAND "${_keel_public_exe}" run "${_test_source}")
+    set_tests_properties(kova_${_fixture} PROPERTIES TIMEOUT 120
+        ENVIRONMENT "KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}")
+endforeach()
+keel_source_path(_keel_http_backend_service_demo "${CMAKE_CURRENT_SOURCE_DIR}/examples/backend_service/main")
+add_test(NAME kova_http_backend_service_demo COMMAND "${_keel_public_exe}" run
+    "${_keel_http_backend_service_demo}" --sanitize=mem)
+set_tests_properties(kova_http_backend_service_demo PROPERTIES TIMEOUT 120
+    ENVIRONMENT "KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    PASS_REGULAR_EXPRESSION "Order API PASS")
 add_test(NAME kova_std_sql_compile_fail
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stage1_v044.py"
             "${_keel_public_exe}" sql-compile-fail)
 set_tests_properties(kova_std_sql_compile_fail PROPERTIES TIMEOUT 120)
+keel_source_path(_keel_fs_streaming_file "${CMAKE_CURRENT_SOURCE_DIR}/tests/conformance/fs_streaming_file_p0")
+add_test(NAME kova_fs_streaming_file_p0 COMMAND "${_keel_public_exe}" test
+    "${_keel_fs_streaming_file}" --sanitize=mem)
+add_test(NAME kova_fs_streaming_compile_fail
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stage1_v044.py"
+            "${_keel_public_exe}" fs-streaming-compile-fail)
+set_tests_properties(kova_fs_streaming_file_p0 kova_fs_streaming_compile_fail PROPERTIES TIMEOUT 120)
 foreach(_fixture IN ITEMS cmap frozen)
     keel_source_path(_test_source "${CMAKE_CURRENT_SOURCE_DIR}/tests/issues/77/${_fixture}")
     add_test(NAME kova_std_${_fixture}_publication COMMAND "${_keel_public_exe}" test
@@ -2352,6 +2416,7 @@ foreach(_fixture IN ITEMS
     rt_coro_stack_carrier
     rt_sched_steal_timer_park
     rt_sync_mutex_sem_channel
+    sync_guard_short_circuit
     rt_wait_core_races
     rt_io_sys_poller_token
     rt_io_reactor_orphan_sched
@@ -2368,6 +2433,12 @@ foreach(_fixture IN ITEMS
     set_tests_properties(kova_${_name} PROPERTIES TIMEOUT 120
         ENVIRONMENT "${_keel_library_conformance_env}")
 endforeach()
+
+keel_source_path(_keel_mem_modal_mt_stress "${CMAKE_CURRENT_SOURCE_DIR}/tests/conformance/rt_mem_modal_mt_stress")
+add_test(NAME kova_rt_mem_modal_mt_stress COMMAND "${_keel_public_exe}" run
+    "${_keel_mem_modal_mt_stress}" --coro-mode=stackful --sanitize=mem)
+set_tests_properties(kova_rt_mem_modal_mt_stress PROPERTIES TIMEOUT 120
+    ENVIRONMENT "${_keel_library_conformance_env}")
 
 foreach(_kernel IN ITEMS
     cgu_partition
@@ -3214,14 +3285,21 @@ keel_add_runtime_test(http_tls)
 set(_keel_http_frame_object "${CMAKE_CURRENT_BINARY_DIR}/http_frame${CMAKE_C_OUTPUT_EXTENSION}")
 set(_keel_http_frame_library "${CMAKE_CURRENT_BINARY_DIR}/http_frame${CMAKE_SHARED_LIBRARY_SUFFIX}")
 keel_source_path(_keel_http_frame "${CMAKE_CURRENT_SOURCE_DIR}/tests/rt_c99/http_frame")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_keel_http_frame}")
+file(READ "${_keel_http_frame}" _keel_http_frame_source)
+# The native fixture only exercises the scanner. Load that module directly.
+string(REPLACE "import std.http.{http_wire_frame_length}" "import std.http.scan.{http_wire_frame_length}"
+    _keel_http_frame_source "${_keel_http_frame_source}")
+set(_keel_http_frame_fixture "${CMAKE_CURRENT_BINARY_DIR}/http-frame-test/http_frame.keel")
+file(CONFIGURE OUTPUT "${_keel_http_frame_fixture}" CONTENT "${_keel_http_frame_source}" @ONLY)
 add_custom_command(
     OUTPUT "${_keel_http_frame_object}"
     BYPRODUCTS "${_keel_http_frame_library}"
     COMMAND "${CMAKE_COMMAND}" -E env "KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
-        "${_keel_public_exe}" build "${_keel_http_frame}"
+        "${_keel_public_exe}" build "${_keel_http_frame_fixture}"
         --shared --release "--keep-obj=${_keel_http_frame_object}" -o "${_keel_http_frame_library}"
     DEPENDS kova "${_keel_stage1_exe}"
-        "${_keel_http_frame}" ${_keel_std_sources}
+        "${_keel_http_frame_fixture}" ${_keel_std_sources}
     VERBATIM)
 target_sources(kova_rt_http_tls_tests PRIVATE "${_keel_http_frame_object}")
 keel_add_runtime_test(os_crypto)

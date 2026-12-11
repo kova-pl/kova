@@ -3,6 +3,10 @@
 package std.http
 
 import std.collections.{Vec}
+import std.bytes.{Bytes}
+import std.internal.rt.{keel_buf_new, keel_buf_free, keel_buf_push_byte, keel_buf_as_str}
+import wire
+import octets
 import std.fmt
 import std.text
 import types
@@ -128,50 +132,125 @@ impl SseEvent {
 }
 
 pub struct SseStream {
-    body: String,
+    writer: HttpBodyWriter,
 }
 
 impl SseStream {
-    pub fn create() -> SseStream {
-        return SseStream { body: "" }
+    pub fn open(conn: HttpKeepAliveConn, keep_alive: bool) -> Result[SseStream, HttpErr] {
+        let response = HttpResponse.sse("")
+        defer response.body.destroy()
+        return Ok(SseStream { writer: try conn.begin_chunked(response, keep_alive) })
     }
 
-    pub fn push(mut self, ev: SseEvent) -> void {
-        self.body = self.body + ev.format()
+    fn send(mut self, text: String) -> Result[void, HttpErr] {
+        let bytes = try http_bytes_from_text(text)
+        defer bytes.destroy()
+        return self.writer.write_chunk(bytes)
     }
 
-    pub fn push_data(mut self, data: String) -> void {
-        self.body = self.body + SseEvent.data_only(data).format()
+    pub fn push(mut self, event: SseEvent) -> Result[void, HttpErr] {
+        return self.send(event.format())
     }
 
-    pub fn push_comment(mut self, comment: String) -> void {
+    pub fn push_data(mut self, data: String) -> Result[void, HttpErr] {
+        return self.push(SseEvent.data_only(data))
+    }
+
+    pub fn push_comment(mut self, comment: String) -> Result[void, HttpErr] {
         let size = byte_len(comment)
-        if size == 0 {
-            self.body = self.body + ": \n\n"
-            return
+        if size == 0 { return self.send(": \n\n") }
+        let mut output = ""
+        let mut pos = 0
+        while pos < size {
+            let Some(line) = sse_line_at(comment, pos) else { break }
+            output = output + ": " + line.text + "\n"
+            pos = line.next
         }
-        let mut position = 0
-        while position < size {
-            let Some(line) = sse_line_at(comment, position) else { break }
-            self.body = self.body + ": " + line.text + "\n"
-            position = line.next
-        }
-        if sse_ends_with_terminator(comment) {
-            self.body = self.body + ": \n"
-        }
-        self.body = self.body + "\n"
+        if sse_ends_with_terminator(comment) { output = output + ": \n" }
+        return self.send(output + "\n")
     }
 
-    pub fn finish(self) -> String {
-        return self.body
+    pub fn finish(mut self) -> Result[void, HttpErr] {
+        return self.writer.finish()
+    }
+}
+
+pub struct SseReader {
+    body: HttpBodyReader,
+    block: Bytes,
+    offset: i64,
+    skip_lf: bool,
+    max_event_bytes: i64,
+    first_line: bool,
+}
+
+impl SseReader {
+    pub fn create(body: HttpBodyReader, max_event_bytes: i64) -> Result[SseReader, HttpErr] {
+        if max_event_bytes <= 0 { return Err(HttpErr.MessageTooLarge) }
+        let block = Bytes.with_capacity(4096) catch { return Err(HttpErr.OutOfMemory) }
+        return Ok(SseReader { body: body, block: block, offset: 0, skip_lf: false,
+            max_event_bytes: max_event_bytes, first_line: true })
     }
 
-    pub fn to_response(self) -> HttpResponse {
-        return HttpResponse.sse(self.body)
+    fn read_line(mut self, line: Bytes, limit: i64) -> Result[bool, HttpErr] {
+        line.clear()
+        while true {
+            if self.offset == self.block.len() {
+                self.block.clear()
+                self.offset = 0
+                let count = try self.body.read_block(self.block, 4096)
+                if count == 0 { return Ok(false) }
+            }
+            let address = http_bytes_address(self.block)
+            if self.skip_lf {
+                self.skip_lf = false
+                if scan_byte(address, self.offset) == 10 { self.offset += 1 }
+            }
+            let start = self.offset
+            let size = self.block.len()
+            while self.offset < size {
+                let ch = scan_byte(address, self.offset)
+                if ch == 10 || ch == 13 { break }
+                self.offset += 1
+            }
+            let count = self.offset - start
+            if count > limit - line.len() { return Err(HttpErr.MessageTooLarge) }
+            try http_append_span(line, address + start, count)
+            if self.offset < size {
+                self.skip_lf = scan_byte(address, self.offset) == 13
+                self.offset += 1
+                return Ok(true)
+            }
+        }
+        return Ok(false)
     }
 
-    pub fn destroy(self) -> void {
+    // Returns as soon as a blank line dispatches an event, even when the
+    // upstream HTTP chunk or the event stream is still open.
+    pub fn next_event(mut self) -> Result[Option[SseEvent], HttpErr] {
+        let line = Bytes.create() catch { return Err(HttpErr.OutOfMemory) }
+        defer line.destroy()
+        let mut pending = SseFields.empty()
+        let mut remaining = self.max_event_bytes
+        while try self.read_line(line, remaining) {
+            let mut text = line.to_str() catch { return Err(HttpErr.Malformed) }
+            if self.first_line {
+                self.first_line = false
+                if byte_len(text) >= 3 && http_byte(text, 0) == 239 && http_byte(text, 1) == 187 && http_byte(text, 2) == 191 { text = http_slice(text, 3, byte_len(text)) }
+            }
+            if text == "" {
+                if pending.has_fields { return Ok(Some(pending.event)) }
+                remaining = self.max_event_bytes
+            } else {
+                if line.len() >= remaining { return Err(HttpErr.MessageTooLarge) }
+                remaining -= line.len() + 1
+                pending.field(text)
+            }
+        }
+        return Ok(None)
     }
+
+    pub fn destroy(self) -> void { self.block.destroy() }
 }
 
 fn sse_parse_retry(value: String) -> Option[i64] {
@@ -196,66 +275,54 @@ fn sse_parse_retry(value: String) -> Option[i64] {
     return Some(parsed)
 }
 
-// Parse an event-stream body back into events. Comments are ignored. Field
-// values lose exactly one optional leading space, per WHATWG parsing rules.
-pub fn sse_parse(raw: String) -> Vec[SseEvent] {
-    let mut events = Vec[SseEvent].create()
-    let mut event = ""
-    let mut data = ""
-    let mut id = ""
-    let mut retry: Option[i64] = None
-    let mut has_data = false
-    let mut has_fields = false
-    let mut position = 0
-    while true {
-        let Some(line) = sse_line_at(raw, position) else { break }
-        position = line.next
-        if line.text == "" {
-            if has_fields {
-                events.push(SseEvent { event: event, data: data, id: id, retry_ms: retry })
-                event = ""
-                data = ""
-                id = ""
-                retry = None
-                has_data = false
-                has_fields = false
-            }
-            continue
-        }
-        if starts_with(line.text, ":") {
-            continue
-        }
-        let size = byte_len(line.text)
-        let colon = find_byte_offset(line.text, ":", 0) ?? size
-        let field = http_slice(line.text, 0, colon)
-        let mut value = if colon < size { http_slice(line.text, colon + 1, size) } else { "" }
-        if starts_with(value, " ") {
-            value = http_slice(value, 1, byte_len(value))
-        }
-        if field == "data" {
-            data = if has_data { data + "\n" + value } else { value }
-            has_data = true
-            has_fields = true
-        } else if field == "event" {
-            event = value
-            has_fields = true
-        } else if field == "id" {
-            id = value
-            has_fields = true
-        } else if field == "retry" {
-            match sse_parse_retry(value) {
-                Some(parsed) => {
-                    retry = Some(parsed)
-                    has_fields = true
-                },
-                None => {},
-            }
-        }
-    }
-    // A truncated stream without a blank line is not a dispatched event.
-    return events
+struct SseFields {
+    event: SseEvent,
+    has_data: bool,
+    has_fields: bool,
 }
 
-// ---------------------------------------------------------------------------
-// RFC 6455 WebSocket handshake and framing
+impl SseFields {
+    fn empty() -> SseFields {
+        return SseFields { event: SseEvent.data_only(""), has_data: false, has_fields: false }
+    }
 
+    fn field(mut self, line: String) -> void {
+        if starts_with(line, ":") { return }
+        let size = byte_len(line)
+        let colon = find_byte_offset(line, ":", 0) ?? size
+        let field = http_slice(line, 0, colon)
+        let mut value = if colon < size { http_slice(line, colon + 1, size) } else { "" }
+        if starts_with(value, " ") { value = http_slice(value, 1, byte_len(value)) }
+        if field == "data" {
+            self.event.data = if self.has_data { self.event.data + "\n" + value } else { value }
+            self.has_data = true
+        } else if field == "event" {
+            self.event.event = value
+        } else if field == "id" {
+            self.event.id = value
+        } else if field == "retry" {
+            let Some(retry) = sse_parse_retry(value) else { return }
+            self.event.retry_ms = Some(retry)
+        } else {
+            return
+        }
+        self.has_fields = true
+    }
+}
+
+// Parse a complete event-stream body, dropping any unterminated final event.
+pub fn sse_parse(raw: String) -> Vec[SseEvent] {
+    let events = Vec[SseEvent].create()
+    let mut pending = SseFields.empty()
+    let mut position = 0
+    while let Some(line) = sse_line_at(raw, position) {
+        position = line.next
+        if line.text == "" {
+            if pending.has_fields { events.push(pending.event) }
+            pending = SseFields.empty()
+        } else {
+            pending.field(line.text)
+        }
+    }
+    return events
+}

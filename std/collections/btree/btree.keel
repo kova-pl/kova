@@ -369,6 +369,41 @@ impl[K: BTreeKey, V] BTreeMap[K, V] {
         return index
     }
 
+    // Consume a sorted range in order. Distribute each node's remaining keys
+    // evenly across children of the same height. Each key and child is placed
+    // once, and each node recomputes its size from at most eight children.
+    fn build_sorted_range(mut self, index: i64, keys: Vec[K], value: V,
+                          start: i64, count: i64, child_capacity: i64, is_root: bool) {
+        let mut node = new_btree_node[K, V](child_capacity == 0)
+        if child_capacity == 0 {
+            for offset in 0..count {
+                node.keys.push(keys.index_get(start + offset))
+                node.values.push(value)
+            }
+        } else {
+            let fitting_keys = count / (child_capacity + 1)
+            let key_count = if !is_root && fitting_keys < btree_min_keys() { btree_min_keys() } else { fitting_keys }
+            let children = key_count + 1
+            let child_size = (count - key_count) / children
+            let extra = (count - key_count) % children
+            let next_capacity = child_capacity / (btree_max_keys() + 1)
+            let mut cursor = start
+            for child in 0..children {
+                let size = child_size + (if child < extra { 1 } else { 0 })
+                let target = self.allocate_node(next_capacity == 0)
+                self.build_sorted_range(target, keys, value, cursor, size, next_capacity, false)
+                node.children.push(target)
+                cursor += size
+                if child < key_count {
+                    node.keys.push(keys.index_get(cursor))
+                    node.values.push(value)
+                    cursor += 1
+                }
+            }
+        }
+        self.store_node(index, node)
+    }
+
     fn release_node(mut self, index: i64) -> void {
         let mut node = new_btree_node[K, V](true)
         let mut state = self.state.index_get(0)
@@ -1642,6 +1677,21 @@ impl[T: BTreeKey] BTreeSet[T] {
     pub fn lower_bound(self, value: T) -> Option[T] { return self.first_ge(value) }
     pub fn upper_bound(self, value: T) -> Option[T] { return self.first_gt(value) }
 
+    fn from_sorted_keys(keys: Vec[T]) -> BTreeSet[T] {
+        let mut map = BTreeMap[T, bool].create()
+        let count = keys.len()
+        let mut child_capacity = 0
+        let branching = btree_max_keys() + 1
+        // A full subtree holds branching^height - 1 keys. Choose the
+        // smallest height that fits the input without overflowing the bound.
+        while count / (child_capacity + 1) >= branching {
+            child_capacity = child_capacity * branching + btree_max_keys()
+        }
+        map.build_sorted_range(0, keys, true, 0, count, child_capacity, true)
+        map.set_len(count)
+        return BTreeSet[T] { map: map }
+    }
+
     /// COL-01 / COL-12 total-order set `union` via O(N + M) sorted two-pointer merge.
     pub fn union(self, other: BTreeSet[T]) -> BTreeSet[T] {
         let left_keys = self.keys()
@@ -1649,14 +1699,8 @@ impl[T: BTreeKey] BTreeSet[T] {
         let merged = btree_merge_union_keys[T](left_keys, right_keys)
         left_keys.destroy()
         right_keys.destroy()
-        let mut out = BTreeSet[T].create()
-        let mut i = 0
-        while i < merged.len() {
-            let _ = out.insert(merged.index_get(i))
-            i += 1
-        }
-        merged.destroy()
-        return out
+        defer merged.destroy()
+        return BTreeSet[T].from_sorted_keys(merged)
     }
 
     /// COL-01 / COL-12 total-order set `intersection` via O(N + M) sorted two-pointer merge.
@@ -1666,14 +1710,8 @@ impl[T: BTreeKey] BTreeSet[T] {
         let merged = btree_merge_intersection_keys[T](left_keys, right_keys)
         left_keys.destroy()
         right_keys.destroy()
-        let mut out = BTreeSet[T].create()
-        let mut i = 0
-        while i < merged.len() {
-            let _ = out.insert(merged.index_get(i))
-            i += 1
-        }
-        merged.destroy()
-        return out
+        defer merged.destroy()
+        return BTreeSet[T].from_sorted_keys(merged)
     }
 
     /// COL-01 / COL-12 total-order set `difference` (`self \ other`) via O(N + M) sorted two-pointer merge.
@@ -1683,14 +1721,8 @@ impl[T: BTreeKey] BTreeSet[T] {
         let merged = btree_merge_difference_keys[T](left_keys, right_keys)
         left_keys.destroy()
         right_keys.destroy()
-        let mut out = BTreeSet[T].create()
-        let mut i = 0
-        while i < merged.len() {
-            let _ = out.insert(merged.index_get(i))
-            i += 1
-        }
-        merged.destroy()
-        return out
+        defer merged.destroy()
+        return BTreeSet[T].from_sorted_keys(merged)
     }
 
     pub fn release(mut self) -> void { self.dispose() }

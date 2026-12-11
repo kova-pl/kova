@@ -1,4 +1,5 @@
-import std.http.{HttpClientConn, HttpErr, HttpKeepAliveConn, HttpRequest, HttpResponse, HttpServer,
+import std.bytes.{Bytes}
+import std.http.{HttpClientConn, HttpErr, HttpKeepAliveConn, HttpRequest, HttpResponse, RequestScope, HttpServer,
     HttpTimeouts, HttpsServer, ServerShutdown,
     HttpMiddleware, HttpRoute, HttpRouter, MiddlewareChain, MiddlewareContext, MiddlewareStep, RouteMatch,
     decode_http_chunks, encode_http_chunks, header_value, parse_cookie, parse_http_request, parse_query_param}
@@ -12,9 +13,15 @@ extern "C" fn keel_env_get(name: String) -> String
 extern "C" fn puts(line: String) -> i32
 
 
+fn fixture_body(text: String) -> Bytes {
+    return Bytes.from_str(text) catch {
+        assert_msg(false, "allocate test body")
+        fixture_body("")
+    }
+}
+
 fn require(condition: bool, label: String) -> void {
-    if !condition { unsafe { puts("FAIL " + label) } }
-    assert_eq(if condition { 1 } else { 0 }, 1)
+    assert_msg(condition, label)
 }
 
 fn check_chunks() -> Result[void, HttpErr] {
@@ -57,18 +64,18 @@ fn demo_validate(state: MiddlewareContext) -> MiddlewareStep {
 
 fn demo_log(state: MiddlewareContext, mut response: HttpResponse) -> HttpResponse {
     require(state.elapsed_ns() >= 0, "structured middleware elapsed time")
-    response.body = response.body + "|log"
+    response.body.append_str("|log") catch { assert_msg(false, "append response suffix") }
     return response
 }
 
 fn demo_finish(state: MiddlewareContext, mut response: HttpResponse) -> HttpResponse {
-    response.body = response.body + "|" + state.request_id
+    response.body.append_str("|" + state.request_id) catch { assert_msg(false, "append response suffix") }
     return response
 }
 
 fn demo_recover(state: MiddlewareContext, error: HttpErr) -> HttpResponse {
     require(state.request_id == "generated-42" && error == HttpErr.Malformed, "recovery context")
-    return HttpResponse { status: 500, content_type: "text/plain", body: "recovered" }
+    return HttpResponse.binary(500, "text/plain", fixture_body("recovered"))
 }
 
 fn demo_route(route: RouteMatch, state: MiddlewareContext) -> Result[HttpResponse, HttpErr] {
@@ -90,7 +97,8 @@ fn test_router() -> Result[void, HttpErr] {
         HttpRoute { method: "GET", pattern: "/error", id: 9 },
         HttpRoute { method: "OPTIONS", pattern: "*", id: 10 },
     ]
-    let router = HttpRouter.create(routes)
+    let mut router = HttpRouter.create(routes)
+    defer router.destroy()
     let nested = router.lookup("PATCH", "/users/7/items/8")
     require(nested.route_id == 3 && nested.param("uid") == Some("7") && nested.param("iid") == Some("8"),
         "nested path parameters")
@@ -110,18 +118,21 @@ fn test_router() -> Result[void, HttpErr] {
         HttpMiddleware { before: demo_validate, after: demo_log },
     ]
     let chain = MiddlewareChain.create(hooks, demo_recover)
+    defer chain.destroy()
     let request = try parse_http_request("GET /orders/42 HTTP/1.1\r\nHost: localhost\r\nX-Request-ID: request-7\r\n\r\n")
     let result = router.dispatch(request, chain, demo_route)
-    require(result.response.body == "42:request-7|log|request-7", "ordered middleware and injected id")
+    require((result.response.body_text() catch { "" }) == "42:request-7|log|request-7", "ordered middleware and injected id")
     let missing = try parse_http_request("GET /missing HTTP/1.1\r\nHost: localhost\r\n\r\n")
     require(router.dispatch(missing, chain, demo_route).response.status == 404, "automatic 404")
     let mismatch = try parse_http_request("PATCH /orders/42 HTTP/1.1\r\nHost: localhost\r\n\r\n")
     let refused = router.dispatch(mismatch, chain, demo_route)
     require(refused.response.status == 405 && refused.allow == "GET, POST, PUT, DELETE, HEAD", "automatic 405 and Allow")
     let bad = try parse_http_request("GET /error HTTP/1.1\r\nHost: localhost\r\n\r\n")
-    require(router.dispatch(bad, chain, demo_route).response.body == "recovered|log|generated-42", "handler error recovery")
+    let recovered = router.dispatch(bad, chain, demo_route)
+    require((recovered.response.body_text() catch { "" }) == "recovered|log|generated-42", "handler error recovery")
     let invalid = try parse_http_request("GET /error HTTP/1.1\r\nHost: localhost\r\nX-Request-ID: invalid\r\n\r\n")
-    require(router.dispatch(invalid, chain, demo_route).response.body == "invalid id|log|invalid", "short circuit")
+    let rejected = router.dispatch(invalid, chain, demo_route)
+    require((rejected.response.body_text() catch { "" }) == "invalid id|log|invalid", "short circuit")
     return Ok(void)
 }
 
@@ -129,7 +140,7 @@ fn http_demo_serve_pair(conn: HttpKeepAliveConn) -> Result[void, HttpErr] {
     defer conn.close()
     conn.set_timeouts(HttpTimeouts { read_header_ns: 1000000000, idle_ns: 1000000000 })
     let Some(request) = (try conn.next_request()) else { return Err(HttpErr.Incomplete) }
-    require(request.path == "/orders/42" && request.body == "first second", "receive chunked request")
+    require(request.path == "/orders/42" && (request.body_text() catch { "" }) == "first second", "receive chunked request")
     let chunks: []String = ["reply", " chunks"]
     try conn.respond_chunked(200, "text/plain", chunks, true)
     let Some(next) = (try conn.next_request()) else { return Err(HttpErr.Incomplete) }
@@ -143,9 +154,9 @@ fn http_demo_client_pair(client: HttpClientConn) -> Result[void, HttpErr] {
     client.set_timeouts(HttpTimeouts { read_header_ns: 1000000000, idle_ns: 1000000000 })
     let chunks: []String = ["first", " second"]
     let first = try client.request_chunked("POST", "/orders/42", "text/plain", chunks)
-    require(first.status == 200 && first.body == "reply chunks", "receive chunked response")
+    require(first.status == 200 && (first.body_text() catch { "" }) == "reply chunks", "receive chunked response")
     let head = try client.request("HEAD", "/orders/43", "", "")
-    require(head.status == 200 && head.body == "", "HEAD response has no body")
+    require(head.status == 200 && (head.body_text() catch { "" }) == "", "HEAD response has no body")
     return Ok(void)
 }
 
@@ -194,9 +205,8 @@ enum DemoListener {
     Secure(HttpsServer),
 }
 
-fn demo_drain_reply(request: HttpRequest, token: i64) -> Result[HttpResponse, HttpErr] {
+fn demo_drain_reply(request: HttpRequest, exchange: Channel, scope: RequestScope) -> Result[HttpResponse, HttpErr] {
     if request.path == "/warm" { return Ok(HttpResponse.ok("ready")) }
-    let Some(exchange) = Channel.from_task_arg(token) else { return Err(HttpErr.Incomplete) }
     exchange.send(1) catch { return Err(HttpErr.Incomplete) }
     exchange.recv() catch { return Err(HttpErr.Incomplete) }
     return Ok(HttpResponse.ok("request completed during drain"))
@@ -224,25 +234,24 @@ fn test_drain(listener: DemoListener, config: Option[TlsClientConfig]) -> Result
     defer scope.destroy()
     let exchange = Channel.create(0)
     defer exchange.destroy()
-    let token = exchange.task_arg()
     let timeouts = HttpTimeouts { read_header_ns: 2000000000, idle_ns: 2000000000 }
     scope.spawn(move || {
         match listener {
-            DemoListener.Plain(server) => server.serve_with_shutdown(shutdown, manager, timeouts, demo_drain_reply, token),
-            DemoListener.Secure(server) => server.serve_with_shutdown(shutdown, manager, timeouts, demo_drain_reply, token),
+            DemoListener.Plain(server) => server.serve_with_shutdown(shutdown, manager, timeouts, demo_drain_reply, exchange),
+            DemoListener.Secure(server) => server.serve_with_shutdown(shutdown, manager, timeouts, demo_drain_reply, exchange),
         } catch { require(false, "serve and drain") }
     }) catch { return Err(HttpErr.Incomplete) }
 
     let idle = try demo_connect(port, config)
     defer idle.close()
     let warm = try idle.get("/warm")
-    require(warm.body == "ready", "establish an idle keep-alive connection")
+    require((warm.body_text() catch { "" }) == "ready", "establish an idle keep-alive connection")
 
     scope.spawn(move || {
         let client = demo_connect(port, config) catch { require(false, "drain client"); return }
         defer client.close()
         let response = client.get("/drain") catch { require(false, "draining response"); return }
-        require(response.body == "request completed during drain", "active exchange finishes after signal")
+        require((response.body_text() catch { "" }) == "request completed during drain", "active exchange finishes after signal")
     }) catch { return Err(HttpErr.Incomplete) }
 
     let started = exchange.recv() catch { return Err(HttpErr.Incomplete) }

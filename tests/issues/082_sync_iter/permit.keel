@@ -8,7 +8,7 @@ struct Item {
 }
 
 fn publish(channel: ChannelOf[Item], sequence: i64) {
-    using let permit = channel.reserve() catch { assert_msg(false, "reserve failed"); return }
+    let permit = channel.reserve() catch { assert_msg(false, "reserve failed"); return }
     cancel_current()
     permit.send(Item { sequence: sequence, checksum: sequence * 7 })
 }
@@ -30,7 +30,8 @@ fn seeded_cancellation_fuzz() -> void {
                 cancel_current()
                 assert(match channel.reserve() { Err(SyncErr.Canceled) => true, _ => false })
             } else if decision == 1 {
-                using let permit = channel.reserve() catch { assert_msg(false, "reserve failed"); return }
+                let permit = channel.reserve() catch { assert_msg(false, "reserve failed"); return }
+                defer permit.abort()
                 cancel_current()
             } else if decision == 2 {
                 let permit = channel.reserve() catch { assert_msg(false, "reserve failed"); return }
@@ -58,14 +59,14 @@ fn seeded_cancellation_fuzz() -> void {
 fn permit_deadline_and_close() -> void {
     let channel = ChannelOf[Item].create(2)
     defer channel.destroy()
-    using let first = channel.reserve() catch { assert_msg(false, "reserve failed"); return }
-    let second = channel.reserve() catch { assert_msg(false, "reserve failed"); return }
+    let first = channel.reserve() catch { assert_msg(false, "reserve failed"); return }
+    let second = channel.reserve() catch { first.abort(); assert_msg(false, "reserve failed"); return }
     assert(match channel.reserve_deadline(monotonic_now_ns() + 1000000) {
         Err(SyncErr.TimedOut) => true,
         _ => false,
     })
     second.abort()
-    channel.send(Item { sequence: 1, checksum: 7 }) catch { assert_msg(false, "send failed"); return }
+    channel.send(Item { sequence: 1, checksum: 7 }) catch { first.abort(); assert_msg(false, "send failed"); return }
     channel.close()
     assert(match channel.reserve() { Err(SyncErr.Closed) => true, _ => false })
     first.send(Item { sequence: 2, checksum: 14 })
@@ -108,9 +109,9 @@ fn check_reserved_rendezvous(commit: bool) {
         if commit { assert_eq(channel.recv() catch { assert(false); return }, 7) }
     }) catch { assert(false); return }
     manager.spawn(move || {
-        using let permit = channel.reserve() catch { assert(false); return }
-        admitted.send(1) catch { assert(false); return }
-        let _ = attempted.recv() catch { assert(false); return }
+        let permit = channel.reserve() catch { assert(false); return }
+        admitted.send(1) catch { permit.abort(); assert(false); return }
+        let _ = attempted.recv() catch { permit.abort(); assert(false); return }
         assert(match completed.try_recv() { None => true, Some(_) => false })
         if commit { permit.send(42) } else { permit.abort() }
     }) catch { assert(false); return }
@@ -149,9 +150,9 @@ fn an_ordinary_send_can_match_a_different_receiver_while_a_permit_is_held() -> v
         assert_eq(channel.recv() catch { assert(false); return }, 42)
     }) catch { assert(false); return }
     manager.spawn(move || {
-        using let permit = channel.reserve() catch { assert(false); return }
-        admitted.send(1) catch { assert(false); return }
-        let _ = paired.recv() catch { assert(false); return }
+        let permit = channel.reserve() catch { assert(false); return }
+        admitted.send(1) catch { permit.abort(); assert(false); return }
+        let _ = paired.recv() catch { permit.abort(); assert(false); return }
         permit.send(42)
     }) catch { assert(false); return }
     manager.spawn(move || {

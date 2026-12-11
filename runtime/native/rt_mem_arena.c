@@ -1430,6 +1430,35 @@ KEEL_WASM_ABI void* keel_chunk_mgr_alloc_bytes(keel_chunk_mgr_t* mgr, size_t siz
     return alloc_from_arena(mgr, size, ARENA_BYTE_ALIGNMENT).ptr;
 }
 
+static bool arena_aligned_request(size_t size, size_t alignment, size_t* request) {
+    if (size == 0) size = 8;
+    size_t padding = alignment > ARENA_BYTE_ALIGNMENT ? alignment - ARENA_BYTE_ALIGNMENT : 0;
+    if (size > SIZE_MAX - padding) return false;
+    *request = size + padding;
+    return true;
+}
+
+KEEL_WASM_ABI void* keel_chunk_mgr_alloc_aligned(keel_chunk_mgr_t* mgr, size_t size, size_t alignment) {
+    if ((alignment & (alignment - 1)) != 0) {
+        keel_trap(KEEL_RT_TRAP_TEXT("invalid scoped allocation alignment"));
+    }
+    size_t request;
+    if (!arena_aligned_request(size, alignment, &request)) return NULL;
+    uint8_t* base = keel_chunk_mgr_alloc_bytes(mgr, request);
+    if (!base || alignment <= ARENA_BYTE_ALIGNMENT) return base;
+    return base + ((-(uintptr_t)base) & (alignment - 1));
+}
+
+KEEL_WASM_ABI bool keel_island_root_fits_budget(int64_t budget_bytes, size_t size, size_t alignment) {
+    size_t request;
+    if (!arena_aligned_request(size, alignment, &request) || !arena_size_valid(request)) return false;
+    size_t rounded = ALIGN_TO(request, (size_t)ARENA_BYTE_ALIGNMENT);
+    // A fresh arena charges for its first header even if the root needs a second chunk.
+    bool grow = request > ARENA_LARGE_THRESHOLD || rounded > KEEL_CHUNK_SIZE - ARENA_START;
+    int64_t charge = (int64_t)(rounded + ARENA_START + (grow ? ARENA_START : 0));
+    return charge <= budget_bytes;
+}
+
 KEEL_WASM_ABI void* keel_mem_cell_alloc(int64_t size, int64_t align) {
     void* cell = size >= 0 && align > 0
         ? keel_mem_scoped_alloc(keel_mem_current(), (size_t)size, (size_t)align)

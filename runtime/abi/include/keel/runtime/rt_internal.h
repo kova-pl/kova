@@ -404,6 +404,10 @@ bool keel_wait_op_begin_park(keel_wait_op_t* op);
  * If their reserved slot is occupied or allocation fails, they run inline. */
 void keel_local_sched_run_cleanup(keel_local_sched_t*, uint8_t lane, keel_coro_fn_t, void*);
 void keel_ws_sched_run_cleanup(keel_ws_sched_t*, uint8_t lane, keel_coro_fn_t, void*);
+keel_spawn_err_t keel_sched_prepare_spawn(keel_ws_sched_t*, keel_local_sched_t*,
+                                          keel_coro_fn_t, void*, void** reservation);
+void keel_sched_commit_spawn(void* reservation);
+void keel_sched_abort_spawn(void* reservation);
 void keel_os_sched_run_cleanup(keel_os_sched_t*, uint8_t lane, keel_coro_fn_t, void*);
 /* For callbacks that borrow caller storage or must finish under a caller lock.
  * Runs synchronously with the current scheduler's reserve or a process reserve

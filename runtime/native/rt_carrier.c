@@ -4,6 +4,7 @@
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_conc.h"
 #include "keel/runtime/rt_types.h"
+#include "rt_causal_internal.h"
 #include "rt_sched_sync_internal.h"
 #include "rt_task_local_internal.h"
 #include "rt_stackless_internal.h"
@@ -31,7 +32,9 @@
 #endif
 
 #if defined(__linux__)
+#define KEEL_FLIGHT_TASK_CAUSAL
 #include "../obs/flight_recorder.inc"
+#undef KEEL_FLIGHT_TASK_CAUSAL
 
 void keel_obs_record_process_fatal(uint32_t trap_kind, uint64_t task_id) {
     flight_record_process_fatal(trap_kind, task_id);
@@ -281,6 +284,7 @@ struct keel_exec_rec {
     uint64_t episode_id;
     uint64_t deadline_ns;
     keel_task_envelope_64b_t envelope;
+    keel_task_causal_slot_t causal;
     keel_wake_target_t* episode;
     keel_context_frame_t root_frame;
     struct keel_cancel_owner* inherited_cancel;
@@ -328,6 +332,22 @@ static KEEL_THREAD_LOCAL keel_exec_rec_t* bound_rec;
 static KEEL_THREAD_LOCAL keel_task_envelope_64b_t thread_envelope;
 static KEEL_THREAD_LOCAL keel_task_envelope_64b_t* active_envelope;
 static keel_exec_rec_t* thread_root(void);
+
+#if defined(__linux__)
+/* Standalone flight recorder clients can link the carrier without stackless tasks. */
+#pragma weak keel_stackless_causal_slot
+#endif
+
+keel_task_causal_slot_t* keel_carrier_causal_slot(void) {
+#if defined(__linux__)
+    if (keel_stackless_causal_slot)
+#endif
+    {
+        keel_task_causal_slot_t* stackless = keel_stackless_causal_slot();
+        if (stackless) return stackless;
+    }
+    return bound_rec ? &bound_rec->causal : NULL;
+}
 
 keel_task_local_t** keel_task_local_current(void) {
     keel_task_local_t** stackless = keel_stackless_task_local_slot();
@@ -495,6 +515,7 @@ void keel_exec_release(keel_exec_rec_t* rec) {
     free(rec->scopes);
     keel_cancel_owner_release(rec->inherited_cancel);
     keel_task_local_release(rec->task_local);
+    keel_task_causal_clear_admissions(&rec->causal);
     keel_task_envelope_release(&rec->envelope);
     keel_task_aligned_free(rec);
 }
@@ -857,10 +878,10 @@ static BOOL CALLBACK root_init(PINIT_ONCE once, PVOID param, PVOID* ctx) {
     return root_key != FLS_OUT_OF_INDEXES;
 }
 
-static keel_exec_rec_t* thread_root(void) {
+static keel_exec_rec_t* thread_root_get(bool create) {
     if (!InitOnceExecuteOnce(&root_once, root_init, NULL, NULL)) abort();
     keel_exec_rec_t* rec = FlsGetValue(root_key);
-    if (!rec) {
+    if (!rec && create) {
         rec = exec_alloc(false, NULL);
         if (!rec || !FlsSetValue(root_key, rec)) abort();
     }
@@ -874,16 +895,24 @@ static void root_init(void) {
     if (pthread_key_create(&root_key, root_dispose)) abort();
 }
 
-static keel_exec_rec_t* thread_root(void) {
+static keel_exec_rec_t* thread_root_get(bool create) {
     if (pthread_once(&root_once, root_init)) abort();
     keel_exec_rec_t* rec = pthread_getspecific(root_key);
-    if (!rec) {
+    if (!rec && create) {
         rec = exec_alloc(false, NULL);
         if (!rec || pthread_setspecific(root_key, rec)) abort();
     }
     return rec;
 }
 #endif
+
+static keel_exec_rec_t* thread_root(void) { return thread_root_get(true); }
+
+keel_task_causal_slot_t* keel_carrier_thread_causal_slot(bool create) {
+    /* The thread root owns admissions made outside a managed task. */
+    keel_exec_rec_t* root = thread_root_get(create);
+    return root ? &root->causal : NULL;
+}
 
 keel_current_carrier_t keel_current_carrier(void) {
     keel_exec_rec_t* rec = bound_rec;
@@ -1214,6 +1243,7 @@ void keel_exec_recycle(keel_exec_rec_t* rec, keel_exec_cache_t* cache) {
     }
     keel_task_envelope_release(&rec->envelope);
     keel_task_local_release(rec->task_local);
+    keel_task_causal_clear_admissions(&rec->causal);
     rec->task_local = NULL;
     keel_cancel_owner_release(rec->inherited_cancel);
     rec->inherited_cancel = NULL;

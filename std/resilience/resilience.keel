@@ -6,6 +6,77 @@ import std.contracts.math.{requires, ensures, loop_invariant, decreases, proves,
 
 import std.cache
 import std.task.{monotonic_now_ns}
+import rt.obs.task_context.{current_task_envelope, debit_retry_budget}
+
+// Stable SiteIDs for failures produced by the resilience library.
+const CIRCUIT_TRIP_SITE: u32 = 0xde72c301
+const CIRCUIT_OPEN_SITE: u32 = 0xde72c302
+const RETRY_FAILURE_SITE: u32 = 0xde72c303
+
+pub const CAUSE_CIRCUIT_TRIPPED: u64 = 1
+pub const CAUSE_CIRCUIT_OPEN: u64 = 2
+pub const CAUSE_ATTEMPT_FAILED: u64 = 3
+
+/// A snapshot of the task's latest failure. Zero identifies an empty snapshot.
+@repr(.c)
+pub struct FailureCause {
+    pub occurrence_id: u64,
+    pub root_occurrence_id: u64,
+    pub cause_tag: u64,
+    pub site_id: u32,
+}
+
+@no_alloc
+@no_suspend
+extern "C" fn keel_task_causal_current() -> *const FailureCause
+@no_alloc
+@no_suspend
+extern "C" fn keel_task_causal_related_occurrence() -> u64
+@no_alloc
+@no_suspend
+extern "C" fn keel_task_causal_fail(site_id: u32, cause_tag: u64, related_occurrence_id: u64) -> u64
+@no_alloc
+@no_suspend
+extern "C" fn keel_task_causal_retry_enter() -> u64
+@no_alloc
+@no_suspend
+extern "C" fn keel_task_causal_retry_leave(enclosing_root: u64, succeeded: bool) -> void
+@no_alloc
+@no_suspend
+extern "C" fn keel_task_causal_prepare(root_occurrence_id: u64) -> void
+@no_alloc
+@no_suspend
+extern "C" fn keel_task_causal_ensure_failure(site_id: u32, cause_tag: u64) -> u64
+@no_suspend
+extern "C" fn keel_task_local_create() -> i64
+@no_suspend
+extern "C" fn keel_task_causal_admit(breaker_id: i64) -> u64
+@no_alloc
+@no_suspend
+extern "C" fn keel_task_causal_take_admission(breaker_id: i64) -> u64
+
+fn no_failure_cause() -> FailureCause {
+    return FailureCause {
+        occurrence_id: 0, root_occurrence_id: 0, cause_tag: 0, site_id: 0,
+    }
+}
+
+pub fn current_failure_cause() -> FailureCause {
+    let cause = unsafe { keel_task_causal_current() }
+    if builtin.addr(cause) == 0 { return no_failure_cause() }
+    return unsafe { *cause }
+}
+
+/// The direct circuit trip link for the latest failure, or zero.
+pub fn current_failure_related_occurrence_id() -> u64 {
+    return unsafe { keel_task_causal_related_occurrence() }
+}
+
+/// Start a new occurrence for a failure with an explicit site and label.
+pub fn record_failure_cause(site_id: u32, cause_tag: u64) -> FailureCause {
+    let _ = unsafe { keel_task_causal_fail(site_id, cause_tag, 0) }
+    return current_failure_cause()
+}
 
 // Starts full. One owner uses the bucket serially and calls destroy once.
 pub struct TokenBucket {
@@ -61,12 +132,13 @@ pub enum CircuitState {
     HalfOpen,
 }
 
-// Use serially and report the outcome of an admitted operation. One owner
-// calls destroy once. Only one probe may be in flight while HalfOpen.
+// Serialize breaker calls and report the outcome of each admitted operation.
+// One owner calls destroy once. Only one probe may be in flight while HalfOpen.
 pub struct CircuitBreaker {
     failure_threshold: i64,
     open_duration_ns: i64,
-    // State tag, consecutive failures, last opening time.
+    admission_id: i64,
+    // State tag, consecutive failures, opening time, trip cause, probe watermark.
     words: CacheWordStorage,
 }
 
@@ -75,7 +147,8 @@ impl CircuitBreaker {
         return CircuitBreaker {
             failure_threshold: if failure_threshold > 0 { failure_threshold } else { 1 },
             open_duration_ns: if open_duration_ns > 0 { open_duration_ns } else { 0 },
-            words: CacheWordStorage.create(3),
+            admission_id: unsafe { keel_task_local_create() },
+            words: CacheWordStorage.create(8),
         }
     }
 
@@ -89,21 +162,68 @@ impl CircuitBreaker {
 
     pub fn allow(self, now_ns: i64) -> bool {
         let state = self.state()
-        if state == CircuitState.Closed { return true }
-        if state == CircuitState.HalfOpen { return false }
+        if state == CircuitState.Closed {
+            let _ = unsafe { keel_task_causal_admit(self.admission_id) }
+            return true
+        }
         let elapsed = builtin.to[i128](now_ns) - builtin.to[i128](self.words.load(2))
-        if elapsed < builtin.to[i128](self.open_duration_ns) { return false }
+        if state == CircuitState.HalfOpen || elapsed < builtin.to[i128](self.open_duration_ns) {
+            let trip = builtin.bitcast[u64](self.words.load(3))
+            let _ = unsafe { keel_task_causal_fail(CIRCUIT_OPEN_SITE, CAUSE_CIRCUIT_OPEN, trip) }
+            return false
+        }
+        let watermark = unsafe { keel_task_causal_admit(self.admission_id) }
+        self.words.store(7, builtin.bitcast[i64](watermark))
         self.words.store(0, 2)
         return true
     }
 
     pub fn record_success(self) -> void {
-        if self.state() == CircuitState.Open { return }
+        let _ = unsafe { keel_task_causal_take_admission(self.admission_id) }
+        let state = self.state()
+        if state == CircuitState.Open { return }
+        if state == CircuitState.HalfOpen {
+            self.words.store(3, 0)
+            self.words.store(4, 0)
+            self.words.store(5, 0)
+            self.words.store(6, 0)
+            self.words.store(7, 0)
+        }
         self.words.store(0, 0)
         self.words.store(1, 0)
     }
 
+    /// Snapshot the failure that opened the breaker or led to its current probe.
+    pub fn trip_cause(self) -> FailureCause {
+        return FailureCause {
+            occurrence_id: builtin.bitcast[u64](self.words.load(3)),
+            root_occurrence_id: builtin.bitcast[u64](self.words.load(4)),
+            cause_tag: builtin.bitcast[u64](self.words.load(5)),
+            site_id: builtin.lossy_to[u32](self.words.load(6)),
+        }
+    }
+
+    /// Use a failure observed by the admitting task after admission, or record a new trip cause.
     pub fn record_failure(self, now_ns: i64) -> void {
+        let watermark = unsafe { keel_task_causal_take_admission(self.admission_id) }
+        let cause = current_failure_cause()
+        let own_rejection = cause.cause_tag == CAUSE_CIRCUIT_OPEN &&
+            current_failure_related_occurrence_id() == builtin.bitcast[u64](self.words.load(3))
+        let observed = if !own_rejection && cause.occurrence_id > watermark &&
+            (self.state() != CircuitState.HalfOpen ||
+            cause.occurrence_id > builtin.bitcast[u64](self.words.load(7))) {
+            cause
+        } else { no_failure_cause() }
+        self.finish_failure(now_ns, observed)
+    }
+
+    /// Use the admitted operation's captured cause even if other errors intervened.
+    pub fn record_failure_with_cause(self, now_ns: i64, cause: FailureCause) -> void {
+        let _ = unsafe { keel_task_causal_take_admission(self.admission_id) }
+        self.finish_failure(now_ns, cause)
+    }
+
+    fn finish_failure(self, now_ns: i64, cause: FailureCause) -> void {
         match self.state() {
             CircuitState.Open => { return },
             CircuitState.Closed => {
@@ -111,8 +231,15 @@ impl CircuitBreaker {
                 self.words.store(1, failures)
                 if failures < self.failure_threshold { return }
             },
-            CircuitState.HalfOpen => {},
+            CircuitState.HalfOpen => { self.words.store(7, 0) },
         }
+        let trip = if cause.occurrence_id == 0 {
+            record_failure_cause(CIRCUIT_TRIP_SITE, CAUSE_CIRCUIT_TRIPPED)
+        } else { cause }
+        self.words.store(3, builtin.bitcast[i64](trip.occurrence_id))
+        self.words.store(4, builtin.bitcast[i64](trip.root_occurrence_id))
+        self.words.store(5, builtin.bitcast[i64](trip.cause_tag))
+        self.words.store(6, builtin.to[i64](trip.site_id))
         self.words.store(2, now_ns)
         self.words.store(0, 1)
     }
@@ -125,7 +252,10 @@ impl CircuitBreaker {
         self.record_failure(monotonic_now_ns())
     }
 
-    pub fn destroy(self) -> void { self.words.destroy() }
+    pub fn destroy(self) -> void {
+        while unsafe { keel_task_causal_take_admission(self.admission_id) } != 0 {}
+        self.words.destroy()
+    }
 }
 
 // Attempt zero returns the base. Double each time and cap before overflow.
@@ -198,16 +328,36 @@ impl RetryPolicy {
 
 // Attempts are zero-based. A non-positive max_attempts still runs once.
 pub fn retry_sync[T, E](policy: RetryPolicy, op: fn(i64) -> Result[T, E]) -> Result[T, E] {
+    return retry_attempts[T, E](policy, op, false)
+}
+
+/// Run the first attempt freely and require a shared budget debit for each retry.
+pub fn retry_with_budget[T, E](policy: RetryPolicy, op: fn(i64) -> Result[T, E]) -> Result[T, E] {
+    return retry_attempts[T, E](policy, op, true)
+}
+
+fn retry_attempts[T, E](policy: RetryPolicy, op: fn(i64) -> Result[T, E], require_budget: bool) -> Result[T, E] {
     let limit = if policy.max_attempts > 0 { policy.max_attempts } else { 1 }
+    let enclosing_root = unsafe { keel_task_causal_retry_enter() }
     let mut attempt = 0
+    let mut root: u64 = 0
     while true {
-        match op(attempt) {
-            Ok(value) => { return Ok(value) },
-            Err(err) => {
+        let result = op(attempt)
+        match result {
+            Ok(_) => {
+                unsafe { keel_task_causal_retry_leave(enclosing_root, true) }
+                return result
+            },
+            Err(_) => {
+                let observed_root = unsafe { keel_task_causal_ensure_failure(RETRY_FAILURE_SITE, CAUSE_ATTEMPT_FAILED) }
+                if root == 0 { root = observed_root }
                 attempt += 1
-                if attempt >= limit {
-                    return Err(err)
+                if attempt >= limit ||
+                   ((require_budget || current_task_envelope().retry_budget_ptr != 0) && !debit_retry_budget()) {
+                    unsafe { keel_task_causal_retry_leave(enclosing_root, false) }
+                    return result
                 }
+                unsafe { keel_task_causal_prepare(root) }
             },
         }
     }

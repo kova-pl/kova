@@ -2,7 +2,7 @@
 
 import std.bytes.{Bytes, ByteBuffer}
 import std.http.{HttpErr, HttpRequest, HttpResponse, HttpRoute, HttpRouter, HttpTestClient,
-    MiddlewareContext, RouteMatch, RouteParams, SseEvent, SseStream, WsErr, WsFrame, WsOpcode,
+    MiddlewareContext, RouteMatch, RouteParams, SseEvent, WsErr, WsFrame, WsOpcode,
     parse_http_request, sse_parse, ws_accept_key, ws_decode_frame, ws_encode_frame}
 import std.text.{byte_len, contains}
 
@@ -201,12 +201,8 @@ fn test_sse() -> void {
     require("SSE parse fields", round_trip.event == "message" && round_trip.id == "42" &&
         round_trip.data == "first\nsecond\nthird" && round_trip.retry_ms == Some(3000))
 
-    let mut stream = SseStream.create()
-    stream.push(SseEvent.data_only("alpha\nbeta"))
-    stream.push_data("gamma")
-    stream.push_comment("keep-alive")
-    let body = stream.finish()
-    require("SSE stream comment", contains(body, ": keep-alive\n\n"))
+    let body = SseEvent.data_only("alpha\nbeta").format() +
+        SseEvent.data_only("gamma").format() + ": keep-alive\n\n"
     let events = sse_parse(body)
     require("SSE stream parse", events.len() == 2 &&
         events.iter_get(0).data == "alpha\nbeta" && events.iter_get(1).data == "gamma")
@@ -227,22 +223,20 @@ fn test_sse() -> void {
         cr_stream.iter_get(0).id == "7" && cr_stream.iter_get(0).data == "a")
     require("SSE truncated EOF does not dispatch", sse_parse("data: tail").len() == 0)
 
-    let mut response_stream = SseStream.create()
-    response_stream.push_data("token")
-    let response = response_stream.to_response()
+    let response = HttpResponse.sse(SseEvent.data_only("token").format())
     require("SSE response builder", response.status == 200 &&
         response.content_type == "text/event-stream; charset=utf-8" &&
-        response.body == "data: token\n\n")
+        (response.body_text() catch { "" }) == "data: token\n\n")
 }
 
 fn test_response_builders() -> void {
     require("ok_json builder", match HttpResponse.ok_json("{\"ok\":true}") {
         response => response.status == 200 &&
-            response.content_type == "application/json; charset=utf-8" && response.body == "{\"ok\":true}",
+            response.content_type == "application/json; charset=utf-8" && (response.body_text() catch { "" }) == "{\"ok\":true}",
     })
     require("created_json builder", HttpResponse.created_json("{}").status == 201)
     require("no_content builder", HttpResponse.no_content().status == 204 &&
-        HttpResponse.no_content().body == "")
+        (HttpResponse.no_content().body_text() catch { "" }) == "")
     require("unauthorized builder", HttpResponse.unauthorized("auth").status == 401)
     require("forbidden builder", HttpResponse.forbidden("forbidden").status == 403)
     require("internal_error builder", HttpResponse.internal_error("boom").status == 500)
@@ -254,13 +248,11 @@ fn test_get_user(request: HttpRequest, params: RouteParams) -> Result[HttpRespon
 }
 
 fn test_create_item(request: HttpRequest, params: RouteParams) -> Result[HttpResponse, HttpErr] {
-    return Ok(HttpResponse.created_json(request.body))
+    return Ok(HttpResponse.created_json((request.body_text() catch { "" })))
 }
 
 fn test_stream(request: HttpRequest, params: RouteParams) -> Result[HttpResponse, HttpErr] {
-    let mut stream = SseStream.create()
-    stream.push_data("token")
-    return Ok(stream.to_response())
+    return Ok(HttpResponse.sse(SseEvent.data_only("token").format()))
 }
 
 fn test_static_route(route: RouteMatch, state: MiddlewareContext) -> Result[HttpResponse, HttpErr] {
@@ -278,11 +270,11 @@ fn test_in_memory_client() -> void {
 
     let found = client.get("/users/42?trace=1")
     require("in-memory GET param", found.response.status == 200 &&
-        found.response.body == "{\"id\":\"42\"}")
+        (found.response.body_text() catch { "" }) == "{\"id\":\"42\"}")
     let created = client.post_json("/items", "{\"name\":\"keel\"}")
     require("in-memory POST JSON", created.response.status == 201 &&
         created.response.content_type == "application/json; charset=utf-8" &&
-        created.response.body == "{\"name\":\"keel\"}")
+        (created.response.body_text() catch { "" }) == "{\"name\":\"keel\"}")
     let missing = client.get("/missing")
     require("in-memory 404", missing.response.status == 404)
     let refused = client.get("/items")
@@ -290,22 +282,23 @@ fn test_in_memory_client() -> void {
     let streamed = client.get("/events")
     require("in-memory SSE", streamed.response.status == 200 &&
         streamed.response.content_type == "text/event-stream; charset=utf-8" &&
-        streamed.response.body == "data: token\n\n")
+        (streamed.response.body_text() catch { "" }) == "data: token\n\n")
 
     let routes: []HttpRoute = [
         HttpRoute { method: "GET", pattern: "/static/:id", id: 7 },
     ]
-    let static_router = HttpRouter.create(routes)
+    let mut static_router = HttpRouter.create(routes)
+    defer static_router.destroy()
     let static_client = HttpTestClient.simple_with_handler(static_router, test_static_route)
     let static_hit = static_client.get("/static/9")
     require("static router in test client", static_hit.response.status == 200 &&
-        static_hit.response.body == "9")
+        (static_hit.response.body_text() catch { "" }) == "9")
 
     let parsed = parse_http_request(
         "POST /body HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\n\r\nabc") catch {
         return
     }
-    require("public parse copies body", parsed.body == "abc" && parsed.path == "/body")
+    require("public parse copies body", (parsed.body_text() catch { "" }) == "abc" && parsed.path == "/body")
 }
 
 fn main() -> i64 {

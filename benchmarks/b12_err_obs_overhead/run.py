@@ -226,11 +226,11 @@ def obs_runtime_archive(kova):
 
 
 def runtime_headers(kova):
-    candidates = (kova.parent.parent / "include", ROOT / "include")
+    candidates = (kova.parent.parent / "include", ROOT / "runtime/abi/include")
     for candidate in candidates:
         if (candidate / "keel/runtime/rt_obs_stub.h").is_file():
             return candidate.resolve()
-    raise ValueError(f"cannot find Keel runtime headers under {ROOT / 'include'}")
+    raise ValueError(f"cannot find keel/runtime/rt_obs_stub.h under {candidates[0]} or {candidates[1]}")
 
 
 def suite_digest():
@@ -346,6 +346,11 @@ def percent_delta(profile, baseline):
 
 
 def build_error_programs(kova, work, env):
+    # Stage the legacy fixture with the same migration used by the Windows benchmarks.
+    keel_source = work / "main.keel"
+    shutil.copyfile(SUITE_PATH / "err_path/main.keel", keel_source)
+    command([sys.executable, ROOT / "scripts/migrate_v042_syntax.py", "apply", keel_source],
+            env=env, cwd=work)
     binaries = {
         "keel-o3": work / "err-keel-o3",
         "rust-release": work / "err-rust-release",
@@ -354,7 +359,7 @@ def build_error_programs(kova, work, env):
         "cpp-exceptions": work / "err-cpp-exceptions",
     }
     specs = {
-        "keel-o3": [kova, "build", SUITE_PATH / "err_path/main.keel", "-O3",
+        "keel-o3": [kova, "build", keel_source, "-O3",
                     "-o", binaries["keel-o3"]],
         "rust-release": ["rustc", "--edition=2024", "-C", "opt-level=3",
                          "-C", "debug-assertions=no",
@@ -745,9 +750,9 @@ def running_obsd(obsd_path, openssl_path, work, env):
         text=True,
     )
     try:
-        line = read_ready_line(process, "keel-obsd")
-        match = re.fullmatch(r"keel-obsd listening on port ([0-9]+)", line)
-        require(match, f"invalid keel-obsd readiness line: {line!r}")
+        line = read_ready_line(process, obsd_path.name)
+        match = re.fullmatch(r"(?:kova|keel)-obsd listening on port ([0-9]+)", line)
+        require(match, f"invalid {obsd_path.name} readiness line: {line!r}")
         context = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cafile=str(certs["ca"]))
         context.load_cert_chain(str(certs["client_cert"]), str(certs["client_key"]))
         handle = Obsd(process, int(match[1]), uds_dir, certs, context)
@@ -1626,7 +1631,7 @@ def configuration_for(args):
 
 def run_benchmark(args, kova):
     configuration = configuration_for(args)
-    obsd_path = adjacent_artifact(kova, ("keel-obsd",))
+    obsd_path = executable(adjacent_artifact(kova, ("kova-obsd", "keel-obsd")), "kova-obsd")
     openssl_path = shutil.which("openssl")
     require(openssl_path, "openssl is required for ephemeral mTLS certificates")
     require(DARWIN_TIME.is_file(), "Darwin /usr/bin/time is required for Peak RSS")

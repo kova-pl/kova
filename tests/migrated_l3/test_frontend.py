@@ -768,16 +768,16 @@ fn receive(channel: i64) -> i64 {
             self.assertIn(reason, result.stderr)
 
     def test_cleanup_syntax(self) -> None:
-        # test_cleanup_syntax: using-let spacing and both errdefer forms.
+        # test_cleanup_syntax: let spacing and both errdefer forms.
         source = (
             "\nfn cleanup() {\n"
-            "    using let mut resource: Handle=acquire()\n"
+            "    let mut resource: Handle=acquire()\n"
             "    errdefer { release_error(resource) }\n"
             "    errdefer release_other(resource)\n"
             "}\n"
         )
         formatted = self.fmt(source)
-        self.assertIn("using let mut resource: Handle = acquire()", formatted)
+        self.assertIn("let mut resource: Handle = acquire()", formatted)
         self.assertIn("errdefer { release_error(resource) }", formatted)
         self.assertIn("errdefer release_other(resource)", formatted)
         self.assertEqual(self.fmt(formatted), formatted)
