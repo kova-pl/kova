@@ -167,7 +167,7 @@ fn right32(x: u32, k: u32) -> u32 { return (x >> k) | (x << (32 - k)) }
 fn fixed32(x: u32) -> u32 { return (x << 4) | (x >> 28) }
 fn cast32(x: u32, k: i64) -> u32 { return (x >> builtin.lossy_to[u32](k)) | (x << builtin.lossy_to[u32](32 - k)) }
 fn signed(x: i64, k: i64) -> i64 { return (x << k) | (x >> (64 - k)) }
-comptime fn constant_rotate() -> u32 { return builtin.rotr(builtin.lossy_to[u32](0x80000001), 33) }
+comptime fn constant_rotate() -> u32 { let value: u32 = 0x80000001; return builtin.rotr(value, 33) }
 const ROTATED = comptime constant_rotate()
 fn main() {
     assert_eq(left32(0x80000001, 32), 0x80000001)
