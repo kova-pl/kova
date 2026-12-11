@@ -155,25 +155,48 @@ def analyze(source, *, audit_ambiguous_lengths=False):
     if any(re.search(r'//\s*codemod-ignore\b', c) for c in comments):
         return source, [], 'codemod-ignore'
     issues, edits = [], []
-    # A name with multiple declarations or an untyped binding is ambiguous.
-    # Keep member chains for audit mode, where the receiver needs type lookup.
+    # Assign signatures and bodies to their enclosing function. Declarations in
+    # unrelated functions must not affect the classification of a receiver.
+    scopes = [0] * len(tokens)
+    pairs = {'(': ')', '[': ']', '{': '}'}
+    for start, token in enumerate(tokens):
+        if token[0] != 'fn':
+            continue
+        stack, body = [], False
+        for end in range(start + 1, len(tokens)):
+            item = tokens[end][0]
+            if item == ';' and not stack:
+                break
+            if item == '{' and not stack:
+                body = True
+            if item in pairs:
+                stack.append(pairs[item])
+            elif stack and item == stack[-1]:
+                stack.pop()
+                if body and not stack:
+                    for j in range(start, end + 1):
+                        scopes[j] = start + 1
+                    break
+
+    # Repeated declarations of the same known kind are safe to classify. An
+    # unknown binding or mixed kinds require review rather than a guessed edit.
     string_names = Counter()
     sequence_names = Counter()
     other_names = set()
     for n, token in enumerate(tokens):
         if token[4] == 'ident' and n + 2 < len(tokens) and tokens[n+1][0] == ':':
-            name, spelling = token[0], tokens[n+2][0]
+            name, spelling = (scopes[n], token[0]), tokens[n+2][0]
             if spelling in ('String', 'string', 'str', '[') and type_position(tokens, n+2):
                 names = sequence_names if spelling == '[' else string_names
                 names[name] += 1
             else:
-                other_names.add(token[0])
+                other_names.add(name)
         if token[0] in ('let', 'const'):
             k = n + 1
             if k < len(tokens) and tokens[k][0] == 'mut':
                 k += 1
             if k < len(tokens) and tokens[k][4] == 'ident' and (k + 1 >= len(tokens) or tokens[k+1][0] != ':'):
-                other_names.add(tokens[k][0])
+                other_names.add((scopes[k], tokens[k][0]))
     def value(i):
         return tokens[i][0] if 0 <= i < len(tokens) else ''
     def add(rule, i, replacement=None, reason='requires semantic review'):
@@ -200,14 +223,18 @@ def analyze(source, *, audit_ambiguous_lengths=False):
         prev, nxt = value(i-1), value(i+1)
         if t == 'len' and prev == '.' and nxt not in ('(', ':', '=', '+=', '-=', '*=', '/='):
             receiver = value(i-2)
-            simple = receiver not in other_names and value(i-3) not in ('.', '::')
-            declared_once = string_names[receiver] + sequence_names[receiver] == 1
+            name = (scopes[i], receiver)
+            simple = value(i-3) not in ('.', '::')
+            known_string = string_names[name]
+            known_sequence = sequence_names[name]
             if i >= 2 and tokens[i-2][4] == 'string':
                 add('len_property', i, 'len()', 'String literal length property')
-            elif simple and declared_once and string_names[receiver]:
+            elif simple and known_string and not known_sequence and name not in other_names:
                 add('len_property', i, 'len()', 'locally declared String property')
-            elif simple and declared_once and sequence_names[receiver]:
+            elif simple and known_sequence and not known_string and name not in other_names:
                 add('len_property', i, reason='locally declared slice or array length; use .len()')
+            elif simple and (known_string or known_sequence):
+                add('len_property', i, reason='receiver has ambiguous declarations; review length property')
             elif audit_ambiguous_lengths:
                 add('len_property', i, reason='receiver type may have a field named len')
         elif t == '"c"' and prev == 'extern':

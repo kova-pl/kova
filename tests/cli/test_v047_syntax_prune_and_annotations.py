@@ -229,6 +229,45 @@ fn f() -> i64 {
 }
 """, status=0)
 
+    def test_codemod_repeated_and_ambiguous_length_receivers(self):
+        cases = (
+            ('fn first(xs: []u8) { xs.len }\nfn second(xs: []u8) { xs.len }\n', 'review'),
+            ('fn first(xs: String) { xs.len }\nfn second(xs: String) { xs.len }\n', 'edit'),
+            ('fn first(xs: []u8) { xs.len\nlet xs: Record = value; xs.len }\n', 'review'),
+        )
+        for source, expected in cases:
+            with self.subTest(source=source), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / 'example.kova'
+                path.write_text(source, encoding='utf-8')
+                for mode in ('--check', '--write'):
+                    result = subprocess.run(
+                        [sys.executable, '-B', str(ROOT / 'scripts/codemod_v047_syntax_prune.py'),
+                         mode, '--json', '--paths', str(path)],
+                        capture_output=True, text=True, timeout=60,
+                    )
+                    self.assertEqual(result.returncode, 0 if mode == '--write' and expected == 'edit' else 1,
+                                     result.stdout + result.stderr)
+                    findings = json.loads(result.stdout)
+                    self.assertEqual(findings['counts']['len_property'][expected], 2)
+                    self.assertEqual([issue['line'] for issue in findings['files'][0]['issues']], [1, 2])
+                self.assertEqual(path.read_text(encoding='utf-8'),
+                                 source.replace('.len', '.len()') if expected == 'edit' else source)
+
+    def test_codemod_keeps_receiver_types_separate_between_functions(self):
+        source = ('fn first(xs: String) { xs.len }\n'
+                  'fn second(xs: Record) { xs.len }\n')
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'example.kova'
+            path.write_text(source, encoding='utf-8')
+            result = subprocess.run(
+                [sys.executable, '-B', str(ROOT / 'scripts/codemod_v047_syntax_prune.py'),
+                 '--write', '--json', '--paths', str(path)],
+                capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(json.loads(result.stdout)['counts']['len_property'], {'edit': 1, 'review': 0})
+            self.assertEqual(path.read_text(encoding='utf-8'), source.replace('xs.len', 'xs.len()', 1))
+
     def test_repository_codemod_is_clean(self):
         result = subprocess.run(
             [sys.executable, "-B", "scripts/codemod_v047_syntax_prune.py", "--check", "--json"],
