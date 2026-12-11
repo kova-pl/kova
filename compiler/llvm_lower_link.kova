@@ -397,10 +397,10 @@ fn lil_linux_gcc_dir(target: LilTarget) -> String {
     return selected
 }
 
-fn lil_append_linux_libraries(args: Vec[String], target: LilTarget, roots: LilRoots) {
+fn lil_append_linux_libraries(args: Vec[String], target: LilTarget, roots: LilRoots, gcc: String,
+    crtend: String) {
     let dir = lil_linux_library(target, roots, "")
     if dir != "" { args.push("-L" + dir) }
-    let gcc = lil_linux_gcc_dir(target)
     if gcc != "" { args.push("-L" + gcc); args.push("-lgcc") }
     // The musl runtime uses the unwind ABI for native allocation traces.
     // Resolve it from the host when linking against the host's dynamic libc.
@@ -417,6 +417,7 @@ fn lil_append_linux_libraries(args: Vec[String], target: LilTarget, roots: LilRo
     args.push("-ldl")
     args.push("-lm")
     args.push("-lc")
+    if crtend != "" { args.push(crtend) }
     let crtn = lil_linux_library(target, roots, "crtn.o")
     if crtn != "" { args.push(crtn) }
 }
@@ -455,6 +456,8 @@ pub fn lil_native_inputs(args: Vec[String], objects: Vec[String], options: LilBa
     let static_sysroot = if format == "linux" && !shared {
         lil_resolve_linux_static_sysroot(lil_linux_arch(target), roots, shared, options.libraries, false, options.libc_mode)
     } else { "" }
+    let gcc = if format == "linux" && static_sysroot == "" { lil_linux_gcc_dir(target) } else { "" }
+    let mut crtend = ""
     if format == "linux" && !shared && options.libc_mode == "musl" && static_sysroot == "" {
         return Err("musl link requested but no musl sysroot was found")
     }
@@ -507,6 +510,16 @@ pub fn lil_native_inputs(args: Vec[String], objects: Vec[String], options: LilBa
             if options.release_symbols { args.push("--build-id=sha1") }
             let crti = lil_linux_library(target, roots, "crti.o")
             if crti != "" { args.push(crti) }
+            if shared {
+                // Bind atexit callbacks to this DSO and run them before dlclose
+                // unmaps the runtime linked into it.
+                let crtbegin = host_path_join(gcc, "crtbeginS.o")
+                crtend = host_path_join(gcc, "crtendS.o")
+                if gcc == "" || !lil_file_exists(crtbegin) || !lil_file_exists(crtend) {
+                    return Err("GNU shared libraries require crtbeginS.o and crtendS.o from the target GCC installation")
+                }
+                args.push(crtbegin)
+            }
         }
     } else { return Err("unsupported native linker host " + format) }
     for object in objects { args.push(object) }
@@ -534,7 +547,7 @@ pub fn lil_native_inputs(args: Vec[String], objects: Vec[String], options: LilBa
             args.push(host_path_join(static_sysroot, "crtn.o"))
         } else {
             if shared { args.push("-lpthread") }
-            lil_append_linux_libraries(args, target, roots)
+            lil_append_linux_libraries(args, target, roots, gcc, crtend)
         }
     }
     return Ok(void)
