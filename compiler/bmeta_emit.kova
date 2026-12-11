@@ -135,11 +135,15 @@ fn bmeta_fact_function(value: HirFunctionFacts) -> String {
         "," + bmeta_fact_number(value.cleanup.cleanup_edges) + "," + bmeta_fact_boolean(value.cleanup.cancel_quiescent) + "]"
 }
 
-fn bmeta_fact_insert(rows: i64, kind: String, name: String, signature: String,
-                     values: String, function: HirFunctionFacts) {
-    let head = "[" + bmeta_quote(kind) + "," + bmeta_quote(name) + "," +
-        bmeta_quote(unsafe { host_frontend_digest(signature) }) + ","
-    let row = head + "[" + values + "]," + bmeta_fact_function(function) + "]"
+fn bmeta_fact_insert(rows: i64, kind: String, record: String, values: String, function: HirFunctionFacts) {
+    let key = bmeta_fact_decl_key(record, kind) catch { return }
+    if key == "" { return }
+    let start = kind.len() + 1
+    let end = key.len() - 65
+    let name = str_slice(key, start, end)
+    let digest = str_slice(key, end + 1, key.len())
+    let row = "[" + bmeta_quote(kind) + "," + bmeta_quote(name) + "," + bmeta_quote(digest) +
+        ",[" + values + "]," + bmeta_fact_function(function) + "]"
     bmeta_insert(rows, row)
 }
 
@@ -865,9 +869,8 @@ fn bmeta_collect_type(st: CompilerState, owner: i64, entry: i64, parameters: i64
         bmeta_insert(structs, record)
     }
     if let Some(cache) = fact_cache {
-        let name = token_text(st, ivec_get(entry, 0))
         let value = bmeta_value_facts(st, cache, ty)
-        bmeta_fact_insert(fact_rows, "type", name, record, bmeta_fact_value(value, false), HirFunctionFacts {})
+        bmeta_fact_insert(fact_rows, "type", record, bmeta_fact_value(value, false), HirFunctionFacts {})
     }
 }
 
@@ -896,12 +899,19 @@ fn bmeta_collect_function(st: CompilerState, owner: i64, functions: i64, methods
         set_pos(st, saved)
         exports = methods
     }
-    let record = bmeta_signature(st, name, signature, flags, parameters, pos, implementation)
+    let mut record = bmeta_signature(st, name, signature, flags, parameters, pos, implementation)
     let trait_ty = if trait_impl == 0 { -1 } else { ivec_get(trait_impl, 1) }
+    if qualified_package(st, token_package(st, pos)) {
+        let trait_field = if trait_ty < 0 { "" } else { ",\"trait\":" + bmeta_quote(bmeta_type(st, trait_ty)) }
+        let method = token_text(st, pos)
+        let symbol = if trait_ty >= 0 { trait_impl_method_name(st, trait_ty, method_owner, method) }
+            else if method_owner >= 0 { method_name(st, method_owner, method) }
+            else { top_level_function_name(st, pos, flags) }
+        record = str_slice(record, 0, str_len(record) - 1) +
+            ",\"symbol\":" + bmeta_quote(symbol) + trait_field + "}"
+    }
+    bmeta_insert(exports, record)
     if let Some(cache) = fact_cache {
-        let stable_name = if trait_ty < 0 { name } else { name + "." + bmeta_type(st, trait_ty) }
-        let contract = if implementation { bmeta_signature(st, name, signature, flags, parameters, pos, false) }
-            else { record }
         let values = svec_new()
         let _result = svec_push(values, bmeta_fact_value(bmeta_value_facts(st, cache, ivec_get(signature, 6)), false))
         let params = ivec_get(signature, 0)
@@ -922,18 +932,7 @@ fn bmeta_collect_function(st: CompilerState, owner: i64, functions: i64, methods
             let edges = st.effect_nodes.index_get(node - 1).cleanup_edges
             if edges != 0 { facts.cleanup.cleanup_edges = Some(edges) }
         }
-        bmeta_fact_insert(fact_rows, "fn", stable_name, contract, bmeta_join(values, ","), facts)
-    }
-    if qualified_package(st, token_package(st, pos)) {
-        let trait_field = if trait_ty < 0 { "" } else { ",\"trait\":" + bmeta_quote(bmeta_type(st, trait_ty)) }
-        let method = token_text(st, pos)
-        let symbol = if trait_ty >= 0 { trait_impl_method_name(st, trait_ty, method_owner, method) }
-            else if method_owner >= 0 { method_name(st, method_owner, method) }
-            else { top_level_function_name(st, pos, flags) }
-        bmeta_insert(exports, str_slice(record, 0, str_len(record) - 1) +
-            ",\"symbol\":" + bmeta_quote(symbol) + trait_field + "}")
-    } else {
-        bmeta_insert(exports, record)
+        bmeta_fact_insert(fact_rows, "fn", record, bmeta_join(values, ","), facts)
     }
     let types = ivec_get(signature, 0)
     let mut i = 0

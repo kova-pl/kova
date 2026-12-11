@@ -213,6 +213,38 @@ class HirFacts7DBmetaTests(unittest.TestCase):
         self.write("provider.bmeta", json.dumps(document))
         self.run_kova("check", consumer)  # v1 summaries remain readable
 
+    def test_fact_identities_must_match_exports_even_with_valid_checksum(self):
+        source = self.write("provider.kova", "package provider\npub fn value() -> i64 { return 1 }\n")
+        document = self.emit(source)
+        source.unlink()
+        consumer = self.write("consumer.kova", "import provider.{value}\nfn main() -> i64 { return 0 }\n")
+        section = document["summary"]["semantic_facts"]
+        originals = section[3]
+        variants = []
+        for spelling in ("value@0x7fff1234abcd", "value.0x7fff1234abcd", "value[init_expr_slot=17]", "private_value"):
+            rows = copy.deepcopy(originals)
+            rows[0][1] = spelling
+            variants.append(rows)
+        rows = copy.deepcopy(originals)
+        rows[0][2] = "0" * 64
+        variants.append(rows)
+        rows = copy.deepcopy(originals)
+        rows[0][3].append(rows[0][3][0])
+        variants.append(rows)
+
+        hashes = self.write("hashes.kova", "import std.crypto.{blake3_hex}\nfn main() -> i64 {\n" + "".join(
+            "    println(blake3_hex(" + json.dumps("kova.semantic-facts.v2\nprovider\n" + section[1] + "\n" +
+                                                  json.dumps(rows, separators=(",", ":"))) + "))\n"
+            for rows in variants) + "    return 0\n}\n")
+        fingerprints = self.run_kova("run", hashes).stdout.splitlines()
+        self.assertEqual(len(fingerprints), len(variants))
+        for rows, fingerprint in zip(variants, fingerprints):
+            with self.subTest(identity=rows[0][:3], values=len(rows[0][3])):
+                section[2:] = [fingerprint, rows]
+                self.write("provider.bmeta", json.dumps(document))
+                result = self.run_kova("check", consumer, "--format=json", status=1)
+                self.assertEqual([item["code"] for item in json.loads(result.stdout)["diagnostics"]], ["KFCT0003"])
+
     def cached_facts(self, cache):
         entries = list((cache / "frontend-v1" / "entries").glob("*/*.json"))
         self.assertTrue(entries, "build did not publish a frontend cache entry")
