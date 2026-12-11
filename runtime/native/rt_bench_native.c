@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include "rt_bench_native.h"
 
 #if defined(__APPLE__)
 #include <malloc/malloc.h>
@@ -95,16 +96,21 @@ uint64_t keel_bench_thread_native_calls(void) {
     return thread_alloc_calls;
 }
 
-int keel_bench_native_dump(FILE* file) {
+void keel_bench_native_snapshot(keel_bench_native_snapshot_t* snapshot) {
     lock();
-    const uint64_t m = malloc_calls, c = calloc_calls, r = realloc_calls, f = free_calls;
-    const uint64_t peak = peak_bytes, live = live_bytes, missing = dropped;
+    *snapshot = (keel_bench_native_snapshot_t){malloc_calls, calloc_calls, realloc_calls, free_calls,
+                                               peak_bytes, live_bytes, dropped};
     unlock();
+}
+
+int keel_bench_native_dump(FILE* file, const keel_bench_native_snapshot_t* snapshot) {
     return fprintf(file, ",\"native_alloc_calls\":%" PRIu64 ",\"native_alloc_bytes\":%" PRIu64
                    ",\"native_malloc_calls\":%" PRIu64 ",\"native_calloc_calls\":%" PRIu64
                    ",\"native_realloc_calls\":%" PRIu64 ",\"native_free_calls\":%" PRIu64
                    ",\"native_alloc_leak_bytes\":%" PRIu64 ",\"native_alloc_dropped\":%" PRIu64,
-                   m + c + r, peak, m, c, r, f, live, missing);
+                   snapshot->malloc_calls + snapshot->calloc_calls + snapshot->realloc_calls,
+                   snapshot->peak_bytes, snapshot->malloc_calls, snapshot->calloc_calls,
+                   snapshot->realloc_calls, snapshot->free_calls, snapshot->live_bytes, snapshot->dropped);
 }
 
 void* BENCH_WRAP(malloc)(size_t size) {

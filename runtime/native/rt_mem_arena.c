@@ -96,11 +96,13 @@ int keel_perf_counters_format_json(const keel_perf_counters_t* snap, char* out, 
 
 #if !defined(__wasm__)
 #include "keel/runtime/rt_debug.h"
+#include "rt_bench_native.h"
 
 // The linker pulls these hooks only for an instrumented benchmark executable.
 #if defined(__APPLE__) || defined(__linux__)
 extern void keel_bench_native_start(void) __attribute__((weak));
-extern int keel_bench_native_dump(FILE* file) __attribute__((weak));
+extern void keel_bench_native_snapshot(keel_bench_native_snapshot_t* snapshot) __attribute__((weak));
+extern int keel_bench_native_dump(FILE* file, const keel_bench_native_snapshot_t* snapshot) __attribute__((weak));
 extern void keel_bench_profile_start(void) __attribute__((weak));
 extern int keel_bench_profile_dump(FILE* file, const keel_debug_image_record_t* image) __attribute__((weak));
 #endif
@@ -192,12 +194,17 @@ int keel_perf_counters_dump_env(void) {
     const int length = keel_perf_counters_format_json(&snap, json, sizeof(json));
     if (length < 0 || (size_t)length >= sizeof(json)) return -1;
 
+#if defined(__APPLE__) || defined(__linux__)
+    keel_bench_native_snapshot_t native_snapshot;
+    if (keel_bench_native_snapshot) keel_bench_native_snapshot(&native_snapshot);
+#endif
     FILE* output = fopen(path, "w");
     if (!output) return -1;
     json[length - 1] = '\0';
     bool ok = fprintf(output, "{\"logical_counters\":%s", json) >= 0;
 #if defined(__APPLE__) || defined(__linux__)
-    if (keel_bench_native_dump) ok &= keel_bench_native_dump(output) >= 0;
+    if (keel_bench_native_snapshot && keel_bench_native_dump)
+        ok &= keel_bench_native_dump(output, &native_snapshot) >= 0;
 #endif
     ok &= fputc('}', output) != EOF;
     ok &= perf_write_image(output);

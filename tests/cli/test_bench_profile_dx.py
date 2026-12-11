@@ -72,14 +72,14 @@ pub fn main() -> i64 { return unsafe { pal_allocations() } }
             (root / "pal.c").write_text(
                 """#include <stdint.h>
 #include <stdlib.h>
-static void *leak;
 int64_t pal_allocations(void) {
     void *buffer = malloc(65536);
-    leak = calloc(2, 32768);
+    void *leak = calloc(2, 32768);
     if (!buffer || !leak) return 1;
     void *larger = realloc(buffer, 131072);
     if (!larger) { free(buffer); return 2; }
     free(larger);
+    free(leak);
     return 0;
 }
 """,
@@ -97,8 +97,7 @@ int64_t pal_allocations(void) {
                 tracked[f"native_{operation}_calls"] for operation in ("malloc", "calloc", "realloc")
             ))
             self.assertGreaterEqual(tracked["native_alloc_bytes"], 196608)
-            self.assertGreaterEqual(tracked["native_alloc_leak_bytes"], 65536)
-            self.assertLess(tracked["native_alloc_leak_bytes"], tracked["native_alloc_bytes"])
+            self.assertEqual(tracked["native_alloc_leak_bytes"], 0)
             self.assertEqual(tracked["native_alloc_dropped"], 0)
 
     def test_profile_metrics_have_symbolized_sites(self):
