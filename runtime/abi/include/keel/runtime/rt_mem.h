@@ -23,6 +23,11 @@ enum { KEEL_CHUNK_FROZEN = 1, KEEL_MEM_POISON_BYTE = 0xdd };
 /* Allocate a nonzero process-wide identity for a resource or claim. */
 uint64_t keel_resource_next_incarnation(void);
 
+/* One-shot ownership claim for a foreign buffer. A zero result indicates
+ * allocation failure. Taking the claim transfers the release obligation. */
+uint64_t kova_external_buffer_claim(void);
+bool kova_external_buffer_take_claim(uint64_t claim);
+
 /* Live foreign registrations keyed by runtime owner and generation. */
 bool keel_foreign_borrow_acquire(uint64_t owner_id, uint64_t owner_gen, uint32_t limit);
 void keel_foreign_borrow_release(uint64_t owner_id, uint64_t owner_gen);

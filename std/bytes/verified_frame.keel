@@ -1,6 +1,12 @@
-//! C3 & C8 Verified Columnar Layout (`StringView16`, `ValidatedFrame`) & `ExternalBufferCapsule` (at-most-once FFI/mmap release).
+//! Verified columnar layout and exactly-once release of imported buffers.
 
 package std.bytes
+
+import std.mem.{BufferBuilder, SharedBuffer}
+import std.text.scan.{byte_at}
+
+extern "C" fn kova_external_buffer_claim() -> u64
+extern "C" fn kova_external_buffer_take_claim(claim: u64) -> bool
 
 pub enum FrameVerifyErr {
     TruncatedHeader,
@@ -8,6 +14,8 @@ pub enum FrameVerifyErr {
     OutOfBoundsColumn,
     MutableExternalMappingForbidden,
     CapsuleAlreadyReleased,
+    InvalidExternalRange,
+    ExternalBufferAllocationFailed,
 }
 
 // German-style 16-byte string view: 4B len + 4B inline prefix + 8B payload/offset token.
@@ -36,7 +44,7 @@ impl StringView16 {
         let lim4 = if n < 4 { n } else { 4 }
         let mut i: i64 = 0
         while i < lim4 {
-            let b = builtin.truncate[u32](str_at(text, i))
+            let b = builtin.truncate[u32](byte_at(text, i))
             p4 = p4 | (b << builtin.truncate[u32](i * 8))
             i += 1
         }
@@ -44,7 +52,7 @@ impl StringView16 {
         if n <= 12 {
             let mut j: i64 = 4
             while j < n {
-                let b8 = builtin.lossy_to[u64](str_at(text, j))
+                let b8 = builtin.lossy_to[u64](byte_at(text, j))
                 tail8 = tail8 | (b8 << builtin.lossy_to[u64]((j - 4) * 8))
                 j += 1
             }
@@ -105,33 +113,84 @@ impl ValidatedFrame {
     }
 }
 
-pub const EXT_CAPSULE_ACTIVE: i32 = 1
-pub const EXT_CAPSULE_RELEASED: i32 = 2
-
-// Single TCB wrapper for Arrow C Stream / sealed read-only mmap buffers (KOV-1138 / E0982).
+// Ownership of an immutable Arrow buffer or sealed read-only mapping.
+@unique
 pub struct ExternalBufferCapsule {
-    pub release_cookie: u64,
-    pub byte_len: usize,
-    pub state: i32,
+    byte_len: usize,
+    base: *const u8,
+    release_cookie: u64,
+    release_callback: fn(u64) -> void,
+    state: u64,
 }
 
 impl ExternalBufferCapsule {
-    pub fn import_immutable(release_cookie: u64, byte_len: usize, is_writable_shared_mmap: bool) -> Result[ExternalBufferCapsule, FrameVerifyErr] {
+    // The FFI adapter supplies a live, initialized immutable range for this
+    // claim. Ownership of the callback obligation transfers on entry, even
+    // when admission fails. The callback must release the range and return.
+    pub fn import_immutable(base: *const u8, byte_len: usize, is_writable_shared_mmap: bool,
+                            release_cookie: u64, release_callback: fn(u64) -> void) -> Result[ExternalBufferCapsule, FrameVerifyErr] {
+        // E0948: a writable shared mmap can change behind immutable readers.
         if is_writable_shared_mmap {
+            release_callback(release_cookie)
             return Err(FrameVerifyErr.MutableExternalMappingForbidden)
         }
+        let address = builtin.addr(base)
+        if (byte_len != 0 && address == 0) || address.checked_add(byte_len).is_none() ||
+            builtin.to[u64](byte_len) > 9223372036854775743 {
+            release_callback(release_cookie)
+            return Err(FrameVerifyErr.InvalidExternalRange)
+        }
+        let state = unsafe { kova_external_buffer_claim() }
+        if state == 0 {
+            release_callback(release_cookie)
+            return Err(FrameVerifyErr.ExternalBufferAllocationFailed)
+        }
         return Ok(ExternalBufferCapsule {
+            base: base,
             release_cookie: release_cookie,
+            release_callback: release_callback,
             byte_len: byte_len,
-            state: EXT_CAPSULE_ACTIVE,
+            state: state,
         })
     }
 
-    pub fn release_once(mut self) -> Result[bool, FrameVerifyErr] {
-        if self.state != EXT_CAPSULE_ACTIVE {
+    pub fn len(self) -> usize { return self.byte_len }
+
+    pub fn release(move self) -> void {
+        let ExternalBufferCapsule { base: _base, byte_len: _len, release_cookie, release_callback, state } = move self
+        assert_msg(unsafe { kova_external_buffer_take_claim(state) }, "E0982: external buffer capsule already released")
+        release_callback(release_cookie)
+    }
+
+    pub fn destroy(move self) -> void {
+        (move self).release()
+    }
+
+    pub fn into_shared_buffer(move self) -> Result[SharedBuffer[u8], FrameVerifyErr] {
+        let ExternalBufferCapsule { base, byte_len, release_cookie, release_callback, state } = move self
+        if !unsafe { kova_external_buffer_take_claim(state) } {
             return Err(FrameVerifyErr.CapsuleAlreadyReleased)
         }
-        self.state = EXT_CAPSULE_RELEASED
-        return Ok(true)
+        defer release_callback(release_cookie)
+
+        // SharedBuffer can thaw its slab into writable storage. Copy into a
+        // normal owned slab before releasing the immutable foreign range.
+        let length = builtin.lossy_to[i64](byte_len)
+        let address = builtin.lossy_to[i64](builtin.addr(base))
+        let mut builder = BufferBuilder[u8].create(state, 0, length, 64) catch {
+            return Err(FrameVerifyErr.ExternalBufferAllocationFailed)
+        }
+        let mut i: i64 = 0
+        while i < length {
+            let byte = unsafe { ptr_load[u8](address, i) }
+            builder.write_next(byte) catch {
+                (move builder).destroy()
+                return Err(FrameVerifyErr.ExternalBufferAllocationFailed)
+            }
+            i += 1
+        }
+        let block = (move builder).finish() catch { return Err(FrameVerifyErr.ExternalBufferAllocationFailed) }
+        let shared = (move block).freeze() catch { return Err(FrameVerifyErr.ExternalBufferAllocationFailed) }
+        return Ok(move shared)
     }
 }

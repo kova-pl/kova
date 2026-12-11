@@ -43,9 +43,34 @@ def test_rule_cards(kova):
     assert json.loads(kova.run("explain", "--diagnostic", "E0980", status=1).stdout)["error"] == "unknown diagnostic code"
 
 
+def test_capsule_moves(kova):
+    prefix = "import std.bytes.verified_frame.{ExternalBufferCapsule}\n"
+    lost = kova.source("lost_capsule.keel", prefix + """
+fn lose(move cap: ExternalBufferCapsule) {}
+""")
+    copied = kova.source("copied_capsule.keel", prefix + """
+fn copy(move cap: ExternalBufferCapsule) {
+    let duplicate = cap
+    cap.destroy()
+    duplicate.destroy()
+}
+""")
+    for source, code in ((lost, "E0709"), (copied, "E0713")):
+        errors = kova.diagnostics(source)
+        assert any(d["code"] == code for d in errors), errors
+
+    cleanup = kova.source("deferred_capsule.keel", prefix + """
+fn cleanup(move cap: ExternalBufferCapsule) {
+    defer cap.destroy()
+}
+""")
+    kova.run("check", cleanup)
+
+
 if __name__ == "__main__":
     with TemporaryDirectory() as directory:
         compiler = Compiler(Path(sys.argv[1]).resolve(), Path(directory))
         test_d3_repairs(compiler)
         test_rule_cards(compiler)
+        test_capsule_moves(compiler)
     print("C8 D3 diagnostic CLI tests passed")
