@@ -5,7 +5,7 @@
 #include "rt_sched_sync_internal.h"
 
 #if defined(__linux__)
-#include "../obs/flight_recorder.h"
+#include "flight_recorder.h"
 #pragma weak keel_obs_flight_lock_wait
 #pragma weak keel_obs_flight_lock_tracking
 #pragma weak keel_obs_flight_comutex

@@ -18,7 +18,7 @@
 
 #if !defined(__wasm__) && !defined(KEEL_WASM_MINIMAL)
 #if defined(__linux__)
-#include "../obs/flight_recorder.h"
+#include "flight_recorder.h"
 #endif
 
 static KEEL_THREAD_LOCAL keel_task_causal_slot_t thread_causal;

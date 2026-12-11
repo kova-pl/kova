@@ -672,7 +672,7 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
         if(arch STREQUAL "wasip2")
             keel_compile_wasm_objects(objects "${triple}" "${directory}"
                 SOURCES runtime/native/rt_wasip2.c ${_keel_wasm_crypto_sources} runtime/native/rt_crypto_provider.c
-                EXTRA_DEPENDS runtime/native/rt_wasm_math.c runtime/obs/log_export.h ${_keel_wasm_crypto_headers})
+                EXTRA_DEPENDS runtime/native/rt_wasm_math.c runtime/native/log_export.h ${_keel_wasm_crypto_headers})
             keel_add_wasm_archive(wasip2 ${objects})
             continue()
         endif()

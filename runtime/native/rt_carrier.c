@@ -8,9 +8,9 @@
 #include "rt_sched_sync_internal.h"
 #include "rt_task_local_internal.h"
 #include "rt_stackless_internal.h"
-#include "../obs/carrier_heartbeat.h"
-#include "../obs/task_envelope.h"
-#include "../obs/log_export.h"
+#include "carrier_heartbeat.h"
+#include "task_envelope.h"
+#include "log_export.h"
 #if !defined(KEEL_WASM_MINIMAL)
 #include "keel/runtime/rt_debug.h"
 #endif
@@ -33,7 +33,7 @@
 
 #if defined(__linux__)
 #define KEEL_FLIGHT_TASK_CAUSAL
-#include "../obs/flight_recorder.inc"
+#include "flight_recorder.inc"
 #undef KEEL_FLIGHT_TASK_CAUSAL
 
 void keel_obs_record_process_fatal(uint32_t trap_kind, uint64_t task_id) {
@@ -1513,4 +1513,4 @@ keel_carrier_phase_t keel_carrier_waker_phase(keel_carrier_waker_t waker) {
     return phase;
 }
 
-#include "../obs/log_export.inc"
+#include "log_export.inc"

@@ -40,8 +40,8 @@ void keel_obs_windows_stop(keel_obs_stub_t *stub);
 #include <sys/wait.h>
 #endif
 #if defined(__linux__)
-#include "../obs/flight_recorder.h"
-#include "../obs/log_export.h"
+#include "flight_recorder.h"
+#include "log_export.h"
 #include <stdio.h>
 #endif
 #include <unistd.h>
@@ -600,7 +600,7 @@ int keel_obs_serve_once(keel_obs_stub_t *stub) {
 #pragma weak keel_obs_shm_oob_read_ro
 #pragma weak keel_obs_shm_oob_close
 #pragma weak keel_err_breadcrumbs_record_cold
-#include "../obs/flight_recorder.inc"
+#include "flight_recorder.inc"
 #else
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((cold, noinline))
