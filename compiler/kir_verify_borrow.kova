@@ -494,25 +494,19 @@ fn kir_verify_borrow_module(st: CompilerState, kir: LkpModule, fallback: String)
     defer lia_suspend_effects_destroy(effects)
     for fnc in kir.functions {
         if fnc.is_extern || !effects.may_suspend.contains(fnc.signature.name) { continue }
-        let nodes = Vec[KirBorrowNode].new()
-        let scoped_values = HashSet[i64].create()
-        let scoped_bindings = HashSet[String].create()
-        defer {
-            for node in nodes {
-                let uses = node.uses
-                let edges = node.next
-                uses.destroy()
-                edges.destroy()
+        let scratch = ArenaMgr.create(9223372036854775807)
+        let location = with (mem: scratch) {
+            let flow = KirBorrowFlow {
+                kir: kir, short: short, may_suspend: effects.may_suspend,
+                nodes: Vec[KirBorrowNode].new(), invoke_targets: invoke_targets,
+                scoped_values: HashSet[i64].create(), scoped_bindings: HashSet[String].create(),
             }
-            nodes.destroy()
-            scoped_values.destroy()
-            scoped_bindings.destroy()
+            kir_borrow_scoped_propagate(flow, fnc)
+            let entry = kir_borrow_block(flow, fnc.body, -1)
+            kir_borrow_live(flow, entry)
         }
-        let flow = KirBorrowFlow { kir: kir, short: short, may_suspend: effects.may_suspend, nodes: nodes,
-            invoke_targets: invoke_targets, scoped_values: scoped_values, scoped_bindings: scoped_bindings }
-        kir_borrow_scoped_propagate(flow, fnc)
-        let entry = kir_borrow_block(flow, fnc.body, -1)
-        if let Some(location) = kir_borrow_live(flow, entry) {
+        scratch.destroy()
+        if let Some(location) = location {
             let mut file = kir.files.get(location.file_id) ?? fallback
             // Ordinary checks do not collect source snapshots. The loader's
             // path map still restores display paths for their virtual KIR.
