@@ -90,6 +90,32 @@ fn main() -> i64 {
         self.assertIn("error[E0202]", tail)
         self.assertIn("fixed array index is out of bounds", tail)
 
+    def test_typed_array_writes_preserve_nested_places(self):
+        source = self.directory / "typed-array-writes.kova"
+        source.write_text(
+            """package frontend_hir_array_writes
+
+struct Row { values: [2]i64 }
+
+fn offset() -> i64 { return 1 }
+
+fn main() -> i64 {
+    let mut rows: [2]Row = [Row { values: [0, 0] }, Row { values: [1, 20] }]
+    rows[offset()].values[1] += 19
+    let bonus = if true {
+        rows[1].values[1] += 1
+        2
+    } else { 0 }
+    return rows[0].values[1] + rows[1].values[1] + bonus - 42
+}
+""",
+            encoding="utf-8",
+        )
+        env = dict(self.env, KEEL_FRONTEND_CACHE="0", KOVA_STAGE_MEM_TRACE="1")
+        trace = self.command(self.compiler, "check", source, env=env, read=True)
+        self.assertIn(f"{TYPED_BODY}main\n", trace)
+        self.command(self.compiler, "run", source, "--sanitize=mem")
+
     def test_typed_conditional_calls_generic_specialization(self):
         source = self.directory / "typed-conditional.kova"
         source.write_text(
