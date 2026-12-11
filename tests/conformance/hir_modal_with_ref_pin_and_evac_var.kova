@@ -1,0 +1,69 @@
+package kova_stage1
+
+import hir_modal
+
+fn modal_diagnostics(hir: HirModule, func: HirFn) -> Vec[HirDiagnostic] {
+    let out = Vec[HirDiagnostic].new()
+    let cfg = hir_build_cfg(hir, func, out)
+    let reachable = hir_verify_cfg(hir, func, cfg, out)
+    hir_verify_modal(hir, func, cfg, reachable, out)
+    return out
+}
+
+fn require_modal_error(out: Vec[HirDiagnostic], code: String, pos: i64) {
+    let mut i = 0
+    while i < out.len() {
+        let issue = out.index_get(i)
+        if issue.code == code && issue.pos == pos {
+            return
+        }
+        i += 1
+    }
+    assert_msg(false, "expected " + code + " at " + i64_text(pos))
+}
+
+fn add_activation(hir: HirModule, body: HirBodyId, kind: i64, handle: HirExprId,
+                  world: HirIslandId, result: HirTypeId, pos: i64) -> HirBodyId {
+    let mut stmt = hir_stmt(kind, pos)
+    stmt.body = hir_add_body(hir)
+    stmt.value = handle
+    stmt.island_id = world
+    stmt.return_type = result
+    let _activation = hir_add_stmt(hir, body, stmt)
+    return stmt.body
+}
+
+fn check_with_ref_pin() {
+    let hir = hir_module("read activation")
+    let unit = hir_add_type(hir.types, hir_type(HIR_TY_VOID, "void"))
+    let integer = hir_add_type(hir.types, hir_type(HIR_TY_I64, "i64"))
+    let mut frozen_ty = hir_type(HIR_TY_FROZEN_ISLAND, "FrozenIsland")
+    frozen_ty.element = integer
+    let frozen = hir_add_type(hir.types, frozen_ty)
+    let world = hir_add_island(hir, HirIsland {
+        parent: HirIslandId { slot: -1 }, mode: HIR_WORLD_FROZEN_RO, span_pos: 1,
+    })
+    let id = hir_add_fn(hir, "check", unit)
+    let func = hir.functions.index_get(id.slot)
+    let binding = hir_add_binding(func, HirBinding {
+        name: "frozen", type_id: frozen, island_id: world, span_pos: 2, is_param: true,
+    })
+    let handle = hir_var(hir, func, binding, 2)
+    let body = add_activation(hir, func.body, HIR_STMT_WITH_REF, handle, world, unit, 3)
+    let _inner = add_activation(hir, body, HIR_STMT_WITH_REF, handle, world, unit, 4)
+
+    let mut moved = hir_expr(HIR_EXPR_MOVE, frozen, 5)
+    moved.operand = handle
+    let mut consume = hir_stmt(HIR_STMT_EXPR, 5)
+    consume.value = hir_add_expr(hir, moved)
+    let _consume = hir_add_stmt(hir, body, consume)
+
+    let out = modal_diagnostics(hir, func)
+    require_modal_error(out, "E0904", 4)
+    require_modal_error(out, "E0904", 5)
+}
+
+fn main() -> i64 {
+    check_with_ref_pin()
+    return 0
+}
