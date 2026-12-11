@@ -1,5 +1,6 @@
 import hashlib
 import http.server
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -94,10 +95,37 @@ class FetchSeedsTests(unittest.TestCase):
         (self.assets / "kova_rt_seed.bc").write_bytes(b"bad")
         self.run_fetch("--seed-dir", str(self.assets), "--verify-only", ok=False)
 
+    def test_renamed_manifest_assets_are_returned(self):
+        for old, new in (("stage1_seed.kir", "renamed.kir"), ("stage1_seed.bc", "renamed.bc")):
+            (self.assets / old).rename(self.assets / new)
+            self.manifest.write_text(self.manifest.read_text().replace(old, new))
+        (self.assets / "stage1_seed.bc").write_bytes(b"stale")
+        paths = json.loads(self.run_fetch("--seed-dir", str(self.assets), "--format", "json").stdout)
+        self.assertEqual(paths, {"bitcode": str((self.assets / "renamed.bc").resolve()),
+                                 "kir": str((self.assets / "renamed.kir").resolve())})
+
+    def test_verify_file_snapshot_rejects_tampering(self):
+        source = self.assets / "stage1_seed.bc"
+        snapshot = self.root / "build" / "verified.bc"
+        self.run_fetch("--verify-file", str(source), "--output", str(snapshot))
+        self.assertEqual(snapshot.read_bytes(), self.data["stage1_seed.bc"])
+        source.write_bytes(b"x" * len(self.data["stage1_seed.bc"]))
+        self.assertIn("verification failed", self.run_fetch(
+            "--verify-file", str(source), "--output", str(snapshot), ok=False).stderr)
+        self.assertFalse(snapshot.exists())
+        self.run_fetch("--verify-file", str(source), ok=False)
+
     def test_actual_manifest_matches_tracked_seeds(self):
-        command = [sys.executable, str(SCRIPT), "--manifest", str(ROOT / "bootstrap/SEED_MANIFEST.txt")]
-        if (ROOT / "bootstrap/stage1_seed.bc").is_file() and (ROOT / "bootstrap/stage1_seed.kir").is_file():
-            command += ["--seed-dir", str(ROOT / "bootstrap"), "--verify-only"]
+        sys.path.insert(0, str(ROOT / "scripts"))
+        self.addCleanup(sys.path.remove, str(ROOT / "scripts"))
+        from fetch_bootstrap_seeds import manifest_fields, seed_specs
+        manifest = ROOT / "bootstrap/SEED_MANIFEST.txt"
+        fields = manifest_fields(manifest)
+        specs = seed_specs(fields)
+        if not all((manifest.parent / name).is_file() for name, _, _ in specs):
+            self.skipTest("tracked seed assets are absent")
+        command = [sys.executable, str(SCRIPT), "--manifest", str(manifest),
+                   "--seed-dir", str(manifest.parent), "--verify-only"]
         result = subprocess.run(command, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
 

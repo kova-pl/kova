@@ -2,9 +2,11 @@
 """Resolve and verify the pinned bootstrap seeds, downloading them if necessary."""
 import argparse
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sys
 import tempfile
 from urllib.parse import quote
@@ -118,9 +120,36 @@ def main():
     parser.add_argument("--manifest", type=Path, default=ROOT / "bootstrap" / "SEED_MANIFEST.txt")
     parser.add_argument("--seed-dir", type=Path, help="verify and use this offline directory")
     parser.add_argument("--verify-only", action="store_true", help="do not download seeds")
+    parser.add_argument("--format", choices=("directory", "json"), default="directory")
+    parser.add_argument("--verify-file", type=Path, help="verify this bitcode file against the manifest")
+    parser.add_argument("--output", type=Path, help="copy bitcode to this path and verify the copy")
     args = parser.parse_args()
     try:
-        print(resolve(args.manifest, args.seed_dir, args.verify_only))
+        if args.verify_file:
+            fields = manifest_fields(args.manifest)
+            seed_specs(fields)  # Validate all manifest metadata first.
+            source = args.verify_file
+            if args.output:
+                args.output.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(source, args.output)
+                source = args.output
+            try:
+                verify(source, int(fields["bitcode_bytes"]), fields["bitcode_sha256"])
+            except (OSError, ValueError):
+                if args.output:
+                    args.output.unlink(missing_ok=True)
+                raise
+            print(source)
+        else:
+            if args.output:
+                raise ValueError("--output requires --verify-file")
+            directory = resolve(args.manifest, args.seed_dir, args.verify_only)
+            if args.format == "json":
+                fields = manifest_fields(args.manifest)
+                print(json.dumps({"bitcode": str(directory / fields["bitcode_file"]),
+                                  "kir": str(directory / fields["seed_file"])}))
+            else:
+                print(directory)
     except (OSError, ValueError, KeyError) as error:
         print(f"bootstrap seed error: {error}", file=sys.stderr)
         return 1
