@@ -59,17 +59,12 @@ def main():
             stage_std_source(path, destination)
     (args.destination / "std" / mem).write_text(strip_doc_hidden(compatible), encoding="utf-8")
 
-    link_source(args.source / "core", args.destination / "core")
+    # The compiler canonicalizes source paths to verify that bundled modules
+    # belong to the selected distribution. Keep their sources inside it.
+    shutil.copytree(args.source / "core", args.destination / "core")
     # The seed and the prebuilt Stage-0 authorize atomic intrinsics in rt.atomic.
     staged_rt = args.destination / "runtime"
-    staged_rt.mkdir()
-    for source in (args.source / "runtime").iterdir():
-        if source.name == "sync":
-            # The bootstrap compiler resolves real paths for bundled effect
-            # checks. Keep the wait implementation under the staged root.
-            shutil.copytree(source, staged_rt / source.name)
-        elif source.name != "atomic.kova":
-            link_source(source, staged_rt / source.name)
+    shutil.copytree(args.source / "runtime", staged_rt)
     atomic = (args.source / "core" / "atomic.kova").read_text(encoding="utf-8")
     # Older bootstrap compilers classify unannotated foreign atomics as I/O.
     # This compatibility annotation is confined to the generated Stage-0 copy;

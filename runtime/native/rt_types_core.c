@@ -269,6 +269,12 @@ KEEL_WASM_ABI bool keel_str_value_try_copy(keel_str_t* out, const uint8_t* data,
     return ok;
 }
 
+KEEL_WASM_ABI keel_str_snapshot_t keel_str_copy_snapshot(const uint8_t* data, size_t len, int64_t oom_status) {
+    keel_str_snapshot_t result;
+    result.status = keel_str_value_try_copy(&result.text, data, len, false) ? 0 : oom_status;
+    return result;
+}
+
 KEEL_WASM_ABI void keel_str_value_copy(keel_str_t* out, const uint8_t* data, size_t len, uint32_t require_backing) {
     if (!keel_str_value_try_copy(out, data, len, require_backing)) {
         keel_trap(KEEL_RT_TRAP_TEXT("string allocation failed"));

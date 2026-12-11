@@ -72,6 +72,12 @@ void keel_copy_bytes(void* dst, const void* src, size_t len);
 void keel_str_value_concat(keel_str_t* out, const keel_str_t* a, const keel_str_t* b);
 /* Copies a validated byte span and returns false on allocation failure. */
 bool keel_str_value_try_copy(keel_str_t* out, const uint8_t* data, size_t len, uint32_t require_backing);
+typedef struct {
+    keel_str_t text;
+    int64_t status;
+} keel_str_snapshot_t;
+/* Copies a validated byte span and reports allocation failure with oom_status. */
+keel_str_snapshot_t keel_str_copy_snapshot(const uint8_t* data, size_t len, int64_t oom_status);
 void keel_str_value_copy(keel_str_t* out, const uint8_t* data, size_t len, uint32_t require_backing);
 void keel_str_value_evacuate(keel_str_t* out, const keel_str_t* s);
 int64_t keel_str_value_byte_len(const keel_str_t* s);
