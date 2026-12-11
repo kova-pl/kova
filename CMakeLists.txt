@@ -2713,6 +2713,11 @@ add_test(NAME kova_rt_pure_types_ab_parity
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/conformance/rt_pure_types_ab_parity.kova")
 set_tests_properties(kova_rt_pure_types_ab_parity PROPERTIES TIMEOUT 120)
 
+add_test(NAME kova_rt_core_replay_conformance
+    COMMAND "${_keel_public_exe}" run --release
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/rfc6_p0_dst_shrink.kova")
+set_tests_properties(kova_rt_core_replay_conformance PROPERTIES TIMEOUT 120)
+
 foreach(_fixture IN ITEMS wa55_pos_comptime_bitwise wb56_pos_comptime_composites)
     keel_source_path(_test_source "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/${_fixture}")
     add_test(NAME kova_${_fixture} COMMAND "${_keel_public_exe}" run
