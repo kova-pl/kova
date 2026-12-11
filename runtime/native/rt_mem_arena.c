@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #endif
 #include "rt_mem_internal.h"
+#include "rt_mem_handle.h"
 
 static KEEL_RT_ATOMIC(uint64_t) last_resource_incarnation;
 
@@ -32,6 +33,14 @@ KEEL_WASM_ABI uint64_t keel_resource_next_incarnation(void) {
 
 #include <inttypes.h>
 #include <stdio.h>
+
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#endif
+#if defined(__APPLE__) || defined(__linux__)
+#include <dlfcn.h>
+#include <sys/resource.h>
+#endif
 
 #if defined(__linux__)
 #include <errno.h>
@@ -1255,6 +1264,115 @@ KEEL_WASM_ABI keel_chunk_mgr_stats_t keel_chunk_mgr_stats(const keel_chunk_mgr_t
 }
 
 #if defined(KEEL_NATIVE_ARENA_OBS)
+typedef struct {
+    uint64_t bytes;
+    size_t chunks;
+    size_t largest;
+} stage_mem_site_t;
+
+static uint64_t stage_mem_rss(void) {
+#if defined(__APPLE__)
+    mach_task_basic_info_data_t info;
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&info, &count) == KERN_SUCCESS)
+        return info.resident_size;
+#elif defined(__linux__)
+    FILE* statm = fopen("/proc/self/statm", "r");
+    long pages = 0, resident = 0;
+    if (statm) {
+        if (fscanf(statm, "%ld %ld", &pages, &resident) != 2) resident = 0;
+        fclose(statm);
+    }
+    long page_size = sysconf(_SC_PAGESIZE);
+    if (resident > 0 && page_size > 0) return (uint64_t)resident * (uint64_t)page_size;
+#endif
+    return 0;
+}
+
+static uint64_t stage_mem_peak_rss(void) {
+#if defined(__APPLE__) || defined(__linux__)
+    struct rusage usage;
+    if (getrusage(RUSAGE_SELF, &usage) == 0) {
+#if defined(__APPLE__)
+        return (uint64_t)usage.ru_maxrss;
+#else
+        return (uint64_t)usage.ru_maxrss * 1024;
+#endif
+    }
+#endif
+    return 0;
+}
+
+static uint64_t stage_mem_census(const chunk_chain_t* chain, stage_mem_site_t* sites) {
+    uint64_t total = 0;
+    for (const chunk_record_t* entry = chain->first; entry; entry = entry->arena_next) {
+        const arena_chunk_header_t* header = entry->base;
+        size_t used = (size_t)header->header.used_bytes;
+        size_t bytes = ALIGN_TO(used, KEEL_CHUNK_SIZE);
+        total += bytes;
+        stage_mem_site_t* site = &sites[header->birth.pc_stack_id];
+        site->bytes += bytes;
+        ++site->chunks;
+        if (entry->kind == CHUNK_ARENA_LARGE) {
+            size_t payload = used - header->header.arena_first_offset;
+            if (payload > site->largest) site->largest = payload;
+        }
+    }
+    return total;
+}
+
+static void stage_mem_show_site(const char* phase, unsigned id, stage_mem_site_t site) {
+    fprintf(stderr, "kova stage memory site: %s chunk_bytes=%" PRIu64
+            " chunks=%zu largest_large_bump_bytes=%zu stack=", phase, site.bytes, site.chunks, site.largest);
+    uint64_t pcs[KEEL_MEM_PC_DEPTH];
+    if (keel_mem_pc_lookup(id, pcs)) {
+        for (unsigned i = 0; i < KEEL_MEM_PC_DEPTH && pcs[i]; ++i) {
+#if defined(__APPLE__) || defined(__linux__)
+            Dl_info symbol;
+            if (dladdr((const void*)(uintptr_t)(pcs[i] - 1), &symbol) && symbol.dli_sname) {
+                fprintf(stderr, "%s ", symbol.dli_sname);
+                continue;
+            }
+#endif
+            fprintf(stderr, "0x%" PRIx64 " ", pcs[i]);
+        }
+    } else {
+        fputs(id == 0 ? "unattributed" : "census-overflow", stderr);
+    }
+    fputc('\n', stderr);
+}
+
+void keel_stage_mem_trace(const char* phase) {
+    keel_mem_set_obs_mode(KEEL_MEM_CENSUS);
+    const uint64_t rss = stage_mem_rss();
+    const uint64_t peak_rss = stage_mem_peak_rss();
+    stage_mem_site_t sites[KEEL_MEM_PC_OVERFLOW + 1] = {0};
+    int64_t used = 0, allocations = 0;
+    uint64_t chunks = 0;
+    arena_mgr_t* mgr = keel_mem_current();
+    if (mgr && !keel_mem_handle_is_custom(mgr)) {
+        arena_lease_t* lease = &mgr->lease;
+        enum arena_state state = admit_manager(mgr);
+        if (state == ARENA_PRIVATE_BUSY || state == ARENA_SHARED_BUSY) {
+            used = lease->stats.used_bytes;
+            allocations = lease->stats.live_objects;
+            chunks = stage_mem_census(&lease->available, sites) + stage_mem_census(&lease->oversized, sites);
+        }
+        keel_mem_leave_arena(lease, state);
+    }
+    fprintf(stderr, "kova stage memory: %s rss_bytes=%" PRIu64 " peak_rss_bytes=%" PRIu64
+            " arena_used_bytes=%" PRId64 " arena_chunk_bytes=%" PRIu64 " arena_allocations=%" PRId64 "\n",
+            phase, rss, peak_rss, used, chunks, allocations);
+    for (unsigned shown = 0; shown < 5; ++shown) {
+        unsigned top = 0;
+        for (unsigned i = 1; i <= KEEL_MEM_PC_OVERFLOW; ++i)
+            if (sites[i].bytes > sites[top].bytes) top = i;
+        if (!sites[top].bytes) break;
+        stage_mem_show_site(phase, top, sites[top]);
+        sites[top].bytes = 0;
+    }
+}
+
 /* Both gate retries pass through the same three internal allocation frames. */
 enum { ARENA_PC_SKIP = 3 };
 #if !defined(__APPLE__) && !defined(_WIN32) && !defined(__GLIBC__)

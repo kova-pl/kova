@@ -57,6 +57,12 @@ def main():
         if source.name != "atomic.kova":
             link_source(source, staged_rt / source.name)
     atomic = (args.source / "core" / "atomic.kova").read_text(encoding="utf-8")
+    # Older bootstrap compilers classify unannotated foreign atomics as I/O.
+    # This compatibility annotation is confined to the generated Stage-0 copy;
+    # the current compiler models these intrinsics as non-I/O without claiming
+    # their memory operations are pure.
+    atomic = atomic.replace('extern "C" fn __kovar_llvm_atomic_',
+                            '@pure\nextern "C" fn __kovar_llvm_atomic_')
     (staged_rt / "atomic.kova").write_text(
         atomic.replace("package core.atomic", "package rt.atomic"), encoding="utf-8",
     )
