@@ -1,9 +1,10 @@
-"""LLVM in-memory module coverage for optimized scalar PIR and self-hosting."""
+"""Exercise LLVM in-memory module emission and self-hosting."""
 
 import hashlib
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import tempfile
@@ -40,7 +41,9 @@ def native_triple():
 
 class LlvmZeroLlBootstrap(CompilerTest):
     def setUp(self):
-        self.trace = dict(self.env, KOVA_LLVM_IR_TRACE="1", KEEL_FRONTEND_CACHE="0", KEEL_CGU_CACHE="0")
+        self.trace = dict(
+            self.env, KOVA_LLVM_IR_TRACE="1", KEEL_FRONTEND_CACHE="0", KEEL_CGU_CACHE="0", KEEL_CGU_COUNT="1",
+        )
         self.source = self.directory / "scalar.kova"
         self.source.write_text("""\
 package llvm_zero_ll
@@ -51,6 +54,10 @@ pub fn fold(value: u64, mask: u64) -> u64 { return (value & mask) ^ 42 }
 @export("test_signed_min")
 pub fn signed_min() -> i64 { return -9223372036854775808 }
 """, encoding="utf-8")
+
+    def assert_in_memory(self, log, cgus=1):
+        inputs = [line for line in log.splitlines() if line.startswith("kova llvm input: ")]
+        self.assertEqual(inputs, [PIR_MODULE] * cgus)
 
     def test_release_native_link_builds_a_module_in_memory(self):
         source = self.directory / "main.kova"
@@ -141,6 +148,71 @@ int main(void) {
         self.assertIn("ret i64 -9223372036854775808", ir)
         self.assertIn("keel.abi.fingerprint", ir)
 
+    def test_five_target_by_value_aggregate_abi(self):
+        source = self.directory / "aggregate.kova"
+        source.write_text("""\
+package llvm_zero_ll_aggregate
+
+@repr(.c)
+pub struct Wide { a: i64, b: i64, c: i64 }
+
+@export("test_relay_wide")
+pub fn relay_wide(value: Wide) -> Wide { return value }
+""", encoding="utf-8")
+        for triple, _, _, _ in TARGETS:
+            with self.subTest(triple=triple):
+                ir = self.command(
+                    self.compiler, "check", source, "--emit-llvm", "-O0", f"--target={triple}",
+                    env=self.trace, read=True,
+                )
+                signature = re.search(r'(?m)^define [^\n]*@"?test_relay_wide"?\([^\n]*', ir)
+                self.assertIsNotNone(signature, ir)
+                self.assertIn("ptr sret(", signature[0])
+                byval = triple in ("x86_64-unknown-linux-gnu", "wasm32-unknown-unknown")
+                self.assertEqual("ptr byval(" in signature[0], byval, signature[0])
+                self.assert_in_memory(ir)
+
+    def test_stackless_coroutine_runs_in_release(self):
+        source = self.coroutine_source()
+        output = self.directory / ("stackless.exe" if os.name == "nt" else "stackless")
+        log = self.command(
+            self.compiler, "build", source, "--release", "--coro-mode=stackless", "-o", output,
+            env=self.trace, read=True,
+        )
+        self.assertEqual(self.command(output, read=True).splitlines(), ["cleanup", "cleanup"])
+        self.assert_in_memory(log)
+
+    def coroutine_source(self):
+        fixture = ROOT / "tests/conformance/coro_dual_entry.kova"
+        source = self.directory / "stackless.kova"
+        source.write_text(fixture.read_text(encoding="utf-8").replace("@inline(never)\n", ""), encoding="utf-8")
+        return source
+
+    def test_stackless_coroutine_resume_and_destroy_are_sanitized(self):
+        source = self.coroutine_source()
+        for sanitizer, prefix in (("address", "asan"), ("thread", "tsan")):
+            with self.subTest(sanitizer=sanitizer):
+                ir = self.command(
+                    self.compiler, "check", source, "--emit-llvm", "-O2", "--coro-mode=stackless",
+                    f"--sanitize={sanitizer}", env=self.trace, read=True,
+                )
+                for part in ("resume", "destroy"):
+                    body = re.search(rf"(?ms)^define [^\n]*@keel_fn_shared\.sl\.{part}\([^\n]*\n(.*?)^}}", ir)
+                    self.assertIsNotNone(body, f"missing coroutine {part} function")
+                    self.assertIn(f"__{prefix}_", body[1])
+                self.assert_in_memory(ir)
+
+    def test_release_wasm_executable_builds_a_module_in_memory(self):
+        source = self.directory / "wasm_main.kova"
+        source.write_text("fn main() -> i64 { return 42 }\n", encoding="utf-8")
+        output = self.directory / "executable.wasm"
+        log = self.command(
+            self.compiler, "build", source, "--release", "--target=wasm32-unknown-unknown", "-o", output,
+            env=self.trace, read=True,
+        )
+        self.assertEqual(output.read_bytes()[:8], b"\0asm\x01\0\0\0")
+        self.assert_in_memory(log)
+
     def test_stage_two_and_three_are_byte_identical(self):
         response = self.compiler.parent / "keel_backend_libs.rsp"
         self.assertTrue(response.is_file(), f"missing self-link response file {response}")
@@ -149,10 +221,11 @@ int main(void) {
         scratch = tempfile.TemporaryDirectory(prefix="llvm-bootstrap-", dir=self.compiler.parent)
         self.addCleanup(scratch.cleanup)
         work = Path(scratch.name)
+        cgu_count = 4
         env = dict(
             self.trace, KEEL_BACKEND_RSP=str(response), KEEL_INSTALLED_ROOT=str(ROOT),
             KOVA_STD_DIR=str(ROOT / "std"), KEEL_STD_DIR=str(ROOT / "std"), KEEL_KEEP_SELF_LINK_ARCHIVE="1",
-            KEEL_CGU_COUNT="4", KEEL_CGU_JOBS="1", TMPDIR=str(work),
+            KEEL_CGU_COUNT=str(cgu_count), KEEL_CGU_JOBS="1", TMPDIR=str(work),
         )
         source = Path("compiler/kova_s1.kova")
         binary = work / ("kova.exe" if os.name == "nt" else "kova")
@@ -174,12 +247,15 @@ int main(void) {
             for artifact in (binary, archive, kir):
                 with artifact.open("rb") as file:
                     digests[artifact.name] = hashlib.file_digest(file, "sha256").hexdigest()
-            return digests
+            return digests, log.read_text(errors="replace")
 
-        stage2 = build(self.compiler, "stage2")
+        stage2, stage2_log = build(self.compiler, "stage2")
         shutil.copy2(binary, intermediate)
-        stage3 = build(intermediate, "stage3")
+        stage3, stage3_log = build(intermediate, "stage3")
         self.assertEqual(stage2, stage3)
+        for stage, log in (("stage2", stage2_log), ("stage3", stage3_log)):
+            with self.subTest(stage=stage):
+                self.assert_in_memory(log, cgus=cgu_count)
 
 
 if __name__ == "__main__":
