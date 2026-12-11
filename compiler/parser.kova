@@ -19,6 +19,7 @@ import value_equality
 import move_flow
 import kinds.{TOK_DERIVE_TYPE, TOK_LBRACE, TOK_DOT, AGG_ENUM}
 import hir_frontend
+import hir_contracts
 import hir_kir
 import evacuation
 import patterns
@@ -1463,7 +1464,8 @@ fn parse_call(st: CompilerState, pos: i64, name: String, type_args: i64, importe
         let ty = var_type(st, binding)
         return parse_indirect_call(st, pos, ty, hir_frontend_binding(st, binding, ty))
     }
-    if str_eq(name, "__keel_invariant_check") { return parse_invariant_check(st, pos) }
+    if name == "old" && read_state_cell(st.contract_context) != 0 { return parse_contract_old(st, pos) }
+    if name == "__keel_invariant_check" { return parse_invariant_check(st, pos) }
     if str_eq(name, "sizeof") {
         return parse_sizeof(st, pos, type_args)
     }
@@ -4202,6 +4204,7 @@ fn parse_stmt_with_policy(st: CompilerState, allow_tail: bool) -> String {
     let saved: i64 = read_state_cell(st.policy_scope)
     let first = cur_pos(st)
     write_state_cell(st.policy_scope, annotation_scope(st, first, saved))
+    hir_contracts_check(st, first, TY_VOID, true)
     let value: String = parse_annotated_stmt(st, allow_tail)
     record_lint_policy_range(st, first, cur_pos(st))
     write_state_cell(st.policy_scope, saved)
@@ -5394,6 +5397,7 @@ fn emit_declaration(mut st: CompilerState, declaration: i64, cgu_bodies: BmetaBo
             }
             parameter_index += 1
         }
+        hir_contracts_check(st, subject, ret_ty, false)
         let direct_candidate = st.hir_frontend_bodies.is_some() && !captured_body && !sdk_import
         if direct_candidate { st.hir_frontend_capture = hir_frontend_begin() }
         let tail: String = parse_block_impl(st, ret_ty != 3, true, false)
@@ -5410,20 +5414,9 @@ fn emit_declaration(mut st: CompilerState, declaration: i64, cgu_bodies: BmetaBo
             let value = coerce_value(st, cur_pos(st) - 1, ret_ty, tail, "function body")
             hir_frontend_statement(st, "RET", "ret", " " + value, "", "", "", "", value)
         }
-        if let Some(capture) = st.hir_frontend_capture {
+        if st.hir_frontend_capture.is_some() {
             hir_frontend_finish(st, kir_name, ret_ty, body_start_line)
-            let expressions = capture.expressions
-            let arguments = capture.arguments
-            let statements = capture.statements
-            let inline = capture.inline_statements
-            let blocks = capture.inline_blocks
-            let matches = capture.match_arms
-            expressions.destroy()
-            arguments.destroy()
-            statements.destroy()
-            inline.destroy()
-            blocks.destroy()
-            matches.destroy()
+            hir_frontend_destroy(st.hir_frontend_capture)
             st.hir_frontend_capture = None
         }
         if captured_body {
@@ -5619,20 +5612,23 @@ fn parse_template(st: CompilerState) -> String {
 }
 
 fn parse_invariant_check(st: CompilerState, pos: i64) -> String {
-    let origin: i64 = annotation_small_integer(st, cur_pos(st))
-    let _integer: bool = expect_kind(st, 2, "an invariant source location")
-    let _comma: bool = expect_kind(st, 44, "`,` before invariant condition")
-    let previous: i64 = read_state_cell(st.diagnostic_context)
-    let previous_origin: i64 = read_state_cell(st.diagnostic_origin)
-    write_state_cell(st.diagnostic_context, 2)
-    write_state_cell(st.diagnostic_origin, origin)
-    let value: String = parse_expected(st, 2)
-    let _check: bool = require_type(st, pos, 2, get_last_ty(st), "invariant")
-    let _close: bool = expect_kind(st, 41, "`)` after invariant condition")
-    write_state_cell(st.diagnostic_context, previous)
-    write_state_cell(st.diagnostic_origin, previous_origin)
-    set_last_ty(st, 2)
-    return value
+    let index = annotation_small_integer(st, cur_pos(st))
+    let _integer = expect_kind(st, 2, "an invariant index")
+    let _close = expect_kind(st, 41, "`)` after invariant index")
+    let binding = lookup_var(st, "self")
+    let owner = current_function_owner(st)
+    let declaration = ivec_get(aggregate_entry(st, owner), 0)
+    let records = annotations_at(st, declaration - 1)
+    let entry = ivec_get(records, index)
+    if binding < 0 || var_type(st, binding) != owner || entry == 0 ||
+        annotation_name(entry) != "invariant" || !source_has_extension(svec_get(st.tok_files, pos), " (derived " + recipe_type_name(st, owner) + ")") {
+        report_error_at(st, pos, "E0821", "invalid generated invariant reference")
+        set_last_ty(st, -1)
+        return "(bool 0)"
+    }
+    let value = hir_contract_expression(st, entry, TY_VOID)
+    set_last_ty(st, TY_BOOL)
+    return if value != "" { value } else { "(bool 0)" }
 }
 
 fn parse_meta_descriptor_member(st: CompilerState, pos: i64, index: i64, member: String) -> String {

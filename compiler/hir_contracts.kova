@@ -1,0 +1,144 @@
+package kova_stage1
+
+import annotations
+import hir_frontend
+import kinds
+import runtime_abi
+import state
+
+// The verifier's existing labeled string clauses have their own expression
+// language. Unlabeled clauses use the source frontend and its type system.
+fn hir_contract_legacy(st: CompilerState, entry: i64) -> bool {
+    let first = ivec_get(entry, 1)
+    return ivec_get(entry, 2) == first + 3 && token_text(st, first) == "expr" &&
+        ivec_get(st.tok_kinds, first + 1) == TOK_COLON && ivec_get(st.tok_kinds, first + 2) == TOK_STR
+}
+
+fn hir_contract_syntax(st: CompilerState, entry: i64) -> bool {
+    let first = ivec_get(entry, 1)
+    let end = ivec_get(entry, 2)
+    if first >= end {
+        report_error_at(st, ivec_get(entry, 0), "E0891", "contract requires a boolean expression")
+        return false
+    }
+    for pos in first..end {
+        let kind = ivec_get(st.tok_kinds, pos)
+        let word = if kind == TOK_IDENT { token_text(st, pos) } else { "" }
+        if kind == TOK_LBRACE || kind == TOK_RBRACE || kind == TOK_SEMI || kind == TOK_AT ||
+            kind == TOK_EQ || kind == TOK_PLUS_EQ || kind == TOK_MINUS_EQ ||
+            (kind >= TOK_MUL_EQ && kind <= TOK_SHR_EQ) ||
+            kind == TOK_QUESTION || kind == TOK_QUESTION_QUESTION ||
+            word == "while" || word == "for" || word == "loop" || word == "let" ||
+            word == "return" || word == "break" || word == "continue" || word == "defer" ||
+            word == "errdefer" || word == "move" || word == "mut" || word == "comptime" ||
+            word == "with" || word == "__keel_invariant_check" || word == "context" || word == "unsafe" || kind == TOK_TEMPLATE_START {
+            report_error_at(st, pos, "E0891", "contract requires a pure expression")
+            return false
+        }
+    }
+    return true
+}
+
+fn hir_contract_check_call(st: CompilerState, pos: i64, id: i64) {
+    let flags = ivec_get(st.fn_flags, id)
+    if id < 0 || is_extern_c(flags) || !has_decl_flag(flags, 32) ||
+        has_decl_flag(flags, DECL_IO) || has_decl_flag(flags, DECL_EFFECTS_OF) {
+        report_error_at(st, pos, "E0988", "contract can only call stateless @pure functions")
+        return
+    }
+    let params = fn_param_types(st, id)
+    for i in 0..ivec_len(params) {
+        if ivec_get(ivec_get(st.fn_param_mut, id), i) != 0 || ivec_get(ivec_get(st.fn_moves, id), i) != 0 {
+            report_error_at(st, pos, "E0988", "contract calls cannot mutate or consume arguments")
+            return
+        }
+    }
+}
+
+fn hir_contract_expression(mut st: CompilerState, entry: i64, return_type: i64) -> String {
+    if !hir_contract_syntax(st, entry) { return "" }
+    let first = ivec_get(entry, 1)
+    let end = ivec_get(entry, 2)
+    let name = annotation_name(entry)
+    let pos = ivec_get(entry, 0)
+    let saved = cur_pos(st)
+    let vars = var_count(st)
+    let result = name == "ensures" && return_type != TY_VOID
+    if result && lookup_var(st, "result") >= 0 {
+        report_error_at(st, pos, "E0891", "parameter shadows the postcondition binding `result`")
+        return ""
+    }
+    let capture = hir_frontend_begin()
+    if capture.is_none() {
+        report_error_at(st, pos, "E0891", "cannot allocate typed contract expression")
+        return ""
+    }
+    let previous = read_state_cell(st.contract_context)
+    let flow = read_state_cell(st.move_flow)
+    let effects = read_state_cell(st.effect_scope)
+    let old_exit = block_exits(st)
+    let previous_ty = get_last_ty(st)
+    write_state_cell(st.move_flow, 0)
+    write_state_cell(st.effect_scope, 0)
+    write_state_cell(st.contract_context, if name == "ensures" { 2 } else { 1 })
+    defer {
+        write_state_cell(st.contract_context, previous)
+        write_state_cell(st.move_flow, flow)
+        write_state_cell(st.effect_scope, effects)
+        set_block_exit(st, old_exit)
+        set_last_ty(st, previous_ty)
+        restore_vars(st, vars)
+        set_pos(st, saved)
+    }
+    if result {
+        let _binding = reg_named_var(st, pos, "result", return_type, 0)
+    }
+    st.hir_frontend_capture = capture
+    defer hir_frontend_destroy(capture)
+    set_pos(st, first)
+    let before = error_count(st)
+    let value = parse_expected(st, TY_BOOL)
+    if error_count(st) != before { return "" }
+    if cur_pos(st) != end || get_last_ty(st) != TY_BOOL {
+        report_error_at(st, first, "E0891", "@" + name + " requires one boolean expression")
+        return ""
+    }
+    let Some(typed) = capture else { return "" }
+    let root = hir_frontend_find(typed, value) ?? -1
+    if root < 0 {
+        report_error_at(st, first, "E0891", "unsupported expression in @" + name + " contract")
+        return ""
+    }
+    if read_state_cell(st.analysis_site_index) != 0 { let _saved = st.checked_contracts.insert(pos, value) }
+    return value
+}
+
+fn hir_contracts_check(st: CompilerState, subject: i64, return_type: i64, statement: bool) {
+    let records = annotations_at(st, subject)
+    for i in 0..ivec_len(records) {
+        let entry = ivec_get(records, i)
+        let name = annotation_name(entry)
+        if !hir_contract_annotation(name) || hir_contract_legacy(st, entry) { continue }
+        if statement && token_text(st, subject) != "while" && token_text(st, subject) != "for" {
+            report_error_at(st, ivec_get(entry, 0), "E0891", "a statement invariant must annotate a loop")
+            continue
+        }
+        let _value = hir_contract_expression(st, entry, return_type)
+    }
+}
+
+fn parse_contract_old(st: CompilerState, pos: i64) -> String {
+    if read_state_cell(st.contract_context) != 2 {
+        report_error_at(st, pos, "E0891", "`old(...)` requires an ensures clause and cannot be nested")
+    }
+    let saved = read_state_cell(st.contract_context)
+    write_state_cell(st.contract_context, 1)
+    let binding = lookup_var(st, "result")
+    let vars = var_count(st)
+    if binding >= 0 { restore_vars(st, binding) }
+    let value = parse_expected(st, -1)
+    restore_vars(st, vars)
+    write_state_cell(st.contract_context, saved)
+    let _close = expect_kind(st, TOK_RPAREN, "`)` after old expression")
+    return hir_frontend_unary(st, "(old " + value + ")", get_last_ty(st), "old", value)
+}
