@@ -424,6 +424,7 @@ keel_trap_action_t keel_rt_evaluate_trap(const char* kind, const char* msg) {
     return KEEL_TRAP_ISOLATE_TASK;
 }
 
+#if !defined(KOVA_RT_PURE_CORE)
 void keel_manual_clock_init(keel_manual_clock_t* clk, int64_t start_ns) {
     memset(clk, 0, sizeof(*clk));
     clk->now_ns = start_ns;
@@ -492,6 +493,7 @@ size_t keel_manual_clock_advance(keel_manual_clock_t* clk, int64_t delta_ns) {
     clk->advancing = false;
     return fired;
 }
+#endif
 
 void keel_test_domain_init(keel_test_domain_t* td, uint64_t seed) {
 #if !defined(KEEL_WASM_MINIMAL)
@@ -500,7 +502,7 @@ void keel_test_domain_init(keel_test_domain_t* td, uint64_t seed) {
     memset(td, 0, sizeof(*td));
     td->seed = seed;
     td->rng_state = seed ? seed : 0x9e3779b97f4a7c15ULL;
-    keel_manual_clock_init(&td->clock, 0);
+    td->clock.next_timer_id = 1;
     keel_domain_boot(&td->domain, seed ? seed : 1, 0, seed);
 }
 
@@ -1089,6 +1091,7 @@ void keel_std_test_domain_stop_tracking(void) {
     keel_alloc_track_disable();
 }
 
+#if !defined(KOVA_RT_PURE_CORE)
 int64_t keel_std_test_domain_clock(int64_t domain) {
     keel_test_domain_t* td = (keel_test_domain_t*)(intptr_t)domain;
     return td ? (int64_t)(intptr_t)&td->clock : 0;
@@ -1124,6 +1127,7 @@ uint64_t keel_std_test_domain_clock_schedule_callback(int64_t clock, int64_t del
 int32_t keel_std_test_domain_clock_cancel(int64_t clock, uint64_t timer) {
     return keel_manual_clock_cancel((keel_manual_clock_t*)(intptr_t)clock, timer);
 }
+#endif
 #endif
 
 int64_t keel_black_box_i64(int64_t v) {

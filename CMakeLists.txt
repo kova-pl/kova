@@ -608,6 +608,7 @@ if(KOVA_RT_PURE_CORE)
     endif()
     set(_kova_native_core_roots
         "${CMAKE_CURRENT_SOURCE_DIR}/runtime/core/budget.kova"
+        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/core/clock.kova"
         "${CMAKE_CURRENT_SOURCE_DIR}/runtime/core/sim.kova")
 endif()
 if(KOVA_RT_PURE_TYPES)
