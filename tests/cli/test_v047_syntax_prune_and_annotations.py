@@ -93,6 +93,36 @@ class SyntaxPruneAndAnnotationsTests(unittest.TestCase):
         migration, = [item for item in entries if item.get("code") == "E0920"]
         self.assertEqual(migration["hint"], "remove `@inline`")
 
+    def test_external_metadata_preserves_record_alignment(self):
+        compiler = Path(os.environ.get("KOVA_BIN", ROOT / "build/kova")).resolve()
+        with tempfile.TemporaryDirectory(prefix="kova-aligned-metadata-") as directory:
+            root = Path(directory)
+            (root / "external.bmeta").write_text(json.dumps({
+                "version": 1,
+                "summary": {
+                    "package": "external",
+                    "structs": [{
+                        "name": "Aligned",
+                        "repr": "c",
+                        "align": 64,
+                        "pub_fields": [{"name": "value", "type": "i64"}],
+                    }],
+                },
+            }), encoding="utf-8")
+            source = root / "application.kova"
+            source.write_text("""\
+import external.{Aligned}
+fn main() -> i64 {
+    assert_eq(sizeof[Aligned](), 64)
+    return 0
+}
+""", encoding="utf-8")
+            result = subprocess.run(
+                [compiler, "run", source], cwd=root,
+                capture_output=True, text=True, timeout=60,
+            )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_mut_parameter_hint_and_both_repairs(self):
         source = """\
 fn invoke(callback: fn(mut i64) -> i64) -> i64 {
