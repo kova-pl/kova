@@ -18,7 +18,7 @@ MAGIC = "KOVA-QUERY-1"
 PRIVATE_NAME = re.compile(r"\b__\w*")
 TOKEN = re.compile(
     r"(?P<attribute>@[A-Za-z_]\w*)"
-    r"|(?:(?P<public>\bpub\s+))?(?:(?P<foreign>\bextern\s+))?"
+    r"|(?P<visibility>\bpub\s+(?:extern\s+)?|\bextern\s+(?:pub\s+)?)?"
     r"\b(?P<kind>fn|const|struct|enum|trait|type)\s+(?P<name>[A-Za-z_]\w*)"
     r"|\bimpl\b|[^\s]"
 )
@@ -189,13 +189,15 @@ def scan_exports(source, masked):
         elif match["kind"] and visible_scope:
             kind, name = match["kind"], match["name"]
             owner = scopes[-1] if scopes else ""
-            if not owner and (internal or match["foreign"]):
+            visibility = (match["visibility"] or "").split()
+            external = "extern" in visibility
+            if not owner and (internal or external):
                 forbidden.add(name)
             end = signature_stop(masked, index)
             signature = compact(source[match.start():end])
             if kind == "const":
                 signature = signature.split("=", 1)[0].rstrip()
-            if (match["public"] and not match["foreign"] and not internal
+            if ("pub" in visibility and not external and not internal
                     and public_text(signature) and (not owner or kind == "fn")):
                 if owner:
                     signature = signature.removeprefix("pub fn ")
@@ -289,7 +291,8 @@ def type_card(symbol, export, members, import_line, example=None, preferred=""):
     }
     order = {name: rank for rank, name in enumerate(PREFERRED_MEMBERS.get(symbol, ()))}
     candidates = sorted(
-        (member for member in members if member != primary and member.name not in CLEANUP),
+        (member for member in members
+         if member != primary and (member.name == preferred or member.name not in CLEANUP)),
         key=lambda member: (member.name != preferred, order.get(member.name, len(order)), member.name),
     )
     for member in candidates[:3]:
@@ -433,7 +436,8 @@ def doc_examples(examples):
             else:
                 example = f"fn query_example_{index}() {{ {example} }}"
             lines.append(example)
-        blocks.append("\n".join("/// " + line for line in [*lines, "```" ]))
+        lines.append("```")
+        blocks.append("\n".join("/// " + line for line in lines))
     return ("\n///\n".join(blocks) + "\n").encode()
 
 
