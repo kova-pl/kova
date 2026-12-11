@@ -298,6 +298,7 @@ class DocToolTests(unittest.TestCase):
             "KEEL_CACHE_DIR": str(cache),
             "KEEL_LOCAL_CACHE_DIR": str(cache),
             "KEEL_GLOBAL_CACHE_DIR": str(cache / "global"),
+            "KOVA_CACHE_GC_INTERVAL_SECONDS": "disabled",
         }
 
     def run_tool(self, *arguments, text=True):

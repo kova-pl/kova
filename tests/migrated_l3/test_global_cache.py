@@ -231,6 +231,7 @@ class GlobalCacheCase(unittest.TestCase):
             "KEEL_CGU_CACHE": "1",
             "KEEL_CORO_MODE": "stackful",
             "KOVA_CACHE_DIR": "",
+            "KOVA_CACHE_GC_INTERVAL_SECONDS": "disabled",
             "KEEL_CACHE_DIR": "",
             "KEEL_GLOBAL_CACHE_DIR": str(self.cache),
             "KEEL_LOCAL_CACHE_DIR": str(self.work / "local-cache"),

@@ -87,6 +87,7 @@ class Case(unittest.TestCase):
             "KEEL_GLOBAL_CACHE_DIR": str(self.work / "global-cache"),
             "KEEL_LOCAL_CACHE_DIR": str(self.work / "local-cache"),
             "KEEL_GLOBAL_CACHE": "1",
+            "KOVA_CACHE_GC_INTERVAL_SECONDS": "disabled",
             "PYTHONDONTWRITEBYTECODE": "1",
             "HOME": str(self.work / "home"),
             "XDG_CACHE_HOME": str(self.work / "home" / ".cache"),

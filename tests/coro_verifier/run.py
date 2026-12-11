@@ -98,6 +98,7 @@ def cached_callee(compiler, work, env, opt, scalar_view):
     leaf.write_text(prefix + "{}\n", encoding="utf-8")
     env = dict(env, KEEL_CACHE_ACCEL="1", KEEL_FRONTEND_CACHE="1", KEEL_NOOP_FASTPATH="0",
                KEEL_NO_CACHE="0", KEEL_VERIFY_MIDEND="0", KEEL_DEBUG_FRONTEND="1",
+               KOVA_CACHE_GC_INTERVAL_SECONDS="disabled",
                KEEL_GLOBAL_CACHE_DIR=str(work / "frontend-cache"))
     exe = work / ("cached.exe" if os.name == "nt" else "cached")
     args = (compiler, "build", project, f"-O{opt}", "-o", exe)

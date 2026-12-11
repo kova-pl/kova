@@ -33,6 +33,7 @@ class BmetaCguEarlyCutoffTest(unittest.TestCase):
             "KOVA_STD_DIR": str(ROOT / "std"),
             "KOVA_CACHE_DIR": str(self.cache),
             "KOVA_CACHE_TRACE": "1",
+            "KOVA_CACHE_GC_INTERVAL_SECONDS": "disabled",
             "KEEL_NOOP_FASTPATH": "0",
             "KEEL_NO_CACHE": "0",
             "KEEL_FRONTEND_CACHE": "1",
