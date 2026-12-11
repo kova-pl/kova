@@ -71,7 +71,7 @@ import build_fetch
 import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.mem.{ArenaMgr}
-import std.text.{find_byte_offset, split_vec}
+import std.text.{contains, find_byte_offset, split_vec}
 import kova_s1_frontend
 
 fn stage1_verify_lowering(opts: CliOptions, testing: bool) -> bool {
@@ -518,7 +518,8 @@ fn stage1_emit_native_object(opts: CliOptions, backend: LilBackend, kir: String,
     let status = host_kir_status(lil_backend_emit_native_object(backend, kir, output, LilBackendOptions {
         libc_mode: opts.libc_mode,
         target: opts.target, opt_level: opts.opt_level, verify_llvm: opts.verify_llvm,
-        release_symbols: opts.release_symbols == "line-tables", export_only: opts.export_only,
+        release_symbols: opts.release_symbols == "line-tables", export_only: opts.export_only, sanitizer: opts.object_sanitizer,
+        freestanding_archive: opts.freestanding_archive,
     }))
     if timings != 0 {
         backend_timing_span(opts.build_timings, timings, started)
@@ -575,7 +576,7 @@ fn compile_target_with_backend(command: String, mut opts: CliOptions, project: i
     let input: String = unsafe { host_project_input(project, index) }
     let testing: bool = str_eq(command, "test")
     let library_output: i64 = unsafe { host_project_library_output(project) }
-    if command == "build" && library_output != 1 && !opts.emit_obj && !opts.self_link &&
+    if command == "build" && library_output != 1 && !opts.emit_obj && !opts.self_link && opts.freestanding_archive == "" &&
         opts.wasm_chunks == "single" && !opts.wasm_trace && opts.coro_mode == "auto" &&
         opts.backend == "llvm" && opts.probe == "" && buf_as_str(opts.definitions) == "" {
         let libc = if opts.libc_mode == "" && (opts.shared || library_output == 2) { "gnu" } else { opts.libc_mode }
@@ -584,7 +585,7 @@ fn compile_target_with_backend(command: String, mut opts: CliOptions, project: i
     let release_cgus = command == "build" && (opts.opt_level == 2 || opts.opt_level == 3) &&
         !wasm_target(opts.target) && library_output == 0 && !opts.shared && !opts.self_link && !opts.emit_obj &&
         !opts.emit_llvm && !opts.dump_ir && opts.graph == "" && opts.object_path == ""
-    if wasm_target(opts.target) && library_output != 0 {
+    if wasm_target(opts.target) && library_output != 0 && opts.freestanding_archive == "" {
         cli_error("WebAssembly targets require an executable build")
         return 2
     }
@@ -633,6 +634,13 @@ fn compile_target_with_backend(command: String, mut opts: CliOptions, project: i
     }
     if str_eq(kir, "") { return 1 }
     if opts.syntax_only { return 0 }
+    if contains(kir, "\nATTR fn $tls.") {
+        if opts.backend == "direct-strict" {
+            cli_error("`@thread_local` requires the LLVM backend")
+            return 1
+        }
+        opts.backend = "llvm"
+    }
     // The aggregate caller retries per input if any imported test requires isolation.
     if !todos.is_empty() && driver_env_get(TEST_BATCH_AGGREGATE_ENV) == Some("1") { return 1 }
     // compile_input verifies fresh KIR before stripping location comments.
@@ -692,7 +700,8 @@ fn compile_target_with_backend(command: String, mut opts: CliOptions, project: i
     if inspect_ir {
         let inspected = lil_backend_inspect_kir_target(backend, kir, LilBackendOptions {
             libc_mode: opts.libc_mode,
-            opt_level: opts.opt_level, target: opts.target, wasm_debug: opts.wasm_debug,
+            opt_level: opts.opt_level, target: opts.target, wasm_debug: opts.wasm_debug, sanitizer: opts.object_sanitizer,
+            freestanding_archive: opts.freestanding_archive, inspect_shared: opts.shared || library_output == 2,
         }, LilInspectOptions { emit_llvm: opts.emit_llvm, dump_ir: opts.dump_ir, graph_format: opts.graph }) catch message {
             cli_error(message)
             return 1
@@ -710,7 +719,7 @@ fn compile_target_with_backend(command: String, mut opts: CliOptions, project: i
         let status = stage1_emit_native_object(opts, backend, kir, input, output, inspect_ir, timings)
         return stage1_record_depfile_target(status, opts, output)
     }
-    let archive: bool = library_output == 1 && !opts.shared
+    let archive: bool = (library_output == 1 || opts.freestanding_archive != "") && !opts.shared
     let shared: bool = opts.shared || library_output == 2
     if opts.hotpatch_socket != "" && (archive || shared) {
         cli_error("--hotpatch-sock requires a native executable build")
@@ -742,7 +751,7 @@ fn compile_target_with_backend(command: String, mut opts: CliOptions, project: i
                 if !shared {
                     output = "a.out"
                     if !str_eq(unsafe { host_executable_suffix() }, "") { output = "a.exe" }
-                    if wasm_target(opts.target) { output = "a.wasm" }
+                    if wasm_target(opts.target) { output = if archive { "a.a" } else { "a.wasm" } }
                 }
             } else if unsafe { host_create_output_directory(output) } != 0 {
                 return 1
@@ -823,7 +832,7 @@ fn compile_target_with_backend(command: String, mut opts: CliOptions, project: i
             self_link: opts.self_link, libraries: libraries, verify_llvm: opts.verify_llvm,
             retain_debug_object: !archive && !wasm_target(opts.target) && opts.opt_level == 0,
             release_symbols: opts.release_symbols == "line-tables" && !shared && !archive,
-            wasm_debug: opts.wasm_debug, require_materialization: inspect_ir,
+            wasm_debug: opts.wasm_debug, require_materialization: inspect_ir, freestanding_archive: opts.freestanding_archive,
             global_cache_dir: opts.global_cache_dir,
             release_cgus: release_cgus,
             macho_hotpatch: opts.hotpatch && host_os() == "macos" && host_arch() == "aarch64" &&
@@ -836,6 +845,8 @@ fn compile_target_with_backend(command: String, mut opts: CliOptions, project: i
         } else if opts.verify_perf_lock || !str_eq(opts.obs_anchors, "") {
             unsafe { hcd_observed_build(hcb_hooks(opts.frontend), codegen_project, input, kir, output, object_path, opts.opt_level, libraries,
                 opts.libc_mode, flag(opts.self_link), opts.obs_anchors, flag(opts.verify_perf_lock), flag(str_eq(opts.release_symbols, "line-tables")), snapshot) }
+        } else if opts.freestanding_archive != "" {
+            host_kir_status(lil_backend_link_wasm_archive(backend, kir, output, options))
         } else if wasm_target(opts.target) {
             host_kir_status(lil_backend_link_wasm_kir_ex(backend, kir, output, options, false))
         } else {

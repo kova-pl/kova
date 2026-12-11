@@ -508,6 +508,21 @@ fn lil_call_runtime(b: LilBody, name: String, at: i64) -> Result[LilValue, Strin
     return Ok(lil_void())
 }
 
+fn lil_thread_local_address(b: LilBody, f: LilFunction) -> Result[LilValue, String] {
+    let m = b.module
+    let global = lil_tls_global(f)
+    if m.options.target.kind != 1 { return Ok(LilValue { ty: f.ty, ir: global }) }
+    let intrinsic = "llvm.threadlocal.address.p0"
+    try lil_declare(m, intrinsic, "ptr", "ptr", "")
+    let address = lil_value(b, f.ty, "call ptr @" + intrinsic + "(ptr " + global + ")")
+    if f.tls_destructor != "-" {
+        let destructor = m.symbols.get(f.tls_destructor) ?? { return Err("unknown thread-local destructor") }
+        try lil_declare(m, "keel_tls_register", "void", "ptr, ptr", "")
+        lil_instruction(b, "call void @keel_tls_register(ptr " + address.ir + ", ptr " + lil_symbol(destructor.symbol) + ")")
+    }
+    return Ok(address)
+}
+
 fn lil_direct_call(b: LilBody, at: i64, musttail: bool) -> Result[LilValue, String] {
     return lil_direct_call_into(b, at, musttail, "")
 }
@@ -516,6 +531,7 @@ fn lil_direct_call_into(b: LilBody, at: i64, musttail: bool, dps_dest: String) -
     let m = b.module
     let name = try lil_word(m, at, 0)
     let f = m.symbols.get(name) ?? { return lil_call_runtime(b, name, at) }
+    if f.tls_destructor != "" { return lil_thread_local_address(b, f) }
     if str_starts_with(name, "$scoped_mut.address.") {
         let place = try lil_place(b, try lil_required(m, at, 1))
         if f.ty != "ptr_mut:" + place.ty { return Err("scoped mutable callback address type mismatch") }

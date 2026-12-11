@@ -147,6 +147,12 @@ typedef struct keel_llvm_bridge_link_options {
  * write_archive requires at least one member. The archive is deterministic,
  * has a symbol table, and uses the format indicated by its first member.
  */
+enum {
+    KEEL_LLVM_BRIDGE_SANITIZER_NONE = 0,
+    KEEL_LLVM_BRIDGE_SANITIZER_ADDRESS = 1,
+    KEEL_LLVM_BRIDGE_SANITIZER_THREAD = 2
+};
+
 #ifndef KEEL_LLVM_BRIDGE_USE_STUBS
 /* Executables using object emission or linking must dispatch
  * "__internal_llvm_worker <request>" to this function and return its exit code.
@@ -183,6 +189,9 @@ keel_llvm_bridge_status keel_llvm_bridge_cgu_load_portable_bitcode(
     keel_llvm_bridge_cgu *cgu, const char *path, keel_llvm_bridge_error *error);
 keel_llvm_bridge_status keel_llvm_bridge_cgu_optimize(
     keel_llvm_bridge_cgu *cgu, uint32_t opt_level, keel_llvm_bridge_error *error);
+keel_llvm_bridge_status keel_llvm_bridge_cgu_optimize_sanitized(
+    keel_llvm_bridge_cgu *cgu, uint32_t opt_level, uint32_t sanitizer,
+    keel_llvm_bridge_error *error);
 keel_llvm_bridge_status keel_llvm_bridge_cgu_run_coroutine_passes(
     keel_llvm_bridge_cgu *cgu, keel_llvm_bridge_error *error);
 keel_llvm_bridge_status keel_llvm_bridge_cgu_emit_ir(
@@ -315,6 +324,14 @@ static inline keel_llvm_bridge_status keel_llvm_bridge_cgu_optimize(
     (void)cgu;
     (void)opt_level;
     return keel_llvm_bridge_stub_error(error);
+}
+
+static inline keel_llvm_bridge_status keel_llvm_bridge_cgu_optimize_sanitized(
+    keel_llvm_bridge_cgu *cgu, uint32_t opt_level, uint32_t sanitizer,
+    keel_llvm_bridge_error *error)
+{
+    (void)sanitizer;
+    return keel_llvm_bridge_cgu_optimize(cgu, opt_level, error);
 }
 
 static inline keel_llvm_bridge_status keel_llvm_bridge_cgu_run_coroutine_passes(

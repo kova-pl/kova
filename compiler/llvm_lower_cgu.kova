@@ -64,7 +64,7 @@ struct LilBridgeTargetInfo { triple: *mut u8, layout: *mut u8 }
 extern "C" fn keel_llvm_bridge_cgu_create(options: *mut LilBridgeCguOptions, out: *mut usize, error: *mut u8) -> i32
 extern "C" fn keel_llvm_bridge_cgu_get_target_info(cgu: *mut void, out: *mut LilBridgeTargetInfo, error: *mut u8) -> i32
 extern "C" fn keel_llvm_bridge_cgu_load_ir(cgu: *mut void, ir: *mut u8, count: usize, error: *mut u8) -> i32
-extern "C" fn keel_llvm_bridge_cgu_optimize(cgu: *mut void, opt: u32, error: *mut u8) -> i32
+extern "C" fn keel_llvm_bridge_cgu_optimize_sanitized(cgu: *mut void, opt: u32, sanitizer: u32, error: *mut u8) -> i32
 extern "C" fn keel_llvm_bridge_cgu_emit_ir(cgu: *mut void, path: *mut u8, error: *mut u8) -> i32
 extern "C" fn keel_llvm_bridge_cgu_emit_object(cgu: *mut void, output: *mut u8, dwo: *mut u8, error: *mut u8) -> i32
 extern "C" fn keel_llvm_bridge_cgu_destroy(cgu: *mut void)
@@ -171,15 +171,18 @@ fn lil_cgu_parse(cgu: LilCgu, ll: String) -> Result[void, String] {
     return lil_bridge_check(status, cgu.error, "load LLVM IR")
 }
 
-fn lil_cgu_optimize(cgu: LilCgu, opt: i64) -> Result[void, String] {
+fn lil_cgu_optimize(cgu: LilCgu, opt: i64, sanitizer: u32) -> Result[void, String] {
     let level = if opt >= 4 { 2 } else { opt }
-    let status = unsafe { keel_llvm_bridge_cgu_optimize(cgu.handle, builtin.lossy_to[u32](level), cgu.error.as_mut_ptr()) }
+    let status = unsafe { keel_llvm_bridge_cgu_optimize_sanitized(cgu.handle, builtin.lossy_to[u32](level), sanitizer,
+                                                                cgu.error.as_mut_ptr()) }
     return lil_bridge_check(status, cgu.error, "optimize LLVM IR")
 }
 
-fn lil_cgu_load(cgu: LilCgu, ll: String, opt: i64) -> Result[void, String] {
+fn lil_cgu_load(cgu: LilCgu, ll: String, options: LilBackendOptions) -> Result[void, String] {
     try lil_cgu_parse(cgu, ll)
-    if opt > 0 || contains(ll, " presplitcoroutine") { try lil_cgu_optimize(cgu, opt) }
+    if options.sanitizer != 0 || options.opt_level > 0 || contains(ll, " presplitcoroutine") {
+        try lil_cgu_optimize(cgu, options.opt_level, options.sanitizer)
+    }
     return Ok(void)
 }
 
@@ -221,8 +224,8 @@ fn lil_bench_profile(options: LilBackendOptions) -> bool {
 }
 
 fn lil_lower_options(options: LilBackendOptions, target: LilTarget, entry: bool) -> LilLowerOptions {
-    return LilLowerOptions { target: target, entry: entry, optimized: options.opt_level > 0,
-        export_only: options.export_only,
+    return LilLowerOptions { target: target, entry: entry && options.freestanding_archive == "", optimized: options.opt_level > 0,
+        export_only: options.export_only, freestanding_archive: options.freestanding_archive,
         bench_profile: lil_bench_profile(options),
         size_level: options.opt_level,
         line_tables: options.split_dwarf_name != "" ||
@@ -266,7 +269,7 @@ fn lil_emit_object(backend: LilBackend, cgu: LilCgu, options: LilBackendOptions,
     }
     let start = lil_now()
     defer lil_tick(backend, 2, start)
-    if optimize { try lil_cgu_optimize(cgu, options.opt_level) }
+    if optimize || options.sanitizer != 0 { try lil_cgu_optimize(cgu, options.opt_level, options.sanitizer) }
     return lil_emit_loaded_object(cgu, options, object, storage)
 }
 

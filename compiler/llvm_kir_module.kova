@@ -65,15 +65,31 @@ fn lkp_fn_attr(p: LkpParser, c: LkpCursor, name: String, attr: String) -> Result
     let id = p.functions.get(name) ?? -1
     if id < 0 { return Err(lkp_error(c, "unknown function " + name)) }
     let mut f = p.module.functions.index_get(id)
-    if attr == "inlinehint" || attr == "alwaysinline" || attr == "noinline" {
+    if attr == "no_sanitize" || attr == "inlinehint" || attr == "alwaysinline" || attr == "noinline" {
         if f.inline_mode != "" { return Err(lkp_error(c, "conflicting inline attributes")) }
-        f.inline_mode = attr
+        f.inline_mode = if attr == "no_sanitize" { "noinline" } else { attr }
     } else if attr == "hot" || attr == "cold" {
         if f.temperature != "" { return Err(lkp_error(c, "conflicting temperature attributes")) }
         f.temperature = attr
     } else if attr == "may_suspend" || attr == "no_suspend" {
         if f.suspension != "" { return Err(lkp_error(c, "duplicate suspension contract " + name)) }
         f.suspension = attr
+    } else if attr == "thread_local" {
+        let pointer = lkp_type(p, f.signature.result)
+        if !f.is_extern || !starts_with(name, "$tls.") || !f.signature.params.is_empty() ||
+            (pointer.kind != "ptr" && pointer.kind != "ptr_mut") {
+            return Err(lkp_error(c, "invalid thread-local declaration"))
+        }
+        let destructor = try lkp_word(c, "")
+        if destructor != "-" {
+            let dtor_id = p.functions.get(destructor) ?? { return Err(lkp_error(c, "unknown TLS destructor")) }
+            let dtor = p.module.functions.index_get(dtor_id)
+            if dtor.is_extern || dtor.signature.params.len() != 1 ||
+                dtor.signature.params.index_get(0).type_id != f.signature.result ||
+                lkp_type(p, dtor.signature.result).kind != "void" {
+                return Err(lkp_error(c, "invalid TLS destructor signature"))
+            }
+        }
     } else if attr == "borrow_mut_self" {
         if f.is_extern || f.borrow_mut_self || f.export_symbol != "" || f.signature.params.is_empty() ||
             lkp_type(p, f.signature.params.index_get(0).type_id).kind != "struct" {

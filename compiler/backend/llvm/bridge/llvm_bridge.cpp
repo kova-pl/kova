@@ -46,6 +46,8 @@
 #include <llvm/Transforms/Coroutines/CoroEarly.h>
 #include <llvm/Transforms/Coroutines/CoroElide.h>
 #include <llvm/Transforms/Coroutines/CoroSplit.h>
+#include <llvm/Transforms/Instrumentation/AddressSanitizer.h>
+#include <llvm/Transforms/Instrumentation/ThreadSanitizer.h>
 #include <llvm/Transforms/IPO/GlobalDCE.h>
 #include <llvm/Transforms/IPO/ThinLTOBitcodeWriter.h>
 #include <llvm/Transforms/Utils/AssignGUID.h>
@@ -739,7 +741,16 @@ void add_coroutine_passes(llvm::ModulePassManager& pipeline) {
     pipeline.addPass(llvm::CoroCleanupPass());
 }
 
-void optimize_module(keel_llvm_bridge_cgu& cgu, llvm::OptimizationLevel level) {
+void optimize_module(keel_llvm_bridge_cgu& cgu, llvm::OptimizationLevel level, uint32_t sanitizer) {
+    if (sanitizer != KEEL_LLVM_BRIDGE_SANITIZER_NONE) {
+        const auto attribute = sanitizer == KEEL_LLVM_BRIDGE_SANITIZER_ADDRESS
+            ? llvm::Attribute::SanitizeAddress : llvm::Attribute::SanitizeThread;
+        for (auto& function : *cgu.module) {
+            if (!function.isDeclaration() &&
+                !function.hasFnAttribute(llvm::Attribute::DisableSanitizerInstrumentation))
+                function.addFnAttr(attribute);
+        }
+    }
     llvm::PassBuilder builder(cgu.machine.get());
     llvm::ModulePassManager pipeline;
 
@@ -752,6 +763,13 @@ void optimize_module(keel_llvm_bridge_cgu& cgu, llvm::OptimizationLevel level) {
         add_coroutine_passes(pipeline);
     }
     pipeline.addPass(builder.buildPerModuleDefaultPipeline(level));
+    // CoroSplit carries the attributes into the outlined functions.
+    if (sanitizer == KEEL_LLVM_BRIDGE_SANITIZER_ADDRESS)
+        pipeline.addPass(llvm::AddressSanitizerPass(llvm::AddressSanitizerOptions{}));
+    if (sanitizer == KEEL_LLVM_BRIDGE_SANITIZER_THREAD) {
+        pipeline.addPass(llvm::ModuleThreadSanitizerPass());
+        pipeline.addPass(llvm::createModuleToFunctionPassAdaptor(llvm::ThreadSanitizerPass()));
+    }
     run_pipeline(*cgu.module, builder, pipeline);
 }
 
@@ -1004,6 +1022,11 @@ Status keel_llvm_bridge_cgu_load_portable_bitcode(keel_llvm_bridge_cgu* cgu, con
 }
 
 Status keel_llvm_bridge_cgu_optimize(keel_llvm_bridge_cgu* cgu, uint32_t opt_level, Error* error) {
+    return keel_llvm_bridge_cgu_optimize_sanitized(cgu, opt_level, KEEL_LLVM_BRIDGE_SANITIZER_NONE, error);
+}
+
+Status keel_llvm_bridge_cgu_optimize_sanitized(
+    keel_llvm_bridge_cgu* cgu, uint32_t opt_level, uint32_t sanitizer, Error* error) {
     return call_bridge(error, [&]() -> Status {
         constexpr llvm::OptimizationLevel levels[] = {
             llvm::OptimizationLevel::O0, llvm::OptimizationLevel::O1,
@@ -1011,11 +1034,13 @@ Status keel_llvm_bridge_cgu_optimize(keel_llvm_bridge_cgu* cgu, uint32_t opt_lev
         };
         if (!cgu || opt_level > 3)
             return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "optimize requires a CGU and a level from 0 to 3");
+        if (sanitizer > KEEL_LLVM_BRIDGE_SANITIZER_THREAD)
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "unknown LLVM sanitizer");
         if (cgu->state != State::Loaded)
             return fail(error, KEEL_LLVM_BRIDGE_INVALID_STATE, "optimize requires a freshly loaded CGU");
         cgu->state = State::Finished;
         run_with_worker_stack([&] {
-            optimize_module(*cgu, levels[opt_level]);
+            optimize_module(*cgu, levels[opt_level], sanitizer);
             return KEEL_LLVM_BRIDGE_OK;
         });
         if (!cgu->llvm_error.empty())

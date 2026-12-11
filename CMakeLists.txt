@@ -849,6 +849,7 @@ add_library(keel_rt_sys_objects OBJECT
     runtime/native/rt_io.c
     runtime/native/rt_net_public.c
     runtime/native/rt_tls_dyn.c
+    runtime/native/kova_pal_tls.c
     runtime/native/rt_http_tls.c
     runtime/native/rt_fs.c
     runtime/native/rt_host_os.c
@@ -2166,72 +2167,36 @@ foreach(source IN LISTS _kova_rt_sources)
 endforeach()
 file(CONFIGURE OUTPUT "${_kova_rt_source_manifest}" CONTENT "@_kova_rt_inputs@" @ONLY NEWLINE_STYLE UNIX)
 
-# The seed and Stage-1 link native archives. Compile the freestanding GC
-# pack after Stage-1 exists so the runtime packs do not feed back into bootstrap.
-if(KOVA_RT_PURE_TYPES)
-    set(_kova_wasm_emit "${CMAKE_CURRENT_BINARY_DIR}/emit_pure_runtime_wasm.cmake")
-    file(CONFIGURE OUTPUT "${_kova_wasm_emit}" CONTENT [=[
-execute_process(
-    COMMAND "${compiler}" check "${source}" "--target=${triple}" --opt=z --emit-llvm
-    OUTPUT_VARIABLE ir COMMAND_ERROR_IS_FATAL ANY)
-string(REGEX REPLACE "(^|\n)define ([^\n]+) @(\"?keel_fn_)" "\\1define internal \\2 @\\3" ir "${ir}")
-string(REGEX REPLACE " \"wasm-export-name\"=\"[^\"]+\"" "" ir "${ir}")
-if(NOT layered)
-    string(REGEX REPLACE "(^|\n)define ([^\n]+) @(keel_[a-z0-9_]+)" "\\1define hidden \\2 @\\3" ir "${ir}")
-    string(REPLACE "define hidden internal " "define internal " ir "${ir}")
-endif()
-file(WRITE "${output}" "${ir}")
-]=] @ONLY)
-endif()
+# The seed and Stage-1 link native archives. Compile the freestanding Wasm
+# packs after Stage-1 exists so the packs do not feed back into bootstrap.
 if(NOT KEEL_PREBUILT_RUNTIME_DIR)
+    set(_kova_wasm_pieces "${_kova_rt_gc_exports}")
+    if(KOVA_RT_PURE_TYPES)
+        list(APPEND _kova_wasm_pieces "${_kova_pure_micro}" "${_kova_pure_collections}"
+             "${_kova_pure_bytes}" "${_kova_pure_json}")
+    endif()
     foreach(arch IN ITEMS wasm32 wasm64)
         if(NOT KEEL_HAS_RUNTIME_${arch})
             continue()
         endif()
-        set(triple "${arch}-unknown-unknown")
         foreach(variant IN ITEMS standalone pic)
             set(directory "${CMAKE_CURRENT_BINARY_DIR}/${arch}/${variant}")
-            set(layered OFF)
-            set(flags)
+            set(archive_mode standalone)
             if(variant STREQUAL "pic")
-                set(layered ON)
-                set(flags -fPIC)
+                set(archive_mode layered)
             endif()
-            add_custom_command(OUTPUT "${directory}/gc_exports.o"
-                COMMAND "${CMAKE_COMMAND}" -E make_directory "${directory}"
-                COMMAND ${_keel_stage1_bootstrap_env} "${CMAKE_COMMAND}"
-                    "-Dcompiler=${_keel_stage1_exe}"
-                    "-Dsource=${_kova_rt_gc_exports}"
-                    "-Dtriple=${triple}" "-Dlayered=${layered}"
-                    "-Doutput=${directory}/gc_exports.ll"
-                    -P "${CMAKE_CURRENT_SOURCE_DIR}/runtime/mem/emit_gc_wasm_ir.cmake"
-                COMMAND "${KEEL_WASM_CLANG}" "--target=${triple}" -Oz -ffreestanding
-                    -mbulk-memory -msign-ext -mnontrapping-fptoint ${flags}
-                    -c "${directory}/gc_exports.ll" -o "${directory}/gc_exports.o"
-                DEPENDS "${_keel_stage1_exe}" "${_keel_backend_rsp}" ${_keel_stage1_dll} ${_kova_rt_sources}
-                    "${_kova_rt_source_manifest}" runtime/mem/emit_gc_wasm_ir.cmake
-                BYPRODUCTS "${directory}/gc_exports.ll"
-                WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-                VERBATIM)
-            if(KOVA_RT_PURE_TYPES)
-                foreach(piece IN ITEMS "${_kova_pure_micro}" "${_kova_pure_collections}"
-                                       "${_kova_pure_bytes}" "${_kova_pure_json}")
-                    get_filename_component(stem "${piece}" NAME_WE)
-                    set(ir "${directory}/${stem}.ll")
-                    add_custom_command(OUTPUT "${directory}/${stem}.o"
-                        COMMAND "${CMAKE_COMMAND}" -E make_directory "${directory}"
-                        COMMAND ${_keel_stage1_bootstrap_env} "${CMAKE_COMMAND}"
-                            "-Dcompiler=${_keel_stage1_exe}" "-Dsource=${piece}"
-                            "-Dtriple=${triple}" "-Dlayered=${layered}" "-Doutput=${ir}"
-                            -P "${_kova_wasm_emit}"
-                        COMMAND "${KEEL_WASM_CLANG}" "--target=${triple}" -Oz -ffreestanding
-                            -mbulk-memory -msign-ext -mnontrapping-fptoint ${flags}
-                            -c "${ir}" -o "${directory}/${stem}.o"
-                        DEPENDS "${_keel_stage1_exe}" "${piece}" ${_kova_rt_sources} "${_kova_wasm_emit}"
-                        BYPRODUCTS "${ir}"
-                        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" VERBATIM)
-                endforeach()
-            endif()
+            foreach(piece IN LISTS _kova_wasm_pieces)
+                get_filename_component(stem "${piece}" NAME_WE)
+                add_custom_command(OUTPUT "${directory}/${stem}.o"
+                    COMMAND "${CMAKE_COMMAND}" -E make_directory "${directory}"
+                    COMMAND ${_keel_stage1_bootstrap_env} "${_keel_stage1_exe}" build "${piece}"
+                        "--target=${arch}-unknown-unknown" --opt=z "--freestanding-archive=${archive_mode}"
+                        --emit-obj -o "${directory}/${stem}.o"
+                    DEPENDS "${_keel_stage1_exe}" "${_keel_backend_rsp}" ${_keel_stage1_dll}
+                        "${piece}" ${_kova_rt_sources} "${_kova_rt_source_manifest}"
+                    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+                    VERBATIM)
+            endforeach()
         endforeach()
     endforeach()
 endif()
@@ -3222,6 +3187,7 @@ if(KEEL_NATIVE_SANITIZER_TESTS)
         target_sources(keel_rt_native_sanitizers PRIVATE ${_keel_rt_native_leaf_objects})
     endif()
     target_include_directories(keel_rt_native_sanitizers PUBLIC runtime/abi/include)
+    target_compile_definitions(keel_rt_native_sanitizers PRIVATE KEEL_ASAN_FIBERS=1)
     target_compile_options(keel_rt_native_sanitizers PUBLIC
         -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -fexceptions)
     target_link_options(keel_rt_native_sanitizers INTERFACE -fsanitize=address,undefined)
