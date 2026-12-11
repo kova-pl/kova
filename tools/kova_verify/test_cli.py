@@ -12,8 +12,11 @@ import tempfile
 CONTRACT = """\
 package verify_smoke
 
-@requires(expr: "x >= 0 && x < 100")
-@ensures(expr: "result > x")
+@pure
+fn in_range(x: i64) -> bool { return x >= 0 && x < 100 }
+
+@requires(in_range(x))
+@ensures(result > old(x))
 pub fn increment(x: i64) -> i64 {
     return BODY
 }
@@ -46,8 +49,8 @@ def main(compiler):
             report, = json.loads(receipt.read_text(encoding="utf-8"))["functions"]
             assert report["qualified_name"].endswith(".increment"), report
             assert report["verdict"] == verdict and report["total_vcs"] > 0, report
-            assert report["pre"] == ["x >= 0 && x < 100"], report
-            assert report["post"] == ["result > x"], report
+            assert report["pre"] == ["in_range(x)"], report
+            assert report["post"] == ["result > old(x)"], report
             if verdict == "PROVED":
                 assert report["discharged_vcs"] == report["total_vcs"], report
             else:
