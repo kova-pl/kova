@@ -268,6 +268,37 @@ fn f() -> i64 {
             self.assertEqual(json.loads(result.stdout)['counts']['len_property'], {'edit': 1, 'review': 0})
             self.assertEqual(path.read_text(encoding='utf-8'), source.replace('xs.len', 'xs.len()', 1))
 
+    def test_codemod_module_length_receiver_and_shadowing(self):
+        cases = (
+            ('const BANNER: String = "hi"\nfn f() { BANNER.len }\n', 'edit'),
+            ('const BANNER: String = "hi"\nfn f() { let BANNER = value; BANNER.len }\n', 'review'),
+            ('const BANNER: String = "hi"\nfn f(BANNER: Record) { BANNER.len }\n', 'review'),
+            ('const BANNER: String = "hi"\nfn f(BANNER: []u8) { BANNER.len }\n', 'review'),
+            ('struct Record { BANNER: String }\nfn f(BANNER: Record) { BANNER.len }\n', 'none'),
+        )
+        for source, expected in cases:
+            with self.subTest(source=source), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / 'example.kova'
+                path.write_text(source, encoding='utf-8')
+                for mode in ('--check', '--write'):
+                    result = subprocess.run(
+                        [sys.executable, '-B', 'scripts/codemod_v047_syntax_prune.py',
+                         mode, '--json', '--paths', str(path)],
+                        capture_output=True, text=True, timeout=60,
+                    )
+                    self.assertEqual(result.returncode, 0 if expected == 'none' or mode == '--write' and expected == 'edit' else 1,
+                                     result.stdout + result.stderr)
+                    counts = json.loads(result.stdout)['counts']['len_property']
+                    self.assertEqual(counts, {'edit': int(expected == 'edit'), 'review': int(expected == 'review')})
+                self.assertEqual(path.read_text(encoding='utf-8'),
+                                 source.replace('BANNER.len', 'BANNER.len()') if expected == 'edit' else source)
+                if expected == 'edit':
+                    result = subprocess.run(
+                        [sys.executable, '-B', 'scripts/codemod_v047_syntax_prune.py',
+                         '--check', '--paths', str(path)], capture_output=True, text=True, timeout=60,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_repository_codemod_is_clean(self):
         result = subprocess.run(
             [sys.executable, "-B", "scripts/codemod_v047_syntax_prune.py", "--check", "--json"],

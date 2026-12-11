@@ -185,6 +185,9 @@ def analyze(source, *, audit_ambiguous_lengths=False):
     other_names = set()
     for n, token in enumerate(tokens):
         if token[4] == 'ident' and n + 2 < len(tokens) and tokens[n+1][0] == ':':
+            if scopes[n] == 0 and not (value_at(tokens, n-1) in ('let', 'const') or
+                                       (value_at(tokens, n-1) == 'mut' and value_at(tokens, n-2) in ('let', 'const'))):
+                continue
             name, spelling = (scopes[n], token[0]), tokens[n+2][0]
             if spelling in ('String', 'string', 'str', '[') and type_position(tokens, n+2):
                 names = sequence_names if spelling == '[' else string_names
@@ -224,6 +227,11 @@ def analyze(source, *, audit_ambiguous_lengths=False):
         if t == 'len' and prev == '.' and nxt not in ('(', ':', '=', '+=', '-=', '*=', '/='):
             receiver = value(i-2)
             name = (scopes[i], receiver)
+            module_name = (0, receiver)
+            module_known = string_names[module_name] or sequence_names[module_name]
+            shadowed = name in other_names and module_known
+            if not (string_names[name] or sequence_names[name] or name in other_names):
+                name = module_name
             simple = value(i-3) not in ('.', '::')
             known_string = string_names[name]
             known_sequence = sequence_names[name]
@@ -233,7 +241,7 @@ def analyze(source, *, audit_ambiguous_lengths=False):
                 add('len_property', i, 'len()', 'locally declared String property')
             elif simple and known_sequence and not known_string and name not in other_names:
                 add('len_property', i, reason='locally declared slice or array length; use .len()')
-            elif simple and (known_string or known_sequence):
+            elif simple and (known_string or known_sequence or shadowed):
                 add('len_property', i, reason='receiver has ambiguous declarations; review length property')
             elif audit_ambiguous_lengths:
                 add('len_property', i, reason='receiver type may have a field named len')
