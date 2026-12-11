@@ -199,6 +199,8 @@ pub fn main() -> i64 {
     let measured = bench_adaptive("empty", 1, 5, 64, empty)
     assert(measured.timing.iterations > 1)
     assert_eq(measured.bytes_per_op, 64)
+    let capped = bench_adaptive("capped", 16777217, 0, 0, empty)
+    assert_eq(capped.timing.iterations, 16777216)
     let ns = measured.ns_per_op()
     let mb = measured.mb_per_second()
     println(f"{ns} {mb}")
