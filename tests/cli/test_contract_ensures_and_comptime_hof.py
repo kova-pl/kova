@@ -108,6 +108,34 @@ fn target(x: i64) -> i64 {{ return x }}
         self.invoke("check", FIXTURE)
         self.invoke("run", FIXTURE)
 
+    def test_contracts_reject_callbacks_without_proven_pure_targets(self):
+        for clause in ("requires", "ensures", "invariant", "loop_invariant"):
+            with self.subTest(clause=clause):
+                if clause == "loop_invariant":
+                    source = self.source("""\
+fn target(cb: fn() -> bool) {
+    @loop_invariant(cb())
+    while false {}
+}
+""")
+                else:
+                    source = self.source(f"@{clause}(cb())\nfn target(cb: fn() -> bool) {{}}\n")
+                result = self.invoke("check", source, status=1)
+                self.assertIn("E0988", result.stderr)
+
+    def test_loop_contract_accepts_callback_bound_to_a_pure_function(self):
+        source = self.source("""\
+@pure
+fn valid() -> bool { return true }
+
+fn target() {
+    let cb = valid
+    @loop_invariant(cb())
+    while false {}
+}
+""")
+        self.invoke("check", source)
+
     def test_unique_cannot_be_consumed_by_both_hook_and_body(self):
         source = self.source("""@unique
 struct Ticket { value: i64 }
