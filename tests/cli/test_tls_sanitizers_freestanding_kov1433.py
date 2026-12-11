@@ -155,6 +155,7 @@ fn read() -> i64 { return cell }
                 self.diagnostic(code, expected, *flags)
 
     def test_freestanding_archive_visibility_and_dual_member_link(self):
+        self.assertFalse((ROOT / "runtime/mem/emit_gc_wasm_ir.cmake").exists())
         ar = self.tool("llvm-ar")
         readobj = self.tool("llvm-readobj")
         linker = self.tool("wasm-ld")
@@ -195,7 +196,30 @@ fn consume(value: i64) -> i64 { return unsafe { producer(value) } }
         archive = self.work / "driver.a"
         self.run_command(self.compiler, "build", producer, target, "--freestanding-archive", "-o", archive)
         members, _ = self.run_command(ar, "t", archive)
-        self.assertEqual(members.splitlines(), ["module.o"])
+        self.assertEqual([Path(member).name for member in members.splitlines()], ["module.o"])
+        self.run_command(linker, "--no-entry", "--export=producer", archive, "-o", self.work / "driver.wasm")
+
+    def test_layered_wasm_l0_transfer_budget(self):
+        node = self.tool("node")
+        app = self.work / "app"
+        shutil.copytree(ROOT / "tests/wasm/fixtures/layered", app)
+        output = app / "out"
+        self.run_command(
+            self.compiler, "build", app, "--release", "--target=wasm32-unknown-unknown",
+            "--wasm-chunks=layered", "-o", output,
+        )
+        imports = json.loads((output / "importmap.json").read_text())["imports"]
+        assets = [
+            output / next(file for name, file in imports.items() if name.startswith(f"keel:{chunk}@"))
+            for chunk in ("keel_rt_core", "std_core")
+        ]
+        compressed, _ = self.run_command(node, "-e", """
+const {readFileSync} = require("node:fs");
+const {gzipSync} = require("node:zlib");
+console.log(process.argv.slice(1).reduce((size, path) => size + gzipSync(readFileSync(path)).length, 0));
+""", *assets)
+        size = int(compressed)
+        self.assertLessEqual(size, 8192, f"layered L0 is {size} bytes gzip")
 
     def test_no_sanitize_requires_internal_no_suspend_function(self):
         for code in ("@no_suspend\n@no_sanitize\nfn f() {}",
@@ -226,7 +250,7 @@ fn store(data: *mut i64, value: i64) {
                 self.assertIsNotNone(body, ir)
                 self.assertNotRegex(body[1], r"__(?:asan|tsan)_")
 
-    def test_sanitizers_run_on_split_coroutine_resume(self):
+    def test_sanitizers_run_on_split_coroutine_resume_and_destroy(self):
         fixture = ROOT / "tests/conformance/coro_dual_entry.kova"
         source = self.source(fixture.read_text(encoding="utf-8").replace("@inline(never)\n", ""))
         for opt in ("-O0", "-O2"):
@@ -236,10 +260,12 @@ fn store(data: *mut i64, value: i64) {
                         self.compiler, "check", source, "--emit-llvm", "--coro-mode=stackless",
                         opt, f"--sanitize={sanitizer}",
                     )
-                    body = re.search(r"(?m)^define [^\n]*@keel_fn_shared\.sl\.resume\([^\n]*\n(.*?)^}",
-                                     ir, re.S)
-                    self.assertIsNotNone(body, "missing split shared coroutine resume function")
-                    self.assertIn(f"__{symbol}_", body[1])
+                    for part in ("resume", "destroy"):
+                        body = re.search(
+                            rf"(?m)^define [^\n]*@keel_fn_shared\.sl\.{part}\([^\n]*\n(.*?)^}}", ir, re.S,
+                        )
+                        self.assertIsNotNone(body, f"missing shared coroutine {part} function")
+                        self.assertIn(f"__{symbol}_", body[1])
 
     def test_address_sanitizer_reports_kova_out_of_bounds(self):
         self.sanitizer_fault("address", r"""
