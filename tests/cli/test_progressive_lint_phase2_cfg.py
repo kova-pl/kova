@@ -9,6 +9,7 @@ import subprocess
 import textwrap
 
 from test_print_link_args_and_perf_hints import CliTest
+from tests.migrated_l3.test_tooling_ffi import lsp_frame, lsp_responses
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -98,7 +99,7 @@ class ProgressiveLintPhase2Tests(CliTest):
     def test_cleanup_must_cover_every_exit_and_precede_try(self):
         path = self.source("""
             struct Handle { id: i64 }
-            impl Handle { fn close(self) {} }
+            impl Handle { fn close(move self) {} }
 
             fn fallible() -> Result[i64, i64] { return Err(9) }
 
@@ -157,6 +158,85 @@ class ProgressiveLintPhase2Tests(CliTest):
         self.assertTrue(any("`_handle`" in item["message"] for item in warnings))
         self.findings(report, "W1003", "late", "late_postfix")
 
+    def test_owning_pattern_bindings_are_checked_after_guards(self):
+        path = self.source("""
+            struct Handle { id: i64 }
+            impl Handle { fn close(move self) {} }
+
+            pub fn leaks() -> i64 {
+                return match Some(Handle { id: 1 }) {
+                    Some(_handle) => 1,
+                    None => 0,
+                }
+            }
+            pub fn releases(value: Option[Handle], flag: bool) -> i64 {
+                return match value {
+                    Some(handle) if flag => { handle.close(); 1 },
+                    Some(handle) => { handle.close(); 2 },
+                    None => 0,
+                }
+            }
+        """)
+        leak, = self.findings(self.lint(path), "W0108", "leaks")
+        self.assertIn("`_handle`", leak["message"])
+
+    def test_channel_close_keeps_the_handle_live_until_destroy(self):
+        path = self.source("""
+            import std.sync.{Channel}
+
+            pub fn close_only() {
+                let channel = Channel[i64].create(1)
+                defer channel.close()
+            }
+            pub fn destroy_after_close() {
+                let channel = Channel[i64].create(1)
+                defer channel.destroy()
+                channel.close()
+            }
+        """)
+        self.findings(self.lint(path), "W0108", "close_only")
+
+    def test_structured_check_and_lsp_collect_cfg_lints_and_quick_fix(self):
+        path = self.source("""
+            struct Handle { id: i64 }
+            impl Handle { fn close(move self) {} }
+            pub fn exercise() -> i64 {
+                let mut count = 7
+                let _handle = Handle { id: 1 }
+                return count
+            }
+        """)
+        output = self.run_command([COMPILER, "check", "--format=json", path], cwd=self.work)
+        codes = [item["code"] for item in json.loads(output)["lints"]]
+        self.assertEqual([code for code in codes if code in {"W0103", "W0108"}], ["W0103", "W0108"])
+
+        document = {"uri": path.as_uri()}
+        session = (
+            lsp_frame("initialize", request_id=1, params={})
+            + lsp_frame("initialized", params={})
+            + lsp_frame("textDocument/didOpen", params={"textDocument": {
+                **document, "version": 1, "languageId": "keel", "text": path.read_text(),
+            }})
+            + lsp_frame("textDocument/codeAction", request_id=2, params={
+                "textDocument": document, "context": {"diagnostics": []},
+                "range": {"start": {"line": 3, "character": 12}, "end": {"line": 3, "character": 17}},
+            })
+            + lsp_frame("shutdown", request_id=3)
+            + lsp_frame("exit")
+        )
+        proc = subprocess.run([COMPILER, "lsp"], input=session, cwd=self.work, capture_output=True, timeout=180)
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode()[-12000:])
+        messages = list(lsp_responses(proc.stdout))
+        published, = [msg for msg in messages if msg.get("method") == "textDocument/publishDiagnostics"]
+        codes = [item["code"] for item in published["params"]["diagnostics"]]
+        self.assertCountEqual([code for code in codes if code in {"W0103", "W0108"}], ["W0103", "W0108"])
+        reply, = [msg for msg in messages if msg.get("id") == 2]
+        fix, = [action for action in reply["result"] if action["diagnostics"][0]["code"] == "W0103"]
+        self.assertEqual(fix["edit"]["changes"][document["uri"]], [{
+            "range": {"start": {"line": 3, "character": 8}, "end": {"line": 3, "character": 12}},
+            "newText": "",
+        }])
+
     def test_select_diagnostics_distinguish_cancellation_and_spin(self):
         path = self.source("""
             @io
@@ -172,12 +252,25 @@ class ProgressiveLintPhase2Tests(CliTest):
                 return index
             }
             @io
+            pub fn clamped() -> i64 {
+                let mut index = 0
+                while index < 2 {
+                    index += select { tick_ns(-1) => 1, canceled => 2 }
+                }
+                return index
+            }
+            @io
             pub fn waits() -> i64 {
-                return select { tick_ns(1) => 1, canceled => 2 }
+                let mut index = 0
+                while index < 2 {
+                    index += select { tick_ns(1) => 1, canceled => 2 }
+                }
+                return index
             }
         """)
-        findings = self.findings(self.lint(path), "W1004", "no_cancel", "spinning")
-        self.assertTrue(any("busy-spin" in item["message"] for item in findings))
+        findings = self.findings(self.lint(path), "W1004", "no_cancel", "spinning", "clamped")
+        self.assertCountEqual([item["symbol"] for item in findings if "busy-spin" in item["message"]],
+                              ["spinning", "clamped"])
 
     def test_identical_branches_and_self_assignment_use_resolved_operands(self):
         path = self.source("""
