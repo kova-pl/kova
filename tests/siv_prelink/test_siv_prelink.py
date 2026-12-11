@@ -41,9 +41,7 @@ class SivPrelinkTests(unittest.TestCase):
     def kova(self, *args, code=0):
         return self.command(self.compiler, *args, cwd=self.app, code=code)
 
-    def project(self, *, second="pkg/v2", modern=False, first_links="", second_links=""):
-        manifest = "mod.kova" if modern else "mod.kova"
-        prefix = "Mod " if modern else ""
+    def project(self, *, second="pkg/v2", first_links="", second_links=""):
         for alias, name, version, links, value in (
             ("v1", "pkg", "1.0.0", first_links, 10),
             ("v2", second, "2.0.0", second_links, 32),
@@ -52,10 +50,10 @@ class SivPrelinkTests(unittest.TestCase):
             metadata = f'name: "{name}", version: "{version}"'
             if links:
                 metadata += f', links_native: Some("{links}")'
-            write(package / manifest, prefix + "{" + metadata + "}")
+            write(package / "mod.kova", "Mod {" + metadata + "}")
             write(package / "src/lib.kova",
                   f"package {alias}\npub fn value_{alias}() -> i64 {{ return {value} }}\n")
-        write(self.app / manifest, prefix + f'''{{
+        write(self.app / "mod.kova", f'''Mod {{
             name: "app", version: "1.0.0",
             deps: {{
                 v1: {{package: "pkg", version: "1.0.0", path: "../v1"}},
@@ -113,7 +111,7 @@ class SivPrelinkTests(unittest.TestCase):
         self.assertFalse((self.app / "kova.lock").exists())
 
     def test_modern_build_also_checks_version_conflict(self):
-        self.project(second="pkg", modern=True)
+        self.project(second="pkg")
         result = self.kova("build", "-o", self.program, code=1)
         self.assertIn("conflicting dependency selections for pkg: 1.0.0 requested by", result.stderr)
         self.assertIn("and 2.0.0 requested by", result.stderr)
@@ -128,29 +126,25 @@ class SivPrelinkTests(unittest.TestCase):
         self.kova("build", "-o", self.program)
         self.command(self.program)
 
-    def test_modern_distinct_paths_compile_link_and_run(self):
-        self.project(modern=True)
-        self.kova("fetch")
-        self.kova("fetch", "--offline")
+    def test_distinct_paths_compile_link_and_run_without_fetch(self):
+        self.project()
         self.kova("build", "-o", self.program)
         self.command(self.program)
 
     def test_modern_rejects_invalid_package_paths(self):
         for path in ("", "/pkg", "pkg/", "pkg//v2", "pkg/../v2", "pkg/./v2"):
             with self.subTest(path=path):
-                self.project(modern=True, second=path)
+                self.project(second=path)
                 result = self.kova("build", "-o", self.program, code=1)
                 self.assertIn("invalid dependency identity for `v2`", result.stderr)
 
-    def transitive_aliases(self, modern):
-        self.project(modern=modern)
-        manifest = "mod.kova" if modern else "mod.kova"
-        prefix = "Mod " if modern else ""
+    def transitive_aliases(self, *, with_root_alias):
+        self.project()
         for parent, alias, package, version, import_path in (
             ("left", "v1", "pkg", "1.0.0", "pkg"),
             ("right", "v2", "pkg/v2", "2.0.0", "pkg.lib"),
         ):
-            write(self.root / parent / manifest, prefix + f'''{{
+            write(self.root / parent / "mod.kova", f'''Mod {{
                 name: "{parent}", version: "1.0.0",
                 deps: {{pkg: {{package: "{package}", version: "{version}", path: "../{alias}"}}}}
             }}''')
@@ -158,10 +152,8 @@ class SivPrelinkTests(unittest.TestCase):
             write(self.root / parent / "src/sub/reader.kova",
                   f"package {parent}.reader\nimport {import_path}.{{value_{alias}}}\n"
                   f"pub fn from_{parent}() -> i64 {{ return value_{alias}() }}\n")
-        root_alias = ', pkg: {package: "pkg/v2", path: "../v2"}' if modern else ""
-        if modern:
-            (self.root / "v2/src/lib.kova").rename(self.root / "v2/src/lib.kova")
-        write(self.app / manifest, prefix + '''{
+        root_alias = ', pkg: {package: "pkg/v2", path: "../v2"}' if with_root_alias else ""
+        write(self.app / "mod.kova", '''Mod {
             name: "app", version: "1.0.0",
             deps: {left: {path: "../left"}, right: {path: "../right"}''' + root_alias + "}}")
         write(self.app / "src/main.kova", """package app
@@ -173,23 +165,21 @@ fn main() -> i64 { return if from_left() + from_right() == 42 { 0 } else { 1 } }
         self.kova("build", "-o", self.program)
         self.command(self.program)
 
-    def test_transitive_aliases_are_scoped_in_legacy_builds(self):
-        self.transitive_aliases(modern=False)
+    def test_transitive_aliases_are_scoped_without_root_alias(self):
+        self.transitive_aliases(with_root_alias=False)
 
-    def test_transitive_aliases_are_scoped_in_modern_builds(self):
-        self.transitive_aliases(modern=True)
+    def test_transitive_aliases_are_scoped_with_root_alias(self):
+        self.transitive_aliases(with_root_alias=True)
 
-    def undeclared_sibling_alias(self, modern):
-        manifest = "mod.kova" if modern else "mod.kova"
-        prefix = "Mod " if modern else ""
+    def undeclared_sibling_alias(self, *, fetch_first):
         for package in ("a", "b"):
-            write(self.root / package / manifest, prefix + f'{{name: "{package}", version: "1.0.0"}}')
+            write(self.root / package / "mod.kova", f'Mod {{name: "{package}", version: "1.0.0"}}')
         write(self.root / "a/src/lib.kova", """package a
 import sib.{value_b}
 pub fn value_a() -> i64 { return value_b() }
 """)
         write(self.root / "b/src/lib.kova", "package b\npub fn value_b() -> i64 { return 42 }\n")
-        write(self.app / manifest, prefix + '''{
+        write(self.app / "mod.kova", '''Mod {
             name: "app", version: "1.0.0",
             deps: {a: {path: "../a"}, sib: {package: "b", path: "../b"}}
         }''')
@@ -197,18 +187,19 @@ pub fn value_a() -> i64 { return value_b() }
 import a.{value_a}
 fn main() -> i64 { return value_a() - 42 }
 """)
-        self.kova("fetch")
+        if fetch_first:
+            self.kova("fetch")
         first = self.kova("build", "-o", self.program, code=1)
         second = self.kova("build", "-o", self.program, code=1)
         self.assertIn("cannot resolve imported module `sib`", first.stderr)
         self.assertEqual(first.stderr, second.stderr)
         self.assertFalse(self.program.exists())
 
-    def test_legacy_dependency_cannot_import_undeclared_sibling_alias(self):
-        self.undeclared_sibling_alias(modern=False)
+    def test_dependency_cannot_import_undeclared_sibling_alias_without_fetch(self):
+        self.undeclared_sibling_alias(fetch_first=False)
 
-    def test_modern_dependency_cannot_import_undeclared_sibling_alias(self):
-        self.undeclared_sibling_alias(modern=True)
+    def test_dependency_cannot_import_undeclared_sibling_alias_after_fetch(self):
+        self.undeclared_sibling_alias(fetch_first=True)
 
     def test_duplicate_strong_symbol_in_compiled_objects(self):
         self.project()
@@ -246,7 +237,7 @@ fn main() -> i64 { return value_a() - 42 }
         self.assertFalse((self.app / "kova.lock").exists())
 
     def test_build_rejects_thin_archive_at_native_admission(self):
-        self.project(modern=True)
+        self.project()
         self.thin_archive()
         result = self.kova("build", "-o", self.program, code=1)
         self.assertIn("thin archives are not supported as native inputs:", result.stderr)
@@ -294,7 +285,7 @@ fn main() -> i64 { return value_a() - 42 }
                 spellings.append(("framework:SivRuntime", "SivRuntime.framework", "framework:SivRuntime"))
         for left, right, key in spellings:
             with self.subTest(left=left, right=right):
-                self.project(modern=True, first_links=left, second_links=right)
+                self.project(first_links=left, second_links=right)
                 expected = (f"native pre-link conflict: links_native singleton `{key}` "
                             "claimed by packages `pkg` and `pkg/v2`")
                 self.assertIn(expected, self.kova("fetch", code=1).stderr)
@@ -314,7 +305,7 @@ fn main() -> i64 { return value_a() - 42 }
 
     @unittest.skipUnless(sys.platform == "linux", "fast ELF prelink requires Linux")
     def test_release_checks_original_objects_before_fast_prelink(self):
-        self.project(modern=True)
+        self.project()
         self.env["KOVA_COMPILER_DEV"] = "fast"
         for alias in ("v1", "v2"):
             write(self.root / alias / "native/a.c", "int siv_early_collision(void) { return 1; }")
