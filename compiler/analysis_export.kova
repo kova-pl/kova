@@ -13,7 +13,7 @@ import kir_lines
 import kir_verify_borrow.{stage1_open_pir}
 import llvm_kir_module.{lkp_parse_kir_lines}
 import llvm_kir_types.{lkp_free_module}
-import stage1.pir.pir_verify_scc.{PIR_EFFECT_SUSPEND, pir_effect_index}
+import stage1.pir.pir_verify_scc.{PIR_EFFECT_ALLOC, PIR_EFFECT_IMPURE, PIR_EFFECT_SUSPEND, pir_effect_index}
 import std.collections.{HashMap, Vec}
 
 
@@ -387,16 +387,21 @@ fn analysis_fn_identity(st: CompilerState, id: i64, sig: i64, args: i64) -> Stri
     return qualified_name(package_name(st, pos), scope)
 }
 
-fn analysis_may_suspend(st: CompilerState, index: AnalysisIndex, id: i64, symbol: String) -> bool {
-    if let Some(mask) = index.effects.get(symbol) { return (mask & PIR_EFFECT_SUSPEND) != 0 }
-    return id >= 0 && (contains_number(st.suspend_roots, id) || is_suspend_primitive(svec_get(st.fn_names, id)))
+fn analysis_effect_mask(st: CompilerState, index: AnalysisIndex, id: i64, symbol: String) -> u64 {
+    if let Some(mask) = index.effects.get(symbol) { return mask }
+    if contains_number(st.suspend_roots, id) || (id >= 0 && is_suspend_primitive(svec_get(st.fn_names, id))) {
+        return PIR_EFFECT_SUSPEND
+    }
+    return 0
 }
 
-fn analysis_effects(flags: i64, suspends: bool, loops: i64, blocks: i64, ffi: i64) -> String {
+fn analysis_effects(flags: i64, mask: u64, loops: i64, blocks: i64, ffi: i64) -> String {
     return "{\"is_pure\":" + bmeta_bool(has_decl_flag(flags, 32)) +
         ",\"no_alloc\":" + bmeta_bool(has_decl_flag(flags, 64)) +
         ",\"no_suspend\":" + bmeta_bool(has_decl_flag(flags, 128)) +
-        ",\"may_suspend\":" + bmeta_bool(suspends) +
+        ",\"may_suspend\":" + bmeta_bool((mask & PIR_EFFECT_SUSPEND) != 0) +
+        ",\"may_allocate\":" + bmeta_bool((mask & PIR_EFFECT_ALLOC) != 0) +
+        ",\"has_side_effects\":" + bmeta_bool((mask & PIR_EFFECT_IMPURE) != 0) +
         ",\"has_unsafe\":" + bmeta_bool(svec_len(blocks) > 0) +
         ",\"has_while\":" + bmeta_bool(svec_len(loops) > 0) +
         ",\"has_extern_c\":" + bmeta_bool(svec_len(ffi) > 0) +
@@ -423,7 +428,7 @@ fn analysis_call_target(st: CompilerState, index: AnalysisIndex, site: AnalysisS
         analysis_use_symbol(index, source_link)
         return AnalysisCallTarget {
             identity: identity, link: link, resolved_pkg: if pos < 0 { "" } else { package_name(st, pos) },
-            suspends: analysis_may_suspend(st, index, id, link), external: is_extern_c(ivec_get(st.fn_flags, id)),
+            suspends: (analysis_effect_mask(st, index, id, link) & PIR_EFFECT_SUSPEND) != 0, external: is_extern_c(ivec_get(st.fn_flags, id)),
         }
     }
     let suspends = !has_decl_flag(site.call_effects, 1)
@@ -525,7 +530,7 @@ fn analysis_function(st: CompilerState, index: AnalysisIndex, kir: Vec[String], 
         ",\"file\":" + bmeta_quote(svec_get(st.tok_files, pos)) + ",\"span\":" + span +
         ",\"annotations\":" + analysis_annotations(st, index, subject) +
         ",\"pub\":" + bmeta_bool(has_decl_flag(flags, 16)) + ",\"is_generic\":" + bmeta_bool(id < 0) +
-        ",\"effects\":" + analysis_effects(flags, analysis_may_suspend(st, index, id, name), loops, blocks, ffi) +
+        ",\"effects\":" + analysis_effects(flags, analysis_effect_mask(st, index, id, name), loops, blocks, ffi) +
         ",\"params\":" + analysis_params(st, index, sig) +
         ",\"return_type\":" + bmeta_quote(snapshot_type(st, ret, ivec_get(sig, 5), ivec_get(sig, 9))) +
         ",\"return_type_ref\":" + analysis_type_ref(st, ret) + ",\"calls\":" + calls +
@@ -867,7 +872,7 @@ fn analysis_linked_symbol(st: CompilerState, index: AnalysisIndex, kir: Vec[Stri
             let blocks = svec_new()
             let ffi = svec_new()
             calls = analysis_calls(st, index, -2 - id, loops, blocks, ffi)
-            effects = analysis_effects(0, contains_number(st.suspend_roots, -2 - id), loops, blocks, ffi)
+            effects = analysis_effects(0, analysis_effect_mask(st, index, -2 - id, name), loops, blocks, ffi)
         }
     }
     return "{\"qualified_name\":" + bmeta_quote(name) + ",\"link_name\":" + bmeta_quote(name) +

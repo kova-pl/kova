@@ -22,6 +22,11 @@ fn widths(packet: Packet, n: usize, f: f32) -> u32 {
 
 pub fn characters(value: char) -> char { return value }
 
+fn apply(callback: @no_suspend fn(i64) -> i64) -> i64 { return callback(40) }
+
+@no_suspend
+fn identity(value: i64) -> i64 { return value }
+
 fn main() -> i64 {
     let arena = ArenaMgr.create(65536)
     defer arena.destroy()
@@ -31,7 +36,7 @@ fn main() -> i64 {
         let chosen = select { tick(0) => 1, tick(1) => 2 }
         match chosen {
             1 => adjust(40),
-            _ => 0,
+            _ => apply(identity),
         }
     }
 }
@@ -279,6 +284,11 @@ class PirSccAndTooling(CompilerTest):
         self.command(self.compiler, "check", source, f"--emit-analysis={analysis}")
         functions = json.loads(analysis.read_bytes())["functions"]
         self.assertTrue(next(entry for entry in functions if entry["name"] == "main")["effects"]["may_suspend"])
+        callback = next(entry for entry in functions if entry["name"] == "apply")["effects"]
+        sema_callback = next(entry for entry in snapshot["inferred_effects"] if entry["function"].endswith(".apply"))
+        self.assertFalse(callback["may_suspend"])
+        for field in ("may_suspend", "may_allocate", "has_side_effects"):
+            self.assertEqual(sema_callback[field], callback[field])
         arena_used = next(entry for entry in functions if entry["link_name"] == "$method.ArenaMgr.used")
         self.assertFalse(arena_used["effects"]["may_suspend"])
 
@@ -286,7 +296,7 @@ class PirSccAndTooling(CompilerTest):
         kir = self.directory / "typed.kir"
         self.command(self.compiler, "emit-header", source, "-o", header, f"--emit-kir={kir}")
         forms = kir.read_text()
-        for term in ("(CLOSURE ", "(match_expr ", "(SELECT_WAIT_FAIR ", "(with_expr "):
+        for term in ("(CLOSURE ", "(match_expr ", "(SELECT_WAIT_FAIR ", "(with_expr ", "(INVOKE_NOSUSPEND "):
             self.assertIn(term, forms)
         content = header.read_text()
         self.assertRegex(content, r"int8_t tag;")
