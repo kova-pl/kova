@@ -1229,11 +1229,6 @@ _Static_assert(offsetof(keel_cancel_state_t, deadline_ns) == 8, "cancel deadline
 
 uint64_t keel_sync_shield_deadline(void) { return keel_task_shield_state().deadline_ns; }
 
-void* keel_sync_select_entropy(void) {
-    static KEEL_THREAD_LOCAL struct { uint64_t random; uint32_t rotation; } state;
-    return &state;
-}
-
 keel_wait_status_t keel_sync_select_park(const keel_select_arm_t* arms, size_t count,
                                         keel_cancel_state_t* cancel, int64_t deadline_ns, size_t* winner,
                                         bool ordered, int64_t origin, sync_select_plan_fn plan) {

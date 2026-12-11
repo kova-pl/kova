@@ -1,6 +1,8 @@
 // Select chooses a probe order before the carrier publishes any wait nodes.
 package rt.sync.select
 
+import rt.sync.select_entropy.{kova_select_next_rotation, kova_select_random_word}
+
 const PENDING: i32 = 0
 const CANCELED: i32 = 2
 const TIMED_OUT: i32 = 3
@@ -30,7 +32,6 @@ extern "C" fn keel_sync_select_park(arms: usize, count: usize, cancel: *mut void
                                     winner: usize, ordered: bool, origin: i64, plan: Plan) -> i32
 extern "C" fn keel_sync_select_probe(arm: usize, index: usize, limits: usize, winner: usize) -> i32
 extern "C" fn keel_sync_interrupted(limits: usize, winner: usize) -> i32
-extern "C" fn keel_sync_select_entropy() -> usize
 extern "C" fn keel_sync_shield_deadline() -> u64
 extern "C" fn keel_monotonic_now_ns() -> u64
 extern "C" fn keel_task_exec_canceled(task: usize) -> bool
@@ -126,17 +127,6 @@ fn ordered_probe(arms: usize, count: usize, origin: i64, deadline: i64, limits: 
     }
 }
 
-fn random_word(state: usize) -> usize {
-    let address = builtin.lossy_to[i64](state)
-    let mut x = unsafe { ptr_load[u64](address, 0) }
-    if x == 0 { x = builtin.to[u64](state) | 1 }
-    x ^= x >> 12
-    x ^= x << 25
-    x ^= x >> 27
-    unsafe { ptr_store[u64](address, 0, x) }
-    return builtin.lossy_to[usize](x.wrapping_mul(2685821657736338717))
-}
-
 fn gcd(mut a: usize, mut b: usize) -> usize {
     while b != 0 {
         let remainder = a % b
@@ -151,11 +141,7 @@ fn random_probe(arms: usize, count: usize, limits: usize, winner: usize) -> i32 
         let interrupted = keel_sync_interrupted(limits, winner)
         if interrupted != PENDING || count == 0 { return interrupted }
         if count == 1 { return keel_sync_select_probe(arms, 0, limits, winner) }
-        let state = keel_sync_select_entropy()
-        let rotation_address = builtin.lossy_to[i64](state) + 8
-        let rotation = ptr_load[u32](rotation_address, 0)
-        ptr_store[u32](rotation_address, 0, rotation.wrapping_add(1))
-        let first = builtin.to[usize](rotation) % count
+        let first = builtin.to[usize](kova_select_next_rotation()) % count
         if count <= 16 {
             let initial = keel_sync_select_probe(arm_at(arms, first), first, limits, winner)
             if initial != PENDING { return initial }
@@ -172,7 +158,7 @@ fn random_probe(arms: usize, count: usize, limits: usize, winner: usize) -> i32 
             // Draw one arm at a time from the remaining Fisher-Yates pool.
             while remaining != 0 {
                 let draw = if remaining > 1 {
-                    builtin.lossy_to[i64](random_word(state) % builtin.lossy_to[usize](remaining))
+                    builtin.lossy_to[i64](kova_select_random_word() % builtin.lossy_to[usize](remaining))
                 } else { 0 }
                 let index = order[draw]
                 let outcome = keel_sync_select_probe(arm_at(arms, index), index, limits, winner)
@@ -182,8 +168,8 @@ fn random_probe(arms: usize, count: usize, limits: usize, winner: usize) -> i32 
             }
         } else {
             // A stride coprime to count visits all arms with constant storage.
-            let mut stride = 1 + random_word(state) % (count - 1)
-            while gcd(stride, count) != 1 { stride = 1 + random_word(state) % (count - 1) }
+            let mut stride = 1 + kova_select_random_word() % (count - 1)
+            while gcd(stride, count) != 1 { stride = 1 + kova_select_random_word() % (count - 1) }
             let mut index = first
             let mut i: usize = 0
             while i < count {
