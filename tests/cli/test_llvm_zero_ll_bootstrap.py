@@ -57,7 +57,7 @@ pub fn signed_min() -> i64 { return -9223372036854775808 }
 
     def assert_in_memory(self, log, cgus=1):
         inputs = [line for line in log.splitlines() if line.startswith("kova llvm input: ")]
-        self.assertEqual(inputs, [PIR_MODULE] * cgus)
+        self.assertCountEqual(inputs, [f"{PIR_MODULE} cgu={index}/{cgus}" for index in range(cgus)])
 
     def test_release_native_link_builds_a_module_in_memory(self):
         source = self.directory / "main.kova"
@@ -252,10 +252,10 @@ pub fn relay_wide(value: Wide) -> Wide { return value }
         stage2, stage2_log = build(self.compiler, "stage2")
         shutil.copy2(binary, intermediate)
         stage3, stage3_log = build(intermediate, "stage3")
-        self.assertEqual(stage2, stage3)
         for stage, log in (("stage2", stage2_log), ("stage3", stage3_log)):
             with self.subTest(stage=stage):
                 self.assert_in_memory(log, cgus=cgu_count)
+        self.assertEqual(stage2, stage3)
 
 
 if __name__ == "__main__":

@@ -119,7 +119,7 @@ fn lil_target_kind(triple: String) -> u32 {
     return 1
 }
 
-struct LilCgu { handle: *mut void, target: LilTarget, error: Bytes }
+struct LilCgu { handle: *mut void, target: LilTarget, error: Bytes, input_id: String = "0/1" }
 
 fn lil_backend_opt_supported(level: i64) -> bool { return level == 0 || (level >= 2 && level <= 5) }
 
@@ -159,13 +159,18 @@ fn lil_cgu_open(options: LilBackendOptions, pic: bool, storage: Vec[Bytes]) -> R
     let resolved = unsafe { ptr_load[LilBridgeTargetInfo](lil_bytes_addr(info), 0) }
     let triple = lil_read_cstr(builtin.addr(resolved.triple), 4096)
     let layout = lil_read_cstr(builtin.addr(resolved.layout), 4096)
-    return Ok(LilCgu { handle: handle, error: error, target: LilTarget { kind: target.kind, triple: triple, data_layout: layout } })
+    return Ok(LilCgu { handle: handle, error: error,
+        target: LilTarget { kind: target.kind, triple: triple, data_layout: layout } })
+}
+
+fn lil_trace_input(cgu: LilCgu, source: String) {
+    if unsafe { keel_env_get("KOVA_LLVM_IR_TRACE") } == "1" {
+        unsafe { keel_eprintln("kova llvm input: " + source + " cgu=" + cgu.input_id) }
+    }
 }
 
 fn lil_cgu_parse(cgu: LilCgu, ll: String) -> Result[void, String] {
-    if unsafe { keel_env_get("KOVA_LLVM_IR_TRACE") } == "1" {
-        unsafe { keel_eprintln("kova llvm input: assembly") }
-    }
+    lil_trace_input(cgu, "assembly")
     let ir = Bytes.from_str(ll) catch { return Err("cannot allocate LLVM assembly input") }
     defer ir.destroy()
     let status = unsafe { keel_llvm_bridge_cgu_load_ir(cgu.handle, ir.as_mut_ptr(),
@@ -332,13 +337,15 @@ fn lil_lower_shard(backend: LilBackend, selection: LilShardSelection, nodes: Vec
 
 fn lil_build_shard(backend: LilBackend, selection: LilShardSelection, nodes: Vec[LilKirNode],
                    parsed: LkpModule, options: LilBackendOptions, kind: u32, target: LilTarget,
-                   object: String, lower_coroutines: bool) -> Result[void, String] {
+                   object: String, lower_coroutines: bool, input_id: String) -> Result[void, String] {
     let storage = Vec[Bytes].new()
     defer lil_free_storage(storage)
     return r1_with_llvm_cgu(
         || { return lil_cgu_open(options, kind <= 2, storage) },
         |cgu: LilCgu| { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } },
-        |cgu: LilCgu| {
+        |opened: LilCgu| {
+            let mut cgu = opened
+            cgu.input_id = input_id
             return lil_emit_object(backend, cgu, options, object, storage, || {
                 return lil_lower_shard(backend, selection, nodes, parsed, options, kind, target, lower_coroutines)
             })
@@ -383,7 +390,8 @@ fn lil_compile_shard(backend: LilBackend, nodes: Vec[LilKirNode], parsed: LkpMod
         }
     }
     return lil_build_shard(backend, LilShardSelection { definitions: definitions, defines_vtables: shard.defines_vtables },
-        nodes, parsed, work.options, kind, target, work.object, shard.lower_coroutines)
+        nodes, parsed, work.options, kind, target, work.object, shard.lower_coroutines,
+        i64_text(shard.index) + "/" + i64_text(shard.count))
 }
 
 // HANDLE on Windows and pthread_t on supported Unix hosts are native words.
