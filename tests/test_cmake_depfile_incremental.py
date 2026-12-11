@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
@@ -242,7 +243,15 @@ class KovaDepfileConfigurationTest(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="kova configure ") as directory:
             work = Path(directory)
             rsp = work / "backend.rsp"
-            rsp.touch()
+            # Only configure runs here. Supply the host shim index the probe reads.
+            checker = runpy.run_path(str(ROOT / "cmake" / "check_bootstrap_host_shims.py"))
+            symbols = sorted(checker["HOST_SHIMS"])
+            index = len(symbols).to_bytes(4, "big") + bytes(4 * len(symbols))
+            index += b"\0".join(symbols) + b"\0"
+            member = f"{'/':<16}{0:<12}{0:<6}{0:<6}{644:<8}{len(index):<10}`\n".encode("ascii")
+            archive = work / "backend.a"
+            archive.write_bytes(b"!<arch>\n" + member + index + b"\n" * (len(index) % 2))
+            rsp.write_text(f'"{archive.as_posix()}"\n', encoding="utf-8")
             env = os.environ.copy()
             env.pop("KEEL_CGU_COUNT", None)
             if cgu_count is not None:
