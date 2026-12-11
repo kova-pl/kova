@@ -44,7 +44,7 @@ def stage_distribution(work):
     write(distribution, "compiler/cutover_compiler.kova",
           "package stage1.cutover_compiler\npub fn compiler_value() -> i64 { 11 }\n")
     write(distribution, "std/cutover_std/cutover_std.kova",
-          "package std.cutover_std\npub fn std_value() -> i64 { 19 }\n")
+          "package std.cutover_std\nimport core.cutover_core.{core_value}\npub fn std_value() -> i64 { 19 }\npub fn bundled_core_value() -> i64 { core_value() }\n")
     write(distribution, "core/cutover_core.kova",
           "package core.cutover_core\npub fn core_value() -> i64 { 3 }\n")
     write(distribution, "x/cutover_x.kova",
@@ -187,13 +187,12 @@ fn main() -> i64 {
 """)
     write(app, "src/helper.kova", """package helper
 import stage1.cutover_compiler.{compiler_value}
-import std.cutover_std.{std_value}
-import core.cutover_core.{core_value}
+import std.cutover_std.{std_value, bundled_core_value}
 import x.cutover_x.{extension_value}
 import rt.cutover_runtime.{runtime_value}
 
 pub fn total() -> i64 {
-    return compiler_value() + std_value() + core_value() + extension_value() + runtime_value()
+    return compiler_value() + std_value() + bundled_core_value() + extension_value() + runtime_value()
 }
 """)
     # Tidy must preserve manifest declarations outside the package record.
