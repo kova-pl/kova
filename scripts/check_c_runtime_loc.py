@@ -5,8 +5,8 @@ import argparse
 from pathlib import Path
 
 
-# KOV-1436 moves virtual-thread dispatch into the Kova runtime archive.
-DEFAULT_MAX_LINES = 40_017
+# KOV-1436 moves dispatch, the legacy coroutine engine and worker deques to Kova.
+DEFAULT_MAX_LINES = 39_920
 
 
 def main():

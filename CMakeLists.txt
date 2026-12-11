@@ -862,7 +862,7 @@ endif()
 add_library(keel_rt_sys_objects OBJECT
     runtime/native/keel_rt.c
     runtime/native/rt_core_pal.c
-    runtime/native/rt_coro.c
+    runtime/native/rt_coro_pal.c
     runtime/native/rt_carrier.c
     runtime/native/rt_stack.c
     runtime/native/rt_sched.c
@@ -2349,7 +2349,8 @@ else()
         endif()
         set(runtime_target_args ${_kova_rt_target_args})
         if(APPLE AND NOT KOVA_RT_PURE_TYPES AND
-           (piece_name STREQUAL "err_task_causal" OR piece_name STREQUAL "sync_c_abi_exports"))
+           (piece_name STREQUAL "err_task_causal" OR piece_name STREQUAL "sync_c_abi_exports" OR
+            piece_name STREQUAL "coro_c_abi_exports"))
             list(TRANSFORM runtime_target_args REPLACE "-apple-macosx" "-macos-macosx")
         endif()
         set(object "${CMAKE_CURRENT_BINARY_DIR}/kova_rt/${piece_name}${CMAKE_C_OUTPUT_EXTENSION}")

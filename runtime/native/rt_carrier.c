@@ -256,6 +256,8 @@ bool keel_os_worker_start(keel_os_thread_t* thread, keel_os_thread_fn_t fn, void
     return thread_start(thread, fn, arg, WORKER_STACK_BYTES);
 }
 
+void keel_coro_yield(void) { keel_carrier_yield(); }
+
 struct keel_wake_target {
     _Atomic size_t refs;
     keel_exec_rec_t* carrier;
