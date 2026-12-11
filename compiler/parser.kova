@@ -20,6 +20,7 @@ import move_flow
 import kinds.{TOK_DERIVE_TYPE, TOK_LBRACE, TOK_DOT, AGG_ENUM}
 import hir_frontend
 import hir_contracts
+import hir_comptime_aspect
 import hir_kir
 import evacuation
 import patterns
@@ -51,6 +52,19 @@ import parser_lower_ops
 
 fn parse_primary(st: CompilerState) -> String {
     let k: i64 = peek_kind(st)
+    if k == TOK_ASPECT_CAPTURE {
+        let pos = cur_pos(st)
+        let value = comptime_load(st, const_decimal_bits(peek_text(st)))
+        advance(st)
+        return comptime_kir(st, pos, value, read_state_cell(st.expected_expr_ty))
+    }
+    if k == TOK_ASPECT_CALLEE {
+        // Only compiler-synthesized tokens carry a fully resolved symbol.
+        let pos = cur_pos(st)
+        let symbol = peek_text(st)
+        set_pos(st, pos + 2)
+        return parse_call(st, pos, symbol, 0, true, false)
+    }
     if branch_hint_start(st) {
         return parse_branch_hint(st)
     }
@@ -5192,7 +5206,31 @@ fn parse_match(st: CompilerState, mode: i64) -> String {
     return value
 }
 
-fn emit_declaration(mut st: CompilerState, declaration: i64, cgu_bodies: BmetaBodyIndex) {
+fn emit_declaration(st: CompilerState, declaration: i64, cgu_bodies: BmetaBodyIndex) {
+    let id = ivec_get(declaration, 0)
+    let entry = function_annotation(st, id, "aspect")
+    if entry == 0 {
+        emit_declaration_body(st, declaration, cgu_bodies, false, false)
+        return
+    }
+    let pos = ivec_get(entry, 0)
+    let signature = ivec_get(declaration, 1)
+    let flags = ivec_get(st.fn_flags, id)
+    if ivec_get(signature, 7) < 0 || has_receiver(st, id) || ivec_get(declaration, 5) != 0 ||
+        has_decl_flag(flags, 1024) {
+        report_error_at(st, pos, "E0812", "@aspect requires an ordinary function definition")
+        return
+    }
+    let Some(closure) = hir_aspect_value(st, entry) else { return }
+    if !hir_aspect_validate(st, declaration, entry, closure) { return }
+    let inner = hir_aspect_inner(st, declaration)
+    let wrapper = hir_aspect_wrapper(st, declaration, ivec_get(inner, 0), closure, pos)
+    emit_declaration_body(st, inner, cgu_bodies, true, false)
+    emit_declaration_body(st, wrapper, cgu_bodies, false, true)
+}
+
+fn emit_declaration_body(mut st: CompilerState, declaration: i64, cgu_bodies: BmetaBodyIndex,
+                         aspect_inner: bool, aspect_wrapper: bool) {
     let id: i64 = ivec_get(declaration, 0)
     let declaration_signature: i64 = ivec_get(declaration, 1)
     if comptime_closure_signature(st, declaration_signature) { return }
@@ -5259,7 +5297,8 @@ fn emit_declaration(mut st: CompilerState, declaration: i64, cgu_bodies: BmetaBo
         buf_push_str(signature, ty_to_kir(st, param_ty))
         i += 1
     }
-    emit_function_attributes(st, id, start < 0)
+    if aspect_inner { emit_line(st, "ATTR fn " + kir_name + " noinline") }
+    else { emit_function_attributes(st, id, start < 0) }
     if sdk_import && !qualified_package(st, token_package(st, pos)) {
         emit_line(st, "ATTR fn " + kir_name + " package_abi")
     }
@@ -5401,7 +5440,7 @@ fn emit_declaration(mut st: CompilerState, declaration: i64, cgu_bodies: BmetaBo
             }
             parameter_index += 1
         }
-        hir_contracts_check(st, subject, ret_ty, false)
+        if !aspect_wrapper { hir_contracts_check(st, subject, ret_ty, false) }
         let direct_candidate = st.hir_frontend_bodies.is_some() && !captured_body && !sdk_import
         if direct_candidate { st.hir_frontend_capture = hir_frontend_begin() }
         let tail: String = parse_block_impl(st, ret_ty != 3, true, false)
