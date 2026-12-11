@@ -235,6 +235,29 @@ class ManifestTests(unittest.TestCase):
                 self.assertIn("year must be between 1900 and 2099", result.stderr)
                 self.assertEqual(list(self.directory.iterdir()), [])
 
+    def test_dev_nightly_manifests_use_branch_tags(self):
+        stamp = "202612091435"
+        version = f"v0.4.7-nightly.{stamp}"
+        rolling = "nightly-dev-0.4.7"
+        dated = f"{rolling}-{stamp}"
+        self.reset(version)
+        destination = self.directory / "nightly-manifests"
+        destination.mkdir()
+        environment = dict(os.environ, NIGHTLY_DATE_STAMP=stamp,
+                           NIGHTLY_MANIFEST_DIR=str(destination), SOURCE_DATE_EPOCH=EPOCH,
+                           NIGHTLY_ROLLING_TAG=rolling, NIGHTLY_DATED_TAG=dated)
+        for name in ("KOVA_RELEASE_TAG", "KEEL_RELEASE_TAG", "RELEASE_TAG",
+                     "KEEL_SOURCE_ROOT", "MANIFEST_DIST_DIR"):
+            environment.pop(name, None)
+        result = subprocess.run([str(ROOT / "scripts/publish_dist.sh"), "--nightly-manifests",
+                                 REPOSITORY, "nightly", version, COMMIT, str(self.directory)],
+                                capture_output=True, text=True, env=environment)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual({p.name for p in destination.iterdir()}, {version, dated, rolling})
+        for tag in (version, dated, rolling):
+            manifest = json.loads((destination / tag / "manifest.json").read_text())
+            self.assertEqual(manifest["release_tag"], tag)
+
     def test_nightly_manifests_share_assets_across_three_tags(self):
         for stamp in ("20261205", "202612091435", "202402292359", *NIGHTLY_YEAR_BOUNDARY_STAMPS):
             nightly = f"v0.4.4-nightly.{stamp}"

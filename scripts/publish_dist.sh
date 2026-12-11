@@ -168,6 +168,14 @@ if [[ "$channel" == nightly ]]; then
     nightly_stamp=${version##*-nightly.}
     case "$release_tag" in
         nightly) ;;
+        nightly-dev-*)
+            dev_base=${version%%-nightly.*}
+            dev_tag="nightly-dev-${dev_base#v}"
+            if [[ "$release_tag" != "$dev_tag" && "$release_tag" != "$dev_tag-$nightly_stamp" ]]; then
+                echo "error: nightly dev tag $release_tag does not match version $version" >&2
+                exit 1
+            fi
+            ;;
         nightly-[0-9]*)
             tagged_stamp=${release_tag#nightly-}
             if [[ ! "$tagged_stamp" =~ ^$nightly_stamp_pattern$ ||
@@ -581,7 +589,9 @@ if (( nightly_manifests )); then
     nightly_dir=${NIGHTLY_MANIFEST_DIR:-}
     [[ -d "$nightly_dir" ]] ||
         { echo "error: nightly manifest destination does not exist: $nightly_dir" >&2; exit 1; }
-    for tag in "$version" "nightly-$date_stamp" nightly; do
+    rolling_tag=${NIGHTLY_ROLLING_TAG:-nightly}
+    dated_tag=${NIGHTLY_DATED_TAG:-nightly-$date_stamp}
+    for tag in "$version" "$dated_tag" "$rolling_tag"; do
         destination="$nightly_dir/$tag"
         mkdir -p -- "$destination"
         ln -- "$artifact_dir/SHA256SUMS.txt" \
