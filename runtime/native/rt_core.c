@@ -28,7 +28,9 @@
 #define BUDGET_CLOSED (UINT32_C(1) << 31)
 
 /* Keep public struct storage and alignment identical in C and C++. */
+#if !defined(KOVA_RT_PURE_CORE)
 static atomic_flag domain_gate = ATOMIC_FLAG_INIT;
+#endif
 
 static void lock_gate(atomic_flag* gate) {
     while (atomic_flag_test_and_set_explicit(gate, memory_order_acquire)) {}
@@ -38,30 +40,11 @@ static void unlock_gate(atomic_flag* gate) {
     atomic_flag_clear_explicit(gate, memory_order_release);
 }
 
-#if defined(KOVA_RT_PURE_CORE)
-void kova_core_lock_domain(void) { lock_gate(&domain_gate); }
-void kova_core_unlock_domain(void) { unlock_gate(&domain_gate); }
-#endif
-
 #if !defined(KOVA_SEED_CORE_ONLY)
 static atomic_flag test_alloc_gate = ATOMIC_FLAG_INIT;
 #endif
 
-#if defined(KOVA_RT_PURE_CORE)
-bool kova_core_slot_cleanup_matches(const keel_cleanup_node_t* node, keel_cleanup_fn_t callback) {
-    return node->fn == callback;
-}
-
-static void kova_core_free_cap_slot(keel_scoped_slot_t* slot) { free(slot); }
-
-void kova_core_mark_heap_cap_slot(keel_scoped_slot_t* slot) {
-    slot->dispose = kova_core_free_cap_slot;
-}
-
-bool kova_core_is_heap_cap_slot(const keel_scoped_slot_t* slot) {
-    return slot->dispose == kova_core_free_cap_slot;
-}
-#else
+#if !defined(KOVA_RT_PURE_CORE)
 static void scoped_slot_cleanup(void* ctx, keel_cleanup_reason_t reason) {
     (void)reason;
     keel_scoped_slot_t* slot = ctx;
@@ -337,7 +320,7 @@ bool keel_task_budget_release(keel_task_scope_t* scope, int64_t bytes) {
 }
 #endif
 
-#if !defined(KOVA_SEED_CORE_ONLY)
+#if !defined(KOVA_RT_PURE_CORE)
 enum { FATAL_EMPTY, FATAL_READY, FATAL_EMITTED };
 _Static_assert(KEEL_ATOMIC_ALWAYS_LOCK_FREE(unsigned int, ATOMIC_INT_LOCK_FREE),
                "fatal packet requires lock-free publication");
@@ -448,6 +431,9 @@ keel_trap_action_t keel_rt_evaluate_trap(const char* kind, const char* msg) {
     return KEEL_TRAP_ISOLATE_TASK;
 }
 
+#endif
+
+#if !defined(KOVA_SEED_CORE_ONLY)
 #if !defined(KOVA_RT_PURE_CORE)
 void keel_manual_clock_init(keel_manual_clock_t* clk, int64_t start_ns) {
     memset(clk, 0, sizeof(*clk));

@@ -611,6 +611,7 @@ if(KOVA_RT_PURE_CORE)
         "${CMAKE_CURRENT_SOURCE_DIR}/runtime/core/capability.kova"
         "${CMAKE_CURRENT_SOURCE_DIR}/runtime/core/clock.kova"
         "${CMAKE_CURRENT_SOURCE_DIR}/runtime/core/domain.kova"
+        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/core/fatal.kova"
         "${CMAKE_CURRENT_SOURCE_DIR}/runtime/core/sim.kova")
 endif()
 if(KOVA_RT_PURE_TYPES)
@@ -867,6 +868,7 @@ add_library(keel_rt_sys_objects OBJECT
 )
 if(KOVA_RT_PURE_CORE)
     target_compile_definitions(keel_rt_sys_objects PRIVATE KOVA_RT_PURE_CORE=1)
+    target_sources(keel_rt_sys_objects PRIVATE runtime/native/rt_core_pal.c)
 endif()
 if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_sources(keel_rt_sys_objects PRIVATE runtime/native/rt_bench_native.c runtime/native/rt_bench_profile.c)

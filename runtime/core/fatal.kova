@@ -1,0 +1,152 @@
+//! Allocation-free fatal packet publication and lock-aware trap evaluation.
+
+package rt.core.fatal
+
+import rt.atomic.{
+    atomic_cmpxchg_u64_raw, atomic_load_u32, atomic_load_u64, atomic_store_u32, atomic_store_u64,
+}
+
+extern "C" fn memset(address: usize, value: i32, bytes: usize) -> usize
+extern "C" fn memcpy(destination: usize, source: usize, bytes: usize) -> usize
+extern "C" fn keel_current_frame() -> i64
+extern "C" fn keel_monotonic_now_ns() -> u64
+extern "C" fn kova_core_fatal_storage() -> i64
+extern "C" fn kova_core_os_thread_id() -> u64
+extern "C" fn kova_core_fatal_pause()
+extern "C" fn kova_core_publish_fatal(trap_kind: u32, task_id: u64)
+
+const KOVA_FATAL_EMPTY: u32 = 0
+const KOVA_FATAL_READY: u32 = 1
+const KOVA_FATAL_EMITTED: u32 = 2
+const KOVA_FATAL_STATE: i64 = 8
+const KOVA_FATAL_PACKET: i64 = 16
+const KOVA_PACKET_BYTES: usize = 416
+const KOVA_PACKET_MESSAGE: i64 = 48
+const KOVA_PACKET_DOMAIN_ID: i64 = 304
+const KOVA_PACKET_THREAD_ID: i64 = 312
+const KOVA_PACKET_TASK_ID: i64 = 320
+const KOVA_PACKET_TIME: i64 = 328
+const KOVA_PACKET_KIND: i64 = 336
+const KOVA_PACKET_PC_COUNT: i64 = 340
+const KOVA_PACKET_PCS: i64 = 344
+const KOVA_PACKET_HOLDING_LOCK: i64 = 408
+const KOVA_INFO_MESSAGE: i64 = 8
+const KOVA_INFO_PCS: i64 = 16
+const KOVA_INFO_PC_COUNT: i64 = 80
+const KOVA_INFO_HOLDING_LOCK: i64 = 84
+const KOVA_ARITHMETIC_OVERFLOW: u32 = 3
+const KOVA_OBS_ARITH_OVERFLOW: u32 = 101
+const KOVA_EMISSION_TIMEOUT_NS: u64 = 500000000
+
+fn kova_fatal_load[T](address: i64) -> T { return unsafe { ptr_load[T](address, 0) } }
+fn kova_fatal_store[T](address: i64, value: T) { unsafe { ptr_store[T](address, 0, value) } }
+fn kova_fatal_address(address: i64) -> usize { return builtin.lossy_to[usize](address) }
+
+fn kova_fatal_copy(destination: i64, capacity: i64, source: i64) {
+    let mut index = 0
+    if source != 0 {
+        while index + 1 < capacity {
+            let byte = kova_fatal_load[u8](source + index)
+            if byte == 0 { break }
+            kova_fatal_store[u8](destination + index, byte)
+            index += 1
+        }
+    }
+    kova_fatal_store[u8](destination + index, 0)
+}
+
+fn kova_fatal_record(kind: i64, message: i64, info: i64, domain_id: u64, task_id: u64) -> bool {
+    let storage = unsafe { kova_core_fatal_storage() }
+    let owner = unsafe { kova_core_os_thread_id() }
+    if !atomic_cmpxchg_u64_raw(kova_fatal_address(storage), 0, owner, 0) { return false }
+    let packet = storage + KOVA_FATAL_PACKET
+    kova_fatal_copy(packet, 48, kind)
+    kova_fatal_copy(packet + KOVA_PACKET_MESSAGE, 256, message)
+    kova_fatal_store[u64](packet + KOVA_PACKET_DOMAIN_ID, domain_id)
+    kova_fatal_store[u64](packet + KOVA_PACKET_THREAD_ID, owner)
+    kova_fatal_store[u64](packet + KOVA_PACKET_TASK_ID, task_id)
+    kova_fatal_store[u64](packet + KOVA_PACKET_TIME, unsafe { keel_monotonic_now_ns() })
+    let mut trap_kind: u32 = 0
+    if info != 0 {
+        trap_kind = kova_fatal_load[u32](info)
+        let count = kova_fatal_load[u32](info + KOVA_INFO_PC_COUNT)
+        let bounded: u32 = if count > 8 { 8 } else { count }
+        kova_fatal_store[u32](packet + KOVA_PACKET_KIND, trap_kind)
+        kova_fatal_store[u32](packet + KOVA_PACKET_PC_COUNT, bounded)
+        let bytes = builtin.to[usize](bounded) * (sizeof[usize]() as usize)
+        let _copied = unsafe { memcpy(kova_fatal_address(packet + KOVA_PACKET_PCS), kova_fatal_address(info + KOVA_INFO_PCS), bytes) }
+        kova_fatal_store[bool](packet + KOVA_PACKET_HOLDING_LOCK, kova_fatal_load[bool](info + KOVA_INFO_HOLDING_LOCK))
+    }
+    unsafe {
+        kova_core_publish_fatal(if trap_kind == KOVA_ARITHMETIC_OVERFLOW { KOVA_OBS_ARITH_OVERFLOW } else { trap_kind }, task_id)
+    }
+    atomic_store_u32(kova_fatal_address(storage + KOVA_FATAL_STATE), KOVA_FATAL_READY, .Release)
+    return true
+}
+
+@export("keel_rt_record_fatal_packet")
+fn kova_record_fatal_packet(kind: i64, message: i64, domain_id: u64, task_id: u64) -> bool {
+    return kova_fatal_record(kind, message, 0, domain_id, task_id)
+}
+
+@export("keel_rt_record_fatal_trap")
+fn kova_record_fatal_trap(kind: i64, info: i64, domain_id: u64, task_id: u64) -> bool {
+    return kova_fatal_record(kind, kova_fatal_load[i64](info + KOVA_INFO_MESSAGE), info, domain_id, task_id)
+}
+
+@export("keel_rt_get_fatal_packet")
+fn kova_fatal_packet() -> i64 {
+    let storage = unsafe { kova_core_fatal_storage() }
+    let state = atomic_load_u32(kova_fatal_address(storage + KOVA_FATAL_STATE), .Acquire)
+    return if state >= KOVA_FATAL_READY { storage + KOVA_FATAL_PACKET } else { 0 }
+}
+
+@export("keel_rt_mark_fatal_emitted")
+fn kova_mark_fatal_emitted() {
+    let storage = unsafe { kova_core_fatal_storage() }
+    let owner = atomic_load_u64(kova_fatal_address(storage), .Relaxed)
+    let state = kova_fatal_address(storage + KOVA_FATAL_STATE)
+    if owner == unsafe { kova_core_os_thread_id() } && atomic_load_u32(state, .Relaxed) == KOVA_FATAL_READY {
+        atomic_store_u32(state, KOVA_FATAL_EMITTED, .Release)
+    }
+}
+
+@export("keel_rt_wait_fatal_emitted")
+fn kova_wait_fatal_emitted() -> bool {
+    let storage = unsafe { kova_core_fatal_storage() }
+    let owner = atomic_load_u64(kova_fatal_address(storage), .Relaxed)
+    if owner == 0 || owner == unsafe { kova_core_os_thread_id() } { return false }
+    let start = unsafe { keel_monotonic_now_ns() }
+    let state = kova_fatal_address(storage + KOVA_FATAL_STATE)
+    while atomic_load_u32(state, .Acquire) != KOVA_FATAL_EMITTED {
+        if unsafe { keel_monotonic_now_ns() }.wrapping_sub(start) >= KOVA_EMISSION_TIMEOUT_NS { return false }
+        unsafe { kova_core_fatal_pause() }
+    }
+    return true
+}
+
+@export("keel_rt_reset_fatal_packet_for_test")
+fn kova_reset_fatal_packet() {
+    let storage = unsafe { kova_core_fatal_storage() }
+    let _zeroed = unsafe { memset(kova_fatal_address(storage + KOVA_FATAL_PACKET), 0, KOVA_PACKET_BYTES) }
+    atomic_store_u32(kova_fatal_address(storage + KOVA_FATAL_STATE), KOVA_FATAL_EMPTY, .Relaxed)
+    atomic_store_u64(kova_fatal_address(storage), 0, .Relaxed)
+}
+
+@export("keel_rt_enter_shared_write_lock")
+fn kova_enter_shared_write_lock() {
+    let frame = unsafe { keel_current_frame() }
+    kova_fatal_store[i32](frame, kova_fatal_load[i32](frame) + 1)
+}
+
+@export("keel_rt_exit_shared_write_lock")
+fn kova_exit_shared_write_lock() {
+    let frame = unsafe { keel_current_frame() }
+    let depth = kova_fatal_load[i32](frame)
+    if depth > 0 { kova_fatal_store[i32](frame, depth - 1) }
+}
+
+@export("keel_rt_evaluate_trap")
+fn kova_evaluate_trap(_kind: i64, _message: i64) -> i32 {
+    return if kova_fatal_load[i32](unsafe { keel_current_frame() }) > 0 { 1 } else { 0 }
+}
