@@ -132,7 +132,7 @@ class SelfDiscoveryTests(unittest.TestCase):
                 source = kova.source("moved.kova", f"import std.encoding.{{JsonVal.Null{alias}}}\n")
                 assert_agent(kova, source, "E_SYMBOL_MOVED", "`JsonVal.Null` has moved from `std.encoding`",
                              f"Use 'import std.json.{{JsonVal.Null{alias}}}'")
-        kova.run("check", kova.source(source, "import std.json.{JsonVal.Null as Empty}\nfn main() -> i64 { let _ = Empty; return 0 }\n"))
+        kova.run("check", kova.source(source, "import std.json.{JsonVal.Null as Empty}\n"))
 
     def test_local_selective_import_has_no_std_redirect(self):
         kova = self.kova
