@@ -3,6 +3,7 @@
 #include "keel/runtime/rt_keel_abi.h"
 #include "keel/runtime/rt_os_crypto.h"
 #include "keel/runtime/rt_stackless.h"
+#include "rt_sched_deque.h"
 #include "rt_stackless_internal.h"
 
 #include <errno.h>
@@ -109,7 +110,12 @@ typedef struct {
     ready_sched_t* sched;
     size_t index;
     keel_os_thread_t thread;
-    ready_queue_t deque;
+#if defined(_MSC_VER) && !defined(__clang__)
+    __declspec(align(64)) kova_sched_deque_t deque;
+#else
+    _Alignas(64) kova_sched_deque_t deque;
+#endif
+    ready_queue_t resumed;
     keel_exec_cache_t fibers;
     /* Tier 3: tasks bound to this worker thaw here, never on a thief. */
     ready_queue_t frozen_ready;
@@ -954,12 +960,15 @@ keel_obs_status_t keel_ws_sched_obs_snapshot(void* ctx, uint16_t opcode, uint64_
 static void queue_task(ready_sched_t* sched, ready_task_t* task, bool resumed) {
     ws_worker_t* worker = current_worker;
     if (worker && worker->sched == sched) {
-        /* New local work is LIFO. Resumed work goes on the steal side so
-         * yielding gives other local tasks a chance, even with one worker. */
-        ready_push(&worker->deque, task, resumed);
-    } else {
-        ready_push(&sched->injection, task, false);
+        /* Keep yielded work behind fresh local work and visible to thieves. */
+        if (resumed) {
+            ready_push(&worker->resumed, task, true);
+            return;
+        }
+        if (kova_sched_deque_push(&worker->deque, (uintptr_t)task)) return;
     }
+    /* Remote producers and full deques both use the intrusive injection queue. */
+    ready_push(&sched->injection, task, false);
 }
 
 static void publish_task_locked(ready_sched_t* sched, ready_task_t* task, bool resumed) {
@@ -1003,7 +1012,7 @@ static void ready_task_woken(void* owner, keel_exec_rec_t* rec) {
         if (worker && worker->sched == sched && dispatching_rec != rec) {
             ready_task_t* prev = atomic_exchange_explicit(&worker->run_next, task,
                                                           memory_order_acq_rel);
-            if (prev) ready_push(&worker->deque, prev, true);
+            if (prev) ready_push(&worker->resumed, prev, true);
         } else if (wake_batch.depth && !worker && sched->num_workers) {
             append_wake_batch(sched, task);
             return;
@@ -1345,7 +1354,8 @@ static ready_task_t* worker_take(ws_worker_t* worker, bool* stolen) {
     if (!task && (fair || (worker->pops & 31) == 0)) {
         task = ready_pop(&sched->injection, true);
     }
-    if (!task) task = ready_pop(&worker->deque, false);
+    if (!task) task = (ready_task_t*)kova_sched_deque_pop(&worker->deque);
+    if (!task) task = ready_pop(&worker->resumed, false);
     if (!task) task = ready_pop(&sched->injection, true);
     if (task) return task;
     /* The fair turn skipped the direct slot above; drain it before sleep. */
@@ -1356,7 +1366,8 @@ static ready_task_t* worker_take(ws_worker_t* worker, bool* stolen) {
     for (size_t i = 1; i < sched->num_workers; ++i) {
         if (++victim == sched->num_workers) victim = 0;
         ws_worker_t* target = &sched->workers[victim];
-        task = ready_pop(&target->deque, true);
+        task = ready_pop(&target->resumed, true);
+        if (!task) task = (ready_task_t*)kova_sched_deque_steal(&target->deque);
         if (!task) task = worker_take_run_next(target);
         if (task) {
             *stolen = true;
@@ -1479,21 +1490,28 @@ static size_t default_workers(void) {
     return count <= 32 ? (size_t)count : 32;
 }
 
-static bool worker_init(ws_worker_t* worker, ready_sched_t* sched, size_t index) {
+static bool worker_init(ws_worker_t* worker, ready_sched_t* sched, size_t index, size_t max_tasks) {
     worker->sched = sched;
     worker->index = index;
     atomic_init(&worker->run_next, NULL);
     if (!keel_exec_cache_init(&worker->fibers)) return false;
-    if (!ready_queue_init(&worker->deque)) goto fail_cache;
-    if (!ready_queue_init(&worker->frozen_ready)) goto fail_deque;
+    size_t capacity = 32;
+    while (capacity < 4096 && (!max_tasks || capacity < max_tasks)) capacity *= 2;
+    worker->deque.slots = calloc(capacity, sizeof(*worker->deque.slots));
+    if (!worker->deque.slots) goto fail_cache;
+    worker->deque.mask = capacity - 1;
+    if (!ready_queue_init(&worker->resumed)) goto fail_deque;
+    if (!ready_queue_init(&worker->frozen_ready)) goto fail_resumed;
     if (!ready_queue_init(&worker->waiting)) goto fail_frozen;
     if (obs_init(&worker->obs, sched, (uint32_t)index)) return true;
 
     keel_os_mutex_destroy(&worker->waiting.gate);
 fail_frozen:
     keel_os_mutex_destroy(&worker->frozen_ready.gate);
+fail_resumed:
+    keel_os_mutex_destroy(&worker->resumed.gate);
 fail_deque:
-    keel_os_mutex_destroy(&worker->deque.gate);
+    free(worker->deque.slots);
 fail_cache:
     keel_exec_cache_destroy(&worker->fibers);
     return false;
@@ -1506,7 +1524,8 @@ static void workers_destroy(ready_sched_t* sched, size_t count) {
         obs_destroy(&worker->obs);
         keel_exec_cache_destroy(&worker->fibers);
         if (worker->shared_stack) keel_stack_release(&sched->stacks, worker->shared_stack);
-        keel_os_mutex_destroy(&worker->deque.gate);
+        free(worker->deque.slots);
+        keel_os_mutex_destroy(&worker->resumed.gate);
         keel_os_mutex_destroy(&worker->frozen_ready.gate);
         keel_os_mutex_destroy(&worker->waiting.gate);
     }
@@ -1531,7 +1550,7 @@ keel_ws_sched_t* keel_ws_sched_create(size_t num_workers, size_t max_tasks) {
     size_t initialized = 0, started = 0;
     if (!sched->workers) goto fail;
     for (; initialized < sched->num_workers; ++initialized) {
-        if (!worker_init(&sched->workers[initialized], sched, initialized)) goto fail;
+        if (!worker_init(&sched->workers[initialized], sched, initialized, max_tasks)) goto fail;
     }
     for (; started < sched->num_workers; ++started) {
         ws_worker_t* worker = &sched->workers[started];
