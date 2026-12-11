@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Check every public std package from a consumer outside the checkout."""
+"""Check public std imports and reserved std.contracts from an external consumer."""
 
 import argparse
+import json
 import os
 from pathlib import Path
 import re
@@ -144,19 +145,37 @@ def verify_dependencies(depfile, distribution, entry):
         raise ValueError(f"dependency trace is missing the consumer or staged std sources: {depfile}")
 
 
-def check_import(compiler, consumer, distribution, package, symbol, env):
+def check_import(compiler, consumer, distribution, package, symbol, env, *, reserved):
     entry = consumer / (package + ".keel")
     output = entry.with_suffix(".o")
     depfile = entry.with_suffix(".d")
     entry.write_text(f"import {package}.{{{symbol}}}\nfn main() -> void {{}}\n", encoding="utf-8")
+    command = [compiler, "build", entry, "--emit-obj", "-o", output, "--emit-depfile", depfile]
+    if reserved:
+        command.append("--format=json")
     try:
         result = subprocess.run(
-            [compiler, "build", entry, "--emit-obj", "-o", output, "--emit-depfile", depfile],
+            command,
             cwd=consumer, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             encoding="utf-8", timeout=60,
         )
     except subprocess.TimeoutExpired:
         return "timed out after 60 seconds"
+
+    if reserved:
+        message = f"cannot import internal module `{package}`"
+        if result.returncode == 1:
+            try:
+                [diagnostic] = json.loads(result.stdout)["diagnostics"]
+                if (
+                    diagnostic["code"] == "E0925"
+                    and diagnostic["severity"] == "error"
+                    and diagnostic["message"] == message
+                ):
+                    return None
+            except (KeyError, TypeError, ValueError):
+                pass
+        return f"expected E0925: {message}\nrc={result.returncode}\n{result.stdout.strip()[-2000:]}"
 
     if result.returncode != 0:
         return f"rc={result.returncode}\n{result.stdout.strip()[-2000:]}"
@@ -179,7 +198,8 @@ def main():
     if not packages:
         parser.error("discovered no public std packages")
 
-    passed = 0
+    compiled = 0
+    rejected = 0
     temp_base = Path(tempfile.gettempdir()).resolve()
     if temp_base.is_relative_to(ROOT):
         temp_base = ROOT.parent
@@ -207,14 +227,24 @@ def main():
                 print(f"FAIL {package} has no public declaration to import", flush=True)
                 continue
             symbol = min(exports)
-            failure = check_import(compiler, consumer, distribution, package, symbol, env)
-            if failure is None:
-                passed += 1
-                print(f"PASS {package}.{{{symbol}}} rc=0", flush=True)
-            else:
+            # Keep the reserved contracts in the inventory and check that the
+            # staged compiler enforces the same boundary as the checkout.
+            reserved = package == "std.contracts" or package.startswith("std.contracts.")
+            failure = check_import(compiler, consumer, distribution, package, symbol, env, reserved=reserved)
+            if failure is not None:
                 print(f"FAIL {package}.{{{symbol}}} {failure}", flush=True)
+            elif reserved:
+                rejected += 1
+                print(f"PASS {package}.{{{symbol}}} rejected with E0925", flush=True)
+            else:
+                compiled += 1
+                print(f"PASS {package}.{{{symbol}}} rc=0", flush=True)
 
-    print(f"External std imports passed {passed}/{len(packages)}")
+    passed = compiled + rejected
+    print(
+        f"External std import checks passed {passed}/{len(packages)} "
+        f"({compiled} compiled, {rejected} rejected with E0925)"
+    )
     return 0 if passed == len(packages) else 1
 
 
