@@ -49,6 +49,16 @@ def main():
             shutil.copy2(path, destination)
     (args.destination / "std" / mem).write_text(compatible, encoding="utf-8")
 
+    # The seed predates layout witness derives. The endian wrappers are not used
+    # by the compiler; the current frontend checks their full declarations.
+    endian = args.destination / "std" / "mem" / "endian.kova"
+    endian.write_text(
+        endian.read_text(encoding="utf-8").replace(
+            "@derive(BitwiseCopy, AnyBitPattern, NoPadding)\n", ""
+        ),
+        encoding="utf-8",
+    )
+
     link_source(args.source / "core", args.destination / "core")
     # The seed and the prebuilt Stage-0 authorize atomic intrinsics in rt.atomic.
     staged_rt = args.destination / "runtime"
