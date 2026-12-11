@@ -188,6 +188,26 @@ fn read(addr: usize) -> u64 {
         path = self.source(PREAMBLE)
         self.run_kova("check", path, diagnostic="E0926", bundled=False, source_root=self.distribution)
 
+    def test_atomic_intrinsics_are_impure(self):
+        path = self.source(PREAMBLE + """
+@pure
+fn write(addr: usize) {
+    unsafe { __kova_atomic_store_u64(addr, 1, .Release) }
+}
+""")
+        details = self.run_kova("check", path, diagnostic="E0209")
+        self.assertIn("__kova_atomic_store_u64", details)
+
+    def test_atomic_intrinsics_guarantee_no_alloc_and_no_suspend(self):
+        path = self.source(PREAMBLE + """
+@no_alloc
+@no_suspend
+fn write(addr: usize) {
+    unsafe { __kova_atomic_store_u64(addr, 1, .Release) }
+}
+""")
+        self.run_kova("check", path)
+
     def test_threaded_wasm_requires_atomics_and_shared_memory(self):
         path = self.source(PREAMBLE + """
 fn read(addr: usize) -> u64 {
