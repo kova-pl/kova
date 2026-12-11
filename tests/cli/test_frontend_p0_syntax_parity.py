@@ -163,6 +163,17 @@ class FrontendParityTest(unittest.TestCase):
                 self.invoke("check", self.source(self.copy_source("32", fields)))
         self.invoke("check", self.source(self.copy_source("16", "big: move big")))
 
+    def test_tuple_destructuring_copy_budget(self):
+        for pattern in ("(a, b)", "((a, b))", "(a, b,)"):
+            with self.subTest(pattern=pattern):
+                source = f"""
+                    @max_copy_bytes(0)
+                    fn f(x: (i64, i64)) -> i64 {{ let {pattern} = x; return a + b }}
+                    """
+                message = self.reject(source, "E0956")
+                self.assertIn("(16 bytes) exceeds `@max_copy_bytes(0)`", message)
+                self.invoke("check", self.source(source.replace("@max_copy_bytes(0)", "@max_copy_bytes(16)")))
+
     @staticmethod
     def copy_source(budget, fields="big"):
         return f"""
