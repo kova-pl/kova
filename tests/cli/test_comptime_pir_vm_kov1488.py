@@ -30,6 +30,26 @@ class ComptimePirVM(CompilerTest):
         fixture = ROOT / "tests/conformance/comptime_pir_vm_pure_fn_values.kova"
         self.command(self.compiler, "run", fixture)
 
+    def test_forward_layout_uses_its_own_type_environment(self):
+        fixture = self.source("generic_layout", """\
+comptime fn size[T]() -> i64 {
+    let holder = Holder { value: T { number: 3 } }
+    let extra: T = 1
+    return holder.value.number + extra
+}
+struct Packet { bytes: [u8; size[i64]()] }
+struct Holder { value: T }
+struct T { number: i64 }
+fn main() -> i64 {
+    let packet = Packet { bytes: [0; 4] }
+    assert_eq(packet.bytes.len(), 4)
+    let holder = Holder { value: T { number: 5 } }
+    assert_eq(holder.value.number, 5)
+    return 0
+}
+""")
+        self.command(self.compiler, "run", fixture)
+
     def emit_metadata(self, source, metadata):
         log = self.directory / "metadata.log"
         with metadata.open("wb") as output, log.open("wb") as errors:
