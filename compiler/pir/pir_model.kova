@@ -1,7 +1,7 @@
 package stage1.pir.pir_model
 
 import std.bytes.{Bytes}
-import std.collections.{Vec}
+import std.collections.{HashMap, Vec}
 import std.mem.{ArenaMgr, __alloc_state, __free_state}
 
 pub const PIR_NONE: u32 = 0xffffffff
@@ -19,6 +19,8 @@ pub enum PirError {
     InvalidLayout,
     ChecksumMismatch,
     BodyHashMismatch,
+    EffectContract,
+    SuspendBorrow,
 }
 
 // One-based line and byte column. file_id indexes PirModule.files.
@@ -129,6 +131,8 @@ pub struct PirModule {
 
 struct PirStorage {
     pools: PirPools,
+    invoke_targets: HashMap[i64, u32],
+    publishable: bool = false,
     fn_hir_high_watermark: i64 = 0,
 }
 
@@ -148,6 +152,10 @@ impl PirModule {
         return unsafe { ptr_load[PirStorage](self.storage, 0).pools }
     }
 
+    pub fn invoke_targets(self) -> HashMap[i64, u32] {
+        return unsafe { ptr_load[PirStorage](self.storage, 0).invoke_targets }
+    }
+
     pub fn fn_hir_high_watermark(self) -> i64 {
         return unsafe { ptr_load[PirStorage](self.storage, 0).fn_hir_high_watermark }
     }
@@ -160,11 +168,25 @@ impl PirModule {
         }
     }
 
+    pub fn is_publishable(self) -> bool {
+        return unsafe { ptr_load[PirStorage](self.storage, 0).publishable }
+    }
+
+    pub fn mark_lowered(self) { pir_set_publication(self.storage, false) }
+    pub fn mark_publishable(self) { pir_set_publication(self.storage, true) }
+
     pub fn destroy(self) {
         self.pools().destroy()
+        self.invoke_targets().destroy()
         if let Some(arena) = self.ir_arena { arena.destroy() }
         __free_state(self.storage)
     }
+}
+
+fn pir_set_publication(storage: i64, publishable: bool) {
+    let mut state = unsafe { ptr_load[PirStorage](storage, 0) }
+    state.publishable = publishable
+    unsafe { ptr_store[PirStorage](storage, 0, state) }
 }
 
 fn pir_create_pools(arena: Option[ArenaMgr]) -> Result[PirModule, PirError] {
@@ -253,7 +275,8 @@ fn pir_create_pools(arena: Option[ArenaMgr]) -> Result[PirModule, PirError] {
         files: files,
         content: content,
     }
-    unsafe { ptr_store[PirStorage](storage, 0, PirStorage { pools: pools }) }
+    let targets = HashMap[i64, u32].new()
+    unsafe { ptr_store[PirStorage](storage, 0, PirStorage { pools: pools, invoke_targets: targets }) }
     return Ok(PirModule { storage: storage, ir_arena: arena })
 }
 

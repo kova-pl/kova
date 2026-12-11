@@ -7,13 +7,15 @@ import stage1.llvm_kir_parse.{
     LkpField, LkpFunc, LkpInst, LkpLocation, LkpModule, LkpOperand, LkpPattern, LkpSignature,
 }
 import std.bytes.{Bytes}
-import std.collections.{HashMap, Vec}
+import std.collections.{HashMap, HashSet, Vec}
 import std.text.{byte_at, byte_len, byte_slice}
 import pir_model
 import pir_grammar
 import pir_bytes.{pir_append_digest, pir_append_word, pir_blake3}
 import pir_hash.{PIR_MAX_HASH_BYTES, pir_check_body_budget, pir_hash_validated_body}
 import pir_validate.{pir_validate}
+import pir_verify_scc.{PirEffectContract, PirEffectViolation, PIR_EFFECT_SUSPEND, pir_symbol, pir_verify_scc}
+import pir_borrow.{PirBorrowViolation, pir_borrow_invoke_targets, pir_verify_borrows}
 
 // Private producer profile carried by ordinary KPIR v1 records. Structured
 // operations that have no v1 opcode use intrinsic calls. A block descriptor
@@ -34,6 +36,7 @@ pub const LKP_PIR_BLOCK_BODY: String = "/lkp/block"
 
 struct LkpPirBuilder {
     module: LkpModule,
+    invoke_targets: HashMap[i64, String],
     pools: PirPools,
     symbols: HashMap[String, u32],
     files: HashMap[String, u16],
@@ -499,7 +502,7 @@ fn lkpp_lower_node(body: LkpPirBody, index: i64, typed: HirLoweringNode) -> Resu
 
     row.opcode = PIR_CALL
     row.op0 = try lkpp_id32(pools.extra_u32_pool.len())
-    if op == "call" || op == "INVOKE" || op == "INVOKE_NOSUSPEND" {
+    if op == "call" || op == "INVOKE" {
         let target = if op == "call" {
             try lkpp_callee(builder, args.index_get(0).text, false, if ty == PIR_NONE { builtin.truncate[u32](LKP_PIR_INDEX) } else { ty })
         } else { try lkpp_as_value(body, args.index_get(0).index) }
@@ -588,7 +591,12 @@ fn lkpp_lower_function(builder: LkpPirBuilder, f: LkpFunc, pir: PirModule) -> Re
     let decl = try lkpp_span(body, f.location, true)
     try lkpp_push(pools.scopes, PirScope { parent_id: PIR_NONE, span_id: decl })
     for i in 0..instruction_order.len() {
-        try lkpp_push(pools.insts, try lkpp_lower_node(body, instruction_order.index_get(i), nodes.index_get(i)))
+        let id = instruction_order.index_get(i)
+        if let Some(name) = builder.invoke_targets.get(id) {
+            let target = try lkpp_callee(builder, name, false, builtin.truncate[u32](LKP_PIR_INDEX))
+            let _stored = pir.invoke_targets().insert(pools.insts.len(), target)
+        }
+        try lkpp_push(pools.insts, try lkpp_lower_node(body, id, nodes.index_get(i)))
     }
     for b in 0..body.block_order.len() {
         try lkpp_lower_block_descriptor(body, body.block_order.index_get(b), b)
@@ -680,32 +688,104 @@ fn lkpp_lower(builder: LkpPirBuilder, pir: PirModule) -> Result[void, PirError] 
     defer decl_arena.destroy()
     let worklist = with (mem: decl_arena) { hir_monomorphization_worklist(builder.module) }
     for f in worklist { try lkpp_lower_function(builder, f, pir) }
-    try pir_validate(pools)
+    return pir_validate(pools)
+}
+
+pub fn lkp_pir_publish(pir: PirModule) -> Result[void, PirError] {
+    let mut pools = pir.pools()
     try pir_check_body_budget(pools)
     for i in 0..pools.pods.len() {
         let mut pod = pools.pods.index_get(i)
         pod.body_blake3 = try pir_hash_validated_body(pools, pod)
         pools.pods.index_set(i, pod)
     }
+    pir.mark_publishable()
     return Ok(void)
 }
 
-pub fn lkp_to_pir(module: LkpModule, input: String) -> Result[PirModule, PirError] {
+pub fn lkp_to_pir_lowered(module: LkpModule, input: String) -> Result[PirModule, PirError] {
     if module.version != 2 { return Err(PirError.UnsupportedVersion) }
     let pir = try PirModule.create_in_arena()
     let symbols = HashMap[String, u32].new()
     let files = HashMap[String, u16].new()
     let signatures = HashMap[String, u32].new()
+    let invokes = pir_borrow_invoke_targets(module)
     defer symbols.destroy()
     defer files.destroy()
     defer signatures.destroy()
+    defer invokes.destroy()
     let builder = LkpPirBuilder {
-        module: module, pools: pir.pools(), symbols: symbols, files: files, signatures: signatures,
+        module: module, invoke_targets: invokes, pools: pir.pools(), symbols: symbols, files: files, signatures: signatures,
         fallback_file: if input == "" { "module.kova" } else { input },
     }
     lkpp_lower(builder, pir) catch err {
         pir.destroy()
         return Err(err)
+    }
+    return Ok(pir)
+}
+
+pub fn lkp_pir_effect_contracts(module: LkpModule) -> Vec[PirEffectContract] {
+    let contracts = Vec[PirEffectContract].new()
+    for f in module.functions {
+        if f.suspension == "may_suspend" {
+            contracts.push(PirEffectContract { symbol: f.signature.name, roots: PIR_EFFECT_SUSPEND })
+        } else if f.suspension == "no_suspend" {
+            contracts.push(PirEffectContract { symbol: f.signature.name, forbidden: PIR_EFFECT_SUSPEND })
+        }
+    }
+    return contracts
+}
+
+pub enum PirVerification {
+    Published,
+    Effect(PirEffectViolation),
+    Borrow(PirBorrowViolation),
+}
+
+pub fn lkp_pir_verify(module: LkpModule, pir: PirModule, views: HashSet[String],
+                     additional: Option[Vec[PirEffectContract]]) -> Result[PirVerification, PirError] {
+    let contracts = lkp_pir_effect_contracts(module)
+    defer contracts.destroy()
+    if let Some(extra) = additional { for contract in extra { contracts.push(contract) } }
+    if let Some(issue) = try pir_verify_scc(pir, contracts) { return Ok(PirVerification.Effect(issue)) }
+    let may_suspend = HashSet[String].create()
+    defer may_suspend.destroy()
+    let pools = pir.pools()
+    for pod in pools.pods {
+        if (pod.effect_mask & PIR_EFFECT_SUSPEND) != 0 {
+            let _added = may_suspend.insert(try pir_symbol(pools, pod.symbol_id))
+        }
+    }
+    for contract in contracts {
+        if (contract.roots & PIR_EFFECT_SUSPEND) != 0 { let _added = may_suspend.insert(contract.symbol) }
+    }
+    if !may_suspend.is_empty() {
+        let invokes = pir_borrow_invoke_targets(module)
+        defer invokes.destroy()
+        if let Some(issue) = pir_verify_borrows(module, views, invokes, may_suspend) {
+            return Ok(PirVerification.Borrow(issue))
+        }
+    }
+    try lkp_pir_publish(pir)
+    return Ok(PirVerification.Published)
+}
+
+fn lkpp_verify_and_publish(module: LkpModule, pir: PirModule) -> Result[void, PirError] {
+    let views = HashSet[String].create()
+    defer views.destroy()
+    return match try lkp_pir_verify(module, pir, views, None) {
+        PirVerification.Published => Ok(void),
+        PirVerification.Effect(_) => Err(PirError.EffectContract),
+        PirVerification.Borrow(_) => Err(PirError.SuspendBorrow),
+    }
+}
+
+pub fn lkp_to_pir(module: LkpModule, input: String) -> Result[PirModule, PirError] {
+    let pir = try lkp_to_pir_lowered(module, input)
+    lkpp_verify_and_publish(module, pir) catch error {
+        pir.destroy()
+        return Err(error)
     }
     return Ok(pir)
 }
