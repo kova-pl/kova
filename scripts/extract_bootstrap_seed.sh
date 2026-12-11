@@ -115,6 +115,9 @@ try:
             data = candidate.read_bytes()
             digest = hashlib.sha256(data).hexdigest()
             (prepared / manifest_name).write_text(
+                f"seed_tag=bootstrap-{commit}\n"
+                "seed_url_template=https://github.com/kova-pl/kova/releases/download/{tag}/{filename}\n"
+                "release_status=publish verified seed assets before removing tracked seeds\n"
                 f"seed_file={seed_name}\n"
                 "seed_format=kir-v1\n"
                 f"bitcode_file={bitcode_name}\n"

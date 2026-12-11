@@ -813,7 +813,15 @@ def stage1_keys(
                 {"stage0": digest, "imports": bootstrap_sources}, "stage0",
             )
         if bootstrap == "seed" or seed_fallback:
-            regular_file(root / "bootstrap/stage1_seed.bc", "Stage-1 seed")
+            seed_file = root / "bootstrap/stage1_seed.bc"
+            if not seed_file.is_file():
+                # After release cutover, the pinned manifest represents the
+                # seed in the source-tree hash without downloading at key time.
+                manifest = regular_file(root / "bootstrap/SEED_MANIFEST.txt", "Stage-1 seed manifest")
+                fields = dict(line.split("=", 1) for line in manifest.read_text().splitlines()
+                              if "=" in line and not line.lstrip().startswith("#"))
+                if not re.fullmatch(r"[0-9a-f]{64}", fields.get("bitcode_sha256", "")):
+                    raise ValueError("Stage-1 seed manifest lacks a valid bitcode_sha256")
             # The pinned bitcode has the legacy loader even after the Stage-0 pin moves.
             legacy_sources = bootstrap_sources if stage0_version == "0.4.3" else stage1_import_hash(root, entry, legacy=True)
             seed_key = executable_key({

@@ -44,7 +44,7 @@ with TemporaryDirectory(prefix="keel-seed-recovery-") as temp:
     build = root / "build"
     for directory in (scripts, bootstrap, build):
         directory.mkdir()
-    for name in ("extract_bootstrap_seed.sh", "verify_bootstrap.sh"):
+    for name in ("extract_bootstrap_seed.sh", "verify_bootstrap.sh", "fetch_bootstrap_seeds.py"):
         shutil.copy2(Path(source_root) / "scripts" / name, scripts)
 
     seed = bootstrap / "stage1_seed.kir"
@@ -211,6 +211,9 @@ if [[ ! "$cgu_count" =~ ^(auto|[1-9]|[1-5][0-9]|6[0-4])$ ]]; then
     echo "KEEL_CGU_COUNT must be an integer from 1 to 64 or auto" >&2
     exit 1
 fi
+
+# Recover a pending publication before checking the seed manifest and bytes.
+seed_publication "$ROOT_DIR/bootstrap" -- python3 "$ROOT_DIR/scripts/fetch_bootstrap_seeds.py" --manifest "$ROOT_DIR/bootstrap/SEED_MANIFEST.txt"
 
 echo "[1/5] Build public kova (Stage-1)"
 seed_publication "$ROOT_DIR/bootstrap" -- cmake --build "$BUILD_DIR" --target kova
