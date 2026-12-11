@@ -10,6 +10,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 HIR_FIXTURE = ROOT / "tests/conformance/hir_modal_with_ref_pin_and_evac_var.kova"
+STAGE1_FIXTURES = ROOT / "tests/stage1_conformance"
 
 
 class ModalAndLayoutTests(unittest.TestCase):
@@ -60,6 +61,24 @@ fn consume(frozen: FrozenIsland[i64]) {
 fn main() {}
 """, 1)
         self.assertIn("error[E0904]", diagnostic)
+
+    def test_any_bit_pattern_requires_c_layout(self):
+        source = """\
+@any_bit_pattern
+struct Packet { bits: u32 }
+
+fn main() -> i64 { return 0 }
+"""
+        diagnostic = self.check_source(source, 1)
+        self.assertIn("error[E0946]", diagnostic)
+        self.assertIn("add `@repr(.c)`", diagnostic)
+        self.check_source("@repr(.c)\n" + source, 0)
+
+    def test_any_bit_pattern_c_layout_still_rejects_bool(self):
+        fixture = STAGE1_FIXTURES / "v05_neg_any_bit_pattern_bool_e0946.kova"
+        diagnostic = self.invoke("check", fixture, 1)
+        self.assertIn("error[E0946]", diagnostic)
+        self.assertIn("field of type `bool`", diagnostic)
 
 
 if __name__ == "__main__":
