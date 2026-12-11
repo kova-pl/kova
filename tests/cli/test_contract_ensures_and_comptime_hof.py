@@ -80,7 +80,7 @@ fn main() -> i64 {
     def test_contracts_reject_non_boolean_and_impure_expressions(self):
         cases = [
             ("requires", "x", "boolean expression"),
-            ("requires", "valid(true)", "E0902"),
+            ("requires", "valid(true)", "type mismatch"),
             ("requires", "result == 0", "result"),
             ("ensures", "old(result) == 0", "result"),
             ("requires", "old(x) == 0", "ensures"),
