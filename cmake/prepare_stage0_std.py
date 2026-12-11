@@ -1,4 +1,4 @@
-"""Stage the source layout and std.mem providers understood by Stage-0."""
+"""Stage the source layout and contracts understood by Stage-0."""
 
 import argparse
 import re
@@ -52,8 +52,16 @@ def main():
         atomic.replace("package core.atomic", "package rt.atomic"), encoding="utf-8",
     )
     link_source(staged_rt, args.destination / "rt")
-    link_source(args.source / "compiler", args.destination / "stage1")
-    link_source(args.source / "compiler", args.destination / "compiler")
+    compiler = args.destination / "compiler"
+    shutil.copytree(args.source / "compiler", compiler)
+    # Stage-0 has single-callback effect contracts and predates I/O effect
+    # checking. Stage-1 checks the complete contracts in the original sources.
+    for name in ("cas_singleflight.kova", "macho_adhoc_codesign.kova"):
+        path = compiler / "dev_cache" / name
+        source = path.read_text(encoding="utf-8")
+        path.write_text(re.sub(r"^@effects_of\([^\n]*, [^\n]*\)\n", "", source, flags=re.MULTILINE),
+                        encoding="utf-8")
+    link_source(compiler, args.destination / "stage1")
 
 
 if __name__ == "__main__":

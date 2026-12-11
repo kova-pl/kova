@@ -1792,6 +1792,7 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
 endif()
 set(_keel_bootstrap_std_dir "${CMAKE_CURRENT_SOURCE_DIR}/std")
 set(_keel_bootstrap_source_root "${CMAKE_CURRENT_SOURCE_DIR}")
+set(_keel_bootstrap_entry "${_keel_stage1_entry}")
 set(_keel_bootstrap_std_dep)
 if(NOT _keel_compiler_only AND NOT KOVA_BOOTSTRAP MATCHES "\\.py$")
     # The bootstrap compilers only need the shared memory managers in std.mem.
@@ -1800,6 +1801,7 @@ if(NOT _keel_compiler_only AND NOT KOVA_BOOTSTRAP MATCHES "\\.py$")
     # Stage-0 resolves rt.* from KEEL_INSTALLED_ROOT when it contains std/.
     set(_keel_bootstrap_source_root "${_keel_bootstrap_inputs}")
     set(_keel_bootstrap_std_dir "${_keel_bootstrap_inputs}/std")
+    set(_keel_bootstrap_entry "${_keel_bootstrap_inputs}/${_keel_stage1_entry}")
     keel_source_path(_keel_bootstrap_mem "${CMAKE_CURRENT_SOURCE_DIR}/std/mem/mem")
     get_filename_component(_keel_bootstrap_mem_name "${_keel_bootstrap_mem}" NAME)
     set(_keel_bootstrap_std_dep "${_keel_bootstrap_std_dir}/mem/${_keel_bootstrap_mem_name}")
@@ -1807,6 +1809,7 @@ if(NOT _keel_compiler_only AND NOT KOVA_BOOTSTRAP MATCHES "\\.py$")
         OUTPUT "${_keel_bootstrap_std_dep}"
         BYPRODUCTS "${_keel_bootstrap_inputs}/runtime/atomic.kova"
                    "${_keel_bootstrap_inputs}/rt/atomic.kova"
+                   "${_keel_bootstrap_entry}"
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/prepare_stage0_std.py"
                 "${CMAKE_CURRENT_SOURCE_DIR}" "${_keel_bootstrap_inputs}"
                 "${_keel_bootstrap_mem_name}"
@@ -1855,7 +1858,7 @@ if(KEEL_CACHE_STAGE1_OBJECTS OR TARGET keel_bootstrap_wait_core)
             "KEEL_KEEP_SELF_LINK_ARCHIVE=1" "KEEL_CGU_COUNT=${KOVA_BOOTSTRAP_CGU_COUNT}"
             "$<$<CONFIG:Debug>:KEEL_CGU_JOBS=1>"
             "KOVA_BOOTSTRAP_WITHOUT_RT_CORE=1" ${_keel_seed_worker_env}
-        COMPILE ${_keel_stage1_bootstrap_command} build "${_keel_stage1_entry}"
+        COMPILE ${_keel_stage1_bootstrap_command} build "${_keel_bootstrap_entry}"
             --self-link ${_keel_seed_context_option}
             "$<$<CONFIG:Debug>:${_keel_stage1_debug_opt}>$<$<NOT:$<CONFIG:Debug>>:--release>"
         LINK_INPUTS ${_keel_seed_context_lib}
@@ -1871,7 +1874,7 @@ add_custom_command(
             "KEEL_CGU_COUNT=${KOVA_BOOTSTRAP_CGU_COUNT}"
             "KOVA_BOOTSTRAP_WITHOUT_RT_CORE=1" ${_keel_seed_worker_env}
             ${_keel_stage1_bootstrap_command}
-            build "${_keel_stage1_entry}"
+            build "${_keel_bootstrap_entry}"
             -o "${_keel_stage1_exe}"
             --self-link ${_keel_seed_context_option}
             "$<$<CONFIG:Debug>:${_keel_stage1_debug_opt}>$<$<NOT:$<CONFIG:Debug>>:--release>"
