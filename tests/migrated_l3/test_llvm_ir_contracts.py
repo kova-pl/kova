@@ -34,9 +34,9 @@ struct Payload { a: i64; b: i64; c: i64 }
 @repr(.packed)
 struct Packed { pad: u8; wide: i64 }
 fn sync_increment(n: i32) -> i32 { return n + 1 }
-fn modal_borrows(dst: ref mut Payload, src: ref frozen Payload, packed: ref mut Packed) -> ref mut Payload {
+fn modal_borrows(dst: ref mut Payload, src: ref frozen Payload, packed: ref mut Packed) -> i64 {
     dst.a = src.a + packed.wide
-    return dst
+    return dst.a
 }
 fn slice_accepts_empty(bytes: []u8) -> i64 { return bytes.len() }
 fn empty_slice() -> i64 {
@@ -156,10 +156,12 @@ def test_param_and_scalar_signature_invariants(debug, optimized):
     assert result == "i32" and re.fullmatch(rf"i32 {SSA}", params), (result, params)
 
     result, params, body = function(debug, "keel_fn_modal_borrows")
+    assert "readonly" not in params.split(", ", 1)[0].split(), params
     packed = params.rsplit(", ", 1)[1]
     assert "align" not in packed.split(), packed
     assert re.search(r"\bload i64, ptr [^,]+, align 1\b", body), body
-    assert "noalias" not in result.split(), result
+    # C8 rejects returning caller-owned references; inspect a copied scalar.
+    assert result == "i64", result
 
     _, params, _ = function(optimized, "keel_fn_modal_borrows")
     dst, src, _ = re.split(r", (?![^()]*\))", params)
@@ -423,6 +425,19 @@ def main():
             run(work, opt, "-passes=verify", "-disable-output", path)
             modules.append(ir)
         debug, o2, o3 = modules
+
+        mutation = work / "mutation.keel"
+        mutation.write_text("""struct Payload { value: i64 }
+@inline(.never)
+fn update(target: ref mut Payload) { target.value = 42 }
+fn main() -> i64 {
+    let target = new Payload { value: 1 }
+    update(target)
+    assert_eq(target.value, 42)
+    return 0
+}
+""", encoding="utf-8")
+        run(work, compiler, "run", mutation, "--opt=3")
 
         test_param_and_scalar_signature_invariants(debug, o2)
         test_fresh_unique_return(o2)
