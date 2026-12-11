@@ -1,4 +1,5 @@
 #include "llvm_bridge.h"
+#include "hotpatch_reloc_core.h"
 
 #include <lld/Common/Driver.h>
 #include <llvm/ADT/STLExtras.h>
@@ -69,6 +70,15 @@
 #include <llvm/Support/ConvertUTF.h>
 #include <windows.h>
 #else
+#if defined(KEEL_LLVM_BRIDGE_HAS_JITLINK)
+#include <llvm/ExecutionEngine/JITLink/EHFrameSupport.h>
+#include <llvm/ExecutionEngine/JITLink/JITLink.h>
+#include <llvm/ExecutionEngine/JITLink/JITLinkMemoryManager.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unordered_map>
+#endif
 #include <pthread.h>
 #include <unistd.h>
 #endif
@@ -1236,6 +1246,330 @@ Status keel_llvm_bridge_link_wasm(const keel_llvm_bridge_link_options* options, 
 }
 
 } // extern "C"
+
+#if defined(KEEL_LLVM_BRIDGE_HAS_JITLINK) && !defined(_WIN32)
+namespace {
+
+struct BridgeHotpatchMeta {
+    uint32_t slot_index = 0;
+    uint64_t addr_hint = 0;
+    std::string entry_symbol;
+    uint64_t resolved_entry_addr = 0;
+    uint64_t eh_frame_addr = 0;
+    uint64_t eh_frame_size = 0;
+    uint64_t active_epoch = 0;
+};
+
+class BridgeUdsMemoryManager final : public llvm::jitlink::JITLinkMemoryManager {
+public:
+    BridgeUdsMemoryManager(int uds_fd, BridgeHotpatchMeta& meta)
+        : UdsFd(uds_fd), Meta(meta) {}
+
+    void allocate(const llvm::jitlink::JITLinkDylib*, llvm::jitlink::LinkGraph& G,
+                  OnAllocatedFunction OnAllocated) override {
+        constexpr uint64_t PageSize = 4096;
+        llvm::jitlink::BasicLayout BL(G);
+        auto SizesOrErr = BL.getContiguousPageBasedLayoutSizes(PageSize);
+        if (!SizesOrErr) {
+            OnAllocated(SizesOrErr.takeError());
+            return;
+        }
+        uint64_t TotalBytes = SizesOrErr->total();
+        if (TotalBytes == 0) TotalBytes = PageSize;
+
+        struct { uint64_t total_bytes; uint64_t page_size; uint64_t addr_hint; } Req{
+            TotalBytes, PageSize, Meta.addr_hint};
+        keel_hp_wire_hdr_t Hdr{KEEL_HP_MAGIC, KEEL_HP_OP_RESERVE_SLAB, 0, sizeof(Req)};
+        if (keel_hp_send_all(UdsFd, &Hdr, sizeof(Hdr)) != 0 ||
+            keel_hp_send_all(UdsFd, &Req, sizeof(Req)) != 0) {
+            OnAllocated(llvm::make_error<llvm::StringError>(
+                "UDS RESERVE_SLAB send failed", llvm::inconvertibleErrorCode()));
+            return;
+        }
+        struct { uint32_t status; uint32_t slab_id; uint64_t remote_base; } Resp{};
+        if (keel_hp_recv_all(UdsFd, &Resp, sizeof(Resp)) != 0 || Resp.status != 0) {
+            OnAllocated(llvm::make_error<llvm::StringError>(
+                "UDS RESERVE_SLAB rejected", llvm::inconvertibleErrorCode()));
+            return;
+        }
+        void* LocalSlab = ::mmap(nullptr, static_cast<size_t>(TotalBytes),
+                                 PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (LocalSlab == MAP_FAILED) {
+            OnAllocated(llvm::make_error<llvm::StringError>(
+                "Local WorkingMem mmap failed", llvm::inconvertibleErrorCode()));
+            return;
+        }
+        std::memset(LocalSlab, 0, static_cast<size_t>(TotalBytes));
+        std::vector<keel_hp_wire_seg_t> SegDescs;
+        uint64_t Offset = 0;
+        for (auto& KV : BL.segments()) {
+            const auto& AG = KV.first;
+            auto& Seg = KV.second;
+            uint64_t SegBytes = llvm::alignTo(Seg.ContentSize + Seg.ZeroFillSize, PageSize);
+            if (SegBytes == 0) continue;
+            Seg.WorkingMem = static_cast<char*>(LocalSlab) + Offset;
+            Seg.Addr = llvm::orc::ExecutorAddr(Resp.remote_base + Offset);
+            uint32_t ProtKind = KEEL_HP_PROT_RO;
+            auto Prot = AG.getMemProt();
+            using MemProt = decltype(Prot);
+            using llvm::operator&;
+            if ((Prot & MemProt::Exec) != MemProt::None) {
+                ProtKind = KEEL_HP_PROT_RX;
+            } else if ((Prot & MemProt::Write) != MemProt::None) {
+                ProtKind = KEEL_HP_PROT_RW;
+            }
+            SegDescs.push_back(keel_hp_wire_seg_t{Offset, SegBytes, ProtKind, 0});
+            Offset += SegBytes;
+        }
+        if (auto Err = BL.apply()) {
+            ::munmap(LocalSlab, static_cast<size_t>(TotalBytes));
+            OnAllocated(std::move(Err));
+            return;
+        }
+        OnAllocated(std::make_unique<UdsAlloc>(
+            UdsFd, Meta, Resp.slab_id, Resp.remote_base,
+            LocalSlab, static_cast<size_t>(TotalBytes), std::move(SegDescs)));
+    }
+
+    void deallocate(std::vector<FinalizedAlloc> Allocs,
+                    OnDeallocatedFunction OnDeallocated) override {
+        for (auto& A : Allocs) A.release();
+        OnDeallocated(llvm::Error::success());
+    }
+
+private:
+    class UdsAlloc final : public InFlightAlloc {
+    public:
+        UdsAlloc(int fd, BridgeHotpatchMeta& meta, uint32_t slab_id, uint64_t remote_base,
+                 void* local_slab, size_t total_bytes, std::vector<keel_hp_wire_seg_t> segs)
+            : UdsFd(fd), Meta(meta), SlabId(slab_id), RemoteBase(remote_base),
+              LocalSlab(local_slab), TotalBytes(total_bytes), Segs(std::move(segs)) {}
+
+        ~UdsAlloc() override {
+            if (LocalSlab) ::munmap(LocalSlab, TotalBytes);
+        }
+
+        void abandon(OnAbandonedFunction OnAbandoned) override {
+            if (LocalSlab) {
+                ::munmap(LocalSlab, TotalBytes);
+                LocalSlab = nullptr;
+            }
+            OnAbandoned(llvm::Error::success());
+        }
+
+        void finalize(OnFinalizedFunction OnFinalized) override {
+            struct {
+                uint32_t slab_id;
+                uint32_t slot_index;
+                uint64_t entry_addr;
+                uint64_t eh_frame_addr;
+                uint64_t eh_frame_size;
+                uint32_t num_segs;
+                uint32_t pad;
+            } CommitMeta{SlabId, Meta.slot_index, Meta.resolved_entry_addr,
+                         Meta.eh_frame_addr, Meta.eh_frame_size,
+                         static_cast<uint32_t>(Segs.size()), 0};
+            uint32_t PayloadLen = static_cast<uint32_t>(
+                sizeof(CommitMeta) + Segs.size() * sizeof(keel_hp_wire_seg_t) + TotalBytes);
+            keel_hp_wire_hdr_t Hdr{KEEL_HP_MAGIC, KEEL_HP_OP_COMMIT_SLAB, 0, PayloadLen};
+            bool ok = keel_hp_send_all(UdsFd, &Hdr, sizeof(Hdr)) == 0 &&
+                      keel_hp_send_all(UdsFd, &CommitMeta, sizeof(CommitMeta)) == 0 &&
+                      (Segs.empty() || keel_hp_send_all(UdsFd, Segs.data(),
+                          Segs.size() * sizeof(keel_hp_wire_seg_t)) == 0) &&
+                      keel_hp_send_all(UdsFd, LocalSlab, TotalBytes) == 0;
+            ::munmap(LocalSlab, TotalBytes);
+            LocalSlab = nullptr;
+            if (!ok) {
+                OnFinalized(llvm::make_error<llvm::StringError>(
+                    "UDS COMMIT_SLAB send failed", llvm::inconvertibleErrorCode()));
+                return;
+            }
+            struct { uint32_t status; uint32_t pad; uint64_t active_epoch; } Ack{};
+            if (keel_hp_recv_all(UdsFd, &Ack, sizeof(Ack)) != 0 || Ack.status != 0) {
+                OnFinalized(llvm::make_error<llvm::StringError>(
+                    "UDS COMMIT_SLAB rejected", llvm::inconvertibleErrorCode()));
+                return;
+            }
+            Meta.active_epoch = Ack.active_epoch;
+            OnFinalized(FinalizedAlloc(llvm::orc::ExecutorAddr(RemoteBase)));
+        }
+
+    private:
+        int UdsFd;
+        BridgeHotpatchMeta& Meta;
+        uint32_t SlabId;
+        uint64_t RemoteBase;
+        void* LocalSlab;
+        size_t TotalBytes;
+        std::vector<keel_hp_wire_seg_t> Segs;
+    };
+
+    int UdsFd;
+    BridgeHotpatchMeta& Meta;
+};
+
+class BridgeUdsJITLinkContext final : public llvm::jitlink::JITLinkContext {
+public:
+    BridgeUdsJITLinkContext(llvm::jitlink::JITLinkMemoryManager& MM,
+                            const std::unordered_map<std::string, uint64_t>& Syms,
+                            BridgeHotpatchMeta& Meta, llvm::Error& OutErr)
+        : JITLinkContext(nullptr), MemMgr(MM), RemoteSyms(Syms),
+          SessionMeta(Meta), FinalErr(OutErr) {}
+
+    llvm::jitlink::JITLinkMemoryManager& getMemoryManager() override { return MemMgr; }
+
+    void notifyFailed(llvm::Error Err) override {
+        FinalErr = llvm::joinErrors(std::move(FinalErr), std::move(Err));
+    }
+
+    void lookup(const LookupMap& Symbols,
+                std::unique_ptr<llvm::jitlink::JITLinkAsyncLookupContinuation> LC) override {
+        llvm::jitlink::AsyncLookupResult Res;
+        for (const auto& KV : Symbols) {
+            std::string Name = (*KV.first).str();
+            auto It = RemoteSyms.find(Name);
+            if (It == RemoteSyms.end() && !Name.empty() && Name[0] == '_') {
+                It = RemoteSyms.find(Name.substr(1));
+            }
+            if (It == RemoteSyms.end()) {
+                LC->run(llvm::make_error<llvm::StringError>(
+                    "unresolved target symbol: " + Name, llvm::inconvertibleErrorCode()));
+                return;
+            }
+            Res[KV.first] = llvm::orc::ExecutorSymbolDef(
+                llvm::orc::ExecutorAddr(It->second),
+                llvm::JITSymbolFlags::Exported | llvm::JITSymbolFlags::Callable);
+        }
+        LC->run(std::move(Res));
+    }
+
+    llvm::Error notifyResolved(llvm::jitlink::LinkGraph& G) override {
+        for (llvm::jitlink::Symbol* S : G.defined_symbols()) {
+            if (S->hasName() && (*S->getName() == SessionMeta.entry_symbol ||
+                                 *S->getName() == ("_" + SessionMeta.entry_symbol))) {
+                SessionMeta.resolved_entry_addr = S->getAddress().getValue();
+            }
+        }
+        if (llvm::jitlink::Section* EHF = llvm::jitlink::getEHFrameSection(G)) {
+            llvm::jitlink::SectionRange R(*EHF);
+            if (!R.empty()) {
+                uint64_t Start = R.getFirstBlock()->getAddress().getValue();
+                uint64_t End = R.getLastBlock()->getAddress().getValue() +
+                               R.getLastBlock()->getSize();
+                SessionMeta.eh_frame_addr = Start;
+                SessionMeta.eh_frame_size = End - Start;
+            }
+        }
+        if (SessionMeta.resolved_entry_addr == 0) {
+            return llvm::make_error<llvm::StringError>(
+                "entry symbol not found: " + SessionMeta.entry_symbol,
+                llvm::inconvertibleErrorCode());
+        }
+        return llvm::Error::success();
+    }
+
+    void notifyFinalized(llvm::jitlink::JITLinkMemoryManager::FinalizedAlloc FA) override {
+        FA.release();
+    }
+
+    llvm::jitlink::LinkGraphPassFunction getMarkLivePass(const llvm::Triple&) const override {
+        return llvm::jitlink::markAllSymbolsLive;
+    }
+
+private:
+    llvm::jitlink::JITLinkMemoryManager& MemMgr;
+    const std::unordered_map<std::string, uint64_t>& RemoteSyms;
+    BridgeHotpatchMeta& SessionMeta;
+    llvm::Error& FinalErr;
+};
+
+Status run_jitlink_uds(const char* object_path, const char* uds_socket_path,
+                       const char* entry_symbol, uint32_t slot_index, uint64_t addr_hint,
+                       uint64_t* out_entry_addr, uint64_t* out_epoch, Error* error) {
+    auto BufOrErr = llvm::MemoryBuffer::getFile(object_path);
+    if (!BufOrErr)
+        return fail(error, KEEL_LLVM_BRIDGE_IO_ERROR, "cannot open hotpatch object");
+    auto SSP = std::make_shared<llvm::orc::SymbolStringPool>();
+    auto GraphOrErr = llvm::jitlink::createLinkGraphFromObject((*BufOrErr)->getMemBufferRef(), SSP);
+    if (!GraphOrErr)
+        return fail(error, KEEL_LLVM_BRIDGE_EMIT_FAILED, llvm::toString(GraphOrErr.takeError()));
+
+    int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0)
+        return fail(error, KEEL_LLVM_BRIDGE_IO_ERROR, "socket(AF_UNIX) failed");
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    if (std::strlen(uds_socket_path) >= sizeof(addr.sun_path)) {
+        ::close(fd);
+        return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "UDS socket path too long");
+    }
+    std::memcpy(addr.sun_path, uds_socket_path, std::strlen(uds_socket_path));
+    if (::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+        ::close(fd);
+        return fail(error, KEEL_LLVM_BRIDGE_IO_ERROR, "cannot connect to UDS hotpatch listener");
+    }
+
+    keel_hp_wire_hdr_t qhdr{KEEL_HP_MAGIC, KEEL_HP_OP_QUERY_SYMBOLS, 0, 0};
+    uint32_t sym_count = 0;
+    if (keel_hp_send_all(fd, &qhdr, sizeof(qhdr)) != 0 ||
+        keel_hp_recv_all(fd, &sym_count, sizeof(sym_count)) != 0 || sym_count > 4096u) {
+        ::close(fd);
+        return fail(error, KEEL_LLVM_BRIDGE_IO_ERROR, "KLHP QUERY_SYMBOLS failed");
+    }
+    std::unordered_map<std::string, uint64_t> remote_syms;
+    for (uint32_t i = 0; i < sym_count; ++i) {
+        keel_hp_wire_export_t es{};
+        if (keel_hp_recv_all(fd, &es, sizeof(es)) != 0) {
+            ::close(fd);
+            return fail(error, KEEL_LLVM_BRIDGE_IO_ERROR, "KLHP QUERY_SYMBOLS payload failed");
+        }
+        remote_syms[std::string(es.name, strnlen(es.name, sizeof(es.name)))] = es.addr;
+    }
+
+    BridgeHotpatchMeta meta;
+    meta.slot_index = slot_index;
+    meta.addr_hint = addr_hint;
+    meta.entry_symbol = entry_symbol;
+    BridgeUdsMemoryManager mem_mgr(fd, meta);
+    llvm::Error link_err = llvm::Error::success();
+    llvm::ErrorAsOutParameter eop(&link_err);
+    auto ctx = std::make_unique<BridgeUdsJITLinkContext>(mem_mgr, remote_syms, meta, link_err);
+    llvm::jitlink::link(std::move(*GraphOrErr), std::move(ctx));
+    ::close(fd);
+
+    if (link_err)
+        return fail(error, KEEL_LLVM_BRIDGE_LINK_FAILED, llvm::toString(std::move(link_err)));
+    if (out_entry_addr) *out_entry_addr = meta.resolved_entry_addr;
+    if (out_epoch) *out_epoch = meta.active_epoch;
+    return KEEL_LLVM_BRIDGE_OK;
+}
+
+} // namespace
+#endif
+
+extern "C" Status keel_llvm_bridge_jitlink_hotpatch(
+    const char* object_path, const char* uds_socket_path,
+    const char* entry_symbol, uint32_t slot_index, uint64_t addr_hint,
+    uint64_t* out_entry_addr, uint64_t* out_epoch, Error* error) {
+    return call_bridge(error, [&]() -> Status {
+        if (out_entry_addr) *out_entry_addr = 0;
+        if (out_epoch) *out_epoch = 0;
+        if (!nonempty(object_path) || !nonempty(uds_socket_path) || !nonempty(entry_symbol))
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "invalid jitlink hotpatch argument");
+#if defined(KEEL_LLVM_BRIDGE_HAS_JITLINK) && !defined(_WIN32)
+        return run_jitlink_uds(object_path, uds_socket_path, entry_symbol,
+                               slot_index, addr_hint, out_entry_addr, out_epoch, error);
+#else
+        char err_msg[512] = {0};
+        const int32_t rc = keel_hp_relocate_object_uds(
+            object_path, uds_socket_path, entry_symbol, slot_index, addr_hint,
+            out_entry_addr, out_epoch, err_msg, sizeof(err_msg));
+        if (rc != 0)
+            return fail(error, rc, err_msg[0] ? err_msg : "UDS hotpatch object relocation failed");
+        return KEEL_LLVM_BRIDGE_OK;
+#endif
+    });
+}
 
 namespace {
 
