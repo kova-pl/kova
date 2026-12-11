@@ -125,6 +125,51 @@ fn leak() -> Vec[i64] {
 }
 """))
 
+    def test_ordinary_block_keeps_yielded_arena_origin(self):
+        self.assert_escape(self.source("""
+fn child() -> Vec[i64] { return Vec[i64].new() }
+fn leak() -> Vec[i64] {
+    let scratch = ArenaMgr.create(65536)
+    defer scratch.destroy()
+    return with (mem: scratch) { { let v = child(); v } }
+}
+"""))
+
+    def test_nested_evacuation_keeps_destination_lifetime(self):
+        self.assert_escape(self.source("""
+fn child() -> Vec[i64] { return Vec[i64].new() }
+fn leak() -> Vec[i64] {
+    let outer = ArenaMgr.create(65536)
+    let escaped = with (mem: outer) {
+        let inner = ArenaMgr.create(65536)
+        defer inner.destroy()
+        with (mem: inner) { inner.evacuate(child()) }
+    }
+    outer.destroy()
+    return escaped
+}
+"""))
+        source = self.source("""
+fn child() -> Vec[i64] { let v = Vec[i64].new(); v.push(42); return v }
+fn copy_into_caller(outer: ArenaMgr) -> Vec[i64] {
+    return with (mem: outer) {
+        let inner = ArenaMgr.create(65536)
+        defer inner.destroy()
+        with (mem: inner) { inner.evacuate(child()) }
+    }
+}
+fn main() -> i64 {
+    let outer = ArenaMgr.create(65536)
+    let copied = copy_into_caller(outer)
+    assert_eq(copied.index_get(0), 42)
+    copied.destroy()
+    outer.destroy()
+    return 0
+}
+""")
+        self.assert_ok("check", source)
+        self.assert_ok("run", source, "--sanitize=mem")
+
     def test_pod_owned_and_evacuated_values_survive_destroy(self):
         source = ROOT / "tests/conformance/arena_escape_uaf_regression.kova"
         self.assert_ok("check", source)
