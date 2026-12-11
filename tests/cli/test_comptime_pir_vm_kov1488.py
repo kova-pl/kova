@@ -121,7 +121,17 @@ comptime fn grow() -> String {
 const VALUE = grow()
 """, "E0813", "string memory quota"),
             ("io", "const VALUE = print_i64(42)\n", "E0811", "print_i64"),
+            ("io_annotation", """\
+@io
+comptime fn observable() -> i64 { return 1 }
+const VALUE = observable()
+""", "E0811", "observable"),
             ("ffi", 'extern "C" fn native() -> i64\nconst VALUE = native()\n', "E0811", "native"),
+            ("suspension", """\
+extern "C" fn keel_coro_yield()
+comptime fn suspend() -> i64 { keel_coro_yield(); return 1 }
+const VALUE = suspend()
+""", "E0811", "keel_coro_yield"),
             ("global_state", """\
 package std.internal.comptime_effects
 @thread_local
