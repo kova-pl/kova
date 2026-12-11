@@ -114,6 +114,7 @@ elseif(KEEL_PREBUILT_LLVM_BRIDGE AND NOT _keel_prebuilt_shared_bridge AND NOT KE
 else()
     project(kova VERSION 0.4.5 LANGUAGES C CXX)
 endif()
+include(cmake/kova_local_bootstrap_cache.cmake)
 get_property(_keel_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
 string(TOUPPER "${CMAKE_BUILD_TYPE}" _keel_build_type)
 if(NOT _keel_multi_config AND _keel_build_type MATCHES "^(|DEBUG|RELWITHDEBINFO)$"
@@ -1931,6 +1932,13 @@ add_custom_target(kova ALL
     DEPENDS "${_keel_public_copy_dep}" ${_keel_stage1_dll} ${_keel_public_dll}
     VERBATIM
 )
+if(_keel_local_bootstrap_cache_enabled)
+    add_custom_command(TARGET kova POST_BUILD
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/update_bootstrap_cache.py"
+                --source "${_keel_public_alias}" --dest "${_keel_local_bootstrap_cache_file}"
+                --source-root "${CMAKE_CURRENT_SOURCE_DIR}"
+        VERBATIM)
+endif()
 if(TARGET keel_stage_compiler_only_shared_bridge)
     add_dependencies(kova keel_stage_compiler_only_shared_bridge)
 endif()
