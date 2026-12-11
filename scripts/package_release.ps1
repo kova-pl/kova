@@ -91,6 +91,15 @@ try {
             Copy-Item -LiteralPath $assetPath -Destination $package -Recurse
         }
     }
+    # Keep the same runtime source surface as the CMake SDK install.
+    $runtimeSources = Get-ChildItem -LiteralPath (Join-Path $root 'runtime') -Recurse -File |
+        Where-Object { $_.Extension -in @('.kova', '.def') }
+    foreach ($source in $runtimeSources) {
+        $relative = $source.FullName.Substring($root.Length + 1)
+        $destination = Join-Path $package $relative
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destination) | Out-Null
+        Copy-Item -LiteralPath $source.FullName -Destination $destination
+    }
     Copy-Item -LiteralPath (Join-Path $build 'index') -Destination (Join-Path $package 'index') -Recurse
     $include = Join-Path $package 'include'
     New-Item -ItemType Directory -Force -Path $include | Out-Null
@@ -170,6 +179,7 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "Package smoke offline fetch failed ($LASTEXITCODE)." }
         @'
 package smoke
+import std.collections.resource.semantic
 import std.mem
 import std.sync
 
@@ -199,7 +209,7 @@ pub fn main() -> i64 {
             if (-not [IO.Path]::IsPathRooted($path)) { $path = Join-Path $sourceDir $path }
             [IO.Path]::GetFullPath($path)
         }
-        foreach ($path in @('std/sync/sync.kova', 'core/obs/ledger.kova')) {
+        foreach ($path in @('std/sync/sync.kova', 'core/obs/ledger.kova', 'runtime/atomic.kova')) {
             $bundled = [IO.Path]::GetFullPath((Join-Path $unpacked "$name/$path"))
             if ($bundled -notin $resolvedFiles) {
                 throw "Package smoke expected bundled $bundled in the semantic snapshot."
