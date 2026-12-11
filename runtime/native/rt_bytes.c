@@ -167,8 +167,16 @@ KEEL_WASM_ABI int32_t keel_bytes_append_str(int64_t handle, const char* text) {
     bytes_t* buffer = bytes(handle);
     size_t length = strlen(text);
     if (!length) return 1;
+    const uintptr_t base = (uintptr_t)buffer->ptr;
+    const uintptr_t source = (uintptr_t)text;
+    const bool aliased = buffer->ptr && source >= base && source - base < buffer->cap;
+    const size_t offset = aliased ? (size_t)(source - base) : 0;
     if (!bytes_reserve(buffer, length)) return 0;
-    memcpy(buffer->ptr + buffer->len, text, length);
+    if (aliased) {
+        memmove(buffer->ptr + buffer->len, buffer->ptr + offset, length);
+    } else {
+        memcpy(buffer->ptr + buffer->len, text, length);
+    }
     buffer->len += length;
     return 1;
 }
