@@ -2440,8 +2440,8 @@ foreach(_fixture IN ITEMS std_http_wire_demo std_http_sse_test_demo)
 endforeach()
 add_test(NAME kova_std_external_import_gate
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_std_external_import_gate.py"
-        "${_keel_public_exe}")
-set_tests_properties(kova_std_external_import_gate PROPERTIES TIMEOUT 300 COST 30)
+        "${_keel_public_exe}" --jobs 2)
+set_tests_properties(kova_std_external_import_gate PROPERTIES TIMEOUT 600 COST 30 PROCESSORS 2)
 foreach(_fixture IN ITEMS std_sql_real_demo std_sql_comprehensive)
     keel_source_path(_test_source "${CMAKE_CURRENT_SOURCE_DIR}/examples/sql_demo/${_fixture}")
     add_test(NAME kova_${_fixture} COMMAND "${_keel_public_exe}" run "${_test_source}")

@@ -46,7 +46,7 @@ pub fn example() -> i64 { return 0 }
                 (self.root / "std" / relative).unlink()
 
     def test_reference_requires_discovered_implementation(self):
-        reference = "sync/rwlock/rwlock.kova"
+        reference = "sync/rwlock/rwlock_reference.kova"
         self.write(reference, "// Keel public API reference for a lock.\n")
         with self.assertRaisesRegex(ValueError, "has no discovered implementation"):
             discover_packages(self.root)

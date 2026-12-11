@@ -2,6 +2,7 @@
 """Check public std imports and reserved std.contracts from an external consumer."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -189,7 +190,11 @@ def check_import(compiler, consumer, distribution, package, symbol, env, *, rese
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("kova", type=Path, help="Stage-1 compiler executable")
-    compiler = parser.parse_args().kova.resolve(strict=True)
+    parser.add_argument("--jobs", type=int, default=1, help="concurrent cold imports")
+    args = parser.parse_args()
+    if args.jobs < 1:
+        parser.error("--jobs must be positive")
+    compiler = args.kova.resolve(strict=True)
 
     try:
         packages = discover_packages(ROOT)
@@ -222,23 +227,28 @@ def main():
             "KEEL_GLOBAL_CACHE_DIR": str(temp / "cache"),
             "KEEL_VERIFY_MIDEND": "1",
         }
-        for package, exports in sorted(packages.items()):
+        def run_package(item):
+            package, exports = item
             if not exports:
-                print(f"FAIL {package} has no public declaration to import", flush=True)
-                continue
+                return f"FAIL {package} has no public declaration to import", 0, 0
             symbol = min(exports)
+            workspace = consumer / package
+            workspace.mkdir()
             # Keep the reserved contracts in the inventory and check that the
             # staged compiler enforces the same boundary as the checkout.
             reserved = package == "std.contracts" or package.startswith("std.contracts.")
-            failure = check_import(compiler, consumer, distribution, package, symbol, env, reserved=reserved)
+            failure = check_import(compiler, workspace, distribution, package, symbol, env, reserved=reserved)
             if failure is not None:
-                print(f"FAIL {package}.{{{symbol}}} {failure}", flush=True)
-            elif reserved:
-                rejected += 1
-                print(f"PASS {package}.{{{symbol}}} rejected with E0925", flush=True)
-            else:
-                compiled += 1
-                print(f"PASS {package}.{{{symbol}}} rc=0", flush=True)
+                return f"FAIL {package}.{{{symbol}}} {failure}", 0, 0
+            if reserved:
+                return f"PASS {package}.{{{symbol}}} rejected with E0925", 0, 1
+            return f"PASS {package}.{{{symbol}}} rc=0", 1, 0
+
+        with ThreadPoolExecutor(max_workers=args.jobs) as executor:
+            for message, compile_count, reject_count in executor.map(run_package, sorted(packages.items())):
+                print(message, flush=True)
+                compiled += compile_count
+                rejected += reject_count
 
     passed = compiled + rejected
     print(
