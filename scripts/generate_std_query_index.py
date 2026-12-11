@@ -46,13 +46,13 @@ ALIASES = {
 COMPILER_SURFACE = {
     "select": (
         "std.sync.Channel",
-        'fn receive(ch: Channel) -> i64 { return select { v = recv(ch) => { v catch { -1 } } } }',
+        'fn receive(ch: Channel[i64]) -> i64 { return select { v = recv(ch) => { v catch { -1 } } } }',
     ),
 }
 EXAMPLES = {
     "std.task.TaskMgr": 'let tasks = TaskMgr.new(1); defer tasks.destroy()',
     "std.sync.Mutex": 'let lock = Mutex[i64].create(0); defer lock.destroy()',
-    "std.sync.Channel": 'let ch = Channel.create(1); defer ch.destroy()',
+    "std.sync.Channel": 'let ch = Channel[i64].new(1); defer ch.destroy()',
     "std.mem.SharedBuffer":
         'fn share(buf: SharedBuffer[u8]) -> SharedBuffer[u8] { return buf.retain() }',
     "std.err.AnyError": 'fn report() -> AnyError { return AnyError.msg("missing configuration") }',
