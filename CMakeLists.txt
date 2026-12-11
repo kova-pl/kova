@@ -2849,6 +2849,24 @@ if(KEEL_NATIVE_SANITIZER_TESTS)
         message(FATAL_ERROR "KEEL_NATIVE_SANITIZER_TESTS requires a Unix Clang toolchain with LeakSanitizer")
     endif()
     find_program(KEEL_SANITIZER_CLANG NAMES clang HINTS "${LLVM_TOOLS_BINARY_DIR}" REQUIRED)
+
+    function(keel_strip_sanitizer_musl_options target)
+        if(_keel_musl_triple)
+            # Clang's Linux sanitizer runtimes need a dynamically linked glibc executable.
+            # The Kova core archive and freestanding leaf objects use the native calling convention.
+            get_target_property(compile_options ${target} COMPILE_OPTIONS)
+            if(compile_options)
+                list(REMOVE_ITEM compile_options ${_keel_musl_compile_options})
+                set_property(TARGET ${target} PROPERTY COMPILE_OPTIONS "${compile_options}")
+            endif()
+            get_target_property(link_options ${target} LINK_OPTIONS)
+            if(link_options)
+                list(REMOVE_ITEM link_options ${_keel_musl_link_options})
+                set_property(TARGET ${target} PROPERTY LINK_OPTIONS "${link_options}")
+            endif()
+        endif()
+    endfunction()
+
     # This archive replaces keel_rt only in sanitizer tests. Keep the compiler's
     # runtime uninstrumented: its embedded linker does not link sanitizer runtimes.
     add_library(keel_rt_native_sanitizers STATIC)
@@ -2864,6 +2882,7 @@ if(KEEL_NATIVE_SANITIZER_TESTS)
         -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -fexceptions)
     target_link_options(keel_rt_native_sanitizers INTERFACE -fsanitize=address,undefined)
     target_link_libraries(keel_rt_native_sanitizers PUBLIC Threads::Threads ${CMAKE_DL_LIBS} keel_crypto_rt)
+    keel_strip_sanitizer_musl_options(keel_rt_native_sanitizers)
     # Reuse the migrated C probe with the instrumented runtime archive.
     set(_keel_runtime_probe_script "${CMAKE_CURRENT_SOURCE_DIR}/tests/migrated_l3/test_runtime.py")
     set(_keel_runtime_probe_source "${CMAKE_CURRENT_BINARY_DIR}/runtime_native_sanitizers.c")
@@ -2884,18 +2903,7 @@ Path(sys.argv[2]).write_text(
         DEPENDS "${_keel_runtime_probe_generator}" "${_keel_runtime_probe_script}"
         VERBATIM)
     add_executable(kova_runtime_native_sanitizers "${_keel_runtime_probe_source}")
-    if(_keel_musl_triple)
-        # Clang's Linux sanitizer runtimes require a dynamically linked glibc executable.
-        # The Kova core archive and freestanding leaf objects use the native calling convention.
-        foreach(target IN ITEMS keel_rt_native_sanitizers kova_runtime_native_sanitizers)
-            get_target_property(compile_options ${target} COMPILE_OPTIONS)
-            get_target_property(link_options ${target} LINK_OPTIONS)
-            list(REMOVE_ITEM compile_options ${_keel_musl_compile_options})
-            list(REMOVE_ITEM link_options ${_keel_musl_link_options})
-            set_target_properties(${target} PROPERTIES
-                COMPILE_OPTIONS "${compile_options}" LINK_OPTIONS "${link_options}")
-        endforeach()
-    endif()
+    keel_strip_sanitizer_musl_options(kova_runtime_native_sanitizers)
     target_link_libraries(kova_runtime_native_sanitizers PRIVATE
         keel_rt_native_sanitizers kova_rt_core keel_rt_native_sanitizers)
     add_test(NAME kova_runtime_native_sanitizers COMMAND kova_runtime_native_sanitizers)
@@ -3386,6 +3394,7 @@ keel_add_runtime_test(arena_dma_reclaim)
 set_tests_properties(kova_rt_arena_dma_reclaim_tests PROPERTIES TIMEOUT 30)
 if(KEEL_NATIVE_SANITIZER_TESTS)
     add_executable(kova_rt_arena_dma_reclaim_sanitizers tests/rt_c99/test_rt_arena_dma_reclaim.c)
+    keel_strip_sanitizer_musl_options(kova_rt_arena_dma_reclaim_sanitizers)
     set_target_properties(kova_rt_arena_dma_reclaim_sanitizers PROPERTIES
         C_STANDARD ${_keel_runtime_test_c_standard} C_EXTENSIONS OFF)
     target_link_libraries(kova_rt_arena_dma_reclaim_sanitizers PRIVATE
