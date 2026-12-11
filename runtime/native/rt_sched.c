@@ -4,6 +4,7 @@
 #include "keel/runtime/rt_os_crypto.h"
 #include "keel/runtime/rt_stackless.h"
 #include "rt_sched_deque.h"
+#include "rt_sched_park.h"
 #include "rt_stackless_internal.h"
 
 #include <errno.h>
@@ -170,9 +171,7 @@ struct ready_sched {
     /* Idle queue descriptors are linked and counted under admission.gate. */
     ready_task_t* free_tasks;
     size_t cached_tasks;
-    keel_os_cond_t work_changed;
-    _Atomic uint64_t work_epoch;
-    atomic_int sleeping_workers;
+    kova_sched_park_t park;
     /* Wakes admit themselves here before publishing. Destroy waits for both
      * active tasks and this tail so no callback can touch freed state. */
     _Atomic size_t in_flight_wakes;
@@ -690,12 +689,11 @@ static void ready_sched_configure_freeze(ready_sched_t* sched, bool enabled) {
 
 static bool ready_sched_init(ready_sched_t* sched, size_t max_tasks) {
     if (!admission_init(&sched->admission, max_tasks)) return false;
-    if (!keel_os_cond_init(&sched->work_changed)) goto fail_admission;
-    if (!ready_queue_init(&sched->injection)) goto fail_work;
+    if (!ready_queue_init(&sched->injection)) goto fail_admission;
     if (!ready_queue_init(&sched->local_frozen)) goto fail_injection;
     if (!ready_queue_init(&sched->local_waiting)) goto fail_local_frozen;
-    atomic_init(&sched->work_epoch, 0);
-    atomic_init(&sched->sleeping_workers, 0);
+    atomic_init(&sched->park.epoch, 0);
+    atomic_init(&sched->park.sleepers, 0);
     atomic_init(&sched->in_flight_wakes, 0);
     atomic_init(&sched->deadline_count, 0);
     atomic_init(&sched->obs_query_epoch, 0);
@@ -738,8 +736,6 @@ fail_local_frozen:
     keel_os_mutex_destroy(&sched->local_frozen.gate);
 fail_injection:
     keel_os_mutex_destroy(&sched->injection.gate);
-fail_work:
-    keel_os_cond_destroy(&sched->work_changed);
 fail_admission:
     admission_destroy(&sched->admission);
     return false;
@@ -773,38 +769,17 @@ static void ready_sched_destroy(ready_sched_t* sched) {
     keel_os_mutex_destroy(&sched->local_waiting.gate);
     keel_os_mutex_destroy(&sched->local_frozen.gate);
     keel_os_mutex_destroy(&sched->injection.gate);
-    keel_os_cond_destroy(&sched->work_changed);
     admission_destroy(&sched->admission);
 }
 
-/* Called with the idle gate held. Workers never hold a deque lock while
- * acquiring that gate. */
-static void publish_work_locked(ready_sched_t* sched) {
-    atomic_fetch_add_explicit(&sched->work_epoch, 1, memory_order_seq_cst);
-    if (atomic_load_explicit(&sched->sleeping_workers, memory_order_seq_cst) > 0) {
-        keel_os_cond_signal(&sched->work_changed);
-    }
-}
-
-/* Wake publication for a caller that does not hold the admission gate. The
- * epoch bump is the Dekker side of the sleep handshake; the sleeper rechecks
- * it after publishing sleeping_workers. Only the rare sleeping case needs the
- * gate, and the recheck there closes the signal window. */
-static void publish_work_count(ready_sched_t* sched, size_t count) {
-    atomic_fetch_add_explicit(&sched->work_epoch, 1, memory_order_seq_cst);
-    if (atomic_load_explicit(&sched->sleeping_workers, memory_order_seq_cst) == 0) return;
-    keel_os_mutex_lock(&sched->admission.gate);
-    size_t sleeping = (size_t)atomic_load_explicit(&sched->sleeping_workers, memory_order_seq_cst);
-    if (sleeping && count >= sleeping && count > 1) {
-        keel_os_cond_broadcast(&sched->work_changed);
-    } else {
-        for (size_t i = 0; i < count && i < sleeping; ++i) keel_os_cond_signal(&sched->work_changed);
-    }
+static void park_locked(ready_sched_t* sched, uint32_t epoch, uint64_t deadline_ns) {
     keel_os_mutex_unlock(&sched->admission.gate);
+    kova_sched_park_wait(&sched->park, epoch, deadline_ns);
+    keel_os_mutex_lock(&sched->admission.gate);
 }
 
 static void publish_work_fast(ready_sched_t* sched, bool broadcast) {
-    publish_work_count(sched, broadcast ? SIZE_MAX : 1);
+    kova_sched_park_publish(&sched->park, broadcast ? SIZE_MAX : 1);
 }
 
 static void flush_wake_batch(void) {
@@ -822,7 +797,7 @@ static void flush_wake_batch(void) {
     wake_batch.sched = NULL;
     wake_batch.head = wake_batch.tail = NULL;
     wake_batch.count = 0;
-    publish_work_count(sched, count);
+    kova_sched_park_publish(&sched->park, count);
     atomic_fetch_sub_explicit(&sched->in_flight_wakes, count, memory_order_release);
 }
 
@@ -852,8 +827,7 @@ static bool obs_query(ready_sched_t* sched, uint32_t epoch, uint64_t request_tag
     if (advanced) {
         atomic_store_explicit(&sched->obs_request_tag, request_tag, memory_order_relaxed);
         atomic_store_explicit(&sched->obs_query_epoch, epoch, memory_order_release);
-        atomic_fetch_add_explicit(&sched->work_epoch, 1, memory_order_seq_cst);
-        keel_os_cond_broadcast(&sched->work_changed);
+        publish_work_fast(sched, true);
     }
     keel_os_mutex_unlock(&sched->admission.gate);
     return advanced;
@@ -973,7 +947,7 @@ static void queue_task(ready_sched_t* sched, ready_task_t* task, bool resumed) {
 
 static void publish_task_locked(ready_sched_t* sched, ready_task_t* task, bool resumed) {
     queue_task(sched, task, resumed);
-    publish_work_locked(sched);
+    publish_work_fast(sched, false);
 }
 
 static void ready_task_woken(void* owner, keel_exec_rec_t* rec) {
@@ -1030,7 +1004,7 @@ static void ready_deadline_add(void* owner, keel_wake_target_t* target, uint64_t
     uint64_t previous = keel_deadline_next(&sched->deadlines);
     keel_deadline_insert(&sched->deadlines, target, deadline_ns);
     atomic_fetch_add_explicit(&sched->deadline_count, 1, memory_order_relaxed);
-    if (!previous || deadline_ns < previous) publish_work_locked(sched);
+    if (!previous || deadline_ns < previous) publish_work_fast(sched, false);
     keel_os_mutex_unlock(&sched->admission.gate);
 }
 
@@ -1141,7 +1115,7 @@ void keel_sched_abort_spawn(void* reservation) {
     admission_release(&sched->admission, task->admission_lane);
     if (--sched->admission.stats.active_tasks == 0) {
         keel_os_cond_broadcast(&sched->admission.drained);
-        publish_work_locked(sched);
+        publish_work_fast(sched, false);
     }
     keel_os_mutex_unlock(&sched->admission.gate);
     free(task);
@@ -1412,26 +1386,15 @@ static ready_task_t* worker_wait_for_work(ws_worker_t* worker, keel_wake_target_
         obs_boundary(&worker->obs);
         *expired = ready_deadline_pop_locked(sched, keel_monotonic_now_ns());
         if (*expired || task || sched->stopped) break;
-        /* Close the gap between the optimistic poll and the sleep commit. */
-        task = worker_take(worker, &stolen);
-        if (task) break;
-        uint64_t epoch = atomic_load_explicit(&sched->work_epoch, memory_order_seq_cst);
+        uint32_t epoch = kova_sched_park_begin(&sched->park);
         uint64_t deadline = keel_deadline_next(&sched->deadlines);
         worker->stats.sleeping = true;
-        atomic_fetch_add_explicit(&sched->sleeping_workers, 1, memory_order_seq_cst);
-        /* The epoch acquire observes work published before the sleeper
-         * announcement, including the queue's nonempty flag. A concurrent
-         * publication changes the epoch or signals this sleeper. */
         task = worker_take(worker, &stolen);
-        if (!task && !sched->stopped &&
-            epoch == atomic_load_explicit(&sched->work_epoch, memory_order_seq_cst)) {
-            deadline = obs_wait_deadline(&worker->obs, deadline);
-            do {
-                ++worker->stats.idle_wait_count;
-            } while (keel_os_cond_wait(&sched->work_changed, &sched->admission.gate, deadline) &&
-                     epoch == atomic_load_explicit(&sched->work_epoch, memory_order_seq_cst));
+        if (!task) {
+            ++worker->stats.idle_wait_count;
+            park_locked(sched, epoch, obs_wait_deadline(&worker->obs, deadline));
         }
-        atomic_fetch_sub_explicit(&sched->sleeping_workers, 1, memory_order_seq_cst);
+        kova_sched_park_end(&sched->park);
         worker->stats.sleeping = false;
         if (task) break;
     }
@@ -1449,7 +1412,7 @@ static void worker_main(void* arg) {
     keel_os_mutex_lock(&sched->admission.gate);
     ++sched->started;
     if (!prepared) sched->startup_failed = true;
-    keel_os_cond_broadcast(&sched->work_changed);
+    publish_work_fast(sched, true);
     keel_os_mutex_unlock(&sched->admission.gate);
     if (!prepared) return;
 
@@ -1472,8 +1435,7 @@ static void worker_main(void* arg) {
 static void workers_stop(ready_sched_t* sched, size_t started) {
     keel_os_mutex_lock(&sched->admission.gate);
     sched->stopped = true;
-    atomic_fetch_add_explicit(&sched->work_epoch, 1, memory_order_relaxed);
-    keel_os_cond_broadcast(&sched->work_changed);
+    publish_work_fast(sched, true);
     keel_os_mutex_unlock(&sched->admission.gate);
     for (size_t i = 0; i < started; ++i) keel_os_thread_join(sched->workers[i].thread);
 }
@@ -1558,7 +1520,9 @@ keel_ws_sched_t* keel_ws_sched_create(size_t num_workers, size_t max_tasks) {
     }
     keel_os_mutex_lock(&sched->admission.gate);
     while (sched->started != started) {
-        keel_os_cond_wait(&sched->work_changed, &sched->admission.gate, 0);
+        uint32_t epoch = kova_sched_park_begin(&sched->park);
+        park_locked(sched, epoch, 0);
+        kova_sched_park_end(&sched->park);
     }
     bool failed = sched->startup_failed;
     keel_os_mutex_unlock(&sched->admission.gate);
@@ -1731,16 +1695,10 @@ bool keel_local_sched_wait_idle(keel_local_sched_t* manager, uint64_t deadline_n
         if (!task) {
             uint64_t next = keel_deadline_next(&sched->deadlines);
             if (deadline_ns && (!next || deadline_ns < next)) next = deadline_ns;
-            uint64_t epoch = atomic_load_explicit(&sched->work_epoch, memory_order_seq_cst);
-            atomic_fetch_add_explicit(&sched->sleeping_workers, 1, memory_order_seq_cst);
-            /* A publisher may have observed zero sleepers and skipped the
-             * gate, so recheck after announcing this sleeper. */
+            uint32_t epoch = kova_sched_park_begin(&sched->park);
             task = local_take(sched);
-            if (!task && epoch == atomic_load_explicit(&sched->work_epoch, memory_order_seq_cst)) {
-                next = obs_wait_deadline(&manager->obs, next);
-                keel_os_cond_wait(&sched->work_changed, &sched->admission.gate, next);
-            }
-            atomic_fetch_sub_explicit(&sched->sleeping_workers, 1, memory_order_seq_cst);
+            if (!task) park_locked(sched, epoch, obs_wait_deadline(&manager->obs, next));
+            kova_sched_park_end(&sched->park);
         }
         if (task) {
             keel_os_mutex_unlock(&sched->admission.gate);

@@ -1638,6 +1638,7 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
         target_include_directories(keel_seed_cancel_stubs PRIVATE runtime/abi/include runtime/native)
         set(_keel_seed_cancel_inputs "$<TARGET_OBJECTS:keel_seed_cancel_stubs>")
         add_library(keel_seed_sched_stubs OBJECT bootstrap/seed_sched_stubs.c)
+        target_include_directories(keel_seed_sched_stubs PRIVATE runtime/abi/include)
         set(_keel_seed_sched_inputs "$<TARGET_OBJECTS:keel_seed_sched_stubs>")
     endif()
     if(NOT _keel_runtime_compiler STREQUAL _keel_stage1_exe)
@@ -2170,7 +2171,8 @@ list(APPEND _kova_rt_subsystem_roots ${_kova_native_err_roots})
 # Keep the generated application entry reference in its own archive member.
 list(APPEND _kova_rt_subsystem_roots
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/sched/dispatch.kova"
-    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/sched/deque.kova")
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/sched/deque.kova"
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/sched/park.kova")
 if(KOVA_RT_PURE_TYPES)
     list(APPEND _kova_rt_subsystem_roots
         "${_kova_native_retry_counter}" "${_kova_pure_collections}" "${_kova_pure_bytes}" "${_kova_pure_json}")
@@ -3689,6 +3691,9 @@ set_tests_properties(kova_rt_carrier_sched_tests PROPERTIES TIMEOUT 90)
 keel_add_runtime_test(sched_deque)
 set_target_properties(kova_rt_sched_deque_tests PROPERTIES C_STANDARD 11)
 set_tests_properties(kova_rt_sched_deque_tests PROPERTIES TIMEOUT 60)
+keel_add_runtime_test(sched_park)
+set_target_properties(kova_rt_sched_park_tests PROPERTIES C_STANDARD 11)
+set_tests_properties(kova_rt_sched_park_tests PROPERTIES TIMEOUT 60)
 keel_add_runtime_test(wait_core keel_rt_obs_stub)
 set_target_properties(kova_rt_wait_core_tests PROPERTIES C_STANDARD 11)
 set_tests_properties(kova_rt_wait_core_tests PROPERTIES TIMEOUT 60)

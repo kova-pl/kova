@@ -6,6 +6,7 @@
 #include "keel/runtime/rt_types.h"
 #include "rt_causal_internal.h"
 #include "rt_sched_sync_internal.h"
+#include "rt_sched_park.h"
 #include "rt_task_local_internal.h"
 #include "rt_stackless_internal.h"
 #include "carrier_heartbeat.h"
@@ -17,6 +18,7 @@
 
 #include <errno.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -32,6 +34,8 @@
 #endif
 
 #if defined(__linux__)
+#include <linux/futex.h>
+#include <sys/syscall.h>
 #define KEEL_FLIGHT_TASK_CAUSAL
 #include "flight_recorder.inc"
 #undef KEEL_FLIGHT_TASK_CAUSAL
@@ -257,6 +261,50 @@ bool keel_os_worker_start(keel_os_thread_t* thread, keel_os_thread_fn_t fn, void
 }
 
 void keel_coro_yield(void) { keel_carrier_yield(); }
+
+#if defined(__APPLE__)
+extern int __ulock_wait(uint32_t op, const void* addr, uint64_t value, uint32_t timeout_us);
+extern int __ulock_wake(uint32_t op, void* addr, uint64_t value);
+enum { UL_COMPARE_AND_WAIT = 1, ULF_WAKE_ALL = 0x100 };
+#endif
+
+void kova_sched_os_wait(const void* word, uint32_t current, uint64_t deadline_ns) {
+    uint64_t remaining = 0;
+    if (deadline_ns) {
+        uint64_t now = keel_monotonic_now_ns();
+        if (now >= deadline_ns) return;
+        remaining = deadline_ns - now;
+    }
+#if defined(_WIN32)
+    uint64_t ms = remaining / NS_PER_MS + (remaining % NS_PER_MS != 0);
+    DWORD timeout = !deadline_ns ? INFINITE : ms < INFINITE ? (DWORD)ms : INFINITE - 1;
+    (void)WaitOnAddress((volatile void*)word, &current, sizeof(current), timeout);
+#elif defined(__APPLE__)
+    uint64_t us = remaining / 1000 + (remaining % 1000 != 0);
+    (void)__ulock_wait(UL_COMPARE_AND_WAIT, word, current, us > UINT32_MAX ? UINT32_MAX : (uint32_t)us);
+#elif defined(__linux__)
+    struct timespec time = {(time_t)(remaining / NS_PER_SEC), (long)(remaining % NS_PER_SEC)};
+    (void)syscall(SYS_futex, word, FUTEX_WAIT_PRIVATE, current, deadline_ns ? &time : NULL, NULL, 0);
+#else
+    (void)word;
+    (void)current;
+    sched_yield();
+#endif
+}
+
+void kova_sched_os_wake(void* word, uint32_t count) {
+#if defined(_WIN32)
+    if (count == 1) WakeByAddressSingle(word);
+    else WakeByAddressAll(word);
+#elif defined(__APPLE__)
+    (void)__ulock_wake(UL_COMPARE_AND_WAIT | (count == 1 ? 0 : ULF_WAKE_ALL), word, 0);
+#elif defined(__linux__)
+    (void)syscall(SYS_futex, word, FUTEX_WAKE_PRIVATE, count > INT_MAX ? INT_MAX : (int)count, NULL, NULL, 0);
+#else
+    (void)word;
+    (void)count;
+#endif
+}
 
 struct keel_wake_target {
     _Atomic size_t refs;
