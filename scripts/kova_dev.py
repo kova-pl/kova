@@ -39,6 +39,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import bootstrap_lock  # noqa: E402
 import native_sdk_pack  # noqa: E402
+from check_cpp_loc_guard import HOTPATCH_RELOC_HEADER  # noqa: E402
 
 
 SCHEMA_VERSION = 1
@@ -195,7 +196,7 @@ def cache_keys(root: Path) -> dict:
 
 
 def native_bridge_key(root: Path, lock: dict) -> str:
-    """Content hash over compiler/backend/llvm/bridge plus the lock's native ABI."""
+    """Content hash over the native bridge inputs and the lock's native ABI."""
     bridge = root / "compiler/backend/llvm/bridge"
     if not bridge.is_dir():
         raise DevCacheError(f"missing native bridge directory: {bridge}")
@@ -215,9 +216,10 @@ def native_bridge_key(root: Path, lock: dict) -> str:
                 raise DevCacheError(f"unsupported native bridge input: {path}")
 
     visit(bridge)
-    header = root / "runtime/abi/include/keel/runtime/llvm_bridge.h"
-    if header.is_file() and not header.is_relative_to(bridge):
-        entries.append(["runtime/abi/include/keel/runtime/llvm_bridge.h", digest_file(header)])
+    for relative in (Path("runtime/abi/include/keel/runtime/llvm_bridge.h"), HOTPATCH_RELOC_HEADER):
+        header = root / relative
+        if header.is_file():
+            entries.append([relative.as_posix(), digest_file(header)])
     document = {
         "schema": "kova/native-bridge-key-v1",
         "abi_version": lock["native_abi_version"],

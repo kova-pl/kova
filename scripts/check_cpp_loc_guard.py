@@ -21,6 +21,7 @@ import stat
 ROOT = Path(__file__).resolve().parents[1]
 BRIDGE_DIR = Path("compiler/backend/llvm/bridge")
 ABI_HEADER = BRIDGE_DIR / "llvm_bridge.h"
+HOTPATCH_RELOC_HEADER = Path("runtime/native/hotpatch_reloc_core.h")
 ABI_DEFINE = re.compile(
     rb"[ \t]*#[ \t]*define[ \t]+KEEL_LLVM_BRIDGE_ABI_VERSION[ \t]+([0-9]+)[ \t]*(?://.*)?"
 )
@@ -87,6 +88,12 @@ def bridge_cache_key(root: Path, *, target: str, toolchain: dict, build_options:
                 abi_version = int(versions[0])
     if abi_version is None:
         raise ValueError(f"missing bridge ABI header: {ABI_HEADER}")
+
+    relocator = root / HOTPATCH_RELOC_HEADER
+    if relocator.exists() or relocator.is_symlink():
+        if relocator.resolve() != root.resolve() / HOTPATCH_RELOC_HEADER or not relocator.is_file():
+            raise ValueError(f"bridge input must be a regular file: {relocator}")
+        files[HOTPATCH_RELOC_HEADER.as_posix()] = hashlib.sha256(relocator.read_bytes()).hexdigest()
 
     inputs = {
         "schema": "keel-llvm-bridge-cache-v1",

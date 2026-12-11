@@ -21,6 +21,7 @@ from typing import Iterable
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bootstrap_lock
+from check_cpp_loc_guard import HOTPATCH_RELOC_HEADER
 
 
 BUILD_DIR_TOKEN = "@KOVA_BUILD_DIR@"
@@ -248,7 +249,7 @@ def bridge_section(path: Path) -> str:
 
 
 def native_bridge_key(root: Path) -> str:
-    bridge_digest = tree_hash(root, ("compiler/backend/llvm/bridge",), ())
+    bridge_digest = tree_hash(root, ("compiler/backend/llvm/bridge",), (HOTPATCH_RELOC_HEADER.as_posix(),))
     lock = root / "bootstrap.lock"
     abi = lock_abi_version(lock)
     if abi is not None:

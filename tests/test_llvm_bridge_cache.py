@@ -16,6 +16,7 @@ from unittest.mock import patch
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 HEADER = Path("compiler/backend/llvm/bridge/llvm_bridge.h")
 SOURCE = Path("compiler/backend/llvm/bridge/emit.cpp")
+RELOCATOR = Path("runtime/native/hotpatch_reloc_core.h")
 ARTIFACT = (
     b"!<arch>\nbridge.o/       0           0     0     644     26        `\n"
     b"fake LLVM bridge artifact\n"
@@ -53,6 +54,7 @@ def archive_source(source):
 
 source = Path("compiler/backend/llvm/bridge/emit.cpp")
 assert source.is_file()
+assert Path("runtime/native/hotpatch_reloc_core.h").is_file()
 checkout = Path(__file__).resolve().parent
 live_source = checkout / source
 output, flag = sys.argv[1:]
@@ -104,6 +106,8 @@ class BridgeCacheTests(unittest.TestCase):
         (self.root / HEADER).parent.mkdir(parents=True)
         (self.root / HEADER).write_text("#define KEEL_LLVM_BRIDGE_ABI_VERSION 1\n")
         (self.root / SOURCE).write_text("int emit() { return 1; }\n")
+        (self.root / RELOCATOR).parent.mkdir(parents=True)
+        (self.root / RELOCATOR).write_text("/* shared relocator */\n")
         (self.root / "fake compiler.py").write_text(FAKE_COMPILER)
         self.cache = self.root / ".cache/bridge"
         self.output = self.root / "build/lib bridge.a"
@@ -175,7 +179,7 @@ class BridgeCacheTests(unittest.TestCase):
         self.assertEqual(restored.read_bytes(), ARTIFACT)
         self.assertEqual(self.calls(), ["-DVALUE=a b;*"])
 
-    def test_five_input_classes_invalidate_the_cache(self):
+    def test_bridge_inputs_and_configuration_invalidate_the_cache(self):
         keys = {self.key(self.build())}
         for changes in (
             {"target": "x86_64-unknown-linux-gnu"},
@@ -189,6 +193,7 @@ class BridgeCacheTests(unittest.TestCase):
         for file, contents in (
             (SOURCE, "int emit() { return 2; }\n"),
             (HEADER, "#define KEEL_LLVM_BRIDGE_ABI_VERSION 2\n"),
+            (RELOCATOR, "/* updated relocator */\n"),
         ):
             with self.subTest(file=file):
                 path = self.root / file
@@ -198,7 +203,7 @@ class BridgeCacheTests(unittest.TestCase):
                 path.write_bytes(original)
                 self.assertNotIn(key, keys)
                 keys.add(key)
-        self.assertEqual(len(self.calls()), 6)
+        self.assertEqual(len(self.calls()), 7)
 
     def test_compiler_command_changes_invalidate_the_cache(self):
         original = self.key(self.build())

@@ -3,7 +3,7 @@
 #endif
 
 #include "keel/runtime/rt_hotpatch.h"
-#include "../../../compiler/backend/llvm/bridge/hotpatch_reloc_core.h"
+#include "hotpatch_reloc_core.h"
 
 #if defined(_WIN32)
 

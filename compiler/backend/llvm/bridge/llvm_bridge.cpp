@@ -1,5 +1,5 @@
 #include "llvm_bridge.h"
-#include "hotpatch_reloc_core.h"
+#include <hotpatch_reloc_core.h>
 
 #include <lld/Common/Driver.h>
 #include <llvm/ADT/STLExtras.h>

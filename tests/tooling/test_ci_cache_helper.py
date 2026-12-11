@@ -506,6 +506,7 @@ class NativeKeysTests(RepositoryFixture):
         for path in (
             "compiler/backend/llvm/bridge/llvm_bridge.cpp",
             "compiler/backend/llvm/bridge/llvm_bridge.h",
+            "runtime/native/hotpatch_reloc_core.h",
             "cmake/KeelSharedLlvmBridge.cmake",
             "cmake/keel_llvm_bridge.def",
             "cmake/keel_llvm_bridge.exports",
