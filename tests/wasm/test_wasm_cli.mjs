@@ -653,7 +653,7 @@ async function projectSourceNamespace(compiler, work) {
   const project = join(work, "source-namespace")
   const directory = join(project, "@std", "json")
   await mkdir(directory, {recursive: true})
-  await writeFile(join(project, "mod.kova"), '.{name: "source_namespace", version: "0.1.0"}\n')
+  await writeFile(join(project, "mod.kova"), 'Mod {name: "source_namespace", version: "0.1.0"}\n')
   const input = join(directory, "json.kova")
   await writeFile(input, `package source_namespace
 import std.json.{JsonBuilder}

@@ -48,7 +48,7 @@ class BmetaCguEarlyCutoffTest(unittest.TestCase):
         response = COMPILER.with_name("keel_backend_libs.rsp")
         if response.is_file():
             self.env.setdefault("KEEL_BACKEND_RSP", str(response))
-        self.write("mod.kova", '{ name: "cutoff", paths: ["src"] }\n')
+        self.write("mod.kova", 'Mod { name: "cutoff", paths: ["src"] }\n')
 
     def write(self, relative, contents, checkout=None):
         path = (checkout or self.checkout) / relative

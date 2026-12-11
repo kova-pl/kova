@@ -74,7 +74,7 @@ def run(command, directory, environment, expected=None):
 def check_todo(compiler, directory, environment):
     tests_dir = directory / "tests"
     tests_dir.mkdir()
-    (directory / "mod.kova").write_text('.{name: "todo_fixture", version: "0.1.0"}\n')
+    (directory / "mod.kova").write_text('Mod {name: "todo_fixture", version: "0.1.0"}\n')
     source = tests_dir / "isolation_test.kova"
     source.write_text(TESTS)
     (tests_dir / "other_test.kova").write_text(

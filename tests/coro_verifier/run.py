@@ -53,7 +53,7 @@ def noop_verifier_gate(compiler, work, env, opt):
     leaf.mkdir(parents=True)
     (leaf / "leaf.kova").write_text("package leaf\npub fn value() -> i64 { return 0 }\n", encoding="utf-8")
     (project / "mod.kova").write_text(
-        '{name: "noop_gate", version: "0.1.0", keel: "0.2.0", paths: ["src", "mod.kova"]}\n',
+        'Mod {name: "noop_gate", version: "0.1.0", keel: "0.2.0", paths: ["src", "mod.kova"]}\n',
         encoding="utf-8")
     (project / "src" / "main.kova").write_text(
         "package noop_gate\nimport leaf\npub fn main() -> i64 { return value() }\n", encoding="utf-8")
@@ -84,7 +84,7 @@ def cached_callee(compiler, work, env, opt, scalar_view):
     work = work / ("cached-view" if scalar_view else "cached-slice")
     project = work / "incremental"
     (project / "src" / "leaf").mkdir(parents=True)
-    (project / "mod.kova").write_text('.{ name: "borrow_cache", }\n', encoding="utf-8")
+    (project / "mod.kova").write_text('Mod { name: "borrow_cache", }\n', encoding="utf-8")
     if scalar_view:
         main = ("struct Window { value: i64 }\n@io\nfn main() -> i64 {\n"
                 "    let scalar = 41\n    let view = bind[Window](value: scalar)\n"

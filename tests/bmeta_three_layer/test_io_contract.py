@@ -75,7 +75,7 @@ class IoContract(unittest.TestCase):
             root = Path(directory)
             src = root / "src"
             src.mkdir()
-            (root / "mod.kova").write_text('{name: "downstream", version: "0.1.0", paths: ["src"]}\n')
+            (root / "mod.kova").write_text('Mod {name: "downstream", version: "0.1.0", paths: ["src"]}\n')
             (src / "main.kova").write_text(CONSUMER)
             upstream = src / "upstream.kova"
             upstream.write_text(API)

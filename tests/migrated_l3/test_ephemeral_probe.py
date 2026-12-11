@@ -356,7 +356,7 @@ class EphemeralProbeMigration(unittest.TestCase):
         self.assertIsNone(missing["build_id"])
 
     def test_resolution_repo_relative_source(self):
-        (self.work / "mod.kova").write_text('{ name: "probe_fixture", paths: ["src"] }\n', encoding="utf-8")
+        (self.work / "mod.kova").write_text('Mod { name: "probe_fixture", paths: ["src"] }\n', encoding="utf-8")
         source_dir = self.work / "src"
         source_dir.mkdir()
         source = make_order_fixture(source_dir)
@@ -369,7 +369,7 @@ class EphemeralProbeMigration(unittest.TestCase):
     def test_resolution_unmapped_import(self):
         project = self.work / "project"
         project.mkdir()
-        (project / "mod.kova").write_text('{ name: "probe_fixture", paths: ["."] }\n', encoding="utf-8")
+        (project / "mod.kova").write_text('Mod { name: "probe_fixture", paths: ["."] }\n', encoding="utf-8")
         source = project / "main.kova"
         source.write_text(
             "import x.probe_fixture.{observe}\n"

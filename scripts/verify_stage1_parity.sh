@@ -1321,4 +1321,3 @@ verify run 'path with spaces/hello.kova' 0
 verify test 'path with spaces/test_suite_demo.kova' 0
 
 report_summary
-

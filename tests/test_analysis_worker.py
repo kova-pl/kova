@@ -294,7 +294,7 @@ pub fn calculate(item: Payload) -> i64 {
         leaf.write_text(leaf_original, newline="\n")
         compare("restored on disk")
 
-        manifest.write_text("invalid manifest\n")
+        manifest.write_text("Mod { invalid manifest\n")
         _, failed = check("invalid manifest")
         assert failed["ok"] is False, failed
         manifest.write_text('Mod {name: "app", version: "0.1.1"}\n')

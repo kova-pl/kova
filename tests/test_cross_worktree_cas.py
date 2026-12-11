@@ -30,7 +30,7 @@ def write(path, text):
 
 
 def write_project(root):
-    write(root / "mod.kova", '{ name: "relocated", paths: ["src"] }\n')
+    write(root / "mod.kova", 'Mod { name: "relocated", paths: ["src"] }\n')
     packages = ("alpha", "beta", "gamma", "delta")
     for package in packages:
         functions = [f"fn {package}_{i}() -> i64 {{ return {i} }}" for i in range(8)]
@@ -205,7 +205,7 @@ def test_unmapped_source_symlink(compiler, work):
     for index, exit_code in ((1, 17), (2, 29)):
         checkout = work / f"wt-{index}"
         external = work / f"external-{index}"
-        write(checkout / "mod.kova", '{ name: "symlinked", paths: ["src"] }\n')
+        write(checkout / "mod.kova", 'Mod { name: "symlinked", paths: ["src"] }\n')
         write(checkout / "src/main.kova",
               "import helper.{helper_value}\nfn main() -> i64 { return helper_value() }\n")
         values = checkout / "src/values.kova"

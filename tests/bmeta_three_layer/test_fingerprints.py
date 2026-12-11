@@ -171,7 +171,7 @@ pub fn generic[T](value: T) -> T {
         with tempfile.TemporaryDirectory() as directory:
             project = Path(directory, "project")
             (project / "src").mkdir(parents=True)
-            (project / "mod.kova").write_text('{name: "upstream", version: "0.1.0", paths: ["src"]}\n')
+            (project / "mod.kova").write_text('Mod {name: "upstream", version: "0.1.0", paths: ["src"]}\n')
             (project / "src" / "main.kova").write_text(source_text + "\nfn main() -> i64 { return generic(0) }\n")
             cache = Path(directory, "cache")
             result = subprocess.run(
