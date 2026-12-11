@@ -68,13 +68,14 @@ fn main() {}
         facts = next(f for f in snapshot["inferred_effects"]
                      if f["function"] == "snapshot_order.allocations")
         sites = facts["allocations"]
-        self.assertTrue(any(s["kind"] == "slice" and s["managed"] for s in sites), sites)
-        self.assertTrue(any(s["kind"] == "slice" and not s["managed"] for s in sites), sites)
+        slices = [s for s in sites if s["kind"] == "slice"]
+        self.assertEqual(len(slices), 2, sites)
+        self.assertTrue(all(s["managed"] for s in slices), sites)
         self.assertTrue(any(s["kind"] == "keel_str_concat" for s in sites), sites)
         evacuation = next(f for f in snapshot["inferred_effects"]
                           if f["function"] == "snapshot_order.evacuate")
         self.assertTrue(evacuation["may_evacuate"], evacuation)
-        self.assertTrue(any(s["kind"] == "keel_str_concat" and not s["managed"]
+        self.assertTrue(any(s["kind"] == "keel_str_concat" and s["managed"]
                             for s in evacuation["allocations"]), evacuation)
 
     def test_with_operands_checked_and_emitted_before_memory_binding(self):
