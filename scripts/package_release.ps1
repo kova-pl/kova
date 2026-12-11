@@ -152,7 +152,7 @@ try {
     Push-Location -LiteralPath $clean
     try {
         $versionLine = & $compiler --version
-        if ($LASTEXITCODE -ne 0 -or $versionLine -cnotmatch '^kova [0-9]+\.[0-9]+\.[0-9]+ \(stage1 self-hosted\)$') {
+        if ($LASTEXITCODE -ne 0 -or $versionLine -cnotmatch '^kova [0-9]+\.[0-9]+\.[0-9]+([-+][A-Za-z0-9.+-]+)? \(stage1 self-hosted\)$') {
             throw "Package smoke expected Stage-1 kova, got '$versionLine'."
         }
         Write-Host $versionLine
@@ -172,6 +172,7 @@ package smoke
 import std.mem
 import std.sync
 
+@io
 pub fn main() -> i64 {
     let channel = Channel.create(1)
     channel.destroy()

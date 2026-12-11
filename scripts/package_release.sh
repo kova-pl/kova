@@ -215,7 +215,12 @@ fi
     fi
     compiler="$work/unpacked/$name/bin/kova$suffix"
     test ! -e "$work/unpacked/$name/bin/keel-obsd$suffix"
-    "$compiler" --version | grep -E '^kova [0-9]+\.[0-9]+\.[0-9]+ \(stage1 self-hosted\)$'
+    version_line=$("$compiler" --version)
+    if ! [[ "$version_line" =~ ^kova\ [0-9]+\.[0-9]+\.[0-9]+([-+][A-Za-z0-9.+-]+)?\ \(stage1\ self-hosted\)$ ]]; then
+        printf 'Package smoke expected Stage-1 kova, got %s\n' "$version_line" >&2
+        exit 1
+    fi
+    printf '%s\n' "$version_line"
     if [[ -f "$work/unpacked/$name/bin/kova-obsd$suffix" ]]; then
         "$work/unpacked/$name/bin/kova-obsd$suffix" --version | grep -E '^kova-obsd [0-9]+\.[0-9]+\.[0-9]+'
     fi
@@ -226,6 +231,7 @@ package smoke
 import std.mem
 import std.sync
 
+@io
 pub fn main() -> i64 {
     let channel = Channel.create(1)
     channel.destroy()
