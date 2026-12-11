@@ -682,6 +682,42 @@ fn lint_line_bounds(st: CompilerState, file: String, line: i64) -> i64 {
     return bounds
 }
 
+fn lint_should_emit(st: CompilerState, rule: String, file: String, line: i64, col: i64, message: String) -> bool {
+    if read_state_cell(st.has_warning_policies) == 0 { return true }
+    let ranges = st.lint_policy_ranges
+    let bounds = lint_file_tokens(st, file)
+    let end = ivec_get(bounds, 1)
+    let mut pos = ivec_get(bounds, 0)
+    while pos >= 0 && pos < end {
+        if token_line(st, pos) == line && ivec_get(st.tok_cols, pos) == col &&
+            str_eq(svec_get(st.tok_files, pos), file) { break }
+        pos += 1
+    }
+    if pos < 0 || pos >= end { return true }
+    let mut width = end + 1
+    let mut scope = 0
+    let mut i = 0
+    while i < ivec_len(ranges) {
+        let first = ivec_get(ranges, i)
+        let last = ivec_get(ranges, i + 1)
+        if pos >= first && pos < last && last - first < width {
+            width = last - first
+            scope = ivec_get(ranges, i + 2)
+        }
+        i += 3
+    }
+    let saved = read_state_cell(st.policy_scope)
+    write_state_cell(st.policy_scope, scope)
+    defer { write_state_cell(st.policy_scope, saved) }
+    let policy = effective_policy(st, pos, rule)
+    if policy == POLICY_EXPECT || policy >= POLICY_DENY {
+        warn_policy(st, pos, rule, message)
+        return false
+    }
+    // The lint driver exposes reasoned allows as acknowledged findings.
+    return policy != POLICY_ALLOW || st.lint_package_unit
+}
+
 fn lint_push(st: CompilerState, output: i64, rule: String, code: String, message: String,
              file: String, line: i64, col: i64, length: i64,
              fix_title: String, fix_start: i64, fix_end: i64, fix_replacement: String) {
@@ -689,6 +725,7 @@ fn lint_push(st: CompilerState, output: i64, rule: String, code: String, message
     if record == 0 || line < 1 { return }
     let lines: i64 = ivec_get(record, 2)
     if line > ivec_len(lines) { return }
+    if !lint_should_emit(st, rule, file, line, col, message) { return }
     let offset: i64 = ivec_get(lines, line - 1) + col - 1
     let _lint: i64 = svec_push(output, "{\"rule\":" + bmeta_quote(rule) + ",\"code\":" + bmeta_quote(code) +
         ",\"severity\":\"warning\",\"message\":" + bmeta_quote(message) +
@@ -909,7 +946,9 @@ fn lint_unused_imports(st: CompilerState, output: i64) {
                 let mut after = token_offset(st, last) + str_len(token_text(st, last))
                 while after < end && (str_at(source, after) == 32 || str_at(source, after) == 9) { after += 1 }
                 let trailing_comment = str_at(source, after) == 47 && str_at(source, after + 1) == 47
-                let single_line = last >= start && token_line(st, last) == line &&
+                let mut first = begin
+                while str_at(source, first) == 32 || str_at(source, first) == 9 { first += 1 }
+                let single_line = first == token_offset(st, start) && last >= start && token_line(st, last) == line &&
                     (trailing_comment || str_at(source, after) == 10 || str_at(source, after) == 13 || after == end)
                 lint_push(st, output, "unused_imports", "W0101", "unused import `" + path + "`",
                     file, line, col, length, if single_line { "Remove unused import `" + path + "`" } else { "" },
@@ -953,10 +992,16 @@ fn lint_unused_mut(st: CompilerState, output: i64) {
             let file: String = svec_get(st.tok_files, pos)
             let line: i64 = token_line(st, pos)
             let col: i64 = ivec_get(st.tok_cols, pos)
-            let mut start: i64 = token_offset(st, pos)
-            if pos > 0 && str_eq(token_text(st, pos - 1), "mut") { start = token_offset(st, pos - 1) }
-            lint_push(st, output, "unused_mut", "W0103", "variable `" + name + "` does not need to be mutable",
-                file, line, col, str_len(name), "Remove `mut`", start, token_offset(st, pos), "")
+            if pos > 0 && str_eq(token_text(st, pos - 1), "mut") {
+                let start = token_offset(st, pos - 1)
+                let source = lint_source(st, file)
+                let mut end = start + 3
+                while end < token_offset(st, pos) && (str_at(source, end) == 32 || str_at(source, end) == 9) {
+                    end += 1
+                }
+                lint_push(st, output, "unused_mut", "W0103", "variable `" + name + "` does not need to be mutable",
+                    file, line, col, str_len(name), "Remove `mut`", start, end, "")
+            }
         }
         i += 4
     }
