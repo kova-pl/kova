@@ -433,9 +433,10 @@ class ToolDispatchTests(unittest.TestCase):
         self.assertEqual(result.returncode, 127, self.transcript(result))
         for fragment in (
             "unknown subcommand 'nonexistent'",
-            "external tool 'keel-nonexistent'",
+            "external tool 'kova-nonexistent'",
             "not found",
-            "install 'keel-nonexistent'",
+            "install 'kova-nonexistent'",
+            "'keel-nonexistent' is the legacy fallback",
             "'kova nonexistent'",
         ):
             self.assertIn(fragment, result.stderr, self.transcript(result))

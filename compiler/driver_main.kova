@@ -15,7 +15,7 @@ import driver_lsp
 import dev_cache.feature_gate.{dev_cache_mode_name}
 import dev_cache.pipeline_bridge.{pipeline_parse_cli_plan}
 import runtime_abi
-import driver_stdio.{AGENT_TEST_DIAGNOSTICS_ENV}
+import driver_stdio.{AGENT_TEST_DIAGNOSTICS_ENV, driver_missing_external_tool}
 import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.json.{JsonBuilder}
@@ -364,20 +364,21 @@ fn driver_bindgen(plan: DriverCommandPlan, services: DriverServices) -> i64 {
 // Resolve candidates here so embedders retain the missing-tool diagnostic
 // even when their special callback only implements built-in tools.
 fn driver_external_available(command: String, compiler: String) -> bool {
-    let name = "keel-" + command
     let suffix = unsafe { host_executable_suffix() }
-    let beside = host_path_join(host_path_dirname(replace_all(compiler, "\\", "/")), name)
-    if compiler != "" && canonical_file(compiler) != "" && (canonical_file(beside + suffix) != "" || canonical_file(beside) != "") { return true }
-    for key in ["KOVA_TOOL_PATH", "PATH"] {
-        let value = if key == "KOVA_TOOL_PATH" { driver_env_get(key) ?? { driver_env_get("KEEL_TOOL_PATH") ?? { "" } } }
-            else { driver_env_get(key) ?? { "" } }
-        if value == "" { continue }
-        let separator = if suffix == ".exe" { ";" } else { ":" }
-        let paths = split_vec(if key == "KOVA_TOOL_PATH" { replace_all(value, ";", separator) } else { value }, separator)
-        defer paths.destroy()
-        for directory in paths {
-            let candidate = host_path_join(if directory == "" { "." } else { directory }, name)
-            if canonical_file(candidate + suffix) != "" || canonical_file(candidate) != "" { return true }
+    for prefix in ["kova-", "keel-"] {
+        let name = prefix + command
+        let beside = host_path_join(host_path_dirname(replace_all(compiler, "\\", "/")), name)
+        if compiler != "" && canonical_file(compiler) != "" && (canonical_file(beside + suffix) != "" || canonical_file(beside) != "") { return true }
+        for key in ["KOVA_TOOL_PATH", "KEEL_TOOL_PATH", "PATH"] {
+            let value = driver_env_get(key) ?? { "" }
+            if value == "" { continue }
+            let separator = if suffix == ".exe" { ";" } else { ":" }
+            let paths = split_vec(if key != "PATH" { replace_all(value, ";", separator) } else { value }, separator)
+            defer paths.destroy()
+            for directory in paths {
+                let candidate = host_path_join(if directory == "" { "." } else { directory }, name)
+                if canonical_file(candidate + suffix) != "" || canonical_file(candidate) != "" { return true }
+            }
         }
     }
     return false
@@ -448,10 +449,7 @@ pub fn driver_main_with_compiler(argv: Vec[String], services: DriverServices,
             return host_dispatch_external_tool(plan.command, services.compiler, plan.program_args)
         }
         if driver_command_known(plan.command) || driver_external_available(plan.command, services.compiler) { return services.special(plan) }
-        let name = "keel-" + plan.command
-        return driver_write("kova: unknown subcommand '" + plan.command + "' " +
-            "(external tool '" + name + "' not found beside kova or in PATH; install '" + name +
-            "' to enable 'kova " + plan.command + "')\n", services.err, 127)
+        return driver_write(driver_missing_external_tool(plan.command), services.err, 127)
     }
     // Explicit build targets resolve project options through the compiler dispatcher.
     if plan.action == "help" && (plan.command != "build" || plan.inputs.is_empty()) {
