@@ -124,6 +124,17 @@ class EffectPolarity(unittest.TestCase):
                 self.assertIn(trace, negative.stderr)
         self.assertEqual(negative.stderr.count("[E0238]"), len(traces), negative.stderr)
 
+    def test_unused_generic_constructor_resolution(self):
+        positive = self.invoke("generic_constructors_positive", "check")
+        self.assertEqual(positive.returncode, 0, positive.stdout + positive.stderr)
+
+        negative = self.invoke("generic_constructor_shadow_negative", "check", "--format=json")
+        self.assertEqual(negative.returncode, 1, negative.stdout + negative.stderr)
+        errors = [item for item in json.loads(negative.stdout)["diagnostics"]
+                  if item["severity"] == "error"]
+        self.assertEqual([item["code"] for item in errors], ["E0220"], errors)
+        self.assertIn("wrap -> Ok -> opaque_wait", errors[0]["message"])
+
     def test_runtime(self):
         for fixture in ("state_o2", "scc_positive", "log_positive", "buffer_positive"):
             with self.subTest(fixture=fixture):
