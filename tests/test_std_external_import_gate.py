@@ -28,8 +28,8 @@ REFERENCE_IMPLEMENTATIONS = {
     "collections/btree/btree_contract.kova": "collections/btree/btree.kova",
     "collections/lru/lru_contract.kova": "collections/lru/lru.kova",
     "iter/generic/iterator_contract.kova": "iter/generic/generic.kova",
-    "sync/rwlock/rwlock.kova": "sync/rwlock/rwlock.kova",
-    "unicode/text/text.kova": "unicode/text/text.kova",
+    "sync/rwlock/rwlock_reference.kova": "sync/rwlock/rwlock.kova",
+    "unicode/text/text_reference.kova": "unicode/text/text.kova",
 }
 REFERENCE_PREFIXES = ("// Reference-only ", "// Keel public API reference ")
 # kova emits one Make rule, doubling dollar signs and escaping whitespace,
@@ -62,7 +62,7 @@ def public_sources(directory, internal):
             continue
         if path.is_dir():
             yield from public_sources(path, internal)
-        elif path.suffix in {".kova", ".kova"}:
+        elif path.suffix == ".kova":
             yield path
 
 
