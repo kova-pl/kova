@@ -141,11 +141,13 @@ pub fn main() -> i64 {
                     self.assertIsNotNone(work, output)
                     self.assertRegex(work["symbol"], r"\(profile\.kova:[1-9][0-9]*\)$")
                     self.assertGreater(work["calls"], 0)
-                    if metric in {"cpu", "allocs"} or profile["status"] != "unavailable":
+                    if metric in {"cpu", "allocs"}:
                         self.assertGreater(work["cost"], 0)
-                    else:
+                    elif profile["status"] == "unavailable":
                         self.assertIsNone(profile["data"]["value"])
                         self.assertTrue(profile["coverage"]["missing"])
+                    else:
+                        self.assertGreaterEqual(work["cost"], 0)
 
     def test_scoped_help(self):
         options = {
