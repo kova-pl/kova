@@ -1,0 +1,152 @@
+package stage1.pir.pir_printer
+
+import std.bytes.{Bytes}
+import std.fmt.{fmt_u64, fmt_hex_lower}
+import std.text.scan.{byte_at}
+import pir_model.{PirModule, PirPools, PirInst, PirPod, PirError, PIR_NONE, PIR_TYPE, PIR_SYMBOL, PIR_VALUE}
+import pir_grammar.{PirExtra, PirSlot, pir_grammar, pir_extra_slot}
+import pir_validate.{pir_validate}
+
+fn text(out: Bytes, value: String) -> Result[void, PirError] {
+    out.append_str(value) catch { return Err(PirError.OutOfMemory) }
+    return Ok(void)
+}
+
+fn byte(out: Bytes, value: u8) -> Result[void, PirError] {
+    out.push_byte(value) catch { return Err(PirError.OutOfMemory) }
+    return Ok(void)
+}
+
+fn number(value: u32) -> String {
+    return fmt_u64(builtin.to[u64](value))
+}
+
+fn optional_id(id: u32) -> String {
+    return if id == PIR_NONE { "-" } else { number(id) }
+}
+
+fn hex_byte(out: Bytes, value: u8) -> Result[void, PirError] {
+    let digits = "0123456789abcdef"
+    try byte(out, builtin.truncate[u8](byte_at(digits, builtin.to[i64](value >> 4))))
+    return byte(out, builtin.truncate[u8](byte_at(digits, builtin.to[i64](value & 15))))
+}
+
+// Quote arbitrary canonical identity bytes, including non-ASCII bytes,
+// independently of the host locale and String representation.
+fn content(out: Bytes, pools: PirPools, start: u32, len: u32, quoted: bool) -> Result[void, PirError] {
+    if quoted { try text(out, "\"") } else { try text(out, "0x") }
+    let offset = builtin.to[i64](start)
+    for i in 0..builtin.to[i64](len) {
+        let value = pools.content.at(offset + i) ?? 0
+        if !quoted {
+            try hex_byte(out, value)
+        } else if value == 34 || value == 92 {
+            try byte(out, 92)
+            try byte(out, value)
+        } else if value >= 32 && value <= 126 {
+            try byte(out, value)
+        } else {
+            try text(out, "\\x")
+            try hex_byte(out, value)
+        }
+    }
+    if quoted { try text(out, "\"") }
+    return Ok(void)
+}
+
+fn operand(out: Bytes, pools: PirPools, id: u32) -> Result[void, PirError] {
+    if id == PIR_NONE { return text(out, "-") }
+    let value = pools.operands.index_get(builtin.to[i64](id))
+    if value.kind == PIR_TYPE {
+        return content(out, pools, value.lo, value.hi, true)
+    }
+    if value.kind == PIR_VALUE {
+        try text(out, "%" + number(value.lo))
+    } else if value.kind == PIR_SYMBOL {
+        try text(out, "@")
+        try content(out, pools, value.lo, value.hi, true)
+    } else {
+        try content(out, pools, value.lo, value.hi, false)
+    }
+    let ty = pools.operands.index_get(builtin.to[i64](value.type_id))
+    try text(out, ":")
+    return content(out, pools, ty.lo, ty.hi, true)
+}
+
+fn slot(out: Bytes, pools: PirPools, value: u32, role: PirSlot) -> Result[void, PirError] {
+    return match role {
+        PirSlot.Zero => Ok(void),
+        PirSlot.Ordinal => text(out, number(value)),
+        PirSlot.Block => text(out, "bb" + number(value)),
+        _ => operand(out, pools, value),
+    }
+}
+
+fn fixed_slot(out: Bytes, pools: PirPools, value: u32, role: PirSlot) -> Result[void, PirError] {
+    if role == PirSlot.Zero { return Ok(void) }
+    try text(out, " ")
+    return slot(out, pools, value, role)
+}
+
+fn instruction(out: Bytes, pools: PirPools, inst: PirInst) -> Result[void, PirError] {
+    let grammar = try pir_grammar(inst.opcode)
+    try text(out, "  ")
+    if inst.result_id != PIR_NONE {
+        try text(out, "%" + number(inst.result_id) + ":")
+        try operand(out, pools, inst.type_id)
+        try text(out, " = ")
+    }
+    try text(out, grammar.name)
+    if grammar.extra == PirExtra.None {
+        try fixed_slot(out, pools, inst.op0, grammar.op0)
+        try fixed_slot(out, pools, inst.op1, grammar.op1)
+        try fixed_slot(out, pools, inst.op2, grammar.op2)
+    } else {
+        try text(out, " [")
+        let start = builtin.to[i64](inst.op0)
+        for i in 0..builtin.to[i64](inst.op1) {
+            if i > 0 { try text(out, ", ") }
+            try slot(out, pools, pools.extra_u32_pool.index_get(start + i), pir_extra_slot(grammar.extra, i))
+        }
+        try text(out, "]")
+    }
+    return text(out, " ; span=" + optional_id(inst.span_id) + " scope=" + optional_id(inst.scope_id) + "\n")
+}
+
+fn print_pod(out: Bytes, pools: PirPools, pod: PirPod) -> Result[void, PirError] {
+    try text(out, "fn ")
+    try operand(out, pools, pod.symbol_id)
+    try text(out, " effects=0x" + fmt_hex_lower(builtin.bitcast[i64](pod.effect_mask)) +
+        " decl_span=" + optional_id(pod.decl_span_id) + " scope=" + optional_id(pod.scope_id) + "\n")
+    for i in 0..builtin.to[i64](pod.spans_len) {
+        let span = pools.spans.index_get(builtin.to[i64](pod.spans_start) + i)
+        let file = pools.files.index_get(builtin.to[i64](span.file_id))
+        try text(out, "  span " + fmt_u64(builtin.bitcast[u64](i)) + " ")
+        try content(out, pools, file.start, file.len, true)
+        try text(out, ":" + number(span.line) + ":" + number(builtin.to[u32](span.column)) + "\n")
+    }
+    for i in 0..builtin.to[i64](pod.scopes_len) {
+        let scope = pools.scopes.index_get(builtin.to[i64](pod.scopes_start) + i)
+        try text(out, "  scope " + fmt_u64(builtin.bitcast[u64](i)) + " parent=" +
+            optional_id(scope.parent_id) + " span=" + optional_id(scope.span_id) + "\n")
+    }
+    for i in 0..builtin.to[i64](pod.insts_len) {
+        try instruction(out, pools, pools.insts.index_get(builtin.to[i64](pod.insts_start) + i))
+    }
+    for i in 0..builtin.to[i64](pod.edges_len) {
+        let edge = pools.edges.index_get(builtin.to[i64](pod.edges_start) + i)
+        try text(out, "  edge bb" + number(edge.from_block) + " -> bb" + number(edge.to_block) + "\n")
+    }
+    return text(out, "end\n")
+}
+
+pub fn pir_print(module: PirModule) -> Result[String, PirError] {
+    let pools = module.pools()
+    try pir_validate(pools)
+    let out = Bytes.create() catch { return Err(PirError.OutOfMemory) }
+    defer out.destroy()
+    try text(out, "pir v1\n")
+    for pod in pools.pods { try print_pod(out, pools, pod) }
+    let rendered = out.to_str() catch { return Err(PirError.OutOfMemory) }
+    return Ok(rendered)
+}
