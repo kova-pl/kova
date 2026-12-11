@@ -189,6 +189,62 @@ fn leak() -> Result[Vec[i64], Failure] {
 }
 """))
 
+    def test_owned_bytes_return_through_helpers(self):
+        source = self.source("""
+import std.bytes.{BytesErr}
+
+fn from_result() -> Result[Bytes, BytesErr] {
+    let scratch = ArenaMgr.create(65536)
+    defer scratch.destroy()
+    return with (mem: scratch) { forward_owned() }
+}
+
+fn from_plain() -> Bytes {
+    let scratch = ArenaMgr.create(65536)
+    defer scratch.destroy()
+    return with (mem: scratch) { make_plain() }
+}
+
+fn forward_owned() -> Result[Bytes, BytesErr] {
+    let owned = try make_owned()
+    return Ok(owned)
+}
+
+fn make_plain() -> Bytes {
+    let owned = make_owned() catch { return make_plain() }
+    return owned
+}
+
+fn make_owned() -> Result[Bytes, BytesErr] { Bytes.owned_from_str("owned helper") }
+
+fn main() -> i64 {
+    let a = from_result() catch { return 1 }
+    let b = from_plain()
+    assert_eq(a.to_str() catch { return 2 }, "owned helper")
+    assert_eq(b.to_str() catch { return 3 }, "owned helper")
+    a.destroy()
+    b.destroy()
+    return 0
+}
+""")
+        self.assert_ok("check", source)
+        self.assert_ok("run", source, "--sanitize=mem")
+
+        self.assert_escape(self.source("""
+import std.bytes.{BytesErr}
+
+fn leak() -> Result[Bytes, BytesErr] {
+    let scratch = ArenaMgr.create(65536)
+    defer scratch.destroy()
+    return with (mem: scratch) { maybe_owned(false) }
+}
+
+fn maybe_owned(owned: bool) -> Result[Bytes, BytesErr] {
+    if owned { return Bytes.owned_from_str("heap") }
+    return Bytes.from_str("arena")
+}
+"""))
+
     def test_owned_capacity_and_slice(self):
         source = self.source("""
 fn main() -> i64 {
