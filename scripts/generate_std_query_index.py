@@ -338,6 +338,8 @@ def render(row):
 
 def build_rows(root):
     exact, domains, keywords, summary = (defaultdict(dict) for _ in range(4))
+    policy = json.loads((root / "contracts/std_core_manifest.json").read_text(encoding="utf-8"))
+    core = {name for name, package in policy["packages"].items() if package["tier"] == "core"}
     modules = public_modules(root)
     declarations = {}
     members = defaultdict(list)
@@ -377,13 +379,16 @@ def build_rows(root):
                 exact[f"{module}.{short}.{member.name}".lower()][symbol] = result(
                     *declarations[symbol], members[symbol], preferred=member.name
                 )
-        for key in words(module.removeprefix("std.")):
-            package = ".".join(module.split(".")[:2])
-            summary[key][package] = {"symbol": package, "kind": "module", "module": package}
+        package = ".".join(module.split(".")[:2])
+        if package in core:
+            for key in words(module.removeprefix("std.")):
+                summary[key][package] = {"symbol": package, "kind": "module", "module": package}
 
     for key, matches in keywords.items():
         for row in matches.values():
             package = ".".join(row["module"].split(".")[:2])
+            if package not in core:
+                continue
             if package not in modules:
                 package = row["module"]
             summary[key][package] = {"symbol": package, "kind": "module", "module": package}
