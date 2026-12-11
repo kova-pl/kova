@@ -259,8 +259,12 @@ fn main() -> i64 {
         env = dict(self.env, KEEL_FRONTEND_CACHE="0", KOVA_STAGE_MEM_TRACE="1")
         trace = self.command(self.compiler, "check", source, env=env, read=True)
         self.assertIn(f"{TYPED_BODY}task\n", trace)
+        self.assertIn(f"{TYPED_BODY}$closure.0\n", trace)
         self.assertIn(f"{TYPED_BODY}$closure.1\n", trace)
         self.assertIn(f"{TYPED_BODY}main\n", trace)
+        sema = json.loads(self.command(self.compiler, "check", source, "--emit-sema-json", read=True))
+        self.assertTrue(sema["body_facts_available"])
+        self.assertLess(sema["fn_hir_arena_high_watermark"], 2_000_000)
         self.command(self.compiler, "run", source, "--sanitize=mem")
 
     def test_typed_errdefer_callback_runs_only_on_error(self):

@@ -389,18 +389,45 @@ fn hir_frontend_finish(st: CompilerState, symbol: String, result_type: i64, firs
     })
 }
 
-fn hir_frontend_lift(st: CompilerState, symbol: String, result_type: i64, block: String) -> bool {
+fn hir_frontend_lift(st: CompilerState, symbol: String, result_type: i64, block: String,
+                     environment: String, bindings: i64) -> bool {
     let Some(capture) = st.hir_frontend_capture else { return false }
     let Some(bodies) = st.hir_frontend_bodies else { return false }
-    let id = hir_frontend_find(capture, block) ?? { return false }
-    let expressions = Vec[HirFrontendExpr].with_capacity(capture.expressions.len() + 1)
+    let mut id = hir_frontend_find(capture, block) ?? { return false }
+    let loads = if environment == "" { 0 } else { ivec_len(bindings) }
+    if loads + capture.expressions.len() > HIR_FRONTEND_CAPTURE_LIMIT { return false }
+    let (first, count, tail, effect) = if loads == 0 { (0, 0, -1, false) } else {
+        let .Block(first, count, tail, effect) = capture.expressions.index_get(id).1.value else { return false }
+        if capture.inline_blocks.len() + loads + count > HIR_FRONTEND_CAPTURE_LIMIT { return false }
+        (first, count, tail, effect)
+    }
+    let expressions = Vec[HirFrontendExpr].with_capacity(capture.expressions.len() + loads + 3)
+    let blocks = capture.inline_blocks.clone()
     for (_, expr) in capture.expressions { expressions.push(expr) }
+    if loads > 0 {
+        let start = blocks.len()
+        let base = expressions.len()
+        expressions.push(HirFrontendExpr { type_name: "ref:struct:" + environment,
+            value: HirFrontendValue.Binding("$environment") })
+        for i in 0..loads {
+            let binding = ivec_get(bindings, i)
+            let ty = ty_to_kir(st, var_type(st, binding))
+            let value = expressions.len()
+            expressions.push(HirFrontendExpr { type_name: ty,
+                value: HirFrontendValue.Field(base, "capture" + i64_text(i), i64_text(i)) })
+            blocks.push(HirFrontendStmt { opcode: "LET", binding: var_kir_name(st, binding), binding_type: ty,
+                value: value, line: -1 })
+        }
+        for i in first..(first + count) { blocks.push(capture.inline_blocks.index_get(i)) }
+        id = expressions.len()
+        expressions.push(HirFrontendExpr { type_name: "void", value: HirFrontendValue.Block(start, loads + count, tail, effect) })
+    }
     let statements = Vec[HirFrontendStmt].with_capacity(1)
     statements.push(HirFrontendStmt { opcode: "EXPR", value: expressions.len(), line: 0 })
     expressions.push(HirFrontendExpr { type_name: "void", value: HirFrontendValue.With(id) })
     bodies.push(HirFrontendBody {
         symbol: symbol, expressions: expressions, statements: statements,
-        arguments: capture.arguments.clone(), inline_blocks: capture.inline_blocks.clone(),
+        arguments: capture.arguments.clone(), inline_blocks: blocks,
         match_arms: capture.match_arms.clone(), result_type: ty_to_kir(st, result_type), without_kir: st.omit_frontend_body_kir,
     })
     return st.omit_frontend_body_kir
