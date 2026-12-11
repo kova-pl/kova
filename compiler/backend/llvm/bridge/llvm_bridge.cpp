@@ -13,6 +13,7 @@
 #include <llvm/Bitcode/BitcodeReader.h>
 #include <llvm/Bitcode/BitcodeWriter.h>
 #include <llvm/IR/DebugInfoMetadata.h>
+#include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/DiagnosticInfo.h>
 #include <llvm/IR/DiagnosticPrinter.h>
 #include <llvm/IR/LLVMContext.h>
@@ -146,6 +147,15 @@ LLVMMetadataRef distinct_metadata(LLVMContextRef context, LLVMMetadataRef* items
     return llvm::wrap(llvm::MDTuple::getDistinct(*llvm::unwrap(context), operands));
 }
 
+LLVMValueRef build_aggregate_value(LLVMBuilderRef builder, LLVMValueRef aggregate, LLVMValueRef inserted,
+                                   const unsigned* indices, size_t count) {
+    auto path = llvm::ArrayRef(indices, count);
+    auto* value = llvm::unwrap(aggregate);
+    if (inserted)
+        return llvm::wrap(llvm::unwrap(builder)->Insert(llvm::InsertValueInst::Create(value, llvm::unwrap(inserted), path)));
+    return llvm::wrap(llvm::unwrap(builder)->Insert(llvm::ExtractValueInst::Create(value, path)));
+}
+
 // Append new fields to preserve older ModuleApi prefixes.
 // Version 1 ends at add_module_flag and version 2 ends at dispose_message.
 struct ModuleApi {
@@ -276,6 +286,9 @@ struct ModuleApi {
     decltype(&LLVMDisposeModule) dispose_module = &LLVMDisposeModule;
     decltype(&LLVMVerifyModule) verify_module = &LLVMVerifyModule;
     decltype(&print_owned_module) print_module = &print_owned_module;
+    decltype(&LLVMVectorType) vector_type = &LLVMVectorType;
+    decltype(&LLVMConstVector) const_vector = &LLVMConstVector;
+    decltype(&build_aggregate_value) build_aggregate = &build_aggregate_value;
 };
 constexpr ModuleApi module_api{};
 

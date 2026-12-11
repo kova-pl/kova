@@ -193,6 +193,13 @@ fn lmr_type(m: LmrModule, c: LmrCursor) -> Result[LlvmRef, String] {
         try lmr_expect(c, "]")
         return Ok(unsafe { (*m.api).array_type(element, builtin.lossy_to[u64](count)) })
     }
+    if token == "<" && lmr_peek(c) != "{" {
+        let count = try lmr_number(c)
+        try lmr_expect(c, "x")
+        let element = try lmr_type(m, c)
+        try lmr_expect(c, ">")
+        return Ok(unsafe { (*m.api).vector_type(element, lmr_u32(count)) })
+    }
     if token == "{" || token == "<" {
         let packed = token == "<"
         if packed { try lmr_expect(c, "{") }
@@ -293,8 +300,9 @@ fn lmr_constant(m: LmrModule, c: LmrCursor, ty: LlvmRef) -> Result[LlvmRef, Stri
         })
     }
     if token == "[" || token == "{" || token == "<" {
-        let close = if token == "[" { "]" } else { "}" }
-        if token == "<" { try lmr_expect(c, "{") }
+        let packed = token == "<" && lmr_take(c, "{")
+        let vector = token == "<" && !packed
+        let close = if token == "[" { "]" } else if vector { ">" } else { "}" }
         let values = Vec[LlvmRef].new()
         defer values.destroy()
         if !lmr_take(c, close) {
@@ -305,11 +313,12 @@ fn lmr_constant(m: LmrModule, c: LmrCursor, ty: LlvmRef) -> Result[LlvmRef, Stri
             }
             try lmr_expect(c, close)
         }
-        if token == "<" { try lmr_expect(c, ">") }
+        if packed { try lmr_expect(c, ">") }
         let refs = try lmr_refs(values)
         defer refs.destroy()
         return Ok(unsafe {
             if token == "[" { (*m.api).const_array((*m.api).array_element(ty), lmr_items(refs), builtin.lossy_to[u64](values.len())) }
+            else if vector { (*m.api).const_vector(lmr_items(refs), lmr_u32(values.len())) }
             else { (*m.api).const_struct(ty, lmr_items(refs), lmr_u32(values.len())) }
         })
     }
@@ -352,6 +361,33 @@ fn lmr_const_gep(m: LmrModule, c: LmrCursor) -> Result[LlvmRef, String] {
     return Ok(unsafe { (*m.api).const_gep(source, base, lmr_items(refs), lmr_u32(indices.len()), flags) })
 }
 
+fn lmr_modref(c: LmrCursor, effect: String) -> Result[u64, String] {
+    if effect == "none" { return Ok(0) }
+    if effect == "read" { return Ok(1) }
+    if effect == "write" { return Ok(2) }
+    if effect == "readwrite" { return Ok(3) }
+    return Err(lmr_error(c, "unknown memory effect " + effect))
+}
+
+fn lmr_memory_effects(c: LmrCursor) -> Result[u64, String] {
+    let mut result: u64 = 0
+    while true {
+        let key = lmr_next(c)
+        if lmr_take(c, ":") {
+            // LLVM 23 MemoryEffects uses two ModRef bits per IR location.
+            let shift: u64 = if key == "argmem" { 0 }
+                else if key == "inaccessiblemem" { 2 }
+                else if key == "errnomem" { 4 }
+                else if key == "other" { 6 }
+                else { return Err(lmr_error(c, "unknown memory location " + key)) }
+            let effect = try lmr_modref(c, lmr_next(c))
+            result = (result & ~(3 << shift)) | (effect << shift)
+        } else { result = (try lmr_modref(c, key)) * 0x555 }
+        if !lmr_take(c, ",") { break }
+    }
+    return Ok(result)
+}
+
 struct LmrAttr { token: String, value: LlvmRef, slot: u32 }
 
 fn lmr_attr(m: LmrModule, c: LmrCursor, slot: u32) -> Result[Option[LmrAttr], String] {
@@ -378,11 +414,14 @@ fn lmr_attr(m: LmrModule, c: LmrCursor, slot: u32) -> Result[Option[LmrAttr], St
     }
     let parameter: u64 = if token == "align" { builtin.lossy_to[u64](try lmr_number(c)) }
         else if lmr_take(c, "(") {
-            let param = lmr_next(c)
+            let value = if token == "memory" { try lmr_memory_effects(c) }
+                else {
+                    let param = lmr_next(c)
+                    if token == "captures" && param == "none" { 0 }
+                    else { builtin.lossy_to[u64](parse_i64(param) ?? { return Err(lmr_error(c, "unsupported attribute payload " + token)) }) }
+                }
             try lmr_expect(c, ")")
-            if token == "memory" && param == "read" { 0x555 }
-            else if token == "captures" && param == "none" { 0 }
-            else { builtin.lossy_to[u64](parse_i64(param) ?? { return Err(lmr_error(c, "unsupported attribute payload " + token)) }) }
+            value
         } else { 0 }
     let value = unsafe { (*m.api).enum_attr(m.ctx, kind, parameter) }
     return Ok(Some(LmrAttr { token: token, value: value, slot: slot }))
@@ -1060,6 +1099,33 @@ fn lmr_binary(b: LmrBody, c: LmrCursor, opcode: u32) -> Result[LlvmRef, String] 
     return Ok(inst)
 }
 
+fn lmr_aggregate(b: LmrBody, c: LmrCursor, insert: bool) -> Result[LlvmRef, String] {
+    let m = b.m
+    let aggregate = try lmr_value(b, c)
+    try lmr_expect(c, ",")
+    let inserted = if insert {
+        let value = try lmr_value(b, c)
+        try lmr_expect(c, ",")
+        value.value
+    } else { lmr_null() }
+    let indices = Vec[u32].new()
+    defer indices.destroy()
+    while true {
+        indices.push(lmr_u32(try lmr_number(c)))
+        let offset = c.offset.index_get(0)
+        if !lmr_take(c, ",") { break }
+        if lmr_peek(c) == "!" { lmr_seek(c, offset); break }
+    }
+    let bytes = try lil_bytes(indices.len() * sizeof[u32]())
+    defer bytes.destroy()
+    let data = lil_bytes_addr(bytes)
+    return Ok(unsafe {
+        for i in 0..indices.len() { ptr_store[u32](data + i * sizeof[u32](), 0, indices.index_get(i)) }
+        (*m.api).build_aggregate(m.builder, aggregate.value, inserted,
+            ptr.from_addr[*mut u32](builtin.lossy_to[usize](data)), builtin.lossy_to[usize](indices.len()))
+    })
+}
+
 fn lmr_operation(b: LmrBody, c: LmrCursor, op: String) -> Result[LlvmRef, String] {
     let m = b.m
     let builder = m.builder
@@ -1095,18 +1161,7 @@ fn lmr_operation(b: LmrBody, c: LmrCursor, op: String) -> Result[LlvmRef, String
     if op == "load" || op == "store" { return lmr_load_store(b, c, op) }
     if op == "getelementptr" { return lmr_gep(b, c) }
     if op == "fence" || op == "atomicrmw" || op == "cmpxchg" { return lmr_atomic(b, c, op) }
-    if op == "insertvalue" || op == "extractvalue" {
-        let aggregate = try lmr_value(b, c)
-        try lmr_expect(c, ",")
-        if op == "extractvalue" {
-            let index = try lmr_number(c)
-            return Ok(unsafe { (*m.api).build_extract(builder, aggregate.value, lmr_u32(index), empty) })
-        }
-        let inserted = try lmr_value(b, c)
-        try lmr_expect(c, ",")
-        let index = try lmr_number(c)
-        return Ok(unsafe { (*m.api).build_insert(builder, aggregate.value, inserted.value, lmr_u32(index), empty) })
-    }
+    if op == "insertvalue" || op == "extractvalue" { return lmr_aggregate(b, c, op == "insertvalue") }
     if op == "select" {
         let cond = try lmr_value(b, c)
         try lmr_expect(c, ",")
