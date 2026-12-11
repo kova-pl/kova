@@ -60,13 +60,17 @@ fn main() -> i64 {
     kova.run("check", consumer)
     kova.run("run", consumer, "--link-lib=c4_api.o")
 
-    negative = kova.source("negative.keel", """@qualified_imports
+    negative_dir = kova.directory / "negative"
+    negative_dir.mkdir()
+    (negative_dir / "c4_api.bmeta").write_bytes(raw)
+    negative = kova.source("negative/main.keel", """@qualified_imports
 package c4_consumer
 import c4_api
 fn may_suspend() -> i64 { return select { tick(0) => 0 } }
 fn main() -> i64 { return c4_api.visit(|item, delta| may_suspend()) }
 """)
-    assert any(d["code"] == "E0943" for d in kova.diagnostics(negative))
+    diagnostics = kova.diagnostics(negative)
+    assert any(d["code"] == "E0943" for d in diagnostics), diagnostics
     signature["scoped_mut_cb_mask"] = [0]
     metadata.write_text(json.dumps(document), encoding="utf-8")
     assert any(d["code"] == "E0891" for d in kova.diagnostics(consumer))
