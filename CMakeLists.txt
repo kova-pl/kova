@@ -229,6 +229,8 @@ find_package(Python3 REQUIRED COMPONENTS Interpreter)
 # Resolve the standard seed at configure time so the same verified path is used
 # by the build and installation, including after the tracked assets are removed.
 set(_kova_seed_manifest "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/SEED_MANIFEST.txt")
+set(KOVA_BOOTSTRAP_SEED_MANIFEST "${_kova_seed_manifest}" CACHE FILEPATH
+    "Manifest used to verify the Stage-1 bitcode seed at materialization")
 set(_kova_seed_fetcher "${CMAKE_CURRENT_SOURCE_DIR}/scripts/fetch_bootstrap_seeds.py")
 set(_kova_seed_default "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/stage1_seed.bc")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_kova_seed_manifest}" "${_kova_seed_fetcher}")
@@ -1956,7 +1958,7 @@ if(KEEL_BOOTSTRAP_FROM_SEED)
         OUTPUT "${_keel_seed_exe}"
         BYPRODUCTS "${_keel_seed_obj}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_seed_dir}"
-        COMMAND "${Python3_EXECUTABLE}" "${_kova_seed_fetcher}" --manifest "${_kova_seed_manifest}"
+        COMMAND "${Python3_EXECUTABLE}" "${_kova_seed_fetcher}" --manifest "${KOVA_BOOTSTRAP_SEED_MANIFEST}"
                 --verify-file "${KEEL_BOOTSTRAP_SEED}" --output "${_keel_verified_seed}"
         COMMAND "$<TARGET_FILE:kova-seed-boot>" "${_keel_verified_seed}" "${_keel_seed_exe}" "${_keel_seed_obj}"
                 --opt=0 --
@@ -1964,7 +1966,7 @@ if(KEEL_BOOTSTRAP_FROM_SEED)
                 "${_keel_seed_context_lib}"
                 "@${_keel_bootstrap_link_rsp}" "${_keel_seed_link_after}"
         DEPENDS kova-seed-boot "${_keel_seed_context_lib}" $<TARGET_OBJECTS:keel_seed_wait_stubs>
-                "${KEEL_BOOTSTRAP_SEED}" "${_kova_seed_manifest}" "${_kova_seed_fetcher}"
+                "${KEEL_BOOTSTRAP_SEED}" "${KOVA_BOOTSTRAP_SEED_MANIFEST}" "${_kova_seed_fetcher}"
                 "${_keel_bootstrap_link_rsp}" ${_keel_seed_dll}
         COMMAND_EXPAND_LISTS
         VERBATIM

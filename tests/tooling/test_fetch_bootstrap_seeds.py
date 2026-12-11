@@ -115,6 +115,24 @@ class FetchSeedsTests(unittest.TestCase):
         self.assertFalse(snapshot.exists())
         self.run_fetch("--verify-file", str(source), ok=False)
 
+    def test_candidate_manifest_pin_verifies_snapshot(self):
+        candidate = self.root / "candidate.bc"
+        data = b"new candidate bitcode"
+        candidate.write_bytes(data)
+        snapshot = self.root / "build" / "verified.bc"
+        self.assertIn("verification failed", self.run_fetch(
+            "--verify-file", str(candidate), "--output", str(snapshot), ok=False).stderr)
+        self.manifest.write_text(
+            "seed_tag=test-v1\n" +
+            metadata("seed", "stage1_seed.kir", self.data["stage1_seed.kir"]) +
+            metadata("bitcode", "stage1_seed.bc", data))
+        self.run_fetch("--verify-file", str(candidate), "--output", str(snapshot))
+        self.assertEqual(snapshot.read_bytes(), data)
+        candidate.write_bytes(b"x" * len(data))
+        self.assertIn("verification failed", self.run_fetch(
+            "--verify-file", str(candidate), "--output", str(snapshot), ok=False).stderr)
+        self.assertFalse(snapshot.exists())
+
     def test_actual_manifest_matches_tracked_seeds(self):
         sys.path.insert(0, str(ROOT / "scripts"))
         self.addCleanup(sys.path.remove, str(ROOT / "scripts"))

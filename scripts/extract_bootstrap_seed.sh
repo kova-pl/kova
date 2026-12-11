@@ -288,6 +288,22 @@ with Path(sys.argv[3]).open(encoding="utf-8") as portable:
 PYTHON
 
 echo "[3/5] Configuring a clean build with the candidate bitcode seed..."
+STAGED_MANIFEST="$WORK_DIR/SEED_MANIFEST.txt"
+python3 - "$ROOT_DIR/bootstrap/SEED_MANIFEST.txt" "$STAGED_BC" "$STAGED_MANIFEST" <<'PYTHON'
+import hashlib
+from pathlib import Path
+import sys
+
+manifest, bitcode, output = map(Path, sys.argv[1:])
+data = bitcode.read_bytes()
+replacements = {"bitcode_bytes": str(len(data)),
+                "bitcode_sha256": hashlib.sha256(data).hexdigest()}
+lines = []
+for line in manifest.read_text(encoding="utf-8").splitlines():
+    key, sep, _ = line.partition("=")
+    lines.append(f"{key}={replacements[key]}" if sep and key in replacements else line)
+output.write_text("\n".join(lines) + "\n", encoding="utf-8")
+PYTHON
 BLIND_BUILD="$WORK_DIR/cmake-seed-build"
 CXX_BIN="$(sed -n 's/^CMAKE_CXX_COMPILER:FILEPATH=//p' "$BUILD_DIR/CMakeCache.txt" | head -n 1)"
 CC_BIN="$(sed -n 's/^CMAKE_C_COMPILER:FILEPATH=//p' "$BUILD_DIR/CMakeCache.txt" | head -n 1)"
@@ -315,7 +331,8 @@ CC="$CC_BIN" CXX="$CXX_BIN" cmake -S "$ROOT_DIR" -B "$BLIND_BUILD" \
     "${EXTRA_CMAKE_ARGS[@]}" \
     -DCMAKE_BUILD_TYPE=Release \
     -DKEEL_BOOTSTRAP_FROM_SEED=ON \
-    -DKEEL_BOOTSTRAP_SEED="$STAGED_BC"
+    -DKEEL_BOOTSTRAP_SEED="$STAGED_BC" \
+    -DKOVA_BOOTSTRAP_SEED_MANIFEST="$STAGED_MANIFEST"
 
 echo "[4/5] Verifying the blind Stage-2 == Stage-3 fixed point..."
 bash "$ROOT_DIR/scripts/verify_bootstrap.sh" "$BLIND_BUILD"
