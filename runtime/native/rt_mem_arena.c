@@ -1047,18 +1047,34 @@ KEEL_WASM_ABI keel_chunk_mgr_t* keel_chunk_mgr_create(int64_t budget_bytes) {
     return keel_mem_create_chunk_mgr(budget_bytes, false);
 }
 
-/* Retirement is cold: reuse bump accounting without adding allocation work. */
-static void warn_arena_high_watermark(const arena_mgr_t* mgr) {
 #if !defined(KEEL_WASM_MINIMAL) && !defined(__wasm__)
+/* A negative threshold is uninitialized. Zero caches disabled telemetry. */
+static KEEL_RT_ATOMIC(int64_t) arena_warn_bytes = -1;
+
+static int64_t parse_arena_warn_bytes(void) {
     const char* value = getenv("KOVA_ARENA_WARN_BYTES");
     if (!value) value = getenv("KEEL_ARENA_WARN_BYTES");
-    if (!value || *value < '0' || *value > '9') return;
+    if (!value || *value < '0' || *value > '9') return 0;
     char* end;
     const unsigned long long budget = strtoull(value, &end, 10);
-    if (*end || !budget || budget > INT64_MAX || mgr->lease.stats.used_bytes < (int64_t)budget) return;
+    return *end || budget > INT64_MAX ? 0 : (int64_t)budget;
+}
+#endif
+
+static void warn_arena_high_watermark(const arena_mgr_t* mgr) {
+#if !defined(KEEL_WASM_MINIMAL) && !defined(__wasm__)
+    int64_t budget = keel_rt_atomic_load(&arena_warn_bytes, memory_order_relaxed);
+    if (budget < 0) {
+        const int64_t initial = parse_arena_warn_bytes();
+        if (keel_rt_atomic_cas(&arena_warn_bytes, &budget, initial,
+                              memory_order_relaxed, memory_order_relaxed)) {
+            budget = initial;
+        }
+    }
+    if (!budget || mgr->lease.stats.used_bytes < budget) return;
     fprintf(stderr, "kova arena high-watermark: peak used_bytes=%" PRId64
-            " budget=%" PRIu64 " arena_budget=%" PRId64 "\n",
-            mgr->lease.stats.used_bytes, (uint64_t)budget, mgr->public.budget_bytes);
+            " budget=%" PRId64 " arena_budget=%" PRId64 "\n",
+            mgr->lease.stats.used_bytes, budget, mgr->public.budget_bytes);
 #else
     (void)mgr;
 #endif
