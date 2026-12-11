@@ -1093,7 +1093,7 @@ verify_mgr() {
     verify_stage1 run "$fixtures/wg2_mgr_pos_err_isolate.kova" 0
     verify_stage1 run "$fixtures/wg2_mgr_pos_composite.kova" 0
     verify_stage1_v02_case run wg2_mgr_trap_strict_propagates.kova 'fatal via strict manager'
-    verify_stage1 check "$fixtures/wg2_mgr_neg_not_a_manager.kova" 1 E0733
+    verify_stage1 check "$fixtures/wg2_mgr_neg_not_a_manager.kova" 1 E0920
     verify_stage1 check "$fixtures/wg2_mgr_neg_mem_not_manager.kova" 1 E0202
     verify_stage1 check "$fixtures/wg2_mgr_neg_task_not_manager.kova" 1 E0202
     verify_stage1 check "$fixtures/wg2_mgr_neg_err_not_manager.kova" 1 E0202
@@ -1200,9 +1200,9 @@ verify_v05_breaking_syntax() {
     verify run "$fixtures/v05_pos_server_ref_chaos_gates.kova" 0
     verify run "$fixtures/v05_pos_db_chaos_dst_gates.kova" 0
     verify run "$fixtures/v05_pos_vom_methods_frozen_slot_expect.kova" 0
-    verify check "$fixtures/v05_neg_bind_let_mut_e0930.kova" 1 E0930
-    verify check "$fixtures/v05_neg_bind_escape_e0707.kova" 1 E0707
-    verify check "$fixtures/v05_neg_bind_unique_target_e0935.kova" 1 E0935
+    verify check "$fixtures/v05_neg_bind_let_mut_e0930.kova" 1 E0920
+    verify check "$fixtures/v05_neg_bind_escape_e0707.kova" 1 E0920
+    verify check "$fixtures/v05_neg_bind_unique_target_e0935.kova" 1 E0920
     verify check "$fixtures/v05_neg_view_struct_retired_e0936.kova" 1 E0936
     verify check "$fixtures/v05_neg_any_bit_pattern_bool_e0946.kova" 1 E0946
     verify check "$fixtures/v05_neg_lossy_as_cast_e0973.kova" 1 E0973

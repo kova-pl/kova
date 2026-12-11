@@ -8,7 +8,7 @@ can be made through the current compiler entry point:
 * formatter output and idempotence via ``kova fmt``;
 * syntax diagnostics, source positions and recovery via ``kova check``;
 * expression shape via ``kova check --syntax-only --dump-ast``;
-* fixture pass/fail behavior and the Stage-1 lazy-import/context/width paths;
+* fixture pass/fail behavior and the Stage-1 import/context/width paths;
 * formatter CLI exit statuses, recursive behavior, ``--check`` and ``--diff``.
 
 ``ObservabilityGapsTests`` is an executable report, not a skip: it names each
@@ -855,10 +855,10 @@ class FmtCliTests(FrontendCase):
         self.assertEqual(dirty.returncode, 1, dirty.stderr)
 
 
-class LazyImportTests(FrontendCase):
-    """Migrations of test_lazy_imports (Stage-1 projections)."""
+class ImportMigrationTests(FrontendCase):
+    """Eager imports and diagnostics for retired lazy imports."""
 
-    def test_lazy_import_parse_format_and_effects(self) -> None:
+    def test_import_parse_format_and_effects(self) -> None:
         fixtures = FIXTURES / "stage1_conformance"
         positive = fixtures / "rfc2_pos_lazy.kova"
         negative = fixtures / "rfc2_neg_lazy.kova"
@@ -867,8 +867,7 @@ class LazyImportTests(FrontendCase):
         self.assertIn("(file package=rfc2_pos_lazy imports=2", positive_ast.stdout)
         self.assertIn("(fn answer -> i64", positive_ast.stdout)
         self.assertIn("(fn main -> void", positive_ast.stdout)
-        # Stage-1 semantic JSON exposes both import declarations and their lazy
-        # flags.  Individual selected-item vectors are still not exposed.
+        # Semantic JSON retains the import flags for metadata compatibility.
         positive_check = self.invoke(["check", str(positive), "--format=json"], cwd=ROOT)
         self.assertEqual(positive_check.returncode, 0, positive_check.stderr)
         self.assertEqual(json.loads(positive_check.stdout)["error_count"], 0)
@@ -879,7 +878,7 @@ class LazyImportTests(FrontendCase):
         self.assertEqual(len(imports), 2, imports)
         self.assertEqual(
             [(item["path"], item["is_lazy"]) for item in imports],
-            [("rfc2_test.rfc2_routes", True), ("rfc2_test.rfc2_routes", True)],
+            [("rfc2_test.rfc2_routes", False), ("rfc2_test.rfc2_routes", False)],
         )
         calls = [
             item for item in sema_document["call_graph"]
@@ -892,35 +891,34 @@ class LazyImportTests(FrontendCase):
             item for item in sema_document["inferred_effects"]
             if item["function"] == "rfc2_pos_lazy.main"
         )
-        self.assertTrue(main_effects["may_suspend"], main_effects)
+        self.assertFalse(main_effects["may_suspend"], main_effects)
 
-        formatted = self.fmt("lazy\t import rfc2_routes.{ route_value as mount }\n")
-        self.assertEqual(formatted, "lazy import rfc2_routes.{route_value as mount}\n")
+        formatted = self.fmt("import\t rfc2_routes.{ route_value as mount }\n")
+        self.assertEqual(formatted, "import rfc2_routes.{route_value as mount}\n")
 
         metadata = self.invoke(["check", str(positive), "--emit-bmeta"], cwd=ROOT)
         self.assertEqual(metadata.returncode, 0, metadata.stderr)
         summary = json.loads(metadata.stdout)
-        self.assertEqual(summary["summary"]["lazy_imports"], ["rfc2_test.rfc2_routes"])
+        self.assertFalse(summary["summary"].get("lazy_imports"))
         self.assertEqual(len(summary["summary"]["fns"]), 1, summary["summary"])
         self.assertEqual(summary["summary"]["fns"][0]["name"], "answer")
         self.assertEqual(
             [item["name"] for item in summary["summary"]["fns"][0]["annotations"]],
-            ["inline"],
+            ["hot"],
         )
 
         negative_result = self.invoke(["check", str(negative), "--format=json"], cwd=ROOT)
         self.assertNotEqual(negative_result.returncode, 0)
         negative_doc = json.loads(negative_result.stdout)
-        lazy_errors = [item for item in negative_doc["diagnostics"] if item["code"] == "E0920"
-                       and item["message"] == "cannot call lazy-imported module inside @no_suspend function"]
+        lazy_errors = self.lazy_import_errors(negative_doc)
         self.assertEqual(len(lazy_errors), 2, negative_doc["diagnostics"])
-        self.assertEqual([item["line"] for item in lazy_errors], [7, 10])
+        self.assertEqual([item["line"] for item in lazy_errors], [3, 4])
 
         wrapped = fixtures / "rfc2_neg_lazy_value.kova"
         wrapped_result = self.invoke(["check", str(wrapped), "--format=json"], cwd=ROOT)
         self.assertNotEqual(wrapped_result.returncode, 0)
         wrapped_doc = json.loads(wrapped_result.stdout)
-        self.assert_diagnostic(wrapped_doc, "E0220")
+        self.assertEqual(len(self.lazy_import_errors(wrapped_doc)), 1, wrapped_doc)
 
         # The Stage-1 layered plan is observable; cross-stage byte and graph
         # identity remains a recorded gap.
@@ -930,13 +928,11 @@ class LazyImportTests(FrontendCase):
         plan_doc = json.loads(plan.stdout)
         ids = [ident for ident in plan_doc["imports"] if "rfc2_test.rfc2_routes" in ident]
         self.assertEqual(len(ids), 1, plan_doc)
-        self.assertIn("chunk_rfc2_test_rfc2_routes.", plan_doc["imports"][ids[0]])
-        self.assertIn(ids[0], plan_doc["preload"])
+        self.assertIn("rfc2_test_rfc2_routes.", plan_doc["imports"][ids[0]])
+        entry, = [ident for ident in plan_doc["imports"] if "rfc2_pos_lazy" in ident]
+        self.assertIn(ids[0], plan_doc["preload"][entry])
 
-    def test_lazy_import_type_calls(self) -> None:
-        # test_lazy_imports: both associated and instance calls on a lazy
-        # imported type are accepted and bind to the lazy module, and both are
-        # rejected in @no_suspend.
+    def test_imported_type_calls(self) -> None:
         fixtures = FIXTURES / "stage1_conformance"
         positive = fixtures / "rfc2_pos_lazy_type.kova"
         negative = fixtures / "rfc2_neg_lazy_type.kova"
@@ -960,13 +956,15 @@ class LazyImportTests(FrontendCase):
         rejected = self.invoke(["check", str(negative), "--format=json"], cwd=ROOT)
         self.assertNotEqual(rejected.returncode, 0)
         document = json.loads(rejected.stdout)
-        lazy = [
+        lazy = self.lazy_import_errors(document)
+        self.assertEqual([item["line"] for item in lazy], [3], document["diagnostics"])
+
+    def lazy_import_errors(self, document):
+        return [
             item for item in document["diagnostics"]
             if item["code"] == "E0920"
-            and item["message"] == "cannot call lazy-imported module inside @no_suspend function"
+            and item["message"] == "`lazy import` is retired; use `import`"
         ]
-        self.assertEqual(len(lazy), 2, document["diagnostics"])
-        self.assertEqual([item["line"] for item in lazy], [6, 9])
 
     def test_task_local_identity_and_width(self) -> None:
         fixtures = FIXTURES / "stage1_conformance"
