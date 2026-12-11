@@ -10,7 +10,7 @@ from test_diag_agent_format import Compiler
 
 TOKENS = [
     ("ExternalBufferCapsule", "std.bytes.verified_frame",
-     "ExternalBufferCapsule.import_immutable(unsafe { ptr.from_addr[*const u8](0) }, 0, false, 1, fn(cookie: u64) -> void {}) catch { return 1 }"),
+     "ExternalBufferCapsule.import_immutable(unsafe { ptr.from_addr[*const u8](0) }, 0, false, 1, |cookie| {}) catch { return 1 }"),
     ("PageLease", "std.bytes.shared_bridge",
      "PageLease.map_readonly_checked(1, 4096, 4096, false) catch { return 1 }"),
     ("SuspendFrameCancelLedger", "std.bytes.shared_bridge",
