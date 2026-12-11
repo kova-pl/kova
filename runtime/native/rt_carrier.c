@@ -1132,34 +1132,6 @@ bool keel_wait_op_try_complete(keel_wait_op_t* op, keel_wait_outcome_t outcome,
     return won;
 }
 
-void keel_carrier_wait_queue_init(keel_carrier_wait_queue_t* queue) {
-    *queue = (keel_carrier_wait_queue_t){0};
-}
-
-void keel_carrier_wait_queue_push(keel_carrier_wait_queue_t* queue, keel_carrier_wait_node_t* node) {
-    if (node->queue) abort();
-    atomic_store_explicit(&node->done, 0, memory_order_relaxed);
-    node->queue = queue;
-    node->prev = queue->tail;
-    node->next = NULL;
-    if (queue->tail) queue->tail->next = node;
-    else queue->head = node;
-    queue->tail = node;
-    ++queue->count;
-}
-
-bool keel_carrier_wait_queue_remove(keel_carrier_wait_queue_t* queue, keel_carrier_wait_node_t* node) {
-    if (node->queue != queue) return false;
-    if (node->prev) node->prev->next = node->next;
-    else queue->head = node->next;
-    if (node->next) node->next->prev = node->prev;
-    else queue->tail = node->prev;
-    node->prev = node->next = NULL;
-    node->queue = NULL;
-    --queue->count;
-    return true;
-}
-
 static keel_exec_rec_t* exec_create(bool coroutine, keel_coro_fn_t fn, void* arg,
                                    keel_exec_rec_t* recycled) {
     keel_exec_rec_t* rec = exec_alloc(coroutine, recycled);
