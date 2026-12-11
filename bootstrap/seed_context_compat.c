@@ -49,32 +49,25 @@ const void* keel_ctx_get(uint64_t id) {
     return keel_evidence_manager_get(id);
 }
 
-bool keel_seed_atomic_cmpxchg_u64(uintptr_t addr, uint64_t expected, uint64_t desired, uintptr_t out);
-
-bool keel_seed_atomic_cmpxchg_u64(uintptr_t addr, uint64_t expected, uint64_t desired, uintptr_t out) {
-    bool exchanged = atomic_compare_exchange_strong_explicit(
-        (_Atomic uint64_t*)addr, &expected, desired, memory_order_acq_rel, memory_order_acquire);
-    if (out) *(uint64_t*)out = expected;
-    return exchanged;
-}
+#define SEED_CMPXCHG(width, type) \
+    bool keel_seed_atomic_cmpxchg_##width(uintptr_t addr, type expected, type desired, uintptr_t out); \
+    bool keel_seed_atomic_cmpxchg_##width(uintptr_t addr, type expected, type desired, uintptr_t out) { \
+        bool exchanged = atomic_compare_exchange_strong_explicit( \
+            (_Atomic type*)addr, &expected, desired, memory_order_acq_rel, memory_order_acquire); \
+        if (out) *(type*)out = expected; \
+        return exchanged; \
+    }
+SEED_CMPXCHG(u32, uint32_t)
+SEED_CMPXCHG(u64, uint64_t)
 
 uint32_t keel_seed_atomic_load_u32(uintptr_t addr, int32_t order);
-void keel_seed_atomic_store_u32(uintptr_t addr, uint32_t value, int32_t order);
-bool keel_seed_atomic_cmpxchg_u32(uintptr_t addr, uint32_t expected, uint32_t desired, uintptr_t out);
-
 uint32_t keel_seed_atomic_load_u32(uintptr_t addr, int32_t order) {
     return atomic_load_explicit((const _Atomic uint32_t*)addr,
         order == 0 ? memory_order_relaxed : order == 4 ? memory_order_seq_cst : memory_order_acquire);
 }
 
+void keel_seed_atomic_store_u32(uintptr_t addr, uint32_t value, int32_t order);
 void keel_seed_atomic_store_u32(uintptr_t addr, uint32_t value, int32_t order) {
     atomic_store_explicit((_Atomic uint32_t*)addr, value,
         order == 0 ? memory_order_relaxed : order == 4 ? memory_order_seq_cst : memory_order_release);
-}
-
-bool keel_seed_atomic_cmpxchg_u32(uintptr_t addr, uint32_t expected, uint32_t desired, uintptr_t out) {
-    bool exchanged = atomic_compare_exchange_strong_explicit(
-        (_Atomic uint32_t*)addr, &expected, desired, memory_order_acq_rel, memory_order_acquire);
-    if (out) *(uint32_t*)out = expected;
-    return exchanged;
 }
