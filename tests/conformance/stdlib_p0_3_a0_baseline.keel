@@ -1,0 +1,99 @@
+import std.collections.{HashMap, HashSet}
+import std.fmt.{fmt_i64}
+import std.task.{monotonic_now_ns}
+
+extern "C" fn keel_rt_audit_alloc_total() -> i64
+
+fn check_map_order() -> void {
+    let map = HashMap[i64, i64].with_capacity(16)
+    defer map.destroy()
+    for key in 0..6 { assert(map.insert(key, key + 10).is_none()) }
+    assert_eq(map.remove(1) ?? -1, 11)
+    assert_eq(map.remove(5) ?? -1, 15)
+    assert_eq(map.insert(2, 22) ?? -1, 12)
+    assert_eq(map.swap_remove(0) ?? -1, 10)
+    assert(map.insert(1, 21).is_none())
+    assert_eq(map.remove(2) ?? -1, 22)
+    assert(map.insert(2, 32).is_none())
+    assert_eq(map.index_of(3) ?? -1, 1)
+    let second = map.get_index(1) ?? { assert(false); return }
+    assert_eq(second.key, 3)
+    let keys = map.keys()
+    defer keys.destroy()
+    assert_eq(keys[0], 4)
+    assert_eq(keys[1], 3)
+    assert_eq(keys[2], 1)
+    assert_eq(keys[3], 2)
+    let values = map.values()
+    defer values.destroy()
+    assert_eq(values[3], 32)
+
+    map.rehash() catch { assert(false); return }
+    assert_eq(map.get(3) ?? -1, 13)
+    assert_eq(map.iter_get(1).key, 3)
+    let mut index = 0
+    for entry in map {
+        assert_eq(entry.key, keys[index])
+        assert_eq(entry.value, values[index])
+        index += 1
+    }
+    assert_eq(index, 4)
+    map.clear()
+    assert(map.is_empty())
+    assert(map.insert_reserved(7, 70).is_ok())
+    assert_eq(map.iter_get(0).key, 7)
+
+    let set = HashSet[i64].with_capacity(8)
+    defer set.destroy()
+    assert(set.insert(1) && set.insert(2) && set.insert(3))
+    assert(set.remove(2))
+    assert(set.insert(2))
+    assert_eq(set.iter_get(1), 3)
+    assert_eq(set.iter_get(2), 2)
+}
+
+fn check_map_reserved() -> void {
+    let map = HashMap[i64, i64].with_capacity(16)
+    defer map.destroy()
+    let buckets = map.bucket_capacity()
+    assert_eq(map.capacity(), 16)
+    let before = unsafe { keel_rt_audit_alloc_total() }
+    for key in 0..15 { assert(map.insert_reserved(key, key).is_ok()) }
+    for key in 15..10015 {
+        assert(map.insert_reserved(key, key).is_ok())
+        assert_eq(map.remove(key) ?? -1, key)
+    }
+    let after = unsafe { keel_rt_audit_alloc_total() }
+    assert_eq(after, before)
+    assert_eq(map.capacity(), 16)
+    assert_eq(map.bucket_capacity(), buckets)
+    assert_eq(map.iter_len(), 15)
+    for i in 0..15 { assert_eq(map.iter_get(i).key, i) }
+    println("reserved_cycles=10000 allocation_attempts=0 growth=0 failures=0")
+}
+
+fn check_map_front_removals() -> void {
+    let map = HashMap[i64, i64].with_capacity(10000)
+    defer map.destroy()
+    for key in 0..10000 { let _ = map.insert(key, key) }
+
+    let start = monotonic_now_ns()
+    for key in 0..5000 { assert_eq(map.remove(key) ?? -1, key) }
+    let elapsed = monotonic_now_ns() - start
+    println("front_remove_ns=" + fmt_i64(elapsed))
+
+    assert_eq(map.len(), 5000)
+    // One more remove crosses the majority-hole compaction threshold.
+    assert_eq(map.remove(5000) ?? -1, 5000)
+    assert_eq(map.iter_len(), 4999)
+    assert_eq(map.iter_get(0).key, 5001)
+    assert_eq(map.iter_get(4998).key, 9999)
+}
+
+fn main() -> i64 {
+    check_map_order()
+    check_map_reserved()
+    check_map_front_removals()
+    println("stdlib P0-3 A0 baseline PASS")
+    return 0
+}

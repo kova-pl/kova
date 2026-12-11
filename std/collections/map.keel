@@ -1,9 +1,9 @@
 //! Hash maps and sets aligned with COL-00, COL-01 & COL-11.
 //!
 //! Guarantees:
-//!   - Candidate insertion-order preservation on dense `entries` with open-addressed `slots`.
-//!   - `remove` / `remove_entry` preserves relative insertion order ($O(N)$ dense shift + slot relocation);
-//!     `swap_remove` / `swap_remove_entry` explicitly reorders the tail entry into the vacated slot ($O(1)$).
+//!   - Insertion-order traversal over live entries with open-addressed lookup.
+//!   - `remove` / `remove_entry` marks a hole in amortized O(1) time.
+//!     `swap_remove` / `swap_remove_entry` moves the last live entry into the vacated position.
 //!   - `upsert` retains the original stored key and returns both `old_value` and unconsumed `unadopted_key`.
 //!   - `replace` updates only existing keys, returning old value or unconsumed `(key, value)`.
 //!   - `reserve` / `insert_reserved` pre-guarantees both dense-entry and open-addressed bucket space;
@@ -15,6 +15,8 @@ package std.collections
 
 struct MapEntry[K, V] {
     hash: i64,
+    bucket: i64,
+    alive: bool,
     key: K,
     value: V,
 }
@@ -36,6 +38,7 @@ struct MapHeader {
     slots: i64,
     capacity: i64,
     length: i64,
+    holes: i64,
     used: i64,
     seed: HashSeed,
 }
@@ -144,8 +147,8 @@ fn map_buckets_for_items(target_items: i64) -> Result[i64, CollectionErrorKind] 
 }
 
 // Copies alias the same map. Serialize use and destroy/release once. Key and value
-// lifetimes follow ordinary Keel value copies. Entries stay dense in insertion
-// order while an open-addressed slot table stores their indices for O(1) lookup.
+// lifetimes follow ordinary Keel value copies. Live entries retain order across
+// holes, and store their bucket indices so compaction never has to probe.
 pub struct HashMap[K, V] {
     header: OpaqueHandle[MapStorageTag],
 }
@@ -178,7 +181,7 @@ impl[K: HashKey, V] HashMap[K, V] {
         let header = typed_buffer_create(sizeof[MapHeader](), alignof[MapHeader](), 1)
         unsafe { keel_typed_buf_set_len(header, 1) }
         map_store_header(header, MapHeader {
-            entries: entries, slots: slots, capacity: buckets, length: 0, used: 0, seed: seed,
+            entries: entries, slots: slots, capacity: buckets, length: 0, holes: 0, used: 0, seed: seed,
         })
         return HashMap[K, V] { header: OpaqueHandle[MapStorageTag].from_raw(header) }
     }
@@ -235,25 +238,33 @@ impl[K: HashKey, V] HashMap[K, V] {
         return index
     }
 
-    fn rehash_checked(self, mut state: MapHeader, capacity: i64) -> Result[MapHeader, CollectionErrorKind] {
-        if unsafe { keel_typed_buf_reserve(state.slots, capacity) } == 0 {
-            return Err(CollectionErrorKind.AllocationFailed)
-        }
+    fn rebuild_slots(self, mut state: MapHeader, capacity: i64) -> MapHeader {
         map_fill_slots(state.slots, capacity, map_empty_slot())
         let mask = capacity - 1
         let mut index = 0
-        while index < state.length {
-            let entry = map_entry_at[K, V](state.entries, index)
-            let mut dest = entry.hash & mask
-            while map_read_slot(state.slots, dest) != map_empty_slot() {
-                dest = (dest + 1) & mask
+        while index < state.length + state.holes {
+            let mut entry = map_entry_at[K, V](state.entries, index)
+            if entry.alive {
+                let mut dest = entry.hash & mask
+                while map_read_slot(state.slots, dest) != map_empty_slot() {
+                    dest = (dest + 1) & mask
+                }
+                map_write_slot(state.slots, dest, index)
+                entry.bucket = dest
+                map_store_entry[K, V](state.entries, index, entry)
             }
-            map_write_slot(state.slots, dest, index)
             index += 1
         }
         state.capacity = capacity
         state.used = state.length
-        return Ok(state)
+        return state
+    }
+
+    fn rehash_checked(self, state: MapHeader, capacity: i64) -> Result[MapHeader, CollectionErrorKind] {
+        if unsafe { keel_typed_buf_reserve(state.slots, capacity) } == 0 {
+            return Err(CollectionErrorKind.AllocationFailed)
+        }
+        return Ok(self.rebuild_slots(state, capacity))
     }
 
     fn rehash_observed_state(self, state: MapHeader, capacity: i64, observer: CollectionObserver) -> Result[MapHeader, CollectionErrorKind] {
@@ -313,9 +324,38 @@ impl[K: HashKey, V] HashMap[K, V] {
         return Ok(void)
     }
 
+    fn compact(self, mut state: MapHeader) -> MapHeader {
+        let mut dst = 0
+        let mut src = 0
+        while src < state.length + state.holes {
+            let entry = map_entry_at[K, V](state.entries, src)
+            if entry.alive {
+                if dst != src {
+                    map_store_entry[K, V](state.entries, dst, entry)
+                    map_write_slot(state.slots, entry.bucket, dst)
+                }
+                dst += 1
+            }
+            src += 1
+        }
+        unsafe { keel_typed_buf_set_len(state.entries, state.length) }
+        state.holes = 0
+        map_store_header(self.header.raw(), state)
+        return state
+    }
+
+    fn prepare_dense_insert(self, state: MapHeader) -> MapHeader {
+        if state.holes > 0 && state.length + state.holes == unsafe { keel_typed_buf_cap(state.entries) } {
+            return self.compact(state)
+        }
+        return state
+    }
+
     fn write_new_entry(self, mut state: MapHeader, key: K, value: V, hash: i64, bucket: i64, next_used: i64) {
-        let next = state.length
-        map_store_entry[K, V](state.entries, next, MapEntry[K, V] { hash: hash, key: key, value: value })
+        let next = state.length + state.holes
+        map_store_entry[K, V](state.entries, next, MapEntry[K, V] {
+            hash: hash, bucket: bucket, alive: true, key: key, value: value,
+        })
         unsafe { keel_typed_buf_set_len(state.entries, next + 1) }
         map_write_slot(state.slots, bucket, next)
         state.used = next_used
@@ -323,10 +363,12 @@ impl[K: HashKey, V] HashMap[K, V] {
         map_store_header(self.header.raw(), state)
     }
 
-    fn update_entry(self, state: MapHeader, dense: i64, key: K, value: V, hash: i64) -> UpsertReplaced[K, V] {
-        let old = map_entry_at[K, V](state.entries, dense)
-        map_store_entry[K, V](state.entries, dense, MapEntry[K, V] { hash: hash, key: old.key, value: value })
-        return UpsertReplaced[K, V] { unadopted_key: key, old_value: old.value }
+    fn update_entry(self, state: MapHeader, dense: i64, key: K, value: V) -> UpsertReplaced[K, V] {
+        let mut entry = map_entry_at[K, V](state.entries, dense)
+        let old_value = entry.value
+        entry.value = value
+        map_store_entry[K, V](state.entries, dense, entry)
+        return UpsertReplaced[K, V] { unadopted_key: key, old_value: old_value }
     }
 
     /// COL-01 / COL-11 `upsert`: inserts `(key, value)` or updates an existing equal key,
@@ -336,7 +378,8 @@ impl[K: HashKey, V] HashMap[K, V] {
         let hash = state.seed.mix(key.hash())
         let mut bucket = self.probe(state, key, hash)
         let mut dense = map_read_slot(state.slots, bucket)
-        if dense >= 0 { return Some(self.update_entry(state, dense, key, value, hash)) }
+        if dense >= 0 { return Some(self.update_entry(state, dense, key, value)) }
+        state = self.prepare_dense_insert(state)
         if !map_has_probe_headroom(state.used, state.capacity) {
             let next_cap = if state.length * 2 >= state.capacity { state.capacity * 2 } else { state.capacity }
             state = self.rehash_checked(state, next_cap) catch {
@@ -347,7 +390,7 @@ impl[K: HashKey, V] HashMap[K, V] {
             dense = map_read_slot(state.slots, bucket)
         }
 
-        typed_buffer_reserve(state.entries, state.length + 1)
+        typed_buffer_reserve(state.entries, state.length + state.holes + 1)
         let next_used = if dense == map_empty_slot() { state.used + 1 } else { state.used }
         self.write_new_entry(mut state, key, value, hash, bucket, next_used)
         return None
@@ -359,9 +402,10 @@ impl[K: HashKey, V] HashMap[K, V] {
         let hash = state.seed.mix(key.hash())
         let mut bucket = self.probe(state, key, hash)
         let mut dense = map_read_slot(state.slots, bucket)
-        if dense >= 0 { return Ok(Some(self.update_entry(state, dense, key, value, hash))) }
+        if dense >= 0 { return Ok(Some(self.update_entry(state, dense, key, value))) }
+        state = self.prepare_dense_insert(state)
         let stride = contiguous_stride[MapEntry[K, V]]()
-        reserve_observed_storage(state.entries, state.length + 1, stride, observer) catch kind {
+        reserve_observed_storage(state.entries, state.length + state.holes + 1, stride, observer) catch kind {
             return Err(CapacityRejected[MapEntryView[K, V]] { kind: kind, value: MapEntryView[K, V] { key: key, value: value } })
         }
         if !map_has_probe_headroom(state.used, state.capacity) {
@@ -390,13 +434,21 @@ impl[K: HashKey, V] HashMap[K, V] {
     pub fn insert_reserved(self, key: K, value: V) -> Result[Option[UpsertReplaced[K, V]], CapacityRejected[MapEntryView[K, V]]] {
         let mut state = map_load_header(self.header.raw())
         let hash = state.seed.mix(key.hash())
-        let bucket = self.probe(state, key, hash)
+        let mut bucket = self.probe(state, key, hash)
         let dense = map_read_slot(state.slots, bucket)
-        if dense >= 0 { return Ok(Some(self.update_entry(state, dense, key, value, hash))) }
-        let next = unsafe { keel_typed_buf_len(state.entries) }
+        if dense >= 0 { return Ok(Some(self.update_entry(state, dense, key, value))) }
+        state = self.prepare_dense_insert(state)
+        let next = state.length + state.holes
         let entries_cap = unsafe { keel_typed_buf_cap(state.entries) }
-        let was_empty = dense == map_empty_slot()
-        let next_used = if was_empty { state.used + 1 } else { state.used }
+        let mut next_used = if dense == map_empty_slot() { state.used + 1 } else { state.used }
+        // A different hash may miss all reusable bucket tombstones. Rebuild
+        // within the existing allocation when the live entries still fit.
+        if next < entries_cap && !map_has_probe_headroom(next_used, state.capacity) &&
+            state.used > state.length && map_has_probe_headroom(state.length + 1, state.capacity) {
+            state = self.rebuild_slots(state, state.capacity)
+            bucket = self.probe(state, key, hash)
+            next_used = state.used + 1
+        }
         if !map_can_insert_reserved(next, entries_cap, next_used, state.capacity) {
             return Err(CapacityRejected[MapEntryView[K, V]] {
                 kind: CollectionErrorKind.CapacityExceeded,
@@ -427,14 +479,7 @@ impl[K: HashKey, V] HashMap[K, V] {
                 value: MapEntryView[K, V] { key: key, value: value },
             })
         }
-        let old = map_entry_at[K, V](state.entries, dense)
-        map_store_entry[K, V](state.entries, dense, MapEntry[K, V] {
-            hash: hash, key: old.key, value: value,
-        })
-        return Ok(UpsertReplaced[K, V] {
-            unadopted_key: key,
-            old_value: old.value,
-        })
+        return Ok(self.update_entry(state, dense, key, value))
     }
 
     /// Pure read lookup (`COL-00` / `COL-11`): never triggers rehash, maintenance, or mutation.
@@ -454,57 +499,66 @@ impl[K: HashKey, V] HashMap[K, V] {
         let bucket = self.probe(state, key, hash)
         let dense = map_read_slot(state.slots, bucket)
         if dense < 0 { return None }
-        return Some(dense)
+        if state.holes == 0 { return Some(dense) }
+        let mut index = 0
+        let mut rank = 0
+        while index < dense {
+            if map_entry_at[K, V](state.entries, index).alive { rank += 1 }
+            index += 1
+        }
+        return Some(rank)
     }
 
     pub fn get_index(self, index: i64) -> Option[MapEntryView[K, V]] {
         let state = map_load_header(self.header.raw())
-        if index < 0 || index >= state.length {
-            return None
+        if index < 0 || index >= state.length { return None }
+        if state.holes == 0 {
+            let entry = map_entry_at[K, V](state.entries, index)
+            return Some(MapEntryView[K, V] { key: entry.key, value: entry.value })
         }
-        let entry = map_entry_at[K, V](state.entries, index)
-        return Some(MapEntryView[K, V] { key: entry.key, value: entry.value })
+        let mut dense = 0
+        let mut rank = 0
+        while dense < state.length + state.holes {
+            let entry = map_entry_at[K, V](state.entries, dense)
+            if entry.alive {
+                if rank == index { return Some(MapEntryView[K, V] { key: entry.key, value: entry.value }) }
+                rank += 1
+            }
+            dense += 1
+        }
+        return None
     }
 
     pub fn contains(self, key: K) -> bool {
         return match self.get(key) { Some(_) => true, None => false }
     }
 
-    fn relocate_slot(self, state: MapHeader, hash: i64, old_dense: i64, new_dense: i64) -> void {
-        let mask = state.capacity - 1
-        let mut b = hash & mask
-        while map_read_slot(state.slots, b) != old_dense {
-            b = (b + 1) & mask
+    fn finish_remove(self, mut state: MapHeader, bucket: i64) -> void {
+        map_write_slot(state.slots, bucket, map_tombstone_slot())
+        state.length -= 1
+        if state.length == 0 {
+            map_invalidate_slots(state.slots)
+            state.used = 0
         }
-        map_write_slot(state.slots, b, new_dense)
+        if state.holes > state.length && state.holes >= 32 {
+            let _ = self.compact(state)
+        } else {
+            map_store_header(self.header.raw(), state)
+        }
     }
 
-    /// COL-01 / COL-11 order-preserving `remove_entry`: shifts subsequent dense entries
-    /// left by 1 so relative insertion order of all surviving entries is strictly preserved,
-    /// returning the removed `(key, value)` owner without shrinking capacity.
+    /// COL-01 / COL-11 order-preserving removal with amortized O(1) maintenance.
     pub fn remove_entry(self, key: K) -> Option[MapEntryView[K, V]] {
         let mut state = map_load_header(self.header.raw())
         let hash = state.seed.mix(key.hash())
         let bucket = self.probe(state, key, hash)
         let dense = map_read_slot(state.slots, bucket)
         if dense < 0 { return None }
-        let removed = map_entry_at[K, V](state.entries, dense)
-        map_write_slot(state.slots, bucket, map_tombstone_slot())
-        let last = unsafe { keel_typed_buf_len(state.entries) } - 1
-        let mut cursor = dense
-        while cursor < last {
-            let shifted = map_entry_at[K, V](state.entries, cursor + 1)
-            map_store_entry[K, V](state.entries, cursor, shifted)
-            self.relocate_slot(state, shifted.hash, cursor + 1, cursor)
-            cursor += 1
-        }
-        unsafe { keel_typed_buf_set_len(state.entries, last) }
-        state.length -= 1
-        if state.length == 0 {
-            map_invalidate_slots(state.slots)
-            state.used = 0
-        }
-        map_store_header(self.header.raw(), state)
+        let mut removed = map_entry_at[K, V](state.entries, dense)
+        removed.alive = false
+        map_store_entry[K, V](state.entries, dense, removed)
+        state.holes += 1
+        self.finish_remove(state, bucket)
         return Some(MapEntryView[K, V] { key: removed.key, value: removed.value })
     }
 
@@ -520,8 +574,8 @@ impl[K: HashKey, V] HashMap[K, V] {
         return self.remove(key)
     }
 
-    /// COL-01 / COL-11 explicit order-changing $O(1)$ `swap_remove_entry`: fills the
-    /// vacated dense slot with the previous tail entry.
+    /// COL-01 / COL-11 explicit order-changing removal. Fills the vacated
+    /// position with the last live entry and trims trailing holes.
     pub fn swap_remove_entry(self, key: K) -> Option[MapEntryView[K, V]] {
         let mut state = map_load_header(self.header.raw())
         let hash = state.seed.mix(key.hash())
@@ -529,20 +583,18 @@ impl[K: HashKey, V] HashMap[K, V] {
         let dense = map_read_slot(state.slots, bucket)
         if dense < 0 { return None }
         let entry = map_entry_at[K, V](state.entries, dense)
-        let last = unsafe { keel_typed_buf_len(state.entries) } - 1
+        let mut last = state.length + state.holes - 1
+        while !map_entry_at[K, V](state.entries, last).alive {
+            last -= 1
+            state.holes -= 1
+        }
         if dense != last {
             let moved = map_entry_at[K, V](state.entries, last)
             map_store_entry[K, V](state.entries, dense, moved)
-            self.relocate_slot(state, moved.hash, last, dense)
+            map_write_slot(state.slots, moved.bucket, dense)
         }
         unsafe { keel_typed_buf_set_len(state.entries, last) }
-        map_write_slot(state.slots, bucket, map_tombstone_slot())
-        state.length -= 1
-        if state.length == 0 {
-            map_invalidate_slots(state.slots)
-            state.used = 0
-        }
-        map_store_header(self.header.raw(), state)
+        self.finish_remove(state, bucket)
         return Some(MapEntryView[K, V] { key: entry.key, value: entry.value })
     }
 
@@ -569,6 +621,7 @@ impl[K: HashKey, V] HashMap[K, V] {
         unsafe { keel_typed_buf_clear(state.entries) }
         map_invalidate_slots(state.slots)
         state.length = 0
+        state.holes = 0
         state.used = 0
         map_store_header(self.header.raw(), state)
     }
@@ -577,8 +630,9 @@ impl[K: HashKey, V] HashMap[K, V] {
         let state = map_load_header(self.header.raw())
         let output = Vec[K].with_capacity(state.length)
         let mut index = 0
-        while index < state.length {
-            output.push(map_entry_at[K, V](state.entries, index).key)
+        while index < state.length + state.holes {
+            let entry = map_entry_at[K, V](state.entries, index)
+            if entry.alive { output.push(entry.key) }
             index += 1
         }
         return output
@@ -588,8 +642,9 @@ impl[K: HashKey, V] HashMap[K, V] {
         let state = map_load_header(self.header.raw())
         let output = Vec[V].with_capacity(state.length)
         let mut index = 0
-        while index < state.length {
-            output.push(map_entry_at[K, V](state.entries, index).value)
+        while index < state.length + state.holes {
+            let entry = map_entry_at[K, V](state.entries, index)
+            if entry.alive { output.push(entry.value) }
             index += 1
         }
         return output
@@ -615,13 +670,19 @@ impl[K: HashKey, V] HashMap[K, V] {
         let _ = self.insert(key, value)
     }
 
-    pub fn iter_len(self) -> i64 { return self.len() }
+    pub fn iter_len(self) -> i64 {
+        let state = map_load_header(self.header.raw())
+        if state.holes > 0 { let _ = self.compact(state) }
+        return state.length
+    }
 
     pub fn iter_get(self, index: i64) -> MapEntryView[K, V] {
-        if index < 0 || index >= self.len() {
+        let state = map_load_header(self.header.raw())
+        if index < 0 || index >= state.length {
             assert_msg(false, "HashMap index out of bounds")
         }
-        let entry = map_entry_at[K, V](map_load_header(self.header.raw()).entries, index)
+        if state.holes > 0 { let _ = self.compact(state) }
+        let entry = map_entry_at[K, V](state.entries, index)
         return MapEntryView[K, V] { key: entry.key, value: entry.value }
     }
 
@@ -776,13 +837,7 @@ impl[T: HashKey] HashSet[T] {
 
     pub fn iter_len(self) -> i64 { return self.map.iter_len() }
 
-    pub fn iter_get(self, index: i64) -> T {
-        if index < 0 || index >= self.map.len() {
-            assert_msg(false, "HashSet index out of bounds")
-        }
-        let state = map_load_header(self.map.header.raw())
-        return map_entry_at[T, bool](state.entries, index).key
-    }
+    pub fn iter_get(self, index: i64) -> T { return self.map.iter_get(index).key }
 
     pub fn release(self) -> void {
         self.map.release()

@@ -41,3 +41,11 @@ fn main() -> i64 {
 """)
     diagnostics = kova.diagnostics(source)
     assert any(d["code"] == "E0713" and "implicit copy" in d["message"] for d in diagnostics)
+
+
+def test_optimized_front_removals(tmp_path):
+    kova = Compiler(Path(os.environ["KOVA_BIN"]).resolve(), tmp_path)
+    source = Path(__file__).resolve().parents[1] / "conformance" / "stdlib_p0_3_a0_baseline.keel"
+    output = kova.run("run", source, "--opt=3").stdout.decode()
+    elapsed = next(line for line in output.splitlines() if line.startswith("front_remove_ns="))
+    assert 0 <= int(elapsed.split("=", 1)[1]) < 10_000_000, output
