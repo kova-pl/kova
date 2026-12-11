@@ -745,6 +745,7 @@ add_library(keel_rt_sys_objects OBJECT
     runtime/native/rt_http_tls.c
     runtime/native/rt_fs.c
     runtime/native/rt_host_os.c
+    runtime/native/rt_hotpatch.c
     runtime/native/rt_os_crypto.c
     runtime/native/rt_crypto_openssl.c
     runtime/native/rt_crypto_provider.c
@@ -1055,10 +1056,17 @@ else()
     endif()
 endif()
 
+set(_keel_has_llvm_jitlink FALSE)
+if("LLVMJITLink" IN_LIST LLVM_AVAILABLE_LIBS OR "jitlink" IN_LIST LLVM_AVAILABLE_LIBS)
+    set(_keel_has_llvm_jitlink TRUE)
+endif()
 set(_keel_bridge_libs ${_keel_llvm_toolchain_libs})
 if(NOT _keel_lld_is_shared AND (NOT KEEL_LINK_LLVM_DYLIB OR WIN32))
-    llvm_map_components_to_libnames(_keel_bridge_components
-        asmparser bitreader bitwriter ${KEEL_LLVM_TARGETS})
+    set(_keel_extra_bridge_components asmparser bitreader bitwriter ${KEEL_LLVM_TARGETS})
+    if(_keel_has_llvm_jitlink)
+        list(APPEND _keel_extra_bridge_components jitlink)
+    endif()
+    llvm_map_components_to_libnames(_keel_bridge_components ${_keel_extra_bridge_components})
     list(REMOVE_ITEM _keel_bridge_components ${_keel_bridge_libs})
     list(APPEND _keel_bridge_libs ${_keel_bridge_components})
 endif()
@@ -1137,6 +1145,9 @@ else()
     endif()
     if("WebAssembly" IN_LIST LLVM_TARGETS_TO_BUILD)
         target_compile_definitions(keel_llvm_bridge PRIVATE KEEL_LLVM_BRIDGE_HAS_WASM)
+    endif()
+    if(_keel_has_llvm_jitlink)
+        target_compile_definitions(keel_llvm_bridge PRIVATE KEEL_LLVM_BRIDGE_HAS_JITLINK)
     endif()
     if(DEFINED LLVM_ENABLE_RTTI AND NOT LLVM_ENABLE_RTTI)
         # ObjectOutput derives from LLVM's raw_fd_ostream.

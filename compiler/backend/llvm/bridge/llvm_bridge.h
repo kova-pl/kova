@@ -201,6 +201,14 @@ keel_llvm_bridge_status keel_llvm_bridge_link_native(
     const keel_llvm_bridge_link_options *options, keel_llvm_bridge_error *error);
 keel_llvm_bridge_status keel_llvm_bridge_link_wasm(
     const keel_llvm_bridge_link_options *options, keel_llvm_bridge_error *error);
+/* Relocate a single native object against target-process symbols exported over
+ * AF_UNIX UDS using LLVMJITLink (or the ELF64 x86_64 UDS microkernel fallback)
+ * and commit a W^X slab atomically into slot_index. */
+keel_llvm_bridge_status keel_llvm_bridge_jitlink_hotpatch(
+    const char *object_path, const char *uds_socket_path,
+    const char *entry_symbol, uint32_t slot_index, uint64_t addr_hint,
+    uint64_t *out_entry_addr, uint64_t *out_epoch,
+    keel_llvm_bridge_error *error);
 #else
 /* Standalone compile/link smoke tests can opt in to these temporary stubs. */
 static inline keel_llvm_bridge_status keel_llvm_bridge_stub_error(keel_llvm_bridge_error *error)
@@ -368,6 +376,22 @@ static inline keel_llvm_bridge_status keel_llvm_bridge_link_wasm(
     const keel_llvm_bridge_link_options *options, keel_llvm_bridge_error *error)
 {
     (void)options;
+    return keel_llvm_bridge_stub_error(error);
+}
+
+static inline keel_llvm_bridge_status keel_llvm_bridge_jitlink_hotpatch(
+    const char *object_path, const char *uds_socket_path,
+    const char *entry_symbol, uint32_t slot_index, uint64_t addr_hint,
+    uint64_t *out_entry_addr, uint64_t *out_epoch,
+    keel_llvm_bridge_error *error)
+{
+    (void)object_path;
+    (void)uds_socket_path;
+    (void)entry_symbol;
+    (void)slot_index;
+    (void)addr_hint;
+    if (out_entry_addr != NULL) *out_entry_addr = 0;
+    if (out_epoch != NULL) *out_epoch = 0;
     return keel_llvm_bridge_stub_error(error);
 }
 #endif

@@ -5,7 +5,7 @@ import build_dag
 import host_cache_accel
 import host_project_build
 import opt.cacheable_env_key.{cacheable_environment_fingerprint}
-import opt.kbir_flat_snapshot.{encode_compiler_snapshot, open_compiler_snapshot}
+import opt.kbir_flat_snapshot.{encode_compiler_snapshot, open_compiler_snapshot, scan_kir_function_spans}
 import opt.projection_cas.{ProjectionCas}
 import opt.scc_batch_switch.{scc_dependency_batches}
 import opt.state_schema_v1.{StateSnapshotKind}
@@ -875,8 +875,11 @@ pub fn host_frontend_store_package(frontend: Option[HfcScope], name: String, fil
 
 fn hfc_create_entry(session: HfcSession, kir: String, patchable: bool, shadowed_json: String) -> Result[HfcEntry, String] {
     if session.loaded.len() == 0 || session.pending.len() == 0 { return Err("frontend entry is incomplete") }
-    let parsed = try hfc_parse_kir(kir)
-    defer hfc_destroy_kir(parsed)
+    let spans = scan_kir_function_spans(kir) catch { return Err("invalid frontend KIR function spans") }
+    defer spans.destroy()
+    let defined_set = HashMap[String, i64].new()
+    defer defined_set.destroy()
+    for span in spans { let _added = defined_set.insert(span.name, 1) }
     let shadowed = try hfc_json_strings(shadowed_json)
     let files = Vec[HfcFile].new()
     let loaded = Vec[String].new()
@@ -887,7 +890,7 @@ fn hfc_create_entry(session: HfcSession, kir: String, patchable: bool, shadowed_
         let mut pkg = session.pending.index_get(i)
         let declared = pkg.functions
         let defined = Vec[String].new()
-        for name in declared { if parsed.blocks.contains(name) { defined.push(name) } }
+        for name in declared { if defined_set.contains(name) { defined.push(name) } }
         pkg.functions = defined
         declared.destroy()
         packages.push(pkg)

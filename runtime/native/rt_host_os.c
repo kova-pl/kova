@@ -36,7 +36,9 @@
 #if defined(__APPLE__)
 #include <crt_externs.h>
 #include <libproc.h>
+#include <mach/mach.h>
 #include <mach-o/dyld.h>
+#include <sys/sysctl.h>
 #else
 extern char **environ;
 #endif
@@ -906,5 +908,85 @@ int keel_rt_host_unlink(const char *path) {
     return status;
 #else
     return unlink(path);
+#endif
+}
+
+#if defined(__linux__)
+static int64_t host_proc_meminfo_kb(const char *field) {
+    FILE *fp = fopen("/proc/meminfo", "rb");
+    if (!fp) return -1;
+    char line[256];
+    const size_t flen = strlen(field);
+    int64_t result = -1;
+    while (fgets(line, (int)sizeof(line), fp)) {
+        if (strncmp(line, field, flen) == 0 && line[flen] == ':') {
+            const char *p = line + flen + 1;
+            while (*p == ' ' || *p == '\t') ++p;
+            char *end = NULL;
+            long long val = strtoll(p, &end, 10);
+            if (end != p && val >= 0) {
+                result = (int64_t)val * 1024;
+            }
+            break;
+        }
+    }
+    fclose(fp);
+    return result;
+}
+#endif
+
+int64_t keel_rt_host_cpu_count(void) {
+#if defined(_WIN32)
+    SYSTEM_INFO info;
+    GetSystemInfo(&info);
+    return info.dwNumberOfProcessors > 0 ? (int64_t)info.dwNumberOfProcessors : -1;
+#elif defined(_SC_NPROCESSORS_ONLN)
+    const long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return n > 0 ? (int64_t)n : -1;
+#else
+    return -1;
+#endif
+}
+
+int64_t keel_rt_host_total_memory_bytes(void) {
+#if defined(_WIN32)
+    MEMORYSTATUSEX st;
+    st.dwLength = sizeof(st);
+    if (!GlobalMemoryStatusEx(&st)) return -1;
+    return st.ullTotalPhys <= (uint64_t)INT64_MAX ? (int64_t)st.ullTotalPhys : INT64_MAX;
+#elif defined(__APPLE__)
+    uint64_t mem = 0;
+    size_t len = sizeof(mem);
+    if (sysctlbyname("hw.memsize", &mem, &len, NULL, 0) != 0 || mem == 0) return -1;
+    return mem <= (uint64_t)INT64_MAX ? (int64_t)mem : INT64_MAX;
+#elif defined(__linux__)
+    return host_proc_meminfo_kb("MemTotal");
+#else
+    return -1;
+#endif
+}
+
+int64_t keel_rt_host_avail_memory_bytes(void) {
+#if defined(_WIN32)
+    MEMORYSTATUSEX st;
+    st.dwLength = sizeof(st);
+    if (!GlobalMemoryStatusEx(&st)) return -1;
+    return st.ullAvailPhys <= (uint64_t)INT64_MAX ? (int64_t)st.ullAvailPhys : INT64_MAX;
+#elif defined(__APPLE__)
+    vm_size_t page_size = 0;
+    if (host_page_size(mach_host_self(), &page_size) != KERN_SUCCESS || page_size == 0) return -1;
+    vm_statistics64_data_t vm_stat;
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(mach_host_self(), HOST_VM_INFO64,
+                          (host_info64_t)&vm_stat, &count) != KERN_SUCCESS) return -1;
+    const uint64_t pages = (uint64_t)vm_stat.free_count + (uint64_t)vm_stat.inactive_count;
+    const uint64_t bytes = pages * (uint64_t)page_size;
+    return bytes <= (uint64_t)INT64_MAX ? (int64_t)bytes : INT64_MAX;
+#elif defined(__linux__)
+    int64_t avail = host_proc_meminfo_kb("MemAvailable");
+    if (avail >= 0) return avail;
+    return host_proc_meminfo_kb("MemFree");
+#else
+    return -1;
 #endif
 }

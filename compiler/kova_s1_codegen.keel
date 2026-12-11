@@ -298,10 +298,21 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
                 unsafe { keel_eprintln("[frontend-cache] manifest " + i64_text((unsafe { keel_monotonic_now_ns() } - started) / 1000) + " us") }
             }
             if manifest_ok != 0 {
-                // Trait lookup can observe implementations outside the edited
-                // module's import closure. Qualified packages also need the
-                // complete set of sibling files and their file-local imports.
-                let patchable = ivec_len(st.trait_implementations) == 0 &&
+                // Concrete nominal trait impls obey local-owner coherence (E0720),
+                // so any caller referencing both Trait and ConcreteType already
+                // includes the defining package in its import closure. Only generic
+                // blanket pattern impls (entry[5] != 0) can match unseen receivers.
+                let mut has_blanket_impls = false
+                let mut ti: i64 = 0
+                while ti < ivec_len(st.trait_implementations) {
+                    let impl_entry = ivec_get(st.trait_implementations, ti)
+                    if ivec_get(impl_entry, 5) != 0 {
+                        has_blanket_impls = true
+                        break
+                    }
+                    ti += 1
+                }
+                let patchable = !has_blanket_impls &&
                     ivec_len(st.imported_impls) == 0 && st.lazy_imports.len() == 0 &&
                     ivec_get(st.qualified_packages, 1) == 0
                 let shadowed_builtins = frontend_shadowed_builtins(st)
@@ -587,7 +598,13 @@ fn compile_target_with_backend(command: String, mut opts: CliOptions, project: i
                 return 1
             }
         }
-        let object_path = opts.object_path
+        let object_path = if !str_eq(opts.object_path, "") {
+            opts.object_path
+        } else if !str_eq(opts.hotpatch_socket, "") && !archive && !shared && !wasm_target(opts.target) {
+            debug_object_path(project, output)
+        } else {
+            ""
+        }
         let started = if timings != 0 { unsafe { keel_monotonic_now_ns() } } else { 0 }
         if opts.backend == "direct" {
             if opts.target == "wasm32-unknown-unknown" && !opts.wasm_debug && !opts.wasm_trace &&
@@ -638,7 +655,9 @@ fn compile_target_with_backend(command: String, mut opts: CliOptions, project: i
         }
         if rc != 0 { return rc }
         let finished = unsafe { host_finish_project_build(project, index, output) }
-        if finished == 0 && opts.hotpatch_socket != "" { host_hotpatch_publish(output, opts.hotpatch_socket) }
+        if finished == 0 && opts.hotpatch_socket != "" {
+            host_hotpatch_publish_with_object(output, object_path, opts.hotpatch_socket)
+        }
         return stage1_record_depfile_target(finished, opts, output)
     }
     direct_backend_note(opts, "direct -> llvm (run and test require a native executable)")

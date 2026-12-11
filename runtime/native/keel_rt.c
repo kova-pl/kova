@@ -1058,15 +1058,41 @@ const char* keel_read_file(const char* path) {
     if (!path) return "";
     FILE* f = fopen(path, "rb");
     if (!f) return "";
-    fseek(f, 0, SEEK_END);
-    long sz = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    if (sz < 0) { fclose(f); return ""; }
-    char* buf = (char*)malloc((size_t)sz + 1);
+    if (fseek(f, 0, SEEK_END) == 0) {
+        long sz = ftell(f);
+        if (sz > 0 && fseek(f, 0, SEEK_SET) == 0) {
+            char* buf = (char*)malloc((size_t)sz + 1);
+            if (!buf) { fclose(f); return ""; }
+            size_t n = fread(buf, 1, (size_t)sz, f);
+            buf[n] = '\0';
+            fclose(f);
+            return buf;
+        }
+        (void)fseek(f, 0, SEEK_SET);
+    }
+    /* Stream zero-length virtual files such as /proc/meminfo and /sys/fs/cgroup files. */
+    size_t cap = 4096;
+    size_t len = 0;
+    char* buf = (char*)malloc(cap);
     if (!buf) { fclose(f); return ""; }
-    size_t n = fread(buf, 1, (size_t)sz, f);
-    buf[n] = '\0';
+    for (;;) {
+        if (len + 1024 >= cap) {
+            size_t next_cap = cap * 2;
+            char* grown = (char*)realloc(buf, next_cap);
+            if (!grown) { free(buf); fclose(f); return ""; }
+            buf = grown;
+            cap = next_cap;
+        }
+        size_t n = fread(buf + len, 1, cap - len - 1, f);
+        len += n;
+        if (n == 0) break;
+    }
     fclose(f);
+    if (len == 0) {
+        free(buf);
+        return "";
+    }
+    buf[len] = '\0';
     return buf;
 }
 
