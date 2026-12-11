@@ -25,6 +25,7 @@ class ComptimePirVM(CompilerTest):
         self.assertIn(f"error[{code}]", diagnostic)
         for message in messages:
             self.assertIn(message, diagnostic)
+        return diagnostic
 
     def test_values_annotations_and_forward_layout(self):
         fixture = ROOT / "tests/conformance/comptime_pir_vm_pure_fn_values.kova"
@@ -159,6 +160,15 @@ fn serve() {}
             with self.subTest(name=name):
                 fixture = self.source(name, source)
                 self.reject(fixture, "E0810", "dependency cycle", " -> ", *members)
+
+    def test_field_default_reports_dependency_cycle(self):
+        fixture = self.source("default_cycle", """\
+struct Holder { value: i64 = f() }
+comptime fn f() -> i64 { return C }
+const C = f()
+""")
+        diagnostic = self.reject(fixture, "E0810", "dependency cycle", ".f -> ", ".C -> ")
+        self.assertNotIn("error[E0804]", diagnostic)
 
     def test_limits_and_effects(self):
         cases = [
