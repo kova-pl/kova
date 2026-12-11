@@ -131,6 +131,17 @@ def test_agent_repair(kova):
     assert summary["total_errors"] == 1
 
 
+def test_offline_explain_scoped_callback(kova):
+    result = kova.run("explain", "--diagnostic", "E0943")
+    assert not result.stderr
+    card = json.loads(result.stdout)
+    assert card["schema"] == "kova.diag-explain.v1"
+    assert card["code"] == "E0943"
+    assert all(word in card["invariant"] for word in ("suspend", "overlap", "escape", "masks"))
+    assert "fn(*mut T)" in card["wrong"]
+    assert "visit(|item| { item.count += 1 })" in card["right"]
+
+
 def test_overlapping_mutable_arguments(kova):
     source = kova.source("overlap.keel", """fn invoke(callback: fn(mut i64, mut i64) -> i64) -> i64 {
     let mut value: i64 = 1
