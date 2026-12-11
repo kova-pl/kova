@@ -93,7 +93,8 @@ typedef struct keel_llvm_bridge_link_options {
  * a caller-owned handle and retains its own target configuration. On failure
  * it clears out_cgu when supplied. Use a handle from one thread at a time.
  *
- * Use create, load_ir, optional optimization and emissions, then destroy. After create
+ * Use create, load_ir or begin_module/finish_module, optional optimization and
+ * emissions, then destroy. After create
  * and before load_ir, get_target_info can be called to build target-specific
  * IR. It requires out_target and returns the resolved triple and LLVM data
  * layout of the same target machine used for object emission. Both strings
@@ -183,6 +184,16 @@ keel_llvm_bridge_status keel_llvm_bridge_cgu_get_target_info(
 keel_llvm_bridge_status keel_llvm_bridge_cgu_load_ir(
     keel_llvm_bridge_cgu *cgu, const char *ir, size_t ir_size,
     keel_llvm_bridge_error *error);
+/* Begin construction of a target-configured module. The output is a borrowed
+ * LLVMModuleRef (the void pointer keeps LLVM headers out of this ABI). Build
+ * into it with the LLVM C API, disposing builders before finish_module.
+ * Never dispose the module or its context. The borrow ends at finish_module
+ * or destroy. finish_module verifies the module and closes it to mutation.
+ */
+keel_llvm_bridge_status keel_llvm_bridge_cgu_begin_module(
+    keel_llvm_bridge_cgu *cgu, const char *name, void **out_module, keel_llvm_bridge_error *error);
+keel_llvm_bridge_status keel_llvm_bridge_cgu_finish_module(
+    keel_llvm_bridge_cgu *cgu, keel_llvm_bridge_error *error);
 /* Load bitcode with an empty triple and data layout into a native CGU.
  * The caller must supply IR lowered for a portable 64-bit native ABI. */
 keel_llvm_bridge_status keel_llvm_bridge_cgu_load_portable_bitcode(
@@ -315,6 +326,23 @@ static inline keel_llvm_bridge_status keel_llvm_bridge_cgu_load_ir(
     (void)cgu;
     (void)ir;
     (void)ir_size;
+    return keel_llvm_bridge_stub_error(error);
+}
+
+static inline keel_llvm_bridge_status keel_llvm_bridge_cgu_begin_module(
+    keel_llvm_bridge_cgu *cgu, const char *name, void **out_module, keel_llvm_bridge_error *error)
+{
+    (void)cgu;
+    (void)name;
+    if (out_module != NULL)
+        *out_module = NULL;
+    return keel_llvm_bridge_stub_error(error);
+}
+
+static inline keel_llvm_bridge_status keel_llvm_bridge_cgu_finish_module(
+    keel_llvm_bridge_cgu *cgu, keel_llvm_bridge_error *error)
+{
+    (void)cgu;
     return keel_llvm_bridge_stub_error(error);
 }
 

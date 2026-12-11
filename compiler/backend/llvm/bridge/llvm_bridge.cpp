@@ -102,7 +102,7 @@ LLD_HAS_DRIVER(elf)
 #endif
 
 struct keel_llvm_bridge_cgu {
-    enum class State { Created, Loaded, Optimized, Finished };
+    enum class State { Created, Building, Loaded, Optimized, Finished };
     State state = State::Created;
     std::string triple;
     std::string data_layout;
@@ -232,6 +232,26 @@ bool matches_split_dwarf(const llvm::Module& module, llvm::StringRef published_n
         has_debug_unit = true;
     }
     return has_debug_unit;
+}
+
+Status verify_loaded_module(keel_llvm_bridge_cgu& cgu, llvm::Module& module, Error* error) {
+    const auto& triple = cgu.machine->getTargetTriple();
+    const auto& ir_triple = module.getTargetTriple();
+    if (!ir_triple.str().empty() && llvm::Triple(llvm::Triple::normalize(ir_triple.str())) != triple)
+        return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, "IR target triple differs from the CGU triple");
+    if (module.getDataLayout() != cgu.machine->createDataLayout())
+        return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, "IR data layout differs from the CGU data layout");
+    module.setTargetTriple(triple);
+    std::string message;
+    llvm::raw_string_ostream diagnostics(message);
+    if (llvm::verifyModule(module, &diagnostics))
+        return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, message);
+    if (!cgu.llvm_error.empty())
+        return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, cgu.llvm_error);
+    if (!cgu.split_dwarf_name.empty() && !matches_split_dwarf(module, cgu.split_dwarf_name))
+        return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR,
+                    "IR split DWARF metadata must specify the configured published name");
+    return KEEL_LLVM_BRIDGE_OK;
 }
 
 void initialize_targets() {
@@ -969,23 +989,44 @@ Status keel_llvm_bridge_cgu_load_ir(keel_llvm_bridge_cgu* cgu, const char* ir, s
                                           });
         if (!module)
             return invalid_assembly(diagnostic, error);
-        const auto& triple = cgu->machine->getTargetTriple();
-        const auto& ir_triple = module->getTargetTriple();
-        if (!ir_triple.str().empty() && llvm::Triple(llvm::Triple::normalize(ir_triple.str())) != triple)
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, "IR target triple differs from the CGU triple");
-        if (module->getDataLayout() != cgu->machine->createDataLayout())
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, "IR data layout differs from the CGU data layout");
-        module->setTargetTriple(triple);
-        std::string message;
-        llvm::raw_string_ostream stream(message);
-        if (llvm::verifyModule(*module, &stream))
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, message);
-        if (!cgu->llvm_error.empty())
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, cgu->llvm_error);
-        if (!cgu->split_dwarf_name.empty() && !matches_split_dwarf(*module, cgu->split_dwarf_name))
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR,
-                        "IR split DWARF metadata must specify the configured published name");
+        const auto status = verify_loaded_module(*cgu, *module, error);
+        if (status != KEEL_LLVM_BRIDGE_OK)
+            return status;
         cgu->module = std::move(module);
+        cgu->state = State::Loaded;
+        return KEEL_LLVM_BRIDGE_OK;
+    });
+}
+
+Status keel_llvm_bridge_cgu_begin_module(keel_llvm_bridge_cgu* cgu, const char* name, void** out_module,
+                                        Error* error) {
+    if (out_module)
+        *out_module = nullptr;
+    return call_bridge(error, [&]() -> Status {
+        if (!cgu || !nonempty(name) || !out_module)
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "module construction requires a CGU, name and output");
+        if (cgu->state != State::Created)
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_STATE, "module construction requires an unloaded CGU");
+        auto module = std::make_unique<llvm::Module>(name, cgu->context);
+        module->setTargetTriple(cgu->machine->getTargetTriple());
+        module->setDataLayout(cgu->machine->createDataLayout());
+        *out_module = llvm::wrap(module.get());
+        cgu->module = std::move(module);
+        cgu->state = State::Building;
+        return KEEL_LLVM_BRIDGE_OK;
+    });
+}
+
+Status keel_llvm_bridge_cgu_finish_module(keel_llvm_bridge_cgu* cgu, Error* error) {
+    return call_bridge(error, [&]() -> Status {
+        if (!cgu)
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "module verification requires a CGU");
+        if (cgu->state != State::Building)
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_STATE, "module verification requires a CGU under construction");
+        cgu->state = State::Finished;
+        const auto status = verify_loaded_module(*cgu, *cgu->module, error);
+        if (status != KEEL_LLVM_BRIDGE_OK)
+            return status;
         cgu->state = State::Loaded;
         return KEEL_LLVM_BRIDGE_OK;
     });
