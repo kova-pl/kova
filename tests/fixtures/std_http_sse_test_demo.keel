@@ -256,6 +256,7 @@ fn test_stream(request: HttpRequest, params: RouteParams) -> Result[HttpResponse
 }
 
 fn test_static_route(route: RouteMatch, state: MiddlewareContext) -> Result[HttpResponse, HttpErr] {
+    if route.route_id != 7 { return Err(HttpErr.Malformed) }
     let Some(id) = route.param("id") else { return Err(HttpErr.Malformed) }
     return Ok(HttpResponse.ok(id))
 }
@@ -284,14 +285,23 @@ fn test_in_memory_client() -> void {
         streamed.response.content_type == "text/event-stream; charset=utf-8" &&
         (streamed.response.body_text() catch { "" }) == "data: token\n\n")
 
+    let client_with_fallback = HttpTestClient.simple_with_handler(router, test_static_route)
+    let callback_hit = client_with_fallback.get("/users/42")
+    require("registered callback takes precedence over the fallback", callback_hit.response.status == 200 &&
+        (callback_hit.response.body_text() catch { "" }) == "{\"id\":\"42\"}")
+
     let routes: []HttpRoute = [
         HttpRoute { method: "GET", pattern: "/static/:id", id: 7 },
     ]
     let mut static_router = HttpRouter.from_routes(routes)
     defer static_router.destroy()
+    static_router.get("/users/:id", test_get_user)
     let static_client = HttpTestClient.simple_with_handler(static_router, test_static_route)
+    let mixed_callback_hit = static_client.get("/users/42")
+    require("callback dispatch in a mixed route table", mixed_callback_hit.response.status == 200 &&
+        (mixed_callback_hit.response.body_text() catch { "" }) == "{\"id\":\"42\"}")
     let static_hit = static_client.get("/static/9")
-    require("static router in test client", static_hit.response.status == 200 &&
+    require("ID-only fallback in a mixed route table", static_hit.response.status == 200 &&
         (static_hit.response.body_text() catch { "" }) == "9")
 
     let parsed = parse_http_request(
