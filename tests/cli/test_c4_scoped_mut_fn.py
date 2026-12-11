@@ -20,7 +20,8 @@ def kova(tmp_path):
 
 def test_metadata_round_trip(kova):
     (kova.directory / "producer").mkdir()
-    library = kova.source("producer/c4_api.keel", """package c4_api
+    library = kova.source("producer/c4_api.keel", """@qualified_imports
+package c4_api
 pub struct Item {
     pub count: i64,
     pub padding: [1024]i64,
@@ -43,10 +44,13 @@ pub fn visit(callback: fn(mut Item, i64) -> i64) -> i64 {
 
     metadata = kova.directory / "c4_api.bmeta"
     metadata.write_bytes(raw)
-    consumer = kova.source("consumer.keel", """package c4_consumer
-import c4_api.{visit}
+    kova.run("build", library, "--emit-obj", "-o", "c4_api.o")
+    (kova.directory / library).unlink()
+    consumer = kova.source("consumer.keel", """@qualified_imports
+package c4_consumer
+import c4_api
 fn main() -> i64 {
-    assert_eq(visit(|item, delta| {
+    assert_eq(c4_api.visit(|item, delta| {
         item.count += delta
         return item.count
     }), 5)
@@ -54,13 +58,13 @@ fn main() -> i64 {
 }
 """)
     kova.run("check", consumer)
-    kova.run("build", library, "--emit-obj", "--export-only", "-o", "c4_api.o")
     kova.run("run", consumer, "--link-lib=c4_api.o")
 
-    negative = kova.source("negative.keel", """package c4_consumer
-import c4_api.{visit}
-fn may_suspend() -> i64 { return 0 }
-fn main() -> i64 { return visit(|item, delta| may_suspend()) }
+    negative = kova.source("negative.keel", """@qualified_imports
+package c4_consumer
+import c4_api
+fn may_suspend() -> i64 { return select { tick(0) => 0 } }
+fn main() -> i64 { return c4_api.visit(|item, delta| may_suspend()) }
 """)
     assert any(d["code"] == "E0943" for d in kova.diagnostics(negative))
     signature["scoped_mut_cb_mask"] = [0]
