@@ -2,6 +2,9 @@
 #include <hotpatch_reloc_core.h>
 
 #include <lld/Common/Driver.h>
+#include <llvm-c/Analysis.h>
+#include <llvm-c/Core.h>
+#include <llvm-c/DebugInfo.h>
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/SmallString.h>
 #include <llvm/ADT/SmallVector.h>
@@ -10,6 +13,7 @@
 #include <llvm/Bitcode/BitcodeReader.h>
 #include <llvm/Bitcode/BitcodeWriter.h>
 #include <llvm/IR/DebugInfoMetadata.h>
+#include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/DiagnosticInfo.h>
 #include <llvm/IR/DiagnosticPrinter.h>
 #include <llvm/IR/LLVMContext.h>
@@ -102,7 +106,7 @@ LLD_HAS_DRIVER(elf)
 #endif
 
 struct keel_llvm_bridge_cgu {
-    enum class State { Created, Loaded, Optimized, Finished };
+    enum class State { Created, Building, Loaded, Optimized, Finished };
     State state = State::Created;
     std::string triple;
     std::string data_layout;
@@ -120,6 +124,173 @@ namespace {
 using Status = keel_llvm_bridge_status;
 using Error = keel_llvm_bridge_error;
 using State = keel_llvm_bridge_cgu::State;
+
+char* print_module_ir(const keel_llvm_bridge_cgu* cgu, size_t* size);
+char* print_owned_module(LLVMModuleRef module, size_t* size);
+
+LLVMModuleRef create_inspection_module(LLVMContextRef context, const char* triple, const char* layout) {
+    auto parsed = llvm::DataLayout::parse(layout);
+    if (!parsed) {
+        llvm::consumeError(parsed.takeError());
+        return nullptr;
+    }
+    auto module = std::make_unique<llvm::Module>("<llvm bridge>", *llvm::unwrap(context));
+    module->setTargetTriple(llvm::Triple(llvm::Triple::normalize(triple)));
+    module->setDataLayout(*parsed);
+    return llvm::wrap(module.release());
+}
+
+LLVMMetadataRef distinct_metadata(LLVMContextRef context, LLVMMetadataRef* items, size_t count) {
+    llvm::SmallVector<llvm::Metadata*, 8> operands;
+    for (auto item : llvm::ArrayRef(items, count))
+        operands.push_back(llvm::unwrap(item));
+    return llvm::wrap(llvm::MDTuple::getDistinct(*llvm::unwrap(context), operands));
+}
+
+LLVMValueRef build_aggregate_value(LLVMBuilderRef builder, LLVMValueRef aggregate, LLVMValueRef inserted,
+                                   const unsigned* indices, size_t count) {
+    auto path = llvm::ArrayRef(indices, count);
+    auto* value = llvm::unwrap(aggregate);
+    if (inserted)
+        return llvm::wrap(llvm::unwrap(builder)->Insert(llvm::InsertValueInst::Create(value, llvm::unwrap(inserted), path)));
+    return llvm::wrap(llvm::unwrap(builder)->Insert(llvm::ExtractValueInst::Create(value, path)));
+}
+
+// Append new fields to preserve older ModuleApi prefixes.
+// Version 1 ends at add_module_flag and version 2 ends at dispose_message.
+struct ModuleApi {
+    decltype(&LLVMGetModuleContext) module_context = &LLVMGetModuleContext;
+    decltype(&LLVMIntTypeInContext) int_type = &LLVMIntTypeInContext;
+    decltype(&LLVMVoidTypeInContext) void_type = &LLVMVoidTypeInContext;
+    decltype(&LLVMPointerTypeInContext) pointer_type = &LLVMPointerTypeInContext;
+    decltype(&LLVMFunctionType) function_type = &LLVMFunctionType;
+    decltype(&LLVMAddFunction) add_function = &LLVMAddFunction;
+    decltype(&LLVMSetLinkage) set_linkage = &LLVMSetLinkage;
+    decltype(&LLVMSetVisibility) set_visibility = &LLVMSetVisibility;
+    decltype(&LLVMSetDLLStorageClass) set_dll_storage = &LLVMSetDLLStorageClass;
+    decltype(&LLVMCreateBuilderInContext) create_builder = &LLVMCreateBuilderInContext;
+    decltype(&LLVMDisposeBuilder) dispose_builder = &LLVMDisposeBuilder;
+    decltype(&LLVMAppendBasicBlockInContext) append_block = &LLVMAppendBasicBlockInContext;
+    decltype(&LLVMPositionBuilderAtEnd) position_builder = &LLVMPositionBuilderAtEnd;
+    decltype(&LLVMGetParam) get_param = &LLVMGetParam;
+    decltype(&LLVMConstInt) const_int = &LLVMConstInt;
+    decltype(&LLVMBuildAnd) build_and = &LLVMBuildAnd;
+    decltype(&LLVMBuildOr) build_or = &LLVMBuildOr;
+    decltype(&LLVMBuildXor) build_xor = &LLVMBuildXor;
+    decltype(&LLVMBuildRet) build_ret = &LLVMBuildRet;
+    decltype(&LLVMBuildCall2) build_call = &LLVMBuildCall2;
+    decltype(&LLVMBuildTrunc) build_trunc = &LLVMBuildTrunc;
+    decltype(&LLVMGetEnumAttributeKindForName) enum_attr_kind = &LLVMGetEnumAttributeKindForName;
+    decltype(&LLVMCreateEnumAttribute) enum_attr = &LLVMCreateEnumAttribute;
+    decltype(&LLVMCreateStringAttribute) string_attr = &LLVMCreateStringAttribute;
+    decltype(&LLVMAddAttributeAtIndex) add_attr = &LLVMAddAttributeAtIndex;
+    decltype(&LLVMMDStringInContext2) metadata_string = &LLVMMDStringInContext2;
+    decltype(&LLVMAddModuleFlag) add_module_flag = &LLVMAddModuleFlag;
+    decltype(&print_module_ir) print_ir = &print_module_ir;
+    decltype(&LLVMDisposeMessage) dispose_message = &LLVMDisposeMessage;
+    decltype(&LLVMTypeOf) type_of = &LLVMTypeOf;
+    decltype(&LLVMSetValueName2) value_name = &LLVMSetValueName2;
+    decltype(&LLVMFloatTypeInContext) floating = &LLVMFloatTypeInContext;
+    decltype(&LLVMDoubleTypeInContext) double_type = &LLVMDoubleTypeInContext;
+    decltype(&LLVMArrayType2) array_type = &LLVMArrayType2;
+    decltype(&LLVMStructTypeInContext) struct_type = &LLVMStructTypeInContext;
+    decltype(&LLVMStructCreateNamed) named_struct = &LLVMStructCreateNamed;
+    decltype(&LLVMStructSetBody) struct_body = &LLVMStructSetBody;
+    decltype(&LLVMGlobalGetValueType) function_value_type = &LLVMGlobalGetValueType;
+    decltype(&LLVMAddGlobal) global_variable = &LLVMAddGlobal;
+    decltype(&LLVMSetInitializer) initializer = &LLVMSetInitializer;
+    decltype(&LLVMSetGlobalConstant) global_constant = &LLVMSetGlobalConstant;
+    decltype(&LLVMSetUnnamedAddress) unnamed = &LLVMSetUnnamedAddress;
+    decltype(&LLVMSetThreadLocalMode) tls = &LLVMSetThreadLocalMode;
+    decltype(&LLVMSetSection) section = &LLVMSetSection;
+    decltype(&LLVMSetAlignment) alignment = &LLVMSetAlignment;
+    decltype(&LLVMSetFunctionCallConv) function_cc = &LLVMSetFunctionCallConv;
+    decltype(&LLVMSetInstructionCallConv) call_cc = &LLVMSetInstructionCallConv;
+    decltype(&LLVMPositionBuilderBefore) position = &LLVMPositionBuilderBefore;
+    decltype(&LLVMGetFirstInstruction) first_instruction = &LLVMGetFirstInstruction;
+    decltype(&LLVMConstIntOfStringAndSize) int_text = &LLVMConstIntOfStringAndSize;
+    decltype(&LLVMConstRealOfStringAndSize) float_text = &LLVMConstRealOfStringAndSize;
+    decltype(&LLVMConstNull) null_value = &LLVMConstNull;
+    decltype(&LLVMGetUndef) undef_value = &LLVMGetUndef;
+    decltype(&LLVMGetPoison) poison_value = &LLVMGetPoison;
+    decltype(&LLVMConstNamedStruct) const_struct = &LLVMConstNamedStruct;
+    decltype(&LLVMConstArray2) const_array = &LLVMConstArray2;
+    decltype(&LLVMConstStringInContext2) const_bytes = &LLVMConstStringInContext2;
+    decltype(&LLVMConstGEPWithNoWrapFlags) const_gep = &LLVMConstGEPWithNoWrapFlags;
+    decltype(&LLVMConstIntToPtr) const_inttoptr = &LLVMConstIntToPtr;
+    decltype(&LLVMConstPtrToInt) const_ptrtoint = &LLVMConstPtrToInt;
+    decltype(&LLVMBuildBinOp) build_bin = &LLVMBuildBinOp;
+    decltype(&LLVMBuildCast) build_cast = &LLVMBuildCast;
+    decltype(&LLVMBuildFNeg) build_fneg = &LLVMBuildFNeg;
+    decltype(&LLVMBuildICmp) build_icmp = &LLVMBuildICmp;
+    decltype(&LLVMBuildFCmp) build_fcmp = &LLVMBuildFCmp;
+    decltype(&LLVMBuildRetVoid) build_ret_void = &LLVMBuildRetVoid;
+    decltype(&LLVMBuildUnreachable) build_unreachable = &LLVMBuildUnreachable;
+    decltype(&LLVMBuildBr) build_br = &LLVMBuildBr;
+    decltype(&LLVMBuildCondBr) build_cond_br = &LLVMBuildCondBr;
+    decltype(&LLVMBuildSwitch) build_switch = &LLVMBuildSwitch;
+    decltype(&LLVMAddCase) add_case = &LLVMAddCase;
+    decltype(&LLVMBuildPhi) build_phi = &LLVMBuildPhi;
+    decltype(&LLVMAddIncoming) add_incoming = &LLVMAddIncoming;
+    decltype(&LLVMBuildSelect) build_select = &LLVMBuildSelect;
+    decltype(&LLVMBuildAlloca) build_alloca = &LLVMBuildAlloca;
+    decltype(&LLVMBuildArrayAlloca) build_array_alloca = &LLVMBuildArrayAlloca;
+    decltype(&LLVMBuildLoad2) build_load = &LLVMBuildLoad2;
+    decltype(&LLVMBuildStore) build_store = &LLVMBuildStore;
+    decltype(&LLVMBuildGEPWithNoWrapFlags) build_gep = &LLVMBuildGEPWithNoWrapFlags;
+    decltype(&LLVMBuildExtractValue) build_extract = &LLVMBuildExtractValue;
+    decltype(&LLVMBuildInsertValue) build_insert = &LLVMBuildInsertValue;
+    decltype(&LLVMSetOrdering) set_ordering = &LLVMSetOrdering;
+    decltype(&LLVMSetVolatile) set_volatile = &LLVMSetVolatile;
+    decltype(&LLVMSetWeak) set_weak = &LLVMSetWeak;
+    decltype(&LLVMBuildAtomicRMW) build_atomic_rmw = &LLVMBuildAtomicRMW;
+    decltype(&LLVMBuildAtomicCmpXchg) build_cmpxchg = &LLVMBuildAtomicCmpXchg;
+    decltype(&LLVMBuildFence) build_fence = &LLVMBuildFence;
+    decltype(&LLVMSetTailCallKind) set_tail = &LLVMSetTailCallKind;
+    decltype(&LLVMCreateTypeAttribute) type_attr = &LLVMCreateTypeAttribute;
+    decltype(&LLVMAddCallSiteAttribute) call_attr = &LLVMAddCallSiteAttribute;
+    decltype(&LLVMValueAsMetadata) value_metadata = &LLVMValueAsMetadata;
+    decltype(&LLVMMetadataAsValue) metadata_value = &LLVMMetadataAsValue;
+    decltype(&LLVMMDNodeInContext2) metadata_tuple = &LLVMMDNodeInContext2;
+    decltype(&distinct_metadata) metadata_distinct = &distinct_metadata;
+    decltype(&LLVMTemporaryMDNode) metadata_temp = &LLVMTemporaryMDNode;
+    decltype(&LLVMMetadataReplaceAllUsesWith) metadata_replace = &LLVMMetadataReplaceAllUsesWith;
+    decltype(&LLVMGetMDKindIDInContext) metadata_kind = &LLVMGetMDKindIDInContext;
+    decltype(&LLVMSetMetadata) set_metadata = &LLVMSetMetadata;
+    decltype(&LLVMAddNamedMetadataOperand) append_metadata = &LLVMAddNamedMetadataOperand;
+    decltype(&LLVMSetSubprogram) set_subprogram = &LLVMSetSubprogram;
+    decltype(&LLVMInstructionSetDebugLoc) set_debug_location = &LLVMInstructionSetDebugLoc;
+    decltype(&LLVMDIBuilderCreateFile) di_file = &LLVMDIBuilderCreateFile;
+    decltype(&LLVMDIBuilderCreateCompileUnit) di_unit = &LLVMDIBuilderCreateCompileUnit;
+    decltype(&LLVMDIBuilderCreateFunction) di_function = &LLVMDIBuilderCreateFunction;
+    decltype(&LLVMDIBuilderCreateSubroutineType) di_signature = &LLVMDIBuilderCreateSubroutineType;
+    decltype(&LLVMDIBuilderCreateDebugLocation) di_location = &LLVMDIBuilderCreateDebugLocation;
+    decltype(&LLVMDIBuilderCreateLexicalBlockFile) di_lexical = &LLVMDIBuilderCreateLexicalBlockFile;
+    decltype(&LLVMCreateDIBuilder) di_create = &LLVMCreateDIBuilder;
+    decltype(&LLVMDIBuilderFinalize) di_finalize = &LLVMDIBuilderFinalize;
+    decltype(&LLVMGetTypeKind) type_kind = &LLVMGetTypeKind;
+    decltype(&LLVMMetadataTypeInContext) metadata_type = &LLVMMetadataTypeInContext;
+    decltype(&LLVMGetElementType) array_element = &LLVMGetElementType;
+    decltype(&LLVMRemoveEnumAttributeAtIndex) remove_attr = &LLVMRemoveEnumAttributeAtIndex;
+    decltype(&LLVMSetNUW) set_nuw = &LLVMSetNUW;
+    decltype(&LLVMSetNSW) set_nsw = &LLVMSetNSW;
+    decltype(&LLVMSetExact) set_exact = &LLVMSetExact;
+    decltype(&LLVMIsAInstruction) is_instruction = &LLVMIsAInstruction;
+    decltype(&LLVMTokenTypeInContext) token_type = &LLVMTokenTypeInContext;
+    decltype(&LLVMGetInlineAsm) inline_asm = &LLVMGetInlineAsm;
+    decltype(&LLVMConstBitCast) const_bitcast = &LLVMConstBitCast;
+    decltype(&LLVMDisposeDIBuilder) di_dispose = &LLVMDisposeDIBuilder;
+    decltype(&LLVMContextCreate) context_create = &LLVMContextCreate;
+    decltype(&LLVMContextDispose) context_dispose = &LLVMContextDispose;
+    decltype(&create_inspection_module) inspection_module = &create_inspection_module;
+    decltype(&LLVMDisposeModule) dispose_module = &LLVMDisposeModule;
+    decltype(&LLVMVerifyModule) verify_module = &LLVMVerifyModule;
+    decltype(&print_owned_module) print_module = &print_owned_module;
+    decltype(&LLVMVectorType) vector_type = &LLVMVectorType;
+    decltype(&LLVMConstVector) const_vector = &LLVMConstVector;
+    decltype(&build_aggregate_value) build_aggregate = &build_aggregate_value;
+};
+constexpr ModuleApi module_api{};
 
 constexpr int worker_status_base = 64;
 constexpr char worker_command[] = "__internal_llvm_worker";
@@ -214,6 +385,20 @@ bool has_loaded_module(State state) {
     return state == State::Loaded || state == State::Optimized;
 }
 
+char* print_owned_module(LLVMModuleRef module, size_t* size) {
+    *size = 0;
+    if (!module)
+        return nullptr;
+    auto* text = LLVMPrintModuleToString(module);
+    if (text)
+        *size = std::strlen(text);
+    return text;
+}
+
+char* print_module_ir(const keel_llvm_bridge_cgu* cgu, size_t* size) {
+    return print_owned_module(cgu && has_loaded_module(cgu->state) ? llvm::wrap(cgu->module.get()) : nullptr, size);
+}
+
 Status copy_output(llvm::StringRef value, char* buf, size_t cap, Error* error) {
     if (!buf || value.size() >= cap)
         return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "output buffer is missing or too small");
@@ -232,6 +417,26 @@ bool matches_split_dwarf(const llvm::Module& module, llvm::StringRef published_n
         has_debug_unit = true;
     }
     return has_debug_unit;
+}
+
+Status verify_loaded_module(keel_llvm_bridge_cgu& cgu, llvm::Module& module, Error* error) {
+    const auto& triple = cgu.machine->getTargetTriple();
+    const auto& ir_triple = module.getTargetTriple();
+    if (!ir_triple.str().empty() && llvm::Triple(llvm::Triple::normalize(ir_triple.str())) != triple)
+        return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, "IR target triple differs from the CGU triple");
+    if (module.getDataLayout() != cgu.machine->createDataLayout())
+        return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, "IR data layout differs from the CGU data layout");
+    module.setTargetTriple(triple);
+    std::string message;
+    llvm::raw_string_ostream diagnostics(message);
+    if (llvm::verifyModule(module, &diagnostics))
+        return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, message);
+    if (!cgu.llvm_error.empty())
+        return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, cgu.llvm_error);
+    if (!cgu.split_dwarf_name.empty() && !matches_split_dwarf(module, cgu.split_dwarf_name))
+        return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR,
+                    "IR split DWARF metadata must specify the configured published name");
+    return KEEL_LLVM_BRIDGE_OK;
 }
 
 void initialize_targets() {
@@ -786,6 +991,10 @@ Status emit_module(const keel_llvm_bridge_cgu* cgu, const char* path, Write writ
 
 extern "C" {
 
+const void* keel_llvm_bridge_module_api(uint32_t version) {
+    return version >= 1 && version <= 4 ? &module_api : nullptr;
+}
+
 Status keel_llvm_bridge_cgu_create(const keel_llvm_bridge_cgu_options* options,
                                    keel_llvm_bridge_cgu** out_cgu, Error* error) {
     if (out_cgu)
@@ -969,23 +1178,44 @@ Status keel_llvm_bridge_cgu_load_ir(keel_llvm_bridge_cgu* cgu, const char* ir, s
                                           });
         if (!module)
             return invalid_assembly(diagnostic, error);
-        const auto& triple = cgu->machine->getTargetTriple();
-        const auto& ir_triple = module->getTargetTriple();
-        if (!ir_triple.str().empty() && llvm::Triple(llvm::Triple::normalize(ir_triple.str())) != triple)
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, "IR target triple differs from the CGU triple");
-        if (module->getDataLayout() != cgu->machine->createDataLayout())
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, "IR data layout differs from the CGU data layout");
-        module->setTargetTriple(triple);
-        std::string message;
-        llvm::raw_string_ostream stream(message);
-        if (llvm::verifyModule(*module, &stream))
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, message);
-        if (!cgu->llvm_error.empty())
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, cgu->llvm_error);
-        if (!cgu->split_dwarf_name.empty() && !matches_split_dwarf(*module, cgu->split_dwarf_name))
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR,
-                        "IR split DWARF metadata must specify the configured published name");
+        const auto status = verify_loaded_module(*cgu, *module, error);
+        if (status != KEEL_LLVM_BRIDGE_OK)
+            return status;
         cgu->module = std::move(module);
+        cgu->state = State::Loaded;
+        return KEEL_LLVM_BRIDGE_OK;
+    });
+}
+
+Status keel_llvm_bridge_cgu_begin_module(keel_llvm_bridge_cgu* cgu, const char* name, void** out_module,
+                                        Error* error) {
+    if (out_module)
+        *out_module = nullptr;
+    return call_bridge(error, [&]() -> Status {
+        if (!cgu || !nonempty(name) || !out_module)
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "module construction requires a CGU, name and output");
+        if (cgu->state != State::Created)
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_STATE, "module construction requires an unloaded CGU");
+        auto module = std::make_unique<llvm::Module>(name, cgu->context);
+        module->setTargetTriple(cgu->machine->getTargetTriple());
+        module->setDataLayout(cgu->machine->createDataLayout());
+        *out_module = llvm::wrap(module.get());
+        cgu->module = std::move(module);
+        cgu->state = State::Building;
+        return KEEL_LLVM_BRIDGE_OK;
+    });
+}
+
+Status keel_llvm_bridge_cgu_finish_module(keel_llvm_bridge_cgu* cgu, Error* error) {
+    return call_bridge(error, [&]() -> Status {
+        if (!cgu)
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "module verification requires a CGU");
+        if (cgu->state != State::Building)
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_STATE, "module verification requires a CGU under construction");
+        cgu->state = State::Finished;
+        const auto status = verify_loaded_module(*cgu, *cgu->module, error);
+        if (status != KEEL_LLVM_BRIDGE_OK)
+            return status;
         cgu->state = State::Loaded;
         return KEEL_LLVM_BRIDGE_OK;
     });

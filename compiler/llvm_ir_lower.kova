@@ -18,6 +18,8 @@ import llvm_lower_stmt
 import llvm_lower_func
 import llvm_lower_link
 import llvm_lower_cgu
+import llvm_lower_pir
+import llvm_module_records
 import std.fmt.{fmt_u64}
 import std.bytes.{Bytes}
 import std.collections.{Vec, HashMap}
@@ -63,7 +65,7 @@ pub struct LilKirNode {
 }
 
 fn lil_run_lower(nodes: Vec[LilKirNode], options: LilLowerOptions, parsed: Option[LkpModule],
-                 shard: Option[LilShardSelection], shared: bool) -> Result[String, String] {
+                 shard: Option[LilShardSelection], shared: bool, records: Option[Vec[String]]) -> Result[String, String] {
     if options.target.kind != lil_target_kind(options.target.triple) ||
        options.target.triple == "" || options.target.data_layout == "" {
         return Err("LLVM lowering requires a resolved target triple and data layout")
@@ -134,6 +136,12 @@ fn lil_run_lower(nodes: Vec[LilKirNode], options: LilLowerOptions, parsed: Optio
     }
     try lil_emit_module(m)
     if let Some(module) = parsed { try lil_type_metadata(m, module) }
+    if let Some(output) = records {
+        lmr_read_buffer(globals, output)
+        lmr_read_buffer(functions, output)
+        lmr_read_buffer(metadata, output)
+        return Ok("")
+    }
     buf_push_byte(globals, 10)
     s1_emit_append_native(globals, functions)
     buf_push_byte(globals, 10)
@@ -144,7 +152,7 @@ fn lil_run_lower(nodes: Vec[LilKirNode], options: LilLowerOptions, parsed: Optio
 
 // The adapter owns nodes and may reuse them across targets.
 pub fn lil_lower_parsed_to_ll(nodes: Vec[LilKirNode], options: LilLowerOptions) -> LilLowerResult {
-    let ll = lil_run_lower(nodes, options, None, None, false) catch message { return LilLowerResult { ll: "", diagnostic: message } }
+    let ll = lil_run_lower(nodes, options, None, None, false, None) catch message { return LilLowerResult { ll: "", diagnostic: message } }
     return LilLowerResult { ll: ll, diagnostic: "" }
 }
 
@@ -158,11 +166,16 @@ pub fn lil_lower_lkp_module_to_ll(parsed: LkpModule, kir: String, options: LilLo
 }
 
 fn lil_lower_source(parsed: LkpModule, kir: String, options: LilLowerOptions, shared: bool) -> Result[String, String] {
+    return lil_lower_input(parsed, kir, options, shared, None)
+}
+
+fn lil_lower_input(parsed: LkpModule, kir: String, options: LilLowerOptions,
+                   shared: bool, records: Option[Vec[String]]) -> Result[String, String] {
     let nodes = Vec[LilKirNode].new()
     defer nodes.destroy()
     try lil_scan(kir, nodes)
     try lil_template_types(nodes)
-    return lil_run_lower(nodes, options, Some(parsed), None, shared)
+    return lil_run_lower(nodes, options, Some(parsed), None, shared, records)
 }
 
 pub fn lil_lower_module_to_ll(kir: String, options: LilLowerOptions) -> LilLowerResult {
@@ -430,9 +443,7 @@ fn lil_backend_build(backend: LilBackend, kir: String, output: String,
     }
     if object == options.split_dwarf_output { return lil_backend_status(1, "object and split DWARF outputs must be distinct") }
 
-    lil_emit_object(backend, cgu, options, object, storage, || {
-        return lil_prepare(backend, parsed, kir, lowering, kind == 2)
-    }) catch message {
+    lil_emit_backend_object(backend, cgu, parsed, kir, lowering, options, kind == 2, object, storage) catch message {
         return lil_backend_status(3, message)
     }
 
@@ -447,6 +458,14 @@ fn lil_backend_build(backend: LilBackend, kir: String, output: String,
         write(output) catch message { return lil_backend_status(4, message) }
     }
     return lil_backend_status(0, "")
+}
+
+fn lil_emit_backend_object(backend: LilBackend, cgu: LilCgu, parsed: LkpModule, kir: String,
+                           lowering: LilLowerOptions, options: LilBackendOptions, shared: bool,
+                           output: String, storage: Vec[Bytes]) -> Result[void, String] {
+    return lil_emit_object(backend, cgu, options, output, storage, |records: Vec[String]| {
+        return lil_prepare_records(backend, parsed, kir, lowering, shared, records)
+    })
 }
 
 pub fn lil_backend_emit_native_object(backend: LilBackend, kir: String, output: String,
@@ -471,9 +490,9 @@ pub fn lil_backend_emit_native_object(backend: LilBackend, kir: String, output: 
     lil_one_cgu(backend)
     let mut lowering = lil_lower_options(options, cgu.target, false)
     lowering.tls_pic = cgu.target.kind == 1
-    lil_emit_object(backend, cgu, options, output, storage, || {
-        return lil_prepare(backend, parsed, kir, lowering, false)
-    }) catch message { return lil_backend_status(3, message) }
+    lil_emit_backend_object(backend, cgu, parsed, kir, lowering, options, false, output, storage) catch message {
+        return lil_backend_status(3, message)
+    }
     return lil_backend_status(0, "")
 }
 
@@ -589,29 +608,30 @@ pub fn lil_backend_inspect_kir_target(backend: LilBackend, kir: String, options:
         let cgu = lil_cgu_open(options, options.freestanding_archive == "layered" || options.inspect_shared, storage) catch message {
             // Release builds may lack the foreign target machine.
             let layout = lil_c_native_data_layout(options.target)
-            if options.opt_level != 0 || layout == "" { return Err(message) }
+            if options.opt_level != 0 || options.sanitizer != 0 || layout == "" { return Err(message) }
             let target = LilTarget { kind: 1, triple: options.target, data_layout: layout }
-            result.ll = try lil_prepare(backend, parsed, kir, lil_lower_options(options, target, true), options.inspect_shared)
+            let records = Vec[String].new()
+            defer records.destroy()
+            try lil_prepare_records(backend, parsed, kir, lil_lower_options(options, target, true), options.inspect_shared, records)
+            let start = lil_now()
+            defer lil_tick(backend, 2, start)
+            result.ll = try lmr_inspect_target(target, records)
+            lil_trace_input("0/1", "pir-module")
             lil_one_cgu(backend)
             return Ok(result)
         }
         defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
-        let ll = try lil_prepare(backend, parsed, kir, lil_lower_options(options, cgu.target, true), options.inspect_shared)
+        let lowering = lil_lower_options(options, cgu.target, true)
+        let records = Vec[String].new()
+        defer records.destroy()
+        try lil_prepare_records(backend, parsed, kir, lowering, options.inspect_shared, records)
         let emit_start = lil_now()
         defer lil_tick(backend, 2, emit_start)
-        try lil_cgu_load(cgu, ll, options)
-        let scratch = unsafe { keel_make_temp_dir("keel-lil-inspect-") }
-        if scratch == "" { return Err("cannot make LLVM inspection scratch directory") }
-        let path = host_path_join(lil_normal_path(scratch), "module.ll")
-        defer {
-            let _file = unsafe { keel_remove_file(path) }
-            let _dir = unsafe { keel_remove_dir(scratch) }
+        try lil_construct_producer_module(cgu, records)
+        if options.sanitizer != 0 || options.opt_level > 0 || lil_records_presplit(records) {
+            try lil_cgu_optimize(cgu, options.opt_level, options.sanitizer)
         }
-        let out = try lil_cstring(path, storage, false)
-        let status = unsafe { keel_llvm_bridge_cgu_emit_ir(cgu.handle, out, cgu.error.as_mut_ptr()) }
-        try lil_bridge_check(status, cgu.error, "emit optimized LLVM IR")
-        result.ll = unsafe { keel_read_file(path) }
-        if result.ll == "" { return Err("cannot read emitted LLVM IR") }
+        result.ll = try lil_cgu_render_ir(cgu)
         lil_one_cgu(backend)
     }
     if request.header_path != "" {
