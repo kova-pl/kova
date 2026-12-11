@@ -818,6 +818,34 @@ static void join_scope_children(void* arg) { ScopeTest* test = arg;
 SCOPED_TASK(increment_scope_child) {
     UNUSED_SCOPE_METADATA; TEST_ATOMIC(int)* calls = arg; test_fetch_add(calls, 1);
     return 0; }
+
+static int legacy_scope_child(keel_cancel_state_t* cancel, void* arg, int64_t* result) {
+    *result = *(int*)arg;
+    return keel_cancel_is_canceled(cancel) ? -1 : (int)*result;
+}
+
+static void test_legacy_scope_outcomes(void) {
+    keel_task_scope_group_t scope;
+    int failure = 27;
+    int success = 0;
+    keel_task_scope_group_init(&scope, NULL, 0);
+    CHECK(3201, keel_task_scope_spawn(&scope, legacy_scope_child, &failure) == 0);
+    CHECK(3202, keel_task_scope_spawn(&scope, legacy_scope_child, &success) == 1);
+    CHECK(3203, keel_task_scope_join_all(&scope) == failure);
+    CHECK(3204, scope.first_error == failure && scope.error_count == 1 && scope.fail_fast_triggered);
+    CHECK(3205, scope.tasks[0].finished && scope.tasks[0].status == failure && scope.tasks[0].result == failure);
+    CHECK(3206, scope.tasks[1].finished && scope.tasks[1].status == -1);
+
+    keel_task_scope_group_init(&scope, NULL, 0);
+    CHECK(3207, keel_task_scope_spawn(&scope, legacy_scope_child, &failure) == 0);
+    CHECK(3208, keel_task_scope_spawn(&scope, legacy_scope_child, &success) == 1);
+    CHECK(3209, keel_task_scope_spawn(&scope, legacy_scope_child, &success) == 2);
+    size_t winner = SIZE_MAX;
+    int64_t result = -1;
+    CHECK(3210, keel_task_scope_race(&scope, &winner, &result) == 0 && winner == 1 && result == 0);
+    CHECK(3211, scope.tasks[2].finished && scope.tasks[2].status == -1);
+}
+
 typedef struct { keel_local_sched_t* local; keel_completion_t canceled; bool cleaned, joined; } ScopeDeadlineTest;
 static int deadline_scope_child(keel_cancel_state_t* cancel, void* ctx, int64_t* out) {
     (void)out; ScopeDeadlineTest* child_state = ctx; keel_cancel_subscription_t* sub = keel_cancel_subscribe(cancel, signal_completion, &child_state->canceled);
@@ -1261,6 +1289,7 @@ int main(void) {
     test_abi_select_ticks(); test_abi_select_cancellation(); test_abi_select_cross_carrier();
     test_channel_families(); test_lock_handoffs(); test_comutex_contention(); test_once_retry(); test_singleflight_and_once_map();
     test_scope_cleanup(false); test_scope_deadlines(); test_scope_exit_races(); test_scope_cleanup(true);
+    test_legacy_scope_outcomes();
     test_mpmc_wait_op_arm(); test_mpmc_arm_rendezvous_retire(); test_reserved_select_group(true); test_reserved_select_group(false);
     test_reserved_select_registration_order(); test_buffered_direct_handoff_fifo(); test_select_stress(true); test_wait_gate_contention();
     return 0;

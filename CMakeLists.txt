@@ -3721,10 +3721,30 @@ void test_task_scope_guard_native_unwind() {
     check(!ok && keel_cleanup_top() == mark, "native TaskScope trap did not restore the caller's chain");
     keel_local_sched_destroy(scheduler);
 }
+
+void test_fixed_scope_callback_native_unwind() {
+    struct CallbackFailure {};
+    for (int race = 0; race < 2; ++race) {
+        keel_task_scope_group_t group;
+        keel_task_scope_group_init(&group, nullptr, 0);
+        check(keel_task_scope_spawn(&group, [](keel_cancel_state_t*, void*, int64_t*) -> int {
+            throw CallbackFailure{};
+        }, nullptr) == 0, "could not admit a throwing callback");
+        bool caught = false;
+        try {
+            if (race) keel_task_scope_race(&group, nullptr, nullptr);
+            else keel_task_scope_join_all(&group);
+        } catch (const CallbackFailure&) {
+            caught = true;
+        }
+        check(caught && !group.tasks[0].finished, "scope dispatch must preserve native callback unwinding");
+    }
+}
 } // namespace
 
 int main() {
     test_task_scope_guard_native_unwind();
+    test_fixed_scope_callback_native_unwind();
     return keel_test_rt_sync_c99_main();
 }
 ]=] @ONLY)
