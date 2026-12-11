@@ -5,8 +5,9 @@ import host_platform
 import driver_check
 import runtime_abi
 import std.bytes.{Bytes}
-import std.collections.{Vec}
+import std.collections.{HashMap, HashSet, Vec}
 import std.json.{JsonCursor, JsonDecodeErr, JsonBuilder}
+import std.mem.{ArenaMgr}
 import std.text.{starts_with, byte_slice, byte_len, trim, contains, to_lower}
 
 extern "C" fn keel_fs_os_read_string(fs: i64, path: String, max_bytes: i64) -> String
@@ -442,13 +443,58 @@ fn driver_lint_io_name(text: String) -> bool {
         text == "request" || text == "response" || text == "connect" || text == "listen" || text == "accept" || text == "assert" || text == "assert_eq"
 }
 
+struct DriverLintSemanticDecl {
+    qualified: String = "",
+    pure: bool = false,
+    no_alloc: bool = false,
+}
+
+fn driver_lint_semantic_key(name: String, line: i64) -> String {
+    return i64_text(line) + ":" + name
+}
+
+fn driver_lint_index_declarations(snapshot: String, file: String, index: HashMap[String, DriverLintSemanticDecl]) {
+    let declarations = driver_lint_array(snapshot, "symbols"); defer declarations.destroy()
+    let directory = host_path_dirname(file)
+    for declaration in declarations {
+        if driver_lint_text(declaration, "kind") != "fn" ||
+            driver_graph_path(directory, driver_lint_text(declaration, "file")) != file { continue }
+        let key = driver_lint_semantic_key(driver_lint_text(declaration, "name"), driver_lint_number(declaration, "line"))
+        let mut facts = index.get(key) ?? DriverLintSemanticDecl {}
+        facts.qualified = driver_lint_text(declaration, "qualified_name")
+        let annotations = driver_lint_array(declaration, "effects")
+        for annotation in annotations {
+            facts.pure = facts.pure || annotation == "\"pure\""
+            facts.no_alloc = facts.no_alloc || annotation == "\"no_alloc\""
+        }
+        annotations.destroy()
+        let _old = index.insert(key, facts)
+    }
+}
+
+fn driver_lint_index_effects(snapshot: String, index: HashMap[String, String], nonleaf: HashSet[String]) {
+    let effects = driver_lint_array(snapshot, "inferred_effects"); defer effects.destroy()
+    for effect in effects {
+        let _old = index.insert(driver_lint_text(effect, "function"), effect)
+    }
+    let calls = driver_lint_array(snapshot, "call_graph"); defer calls.destroy()
+    for call in calls { let _call = nonleaf.insert(driver_lint_text(call, "caller")) }
+    let contexts = driver_lint_array(snapshot, "context_uses"); defer contexts.destroy()
+    for use_site in contexts { let _context = nonleaf.insert(driver_lint_text(use_site, "function")) }
+}
+
 fn driver_lint_progressive(snapshot: String, file: String, source: String, tokens: Vec[DriverLintToken],
     symbols: Vec[DriverLintSymbol], ai: bool, items: Vec[DriverToolDiagnostic]) {
     let semantic = driver_lint_number(snapshot, "schema_version") >= 2 || driver_lint_field(snapshot, "inferred_effects") != ""
-    let effects = driver_lint_array(snapshot, "inferred_effects"); defer effects.destroy()
-    let declarations = driver_lint_array(snapshot, "symbols"); defer declarations.destroy()
-    let calls = driver_lint_array(snapshot, "call_graph"); defer calls.destroy()
-    let contexts = driver_lint_array(snapshot, "context_uses"); defer contexts.destroy()
+    let body_facts = semantic && driver_lint_flag(snapshot, "body_facts_available")
+    let declarations = HashMap[String, DriverLintSemanticDecl].new()
+    let effects = HashMap[String, String].new()
+    let nonleaf = HashSet[String].create()
+    defer { declarations.destroy(); effects.destroy(); nonleaf.destroy() }
+    if semantic {
+        driver_lint_index_declarations(snapshot, file, declarations)
+        if body_facts { driver_lint_index_effects(snapshot, effects, nonleaf) }
+    }
     for i in 0..tokens.len() {
         if driver_lint_tok(tokens, i) != "@" || driver_lint_tok(tokens, i + 1) != "allow" ||
             driver_lint_tok(tokens, i + 2) != "(" { continue }
@@ -496,18 +542,13 @@ fn driver_lint_progressive(snapshot: String, file: String, source: String, token
         let mut pure = driver_lint_has(tokens, symbol.prefix, symbol.start, "pure")
         let mut no_alloc = driver_lint_has(tokens, symbol.prefix, symbol.start, "no_alloc")
         let no_suspend = driver_lint_has(tokens, symbol.prefix, symbol.start, "no_suspend")
-        let mut inferred = ""; let mut qualified = ""
         if semantic {
-            for declaration in declarations {
-                if driver_lint_text(declaration, "kind") == "fn" && driver_lint_text(declaration, "name") == symbol.name &&
-                    driver_lint_number(declaration, "line") == token.line && driver_graph_path(host_path_dirname(file), driver_lint_text(declaration, "file")) == file {
-                    qualified = driver_lint_text(declaration, "qualified_name")
-                    let annotations = driver_lint_array(declaration, "effects")
-                    for annotation in annotations { if annotation == "\"pure\"" { pure = true }; if annotation == "\"no_alloc\"" { no_alloc = true } }; annotations.destroy()
-                }
-            }
-            for effect in effects { if qualified != "" && driver_lint_text(effect, "function") == qualified { inferred = effect } }
-            if inferred != "" && driver_lint_flag(snapshot, "body_facts_available") {
+            let facts = declarations.get(driver_lint_semantic_key(symbol.name, token.line)) ?? DriverLintSemanticDecl {}
+            pure = pure || facts.pure
+            no_alloc = no_alloc || facts.no_alloc
+            let qualified = facts.qualified
+            let inferred = if qualified == "" { "" } else { effects.get(qualified) ?? "" }
+            if inferred != "" {
                 let sites = driver_lint_array(inferred, "allocations")
                 for site in sites { if driver_lint_flag(site, "in_loop") && !driver_lint_flag(site, "managed") {
                     let mut location = token; location.line = driver_lint_number(site, "line"); location.col = 1; location.offset = 0
@@ -524,9 +565,7 @@ fn driver_lint_progressive(snapshot: String, file: String, source: String, token
                         "`@no_suspend` body reaches a potentially suspending operation", token)
                 }
                 // Semantic effects replace source guesses for leaf purity.
-                leaf = !driver_lint_flag(inferred, "has_side_effects")
-                for call in calls { if driver_lint_text(call, "caller") == qualified { leaf = false } }
-                for use_site in contexts { if driver_lint_text(use_site, "function") == qualified { leaf = false } }
+                leaf = !driver_lint_flag(inferred, "has_side_effects") && !nonleaf.contains(qualified)
                 any_allocation = driver_lint_flag(inferred, "may_allocate")
             } else {
                 leaf = false
