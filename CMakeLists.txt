@@ -20,7 +20,7 @@ option(KOVA_STATIC_TOOLCHAIN
 option(KOVA_STATIC_DIST "Build with the static distribution toolchain" OFF)
 option(KOVA_RT_PURE_TYPES "Use Kova implementations of native runtime data structures" OFF)
 option(KOVA_RT_PURE_CAUSAL "Use Kova task causal slots in the native runtime" OFF)
-option(KOVA_RT_PURE_COLD_VIEW "Use Kova cold error view traversal" OFF)
+option(KOVA_RT_PURE_COLD_VIEW "Use Kova cold error view traversal and rendering" OFF)
 if(KOVA_STATIC_DIST)
     set(KOVA_STATIC_TOOLCHAIN ON)
 endif()

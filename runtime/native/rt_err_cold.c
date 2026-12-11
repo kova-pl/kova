@@ -799,8 +799,6 @@ KEEL_WASM_ABI bool keel_cold_err_has_code(keel_cold_err_t h, const char* code) {
     }
     return false;
 }
-#endif
-
 typedef struct {
     char* data;
     size_t len;
@@ -929,6 +927,11 @@ static const char* cold_err_format(keel_cold_err_t h, bool json) {
 
 KEEL_WASM_ABI const char* keel_cold_err_format_chain(keel_cold_err_t h) { return cold_err_format(h, false); }
 KEEL_WASM_ABI const char* keel_cold_err_format_json(keel_cold_err_t h) { return cold_err_format(h, true); }
+#else
+uintptr_t kova_cold_allocate_format(void* packet, size_t size) {
+    return (uintptr_t)cold_err_alloc(packet, size);
+}
+#endif
 
 KEEL_WASM_ABI void keel_cold_err_free(keel_cold_err_t h) {
     if (!h) return;
