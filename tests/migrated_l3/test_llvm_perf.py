@@ -106,6 +106,13 @@ RET (int 0)
 ENDFN
 """
 
+HELLO_UNUSED_ELF_EXPORT = r"""
+FN llvm_perf_unused i64
+RET (int 17)
+ENDFN
+ATTR fn llvm_perf_unused export "llvm_perf_unused"
+"""
+
 PORTABLE = r"""
 struct Defaults { value: i32 = 17 }
 enum Choice { Hit(i32), Miss }
@@ -450,7 +457,8 @@ def text_bytes(binary):
 
 
 def check_release_size_and_strip(probe, work):
-    hello = write(work, "hello.kir", HELLO)
+    kir = HELLO + HELLO_UNUSED_ELF_EXPORT if sys.platform == "linux" else HELLO
+    hello = write(work, "hello.kir", kir)
     debug = work / ("hello-debug" + EXE)
     release = work / ("hello-release" + EXE)
     checked(probe, "native", hello, 0, debug)
@@ -463,7 +471,14 @@ def check_release_size_and_strip(probe, work):
     debug_text = text_bytes(debug)
     release_text = text_bytes(release)
     assert debug_text > 0 and release_text > 0, (release_text, debug_text)
-    if sys.platform == "win32":
+    static_elf = sys.platform == "linux" and not re.search(
+        rb"^\s*INTERP\s", checked("readelf", "-lW", release), re.MULTILINE,
+    )
+    if static_elf:
+        # Both builds include statically linked musl and Kova runtime code,
+        # which dominates this fixture. Require at least a 10% text reduction.
+        assert release_text * 10 <= debug_text * 9, (release_text, debug_text)
+    elif sys.platform == "win32":
         # Both PE files contain the statically linked CRT, which dominates
         # these small binaries. Check that compact linking still saves code.
         assert release_text < debug_text, (release_text, debug_text)
@@ -472,15 +487,22 @@ def check_release_size_and_strip(probe, work):
     print(f"PASS release size in bytes (O0/O3) file {debug_size}/{release_size}, "
           f"text {debug_text}/{release_text}")
 
-    if sys.platform != "win32":
-        nm = shutil.which("nm")
-        if nm:
-            symbols = run(nm, "-gU", release)
-            if symbols.returncode == 0:
-                for symbol in (b"keel_http", b"keel_sql", b"keel_tls"):
-                    assert symbol not in symbols.stdout, symbol
-                return
-        print("SKIP release symbols (nm -gU unavailable)")
+    if sys.platform == "linux":
+        ir = checked(probe, "llvm", hello, 3).decode()
+        main = function_body(ir, "@keel_fn_main")
+        assert "@keel_print_i64(i64 42)" in main, main
+        # The externally visible function survives LLVM O3. Section GC must
+        # remove it from the executable because nothing references it.
+        assert function_body(ir, "@llvm_perf_unused"), ir
+        symbols = checked("nm", "--defined-only", release)
+        assert b" T main\n" in symbols, symbols
+        assert b"llvm_perf_unused" not in symbols, symbols
+    elif sys.platform == "darwin":
+        symbols = checked("nm", "-gU", release)
+    else:
+        return
+    for symbol in (b"keel_http", b"keel_sql", b"keel_tls"):
+        assert symbol not in symbols, symbol
 
 
 def check_wasm_libc(probe, work):
