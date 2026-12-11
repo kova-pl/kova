@@ -4,7 +4,9 @@ import state
 import snapshot_forms
 import hir_kir
 import kir_lines
+import std.bytes.{Bytes}
 import std.collections.{Vec}
+import std.mem.{ArenaMgr}
 
 const KIR_VERIFY_FINAL: i64 = 0
 const KIR_VERIFY_CLOSURES: i64 = 1
@@ -674,7 +676,7 @@ fn kir_verify_failure(line: KirVerifyLine, message: String) -> KirVerification {
     return KirVerification { valid: false, file: line.file, line: line.line, column: line.column, message: message }
 }
 
-fn kir_strip_locations(text: String) -> String {
+fn kir_strip_locations_impl(text: String) -> String {
     let out = buf_new()
     let mut start = 0
     let mut end = 0
@@ -692,18 +694,64 @@ fn kir_strip_locations(text: String) -> String {
     return buf_as_str(out)
 }
 
+fn kir_strip_locations(text: String) -> String {
+    let scratch = ArenaMgr.create(9223372036854775807)
+    let encoded = with (mem: scratch) {
+        Bytes.owned_from_str(kir_strip_locations_impl(text))
+    }
+    scratch.destroy()
+    let copy = encoded catch { return text }
+    defer copy.destroy()
+    return copy.to_str() catch { return text }
+}
+
+fn kir_verify_copy_out(valid: bool, file_bytes: Result[Bytes, String], line: i64, column: i64,
+                       message_bytes: Result[Bytes, String], fallback: String) -> KirVerification {
+    let file = match file_bytes {
+        Ok(copy) => {
+            defer copy.destroy()
+            copy.to_str() catch { fallback }
+        },
+        Err(_) => fallback,
+    }
+    let message = match message_bytes {
+        Ok(copy) => {
+            defer copy.destroy()
+            copy.to_str() catch { "" }
+        },
+        Err(_) => "",
+    }
+    return KirVerification { valid: valid, file: file, line: line, column: column, message: message }
+}
+
 fn kir_verify(text: String, fallback: String) -> KirVerification {
     return kir_verify_stage(text, fallback, KIR_VERIFY_FINAL)
 }
 
 fn kir_verify_stage(text: String, fallback: String, stage: i64) -> KirVerification {
-    let forms = Vec[String].new()
-    defer forms.destroy()
-    kir_append_lines(forms, text, false)
-    return kir_verify_lines(forms, fallback, stage)
+    let scratch = ArenaMgr.create(9223372036854775807)
+    let (valid, file_bytes, line, column, message_bytes) = with (mem: scratch) {
+        let forms = Vec[String].new()
+        defer forms.destroy()
+        kir_append_lines(forms, text, false)
+        let res = kir_verify_lines_impl(forms, fallback, stage)
+        (res.valid, Bytes.owned_from_str(res.file), res.line, res.column, Bytes.owned_from_str(res.message))
+    }
+    scratch.destroy()
+    return kir_verify_copy_out(valid, file_bytes, line, column, message_bytes, fallback)
 }
 
 fn kir_verify_lines(forms: Vec[String], fallback: String, stage: i64) -> KirVerification {
+    let scratch = ArenaMgr.create(9223372036854775807)
+    let (valid, file_bytes, line, column, message_bytes) = with (mem: scratch) {
+        let res = kir_verify_lines_impl(forms, fallback, stage)
+        (res.valid, Bytes.owned_from_str(res.file), res.line, res.column, Bytes.owned_from_str(res.message))
+    }
+    scratch.destroy()
+    return kir_verify_copy_out(valid, file_bytes, line, column, message_bytes, fallback)
+}
+
+fn kir_verify_lines_impl(forms: Vec[String], fallback: String, stage: i64) -> KirVerification {
     let lines = Vec[KirVerifyLine].new()
     defer lines.destroy()
     let files = sym_index_new()
