@@ -141,6 +141,36 @@ def test_overlapping_mutable_arguments(kova):
     assert any("overlap" in diagnostic["message"].lower() for diagnostic in diagnostics), diagnostics
 
 
+@pytest.mark.parametrize("arguments", ["mut p.count, mut q.count", "mut p.count, mut q.other"])
+def test_aliased_reference_arguments(kova, arguments):
+    source = kova.source("reference_overlap.keel", """struct Pair { count: i64, other: i64 }
+fn invoke(mut p: ref mut Pair, callback: fn(mut i64, mut i64) -> i64) -> i64 {
+    let mut q = p
+    return callback(""" + arguments + """)
+}
+""")
+    assert any(d["code"] == "E0943" for d in kova.diagnostics(source))
+
+
+def test_disjoint_reference_fields(kova):
+    source = kova.source("reference_fields.keel", """struct Pair { count: i64, other: i64 }
+fn invoke(mut p: ref mut Pair, callback: fn(mut i64, mut i64) -> i64) -> i64 {
+    return callback(mut p.count, mut p.other)
+}
+""")
+    kova.run("check", source)
+
+
+def test_aliased_nested_reference_arguments(kova):
+    source = kova.source("nested_reference_overlap.keel", """struct Item { count: i64 }
+struct Pair { left: ref mut Item, right: ref mut Item }
+fn invoke(mut pair: Pair, callback: fn(mut i64, mut i64) -> i64) -> i64 {
+    return callback(mut pair.left.count, mut pair.right.count)
+}
+""")
+    assert any(d["code"] == "E0943" for d in kova.diagnostics(source))
+
+
 def assert_mutable_argument_lowering(kova, source, entity, count):
     ir = kova.run("build", source, "--emit-llvm", "--opt=0", "-o", "scoped").stdout.decode()
     callbacks = re.findall(r"^define [^\n]*\$closure\.[^\n]*\n.*?^}", ir, re.MULTILINE | re.DOTALL)
