@@ -40,7 +40,15 @@ if(KOVA_AUTO_BOOTSTRAP_CACHE AND NOT KOVA_STATIC_TOOLCHAIN AND NOT CMAKE_CROSSCO
                 execute_process(COMMAND "${CMAKE_COMMAND}" -E env
                     "KEEL_INSTALLED_ROOT=${CMAKE_CURRENT_SOURCE_DIR}" "KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}"
                     "KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std" "KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
-                    "${_keel_local_bootstrap_cache_file}" check "${CMAKE_CURRENT_SOURCE_DIR}/runtime/sync/wait_core.kova"
+                    "${_keel_local_bootstrap_cache_file}" check --syntax-only "${CMAKE_CURRENT_SOURCE_DIR}/compiler/kova_s1.kova"
+                    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+                    RESULT_VARIABLE _keel_probe_result OUTPUT_QUIET ERROR_QUIET TIMEOUT 15)
+            endif()
+            if(_keel_probe_result STREQUAL "0" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/runtime/sync/wait_core_exports.kova")
+                execute_process(COMMAND "${CMAKE_COMMAND}" -E env
+                    "KEEL_INSTALLED_ROOT=${CMAKE_CURRENT_SOURCE_DIR}" "KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}"
+                    "KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std" "KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+                    "${_keel_local_bootstrap_cache_file}" check "${CMAKE_CURRENT_SOURCE_DIR}/runtime/sync/wait_core_exports.kova"
                     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
                     RESULT_VARIABLE _keel_probe_result OUTPUT_QUIET ERROR_QUIET TIMEOUT 10)
             endif()

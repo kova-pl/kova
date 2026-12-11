@@ -24,13 +24,28 @@ include("{MODULE}")
 option(KEEL_BOOTSTRAP_FROM_SEED "seed" ON)
 file(WRITE "${{CMAKE_BINARY_DIR}}/result" "${{KEEL_BOOTSTRAP_FROM_SEED}}|${{KOVA_BOOTSTRAP}}")
 ''')
+        (self.root / 'runtime/sync').mkdir(parents=True)
+        (self.root / 'runtime/sync/wait_core_exports.kova').touch()
         self.env = os.environ.copy()
         self.env.pop('CI', None)
         self.env.pop('KOVA_LOCAL_BOOTSTRAP_CACHE', None)
         self.candidate = self.root / 'candidate'
 
-    def mock(self, compatible=True):
-        self.candidate.write_text('#!/bin/sh\nif [ "$1" = --version ]; then exit 0; fi\nexit %d\n' % (0 if compatible else 1))
+    def mock(self, compatible=True, runtime_compatible=True):
+        self.candidate.write_text(f'''#!/bin/sh
+if [ "$1" = --version ]; then exit 0; fi
+[ "$KEEL_INSTALLED_ROOT" = "{self.root}" ] || exit 2
+[ "$KEEL_SOURCE_ROOT" = "{self.root}" ] || exit 2
+[ "$KOVA_STD_DIR" = "{self.root}/std" ] || exit 2
+[ "$KEEL_STD_DIR" = "{self.root}/std" ] || exit 2
+if [ "$1" = check ] && [ "$2" = --syntax-only ] && [ "$3" = "{self.root}/compiler/kova_s1.kova" ] && [ "$#" -eq 3 ]; then
+    exit {0 if compatible else 1}
+fi
+if [ "$1" = check ] && [ "$2" = "{self.root}/runtime/sync/wait_core_exports.kova" ] && [ "$#" -eq 2 ]; then
+    exit {0 if runtime_compatible else 1}
+fi
+exit 2
+''')
         self.candidate.chmod(0o755)
 
     def configure(self, *flags, env=None):
@@ -47,12 +62,29 @@ file(WRITE "${{CMAKE_BINARY_DIR}}/result" "${{KEEL_BOOTSTRAP_FROM_SEED}}|${{KOVA
         output, result = self.configure()
         self.assertIn('cache HIT', output)
         self.assertEqual(result, f'OFF|{self.candidate}')
+        cache = (self.root / 'build0/CMakeCache.txt').read_text()
+        self.assertNotIn('KEEL_BOOTSTRAP_FROM_SEED:BOOL=', cache)
+        self.assertNotIn('KOVA_BOOTSTRAP:', cache)
+        self.assertNotIn('KOVA_PREBUILT_COMPILER:', cache)
 
     def test_incompatible(self):
         self.mock(False)
         output, result = self.configure()
         self.assertIn('probe failed', output)
         self.assertEqual(result, 'ON|')
+
+    def test_incompatible_runtime(self):
+        self.mock(runtime_compatible=False)
+        output, result = self.configure()
+        self.assertIn('probe failed', output)
+        self.assertEqual(result, 'ON|')
+
+    def test_missing_runtime_root_skips_runtime_probe(self):
+        (self.root / 'runtime/sync/wait_core_exports.kova').unlink()
+        self.mock(runtime_compatible=False)
+        output, result = self.configure()
+        self.assertIn('cache HIT', output)
+        self.assertEqual(result, f'OFF|{self.candidate}')
 
     def test_missing(self):
         output, result = self.configure()
