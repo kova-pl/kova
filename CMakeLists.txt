@@ -19,6 +19,7 @@ option(KOVA_STATIC_TOOLCHAIN
     OFF)
 option(KOVA_STATIC_DIST "Build with the static distribution toolchain" OFF)
 option(KOVA_RT_PURE_TYPES "Use Kova implementations of native runtime data structures" OFF)
+option(KOVA_RT_PURE_CAUSAL "Use Kova task causal slots in the native runtime" OFF)
 if(KOVA_STATIC_DIST)
     set(KOVA_STATIC_TOOLCHAIN ON)
 endif()
@@ -658,6 +659,10 @@ if(KOVA_RT_PURE_TYPES)
     set_property(SOURCE runtime/native/rt_types_legacy.c APPEND PROPERTY COMPILE_DEFINITIONS
         ${_kova_legacy_json_definitions})
 endif()
+if(KOVA_RT_PURE_CAUSAL AND (KEEL_PREBUILT_RUNTIME_DIR OR _keel_compiler_only OR
+                          NOT CMAKE_SYSTEM_NAME MATCHES "^(Darwin|Linux|Windows)$"))
+    message(FATAL_ERROR "KOVA_RT_PURE_CAUSAL requires a source native runtime")
+endif()
 
 # Use a target-capable Clang independently of the host C/C++ compiler.
 find_program(KEEL_WASM_CLANG NAMES clang clang-23 HINTS "${LLVM_TOOLS_BINARY_DIR}")
@@ -861,6 +866,10 @@ add_library(keel_rt_sys_objects OBJECT
     ${_keel_wasm_crypto_sources}
     runtime/native/rt_debug.c
 )
+if(KOVA_RT_PURE_CAUSAL)
+    target_compile_definitions(keel_rt_core_objects PRIVATE KOVA_RT_PURE_CAUSAL)
+    target_compile_definitions(keel_rt_sys_objects PRIVATE KOVA_RT_PURE_CAUSAL)
+endif()
 if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_sources(keel_rt_sys_objects PRIVATE runtime/native/rt_bench_native.c runtime/native/rt_bench_profile.c)
 endif()
@@ -1601,17 +1610,25 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
     # inputs also satisfy COFF's eager resolution in the LLVM worker.
     add_library(keel_seed_wait_stubs OBJECT bootstrap/seed_wait_stubs.c)
     target_include_directories(keel_seed_wait_stubs PRIVATE runtime/abi/include)
+    set(_keel_seed_causal_inputs)
+    if(KOVA_RT_PURE_CAUSAL AND NOT KEEL_PREBUILT_RUNTIME_DIR)
+        add_library(keel_seed_causal_stubs OBJECT bootstrap/seed_causal_stubs.c)
+        target_include_directories(keel_seed_causal_stubs PRIVATE runtime/abi/include runtime/native)
+        set(_keel_seed_causal_inputs "$<TARGET_OBJECTS:keel_seed_causal_stubs>")
+    endif()
     if(NOT _keel_runtime_compiler STREQUAL _keel_stage1_exe)
         # The portable seed imports the capability ABI before it can emit the Kova core.
         add_library(keel_bootstrap_wait_core STATIC
             $<TARGET_OBJECTS:keel_seed_wait_stubs>
+            ${_keel_seed_causal_inputs}
             bootstrap/seed_core_compat.c
             bootstrap/seed_sim_stubs.c
             ${_kova_seed_type_sources})
         target_include_directories(keel_bootstrap_wait_core PRIVATE runtime/abi/include)
         target_compile_options(keel_bootstrap_wait_core PRIVATE ${_keel_rt_atomic_flags})
     endif()
-    add_executable(kova-seed-boot bootstrap/boot_from_kir.c $<TARGET_OBJECTS:keel_seed_wait_stubs>)
+    add_executable(kova-seed-boot bootstrap/boot_from_kir.c $<TARGET_OBJECTS:keel_seed_wait_stubs>
+        ${_keel_seed_causal_inputs})
     target_link_libraries(kova-seed-boot PRIVATE ${_keel_static_tls_target} keel_llvm_bridge keel_rt)
     if(WIN32)
         # COFF bootstrap extracts only the two UDS compatibility functions.
@@ -2111,6 +2128,9 @@ foreach(piece IN LISTS _kova_rt_subsystem_candidates)
 endforeach()
 list(REMOVE_DUPLICATES _kova_rt_subsystem_roots)
 list(APPEND _kova_rt_subsystem_roots ${_kova_native_core_roots})
+if(KOVA_RT_PURE_CAUSAL)
+    list(APPEND _kova_rt_subsystem_roots "${CMAKE_CURRENT_SOURCE_DIR}/runtime/err/task_causal.kova")
+endif()
 if(KOVA_RT_PURE_TYPES)
     list(APPEND _kova_rt_subsystem_roots
         "${_kova_native_retry_counter}" "${_kova_pure_collections}" "${_kova_pure_bytes}" "${_kova_pure_json}")
@@ -2159,6 +2179,9 @@ if(KOVA_RT_PURE_TYPES)
     string(APPEND _kova_rt_inputs "${_kova_rt_types_cache_option}\n")
 endif()
 string(APPEND _kova_rt_inputs "native-core=kova\n")
+if(KOVA_RT_PURE_CAUSAL)
+    string(APPEND _kova_rt_inputs "KOVA_RT_PURE_CAUSAL=ON\n")
+endif()
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_kova_rt_sources})
 foreach(source IN LISTS _kova_rt_sources)
     file(RELATIVE_PATH relative "${CMAKE_CURRENT_SOURCE_DIR}" "${source}")
@@ -2247,6 +2270,7 @@ elseif(_keel_development_config AND NOT KEEL_PREBUILT_RUNTIME_DIR AND _keel_llvm
                 ${_kova_rt_producer} ${KEEL_PREBUILT_LLVM_BRIDGE} "${CMAKE_CURRENT_LIST_FILE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/boot_from_kir.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_wait_stubs.c"
+                "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_causal_stubs.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_core_compat.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_sim_stubs.c"
                 ${_keel_seed_context_source}
@@ -2255,6 +2279,7 @@ elseif(_keel_development_config AND NOT KEEL_PREBUILT_RUNTIME_DIR AND _keel_llvm
             OPTIONS "${PROJECT_VERSION}" "${_kova_rt_producer_kind}" "${_keel_llvm-bridge_cache_key}"
                 "${KEEL_CACHE_STAGE1_OBJECTS}" "${KOVA_BOOTSTRAP_CGU_COUNT}"
                 ${_kova_rt_types_cache_option}
+                "KOVA_RT_PURE_CAUSAL=${KOVA_RT_PURE_CAUSAL}"
                 ${_kova_rt_sync_opt} ${_kova_rt_target_args})
         if(_keel_runtime-core_cache_hit)
             set(_kova_rt_cached TRUE)
@@ -2283,6 +2308,10 @@ else()
         if(piece_name STREQUAL "sync_wait_core_exports" OR piece_name STREQUAL "sync_c_abi_exports")
             set(runtime_opt ${_kova_rt_sync_opt})
         endif()
+        set(runtime_target_args ${_kova_rt_target_args})
+        if(piece_name STREQUAL "err_task_causal" AND APPLE AND NOT KOVA_RT_PURE_TYPES)
+            list(TRANSFORM runtime_target_args REPLACE "-apple-macosx" "-macos-macosx")
+        endif()
         set(object "${CMAKE_CURRENT_BINARY_DIR}/kova_rt/${piece_name}${CMAKE_C_OUTPUT_EXTENSION}")
         set(source_deps ${_kova_rt_sources} "${_kova_rt_source_manifest}" "${_keel_runtime-core_cache_manifest}")
         set(rewrite)
@@ -2295,7 +2324,7 @@ else()
         add_custom_command(OUTPUT "${object}"
             COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/kova_rt"
             COMMAND ${_keel_stage1_bootstrap_env} "${_keel_runtime_compiler}" build "${piece}"
-                    --emit-obj --export-only ${runtime_opt} ${_kova_rt_target_args} -o "${object}" ${depfile_arg}
+                    --emit-obj --export-only ${runtime_opt} ${runtime_target_args} -o "${object}" ${depfile_arg}
             ${rewrite}
             DEPENDS "${_keel_runtime_compiler}" "${_keel_backend_rsp}" ${_keel_prebuilt_backend_inputs}
                 ${_keel_stage1_dll} ${source_deps}
@@ -2787,6 +2816,7 @@ foreach(_fixture IN ITEMS
     rt_sync_mutex_sem_channel
     sync_guard_short_circuit
     rt_wait_core_races
+    obs_causal_task_slot_p0
     rt_io_sys_poller_token
     rt_io_reactor_linux
     rt_io_reactor_orphan_sched
@@ -3188,6 +3218,9 @@ if(KEEL_NATIVE_SANITIZER_TESTS)
     endif()
     target_include_directories(keel_rt_native_sanitizers PUBLIC runtime/abi/include)
     target_compile_definitions(keel_rt_native_sanitizers PRIVATE KEEL_ASAN_FIBERS=1)
+    if(KOVA_RT_PURE_CAUSAL)
+        target_compile_definitions(keel_rt_native_sanitizers PRIVATE KOVA_RT_PURE_CAUSAL)
+    endif()
     target_compile_options(keel_rt_native_sanitizers PUBLIC
         -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -fexceptions)
     target_link_options(keel_rt_native_sanitizers INTERFACE -fsanitize=address,undefined)

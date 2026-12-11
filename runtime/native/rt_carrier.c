@@ -333,6 +333,13 @@ static KEEL_THREAD_LOCAL keel_task_envelope_64b_t thread_envelope;
 static KEEL_THREAD_LOCAL keel_task_envelope_64b_t* active_envelope;
 static keel_exec_rec_t* thread_root(void);
 
+#if defined(KOVA_RT_PURE_CAUSAL)
+/* Fixed storage for the Kova occurrence allocator. */
+static _Alignas(8) uint64_t kova_causal_next_occurrence = 1;
+
+uint64_t* kova_causal_counter_address(void) { return &kova_causal_next_occurrence; }
+#endif
+
 #if defined(__linux__)
 /* Standalone flight recorder clients can link the carrier without stackless tasks. */
 #pragma weak keel_stackless_causal_slot

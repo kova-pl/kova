@@ -1,0 +1,345 @@
+// Causal history follows a logical task across carriers. Unmanaged threads
+// own a fallback slot until their TLS destructor runs.
+package runtime.err.task_causal
+
+import rt.atomic.{atomic_fetch_add_u64}
+
+@repr(.c)
+struct KovaFailureCause {
+    occurrence_id: u64,
+    root_occurrence_id: u64,
+    cause_tag: u64,
+    site_id: u32,
+}
+
+@repr(.c)
+struct KovaTaskCausalSlot {
+    failure: KovaFailureCause,
+    related_occurrence_id: u64,
+    retry_root: u64,
+    breadcrumb_occurrences: [4]u64,
+    sites: [4]u32,
+    cursor: u32,
+    count: u32,
+    start_next: bool,
+    explicit_origin_pending: bool,
+    admissions: usize,
+}
+
+@repr(.c)
+struct KovaTaskAdmission {
+    next: usize,
+    breaker_id: i64,
+    watermark: u64,
+}
+
+@no_suspend
+extern "C" fn keel_carrier_causal_slot() -> *mut KovaTaskCausalSlot
+
+@no_suspend
+extern "C" fn kova_causal_counter_address() -> *mut u64
+
+@no_suspend
+extern "C" fn calloc(count: usize, size: usize) -> usize
+
+@no_suspend
+extern "C" fn malloc(size: usize) -> usize
+
+@no_suspend
+extern "C" fn free(address: usize)
+
+@no_suspend
+extern "C" fn abort()
+
+@cfg(target_os: "linux")
+@no_suspend
+extern "C" fn kova_obs_publish_causal_site(site_id: u32, slot: *const KovaTaskCausalSlot)
+
+@thread_local(dtor: kova_causal_destroy_thread_slot)
+let mut kova_causal_thread_slot: usize = 0
+
+@no_suspend
+@io
+fn kova_causal_destroy_thread_slot(cell: *mut usize) {
+    unsafe {
+        let address = *cell
+        *cell = 0
+        if address != 0 {
+            kova_causal_clear_admissions(ptr.from_addr[*mut KovaTaskCausalSlot](address))
+            free(address)
+        }
+    }
+}
+
+@no_suspend
+@io
+fn kova_causal_slot(create: bool) -> *mut KovaTaskCausalSlot {
+    let task = unsafe { keel_carrier_causal_slot() }
+    if builtin.addr(task) != 0 { return task }
+    if kova_causal_thread_slot == 0 && create {
+        let address = unsafe { calloc(1, builtin.lossy_to[usize](sizeof[KovaTaskCausalSlot]())) }
+        if address == 0 { unsafe { abort() } }
+        kova_causal_thread_slot = address
+    }
+    return unsafe { ptr.from_addr[*mut KovaTaskCausalSlot](kova_causal_thread_slot) }
+}
+
+@no_suspend
+@io
+@export("keel_task_causal_admit")
+fn kova_causal_admit(breaker_id: i64) -> u64 {
+    let slot = kova_causal_slot(false)
+    if builtin.addr(slot) == 0 { return 0 }
+    unsafe {
+        let mut state = *slot
+        let watermark = state.failure.occurrence_id
+        if watermark == 0 { return 0 }
+        let address = malloc(builtin.lossy_to[usize](sizeof[KovaTaskAdmission]()))
+        if address == 0 { abort() }
+        let admission = ptr.from_addr[*mut KovaTaskAdmission](address)
+        *admission = KovaTaskAdmission { next: state.admissions, breaker_id: breaker_id, watermark: watermark }
+        state.admissions = address
+        *slot = state
+        return watermark
+    }
+}
+
+@no_suspend
+@io
+@export("keel_task_causal_take_admission")
+fn kova_causal_take_admission(breaker_id: i64) -> u64 {
+    let slot = kova_causal_slot(false)
+    if builtin.addr(slot) == 0 { return 0 }
+    unsafe {
+        let mut state = *slot
+        let mut address = state.admissions
+        let mut prior: usize = 0
+        while address != 0 {
+            let entry = *ptr.from_addr[*const KovaTaskAdmission](address)
+            if entry.breaker_id == breaker_id {
+                if prior == 0 {
+                    state.admissions = entry.next
+                    *slot = state
+                } else {
+                    // The link is the first field of the intrusive record.
+                    let link = ptr.from_addr[*mut usize](prior)
+                    *link = entry.next
+                }
+                free(address)
+                return entry.watermark
+            }
+            prior = address
+            address = entry.next
+        }
+        return 0
+    }
+}
+
+@no_suspend
+@io
+@export("keel_task_causal_test_admission_count")
+fn kova_causal_admission_count() -> u64 {
+    let slot = kova_causal_slot(false)
+    if builtin.addr(slot) == 0 { return 0 }
+    unsafe {
+        let mut address = (*slot).admissions
+        let mut count: u64 = 0
+        while address != 0 {
+            address = (*ptr.from_addr[*const KovaTaskAdmission](address)).next
+            count += 1
+        }
+        return count
+    }
+}
+
+@no_suspend
+@io
+@export("keel_task_causal_clear_admissions")
+fn kova_causal_clear_admissions(slot: *mut KovaTaskCausalSlot) {
+    unsafe {
+        let mut state = *slot
+        let mut address = state.admissions
+        state.admissions = 0
+        *slot = state
+        while address != 0 {
+            let next = (*ptr.from_addr[*const KovaTaskAdmission](address)).next
+            free(address)
+            address = next
+        }
+    }
+}
+
+@no_suspend
+@io
+@export("keel_task_causal_current")
+fn kova_causal_current() -> *const KovaFailureCause {
+    return unsafe { builtin.ptr_cast[*const KovaFailureCause](kova_causal_slot(true)) }
+}
+
+@no_suspend
+@io
+@export("keel_task_causal_related_occurrence")
+fn kova_causal_related_occurrence() -> u64 {
+    return unsafe { (*kova_causal_slot(true)).related_occurrence_id }
+}
+
+// Explicit retry boundaries start a new chain and keep the breadcrumb ring.
+@no_suspend
+@io
+@export("keel_task_causal_prepare")
+fn kova_causal_prepare(root: u64) {
+    let slot = kova_causal_slot(true)
+    unsafe {
+        let mut state = *slot
+        state.retry_root = root
+        state.start_next = true
+        *slot = state
+    }
+}
+
+@no_suspend
+@io
+@export("keel_task_causal_retry_enter")
+fn kova_causal_retry_enter() -> u64 {
+    let slot = kova_causal_slot(true)
+    unsafe {
+        let mut state = *slot
+        state.start_next = true
+        *slot = state
+        return state.retry_root
+    }
+}
+
+@no_suspend
+@io
+@export("keel_task_causal_retry_leave")
+fn kova_causal_retry_leave(enclosing_root: u64, succeeded: bool) {
+    let slot = kova_causal_slot(true)
+    unsafe {
+        let mut state = *slot
+        state.retry_root = enclosing_root
+        state.start_next = succeeded
+        state.explicit_origin_pending = false
+        *slot = state
+    }
+}
+
+@no_suspend
+@io
+fn kova_causal_start(mut state: KovaTaskCausalSlot, site_id: u32, cause_tag: u64, related: u64) -> KovaTaskCausalSlot {
+    let counter = unsafe { kova_causal_counter_address() }
+    let id = atomic_fetch_add_u64(builtin.addr(counter), 1)
+    let root = if state.retry_root != 0 { state.retry_root } else { related }
+    state.failure = KovaFailureCause {
+        occurrence_id: id,
+        root_occurrence_id: if root != 0 { root } else { id },
+        cause_tag: cause_tag,
+        site_id: site_id,
+    }
+    state.related_occurrence_id = related
+    state.start_next = false
+    return state
+}
+
+@no_suspend
+@io
+@export("keel_task_causal_note_site")
+fn kova_causal_note_site(site_id: u32) -> *const KovaTaskCausalSlot {
+    let slot = kova_causal_slot(true)
+    unsafe {
+        let mut state = *slot
+        if state.start_next || state.failure.occurrence_id == 0 {
+            state = kova_causal_start(state, site_id, 0, 0)
+        }
+        state.explicit_origin_pending = false
+        let index = builtin.to[i64](state.cursor & 3)
+        state.cursor = state.cursor.wrapping_add(1)
+        state.sites[index] = site_id
+        state.breadcrumb_occurrences[index] = state.failure.occurrence_id
+        if state.count < 4 { state.count += 1 }
+        *slot = state
+        return builtin.ptr_cast[*const KovaTaskCausalSlot](slot)
+    }
+}
+
+@cfg(target_os: "linux")
+@no_suspend
+@io
+fn kova_causal_publish(site_id: u32, slot: *const KovaTaskCausalSlot) {
+    unsafe { kova_obs_publish_causal_site(site_id, slot) }
+}
+
+@cfg(target_os: "macos")
+@no_suspend
+fn kova_causal_publish(_site_id: u32, _slot: *const KovaTaskCausalSlot) {}
+
+@cfg(target_os: "windows")
+@no_suspend
+fn kova_causal_publish(_site_id: u32, _slot: *const KovaTaskCausalSlot) {}
+
+@no_suspend
+@io
+@export("keel_obs_record_err_propagation")
+fn kova_causal_propagation(site_id: u32) {
+    kova_causal_publish(site_id, kova_causal_note_site(site_id))
+}
+
+@no_suspend
+@io
+@export("keel_obs_record_err_origin")
+fn kova_causal_origin(site_id: u32) {
+    let slot = kova_causal_slot(true)
+    let state = unsafe { *slot }
+    // A manually labeled failure can supply the origin of the next Err once.
+    if !state.explicit_origin_pending || state.start_next {
+        unsafe { *slot = kova_causal_start(state, site_id, 0, 0) }
+    }
+    kova_causal_propagation(site_id)
+}
+
+@no_suspend
+@io
+@export("keel_task_causal_fail")
+fn kova_causal_fail(site_id: u32, cause_tag: u64, related: u64) -> u64 {
+    let slot = kova_causal_slot(true)
+    unsafe { *slot = kova_causal_start(*slot, site_id, cause_tag, related) }
+    kova_causal_propagation(site_id)
+    unsafe {
+        let mut state = *slot
+        state.explicit_origin_pending = true
+        *slot = state
+        return state.failure.occurrence_id
+    }
+}
+
+@no_suspend
+@io
+@export("keel_task_causal_ensure_failure")
+fn kova_causal_ensure_failure(site_id: u32, cause_tag: u64) -> u64 {
+    let slot = kova_causal_slot(true)
+    let state = unsafe { *slot }
+    if state.start_next || state.failure.occurrence_id == 0 {
+        let _ = kova_causal_fail(site_id, cause_tag, 0)
+    }
+    return unsafe { (*slot).failure.root_occurrence_id }
+}
+
+@no_suspend
+@io
+@export("keel_obs_err_breadcrumb_at")
+fn kova_causal_breadcrumb_site(age: u32) -> u32 {
+    let state = unsafe { *kova_causal_slot(true) }
+    if age >= state.count { return 0 }
+    let index = builtin.to[i64](state.cursor.wrapping_sub(1).wrapping_sub(age) & 3)
+    return state.sites[index]
+}
+
+@no_suspend
+@io
+@export("keel_task_causal_breadcrumb_occurrence_at")
+fn kova_causal_breadcrumb_occurrence(age: u32) -> u64 {
+    let state = unsafe { *kova_causal_slot(true) }
+    if age >= state.count { return 0 }
+    let index = builtin.to[i64](state.cursor.wrapping_sub(1).wrapping_sub(age) & 3)
+    return state.breadcrumb_occurrences[index]
+}

@@ -16,7 +16,7 @@
 #include "rt_alloc_alignment.h"
 #include "rt_causal_internal.h"
 
-#if !defined(__wasm__) && !defined(KEEL_WASM_MINIMAL)
+#if !defined(__wasm__) && !defined(KEEL_WASM_MINIMAL) && !defined(KOVA_RT_PURE_CAUSAL)
 #if defined(__linux__)
 #include "flight_recorder.h"
 #endif
