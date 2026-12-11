@@ -17,7 +17,6 @@ EXISTING_EXCEPTIONS = {
     ("compress/bounded_stream/gzip_stream.keel", "GzipReader"),
     ("compress/bounded_stream/gzip_stream.keel", "GzipWriter"),
     ("crypto/crypto.keel", "SecretBytes"),
-    ("fs/fs.keel", "File"),
     ("fs/fs.keel", "ScopedTempFile"),
     ("mem/mem.keel", "FrozenIsland"),
     ("mem/mem.keel", "MutIsland"),

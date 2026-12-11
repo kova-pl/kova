@@ -2,8 +2,12 @@ import std.collections.{BitSet, Deque, HashMap, HashSet, MaxHeap, MinHeap, Prior
 import std.collections.btree.{BTreeMap, BTreeSet}
 import std.collections.lru.{LruCache}
 import std.collections.ring_buf.{RingBuf}
+import std.bytes.{Bytes}
 import std.fmt.{fmt_i64}
-import std.task.{monotonic_now_ns}
+import std.fs.{File, FsErr, OsFs}
+import std.fs.capability.{OpenOptions}
+import std.io.{IoErr, Writer}
+import std.task.{TaskMgr, monotonic_now_ns}
 
 extern "C" fn keel_rt_audit_alloc_total() -> i64
 
@@ -200,12 +204,61 @@ fn check_collection_constructors() -> void {
     assert(set.insert(1))
 }
 
+fn write_file(path: String, fs: OsFs) -> Result[void, FsErr] {
+    let mut file = try File.open(fs, path, OpenOptions.create_new())
+    defer (move file).destroy()
+    let data = Bytes.owned_from_str("abcdef") catch { return Err(FsErr.Other) }
+    defer data.destroy()
+    let count = file.write_bytes(data) catch { return Err(FsErr.Other) }
+    assert_eq(count, 6)
+    file.flush() catch { return Err(FsErr.Other) }
+    return Ok(void)
+}
+
+fn check_file_destroy() -> Result[void, FsErr] {
+    let fs = try OsFs.open(".")
+    defer fs.destroy()
+    let directory = try fs.temp_dir()
+    let path = directory + "/a0-file"
+    defer {
+        fs.remove(path) catch {}
+        fs.remove(directory) catch {}
+    }
+    try write_file(path, fs)
+
+    let manager = TaskMgr.new(1)
+    defer manager.destroy()
+    let permit = manager.try_spawn_permit[File]() catch { return Err(FsErr.Other) }
+    let file = File.open(fs, path, OpenOptions.read_only()) catch error {
+        permit.destroy()
+        return Err(error)
+    }
+    permit.spawn_with_permit(move || {
+        defer (move file).destroy()
+        let data = Bytes.owned_with_capacity(6) catch { assert(false); return }
+        defer data.destroy()
+        assert_eq(file.read_into(data, 0) catch { -1 }, 0)
+        assert_eq(file.read_into(data, 4) catch { -1 }, 4)
+        assert_eq(file.read_into(data, 4) catch { -1 }, 2)
+        assert_eq(file.read_into(data, 4) catch { -1 }, 0)
+        assert_eq(data.len(), 6)
+        assert_eq(data.at(0) ?? 0, 97)
+        assert_eq(data.at(5) ?? 0, 102)
+        let invalid = file.read_into(data, -1)
+        assert(match invalid { Err(IoErr.InvalidInput) => true, _ => false })
+    })
+    assert(manager.join(0))
+    assert_eq(manager.completed(), 1)
+    return Ok(void)
+}
+
 fn main() -> i64 {
     check_map_order()
     check_map_reserved()
     check_map_front_removals()
     check_collection_cleanup()
     check_collection_constructors()
+    check_file_destroy() catch { assert_msg(false, "file round trip") }
     println("stdlib P0-3 A0 baseline PASS")
     return 0
 }

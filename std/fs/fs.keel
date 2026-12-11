@@ -2,10 +2,11 @@
 
 package std.fs
 
-import std.bytes.{Bytes}
+import std.bytes.{ByteBuffer, Bytes}
 import std.fs.capability.{DirEntry, FileKind, Metadata, OpenOptions, ReadDir, ReadDirBuilder}
 import std.internal.opaque.{OpaqueHandle}
 import std.internal.rt
+import std.io.{IoErr, Reader, Writer}
 
 extern "C" fn keel_fs_os_open(root: String) -> i64
 extern "C" fn keel_fs_os_mkdir_all(fs: i64, path: String) -> i64
@@ -271,7 +272,7 @@ impl File {
     fn read_offset(self, offset: i64, max_bytes: i64) -> Result[Bytes, FsErr] {
         if max_bytes < 0 { return Err(FsErr.LimitExceeded) }
         // Match the maximum single native transfer size.
-        let capacity = if max_bytes < 1073741824 { max_bytes } else { 1073741824 }
+        let capacity = file_read_capacity(max_bytes)
         let buffer = Bytes.owned_with_capacity(capacity) catch { return Err(FsErr.Other) }
         let count = unsafe {
             keel_fs_stream_read(self.handle.raw(), offset, capacity, buffer.runtime_handle())
@@ -282,6 +283,25 @@ impl File {
         }
         buffer.set_len(count)
         return Ok(buffer)
+    }
+
+    /// Append up to max_bytes from the sequential cursor into dst.
+    pub fn read_into(self, dst: ByteBuffer, max_bytes: i64) -> Result[i64, IoErr] {
+        if max_bytes < 0 { return Err(IoErr.InvalidInput) }
+        if max_bytes == 0 { return Ok(0) }
+        let capacity = file_read_capacity(max_bytes)
+        dst.reserve(capacity) catch { return Err(IoErr.Other) }
+        if dst.len() != 0 {
+            // The native read writes at the start of a buffer. Preserve existing bytes.
+            let chunk = self.read_offset(-1, capacity) catch error { return Err(file_io_error(error)) }
+            defer chunk.destroy()
+            dst.append_bytes(chunk) catch { return Err(IoErr.Other) }
+            return Ok(chunk.len())
+        }
+        let count = unsafe { keel_fs_stream_read(self.handle.raw(), -1, capacity, dst.runtime_handle()) }
+        if count < 0 { return Err(file_io_error(fs_error(-count))) }
+        dst.set_len(count)
+        return Ok(count)
     }
 
     // Writes at the current cursor, or at EOF when opened with append.
@@ -354,11 +374,43 @@ impl File {
         return Ok(builder.finish())
     }
 
+    /// Close the file, discarding any OS error.
+    pub fn destroy(move self) -> void {
+        (move self).close() catch {}
+    }
+
     // Consumes the handle even when the OS reports an error during close.
     pub fn close(move self) -> Result[void, FsErr] {
         let File { handle: handle } = move self
         return fs_result(-(unsafe { keel_fs_stream_close(handle.raw()) }))
     }
+}
+
+fn file_read_capacity(max_bytes: i64) -> i64 {
+    return if max_bytes < 1073741824 { max_bytes } else { 1073741824 }
+}
+
+fn file_io_error(error: FsErr) -> IoErr {
+    return match error {
+        FsErr.Closed => IoErr.Closed,
+        FsErr.InvalidOptions => IoErr.InvalidInput,
+        _ => IoErr.Other,
+    }
+}
+
+impl Reader for File {
+    pub fn read(mut self, dst: ByteBuffer, max_bytes: i64) -> Result[i64, IoErr] {
+        return self.read_into(dst, max_bytes)
+    }
+}
+
+impl Writer for File {
+    pub fn write_bytes(mut self, src: ByteBuffer) -> Result[i64, IoErr] {
+        return Ok(self.write(src) catch error { return Err(file_io_error(error)) })
+    }
+
+    /// File writes already reach the OS. Use fsync or fdatasync to request durability.
+    pub fn flush(mut self) -> Result[void, IoErr] { return Ok(void) }
 }
 
 pub fn path_join(a: String, b: String) -> String {
