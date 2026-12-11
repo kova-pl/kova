@@ -1,17 +1,17 @@
 package stage1.pir.pir_hash
 
 import std.bytes.{Bytes}
-import pir_model.{PirModule, PirPools, PirPod, PirDigest, PirError, PIR_NONE, PIR_TYPE, PIR_VALUE}
+import pir_model.{PirModule, PirReadPools, PirPod, PirDigest, PirError, PIR_NONE, PIR_TYPE, PIR_VALUE}
 import pir_bytes.{pir_append_word, pir_append_u32, pir_append_range, pir_blake3}
 import pir_grammar.{PirSlot, PirExtra, pir_grammar, pir_extra_slot}
 import pir_validate.{pir_validate_pools, pir_validate_pod}
 
-fn append_content(out: Bytes, pools: PirPools, start: u32, len: u32) -> Result[void, PirError] {
+fn append_content(out: Bytes, pools: PirReadPools, start: u32, len: u32) -> Result[void, PirError] {
     try pir_append_u32(out, len)
-    return pir_append_range(out, pools.content, builtin.to[i64](start), builtin.to[i64](len))
+    return pir_append_range(out, pools.content.byte_string(), builtin.to[i64](start), builtin.to[i64](len))
 }
 
-fn append_operand(out: Bytes, pools: PirPools, id: u32) -> Result[void, PirError] {
+fn append_operand(out: Bytes, pools: PirReadPools, id: u32) -> Result[void, PirError] {
     if id == PIR_NONE { return pir_append_u32(out, PIR_NONE) }
     let operand = pools.operands.index_get(builtin.to[i64](id))
     try pir_append_u32(out, operand.kind)
@@ -23,7 +23,7 @@ fn append_operand(out: Bytes, pools: PirPools, id: u32) -> Result[void, PirError
     return append_content(out, pools, operand.lo, operand.hi)
 }
 
-fn append_slot(out: Bytes, pools: PirPools, id: u32, slot: PirSlot) -> Result[void, PirError] {
+fn append_slot(out: Bytes, pools: PirReadPools, id: u32, slot: PirSlot) -> Result[void, PirError] {
     return match slot {
         PirSlot.Zero => Ok(void),
         PirSlot.Ordinal => pir_append_u32(out, id),
@@ -35,7 +35,7 @@ fn append_slot(out: Bytes, pools: PirPools, id: u32, slot: PirSlot) -> Result[vo
 // Bound total expanded identity bytes across all bodies before allocating hash buffers.
 pub const PIR_MAX_HASH_BYTES: i64 = 67108864
 
-fn operand_size(pools: PirPools, id: u32) -> i64 {
+fn operand_size(pools: PirReadPools, id: u32) -> i64 {
     if id == PIR_NONE { return 4 }
     let operand = pools.operands.index_get(builtin.to[i64](id))
     let mut size: i64 = 4
@@ -47,7 +47,7 @@ fn operand_size(pools: PirPools, id: u32) -> i64 {
     return size + 4 + builtin.to[i64](operand.hi)
 }
 
-fn slot_size(pools: PirPools, id: u32, slot: PirSlot) -> i64 {
+fn slot_size(pools: PirReadPools, id: u32, slot: PirSlot) -> i64 {
     return match slot {
         PirSlot.Zero => 0,
         PirSlot.Ordinal => 4,
@@ -57,7 +57,7 @@ fn slot_size(pools: PirPools, id: u32, slot: PirSlot) -> i64 {
 }
 
 // Pools and pod must already be validated. Check after each bounded addition.
-pub fn pir_body_size(pools: PirPools, pod: PirPod, remaining: i64) -> Result[i64, PirError] {
+pub fn pir_body_size(pools: PirReadPools, pod: PirPod, remaining: i64) -> Result[i64, PirError] {
     let mut size = 16 + operand_size(pools, pod.signature_id) + 8 + 4
     if size > remaining { return Err(PirError.TooLarge) }
     let mut i: i64 = 0
@@ -86,7 +86,7 @@ pub fn pir_body_size(pools: PirPools, pod: PirPod, remaining: i64) -> Result[i64
     return Ok(size)
 }
 
-pub fn pir_check_body_budget(pools: PirPools) -> Result[void, PirError] {
+pub fn pir_check_body_budget(pools: PirReadPools) -> Result[void, PirError] {
     let mut used: i64 = 0
     for pod in pools.pods {
         used += try pir_body_size(pools, pod, PIR_MAX_HASH_BYTES - used)
@@ -100,7 +100,7 @@ pub fn pir_check_body_budget(pools: PirPools) -> Result[void, PirError] {
 // id). Byte strings are length-prefixed. Only pod-local SSA ids and block
 // labels enter the stream as ids. Source metadata never enters the stream.
 // The caller must have validated the pools and this pod first.
-pub fn pir_hash_validated_body(pools: PirPools, pod: PirPod) -> Result[PirDigest, PirError] {
+pub fn pir_hash_validated_body(pools: PirReadPools, pod: PirPod) -> Result[PirDigest, PirError] {
     let out = Bytes.create() catch { return Err(PirError.OutOfMemory) }
     defer out.destroy()
     out.append_str("kova.pir.body.v1") catch { return Err(PirError.OutOfMemory) }
@@ -145,7 +145,7 @@ pub fn pir_hash_validated_body(pools: PirPools, pod: PirPod) -> Result[PirDigest
 }
 
 pub fn pir_body_blake3(module: PirModule, pod: PirPod) -> Result[PirDigest, PirError] {
-    let pools = module.pools()
+    let pools = module.read_pools()
     try pir_validate_pools(pools)
     try pir_validate_pod(pools, pod)
     let _ = try pir_body_size(pools, pod, PIR_MAX_HASH_BYTES)

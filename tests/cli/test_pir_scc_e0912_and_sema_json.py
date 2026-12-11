@@ -118,19 +118,18 @@ import stage1.pir.lkp_to_pir.{
 }
 import stage1.pir.pir_bytes.{pir_read_word}
 import stage1.pir.pir_grammar.{PIR_CALL}
-import stage1.pir.pir_model.{PIR_NONE, PIR_SYMBOL, PIR_VALUE, PirOperand, PirPools}
-import std.encoding.{ByteString}
+import stage1.pir.pir_model.{PIR_NONE, PIR_SYMBOL, PIR_VALUE, PirOperand, PirReadPools}
 import stage1.pir.pir_verify_scc.{PIR_EFFECT_ALLOC, PIR_EFFECT_SUSPEND, PirEffectContract, pir_text}
 import std.collections.{HashSet, Vec}
 import std.fs.{OsFs}
 import std.process.{env_get}
 
-fn operand(pools: PirPools, at: i64) -> PirOperand {
+fn operand(pools: PirReadPools, at: i64) -> PirOperand {
     return pools.operands.index_get(builtin.to[i64](pools.extra_u32_pool.index_get(at)))
 }
 
-fn word(pools: PirPools, arg: PirOperand) -> u64 {
-    return pir_read_word(ByteString.from_bytes(pools.content), builtin.to[i64](arg.lo), 8)
+fn word(pools: PirReadPools, arg: PirOperand) -> u64 {
+    return pir_read_word(pools.content.byte_string(), builtin.to[i64](arg.lo), 8)
 }
 
 fn typed_forms(text: String) -> bool {
@@ -138,7 +137,7 @@ fn typed_forms(text: String) -> bool {
     defer lkp_free_module(parsed)
     let pir = lkp_to_pir_lowered(parsed, "typed.kova") catch { return false }
     defer pir.destroy()
-    let pools = pir.pools()
+    let pools = pir.read_pools()
     let mut captures = false
     let mut matches = false
     let mut selects = false

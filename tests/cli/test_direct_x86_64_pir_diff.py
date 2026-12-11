@@ -103,7 +103,9 @@ DRIVER = """package direct_pir_diff
 import stage1.direct_x86_64.dir_lower.{direct_x86_64_object_for_target, direct_x86_64_object_from_pir}
 import stage1.llvm_kir_parse.{lkp_free_module, lkp_parse_kir}
 import stage1.pir.kpir_codec.{kpir_decode, kpir_encode}
-import stage1.pir.lkp_to_pir.{lkp_to_pir, lkp_to_pir_lowered}
+import stage1.pir.lkp_to_pir.{PirVerification, lkp_pir_verify, lkp_to_pir, lkp_to_pir_lowered}
+import stage1.pir.pir_model.{PIR_NONE, PirError}
+import std.collections.{HashSet}
 import std.fs.{OsFs}
 import std.io.{eprintln}
 import std.process.{env_get}
@@ -115,7 +117,8 @@ fn main() -> i64 {
     let kir = fs.read_to_string("slice.kir", 32768) catch { return 3 }
     let action = env_get("KOVA_PIR_DIFF_ACTION") ?? ""
     let target = env_get("KOVA_PIR_DIFF_TARGET") ?? ""
-    if action == "kpir" || action == "roundtrip" || action == "abi-mismatch" {
+    if action == "kpir" || action == "roundtrip" || action == "abi-mismatch" ||
+        action == "mutate-encode" || action == "mutate-direct" {
         let parsed = lkp_parse_kir(kir) catch message {
             eprintln(message)
             return 4
@@ -123,6 +126,38 @@ fn main() -> i64 {
         defer lkp_free_module(parsed)
         let pir = lkp_to_pir(parsed, "main.kova") catch { return 5 }
         defer pir.destroy()
+        if action == "mutate-encode" || action == "mutate-direct" {
+            let pools = pir.pools()
+            assert(!pir.is_publishable())
+            let views = HashSet[String].create()
+            defer views.destroy()
+            let verified = lkp_pir_verify(parsed, pir, views, None) catch { return 21 }
+            match verified { PirVerification.Published => {}, _ => { return 22 }, }
+            assert(pir.is_publishable())
+            // The alias predates verification. Removing an optional source
+            // span keeps the instruction structurally valid and its body hash.
+            let mut insts = pools.insts
+            let mut at = 0
+            while at < insts.len() && insts.index_get(at).span_id == PIR_NONE { at += 1 }
+            if at == insts.len() { return 23 }
+            let mut row = insts.index_get(at)
+            row.span_id = PIR_NONE
+            insts.index_set(at, row)
+            if action == "mutate-encode" {
+                let bytes = kpir_encode(pir) catch error {
+                    return match error { PirError.UnverifiedModule => 0, _ => 24 }
+                }
+                bytes.destroy()
+                return 25
+            }
+            let object = direct_x86_64_object_from_pir(parsed, pir, "main.kova", target) catch message {
+                if message == "direct_x86_64 requires verified PIR" { return 0 }
+                eprintln(message)
+                return 26
+            }
+            object.destroy()
+            return 27
+        }
         if action == "abi-mismatch" {
             let abi_kir = fs.read_to_string("abi.kir", 32768) catch { return 15 }
             let abi = lkp_parse_kir(abi_kir) catch message {
@@ -357,6 +392,13 @@ class DirectPirDifferential(CompilerTest):
         ))
         self.assertEqual(pir.read_bytes(), legacy.read_bytes())
         self.check_object(pir, LINUX, subprograms=True)
+
+    def test_mutation_through_prepublication_alias_rejects_both_consumers(self):
+        for action in ("mutate-encode", "mutate-direct"):
+            with self.subTest(action=action):
+                self.command(self.binary, env=dict(
+                    self.env, KOVA_PIR_DIFF_ACTION=action, KOVA_PIR_DIFF_TARGET=LINUX,
+                ))
 
     def test_embedded_nul_literal_matches_legacy_bytes_and_length(self):
         source = self.directory / "slice.kir"

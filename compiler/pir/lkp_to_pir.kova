@@ -634,7 +634,7 @@ fn lkpp_lower_function(builder: LkpPirBuilder, f: LkpFunc, pir: PirModule,
     for id in body.instruction_order {
         if let Some(name) = invokes.get(id) {
             let target = try lkpp_callee(builder, name, false, builtin.truncate[u32](LKP_PIR_INDEX))
-            let _stored = pir.invoke_targets().insert(pools.insts.len(), target)
+            pir.record_invoke_target(pools.insts.len(), target)
         }
         let typed = hir_lowering_node(builder.module, builder.module.instructions.index_get(id))
         try lkpp_push(pools.insts, try lkpp_lower_node(body, id, typed))
@@ -674,7 +674,7 @@ fn lkpp_identity_prefix(module: LkpModule, pools: PirPools) -> Result[void, PirE
 }
 
 // The caller must validate the PIR pools and pod references first.
-pub fn lkp_pir_check_abi(module: LkpModule, pools: PirPools) -> Result[void, PirError] {
+pub fn lkp_pir_check_abi(module: LkpModule, pools: PirReadPools) -> Result[void, PirError] {
     if module.version != 2 { return Err(PirError.UnsupportedVersion) }
     let signature_base = lkpp_signature_base(module)
     let count = signature_base + module.functions.len()
@@ -752,19 +752,19 @@ fn lkpp_lower(builder: LkpPirBuilder, pir: PirModule) -> Result[void, PirError] 
         defer arena.destroy()
         try lkpp_lower_function(builder, f, pir, arena)
     }
-    return pir_validate(builder.pools)
+    return pir_validate(builder.pools.read())
 }
 
 fn lkp_pir_publish(pir: PirModule) -> Result[void, PirError] {
     let mut pools = pir.pools()
-    try pir_check_body_budget(pools)
+    let snapshot = pools.read()
+    try pir_check_body_budget(snapshot)
     for i in 0..pools.pods.len() {
         let mut pod = pools.pods.index_get(i)
-        pod.body_blake3 = try pir_hash_validated_body(pools, pod)
+        pod.body_blake3 = try pir_hash_validated_body(snapshot, pod)
         pools.pods.index_set(i, pod)
     }
-    pir.mark_publishable()
-    return Ok(void)
+    return pir.mark_publishable()
 }
 
 pub fn lkp_to_pir_lowered(module: LkpModule, input: String) -> Result[PirModule, PirError] {
@@ -804,7 +804,7 @@ fn lkpp_effect_contracts(module: LkpModule, additional: Option[Vec[PirEffectCont
 }
 
 fn lkpp_suspend_set(pir: PirModule, contracts: Vec[PirEffectContract], may_suspend: HashSet[String]) -> Result[void, PirError] {
-    let pools = pir.pools()
+    let pools = pir.read_pools()
     for pod in pools.pods {
         if (pod.effect_mask & PIR_EFFECT_SUSPEND) != 0 {
             let _added = may_suspend.insert(try pir_symbol(pools, pod.symbol_id))
@@ -858,7 +858,7 @@ pub fn lkp_pir_lower_source(source: LkpBodySource, pir: PirModule, input: String
         lkpp_lower_function(local, fnc, pir, arena) catch { return Err("PIR body lowering failed") }
         return Ok(void)
     })
-    pir_validate(pir.pools()) catch { return Err("Invalid lowered PIR") }
+    pir_validate(pir.read_pools()) catch { return Err("Invalid lowered PIR") }
     return Ok(void)
 }
 

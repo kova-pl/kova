@@ -2,7 +2,7 @@ package stage1.pir.pir_verify_scc
 
 import stage1.opt.scc_batch_switch.{scc_dependency_batches}
 import pir_grammar.{PIR_CALL, PIR_STORE}
-import pir_model.{PirError, PirModule, PirPools, PIR_SYMBOL}
+import pir_model.{PirError, PirModule, PirReadPools, PIR_SYMBOL}
 import std.collections.{HashMap, Vec}
 import std.text.{ends_with, starts_with}
 
@@ -22,14 +22,14 @@ pub struct PirEffectViolation {
     pub effects: u64,
 }
 
-pub fn pir_text(pools: PirPools, start: u32, len: u32) -> Result[String, PirError] {
+pub fn pir_text(pools: PirReadPools, start: u32, len: u32) -> Result[String, PirError] {
     let from = builtin.to[i64](start)
     let bytes = pools.content.slice(from, from + builtin.to[i64](len)) catch { return Err(PirError.InvalidRecord) }
     defer bytes.destroy()
     return Ok(bytes.to_str() catch { return Err(PirError.InvalidRecord) })
 }
 
-pub fn pir_symbol(pools: PirPools, id: u32) -> Result[String, PirError] {
+pub fn pir_symbol(pools: PirReadPools, id: u32) -> Result[String, PirError] {
     let Some(symbol) = pools.operands.get(builtin.to[i64](id)) else { return Err(PirError.InvalidRecord) }
     if symbol.kind != PIR_SYMBOL { return Err(PirError.InvalidRecord) }
     return pir_text(pools, symbol.lo, symbol.hi)
@@ -37,7 +37,7 @@ pub fn pir_symbol(pools: PirPools, id: u32) -> Result[String, PirError] {
 
 pub fn pir_effect_index(module: PirModule) -> Result[HashMap[String, u64], PirError] {
     if !module.is_publishable() { return Err(PirError.InvalidRecord) }
-    let pools = module.pools()
+    let pools = module.read_pools()
     let effects = HashMap[String, u64].with_capacity(pools.pods.len())
     for pod in pools.pods {
         let symbol = pir_symbol(pools, pod.symbol_id) catch error {
@@ -98,7 +98,8 @@ pub fn pir_scc_propagate(dependencies: Vec[Vec[i64]], masks: Vec[u64]) -> Result
 // lowered so tooling cannot publish a partial set of successful bodies.
 pub fn pir_verify_scc(module: PirModule, contracts: Vec[PirEffectContract]) -> Result[Option[PirEffectViolation], PirError] {
     module.mark_lowered()
-    let pools = module.pools()
+    let mutable_pools = module.pools()
+    let pools = mutable_pools.read()
     let indices = HashMap[u32, i64].new()
     let policies = HashMap[String, PirEffectContract].new()
     let symbols = Vec[String].new()
@@ -132,7 +133,7 @@ pub fn pir_verify_scc(module: PirModule, contracts: Vec[PirEffectContract]) -> R
             let row = pools.insts.index_get(at)
             if row.opcode == PIR_STORE { mask = mask | PIR_EFFECT_IMPURE }
             if row.opcode != PIR_CALL { continue }
-            let id = module.invoke_targets().get(at) ?? pools.extra_u32_pool.index_get(builtin.to[i64](row.op0))
+            let id = module.invoke_target(at) ?? pools.extra_u32_pool.index_get(builtin.to[i64](row.op0))
             let target = pools.operands.index_get(builtin.to[i64](id))
             if target.kind != PIR_SYMBOL {
                 mask = mask | PIR_EFFECT_SUSPEND
@@ -155,7 +156,7 @@ pub fn pir_verify_scc(module: PirModule, contracts: Vec[PirEffectContract]) -> R
     for i in 0..pools.pods.len() {
         let mut pod = pools.pods.index_get(i)
         pod.effect_mask = masks.index_get(i)
-        let _stored = pools.pods.set(i, pod)
+        let _stored = mutable_pools.pods.set(i, pod)
         let symbol = symbols.index_get(i)
         if let Some(contract) = policies.get(symbol) {
             let effects = pod.effect_mask & contract.forbidden
