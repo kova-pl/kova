@@ -71,18 +71,18 @@ fn destroy(value: *mut i64) { unsafe { record_destructor(*value) } }
 
 @no_suspend
 @export("exercise_tls")
-fn exercise(value: i64) -> i64 {
+fn exercise(value: i64, next: i64) -> i64 {
     let address = &first
     let previous = unsafe { *address }
     unsafe { *address = value }
-    second = value + 1
+    second = next
     return previous
 }
 """)
         driver = self.source(r"""
 #include <pthread.h>
 #include <stdint.h>
-extern int64_t exercise_tls(int64_t);
+extern int64_t exercise_tls(int64_t, int64_t);
 static int64_t destroyed[4];
 static int count;
 void record_destructor(int64_t value) {
@@ -91,7 +91,7 @@ void record_destructor(int64_t value) {
 }
 static void *exercise(void *arg) {
     int64_t value = (intptr_t)arg;
-    if (exercise_tls(value - 1) || exercise_tls(value) != value - 1) return arg;
+    if (exercise_tls(value - 1, value) || exercise_tls(value, value + 1) != value - 1) return arg;
     return NULL;
 }
 int main(void) {
@@ -123,10 +123,10 @@ fn read() -> i64 { return cell }
         for model, flags in (("initialexec", ()), ("localdynamic", ("--shared",))):
             with self.subTest(model=model):
                 ir, _ = self.run_command(*base, "--target=x86_64-unknown-linux-gnu", *flags)
-                self.assertIn(f"internal thread_local({model}) global i64 0", ir)
+                self.assertRegex(ir, rf"internal thread_local\({model}\) global i64 (?:0|zeroinitializer)")
                 self.assertRegex(ir, r"call ptr @llvm\.threadlocal\.address\.p0\(")
         ir, _ = self.run_command(*base, "--target=wasm32-unknown-unknown")
-        self.assertRegex(ir, r'(?m)^@[^\n]*cell[^\n]* = internal global i64 0')
+        self.assertRegex(ir, r'(?m)^@[^\n]*cell[^\n]* = internal global i64 (?:0|zeroinitializer)')
         self.assertNotIn("llvm.threadlocal.address", ir)
 
     def test_thread_local_diagnostics(self):
@@ -134,10 +134,14 @@ fn read() -> i64 { return cell }
         declaration = "@thread_local\nlet mut cell: i64 = 0\n"
         cases = (
             ("package client\n" + declaration, "E0928", ()),
-            (package + "pub " + declaration, "E0928", ()),
+            (package + declaration.replace("let", "pub let"), "E0928", ()),
             (package + '@thread_local\nlet cell: String = ""\n', "E0929", ()),
             (package + "@thread_local\nlet cell: i64 = 1\n", "E0929", ()),
+            (package + "fn zero() -> i64 { return 0 }\n@thread_local\nlet cell: i64 = zero()\n", "E0929", ()),
             (package + "@thread_local(dtor: missing)\nlet mut cell: i64 = 0\n", "E0929", ()),
+            (package + "@thread_local(dtor: destroy)\nlet mut cell: i64 = 0\n"
+             'extern "C" fn keel_coro_yield()\n@no_suspend\n'
+             "fn destroy(cell: *mut i64) { unsafe { keel_coro_yield() } }\n", "E0929", ()),
             (package + declaration + "@no_suspend\nfn escape() -> *mut i64 {\n"
              "    let address = &cell\n    return address\n}\n", "E0924", ()),
             (package + declaration + 'extern "C" fn keel_coro_yield()\n'
@@ -155,7 +159,7 @@ fn read() -> i64 { return cell }
         readobj = self.tool("llvm-readobj")
         linker = self.tool("wasm-ld")
         producer = self.source("""
-fn private_helper(value: i64) -> i64 { return value + 1 }
+fn private_helper(value: i64) -> i64 { return value ^ 1 }
 @export("producer")
 fn supply(value: i64) -> i64 { return private_helper(value) }
 """, "producer.kova")
@@ -196,7 +200,9 @@ fn consume(value: i64) -> i64 { return unsafe { producer(value) } }
     def test_no_sanitize_requires_internal_no_suspend_function(self):
         for code in ("@no_suspend\n@no_sanitize\nfn f() {}",
                      "package runtime.kov1433\n@no_sanitize\nfn f() {}",
-                     "package runtime_other\n@no_suspend\n@no_sanitize\nfn f() {}"):
+                     "package runtime_other\n@no_suspend\n@no_sanitize\nfn f() {}",
+                     'package runtime.kov1433\nextern "C" fn keel_coro_yield()\n'
+                     "@no_suspend\n@no_sanitize\nfn f() { unsafe { keel_coro_yield() } }"):
             with self.subTest(code=code):
                 self.diagnostic(code + "\n", "E0922")
 
@@ -220,6 +226,21 @@ fn store(data: *mut i64, value: i64) {
                 self.assertIsNotNone(body, ir)
                 self.assertNotRegex(body[1], r"__(?:asan|tsan)_")
 
+    def test_sanitizers_run_on_split_coroutine_resume(self):
+        fixture = ROOT / "tests/conformance/coro_dual_entry.kova"
+        source = self.source(fixture.read_text(encoding="utf-8").replace("@inline(never)\n", ""))
+        for opt in ("-O0", "-O2"):
+            for sanitizer, symbol in (("address", "asan"), ("thread", "tsan")):
+                with self.subTest(opt=opt, sanitizer=sanitizer):
+                    ir, _ = self.run_command(
+                        self.compiler, "check", source, "--emit-llvm", "--coro-mode=stackless",
+                        opt, f"--sanitize={sanitizer}",
+                    )
+                    body = re.search(r"(?m)^define [^\n]*@keel_fn_shared\.sl\.resume\([^\n]*\n(.*?)^}",
+                                     ir, re.S)
+                    self.assertIsNotNone(body, "missing split shared coroutine resume function")
+                    self.assertIn(f"__{symbol}_", body[1])
+
     def test_address_sanitizer_reports_kova_out_of_bounds(self):
         self.sanitizer_fault("address", r"""
 #include <stdint.h>
@@ -237,17 +258,21 @@ int main(void) {
     def test_thread_sanitizer_reports_kova_data_race(self):
         self.sanitizer_fault("thread", r"""
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 extern void kova_store(int64_t *, int64_t, int64_t);
 static int64_t data;
+static atomic_int ready;
 static void *write_thread(void *value) {
-    kova_store(&data, 0, (intptr_t)value);
+    atomic_fetch_add_explicit(&ready, 1, memory_order_relaxed);
+    while (atomic_load_explicit(&ready, memory_order_relaxed) < 2) {}
+    for (int i = 0; i < 32; ++i) kova_store(&data, 0, (intptr_t)value);
     return NULL;
 }
 int main(void) {
     pthread_t writer;
     if (pthread_create(&writer, NULL, write_thread, (void *)17)) return 2;
-    kova_store(&data, 0, 23);
+    write_thread((void *)23);
     return pthread_join(writer, NULL);
 }
 """, "ThreadSanitizer: data race")
