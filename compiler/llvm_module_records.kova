@@ -1276,7 +1276,7 @@ fn lmr_replay(m: LmrModule, lines: Vec[String], offset: Vec[i64]) -> Result[void
 }
 
 fn lmr_construct(cgu: LilCgu, lines: Vec[String]) -> Result[void, String] {
-    let api = unsafe { keel_llvm_bridge_module_api(3) }
+    let api = unsafe { keel_llvm_bridge_module_api(4) }
     if builtin.addr(api) == 0 { return Err("LLVM module builder ABI unavailable") }
     let handle = try lil_bytes(sizeof[usize]())
     defer handle.destroy()
@@ -1287,6 +1287,12 @@ fn lmr_construct(cgu: LilCgu, lines: Vec[String]) -> Result[void, String] {
     try lil_bridge_check(status, cgu.error, "begin LLVM module")
     let address = unsafe { ptr_load[usize](lil_bytes_addr(handle), 0) }
     let module = unsafe { ptr.from_addr[LlvmRef](address) }
+    try lmr_populate(api, module, lines)
+    let verified = unsafe { keel_llvm_bridge_cgu_finish_module(cgu.handle, cgu.error.as_mut_ptr()) }
+    return lil_bridge_check(verified, cgu.error, "verify constructed LLVM module")
+}
+
+fn lmr_populate(api: *const LilLlvmApi, module: LlvmRef, lines: Vec[String]) -> Result[void, String] {
     let ctx = unsafe { (*api).module_context(module) }
     let builder = unsafe { (*api).create_builder(ctx) }
     let di = unsafe { (*api).di_create(module) }
@@ -1306,6 +1312,31 @@ fn lmr_construct(cgu: LilCgu, lines: Vec[String]) -> Result[void, String] {
     }
     try lmr_replay(m, lines, offset)
     unsafe { (*api).di_finalize(di) }
-    let verified = unsafe { keel_llvm_bridge_cgu_finish_module(cgu.handle, cgu.error.as_mut_ptr()) }
-    return lil_bridge_check(verified, cgu.error, "verify constructed LLVM module")
+    return Ok(void)
+}
+
+fn lmr_inspect_target(target: LilTarget, records: Vec[String]) -> Result[String, String] {
+    let api = unsafe { keel_llvm_bridge_module_api(4) }
+    if builtin.addr(api) == 0 { return Err("LLVM module builder ABI unavailable") }
+    let ctx = unsafe { (*api).context_create() }
+    defer { unsafe { (*api).context_dispose(ctx) } }
+    let module = unsafe { (*api).inspection_module(ctx, lmr_pointer(target.triple), lmr_pointer(target.data_layout)) }
+    if !lmr_present(module) { return Err("cannot construct LLVM inspection module") }
+    defer { unsafe { (*api).dispose_module(module) } }
+    try lmr_populate(api, module, records)
+    let output = try lil_bytes(sizeof[usize]())
+    defer output.destroy()
+    let slot = unsafe { ptr.from_addr[*mut usize](builtin.addr(output.as_mut_ptr())) }
+    // LLVMReturnStatusAction reports verifier errors without aborting.
+    let failed = unsafe { (*api).verify_module(module, 2, slot) }
+    let diagnostic = unsafe { ptr_load[usize](lil_bytes_addr(output), 0) }
+    if diagnostic != 0 {
+        defer { unsafe { (*api).dispose_message(ptr.from_addr[*mut u8](diagnostic)) } }
+        if failed != 0 { return Err(lil_read_cstr(diagnostic, 4096)) }
+    }
+    if failed != 0 { return Err("could not verify LLVM inspection module") }
+    let text = unsafe { (*api).print_module(module, slot) }
+    if builtin.addr(text) == 0 { return Err("cannot print LLVM inspection module") }
+    defer { unsafe { (*api).dispose_message(text) } }
+    return lil_copy_llvm_message(text, unsafe { ptr_load[usize](lil_bytes_addr(output), 0) })
 }

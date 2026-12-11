@@ -2,6 +2,7 @@
 #include <hotpatch_reloc_core.h>
 
 #include <lld/Common/Driver.h>
+#include <llvm-c/Analysis.h>
 #include <llvm-c/Core.h>
 #include <llvm-c/DebugInfo.h>
 #include <llvm/ADT/STLExtras.h>
@@ -124,6 +125,19 @@ using Error = keel_llvm_bridge_error;
 using State = keel_llvm_bridge_cgu::State;
 
 char* print_module_ir(const keel_llvm_bridge_cgu* cgu, size_t* size);
+char* print_owned_module(LLVMModuleRef module, size_t* size);
+
+LLVMModuleRef create_inspection_module(LLVMContextRef context, const char* triple, const char* layout) {
+    auto parsed = llvm::DataLayout::parse(layout);
+    if (!parsed) {
+        llvm::consumeError(parsed.takeError());
+        return nullptr;
+    }
+    auto module = std::make_unique<llvm::Module>("<llvm bridge>", *llvm::unwrap(context));
+    module->setTargetTriple(llvm::Triple(llvm::Triple::normalize(triple)));
+    module->setDataLayout(*parsed);
+    return llvm::wrap(module.release());
+}
 
 LLVMMetadataRef distinct_metadata(LLVMContextRef context, LLVMMetadataRef* items, size_t count) {
     llvm::SmallVector<llvm::Metadata*, 8> operands;
@@ -256,6 +270,12 @@ struct ModuleApi {
     decltype(&LLVMGetInlineAsm) inline_asm = &LLVMGetInlineAsm;
     decltype(&LLVMConstBitCast) const_bitcast = &LLVMConstBitCast;
     decltype(&LLVMDisposeDIBuilder) di_dispose = &LLVMDisposeDIBuilder;
+    decltype(&LLVMContextCreate) context_create = &LLVMContextCreate;
+    decltype(&LLVMContextDispose) context_dispose = &LLVMContextDispose;
+    decltype(&create_inspection_module) inspection_module = &create_inspection_module;
+    decltype(&LLVMDisposeModule) dispose_module = &LLVMDisposeModule;
+    decltype(&LLVMVerifyModule) verify_module = &LLVMVerifyModule;
+    decltype(&print_owned_module) print_module = &print_owned_module;
 };
 constexpr ModuleApi module_api{};
 
@@ -352,14 +372,18 @@ bool has_loaded_module(State state) {
     return state == State::Loaded || state == State::Optimized;
 }
 
-char* print_module_ir(const keel_llvm_bridge_cgu* cgu, size_t* size) {
+char* print_owned_module(LLVMModuleRef module, size_t* size) {
     *size = 0;
-    if (!cgu || !has_loaded_module(cgu->state))
+    if (!module)
         return nullptr;
-    auto* text = LLVMPrintModuleToString(llvm::wrap(cgu->module.get()));
+    auto* text = LLVMPrintModuleToString(module);
     if (text)
         *size = std::strlen(text);
     return text;
+}
+
+char* print_module_ir(const keel_llvm_bridge_cgu* cgu, size_t* size) {
+    return print_owned_module(cgu && has_loaded_module(cgu->state) ? llvm::wrap(cgu->module.get()) : nullptr, size);
 }
 
 Status copy_output(llvm::StringRef value, char* buf, size_t cap, Error* error) {
@@ -955,7 +979,7 @@ Status emit_module(const keel_llvm_bridge_cgu* cgu, const char* path, Write writ
 extern "C" {
 
 const void* keel_llvm_bridge_module_api(uint32_t version) {
-    return version >= 1 && version <= 3 ? &module_api : nullptr;
+    return version >= 1 && version <= 4 ? &module_api : nullptr;
 }
 
 Status keel_llvm_bridge_cgu_create(const keel_llvm_bridge_cgu_options* options,
