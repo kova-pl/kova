@@ -1932,7 +1932,7 @@ add_custom_target(kova ALL
     DEPENDS "${_keel_public_copy_dep}" ${_keel_stage1_dll} ${_keel_public_dll}
     VERBATIM
 )
-if(_keel_local_bootstrap_cache_enabled)
+if(_keel_local_bootstrap_cache_enabled AND NOT DEFINED ENV{CI})
     add_custom_command(TARGET kova POST_BUILD
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/update_bootstrap_cache.py"
                 --source "${_keel_public_alias}" --dest "${_keel_local_bootstrap_cache_file}"
