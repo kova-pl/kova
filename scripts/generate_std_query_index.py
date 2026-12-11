@@ -15,7 +15,7 @@ from generate_std_capability_index import PACKAGE_LINE, PRIVATE_NAMESPACE, impor
 CARD_LIMIT = 450
 RESULT_LIMIT = 5
 MAGIC = "KOVA-QUERY-1"
-PRIVATE_NAME = re.compile(r"\b__\w*")
+PRIVATE_NAME = re.compile(r"\b_\w*")
 TOKEN = re.compile(
     r"(?P<attribute>@[A-Za-z_]\w*)"
     r"|(?P<visibility>\bpub\s+(?:extern\s+)?|\bextern\s+(?:pub\s+)?)?"
@@ -281,7 +281,7 @@ def type_card(symbol, export, members, import_line, example=None, preferred=""):
     primary = next((by_name[name] for name in FACTORIES if name in by_name), None)
     clean = [name for name in CLEANUP if name in by_name]
     example = example or EXAMPLES.get(symbol) or fallback_example(export, members)
-    cleanup = f"Cleanup: .{clean[0]}()" if clean else None
+    cleanup = f"Cleanup: defer .{clean[0]}() (`using let` is unavailable)" if clean else None
     card = {
         "import": import_line,
         "constructor": f"{export.name}.{primary.signature}" if primary else None,
