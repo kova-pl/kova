@@ -102,9 +102,17 @@ def run_all_benchmarks_and_slices(*, postmortem_only: bool = False) -> Dict[str,
     try:
         inc_flags = [f"-I{ROOT / 'runtime/abi/include'}", f"-I{ROOT / 'runtime/native'}"]
         common_cflags = ["-std=c11", "-pthread", "-D_GNU_SOURCE", "-Wall", "-Wextra", "-Werror"]
+        build_dir = pathlib.Path(os.environ.get("KOVA_TEST_BUILD_DIR", ROOT / "build"))
+        runtime_archives = [build_dir / name for name in
+                            ("libkova_rt_core.a", "libkeel_rt.a", "libkeel_crypto_rt.a")]
+        for archive in runtime_archives:
+            if not archive.is_file():
+                raise FileNotFoundError(f"Build the kova target in {build_dir} to provide {archive.name}")
+        runtime_link = ["-Wl,--start-group", *(str(archive) for archive in runtime_archives),
+                        "-Wl,--end-group", "-ldl", "-lm"]
 
         objs_o2 = {}
-        for src_name in ("rt_obs_stub.c", "rt_sync.c", "rt_io.c", "rt_net_public.c",
+        for src_name in ("rt_obs_stub.c", "rt_io.c", "rt_net_public.c",
                          "rt_carrier.c", "rt_debug.c", "rt_types_core.c"):
             obj = work / f"{src_name[:-2]}_o2.o"
             subprocess.run(
@@ -124,7 +132,7 @@ def run_all_benchmarks_and_slices(*, postmortem_only: bool = False) -> Dict[str,
         bench_bin = work / "ext13_real_linux_bench"
         subprocess.run(
             ["gcc", *common_cflags, "-O2", "-ffunction-sections", "-fdata-sections", *inc_flags,
-             str(bench_src), *objs_o2.values(), "-Wl,--gc-sections", "-o", str(bench_bin)],
+             str(bench_src), *objs_o2.values(), *runtime_link, "-Wl,--gc-sections", "-o", str(bench_bin)],
             check=True,
         )
 
@@ -139,7 +147,7 @@ def run_all_benchmarks_and_slices(*, postmortem_only: bool = False) -> Dict[str,
         subprocess.run(
             ["gcc", *common_cflags, "-O0", "-ffunction-sections", "-fdata-sections", *inc_flags,
              str(bench_src), *{**objs_o2, "rt_carrier.c": str(obs_o0)}.values(),
-             "-Wl,--gc-sections", "-o", str(bench_o0_bin)],
+             *runtime_link, "-Wl,--gc-sections", "-o", str(bench_o0_bin)],
             check=True,
         )
 

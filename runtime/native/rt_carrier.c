@@ -15,13 +15,6 @@
 #include "keel/runtime/rt_debug.h"
 #endif
 
-#if defined(__linux__)
-#include "flight_recorder.h"
-#pragma weak keel_obs_flight_lock_tracking
-#pragma weak keel_obs_flight_lock_wait
-#pragma weak keel_obs_flight_comutex
-#endif
-
 #include <errno.h>
 #include <inttypes.h>
 #include <stdio.h>
@@ -971,65 +964,10 @@ void keel_coro_disarm_waker(keel_carrier_waker_t waker) {
     current.hooks->disarm(current.carrier, waker);
 }
 
-/* The native ABI owns synchronization object sizes and the process slot.
- * The language runtime publishes and owns the slot's contents. */
-_Atomic size_t* keel_os_sync_storage(void) {
-    static _Atomic size_t slot;
-    return &slot;
-}
-
-keel_os_mutex_t* keel_os_mutex_create(void) {
-    keel_os_mutex_t* mutex = malloc(sizeof(*mutex));
-    if (mutex && !keel_os_mutex_init(mutex)) { free(mutex); return NULL; }
-    return mutex;
-}
-
-void keel_os_mutex_delete(keel_os_mutex_t* mutex) {
-    keel_os_mutex_destroy(mutex);
-    free(mutex);
-}
-
-keel_os_cond_t* keel_os_cond_create(void) {
-    keel_os_cond_t* cond = malloc(sizeof(*cond));
-    if (cond && !keel_os_cond_init(cond)) { free(cond); return NULL; }
-    return cond;
-}
-
+_Atomic size_t* keel_os_sync_storage(void) { static _Atomic size_t slot; return &slot; }
+size_t keel_os_mutex_size(void) { return sizeof(keel_os_mutex_t); }
+size_t keel_os_cond_size(void) { return sizeof(keel_os_cond_t); }
 void keel_carrier_spin_yield(void) { keel_wait_spin_yield(); }
-
-bool keel_obs_comutex_tracking(void) {
-#if defined(__linux__)
-    return keel_obs_flight_comutex && keel_obs_flight_lock_tracking && keel_obs_flight_lock_tracking();
-#else
-    return false;
-#endif
-}
-
-void keel_obs_comutex_event(const void* lock, uint64_t task, int32_t event) {
-#if defined(__linux__)
-    keel_obs_flight_comutex(lock, task, (keel_flight_mutex_action_t)event);
-#else
-    (void)lock; (void)task; (void)event;
-#endif
-}
-
-int32_t keel_obs_holder_snapshot(const void* lock, uint64_t waiter, uint32_t site, uint64_t owner) {
-#if defined(__linux__)
-    if (keel_obs_flight_lock_wait && keel_obs_flight_lock_tracking && keel_obs_flight_lock_tracking())
-        if (!keel_obs_flight_lock_wait(lock, waiter, site, &owner)) return -1;
-#else
-    (void)lock; (void)site;
-#endif
-    return owner != 0 && owner == waiter;
-}
-
-void keel_obs_holder_release(const void* lock) {
-#if defined(__linux__)
-    (void)keel_obs_holder_snapshot(lock, 0, 0, 0);
-#else
-    (void)lock;
-#endif
-}
 
 static _Thread_local keel_wait_obs_sink_t wait_obs_sink;
 static _Thread_local void* wait_obs_context;

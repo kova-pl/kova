@@ -1,6 +1,8 @@
 // Shared mutexes and rwlocks use carrier cleanup nodes to poison on unwind.
 package rt.sync.shared_lock
 
+import rt.sync.obs.{sync_holder_snapshot, sync_lock_tracking}
+
 import rt.atomic.{kova_atomic_fetch_sub_release_i32, atomic_load_bool, atomic_load_i32,
                   atomic_store_i32, kova_atomic_try_acquire_i32, atomic_store_bool,
                   atomic_load_u32, atomic_store_u32, atomic_store_u64, atomic_load_u64, atomic_fetch_add_u32}
@@ -66,8 +68,6 @@ extern "C" fn keel_carrier_current_owner_id() -> u64
 extern "C" fn keel_rt_enter_shared_write_lock()
 extern "C" fn keel_rt_exit_shared_write_lock()
 extern "C" fn memset(address: usize, byte: i32, size: usize) -> usize
-extern "C" fn keel_obs_holder_snapshot(lock: usize, waiter: u64, site: u32, owner: u64) -> i32
-extern "C" fn keel_obs_holder_release(lock: usize)
 
 const NORMAL: i32 = 0
 const TRAP: i32 = 2
@@ -219,7 +219,7 @@ fn holder_try_or_contend(lock: usize, task: u64, site: u32) -> i32 {
         }
         let owner = atomic_load_u64(lock + HOLDER_OWNER, .Relaxed)
         if task != 0 {
-            let observed = unsafe { keel_obs_holder_snapshot(lock, task, site, owner) }
+            let observed = unsafe { sync_holder_snapshot(lock, task, site, owner) }
             if observed < 0 { continue }
             if observed > 0 { return -1 }
         }
@@ -233,7 +233,7 @@ fn holder_try_or_contend(lock: usize, task: u64, site: u32) -> i32 {
 @export("keel_mutex_holder64_unlock")
 fn holder_unlock(lock: usize) {
     atomic_store_u32(lock, 3, .Release)
-    unsafe { keel_obs_holder_release(lock) }
+    if sync_lock_tracking() { let _cleared = sync_holder_snapshot(lock, 0, 0, 0) }
     atomic_store_u64(lock + HOLDER_OWNER, 0, .Relaxed)
     atomic_store_u32(lock, 0, .Release)
 }

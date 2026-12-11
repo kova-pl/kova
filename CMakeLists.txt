@@ -866,7 +866,6 @@ add_library(keel_rt_sys_objects OBJECT
     runtime/native/rt_carrier.c
     runtime/native/rt_stack.c
     runtime/native/rt_sched.c
-    runtime/native/rt_sync.c
     runtime/native/rt_keel_abi.c
     runtime/native/rt_keel_dispatch.c
     runtime/native/rt_io.c
@@ -1656,6 +1655,16 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
     add_executable(kova-seed-boot bootstrap/boot_from_kir.c $<TARGET_OBJECTS:keel_seed_wait_stubs>
         ${_keel_seed_causal_inputs} ${_keel_seed_cold_inputs} ${_keel_seed_cancel_inputs})
     target_link_libraries(kova-seed-boot PRIVATE ${_keel_static_tls_target} keel_llvm_bridge keel_rt)
+    if(TARGET keel_bootstrap_wait_core)
+        target_link_libraries(kova-seed-boot PRIVATE keel_bootstrap_wait_core)
+    endif()
+    if(NOT KOVA_STATIC_TOOLCHAIN)
+        if(APPLE)
+            target_link_options(kova-seed-boot PRIVATE -Wl,-dead_strip)
+        elseif(UNIX)
+            target_link_options(kova-seed-boot PRIVATE -Wl,--gc-sections)
+        endif()
+    endif()
     if(WIN32)
         # COFF bootstrap extracts only the two UDS compatibility functions.
         # The observation VM lives in a separate member used after Stage-1.
@@ -2331,7 +2340,8 @@ else()
             set(runtime_opt ${_kova_rt_sync_opt})
         endif()
         set(runtime_target_args ${_kova_rt_target_args})
-        if(piece_name STREQUAL "err_task_causal" AND APPLE AND NOT KOVA_RT_PURE_TYPES)
+        if(APPLE AND NOT KOVA_RT_PURE_TYPES AND
+           (piece_name STREQUAL "err_task_causal" OR piece_name STREQUAL "sync_c_abi_exports"))
             list(TRANSFORM runtime_target_args REPLACE "-apple-macosx" "-macos-macosx")
         endif()
         set(object "${CMAKE_CURRENT_BINARY_DIR}/kova_rt/${piece_name}${CMAKE_C_OUTPUT_EXTENSION}")

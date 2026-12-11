@@ -6,6 +6,7 @@ import rt.sync.blocking.{WaitApply, WaitRetire, WaitRegister, WAITER_ARGS, WAITE
 import rt.sync.carrier_queue.{WaitNodeLinks, registration}
 import rt.sync.legacy_wait_queue.{KovaLegacyWaitQueue, kova_wait_queue_empty, kova_wait_queue_remove,
                                   kova_wait_queue_wake_detached}
+import rt.sync.obs.{sync_lock_tracking, sync_comutex_event}
 import rt.sync.storage.{source_for}
 import rt.sync.waiters.{WAIT_PENDING, WAIT_READY, WAIT_CANCELED, NO_ARM, WAITER_NODE, WAITER_OWNER,
                         WAITER_RETIRE, WAITER_PREDICATE, SOURCE_QUEUE, read, write,
@@ -14,8 +15,6 @@ import rt.sync.waiters.{WAIT_PENDING, WAIT_READY, WAIT_CANCELED, NO_ARM, WAITER_
 pub type Predicate = extern "C" fn(usize, usize, usize, usize, usize) -> i32
 
 extern "C" fn keel_carrier_current_owner_id() -> u64
-extern "C" fn keel_obs_comutex_tracking() -> bool
-extern "C" fn keel_obs_comutex_event(owner: usize, task: u64, event: i32)
 
 const ACQUIRE: i32 = 0
 const WAIT: i32 = 1
@@ -72,17 +71,16 @@ fn comutex_apply(waiter: usize) -> i32 {
     let status = native_apply(waiter)
     let node = read[usize](waiter + WAITER_NODE)
     if status != WAIT_PENDING || read[WaitNodeLinks](node).queue != 0 {
-        unsafe { keel_obs_comutex_event(read[usize](waiter + WAITER_OWNER), read[u64](waiter + WAITER_OBSERVER),
+        unsafe { sync_comutex_event(read[usize](waiter + WAITER_OWNER), read[u64](waiter + WAITER_OBSERVER),
             if status != WAIT_PENDING { ACQUIRE } else { WAIT }) }
     }
     return status
 }
 
-@export("keel_sync_comutex_observe")
 pub fn comutex_observe(owner: usize, acquired: bool) {
     unsafe {
-        if keel_obs_comutex_tracking() {
-            keel_obs_comutex_event(owner, if acquired { keel_carrier_current_owner_id() } else { 0 },
+        if sync_lock_tracking() {
+            sync_comutex_event(owner, if acquired { keel_carrier_current_owner_id() } else { 0 },
                 if acquired { ACQUIRE } else { RELEASE })
         }
     }
@@ -102,7 +100,7 @@ fn wait_predicate(owner: usize, predicate: Predicate, first: usize, second: usiz
     if unsafe { keel_task_is_canceled() } { return WAIT_CANCELED }
     let mut storage = empty_waiter()
     let waiter = unsafe { builtin.addr(builtin.stack_addr(storage)) }
-    let observed = comutex && unsafe { keel_obs_comutex_tracking() }
+    let observed = comutex && unsafe { sync_lock_tracking() }
     let plain: WaitApply = |arg: usize| { return native_apply(arg) }
     let tracked: WaitApply = |arg: usize| { return comutex_apply(arg) }
     initialize_waiter(waiter, source_for(owner), owner, if observed { tracked } else { plain }, 0, NO_ARM)
@@ -111,7 +109,7 @@ fn wait_predicate(owner: usize, predicate: Predicate, first: usize, second: usiz
     if lock_wait { write[u16](waiter + WAITER_KIND, LOCK_WAIT) }
     if observed {
         let retire: WaitRetire = |arg: usize| {
-            unsafe { keel_obs_comutex_event(read[usize](arg + WAITER_OWNER), read[u64](arg + WAITER_OBSERVER), RETIRE) }
+            unsafe { sync_comutex_event(read[usize](arg + WAITER_OWNER), read[u64](arg + WAITER_OBSERVER), RETIRE) }
         }
         write[u64](waiter + WAITER_OBSERVER, unsafe { keel_carrier_current_owner_id() })
         write[WaitRetire](waiter + WAITER_RETIRE, retire)

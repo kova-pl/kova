@@ -5,8 +5,8 @@ import argparse
 from pathlib import Path
 
 
-# KOV-1435 migrates cold errors and cancellation to Kova and budgets the seed stubs.
-DEFAULT_MAX_LINES = 41_902
+# KOV-1435 removes 1,858 C lines from the sync runtime.
+DEFAULT_MAX_LINES = 40_044
 
 
 def main():

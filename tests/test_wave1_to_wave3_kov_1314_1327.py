@@ -133,7 +133,7 @@ class TestWave1ToWave3Kov1314To1327(unittest.TestCase):
             "runtime/native/rt_debug.c",
             "runtime/native/rt_obs_stub.c",
             "runtime/native/rt_stackless.c",
-            "runtime/native/rt_sync.c",
+            "runtime/native/rt_carrier.c",
             "runtime/native/rt_sched.c",
             "runtime/native/rt_wasm_core.c",
         ]
