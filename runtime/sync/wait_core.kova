@@ -220,9 +220,13 @@ pub fn cleanup_reserve_release(ledger: i64, lane: u8) -> bool {
 
 // R-Holder (KOV-1318-ext): Single 64-byte cache-line exclusive lock/lease header co-locating
 // `state` (offset 0) and `owner_task_id_gen` (offset 8) in the SAME 64B cache line.
-// Fast-path invariant: uncontended acquire performs `state: 0 -> 1` FIRST with zero pre-CAS
-// `owner == self` branch; self-reentrant deadlock check (`owner_task_id_gen == self`) runs
-// ONLY in the `state != 0` contended slow path!
+// Acquisition reserves the header before publishing owner metadata. Contenders
+// wait for the release store to publish it before checking for reentrancy.
+const LEASE_FREE: u32 = 0
+const LEASE_HELD: u32 = 1
+const LEASE_CONTENDED: u32 = 2
+const LEASE_PUBLISHING: u32 = 3
+
 pub const LOCK_ACQUIRE_FAST_OK: i32 = 1
 pub const LOCK_ACQUIRE_CONTENDED_WAIT: i32 = 0
 pub const LOCK_ACQUIRE_SELF_REENTRANT_DEADLOCK: i32 = -1
@@ -262,21 +266,21 @@ pub fn exclusive_lease_try_or_check_reentrant(
     let state = builtin.lossy_to[usize](hdr_addr)
     let waiters = state + 4
     let owner = state + 8
+    let site = state + 20
     let ticket = state + 32
-    // State 3 reserves the header while the new owner publishes its identity.
     while true {
-        if atomic_cmpxchg_u32_raw(state, 0, 3, 0) {
+        if atomic_cmpxchg_u32_raw(state, LEASE_FREE, LEASE_PUBLISHING, 0) {
             atomic_store_u64(owner, self_task_id_gen, .Relaxed)
-            unsafe { ptr_store[u32](hdr_addr + 20, 0, site_id) }
-            atomic_store_u32(state, 1, .Release)
+            atomic_store_u32(site, site_id, .Relaxed)
+            atomic_store_u32(state, LEASE_HELD, .Release)
             return LOCK_ACQUIRE_FAST_OK
         }
         let held = atomic_load_u32(state, .Acquire)
-        if held == 0 || held == 3 { continue }
+        if held == LEASE_FREE || held == LEASE_PUBLISHING { continue }
         if self_task_id_gen != 0 && atomic_load_u64(owner, .Relaxed) == self_task_id_gen {
             return LOCK_ACQUIRE_SELF_REENTRANT_DEADLOCK
         }
-        if held == 1 && !atomic_cmpxchg_u32_raw(state, 1, 2, 0) { continue }
+        if held == LEASE_HELD && !atomic_cmpxchg_u32_raw(state, LEASE_HELD, LEASE_CONTENDED, 0) { continue }
         while true {
             let count = atomic_load_u32(waiters, .Relaxed)
             if atomic_cmpxchg_u32_raw(waiters, count, count + 1, 0) { break }

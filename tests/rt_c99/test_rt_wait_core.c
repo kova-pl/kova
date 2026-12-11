@@ -60,6 +60,8 @@ static keel_os_thread_t start(keel_os_thread_fn_t function, void* context) {
 
 extern int32_t keel_wait_exclusive_try_or_reentrant(void*, uint64_t, uint32_t);
 
+enum { EXCLUSIVE_THREADS = 8 };
+
 typedef struct {
     uint32_t state;
     uint32_t waiters;
@@ -80,37 +82,54 @@ typedef struct {
 
 static void try_exclusive(void* context) {
     exclusive_attempt_t* attempt = context;
-    rendezvous(attempt->barrier, 2);
-    attempt->result = keel_wait_exclusive_try_or_reentrant(
-        attempt->header, attempt->task, (uint32_t)attempt->task);
+    for (unsigned race = 0; race < RACES; ++race) {
+        rendezvous(attempt->barrier, EXCLUSIVE_THREADS + 1);
+        attempt->result = keel_wait_exclusive_try_or_reentrant(
+            attempt->header, attempt->task, (uint32_t)attempt->task);
+        if (attempt->result == 1) {
+            CHECK(keel_wait_exclusive_try_or_reentrant(attempt->header, attempt->task, 20) == -1);
+        }
+        rendezvous(attempt->barrier, EXCLUSIVE_THREADS + 1);
+    }
 }
 
 static void exclusive_contention(void) {
     rendezvous_t barrier;
     rendezvous_init(&barrier);
-    for (unsigned race = 0; race < RACES; ++race) {
-        _Alignas(64) exclusive_header_t header = {.resource = 3, .generation = 7};
-        exclusive_attempt_t first = {&barrier, &header, 11, -99};
-        exclusive_attempt_t second = {&barrier, &header, 12, -99};
-        keel_os_thread_t a = start(try_exclusive, &first);
-        keel_os_thread_t b = start(try_exclusive, &second);
-        keel_os_thread_join(a);
-        keel_os_thread_join(b);
-
-        CHECK((first.result == 1 && second.result == 0) ||
-              (first.result == 0 && second.result == 1));
-        uint64_t winner = first.result == 1 ? first.task : second.task;
-        uint64_t loser = first.result == 0 ? first.task : second.task;
-        CHECK(header.owner == winner && header.site == winner);
-        CHECK(header.state == 2 && header.waiters == 1 && header.ticket == loser);
-        CHECK(header.resource == 3 && header.generation == 7);
-        CHECK(keel_wait_exclusive_try_or_reentrant(&header, winner, 20) == -1);
-
-        /* Both threads have joined, so the holder can reset the state directly. */
-        header.state = 0;
-        CHECK(keel_wait_exclusive_try_or_reentrant(&header, loser, 21) == 1);
-        CHECK(header.owner == loser && header.site == 21);
+    _Alignas(64) exclusive_header_t header;
+    exclusive_attempt_t attempts[EXCLUSIVE_THREADS];
+    keel_os_thread_t threads[EXCLUSIVE_THREADS];
+    CHECK(keel_wait_exclusive_try_or_reentrant(NULL, 11, 20) == -1);
+    for (unsigned i = 0; i < EXCLUSIVE_THREADS; ++i) {
+        attempts[i] = (exclusive_attempt_t){&barrier, &header, 11 + i, -99};
+        threads[i] = start(try_exclusive, &attempts[i]);
     }
+    for (unsigned race = 0; race < RACES; ++race) {
+        header = (exclusive_header_t){.resource = 3, .generation = 7};
+        rendezvous(&barrier, EXCLUSIVE_THREADS + 1);
+        rendezvous(&barrier, EXCLUSIVE_THREADS + 1);
+
+        uint64_t winner = 0;
+        for (unsigned i = 0; i < EXCLUSIVE_THREADS; ++i) {
+            if (attempts[i].result == 1) {
+                CHECK(winner == 0);
+                winner = attempts[i].task;
+            } else {
+                CHECK(attempts[i].result == 0);
+            }
+        }
+        CHECK(winner != 0);
+        CHECK(header.owner == winner && header.site == winner);
+        CHECK(header.state == 2 && header.waiters == EXCLUSIVE_THREADS - 1);
+        CHECK(header.ticket >= 11 && header.ticket < 11 + EXCLUSIVE_THREADS && header.ticket != winner);
+        CHECK(header.resource == 3 && header.generation == 7);
+    }
+    for (unsigned i = 0; i < EXCLUSIVE_THREADS; ++i) keel_os_thread_join(threads[i]);
+
+    uint64_t previous_waiter = header.ticket;
+    header.state = 0;
+    CHECK(keel_wait_exclusive_try_or_reentrant(&header, previous_waiter, 21) == 1);
+    CHECK(header.owner == previous_waiter && header.site == 21);
     rendezvous_destroy(&barrier);
 }
 
