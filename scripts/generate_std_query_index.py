@@ -48,20 +48,32 @@ COMPILER_SURFACE = {
     ),
 }
 EXAMPLES = {
-    "std.task.TaskMgr": 'using let tasks = TaskMgr.new(1)',
-    "std.sync.Mutex": 'using let lock = Mutex[i64].create(0)',
-    "std.sync.Channel": 'using let ch = Channel.create(1)',
+    "std.task.TaskMgr": 'let tasks = TaskMgr.new(1); defer tasks.destroy()',
+    "std.sync.Mutex": 'let lock = Mutex[i64].create(0); defer lock.destroy()',
+    "std.sync.Channel": 'let ch = Channel.create(1); defer ch.destroy()',
     "std.mem.SharedBuffer":
         'fn share(buf: SharedBuffer[u8]) -> SharedBuffer[u8] { return buf.retain() }',
-    "std.err.AnyError": 'using let err = AnyError.msg("missing configuration")',
-    "std.collections.HashMap": 'using let map = HashMap[String, i64].new()',
-    "std.collections.Vec": 'using let values = Vec[i64].new()',
+    "std.err.AnyError": 'fn report() -> AnyError { return AnyError.msg("missing configuration") }',
+    "std.collections.HashMap": 'let map = HashMap[String, i64].new(); defer map.destroy()',
+    "std.collections.Vec": 'let values = Vec[i64].new(); defer values.destroy()',
     "std.text.Regex": 'let re = Regex.compile("a+") catch { return }',
-    "std.json.JsonBuilder": 'using let json = JsonBuilder.create()',
+    "std.json.JsonBuilder": 'let mut json = JsonBuilder.create(); defer json.close()',
     "std.http.HttpClient":
         'fn fetch() { let _ = HttpClient.get_url("http://localhost/") }',
-    "std.net.TcpListener": 'using let listener = TcpListener.bind("127.0.0.1", 0) catch { return }',
+    "std.net.TcpListener": 'let mut s = TcpListener.bind("127.0.0.1", 0) catch { return }; defer s.close()',
     "std.fs.File": 'fn read(file: File) { let _ = file.read(64) }',
+}
+PREFERRED_MEMBERS = {
+    "std.collections.HashMap": ("insert", "get", "remove"),
+    "std.collections.Vec": ("push", "index_get", "len"),
+    "std.err.AnyError": ("context", "code", "message"),
+    "std.fs.File": ("read", "write", "metadata"),
+    "std.http.HttpClient": ("get_url", "post_url", "get_loopback"),
+    "std.json.JsonBuilder": ("begin_object", "field_str", "finish"),
+    "std.mem.SharedBuffer": ("retain", "get", "slice"),
+    "std.sync.Channel": ("send", "recv", "try_recv"),
+    "std.sync.Mutex": ("with_lock", "update", "replace"),
+    "std.task.TaskMgr": ("spawn", "join", "isolated"),
 }
 CLEANUP = ("destroy", "close", "release", "dispose", "deinit", "teardown", "abort")
 FACTORIES = ("new", "create", "open", "bind", "connect", "compile", "msg", "parse", "with_capacity")
@@ -100,9 +112,14 @@ def balanced_end(text, start):
 
 def signature_stop(text, start):
     index = start
-    while index < len(text) and text[index] not in "{\n;":
+    while index < len(text) and text[index] not in "{};":
         if text[index] in "([":
             index = balanced_end(text, index)
+        elif text[index] == "\n":
+            continuation = re.match(r"\s*->", text[index:])
+            if continuation is None:
+                break
+            index += continuation.end()
         else:
             index += 1
     return index
@@ -262,19 +279,18 @@ def type_card(symbol, export, members, import_line, example=None, preferred=""):
     primary = next((by_name[name] for name in FACTORIES if name in by_name), None)
     clean = [name for name in CLEANUP if name in by_name]
     example = example or EXAMPLES.get(symbol) or fallback_example(export, members)
-    cleanup = ("using let, or " if example.startswith("using let") else "") + " / ".join(
-        f".{name}()" for name in clean[:2]
-    ) if clean else ""
+    cleanup = f"Cleanup: .{clean[0]}()" if clean else None
     card = {
         "import": import_line,
         "constructor": f"{export.name}.{primary.signature}" if primary else None,
-        "cleanup": cleanup or None,
+        "cleanup": cleanup,
         "members": [],
         "example": example,
     }
+    order = {name: rank for rank, name in enumerate(PREFERRED_MEMBERS.get(symbol, ()))}
     candidates = sorted(
         (member for member in members if member != primary and member.name not in CLEANUP),
-        key=lambda member: (member.name != preferred, member.name),
+        key=lambda member: (member.name != preferred, order.get(member.name, len(order)), member.name),
     )
     for member in candidates[:3]:
         card["members"].append(member.signature)
@@ -404,9 +420,20 @@ def index_bytes(rows, version):
 
 
 def doc_examples(examples):
-    blocks = []
+    modules = defaultdict(list)
     for import_line, example in sorted(examples):
-        blocks.append(f"/// ```kova,no_run\n/// {import_line}\n/// {example}\n/// ```")
+        modules[import_line.split(".{", 1)[0]].append((import_line, example))
+    blocks = []
+    for entries in modules.values():
+        imports = dict.fromkeys(import_line for import_line, _ in entries)
+        lines = ["```kova,no_run", *imports]
+        for index, (_, example) in enumerate(entries):
+            if example.startswith("fn "):
+                example = re.sub(r"^fn \w+", f"fn query_example_{index}", example)
+            else:
+                example = f"fn query_example_{index}() {{ {example} }}"
+            lines.append(example)
+        blocks.append("\n".join("/// " + line for line in [*lines, "```" ]))
     return ("\n///\n".join(blocks) + "\n").encode()
 
 
