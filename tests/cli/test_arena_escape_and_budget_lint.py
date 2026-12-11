@@ -175,6 +175,20 @@ fn main() -> i64 {
         self.assert_ok("check", source)
         self.assert_ok("run", source, "--sanitize=mem")
 
+    def test_errdefer_keeps_result_payload_origin(self):
+        self.assert_escape(self.source("""
+enum Failure { Unavailable }
+fn child() -> Result[Vec[i64], Failure] { return Ok(Vec[i64].new()) }
+fn leak() -> Result[Vec[i64], Failure] {
+    let scratch = ArenaMgr.create(65536)
+    defer scratch.destroy()
+    return with (mem: scratch) {
+        errdefer { println("rollback") }
+        child()
+    }
+}
+"""))
+
     def test_owned_capacity_and_slice(self):
         source = self.source("""
 fn main() -> i64 {
