@@ -65,16 +65,10 @@ def main():
     # The compiler canonicalizes source paths to verify that bundled modules
     # belong to the selected distribution. Keep their sources inside it.
     shutil.copytree(args.source / "core", args.destination / "core")
-    # The seed and the prebuilt Stage-0 authorize atomic intrinsics in rt.atomic.
     staged_rt = args.destination / "runtime"
     shutil.copytree(args.source / "runtime", staged_rt)
-    atomic = (args.source / "core" / "atomic.kova").read_text(encoding="utf-8")
-    # Older bootstrap compilers classify unannotated foreign atomics as I/O.
-    # This compatibility annotation is confined to the generated Stage-0 copy;
-    # the current compiler models these intrinsics as non-I/O without claiming
-    # their memory operations are pure.
-    atomic = atomic.replace('extern "C" fn __kovar_llvm_atomic_',
-                            '@pure\nextern "C" fn __kovar_llvm_atomic_')
+    atomic = (args.source / "bootstrap" / "stage0_atomic.kova").read_text(encoding="utf-8")
+    (args.destination / "core" / "atomic.kova").write_text(atomic, encoding="utf-8")
     (staged_rt / "atomic.kova").write_text(
         atomic.replace("package core.atomic", "package rt.atomic"), encoding="utf-8",
     )
