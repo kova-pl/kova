@@ -143,6 +143,16 @@ class ProgressiveLintTests(CliTest):
         report = self.lint(path, "--no-baseline", status=1)
         self.assertIn("E0805", {d["code"] for d in report["errors"]})
 
+    def test_denied_perf_hint_is_reported(self):
+        path = self.source("perf_policy.kova", """
+            struct Huge { words: [20]i64 }
+            @hot
+            @deny(W_PERF_LARGE_PARAM)
+            pub fn consume(value: Huge) -> i64 { return value.words[0] }
+        """)
+        report = self.lint(path, "--no-baseline", "--perf-hints", status=1)
+        self.assertIn("E0809", {item["code"] for item in report["errors"]})
+
     def test_must_use_struct_and_named_underscore_result(self):
         path = self.source("must_use.kova", """
             @must_use("keep the ticket")
