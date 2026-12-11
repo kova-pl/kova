@@ -1585,10 +1585,29 @@ fn check_scoped_suspend(st: CompilerState, pos: i64, name: String, effects: i64)
 }
 
 fn check_scoped_capture(st: CompilerState, pos: i64, binding: i64) {
-    if read_state_cell(st.closure_captures) == 0 || binding >= read_state_cell(st.closure_base) { return }
+    let base = read_state_cell(st.closure_base)
+    if read_state_cell(st.closure_captures) == 0 || binding >= base { return }
     if scoped_mut_cb_mask(st, var_type(st, binding)) != 0 ||
-        str_starts_with(svec_get(st.var_cleanup_places, binding), "$scoped_mut.") {
+        str_starts_with(svec_get(st.var_cleanup_places, binding), "$scoped_mut.") ||
+        (ivec_get(st.var_managers, binding) > 0 && type_reaches(st, var_type(st, binding), 3, 0) &&
+            has_scoped_mut_binding(st, base)) {
         report_error_at(st, pos, "E0943", "closure captures a scoped mutable borrow. Use the borrow inside its callback.")
+    }
+}
+
+fn has_scoped_mut_binding(st: CompilerState, limit: i64) -> bool {
+    let mut binding = 0
+    while binding < limit {
+        if str_starts_with(svec_get(st.var_cleanup_places, binding), "$scoped_mut.") { return true }
+        binding += 1
+    }
+    return false
+}
+
+fn check_scoped_borrow_transfer(st: CompilerState, pos: i64, ty: i64, value: String) {
+    if has_decl_flag(read_state_cell(st.current_fn_flags), SCOPED_MUT_BODY_FLAG) &&
+        type_reaches(st, ty, 3, 0) && placement_origin(st, ty, value) > 0 {
+        report_error_at(st, pos, "E0943", "scoped mutable borrow may escape through this value. Pass an owned value instead.")
     }
 }
 
@@ -1622,6 +1641,7 @@ fn parse_scoped_mut_arguments(st: CompilerState, pos: i64, ty: i64, operands: i6
             }
         } else {
             capture_operand(st, operands, param, false)
+            check_scoped_borrow_transfer(st, arg_pos, get_last_ty(st), svec_get(ivec_get(operands, 0), operand))
             if param >= 0 { coerce_operand(st, operands, operand, arg_pos, param, "scoped mutable callback") }
         }
         index += 1
@@ -1760,8 +1780,9 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool, isolating: bool,
     while i < ivec_len(params) {
         let ty: i64 = ivec_get(params, i)
         let mutable = scoped_mut_parameter(scoped, i)
-        let name = flow_reg_var(st, ivec_get(locations, i),
-            if mutable { type_component(st, ty, 0) } else { ty }, if mutable { 1 } else { 0 })
+        let location = ivec_get(locations, i)
+        let name = if mutable { flow_reg_parameter(st, location, type_component(st, ty, 0), 1, false) }
+            else { flow_reg_var(st, location, ty, 0) }
         let argument = if mutable { "$scoped_mut." + name } else { name }
         if mutable {
             let binding = var_count(st) - 1
@@ -1799,7 +1820,7 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool, isolating: bool,
     }
     if !str_eq(tail, "") {
         let tail_pos: i64 = cur_pos(st) - 1
-        if scoped != 0 {
+        if scoped != 0 && type_reaches(st, actual, 3, 0) {
             check_placement_origin_escape(st, tail_pos, placement_origin(st, actual, tail), 0)
         }
         if spawning && actual != 3 {
@@ -2115,7 +2136,9 @@ fn infer_call_arguments(st: CompilerState, template: i64, args: i64, operands: i
         let expected = if scoped == 0 { resolve_signature_type(st, source, parameters, args) }
             else { infer_scoped_callback_type(st, source, parameters, args) }
         capture_borrowed_argument(st, arg_pos, operands, expected, true, i, signature_effect_parameter(signature))
-        flow_value_use(st, arg_pos, svec_get(ivec_get(operands, 0), i), get_last_ty(st), parameter_use(ivec_get(signature, 11), i))
+        let value = svec_get(ivec_get(operands, 0), i)
+        check_scoped_borrow_transfer(st, arg_pos, get_last_ty(st), value)
+        flow_value_use(st, arg_pos, value, get_last_ty(st), parameter_use(ivec_get(signature, 11), i))
         let saved_deduction: i64 = read_state_cell(st.const_deduction_pos)
         write_state_cell(st.const_deduction_pos, arg_pos)
         let actual = get_last_ty(st)
@@ -2913,6 +2936,7 @@ fn collect_effect_arguments(st: CompilerState, name: String, params: i64, moves:
         let values = ivec_get(operands, 0)
         let value = svec_get(values, argc)
         let actual = get_last_ty(st)
+        check_scoped_borrow_transfer(st, arg_pos, actual, value)
         if scoped_mut_cb_mask(st, expected) != scoped_mut_cb_mask(st, actual) {
             scoped_mut_type_error(st, arg_pos)
         }
@@ -3739,6 +3763,7 @@ fn parse_raw_assignment(st: CompilerState, op: i64) {
     let previous: i64 = begin_capture(st)
     let rhs: String = parse_expected(st, ty)
     let actual: i64 = get_last_ty(st)
+    check_scoped_borrow_transfer(st, rhs_pos, actual, rhs)
     flow_value_use(st, rhs_pos, rhs, actual, 8)
     let prelude: String = end_capture(st, previous)
     let mut value: String = rhs

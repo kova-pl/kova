@@ -120,7 +120,7 @@ def test_mutable_argument_lowering(kova):
     source = CONFORMANCE / "c4_scoped_mut_fn_p0.keel"
     kova.run("run", source)
     ir = kova.run("build", source, "--emit-llvm", "-o", "scoped").stdout.decode()
-    callbacks = re.findall(r"^define .*\$closure\..*?^}", ir, re.MULTILINE | re.DOTALL)
+    callbacks = re.findall(r"^define [^\n]*\$closure\.[^\n]*\n.*?^}", ir, re.MULTILINE | re.DOTALL)
     scoped = [body for body in callbacks if "ptr noalias nocapture nonnull" in body.splitlines()[0]]
     assert len(scoped) == 2, ir
     assert any(body.splitlines()[0].count("ptr noalias nocapture nonnull") == 2 for body in scoped)
