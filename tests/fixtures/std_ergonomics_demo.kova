@@ -11,10 +11,7 @@ import std.json
 import std.text.{contains}
 
 fn require(label: String, passed: bool) -> void {
-    if !passed {
-        println("FAIL: " + label)
-    }
-    assert_eq(if passed { 1 } else { 0 }, 1)
+    assert_msg(passed, label)
 }
 
 fn test_fmt() -> void {
@@ -101,8 +98,8 @@ fn test_err() -> void {
     println("std.err PASS")
 }
 
-fn require_cli_error(command: Command, args: []String, kind: CommandErrKind) -> void {
-    require("CLI parse error", match command.parse_slice(args) {
+fn require_cli_error(command: Command, args: []String, kind: CommandErrKind, label: String) -> void {
+    require(label, match command.parse_slice(args) {
         Err(error) => error.kind == kind,
         Ok(_) => false,
     })
@@ -126,9 +123,11 @@ fn test_cli() -> i64 {
                 options.get(2) == Some(""))
             let files = parsed.get_arg_all("files")
             defer files.destroy()
-            require("sentinel and positional order", files.len() == 3 &&
-                files.get(0) == Some("file") && files.get(1) == Some("--help") &&
-                files.get(2) == Some("-p"))
+            let trailing = parsed.trailing()
+            defer trailing.destroy()
+            require("sentinel and positional order", files.len() == 1 &&
+                files.get(0) == Some("file") && trailing.len() == 2 &&
+                trailing.get(0) == Some("--help") && trailing.get(1) == Some("-p"))
             parsed.get_i64_or("port", 0)
         },
         ParseResult.ExitText(_) => 0,
@@ -143,16 +142,17 @@ fn test_cli() -> i64 {
             contains(help, "--flag") && contains(help, "Listen port"),
         ParseResult.Matched(_) => false,
     })
-    require_cli_error(command, ["file", "--unknown"], CommandErrKind.UnknownFlag)
-    require_cli_error(command, ["-p", "--"], CommandErrKind.MissingValue)
-    require_cli_error(command, ["--port=8z"], CommandErrKind.InvalidInt)
-    require_cli_error(command, ["-p", "9223372036854775808"], CommandErrKind.InvalidInt)
-    require_cli_error(command, ["-f", "--flag"], CommandErrKind.DuplicateOption)
-    require_cli_error(command.opt(Opt.flag("other").short("f")), [], CommandErrKind.InvalidSpec)
+    require_cli_error(command, ["file", "--unknown"], CommandErrKind.UnknownFlag, "unknown flag")
+    require_cli_error(command, ["-p", "--"], CommandErrKind.MissingValue, "missing value before sentinel")
+    require_cli_error(command, ["--port=8z"], CommandErrKind.InvalidInt, "invalid integer")
+    require_cli_error(command, ["-p", "9223372036854775808"], CommandErrKind.InvalidInt, "integer overflow")
+    require_cli_error(command, ["-p", "1", "--port=2"], CommandErrKind.DuplicateOption, "duplicate integer option")
     require("signed integer minimum", match (command.parse_slice(["-p", "-9223372036854775808"]) catch { return 0 }) {
         ParseResult.Matched(parsed) => parsed.get_i64("port") == Some(-9223372036854775808),
         ParseResult.ExitText(_) => false,
     })
+    let mut duplicate = command
+    require_cli_error(duplicate.opt(Opt.flag("other").short("f")), [], CommandErrKind.DuplicateOption, "duplicate short name")
     println("std.cli PASS")
     return port
 }
