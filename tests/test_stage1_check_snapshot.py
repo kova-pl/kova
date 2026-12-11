@@ -136,6 +136,7 @@ fn main() {
     let claims = [Claim { value: 0 }; 32]
     let empty: [0]i64 = [0; 0]
     let values = [1, 2, 3]
+    let triple: (i64, i64, i64) = (1, 2, 3)
 }
 """, encoding="utf-8")
         assert_syntax_clean(compiler, arrays)
