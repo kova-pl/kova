@@ -12,36 +12,85 @@ import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
-PACKAGE = re.compile(r"^package[ \t]+(std(?:\.[A-Za-z_]\w*)+)", re.MULTILINE)
+PACKAGE = re.compile(
+    r"package[ \t\r\n]+(std(?:[ \t\r\n]*\.[ \t\r\n]*[A-Za-z_][A-Za-z_0-9]*)+)"
+    r"[ \t]*(?=$|[\r\n;]|//|/\*)",
+)
+HEADER_TRIVIA = re.compile(r"[ \t\r\n;]+|//[^\r\n]*|/\*")
+BLOCK_COMMENT = re.compile(r"/\*|\*/")
 EXPORT = re.compile(
     r'^pub[ \t]+(?:extern[ \t]+"[^"]+"[ \t]+)?'
     r'(?:fn|struct|enum|trait|type|const|union)[ \t]+([A-Za-z_]\w*)',
     re.MULTILINE,
 )
+# These legacy API sketches ship beside the source that implements them.
+REFERENCE_IMPLEMENTATIONS = {
+    "collections/btree/btree_contract.kova": "collections/btree/btree.keel",
+    "collections/lru/lru_contract.kova": "collections/lru/lru.keel",
+    "iter/generic/iterator_contract.kova": "iter/generic/generic.keel",
+    "sync/rwlock/rwlock.kova": "sync/rwlock/rwlock.keel",
+    "unicode/text/text.kova": "unicode/text/text.keel",
+}
+REFERENCE_PREFIXES = ("// Reference-only ", "// Keel public API reference ")
+
+
+def source_package(source):
+    offset = 0
+    while trivia := HEADER_TRIVIA.match(source, offset):
+        offset = trivia.end()
+        if trivia[0] == "/*":
+            depth = 1
+            for boundary in BLOCK_COMMENT.finditer(source, offset):
+                depth += 1 if boundary[0] == "/*" else -1
+                if depth == 0:
+                    offset = boundary.end()
+                    break
+            else:
+                return None
+    declaration = PACKAGE.match(source, offset)
+    if declaration is not None:
+        return ".".join(part.strip() for part in declaration[1].split("."))
+    return None
+
+
+def public_sources(directory, internal):
+    for path in sorted(directory.iterdir()):
+        if path == internal:
+            continue
+        if path.is_dir():
+            yield from public_sources(path, internal)
+        elif path.suffix in {".keel", ".kova"}:
+            yield path
 
 
 def discover_packages(source_root):
+    std = source_root / "std"
     packages = {}
-    for path in sorted((source_root / "std").rglob("*")):
-        if path.suffix not in {".keel", ".kova"}:
-            continue
+    implementations = set()
+    references = {}
+    for path in public_sources(std, std / "internal"):
+        relative = path.relative_to(std).as_posix()
         source = path.read_text(encoding="utf-8")
-        declaration = PACKAGE.search(source)
-        if declaration is None:
+        if relative in REFERENCE_IMPLEMENTATIONS and source.startswith(REFERENCE_PREFIXES):
+            references[relative] = REFERENCE_IMPLEMENTATIONS[relative]
             continue
-        package = declaration[1]
-        if package == "std.internal" or package.startswith("std.internal."):
-            continue
+        package = source_package(source)
+        if package is None or package == "std.internal" or package.startswith("std.internal."):
+            raise ValueError(f"{path.relative_to(source_root)} has no recognized public package declaration")
         exports = EXPORT.findall(source)
         packages.setdefault(package, set()).update(exports)
+        implementations.add(relative)
 
-        # The loader also exposes directory roots by path. Some roots share
-        # a package declaration with another directory (for example, cmap).
-        if path.stem == path.parent.name:
-            module = ".".join(path.parent.relative_to(source_root).parts)
-            if module != "std.internal" and not module.startswith("std.internal."):
-                packages.setdefault(module, set()).update(exports)
+        # Reconcile both root spellings the loader exposes. Other directories
+        # can group subpackages or assets without having their own entry file.
+        if path.parent == std or path.stem == path.parent.name:
+            root = path.with_suffix("") if path.parent == std else path.parent
+            module = ".".join(root.relative_to(source_root).parts)
+            packages.setdefault(module, set()).update(exports)
 
+    for reference, implementation in references.items():
+        if implementation not in implementations:
+            raise ValueError(f"std/{reference} has no discovered implementation at std/{implementation}")
     return packages
 
 
@@ -76,7 +125,10 @@ def main():
     parser.add_argument("kova", type=Path, help="Stage-1 compiler executable")
     compiler = parser.parse_args().kova.resolve(strict=True)
 
-    packages = discover_packages(ROOT)
+    try:
+        packages = discover_packages(ROOT)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
     if not packages:
         parser.error("discovered no public std packages")
 
