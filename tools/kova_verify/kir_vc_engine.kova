@@ -105,6 +105,8 @@ struct VcCtx {
     contracts: FnContracts,
     inline_depth: i64,
     buffer_widths: Vec[BufferWidth],
+    contract_old: Option[SymEnv] = None,
+    contract_depth: i64 = 0,
 }
 
 fn vc_next_id(ctx: VcCtx, slot: i64) -> i64 {
@@ -187,6 +189,14 @@ fn ann_first_str_arg(a: JsonArena, ann_node: i64) -> String {
     return strip_outer_quotes(j_get_str(a, arg0, "source"))
 }
 
+const TYPED_CONTRACT_PREFIX: String = "@hir/"
+
+fn contract_argument(a: JsonArena, annotation: i64) -> String {
+    let expr = j_get(a, annotation, "typed_expr")
+    if j_kind(a, expr) == J_ARR { return TYPED_CONTRACT_PREFIX + fmt_i64(expr) }
+    return ann_first_str_arg(a, annotation)
+}
+
 fn parse_dec_i64(raw: String) -> i64 {
     let t = strip_outer_quotes(raw)
     if t.len == 0 { return 0 }
@@ -229,13 +239,18 @@ pub fn extract_fn_contracts(a: JsonArena, fn_node: i64) -> FnContracts {
         let ann = j_at(a, anns, i)
         let nm = ann_short_name(j_get_str(a, ann, "name"))
         if nm == "requires" {
-            c.requires_exprs.push(ann_first_str_arg(a, ann))
+            c.requires_exprs.push(contract_argument(a, ann))
             c.has_contracts = true
         } else if nm == "ensures" {
-            c.ensures_exprs.push(ann_first_str_arg(a, ann))
+            c.ensures_exprs.push(contract_argument(a, ann))
+            c.has_contracts = true
+        } else if nm == "invariant" {
+            let expr = contract_argument(a, ann)
+            c.requires_exprs.push(expr)
+            c.ensures_exprs.push(expr)
             c.has_contracts = true
         } else if nm == "loop_invariant" {
-            c.loop_invs.push(ann_first_str_arg(a, ann))
+            c.loop_invs.push(contract_argument(a, ann))
             c.has_contracts = true
         } else if nm == "decreases" {
             c.decreases_expr = ann_first_str_arg(a, ann)
@@ -1305,7 +1320,7 @@ fn eval_kir_call(ctx: VcCtx, expr_node: i64, start_env: SymEnv, start_pc: String
             let mut rqi = 0
             while rqi < callee_contracts.requires_exprs.len() {
                 let rq = callee_contracts.requires_exprs.index_get(rqi)
-                if let Ok(rq_v) = compile_contract_expr(rq, call_env, call_old, meta_i64()) {
+                if let Ok(rq_v) = compile_vc_contract(ctx, rq, call_env, call_old, meta_i64(), pc) {
                     emit_safety_vc(ctx, pc, "call_precondition", "callee " + link_name + " @requires: " + rq, rq_v.expr)
                 }
                 rqi += 1
@@ -1316,7 +1331,7 @@ fn eval_kir_call(ctx: VcCtx, expr_node: i64, start_env: SymEnv, start_pc: String
             let mut eni = 0
             while eni < callee_contracts.ensures_exprs.len() {
                 let en = callee_contracts.ensures_exprs.index_get(eni)
-                if let Ok(en_v) = compile_contract_expr(en, call_env, call_old, meta_i64()) {
+                if let Ok(en_v) = compile_vc_contract(ctx, en, call_env, call_old, meta_i64(), pc) {
                     ctx.assumptions.push("(=> " + pc + " " + en_v.expr + ")")
                 }
                 eni += 1
@@ -1330,6 +1345,61 @@ fn eval_kir_call(ctx: VcCtx, expr_node: i64, start_env: SymEnv, start_pc: String
     return ExprOut { val: fv, env: env, continuing_pc: pc }
 }
 
+// Reject unknown operations before evaluation. The runtime KIR evaluator
+// uses recovery values for unsupported statements, which are unsuitable as
+// contract assumptions.
+fn supported_contract_term(a: JsonArena, node: i64, depth: i64) -> bool {
+    if depth >= 128 || j_kind(a, node) != J_ARR { return false }
+    let op = j_str(a, j_at(a, node, 0))
+    if op == "bool" || op == "int" || op == "var" { return true }
+    if op == "scalar" { return resolve_machine_type(j_str(a, j_at(a, node, 1))).is_supported }
+    if op == "bin" {
+        let operator = j_str(a, j_at(a, node, 1))
+        let supported = operator == "&&" || operator == "||" || operator == "==" || operator == "!=" ||
+            operator == "<" || operator == "<=" || operator == ">" || operator == ">=" ||
+            operator == "+" || operator == "-" || operator == "*" || operator == "/" || operator == "%" ||
+            operator == "&" || operator == "|" || operator == "^" || operator == "<<" || operator == ">>"
+        return supported && supported_contract_term(a, j_at(a, node, 2), depth + 1) &&
+            supported_contract_term(a, j_at(a, node, 3), depth + 1)
+    }
+    if op == "un" {
+        let operator = j_str(a, j_at(a, node, 1))
+        return (operator == "!" || operator == "~" || operator == "-") &&
+            supported_contract_term(a, j_at(a, node, 2), depth + 1)
+    }
+    if op == "cast" {
+        return resolve_machine_type(j_str(a, j_at(a, node, 1))).is_supported && supported_contract_term(a, j_at(a, node, 2), depth + 1)
+    }
+    if op == "field" || op == "old" {
+        return supported_contract_term(a, j_at(a, node, 1), depth + 1)
+    }
+    if op == "call" {
+        let callee = find_fn_by_link_name(a, j_str(a, j_at(a, node, 1)))
+        if callee < 0 || j_kind(a, j_get(a, callee, "kir_body")) != J_ARR { return false }
+        for i in 2..j_len(a, node) {
+            if !supported_contract_term(a, j_at(a, node, i), depth + 1) { return false }
+        }
+        return true
+    }
+    return false
+}
+
+fn compile_vc_contract(ctx: VcCtx, raw: String, env: SymEnv, old_env: SymEnv,
+                       default_int_meta: TypeMeta, pc: String) -> Result[SmtVal, String] {
+    if !str_has_prefix(raw, TYPED_CONTRACT_PREFIX) {
+        return compile_contract_expr(raw, env, old_env, default_int_meta)
+    }
+    let node = parse_dec_i64(str_sub(raw, TYPED_CONTRACT_PREFIX.len(), raw.len()))
+    if ctx.contract_depth >= 4 || !supported_contract_term(ctx.arena, node, 0) {
+        return Err("unsupported typed contract expression")
+    }
+    let mut nested = ctx
+    nested.contract_old = Some(old_env)
+    nested.contract_depth += 1
+    let result = eval_kir_expr(nested, node, sym_env_clone(env), pc)
+    if !result.val.is_bool { return Err("typed contract expression must yield bool") }
+    return Ok(result.val)
+}
 
 fn eval_kir_expr(ctx: VcCtx, node: i64, start_env: SymEnv, start_pc: String) -> ExprOut {
     let a = ctx.arena
@@ -1339,6 +1409,16 @@ fn eval_kir_expr(ctx: VcCtx, node: i64, start_env: SymEnv, start_pc: String) -> 
     let tag = j_str(a, j_at(a, node, 0))
     if tag == "block" {
         return eval_kir_block(ctx, node, start_env, start_pc)
+    }
+    if tag == "old" {
+        if let Some(entry) = ctx.contract_old {
+            let old = eval_kir_expr(ctx, j_at(a, node, 1), sym_env_clone(entry), start_pc)
+            return ExprOut { val: old.val, env: start_env, continuing_pc: old.continuing_pc }
+        }
+    }
+    if tag == "int" {
+        let literal = j_str(a, j_at(a, node, 1))
+        return ExprOut { val: smt_bv_lit_decimal(literal, meta_i64()), env: start_env, continuing_pc: start_pc }
     }
     if tag == "scalar" {
         let ty = j_str(a, j_at(a, node, 1))
@@ -1984,14 +2064,14 @@ fn loop_body_mutates_kind(a: JsonArena, kir: i64, start_idx: i64, end_idx: i64, 
     return false
 }
 
-fn compile_loop_inv_conj(invs: Vec[String], env: SymEnv, old_env: SymEnv) -> Result[String, String] {
+fn compile_loop_inv_conj(ctx: VcCtx, invs: Vec[String], env: SymEnv, old_env: SymEnv, pc: String) -> Result[String, String] {
     let mut conj = "true"
     let mut i = 0
     while i < invs.len() {
         let clauses = split_top_level_conjuncts(invs.index_get(i))
         let mut ci = 0
         while ci < clauses.len() {
-            let iv = try compile_contract_expr(clauses.index_get(ci), env, old_env, meta_i64())
+            let iv = try compile_vc_contract(ctx, clauses.index_get(ci), env, old_env, meta_i64(), pc)
             conj = smt_and(conj, iv.expr)
             ci += 1
         }
@@ -2015,7 +2095,7 @@ fn emit_split_loop_inv_vcs(
         let mut ci = 0
         while ci < clauses.len() {
             let ctext = clauses.index_get(ci)
-            let cexpr = match compile_contract_expr(ctext, env, old_env, meta_i64()) {
+            let cexpr = match compile_vc_contract(ctx, ctext, env, old_env, meta_i64(), pc) {
                 Ok(v) => v.expr,
                 Err(_) => "false",
             }
@@ -2024,6 +2104,19 @@ fn emit_split_loop_inv_vcs(
         }
         i += 1
     }
+}
+
+fn loop_contracts(ctx: VcCtx, annotations: i64) -> Vec[String] {
+    if j_kind(ctx.arena, annotations) != J_ARR { return ctx.contracts.loop_invs }
+    let clauses = ctx.contracts.loop_invs.clone()
+    for i in 0..j_len(ctx.arena, annotations) {
+        let entry = j_at(ctx.arena, annotations, i)
+        let name = j_get_str(ctx.arena, entry, "name")
+        if name == "loop_invariant" || name == "invariant" {
+            clauses.push(contract_argument(ctx.arena, entry))
+        }
+    }
+    return clauses
 }
 
 fn exec_kir_stmt_range(ctx: VcCtx, kir: i64, start_idx: i64, end_idx: i64, start_env: SymEnv, start_pc: String) -> StmtExecOut {
@@ -2145,9 +2238,10 @@ fn exec_kir_stmt_range(ctx: VcCtx, kir: i64, start_idx: i64, end_idx: i64, start
         } else if tag == "WHILE" {
             let endw = find_matching_endwhile(a, kir, i, end_idx)
             let cond_node = j_at(a, st, 1)
-            if ctx.contracts.loop_invs.len() > 0 {
+            let loop_invs = loop_contracts(ctx, j_at(a, st, 2))
+            if loop_invs.len() > 0 {
                 let old_snap = sym_env_clone(env)
-                emit_split_loop_inv_vcs(ctx, pc, "loop_init", "loop invariant holds on entry", ctx.contracts.loop_invs, env, old_snap)
+                emit_split_loop_inv_vcs(ctx, pc, "loop_init", "loop invariant holds on entry", loop_invs, env, old_snap)
 
                 let havoc_env = sym_env_clone(env)
                 let mods = collect_loop_modified_vars(a, kir, i + 1, endw)
@@ -2205,7 +2299,7 @@ fn exec_kir_stmt_range(ctx: VcCtx, kir: i64, start_idx: i64, end_idx: i64, start
                     sym_env_set(havoc_env, "__word_mem", smt_array_expr(wm_sym, "arr_i64"))
                     sym_env_set(havoc_env, "__word_init", smt_array_expr(wi_sym, "arr_bool"))
                 }
-                let inv_havoc = compile_loop_inv_conj(ctx.contracts.loop_invs, havoc_env, old_snap) catch { "false" }
+                let inv_havoc = compile_loop_inv_conj(ctx, loop_invs, havoc_env, old_snap, pc) catch { "false" }
                 let co_h = eval_kir_expr(ctx, cond_node, havoc_env, smt_and(pc, inv_havoc))
                 let cb_h = smt_cast_bv(co_h.val, resolve_machine_type("bool"))
                 let body_pc = smt_and(co_h.continuing_pc, cb_h.expr)
@@ -2228,7 +2322,7 @@ fn exec_kir_stmt_range(ctx: VcCtx, kir: i64, start_idx: i64, end_idx: i64, start
                 let body_out = exec_kir_stmt_range(ctx, kir, i + 1, endw, sym_env_clone(co_h.env), body_pc)
                 if body_out.fallthrough_pc != "false" {
                     emit_split_loop_inv_vcs(ctx, body_out.fallthrough_pc, "loop_consecution",
-                        "loop invariant preserved by iteration", ctx.contracts.loop_invs, body_out.env, old_snap)
+                        "loop invariant preserved by iteration", loop_invs, body_out.env, old_snap)
                     if has_rank {
                         if let Ok(rv2) = compile_contract_expr(ctx.contracts.decreases_expr, body_out.env, old_snap, meta_i64()) {
                             let target_tm = if rank_signed { meta_i64() } else { TypeMeta { canonical: "u64", bits: 64, signed: false, is_bool: false, is_supported: true } }
@@ -2355,7 +2449,7 @@ pub fn build_function_vc_bundle(a: JsonArena, fn_node: i64) -> Result[VcBundle, 
         if str_contains(rexpr, "word_") { vc_mark_word(ctx) }
         if str_contains(rexpr, "mix_hash") { vc_mark_mix_hash(ctx) }
         if str_contains(rexpr, "forall_range") || str_contains(rexpr, "exists_range") || str_contains(rexpr, "buf_frame_range") { vc_mark_aufbv(ctx) }
-        let rv = try compile_contract_expr(rexpr, env, old_env, meta_i64())
+        let rv = try compile_vc_contract(ctx, rexpr, env, old_env, meta_i64(), pre_conj)
         pre_conj = smt_and(pre_conj, rv.expr)
         ri += 1
     }
@@ -2443,7 +2537,7 @@ pub fn build_function_vc_bundle(a: JsonArena, fn_node: i64) -> Result[VcBundle, 
             let mut eci = 0
             while eci < eclauses.len() {
                 let cexpr = eclauses.index_get(eci)
-                let ev = try compile_contract_expr(cexpr, rp.env, old_env, hint_meta)
+                let ev = try compile_vc_contract(ctx, cexpr, rp.env, old_env, hint_meta, rp.pc)
                 emit_safety_vc(
                     ctx,
                     rp.pc,
