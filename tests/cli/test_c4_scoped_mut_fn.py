@@ -3,10 +3,14 @@
 import json
 import os
 from pathlib import Path
+import re
 
 import pytest
 
-from test_diag_agent_format import Compiler
+from test_diag_agent_format import Compiler, ndjson
+
+
+CONFORMANCE = Path(__file__).resolve().parents[1] / "conformance"
 
 
 @pytest.fixture
@@ -61,3 +65,74 @@ fn main() -> i64 { return visit(|item, delta| may_suspend()) }
     signature["scoped_mut_cb_mask"] = [0]
     metadata.write_text(json.dumps(document), encoding="utf-8")
     assert any(d["code"] == "E0891" for d in kova.diagnostics(consumer))
+
+
+@pytest.mark.parametrize(("source", "code"), [
+    ("struct Holder { callback: fn(mut i64) -> i64 }", "E0943"),
+    ("enum Holder { Callback(fn(mut i64) -> i64) }", "E0943"),
+    ("fn leak(callback: fn(mut i64) -> i64) -> fn(mut i64) -> i64 { return callback }", "E0943"),
+    ("struct Box[T] { item: T }\nfn take(box: Box[fn(mut i64) -> i64]) {}", "E0943"),
+    ("""trait Api { fn answer(self) -> i64 }
+fn erase(callback: fn(mut i64) -> i64) {
+    let erased: dyn Api = callback
+}""", "E0943"),
+    ("""import std.task.{TaskMgr}
+fn escape(manager: TaskMgr, callback: fn(mut i64) -> i64) {
+    let _ = manager.spawn(|| {
+        let mut n: i64 = 0
+        let _ = callback(mut n)
+    })
+}""", "E0943"),
+    ("""fn invoke(callback: fn(mut i64) -> i64) -> i64 {
+    let mut value: i64 = 0
+    return callback(mut value)
+}
+fn wait() -> i64 { return select { tick(0) => 0 } }
+fn main() -> i64 { return invoke(|value| wait()) }""", "E0943"),
+    ("""fn leak(callback: fn(mut [4]i64) -> []i64) {}
+fn main() -> i64 {
+    leak(|item| { return item[..] })
+    return 0
+}""", "E0707"),
+    ("""struct Inner { count: i64 }
+struct Item { child: ref Inner }
+fn leak(callback: fn(mut Item) -> ref Inner) {}
+fn main() -> i64 {
+    leak(|item| { return item.child })
+    return 0
+}""", "E0707"),
+])
+def test_scoped_callback_rejection(kova, source, code):
+    name = kova.source("invalid.keel", source + "\n")
+    assert code in {d["code"] for d in kova.diagnostics(name)}
+
+
+def test_agent_repair(kova):
+    source = kova.source("escape.keel", "struct Holder { callback: fn(mut i64) -> i64 }\n")
+    [record], summary = ndjson(kova.run("check", "--format=agent", source, status=1))
+    assert record["code"] == "E0943"
+    assert record["loc"].startswith("escape.keel:1:")
+    assert "Pass it directly" in record["hint"]
+    assert summary["total_errors"] == 1
+
+
+def test_mutable_argument_lowering(kova):
+    source = CONFORMANCE / "c4_scoped_mut_fn_p0.keel"
+    kova.run("run", source)
+    ir = kova.run("build", source, "--emit-llvm", "-o", "scoped").stdout.decode()
+    callbacks = re.findall(r"^define .*\$closure\..*?^}", ir, re.MULTILINE | re.DOTALL)
+    scoped = [body for body in callbacks if "ptr noalias nocapture nonnull" in body.splitlines()[0]]
+    assert len(scoped) == 2, ir
+    assert any(body.splitlines()[0].count("ptr noalias nocapture nonnull") == 2 for body in scoped)
+    for body in scoped:
+        assert "[1024 x i64]" not in "\n".join(
+            line for line in body.splitlines() if re.search(r"\b(load|store|alloca)\b", line)
+        ), body
+        assert "llvm.memcpy" not in body
+
+
+def test_entity_store_leases(kova):
+    fixture = CONFORMANCE / "c4_entity_store_lease.keel"
+    kova.run("run", fixture, "--sanitize=mem")
+    existing = CONFORMANCE.parent / "stage1_conformance/v05_pos_verified_layout_and_entity_store.keel"
+    assert kova.run("run", existing).stdout == b"46\n"
