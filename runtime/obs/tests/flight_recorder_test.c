@@ -27,7 +27,7 @@ static int count_recorder_trylock(pthread_mutex_t* mutex) {
 #define pthread_mutex_trylock count_recorder_trylock
 #undef atomic_flag_test_and_set_explicit
 #define atomic_flag_test_and_set_explicit observe_fatal_guard
-#include "../flight_recorder.inc"
+#include "../../native/flight_recorder.inc"
 #undef pthread_mutex_trylock
 #undef atomic_flag_test_and_set_explicit
 
