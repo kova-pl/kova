@@ -369,30 +369,44 @@ fn resolve_type_alias(st: CompilerState, pos: i64, alias: i64, args: i64) -> i64
         if !comptime_enter_declaration(st, use_pos, name_pos) { return -1 }
         if read_state_cell(st.alias_request) < 0 { write_state_cell(st.alias_request, pos) }
         let target = ivec_get(current, 2)
-        let next = plain_type_alias_target(st, target, parameters)
+        let (next, next_args) = plain_type_alias_target(st, target, parameters, substitutions)
         if next == 0 { return resolve_signature_type(st, target, parameters, substitutions) }
         current = next
         use_pos = target
-        substitutions = 0
+        substitutions = next_args
     }
     return -1
 }
 
-// Follow an unadorned alias name in the declaration work stack. A type with
-// arguments, operators, or contextual names still goes through the parser.
-fn plain_type_alias_target(st: CompilerState, pos: i64, parameters: i64) -> i64 {
-    if ivec_get(st.tok_kinds, pos) != TOK_IDENT || read_state_cell(st.active_trait) >= 0 { return 0 }
+// Follow a direct alias application, carrying its resolved arguments forward.
+fn plain_type_alias_target(st: CompilerState, pos: i64, parameters: i64, substitutions: i64) -> (i64, i64) {
+    if ivec_get(st.tok_kinds, pos) != TOK_IDENT || read_state_cell(st.active_trait) >= 0 { return (0, 0) }
     let name = token_text(st, pos)
     if name == "Self" || name == "own" || name == "ref" || name == "dyn" ||
-        name == "extern" || name == "fn" || type_parameter_index(st, parameters, name) >= 0 { return 0 }
+        name == "extern" || name == "fn" || type_parameter_index(st, parameters, name) >= 0 { return (0, 0) }
     let saved = cur_pos(st)
     defer set_pos(st, saved)
     set_pos(st, pos + 1)
-    if peek_kind(st) == TOK_DOT && package_name(st, pos) == "std.config" { return 0 }
+    if peek_kind(st) == TOK_DOT && package_name(st, pos) == "std.config" { return (0, 0) }
     let resolved = resolve_package_type_name(st, pos, name)
+    let next = lookup_type_alias(st, resolved)
+    if next == 0 { return (0, 0) }
+    let args_pos = cur_pos(st)
+    if peek_kind(st) == TOK_LBRACKET { skip_type_arguments(st) }
     let suffix = peek_kind(st)
-    if suffix == TOK_LBRACKET || suffix == TOK_PIPE || suffix == TOK_BANG { return 0 }
-    return lookup_type_alias(st, resolved)
+    if suffix == TOK_PIPE || suffix == TOK_BANG { return (0, 0) }
+    set_pos(st, args_pos)
+    let mut args = 0
+    if peek_kind(st) == TOK_LBRACKET {
+        let old_params = read_state_cell(st.active_type_params)
+        let old_args = read_state_cell(st.active_type_args)
+        write_state_cell(st.active_type_params, parameters)
+        write_state_cell(st.active_type_args, substitutions)
+        args = parse_parameter_arguments(st, ivec_get(next, 1), 0)
+        write_state_cell(st.active_type_params, old_params)
+        write_state_cell(st.active_type_args, old_args)
+    }
+    return (next, args)
 }
 
 fn append_error_members(st: CompilerState, pos: i64, members: i64, ty: i64) -> bool {

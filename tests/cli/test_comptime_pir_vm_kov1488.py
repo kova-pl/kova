@@ -191,6 +191,14 @@ const C = f()
         diagnostic = self.reject(fixture, "E0810", "dependency cycle", ".A2047 -> ", ".A0")
         self.assertNotIn("error[E0813]", diagnostic)
 
+    def test_long_generic_type_alias_ring(self):
+        length = 2048
+        fixture = self.source("generic_alias_ring", "".join(
+            f"type A{i}[T] = A{(i + 1) % length}[T]\n" for i in range(length)
+        ) + "struct Use { value: A0[i64] }\n")
+        diagnostic = self.reject(fixture, "E0810", "dependency cycle", ".A2047 -> ", ".A0")
+        self.assertNotIn("error[E0813]", diagnostic)
+
     def test_scalar_call_frames_are_reused(self):
         def allocation_growth(iterations):
             fixture = self.source("scalar_calls", f"""\
