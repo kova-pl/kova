@@ -154,6 +154,18 @@ fn main() -> i64 { return 0 }
         self.assertIn("error[E0946]", diagnostic)
         self.assertIn("field of type `bool`", diagnostic)
 
+    def test_unused_generic_any_bit_pattern_requires_c_layout(self):
+        source = """\
+@any_bit_pattern
+struct Packet[T] { bits: T }
+
+fn main() {}
+"""
+        diagnostic = self.check_source(source, 1)
+        self.assertIn("error[E0946]", diagnostic)
+        self.assertIn("add `@repr(.c)`", diagnostic)
+        self.check_source("@repr(.c)\n" + source, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
