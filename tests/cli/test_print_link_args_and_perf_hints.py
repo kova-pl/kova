@@ -66,6 +66,18 @@ class LinkArgsTest(CliTest):
     def kova(self, *args, compiler=None):
         return self.run_command([compiler or self.compiler, *args], cwd=self.work, env=self.env)
 
+    @unittest.skipIf(WINDOWS, "POSIX shell quoting and literal backslashes require Unix paths")
+    def test_plain_link_args_quote_shell_metacharacters(self):
+        for name in (r"sdk\backslash", "sdk'$;[meta]"):
+            with self.subTest(name=name):
+                sdk = self.work / name
+                shutil.copytree(self.sdk, sdk)
+                compiler = sdk / "bin" / KOVA
+                plain = self.kova("print-link-args", compiler=compiler)
+                args = json.loads(self.kova("print-link-args", "--json", compiler=compiler))["args"]
+                self.assertTrue(any(name in arg for arg in args))
+                self.assertEqual(shlex.split(plain), args)
+
     def test_export_only_object_links_in_c_host(self):
         obj = self.work / "exports.o"
         source = ROOT / "tests/fixtures/c_abi_shared_lib.kova"
