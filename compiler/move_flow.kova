@@ -25,6 +25,8 @@ fn move_flow_start(st: CompilerState) {
     let _condition_join: i64 = ivec_push(graph, -1)
     let _true_exit: i64 = ivec_push(graph, -1)
     let _false_exit: i64 = ivec_push(graph, -1)
+    let _lint_bindings = ivec_push(graph, if st.hir_lint_findings.is_some() { ivec_new() } else { 0 })
+    let _lint_initializers = ivec_push(graph, if st.hir_lint_findings.is_some() { ivec_new() } else { 0 })
     write_state_cell(st.move_flow, graph)
     write_state_cell(st.placed_refs, svec_new())
     write_state_cell(st.placement_depths, ivec_new())
@@ -99,10 +101,12 @@ fn flow_split(st: CompilerState, condition: String) -> i64 {
     let start: i64 = flow_current(st)
     let yes: i64 = flow_label(st)
     let no: i64 = flow_label(st)
-    if !str_eq(condition, "(bool 0)") {
+    let known = if st.hir_lint_findings.is_some() { lint_guard_truth(condition) }
+        else if condition == "(bool 0)" { 0 } else if condition == "(bool 1)" { 1 } else { -1 }
+    if known != 0 {
         flow_link(st, start, yes)
     }
-    if !str_eq(condition, "(bool 1)") {
+    if known != 1 {
         flow_link(st, start, no)
     }
     flow_select(st, yes)
@@ -225,6 +229,10 @@ const FLOW_OWNED_CAPTURE: i64 = 5
 const FLOW_EXIT_UNKNOWN: i64 = -1
 
 fn flow_binding_event(st: CompilerState, id: i64, op: i64, pos: i64) {
+    flow_binding_event_with_ownership(st, id, op, pos, true)
+}
+
+fn flow_binding_event_with_ownership(st: CompilerState, id: i64, op: i64, pos: i64, owns_value: bool) {
     let graph: i64 = read_state_cell(st.move_flow)
     if graph == 0 || id < 0 {
         return
@@ -261,7 +269,12 @@ fn flow_binding_event(st: CompilerState, id: i64, op: i64, pos: i64) {
             operation = 4
         }
     }
-    flow_step(st, flow_node(graph, operation, binding, pos))
+    let node = flow_node(graph, operation, binding, pos)
+    if operation == 3 && !owns_value && lint_flow_active(st) {
+        // A match guard can read the payload before the arm acquires it.
+        let _borrowed = ivec_push(ivec_get(ivec_get(graph, 0), node), 1)
+    }
+    flow_step(st, node)
 }
 
 fn report_live_sync_guard(st: CompilerState, binding: i64, pos: i64, callee: String) {
@@ -382,6 +395,8 @@ fn flow_exit_bindings(st: CompilerState, base: i64, pos: i64) {
         id -= 1
         if linear_obligation(st, var_type(st, id)) != 0 {
             flow_binding_event(st, id, 6, pos)
+        } else if lint_flow_active(st) && lint_resource(st, var_type(st, id)) {
+            lint_flow_binding_event(st, LINT_FLOW_END, id, pos)
         }
     }
 }
@@ -695,5 +710,6 @@ fn move_flow_finish(st: CompilerState) {
         check_move_binding(st, graph, ivec_get(moved, i), ivec_get(ivec_get(graph, 8), i))
         i += 1
     }
+    hir_lint_finish_flow(st, graph)
     write_state_cell(st.move_flow, 0)
 }

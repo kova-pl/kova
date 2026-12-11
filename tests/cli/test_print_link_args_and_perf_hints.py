@@ -225,7 +225,7 @@ pub fn exercise(value: Huge) -> void {
         findings = self.warnings(source, "--perf-hints", "--format=agent")
         self.assertTrue(any(item["code"] == "KOV-PERF-001" and item["line"] == 5 for item in findings), findings)
 
-    def test_sixty_four_byte_copies_stay_silent(self):
+    def test_sixty_four_byte_copies_only_trigger_the_parameter_rule(self):
         source = self.write("small.kova", """struct Small { words: [8]i64 }
 
 @hot
@@ -243,7 +243,8 @@ pub fn exercise(value: Small, addr: i64) -> i64 {
     return result
 }
 """)
-        self.assertEqual(self.warnings(source, "--perf-hints", "--format=agent"), [])
+        warnings = self.warnings(source, "--perf-hints", "--format=agent")
+        self.assertCountEqual([item["code"] for item in warnings], ["W1207", "W1207"])
 
     def test_default_lint_warns_on_sixty_four_byte_parameter(self):
         source = self.write("boundary.kova", """struct Boundary { words: [8]i64 }
