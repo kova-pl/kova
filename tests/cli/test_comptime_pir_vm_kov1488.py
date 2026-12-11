@@ -1,0 +1,117 @@
+"""Declaration-time PIR, dependency cycles, and the comptime sandbox."""
+
+import subprocess
+import unittest
+
+from test_direct_x86_64_pir_diff import CompilerTest, ROOT
+
+
+class ComptimePirVM(CompilerTest):
+    def source(self, name, source):
+        path = self.directory / f"{name}.kova"
+        path.write_text(source, encoding="utf-8")
+        return path
+
+    def reject(self, path, code, *messages):
+        log = self.directory / "diagnostic.log"
+        with log.open("wb") as output:
+            result = subprocess.run(
+                [self.compiler, "check", path], cwd=self.directory, env=self.env,
+                stdout=output, stderr=subprocess.STDOUT, timeout=60, check=False,
+            )
+        diagnostic = "\n".join(log.read_text(errors="replace").splitlines()[-80:])
+        self.assertEqual(result.returncode, 1, diagnostic)
+        self.assertIn(f"error[{code}]", diagnostic)
+        for message in messages:
+            self.assertIn(message, diagnostic)
+
+    def test_values_annotations_and_forward_layout(self):
+        fixture = ROOT / "tests/conformance/comptime_pir_vm_pure_fn_values.kova"
+        self.command(self.compiler, "run", fixture)
+
+    def test_cross_package_layout_and_metadata(self):
+        upstream = self.source("producer", """\
+package sizing
+pub comptime fn width(value: i64) -> i64 { return adjust(value) }
+comptime fn adjust(value: i64) -> i64 { return value * 2 }
+""")
+        consumer = """\
+package consumer
+import sizing.{width}
+struct Packet { bytes: [u8; width(4)] }
+fn main() -> i64 {
+    let value = Packet { bytes: [0; 8] }
+    assert_eq(value.bytes.len(), 8)
+    return 0
+}
+"""
+        source = upstream.with_name("sizing.kova")
+        source.write_bytes(upstream.read_bytes())
+        app = self.source("consumer", consumer)
+        self.command(self.compiler, "run", app)
+        first = self.command(self.compiler, "check", upstream, "--emit-bmeta", read=True)
+        second = self.command(self.compiler, "check", upstream, "--emit-bmeta", read=True)
+        self.assertEqual(first, second)
+        source.unlink()
+        source.with_suffix(".bmeta").write_text(first, encoding="utf-8")
+        self.command(self.compiler, "run", app)
+
+    def test_dependency_cycles(self):
+        cases = [
+            ("direct_const", "const A = A\n", ("A",)),
+            ("mutual_const", "const A = B\nconst B = A\n", ("A", "B")),
+            ("direct_function", """\
+comptime fn recur() -> i64 { return recur() }
+const VALUE = recur()
+""", ("recur",)),
+            ("mutual_function", """\
+comptime fn first() -> i64 { return second() }
+comptime fn second() -> i64 { return first() }
+const VALUE = first()
+""", ("first", "second")),
+            ("const_function", """\
+const VALUE = answer()
+comptime fn answer() -> i64 { return VALUE }
+""", ("VALUE", "answer")),
+            ("type_function", """\
+struct Packet { bytes: [u8; make().bytes.len()] }
+comptime fn make() -> Packet { return Packet { bytes: [0; 1] } }
+""", ("Packet", "make")),
+            ("annotation_function", """\
+@annotation(targets: [.fn])
+struct Timeout { duration: i64 }
+comptime fn time() -> i64 { return time() }
+@Timeout(time())
+fn serve() {}
+""", ("time",)),
+        ]
+        for name, source, members in cases:
+            with self.subTest(name=name):
+                fixture = self.source(name, source)
+                self.reject(fixture, "E0810", "dependency cycle", " -> ", *members)
+
+    def test_limits_and_effects(self):
+        cases = [
+            ("steps", """\
+comptime fn spin() -> i64 { while true {} return 0 }
+const VALUE = spin()
+""", "E0812", "steps"),
+            ("bounds", "const VALUE = [1, 2][2]\n", "E0813", "out of bounds"),
+            ("negative_offset", "const VALUE = [1, 2][-1]\n", "E0813", "out of bounds"),
+            ("allocation", "const VALUE = [1; 32769]\n", "E0813", "quota"),
+            ("io", "const VALUE = print_i64(42)\n", "E0811", "print_i64"),
+            ("ffi", 'extern "C" fn native() -> i64\nconst VALUE = native()\n', "E0811", "native"),
+            ("global_state", """\
+package std.internal.comptime_effects
+@thread_local
+let mut cell: i64 = 0
+const VALUE = cell
+""", "E0811", "cell"),
+        ]
+        for name, source, code, message in cases:
+            with self.subTest(name=name):
+                self.reject(self.source(name, source), code, message)
+
+
+if __name__ == "__main__":
+    unittest.main()

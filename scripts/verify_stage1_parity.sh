@@ -982,7 +982,7 @@ verify_stage1_v02() {
     verify_stage1_v02_case check wa55_neg_comptime_shift_width.kova E0813
     verify_stage1_v02_case check wa55_neg_comptime_shift_negative.kova E0813
     verify_stage1_v02_case check wa55_neg_comptime_shift_u32.kova E0813
-    verify_stage1_v02_case check wa55_neg_comptime_depth.kova E0813
+    verify_stage1_v02_case check wa55_neg_comptime_depth.kova E0810
     verify_stage1_v02_case check wa55_neg_comptime_private_noncomptime.kova E0811
     verify_stage1_v02_case run wb56_pos_comptime_result_struct.kova
     verify_stage1_v02_case run wb56_pos_comptime_crc_table.kova
