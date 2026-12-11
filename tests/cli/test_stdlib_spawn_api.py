@@ -1,8 +1,15 @@
 """Run with KOVA_BIN set to the Stage-1 compiler."""
 
+from pathlib import Path
+
 import pytest
 
 from test_stdlib_internal_visibility import kova
+
+
+@pytest.mark.parametrize("source", ["examples/backend_service/main.keel", "tests/pass/managers_traits.keel"])
+def test_spawn_entry_call_sites_check(kova, source):
+    kova.run("check", Path(__file__).resolve().parents[2] / source)
 
 
 @pytest.mark.parametrize(("call", "code"), [
