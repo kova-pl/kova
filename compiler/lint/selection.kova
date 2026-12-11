@@ -1,0 +1,62 @@
+package kova_stage1
+
+import driver_check
+import host_platform
+import runtime_abi
+import std.collections.{HashSet, Vec}
+import std.process.{Cmd}
+import std.text.{trim}
+
+fn driver_lint_git(root: String, args: Vec[String]) -> Result[String, String] {
+    let cmd = Cmd.new("git") catch { return Err("cannot run git") }
+    let result = cmd.arg("-C").arg(root).args(args).max_output_bytes(16777216).output() catch {
+        return Err("cannot read Git paths for lint")
+    }
+    defer result.destroy()
+    if !result.success() { return Err(trim(result.stderr_str() catch { "git failed" })) }
+    return Ok(result.stdout_str() catch { return Err("Git paths must be valid UTF-8") })
+}
+
+fn driver_lint_git_paths(root: String, names: String, paths: HashSet[String]) {
+    let mut start = 0
+    for i in 0..str_len(names) {
+        if str_at(names, i) != 0 { continue }
+        let relative = str_slice(names, start, i)
+        start = i + 1
+        if relative == "mod.kova" || !driver_source_file(relative) { continue }
+        let path = canonical_file(host_path_join(root, relative))
+        if path != "" { let _added = paths.insert(path) }
+    }
+}
+
+fn driver_lint_select(inputs: Vec[String], files: Vec[String], since: String) -> Result[void, String] {
+    let args = Vec[String].new(); defer args.destroy()
+    args.push("rev-parse"); args.push("--show-toplevel")
+    let root = trim(try driver_lint_git(hps_real("."), args))
+    args.clear(); args.push("rev-parse"); args.push("--verify"); args.push("--end-of-options")
+    args.push((if since == "" { "HEAD" } else { since }) + "^{commit}")
+    let head = driver_lint_git(root, args) catch error { if since != "" { return Err(error) }; "" }
+    let revision = trim(head)
+    let paths = HashSet[String].create(); defer paths.destroy()
+    args.clear(); args.push("diff"); args.push("--name-only"); args.push("--diff-filter=ACMRT"); args.push("-z")
+    if revision != "" { args.push(trim(revision)) }
+    args.push("--")
+    driver_lint_git_paths(root, try driver_lint_git(root, args), paths)
+    if revision == "" {
+        args.set(args.len() - 1, "--cached")
+        args.push("--")
+        driver_lint_git_paths(root, try driver_lint_git(root, args), paths)
+    }
+    args.clear(); args.push("ls-files"); args.push("--others"); args.push("--exclude-standard"); args.push("-z")
+    driver_lint_git_paths(root, try driver_lint_git(root, args), paths)
+    let selected = Vec[String].new(); defer selected.destroy()
+    if inputs.is_empty() {
+        for i in 0..paths.iter_len() { selected.push(paths.iter_get(i)) }
+        selected.sort_by(|a: String, b: String| { return driver_string_less(a, b) })
+    } else {
+        for path in files { if paths.contains(path) { selected.push(path) } }
+    }
+    files.clear()
+    for path in selected { files.push(path) }
+    return Ok(void)
+}

@@ -91,10 +91,17 @@ pub struct ManifestDependency {
     pub path: String, pub url: String, pub git: String, pub rev: String, pub hash: String, pub lazy: bool,
     pub workspace_alias: Option[String], pub options: Vec[ManifestOption],
 }
+pub struct ManifestLint {
+    pub preset: String,
+    pub deny: Vec[String],
+    pub warn: Vec[String],
+    pub allow: Vec[String],
+}
 pub struct BuildManifest {
     pub name: String, pub version: String, pub fingerprint: u64, pub min_keel_version: String,
     pub paths: Vec[String], pub capabilities: Vec[String], pub dependencies: Vec[String], pub links_native: String,
     pub deps: Vec[ManifestDependency], pub build_deps: Vec[ManifestDependency], pub dev_deps: Vec[ManifestDependency],
+    pub lint: Option[ManifestLint] = None,
     pub has_explicit_version: bool = false,
     pub publish: bool = true,
     pub record_start: i64 = 0,
@@ -547,8 +554,50 @@ pub fn manifest_new() -> BuildManifest {
 }
 pub fn build_manifest_destroy(m: BuildManifest) -> void {
     manifest_vec_destroy(m.paths); manifest_vec_destroy(m.capabilities); manifest_vec_destroy(m.dependencies)
+    if let Some(lint) = m.lint { manifest_lint_destroy(lint) }
     manifest_deps_destroy(m.deps); manifest_deps_destroy(m.build_deps); manifest_deps_destroy(m.dev_deps)
 }
+fn manifest_lint_destroy(lint: ManifestLint) {
+    manifest_vec_destroy(lint.deny)
+    manifest_vec_destroy(lint.warn)
+    manifest_vec_destroy(lint.allow)
+}
+
+fn manifest_lint_rules(r: ManifestReader, id: i64, rules: Vec[String]) -> Result[void, String] {
+    let list = try manifest_require(r, id, 1, "lint rule array")
+    for child in list.children {
+        let rule = r.nodes.index_get(child)
+        if (rule.kind != 2 && rule.kind != 5) || rule.text == "" {
+            return Err(manifest_error(r, rule.offset, "expected a lint rule code or slug"))
+        }
+        rules.push(rule.text)
+    }
+    return Ok(void)
+}
+
+fn manifest_lint(r: ManifestReader, id: i64) -> Result[ManifestLint, String] {
+    let node = try manifest_require(r, id, 0, "lint record")
+    let mut lint = ManifestLint { preset: "", deny: Vec[String].new(), warn: Vec[String].new(), allow: Vec[String].new() }
+    let mut success = false
+    defer { if !success { manifest_lint_destroy(lint) } }
+    for i in 0..node.keys.len() {
+        let field = node.keys.index_get(i)
+        let child = node.children.index_get(i)
+        if field == "preset" {
+            let tag = try manifest_require(r, child, 5, "lint preset tag")
+            if tag.text != "minimal" && tag.text != "default" && tag.text != "strict" && tag.text != "agent" {
+                return Err(manifest_error(r, tag.offset, "unknown lint preset `" + tag.text + "`"))
+            }
+            lint.preset = tag.text
+        } else if field == "deny" { try manifest_lint_rules(r, child, lint.deny) }
+        else if field == "warn" { try manifest_lint_rules(r, child, lint.warn) }
+        else if field == "allow" { try manifest_lint_rules(r, child, lint.allow) }
+        else { return Err(manifest_error(r, node.offset, "unknown lint field `" + field + "`")) }
+    }
+    success = true
+    return Ok(lint)
+}
+
 pub fn manifest_package(r: ManifestReader, id: i64, refs: i64) -> Result[BuildManifest, String] {
     let n = try manifest_require(r, id, 0, "package record"); let mut m = manifest_new()
     m.record_start = n.offset
@@ -567,6 +616,7 @@ pub fn manifest_package(r: ManifestReader, id: i64, refs: i64) -> Result[BuildMa
             m.fingerprint = try manifest_uint(r, child)
             if refs != 0 && m.fingerprint == 0 { return Err(manifest_error(r, n.offset, "empty package fingerprint")) }
         }
+        else if key == "lint" { m.lint = Some(try manifest_lint(r, child)) }
         else if key == "paths" { let parsed = try manifest_strings(r, child, true, false, false); manifest_vec_destroy(m.paths); m.paths = parsed }
         else if key == "dependencies" { let parsed = try manifest_strings(r, child, false, false, false); manifest_vec_destroy(m.dependencies); m.dependencies = parsed }
         else if key == "deps" { let parsed = try manifest_dependencies(r, child, refs); manifest_deps_destroy(m.deps); m.deps = parsed }

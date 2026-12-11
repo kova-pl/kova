@@ -3,6 +3,7 @@ package kova_stage1
 import driver_tool_inputs
 import lint.registry
 import std.collections.{Vec}
+import std.text.{contains}
 
 pub struct DriverLintReport { status: i64, files: Vec[String], diagnostics: Vec[DriverToolDiagnostic], }
 
@@ -12,9 +13,12 @@ pub struct DriverLintOptions {
     show_acked: bool = false, no_baseline: bool = false, baseline: String = "",
     ack: String = "", ack_all: bool = false, reason: String = "", reason_set: bool = false, update_baseline: bool = false,
     fix: bool = false,
+    preset: String = "", changed: bool = false, since: String = "",
+    warn_rules: String = "", deny_rules: String = "", allow_rules: String = "",
+    page: i64 = 1,
 }
 pub struct DriverLintFinding {
-    diagnostic: DriverToolDiagnostic, finding_id: String, symbol: String, relative_file: String,
+    diagnostic: DriverToolDiagnostic, denied: bool = false, finding_id: String, symbol: String, relative_file: String,
     ast_subject_key: String = "", ordinal: i64 = 0, legacy_id: String = "",
     category: String, ai_hint: String, suggested_annotation: String,
     ack_status: String = "unacked", ack_reason: String = "", stale: bool = false,
@@ -34,8 +38,22 @@ pub fn driver_lint_run_destroy(report: DriverLintRun) {
     files.destroy(); analyzed.destroy(); report.perf_analyzed.destroy(); errors.destroy(); warnings.destroy()
 }
 
-fn driver_lint_rule_active(rule: String, options: DriverLintOptions) -> bool {
-    if driver_lint_perf_rule(rule) { return options.perf_hints }
+fn driver_lint_rule_level(rule: String, options: DriverLintOptions) -> i64 {
     let spec = lint_rule_spec(rule)
-    return spec.slug != "" && (!spec.advanced || options.ai_hints || options.strict_ai)
+    let key = "|" + spec.slug + "|"
+    if spec.slug != "" {
+        if contains(options.allow_rules, key) { return 0 }
+        if contains(options.deny_rules, key) { return 2 }
+        if contains(options.warn_rules, key) { return 1 }
+    }
+    if driver_lint_perf_rule(rule) && !options.perf_hints { return 0 }
+    if options.preset == "minimal" && !spec.agent_deny && !driver_lint_perf_rule(rule) { return 0 }
+    if options.preset == "strict" { return 2 }
+    if options.preset == "agent" && spec.agent_deny { return 2 }
+    if spec.advanced && options.preset != "agent" && !options.ai_hints && !options.strict_ai { return 0 }
+    return 1
+}
+
+fn driver_lint_rule_active(rule: String, options: DriverLintOptions) -> bool {
+    return lint_rule_spec(rule).slug != "" && driver_lint_rule_level(rule, options) > 0
 }
