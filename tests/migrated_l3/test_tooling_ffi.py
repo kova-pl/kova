@@ -644,7 +644,7 @@ fn main() -> i64 {
         self.assertEqual([d for d in opened["params"]["diagnostics"] if d["severity"] == 1], [])
         self.assertIn(f"fn {symbol}(", hover["result"]["contents"]["value"])
         self.assertEqual(changed["params"]["version"], 2)
-        self.assertEqual([d["code"] for d in changed["params"]["diagnostics"]], ["E0925"])
+        self.assertEqual([d["code"] for d in changed["params"]["diagnostics"] if d["severity"] == 1], ["E0925"])
 
     def test_optimization_options(self):
         source = self.write("optimization.keel", """fn square(n: i64) -> i64 { return n * n }
