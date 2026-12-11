@@ -46,7 +46,6 @@ def scan_real_stage1_pass_digests(stage1_dir: Path, overrides: dict[str, bytes] 
         "h_comptime_mir": [
             "comptime_vm.kova",
             "comptime_value.kova",
-            "comptime_expr.kova",
             "comptime_eval.kova",
             "comptime_meta.kova",
             "const_generics.kova",
