@@ -4,6 +4,8 @@ import runtime_abi
 import state
 import lexer
 import annotations
+import hir_derive
+import std.collections.{Vec}
 
 // Keep annotation syntax available to synthesized methods without changing
 // the declaration or expression grammar used to check those methods.
@@ -94,7 +96,11 @@ fn source_char(value: i64) -> String {
 
 fn recipe_method(st: CompilerState, ty: i64, pos: i64, name: String, methods: i64) -> bool {
     let target: String = method_name(st, ty, name)
-    if lookup_fn(st, target) >= 0 || lookup_function_template(st, target) != 0 || pattern_keys_have(methods, name) {
+    let declaration = ivec_get(aggregate_entry(st, ty), 0)
+    let generic_impl = aggregate_arguments(st, ty) != 0 &&
+        lookup_function_template(st, impl_template_name(package_declaration_name(st, declaration), name)) != 0
+    if generic_impl || lookup_fn(st, target) >= 0 || lookup_function_template(st, target) != 0 ||
+        pattern_keys_have(methods, name) {
         report_error_at(st, pos, "E0825", "derived method `" + name + "` collides with an existing method")
         return false
     }
@@ -415,13 +421,17 @@ fn has_derive_recipe(st: CompilerState, subject: i64, recipe: String) -> bool {
 fn recipe_module(st: CompilerState, source: String, file: String, owner: String, internal: i64) -> i64 {
     let start: i64 = ivec_len(st.tok_kinds)
     lex_source(st, source, file)
+    register_recipe_module(st, start, owner, internal)
+    return start
+}
+
+fn register_recipe_module(st: CompilerState, start: i64, owner: String, internal: i64) {
     let _module: i64 = ivec_push(st.module_starts, start)
     let _owner: i64 = svec_push(st.module_packages, owner)
     let _attributes: i64 = ivec_push(st.module_package_attributes, -1)
     // Generated modules keep the module metadata vectors aligned and inherit
     // their originating module's distribution provenance.
     let _internal: i64 = ivec_push(st.internal_source_modules, internal)
-    return start
 }
 
 fn recipe_type_name(st: CompilerState, ty: i64) -> String {
@@ -457,6 +467,11 @@ fn install_format_trait(st: CompilerState, starts: i64, pos: i64, name: String, 
 }
 
 fn install_format_traits(st: CompilerState, starts: i64) {
+    for i in 0..ivec_len(st.aggregate_templates) {
+        let pos = ivec_get(ivec_get(st.aggregate_templates, i), 0) - 1
+        if has_derive_recipe(st, pos, "Display") { install_format_trait(st, starts, pos, "Display", "to_string") }
+        if has_derive_recipe(st, pos, "Debug") { install_format_trait(st, starts, pos, "Debug", "debug_str") }
+    }
     let end: i64 = first_aggregate_type() + ivec_len(aggregate_table(st))
     let mut ty: i64 = first_aggregate_type()
     while ty < end {
@@ -470,230 +485,186 @@ fn install_format_traits(st: CompilerState, starts: i64) {
     }
 }
 
-fn format_recipe_value(st: CompilerState, ty: i64, value: String, debug: bool) -> String {
-    let mut spec: String = ""
-    if debug { spec = "?" }
-    if template_accepts(ty, spec) {
-        let mut suffix: String = ""
-        if debug { suffix = ":?" }
-        return "f\"{" + value + suffix + "}\""
-    }
-    let owner: i64 = pointee_type(st, ty)
-    let owner_kind: i64 = aggregate_kind(st, owner)
-    if owner_kind >= 1 && owner_kind <= 3 {
-        let subject: i64 = ivec_get(aggregate_entry(st, owner), 0) - 1
-        if debug && (has_derive_recipe(st, subject, "Debug") || lookup_fn(st, method_name(st, owner, "debug_str")) >= 0) {
-            return value + ".debug_str()"
-        }
-        if !debug && (has_derive_recipe(st, subject, "Display") || lookup_fn(st, method_name(st, owner, "to_string")) >= 0) {
-            return value + ".to_string()"
-        }
-    }
-    return kir_quote("<" + type_name(st, ty) + ">")
-}
-
-fn append_format_write(out: i64, value: String) {
-    buf_push_str(out, "__format_buffer.push_str(" + value + ")\n")
-}
-
-fn append_format_value(st: CompilerState, out: i64, ty: i64, value: String, debug: bool, depth: i64) {
-    let kind: i64 = aggregate_kind(st, ty)
-    if kind == 4 || kind == 5 {
-        let binding: String = "__format_value" + i64_text(depth)
-        let first: String = if kind == 4 { "Some" } else { "Ok" }
-        buf_push_str(out, "match " + value + " { " + first + "(" + binding + ") => {\n")
-        append_format_write(out, kir_quote(first + "("))
-        append_format_value(st, out, type_component(st, ty, 0), binding, debug, depth + 1)
-        append_format_write(out, "\")\"")
-        buf_push_str(out, "},\n")
-        if kind == 4 {
-            buf_push_str(out, "None => {\n")
-            append_format_write(out, "\"None\"")
-        } else {
-            buf_push_str(out, "Err(" + binding + ") => {\n")
-            append_format_write(out, "\"Err(\"")
-            append_format_value(st, out, type_component(st, ty, 1), binding, debug, depth + 1)
-            append_format_write(out, "\")\"")
-        }
-        buf_push_str(out, "}, }\n")
-    } else if ty == 1 && !debug {
-        append_format_write(out, value)
-    } else {
-        append_format_write(out, format_recipe_value(st, ty, value, debug))
-    }
-}
-
-fn format_recipe(st: CompilerState, ty: i64, debug: bool) -> String {
-    let name: String = aggregate_name(st, ty)
-    let fields: i64 = member_names(st, ty)
-    let types: i64 = member_types(st, ty)
-    let out: i64 = buf_new()
-    // The loader makes std.fmt available even without an explicit import.
-    // Buf.finish owns its snapshot, so deferred close cannot invalidate it.
-    buf_push_str(out, "let mut __format_buffer = Buf.create()\n")
-    buf_push_str(out, "defer { __format_buffer.close() }\n")
-    if aggregate_kind(st, ty) == 3 {
-        buf_push_str(out, "match self {\n")
-        let mut tag: i64 = 0
-        while tag < svec_len(fields) {
-            let variant: String = svec_get(fields, tag)
-            let payload: i64 = ivec_get(types, tag)
-            buf_push_str(out, "." + variant)
-            append_recipe_payload_bindings(out, payload)
-            buf_push_str(out, " => {\n")
-            append_format_write(out, kir_quote(name + "." + variant))
-            let mut i: i64 = 0
-            while i < ivec_len(payload) {
-                let mut separator: String = ", "
-                if i == 0 { separator = "(" }
-                append_format_write(out, kir_quote(separator))
-                append_format_value(st, out, ivec_get(payload, i), recipe_payload_name(i), debug, 0)
-                i += 1
-            }
-            if i > 0 { append_format_write(out, "\")\"") }
-            buf_push_str(out, "},\n")
-            tag += 1
-        }
-        buf_push_str(out, "}\nreturn __format_buffer.finish()\n")
-        return buf_as_str(out)
-    }
-    append_format_write(out, kir_quote(name + " {"))
-    let mut i: i64 = 0
-    while i < svec_len(fields) {
-        let field: String = svec_get(fields, i)
-        let mut separator: String = ", "
-        if i == 0 { separator = " " }
-        append_format_write(out, kir_quote(separator + field + ": "))
-        append_format_value(st, out, ivec_get(types, i), "self." + field, debug, 0)
-        i += 1
-    }
-    append_format_write(out, "\" }\"")
-    buf_push_str(out, "return __format_buffer.finish()\n")
-    return buf_as_str(out)
-}
-
 fn recipe_payload_name(index: i64) -> String { return "__payload" + i64_text(index) }
 
-fn append_recipe_payload_bindings(out: i64, payload: i64) {
-    let mut i: i64 = 0
-    while i < ivec_len(payload) {
-        if i == 0 { buf_push_byte(out, 40) } else { buf_push_byte(out, 44) }
-        buf_push_str(out, recipe_payload_name(i))
-        i += 1
-    }
-    if i > 0 { buf_push_byte(out, 41) }
-}
-
-fn append_format_impl(st: CompilerState, ty: i64, pos: i64, name: String, method: String, value: String, impls: i64) {
-    let trait_ty: i64 = lookup_trait(st, name)
-    let signatures: i64 = member_types(st, trait_ty)
-    let signature: i64 = ivec_get(signatures, 0)
+fn format_recipe_trait(st: CompilerState, pos: i64, name: String, method: String) -> i64 {
+    let trait_ty = lookup_trait(st, name)
+    let signatures = member_types(st, trait_ty)
+    let signature = ivec_get(signatures, 0)
     if trait_ty < 0 || lookup_member(st, trait_ty, method) != 0 || ivec_len(signatures) != 1 ||
         ivec_get(signature, 3) == 0 || ivec_len(ivec_get(signature, 0)) != 1 || ivec_get(signature, 6) != 1 ||
         mutable_dyn_method(signature) || declared_effect_mask(trait_method_flags(st, trait_ty, 0)) != 0 {
         report_error_at(st, pos, "E0827", "derive requires `" + name + "." + method + "(self) -> String`")
+        return -1
+    }
+    return trait_ty
+}
+
+fn derive_known_recipe(st: CompilerState, pos: i64, recipe: String) -> bool {
+    if recipe == "Eq" || recipe == "Hash" || recipe == "Clone" || recipe == "Debug" ||
+        recipe == "Display" || recipe == "Json" { return true }
+    let message = if recipe == "Cli" || recipe == "copy_from" {
+        "`@derive(" + recipe + ")` was removed in the v1.0 kernel"
+    } else { "unknown derive recipe `" + recipe + "`" }
+    report_error_at(st, pos, "E0827", message)
+    return false
+}
+
+fn derive_validate_names(st: CompilerState, subject: i64) {
+    let records = annotations_at(st, subject)
+    for i in 0..ivec_len(records) {
+        let record = ivec_get(records, i)
+        if annotation_name(record) != "derive" { continue }
+        let pos = ivec_get(record, 0)
+        let args = annotation_arguments(st, record)
+        if ivec_len(args) == 0 {
+            report_error_at(st, pos, "E0827", "`@derive` requires a recipe name")
+        }
+        for j in 0..ivec_len(args) {
+            let _known = derive_known_recipe(st, pos, annotation_word_argument(st, ivec_get(args, j)))
+        }
+    }
+}
+
+fn synthesize_recipe(st: CompilerState, ty: i64, pos: i64, recipe: String, methods: i64,
+                     body: Vec[DerivePiece], impls: Vec[DerivePiece]) {
+    if recipe == "Json" {
+        append_json_recipe(st, ty, pos, body, methods)
         return
     }
-    buf_push_str(impls, "impl " + name + " for " + recipe_type_name(st, ty) + " { pub fn " + method +
-        "(self) -> String {\n" + value + " } }\n")
-}
-
-fn recipes_derive(st: CompilerState, ty: i64, body: i64, impls: i64, methods: i64) {
-    let pos: i64 = ivec_get(aggregate_entry(st, ty), 0)
-    let records: i64 = annotations_at(st, pos - 1)
-    let typename: String = recipe_type_name(st, ty)
-    let mut i: i64 = 0
-    while i < ivec_len(records) {
-        let record: i64 = ivec_get(records, i)
-        let recipe_pos: i64 = ivec_get(record, 0)
-        if str_eq(annotation_name(record), "derive") {
-            let args: i64 = annotation_arguments(st, record)
-            let mut j: i64 = 0
-            if ivec_len(args) == 0 {
-                report_error_at(st, recipe_pos, "E0827", "`@derive` requires a recipe name")
-            }
-            while j < ivec_len(args) {
-                let recipe: String = annotation_word_argument(st, ivec_get(args, j))
-                if str_eq(recipe, "Eq") {
-                    if derived_recipe_reaches(st, ty, recipe, ivec_new(), 0) {
-                        report_error_at(st, recipe_pos, "E0826", "recursive Eq derive")
-                    } else if recipe_method(st, ty, recipe_pos, "eq", methods) {
-                        buf_push_str(body, "pub fn eq(self, other: " + typename + ") -> bool { return self == other }\n")
-                    }
-                } else if str_eq(recipe, "copy_from") {
-                    report_error_at(st, recipe_pos, "E0827", "`@derive(copy_from)` was removed in the v1.0 kernel")
-                } else if str_eq(recipe, "Debug") {
-                    if derived_recipe_reaches(st, ty, recipe, ivec_new(), 0) {
-                        report_error_at(st, recipe_pos, "E0826", "recursive Debug derive")
-                    } else if recipe_method(st, ty, recipe_pos, "debug_str", methods) {
-                        append_format_impl(st, ty, recipe_pos, "Debug", "debug_str", format_recipe(st, ty, true), impls)
-                    }
-                } else if str_eq(recipe, "Display") {
-                    if derived_recipe_reaches(st, ty, recipe, ivec_new(), 0) {
-                        report_error_at(st, recipe_pos, "E0826", "recursive Display derive")
-                    } else if recipe_method(st, ty, recipe_pos, "to_string", methods) {
-                        append_format_impl(st, ty, recipe_pos, "Display", "to_string", format_recipe(st, ty, false), impls)
-                    }
-                } else if str_eq(recipe, "Json") {
-                    append_json_recipe(st, ty, recipe_pos, body, methods)
-                } else if str_eq(recipe, "Cli") {
-                    report_error_at(st, recipe_pos, "E0827", "`@derive(Cli)` was removed in the v1.0 kernel")
-                } else {
-                    report_error_at(st, recipe_pos, "E0827", "unknown derive recipe `" + recipe + "`")
-                }
-                j += 1
-            }
-        }
-        i += 1
+    let method = if recipe == "Eq" { "eq" } else if recipe == "Hash" { "hash" } else if recipe == "Clone" { "clone" }
+        else if recipe == "Debug" { "debug_str" } else { "to_string" }
+    if (recipe == "Eq" || recipe == "Debug" || recipe == "Display") &&
+        derived_recipe_reaches(st, ty, recipe, ivec_new(), 0) {
+        report_error_at(st, pos, "E0826", "recursive " + recipe + " derive")
+        return
+    }
+    if !recipe_method(st, ty, pos, method, methods) { return }
+    let owner = DeriveArg.Type(ty)
+    if recipe == "Eq" {
+        if aggregate_arguments(st, ty) != 0 && !derive_check_members(st, ty, pos, recipe, method, 2) { return }
+        derive_emit(body, "pub fn eq(self, other: @) -> bool { return self == other }\n", [owner])
+    } else if recipe == "Hash" || recipe == "Clone" {
+        if !derive_check_members(st, ty, pos, recipe, method, 0) { return }
+        derive_clone_or_hash(st, body, ty, recipe == "Clone")
+    } else {
+        derive_format(st, impls, ty, pos, recipe == "Debug")
     }
 }
 
-fn generate_recipes(st: CompilerState) {
-    let end: i64 = ivec_len(aggregate_table(st)) + first_aggregate_type()
-    let mut ty: i64 = first_aggregate_type()
-    let mut json_support: bool = false
-    let reported_generic: i64 = ivec_new()
-    while ty < end {
-        let kind: i64 = aggregate_kind(st, ty)
-        let entry: i64 = aggregate_entry(st, ty)
-        let pos: i64 = ivec_get(entry, 0)
-        if (kind == 1 || kind == 2 || kind == 3) && pos >= 0 && aggregate_arguments(st, ty) == 0 {
-            if !json_support && has_derive_recipe(st, pos - 1, "Json") {
-                json_recipe_support(st)
-                json_support = true
+fn synthesize_derives(st: CompilerState, ty: i64, pos: i64) {
+    let records = annotations_at(st, pos - 1)
+    let body = Vec[DerivePiece].create()
+    defer body.destroy()
+    let impls = Vec[DerivePiece].create()
+    defer impls.destroy()
+    let methods = svec_new()
+    let before = error_count(st)
+    derive_emit(body, "impl @ {\n", [DeriveArg.Type(ty)])
+    for i in 0..ivec_len(records) {
+        let record = ivec_get(records, i)
+        if annotation_name(record) != "derive" { continue }
+        let args = annotation_arguments(st, record)
+        for j in 0..ivec_len(args) {
+            let recipe = annotation_word_argument(st, ivec_get(args, j))
+            synthesize_recipe(st, ty, ivec_get(record, 0), recipe, methods, body, impls)
+        }
+    }
+    if svec_len(methods) == 0 || error_count(st) != before { return }
+    derive_emit(body, "}\n", [])
+    derive_append(body, DeriveArg.Code(impls))
+    let original = token_package(st, pos)
+    let start = ivec_len(st.tok_kinds)
+    let file = svec_get(st.tok_files, pos) + " (derived " + diagnostic_type_name(st, ty) + ")"
+    lower_derive_tokens(st, body, file)
+    register_recipe_module(st, start, package_name(st, pos), ivec_get(st.internal_source_modules, original))
+    if qualified_package(st, original) { recipe_module_imports(st, original, token_package(st, start)) }
+    let saved = cur_pos(st)
+    let parameters = read_state_cell(st.active_type_params)
+    let arguments = read_state_cell(st.active_type_args)
+    let trait_ty = read_state_cell(st.active_trait)
+    let implementation = read_state_cell(st.active_impl)
+    let impl_owner = read_state_cell(st.active_impl_owner)
+    write_state_cell(st.active_type_params, 0)
+    write_state_cell(st.active_type_args, 0)
+    write_state_cell(st.active_trait, -1)
+    write_state_cell(st.active_impl, 0)
+    write_state_cell(st.active_impl_owner, -1)
+    collect_signatures(st, start, ivec_new())
+    write_state_cell(st.active_type_params, parameters)
+    write_state_cell(st.active_type_args, arguments)
+    write_state_cell(st.active_trait, trait_ty)
+    write_state_cell(st.active_impl, implementation)
+    write_state_cell(st.active_impl_owner, impl_owner)
+    set_pos(st, saved)
+}
+
+fn synthesize_pending_generic_derives(st: CompilerState) {
+    let mut ty = read_state_cell(st.generic_derive_cursor)
+    if ty == 0 { return }
+    // Signature collection can intern more types. Finish the current
+    // instance before processing any that it added.
+    write_state_cell(st.generic_derive_cursor, 0)
+    while ty < first_aggregate_type() + ivec_len(aggregate_table(st)) {
+        let kind = aggregate_kind(st, ty)
+        if kind >= 1 && kind <= 3 && aggregate_arguments(st, ty) != 0 {
+            let pos = ivec_get(aggregate_entry(st, ty), 0)
+            if pos >= 0 && annotation_named(st, pos - 1, "derive") != 0 &&
+                !is_impl_pattern(st, ty) && !has_trait_projection(st, ty) {
+                synthesize_derives(st, ty, pos)
             }
-            let methods: i64 = svec_new()
-            let body: i64 = buf_new()
-            let impls: i64 = buf_new()
-            let before: i64 = error_count(st)
-            if kind == 3 {
-                recipes_for_enum(st, ty, body, methods)
-            } else {
-                recipes_for_struct(st, ty, body, methods)
-            }
-            recipes_derive(st, ty, body, impls, methods)
-            if svec_len(methods) > 0 && error_count(st) == before {
-                let name: String = recipe_type_name(st, ty)
-                let mut source: String = "impl " + name + " {\n" + buf_as_str(body) + "}\n" + buf_as_str(impls)
-                if lookup_fn(st, "keel_str_byte_len") < 0 && source_mentions_length(source) {
-                    source = "extern \"c\" fn keel_str_byte_len(s: String) -> i64;\n" + source
-                }
-                let file: String = svec_get(st.tok_files, pos)
-                let original = token_package(st, pos)
-                let internal: i64 = ivec_get(st.internal_source_modules, original)
-                let start: i64 = recipe_module(st, source, file + " (derived " + name + ")",
-                    package_name(st, pos), internal)
-                if qualified_package(st, original) { recipe_module_imports(st, original, token_package(st, start)) }
-                collect_signatures(st, start, ivec_new())
-            }
-        } else if (kind == 1 || kind == 2 || kind == 3) && pos >= 0 &&
-            aggregate_arguments(st, ty) != 0 && !contains_number(reported_generic, pos) &&
-            annotation_named(st, pos - 1, "derive") != 0 {
-            let _reported: i64 = ivec_push(reported_generic, pos)
-            report_error_at(st, pos, "E0827", "@derive(...) is not yet supported on generic types")
         }
         ty += 1
     }
+    write_state_cell(st.generic_derive_cursor, ty)
+}
+
+fn generate_recipes(st: CompilerState) {
+    let end = first_aggregate_type() + ivec_len(aggregate_table(st))
+    let mut json_support = false
+    for i in 0..ivec_len(st.aggregate_templates) {
+        let pos = ivec_get(ivec_get(st.aggregate_templates, i), 0)
+        derive_validate_names(st, pos - 1)
+        json_support = json_support || has_derive_recipe(st, pos - 1, "Json")
+    }
+    for ty in first_aggregate_type()..end {
+        let kind = aggregate_kind(st, ty)
+        let pos = ivec_get(aggregate_entry(st, ty), 0)
+        if kind >= 1 && kind <= 3 && pos >= 0 && aggregate_arguments(st, ty) == 0 {
+            derive_validate_names(st, pos - 1)
+            json_support = json_support || has_derive_recipe(st, pos - 1, "Json")
+        }
+    }
+    if error_count(st) != 0 { return }
+    if json_support { json_recipe_support(st) }
+    for ty in first_aggregate_type()..end {
+        let kind = aggregate_kind(st, ty)
+        let pos = ivec_get(aggregate_entry(st, ty), 0)
+        if kind < 1 || kind > 3 || pos < 0 || aggregate_arguments(st, ty) != 0 { continue }
+        generate_field_recipes(st, ty, kind, pos)
+        if annotation_named(st, pos - 1, "derive") != 0 { synthesize_derives(st, ty, pos) }
+    }
+    write_state_cell(st.generic_derive_cursor, first_aggregate_type())
+    synthesize_pending_generic_derives(st)
+}
+
+fn generate_field_recipes(st: CompilerState, ty: i64, kind: i64, pos: i64) {
+    let methods = svec_new()
+    let body = buf_new()
+    let before = error_count(st)
+    if kind == 3 { recipes_for_enum(st, ty, body, methods) }
+    else { recipes_for_struct(st, ty, body, methods) }
+    if svec_len(methods) == 0 || error_count(st) != before { return }
+    let name = recipe_type_name(st, ty)
+    let mut source = "impl " + name + " {\n" + buf_as_str(body) + "}\n"
+    if lookup_fn(st, "keel_str_byte_len") < 0 && source_mentions_length(source) {
+        source = "extern \"c\" fn keel_str_byte_len(s: String) -> i64;\n" + source
+    }
+    let original = token_package(st, pos)
+    let start = recipe_module(st, source, svec_get(st.tok_files, pos) + " (derived " + name + ")",
+        package_name(st, pos), ivec_get(st.internal_source_modules, original))
+    if qualified_package(st, original) { recipe_module_imports(st, original, token_package(st, start)) }
+    collect_signatures(st, start, ivec_new())
 }
 
 fn source_mentions_length(source: String) -> bool {
