@@ -33,14 +33,15 @@ class ComptimePirVM(CompilerTest):
 
     def test_forward_layout_uses_its_own_type_environment(self):
         fixture = self.source("generic_layout", """\
+struct T { number: i64 }
+const ITEM: T = T { number: 3 }
 comptime fn size[T]() -> i64 {
-    let holder = Holder { value: T { number: 3 } }
+    let holder = Holder { value: ITEM }
     let extra: T = 1
     return holder.value.number + extra
 }
 struct Packet { bytes: [u8; size[i64]()] }
 struct Holder { value: T }
-struct T { number: i64 }
 fn main() -> i64 {
     let packet = Packet { bytes: [0; 4] }
     assert_eq(packet.bytes.len(), 4)
@@ -51,7 +52,7 @@ fn main() -> i64 {
 """)
         self.command(self.compiler, "run", fixture)
 
-    def emit_metadata(self, source, metadata):
+    def emit_bmeta(self, source, metadata):
         log = self.directory / "metadata.log"
         with metadata.open("wb") as output, log.open("wb") as errors:
             result = subprocess.run(
@@ -61,7 +62,10 @@ fn main() -> i64 {
             )
         if result.returncode:
             self.fail("\n".join(log.read_text(errors="replace").splitlines()[-80:]))
-        return metadata.read_bytes(), metadata.with_suffix(".comptime").read_bytes()
+        return metadata.read_bytes()
+
+    def emit_metadata(self, source, metadata):
+        return self.emit_bmeta(source, metadata), metadata.with_suffix(".comptime").read_bytes()
 
     def test_cross_package_layout_and_metadata(self):
         source = self.source("sizing", """\
@@ -119,10 +123,10 @@ pub struct Box { value: i64 }
 pub const BASE: [1]i64 = [1]
 pub const BOX: Box = Box { value: 3 }
 """)
-        original, _ = self.emit_metadata(baseline, baseline.with_suffix(".bmeta"))
-        emitted, _ = self.emit_metadata(source, source.with_suffix(".bmeta"))
-        constants = {entry["name"]: entry for entry in json.loads(emitted)["consts"]}
-        for entry in json.loads(original)["consts"]:
+        original = self.emit_bmeta(baseline, baseline.with_suffix(".bmeta"))
+        emitted = self.emit_bmeta(source, source.with_suffix(".bmeta"))
+        constants = {entry["name"]: entry for entry in json.loads(emitted)["summary"]["consts"]}
+        for entry in json.loads(original)["summary"]["consts"]:
             self.assertEqual(constants[entry["name"]], entry)
         self.command(self.compiler, "run", source)
 
