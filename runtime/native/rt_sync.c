@@ -1237,58 +1237,8 @@ keel_wait_status_t keel_once_map_get_wait(keel_once_map_t* map, int64_t key, kee
     return status;
 }
 
-void keel_cancel_source_init(keel_cancel_source_t* src) {
-    keel_cancel_init(&src->state, NULL, 0);
-}
-void keel_cancel_source_cancel(keel_cancel_source_t* src) {
-    keel_cancel_trigger(&src->state);
-}
-keel_cancel_state_t* keel_cancel_source_token(keel_cancel_source_t* src) {
-    return &src->state;
-}
-
-_Static_assert(sizeof(keel_cancel_state_t) == 184, "scope cancellation layout");
-_Static_assert(sizeof(keel_scoped_task_t) == 224, "scope task layout");
-_Static_assert(offsetof(keel_task_scope_group_t, task_count) == 7352 &&
-               sizeof(keel_task_scope_group_t) == 7384, "scope group layout");
-
 static bool scope_deadline_expired(int64_t deadline_ns) {
     return deadline_ns > 0 && keel_monotonic_now_ns() >= (uint64_t)deadline_ns;
-}
-
-int keel_task_scope_join_all(keel_task_scope_group_t* grp) {
-    for (size_t i = 0; i < grp->task_count; ++i) {
-        keel_scoped_task_t* t = &grp->tasks[i];
-        int rc = t->fn(&t->cancel, t->arg, &t->result);
-        t->status = rc;
-        t->finished = true;
-        if (rc > 0) {
-            grp->error_count++;
-            if (grp->first_error == 0) grp->first_error = rc;
-            if (!grp->fail_fast_triggered) {
-                grp->fail_fast_triggered = true;
-                keel_cancel_trigger(&grp->root_cancel);  // Immediate Fail-Fast broadcast to siblings!
-            }
-        }
-    }
-    return grp->first_error;
-}
-
-int keel_task_scope_race(keel_task_scope_group_t* grp, size_t* winner_idx, int64_t* winner_val) {
-    bool won = false;
-    for (size_t i = 0; i < grp->task_count; ++i) {
-        keel_scoped_task_t* t = &grp->tasks[i];
-        int rc = t->fn(&t->cancel, t->arg, &t->result);
-        t->status = rc;
-        t->finished = true;
-        if (!won && rc == 0) {
-            won = true;
-            if (winner_idx) *winner_idx = i;
-            if (winner_val) *winner_val = t->result;
-            keel_cancel_trigger(&grp->root_cancel);  // Cancel losing branches!
-        }
-    }
-    return won ? 0 : (grp->first_error ? grp->first_error : -1);
 }
 
 typedef struct {

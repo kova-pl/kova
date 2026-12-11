@@ -1,9 +1,9 @@
-// Admission for fixed-capacity native scopes. The native carrier retains
-// callback execution and the cleanup frames required for C++ unwinding.
+// Admission and execution for fixed-capacity native scopes.
 package rt.sync.task_scope
 
 import rt.sync.cancel_layout.{KovaCancelState, kova_cancel_deadline}
 import rt.sync.cancel_owner.{kova_cancel_init}
+import rt.sync.cancel_registry.{kova_cancel_trigger}
 
 const KOVA_SCOPE_MAX_TASKS: usize = 32
 
@@ -59,3 +59,86 @@ pub fn scope_spawn(group: usize, entry: usize, arg: usize) -> i32 {
         return builtin.lossy_to[i32](count)
     }
 }
+
+type ScopedEntry = extern "C" fn(usize, usize, usize) -> i32
+
+const TASKS: usize = 184
+const TASK_CANCEL: usize = 16
+const TASK_STATUS: usize = TASK_CANCEL + TASKS
+const TASK_RESULT: usize = TASK_STATUS + 8
+const TASK_FINISHED: usize = TASK_RESULT + 8
+const SCOPE_COUNT: usize = 7352
+const SCOPE_FIRST_ERROR: usize = SCOPE_COUNT + 8
+const SCOPE_ERROR_COUNT: usize = SCOPE_FIRST_ERROR + 8
+const SCOPE_FAILED_FAST: usize = SCOPE_ERROR_COUNT + 8
+
+fn run_task(task: usize) -> i32 {
+    unsafe {
+        let entry = *ptr.from_addr[*const ScopedEntry](task)
+        let header = *ptr.from_addr[*const KovaScopedTaskHeader](task)
+        let status = entry(task + TASK_CANCEL, header.arg, task + TASK_RESULT)
+        let saved_status = ptr.from_addr[*mut i32](task + TASK_STATUS)
+        let finished = ptr.from_addr[*mut bool](task + TASK_FINISHED)
+        *saved_status = status
+        *finished = true
+        return status
+    }
+}
+
+@export("keel_task_scope_join_all")
+fn scope_join_all(group: usize) -> i32 {
+    unsafe {
+        let first = ptr.from_addr[*mut i32](group + SCOPE_FIRST_ERROR)
+        let errors = ptr.from_addr[*mut usize](group + SCOPE_ERROR_COUNT)
+        let failed_fast = ptr.from_addr[*mut bool](group + SCOPE_FAILED_FAST)
+        let count = ptr.from_addr[*const usize](group + SCOPE_COUNT)
+        let mut i: usize = 0
+        while i < *count {
+            let status = run_task(group + TASKS + i * (sizeof[KovaScopedTask]() as usize))
+            if status > 0 {
+                *errors = (*errors).wrapping_add(1)
+                if *first == 0 { *first = status }
+                if !*failed_fast {
+                    *failed_fast = true
+                    kova_cancel_trigger(group, 0)
+                }
+            }
+            i += 1
+        }
+        return *first
+    }
+}
+
+@export("keel_task_scope_race")
+fn scope_race(group: usize, winner_index: *mut usize, winner_value: *mut i64) -> i32 {
+    unsafe {
+        let count = ptr.from_addr[*const usize](group + SCOPE_COUNT)
+        let mut won = false
+        let mut i: usize = 0
+        while i < *count {
+            let task = group + TASKS + i * (sizeof[KovaScopedTask]() as usize)
+            let status = run_task(task)
+            if !won && status == 0 {
+                won = true
+                if builtin.addr(winner_index) != 0 { *winner_index = i }
+                if builtin.addr(winner_value) != 0 {
+                    *winner_value = *ptr.from_addr[*const i64](task + TASK_RESULT)
+                }
+                kova_cancel_trigger(group, 0)
+            }
+            i += 1
+        }
+        if won { return 0 }
+        let first = *ptr.from_addr[*const i32](group + SCOPE_FIRST_ERROR)
+        return if first != 0 { first } else { -1 }
+    }
+}
+
+@export("keel_cancel_source_init")
+fn cancel_source_init(source: usize) { kova_cancel_init(source, 0, 0, false) }
+
+@export("keel_cancel_source_cancel")
+fn cancel_source_cancel(source: usize) { kova_cancel_trigger(source, 0) }
+
+@export("keel_cancel_source_token")
+fn cancel_source_token(source: usize) -> usize { return source }
