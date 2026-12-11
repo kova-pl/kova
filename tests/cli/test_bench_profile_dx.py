@@ -144,6 +144,26 @@ pub fn main() -> i64 {
                         self.assertIsNone(profile["data"]["value"])
                         self.assertTrue(profile["coverage"]["missing"])
 
+    def test_scoped_help(self):
+        options = {
+            "bench": ("--iterations", "--filter", "--track-alloc=none|native"),
+            "profile": ("--metric=cpu|instructions|cache-misses|allocs", "--filter", "--track-alloc=none|native"),
+            "test": ("--sim", "--doc", "--track-alloc=all|chunk|island|iobuf|cold_err|heap|pin"),
+        }
+        for command, flags in options.items():
+            with self.subTest(command=command):
+                output = self.invoke(ROOT, command, "--help")
+                self.assertTrue(output.startswith(f"Usage: kova {command} "))
+                self.assertLess(len(output.splitlines()), 25)
+                self.assertNotIn("Compiler options:", output)
+                self.assertIn("--link-lib", output)
+                self.assertIn("--system-libs", output)
+                for flag in flags:
+                    self.assertIn(flag, output)
+                examples = [line for line in output.splitlines() if line.startswith(f"  kova {command} ")]
+                self.assertEqual(len(examples), 2)
+                self.assertEqual(self.invoke(ROOT, "help", command).strip(), output.strip())
+
     def test_std_testing_adaptive_bench(self):
         compiler = Path(os.environ.get("KOVA_BIN", ROOT / "build" / "kova")).resolve()
         with tempfile.TemporaryDirectory(prefix="kova-adaptive-bench-") as directory:
