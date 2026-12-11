@@ -1,7 +1,5 @@
 package kova_stage1
 
-import lint.hir_pass
-import lint.rules_cfg
 import parser_atomic
 import rt_atomic_intrinsics.{is_rt_atomic_intrinsic_symbol}
 import opt.generic_gec.{GenericExactEntry, gec_exact_instance}
@@ -1364,6 +1362,11 @@ fn parse_numeric_conversion(st: CompilerState, pos: i64, name: String, types: i6
     let original: String = svec_get(ivec_get(operands, 0), 0)
     let checked: bool = name == "try_to" || name == "narrow"
     if !checked {
+        if floating_bits {
+            hir_lint_report(st, "W1107", "floating-point bitcast reinterprets bits; use a numeric conversion for the value", pos)
+        } else if name == "lossy_to" && is_integer_type(target) {
+            lint_integer_cast(st, pos, original, target)
+        }
         set_last_ty(st, target)
         let value = if floating_bits { "(bitcast " + ty_to_kir(st, target) + " " + original + ")" }
             else { numeric_cast(st, target, original) }
@@ -1524,6 +1527,7 @@ fn parse_call(st: CompilerState, pos: i64, name: String, type_args: i64, importe
         check_lazy_call_effects(st, pos, id, name, effects, -1)
     }
     set_last_ty(st, ret_ty)
+    lint_record_blocking(st, pos, id)
     let value = finish_mutable_call(st, pos, id, kir_function_name(st, name), args, operands)
     // The runtime's C trap entry never resumes this binding scope. Match the
     // resolved ABI rather than treating an arbitrary user function as a trap.
@@ -2970,6 +2974,7 @@ fn capture_borrowed_argument(st: CompilerState, pos: i64, operands: i64, expecte
         return
     }
     let binding = ivec_get(place, 0)
+    lint_flow_binding_event(st, LINT_FLOW_WRITE, binding, pos)
     let qualifier = managed_ref_kind(st, var_type(st, binding))
     if ivec_len(place) > 1 && qualifier != HIR_REF_NONE && qualifier != HIR_REF_MUT {
         report_error_at(st, pos, modal_view_error(qualifier), "cannot borrow a field through a read-only reference")
@@ -3365,6 +3370,7 @@ fn parse_recovery(st: CompilerState, pos: i64, op: i64, lhs: String, ty: i64, mi
     restore_vars(st, base)
     let tail: String = svec_get(ivec_get(parts, 0), 0)
     let body: String = svec_get(ivec_get(parts, 1), 0)
+    lint_recovery(st, pos, lhs, catching, body, tail, branch_pos)
     if str_eq(tail, "") && !handler_exits && payload >= 0 && payload != 3 {
         report_error_at(st, branch_pos, "E0202", "recovery branch must produce a value or diverge")
     }
@@ -3815,6 +3821,7 @@ fn parse_let(st: CompilerState) {
     let init_pos: i64 = cur_pos(st)
     let enclosing = begin_sensitive_expression(st)
     let mut init: String = parse_expected(st, ty)
+    lint_record_initializer(st, name_pos, init_pos, cur_pos(st), init)
     let sensitivity = end_sensitive_value(st, enclosing, init_pos)
     if sensitivity != 0 { mark_sensitive_expression(st) }
     let is_bind_rhs = is_bind_projection(st, init)
@@ -4027,6 +4034,9 @@ fn parse_assignment(st: CompilerState, op: i64) {
     let previous: i64 = begin_capture(st)
     let sensitivity = begin_sensitive_expression(st)
     let rhs: String = parse_expected(st, ty)
+    if op == 61 && whole_binding && id >= 0 && lint_flow_active(st) && operand_binding(st, rhs, false) == id {
+        hir_lint_report(st, "W1006", "assignment writes the binding back to itself", pos)
+    }
     check_scoped_borrow_transfer(st, rhs_pos, get_last_ty(st), rhs)
     if end_sensitive_expression(st, sensitivity) {
         mark_sensitive_expression(st)
@@ -4940,6 +4950,9 @@ fn parse_if_pattern_branches(st: CompilerState, cond: String, mode: i64, binding
             no = effect_branch(arms, 1)
         }
     }
+    if has_else && bindings == 0 && yes == no && yes != "(block)" {
+        hir_lint_report(st, "W1006", "both if branches have the same body", then_pos)
+    }
     let value: String = "(ifexpr " + ty_to_kir(st, ty) + " " + cond + " " + yes + " " + no + ")"
     let else_exits: bool = has_else && block_exits(st)
     set_block_exit(st, (then_exits && else_exits) || (then_exits && str_eq(cond, "(bool 1)")) || (else_exits && str_eq(cond, "(bool 0)")))
@@ -4994,6 +5007,9 @@ fn parse_match(st: CompilerState, mode: i64) -> String {
         }
 
         let guarded: bool = consume_kw(st, "if")
+        if !guarded && token_text(st, arm_pos) == "_" {
+            lint_match_wildcard(st, ty, arm_pos, routes, plans)
+        }
         let mut binding_index = 0
         while view != HIR_REF_NONE && view != HIR_REF_MUT && binding_index < ivec_len(group.bindings) {
             let binding = ivec_get(group.bindings, binding_index)
@@ -5049,6 +5065,9 @@ fn parse_match(st: CompilerState, mode: i64) -> String {
             missing = pattern_missing(st, coverage, ty)
         }
         parse_branch(st, arms)
+        if lint_source_rule(st, arm_pos) && !guarded && ivec_len(group.bindings) == 0 {
+            lint_identical_match_arm(st, arms, plans, arm_pos)
+        }
         flow_exit_bindings(st, base, arm_pos)
         flow_match_arm_end(st, match_flow)
         restore_vars(st, base)

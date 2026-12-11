@@ -172,6 +172,8 @@ fn parse_select(st: CompilerState, mode: i64) -> String {
     let mut needs_value: bool = false
     let mut needs_status: bool = false
     let mut exits: bool = true
+    let mut cancel = false
+    let mut busy = false
     while peek_kind(st) != 125 && peek_kind(st) != 0 {
         let mut binder: i64 = -1
         if peek_kind(st) == 1 && peek_kind_at(st, 1) == 61 {
@@ -180,6 +182,10 @@ fn parse_select(st: CompilerState, mode: i64) -> String {
             advance(st)
         }
         let arm_pos: i64 = cur_pos(st)
+        let operation = token_text(st, arm_pos)
+        cancel = cancel || operation == "canceled"
+        busy = busy || (operation == "tick_ns" && token_text(st, arm_pos + 1) == "(" &&
+            token_text(st, arm_pos + 2) == "0" && token_text(st, arm_pos + 3) == ")")
         let index: i64 = ivec_push(positions, arm_pos)
         advance(st)
         buf_push_str(setup, select_arm_setup(st, arm_pos, scratch, index, elements, send_slots))
@@ -236,6 +242,11 @@ fn parse_select(st: CompilerState, mode: i64) -> String {
     if count == 0 {
         set_last_ty(st, -1)
         return "(void)"
+    }
+    if busy && read_state_cell(st.loop_depth) > 0 {
+        hir_lint_report(st, "W1004", "an immediately ready timer can busy-spin this select loop", pos)
+    } else if !cancel {
+        hir_lint_report(st, "W1004", "select has no explicit canceled arm", pos)
     }
     let header_exit: i64 = flow_current(st)
     let join: i64 = flow_label(st)
