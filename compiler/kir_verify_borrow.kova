@@ -3,6 +3,8 @@ package kova_stage1
 import llvm_kir_types
 import llvm_kir_module
 import stage1.pir.lkp_to_pir.{PirVerification, lkp_to_pir_lowered, lkp_pir_verify}
+import stage1.pir.pir_model.{PirModule}
+import stage1.pir.pir_verify_scc.{PIR_EFFECT_ALLOC}
 import state
 import std.bytes.{Bytes}
 import std.collections.{HashSet, Vec}
@@ -87,14 +89,7 @@ fn kir_verify_line_borrows(st: CompilerState, forms: Vec[String], fallback: Stri
 fn kir_verify_borrow_module(st: CompilerState, kir: LkpModule, fallback: String) -> Option[KirBorrowError] {
     let pir = lkp_to_pir_lowered(kir, fallback) catch { return None }
     defer pir.destroy()
-    let views = HashSet[String].create()
-    defer views.destroy()
-    let begin = first_aggregate_type()
-    for slot in 0..ivec_len(aggregate_table(st)) {
-        let ty = begin + slot
-        if is_view_struct(st, ty) { let _view = views.insert(aggregate_name(st, ty)) }
-    }
-    let verification = lkp_pir_verify(kir, pir, views, None) catch { return None }
+    let verification = stage1_verify_lowered_pir(st, kir, pir) catch { return None }
     match verification {
         PirVerification.Borrow(issue) => {
             let location = issue.location
@@ -106,5 +101,48 @@ fn kir_verify_borrow_module(st: CompilerState, kir: LkpModule, fallback: String)
                 message: "short-lived borrow or Arena view is live across a suspension point in " + issue.symbol })
         },
         _ => { return None },
+    }
+}
+
+fn stage1_verify_lowered_pir(st: CompilerState, kir: LkpModule, pir: PirModule) -> Result[PirVerification, String] {
+    let views = HashSet[String].create()
+    defer views.destroy()
+    let begin = first_aggregate_type()
+    for slot in 0..ivec_len(aggregate_table(st)) {
+        let ty = begin + slot
+        if is_view_struct(st, ty) { let _view = views.insert(aggregate_name(st, ty)) }
+    }
+    let verified = lkp_pir_verify(kir, pir, views, None) catch { return Err("PIR module verification failed") }
+    return Ok(verified)
+}
+
+fn stage1_open_pir(st: CompilerState, kir: LkpModule, fallback: String) -> Result[PirModule, String] {
+    let pir = lkp_to_pir_lowered(kir, fallback) catch { return Err("PIR body lowering failed") }
+    let verification = stage1_verify_lowered_pir(st, kir, pir) catch error {
+        pir.destroy()
+        return Err(error)
+    }
+    if pir.is_publishable() { return Ok(pir) }
+    defer pir.destroy()
+    match verification {
+        PirVerification.Effect(issue) => {
+            let allocation = (issue.effects & PIR_EFFECT_ALLOC) != 0
+            let code = if allocation { "E0219" } else { "E0220" }
+            let file = fallback
+            for f in kir.functions {
+                if f.signature.name != issue.symbol { continue }
+                report_error(st, code, kir.files.get(f.location.file_id) ?? file, f.location.line, f.location.column,
+                    "effect contract violated in " + issue.symbol)
+                break
+            }
+            return Err("PIR effect contract failed")
+        },
+        PirVerification.Borrow(issue) => {
+            let loc = issue.location
+            report_error(st, "E0912", kir.files.get(loc.file_id) ?? fallback, loc.line, loc.column,
+                "short-lived borrow or Arena view is live across a suspension point in " + issue.symbol)
+            return Err("PIR borrow verification failed")
+        },
+        PirVerification.Published => { return Err("PIR module publication failed") },
     }
 }

@@ -69,9 +69,12 @@ import driver_stdio
 import build_engine
 import build_fetch
 import std.bytes.{Bytes}
-import std.collections.{Vec}
+import std.collections.{HashSet, Vec}
 import std.mem.{ArenaMgr}
-import std.text.{find_byte_offset, split_vec}
+import std.text.{split_vec}
+import llvm_kir_module.{lkp_parse_kir}
+import llvm_kir_types.{lkp_free_module}
+import kir_verify_borrow.{stage1_open_pir}
 
 extern "C" fn keel_buf_free(handle: i64)
 
@@ -566,6 +569,17 @@ fn stage1_c_alignment(st: CompilerState, subject: i64) -> i64 {
 }
 
 fn stage1_emit_c_header(st: CompilerState, kir: String, output: String) -> Result[void, String] {
+    let declarations = try lkp_parse_kir(kir)
+    defer lkp_free_module(declarations)
+    let pir = try stage1_open_pir(st, declarations, svec_get(st.snapshot_files, 0))
+    defer pir.destroy()
+    let published_exports = try driver_pir_c_exports(pir, declarations)
+    defer published_exports.destroy()
+    let c_records = HashSet[String].create()
+    defer c_records.destroy()
+    for ty in declarations.types {
+        if ty.kind == "struct" && ty.repr == "c" { let _added = c_records.insert(ty.name) }
+    }
     let records = Vec[CHeaderRecord].new()
     let exports = Vec[CHeaderExport].new()
     defer {
@@ -580,9 +594,7 @@ fn stage1_emit_c_header(st: CompilerState, kir: String, output: String) -> Resul
     let mut ty = first_aggregate_type()
     while ty < first_aggregate_type() + ivec_len(st.aggregates) {
         if aggregate_kind(st, ty) == AGG_C_STRUCT {
-            let name = aggregate_name(st, ty)
-            let prefix = "\nSTRUCT_C " + name
-            if find_byte_offset(kir, prefix + " ", 0).is_some() || find_byte_offset(kir, prefix + "\n", 0).is_some() {
+            if c_records.contains(aggregate_name(st, ty)) {
                 let _added = ivec_push(record_types, ty)
                 collect_layout_types(st, seen, layout_types, ty)
             }
@@ -621,7 +633,7 @@ fn stage1_emit_c_header(st: CompilerState, kir: String, output: String) -> Resul
         let annotation = function_annotation(st, id, "export")
         if annotation == 0 { continue }
         let symbol = export_symbol(st, annotation, id)
-        if !pattern_keys_have(st.export_symbols, symbol) { continue }
+        if !published_exports.contains(symbol) { continue }
         let names = ivec_get(ivec_get(declaration, 1), 1)
         let types = fn_param_types(st, id)
         let params = Vec[CHeaderField].new()

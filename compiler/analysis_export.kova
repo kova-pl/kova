@@ -10,7 +10,11 @@ import snapshot_forms
 import target_layout
 import bmeta
 import kir_lines
-import std.collections.{Vec}
+import kir_verify_borrow.{stage1_open_pir}
+import llvm_kir_module.{lkp_parse_kir_lines}
+import llvm_kir_types.{lkp_free_module}
+import stage1.pir.pir_verify_scc.{PIR_EFFECT_SUSPEND, pir_effect_index}
+import std.collections.{HashMap, Vec}
 
 
 const ANALYSIS_CALL: i64 = 1
@@ -31,6 +35,7 @@ struct AnalysisIndex {
     bodies: i64,
     symbols: i64,
     symbol_index: i64,
+    effects: HashMap[String, u64],
 }
 
 fn record_analysis_site(st: CompilerState, kind: i64, first: i64, last: i64, callee: i64,
@@ -56,12 +61,12 @@ fn analysis_sites(st: CompilerState, scope: i64) -> i64 {
     return if sites < 0 { 0 } else { sites }
 }
 
-fn analysis_index(st: CompilerState, kir: Vec[String]) -> AnalysisIndex {
+fn analysis_index(st: CompilerState, kir: Vec[String], effects: HashMap[String, u64]) -> AnalysisIndex {
     let index = AnalysisIndex {
         files: sym_index_new(), used_files: ivec_new(), used_packages: sym_index_new(),
         types: ivec_new(), type_index: sym_index_new(), nominal_names: sym_index_new(),
         declarations: sym_index_new(), bodies: sym_index_new(),
-        symbols: svec_new(), symbol_index: sym_index_new(),
+        symbols: svec_new(), symbol_index: sym_index_new(), effects: effects,
     }
     let mut i = 0
     while i < svec_len(st.snapshot_files) {
@@ -382,7 +387,8 @@ fn analysis_fn_identity(st: CompilerState, id: i64, sig: i64, args: i64) -> Stri
     return qualified_name(package_name(st, pos), scope)
 }
 
-fn analysis_may_suspend(st: CompilerState, id: i64) -> bool {
+fn analysis_may_suspend(st: CompilerState, index: AnalysisIndex, id: i64, symbol: String) -> bool {
+    if let Some(mask) = index.effects.get(symbol) { return (mask & PIR_EFFECT_SUSPEND) != 0 }
     return id >= 0 && (contains_number(st.suspend_roots, id) || is_suspend_primitive(svec_get(st.fn_names, id)))
 }
 
@@ -417,7 +423,7 @@ fn analysis_call_target(st: CompilerState, index: AnalysisIndex, site: AnalysisS
         analysis_use_symbol(index, source_link)
         return AnalysisCallTarget {
             identity: identity, link: link, resolved_pkg: if pos < 0 { "" } else { package_name(st, pos) },
-            suspends: analysis_may_suspend(st, id), external: is_extern_c(ivec_get(st.fn_flags, id)),
+            suspends: analysis_may_suspend(st, index, id, link), external: is_extern_c(ivec_get(st.fn_flags, id)),
         }
     }
     let suspends = !has_decl_flag(site.call_effects, 1)
@@ -519,7 +525,7 @@ fn analysis_function(st: CompilerState, index: AnalysisIndex, kir: Vec[String], 
         ",\"file\":" + bmeta_quote(svec_get(st.tok_files, pos)) + ",\"span\":" + span +
         ",\"annotations\":" + analysis_annotations(st, index, subject) +
         ",\"pub\":" + bmeta_bool(has_decl_flag(flags, 16)) + ",\"is_generic\":" + bmeta_bool(id < 0) +
-        ",\"effects\":" + analysis_effects(flags, analysis_may_suspend(st, id), loops, blocks, ffi) +
+        ",\"effects\":" + analysis_effects(flags, analysis_may_suspend(st, index, id, name), loops, blocks, ffi) +
         ",\"params\":" + analysis_params(st, index, sig) +
         ",\"return_type\":" + bmeta_quote(snapshot_type(st, ret, ivec_get(sig, 5), ivec_get(sig, 9))) +
         ",\"return_type_ref\":" + analysis_type_ref(st, ret) + ",\"calls\":" + calls +
@@ -1000,7 +1006,23 @@ fn emit_analysis_lines(st: CompilerState, kir: Vec[String], path: String, select
     let pointer = str_slice(target, split + 1, order)
     let little = str_eq(str_slice(target, order + 1, str_len(target)), "little")
 
-    let index = analysis_index(st, kir)
+    let source = svec_get(st.snapshot_files, 0)
+    let parsed = lkp_parse_kir_lines(kir) catch error {
+        report_error(st, "E0916", source, 1, 1, "Missing typed body facts: " + error)
+        return false
+    }
+    defer lkp_free_module(parsed)
+    let pir = stage1_open_pir(st, parsed, source) catch error {
+        if error_count(st) == 0 { report_error(st, "E0916", source, 1, 1, error) }
+        return false
+    }
+    defer pir.destroy()
+    let effects = pir_effect_index(pir) catch {
+        report_error(st, "E0916", source, 1, 1, "Missing verified PIR effects")
+        return false
+    }
+    defer effects.destroy()
+    let index = analysis_index(st, kir, effects)
     let roots = sym_index_new()
     let filters = analysis_filters(filter)
     let functions = analysis_function_roots(st, index, kir, filters, roots)
