@@ -3395,14 +3395,17 @@ fn parse_if_let(st: CompilerState, mode: i64) -> String {
         subject_pos, subject_value, ty)
 }
 
-fn pattern_let_else(st: CompilerState, pos: i64, condition: String) {
+fn pattern_let_else(st: CompilerState, pos: i64, condition: String, irrefutable: bool) {
+    if irrefutable {
+        report_error_at(st, pos, "E0847", "unreachable else after irrefutable let pattern")
+    }
     let failure = flow_split(st, condition)
     let success = flow_current(st)
     flow_select(st, failure)
     let entry = flow_current(st)
     emit_control(st, "IF (un ! " + condition + ")", " (if (un ! " + condition + ") (block")
     let _body = parse_block(st, false)
-    if flow_reaches_binding_end(st, entry, flow_current(st)) {
+    if !irrefutable && flow_reaches_binding_end(st, entry, flow_current(st)) {
         report_error_at(st, pos, "E0844", "let-else failure block must diverge from the binding scope")
     }
     emit_control(st, "ENDIF", "))")
@@ -3439,7 +3442,8 @@ fn parse_tuple_destructuring_let(st: CompilerState) {
     let sensitivity = end_sensitive_value(st, enclosing, value_pos)
     if sensitivity != 0 { mark_sensitive_expression(st) }
     let ty: i64 = get_last_ty(st)
-    if consume_kw(st, "else") { pattern_let_else(st, pos, "(bool 1)") }
+    let else_pos = cur_pos(st)
+    if consume_kw(st, "else") { pattern_let_else(st, else_pos, "(bool 1)", true) }
     if aggregate_kind(st, ty) != 22 {
         report_error_at(st, pos, "E0202", "tuple binding requires a tuple value, found " + type_name(st, ty))
         return
@@ -3495,6 +3499,7 @@ fn parse_destructuring_let(st: CompilerState) {
     set_pos(st, end)
     let missing: String = pattern_group_witness(st, group, ty)
     if aggregate_kind(st, ty) == 5 { flow_value_use(st, subject_pos, value, ty, 9) }
+    let else_pos = cur_pos(st)
     let has_else = consume_kw(st, "else")
     let mut selector: String = "(int 0)"
     let mut condition: String = svec_get(group.conditions, 0)
@@ -3503,8 +3508,9 @@ fn parse_destructuring_let(st: CompilerState) {
         condition = "(bin >= " + selector + " (int 0))"
     }
     if has_else {
-        if str_eq(missing, "") { condition = "(bool 1)" }
-        pattern_let_else(st, pos, condition)
+        let irrefutable = str_eq(missing, "")
+        if irrefutable { condition = "(bool 1)" }
+        pattern_let_else(st, else_pos, condition, irrefutable)
     } else if !str_eq(missing, "") {
         report_error_at(st, pos, "E0844", "let pattern must be irrefutable; missing witness: " + missing)
         return
@@ -3728,9 +3734,10 @@ fn parse_let(st: CompilerState) {
     let sensitivity = end_sensitive_value(st, enclosing, init_pos)
     if sensitivity != 0 { mark_sensitive_expression(st) }
     let evacuation = read_state_cell(st.evacuated_from)
+    let else_pos = cur_pos(st)
     if consume_kw(st, "else") {
         let init_ty = get_last_ty(st)
-        pattern_let_else(st, name_pos, "(bool 1)")
+        pattern_let_else(st, else_pos, "(bool 1)", true)
         set_last_ty(st, init_ty)
     }
     if !annotated {
