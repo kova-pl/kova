@@ -1268,7 +1268,7 @@ public:
     void allocate(const llvm::jitlink::JITLinkDylib*, llvm::jitlink::LinkGraph& G,
                   OnAllocatedFunction OnAllocated) override {
         constexpr uint64_t PageSize = 4096;
-        BasicLayout BL(G);
+        llvm::jitlink::BasicLayout BL(G);
         auto SizesOrErr = BL.getContiguousPageBasedLayoutSizes(PageSize);
         if (!SizesOrErr) {
             OnAllocated(SizesOrErr.takeError());
@@ -1311,9 +1311,11 @@ public:
             Seg.Addr = llvm::orc::ExecutorAddr(Resp.remote_base + Offset);
             uint32_t ProtKind = KEEL_HP_PROT_RO;
             auto Prot = AG.getMemProt();
-            if ((Prot & llvm::orc::MemProt::Exec) != llvm::orc::MemProt::None) {
+            using MemProt = decltype(Prot);
+            using llvm::operator&;
+            if ((Prot & MemProt::Exec) != MemProt::None) {
                 ProtKind = KEEL_HP_PROT_RX;
-            } else if ((Prot & llvm::orc::MemProt::Write) != llvm::orc::MemProt::None) {
+            } else if ((Prot & MemProt::Write) != MemProt::None) {
                 ProtKind = KEEL_HP_PROT_RW;
             }
             SegDescs.push_back(keel_hp_wire_seg_t{Offset, SegBytes, ProtKind, 0});
