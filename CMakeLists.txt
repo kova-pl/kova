@@ -2750,10 +2750,18 @@ add_test(NAME kova_rt_pure_types_ab_parity
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/conformance/rt_pure_types_ab_parity.kova")
 set_tests_properties(kova_rt_pure_types_ab_parity PROPERTIES TIMEOUT 120)
 
+set(_keel_native_test_runtime_env)
+if(KEEL_PREBUILT_STAGE1_COMPILER AND NOT KEEL_PREBUILT_RUNTIME_DIR)
+    # The copied compiler embeds its producer's runtime path. Link fixtures
+    # against the runtime built for this configuration.
+    list(APPEND _keel_native_test_runtime_env "KEEL_RT_LIB=$<TARGET_FILE:keel_rt>")
+endif()
+
 add_test(NAME kova_rt_core_replay_conformance
     COMMAND "${_keel_public_exe}" run --release
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/rfc6_p0_dst_shrink.kova")
-set_tests_properties(kova_rt_core_replay_conformance PROPERTIES TIMEOUT 120)
+set_tests_properties(kova_rt_core_replay_conformance PROPERTIES TIMEOUT 120
+    ENVIRONMENT "${_keel_native_test_runtime_env}")
 
 foreach(_fixture IN ITEMS wa55_pos_comptime_bitwise wb56_pos_comptime_composites)
     keel_source_path(_test_source "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/${_fixture}")
@@ -2766,7 +2774,8 @@ foreach(_fixture IN ITEMS std_json_typed_demo std_sync_col_demo)
     keel_source_path(_test_source "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/${_fixture}")
     add_test(NAME kova_${_fixture} COMMAND "${_keel_public_exe}" run
         "${_test_source}")
-    set_tests_properties(kova_${_fixture} PROPERTIES TIMEOUT 120)
+    set_tests_properties(kova_${_fixture} PROPERTIES TIMEOUT 120
+        ENVIRONMENT "${_keel_native_test_runtime_env}")
 endforeach()
 foreach(_fixture IN ITEMS std_http_wire_demo std_http_sse_test_demo)
     keel_source_path(_test_source "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/${_fixture}")
@@ -2831,6 +2840,7 @@ endforeach()
 # These fixtures exercise library behavior. Avoid fingerprinting a large static
 # compiler for every invocation, especially in emulated Debug builds.
 set(_keel_library_conformance_env "KEEL_FRONTEND_CACHE=0;KEEL_CGU_CACHE=0")
+list(APPEND _keel_library_conformance_env ${_keel_native_test_runtime_env})
 foreach(_fixture IN ITEMS
     rt_atomic_nosuspend
     rt_atomic_adapters
@@ -2933,6 +2943,9 @@ add_test(NAME kova_issue071_err_guard_fault COMMAND "${_keel_public_exe}" run
     "${_keel_guard_fault}")
 add_test(NAME kova_issue071_err_guard_fault_sanitize COMMAND "${_keel_public_exe}" run
     "${_keel_guard_fault}" --sanitize=mem)
+set_tests_properties(kova_issue071_err_tree kova_issue071_err_tree_sanitize
+    kova_issue071_err_propagation kova_issue071_err_guard_fault kova_issue071_err_guard_fault_sanitize
+    PROPERTIES ENVIRONMENT "${_keel_native_test_runtime_env}")
 
 keel_source_path(_keel_bc05_builtins_fmt_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/issues/bc05_builtins_fmt_test")
 add_test(NAME kova_bc05_builtins_fmt COMMAND "${_keel_public_exe}" test
