@@ -205,6 +205,34 @@ def test_scoped_callback_contract_cannot_be_erased(kova):
     assert any(d["code"] == "E0943" for d in kova.diagnostics(source))
 
 
+@pytest.mark.parametrize("suspending", [False, True])
+@pytest.mark.parametrize("generic", [False, True])
+def test_scoped_callback_dependent_effects(kova, suspending, generic):
+    helper = """@effects_of(action)
+pub fn apply""" + ("[T](value: T, action: fn(T) -> i64)" if generic else "(action: fn() -> i64)") + """ -> i64 {
+    return action(""" + ("value" if generic else "") + """)
+}
+"""
+    action = "wait()" if suspending else "7"
+    call = "apply[i64](0, |value| " + action + ")" if generic else "apply(|| " + action + ")"
+    source = kova.source("dependent_effects.keel", helper + """
+fn wait() -> i64 { return select { tick(0) => 0 } }
+fn visit(cb: fn(mut i64) -> i64) -> i64 {
+    let mut value: i64 = 0
+    return cb(mut value)
+}
+fn main() -> i64 {
+    assert_eq(visit(|value| """ + call + """), 7)
+    return 0
+}
+""")
+    if suspending:
+        assert any(d["code"] == "E0943" for d in kova.diagnostics(source))
+    else:
+        kova.run("check", source)
+        kova.run("run", source)
+
+
 def assert_mutable_argument_lowering(kova, source, entity, count):
     ir = kova.run("build", source, "--emit-llvm", "--opt=0", "-o", "scoped").stdout.decode()
     callbacks = re.findall(r"^define [^\n]*\$closure\.[^\n]*\n.*?^}", ir, re.MULTILINE | re.DOTALL)

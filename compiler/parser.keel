@@ -1462,8 +1462,6 @@ fn parse_call(st: CompilerState, pos: i64, name: String, type_args: i64, importe
         validate_extern_call(st, pos, flags, name)
         validate_mem_operation(st, pos, id)
         check_function_access(st, pos, id, "call")
-        check_scoped_suspend(st, pos, name, declared_effect_mask(flags))
-        check_lazy_call_effects(st, pos, id, name, declared_effect_mask(flags), -1)
         if is_suspend_primitive(name) {
             check_err_boundary_suspend(st, pos, name)
         } else {
@@ -1475,6 +1473,11 @@ fn parse_call(st: CompilerState, pos: i64, name: String, type_args: i64, importe
         ret_ty = fn_ret(st, id)
     }
     let args: String = parse_effect_arguments(st, pos, name, params, ivec_get(st.fn_moves, id), operands, effect_parameter_index(st, id))
+    if id >= 0 {
+        let effects = resolved_scoped_call_effects(st, id, declared_effect_mask(ivec_get(st.fn_flags, id)), operands)
+        check_scoped_suspend(st, pos, name, effects)
+        check_lazy_call_effects(st, pos, id, name, effects, -1)
+    }
     set_last_ty(st, ret_ty)
     let value = finish_mutable_call(st, pos, id, kir_function_name(st, name), args, operands)
     // The runtime's C trap entry never resumes this binding scope. Match the
@@ -1575,6 +1578,25 @@ fn parse_storage_intrinsic(st: CompilerState, pos: i64, name: String, op: String
 }
 
 const SCOPED_MUT_BODY_FLAG: i64 = 2147483648
+
+// Dependent calls are checked only after their selected callbacks have been
+// validated. Their declaration alone does not describe this call's suspension.
+fn resolved_scoped_call_effects(st: CompilerState, id: i64, effects: i64, operands: i64) -> i64 {
+    let mask = effect_parameter_index(st, id)
+    if !has_decl_flag(read_state_cell(st.current_fn_flags), SCOPED_MUT_BODY_FLAG) || mask == 0 { return effects }
+    let types = ivec_get(operands, 2)
+    let values = ivec_get(operands, 0)
+    let mut resolved = 1
+    for index in 0..16 {
+        if !effect_param_selected(mask, index) { continue }
+        if index >= ivec_len(types) { return effects & ~1 }
+        let ty = ivec_get(types, index)
+        if !callable_type(st, ty) { return effects & ~1 }
+        let signature = if aggregate_kind(st, ty) == 17 { type_component(st, ty, 0) } else { ty }
+        resolved = resolved & conditional_callback_effects(st, svec_get(values, index), function_effects(st, signature))
+    }
+    return (effects & ~1) | resolved
+}
 
 fn check_scoped_suspend(st: CompilerState, pos: i64, name: String, effects: i64) {
     if has_decl_flag(read_state_cell(st.current_fn_flags), SCOPED_MUT_BODY_FLAG) &&
@@ -1786,8 +1808,10 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool, isolating: bool,
     write_state_cell(st.closure_base, base)
     write_state_cell(st.closure_return_ty, -1)
     if ret < 0 { write_state_cell(st.return_ty, -3) } else { write_state_cell(st.return_ty, ret) }
+    let scoped_action = has_decl_flag(old_flags, SCOPED_MUT_BODY_FLAG) &&
+        read_state_cell(st.checking_effect_argument) != 0
     write_state_cell(st.current_fn_flags, effect_flags(effects) |
-        (if scoped != 0 { SCOPED_MUT_BODY_FLAG } else { 0 }))
+        (if scoped != 0 || scoped_action { SCOPED_MUT_BODY_FLAG } else { 0 }))
     move_flow_start(st)
     write_state_cell(st.loop_depth, 0)
     let param_kir: i64 = buf_new()
@@ -2072,12 +2096,6 @@ fn parse_specialized_call(st: CompilerState, pos: i64, name: String, template: i
         set_last_ty(st, -1)
         return "(void)"
     }
-    if !through_bound {
-        check_lazy_call_effects(st, pos, id, name, declared_effect_mask(flags), owner)
-    } else {
-        check_resolved_call_effects(st, pos, id, name, declared_effect_mask(flags), false)
-    }
-    check_scoped_suspend(st, pos, name, declared_effect_mask(flags))
     check_err_boundary_callee(st, pos, name, id)
     let mut target: String = svec_get(st.fn_names, id)
     if owner >= 0 && container_mut_receiver(st, id) && is_struct_type(st, owner) {
@@ -2105,6 +2123,13 @@ fn parse_specialized_call(st: CompilerState, pos: i64, name: String, template: i
             check_channel_transfer(st, ivec_get(positions, 0), ivec_get(types, 1), svec_get(ivec_get(operands, 0), 1))
         }
         args = emit_arguments(st, operands)
+    }
+    let effects = resolved_scoped_call_effects(st, id, declared_effect_mask(flags), operands)
+    check_scoped_suspend(st, pos, name, effects)
+    if !through_bound {
+        check_lazy_call_effects(st, pos, id, name, effects, owner)
+    } else {
+        check_resolved_call_effects(st, pos, id, name, effects, false)
     }
     if owner >= 0 {
         check_island_method_storage(st, pos, owner, operands, has_receiver(st, id))
@@ -2613,6 +2638,7 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
     }
     let mut params: i64 = 0
     let mut ret_ty: i64 = -1
+    let mut call_effects: i64 = 0
     if bound_error {
         ret_ty = -1
     } else if id < 0 {
@@ -2634,8 +2660,7 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
         } else {
             check_decl_access(st, pos, ivec_get(st.fn_positions, id), flags, "method", "call")
         }
-        check_lazy_call_effects(st, pos, id, name, declared_effect_mask(flags), owner)
-        check_scoped_suspend(st, pos, name, declared_effect_mask(flags))
+        call_effects = declared_effect_mask(flags)
         check_err_boundary_callee(st, pos, name, id)
         warn_deprecated_call(st, pos, id, name)
         record_reference(st, pos, name, ivec_get(st.fn_positions, id), name, "fn", function_value_type(st, id))
@@ -2689,6 +2714,11 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
             }
         }
         emit_arguments(st, operands)
+    }
+    if id >= 0 {
+        let effects = resolved_scoped_call_effects(st, id, call_effects, operands)
+        check_scoped_suspend(st, pos, name, effects)
+        check_lazy_call_effects(st, pos, id, name, effects, owner)
     }
     write_state_cell(st.receiver_loans, previous)
     if instance {
