@@ -4,7 +4,9 @@ import argparse
 from datetime import datetime, timezone
 import json
 import re
+import subprocess
 import sys
+from urllib.parse import urlencode
 
 BRANCH = re.compile(r"dev/([0-9]+\.[0-9]+\.[0-9]+)\Z")
 BASE = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+\Z")
@@ -60,7 +62,10 @@ def matrix(branches, main_sha, main_epoch, base, stamp, now, hours, include=True
         epoch = int(datetime.fromisoformat(item["committer_date"].replace("Z", "+00:00")).timestamp())
         if not SHA.fullmatch(sha):
             raise ValueError(f"invalid commit for {name}")
-        if target == name or now - hours * 3600 <= epoch <= now + 300:
+        recent = item.get("recent_committer_date")
+        recent_epoch = (datetime.fromisoformat(recent.replace("Z", "+00:00")).timestamp()
+                        if recent else None)
+        if target == name or (recent_epoch is not None and now - hours * 3600 <= recent_epoch <= now):
             result.append(make(name, sha, epoch, "v" + match[1], "dev-" + match[1]))
     if target and not result:
         raise ValueError(f"target branch is missing: {target}")
@@ -72,6 +77,47 @@ def matrix(branches, main_sha, main_epoch, base, stamp, now, hours, include=True
                 raise ValueError(f"duplicate nightly tag {tag}: {tags[tag]} and {item['branch']}")
             tags[tag] = item["branch"]
     return result
+
+
+def discover_remote(repo, event_sha, event_branch, event_epoch, target, include, now, hours):
+    """Pin branch tips and query activity reachable from each pinned tip."""
+    def api(path, paginate=False):
+        command = ["gh", "api"]
+        if paginate:
+            command += ["--paginate", "--slurp"]
+        return json.loads(subprocess.check_output(command + [f"repos/{repo}/{path}"], text=True))
+
+    branches = []
+    main_sha, main_epoch = event_sha, event_epoch
+    scan = include or (target and target != event_branch)
+    remote = {}
+    if scan:
+        remote = {item["name"]: item["commit"]["sha"]
+                  for page in api("branches?per_page=100", paginate=True) for item in page}
+    if (not target or target == "main") and event_branch != "main":
+        main_sha = remote["main"]
+        commit = api(f"commits/{main_sha}")
+        main_epoch = int(datetime.fromisoformat(
+            commit["commit"]["committer"]["date"].replace("Z", "+00:00")).timestamp())
+    candidates = dict(remote) if include else {}
+    if target.startswith("dev/"):
+        candidates = {target: event_sha if target == event_branch else remote.get(target)}
+    for name, sha in sorted(candidates.items()):
+        if not BRANCH.fullmatch(name) or not sha:
+            continue
+        commit = api(f"commits/{sha}") if sha != event_sha else None
+        date = (commit["commit"]["committer"]["date"] if commit else
+                datetime.fromtimestamp(event_epoch, timezone.utc).isoformat())
+        recent = None
+        if target != name:
+            query = urlencode({"since": datetime.fromtimestamp(now - hours * 3600, timezone.utc).isoformat(),
+                               "until": datetime.fromtimestamp(now, timezone.utc).isoformat(),
+                               "sha": sha, "per_page": 1})
+            matches = api(f"commits?{query}")
+            if matches:
+                recent = matches[0]["commit"]["committer"]["date"]
+        branches.append(dict(name=name, sha=sha, committer_date=date, recent_committer_date=recent))
+    return branches, main_sha, main_epoch
 
 
 def main():

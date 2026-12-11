@@ -37,7 +37,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: main
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Test nightly fixtures
         run: python3 -B -m unittest -v tests/test_release_manifest.py tests/test_discover_nightly_targets.py
@@ -47,40 +47,36 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
+          EVENT_SHA: ${{ github.sha }}
+          EVENT_BRANCH: ${{ github.ref_name }}
           REQUESTED_STAMP: ${{ inputs.date_stamp }}
           INCLUDE_DEV: ${{ github.event_name == 'schedule' && 'true' || inputs.include_dev_branches }}
           LOOKBACK_HOURS: ${{ inputs.lookback_hours || '24' }}
           TARGET_BRANCH: ${{ github.event_name == 'workflow_dispatch' && (inputs.target_branch || github.ref_name) || '' }}
         run: |
           set -euo pipefail
-          gh api --paginate --slurp "repos/$REPO/branches?per_page=100" > "$RUNNER_TEMP/branches-pages.json"
-          python3 - "$RUNNER_TEMP/branches-pages.json" "$RUNNER_TEMP/branches.json" <<'PYCODE'
-          import json, os, re, subprocess, sys
-          with open(sys.argv[1], encoding="utf-8") as f:
-              pages = json.load(f)
-          result = []
-          if os.environ["INCLUDE_DEV"] == "true" or os.environ["TARGET_BRANCH"].startswith("dev/"):
-              for branch in (branch for page in pages for branch in page):
-                  if not re.fullmatch(r"dev/[0-9]+\.[0-9]+\.[0-9]+", branch["name"]):
-                      continue
-                  if os.environ["TARGET_BRANCH"].startswith("dev/") and branch["name"] != os.environ["TARGET_BRANCH"]:
-                      continue
-                  sha = branch["commit"]["sha"]
-                  commit = json.loads(subprocess.check_output(
-                      ["gh", "api", f"repos/{os.environ['REPO']}/commits/{sha}"], text=True))
-                  result.append({"name": branch["name"], "sha": sha,
-                                 "committer_date": commit["commit"]["committer"]["date"]})
-          with open(sys.argv[2], "w", encoding="utf-8") as f:
-              json.dump(result, f)
+          python3 - <<'PYCODE'
+          import json, os, subprocess
+          from datetime import datetime, timezone
+          from scripts.discover_nightly_targets import discover_remote, matrix
+
+          now = int(datetime.now(timezone.utc).timestamp())
+          hours = int(os.environ["LOOKBACK_HOURS"])
+          if hours <= 0:
+              raise ValueError("lookback_hours must be positive")
+          sha = os.environ["EVENT_SHA"]
+          epoch = int(subprocess.check_output(["git", "show", "-s", "--format=%ct", sha], text=True))
+          include = os.environ["INCLUDE_DEV"] == "true"
+          target = os.environ["TARGET_BRANCH"]
+          branches, main_sha, main_epoch = discover_remote(
+              os.environ["REPO"], sha, os.environ["EVENT_BRANCH"], epoch,
+              target, include, now, hours)
+          stamp = os.environ["REQUESTED_STAMP"] or datetime.fromtimestamp(now, timezone.utc).strftime("%Y%m%d%H%M")
+          targets = matrix(branches, main_sha, main_epoch, os.environ["NIGHTLY_BASE_VERSION"],
+                           stamp, now, hours, include, target)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print("matrix=" + json.dumps(targets, separators=(",", ":")), file=output)
           PYCODE
-          stamp=${REQUESTED_STAMP:-$(date -u +%Y%m%d%H%M)}
-          matrix=$(python3 scripts/discover_nightly_targets.py \
-            --branches-json "$RUNNER_TEMP/branches.json" \
-            --main-sha "$(git rev-parse HEAD)" --main-epoch "$(git show -s --format=%ct HEAD)" \
-            --base-version "$NIGHTLY_BASE_VERSION" --date-stamp "$stamp" \
-            --include-dev-branches "$INCLUDE_DEV" --lookback-hours "$LOOKBACK_HOURS" \
-            --target-branch "$TARGET_BRANCH")
-          printf 'matrix=%s\n' "$matrix" >> "$GITHUB_OUTPUT"
 
   nightly:
     needs: discover

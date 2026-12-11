@@ -5,7 +5,8 @@ import tempfile
 import unittest
 from datetime import datetime, timezone
 
-from scripts.discover_nightly_targets import matrix
+from scripts.discover_nightly_targets import discover_remote, matrix
+from unittest.mock import patch
 
 NOW = 1800000000
 SHA = "a" * 40
@@ -13,8 +14,8 @@ STAMP = "202612091435"
 
 
 def branch(name, seconds):
-    return {"name": name, "sha": SHA, "committer_date": datetime.fromtimestamp(
-        NOW - seconds, timezone.utc).isoformat()}
+    date = datetime.fromtimestamp(NOW - seconds, timezone.utc).isoformat()
+    return {"name": name, "sha": SHA, "committer_date": date, "recent_committer_date": date}
 
 
 class DiscoveryTests(unittest.TestCase):
@@ -58,7 +59,40 @@ class DiscoveryTests(unittest.TestCase):
         values = [branch("dev/1.0.0", 86400), branch("dev/1.0.1", 86401),
                   branch("dev/1.0.2", -300), branch("dev/1.0.3", -301)]
         result = matrix(values, SHA, NOW, "v0.0.0", STAMP, NOW, 24)
-        self.assertEqual([x["branch"] for x in result], ["main", "dev/1.0.0", "dev/1.0.2"])
+        self.assertEqual([x["branch"] for x in result], ["main", "dev/1.0.0"])
+
+    def test_recent_ancestor_qualifies_with_old_tip(self):
+        item = branch("dev/1.0.0", 90000)
+        item["recent_committer_date"] = branch("dev/1.0.0", 10)["committer_date"]
+        result = matrix([item], SHA, NOW, "v0.0.0", STAMP, NOW, 24)
+        self.assertEqual(result[1]["source_date_epoch"], str(NOW - 90000))
+
+    def test_dispatch_on_current_branch_does_not_query_api(self):
+        with patch("scripts.discover_nightly_targets.subprocess.check_output") as api:
+            branches, sha, epoch = discover_remote("org/repo", SHA, "dev/1.0.0", NOW,
+                                                  "dev/1.0.0", False, NOW, 24)
+        api.assert_not_called()
+        self.assertEqual((branches[0]["sha"], sha, epoch), (SHA, SHA, NOW))
+
+    def test_remote_activity_query_is_pinned_and_bounded(self):
+        from urllib.parse import parse_qs, urlsplit
+        tip = "b" * 40
+        date = branch("dev/1.0.0", 90000)["committer_date"]
+        recent = branch("dev/1.0.0", 10)["committer_date"]
+        replies = [[[{"name": "dev/1.0.0", "commit": {"sha": tip}}]],
+                   {"commit": {"committer": {"date": date}}},
+                   [{"commit": {"committer": {"date": recent}}}]]
+        with patch("scripts.discover_nightly_targets.subprocess.check_output",
+                   side_effect=[json.dumps(x) for x in replies]) as api:
+            branches, sha, epoch = discover_remote("org/repo", SHA, "main", NOW,
+                                                  "", True, NOW, 24)
+        query = parse_qs(urlsplit(api.call_args_list[-1].args[0][-1]).query)
+        self.assertEqual(query["sha"], [tip])
+        self.assertEqual(query["per_page"], ["1"])
+        self.assertEqual(datetime.fromisoformat(query["since"][0]).timestamp(), NOW - 86400)
+        self.assertEqual(datetime.fromisoformat(query["until"][0]).timestamp(), NOW)
+        result = matrix(branches, sha, epoch, "v0.0.0", STAMP, NOW, 24)
+        self.assertEqual([x["branch"] for x in result], ["main", "dev/1.0.0"])
 
     def test_invalid_date_cli(self):
         with tempfile.TemporaryDirectory() as directory:
