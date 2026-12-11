@@ -492,15 +492,33 @@ fn remember_placement(st: CompilerState, value: String, depth: i64) {
 fn track_scoped_allocation(st: CompilerState, value: String) -> String {
     let depth: i64 = read_state_cell(st.ambient_manager_depth)
     let ty: i64 = get_last_ty(st)
-    if depth == 0 || (!type_contains_string(st, ty) && !type_reaches(st, ty, 6, 0)) {
+    if depth == 0 || !type_contains_arena_storage(st, ty) {
         return value
     }
     let temporary: String = temporary_value(st, ty, value)
-    remember_placement(st, temporary, depth)
+    if !scoped_owned_transfer(st, ty, value) { remember_placement(st, temporary, depth) }
     return temporary
 }
 
+fn scoped_owned_transfer(st: CompilerState, ty: i64, value: String) -> bool {
+    // Arena evacuation explicitly switches to the captured destination. Do
+    // not re-taint the copy, or retain the source operand embedded in its KIR.
+    if str_starts_with(value, "(with_expr ") &&
+        str_starts_with(value, "(with_expr " + ty_to_kir(st, ty) + " (mem none) ") {
+        return true
+    }
+    let payload = if aggregate_kind(st, ty) == AGG_RESULT { type_component(st, ty, 0) } else { ty }
+    if !declaration_in_package(st, payload, "std.bytes", "Bytes") { return false }
+    let target = kir_direct_target(value)
+    return str_eq(target, method_name(st, payload, "owned_from_str")) ||
+        str_eq(target, method_name(st, payload, "owned_with_capacity")) ||
+        str_eq(target, method_name(st, payload, "slice_owned"))
+}
+
 fn placement_carries_into(st: CompilerState, origin: i64, ty: i64, value: String) -> bool {
+    if origin % 4 == PLACEMENT_ARENA && !type_contains_arena_storage(st, ty) && !type_reaches(st, ty, 3, 0) {
+        return false
+    }
     // A value computed from an array slice can leave the scope if its type
     // cannot retain the slice or another pointer into the array.
     if origin == PLACEMENT_PARAMETER && aggregate_kind(st, ty) == AGG_REF &&
@@ -527,9 +545,14 @@ fn parameter_scalar_copy(st: CompilerState, ty: i64, value: String) -> bool {
 }
 
 fn placement_origin(st: CompilerState, ty: i64, value: String) -> i64 {
+    if scoped_owned_transfer(st, ty, value) { return 0 }
     if ty < first_aggregate_type() && !type_reaches(st, ty, 3, 0) {
         return 0
     }
+    // A with expression carries its result, not every temporary evaluated
+    // along the way (notably the source of an owned copy or evacuation).
+    let tail = placement_result_tail(value)
+    if !str_eq(tail, "") { return placement_origin(st, ty, tail) }
     let values: i64 = read_state_cell(st.placed_refs)
     let origins = read_state_cell(st.placement_origins)
     let mut result: i64 = 0
@@ -552,6 +575,36 @@ fn placement_origin(st: CompilerState, ty: i64, value: String) -> i64 {
     return result
 }
 
+fn placement_result_tail(value: String) -> String {
+    if !str_starts_with(value, "(with_expr ") { return "" }
+    let mut depth = 0
+    let mut best = str_len(value) + 1
+    let mut start = -1
+    let mut end = -1
+    let mut quoted = false
+    let mut i = 0
+    while i < str_len(value) {
+        let byte = str_at(value, i)
+        if quoted && byte == 92 { i += 1 }
+        else if byte == 34 { quoted = !quoted }
+        else if !quoted {
+            if byte == 40 {
+                depth += 1
+                if depth < best && str_eq(str_slice(value, i, i + 6), "(tail ") {
+                    best = depth
+                    start = i + 6
+                    end = -1
+                }
+            } else if byte == 41 {
+                if depth == best && end < 0 { end = i }
+                depth -= 1
+            }
+        }
+        i += 1
+    }
+    return if start >= 0 && end > start { str_slice(value, start, end) } else { "" }
+}
+
 fn placement_depth(st: CompilerState, ty: i64, value: String) -> i64 {
     return placement_scope_depth(placement_origin(st, ty, value))
 }
@@ -563,7 +616,7 @@ fn check_placement_escape(st: CompilerState, pos: i64, origin: i64, destination:
 fn check_placement_origin_escape(st: CompilerState, pos: i64, origin: i64, destination: i64) {
     if placement_scope_depth(origin) > destination {
         let message = if origin % 4 == PLACEMENT_BIND { "`bind[T]` projected view cannot escape its lexical scope" }
-            else { "managed reference escapes its local arena manager" }
+            else { "managed reference escapes its local arena manager; use explicit evacuate or Bytes.owned_from_str / owned transfer" }
         report_error_at(st, pos, "E0707", message)
     }
 }
