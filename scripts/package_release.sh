@@ -93,12 +93,21 @@ for runtime_name in keel_rt keel_crypto_rt; do
     if [[ "$target" == windows-x86_64 && ! -f "$runtime" ]]; then runtime="$build/$runtime_name.lib"; fi
     install -m 644 "$runtime" "$package/lib/lib$runtime_name.a"
 done
-# Include all WASM packs, including the standalone and PIC math archives.
-for runtime_glob in "$build"/libkeel_rt_{compact,obs_stub}.a "$build"/libkeel_rt_*_wasm*.a \
-        "$build"/libkeel_rt_wasip2.a "$build"/libkova_rt_core.a "$build"/libkova_rt_*_wasm*.a "$build"/libkova_rt_wasip2.a; do
-    if [[ -f "$runtime_glob" ]]; then
-        install -m 644 "$runtime_glob" "$package/lib/${runtime_glob##*/}"
+if [[ -f "$build/libkova_rt_core.a" ]]; then
+    python3 "$root/scripts/package_sdk_runtime.py" "$build" "$package/lib/libkeel_rt.a" "$build/libkova_rt_core.a"
+fi
+for runtime in "$build"/libkeel_rt_{compact,obs_stub}.a "$build"/libkeel_rt_*_wasm*.a \
+        "$build"/libkeel_rt_wasip2.a "$build"/libkova_rt_*_wasm*.a "$build"/libkova_rt_wasip2.a; do
+    [[ -f "$runtime" ]] || continue
+    destination="$package/lib"
+    case "${runtime##*/}" in
+        *_wasm32*.a|*_wasip2.a) destination="$destination/wasm32" ;;
+        *_wasm64*.a) destination="$destination/wasm64" ;;
+    esac
+    if [[ ! -d "$destination" ]]; then
+        mkdir -p "$destination"
     fi
+    install -m 644 "$runtime" "$destination/${runtime##*/}"
 done
 if [[ -d "$build/sysroot" ]]; then
     cp -R "$build/sysroot" "$package/lib/sysroot"
