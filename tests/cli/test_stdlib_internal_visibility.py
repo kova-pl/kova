@@ -21,6 +21,18 @@ def test_reserved_import(kova, module):
     assert "cannot import internal module" in diagnostic["message"]
 
 
+def test_std_dir_override_does_not_trust_entry(kova, monkeypatch):
+    monkeypatch.setenv("KOVA_STD_DIR", str(kova.directory))
+    (kova.directory / "internal").mkdir()
+    kova.source("internal/rt.keel", "package std.internal.rt\n")
+    source = kova.source("consumer.keel", """import std.internal.rt
+fn main() -> i64 { return 0 }
+""")
+    [diagnostic] = kova.diagnostics(source)
+    assert diagnostic["code"] == "E0925"
+    assert "cannot import internal module `std.internal.rt`" in diagnostic["message"]
+
+
 def test_public_cancellation_query(kova):
     source = kova.source("consumer.keel", """import std.task.{is_canceled}
 fn main() -> i64 { return if is_canceled() { 1 } else { 0 } }
