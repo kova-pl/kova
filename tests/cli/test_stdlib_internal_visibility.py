@@ -29,6 +29,15 @@ fn main() -> i64 { return if is_canceled() { 1 } else { 0 } }
     kova.run("run", source)
 
 
+def test_transitively_loaded_internal_symbol(kova):
+    source = kova.source("consumer.keel", """import std.task
+fn main() -> i64 { return if is_cancelled() { 1 } else { 0 } }
+""")
+    [diagnostic] = kova.diagnostics(source)
+    assert diagnostic["code"] == "E0925"
+    assert "cannot access internal symbol `std.internal.task.is_cancelled`" in diagnostic["message"]
+
+
 @pytest.mark.parametrize("source_text", [
     "import library.{hidden}\nfn main() -> i64 { return 0 }",
     "import library as lib\nfn main() -> i64 { return lib.hidden() }",
