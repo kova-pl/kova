@@ -1943,6 +1943,27 @@ elseif(KEEL_SHARED_LLVM_BRIDGE AND TARGET keel_llvm_bridge)
     install(FILES "$<TARGET_FILE:keel_llvm_bridge>" DESTINATION bin)
 endif()
 
+# The public compiler reads this generated data at runtime. Keep the std
+# battery inputs on the packaging target, outside the Stage-1 compile edge.
+set(_kova_query_script "${CMAKE_CURRENT_SOURCE_DIR}/scripts/generate_std_query_index.py")
+set(_kova_query_index "${CMAKE_CURRENT_BINARY_DIR}/index/std_query.index")
+set(_kova_query_examples "${CMAKE_CURRENT_BINARY_DIR}/index/std_query_examples.kova")
+list(JOIN _keel_std_sources "\n" _kova_query_sources)
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/kova_std_query_sources.txt"
+    CONTENT "@_kova_query_sources@\n" @ONLY)
+add_custom_command(OUTPUT "${_kova_query_index}" "${_kova_query_examples}"
+    COMMAND "${Python3_EXECUTABLE}" -B "${_kova_query_script}"
+        --out "${_kova_query_index}" --doc-examples "${_kova_query_examples}"
+    DEPENDS "${_kova_query_script}" ${_keel_std_sources}
+        scripts/generate_std_capability_index.py scripts/audit_std_core_boundaries.py
+        contracts/std_core_manifest.json compiler/kova_s1.kova compiler/parser.kova
+        "${CMAKE_CURRENT_BINARY_DIR}/kova_std_query_sources.txt"
+    VERBATIM
+    COMMENT "Generating the offline std query index and doc-tests")
+add_custom_target(std-query-index DEPENDS "${_kova_query_index}" "${_kova_query_examples}")
+add_dependencies(kova std-query-index)
+install(FILES "${_kova_query_index}" "${_kova_query_examples}" DESTINATION index)
+
 # The prebuilt compiler and response file provide the inputs for the same
 # Stage-1 rules above without configuring the native toolchain.
 if(_keel_compiler_only)
