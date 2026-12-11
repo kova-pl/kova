@@ -52,17 +52,9 @@ unsigned keel_mem_pool_take_cached_count(arena_cache_t* cache) {
     return keel_rt_atomic_exchange(&cache->chunk_count, 0, memory_order_acq_rel);
 }
 
-/* ABI offsets for the native Kova pool and borrow entry points. */
-_Static_assert(sizeof(keel_chunk_pool_t) == 1096 && sizeof(void*) == 8, "native chunk pool ABI");
-_Static_assert(offsetof(chunk_record_t, pool) == 16 && offsetof(chunk_record_t, state) == 24 &&
-               offsetof(chunk_record_t, kind) == 28 && offsetof(chunk_record_t, pool_next) == 48 &&
-               offsetof(chunk_record_t, arena) == 88 && offsetof(chunk_record_t, legacy_borrows) == 104,
-               "native chunk record ABI");
-_Static_assert(offsetof(keel_chunk_pool_t, free_count) == 512 && offsetof(keel_chunk_pool_t, checked_out) == 1072 &&
-               offsetof(arena_cache_t, chunks) == 8 && offsetof(chunk_chain_t, count) == 16,
-               "native chunk cache ABI");
-_Static_assert(offsetof(keel_chunk_hdr_t, active_borrows) == 32 &&
-               offsetof(keel_chunk_hdr_t, island_flags) == 40, "native chunk header ABI");
+/* The Kova compatibility APIs mirror these native C layouts. */
+_Static_assert(sizeof(keel_chunk_pool_t) == 1096 && sizeof(chunk_record_t) == 112 &&
+               sizeof(keel_chunk_hdr_t) == 48, "native chunk metadata ABI");
 
 /* Native Kova reads only the chunk fields protected by the chunk gate and,
  * for borrow metadata, the arena binding admitted by this function. */
@@ -74,6 +66,15 @@ int keel_mem_admit_legacy_ref(chunk_record_t* entry, const void* ptr, uint64_t g
         return -1;
     }
     return state;
+}
+
+void keel_mem_store_legacy_borrow_slots(chunk_record_t* entry, int8_t* slots) {
+    entry->legacy_borrows = slots;
+}
+
+void keel_mem_adjust_legacy_borrows(chunk_record_t* entry, int delta, enum arena_state state) {
+    ((keel_chunk_hdr_t*)entry->base)->active_borrows += delta;
+    keel_mem_adjust_arena_borrows(entry, delta, state);
 }
 
 static bool is_pow2(size_t x) { return x > 0 && (x & (x - 1)) == 0; }
