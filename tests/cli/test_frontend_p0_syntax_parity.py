@@ -60,6 +60,30 @@ class FrontendParityTest(unittest.TestCase):
                 self.reject(f"fn f(x: i64, flag: bool) -> i64 {{ {declaration}; return x }}", "E0847")
         self.reject("fn f(x: Option[i64]) { let Some(v) = x else {} }", "E0844")
 
+    def test_refutable_tuple_let_else(self):
+        for element_type, pattern in (("bool", "true"), ("bool", "false"), ("Option[i64]", "None")):
+            with self.subTest(pattern=pattern):
+                self.parity(self.source(f"""
+                    fn f(x: ({element_type}, i64)) {{
+                        let ({pattern}, n) = x else {{ return }}
+                        assert_eq(n, n)
+                    }}
+                    """))
+        self.source("""
+            @qualified_imports
+            package dep
+            pub enum Choice { Empty, Number(i64) }
+            """, "dep.kova")
+        self.parity(self.source("""
+            @qualified_imports
+            package app
+            import dep.{Choice, Choice.Empty as Missing}
+            fn f(x: (Choice, i64)) {
+                let (Missing, n) = x else { return }
+                assert_eq(n, n)
+            }
+            """))
+
     def test_array_queries_preserve_receiver_evaluation(self):
         path = self.source("""
             fn make_arr() -> [2]i64 { println("array"); return [1, 2] }
