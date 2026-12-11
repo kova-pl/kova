@@ -33,12 +33,14 @@ import std.json.{JsonCursor}
 import std.text.{byte_len, byte_slice, starts_with, ends_with, contains, trim_ascii, to_lower}
 
 fn lsp_semantic_source(path: String, documents: Vec[LspDocument]) -> String {
-    return lsp_project_source(path, 0, documents)
+    let (source, _document_path) = lsp_project_source(path, 0, documents)
+    return source
 }
 
-fn lsp_project_source(path: String, project: i64, documents: Vec[LspDocument]) -> String {
+// Return the document path alongside text supplied by an editor buffer.
+fn lsp_project_source(path: String, project: i64, documents: Vec[LspDocument]) -> (String, String) {
     for document in documents {
-        if lsp_path_for(document.uri) == path { return document.text }
+        if lsp_path_for(document.uri) == path { return (document.text, path) }
     }
     if project != 0 {
         let mounted = unsafe { host_source_path(project, path, "") }
@@ -46,13 +48,20 @@ fn lsp_project_source(path: String, project: i64, documents: Vec[LspDocument]) -
             let backing = host_mounted_source(project, mounted)
             if backing != "" {
                 for document in documents {
-                    if lsp_path_for(document.uri) == backing { return document.text }
+                    if lsp_path_for(document.uri) == backing { return (document.text, backing) }
                 }
             }
-            return unsafe { host_source_text(project, mounted) }
+            return (unsafe { host_source_text(project, mounted) }, "")
         }
     }
-    return driver_tool_read(path) catch { "" }
+    return (driver_tool_read(path) catch { "" }, "")
+}
+
+fn lsp_document_matches_disk(path: String, source: String) -> bool {
+    let canonical = host_canonical_source(path)
+    if canonical == "" { return false }
+    let disk = driver_tool_read(canonical) catch { return false }
+    return str_eq(disk, source)
 }
 
 // Use the same candidate order as resolve_relative_import. The compiler
@@ -128,7 +137,9 @@ fn lsp_semantic_load(st: CompilerState, loader: i64, root: String, file: String,
     let _mark = ivec_push(loaded, 0)
     let start = ivec_len(st.tok_kinds)
     let display = file
-    let mut source = lsp_project_source(file, project, documents)
+    let (text, document_path) = lsp_project_source(file, project, documents)
+    let overlay = document_path != "" && !lsp_document_matches_disk(document_path, text)
+    let mut source = text
     if source_has_extension(file, ".bmeta") {
         source = bmeta_module_source(st, source, display, logical_name, "")
         if source == "" { return false }
@@ -137,7 +148,7 @@ fn lsp_semantic_load(st: CompilerState, loader: i64, root: String, file: String,
         source = eprintln_prelude_source(st, source, display, false)
         if source == "" { return false }
     }
-    let origin = unsafe { host_source_origin(project, file) }
+    let origin = if overlay { 0 } else { unsafe { host_source_origin(project, file) } }
     let snapshot = snapshot_source(st, display, source, logical_name, origin)
     lex_source(st, source, display)
     if error_count(st) != 0 {
@@ -174,12 +185,7 @@ fn lsp_semantic_load(st: CompilerState, loader: i64, root: String, file: String,
     let module = ivec_push(st.module_starts, start)
     let _package = svec_push(st.module_packages, package_name)
     let _attributes = ivec_push(st.module_package_attributes, attributes)
-    // Keep editor and lint overlays on the loader's canonical provenance rules.
-    // An in-memory document cannot grant itself distribution privileges.
-    let mut overlay = false
-    for document in documents {
-        if lsp_path_for(document.uri) == file { overlay = true }
-    }
+    // A clean document keeps the same canonical provenance as a disk read.
     let trusted = !overlay && origin != 1 && internal_source_file(file)
     let _trusted = ivec_push(st.internal_source_modules, if trusted { 1 } else { 0 })
     if attributes >= 0 && annotation_named(st, attributes, "qualified_imports") != 0 {
