@@ -2,7 +2,8 @@
 // publication and reuse remain distinct even at capacity one.
 package rt.sync.mpmc
 
-import rt.atomic.{atomic_load_u32, atomic_load_u64, atomic_store_u32, atomic_store_u64}
+import rt.atomic.{atomic_cmpxchg_weak_u64_raw, kova_atomic_cmpxchg_weak_u64_relaxed_failure,
+                  atomic_load_u32, atomic_load_u64, atomic_store_u32, atomic_store_u64}
 
 const ENQUEUE: usize = 64
 const DEQUEUE: usize = 128
@@ -21,7 +22,6 @@ pub struct Ring {
 extern "C" fn keel_sync_channel_allocate(ring_size: u64) -> usize
 extern "C" fn keel_sync_channel_lock(ch: usize)
 extern "C" fn keel_sync_channel_pump_unlock(ch: usize)
-extern "C" fn keel_sync_ring_cas(cursor: usize, old: u64, next: u64, mode: i32) -> bool
 
 pub fn mpmc_ring(ch: usize) -> Ring {
     return unsafe { *ptr.from_addr[*const Ring](ch) }
@@ -73,7 +73,7 @@ pub fn mpmc_close(ch: usize) {
         let cursor = ch + ENQUEUE
         let mut head = atomic_load_u64(cursor, .Acquire)
         while (head & 1) == 0 {
-            if unsafe { keel_sync_ring_cas(cursor, head, head | 1, 0) } { break }
+            if atomic_cmpxchg_weak_u64_raw(cursor, head, head | 1, 0) { break }
             head = atomic_load_u64(cursor, .Acquire)
         }
     }
@@ -100,7 +100,7 @@ pub fn mpmc_publish(ch: usize, value: i64, permitted: bool) -> bool {
         let sequence = atomic_load_u64(slot, .SeqCst)
         let difference = builtin.bitcast[i64](sequence.wrapping_sub(position << 1))
         if difference == 0 {
-            if unsafe { keel_sync_ring_cas(cursor, head, head.wrapping_add(2), 0) } {
+            if atomic_cmpxchg_weak_u64_raw(cursor, head, head.wrapping_add(2), 0) {
                 store_value(slot, value)
                 atomic_store_u64(slot, (position << 1) | 1, .SeqCst)
                 return true
@@ -121,7 +121,7 @@ fn pop(ch: usize, r: Ring, out: usize) -> Pop {
         let sequence = atomic_load_u64(slot, .SeqCst)
         let difference = builtin.bitcast[i64](sequence.wrapping_sub((position << 1) | 1))
         if difference == 0 {
-            if unsafe { keel_sync_ring_cas(cursor, position, position.wrapping_add(1), 1) } {
+            if kova_atomic_cmpxchg_weak_u64_relaxed_failure(cursor, position, position.wrapping_add(1), .SeqCst) {
                 if out != 0 {
                     unsafe {
                         let value = ptr_load[i64](builtin.lossy_to[i64](slot), 1)
@@ -188,8 +188,8 @@ pub fn mpmc_claim_direct(ch: usize, value: i64) -> i32 {
     if (head & 1) != 0 || position != atomic_load_u64(dequeue, .Acquire) { return 0 }
     let slot = slot_for(r, position)
     if atomic_load_u64(slot, .SeqCst) != (position << 1) { return 0 }
-    if !unsafe { keel_sync_ring_cas(enqueue, head, head.wrapping_add(2), 0) } { return 0 }
-    if !unsafe { keel_sync_ring_cas(dequeue, position, position.wrapping_add(1), 2) } {
+    if !atomic_cmpxchg_weak_u64_raw(enqueue, head, head.wrapping_add(2), 0) { return 0 }
+    if !kova_atomic_cmpxchg_weak_u64_relaxed_failure(dequeue, position, position.wrapping_add(1), .AcqRel) {
         store_value(slot, value)
         atomic_store_u64(slot, (position << 1) | 1, .SeqCst)
         return 1

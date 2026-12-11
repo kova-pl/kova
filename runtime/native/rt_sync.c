@@ -773,16 +773,6 @@ extern int32_t keel_sync_channel_apply(keel_mpmc_chan_t* ch, bool send, bool res
                                         int64_t value, int64_t* out, keel_wait_op_t* receiver);
 extern int32_t keel_sync_ring_claim_direct(keel_mpmc_chan_t* ch, int64_t value);
 
-bool keel_sync_ring_cas(atomic_size_t* cursor, size_t old, size_t next, int32_t mode) {
-    if (mode == 1) {
-        return atomic_compare_exchange_weak_explicit(cursor, &old, next, memory_order_seq_cst, memory_order_relaxed);
-    }
-    if (mode == 2) {
-        return atomic_compare_exchange_weak_explicit(cursor, &old, next, memory_order_acq_rel, memory_order_relaxed);
-    }
-    return atomic_compare_exchange_weak_explicit(cursor, &old, next, memory_order_acq_rel, memory_order_acquire);
-}
-
 _Static_assert(offsetof(keel_mpmc_chan_t, recv_waiters) == 256, "channel receiver hint offset");
 _Static_assert(offsetof(keel_mpmc_chan_t, send_waiters) == 320, "channel sender hint offset");
 _Static_assert(offsetof(keel_mpmc_chan_t, recv_queue) == 328, "channel receiver queue offset");
@@ -1866,19 +1856,6 @@ static bool shared_lock_poisoned(const _Atomic bool* poisoned, const _Atomic boo
         keel_trap_with_kind(KEEL_TRAP_KIND_POISONED_LOCK, "acquisition of a poisoned shared lock");
     }
     return true;
-}
-
-bool keel_sync_shared_poisoned(const _Atomic bool* poisoned) {
-    return atomic_load_explicit(poisoned, memory_order_acquire);
-}
-
-bool keel_sync_shared_compare(_Atomic int32_t* state, int32_t expected, int32_t next, bool weak) {
-    if (weak) {
-        return atomic_compare_exchange_weak_explicit(state, &expected, next,
-                                                     memory_order_acquire, memory_order_relaxed);
-    }
-    return atomic_compare_exchange_strong_explicit(state, &expected, next,
-                                                   memory_order_acquire, memory_order_relaxed);
 }
 
 void keel_sync_shared_yield(void) {

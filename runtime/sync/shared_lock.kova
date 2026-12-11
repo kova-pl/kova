@@ -1,33 +1,31 @@
 // Poison detection returns to the native entry point before raising a trap.
 package rt.sync.shared_lock
 
-import rt.atomic.{atomic_load_u32, atomic_store_u32}
+import rt.atomic.{kova_atomic_fetch_sub_release_i32, atomic_load_bool, atomic_load_i32,
+                  atomic_store_i32, kova_atomic_try_acquire_i32}
 
-extern "C" fn keel_sync_shared_poisoned(poisoned: usize) -> bool
-extern "C" fn keel_sync_shared_compare(state: usize, expected: i32, next: i32, weak: bool) -> bool
 extern "C" fn keel_sync_shared_yield()
 extern "C" fn keel_sync_mutex_contended(state: usize)
-extern "C" fn keel_rwlock_read_unlock(state: usize)
 extern "C" fn keel_task_is_canceled() -> bool
 
 pub fn shared_acquire(state: usize, poisoned: usize, held: i32, reader: bool) -> i32 {
     unsafe {
         while true {
-            if keel_sync_shared_poisoned(poisoned) { return -1 }
+            if atomic_load_bool(poisoned, .Acquire) { return -1 }
             let mut acquired = false
             if reader {
-                let readers = builtin.bitcast[i32](atomic_load_u32(state, .Relaxed))
+                let readers = atomic_load_i32(state, .Relaxed)
                 if readers >= 0 && readers < 2147483647 {
-                    acquired = keel_sync_shared_compare(state, readers, readers + 1, true)
+                    acquired = kova_atomic_try_acquire_i32(state, readers, readers + 1, true)
                 }
             } else {
                 // A spurious failure here would add a yield and affect replay.
-                acquired = keel_sync_shared_compare(state, 0, held, false)
+                acquired = kova_atomic_try_acquire_i32(state, 0, held, false)
             }
             if acquired {
-                if !keel_sync_shared_poisoned(poisoned) { return 1 }
-                if reader { keel_rwlock_read_unlock(state) }
-                else { atomic_store_u32(state, 0, .Release) }
+                if !atomic_load_bool(poisoned, .Acquire) { return 1 }
+                if reader { let _prior = kova_atomic_fetch_sub_release_i32(state, 1) }
+                else { atomic_store_i32(state, 0, .Release) }
                 return -1
             }
             if keel_task_is_canceled() { return 0 }
