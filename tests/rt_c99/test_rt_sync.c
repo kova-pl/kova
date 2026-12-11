@@ -25,6 +25,7 @@
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_io.h"
 #include "keel/runtime/rt_keel_abi.h"
+#include "keel/runtime/rt_types.h"
 #if defined(__clang__)
 #pragma clang diagnostic pop
 #elif defined(__GNUC__)
@@ -851,6 +852,37 @@ static void test_legacy_scope_outcomes(void) {
     CHECK(3211, scope.tasks[2].finished && scope.tasks[2].status == -1);
 }
 
+static void join_failures_after_cancel(void* arg) {
+    keel_vscope_t* scope = keel_vscope_create_local(arg, NULL, 0);
+    CHECK(3220, scope);
+    int64_t scope_handle = (int64_t)(intptr_t)scope;
+    int64_t before = keel_cold_err_live_count();
+    keel_cold_err_t first = keel_cold_err_new("FIRST_FAILURE", "first child failed", 1);
+    keel_cold_err_t second_error = keel_cold_err_new("SECOND_FAILURE", "second child failed", 2);
+    CHECK(3221, first && second_error);
+    keel_vthread_scope_record_error(scope_handle, first, false);
+    keel_vthread_scope_record_error(scope_handle, second_error, false);
+
+    keel_task_cancel_current();
+    CHECK(3222, keel_task_is_canceled());
+    keel_cold_err_t error = keel_vthread_scope_join_error(scope_handle);
+    keel_vscope_destroy(scope);
+    CHECK(3223, error && keel_cold_err_live_count() == before + 1);
+    CHECK(3224, strcmp(keel_cold_err_code(error), "TASK_FAILED") == 0);
+    CHECK(3225, keel_cold_err_cause_count(error) == 2);
+    CHECK(3226, keel_cold_err_has_code(error, "FIRST_FAILURE"));
+    CHECK(3227, keel_cold_err_has_code(error, "SECOND_FAILURE"));
+    keel_cold_err_free(error);
+    CHECK(3228, keel_cold_err_live_count() == before);
+}
+
+static void test_canceled_scope_join_error(void) {
+    LOCAL(3229, local, 0);
+    SPAWN_LOCAL(3230, local, join_failures_after_cancel, local);
+    LOCAL_IDLE(3231, local, after(5 * second));
+    keel_local_sched_destroy(local);
+}
+
 typedef struct { keel_local_sched_t* local; keel_completion_t canceled; bool cleaned, joined; } ScopeDeadlineTest;
 static int deadline_scope_child(keel_cancel_state_t* cancel, void* ctx, int64_t* out) {
     (void)out; ScopeDeadlineTest* child_state = ctx; keel_cancel_subscription_t* sub = keel_cancel_subscribe(cancel, signal_completion, &child_state->canceled);
@@ -1294,7 +1326,7 @@ int main(void) {
     test_abi_select_ticks(); test_abi_select_cancellation(); test_abi_select_cross_carrier();
     test_channel_families(); test_lock_handoffs(); test_comutex_contention(); test_once_retry(); test_singleflight_and_once_map();
     test_scope_cleanup(false); test_scope_deadlines(); test_scope_exit_races(); test_scope_cleanup(true);
-    test_legacy_scope_outcomes();
+    test_legacy_scope_outcomes(); test_canceled_scope_join_error();
     test_mpmc_wait_op_arm(); test_mpmc_arm_rendezvous_retire(); test_reserved_select_group(true); test_reserved_select_group(false);
     test_reserved_select_registration_order(); test_buffered_direct_handoff_fifo(); test_select_stress(true); test_wait_gate_contention();
     return 0;
