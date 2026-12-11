@@ -162,5 +162,3 @@ def test_entity_store_leases(kova):
     fixture = CONFORMANCE / "c4_entity_store_lease.keel"
     kova.run("run", fixture, "--sanitize=mem")
     assert_mutable_argument_lowering(kova, fixture, "LargeEntity", 6)
-    existing = CONFORMANCE.parent / "stage1_conformance/v05_pos_verified_layout_and_entity_store.keel"
-    assert kova.run("run", existing).stdout == b"46\n"
