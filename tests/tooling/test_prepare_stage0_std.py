@@ -1,12 +1,31 @@
-"""Seed staging works on hosts without permission to create symlinks."""
+"""Stage-0 source layout and fallback for hosts without symlink permission."""
 
 from pathlib import Path
 import runpy
+import subprocess
+import sys
 
 import pytest
 
 
 SCRIPT = Path(__file__).resolve().parents[2] / "cmake" / "prepare_stage0_std.py"
+
+
+def test_stages_legacy_atomic_source_layout(tmp_path):
+    root = SCRIPT.parents[1]
+    staged = tmp_path / "stage0-sources"
+    subprocess.run([sys.executable, SCRIPT, root, staged, "mem.kova"], check=True)
+
+    mem = (staged / "std/mem/mem.kova").read_text(encoding="utf-8")
+    assert "import rt.atomic." in mem
+    assert "import core.atomic." not in mem
+    core_atomic = (staged / "core/atomic.kova").read_text(encoding="utf-8")
+    assert "package core.atomic" in core_atomic
+    for layout in ("runtime", "rt"):
+        atomic = (staged / layout / "atomic.kova").read_text(encoding="utf-8")
+        assert atomic == core_atomic.replace("package core.atomic", "package rt.atomic")
+    for layout in ("stage1", "compiler"):
+        assert (staged / layout / "kova_s1.kova").is_file()
 
 
 @pytest.mark.parametrize("is_directory", [False, True], ids=["file", "directory"])

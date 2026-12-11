@@ -22,7 +22,6 @@ def main():
     parser.add_argument("source", type=Path)
     parser.add_argument("destination", type=Path)
     parser.add_argument("mem_source", choices=("mem.kova",))
-    parser.add_argument("--seed", action="store_true")
     args = parser.parse_args()
     standard = args.source / "std"
     mem = Path("mem") / args.mem_source
@@ -40,22 +39,21 @@ def main():
         shutil.rmtree(args.destination)
     shutil.copytree(standard, args.destination / "std")
     (args.destination / "std" / mem).write_text(compatible, encoding="utf-8")
-    if args.seed:
-        link_source(args.source / "core", args.destination / "core")
-        # Portable seeds authorize the atomic intrinsics in rt.atomic. Stage
-        # that implementation in both runtime layouts before loading any facade.
-        staged_rt = args.destination / "runtime"
-        staged_rt.mkdir()
-        for source in (args.source / "runtime").iterdir():
-            if source.name != "atomic.kova":
-                link_source(source, staged_rt / source.name)
-        atomic = (args.source / "core" / "atomic.kova").read_text(encoding="utf-8")
-        (staged_rt / "atomic.kova").write_text(
-            atomic.replace("package core.atomic", "package rt.atomic"), encoding="utf-8",
-        )
-        link_source(staged_rt, args.destination / "rt")
-        link_source(args.source / "compiler", args.destination / "stage1")
-        link_source(args.source / "compiler", args.destination / "compiler")
+
+    link_source(args.source / "core", args.destination / "core")
+    # The seed and the prebuilt Stage-0 authorize atomic intrinsics in rt.atomic.
+    staged_rt = args.destination / "runtime"
+    staged_rt.mkdir()
+    for source in (args.source / "runtime").iterdir():
+        if source.name != "atomic.kova":
+            link_source(source, staged_rt / source.name)
+    atomic = (args.source / "core" / "atomic.kova").read_text(encoding="utf-8")
+    (staged_rt / "atomic.kova").write_text(
+        atomic.replace("package core.atomic", "package rt.atomic"), encoding="utf-8",
+    )
+    link_source(staged_rt, args.destination / "rt")
+    link_source(args.source / "compiler", args.destination / "stage1")
+    link_source(args.source / "compiler", args.destination / "compiler")
 
 
 if __name__ == "__main__":

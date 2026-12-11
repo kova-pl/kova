@@ -1797,24 +1797,20 @@ if(NOT _keel_compiler_only AND NOT KOVA_BOOTSTRAP MATCHES "\\.py$")
     # The bootstrap compilers only need the shared memory managers in std.mem.
     # Stage the subset supported by their provider contracts and loader.
     set(_keel_bootstrap_inputs "${CMAKE_CURRENT_BINARY_DIR}/stage0-sources")
+    # Stage-0 resolves rt.* from KEEL_INSTALLED_ROOT when it contains std/.
+    set(_keel_bootstrap_source_root "${_keel_bootstrap_inputs}")
     set(_keel_bootstrap_std_dir "${_keel_bootstrap_inputs}/std")
     keel_source_path(_keel_bootstrap_mem "${CMAKE_CURRENT_SOURCE_DIR}/std/mem/mem")
     get_filename_component(_keel_bootstrap_mem_name "${_keel_bootstrap_mem}" NAME)
     set(_keel_bootstrap_std_dep "${_keel_bootstrap_std_dir}/mem/${_keel_bootstrap_mem_name}")
-    set(_keel_bootstrap_prepare_deps ${_keel_std_sources} "${_keel_std_source_manifest}")
-    set(_keel_bootstrap_prepare_args)
-    if(KEEL_BOOTSTRAP_FROM_SEED)
-        set(_keel_bootstrap_source_root "${_keel_bootstrap_inputs}")
-        set(_keel_bootstrap_prepare_args --seed)
-        list(APPEND _keel_bootstrap_prepare_deps ${_keel_stage1_sources}
-            ${_kova_rt_sources} ${_keel_shared_core_sources})
-    endif()
     add_custom_command(
         OUTPUT "${_keel_bootstrap_std_dep}"
+        BYPRODUCTS "${_keel_bootstrap_inputs}/runtime/atomic.kova"
+                   "${_keel_bootstrap_inputs}/rt/atomic.kova"
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/prepare_stage0_std.py"
                 "${CMAKE_CURRENT_SOURCE_DIR}" "${_keel_bootstrap_inputs}"
-                "${_keel_bootstrap_mem_name}" ${_keel_bootstrap_prepare_args}
-        DEPENDS ${_keel_bootstrap_prepare_deps} cmake/prepare_stage0_std.py
+                "${_keel_bootstrap_mem_name}"
+        DEPENDS ${_keel_bootstrap_source_deps} ${_kova_rt_sources} cmake/prepare_stage0_std.py
         VERBATIM
         COMMENT "Preparing the Stage-0 standard library")
 endif()
