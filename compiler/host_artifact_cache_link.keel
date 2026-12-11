@@ -17,7 +17,7 @@ import host_cache_accel
 import host_macho_hotpatch
 import std.fmt.{Buf}
 import llvm_ir_lower.{LilLinkAction}
-import opt.input_discovery_index.{input_stamp_equal}
+import opt.input_discovery_index.{InputFileStamp, input_stamp_equal}
 import dev_cache.cas_singleflight.{cas_singleflight_resolve}
 import dev_cache.bundle_range_index.{BundleMemberSlice, r24_validate_member_slice, r24_within_amplification_cap_4x}
 import dev_cache.remote_cost_selector_kernel.{r23_read_range_or_recompute}
@@ -293,7 +293,34 @@ fn hac_link_dependency_digest(path: String, size: i64, os: String) -> Result[Str
     }
     return Ok(if os == "windows" { "sha256:" + hca_sha256(bytes) } else { blake3_hex_bytes_buf(bytes) })
 }
-fn hac_closed_link_key(action: LilLinkAction, compiler: String, objects: Vec[String], flags: Vec[String],
+fn hac_link_dep_digest_valid(digest: String, os: String) -> bool {
+    if os == "windows" {
+        return starts_with(digest, "sha256:") && build_digest_valid(str_slice(digest, 7, digest.len))
+    }
+    return build_digest_valid(digest)
+}
+fn hac_link_dependency_digest_for_stamp(fs: BuildCacheFs, path: String, stamp: InputFileStamp, os: String) -> Result[String, String] {
+    if !hca_enabled(unsafe { keel_env_get("KEEL_CACHE_ACCEL") }) || stamp.ctime_ns == 0 {
+        return hac_link_dependency_digest(path, stamp.size, os)
+    }
+    let mut material = Buf.new()
+    defer material.close()
+    material.append("kova.link-dep-digest.v1\n")
+    material.append(os)
+    material.append("\n")
+    hca_std_stamp(material, path, stamp)
+    let slot = hfc_blob("link-dep-digests", host_frontend_digest(material.finish()), ".ref")
+    let saved = fs.read_to_string(slot, 80) catch { "" }
+    if hac_link_dep_digest_valid(saved, os) { return Ok(saved) }
+    let digest = try hac_link_dependency_digest(path, stamp.size, os)
+    if !input_stamp_equal(stamp, try hca_file_stamp(path)) {
+        return Err("link dependency changed while fingerprinting")
+    }
+    fs.mkdir_all(hfc_dirname(slot)) catch { return Ok(digest) }
+    fs.write_atomic(slot, digest) catch { return Ok(digest) }
+    return Ok(digest)
+}
+fn hac_closed_link_key(cache: BuildCas, action: LilLinkAction, compiler: String, objects: Vec[String], flags: Vec[String],
                        deps: HacLinkDependencies, started: i64) -> Result[String, String] {
     if deps.files.len() == 0 { return Err("empty linker dependency report") }
     let libraries = Vec[String].new()
@@ -308,7 +335,7 @@ fn hac_closed_link_key(action: LilLinkAction, compiler: String, objects: Vec[Str
         if started > 0 && (before.mtime_ns >= started || before.ctime_ns >= started) {
             return Err("link input changed while linking")
         }
-        let digest = try hac_link_dependency_digest(resolved, before.size, os)
+        let digest = try hac_link_dependency_digest_for_stamp(cache.fs, resolved, before, os)
         if digest == "" || !input_stamp_equal(before, try hca_file_stamp(resolved)) {
             return Err("cannot verify link dependency " + path)
         }
@@ -488,7 +515,7 @@ fn hac_try_link_hit(recording: Option[HnoCapture], cache: BuildCas, record: Stri
     let missing = try hfc_json_strings(build_json_raw(record, "missing"))
     defer missing.destroy()
     let deps = HacLinkDependencies { files: files, missing: missing }
-    let key = try hac_closed_link_key(action, compiler, objects, flags, deps, 0)
+    let key = try hac_closed_link_key(cache, action, compiler, objects, flags, deps, 0)
     if key != build_json_text(record, "key") { return Err("link input cache miss") }
     let blob = build_json_text(record, "binary")
     try hac_restore_link(cache, blob, action.output, record)
@@ -758,7 +785,7 @@ pub fn hac_cached_link(frontend: Option[HfcScope], request: LilLinkAction, link:
     flags.clear()
     let current = hac_link_seed(recording, action, os, compiler, objects, flags, true) catch { return Ok(void) }
     if current != seed { return Ok(void) }
-    let key = hac_closed_link_key(action, compiler, objects, flags, deps, started) catch { return Ok(void) }
+    let key = hac_closed_link_key(cache, action, compiler, objects, flags, deps, started) catch { return Ok(void) }
     hac_store_link(recording, cache, slot, key, action, link_wall_ms, deps) catch {}
     return Ok(void)
 }
