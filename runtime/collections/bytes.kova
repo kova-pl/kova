@@ -17,10 +17,20 @@ struct ByteBuffer {
     arena_backed: bool,
 }
 
+@repr(.c)
+struct BytesTextSnapshot {
+    text: String,
+    status: i64,
+}
+
+const TEXT_INVALID: i64 = 1
+const TEXT_OOM: i64 = 2
+
 extern "C" fn abort()
 extern "C" fn keel_utf8_validate(address: usize, length: usize) -> bool
 extern "C" fn keel_rt_alloc_cstr(length: usize) -> usize
 extern "C" fn keel_str_address(text: String) -> i64
+extern "C" fn keel_str_copy_snapshot(data: *const u8, length: usize, oom_status: i64) -> BytesTextSnapshot
 
 fn buffer_at(handle: i64) -> *mut ByteBuffer {
     return unsafe { ptr.from_addr[*mut ByteBuffer](builtin.lossy_to[usize](handle)) }
@@ -290,6 +300,34 @@ fn valid_text(handle: i64) -> i32 {
     } { 1 } else { 0 }
 }
 
+@export("keel_bytes_snapshot_text")
+fn snapshot_text(handle: i64) -> BytesTextSnapshot {
+    if handle == 0 || valid_text(handle) == 0 {
+        return BytesTextSnapshot { text: "", status: TEXT_INVALID }
+    }
+    let buffer = unsafe { *buffer_at(handle) }
+    return unsafe { keel_str_copy_snapshot(ptr.from_addr[*const u8](buffer.data), buffer.length, TEXT_OOM) }
+}
+
+fn empty_cstr() -> *const u8 {
+    let empty = unsafe { keel_str_address("\0empty mutable byte buffer") }
+    return unsafe { ptr.from_addr[*const u8](builtin.lossy_to[usize](empty)) }
+}
+
+@export("keel_bytes_text_view")
+fn text_view(handle: i64) -> *const u8 {
+    let null = unsafe { ptr.from_addr[*const u8](0) }
+    if handle == 0 || valid_text(handle) == 0 { return null }
+    let buffer_ptr = buffer_at(handle)
+    if unsafe { (*buffer_ptr).length } == 0 { return empty_cstr() }
+    if !reserve(buffer_ptr, 1) { return null }
+    let buffer = unsafe { *buffer_ptr }
+    unsafe {
+        ptr_store[u8](builtin.lossy_to[i64](buffer.data), builtin.lossy_to[i64](buffer.length), 0)
+        return ptr.from_addr[*const u8](buffer.data)
+    }
+}
+
 @export("keel_bytes_borrow_cstr")
 fn borrow_cstr(handle: i64, start: i64) -> *const u8 {
     let null = unsafe { ptr.from_addr[*const u8](0) }
@@ -307,10 +345,7 @@ fn to_str(handle: i64) -> *const u8 {
     let null = unsafe { ptr.from_addr[*const u8](0) }
     if valid_text(handle) == 0 { return null }
     let buffer = unsafe { *buffer_at(handle) }
-    if buffer.length == 0 {
-        let empty = unsafe { keel_str_address("\0empty mutable byte buffer") }
-        return unsafe { ptr.from_addr[*const u8](builtin.lossy_to[usize](empty)) }
-    }
+    if buffer.length == 0 { return empty_cstr() }
     if buffer.length == ~(0 as usize) || (scoped_arena() == 0 && !allow_allocation()) { return null }
     let text = unsafe { keel_rt_alloc_cstr(buffer.length) }
     if text == 0 { return null }

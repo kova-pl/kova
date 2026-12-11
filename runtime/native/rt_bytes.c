@@ -236,16 +236,11 @@ KEEL_WASM_ABI int32_t keel_bytes_valid_text(int64_t handle) {
 }
 
 KEEL_WASM_ABI keel_bytes_text_snapshot_t keel_bytes_snapshot_text(int64_t handle) {
-    keel_bytes_text_snapshot_t result = {0};
     if (!handle || !keel_bytes_valid_text(handle)) {
-        result.status = KEEL_BYTES_TEXT_INVALID;
-        return result;
+        return (keel_bytes_text_snapshot_t){.status = KEEL_BYTES_TEXT_INVALID};
     }
     const bytes_t* buffer = bytes(handle);
-    if (!keel_str_value_try_copy(&result.text, (const uint8_t*)buffer->ptr, buffer->len, false)) {
-        result.status = KEEL_BYTES_TEXT_OOM;
-    }
-    return result;
+    return keel_str_copy_snapshot((const uint8_t*)buffer->ptr, buffer->len, KEEL_BYTES_TEXT_OOM);
 }
 
 const char* keel_bytes_borrow_cstr(int64_t handle, int64_t start) {
