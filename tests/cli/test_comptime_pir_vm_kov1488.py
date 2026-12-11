@@ -1,6 +1,7 @@
 """Declaration-time PIR, dependency cycles, and the comptime sandbox."""
 
 import json
+import re
 import subprocess
 import unittest
 
@@ -189,6 +190,48 @@ const C = f()
         ))
         diagnostic = self.reject(fixture, "E0810", "dependency cycle", ".A2047 -> ", ".A0")
         self.assertNotIn("error[E0813]", diagnostic)
+
+    def test_scalar_call_frames_are_reused(self):
+        def allocation_growth(iterations):
+            fixture = self.source("scalar_calls", f"""\
+comptime fn add(a: i64, b: i64) -> i64 {{ return a + b }}
+comptime fn step(value: i64) -> i64 {{ return add(value, 2) }}
+comptime fn repeat() -> i64 {{
+    let mut value = 0
+    for i in 0..{iterations} {{ value = step(value) }}
+    return value
+}}
+const VALUE = repeat()
+fn main() -> i64 {{
+    assert_eq(VALUE, {2 * iterations})
+    return 0
+}}
+""")
+            trace = self.command(
+                self.compiler, "run", fixture, read=True,
+                env=dict(self.env, KOVA_STAGE_MEM_TRACE="1", KEEL_FRONTEND_CACHE="0"),
+            )
+            arena = {}
+            for phase, used in re.findall(
+                r"^kova stage memory: (\S+) [^\n]* arena_used_bytes=(\d+)", trace, re.MULTILINE
+            ):
+                arena.setdefault(phase, int(used))
+            return arena["prepare_declarations"] - arena["parse_declarations"]
+
+        self.assertLess(allocation_growth(16_000) - allocation_growth(16), 4 * 1024 * 1024)
+
+    def test_vm_storage_budget_is_shared_by_constant_evaluations(self):
+        fixture = self.source("storage_budget", """\
+comptime fn grow(count: i64) -> String {
+    let mut text = "xxx"
+    for i in 0..count { text = text + text }
+    return text
+}
+const ARRAY = [1; 20000]
+const TEXT = grow(21)
+const EXTRA = grow(19)
+""")
+        self.reject(fixture, "E0813", "comptime VM storage quota exceeded")
 
     def test_limits_and_effects(self):
         cases = [
