@@ -8,62 +8,12 @@ import std.mem.{ArenaMgr, __alloc_state, __free_state}
 
 extern "C" fn memmove(dst: i64, src: String, bytes: usize) -> String
 
-pub struct ErrReport {
-    pub code: String,
-    pub message: String,
-    pub context_text: String,
-}
-
-@pure
-@no_alloc
-pub fn err_new(code: String, msg: String) -> ErrReport {
-    return ErrReport { code: code, message: msg, context_text: "" }
-}
-
-impl ErrReport {
-    @pure
-    pub fn with_ctx(self, key: String, val: String) -> ErrReport {
-        let entry = key + "=" + val
-        let context_text = if self.context_text == "" { entry } else { self.context_text + ", " + entry }
-        return ErrReport { code: self.code, message: self.message, context_text: context_text }
-    }
-
-    @pure
-    pub fn render(self) -> String {
-        let text = "[" + self.code + "] " + self.message
-        if self.context_text == "" {
-            return text
-        }
-        return text + " (" + self.context_text + ")"
-    }
-}
-
-// The success arm forwards the payload without assembling any context.
-@pure
-pub fn map_ctx[T](move res: Result[T, ErrReport], key: String, val: String) -> Result[T, ErrReport] {
-    return match res {
-        Ok(_) => res,
-        Err(report) => Err(report.with_ctx(key, val)),
-    }
-}
-
 pub trait ErrorDisplay {
     pub fn error_code(self) -> String
     pub fn error_message(self) -> String
 }
 
-impl ErrorDisplay for ErrReport {
-    pub fn error_code(self) -> String {
-        return self.code
-    }
-
-    pub fn error_message(self) -> String {
-        return self.message
-    }
-}
-
 extern "C" fn keel_cold_err_new(code: String, message: String, site_id: u32) -> i64
-extern "C" fn keel_cold_err_from_report(code: String, message: String, fields: String, site_id: u32) -> i64
 extern "C" fn keel_cold_err_context(handle: i64, code: String, message: String, site_id: u32) -> i64
 extern "C" fn keel_cold_err_aggregate(code: String, message: String, site_id: u32, children: i64, count: usize) -> i64
 extern "C" fn keel_cold_err_with_field(handle: i64, key: String, value: String, opaque: bool) -> i64
@@ -169,17 +119,6 @@ impl AnyError {
     // Stage-1 appends a numeric source site to direct calls.
     fn __coded_at(code: String, message: String, site_id: u32) -> AnyError {
         return AnyError { handle: OpaqueHandle[ColdErrorTag].from_raw(unsafe { keel_cold_err_new(code, message, site_id) }) }
-    }
-
-    pub fn from_report(report: ErrReport) -> AnyError {
-        return AnyError.__from_report_at(report, 0)
-    }
-
-    fn __from_report_at(report: ErrReport, site_id: u32) -> AnyError {
-        // Preserve flattened legacy fields verbatim, including embedded commas.
-        return AnyError {
-            handle: OpaqueHandle[ColdErrorTag].from_raw(unsafe { keel_cold_err_from_report(report.code, report.message, report.context_text, site_id) }),
-        }
     }
 
     pub fn context(self, message: String) -> AnyError {
