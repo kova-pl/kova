@@ -612,7 +612,8 @@ if(KOVA_RT_PURE_TYPES)
     list(REMOVE_ITEM _kova_native_micro_sources runtime/native/rt_retry_counter.c)
     set(_kova_native_collections_sources)
     set(_kova_native_bytes_sources)
-    set(_kova_pure_micro "${CMAKE_CURRENT_SOURCE_DIR}/runtime/types/retry_counter.kova")
+    set(_kova_native_retry_counter "${CMAKE_CURRENT_SOURCE_DIR}/runtime/types/retry_counter.kova")
+    set(_kova_pure_micro "${CMAKE_CURRENT_SOURCE_DIR}/runtime/types/retry_counter_wasm.kova")
     set(_kova_pure_collections "${CMAKE_CURRENT_SOURCE_DIR}/runtime/collections/typed_buffer.kova")
     set(_kova_pure_bytes "${CMAKE_CURRENT_SOURCE_DIR}/runtime/collections/bytes.kova")
     set(_kova_pure_json "${CMAKE_CURRENT_SOURCE_DIR}/runtime/json/binary64.kova")
@@ -2004,7 +2005,7 @@ endforeach()
 list(REMOVE_DUPLICATES _kova_rt_subsystem_roots)
 if(KOVA_RT_PURE_TYPES)
     list(APPEND _kova_rt_subsystem_roots
-        "${_kova_pure_micro}" "${_kova_pure_collections}" "${_kova_pure_bytes}" "${_kova_pure_json}")
+        "${_kova_native_retry_counter}" "${_kova_pure_collections}" "${_kova_pure_bytes}" "${_kova_pure_json}")
 endif()
 keel_source_path(_kova_rt_entry "${CMAKE_CURRENT_SOURCE_DIR}/runtime/c_abi_exports")
 keel_source_path(_kova_rt_wait_exports "${CMAKE_CURRENT_SOURCE_DIR}/runtime/sync/wait_core_exports")
@@ -2118,7 +2119,7 @@ if(NOT KEEL_PREBUILT_RUNTIME_DIR)
                         COMMAND "${KEEL_WASM_CLANG}" "--target=${triple}" -Oz -ffreestanding
                             -mbulk-memory -msign-ext -mnontrapping-fptoint ${flags}
                             -c "${ir}" -o "${directory}/${stem}.o"
-                        DEPENDS "${_keel_stage1_exe}" ${_kova_rt_sources} "${_kova_wasm_emit}"
+                        DEPENDS "${_keel_stage1_exe}" "${piece}" ${_kova_rt_sources} "${_kova_wasm_emit}"
                         BYPRODUCTS "${ir}"
                         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" VERBATIM)
                 endforeach()
