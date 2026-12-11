@@ -610,6 +610,7 @@ if(KOVA_RT_PURE_CORE)
         "${CMAKE_CURRENT_SOURCE_DIR}/runtime/core/budget.kova"
         "${CMAKE_CURRENT_SOURCE_DIR}/runtime/core/capability.kova"
         "${CMAKE_CURRENT_SOURCE_DIR}/runtime/core/clock.kova"
+        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/core/decisions.kova"
         "${CMAKE_CURRENT_SOURCE_DIR}/runtime/core/domain.kova"
         "${CMAKE_CURRENT_SOURCE_DIR}/runtime/core/fatal.kova"
         "${CMAKE_CURRENT_SOURCE_DIR}/runtime/core/sim.kova")

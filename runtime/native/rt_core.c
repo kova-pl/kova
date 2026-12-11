@@ -1187,7 +1187,6 @@ enum sim_trace_kind {
     SIM_TRACE_STORAGE_CREATE, SIM_TRACE_STORAGE_WRITE, SIM_TRACE_STORAGE_FILE_SYNC,
     SIM_TRACE_STORAGE_DIR_SYNC, SIM_TRACE_STORAGE_CRASH,
 };
-#endif
 
 #define SIM_HASH_OFFSET UINT64_C(14695981039346656037)
 #define SIM_HASH_PRIME UINT64_C(1099511628211)
@@ -1204,7 +1203,6 @@ static void sim_hash_u64(uint64_t* hash, uint64_t value) {
     }
 }
 
-#if !defined(KOVA_RT_PURE_CORE)
 static void sim_trace(keel_sim_universe_t* u, enum sim_trace_kind kind,
                       uint64_t first, uint64_t second, uint64_t third) {
     sim_hash_u64(&u->trace_hash, kind);
@@ -1445,7 +1443,6 @@ uint64_t keel_sim_trace_hash(const keel_sim_universe_t* u) {
     }
     return hash;
 }
-#endif
 
 #if !defined(KEEL_WASM_MINIMAL)
 static const char* const sim_decision_names[] = {
@@ -1701,7 +1698,6 @@ bool keel_sim_shrink_decisions(const keel_sim_decision_log_t* initial, keel_sim_
     return out->replay_verified;
 }
 
-#if !defined(KOVA_RT_PURE_CORE)
 int64_t keel_std_sim_create(uint64_t seed, int64_t max_drift_ns) {
     if (max_drift_ns < 0) return 0;
     keel_sim_universe_t* sim = malloc(sizeof(*sim));
@@ -1771,8 +1767,6 @@ int64_t keel_std_sim_run_until_idle(int64_t universe) {
 uint64_t keel_std_sim_trace_hash(int64_t universe) {
     return keel_sim_trace_hash((const keel_sim_universe_t*)(intptr_t)universe);
 }
-#endif
-
 int64_t keel_std_decision_log_create(void) {
     keel_sim_decision_log_t* log = malloc(sizeof(*log));
     if (log) keel_sim_decision_log_init(log);
@@ -1899,5 +1893,6 @@ int64_t keel_std_sim_shrink_original_steps(int64_t handle) {
 int64_t keel_std_sim_shrink_candidates_tested(int64_t handle) {
     return (int64_t)((const keel_sim_shrink_result_t*)(intptr_t)handle)->candidates_tested;
 }
+#endif
 #endif
 #endif
