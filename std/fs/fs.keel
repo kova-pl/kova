@@ -6,7 +6,7 @@ import std.bytes.{ByteBuffer, Bytes}
 import std.fs.capability.{DirEntry, FileKind, Metadata, OpenOptions, ReadDir, ReadDirBuilder}
 import std.internal.opaque.{OpaqueHandle}
 import std.internal.rt
-import std.io.{IoErr, Reader, Writer}
+import std.io.{BufReader, BufWriter, IoErr, Reader, Writer, io_copy}
 
 extern "C" fn keel_fs_os_open(root: String) -> i64
 extern "C" fn keel_fs_os_mkdir_all(fs: i64, path: String) -> i64
@@ -287,21 +287,8 @@ impl File {
 
     /// Append up to max_bytes from the sequential cursor into dst.
     pub fn read_into(self, dst: ByteBuffer, max_bytes: i64) -> Result[i64, IoErr] {
-        if max_bytes < 0 { return Err(IoErr.InvalidInput) }
-        if max_bytes == 0 { return Ok(0) }
-        let capacity = file_read_capacity(max_bytes)
-        dst.reserve(capacity) catch { return Err(IoErr.Other) }
-        if dst.len() != 0 {
-            // The native read writes at the start of a buffer. Preserve existing bytes.
-            let chunk = self.read_offset(-1, capacity) catch error { return Err(file_io_error(error)) }
-            defer chunk.destroy()
-            dst.append_bytes(chunk) catch { return Err(IoErr.Other) }
-            return Ok(chunk.len())
-        }
-        let count = unsafe { keel_fs_stream_read(self.handle.raw(), -1, capacity, dst.runtime_handle()) }
-        if count < 0 { return Err(file_io_error(fs_error(-count))) }
-        dst.set_len(count)
-        return Ok(count)
+        let mut view = FileIoView { handle: self.handle }
+        return view.read(dst, max_bytes)
     }
 
     // Writes at the current cursor, or at EOF when opened with append.
@@ -411,6 +398,135 @@ impl Writer for File {
 
     /// File writes already reach the OS. Use fsync or fdatasync to request durability.
     pub fn flush(mut self) -> Result[void, IoErr] { return Ok(void) }
+}
+
+// Private, non-owning views let the existing generic IO algorithms operate
+// without copying a File owner or resolving File.read instead of Reader.read.
+// Views never escape the owning buffered wrapper or the io_copy_files call.
+/// Implementation view for generic IO monomorphization. Its handle and all
+/// constructors remain private; obtain an owning BufFileReader/BufFileWriter.
+pub struct FileIoView {
+    handle: OpaqueHandle[FileTag],
+}
+
+impl Reader for FileIoView {
+    pub fn read(mut self, dst: ByteBuffer, max_bytes: i64) -> Result[i64, IoErr] {
+        if max_bytes < 0 { return Err(IoErr.InvalidInput) }
+        if max_bytes == 0 { return Ok(0) }
+        let capacity = file_read_capacity(max_bytes)
+        dst.reserve(capacity) catch { return Err(IoErr.Other) }
+        if dst.len() != 0 {
+            // Native reads write at the start; preserve an existing prefix.
+            let chunk = Bytes.owned_with_capacity(capacity) catch { return Err(IoErr.Other) }
+            defer chunk.destroy()
+            let count = try self.read(chunk, capacity)
+            dst.append_bytes(chunk) catch { return Err(IoErr.Other) }
+            return Ok(count)
+        }
+        let count = unsafe { keel_fs_stream_read(self.handle.raw(), -1, capacity, dst.runtime_handle()) }
+        if count < 0 { return Err(file_io_error(fs_error(-count))) }
+        dst.set_len(count)
+        return Ok(count)
+    }
+}
+
+impl Writer for FileIoView {
+    pub fn write_bytes(mut self, src: ByteBuffer) -> Result[i64, IoErr] {
+        let count = unsafe { keel_fs_stream_write(self.handle.raw(), -1, src.runtime_handle()) }
+        if count < 0 { return Err(file_io_error(fs_error(-count))) }
+        return Ok(count)
+    }
+
+    pub fn flush(mut self) -> Result[void, IoErr] { return Ok(void) }
+}
+
+/// Owns a File and its BufReader buffer. Consume with destroy (also closes the
+/// file) or into_inner (frees the buffer and returns the File owner).
+@unique
+pub struct BufFileReader {
+    file: File,
+    buffered: BufReader[FileIoView],
+}
+
+impl BufFileReader {
+    pub fn create(move file: File, capacity: i64) -> BufFileReader {
+        let buffered = BufReader[FileIoView].create(FileIoView { handle: file.handle }, capacity)
+        return BufFileReader { file: move file, buffered }
+    }
+
+    pub fn read_byte(mut self) -> Result[Option[u8], IoErr] { return self.buffered.read_byte() }
+    pub fn read_until(mut self, delim: u8, max_len: i64) -> Result[Option[ByteBuffer], IoErr] {
+        return self.buffered.read_until(delim, max_len)
+    }
+    pub fn read_line(mut self, max_len: i64) -> Result[Option[String], IoErr] {
+        return self.buffered.read_line(max_len)
+    }
+    pub fn read_exact(mut self, count: i64) -> Result[ByteBuffer, IoErr] { return self.buffered.read_exact(count) }
+    pub fn read_all(mut self, limit: i64) -> Result[ByteBuffer, IoErr] { return self.buffered.read_all(limit) }
+
+    /// Discards unread buffered bytes; the returned file retains its OS cursor,
+    /// which may be ahead of the last byte delivered by this reader.
+    pub fn into_inner(move self) -> File {
+        let BufFileReader { file: move file, buffered } = move self
+        buffered.destroy()
+        return move file
+    }
+
+    pub fn destroy(move self) -> void { (move self).into_inner().destroy() }
+}
+
+impl Reader for BufFileReader {
+    pub fn read(mut self, dst: ByteBuffer, max_bytes: i64) -> Result[i64, IoErr] {
+        return self.buffered.read(dst, max_bytes)
+    }
+}
+
+/// Owns a File and its BufWriter buffer. destroy flushes best-effort and closes
+/// the file; into_inner returns both the File and the explicit flush result.
+@unique
+pub struct BufFileWriter {
+    file: File,
+    buffered: BufWriter[FileIoView],
+}
+
+impl BufFileWriter {
+    pub fn create(move file: File, capacity: i64) -> BufFileWriter {
+        let buffered = BufWriter[FileIoView].create(FileIoView { handle: file.handle }, capacity)
+        return BufFileWriter { file: move file, buffered }
+    }
+
+    pub fn buffered(self) -> i64 { return self.buffered.buffered() }
+    pub fn write_str(mut self, text: String) -> Result[i64, IoErr] { return self.buffered.write_str(text) }
+    pub fn write_byte(mut self, byte: u8) -> Result[void, IoErr] { return self.buffered.write_byte(byte) }
+
+    /// Flush and free the buffer on both success and failure, returning the file
+    /// owner in either case. The caller must consume it even when flush failed.
+    pub fn into_inner(move self) -> (File, Result[void, IoErr]) {
+        let BufFileWriter { file: move file, buffered } = move self
+        let mut writer = buffered
+        let result = writer.finish()
+        return (move file, move result)
+    }
+
+    pub fn destroy(move self) -> void {
+        let (move file, result) = (move self).into_inner()
+        result catch {}
+        file.destroy()
+    }
+}
+
+impl Writer for BufFileWriter {
+    pub fn write_bytes(mut self, src: ByteBuffer) -> Result[i64, IoErr] { return self.buffered.write_bytes(src) }
+    pub fn flush(mut self) -> Result[void, IoErr] { return self.buffered.flush() }
+}
+
+/// Transfer both File owners, copy using the ordinary io_copy algorithm, then
+/// close both files on every path (including invalid chunk size and IO errors).
+/// Close errors are discarded, as with File.destroy; the copy result is retained.
+pub fn io_copy_files(move reader: File, move writer: File, chunk_size: i64) -> Result[i64, IoErr] {
+    defer reader.destroy()
+    defer writer.destroy()
+    return io_copy(FileIoView { handle: reader.handle }, FileIoView { handle: writer.handle }, chunk_size)
 }
 
 pub fn path_join(a: String, b: String) -> String {
