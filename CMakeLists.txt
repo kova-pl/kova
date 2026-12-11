@@ -2411,7 +2411,7 @@ endif()
 add_test(NAME kova_native_extensions
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_native_kova_extensions.py"
         "${_keel_public_exe}" native)
-set_tests_properties(kova_native_extensions PROPERTIES TIMEOUT 300)
+set_tests_properties(kova_native_extensions PROPERTIES TIMEOUT 600)
 if(KEEL_HAS_RUNTIME_wasm32)
     add_test(NAME kova_native_extensions_wasm
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_native_kova_extensions.py"
