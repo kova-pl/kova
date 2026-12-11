@@ -50,6 +50,10 @@ class InlineLLVMAtomics(unittest.TestCase):
         cls.bundled_kova = cls.distribution / "bin" / cls.kova.name
         cls.bundled_kova.parent.mkdir()
         shutil.copy2(cls.kova, cls.bundled_kova)
+        for name in ("keel_llvm_bridge.dll", "libkeel_llvm_bridge.dylib", "libkeel_llvm_bridge.so"):
+            bridge = cls.kova.with_name(name)
+            if bridge.is_file():
+                shutil.copy2(bridge, cls.bundled_kova.parent)
         # The compiler identifies its distribution from its executable path.
         (cls.distribution / "std").mkdir()
         (cls.distribution / "runtime").mkdir()
@@ -128,7 +132,7 @@ class InlineLLVMAtomics(unittest.TestCase):
                     for sign, opcode in (("i", op), ("u", "u" + op)):
                         name = f"atomic_fetch_{op}_{sign}{width}"
                         with self.subTest(target=target, function=name):
-                            body = re.search(rf"^define [^\n]*@keel_fn_{name}\([^\n]*\n(.*?)\n}}", ir, re.M | re.S)
+                            body = re.search(rf'^define [^\n]*@"?keel_fn_{name}"?\([^\n]*\n(.*?)\n}}', ir, re.M | re.S)
                             self.assertIsNotNone(body, name)
                             self.assertEqual(re.findall(r"atomicrmw (\w+)", body[1]), [opcode])
                             self.assertRegex(body[1], rf", i{bits} [^\n]+ acq_rel, align {bits // 8}")
