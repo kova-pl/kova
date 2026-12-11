@@ -52,6 +52,33 @@ int64_t keel_arena_live(void* arena);
 const char* keel_str_concat(const char* a, const char* b);
 const char* keel_str_slice_cstr(const char* s, int64_t start, int64_t end);
 #define ARRAY_COUNT(items) (sizeof(items) / sizeof((items)[0]))
+
+static void test_runtime_core_native_layout(void) {
+    /* Native records accessed by the Kova core are caller-owned C structs. */
+    assert(sizeof(keel_budget_ledger_t) == 32);
+    assert(offsetof(keel_budget_ledger_t, direct_used) == 16);
+    assert(sizeof(keel_domain_t) == 504 && offsetof(keel_domain_t, shutdown_hooks) == 80);
+    assert(offsetof(keel_domain_t, capability_ceiling) == 464 && offsetof(keel_domain_t, budget_ledger) == 472);
+    assert(sizeof(keel_task_scope_t) == 80 && offsetof(keel_task_scope_t, budget_ledger) == 48);
+    assert(offsetof(keel_cleanup_node_t, armed) == 28);
+    assert(offsetof(keel_scoped_slot_t, dispose) == 48 && sizeof(keel_cap_scope_t) == 72);
+    assert(sizeof(keel_fatal_packet_t) == 416 && offsetof(keel_fatal_packet_t, pcs) == 344);
+    assert(offsetof(keel_fatal_packet_t, holding_shared_lock) == 408);
+    assert(sizeof(keel_timer_entry_t) == 40 && offsetof(keel_manual_clock_t, timer_count) == 2568);
+    assert(sizeof(keel_test_domain_t) == 3168 && offsetof(keel_test_domain_t, domain) == 2632);
+    assert(offsetof(keel_test_domain_t, prev_domain) == 3160);
+    assert(sizeof(keel_alloc_track_entry_t) == 72 && offsetof(keel_alloc_track_entry_t, create_site_pcs) == 40);
+    assert(sizeof(keel_alloc_track_summary_t) == 32);
+    assert(sizeof(keel_sim_node_t) == 48 && sizeof(keel_sim_event_t) == 72);
+    assert(offsetof(keel_sim_universe_t, nodes) == 32 && offsetof(keel_sim_universe_t, events) == 1064);
+    assert(offsetof(keel_sim_universe_t, trace_hash) == 20544 && sizeof(keel_sim_universe_t) == 20560);
+    assert(sizeof(keel_sim_file_t) == 131122 && offsetof(keel_sim_storage_t, file_count) == 2097952);
+    assert(sizeof(keel_sim_decision_t) == 40 && offsetof(keel_sim_decision_log_t, decisions) == 16);
+    assert(sizeof(keel_sim_decision_log_t) == 10256 && sizeof(keel_sim_replay_outcome_t) == 24);
+    assert(sizeof(keel_sim_shrink_result_t) == 10296);
+    assert(sizeof(keel_ephemeral_probe_hit_t) == 144);
+}
+
 static size_t checked_out_chunks(void) { return keel_global_chunk_pool_stats().checked_out; }
 
 static keel_os_thread_t start_thread(keel_os_thread_fn_t fn, void* arg) { keel_os_thread_t thread; assert(keel_os_thread_start(&thread, fn, arg)); return thread; }
@@ -1267,6 +1294,7 @@ static void test_json_string_runs(void) {
 
 int main(void) {
     static void (*const tests[])(void) = {
+        test_runtime_core_native_layout,
 #if defined(_WIN32)
         test_other_fiber_exit_preserves_cache,
 #else
