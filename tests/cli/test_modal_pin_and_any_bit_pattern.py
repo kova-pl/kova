@@ -77,6 +77,65 @@ fn main() {
         self.assertIn("error[E0904]", diagnostic)
         self.assertIn("island already has an active root borrow", diagnostic)
 
+    def test_activation_returns_outer_heap_buffers(self):
+        self.check_source("""\
+import std.collections.{Vec}
+import std.mem.{ArenaMgr, MutIsland}
+
+fn return_text(move island: MutIsland[i64, ArenaMgr], text: String) -> String {
+    let result = island.with_mut(|root: ref mut i64| -> String { return text })
+    island.destroy()
+    return result
+}
+
+fn return_values(move island: MutIsland[i64, ArenaMgr], values: Vec[i64]) -> Vec[i64] {
+    let result = island.with_mut(|root: ref mut i64| -> Vec[i64] {
+        let alias = values
+        alias
+    })
+    island.destroy()
+    return result
+}
+
+fn main() {}
+""", 0)
+
+    def test_activation_returns_buffer_owned_by_parent_island(self):
+        self.check_source("""\
+import std.mem.{ArenaMgr, MutIsland}
+
+fn main() {
+    let outer = MutIsland[i64, ArenaMgr].create_with_budget(65536, 0)
+    let inner = MutIsland[i64, ArenaMgr].create_with_budget(65536, 0)
+    outer.with_mut(|root: ref mut i64| -> void {
+        let text = "allocated in the outer island " + "with another fragment"
+        let result = inner.with_mut(|nested: ref mut i64| -> String { return text })
+        println(result)
+    })
+    inner.destroy()
+    outer.destroy()
+}
+""", 0)
+
+    def test_activation_rejects_non_evacuated_inner_buffers(self):
+        for result in ("return text", "text", "let (alias, _) = (text, 0)\n        return alias"):
+            with self.subTest(result=result):
+                diagnostic = self.check_source(f"""\
+import std.mem.{{ArenaMgr, MutIsland}}
+
+fn main() {{
+    let island = MutIsland[i64, ArenaMgr].create_with_budget(65536, 0)
+    let result = island.with_mut(|root: ref mut i64| -> String {{
+        let text = "allocated inside the island " + "with another fragment"
+        {result}
+    }})
+    island.destroy()
+    println(result)
+}}
+""", 1)
+                self.assertIn("error[E0905]", diagnostic)
+                self.assertIn("evacuate island-owned buffers", diagnostic)
+
     def test_any_bit_pattern_requires_c_layout(self):
         source = """\
 @any_bit_pattern

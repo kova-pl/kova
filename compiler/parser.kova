@@ -73,7 +73,6 @@ fn parse_primary(st: CompilerState) -> String {
         let t: String = peek_text(st)
         advance(st)
         set_last_ty(st, 1)
-        write_state_cell(st.evacuated_from, read_state_cell(st.island_frame))
         return "(str \"" + t + "\")"
     }
     if at_kw(st, "true") {
@@ -216,7 +215,6 @@ fn parse_primary(st: CompilerState) -> String {
                 return "(void)"
             }
             set_last_ty(st, ty)
-            write_state_cell(st.evacuated_from, read_state_cell(st.island_frame))
             return "(wrap none " + ty_to_kir(st, ty) + ")"
         }
         if str_eq(name, "void") {
@@ -413,8 +411,6 @@ fn parse_primary(st: CompilerState) -> String {
         if sensitivity > 0 { remember_sensitive_tuple(st, pos, sensitivity) }
         record_reference(st, pos, name, ivec_get(st.var_positions, var_id), name, "local", var_type(st, var_id))
         set_modal_binding_type(st, pos, var_id)
-        let evacuation = ivec_get(st.var_evacuation, var_id)
-        if evacuation != 0 && !var_mutable(st, var_id) { write_state_cell(st.evacuated_from, evacuation) }
         if var_mutable(st, var_id) {
             let place = ivec_new()
             let _root = ivec_push(place, var_id)
@@ -462,7 +458,6 @@ fn parse_constructor(st: CompilerState, pos: i64, name: String) -> String {
     }
     let actual: i64 = get_last_ty(st)
     let frame = read_state_cell(st.island_frame)
-    let crossing = frame != 0 && activation_buffer_crosses(st, frontend_hir_type_facts(st, actual))
     let origin = island_value_origin(st, actual, payload)
     flow_value_use(st, payload_pos, payload, actual, 8)
     let _comma: bool = consume_kind(st, 44)
@@ -478,7 +473,6 @@ fn parse_constructor(st: CompilerState, pos: i64, name: String) -> String {
         ty = result_type(st, pos, 3, actual)
     }
     set_last_ty(st, ty)
-    if crossing { write_state_cell(st.evacuated_from, frame) }
     let wrapped = "(wrap " + tag + " " + ty_to_kir(st, ty) + " " + payload + ")"
     if frame != 0 { record_island_value(st, wrapped, origin) }
     return wrapped
@@ -1845,7 +1839,7 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool, isolating: bool,
     if block_body {
         let prior: i64 = read_state_cell(st.expected_expr_ty)
         write_state_cell(st.expected_expr_ty, ret)
-        tail = parse_block_impl(st, true, !spawning)
+        tail = parse_block_impl(st, true, !spawning, false)
         write_state_cell(st.expected_expr_ty, prior)
     } else {
         tail = parse_expected(st, ret)
@@ -3727,7 +3721,6 @@ fn parse_let(st: CompilerState) {
     let mut init: String = parse_expected(st, ty)
     let sensitivity = end_sensitive_value(st, enclosing, init_pos)
     if sensitivity != 0 { mark_sensitive_expression(st) }
-    let evacuation = read_state_cell(st.evacuated_from)
     if consume_kw(st, "else") {
         let init_ty = get_last_ty(st)
         pattern_let_else(st, name_pos, "(bool 1)")
@@ -3780,7 +3773,6 @@ fn parse_let(st: CompilerState) {
     ivec_set(st.var_sensitive, binding, sensitivity)
     ivec_set(st.var_island_origins, binding, origin)
     flow_binding_event(st, binding, 3, name_pos)
-    ivec_set(st.var_evacuation, var_count(st) - 1, evacuation)
     let placement = placement_origin(st, ty, init)
     ivec_set(st.var_managers, binding, placement)
     let manager_depth = placement_scope_depth(placement)
@@ -3940,8 +3932,10 @@ fn parse_assignment(st: CompilerState, op: i64) {
     let prelude: String = end_capture(st, previous)
     write_state_cell(st.inline_mode, mode)
     let actual_qualifier = managed_ref_kind(st, get_last_ty(st))
-    let source = island_value_origin(st, get_last_ty(st), rhs)
     let frame = read_state_cell(st.island_frame)
+    let source = if old_string != "" && read_state_cell(st.island_memory) != 0 {
+        read_state_cell(st.island_memory)
+    } else { island_value_origin(st, get_last_ty(st), rhs) }
     if !whole_binding && actual_qualifier == HIR_REF_TEMP_RO {
         report_error_at(st, rhs_pos, "E0903", "cannot store a temporarily downgraded reference")
     } else if !whole_binding && modal_package(st, pos) && actual_qualifier == HIR_REF_ANY {
@@ -4340,10 +4334,10 @@ fn parse_while_let(st: CompilerState) {
 }
 
 fn parse_block(st: CompilerState, allow_tail: bool) -> String {
-    return parse_block_impl(st, allow_tail, false)
+    return parse_block_impl(st, allow_tail, false, false)
 }
 
-fn parse_block_impl(st: CompilerState, allow_tail: bool, returning: bool) -> String {
+fn parse_block_impl(st: CompilerState, allow_tail: bool, returning: bool, activation: bool) -> String {
     if !expect_kind(st, 123, "`{` to open a block") {
         set_last_ty(st, -1)
         return ""
@@ -4369,6 +4363,7 @@ fn parse_block_impl(st: CompilerState, allow_tail: bool, returning: bool) -> Str
     }
     let _close: bool = expect_kind(st, 125, "`}`")
     if !str_eq(tail, "") {
+        if activation { check_activation_result(st, tail_pos, get_last_ty(st), tail) }
         remember_island_value(st, tail, island_value_origin(st, get_last_ty(st), tail))
         let origin: i64 = placement_origin(st, get_last_ty(st), tail)
         if returning {
@@ -4917,7 +4912,7 @@ fn parse_match(st: CompilerState, mode: i64) -> String {
         }
         let commit_move: bool = register_pattern_bindings(st, group.bindings)
         let mut local = base
-        while origin != 0 && local < var_count(st) {
+        while local < var_count(st) {
             ivec_set(st.var_island_origins, local, origin)
             local += 1
         }
@@ -5225,7 +5220,7 @@ fn emit_declaration(st: CompilerState, declaration: i64, cgu_bodies: BmetaBodyIn
             }
             parameter_index += 1
         }
-        let tail: String = parse_block_impl(st, ret_ty != 3, true)
+        let tail: String = parse_block_impl(st, ret_ty != 3, true, false)
         write_state_cell(st.cleanup_addressing, old_cleanup_addressing)
         write_state_cell(st.suspend_scope, old_suspend_scope)
         write_state_cell(st.max_copy_budget, saved_copy_budget)
@@ -5902,7 +5897,7 @@ fn parse_activation_return(st: CompilerState, state: i64, pos: i64) {
     let mut value = "(void)"
     if !empty {
         value = parse_expected(st, result.ty)
-        check_activation_result(st, next, get_last_ty(st))
+        check_activation_result(st, next, get_last_ty(st), value)
         flow_transfer_return(st, next, value, get_last_ty(st))
         value = coerce_value(st, next, result.ty, value, "activation return")
     } else {
@@ -6008,10 +6003,9 @@ fn parse_island_activation(st: CompilerState, pos: i64, receiver_ty: i64, receiv
     write_state_cell(st.expected_expr_ty, result_ty)
     write_state_cell(st.inline_mode, 1)
     let previous = begin_capture(st)
-    let mut tail = parse_block(st, result_ty != TY_VOID)
+    let mut tail = parse_block_impl(st, result_ty != TY_VOID, false, true)
     let exits = block_exits(st)
     if !str_eq(tail, "") {
-        check_activation_result(st, cur_pos(st) - 2, get_last_ty(st))
         tail = coerce_value(st, cur_pos(st) - 1, result_ty, tail, "activation body")
     } else if result_ty != TY_VOID && !exits {
         report_error_at(st, pos, "E0202", "activation must produce its declared result")
