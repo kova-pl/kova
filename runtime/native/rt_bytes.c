@@ -243,6 +243,17 @@ const char* keel_bytes_borrow_cstr(int64_t handle, int64_t start) {
     return buffer->ptr + start;
 }
 
+/* Temporary, NUL-terminated view for the std.bytes snapshot conversion.
+ * The caller must copy it before any buffer mutation or destruction. */
+KEEL_WASM_ABI const char* keel_bytes_text_view(int64_t handle) {
+    if (!handle || !keel_bytes_valid_text(handle)) return NULL;
+    bytes_t* buffer = bytes(handle);
+    if (!buffer->len) return "";
+    if (!bytes_reserve(buffer, 1)) return NULL;
+    buffer->ptr[buffer->len] = '\0';
+    return buffer->ptr;
+}
+
 KEEL_WASM_ABI const char* keel_bytes_to_str(int64_t handle) {
     if (!keel_bytes_valid_text(handle)) return NULL;
     const bytes_t* buffer = bytes(handle);
