@@ -3,6 +3,8 @@ import std.collections.btree.{BTreeMap, BTreeSet}
 import std.collections.lru.{LruCache}
 import std.collections.ring_buf.{RingBuf}
 import std.bytes.{Bytes}
+import std.bytes.shared_bridge.{PageLease, PageLeaseErr, SuspendFrameCancelLedger}
+import std.bytes.verified_frame.{ExternalBufferCapsule, FrameVerifyErr}
 import std.fmt.{fmt_i64}
 import std.fs.{File, FsErr, OsFs}
 import std.fs.capability.{OpenOptions}
@@ -204,6 +206,39 @@ fn check_collection_constructors() -> void {
     assert(set.insert(1))
 }
 
+fn check_release_tokens() -> void {
+    let capsule = ExternalBufferCapsule.import_immutable(1, 64, false) catch { assert(false); return }
+    assert(capsule.release_once() catch { false })
+    match ExternalBufferCapsule.import_immutable(1, 64, true) {
+        Err(FrameVerifyErr.MutableExternalMappingForbidden) => {},
+        Err(_) => assert(false),
+        Ok(move unexpected) => { unexpected.destroy(); assert(false) },
+    }
+
+    let lease = PageLease.map_readonly_checked(1, 4096, 4096, false) catch { assert(false); return }
+    let pending = lease.request_cancel()
+    let (move waiting, early) = pending.finalize_unmap_once()
+    assert(match early { Err(PageLeaseErr.InFlightExternalAccess) => true, _ => false })
+    let ended = waiting.mark_external_access_ended()
+    let (move finalized, ready) = ended.finalize_unmap_once()
+    assert(ready catch { false })
+    let (move terminal, repeated) = finalized.finalize_unmap_once()
+    terminal.destroy()
+    assert(match repeated { Err(PageLeaseErr.AlreadyFinalized) => true, _ => false })
+
+    let ledger = SuspendFrameCancelLedger.new(12, true)
+    let (move waiting_frame, stale) = ledger.on_late_io_completion(11)
+    assert(!stale)
+    let (move completed, matched) = waiting_frame.on_late_io_completion(12)
+    assert(matched)
+    let cleanup = completed.run_cleanup_with_resuspend()
+    let (move reclaimed, freed) = cleanup.try_reclaim_frame()
+    assert(freed)
+    let (move done, again) = reclaimed.try_reclaim_frame()
+    done.destroy()
+    assert(!again)
+}
+
 fn write_file(path: String, fs: OsFs) -> Result[void, FsErr] {
     let mut file = try File.open(fs, path, OpenOptions.create_new())
     defer (move file).destroy()
@@ -258,6 +293,7 @@ fn main() -> i64 {
     check_map_front_removals()
     check_collection_cleanup()
     check_collection_constructors()
+    check_release_tokens()
     check_file_destroy() catch { assert_msg(false, "file round trip") }
     println("stdlib P0-3 A0 baseline PASS")
     return 0
