@@ -3202,6 +3202,7 @@ if(KEEL_NATIVE_SANITIZER_TESTS)
         target_sources(keel_rt_native_sanitizers PRIVATE ${_keel_rt_native_leaf_objects})
     endif()
     target_include_directories(keel_rt_native_sanitizers PUBLIC runtime/abi/include)
+    target_compile_definitions(keel_rt_native_sanitizers PRIVATE KEEL_ASAN_FIBERS=1)
     target_compile_options(keel_rt_native_sanitizers PUBLIC
         -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -fexceptions)
     target_link_options(keel_rt_native_sanitizers INTERFACE -fsanitize=address,undefined)

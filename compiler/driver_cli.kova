@@ -135,7 +135,8 @@ fn driver_option_allowed(command: String, name: String) -> bool {
         name == "--compiler" || name == "--batch" { return command == "test" }
     if name == "--release-symbols" || name == "--obs-anchors" || name == "--verify-perf-lock" ||
         name == "--timings-chrome" || name == "--emit-c-header" || name == "--shared" || name == "--eject-build" || name == "--hotpatch" || name == "--hotpatch-sock" { return command == "build" }
-    if name == "--probe" || name == "--sanitize" { return command == "run" || command == "test" }
+    if name == "--probe" { return command == "run" || command == "test" }
+    if name == "--sanitize" { return driver_compile_command(command) }
     if name == "--top-unknowns" { return command == "diff" }
     if name == "--ack-all" { return command == "check" }
     if name == "--all-targets" || name == "--watch" || name == "--watch-once" || name == "--watch-cycles" ||
@@ -165,7 +166,11 @@ fn driver_valid_value(command: String, name: String, value: String) -> bool {
     if name == "--wasm-bridge" { return value == "full" || value == "none" }
     if name == "--coro-mode" { return value == "auto" || value == "stackful" || value == "stackless" }
     if name == "--libc" { return value == "musl" || value == "gnu" || value == "system" }
-    if name == "--sanitize" { return value == "mem" || (command == "test" && value == "mem,quarantine") }
+    if name == "--sanitize" {
+        if command == "build" || command == "check" { return value == "address" || value == "thread" }
+        return ((command == "run" || command == "test") && value == "mem") ||
+            (command == "test" && value == "mem,quarantine")
+    }
     if name == "--emit-mgr-graph" { return value == "json" || value == "dot" || value == "mermaid" }
     if name == "--compiler-dev" {
         let _mode = dev_parse_mode_token(value) catch { return false }
@@ -213,6 +218,14 @@ fn driver_validate_plan(plan: DriverCommandPlan) {
         driver_bad(plan, -1, "--emit-analysis requires one typed check or build input")
     }
     if driver_has_option(plan, "--probe") && plan.opt_level != 0 { driver_bad(plan, -1, "--probe requires -O0") }
+    let sanitizer = driver_option(plan, "--sanitize") ?? { "" }
+    if sanitizer == "address" || sanitizer == "thread" {
+        if wasm || (driver_option(plan, "--backend") ?? { "llvm" }) != "llvm" ||
+            (plan.command == "build" && !driver_has_option(plan, "--emit-obj")) ||
+            (plan.command == "check" && !driver_has_option(plan, "--emit-llvm")) {
+            driver_bad(plan, -1, "address and thread sanitizers require native LLVM build --emit-obj or check --emit-llvm")
+        }
+    }
     if wasm && (plan.command == "run" || plan.command == "test" || driver_has_option(plan, "--shared")) {
         driver_bad(plan, -1, "WebAssembly targets require build and a WebAssembly host")
     }
