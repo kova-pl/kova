@@ -148,6 +148,17 @@ pub fn main() -> i64 {
                     else:
                         self.assertGreaterEqual(work["cost"], 0)
 
+    def test_logical_counter_profile_at_o0(self):
+        with tempfile.TemporaryDirectory(prefix="kova-profile-counter-") as directory:
+            root = Path(directory)
+            (root / "counter.kova").write_text(
+                'package counter_probe\n@io\npub fn main() -> i64 { return 0 }\n', encoding="utf-8"
+            )
+            profile = json.loads(self.invoke(root, "profile", "counter.kova", "--metric=evacuate_bytes", "-O0", "--json"))
+            self.assertEqual(profile["metric"], "evacuate_bytes")
+            self.assertEqual(profile["data"]["optimization"], "-O0")
+            self.assertIsNotNone(profile["data"]["value"])
+
     def test_scoped_help(self):
         options = {
             "bench": ("--iterations", "--filter", "--track-alloc=none|native"),
