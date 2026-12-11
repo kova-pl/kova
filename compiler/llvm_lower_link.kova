@@ -371,18 +371,15 @@ fn lil_gcc_newer(version: Vec[i64], latest: Vec[i64], dir: String, selected: Str
     return selected == "" || build_less(dir, selected)
 }
 
-fn lil_linux_gcc_dir(target: LilTarget) -> String {
-    let prefix = lil_linux_arch(target) + "-"
+fn lil_select_linux_gcc_dir(arch: String, shared: bool, roots: [3]String) -> String {
+    let prefix = arch + "-"
     let version = Vec[i64].new()
     defer version.destroy()
     let latest = Vec[i64].new()
     defer latest.destroy()
     for i in 0..4 { version.push(0); latest.push(0) }
     let mut selected = ""
-    for root_index in 0..3 {
-        let root = if root_index == 0 { "/usr/lib/gcc" }
-            else if root_index == 1 { "/usr/lib64/gcc" }
-            else { "/usr/local/lib/gcc" }
+    for root in roots {
         let triples = Vec[String].new()
         defer triples.destroy()
         hps_list_names(root, triples) catch { continue }
@@ -395,6 +392,8 @@ fn lil_linux_gcc_dir(target: LilTarget) -> String {
             for name in versions {
                 let dir = host_path_join(triple_dir, name)
                 if !lil_gcc_version(name, version) || !lil_file_exists(host_path_join(dir, "libgcc.a")) { continue }
+                if shared && (!lil_file_exists(host_path_join(dir, "crtbeginS.o")) ||
+                    !lil_file_exists(host_path_join(dir, "crtendS.o"))) { continue }
                 if lil_gcc_newer(version, latest, dir, selected) {
                     for i in 0..4 { latest.set(i, version.index_get(i)) }
                     selected = dir
@@ -403,6 +402,11 @@ fn lil_linux_gcc_dir(target: LilTarget) -> String {
         }
     }
     return selected
+}
+
+fn lil_linux_gcc_dir(target: LilTarget, shared: bool) -> String {
+    return lil_select_linux_gcc_dir(lil_linux_arch(target), shared,
+        ["/usr/lib/gcc", "/usr/lib64/gcc", "/usr/local/lib/gcc"])
 }
 
 fn lil_append_linux_libraries(args: Vec[String], target: LilTarget, roots: LilRoots, gcc: String,
@@ -464,7 +468,7 @@ pub fn lil_native_inputs(args: Vec[String], objects: Vec[String], options: LilBa
     let static_sysroot = if format == "linux" && !shared {
         lil_resolve_linux_static_sysroot(lil_linux_arch(target), roots, shared, options.libraries, false, options.libc_mode)
     } else { "" }
-    let gcc = if format == "linux" && static_sysroot == "" { lil_linux_gcc_dir(target) } else { "" }
+    let gcc = if format == "linux" && static_sysroot == "" { lil_linux_gcc_dir(target, shared) } else { "" }
     let mut crtend = ""
     if format == "linux" && !shared && options.libc_mode == "musl" && static_sysroot == "" {
         return Err("musl link requested but no musl sysroot was found")
