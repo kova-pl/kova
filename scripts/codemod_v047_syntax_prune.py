@@ -1,0 +1,308 @@
+#!/usr/bin/env python3
+"""Conservative v0.4.7 migration. No compiler or type information is required.
+
+--check fails for edits and review items; --write applies only proven local
+edits and fails while review items remain. --report-audit is read-only and
+returns success unless input cannot be read/lexed. JSON contains each finding
+and counts by rule and status; skipped files are included with their reason.
+Semantic changes (ownership, lifetimes, scheduling, linking, and fallback
+behavior) are review items, never guessed. A .len read is rewritten only for
+a locally declared String receiver; other receivers need type resolution. Template literals are kept opaque,
+including their interpolation holes, which are flagged for manual review.
+"""
+import argparse
+from bisect import bisect_right
+from collections import Counter
+import json
+from pathlib import Path
+import re
+import sys
+
+from migrate_v042_syntax import (IDENT, NUMBER, OPERATORS, TAGS, ReviewRequired,
+                                 comment_end, quoted_end)
+
+RULES = ('len_property', 'extern_c', 'string_type', 'pointer', 'ownership',
+         'bind', 'header', 'tick', 'lazy_import', 'unwrap_or', 'with',
+         'meta_fields', 'export_alias', 'annotation_equals', 'template')
+
+
+def tokenize(source):
+    """Lex source preserving offsets; fail closed on malformed protected text."""
+    tokens, comments = [], []
+    lines = [-1] + [m.start() for m in re.finditer('\n', source)]
+    i = 0
+    while i < len(source):
+        c = source[i]
+        if c.isspace():
+            i += 1
+            continue
+        start = i
+        if source.startswith('//', i):
+            end = source.find('\n', i)
+            i = len(source) if end < 0 else end
+            comments.append(source[start:i])
+            continue
+        if source.startswith('/*', i):
+            i = comment_end(source, i)
+            continue
+        # Rust-style raw strings are protected even if a frontend rejects them.
+        raw = re.match(r'r(#+)"', source[i:]) if c == 'r' else None
+        if raw:
+            end_marker = '"' + raw.group(1)
+            end = source.find(end_marker, i + raw.end())
+            if end < 0:
+                raise ReviewRequired('unterminated raw string')
+            i, kind = end + len(end_marker), 'string'
+        elif source.startswith('r"', i):
+            end = source.find('"', i + 2)
+            if end < 0:
+                raise ReviewRequired('unterminated raw string')
+            i, kind = end + 1, 'string'
+        elif c in "\"'":
+            i, kind = quoted_end(source, i), 'string' if c == '"' else 'char'
+        else:
+            ident = IDENT.match(source, i)
+            number = NUMBER.match(source, i)
+            if ident:
+                i = ident.end()
+                if ident.group() in TAGS and source[i:i+1] == '"':
+                    i, kind = quoted_end(source, i, template=True), 'template'
+                else:
+                    kind = 'ident'
+            elif number:
+                i, kind = number.end(), 'number'
+            else:
+                op = next ( (op for op in OPERATORS if source.startswith(op, i)), c)
+                if c not in '{}()[];,:.?+-*/%&|^!~=<>@' and op == c:
+                    raise ReviewRequired('unexpected character at line %d' % bisect_right(lines, i))
+                i, kind = i + len(op), 'symbol'
+        tokens.append((source[start:i], start, i, bisect_right(lines, start), kind))
+    return tokens, comments
+
+
+def value_at(tokens, i):
+    return tokens[i][0] if 0 <= i < len(tokens) else ''
+
+
+def type_position(tokens, idx):
+    """Recognize a type prefix after ':', '->', or a type declaration '='."""
+    j = idx - 1
+    depth = 0
+    while j >= 0:
+        t = tokens[j][0]
+        if t == ']':
+            depth += 1
+        elif t == '[':
+            if depth:
+                depth -= 1
+            elif j and tokens[j - 1][4] == 'ident':
+                j -= 1
+            else:
+                return False
+        elif depth:
+            pass
+        elif t in (',', '?', '*'):
+            pass
+        elif t == ':':
+            # Distinguish declarations from call arguments and struct values.
+            # The nearest unmatched delimiter identifies the owning construct.
+            stack = []
+            for k in range(j):
+                item = tokens[k][0]
+                if item in ('(', '[', '{'):
+                    stack.append(k)
+                elif item in (')', ']', '}') and stack:
+                    stack.pop()
+            opening = stack[-1] if stack else -1
+            if value_at(tokens, opening) == '(':
+                k = opening - 1
+                while k >= 0 and tokens[k][0] not in (';', '{', '}', ')', '='):
+                    if tokens[k][0] == 'fn':
+                        return True
+                    k -= 1
+                return False
+            # A let/const declaration may occur inside any block.
+            k = j - 1
+            while k > opening and tokens[k][0] not in (';', '=', '{', '}'):
+                if tokens[k][0] in ('let', 'const'):
+                    return True
+                if tokens[k][3] < tokens[j][3]:
+                    break
+                k -= 1
+            if value_at(tokens, opening) == '{':
+                k = opening - 1
+                while k >= 0 and tokens[k][0] not in (';', '{', '}', '='):
+                    if tokens[k][0] == 'struct':
+                        return True
+                    k -= 1
+            return False
+        elif t == '->':
+            return True
+        elif t == '=':
+            return j >= 2 and tokens[j-2][0] == 'type'
+        elif tokens[j][4] == 'ident':
+            if j and tokens[j-1][0] == '.':
+                return False
+        else:
+            return False
+        j -= 1
+    return False
+
+
+def analyze(source):
+    tokens, comments = tokenize(source)
+    if any(re.search(r'//\s*codemod-ignore\b', c) for c in comments):
+        return source, [], 'codemod-ignore'
+    issues, edits = [], []
+    # Avoid changing reads of user-defined fields called len. Even an explicit
+    # annotation is only trusted when it is the built-in String type; shadowed
+    # declarations are treated as ambiguous.
+    string_names = Counter()
+    other_names = set()
+    for n, token in enumerate(tokens):
+        if token[4] == 'ident' and n + 2 < len(tokens) and tokens[n+1][0] == ':':
+            if tokens[n+2][0] == 'String' and type_position(tokens, n+2):
+                string_names[token[0]] += 1
+            else:
+                other_names.add(token[0])
+        if token[0] in ('let', 'const'):
+            k = n + 1
+            if k < len(tokens) and tokens[k][0] == 'mut':
+                k += 1
+            if k < len(tokens) and tokens[k][4] == 'ident' and (k + 1 >= len(tokens) or tokens[k+1][0] != ':'):
+                other_names.add(tokens[k][0])
+    def value(i):
+        return tokens[i][0] if 0 <= i < len(tokens) else ''
+    def add(rule, i, replacement=None, reason='requires semantic review'):
+        text, start, end, line, _ = tokens[i]
+        status = 'edit' if replacement is not None else 'review'
+        issues.append(dict(rule=rule, status=status, line=line, text=text,
+                           reason=reason, **({'replacement': replacement} if replacement is not None else {})))
+        if replacement is not None:
+            edits.append((start, end, replacement))
+    for i, tok in enumerate(tokens):
+        t = tok[0]
+        prev, nxt = value(i-1), value(i+1)
+        if t == 'len' and prev == '.' and nxt not in ('(', ':', '=', '+=', '-=', '*=', '/='):
+            receiver = value(i-2)
+            if (string_names[receiver] == 1 and receiver not in other_names
+                    and value(i-3) not in ('.', '::')):
+                add('len_property', i, 'len()', 'locally declared String property')
+            else:
+                add('len_property', i, reason='receiver type may have a field named len')
+        elif t == '"c"' and prev == 'extern':
+            add('extern_c', i, '"C"', 'canonical C ABI spelling')
+        elif t in ('string', 'str') and prev not in ('.', '::') and nxt not in ('.', '::', ':') and type_position(tokens, i):
+            add('string_type', i, 'String', 'legacy type spelling')
+        elif t == '*' and type_position(tokens, i) and (tokens[i+1][4] == 'ident' if i+1 < len(tokens) else False):
+            add('pointer', i)
+        elif t == 'own' and nxt and nxt not in ('=', ':', '(', '.', ',') and prev not in ('.', 'let', 'mut'):
+            add('ownership', i)
+        elif t == 'bind' and nxt == '[' and prev != '.':
+            add('bind', i)
+        elif t == 'hdr' and prev == '[' and nxt == ':':
+            add('header', i)
+        elif t == 'tick' and nxt == '(' and prev not in ('.', 'fn'):
+            add('tick', i, reason='check whether this is a select timer or an ordinary function')
+        elif t == 'lazy' and nxt == 'import':
+            add('lazy_import', i)
+        elif t == 'unwrap_or' and prev == '.' and nxt == '(':
+            add('unwrap_or', i)
+        elif t == 'with' and nxt == '(' and prev != '.' and value(i+3) != ':':
+            add('with', i, reason='manager kind requires type information')
+        elif t == 'fields' and prev == '.' and value(i-2) == 'meta':
+            add('meta_fields', i)
+        elif t == 'export' and prev == '@' and nxt == '(':
+            add('export_alias', i, reason='export name and ABI are externally observable')
+        elif t == '=' and i >= 3 and tokens[i-1][4] == 'ident':
+            # An equals sign in an annotation argument list only, at top level.
+            j = i - 2
+            while j >= 0 and value(j) not in ('(', ')', '{', '}', ';'):
+                j -= 1
+            if value(j) == '(' and j >= 2 and value(j-2) == '@':
+                add('annotation_equals', i, ':', 'canonical named annotation argument')
+        elif tok[4] == 'template' and '{' in t.replace('{{', '').replace('}}', ''):
+            add('template', i, reason='inspect interpolation expressions manually')
+    out = source
+    for start, end, replacement in reversed(edits):
+        out = out[:start] + replacement + out[end:]
+    return out, issues, None
+
+
+def paths_for(roots):
+    paths = set()
+    for root in roots:
+        p = Path(root)
+        if not p.exists():
+            raise OSError('path does not exist: ' + str(p))
+        if p.is_file():
+            if p.suffix == '.kova':
+                paths.add(p)
+        else:
+            paths.update(q for q in p.rglob('*.kova') if q.is_file())
+    return sorted(paths, key=lambda p: str(p))
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    modes = parser.add_mutually_exclusive_group(required=True)
+    modes.add_argument('--check', action='store_true')
+    modes.add_argument('--write', action='store_true')
+    modes.add_argument('--report-audit', action='store_true')
+    parser.add_argument('--paths', nargs='+', default=['std', 'compiler', 'tests'])
+    parser.add_argument('--json', action='store_true')
+    args = parser.parse_args(argv)
+    results, pending = [], []
+    counts = {rule: {'edit': 0, 'review': 0} for rule in RULES}
+    errors = False
+    try:
+        paths = paths_for(args.paths)
+        for path in paths:
+            record = {'path': str(path), 'issues': []}
+            if 'neg' in path.name.lower() or '_fail' in path.name.lower():
+                record['skipped'] = 'negative diagnostic filename'
+            else:
+                try:
+                    with path.open('r', encoding='utf-8', newline='') as f:
+                        source = f.read()
+                    output, issues, skipped = analyze(source)
+                    record['issues'] = issues
+                    if skipped:
+                        record['skipped'] = skipped
+                    for issue in issues:
+                        counts[issue['rule']][issue['status']] += 1
+                    if output != source:
+                        pending.append((path, output))
+                except (OSError, UnicodeError, ReviewRequired) as exc:
+                    record['error'] = str(exc)
+                    errors = True
+            results.append(record)
+        if args.write and not errors:
+            for path, output in pending:
+                with path.open('w', encoding='utf-8', newline='') as f:
+                    f.write(output)
+    except OSError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    summary = {'counts': counts, 'files': results, 'errors': errors}
+    if args.json:
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
+    else:
+        for rec in results:
+            if 'error' in rec:
+                print(f"{rec['path']}: error: {rec['error']}")
+            for issue in rec['issues']:
+                print(f"{rec['path']}:{issue['line']}: {issue['rule']} [{issue['status']}]: {issue['reason']}")
+        for rule, count in counts.items():
+            print(f"{rule}: edit={count['edit']} review={count['review']}")
+    if errors:
+        return 2
+    if args.check and any(sum(c.values()) for c in counts.values()):
+        return 1
+    if args.write and any(c['review'] for c in counts.values()):
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
