@@ -754,7 +754,8 @@ def stage1_keys(
     compiler = hashlib.sha256(
         f'{keys["native_bridge_key"]}\n{sources}\n{bootstrap_sources}\n'.encode()
     ).hexdigest()[:24]
-    stage0_std_preparation = tree_hash(root, (), ("cmake/prepare_stage0_std.py",))
+    stage0_std_inputs = ("cmake/prepare_stage0_std.py", "cmake/std_bootstrap_tier0.txt")
+    stage0_std_preparation = tree_hash(root, (), stage0_std_inputs)
     objects = hashlib.sha256(
         f"{compiler}\n{stage0_std_preparation}\n".encode()
     ).hexdigest()[:24]
@@ -791,7 +792,7 @@ def stage1_keys(
             # The split link rule uses the seed helper even when Stage-0 produced kova.o.
             "link_config": tree_hash(root, (), (
                 "bootstrap.lock", "bootstrap/boot_from_kir.c", "bootstrap/seed_wait_stubs.c",
-                "cmake/prepare_stage0_std.py", "toolchain-sdk.lock.json",
+                *stage0_std_inputs, "toolchain-sdk.lock.json",
             )),
             "bridge": keys.get("bridge_shared_action_key", keys["native_bridge_key"]),
         }

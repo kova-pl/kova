@@ -1263,16 +1263,32 @@ keel_source_path(_keel_obsd_entry "compiler/obsd_main")
 list(FILTER _keel_stage1_sources EXCLUDE REGEX "/compiler/tests/")
 file(GLOB_RECURSE _keel_std_sources CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/std/*.kova")
+# A separate Tier 0 input list keeps release policy and battery source changes
+# out of bootstrap. The two compression modules implement the snapshot codec.
+set(_keel_tier0_manifest "${CMAKE_CURRENT_SOURCE_DIR}/cmake/std_bootstrap_tier0.txt")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_keel_tier0_manifest}")
+file(STRINGS "${_keel_tier0_manifest}" _keel_tier0_paths)
+set(_keel_tier0_sources)
+foreach(path IN LISTS _keel_tier0_paths)
+    set(path "${CMAKE_CURRENT_SOURCE_DIR}/${path}")
+    if(IS_DIRECTORY "${path}")
+        file(GLOB_RECURSE sources CONFIGURE_DEPENDS
+            "${path}/*.kova" "${path}/*.bmeta" "${path}/*.comptime")
+        list(APPEND _keel_tier0_sources ${sources})
+    else()
+        list(APPEND _keel_tier0_sources "${path}")
+    endif()
+endforeach()
 file(GLOB_RECURSE _keel_shared_core_sources CONFIGURE_DEPENDS "core/*.kova")
 file(GLOB_RECURSE _kova_rt_sources CONFIGURE_DEPENDS
     "runtime/*.kova" "runtime/*.bmeta" "runtime/*.comptime")
 file(GLOB_RECURSE _keel_extension_sources CONFIGURE_DEPENDS "x/*.kova")
 # A removed source drops out of DEPENDS, so track changes to the list itself.
-set(_keel_std_source_manifest "${CMAKE_CURRENT_BINARY_DIR}/keel_std_sources.txt")
-list(JOIN _keel_std_sources "\n" _keel_std_source_list)
-file(CONFIGURE OUTPUT "${_keel_std_source_manifest}" CONTENT "@_keel_std_source_list@\n" @ONLY)
-set(_keel_bootstrap_source_deps ${_keel_stage1_sources} ${_keel_std_sources}
-    ${_keel_shared_core_sources} "${_keel_std_source_manifest}")
+set(_keel_tier0_source_list "${CMAKE_CURRENT_BINARY_DIR}/kova_tier0_sources.txt")
+list(JOIN _keel_tier0_sources "\n" _keel_tier0_sources_text)
+file(CONFIGURE OUTPUT "${_keel_tier0_source_list}" CONTENT "@_keel_tier0_sources_text@\n" @ONLY)
+set(_keel_bootstrap_source_deps ${_keel_stage1_sources} ${_keel_tier0_sources}
+    ${_keel_shared_core_sources} "${_keel_tier0_manifest}" "${_keel_tier0_source_list}")
 set(_keel_backend_rsp "${CMAKE_CURRENT_BINARY_DIR}/keel_backend_libs.rsp")
 if(KEEL_BOOTSTRAP_BACKEND_RSP)
     set(_keel_backend_rsp "${KEEL_BOOTSTRAP_BACKEND_RSP}")
@@ -1460,9 +1476,13 @@ if(KOVA_USE_EXACT_DEPFILE)
     # Track source additions and removals even when all current prerequisites
     # in the import closure still exist.
     keel_source_membership_hash(_keel_stage_source_membership_hash
+        ${_keel_stage1_sources} ${_keel_tier0_sources} ${_keel_shared_core_sources}
+        ${_kova_rt_sources})
+    set(_keel_stage_source_membership_args --membership-hash "${_keel_stage_source_membership_hash}")
+    keel_source_membership_hash(_keel_harness_source_membership_hash
         ${_keel_stage1_sources} ${_keel_std_sources} ${_keel_shared_core_sources}
         ${_kova_rt_sources} ${_keel_extension_sources})
-    set(_keel_stage_source_membership_args --membership-hash "${_keel_stage_source_membership_hash}")
+    set(_keel_harness_source_membership_args --membership-hash "${_keel_harness_source_membership_hash}")
     # The checked-in seed and compatibility wrappers may predate --emit-depfile.
     if(KOVA_BOOTSTRAP AND NOT KEEL_PREBUILT_STAGE1_COMPILER AND NOT KOVA_BOOTSTRAP MATCHES "\\.py$")
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${KOVA_BOOTSTRAP}")
@@ -1650,7 +1670,7 @@ if(KEEL_CACHE_STAGE1_OBJECTS OR TARGET keel_bootstrap_wait_core)
                 CONTENT "${_keel_restored_stage1_digest}\n" @ONLY)
         endif()
     endif()
-    set(_keel_stage1_compile_deps ${_keel_bootstrap_source_deps} ${_kova_rt_sources} ${_keel_extension_sources}
+    set(_keel_stage1_compile_deps ${_keel_bootstrap_source_deps} ${_kova_rt_sources}
         "${CMAKE_CURRENT_LIST_FILE}")
     set(_keel_ci_cache_helper "${CMAKE_CURRENT_SOURCE_DIR}/scripts/ci_cache_helper.py")
 
@@ -1715,6 +1735,11 @@ if(KEEL_CACHE_STAGE1_OBJECTS OR TARGET keel_bootstrap_wait_core)
             endif()
             set(temporary "${directory}/compile-${name}${CMAKE_EXECUTABLE_SUFFIX}")
             set(compile_deps ${_keel_stage1_compile_deps})
+            set(membership_args ${_keel_stage_source_membership_args})
+            if(STAGE1_STAGED_SOURCES)
+                list(APPEND compile_deps ${_keel_std_sources} ${_keel_extension_sources})
+                set(membership_args ${_keel_harness_source_membership_args})
+            endif()
             set(depfile_arg)
             set(depfile_keyword)
             set(rewrite)
@@ -1729,7 +1754,7 @@ if(KEEL_CACHE_STAGE1_OBJECTS OR TARGET keel_bootstrap_wait_core)
                     list(APPEND compile_deps "${_keel_stage1_entry}")
                 endif()
                 set(rewrite COMMAND "${Python3_EXECUTABLE}" "${_keel_rewrite_depfile}"
-                    ${_keel_stage_source_membership_args} "${object}.d" "${object}")
+                    ${membership_args} "${object}.d" "${object}")
                 if(STAGE1_STAGED_SOURCES)
                     list(APPEND rewrite --staged "${STAGE1_STAGED_SOURCES}" ${_keel_stage1_test_fixtures})
                 endif()
@@ -1950,7 +1975,7 @@ keel_source_path(_kova_rt_gc_exports "${CMAKE_CURRENT_SOURCE_DIR}/runtime/mem/gc
 set(_kova_rt_source_membership_args)
 if(KOVA_USE_EXACT_DEPFILE)
     keel_source_membership_hash(_kova_rt_source_membership_hash
-        ${_kova_rt_sources} ${_keel_std_sources} ${_keel_shared_core_sources})
+        ${_kova_rt_sources} ${_keel_shared_core_sources})
     set(_kova_rt_source_membership_args
         --membership-hash "${_kova_rt_source_membership_hash}")
 endif()
@@ -2048,7 +2073,8 @@ elseif(_keel_development_config AND NOT KEEL_PREBUILT_RUNTIME_DIR AND _keel_llvm
         # compiler inputs and native link recipe. A user-supplied Stage-0
         # may load additional inputs that this build cannot fingerprint.
         set(_kova_rt_producer_kind portable-seed)
-        set(_kova_rt_producer "${KEEL_BOOTSTRAP_SEED}" ${_keel_stage1_sources} ${_keel_extension_sources}
+        set(_kova_rt_producer "${KEEL_BOOTSTRAP_SEED}" ${_keel_stage1_sources}
+            ${_keel_tier0_sources} "${_keel_tier0_manifest}"
             "${CMAKE_CURRENT_SOURCE_DIR}/cmake/prepare_stage0_std.py")
     endif()
     if(_kova_rt_producer AND "$ENV{KOVA_LLVM_BRIDGE_WORKER_EXE}" STREQUAL "")
@@ -2058,7 +2084,7 @@ elseif(_keel_development_config AND NOT KEEL_PREBUILT_RUNTIME_DIR AND _keel_llvm
             list(APPEND _kova_rt_producer ${_keel_bridge_sdk_inputs})
         endif()
         keel_toolchain_cache(runtime-core libkova_rt_core.a C
-            INPUTS ${_kova_rt_cache_sources} ${_kova_rt_sources} ${_keel_std_sources}
+            INPUTS ${_kova_rt_cache_sources} ${_kova_rt_sources}
                 ${_kova_rt_producer} ${KEEL_PREBUILT_LLVM_BRIDGE} "${CMAKE_CURRENT_LIST_FILE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/boot_from_kir.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_wait_stubs.c"
@@ -2287,7 +2313,8 @@ set(_keel_stage1_test_entry "${_keel_stage1_test_sources}/compiler/${_keel_stage
 set(_keel_scalar_stage2_dir "${CMAKE_CURRENT_BINARY_DIR}/scalar-diagnostics")
 set(_keel_scalar_stage2 "${_keel_scalar_stage2_dir}/kova-stage2${CMAKE_EXECUTABLE_SUFFIX}")
 set(_keel_self_hosted_compiler_deps kova "${_keel_stage1_exe}")
-set(_keel_stage1_test_source_deps ${_keel_bootstrap_source_deps} ${_kova_rt_sources} ${_keel_extension_sources})
+set(_keel_stage1_test_source_deps ${_keel_bootstrap_source_deps} ${_keel_std_sources}
+    ${_kova_rt_sources} ${_keel_extension_sources})
 set(_keel_stage2_source_deps ${_keel_bootstrap_source_deps})
 set(_keel_stage1_test_rewrite)
 set(_keel_stage2_rewrite)
@@ -2301,7 +2328,7 @@ if(KOVA_USE_EXACT_DEPFILE)
         ${_keel_stage_source_membership_args}
         "${_keel_scalar_stage2}.d" "${_keel_scalar_stage2}")
     set(_keel_stage1_test_rewrite COMMAND "${Python3_EXECUTABLE}" "${_keel_rewrite_depfile}"
-        ${_keel_stage_source_membership_args}
+        ${_keel_harness_source_membership_args}
         "${_keel_stage1_test_exe}.d" "${_keel_stage1_test_exe}"
         --staged "${_keel_stage1_test_sources}" ${_keel_stage1_test_fixtures})
 endif()
