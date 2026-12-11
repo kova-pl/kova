@@ -45,7 +45,8 @@ class SyntaxPruneAndAnnotationsTests(unittest.TestCase):
             ("fn f() -> i64 { return comptime { \"hello\".len } }", ".len()"),
             ('extern "c" fn f() -> i64', 'extern "C"'),
             ("type Header = [hdr:4]u8", "explicit header field"),
-            ("fn f() -> i64 { return select { tick(1) => 42 } }", "tick_ns("),
+            ("fn f(ms: i32) -> i64 { return select { tick(ms) => 42 } }",
+             "tick_ns(builtin.to[i64](ms).saturating_mul(1000000))"),
             ("lazy import std.text\nfn f() {}", "`import`"),
             ("fn f(x: Option[i64]) -> i64 { return x.unwrap_or(0) }", "option ?? default"),
             ("fn f(x: Result[i64, String]) -> i64 { return x.unwrap_or(0) }", "result catch { default }"),
@@ -102,6 +103,16 @@ class SyntaxPruneAndAnnotationsTests(unittest.TestCase):
                     diagnostics = json.loads(self.check(source))["diagnostics"]
                     self.assertEqual([item["code"] for item in diagnostics], ["E0920"])
                     self.assertIn("use `String`", diagnostics[0]["message"])
+
+    def test_tick_repair_accepts_widened_durations(self):
+        for duration_type, wide_type in (("i32", "i64"), ("u32", "u64")):
+            with self.subTest(duration_type=duration_type):
+                self.check(f"""\
+fn f() -> i64 {{
+    let ms: {duration_type} = 3000
+    return select {{ tick_ns(builtin.to[{wide_type}](ms).saturating_mul(1000000)) => 42 }}
+}}
+""", status=0)
 
     def test_agent_migration_hint(self):
         source = '@inline\nfn f() {}\n'
