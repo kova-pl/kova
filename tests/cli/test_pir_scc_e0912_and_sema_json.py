@@ -94,33 +94,74 @@ ENDFN
 
 PIR_DRIVER = """package verify_pir_scc
 
-import stage1.hir_to_pir.{HirLoweringKind, hir_lowering_node}
 import stage1.llvm_kir_parse.{lkp_parse_kir, lkp_free_module}
-import stage1.pir.lkp_to_pir.{PirVerification, lkp_pir_verify, lkp_to_pir_lowered}
-import stage1.pir.pir_verify_scc.{PIR_EFFECT_ALLOC, PirEffectContract}
+import stage1.pir.lkp_to_pir.{
+    LKP_PIR_BLOCK_REF, LKP_PIR_EXPR_REF, LKP_PIR_TYPE_BASE, LKP_PIR_TYPE_REF, PirVerification,
+    lkp_pir_verify, lkp_to_pir_lowered,
+}
+import stage1.pir.pir_bytes.{pir_read_word}
+import stage1.pir.pir_grammar.{PIR_CALL}
+import stage1.pir.pir_model.{PIR_NONE, PIR_SYMBOL, PirOperand, PirPools}
+import std.encoding.{ByteString}
+import stage1.pir.pir_verify_scc.{PIR_EFFECT_ALLOC, PirEffectContract, pir_text}
 import std.collections.{HashSet, Vec}
 import std.fs.{OsFs}
 import std.process.{env_get}
 
+fn operand(pools: PirPools, at: i64) -> PirOperand {
+    return pools.operands.index_get(builtin.to[i64](pools.extra_u32_pool.index_get(at)))
+}
+
+fn word(pools: PirPools, arg: PirOperand) -> u64 {
+    return pir_read_word(ByteString.from_bytes(pools.content), builtin.to[i64](arg.lo), 8)
+}
+
 fn typed_forms(text: String) -> bool {
     let parsed = lkp_parse_kir(text) catch { return false }
     defer lkp_free_module(parsed)
+    let pir = lkp_to_pir_lowered(parsed, "typed.kova") catch { return false }
+    defer pir.destroy()
+    let pools = pir.pools()
     let mut captures = false
     let mut matches = false
     let mut selects = false
     let mut scoped = false
-    for node in parsed.instructions {
-        let typed = hir_lowering_node(parsed, node)
-        match typed.kind {
-            HirLoweringKind.Closure(form) => {
-                captures = captures || (form.environment >= 0 && form.signature >= 0 && form.entry != "")
-            },
-            HirLoweringKind.Match(form) => {
-                matches = matches || (form.selector >= 0 && form.operands.len() - form.arms_start == 2)
-            },
-            HirLoweringKind.Select(form) => { selects = selects || (form.dispatch >= 0 && form.fair) },
-            HirLoweringKind.With(form) => { scoped = scoped || form.body >= 0 },
-            _ => {},
+    for pod in pools.pods {
+        let start = builtin.to[i64](pod.insts_start)
+        for i in start..(start + builtin.to[i64](pod.insts_len)) {
+            let row = pools.insts.index_get(i)
+            if row.opcode != PIR_CALL { continue }
+            let at = builtin.to[i64](row.op0)
+            let target = operand(pools, at)
+            if target.kind != PIR_SYMBOL { continue }
+            let name = pir_text(pools, target.lo, target.hi) catch { return false }
+            let count = word(pools, operand(pools, at + 1))
+            if name == "CLOSURE" && count == 3 {
+                let signature = operand(pools, at + 2)
+                let entry = operand(pools, at + 3)
+                let capture = operand(pools, at + 4)
+                captures = signature.type_id == builtin.to[u32](LKP_PIR_TYPE_REF) &&
+                    word(pools, signature) + builtin.to[u64](LKP_PIR_TYPE_BASE) == builtin.to[u64](row.type_id) &&
+                    entry.hi > 0 && capture.type_id == builtin.to[u32](LKP_PIR_EXPR_REF)
+            }
+            if name == "match_expr" && count == 4 && row.type_id != PIR_NONE {
+                matches = operand(pools, at + 3).type_id == builtin.to[u32](LKP_PIR_EXPR_REF) &&
+                    operand(pools, at + 4).type_id == builtin.to[u32](LKP_PIR_EXPR_REF) &&
+                    operand(pools, at + 5).type_id == builtin.to[u32](LKP_PIR_EXPR_REF)
+            }
+            if name == "/lkp/select_fair" && count == 3 {
+                let dispatch = operand(pools, at + 3)
+                let wait = operand(pools, at + 4)
+                let wait_row = pools.insts.index_get(start + builtin.to[i64](word(pools, wait)))
+                let callee = operand(pools, builtin.to[i64](wait_row.op0))
+                let wait_name = pir_text(pools, callee.lo, callee.hi) catch { return false }
+                selects = dispatch.type_id == builtin.to[u32](LKP_PIR_BLOCK_REF) &&
+                    wait.type_id == builtin.to[u32](LKP_PIR_EXPR_REF) && wait_name == "SELECT_WAIT_FAIR"
+            }
+            if name == "with_expr" && count == 3 {
+                scoped = operand(pools, at + 3).type_id == builtin.to[u32](LKP_PIR_EXPR_REF) &&
+                    operand(pools, at + 4).type_id == builtin.to[u32](LKP_PIR_BLOCK_REF)
+            }
         }
     }
     return captures && matches && selects && scoped

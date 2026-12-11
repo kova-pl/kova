@@ -33,6 +33,8 @@ pub const LKP_PIR_NUMERIC_WORD: i64 = 7
 pub const LKP_PIR_EXPR_REF: i64 = 8
 pub const LKP_PIR_TYPE_BASE: i64 = 9
 pub const LKP_PIR_BLOCK_BODY: String = "/lkp/block"
+pub const LKP_PIR_SELECT: String = "/lkp/select"
+pub const LKP_PIR_SELECT_FAIR: String = "/lkp/select_fair"
 
 struct LkpPirBuilder {
     module: LkpModule,
@@ -429,6 +431,72 @@ fn lkpp_lower_switch(body: LkpPirBody, index: i64, form: HirMatchForm, mut row: 
     return Ok(Some(try lkpp_finish_extra(pools, row)))
 }
 
+fn lkpp_structured_start(body: LkpPirBody, op: String, count: i64, mut row: PirInst) -> Result[PirInst, PirError] {
+    let pools = body.builder.pools
+    row.opcode = PIR_CALL
+    row.op0 = try lkpp_id32(pools.extra_u32_pool.len())
+    try lkpp_extra(pools, try lkpp_callee(body.builder, op, true, PIR_NONE))
+    try lkpp_extra(pools, try lkpp_ordinal(pools, count))
+    return Ok(row)
+}
+
+fn lkpp_structured_arg(body: LkpPirBody, arg: LkpOperand) -> Result[void, PirError] {
+    return lkpp_extra(body.builder.pools, try lkpp_lower_operand(body, arg))
+}
+
+fn lkpp_structured_end(body: LkpPirBody, row: PirInst, node: LkpInst) -> Result[PirInst, PirError] {
+    let pools = body.builder.pools
+    let pattern = node.pattern ?? LkpPattern { kind: "" }
+    try lkpp_extra(pools, try lkpp_text_operand(pools, PIR_LITERAL, builtin.truncate[u32](LKP_PIR_WORD), pattern.kind))
+    if pattern.kind != "" {
+        try lkpp_extra(pools, try lkpp_ordinal(pools, pattern.tag))
+        try lkpp_extra(pools, try lkpp_ordinal(pools, pattern.member))
+    }
+    for cleanup in node.cleanups {
+        try lkpp_extra(pools, try lkpp_ordinal(pools, builtin.to[i64](try lkpp_local_id(body, cleanup))))
+    }
+    return lkpp_finish_extra(pools, row)
+}
+
+fn lkpp_lower_typed(body: LkpPirBody, index: i64, typed: HirLoweringNode, mut row: PirInst) -> Result[Option[PirInst], PirError] {
+    let node = typed.instruction
+    match typed.kind {
+        HirLoweringKind.Other => { return Ok(None) },
+        HirLoweringKind.Closure(form) => {
+            row.type_id = try lkpp_type_id(form.signature)
+            row = try lkpp_structured_start(body, "CLOSURE", if form.environment >= 0 { 3 } else { 2 }, row)
+            try lkpp_structured_arg(body, LkpOperand { kind: "type", index: form.signature })
+            try lkpp_structured_arg(body, LkpOperand { kind: "word", text: form.entry })
+            if form.environment >= 0 {
+                try lkpp_structured_arg(body, LkpOperand { kind: "expr", index: form.environment })
+            }
+        },
+        HirLoweringKind.Match(form) => {
+            if form.opcode == "MATCH" {
+                if let Some(selected) = try lkpp_lower_switch(body, index, form, row) { return Ok(Some(selected)) }
+            }
+            row = try lkpp_structured_start(body, form.opcode, form.operands.len(), row)
+            if form.result_type >= 0 { try lkpp_structured_arg(body, LkpOperand { kind: "type", index: form.result_type }) }
+            try lkpp_structured_arg(body, LkpOperand { kind: "expr", index: form.selector })
+            for i in form.arms_start..form.operands.len() { try lkpp_structured_arg(body, form.operands.index_get(i)) }
+        },
+        HirLoweringKind.Select(form) => {
+            let intrinsic = if form.fair { LKP_PIR_SELECT_FAIR } else { LKP_PIR_SELECT }
+            row = try lkpp_structured_start(body, intrinsic, 3, row)
+            try lkpp_structured_arg(body, LkpOperand { kind: "type", index: node.type_id })
+            try lkpp_structured_arg(body, LkpOperand { kind: "block", index: form.dispatch })
+            try lkpp_structured_arg(body, LkpOperand { kind: "expr", index: form.wait })
+        },
+        HirLoweringKind.With(form) => {
+            row = try lkpp_structured_start(body, form.opcode, form.operands.len(), row)
+            if form.clauses_start == 1 { try lkpp_structured_arg(body, LkpOperand { kind: "type", index: node.type_id }) }
+            for i in form.clauses_start..(form.operands.len() - 1) { try lkpp_structured_arg(body, form.operands.index_get(i)) }
+            try lkpp_structured_arg(body, LkpOperand { kind: "block", index: form.body })
+        },
+    }
+    return Ok(Some(try lkpp_structured_end(body, row, node)))
+}
+
 fn lkpp_lower_node(body: LkpPirBody, index: i64, typed: HirLoweringNode) -> Result[PirInst, PirError] {
     let builder = body.builder
     let pools = builder.pools
@@ -440,6 +508,7 @@ fn lkpp_lower_node(body: LkpPirBody, index: i64, typed: HirLoweringNode) -> Resu
         opcode: PIR_NOP, flags: 0, result_id: if ty == PIR_NONE { PIR_NONE } else { try lkpp_local_id(body, index) },
         type_id: ty, op0: 0, op1: 0, op2: 0, span_id: try lkpp_span(body, node.location, false), scope_id: 0,
     }
+    if let Some(lowered) = try lkpp_lower_typed(body, index, typed, row) { return Ok(lowered) }
     if op == "bin" && lkpp_binary_opcode(args.index_get(0).text) != PIR_NOP {
         row.opcode = lkpp_binary_opcode(args.index_get(0).text)
         row.op0 = try lkpp_as_value(body, args.index_get(1).index)
@@ -496,35 +565,19 @@ fn lkpp_lower_node(body: LkpPirBody, index: i64, typed: HirLoweringNode) -> Resu
         try lkpp_add_edge(body, index, row.op2)
         return Ok(row)
     }
-    if op == "MATCH" {
-        if let HirLoweringKind.Match(form) = typed.kind {
-            if let Some(selected) = try lkpp_lower_switch(body, index, form, row) { return Ok(selected) }
-        }
-    }
-
-    row.opcode = PIR_CALL
-    row.op0 = try lkpp_id32(pools.extra_u32_pool.len())
     if op == "call" || op == "INVOKE" {
+        row.opcode = PIR_CALL
+        row.op0 = try lkpp_id32(pools.extra_u32_pool.len())
         let target = if op == "call" {
             try lkpp_callee(builder, args.index_get(0).text, false, if ty == PIR_NONE { builtin.truncate[u32](LKP_PIR_INDEX) } else { ty })
         } else { try lkpp_as_value(body, args.index_get(0).index) }
         try lkpp_extra(pools, target)
         for i in 1..args.len() { try lkpp_extra(pools, try lkpp_as_value(body, args.index_get(i).index)) }
-    } else {
-        try lkpp_extra(pools, try lkpp_callee(builder, op, true, PIR_NONE))
-        try lkpp_extra(pools, try lkpp_ordinal(pools, args.len()))
-        for arg in args { try lkpp_extra(pools, try lkpp_lower_operand(body, arg)) }
-        let pattern = node.pattern ?? LkpPattern { kind: "" }
-        try lkpp_extra(pools, try lkpp_text_operand(pools, PIR_LITERAL, builtin.truncate[u32](LKP_PIR_WORD), pattern.kind))
-        if pattern.kind != "" {
-            try lkpp_extra(pools, try lkpp_ordinal(pools, pattern.tag))
-            try lkpp_extra(pools, try lkpp_ordinal(pools, pattern.member))
-        }
-        for cleanup in node.cleanups {
-            try lkpp_extra(pools, try lkpp_ordinal(pools, builtin.to[i64](try lkpp_local_id(body, cleanup))))
-        }
+        return lkpp_finish_extra(pools, row)
     }
-    return lkpp_finish_extra(pools, row)
+    row = try lkpp_structured_start(body, op, args.len(), row)
+    for arg in args { try lkpp_structured_arg(body, arg) }
+    return lkpp_structured_end(body, row, node)
 }
 
 fn lkpp_lower_block_descriptor(body: LkpPirBody, block_id: i64, local: i64) -> Result[void, PirError] {
