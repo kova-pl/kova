@@ -1,0 +1,172 @@
+package stage1.pir.pir_verify_scc
+
+import stage1.opt.scc_batch_switch.{scc_dependency_batches}
+import pir_grammar.{PIR_CALL, PIR_CALL_RESOLVED, PIR_STORE}
+import pir_model.{PirError, PirModule, PirReadPools, PIR_SYMBOL}
+import std.collections.{HashMap, Vec}
+import std.text.{ends_with, starts_with}
+
+pub const PIR_EFFECT_SUSPEND: u64 = 1
+pub const PIR_EFFECT_ALLOC: u64 = 2
+pub const PIR_EFFECT_IMPURE: u64 = 4
+pub const PIR_EFFECT_IO: u64 = 8
+
+pub struct PirEffectContract {
+    pub symbol: String,
+    pub roots: u64 = 0,
+    pub forbidden: u64 = 0,
+}
+
+pub struct PirEffectViolation {
+    pub symbol: String,
+    pub effects: u64,
+}
+
+pub fn pir_text(pools: PirReadPools, start: u32, len: u32) -> Result[String, PirError] {
+    let from = builtin.to[i64](start)
+    let bytes = pools.content.slice(from, from + builtin.to[i64](len)) catch { return Err(PirError.InvalidRecord) }
+    defer bytes.destroy()
+    return Ok(bytes.to_str() catch { return Err(PirError.InvalidRecord) })
+}
+
+pub fn pir_symbol(pools: PirReadPools, id: u32) -> Result[String, PirError] {
+    let Some(symbol) = pools.operands.get(builtin.to[i64](id)) else { return Err(PirError.InvalidRecord) }
+    if symbol.kind != PIR_SYMBOL { return Err(PirError.InvalidRecord) }
+    return pir_text(pools, symbol.lo, symbol.hi)
+}
+
+pub fn pir_effect_index(module: PirModule) -> Result[HashMap[String, u64], PirError] {
+    if !module.is_publishable() { return Err(PirError.InvalidRecord) }
+    let pools = module.read_pools()
+    let effects = HashMap[String, u64].with_capacity(pools.pods.len())
+    for pod in pools.pods {
+        let symbol = pir_symbol(pools, pod.symbol_id) catch error {
+            effects.destroy()
+            return Err(error)
+        }
+        let _prior = effects.insert(symbol, pod.effect_mask)
+    }
+    return Ok(effects)
+}
+
+pub fn pir_is_suspend_primitive(name: String) -> bool {
+    return name == "keel_coro_yield" || name == "keel_io_reactor_sleep_ns" || name == "keel_io_reactor_wait_fd" ||
+        name == "keel_sync_chan_recv" || name == "keel_sync_chan_send" || name == "keel_sync_chan_reserve" ||
+        name == "keel_vthread_chan_recv" || name == "keel_vthread_chan_send" || name == "keel_ffi_offload_blocking" ||
+        name == "keel_vthread_offload_cpu" || name == "keel_vthread_select" || name == "keel_select_wait" ||
+        name == "keel_wasm_require_chunk" || name == "SELECT_WAIT_FAIR" || starts_with(name, "keel_abi_select_wait") ||
+        ((starts_with(name, "keel_mpmc_chan_") || starts_with(name, "keel_reactor_")) && ends_with(name, "_wait"))
+}
+
+fn pir_operation_effects(name: String) -> u64 {
+    if pir_is_suspend_primitive(name) { return PIR_EFFECT_SUSPEND | PIR_EFFECT_IMPURE }
+    if name == "NEW" || name == "new" || name == "NEW_IN" || name == "new_in" || name == "TYPED_ALLOC" ||
+        name == "malloc" || name == "arena_create" || name == "keel_mem_alloc" || name == "keel_arena_create" ||
+        name == "keel_arena_alloc" || name == "keel_mem_cell_alloc" || name == "keel_chunk_mgr_alloc" {
+        return PIR_EFFECT_ALLOC
+    }
+    if name == "println" || name == "print_str" || name == "keel_println" || name == "keel_print_str" {
+        return PIR_EFFECT_IO | PIR_EFFECT_IMPURE
+    }
+    if name == "dyn_call" || name == "INVOKE" { return PIR_EFFECT_SUSPEND }
+    return 0
+}
+
+// Tarjan returns components in dependency order. Unmasked PIR call edges mean
+// every member reaches the union of the component's roots and outgoing effects.
+pub fn pir_scc_propagate(dependencies: Vec[Vec[i64]], masks: Vec[u64]) -> Result[void, PirError] {
+    let roots = Vec[i64].with_capacity(masks.len())
+    defer roots.destroy()
+    for i in 0..masks.len() { roots.push(i) }
+    let components = scc_dependency_batches(dependencies, roots) catch { return Err(PirError.InvalidRecord) }
+    defer {
+        for members in components { members.destroy() }
+        components.destroy()
+    }
+    for members in components {
+        let mut effects: u64 = 0
+        for member in members {
+            effects = effects | masks.index_get(member)
+            for callee in dependencies.index_get(member) { effects = effects | masks.index_get(callee) }
+        }
+        for member in members { let _stored = masks.set(member, effects) }
+    }
+    return Ok(void)
+}
+
+// Fill every pod before checking its contract. A rejected module remains
+// lowered so tooling cannot publish a partial set of successful bodies.
+pub fn pir_verify_scc(module: PirModule, contracts: Vec[PirEffectContract]) -> Result[Option[PirEffectViolation], PirError] {
+    module.mark_lowered()
+    let mutable_pools = module.pools()
+    let pools = mutable_pools.read()
+    let indices = HashMap[u32, i64].new()
+    let policies = HashMap[String, PirEffectContract].new()
+    let symbols = Vec[String].new()
+    let dependencies = Vec[Vec[i64]].new()
+    let masks = Vec[u64].new()
+    defer {
+        for edges in dependencies { edges.destroy() }
+        indices.destroy(); policies.destroy(); symbols.destroy(); dependencies.destroy(); masks.destroy()
+    }
+    for contract in contracts {
+        let previous = policies.get(contract.symbol) ?? PirEffectContract { symbol: contract.symbol }
+        let _prior = policies.insert(contract.symbol, PirEffectContract {
+            symbol: contract.symbol, roots: previous.roots | contract.roots, forbidden: previous.forbidden | contract.forbidden,
+        })
+    }
+    for i in 0..pools.pods.len() {
+        let pod = pools.pods.index_get(i)
+        let _prior = indices.insert(pod.symbol_id, i)
+        symbols.push(try pir_symbol(pools, pod.symbol_id))
+    }
+    let external_masks = HashMap[u32, u64].new()
+    defer external_masks.destroy()
+    for i in 0..pools.pods.len() {
+        let pod = pools.pods.index_get(i)
+        let symbol = symbols.index_get(i)
+        let edges = Vec[i64].new()
+        dependencies.push(edges)
+        let mut mask = (policies.get(symbol) ?? PirEffectContract { symbol: symbol }).roots
+        let start = builtin.to[i64](pod.insts_start)
+        for at in start..(start + builtin.to[i64](pod.insts_len)) {
+            let row = pools.insts.index_get(at)
+            if row.opcode == PIR_STORE { mask = mask | PIR_EFFECT_IMPURE }
+            if row.opcode == PIR_CALL_RESOLVED {
+                let callee = indices.get(row.op2) ?? { return Err(PirError.InvalidRecord) }
+                edges.push(callee)
+                continue
+            }
+            if row.opcode != PIR_CALL { continue }
+            let id = pools.extra_u32_pool.index_get(builtin.to[i64](row.op0))
+            let target = pools.operands.index_get(builtin.to[i64](id))
+            if target.kind != PIR_SYMBOL {
+                mask = mask | PIR_EFFECT_SUSPEND
+            } else if let Some(callee) = indices.get(id) {
+                edges.push(callee)
+            } else {
+                let extra = if let Some(cached) = external_masks.get(id) { cached } else {
+                    let name = try pir_symbol(pools, id)
+                    let effects = pir_operation_effects(name) | (policies.get(name) ?? PirEffectContract { symbol: name }).roots
+                    let _prior = external_masks.insert(id, effects)
+                    effects
+                }
+                mask = mask | extra
+            }
+        }
+        masks.push(mask)
+    }
+    try pir_scc_propagate(dependencies, masks)
+    let mut violation: Option[PirEffectViolation] = None
+    for i in 0..pools.pods.len() {
+        let mut pod = pools.pods.index_get(i)
+        pod.effect_mask = masks.index_get(i)
+        let _stored = mutable_pools.pods.set(i, pod)
+        let symbol = symbols.index_get(i)
+        if let Some(contract) = policies.get(symbol) {
+            let effects = pod.effect_mask & contract.forbidden
+            if effects != 0 && violation.is_none() { violation = Some(PirEffectViolation { symbol: symbol, effects: effects }) }
+        }
+    }
+    return Ok(violation)
+}

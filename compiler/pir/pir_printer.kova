@@ -3,7 +3,7 @@ package stage1.pir.pir_printer
 import std.bytes.{Bytes}
 import std.fmt.{fmt_u64, fmt_hex_lower}
 import std.text.scan.{byte_at}
-import pir_model.{PirModule, PirPools, PirInst, PirPod, PirError, PIR_NONE, PIR_TYPE, PIR_SYMBOL, PIR_VALUE}
+import pir_model.{PirModule, PirReadPools, PirInst, PirPod, PirError, PIR_NONE, PIR_TYPE, PIR_SYMBOL, PIR_VALUE}
 import pir_grammar.{PirExtra, PirSlot, pir_grammar, pir_extra_slot}
 import pir_validate.{pir_validate}
 
@@ -33,7 +33,7 @@ fn hex_byte(out: Bytes, value: u8) -> Result[void, PirError] {
 
 // Quote arbitrary canonical identity bytes, including non-ASCII bytes,
 // independently of the host locale and String representation.
-fn content(out: Bytes, pools: PirPools, start: u32, len: u32, quoted: bool) -> Result[void, PirError] {
+fn content(out: Bytes, pools: PirReadPools, start: u32, len: u32, quoted: bool) -> Result[void, PirError] {
     if quoted { try text(out, "\"") } else { try text(out, "0x") }
     let offset = builtin.to[i64](start)
     for i in 0..builtin.to[i64](len) {
@@ -54,7 +54,7 @@ fn content(out: Bytes, pools: PirPools, start: u32, len: u32, quoted: bool) -> R
     return Ok(void)
 }
 
-fn operand(out: Bytes, pools: PirPools, id: u32) -> Result[void, PirError] {
+fn operand(out: Bytes, pools: PirReadPools, id: u32) -> Result[void, PirError] {
     if id == PIR_NONE { return text(out, "-") }
     let value = pools.operands.index_get(builtin.to[i64](id))
     if value.kind == PIR_TYPE {
@@ -73,7 +73,7 @@ fn operand(out: Bytes, pools: PirPools, id: u32) -> Result[void, PirError] {
     return content(out, pools, ty.lo, ty.hi, true)
 }
 
-fn slot(out: Bytes, pools: PirPools, value: u32, role: PirSlot) -> Result[void, PirError] {
+fn slot(out: Bytes, pools: PirReadPools, value: u32, role: PirSlot) -> Result[void, PirError] {
     return match role {
         PirSlot.Zero => Ok(void),
         PirSlot.Ordinal => text(out, number(value)),
@@ -82,13 +82,13 @@ fn slot(out: Bytes, pools: PirPools, value: u32, role: PirSlot) -> Result[void, 
     }
 }
 
-fn fixed_slot(out: Bytes, pools: PirPools, value: u32, role: PirSlot) -> Result[void, PirError] {
+fn fixed_slot(out: Bytes, pools: PirReadPools, value: u32, role: PirSlot) -> Result[void, PirError] {
     if role == PirSlot.Zero { return Ok(void) }
     try text(out, " ")
     return slot(out, pools, value, role)
 }
 
-fn instruction(out: Bytes, pools: PirPools, inst: PirInst) -> Result[void, PirError] {
+fn instruction(out: Bytes, pools: PirReadPools, inst: PirInst) -> Result[void, PirError] {
     let grammar = try pir_grammar(inst.opcode)
     try text(out, "  ")
     if inst.result_id != PIR_NONE {
@@ -109,11 +109,12 @@ fn instruction(out: Bytes, pools: PirPools, inst: PirInst) -> Result[void, PirEr
             try slot(out, pools, pools.extra_u32_pool.index_get(start + i), pir_extra_slot(grammar.extra, i))
         }
         try text(out, "]")
+        try fixed_slot(out, pools, inst.op2, grammar.op2)
     }
     return text(out, " ; span=" + optional_id(inst.span_id) + " scope=" + optional_id(inst.scope_id) + "\n")
 }
 
-fn print_pod(out: Bytes, pools: PirPools, pod: PirPod) -> Result[void, PirError] {
+fn print_pod(out: Bytes, pools: PirReadPools, pod: PirPod) -> Result[void, PirError] {
     try text(out, "fn ")
     try operand(out, pools, pod.symbol_id)
     try text(out, " effects=0x" + fmt_hex_lower(builtin.bitcast[i64](pod.effect_mask)) +
@@ -141,7 +142,7 @@ fn print_pod(out: Bytes, pools: PirPools, pod: PirPod) -> Result[void, PirError]
 }
 
 pub fn pir_print(module: PirModule) -> Result[String, PirError] {
-    let pools = module.pools()
+    let pools = module.read_pools()
     try pir_validate(pools)
     let out = Bytes.create() catch { return Err(PirError.OutOfMemory) }
     defer out.destroy()

@@ -94,21 +94,19 @@ fn stage1_verify_emitted_kir(st: CompilerState, kir: String, input: String, veri
 
 struct CheckVerification {
     lines: Vec[String],
-    borrows: KirBorrowContext,
+    pir_facts: PirCheckContext,
     verify_lowering: bool,
     trace_memory: bool,
 }
 
 fn stage1_verify_check_lines(st: CompilerState, live: Vec[String], input: String,
-                             verify_lowering: bool, facts: Option[KirBorrowContext]) -> bool {
+                             verify_lowering: bool) -> bool {
     defer stage_mem_mark(st.trace_memory, "stage1_verify_emitted_kir")
     if verify_lowering {
-        if !kir_verify_diagnostic(st, kir_verify_lines(live, input, KIR_VERIFY_CLOSURES, st.trace_memory), KIR_VERIFY_CLOSURES) ||
-            !kir_verify_diagnostic(st, kir_verify_lines(live, input, KIR_VERIFY_CLEANUP, st.trace_memory), KIR_VERIFY_CLEANUP) { return false }
-    } else if !kir_verify_diagnostic(st, kir_verify_lines(live, input, KIR_VERIFY_FINAL, st.trace_memory), KIR_VERIFY_FINAL) {
-        return false
+        return kir_verify_diagnostic(st, kir_verify_lines(live, input, KIR_VERIFY_CLOSURES, st.trace_memory), KIR_VERIFY_CLOSURES) &&
+            kir_verify_diagnostic(st, kir_verify_lines(live, input, KIR_VERIFY_CLEANUP, st.trace_memory), KIR_VERIFY_CLEANUP)
     }
-    return kir_verify_line_borrows(st, live, input, facts)
+    return kir_verify_diagnostic(st, kir_verify_lines(live, input, KIR_VERIFY_FINAL, st.trace_memory), KIR_VERIFY_FINAL)
 }
 
 fn stage1_compile_check(st: CompilerState, starts: i64, input: String, opts: CliOptions, timings: i64,
@@ -122,19 +120,20 @@ fn stage1_compile_check(st: CompilerState, starts: i64, input: String, opts: Cli
         Some(KirCheckOutput { header: header, body: body, retain: retain }))
     if status == "" || !retain { return status }
     let live = Vec[String].new()
-    defer live.destroy()
     kir_reachable_lines(header, body, live)
     stage_mem_mark(st.trace_memory, "kir_reachable_lines")
     if let Some(plans) = opts.check_verification {
         plans.push(CheckVerification {
-            lines: live, borrows: kir_borrow_context(st),
+            lines: live, pir_facts: stage1_pir_check_context(st),
             verify_lowering: verify_lowering, trace_memory: st.trace_memory,
         })
         return status
     }
-    if !stage1_verify_check_lines(st, live, input, verify_lowering, None) { return "" }
-    if opts.analysis_path != "" &&
-        !emit_analysis_lines(st, live, opts.analysis_path, opts.analysis_filter, stage1_version(), None) { return "" }
+    defer live.destroy()
+    if !stage1_verify_check_lines(st, live, input, verify_lowering) { return "" }
+    if opts.analysis_path != "" {
+        if !emit_analysis_lines(st, live, opts.analysis_path, opts.analysis_filter, stage1_version(), None) { return "" }
+    } else if !kir_verify_effects(st, "", Some(live), input, None) { return "" }
     return status
 }
 
@@ -195,7 +194,8 @@ fn stage1_check_target(input: String, project: i64, opts: CliOptions, timings: i
                 verifier.check_diagnostics = Some(diagnosed)
                 verifier.trace_memory = plan.trace_memory
                 stage_mem_mark(plan.trace_memory, "frontend_released")
-                ok = ok && stage1_verify_check_lines(verifier, plan.lines, input, plan.verify_lowering, Some(plan.borrows))
+                ok = ok && stage1_verify_check_lines(verifier, plan.lines, input, plan.verify_lowering) &&
+                    kir_verify_effects(verifier, "", Some(plan.lines), input, Some(plan.pir_facts))
             }
             (ok, has_diag)
         }
@@ -604,7 +604,7 @@ fn compile_target_with_backend(command: String, mut opts: CliOptions, project: i
     // Forward the Tier 4 coroutine mode to the embedded LLVM backend. The
     // backend resolves `auto` from the optimization level.
     unsafe { keel_rt_set_env("KEEL_CORO_MODE", opts.coro_mode) }
-    opts.check_without_kir = command == "check" && !opts.syntax_only &&
+    opts.check_without_kir = command == "check" && !opts.syntax_only && !opts.emit_sema_json &&
         opts.kir_path == "" && !opts.emit_obj && !opts.emit_llvm && !opts.dump_ir && opts.graph == "" &&
         opts.header_path == "" && opts.wasm_chunks == "single" &&
         !opts.wasm_trace && opts.probe == "" && opts.obs_anchors == "" && !opts.verify_perf_lock

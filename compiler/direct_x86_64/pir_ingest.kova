@@ -8,14 +8,15 @@ import stage1.runtime_abi
 import stage1.llvm_kir_parse.{LkpBlock, LkpInst, LkpLocation, LkpModule, LkpOperand, LkpPattern}
 import stage1.pir.lkp_to_pir.{
     LKP_PIR_BINDING, LKP_PIR_BLOCK_BODY, LKP_PIR_BLOCK_REF, LKP_PIR_EXPR_REF,
-    LKP_PIR_INDEX, LKP_PIR_INTRINSIC, LKP_PIR_NUMERIC_WORD, LKP_PIR_STRING, LKP_PIR_TYPE_BASE,
+    LKP_PIR_INDEX, LKP_PIR_INTRINSIC, LKP_PIR_NUMERIC_WORD, LKP_PIR_SELECT, LKP_PIR_SELECT_FAIR,
+    LKP_PIR_STRING, LKP_PIR_TYPE_BASE,
     LKP_PIR_TYPE_REF, LKP_PIR_WORD, lkp_pir_binary_name, lkp_pir_check_abi,
 }
 import stage1.pir.pir_model.{
-    PirInst, PirModule, PirOperand, PirPod, PirPools, PIR_LITERAL, PIR_NONE, PIR_SYMBOL, PIR_VALUE,
+    PirInst, PirOperand, PirPod, PirReadPools, PIR_LITERAL, PIR_NONE, PIR_SYMBOL, PIR_VALUE,
 }
 import stage1.pir.pir_grammar.{
-    PIR_AGGREGATE, PIR_BLOCK, PIR_BRANCH, PIR_CALL, PIR_CONST, PIR_RETURN, PIR_SWITCH,
+    PIR_AGGREGATE, PIR_BLOCK, PIR_BRANCH, PIR_CALL, PIR_CALL_RESOLVED, PIR_CONST, PIR_RETURN, PIR_SWITCH,
 }
 import stage1.pir.pir_bytes.{pir_read_word}
 import stage1.pir.pir_validate.{pir_validate}
@@ -25,7 +26,7 @@ import std.encoding.{ByteString}
 import std.internal.rt.{keel_buf_free}
 
 struct DxPirReader {
-    pools: PirPools,
+    pools: PirReadPools,
     content: ByteString,
     pod: PirPod,
     module: LkpModule,
@@ -39,7 +40,7 @@ fn dxpi_index(id: u32) -> i64 { return builtin.to[i64](id) }
 
 fn dxpi_invalid() -> String { return "invalid direct_x86_64 PIR body" }
 
-fn dxpi_content_text(pools: PirPools, start: i64, len: i64) -> Result[String, String] {
+fn dxpi_content_text(pools: PirReadPools, start: i64, len: i64) -> Result[String, String] {
     let bytes = pools.content.slice(start, start + len) catch { return Err(dxpi_invalid()) }
     defer bytes.destroy()
     return Ok(bytes.to_str() catch { return Err(dxpi_invalid()) })
@@ -199,7 +200,16 @@ fn dxpi_read_call(reader: DxPirReader, row: PirInst, mut node: LkpInst) -> Resul
         let name = try dxpi_text(reader, target, 0)
         if dxpi_index(target.type_id) == LKP_PIR_INTRINSIC {
             node.opcode = name
-            return dxpi_read_structured_call(reader, row, node)
+            node = try dxpi_read_structured_call(reader, row, node)
+            if name == LKP_PIR_SELECT || name == LKP_PIR_SELECT_FAIR {
+                if node.operands.len() != 3 || node.operands.index_get(0).kind != "type" ||
+                    node.operands.index_get(1).kind != "block" || node.operands.index_get(2).kind != "expr" {
+                    return Err(dxpi_invalid())
+                }
+                let _wait = node.operands.pop()
+                node.opcode = "with_expr"
+            }
+            return Ok(node)
         }
         node.opcode = "call"
         node.operands.push(LkpOperand { kind: "word", text: name })
@@ -303,7 +313,7 @@ fn dxpi_read_inst(reader: DxPirReader, row: PirInst, mut node: LkpInst) -> Resul
         node.operands.push(try dxpi_block_ref(reader, dxpi_index(row.op2)))
     } else {
         if row.opcode == PIR_CONST { return dxpi_read_const(reader, row, node) }
-        if row.opcode == PIR_CALL { return dxpi_read_call(reader, row, node) }
+        if row.opcode == PIR_CALL || row.opcode == PIR_CALL_RESOLVED { return dxpi_read_call(reader, row, node) }
         if row.opcode == PIR_SWITCH { return dxpi_read_switch(reader, row, node) }
         if row.opcode == PIR_AGGREGATE { return dxpi_read_aggregate(reader, row, node) }
         return Err(dxpi_invalid())
@@ -335,14 +345,14 @@ fn dxpi_read_block(reader: DxPirReader, row: PirInst) -> Result[void, String] {
     return Ok(void)
 }
 
-fn dxpi_read_pod(mut module: LkpModule, pools: PirPools, pod: PirPod, function_id: i64) -> Result[void, String] {
+fn dxpi_read_pod(mut module: LkpModule, pools: PirReadPools, pod: PirPod, function_id: i64) -> Result[void, String] {
     let start = dxpi_index(pod.insts_start)
     let end = start + dxpi_index(pod.insts_len)
     let mut block_start = start
     while block_start < end && pools.insts.index_get(block_start).opcode != PIR_BLOCK { block_start += 1 }
     if block_start == end || (end - block_start) % 2 != 0 { return Err(dxpi_invalid()) }
     let reader = DxPirReader {
-        pools: pools, content: ByteString.from_bytes(pools.content), pod: pod, module: module,
+        pools: pools, content: pools.content.byte_string(), pod: pod, module: module,
         inst_base: module.instructions.len(), inst_count: block_start - start,
         block_base: module.blocks.len(), block_count: (end - block_start) / 2,
     }
@@ -397,8 +407,7 @@ pub fn dx_pir_destroy(module: LkpModule) {
     files.destroy()
 }
 
-pub fn dx_pir_ingest(abi_module: LkpModule, pir: PirModule) -> Result[LkpModule, String] {
-    let pools = pir.pools()
+pub fn dx_pir_ingest(abi_module: LkpModule, pools: PirReadPools) -> Result[LkpModule, String] {
     pir_validate(pools) catch { return Err(dxpi_invalid()) }
     lkp_pir_check_abi(abi_module, pools) catch { return Err("direct_x86_64 PIR ABI identity mismatch") }
     let mut module = abi_module

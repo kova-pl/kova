@@ -44,17 +44,22 @@ fn frontend_collection_type(st: CompilerState, ty: i64) -> bool {
 }
 
 fn frontend_hir_kind(st: CompilerState, ty: i64) -> i64 {
-    if ty == TY_STRING { return HIR_TY_STRING }
-    if ty == TY_BOOL { return HIR_TY_BOOL }
-    if ty == TY_VOID { return HIR_TY_VOID }
-    if ty == 4 { return HIR_TY_F64 }
+    if ty >= 0 && ty < first_aggregate_type() {
+        let scalar_kinds = [HIR_TY_I64, HIR_TY_STRING, HIR_TY_BOOL, HIR_TY_VOID, HIR_TY_F64,
+            HIR_TY_OPTION, HIR_TY_I8, HIR_TY_I16, HIR_TY_I32, HIR_TY_U8, HIR_TY_U16,
+            HIR_TY_U32, HIR_TY_U64, HIR_TY_ISIZE, HIR_TY_USIZE, HIR_TY_F32, HIR_TY_CHAR,
+            HIR_TY_I128, HIR_TY_U128]
+        return scalar_kinds[ty]
+    }
     let kind = aggregate_kind(st, ty)
-    if kind == AGG_BUILTIN { return HIR_TY_I64 }
+    if kind == AGG_ARRAY { return HIR_TY_ARRAY }
+    if kind == AGG_CLOSURE { return HIR_TY_CLOSURE }
+    if kind == AGG_FN { return if c_function_pointer(st, ty) { HIR_TY_FN_PTR } else { HIR_TY_CLOSURE } }
     if kind == AGG_SLICE { return HIR_TY_SLICE }
     if kind == AGG_OPTION { return HIR_TY_OPTION }
     if kind == AGG_RESULT { return HIR_TY_RESULT }
     if kind == AGG_ENUM { return HIR_TY_ENUM }
-    if kind == AGG_TUPLE || kind == AGG_ARRAY { return HIR_TY_STRUCT }
+    if kind == AGG_TUPLE { return HIR_TY_STRUCT }
     if is_struct_type(st, ty) {
         if declaration_in_package(st, ty, "std.err", "AnyError") { return HIR_TY_ANY_ERROR }
         if declaration_in_package(st, ty, "std.bytes", "Bytes") ||
@@ -104,7 +109,9 @@ fn frontend_hir_type(st: CompilerState, types: FrontendHirTypes, ty: i64) -> Hir
     if prior >= 0 { return HirTypeId { slot: prior } }
     let source_kind = aggregate_kind(st, ty)
     let qualifier = managed_ref_kind(st, ty)
-    let name = if source_kind >= AGG_STRUCT && source_kind <= AGG_ENUM {
+    let name = if source_kind == AGG_ARRAY {
+        type_name(st, ty)
+    } else if source_kind >= AGG_STRUCT && source_kind <= AGG_ENUM {
         aggregate_name(st, ty)
     } else { ty_to_kir(st, ty) }
     let kind = frontend_hir_kind(st, ty)
@@ -116,7 +123,22 @@ fn frontend_hir_type(st: CompilerState, types: FrontendHirTypes, ty: i64) -> Hir
     row.kir_type = ty_to_kir(st, ty)
     let id = hir_add_type(types.table, row)
     ivec_set(types.slots, ty, id.slot)
-    if qualifier != HIR_REF_NONE || kind == HIR_TY_SLICE || kind == HIR_TY_OPTION || kind == HIR_TY_RESULT {
+    if source_kind == AGG_ARRAY {
+        row.element = frontend_hir_type(st, types, type_component(st, ty, 0))
+        row.array_len = type_component(st, ty, 1)
+    } else if source_kind == AGG_CLOSURE {
+        row.element = frontend_hir_type(st, types, type_component(st, ty, 0))
+    } else if source_kind == AGG_FN {
+        let members = member_types(st, ty)
+        let params = Vec[HirTypeId].new()
+        for i in 2..ivec_len(members) {
+            params.push(frontend_hir_type(st, types, ivec_get(members, i)))
+        }
+        row.callable = Some(HirCallableType {
+            result: frontend_hir_type(st, types, type_component(st, ty, 0)),
+            params: params, effects: function_effects(st, ty),
+        })
+    } else if qualifier != HIR_REF_NONE || kind == HIR_TY_SLICE || kind == HIR_TY_OPTION || kind == HIR_TY_RESULT {
         row.element = frontend_hir_type(st, types, type_component(st, ty, 0))
         if kind == HIR_TY_RESULT { row.second = frontend_hir_type(st, types, type_component(st, ty, 1)) }
     } else if kind == HIR_TY_VEC || kind == HIR_TY_UNSAFE_CELL || kind == HIR_TY_MUT_ISLAND ||
@@ -138,11 +160,15 @@ fn frontend_hir_type(st: CompilerState, types: FrontendHirTypes, ty: i64) -> Hir
     } else if kind == HIR_TY_STRUCT {
         let members = member_types(st, ty)
         let pos = ivec_get(aggregate_entry(st, ty), 0)
-        if source_kind == AGG_ARRAY {
-            let element = frontend_hir_type(st, types, type_component(st, ty, 0))
-            hir_add_field(types.table, id, HirField { name: "element", type_id: element, span_pos: pos })
-        } else {
-            frontend_hir_fields(st, types, id, ty, members, row.fields, pos)
+        frontend_hir_fields(st, types, id, ty, members, row.fields, pos)
+    } else if source_kind == AGG_CLOSURE {
+        let members = member_types(st, ty)
+        for i in 2..ivec_len(members) {
+            hir_add_field(types.table, id, HirField {
+                name: "capture" + i64_text(i - 2),
+                type_id: frontend_hir_type(st, types, ivec_get(members, i)),
+                span_pos: ivec_get(aggregate_entry(st, ty), 0),
+            })
         }
     }
     return id

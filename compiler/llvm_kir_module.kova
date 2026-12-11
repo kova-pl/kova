@@ -3,6 +3,7 @@ package kova_stage1
 
 import std.collections.{Vec, HashMap, HashSet}
 import std.bytes.{Bytes}
+import std.mem.{ArenaMgr}
 import std.text.{byte_at, byte_len, byte_slice, starts_with, find_byte_offset, to_lower, contains}
 import std.fmt.{fmt_i64, fmt_u64}
 import std.crypto.{blake3_hex}
@@ -570,7 +571,7 @@ fn lkp_line_statement(p: LkpParser, c: LkpCursor, scope: LkpScope, cursor: Vec[i
     return Ok(void)
 }
 
-fn lkp_parse_body(p: LkpParser, range: LkpBodyRange) -> Result[void, String] {
+fn lkp_parse_body(p: LkpParser, range: LkpBodyRange, bind_params: bool) -> Result[LkpFunc, String] {
     let mut f = p.module.functions.index_get(range.function_id)
     while !p.assignments.is_empty() { let _assignment = p.assignments.pop() }
     let scope = lkp_scope(range.function_id)
@@ -585,24 +586,21 @@ fn lkp_parse_body(p: LkpParser, range: LkpBodyRange) -> Result[void, String] {
     while i < f.signature.params.len() {
         let param = f.signature.params.index_get(i)
         let binding = lkp_bind(p, scope, param.name, param.type_id)
-        let _set = f.signature.params.set(i, LkpField { name: binding.text, type_id: binding.index })
+        if bind_params {
+            let _set = f.signature.params.set(i, LkpField { name: binding.text, type_id: binding.index })
+        }
         i += 1
     }
     f.instruction_start = p.module.instructions.len()
     f.body = try lkp_line_block(p, cursor, scope, "ENDFN", "", "")
     f.instruction_end = p.module.instructions.len()
     try lkp_ending(p, cursor, "ENDFN")
-    let _set = p.module.functions.set(range.function_id, f)
-    return Ok(void)
+    return Ok(f)
 }
 
-fn lkp_parse_into(module: LkpModule, text: String, forms: Option[Vec[String]], declarations_only: bool,
-    selection: Option[HashSet[String]]) -> LkpParseResult {
-    let lines = Vec[LkpLine].try_owned_with_capacity(0) ?? Vec[LkpLine].new()
-    defer lines.destroy()
+fn lkp_prepare_module(scanner: LkpParser, bodies: Vec[LkpBodyRange], text: String,
+                      forms: Option[Vec[String]], retain_text: bool) -> Result[LkpParser, String] {
     // Determine the version after scanning comments and blank lines.
-    let scanner = lkp_new_parser(module, false, lines)
-    defer lkp_free_parser(scanner)
     if let Some(input) = forms {
         for i in 0..input.len() { lkp_scan_line(scanner, input.index_get(i), i + 1) }
     } else { lkp_scan(scanner, text) }
@@ -617,28 +615,91 @@ fn lkp_parse_into(module: LkpModule, text: String, forms: Option[Vec[String]], d
     let mut p = scanner
     p.legacy = version == "1"
     try lkp_initialize(p)
-    let bodies = Vec[LkpBodyRange].new()
     let package_name = Vec[String].new()
     let globals = Vec[String].new()
-    defer bodies.destroy()
     defer package_name.destroy()
     defer globals.destroy()
-    try lkp_declarations(p, bodies, package_name, globals, forms == None)
-    let mut parsed = module
-    parsed.version = if p.legacy { 1 } else { 2 }
-    let selected: Option[HashSet[String]] = if lkp_can_defer_bodies(parsed) { selection } else { None }
+    try lkp_declarations(p, bodies, package_name, globals, retain_text)
+    p.module.version = if p.legacy { 1 } else { 2 }
+    p.module.cleanup_push_compat = p.cleanup_compat.index_get(0)
+    p.module.package_name = package_name.get(0) ?? "stage1_kir"
+    p.module.global_text = globals.index_get(0)
+    return Ok(p)
+}
+
+fn lkp_parse_into(module: LkpModule, text: String, declarations_only: bool,
+    selection: Option[HashSet[String]]) -> LkpParseResult {
+    let lines = Vec[LkpLine].try_owned_with_capacity(0) ?? Vec[LkpLine].new()
+    let bodies = Vec[LkpBodyRange].new()
+    defer lines.destroy()
+    defer bodies.destroy()
+    let scanner = lkp_new_parser(module, false, lines)
+    defer lkp_free_parser(scanner)
+    let p = try lkp_prepare_module(scanner, bodies, text, None, true)
+    let selected: Option[HashSet[String]] = if lkp_can_defer_bodies(p.module) { selection } else { None }
     let mut i = 0
     while !declarations_only && i < bodies.len() {
         let range = bodies.index_get(i)
-        if lkp_include_body(parsed.functions.index_get(range.function_id), selected) {
-            try lkp_parse_body(p, range)
+        if lkp_include_body(p.module.functions.index_get(range.function_id), selected) {
+            let f = try lkp_parse_body(p, range, true)
+            let _stored = p.module.functions.set(range.function_id, f)
         }
         i += 1
     }
+    let mut parsed = p.module
     parsed.cleanup_push_compat = p.cleanup_compat.index_get(0)
-    parsed.package_name = package_name.get(0) ?? "stage1_kir"
-    parsed.global_text = globals.index_get(0)
     return Ok(parsed)
+}
+
+// Shares declaration tables and source lines between passes. Parsed instructions,
+// blocks, and body-local parser state are scoped to one visitor invocation.
+pub struct LkpBodySource {
+    parser: LkpParser,
+    ranges: Vec[LkpBodyRange],
+}
+
+impl LkpBodySource {
+    pub fn declarations(self) -> LkpModule { return self.parser.module }
+
+    pub fn visit(self, selected: Option[HashSet[String]],
+                 body: fn(LkpModule, LkpFunc, ArenaMgr) -> Result[void, String]) -> Result[void, String] {
+        let _reset = self.parser.binding_counter.set(0, 0)
+        for range in self.ranges {
+            if let Some(names) = selected {
+                let f = self.parser.module.functions.index_get(range.function_id)
+                if !names.contains(f.signature.name) { continue }
+            }
+            let Some(arena) = ArenaMgr.try_create(9223372036854775807) else { return Err("PIR body arena allocation failed") }
+            defer arena.destroy()
+            let mut p = self.parser
+            with (mem: arena) {
+                p.module.instructions = Vec[LkpInst].new()
+                p.module.blocks = Vec[LkpBlock].new()
+                p.assignments = Vec[String].new()
+            }
+            let parsed = with (mem: arena) { lkp_parse_body(p, range, false) }
+            let f = parsed catch error { return Err(lkp_copy_text(error)) }
+            try body(p.module, f, arena)
+        }
+        return Ok(void)
+    }
+}
+
+pub fn lkp_with_body_source[T](text: String, forms: Option[Vec[String]],
+                              run: fn(LkpBodySource) -> Result[T, String]) -> Result[T, String] {
+    let Some(declarations) = ArenaMgr.try_create(9223372036854775807) else { return Err("PIR declaration arena allocation failed") }
+    defer declarations.destroy()
+    let module = lkp_new_module()
+    defer lkp_free_module(module)
+    let lines = Vec[LkpLine].try_owned_with_capacity(0) ?? Vec[LkpLine].new()
+    let ranges = Vec[LkpBodyRange].new()
+    defer lines.destroy()
+    defer ranges.destroy()
+    let scanner = lkp_new_parser(module, false, lines)
+    defer lkp_free_parser(scanner)
+    let mut parser = try lkp_prepare_module(scanner, ranges, text, forms, false)
+    parser.declaration_arena = Some(declarations)
+    return run(LkpBodySource { parser: parser, ranges: ranges })
 }
 
 fn lkp_include_body(f: LkpFunc, selection: Option[HashSet[String]]) -> bool {
@@ -649,27 +710,23 @@ fn lkp_include_body(f: LkpFunc, selection: Option[HashSet[String]]) -> bool {
     }
 }
 
-fn lkp_parse_internal(text: String, forms: Option[Vec[String]], declarations_only: bool,
+fn lkp_parse_internal(text: String, declarations_only: bool,
                       selection: Option[HashSet[String]]) -> LkpParseResult {
     let module = lkp_new_module()
-    return match lkp_parse_into(module, text, forms, declarations_only, selection) {
+    return match lkp_parse_into(module, text, declarations_only, selection) {
         Ok(parsed) => Ok(parsed),
         Err(error) => { lkp_free_module(module); Err(error) },
     }
 }
 
 pub fn lkp_parse_kir(kir_text: String) -> LkpParseResult {
-    return lkp_parse_internal(kir_text, None, false, None)
-}
-
-fn lkp_parse_kir_lines(forms: Vec[String]) -> LkpParseResult {
-    return lkp_parse_internal("", Some(forms), false, None)
+    return lkp_parse_internal(kir_text, false, None)
 }
 
 // Cache planning needs signatures, source ranges, and contracts before it
 // knows which bodies to materialize.
 pub fn lkp_parse_kir_declarations(kir_text: String) -> LkpParseResult {
-    return lkp_parse_internal(kir_text, None, true, None)
+    return lkp_parse_internal(kir_text, true, None)
 }
 
 pub fn lkp_can_defer_bodies(module: LkpModule) -> bool {
@@ -685,7 +742,7 @@ pub fn lkp_can_defer_bodies(module: LkpModule) -> bool {
 // Parse cache-miss definitions and all bodies that can infer a context slot
 // type. KIR 1 and modules containing C arrays require full materialization.
 pub fn lkp_parse_kir_selected(kir_text: String, definitions: HashSet[String]) -> LkpParseResult {
-    return lkp_parse_internal(kir_text, None, false, Some(definitions))
+    return lkp_parse_internal(kir_text, false, Some(definitions))
 }
 
 fn lkp_layout_bytes(capacity: i64) -> Result[Bytes, String] {

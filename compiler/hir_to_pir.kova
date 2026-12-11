@@ -1,0 +1,108 @@
+package stage1.hir_to_pir
+
+import stage1.llvm_kir_types.{LkpFunc, LkpInst, LkpModule, LkpOperand}
+import std.collections.{Vec}
+
+// The worklist contains concrete declarations, including specializations and
+// lifted closure bodies. Its order defines the order of the emitted pods.
+pub fn hir_monomorphization_worklist(module: LkpModule) -> Vec[LkpFunc] {
+    let worklist = Vec[LkpFunc].with_capacity(module.functions.len())
+    for declaration in module.functions {
+        if declaration.body >= 0 { worklist.push(declaration) }
+    }
+    return worklist
+}
+
+pub struct HirClosureForm {
+    pub signature: i64,
+    pub entry: String,
+    pub environment: i64,
+}
+
+pub struct HirMatchForm {
+    pub opcode: String,
+    pub result_type: i64,
+    pub selector: i64,
+    pub arms_start: i64,
+    pub operands: Vec[LkpOperand],
+}
+
+pub struct HirSelectForm {
+    pub dispatch: i64,
+    pub wait: i64,
+    pub fair: bool,
+}
+
+pub struct HirWithForm {
+    pub opcode: String,
+    pub body: i64,
+    pub clauses_start: i64,
+    pub operands: Vec[LkpOperand],
+}
+
+pub enum HirLoweringKind {
+    Other,
+    Closure(HirClosureForm),
+    Match(HirMatchForm),
+    Select(HirSelectForm),
+    With(HirWithForm),
+}
+
+// Typed nodes refer to the checked operand and block pools. Their result
+// type indexes the declaration table and their location anchors diagnostics.
+pub struct HirLoweringNode {
+    pub kind: HirLoweringKind,
+    pub instruction: LkpInst,
+}
+
+// A select's structured block owns channel registration, the wait, and the
+// complete arm dispatch. Keep the block identity even when the scheduler
+// uses the same wait entry point as a single-arm select.
+fn hir_select_form(module: LkpModule, body: i64) -> Option[HirSelectForm] {
+    let block = module.blocks.index_get(body)
+    for id in block.instructions {
+        let statement = module.instructions.index_get(id)
+        if statement.opcode != "let" || statement.operands.len() < 2 { continue }
+        let value = statement.operands.index_get(1)
+        if value.kind != "expr" { continue }
+        let wait = module.instructions.index_get(value.index)
+        let fair = wait.opcode == "SELECT_WAIT_FAIR"
+        if fair || (wait.opcode == "call" && wait.operands.len() > 0 &&
+            wait.operands.index_get(0).text == "keel_abi_select_wait") {
+            return Some(HirSelectForm { dispatch: body, wait: value.index, fair: fair })
+        }
+    }
+    return None
+}
+
+fn hir_lowering_kind(module: LkpModule, instruction: LkpInst) -> HirLoweringKind {
+    let opcode = instruction.opcode
+    let args = instruction.operands
+    if opcode == "CLOSURE" {
+        let environment = if args.len() > 2 { args.index_get(2).index } else { -1 }
+        return HirLoweringKind.Closure(HirClosureForm {
+            signature: instruction.type_id, entry: args.index_get(1).text, environment: environment,
+        })
+    }
+    if opcode == "MATCH" || opcode == "match" || opcode == "match_expr" {
+        let selector = if opcode == "MATCH" { 0 } else { 1 }
+        return HirLoweringKind.Match(HirMatchForm {
+            opcode: opcode, result_type: if selector == 0 { -1 } else { args.index_get(0).index },
+            selector: args.index_get(selector).index, arms_start: selector + 1, operands: args,
+        })
+    }
+    if opcode == "with_expr" || opcode == "WITH_MEM" || opcode == "WITH_CTX" {
+        let body = args.index_get(args.len() - 1).index
+        if opcode == "with_expr" && args.len() == 2 {
+            if let Some(selected) = hir_select_form(module, body) { return HirLoweringKind.Select(selected) }
+        }
+        return HirLoweringKind.With(HirWithForm {
+            opcode: opcode, body: body, clauses_start: if opcode == "with_expr" { 1 } else { 0 }, operands: args,
+        })
+    }
+    return HirLoweringKind.Other
+}
+
+pub fn hir_lowering_node(module: LkpModule, instruction: LkpInst) -> HirLoweringNode {
+    return HirLoweringNode { kind: hir_lowering_kind(module, instruction), instruction: instruction }
+}

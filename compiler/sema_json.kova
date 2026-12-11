@@ -11,6 +11,9 @@ import annotation_effects
 import evacuation
 import kinds
 import hir_modal
+import hir_kir.{kir_remove_unreachable}
+import kir_verify_borrow.{stage1_open_pir_source}
+import stage1.pir.pir_verify_scc.{pir_effect_index}
 
 import snapshot_body
 
@@ -95,10 +98,23 @@ fn snapshot_body_facts(st: CompilerState, syntax_only: bool) -> String {
             "Malformed Stage-1 body facts: " + svec_get(body.problem, 0))
         return unavailable
     }
+    let file = svec_get(st.snapshot_files, 0)
+    let kir = kir_remove_unreachable(buf_as_str(read_state_cell(st.kir_buf)))
+    let pir = stage1_open_pir_source(st, kir, None, file) catch reason {
+        if error_count(st) == 0 { save_error(st, "E0916", file, 1, 1, 0, reason) }
+        return unavailable
+    }
+    defer pir.destroy()
+    let effects = pir_effect_index(pir) catch {
+        save_error(st, "E0916", file, 1, 1, 0, "Missing verified PIR effects")
+        return unavailable
+    }
+    defer effects.destroy()
     return ",\"body_facts_available\":true,\"call_graph\":[" + bmeta_join(body.calls, ",") +
         "],\"context_uses\":[" + bmeta_join(body.context, ",") + "],\"mgr_graph\":{\"nodes\":[" +
         bmeta_join(body.nodes, ",") + "],\"edges\":[" + bmeta_join(body.edges, ",") +
-        "]},\"inferred_effects\":" + body_effect_records(body)
+        "]},\"inferred_effects\":" + body_effect_records(body, effects) +
+        ",\"fn_hir_arena_high_watermark\":" + i64_text(pir.fn_hir_high_watermark())
 }
 
 fn snapshot_record(st: CompilerState, file: String) -> i64 {
