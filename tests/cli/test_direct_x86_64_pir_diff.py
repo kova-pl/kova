@@ -118,7 +118,7 @@ fn main() -> i64 {
     let kir = fs.read_to_string("slice.kir", 32768) catch { return 3 }
     let action = env_get("KOVA_PIR_DIFF_ACTION") ?? ""
     let target = env_get("KOVA_PIR_DIFF_TARGET") ?? ""
-    if action == "kpir" || action == "roundtrip" {
+    if action == "kpir" || action == "roundtrip" || action == "abi-mismatch" {
         let parsed = lkp_parse_kir(kir) catch message {
             eprintln(message)
             return 4
@@ -126,6 +126,20 @@ fn main() -> i64 {
         defer lkp_free_module(parsed)
         let pir = lkp_to_pir(parsed, "main.kova") catch { return 5 }
         defer pir.destroy()
+        if action == "abi-mismatch" {
+            let abi_kir = fs.read_to_string("abi.kir", 32768) catch { return 15 }
+            let abi = lkp_parse_kir(abi_kir) catch message {
+                eprintln(message)
+                return 16
+            }
+            defer lkp_free_module(abi)
+            let object = direct_x86_64_object_from_pir(abi, pir, "main.kova", target) catch message {
+                eprintln(message)
+                return 0
+            }
+            object.destroy()
+            return 17
+        }
         let bytes = kpir_encode(pir) catch { return 6 }
         defer bytes.destroy()
         if action == "roundtrip" {
@@ -350,6 +364,19 @@ class DirectPirDifferential(CompilerTest):
         self.command(self.binary, env=env)
         self.assertLess(kpir.stat().st_size - baseline_size, 8192)
         self.assertEqual(self.direct("pir").read_bytes(), self.direct("lkp").read_bytes())
+
+    def test_public_emitter_rejects_mismatched_abi_identities(self):
+        reversed_fields = KIR.replace("STRUCT Triple a:i64 b:i64", "STRUCT Triple b:i64 a:i64")
+        reversed_fields = reversed_fields.replace("(field (var p) a 0)", "(field (var p) a 1)")
+        reversed_fields = reversed_fields.replace("(field (var p) b 1)", "(field (var p) b 0)")
+        reversed_params = KIR.replace("FN pack struct:Triple a:i64 b:i64", "FN pack struct:Triple b:i64 a:i64")
+        for name, abi in (("field order", reversed_fields), ("parameter order", reversed_params)):
+            with self.subTest(identity=name):
+                (self.directory / "abi.kir").write_text(abi)
+                error = self.command(self.binary, env=dict(
+                    self.env, KOVA_PIR_DIFF_ACTION="abi-mismatch", KOVA_PIR_DIFF_TARGET=LINUX,
+                ), read=True)
+                self.assertEqual(error.strip(), "direct_x86_64 PIR ABI identity mismatch")
 
     def test_llvm_elf_and_macho_reference_structure(self):
         for target in (LINUX, MACOS):

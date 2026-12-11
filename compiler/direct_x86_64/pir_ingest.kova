@@ -9,7 +9,7 @@ import stage1.llvm_kir_parse.{LkpBlock, LkpInst, LkpLocation, LkpModule, LkpOper
 import stage1.pir.lkp_to_pir.{
     LKP_PIR_BINDING, LKP_PIR_BLOCK_BODY, LKP_PIR_BLOCK_REF, LKP_PIR_EXPR_REF,
     LKP_PIR_INDEX, LKP_PIR_INTRINSIC, LKP_PIR_NUMERIC_WORD, LKP_PIR_STRING, LKP_PIR_TYPE_BASE,
-    LKP_PIR_TYPE_REF, LKP_PIR_WORD, lkp_pir_binary_name,
+    LKP_PIR_TYPE_REF, LKP_PIR_WORD, lkp_pir_binary_name, lkp_pir_check_abi,
 }
 import stage1.pir.pir_model.{
     PirInst, PirModule, PirOperand, PirPod, PirPools, PIR_LITERAL, PIR_NONE, PIR_SYMBOL, PIR_VALUE,
@@ -344,8 +344,6 @@ fn dxpi_read_pod(mut module: LkpModule, pools: PirPools, pod: PirPod, function_i
         block_base: module.blocks.len(), block_count: (end - block_start) / 2,
     }
     let mut f = module.functions.index_get(function_id)
-    let symbol = dxpi_row_operand(reader, pod.symbol_id)
-    if (try dxpi_text(reader, symbol, 0)) != f.signature.name { return Err(dxpi_invalid()) }
 
     // Allocate the slots before reading forward references and synthetic arms.
     for _ in 0..reader.inst_count {
@@ -399,6 +397,7 @@ pub fn dx_pir_destroy(module: LkpModule) {
 pub fn dx_pir_ingest(abi_module: LkpModule, pir: PirModule) -> Result[LkpModule, String] {
     let pools = pir.pools()
     pir_validate(pools) catch { return Err(dxpi_invalid()) }
+    lkp_pir_check_abi(abi_module, pools) catch { return Err("direct_x86_64 PIR ABI identity mismatch") }
     let mut module = abi_module
     module.instructions = Vec[LkpInst].new()
     module.blocks = Vec[LkpBlock].new()
@@ -414,12 +413,10 @@ pub fn dx_pir_ingest(abi_module: LkpModule, pir: PirModule) -> Result[LkpModule,
     let mut next = 0
     for i in 0..module.functions.len() {
         if module.functions.index_get(i).body >= 0 {
-            if next >= pools.pods.len() { return Err(dxpi_invalid()) }
             try dxpi_read_pod(module, pools, pools.pods.index_get(next), i)
             next += 1
         }
     }
-    if next != pools.pods.len() { return Err(dxpi_invalid()) }
     transferred = true
     return Ok(module)
 }

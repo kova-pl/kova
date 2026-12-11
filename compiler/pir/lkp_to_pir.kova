@@ -578,21 +578,76 @@ fn lkpp_lower_function(builder: LkpPirBuilder, f: LkpFunc) -> Result[void, PirEr
     })
 }
 
-fn lkpp_lower(builder: LkpPirBuilder) -> Result[void, PirError] {
-    let mut pools = builder.pools
+fn lkpp_signature_base(module: LkpModule) -> i64 {
+    return LKP_PIR_TYPE_BASE + module.types.len()
+}
+
+fn lkpp_identity_prefix(module: LkpModule, pools: PirPools) -> Result[void, PirError] {
     let profile = ["lkp.intrinsic", "lkp.index", "lkp.word", "lkp.string", "lkp.type-ref",
         "lkp.block-ref", "lkp.binding", "lkp.numeric-word", "lkp.expr-ref"]
     for name in profile { let _stored = try lkpp_text_operand(pools, PIR_TYPE, PIR_NONE, name) }
-    let graph = try lkpp_type_graph(builder.module)
-    for i in 0..builder.module.types.len() {
+    let graph = try lkpp_type_graph(module)
+    for i in 0..module.types.len() {
         let start = pools.content.len()
         try lkpp_identity_digest(pools.content, graph)
         try lkpp_identity_int(pools.content, i)
         let _stored = try lkpp_operand(pools, PIR_TYPE, PIR_NONE, start)
     }
-    for f in builder.module.functions {
-        let sig = try lkpp_signature(pools, f, graph)
-        let _stored = builder.signatures.insert(f.signature.name, sig)
+    for f in module.functions { let _stored = try lkpp_signature(pools, f, graph) }
+    return Ok(void)
+}
+
+// The caller must validate the PIR pools and pod references first.
+pub fn lkp_pir_check_abi(module: LkpModule, pools: PirPools) -> Result[void, PirError] {
+    if module.version != 2 { return Err(PirError.UnsupportedVersion) }
+    let signature_base = lkpp_signature_base(module)
+    let count = signature_base + module.functions.len()
+    if pools.operands.len() < count { return Err(PirError.InvalidRecord) }
+    let expected = try PirModule.create()
+    defer expected.destroy()
+    let identities = expected.pools()
+    try lkpp_identity_prefix(module, identities)
+    for i in 0..count {
+        let want = identities.operands.index_get(i)
+        let have = pools.operands.index_get(i)
+        if have.kind != PIR_TYPE || have.hi != want.hi { return Err(PirError.InvalidRecord) }
+        let a = builtin.to[i64](want.lo)
+        let b = builtin.to[i64](have.lo)
+        for j in 0..builtin.to[i64](want.hi) {
+            if identities.content.at(a + j) != pools.content.at(b + j) {
+                return Err(PirError.InvalidRecord)
+            }
+        }
+    }
+    let mut next = 0
+    for i in 0..module.functions.len() {
+        let f = module.functions.index_get(i)
+        if f.body < 0 { continue }
+        if next >= pools.pods.len() { return Err(PirError.InvalidRecord) }
+        let pod = pools.pods.index_get(next)
+        if pod.signature_id != (try lkpp_id32(signature_base + i)) { return Err(PirError.InvalidRecord) }
+        let symbol = pools.operands.index_get(builtin.to[i64](pod.symbol_id))
+        let len = byte_len(f.signature.name)
+        if builtin.to[i64](symbol.hi) != len { return Err(PirError.InvalidRecord) }
+        let start = builtin.to[i64](symbol.lo)
+        for j in 0..len {
+            if pools.content.at(start + j) != Some(builtin.truncate[u8](byte_at(f.signature.name, j))) {
+                return Err(PirError.InvalidRecord)
+            }
+        }
+        next += 1
+    }
+    if next != pools.pods.len() { return Err(PirError.InvalidRecord) }
+    return Ok(void)
+}
+
+fn lkpp_lower(builder: LkpPirBuilder) -> Result[void, PirError] {
+    let mut pools = builder.pools
+    try lkpp_identity_prefix(builder.module, pools)
+    let signature_base = lkpp_signature_base(builder.module)
+    for i in 0..builder.module.functions.len() {
+        let f = builder.module.functions.index_get(i)
+        let _stored = builder.signatures.insert(f.signature.name, try lkpp_id32(signature_base + i))
     }
     for f in builder.module.functions {
         if f.body >= 0 { try lkpp_lower_function(builder, f) }
