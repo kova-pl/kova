@@ -867,7 +867,6 @@ add_library(keel_rt_sys_objects OBJECT
     runtime/native/rt_stack.c
     runtime/native/rt_sched.c
     runtime/native/rt_keel_abi.c
-    runtime/native/rt_keel_dispatch.c
     runtime/native/rt_io.c
     runtime/native/rt_net_public.c
     runtime/native/rt_tls_dyn.c
@@ -2164,6 +2163,8 @@ endforeach()
 list(REMOVE_DUPLICATES _kova_rt_subsystem_roots)
 list(APPEND _kova_rt_subsystem_roots ${_kova_native_core_roots})
 list(APPEND _kova_rt_subsystem_roots ${_kova_native_err_roots})
+# Keep the generated application entry reference in its own archive member.
+list(APPEND _kova_rt_subsystem_roots "${CMAKE_CURRENT_SOURCE_DIR}/runtime/sched/dispatch.kova")
 if(KOVA_RT_PURE_TYPES)
     list(APPEND _kova_rt_subsystem_roots
         "${_kova_native_retry_counter}" "${_kova_pure_collections}" "${_kova_pure_bytes}" "${_kova_pure_json}")

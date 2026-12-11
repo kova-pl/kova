@@ -5,8 +5,8 @@ import argparse
 from pathlib import Path
 
 
-# KOV-1435 removes 1,858 C lines from the sync runtime.
-DEFAULT_MAX_LINES = 40_044
+# KOV-1436 moves virtual-thread dispatch into the Kova runtime archive.
+DEFAULT_MAX_LINES = 40_017
 
 
 def main():
