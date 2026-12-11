@@ -11,8 +11,8 @@ import rt.io.token_table.{
     IoDispatchReadyOutcome, IoTokenTable8, dispatch_kernel_ready_token,
     reactor_wakeup_sentinel_token,
 }
-import rt.sched.chase_lev.{ChaseLevDeque8, DequeOpOutcome, deque_push_bottom}
-import rt.sched.timer_wheel.{TimerAdvanceOutcome, TimerWheel4, wheel_advance_to_tick}
+import rt.sched.chase_lev.{ChaseLevDeque8, DequeOpOutcome, deque_len, deque_push_bottom}
+import rt.sched.timer_wheel.{TimerWheel4, wheel_advance_with_budget}
 import rt.sched.worker.{WorkerParkOutcome, WorkerParkState, producer_publish_work_and_notify}
 import rt.sys.mod.{HostOsKind, SysResult, sys_err, sys_ok}
 import rt.sys.reactor_posix.{
@@ -294,25 +294,23 @@ pub fn reactor_ingest_ready_batch(
         idx = idx + (1 as u32)
     }
 
-    let timer_adv: TimerAdvanceOutcome = wheel_advance_to_tick(timer_wheel, now_tick)
-    if timer_adv.expired_count > (0 as u32) {
-        if timer_adv.first_expired_task_id != (0 as u64) {
+    let queued = deque_len(deq)
+    let free_slots = if queued < 8 { 8 - queued } else { 0 }
+    let direct_slot = if direct_id == 0 { 1 as u64 } else { 0 as u64 }
+    let timer_adv = wheel_advance_with_budget(timer_wheel, now_tick, (free_slots + direct_slot) as u32)
+    idx = 0
+    while idx < timer_adv.expired_count {
+        let task_id = timer_adv.expired_task_ids[idx]
+        if task_id != 0 {
             woken_total = woken_total + (1 as u32)
             if direct_id == (0 as u64) {
-                direct_id = timer_adv.first_expired_task_id
+                direct_id = task_id
                 direct_epoch = 1 as u64
             } else {
-                let p1 = deque_push_bottom(deq, timer_adv.first_expired_task_id)
-                deq = p1.deque
+                deq = deque_push_bottom(deq, task_id).deque
             }
         }
-        if timer_adv.expired_count > (1 as u32) &&
-        timer_adv.last_expired_task_id != (0 as u64) &&
-        timer_adv.last_expired_task_id != timer_adv.first_expired_task_id {
-            woken_total = woken_total + (1 as u32)
-            let p2 = deque_push_bottom(deq, timer_adv.last_expired_task_id)
-            deq = p2.deque
-        }
+        idx = idx + 1
     }
 
     let mut next_peer = peer_worker

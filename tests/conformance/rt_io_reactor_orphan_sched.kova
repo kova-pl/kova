@@ -283,6 +283,52 @@ fn test_kov_743_normal_completion_and_reactor_sched_wakeup_loop() {
     )
 }
 
+@test("KOV-1427 all four same-tick timers wake and are removed")
+fn test_reactor_wakes_all_timers_due_on_the_same_tick() {
+    let mut wheel = init_timer_wheel_4(10)
+    for task_id in 1..5 {
+        let registered = wheel_register_timer(wheel, 20, builtin.to[u64](task_id))
+        assert_eq(registered.status_code, 0)
+        wheel = registered.wheel
+    }
+    let empty = empty_ready_event()
+    let batch = make_ready_batch_4(empty, empty, empty, empty, 0)
+    let tokens = init_io_token_table()
+    let worker = init_worker_park_state(0, 0)
+    let deque = init_chase_lev_deque_8()
+
+    let early = io_drive_reactor_turn(tokens, wheel, deque, worker, batch, 19)
+    assert_eq(early.total_woken_tasks, 0)
+    assert_eq(early.timer_wheel.active_count, 4)
+
+    let turn = io_drive_reactor_turn(tokens, early.timer_wheel, deque, worker, batch, 20)
+    assert_eq(turn.total_woken_tasks, 4)
+    assert_eq(turn.direct_trampoline.task_id, 1)
+    assert_eq(turn.direct_trampoline.next_chain_depth, 3)
+    let mut pending = turn.local_deque
+    for task_id in [4 as u64, 3 as u64, 2 as u64] {
+        let pop = deque_pop_bottom(pending)
+        assert_eq(pop.task_id, task_id)
+        pending = pop.deque
+    }
+    assert_eq(turn.timer_wheel.active_count, 0)
+    assert_eq(io_drive_reactor_turn(tokens, turn.timer_wheel, pending, worker, batch, 20).total_woken_tasks, 0)
+
+    // A full local queue leaves the timers that cannot run armed for another turn.
+    let mut full = deque
+    for task_id in 10..18 {
+        full = deque_push_bottom(full, builtin.to[u64](task_id)).deque
+    }
+    let limited = io_drive_reactor_turn(tokens, wheel, full, worker, batch, 20)
+    assert_eq(limited.total_woken_tasks, 1)
+    assert_eq(limited.direct_trampoline.task_id, 1)
+    assert_eq(limited.timer_wheel.active_count, 3)
+    let retry = io_drive_reactor_turn(tokens, limited.timer_wheel, deque, worker, batch, 20)
+    assert_eq(retry.total_woken_tasks, 3)
+    assert_eq(retry.direct_trampoline.task_id, 2)
+    assert_eq(retry.timer_wheel.active_count, 0)
+}
+
 @test("kov_1323 live foreign borrow blocks quiescence after final I/O completion")
 fn test_final_io_completion_with_live_foreign_borrow() {
     let owner = init_owner_ledger(702, 1, 9902, 1000)

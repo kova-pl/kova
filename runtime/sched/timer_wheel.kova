@@ -69,8 +69,7 @@ pub struct TimerRegisterOutcome {
 pub struct TimerAdvanceOutcome {
     pub wheel: TimerWheel4,
     pub expired_count: u32,
-    pub first_expired_task_id: u64,
-    pub last_expired_task_id: u64,
+    pub expired_task_ids: [4]u64,
 }
 
 @pure
@@ -300,26 +299,30 @@ pub fn wheel_cancel_timer(w: TimerWheel4, handle: TimerHandle) -> TimerRegisterO
 @no_alloc
 @no_suspend
 pub fn wheel_advance_to_tick(w: TimerWheel4, now_tick: u64) -> TimerAdvanceOutcome {
+    return wheel_advance_with_budget(w, now_tick, 4)
+}
+
+// Due timers that cannot be delivered this turn stay armed for the next turn.
+@pure
+@no_alloc
+@no_suspend
+pub fn wheel_advance_with_budget(w: TimerWheel4, now_tick: u64, wake_budget: u32) -> TimerAdvanceOutcome {
     let target_tick = if now_tick > w.current_tick { now_tick } else { w.current_tick }
     let mut next = w
     next.current_tick = target_tick
 
     let mut expired_count: u32 = 0 as u32
-    let mut first_task: u64 = 0 as u64
-    let mut last_task: u64 = 0 as u64
+    let mut expired_task_ids = [0 as u64, 0 as u64, 0 as u64, 0 as u64]
 
     let mut idx: u32 = 0 as u32
     while idx < (4 as u32) {
         let mut e = get_entry(next, idx)
         if e.active != (0 as u8) {
-            if e.deadline_tick <= target_tick {
+            if e.deadline_tick <= target_tick && expired_count < wake_budget {
                 e.active = 0 as u8
                 e.expired = 1 as u8
                 e.timer_epoch = e.timer_epoch + (1 as u64)
-                if expired_count == (0 as u32) {
-                    first_task = e.task_id
-                }
-                last_task = e.task_id
+                expired_task_ids[expired_count] = e.task_id
                 expired_count = expired_count + (1 as u32)
                 if next.active_count > (0 as u32) {
                     next.active_count = next.active_count - (1 as u32)
@@ -341,7 +344,6 @@ pub fn wheel_advance_to_tick(w: TimerWheel4, now_tick: u64) -> TimerAdvanceOutco
     return TimerAdvanceOutcome {
         wheel: next,
         expired_count: expired_count,
-        first_expired_task_id: first_task,
-        last_expired_task_id: last_task,
+        expired_task_ids: expired_task_ids,
     }
 }
