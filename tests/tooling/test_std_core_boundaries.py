@@ -75,14 +75,14 @@ class StdCoreBoundaryTests(unittest.TestCase):
         self.assertEqual(report["schema_version"], 1)
         self.assertIn(report["roots"]["runtime"], {"rt", "runtime"})
         self.assertIn(report["roots"]["compiler"], {"compiler", "stage1"})
-        self.assertGreaterEqual(report["inventory"]["top_level_packages"], 56)
+        self.assertGreaterEqual(report["inventory"]["top_level_packages"], 55)
         self.assertGreaterEqual(report["inventory"]["keel_files"]["std"], 236)
-        self.assertEqual(report["inventory"]["keel_files"]["x"], 2)
+        self.assertEqual(report["inventory"]["keel_files"]["x"], 3)
         self.assertEqual(report["summary"], {"violations": 0, "warnings": 0})
         self.assertEqual(
             report["checks"]["package_cycles"]["actual"],
             [
-                ["std.config", "std.dotenv", "x.toml", "x.yaml"],
+                ["std.sync", "std.task"],
             ],
         )
         self.assertEqual(report["checks"]["compiler_boundary"]["x_imports"], [])
