@@ -1,0 +1,221 @@
+"""Enforce the pre-1.0 L0 API budget and exercise its normal entry points."""
+
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+
+from generate_std_query_index import mask_keel_source, scan_std
+
+
+PROGRAM = """\
+import std.collections.{Vec}
+import std.mem.{Block, BufferBuilder, BudgetArenaMgr, GenPool64Mgr, SharedBuffer}
+import std.mem.frozen_version_slot.{FrozenVersionSlot}
+import std.sync.{ByteBoundedChannel, ByteChanErr, Channel, PermitErr, PermitLease, PermitPool, SyncErr}
+import std.task.{SpawnErr, TaskMgr, TaskScope, deadline, monotonic_now_ns}
+
+struct Pair {
+    first: i64,
+    second: i64,
+}
+
+fn permits() -> void {
+    let pool = PermitPool.new(2)
+    defer pool.destroy()
+    let before: i64 = monotonic_now_ns()
+    let result: Result[PermitLease, PermitErr] = pool.try_acquire(2)
+    let lease = result catch { assert_msg(false, "permit acquisition failed"); return }
+    assert_eq(lease.pool_id, builtin.lossy_to[u32](0))
+    assert(lease.acquired_mono_ns >= before)
+    assert_eq(pool.snapshot().available_permits, 0)
+    assert(match pool.try_acquire(1) {
+        Err(PermitErr.Exhausted(_)) => true,
+        _ => false,
+    })
+    assert_eq(pool.release(lease, monotonic_now_ns()) catch { -1 }, 2)
+    assert_eq(pool.snapshot().available_permits, 2)
+}
+
+fn channels() -> void {
+    let ch = Channel[Pair].new(1)
+    defer ch.destroy()
+    ch.send(Pair { first: 19, second: 23 }) catch { assert(false); return }
+    let sum = select {
+        item = recv(ch) => {
+            let pair = item catch { assert(false); return }
+            pair.first + pair.second
+        },
+        tick(0) => -1,
+    }
+    assert_eq(sum, 42)
+
+    let legacy = Channel.create(1)
+    defer legacy.destroy()
+    let sent: Result[void, SyncErr] = legacy.send(17)
+    sent catch { assert(false); return }
+    assert_eq(legacy.recv() catch { -1 }, 17)
+
+    let bytes = ByteBoundedChannel[i64].new(8)
+    defer bytes.destroy()
+    let first: Result[void, ByteChanErr] = bytes.try_send(8, 31)
+    first catch { assert(false); return }
+    assert_eq(bytes.recv() catch { -1 }, 31)
+    let second: Result[void, ByteChanErr] = bytes.send_sized(8, 42)
+    second catch { assert(false); return }
+    assert_eq(bytes.recv() catch { -1 }, 42)
+}
+
+fn memory() -> void {
+    let arena = BudgetArenaMgr.new(64)
+    defer { unsafe { arena.destroy() } }
+    let pool = GenPool64Mgr.new(8, 2)
+    defer { unsafe { pool.destroy() } }
+
+    let mut builder = BufferBuilder[i64].new(1, 8) catch { assert(false); return }
+    assert(builder.is_empty())
+    assert_eq(builder.len(), 0)
+    builder.write_next(42) catch { assert(false); return }
+    assert_eq(builder.len(), 1)
+    let block = Block[i64].new(move builder) catch { assert(false); return }
+    assert(!block.is_empty())
+    assert_eq(block.len(), 1)
+    let shared = SharedBuffer[i64].new(move block) catch { assert(false); return }
+    assert(!shared.is_empty())
+    assert_eq(shared.len(), 1)
+    assert_eq(shared.get(0) catch { -1 }, 42)
+    shared.destroy()
+
+    let slot = FrozenVersionSlot[i64].new(32, 1, 8) catch { assert(false); return }
+    defer slot.destroy()
+    assert_eq(slot.slot_id, builtin.lossy_to[u32](0))
+    let epoch = slot.publish(42, 8) catch { assert(false); return }
+    assert(epoch > 1)
+}
+
+fn main() -> i64 {
+    let primary = Vec[i64].new()
+    defer primary.destroy()
+    let legacy = Vec[i64].create()
+    defer legacy.destroy()
+    primary.push(42)
+    assert_eq(primary.len(), 1)
+    assert_eq(legacy.len(), 0)
+    let ambient: Option[i64] = deadline()
+    assert(ambient == None)
+    let manager = TaskMgr.new(1)
+    defer manager.destroy()
+    let scope = TaskScope.new(manager, 0)
+    defer scope.destroy()
+    let joined: Result[void, SpawnErr] = scope.join()
+    joined catch { return 1 }
+    permits()
+    channels()
+    memory()
+    println("stdlib pre-1.0 surface PASS")
+    return 0
+}
+"""
+
+
+class StdlibPre10HygieneTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        policy = json.loads((ROOT / "contracts/std_core_manifest.json").read_text())
+        cls.l0_sources = {
+            path: (package, exports)
+            for path, (package, exports, _) in scan_std(ROOT)[0].items()
+            if policy["packages"][".".join(path.parts[:2])]["tier"] == "core"
+        }
+
+    def test_l0_symbol_budget(self):
+        # Count names a caller can import, deduplicated across facades.
+        symbols = {
+            (package, export.name)
+            for package, exports in self.l0_sources.values()
+            for export in exports
+            if not export.owner
+        }
+        self.assertIn(("std.sync", "Channel"), symbols)
+        self.assertIn(("std.mem", "BufferBuilder"), symbols)
+        self.assertLessEqual(len(symbols), 1200)
+
+    def test_l0_signature_hygiene(self):
+        violations = []
+        for path, (_, exports) in self.l0_sources.items():
+            for export in exports:
+                signature = export.signature
+                owner = re.escape(export.owner)
+                self_result = owner and re.search(
+                    rf"->\s*\(\s*(?:Self|{owner})(?:\[[^]]*\])?\s*,\s*Result\[",
+                    signature,
+                )
+                clock_argument = re.search(
+                    r"\b\w*(?:mono(?:tonic)?|deadline|active_since_ns)\w*\s*:\s*(?:Option\[)?u64\b",
+                    signature,
+                )
+                clock_return = re.search(
+                    r"\b(?:\w*monotonic\w*|\w*now_ns|\w*raw_ns|deadline|elapsed_ns)"
+                    r"\([^)]*\)\s*->\s*(?:Option\[)?u64\b",
+                    signature,
+                )
+                if self_result or clock_argument or clock_return:
+                    violations.append(f"{path}: {signature}")
+        self.assertEqual(violations, [])
+
+    def test_l0_hides_legacy_and_native_names(self):
+        violations = []
+        native = re.compile(
+            r"(?m)^(?P<attrs>(?:[ \t]*@[^\n]*\n)*)[ \t]*"
+            r"(?:pub\s+extern\b|extern\s+pub\b|pub\s+(?:fn|type|const|struct|enum|trait)\s+__\w+)"
+        )
+        for path, (_, exports) in self.l0_sources.items():
+            source = mask_keel_source((ROOT / path).read_text())
+            violations.extend(f"{path}: {match[0].strip()}" for match in native.finditer(source)
+                              if not re.search(r"(?m)^\s*@internal\b", match["attrs"]))
+            violations.extend(f"{path}: {item.owner}.{item.name}" for item in exports
+                              if item.kind == "method" and item.name == "create")
+        self.assertEqual(violations, [])
+
+    def test_l0_primary_constructor_inventory(self):
+        factories = set()
+        primary = set()
+        for package, exports in self.l0_sources.values():
+            for item in exports:
+                if item.kind != "method":
+                    continue
+                parameters, _, returned = item.signature.partition(" -> ")
+                if re.search(r"\bself\b", parameters):
+                    continue
+                if re.match(rf"(?:Option\[|Result\[)?(?:Self|{re.escape(item.owner)})\b", returned):
+                    symbol = f"{package}.{item.owner}"
+                    factories.add(symbol)
+                    if item.name == "new":
+                        primary.add(symbol)
+        self.assertTrue({"std.sync.Channel", "std.mem.BufferBuilder"} <= primary)
+        self.assertEqual(sorted(factories - primary), [])
+
+    def test_primary_constructors_compile_and_run(self):
+        compiler = Path(os.environ.get("KOVA_BIN", ROOT / "build/kova")).resolve()
+        self.assertTrue(compiler.is_file(), f"missing compiler: {compiler}")
+        with tempfile.TemporaryDirectory(prefix="kova-stdlib-hygiene-") as directory:
+            source = Path(directory, "main.kova")
+            source.write_text(PROGRAM, encoding="utf-8")
+            env = {**os.environ, "KEEL_SOURCE_ROOT": str(ROOT),
+                   "KOVA_STD_DIR": str(ROOT / "std"), "KEEL_STD_DIR": str(ROOT / "std")}
+            result = subprocess.run([str(compiler), "run", str(source)], cwd=directory,
+                                    env=env, capture_output=True, text=True, timeout=120)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("stdlib pre-1.0 surface PASS", result.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()
