@@ -99,7 +99,7 @@ class ProgressiveLintPhase2Tests(CliTest):
     def test_cleanup_must_cover_every_exit_and_precede_try(self):
         path = self.source("""
             struct Handle { id: i64 }
-            impl Handle { fn close(move self) {} }
+            impl Handle { fn close(self) {} }
 
             fn fallible() -> Result[i64, i64] { return Err(9) }
 
@@ -184,10 +184,12 @@ class ProgressiveLintPhase2Tests(CliTest):
         path = self.source("""
             import std.sync.{Channel}
 
+            @io
             pub fn close_only() {
                 let channel = Channel[i64].create(1)
                 defer channel.close()
             }
+            @io
             pub fn destroy_after_close() {
                 let channel = Channel[i64].create(1)
                 defer channel.destroy()
