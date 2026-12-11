@@ -33,7 +33,7 @@ def run(command: list[str], *, expect_failure: bool = False) -> str:
 
 def copy_source_tree(source: Path, clone: Path, *, fast: bool) -> None:
     # The prebuilt backend configuration only needs the Stage-1 project inputs.
-    fast_roots = {"CMakeLists.txt", "cmake", "compiler", "core", "runtime", "std", "x"}
+    fast_roots = {"CMakeLists.txt", "cmake", "compiler", "contracts", "core", "runtime", "scripts", "std", "x"}
 
     def ignored(directory: str, names: list[str]) -> set[str]:
         excluded = {".git", ".cache", "__pycache__"}
