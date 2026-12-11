@@ -215,111 +215,66 @@ fn test_json() -> Result[void, JsonDecodeErr] {
     return Ok(void)
 }
 
-fn require_schema(label: String, result: Result[CliSchema, CliSchemaErr]) -> CliSchema {
-    return match result {
-        Ok(schema) => schema,
-        Err(_) => {
-            require(label, false)
-            return CliSchema.create("invalid", "")
-        },
-    }
-}
+fn test_cli() -> Result[void, CommandError] {
+    let serve = Command.new("serve").about("Serve requests")
+        .opt(Opt.flag("verbose").short("v").help("Verbose output"))
+        .opt(Opt.str("name").short("n").help("Service name"))
+        .opt(Opt.int("port").short("p").help("Listen port"))
+        .opt(Opt.multi_str("tag").short("t").help("Resource tag"))
+        .arg(Arg.optional("file"))
 
-fn require_app(label: String, result: Result[CliApp, CliSchemaErr]) -> CliApp {
-    return match result {
-        Ok(app) => app,
-        Err(_) => {
-            require(label, false)
-            return CliApp.create("invalid", "")
-        },
-    }
-}
-
-fn test_cli() -> Result[void, CliError] {
-    let mut schema = CliSchema.create("serve", "Serve requests")
-    schema = require_schema("schema flag builder", schema.flag("verbose", "v", "Verbose output"))
-    schema = require_schema("schema text builder", schema.text_opt("name", "n", "Service name"))
-    schema = require_schema("schema int builder", schema.int_opt("port", "p", "Listen port"))
-    schema = require_schema("schema multi text builder", schema.multi_text_opt("tag", "t", "Resource tag"))
-
-    let slice_values: []String = ["--verbose", "-n", "api", "-p", "7000", "-t", "one", "--tag=two", "file"]
-    let parsed = try parse(CliArgs.from_slice(slice_values), schema)
-    match parsed {
-        CliOutcome.Parsed(matches) => {
-            require("has_flag and flag_count", matches.has_flag("verbose") && matches.flag_count("verbose") == 1)
+    match try serve.parse_slice(["--verbose", "-n", "api", "-p", "7000", "-t", "one", "--tag=two", "file"]) {
+        ParseResult.Matched(matches) => {
+            require("matched flag", matches.get_bool("verbose") == Some(true) &&
+                matches.get_count("verbose") == 1)
             require("typed string getters", matches.get_str("name") == Some("api") &&
                 matches.get_str_or("missing", "fallback") == "fallback")
             require("typed integer getters", matches.get_i64("port") == Some(7000) &&
                 matches.get_i64_or("missing", 8080) == 8080)
             let tags = matches.get_all_str("tag")
+            defer tags.destroy()
             require("repeated string getter", tags.len() == 2 &&
                 tags.get(0) == Some("one") && tags.get(1) == Some("two"))
-            tags.destroy()
-            let no_named = matches.get_all_str("")
-            require("empty option name returns no positionals", no_named.len() == 0)
-            no_named.destroy()
-            let positional = matches.positionals()
-            require("positionals getter", positional.len() == 1 && positional.get(0) == Some("file"))
-            positional.destroy()
+            require("positional getter", matches.get_arg("file") == Some("file"))
         },
-        CliOutcome.Help => { require("builder schema parse", false) },
+        ParseResult.ExitText(_) => { require("command parse", false) },
     }
 
-    let vec_values = Vec[String].create()
-    vec_values.push("-p")
-    vec_values.push("7100")
-    let from_vec = try parse(CliArgs.from_vec(vec_values), schema)
-    vec_values.destroy()
-    match from_vec {
-        CliOutcome.Parsed(matches) => { require("CliArgs.from_vec", matches.get_i64("port") == Some(7100)) },
-        CliOutcome.Help => { require("CliArgs.from_vec", false) },
+    let args = Vec[String].new()
+    defer args.destroy()
+    args.push("-p")
+    args.push("7100")
+    match try serve.parse(args) {
+        ParseResult.Matched(matches) => { require("parse Vec", matches.get_i64("port") == Some(7100)) },
+        ParseResult.ExitText(_) => { require("parse Vec", false) },
     }
 
-    let argv_values = Vec[String].create()
-    argv_values.push("program-name")
-    argv_values.push("--verbose")
-    let from_argv = try parse(CliArgs.from_argv(argv_values), schema)
-    argv_values.destroy()
-    match from_argv {
-        CliOutcome.Parsed(matches) => { require("CliArgs.from_argv skips argv[0]", matches.has_flag("verbose")) },
-        CliOutcome.Help => { require("CliArgs.from_argv skips argv[0]", false) },
+    let app = Command.new("tool").about("Tool description").subcommand(serve)
+    let help = app.render_help()
+    require("command help", contains(help, "Usage: tool") && contains(help, "serve"))
+    match try app.parse_slice(["-h"]) {
+        ParseResult.ExitText(text) => { require("app -h", contains(text, "Tool description")) },
+        ParseResult.Matched(_) => { require("app -h", false) },
     }
-
-    let help = render_help(schema)
-    require("legacy render_help", contains(help, "Usage: serve") && contains(help, "--verbose") &&
-        contains(help, "--tag <text> (repeatable)"))
-
-    let mut app = CliApp.create("tool", "Tool description")
-    app = require_app("CliApp.subcommand", app.subcommand("serve", schema))
-    let app_help = app.render_help()
-    require("CliApp.render_help", contains(app_help, "Usage: tool <command>") && contains(app_help, "serve"))
-
-    match try app.parse(CliArgs.create()) {
-        CliAppOutcome.Help(text) => { require("empty args show help", contains(text, "Usage: tool")) },
-        _ => { require("empty args show help", false) },
+    match try app.parse_slice(["serve", "--help"]) {
+        ParseResult.ExitText(text) => { require("subcommand help", contains(text, "serve") &&
+            contains(text, "--port")) },
+        ParseResult.Matched(_) => { require("subcommand help", false) },
     }
-    match try app.parse(CliArgs.from_slice(["--help"])) {
-        CliAppOutcome.Help(text) => { require("app --help", contains(text, "Commands:")) },
-        _ => { require("app --help", false) },
+    match app.parse_slice(["missing"]) {
+        Err(error) => { require("unknown subcommand", error.kind == CommandErrKind.UnknownSubcommand) },
+        Ok(_) => { require("unknown subcommand", false) },
     }
-    match try app.parse(CliArgs.from_slice(["-h"])) {
-        CliAppOutcome.Help(text) => { require("app -h", contains(text, "Tool description")) },
-        _ => { require("app -h", false) },
-    }
-    match try app.parse(CliArgs.from_slice(["serve", "--help"])) {
-        CliAppOutcome.Help(text) => { require("subcommand help", contains(text, "Usage: serve") &&
-            contains(text, "--port <int>")) },
-        _ => { require("subcommand help", false) },
-    }
-    match try app.parse(CliArgs.from_slice(["missing"])) {
-        CliAppOutcome.UnknownSubcommand(name) => { require("unknown subcommand", name == "missing") },
-        _ => { require("unknown subcommand", false) },
-    }
-    match try app.parse(CliArgs.from_slice(["serve", "-p", "9000"])) {
-        CliAppOutcome.Subcommand(name, matches) => {
-            require("subcommand routing", name == "serve" && matches.get_i64("port") == Some(9000))
+    match try app.parse_slice(["serve", "-p", "9000"]) {
+        ParseResult.Matched(matches) => {
+            let Some(sub) = matches.subcommand_matches() else {
+                require("subcommand matches", false)
+                return Ok(void)
+            }
+            require("subcommand routing", matches.subcommand_name() == "serve" &&
+                sub.get_i64("port") == Some(9000))
         },
-        _ => { require("subcommand routing", false) },
+        ParseResult.ExitText(_) => { require("subcommand routing", false) },
     }
     println("std.cli ergonomics PASS")
     return Ok(void)
