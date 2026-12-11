@@ -1204,8 +1204,6 @@ verify_v05_breaking_syntax() {
     verify check "$fixtures/v05_neg_bind_escape_e0707.kova" 1 E0707
     verify check "$fixtures/v05_neg_bind_unique_target_e0935.kova" 1 E0935
     verify check "$fixtures/v05_neg_view_struct_retired_e0936.kova" 1 E0936
-    verify check "$fixtures/v05_neg_freeze_pool_island_e0944.kova" 1 E0944
-    verify check "$fixtures/v05_neg_adopt_mismatched_mgr_e0944.kova" 1 E0944
     verify check "$fixtures/v05_neg_any_bit_pattern_bool_e0946.kova" 1 E0946
     verify check "$fixtures/v05_neg_lossy_as_cast_e0973.kova" 1 E0973
     verify check "$fixtures/v05_neg_bind_mut_forbidden_e0995.kova" 1 E0995

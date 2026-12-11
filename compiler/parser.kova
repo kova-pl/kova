@@ -2566,10 +2566,12 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
     let frozen_island = declaration_in_package(st, owner, "std.mem", "FrozenIsland")
     let cell = declaration_in_package(st, owner, "std.mem", "UnsafeCell")
     if mut_island || frozen_island || cell {
-        let facts = frontend_hir_type_facts(st, ivec_get(aggregate_arguments(st, owner), 0))
+        let root = ivec_get(aggregate_arguments(st, owner), 0)
+        let facts = frontend_hir_type_facts(st, root)
         let activation = str_eq(name, "with_mut") || str_eq(name, "with_ref")
         if (facts & HIR_MODAL_ERROR) != 0 &&
-            ((mut_island && (str_eq(name, "create") || activation)) ||
+            ((mut_island && (str_eq(name, "create_with_mgr") || str_eq(name, "try_create_with_mgr") ||
+             str_eq(name, "create_with_budget") || str_eq(name, "try_create_with_budget") || activation)) ||
              (cell && (str_eq(name, "create") || str_eq(name, "set")))) {
             report_error_at(st, pos, "E0907", "AnyError cannot be stored in an arena allocation")
         }
@@ -2583,8 +2585,9 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
             if str_eq(name, "import") || (str_eq(name, "adopt") && modal_package(st, pos)) {
                 return parse_island_transfer(st, pos, receiver_ty, receiver, str_eq(name, "adopt"))
             }
-            if str_eq(name, "root") || (mut_island && (str_eq(name, "set_root") || str_eq(name, "import_frozen"))) {
-                if !hir_modal_type_can_cross(facts) || (facts & HIR_MODAL_BUFFER) != 0 {
+            if str_eq(name, "root") || (mut_island && (str_eq(name, "set_root") || str_eq(name, "import_frozen") || str_eq(name, "adopt"))) {
+                if !hir_modal_type_can_cross(facts) || type_is_unique(st, root) ||
+                    (facts & (HIR_MODAL_BUFFER | HIR_MODAL_ERROR)) != 0 {
                     report_error_at(st, pos, "E0905", "island root snapshots require ModeCrossing without island-owned buffers")
                 }
             }
@@ -6149,17 +6152,7 @@ fn parse_island_freeze(st: CompilerState, pos: i64) -> String {
     let source = get_last_ty(st)
     let _close = expect_kind(st, TOK_RPAREN, "`)` after freeze operand")
     if !declaration_in_package(st, source, "std.mem", "MutIsland") {
-        report_error_at(st, source_pos, "E0902", "freeze requires a MutIsland[Root, Mgr]")
-    } else {
-        let island_args = aggregate_arguments(st, source)
-        if ivec_len(island_args) > 1 {
-            let mgr_name = aggregate_base_name(st, ivec_get(island_args, 1))
-            if str_eq(mgr_name, "PoolMgr") || str_eq(mgr_name, "GenPool64Mgr") {
-                report_error_at(st, source_pos, "E0944",
-                    "[HIR_MEM_MODALITY_MATRIX] cannot bulk-freeze slot-reclaimable `MutIsland[Root, " +
-                    mgr_name + "]`; repair: back freezable object graphs with `ArenaMgr`, `QuotaArenaMgr`, or `BudgetArenaMgr`")
-            }
-        }
+        report_error_at(st, source_pos, "E0902", "freeze requires a MutIsland[Root]")
     }
     if error_count(st) != start_errors {
         set_last_ty(st, -1)
@@ -6197,21 +6190,6 @@ fn parse_island_transfer(st: CompilerState, pos: i64, destination: i64, receiver
     let expected = if adopt { "MutIsland" } else { "FrozenIsland" }
     if !declaration_in_package(st, source, "std.mem", expected) {
         report_error_at(st, source_pos, "E0908", "island transfer requires a " + expected)
-    } else if adopt {
-        let dst_args = aggregate_arguments(st, destination)
-        let src_args = aggregate_arguments(st, source)
-        if ivec_len(dst_args) > 1 && ivec_len(src_args) > 1 {
-            let dst_mgr = ivec_get(dst_args, 1)
-            let src_mgr = ivec_get(src_args, 1)
-            let dst_name = aggregate_base_name(st, dst_mgr)
-            let src_name = aggregate_base_name(st, src_mgr)
-            if dst_mgr != src_mgr || str_eq(dst_name, "PoolMgr") || str_eq(dst_name, "GenPool64Mgr") ||
-                str_eq(src_name, "PoolMgr") || str_eq(src_name, "GenPool64Mgr") {
-                report_error_at(st, source_pos, "E0944",
-                    "[HIR_MEM_MODALITY_MATRIX] cannot bulk-adopt `MutIsland[_, " + src_name +
-                    "]` into `MutIsland[_, " + dst_name + "]`; repair: both islands must share the same arena-family manager modality")
-            }
-        }
     }
     if !adopt && (explicit_move(st, source_pos) || operand_binding(st, source_value, false) < 0) {
         report_error_at(st, source_pos, "E0908", "import requires a borrowed frozen island binding")

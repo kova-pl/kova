@@ -109,7 +109,7 @@ class TestV050BreakingCompilerSyntaxUpgrade(unittest.TestCase):
                         f"legacy @view struct declaration still present in {rel}",
                     )
 
-    def test_zero_one_arg_mut_island_across_entire_repo(self) -> None:
+    def test_single_arg_mut_island_across_entire_repo(self) -> None:
         for tree in ("compiler", "std", "rt", "x", "examples", "tests"):
             for p in sorted((ROOT / tree).rglob("*.kova")):
                 rel = p.relative_to(ROOT).as_posix()
@@ -134,8 +134,8 @@ class TestV050BreakingCompilerSyntaxUpgrade(unittest.TestCase):
                             j += 1
                         self.assertEqual(
                             top_commas,
-                            1,
-                            f"1-arg MutIsland[...] still present at {rel}:{idx}: {line.strip()}",
+                            0,
+                            f"Manager argument to MutIsland[...] still present at {rel}:{idx}: {line.strip()}",
                         )
                         pos = j
 
@@ -147,10 +147,9 @@ class TestV050BreakingCompilerSyntaxUpgrade(unittest.TestCase):
         self.assertIn("[HIR_VOM_MUTABLE_BIND_FORBIDDEN]", parser_src)
         self.assertIn('"E0930"', parser_src)
         self.assertIn('"E0935"', parser_src)
-        self.assertIn("cannot bulk-adopt `MutIsland", parser_src)
         self.assertIn("if ty < first_aggregate_type() && !type_reaches(st, ty, 3, 0)", prs_src)
 
-    def test_breaking_unified_mut_island_root_mgr_aligned_blocks_and_evacuate(self) -> None:
+    def test_breaking_single_root_mut_island_aligned_blocks_and_evacuate(self) -> None:
         mem_src = (ROOT / "std/mem/mem.kova").read_text(encoding="utf-8")
         blocks_src = (ROOT / "std/mem/blocks.kova").read_text(encoding="utf-8")
         swap_src = (ROOT / "std/collections/cmap/swap_box.kova").read_text(encoding="utf-8")
@@ -158,13 +157,12 @@ class TestV050BreakingCompilerSyntaxUpgrade(unittest.TestCase):
         syms_src = (ROOT / "compiler/state_symbols.kova").read_text(encoding="utf-8")
         hir_fe = (ROOT / "compiler/hir_frontend.kova").read_text(encoding="utf-8")
 
-        self.assertIn("pub struct MutIsland[Root, Mgr]", mem_src)
-        self.assertNotIn("pub struct MutIsland[Root] {", mem_src)
-        self.assertIn("pub type ArenaIsland[Root] = MutIsland[Root, ArenaMgr]", mem_src)
+        self.assertIn("pub struct MutIsland[Root] {", mem_src)
+        self.assertIn("pub type ArenaIsland[Root] = MutIsland[Root]", mem_src)
         self.assertIn("pub struct BudgetArenaMgr", mem_src)
         self.assertIn("pub struct GenPool64Mgr", mem_src)
         self.assertIn("pub fn __block_slab_create(", mem_src)
-        self.assertIn("MutIsland[T, ArenaMgr].create_with_budget(", swap_src)
+        self.assertIn("MutIsland[T].create_with_budget(", swap_src)
         self.assertIn("pub struct BufferBuilder[T]", blocks_src)
         self.assertIn("pub struct Block[T]", blocks_src)
         self.assertIn("pub struct SharedBuffer[T]", blocks_src)
@@ -220,8 +218,6 @@ class TestV050BreakingCompilerSyntaxUpgrade(unittest.TestCase):
             "v05_neg_bind_escape_e0707.kova",
             "v05_neg_bind_unique_target_e0935.kova",
             "v05_neg_view_struct_retired_e0936.kova",
-            "v05_neg_freeze_pool_island_e0944.kova",
-            "v05_neg_adopt_mismatched_mgr_e0944.kova",
             "v05_neg_any_bit_pattern_bool_e0946.kova",
             "v05_neg_lossy_as_cast_e0973.kova",
             "v05_neg_bind_mut_forbidden_e0995.kova",

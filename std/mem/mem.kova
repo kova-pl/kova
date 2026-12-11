@@ -172,6 +172,8 @@ extern "C" fn keel_island_create(budget: i64) -> *mut void
 extern "C" fn keel_island_root_fits_budget(budget: i64, size: usize, align: usize) -> bool
 extern "C" fn keel_island_set_root(handle: *mut void, root: *mut void) -> void
 extern "C" fn keel_chunk_mgr_alloc_aligned(handle: *mut void, size: usize, align: usize) -> *mut void
+extern "C" fn keel_island_get_manager(handle: *mut void) -> *mut void
+extern "C" fn keel_island_try_thaw(handle: *mut void) -> bool
 extern "C" fn keel_island_get_root(handle: *mut void) -> *mut void
 extern "C" fn keel_island_pin_mut(handle: *mut void, fiber: u64) -> void
 extern "C" fn keel_island_unpin_mut(handle: *mut void, fiber: u64) -> void
@@ -215,15 +217,7 @@ pub trait IslandManager {
     fn island_budget(self) -> i64
 }
 
-// Prefixes of keel_island_t and keel_chunk_mgr_t in rt_mem.h. The compiler
-// reads the same island manager field when it enters an ArenaMgr activation.
-@repr(.c)
-struct IslandHeader {
-    mode: i32,
-    id: u64,
-    manager: *mut void,
-}
-
+// Prefix of keel_chunk_mgr_t in rt_mem.h.
 @repr(.c)
 struct IslandArenaHeader {
     chunk: usize,
@@ -257,39 +251,39 @@ impl IslandManager for ArenaMgr {
 }
 
 @unique
-pub struct MutIsland[Root, Mgr] {
+pub struct MutIsland[Root] {
     handle: *mut void,
     mgr_handle: i64,
 }
 
-pub type ArenaIsland[Root] = MutIsland[Root, ArenaMgr]
+pub type ArenaIsland[Root] = MutIsland[Root]
 
 @unique
 pub struct FrozenIsland[Root] {
     handle: *mut void,
 }
 
-impl[Root, Mgr: IslandManager] MutIsland[Root, Mgr] {
+impl[Root] MutIsland[Root] {
     /// Creates an island with the manager's configured limit. The caller owns
     /// the manager and remains responsible for destroying it.
-    pub fn create(mgr: Mgr, value: Root) -> MutIsland[Root, Mgr] {
-        return MutIsland[Root, Mgr].create_with_budget(mgr.island_budget(), value)
+    pub fn create_with_mgr[Mgr: IslandManager](mgr: Mgr, value: Root) -> MutIsland[Root] {
+        return MutIsland[Root].create_with_budget(mgr.island_budget(), value)
     }
 
     /// The caller owns the manager on both success and failure.
-    pub fn try_create(mgr: Mgr, value: Root) -> Result[MutIsland[Root, Mgr], IslandCreateErr] {
-        return MutIsland[Root, Mgr].try_create_with_budget(mgr.island_budget(), value)
+    pub fn try_create_with_mgr[Mgr: IslandManager](mgr: Mgr, value: Root) -> Result[MutIsland[Root], IslandCreateErr] {
+        return MutIsland[Root].try_create_with_budget(mgr.island_budget(), value)
     }
 
     /// Creates an island directly from a byte budget.
-    pub fn create_with_budget(budget: i64, value: Root) -> MutIsland[Root, Mgr] {
-        return MutIsland[Root, Mgr].try_create_with_budget(budget, value) catch {
+    pub fn create_with_budget(budget: i64, value: Root) -> MutIsland[Root] {
+        return MutIsland[Root].try_create_with_budget(budget, value) catch {
             assert_msg(false, "island root allocation failed")
-            MutIsland[Root, Mgr] { handle: unsafe { ptr.from_addr[*mut void](0) }, mgr_handle: 0 }
+            MutIsland[Root] { handle: unsafe { ptr.from_addr[*mut void](0) }, mgr_handle: 0 }
         }
     }
 
-    pub fn try_create_with_budget(budget: i64, value: Root) -> Result[MutIsland[Root, Mgr], IslandCreateErr] {
+    pub fn try_create_with_budget(budget: i64, value: Root) -> Result[MutIsland[Root], IslandCreateErr] {
         let align = builtin.lossy_to[usize](alignof[Root]())
         let size = builtin.lossy_to[usize](sizeof[Root]())
         if !unsafe { keel_island_root_fits_budget(budget, size, align) } {
@@ -299,7 +293,7 @@ impl[Root, Mgr: IslandManager] MutIsland[Root, Mgr] {
         let handle = unsafe { keel_island_create(budget) }
         let address = builtin.lossy_to[i64](builtin.addr(handle))
         if address == 0 { return Err(IslandCreateErr.OutOfMemory) }
-        let manager = unsafe { ptr_load[IslandHeader](address, 0) }.manager
+        let manager = unsafe { keel_island_get_manager(handle) }
         let allocation = unsafe { keel_chunk_mgr_alloc_aligned(manager, size, align) }
         if builtin.addr(allocation) == 0 {
             unsafe { keel_island_destroy(handle) }
@@ -310,11 +304,9 @@ impl[Root, Mgr: IslandManager] MutIsland[Root, Mgr] {
             keel_island_set_root(handle, allocation)
             *pointer = value
         }
-        return Ok(MutIsland[Root, Mgr] { handle: handle, mgr_handle: builtin.lossy_to[i64](builtin.addr(manager)) })
+        return Ok(MutIsland[Root] { handle: handle, mgr_handle: builtin.lossy_to[i64](builtin.addr(manager)) })
     }
-}
 
-impl[Root, Mgr] MutIsland[Root, Mgr] {
     pub fn backing_stats(self) -> IslandBackingStats {
         return island_backing_stats(self.mgr_handle)
     }
@@ -348,7 +340,7 @@ impl[Root, Mgr] MutIsland[Root, Mgr] {
         return unsafe { *pointer }
     }
 
-    pub fn adopt(self, move child: MutIsland[Root, Mgr]) -> Root {
+    pub fn adopt(self, move child: MutIsland[Root]) -> Root {
         let MutIsland { handle: handle, mgr_handle: _mh } = move child
         let pointer = unsafe { builtin.ptr_cast[*mut Root](keel_island_adopt(self.handle, handle)) }
         return unsafe { *pointer }
@@ -361,14 +353,20 @@ impl[Root, Mgr] MutIsland[Root, Mgr] {
 
 impl[Root] FrozenIsland[Root] {
     pub fn backing_stats(self) -> IslandBackingStats {
-        let address = builtin.lossy_to[i64](builtin.addr(self.handle))
-        let manager = unsafe { ptr_load[IslandHeader](address, 0) }.manager
+        let manager = unsafe { keel_island_get_manager(self.handle) }
         return island_backing_stats(builtin.lossy_to[i64](builtin.addr(manager)))
     }
 
     pub fn root(self) -> Root {
         let pointer = unsafe { builtin.ptr_cast[*mut Root](keel_island_get_root(self.handle)) }
         return unsafe { *pointer }
+    }
+
+    pub fn try_thaw(move self) -> Result[MutIsland[Root], FrozenIsland[Root]] {
+        if !unsafe { keel_island_try_thaw(self.handle) } { return Err(move self) }
+        let FrozenIsland { handle: handle } = move self
+        let manager = unsafe { keel_island_get_manager(handle) }
+        return Ok(MutIsland[Root] { handle: handle, mgr_handle: builtin.lossy_to[i64](builtin.addr(manager)) })
     }
 
     pub fn retain(self) -> FrozenIsland[Root] {
@@ -787,7 +785,7 @@ struct BudgetArenaState {
     retained_shared_bytes: i64,
 }
 
-// Hierarchical budget-enforcing arena manager usable in `with (mem: mgr)` and `MutIsland[Root, BudgetArenaMgr]`.
+// Hierarchical budget-enforcing arena manager usable in `with (mem: mgr)` or as an island budget source.
 pub struct BudgetArenaMgr {
     state: OpaqueHandle[BudgetArenaState],
 }
@@ -930,7 +928,6 @@ fn gen_pool64_exhausted() -> i64 {
 }
 
 // 64B-aligned generational slot pool lifting PoolMgr's 16B cap.
-// Compiler rejects `freeze(move island)` on `MutIsland[Root, GenPool64Mgr]` with `E0944`.
 pub struct GenPool64Mgr {
     state: OpaqueHandle[GenPool64State],
 }
