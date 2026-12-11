@@ -18,6 +18,9 @@ fn in_range(x: i64) -> bool { return x >= 0 && x < 100 }
 @requires(in_range(x))
 @ensures(result > old(x))
 pub fn increment(x: i64) -> i64 {
+    let mut cursor = 0
+    @loop_invariant(cursor >= 0 && cursor <= x)
+    while cursor < x { cursor += 1 }
     return BODY
 }
 """
@@ -36,7 +39,7 @@ def main(compiler):
 
     with tempfile.TemporaryDirectory(prefix="keel-verify-test-") as directory:
         scratch = Path(directory)
-        for body, status, verdict in (("x + 1", 0, "PROVED"), ("x", 1, "REFUTED")):
+        for body, status, verdict in (("cursor + 1", 0, "PROVED"), ("cursor", 1, "REFUTED")):
             source = scratch / f"{verdict.lower()}.kova"
             receipt = scratch / f"{verdict.lower()}.json"
             source.write_text(CONTRACT.replace("BODY", body), encoding="utf-8")
