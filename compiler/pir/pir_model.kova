@@ -1,0 +1,195 @@
+package stage1.pir.pir_model
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.mem.{malloc, free}
+
+pub const PIR_NONE: u32 = 0xffffffff
+pub const PIR_SYMBOL: u32 = 1
+pub const PIR_TYPE: u32 = 2
+pub const PIR_LITERAL: u32 = 3
+pub const PIR_VALUE: u32 = 4
+
+pub enum PirError {
+    InvalidRecord,
+    TooLarge,
+    OutOfMemory,
+    BadMagic,
+    UnsupportedVersion,
+    InvalidLayout,
+    ChecksumMismatch,
+    BodyHashMismatch,
+}
+
+// One-based line and byte column. file_id indexes PirModule.files.
+@repr(.c)
+pub struct PirSpan8 {
+    pub line: u32,
+    pub column: u16,
+    pub file_id: u16,
+}
+
+// Symbol, type and literal operands name a byte range (lo, hi) in content.
+// Symbol/type content is the producer's canonical identity including any
+// relevant ABI/layout. Literal content is the canonical value bit pattern
+// of type_id. A Value uses lo as a function-local SSA id and hi = 0.
+// type_id indexes a Type operand. A Type itself has type_id = PIR_NONE.
+@repr(.c)
+pub struct PirOperand {
+    pub kind: u32,
+    pub type_id: u32,
+    pub lo: u32,
+    pub hi: u32,
+}
+
+// Opcode fields are specified in pir_grammar. span_id and scope_id are
+// pod-local or PIR_NONE. result_id is a pod-local SSA id or PIR_NONE.
+@repr(.c)
+pub struct PirInst {
+    pub opcode: u16,
+    pub flags: u16,
+    pub result_id: u32,
+    pub type_id: u32,
+    pub op0: u32,
+    pub op1: u32,
+    pub op2: u32,
+    pub span_id: u32,
+    pub scope_id: u32,
+}
+
+@repr(.c)
+pub struct PirEdge {
+    pub from_block: u32,
+    pub to_block: u32,
+}
+
+// References are pod-local. Parents precede their children. PIR_NONE
+// denotes the absence of either a parent or a source span.
+@repr(.c)
+pub struct PirScope {
+    pub parent_id: u32,
+    pub span_id: u32,
+}
+
+// File path bytes in PirModule.content.
+@repr(.c)
+pub struct PirFile {
+    pub start: u32,
+    pub len: u32,
+}
+
+@repr(.c)
+pub struct PirDigest {
+    pub word0: u64,
+    pub word1: u64,
+    pub word2: u64,
+    pub word3: u64,
+}
+
+@repr(.c)
+pub struct PirPod {
+    pub symbol_id: u32,
+    pub signature_id: u32,
+    pub insts_start: u32,
+    pub insts_len: u32,
+    pub spans_start: u32,
+    pub spans_len: u32,
+    pub edges_start: u32,
+    pub edges_len: u32,
+    pub scopes_start: u32,
+    pub scopes_len: u32,
+    // The declaration span supplies DW_AT_decl_line independently of the
+    // instruction spans used for .debug_line.
+    pub decl_span_id: u32,
+    pub scope_id: u32,
+    pub effect_mask: u64,
+    pub body_blake3: PirDigest,
+}
+
+// Typed access to the contiguous pools owned by PirModule.
+pub struct PirPools {
+    pub pods: Vec[PirPod],
+    pub insts: Vec[PirInst],
+    pub operands: Vec[PirOperand],
+    pub spans: Vec[PirSpan8],
+    pub edges: Vec[PirEdge],
+    pub scopes: Vec[PirScope],
+    pub extra_u32_pool: Vec[u32],
+    pub files: Vec[PirFile],
+    pub content: Bytes,
+}
+
+// A fixed-width owner handle. Copies alias the pools; destroy once, after
+// all pool accesses. Only the pool records are part of the wire format.
+@repr(.c)
+pub struct PirModule {
+    storage: i64,
+}
+
+impl PirModule {
+    pub fn create() -> Result[PirModule, PirError] {
+        let content = Bytes.create() catch { return Err(PirError.OutOfMemory) }
+        let storage = unsafe { malloc(sizeof[PirPools]()) }
+        if storage == 0 {
+            content.destroy()
+            return Err(PirError.OutOfMemory)
+        }
+        let pools = PirPools {
+            pods: Vec[PirPod].new(), insts: Vec[PirInst].new(),
+            operands: Vec[PirOperand].new(), spans: Vec[PirSpan8].new(),
+            edges: Vec[PirEdge].new(), scopes: Vec[PirScope].new(),
+            extra_u32_pool: Vec[u32].new(), files: Vec[PirFile].new(),
+            content: content,
+        }
+        unsafe { ptr_store[PirPools](storage, 0, pools) }
+        return Ok(PirModule { storage: storage })
+    }
+
+    pub fn pools(self) -> PirPools {
+        return unsafe { ptr_load[PirPools](self.storage, 0) }
+    }
+
+    pub fn destroy(self) {
+        self.pools().destroy()
+        unsafe { free(self.storage) }
+    }
+}
+
+impl PirPools {
+    fn destroy(self) {
+        let pods = self.pods
+        let insts = self.insts
+        let operands = self.operands
+        let spans = self.spans
+        let edges = self.edges
+        let scopes = self.scopes
+        let extra_u32_pool = self.extra_u32_pool
+        let files = self.files
+        let content = self.content
+        pods.destroy()
+        insts.destroy()
+        operands.destroy()
+        spans.destroy()
+        edges.destroy()
+        scopes.destroy()
+        extra_u32_pool.destroy()
+        files.destroy()
+        content.destroy()
+    }
+}
+
+pub fn pir_empty_digest() -> PirDigest {
+    return PirDigest { word0: 0, word1: 0, word2: 0, word3: 0 }
+}
+
+pub fn pir_digest_eq(a: PirDigest, b: PirDigest) -> bool {
+    return a.word0 == b.word0 && a.word1 == b.word1 && a.word2 == b.word2 && a.word3 == b.word3
+}
+
+pub fn pir_index(id: u32, count: i64) -> bool {
+    return id != PIR_NONE && builtin.to[i64](id) < count
+}
+
+pub fn pir_range(start: u32, len: u32, count: i64) -> bool {
+    return builtin.to[i64](start) + builtin.to[i64](len) <= count
+}

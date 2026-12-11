@@ -1,0 +1,90 @@
+package stage1.pir.pir_hash
+
+import std.bytes.{Bytes}
+import pir_model.{PirModule, PirPools, PirPod, PirDigest, PirError, PIR_NONE, PIR_TYPE, PIR_VALUE}
+import pir_bytes.{pir_append_word, pir_append_u32, pir_append_range, pir_blake3}
+import pir_grammar.{PirSlot, PirExtra, pir_grammar, pir_extra_slot}
+import pir_validate.{pir_validate_pools, pir_validate_pod}
+
+fn append_content(out: Bytes, pools: PirPools, start: u32, len: u32) -> Result[void, PirError] {
+    try pir_append_u32(out, len)
+    return pir_append_range(out, pools.content, builtin.to[i64](start), builtin.to[i64](len))
+}
+
+fn append_operand(out: Bytes, pools: PirPools, id: u32) -> Result[void, PirError] {
+    if id == PIR_NONE { return pir_append_u32(out, PIR_NONE) }
+    let operand = pools.operands.index_get(builtin.to[i64](id))
+    try pir_append_u32(out, operand.kind)
+    if operand.kind != PIR_TYPE {
+        let ty = pools.operands.index_get(builtin.to[i64](operand.type_id))
+        try append_content(out, pools, ty.lo, ty.hi)
+    }
+    if operand.kind == PIR_VALUE { return pir_append_u32(out, operand.lo) }
+    return append_content(out, pools, operand.lo, operand.hi)
+}
+
+fn append_slot(out: Bytes, pools: PirPools, id: u32, slot: PirSlot) -> Result[void, PirError] {
+    return match slot {
+        PirSlot.Zero => Ok(void),
+        PirSlot.Ordinal => pir_append_u32(out, id),
+        PirSlot.Block => pir_append_u32(out, id),
+        _ => append_operand(out, pools, id),
+    }
+}
+
+// Hash v1 consumes a domain tag, signature, effects, ordered instructions,
+// and ordered CFG edges. Opcodes and counts frame the stream. Each pool
+// reference expands to its operand tag, type bytes and value bytes (or SSA
+// id). Byte strings are length-prefixed. Only pod-local SSA ids and block
+// labels enter the stream as ids. Source metadata never enters the stream.
+// The caller must have validated the pools and this pod first.
+pub fn pir_hash_validated_body(pools: PirPools, pod: PirPod) -> Result[PirDigest, PirError] {
+    let out = Bytes.create() catch { return Err(PirError.OutOfMemory) }
+    defer out.destroy()
+    out.append_str("kova.pir.body.v1") catch { return Err(PirError.OutOfMemory) }
+    try append_operand(out, pools, pod.signature_id)
+    try pir_append_word(out, pod.effect_mask, 8)
+    try pir_append_u32(out, pod.insts_len)
+    let inst_start = builtin.to[i64](pod.insts_start)
+    let mut i = 0
+    while i < builtin.to[i64](pod.insts_len) {
+        let inst = pools.insts.index_get(inst_start + i)
+        let grammar = try pir_grammar(inst.opcode)
+        try pir_append_word(out, builtin.to[u64](inst.opcode), 2)
+        try pir_append_word(out, builtin.to[u64](inst.flags), 2)
+        try pir_append_u32(out, inst.result_id)
+        try append_operand(out, pools, inst.type_id)
+        if grammar.extra == PirExtra.None {
+            try append_slot(out, pools, inst.op0, grammar.op0)
+            try append_slot(out, pools, inst.op1, grammar.op1)
+            try append_slot(out, pools, inst.op2, grammar.op2)
+        } else {
+            try pir_append_u32(out, inst.op1)
+            let start = builtin.to[i64](inst.op0)
+            let mut j = 0
+            while j < builtin.to[i64](inst.op1) {
+                try append_slot(out, pools, pools.extra_u32_pool.index_get(start + j), pir_extra_slot(grammar.extra, j))
+                j += 1
+            }
+        }
+        i += 1
+    }
+
+    try pir_append_u32(out, pod.edges_len)
+    let edge_start = builtin.to[i64](pod.edges_start)
+    i = 0
+    while i < builtin.to[i64](pod.edges_len) {
+        let edge = pools.edges.index_get(edge_start + i)
+        try pir_append_u32(out, edge.from_block)
+        try pir_append_u32(out, edge.to_block)
+        i += 1
+    }
+    return pir_blake3(out)
+}
+
+pub fn pir_body_blake3(module: PirModule, pod: PirPod) -> Result[PirDigest, PirError] {
+    let pools = module.pools()
+    try pir_validate_pools(pools)
+    try pir_validate_pod(pools, pod)
+    return pir_hash_validated_body(pools, pod)
+}
