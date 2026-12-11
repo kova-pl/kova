@@ -2095,9 +2095,39 @@ int64_t keel_fs_os_cache_publish(int64_t fs, const char* path, const char* diges
             result = osfs_error(GetLastError());
     }
     if (result == KEEL_IO_OK) result = osfs_flush(file);
-    if (result == KEEL_IO_OK)
-        result = osfs_replace(target.root, file, target.parent, NULL, NULL, target.leaf, true);
-    if (result != KEEL_IO_OK) {
+    bool renamed = false;
+    if (result == KEEL_IO_OK) {
+        for (int attempt = 0; attempt < 10; ++attempt) {
+            result = osfs_replace(target.root, file, target.parent, NULL, NULL, target.leaf, true);
+            renamed = result == KEEL_IO_OK;
+            if (renamed) break;
+            /* A competing publisher may already have installed identical bytes.
+             * Compare the complete file: some cache paths are action keys, not
+             * hashes of the contents, and a corrupt entry must not be accepted. */
+            osfs_handle_t existing;
+            if (osfs_open_file(target.root, target.parent, target.leaf, target.storage,
+                               false, false, &existing) == KEEL_IO_OK) {
+                uint64_t size = 0;
+                bool same = osfs_file_size(existing, &size) == KEEL_IO_OK && size == (uint64_t)len;
+                uint8_t buffer[4096];
+                for (uint64_t offset = 0; same && offset < size;) {
+                    size_t want = size - offset < sizeof(buffer) ? (size_t)(size - offset) : sizeof(buffer);
+                    size_t count = 0;
+                    same = osfs_read_into(existing, offset, buffer, want, &count) == KEEL_IO_OK &&
+                           count == want && memcmp(buffer, data + offset, want) == 0;
+                    offset += want;
+                }
+                osfs_close(existing);
+                if (same) {
+                    result = KEEL_IO_OK;
+                    break;
+                }
+            }
+            if (result != KEEL_IO_PERMISSION_DENIED && result != KEEL_IO_WOULD_BLOCK) break;
+            Sleep(10);
+        }
+    }
+    if (!renamed) {
         FILE_BASIC_INFO info = {0};
         info.FileAttributes = FILE_ATTRIBUTE_NORMAL;
         SetFileInformationByHandle(file, FileBasicInfo, &info, sizeof(info));

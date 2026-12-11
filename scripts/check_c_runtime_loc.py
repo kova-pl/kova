@@ -6,7 +6,8 @@ from pathlib import Path
 
 
 # KOV-1435 removes 1,858 C lines from the sync runtime.
-DEFAULT_MAX_LINES = 40_044
+# Windows CAS publication adds 30 lines for bounded retries and byte validation.
+DEFAULT_MAX_LINES = 40_074
 
 
 def main():
