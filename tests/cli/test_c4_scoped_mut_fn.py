@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 
 import pytest
 
@@ -18,7 +19,26 @@ def kova(tmp_path):
     return Compiler(Path(os.environ["KOVA_BIN"]).resolve(), tmp_path)
 
 
-def test_metadata_round_trip(kova):
+@pytest.fixture
+def bundled_kova(kova, monkeypatch):
+    # The bundled effect and qualified-import annotations are only available
+    # to standard library sources.
+    binary = kova.directory / "bin" / kova.executable.name
+    binary.parent.mkdir()
+    shutil.copy2(kova.executable, binary)
+    for pattern in ("libkeel_llvm_bridge.*", "keel_llvm_bridge.dll"):
+        for library in kova.executable.parent.glob(pattern):
+            shutil.copy2(library, binary.parent)
+    root = CONFORMANCE.parents[1]
+    monkeypatch.setenv("KEEL_INSTALLED_ROOT", str(root))
+    monkeypatch.setenv("KEEL_SOURCE_ROOT", str(root))
+    sources = kova.directory / "std"
+    sources.mkdir()
+    return Compiler(binary, sources)
+
+
+def test_metadata_round_trip(bundled_kova):
+    kova = bundled_kova
     (kova.directory / "producer").mkdir()
     library = kova.source("producer/c4_api.kova", """@qualified_imports
 package c4_api
@@ -66,14 +86,15 @@ fn main() -> i64 {
     negative = kova.source("negative/main.kova", """@qualified_imports
 package c4_consumer
 import c4_api
-fn may_suspend() -> i64 { return select { tick(0) => 0 } }
+fn may_suspend() -> i64 { return select { tick_ns(0) => 0 } }
 fn main() -> i64 { return c4_api.visit(|item, delta| may_suspend()) }
 """)
     diagnostics = kova.diagnostics(negative)
     assert any(d["code"] == "E0943" for d in diagnostics), diagnostics
     signature["scoped_mut_cb_mask"] = [0]
     metadata.write_text(json.dumps(document), encoding="utf-8")
-    assert any(d["code"] == "E0891" for d in kova.diagnostics(consumer))
+    diagnostics = kova.diagnostics(consumer)
+    assert any(d["code"] == "E0891" for d in diagnostics), diagnostics
 
 
 @pytest.mark.parametrize(("source", "code"), [
@@ -96,7 +117,7 @@ fn escape(manager: TaskMgr, callback: fn(mut i64) -> i64) {
     let mut value: i64 = 0
     return callback(mut value)
 }
-fn wait() -> i64 { return select { tick(0) => 0 } }
+fn wait() -> i64 { return select { tick_ns(0) => 0 } }
 fn main() -> i64 { return invoke(|value| wait()) }""", "E0943"),
     ("""fn leak(callback: fn(mut [4]i64) -> []i64) {}
 fn main() -> i64 {
@@ -110,10 +131,10 @@ fn main() -> i64 {
     leak(|item| { return item.child })
     return 0
 }""", "E0707"),
-    ("""struct ItemView { count: i64 }
-fn leak(callback: fn(mut i64) -> ItemView) {}
+    ("""struct ItemView { view: []i64 }
+fn leak(callback: fn(mut [4]i64) -> ItemView) {}
 fn main() -> i64 {
-    leak(|item| { return bind[ItemView](count: item) })
+    leak(|item| { return ItemView { view: item[..] } })
     return 0
 }""", "E0707"),
 ])
@@ -197,15 +218,18 @@ fn main() {
     assert any(d["code"] == "E0943" for d in kova.diagnostics(source))
 
 
-@pytest.mark.parametrize("assignment", ["cb = raw_identity", "let forged: fn(mut i64) -> *mut i64 = raw_identity"])
-def test_scoped_callback_contract_cannot_be_forged(kova, assignment):
+@pytest.mark.parametrize(("assignment", "code"), [
+    ("cb = raw_identity", "E0202"),
+    ("let forged: fn(mut i64) -> *mut i64 = raw_identity", "E0943"),
+])
+def test_scoped_callback_contract_cannot_be_forged(kova, assignment, code):
     source = kova.source("forged_callback.kova", """@no_suspend
 fn raw_identity(p: *mut i64) -> *mut i64 { return p }
 fn replace(mut cb: fn(mut i64) -> *mut i64) {
     """ + assignment + """
 }
 """)
-    assert any(d["code"] == "E0943" for d in kova.diagnostics(source))
+    assert any(d["code"] == code for d in kova.diagnostics(source))
 
 
 def test_scoped_callback_contract_cannot_be_erased(kova):
@@ -218,7 +242,8 @@ def test_scoped_callback_contract_cannot_be_erased(kova):
 
 @pytest.mark.parametrize("suspending", [False, True])
 @pytest.mark.parametrize("generic", [False, True])
-def test_scoped_callback_dependent_effects(kova, suspending, generic):
+def test_scoped_callback_dependent_effects(bundled_kova, suspending, generic):
+    kova = bundled_kova
     helper = """@effects_of(action)
 pub fn apply""" + ("[T](value: T, action: fn(T) -> i64)" if generic else "(action: fn() -> i64)") + """ -> i64 {
     return action(""" + ("value" if generic else "") + """)
@@ -227,7 +252,7 @@ pub fn apply""" + ("[T](value: T, action: fn(T) -> i64)" if generic else "(actio
     action = "wait()" if suspending else "7"
     call = "apply[i64](0, |value| " + action + ")" if generic else "apply(|| " + action + ")"
     source = kova.source("dependent_effects.kova", helper + """
-fn wait() -> i64 { return select { tick(0) => 0 } }
+fn wait() -> i64 { return select { tick_ns(0) => 0 } }
 fn visit(cb: fn(mut i64) -> i64) -> i64 {
     let mut value: i64 = 0
     return cb(mut value)

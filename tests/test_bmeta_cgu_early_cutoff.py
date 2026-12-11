@@ -26,6 +26,7 @@ class BmetaCguEarlyCutoffTest(unittest.TestCase):
         self.checkout.mkdir()
         self.cache = self.work / "cache"
         self.output = self.work / f"program{EXE}"
+        self.compiler = COMPILER
         self.env = {
             **os.environ,
             "KEEL_SOURCE_ROOT": str(ROOT),
@@ -63,10 +64,22 @@ class BmetaCguEarlyCutoffTest(unittest.TestCase):
         self.assertEqual(result.returncode, status, result.stdout + result.stderr)
         return result
 
-    def build(self, checkout=None, compiler=COMPILER, opt="--opt=0", **overrides):
+    def build(self, checkout=None, compiler=None, opt="--opt=0", **overrides):
         self.output.unlink(missing_ok=True)
-        return self.run_command(compiler, "build", ".", opt, "-o", self.output,
+        return self.run_command(compiler or self.compiler, "build", ".", opt, "-o", self.output,
                                 cwd=checkout, env={**self.env, **overrides})
+
+    def use_bundled_sources(self):
+        # @inline is internal to the compiler distribution.
+        self.compiler = self.checkout / "bin" / COMPILER.name
+        self.compiler.parent.mkdir()
+        shutil.copy2(COMPILER, self.compiler)
+        for pattern in ("libkeel_llvm_bridge.*", "keel_llvm_bridge.dll"):
+            for library in COMPILER.parent.glob(pattern):
+                shutil.copy2(library, self.compiler.parent)
+        self.env["KEEL_INSTALLED_ROOT"] = str(ROOT)
+        self.checkout = self.checkout / "std" / "fixture"
+        self.write("mod.kova", 'Mod { name: "cutoff", paths: ["src"] }\n')
 
     def traces(self, result, layer):
         traces = [json.loads(line.removeprefix(TRACE_PREFIX))
@@ -234,6 +247,7 @@ fn shifted(x: i64) -> i64 {
         self.assertEqual(rebuilt, clean)
 
     def test_only_referenced_shared_bodies_invalidate_callers(self):
+        self.use_bundled_sources()
         provider = """\
 package provider
 @inline(.always)
@@ -321,6 +335,7 @@ fn main() -> i64 {
         self.run_program(10)
 
     def test_inline_body_keys_transitive_private_constants(self):
+        self.use_bundled_sources()
         provider = """\
 package provider
 const PRIVATE_BASE: i64 = 10
@@ -367,7 +382,7 @@ pub fn value() -> i64 { return PRIVATE_RESULT }
         declarations = (
             ("types", "pub struct Item { pub value: i64 }", "Item",
              "Item { value: 7 }.value"),
-            ("foreign", 'pub extern "c" fn abs(value: i32) -> i32', "abs",
+            ("foreign", 'pub extern "C" fn abs(value: i32) -> i32', "abs",
              "builtin.to[i64](unsafe { abs(-3) })"),
         )
         for package, declaration, symbol, expression in declarations:

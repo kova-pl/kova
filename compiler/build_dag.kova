@@ -1,4 +1,5 @@
 package kova_stage1
+import hir_facts.fact_wire
 import std.internal.rt
 import std.collections.{Vec}
 import std.bytes.{Bytes}
@@ -233,7 +234,7 @@ pub fn build_bmeta_json(metadata: BuildBmeta) -> String { let symbols = Vec[Stri
         i += 1
     }
     return "{\"link_fingerprint\":" + build_quote(metadata.link) + ",\"pkg\":" + build_quote(metadata.pkg) +
-        ",\"semantic_fingerprint\":" + build_quote(metadata.semantic) + ",\"symbols\":" + build_json_list(symbols) + ",\"version\":2}"
+        ",\"semantic_fingerprint\":" + build_quote(metadata.semantic) + ",\"symbols\":" + build_json_list(symbols) + ",\"version\":1}"
 }
 // Same three verdicts as the native two-level cutoff: 0=rebuild, 1=semantic
 // hit, 2=only unused exports changed. Missing usage must never imply Level 2.
@@ -398,12 +399,33 @@ fn build_contains(text: String, needle: String) -> bool { let mut i = 0
     return false
 }
 
+// Fact-bearing envelopes use the summary declarations as the canonical export
+// table. A second table must agree before it can drive cache dependency checks.
+fn build_bmeta_validate_exports(summary: String, symbols: Vec[BuildSymbol]) -> Result[void, String] {
+    if build_json_raw(summary, "semantic_facts") == "" { return Ok(void) }
+    let declarations = try build_legacy_symbols(summary)
+    defer declarations.destroy()
+    let expected = try build_sort_symbols(declarations)
+    defer expected.destroy()
+    if expected.len() != symbols.len() { return Err(FACT_WIRE_ID_ERROR) }
+    for i in 0..expected.len() {
+        let decl = expected.index_get(i)
+        let symbol = symbols.index_get(i)
+        if decl.name != symbol.name || decl.kind != symbol.kind || decl.signature != symbol.signature ||
+            decl.digest != symbol.digest || decl.is_template != symbol.is_template ||
+            decl.is_comptime != symbol.is_comptime { return Err(FACT_WIRE_ID_ERROR) }
+    }
+    return Ok(void)
+}
+
 pub fn build_bmeta_parse_json(text: String) -> Result[BuildBmeta, String] { let canonical = try build_canonical_json(text)
     if !build_str_starts_with(canonical, "{") { return Err("bmeta JSON root is not an object") }
     let summary = build_json_raw(canonical, "summary"); let source_summary = build_json_raw(text, "summary"); let mut pkg = build_json_text(summary, "package")
     if build_str_eq(pkg, "") { pkg = build_json_text(canonical, "pkg") }
     if build_str_eq(pkg, "") { pkg = build_json_text(canonical, "package") }
     if build_str_eq(pkg, "") { pkg = build_json_text(canonical, "name") }
+    let version = build_json_raw(canonical, "version")
+    try bmeta_validate_fact_section(summary, pkg, version == "2")
     let mut symbols = Vec[BuildSymbol].new(); let table = build_json_raw(canonical, "symbols")
     if build_str_starts_with(table, "[") { let entries = try build_json_array(table); let mut i = 0
         while i < entries.len() { let entry = entries.index_get(i)
@@ -419,15 +441,22 @@ pub fn build_bmeta_parse_json(text: String) -> Result[BuildBmeta, String] { let 
         }
     } else {
         if !build_str_starts_with(summary, "{") || build_str_eq(pkg, "") { return Err("legacy bmeta is missing its summary or package") }
-        symbols = try build_legacy_symbols(source_summary)
+        symbols.destroy()
+        let declarations = if build_json_raw(summary, "semantic_facts") == "" { source_summary } else { summary }
+        symbols = try build_legacy_symbols(declarations)
     }
     let mut artifact = build_json_text(canonical, "artifact_digest")
     if !build_digest_valid(artifact) { artifact = "" }
-    let mut metadata = try build_bmeta(pkg, symbols, artifact); let mut semantic = build_json_text(canonical, "semantic_fingerprint")
+    defer symbols.destroy()
+    let mut metadata = try build_bmeta(pkg, symbols, artifact)
+    let mut complete = false
+    defer { if !complete { metadata.symbols.destroy() } }
+    if build_str_starts_with(table, "[") { try build_bmeta_validate_exports(summary, metadata.symbols) }
+    let mut semantic = build_json_text(canonical, "semantic_fingerprint")
     if build_str_eq(semantic, "") { semantic = build_json_text(canonical, "fingerprint") }
-    // Stage-0/Stage-1 v1 summaries carry a 16-digit FNV fingerprint. The
-    // native transparent reader upgrades that exact summary source to BLAKE3.
-    if build_hex_valid(semantic, 16) && build_str_eq(build_json_raw(canonical, "version"), "1") &&
+    // Whole-program summaries can carry the historical FNV fingerprint.
+    // Upgrade that exact summary source to BLAKE3 for the binary header.
+    if build_hex_valid(semantic, 16) && (version == "1" || version == "2") &&
         build_str_starts_with(summary, "{") { semantic = build_blake3_hex(source_summary) }
     let link = build_json_text(canonical, "link_fingerprint")
     if !build_str_eq(semantic, "") {
@@ -441,6 +470,7 @@ pub fn build_bmeta_parse_json(text: String) -> Result[BuildBmeta, String] { let 
         metadata.link = build_link_fingerprint(metadata.semantic, if build_str_eq(artifact, "") { metadata.semantic } else { artifact })
     }
     if build_str_starts_with(summary, "{") { metadata.payload = canonical }
+    complete = true
     return Ok(metadata)
 }
 fn build_hex_digit(ch: i64) -> i64 {
@@ -467,12 +497,16 @@ fn build_text(bytes: Bytes, pos: i64, size: i64) -> Result[String, String] {
 }
 
 pub fn build_bmeta_encode(metadata: BuildBmeta) -> Result[Bytes, String] { let symbols = try build_sort_symbols(metadata.symbols)
+    defer symbols.destroy()
     if build_str_len(metadata.pkg) > 65535 || !build_digest_valid(metadata.semantic) || !build_digest_valid(metadata.link) { return Err("invalid bmeta header") }
     let normalized = BuildBmeta { pkg: metadata.pkg, semantic: metadata.semantic, link: metadata.link,
         symbols: symbols, payload: metadata.payload }
     let mut payload = build_bmeta_json(normalized)
     if !build_str_eq(metadata.payload, "") { let canonical = try build_canonical_json(metadata.payload)
-        if build_str_starts_with(build_json_raw(canonical, "summary"), "{") { payload = canonical }
+        let summary = build_json_raw(canonical, "summary")
+        try bmeta_validate_fact_section(summary, metadata.pkg, build_json_raw(canonical, "version") == "2")
+        try build_bmeta_validate_exports(summary, symbols)
+        if build_str_starts_with(summary, "{") { payload = canonical }
     }
     if symbols.len() > 4294967295 || build_str_len(payload) > 4294967295 { return Err("bmeta section exceeds binary envelope limit") }
     let out = build_hash_frame("KBM2"); build_put(out, 2, 2); build_put(out, 0, 2); build_put(out, symbols.len(), 4)
@@ -499,7 +533,10 @@ pub fn build_bmeta_decode(bytes: Bytes) -> Result[BuildBmeta, String] {
     if 84 + pkg_len > end || count > (end - 84 - pkg_len) / 39 { return Err("truncated bmeta symbol table") }
     let prefix = bytes.slice(0, end) catch { return Err("truncated bmeta checksum") }; let checksum = build_blake3_bytes(prefix); prefix.destroy()
     if !build_str_eq(checksum, build_digest(bytes, end)) { return Err("bmeta checksum mismatch") }
-    let pkg = try build_text(bytes, 84, pkg_len); let symbols = Vec[BuildSymbol].new(); let mut pos = 84 + pkg_len; let mut i = 0; let mut previous = ""
+    let pkg = try build_text(bytes, 84, pkg_len); let symbols = Vec[BuildSymbol].new()
+    let mut complete = false
+    defer { if !complete { symbols.destroy() } }
+    let mut pos = 84 + pkg_len; let mut i = 0; let mut previous = ""
     while i < count {
         if pos + 39 > end { return Err("truncated bmeta symbol") }
         let kind = build_byte(bytes, pos); let flags = build_uint(bytes, pos + 1, 2); let name_len = build_uint(bytes, pos + 3, 2); let sig_len = build_uint(bytes, pos + 5, 2)
@@ -514,6 +551,12 @@ pub fn build_bmeta_decode(bytes: Bytes) -> Result[BuildBmeta, String] {
     if pos + json_len != end { return Err("bmeta payload length mismatch") }
     let payload = try build_text(bytes, pos, json_len); let canonical = try build_canonical_json(payload)
     if !build_str_starts_with(canonical, "{") { return Err("bmeta payload is not an object") }
+    let summary = build_json_raw(canonical, "summary")
+    let version = build_json_raw(canonical, "version")
+    if version != "2" { return Err(FACT_WIRE_ID_ERROR) }
+    try bmeta_validate_fact_section(summary, pkg, true)
+    try build_bmeta_validate_exports(summary, symbols)
+    complete = true
     return Ok(BuildBmeta { pkg: pkg, semantic: build_digest(bytes, 20), link: build_digest(bytes, 52),
         symbols: symbols, payload: if build_str_starts_with(build_json_raw(canonical, "summary"), "{") { canonical } else { "" } })
 }

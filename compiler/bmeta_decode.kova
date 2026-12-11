@@ -2,6 +2,8 @@ package kova_stage1
 
 import bmeta_emit
 import bmeta_manifest
+import build_dag
+import hir_facts.fact_wire
 
 import host_frontend_cache
 
@@ -84,6 +86,23 @@ fn bmeta_string(meta: CompilerState, node: i64) -> String {
 
 fn bmeta_flag(meta: CompilerState, node: i64) -> bool {
     return ivec_get(node, 0) == TOK_IDENT && str_eq(token_text(meta, ivec_get(node, 1)), "true")
+}
+
+// Lookup shares the same typed rows and validation as the KBM2/CAS reader.
+// Older JSON manifests have an empty fact section.
+pub fn bmeta_decode_semantic_facts(data: String, expected_target: String) -> Result[Option[BmetaSemanticFacts], String] {
+    let document = build_canonical_json(data) catch { return Err(FACT_WIRE_ID_ERROR) }
+    let summary = build_json_raw(document, "summary")
+    let body = if summary == "" { document } else { summary }
+    let required = build_json_raw(document, "version") == "2"
+    let decoded = try bmeta_decode_fact_section(body, build_json_text(body, "package"), required)
+    if let Some(facts) = decoded {
+        if !bmeta_fact_target_matches(facts, expected_target) {
+            bmeta_close_facts(facts)
+            return Err(FACT_WIRE_TARGET_ERROR)
+        }
+    }
+    return Ok(decoded)
 }
 
 fn bmeta_number(meta: CompilerState, node: i64) -> i64 {
@@ -632,8 +651,11 @@ fn bmeta_module_source(st: CompilerState, data: String, file: String,
     let document = bmeta_json_value(meta, 0)
     if ivec_get(document, 0) != TOK_LBRACE || peek_kind(meta) != TOK_EOF ||
         error_count(meta) != 0 { return "" }
-    let version = bmeta_field(meta, document, "version")
-    if version != 0 && bmeta_number(meta, version) != 1 {
+    let version_field = bmeta_field(meta, document, "version")
+    let version = if version_field == 0 { 1 } else if ivec_get(version_field, 0) == TOK_INT {
+        bmeta_number(meta, version_field)
+    } else { -1 }
+    if version != 1 && version != 2 {
         report_error(st, "E0890", file, 1, 1, "unsupported package metadata version")
         return ""
     }
@@ -647,12 +669,6 @@ fn bmeta_module_source(st: CompilerState, data: String, file: String,
     let mut owner = bmeta_string(meta, bmeta_field(meta, summary, "package"))
     if str_eq(owner, "") { owner = logical_name }
     if !bmeta_identifier(owner, true) { return "" }
-    let fingerprint = bmeta_string(meta, bmeta_field(meta, document, "fingerprint"))
-    if !str_eq(fingerprint, "") {
-        if read_state_cell(st.bmeta_contracts) == 0 { write_state_cell(st.bmeta_contracts, sym_index_new()) }
-        let index = svec_push(st.bmeta_contract_hashes, fingerprint)
-        sym_index_insert(read_state_cell(st.bmeta_contracts), owner, index)
-    }
     let out = buf_new()
     let qualified = bmeta_flag(meta, bmeta_field(meta, summary, "qualified_imports"))
     if qualified { buf_push_str(out, "@qualified_imports\n") }
@@ -743,6 +759,20 @@ fn bmeta_module_source(st: CompilerState, data: String, file: String,
     }
     bmeta_read_private_list(st, meta, out, summary, "private_comptime_fns", "fn", file)
     bmeta_read_private_list(st, meta, out, summary, "private_consts", "const", file)
+    if version == 2 || bmeta_field(meta, summary, "semantic_facts") != 0 {
+        let facts = bmeta_decode_semantic_facts(data, bmeta_fact_target(st)) catch error {
+            let code = if error == FACT_WIRE_TARGET_ERROR { "E0890" } else { "KFCT0003" }
+            report_error(st, code, file, 1, 1, error)
+            return ""
+        }
+        if let Some(rows) = facts { bmeta_close_facts(rows) }
+    }
+    let fingerprint = bmeta_string(meta, bmeta_field(meta, document, "fingerprint"))
+    if !str_eq(fingerprint, "") {
+        if read_state_cell(st.bmeta_contracts) == 0 { write_state_cell(st.bmeta_contracts, sym_index_new()) }
+        let index = svec_push(st.bmeta_contract_hashes, fingerprint)
+        sym_index_insert(read_state_cell(st.bmeta_contracts), owner, index)
+    }
     return buf_as_str(out)
 }
 

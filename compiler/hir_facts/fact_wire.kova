@@ -1,0 +1,422 @@
+package kova_stage1
+
+import stage1.hir_facts.fact_contract.{
+    AccessKeepaliveFact, AccessModalityKind, CanonicalPlaceIntervalFact, FnEffectCostFact,
+    HirFunctionFacts, HirValueFacts, KeepaliveKind, LayoutWitnessFact, PrefixCleanupQuiescenceFact,
+    StableItemIdentity, StableLocalIdentity, StorageStrategyKind, TypeCapabilityFlagsV2,
+}
+import std.collections.{HashMap, Vec}
+import std.crypto.{blake3_hex}
+import std.json.{JsonCursor, JsonDecodeErr}
+
+const FACT_WIRE_VERSION: i64 = 2
+const FACT_WIRE_MAX_INT: i64 = 9223372036854775807
+const FACT_WIRE_TARGET_ERROR: String = "semantic fact layout target differs from the active compilation"
+const FACT_WIRE_ID_ERROR: String = "KFCT0003: invalid or transient identity in semantic facts"
+
+// Rows are closed, fixed-width tuples. The package is the summary's package,
+// and parameter roots are implicit in the row and parameter ordinal. Neither
+// expression IDs nor the CFG's loan slots have a wire representation.
+struct BmetaFactItem {
+    identity: StableItemIdentity,
+    values: Vec[HirValueFacts],
+    function: HirFunctionFacts,
+}
+
+pub struct BmetaSemanticFacts {
+    target: String,
+    fingerprint: String,
+    items: Vec[BmetaFactItem],
+}
+
+pub fn bmeta_fact_fingerprint(facts: BmetaSemanticFacts) -> String { return facts.fingerprint }
+
+pub fn bmeta_fact_layout_target(facts: BmetaSemanticFacts) -> String { return facts.target }
+
+pub fn bmeta_close_facts(facts: BmetaSemanticFacts) {
+    for item in facts.items { item.values.destroy() }
+    facts.items.destroy()
+}
+
+fn bmeta_fact_target_matches(facts: BmetaSemanticFacts, expected_target: String) -> bool {
+    if expected_target != "" && facts.target == expected_target { return true }
+    for item in facts.items {
+        for value in item.values {
+            let layout = value.layout
+            if layout.size != None || layout.alignment != None || layout.in_bounds ||
+                layout.aligned || layout.bit_valid { return false }
+        }
+    }
+    return true
+}
+
+fn bmeta_find_fact_item(facts: BmetaSemanticFacts, identity: StableItemIdentity) -> Option[BmetaFactItem] {
+    for item in facts.items {
+        let key = item.identity
+        if key.package_path == identity.package_path && key.item_kind == identity.item_kind &&
+            key.canonical_name == identity.canonical_name && key.signature_digest_hex == identity.signature_digest_hex &&
+            key.ir_schema_version == identity.ir_schema_version {
+            return Some(item)
+        }
+    }
+    return None
+}
+
+pub fn bmeta_query_value_facts(facts: BmetaSemanticFacts, identity: StableItemIdentity, parameter: Option[i64],
+                               expected_target: String) -> Option[HirValueFacts] {
+    let item = bmeta_find_fact_item(facts, identity) ?? { return None }
+    let mut index = 0
+    if let Some(ordinal) = parameter {
+        if ordinal < 0 || ordinal >= item.values.len() - 1 { return None }
+        index = ordinal + 1
+    }
+    let mut value = item.values.index_get(index)
+    if expected_target == "" || facts.target != expected_target { value.layout = LayoutWitnessFact {} }
+    return Some(value)
+}
+
+pub fn bmeta_query_function_facts(facts: BmetaSemanticFacts, identity: StableItemIdentity) -> Option[HirFunctionFacts] {
+    if identity.item_kind != "fn" { return None }
+    let item = bmeta_find_fact_item(facts, identity) ?? { return None }
+    return Some(item.function)
+}
+
+fn bmeta_fact_digest(owner: String, target: String, rows: String) -> String {
+    return blake3_hex("kova.semantic-facts.v2\n" + owner + "\n" + target + "\n" + rows)
+}
+
+fn bmeta_fact_before(left: String, right: String) -> bool {
+    for i in 0..left.len() {
+        if i >= right.len() { return false }
+        if left[i] != right[i] { return left[i] < right[i] }
+    }
+    return left.len() < right.len()
+}
+
+fn bmeta_fact_storage_tag(value: StorageStrategyKind) -> i64 {
+    return match value {
+        .UnknownProvenance => 0,
+        .StackOrValue => 1,
+        .ArenaBulk => 2,
+        .PoolGenerational => 3,
+        .IndependentBlock => 4,
+        .IslandHeap => 5,
+        .MmapPinned => 6,
+    }
+}
+
+fn bmeta_fact_access_tag(value: AccessModalityKind) -> i64 {
+    return match value {
+        .UnknownConservative => 0,
+        .OwnedUnique => 1,
+        .ExclusiveMut => 2,
+        .IslandScoped => 3,
+        .FrozenImmutable => 4,
+    }
+}
+
+fn bmeta_fact_keepalive_tag(value: KeepaliveKind) -> i64 {
+    return match value {
+        .UnknownConservative => 0,
+        .LexicalScope => 1,
+        .UniqueOwner => 2,
+        .CheckedLease => 3,
+        .SharedFrozenBlock => 4,
+        .IslandActivation => 5,
+    }
+}
+
+@no_suspend
+fn bmeta_fact_next(cursor: JsonCursor) -> Result[void, JsonDecodeErr] {
+    if !(try cursor.next_array_elem()) { return Err(JsonDecodeErr.MissingField) }
+    return Ok(void)
+}
+
+@no_suspend
+fn bmeta_fact_end(cursor: JsonCursor) -> Result[void, JsonDecodeErr] {
+    if try cursor.next_array_elem() { return Err(JsonDecodeErr.InvalidSyntax) }
+    return Ok(void)
+}
+
+@no_suspend
+fn bmeta_fact_int(cursor: JsonCursor, upper: i64) -> Result[i64, JsonDecodeErr] {
+    try bmeta_fact_next(cursor)
+    let value = try cursor.read_i64()
+    if value < 0 || value > upper { return Err(JsonDecodeErr.InvalidNumber) }
+    return Ok(value)
+}
+
+@no_suspend
+fn bmeta_fact_optional_int(cursor: JsonCursor, upper: i64) -> Result[Option[i64], JsonDecodeErr] {
+    try bmeta_fact_next(cursor)
+    if cursor.is_null() { try cursor.read_null(); return Ok(None) }
+    let value = try cursor.read_i64()
+    if value < 0 || value > upper { return Err(JsonDecodeErr.InvalidNumber) }
+    return Ok(Some(value))
+}
+
+@no_suspend
+fn bmeta_fact_optional_bool(cursor: JsonCursor) -> Result[Option[bool], JsonDecodeErr] {
+    try bmeta_fact_next(cursor)
+    if cursor.is_null() { try cursor.read_null(); return Ok(None) }
+    return Ok(Some(try cursor.read_bool()))
+}
+
+@no_suspend
+fn bmeta_fact_text(cursor: JsonCursor) -> Result[String, JsonDecodeErr] {
+    try bmeta_fact_next(cursor)
+    return cursor.read_string()
+}
+
+fn bmeta_fact_alpha(byte: u8) -> bool {
+    return (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || byte == 95
+}
+
+fn bmeta_fact_name(name: String) -> bool {
+    let mut start = true
+    for i in 0..name.len() {
+        let byte = name[i]
+        if start {
+            if !bmeta_fact_alpha(byte) { return false }
+            start = false
+        } else if byte == 46 {
+            start = true
+        } else if !bmeta_fact_alpha(byte) && !(byte >= 48 && byte <= 57) {
+            return false
+        }
+    }
+    return !start
+}
+
+fn bmeta_fact_target_text(target: String) -> bool {
+    if target.len() == 0 || !bmeta_fact_alpha(target[0]) { return false }
+    for i in 0..target.len() {
+        let byte = target[i]
+        if !bmeta_fact_alpha(byte) && !(byte >= 48 && byte <= 57) &&
+            byte != 32 && byte != 45 && byte != 46 { return false }
+    }
+    return true
+}
+
+fn bmeta_fact_valid_digest(digest: String) -> bool {
+    if digest.len() != 64 { return false }
+    for i in 0..digest.len() {
+        let byte = digest[i]
+        if !(byte >= 48 && byte <= 57) && !(byte >= 97 && byte <= 102) { return false }
+    }
+    return true
+}
+
+fn bmeta_read_value_facts(cursor: JsonCursor, identity: StableItemIdentity, parameter: i64) -> Result[HirValueFacts, JsonDecodeErr] {
+    try cursor.expect_array_start()
+    let known = try bmeta_fact_int(cursor, 127)
+    let flags = try bmeta_fact_int(cursor, 127)
+    if flags & known != flags { return Err(JsonDecodeErr.InvalidNumber) }
+    let storage_kinds = [StorageStrategyKind.UnknownProvenance, StorageStrategyKind.StackOrValue,
+        StorageStrategyKind.ArenaBulk, StorageStrategyKind.PoolGenerational, StorageStrategyKind.IndependentBlock,
+        StorageStrategyKind.IslandHeap, StorageStrategyKind.MmapPinned]
+    let access_kinds = [AccessModalityKind.UnknownConservative, AccessModalityKind.OwnedUnique,
+        AccessModalityKind.ExclusiveMut, AccessModalityKind.IslandScoped, AccessModalityKind.FrozenImmutable]
+    let keepalive_kinds = [KeepaliveKind.UnknownConservative, KeepaliveKind.LexicalScope, KeepaliveKind.UniqueOwner,
+        KeepaliveKind.CheckedLease, KeepaliveKind.SharedFrozenBlock, KeepaliveKind.IslandActivation]
+    let storage = storage_kinds[try bmeta_fact_int(cursor, 6)]
+    let access = access_kinds[try bmeta_fact_int(cursor, 4)]
+    let keepalive_tag = try bmeta_fact_int(cursor, 5)
+    let extent = try bmeta_fact_optional_int(cursor, FACT_WIRE_MAX_INT)
+    let mut interval: Option[CanonicalPlaceIntervalFact] = None
+    if let Some(hi) = extent {
+        if hi == 0 || parameter < 0 || parameter > 4294967295 { return Err(JsonDecodeErr.InvalidNumber) }
+        interval = Some(CanonicalPlaceIntervalFact {
+            root: StableLocalIdentity {
+                owner_item_key: identity.package_path + "/" + identity.item_kind + "/" + identity.canonical_name +
+                    "/" + identity.signature_digest_hex + "/2",
+                scope_ordinal: 0, decl_ordinal: builtin.lossy_to[u32](parameter), debug_name: "",
+            },
+            field_path: "", lo: 0, hi: hi,
+        })
+    }
+    let size = try bmeta_fact_optional_int(cursor, FACT_WIRE_MAX_INT)
+    let alignment = try bmeta_fact_optional_int(cursor, FACT_WIRE_MAX_INT)
+    if let Some(value) = alignment {
+        if value == 0 || (value & (value - 1)) != 0 { return Err(JsonDecodeErr.InvalidNumber) }
+    }
+    if size.is_some() != alignment.is_some() { return Err(JsonDecodeErr.InvalidSyntax) }
+    let repr_c = try bmeta_fact_optional_bool(cursor)
+    let witnesses = try bmeta_fact_int(cursor, 15)
+    let frozen = try bmeta_fact_optional_bool(cursor)
+    if (witnesses & 8 != 0) != (frozen == Some(true)) ||
+        (frozen == Some(true) && (keepalive_tag != 4 || bmeta_fact_access_tag(access) != 4)) {
+        return Err(JsonDecodeErr.InvalidSyntax)
+    }
+    let prefix = try bmeta_fact_optional_int(cursor, FACT_WIRE_MAX_INT)
+    if let Some(hi) = extent {
+        if prefix != Some(hi) { return Err(JsonDecodeErr.InvalidNumber) }
+    }
+    try bmeta_fact_end(cursor)
+    return Ok(HirValueFacts {
+        capabilities: TypeCapabilityFlagsV2 { known: known, flags: flags },
+        storage: storage, modality: AccessKeepaliveFact { access: access, keepalive: keepalive_kinds[keepalive_tag] },
+        interval: interval, layout: LayoutWitnessFact {
+            size: size, alignment: alignment, repr_c: repr_c, in_bounds: witnesses & 1 != 0,
+            aligned: witnesses & 2 != 0, bit_valid: witnesses & 4 != 0, frozen_backing: witnesses & 8 != 0,
+        },
+        lifecycle: PrefixCleanupQuiescenceFact { initialized_prefix: prefix, frozen: frozen },
+    })
+}
+
+fn bmeta_read_function_facts(cursor: JsonCursor) -> Result[HirFunctionFacts, JsonDecodeErr] {
+    try cursor.expect_array_start()
+    let allocation = try bmeta_fact_optional_int(cursor, FACT_WIRE_MAX_INT)
+    let copy_bytes = try bmeta_fact_optional_int(cursor, FACT_WIRE_MAX_INT)
+    let suspend = try bmeta_fact_optional_bool(cursor)
+    let scoped = try bmeta_fact_optional_int(cursor, FACT_WIRE_MAX_INT)
+    let trap_free = (try bmeta_fact_optional_bool(cursor)) == Some(true)
+    let edges = try bmeta_fact_optional_int(cursor, 7)
+    let quiescent = try bmeta_fact_optional_bool(cursor)
+    try bmeta_fact_end(cursor)
+    return Ok(HirFunctionFacts {
+        effects: FnEffectCostFact {
+            allocation_upper_bound: allocation, copy_bytes_upper_bound: copy_bytes, may_suspend: suspend,
+            scoped_mut_mask: scoped, trap_free: trap_free,
+        },
+        cleanup: PrefixCleanupQuiescenceFact { cleanup_edges: edges, cancel_quiescent: quiescent },
+    })
+}
+
+fn bmeta_read_fact_item(cursor: JsonCursor, owner: String) -> Result[BmetaFactItem, JsonDecodeErr] {
+    try cursor.expect_array_start()
+    let kind = try bmeta_fact_text(cursor)
+    let name = try bmeta_fact_text(cursor)
+    let signature = try bmeta_fact_text(cursor)
+    if (kind != "fn" && kind != "type") || !bmeta_fact_name(name) || !bmeta_fact_valid_digest(signature) {
+        return Err(JsonDecodeErr.InvalidSyntax)
+    }
+    let identity = StableItemIdentity {
+        package_path: owner, item_kind: kind, canonical_name: name, signature_digest_hex: signature, ir_schema_version: 2,
+    }
+    try bmeta_fact_next(cursor)
+    try cursor.expect_array_start()
+    let values = Vec[HirValueFacts].new()
+    let mut complete = false
+    defer { if !complete { values.destroy() } }
+    while try cursor.next_array_elem() {
+        // The first value is the result or nominal type. Parameters follow
+        // in signature order so a frame slot can never be supplied here.
+        values.push(try bmeta_read_value_facts(cursor, identity, values.len() - 1))
+    }
+    if values.is_empty() || (kind == "type" && values.len() != 1) { return Err(JsonDecodeErr.InvalidSyntax) }
+    try bmeta_fact_next(cursor)
+    let function = try bmeta_read_function_facts(cursor)
+    try bmeta_fact_end(cursor)
+    complete = true
+    return Ok(BmetaFactItem { identity: identity, values: values, function: function })
+}
+
+fn bmeta_read_facts(input: String, owner: String, exports: HashMap[String, i64]) -> Result[BmetaSemanticFacts, JsonDecodeErr] {
+    let cursor = JsonCursor.create(input)
+    try cursor.expect_array_start()
+    if (try bmeta_fact_int(cursor, FACT_WIRE_VERSION)) != FACT_WIRE_VERSION || !bmeta_fact_name(owner) {
+        return Err(JsonDecodeErr.InvalidSyntax)
+    }
+    let target = try bmeta_fact_text(cursor)
+    let fingerprint = try bmeta_fact_text(cursor)
+    if !bmeta_fact_target_text(target) || !bmeta_fact_valid_digest(fingerprint) { return Err(JsonDecodeErr.InvalidSyntax) }
+    try bmeta_fact_next(cursor)
+    let rows = try cursor.read_raw_value()
+    try bmeta_fact_end(cursor)
+    try cursor.expect_eof()
+    let list = JsonCursor.create(rows)
+    try list.expect_array_start()
+    let items = Vec[BmetaFactItem].new()
+    let facts = BmetaSemanticFacts { target: target, fingerprint: fingerprint, items: items }
+    let mut complete = false
+    defer { if !complete { bmeta_close_facts(facts) } }
+    let mut previous = ""
+    while try list.next_array_elem() {
+        let item = try bmeta_read_fact_item(list, owner)
+        items.push(item)
+        let identity = item.identity
+        let key = identity.item_kind + "\n" + identity.canonical_name + "\n" + identity.signature_digest_hex
+        if exports.get(key) != Some(item.values.len()) ||
+            (previous != "" && !bmeta_fact_before(previous, key)) {
+            return Err(JsonDecodeErr.InvalidSyntax)
+        }
+        previous = key
+    }
+    try list.expect_eof()
+    if bmeta_fact_digest(owner, target, rows) != fingerprint { return Err(JsonDecodeErr.InvalidSyntax) }
+    complete = true
+    return Ok(facts)
+}
+
+// A method's receiver and trait arguments are part of the signature digest.
+// Its logical name is made only of dotted source identifiers.
+fn bmeta_fact_decl_name(name: String) -> String {
+    let out = build_buf_new()
+    let mut depth = 0
+    for i in 0..name.len() {
+        let byte = build_str_at(name, i)
+        if byte == 91 {
+            depth += 1
+        } else if byte == 93 {
+            depth -= 1
+        } else if depth == 0 {
+            build_buf_push_byte(out, byte)
+        }
+    }
+    let logical = build_buf_as_str(out)
+    return if depth == 0 && bmeta_fact_name(logical) { logical } else { "" }
+}
+
+fn bmeta_fact_decl_key(record: String, kind: String) -> Result[String, String] {
+    let trait_name = build_json_text(record, "trait")
+    let declaration = build_json_text(record, "name")
+    let name = bmeta_fact_decl_name(if trait_name == "" { declaration } else { declaration + "." + trait_name })
+    if name == "" { return Ok("") }
+
+    let canonical = try build_canonical_json(record)
+    let cursor = BuildJsonCursor.create(canonical)
+    defer cursor.close()
+    try cursor.expect_object_start()
+    let dependent_effects = build_json_raw(canonical, "effects_of") != ""
+    let fields = Vec[String].new()
+    defer fields.destroy()
+    while let Some(field) = (try cursor.next_object_field()) {
+        let value = try cursor.read_raw_value()
+        // The optional compile-time implementation is not part of the declaration.
+        if field == "comptime_body" || (field == "param_names" && !dependent_effects) { continue }
+        fields.push(build_quote(field) + ":" + value)
+    }
+    return Ok(kind + "\n" + name + "\n" + blake3_hex(build_json_list(fields)))
+}
+
+fn bmeta_decode_fact_section(summary: String, owner: String, required: bool) -> Result[Option[BmetaSemanticFacts], String] {
+    let input = build_json_raw(summary, "semantic_facts")
+    if input == "" {
+        if required { return Err(FACT_WIRE_ID_ERROR) }
+        return Ok(None)
+    }
+    if build_json_text(summary, "package") != owner { return Err(FACT_WIRE_ID_ERROR) }
+    let exports = HashMap[String, i64].new()
+    defer exports.destroy()
+    for field in ["fns", "methods", "structs", "enums"] {
+        let records = try build_json_array(build_json_raw(summary, field))
+        defer records.destroy()
+        let kind = if field == "fns" || field == "methods" { "fn" } else { "type" }
+        for record in records {
+            let key = try bmeta_fact_decl_key(record, kind)
+            if key == "" { continue }
+            let params = try build_json_array(build_json_raw(record, "params"))
+            defer params.destroy()
+            if exports.get(key) != None { return Err(FACT_WIRE_ID_ERROR) }
+            exports.insert(key, 1 + (if kind == "fn" { params.len() } else { 0 }))
+        }
+    }
+    let facts = bmeta_read_facts(input, owner, exports) catch { return Err(FACT_WIRE_ID_ERROR) }
+    return Ok(Some(facts))
+}
+
+fn bmeta_validate_fact_section(summary: String, owner: String, required: bool) -> Result[void, String] {
+    if let Some(facts) = try bmeta_decode_fact_section(summary, owner, required) { bmeta_close_facts(facts) }
+    return Ok(void)
+}
