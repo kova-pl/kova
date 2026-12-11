@@ -33,6 +33,8 @@ pub enum FactDiagCode {
     Kfct0003TransientSlotForbiddenInCasKey,
     Kfct0004SchemaOrNegativeLookupInvalidated,
     Kfct0005PostEffectPathSwitchForbidden,
+    Kfct0006IslandScopedNoaliasForbidden,
+    Kfct0007UnknownConservative,
 }
 
 pub struct StableItemIdentity {
@@ -176,4 +178,181 @@ pub struct UnifiedProvenancePermRow {
     pub uniqueness: UniquenessFact,
     pub escape_ceiling_scope: u32,
     pub disjoint_interval: Option[DisjointIntervalFact],
+}
+
+// C0 (KOV-1258). A bit outside known is UnknownConservative. A known
+// bit absent from flags is proven false. Capabilities are independent of
+// storage, reference permission and target layout.
+pub const FACT_BITWISE_COPY: i64 = 1
+pub const FACT_ANY_BIT_PATTERN: i64 = 2
+pub const FACT_NO_UNINIT_PADDING: i64 = 4
+pub const FACT_EVACUABLE: i64 = 8
+pub const FACT_SEND_ACROSS_TASK: i64 = 16
+pub const FACT_UNIQUE_LINEAR: i64 = 32
+pub const FACT_HAS_INVARIANT_SEAL: i64 = 64
+
+pub struct TypeCapabilityFlagsV2 {
+    pub known: i64 = 0,
+    pub flags: i64 = 0,
+}
+
+pub enum StorageStrategyKind {
+    UnknownProvenance,
+    StackOrValue,
+    ArenaBulk,
+    PoolGenerational,
+    IndependentBlock,
+    IslandHeap,
+    MmapPinned,
+}
+
+pub enum AccessModalityKind {
+    UnknownConservative,
+    OwnedUnique,
+    ExclusiveMut,
+    IslandScoped,
+    FrozenImmutable,
+}
+
+pub enum KeepaliveKind {
+    UnknownConservative,
+    LexicalScope,
+    UniqueOwner,
+    CheckedLease,
+    SharedFrozenBlock,
+    IslandActivation,
+}
+
+pub struct AccessKeepaliveFact {
+    pub access: AccessModalityKind = AccessModalityKind.UnknownConservative,
+    pub keepalive: KeepaliveKind = KeepaliveKind.UnknownConservative,
+}
+
+// The loan's initializing expression is local to the CFG. Its canonical
+// projection carries only a logical root and element interval.
+pub struct CanonicalPlaceIntervalFact {
+    pub root: StableLocalIdentity,
+    pub field_path: String,
+    pub lo: i64,
+    pub hi: i64,
+}
+
+pub struct LayoutWitnessFact {
+    pub size: Option[i64] = None,
+    pub alignment: Option[i64] = None,
+    pub repr_c: Option[bool] = None,
+    pub in_bounds: bool = false,
+    pub aligned: bool = false,
+    pub bit_valid: bool = false,
+    pub frozen_backing: bool = false,
+}
+
+pub struct FnEffectCostFact {
+    pub allocation_upper_bound: Option[i64] = None,
+    pub copy_bytes_upper_bound: Option[i64] = None,
+    pub may_suspend: Option[bool] = None,
+    pub scoped_mut_mask: Option[i64] = None,
+    pub trap_free: bool = false,
+}
+
+pub const FACT_CLEANUP_NORMAL: i64 = 1
+pub const FACT_CLEANUP_ERROR: i64 = 2
+pub const FACT_CLEANUP_CANCEL: i64 = 4
+
+pub struct PrefixCleanupQuiescenceFact {
+    pub initialized_prefix: Option[i64] = None,
+    pub frozen: Option[bool] = None,
+    pub cleanup_edges: Option[i64] = None,
+    pub cancel_quiescent: Option[bool] = None,
+}
+
+pub struct HirValueFacts {
+    pub capabilities: TypeCapabilityFlagsV2 = TypeCapabilityFlagsV2 {},
+    pub storage: StorageStrategyKind = StorageStrategyKind.UnknownProvenance,
+    pub modality: AccessKeepaliveFact = AccessKeepaliveFact {},
+    pub interval: Option[CanonicalPlaceIntervalFact] = None,
+    pub layout: LayoutWitnessFact = LayoutWitnessFact {},
+}
+
+pub struct HirFunctionFacts {
+    pub effects: FnEffectCostFact = FnEffectCostFact {},
+    pub cleanup: PrefixCleanupQuiescenceFact = PrefixCleanupQuiescenceFact {},
+}
+
+// G-FACT-1. Passing a set of capabilities requires evidence for every bit.
+pub fn fact_capability_grant(fact: TypeCapabilityFlagsV2, required: i64) -> Result[bool, FactDiagCode] {
+    if required & fact.known != required { return Err(FactDiagCode.Kfct0007UnknownConservative) }
+    return Ok(required & fact.flags == required)
+}
+
+pub fn fact_intervals_disjoint(left: CanonicalPlaceIntervalFact, right: CanonicalPlaceIntervalFact) -> bool {
+    // Distinct logical roots can still alias through references. Only two
+    // intervals in the very same projection prove disjointness here.
+    return left.root.owner_item_key != "" && left.root.owner_item_key == right.root.owner_item_key &&
+        left.root.scope_ordinal == right.root.scope_ordinal && left.root.decl_ordinal == right.root.decl_ordinal &&
+        left.field_path == right.field_path && left.lo >= 0 && left.lo < left.hi &&
+        right.lo >= 0 && right.lo < right.hi && (left.hi <= right.lo || right.hi <= left.lo)
+}
+
+// G-FACT-2. A disjoint pair is a scoped proof for these accesses. It does
+// not upgrade the island reference itself to an exclusive LLVM parameter.
+pub fn fact_noalias(access: AccessModalityKind, exclusive_proven: bool) -> Result[bool, FactDiagCode] {
+    if let AccessModalityKind.IslandScoped = access {
+        return Err(FactDiagCode.Kfct0006IslandScopedNoaliasForbidden)
+    }
+    if let AccessModalityKind.ExclusiveMut = access {
+        if exclusive_proven { return Ok(true) }
+    }
+    return Err(FactDiagCode.Kfct0007UnknownConservative)
+}
+
+// X1. For DPS the supplied overlap result must come from a place proof.
+pub fn fact_storage_reuse(active_readonly_loans: Option[i64], overlaps_source: Option[bool]) -> bool {
+    let count = active_readonly_loans ?? { return false }
+    let overlaps = overlaps_source ?? { return false }
+    return count >= 0 && (count == 0 || !overlaps)
+}
+
+// X2/X3. Both derivations remain call/lexically scoped. The frame keeps its
+// backing alive even when the frame value itself is no longer live.
+pub fn fact_entity_bind_escape(escapes_call: bool) -> Result[void, String] {
+    if escapes_call { return Err("E0933/E0943") }
+    return Ok(void)
+}
+
+pub fn fact_validated_frame_bind(validated: bool, escapes_scope: bool) -> Result[KeepaliveKind, String] {
+    if escapes_scope { return Err("E0933") }
+    if !validated { return Err("KFCT0007") }
+    return Ok(KeepaliveKind.SharedFrozenBlock)
+}
+
+// X4. A checked, non-frozen exclusive block may be partitioned.
+pub fn fact_mut_partition(modality: AccessKeepaliveFact, frozen: Option[bool]) -> Result[void, String] {
+    if let KeepaliveKind.SharedFrozenBlock = modality.keepalive { return Err("E0941") }
+    if let AccessModalityKind.FrozenImmutable = modality.access { return Err("E0941") }
+    if frozen == Some(true) { return Err("E0941") }
+    if frozen == Some(false) {
+        if let AccessModalityKind.OwnedUnique = modality.access { return Ok(void) }
+        if let AccessModalityKind.ExclusiveMut = modality.access { return Ok(void) }
+    }
+    return Err("KFCT0007")
+}
+
+// X5. Layout, disjointness and the loop's effect bounds are conjunctive.
+pub fn fact_vectorize(layout: LayoutWitnessFact, left: CanonicalPlaceIntervalFact,
+                     right: CanonicalPlaceIntervalFact, effects: FnEffectCostFact) -> Result[void, String] {
+    if layout.in_bounds && layout.aligned && layout.bit_valid && layout.frozen_backing &&
+        fact_intervals_disjoint(left, right) && effects.trap_free && effects.allocation_upper_bound == Some(0) {
+        return Ok(void)
+    }
+    return Err("E0949")
+}
+
+// X6. A live mutable entity lease cannot cross a task or a suspend point.
+pub fn fact_entity_lease(active: Option[bool], sends: bool, suspends: bool) -> Result[void, String] {
+    if !sends && !suspends { return Ok(void) }
+    let live = active ?? { return Err("KFCT0007") }
+    if live && sends { return Err("E0943") }
+    if live && suspends { return Err("E0952") }
+    return Ok(void)
 }
