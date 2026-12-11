@@ -207,6 +207,21 @@ fn main() -> i64 { return 0 }
         diagnostic = self.reject(fixture, "E0813", "recursion depth")
         self.assertNotIn("error[E0810]", diagnostic)
 
+    def test_long_mixed_short_circuit_constant_ring(self):
+        length = 45
+        fixture = self.source("mixed_short_circuit_ring", "".join(
+            f"const C{i} = false && true || C{(i + 1) % length}\n"
+            for i in range(length)
+        ))
+        diagnostic = self.reject(fixture, "E0810", "dependency cycle", ".C44 -> ", ".C0")
+        self.assertNotIn("error[E0813]", diagnostic)
+        fixture = self.source("mixed_short_circuit_skipped", """\
+const A = false && (true || B) || true
+const B = A
+fn main() -> i64 { return 0 }
+""")
+        self.command(self.compiler, "check", fixture)
+
     def test_long_type_alias_dependency_ring(self):
         length = 2048
         fixture = self.source("alias_ring", "".join(
