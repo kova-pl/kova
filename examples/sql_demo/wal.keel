@@ -1,6 +1,6 @@
 //! KSL1 journal encoding and recovery. Each committed frame is a full snapshot.
 
-package std.sql
+package sql_demo.sql
 
 import parser
 import storage
@@ -106,25 +106,25 @@ fn sql_wal_encode(bytes: Bytes, snapshot: SqlSnapshot) -> Result[void, SqlRuntim
 struct SqlWalInput {
     address: i64,
     length: i64,
-    pos: []mut i64,
+    pos: i64,
 }
 
 impl SqlWalInput {
-    fn left(self) -> i64 { return self.length - self.pos[0] }
+    fn left(self) -> i64 { return self.length - self.pos }
 
-    fn take(self, size: u64) -> Result[i64, SqlRuntimeErr] {
+    fn take(mut self, size: u64) -> Result[i64, SqlRuntimeErr] {
         if size > builtin.lossy_to[u64](self.left()) { return Err(sql_error("invalid WAL snapshot")) }
-        let address = self.address + self.pos[0]
-        self.pos[0] += builtin.lossy_to[i64](size)
+        let address = self.address + self.pos
+        self.pos += builtin.lossy_to[i64](size)
         return Ok(address)
     }
 
-    fn number(self, width: i64) -> Result[u64, SqlRuntimeErr] {
+    fn number(mut self, width: i64) -> Result[u64, SqlRuntimeErr] {
         let address = try self.take(builtin.lossy_to[u64](width))
         return Ok(sql_wal_number(address, width))
     }
 
-    fn text(self, identifier: bool) -> Result[SqlText, SqlRuntimeErr] {
+    fn text(mut self, identifier: bool) -> Result[SqlText, SqlRuntimeErr] {
         let size = try self.number(8)
         let address = try self.take(size)
         let length = builtin.lossy_to[i64](size)
@@ -143,7 +143,7 @@ impl SqlWalInput {
         return Ok(text)
     }
 
-    fn cell(self, column: SqlColumnType) -> Result[SqlValue, SqlRuntimeErr] {
+    fn cell(mut self, column: SqlColumnType) -> Result[SqlValue, SqlRuntimeErr] {
         let marker = try self.number(1)
         if marker == 0 { return Ok(SqlValue.Null) }
         if marker != 1 { return Err(sql_error("invalid WAL value")) }
@@ -158,7 +158,7 @@ impl SqlWalInput {
         }
     }
 
-    fn table(self, name: SqlText) -> Result[SqlTable, SqlRuntimeErr] {
+    fn table(mut self, name: SqlText) -> Result[SqlTable, SqlRuntimeErr] {
         // Keep ownership of the name until the table constructor takes it.
         defer name.release()
         let width = try self.number(8)
@@ -201,7 +201,7 @@ impl SqlWalInput {
 }
 
 fn sql_wal_decode(bytes: Bytes) -> Result[SqlSnapshot, SqlRuntimeErr] {
-    let input = SqlWalInput { address: sql_bytes_address(bytes), length: bytes.len(), pos: [0] }
+    let mut input = SqlWalInput { address: sql_bytes_address(bytes), length: bytes.len(), pos: 0 }
     let count = try input.number(8)
     if count > builtin.lossy_to[u64](input.left() / 35) { return Err(sql_error("invalid WAL table count")) }
     let tables = builtin.lossy_to[i64](count)
@@ -210,7 +210,8 @@ fn sql_wal_decode(bytes: Bytes) -> Result[SqlSnapshot, SqlRuntimeErr] {
     defer { if !keep { snapshot.destroy() } }
     let mut i = 0
     while i < tables {
-        snapshot.tables.push(try input.table(try input.text(true)))
+        let name = try input.text(true)
+        snapshot.tables.push(try input.table(name))
         i += 1
     }
     if input.left() != 0 { return Err(sql_error("unexpected bytes in WAL snapshot")) }

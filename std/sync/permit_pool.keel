@@ -24,7 +24,8 @@ pub enum PermitErr {
     Closed,
 }
 
-@must_use("permit lease must be released")
+// Destroy the lease or release its permits before leaving the owning scope.
+@unique
 pub struct PermitLease {
     pub pool_id: u32,
     pub acquired_mono_ns: u64,
@@ -34,6 +35,19 @@ pub struct PermitLease {
     generation: u64,
 }
 
+impl PermitLease {
+    pub fn release(move self, now_mono_ns: u64) -> Result[i64, PermitErr] {
+        let PermitLease {
+            owner: owner, owner_incarnation: incarnation, generation: generation, acquired_mono_ns: acquired, ..
+        } = move self
+        return permit_release_claim(owner, incarnation, generation, acquired, now_mono_ns)
+    }
+
+    pub fn destroy(move self) -> void {
+        match self.release(builtin.lossy_to[u64](monotonic_now_ns())) { Ok(_) => {}, Err(_) => {} };
+    }
+}
+
 struct PermitClaim {
     next: i64,
     generation: u64,
@@ -41,6 +55,7 @@ struct PermitClaim {
 }
 
 struct PermitState {
+    incarnation: u64,
     total: i64,
     available: i64,
     live: i64,
@@ -111,21 +126,60 @@ fn permit_hold_bucket(held_ns: u64) -> i64 {
     return 7
 }
 
+fn permit_release_claim(state_address: i64, incarnation: u64, generation: u64, acquired: u64, now: u64) -> Result[i64, PermitErr] {
+    let owner = builtin.lossy_to[usize](state_address)
+    let gate = unsafe { keel_sync_resource_lock(owner) }
+    let mut state = unsafe { ptr_load[PermitState](state_address, 0) }
+    if state.incarnation != incarnation {
+        unsafe { keel_sync_resource_unlock(gate) }
+        return Err(PermitErr.InvalidRelease)
+    }
+    let mut previous: i64 = 0
+    let mut address = state.held
+    while address != 0 {
+        let claim = unsafe { ptr_load[PermitClaim](address, 0) }
+        if claim.generation == generation {
+            if previous == 0 {
+                state.held = claim.next
+            } else {
+                let mut prior = unsafe { ptr_load[PermitClaim](previous, 0) }
+                prior.next = claim.next
+                unsafe { ptr_store[PermitClaim](previous, 0, prior) }
+            }
+            let held = if now > acquired { now - acquired } else { 0 }
+            state.buckets[permit_hold_bucket(held)] += 1
+            state.available += claim.permits
+            state.live -= 1
+            unsafe {
+                ptr_store[PermitState](state_address, 0, state)
+                keel_sync_resource_publish(gate, owner, 0)
+            }
+            __free_state(address)
+            return Ok(state.available)
+        }
+        previous = address
+        address = claim.next
+    }
+    unsafe { keel_sync_resource_unlock(gate) }
+    return Err(PermitErr.InvalidRelease)
+}
+
 impl PermitPool {
     pub fn create(pool_id: u32, total_permits: i64) -> PermitPool {
         let cap = if total_permits > 0 { total_permits } else { 1 }
         let address = __alloc_state(sizeof[PermitState]())
         assert_msg(address != 0, "PermitPool state allocation failed")
+        let incarnation = unsafe { keel_resource_next_incarnation() }
         unsafe {
             ptr_store[PermitState](address, 0, PermitState {
-                total: cap, available: cap, live: 0, held: 0, next_generation: 1,
+                incarnation: incarnation, total: cap, available: cap, live: 0, held: 0, next_generation: 1,
                 closed: false, rejected: 0, timed_out: 0, canceled: 0, buckets: [0; 8],
             })
         }
         return PermitPool {
             pool_id: pool_id, total_permits: cap, available_permits: cap,
             wait_rejections: 0, bucket_le_1ms: 0, bucket_le_10ms: 0,
-            bucket_gt_10ms: 0, state: address, incarnation: unsafe { keel_resource_next_incarnation() },
+            bucket_gt_10ms: 0, state: address, incarnation: incarnation,
         }
     }
 
@@ -225,41 +279,13 @@ impl PermitPool {
         return (self.refresh(), Err(err))
     }
 
-    pub fn release(self, lease: PermitLease, now_mono_ns: u64) -> (PermitPool, Result[i64, PermitErr]) {
+    pub fn release(self, move lease: PermitLease, now_mono_ns: u64) -> (PermitPool, Result[i64, PermitErr]) {
         if lease.owner != self.state || lease.owner_incarnation != self.incarnation {
+            lease.destroy()
             return (self.refresh(), Err(PermitErr.InvalidRelease))
         }
-        let owner = builtin.lossy_to[usize](self.state)
-        let gate = unsafe { keel_sync_resource_lock(owner) }
-        let mut state = unsafe { ptr_load[PermitState](self.state, 0) }
-        let mut previous: i64 = 0
-        let mut address = state.held
-        while address != 0 {
-            let claim = unsafe { ptr_load[PermitClaim](address, 0) }
-            if claim.generation == lease.generation {
-                if previous == 0 {
-                    state.held = claim.next
-                } else {
-                    let mut prior = unsafe { ptr_load[PermitClaim](previous, 0) }
-                    prior.next = claim.next
-                    unsafe { ptr_store[PermitClaim](previous, 0, prior) }
-                }
-                let held = if now_mono_ns > lease.acquired_mono_ns { now_mono_ns - lease.acquired_mono_ns } else { 0 }
-                state.buckets[permit_hold_bucket(held)] += 1
-                state.available += claim.permits
-                state.live -= 1
-                unsafe {
-                    ptr_store[PermitState](self.state, 0, state)
-                    keel_sync_resource_publish(gate, owner, 0)
-                }
-                __free_state(address)
-                return (self.refresh(), Ok(state.available))
-            }
-            previous = address
-            address = claim.next
-        }
-        unsafe { keel_sync_resource_unlock(gate) }
-        return (self.refresh(), Err(PermitErr.InvalidRelease))
+        let released = lease.release(now_mono_ns)
+        return (self.refresh(), move released)
     }
 
     pub fn close(self) {

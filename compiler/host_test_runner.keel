@@ -12,7 +12,8 @@ import opt.persistent_test_host.{
     PersistentTestHost, TestHostError, TestRunSummary, encode_test_host_reply,
 }
 import build_cas.{build_blake3_bytes}
-import build_dag.{build_append_text, build_bytes}
+import build_dag.{build_append_text, build_bytes, build_quote}
+import driver_stdio.{agent_capture_test_diagnostics}
 import runtime_abi
 import std.bytes.{Bytes}
 import std.collections.{Vec}
@@ -34,6 +35,45 @@ extern "C" fn keel_fs_os_destroy(fs: i64)
 pub const TEST_HOST_DISABLE_ENV: String = "KEEL_PERSISTENT_TEST_HOST"
 pub const TEST_HOST_DISABLE_ENV_COMPAT: String = "KOVA_PERSISTENT_TEST_HOST"
 pub const TEST_IMAGE_ROOT_ENV: String = "KEEL_PERSISTENT_TEST_IMAGE_ROOT"
+pub const TEST_BATCH_AGGREGATE_ENV: String = "KEEL_PERSISTENT_TEST_AGGREGATE"
+
+pub struct TestTodoCase {
+    pub index: i64,
+    pub name: String,
+    pub reason: String,
+    pub file: String,
+    pub line: i64,
+    pub col: i64,
+    pub offset: i64,
+    pub length: i64,
+}
+
+pub fn host_test_todo_selector(index: i64) -> String {
+    return "--keel-test-todo=" + i64_text(index)
+}
+
+pub fn host_test_run_todos(cases: Vec[TestTodoCase], run: fn(String) -> i64, green_status: i64,
+    out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
+    let mut status = green_status
+    for item in cases {
+        let result = run(host_test_todo_selector(item.index))
+        if result < 0 {
+            if !err("error: cannot run isolated TODO test `" + item.name + "`\n") { return 2 }
+            status = 1
+        } else if result == 0 {
+            let message = "expected-failure test `" + item.name + "` unexpectedly passed. Remove `todo:` to lock it into the green ratchet."
+            agent_capture_test_diagnostics("{\"diagnostics\":[{\"code\":\"E0810\",\"severity\":\"error\",\"message\":" +
+                build_quote(message) + ",\"file\":" + build_quote(item.file) +
+                f",\"line\":{item.line},\"col\":{item.col},\"offset\":{item.offset},\"length\":{item.length}" +
+                f",\"end_line\":{item.line},\"end_col\":{item.col + item.length}" + "}]}")
+            if !err("E0810: " + message + "\n") { return 2 }
+            status = 1
+        } else if !out("[TODO/XFAIL] " + item.name + ": " + item.reason + "\n") {
+            return 2
+        }
+    }
+    return status
+}
 
 pub struct TestBatchPlan {
     pub eligible: bool,

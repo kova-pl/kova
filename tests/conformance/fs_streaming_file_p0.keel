@@ -1,0 +1,247 @@
+package tests.conformance.fs_streaming_file_p0
+
+import std.bytes.{Bytes}
+import std.fs.{File, FsErr, OsFs}
+import std.fs.capability.{FileKind, OpenOptions}
+import std.task.{TaskMgr, TaskScope}
+
+fn binary(first: u8, second: u8) -> Result[Bytes, FsErr] {
+    let bytes = Bytes.owned_with_capacity(2) catch { return Err(FsErr.Other) }
+    bytes.push_byte(first) catch { bytes.destroy(); return Err(FsErr.Other) }
+    bytes.push_byte(second) catch { bytes.destroy(); return Err(FsErr.Other) }
+    return Ok(bytes)
+}
+
+fn assert_chunk(buffer: Bytes, first: u8, second: u8) -> void {
+    defer buffer.destroy()
+    assert_eq(buffer.len(), 2)
+    assert_eq(buffer.at(0) ?? 254, first)
+    assert_eq(buffer.at(1) ?? 254, second)
+}
+
+fn write_chunks(fs: OsFs, path: String) -> Result[void, FsErr] {
+    let mut options = OpenOptions.read_write()
+    options.create = true
+    options.exclusive = true
+    let file = try File.open(fs, path, options)
+    defer { file.close() catch { assert_msg(false, "close file") } }
+
+    let first = try binary(65, 0)
+    defer first.destroy()
+    let second = try binary(0, 255)
+    defer second.destroy()
+    assert_eq(try file.write(first), 2)
+    assert_eq(try file.write(second), 2)
+    assert_chunk(try file.pread(1, 2), 0, 0)
+    assert_eq(try file.pwrite(0, second), 2)
+    assert_eq(try file.write(first), 2)
+    try file.fdatasync()
+
+    let metadata = try file.metadata()
+    assert_eq(metadata.size(), 6)
+    assert(metadata.is_file())
+    assert(!metadata.is_dir())
+    return Ok(void)
+}
+
+fn append_chunks(fs: OsFs, path: String) -> Result[void, FsErr] {
+    let mut options = OpenOptions.read_write()
+    options.append = true
+    let file = try fs.open_file(path, options)
+    defer { file.close() catch { assert_msg(false, "close file") } }
+    let tail = try binary(128, 0)
+    defer tail.destroy()
+    assert_eq(try file.append(tail), 2)
+    assert_eq(try file.write(tail), 2)
+    assert_eq(try file.pwrite(2, tail), 2)
+    try file.fsync()
+    assert_chunk(try file.read(2), 0, 255)
+    assert_chunk(try file.pread(6, 2), 128, 0)
+    assert_chunk(try file.read(2), 128, 0)
+    return Ok(void)
+}
+
+fn check_contents(fs: OsFs, path: String) -> Result[void, FsErr] {
+    let file = try File.open(fs, path, OpenOptions.read_only())
+    defer { file.close() catch { assert_msg(false, "close file") } }
+    assert_chunk(try file.read(2), 0, 255)
+    assert_chunk(try file.read(2), 128, 0)
+    assert_chunk(try file.read(2), 65, 0)
+    assert_chunk(try file.read(2), 128, 0)
+    assert_chunk(try file.read(2), 128, 0)
+    let eof = try file.read(2)
+    defer eof.destroy()
+    assert(eof.is_empty())
+    match file.write(eof) {
+        Err(FsErr.PermissionDenied) => {},
+        _ => assert_msg(false, "read-only handle permitted a write"),
+    }
+    match file.pread(9223372036854775808, 1) {
+        Err(FsErr.LimitExceeded) => {},
+        Ok(bytes) => { bytes.destroy(); assert_msg(false, "unrepresentable offset accepted") },
+        Err(_) => assert_msg(false, "wrong error for unrepresentable offset"),
+    }
+    return Ok(void)
+}
+
+fn expect_exclusive_open_failure(fs: OsFs, path: String) -> void {
+    let unexpected = File.open(fs, path, OpenOptions.create_new()) catch error {
+        assert_eq(error, FsErr.AlreadyExists)
+        return
+    }
+    unexpected.close() catch {}
+    assert_msg(false, "exclusive open accepted an existing file")
+}
+
+fn streaming_round_trip() -> Result[void, FsErr] {
+    let fs = try OsFs.open(".")
+    defer fs.destroy()
+    let temp = try fs.temp_dir()
+    let path = temp + "/payload.bin"
+    defer {
+        fs.remove(path) catch {}
+        fs.remove(temp) catch {}
+    }
+    try write_chunks(fs, path)
+    try append_chunks(fs, path)
+    try check_contents(fs, path)
+    expect_exclusive_open_failure(fs, path)
+    let mut truncate = OpenOptions.write_only()
+    truncate.truncate = true
+    let file = try File.open(fs, path, truncate)
+    defer { file.close() catch { assert_msg(false, "close file") } }
+    assert_eq((try file.metadata()).size(), 0)
+    return Ok(void)
+}
+
+fn directory_snapshot() -> Result[void, FsErr] {
+    let fs = try OsFs.open(".")
+    defer fs.destroy()
+    let temp = try fs.temp_dir()
+    let path = temp + "/long-directory-entry-name.bin"
+    let nested = temp + "/nested"
+    defer {
+        fs.remove(path) catch {}
+        fs.remove(nested) catch {}
+        fs.remove(temp) catch {}
+    }
+    try fs.write_atomic(path, "")
+    try fs.mkdir_all(nested)
+
+    let dir = try File.open(fs, temp, OpenOptions.read_only())
+    defer { dir.close() catch { assert_msg(false, "close directory") } }
+    let metadata = try dir.metadata()
+    assert(metadata.is_dir())
+    assert(!metadata.is_file())
+    let mut entries = try dir.readdir(2)
+    defer entries.destroy()
+    let mut saw_file = false
+    let mut saw_dir = false
+    while let Some(entry) = entries.next() catch { return Err(FsErr.Other) } {
+        match entry.kind {
+            FileKind.File => { assert_eq(entry.name, "long-directory-entry-name.bin"); saw_file = true },
+            FileKind.Directory => { assert_eq(entry.name, "nested"); saw_dir = true },
+            _ => assert_msg(false, "unexpected directory entry kind"),
+        }
+    }
+    assert(saw_file && saw_dir)
+    let again = try dir.readdir(2)
+    defer again.destroy()
+    assert_eq(again.remaining(), 2)
+
+    let unexpected = dir.readdir(1) catch error {
+        assert_eq(error, FsErr.LimitExceeded)
+        return Ok(void)
+    }
+    unexpected.destroy()
+    assert_msg(false, "directory limit ignored")
+    return Ok(void)
+}
+
+fn open_root_stream(path: String) -> Result[File, FsErr] {
+    let fs = try OsFs.open(path)
+    defer fs.destroy()
+    return File.open(fs, ".", OpenOptions.read_only())
+}
+
+@test
+fn streaming_binary_file() -> void {
+    streaming_round_trip() catch { assert_msg(false, "streaming round trip") }
+}
+
+@test
+fn streaming_directory_entries() -> void {
+    directory_snapshot() catch { assert_msg(false, "directory snapshot") }
+    let root = open_root_stream(".") catch { assert_msg(false, "open capability root"); return }
+    defer { root.close() catch { assert_msg(false, "close capability root") } }
+    let metadata = root.metadata() catch { assert_msg(false, "stat detached capability root"); return }
+    assert(metadata.is_dir())
+}
+
+fn expect_closed_root(fs: OsFs) -> void {
+    let unexpected = File.open(fs, ".", OpenOptions.read_only()) catch error {
+        assert_eq(error, FsErr.Closed)
+        return
+    }
+    unexpected.close() catch {}
+    assert_msg(false, "opened a stream after its root was destroyed")
+}
+
+@test
+fn streaming_rejects_destroyed_root() -> void {
+    let fs = OsFs.open(".") catch { assert_msg(false, "open capability root"); return }
+    let alias = fs
+    fs.destroy()
+    expect_closed_root(alias)
+
+    for _ in 0..128 {
+        let fresh = OsFs.open(".") catch { assert_msg(false, "open replacement root"); return }
+        defer fresh.destroy()
+        expect_closed_root(alias)
+        let stale_copy = alias
+        stale_copy.destroy()
+
+        let stream = File.open(fresh, ".", OpenOptions.read_only()) catch {
+            assert_msg(false, "destroying a stale root closed its replacement")
+            return
+        }
+        stream.close() catch { assert_msg(false, "close replacement root stream") }
+    }
+}
+
+@test
+fn streaming_from_a_task() -> void {
+    let manager = TaskMgr.isolated(1, 2)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, 0)
+    defer scope.destroy()
+    scope.spawn(streaming_binary_file) catch { assert_msg(false, "spawn streaming task"); return }
+    assert_eq(scope.join(), 0)
+}
+
+// BEGIN compile-fail unclosed-stream E0709
+//| import std.fs.{File, FsErr, OsFs}
+//| import std.fs.capability.{OpenOptions}
+//| fn dropped(fs: OsFs) -> Result[void, FsErr] {
+//|     let file = try File.open(fs, "payload", OpenOptions.read_only())
+//|     return Ok(void)
+//| }
+// END compile-fail
+
+// BEGIN compile-fail discarded-open E0711
+//| import std.fs.{File, OsFs}
+//| import std.fs.capability.{OpenOptions}
+//| fn dropped(fs: OsFs) -> void {
+//|     File.open(fs, "payload", OpenOptions.read_only())
+//| }
+// END compile-fail
+
+// BEGIN compile-fail removed-error-boundary E0800
+//| @error_boundary
+//| fn outdated() -> void {}
+// END compile-fail
+
+// BEGIN compile-fail removed-bounded-memory E0800
+//| @bounded_memory
+//| fn outdated() -> void {}
+// END compile-fail

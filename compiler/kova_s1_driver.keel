@@ -14,7 +14,7 @@ import host_obs_cli
 import host_hotpatch_uds
 import host_driver_tools
 import host_test_runner.{
-    TEST_IMAGE_ROOT_ENV, TestBatchDecision, TestBatchPlan, TestBatchStaging,
+    TEST_IMAGE_ROOT_ENV, TEST_BATCH_AGGREGATE_ENV, TestBatchDecision, TestBatchPlan, TestBatchStaging,
     host_test_batch_probe, host_test_batch_plan, host_test_cached_image, host_test_image_path,
     host_test_ensure_parent, host_test_host_enabled, host_test_record_image, host_test_stage_batch,
 }
@@ -126,6 +126,7 @@ fn stage1_compiler_options(frontend: Option[HfcScope], plan: DriverCommandPlan) 
     opts.emit_llvm = driver_has_option(plan, "--emit-llvm")
     opts.emit_sema_json = driver_has_option(plan, "--emit-sema-json")
     opts.json_diagnostics = plan.json_diagnostics
+    opts.warn_serial_suspend = driver_has_option(plan, "--warn-serial-suspend")
     opts.timings_chrome = driver_option(plan, "--timings-chrome") ?? { "" }
     opts.timings = driver_has_option(plan, "--timings") || driver_has_option(plan, "--time-report") || opts.timings_chrome != ""
     opts.timings_json = plan.command == "build" && driver_has_option(plan, "--json")
@@ -347,6 +348,7 @@ fn host_test_batch_sources(project: i64, count: i64) -> Vec[String] {
 }
 
 fn host_test_batch_options_ok(opts: CliOptions) -> bool {
+    if opts.warn_serial_suspend { return false }
     return str_eq(opts.backend, "llvm") && str_eq(opts.target, "") && str_eq(opts.probe, "") && str_eq(opts.kir_path, "") &&
         str_eq(opts.object_path, "") && str_eq(opts.header_path, "") && str_eq(opts.analysis_path, "") && str_eq(opts.depfile_path, "") &&
         str_eq(opts.analysis_filter, "") && str_eq(opts.graph, "") && str_eq(opts.wasm_split_plan, "") &&
@@ -386,18 +388,16 @@ fn host_test_execute_aggregate(opts: CliOptions, project: i64, plan: TestBatchPl
     let cached = host_test_cached_image(staged.root, staged.aggregate_path, variant)
     if cached != "" {
         let status = unsafe { host_run_test(cached, host_project_cwd(project), flag(opts.test_sim),
-            opts.test_seed, flag(opts.test_shrink), opts.track_alloc, flag(opts.sanitize_quarantine)) }
+            opts.test_seed, flag(opts.test_shrink), opts.track_alloc, flag(opts.sanitize_quarantine), None) }
         return if status >= 0 { status } else { -1 }
     }
     let image = host_test_image_path(staged.root)
     let image_parent = path_dirname(image)
     host_test_ensure_parent(image_parent) catch { return -1 }
-    let saved_image = unsafe { keel_env_get(TEST_IMAGE_ROOT_ENV) }
-    unsafe { keel_rt_set_env(TEST_IMAGE_ROOT_ENV, image) }
-    defer {
-        if saved_image != "" { unsafe { keel_rt_set_env(TEST_IMAGE_ROOT_ENV, saved_image) } }
-        else { unsafe { keel_rt_host_unsetenv(TEST_IMAGE_ROOT_ENV) } }
-    }
+    let saved = Vec[DriverSavedEnv].new()
+    defer driver_env_restore(saved)
+    driver_env_set(saved, TEST_IMAGE_ROOT_ENV, image) catch { return -1 }
+    driver_env_set(saved, TEST_BATCH_AGGREGATE_ENV, "1") catch { return -1 }
     let executable = unsafe { keel_rt_host_executable() }
     if str_eq(executable, "") { return -1 }
     let mut child = Cmd.new(executable) catch { return -1 }
@@ -503,6 +503,7 @@ fn stage1_check_source(path: String, opts: CliOptions) -> Result[String, String]
 
 fn stage1_check_source_snapshot(path: String, opts: CliOptions, project: i64) -> (String, bool) {
     let mut st = st_new(false)
+    if opts.warn_serial_suspend { st.serial_perf = Some(serial_perf()) }
     st.frontend = opts.frontend
     configure_annotation_target_triple(st, opts.target)
     write_state_cell(st.check_only, 1)

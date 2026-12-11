@@ -33,7 +33,7 @@ class TestV05xObsEffectExtensions13(unittest.TestCase):
         self.assertIn('"sync_lock_guard"', ann)
         self.assertIn("DECL_SYNC_LOCK_GUARD", sc)
         self.assertIn("check_live_sync_lock_guards", sc)
-        self.assertIn('"E0975"', sc)
+        self.assertIn('"E0975"', (ROOT / "compiler/move_flow.keel").read_text())
         self.assertIn("lock_guard_exit_block", sema_lg)
         self.assertIn("lock_guard_explicit_release", sema_lg)
         self.assertIn("@sync_lock_guard", locks)

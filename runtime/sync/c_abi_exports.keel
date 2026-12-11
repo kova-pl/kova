@@ -224,6 +224,8 @@ fn broadcast_recv_wait(ch: *const Broadcast, cursor: *mut u64, out: *mut i64, sk
 extern "C" fn keel_sync_resource_publish_one(source: usize, owner: usize, waiters: usize)
 extern "C" fn keel_sync_resource_preceded(owner: usize, node: usize, modes: u32) -> bool
 extern "C" fn keel_task_is_canceled() -> bool
+extern "C" fn keel_sync_comutex_observe(owner: usize, acquired: bool)
+extern "C" fn keel_sync_wait_comutex(owner: usize, predicate: Predicate, cancel: *mut void, deadline: i64) -> i32
 
 @export("keel_comutex_init")
 fn comutex_init(mutex: *mut bool) { unsafe { *mutex = false } }
@@ -242,7 +244,10 @@ fn comutex_try_lock(mutex: *mut bool) -> bool {
     let owner = builtin.addr(mutex)
     let source = unsafe { keel_sync_resource_lock(owner) }
     let status = comutex_take(owner)
-    unsafe { keel_sync_resource_unlock(source) }
+    unsafe {
+        if status == READY { keel_sync_comutex_observe(owner, true) }
+        keel_sync_resource_unlock(source)
+    }
     return status == READY
 }
 
@@ -251,7 +256,7 @@ fn comutex_lock(mutex: *mut bool, cancel: *mut void, deadline: i64) -> i32 {
     let apply: Predicate = |owner: usize, _a: usize, _b: usize, _c: usize, _node: usize| {
         return comutex_take(owner)
     }
-    return unsafe { keel_sync_wait_resource(builtin.addr(mutex), apply, 0, 0, 0, cancel, deadline, true, true, false) }
+    return unsafe { keel_sync_wait_comutex(builtin.addr(mutex), apply, cancel, deadline) }
 }
 
 @export("keel_comutex_unlock")
@@ -260,6 +265,7 @@ fn comutex_unlock(mutex: *mut bool) {
     let source = unsafe { keel_sync_resource_lock(owner) }
     unsafe {
         *mutex = false
+        keel_sync_comutex_observe(owner, false)
         keel_sync_resource_publish(source, owner, 0)
     }
 }

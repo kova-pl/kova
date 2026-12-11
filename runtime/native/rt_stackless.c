@@ -7,6 +7,7 @@
 #include "keel/runtime/rt_wasm.h"
 
 #if !defined(__wasm__)
+#include "rt_causal_internal.h"
 #include "rt_sched_sync_internal.h"
 #include "rt_task_local_internal.h"
 #include "../obs/task_envelope.h"
@@ -56,6 +57,7 @@ struct keel_sl_task {
     keel_async_slab_t slab;
     keel_async_frame_hdr_t* frame_head;
     keel_task_envelope_64b_t envelope;
+    keel_task_causal_slot_t causal;
     keel_task_local_t* task_local;
     keel_exec_rec_t* carrier;
     uint64_t sleep_deadline;
@@ -78,6 +80,11 @@ struct keel_sl_task {
 
 static KEEL_THREAD_LOCAL keel_sl_task_t* sl_current_task;
 static KEEL_THREAD_LOCAL int64_t sl_last_status;
+
+keel_task_causal_slot_t* keel_stackless_causal_slot(void) {
+    keel_sl_task_t* task = sl_current_task;
+    return task && task->carrier == keel_task_current_exec() ? &task->causal : NULL;
+}
 
 keel_task_local_t** keel_stackless_task_local_slot(void) {
     keel_sl_task_t* task = sl_current_task;
@@ -485,6 +492,7 @@ static uint64_t next_timer_deadline(keel_sl_sched_t* sched) {
 static void task_release(keel_sl_task_t* task) {
     keel_task_envelope_release(&task->envelope);
     keel_task_local_release(task->task_local);
+    keel_task_causal_clear_admissions(&task->causal);
     keel_task_aligned_free(task);
 }
 

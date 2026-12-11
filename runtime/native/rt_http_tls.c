@@ -53,16 +53,22 @@ struct http_shutdown {
     bool stopping;
 };
 
-typedef struct {
+typedef struct http_wire {
+    struct http_wire* registry_next;
+    int64_t handle;
     int64_t fd;
     int64_t tls;
     http_peer_t* peer;
     int64_t flags;
+    uint64_t writer_generation;
+    int64_t writer_remaining;
+    bool writer_done;
     uint64_t header_ns;
     uint64_t idle_ns;
     uint64_t scan_deadline;
     uint64_t scan_first_byte;
     uint64_t scan_progress_deadline;
+    uint64_t scan_consumed_bytes;
     int32_t error;
     bool received;
     bool pooled;
@@ -424,8 +430,58 @@ void keel_http_peer_close(int64_t handle) {
     release_peer(peer);
 }
 
+/* Only live wires occupy the registry: no tombstones or arena-owned state.
+ * IDs never repeat, even when malloc reuses a wire's address. As with the
+ * transport itself, callers serialize operations on each connection. The
+ * gate permits independent connections to register/retire on other threads. */
+#define HTTP_WIRE_BUCKETS 256
+static http_wire_t* http_wires[HTTP_WIRE_BUCKETS];
+static uint64_t http_wire_next_handle = 1;
+static atomic_flag http_wire_gate = ATOMIC_FLAG_INIT;
+
+static void wire_registry_lock(void) {
+    while (atomic_flag_test_and_set_explicit(&http_wire_gate, memory_order_acquire)) {}
+}
+
+static void wire_registry_unlock(void) {
+    atomic_flag_clear_explicit(&http_wire_gate, memory_order_release);
+}
+
+static http_wire_t** wire_slot(int64_t handle) {
+    http_wire_t** slot = &http_wires[(uint64_t)handle % HTTP_WIRE_BUCKETS];
+    while (*slot && (*slot)->handle != handle) slot = &(*slot)->registry_next;
+    return slot;
+}
+
 static http_wire_t* wire_handle(int64_t handle) {
-    return (http_wire_t*)(intptr_t)handle;
+    if (handle <= 0) return NULL;
+    wire_registry_lock();
+    http_wire_t* wire = *wire_slot(handle);
+    wire_registry_unlock();
+    return wire;
+}
+
+static int64_t wire_register(http_wire_t* wire) {
+    wire_registry_lock();
+    if (http_wire_next_handle > INT64_MAX) {
+        wire_registry_unlock();
+        return 0;
+    }
+    wire->handle = (int64_t)http_wire_next_handle++;
+    http_wire_t** bucket = &http_wires[(uint64_t)wire->handle % HTTP_WIRE_BUCKETS];
+    wire->registry_next = *bucket;
+    *bucket = wire;
+    wire_registry_unlock();
+    return wire->handle;
+}
+
+static http_wire_t* wire_unregister(int64_t handle) {
+    wire_registry_lock();
+    http_wire_t** slot = wire_slot(handle);
+    http_wire_t* wire = *slot;
+    if (wire) *slot = wire->registry_next;
+    wire_registry_unlock();
+    return wire;
 }
 
 static int64_t wire_open(int64_t fd, int64_t tls, const char* host, http_peer_t* peer) {
@@ -447,8 +503,13 @@ static int64_t wire_open(int64_t fd, int64_t tls, const char* host, http_peer_t*
         keel_os_mutex_unlock(&peer->owner->mutex);
     }
     memcpy(wire->host, host, host_capacity);
+    int64_t handle = wire_register(wire);
+    if (!handle) {
+        keel_rt_audit_free(wire, allocation_size);
+        goto failed;
+    }
     keel_rt_audit_change_handles(1);
-    return (int64_t)(intptr_t)wire;
+    return handle;
 
 failed:
     if (peer) retire_peer(peer);
@@ -488,8 +549,7 @@ static void wire_release_data(http_wire_t* wire) {
     wire->pooled = false;
 }
 
-void keel_http_wire_disconnect(int64_t handle) {
-    http_wire_t* wire = wire_handle(handle);
+static void wire_disconnect(http_wire_t* wire) {
     if (!wire) return;
     if (wire->fd < 0) {
         wire_release_data(wire);
@@ -508,15 +568,21 @@ void keel_http_wire_disconnect(int64_t handle) {
     }
 }
 
+void keel_http_wire_disconnect(int64_t handle) {
+    wire_disconnect(wire_handle(handle));
+}
+
 void keel_http_wire_destroy(int64_t handle) {
-    http_wire_t* wire = wire_handle(handle);
+    http_wire_t* wire = wire_unregister(handle);
     if (!wire) return;
-    keel_http_wire_disconnect(handle);
+    wire_disconnect(wire);
     keel_rt_audit_free(wire, wire->allocation_size);
     keel_rt_audit_change_handles(-1);
 }
 
 int64_t keel_http_wire_tcp_writer(int64_t handle) {
+    /* Compatibility with the legacy std/http binding. Writes go through
+     * the wire so TLS and the request lifetime stay attached to it. */
     (void)handle;
     return 0;
 }
@@ -533,7 +599,36 @@ int64_t keel_http_wire_flags(int64_t handle) {
 
 void keel_http_wire_set_flags(int64_t handle, int64_t flags) {
     http_wire_t* wire = wire_handle(handle);
-    wire->flags = flags;
+    if (wire) wire->flags = flags;
+}
+
+uint64_t keel_http_wire_writer_begin(int64_t handle, int64_t limit) {
+    http_wire_t* wire = wire_handle(handle);
+    if (!wire || wire->fd < 0 || wire->writer_generation == UINT64_MAX) return 0;
+    ++wire->writer_generation;
+    wire->writer_remaining = limit;
+    wire->writer_done = false;
+    return wire->writer_generation;
+}
+
+int32_t keel_http_wire_writer_take(int64_t handle, uint64_t generation, int64_t size) {
+    http_wire_t* wire = wire_handle(handle);
+    if (!wire || wire->fd < 0 || !generation || wire->writer_generation != generation || wire->writer_done || size < 0)
+        return KEEL_HTTP_MALFORMED;
+    if (size == 0) return 0;
+    if (size > wire->writer_remaining) {
+        wire->writer_done = true;
+        return KEEL_HTTP_TOO_LARGE;
+    }
+    wire->writer_remaining -= size;
+    return 0;
+}
+
+int32_t keel_http_wire_writer_finish(int64_t handle, uint64_t generation) {
+    http_wire_t* wire = wire_handle(handle);
+    if (!wire || wire->fd < 0 || !generation || wire->writer_generation != generation || wire->writer_done) return 0;
+    wire->writer_done = true;
+    return 1;
 }
 
 int32_t keel_http_wire_error(int64_t handle) {
@@ -564,6 +659,7 @@ void keel_http_wire_timeouts(int64_t handle, uint64_t header_ns, uint64_t idle_n
 
 int32_t keel_http_wire_claim(int64_t handle) {
     http_wire_t* wire = wire_handle(handle);
+    if (!wire || wire->fd < 0) return 0;
     http_peer_t* peer = wire->peer;
     if (!peer) return 1;
     http_shutdown_t* shutdown = peer->owner;
@@ -580,6 +676,7 @@ int32_t keel_http_wire_claim(int64_t handle) {
 
 int32_t keel_http_wire_can_keep_alive(int64_t handle) {
     http_wire_t* wire = wire_handle(handle);
+    if (!wire || wire->fd < 0) return 0;
     http_peer_t* peer = wire->peer;
     if (!peer) return 1;
     http_shutdown_t* shutdown = peer->owner;
@@ -591,6 +688,7 @@ int32_t keel_http_wire_can_keep_alive(int64_t handle) {
 
 int32_t keel_http_wire_complete(int64_t handle) {
     http_wire_t* wire = wire_handle(handle);
+    if (!wire || wire->fd < 0) return 0;
     http_peer_t* peer = wire->peer;
     if (!peer) return 1;
     http_shutdown_t* shutdown = peer->owner;
@@ -733,18 +831,22 @@ static int64_t fill(http_wire_t* wire, size_t limit, uint64_t deadline) {
     return n;
 }
 
-/* Buffered bytes belong to the current frame until take() consumes it.
- * Use their rate budget as a readiness deadline even if the peer goes silent. */
-static int64_t fill_frame(http_wire_t* wire, size_t limit, uint64_t header_deadline) {
+/* Consumed headers, payload and chunk lines still count toward this exchange's
+ * rate budget. Streaming take() calls must not restart or shrink that budget. */
+static uint64_t frame_deadline(http_wire_t* wire, uint64_t header_deadline) {
     uint64_t deadline = earlier_deadline(header_deadline, deadline_after(wire->idle_ns));
     if (wire->scan_progress_deadline) {
-        uint64_t bytes = wire->end - wire->start;
+        uint64_t bytes = wire->scan_consumed_bytes + wire->end - wire->start;
         uint64_t rate_ns = bytes * UINT64_C(1000000000) / HTTP_MIN_READ_BYTES_PER_SEC;
         if (rate_ns < HTTP_RATE_GRACE_NS) rate_ns = HTTP_RATE_GRACE_NS;
         deadline = earlier_deadline(deadline, wire->scan_progress_deadline);
         deadline = earlier_deadline(deadline, deadline_from(wire->scan_first_byte, rate_ns));
     }
-    return fill(wire, limit, deadline);
+    return deadline;
+}
+
+static int64_t fill_frame(http_wire_t* wire, size_t limit, uint64_t header_deadline) {
+    return fill(wire, limit, frame_deadline(wire, header_deadline));
 }
 
 static const char* frame_error(http_wire_t* wire, int64_t error) {
@@ -761,6 +863,7 @@ static const char* take(http_wire_t* wire, size_t bytes) {
     memcpy(text, wire->data + wire->start, bytes);
     text[bytes] = '\0';
     wire->received = true;
+    wire->scan_consumed_bytes += bytes;
     wire->start += bytes;
     if (wire->start == wire->end) wire_release_data(wire);
     return text;
@@ -777,6 +880,7 @@ int64_t keel_http_wire_scan_begin(int64_t handle, int32_t track_progress, int64_
     uint64_t now = keel_monotonic_now_ns();
     wire->scan_deadline = wire->received ? 0 : deadline_from(now, wire->header_ns);
     wire->scan_progress_deadline = track_progress ? deadline_from(now, HTTP_EXCHANGE_NS) : 0;
+    wire->scan_consumed_bytes = 0;
     uint64_t first_wait = earlier_deadline(wire->scan_deadline, deadline_from(now, wire->idle_ns));
     first_wait = earlier_deadline(first_wait, wire->scan_progress_deadline);
     if (wire->peer) {
@@ -830,8 +934,13 @@ int64_t keel_http_wire_read_to_close(int64_t handle, int64_t max_bytes) {
     if (!wire || wire->fd < 0 || max_bytes <= 0) return 0;
     if (wire->error) return wire->error;
     size_t limit = max_bytes < HTTP_BUFFER_SIZE ? (size_t)max_bytes : HTTP_BUFFER_SIZE;
+    uint64_t deadline = frame_deadline(wire, 0);
+    if (deadline && keel_monotonic_now_ns() >= deadline) {
+        frame_error(wire, KEEL_HTTP_TIMED_OUT);
+        return wire->error;
+    }
     if (wire->start == wire->end) {
-        int64_t n = fill(wire, limit, deadline_after(wire->idle_ns));
+        int64_t n = fill_frame(wire, limit, 0);
         if (n <= 0) {
             if (n < 0) frame_error(wire, n);
             else wire_release_data(wire);
@@ -847,10 +956,7 @@ void keel_http_wire_scan_fail(int64_t handle, int32_t error) {
     if (wire) frame_error(wire, error);
 }
 
-static int64_t wire_send_span(http_wire_t* wire, const char* data, int64_t bytes) {
-    if (!wire->tls) {
-        return keel_tcp_send_bytes(wire->fd, data, bytes) == bytes ? bytes : KEEL_HTTP_IO_FAILED;
-    }
+static int64_t wire_send_tls_span(http_wire_t* wire, const char* data, int64_t bytes) {
     uint64_t deadline = deadline_after(wire->idle_ns);
     int64_t sent = 0;
     while (sent < bytes) {
@@ -861,78 +967,75 @@ static int64_t wire_send_span(http_wire_t* wire, const char* data, int64_t bytes
     return sent;
 }
 
-int64_t keel_http_wire_send(int64_t handle, const char* data, int64_t bytes) {
-    http_wire_t* wire = wire_handle(handle);
-    if (!wire || wire->fd < 0 || !data || bytes < 0) return KEEL_HTTP_IO_FAILED;
-    return wire_send_span(wire, data, bytes);
+/* Cap each syscall at INT_MAX bytes, including on Winsock where vector
+ * element lengths are narrower than size_t on 64-bit targets. */
+static int64_t wire_send_vector(keel_socket_t socket, const char* head, size_t head_size,
+                                 const char* body, size_t body_size) {
+    if (head_size > INT_MAX) head_size = INT_MAX;
+    if (body_size > INT_MAX - head_size) body_size = INT_MAX - head_size;
+    if (!head_size) return send(socket, body, (int)body_size, KEEL_SEND_FLAGS);
+    if (!body_size) return send(socket, head, (int)head_size, KEEL_SEND_FLAGS);
+#if defined(_WIN32)
+    WSABUF parts[] = {{(ULONG)head_size, (char*)head}, {(ULONG)body_size, (char*)body}};
+    DWORD sent = 0;
+    return WSASend(socket, parts, 2, &sent, 0, NULL, NULL) == 0 ? (int64_t)sent : -1;
+#else
+    struct iovec parts[] = {{(void*)head, head_size}, {(void*)body, body_size}};
+    struct msghdr message = {.msg_iov = parts, .msg_iovlen = 2};
+    return sendmsg(socket, &message, KEEL_SEND_FLAGS);
+#endif
 }
 
-/* Head and body go out together in one scatter/gather syscall on the hot
- * cleartext path, so splitting the join never costs an extra packet. */
 static int64_t wire_send_parts(http_wire_t* wire, const char* head, size_t head_size,
                                const char* body, size_t body_size) {
-#if !defined(_WIN32)
-    if (wire->tls)
-#endif
-    {
-        int64_t sent = wire_send_span(wire, head, (int64_t)head_size);
-        if (sent < 0) return sent;
-        if (body_size) {
-            int64_t more = wire_send_span(wire, body, (int64_t)body_size);
-            if (more < 0) return more;
-            sent += more;
-        }
-        return sent;
+    if (wire->tls) {
+        int64_t first = wire_send_tls_span(wire, head, (int64_t)head_size);
+        if (first < 0) return first;
+        int64_t second = wire_send_tls_span(wire, body, (int64_t)body_size);
+        return second < 0 ? second : first + second;
     }
-#if !defined(_WIN32)
-    struct iovec iov[] = {{(void*)head, head_size}, {(void*)body, body_size}};
-    size_t total = head_size + body_size;
-    struct msghdr msg = {0};
-    msg.msg_iov = iov;
-    msg.msg_iovlen = body_size ? 2 : 1;
-#if defined(__linux__)
-    const int flags = KEEL_SEND_FLAGS;
-#else
-    const int flags = 0;
-#endif
+
+    const size_t total = head_size + body_size;
+    keel_cancel_state_t* cancel = keel_cancel_current();
+    uint64_t deadline = deadline_after(wire->idle_ns);
     size_t sent = 0;
     while (sent < total) {
-        ssize_t n = sendmsg((int)wire->fd, &msg, flags);
+        if (keel_cancel_is_canceled(cancel)) return KEEL_HTTP_IO_FAILED;
+        size_t first = sent < head_size ? sent : head_size;
+        size_t second = sent - first;
+        int64_t n = wire_send_vector((keel_socket_t)wire->fd, head_size ? head + first : NULL,
+                                      head_size - first, body_size ? body + second : NULL,
+                                      body_size - second);
         if (n > 0) {
-            size_t left = (size_t)n;
-            sent += left;
-            while (msg.msg_iovlen && left >= msg.msg_iov->iov_len) {
-                left -= msg.msg_iov->iov_len;
-                ++msg.msg_iov;
-                --msg.msg_iovlen;
-            }
-            if (left && msg.msg_iovlen) {
-                msg.msg_iov->iov_base = (char*)msg.msg_iov->iov_base + left;
-                msg.msg_iov->iov_len -= left;
-            }
+            sent += (size_t)n;
+            deadline = deadline_after(wire->idle_ns);
             continue;
         }
-        if (n < 0 && errno == EINTR) continue;
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            keel_io_err_t ready = keel_reactor_wait_fd(
-                keel_default_reactor(), (intptr_t)wire->fd, KEEL_REACTOR_WRITE,
-                keel_cancel_current(), deadline_after(wire->idle_ns));
-            if (ready == KEEL_IO_OK) continue;
+        if (n == 0) return KEEL_HTTP_IO_FAILED;
+        int error = socket_error();
+        if (socket_interrupted(error)) continue;
+        if (!socket_would_block(error)) return KEEL_HTTP_IO_FAILED;
+        keel_io_err_t ready = keel_reactor_wait_fd(
+            keel_default_reactor(), (intptr_t)wire->fd, KEEL_REACTOR_WRITE, cancel, deadline);
+        if (ready != KEEL_IO_OK) {
             return ready == KEEL_IO_WOULD_BLOCK ? KEEL_HTTP_TIMED_OUT : KEEL_HTTP_IO_FAILED;
         }
-        return KEEL_HTTP_IO_FAILED;
     }
     return (int64_t)sent;
-#endif
 }
 
 int64_t keel_http_wire_send_parts(int64_t handle, const char* head, int64_t head_size,
                                   const char* body, int64_t body_size) {
     http_wire_t* wire = wire_handle(handle);
-    if (!wire || wire->fd < 0) return KEEL_HTTP_IO_FAILED;
-    if (!head || head_size < 0 || (!body && body_size) || body_size < 0 ||
-        head_size > INT64_MAX - body_size) return KEEL_HTTP_IO_FAILED;
+    if (!wire || wire->fd < 0 || head_size < 0 || (head_size && !head) ||
+        body_size < 0 || (body_size && !body) || head_size > INT64_MAX - body_size ||
+        (uint64_t)head_size + (uint64_t)body_size > SIZE_MAX) return KEEL_HTTP_IO_FAILED;
     return wire_send_parts(wire, head, (size_t)head_size, body, (size_t)body_size);
+}
+
+int64_t keel_http_wire_send(int64_t handle, const char* data, int64_t bytes) {
+    if (!data) return KEEL_HTTP_IO_FAILED;
+    return keel_http_wire_send_parts(handle, data, bytes, NULL, 0);
 }
 
 /* The frame produced by the scanner already carries a terminator, so

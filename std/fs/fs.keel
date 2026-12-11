@@ -3,6 +3,7 @@
 package std.fs
 
 import std.bytes.{Bytes}
+import std.fs.capability.{DirEntry, FileKind, Metadata, OpenOptions, ReadDir, ReadDirBuilder}
 import std.internal.opaque.{OpaqueHandle}
 import std.internal.rt
 
@@ -21,6 +22,18 @@ extern "C" fn keel_fs_os_last_err() -> i64
 extern "C" fn keel_osfs_read_at_bytes(fs: i64, path: String, path_len: usize, offset: u64,
     data: *mut u8, len: usize, count: *mut usize) -> i32
 
+extern "C" fn keel_fs_stream_open(fs: i64, path: String, path_len: i64, mode: i64) -> i64
+extern "C" fn keel_fs_stream_read(file: i64, offset: i64, len: i64, bytes: i64) -> i64
+extern "C" fn keel_fs_stream_write(file: i64, offset: i64, bytes: i64) -> i64
+extern "C" fn keel_fs_stream_sync(file: i64, data_only: bool) -> i64
+extern "C" fn keel_fs_stream_metadata(file: i64) -> i64
+extern "C" fn keel_fs_stream_readdir(file: i64, limit: i64) -> i64
+extern "C" fn keel_fs_stream_dir_count(snapshot: i64) -> i64
+extern "C" fn keel_fs_stream_dir_name(snapshot: i64, index: i64) -> String
+extern "C" fn keel_fs_stream_dir_kind(snapshot: i64, index: i64) -> i64
+extern "C" fn keel_fs_stream_dir_destroy(snapshot: i64) -> void
+extern "C" fn keel_fs_stream_close(file: i64) -> i64
+
 pub enum FsErr {
     NotFound,
     PermissionDenied,
@@ -28,16 +41,26 @@ pub enum FsErr {
     LimitExceeded,
     ReadOnly,
     Other,
+    Closed,
+    InvalidOptions,
+    AlreadyExists,
+    NotAFile,
+    NotADirectory,
 }
 
 fn fs_error(status: i64) -> FsErr {
-    // KEEL_IO_* in rt_io.h.
+    // KEEL_IO_* in rt_io.h and streaming-specific statuses in rt_fs.c.
     return match status {
+        2 => FsErr.Closed,
         3 => FsErr.LimitExceeded,
         5 => FsErr.PermissionDenied,
         6 => FsErr.NotFound,
         7 => FsErr.ReadOnly,
         8 => FsErr.InvalidPath,
+        11 => FsErr.InvalidOptions,
+        12 => FsErr.AlreadyExists,
+        13 => FsErr.NotAFile,
+        14 => FsErr.NotADirectory,
         _ => FsErr.Other,
     }
 }
@@ -50,6 +73,8 @@ fn fs_result(status: i64) -> Result[void, FsErr] {
 }
 
 struct OsFsTag {}
+
+struct FileTag {}
 
 pub struct OsFs {
     handle: OpaqueHandle[OsFsTag],
@@ -67,6 +92,10 @@ impl OsFs {
 
     pub fn mkdir_all(self, path: String) -> Result[void, FsErr] {
         return fs_result(unsafe { keel_fs_os_mkdir_all(self.handle.raw(), path) })
+    }
+
+    pub fn open_file(self, path: String, options: OpenOptions) -> Result[File, FsErr] {
+        return File.open(self, path, options)
     }
 
     // Creates a unique direct child of the root and returns its relative name.
@@ -198,6 +227,137 @@ impl OsFs {
 
     pub fn destroy(self) -> void {
         unsafe { keel_fs_os_destroy(self.handle.raw()) }
+    }
+}
+
+// An open regular file or read-only directory rooted at the supplied OsFs.
+// The handle remains valid after the originating OsFs is destroyed.
+@unique
+pub struct File {
+    handle: OpaqueHandle[FileTag],
+}
+
+impl File {
+    // Opens a relative path. A read-only "." opens the capability root.
+    // Rooted streams reject symlinks in every path component.
+    pub fn open(fs: OsFs, path: String, options: OpenOptions) -> Result[File, FsErr] {
+        if !options.is_valid() || options.follow_symlinks {
+            return Err(FsErr.InvalidOptions)
+        }
+        // Mode bits in rt_fs.c.
+        let mode = (if options.read { 1 } else { 0 }) |
+            (if options.write { 2 } else { 0 }) |
+            (if options.create { 4 } else { 0 }) |
+            (if options.exclusive { 8 } else { 0 }) |
+            (if options.truncate { 16 } else { 0 }) |
+            (if options.append { 32 } else { 0 })
+        let handle = unsafe { keel_fs_stream_open(fs.handle.raw(), path, path.len, mode) }
+        if handle < 0 { return Err(fs_error(-handle)) }
+        return Ok(File { handle: OpaqueHandle[FileTag].from_raw(handle) })
+    }
+
+    // Reads up to max_bytes. The caller owns the returned buffer.
+    // An empty buffer for a positive request marks EOF.
+    pub fn read(self, max_bytes: i64) -> Result[Bytes, FsErr] {
+        return self.read_offset(-1, max_bytes)
+    }
+
+    // Reads without advancing the sequential cursor.
+    pub fn pread(self, offset: u64, max_bytes: i64) -> Result[Bytes, FsErr] {
+        if offset > 9223372036854775807 { return Err(FsErr.LimitExceeded) }
+        return self.read_offset(builtin.lossy_to[i64](offset), max_bytes)
+    }
+
+    fn read_offset(self, offset: i64, max_bytes: i64) -> Result[Bytes, FsErr] {
+        if max_bytes < 0 { return Err(FsErr.LimitExceeded) }
+        // Match the maximum single native transfer size.
+        let capacity = if max_bytes < 1073741824 { max_bytes } else { 1073741824 }
+        let buffer = Bytes.owned_with_capacity(capacity) catch { return Err(FsErr.Other) }
+        let count = unsafe {
+            keel_fs_stream_read(self.handle.raw(), offset, capacity, buffer.runtime_handle())
+        }
+        if count < 0 {
+            buffer.destroy()
+            return Err(fs_error(-count))
+        }
+        buffer.set_len(count)
+        return Ok(buffer)
+    }
+
+    // Writes at the current cursor, or at EOF when opened with append.
+    // Writes can be short. The returned count is the number of bytes written.
+    pub fn write(self, data: Bytes) -> Result[i64, FsErr] {
+        return self.write_offset(-1, data)
+    }
+
+    // Writes at offset without advancing the cursor, even in append mode.
+    pub fn pwrite(self, offset: u64, data: Bytes) -> Result[i64, FsErr] {
+        if offset > 9223372036854775807 { return Err(FsErr.LimitExceeded) }
+        return self.write_offset(builtin.lossy_to[i64](offset), data)
+    }
+
+    // Atomically selects EOF for this write. Appending leaves the sequential
+    // cursor unchanged, including write() calls made in append mode.
+    pub fn append(self, data: Bytes) -> Result[i64, FsErr] {
+        return self.write_offset(-2, data)
+    }
+
+    fn write_offset(self, offset: i64, data: Bytes) -> Result[i64, FsErr] {
+        let count = unsafe { keel_fs_stream_write(self.handle.raw(), offset, data.runtime_handle()) }
+        if count < 0 { return Err(fs_error(-count)) }
+        return Ok(count)
+    }
+
+    pub fn fsync(self) -> Result[void, FsErr] {
+        return fs_result(-(unsafe { keel_fs_stream_sync(self.handle.raw(), false) }))
+    }
+
+    // Uses full synchronization on platforms without a separate data flush.
+    pub fn fdatasync(self) -> Result[void, FsErr] {
+        return fs_result(-(unsafe { keel_fs_stream_sync(self.handle.raw(), true) }))
+    }
+
+    pub fn metadata(self) -> Result[Metadata, FsErr] {
+        let size = unsafe { keel_fs_stream_metadata(self.handle.raw()) }
+        if size == -1 { return Ok(Metadata { kind: FileKind.Directory, len: 0 }) }
+        if size < 0 { return Err(fs_error(-size)) }
+        return Ok(Metadata { kind: FileKind.File, len: builtin.lossy_to[u64](size) })
+    }
+
+    // Takes a fresh bounded snapshot of the open directory. The caller owns
+    // the returned iterator and must consume it with destroy().
+    pub fn readdir(self, max_entries: i64) -> Result[ReadDir, FsErr] {
+        let snapshot = unsafe { keel_fs_stream_readdir(self.handle.raw(), max_entries) }
+        if snapshot < 0 { return Err(fs_error(-snapshot)) }
+        defer { unsafe { keel_fs_stream_dir_destroy(snapshot) } }
+        let mut builder = ReadDirBuilder.create(max_entries) catch { return Err(FsErr.Other) }
+        let count = unsafe { keel_fs_stream_dir_count(snapshot) }
+        for index in 0..count {
+            let name = unsafe { keel_fs_stream_dir_name(snapshot, index) }
+            if name.len == 0 {
+                builder.destroy()
+                return Err(FsErr.InvalidPath)
+            }
+            let kind = match unsafe { keel_fs_stream_dir_kind(snapshot, index) } {
+                1 => FileKind.File,
+                2 => FileKind.Directory,
+                3 => FileKind.Symlink,
+                _ => FileKind.Other,
+            }
+            // The foreign string borrows the snapshot's storage.
+            let owned = name + ""
+            if !builder.try_push(DirEntry { name: owned, kind: kind }) {
+                builder.destroy()
+                return Err(FsErr.LimitExceeded)
+            }
+        }
+        return Ok(builder.finish())
+    }
+
+    // Consumes the handle even when the OS reports an error during close.
+    pub fn close(move self) -> Result[void, FsErr] {
+        let File { handle: handle } = move self
+        return fs_result(-(unsafe { keel_fs_stream_close(handle.raw()) }))
     }
 }
 

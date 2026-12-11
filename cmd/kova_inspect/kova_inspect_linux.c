@@ -74,6 +74,26 @@ static int detect_lock_cycle(const keel_obs_shm_lock_edge_t* edges, uint32_t cou
     return 0;
 }
 
+static const keel_obs_shm_payload_t* decode_layout(const void* mapping, size_t bytes,
+                                                     const keel_boot_contract_header_v1_t** boot) {
+    if (bytes >= sizeof(keel_obs_shm_header_t)) {
+        const keel_obs_shm_header_t* hdr = mapping;
+        if (__atomic_load_n(&hdr->magic, __ATOMIC_ACQUIRE) == KEEL_OBS_SHM_MAGIC &&
+            (hdr->version == KEEL_OBS_SHM_VERSION_V2 || hdr->version == KEEL_OBS_SHM_VERSION_V1) &&
+            hdr->boot.magic == KEEL_BOOT_CONTRACT_MAGIC_V1 &&
+            hdr->boot.header_bytes == sizeof(hdr->boot)) {
+            *boot = &hdr->boot;
+            return &hdr->payload;
+        }
+    }
+    const keel_obs_shm_payload_t* legacy = mapping;
+    if (bytes >= sizeof(*legacy) &&
+        __atomic_load_n(&legacy->magic, __ATOMIC_ACQUIRE) == KEEL_OBS_SHM_MAGIC &&
+        legacy->version == KEEL_OBS_SHM_VERSION_V1)
+        return legacy;
+    return NULL;
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         fprintf(stderr, "usage: kova_inspect <shm_file_path> [--now-mono-ns N]\n");
@@ -93,7 +113,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     struct stat st;
-    if (fstat(fd, &st) != 0 || (size_t)st.st_size < sizeof(keel_obs_shm_header_t)) {
+    if (fstat(fd, &st) != 0 || st.st_size < (off_t)sizeof(keel_obs_shm_payload_t)) {
         close(fd);
         printf("{\"schema\":\"kova.incident_digest.v1\",\"completeness_contract\":{\"seqlock_consistent\":false,\"attribution_permitted\":false,\"missing_reason\":\"truncated_shm_header\"},\"verdict\":\"unknown\"}\n");
         return 0;
@@ -106,8 +126,17 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    const keel_obs_shm_header_t* hdr = (const keel_obs_shm_header_t*)map_ptr;
-    keel_boot_contract_header_v1_t boot_snap = {0};
+    const keel_boot_contract_header_v1_t* boot = NULL;
+    const keel_obs_shm_payload_t* hdr = decode_layout(map_ptr, (size_t)st.st_size, &boot);
+    if (!hdr) {
+        munmap((void*)map_ptr, (size_t)st.st_size);
+        puts("{\"schema\":\"kova.incident_digest.v1\",\"completeness_contract\":{\"magic_verified\":false,"
+             "\"attribution_permitted\":false,\"missing_reason\":\"invalid_shm_layout\"},\"verdict\":\"unknown\"}");
+        return 0;
+    }
+    const bool has_boot = boot != NULL;
+    const keel_boot_contract_header_v1_t boot_snap = has_boot ? *boot : (keel_boot_contract_header_v1_t){0};
+    const uint32_t wire_version = hdr->version;
     keel_obs_shm_fatal_v1_t fatal_snap = {0};
     keel_obs_shm_lock_edge_t edges_snap[KEEL_OBS_MAX_LOCK_EDGES];
     uint64_t carrier_tasks[KEEL_OBS_MAX_CARRIERS];
@@ -118,7 +147,6 @@ int main(int argc, char** argv) {
     uint32_t carrier_active[KEEL_OBS_MAX_CARRIERS];
 
     bool seqlock_ok = false;
-    bool magic_ok = false;
     uint32_t restart_gen = 0u;
     uint64_t write_cursor = 0u;
     uint64_t dropped_events = 0u;
@@ -136,8 +164,6 @@ int main(int argc, char** argv) {
         uint64_t s1 = atomic_load_explicit(&hdr->seqlock, memory_order_acquire);
         if ((s1 & 1ULL) != 0ULL) continue; /* odd seqlock -> writer mid-update (torn) */
 
-        boot_snap = hdr->boot;
-        magic_ok = (hdr->magic == KEEL_OBS_SHM_MAGIC) && (boot_snap.magic == KEEL_BOOT_CONTRACT_MAGIC_V1);
         restart_gen = hdr->restart_gen;
         write_cursor = atomic_load_explicit(&hdr->write_cursor, memory_order_acquire);
         dropped_events = atomic_load_explicit(&hdr->dropped_events, memory_order_acquire);
@@ -175,7 +201,7 @@ int main(int argc, char** argv) {
     bool has_locks = lock_edge_count > 0u;
     bool has_fatal = fatal_snap.valid != 0u;
     /* If ring overflow wiped events AND there is no direct state snapshot (no fatal, no locks, no carriers), refuse guessing! */
-    bool decisive_intact = seqlock_ok && magic_ok && (has_fatal || has_locks || has_carriers) &&
+    bool decisive_intact = seqlock_ok && (has_fatal || has_locks || has_carriers) &&
                            !(dropped_events > 0u && !has_fatal && !has_locks && !has_carriers);
 
     bool self_reentrant = false;
@@ -233,10 +259,11 @@ int main(int argc, char** argv) {
     }
 
     printf("{\"schema\":\"kova.incident_digest.v1\","
+           "\"wire_version\":%" PRIu32 ","
            "\"pid\":%" PRIu32 ","
            "\"restart_gen\":%" PRIu32 ","
-           "\"boot_contract\":{\"opt_level\":%" PRIu32 ",\"boot_flags\":%" PRIu32 ",\"degraded_o0\":%s,\"quota_inversion\":%s},"
-           "\"completeness_contract\":{\"seqlock_consistent\":%s,\"magic_verified\":%s,"
+           "\"boot_contract\":{\"present\":%s,\"opt_level\":%" PRIu32 ",\"boot_flags\":%" PRIu32 ",\"degraded_o0\":%s,\"quota_inversion\":%s},"
+           "\"completeness_contract\":{\"seqlock_consistent\":%s,\"magic_verified\":true,"
            "\"committed_events\":%" PRIu64 ",\"ring_overflow_gap_events\":%" PRIu64 ","
            "\"has_carrier_heartbeats\":%s,\"has_lock_owner_table\":%s,\"has_host_pressure\":%s,"
            "\"attribution_permitted\":%s},"
@@ -249,14 +276,15 @@ int main(int argc, char** argv) {
            "\"fatal_chaos_seed\":%" PRIu64 ",\"fatal_transcript_hash\":%" PRIu64 ","
            "\"allocator_active_bytes\":%" PRIu64 ",\"allocator_resident_bytes\":%" PRIu64 ","
            "\"allocator_fragmentation_bytes\":%" PRIu64 ",\"unattributed_offheap_gap_bytes\":%" PRIu64 "}\n",
+           wire_version,
            boot_snap.pid,
            restart_gen,
+           has_boot ? "true" : "false",
            (uint32_t)boot_snap.opt_level,
            boot_snap.boot_flags,
            (boot_snap.boot_flags & KEEL_BOOT_FLAG_DEGRADED_OPT_O0) ? "true" : "false",
            (boot_snap.boot_flags & (KEEL_BOOT_FLAG_MEM_QUOTA_INVERSION | KEEL_BOOT_FLAG_FD_RLIMIT_INVERSION)) ? "true" : "false",
            seqlock_ok ? "true" : "false",
-           magic_ok ? "true" : "false",
            write_cursor,
            dropped_events,
            has_carriers ? "true" : "false",
