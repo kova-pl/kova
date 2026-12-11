@@ -299,6 +299,35 @@ fn f() -> i64 {
                     )
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_codemod_pattern_bindings_block_module_fallback(self):
+        bodies = (
+            'for name in records { name.len }',
+            'for (key, name) in records { name.len }',
+            'let (key, name) = record; name.len',
+            'if let Some(name) = record { name.len }',
+            'while let Some(name) = next() { name.len }',
+            'match record { Some(name) => name.len, _ => 0 }',
+            'match record { name => name.len }',
+            'try work() catch |name| { name.len }',
+            'apply(|name| { name.len })',
+            'apply(|\n name\n| { name.len })',
+        )
+        for body in bodies:
+            source = 'const name: String = "hi"\nfn f() { ' + body + ' }\n'
+            with self.subTest(body=body), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / 'example.kova'
+                path.write_text(source, encoding='utf-8')
+                for mode in ('--check', '--write'):
+                    result = subprocess.run(
+                        [sys.executable, '-B', str(ROOT / 'scripts/codemod_v047_syntax_prune.py'),
+                         mode, '--json', '--paths', str(path)],
+                        capture_output=True, text=True, timeout=60,
+                    )
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertEqual(json.loads(result.stdout)['counts']['len_property'],
+                                     {'edit': 0, 'review': 1})
+                    self.assertEqual(path.read_text(encoding='utf-8'), source)
+
     def test_repository_codemod_is_clean(self):
         result = subprocess.run(
             [sys.executable, "-B", "scripts/codemod_v047_syntax_prune.py", "--check", "--json"],

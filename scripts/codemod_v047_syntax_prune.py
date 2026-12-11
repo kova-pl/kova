@@ -183,6 +183,28 @@ def analyze(source, *, audit_ambiguous_lengths=False):
     string_names = Counter()
     sequence_names = Counter()
     other_names = set()
+
+    def uncertain_pattern(start, end):
+        # Over-approximating pattern identifiers is deliberate: without type
+        # information a constructor or field name can be a binding as well.
+        for j in range(start, end):
+            if tokens[j][4] == 'ident' and tokens[j][0] not in ('mut', 'ref', '_'):
+                other_names.add((scopes[j], tokens[j][0]))
+
+    def pattern_end(start, terminator):
+        stack = []
+        for j in range(start, len(tokens)):
+            item = tokens[j][0]
+            if not stack and item == terminator:
+                return j
+            if not stack and item in (';', '}'):
+                break
+            if item in pairs:
+                stack.append(pairs[item])
+            elif stack and item == stack[-1]:
+                stack.pop()
+        return -1
+
     for n, token in enumerate(tokens):
         if token[4] == 'ident' and n + 2 < len(tokens) and tokens[n+1][0] == ':':
             if scopes[n] == 0 and not (value_at(tokens, n-1) in ('let', 'const') or
@@ -200,6 +222,38 @@ def analyze(source, *, audit_ambiguous_lengths=False):
                 k += 1
             if k < len(tokens) and tokens[k][4] == 'ident' and (k + 1 >= len(tokens) or tokens[k+1][0] != ':'):
                 other_names.add((scopes[k], tokens[k][0]))
+            if scopes[n] and k < len(tokens) and (value_at(tokens, k) in ('(', '[', '{') or (
+                    tokens[k][4] == 'ident' and value_at(tokens, k+1) in ('(', '{'))):
+                end = pattern_end(k, '=')
+                if end >= 0:
+                    uncertain_pattern(k, end)
+        if scopes[n] and token[0] == 'for':
+            end = pattern_end(n + 1, 'in')
+            if end >= 0:
+                uncertain_pattern(n + 1, end)
+        if scopes[n] and token[0] == '|':
+            # A closure or catch parameter list contains only pattern tokens.
+            end = n + 1
+            while end < len(tokens) and value_at(tokens, end) not in ('|', ';', '{', '}', '=', '=>'):
+                end += 1
+            if value_at(tokens, end) == '|':
+                uncertain_pattern(n + 1, end)
+        if scopes[n] and token[0] == '=>':
+            # Scan backwards across nested constructor/tuple patterns to the
+            # start of the arm. Names from guards also conservatively block.
+            stack = []
+            j = n - 1
+            reverse_pairs = {')': '(', ']': '[', '}': '{'}
+            while j >= 0 and scopes[j] == scopes[n]:
+                item = value_at(tokens, j)
+                if not stack and item in ('{', '}', ',', ';', '=>'):
+                    break
+                if item in reverse_pairs:
+                    stack.append(reverse_pairs[item])
+                elif stack and item == stack[-1]:
+                    stack.pop()
+                j -= 1
+            uncertain_pattern(j + 1, n)
     def value(i):
         return tokens[i][0] if 0 <= i < len(tokens) else ''
     def add(rule, i, replacement=None, reason='requires semantic review'):
