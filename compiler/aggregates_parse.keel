@@ -231,15 +231,117 @@ fn parse_primary_type(st: CompilerState) -> i64 {
 }
 
 fn parse_function_type(st: CompilerState, pos: i64, effects: i64) -> i64 {
+    return read_function_type(st, pos, effects, false)
+}
+
+// Callable types already intern their effect word with the signature. Reserve
+// its low byte for effects and use the remaining bits for mutable parameters.
+fn scoped_mut_cb_mask(st: CompilerState, ty: i64) -> i64 {
+    if aggregate_kind(st, ty) != AGG_FN { return 0 }
+    return function_effects(st, ty) >> 8
+}
+
+fn scoped_mut_parameter(mask: i64, index: i64) -> bool {
+    return index < 55 && (mask & (1 << index)) != 0
+}
+
+fn scoped_mut_type_error(st: CompilerState, pos: i64) {
+    report_error_at(st, pos, "E0943", "scoped mutable callback escapes; pass it directly to a `fn(mut T) -> R` parameter")
+}
+
+// Type spans are also reparsed for generic specialization and metadata
+// stubs. Recognize their enclosing named parameter list in the token stream.
+fn scoped_mut_parameter_type(st: CompilerState, pos: i64) -> bool {
+    if pos < 3 || ivec_get(st.tok_kinds, pos - 1) != TOK_COLON { return false }
+    let mut cursor = pos - 3
+    let mut depth = 0
+    while cursor >= 0 {
+        let kind = ivec_get(st.tok_kinds, cursor)
+        if kind == TOK_LBRACE || kind == TOK_RBRACE { return false }
+        if kind == TOK_RPAREN || kind == TOK_RBRACKET { depth += 1 }
+        if kind == TOK_LPAREN || kind == TOK_LBRACKET {
+            if depth == 0 {
+                if kind != TOK_LPAREN || cursor < 2 { return false }
+                cursor -= 1
+                if ivec_get(st.tok_kinds, cursor) == TOK_RBRACKET {
+                    depth = 1
+                    cursor -= 1
+                    while cursor >= 0 && depth > 0 {
+                        let bracket = ivec_get(st.tok_kinds, cursor)
+                        if bracket == TOK_RBRACKET { depth += 1 }
+                        if bracket == TOK_LBRACKET { depth -= 1 }
+                        cursor -= 1
+                    }
+                }
+                return cursor > 0 && ivec_get(st.tok_kinds, cursor) == TOK_IDENT &&
+                    token_text(st, cursor - 1) == "fn"
+            }
+            depth -= 1
+        }
+        cursor -= 1
+    }
+    return false
+}
+
+const SCOPED_MUT_INFER_RETURN: i64 = 16
+
+// Read the mutability and return span even when a generic parameter has
+// not been specialized yet.
+fn scoped_mut_type_syntax(st: CompilerState, start: i64) -> (i64, i64) {
+    if start < 0 { return (0, -1) }
+    let mut i = start
+    if ivec_get(st.tok_kinds, i) == TOK_AT {
+        while ivec_get(st.tok_kinds, i) == TOK_AT && ivec_get(st.tok_kinds, i + 1) == TOK_IDENT {
+            i += 2
+        }
+    }
+    if token_text(st, i) != "fn" || ivec_get(st.tok_kinds, i + 1) != TOK_LPAREN { return (0, -1) }
+    i += 2
+    let mut depth = 0
+    let mut param = 0
+    let mut first = true
+    let mut mask = 0
+    while ivec_get(st.tok_kinds, i) != TOK_EOF {
+        let kind = ivec_get(st.tok_kinds, i)
+        if depth == 0 && kind == TOK_RPAREN {
+            return (mask, if ivec_get(st.tok_kinds, i + 1) == TOK_ARROW { i + 2 } else { -1 })
+        }
+        if depth == 0 && first {
+            if param < 55 && token_text(st, i) == "mut" { mask = mask | (1 << param) }
+            first = false
+        }
+        if kind == TOK_LPAREN || kind == TOK_LBRACKET { depth += 1 }
+        if kind == TOK_RPAREN || kind == TOK_RBRACKET { depth -= 1 }
+        if depth == 0 && kind == TOK_COMMA {
+            param += 1
+            first = true
+        }
+        i += 1
+    }
+    return (0, -1)
+}
+
+fn read_function_type(st: CompilerState, pos: i64, effects: i64, infer_return: bool) -> i64 {
     if !expect_kind(st, TOK_LPAREN, "`(` before function-type parameters") {
         return -1
     }
     let params = ivec_new()
+    let mut mask = 0
     while peek_kind(st) != TOK_RPAREN && peek_kind(st) != TOK_EOF {
         let param_pos = cur_pos(st)
-        let ty = parse_type(st)
+        let mutable = consume_kw(st, "mut")
+        let mut ty = parse_type(st)
         if ty == TY_VOID {
             report_error_at(st, param_pos, "E0202", "a function-type parameter cannot be void")
+        }
+        if mutable {
+            let index = ivec_len(params)
+            if index >= 55 {
+                report_error_at(st, param_pos, "E0943", "scoped mutable parameter exceeds the signature mask; split the callback")
+            } else {
+                mask = mask | (1 << index)
+            }
+            ty = raw_pointer_type(st, param_pos, ty, true)
         }
         let _param = ivec_push(params, ty)
         if !consume_kind(st, TOK_COMMA) {
@@ -257,7 +359,15 @@ fn parse_function_type(st: CompilerState, pos: i64, effects: i64) -> i64 {
         report_error_at(st, cur_pos(st), "E0701", "insert `->` before the explicit return type")
         ret = parse_type(st)
     }
-    return function_type(st, pos, params, ret, effects)
+    if mask == 0 { return function_type(st, pos, params, ret, effects) }
+    if has_decl_flag(effects, 8) || (!infer_return && !scoped_mut_parameter_type(st, pos)) {
+        scoped_mut_type_error(st, pos)
+    }
+    let contract = effects | 1 | (mask << 8)
+    if infer_return && ret < 0 {
+        return function_type(st, pos, params, TY_VOID, contract | SCOPED_MUT_INFER_RETURN)
+    }
+    return function_type(st, pos, params, ret, contract)
 }
 
 fn type_parameter_index(st: CompilerState, parameters: i64, name: String) -> i64 {
