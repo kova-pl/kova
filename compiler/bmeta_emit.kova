@@ -1014,24 +1014,33 @@ fn bmeta_codegen_body_index(st: CompilerState) -> BmetaBodyIndex {
     return index
 }
 
-fn bmeta_add_body_digest(st: CompilerState, body: BmetaSharedBody, summaries: i64) {
+fn bmeta_body_digest_record(st: CompilerState, body: BmetaSharedBody) -> String {
     let digest = bmeta_fingerprint(source_tokens(st, body.pos, body.end))
     let identity = package_name(st, body.pos) + ":" + body.symbol
-    bmeta_insert(summaries, bmeta_quote(identity + ":" + digest))
+    return bmeta_quote(identity + ":" + digest)
 }
 
 fn bmeta_shared_body_digest(st: CompilerState, index: BmetaBodyIndex, root: BmetaSharedBody) -> String {
+    let scratch = ArenaMgr.create(9223372036854775807)
+    defer scratch.destroy()
+    return with (mem: scratch) {
+        scratch.evacuate(bmeta_shared_body_digest_impl(st, index, root))
+    }
+}
+
+fn bmeta_shared_body_digest_impl(st: CompilerState, index: BmetaBodyIndex, root: BmetaSharedBody) -> String {
     let pending = Vec[BmetaSharedBody].new()
     let seen = HashSet[i64].create()
+    let summaries = Vec[String].new()
     defer pending.destroy()
     defer seen.destroy()
+    defer summaries.destroy()
     let _root = seen.insert(root.pos)
     pending.push(root)
-    let summaries = svec_new()
     let mut i = 0
     while i < pending.len() {
         let body = pending.index_get(i)
-        bmeta_add_body_digest(st, body, summaries)
+        summaries.push(bmeta_body_digest_record(st, body))
         let mut pos = body.pos + 1
         while pos < body.end {
             if ivec_get(st.tok_kinds, pos) == TOK_IDENT {
@@ -1051,7 +1060,15 @@ fn bmeta_shared_body_digest(st: CompilerState, index: BmetaBodyIndex, root: Bmet
         }
         i += 1
     }
-    return bmeta_fingerprint(bmeta_join(summaries, ","))
+    summaries.sort_by(name_before)
+    let out = buf_new()
+    i = 0
+    while i < summaries.len() {
+        if i > 0 { buf_push_byte(out, BYTE_COMMA) }
+        buf_push_str(out, summaries.index_get(i))
+        i += 1
+    }
+    return bmeta_fingerprint(buf_as_str(out))
 }
 
 fn bmeta_body_summary(st: CompilerState, index: BmetaBodyIndex) -> String {
@@ -1065,7 +1082,7 @@ fn bmeta_body_summary(st: CompilerState, index: BmetaBodyIndex) -> String {
         let body = index.bodies.index_get(ivec_get(index.pending, i))
         let start = body.pos
         let end = body.end
-        bmeta_add_body_digest(st, body, summaries)
+        bmeta_insert(summaries, bmeta_body_digest_record(st, body))
         let mut pos = start + 1
         while pos < end {
             if ivec_get(st.tok_kinds, pos) == TOK_IDENT {
