@@ -98,6 +98,16 @@ class ProgressiveLintTests(CliTest):
         self.assertIn("let resource = Resource", source)
         self.assertIn('text + ""', source)
 
+    def test_agent_profile_is_rejected(self):
+        path = self.source("agent_profile.kova", "fn main() -> i64 { return 0 }")
+        proc = subprocess.run(
+            [COMPILER, "lint", "--format=agent", "--diagnostic-page=2", "--ai-hints",
+             "--profile", "profile.json", path],
+            cwd=self.work, capture_output=True, text=True, timeout=180,
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("--profile cannot be combined with --format=agent", proc.stderr)
+
     def test_unused_fix_does_not_shadow_existing_name(self):
         path = self.source("shadow.kova", """
             fn main() -> i64 {
