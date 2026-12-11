@@ -296,6 +296,34 @@ fn test_reactor_deduplicates_same_tick_timer_tasks() {
     assert_eq(turn.timer_wheel.active_count, 0)
 }
 
+@test("KOV-1427 duplicate timers do not cross the wake budget boundary")
+fn test_reactor_disarms_duplicate_timers_with_full_deque() {
+    let first = wheel_register_timer(init_timer_wheel_4(10), 20, 42)
+    let second = wheel_register_timer(first.wheel, 20, 42)
+    assert_eq(first.status_code, 0)
+    assert_eq(second.status_code, 0)
+    let mut full = init_chase_lev_deque_8()
+    for task_id in 10..18 {
+        full = deque_push_bottom(full, builtin.lossy_to[u64](task_id)).deque
+    }
+    assert_eq(deque_len(full), 8)
+    let empty = empty_ready_event()
+    let batch = make_ready_batch_4(empty, empty, empty, empty, 0)
+    let tokens = init_io_token_table()
+    let worker = init_worker_park_state(0, 0)
+
+    let turn = io_drive_reactor_turn(tokens, second.wheel, full, worker, batch, 20)
+    assert_eq(turn.total_woken_tasks, 1)
+    assert_eq(turn.direct_trampoline.task_id, 42)
+    assert_eq(turn.timer_wheel.active_count, 0)
+    assert_eq(deque_len(turn.local_deque), 8)
+
+    let retry = io_drive_reactor_turn(tokens, turn.timer_wheel, turn.local_deque, worker, batch, 20)
+    assert_eq(retry.total_woken_tasks, 0)
+    assert_eq(retry.direct_trampoline.active, 0)
+    assert_eq(retry.timer_wheel.active_count, 0)
+}
+
 @test("KOV-1427 all four same-tick timers wake and are removed")
 fn test_reactor_wakes_all_timers_due_on_the_same_tick() {
     let mut wheel = init_timer_wheel_4(10)
