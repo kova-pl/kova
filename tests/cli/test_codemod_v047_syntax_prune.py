@@ -110,6 +110,24 @@ fn f(a: *mut T, b: *const T, c: *T) {
             self.assertEqual('// codemod-ignore\nxs.len\n', ignored.read_text())
             self.assertEqual(0, self.run_cli('--check', '--paths', root).returncode)
 
+    def test_slice_reads_require_review_in_check_and_write(self):
+        source = '''struct Record { len: i64 }
+fn count(xs: []u8, record: Record) -> i64 {
+    return xs.len + record.len
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'example.kova'
+            path.write_text(source, encoding='utf-8')
+            for mode in ('--check', '--write'):
+                with self.subTest(mode=mode):
+                    result = self.run_cli(mode, '--paths', path, '--json')
+                    self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+                    [issue] = json.loads(result.stdout)['files'][0]['issues']
+                    self.assertEqual(('len_property', 'review'), (issue['rule'], issue['status']))
+                    self.assertIn('slice or array', issue['reason'])
+                    self.assertEqual(source, path.read_text(encoding='utf-8'))
+
     def test_malformed_source_prevents_all_writes(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

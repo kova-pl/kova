@@ -6,9 +6,9 @@ edits and fails while review items remain. --report-audit is read-only and
 returns success unless input cannot be read/lexed. JSON contains each finding
 and counts by rule and status; skipped files are included with their reason.
 Semantic changes (ownership, lifetimes, scheduling, linking, and fallback
-behavior) are review items, never guessed. A .len read is rewritten only for
-a locally declared String receiver. Audit mode also reports ambiguous receivers
-for review; the compiler diagnoses typed length properties.
+behavior) are review items, never guessed. String literals and locally typed
+String receivers get .len() edits. Locally typed slices and arrays get review
+findings in every mode. Audit mode also reports ambiguous receivers.
 Template literals, including their interpolation holes, are kept opaque.
 """
 import argparse
@@ -155,15 +155,17 @@ def analyze(source, *, audit_ambiguous_lengths=False):
     if any(re.search(r'//\s*codemod-ignore\b', c) for c in comments):
         return source, [], 'codemod-ignore'
     issues, edits = [], []
-    # Avoid changing reads of user-defined fields called len. Even an explicit
-    # annotation is only trusted when it is the built-in String type; shadowed
-    # declarations are treated as ambiguous.
+    # A name with multiple declarations or an untyped binding is ambiguous.
+    # Keep member chains for audit mode, where the receiver needs type lookup.
     string_names = Counter()
+    sequence_names = Counter()
     other_names = set()
     for n, token in enumerate(tokens):
         if token[4] == 'ident' and n + 2 < len(tokens) and tokens[n+1][0] == ':':
-            if tokens[n+2][0] == 'String' and type_position(tokens, n+2):
-                string_names[token[0]] += 1
+            name, spelling = token[0], tokens[n+2][0]
+            if spelling in ('String', 'string', 'str', '[') and type_position(tokens, n+2):
+                names = sequence_names if spelling == '[' else string_names
+                names[name] += 1
             else:
                 other_names.add(token[0])
         if token[0] in ('let', 'const'):
@@ -198,9 +200,14 @@ def analyze(source, *, audit_ambiguous_lengths=False):
         prev, nxt = value(i-1), value(i+1)
         if t == 'len' and prev == '.' and nxt not in ('(', ':', '=', '+=', '-=', '*=', '/='):
             receiver = value(i-2)
-            if (string_names[receiver] == 1 and receiver not in other_names
-                    and value(i-3) not in ('.', '::')):
+            simple = receiver not in other_names and value(i-3) not in ('.', '::')
+            declared_once = string_names[receiver] + sequence_names[receiver] == 1
+            if i >= 2 and tokens[i-2][4] == 'string':
+                add('len_property', i, 'len()', 'String literal length property')
+            elif simple and declared_once and string_names[receiver]:
                 add('len_property', i, 'len()', 'locally declared String property')
+            elif simple and declared_once and sequence_names[receiver]:
+                add('len_property', i, reason='locally declared slice or array length; use .len()')
             elif audit_ambiguous_lengths:
                 add('len_property', i, reason='receiver type may have a field named len')
         elif t == '"c"' and prev == 'extern':
