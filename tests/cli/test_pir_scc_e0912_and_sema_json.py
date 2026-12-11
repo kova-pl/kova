@@ -80,7 +80,8 @@ FN first i64 depth:i64
 IF (bin == (var depth) (int 0))
 RET (int 0)
 ENDIF
-RET (call second (bin - (var depth) (int 1)))
+LET next (closure:((i64)):(i64)) (CLOSURE (closure:((i64)):(i64)) second)
+RET (INVOKE_NOSUSPEND (var next) (bin - (var depth) (int 1)))
 ENDFN
 FN second i64 depth:i64
 IF (bin == (var depth) (int 0))
