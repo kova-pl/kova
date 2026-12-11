@@ -49,12 +49,14 @@ pub fn main() -> i64 {
                 encoding="utf-8",
             )
             subprocess.run(["cc", "-std=c11", "-c", "pal.c", "-o", "pal.o"], cwd=root, check=True)
-            subprocess.run(["ar", "rcs", "libpal.a", "pal.o"], cwd=root, check=True)
+            (root / "native libraries").mkdir()
+            subprocess.run(["ar", "rcs", "native libraries/libpal.a", "pal.o"], cwd=root, check=True)
             for command, options in (("bench", ["--iterations=1"]), ("profile", [])):
                 with self.subTest(command=command):
                     output = self.invoke(
                         root, command, package, *options, "--system-libs",
-                        "--link-lib=libpal.a", "--filter=pal-", "--json",
+                        *( ["--link-search", "native libraries"] if command == "bench" else ["--link-search=native libraries"] ),
+                        "--link-lib=-lpal", "--filter=pal-", "--json",
                     )
                     self.assertTrue(json.loads(output)["build_id"])
 
@@ -90,6 +92,8 @@ int64_t pal_allocations(void) {
             args = ("bench", "audit.kova", "--iterations=1", "--warmup=0", "--link-lib=libpal.a", "--json")
             plain = json.loads(self.invoke(root, *args))["data"]["logical_counters"]
             tracked = json.loads(self.invoke(root, *args, "--track-alloc=native"))["data"]["logical_counters"]
+            alias = json.loads(self.invoke(root, *args, "--alloc-audit"))["data"]["logical_counters"]
+            self.assertEqual(alias["native_alloc_leak_bytes"], 0)
             self.assertNotIn("native_alloc_calls", plain)
             for operation in ("malloc", "calloc", "realloc", "free"):
                 self.assertGreaterEqual(tracked[f"native_{operation}_calls"], 1)
@@ -158,6 +162,10 @@ pub fn main() -> i64 {
             self.assertEqual(profile["metric"], "evacuate_bytes")
             self.assertEqual(profile["data"]["optimization"], "-O0")
             self.assertIsNotNone(profile["data"]["value"])
+            single = json.loads(self.invoke(root, "profile", "counter.kova", "--metrics", "evacuate_bytes", "-O0", "--json"))
+            self.assertEqual(single["metric"], "evacuate_bytes")
+            multiple = json.loads(self.invoke(root, "profile", "counter.kova", "--metrics=evacuate_bytes,heap_alloc_total", "-O0", "--json"))
+            self.assertEqual([item["metric"] for item in multiple], ["evacuate_bytes", "heap_alloc_total"])
 
     def test_scoped_help(self):
         options = {
@@ -172,7 +180,12 @@ pub fn main() -> i64 {
                 self.assertLess(len(output.splitlines()), 25)
                 self.assertNotIn("Compiler options:", output)
                 self.assertIn("--link-lib", output)
+                self.assertIn("--link-search", output)
                 self.assertIn("--system-libs", output)
+                if command != "test":
+                    self.assertIn("--alloc-audit", output)
+                if command == "profile":
+                    self.assertIn("--metrics", output)
                 for flag in flags:
                     self.assertIn(flag, output)
                 examples = [line for line in output.splitlines() if line.startswith(f"  kova {command} ")]
