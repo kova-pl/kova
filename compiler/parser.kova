@@ -89,12 +89,12 @@ fn parse_primary(st: CompilerState) -> String {
     if at_kw(st, "true") {
         advance(st)
         set_last_ty(st, 2)
-        return hir_scalar_record(st, "(bool 1)", 2, HirScalarValue.Boolean(true))
+        return hir_frontend_record(st, "(bool 1)", 2, HirFrontendValue.Boolean(true))
     }
     if at_kw(st, "false") {
         advance(st)
         set_last_ty(st, 2)
-        return hir_scalar_record(st, "(bool 0)", 2, HirScalarValue.Boolean(false))
+        return hir_frontend_record(st, "(bool 0)", 2, HirFrontendValue.Boolean(false))
     }
     if at_kw(st, "match") {
         return parse_match(st, 1)
@@ -441,11 +441,8 @@ fn parse_primary(st: CompilerState) -> String {
             write_state_cell(st.projection_place, place)
         }
         let value = var_kir_value(st, var_id)
-        if let Some(capture) = st.hir_scalar_capture {
-            let ty = get_last_ty(st)
-            if var_id < capture.parameters && str_eq(cleanup_place_name(st, var_id), "") && hir_scalar_type(ty) {
-                return hir_scalar_record(st, value, ty, HirScalarValue.Parameter(var_id))
-            }
+        if st.hir_frontend_capture.is_some() && cleanup_place_name(st, var_id) == "" {
+            return hir_frontend_record(st, value, get_last_ty(st), HirFrontendValue.Binding(var_kir_name(st, var_id)))
         }
         return value
     }
@@ -737,17 +734,23 @@ fn parse_enum_constructor(st: CompilerState, pos: i64, ty: i64, variant: String)
     }
     let names: i64 = ivec_get(variant_info, 3)
     let named: bool = !str_eq(svec_get(names, 0), "")
+    let operands = operand_list()
     let mut arguments: String = ""
+    let mut positional = true
     if consume_kind(st, 40) {
-        arguments = parse_arguments(st, pos, target, params, 0, operand_list())
+        arguments = parse_arguments(st, pos, target, params, 0, operands)
     } else if named && peek_kind(st) == 123 {
         advance(st)
+        positional = false
         arguments = parse_named_variant_arguments(st, pos, target, names, params)
     } else if ivec_len(params) != 0 {
         report_error_at(st, pos, "E0202", "variant `" + target + "` requires " + i64_text(ivec_len(params)) + " payload argument(s)")
     }
     set_last_ty(st, ty)
-    return "(enum " + name + " " + variant + " " + i64_text(tag) + arguments + ")"
+    let value = "(enum " + name + " " + variant + " " + i64_text(tag) + arguments + ")"
+    if !positional || tag < 0 { return value }
+    let values = ivec_get(operands, 0)
+    return hir_frontend_construct(st, value, ty, "enum", name, variant, tag, 0, values, 0, svec_len(values))
 }
 
 fn parse_named_variant_arguments(st: CompilerState, pos: i64, target: String, names: i64, types: i64) -> String {
@@ -1073,7 +1076,8 @@ fn parse_struct_literal(st: CompilerState, pos: i64, ty: i64) -> String {
     set_last_ty(st, ty)
     let value = buf_as_str(out)
     remember_island_value(st, value, island_value_origin(st, ty, value))
-    return value
+    if spread >= 0 { return value }
+    return hir_frontend_construct(st, value, ty, "struct", name, "", -1, fields, exprs, 0, svec_len(fields))
 }
 
 fn parse_index(st: CompilerState, base: String) -> String {
@@ -1201,13 +1205,17 @@ fn parse_postfix_tail(st: CompilerState, initial: String) -> String {
 fn parse_dot_member(st: CompilerState, initial: String) -> String {
     let mut value: String = initial
     let receiver_ty: i64 = get_last_ty(st)
-    if receiver_ty == 1 && str_eq(peek_text(st), "len") && peek_kind_at(st, 1) == 40 {
+    if (receiver_ty == 1 || aggregate_kind(st, receiver_ty) == 18 || aggregate_kind(st, receiver_ty) == 20) &&
+        str_eq(peek_text(st), "len") && peek_kind_at(st, 1) == 40 {
         advance(st)
         advance(st)
-        let _close: bool = expect_kind(st, 41, "`)` after `String.len(`")
+        let _close: bool = expect_kind(st, 41, "`)` after `len(`")
         set_last_ty(st, 0)
-        value = slice_expression(st, receiver_ty, "SLICE_LEN", " " + value)
-        return value
+        if aggregate_kind(st, receiver_ty) == 20 {
+            hir_frontend_statement(st, "EXPR", "expr", " " + value, "", "", "", "", value)
+            return hir_frontend_index_literal(st, type_component(st, receiver_ty, 1))
+        }
+        return hir_frontend_length(st, slice_expression(st, receiver_ty, "SLICE_LEN", " " + value), value)
     }
     if aggregate_kind(st, receiver_ty) == 0 && peek_kind_at(st, 1) == 40 && is_integer_operation(peek_text(st)) {
         let pos: i64 = cur_pos(st)
@@ -3129,7 +3137,7 @@ fn parse_unary(st: CompilerState) -> String {
         }
         let result: String = "(un " + op + " " + inner + ")"
         if kind == 33 { flow_boolean_not(st, inner, result) }
-        return result
+        return hir_frontend_unary(st, result, get_last_ty(st), op, inner)
     }
     return parse_postfix(st)
 }
@@ -3822,7 +3830,7 @@ fn parse_let(st: CompilerState) {
     if str_eq(token_text(st, name_pos), "_") {
         serial_observe_value(st, init, -1)
         check_discard(st, init_pos, init, ty)
-        emit_stmt(st, "EXPR", "expr", " " + init)
+        hir_frontend_statement(st, "EXPR", "expr", " " + init, "", "", "", "", init)
         return
     }
     record_local(st, name_pos, ty, is_mut, snapshot_owner(st))
@@ -3851,7 +3859,7 @@ fn parse_let(st: CompilerState) {
         if ambient_depth > manager_depth { ambient_depth } else { manager_depth })
     check_placement_origin_escape(st, init_pos, placement, read_state_cell(st.scope_depth))
     ivec_set(st.var_type_parameters, var_count(st) - 1, type_parameter)
-    emit_stmt(st, "LET", "let", " " + name + " " + ty_to_kir(st, ty) + " " + init)
+    hir_frontend_statement(st, "LET", "let", " " + name + " " + ty_to_kir(st, ty) + " " + init, name, ty_to_kir(st, ty), "", "", init)
     emit_cleanup_place(st, binding)
 }
 
@@ -3939,6 +3947,9 @@ fn parse_assignment(st: CompilerState, op: i64) {
     } else {
         place = var_kir_value(st, id)
         set_modal_binding_type(st, pos, id)
+        if cleanup_place_name(st, id) == "" {
+            let _place = hir_frontend_record(st, place, get_last_ty(st), HirFrontendValue.Binding(var_kir_name(st, id)))
+        }
     }
     let mut writable: bool = id >= 0 && var_mutable(st, id)
     let mut through_heap: bool = false
@@ -4040,7 +4051,8 @@ fn parse_assignment(st: CompilerState, op: i64) {
         return
     }
     if op != 61 {
-        emit_stmt(st, "UPDATE", "update", " " + token_text(st, op_pos) + " " + place + " " + value)
+        let operator = token_text(st, op_pos)
+        hir_frontend_statement(st, "UPDATE", "update", " " + operator + " " + place + " " + value, "", "", operator, place, value)
         write_assignment_array_places(st, array_places, scoped_place)
         return
     }
@@ -4048,7 +4060,7 @@ fn parse_assignment(st: CompilerState, op: i64) {
         check_placement_origin_escape(st, rhs_pos, placement_origin(st, get_last_ty(st), rhs),
             ivec_get(st.var_arena_depths, id))
     }
-    emit_stmt(st, "SET", "set", " " + place + " " + value)
+    hir_frontend_statement(st, "SET", "set", " " + place + " " + value, "", "", "", place, value)
     write_assignment_array_places(st, array_places, scoped_place)
     if !indexed && id >= 0 && writable && !through_heap {
         let placement = placement_origin(st, get_last_ty(st), rhs)
@@ -4279,7 +4291,7 @@ fn parse_annotated_stmt(st: CompilerState, allow_tail: bool) -> String {
             } else {
                 let _ok: bool = require_type(st, pos, ret_ty, 3, "return")
             }
-            emit_stmt(st, "RET", "ret", "")
+            hir_frontend_statement(st, "RET", "ret", "", "", "", "", "", "")
         } else {
             let expected: i64 = if inferring { -1 } else { ret_ty }
             let value: String = parse_expected(st, expected)
@@ -4300,8 +4312,7 @@ fn parse_annotated_stmt(st: CompilerState, allow_tail: bool) -> String {
                 let result = if inferring { actual } else { ret_ty }
                 cleanup_reason = cleanup_result_reason(st, result, coerced)
                 let returned = cleanup_exit_value(st, 0, result, prepare_returning_error(st, pos, result, coerced))
-                hir_scalar_return(st, pos, returned, result)
-                emit_stmt(st, "RET", "ret", " " + returned)
+                hir_frontend_statement(st, "RET", "ret", " " + returned, "", "", "", "", returned)
             } else if ret_ty == -2 || actual != ret_ty || !must_tail_valid(st, value) {
                 report_error_at(st, pos, "E0819", "`@must_tail` requires a direct call with matching ABI and zero pending defers")
             } else {
@@ -4358,7 +4369,7 @@ fn parse_annotated_stmt(st: CompilerState, allow_tail: bool) -> String {
     serial_observe_value(st, expr, -1)
     check_discard(st, expr_pos, expr, get_last_ty(st))
     if !str_eq(expr, "(void)") {
-        emit_stmt(st, "EXPR", "expr", " " + expr)
+        hir_frontend_statement(st, "EXPR", "expr", " " + expr, "", "", "", "", expr)
     }
     return ""
 }
@@ -4904,7 +4915,7 @@ fn parse_if_pattern_branches(st: CompilerState, cond: String, mode: i64, binding
         emit_stmt(st, "EXPR", "expr", " " + value)
         return ""
     }
-    return hir_scalar_if(st, value, ty, cond, yes, no)
+    return hir_frontend_if(st, value, ty, cond, yes, no)
 }
 
 fn parse_match(st: CompilerState, mode: i64) -> String {
@@ -5277,22 +5288,10 @@ fn emit_declaration(mut st: CompilerState, declaration: i64, cgu_bodies: BmetaBo
             }
             parameter_index += 1
         }
-        let direct_candidate = st.hir_scalar_bodies.is_some() && !captured_body && !sdk_import &&
-            read_state_cell(st.cleanup_addressing) == 0 &&
-            hir_scalar_type(ret_ty) &&
-            token_text(st, start + 1) == "return"
-        if direct_candidate { st.hir_scalar_capture = hir_scalar_begin(start + 1, ivec_len(param_types)) }
+        let direct_candidate = st.hir_frontend_bodies.is_some() && !captured_body && !sdk_import &&
+            read_state_cell(st.cleanup_addressing) == 0
+        if direct_candidate { st.hir_frontend_capture = hir_frontend_begin() }
         let tail: String = parse_block_impl(st, ret_ty != 3, true, false)
-        if let Some(capture) = st.hir_scalar_capture {
-            if tail == "" { hir_scalar_finish(st, kir_name, body_start_line) }
-            let expressions = capture.expressions
-            let arguments = capture.arguments
-            let result = capture.result
-            expressions.destroy()
-            arguments.destroy()
-            result.destroy()
-            st.hir_scalar_capture = None
-        }
         record_lint_policy_range(st, subject, cur_pos(st))
         write_state_cell(st.cleanup_addressing, old_cleanup_addressing)
         write_state_cell(st.suspend_scope, old_suspend_scope)
@@ -5302,9 +5301,19 @@ fn emit_declaration(mut st: CompilerState, declaration: i64, cgu_bodies: BmetaBo
         move_flow_finish(st)
         write_state_cell(st.expected_expr_ty, -1)
         write_state_cell(st.fn_specialization_depth, 0)
-        if !str_eq(tail, "") {
-            let value: String = coerce_value(st, cur_pos(st) - 1, ret_ty, tail, "function body")
-            emit_stmt(st, "RET", "ret", " " + value)
+        if tail != "" {
+            let value = coerce_value(st, cur_pos(st) - 1, ret_ty, tail, "function body")
+            hir_frontend_statement(st, "RET", "ret", " " + value, "", "", "", "", value)
+        }
+        if let Some(capture) = st.hir_frontend_capture {
+            hir_frontend_finish(st, kir_name, ret_ty, body_start_line)
+            let expressions = capture.expressions
+            let arguments = capture.arguments
+            let statements = capture.statements
+            expressions.destroy()
+            arguments.destroy()
+            statements.destroy()
+            st.hir_frontend_capture = None
         }
         if captured_body {
             let body: String = end_capture(st, previous)

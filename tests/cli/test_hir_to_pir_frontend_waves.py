@@ -37,23 +37,55 @@ fn main() -> i64 { return (21 + 20) - 41 }
         # The LLVM compatibility route preserves execution with instrumentation.
         self.command(self.compiler, "run", source, "--sanitize=mem")
 
-    def test_multiple_statements_keep_compatibility_body(self):
-        source = self.directory / "compatibility-return.kova"
+    def test_typed_locals_mutation_and_aggregates(self):
+        source = self.directory / "typed-aggregates.kova"
         source.write_text(
-            """package frontend_hir_compatibility
+            """package frontend_hir_aggregates
+
+struct Counter { value: i64 }
+enum Reading { Empty, Count(i64) }
 
 fn main() -> i64 {
-    let result = 41
-    return result - 41
+    let counter = Counter { value: 40 }
+    let values: [2]i64 = [counter.value, 1]
+    let mut result = values[0]
+    result += values[1]
+    let length = values.len()
+    result = result + length
+    let _ = Reading.Count(result)
+    return result - 43
 }
 """,
             encoding="utf-8",
         )
         env = dict(self.env, KEEL_FRONTEND_CACHE="0", KOVA_STAGE_MEM_TRACE="1")
         trace = self.command(self.compiler, "check", source, env=env, read=True)
-        self.assertIn("kova stage memory: stage1_verify_emitted_kir ", trace)
-        self.assertNotIn("kova stage memory: frontend_typed_hir_to_pir ", trace)
-        self.assertNotIn("kova stage memory: frontend_typed_hir_without_kir ", trace)
+        self.assertIn("kova stage memory: frontend_typed_hir_without_kir ", trace)
+        self.command(self.compiler, "run", source, "--sanitize=mem")
+
+    def test_typed_aggregate_index_checks_source_bounds(self):
+        source = self.directory / "typed-bounds.kova"
+        source.write_text(
+            """package frontend_hir_bounds
+
+fn main() -> i64 {
+    let values: [1]i64 = [41]
+    return values[1]
+}
+""",
+            encoding="utf-8",
+        )
+        env = dict(self.env, KEEL_FRONTEND_CACHE="0")
+        log = self.directory / "diagnostics.log"
+        with log.open("wb") as output:
+            result = subprocess.run(
+                [self.compiler, "check", source], cwd=self.directory, env=env,
+                stdout=output, stderr=subprocess.STDOUT, timeout=240, check=False,
+            )
+        tail = "\n".join(log.read_text(errors="replace").splitlines()[-80:])
+        self.assertEqual(result.returncode, 1, tail)
+        self.assertIn("error[E0202]", tail)
+        self.assertIn("fixed array index is out of bounds", tail)
 
     def test_typed_conditional_calls_generic_specialization(self):
         source = self.directory / "typed-conditional.kova"

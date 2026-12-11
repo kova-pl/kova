@@ -6,27 +6,23 @@ import kinds
 import runtime_abi
 import std.collections
 
-const HIR_SCALAR_CAPTURE_LIMIT: i64 = 128
-
-fn hir_scalar_type(ty: i64) -> bool {
-    return ty == 2 || (is_integer_type(ty) && ty < 17)
-}
+const HIR_FRONTEND_CAPTURE_LIMIT: i64 = 128
 
 // The compatibility emitter and the typed producer share the parser's
 // resolved values. During migration, use the compatibility value as an
 // identity key so that an unconverted coercion or cleanup cannot silently
 // substitute a different expression for the recorded node.
-fn hir_scalar_record(st: CompilerState, rendered: String, ty: i64, value: HirScalarValue) -> String {
-    if let Some(capture) = st.hir_scalar_capture {
+fn hir_frontend_record(st: CompilerState, rendered: String, ty: i64, value: HirFrontendValue) -> String {
+    if let Some(capture) = st.hir_frontend_capture {
         // Keep the typed handoff small even for generated source programs.
-        if capture.expressions.len() < HIR_SCALAR_CAPTURE_LIMIT {
-            capture.expressions.push((rendered, HirScalarExpr { ty: ty, value: value }))
+        if ty >= 0 && capture.expressions.len() < HIR_FRONTEND_CAPTURE_LIMIT {
+            capture.expressions.push((rendered, HirFrontendExpr { type_name: ty_to_kir(st, ty), value: value }))
         }
     }
     return rendered
 }
 
-fn hir_scalar_find(capture: HirScalarCapture, rendered: String) -> Option[i64] {
+fn hir_frontend_find(capture: HirFrontendCapture, rendered: String) -> Option[i64] {
     let mut i = capture.expressions.len()
     while i > 0 {
         i -= 1
@@ -36,98 +32,149 @@ fn hir_scalar_find(capture: HirScalarCapture, rendered: String) -> Option[i64] {
     return None
 }
 
-fn hir_scalar_unary(st: CompilerState, rendered: String, ty: i64, op: String, operand: String) -> String {
-    if let Some(capture) = st.hir_scalar_capture {
-        if let Some(child) = hir_scalar_find(capture, operand) {
-            return hir_scalar_record(st, rendered, ty, HirScalarValue.Unary(op, child))
+fn hir_frontend_unary(st: CompilerState, rendered: String, ty: i64, op: String, operand: String) -> String {
+    if let Some(capture) = st.hir_frontend_capture {
+        if let Some(child) = hir_frontend_find(capture, operand) {
+            return hir_frontend_record(st, rendered, ty, HirFrontendValue.Unary(op, child))
         }
     }
     return rendered
 }
 
-fn hir_scalar_binary(st: CompilerState, rendered: String, ty: i64, op: String, left: String, right: String) -> String {
-    if let Some(capture) = st.hir_scalar_capture {
-        let lhs = hir_scalar_find(capture, left) ?? { return rendered }
-        let rhs = hir_scalar_find(capture, right) ?? { return rendered }
-        return hir_scalar_record(st, rendered, ty, HirScalarValue.Binary(op, lhs, rhs))
+fn hir_frontend_binary(st: CompilerState, rendered: String, ty: i64, op: String, left: String, right: String) -> String {
+    if let Some(capture) = st.hir_frontend_capture {
+        let lhs = hir_frontend_find(capture, left) ?? { return rendered }
+        let rhs = hir_frontend_find(capture, right) ?? { return rendered }
+        return hir_frontend_record(st, rendered, ty, HirFrontendValue.Binary(op, lhs, rhs))
     }
     return rendered
 }
 
-fn hir_scalar_call(st: CompilerState, rendered: String, ty: i64, target: String, values: i64) -> String {
-    let Some(capture) = st.hir_scalar_capture else { return rendered }
-    let count = svec_len(values)
+fn hir_frontend_arguments(capture: HirFrontendCapture, values: i64, fields: i64,
+                          first: i64, count: i64) -> Option[i64] {
     let start = capture.arguments.len()
-    if !hir_scalar_type(ty) || start + count > HIR_SCALAR_CAPTURE_LIMIT ||
-        capture.expressions.len() >= HIR_SCALAR_CAPTURE_LIMIT { return rendered }
+    if start + count > HIR_FRONTEND_CAPTURE_LIMIT || capture.expressions.len() >= HIR_FRONTEND_CAPTURE_LIMIT { return None }
+    for i in 0..count {
+        if hir_frontend_find(capture, svec_get(values, first + i)).is_none() { return None }
+    }
+    for i in 0..count {
+        let value = hir_frontend_find(capture, svec_get(values, first + i)) ?? -1
+        let field = if fields == 0 { "" } else { svec_get(fields, i) }
+        capture.arguments.push(HirFrontendArgument { field: field, value: value })
+    }
+    return Some(start)
+}
+
+fn hir_frontend_call(st: CompilerState, rendered: String, ty: i64, target: String, values: i64) -> String {
+    let Some(capture) = st.hir_frontend_capture else { return rendered }
+    let count = svec_len(values)
+    if count > HIR_FRONTEND_CAPTURE_LIMIT { return rendered }
     let mut expected = "(call " + target
     for i in 0..count {
         let value = svec_get(values, i)
-        if hir_scalar_find(capture, value).is_none() { return rendered }
+        if hir_frontend_find(capture, value).is_none() { return rendered }
         expected = expected + " " + value
     }
     // Calls with ABI-specific synthesized arguments use the compatibility reader.
     if rendered != expected + ")" { return rendered }
-    for i in 0..count {
-        capture.arguments.push(hir_scalar_find(capture, svec_get(values, i)) ?? -1)
-    }
-    return hir_scalar_record(st, rendered, ty, HirScalarValue.Call(target, start, count))
+    let start = hir_frontend_arguments(capture, values, 0, 0, count) ?? { return rendered }
+    return hir_frontend_record(st, rendered, ty, HirFrontendValue.Call(target, start, count))
 }
 
-fn hir_scalar_if(st: CompilerState, rendered: String, ty: i64, cond: String, yes: String, no: String) -> String {
-    let Some(capture) = st.hir_scalar_capture else { return rendered }
-    let test = hir_scalar_find(capture, cond) ?? { return rendered }
-    let then_value = hir_scalar_find(capture, yes) ?? { return rendered }
-    let else_value = hir_scalar_find(capture, no) ?? { return rendered }
-    return hir_scalar_record(st, rendered, ty, HirScalarValue.If(test, then_value, else_value))
+fn hir_frontend_construct(st: CompilerState, rendered: String, ty: i64, opcode: String,
+                          name: String, variant: String, tag: i64, fields: i64,
+                          values: i64, first: i64, count: i64) -> String {
+    let Some(capture) = st.hir_frontend_capture else { return rendered }
+    let start = hir_frontend_arguments(capture, values, fields, first, count) ?? { return rendered }
+    return hir_frontend_record(st, rendered, ty, HirFrontendValue.Construct(opcode, name, variant, if tag < 0 { "" } else { i64_text(tag) }, start, count))
 }
 
-fn hir_scalar_return(st: CompilerState, pos: i64, rendered: String, ty: i64) {
-    let Some(capture) = st.hir_scalar_capture else { return }
-    if pos != capture.first || inline_statements(st) { return }
-    let Some(result) = hir_scalar_find(capture, rendered) else { return }
-    let (_, expr) = capture.expressions.index_get(result)
-    if expr.ty == ty { capture.result.push(result) }
+fn hir_frontend_field(st: CompilerState, rendered: String, ty: i64, base: String, field: String, index: i64) -> String {
+    let Some(capture) = st.hir_frontend_capture else { return rendered }
+    let subject = hir_frontend_find(capture, base) ?? { return rendered }
+    return hir_frontend_record(st, rendered, ty, HirFrontendValue.Field(subject, field, i64_text(index)))
 }
 
-fn hir_scalar_omit_kir(st: CompilerState, first: i64) -> bool {
-    if !st.omit_scalar_body_kir { return false }
-    let Some(lines) = st.kir_check_lines else { return false }
-    // Keep the return's source anchor. Only remove the form when it is the
-    // entire function body, including any statements emitted during setup.
-    let last = lines.len() - 1
-    if last < first || !str_starts_with(lines.index_get(last), "RET ") { return false }
-    for i in first..last {
-        if !str_starts_with(lines.index_get(i), ";") { return false }
-    }
-    let _removed = lines.pop()
-    return true
+fn hir_frontend_index(st: CompilerState, rendered: String, ty: i64, base: String, index: String) -> String {
+    let Some(capture) = st.hir_frontend_capture else { return rendered }
+    let subject = hir_frontend_find(capture, base) ?? { return rendered }
+    let offset = hir_frontend_find(capture, index) ?? { return rendered }
+    return hir_frontend_record(st, rendered, ty, HirFrontendValue.Index(subject, offset))
 }
 
-fn hir_scalar_finish(st: CompilerState, symbol: String, first_line: i64) {
-    let Some(capture) = st.hir_scalar_capture else { return }
-    let Some(result) = capture.result.get(0) else { return }
-    let Some(bodies) = st.hir_scalar_bodies else { return }
-    // The sliding window retires when the parser leaves this declaration.
-    // The small typed record is kept until declaration IDs are finalized.
-    let expressions = Vec[HirScalarExpr].with_capacity(result + 1)
-    for i in 0..(result + 1) {
-        let (_, expr) = capture.expressions.index_get(i)
-        expressions.push(expr)
-    }
-    bodies.push(HirScalarBody {
-        symbol: symbol, expressions: expressions, arguments: capture.arguments.clone(), result: result,
-        without_kir: hir_scalar_omit_kir(st, first_line),
+fn hir_frontend_length(st: CompilerState, rendered: String, base: String) -> String {
+    let Some(capture) = st.hir_frontend_capture else { return rendered }
+    let subject = hir_frontend_find(capture, base) ?? { return rendered }
+    return hir_frontend_record(st, rendered, 0, HirFrontendValue.Length(subject))
+}
+
+fn hir_frontend_index_literal(st: CompilerState, value: i64) -> String {
+    return hir_frontend_record(st, "(int " + i64_text(value) + ")", 0,
+        HirFrontendValue.IndexLiteral(builtin.bitcast[u64](value)))
+}
+
+fn hir_frontend_if(st: CompilerState, rendered: String, ty: i64, cond: String, yes: String, no: String) -> String {
+    let Some(capture) = st.hir_frontend_capture else { return rendered }
+    let test = hir_frontend_find(capture, cond) ?? { return rendered }
+    let then_value = hir_frontend_find(capture, yes) ?? { return rendered }
+    let else_value = hir_frontend_find(capture, no) ?? { return rendered }
+    return hir_frontend_record(st, rendered, ty, HirFrontendValue.If(test, then_value, else_value))
+}
+
+fn hir_frontend_statement(st: CompilerState, opcode: String, form: String, args: String,
+                          binding: String, binding_type: String, operator: String, place: String, value: String) {
+    emit_stmt(st, opcode, form, args)
+    let Some(capture) = st.hir_frontend_capture else { return }
+    if inline_statements(st) || capture.statements.len() >= HIR_FRONTEND_CAPTURE_LIMIT { return }
+    let Some(lines) = st.kir_check_lines else { return }
+    let lhs = if place == "" { -1 } else { hir_frontend_find(capture, place) ?? { return } }
+    let rhs = if value == "" { -1 } else { hir_frontend_find(capture, value) ?? { return } }
+    capture.statements.push(HirFrontendStmt {
+        opcode: opcode, binding: binding, binding_type: binding_type, operator: operator,
+        place: lhs, value: rhs, line: lines.len() - 1,
     })
 }
 
-fn hir_scalar_begin(first: i64, parameters: i64) -> Option[HirScalarCapture] {
-    let Some(expressions) = Vec[(String, HirScalarExpr)].try_owned_with_capacity(0) else { return None }
-    let result = Vec[i64].try_owned_with_capacity(1) ?? { expressions.destroy(); return None }
-    let arguments = Vec[i64].try_owned_with_capacity(0) ?? { expressions.destroy(); result.destroy(); return None }
-    return Some(HirScalarCapture {
-        first: first, parameters: parameters, expressions: expressions, arguments: arguments, result: result,
+fn hir_frontend_finish(st: CompilerState, symbol: String, result_type: i64, first_line: i64) {
+    let Some(capture) = st.hir_frontend_capture else { return }
+    let Some(bodies) = st.hir_frontend_bodies else { return }
+    let Some(lines) = st.kir_check_lines else { return }
+    let mut covered = 0
+    for i in first_line..lines.len() {
+        let text = lines.index_get(i)
+        if text == "" || str_starts_with(text, ";") { continue }
+        let row = capture.statements.get(covered) ?? { return }
+        if i != row.line { return }
+        covered += 1
+    }
+    if covered == 0 || covered != capture.statements.len() { return }
+    if result_type != TY_VOID && capture.statements.index_get(covered - 1).opcode != "RET" { return }
+    // The text plan prunes statements after a terminator.
+    for i in 0..(covered - 1) {
+        if capture.statements.index_get(i).opcode == "RET" { return }
+    }
+
+    let expressions = Vec[HirFrontendExpr].with_capacity(capture.expressions.len())
+    for (_, expr) in capture.expressions { expressions.push(expr) }
+    let statements = Vec[HirFrontendStmt].with_capacity(covered)
+    for row in capture.statements {
+        let mut stmt = row
+        stmt.line -= first_line
+        statements.push(stmt)
+        // Keep the line slot so the typed statement can use its source anchor.
+        if st.omit_frontend_body_kir { let _changed = lines.set(row.line, "") }
+    }
+    bodies.push(HirFrontendBody {
+        symbol: symbol, expressions: expressions, arguments: capture.arguments.clone(), statements: statements,
+        result_type: ty_to_kir(st, result_type), without_kir: st.omit_frontend_body_kir,
     })
+}
+
+fn hir_frontend_begin() -> Option[HirFrontendCapture] {
+    let Some(expressions) = Vec[(String, HirFrontendExpr)].try_owned_with_capacity(0) else { return None }
+    let statements = Vec[HirFrontendStmt].try_owned_with_capacity(0) ?? { expressions.destroy(); return None }
+    let arguments = Vec[HirFrontendArgument].try_owned_with_capacity(0) ?? { expressions.destroy(); statements.destroy(); return None }
+    return Some(HirFrontendCapture { expressions: expressions, arguments: arguments, statements: statements })
 }
 
 // Resolve semantic types from the parser's interned declarations. Reserve

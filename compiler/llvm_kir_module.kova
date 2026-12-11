@@ -16,7 +16,6 @@ import llvm_kir_types
 import llvm_kir_scan
 import llvm_kir_instr
 import hir
-import kinds.{primitive_kir_type}
 
 fn lkp_register_alias(p: LkpParser, c: LkpCursor) -> Result[void, String] {
     let name = try lkp_word(c, "")
@@ -658,54 +657,98 @@ fn lkp_parse_into(module: LkpModule, text: String, declarations_only: bool,
 pub struct LkpBodySource {
     parser: LkpParser,
     ranges: Vec[LkpBodyRange],
-    frontend_bodies: Option[HashMap[String, HirScalarBody]] = None,
+    frontend_bodies: Option[HashMap[String, HirFrontendBody]] = None,
 }
 
-fn lkp_frontend_expr(p: LkpParser, body: HirScalarBody, index: i64, signature: LkpSignature,
+// Resolve type references through the same declaration table as the text
+// reader. No expression or statement is reconstructed from a rendered form.
+fn lkp_frontend_type(p: LkpParser, name: String, location: LkpLocation) -> Result[i64, String] {
+    let primitive = lkp_primitive(p, name)
+    if primitive >= 0 { return Ok(primitive) }
+    let c = lkp_cursor(LkpLine { text: name, number: location.kir_line })
+    defer { let position = c.position; position.destroy() }
+    return lkp_read_type(p, c)
+}
+
+fn lkp_frontend_expr(p: LkpParser, body: HirFrontendBody, index: i64, scope: LkpScope,
                      location: LkpLocation) -> i64 {
     let expr = body.expressions.index_get(index)
-    let ty = lkp_primitive(p, primitive_kir_type(expr.ty))
+    let mut ty = lkp_frontend_type(p, expr.type_name, location) catch { -1 }
     let operands = Vec[LkpOperand].with_capacity(3)
     let opcode = match expr.value {
-        HirScalarValue.Integer(bits) => {
+        HirFrontendValue.Integer(bits) => {
             operands.push(LkpOperand { kind: "type", index: ty })
             operands.push(LkpOperand { kind: "word", integer_bits: Some(bits) })
             "scalar"
         },
-        HirScalarValue.Boolean(value) => {
+        HirFrontendValue.Boolean(value) => {
             operands.push(LkpOperand { kind: "word", integer_bits: Some(if value { 1 } else { 0 }) })
             "bool"
         },
-        HirScalarValue.Parameter(index) => {
-            let parameter = signature.params.index_get(index)
-            operands.push(LkpOperand { kind: "binding", text: parameter.name, index: parameter.type_id })
+        HirFrontendValue.Binding(name) => {
+            let binding = lkp_find_binding(scope, name) ?? LkpOperand { kind: "binding", text: name, index: -1 }
+            ty = binding.index
+            operands.push(binding)
             "var"
         },
-        HirScalarValue.Unary(op, child) => {
+        HirFrontendValue.Unary(op, child) => {
             operands.push(LkpOperand { kind: "word", text: op })
-            operands.push(LkpOperand { kind: "expr", index: lkp_frontend_expr(p, body, child, signature, location) })
+            operands.push(LkpOperand { kind: "expr", index: lkp_frontend_expr(p, body, child, scope, location) })
             "un"
         },
-        HirScalarValue.Binary(op, left, right) => {
+        HirFrontendValue.Binary(op, left, right) => {
             operands.push(LkpOperand { kind: "word", text: op })
-            operands.push(LkpOperand { kind: "expr", index: lkp_frontend_expr(p, body, left, signature, location) })
-            operands.push(LkpOperand { kind: "expr", index: lkp_frontend_expr(p, body, right, signature, location) })
+            operands.push(LkpOperand { kind: "expr", index: lkp_frontend_expr(p, body, left, scope, location) })
+            operands.push(LkpOperand { kind: "expr", index: lkp_frontend_expr(p, body, right, scope, location) })
             "bin"
         },
-        HirScalarValue.Call(target, start, count) => {
+        HirFrontendValue.Call(target, start, count) => {
             operands.push(LkpOperand { kind: "word", text: target })
             for i in start..(start + count) {
-                let child = lkp_frontend_expr(p, body, body.arguments.index_get(i), signature, location)
+                let child = lkp_frontend_expr(p, body, body.arguments.index_get(i).value, scope, location)
                 operands.push(LkpOperand { kind: "expr", index: child })
             }
             "call"
         },
-        HirScalarValue.If(test, then_value, else_value) => {
+        HirFrontendValue.If(test, then_value, else_value) => {
             operands.push(LkpOperand { kind: "type", index: ty })
-            for child in [test, then_value, else_value] {
-                operands.push(LkpOperand { kind: "expr", index: lkp_frontend_expr(p, body, child, signature, location) })
-            }
+            operands.push(LkpOperand { kind: "expr", index: lkp_frontend_expr(p, body, test, scope, location) })
+            operands.push(LkpOperand { kind: "expr", index: lkp_frontend_expr(p, body, then_value, scope, location) })
+            operands.push(LkpOperand { kind: "expr", index: lkp_frontend_expr(p, body, else_value, scope, location) })
             "ifexpr"
+        },
+        HirFrontendValue.Construct(op, name, variant, tag, start, count) => {
+            operands.push(LkpOperand { kind: "word", text: name })
+            if tag != "" {
+                operands.push(LkpOperand { kind: "word", text: variant })
+                operands.push(LkpOperand { kind: "word", text: tag })
+            }
+            for i in start..(start + count) {
+                let argument = body.arguments.index_get(i)
+                if argument.field != "" { operands.push(LkpOperand { kind: "word", text: argument.field }) }
+                let child = lkp_frontend_expr(p, body, argument.value, scope, location)
+                operands.push(LkpOperand { kind: "expr", index: child })
+            }
+            op
+        },
+        HirFrontendValue.Field(base, field, index) => {
+            operands.push(LkpOperand { kind: "expr", index: lkp_frontend_expr(p, body, base, scope, location) })
+            operands.push(LkpOperand { kind: "word", text: field })
+            operands.push(LkpOperand { kind: "word", text: index })
+            "field"
+        },
+        HirFrontendValue.Index(base, index) => {
+            operands.push(LkpOperand { kind: "expr", index: lkp_frontend_expr(p, body, base, scope, location) })
+            operands.push(LkpOperand { kind: "expr", index: lkp_frontend_expr(p, body, index, scope, location) })
+            "ARRAY_GET"
+        },
+        HirFrontendValue.Length(base) => {
+            operands.push(LkpOperand { kind: "expr", index: lkp_frontend_expr(p, body, base, scope, location) })
+            "SLICE_LEN"
+        },
+        HirFrontendValue.IndexLiteral(bits) => {
+            operands.push(LkpOperand { kind: "word", integer_bits: Some(bits) })
+            "int"
         },
     }
     let id = p.module.instructions.len()
@@ -715,35 +758,51 @@ fn lkp_frontend_expr(p: LkpParser, body: HirScalarBody, index: i64, signature: L
     return id
 }
 
-fn lkp_frontend_body(p: LkpParser, range: LkpBodyRange, body: HirScalarBody) -> LkpFunc {
+fn lkp_frontend_body(p: LkpParser, range: LkpBodyRange, body: HirFrontendBody) -> Result[LkpFunc, String] {
     let mut function = p.module.functions.index_get(range.function_id)
     let scope = lkp_scope(range.function_id)
-    let location = lkp_location(p, scope, lkp_line(p, range.first + 1).number)
+    for parameter in function.signature.params {
+        let _binding = lkp_bind(p, scope, parameter.name, parameter.type_id)
+    }
+    let first = lkp_line(p, range.first).number + 1
     function.instruction_start = p.module.instructions.len()
-    let result = lkp_frontend_expr(p, body, body.result, function.signature, location)
-    let statement = p.module.instructions.len()
-    let operands = Vec[LkpOperand].with_capacity(1)
-    operands.push(LkpOperand { kind: "expr", index: result })
-    p.module.instructions.push(LkpInst {
-        opcode: "RET", operands: operands, location: location, cleanups: Vec[i64].new(),
-    })
-    let id = lkp_new_block(p)
-    p.module.blocks.index_get(id).instructions.push(statement)
-    function.body = id
+    let block = lkp_new_block(p)
+    let instructions = p.module.blocks.index_get(block).instructions
+    for stmt in body.statements {
+        let location = lkp_location(p, scope, first + stmt.line)
+        let operands = Vec[LkpOperand].with_capacity(3)
+        if stmt.operator != "" { operands.push(LkpOperand { kind: "word", text: stmt.operator }) }
+        if stmt.place >= 0 {
+            let place = lkp_frontend_expr(p, body, stmt.place, scope, location)
+            operands.push(LkpOperand { kind: "expr", index: place })
+        }
+        if stmt.value >= 0 {
+            let value = lkp_frontend_expr(p, body, stmt.value, scope, location)
+            if stmt.opcode == "LET" {
+                let ty = try lkp_frontend_type(p, stmt.binding_type, location)
+                operands.push(LkpOperand { kind: "type", index: ty })
+                operands.push(LkpOperand { kind: "expr", index: value })
+                operands.push(lkp_bind(p, scope, stmt.binding, ty))
+            } else {
+                operands.push(LkpOperand { kind: "expr", index: value })
+            }
+        }
+        instructions.push(p.module.instructions.len())
+        p.module.instructions.push(LkpInst {
+            opcode: stmt.opcode, operands: operands, location: location, cleanups: Vec[i64].new(),
+        })
+    }
+    function.body = block
     function.instruction_end = p.module.instructions.len()
-    return function
+    return Ok(function)
 }
 
-fn lkp_frontend_body_for(source: LkpBodySource, range: LkpBodyRange) -> Option[HirScalarBody] {
-    if range.last > range.first + 2 { return None }
+fn lkp_frontend_body_for(source: LkpBodySource, range: LkpBodyRange) -> Option[HirFrontendBody] {
     let Some(bodies) = source.frontend_bodies else { return None }
     let Some(body) = bodies.get(source.parser.module.functions.index_get(range.function_id).signature.name) else { return None }
-    if body.without_kir {
-        if range.last == range.first + 1 { return Some(body) }
-    } else if range.last == range.first + 2 && starts_with(lkp_line(source.parser, range.first + 1).text, "RET ") {
-        return Some(body)
-    }
-    return None
+    let count = if body.without_kir { 0 } else { body.statements.len() }
+    if range.last != range.first + count + 1 { return None }
+    return Some(body)
 }
 
 impl LkpBodySource {
@@ -779,7 +838,7 @@ impl LkpBodySource {
             }
             let parsed: Result[LkpFunc, String] = with (mem: arena) {
                 if let Some(typed) = frontend {
-                    Ok(lkp_frontend_body(p, range, typed))
+                    lkp_frontend_body(p, range, typed)
                 } else {
                     lkp_parse_body(p, range, false)
                 }
@@ -796,7 +855,7 @@ pub fn lkp_with_body_source[T](text: String, forms: Option[Vec[String]],
     return lkp_with_frontend_body_source(text, forms, None, run)
 }
 
-fn lkp_with_frontend_body_source[T](text: String, forms: Option[Vec[String]], frontend: Option[Vec[HirScalarBody]],
+fn lkp_with_frontend_body_source[T](text: String, forms: Option[Vec[String]], frontend: Option[Vec[HirFrontendBody]],
                                    run: fn(LkpBodySource) -> Result[T, String]) -> Result[T, String] {
     let Some(declarations) = ArenaMgr.try_create(9223372036854775807) else { return Err("PIR declaration arena allocation failed") }
     defer declarations.destroy()
@@ -810,8 +869,8 @@ fn lkp_with_frontend_body_source[T](text: String, forms: Option[Vec[String]], fr
     defer lkp_free_parser(scanner)
     let mut parser = try lkp_prepare_module(scanner, ranges, text, forms, false)
     parser.declaration_arena = Some(declarations)
-    let index: Option[HashMap[String, HirScalarBody]] = if let Some(bodies) = frontend {
-        let names = HashMap[String, HirScalarBody].create()
+    let index: Option[HashMap[String, HirFrontendBody]] = if let Some(bodies) = frontend {
+        let names = HashMap[String, HirFrontendBody].create()
         for body in bodies { let _insert = names.insert(body.symbol, body) }
         Some(names)
     } else { None }
