@@ -13,6 +13,7 @@ import opt.target_layout.{layout_target, llvm_scalar_layout}
 import opt.coro_cgu_unlock.{CoroSpawnEdge, coro_body_affinity, coro_cgu_bucket}
 import llvm_kir_types
 import llvm_kir_scan
+import rt_atomic_intrinsics
 
 fn lkp_expr_arg(p: LkpParser, c: LkpCursor, scope: LkpScope, operands: Vec[LkpOperand]) -> Result[i64, String] {
     let id = try lkp_expr(p, c, scope)
@@ -308,6 +309,24 @@ fn lkp_typed_intrinsic(p: LkpParser, c: LkpCursor, scope: LkpScope, out: Vec[Lkp
     return Ok(unit)
 }
 
+fn lkp_atomic(p: LkpParser, c: LkpCursor, scope: LkpScope, out: Vec[LkpOperand]) -> Result[i64, String] {
+    let op = try lkp_word_arg(c, out, "")
+    let width = try lkp_word_arg(c, out, "")
+    let success = try lkp_word_arg(c, out, "")
+    let failure = try lkp_word_arg(c, out, "")
+    if !inline_atomic_op(op, width) || !atomic_valid_orders(op, success, failure) {
+        return Err(lkp_error(c, "invalid atomic operation, type, or ordering"))
+    }
+    let count = atomic_runtime_arity(op)
+    let mut i = 0
+    while i < count {
+        let ty = lkp_primitive(p, atomic_operand_type(op, width, i))
+        try lkp_check_type(p, c, ty, try lkp_expr_arg(p, c, scope, out))
+        i += 1
+    }
+    return Ok(lkp_primitive(p, atomic_result_type(op, width)))
+}
+
 fn lkp_templates(p: LkpParser, c: LkpCursor, scope: LkpScope, out: Vec[LkpOperand], head: String) -> Result[i64, String] {
     let first = try lkp_string_arg(c, out)
     let log = head == "LOG_TEMPLATE" || head == "log_template"
@@ -598,6 +617,7 @@ fn lkp_checked_expr(p: LkpParser, c: LkpCursor, scope: LkpScope, node: LkpInst) 
         try lkp_check_type(p, c, integer, try lkp_expr_arg(p, c, scope, out))
         return Ok(integer)
     }
+    if head == "ATOMIC" { return lkp_atomic(p, c, scope, out) }
     if head == "BOX_ALLOC" || head == "BOX_LOAD" || head == "BOX_FREE" || head == "CHANNEL_PACK" ||
         head == "CHANNEL_UNPACK" || head == "CHANNEL_DISCARD" || head == "sizeof" || head == "ALIGNOF" ||
         head == "TYPED_ALLOC" || head == "PTR_LOAD" || head == "PTR_LOAD_VERIFIED" || head == "PTR_LOAD_VERIFIED_INVARIANT" || head == "PTR_STORE" || head == "PTR_STORE_VERIFIED" || head == "SLICE_LITERAL" {

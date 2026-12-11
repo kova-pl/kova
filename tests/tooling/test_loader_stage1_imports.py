@@ -34,8 +34,8 @@ class RuntimeImportResolutionTests(unittest.TestCase):
         helper = source.split("fn resolve_logical_runtime_import", 1)[1].split(
             "\n}\n", 1
         )[0]
-        self.assertIn('path_join(path_join(source, "runtime"), logical', helper)
-        self.assertIn('path_join(path_join(source, "rt"), logical', helper)
+        self.assertIn('host_path_join(host_path_join(source, "runtime"), logical', helper)
+        self.assertIn('host_path_join(host_path_join(source, "rt"), logical', helper)
         self.assertLess(
             helper.index('path_join(source, "runtime")'),
             helper.index('path_join(source, "rt")'),
@@ -66,6 +66,7 @@ class CoreImportResolutionTests(unittest.TestCase):
             self.resolution,
         )
         self.assertNotIn('(first == "core" && name != first)', self.resolution)
+        self.assertIn('resolve_logical_runtime_import(st, "rt/atomic", extension)', self.resolution)
 
     def test_project_core_helpers_precede_distribution_lookup(self):
         # `import core.helpers` from src/main.kova must first probe the
