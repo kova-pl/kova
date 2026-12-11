@@ -289,24 +289,27 @@ fn bmeta_envelope(body: String, width: i64) -> String {
 fn canonical_bmeta_all(st: CompilerState, owner: i64, implementation: bool,
                        aliases: i64, structs: i64, contracts: i64, enums: i64, traits: i64,
                        functions: i64, methods: i64, consts: i64, impls: i64,
-                       private_fns: i64, private_consts: i64, layout_roots: i64) {
+                       private_fns: i64, private_consts: i64, layout_roots: i64,
+                       fact_rows: i64, facts: BmetaFactCache) {
     let mut ty = first_aggregate_type()
     while ty < ivec_len(aggregate_table(st)) + first_aggregate_type() {
         let kind = aggregate_kind(st, ty)
         if ((kind >= AGG_STRUCT && kind <= AGG_ENUM) || kind == AGG_TRAIT) &&
             aggregate_arguments(st, ty) == 0 {
-            bmeta_collect_type(st, owner, aggregate_entry(st, ty), 0, structs, contracts, enums, traits, layout_roots)
+            bmeta_collect_type(st, owner, aggregate_entry(st, ty), 0, structs, contracts, enums, traits, layout_roots,
+                fact_rows, Some(facts), ty)
         }
         ty += 1
     }
     let mut i = 0
     while i < ivec_len(st.aggregate_templates) {
         let template = ivec_get(st.aggregate_templates, i)
-        bmeta_collect_type(st, owner, ivec_get(template, 5), ivec_get(template, 2), structs, contracts, enums, traits, layout_roots)
+        bmeta_collect_type(st, owner, ivec_get(template, 5), ivec_get(template, 2), structs, contracts, enums, traits, layout_roots,
+            fact_rows, Some(facts), -1)
         i += 1
     }
     bmeta_collect_aliases(st, owner, aliases)
-    bmeta_collect_functions(st, owner, functions, methods, implementation, layout_roots)
+    bmeta_collect_functions(st, owner, functions, methods, implementation, layout_roots, fact_rows, Some(facts))
     bmeta_collect_impls(st, owner, impls)
     bmeta_collect_consts(st, owner, consts)
     if implementation { bmeta_collect_private_entries(st, owner, private_fns, private_consts) }
@@ -403,14 +406,17 @@ fn canonical_bmeta_body(st: CompilerState, owner: i64, extensions: i64, implemen
     let private_fns = svec_new()
     let private_consts = svec_new()
     let layout_roots = ivec_new()
+    let fact_rows = svec_new()
+    let facts = bmeta_fact_cache()
+    defer facts.values.destroy()
     canonical_bmeta_all(st, owner, implementation, aliases, structs, contracts, enums, traits, functions,
-                        methods, consts, impls, private_fns, private_consts, layout_roots)
+                        methods, consts, impls, private_fns, private_consts, layout_roots, fact_rows, facts)
     let mut fn_contracts = functions
     let mut method_contracts = methods
     if implementation {
         fn_contracts = svec_new()
         method_contracts = svec_new()
-        bmeta_collect_functions(st, owner, fn_contracts, method_contracts, false, layout_roots)
+        bmeta_collect_functions(st, owner, fn_contracts, method_contracts, false, layout_roots, 0, None)
     }
     let mut extra: String = bmeta_lazy_imports(st, svec_get(st.module_packages, owner))
     if dependencies != 0 {
@@ -422,7 +428,9 @@ fn canonical_bmeta_body(st: CompilerState, owner: i64, extensions: i64, implemen
     }
     let implementation_summary = bmeta_body_summary_for(st, owner)
     let target = svec_get(st.target_config, 3)
-    return bmeta_body(svec_get(st.module_packages, owner), aliases, structs, contracts, enums,
+    let name = svec_get(st.module_packages, owner)
+    extra = extra + bmeta_fact_section(fact_rows, name, target)
+    return bmeta_body(name, aliases, structs, contracts, enums,
         traits, methods, functions, method_contracts, fn_contracts, impls, consts, private_fns,
         private_consts, implementation_summary, bmeta_embedded_layout_digest(st, layout_roots), target, extra)
 }
@@ -504,6 +512,9 @@ fn bmeta_cache_manifest(st: CompilerState, cgu_contracts: i64, store_frontend: b
     let files = ivec_new()
     let fn_names = ivec_new()
     let layout_roots = ivec_new()
+    let fact_rows = ivec_new()
+    let fact_cache: Option[BmetaFactCache] = if store { Some(bmeta_fact_cache()) } else { None }
+    defer { if let Some(cache) = fact_cache { cache.values.destroy() } }
     let body_indexes = Vec[BmetaBodyIndex].new()
     defer {
         for index in body_indexes { index.bodies.destroy() }
@@ -527,6 +538,7 @@ fn bmeta_cache_manifest(st: CompilerState, cgu_contracts: i64, store_frontend: b
             let _fi = ivec_push(files, svec_new())
             let _fn = ivec_push(fn_names, svec_new())
             let _layout = ivec_push(layout_roots, ivec_new())
+            let _facts = ivec_push(fact_rows, if store { svec_new() } else { 0 })
             body_indexes.push(bmeta_body_index())
             bucket = svec_len(names) - 1
         }
@@ -549,7 +561,8 @@ fn bmeta_cache_manifest(st: CompilerState, cgu_contracts: i64, store_frontend: b
             if owner >= 0 {
                 let bucket = ivec_get(module_bucket, owner)
                 bmeta_collect_type(st, owner, entry, 0, ivec_get(structs, bucket), ivec_get(contracts, bucket),
-                                   ivec_get(enums, bucket), ivec_get(traits, bucket), ivec_get(layout_roots, bucket))
+                                   ivec_get(enums, bucket), ivec_get(traits, bucket), ivec_get(layout_roots, bucket),
+                                   ivec_get(fact_rows, bucket), fact_cache, ty)
             }
         }
         ty += 1
@@ -562,7 +575,8 @@ fn bmeta_cache_manifest(st: CompilerState, cgu_contracts: i64, store_frontend: b
         if owner >= 0 {
             let bucket = ivec_get(module_bucket, owner)
             bmeta_collect_type(st, owner, entry, ivec_get(template, 2), ivec_get(structs, bucket), ivec_get(contracts, bucket),
-                               ivec_get(enums, bucket), ivec_get(traits, bucket), ivec_get(layout_roots, bucket))
+                               ivec_get(enums, bucket), ivec_get(traits, bucket), ivec_get(layout_roots, bucket),
+                               ivec_get(fact_rows, bucket), fact_cache, -1)
         }
         i += 1
     }
@@ -590,7 +604,7 @@ fn bmeta_cache_manifest(st: CompilerState, cgu_contracts: i64, store_frontend: b
                 let bucket = ivec_get(module_bucket, owner)
                 bmeta_collect_function(st, owner, ivec_get(functions, bucket),
                                        ivec_get(methods, bucket), pos, ivec_get(declaration, 1), flags, 0, ivec_get(declaration, 5), false,
-                                       ivec_get(layout_roots, bucket))
+                                       ivec_get(layout_roots, bucket), ivec_get(fact_rows, bucket), fact_cache)
                 if has_decl_flag(flags, 1024) && bmeta_is_export(st, owner, pos, flags) {
                     // A downstream body can fold this implementation. The
                     // header-only frontend cannot patch that dependency yet.
@@ -610,7 +624,8 @@ fn bmeta_cache_manifest(st: CompilerState, cgu_contracts: i64, store_frontend: b
         if owner >= 0 {
             let bucket = ivec_get(module_bucket, owner)
             bmeta_collect_function(st, owner, ivec_get(functions, bucket), ivec_get(methods, bucket),
-                                   pos, ivec_get(template, 3), flags, template, 0, false, ivec_get(layout_roots, bucket))
+                                   pos, ivec_get(template, 3), flags, template, 0, false, ivec_get(layout_roots, bucket),
+                                   ivec_get(fact_rows, bucket), fact_cache)
             if has_decl_flag(flags, 1024) && bmeta_is_export(st, owner, pos, flags) {
                 store = false
             }
@@ -685,7 +700,8 @@ fn bmeta_cache_manifest(st: CompilerState, cgu_contracts: i64, store_frontend: b
                 ivec_get(enums, i), ivec_get(traits, i), ivec_get(methods, i), ivec_get(functions, i),
                 ivec_get(methods, i), ivec_get(functions, i), ivec_get(impls, i),
                 ivec_get(consts, i), 0, 0, implementation_summary, bmeta_embedded_layout_digest(st, ivec_get(layout_roots, i)),
-                svec_get(st.target_config, 3), bmeta_lazy_imports(st, name))
+                svec_get(st.target_config, 3), bmeta_lazy_imports(st, name) +
+                    bmeta_fact_section(ivec_get(fact_rows, i), name, svec_get(st.target_config, 3)))
         }
         let mut is_main = 0
         if main_bucket == i { is_main = 1 }

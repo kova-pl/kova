@@ -2,6 +2,8 @@ package kova_stage1
 
 import bmeta_emit
 import bmeta_manifest
+import build_dag
+import hir_facts.fact_wire
 
 import host_frontend_cache
 
@@ -84,6 +86,17 @@ fn bmeta_string(meta: CompilerState, node: i64) -> String {
 
 fn bmeta_flag(meta: CompilerState, node: i64) -> bool {
     return ivec_get(node, 0) == TOK_IDENT && str_eq(token_text(meta, ivec_get(node, 1)), "true")
+}
+
+// Lookup shares the same typed rows and validation as the KBM2/CAS reader.
+// Older JSON manifests have an empty fact section.
+fn bmeta_decode_semantic_facts(data: String) -> Result[Option[BmetaSemanticFacts], String] {
+    let summary = build_json_raw(data, "summary")
+    let body = if summary == "" { data } else { summary }
+    let section = build_json_raw(body, "semantic_facts")
+    if section == "" { return Ok(None) }
+    let canonical = build_canonical_json(section) catch { return Err(FACT_WIRE_ID_ERROR) }
+    return bmeta_decode_fact_section(canonical, build_json_text(body, "package"))
 }
 
 fn bmeta_number(meta: CompilerState, node: i64) -> i64 {
@@ -633,7 +646,7 @@ fn bmeta_module_source(st: CompilerState, data: String, file: String,
     if ivec_get(document, 0) != TOK_LBRACE || peek_kind(meta) != TOK_EOF ||
         error_count(meta) != 0 { return "" }
     let version = bmeta_field(meta, document, "version")
-    if version != 0 && bmeta_number(meta, version) != 1 {
+    if version != 0 && bmeta_number(meta, version) != 1 && bmeta_number(meta, version) != 2 {
         report_error(st, "E0890", file, 1, 1, "unsupported package metadata version")
         return ""
     }
@@ -647,6 +660,13 @@ fn bmeta_module_source(st: CompilerState, data: String, file: String,
     let mut owner = bmeta_string(meta, bmeta_field(meta, summary, "package"))
     if str_eq(owner, "") { owner = logical_name }
     if !bmeta_identifier(owner, true) { return "" }
+    if bmeta_field(meta, summary, "semantic_facts") != 0 {
+        let facts = bmeta_decode_semantic_facts(data) catch error {
+            report_error(st, "KFCT0003", file, 1, 1, error)
+            return ""
+        }
+        if let Some(rows) = facts { bmeta_close_facts(rows) }
+    }
     let fingerprint = bmeta_string(meta, bmeta_field(meta, document, "fingerprint"))
     if !str_eq(fingerprint, "") {
         if read_state_cell(st.bmeta_contracts) == 0 { write_state_cell(st.bmeta_contracts, sym_index_new()) }
