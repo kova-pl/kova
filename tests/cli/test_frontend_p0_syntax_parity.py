@@ -130,7 +130,10 @@ class FrontendParityTest(unittest.TestCase):
         cases = (
             ("fn f(x: Option[i64]) -> Option[i64] { return Some(x?) }", "(try (ident x))"),
             ("struct Pt { x: i64 }\nfn f(p: Option[Pt]) -> Option[i64] { return p?.x }", "(optional_field .x"),
-            ("fn f() -> i64 { let triple = ((1, 2), 3, 4); return triple.0.1 + triple.2 }", "(tuple", ".0.1", ".2"),
+            (
+                "fn f() -> i64 { let x = ((1, 2), 3, 4); return x.0.1 + x.2 }",
+                "(tuple", "(field .1 (field .0 (ident x)))", "(field .2 (ident x))",
+            ),
             ("struct Pt { x: i64, y: i64 }\nfn f(x: i64, y: i64) -> Pt { return Pt { x, y } }", "(x (ident x))", "(y (ident y))"),
             ("fn f(x: Option[i64]) { while let Some(n) = x { assert_eq(n, n); break } }", "(while (let"),
         )
