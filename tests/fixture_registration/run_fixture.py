@@ -16,7 +16,7 @@ def main() -> int:
     parser.add_argument("--fixture", required=True)
     args = parser.parse_args()
 
-    source = args.source_dir / "tests/fixtures" / f"{args.fixture}.keel"
+    source = args.source_dir / "tests/fixtures" / f"{args.fixture}.kova"
     expected = source.with_suffix(".stdout")
     if not source.is_file() or not expected.is_file():
         print(f"missing fixture source or expected output: {args.fixture}", file=sys.stderr)

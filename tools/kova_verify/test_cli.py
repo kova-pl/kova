@@ -27,14 +27,14 @@ def main(compiler):
     if z3 is None:
         raise SystemExit("Set Z3_BIN or put z3 on PATH")
     subprocess.run(
-        [compiler, "build", "tools/kova_verify/main.keel", "-o", verifier],
+        [compiler, "build", "tools/kova_verify/main.kova", "-o", verifier],
         cwd=root, check=True, timeout=180,
     )
 
     with tempfile.TemporaryDirectory(prefix="keel-verify-test-") as directory:
         scratch = Path(directory)
         for body, status, verdict in (("x + 1", 0, "PROVED"), ("x", 1, "REFUTED")):
-            source = scratch / f"{verdict.lower()}.keel"
+            source = scratch / f"{verdict.lower()}.kova"
             receipt = scratch / f"{verdict.lower()}.json"
             source.write_text(CONTRACT.replace("BODY", body), encoding="utf-8")
             result = subprocess.run(

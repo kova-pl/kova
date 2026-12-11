@@ -74,10 +74,10 @@ def run(command, directory, environment, expected=None):
 def check_todo(compiler, directory, environment):
     tests_dir = directory / "tests"
     tests_dir.mkdir()
-    (directory / "keel.mod").write_text('.{name: "todo_fixture", version: "0.1.0"}\n')
-    source = tests_dir / "isolation_test.keel"
+    (directory / "mod.kova").write_text('.{name: "todo_fixture", version: "0.1.0"}\n')
+    source = tests_dir / "isolation_test.kova"
     source.write_text(TESTS)
-    (tests_dir / "other_test.keel").write_text(
+    (tests_dir / "other_test.kova").write_text(
         'package other_test\n\n@test("green other file")\nfn other() { assert(true) }\n'
     )
 
@@ -102,7 +102,7 @@ def check_todo(compiler, directory, environment):
     result = run((compiler, "test", source, "--format=agent"), directory, environment, expected=1)
     diagnostic, summary = map(json.loads, result.stdout.splitlines())
     assert summary["total_errors"] == 1 and summary["ok"] is False, summary
-    assert diagnostic["code"] == "E0810" and "isolation_test.keel:" in diagnostic["loc"], diagnostic
+    assert diagnostic["code"] == "E0810" and "isolation_test.kova:" in diagnostic["loc"], diagnostic
 
     for declaration, diagnostic in (
         ('@test("empty", todo: "  ")', "non-empty quoted"),
@@ -136,8 +136,8 @@ def check_ratchet(compiler, directory, environment):
     git("config", "user.email", "ratchet@example.invalid")
     git("config", "commit.gpgsign", "false")
     source = directory / "tracked contract.kova"
-    legacy = directory / "legacy.keel"
-    contract_only = directory / "contract_only.keel"
+    legacy = directory / "legacy.kova"
+    contract_only = directory / "contract_only.kova"
     source.write_text(BASE)
     legacy.write_text("fn original_escape() { unsafe {} }\n")
     contract_only.write_text("@ensures(result >= 0)\nfn nonnegative() -> i64 { return 0 }\n")
@@ -224,7 +224,7 @@ def check_ratchet(compiler, directory, environment):
     check(*explicit)
     graduated = BASE.replace(', todo: "pending implementation"', "").replace("assert(false)", "assert(true)")
     source.write_text(graduated + '\n@test(todo: "new contract")\nfn new_tracked_case() { assert(false) }\n')
-    new_test = directory / "new_test.keel"
+    new_test = directory / "new_test.kova"
     new_test.write_text('@test("new contract", todo: "not implemented yet")\nfn new_case() { assert(false) }\n')
     check(*explicit)
     new_test.write_text(new_test.read_text() + "\nfn another_escape() { unsafe {} }\n")

@@ -2,7 +2,7 @@
 
 This suite exercises `std.fs.embed` through the same `std.fs.capability.Fs`
 contract used by other filesystem backends. It performs no host filesystem I/O.
-The checked-in source remains `.keel` while the bridge compiler is used; the
+The checked-in source remains `.kova` while the bridge compiler is used; the
 intended Kova extension is `.kova`.
 
 ## Run

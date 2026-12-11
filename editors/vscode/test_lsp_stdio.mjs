@@ -9,9 +9,9 @@ const compiler = path.resolve(process.argv[2] ?? 'build/wave-eco-release/kova');
 const { LspClient } = clientModule;
 
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'keel lsp – ')));
-const mainPath = path.join(root, 'main – demo.keel');
-const helperPath = path.join(root, 'helper.keel');
-const lintedPath = path.join(root, 'linted.keel');
+const mainPath = path.join(root, 'main – demo.kova');
+const helperPath = path.join(root, 'helper.kova');
+const lintedPath = path.join(root, 'linted.kova');
 
 const mainText = `package demo
 

@@ -21,10 +21,10 @@ LLVM23_BIN = Path(os.environ.get("LLVM23_BIN", Path(shutil.which("clang-23") or 
 EXEC_TMP_ROOT = Path(tempfile.gettempdir())
 
 D9_DEPS = [
-    "pass_fingerprint.keel",
-    "chunk_kview.keel",
-    "lean_disk_gc.keel",
-    "lazy_dwarf_link.keel",
+    "pass_fingerprint.kova",
+    "chunk_kview.kova",
+    "lean_disk_gc.kova",
+    "lazy_dwarf_link.kova",
 ]
 
 
@@ -67,7 +67,7 @@ def make_debug_llvm23_ir(base_line: int) -> str:
             "!llvm.dbg.cu = !{!0}",
             "!llvm.module.flags = !{!3, !4}",
             '!0 = distinct !DICompileUnit(language: DW_LANG_C99, file: !1, producer: "kova-llvm-23.1.6", isOptimized: true, runtimeVersion: 0, emissionKind: FullDebug, retainedTypes: !2)',
-            '!1 = !DIFile(filename: "stage1_mod.keel", directory: "/kova")',
+            '!1 = !DIFile(filename: "stage1_mod.kova", directory: "/kova")',
             "!2 = !{" + ", ".join(f"!{10 + i}" for i in range(80)) + "}",
             '!3 = !{i32 7, !"Dwarf Version", i32 5}',
             '!4 = !{i32 2, !"Debug Info Version", i32 3}',
@@ -92,8 +92,8 @@ class TestD9SplitDwarfAndHotPatchLink(unittest.TestCase):
             pkg_dir = Path(tmp)
             for mod in D9_DEPS:
                 (pkg_dir / mod).symlink_to(REPO_ROOT / "compiler/dev_cache" / mod)
-            test_dst = pkg_dir / "test_d9_split_dwarf_incremental_link.keel"
-            shutil.copy2(REPO_ROOT / "tests/dev_cache/test_d9_split_dwarf_incremental_link.keel", test_dst)
+            test_dst = pkg_dir / "test_d9_split_dwarf_incremental_link.kova"
+            shutil.copy2(REPO_ROOT / "tests/dev_cache/test_d9_split_dwarf_incremental_link.kova", test_dst)
             proc = subprocess.run(
                 [str(KOVA_BIN), "test", "--sanitize=mem", str(test_dst)],
                 cwd=str(pkg_dir),

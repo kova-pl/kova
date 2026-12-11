@@ -13,7 +13,7 @@ Kova 默认对整型算术生成 `ArithmeticOverflow` Trap，从根源上消除�
 
 ## 影响仓库与写集范围
 
-- `repo:kovar`：`docs/rfcs/no_panic_range_proof_research.md`、`tests/research/range_proof_no_panic.keel`（**达标前严禁将 `@no_panic` 暴露为稳定语言注解**）。
+- `repo:kovar`：`docs/rfcs/no_panic_range_proof_research.md`、`tests/research/range_proof_no_panic.kova`（**达标前严禁将 `@no_panic` 暴露为稳定语言注解**）。
 
 ## 备选方案与否决理由
 

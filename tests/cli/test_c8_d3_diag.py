@@ -9,13 +9,13 @@ from test_diag_agent_format import CONFORMANCE, Compiler, ndjson
 
 
 def test_d3_repairs(kova):
-    tail = kova.source("borrowed_tail.keel", """
+    tail = kova.source("borrowed_tail.kova", """
 fn leak() -> []i64 {
     let items: [2]i64 = [10, 20]
     items[..]
 }
 """)
-    parameter = kova.source("borrowed_parameter.keel", """
+    parameter = kova.source("borrowed_parameter.kova", """
 struct Payload { value: i64 }
 fn slice(input: []u8) -> []u8 {
     let alias = input[0..1]
@@ -25,13 +25,13 @@ fn reference(input: ref Payload) -> ref Payload { return input }
 fn owned(input: ref Payload) -> ref Payload { return new Payload { value: input.value } }
 """)
     cases = [
-        ("E0712", CONFORMANCE / "v02_neg_array_slice_escape.keel",
+        ("E0712", CONFORMANCE / "v02_neg_array_slice_escape.kova",
          ("Span", "ValidatedFrame", "SharedBuffer[u8].slice(offset, len)")),
         ("E0712", tail, ("Span", "ValidatedFrame")),
         ("E0712", parameter, ("Span", "ValidatedFrame")),
-        ("E0906", CONFORMANCE / "v1_hardening_s1_bounded_containers_e0906.keel",
+        ("E0906", CONFORMANCE / "v1_hardening_s1_bounded_containers_e0906.kova",
          ("borrow", "view", "mutating", "evacuating")),
-        ("E0936", CONFORMANCE / "v05_neg_view_struct_retired_e0936.keel",
+        ("E0936", CONFORMANCE / "v05_neg_view_struct_retired_e0936.kova",
          ("@unique", "defer cap.destroy()", "cap.release()")),
     ]
     for code, source, terms in cases:
@@ -67,7 +67,7 @@ def test_aggregate_parameter_returns(kova):
         ):
             for explicit in (True, False):
                 body = f"return {expression}" if explicit else expression
-                source = kova.source("aggregate_return.keel", f"""
+                source = kova.source("aggregate_return.kova", f"""
 struct Payload {{ value: i64 }}
 struct Wrapped {{ item: {borrowed_type} }}
 fn leak(input: {borrowed_type}) -> {result_type} {{ {body} }}
@@ -77,7 +77,7 @@ fn leak(input: {borrowed_type}) -> {result_type} {{ {body} }}
 
 
 def test_scalar_parameter_copies(kova):
-    source = kova.source("scalar_parameter_copies.keel", """
+    source = kova.source("scalar_parameter_copies.kova", """
 struct Payload { value: i64 }
 struct Copied { value: i64 }
 fn make_payload(value: i64) -> ref Payload { return new Payload { value: value } }
@@ -104,7 +104,7 @@ fn main() -> i64 {
     kova.run("run", "--sanitize=mem", source)
     # A scalar argument must not hide a separate pointer-bearing argument.
     for expression in ("input.item", "retain(input.item, input.value)"):
-        source = kova.source("retained_parameter_projection.keel", f"""
+        source = kova.source("retained_parameter_projection.kova", f"""
 struct Child {{ value: i64 }}
 struct Payload {{ item: ref Child, value: i64 }}
 fn retain(item: ref Child, value: i64) -> ref Child {{ return new Child {{ value: value }} }}
@@ -116,10 +116,10 @@ fn leak(input: ref Payload) -> ref Child {{ return {expression} }}
 
 def test_capsule_moves(kova):
     prefix = "import std.bytes.verified_frame.{ExternalBufferCapsule}\n"
-    lost = kova.source("lost_capsule.keel", prefix + """
+    lost = kova.source("lost_capsule.kova", prefix + """
 fn lose(move cap: ExternalBufferCapsule) {}
 """)
-    copied = kova.source("copied_capsule.keel", prefix + """
+    copied = kova.source("copied_capsule.kova", prefix + """
 fn copy(move cap: ExternalBufferCapsule) {
     let duplicate = cap
     cap.destroy()
@@ -130,7 +130,7 @@ fn copy(move cap: ExternalBufferCapsule) {
         errors = kova.diagnostics(source)
         assert any(d["code"] == code for d in errors), errors
 
-    cleanup = kova.source("deferred_capsule.keel", prefix + """
+    cleanup = kova.source("deferred_capsule.kova", prefix + """
 fn cleanup(move cap: ExternalBufferCapsule) {
     defer cap.destroy()
 }

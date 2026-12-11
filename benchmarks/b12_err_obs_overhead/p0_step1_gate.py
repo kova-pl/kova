@@ -232,7 +232,7 @@ def measure(compiler: Path, work: Path, args: argparse.Namespace) -> dict:
     base_env = dict(os.environ, KEEL_SOURCE_ROOT=str(ROOT), KEEL_STD_DIR=str(ROOT / "std"))
     for flag in ("KEEL_ERR_BREADCRUMBS", "KEEL_OBS_FLIGHT_RECORDER"):
         base_env.pop(flag, None)
-    fixture = FIXTURES / "obs_p0_ok_path.keel"
+    fixture = FIXTURES / "obs_p0_ok_path.kova"
     binaries = {}
     ir = work / "default.ll"
     logged([compiler, "check", fixture, "-O0", "--emit-llvm"], work, env=base_env, capture=ir)
@@ -242,7 +242,7 @@ def measure(compiler: Path, work: Path, args: argparse.Namespace) -> dict:
         logged([compiler, "build", fixture, "-O2", "-o", binaries[mode]], work, env=env)
     optimized = measure_native(binaries, work, args.objdump)
 
-    wasm_source = FIXTURES / "obs_p0_wasm_l0.keel"
+    wasm_source = FIXTURES / "obs_p0_wasm_l0.kova"
     target = "--target=wasm32-wasip2"
     wasm_ir = work / "l0.ll"
     logged([compiler, "check", wasm_source, target, "-O0", "--emit-llvm"], work, env=base_env, capture=wasm_ir)

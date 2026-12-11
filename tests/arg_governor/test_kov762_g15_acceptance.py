@@ -94,12 +94,12 @@ class TestKov762G15Acceptance(unittest.TestCase):
 
             pkg = Path(tmp) / "arg_governor"
             pkg.mkdir()
-            for src in sorted((REPO_ROOT / "compiler/arg_governor").glob("g*.keel")):
+            for src in sorted((REPO_ROOT / "compiler/arg_governor").glob("g*.kova")):
                 shutil.copy2(src, pkg / src.name)
-            shutil.copy2(REPO_ROOT / "tests/arg_governor/test_kov762_g15_acceptance.keel", pkg / "test_kov762_g15_acceptance.keel")
+            shutil.copy2(REPO_ROOT / "tests/arg_governor/test_kov762_g15_acceptance.kova", pkg / "test_kov762_g15_acceptance.kova")
             env = dict(os.environ, TMPDIR=str(EXEC_TMP_ROOT))
             r = subprocess.run(
-                [str(KOVA_BIN), "test", "--sanitize=mem", str(pkg / "test_kov762_g15_acceptance.keel")],
+                [str(KOVA_BIN), "test", "--sanitize=mem", str(pkg / "test_kov762_g15_acceptance.kova")],
                 cwd=pkg,
                 env=env,
                 capture_output=True,

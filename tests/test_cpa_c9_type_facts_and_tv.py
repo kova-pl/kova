@@ -12,8 +12,8 @@ class TestCpaC9TypeFactsAndTv(unittest.TestCase):
         self.repo_root = Path(__file__).resolve().parents[1]
 
     def test_s3_extracts_hir_modal_type_facts_and_field_facts_completely(self) -> None:
-        u_tf = extract_stage1_unit_v3(self.repo_root, "compiler/hir_modal.keel", "hir_modal_type_facts")
-        u_ff = extract_stage1_unit_v3(self.repo_root, "compiler/hir_modal.keel", "hir_modal_field_facts")
+        u_tf = extract_stage1_unit_v3(self.repo_root, "compiler/hir_modal.kova", "hir_modal_type_facts")
+        u_ff = extract_stage1_unit_v3(self.repo_root, "compiler/hir_modal.kova", "hir_modal_field_facts")
         self.assertTrue(u_tf.coverage_complete, f"unmodeled: {u_tf.unmodeled_constructs}")
         self.assertEqual(u_tf.profile, "S3_RECURSIVE_TYPE_GRAPH")
         self.assertIn("dfs_unvisited_measure_decreases", u_tf.vc_obligations)

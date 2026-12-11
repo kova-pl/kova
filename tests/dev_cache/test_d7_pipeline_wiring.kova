@@ -1,0 +1,400 @@
+//! D7 (KOV-921): Pure Kovar Test Suite for Mainline Driver, `bmeta`, `BuildEngine`, and `BuildCas` Wiring.
+
+package dev_cache
+
+import feature_gate
+import wire_canonical
+import pass_fingerprint
+import chunk_kview
+import lean_disk_gc
+import blast_canary
+import pipeline_bridge
+import cas_gc_quota
+import std.collections.{Vec}
+
+@test("production cache stamps distinguish inputs and backend lanes")
+fn d7_production_pass_stamps() {
+    assert_msg(!pipeline_dev_pass_keys(""), "unset bypasses pass keys")
+    assert_msg(!pipeline_dev_pass_keys("invalid"), "unknown modes bypass pass keys")
+    assert_msg(!pipeline_dev_pass_keys("off"), "explicit bypass")
+    assert_msg(pipeline_dev_pass_keys("fast"), "fast enables pass keys")
+    assert_msg(pipeline_frontend_pass_stamp(1, 2) != pipeline_frontend_pass_stamp(1, 3), "dependency changes affect sema")
+    assert_msg(pipeline_backend_pass_stamp(false, 0) != pipeline_backend_pass_stamp(true, 2), "debug and release keys differ")
+}
+
+fn make_d7_schema() -> Vec[WireTagEntry] {
+    let s = Vec[WireTagEntry].new()
+    s.push(WireTagEntry { mem_ordinal: 0, wire_tag_u16: 0x0101, semantic_id: 1001, is_extension: false, is_tombstone: false })
+    s.push(WireTagEntry { mem_ordinal: 1, wire_tag_u16: 0x0102, semantic_id: 1002, is_extension: false, is_tombstone: false })
+    s.push(WireTagEntry { mem_ordinal: 2, wire_tag_u16: 0x0201, semantic_id: 2001, is_extension: true, is_tombstone: false })
+    return s
+}
+
+fn make_d7_compiler_graph(fmt_hash: i64, sema_edge_hash: i64, llvm23_hash: i64) -> Vec[CompilerFnNode] {
+    let g = Vec[CompilerFnNode].new()
+    g.push(CompilerFnNode { fn_id: 10, body_ast_hash: 1111, is_cache_invariant: false, writes_ir_or_codegen: false, callee_0: 90, callee_1: -1, callee_2: -1 })
+    g.push(CompilerFnNode { fn_id: 20, body_ast_hash: 2222, is_cache_invariant: false, writes_ir_or_codegen: false, callee_0: 21, callee_1: 90, callee_2: -1 })
+    g.push(CompilerFnNode { fn_id: 21, body_ast_hash: sema_edge_hash, is_cache_invariant: false, writes_ir_or_codegen: false, callee_0: -1, callee_1: -1, callee_2: -1 })
+    g.push(CompilerFnNode { fn_id: 30, body_ast_hash: 3333, is_cache_invariant: false, writes_ir_or_codegen: false, callee_0: -1, callee_1: -1, callee_2: -1 })
+    g.push(CompilerFnNode { fn_id: 40, body_ast_hash: 4444, is_cache_invariant: false, writes_ir_or_codegen: true, callee_0: -1, callee_1: -1, callee_2: -1 })
+    g.push(CompilerFnNode { fn_id: 50, body_ast_hash: llvm23_hash, is_cache_invariant: false, writes_ir_or_codegen: true, callee_0: -1, callee_1: -1, callee_2: -1 })
+    g.push(CompilerFnNode { fn_id: 90, body_ast_hash: fmt_hash, is_cache_invariant: true, writes_ir_or_codegen: false, callee_0: -1, callee_1: -1, callee_2: -1 })
+    return g
+}
+
+fn make_module_insts(seed: i64, line_shift: i64) -> Vec[RawMirInst] {
+    let insts = Vec[RawMirInst].new()
+    insts.push(RawMirInst {
+        mem_op_ordinal: 0,
+        global_ty_id: 100 + (seed % 7),
+        dst_global_ssa: 500 + seed,
+        lhs_global_ssa: 400 + seed,
+        rhs_global_ssa: -1,
+        has_ext_callee: false,
+        ext_pkg_hash64: 0,
+        ext_sym_hash64: 0,
+        imm_const: seed * 13 + 7,
+        src_line: 10 + line_shift,
+        src_col: 4,
+        diag_template_id: 1,
+    })
+    insts.push(RawMirInst {
+        mem_op_ordinal: 1,
+        global_ty_id: 100 + (seed % 7),
+        dst_global_ssa: 600 + seed,
+        lhs_global_ssa: 500 + seed,
+        rhs_global_ssa: 400 + seed,
+        has_ext_callee: true,
+        ext_pkg_hash64: 0x7374645F636F7265,
+        ext_sym_hash64: 0x6164645F69363400 + seed,
+        imm_const: 0,
+        src_line: 14 + line_shift,
+        src_col: 8,
+        diag_template_id: 2,
+    })
+    return insts
+}
+
+fn make_obj_stream(seed: i64, length: i64) -> Vec[i64] {
+    let out = Vec[i64].new()
+    let mut i: i64 = 0
+    while i < length {
+        out.push(((i * 31) ^ (seed * 17)) & 255)
+        i += 1
+    }
+    return out
+}
+
+fn destroy_modules(mods: Vec[PipelineModuleInput]) {
+    let mut i: i64 = 0
+    while i < mods.len() {
+        let m = mods.index_get(i)
+        let insts = m.insts
+        let obj = m.simulated_obj_bytes
+        insts.destroy()
+        obj.destroy()
+        i += 1
+    }
+    mods.destroy()
+}
+
+@test("d7_release_bypass_zero_overhead_and_fail_closed")
+fn d7_release_bypass_zero_overhead_and_fail_closed() {
+    let rejected = pipeline_parse_cli_plan(false, "build", "", false, "lean-disk", "", 0, 0, false)
+    match rejected {
+        Ok(_) => assert_msg(false, "release binary must reject --compiler-dev"),
+        Err(_) => {},
+    }
+
+    let rejected_diff = pipeline_parse_cli_plan(false, "cache", "diff", false, "", "", 0, 0, false)
+    match rejected_diff {
+        Ok(_) => assert_msg(false, "release binary must reject cache diff"),
+        Err(_) => {},
+    }
+
+    let plan = match pipeline_parse_cli_plan(false, "build", "", false, "", "lean-disk", 0, 0, false) {
+        Ok(p) => p,
+        Err(msg) => {
+            assert_msg(false, msg)
+            return
+        },
+    }
+    assert_msg(dev_cache_is_zero_overhead_bypass(plan.config), "release bypass active")
+
+    let schema = make_d7_schema()
+    defer schema.destroy()
+    let insts = make_module_insts(1, 0)
+    let obj = make_obj_stream(1, 512)
+    let mod_in = PipelineModuleInput {
+        module_id: 1,
+        source_digest: 101,
+        dep_contracts_digest: 202,
+        opt_flags: 3,
+        strong_plan_digest: 303,
+        is_release_llvm23: true,
+        recompute_us: 15000,
+        insts: insts,
+        simulated_obj_bytes: obj,
+    }
+    let prev = Vec[ModuleViewRecord].new()
+    defer prev.destroy()
+    let cas_hi = Vec[i64].new()
+    defer cas_hi.destroy()
+    let cas_lo = Vec[i64].new()
+    defer cas_lo.destroy()
+
+    let p5 = PassDigest5 { h_parse: 1, h_sema: 2, h_comptime_mir: 3, h_native_dbg: 4, h_llvm23_rel: 5 }
+    let step = match pipeline_execute_module_step(plan.config, 99999, schema, p5, mod_in, prev, cas_hi, cas_lo) {
+        Ok(s) => s,
+        Err(msg) => {
+            let i0 = mod_in.insts
+            let o0 = mod_in.simulated_obj_bytes
+            i0.destroy()
+            o0.destroy()
+            assert_msg(false, msg)
+            return
+        },
+    }
+    let i1 = mod_in.insts
+    let o1 = mod_in.simulated_obj_bytes
+    i1.destroy()
+    o1.destroy()
+
+    assert_msg(step.fast_bypass_used, "fast bypass used")
+    assert_eq(cas_hi.len(), 0)
+}
+
+@test("d7_84_module_fmt_edit_and_localized_sema_early_cutoff")
+fn d7_84_module_fmt_edit_and_localized_sema_early_cutoff() {
+    let cli_plan = match pipeline_parse_cli_plan(true, "build", "", true, "", "", 0, 0, false) {
+        Ok(p) => p,
+        Err(msg) => {
+            assert_msg(false, msg)
+            return
+        },
+    }
+    assert_eq(cli_plan.config.runtime_mode, DEV_MODE_LEAN_DISK)
+
+    let schema = make_d7_schema()
+    defer schema.destroy()
+    let cas_hi = Vec[i64].new()
+    defer cas_hi.destroy()
+    let cas_lo = Vec[i64].new()
+    defer cas_lo.destroy()
+
+    let g_base = make_d7_compiler_graph(700, 800, 900)
+    defer g_base.destroy()
+    let pass_base = match compute_compiler_pass_digests(g_base, 10, 20, 30, 40, 50, 2316) {
+        Ok(d) => d,
+        Err(_) => {
+            assert_msg(false, "pass_base failed")
+            return
+        },
+    }
+
+    let mods_v0 = Vec[PipelineModuleInput].new()
+    let mut m: i64 = 0
+    while m < 84 {
+        mods_v0.push(PipelineModuleInput {
+            module_id: m,
+            source_digest: 10000 + m,
+            dep_contracts_digest: 20000 + m,
+            opt_flags: 3,
+            strong_plan_digest: 30000,
+            is_release_llvm23: true,
+            recompute_us: 25000,
+            insts: make_module_insts(m, 0),
+            simulated_obj_bytes: make_obj_stream(m % 4, 4096),
+        })
+        m += 1
+    }
+    let empty_prev = Vec[ModuleViewRecord].new()
+    defer empty_prev.destroy()
+
+    let batch_v0 = match pipeline_run_build_batch(cli_plan.config, 777, schema, pass_base, mods_v0, empty_prev, false, cas_hi, cas_lo) {
+        Ok(b) => b,
+        Err(msg) => {
+            destroy_modules(mods_v0)
+            assert_msg(false, msg)
+            return
+        },
+    }
+    destroy_modules(mods_v0)
+    assert_eq(batch_v0.sema_executed_count, 84)
+    assert_eq(batch_v0.backend_executed_count, 84)
+    assert_msg(batch_v0.active_lease_count > 0, "batch preserves the active view window")
+    assert_msg(batch_v0.gc_result.status == CAS_GC_OK || batch_v0.gc_result.status == CAS_GC_DRY_RUN, "batch quota audit is bounded")
+    assert_msg(batch_v0.quota_audit.categories.len() > 0, "batch reports quota categories")
+
+    // Round 1: Edit `compiler/fmt.kova` (`@cache_invariant` node 90: `fmt_hash` 700 -> 799)
+    let g_fmt = make_d7_compiler_graph(799, 800, 900)
+    defer g_fmt.destroy()
+    let pass_fmt = match compute_compiler_pass_digests(g_fmt, 10, 20, 30, 40, 50, 2316) {
+        Ok(d) => d,
+        Err(_) => {
+            pipeline_batch_result_destroy(batch_v0)
+            assert_msg(false, "pass_fmt failed")
+            return
+        },
+    }
+    let mods_v1 = Vec[PipelineModuleInput].new()
+    m = 0
+    while m < 84 {
+        mods_v1.push(PipelineModuleInput {
+            module_id: m,
+            source_digest: 10000 + m,
+            dep_contracts_digest: 20000 + m,
+            opt_flags: 3,
+            strong_plan_digest: 30000,
+            is_release_llvm23: true,
+            recompute_us: 25000,
+            insts: make_module_insts(m, 0),
+            simulated_obj_bytes: make_obj_stream(m % 4, 4096),
+        })
+        m += 1
+    }
+    let batch_v1 = match pipeline_run_build_batch(cli_plan.config, 777, schema, pass_fmt, mods_v1, batch_v0.view_records, false, cas_hi, cas_lo) {
+        Ok(b) => b,
+        Err(msg) => {
+            destroy_modules(mods_v1)
+            pipeline_batch_result_destroy(batch_v0)
+            assert_msg(false, msg)
+            return
+        },
+    }
+    destroy_modules(mods_v1)
+
+    assert_eq(batch_v1.sema_executed_count, 0)
+    assert_eq(batch_v1.backend_executed_count, 0)
+    assert_eq(batch_v1.total_ssd_bytes_written, 0)
+
+    let diff_fmt = match compute_kview_blast_diff(pass_base, pass_fmt, batch_v0.view_records, batch_v1.view_records) {
+        Ok(r) => r,
+        Err(msg) => {
+            pipeline_batch_result_destroy(batch_v0)
+            pipeline_batch_result_destroy(batch_v1)
+            assert_msg(false, msg)
+            return
+        },
+    }
+    assert_eq(diff_fmt.changed_pass_mask, 0)
+    assert_eq(diff_fmt.codegen_changed_count, 0)
+    blast_diff_report_destroy(diff_fmt)
+
+    // Round 2: Localized Sema edge edit -> 83/84 (98.8%) hit LogicBlob early-cutoff skipping LLVM 23
+    let g_sema = make_d7_compiler_graph(799, 888, 900)
+    defer g_sema.destroy()
+    let pass_sema = match compute_compiler_pass_digests(g_sema, 10, 20, 30, 40, 50, 2316) {
+        Ok(d) => d,
+        Err(_) => {
+            pipeline_batch_result_destroy(batch_v0)
+            pipeline_batch_result_destroy(batch_v1)
+            assert_msg(false, "pass_sema failed")
+            return
+        },
+    }
+    let mods_v2 = Vec[PipelineModuleInput].new()
+    m = 0
+    while m < 84 {
+        let inst_seed = if m == 83 { 999 } else { m }
+        mods_v2.push(PipelineModuleInput {
+            module_id: m,
+            source_digest: 10000 + m,
+            dep_contracts_digest: 20000 + m,
+            opt_flags: 3,
+            strong_plan_digest: 30000,
+            is_release_llvm23: true,
+            recompute_us: 25000,
+            insts: make_module_insts(inst_seed, 5),
+            simulated_obj_bytes: make_obj_stream(if m == 83 { 77 } else { m % 4 }, 4096),
+        })
+        m += 1
+    }
+    let batch_v2 = match pipeline_run_build_batch(cli_plan.config, 777, schema, pass_sema, mods_v2, batch_v1.view_records, false, cas_hi, cas_lo) {
+        Ok(b) => b,
+        Err(msg) => {
+            destroy_modules(mods_v2)
+            pipeline_batch_result_destroy(batch_v0)
+            pipeline_batch_result_destroy(batch_v1)
+            assert_msg(false, msg)
+            return
+        },
+    }
+    destroy_modules(mods_v2)
+
+    assert_eq(batch_v2.sema_executed_count, 84)
+    assert_eq(batch_v2.early_cutoff_saved_count, 83)
+    assert_eq(batch_v2.backend_executed_count, 1)
+
+    let diff_sema = match compute_kview_blast_diff(pass_fmt, pass_sema, batch_v1.view_records, batch_v2.view_records) {
+        Ok(r) => r,
+        Err(msg) => {
+            pipeline_batch_result_destroy(batch_v0)
+            pipeline_batch_result_destroy(batch_v1)
+            pipeline_batch_result_destroy(batch_v2)
+            assert_msg(false, msg)
+            return
+        },
+    }
+    assert_eq(diff_sema.changed_pass_mask, PASS_BIT_SEMA)
+    assert_eq(diff_sema.mir_early_cutoff_saved_count, 83)
+    assert_eq(diff_sema.codegen_changed_count, 1)
+    blast_diff_report_destroy(diff_sema)
+
+    pipeline_batch_result_destroy(batch_v0)
+    pipeline_batch_result_destroy(batch_v1)
+    pipeline_batch_result_destroy(batch_v2)
+}
+
+@test("d7_native_debug_hot_ring_zero_ssd_persistence")
+fn d7_native_debug_hot_ring_zero_ssd_persistence() {
+    let cli_plan = match pipeline_parse_cli_plan(true, "build", "", false, "lean-disk", "", 0, 0, false) {
+        Ok(p) => p,
+        Err(msg) => {
+            assert_msg(false, msg)
+            return
+        },
+    }
+    let schema = make_d7_schema()
+    defer schema.destroy()
+    let cas_hi = Vec[i64].new()
+    defer cas_hi.destroy()
+    let cas_lo = Vec[i64].new()
+    defer cas_lo.destroy()
+    let prev = Vec[ModuleViewRecord].new()
+    defer prev.destroy()
+
+    let p5 = PassDigest5 { h_parse: 11, h_sema: 22, h_comptime_mir: 33, h_native_dbg: 44, h_llvm23_rel: 55 }
+    let mod_dbg = PipelineModuleInput {
+        module_id: 7,
+        source_digest: 501,
+        dep_contracts_digest: 502,
+        opt_flags: 0,
+        strong_plan_digest: 0,
+        is_release_llvm23: false,
+        recompute_us: 1200,
+        insts: make_module_insts(7, 0),
+        simulated_obj_bytes: make_obj_stream(7, 8192),
+    }
+
+    let step = match pipeline_execute_module_step(cli_plan.config, 777, schema, p5, mod_dbg, prev, cas_hi, cas_lo) {
+        Ok(s) => s,
+        Err(msg) => {
+            let i0 = mod_dbg.insts
+            let o0 = mod_dbg.simulated_obj_bytes
+            i0.destroy()
+            o0.destroy()
+            assert_msg(false, msg)
+            return
+        },
+    }
+    let i1 = mod_dbg.insts
+    let o1 = mod_dbg.simulated_obj_bytes
+    i1.destroy()
+    o1.destroy()
+
+    assert_msg(step.backend_executed, "debug backend executed once")
+    assert_eq(step.persistence_route, ROUTE_EPHEMERAL_HOT_RING)
+    assert_eq(step.ssd_bytes_written, 0)
+    assert_eq(cas_hi.len(), 0)
+}

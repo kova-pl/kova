@@ -30,7 +30,7 @@ def write(path, text):
 
 
 def write_project(root):
-    write(root / "keel.mod", '{ name: "relocated", paths: ["src"] }\n')
+    write(root / "mod.kova", '{ name: "relocated", paths: ["src"] }\n')
     packages = ("alpha", "beta", "gamma", "delta")
     for package in packages:
         functions = [f"fn {package}_{i}() -> i64 {{ return {i} }}" for i in range(8)]
@@ -40,12 +40,12 @@ def write_project(root):
             imports = "".join(f"import {dep}.{{{dep}_total}}\n" for dep in packages[1:])
             total += " + beta_total() + gamma_total() + delta_total() - 84"
         write(
-            root / f"src/{package}/{package}.keel",
+            root / f"src/{package}/{package}.kova",
             f"package relocated.{package}\n" + imports + "\n".join(functions)
             + f"\npub fn {package}_total() -> i64 {{ return {total} }}\n",
         )
     write(
-        root / "src/main.keel",
+        root / "src/main.kova",
         "\n".join(f"import {package}" for package in packages)
         + "\nimport std.cas_fixture.{standard_value}\nimport x.cas_fixture.{extension_value}\n"
         + "fn main() -> i64 {\n"
@@ -60,11 +60,11 @@ def checkout_env(work, compiler, checkout, shared):
     suffix = checkout.name.removeprefix("wt-")
     standard = work / f"std-{suffix}"
     shutil.copytree(REPO / "std", standard)
-    write(standard / "cas_fixture/cas_fixture.keel",
+    write(standard / "cas_fixture/cas_fixture.kova",
           "package std.cas_fixture\npub fn standard_value() -> i64 { return 1 }\n")
     toolchain = work / f"toolchain-{suffix}"
     (toolchain / "std").mkdir(parents=True)
-    write(toolchain / "x/cas_fixture/cas_fixture.keel",
+    write(toolchain / "x/cas_fixture/cas_fixture.kova",
           "package x.cas_fixture\npub fn extension_value() -> i64 { return 2 }\n")
     binary = toolchain / "bin" / compiler.name
     binary.parent.mkdir()
@@ -152,7 +152,7 @@ def test_cross_worktree(compiler, work):
 
     for opt, locations in ((0, "1"), (2, "2")):
         cold = build(first_compiler, first_env, first, first, opt, locations, 115)
-        assert not (second / ".keel-cache").exists()
+        assert not (second / ".kova-cache").exists()
         warm = build(second_compiler, second_env, second, work, opt, locations, 115)
         front_cold, front_warm = only_layer(cold, "frontend"), only_layer(warm, "frontend")
         assert (front_cold["misses"], front_warm["hits"]) == (1, 1), (cold, warm)
@@ -165,22 +165,22 @@ def test_cross_worktree(compiler, work):
             assert len(objects) == 4
             # DWARF may store the directory and filename in separate strings.
             for directory, filename in (
-                (b"src/alpha", b"alpha.keel"),
-                (b"@std/cas_fixture", b"cas_fixture.keel"),
-                (b"@toolchain/x/cas_fixture", b"cas_fixture.keel"),
+                (b"src/alpha", b"alpha.kova"),
+                (b"@std/cas_fixture", b"cas_fixture.kova"),
+                (b"@toolchain/x/cas_fixture", b"cas_fixture.kova"),
             ):
                 assert any(directory in data and filename in data for data in objects), directory
             assert all(marker not in data for data in objects for marker in (
                 b"/wt-1", b"/std-1", b"/toolchain-1",
             ))
-            shutil.rmtree(second / ".keel-cache")
+            shutil.rmtree(second / ".kova-cache")
 
     old_objects = set(shared.glob("cas/??/cgu-*.o"))
-    leaf = second / "src/alpha/alpha.keel"
+    leaf = second / "src/alpha/alpha.kova"
     write(leaf, leaf.read_text(encoding="utf-8").replace("return 0", "return 10", 1))
     edited = build(second_compiler, second_env, second, work, 2, "2", 125)
     frontend = only_layer(edited, "frontend")
-    assert frontend["misses"] == 1 and "src/alpha/alpha.keel" in frontend["hint"], edited
+    assert frontend["misses"] == 1 and "src/alpha/alpha.kova" in frontend["hint"], edited
     cgu = only_layer(edited, "cgu")
     assert (cgu["hits"], cgu["misses"]) == (3, 1), edited
     bmeta = [row for row in edited if row["layer"] == "bmeta"]
@@ -188,14 +188,14 @@ def test_cross_worktree(compiler, work):
     assert len(set(shared.glob("cas/??/cgu-*.o")) - old_objects) == 1
 
     # Check the same source closure in both checkouts after restoring the edit.
-    write(leaf, (first / "src/alpha/alpha.keel").read_text(encoding="utf-8"))
+    write(leaf, (first / "src/alpha/alpha.kova").read_text(encoding="utf-8"))
     for checkout, binary, env, hits in (
         (first, first_compiler, first_env, 0), (second, second_compiler, second_env, 1),
     ):
         report = run([binary, "check", "--all-targets", "--format=json", checkout], work, env)
         trace = cache_trace(report, env["KOVA_CACHE_DIR"])
         assert len(trace) == 5 and all(row["layer"] == "frontend" and row["hits"] == hits for row in trace), trace
-        assert "unconsumed" in report.stdout and f"{checkout.name}/src/main.keel" in report.stdout, report.stdout
+        assert "unconsumed" in report.stdout and f"{checkout.name}/src/main.kova" in report.stdout, report.stdout
 
 
 def test_unmapped_source_symlink(compiler, work):
@@ -205,16 +205,16 @@ def test_unmapped_source_symlink(compiler, work):
     for index, exit_code in ((1, 17), (2, 29)):
         checkout = work / f"wt-{index}"
         external = work / f"external-{index}"
-        write(checkout / "keel.mod", '{ name: "symlinked", paths: ["src"] }\n')
-        write(checkout / "src/main.keel",
+        write(checkout / "mod.kova", '{ name: "symlinked", paths: ["src"] }\n')
+        write(checkout / "src/main.kova",
               "import helper.{helper_value}\nfn main() -> i64 { return helper_value() }\n")
-        values = checkout / "src/values.keel"
+        values = checkout / "src/values.kova"
         write(values, "package values\npub fn fixture_value() -> i64 { return 17 }\n")
-        helper = external / "helper.keel"
+        helper = external / "helper.kova"
         write(helper, "package helper\nimport values.{fixture_value}\n"
               "pub fn helper_value() -> i64 { return fixture_value() }\n")
-        (checkout / "src/helper.keel").symlink_to(helper)
-        sibling = external / "values.keel"
+        (checkout / "src/helper.kova").symlink_to(helper)
+        sibling = external / "values.kova"
         if index == 1:
             # The cold build's sibling is recorded by the checkout scanner.
             sibling.symlink_to(values)

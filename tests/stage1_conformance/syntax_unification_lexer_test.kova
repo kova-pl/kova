@@ -1,0 +1,290 @@
+package kova_stage1
+
+// Build as a replacement for kova_s1.kova's main, retaining its imports.
+// CompilerState helpers depend on the complete internal compiler module graph.
+import runtime_abi
+import state
+import kinds
+import lexer
+import fmt_rules
+
+fn lexer_fixture(src: String) -> CompilerState {
+    let st = st_new(false)
+    write_state_cell(st.json_diagnostics, 1)
+    lex_source(st, src, "lexer-test.kova")
+    return st
+}
+
+fn require_token(st: CompilerState, pos: i64, kind: i64, text: String, offset: i64) {
+    assert_eq(ivec_get(st.tok_kinds, pos), kind)
+    assert_eq(svec_get(st.tok_texts, pos), text)
+    assert_eq(ivec_get(st.tok_offsets, pos), offset)
+    assert_eq(svec_get(st.tok_files, pos), "lexer-test.kova")
+}
+
+fn test_question_operators() {
+    let st = lexer_fixture("a?.b??c? ++ + ? . ? ? ??? ?.?")
+    assert_eq(error_count(st), 0)
+    assert_eq(ivec_len(st.tok_kinds), 17)
+    require_token(st, 0, TOK_IDENT, "a", 0)
+    require_token(st, 1, TOK_QUESTION_DOT, "?.", 1)
+    require_token(st, 2, TOK_IDENT, "b", 3)
+    require_token(st, 3, TOK_QUESTION_QUESTION, "??", 4)
+    require_token(st, 4, TOK_IDENT, "c", 6)
+    require_token(st, 5, TOK_QUESTION, "?", 7)
+    require_token(st, 6, TOK_INC, "++", 9)
+    require_token(st, 7, TOK_PLUS, "+", 12)
+    require_token(st, 8, TOK_QUESTION, "?", 14)
+    require_token(st, 9, TOK_DOT, ".", 16)
+    require_token(st, 10, TOK_QUESTION, "?", 18)
+    require_token(st, 11, TOK_QUESTION, "?", 20)
+    require_token(st, 12, TOK_QUESTION_QUESTION, "??", 22)
+    require_token(st, 13, TOK_QUESTION, "?", 24)
+    require_token(st, 14, TOK_QUESTION_DOT, "?.", 26)
+    require_token(st, 15, TOK_QUESTION, "?", 28)
+    require_token(st, 16, TOK_EOF, "", 29)
+    assert_eq(TOK_INC, TOK_CONCAT)
+    assert_eq(TOK_QUESTION, BYTE_QUESTION)
+
+    let tail = lexer_fixture("?.???.?")
+    require_token(tail, 0, TOK_QUESTION_DOT, "?.", 0)
+    require_token(tail, 1, TOK_QUESTION_QUESTION, "??", 2)
+    require_token(tail, 2, TOK_QUESTION_DOT, "?.", 4)
+    require_token(tail, 3, TOK_QUESTION, "?", 6)
+    require_token(tail, 4, TOK_EOF, "", 7)
+}
+
+fn require_position(st: CompilerState, pos: i64, line: i64, col: i64) {
+    assert_eq(ivec_get(st.tok_lines, pos), line)
+    assert_eq(ivec_get(st.tok_cols, pos), col)
+}
+
+fn test_nested_comments() {
+    let src = "a/* outer\r\n/* nested\r deeper */\nend */b\rc\nd\r\ne"
+    let st = lexer_fixture(src)
+    assert_eq(error_count(st), 0)
+    assert_eq(ivec_len(st.tok_kinds), 6)
+    require_token(st, 0, TOK_IDENT, "a", 0)
+    require_token(st, 1, TOK_IDENT, "b", 38)
+    require_token(st, 2, TOK_IDENT, "c", 40)
+    require_token(st, 3, TOK_IDENT, "d", 42)
+    require_token(st, 4, TOK_IDENT, "e", 45)
+    require_token(st, 5, TOK_EOF, "", str_len(src))
+    require_position(st, 0, 1, 1)
+    require_position(st, 1, 4, 7)
+    require_position(st, 2, 5, 1)
+    require_position(st, 3, 6, 1)
+    require_position(st, 4, 7, 1)
+    require_position(st, 5, 7, 2)
+
+    let out = buf_new()
+    let mut i = 0
+    while i < 1024 { buf_push_str(out, "/*"); i += 1 }
+    buf_push_str(out, "\" // ?.{ }?? ")
+    while i > 0 { buf_push_str(out, "*/"); i -= 1 }
+    buf_push_str(out, "tail")
+    let deep = lexer_fixture(buf_as_str(out))
+    assert_eq(error_count(deep), 0)
+    assert_eq(ivec_len(deep.tok_kinds), 2)
+    assert_eq(svec_get(deep.tok_texts, 0), "tail")
+
+    let boundaries = lexer_fixture("/**//**/x/*a*/?/*b*/. // /* ignored\r\ny")
+    assert_eq(error_count(boundaries), 0)
+    assert_eq(ivec_len(boundaries.tok_kinds), 5)
+    assert_eq(ivec_get(boundaries.tok_kinds, 1), TOK_QUESTION)
+    assert_eq(ivec_get(boundaries.tok_kinds, 2), TOK_DOT)
+    require_position(boundaries, 3, 2, 1)
+
+    let literal = lexer_fixture("\"/* not a comment */\" '/' /* real */ '*'")
+    assert_eq(error_count(literal), 0)
+    assert_eq(ivec_len(literal.tok_kinds), 4)
+    assert_eq(ivec_get(literal.tok_kinds, 0), TOK_STR)
+    assert_eq(ivec_get(literal.tok_kinds, 1), TOK_CHAR)
+    assert_eq(ivec_get(literal.tok_kinds, 2), TOK_CHAR)
+}
+
+fn test_unterminated_comments() {
+    let tails = svec_new()
+    let _a = svec_push(tails, "/*")
+    let _b = svec_push(tails, "/*/")
+    let _c = svec_push(tails, "/* outer /* inner */")
+    let _d = svec_push(tails, "/* outer /* inner\r\n*")
+    let mut i = 0
+    while i < svec_len(tails) {
+        let src = "x\r\n  " + svec_get(tails, i)
+        let st = lexer_fixture(src)
+        assert_eq(error_count(st), 1)
+        assert_eq(svec_len(st.diagnostic_strings), 4)
+        assert_eq(svec_get(st.diagnostic_strings, 0), "lexer-test.kova")
+        assert_eq(svec_get(st.diagnostic_strings, 1), "E0001")
+        assert_eq(svec_get(st.diagnostic_strings, 2), "unterminated block comment")
+        assert_eq(ivec_get(st.diagnostic_spans, 0), 2)
+        assert_eq(ivec_get(st.diagnostic_spans, 1), 3)
+        assert_eq(ivec_len(st.tok_kinds), 2)
+        require_token(st, 1, TOK_EOF, "", str_len(src))
+        i += 1
+    }
+    let st = lexer_fixture("/*\r\n*/\r\n\"bad")
+    assert_eq(error_count(st), 1)
+    assert_eq(svec_get(st.diagnostic_strings, 1), "E0002")
+    assert_eq(ivec_get(st.diagnostic_spans, 0), 3)
+    assert_eq(ivec_get(st.diagnostic_spans, 1), 1)
+}
+
+fn test_comments_in_template_holes() {
+    let st = lexer_fixture("sql\"{x /* } : \\\" /* nested */\r\n*/ ?? y:x}\" z")
+    assert_eq(error_count(st), 0)
+    assert_eq(ivec_len(st.tok_kinds), 11)
+    require_position(st, 0, 1, 4)
+    require_position(st, 3, 1, 6)
+    assert_eq(ivec_get(st.tok_kinds, 4), TOK_QUESTION_QUESTION)
+    require_position(st, 4, 2, 4)
+    require_position(st, 5, 2, 7)
+    assert_eq(ivec_get(st.tok_kinds, 6), TOK_TEMPLATE_HOLE_END)
+    assert_eq(svec_get(st.tok_texts, 6), "x")
+    require_position(st, 6, 2, 10)
+    require_position(st, 7, 2, 11)
+    require_position(st, 8, 2, 11)
+    require_position(st, 9, 2, 13)
+    require_position(st, 10, 2, 14)
+}
+
+fn require_keyword(word: String, kind: i64) {
+    assert_eq(keyword_kind(word), kind)
+    let contextual = kind == TOK_KW_FROZEN
+    assert_eq(fmt_keyword_kind(word), if contextual { TOK_IDENT } else { kind })
+    let st = lexer_fixture(word + " " + word + "x")
+    assert_eq(error_count(st), 0)
+    assert_eq(ivec_len(st.tok_kinds), 3)
+    let parser_kind = if kind == TOK_KW_ORELSE { TOK_ORELSE }
+        else if kind == TOK_KW_CATCH { TOK_CATCH } else { TOK_IDENT }
+    require_token(st, 0, parser_kind, word, 0)
+    require_token(st, 1, TOK_IDENT, word + "x", str_len(word) + 1)
+    assert_eq(keyword_kind(word + "x"), TOK_IDENT)
+}
+
+fn test_keyword_inventory() {
+    require_keyword("package", TOK_KW_PACKAGE)
+    require_keyword("import", TOK_KW_IMPORT)
+    require_keyword("pub", TOK_KW_PUB)
+    require_keyword("struct", TOK_KW_STRUCT)
+    require_keyword("enum", TOK_KW_ENUM)
+    require_keyword("trait", TOK_KW_TRAIT)
+    require_keyword("impl", TOK_KW_IMPL)
+    require_keyword("fn", TOK_KW_FN)
+    require_keyword("type", TOK_KW_TYPE)
+    require_keyword("comptime", TOK_KW_COMPTIME)
+    require_keyword("let", TOK_KW_LET)
+    require_keyword("const", TOK_KW_CONST)
+    require_keyword("ref", TOK_KW_REF)
+    require_keyword("frozen", TOK_KW_FROZEN)
+    require_keyword("mut", TOK_KW_MUT)
+    require_keyword("move", TOK_KW_MOVE)
+    require_keyword("new", TOK_KW_NEW)
+    require_keyword("return", TOK_KW_RETURN)
+    require_keyword("if", TOK_KW_IF)
+    require_keyword("else", TOK_KW_ELSE)
+    require_keyword("match", TOK_KW_MATCH)
+    require_keyword("select", TOK_KW_SELECT)
+    require_keyword("for", TOK_KW_FOR)
+    require_keyword("in", TOK_KW_IN)
+    require_keyword("while", TOK_KW_WHILE)
+    require_keyword("break", TOK_KW_BREAK)
+    require_keyword("continue", TOK_KW_CONTINUE)
+    require_keyword("defer", TOK_KW_DEFER)
+    require_keyword("errdefer", TOK_KW_ERRDEFER)
+    assert_eq(keyword_kind("using"), TOK_IDENT)
+    require_keyword("with", TOK_KW_WITH)
+    require_keyword("try", TOK_KW_TRY)
+    require_keyword("catch", TOK_KW_CATCH)
+    require_keyword("orelse", TOK_KW_ORELSE)
+    require_keyword("context", TOK_KW_CONTEXT)
+    require_keyword("true", TOK_KW_TRUE)
+    require_keyword("false", TOK_KW_FALSE)
+    require_keyword("void", TOK_KW_VOID)
+    require_keyword("dyn", TOK_KW_DYN)
+    require_keyword("own", TOK_KW_OWN)
+    require_keyword("as", TOK_KW_AS)
+    require_keyword("test", TOK_KW_TEST)
+    require_keyword("extern", TOK_KW_EXTERN)
+    require_keyword("unsafe", TOK_KW_UNSAFE)
+    require_keyword("fuzz", TOK_KW_FUZZ)
+    require_keyword("bench", TOK_KW_BENCH)
+    assert_eq(keyword_kind("_"), TOK_UNDERSCORE)
+    assert_eq(keyword_kind("Package"), TOK_IDENT)
+    assert_eq(keyword_kind("lazy"), TOK_IDENT)
+    assert_eq(fmt_contextual_keyword("frozen", TOK_KW_REF), TOK_KW_FROZEN)
+    assert_eq(fmt_contextual_keyword("frozen", TOK_IDENT), TOK_IDENT)
+    let lazy = lexer_fixture("lazy import lib lazy imported")
+    assert_eq(ivec_len(lazy.lazy_import_positions), 1)
+    require_token(lazy, 0, TOK_IDENT, "import", 5)
+    require_token(lazy, 2, TOK_IDENT, "lazy", 16)
+}
+
+fn test_template_tags() {
+    let tags = svec_new()
+    let _f = svec_push(tags, "f")
+    let _sql = svec_push(tags, "sql")
+    let _cmd = svec_push(tags, "cmd")
+    let _log = svec_push(tags, "log")
+    let mut i = 0
+    while i < svec_len(tags) {
+        let tag = svec_get(tags, i)
+        assert(template_tag(tag))
+        assert(fmt_template_tag(tag))
+        assert(!template_tag(tag + "x"))
+        assert(!fmt_template_tag(tag + "x"))
+        let st = lexer_fixture(tag + "\"prefix {x?.y ?? z} suffix\"")
+        assert_eq(error_count(st), 0)
+        assert_eq(ivec_len(st.tok_kinds), 12)
+        require_token(st, 0, TOK_TEMPLATE_START, tag, 0)
+        require_position(st, 0, 1, str_len(tag) + 1)
+        assert_eq(ivec_get(st.tok_kinds, 4), TOK_QUESTION_DOT)
+        assert_eq(ivec_get(st.tok_kinds, 6), TOK_QUESTION_QUESTION)
+        assert_eq(svec_get(st.tok_texts, 9), " suffix")
+        let plain = lexer_fixture(tag + " \"text\" " + tag + "x\"text\"")
+        assert_eq(ivec_len(plain.tok_kinds), 5)
+        assert_eq(ivec_get(plain.tok_kinds, 0), TOK_IDENT)
+        assert_eq(ivec_get(plain.tok_kinds, 2), TOK_IDENT)
+        i += 1
+    }
+    assert(!template_tag("F"))
+    assert(!fmt_template_tag("html"))
+}
+
+fn test_operator_classification() {
+    let src = "-> => ++ += -= *= /= %= &= |= ^= <<= >>= << >> == != <= >= && || + - * / % & | ^ < > = ! ~ ??"
+    let st = lexer_fixture(src)
+    assert_eq(error_count(st), 0)
+    let mut i = 0
+    while i < ivec_len(st.tok_kinds) - 1 {
+        assert(fmt_is_operator(ivec_get(st.tok_kinds, i)))
+        i += 1
+    }
+    assert(fmt_is_operator(TOK_ORELSE))
+    assert(fmt_is_operator(TOK_CATCH))
+    assert(fmt_is_operator(TOK_KW_ORELSE))
+    assert(fmt_is_operator(TOK_KW_CATCH))
+    assert(!fmt_is_operator(TOK_QUESTION))
+    assert(!fmt_is_operator(TOK_QUESTION_DOT))
+    assert(!fmt_is_operator(TOK_IDENT))
+    assert(!fmt_is_operator(TOK_EOF))
+    assert(!fmt_wants_space(TOK_IDENT, TOK_QUESTION_DOT, false))
+    assert(!fmt_wants_space(TOK_QUESTION_DOT, TOK_IDENT, false))
+    assert(!fmt_wants_space(TOK_IDENT, TOK_QUESTION, false))
+    assert(fmt_wants_space(TOK_IDENT, TOK_QUESTION_QUESTION, false))
+    assert(fmt_wants_space(TOK_QUESTION_QUESTION, TOK_IDENT, false))
+    assert(fmt_is_prefix(TOK_MINUS, TOK_QUESTION_QUESTION))
+    assert(fmt_is_prefix(TOK_MINUS, TOK_KW_ORELSE))
+    assert(fmt_is_prefix(TOK_BANG, TOK_EQ))
+}
+
+fn main() {
+    test_question_operators()
+    test_nested_comments()
+    test_unterminated_comments()
+    test_comments_in_template_holes()
+    test_keyword_inventory()
+    test_template_tags()
+    test_operator_classification()
+}

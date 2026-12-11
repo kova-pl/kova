@@ -37,7 +37,7 @@ def main(kova, cc="cc"):
             check=True, timeout=30,
         )
         subprocess.run(
-            [kova, "build", ROOT / "tests/fixtures/runtime_vthread/comutex_postmortem.keel", "-o", program],
+            [kova, "build", ROOT / "tests/fixtures/runtime_vthread/comutex_postmortem.kova", "-o", program],
             cwd=ROOT, check=True, timeout=90,
         )
         env = {**os.environ, "XDG_RUNTIME_DIR": str(work), "KEEL_OBS_FLIGHT_RECORDER": "1"}

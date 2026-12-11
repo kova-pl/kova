@@ -347,7 +347,7 @@ def build(work, env, compiler):
             if profile == "keel-o3":
                 stage = work / workload
                 stage.mkdir()
-                source = stage / f"{workload}.keel"
+                source = stage / f"{workload}.kova"
                 shutil.copyfile(SUITE / "keel" / source.name, source)
                 args = [compiler, "build", source, "-O3", "-o", output]
             elif profile == "go":

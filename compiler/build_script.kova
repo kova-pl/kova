@@ -1,0 +1,1046 @@
+package kova_stage1
+
+import std.workspace.{BuildManifest, ManifestEntry, BuildOptionValue}
+import build_options
+import std.collections.{Vec}
+
+// A data-only build language. Node IDs are postorder indices; every node owns
+// its children vector. Strings belong to the caller's active memory scope.
+pub struct BuildScriptLimits { source_bytes: i64, depth: i64, nodes: i64, work: i64, }
+pub fn build_script_limits() -> BuildScriptLimits { return BuildScriptLimits { source_bytes: 262144, depth: 128, nodes: 16384, work: 262144 } }
+pub struct BuildScriptNode {
+    kind: String, text: String, extra: String, offset: i64, children: Vec[i64], mutable: bool,
+}
+pub struct BuildScript {
+    source: String, file: String, nodes: Vec[BuildScriptNode], declarations: Vec[i64],
+    package_name: String, imports: Vec[String], limits: BuildScriptLimits,
+}
+struct ScriptToken { text: String, kind: String, offset: i64, }
+struct ScriptReader { script: BuildScript, tokens: Vec[ScriptToken], position: Vec[i64], }
+fn script_vec_free[T](values: Vec[T]) { values.destroy() }
+pub fn build_script_destroy(script: BuildScript) { let mut i = 0; while i < script.nodes.len() { script_vec_free(script.nodes.index_get(i).children); i += 1 }
+    script_vec_free(script.nodes); script_vec_free(script.declarations); script_vec_free(script.imports)
+}
+fn script_diagnostic(script: BuildScript, offset: i64, message: String) -> String { let mut line = 1; let mut column = 1; let mut i = 0
+    while i < offset && i < script.source.len {
+        if build_text_at(script.source, i) == 10 { line += 1; column = 1 } else { column += 1 }
+        i += 1
+    }
+    return script.file + f":{line}:{column}: BuildEvalDomain: " + message
+}
+fn script_letter(c: i64) -> bool { return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 }
+fn script_digit(c: i64) -> bool { return c >= 48 && c <= 57 }
+// Balanced concatenation bounds copying even for escape-heavy literals.
+fn script_join(parts: Vec[String], start: i64, end: i64) -> String {
+    if start == end { return "" }; if start + 1 == end { return parts.index_get(start) }
+    let middle = start + (end - start) / 2
+    return script_join(parts, start, middle) + script_join(parts, middle, end)
+}
+fn script_lex_segment(script: BuildScript, tokens: Vec[ScriptToken], offset: i64,
+    hole: bool, depth: i64) -> Result[i64, String] {
+    if depth > script.limits.depth { return Err(script_diagnostic(script, offset, "template nesting limit exceeded")) }
+    let mut i = offset
+    let closes = Vec[i64].new(); defer closes.destroy()
+    while i < script.source.len {
+        let c = build_text_at(script.source, i); let start = i; let mut kind = "symbol"; let mut text = ""
+        if c == 32 || c == 9 || c == 13 { i += 1; continue }
+        if c == 47 && build_text_at(script.source, i + 1) == 47 {
+            while i < script.source.len && build_text_at(script.source, i) != 10 { i += 1 }; continue
+        }
+        if c == 47 && build_text_at(script.source, i + 1) == 42 {
+            i += 2; let mut nesting = 1
+            while nesting > 0 {
+                if i >= script.source.len { return Err(script_diagnostic(script, start, "unterminated comment")) }
+                if build_text_at(script.source, i) == 47 && build_text_at(script.source, i + 1) == 42 { nesting += 1; i += 2 }
+                else if build_text_at(script.source, i) == 42 && build_text_at(script.source, i + 1) == 47 { nesting -= 1; i += 2 }
+                else { i += 1 }
+                if nesting > script.limits.depth { return Err(script_diagnostic(script, start, "comment nesting limit exceeded")) }
+            }
+            continue
+        }
+        if hole && c == 125 && closes.is_empty() { return Ok(i + 1) }
+        if c == 102 && build_text_at(script.source, i + 1) == 34 {
+            tokens.push(ScriptToken { text: "template", kind: "template-start", offset: start })
+            i += 2
+            while true {
+                let ch = build_text_at(script.source, i)
+                if ch == -1 || ch == 10 { return Err(script_diagnostic(script, start, "unterminated template")) }
+                if ch == 34 { i += 1; break }
+                if ch == 92 { i += 2; continue }
+                if ch == 123 {
+                    if build_text_at(script.source, i + 1) == 123 { i += 2; continue }
+                    tokens.push(ScriptToken { text: "(", kind: "symbol", offset: i })
+                    i = try script_lex_segment(script, tokens, i + 1, true, depth + 1)
+                    tokens.push(ScriptToken { text: ")", kind: "symbol", offset: i - 1 })
+                } else { i += 1 }
+            }
+            tokens.push(ScriptToken { text: "template-end", kind: "template-end", offset: i - 1 })
+            continue
+        }
+        if c == 34 {
+            let parts = Vec[String].new(); defer parts.destroy()
+            kind = "string"; i += 1; let mut segment = i
+            while build_text_at(script.source, i) != 34 {
+                let ch = build_text_at(script.source, i)
+                if ch == -1 || ch == 10 { return Err(script_diagnostic(script, start, "unterminated string literal")) }
+                if ch == 92 {
+                    parts.push(build_text_slice(script.source, segment, i)); i += 1
+                    let escape = build_text_at(script.source, i)
+                    if escape == 110 { parts.push("\n") } else if escape == 114 { parts.push("\r") }
+                    else if escape == 116 { parts.push("\t") } else if escape == 48 { parts.push("\0") }
+                    else if escape == 34 { parts.push("\"") } else if escape == 92 { parts.push("\\") }
+                    else if escape != -1 { parts.push(build_text_slice(script.source, i, i + 1)) }
+                    else { return Err(script_diagnostic(script, start, "unterminated string escape")) }
+                    i += 1; segment = i
+                } else { i += 1 }
+            }
+            parts.push(build_text_slice(script.source, segment, i)); text = script_join(parts, 0, parts.len()); i += 1
+        } else if script_letter(c) {
+            kind = "word"; i += 1
+            while script_letter(build_text_at(script.source, i)) || script_digit(build_text_at(script.source, i)) { i += 1 }
+            text = build_text_slice(script.source, start, i)
+            if text == "gen" || text == "yield" { return Err(script_diagnostic(script, start, "invalid token")) }
+        } else if script_digit(c) {
+            kind = "integer"; i += 1
+            while script_letter(build_text_at(script.source, i)) || script_digit(build_text_at(script.source, i)) { i += 1 }
+            text = build_text_slice(script.source, start, i)
+        } else {
+            i += 1; text = build_text_slice(script.source, start, i)
+            let pair = build_text_slice(script.source, start, start + 2)
+            if pair == "->" || pair == "==" || pair == "!=" || pair == "&&" || pair == "||" || pair == "++" { text = pair; i += 1 }
+            else if !build_text_contains("\n;.,:(){}[]=-!", text) { return Err(script_diagnostic(script, start, "invalid token")) }
+            if c == 40 || c == 91 || c == 123 {
+                closes.push(if c == 40 { 41 } else if c == 91 { 93 } else { 125 })
+                if closes.len() > script.limits.depth { return Err(script_diagnostic(script, start, "delimiter nesting limit exceeded")) }
+            } else if c == 41 || c == 93 || c == 125 {
+                if closes.is_empty() || closes.index_get(closes.len() - 1) != c { return Err(script_diagnostic(script, start, "unmatched delimiter")) }
+                let _close = closes.pop()
+            }
+        }
+        tokens.push(ScriptToken { text: text, kind: kind, offset: start })
+    }
+    if hole || !closes.is_empty() { return Err(script_diagnostic(script, script.source.len, "unclosed delimiter")) }
+    return Ok(i)
+}
+
+fn script_lex(script: BuildScript, tokens: Vec[ScriptToken]) -> Result[void, String] {
+    let end = try script_lex_segment(script, tokens, 0, false, 0)
+    tokens.push(ScriptToken { text: "", kind: "eof", offset: end })
+    return Ok(void)
+}
+fn script_peek(r: ScriptReader) -> ScriptToken { return r.tokens.index_get(r.position.index_get(0)) }
+fn script_next(r: ScriptReader) -> ScriptToken { let token = script_peek(r)
+    if token.kind != "eof" { r.position.set(0, r.position.index_get(0) + 1) }
+    return token
+}
+fn script_is(r: ScriptReader, text: String) -> bool { let t = script_peek(r); return t.kind != "string" && t.text == text }
+fn script_take(r: ScriptReader, text: String) -> bool { if !script_is(r, text) { return false }; let _token = script_next(r); return true }
+fn script_expect(r: ScriptReader, text: String) -> Result[void, String] {
+    if script_take(r, text) { return Ok(void) }
+    return Err(script_diagnostic(r.script, script_peek(r).offset, "expected `" + text + "`"))
+}
+fn script_lines(r: ScriptReader) { while script_take(r, "\n") {} }
+fn script_semis(r: ScriptReader) { while script_take(r, "\n") || script_take(r, ";") {} }
+fn script_name(r: ScriptReader) -> Result[String, String] { let t = script_peek(r)
+    if t.kind != "word" || !build_name_valid(t.text) { return Err(script_diagnostic(r.script, t.offset, "expected identifier")) }
+    let _token = script_next(r); return Ok(t.text)
+}
+fn script_depth(r: ScriptReader, depth: i64) -> Result[void, String] {
+    if depth > r.script.limits.depth { return Err(script_diagnostic(r.script, script_peek(r).offset, "expression nesting limit exceeded")) }
+    return Ok(void)
+}
+fn script_node(r: ScriptReader, kind: String, text: String, extra: String, offset: i64, children: Vec[i64], mutable: bool) -> Result[i64, String] {
+    if r.script.nodes.len() >= r.script.limits.nodes {
+        children.destroy(); return Err(script_diagnostic(r.script, offset, "AST node limit exceeded"))
+    }
+    let id = r.script.nodes.len()
+    r.script.nodes.push(BuildScriptNode { kind: kind, text: text, extra: extra, offset: offset, children: children, mutable: mutable })
+    return Ok(id)
+}
+fn script_leaf(r: ScriptReader, kind: String, text: String, offset: i64) -> Result[i64, String] { return script_node(r, kind, text, "", offset, Vec[i64].new(), false) }
+fn script_type(r: ScriptReader, depth: i64) -> Result[String, String] {
+    try script_depth(r, depth); script_lines(r)
+    if script_take(r, "(") { let name = try script_type(r, depth + 1); script_lines(r); try script_expect(r, ")"); return Ok(name) }
+    let t = script_peek(r)
+    if t.kind != "word" { return Err(script_diagnostic(r.script, t.offset, "expected type")) }
+    let _token = script_next(r); let mut name = t.text
+    while script_take(r, ".") { name = name + "." + (try script_name(r)) }
+    return Ok(name)
+}
+fn script_list(r: ScriptReader, end: String, depth: i64, children: Vec[i64], named: bool) -> Result[void, String] {
+    script_lines(r)
+    while !script_is(r, end) {
+        if named && script_peek(r).kind == "word" && r.tokens.index_get(r.position.index_get(0) + 1).text == ":" {
+            let _name = script_next(r); try script_expect(r, ":"); script_lines(r)
+        }
+        children.push(try script_expr(r, 0, depth + 1)); script_lines(r)
+        if !script_take(r, ",") { break }; script_lines(r)
+    }
+    return script_expect(r, end)
+}
+fn script_block(r: ScriptReader, depth: i64) -> Result[i64, String] {
+    try script_depth(r, depth); let start = script_peek(r).offset; try script_expect(r, "{")
+    let children = Vec[i64].new(); let mut transferred = false; defer { if !transferred { children.destroy() } }
+    script_semis(r)
+    while !script_is(r, "}") {
+        let offset = script_peek(r).offset
+        if script_take(r, "let") || script_take(r, "const") {
+            let mutable = script_take(r, "mut"); let name = try script_name(r); let mut annotation = ""
+            if script_take(r, ":") { annotation = try script_type(r, depth + 1) }
+            try script_expect(r, "="); script_lines(r); let value = try script_expr(r, 0, depth + 1)
+            let ids = Vec[i64].new(); ids.push(value)
+            children.push(try script_node(r, "let", name, annotation, offset, ids, mutable))
+        } else {
+            let value = try script_expr(r, 0, depth + 1)
+            if script_take(r, "=") {
+                script_lines(r); let assigned = try script_expr(r, 0, depth + 1)
+                let ids = Vec[i64].new(); ids.push(value); ids.push(assigned)
+                children.push(try script_node(r, "assign", "", "", offset, ids, false))
+            } else {
+                let ids = Vec[i64].new(); ids.push(value); let saved = r.position.index_get(0); script_lines(r); let tail = script_is(r, "}")
+                r.position.set(0, saved)
+                children.push(try script_node(r, if tail { "tail" } else { "expr" }, "", "", offset, ids, false))
+            }
+        }
+        if !script_is(r, "}") && !script_is(r, ";") && !script_is(r, "\n") {
+            return Err(script_diagnostic(r.script, script_peek(r).offset, "expected statement separator"))
+        }
+        script_semis(r)
+    }
+    try script_expect(r, "}"); transferred = true
+    return script_node(r, "block", "", "", start, children, false)
+}
+fn script_primary(r: ScriptReader, depth: i64) -> Result[i64, String] {
+    try script_depth(r, depth); script_lines(r); let t = script_peek(r)
+    if t.kind == "template-start" {
+        let _start = script_next(r)
+        let children = Vec[i64].new()
+        let mut transferred = false
+        defer { if !transferred { children.destroy() } }
+        while script_peek(r).kind != "template-end" {
+            try script_expect(r, "(")
+            children.push(try script_expr(r, 0, depth + 1))
+            try script_expect(r, ")")
+        }
+        let _end = script_next(r)
+        transferred = true
+        return script_node(r, "template", "", "", t.offset, children, false)
+    }
+    if t.kind == "string" || t.kind == "integer" { let _token = script_next(r); return script_leaf(r, t.kind, t.text, t.offset) }
+    if script_take(r, "!") || script_take(r, "-") {
+        let value = try script_expr(r, 6, depth + 1); let ids = Vec[i64].new(); ids.push(value)
+        return script_node(r, "unary", t.text, "", t.offset, ids, false)
+    }
+    if script_take(r, "(") { let value = try script_expr(r, 0, depth + 1); script_lines(r); try script_expect(r, ")"); return Ok(value) }
+    if script_is(r, "{") { return script_block(r, depth + 1) }
+    if script_take(r, "[") {
+        let ids = Vec[i64].new(); script_list(r, "]", depth, ids, false) catch error { ids.destroy(); return Err(error) }
+        return script_node(r, "array", "", "", t.offset, ids, false)
+    }
+    if script_take(r, ".") { return script_leaf(r, "tag", try script_name(r), t.offset) }
+    if script_take(r, "if") {
+        let ids = Vec[i64].new(); let mut transferred = false; defer { if !transferred { ids.destroy() } }
+        ids.push(try script_expr(r, 0, depth + 1)); script_lines(r); ids.push(try script_block(r, depth + 1))
+        let saved = r.position.index_get(0); script_lines(r)
+        if script_take(r, "else") {
+            script_lines(r)
+            if !script_is(r, "{") && !script_is(r, "if") { return Err(script_diagnostic(r.script, script_peek(r).offset, "expected else block")) }
+            ids.push(try script_primary(r, depth + 1))
+        }
+        else { r.position.set(0, saved) }
+        transferred = true; return script_node(r, "if", "", "", t.offset, ids, false)
+    }
+    if script_take(r, "true") || script_take(r, "false") { return script_leaf(r, "bool", t.text, t.offset) }
+    if script_take(r, "void") { return script_leaf(r, "void", "", t.offset) }
+    return script_leaf(r, "ident", try script_name(r), t.offset)
+}
+fn script_precedence(op: String) -> i64 {
+    if op == "orelse" { return 1 }; if op == "||" { return 2 }; if op == "&&" { return 3 }
+    if op == "==" || op == "!=" { return 4 }; if op == "++" { return 5 }; return 0
+}
+fn script_expr(r: ScriptReader, minimum: i64, depth: i64) -> Result[i64, String] {
+    try script_depth(r, depth); let mut left = try script_primary(r, depth)
+    while true {
+        let saved = r.position.index_get(0); script_lines(r)
+        if !script_is(r, ".") && !script_is(r, "orelse") { r.position.set(0, saved) }
+        if script_take(r, ".") {
+            let offset = r.script.nodes.index_get(left).offset; let name = try script_name(r); let mut type_arg = ""
+            if script_take(r, "[") { type_arg = try script_type(r, depth + 1); try script_expect(r, "]") }
+            let ids = Vec[i64].new(); ids.push(left)
+            left = try script_node(r, "field", name, type_arg, offset, ids, false); continue
+        }
+        if script_take(r, "(") {
+            let offset = r.script.nodes.index_get(left).offset; let ids = Vec[i64].new(); ids.push(left)
+            script_list(r, ")", depth, ids, true) catch error { ids.destroy(); return Err(error) }
+            left = try script_node(r, "call", "", "", offset, ids, false); continue
+        }
+        if script_take(r, "[") {
+            let offset = r.script.nodes.index_get(left).offset; let index = try script_expr(r, 0, depth + 1)
+            script_lines(r); try script_expect(r, "]"); let ids = Vec[i64].new(); ids.push(left); ids.push(index)
+            left = try script_node(r, "index", "", "", offset, ids, false); continue
+        }
+        let op = script_peek(r); let precedence = script_precedence(op.text)
+        if op.kind == "string" || precedence == 0 || precedence < minimum { break }
+        let _token = script_next(r); let right = try script_expr(r, precedence + 1, depth + 1); let ids = Vec[i64].new(); ids.push(left); ids.push(right)
+        left = try script_node(r, "binary", op.text, "", r.script.nodes.index_get(left).offset, ids, false)
+    }
+    return Ok(left)
+}
+fn script_read(r: ScriptReader) -> Result[void, String] {
+    script_semis(r)
+    if script_take(r, "package") {
+        let name = try script_name(r)
+        if name != "build" { return Err(script_diagnostic(r.script, 0, "expected package build")) }
+        if !script_is(r, "\n") && !script_is(r, ";") { return Err(script_diagnostic(r.script, script_peek(r).offset, "expected package separator")) }
+        script_semis(r)
+    }
+    while script_is(r, "import") || script_is(r, "lazy") {
+        let offset = script_peek(r).offset; let _lazy = script_take(r, "lazy"); try script_expect(r, "import")
+        let root = try script_name(r); try script_expect(r, "."); let name = try script_name(r)
+        if root != "std" || name != "build" { return Err(script_diagnostic(r.script, offset, "only std.build may be imported")) }
+        if script_take(r, ".") {
+            try script_expect(r, "{"); script_lines(r)
+            while !script_is(r, "}") {
+                let _name = try script_name(r); if script_take(r, "as") { let _alias = try script_name(r) }
+                script_lines(r); if !script_take(r, ",") { break }; script_lines(r)
+            }
+            try script_expect(r, "}")
+        }
+        if script_take(r, "as") { let _alias = try script_name(r) }
+        r.script.imports.push("std.build"); script_semis(r)
+    }
+    while script_peek(r).kind != "eof" {
+        let offset = script_peek(r).offset; let _public = script_take(r, "pub"); let _comptime = script_take(r, "comptime")
+        if script_take(r, "enum") {
+            let name = try script_name(r); try script_expect(r, "{"); script_semis(r)
+            let ids = Vec[i64].new(); let mut transferred = false; defer { if !transferred { ids.destroy() } }
+            while !script_is(r, "}") {
+                let start = script_peek(r).offset; let tag = try script_name(r)
+                if script_take(r, "(") { try script_expect(r, ")") }
+                ids.push(try script_leaf(r, "variant", tag, start))
+                let comma = script_take(r, ","); let newline = script_is(r, "\n"); script_semis(r)
+                if !comma && !newline && !script_is(r, "}") { return Err(script_diagnostic(r.script, script_peek(r).offset, "expected enum separator")) }
+            }
+            try script_expect(r, "}"); transferred = true
+            r.script.declarations.push(try script_node(r, "enum", name, "", offset, ids, false))
+        } else {
+            try script_expect(r, "fn"); let name = try script_name(r); try script_expect(r, "(")
+            script_lines(r)
+            let _own = script_take(r, "own"); let _mut = script_take(r, "mut"); let _owned = script_take(r, "own")
+            let param_start = script_peek(r).offset; let param = try script_name(r); try script_expect(r, ":"); let param_type = try script_type(r, 0)
+            script_lines(r); let _comma = script_take(r, ","); script_lines(r); try script_expect(r, ")"); let mut ret = "void"
+            if script_take(r, "->") { ret = try script_type(r, 0) }; script_lines(r)
+            let parameter = try script_node(r, "param", param, param_type, param_start, Vec[i64].new(), false); let ids = Vec[i64].new(); ids.push(parameter)
+            let body = script_block(r, 0) catch error { ids.destroy(); return Err(error) }; ids.push(body)
+            r.script.declarations.push(try script_node(r, "fn", name, ret, offset, ids, false))
+        }
+        script_semis(r)
+    }
+    return Ok(void)
+}
+pub fn build_script_parse_with_limits(source: String, file: String, limits: BuildScriptLimits) -> Result[BuildScript, String] {
+    let script = BuildScript { source: source, file: file, nodes: Vec[BuildScriptNode].new(), declarations: Vec[i64].new(),
+        package_name: "build", imports: Vec[String].new(), limits: limits }
+    let mut success = false; defer { if !success { build_script_destroy(script) } }
+    let maximum = build_script_limits()
+    if limits.source_bytes <= 0 || limits.source_bytes > maximum.source_bytes || limits.depth <= 0 || limits.depth > maximum.depth ||
+       limits.nodes <= 0 || limits.nodes > maximum.nodes || limits.work <= 0 || limits.work > maximum.work {
+        return Err(script_diagnostic(script, 0, "invalid build script limits"))
+    }
+    if source.len > limits.source_bytes { return Err(script_diagnostic(script, 0, path_basename(file) + " exceeds size limit")) }
+    let tokens = Vec[ScriptToken].new(); defer tokens.destroy(); try script_lex(script, tokens); let position = Vec[i64].new(); position.push(0); defer position.destroy()
+    try script_read(ScriptReader { script: script, tokens: tokens, position: position })
+    success = true; return Ok(script)
+}
+pub fn build_script_parse(source: String) -> Result[BuildScript, String] { return build_script_parse_with_limits(source, "build.kova", build_script_limits()) }
+
+fn script_method_allowed(method: String) -> bool {
+    return build_text_contains("|path|standard_target|standard_optimize|option|add_exe|add_lib|add_test|add_bench|add_doc|add_run_artifact|add_write_files|add_update_source_files|install_artifact|add_install_file|step|default_step|depend_on|emitted_bin|add_file_arg|add_arg|add_output_file|add_generated_module|add_options|add|dependency|build_dependency|dev_dependency|add_dep|add_c_source_files|add_include_path|link_system_library|add_system_cmd|", "|" + method + "|")
+}
+// Validation visits the entire AST, including branches that evaluation skips.
+// It enforces the domain, while receiver and value types are checked on use.
+pub fn build_script_validate(script: BuildScript) -> Result[void, String] { let mut entry = -1; let mut i = 0; let mut work = 0
+    while i < script.declarations.len() {
+        let n = script.nodes.index_get(script.declarations.index_get(i))
+        if n.kind == "enum" {
+            let mut j = 0; while j < i {
+                work += 1; if work > script.limits.work { return Err(script_diagnostic(script, n.offset, "validation work limit exceeded")) }
+                let other = script.nodes.index_get(script.declarations.index_get(j))
+                if other.kind == "enum" && other.text == n.text { return Err(script_diagnostic(script, n.offset, "expected a unique option enum")) }; j += 1
+            }
+            j = 0; while j < n.children.len() {
+                let tag = script.nodes.index_get(n.children.index_get(j)); let mut k = 0
+                while k < j {
+                    work += 1; if work > script.limits.work { return Err(script_diagnostic(script, tag.offset, "validation work limit exceeded")) }
+                    if script.nodes.index_get(n.children.index_get(k)).text == tag.text { return Err(script_diagnostic(script, tag.offset, "duplicate enum tag")) }; k += 1
+                }; j += 1
+            }
+        } else if n.kind == "fn" && n.text == "build" && entry == -1 {
+            entry = script.declarations.index_get(i)
+            let param = script.nodes.index_get(n.children.index_get(0))
+            if param.extra != "i64" && param.extra != "Build" && !build_text_ends(param.extra, ".Build") { return Err(script_diagnostic(script, param.offset, "expected Build parameter")) }
+            if n.extra != "void" { return Err(script_diagnostic(script, n.offset, "build function must return void")) }
+        } else { return Err(script_diagnostic(script, n.offset, "expected one build function and optional enum declarations")) }
+        i += 1
+    }
+    if entry == -1 { return Err(script_diagnostic(script, 0, "missing build function")) }
+    i = 0; let mut template = -1
+    while i < script.nodes.len() {
+        let n = script.nodes.index_get(i)
+        if n.kind == "template" && template < 0 { template = n.offset }
+        if n.kind == "call" {
+            let callee = script.nodes.index_get(n.children.index_get(0))
+            if callee.kind != "field" || !script_method_allowed(callee.text) { return Err(script_diagnostic(script, n.offset, "call is outside the std.build allowlist")) }
+        }
+        i += 1
+    }
+    if template >= 0 { return Err(script_diagnostic(script, template, "expression is outside the build domain")) }
+    return Ok(void)
+}
+
+// Evaluation constructs data only. These steps describe effects for a later
+// executor; no script operation opens a file, spawns a process or reads env.
+pub struct ScriptValue { kind: String, text: String, number: i64, items: Vec[i64], }
+pub struct ScriptInput { path: String, producer: i64, }
+pub struct ScriptNativeSource { path: String, producer: i64, flags: Vec[String], }
+pub struct ScriptStep {
+    kind: String, name: String, root: String, output: String, target: String, optimize: String, shared: bool,
+    dependencies: Vec[i64], inputs: Vec[ScriptInput], outputs: Vec[String], arguments: Vec[String], files: Vec[ManifestEntry], modules: Vec[ManifestEntry],
+    packages: Vec[ManifestEntry], include_paths: Vec[String], libraries: Vec[String], native_sources: Vec[ScriptNativeSource], side_effect: bool,
+}
+pub struct ScriptTarget { name: String, step: i64, }
+pub struct BuildScriptResult {
+    values: Vec[ScriptValue], steps: Vec[ScriptStep], options: BuildOptions, option_sets: Vec[BuildOptions],
+    targets: Vec[ScriptTarget], default_target: i64, entry_step: i64, entry_source: String,
+}
+struct ScriptBinding { name: String, value: i64, mutable: bool, scope: i64, }
+struct ScriptEvaluator {
+    script: BuildScript, manifest: BuildManifest, target: String, host: String, flags: Vec[ManifestEntry],
+    result: BuildScriptResult, bindings: Vec[ScriptBinding], state: Vec[i64],
+    cache: String, output: String, extension: String,
+}
+pub fn build_script_result_destroy(result: BuildScriptResult) { let mut i = 0; while i < result.values.len() { script_vec_free(result.values.index_get(i).items); i += 1 }
+    i = 0; while i < result.steps.len() {
+        let s = result.steps.index_get(i); script_vec_free(s.dependencies); script_vec_free(s.inputs); script_vec_free(s.outputs); script_vec_free(s.arguments); script_vec_free(s.files)
+        script_vec_free(s.modules); script_vec_free(s.packages); script_vec_free(s.include_paths); script_vec_free(s.libraries)
+        let mut j = 0; while j < s.native_sources.len() { script_vec_free(s.native_sources.index_get(j).flags); j += 1 }
+        script_vec_free(s.native_sources); i += 1
+    }
+    i = 0; while i < result.option_sets.len() { build_options_destroy(result.option_sets.index_get(i)); i += 1 }
+    script_vec_free(result.values); script_vec_free(result.steps); script_vec_free(result.option_sets); script_vec_free(result.targets)
+    build_options_destroy(result.options)
+}
+fn script_fail(e: ScriptEvaluator, node: BuildScriptNode, message: String) -> String { return script_diagnostic(e.script, node.offset, message) }
+fn script_charge(e: ScriptEvaluator, offset: i64, amount: i64) -> Result[void, String] {
+    if amount > e.script.limits.work - e.state.index_get(0) { return Err(script_diagnostic(e.script, offset, "evaluation work limit exceeded")) }
+    e.state.set(0, e.state.index_get(0) + amount); return Ok(void)
+}
+fn script_work(e: ScriptEvaluator, node: BuildScriptNode, depth: i64) -> Result[void, String] {
+    if depth > e.script.limits.depth { return Err(script_fail(e, node, "expression nesting limit exceeded")) }
+    return script_charge(e, node.offset, 1)
+}
+fn script_value(e: ScriptEvaluator, kind: String, text: String, number: i64) -> i64 {
+    let id = e.result.values.len(); e.result.values.push(ScriptValue { kind: kind, text: text, number: number, items: Vec[i64].new() }); return id
+}
+fn script_void(e: ScriptEvaluator) -> i64 { return script_value(e, "void", "", 0) }
+fn script_scalar(e: ScriptEvaluator, value: BuildOptionValue) -> i64 {
+    return match value {
+        BuildOptionValue.Bool(v) => script_value(e, "bool", "", if v { 1 } else { 0 }),
+        BuildOptionValue.Integer(v) => script_value(e, "integer", "", v),
+        BuildOptionValue.Text(v) => script_value(e, "string", v, 0),
+        BuildOptionValue.Tag(v) => script_value(e, "tag", v, 0),
+    }
+}
+fn script_to_scalar(value: ScriptValue) -> Option[BuildOptionValue] {
+    if value.kind == "bool" { return Some(BuildOptionValue.Bool(value.number != 0)) }
+    if value.kind == "integer" { return Some(BuildOptionValue.Integer(value.number)) }
+    if value.kind == "string" { return Some(BuildOptionValue.Text(value.text)) }
+    if value.kind == "tag" { return Some(BuildOptionValue.Tag(value.text)) }; return None
+}
+fn script_lookup(e: ScriptEvaluator, name: String) -> i64 { let mut i = e.bindings.len() - 1
+    while i >= 0 { if e.bindings.index_get(i).name == name { return i }; i -= 1 }; return -1
+}
+fn script_integer(text: String, negative: bool) -> Option[i64] { let mut base: u64 = 10; let mut start = 0
+    if build_text_starts(text, "0x") || build_text_starts(text, "0X") { base = 16; start = 2 }
+    else if build_text_starts(text, "0b") || build_text_starts(text, "0B") { base = 2; start = 2 }
+    else if build_text_starts(text, "0o") || build_text_starts(text, "0O") { base = 8; start = 2 }
+    let limit: u64 = if negative { 9223372036854775808 } else { 9223372036854775807 }
+    let mut value: u64 = 0; let mut digits = 0; let mut i = start
+    while i < text.len {
+        let c = build_text_at(text, i)
+        if c != 95 {
+            let digit = if script_digit(c) { c - 48 } else if c >= 65 && c <= 70 { c - 55 } else if c >= 97 && c <= 102 { c - 87 } else { -1 }
+            if digit < 0 { return None }; let d = builtin.lossy_to[u64](digit)
+            if d >= base || value > (limit - d) / base { return None }
+            value = value * base + d; digits += 1
+        }; i += 1
+    }
+    if digits == 0 { return None }
+    if negative && value != 0 { return Some(-builtin.lossy_to[i64](value - 1) - 1) }
+    return Some(builtin.lossy_to[i64](value))
+}
+fn script_enum(script: BuildScript, name: String) -> i64 { let mut i = 0; while i < script.declarations.len() {
+        let id = script.declarations.index_get(i); let n = script.nodes.index_get(id)
+        if n.kind == "enum" && n.text == name { return id }; i += 1
+    }; return -1
+}
+fn script_flag(e: ScriptEvaluator, name: String) -> Result[void, String] { let mut i = 0; while i < e.flags.len() {
+        let flag = e.flags.index_get(i)
+        if flag.name == name { try build_option_flag(e.result.options, flag.name, flag.value) }; i += 1
+    }; return Ok(void)
+}
+fn script_bind(e: ScriptEvaluator, node: BuildScriptNode, value: i64) -> Result[void, String] { let scope = e.state.index_get(1); let mut i = e.bindings.len() - 1
+    while i >= 0 && e.bindings.index_get(i).scope == scope {
+        if e.bindings.index_get(i).name == node.text { return Err(script_fail(e, node, "duplicate local `" + node.text + "`")) }; i -= 1
+    }
+    let mut bound = value
+    if e.state.index_get(2) == 1 && scope == 1 {
+        let scalar = script_to_scalar(e.result.values.index_get(value))
+        if scalar.is_some() && e.result.values.index_get(value).kind != "tag" {
+            let Some(default_value) = scalar else { return Err(script_fail(e, node, "expected scalar")) }
+            let tags = Vec[String].new()
+            build_option_declare(e.result.options, BuildOptionDef { name: node.text, description: "", default_value: default_value,
+                current_value: default_value, enum_tags: tags, additive: false }) catch error { tags.destroy(); return Err(script_fail(e, node, error)) }
+            script_flag(e, node.text) catch error { return Err(script_fail(e, node, error)) }
+            bound = script_scalar(e, e.result.options.definitions.index_get(build_option_find(e.result.options, node.text)).current_value)
+        }
+    }
+    e.bindings.push(ScriptBinding { name: node.text, value: bound, mutable: node.mutable, scope: scope }); return Ok(void)
+}
+fn script_eval(e: ScriptEvaluator, id: i64, depth: i64) -> Result[i64, String] { let n = e.script.nodes.index_get(id); try script_work(e, n, depth)
+    if n.kind == "string" { return Ok(script_value(e, "string", n.text, 0)) }
+    if n.kind == "integer" {
+        let Some(value) = script_integer(n.text, false) else { return Err(script_fail(e, n, "invalid i64 literal")) }
+        return Ok(script_value(e, "integer", "", value))
+    }
+    if n.kind == "bool" { return Ok(script_value(e, "bool", "", if n.text == "true" { 1 } else { 0 })) }
+    if n.kind == "void" { return Ok(script_void(e)) }
+    if n.kind == "tag" { return Ok(script_value(e, "tag", n.text, 0)) }
+    if n.kind == "ident" {
+        let binding = script_lookup(e, n.text)
+        if binding < 0 { return Err(script_fail(e, n, "unknown build identifier `" + n.text + "`")) }
+        return Ok(e.bindings.index_get(binding).value)
+    }
+    if n.kind == "field" {
+        let root = e.script.nodes.index_get(n.children.index_get(0))
+        if root.kind == "ident" {
+            let enumeration = script_enum(e.script, root.text)
+            if enumeration >= 0 {
+                let tags = e.script.nodes.index_get(enumeration).children; let mut i = 0
+                while i < tags.len() {
+                    if e.script.nodes.index_get(tags.index_get(i)).text == n.text { return Ok(script_value(e, "tag", n.text, 0)) }; i += 1
+                }
+            }
+        }
+        let base = e.result.values.index_get(try script_eval(e, n.children.index_get(0), depth + 1))
+        if base.kind == "builder" && n.text == "host" { return Ok(script_value(e, "target", e.host, 0)) }
+        if base.kind == "target" {
+            let target = try build_target_parse(base.text)
+            if n.text == "arch" { return Ok(script_value(e, "tag", target.arch, 0)) }
+            if n.text == "os" { return Ok(script_value(e, "tag", target.os, 0)) }
+            if n.text == "abi" { return Ok(script_value(e, "tag", target.abi, 0)) }
+        }
+        return Err(script_fail(e, n, "unknown build field `" + n.text + "`"))
+    }
+    if n.kind == "unary" {
+        let operand = e.script.nodes.index_get(n.children.index_get(0))
+        if n.text == "-" && operand.kind == "integer" {
+            let Some(number) = script_integer(operand.text, true) else { return Err(script_fail(e, n, "invalid i64 literal")) }
+            return Ok(script_value(e, "integer", "", number))
+        }
+        let value = e.result.values.index_get(try script_eval(e, n.children.index_get(0), depth + 1))
+        if n.text == "!" && value.kind == "bool" { return Ok(script_value(e, "bool", "", 1 - value.number)) }
+        return Err(script_fail(e, n, "invalid unary build expression"))
+    }
+    if n.kind == "binary" { return script_binary(e, n, depth) }
+    if n.kind == "call" { return script_call(e, n, depth, -1) }
+    if n.kind == "array" {
+        if n.children.len() > 256 { return Err(script_fail(e, n, "invalid build list")) }
+        let value = script_value(e, "list", "", 0); let items = e.result.values.index_get(value).items; let mut kind = ""; let mut i = 0
+        while i < n.children.len() {
+            let item = try script_eval(e, n.children.index_get(i), depth + 1); let v = e.result.values.index_get(item)
+            if (v.kind != "string" && v.kind != "path") || (kind != "" && kind != v.kind) { return Err(script_fail(e, n, "expected a list of Strings or LazyPaths")) }
+            if build_text_contains(v.text, "\0") { return Err(script_fail(e, n, "NUL in build list")) }
+            kind = v.kind; items.push(item); i += 1
+        }; return Ok(value)
+    }
+    if n.kind == "if" {
+        let condition = e.result.values.index_get(try script_eval(e, n.children.index_get(0), depth + 1))
+        if condition.kind != "bool" { return Err(script_fail(e, n, "expected bool condition")) }
+        if condition.number != 0 { return script_eval(e, n.children.index_get(1), depth + 1) }
+        if n.children.len() == 3 { return script_eval(e, n.children.index_get(2), depth + 1) }; return Ok(script_void(e))
+    }
+    if n.kind == "block" {
+        let count = e.bindings.len(); e.state.set(1, e.state.index_get(1) + 1)
+        defer { while e.bindings.len() > count { let _binding = e.bindings.pop() }; e.state.set(1, e.state.index_get(1) - 1) }
+        let mut result = script_void(e); let mut i = 0
+        while i < n.children.len() {
+            let child = n.children.index_get(i); let node = e.script.nodes.index_get(child); let value = try script_eval(e, child, depth + 1)
+            if node.kind == "tail" { result = value }; i += 1
+        }; return Ok(result)
+    }
+    if n.kind == "expr" || n.kind == "tail" { return script_eval(e, n.children.index_get(0), depth + 1) }
+    if n.kind == "let" {
+        let value = try script_eval(e, n.children.index_get(0), depth + 1); try script_bind(e, n, value); return Ok(script_void(e))
+    }
+    if n.kind == "assign" {
+        let target = e.script.nodes.index_get(n.children.index_get(0)); let slot = script_lookup(e, target.text)
+        if target.kind != "ident" || slot < 0 || !e.bindings.index_get(slot).mutable { return Err(script_fail(e, n, "only mutable build locals may be assigned")) }
+        let value = try script_eval(e, n.children.index_get(1), depth + 1); let mut binding = e.bindings.index_get(slot)
+        if e.result.values.index_get(value).kind != e.result.values.index_get(binding.value).kind { return Err(script_fail(e, n, "assignment changes local type")) }
+        binding.value = value; e.bindings.set(slot, binding); return Ok(script_void(e))
+    }
+    return Err(script_fail(e, n, "expression is outside the build domain"))
+}
+fn script_binary(e: ScriptEvaluator, n: BuildScriptNode, depth: i64) -> Result[i64, String] {
+    if n.text == "orelse" {
+        let call = e.script.nodes.index_get(n.children.index_get(0))
+        if call.kind == "call" {
+            let method = e.script.nodes.index_get(call.children.index_get(0))
+            if method.kind == "field" && method.text == "option" { return script_call(e, call, depth + 1, n.children.index_get(1)) }
+        }; return Err(script_fail(e, n, "orelse is supported only for a build option default"))
+    }
+    let left_id = try script_eval(e, n.children.index_get(0), depth + 1); let left = e.result.values.index_get(left_id)
+    if n.text == "&&" || n.text == "||" {
+        if left.kind != "bool" { return Err(script_fail(e, n, "logical operators require bool values")) }
+        if (n.text == "&&" && left.number == 0) || (n.text == "||" && left.number != 0) { return Ok(left_id) }
+        let right = try script_eval(e, n.children.index_get(1), depth + 1)
+        if e.result.values.index_get(right).kind != "bool" { return Err(script_fail(e, n, "logical operators require bool values")) }; return Ok(right)
+    }
+    let right = e.result.values.index_get(try script_eval(e, n.children.index_get(1), depth + 1))
+    if left.kind == right.kind && script_to_scalar(left).is_some() {
+        if n.text == "==" || n.text == "!=" {
+            let equal = left.number == right.number && left.text == right.text
+            return Ok(script_value(e, "bool", "", if equal == (n.text == "==") { 1 } else { 0 }))
+        }
+        if n.text == "++" && left.kind == "string" {
+            if left.text.len + right.text.len > e.script.limits.source_bytes { return Err(script_fail(e, n, "build string exceeds size limit")) }
+            try script_charge(e, n.offset, left.text.len + right.text.len)
+            return Ok(script_value(e, "string", left.text + right.text, 0))
+        }
+    }; return Err(script_fail(e, n, "unsupported binary build expression"))
+}
+fn script_path(raw: String) -> Option[String] {
+    if raw == "" || build_text_starts(raw, "/") { return None }
+    let parts = Vec[String].new(); defer parts.destroy()
+    let mut i = 0; let mut start = 0
+    while i <= raw.len {
+        let c = build_text_at(raw, i)
+        if i < raw.len && (c < 32 || c == 127 || c == 92 || c == 58) { return None }
+        if i == raw.len || c == 47 {
+            let part = build_text_slice(raw, start, i)
+            if part == ".." { return None }
+            if part != "" && part != "." { if !parts.is_empty() { parts.push("/") }; parts.push(part) }
+            start = i + 1
+        }; i += 1
+    }
+    if parts.is_empty() { return None }; return Some(script_join(parts, 0, parts.len()))
+}
+fn script_basename(path: String) -> String { let mut i = path.len - 1
+    while i >= 0 { if build_text_at(path, i) == 47 { return build_text_slice(path, i + 1, path.len) }; i -= 1 }; return path
+}
+fn script_add_step(e: ScriptEvaluator, kind: String, name: String, output: String, side_effect: bool) -> i64 { let id = e.result.steps.len()
+    e.result.steps.push(ScriptStep { kind: kind, name: name, root: "", output: output, target: "", optimize: "", shared: false,
+        dependencies: Vec[i64].new(), inputs: Vec[ScriptInput].new(), outputs: Vec[String].new(), arguments: Vec[String].new(), files: Vec[ManifestEntry].new(), modules: Vec[ManifestEntry].new(),
+        packages: Vec[ManifestEntry].new(), include_paths: Vec[String].new(), libraries: Vec[String].new(), native_sources: Vec[ScriptNativeSource].new(), side_effect: side_effect })
+    return id
+}
+fn script_edge(e: ScriptEvaluator, consumer: i64, producer: i64) {
+    if producer < 0 { return }
+    let deps = e.result.steps.index_get(consumer).dependencies; let mut i = 0
+    while i < deps.len() { if deps.index_get(i) == producer { return }; i += 1 }; deps.push(producer)
+}
+fn script_consume(e: ScriptEvaluator, consumer: i64, path: ScriptValue) {
+    e.result.steps.index_get(consumer).inputs.push(ScriptInput { path: path.text, producer: path.number })
+    script_edge(e, consumer, path.number)
+}
+fn script_entry(entries: Vec[ManifestEntry], name: String, value: String) {
+    let mut i = 0; while i < entries.len() { if entries.index_get(i).name == name { entries.set(i, ManifestEntry { name: name, value: value }); return }; i += 1 }
+    entries.push(ManifestEntry { name: name, value: value })
+}
+fn script_entry_index(entries: Vec[ManifestEntry], name: String) -> i64 {
+    let mut i = 0; while i < entries.len() { if entries.index_get(i).name == name { return i }; i += 1 }; return -1
+}
+fn script_named(e: ScriptEvaluator, name: String) -> i64 {
+    let mut i = 0; while i < e.result.targets.len() { let t = e.result.targets.index_get(i); if t.name == name { return t.step }; i += 1 }
+    let id = script_add_step(e, "aggregate", name, "", false); e.result.targets.push(ScriptTarget { name: name, step: id }); return id
+}
+fn script_compile_kind(kind: String) -> bool { return kind == "exe" || kind == "lib" || kind == "test" || kind == "bench" }
+fn script_compile(e: ScriptEvaluator, kind: String, name: String, root: ScriptValue, target: String, optimize: String, shared: bool) -> i64 {
+    let suffix = if kind != "lib" { "" } else if !shared { ".a" } else if build_text_contains(target, "-macos-") { ".dylib" }
+        else if build_text_contains(target, "-windows-") { ".dll" } else { ".so" }
+    let id = script_add_step(e, kind, "compile:" + kind + ":" + name, e.cache + "/" + kind + "/" + name + suffix, false)
+    let mut step = e.result.steps.index_get(id); step.root = root.text; step.target = target; step.optimize = optimize; step.shared = shared
+    e.result.steps.set(id, step); script_consume(e, id, root)
+    let mut i = 0; while i < e.manifest.deps.len() { let dep = e.manifest.deps.index_get(i); script_entry(step.packages, dep.alias, dep.package); i += 1 }
+    if kind == "test" || kind == "bench" {
+        i = 0; while i < e.manifest.dev_deps.len() { let dep = e.manifest.dev_deps.index_get(i); script_entry(step.packages, dep.alias, dep.package); i += 1 }
+    }
+    if e.state.index_get(4) == -1 && (kind == "exe" || kind == "lib") { e.state.set(4, id); e.state.set(5, id) }
+    else if e.state.index_get(5) == -1 { e.state.set(5, id) }; return id
+}
+fn script_install(e: ScriptEvaluator, path: ScriptValue, destination: String) -> i64 { let id = script_add_step(e, "install", "install:" + destination, destination, false)
+    let mut step = e.result.steps.index_get(id); step.root = path.text; e.result.steps.set(id, step)
+    script_consume(e, id, path); script_edge(e, script_named(e, "install"), id); return id
+}
+fn script_arg(e: ScriptEvaluator, args: Vec[i64], index: i64) -> ScriptValue {
+    if index < args.len() { return e.result.values.index_get(args.index_get(index)) }
+    return ScriptValue { kind: "missing", text: "", number: -1, items: args }
+}
+fn script_option(e: ScriptEvaluator, n: BuildScriptNode, method: BuildScriptNode, args: Vec[i64], fallback: i64, depth: i64) -> Result[i64, String] {
+    let name = script_arg(e, args, 0); let description = script_arg(e, args, 1)
+    if method.extra == "" || args.len() != (if fallback >= 0 { 2 } else { 3 }) || name.kind != "string" || description.kind != "string" {
+        return Err(script_fail(e, n, "expected b.option[T](name, description) orelse default"))
+    }
+    let value = if fallback >= 0 { try script_eval(e, fallback, depth + 1) } else { args.index_get(2) }
+    let Some(default_value) = script_to_scalar(e.result.values.index_get(value)) else { return Err(script_fail(e, n, "build option default must be a scalar")) }
+    let kind = e.result.values.index_get(value).kind; let enumeration = script_enum(e.script, method.extra)
+    if !((method.extra == "bool" && kind == "bool") || (method.extra == "i64" && kind == "integer") ||
+        (method.extra == "String" && kind == "string") || (enumeration >= 0 && kind == "tag")) {
+        return Err(script_fail(e, n, "default does not match build option type `" + method.extra + "`"))
+    }
+    let tags = Vec[String].new()
+    if enumeration >= 0 { let variants = e.script.nodes.index_get(enumeration).children; let mut i = 0
+        while i < variants.len() { tags.push(e.script.nodes.index_get(variants.index_get(i)).text); i += 1 }
+    }
+    build_option_declare(e.result.options, BuildOptionDef { name: name.text, description: description.text, default_value: default_value,
+        current_value: default_value, enum_tags: tags, additive: false }) catch error { tags.destroy(); return Err(script_fail(e, n, error)) }
+    script_flag(e, name.text) catch error { return Err(script_fail(e, n, error)) }
+    return Ok(script_scalar(e, e.result.options.definitions.index_get(build_option_find(e.result.options, name.text)).current_value))
+}
+fn script_builder_call(e: ScriptEvaluator, n: BuildScriptNode, method: BuildScriptNode, args: Vec[i64], fallback: i64, depth: i64) -> Result[i64, String] {
+    let name = method.text; let a = script_arg(e, args, 0); let b = script_arg(e, args, 1)
+    if name == "option" { return script_option(e, n, method, args, fallback, depth) }
+    if name == "path" && args.len() == 1 && a.kind == "string" {
+        try script_charge(e, n.offset, a.text.len)
+        let Some(path) = script_path(a.text) else { return Err(script_fail(e, n, "expected a relative source path inside the package")) }
+        return Ok(script_value(e, "path", path, -1))
+    }
+    if name == "standard_target" && args.is_empty() { return Ok(script_value(e, "target", e.target, 0)) }
+    if name == "standard_optimize" && args.is_empty() { return Ok(script_value(e, "tag", "debug", 0)) }
+    if name == "add_exe" || name == "add_lib" || name == "add_test" || name == "add_bench" || name == "add_doc" {
+        let offset = if a.kind == "string" { 1 } else { 0 }; let root = script_arg(e, args, offset)
+        if root.kind != "path" { return Err(script_fail(e, n, "expected a compile root")) }
+        let raw = if offset == 1 { a.text } else { root.text }; try script_charge(e, n.offset, raw.len)
+        let Some(mut label) = script_path(raw) else { return Err(script_fail(e, n, "invalid build artifact name")) }
+        if build_text_starts(label, ".") || (offset == 1 && build_text_contains(label, "/")) {
+            if offset == 1 { return Err(script_fail(e, n, "invalid build artifact name")) }; label = script_basename(root.text)
+        }
+        let mut target = e.target; let mut optimize = "debug"; let mut linkage = ""; let mut has_target = false; let mut has_optimize = false; let mut i = offset + 1
+        while i < args.len() {
+            let arg = script_arg(e, args, i)
+            if arg.kind == "target" && !has_target { target = arg.text; has_target = true }
+            else if arg.kind == "tag" {
+                if name == "add_lib" && (arg.text == "static" || arg.text == "dynamic") && linkage == "" { linkage = arg.text }
+                else if !has_optimize && arg.text != "static" && arg.text != "dynamic" && arg.text != "keel_mod" { optimize = arg.text; has_optimize = true }
+                else { return Err(script_fail(e, n, "invalid compile step option")) }
+            } else { return Err(script_fail(e, n, "invalid compile step argument")) }; i += 1
+        }
+        if name == "add_doc" {
+            let id = script_add_step(e, "doc", "doc:" + label, e.output + "/doc/" + label, false)
+            let mut step = e.result.steps.index_get(id); step.root = root.text; e.result.steps.set(id, step); script_consume(e, id, root)
+            return Ok(script_value(e, "step", "", id))
+        }
+        let kind = build_text_slice(name, 4, name.len)
+        return Ok(script_value(e, "step", "", script_compile(e, kind, label, root, target, optimize, linkage == "dynamic")))
+    }
+    if name == "add_run_artifact" && args.len() == 1 && a.kind == "step" {
+        let source = e.result.steps.index_get(a.number)
+        if script_compile_kind(source.kind) && source.kind != "lib" {
+            let id = script_add_step(e, "run", "run:" + source.name, "", true)
+            script_consume(e, id, e.result.values.index_get(script_value(e, "path", source.output, a.number)))
+            let mut step = e.result.steps.index_get(id); step.root = source.output; e.result.steps.set(id, step)
+            return Ok(script_value(e, "step", "", id))
+        }
+    }
+    if name == "add_system_cmd" && args.len() == 1 && a.kind == "list" && !a.items.is_empty() {
+        let mut has_proc = false; let mut i = 0
+        while i < e.manifest.capabilities.len() { if e.manifest.capabilities.index_get(i) == "proc" { has_proc = true }; i += 1 }
+        if !has_proc { return Err(script_fail(e, n, "add_system_cmd requires the .proc capability in mod.kova")) }
+        i = 0; while i < a.items.len() {
+            let token = e.result.values.index_get(a.items.index_get(i))
+            if token.kind != "string" || (i == 0 && token.text == "") { return Err(script_fail(e, n, "expected a nonempty command argv")) }; i += 1
+        }
+        let count = e.result.steps.len(); let id = script_add_step(e, "system", f"system:{count}", "", true); i = 0
+        while i < a.items.len() { e.result.steps.index_get(id).arguments.push(e.result.values.index_get(a.items.index_get(i)).text); i += 1 }
+        return Ok(script_value(e, "step", "", id))
+    }
+    if (name == "add_write_files" || name == "add_update_source_files") && args.is_empty() {
+        let count = e.result.steps.len(); let kind = if name == "add_write_files" { "write" } else { "update-source" }
+        return Ok(script_value(e, "step", "", script_add_step(e, kind, kind + f":{count}", "", kind == "update-source")))
+    }
+    if name == "install_artifact" && args.len() == 1 && a.kind == "step" {
+        let source = e.result.steps.index_get(a.number)
+        if script_compile_kind(source.kind) {
+            let path = e.result.values.index_get(script_value(e, "path", source.output, a.number))
+            let _id = script_install(e, path, e.output + (if source.kind == "lib" { "/lib/" } else { "/bin/" }) + script_basename(source.output))
+            if (source.kind == "exe" && e.state.index_get(6) == 0) || (source.kind == "lib" && e.state.index_get(6) == 0 && e.state.index_get(7) == 0) {
+                e.state.set(5, a.number); if source.kind == "exe" { e.state.set(6, 1) } else { e.state.set(7, 1) }
+            }; return Ok(script_void(e))
+        }
+    }
+    if name == "add_install_file" && args.len() == 2 && a.kind == "path" && b.kind == "string" {
+        try script_charge(e, n.offset, b.text.len)
+        let Some(path) = script_path(b.text) else { return Err(script_fail(e, n, "invalid install path")) }
+        return Ok(script_value(e, "step", "", script_install(e, a, e.output + "/" + path)))
+    }
+    if name == "step" && args.len() == 2 && a.kind == "string" && b.kind == "string" && (build_name_valid(a.text) || a.text == "test" || a.text == "bench") {
+        return Ok(script_value(e, "step", "", script_named(e, a.text)))
+    }
+    if name == "default_step" && args.len() == 1 && a.kind == "step" { e.state.set(3, a.number); return Ok(script_void(e)) }
+    if name == "add_options" && args.is_empty() {
+        let id = e.result.option_sets.len(); e.result.option_sets.push(build_options_new()); return Ok(script_value(e, "options", "", id))
+    }
+    if (name == "dependency" || name == "build_dependency" || name == "dev_dependency") && args.len() == 1 && a.kind == "string" {
+        let deps = if name == "dependency" { e.manifest.deps } else if name == "build_dependency" { e.manifest.build_deps } else { e.manifest.dev_deps }; let mut i = 0
+        while i < deps.len() { let dep = deps.index_get(i); if dep.alias == a.text { return Ok(script_value(e, "package", dep.package, 0)) }; i += 1 }
+        return Err(script_fail(e, n, "undeclared dependency `" + a.text + "`"))
+    }
+    return Err(script_fail(e, n, "invalid arguments to std.build." + name))
+}
+fn script_step_call(e: ScriptEvaluator, n: BuildScriptNode, id: i64, name: String, args: Vec[i64]) -> Result[i64, String] {
+    let step = e.result.steps.index_get(id); let a = script_arg(e, args, 0); let b = script_arg(e, args, 1); let compile = script_compile_kind(step.kind)
+    if name == "depend_on" && args.len() == 1 && a.kind == "step" { script_edge(e, id, a.number); return Ok(script_void(e)) }
+    if name == "step" && args.is_empty() { return Ok(script_value(e, "step", "", id)) }
+    if name == "emitted_bin" && compile && args.is_empty() { return Ok(script_value(e, "path", step.output, id)) }
+    if name == "add_include_path" && compile && args.len() == 1 && a.kind == "path" { step.include_paths.push(a.text); script_consume(e, id, a); return Ok(script_void(e)) }
+    if name == "add_dep" && compile && args.len() == 2 && a.kind == "string" && b.kind == "package" {
+        if !build_name_valid(a.text) || !build_name_valid(b.text) { return Err(script_fail(e, n, "invalid package dependency on build step")) }
+        let previous = script_entry_index(step.packages, a.text)
+        if previous >= 0 && step.packages.index_get(previous).value != b.text { return Err(script_fail(e, n, "conflicting package dependency on build step")) }
+        script_entry(step.packages, a.text, b.text); return Ok(script_void(e))
+    }
+    if name == "link_system_library" && compile && args.len() == 1 && a.kind == "string" {
+        let library = if build_text_starts(a.text, "framework:") { build_text_slice(a.text, 10, a.text.len) }
+            else if build_text_ends(a.text, ".framework") { build_text_slice(a.text, 0, a.text.len - 10) } else { a.text }
+        let mut i = 0; let mut valid = library != "" && !build_text_starts(library, "-")
+        while i < library.len { let c = build_text_at(library, i)
+            if !script_letter(c) && !script_digit(c) && c != 45 && c != 46 && c != 43 { valid = false }; i += 1
+        }
+        if !valid { return Err(script_fail(e, n, "invalid system library name")) }; step.libraries.push(a.text); return Ok(script_void(e))
+    }
+    if name == "add_c_source_files" && compile && args.len() == 2 && a.kind == "list" && b.kind == "list" {
+        let flags = Vec[String].new(); defer flags.destroy(); let mut i = 0
+        while i < b.items.len() {
+            let flag = e.result.values.index_get(b.items.index_get(i))
+            if flag.kind != "string" { return Err(script_fail(e, n, "expected native source LazyPaths and String flags")) }; flags.push(flag.text); i += 1
+        }
+        i = 0; while i < a.items.len() {
+            let source = e.result.values.index_get(a.items.index_get(i))
+            if source.kind != "path" { return Err(script_fail(e, n, "expected native source LazyPaths and String flags")) }
+            if !build_text_ends(source.text, ".c") && !build_text_ends(source.text, ".cpp") && !build_text_ends(source.text, ".cc") && !build_text_ends(source.text, ".m") && !build_text_ends(source.text, ".mm") {
+                return Err(script_fail(e, n, "unsupported native source extension"))
+            }; step.native_sources.push(ScriptNativeSource { path: source.text, producer: source.number, flags: flags.clone() }); script_consume(e, id, source); i += 1
+        }; return Ok(script_void(e))
+    }
+    let command = step.kind == "run" || step.kind == "system"
+    if name == "add_arg" && command && args.len() == 1 && a.kind == "string" && !build_text_contains(a.text, "\0") { step.arguments.push(a.text); return Ok(script_void(e)) }
+    if name == "add_file_arg" && command && args.len() == 1 && a.kind == "path" { step.arguments.push(a.text); script_consume(e, id, a); return Ok(script_void(e)) }
+    if name == "add_output_file" && command && args.len() == 1 && a.kind == "string" {
+        try script_charge(e, n.offset, a.text.len)
+        let Some(relative) = script_path(a.text) else { return Err(script_fail(e, n, "invalid generated path")) }
+        let path = e.cache + f"/gen/{id}/" + relative; step.arguments.push(path); step.outputs.push(path)
+        let mut cached = step; cached.side_effect = false; e.result.steps.set(id, cached)
+        return Ok(script_value(e, "path", path, id))
+    }
+    if name == "add" && (step.kind == "write" || step.kind == "update-source") && args.len() == 2 && a.kind == "string" && b.kind == "string" {
+        try script_charge(e, n.offset, a.text.len)
+        let Some(relative) = script_path(a.text) else { return Err(script_fail(e, n, "invalid generated path")) }
+        let path = if step.kind == "write" { e.cache + f"/files/{id}/" + relative } else { relative }
+        if script_entry_index(step.files, path) >= 0 { return Err(script_fail(e, n, "invalid or duplicate generated file")) }
+        step.files.push(ManifestEntry { name: path, value: b.text }); return Ok(script_value(e, "path", path, id))
+    }
+    if name == "add_generated_module" && compile && args.len() == 2 && a.kind == "string" && b.kind == "path" && b.number >= 0 {
+        if !build_name_valid(a.text) || script_entry_index(step.modules, a.text) >= 0 { return Err(script_fail(e, n, "invalid or duplicate generated module")) }
+        script_entry(step.modules, a.text, b.text); script_consume(e, id, b); return Ok(script_void(e))
+    }
+    if name == "add_options" && compile && args.len() == 2 && a.kind == "string" && build_name_valid(a.text) && b.kind == "options" {
+        if script_entry_index(step.modules, a.text) >= 0 { return Err(script_fail(e, n, "invalid or duplicate generated module")) }
+        let contents = script_emit_options(e.result.option_sets.index_get(b.number), a.text)
+        try script_charge(e, n.offset, contents.len)
+        let generated = script_add_step(e, "write", "options:" + a.text, "", false); let path = e.cache + f"/files/{generated}/" + a.text + e.extension
+        e.result.steps.index_get(generated).files.push(ManifestEntry { name: path, value: contents })
+        script_entry(step.modules, a.text, path)
+        script_consume(e, id, e.result.values.index_get(script_value(e, "path", path, generated))); return Ok(script_void(e))
+    }
+    return Err(script_fail(e, n, "invalid receiver or arguments for step method `" + name + "`"))
+}
+fn script_call(e: ScriptEvaluator, n: BuildScriptNode, depth: i64, fallback: i64) -> Result[i64, String] {
+    let method = e.script.nodes.index_get(n.children.index_get(0)); let receiver = e.result.values.index_get(try script_eval(e, method.children.index_get(0), depth + 1))
+    let args = Vec[i64].new(); defer args.destroy(); let mut i = 1
+    while i < n.children.len() { args.push(try script_eval(e, n.children.index_get(i), depth + 1)); i += 1 }
+    if (method.extra != "" || fallback >= 0) && method.text != "option" { return Err(script_fail(e, n, "only b.option takes a type argument or a fallback")) }
+    if receiver.kind == "builder" { return script_builder_call(e, n, method, args, fallback, depth) }
+    if receiver.kind == "step" { return script_step_call(e, n, receiver.number, method.text, args) }
+    if receiver.kind == "options" && method.text == "add" && args.len() == 2 {
+        let name = script_arg(e, args, 0); let value = script_arg(e, args, 1)
+        let Some(scalar) = script_to_scalar(value) else { return Err(script_fail(e, n, "build_cfg values must be scalar")) }
+        if name.kind != "string" { return Err(script_fail(e, n, "expected option name")) }
+        let tags = Vec[String].new()
+        if value.kind == "tag" {
+            let index = build_option_find(e.result.options, name.text)
+            if index >= 0 && !e.result.options.definitions.index_get(index).enum_tags.is_empty() {
+                let known = e.result.options.definitions.index_get(index).enum_tags; i = 0
+                while i < known.len() { tags.push(known.index_get(i)); i += 1 }
+            } else { tags.push(value.text) }
+        }
+        build_option_declare(e.result.option_sets.index_get(receiver.number), BuildOptionDef { name: name.text, description: "", default_value: scalar,
+            current_value: scalar, enum_tags: tags, additive: false }) catch error { tags.destroy(); return Err(script_fail(e, n, error)) }
+        return Ok(script_void(e))
+    }
+    return Err(script_fail(e, n, "invalid std.build method receiver"))
+}
+fn script_name_less(a: String, b: String) -> bool {
+    let mut i = 0; while i < a.len && i < b.len { let x = build_text_at(a, i); let y = build_text_at(b, i); if x != y { return x < y }; i += 1 }
+    return a.len < b.len
+}
+fn script_quote(text: String) -> String { let parts = Vec[String].new(); defer parts.destroy(); parts.push("\""); let mut start = 0; let mut i = 0
+    while i < text.len {
+        let c = build_text_at(text, i); let escape = if c == 34 { "\\\"" } else if c == 92 { "\\\\" } else if c == 10 { "\\n" }
+            else if c == 13 { "\\r" } else if c == 9 { "\\t" } else { "" }
+        if escape != "" { parts.push(build_text_slice(text, start, i)); parts.push(escape); start = i + 1 }; i += 1
+    }
+    parts.push(build_text_slice(text, start, text.len)); parts.push("\""); return script_join(parts, 0, parts.len())
+}
+fn script_emit_options(options: BuildOptions, package_name: String) -> String { let definitions = options.definitions.clone(); defer definitions.destroy()
+    definitions.sort_by(|a: BuildOptionDef, b: BuildOptionDef| { return script_name_less(a.name, b.name) })
+    let parts = Vec[String].new(); defer parts.destroy(); parts.push("package " + package_name + "\n\n"); let mut i = 0
+    while i < definitions.len() {
+        let definition = definitions.index_get(i); let mut type_name = ""; let mut literal = ""
+        match definition.current_value {
+            BuildOptionValue.Bool(value) => { type_name = "bool"; literal = if value { "true" } else { "false" } },
+            BuildOptionValue.Integer(value) => { type_name = "i64"; literal = if value == -9223372036854775808 { "(-9223372036854775807 - 1)" } else { f"{value}" } },
+            BuildOptionValue.Text(value) => { type_name = "String"; literal = script_quote(value) },
+            BuildOptionValue.Tag(value) => {
+                type_name = "Option_" + definition.name; literal = type_name + "." + value
+                parts.push("pub enum " + type_name + " {\n"); let mut j = 0
+                while j < definition.enum_tags.len() { parts.push("    " + definition.enum_tags.index_get(j) + ",\n"); j += 1 }; parts.push("}\n")
+            },
+        }
+        parts.push("pub fn " + definition.name + "() -> " + type_name + " { return " + literal + " }\n"); i += 1
+    }
+    return script_join(parts, 0, parts.len())
+}
+// Validate generated ownership, source/output overlap, cycles and source-writer
+// reachability before exposing any result. Scheduling is iterative and linear.
+fn script_graph_validate(e: ScriptEvaluator) -> Result[void, String] { let outputs = Vec[ScriptTarget].new(); defer outputs.destroy(); let mut i = 0
+    while i < e.result.steps.len() {
+        let step = e.result.steps.index_get(i)
+        if step.output != "" { outputs.push(ScriptTarget { name: step.output, step: i }) }; let mut j = 0
+        while j < step.files.len() { outputs.push(ScriptTarget { name: step.files.index_get(j).name, step: i }); j += 1 }; j = 0
+        while j < step.outputs.len() { outputs.push(ScriptTarget { name: step.outputs.index_get(j), step: i }); j += 1 }; i += 1
+    }
+    i = 0; while i < outputs.len() {
+        let output = outputs.index_get(i); let mut j = 0
+        while j < i {
+            try script_charge(e, 0, 1); let other = outputs.index_get(j)
+            if output.step != other.step && (output.name == other.name || build_text_starts(output.name, other.name + "/") || build_text_starts(other.name, output.name + "/")) {
+                return Err(script_diagnostic(e.script, 0, "conflicting output path `" + output.name + "`"))
+            }; j += 1
+        }; i += 1
+    }
+    let degrees = Vec[i64].new(); defer degrees.destroy(); let ready = Vec[i64].new(); defer ready.destroy()
+    let consumers = Vec[Vec[i64]].new(); defer { let mut k = 0; while k < consumers.len() { consumers.index_get(k).destroy(); k += 1 }; consumers.destroy() }
+    let writers = Vec[bool].new(); defer writers.destroy(); i = 0
+    while i < e.result.steps.len() { consumers.push(Vec[i64].new()); writers.push(e.result.steps.index_get(i).kind == "update-source"); i += 1 }
+    i = 0; while i < e.result.steps.len() {
+        let step = e.result.steps.index_get(i); degrees.push(step.dependencies.len())
+        if step.dependencies.is_empty() { ready.push(i) }; let mut j = 0
+        while j < step.dependencies.len() { consumers.index_get(step.dependencies.index_get(j)).push(i); j += 1 }
+        j = 0; while j < step.inputs.len() {
+            let input = step.inputs.index_get(j); let mut k = 0; let mut owner = false
+            while k < outputs.len() {
+                try script_charge(e, 0, 1); let output = outputs.index_get(k)
+                if input.producer >= 0 {
+                    if input.path == output.name && input.producer == output.step { owner = true }
+                } else if (input.path == output.name && e.result.steps.index_get(output.step).kind != "update-source") ||
+                    build_text_starts(input.path, output.name + "/") || build_text_starts(output.name, input.path + "/") {
+                    return Err(script_diagnostic(e.script, 0, "static input overlaps a generated output `" + input.path + "`"))
+                }; k += 1
+            }
+            if input.producer >= 0 && !owner { return Err(script_diagnostic(e.script, 0, "undeclared LazyPath output `" + input.path + "`")) }; j += 1
+        }; i += 1
+    }
+    let mut cursor = 0; while cursor < ready.len() {
+        try script_charge(e, 0, 1); let producer = ready.index_get(cursor); let step = e.result.steps.index_get(producer)
+        if writers.index_get(producer) && (step.kind == "install" || step.kind == "test" || step.name == "test" || step.name == "install") {
+            return Err(script_diagnostic(e.script, 0, "step cannot depend on UpdateSourceFiles source writer"))
+        }
+        let dependents = consumers.index_get(producer); let mut j = 0
+        while j < dependents.len() {
+            try script_charge(e, 0, 1); let consumer = dependents.index_get(j)
+            if writers.index_get(producer) { writers.set(consumer, true) }
+            degrees.set(consumer, degrees.index_get(consumer) - 1); if degrees.index_get(consumer) == 0 { ready.push(consumer) }; j += 1
+        }; cursor += 1
+    }
+    if ready.len() != e.result.steps.len() { return Err(script_diagnostic(e.script, 0, "Step DAG cycle")) }; return Ok(void)
+}
+// Both triples are explicit so cross compilation and cache behavior never
+// depend on the machine executing the evaluator. flags and manifest are borrowed.
+pub fn build_script_evaluate(script: BuildScript, manifest: BuildManifest, target: String, host: String, flags: Vec[ManifestEntry]) -> Result[BuildScriptResult, String] {
+    return build_script_evaluate_mode(script, manifest, target, host, flags,
+        build_text_ends(script.file, ".kova"), "")
+}
+
+fn build_script_evaluate_mode(script: BuildScript, manifest: BuildManifest, target: String, host: String,
+    flags: Vec[ManifestEntry], modern: bool, implicit_entry: String) -> Result[BuildScriptResult, String] {
+    try build_script_validate(script)
+    let triple = build_target_parse(target) catch error { return Err(script_diagnostic(script, 0, error)) }
+    let host_triple = build_target_parse(host) catch error { return Err(script_diagnostic(script, 0, error)) }
+    let result = BuildScriptResult { values: Vec[ScriptValue].new(), steps: Vec[ScriptStep].new(), options: build_options_new(),
+        option_sets: Vec[BuildOptions].new(), targets: Vec[ScriptTarget].new(), default_target: -1, entry_step: -1, entry_source: "" }
+    let mut success = false; defer { if !success { build_script_result_destroy(result) } }
+    let state = Vec[i64].new(); defer state.destroy()
+    // work, scope, legacy, explicit default, first compile, entry, installed exe/lib
+    state.push(0); state.push(0); state.push(0); state.push(-1); state.push(-1); state.push(-1); state.push(0); state.push(0)
+    let bindings = Vec[ScriptBinding].new(); defer bindings.destroy()
+    let e = ScriptEvaluator { script: script, manifest: manifest, target: triple.arch + "-" + triple.os + "-" + triple.abi,
+        host: host_triple.arch + "-" + host_triple.os + "-" + host_triple.abi, flags: flags, result: result, bindings: bindings, state: state,
+        cache: if modern { ".kova-cache" } else { ".keel-cache" },
+        output: if modern { "kova-out" } else { "keel-out" },
+        extension: if modern { ".kova" } else { ".keel" } }
+    let mut i = 0; let mut entry = -1
+    while i < script.declarations.len() {
+        let id = script.declarations.index_get(i); if script.nodes.index_get(id).kind == "fn" { entry = id }; i += 1
+    }
+    let function = script.nodes.index_get(entry); let param = script.nodes.index_get(function.children.index_get(0))
+    if param.extra == "i64" { state.set(2, 1) }
+    bindings.push(ScriptBinding { name: param.text, value: script_value(e, "builder", "", 0), mutable: false, scope: 0 })
+    let _value = try script_eval(e, function.children.index_get(1), 0); i = 0
+    while i < flags.len() {
+        if build_option_find(result.options, flags.index_get(i).name) < 0 { return Err(script_diagnostic(script, 0, "unknown build option `-D" + flags.index_get(i).name + "`")) }; i += 1
+    }
+    if state.index_get(2) == 1 && result.steps.is_empty() {
+        let root = if implicit_entry != "" { implicit_entry } else { "src/main" + e.extension }
+        let source = result.values.index_get(script_value(e, "path", root, -1))
+        let id = script_compile(e, "exe", manifest.name, source, e.target, "", false)
+        let path = result.values.index_get(script_value(e, "path", result.steps.index_get(id).output, id)); let _install = script_install(e, path, e.output + "/bin/" + manifest.name)
+    }
+    try script_graph_validate(e)
+    let mut output = result; output.default_target = state.index_get(3); output.entry_step = state.index_get(5)
+    if output.default_target == -1 {
+        i = 0; while i < result.targets.len() { let t = result.targets.index_get(i); if t.name == "install" { output.default_target = t.step }; i += 1 }
+        if output.default_target == -1 { output.default_target = if state.index_get(4) >= 0 { state.index_get(4) } else { output.entry_step } }
+    } else {
+        let active = Vec[i64].new(); defer active.destroy(); active.push(output.default_target); i = 0
+        while i < active.len() {
+            let deps = result.steps.index_get(active.index_get(i)).dependencies; let mut j = 0
+            while j < deps.len() { let dep = deps.index_get(j); let mut k = 0; let mut found = false
+                while k < active.len() { if active.index_get(k) == dep { found = true }; k += 1 }
+                if !found { active.push(dep) }; j += 1
+            }; i += 1
+        }
+        let mut found = false; i = 0
+        while i < active.len() { if active.index_get(i) == output.entry_step { found = true }; i += 1 }
+        if !found {
+            output.entry_step = -1; i = 0
+            while i < result.steps.len() {
+                let step = result.steps.index_get(i); let mut j = 0; let mut reachable = false
+                while j < active.len() { if active.index_get(j) == i { reachable = true }; j += 1 }
+                if output.entry_step == -1 && reachable && script_compile_kind(step.kind) { output.entry_step = i }; i += 1
+            }
+        }
+    }
+    if output.entry_step >= 0 { output.entry_source = result.steps.index_get(output.entry_step).root }
+    success = true; return Ok(output)
+}

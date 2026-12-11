@@ -1,0 +1,218 @@
+import std.process.{Cmd}
+
+// Run through the public test command; the two generated programs keep the
+// concat-only artifact separate from the compiler/host integration harness.
+@test("v0.4.2 concat, host strings and snapshot let-else")
+fn syntax_v042_concat_let_else() {
+    let command = Cmd.new("python3") catch { assert(false); return }
+    let status = command.arg("-c").arg("from pathlib import Path\np = Path('tests/stage1_conformance/syntax_v042_concat_let_else_test.kova')\nexec(p.read_text().split('// PYTHON HARNESS\\n/*\\n', 1)[1].split('\\n*/', 1)[0])\n").status() catch { assert(false); return }
+    assert_eq(status, 0)
+}
+
+// PYTHON HARNESS
+/*
+from pathlib import Path
+import json
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import tempfile
+
+repo = Path.cwd()
+sys.path.insert(0, str(repo / "tests/migrated_l3"))
+from compiler_sidecar import stage_shared_bridge
+
+configured = next((os.environ[key] for key in
+                   ('KEEL_BIN', 'KOVAR_BIN', 'KOVA_BIN', 'KOVA')
+                   if os.environ.get(key)), None)
+host = {'Darwin': 'macos', 'Linux': 'linux', 'Windows': 'windows'}[platform.system()]
+directories = [repo / 'build'] + sorted((repo / 'build').glob('*'),
+    key=lambda p: (not p.name.startswith(host + '-'), not p.name.endswith('-release'), p.name))
+name = 'kova.exe' if os.name == 'nt' else 'kova'
+candidates = [Path(shutil.which(configured) or configured)] if configured else [p / name for p in directories]
+compiler = next(p.resolve() for p in candidates if p.is_file() and os.access(p, os.X_OK))
+text = (repo / 'tests/stage1_conformance/syntax_v042_concat_let_else_test.kova').read_text()
+
+def section(name):
+    return text.split('// ' + name + '\n/*\n', 1)[1].split('\n*/', 1)[0]
+
+with tempfile.TemporaryDirectory(prefix='syntax-v042-') as directory:
+    root = Path(directory)
+    env = {**os.environ, 'KEEL_FRONTEND_CACHE': '1',
+           'KEEL_BACKEND_RSP': os.environ.get('KEEL_BACKEND_RSP', str(compiler.parent / 'keel_backend_libs.rsp')),
+           'KEEL_CACHE_DIR': str(root / 'cache'), 'KEEL_LOCAL_CACHE_DIR': str(root / 'local'),
+           'KEEL_GLOBAL_CACHE_DIR': str(root / 'global')}
+    def run(args, timeout=120):
+        result = subprocess.run(list(map(str, args)), cwd=repo, env=env,
+                                capture_output=True, text=True, timeout=timeout)
+        assert result.returncode == 0, (args, result.returncode, result.stdout, result.stderr)
+        return result
+
+    concat = root / 'concat.kova'
+    concat.write_text(section('CONCAT PROGRAM'))
+    # Inspect both emitted KIR and real native artifacts at O0 and O2.
+    nm = shutil.which('llvm-nm') or shutil.which('nm')
+    assert nm, 'nm is required to check concat runtime dependencies'
+    for opt in (0, 2):
+        output = root / ('concat-' + str(opt))
+        obj = output.with_suffix('.o')
+        kir = output.with_suffix('.kir')
+        run([compiler, 'build', concat, '-o', output, '--self-link', '--opt=' + str(opt),
+             '--keep-obj=' + str(obj), '--emit-kir=' + str(kir)])
+        run([output])
+        assert 'keel_typed_buf_' not in kir.read_text(), kir
+        for artifact in (obj, output):
+            symbols = run([nm, artifact]).stdout
+            typed = [line for line in symbols.splitlines() if 'keel_typed_buf_' in line]
+            assert not typed, (artifact, typed)
+
+    # Replace only main, retaining the complete internal compiler graph.
+    shutil.copytree(repo / 'compiler', root / 'stage1')
+    for tree in ('std', 'runtime', 'x', 'core'):
+        shutil.copytree(repo / tree, root / tree)
+    entry = root / 'stage1/kova_s1.kova'
+    prefix, marker, _ = entry.read_text().partition('\nfn main() -> i64 {')
+    assert marker
+    entry.write_text(prefix + '\n' + section('HOST PROGRAM'))
+    harness = root / 'host-harness'
+    env.update(KEEL_INSTALLED_ROOT=str(root), KEEL_STD_DIR=str(root / 'std'))
+    run([compiler, 'build', entry, '-o', harness, '--self-link', '--opt=0'], timeout=300)
+    stage_shared_bridge(compiler, harness)
+    project = root / 'project'
+    (project / 'src').mkdir(parents=True)
+    (project / 'mod.kova').write_text('.{ name: "snapshot_guard", }\n')
+    fixture = project / 'src/main.kova'
+    fixture.write_text(section('SNAPSHOT PROGRAM'))
+    result = run([harness, project, fixture])
+    snapshots = [json.loads(line) for line in result.stdout.splitlines()]
+    assert len(snapshots) == 4, result.stdout
+    for flags, snapshot in enumerate(snapshots):
+        assert not snapshot['diagnostics'], snapshot['diagnostics']
+        assert snapshot['schema_version'] == 2, snapshot
+        if flags < 2:
+            refs = [ref for ref in snapshot['references'] if ref['name'] == 'payload']
+            assert len(refs) == 2, refs
+            assert all(ref['target_kind'] == 'local' and ref['type'] == 'i64' for ref in refs), refs
+            expected = {fixture.read_text().index('payload'), fixture.read_text().index('payload', fixture.read_text().index('fn failed'))}
+            assert {ref['target_offset'] for ref in refs} == expected, refs
+        else:
+            assert snapshot['check_only'] is True, snapshot
+    run([compiler, 'run', fixture, '--self-link', '--opt=0'])
+    print('v0.4.2 concat, host strings and snapshot let-else PASS')
+*/
+
+// CONCAT PROGRAM
+/*
+extern "c" fn keel_buf_new() -> i64
+extern "c" fn keel_buf_push_byte(buffer: i64, byte: i64)
+extern "c" fn keel_buf_as_str(buffer: i64) -> String
+extern "c" fn keel_buf_free(buffer: i64)
+
+fn piece(order: i64, byte: i64, text: String) -> String {
+    unsafe { keel_buf_push_byte(order, byte) }
+    return text
+}
+
+fn concat(a: String, b: String, c: String, d: String) -> String { return a + b + c + d }
+
+fn early(value: Option[String]) -> String {
+    return "prefix" + (value ?? { return "fallback" }) + "suffix"
+}
+
+fn many(value: String) -> String {
+    return value + value + value + value + value + value + value + value + value + value + value + value + value + value + value + value
+}
+
+fn main() {
+    assert_eq(concat("", "", "", ""), "")
+    assert_eq(concat("012345678901234567890", "1", "2", ""), "01234567890123456789012")
+    assert_eq(concat("012345678901234567890", "1", "2", "3"), "012345678901234567890123")
+    assert_eq(concat("012345678901234567890123", "分段", "\0", "🙂tail"), "012345678901234567890123分段\0🙂tail")
+    assert_eq(concat("a\0", "b\0", "c", ""), "a\0b\0c")
+    let order = unsafe { keel_buf_new() }
+    assert(order != 0)
+    let value = piece(order, 49, "012345678901234567890123") + piece(order, 50, "b") + piece(order, 51, "c") + piece(order, 52, "d")
+    assert_eq(value, "012345678901234567890123bcd")
+    assert_eq(unsafe { keel_buf_as_str(order) }, "1234")
+    unsafe { keel_buf_free(order) }
+    let mut value = "abcdefghijklmnopqrstuvwx"
+    value += value + value
+    assert_eq(value, "abcdefghijklmnopqrstuvwxabcdefghijklmnopqrstuvwxabcdefghijklmnopqrstuvwx")
+    assert_eq(many("0123456789012345678901234567890123456789012345678901234567890123").len(), 1024)
+    assert_eq(early(None), "fallback")
+    assert_eq(early(Some("middle")), "prefixmiddlesuffix")
+}
+*/
+
+// HOST PROGRAM
+/*
+fn host_results(frontend: Option[HfcScope]) {
+    // Retain results across calls, including nested input/output and same-size hashes.
+    let a = unsafe { host_frontend_digest("a") }
+    let b = unsafe { host_frontend_digest("b") }
+    assert(a != b)
+    assert_eq(a + ":" + b, unsafe { host_frontend_digest("a") } + ":" + unsafe { host_frontend_digest("b") })
+    let nested = unsafe { host_frontend_digest(a) }
+    assert(nested != a)
+    assert_eq(a, unsafe { host_frontend_digest("a") })
+    let sha = unsafe { host_content_sha256("a") }
+    let other = unsafe { host_content_sha256("b") }
+    assert_eq(sha, "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb")
+    assert(sha != other)
+
+    let project = host_resolve_project(unsafe { keel_argv(1) }, "build", "", 0, 0, 0, "") catch {
+        assert_msg(false, "cannot open frontend cache fixture")
+        return
+    }
+    assert_eq(unsafe { host_frontend_begin(frontend, project, "concat-regression") }, 1)
+    let zero = unsafe { host_frontend_stat(frontend, "invalidations") }
+    unsafe { host_frontend_disable_patch(frontend) }
+    let one = unsafe { host_frontend_stat(frontend, "invalidations") }
+    assert_eq(zero, "0")
+    assert_eq(one, "1")
+    assert_eq(unsafe { host_frontend_stat(frontend, "invalidations") } + ":" + unsafe { host_frontend_stat(frontend, "whole_hits") } + ":" + unsafe { host_frontend_stat(frontend, "unknown") }, "1:0:0")
+    let mut i = 1
+    while i < 12 { unsafe { host_frontend_disable_patch(frontend) }; i += 1 }
+    assert_eq(unsafe { host_frontend_stat(frontend, "invalidations") }, "12")
+    assert_eq(zero + ":" + one, "0:1")
+    unsafe { host_frontend_end(frontend) }
+    assert_eq(unsafe { host_frontend_stat(frontend, "invalidations") }, "0")
+    unsafe { host_close_project(project) }
+}
+
+fn main() -> i64 {
+    let arena = ArenaMgr.create(9223372036854775807)
+    defer arena.destroy()
+    return with (mem: arena) {
+        stage1_frontend(|scope: HfcScope| {
+            host_results(Some(scope))
+            for flags in 0..4 {
+                println(stage1_analyze_snapshot(unsafe { keel_argv(2) }, 0, flags))
+            }
+            return 0
+        })
+    }
+}
+*/
+
+// SNAPSHOT PROGRAM
+/*
+fn guarded(value: Option[i64]) -> i64 {
+    let Some(payload) = value else { return -1 }
+    return payload + 1
+}
+
+fn failed(value: Result[i64, i64]) -> i64 {
+    let Ok(payload) = value else { return -2 }
+    return payload + 2
+}
+
+fn main() {
+    assert_eq(guarded(Some(41)), 42)
+    assert_eq(guarded(None), -1)
+    assert_eq(failed(Ok(40)), 42)
+    assert_eq(failed(Err(9)), -2)
+}
+*/

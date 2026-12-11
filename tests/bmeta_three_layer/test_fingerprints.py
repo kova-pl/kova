@@ -38,7 +38,7 @@ fn helper(number: i64) -> i64 {
 class Fingerprints(unittest.TestCase):
     def emit(self, storage="i64", increment="1", source_text=SOURCE, dependencies=None):
         with tempfile.TemporaryDirectory() as directory:
-            source = Path(directory, "api.keel")
+            source = Path(directory, "api.kova")
             source.write_text(source_text.replace("STORAGE", storage).replace("INCREMENT", increment))
             for name, contents in (dependencies or {}).items():
                 Path(directory, name).write_text(contents.replace("STORAGE", storage))
@@ -106,7 +106,7 @@ class Fingerprints(unittest.TestCase):
         self.assertEqual(old, new)
 
     def test_imported_payload_layout_changes_l3_for_by_value_exports(self):
-        dependencies = {"payload.keel": """\
+        dependencies = {"payload.kova": """\
 package payload
 pub struct Payload { storage: STORAGE }
 pub enum Envelope { Item(Payload) }
@@ -132,7 +132,7 @@ import payload.{Payload}
 pub enum Event { Item(*const Payload) }
 pub fn accept(_item: *const Payload) {}
 """
-        dependencies = {"payload.keel": "package payload\npub struct Payload { storage: STORAGE }\n"}
+        dependencies = {"payload.kova": "package payload\npub struct Payload { storage: STORAGE }\n"}
         old = self.emit(storage="u8", source_text=source, dependencies=dependencies)["bmeta_layers"]
         new = self.emit(storage="i64", source_text=source, dependencies=dependencies)["bmeta_layers"]
         self.assertEqual(old, new)
@@ -171,8 +171,8 @@ pub fn generic[T](value: T) -> T {
         with tempfile.TemporaryDirectory() as directory:
             project = Path(directory, "project")
             (project / "src").mkdir(parents=True)
-            (project / "keel.mod").write_text('{name: "upstream", version: "0.1.0", paths: ["src"]}\n')
-            (project / "src" / "main.keel").write_text(source_text + "\nfn main() -> i64 { return generic(0) }\n")
+            (project / "mod.kova").write_text('{name: "upstream", version: "0.1.0", paths: ["src"]}\n')
+            (project / "src" / "main.kova").write_text(source_text + "\nfn main() -> i64 { return generic(0) }\n")
             cache = Path(directory, "cache")
             result = subprocess.run(
                 [COMPILER, "build", project, "--emit-obj", "-o", Path(directory, "main.o")],

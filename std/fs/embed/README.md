@@ -4,7 +4,7 @@
 [Kova](https://github.com/kova-pl/kova) over an immutable, path-sorted
 collection of embedded files and directories. It never touches the host
 filesystem and never returns mutable access to asset storage. The checked-in
-bridge source uses `.keel`; the intended Kova source name is `embed.kova`.
+bridge source uses `.kova`; the intended Kova source name is `embed.kova`.
 
 ## Construction
 

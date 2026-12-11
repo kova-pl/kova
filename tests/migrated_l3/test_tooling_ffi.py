@@ -94,15 +94,15 @@ class ToolingFFI(unittest.TestCase):
             r"^kova \d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)? \(stage1 self-hosted\)$",
         )
         project = self.root / "cli_project"
-        self.write("cli_project/keel.mod", """{
+        self.write("cli_project/mod.kova", """{
     name: "cli_project",
     version: "0.2.0",
     keel: "0.2.0",
-    paths: ["src", "keel.mod"],
+    paths: ["src", "mod.kova"],
     capabilities: [],
 }
 """)
-        self.write("cli_project/src/main.keel", """//! Probe package.
+        self.write("cli_project/src/main.kova", """//! Probe package.
 //!
 //! ```keel
 //! assert_eq(2 + 1, 3)
@@ -121,7 +121,7 @@ fn main() -> i64 {
         self.check("tidy", "--check", project)
         self.check("tidy", project)
         unformatted = "@pure pub fn twice(value:i64)->i64{value*2}\n"
-        source = self.write("cli_project/src/fmt_v02.keel", unformatted)
+        source = self.write("cli_project/src/fmt_v02.kova", unformatted)
         self.check("fmt", "--check", source, status=1)
         self.assertEqual(self.check("fmt", "--stdin", input=unformatted),
                          "@pure\npub fn twice(value: i64) -> i64 { value * 2 }\n")
@@ -155,7 +155,7 @@ fn main() -> i64 {
         self.assertIn("passed, 0 failed", self.check("check", "./...", cwd=project))
 
     def test_semantic_snapshot_and_artifacts(self):
-        source = self.write("analysis.keel", """package analysis
+        source = self.write("analysis.kova", """package analysis
 /// A documented C export.
 @export(symbol: "double_value")
 pub fn twice(value: i64) -> i64 { return value * 2 }
@@ -182,7 +182,7 @@ pub trait Contract { type Item }
             ("analysis.Contract.Item", {"kind": "type"}),
         ):
             self.assertEqual({key: symbols[name][key] for key in expected}, expected, name)
-        warnings = self.write("warning.keel", """@deprecated(since: "0.1")
+        warnings = self.write("warning.kova", """@deprecated(since: "0.1")
 fn legacy() -> i64 { 1 }
 fn use_legacy() -> i64 { legacy() }
 """)
@@ -196,13 +196,13 @@ fn use_legacy() -> i64 { legacy() }
         for declaration in ("int64_t double_value(int64_t value);", "uint64_t lanes[2][3];",
                             "void *data;", "const Packet *read_packet(const Packet *packet);"):
             self.assertIn(declaration, declarations)
-        bindings = self.root / "bindings.keel"
+        bindings = self.root / "bindings.kova"
         self.check("bindgen", header, "-o", bindings)
         self.check("check", bindings)
         self.assertIn("@double_value", self.check("check", source, "--emit-llvm", "-O3"))
         json.loads(self.check("check", source, "--emit-mgr-graph=json"))
 
-        string_index = self.write("string_index.keel", """extern "c" fn keel_str_byte_len(text: String) -> i64
+        string_index = self.write("string_index.kova", """extern "c" fn keel_str_byte_len(text: String) -> i64
 fn sum_bytes(text: String) -> i64 {
     let length = unsafe { keel_str_byte_len(text) }
     let mut sum = 0
@@ -220,7 +220,7 @@ fn main() -> i64 { return sum_bytes("abc") }
 
     @unittest.skipUnless(os.name == "nt", "requires a native COFF link")
     def test_coff_o0_inspection_retains_unused_functions(self):
-        source = self.write("coff_dead.keel", """extern "C" fn optional_library_function() -> i64
+        source = self.write("coff_dead.kova", """extern "C" fn optional_library_function() -> i64
 fn unused() -> i64 { return unsafe { optional_library_function() } }
 fn main() -> i64 { return 0 }
 """)
@@ -246,7 +246,7 @@ fn main() -> i64 { return 0 }
         return names
 
     def test_shared_c_abi(self):
-        source = FIXTURES / "c_abi_shared_lib.keel"
+        source = FIXTURES / "c_abi_shared_lib.kova"
         library = self.root / shared_library_name("keel_demo")
         header = self.root / "keel_demo.h"
         self.check("build", "--shared", "--verify-llvm", source, "-o", library,
@@ -272,7 +272,7 @@ fn main() -> i64 { return 0 }
         for name in exports:
             self.assertFalse(name.startswith(("keel_fn_", "keel_arena_", "keel_chunk_")), name)
 
-        with_main = self.write("shared_with_main.keel", """@export
+        with_main = self.write("shared_with_main.kova", """@export
 fn shared_value(value: i64) -> i64 { value + 1 }
 fn main() -> i64 { return 7 }
 """)
@@ -362,12 +362,12 @@ int main(int argc, char **argv) {
              "E0817"),
         ):
             with self.subTest(name=name):
-                source = self.write(name + ".keel", program)
+                source = self.write(name + ".kova", program)
                 self.assertIn(code, self.invoke("check", source, status=1).stderr)
 
     def test_native_libc_pointers(self):
         # Keep the allocation live through -O3 so the native run must link both libc calls.
-        source = self.write("native-libc.keel", """extern "c" fn strchr(s: String, byte: i32) -> *u8
+        source = self.write("native-libc.kova", """extern "c" fn strchr(s: String, byte: i32) -> *u8
 extern "c" fn malloc(size: usize) -> *mut i64
 extern "c" fn free(ptr: *mut void)
 @inline(.never)
@@ -436,7 +436,7 @@ bool ffi_release_verified(void) {
         result = subprocess.run(command, cwd=self.root, capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
 
-        source = self.write("native-pointer.keel", """extern "c" fn strchr(s: String, byte: i32) -> *u8
+        source = self.write("native-pointer.kova", """extern "c" fn strchr(s: String, byte: i32) -> *u8
 extern "c" fn ffi_allocate(size: usize) -> *mut i64
 extern "c" fn ffi_release(ptr: *mut void)
 extern "c" fn ffi_release_verified() -> bool
@@ -461,7 +461,7 @@ fn main() -> i64 {
                 self.check("run", source, optimization, f"--link-lib={object_file}")
 
     def test_extern_c_safety_and_metadata(self):
-        unsafe_calls = self.write("unsafe-calls.keel", """extern "c" fn external()
+        unsafe_calls = self.write("unsafe-calls.kova", """extern "c" fn external()
 extern "c" fn invalid(slice: []u8)
 fn direct() { external() }
 fn indirect() { let call = external; call() }
@@ -472,25 +472,25 @@ fn write(p: *i64) { unsafe { *p = 1 } }
         for fragment in ("E0223", "E0224", "E0226", "E0203", "function value requires"):
             self.assertIn(fragment, diagnostics)
 
-        module = self.write("native_module.keel", """package native_module
+        module = self.write("native_module.kova", """package native_module
 pub extern "c" fn imported_native(p: *mut void)
 """)
         metadata = self.check("check", module, "--emit-bmeta")
         self.assertIn('"extern_abi":"c"', metadata)
         module.unlink()
         self.write("native_module.bmeta", metadata)
-        consumer = self.write("native_consumer.keel", """import native_module
+        consumer = self.write("native_consumer.kova", """import native_module
 fn call(p: *mut void) { imported_native(p) }
 """)
         self.assertIn("E0224", self.check("check", consumer, "--format=json", status=1))
-        bundled = self.write("bootstrap-ffi.keel", "import std.cache\nimport std.math\nfn main() {}\n")
+        bundled = self.write("bootstrap-ffi.kova", "import std.cache\nimport std.math\nfn main() {}\n")
         self.check("check", bundled)
 
     def test_syntax_only(self):
-        unresolved = self.write("unresolved.keel", "fn main() -> Unknown { return missing().field + 1 }\n")
+        unresolved = self.write("unresolved.kova", "fn main() -> Unknown { return missing().field + 1 }\n")
         self.assertIn("(fn main", self.check("check", unresolved, "--syntax-only", "--dump-ast"))
         self.check("check", unresolved, status=1)
-        malformed = self.write("malformed.keel", "fn main() -> Unknown { return missing().field + }\n")
+        malformed = self.write("malformed.kova", "fn main() -> Unknown { return missing().field + }\n")
         output = self.check("check", malformed, "--syntax-only", "--format=json", status=1)
         diagnostic = json.loads(output)["diagnostics"][0]
         self.assertEqual(diagnostic["code"], "E0101")
@@ -501,9 +501,9 @@ fn call(p: *mut void) { imported_native(p) }
         support = self.root / "support"
         self.check("init", project)
         self.check("init", support, "--lib")
-        self.write("support/src/lib.keel", "package support\npub fn answer() -> i64 { return 42 }\n")
-        self.write("public project/keel.mod", '.{name: "public_project", deps: .{support: .{path: "../support"}}}')
-        self.write("public project/src/main.keel", """package public_project
+        self.write("support/src/lib.kova", "package support\npub fn answer() -> i64 { return 42 }\n")
+        self.write("public project/mod.kova", '.{name: "public_project", deps: .{support: .{path: "../support"}}}')
+        self.write("public project/src/main.kova", """package public_project
 import support
 extern "c" fn keel_argv(index: i64) -> String
 fn main() -> i64 {
@@ -513,12 +513,12 @@ fn main() -> i64 {
 }
 """)
         self.check("fetch", project)
-        self.assertTrue((project / "keel.lock").is_file())
+        self.assertTrue((project / "kova.lock").is_file())
         self.check("fetch", project, "--offline")
         self.check("check", project)
         self.check("build", project, "--release")
         binary = "public_project.exe" if os.name == "nt" else "public_project"
-        self.assertTrue((project / "keel-out/bin" / binary).is_file())
+        self.assertTrue((project / "kova-out/bin" / binary).is_file())
         argument = "literal space & apostrophe '"
         self.assertEqual(self.check("run", project, "-O0", "--", argument), argument + "\n")
         self.assertIn("[PASS] arithmetic", self.check("test", project, "-O3"))
@@ -540,21 +540,21 @@ fn main() -> i64 {
     def test_project_preflight_and_discovery(self):
         project = self.root / "my-project"
         self.check("init", project)
-        main_file = project / "src/main.keel"
+        main_file = project / "src/main.kova"
         main = main_file.read_bytes()
         self.assertIn(b"package my_project", main)
         self.invoke("init", project, status=None)
         self.assertEqual(main_file.read_bytes(), main)
-        occupied = self.write("occupied/tests/main_test.keel", "existing")
+        occupied = self.write("occupied/tests/main_test.kova", "existing")
         self.invoke("init", self.root / "occupied", status=None)
-        self.assertFalse((self.root / "occupied/keel.mod").exists())
+        self.assertFalse((self.root / "occupied/mod.kova").exists())
         self.assertEqual(occupied.read_bytes(), b"existing")
 
         self.check("build", project)
         binary = "my_project.exe" if os.name == "nt" else "my_project"
-        self.assertTrue((project / "keel-out/bin" / binary).is_file())
-        self.write("my-project/src/helper.keel", "package helper\npub fn answer() -> i64 { 42 }\n")
-        self.write("my-project/tests/extra_test.keel", 'import helper\n@test("extra")\nfn extra() -> void { assert_eq(answer(), 42) }\n')
+        self.assertTrue((project / "kova-out/bin" / binary).is_file())
+        self.write("my-project/src/helper.kova", "package helper\npub fn answer() -> i64 { 42 }\n")
+        self.write("my-project/tests/extra_test.kova", 'import helper\n@test("extra")\nfn extra() -> void { assert_eq(answer(), 42) }\n')
         kept_object = self.write("my-project/.kova_stage0.o", "keep object")
         kept_binary = self.write("my-project/.kova_run_bin", "keep binary")
         self.check("test", project)
@@ -562,11 +562,11 @@ fn main() -> i64 {
         self.check("test", cwd=project / "src")
         self.assertEqual(kept_object.read_bytes(), b"keep object")
         self.assertEqual(kept_binary.read_bytes(), b"keep binary")
-        self.write("my-project/tests/extra_test.keel", '@test("extra")\nfn extra() -> void { missing() }\n')
-        self.assertIn("extra_test.keel", self.invoke("test", cwd=project / "src", status=None).stderr)
+        self.write("my-project/tests/extra_test.kova", '@test("extra")\nfn extra() -> void { missing() }\n')
+        self.assertIn("extra_test.kova", self.invoke("test", cwd=project / "src", status=None).stderr)
 
     def test_lsp_overlay(self):
-        path = self.root / "unsaved file.keel"
+        path = self.root / "unsaved file.kova"
         document = {"uri": path.as_uri()}
         updated = "/// Returns the answer.\nfn answer()->i64{42}\nfn main()->i64{answer()}\n"
         session = (
@@ -607,14 +607,14 @@ fn main() -> i64 {
         markup = hover["result"]["contents"]["value"]
         self.assertIn("fn answer() -> i64", markup)
         self.assertIn("Returns the answer.", markup)
-        canonical = self.write("canonical.keel", updated)
+        canonical = self.write("canonical.kova", updated)
         self.check("fmt", canonical)
         edit, = formatted["result"]
         self.assertEqual(edit["newText"], canonical.read_text(encoding="utf-8"))
         self.assertEqual(stopped, {"jsonrpc": "2.0", "id": 4, "result": None})
 
     def test_lsp_open_unchanged_bundled_stdlib(self):
-        path = Path(__file__).resolve().parents[2] / "std" / "mem" / "mem.keel"
+        path = Path(__file__).resolve().parents[2] / "std" / "mem" / "mem.kova"
         text = path.read_bytes().decode("utf-8")
         document = {"uri": path.as_uri()}
         symbol = "__alloc_state"
@@ -647,7 +647,7 @@ fn main() -> i64 {
         self.assertEqual([d["code"] for d in changed["params"]["diagnostics"] if d["severity"] == 1], ["E0925"])
 
     def test_lsp_runtime_compat_imports(self):
-        document = {"uri": (self.root / "consumer.keel").as_uri()}
+        document = {"uri": (self.root / "consumer.kova").as_uri()}
         public_source = """import rt.atomic.{MemoryOrder, memory_order_code}
 import rt.obs.task_context as ctx
 fn main() -> void {
@@ -673,7 +673,7 @@ fn main() -> void {
         self.assertEqual([d["code"] for d in changed["params"]["diagnostics"] if d["severity"] == 1], ["E0925"])
 
     def test_optimization_options(self):
-        source = self.write("optimization.keel", """fn square(n: i64) -> i64 { return n * n }
+        source = self.write("optimization.kova", """fn square(n: i64) -> i64 { return n * n }
 fn main() -> i64 { return square(6) + 6 }
 """)
         binary = self.root / "optimization.exe"
@@ -698,7 +698,7 @@ fn main() -> i64 { return square(6) + 6 }
         # The successful libc/metadata/bundled-import contracts from the
         # Stage-0 FFI case are also exercised by the public Stage-1 cases above.
         # Stage-1 stops before layout validation if a function body fails.
-        source = self.write("ffi-errors.keel", """
+        source = self.write("ffi-errors.kova", """
 trait T { fn get(self) -> i64 }
 enum E { A }
 @repr(.c)
@@ -713,7 +713,7 @@ struct Bad {
         diagnostics = json.loads(output)["diagnostics"]
         self.assertTrue(any(d["code"] == "E0225" and d["line"] == 6 and d["col"] == 5
                             for d in diagnostics), diagnostics)
-        unsafe_source = self.write("ffi-unsafe.keel", """
+        unsafe_source = self.write("ffi-unsafe.kova", """
 extern "c" fn external() -> void
 extern "c" fn bad_signature(p: []u8) -> void
 fn direct() { external(); }
@@ -726,7 +726,7 @@ fn write(p: *i64) { unsafe { *p = 1; } }
             self.assertIn(fragment, output)
 
     def test_c_header_and_bindgen_round_trip(self):
-        source = self.write("abi.keel", """package abi
+        source = self.write("abi.kova", """package abi
 @repr(.c)
 pub struct Outer {
     inner: Inner
@@ -761,7 +761,7 @@ pub fn keel_only() -> void {}
         duplicate = self.root / "duplicate.h"
         self.check("emit-header", source, "-o", duplicate)
         self.assertEqual(duplicate.read_bytes(), header.read_bytes())
-        bindings = self.root / "generated.keel"
+        bindings = self.root / "generated.kova"
         self.check("bindgen", header, "-o", bindings)
         self.check("check", bindings)
         generated = bindings.read_text(encoding="utf-8")
@@ -779,7 +779,7 @@ float next(const Foo *foo);
         for fragment in ('pub extern "c" fn foo(a: i32, s: String) -> i64',
                          "fn bar(ptr: *mut void) -> void", "fn next(foo: *Foo) -> f32"):
             self.assertIn(fragment, external_bindings)
-        self.check("check", self.write("external.keel", external_bindings))
+        self.check("check", self.write("external.kova", external_bindings))
 
         invalid = self.write("bad.h", "union Value { int n; };\n")
         self.assertIn("bad.h:1:", self.invoke("bindgen", invalid, "-o", bindings, status=None).stderr)
@@ -823,7 +823,7 @@ fn private_check() -> i64 {
                 "    let _ignored = 9\n",
                 '    @allow(unused_variables, reason: "demo only") let ignored = 9\n',
             )
-        return self.write("tooling.keel", program)
+        return self.write("tooling.kova", program)
 
     def test_semantic_docs(self):
         source = self.semantic_tooling_source()
@@ -844,7 +844,7 @@ fn private_check() -> i64 {
         lint = self.check("lint", self.semantic_tooling_source(), "--format=json")
         for rule in ("unused_variables", "unused_mut", "deprecated", "must_use"):
             self.assertEqual(lint.count(f'"rule":"{rule}"'), 1, lint)
-        strict = self.write("strict.keel", """@forbid(deprecated)
+        strict = self.write("strict.kova", """@forbid(deprecated)
 @deny(must_use)
 package strict
 @deprecated(since: "0.1")
@@ -877,8 +877,8 @@ fn blank_reason() {
         self.assertEqual(symbols["tooling.legacy"]["type"], "fn(i64) -> i64")
         self.assertEqual(symbols["tooling.REQUEST"]["type"], "i64")
 
-        dependency = self.write("dependency.keel", "package dependency\n\nfn failed() -> i64 { missing }\n")
-        consumer = self.write("dependent.keel", "package dependent\nimport dependency\nfn entry() {}\n")
+        dependency = self.write("dependency.kova", "package dependency\n\nfn failed() -> i64 { missing }\n")
+        consumer = self.write("dependent.kova", "package dependent\nimport dependency\nfn entry() {}\n")
         errors = json.loads(self.check("inspect", consumer, status=1))["diagnostics"]
         self.assertTrue(any(
             d["code"] == "E0201" and self.root / d["file"] == dependency
@@ -890,7 +890,7 @@ fn blank_reason() {
         bootstrap = self.require_bootstrap()
         library = self.root / shared_library_name("keel_demo_stage0")
         header = self.root / "keel_demo_stage0.h"
-        self.check("build", "--shared", FIXTURES / "c_abi_shared_lib.keel",
+        self.check("build", "--shared", FIXTURES / "c_abi_shared_lib.kova",
                    "-o", library, "--emit-c-header", header, compiler=bootstrap)
         self.assertTrue(library.is_file(), library)
         self.assertTrue(header.is_file(), header)
@@ -914,8 +914,8 @@ fn blank_reason() {
 
     def test_c_header_omits_unused_imported_record(self):
         bootstrap = self.require_bootstrap()
-        self.write("c_dependency.keel", "@repr(.c)\npub struct DependencyOnly { value: u64 }\n")
-        source = self.write("unqualified.keel", "import c_dependency\n@repr(.c)\npub struct Local { n: u64 }\n")
+        self.write("c_dependency.kova", "@repr(.c)\npub struct DependencyOnly { value: u64 }\n")
+        source = self.write("unqualified.kova", "import c_dependency\n@repr(.c)\npub struct Local { n: u64 }\n")
         header = self.root / "unqualified.h"
         self.check("emit-header", source, "-o", header, compiler=bootstrap)
         declarations = header.read_text(encoding="utf-8")
@@ -939,7 +939,7 @@ fn blank_reason() {
         for rule in ("unused_variables", "unused_mut", "deprecated", "must_use"):
             self.assertEqual(lint.count(f'"rule":"{rule}"'), 1, lint)
 
-        strict = self.write("strict.keel", """@forbid(unused_mut)
+        strict = self.write("strict.kova", """@forbid(unused_mut)
 @deny(unused_variables)
 package strict
 fn check() -> i64 {
@@ -971,8 +971,8 @@ fn check() -> i64 {
         self.assertEqual(symbols["legacy"]["type"], "fn(i64) -> i64")
         self.assertEqual(payload["context_keys"], [])
 
-        dependency = self.write("dependency.keel", "package dependency\n\nfn failed() -> i64 { missing }\n")
-        consumer = self.write("dependent.keel", "package dependent\nimport dependency\nfn entry() {}\n")
+        dependency = self.write("dependency.kova", "package dependency\n\nfn failed() -> i64 { missing }\n")
+        consumer = self.write("dependent.kova", "package dependent\nimport dependency\nfn entry() {}\n")
         output = self.check("inspect", consumer, status=1, compiler=bootstrap)
         errors = json.loads(output)["payload"]["diagnostics"]
         self.assertTrue(any(

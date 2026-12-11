@@ -21,7 +21,7 @@ def test_module_hints(kova, monkeypatch, guess, module):
         std = kova.directory / "std"
         std.mkdir()
         monkeypatch.setenv("KOVA_STD_DIR", str(std))
-    source = kova.source("discovery.keel", f"import std.{guess}\nfn main() -> i64 {{ return 0 }}\n")
+    source = kova.source("discovery.kova", f"import std.{guess}\nfn main() -> i64 {{ return 0 }}\n")
     assert_agent(kova, source, "E0151", f"cannot resolve imported module `std.{guess}`", f"Try `std.{module}`")
 
 
@@ -40,7 +40,7 @@ def assert_agent(kova, source, code, message, hint):
 
 
 def test_static_method_hints(kova):
-    source = kova.source("discovery.keel", """import std.task.{TaskMgr}
+    source = kova.source("discovery.kova", """import std.task.{TaskMgr}
 fn main() -> i64 { let _ = TaskMgr.create(2); return 0 }
 """)
     assert_agent(kova, source, "E0201", "unknown method `create` on TaskMgr",
@@ -48,7 +48,7 @@ fn main() -> i64 { let _ = TaskMgr.create(2); return 0 }
 
 
 def test_private_literal_hints(kova):
-    source = kova.source("discovery.keel", """import std.task.{TaskMgr}
+    source = kova.source("discovery.kova", """import std.task.{TaskMgr}
 fn main() -> i64 { let _ = TaskMgr { handle: 0 }; return 0 }
 """)
     assert_agent(kova, source, "E0212", "cannot construct struct `TaskMgr` with private field `handle` outside package `std.task`",
@@ -56,7 +56,7 @@ fn main() -> i64 { let _ = TaskMgr { handle: 0 }; return 0 }
 
 
 def test_generic_instance_hints(kova):
-    source = kova.source("discovery.keel", """pub struct Sample[T] {
+    source = kova.source("discovery.kova", """pub struct Sample[T] {
     pub ready: T,
 }
 impl[T] Sample[T] {
@@ -74,7 +74,7 @@ fn main() -> i64 {
 
 
 def test_error_receiver_does_not_cascade(kova):
-    source = kova.source("discovery.keel", "fn main() -> i64 { return missing.again().once_more() }\n")
+    source = kova.source("discovery.kova", "fn main() -> i64 { return missing.again().once_more() }\n")
     records, summary = ndjson(kova.run("check", "--format=agent", source, status=1))
     assert summary["total_errors"] == 1
     assert [(d["code"], d["msg"]) for d in records] == [("E0201", "undefined variable `missing`")]

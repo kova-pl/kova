@@ -1,0 +1,596 @@
+//! Direct little-endian PE/COFF x86_64 relocatable (`.obj`) writer (KOV-1467).
+//! Parallel to `elf64_direct_writer.kova`: accepts ELF-neutral symbol/relocation
+//! descriptors from `direct_x86_64`, translates relocations to `IMAGE_REL_AMD64_*`
+//! with inline COFF addend patching, remaps `.rodata` -> `.rdata`, emits deterministic
+//! `/Brepro` headers (`TimeDateStamp = 0`), and optionally generates `.pdata`/`.xdata`
+//! Windows x64 SEH unwind tables for every emitted function.
+//!
+//! Input buffers and vectors are borrowed and never mutated. The caller destroys
+//! the returned object buffer.
+
+package stage1.opt.coff_x86_64_writer
+
+import stage1.opt.elf64_direct_writer.{
+    ELF_ALLOC, ELF_FUNC, ELF_OBJECT, ELF_WRITE, ElfError, ElfExtraSection,
+    ElfRelocation, ElfSymbol, R_X86_64_64, R_X86_64_PC32, R_X86_64_PLT32,
+    binary_buffer, binary_cstring, binary_le, binary_name_valid,
+    binary_patch_le, binary_zeroes,
+}
+import std.bytes.{ByteBuffer}
+import std.collections.{HashMap, Vec}
+import std.text.{byte_at}
+
+pub const IMAGE_FILE_MACHINE_AMD64: u64 = 0x8664
+
+pub const IMAGE_REL_AMD64_ADDR64: u16 = 0x0001
+pub const IMAGE_REL_AMD64_ADDR32NB: u16 = 0x0003
+pub const IMAGE_REL_AMD64_REL32: u16 = 0x0004
+
+pub const IMAGE_SCN_CNT_CODE: u64 = 0x00000020
+pub const IMAGE_SCN_CNT_INITIALIZED_DATA: u64 = 0x00000040
+pub const IMAGE_SCN_LNK_NRELOC_OVFL: u64 = 0x01000000
+pub const IMAGE_SCN_ALIGN_4BYTES: u64 = 0x00300000
+pub const IMAGE_SCN_ALIGN_8BYTES: u64 = 0x00400000
+pub const IMAGE_SCN_ALIGN_16BYTES: u64 = 0x00500000
+pub const IMAGE_SCN_MEM_EXECUTE: u64 = 0x20000000
+pub const IMAGE_SCN_MEM_READ: u64 = 0x40000000
+pub const IMAGE_SCN_MEM_WRITE: u64 = 0x80000000
+
+const IMAGE_SYM_CLASS_EXTERNAL: u64 = 2
+const IMAGE_SYM_CLASS_STATIC: u64 = 3
+const IMAGE_SYM_DTYPE_FUNCTION: u64 = 0x20
+
+const COFF_HEADER_SIZE: i64 = 20
+const COFF_SECTION_HEADER_SIZE: i64 = 40
+const COFF_RELOC_SIZE: i64 = 10
+const COFF_SYMBOL_SIZE: i64 = 18
+
+pub struct CoffUnwindFn {
+    pub begin_offset: i64,
+    pub end_offset: i64,
+}
+
+struct CoffRelocEntry {
+    offset: i64,
+    target: String,
+    coff_type: u16,
+    inline_width: i64,
+    inline_addend: i64,
+}
+
+struct CoffSection {
+    name: String,
+    characteristics: u64,
+    data: ByteBuffer,
+    relocs: Vec[CoffRelocEntry],
+    raw_offset: i64,
+    reloc_offset: i64,
+}
+
+fn coff_map_section_name(name: String) -> String {
+    if name == ".rodata" { return ".rdata" }
+    return name
+}
+
+fn coff_align_flag(alignment: i64) -> u64 {
+    if alignment >= 16 { return IMAGE_SCN_ALIGN_16BYTES }
+    if alignment >= 8 { return IMAGE_SCN_ALIGN_8BYTES }
+    if alignment >= 4 { return IMAGE_SCN_ALIGN_4BYTES }
+    return 0x00100000 // IMAGE_SCN_ALIGN_1BYTES
+}
+
+fn coff_append_string(strtab: ByteBuffer, name: String) -> Result[u64, ElfError] {
+    if strtab.len() > 4294967295 - name.len - 1 { return Err(ElfError.TooLarge) }
+    let offset = builtin.lossy_to[u64](strtab.len())
+    try binary_cstring(strtab, name)
+    return Ok(offset)
+}
+
+fn coff_digit_str(d: u64) -> String {
+    if d == 0 { return "0" }
+    if d == 1 { return "1" }
+    if d == 2 { return "2" }
+    if d == 3 { return "3" }
+    if d == 4 { return "4" }
+    if d == 5 { return "5" }
+    if d == 6 { return "6" }
+    if d == 7 { return "7" }
+    if d == 8 { return "8" }
+    return "9"
+}
+
+fn coff_u64_decimal(v: u64) -> String {
+    if v == 0 { return "0" }
+    let digits = Vec[u64].new()
+    defer digits.destroy()
+    let mut n = v
+    while n > 0 {
+        digits.push(n % 10)
+        n = n / 10
+    }
+    let mut out = ""
+    let mut i = digits.len() - 1
+    while i >= 0 {
+        out = out + coff_digit_str(digits.index_get(i))
+        i -= 1
+    }
+    return out
+}
+
+fn coff_write_name_field(out: ByteBuffer, at: i64, name: String, strtab: ByteBuffer, for_section: bool) -> Result[void, ElfError] {
+    if name.len <= 8 {
+        let mut i = 0
+        while i < name.len {
+            let b = builtin.lossy_to[u64](byte_at(name, i))
+            binary_patch_le(out, at + i, b, 1)
+            i += 1
+        }
+        return Ok(void)
+    }
+    let off = try coff_append_string(strtab, name)
+    if for_section {
+        // Section header long names use "/<decimal>" (max 7 digits).
+        let text = "/" + coff_u64_decimal(off)
+        if text.len > 8 { return Err(ElfError.TooLarge) }
+        let mut i = 0
+        while i < text.len {
+            binary_patch_le(out, at + i, builtin.lossy_to[u64](byte_at(text, i)), 1)
+            i += 1
+        }
+        return Ok(void)
+    }
+    // Symbol long names use 4 zero bytes followed by u32 string table offset.
+    binary_patch_le(out, at, 0, 4)
+    binary_patch_le(out, at + 4, off, 4)
+    return Ok(void)
+}
+
+fn coff_append_symbol(
+    symtab: ByteBuffer,
+    strtab: ByteBuffer,
+    name: String,
+    value: u64,
+    section_number: u64,
+    sym_type: u64,
+    storage_class: u64,
+    num_aux: u64,
+) -> Result[u64, ElfError] {
+    let idx = builtin.lossy_to[u64](symtab.len() / COFF_SYMBOL_SIZE)
+    if idx >= 4294967294 { return Err(ElfError.TooLarge) }
+    let at = symtab.len()
+    try binary_zeroes(symtab, COFF_SYMBOL_SIZE)
+    try coff_write_name_field(symtab, at, name, strtab, false)
+    binary_patch_le(symtab, at + 8, value, 4)
+    binary_patch_le(symtab, at + 12, section_number, 2)
+    binary_patch_le(symtab, at + 14, sym_type, 2)
+    binary_patch_le(symtab, at + 16, storage_class, 1)
+    binary_patch_le(symtab, at + 17, num_aux, 1)
+    return Ok(idx)
+}
+
+fn coff_append_section_aux(symtab: ByteBuffer, sec_len: i64, reloc_count: i64) -> Result[void, ElfError] {
+    let at = symtab.len()
+    try binary_zeroes(symtab, COFF_SYMBOL_SIZE)
+    binary_patch_le(symtab, at, builtin.lossy_to[u64](sec_len), 4)
+    let clamped_relocs: u64 = if reloc_count > 65535 { 65535 } else { builtin.lossy_to[u64](reloc_count) }
+    binary_patch_le(symtab, at + 4, clamped_relocs, 2)
+    return Ok(void)
+}
+
+fn coff_translate_relocs(
+    elf_relocs: Vec[ElfRelocation],
+    sec_size: i64,
+    out_relocs: Vec[CoffRelocEntry],
+) -> Result[void, ElfError] {
+    let mut i = 0
+    while i < elf_relocs.len() {
+        let rel = elf_relocs.index_get(i)
+        let target = coff_map_section_name(rel.target)
+        if rel.kind == R_X86_64_PC32 || rel.kind == R_X86_64_PLT32 {
+            if rel.offset < 0 || rel.offset > sec_size - 4 { return Err(ElfError.InvalidRelocation) }
+            // ELF PC32/PLT32 stores addend relative to reloc site (-4 for next IP);
+            // COFF IMAGE_REL_AMD64_REL32 is already relative to (reloc site + 4),
+            // with any non-zero displacement stored inline in the 4-byte field.
+            let inline_disp = rel.addend + 4
+            out_relocs.push(CoffRelocEntry {
+                offset: rel.offset,
+                target: target,
+                coff_type: IMAGE_REL_AMD64_REL32,
+                inline_width: 4,
+                inline_addend: inline_disp,
+            })
+        } else if rel.kind == R_X86_64_64 {
+            if rel.offset < 0 || rel.offset > sec_size - 8 { return Err(ElfError.InvalidRelocation) }
+            out_relocs.push(CoffRelocEntry {
+                offset: rel.offset,
+                target: target,
+                coff_type: IMAGE_REL_AMD64_ADDR64,
+                inline_width: 8,
+                inline_addend: rel.addend,
+            })
+        } else {
+            return Err(ElfError.InvalidRelocation)
+        }
+        i += 1
+    }
+    return Ok(void)
+}
+
+// Emits a canonical 12-byte Win64 UNWIND_INFO template matching our frame prologue:
+//   +0: push rdi      (1B, offset 1) -> UWOP_PUSH_NONVOL(RDI=7)
+//   +1: push rsi      (1B, offset 2) -> UWOP_PUSH_NONVOL(RSI=6)
+//   +2: push rbp      (1B, offset 3) -> UWOP_PUSH_NONVOL(RBP=5)
+//   +3: mov rbp, rsp  (3B, offset 6) -> UWOP_SET_FPREG(FrameReg=RBP=5, FrameOffset=0)
+fn coff_build_default_xdata() -> Result[ByteBuffer, ElfError] {
+    let xdata = try binary_buffer(12)
+    // Header: Version=1, Flags=0, SizeOfProlog=6, CountOfCodes=4, FrameRegister=RBP(5), FrameOffset=0
+    try binary_le(xdata, 0x01, 1)
+    try binary_le(xdata, 0x06, 1)
+    try binary_le(xdata, 0x04, 1)
+    try binary_le(xdata, 0x05, 1)
+    // Unwind codes in descending CodeOffset order (2 bytes each):
+    // [0] offset 6: UWOP_SET_FPREG (op=3, info=0)
+    try binary_le(xdata, 0x06, 1)
+    try binary_le(xdata, 0x03, 1)
+    // [1] offset 3: UWOP_PUSH_NONVOL (op=0, info=5=RBP)
+    try binary_le(xdata, 0x03, 1)
+    try binary_le(xdata, 0x50, 1)
+    // [2] offset 2: UWOP_PUSH_NONVOL (op=0, info=6=RSI)
+    try binary_le(xdata, 0x02, 1)
+    try binary_le(xdata, 0x60, 1)
+    // [3] offset 1: UWOP_PUSH_NONVOL (op=0, info=7=RDI)
+    try binary_le(xdata, 0x01, 1)
+    try binary_le(xdata, 0x70, 1)
+    return Ok(xdata)
+}
+
+fn coff_copy_buffer(src: ByteBuffer) -> Result[ByteBuffer, ElfError] {
+    let copy = try binary_buffer(src.len())
+    copy.append_bytes(src) catch {
+        copy.destroy()
+        return Err(ElfError.OutOfMemory)
+    }
+    return Ok(copy)
+}
+
+pub fn build_coff_x86_64_relocatable(
+    text: ByteBuffer,
+    definitions: Vec[ElfSymbol],
+    externals: Vec[String],
+    text_relocations: Vec[ElfRelocation],
+    extras: Vec[ElfExtraSection],
+    unwind_fns: Vec[CoffUnwindFn],
+) -> Result[ByteBuffer, ElfError] {
+    let out = try binary_buffer(COFF_HEADER_SIZE)
+    encode_coff(out, text, definitions, externals, text_relocations, extras, unwind_fns) catch error {
+        out.destroy()
+        return Err(error)
+    }
+    return Ok(out)
+}
+
+fn encode_coff(
+    out: ByteBuffer,
+    text: ByteBuffer,
+    definitions: Vec[ElfSymbol],
+    externals: Vec[String],
+    text_relocations: Vec[ElfRelocation],
+    extras: Vec[ElfExtraSection],
+    unwind_fns: Vec[CoffUnwindFn],
+) -> Result[void, ElfError] {
+    let sections = Vec[CoffSection].new()
+    defer {
+        let mut si = 0
+        while si < sections.len() {
+            let CoffSection { data: sdata, relocs: srel, .. } = sections.index_get(si)
+            sdata.destroy()
+            srel.destroy()
+            si += 1
+        }
+        sections.destroy()
+    }
+    let sec_by_name = HashMap[String, i64].new()
+    defer sec_by_name.destroy()
+
+    // Section 1: .text
+    let text_copy = try coff_copy_buffer(text)
+    let text_relocs = Vec[CoffRelocEntry].new()
+    coff_translate_relocs(text_relocations, text_copy.len(), text_relocs) catch error {
+        text_copy.destroy()
+        text_relocs.destroy()
+        return Err(error)
+    }
+    let _st = sec_by_name.insert(".text", 1)
+    sections.push(CoffSection {
+        name: ".text",
+        characteristics: IMAGE_SCN_CNT_CODE | IMAGE_SCN_ALIGN_16BYTES | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ,
+        data: text_copy,
+        relocs: text_relocs,
+        raw_offset: 0,
+        reloc_offset: 0,
+    })
+
+    // Additional sections (e.g., .rodata -> .rdata, .data)
+    let mut i = 0
+    while i < extras.len() {
+        let extra = extras.index_get(i)
+        if !binary_name_valid(extra.name) { return Err(ElfError.InvalidName) }
+        let mapped = coff_map_section_name(extra.name)
+        if sec_by_name.contains(mapped) { return Err(ElfError.DuplicateSection) }
+        if extra.alignment <= 0 || (extra.alignment & (extra.alignment - 1)) != 0 {
+            return Err(ElfError.InvalidSection)
+        }
+        let sec_copy = try coff_copy_buffer(extra.data)
+        let sec_relocs = Vec[CoffRelocEntry].new()
+        coff_translate_relocs(extra.relocations, sec_copy.len(), sec_relocs) catch error {
+            sec_copy.destroy()
+            sec_relocs.destroy()
+            return Err(error)
+        }
+        let mut chars: u64 = IMAGE_SCN_CNT_INITIALIZED_DATA | coff_align_flag(extra.alignment) | IMAGE_SCN_MEM_READ
+        if (extra.flags & ELF_WRITE) != 0 {
+            chars = chars | IMAGE_SCN_MEM_WRITE
+        }
+        let sec_num = sections.len() + 1
+        let _ins = sec_by_name.insert(mapped, sec_num)
+        sections.push(CoffSection {
+            name: mapped,
+            characteristics: chars,
+            data: sec_copy,
+            relocs: sec_relocs,
+            raw_offset: 0,
+            reloc_offset: 0,
+        })
+        i += 1
+    }
+
+    // Optional Windows x64 SEH unwind sections (.xdata + .pdata)
+    if unwind_fns.len() > 0 {
+        let xdata_buf = try coff_build_default_xdata()
+        let xdata_relocs = Vec[CoffRelocEntry].new()
+        let xdata_num = sections.len() + 1
+        let _ix = sec_by_name.insert(".xdata", xdata_num)
+        sections.push(CoffSection {
+            name: ".xdata",
+            characteristics: IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_ALIGN_4BYTES | IMAGE_SCN_MEM_READ,
+            data: xdata_buf,
+            relocs: xdata_relocs,
+            raw_offset: 0,
+            reloc_offset: 0,
+        })
+
+        let pdata_buf = try binary_buffer(unwind_fns.len() * 12)
+        let pdata_relocs = Vec[CoffRelocEntry].new()
+        let mut ui = 0
+        while ui < unwind_fns.len() {
+            let ufn = unwind_fns.index_get(ui)
+            if ufn.begin_offset < 0 || ufn.end_offset <= ufn.begin_offset || ufn.end_offset > text.len() {
+                pdata_buf.destroy()
+                pdata_relocs.destroy()
+                return Err(ElfError.InvalidSymbol)
+            }
+            let entry_off = pdata_buf.len()
+            binary_zeroes(pdata_buf, 12) catch error {
+                pdata_buf.destroy()
+                pdata_relocs.destroy()
+                return Err(error)
+            }
+            pdata_relocs.push(CoffRelocEntry {
+                offset: entry_off,
+                target: ".text",
+                coff_type: IMAGE_REL_AMD64_ADDR32NB,
+                inline_width: 4,
+                inline_addend: ufn.begin_offset,
+            })
+            pdata_relocs.push(CoffRelocEntry {
+                offset: entry_off + 4,
+                target: ".text",
+                coff_type: IMAGE_REL_AMD64_ADDR32NB,
+                inline_width: 4,
+                inline_addend: ufn.end_offset,
+            })
+            pdata_relocs.push(CoffRelocEntry {
+                offset: entry_off + 8,
+                target: ".xdata",
+                coff_type: IMAGE_REL_AMD64_ADDR32NB,
+                inline_width: 4,
+                inline_addend: 0,
+            })
+            ui += 1
+        }
+        let pdata_num = sections.len() + 1
+        let _ip = sec_by_name.insert(".pdata", pdata_num)
+        sections.push(CoffSection {
+            name: ".pdata",
+            characteristics: IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_ALIGN_4BYTES | IMAGE_SCN_MEM_READ,
+            data: pdata_buf,
+            relocs: pdata_relocs,
+            raw_offset: 0,
+            reloc_offset: 0,
+        })
+    }
+
+    if sections.len() > 65279 { return Err(ElfError.TooLarge) }
+
+    // Apply inline COFF addends to our copied section buffers before serialization.
+    i = 0
+    while i < sections.len() {
+        let sec = sections.index_get(i)
+        let mut ri = 0
+        while ri < sec.relocs.len() {
+            let rel = sec.relocs.index_get(ri)
+            if rel.inline_addend != 0 {
+                binary_patch_le(sec.data, rel.offset, builtin.bitcast[u64](rel.inline_addend), rel.inline_width)
+            }
+            ri += 1
+        }
+        i += 1
+    }
+
+    // Build COFF symbol table + string table.
+    let symtab = try binary_buffer(256)
+    defer symtab.destroy()
+    let strtab = try binary_buffer(128)
+    defer strtab.destroy()
+    // First 4 bytes of COFF string table hold its total byte size (patched at end).
+    try binary_zeroes(strtab, 4)
+    let sym_indices = HashMap[String, u64].new()
+    defer sym_indices.destroy()
+
+    // 1. Static section symbols (+ 1 aux section definition entry each).
+    i = 0
+    while i < sections.len() {
+        let sec = sections.index_get(i)
+        let sec_num = builtin.lossy_to[u64](i + 1)
+        let sym_idx = try coff_append_symbol(symtab, strtab, sec.name, 0, sec_num, 0, IMAGE_SYM_CLASS_STATIC, 1)
+        try coff_append_section_aux(symtab, sec.data.len(), sec.relocs.len())
+        let _ins = sym_indices.insert(sec.name, sym_idx)
+        i += 1
+    }
+
+    // 2. Defined external symbols (functions & objects).
+    i = 0
+    while i < definitions.len() {
+        let def = definitions.index_get(i)
+        if !binary_name_valid(def.name) { return Err(ElfError.InvalidName) }
+        if sym_indices.contains(def.name) { return Err(ElfError.DuplicateSymbol) }
+        let mapped_sec = coff_map_section_name(def.section)
+        let Some(sec_num) = sec_by_name.get(mapped_sec) else { return Err(ElfError.InvalidSection) }
+        let sec = sections.index_get(sec_num - 1)
+        if def.kind > ELF_FUNC || def.offset < 0 || def.size < 0 ||
+            def.offset > sec.data.len() || def.size > sec.data.len() - def.offset {
+            return Err(ElfError.InvalidSymbol)
+        }
+        let stype = if def.kind == ELF_FUNC { IMAGE_SYM_DTYPE_FUNCTION } else { 0 }
+        let sym_idx = try coff_append_symbol(
+            symtab,
+            strtab,
+            def.name,
+            builtin.lossy_to[u64](def.offset),
+            builtin.lossy_to[u64](sec_num),
+            stype,
+            IMAGE_SYM_CLASS_EXTERNAL,
+            0,
+        )
+        let _ins = sym_indices.insert(def.name, sym_idx)
+        i += 1
+    }
+
+    // 3. Undefined external symbols.
+    i = 0
+    while i < externals.len() {
+        let ext_name = externals.index_get(i)
+        if !binary_name_valid(ext_name) { return Err(ElfError.InvalidName) }
+        if !sym_indices.contains(ext_name) {
+            let sym_idx = try coff_append_symbol(
+                symtab,
+                strtab,
+                ext_name,
+                0,
+                0,
+                0,
+                IMAGE_SYM_CLASS_EXTERNAL,
+                0,
+            )
+            let _ins = sym_indices.insert(ext_name, sym_idx)
+        }
+        i += 1
+    }
+
+    // Reserve header + section table space and pre-write section names so any
+    // long section names (> 8 bytes) are interned in strtab before emitting strtab.
+    try binary_zeroes(out, COFF_HEADER_SIZE + sections.len() * COFF_SECTION_HEADER_SIZE)
+    i = 0
+    while i < sections.len() {
+        let sec = sections.index_get(i)
+        let hdr = COFF_HEADER_SIZE + i * COFF_SECTION_HEADER_SIZE
+        try coff_write_name_field(out, hdr, sec.name, strtab, true)
+        i += 1
+    }
+
+    // Serialize section raw data and relocations, recording offsets.
+    let raw_offsets = Vec[i64].new()
+    defer raw_offsets.destroy()
+    let reloc_offsets = Vec[i64].new()
+    defer reloc_offsets.destroy()
+    let reloc_overflows = Vec[bool].new()
+    defer reloc_overflows.destroy()
+
+    i = 0
+    while i < sections.len() {
+        let sec = sections.index_get(i)
+        let mut raw_off: i64 = 0
+        if sec.data.len() > 0 {
+            try binary_zeroes(out, (4 - out.len() % 4) % 4)
+            raw_off = out.len()
+            out.append_bytes(sec.data) catch { return Err(ElfError.OutOfMemory) }
+        }
+        raw_offsets.push(raw_off)
+
+        let mut rel_off: i64 = 0
+        let overflow = sec.relocs.len() >= 65535
+        if sec.relocs.len() > 0 {
+            try binary_zeroes(out, (4 - out.len() % 4) % 4)
+            rel_off = out.len()
+            if overflow {
+                // First relocation entry holds total count (including itself) in VirtualAddress.
+                try binary_le(out, builtin.lossy_to[u64](sec.relocs.len() + 1), 4)
+                try binary_le(out, 0, 4)
+                try binary_le(out, 0, 2)
+            }
+            let mut ri = 0
+            while ri < sec.relocs.len() {
+                let rel = sec.relocs.index_get(ri)
+                let Some(sym_idx) = sym_indices.get(rel.target) else {
+                    return Err(ElfError.UnknownTarget)
+                }
+                try binary_le(out, builtin.lossy_to[u64](rel.offset), 4)
+                try binary_le(out, sym_idx, 4)
+                try binary_le(out, builtin.to[u64](rel.coff_type), 2)
+                ri += 1
+            }
+        }
+        reloc_offsets.push(rel_off)
+        reloc_overflows.push(overflow)
+        i += 1
+    }
+
+    // Align and append symbol table + string table.
+    try binary_zeroes(out, (4 - out.len() % 4) % 4)
+    let symtab_off = out.len()
+    let num_symbols = symtab.len() / COFF_SYMBOL_SIZE
+    out.append_bytes(symtab) catch { return Err(ElfError.OutOfMemory) }
+    binary_patch_le(strtab, 0, builtin.lossy_to[u64](strtab.len()), 4)
+    out.append_bytes(strtab) catch { return Err(ElfError.OutOfMemory) }
+
+    // Patch IMAGE_FILE_HEADER (20 bytes).
+    binary_patch_le(out, 0, IMAGE_FILE_MACHINE_AMD64, 2)
+    binary_patch_le(out, 2, builtin.lossy_to[u64](sections.len()), 2)
+    binary_patch_le(out, 4, 0, 4) // TimeDateStamp = 0 (/Brepro deterministic)
+    binary_patch_le(out, 8, builtin.lossy_to[u64](symtab_off), 4)
+    binary_patch_le(out, 12, builtin.lossy_to[u64](num_symbols), 4)
+    binary_patch_le(out, 16, 0, 2) // SizeOfOptionalHeader = 0
+    binary_patch_le(out, 18, 0, 2) // Characteristics = 0
+
+    // Patch IMAGE_SECTION_HEADERs (40 bytes each; names already populated above).
+    i = 0
+    while i < sections.len() {
+        let sec = sections.index_get(i)
+        let hdr = COFF_HEADER_SIZE + i * COFF_SECTION_HEADER_SIZE
+        binary_patch_le(out, hdr + 8, 0, 4) // VirtualSize = 0
+        binary_patch_le(out, hdr + 12, 0, 4) // VirtualAddress = 0
+        binary_patch_le(out, hdr + 16, builtin.lossy_to[u64](sec.data.len()), 4)
+        binary_patch_le(out, hdr + 20, builtin.lossy_to[u64](raw_offsets.index_get(i)), 4)
+        binary_patch_le(out, hdr + 24, builtin.lossy_to[u64](reloc_offsets.index_get(i)), 4)
+        binary_patch_le(out, hdr + 28, 0, 4) // PointerToLinenumbers = 0
+        let overflow = reloc_overflows.index_get(i)
+        let rel_count: u64 = if overflow { 0xFFFF } else { builtin.lossy_to[u64](sec.relocs.len()) }
+        binary_patch_le(out, hdr + 32, rel_count, 2)
+        binary_patch_le(out, hdr + 34, 0, 2) // NumberOfLinenumbers = 0
+        let chars = if overflow { sec.characteristics | IMAGE_SCN_LNK_NRELOC_OVFL } else { sec.characteristics }
+        binary_patch_le(out, hdr + 36, chars, 4)
+        i += 1
+    }
+
+    return Ok(void)
+}

@@ -1,0 +1,465 @@
+package kova_stage1
+
+import driver_doc_model
+import driver_doc_render
+import std.workspace.{build_manifest_destroy, parse_manifest}
+import driver_fmt_lint
+import driver_check
+import host_project_build
+import runtime_abi
+import std.collections.{Vec}
+import std.json.{JsonCursor, JsonDecodeErr, JsonBuilder}
+import std.text.{starts_with, ends_with, contains, split_vec, trim, to_lower, find_byte_offset, replace_all}
+import std.text.{lines as text_lines}
+import std.process.{Cmd, env_get}
+import std.internal.rt.{keel_buf_free}
+
+pub fn driver_doc_paths(inputs: Vec[String], html: bool,
+    analyze: fn(String) -> Result[String, String]) -> DriverDocReport {
+    let mut report = DriverDocReport { status: 0, output: "", diagnostics: Vec[DriverToolDiagnostic].new() }
+    let requested = Vec[String].new(); defer requested.destroy()
+    if inputs.is_empty() { requested.push(".") } else { let mut i = 0
+        while i < inputs.len() { requested.push(inputs.index_get(i)); i += 1 }
+    }
+    let files = driver_doc_sources(requested, report.diagnostics); defer files.destroy(); let mut i = 0
+    let modules = Vec[DriverDocModule].new()
+    defer { let mut at = 0; while at < modules.len() { driver_doc_module_destroy(modules.index_get(at)); at += 1 }; modules.destroy() }
+    if html { report.output = "<!doctype html><meta charset=\"utf-8\"><title>Keel documentation</title>\n" }
+    if files.is_empty() { report.diagnostics.push(driver_tool_error("", "no Keel sources found")) }
+    while i < files.len() { let file = files.index_get(i); i += 1
+        let source = driver_tool_read(file) catch error { report.diagnostics.push(driver_tool_error(file, error)); continue }
+        let snapshot = analyze(file) catch error { report.diagnostics.push(driver_tool_error(file, error)); continue }
+        let module = driver_doc_from_snapshot(file, source, snapshot) catch error { report.diagnostics.push(driver_tool_error(file, error)); continue }
+        report.output = report.output + driver_render_doc_fragment(module, html); modules.push(module)
+    }
+    if html { report.output = report.output + driver_doc_search_script(modules) }
+    if !report.diagnostics.is_empty() { report.status = 1 }; return report
+}
+
+pub fn driver_scan_doc_tests(source: String, file: String) -> Vec[DriverDocTest] {
+    let lines = Vec[DriverDocLine].new(); defer lines.destroy(); let _mask = driver_doc_scan(source, lines)
+    let tests = Vec[DriverDocTest].new(); let mut ticks = 0; let mut start = 0; let mut previous = 0
+    let mut mode = "run"; let mut supported = false; let mut code = ""; let mut code_lines = 0; let mut i = 0
+    while i <= lines.len() {
+        let end = i == lines.len()
+        let line = if end { DriverDocLine { line: 0, text: "", module: false } } else { lines.index_get(i) }
+        if ticks > 0 && (end || line.line != previous + 1) {
+            if supported { tests.push(DriverDocTest { file: file, line: start, mode: mode, code: driver_doc_dedent(code) }) }
+            ticks = 0
+        }
+        if end { break }; previous = line.line; i += 1
+        let count = driver_doc_ticks(line.text)
+        if ticks > 0 {
+            if count == ticks && trim(str_slice(line.text, count, str_len(line.text))) == "" {
+                if supported { tests.push(DriverDocTest { file: file, line: start, mode: mode, code: driver_doc_dedent(code) }) }; ticks = 0
+            } else if supported { if code_lines > 0 { code = code + "\n" }; code = code + line.text; code_lines += 1 }
+        } else if count >= 3 {
+            ticks = count; start = line.line; code = ""; code_lines = 0; mode = "run"; supported = true
+            let info = to_lower(trim(str_slice(line.text, count, str_len(line.text))))
+            let normalized = buf_new(); defer { unsafe { keel_buf_free(normalized) } }; let mut p = 0
+            while p < str_len(info) { let ch = str_at(info, p); p += 1
+                buf_push_byte(normalized, if ch == 44 || driver_doc_space(ch) { 32 } else { ch })
+            }
+            let parts = split_vec(buf_as_str(normalized), " "); defer parts.destroy(); let mut language = false; p = 0
+            while p < parts.len() { let part = parts.index_get(p); p += 1
+                if part == "" { continue }
+                if part == "ignore" { mode = "ignore" }
+                else if part == "no_run" && mode != "ignore" { mode = "no_run" }
+                else if part == "compile_fail" && mode != "ignore" { mode = "compile_fail" }
+                else if part != "no_run" && part != "compile_fail" && !language { supported = part == "keel" || part == "kova"; language = true }
+            }
+        }
+    }
+    return tests
+}
+
+pub fn driver_prepare_doc_test(code: String) -> String {
+    let comments = Vec[DriverDocLine].new(); defer comments.destroy(); let mask = driver_doc_scan(code, comments)
+    let mut i = 0; let mut nesting = 0
+    while i + 2 < str_len(mask) {
+        if str_at(mask, i) == 123 { nesting += 1 } else if str_at(mask, i) == 125 { nesting -= 1 }
+        if nesting == 0 && str_slice(mask, i, i + 2) == "fn" && (i == 0 || !driver_doc_ident(str_at(mask, i - 1))) && !driver_doc_ident(str_at(mask, i + 2)) {
+            let mut next = i + 2; while next < str_len(mask) && driver_doc_space(str_at(mask, next)) { next += 1 }
+            if str_slice(mask, next, next + 4) == "main" && !driver_doc_ident(str_at(mask, next + 4)) { return code }
+        }; i += 1
+    }
+    let lines = split_vec(code, "\n")
+    let masked = split_vec(mask, "\n")
+    defer lines.destroy()
+    defer masked.destroy()
+    let mut declarations = ""
+    let mut body = ""
+    let mut annotations = ""
+    let mut depth = 0
+    let mut annotation_depth = 0
+    let mut declaration = false
+    i = 0
+    while i < lines.len() {
+        let line = lines.index_get(i)
+        let clean = masked.index_get(i)
+        i += 1
+        let text = trim(clean)
+        let mut statement = text
+        if depth == 0 && annotation_depth == 0 && starts_with(text, "@") {
+            let end = str_len(text)
+            let mut at = 0
+            while at < end && str_at(text, at) == 64 {
+                at += 1
+                while at < end && driver_doc_ident(str_at(text, at)) { at += 1 }
+                at = driver_doc_skip_space(text, at, end)
+                if at < end && str_at(text, at) == 40 {
+                    at = driver_doc_skip_space(text, driver_doc_balanced(text, at, end), end)
+                }
+            }
+            statement = str_slice(text, at, end)
+        }
+        if annotation_depth > 0 || (depth == 0 && starts_with(text, "@") && statement == "") {
+            annotations = annotations + line + "\n"
+            annotation_depth = driver_doc_depth(clean, annotation_depth)
+            continue
+        }
+        if depth == 0 {
+            declaration = driver_doc_declaration(statement)
+            if annotations != "" && text == "" {
+                annotations = annotations + line + "\n"
+                continue
+            }
+        }
+        if declaration { declarations = declarations + annotations + line + "\n" }
+        else { body = body + annotations + line + "\n" }
+        annotations = ""
+        depth = driver_doc_depth(clean, depth)
+    }
+    body = body + annotations
+    if trim(body) == "" { body = "// empty doc-test\n" }
+    let output = buf_new()
+    defer { unsafe { keel_buf_free(output) } }
+    if declarations != "" { buf_push_str(output, declarations + "\n") }
+    buf_push_str(output, "fn main() {\n")
+    let statements = text_lines(body)
+    defer statements.destroy()
+    for line in statements {
+        if line != "" { buf_push_str(output, "    " + line) }
+        buf_push_byte(output, 10)
+    }
+    buf_push_str(output, "}\n")
+    return buf_as_str(output) + ""
+}
+
+fn driver_doc_test_summary(report: DriverDocTestReport) -> String {
+    return "doc-test result: " + (if report.status == 0 { "ok" } else { "FAILED" }) + ". " +
+        i64_text(report.passed) + " passed; " + i64_text(report.failed) + " failed; " + i64_text(report.ignored) + " ignored\n"
+}
+
+fn driver_doc_run_tests(tests: Vec[DriverDocTest],
+    runner: fn(DriverDocTest, String) -> Result[DriverDocTestResult, String]) -> DriverDocTestReport {
+    let mut report = DriverDocTestReport { status: 0, passed: 0, failed: 0, ignored: 0,
+        output: "running " + i64_text(tests.len()) + " doc-tests\n" }
+    for test in tests {
+        let label = "test " + test.file + ":" + i64_text(test.line) + " ... "
+        if test.mode == "ignore" {
+            report.ignored += 1
+            report.output = report.output + label + "ignored\n"
+            continue
+        }
+        let result = runner(test, driver_prepare_doc_test(test.code)) catch error {
+            report.failed += 1
+            report.output = report.output + label + "FAILED\n" + error + "\n"
+            continue
+        }
+        let ok = if test.mode == "compile_fail" { result.status == 1 } else { result.status == 0 }
+        if ok {
+            report.passed += 1
+            report.output = report.output + label + "ok\n"
+        } else {
+            report.failed += 1
+            report.output = report.output + label + "FAILED\n" + result.diagnostics
+            if result.diagnostics != "" && !ends_with(result.diagnostics, "\n") { report.output = report.output + "\n" }
+        }
+    }
+    if report.failed > 0 { report.status = 1 }
+    report.output = report.output + driver_doc_test_summary(report)
+    return report
+}
+
+// Infrastructure failures remain failures for compile_fail examples.
+pub fn driver_run_doc_tests(tests: Vec[DriverDocTest],
+    runner: fn(DriverDocTest, String) -> Result[i64, String]) -> DriverDocTestReport {
+    return driver_doc_run_tests(tests, |test: DriverDocTest, snippet: String| {
+        let status = try runner(test, snippet)
+        return Ok(DriverDocTestResult { status: status, diagnostics: "" })
+    })
+}
+
+fn driver_doc_process_shell() -> String {
+    return if unsafe { keel_rt_host_os() } == "windows" { "" } else { "/bin/sh" }
+}
+
+fn driver_doc_run_snippet(test: DriverDocTest, relative: String, fs: i64, root: String,
+    snippet: String, compiler: String) -> Result[DriverDocTestResult, String] {
+    if unsafe { keel_fs_os_write_atomic(fs, relative, snippet) } != 0 { return Err("cannot write doc-test snippet") }
+    defer { let _removed = unsafe { keel_fs_os_remove(fs, relative) } }
+    let arguments = Vec[String].new()
+    defer arguments.destroy()
+    let path = path_join(root, relative)
+    let verb = if test.mode == "run" { "run" } else { "check" }
+    let shell = driver_doc_process_shell()
+    if shell != "" {
+        // The capture API has no working-directory argument. Pass every
+        // operand separately and replace the shell with the compiler.
+        arguments.push("-c")
+        arguments.push("cd -P \"$1\" || exit 125; shift; exec \"$@\"")
+        arguments.push("keel-doc")
+        arguments.push(path_dirname(path))
+        let executable = if contains(compiler, "/") { canonical_file(compiler) } else { "" }
+        arguments.push(if executable == "" { compiler } else { executable })
+        arguments.push(verb)
+        arguments.push(path_basename(path))
+    } else {
+        arguments.push(verb)
+        arguments.push(path)
+    }
+    let command = Cmd.new(if shell == "" { compiler } else { shell }) catch { return Err("cannot start doc-test compiler") }
+    let result = command.args(arguments).timeout_ms(60000).output() catch { return Err("cannot start doc-test compiler") }
+    defer result.destroy()
+    if result.timed_out || result.signaled { return Err("doc-test compiler timed out or terminated by signal") }
+    let stdout = result.stdout_str() catch { "" }
+    let stderr = result.stderr_str() catch { "" }
+    return Ok(DriverDocTestResult { status: result.exit_code, diagnostics: stdout + stderr })
+}
+
+fn driver_doc_execute_test(test: DriverDocTest, snippet: String, compiler: String) -> Result[DriverDocTestResult, String] {
+    let project = driver_find_project_root(test.file)
+    if project == "" {
+        let root = unsafe { keel_make_temp_dir("keel-doc-") }
+        if root == "" { return Err("cannot create doc-test directory") }
+        defer { let _removed = unsafe { keel_remove_dir(root) } }
+        let fs = unsafe { keel_fs_os_open(root) }
+        if fs == 0 { return Err("cannot open doc-test directory") }
+        defer { unsafe { keel_fs_os_destroy(fs) } }
+        return driver_doc_run_snippet(test, "snippet.kova", fs, root, snippet, compiler)
+    }
+    let fs = unsafe { keel_fs_os_open(project) }
+    if fs == 0 { return Err("cannot open doc-test project") }
+    defer { unsafe { keel_fs_os_destroy(fs) } }
+    let temporary = unsafe { keel_fs_os_temp_dir(fs) }
+    if temporary == "" { return Err("cannot create doc-test directory") }
+    defer { let _removed = unsafe { keel_fs_os_remove(fs, temporary) } }
+    let leaf = if hpb_manifest_file(project) == "mod.kova" { "snippet.kova" } else { "snippet.kova" }
+    return driver_doc_run_snippet(test, path_join(temporary, leaf), fs, project, snippet, compiler)
+}
+
+pub fn driver_execute_doc_test(test: DriverDocTest, snippet: String, compiler: String) -> Result[i64, String] {
+    let result = try driver_doc_execute_test(test, snippet, compiler)
+    return Ok(result.status)
+}
+
+pub fn driver_test_doc_paths(inputs: Vec[String], compiler: String) -> DriverDocTestReport {
+    let errors = Vec[DriverToolDiagnostic].new(); defer errors.destroy()
+    let requested = Vec[String].new(); defer requested.destroy()
+    if inputs.is_empty() { requested.push(".") } else { let mut i = 0
+        while i < inputs.len() { requested.push(inputs.index_get(i)); i += 1 }
+    }
+    let files = driver_tool_sources(requested, errors); defer files.destroy()
+    let tests = Vec[DriverDocTest].new(); defer tests.destroy(); let mut i = 0
+    while i < files.len() { let file = files.index_get(i); i += 1
+        let source = driver_tool_read(file) catch error { errors.push(driver_tool_error(file, error)); continue }
+        let found = driver_scan_doc_tests(source, file); let mut t = 0
+        while t < found.len() { tests.push(found.index_get(t)); t += 1 }; found.destroy()
+    }
+    let mut report = driver_doc_run_tests(tests, |test: DriverDocTest, snippet: String| {
+        return driver_doc_execute_test(test, snippet, compiler)
+    })
+    if !errors.is_empty() {
+        let footer = driver_doc_test_summary(report)
+        report.output = str_slice(report.output, 0, str_len(report.output) - str_len(footer))
+        report.status = 1; report.failed += errors.len(); i = 0
+        while i < errors.len() { report.output = report.output + errors.index_get(i).message + "\n"; i += 1 }
+        report.output = report.output + driver_doc_test_summary(report)
+    }
+    return report
+}
+
+fn driver_doc_make_output_dir(path: String) -> Result[void, String] {
+    if unsafe { keel_path_realpath(path) } != "" && canonical_file(path) == "" { return Ok(void) }
+    let mut ancestor = path_dirname(path)
+    while unsafe { keel_path_realpath(ancestor) } == "" {
+        let next = path_dirname(ancestor)
+        if next == ancestor { return Err("cannot open parent of `" + path + "`") }
+        ancestor = next
+    }
+    let fs = unsafe { keel_fs_os_open(ancestor) }
+    if fs == 0 { return Err("cannot open parent of `" + path + "`") }
+    defer { unsafe { keel_fs_os_destroy(fs) } }
+    let relative = path_relative(ancestor, path)
+    if unsafe { keel_fs_os_mkdir_all(fs, relative) } != 0 { return Err("cannot create directory `" + path + "`") }
+    return Ok(void)
+}
+
+fn driver_doc_write(path: String, contents: String) -> Result[void, String] {
+    try driver_doc_make_output_dir(path_dirname(path))
+    return driver_tool_write(path, contents)
+}
+
+fn driver_doc_write_site(site: DriverDocSite, output: String, format: String) -> Result[void, String] {
+    let path = driver_graph_path(unsafe { keel_path_realpath(".") }, output)
+    let base = path_basename(path)
+    let directory = ends_with(output, "/") || path_stem(base) == base ||
+        (unsafe { keel_path_realpath(path) } != "" && canonical_file(path) == "")
+    if format == "json" {
+        return driver_doc_write(if directory { path_join(path, "doc.json") } else { path }, driver_doc_bdoc(site))
+    }
+    if format == "markdown" && !directory { return driver_doc_write(path, driver_doc_markdown(site, false)) }
+    try driver_doc_make_output_dir(path)
+    let html = format == "html"
+    if html {
+        try driver_doc_write(path_join(path, "style.css"), driver_doc_site_style())
+        try driver_doc_write(path_join(path, "search.js"), driver_doc_site_script())
+        try driver_doc_write(path_join(path, "search-index.json"), driver_doc_site_search(site))
+        try driver_doc_write(path_join(path, "index.html"), driver_doc_index_html(site))
+    } else {
+        try driver_doc_write(path_join(path, "INDEX.md"), driver_doc_markdown(site, true))
+    }
+    let suffix = if html { ".html" } else { ".md" }
+    for page in site.pages {
+        let contents = driver_doc_render_page(DriverDocRender { site: site, page: page, html: html, aggregate: false })
+        try driver_doc_write(path_join(path, page.slug + suffix), contents)
+    }
+    return Ok(void)
+}
+
+fn driver_doc_emit(write: fn(String) -> Result[void, String], text: String, status: i64) -> i64 {
+    write(text) catch { return 1 }
+    return status
+}
+
+fn driver_doc_command(argv: Vec[String], analyze: fn(String) -> Result[String, String],
+    out: fn(String) -> Result[void, String], err: fn(String) -> Result[void, String]) -> i64 {
+    let mut input = ""
+    let mut output = ""
+    let mut format = "markdown"
+    let mut html = false
+    let mut at = 2
+    while at < argv.len() {
+        let arg = argv.index_get(at)
+        at += 1
+        if arg == "-h" || arg == "--help" {
+            return driver_doc_emit(out, "Usage: kova doc [file|dir] [--html|--format <html|markdown|json>] [-o|--out <path|dir>]\n", 0)
+        }
+        if arg == "--html" { html = true }
+        else if arg == "--json" { format = "json" }
+        else if arg == "--format" || starts_with(arg, "--format=") {
+            if arg == "--format" && at == argv.len() { return driver_doc_emit(err, "error: --format requires a value\n", 2) }
+            let value = to_lower(if arg == "--format" { argv.index_get(at) } else { str_slice(arg, 9, str_len(arg)) })
+            if arg == "--format" { at += 1 }
+            if value == "html" { html = true }
+            else if value == "json" { format = "json" }
+            else if value == "markdown" || value == "md" { format = "markdown" }
+            else { return driver_doc_emit(err, "error: unsupported documentation format `" + value + "`\n", 2) }
+        } else if arg == "-o" || arg == "--out" || arg == "--output" {
+            if at == argv.len() { return driver_doc_emit(err, "error: -o requires a path\n", 2) }
+            output = argv.index_get(at)
+            at += 1
+        } else if starts_with(arg, "--out=") || starts_with(arg, "--output=") || starts_with(arg, "-o=") {
+            let eq = find_byte_offset(arg, "=", 0) ?? { 0 }
+            output = str_slice(arg, eq + 1, str_len(arg))
+            if output == "" { return driver_doc_emit(err, "error: -o requires a path\n", 2) }
+        } else {
+            if starts_with(arg, "-") { return driver_doc_emit(err, "error: unknown doc argument `" + arg + "`\n", 2) }
+            if input != "" { return driver_doc_emit(err, "error: unexpected doc argument `" + arg + "`\n", 2) }
+            input = arg
+        }
+    }
+    if html && format == "json" { return driver_doc_emit(err, "error: --html and --json cannot be combined\n", 2) }
+    if html && output == "" { return driver_doc_emit(err, "error: --html requires -o <dir>\n", 2) }
+    if html { format = "html" }
+    let pages = Vec[DriverDocPage].new()
+    defer driver_doc_pages_destroy(pages)
+    let site = driver_doc_load_site(if input == "" { "." } else { input }, pages, analyze) catch error {
+        return driver_doc_emit(err, "error: " + error + "\n", 1)
+    }
+    if output == "" {
+        return driver_doc_emit(out, if format == "json" { driver_doc_bdoc(site) } else { driver_doc_markdown(site, false) }, 0)
+    }
+    driver_doc_write_site(site, output, format) catch error { return driver_doc_emit(err, "error: " + error + "\n", 1) }
+    return 0
+}
+
+fn driver_doc_test_command(argv: Vec[String], default_compiler: String,
+    out: fn(String) -> Result[void, String], err: fn(String) -> Result[void, String]) -> i64 {
+    let inputs = Vec[String].new()
+    defer inputs.destroy()
+    let start = unsafe { keel_monotonic_now_ns() }
+    let mut compiler = default_compiler
+    let mut json = false
+    let mut after_separator = false
+    let mut at = 2
+    while at < argv.len() {
+        let arg = argv.index_get(at)
+        at += 1
+        if arg == "--" { after_separator = true; continue }
+        if !after_separator && arg == "--doc" { continue }
+        if !after_separator && arg == "--json" { json = true; continue }
+        if arg == "-h" || arg == "--help" {
+            return driver_doc_emit(out, "Usage: kova test --doc [file|dir] [--compiler <kova>]\n", 0)
+        }
+        if arg == "--compiler" && at < argv.len() {
+            compiler = argv.index_get(at)
+            at += 1
+        } else if starts_with(arg, "--compiler=") {
+            compiler = str_slice(arg, 11, str_len(arg))
+        } else {
+            if starts_with(arg, "-") { return driver_doc_emit(err, "invalid doc-test argument: " + arg + "\n", 2) }
+            if !inputs.is_empty() { return driver_doc_emit(err, "unexpected doc-test argument: " + arg + "\n", 2) }
+            inputs.push(arg)
+        }
+    }
+    for name in ["KOVA", "KOVA_EXE", "KOVA_DOC_COMPILER"] {
+        if compiler == "" { compiler = env_get(name) ?? { "" } }
+    }
+    let report = driver_test_doc_paths(inputs, if compiler == "" { "kova" } else { compiler })
+    if !json { return driver_doc_emit(out, report.output, report.status) }
+    let mut builder = JsonBuilder.create()
+    defer builder.close()
+    builder.begin_object()
+    builder.field_i64("schema_version", 1)
+    builder.field_null("build_id")
+    builder.field_str("status", "partial")
+    builder.begin_field_object("coverage")
+    builder.begin_field_object("window")
+    builder.field_i64("start_mono_ns", start)
+    builder.field_i64("end_mono_ns", unsafe { keel_monotonic_now_ns() })
+    builder.end_object()
+    builder.field_i64("dropped", 0)
+    builder.begin_field_array("missing")
+    builder.elem_str("test_build_id")
+    builder.end_array()
+    builder.end_object()
+    builder.begin_field_object("data")
+    builder.field_i64("exit_code", report.status)
+    builder.begin_field_array("build_ids")
+    builder.end_array()
+    builder.field_str("output", report.output)
+    builder.end_object()
+    builder.end_object()
+    return driver_doc_emit(out, builder.finish() + "\n", report.status)
+}
+
+// Call before the general driver parser. argv includes the executable name.
+// None leaves commands outside the documentation engine to the caller.
+pub fn driver_doc_cli(argv: Vec[String], compiler: String, analyze: fn(String) -> Result[String, String],
+    out: fn(String) -> Result[void, String], err: fn(String) -> Result[void, String]) -> Option[i64] {
+    if argv.len() < 2 { return None }
+    let command = argv.index_get(1)
+    if command == "doc" { return Some(driver_doc_command(argv, analyze, out, err)) }
+    if command == "test" {
+        let mut at = 2
+        while at < argv.len() {
+            let arg = argv.index_get(at)
+            if arg == "--" { break }
+            if arg == "--doc" { return Some(driver_doc_test_command(argv, compiler, out, err)) }
+            at += 1
+        }
+    }
+    return None
+}

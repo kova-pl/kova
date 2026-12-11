@@ -347,12 +347,12 @@ def validate_archive(path, target, extension):
     companion = f"{root}/bin/kova-obsd{suffix}"
     native_libraries = ("libkeel_rt.a", "libkeel_crypto_rt.a")
     shared_core_modules = (
-        "core/obs/event_ring.keel",
-        "core/obs/events.keel",
-        "core/obs/incident_sink.keel",
-        "core/obs/ledger.keel",
-        "core/obs/log_anchor.keel",
-        "core/obs/log_export.keel",
+        "core/obs/event_ring.kova",
+        "core/obs/events.kova",
+        "core/obs/incident_sink.kova",
+        "core/obs/ledger.kova",
+        "core/obs/log_anchor.kova",
+        "core/obs/log_export.kova",
     )
 
     files = {}

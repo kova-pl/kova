@@ -37,24 +37,24 @@ class PackageConformance(unittest.TestCase):
         return result
 
     def test_file_local_import_and_same_package_visibility(self):
-        self.source("dep.keel", "@qualified_imports\npackage dep\npub fn parse() -> i64 { return 41 }\n")
-        self.source("main.keel", """\
+        self.source("dep.kova", "@qualified_imports\npackage dep\npub fn parse() -> i64 { return 41 }\n")
+        self.source("main.kova", """\
 @qualified_imports
 package app
 import dep as input
 fn main() { print_i64(input.parse() + one()) }
 """)
-        sibling = self.source("helper.keel", "package app\nfn one() -> i64 { return 1 }\n")
-        self.assertEqual(self.kova("run", "main.keel").stdout.strip(), "42")
+        sibling = self.source("helper.kova", "package app\nfn one() -> i64 { return 1 }\n")
+        self.assertEqual(self.kova("run", "main.kova").stdout.strip(), "42")
         sibling.write_text("package app\nfn one() -> i64 { return input.parse() }\n")
-        self.kova("check", "main.keel", error="undefined")
-        self.kova("check", "helper.keel", error="undefined")
+        self.kova("check", "main.kova", error="undefined")
+        self.kova("check", "helper.kova", error="undefined")
         sibling.write_text("package app\nfn one() -> i64 { return parse() }\n")
-        self.kova("check", "main.keel", error="undefined function")
+        self.kova("check", "main.kova", error="undefined function")
 
     def test_duplicate_import_bindings_require_alias_at_import(self):
-        self.source("a/dep.keel", "package a.dep\npub fn first() -> i64 { return 1 }\n")
-        self.source("b/dep.keel", "package b.dep\npub fn second() -> i64 { return 2 }\n")
+        self.source("a/dep.kova", "package a.dep\npub fn first() -> i64 { return 1 }\n")
+        self.source("b/dep.kova", "package b.dep\npub fn second() -> i64 { return 2 }\n")
         text = """\
 @qualified_imports
 package app
@@ -62,16 +62,16 @@ import a.dep
 import b.dep
 fn main() { print_i64(dep.first() + other.second()) }
 """
-        self.source("main.keel", text)
-        error = self.kova("check", "main.keel", error="use `as`").stderr
-        self.assertIn("main.keel:4:1:", error)
-        self.source("main.keel", text.replace("import b.dep", "import b.dep as other"))
-        self.assertEqual(self.kova("run", "main.keel").stdout.strip(), "3")
-        self.source("helper.keel", "package app\nfn dep() -> i64 { return 3 }\n")
-        self.kova("check", "main.keel", error="conflicts with a same-package declaration")
+        self.source("main.kova", text)
+        error = self.kova("check", "main.kova", error="use `as`").stderr
+        self.assertIn("main.kova:4:1:", error)
+        self.source("main.kova", text.replace("import b.dep", "import b.dep as other"))
+        self.assertEqual(self.kova("run", "main.kova").stdout.strip(), "3")
+        self.source("helper.kova", "package app\nfn dep() -> i64 { return 3 }\n")
+        self.kova("check", "main.kova", error="conflicts with a same-package declaration")
 
     def test_selective_types_traits_and_enum_constructors(self):
-        self.source("dep.keel", """\
+        self.source("dep.kova", """\
 @qualified_imports
 package dep
 pub trait Measure { fn measure(self) -> i64 }
@@ -89,20 +89,20 @@ fn main() {
     match choice { Num(n) => { print_i64(n) } }
 }
 """
-        self.source("main.keel", source)
-        self.kova("check", "main.keel")
-        self.source("main.keel", source.replace("dep.{Value as V, Measure as M, Choice.Number as Num}", "dep.*"))
-        self.kova("check", "main.keel", error="wildcard imports")
+        self.source("main.kova", source)
+        self.kova("check", "main.kova")
+        self.source("main.kova", source.replace("dep.{Value as V, Measure as M, Choice.Number as Num}", "dep.*"))
+        self.kova("check", "main.kova", error="wildcard imports")
 
     def test_qualified_patterns_and_generic_methods(self):
-        self.source("dep.keel", """\
+        self.source("dep.kova", """\
 @qualified_imports
 package dep
 pub struct Box[T] { pub value: T }
 impl[T] Box[T] { pub fn get(self) -> T { return self.value } }
 pub enum Choice { Number(i64) }
 """)
-        self.source("main.keel", """\
+        self.source("main.kova", """\
 @qualified_imports
 package app
 import dep
@@ -112,24 +112,24 @@ fn main() {
     match choice { dep.Choice.Number(n) => { print_i64(n) } }
 }
 """)
-        self.assertEqual(self.kova("run", "main.keel").stdout.strip(), "42")
+        self.assertEqual(self.kova("run", "main.kova").stdout.strip(), "42")
 
     def test_generic_trait_bounds_resolve_in_the_defining_file(self):
-        self.source("dep.keel", """\
+        self.source("dep.kova", """\
 @qualified_imports
 package dep
 pub trait Bound { fn measure(self) -> i64 }
 pub struct Value { pub number: i64 }
 impl Bound for Value { pub fn measure(self) -> i64 { return self.number } }
 """)
-        self.source("helpers.keel", """\
+        self.source("helpers.kova", """\
 package app
 import dep as input
 import dep.{Bound as Measure}
 fn imported[T: input.Bound](value: T) -> i64 { return value.measure() }
 fn forward[T: Measure](value: T) -> i64 { return imported(value) }
 """)
-        self.source("main.keel", """\
+        self.source("main.kova", """\
 @qualified_imports
 package app
 import dep.{Value}
@@ -142,40 +142,40 @@ fn main() {
     print_i64(read(id(Local { number: 20 })) + forward(Value { number: 22 }))
 }
 """)
-        self.assertEqual(self.kova("run", "main.keel").stdout.strip(), "42")
+        self.assertEqual(self.kova("run", "main.kova").stdout.strip(), "42")
 
     def test_explicit_c_exports_share_the_external_namespace(self):
         for name in ("a", "b"):
-            self.source(f"{name}.keel", f"""\
+            self.source(f"{name}.kova", f"""\
 @qualified_imports
 package {name}
 @export("same_external_name")
 pub fn parse() -> i64 {{ return 1 }}
 """)
-        self.source("main.keel", """\
+        self.source("main.kova", """\
 @qualified_imports
 package app
 import a
 import b
 fn main() { print_i64(a.parse() + b.parse()) }
 """)
-        self.kova("build", "main.keel", error="duplicate exported symbol `same_external_name`")
+        self.kova("build", "main.kova", error="duplicate exported symbol `same_external_name`")
         for name in ("a", "b"):
-            path = self.root / f"{name}.keel"
+            path = self.root / f"{name}.kova"
             path.write_text(path.read_text().replace('@export("same_external_name")', "@export"))
-        self.kova("build", "main.keel", error="duplicate exported symbol `parse`")
+        self.kova("build", "main.kova", error="duplicate exported symbol `parse`")
 
         for name, argument in (("a", "i32"), ("b", "i64")):
-            self.source(f"{name}.keel", f"""\
+            self.source(f"{name}.kova", f"""\
 @qualified_imports
 package {name}
 pub extern "c" fn external_parse(value: {argument}) -> i64
 """)
-        self.source("main.keel", "@qualified_imports\npackage app\nimport a\nimport b\nfn main() {}\n")
-        self.kova("check", "main.keel", error="duplicate function definition `external_parse`")
+        self.source("main.kova", "@qualified_imports\npackage app\nimport a\nimport b\nfn main() {}\n")
+        self.kova("check", "main.kova", error="duplicate function definition `external_parse`")
 
     def package_artifact(self, name, source, *, object_file=False):
-        path = self.source(f"{name}.keel", source)
+        path = self.source(f"{name}.kova", source)
         entry = str(path.relative_to(self.root))
         metadata = path.with_suffix(".bmeta")
         with metadata.open("w", encoding="utf-8") as output:
@@ -202,14 +202,14 @@ pub fn c() -> i64 { return 2 }
             {record["symbol"] for package in (a, a_b) for record in package["fns"]},
             {"$pkg.1_a5_parse", "$pkg.1_a3_b_c", "$pkg.3_a_b5_parse", "$pkg.3_a_b1_c"},
         )
-        self.source("main.keel", """\
+        self.source("main.kova", """\
 @qualified_imports
 package downstream
 import a
 import a_b
 fn main() { print_i64(a.parse() + a_b.parse() + a.b_c() + a_b.c()) }
 """)
-        self.kova("build", "main.keel", "--link-lib=a.o", "--link-lib=a_b.o", "-o", "downstream")
+        self.kova("build", "main.kova", "--link-lib=a.o", "--link-lib=a_b.o", "-o", "downstream")
         result = subprocess.run(
             [self.root / ("downstream.exe" if os.name == "nt" else "downstream")],
             cwd=self.root, text=True, capture_output=True, timeout=30, check=True,
@@ -233,18 +233,18 @@ pub fn value() -> Value { return Value { number: 41 } }
 """, object_file=True)
         self.assertEqual({record["trait"] for record in dep["methods"]}, {"dep.Measure"})
         prelude = "@qualified_imports\npackage consumer\nimport dep\n"
-        self.source("main.keel", prelude + """\
+        self.source("main.kova", prelude + """\
 fn main() {
     let value = dep.value()
     print_i64(value.measure() + value.offset())
 }
 """)
-        self.kova("build", "main.keel", "--link-lib=dep.o", "-o", "consumer")
+        self.kova("build", "main.kova", "--link-lib=dep.o", "-o", "consumer")
         executable = self.root / ("consumer.exe" if os.name == "nt" else "consumer")
         result = subprocess.run([executable], cwd=self.root, text=True, capture_output=True, timeout=30, check=True)
         self.assertEqual(result.stdout.strip(), "42")
-        self.source("main.keel", prelude + "impl dep.Measure for dep.Value {}\n")
-        self.kova("check", "main.keel", error="trait or nominal receiver must be defined in the current package")
+        self.source("main.kova", prelude + "impl dep.Measure for dep.Value {}\n")
+        self.kova("check", "main.kova", error="trait or nominal receiver must be defined in the current package")
 
     def test_struct_dyn_dispatch_survives_metadata(self):
         self.package_artifact("dep", """\
@@ -260,7 +260,7 @@ impl Measure for Value {
     pub fn add(mut self, amount: i64) { self.number = self.number + amount }
 }
 """, object_file=True)
-        self.source("main.keel", """\
+        self.source("main.kova", """\
 @qualified_imports
 package consumer
 import dep
@@ -270,7 +270,7 @@ fn main() {
     print_i64(erased.measure(2))
 }
 """)
-        self.assertEqual(self.kova("run", "main.keel", "--link-lib=dep.o").stdout.strip(), "42")
+        self.assertEqual(self.kova("run", "main.kova", "--link-lib=dep.o").stdout.strip(), "42")
 
     def test_aggregate_constants_round_trip_through_metadata(self):
         self.package_artifact("types/shape", """\
@@ -290,7 +290,7 @@ pub const VALUE: Value = comptime Value { shape: shapes.Shape.Number(42), mode: 
         constants = {record["name"]: record["value"] for record in records["consts"]}
         self.assertEqual(constants["MODE"], "dep.Mode.Active")
         self.assertEqual(constants["VALUE"], "dep.Value { shape: types.shape.Shape.Number(42), mode: dep.Mode.Active, }")
-        self.source("main.keel", """\
+        self.source("main.kova", """\
 @qualified_imports
 package consumer
 import dep
@@ -307,10 +307,10 @@ fn main() {
     }
 }
 """)
-        self.assertEqual(self.kova("run", "main.keel").stdout.strip(), "42")
+        self.assertEqual(self.kova("run", "main.kova").stdout.strip(), "42")
 
     def test_private_comptime_closure_survives_metadata(self):
-        helper_source = self.source("helpers.keel", """\
+        helper_source = self.source("helpers.kova", """\
 package dep
 const FACTOR = 7
 comptime fn scale(value: i64) -> i64 { return value * FACTOR }
@@ -331,10 +331,10 @@ pub comptime fn answer(value: i64) -> i64 { return helper(value) }
         for record in helpers:
             self.assertTrue(record["source"].startswith(f'comptime fn {record["name"]}('))
         prelude = "@qualified_imports\npackage consumer\nimport dep\n"
-        self.source("main.keel", prelude + "fn main() { print_i64(comptime dep.answer(6)) }\n")
-        self.assertEqual(self.kova("run", "main.keel").stdout.strip(), "42")
-        self.source("main.keel", prelude + "fn main() { print_i64(comptime dep.helper(6)) }\n")
-        self.kova("check", "main.keel", error="E0211")
+        self.source("main.kova", prelude + "fn main() { print_i64(comptime dep.answer(6)) }\n")
+        self.assertEqual(self.kova("run", "main.kova").stdout.strip(), "42")
+        self.source("main.kova", prelude + "fn main() { print_i64(comptime dep.helper(6)) }\n")
+        self.kova("check", "main.kova", error="E0211")
 
     def test_transparent_reexport_and_opaque_newtype(self):
         a = self.package_artifact("a", """\
@@ -367,11 +367,11 @@ pub fn checked(value: i64) -> T { return a.checked(value) }
         self.assertNotIn("secret", json.dumps(original["layout"]))
 
         prelude = "@qualified_imports\npackage consumer\nimport b\n"
-        self.source("main.keel", prelude + """\
+        self.source("main.kova", prelude + """\
 pub fn forward(value: b.T) -> b.T { return value }
 fn main() { print_i64(forward(b.checked(42)).value) }
 """)
-        self.kova("build", "main.keel", "--link-lib=a.o", "--link-lib=b.o", "-o", "consumer")
+        self.kova("build", "main.kova", "--link-lib=a.o", "--link-lib=b.o", "-o", "consumer")
         result = subprocess.run(
             [self.root / ("consumer.exe" if os.name == "nt" else "consumer")],
             cwd=self.root, text=True, capture_output=True, timeout=30, check=True,
@@ -386,8 +386,8 @@ fn main() { print_i64(forward(b.checked(42)).value) }
             ("fn bad(x: b.Wrapped) -> b.T { return x }", "expected"),
         ):
             with self.subTest(body=body):
-                self.source("main.keel", prelude + body + "\n")
-                self.kova("check", "main.keel", error=diagnostic)
+                self.source("main.kova", prelude + body + "\n")
+                self.kova("check", "main.kova", error=diagnostic)
 
     def test_public_contract_cannot_expose_private_nominal_type(self):
         header = "@qualified_imports\npackage api\nstruct Hidden { value: i64 }\n"
@@ -398,16 +398,16 @@ fn main() { print_i64(forward(b.checked(42)).value) }
             "pub enum Leak { Entry(Hidden) }",
         ):
             with self.subTest(declaration=declaration):
-                self.source("api.keel", header + declaration + "\n")
-                self.kova("check", "api.keel", "--emit-bmeta", error="public contract exposes private type")
+                self.source("api.kova", header + declaration + "\n")
+                self.kova("check", "api.kova", "--emit-bmeta", error="public contract exposes private type")
 
     def test_tidy_fixes_only_resolved_imported_calls(self):
-        self.source("tools.keel", """\
+        self.source("tools.kova", """\
 package tools
 pub enum Choice { Number(i64) }
 pub fn parse() -> i64 { return 40 }
 """)
-        self.source("extras.keel", "package extras\npub fn one() -> i64 { return 1 }\n")
+        self.source("extras.kova", "package extras\npub fn one() -> i64 { return 1 }\n")
         before = """\
 package app
 import tools.{Choice, /* Keep this comment. */ parse as read}
@@ -418,24 +418,24 @@ fn main() {
     print_i64(read() + parse() + one())
 }
 """
-        path = self.source("main.keel", before)
+        path = self.source("main.kova", before)
         preview = subprocess.run(
-            [KOVA, "tidy", "--fix", "main.keel", "--check", "--json"],
+            [KOVA, "tidy", "--fix", "main.kova", "--check", "--json"],
             cwd=self.root, env=ENV, text=True, capture_output=True, timeout=120,
         )
         self.assertEqual(preview.returncode, 1, preview.stderr)
         self.assertTrue(json.loads(preview.stdout)["changed"])
         self.assertEqual(path.read_text(), before)
-        self.assertTrue(json.loads(self.kova("tidy", "--fix", "main.keel", "--json").stdout)["changed"])
+        self.assertTrue(json.loads(self.kova("tidy", "--fix", "main.kova", "--json").stdout)["changed"])
         after = path.read_text()
         self.assertIn("import tools\n", after)
         self.assertIn("import tools.{Choice}", after)
         self.assertIn("/* Keep this comment. */", after)
         self.assertIn("// read() and one() stay here.", after)
         self.assertIn("print_i64(tools.parse() + parse() + extras.one())", after)
-        self.assertFalse(json.loads(self.kova("tidy", "--fix", "main.keel", "--check", "--json").stdout)["changed"])
+        self.assertFalse(json.loads(self.kova("tidy", "--fix", "main.kova", "--check", "--json").stdout)["changed"])
         path.write_text("@qualified_imports\n" + after)
-        self.assertEqual(self.kova("run", "main.keel").stdout.strip(), "42")
+        self.assertEqual(self.kova("run", "main.kova").stdout.strip(), "42")
 
 
 if __name__ == "__main__":

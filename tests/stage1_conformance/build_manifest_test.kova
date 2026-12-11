@@ -1,0 +1,220 @@
+package kova_stage1
+
+// Standalone conformance harness (no compiler/CMake integration):
+//   d=$(mktemp -d); cp compiler/build_options.kova "$d/"
+//   cp tests/stage1_conformance/build_manifest_test.kova "$d/"
+//   build/macos-arm64-release/kova run "$d/build_manifest_test.kova"
+// Covers manifest/workspace parsing and build options.
+// Results own vector storage; strings follow the active mem scope, including embedded NUL bytes.
+import std.workspace.{ManifestDependency, manifest_fingerprint_valid, manifest_dependency_destroy,
+    build_manifest_destroy, workspace_manifest_destroy, parse_keel_mod, parse_manifest, parse_keel_work,
+    mod_kova_manifest_destroy, parse_mod_kova, inherit_workspace_dependency, BuildOptionValue}
+import build_options
+import std.collections.{Vec}
+import std.mem.{ArenaMgr}
+
+fn must[T](result: Result[T, String]) -> T {
+    return match result { Ok(value) => value, Err(error) => { assert_msg(false, error); must(result) } }
+}
+fn must_void(result: Result[void, String]) -> void { result catch error { assert_msg(false, error) } }
+fn bad[T](result: Result[T, String], fragment: String) -> void {
+    match result { Ok(_) => { assert_msg(false, "expected error: " + fragment) },
+        Err(error) => { assert_msg(build_text_contains(error, fragment), error) } }
+}
+fn option_value(dep: ManifestDependency, name: String) -> BuildOptionValue {
+    let mut i = 0
+    while i < dep.options.len() { let option = dep.options.index_get(i)
+        if option.name == name { return option.value }; i += 1 }
+    assert_msg(false, "missing option " + name); return BuildOptionValue.Bool(false)
+}
+fn test_names_versions() -> void {
+    assert_msg(build_name_valid("a") && build_name_valid("_private_42") && build_name_valid("lazy"), "package identifiers")
+    assert_msg(!build_name_valid("") && !build_name_valid("_") && !build_name_valid("fn") &&
+        !build_name_valid("a-b") && !build_name_valid("9a") && !build_name_valid("é"), "invalid package identifiers")
+    let mut long_name = ""; let mut i = 0
+    while i < 128 { long_name = long_name + "a"; i += 1 }
+    assert_msg(build_name_valid(long_name) && !build_name_valid(long_name + "a"), "name length boundary")
+    assert_msg(build_version_valid("0.0.0") && build_version_valid("4294967295.0.42"), "version components")
+    assert_msg(!build_version_valid("01.0.0") && !build_version_valid("1.2") && !build_version_valid("1.2.3.4") &&
+        !build_version_valid("1.2.3-alpha") && !build_version_valid("4294967296.0.0") && !build_version_valid("+1.2.3"), "strict versions")
+    let m = must(parse_manifest(".{name: \"solo\"}")); defer build_manifest_destroy(m)
+    assert_msg(m.name == "solo" && m.version == "0.1.0" && m.min_keel_version == "0.1.0", "native package defaults")
+    assert_eq(m.fingerprint, 0); assert_eq(m.deps.len(), 0)
+}
+fn test_package() -> void {
+    let m = must(parse_keel_mod("/* outer /* nested */ */ .{name: \"app\", version: \"1.2.3\", keel: \"0.4.2\", " +
+        "paths: [\"src\", \"mod.kova\",], capabilities: [.fs, .unsafe], dependencies: [\"legacy\"], links_native: Some(\"ssl\"), " +
+        "deps: .{local: .{package: \"library\", path: \"../library\", version: \"2.0.0\", lazy: true, options: .{" +
+        "enabled: true, limit: -9223372036854775808, maximum: 9223372036854775807, hex: 0x2a, binary: 0b1010, octal: 0o17," +
+        "label: \"a\\0b\\n\\t\\r\\\"\\\\\", backend: .fast}}}, build_deps: {tool: {version: \"1.0.0\"}}, dev_deps: {},}"))
+    defer build_manifest_destroy(m)
+    assert_msg(m.version == "1.2.3" && m.min_keel_version == "0.4.2" && m.links_native == "ssl", "package fields")
+    assert_eq(m.paths.len(), 2); assert_eq(m.capabilities.len(), 2); assert_eq(m.dependencies.len(), 1)
+    let dep = m.deps.index_get(0)
+    assert_msg(dep.alias == "local" && dep.package == "library" && dep.path == "../library" && dep.lazy, "path dependency")
+    assert_msg(!dep.workspace_alias.is_some(), "legacy concrete dependency")
+    match option_value(dep, "limit") { BuildOptionValue.Integer(value) => { assert_eq(value, -9223372036854775807 - 1) }, _ => { assert_msg(false, "i64 min") } }
+    match option_value(dep, "maximum") { BuildOptionValue.Integer(value) => { assert_eq(value, 9223372036854775807) }, _ => { assert_msg(false, "i64 max") } }
+    match option_value(dep, "hex") { BuildOptionValue.Integer(value) => { assert_eq(value, 42) }, _ => { assert_msg(false, "hex") } }
+    match option_value(dep, "binary") { BuildOptionValue.Integer(value) => { assert_eq(value, 10) }, _ => { assert_msg(false, "binary") } }
+    match option_value(dep, "octal") { BuildOptionValue.Integer(value) => { assert_eq(value, 15) }, _ => { assert_msg(false, "octal") } }
+    match option_value(dep, "label") { BuildOptionValue.Text(value) => { assert_eq(build_text_len(value), 8) }, _ => { assert_msg(false, "binary-safe string") } }
+    match option_value(dep, "backend") { BuildOptionValue.Tag(value) => { assert_msg(value == "fast", "enum option") }, _ => { assert_msg(false, "tag") } }
+    assert_eq(m.build_deps.len(), 1)
+    let directory_paths = must(parse_keel_mod("{name: \"app\", paths: [\"src/.\", \"src\"]}"))
+    defer build_manifest_destroy(directory_paths); assert_eq(directory_paths.paths.len(), 2)
+    let none = must(parse_keel_mod("{name: \"app\", links_native: None}")); defer build_manifest_destroy(none)
+    assert_msg(none.links_native == "", "optional links_native")
+}
+fn test_sources() -> void {
+    let hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let commit = "0123456789abcdef0123456789abcdef01234567"
+    let m = must(parse_keel_mod("{name: \"app\", deps: {gitlib: {git: \"git+https://example.com/repo\", rev: \"" + commit +
+        "\", hash: \"blake3:" + hash + "\"}, archive: {url: \"http://[::1]:8080/pkg%20a\", hash: \"" + hash + "\"}}}"))
+    defer build_manifest_destroy(m)
+    assert_msg(m.deps.index_get(0).hash == "blake3-" + hash && m.deps.index_get(1).hash == "blake3-" + hash, "hash normalization")
+    assert_msg(m.deps.index_get(0).rev == commit, "pinned Git revision")
+    bad(parse_keel_mod("{name: \"app\", deps: {lib: {path: \"lib\", git: \"https://host/repo\"}}}"), "invalid source")
+    bad(parse_keel_mod("{name: \"app\", deps: {lib: {version: \"1.0.0\", rev: \"main\"}}}"), "invalid source")
+    bad(parse_keel_mod("{name: \"app\", deps: {lib: {git: \"https://host/repo\", rev: \"main\", hash: \"" + hash + "\"}}}"), "Git")
+    bad(parse_keel_mod("{name: \"app\", deps: {lib: {git: \"http://host/repo\", rev: \"" + commit + "\", hash: \"" + hash + "\"}}}"), "Git")
+    bad(parse_keel_mod("{name: \"app\", deps: {lib: {url: \"https://user@host/pkg\", hash: \"" + hash + "\"}}}"), "URL")
+    bad(parse_keel_mod("{name: \"app\", deps: {lib: {url: \"https://host:65536/pkg\", hash: \"" + hash + "\"}}}"), "URL")
+    bad(parse_keel_mod("{name: \"app\", deps: {lib: {url: \"https://host/%00\", hash: \"" + hash + "\"}}}"), "URL")
+    bad(parse_keel_mod("{name: \"app\", deps: {lib: {path: \"lib\", hash: \"BAD\"}}}"), "BLAKE3")
+    // Fingerprint low word is the FNV-1a checksum; high word is nonzero.
+    assert_msg(manifest_fingerprint_valid("app", 0x123456781f6a832c), "native fingerprint checksum")
+    let valid = must(parse_keel_mod("{name: \"app\", fingerprint: 0x123456781f6a832c}")); defer build_manifest_destroy(valid)
+    bad(parse_keel_mod("{name: \"other\", fingerprint: 0x123456781f6a832c}"), "fingerprint")
+    bad(parse_keel_mod("{name: \"app\", fingerprint: 18446744073709551616}"), "overflowing")
+}
+fn test_workspace() -> void {
+    let m = must(parse_mod_kova("pub const workspace: Workspace = .{members: [\"packages/*\"], keel: \"0.4.2\", " +
+        "overrides: {local: \"../local\"}, registries: {central: \"sparse+https://example.com/index/\"}, " +
+        "remote_cache: {url: \"grpcs://cache\", mode: .read_write}, deps: {shared: {package: \"library\", path: \"vendor/lib\", " +
+        "version: \"1.0.0\", lazy: true, options: {backend: .fast, enabled: true, limit: 3}}}}; " +
+        "pub const mod: Mod = Mod {name: \"app\", deps: {local: {path: \"../local\"}, api: {workspace: \"shared\", " +
+        "options: {enabled: false, limit: -9223372036854775808, label: \"member\"}}}, " +
+        "build_deps: {shared: .workspace}, dev_deps: {helper: .workspace(\"shared\")}}"))
+    defer mod_kova_manifest_destroy(m)
+    let Some(p) = m.package else { assert_msg(false, "combined package"); return }
+    let Some(w) = m.workspace else { assert_msg(false, "combined workspace"); return }
+    assert_eq(w.members.len(), 1); assert_eq(w.registries.len(), 1)
+    assert_msg(w.min_keel_version == "0.4.2" && w.remote_cache_mode == "read_write", "workspace metadata")
+    let reference = p.deps.index_get(1)
+    assert_msg(reference.package == "" && reference.path == "", "unresolved workspace reference")
+    let Some(alias) = p.dev_deps.index_get(0).workspace_alias else { assert_msg(false, "explicit alias"); return }
+    assert_msg(alias == "shared", "named workspace reference")
+    let inherited = must(inherit_workspace_dependency(reference, w)); defer manifest_dependency_destroy(inherited)
+    assert_msg(inherited.package == "library" && inherited.path == "vendor/lib" && inherited.lazy && !inherited.workspace_alias.is_some(), "inherit workspace source")
+    match option_value(inherited, "enabled") { BuildOptionValue.Bool(value) => { assert_msg(!value, "member option wins") }, _ => { assert_msg(false, "bool option") } }
+    match option_value(w.deps.index_get(0), "enabled") { BuildOptionValue.Bool(value) => { assert_msg(value, "pool unchanged") }, _ => { assert_msg(false, "pool bool") } }
+    assert_eq(inherited.options.len(), 4)
+    let mut missing = reference; missing.workspace_alias = Some("missing"); bad(inherit_workspace_dependency(missing, w), "missing")
+    let mut mixed = reference; mixed.path = "override"; bad(inherit_workspace_dependency(mixed, w), "only specify options")
+    let standalone = must(parse_mod_kova("const mod = Mod {name: \"solo\"}")); defer mod_kova_manifest_destroy(standalone)
+    let work = must(parse_keel_work(".{members: [], overrides: {local: \"../lib\"}}")); defer workspace_manifest_destroy(work)
+    let only = must(parse_mod_kova("Workspace {members: []}")); defer mod_kova_manifest_destroy(only)
+    assert_msg(!only.package.is_some() && only.workspace.is_some(), "workspace-only")
+}
+fn test_diagnostics() -> void {
+    bad(parse_keel_mod("{}"), "missing or invalid package name")
+    bad(parse_keel_mod("{name: \"fn\"}"), "package name")
+    bad(parse_keel_mod("{name: \"app\", name: \"again\"}"), "duplicate field")
+    bad(parse_keel_mod("{name: \"app\", version: \"01.0.0\"}"), "MAJOR.MINOR.PATCH")
+    bad(parse_keel_mod("{name: \"app\", paths: [\"src\", \"./src\"]}"), "duplicate list")
+    bad(parse_keel_mod("{name: \"app\", paths: [\"../src\"]}"), "invalid list")
+    bad(parse_keel_mod("{name: \"app\", paths: [\"/src\"]}"), "invalid list")
+    bad(parse_keel_mod("{name: \"app\", capabilities: [.fs, .fs]}"), "duplicate capability")
+    bad(parse_keel_mod("{name: \"app\", capabilities: [.network]}"), "invalid capability")
+    bad(parse_keel_mod("{name: \"app\", deps: {lib: {}}}"), "invalid source")
+    bad(parse_keel_mod("{name: \"app\", deps: {lib: {workspace: \"shared\"}}}"), "unknown dependency field")
+    bad(parse_keel_mod("{name: \"app\", deps: {lib: {path: \"x\", options: {x: 9223372036854775808}}}}"), "i64 range")
+    bad(parse_keel_mod("{name: \"app\", deps: {lib: {path: \"x\", options: {x: -9223372036854775809}}}}"), "i64 range")
+    bad(parse_keel_mod("{name: \"app\", deps: {lib: {path: \"x\", options: {x: [1]}}}}"), "scalar option")
+    bad(parse_keel_mod("{name: \"app\"} trailing"), "trailing data")
+    bad(parse_keel_mod("{name: \"app\"; }"), "expected ,")
+    bad(parse_keel_mod("{name: \"unterminated"), "unterminated string")
+    bad(parse_keel_mod("/* unfinished"), "unterminated comment")
+    bad(parse_keel_mod("{name: \"app\", profile: {}}"), "unknown field")
+    bad(parse_keel_work("{}"), "missing members")
+    bad(parse_keel_work("{members: [\"../outside\"]}"), "invalid list")
+    bad(parse_keel_work("{members: [\"packages/**\"]}"), "invalid list")
+    bad(parse_keel_work("{members: [], deps: {}}"), "unknown field")
+    bad(parse_mod_kova(""), "mod.kova:1:1:")
+    bad(parse_mod_kova("Mod {\n  name: \"app\",\n  ?\n}"), "mod.kova:3:3:")
+    bad(parse_mod_kova("Mod {name: \"app\"}; Mod {name: \"duplicate\"}"), "duplicate Mod")
+    bad(parse_mod_kova("Workspace {members: []}; Workspace {members: []}"), "duplicate Workspace")
+    bad(parse_mod_kova("pub const mod: Mod = load_manifest()"), "manifest type")
+    bad(parse_mod_kova("const workspace = Mod {name: \"app\"}"), "manifest type")
+    bad(parse_mod_kova("Mod {name: \"prefix\" + \"suffix\"}"), "expected ,")
+    bad(parse_mod_kova("Mod {name: NAME}"), "static data")
+    bad(parse_mod_kova("Mod {name: \"app\", deps: {lib: .workspace(pool_alias)}}"), "string literal")
+    bad(parse_mod_kova("Mod {name: \"app\", deps: {lib: {workspace: \"\"}}}"), "invalid workspace")
+    bad(parse_mod_kova("Mod {name: \"app\", deps: {lib: {lazy: false, workspace: \"shared\"}}}"), "only specify options")
+    bad(parse_mod_kova("Workspace {members: [], deps: {lib: .workspace}}"), "must be concrete")
+    bad(parse_keel_mod("{name: \"app\", deps: {lib: {path: \"x\", options: {x: .fn}}}}"), "enum tag")
+    bad(parse_keel_mod("{name: \"app\", deps: {lib: {path: \"x\", options: {yield: true}}}}"), "invalid token")
+    bad(parse_keel_mod("{name: \"app\", links_native: \"a\nb\"}"), "unterminated string")
+    bad(parse_keel_mod("{name: \"app\", paths: [\"src/.\", \"./src/.\"]}"), "duplicate list")
+    let mut nested = "0"; let mut i = 0
+    while i < 66 { nested = "[" + nested + "]"; i += 1 }
+    bad(parse_keel_mod(nested), "nesting exceeds")
+}
+fn test_options() -> void {
+    let linux = must(build_target_parse("x86_64-unknown-linux-musl"))
+    assert_msg(linux.arch == "x86_64" && linux.os == "linux" && linux.abi == "musl", "vendor target")
+    let apple = must(build_target_parse("aarch64-apple-darwin")); assert_msg(apple.os == "darwin" && apple.abi == "gnu", "native target default ABI")
+    let wasm = must(build_target_parse("wasm32-wasi")); assert_msg(wasm.os == "wasi" && !wasm.system_libs, "two component target")
+    bad(build_target_parse("native"), "target"); bad(build_target_parse("-linux"), "architecture"); bad(build_target_parse("x86_64-"), "OS")
+    let debug = must(build_profile(false, "", "none")); assert_eq(debug.opt_level, 0)
+    let release = must(build_profile(true, "", "line-tables")); assert_eq(release.opt_level, 3)
+    assert_eq(must(build_profile(true, "-Os", "none")).opt_level, 4)
+    assert_eq(must(build_profile(false, "--opt=z", "none")).opt_level, 5)
+    bad(build_profile(false, "-O1", "none"), "optimization"); bad(build_profile(true, "", "full"), "symbols")
+    assert_msg(!build_cli_uint("18446744073709551616").is_some() && !build_cli_uint("+1").is_some() && !build_cli_uint(" 1").is_some(), "CLI unsigned bounds")
+    assert_msg(build_cli_uint("18446744073709551615").is_some(), "u64 max")
+    let options = build_options_new(); defer build_options_destroy(options)
+    must_void(build_feature_declare(options, "network", false)); bad(build_feature_declare(options, "network", false), "duplicate")
+    must_void(build_option_flag(options, "network", "1")); bad(build_option_flag(options, "network", "yes"), "bool")
+    bad(build_option_apply(options, "network", BuildOptionValue.Integer(1)), "type mismatch")
+    match options.definitions.index_get(0).current_value { BuildOptionValue.Bool(value) => { assert_msg(value, "failed application preserves option") }, _ => { assert_msg(false, "feature") } }
+    assert_msg(options.definitions.index_get(0).additive, "feature is additive")
+    let tags = Vec[String].new(); tags.push("fast"); tags.push("small")
+    must_void(build_option_declare(options, BuildOptionDef { name: "backend", description: "backend", default_value: BuildOptionValue.Tag("fast"),
+        current_value: BuildOptionValue.Tag("invalid"), enum_tags: tags, additive: false }))
+    must_void(build_option_flag(options, "backend", ".small")); bad(build_option_flag(options, "backend", ".unknown"), "enum tag")
+    bad(build_feature_declare(options, "Option_backend", false), "collides")
+    bad(build_option_flag(options, "missing", "true"), "unknown build option")
+    let empty = Vec[String].new()
+    must_void(build_option_declare(options, BuildOptionDef { name: "limit", description: "", default_value: BuildOptionValue.Integer(0),
+        current_value: BuildOptionValue.Integer(0), enum_tags: empty, additive: false }))
+    must_void(build_option_flag(options, "limit", "-9223372036854775808")); bad(build_option_flag(options, "limit", "9223372036854775808"), "i64")
+    bad(build_option_flag(options, "limit", "0x10"), "i64"); bad(build_option_flag(options, "limit", "+1"), "i64")
+    let string_tags = Vec[String].new()
+    must_void(build_option_declare(options, BuildOptionDef { name: "label", description: "", default_value: BuildOptionValue.Text("default"),
+        current_value: BuildOptionValue.Text("ignored"), enum_tags: string_tags, additive: false }))
+    must_void(build_option_flag(options, "label", "literal \"text\"")); bad(build_option_flag(options, "label", "a\0b"), "NUL")
+    let invalid_tags = Vec[String].new(); defer invalid_tags.destroy()
+    let invalid = BuildOptionDef { name: "invalid", description: "", default_value: BuildOptionValue.Integer(0),
+        current_value: BuildOptionValue.Integer(0), enum_tags: invalid_tags, additive: true }
+    bad(build_option_declare(options, invalid), "must be bool")
+    invalid_tags.push("fast"); bad(build_option_declare(options, invalid), "enum tags require")
+    let bad_tags = Vec[String].new(); defer bad_tags.destroy(); bad_tags.push("fast"); bad_tags.push("fast")
+    let mut choice = BuildOptionDef { name: "choice", description: "", default_value: BuildOptionValue.Tag("fast"),
+        current_value: BuildOptionValue.Tag("fast"), enum_tags: bad_tags, additive: false }
+    bad(build_option_declare(options, choice), "duplicate enum tag")
+    bad_tags.set(1, "small"); choice.default_value = BuildOptionValue.Tag("missing")
+    bad(build_option_declare(options, choice), "unknown enum tag")
+    assert_msg(!build_cli_i64("-9223372036854775809").is_some() && !build_cli_i64("1_000").is_some(), "strict CLI i64")
+    let negative = must(parse_keel_mod("{name: \"app\", deps: {x: {path: \"x\", options: {v: - /* signed */ 0x2a}}}}"))
+    defer build_manifest_destroy(negative)
+    match option_value(negative.deps.index_get(0), "v") { BuildOptionValue.Integer(value) => { assert_eq(value, -42) }, _ => { assert_msg(false, "signed literal trivia") } }
+
+}
+fn main() -> i64 {
+    let arena = ArenaMgr.create(16777216); defer arena.destroy()
+    with (mem: arena) { test_names_versions(); test_package(); test_sources(); test_workspace(); test_diagnostics(); test_options() }
+    println("build manifest and options conformance PASS")
+    return 0
+}

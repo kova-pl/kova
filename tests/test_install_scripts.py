@@ -21,12 +21,12 @@ NIGHTLY_STAMPS = (
     "v1.2.3-nightly.20991231", "v1.2.3-nightly.209912312359",
 )
 SHARED_CORE_MODULES = (
-    "core/obs/event_ring.keel",
-    "core/obs/events.keel",
-    "core/obs/incident_sink.keel",
-    "core/obs/ledger.keel",
-    "core/obs/log_anchor.keel",
-    "core/obs/log_export.keel",
+    "core/obs/event_ring.kova",
+    "core/obs/events.kova",
+    "core/obs/incident_sink.kova",
+    "core/obs/ledger.kova",
+    "core/obs/log_anchor.kova",
+    "core/obs/log_export.kova",
 )
 POWERSHELL = shutil.which("pwsh") or shutil.which("powershell")
 ENV_KEYS = ("VERSION", "PREFIX", "ASSET_DIR", "REPO")
@@ -45,11 +45,11 @@ def write_release(directory, tag, target, *, omit_runtime=False, omit_shared_cor
         companion: b"windows companion executable" if windows else b"#!/bin/sh\necho 'kova-obsd fixture'\n",
         "lib/libkeel_rt.a": b"new runtime",
         "include/keel/runtime.h": b"new header",
-        "std/core.keel": b"new standard library",
-        "x/module.keel": b"new package",
+        "std/core.kova": b"new standard library",
+        "x/module.kova": b"new package",
     }
     files.update({
-        module: f"package {module.removesuffix('.keel').replace('/', '.')}\n".encode()
+        module: f"package {module.removesuffix('.kova').replace('/', '.')}\n".encode()
         for module in SHARED_CORE_MODULES
     })
     if omit_runtime:
@@ -127,7 +127,7 @@ class InstallerCases:
 
     def seed_install(self):
         for name in (self.compiler, self.companion, "bin/other-tool", "lib/libkeel_rt.a",
-                     "lib/other.a", "include/keel/other.h", "std/stale.keel", "x/stale.keel"):
+                     "lib/other.a", "include/keel/other.h", "std/stale.kova", "x/stale.kova"):
             path = self.prefix / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b"existing")
@@ -146,9 +146,9 @@ class InstallerCases:
         self.assertFalse(list((self.prefix / "bin").glob("keel-obsd*")))
         self.assertEqual((self.prefix / "lib/libkeel_rt.a").read_bytes(), b"new runtime")
         self.assertTrue((self.prefix / "include/keel/runtime.h").is_file())
-        self.assertTrue((self.prefix / "core/obs/ledger.keel").is_file())
-        self.assertTrue((self.prefix / "std/core.keel").is_file())
-        self.assertTrue((self.prefix / "x/module.keel").is_file())
+        self.assertTrue((self.prefix / "core/obs/ledger.kova").is_file())
+        self.assertTrue((self.prefix / "std/core.kova").is_file())
+        self.assertTrue((self.prefix / "x/module.kova").is_file())
         self.assertFalse((self.prefix / ".kova-install.lock").exists())
 
     def assert_preserved(self, snapshot):
@@ -164,7 +164,7 @@ class InstallerCases:
         self.assert_installed()
         for name in ("bin/other-tool", "lib/other.a", "include/keel/other.h"):
             self.assertEqual((self.prefix / name).read_bytes(), b"existing")
-        for name in ("std/stale.keel", "x/stale.keel"):
+        for name in ("std/stale.kova", "x/stale.kova"):
             self.assertFalse((self.prefix / name).exists())
         self.assertFalse((self.root / "legacy prefix").exists())
 
@@ -363,7 +363,7 @@ class InstallerCases:
         self.assertIn("could not remove installation staging or backups", output.lower())
         self.assertNotIn("lock was held during backup cleanup", output.lower())
         self.assert_installed()
-        backups = list(self.prefix.glob(".kova-install.*/**/stale.keel"))
+        backups = list(self.prefix.glob(".kova-install.*/**/stale.kova"))
         self.assertTrue(backups)
         del self.env["INSTALL_TEST_FAIL_CLEANUP"]
         self.invoke()

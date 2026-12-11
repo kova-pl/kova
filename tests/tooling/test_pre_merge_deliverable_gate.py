@@ -154,7 +154,7 @@ class GateTests(unittest.TestCase):
 
     def test_cold_seed_parity_and_stage1_cache_invalidation(self) -> None:
         for path in ("bootstrap.lock", "scripts/ci_cache_helper.py", "scripts/bootstrap_lock.py",
-                     gate.PREPARATION, gate.WAIT_EXPORTS + ".keel", gate.SEED_STUBS):
+                     gate.PREPARATION, gate.WAIT_EXPORTS + ".kova", gate.SEED_STUBS):
             self.put(path, (ROOT / path).read_text(encoding="utf-8"))
         path = self.root / gate.SEED_STUBS
         code = path.read_text(encoding="utf-8")
@@ -204,7 +204,7 @@ class GateTests(unittest.TestCase):
             target.write_text(body)
             '''))
         self.put("tests/fixtures/good/mod.kova.in", 'Mod {name: "good"}\n')
-        self.put("tests/fixtures/legacy/keel.mod", '{name: "legacy"}\n')
+        self.put("tests/fixtures/legacy/mod.kova", '{name: "legacy"}\n')
         self.commit()
         status, report = self.run_gate()
         self.assertEqual(status, 1)

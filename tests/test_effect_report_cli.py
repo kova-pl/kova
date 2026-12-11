@@ -42,7 +42,7 @@ def main():
         for name, effect in (("before", "@no_suspend\n"), ("after", "")):
             case = root / name
             case.mkdir()
-            source = case / "report.keel"
+            source = case / "report.kova"
             source.write_text(
                 "package report\n" + effect + "pub fn worker() -> i64 { return 7 }\n"
                 "fn main() -> i64 { return worker() }\n", encoding="utf-8"

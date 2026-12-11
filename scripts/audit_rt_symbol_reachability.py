@@ -148,8 +148,8 @@ def c_inventory(root):
 def kova_exports(root):
     exports = set()
     runtime = root / "runtime"
-    roots = list(runtime.rglob("c_abi_exports.keel"))
-    wait_core = runtime / "sync/wait_core_exports.keel"
+    roots = list(runtime.rglob("c_abi_exports.kova"))
+    wait_core = runtime / "sync/wait_core_exports.kova"
     if wait_core.is_file():
         roots.append(wait_core)
     for path in sorted(roots):
@@ -164,7 +164,7 @@ def kova_exports(root):
 
 def production_paths(root, candidates):
     paths = sorted(path.relative_to(root) for directory in PRODUCTION_TREES
-                   for path in (root / directory).rglob("*.keel"))
+                   for path in (root / directory).rglob("*.kova"))
     rg = shutil.which("rg")
     if rg and paths and candidates:
         # Fixed-string prefilter only. Parse the same source tokens with or

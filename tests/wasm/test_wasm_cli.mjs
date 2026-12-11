@@ -54,8 +54,8 @@ function build(compiler, input, output, cwd, extra, env = {}) {
 async function standalone(compiler, work, stage1) {
   const memory64 = target.startsWith("wasm64-")
   const word = memory64 ? BigInt : Number
-  const source = join(work, "standalone.keel")
-  let fixture = await readFile(join(fixtures, "standalone.keel"), "utf8")
+  const source = join(work, "standalone.kova")
+  let fixture = await readFile(join(fixtures, "standalone.kova"), "utf8")
   // The frozen Stage-0 needs legacy FFI, Option fallback and string concatenation.
   if (!stage1) fixture = fixture.replaceAll('extern "C"', 'extern "c"')
     .replaceAll(" ?? ", " orelse ")
@@ -93,7 +93,7 @@ async function standalone(compiler, work, stage1) {
   assert.deepEqual([...memory.subarray(address, address + 2)], [42, 37])
   exports.keel_wasm_free_bytes(pointer)
 
-  const bufferSource = join(work, "single-buffer.keel")
+  const bufferSource = join(work, "single-buffer.kova")
   const bufferOutput = join(work, "single-buffer.wasm")
   await writeFile(bufferSource, `import std.bytes.{Bytes}
 fn main() -> i64 {
@@ -114,7 +114,7 @@ fn main() -> i64 {
 }
 
 async function standaloneBridge(compiler, work) {
-  const source = join(work, "pure.keel")
+  const source = join(work, "pure.kova")
   const output = join(work, "pure.wasm")
   await writeFile(source, "fn main() -> i64 { return 42 }")
   build(compiler, source, output, work, [`--target=${target}`])
@@ -129,7 +129,7 @@ async function standaloneBridge(compiler, work) {
 }
 
 async function standalonePruning(compiler, work, t) {
-  const input = join(work, "pure.keel")
+  const input = join(work, "pure.kova")
   const targetArg = `--target=${browserTarget}`
   const output = join(work, "min-size.wasm")
   build(compiler, input, output, work, [targetArg, "-Oz"])
@@ -169,7 +169,7 @@ async function standalonePruning(compiler, work, t) {
 }
 
 async function mutableIsland(compiler, work, stage1) {
-  const source = join(work, "island.keel")
+  const source = join(work, "island.kova")
   const output = join(work, "island.wasm")
   await writeFile(source, `import std.mem.{${stage1 ? "ArenaMgr, " : ""}MutIsland}
 struct Box { value: i64 }
@@ -193,11 +193,11 @@ fn main() -> i64 {
 }
 
 async function wasip2Stdout(compiler, work) {
-  const source = join(work, "stdout.keel")
+  const source = join(work, "stdout.kova")
   const output = join(work, "stdout.wasm")
   await writeFile(source, 'fn main() -> i64 {\n    println("WASI stdout")\n    return 42\n}\n')
   build(compiler, source, output, work, ["--target=wasm32-wasip2"])
-  const cfgSource = join(work, "cfg.keel")
+  const cfgSource = join(work, "cfg.kova")
   await writeFile(cfgSource, '@cfg(target_os: "wasip2")\nfn answer() -> i64 { return 42 }\nfn main() -> i64 { return answer() }\n')
   for (const triple of ["wasm32-wasip2", "wasm32-unknown-wasip2"]) {
     const checked = spawnSync(compiler, ["check", cfgSource, `--target=${triple}`, "--emit-llvm"],
@@ -210,7 +210,7 @@ async function wasip2Stdout(compiler, work) {
 }
 
 async function wasip2StructuredLogs(compiler, work) {
-  const source = join(work, "structured-log.keel")
+  const source = join(work, "structured-log.kova")
   const output = join(work, "structured-log.wasm")
   await writeFile(source, String.raw`
 import std.obs.{Logger, LogFields, LogLevel}
@@ -381,7 +381,7 @@ async function layered(compiler, work, t) {
   assert.ok(loader[1] + host[1] < 3000, "combined loader transfer budget")
   t.diagnostic(`loader raw/gzip bytes: entry ${loader.join("/")}, host ${host.join("/")}, total ${loader[0] + host[0]}/${loader[1] + host[1]}`)
 
-  const scores = join(app, "src", "scores.keel")
+  const scores = join(app, "src", "scores.kova")
   await writeFile(scores, (await readFile(scores, "utf8")).replace("return 20", "return 21"))
   const editLog = build(compiler, app, out, work, args, env)
   assert.deepEqual(editLog.match(/\[wasm-cache\] miss [^\n]+/g), ["[wasm-cache] miss scores"])
@@ -403,11 +403,11 @@ async function layered(compiler, work, t) {
 
   const other = join(work, "other")
   await cp(join(fixtures, "layered"), other, {recursive: true})
-  const otherManifest = join(other, "keel.mod")
+  const otherManifest = join(other, "mod.kova")
   await writeFile(otherManifest, (await readFile(otherManifest, "utf8")).replace('"app"', '"other"'))
-  const otherMain = join(other, "src", "main.keel")
+  const otherMain = join(other, "src", "main.kova")
   await writeFile(otherMain, (await readFile(otherMain, "utf8")).replace("package app", "package other"))
-  await cp(scores, join(other, "src", "scores.keel"))
+  await cp(scores, join(other, "src", "scores.kova"))
   const otherOut = join(other, "out")
   const otherLog = build(compiler, other, otherOut, work, args, {...env, KEEL_LOCAL_CACHE_DIR: join(other, "cache")})
   const secondProject = await readBundle(otherOut)
@@ -511,13 +511,13 @@ async function externalBase(compiler, work, t, stage1) {
     return {external, integrity: map.integrity}
   }
   const v1 = await run("v1", "-Os", 42n)
-  const scores = join(app, "src", "scores.keel")
+  const scores = join(app, "src", "scores.kova")
   await writeFile(scores, (await readFile(scores, "utf8")).replace("return 20", "return 21"))
   assert.deepEqual(await run("v2", "-Oz", 44n), v1)
 
   // Modern std packages require the Stage-1 ABI used by the base packer.
   if (stage1) {
-    const modernApp = join(work, "modern.keel")
+    const modernApp = join(work, "modern.kova")
     await writeFile(modernApp, `package modern
 import std.text.{split_once}
 import std.bytes.{Bytes}
@@ -537,7 +537,7 @@ fn main() -> i64 {
     return if pair.is_some() && text == "a=b" { modern_route.left() + modern_route.right() } else { 0 }
 }
 `)
-    await writeFile(join(work, "modern_route.keel"),
+    await writeFile(join(work, "modern_route.kova"),
       "package modern_route\npub\tfn left() -> i64 { return 19 }\npub\nfn right() -> i64 { return 23 }\n")
     const modern = await run("modern", "-Oz", 42n, modernApp, "std.text")
     assert.ok(modern.external[manifest.packages["std.bytes"].logical_id])
@@ -555,7 +555,7 @@ fn main() -> i64 {
 }
 
 async function nestedSuspension(compiler, work, stage1) {
-  const input = join(work, "main.keel")
+  const input = join(work, "main.kova")
   await writeFile(input, [
     "package nested_app",
     `import std.mem.{${stage1 ? "ArenaMgr, " : ""}LocalGcMgr, MutIsland}`,
@@ -574,7 +574,7 @@ async function nestedSuspension(compiler, work, stage1) {
     "    return first.mount() + 1",
     "}",
   ].join("\n"))
-  const first = join(work, "first.keel")
+  const first = join(work, "first.kova")
   const routeSource = [
     "package first",
     "lazy import second",
@@ -583,7 +583,7 @@ async function nestedSuspension(compiler, work, stage1) {
     "pub fn mount() -> i64 { return value() }",
   ].join("\n")
   await writeFile(first, routeSource)
-  await writeFile(join(work, "second.keel"), "package second\npub fn resolve() -> i64 { return 40 }\n")
+  await writeFile(join(work, "second.kova"), "package second\npub fn resolve() -> i64 { return 40 }\n")
 
   const output = join(work, "nested-output")
   const flags = [`--target=${browserTarget}`, "--wasm-chunks=layered", "-Oz"]
@@ -631,7 +631,7 @@ async function nestedSuspension(compiler, work, stage1) {
 }
 
 async function stage1ComptimeLoop(compiler, work) {
-  const input = join(work, "stage1-loop.keel")
+  const input = join(work, "stage1-loop.kova")
   await writeFile(input, `package stage1_loop
 fn main() -> i64 {
     let mut total = 39
@@ -653,8 +653,8 @@ async function projectSourceNamespace(compiler, work) {
   const project = join(work, "source-namespace")
   const directory = join(project, "@std", "json")
   await mkdir(directory, {recursive: true})
-  await writeFile(join(project, "keel.mod"), '.{name: "source_namespace", version: "0.1.0"}\n')
-  const input = join(directory, "json.keel")
+  await writeFile(join(project, "mod.kova"), '.{name: "source_namespace", version: "0.1.0"}\n')
+  const input = join(directory, "json.kova")
   await writeFile(input, `package source_namespace
 import std.json.{JsonBuilder}
 fn main() -> i64 {
@@ -699,7 +699,7 @@ async function incompleteModularRuntime(compiler, work) {
     }
   }
 
-  const input = join(work, "checked-multiply.keel")
+  const input = join(work, "checked-multiply.kova")
   await writeFile(input, `package checked_multiply
 extern "C" fn wasm_test_factor(index: i32) -> i64
 fn main() -> i64 {
@@ -727,8 +727,8 @@ fn main() -> i64 {
 }
 
 async function selectiveLazyType(compiler, work) {
-  const input = join(work, "selective.keel")
-  await writeFile(join(work, "widgets.keel"), `package widgets
+  const input = join(work, "selective.kova")
+  await writeFile(join(work, "widgets.kova"), `package widgets
 pub struct Widget { pub value: i64 }
 impl Widget {
     @no_suspend
@@ -771,11 +771,11 @@ fn main() -> i64 {
 }
 
 async function genericHomes(compiler, work, stage1) {
-  const input = join(work, "homes.keel")
-  await writeFile(join(work, "generic.keel"), `package generic
+  const input = join(work, "homes.kova")
+  await writeFile(join(work, "generic.kova"), `package generic
 pub fn identity[T](value: T) -> T { return value }
 `)
-  await writeFile(join(work, "orders.keel"), `package orders
+  await writeFile(join(work, "orders.kova"), `package orders
 import generic.{identity}
 pub struct Order { pub value: i64 }
 pub fn make() -> Order { return identity[Order](Order { value: 23 }) }
@@ -809,8 +809,8 @@ fn main() -> i64 {
 }
 
 async function entryResultLayouts(compiler, work, stage1) {
-  const source = join(work, "layout.keel")
-  await writeFile(join(work, "layout_dep.keel"),
+  const source = join(work, "layout.kova")
+  await writeFile(join(work, "layout_dep.kova"),
     "package layout_dep\npub fn value() -> i64 { return 42 }\n")
   const cases = [
     ["void", "let _value = layout_dep.value()", undefined],
@@ -859,7 +859,7 @@ fn main() -> ${type} { ${body} }
 }
 
 async function trappedWaker(compiler, work, stage1) {
-  const source = join(work, "waker.keel")
+  const source = join(work, "waker.kova")
   const output = join(work, "waker-output")
   await writeFile(source, `package waker_app
 lazy import waker_dep
@@ -876,7 +876,7 @@ fn main() -> i64 {
     return value
 }
 `)
-  await writeFile(join(work, "waker_dep.keel"),
+  await writeFile(join(work, "waker_dep.kova"),
     "package waker_dep\npub fn value() -> i64 { return 42 }\n")
   build(compiler, source, output, work, [`--target=${browserTarget}`, "--wasm-chunks=layered", "--wasm-debug"])
   const bundle = await readBundle(output)
@@ -916,14 +916,14 @@ fn main() -> i64 {
 }
 
 async function layeredBuffer(compiler, work, stage1) {
-  const source = join(work, "buffer-app.keel")
+  const source = join(work, "buffer-app.kova")
   const output = join(work, "buffer-bundle")
   await writeFile(source, `package buffer_app
 lazy import buffer_route
 
 fn main() -> i64 { return buffer_route.read() }
 `)
-  await writeFile(join(work, "buffer_route.keel"), `package buffer_route
+  await writeFile(join(work, "buffer_route.kova"), `package buffer_route
 import std.bytes.{Bytes}
 
 pub fn read() -> i64 {
@@ -955,7 +955,7 @@ pub fn read() -> i64 {
 }
 
 async function layeredCrypto(compiler, work) {
-  const source = join(work, "crypto_app.keel")
+  const source = join(work, "crypto_app.kova")
   const output = join(work, "crypto-bundle")
   await writeFile(source, `import std.bytes.{Bytes}
 import std.crypto.{CryptoErr, aes256_gcm_open, aes256_gcm_seal, random_bytes, sha512, zeroize}

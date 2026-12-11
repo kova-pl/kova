@@ -318,19 +318,19 @@ class DebugDecodeMigrationTests(unittest.TestCase):
     def test_release_metadata(self):
         # test_debug_decode.cpp:184-217 plus main:409-417 object parity.
         first, first_obj = self.link(
-            self.kir("/keel-ws/app/src/main.keel", "/keel-pkg/calc@1.0-aabbccdd/lib/calc.keel"),
+            self.kir("/keel-ws/app/src/main.kova", "/keel-pkg/calc@1.0-aabbccdd/lib/calc.kova"),
             "metadata-a",
         )
         second, second_obj = self.link(
-            self.kir("/keel-ws/app/src/main.keel", "/keel-pkg/calc@1.0-aabbccdd/lib/calc.keel"),
+            self.kir("/keel-ws/app/src/main.kova", "/keel-pkg/calc@1.0-aabbccdd/lib/calc.kova"),
             "metadata-b",
         )
         self.assertEqual(first_obj.read_bytes(), second_obj.read_bytes())
         debug = self.debug_file(first)
         text = self.dwarfdump_debug(debug)
         self.assertIn('DW_AT_comp_dir\t(".")', text)
-        self.assertIn('DW_AT_call_file\t("/keel-ws/app/src/main.keel")', text)
-        self.assertIn('DW_AT_call_file\t("/keel-pkg/calc@1.0-aabbccdd/lib/calc.keel")', text)
+        self.assertIn('DW_AT_call_file\t("/keel-ws/app/src/main.kova")', text)
+        self.assertIn('DW_AT_call_file\t("/keel-pkg/calc@1.0-aabbccdd/lib/calc.kova")', text)
         self.assertIn("DW_TAG_inlined_subroutine", text)
         self.assertNotIn("DW_TAG_variable", text)
         self.assertNotIn("DW_TAG_formal_parameter", text)
@@ -362,7 +362,7 @@ class DebugDecodeMigrationTests(unittest.TestCase):
             if not tool:
                 self.skipTest("llvm-readelf or readelf is required to verify ELF build IDs")
             option, label = "--notes", "Build ID:"
-        exe, _ = self.link(self.kir("/keel-ws/app/src/main.keel", "/keel-pkg/calc@1.0-aabbccdd/lib/calc.keel"), "sidecar")
+        exe, _ = self.link(self.kir("/keel-ws/app/src/main.kova", "/keel-pkg/calc@1.0-aabbccdd/lib/calc.kova"), "sidecar")
         debug = self.debug_file(exe)
         self.assertTrue(debug.is_file(), debug)
         ids = []
@@ -381,20 +381,20 @@ class DebugDecodeMigrationTests(unittest.TestCase):
     @RELEASE_SIDECAR_REQUIRED
     def test_external_source_paths(self):
         # test_debug_decode.cpp:156-181. path_virtualizer itself is blocker 1.
-        first, first_obj = self.link(self.kir("../dep-a/src/../util.keel", "../dep-b/util.keel"), "external-a")
+        first, first_obj = self.link(self.kir("../dep-a/src/../util.kova", "../dep-b/util.kova"), "external-a")
         text = self.dwarfdump_debug(self.debug_file(first))
         self.assertIn('DW_AT_name\t("/keel-ext/', text)
         self.assertIn('DW_AT_comp_dir\t(".")', text)
         metadata = "\n".join(line for line in text.splitlines() if "DW_AT" in line)
         self.assertNotIn("../", metadata)
         self.assertNotIn(str(self.work), metadata)
-        second, second_obj = self.link(self.kir("../dep-a/util.keel", "../dep-b/util.keel"), "external-b")
+        second, second_obj = self.link(self.kir("../dep-a/util.kova", "../dep-b/util.kova"), "external-b")
         self.assertEqual(first_obj.read_bytes(), second_obj.read_bytes())
 
     @RELEASE_SIDECAR_REQUIRED
     def test_symbolization(self):
         # test_debug_decode.cpp:275-372.
-        exe, _ = self.link(self.kir("/keel-ws/app/src/main.keel", "/keel-pkg/calc@1.0-aabbccdd/lib/calc.keel"), "symbols")
+        exe, _ = self.link(self.kir("/keel-ws/app/src/main.kova", "/keel-pkg/calc@1.0-aabbccdd/lib/calc.kova"), "symbols")
         packet = self.work / "controlled-trap.kcp"
         env = {**os.environ, "KEEL_CRASH_OUT": str(packet)}
         run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=180, env=env)
@@ -441,7 +441,7 @@ class DebugDecodeMigrationTests(unittest.TestCase):
         self.assertGreaterEqual(len(chain), 2)
         self.assertEqual(chain[0]["function"], "leaf")
         self.assertEqual(chain[0]["line"], 11)
-        self.assertEqual(chain[0]["file"], "/keel-pkg/calc@1.0-aabbccdd/lib/calc.keel")
+        self.assertEqual(chain[0]["file"], "/keel-pkg/calc@1.0-aabbccdd/lib/calc.kova")
         self.assertEqual(chain[1]["function"], "middle")
         self.assertEqual(chain[1]["line"], 21)
         self.assertTrue(trap["frames"])
@@ -493,7 +493,7 @@ class DebugDecodeMigrationTests(unittest.TestCase):
     def test_release_c_bridge(self):
         # test_debug_decode.cpp:374-381 (C ABI at -O2).
         self.need_probe()
-        kir = self.kir("/keel-ws/app/src/main.keel", "/keel-pkg/calc@1.0-aabbccdd/lib/calc.keel")
+        kir = self.kir("/keel-ws/app/src/main.kova", "/keel-pkg/calc@1.0-aabbccdd/lib/calc.kova")
         path = self.work / "c-bridge.kir"
         path.write_text(kir, encoding="utf-8")
         exe = self.work / "from-c"
@@ -509,7 +509,7 @@ class DebugDecodeMigrationTests(unittest.TestCase):
     def test_release_capture_selection(self):
         # test_debug_decode.cpp:383-405; env is child-only.
         self.need_probe()
-        kir = self.kir("/keel-ws/app/src/main.keel", "/keel-pkg/calc@1.0-aabbccdd/lib/calc.keel")
+        kir = self.kir("/keel-ws/app/src/main.kova", "/keel-pkg/calc@1.0-aabbccdd/lib/calc.kova")
         packet = self.work / "capture-selection.kcp"
         clean = {k: v for k, v in os.environ.items() if k != "KEEL_CRASH_OUT"}
         compact_exe, _ = self.link(kir, "compact", probe_mode="link-compact", env=clean)
@@ -534,7 +534,7 @@ class DebugDecodeMigrationTests(unittest.TestCase):
         # test_debug_decode.cpp:209-211, with emissionKind/landingpad as blocker 2.
         self.need_probe()
         path = self.work / "inspect.kir"
-        path.write_text(self.kir("/keel-ws/app/src/main.keel", "/keel-pkg/calc@1.0-aabbccdd/lib/calc.keel"), encoding="utf-8")
+        path.write_text(self.kir("/keel-ws/app/src/main.kova", "/keel-pkg/calc@1.0-aabbccdd/lib/calc.kova"), encoding="utf-8")
         result = subprocess.run(
             [str(self.probe), "inspect", str(path)], capture_output=True, text=True, timeout=180,
         )

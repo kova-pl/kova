@@ -25,11 +25,11 @@ EXPORT = re.compile(
 )
 # These legacy API sketches ship beside the source that implements them.
 REFERENCE_IMPLEMENTATIONS = {
-    "collections/btree/btree_contract.kova": "collections/btree/btree.keel",
-    "collections/lru/lru_contract.kova": "collections/lru/lru.keel",
-    "iter/generic/iterator_contract.kova": "iter/generic/generic.keel",
-    "sync/rwlock/rwlock.kova": "sync/rwlock/rwlock.keel",
-    "unicode/text/text.kova": "unicode/text/text.keel",
+    "collections/btree/btree_contract.kova": "collections/btree/btree.kova",
+    "collections/lru/lru_contract.kova": "collections/lru/lru.kova",
+    "iter/generic/iterator_contract.kova": "iter/generic/generic.kova",
+    "sync/rwlock/rwlock.kova": "sync/rwlock/rwlock.kova",
+    "unicode/text/text.kova": "unicode/text/text.kova",
 }
 REFERENCE_PREFIXES = ("// Reference-only ", "// Keel public API reference ")
 # kova emits one Make rule, doubling dollar signs and escaping whitespace,
@@ -62,7 +62,7 @@ def public_sources(directory, internal):
             continue
         if path.is_dir():
             yield from public_sources(path, internal)
-        elif path.suffix in {".keel", ".kova"}:
+        elif path.suffix in {".kova", ".kova"}:
             yield path
 
 
@@ -146,7 +146,7 @@ def verify_dependencies(depfile, distribution, entry):
 
 
 def check_import(compiler, consumer, distribution, package, symbol, env, *, reserved):
-    entry = consumer / (package + ".keel")
+    entry = consumer / (package + ".kova")
     output = entry.with_suffix(".o")
     depfile = entry.with_suffix(".d")
     entry.write_text(f"import {package}.{{{symbol}}}\nfn main() -> void {{}}\n", encoding="utf-8")

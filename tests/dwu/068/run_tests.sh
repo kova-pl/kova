@@ -33,19 +33,19 @@ trap cleanup EXIT
 
 cd "$root"
 "$compiler" fmt --check \
-    "$root/std/fs/capability/capability.keel" \
-    "$root/std/fs/embed/embed.keel" \
-    "$here/main.keel" \
-    "$here/read_dir_copy.keel" \
-    "$here/builder_ownership.keel"
-"$compiler" check "$here/main.keel"
-if "$compiler" check "$here/read_dir_copy.keel" >"$scratch/read-dir-copy.log" 2>&1 ||
+    "$root/std/fs/capability/capability.kova" \
+    "$root/std/fs/embed/embed.kova" \
+    "$here/main.kova" \
+    "$here/read_dir_copy.kova" \
+    "$here/builder_ownership.kova"
+"$compiler" check "$here/main.kova"
+if "$compiler" check "$here/read_dir_copy.kova" >"$scratch/read-dir-copy.log" 2>&1 ||
     ! grep -Fq 'error[E0713]: implicit copy of `@unique` value `snapshot`' "$scratch/read-dir-copy.log"; then
     cat "$scratch/read-dir-copy.log" >&2
     printf 'expected the compiler to reject copying ReadDir\n' >&2
     exit 1
 fi
-if "$compiler" check "$here/builder_ownership.keel" >"$scratch/builder-ownership.log" 2>&1 ||
+if "$compiler" check "$here/builder_ownership.kova" >"$scratch/builder-ownership.log" 2>&1 ||
     ! grep -Fq 'error[E0713]: implicit copy of `@unique` value `copied_builder`' "$scratch/builder-ownership.log" ||
     ! grep -Fq 'error[E0208]: use of moved value `built_builder`' "$scratch/builder-ownership.log" ||
     ! grep -Fq 'error[E0208]: use of moved value `destroyed_builder`' "$scratch/builder-ownership.log"; then
@@ -53,8 +53,8 @@ if "$compiler" check "$here/builder_ownership.keel" >"$scratch/builder-ownership
     printf 'expected the compiler to reject copying or reusing EmbedFsBuilder\n' >&2
     exit 1
 fi
-TMPDIR="$scratch" "$compiler" run "$here/main.keel" >"$scratch/stdout"
+TMPDIR="$scratch" "$compiler" run "$here/main.kova" >"$scratch/stdout"
 cat "$scratch/stdout"
 diff -u "$here/main.stdout" "$scratch/stdout"
-TMPDIR="$scratch" "$compiler" run "$here/main.keel" --sanitize=mem >"$scratch/sanitized.stdout"
+TMPDIR="$scratch" "$compiler" run "$here/main.kova" --sanitize=mem >"$scratch/sanitized.stdout"
 diff -u "$here/main.stdout" "$scratch/sanitized.stdout"

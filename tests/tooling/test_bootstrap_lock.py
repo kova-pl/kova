@@ -35,8 +35,8 @@ class RepositoryFixture(unittest.TestCase):
         git(self.root, "init", "-q")
         git(self.root, "config", "user.name", "Tooling Test")
         git(self.root, "config", "user.email", "tooling@example.invalid")
-        self.write("compiler/noise.keel", "package noise\n")
-        self.write("compiler/compiler.keel", "package compiler\n")
+        self.write("compiler/noise.kova", "package noise\n")
+        self.write("compiler/compiler.kova", "package compiler\n")
         self.write("compiler/backend/llvm/bridge/llvm_bridge.cpp", "int bridge = 1;\n")
         self.write("compiler/backend/llvm/bridge/llvm_bridge.h", "#define ABI 1\n")
         self.write("runtime/native/runtime.c", "int runtime = 1;\n")
@@ -81,10 +81,10 @@ class TreeHashTests(RepositoryFixture):
         self.assertRegex(first["runtime_cache_key"], r"^[0-9a-f]{64}$")
         self.write("docs/unrelated.md", "changed\n")
         self.assertEqual(first, lock.cache_keys(self.root))
-        self.write("compiler/noise.keel", "package noise\n// compiler\n")
+        self.write("compiler/noise.kova", "package noise\n// compiler\n")
         self.assertEqual(first["runtime_cache_key"], lock.cache_keys(self.root)["runtime_cache_key"])
         self.assertNotEqual(first["compiler_cache_key"], lock.cache_keys(self.root)["compiler_cache_key"])
-        self.write("compiler/noise.keel", "package noise\n")
+        self.write("compiler/noise.kova", "package noise\n")
         self.assertEqual(first, lock.cache_keys(self.root))
 
     def test_lock_file_is_a_compiler_input_only(self):
@@ -127,8 +127,8 @@ class TreeHashTests(RepositoryFixture):
 
     def test_staged_modifications_are_reflected(self):
         baseline = lock.cache_keys(self.root)
-        self.write("compiler/compiler.keel", "package compiler\n// staged\n")
-        git(self.root, "add", "compiler/compiler.keel")
+        self.write("compiler/compiler.kova", "package compiler\n// staged\n")
+        git(self.root, "add", "compiler/compiler.kova")
         self.assertNotEqual(baseline["compiler_cache_key"], lock.cache_keys(self.root)["compiler_cache_key"])
 
     def test_deleted_and_added_files_are_reflected(self):
@@ -142,7 +142,7 @@ class TreeHashTests(RepositoryFixture):
 
     def test_deletion_in_scoped_clean_tree_changes_only_scope(self):
         baseline = lock.cache_keys(self.root)
-        (self.root / "compiler/compiler.keel").unlink()
+        (self.root / "compiler/compiler.kova").unlink()
         changed = lock.cache_keys(self.root)
         self.assertNotEqual(baseline["compiler_cache_key"], changed["compiler_cache_key"])
         self.assertEqual(baseline["runtime_cache_key"], changed["runtime_cache_key"])
@@ -152,7 +152,7 @@ class TreeHashTests(RepositoryFixture):
         baseline = lock.cache_keys(self.root)
         target = self.root / "compiler/backend/llvm/bridge/llvm_bridge.cpp"
         target.unlink()
-        target.symlink_to(self.root / "compiler/compiler.keel")
+        target.symlink_to(self.root / "compiler/compiler.kova")
         changed = lock.cache_keys(self.root)
         self.assertNotEqual(baseline["compiler_cache_key"], changed["compiler_cache_key"])
         self.assertIn(
@@ -225,7 +225,7 @@ class ReceiptTests(RepositoryFixture):
         lock.write_receipt(self.root, receipt_path)
         changes = [
             ("docs/unrelated.md", "changed\n", False, False),
-            ("compiler/compiler.keel", "package compiler\n// changed\n", True, False),
+            ("compiler/compiler.kova", "package compiler\n// changed\n", True, False),
             ("runtime/native/runtime.c", "int runtime = 2;\n", False, True),
         ]
         for relative, contents, compiler, runtime in changes:
@@ -271,7 +271,7 @@ class ReceiptTests(RepositoryFixture):
             "rebuild_runtime": False,
             "reason": "cache receipt and worktree match",
         })
-        self.write("compiler/compiler.keel", "package compiler\n// changed\n")
+        self.write("compiler/compiler.kova", "package compiler\n// changed\n")
         github = self.root / "output"
         with redirect_stdout(io.StringIO()):
             self.assertEqual(lock.main([
@@ -387,7 +387,7 @@ class LockValidationTests(unittest.TestCase):
             subprocess.run(["git", "-C", str(root), "config", "user.name", "Test"], check=True)
             subprocess.run(["git", "-C", str(root), "config", "user.email", "test@example.invalid"], check=True)
             (root / "compiler").mkdir()
-            (root / "compiler/compiler.keel").write_text("package compiler\n")
+            (root / "compiler/compiler.kova").write_text("package compiler\n")
             (root / "bootstrap.lock").write_text(json.dumps(RepositoryFixture.lock_document()))
             subprocess.run(["git", "-C", str(root), "add", "."], check=True)
             subprocess.run(["git", "-C", str(root), "commit", "-q", "-m", "fixture"], check=True)

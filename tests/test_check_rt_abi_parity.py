@@ -60,8 +60,8 @@ second S 0 1
                 "runtime/native/a.c": b"// line\n\n",
                 "runtime/native/private.h": b"",
                 "runtime/abi/include/keel/runtime/public.h": b"last line",
-                "runtime/obs/wire.keel": b"one\r\ntwo\r\n",
-                "std/ignored.keel": b"ignored\n",
+                "runtime/obs/wire.kova": b"one\r\ntwo\r\n",
+                "std/ignored.kova": b"ignored\n",
             }.items():
                 path = root / name
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -72,7 +72,7 @@ second S 0 1
             self.assertEqual(output.getvalue().split(), [
                 "2", "runtime/native/a.c", "2", "C", "sources", "total",
                 "1", "runtime/abi/include/keel/runtime/public.h", "0", "runtime/native/private.h",
-                "1", "C", "headers", "total", "2", "runtime/obs/wire.keel",
+                "1", "C", "headers", "total", "2", "runtime/obs/wire.kova",
                 "2", "Kova", "sources", "total", "3", "C", "runtime", "total",
             ])
 

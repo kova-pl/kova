@@ -7,7 +7,7 @@ namespace KovarAutoharnessCas
 def i64Min : Int := -9223372036854775808
 def i64Max : Int := 9223372036854775807
 
-/-- Exact semantics of `std.math.abs_i64` (`std/math/math.keel:49-53`). -/
+/-- Exact semantics of `std.math.abs_i64` (`std/math/math.kova:49-53`). -/
 def stdAbsI64 (value : Int) : Int :=
   if decide (value = i64Min) then
     i64Max
@@ -28,7 +28,7 @@ theorem std_abs_i64_no_overflow (value : Int)
   · simp [hmin]
   · by_cases hneg : value < 0 <;> simp [hmin, hneg] <;> omega
 
-/-- Exact semantics of `std.math.unsigned_magnitude` (`std/math/math.keel:141-143`):
+/-- Exact semantics of `std.math.unsigned_magnitude` (`std/math/math.kova:141-143`):
     `if value < 0 { (-(value + 1)) as u64 + 1 } else { value as u64 }`. -/
 def stdUnsignedMag (value : Int) : Int :=
   if decide (value < 0) then

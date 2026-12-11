@@ -10,7 +10,7 @@ else
     kova="$suite_dir/../../../build/kova"
 fi
 
-find "$suite_dir" -type f -name '*.keel' -print0 | (
+find "$suite_dir" -type f -name '*.kova' -print0 | (
     total=0
     while IFS= read -r -d '' test_file; do
         printf 'Running %s\n' "${test_file#"$suite_dir"/}"
@@ -31,7 +31,7 @@ find "$suite_dir" -type f -name '*.keel' -print0 | (
     done
 
     if (( total == 0 )); then
-        printf 'No .keel test files found in %s\n' "$suite_dir" >&2
+        printf 'No .kova test files found in %s\n' "$suite_dir" >&2
         exit 1
     fi
     printf '%d std.iter tests passed\n' "$total"

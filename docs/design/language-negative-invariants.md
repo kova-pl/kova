@@ -4,11 +4,11 @@ The CEO ratified these four permanent prohibitions by a 2–0 decision. Language
 
 ## 1. Trait implementations are exhaustive
 
-Trait default method bodies are prohibited. A trait declares its required methods, and each implementation provides every required method body. The compiler reports `E0723` for a missing method and rejects `@explicit` as a trait annotation. Shared behavior belongs in separately declared functions that implementations call explicitly. [Missing-method conformance case](../../tests/stage1_conformance/core_i6_neg_missing_method.keel)
+Trait default method bodies are prohibited. A trait declares its required methods, and each implementation provides every required method body. The compiler reports `E0723` for a missing method and rejects `@explicit` as a trait annotation. Shared behavior belongs in separately declared functions that implementations call explicitly. [Missing-method conformance case](../../tests/stage1_conformance/core_i6_neg_missing_method.kova)
 
 ## 2. Behavioral specifications are pure Kova
 
-An external YAML behavioral specification DSL is prohibited. Write the behavioral oracle as a pure Kova `spec_*` predicate and exercise it from `@test` functions. The predicate expresses the full outcome contract, including tie-breaks and boundary inputs. The FV-T3 target walk specifies distance, signed-value order, and stable input order, and covers the full signed span beginning at `i64.MIN`. [FV-T3 and expected-failure conformance case](../../tests/conformance/spec_ratchet_e1905_p0.keel)
+An external YAML behavioral specification DSL is prohibited. Write the behavioral oracle as a pure Kova `spec_*` predicate and exercise it from `@test` functions. The predicate expresses the full outcome contract, including tie-breaks and boundary inputs. The FV-T3 target walk specifies distance, signed-value order, and stable input order, and covers the full signed span beginning at `i64.MIN`. [FV-T3 and expected-failure conformance case](../../tests/conformance/spec_ratchet_e1905_p0.kova)
 
 A pending contract test may state its reason with `@test("name", todo: "reason")`. The runner executes it in an isolated subprocess. A failing case is reported as `TODO/XFAIL`, and a passing case fails the run with `E0810` until `todo:` is removed. Production has no `@todo` annotation. The production placeholder is the diverging `std.todo(...) -> !` call.
 

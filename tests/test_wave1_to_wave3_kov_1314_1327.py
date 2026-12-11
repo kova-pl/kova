@@ -15,14 +15,14 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 class TestWave1ToWave3Kov1314To1327(unittest.TestCase):
     def test_wave1_kov_1316_multi_cb_effects_build_profile_and_composition_root(self) -> None:
-        ann_eff = (ROOT / "compiler/annotation_effects.keel").read_text()
-        state_core = (ROOT / "compiler/state_core.keel").read_text()
-        site_map = (ROOT / "compiler/diagnostics/site_map_manifest.keel").read_text()
+        ann_eff = (ROOT / "compiler/annotation_effects.kova").read_text()
+        state_core = (ROOT / "compiler/state_core.kova").read_text()
+        site_map = (ROOT / "compiler/diagnostics/site_map_manifest.kova").read_text()
         rt_debug = (ROOT / "runtime/native/rt_debug.c").read_text()
 
         self.assertIn("fn effect_param_selected(", ann_eff)
         self.assertIn("fn check_composition_root_leak(", ann_eff)
-        meta_sup = (ROOT / "compiler/parser_meta_ct_support.keel").read_text()
+        meta_sup = (ROOT / "compiler/parser_meta_ct_support.kova").read_text()
         self.assertIn("check_composition_root_leak(st,", meta_sup)
         self.assertNotIn("effect_param + 1", meta_sup)
         self.assertIn("Unknown != No", state_core)
@@ -33,10 +33,10 @@ class TestWave1ToWave3Kov1314To1327(unittest.TestCase):
         self.assertIn("_Static_assert(sizeof(keel_build_profile_16b_t) == 16", rt_debug)
 
     def test_wave1_kov_1317_three_layer_bmeta_and_effect_diff(self) -> None:
-        bmeta_emit = (ROOT / "compiler/bmeta_emit.keel").read_text()
-        bmeta_manifest = (ROOT / "compiler/bmeta_manifest.keel").read_text()
-        cache_store = (ROOT / "compiler/host_artifact_cache_store.keel").read_text()
-        effect_diff = (ROOT / "compiler/diagnostics/effect_diff_cli.keel").read_text()
+        bmeta_emit = (ROOT / "compiler/bmeta_emit.kova").read_text()
+        bmeta_manifest = (ROOT / "compiler/bmeta_manifest.kova").read_text()
+        cache_store = (ROOT / "compiler/host_artifact_cache_store.kova").read_text()
+        effect_diff = (ROOT / "compiler/diagnostics/effect_diff_cli.kova").read_text()
 
         self.assertIn("l3_abi_anchored_to_l1", bmeta_emit)
         self.assertIn("l1_public_contract", bmeta_manifest)
@@ -52,12 +52,12 @@ class TestWave1ToWave3Kov1314To1327(unittest.TestCase):
         flight_watchdog = (ROOT / "runtime/obs/flight_watchdog.inc").read_text()
         rt_core = (ROOT / "runtime/native/rt_core.c").read_text()
         rt_sl = (ROOT / "runtime/native/rt_stackless.c").read_text()
-        host_sampler = (ROOT / "runtime/obs/host_sampler_linux.keel").read_text()
-        wait_core = (ROOT / "runtime/sync/wait_core.keel").read_text()
-        wait_abi = (ROOT / "runtime/sync/wait_core_exports.keel").read_text()
-        task_env = (ROOT / "core/obs/task_context.keel").read_text()
+        host_sampler = (ROOT / "runtime/obs/host_sampler_linux.kova").read_text()
+        wait_core = (ROOT / "runtime/sync/wait_core.kova").read_text()
+        wait_abi = (ROOT / "runtime/sync/wait_core_exports.kova").read_text()
+        task_env = (ROOT / "core/obs/task_context.kova").read_text()
         wasm_core = (ROOT / "runtime/native/rt_wasm_core.c").read_text()
-        std_obs = (ROOT / "std/obs/obs.keel").read_text()
+        std_obs = (ROOT / "std/obs/obs.kova").read_text()
 
         # KOV-1314
         self.assertIn('#include "../obs/flight_recorder.inc"', obs_stub)
@@ -66,7 +66,7 @@ class TestWave1ToWave3Kov1314To1327(unittest.TestCase):
         self.assertIn("keel_obs_shm_oob_read_ro", flight_recorder)
         self.assertIn("KEEL_OBS_TRAP_ARITH_OVERFLOW", rt_core)
 
-        # KOV-1315 (including E0925 zero-std check on runtime/obs/host_sampler_linux.keel)
+        # KOV-1315 (including E0925 zero-std check on runtime/obs/host_sampler_linux.kova)
         self.assertIn("keel_sl_heartbeat_flatten_sites", rt_sl)
         self.assertIn("flight_classify", flight_watchdog)
         self.assertNotIn("import std.", host_sampler)
@@ -87,11 +87,11 @@ class TestWave1ToWave3Kov1314To1327(unittest.TestCase):
         self.assertIn("pub struct SelfBoundedLogger", std_obs)
 
     def test_wave3_kov_1323_std_primitives(self) -> None:
-        byte_ch = (ROOT / "std/sync/byte_channel.keel").read_text()
-        permit_pool = (ROOT / "std/sync/permit_pool.keel").read_text()
-        foreign_lease = (ROOT / "std/mem/foreign_lease.keel").read_text()
-        progress = (ROOT / "std/diag/progress.keel").read_text()
-        narrow_cap = (ROOT / "std/sync/narrow_cap.keel").read_text()
+        byte_ch = (ROOT / "std/sync/byte_channel.kova").read_text()
+        permit_pool = (ROOT / "std/sync/permit_pool.kova").read_text()
+        foreign_lease = (ROOT / "std/mem/foreign_lease.kova").read_text()
+        progress = (ROOT / "std/diag/progress.kova").read_text()
+        narrow_cap = (ROOT / "std/sync/narrow_cap.kova").read_text()
 
         self.assertIn("pub struct ByteBoundedChannel[T]", byte_ch)
         self.assertIn("@must_use", byte_ch)

@@ -1,7 +1,7 @@
 # DWU-003 Path Component Gate
 
 This suite exercises the Kova `std.path.components` lexical contract with no
-filesystem access. The checked-in test source remains `.keel` only while the
+filesystem access. The checked-in test source remains `.kova` only while the
 current bridge compiler is used; the intended Kova extension is `.kova`.
 
 ## Run

@@ -24,9 +24,9 @@ export TMPDIR="${TMP}/tmp"
 mkdir -p "${TMPDIR}"
 
 echo "== building zstd_stream tests =="
-"${COMPILER}" build "${ROOT}/tests/dwu/036/zstd_stream_tests.keel" \
+"${COMPILER}" build "${ROOT}/tests/dwu/036/zstd_stream_tests.kova" \
     -o "${TMP}/zstd_stream_tests"
-"${COMPILER}" build "${ROOT}/tests/dwu/036/interop_tool.keel" \
+"${COMPILER}" build "${ROOT}/tests/dwu/036/interop_tool.kova" \
     -o "${TMP}/interop_tool"
 
 echo "== deterministic vectors and state-machine tests =="

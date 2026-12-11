@@ -11,29 +11,29 @@ DESTROY = re.compile(r"\bpub\s+fn\s+destroy\s*\(\s*move\s+self\s*\)\s*->\s*void\
 
 # Existing signatures outside the KOV-1460 write set.
 EXISTING_EXCEPTIONS = {
-    ("collections/inline_vec/small_vec.keel", "SmallVec"),
-    ("compress/bounded_stream/deflate_stream.keel", "DeflateReader"),
-    ("compress/bounded_stream/deflate_stream.keel", "DeflateWriter"),
-    ("compress/bounded_stream/gzip_stream.keel", "GzipReader"),
-    ("compress/bounded_stream/gzip_stream.keel", "GzipWriter"),
-    ("crypto/crypto.keel", "SecretBytes"),
-    ("fs/fs.keel", "ScopedTempFile"),
-    ("mem/mem.keel", "FrozenIsland"),
-    ("mem/mem.keel", "MutIsland"),
-    ("net/udp.keel", "UdpSocket"),
-    ("sync/channel.keel", "SendPermit"),
+    ("collections/inline_vec/small_vec.kova", "SmallVec"),
+    ("compress/bounded_stream/deflate_stream.kova", "DeflateReader"),
+    ("compress/bounded_stream/deflate_stream.kova", "DeflateWriter"),
+    ("compress/bounded_stream/gzip_stream.kova", "GzipReader"),
+    ("compress/bounded_stream/gzip_stream.kova", "GzipWriter"),
+    ("crypto/crypto.kova", "SecretBytes"),
+    ("fs/fs.kova", "ScopedTempFile"),
+    ("mem/mem.kova", "FrozenIsland"),
+    ("mem/mem.kova", "MutIsland"),
+    ("net/udp.kova", "UdpSocket"),
+    ("sync/channel.kova", "SendPermit"),
 }
 
 
 def test_stdlib_unique_destructors():
     missing = set()
     for path in sorted(STDLIB.rglob("*")):
-        if path.suffix not in {".keel", ".kova"}:
+        if path.suffix not in {".kova", ".kova"}:
             continue
         source = path.read_text(encoding="utf-8")
         if (
             path.suffix == ".kova"
-            and path.with_suffix(".keel").is_file()
+            and path.with_suffix(".kova").is_file()
             and source.startswith(("// Reference-only ", "// Keel public API reference "))
         ):
             continue

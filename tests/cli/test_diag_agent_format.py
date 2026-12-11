@@ -53,14 +53,14 @@ def ndjson(result):
 
 
 def test_native_messages(kova):
-    view = kova.diagnostics(CONFORMANCE / "v05_neg_bind_escape_e0707.keel")
+    view = kova.diagnostics(CONFORMANCE / "v05_neg_bind_escape_e0707.kova")
     projection = [d["message"] for d in view if d["code"] == "E0707"]
     assert projection and all("projected view" in m and "arena manager" not in m for m in projection), view
 
-    arena = kova.diagnostics(CONFORMANCE / "core_i37_neg_ref_escape.keel")
+    arena = kova.diagnostics(CONFORMANCE / "core_i37_neg_ref_escape.kova")
     assert any(d["code"] == "E0707" and "local arena manager" in d["message"] for d in arena), arena
 
-    copied = kova.source("copied_slice_value.keel", """
+    copied = kova.source("copied_slice_value.kova", """
 struct Count { value: i64 }
 fn count(items: []i64) -> Count { return Count { value: items.len } }
 fn copy_count() -> Count {
@@ -71,7 +71,7 @@ fn copy_count() -> Count {
 """)
     kova.run("check", copied)
 
-    borrowed = kova.source("escaping_slice.keel", """
+    borrowed = kova.source("escaping_slice.kova", """
 struct View { items: []i64 }
 fn wrap(items: []i64) -> View { return View { items: items } }
 fn leak() -> View {
@@ -81,7 +81,7 @@ fn leak() -> View {
 """)
     assert {d["code"] for d in kova.diagnostics(borrowed)} == {"E0707", "E0712"}
 
-    source = kova.source("optional_move.keel", """
+    source = kova.source("optional_move.kova", """
 @unique
 struct Handle { value: i64 }
 impl Handle { fn consume(move self) -> i64 { return self.value } }
@@ -90,7 +90,7 @@ fn f(move opt: Option[Handle]) { opt?.consume() }
     move = [d["message"] for d in kova.diagnostics(source) if d["code"] == "E0713"]
     assert move and all("cannot move borrowed" in m and "`?.`" not in m for m in move), move
 
-    guard_source = CONFORMANCE / "v05_neg_sync_lock_guard_suspend_e0975.keel"
+    guard_source = CONFORMANCE / "v05_neg_sync_lock_guard_suspend_e0975.kova"
     guard = kova.diagnostics(guard_source)
     violations = [d["message"] for d in guard if d["code"] == "E0975"]
     assert any("`_g`" in m for m in violations), guard
@@ -143,7 +143,7 @@ def read_pages(kova, originals, *sources):
 
 def test_capping_and_pages(kova):
     source = kova.source(
-        "cascade.keel", "".join(f"fn f{i}() -> i64 {{ return missing_{i} }}\n" for i in range(40)),
+        "cascade.kova", "".join(f"fn f{i}() -> i64 {{ return missing_{i} }}\n" for i in range(40)),
     )
     legacy = kova.run("check", "--format=json", source, status=1)
     assert legacy.stdout == kova.run("check", "--json", source, status=1).stdout
@@ -164,7 +164,7 @@ def test_capping_and_pages(kova):
     assert result.stdout == kova.run("check", "--format", "agent", source, status=1).stdout
     assert read_pages(kova, originals, source) > 1
 
-    source = kova.source("oversized.keel", f"fn long() -> i64 {{ return {'x' * 3500} }}\n")
+    source = kova.source("oversized.kova", f"fn long() -> i64 {{ return {'x' * 3500} }}\n")
     originals = kova.diagnostics(source)
     assert len(originals) == 1 and len(originals[0]["message"].encode()) > 1024, originals
     records, _ = ndjson(kova.run("check", "--format=agent", source, status=1))
@@ -177,9 +177,9 @@ def test_capping_and_pages(kova):
 
 
 def test_exact_deduplication(kova):
-    kova.source("shared.keel", "package shared\npub fn value() -> i64 { return missing }\n")
+    kova.source("shared.kova", "package shared\npub fn value() -> i64 { return missing }\n")
     inputs = [
-        kova.source(f"{name}.keel", f"package {name}\nimport shared\nfn f() -> i64 {{ return shared.value() }}\n")
+        kova.source(f"{name}.kova", f"package {name}\nimport shared\nfn f() -> i64 {{ return shared.value() }}\n")
         for name in ("alpha", "beta")
     ]
     legacy = json.loads(kova.run("check", "--format=json", *inputs, status=1).stdout)
@@ -194,7 +194,7 @@ def test_exact_deduplication(kova):
 def test_selection_and_warnings(kova):
     inputs = [
         kova.source(
-            f"group_{group}.keel",
+            f"group_{group}.kova",
             "".join(f"fn f{i}() -> i64 {{ return missing_{group}_{i} }}\n" for i in range(3)),
         )
         for group in range(4)
@@ -207,7 +207,7 @@ def test_selection_and_warnings(kova):
     assert summary["suppressed"] == 12 - len(files), summary
     assert files == [*inputs, inputs[0]][:len(files)], files
 
-    invalid = kova.source("syntax.keel", """
+    invalid = kova.source("syntax.kova", """
 fn semantic_first() -> i64 { return missing }
 fn syntactically_broken() { let x = }
 """)
@@ -215,10 +215,10 @@ fn syntactically_broken() { let x = }
     records, _ = ndjson(kova.run("check", "--format=agent", invalid, status=1))
     assert records[0]["code"] == "E0101", records
     records, _ = ndjson(kova.run("check", "--format=agent", invalid, inputs[0], status=1))
-    assert any(d["code"] == "E0101" and "syntax.keel:" in d["loc"] for d in records), records
-    assert any(d["code"] == "E0201" and "group_0.keel:" in d["loc"] for d in records), records
+    assert any(d["code"] == "E0101" and "syntax.kova:" in d["loc"] for d in records), records
+    assert any(d["code"] == "E0201" and "group_0.kova:" in d["loc"] for d in records), records
 
-    warning = kova.source("warning.keel", f'''
+    warning = kova.source("warning.kova", f'''
 @deprecated(note: "{'é' * 150}")
 fn old() -> i64 {{ return 1 }}
 fn call() -> i64 {{ return old() }}
@@ -232,7 +232,7 @@ fn call() -> i64 {{ return old() }}
 
 
 def test_legacy_json_bytes(kova):
-    source = kova.source("simple.keel", "fn f() -> i64 { return missing }\n")
+    source = kova.source("simple.kova", "fn f() -> i64 { return missing }\n")
     result = kova.run("check", "--format=json", source, status=1)
     file = json.loads(result.stdout)["file"]
     assert Path(file).name == source, file
@@ -248,13 +248,13 @@ def test_legacy_json_bytes(kova):
 
 
 def test_entry_points(kova):
-    valid = kova.source("valid.keel", "fn main() -> i64 { return 0 }\n")
-    invalid = kova.source("invalid.keel", "fn main() -> i64 { return missing }\n")
-    tests = kova.source("sample_test.keel", """
+    valid = kova.source("valid.kova", "fn main() -> i64 { return 0 }\n")
+    invalid = kova.source("invalid.kova", "fn main() -> i64 { return missing }\n")
+    tests = kova.source("sample_test.kova", """
 @test("passes")
 fn passes() { assert(true) }
 """)
-    failed_test = kova.source("failed_test.keel", """
+    failed_test = kova.source("failed_test.kova", """
 @test("fails")
 fn fails() { assert(false) }
 """)
@@ -268,12 +268,12 @@ fn fails() { assert(false) }
     assert records[0]["code"] == "E0000" and summary["total_errors"] == 1, (records, summary)
 
     envelope = json.dumps({
-        "file": "fixture.keel", "error_count": 1, "diagnostics": [{
-            "code": "E1234", "severity": "error", "file": "fixture.keel", "line": 1,
+        "file": "fixture.kova", "error_count": 1, "diagnostics": [{
+            "code": "E1234", "severity": "error", "file": "fixture.kova", "line": 1,
             "col": 2, "message": "fixture output that looks like a compiler error",
         }],
     }, separators=(",", ":"))
-    printing_test = kova.source("printing_test.keel", f'''
+    printing_test = kova.source("printing_test.kova", f'''
 @test("prints a diagnostic fixture")
 fn print_fixture() {{ println({json.dumps(envelope)}) }}
 ''')
@@ -281,12 +281,12 @@ fn print_fixture() {{ println({json.dumps(envelope)}) }}
     assert envelope.encode() in legacy.stdout, legacy.stdout
     assert kova.run("test", "--format=agent", printing_test).stdout == SUCCESS
 
-    doc = kova.source("sample_doc.keel", "/// ```keel,no_run\n/// assert_eq(1, 1)\n/// ```\nfn documented() {}\n")
+    doc = kova.source("sample_doc.kova", "/// ```keel,no_run\n/// assert_eq(1, 1)\n/// ```\nfn documented() {}\n")
     assert kova.run("test", "--format=agent", "--doc", doc).stdout == SUCCESS
 
 
 def test_watch_and_driver_failures(kova):
-    source = kova.source("watch.keel", "fn f() -> i64 { return missing }\n")
+    source = kova.source("watch.kova", "fn f() -> i64 { return missing }\n")
     records, summary = ndjson(kova.run("check", "--format=agent", "--watch", source, status=2))
     assert summary["total_errors"] == 1 and records[0]["code"] == "E0000", (records, summary)
     assert "--watch-once" in records[0]["msg"], records
@@ -295,7 +295,7 @@ def test_watch_and_driver_failures(kova):
         assert summary["total_errors"] == 1 and records[0]["code"] == "E0201", (records, summary)
 
     (kova.directory / "collection").mkdir()
-    kova.source("collection/valid.keel", "fn f() -> i64 { return 0 }\n")
+    kova.source("collection/valid.kova", "fn f() -> i64 { return 0 }\n")
     inputs = ("--target=unknown-unknown-unknown", "collection")
     legacy = kova.run("check", "--format=json", *inputs, status=2)
     assert not legacy.stdout and b"unsupported target" in legacy.stderr, legacy
@@ -316,7 +316,7 @@ def test_explain_and_trace(kova):
         assert card["schema"] == "kova.diag-explain.v1" and card["code"] == code, card
         assert all(isinstance(card[key], str) and card[key] for key in ("invariant", "wrong", "right")), card
         assert len(re.findall(rb"\w+|[^\w\s]", result.stdout)) <= 160, card
-    arena_errors = kova.diagnostics(CONFORMANCE / "v1_hardening_s1_arena_error_e0907.keel")
+    arena_errors = kova.diagnostics(CONFORMANCE / "v1_hardening_s1_arena_error_e0907.kova")
     assert any(error["code"] == "E0907" for error in arena_errors), arena_errors
     unknown = json.loads(kova.run("explain", "--diagnostic", "E9999", status=1).stdout)
     assert unknown == {
@@ -333,7 +333,7 @@ def test_explain_and_trace(kova):
         positional = json.loads(kova.run("explain", *args).stdout)
         assert positional["schema"] == "kova.explain.v1" and positional["symbol"] == args[0], positional
 
-    source = kova.source("effects.keel", """
+    source = kova.source("effects.kova", """
 @io
 fn leaf() { println("message") }
 fn middle() { leaf() }

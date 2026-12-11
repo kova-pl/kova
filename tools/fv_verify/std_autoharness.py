@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """FV3-05 (KOV-911): Read-Only `std/` Autoharness Scanner & Fine-Grained Projection Proof CAS.
 
-1. Scans `std/math/math.keel` in strict READ-ONLY mode (`0` bytes modified under `std/**`),
+1. Scans `std/math/math.kova` in strict READ-ONLY mode (`0` bytes modified under `std/**`),
    extracts pure `i64`/`u64` scalar functions (`abs_i64`, `min_i64`, `max_i64`, `clamp_i64`,
    `unsigned_magnitude`), and synthesizes universal `BV64` no-overflow / no-panic harnesses!
 2. Implements `ProjectionProofCas`: hashes normalized `(fn_sig, contracts, body_ast, direct_callee_specs)`
@@ -27,8 +27,8 @@ I64_MAX_VAL = (1 << 63) - 1
 
 
 def extract_readonly_std_math_fns(repo_root: Path) -> dict[str, Any]:
-    """Read `std/math/math.keel` without touching it, returning extracted pure scalar functions."""
-    math_path = repo_root / "std/math/math.keel"
+    """Read `std/math/math.kova` without touching it, returning extracted pure scalar functions."""
+    math_path = repo_root / "std/math/math.kova"
     source = math_path.read_bytes()
     file_sha256 = hashlib.sha256(source).hexdigest()
     raw = source.decode("utf-8")
@@ -53,14 +53,14 @@ def extract_readonly_std_math_fns(repo_root: Path) -> dict[str, Any]:
                 break
         i += 1
     return {
-        "file_path": "std/math/math.keel",
+        "file_path": "std/math/math.kova",
         "file_sha256": file_sha256,
         "functions": extracted,
     }
 
 
 def run_bv64_autoharness_on_std_math(repo_root: Path) -> dict[str, Any]:
-    """Verify universal 64-bit two's-complement safety on live `std/math/math.keel` functions."""
+    """Verify universal 64-bit two's-complement safety on live `std/math/math.kova` functions."""
     scan = extract_readonly_std_math_fns(repo_root)
     fns = scan["functions"]
     required = {"abs_i64", "min_i64", "max_i64", "clamp_i64", "unsigned_magnitude"}
@@ -134,7 +134,7 @@ def run_bv64_autoharness_on_std_math(repo_root: Path) -> dict[str, Any]:
     umag_ok = s_umag.check() == z3.unsat
 
     # Verify read-only invariant: file SHA-256 unchanged after scan!
-    post_sha256 = hashlib.sha256((repo_root / "std/math/math.keel").read_bytes()).hexdigest()
+    post_sha256 = hashlib.sha256((repo_root / "std/math/math.kova").read_bytes()).hexdigest()
     readonly_preserved = post_sha256 == scan["file_sha256"]
 
     lean_path = Path(__file__).resolve().parent / "lean4/KovarAutoharnessCas.lean"

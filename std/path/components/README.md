@@ -6,7 +6,7 @@ links, polls the host separator, or touches the filesystem. Every operation is
 deterministic from its input text and explicit `PathStyle`.
 
 The public source is named `components.kova` in the Kova tree. The checked-in
-bridge alias is `components.keel` so the current compiler can compile it while
+bridge alias is `components.kova` so the current compiler can compile it while
 the `.kova` toolchain is being brought up.
 
 ## Styles

@@ -30,9 +30,9 @@ def stage_distribution(work):
     distribution = work / "distribution"
     for relative in sorted({path.relative_to(ROOT / "std").with_suffix(".kova")
                             for path in (ROOT / "std").rglob("*")
-                            if path.suffix in {".keel", ".kova"} and path.is_file()}):
+                            if path.suffix in {".kova", ".kova"} and path.is_file()}):
         original = ROOT / "std" / relative
-        legacy = original.with_suffix(".keel")
+        legacy = original.with_suffix(".kova")
         if not original.is_file():
             original = legacy
         text = read(original)
@@ -231,13 +231,13 @@ pub fn total() -> i64 {
     assert_pure(work)
 
     # In a mixed checkout the resolver must use the modern sibling.
-    write(app, "src/helper.keel", "invalid legacy source\n")
+    write(app, "src/helper.kova", "invalid legacy source\n")
     invoke(compiler, env, app, "check", main)
 
     # Existing std packages can have a reference beside the implementation.
     std = Path(env["KOVA_STD_DIR"])
     unicode_source = "unicode/text/text.kova"
-    write(std, "unicode/text/text.keel", read(std / unicode_source))
+    write(std, "unicode/text/text.kova", read(std / unicode_source))
     write(std, unicode_source, "// Reference-only Kova surface\ninvalid reference\n")
     invoke(compiler, env, app, "check", main)
     legacy_path_pin(compiler, env, work)
@@ -249,16 +249,16 @@ pub fn total() -> i64 {
 def legacy_path_pin(compiler, env, work):
     app = work / "legacy-pin"
     dep = app / "src/physical"
-    write(app, "keel.mod", '.{ name: "oldapp", deps: .{ olddep: .{ path: "src/physical" } } }\n')
-    main = write(app, "src/main.keel", """package oldapp
+    write(app, "mod.kova", '.{ name: "oldapp", deps: .{ olddep: .{ path: "src/physical" } } }\n')
+    main = write(app, "src/main.kova", """package oldapp
 import olddep.lib.{value}
 fn main() -> i64 { value() - 7 }
 """)
-    write(dep, "keel.mod", '.{ name: "olddep" }\n')
-    write(dep, "src/lib.keel", "package olddep.lib\npub fn value() -> i64 { 7 }\n")
+    write(dep, "mod.kova", '.{ name: "olddep" }\n')
+    write(dep, "src/lib.kova", "package olddep.lib\npub fn value() -> i64 { 7 }\n")
     reference = write(dep, "src/lib.kova", "// Reference-only Kova surface\ninvalid reference\n")
-    # The v1 legacy digest covers keel.mod and lib.keel.
-    lock = write(app, "keel.lock", """{
+    # The v1 legacy digest covers mod.kova and lib.kova.
+    lock = write(app, "kova.lock", """{
   "lock_version": 1,
   "packages": [
     {"name":"olddep","vers":"0.1.0","hash":"blake3-8705ab000f082b1b7a8343d706bc0c608c4ec43a45b0d5bb829475de953fd29b","url":"path:src/physical","lazy":false,"capabilities":[],"options":{},"deps":{}}
@@ -268,19 +268,19 @@ fn main() -> i64 { value() - 7 }
     original = read(lock)
     invoke(compiler, env, app, "fetch", "--offline")
     invoke(compiler, env, app, "build")
-    # Resolving through the real dependency directory must also select lib.keel.
+    # Resolving through the real dependency directory must also select lib.kova.
     write(main.parent, main.name, read(main).replace("import olddep.lib", "import physical.src.lib"))
     invoke(compiler, env, app, "build")
     assert read(lock) == original
 
-    mismatch = "offline path dependency does not match keel.lock: olddep"
+    mismatch = "offline path dependency does not match kova.lock: olddep"
     inert = read(reference)
     write(reference.parent, reference.name, "package olddep.lib\npub fn value() -> i64 { 9 }\n")
     invoke(compiler, env, app, "fetch", "--offline", status=1, diagnostic=mismatch)
     invoke(compiler, env, app, "build", status=1, diagnostic=mismatch)
     write(reference.parent, reference.name, inert)
 
-    added = write(dep, "src/.keel-cache/extra.kova",
+    added = write(dep, "src/.kova-cache/extra.kova",
                   "// Reference-only Kova surface\npackage olddep.extra\npub fn extra() -> i64 { 1 }\n")
     invoke(compiler, env, app, "fetch", "--offline", status=1, diagnostic=mismatch)
     invoke(compiler, env, app, "build", status=1, diagnostic=mismatch)
@@ -297,15 +297,15 @@ fn main() -> i64 { value() - 7 }
 def legacy_mod_dependency(compiler, env, work):
     root = work / "legacy-mod-dependency"
     app = root / "app"
-    write(app, "keel.mod", '.{ name: "legacy_app", deps: .{ modern_dep: .{ path: "../modern" } } }\n')
-    write(app, "src/main.keel", """package legacy_app
+    write(app, "mod.kova", '.{ name: "legacy_app", deps: .{ modern_dep: .{ path: "../modern" } } }\n')
+    write(app, "src/main.kova", """package legacy_app
 import modern_dep.lib.{value}
 fn main() -> i64 { value() - 13 }
 """)
     write(root, "modern/mod.kova", 'Mod { name: "modern_dep" }\n')
     write(root, "modern/src/lib.kova", "package modern_dep.lib\npub fn value() -> i64 { 13 }\n")
     invoke(compiler, env, app, "fetch")
-    lock = json.loads(read(app / "keel.lock"))
+    lock = json.loads(read(app / "kova.lock"))
     assert [entry["name"] for entry in lock["packages"]] == ["modern_dep"], lock
     invoke(compiler, env, app, "fetch", "--offline")
     invoke(compiler, env, app, "build")
@@ -317,10 +317,10 @@ def declared_x_precedence(compiler, env, work):
     app = root / "app"
     write(Path(env["KEEL_INSTALLED_ROOT"]), "x/foo.kova",
           "package x.foo\npub fn bundled_value() -> i64 { 1 }\n")
-    write(app, "keel.mod", '.{ name: "x_user", deps: .{ x: .{ path: "../local-x" } } }\n')
-    write(root, "local-x/keel.mod", '.{ name: "x" }\n')
-    write(root, "local-x/src/foo.keel", "package x.foo\npub fn declared_value() -> i64 { 17 }\n")
-    main = write(app, "src/main.keel", """package x_user
+    write(app, "mod.kova", '.{ name: "x_user", deps: .{ x: .{ path: "../local-x" } } }\n')
+    write(root, "local-x/mod.kova", '.{ name: "x" }\n')
+    write(root, "local-x/src/foo.kova", "package x.foo\npub fn declared_value() -> i64 { 17 }\n")
+    main = write(app, "src/main.kova", """package x_user
 import x.foo.{declared_value}
 fn main() -> i64 { declared_value() - 17 }
 """)
@@ -353,7 +353,7 @@ def implicit_build_entry(compiler, env, work):
     write(app, "mod.kova", """Mod { name: "implicit_entry" }
 pub fn build(b: i64) -> void {}
 """)
-    write(app, "src/main.keel", "package implicit_entry\nfn main() -> i64 { 0 }\n")
+    write(app, "src/main.kova", "package implicit_entry\nfn main() -> i64 { 0 }\n")
     invoke(compiler, env, app, "build")
     executable = app / "kova-out/bin" / ("implicit_entry.exe" if os.name == "nt" else "implicit_entry")
     assert executable.is_file(), executable
@@ -361,13 +361,13 @@ pub fn build(b: i64) -> void {}
 
 def cold_legacy_wasm(compiler, env, work):
     app = work / "wasm-legacy"
-    write(app, "keel.mod", '.{ name: "legacy_wasm" }\n')
-    for source in (ROOT / "tests/wasm/fixtures/layered/src").glob("*.keel"):
+    write(app, "mod.kova", '.{ name: "legacy_wasm" }\n')
+    for source in (ROOT / "tests/wasm/fixtures/layered/src").glob("*.kova"):
         write(app / "src", source.name, read(source))
-    assert not (app / ".keel-cache").exists()
+    assert not (app / ".kova-cache").exists()
     invoke(compiler, env, app, "build", WASM_TARGET, "--wasm-chunks=layered")
-    assert (app / ".keel-cache/wasm").is_dir()
-    assert (app / "keel-out/wasm/importmap.json").is_file()
+    assert (app / ".kova-cache/wasm").is_dir()
+    assert (app / "kova-out/wasm/importmap.json").is_file()
     assert not (app / ".kova-cache").exists()
 
 
@@ -376,7 +376,7 @@ def wasm(compiler, env, work):
     write(app, "mod.kova", 'Mod { name: "wasm_cutover" }\n')
     fixtures = ROOT / "tests/wasm/fixtures/layered/src"
     for path in fixtures.iterdir():
-        if path.suffix in {".keel", ".kova"}:
+        if path.suffix in {".kova", ".kova"}:
             write(app / "src", path.with_suffix(".kova").name, read(path))
     flags = (WASM_TARGET, "--wasm-chunks=layered")
     mapping = json.loads(invoke(compiler, env, app, "check", *flags))

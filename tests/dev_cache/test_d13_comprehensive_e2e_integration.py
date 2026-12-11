@@ -70,10 +70,10 @@ class TestComprehensiveUnitAndE2EIntegration(unittest.TestCase):
         env = make_env()
         with tempfile.TemporaryDirectory(dir=str(EXEC_TMP_ROOT), prefix="kov_full_matrix_") as tmp:
             pkg_dir = Path(tmp)
-            for mod in sorted((REPO_ROOT / "compiler/dev_cache").glob("*.keel")):
+            for mod in sorted((REPO_ROOT / "compiler/dev_cache").glob("*.kova")):
                 (pkg_dir / mod.name).symlink_to(mod)
-            dst = pkg_dir / "test_full_unit_and_e2e_matrix.keel"
-            shutil.copy2(REPO_ROOT / "tests/dev_cache/test_full_unit_and_e2e_matrix.keel", dst)
+            dst = pkg_dir / "test_full_unit_and_e2e_matrix.kova"
+            shutil.copy2(REPO_ROOT / "tests/dev_cache/test_full_unit_and_e2e_matrix.kova", dst)
 
             proc = subprocess.run(
                 [str(KOVA_BIN), "test", "--sanitize=mem", str(dst)],
@@ -123,9 +123,9 @@ class TestComprehensiveUnitAndE2EIntegration(unittest.TestCase):
 
         with tempfile.TemporaryDirectory(dir=str(EXEC_TMP_ROOT), prefix="kov_sha_bounds_") as tmp:
             pkg_dir = Path(tmp)
-            for mod in ("pass_fingerprint.keel", "chunk_kview.keel", "lean_disk_gc.keel", "lazy_dwarf_link.keel", "macho_adhoc_codesign.keel"):
+            for mod in ("pass_fingerprint.kova", "chunk_kview.kova", "lean_disk_gc.kova", "lazy_dwarf_link.kova", "macho_adhoc_codesign.kova"):
                 (pkg_dir / mod).symlink_to(REPO_ROOT / "compiler/dev_cache" / mod)
-            tfile = pkg_dir / "test_sha_bounds.keel"
+            tfile = pkg_dir / "test_sha_bounds.kova"
             tfile.write_text(
                 "package dev_cache\nimport macho_adhoc_codesign\nimport std.collections.{Vec}\n"
                 '@test("sha256_all_critical_padding_boundaries")\nfn sha256_all_critical_padding_boundaries() {\n'
@@ -201,7 +201,7 @@ class TestComprehensiveUnitAndE2EIntegration(unittest.TestCase):
                 "!llvm.dbg.cu = !{!0}\n"
                 "!llvm.module.flags = !{!3, !4}\n"
                 '!0 = distinct !DICompileUnit(language: DW_LANG_C99, file: !1, producer: "kova-llvm-23.1.6", isOptimized: true, runtimeVersion: 0, emissionKind: FullDebug)\n'
-                '!1 = !DIFile(filename: "e2e.keel", directory: "/kova")\n'
+                '!1 = !DIFile(filename: "e2e.kova", directory: "/kova")\n'
                 '!3 = !{i32 7, !"Dwarf Version", i32 5}\n'
                 '!4 = !{i32 2, !"Debug Info Version", i32 3}\n'
                 '!5 = distinct !DISubprogram(name: "kova_e2e_dbg", scope: !1, file: !1, line: 1, type: !7, scopeLine: 1, spFlags: DISPFlagDefinition, unit: !0)\n'

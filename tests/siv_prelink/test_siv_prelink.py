@@ -42,7 +42,7 @@ class SivPrelinkTests(unittest.TestCase):
         return self.command(self.compiler, *args, cwd=self.app, code=code)
 
     def project(self, *, second="pkg/v2", modern=False, first_links="", second_links=""):
-        manifest = "mod.kova" if modern else "keel.mod"
+        manifest = "mod.kova" if modern else "mod.kova"
         prefix = "Mod " if modern else ""
         for alias, name, version, links, value in (
             ("v1", "pkg", "1.0.0", first_links, 10),
@@ -53,7 +53,7 @@ class SivPrelinkTests(unittest.TestCase):
             if links:
                 metadata += f', links_native: Some("{links}")'
             write(package / manifest, prefix + "{" + metadata + "}")
-            write(package / "src/lib.keel",
+            write(package / "src/lib.kova",
                   f"package {alias}\npub fn value_{alias}() -> i64 {{ return {value} }}\n")
         write(self.app / manifest, prefix + f'''{{
             name: "app", version: "1.0.0",
@@ -70,7 +70,7 @@ class SivPrelinkTests(unittest.TestCase):
         if native:
             declarations = 'extern "C" fn native_sum() -> i32\n'
             condition += " && unsafe { native_sum() } == 42"
-        write(self.app / "src/main.keel", (
+        write(self.app / "src/main.kova", (
             "package app\nimport v1.{value_v1}\nimport v2.{value_v2}\n"
             + declarations
             + f"fn main() -> i64 {{ return if {condition} {{ 0 }} else {{ 1 }} }}\n"
@@ -110,7 +110,7 @@ class SivPrelinkTests(unittest.TestCase):
                     "1.0.0 requested by app@1.0.0 (v1@1.0.0) and "
                     "2.0.0 requested by app@1.0.0 (v2@2.0.0)")
         self.assertIn(expected, result.stderr)
-        self.assertFalse((self.app / "keel.lock").exists())
+        self.assertFalse((self.app / "kova.lock").exists())
 
     def test_modern_build_also_checks_version_conflict(self):
         self.project(second="pkg", modern=True)
@@ -123,7 +123,7 @@ class SivPrelinkTests(unittest.TestCase):
         self.project()
         self.kova("fetch")
         self.kova("fetch", "--offline")
-        lock = json.loads((self.app / "keel.lock").read_text(encoding="utf-8"))
+        lock = json.loads((self.app / "kova.lock").read_text(encoding="utf-8"))
         self.assertEqual([item["name"] for item in lock["packages"]], ["pkg", "pkg/v2"])
         self.kova("build", "-o", self.program)
         self.command(self.program)
@@ -144,7 +144,7 @@ class SivPrelinkTests(unittest.TestCase):
 
     def transitive_aliases(self, modern):
         self.project(modern=modern)
-        manifest = "mod.kova" if modern else "keel.mod"
+        manifest = "mod.kova" if modern else "mod.kova"
         prefix = "Mod " if modern else ""
         for parent, alias, package, version, import_path in (
             ("left", "v1", "pkg", "1.0.0", "pkg"),
@@ -154,17 +154,17 @@ class SivPrelinkTests(unittest.TestCase):
                 name: "{parent}", version: "1.0.0",
                 deps: {{pkg: {{package: "{package}", version: "{version}", path: "../{alias}"}}}}
             }}''')
-            write(self.root / parent / "src/lib.keel", f"package {parent}\nimport sub.reader\n")
-            write(self.root / parent / "src/sub/reader.keel",
+            write(self.root / parent / "src/lib.kova", f"package {parent}\nimport sub.reader\n")
+            write(self.root / parent / "src/sub/reader.kova",
                   f"package {parent}.reader\nimport {import_path}.{{value_{alias}}}\n"
                   f"pub fn from_{parent}() -> i64 {{ return value_{alias}() }}\n")
         root_alias = ', pkg: {package: "pkg/v2", path: "../v2"}' if modern else ""
         if modern:
-            (self.root / "v2/src/lib.keel").rename(self.root / "v2/src/lib.kova")
+            (self.root / "v2/src/lib.kova").rename(self.root / "v2/src/lib.kova")
         write(self.app / manifest, prefix + '''{
             name: "app", version: "1.0.0",
             deps: {left: {path: "../left"}, right: {path: "../right"}''' + root_alias + "}}")
-        write(self.app / "src/main.keel", """package app
+        write(self.app / "src/main.kova", """package app
 import left.sub.reader.{from_left}
 import right.{from_right}
 fn main() -> i64 { return if from_left() + from_right() == 42 { 0 } else { 1 } }
@@ -180,20 +180,20 @@ fn main() -> i64 { return if from_left() + from_right() == 42 { 0 } else { 1 } }
         self.transitive_aliases(modern=True)
 
     def undeclared_sibling_alias(self, modern):
-        manifest = "mod.kova" if modern else "keel.mod"
+        manifest = "mod.kova" if modern else "mod.kova"
         prefix = "Mod " if modern else ""
         for package in ("a", "b"):
             write(self.root / package / manifest, prefix + f'{{name: "{package}", version: "1.0.0"}}')
-        write(self.root / "a/src/lib.keel", """package a
+        write(self.root / "a/src/lib.kova", """package a
 import sib.{value_b}
 pub fn value_a() -> i64 { return value_b() }
 """)
-        write(self.root / "b/src/lib.keel", "package b\npub fn value_b() -> i64 { return 42 }\n")
+        write(self.root / "b/src/lib.kova", "package b\npub fn value_b() -> i64 { return 42 }\n")
         write(self.app / manifest, prefix + '''{
             name: "app", version: "1.0.0",
             deps: {a: {path: "../a"}, sib: {package: "b", path: "../b"}}
         }''')
-        write(self.app / "src/main.keel", """package app
+        write(self.app / "src/main.kova", """package app
 import a.{value_a}
 fn main() -> i64 { return value_a() - 42 }
 """)
@@ -243,7 +243,7 @@ fn main() -> i64 { return value_a() - 42 }
         self.thin_archive()
         result = self.kova("fetch", code=1)
         self.assertIn("thin archives are not supported as native inputs: native/thin.a", result.stderr)
-        self.assertFalse((self.app / "keel.lock").exists())
+        self.assertFalse((self.app / "kova.lock").exists())
 
     def test_build_rejects_thin_archive_at_native_admission(self):
         self.project(modern=True)
@@ -302,7 +302,7 @@ fn main() -> i64 { return value_a() - 42 }
                 self.assertFalse(self.program.exists())
 
     def test_elf_prelink_call_follows_symbol_ownership_check(self):
-        source = Path(__file__).resolve().parents[2] / "compiler/host_project_build_deps.keel"
+        source = Path(__file__).resolve().parents[2] / "compiler/host_project_build_deps.kova"
         code = source.read_text(encoding="utf-8")
         prelink = code.split("fn hpb_prelink_c_objects(", 1)[1].split("\nfn ", 1)[0]
         self.assertEqual(code.count("host_prelink_elf("), 1)

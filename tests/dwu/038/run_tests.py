@@ -97,7 +97,7 @@ def run(
 
 
 def check_generated_tables(env: dict[str, str], root: Path) -> None:
-    output = root / "tables.keel"
+    output = root / "tables.kova"
     run(
         [
             sys.executable,
@@ -112,10 +112,10 @@ def check_generated_tables(env: dict[str, str], root: Path) -> None:
     # The checked-in table was migrated to the current concatenation syntax
     # while its generator is still outside this migration's write scope.
     generated = re.sub(r'" \+\+$', '" +', generated, flags=re.MULTILINE)
-    existing = (PROPERTY_DIR / "tables.keel").read_text("utf-8")
+    existing = (PROPERTY_DIR / "tables.kova").read_text("utf-8")
     if existing != generated:
         raise AssertionError(
-            f"{PROPERTY_DIR / 'tables.keel'}: generated tables are stale"
+            f"{PROPERTY_DIR / 'tables.kova'}: generated tables are stale"
         )
 
 
@@ -606,11 +606,11 @@ def main() -> int:
         if tables.dataset_sha256 != EXPECTED_DATASET_SHA256:
             raise AssertionError("pinned lookup digest does not match the gate")
 
-        vectors = temporary_path / "generated_vectors.keel"
+        vectors = temporary_path / "generated_vectors.kova"
         vectors.write_text(render_vectors(tables), encoding="utf-8")
 
         for source in (
-            TEST_DIR / "vectors.keel",
+            TEST_DIR / "vectors.kova",
             vectors,
         ):
             run([compiler, "check", str(source)], env=environment)

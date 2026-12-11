@@ -11,14 +11,14 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 COMPILER = Path(os.environ.get("KOVA_BIN", ROOT / "build/kova")).resolve()
 EXE_SUFFIX = ".exe" if os.name == "nt" else ""
-OPAQUE_SOURCE = ROOT / "std/internal/opaque/opaque.keel"
+OPAQUE_SOURCE = ROOT / "std/internal/opaque/opaque.kova"
 
 TEXT_SOURCES = (
-    *(ROOT / "std/text" / f"{name}.keel" for name in ("text", "scan", "ops", "regex", "lexer")),
-    *(ROOT / "std/collections" / f"{name}.keel"
+    *(ROOT / "std/text" / f"{name}.kova" for name in ("text", "scan", "ops", "regex", "lexer")),
+    *(ROOT / "std/collections" / f"{name}.kova"
       for name in ("collections", "vec", "map", "deque_heap", "priority", "slotmap", "key", "resource", "slice")),
-    *(ROOT / "std/contracts" / f"{name}.keel" for name in ("collections", "math", "sim_caps")),
-    ROOT / "std/internal/rt/rt.keel",
+    *(ROOT / "std/contracts" / f"{name}.kova" for name in ("collections", "math", "sim_caps")),
+    ROOT / "std/internal/rt/rt.kova",
     OPAQUE_SOURCE,
 )
 
@@ -73,7 +73,7 @@ class DepfileEmissionTest(unittest.TestCase):
         self.assertEqual(self.depfile.read_bytes(), expected)
 
     def project(self):
-        self.write("project/keel.mod", '{name: "depfile_test", version: "0.1.0", paths: ["src"]}\n')
+        self.write("project/mod.kova", '{name: "depfile_test", version: "0.1.0", paths: ["src"]}\n')
         return self.work / "project"
 
     @staticmethod
@@ -91,10 +91,10 @@ class DepfileEmissionTest(unittest.TestCase):
     def test_executable_has_sorted_deduplicated_transitive_sources(self):
         entry = self.write("main.kova", "import layer.{answer}\nimport leaf.{base_value}\n"
                                        "fn main() -> i64 { return answer() - base_value() }\n")
-        layer = self.write("layer.keel", "package layer\nimport leaf.{base_value}\n"
+        layer = self.write("layer.kova", "package layer\nimport leaf.{base_value}\n"
                                         "pub fn answer() -> i64 { return base_value() }\n")
-        leaf = self.write("leaf.keel", "package leaf\npub fn base_value() -> i64 { return 42 }\n")
-        self.write("unused.keel", "unused file must never be loaded\n")
+        leaf = self.write("leaf.kova", "package leaf\npub fn base_value() -> i64 { return 42 }\n")
+        self.write("unused.kova", "unused file must never be loaded\n")
         for equals in (False, True):
             with self.subTest(equals=equals):
                 self.build(entry, equals=equals)
@@ -103,16 +103,16 @@ class DepfileEmissionTest(unittest.TestCase):
                 self.depfile.unlink()
 
     def test_stdlib_closure_excludes_unimported_modules(self):
-        entry = self.write("main.keel", "import std.text.{byte_len}\n"
+        entry = self.write("main.kova", "import std.text.{byte_len}\n"
                                        'fn main() -> i64 { return byte_len("x") - 1 }\n')
         self.build(entry)
         self.assert_rule(self.output, entry, *TEXT_SOURCES)
 
     def test_mounted_dependency_uses_its_physical_source_path(self):
         project = self.work / "project"
-        self.write("project/keel.mod", '{name: "app", deps: {support: {path: "../support"}}}\n')
-        self.write("support/keel.mod", '{name: "support"}\n')
-        entry = self.write("project/src/main.keel", "import support.{value}\n"
+        self.write("project/mod.kova", '{name: "app", deps: {support: {path: "../support"}}}\n')
+        self.write("support/mod.kova", '{name: "support"}\n')
+        entry = self.write("project/src/main.kova", "import support.{value}\n"
                                                   "fn main() -> i64 { return value() }\n")
         support = self.write("support/src/lib.kova", "package support\npub fn value() -> i64 { return 0 }\n")
         self.invoke("fetch", project)
@@ -121,11 +121,11 @@ class DepfileEmissionTest(unittest.TestCase):
 
     def test_warm_cache_tracks_added_and_removed_transitive_import(self):
         project = self.project()
-        entry = self.write("project/src/main.keel", "import layer.{answer}\nimport std.text\n"
+        entry = self.write("project/src/main.kova", "import layer.{answer}\nimport std.text\n"
                                                   "fn main() -> i64 { return answer() }\n")
-        layer_path = "project/src/layer.keel"
+        layer_path = "project/src/layer.kova"
         layer = self.write(layer_path, "package layer\npub fn answer() -> i64 { return 1 }\n")
-        extra = self.write("project/src/extra.keel", "package extra\npub fn extra_value() -> i64 { return 2 }\n")
+        extra = self.write("project/src/extra.kova", "package extra\npub fn extra_value() -> i64 { return 2 }\n")
 
         cold_build = self.build(project)
         self.assertNotIn("whole-program frontend cache hit", cold_build.stderr)
@@ -152,17 +152,17 @@ class DepfileEmissionTest(unittest.TestCase):
         self.assertEqual(subprocess.run([self.output], timeout=30).returncode, 3)
 
     def test_object_uses_object_target_and_records_runtime_source(self):
-        entry = self.write("main.keel", "import rt.arch.{align_stack_down_16}\n"
+        entry = self.write("main.kova", "import rt.arch.{align_stack_down_16}\n"
                                        "pub fn aligned() -> usize { return align_stack_down_16(32) }\n")
         self.output = self.work / "program.o"
         self.build(entry, "--emit-obj")
         self.assertTrue(self.output.is_file())
-        self.assert_rule(self.output, entry, ROOT / "runtime/arch.keel")
+        self.assert_rule(self.output, entry, ROOT / "runtime/arch.kova")
 
     def test_spaces_hash_and_dollar_are_escaped(self):
-        entry = self.write("source #$ dir/main.keel", "import leaf.{value}\n"
+        entry = self.write("source #$ dir/main.kova", "import leaf.{value}\n"
                                                      "fn main() -> i64 { return value() }\n")
-        leaf = self.write("source #$ dir/leaf.keel", "package leaf\npub fn value() -> i64 { return 0 }\n")
+        leaf = self.write("source #$ dir/leaf.kova", "package leaf\npub fn value() -> i64 { return 0 }\n")
         self.output = self.work / ("output #$ file" + EXE_SUFFIX)
         self.build(entry)
         prefix = self.work.as_posix()
@@ -175,7 +175,7 @@ class DepfileEmissionTest(unittest.TestCase):
 
     @unittest.skipIf(os.name == "nt", "colon is reserved in Windows file names")
     def test_target_colon_is_escaped(self):
-        entry = self.write("main.keel", "fn main() -> i64 { return 0 }\n")
+        entry = self.write("main.kova", "fn main() -> i64 { return 0 }\n")
         self.output = self.work / "app:debug"
         self.build(entry)
         self.assertEqual(self.depfile.read_bytes(),
@@ -183,9 +183,9 @@ class DepfileEmissionTest(unittest.TestCase):
 
     @unittest.skipIf(os.name == "nt", "colon is reserved in Windows file names")
     def test_prerequisite_colon_is_escaped(self):
-        entry = self.write("source:part/main.keel", "fn main() -> i64 { return 0 }\n")
+        entry = self.write("source:part/main.kova", "fn main() -> i64 { return 0 }\n")
         self.build(entry)
-        expected = f"{self.output.as_posix()}: {self.work.as_posix()}/source\\:part/main.keel\n"
+        expected = f"{self.output.as_posix()}: {self.work.as_posix()}/source\\:part/main.kova\n"
         self.assertEqual(self.depfile.read_bytes(), expected.encode())
 
         make = shutil.which("make")
@@ -199,28 +199,28 @@ class DepfileEmissionTest(unittest.TestCase):
 
     @unittest.skipIf(os.name == "nt", "backslashes are Windows path separators")
     def test_backslash_before_a_space_is_doubled(self):
-        entry = self.write("source\\ dir/main.keel", "fn main() -> i64 { return 0 }\n")
+        entry = self.write("source\\ dir/main.kova", "fn main() -> i64 { return 0 }\n")
         self.build(entry)
-        encoded = self.work.as_posix() + "/source" + "\\" * 3 + " dir/main.keel"
+        encoded = self.work.as_posix() + "/source" + "\\" * 3 + " dir/main.kova"
         self.assertEqual(self.depfile.read_bytes(), f"{self.output.as_posix()}: {encoded}\n".encode())
 
     @unittest.skipIf(os.name == "nt", "backslashes are Windows path separators")
     def test_target_trailing_backslash_is_doubled_before_colon(self):
-        entry = self.write("main.keel", "fn main() -> i64 { return 0 }\n")
+        entry = self.write("main.kova", "fn main() -> i64 { return 0 }\n")
         self.output = self.work / "app\\"
         self.build(entry)
         target = self.output.as_posix() + "\\"
         self.assertEqual(self.depfile.read_bytes(), f"{target}: {entry.as_posix()}\n".encode())
 
     def test_stdin_is_omitted_but_its_imports_are_recorded(self):
-        leaf = self.write("leaf.keel", "package leaf\npub fn value() -> i64 { return 0 }\n")
+        leaf = self.write("leaf.kova", "package leaf\npub fn value() -> i64 { return 0 }\n")
         self.build("-", stdin="import leaf.{value}\nfn main() -> i64 { return value() }\n")
         self.assert_rule(self.output, leaf)
         self.build("-", stdin="fn main() -> i64 { return 0 }\n")
         self.assert_rule(self.output)
 
     def test_compile_and_link_failures_leave_depfile_untouched(self):
-        entry = self.write("main.keel", 'fn main() -> i64 { return "wrong type" }\n')
+        entry = self.write("main.kova", 'fn main() -> i64 { return "wrong type" }\n')
         self.build(entry, status=None)
         self.assertFalse(self.depfile.exists())
 
@@ -229,21 +229,21 @@ class DepfileEmissionTest(unittest.TestCase):
         self.build(entry, status=None)
         self.assertEqual(self.depfile.read_bytes(), b"sentinel\n")
 
-        self.write("main.keel", 'extern "C" fn depfile_missing_symbol() -> i64\n'
+        self.write("main.kova", 'extern "C" fn depfile_missing_symbol() -> i64\n'
                                 'fn main() -> i64 { return unsafe { depfile_missing_symbol() } }\n')
         failed = self.build(entry, status=None)
         self.assertIn("depfile_missing_symbol", failed.stderr)
         self.assertEqual(self.depfile.read_bytes(), b"sentinel\n")
 
     def test_depfile_write_failure_is_reported_after_output_succeeds(self):
-        entry = self.write("main.keel", "fn main() -> i64 { return 0 }\n")
+        entry = self.write("main.kova", "fn main() -> i64 { return 0 }\n")
         self.depfile = self.write("blocked", "regular file") / "app.d"
         failed = self.build(entry, status=2)
         self.assertIn("cannot write depfile", failed.stderr)
         self.assertTrue(self.output.is_file())
 
     def test_timings_failure_does_not_publish_depfile(self):
-        entry = self.write("main.keel", "fn main() -> i64 { return 0 }\n")
+        entry = self.write("main.kova", "fn main() -> i64 { return 0 }\n")
         blocked = self.write("blocked-timings", "regular file")
         trace = blocked / "trace.json"
         failed = self.build(entry, "--timings-chrome", trace, status=None)
@@ -258,7 +258,7 @@ class DepfileEmissionTest(unittest.TestCase):
         self.assertEqual(self.depfile.read_bytes(), b"sentinel\n")
 
     def test_cli_requires_a_nonempty_path_and_one_build_input(self):
-        entry = self.write("main.keel", "fn main() -> i64 { return 0 }\n")
+        entry = self.write("main.kova", "fn main() -> i64 { return 0 }\n")
         empty = self.invoke("build", entry, "--emit-depfile=", status=2)
         self.assertIn("invalid value for --emit-depfile", empty.stderr)
         missing = self.invoke("build", entry, "--emit-depfile", status=2)
@@ -273,7 +273,7 @@ class DepfileEmissionTest(unittest.TestCase):
         for count in ("0", "-1", "01", "65", "999", "9223372036854775808", "Auto"):
             with self.subTest(count=count):
                 self.env["KEEL_CGU_COUNT"] = count
-                failed = self.build(self.work / "missing.keel", status=2)
+                failed = self.build(self.work / "missing.kova", status=2)
                 self.assertIn("KEEL_CGU_COUNT must be an integer from 1 to 64 or auto", failed.stderr)
                 self.assertFalse(self.depfile.exists())
 

@@ -197,7 +197,7 @@ function verifyMath(wasm) {
 }
 
 async function verifyNativeMath(work, compiler, targets, objdump) {
-  const source = join(work, "native-math.keel")
+  const source = join(work, "native-math.kova")
   const nativeMath = [
     ["native_sqrt", "sqrt", "f64.sqrt", [[[81], 9], [[-0], -0], [[-1], NaN]]],
     ["native_floor", "floor", "f64.floor", [[[-1.5], -2], [[-0], -0]]],
@@ -244,7 +244,7 @@ async function verifyNativeMath(work, compiler, targets, objdump) {
 async function verifyLinkedMath(work, compiler, clang, objdump, wasmFlags, stage1) {
   const object = join(work, "linked-math.o")
   const cSource = join(work, "linked-math.c")
-  const source = join(work, "linked-math.keel")
+  const source = join(work, "linked-math.kova")
   const wasmPath = join(work, "linked-math.wasm")
   await writeFile(cSource, `
 static int calls;
@@ -535,7 +535,7 @@ fn main() -> i64 {
 `
 
 async function verifyFixture(work, compiler, name, imports) {
-  const source = join(work, `${name}.keel`)
+  const source = join(work, `${name}.kova`)
   const executable = join(work, name + suffix)
   run(compiler, ["build", source, "-o", executable], work)
   run(executable, [], work)
@@ -616,9 +616,9 @@ test("Tier 2 WebAssembly stdlib", async t => {
     await t.test(`${label} math, rand and time on native and WASIp2`, async () => {
       const fixtures = await mkdtemp(join(work, "fixtures-"))
       // Only frozen Stage-0 inputs retain legacy fallback and early-return syntax.
-      await writeFile(join(fixtures, "pure.keel"), isStage1 ? pureFixture
+      await writeFile(join(fixtures, "pure.kova"), isStage1 ? pureFixture
         : pureFixture.replace("items.get(0) ?? 0", "items.get(0) orelse 0"))
-      await writeFile(join(fixtures, "services.keel"), isStage1 ? servicesFixture
+      await writeFile(join(fixtures, "services.kova"), isStage1 ? servicesFixture
         : servicesFixture.replace(
           "let Some(future) = instant.checked_add_ns(3000000000) else { return 1 }",
           "let future = instant.checked_add_ns(3000000000) orelse { return 1 }"))
@@ -628,8 +628,8 @@ test("Tier 2 WebAssembly stdlib", async t => {
     })
   }
   await t.test("Stage-1 ChaCha8 drains its final block before trapping", async () => {
-    const source = join(work, "chacha8-exhaustion.keel")
-    const rand = await readFile(join(root, "std/rand/rand.keel"), "utf8")
+    const source = join(work, "chacha8-exhaustion.kova")
+    const rand = await readFile(join(root, "std/rand/rand.kova"), "utf8")
     const chacha = rand.indexOf("\nstruct ChaChaLane {")
     assert.ok(chacha >= 0, "ChaCha8 implementation is present in std.rand")
     // Compile the generator beside the test so it can seed the private counter.
@@ -660,15 +660,15 @@ fn chacha8_exhaustion() {
   })
   await t.test("Stage-1 UUID and ULID on native and WASIp2", async () => {
     const fixtures = await mkdtemp(join(work, "fixtures-"))
-    await writeFile(join(fixtures, "uuid.keel"), uuidFixture)
-    await writeFile(join(fixtures, "uuid-services.keel"), uuidServicesFixture)
+    await writeFile(join(fixtures, "uuid.kova"), uuidFixture)
+    await writeFile(join(fixtures, "uuid-services.kova"), uuidServicesFixture)
     await verifyFixture(fixtures, stage1, "uuid", [])
     const state = await verifyFixture(fixtures, stage1, "uuid-services", [wallImport, randomImport])
     assert.deepEqual(state.lengths, [8, 8, 8, 8, 10])
   })
   if (stage0) {
     await t.test("Stage-0 reports its tuple syntax limitation in std.uuid", async () => {
-      const source = join(work, "uuid-stage0.keel")
+      const source = join(work, "uuid-stage0.kova")
       await writeFile(source, "import std.uuid.{Uuid}\nfn main() -> i64 { return Uuid.nil().version() }\n")
       const {stderr} = run(stage0, ["check", source], work, "failure")
       assert.match(stderr, /error\[E0101\]: expected `\)`, found `,`/)

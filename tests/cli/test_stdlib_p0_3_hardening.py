@@ -44,7 +44,7 @@ def test_authorization_token_ownership(tmp_path, type_name, module, constructor,
         f"import {module}.{{{type_name}}}", "", "fn main() -> i64 {",
         f"    let token = {constructor}", *body, "    return 0", "}", "",
     ])
-    source = kova.source("consumer.keel", text)
+    source = kova.source("consumer.kova", text)
     diagnostics = kova.diagnostics(source)
     # A single diagnostic rules out accidental syntax/type failures masking the
     # ownership failure. Check the exact offending token and its complete span.
@@ -60,7 +60,7 @@ def test_authorization_token_ownership(tmp_path, type_name, module, constructor,
 
 def test_optimized_front_removals(tmp_path):
     kova = Compiler(Path(os.environ["KOVA_BIN"]).resolve(), tmp_path)
-    source = Path(__file__).resolve().parents[1] / "conformance" / "stdlib_p0_3_a0_baseline.keel"
+    source = Path(__file__).resolve().parents[1] / "conformance" / "stdlib_p0_3_a0_baseline.kova"
     output = kova.run("run", source, "--opt=3").stdout.decode()
     elapsed = next(line for line in output.splitlines() if line.startswith("front_remove_ns="))
     assert 0 <= int(elapsed.split("=", 1)[1]) < 10_000_000, output
@@ -69,7 +69,7 @@ def test_optimized_front_removals(tmp_path):
 @pytest.mark.parametrize("entry", ["decode", "from_string"])
 def test_json_cursor_rejects_suspending_reader(tmp_path, entry):
     kova = Compiler(Path(os.environ["KOVA_BIN"]).resolve(), tmp_path)
-    source = kova.source("cursor_callback.keel", f"""
+    source = kova.source("cursor_callback.kova", f"""
 import std.json
 extern "C" fn keel_coro_yield()
 fn read(cursor: JsonCursor) -> Result[i64, JsonDecodeErr] {{

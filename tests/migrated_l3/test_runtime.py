@@ -871,8 +871,8 @@ static void test_stage1_cli_helpers(void) {
     CHECK(keel_remove_file(file) == 0 && !path_exists(file));
     CHECK(keel_remove_file(file) == -1);
 #if defined(_WIN32)
-    const char* unicode_file = ".keel_runtime_\xe2\x80\x93.keel";
-    stream = _wfopen(L".keel_runtime_\x2013.keel", L"wb");
+    const char* unicode_file = ".keel_runtime_\xe2\x80\x93.kova";
+    stream = _wfopen(L".keel_runtime_\x2013.kova", L"wb");
     CHECK(stream != NULL && fclose(stream) == 0);
     CHECK(keel_file_exists(unicode_file) == 1);
     CHECK(keel_remove_file(unicode_file) == 0 && keel_file_exists(unicode_file) == 0);
@@ -1053,18 +1053,18 @@ def verify_runtime(compiler):
 
     with TemporaryDirectory(prefix="keel-runtime-") as directory:
         project = Path(directory).resolve()
-        source = project / "main.keel"
+        source = project / "main.kova"
         source.write_text(KEEL_MAIN, encoding="utf-8")
         (project / "runtime_probe.c").write_text(C_PROBE, encoding="utf-8")
-        (project / "keel.mod").write_text(
+        (project / "mod.kova").write_text(
             '.{ name: "runtime_probe", capabilities: [.fs, .proc, .env, .ffi, .unsafe], }\n',
             encoding="utf-8",
         )
         headers = json.dumps(f"-iquote{INCLUDE_DIR}", ensure_ascii=False)
         c_standard = "-std=c11" if os.name == "nt" else "-std=c99"
-        (project / "build.keel").write_text(f"""\
+        (project / "build.kova").write_text(f"""\
 pub fn build(mut b: Build) -> void {{
-    let probe = b.add_exe("runtime_probe", b.path("main.keel"))
+    let probe = b.add_exe("runtime_probe", b.path("main.kova"))
     probe.add_c_source_files([b.path("runtime_probe.c")],
         ["{c_standard}", "-pedantic-errors", "-Wall", "-Wextra", "-O2", {headers}])
 }}

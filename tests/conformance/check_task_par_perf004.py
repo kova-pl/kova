@@ -11,7 +11,7 @@ import tempfile
 
 
 CODE = "KOV-PERF-004"
-FIXTURE = Path(__file__).with_name("task_par_and_perf004_p0.keel").resolve()
+FIXTURE = Path(__file__).with_name("task_par_and_perf004_p0.kova").resolve()
 
 
 def expectations():

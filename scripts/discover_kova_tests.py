@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Discover and run Kova ``.keel`` test suites without CTest registration."""
+"""Discover and run Kova ``.kova`` test suites without CTest registration."""
 
 from __future__ import annotations
 
@@ -166,7 +166,7 @@ def discover(
             directory_prefix = directory.relative_to(resolved_root).as_posix() + "/"
         except ValueError:
             directory_prefix = directory.relative_to(root.resolve()).as_posix() + "/"
-        for path in sorted(directory.rglob("*.keel")):
+        for path in sorted(directory.rglob("*.kova")):
             if not path.is_file() or not contains_test(path):
                 continue
             display = path.relative_to(root.resolve()).as_posix()
@@ -221,7 +221,7 @@ def run_suite(
     relative = suite.relative_to(root)
     command = [str(compiler), "test", str(source or relative)]
     env = {**os.environ, "KOVA": str(compiler)}
-    if relative.as_posix() == "tests/std_units/signal/signal_test.keel":
+    if relative.as_posix() == "tests/std_units/signal/signal_test.kova":
         # The signal harness compiles and links the native process fixture.
         command = ["bash", str(suite.with_name("run_tests.sh"))]
         env["KOVA_BIN"] = str(compiler)
@@ -328,7 +328,7 @@ def run_all(
                 # Match the sibling-import layout of the Python harnesses.
                 sources = Path(temporary) / family
                 sources.mkdir()
-                for module in modules.glob("*.keel"):
+                for module in modules.glob("*.kova"):
                     shutil.copy2(module, sources)
                 for suite in family_suites:
                     staged[suite] = Path(shutil.copy2(suite, sources))

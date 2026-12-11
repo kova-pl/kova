@@ -18,9 +18,9 @@ class CompilerPgoDriverTest(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
         self.source = self.make_file("compiler.ll")
-        self.train_a = self.make_file("a train.keel")
-        self.train_b = self.make_file("b train.keel")
-        self.holdout = self.make_file("holdout.keel")
+        self.train_a = self.make_file("a train.kova")
+        self.train_b = self.make_file("b train.kova")
+        self.holdout = self.make_file("holdout.kova")
         self.output = self.root / "100% profiled" / "compiler"
         self.clang = self.executable("bin/clang")
         self.profdata = self.executable("bin/llvm-profdata")
@@ -121,9 +121,9 @@ class CompilerPgoDriverTest(unittest.TestCase):
                 self.assertIn(flag, self.run.call_args.args[0])
 
     def test_rejects_symlink_and_hardlink_overlap_before_build(self):
-        symlink = self.root / "symlink.keel"
+        symlink = self.root / "symlink.kova"
         symlink.symlink_to(self.train_a)
-        hardlink = self.root / "hardlink.keel"
+        hardlink = self.root / "hardlink.kova"
         os.link(self.train_a, hardlink)
         for alias in (symlink, hardlink):
             with self.subTest(alias=alias), self.assertRaisesRegex(ValueError, "holdout overlap"):

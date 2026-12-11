@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Zero-C/C++ Kovar `.keel` Source Function, Line & Decision-Branch Coverage Tool (`KIR 2` + LLVM 23 IR).
+"""Zero-C/C++ Kovar `.kova` Source Function, Line & Decision-Branch Coverage Tool (`KIR 2` + LLVM 23 IR).
 
 How it works:
-1. Lowers `.keel` modules + converted `.keel` test suites via `kova build --release-symbols=line-tables --emit-kir`
-   into `KIR 2` with exact `; @file <id> "<module>.keel"` and `; @loc <file_id> <line> <col>` provenance.
+1. Lowers `.kova` modules + converted `.kova` test suites via `kova build --release-symbols=line-tables --emit-kir`
+   into `KIR 2` with exact `; @file <id> "<module>.kova"` and `; @loc <file_id> <line> <col>` provenance.
 2. Instruments every non-synthetic function (`FN`), every executable source line (`; @loc`), every structured
    `IF` / `ELSE` / `ENDIF` true & false branch (synthesizing implicit `ELSE` probes when absent), and every
-   lowered `(ifexpr void <cond> (block <then>) (block <else>))` true & false branch in `compiler/dev_cache/*.keel`.
+   lowered `(ifexpr void <cond> (block <then>) (block <else>))` true & false branch in `compiler/dev_cache/*.kova`.
 3. Compiles instrumented `KIR 2` via the self-hosted backend and links with a pure LLVM 23 IR counter table
    (`cov_rt.ll` -> `clang-23 -x ir`, 0 lines of C/C++), accumulating hardware execution counts across all test suites.
 4. Also runs `clang-23 -x ir --coverage` + `llvm-cov-23 gcov -f -b` on the LLVM IR emission to cross-check
@@ -376,7 +376,7 @@ def build_all_symbols_touch_file(mod_files: list[Path]) -> str:
 
 def build_kir_test_linker(directory: Path, env: dict[str, str]) -> Path:
     """Compile the test driver against the same KIR backend as the compiler."""
-    source = directory / "link_cov_test.keel"
+    source = directory / "link_cov_test.kova"
     source.write_text(
         """import stage1.llvm_ir_lower.{LilBackendOptions, host_create_llvm_backend, host_kir_status,
     lil_backend_destroy, lil_backend_link_kir_ex}
@@ -405,9 +405,9 @@ fn main() -> i64 {
 
 def collect_coverage(verbose: bool = True) -> dict[str, object]:
     env = make_env()
-    mod_files = sorted((REPO_ROOT / "compiler/dev_cache").glob("*.keel"))
+    mod_files = sorted((REPO_ROOT / "compiler/dev_cache").glob("*.kova"))
     target_modules = {m.name for m in mod_files}
-    test_files = sorted((REPO_ROOT / "tests/dev_cache").glob("*.keel"))
+    test_files = sorted((REPO_ROOT / "tests/dev_cache").glob("*.kova"))
 
     reg = ProbeRegistry()
     clang23 = str(LLVM23_BIN / "clang-23")
@@ -423,7 +423,7 @@ def collect_coverage(verbose: bool = True) -> dict[str, object]:
         cov_rt_ll.write_text(PURE_LLVM23_COV_RT_IR, encoding="utf-8")
         subprocess.run([clang23, "-x", "ir", "-O2", "-c", str(cov_rt_ll), "-o", str(cov_rt_o)], cwd=str(td), env=env, check=True)
 
-        # Step 1: Compile & execute each `.keel` test suite with full KIR 2 instrumentation
+        # Step 1: Compile & execute each `.kova` test suite with full KIR 2 instrumentation
         kir_snapshots: list[tuple[Path, str]] = []
         for idx, tf in enumerate(test_files):
             suite_dir = td / f"suite_{idx}_{tf.stem}"
@@ -466,7 +466,7 @@ def collect_coverage(verbose: bool = True) -> dict[str, object]:
             assert dump_file.exists(), f"missing coverage dump in {suite_dir}"
             reg.merge_binary_dump(dump_file.read_bytes())
 
-        # Step 2: Also check statically declared `fn` definitions in `compiler/dev_cache/*.keel` so dead/uncalled functions NEVER hide!
+        # Step 2: Also check statically declared `fn` definitions in `compiler/dev_cache/*.kova` so dead/uncalled functions NEVER hide!
         declared_fns_by_mod: dict[str, set[str]] = {}
         fn_decl_lines: dict[tuple[str, str], int] = {}
         for m in mod_files:
@@ -590,7 +590,7 @@ def collect_coverage(verbose: bool = True) -> dict[str, object]:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Measure exact Kovar .keel function, line & branch coverage")
+    ap = argparse.ArgumentParser(description="Measure exact Kovar .kova function, line & branch coverage")
     ap.add_argument("--json-out", type=str, default="", help="Optional path to write JSON coverage report")
     ap.add_argument("--quiet", action="store_true", help="Suppress human-readable table")
     args = ap.parse_args()

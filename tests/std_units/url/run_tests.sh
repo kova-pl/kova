@@ -12,7 +12,7 @@ if ! command -v "$kova" >/dev/null; then
 fi
 
 shopt -s nullglob
-test_files=("$suite_dir"/*_test.keel)
+test_files=("$suite_dir"/*_test.kova)
 if ((${#test_files[@]} == 0)); then
     printf 'No URL unit test files found in %s\n' "$suite_dir" >&2
     exit 1

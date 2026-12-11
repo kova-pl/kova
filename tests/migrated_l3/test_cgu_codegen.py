@@ -99,7 +99,7 @@ ENDFN
 SOURCE_LOCATIONS = """\
 KIR 2
 ; ordinary comments are ignored
-; @file 0 "alpha.keel"
+; @file 0 "alpha.kova"
 ; @note ignored
 ; @loc 0 3 5
 FN main i64
@@ -274,7 +274,7 @@ class CguCodegenTests(unittest.TestCase):
         if probe_harness is not None:
             cls.probe = (probe_harness, "cgu-codegen")
         else:
-            source = Path(__file__).with_name("cgu_codegen_probe.keel").read_text(encoding="utf-8")
+            source = Path(__file__).with_name("cgu_codegen_probe.kova").read_text(encoding="utf-8")
             source += "\nfn main() -> i64 { return cgu_probe_main(1) }\n"
             # Use one CGU for the standalone probe build. The cases use their own CGU settings.
             env = dict(cls.env, KEEL_CGU_COUNT="1")
@@ -356,7 +356,7 @@ class CguCodegenTests(unittest.TestCase):
                          (total, total - 1, 1), stats)
 
     def test_modal_reference_llvm(self):
-        path = self.write("modal.keel", MODAL_SOURCE)
+        path = self.write("modal.kova", MODAL_SOURCE)
         self.command(self.compiler, "check", path, "--syntax-only")
         self.command(self.compiler, "check", path)
         llvm = self.source_llvm(path)
@@ -380,7 +380,7 @@ class CguCodegenTests(unittest.TestCase):
             self.assertRegex(llvm, rf"store %enum\.Choice [^\n]+, ptr {slot},")
 
     def test_cleanup_llvm(self):
-        path = self.write("cleanup.keel", CLEANUP_SOURCE)
+        path = self.write("cleanup.kova", CLEANUP_SOURCE)
         self.command(self.compiler, "check", path)
         llvm = self.source_llvm(path)
         self.assertRegex(llvm, r'alloca (?:\{ ptr, ptr, ptr, i32, i32 \}|%"struct\.\$stack\.words\.5")')
@@ -415,7 +415,7 @@ class CguCodegenTests(unittest.TestCase):
 
     def test_kir_source_locations(self):
         llvm = self.inspect(SOURCE_LOCATIONS)
-        (file_id,) = re.findall(r'!(\d+) = !DIFile\(filename: "alpha\.keel"', llvm)
+        (file_id,) = re.findall(r'!(\d+) = !DIFile\(filename: "alpha\.kova"', llvm)
         (scope,) = re.findall(rf'!(\d+) = distinct !DISubprogram\(name: "main", [^\n]*file: !{file_id}, line: 3,', llvm)
         locations = re.findall(rf'!DILocation\(line: (\d+), column: (\d+), scope: !{scope}\)', llvm)
         statements = {(line, column) for line, column in locations if line != "3"}
@@ -497,7 +497,7 @@ ENDFN
 
     @unittest.skipUnless(sys.platform == "win32", "requires a native COFF link")
     def test_coff_release_kept_object_links_without_optional_extern(self):
-        source = self.write("optional.keel", """\
+        source = self.write("optional.kova", """\
 extern "C" fn unresolved_optional_runtime_feature() -> i64
 fn unused_optional_feature() -> i64 { return unsafe { unresolved_optional_runtime_feature() } }
 fn main() -> i64 { return 0 }
@@ -511,8 +511,8 @@ fn main() -> i64 { return 0 }
                 self.assertEqual(self.run_binary(output), (0, b""))
 
     def test_cgu_locations_key(self):
-        base = "/tmp/workspace-a/src/module.keel"
-        moved = "/tmp/workspace-b/src/module.keel"
+        base = "/tmp/workspace-a/src/module.kova"
+        moved = "/tmp/workspace-b/src/module.kova"
         _, cold, _ = self.build(located_kir(base), "located-base", mode="debug")
         self.all_misses(cold, 2)
         _, relocated, _ = self.build(located_kir(moved), "located-relocated", mode="debug")
@@ -625,7 +625,7 @@ CTX_SLOT other "widget-fp" "widget.slot"
         _, warm, _ = self.build(original, "sharded")
         total = cold["cgu_total"]
         self.all_hits(warm, total)
-        relocated = original.replace("KIR 2\n", 'KIR 2\n; @file 0 "/tmp/other-workspace/src/module.keel"\n', 1)
+        relocated = original.replace("KIR 2\n", 'KIR 2\n; @file 0 "/tmp/other-workspace/src/module.kova"\n', 1)
         _, moved, _ = self.build(relocated, "relocated")
         self.all_hits(moved, total)
 
@@ -680,9 +680,9 @@ CTX_SLOT other "widget-fp" "widget.slot"
             directory = self.work / checkout
             sources = directory / "stage1"
             sources.mkdir(parents=True)
-            source = sources / "retained.keel"
+            source = sources / "retained.kova"
             source.write_text(program, encoding="utf-8")
-            (sources / "helpers.keel").write_text(
+            (sources / "helpers.kova").write_text(
                 helpers.replace("return 7 }", f"return {answer} }}"), encoding="utf-8",
             )
             build_dir = directory / "build"

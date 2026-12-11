@@ -29,13 +29,13 @@ def make_env() -> dict[str, str]:
 
 class TestD6BlastDiffAndShadowCanary(unittest.TestCase):
     def test_pure_kovar_kova_full_d1_to_d6_package_with_mem_sanitizer(self) -> None:
-        """Compile and run ALL 6 pure Kovar `dev_cache` modules and ALL 6 `.keel` test suites together under `--sanitize=mem`."""
+        """Compile and run ALL 6 pure Kovar `dev_cache` modules and ALL 6 `.kova` test suites together under `--sanitize=mem`."""
         env = make_env()
         with tempfile.TemporaryDirectory(dir=str(EXEC_TMP_ROOT), prefix="kov920_full_pkg_") as tmp:
             pkg_dir = Path(tmp)
-            for mod_file in (REPO_ROOT / "compiler/dev_cache").glob("*.keel"):
+            for mod_file in (REPO_ROOT / "compiler/dev_cache").glob("*.kova"):
                 (pkg_dir / mod_file.name).symlink_to(mod_file)
-            test_files = sorted((REPO_ROOT / "tests/dev_cache").glob("*.keel"))
+            test_files = sorted((REPO_ROOT / "tests/dev_cache").glob("*.kova"))
             self.assertGreaterEqual(len(test_files), 6)
             for tf in test_files:
                 shutil.copy2(tf, pkg_dir / tf.name)
@@ -96,7 +96,7 @@ class TestD6BlastDiffAndShadowCanary(unittest.TestCase):
                 if cached_obj != clean_obj:
                     quarantine_dir[action_id] = {
                         "reason": "GHOST_CACHE_MISMATCH",
-                        "culprit": "compiler/emit_helper.keel:rogue_invariant_fn",
+                        "culprit": "compiler/emit_helper.kova:rogue_invariant_fn",
                     }
         preempt_ms = (time.perf_counter_ns() - t0) / 1e6
         self.assertTrue(yielded)

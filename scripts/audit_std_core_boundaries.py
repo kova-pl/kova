@@ -122,7 +122,7 @@ def mask_keel_source(source: str) -> str:
 
 
 def keel_files(root: Path) -> list[Path]:
-    return sorted(root.rglob("*.keel")) if root.is_dir() else []
+    return sorted(root.rglob("*.kova")) if root.is_dir() else []
 
 
 def locate_source_roots(
@@ -283,7 +283,7 @@ def discover_packages(repo_root: Path, tree: str) -> set[str]:
             continue
         if entry.is_dir():
             packages.add(f"{tree}.{entry.name}")
-        elif entry.is_file() and entry.suffix == ".keel":
+        elif entry.is_file() and entry.suffix == ".kova":
             packages.add(f"{tree}.{entry.stem}")
     return packages
 
@@ -302,8 +302,8 @@ def resolved_module_path(repo_root: Path, module: str) -> Path | None:
     tree = parts[0]
     relative = Path(*parts[1:])
     candidates = (
-        repo_root / tree / relative / f"{parts[-1]}.keel",
-        repo_root / tree / relative.with_suffix(".keel"),
+        repo_root / tree / relative / f"{parts[-1]}.kova",
+        repo_root / tree / relative.with_suffix(".kova"),
     )
     for candidate in candidates:
         if candidate.is_file():
@@ -504,7 +504,7 @@ def audit(root: Path, manifest_path: Path) -> dict:
             violations.append(
                 Violation(
                     "runtime_root_coexistence",
-                    "both rt/ and runtime/ contain .keel files; "
+                    "both rt/ and runtime/ contain .kova files; "
                     "legacy and new runtime roots must not coexist",
                 )
             )
@@ -543,7 +543,7 @@ def audit(root: Path, manifest_path: Path) -> dict:
             violations.append(
                 Violation(
                     "compiler_root_coexistence",
-                    "both compiler/ and stage1/ contain .keel files; "
+                    "both compiler/ and stage1/ contain .kova files; "
                     "legacy and new compiler roots must not coexist",
                 )
             )

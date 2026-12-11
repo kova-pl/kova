@@ -36,13 +36,13 @@ def harness(compiler, work, opt):
             launch = ("/bin/sh", "-c", 'ulimit -S -s "$1" || exit\nshift\nexec "$@"',
                       "sh", str(stack // 1024))
     sources = work / "sources"
-    run(sys.executable, ROOT / "tests" / "stage_stage1_test_harness.py", sources, HERE / "harness.keel")
+    run(sys.executable, ROOT / "tests" / "stage_stage1_test_harness.py", sources, HERE / "harness.kova")
     env = os.environ.copy()
     env.update(KEEL_SOURCE_ROOT=str(sources), KEEL_INSTALLED_ROOT=str(sources),
                KEEL_STD_DIR=str(sources / "std"), KOVA_STD_DIR=str(sources / "std"),
                KEEL_CGU_COUNT="2", KEEL_CGU_JOBS="1")
     exe = work / ("verifier.exe" if os.name == "nt" else "verifier")
-    run(*launch, compiler, "build", sources / "compiler" / "harness.keel", "--self-link", f"-O{opt}", "-o", exe,
+    run(*launch, compiler, "build", sources / "compiler" / "harness.kova", "--self-link", f"-O{opt}", "-o", exe,
         env=env, timeout=1100)
     run(exe, HERE)
 
@@ -51,11 +51,11 @@ def noop_verifier_gate(compiler, work, env, opt):
     project = work / "noop"
     leaf = project / "src" / "leaf"
     leaf.mkdir(parents=True)
-    (leaf / "leaf.keel").write_text("package leaf\npub fn value() -> i64 { return 0 }\n", encoding="utf-8")
-    (project / "keel.mod").write_text(
-        '{name: "noop_gate", version: "0.1.0", keel: "0.2.0", paths: ["src", "keel.mod"]}\n',
+    (leaf / "leaf.kova").write_text("package leaf\npub fn value() -> i64 { return 0 }\n", encoding="utf-8")
+    (project / "mod.kova").write_text(
+        '{name: "noop_gate", version: "0.1.0", keel: "0.2.0", paths: ["src", "mod.kova"]}\n',
         encoding="utf-8")
-    (project / "src" / "main.keel").write_text(
+    (project / "src" / "main.kova").write_text(
         "package noop_gate\nimport leaf\npub fn main() -> i64 { return value() }\n", encoding="utf-8")
     cache = str(work / "noop-cache")
     env = dict(env, KEEL_CACHE_ACCEL="1", KEEL_FRONTEND_CACHE="1", KEEL_NOOP_FASTPATH="1",
@@ -84,7 +84,7 @@ def cached_callee(compiler, work, env, opt, scalar_view):
     work = work / ("cached-view" if scalar_view else "cached-slice")
     project = work / "incremental"
     (project / "src" / "leaf").mkdir(parents=True)
-    (project / "keel.mod").write_text('.{ name: "borrow_cache", }\n', encoding="utf-8")
+    (project / "mod.kova").write_text('.{ name: "borrow_cache", }\n', encoding="utf-8")
     if scalar_view:
         main = ("struct Window { value: i64 }\n@io\nfn main() -> i64 {\n"
                 "    let scalar = 41\n    let view = bind[Window](value: scalar)\n"
@@ -92,8 +92,8 @@ def cached_callee(compiler, work, env, opt, scalar_view):
     else:
         main = ("@io\nfn main() -> i64 {\n    let data: [2]i64 = [41, 42]\n"
                 "    let view = data[0..2]\n    step()\n    return view[0]\n}\n")
-    (project / "src" / "main.keel").write_text("package borrow_cache\nimport leaf\n" + main, encoding="utf-8")
-    leaf = project / "src" / "leaf" / "leaf.keel"
+    (project / "src" / "main.kova").write_text("package borrow_cache\nimport leaf\n" + main, encoding="utf-8")
+    leaf = project / "src" / "leaf" / "leaf.kova"
     prefix = 'package leaf\nextern "C" fn keel_coro_yield()\n@io\npub fn step() '
     leaf.write_text(prefix + "{}\n", encoding="utf-8")
     env = dict(env, KEEL_CACHE_ACCEL="1", KEEL_FRONTEND_CACHE="1", KEEL_NOOP_FASTPATH="0",
@@ -118,40 +118,40 @@ def public(compiler, work, opt):
     noop_verifier_gate(compiler, work, env, opt)
     flags = (f"-O{opt}", "--coro-mode=stackless")
     exe = work / ("program.exe" if os.name == "nt" else "program")
-    source = FIXTURES / "coro_dual_entry.keel"
+    source = FIXTURES / "coro_dual_entry.kova"
     run(compiler, "build", source, *flags, "--verify-llvm", "-o", exe, env=env)
     assert run(exe).stdout.splitlines() == ["cleanup", "cleanup"]
     ir = run(compiler, "check", source, *flags, "--verify-llvm", "--emit-llvm", env=env).stdout
     assert re.search(r"^define .* @keel_fn_shared\(", ir, re.M), "missing native shared entry"
     assert re.search(r"^define .* @keel_fn_shared\.sl\(", ir, re.M), "missing resumable shared entry"
     assert "@keel_fn_leaf.sl" not in ir, "NoSuspend leaf acquired a coroutine entry"
-    run(compiler, "build", FIXTURES / "coro_dual_entry_borrow_before.keel",
+    run(compiler, "build", FIXTURES / "coro_dual_entry_borrow_before.kova",
         *flags, "--verify-llvm", "-o", exe, env=env)
     run(exe)
-    run(compiler, "build", FIXTURES / "coro_borrow_sync_closure_loop.keel",
+    run(compiler, "build", FIXTURES / "coro_borrow_sync_closure_loop.kova",
         *flags, "--verify-llvm", "-o", exe, env=env)
     run(exe)
-    for fixture in ("coro_dual_entry_borrow_live.keel", "coro_dual_entry_arena_live.keel",
-                    "coro_dual_entry_view_live.keel", "coro_borrow_ifexpr.keel",
-                    "coro_borrow_catch_return.keel", "coro_borrow_indirect.keel",
-                    "coro_borrow_yielding_closure.keel",
-                    "coro_borrow_channel_reserve.keel"):
+    for fixture in ("coro_dual_entry_borrow_live.kova", "coro_dual_entry_arena_live.kova",
+                    "coro_dual_entry_view_live.kova", "coro_borrow_ifexpr.kova",
+                    "coro_borrow_catch_return.kova", "coro_borrow_indirect.kova",
+                    "coro_borrow_yielding_closure.kova",
+                    "coro_borrow_channel_reserve.kova"):
         source = FIXTURES / fixture
         result = run(compiler, "build", source, *flags, "-o", exe, expected=1, env=env)
         assert "[E0912]" in result.stderr, result.stderr
         assert "short-lived borrow or Arena view is live across a suspension point" in result.stderr, result.stderr
-    reassigned = work / "reassigned.keel"
-    reassigned.write_text((FIXTURES / "coro_borrow_yielding_closure.keel").read_text(encoding="utf-8")
+    reassigned = work / "reassigned.kova"
+    reassigned.write_text((FIXTURES / "coro_borrow_yielding_closure.kova").read_text(encoding="utf-8")
                           .replace("let callback: fn() = || { pause() }",
                                    "let mut callback: fn() = || {}\n    callback = || { pause() }"),
                           encoding="utf-8")
     result = run(compiler, "build", reassigned, *flags, "-o", exe, expected=1, env=env)
     assert "[E0912]" in result.stderr, result.stderr
-    result = run(compiler, "check", FIXTURES / "coro_borrow_ifexpr.keel",
-                 FIXTURES / "coro_dual_entry_borrow_before.keel", *flags, "--verify-llvm",
+    result = run(compiler, "check", FIXTURES / "coro_borrow_ifexpr.kova",
+                 FIXTURES / "coro_dual_entry_borrow_before.kova", *flags, "--verify-llvm",
                  "--format=json", expected=1, env=env)
     assert "E0912" in result.stdout, result.stdout
-    source = FIXTURES / "coro_borrow_ifexpr.keel"
+    source = FIXTURES / "coro_borrow_ifexpr.kova"
     checked = run(compiler, "check", source, *flags, "--timings",
                   "--format=json", expected=1, env=env)
     materialized = run(compiler, "check", source, *flags, "--timings",
@@ -161,8 +161,8 @@ def public(compiler, work, opt):
     materialized_diagnostic = json.loads(materialized.stdout.splitlines()[0])
     assert diagnostic == materialized_diagnostic, (diagnostic, materialized_diagnostic)
     assert timing["kir_materialization_skipped"] is True, timing
-    indirect = work / "no_suspend.keel"
-    indirect.write_text((FIXTURES / "coro_borrow_indirect.keel").read_text(encoding="utf-8")
+    indirect = work / "no_suspend.kova"
+    indirect.write_text((FIXTURES / "coro_borrow_indirect.kova").read_text(encoding="utf-8")
                         .replace("callback: fn()", "callback: @no_suspend fn()"), encoding="utf-8")
     run(compiler, "build", indirect, *flags, "--verify-llvm", "-o", exe, env=env)
     run(exe)

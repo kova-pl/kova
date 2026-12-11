@@ -44,13 +44,13 @@ LAYERS = ("compiler", "runtime", "bridge", "bridge-shared", "stage1-exe", *EXACT
 STAGE1_EXE_SCHEMA = "kova-stage1-v1"
 HARNESS_INPUTS = (
     "tests/stage_stage1_test_harness.py",
-    "tests/stage1_conformance/stage1_test_harness.keel",
-    "tests/stage1_conformance/kir_post_emit_verify_test.keel",
-    "tests/stage1_conformance/diag_type_name_stdin_test.keel",
-    "tests/migrated_l3/cgu_codegen_probe.keel",
+    "tests/stage1_conformance/stage1_test_harness.kova",
+    "tests/stage1_conformance/kir_post_emit_verify_test.kova",
+    "tests/stage1_conformance/diag_type_name_stdin_test.kova",
+    "tests/migrated_l3/cgu_codegen_probe.kova",
 )
-STAGE1_ENTRY = "compiler/kova_s1.keel"
-SOURCE_EXTENSIONS = (".keel", ".bmeta", ".kova")
+STAGE1_ENTRY = "compiler/kova_s1.kova"
+SOURCE_EXTENSIONS = (".kova", ".bmeta", ".kova")
 IMPORT_PATH = re.compile(r"\bimport\s+([a-zA-Z_]\w*(?:\s*\.\s*[a-zA-Z_]\w*)*)")
 SOURCE_TRIVIA = re.compile(r"""//[^\r\n]*|/\*|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'""")
 COMMENT_DELIMITER = re.compile(r"/\*|\*/")
@@ -602,16 +602,16 @@ def import_candidates(
                     yield suffix
                 yield from (parent / suffix for parent in (directory, *directory.parents))
         else:
-            if not legacy and namespace == "stage1" and len(parts) > 1 and extension == ".keel":
+            if not legacy and namespace == "stage1" and len(parts) > 1 and extension == ".kova":
                 yield flat
             yield directory / flat
             yield entry_dir / flat
             yield entry_dir / (leaf + extension)
             yield directory / nested
             yield entry_dir / nested
-            if name == "mem.mem" and extension == ".keel":
-                yield Path("std/mem/mem.keel")
-                yield Path("std/mem.keel")
+            if name == "mem.mem" and extension == ".kova":
+                yield Path("std/mem/mem.kova")
+                yield Path("std/mem.kova")
 
 
 def without_source_trivia(source: str) -> str:

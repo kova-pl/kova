@@ -89,7 +89,7 @@ class Fixture(unittest.TestCase):
         git(self.root, "config", "user.name", "Tooling Test")
         git(self.root, "config", "user.email", "tooling@example.invalid")
 
-        self.write("compiler/compiler.keel", "package compiler\n")
+        self.write("compiler/compiler.kova", "package compiler\n")
         self.write("compiler/backend/llvm/bridge/llvm_bridge.cpp", "int bridge = 1;\n")
         self.write("compiler/backend/llvm/bridge/llvm_bridge.h", "#define KEEL_LLVM_BRIDGE_ABI_VERSION 1\n")
         self.write("runtime/native/runtime.c", "int runtime = 1;\n")
@@ -394,7 +394,7 @@ class StatusTests(Fixture):
     def test_native_key_tracks_bridge_and_abi_not_stage1(self):
         lock = kova_dev.load_lock(self.root)
         baseline = kova_dev.native_bridge_key(self.root, lock)
-        self.write("compiler/compiler.keel", "package compiler\n// changed\n")
+        self.write("compiler/compiler.kova", "package compiler\n// changed\n")
         self.assertEqual(baseline, kova_dev.native_bridge_key(self.root, lock))
         self.write("compiler/backend/llvm/bridge/llvm_bridge.cpp", "int bridge = 2;\n")
         self.assertNotEqual(baseline, kova_dev.native_bridge_key(self.root, lock))
@@ -448,7 +448,7 @@ class EnsureStage0Tests(Fixture):
         self.stage0_archive()
         self.assertEqual(self.cli("build").returncode, 0)
         baseline = json.loads(self.cli("status", "--json").stdout)
-        self.write("compiler/compiler.keel", "package compiler\n// compiler edit\n")
+        self.write("compiler/compiler.kova", "package compiler\n// compiler edit\n")
         self.clear_log()
         result = self.cli("build", "--json")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -618,14 +618,14 @@ class TestCommandTests(Fixture):
         self.stage0_archive()
         result = self.cli(
             "test", "--suite", "kova", "--parallel", "2",
-            "--filter", "tests/std_*/*.keel",
+            "--filter", "tests/std_*/*.kova",
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         kova = [
             line for line in self.commands() if line.startswith("discover ")
         ]
         self.assertEqual(len(kova), 1)
-        self.assertIn("--filter tests/std_*/*.keel", kova[0])
+        self.assertIn("--filter tests/std_*/*.kova", kova[0])
 
     def test_no_build_skips_cache_restore(self):
         result = self.cli("test", "--no-build", "--suite", "ctest")
@@ -646,7 +646,7 @@ set(KEEL_PREBUILT_STAGE1_COMPILER "" CACHE FILEPATH "stage1")
     def test_partial_stage1_build_uses_stage0_and_cached_native_runtime(self):
         self.stage0_archive()
         self.assertEqual(self.cli("build").returncode, 0)
-        self.write("compiler/compiler.keel", "package compiler\n// edit\n")
+        self.write("compiler/compiler.kova", "package compiler\n// edit\n")
         self.clear_log()
         result = self.cli("build", "--json")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -756,7 +756,7 @@ class CleanTests(Fixture):
         for index, key in enumerate(keys):
             kova_dev.publish_slot(
                 self.cache, "compiler", key,
-                [(self.write(f"artifact-{index}.keel", "artifact"), "kova")],
+                [(self.write(f"artifact-{index}.kova", "artifact"), "kova")],
             )
             metadata = self.cache / "compiler" / key / kova_dev.METADATA
             document = json.loads(metadata.read_text())

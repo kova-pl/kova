@@ -31,34 +31,34 @@ expect_output() {
 
 verify_mode() {
     for fixture in matches tables completion; do
-        "$kova" test "$fixtures/$fixture.keel" "$@"
+        "$kova" test "$fixtures/$fixture.kova" "$@"
     done
     for fixture in matches tables; do
-        "$kova" run "$fixtures/$fixture.keel" "$@"
+        "$kova" run "$fixtures/$fixture.kova" "$@"
     done
-    expect_output $'application side effect\n' "$kova" run "$fixtures/completion.keel" "$@" -- s --package done
+    expect_output $'application side effect\n' "$kova" run "$fixtures/completion.kova" "$@" -- s --package done
     expect_output $'packages/api v2\npackages/api-tests\n' \
-        env KEEL_COMPLETE=bash "$kova" run "$fixtures/completion.keel" "$@" -- s --package packages/api
+        env KEEL_COMPLETE=bash "$kova" run "$fixtures/completion.kova" "$@" -- s --package packages/api
     expect_output $'--package=packages/api v2\n--package=packages/api-tests\n' \
-        env KEEL_COMPLETE=zsh "$kova" run "$fixtures/completion.keel" "$@" -- s --package=packages/api
+        env KEEL_COMPLETE=zsh "$kova" run "$fixtures/completion.kova" "$@" -- s --package=packages/api
     expect_output $'packages/api v2\tworkspace package\npackages/api-tests\ttests\n' \
-        env KEEL_COMPLETE=fish "$kova" run "$fixtures/completion.keel" "$@" -- s --package packages/api
-    expect_output '' env KEEL_COMPLETE=bash "$kova" run "$fixtures/completion.keel" "$@" -- s --package missing
+        env KEEL_COMPLETE=fish "$kova" run "$fixtures/completion.kova" "$@" -- s --package packages/api
+    expect_output '' env KEEL_COMPLETE=bash "$kova" run "$fixtures/completion.kova" "$@" -- s --package missing
 }
 
 for fixture in matches tables completion; do
-    "$kova" check "$fixtures/$fixture.keel"
+    "$kova" check "$fixtures/$fixture.kova"
 done
 verify_mode
 verify_mode --sanitize=mem
 
 for fixture in std_cli_pro_demo std_t0_ergo_demo std_ergonomics_demo; do
-    "$kova" run "$root/tests/fixtures/$fixture.keel"
-    "$kova" run "$root/tests/fixtures/$fixture.keel" --sanitize=mem
+    "$kova" run "$root/tests/fixtures/$fixture.kova"
+    "$kova" run "$root/tests/fixtures/$fixture.kova" --sanitize=mem
 done
 
 app="$scratch/bin/issue83-cli"
-"$kova" build "$fixtures/completion.keel" -Oz -o "$app"
+"$kova" build "$fixtures/completion.kova" -Oz -o "$app"
 candidates=$'packages/api v2\npackages/api-tests\n'
 "$app" completion bash > "$scratch/completion.bash"
 expect_output $'packages/api\\ v2\npackages/api-tests\n' bash --noprofile --norc -c '

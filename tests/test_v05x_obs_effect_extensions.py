@@ -25,15 +25,15 @@ def _load_module(name: str, rel_path: str):
 
 class TestV05xObsEffectExtensions13(unittest.TestCase):
     def test_01_w_lock_sync_lock_guard_lexical_no_suspend(self) -> None:
-        ann = (ROOT / "compiler/annotations.keel").read_text()
-        sc = (ROOT / "compiler/state_core.keel").read_text()
-        sema_lg = (ROOT / "compiler/sema_lock_guard.keel").read_text()
-        locks = (ROOT / "std/sync/locks.keel").read_text()
+        ann = (ROOT / "compiler/annotations.kova").read_text()
+        sc = (ROOT / "compiler/state_core.kova").read_text()
+        sema_lg = (ROOT / "compiler/sema_lock_guard.kova").read_text()
+        locks = (ROOT / "std/sync/locks.kova").read_text()
 
         self.assertIn('"sync_lock_guard"', ann)
         self.assertIn("DECL_SYNC_LOCK_GUARD", sc)
         self.assertIn("check_live_sync_lock_guards", sc)
-        self.assertIn('"E0975"', (ROOT / "compiler/move_flow.keel").read_text())
+        self.assertIn('"E0975"', (ROOT / "compiler/move_flow.kova").read_text())
         self.assertIn("lock_guard_exit_block", sema_lg)
         self.assertIn("lock_guard_explicit_release", sema_lg)
         self.assertIn("@sync_lock_guard", locks)
@@ -42,8 +42,8 @@ class TestV05xObsEffectExtensions13(unittest.TestCase):
         self.assertNotIn('"no_panic"', ann)
 
     def test_02_w_time_tiered_pal_clamping_and_duration_unification(self) -> None:
-        dur = (ROOT / "std/time/duration.keel").read_text()
-        tfile = (ROOT / "std/time/time.keel").read_text()
+        dur = (ROOT / "std/time/duration.kova").read_text()
+        tfile = (ROOT / "std/time/time.kova").read_text()
         rt_io = (ROOT / "runtime/native/rt_io.c").read_text()
 
         self.assertIn("pub struct Duration", dur)
@@ -56,7 +56,7 @@ class TestV05xObsEffectExtensions13(unittest.TestCase):
         self.assertIn("SYS_epoll_pwait2", rt_io)
 
     def test_03_clockcap_rngcap_and_invariant_fatal_packet_v1(self) -> None:
-        caps = (ROOT / "std/contracts/sim_caps.keel").read_text()
+        caps = (ROOT / "std/contracts/sim_caps.kova").read_text()
         dbg = (ROOT / "runtime/native/rt_debug.c").read_text()
         obs_h = (ROOT / "runtime/abi/include/keel/runtime/rt_obs_stub.h").read_text()
 
@@ -71,15 +71,15 @@ class TestV05xObsEffectExtensions13(unittest.TestCase):
         self.assertIn("build_id_fold32", obs_h)
 
     def test_04_w_err_16b_scalar_site_ring_and_e0925_isolation(self) -> None:
-        werr = (ROOT / "runtime/obs/err_breadcrumbs.keel").read_text()
+        werr = (ROOT / "runtime/obs/err_breadcrumbs.kova").read_text()
         self.assertIn("pub struct ErrBreadcrumbRing16", werr)
         self.assertIn("err_breadcrumbs_record_site", werr)
         self.assertNotIn("import std.", werr)
 
     def test_05_c_unknown_escape_hatch_diff_and_c_explain_bmeta(self) -> None:
-        ediff = (ROOT / "compiler/diagnostics/effect_diff_cli.keel").read_text()
-        expl = (ROOT / "compiler/cli/explain.keel").read_text()
-        dcli = (ROOT / "compiler/driver_cli.keel").read_text()
+        ediff = (ROOT / "compiler/diagnostics/effect_diff_cli.kova").read_text()
+        expl = (ROOT / "compiler/cli/explain.kova").read_text()
+        dcli = (ROOT / "compiler/driver_cli.kova").read_text()
 
         self.assertIn("--top-unknowns", ediff)
         self.assertIn("lossy_to", ediff)
@@ -92,9 +92,9 @@ class TestV05xObsEffectExtensions13(unittest.TestCase):
     def test_06_r_boot_r_spin_r_frag_r_holder_s_subbucket_s_netslow_s_digest(self) -> None:
         obs_h = (ROOT / "runtime/abi/include/keel/runtime/rt_obs_stub.h").read_text()
         sync_h = (ROOT / "runtime/abi/include/keel/runtime/rt_sync.h").read_text()
-        fl = (ROOT / "std/mem/foreign_lease.keel").read_text()
-        ns = (ROOT / "std/net/slowpath_diag.keel").read_text()
-        insp_k = (ROOT / "cmd/kova_inspect/main.keel").read_text()
+        fl = (ROOT / "std/mem/foreign_lease.kova").read_text()
+        ns = (ROOT / "std/net/slowpath_diag.kova").read_text()
+        insp_k = (ROOT / "cmd/kova_inspect/main.kova").read_text()
         insp_c = (ROOT / "cmd/kova_inspect/kova_inspect_linux.c").read_text()
 
         self.assertIn('sizeof(keel_boot_contract_header_v1_t) == 512', obs_h)

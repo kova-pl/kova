@@ -111,7 +111,7 @@ def opened_texts(transcript):
 
 def compiler_inputs(scratch, transcript, responses):
     texts = opened_texts(transcript)
-    uri = "file:///workspace/fixture.keel"
+    uri = "file:///workspace/fixture.kova"
     source = texts[uri]
     edits = []
     for action in responses["document-wide"] + responses["extract"]:
@@ -120,14 +120,14 @@ def compiler_inputs(scratch, transcript, responses):
     assert "let _unused = 7\n" in edited
     assert "let extracted = 1 + 2\n    let result: i64 = extracted\n" in edited
     assert "import std.math\n" in edited and "import std.time" not in edited
-    (scratch / "edited.keel").write_text(edited, encoding="utf-8")
+    (scratch / "edited.kova").write_text(edited, encoding="utf-8")
 
     organization, = (action for action in responses["all-kinds"]
                      if action["kind"] == "source.organizeImports")
     organized = apply_edits(source, organization["edit"]["changes"][uri])
-    assert organized == (HERE / "fixture.keel").read_text(encoding="utf-8")
+    assert organized == (HERE / "fixture.kova").read_text(encoding="utf-8")
 
-    for response, filename in (("repair", "repair.keel"), ("missing-punctuation", "missing.keel")):
+    for response, filename in (("repair", "repair.kova"), ("missing-punctuation", "missing.kova")):
         uri = "file:///workspace/" + filename
         edits = [edit for action in responses[response] for edit in action["edit"]["changes"][uri]]
         (scratch / filename).write_text(apply_edits(texts[uri], edits), encoding="utf-8")
@@ -143,13 +143,13 @@ def check_unicode_edits(responses, transcript):
 
 
 def check_shadowing_edits(scratch, transcript, responses):
-    uri = "file:///workspace/shadowing.keel"
+    uri = "file:///workspace/shadowing.kova"
     source = opened_texts(transcript)[uri]
     edits = [edit for key in ("make-outer-mutable", "stage0-typo")
              for action in responses[key] for edit in action["edit"]["changes"][uri]]
     repaired = apply_edits(source, edits)
     assert repaired == source.replace("let count = 1", "let mut count = 1").replace("coutn", "count")
-    (scratch / "shadowing.keel").write_text(repaired, encoding="utf-8")
+    (scratch / "shadowing.kova").write_text(repaired, encoding="utf-8")
 
 
 def main(scratch):

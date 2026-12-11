@@ -27,7 +27,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="keel-zeroize-") as tmp:
         directory = Path(tmp)
         ir = run([
-            kova, "build", str(root / "tests/std_crypto/zeroize.keel"), "-O3",
+            kova, "build", str(root / "tests/std_crypto/zeroize.kova"), "-O3",
             "--emit-llvm", "--emit-obj", "-o", str(directory / "caller.o"),
         ], directory / "kova.log")
         dead_buffer = ir_function(ir, "keel_fn_wipe_dead_buffer")

@@ -1,7 +1,7 @@
 # DWU w1-010: versioned IANA tzdb
 
 This gate exercises the Keel `std.time.tzdb` model against pinned IANA
-tzdata `2026e-rearguard` TZif files. Sources use the `.keel` suffix.
+tzdata `2026e-rearguard` TZif files. Sources use the `.kova` suffix.
 
 ## Run
 

@@ -48,7 +48,7 @@ class BmetaCguEarlyCutoffTest(unittest.TestCase):
         response = COMPILER.with_name("keel_backend_libs.rsp")
         if response.is_file():
             self.env.setdefault("KEEL_BACKEND_RSP", str(response))
-        self.write("keel.mod", '{ name: "cutoff", paths: ["src"] }\n')
+        self.write("mod.kova", '{ name: "cutoff", paths: ["src"] }\n')
 
     def write(self, relative, contents, checkout=None):
         path = (checkout or self.checkout) / relative
@@ -88,12 +88,12 @@ class BmetaCguEarlyCutoffTest(unittest.TestCase):
         self.assertEqual(self.run_program(status), expected)
 
     def graph(self):
-        upstream = self.write("src/provider.keel", """\
+        upstream = self.write("src/provider.kova", """\
 package provider
 fn private_value() -> i64 { return 10 }
 pub fn value() -> i64 { return private_value() }
 """)
-        self.write("src/client.keel", """\
+        self.write("src/client.kova", """\
 package client
 import provider.{value}
 pub fn result() -> i64 {
@@ -106,11 +106,11 @@ pub fn result() -> i64 {
         imports = ["import client.{result}"]
         for i in range(24):
             module = f"sibling_{i:02}"
-            self.write(f"src/{module}.keel",
+            self.write(f"src/{module}.kova",
                        f"package {module}\npub fn sibling_value_{i}() -> i64 {{ return {i} }}\n")
             imports.append(f"import {module}")
         main = "\n".join(imports) + "\n\nfn main() -> i64 { return result() }\n"
-        self.write("src/main.keel", main)
+        self.write("src/main.kova", main)
         return upstream, main
 
     def test_cross_worktree_private_edit_and_sibling_addition(self):
@@ -138,12 +138,12 @@ pub fn result() -> i64 {
         self.assertGreaterEqual(hits / (hits + misses), 0.95)
         self.assert_uncached_behavior(other, 18)
 
-        self.write("src/aaa_added.keel", """\
+        self.write("src/aaa_added.kova", """\
 package aaa_added
 pub struct Added { value: i64 }
 pub fn new_value() -> i64 { return Added { value: 99 }.value }
 """, other)
-        self.write("src/main.keel", "import aaa_added\n" + main, other)
+        self.write("src/main.kova", "import aaa_added\n" + main, other)
         self.assertEqual(self.counts(self.build(other)), (27, 1))
         self.run_program(18)
 
@@ -151,25 +151,25 @@ pub fn new_value() -> i64 { return Added { value: 99 }.value }
         _, main = self.graph()
         options = {"KEEL_CGU_MODE": "consistent-hash", "KEEL_CGU_COUNT": "8"}
         self.assertEqual(self.counts(self.build(**options)), (0, 8))
-        self.write("src/aaa_added.keel", "package aaa_added\npub fn new_value() -> i64 { return 99 }\n")
-        self.write("src/main.keel", "import aaa_added\n" + main)
+        self.write("src/aaa_added.kova", "package aaa_added\npub fn new_value() -> i64 { return 99 }\n")
+        self.write("src/main.kova", "import aaa_added\n" + main)
         self.assertEqual(self.counts(self.build(**options)), (7, 1))
         self.assert_uncached_behavior(self.checkout, 10, **options)
 
     def test_unrelated_module_rename_preserves_other_cgus(self):
         _, main = self.graph()
         self.assertEqual(self.counts(self.build()), (0, 27))
-        original = self.checkout / "src/sibling_07.keel"
+        original = self.checkout / "src/sibling_07.kova"
         source = original.read_text(encoding="utf-8")
         original.unlink()
-        self.write("src/renamed_07.keel", source.replace("package sibling_07", "package renamed_07"))
-        self.write("src/main.keel", main.replace("import sibling_07", "import renamed_07"))
+        self.write("src/renamed_07.kova", source.replace("package sibling_07", "package renamed_07"))
+        self.write("src/main.kova", main.replace("import sibling_07", "import renamed_07"))
         self.assertEqual(self.counts(self.build()), (26, 1))
         self.run_program(10)
 
     def test_private_closure_stays_with_its_module(self):
         upstream, _ = self.graph()
-        client = self.checkout / "src/client.keel"
+        client = self.checkout / "src/client.kova"
         client.write_text(client.read_text(encoding="utf-8").replace("    let mut total = value()", """\
     let starting = value()
     let preserve = |extra: i64| -> i64 { return starting + extra }
@@ -195,8 +195,8 @@ pub fn answer() -> i64 {
     return d(c(b(a(0))))
 }
 """
-        self.write("src/provider.keel", provider)
-        self.write("src/main.keel", "import provider.{answer}\nfn main() -> i64 { return answer() }\n")
+        self.write("src/provider.kova", provider)
+        self.write("src/main.kova", "import provider.{answer}\nfn main() -> i64 { return answer() }\n")
         kir = self.work / "closures.kir"
         env = {**self.env, "KEEL_KIR_LOCS": "2"}
 
@@ -210,7 +210,7 @@ pub fn answer() -> i64 {
             return timings, symbols
 
         build()
-        self.write("src/provider.keel", provider.replace("return x + 1", "return x + 5"))
+        self.write("src/provider.kova", provider.replace("return x + 1", "return x + 5"))
         timings, warm = build()
         self.assertEqual(timings["frontend_patch_hits"], 1)
         self.run_program(14)
@@ -224,7 +224,7 @@ fn shifted(x: i64) -> i64 {
     return a(x)
 }
 """)
-        self.write("src/provider.keel", moved.replace("a(0)", "shifted(0)"))
+        self.write("src/provider.kova", moved.replace("a(0)", "shifted(0)"))
         timings, rebuilt = build()
         self.assertEqual(timings["frontend_patch_hits"], 0)
         self.assertEqual(timings["frontend_invalidations"], 1)
@@ -245,13 +245,13 @@ pub fn generic[T](value: T) -> T {
 }
 pub fn plain() -> i64 { return 1 }
 """
-        self.write("src/provider.keel", provider)
+        self.write("src/provider.kova", provider)
         for module, expression in (("inline_client", "used()"), ("generic_client", "generic(2)"),
                                    ("plain_client", "plain()")):
             symbol = expression.split("(")[0]
-            self.write(f"src/{module}.keel", f"package {module}\nimport provider.{{{symbol}}}\n"
+            self.write(f"src/{module}.kova", f"package {module}\nimport provider.{{{symbol}}}\n"
                        f"pub fn {module}_value() -> i64 {{ return {expression} }}\n")
-        self.write("src/main.keel", """\
+        self.write("src/main.kova", """\
 import inline_client.{inline_client_value}
 import generic_client.{generic_client_value}
 import plain_client.{plain_client_value}
@@ -266,10 +266,10 @@ fn main() -> i64 { return inline_client_value() + generic_client_value() + plain
         ):
             with self.subTest(edit=new):
                 provider = provider.replace(old, new)
-                self.write("src/provider.keel", provider)
+                self.write("src/provider.kova", provider)
                 self.assertEqual(self.counts(self.build()), counts)
                 self.run_program(status)
-        self.write("src/provider.keel", provider + "pub fn new_export() -> i64 { return 0 }\n")
+        self.write("src/provider.kova", provider + "pub fn new_export() -> i64 { return 0 }\n")
         self.assertEqual(self.counts(self.build()), (1, 4))
         self.assert_uncached_behavior(self.checkout, 16)
 
@@ -281,17 +281,17 @@ pub fn value() -> i64 {
     return closure(9)
 }
 """
-        self.write("src/provider.keel", provider)
+        self.write("src/provider.kova", provider)
         sibling = "package sibling\npub fn other() -> i64 { return 1 }\n"
-        self.write("src/sibling.keel", sibling)
-        self.write("src/main.keel", "import provider.{value}\nimport sibling\n"
+        self.write("src/sibling.kova", sibling)
+        self.write("src/main.kova", "import provider.{value}\nimport sibling\n"
                    "fn main() -> i64 { return value() }\n")
         options = {"KEEL_KIR_LOCS": "3"}
         self.assertEqual(self.counts(self.build(**options)), (0, 3))
-        self.write("src/sibling.keel", "\n" + sibling)
+        self.write("src/sibling.kova", "\n" + sibling)
         self.assertEqual(self.counts(self.build(**options)), (2, 1))
 
-        self.write("src/provider.keel", provider.replace("    let closure", "\n    let closure"))
+        self.write("src/provider.kova", provider.replace("    let closure", "\n    let closure"))
         self.assertEqual(self.counts(self.build(**options)), (2, 1))
         self.run_program(10)
         kir = self.work / "located.kir"
@@ -300,7 +300,7 @@ pub fn value() -> i64 {
         self.assertRegex(kir.read_text(encoding="utf-8"), r"; @loc \d+ 4 \d+\nFN \$closure\.\d+ ")
 
     def test_specialized_closures_keep_identical_locations(self):
-        self.write("src/main.keel", """\
+        self.write("src/main.kova", """\
 fn through_closure[T](value: T) -> T {
     let identity = |x: i64| -> i64 { return x }
     if identity(1) == 1 { return value }
@@ -327,13 +327,13 @@ const PRIVATE_RESULT: i64 = PRIVATE_BASE + 1
 @inline(.always)
 pub fn value() -> i64 { return PRIVATE_RESULT }
 """
-        self.write("src/provider.keel", provider)
-        self.write("src/client.keel", "package client\nimport provider.{value}\n"
+        self.write("src/provider.kova", provider)
+        self.write("src/client.kova", "package client\nimport provider.{value}\n"
                    "pub fn result() -> i64 { return value() }\n")
-        self.write("src/main.keel", "import client.{result}\nfn main() -> i64 { return result() }\n")
+        self.write("src/main.kova", "import client.{result}\nfn main() -> i64 { return result() }\n")
         self.assertEqual(self.counts(self.build()), (0, 3))
         self.run_program(11)
-        self.write("src/provider.keel", provider.replace("= 10", "= 20"))
+        self.write("src/provider.kova", provider.replace("= 10", "= 20"))
         self.assertEqual(self.counts(self.build()), (1, 2))
         self.assert_uncached_behavior(self.checkout, 21)
 
@@ -370,35 +370,35 @@ pub fn value() -> i64 { return PRIVATE_RESULT }
              "builtin.to[i64](unsafe { abs(-3) })"),
         )
         for package, declaration, symbol, expression in declarations:
-            self.write(f"src/{package}.keel", f"package {package}\n{declaration}\npub const VERSION: i64 = 1\n")
+            self.write(f"src/{package}.kova", f"package {package}\n{declaration}\npub const VERSION: i64 = 1\n")
             effects = "@io\n" if package == "foreign" else ""
-            self.write(f"src/{package}_client.keel", f"package {package}_client\n"
+            self.write(f"src/{package}_client.kova", f"package {package}_client\n"
                        f"import {package}.{{{symbol}}}\n{effects}"
                        f"pub fn {package}_value() -> i64 {{ return {expression} }}\n")
-        self.write("src/main.keel", "import types_client.{types_value}\nimport foreign_client.{foreign_value}\n"
+        self.write("src/main.kova", "import types_client.{types_value}\nimport foreign_client.{foreign_value}\n"
                    "@io\nfn main() -> i64 { return types_value() + foreign_value() }\n")
         options = {"KEEL_FRONTEND_CACHE": "0"}
         self.assertEqual(self.counts(self.build(**options)), (0, 3))
         for package, _, _, _ in declarations:
             with self.subTest(package=package):
-                source = self.checkout / f"src/{package}.keel"
+                source = self.checkout / f"src/{package}.kova"
                 source.write_text(source.read_text(encoding="utf-8").replace("= 1", "= 2"), encoding="utf-8")
                 self.assertEqual(self.counts(self.build(**options)), (2, 1))
                 self.run_program(10)
 
     def test_dyn_coercion_keys_the_impl_package(self):
-        self.write("src/api.keel", """\
+        self.write("src/api.kova", """\
 package api
 pub trait Read { fn read(self) -> i64; }
 """)
-        impl = self.write("src/provider.keel", """\
+        impl = self.write("src/provider.kova", """\
 package provider
 import api.{Read}
 pub struct Item { pub value: i64 }
 impl Read for Item { fn read(self) -> i64 { return self.value } }
 pub const VERSION: i64 = 1
 """)
-        self.write("src/client.keel", """\
+        self.write("src/client.kova", """\
 package client
 import api.{Read}
 import provider.{Item}
@@ -407,7 +407,7 @@ pub fn result() -> i64 {
     return view.read()
 }
 """)
-        self.write("src/main.keel", "import client.{result}\nfn main() -> i64 { return result() }\n")
+        self.write("src/main.kova", "import client.{result}\nfn main() -> i64 { return result() }\n")
         options = {"KEEL_FRONTEND_CACHE": "0"}
         self.assertEqual(self.counts(self.build(**options)), (0, 3))
         impl.write_text(impl.read_text(encoding="utf-8").replace("= 1", "= 2"), encoding="utf-8")

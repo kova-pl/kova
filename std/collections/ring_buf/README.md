@@ -34,5 +34,5 @@ resources are transferred explicitly: use the `Option[T]` returned by `set` or a
 the `Vec[T]` returned by `drain`, or a `*_with` release callback. This keeps the
 release count exact and avoids hidden double-drops.
 
-The compilable implementation is `ring_buf.keel`; design notes and future
+The compilable implementation is `ring_buf.kova`; design notes and future
 contract sketches use the `.kova` extension.

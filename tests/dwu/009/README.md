@@ -16,7 +16,7 @@ ports, and out-of-range prefix lengths.
 Run the acceptance corpus from the repository root:
 
 ```sh
-kova run tests/dwu/009/address_corpus.keel
+kova run tests/dwu/009/address_corpus.kova
 ```
 
 Expected output:

@@ -26,7 +26,7 @@ from compiler_sidecar import stage_shared_bridge
 
 def stage(compiler, directory, env):
     sources = directory / "sources"
-    fixture = ROOT / "tests/stage1_conformance/host_artifact_cache_test.keel"
+    fixture = ROOT / "tests/stage1_conformance/host_artifact_cache_test.kova"
     original = sys.argv
     try:
         sys.argv = [str(ROOT / "tests/stage_stage1_test_harness.py"), str(sources), str(fixture)]
@@ -230,7 +230,7 @@ class AtomicCacheTest(unittest.TestCase):
             action, blob = self.seed("pressure", b"p" * 8192)
         env = {**self.env, "KOVA_CACHE_GC_INTERVAL_SECONDS": "0", "KOVA_CACHE_MAX_BYTES": "100",
                "KOVA_CACHE_TARGET_BYTES": "0"}
-        source = self.work / "main.keel"
+        source = self.work / "main.kova"
         source.write_text("fn main() -> i64 { return 0 }\n")
         self.invoke([self.compiler, "build", source, "--opt=0", "-o", self.work / "program"], env=env)
         deadline = time.monotonic() + 15

@@ -40,7 +40,7 @@ fn produce() -> Result[i64, i64] { return Ok(1) }
 """
         env = {**os.environ, "KEEL_SOURCE_ROOT": str(ROOT), "KEEL_FRONTEND_CACHE": "0"}
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory, "demo.keel")
+            path = Path(directory, "demo.kova")
             before_source = Path(directory, "before.txt")
             before_source.write_text(before)
             snapshots = []

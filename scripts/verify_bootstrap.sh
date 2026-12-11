@@ -223,8 +223,8 @@ export KEEL_BACKEND_RSP="$BUILD_DIR/keel_backend_libs.rsp"
 export KEEL_SOURCE_ROOT="$ROOT_DIR" KOVA_STD_DIR="$ROOT_DIR/std" KEEL_STD_DIR="$ROOT_DIR/std"
 cd "$WORK_DIR"
 
-hello="$ROOT_DIR/examples/hello.keel"
-source="compiler/kova_s1.keel"
+hello="$ROOT_DIR/examples/hello.kova"
+source="compiler/kova_s1.kova"
 if [[ "${static_tc:-}" == "ON" && -n "$musl_root" && -d "$musl_root/lib" ]]; then
     export KOVA_STATIC_TOOLCHAIN_SYSROOT="$musl_root/lib"
 fi

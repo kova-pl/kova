@@ -1,0 +1,461 @@
+package kova_stage1
+
+import host_project_build
+import std.workspace.{build_manifest_destroy, parse_keel_mod, workspace_manifest_destroy}
+import host_platform_services
+import driver_fmt_lint
+import driver_lsp
+import bmeta
+import std.collections.{Vec}
+import std.json.{JsonCursor}
+import std.text.{starts_with, ends_with, split_vec, find_byte_offset, contains}
+
+fn inspect_display_name(qualified: String) -> String {
+    let mut split = 0
+    for i in 0..str_len(qualified) {
+        if str_at(qualified, i) == 46 || str_at(qualified, i) == 58 { split = i + 1 }
+    }
+    return str_slice(qualified, split, str_len(qualified))
+}
+
+fn inspect_json_string_field(row: String, key: String) -> String {
+    return bmeta_quote(driver_lint_text(row, key))
+}
+
+fn inspect_json_raw_field(row: String, key: String, fallback: String) -> String {
+    let raw = lsp_raw(row, key)
+    return if raw == "" { fallback } else { raw }
+}
+
+fn inspect_source_prefix(path: String, virtual: String) -> (String, String) {
+    let root = driver_find_project_root(path_dirname(path))
+    if root == "" { return ("", "") }
+    let mod = if hpb_manifest_file(root) == "mod.kova" {
+        let document = hpb_read_mod_kova(root) catch { return ("", "") }
+        if let Some(workspace) = document.workspace { workspace_manifest_destroy(workspace) }
+        document.package ?? { return ("", "") }
+    } else {
+        let text = driver_tool_read(path_join(root, "mod.kova")) catch { return ("", "") }
+        parse_keel_mod(text) catch { return ("", "") }
+    }
+    defer build_manifest_destroy(mod)
+    let package = mod.name
+    let workspace = "/keel-ws/" + package + "/"
+    let installed = "/keel-pkg/" + package + "@" + mod.version + "-"
+    if starts_with(virtual, workspace) { return (path_join(root, str_slice(virtual, str_len(workspace), str_len(virtual))), package) }
+    if starts_with(virtual, installed) {
+        let slash = find_byte_offset(virtual, "/", str_len(installed)) ?? { return ("", package) }
+        let hash = str_slice(virtual, str_len(installed), slash)
+        if hash == "" { return ("", package) }
+        for i in 0..str_len(hash) {
+            if build_hex_digit(str_at(hash, i)) < 0 { return ("", package) }
+        }
+        return (path_join(root, str_slice(virtual, slash + 1, str_len(virtual))), package)
+    }
+    return ("", package)
+}
+
+fn inspect_validate_manifest(text: String) -> Result[void, String] {
+    let cursor = JsonCursor.create(text)
+    let _raw = cursor.read_raw_value() catch { return Err("invalid observation manifest") }
+    cursor.expect_eof() catch { return Err("trailing content") }
+    if driver_lint_text(text, "schema") != "keel.obs-manifest.v1" { return Err("invalid or missing schema") }
+    if driver_lint_text(text, "build_id") == "" { return Err("invalid or missing build_id") }
+    let sites = driver_lint_array(text, "sites")
+    defer sites.destroy()
+    let ids = Vec[String].new()
+    defer ids.destroy()
+    for site in sites {
+        let id = lsp_raw(site, "site_id")
+        if hps_unsigned(id).is_none() { return Err("invalid or missing site_id") }
+        if hps_has(ids, id) { return Err("invalid or missing duplicate site_id") }
+        ids.push(id)
+        let virtual = driver_lint_text(site, "virtual_file")
+        if !starts_with(virtual, "/keel-ws/") && !starts_with(virtual, "/keel-pkg/") {
+            return Err("invalid or missing virtual_file")
+        }
+        if contains(virtual, "\\") || hps_has_nul(virtual) { return Err("invalid or missing virtual_file") }
+        let parts = split_vec(str_slice(virtual, 1, str_len(virtual)), "/")
+        defer parts.destroy()
+        if parts.len() < 3 { return Err("invalid or missing virtual_file") }
+        for part in parts {
+            if part == "" || part == "." || part == ".." { return Err("invalid or missing virtual_file") }
+        }
+    }
+    return Ok(void)
+}
+
+struct InspectProfile { json: String, text: String, }
+
+fn inspect_profile(path: String, explicit_manifest: String, files: Vec[String],
+    warnings: Vec[String], filter: String) -> InspectProfile {
+    let missing = Vec[String].new()
+    defer missing.destroy()
+    let rows = Vec[String].new()
+    defer rows.destroy()
+    let report = driver_tool_read(path) catch error {
+        missing.push("profile report unavailable: " + error)
+        ""
+    }
+    let build_id = driver_lint_text(report, "build_id")
+    let metric = driver_lint_text(report, "metric")
+    let mut manifest_id = ""
+    let mut detail = ""
+    if report != "" && build_id == "" { missing.push("profile report unavailable: invalid or missing build_id") }
+    if missing.is_empty() {
+        let first = files.get(0) ?? { "." }
+        let root = driver_find_project_root(path_dirname(first))
+        let manifest_path = if explicit_manifest != "" { explicit_manifest }
+            else { path_join(if root == "" { path_dirname(first) } else { root }, "keel.obs-manifest.json") }
+        let manifest = driver_tool_read(manifest_path) catch error {
+            missing.push("observation manifest unavailable: " + error)
+            ""
+        }
+        if missing.is_empty() {
+            inspect_validate_manifest(manifest) catch error { missing.push("observation manifest unavailable: " + error) }
+        }
+        if missing.is_empty() {
+            manifest_id = driver_lint_text(manifest, "build_id")
+            if manifest_id != build_id { missing.push("build_id mismatch") }
+        }
+        if missing.is_empty() {
+            let anchors = driver_lint_array(manifest, "sites")
+            defer anchors.destroy()
+            let hot_sites = driver_lint_array(report, "hot_sites")
+            defer hot_sites.destroy()
+            for hot in hot_sites {
+                let id = lsp_raw(hot, "site_id")
+                let symbol = driver_lint_text(hot, "symbol")
+                let name = inspect_display_name(symbol)
+                let mut anchor = ""
+                for site in anchors {
+                    if lsp_raw(site, "site_id") == id && driver_lint_text(site, "symbol") == symbol { anchor = site; break }
+                }
+                if anchor == "" { missing.push("unmapped site_id " + id); continue }
+                if filter != "" && filter != symbol && filter != name { continue }
+                let virtual = driver_lint_text(anchor, "virtual_file")
+                let mut mapped = ""
+                let mut relevant = false
+                for file in files {
+                    let (candidate, package) = inspect_source_prefix(file, virtual)
+                    if candidate == file {
+                        if mapped != "" && mapped != file { mapped = ""; break }
+                        mapped = file
+                    }
+                    if package != "" && (starts_with(symbol, package + ".") || starts_with(symbol, package + "::")) { relevant = true }
+                }
+                if mapped == "" {
+                    if relevant { driver_unique_push(missing, "unmapped virtual path " + virtual) }
+                    continue
+                }
+                let hints = Vec[String].new()
+                defer hints.destroy()
+                let line = inspect_json_raw_field(anchor, "line", "0")
+                let cost = inspect_json_raw_field(hot, "cost", "0")
+                let fix = driver_lint_text(hot, "candidate_fix")
+                let verify = driver_lint_text(hot, "verify_cmd")
+                detail = detail + "  " + symbol + " at " + virtual + ":" + line + " (site " + id + ", " + cost + " " + metric + ")\n"
+                for warning in warnings {
+                    let hint = driver_lint_text(warning, "ai_hint")
+                    let found_symbol = driver_lint_text(warning, "symbol")
+                    if hint == "" || driver_lint_text(warning, "ack_status") != "unacked" ||
+                        driver_lint_text(warning, "file") != mapped || (found_symbol != symbol && found_symbol != name) { continue }
+                    let rule = driver_lint_text(warning, "rule")
+                    hints.push("{\"finding_id\":" + inspect_json_string_field(warning, "finding_id") +
+                        ",\"rule\":" + bmeta_quote(rule) + ",\"ai_hint\":" + bmeta_quote(hint) + "}")
+                    detail = detail + "    " + rule + " " + hint + "\n"
+                }
+                if fix != "" { detail = detail + "    candidate fix " + fix + "\n" }
+                if verify != "" { detail = detail + "    verify " + verify + "\n" }
+                rows.push("{\"site_id\":" + id + ",\"symbol\":" + bmeta_quote(symbol) + ",\"virtual_file\":" + bmeta_quote(virtual) +
+                    ",\"line\":" + line + ",\"cost\":" + cost + ",\"call_path\":" + inspect_json_raw_field(hot, "call_path", "[]") +
+                    ",\"candidate_fix\":" + bmeta_quote(fix) + ",\"verify_cmd\":" + bmeta_quote(verify) +
+                    ",\"hir_hints\":[" + hps_join_rows(hints) + "]}")
+            }
+        }
+    }
+    let status = if missing.is_empty() { "ok" } else { "partial" }
+    let mut text = "profile [" + status + "]" + (if metric == "" { "" } else { " " + metric }) +
+        (if build_id == "" { "" } else { " (build " + build_id + ")" }) + "\n"
+    for item in missing { text = text + "  " + item + "\n" }
+    return InspectProfile { text: text + detail,
+        json: ",\"status\":" + bmeta_quote(status) + ",\"profile\":{\"build_id\":" + bmeta_quote(build_id) +
+            ",\"manifest_build_id\":" + bmeta_quote(manifest_id) + ",\"metric\":" + bmeta_quote(metric) +
+            ",\"coverage\":{\"missing\":" + hps_json_array(missing) + "},\"hot_sites\":[" + hps_join_rows(rows) + "]}" }
+}
+
+fn hps_join_rows(rows: Vec[String]) -> String {
+    let out = buf_new()
+    defer { unsafe { keel_buf_free(out) } }
+    for i in 0..rows.len() {
+        if i != 0 { buf_push_byte(out, 44) }
+        buf_push_str(out, rows.index_get(i))
+    }
+    return buf_as_str(out) + ""
+}
+
+fn inspect_lint_profile_report(report: String, profile: String, manifest: String, json: bool) -> String {
+    let files = Vec[String].new()
+    defer files.destroy()
+    let targets = driver_lint_array(report, "targets")
+    defer targets.destroy()
+    let warnings = driver_lint_array(report, "warnings")
+    defer warnings.destroy()
+    for target in targets { files.push(driver_lint_text(target, "path")) }
+    let attribution = inspect_profile(profile, manifest, files, warnings, "")
+    let end = str_len(report) - 2
+    return if json { str_slice(report, 0, end) + attribution.json + "}\n" } else { attribution.text }
+}
+
+fn inspect_fields_size(symbols: Vec[String], record: String, depth: i64) -> (i64, i64) {
+    if depth > 16 { return (8, 8) }
+    let owner = driver_lint_text(record, "name")
+    let file = driver_lint_text(record, "file")
+    let mut offset = 0
+    let mut alignment = 1
+    for field in symbols {
+        if driver_lint_text(field, "kind") != "field" || driver_lint_text(field, "owner") != owner ||
+            driver_lint_text(field, "file") != file { continue }
+        let ty = driver_lint_text(field, "type")
+        let (size, align) = inspect_type_size(symbols, ty, depth + 1)
+        if align > alignment { alignment = align }
+        offset = ((offset + align - 1) / align) * align + size
+    }
+    return (((offset + alignment - 1) / alignment) * alignment, alignment)
+}
+
+fn inspect_type_size(symbols: Vec[String], ty: String, depth: i64) -> (i64, i64) {
+    if ty == "i8" || ty == "u8" || ty == "bool" { return (1, 1) }
+    if ty == "i16" || ty == "u16" { return (2, 2) }
+    if ty == "i32" || ty == "u32" || ty == "f32" { return (4, 4) }
+    if ty == "i128" || ty == "u128" { return (16, 16) }
+    if ty == "String" { return (16, 8) }
+    for row in symbols {
+        if driver_lint_text(row, "kind") == "struct" &&
+            (driver_lint_text(row, "name") == ty || driver_lint_text(row, "qualified_name") == ty) {
+            return inspect_fields_size(symbols, row, depth)
+        }
+    }
+    return (8, 8)
+}
+
+struct InspectEvidence {
+    symbols: Vec[String], references: Vec[String], calls: Vec[String], contexts: Vec[String], effects: Vec[String],
+}
+
+fn inspect_decl(in_file: String, row: String, evidence: InspectEvidence) -> String {
+    let name = driver_lint_text(row, "name")
+    let qualified = driver_lint_text(row, "qualified_name")
+    let kind = driver_lint_text(row, "kind")
+    let annotations = Vec[String].new(); defer annotations.destroy()
+    let calls = Vec[String].new(); defer calls.destroy()
+    let callers = Vec[String].new(); defer callers.destroy()
+    let contexts = Vec[String].new(); defer contexts.destroy()
+    let allocations = Vec[String].new(); defer allocations.destroy()
+    let effects = driver_lint_array(row, "effects"); defer effects.destroy()
+    for effect in effects { annotations.push("@" + (hps_json_string(effect) ?? { "" })) }
+    for call in evidence.calls {
+        let caller = driver_lint_text(call, "caller")
+        let callee = driver_lint_text(call, "callee")
+        if caller == qualified { driver_unique_push(calls, inspect_display_name(callee)) }
+        if callee == qualified { driver_unique_push(callers, inspect_display_name(caller)) }
+    }
+    let local = path_dirname(in_file)
+    if kind != "fn" {
+        let offset = lsp_raw(row, "offset")
+        for reference in evidence.references {
+            let target = driver_lint_text(reference, "target_file")
+            if target == "" || lsp_raw(reference, "target_offset") != offset ||
+                driver_graph_path(local, target) != in_file { continue }
+            let source = driver_graph_path(local, driver_lint_text(reference, "file"))
+            let line = driver_lint_number(reference, "line")
+            for candidate in evidence.symbols {
+                if driver_lint_text(candidate, "kind") != "fn" ||
+                    driver_graph_path(local, driver_lint_text(candidate, "file")) != source { continue }
+                if driver_lint_number(candidate, "line") <= line && driver_lint_number(candidate, "end_line") >= line {
+                    driver_unique_push(callers, driver_lint_text(candidate, "name"))
+                }
+            }
+        }
+    }
+    for context_use in evidence.contexts {
+        if driver_lint_text(context_use, "function") != qualified { continue }
+        let slot = driver_lint_text(context_use, "slot")
+        if driver_lint_text(context_use, "operation") == "read" {
+            driver_unique_push(contexts, "context." + slot)
+        } else {
+            let mut manager = driver_lint_text(context_use, "manager")
+            if slot == "mem" && ends_with(manager, ".handle") { manager = str_slice(manager, 0, str_len(manager) - 7) }
+            driver_unique_push(contexts, "with(" + slot + (if manager == "" { "" } else { ": " + manager }) + ")")
+        }
+    }
+    for effect in evidence.effects {
+        if driver_lint_text(effect, "function") != qualified { continue }
+        let sites = driver_lint_array(effect, "allocations")
+        for site in sites { allocations.push(site) }
+        sites.destroy()
+    }
+    let (size, _alignment) = if kind == "struct" { inspect_fields_size(evidence.symbols, row, 0) } else { (0, 1) }
+    return "{\"name\":" + bmeta_quote(name) + ",\"qualified_name\":" + bmeta_quote(qualified) +
+        ",\"kind\":" + bmeta_quote(kind) + ",\"signature\":" + inspect_json_string_field(row, "signature") +
+        ",\"line\":" + inspect_json_raw_field(row, "line", "0") + ",\"annotations\":" + hps_json_array(annotations) +
+        ",\"estimated_bytes\":" + i64_text(size) + ",\"context_slots_touched\":" + hps_json_array(contexts) +
+        ",\"calls\":" + hps_json_array(calls) + ",\"callers\":" + hps_json_array(callers) +
+        ",\"allocation_sites\":[" + hps_join_rows(allocations) + "]}"
+}
+
+struct InspectOptions { path: String, filter: String, profile: String, manifest: String, json: bool, slim: bool, help: bool, }
+
+fn inspect_options(args: Vec[String]) -> Result[InspectOptions, String] {
+    let mut opts = InspectOptions { path: "", filter: "", profile: "", manifest: "", json: false, slim: false, help: false }
+    let mut profile_option = ""
+    let mut i = 1
+    while i < args.len() {
+        let arg = args.index_get(i); i += 1
+        if arg == "--help" || arg == "-h" { opts.help = true; continue }
+        if arg == "--json" { opts.json = true; continue }
+        if arg == "--slim" { opts.slim = true; continue }
+        if arg == "--" { continue }
+        if !starts_with(arg, "-") {
+            if opts.path != "" { return Err("inspect ai-context accepts exactly one source file") }
+            opts.path = arg; continue
+        }
+        let eq = find_byte_offset(arg, "=", 0) ?? { -1 }
+        let key = if eq >= 0 { str_slice(arg, 0, eq) } else { arg }
+        let value = if eq >= 0 { str_slice(arg, eq + 1, str_len(arg)) } else {
+            let next = args.get(i) ?? { return Err("missing value for " + key) }
+            i += 1
+            next
+        }
+        if key == "--symbol" { opts.filter = value }
+        else if key == "--with-profile" { opts.profile = value; profile_option = key }
+        else if key == "--obs-manifest" { opts.manifest = value; profile_option = key }
+        else if key == "--format" && (value == "json" || value == "text") { opts.json = value == "json" }
+        else { return Err("unknown ai-context option " + key) }
+    }
+    if opts.slim && profile_option != "" { return Err("--slim cannot be used with " + profile_option) }
+    if !opts.help && opts.path == "" { return Err("inspect ai-context requires a .kova or .kova source file") }
+    if opts.manifest != "" && opts.profile == "" { return Err("--obs-manifest requires --with-profile <file>") }
+    return Ok(opts)
+}
+
+fn inspect_matches(row: String, path: String, filter: String) -> bool {
+    let kind = driver_lint_text(row, "kind")
+    if kind == "param" || kind == "local" || kind == "field" || kind == "variant" { return false }
+    if driver_graph_path(path_dirname(path), driver_lint_text(row, "file")) != path { return false }
+    return filter == "" || driver_lint_text(row, "name") == filter || driver_lint_text(row, "qualified_name") == filter
+}
+
+fn inspect_slim(path: String, package: String, filter: String, declarations: Vec[String]) -> Result[i64, String] {
+    let symbols = Vec[String].new(); defer symbols.destroy()
+    for row in declarations {
+        if !inspect_matches(row, path, filter) { continue }
+        let entry = "{\"pkg\":" + bmeta_quote(package) + ",\"symbol\":" + inspect_json_string_field(row, "name") +
+            ",\"signature\":" + inspect_json_raw_field(row, "signature", "\"\"") +
+            ",\"ownership\":" + inspect_json_string_field(row, "ownership")
+        // Count the closing brace and the newline written by println.
+        symbols.push(entry + (if str_len(entry) + 2 > 512 { ",\"oversize\":true}" } else { "}" }))
+    }
+    if filter == "" {
+        println("[" + hps_join_rows(symbols) + "]")
+    } else {
+        let symbol = symbols.get(0) ?? { return Err("no declaration matches --symbol " + filter) }
+        if symbols.len() > 1 { return Err("ambiguous --symbol " + filter + "; use a qualified name") }
+        println(symbol)
+    }
+    return Ok(0)
+}
+
+fn host_inspect_context(args: Vec[String], analyze: fn(String, String) -> Result[String, String]) -> Result[i64, String] {
+    let opts = try inspect_options(args)
+    if opts.help {
+        println("usage: kova inspect ai-context <file.kova> [--symbol <name>] [--format=json] [--slim | --with-profile <file> [--obs-manifest <file>]]")
+        return Ok(0)
+    }
+    let path = canonical_file(opts.path)
+    let source = try driver_tool_read(path)
+    let snapshot = try analyze(path, driver_lint_analysis_source(source))
+    let all_files = driver_lint_array(snapshot, "files")
+    defer all_files.destroy()
+    let mut package = ""; let mut imports = "[]"
+    for file in all_files {
+        if driver_graph_path(path_dirname(path), driver_lint_text(file, "path")) != path { continue }
+        package = driver_lint_text(file, "package")
+        imports = inspect_json_raw_field(file, "imports", "[]")
+        break
+    }
+    let declarations = driver_lint_array(snapshot, "symbols"); defer declarations.destroy()
+    if opts.slim { return inspect_slim(path, package, opts.filter, declarations) }
+    let files = Vec[String].new(); defer files.destroy(); files.push(path)
+    let lint_options = DriverLintOptions {
+        deny_warnings: false, ai_hints: true, strict_ai: false, show_acked: false, no_baseline: false,
+        baseline: "", ack: "", ack_all: false, reason: "", reason_set: false, update_baseline: false, fix: false,
+    }
+    let report = driver_lint_run_overlay(files, lint_options, analyze)
+    defer driver_lint_run_destroy(report)
+    let warnings = driver_lint_array(driver_lint_json(report, lint_options), "warnings")
+    defer warnings.destroy()
+    let references = driver_lint_array(snapshot, "references"); defer references.destroy()
+    let calls = driver_lint_array(snapshot, "call_graph"); defer calls.destroy()
+    let contexts = driver_lint_array(snapshot, "context_uses"); defer contexts.destroy()
+    let effects = driver_lint_array(snapshot, "inferred_effects"); defer effects.destroy()
+    let evidence = InspectEvidence { symbols: declarations, references: references,
+        calls: calls, contexts: contexts, effects: effects }
+    let symbols = Vec[String].new(); defer symbols.destroy()
+    for row in evidence.symbols {
+        if !inspect_matches(row, path, opts.filter) { continue }
+        symbols.push(inspect_decl(path, row, evidence))
+    }
+    let findings = Vec[String].new(); defer findings.destroy()
+    let opportunities = Vec[String].new(); defer opportunities.destroy()
+    let risks = Vec[String].new(); defer risks.destroy()
+    let boundaries = Vec[String].new(); defer boundaries.destroy()
+    let dependencies = Vec[String].new(); defer dependencies.destroy()
+    hps_json_items(imports, dependencies) catch { dependencies.clear() }
+    for dependency in dependencies { boundaries.push("package " + package + " depends on " + (hps_json_string(dependency) ?? { "" })) }
+    if boundaries.is_empty() { boundaries.push("package " + package + " has no cross-package imports") }
+    for warning in warnings {
+        if driver_lint_text(warning, "ack_status") != "unacked" { continue }
+        findings.push(warning)
+        let category = driver_lint_text(warning, "category")
+        let name = driver_lint_text(warning, "symbol")
+        let rule = driver_lint_text(warning, "rule")
+        if category == "ai_optimization" {
+            opportunities.push(name + ": " + driver_lint_text(warning, "suggested_annotation") + " (" + rule + ")")
+        }
+        if category == "tail_latency" {
+            risks.push(name + ": " + rule + " at line " + inspect_json_raw_field(warning, "line", "0"))
+        }
+    }
+    let attribution = if opts.profile == "" { InspectProfile { json: "", text: "" } }
+        else { inspect_profile(opts.profile, opts.manifest, files, warnings, opts.filter) }
+    if opts.json {
+        println("{\"schema_version\":1,\"command\":\"inspect.ai-context\",\"file\":" + bmeta_quote(path) +
+            ",\"package\":" + bmeta_quote(package) + ",\"imports\":" + imports + ",\"symbols\":[" + hps_join_rows(symbols) +
+            "],\"findings\":[" + hps_join_rows(findings) + "],\"acked_findings_count\":" + i64_text(report.acked_count) +
+            ",\"summary\":{\"optimization_opportunities\":" + hps_json_array(opportunities) +
+            ",\"module_boundaries\":" + hps_json_array(boundaries) + ",\"tail_latency_risks\":" + hps_json_array(risks) + "}" +
+            ",\"body_facts_available\":" + inspect_json_raw_field(snapshot, "body_facts_available", "false") +
+            ",\"call_graph\":" + inspect_json_raw_field(snapshot, "call_graph", "[]") +
+            ",\"context_uses\":" + inspect_json_raw_field(snapshot, "context_uses", "[]") +
+            ",\"mgr_graph\":" + inspect_json_raw_field(snapshot, "mgr_graph", "{}") +
+            ",\"inferred_effects\":" + inspect_json_raw_field(snapshot, "inferred_effects", "[]") + attribution.json + "}")
+    } else {
+        println("file: " + path)
+        println("package: " + package)
+        println("imports: " + imports)
+        println("symbols (" + i64_text(symbols.len()) + "):")
+        for symbol in symbols {
+            println("  " + driver_lint_text(symbol, "kind") + " " + driver_lint_text(symbol, "name") +
+                " @ line " + inspect_json_raw_field(symbol, "line", "0"))
+        }
+        println("findings: " + i64_text(findings.len()) + " unacked, " + i64_text(report.acked_count) + " acked")
+        for warning in findings {
+            println("  " + driver_lint_text(warning, "rule") + " " + driver_lint_text(warning, "message"))
+            let ack = driver_lint_text(warning, "ack_command")
+            if ack != "" { println("    ack: " + ack) }
+        }
+        let _written = stage1_stdout(attribution.text)
+    }
+    return Ok(0)
+}

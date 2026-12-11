@@ -204,9 +204,9 @@ class AgentStreamTests(unittest.TestCase):
         sources.mkdir()
         cls.env.update(KEEL_SOURCE_ROOT=str(cls.work), KEEL_INSTALLED_ROOT=str(cls.work),
                        KEEL_STD_DIR=str(cls.work / "std"), KOVA_STD_DIR=str(cls.work / "std"))
-        for name in ("obs_agent_stream.keel", "runtime_abi.keel"):
+        for name in ("obs_agent_stream.kova", "runtime_abi.kova"):
             (sources / name).write_bytes((STAGE1 / name).read_bytes())
-        cls.source = sources / "main.keel"
+        cls.source = sources / "main.kova"
         cls.source.write_text(PROBE, encoding="utf-8")
         cls.binary = cls.work / ("probe" + cls.compiler.suffix)
         result = subprocess.run(

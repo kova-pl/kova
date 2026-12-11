@@ -5,7 +5,7 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
-LOADER = ROOT / "compiler" / "loader.keel"
+LOADER = ROOT / "compiler" / "loader.kova"
 
 
 class Stage1ImportResolutionTests(unittest.TestCase):
@@ -24,7 +24,7 @@ class Stage1ImportResolutionTests(unittest.TestCase):
     def test_logical_stage1_probes_source_and_metadata(self):
         source = LOADER.read_text(encoding="utf-8")
         resolution = source.split("fn resolve_module_import", 1)[1].split("\n}\n", 1)[0]
-        self.assertIn('let extensions = [".kova", ".keel", ".bmeta"]', resolution)
+        self.assertIn('let extensions = [".kova", ".kova", ".bmeta"]', resolution)
         self.assertIn("for extension in extensions", resolution)
         self.assertIn("resolve_logical_stage1_import(st, relative, extension)", resolution)
 
@@ -45,7 +45,7 @@ class RuntimeImportResolutionTests(unittest.TestCase):
     def test_logical_runtime_probes_source_and_metadata(self):
         source = LOADER.read_text(encoding="utf-8")
         resolution = source.split("fn resolve_module_import", 1)[1].split("\n}\n", 1)[0]
-        self.assertIn('let extensions = [".kova", ".keel", ".bmeta"]', resolution)
+        self.assertIn('let extensions = [".kova", ".kova", ".bmeta"]', resolution)
         self.assertIn("for extension in extensions", resolution)
         self.assertIn("resolve_logical_runtime_import(st, relative, extension)", resolution)
 
@@ -70,8 +70,8 @@ class CoreImportResolutionTests(unittest.TestCase):
         self.assertNotIn('(first == "core" && name != first)', self.resolution)
 
     def test_project_core_helpers_precede_distribution_lookup(self):
-        # `import core.helpers` from src/main.keel must first probe the
-        # project-local src/core/helpers.keel before the bundled core tree.
+        # `import core.helpers` from src/main.kova must first probe the
+        # project-local src/core/helpers.kova before the bundled core tree.
         relative = self.resolution.index(
             "resolve_relative_import(st, project, dir, root, relative, leaf, extension)"
         )
@@ -81,7 +81,7 @@ class CoreImportResolutionTests(unittest.TestCase):
         self.assertLess(relative, bundled)
 
     def test_project_core_keel_wins_over_bundled_kova(self):
-        # A project-local `core/helpers.keel` must be found while probing the
+        # A project-local `core/helpers.kova` must be found while probing the
         # full project-local extension list, before a bundled
         # `core/helpers.kova` gets a chance to shadow it.
         core = self.resolution.index('if first == "core" && !bundled_core {')

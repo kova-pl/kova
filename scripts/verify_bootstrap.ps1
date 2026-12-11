@@ -101,8 +101,8 @@ try {
     $kir3 = Join-Path $BuildDir 'stage3.kir'
     $archive2 = Join-Path $BuildDir 'stage2.a'
     $archive3 = Join-Path $BuildDir 'stage3.a'
-    $compilerSource = Join-Path $rootDir 'compiler/kova_s1.keel'
-    $hello = Join-Path $rootDir 'examples/hello.keel'
+    $compilerSource = Join-Path $rootDir 'compiler/kova_s1.kova'
+    $hello = Join-Path $rootDir 'examples/hello.kova'
 
     $optFlag = '--release'
     $cmakeCache = Join-Path $BuildDir 'CMakeCache.txt'

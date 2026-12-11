@@ -42,7 +42,7 @@ class TestFv2LoopInduction(unittest.TestCase):
             return acc
         }
         """
-        for ext in (".kova", ".keel"):
+        for ext in (".kova", ".kova"):
             res = verify_structured_function(src, require_total=True, source_ext=ext)
             self.assertTrue(res["accepted"], res)
             self.assertEqual(res["verdict"], "proved")

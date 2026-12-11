@@ -44,7 +44,7 @@ def assert_syntax_clean(compiler, entry):
 
 
 def assert_sync_guard_move_flow(compiler):
-    entry = ROOT / "tests/stage1_conformance/v05_neg_sync_lock_guard_suspend_e0975.keel"
+    entry = ROOT / "tests/stage1_conformance/v05_neg_sync_lock_guard_suspend_e0975.kova"
     expected = [number for number, line in enumerate(entry.read_text().splitlines(), 1)
                 if line.endswith("// expect E0975")]
     result = subprocess.run(
@@ -61,8 +61,8 @@ def assert_sync_guard_move_flow(compiler):
 def assert_check_cache_source_mutation(harness, root):
     project = root / "cache-mutation"
     project.mkdir()
-    entry = project / "main.keel"
-    dependency = project / "dependency.keel"
+    entry = project / "main.kova"
+    dependency = project / "dependency.kova"
     entry.write_text("import dependency\nfn main() -> i64 { return value() }\n", encoding="utf-8")
     invalid = 'package dependency\npub fn value() -> String { return "invalid" }\n'
     dependency.write_text(invalid, encoding="utf-8")
@@ -95,7 +95,7 @@ def assert_const_continuations(compiler, harness, root):
     ]
     operators = {"+", "-", "*", "/", "%", "<<", ">>", "|", "^", "&",
                  "<", "<=", ">", ">=", "==", "!=", "&&", "||"}
-    entry = root / "const_continuations.keel"
+    entry = root / "const_continuations.kova"
     for multiline in (False, True):
         declarations, checks = [], []
         for index, (expression, expected) in enumerate(cases):
@@ -129,8 +129,8 @@ def main():
     with TemporaryDirectory() as directory:
         root = Path(directory)
         assert_check_cache_source_mutation(harness, root)
-        assert_syntax_clean(compiler, ROOT / "std/mem/mem.keel")
-        arrays = root / "repeated_arrays.keel"
+        assert_syntax_clean(compiler, ROOT / "std/mem/mem.kova")
+        arrays = root / "repeated_arrays.kova"
         arrays.write_text("""struct Claim { value: i64 }
 fn scoped(callback: fn(mut Claim, mut Claim) -> i64) -> void {}
 fn main() {
@@ -143,7 +143,7 @@ fn main() {
 }
 """, encoding="utf-8")
         assert_syntax_clean(compiler, arrays)
-        pointer_types = root / "pointer_types.keel"
+        pointer_types = root / "pointer_types.kova"
         pointer_types.write_text('''fn probe() -> void {
     let _ = cast[*T](value)
     let _ = cast[*mut T](value)
@@ -152,7 +152,7 @@ fn main() {
         assert_syntax_clean(compiler, pointer_types)
         assert_const_continuations(compiler, harness, root)
 
-        entry = root / "example.keel"
+        entry = root / "example.kova"
         program = '''package example
 import helper.{value}
 
@@ -167,24 +167,24 @@ fn main() -> i64 {
         unused_offset = program.index("unused")
         helper_prefix = "package helper\n"
         padding = "\n" * (unused_offset - len(helper_prefix) - len("pub fn "))
-        (root / "helper.keel").write_text(
+        (root / "helper.kova").write_text(
             helper_prefix + padding + "pub fn value() -> i64 { return 1 }\n", newline="\n",
         )
         full, full_lints = snapshots(harness, entry)
-        assert {file["path"] for file in full["files"]} == {"example.keel", "helper.keel"}
+        assert {file["path"] for file in full["files"]} == {"example.kova", "helper.kova"}
         assert not full["diagnostics"], full["diagnostics"]
         for snapshot in (full, full_lints):
             assert snapshot["symbols"] and snapshot["references"], snapshot
             assert snapshot["body_facts_available"] is True, snapshot
             refs = snapshot["references"]
             assert len({(ref["file"], ref["offset"], ref["name"]) for ref in refs}) == len(refs)
-            assert sum(ref["target_file"] == "helper.keel" and ref["target_offset"] == unused_offset
+            assert sum(ref["target_file"] == "helper.kova" and ref["target_offset"] == unused_offset
                        for ref in refs) == 2
             assert sum(symbol["kind"] == "local" and symbol["name"] == "result"
                        for symbol in snapshot["symbols"]) == 1
         assert {lint["rule"] for lint in full_lints["lints"]} == {"dead_code", "unused_mut"}
         dead_code, = (lint for lint in full_lints["lints"] if lint["rule"] == "dead_code")
-        assert (dead_code["file"], dead_code["offset"]) == ("example.keel", unused_offset), dead_code
+        assert (dead_code["file"], dead_code["offset"]) == ("example.kova", unused_offset), dead_code
 
         entry.write_text('''import std.err.{ErrorManagerV1, TrapInfo, TrapDecision}
 

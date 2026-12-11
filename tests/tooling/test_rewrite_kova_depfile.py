@@ -14,10 +14,10 @@ SOURCE = ROOT / "cmake" / "rewrite_kova_depfile.py"
 HARNESS = ROOT / "tests" / "stage_stage1_test_harness.py"
 CMAKE = ROOT / "CMakeLists.txt"
 FIXTURES = (
-    ROOT / "tests" / "stage1_conformance" / "stage1_test_harness.keel",
-    ROOT / "tests" / "stage1_conformance" / "kir_post_emit_verify_test.keel",
-    ROOT / "tests" / "stage1_conformance" / "diag_type_name_stdin_test.keel",
-    ROOT / "tests" / "migrated_l3" / "cgu_codegen_probe.keel",
+    ROOT / "tests" / "stage1_conformance" / "stage1_test_harness.kova",
+    ROOT / "tests" / "stage1_conformance" / "kir_post_emit_verify_test.kova",
+    ROOT / "tests" / "stage1_conformance" / "diag_type_name_stdin_test.kova",
+    ROOT / "tests" / "migrated_l3" / "cgu_codegen_probe.kova",
 )
 
 
@@ -43,10 +43,10 @@ class RewriteKovaDepfileTests(unittest.TestCase):
             staged / "compiler" / fixture.name for fixture in FIXTURES
         ]
         staged_inputs += [
-            staged / "compiler" / "loader.keel",
-            staged / "compiler" / "diagnostics" / "diagnostic_playbook.keel",
-            staged / "runtime" / "mem.keel",
-            staged / "std" / "mem" / "mem.keel",
+            staged / "compiler" / "loader.kova",
+            staged / "compiler" / "diagnostics" / "diagnostic_playbook.kova",
+            staged / "runtime" / "mem.kova",
+            staged / "std" / "mem" / "mem.kova",
         ]
         inputs = " ".join(self.subject.escape_path(path) for path in staged_inputs)
         depfile.write_text(f"{output}: {inputs}\n", encoding="utf-8")
@@ -65,10 +65,10 @@ class RewriteKovaDepfileTests(unittest.TestCase):
             self.assertIn(self.subject.escape_path(fixture), prerequisites)
             self.assertTrue(fixture.is_file(), fixture)
         for expected in (
-            "compiler/loader.keel",
-            "compiler/diagnostics/diagnostic_playbook.keel",
-            "runtime/mem.keel",
-            "std/mem/mem.keel",
+            "compiler/loader.kova",
+            "compiler/diagnostics/diagnostic_playbook.kova",
+            "runtime/mem.kova",
+            "std/mem/mem.kova",
         ):
             target = Path(ROOT / expected).resolve()
             self.assertTrue(target.is_file(), target)

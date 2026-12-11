@@ -14,15 +14,15 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 INTENTIONAL_E0936_VIEW_NEG_TESTS = frozenset({
-    "tests/stage1_conformance/core_i37_neg_view_storage.keel",
-    "tests/stage1_conformance/core_i5_neg_view_escape.keel",
-    "tests/stage1_conformance/core_i5_neg_view_new.keel",
-    "tests/stage1_conformance/wb56_neg_comptime_view.keel",
-    "tests/stage1_conformance/v05_neg_view_struct_retired_e0936.keel",
+    "tests/stage1_conformance/core_i37_neg_view_storage.kova",
+    "tests/stage1_conformance/core_i5_neg_view_escape.kova",
+    "tests/stage1_conformance/core_i5_neg_view_new.kova",
+    "tests/stage1_conformance/wb56_neg_comptime_view.kova",
+    "tests/stage1_conformance/v05_neg_view_struct_retired_e0936.kova",
 })
 
 INTENTIONAL_E0973_AS_NEG_TESTS = frozenset({
-    "tests/stage1_conformance/v05_neg_lossy_as_cast_e0973.keel",
+    "tests/stage1_conformance/v05_neg_lossy_as_cast_e0973.kova",
 })
 
 
@@ -75,25 +75,25 @@ class TestV050BreakingCompilerSyntaxUpgrade(unittest.TestCase):
         self.assertEqual(len(manifest["cases"]), 228)
         by_src = {c["source"]: c for c in manifest["cases"]}
         self.assertEqual(
-            by_src["tests/stage1_conformance/core_i5_neg_view_new.keel"]["diagnostic"][0],
+            by_src["tests/stage1_conformance/core_i5_neg_view_new.kova"]["diagnostic"][0],
             "E0936",
         )
         self.assertEqual(
-            by_src["tests/stage1_conformance/core_i5_neg_view_escape.keel"]["diagnostic"][0],
+            by_src["tests/stage1_conformance/core_i5_neg_view_escape.kova"]["diagnostic"][0],
             "E0936",
         )
         self.assertEqual(
-            by_src["tests/stage1_conformance/core_i37_neg_view_storage.keel"]["diagnostic"][0],
+            by_src["tests/stage1_conformance/core_i37_neg_view_storage.kova"]["diagnostic"][0],
             "E0936",
         )
 
     def test_breaking_retirement_of_view_struct_across_entire_repo(self) -> None:
-        agg_decl = (ROOT / "compiler/aggregates_decl.keel").read_text(encoding="utf-8")
+        agg_decl = (ROOT / "compiler/aggregates_decl.kova").read_text(encoding="utf-8")
         self.assertIn('"E0936"', agg_decl)
         self.assertIn("[HIR_VOM_VIEW_STRUCT_RETIRED]", agg_decl)
 
         for tree in ("compiler", "std", "rt", "x", "examples", "tests"):
-            for p in sorted((ROOT / tree).rglob("*.keel")):
+            for p in sorted((ROOT / tree).rglob("*.kova")):
                 rel = p.relative_to(ROOT).as_posix()
                 code_lines = [
                     re.sub(r'"(?:\\.|[^"\\])*"', '""', line.split("//", 1)[0])
@@ -111,7 +111,7 @@ class TestV050BreakingCompilerSyntaxUpgrade(unittest.TestCase):
 
     def test_zero_one_arg_mut_island_across_entire_repo(self) -> None:
         for tree in ("compiler", "std", "rt", "x", "examples", "tests"):
-            for p in sorted((ROOT / tree).rglob("*.keel")):
+            for p in sorted((ROOT / tree).rglob("*.kova")):
                 rel = p.relative_to(ROOT).as_posix()
                 for idx, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
                     code = re.sub(r'"(?:\\.|[^"\\])*"', '""', line.split("//", 1)[0])
@@ -140,8 +140,8 @@ class TestV050BreakingCompilerSyntaxUpgrade(unittest.TestCase):
                         pos = j
 
     def test_first_class_bind_projection_escape_pinning_and_bind_mut_rejection(self) -> None:
-        parser_src = (ROOT / "compiler/parser.keel").read_text(encoding="utf-8")
-        prs_src = (ROOT / "compiler/parser_runtime_support.keel").read_text(encoding="utf-8")
+        parser_src = (ROOT / "compiler/parser.kova").read_text(encoding="utf-8")
+        prs_src = (ROOT / "compiler/parser_runtime_support.kova").read_text(encoding="utf-8")
         self.assertIn("fn parse_bind_projection(", parser_src)
         self.assertIn('"E0995"', parser_src)
         self.assertIn("[HIR_VOM_MUTABLE_BIND_FORBIDDEN]", parser_src)
@@ -151,12 +151,12 @@ class TestV050BreakingCompilerSyntaxUpgrade(unittest.TestCase):
         self.assertIn("if ty < first_aggregate_type() && !type_reaches(st, ty, 3, 0)", prs_src)
 
     def test_breaking_unified_mut_island_root_mgr_aligned_blocks_and_evacuate(self) -> None:
-        mem_src = (ROOT / "std/mem/mem.keel").read_text(encoding="utf-8")
-        blocks_src = (ROOT / "std/mem/blocks.keel").read_text(encoding="utf-8")
-        swap_src = (ROOT / "std/collections/cmap/swap_box.keel").read_text(encoding="utf-8")
-        parser_src = (ROOT / "compiler/parser.keel").read_text(encoding="utf-8")
-        syms_src = (ROOT / "compiler/state_symbols.keel").read_text(encoding="utf-8")
-        hir_fe = (ROOT / "compiler/hir_frontend.keel").read_text(encoding="utf-8")
+        mem_src = (ROOT / "std/mem/mem.kova").read_text(encoding="utf-8")
+        blocks_src = (ROOT / "std/mem/blocks.kova").read_text(encoding="utf-8")
+        swap_src = (ROOT / "std/collections/cmap/swap_box.kova").read_text(encoding="utf-8")
+        parser_src = (ROOT / "compiler/parser.kova").read_text(encoding="utf-8")
+        syms_src = (ROOT / "compiler/state_symbols.kova").read_text(encoding="utf-8")
+        hir_fe = (ROOT / "compiler/hir_frontend.kova").read_text(encoding="utf-8")
 
         self.assertIn("pub struct MutIsland[Root, Mgr]", mem_src)
         self.assertNotIn("pub struct MutIsland[Root] {", mem_src)
@@ -177,8 +177,8 @@ class TestV050BreakingCompilerSyntaxUpgrade(unittest.TestCase):
         self.assertIn('"E0944"', parser_src)
 
     def test_breaking_numeric_as_cast_retirement_across_compiler_std_x_examples_tests(self) -> None:
-        ops_src = (ROOT / "compiler/parser_lower_ops.keel").read_text(encoding="utf-8")
-        dj_src = (ROOT / "compiler/derive_json.keel").read_text(encoding="utf-8")
+        ops_src = (ROOT / "compiler/parser_lower_ops.kova").read_text(encoding="utf-8")
+        dj_src = (ROOT / "compiler/derive_json.kova").read_text(encoding="utf-8")
         self.assertIn('"E0973"', ops_src)
         self.assertIn("[HIR_NUMERIC_CAST_AMBIGUOUS]", ops_src)
         self.assertNotIn('str_eq(caller_pkg, "keelc_stage1")', ops_src)
@@ -190,7 +190,7 @@ class TestV050BreakingCompilerSyntaxUpgrade(unittest.TestCase):
             r"\bas\s+(i8|i16|i32|i64|i128|isize|u8|u16|u32|u64|u128|usize|f32|f64)\b"
         )
         for tree in ("compiler", "std", "x", "examples", "tests"):
-            for p in sorted((ROOT / tree).rglob("*.keel")):
+            for p in sorted((ROOT / tree).rglob("*.kova")):
                 rel = p.relative_to(ROOT).as_posix()
                 hits = []
                 for idx, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
@@ -210,21 +210,21 @@ class TestV050BreakingCompilerSyntaxUpgrade(unittest.TestCase):
     def test_v05_conformance_golden_fixtures_and_c12_z3_affine_prover(self) -> None:
         conf_dir = ROOT / "tests/stage1_conformance"
         expected_fixtures = [
-            "v05_pos_bind_readonly_projection.keel",
+            "v05_pos_bind_readonly_projection.kova",
             "v05_pos_bind_readonly_projection.stdout",
-            "v05_pos_composable_island_blocks_evacuate.keel",
+            "v05_pos_composable_island_blocks_evacuate.kova",
             "v05_pos_composable_island_blocks_evacuate.stdout",
-            "v05_pos_verified_layout_and_entity_store.keel",
+            "v05_pos_verified_layout_and_entity_store.kova",
             "v05_pos_verified_layout_and_entity_store.stdout",
-            "v05_neg_bind_let_mut_e0930.keel",
-            "v05_neg_bind_escape_e0707.keel",
-            "v05_neg_bind_unique_target_e0935.keel",
-            "v05_neg_view_struct_retired_e0936.keel",
-            "v05_neg_freeze_pool_island_e0944.keel",
-            "v05_neg_adopt_mismatched_mgr_e0944.keel",
-            "v05_neg_any_bit_pattern_bool_e0946.keel",
-            "v05_neg_lossy_as_cast_e0973.keel",
-            "v05_neg_bind_mut_forbidden_e0995.keel",
+            "v05_neg_bind_let_mut_e0930.kova",
+            "v05_neg_bind_escape_e0707.kova",
+            "v05_neg_bind_unique_target_e0935.kova",
+            "v05_neg_view_struct_retired_e0936.kova",
+            "v05_neg_freeze_pool_island_e0944.kova",
+            "v05_neg_adopt_mismatched_mgr_e0944.kova",
+            "v05_neg_any_bit_pattern_bool_e0946.kova",
+            "v05_neg_lossy_as_cast_e0973.kova",
+            "v05_neg_bind_mut_forbidden_e0995.kova",
         ]
         for fname in expected_fixtures:
             self.assertTrue((conf_dir / fname).is_file(), f"missing conformance fixture {fname}")
@@ -250,14 +250,14 @@ class TestV050BreakingCompilerSyntaxUpgrade(unittest.TestCase):
 
 
     def test_opt1_mvs_dps_last_use_elision_storage_reuse_and_max_copy_bytes_e0956(self) -> None:
-        state_core = (ROOT / "compiler/state_core.keel").read_text()
-        annotations = (ROOT / "compiler/annotations.keel").read_text()
-        agg_helpers = (ROOT / "compiler/aggregates_helpers.keel").read_text()
-        move_flow = (ROOT / "compiler/move_flow.keel").read_text()
-        lower_func = (ROOT / "compiler/llvm_lower_func.keel").read_text()
-        lower_expr = (ROOT / "compiler/llvm_lower_expr.keel").read_text()
-        lower_stmt = (ROOT / "compiler/llvm_lower_stmt.keel").read_text()
-        blocks = (ROOT / "std/mem/blocks.keel").read_text()
+        state_core = (ROOT / "compiler/state_core.kova").read_text()
+        annotations = (ROOT / "compiler/annotations.kova").read_text()
+        agg_helpers = (ROOT / "compiler/aggregates_helpers.kova").read_text()
+        move_flow = (ROOT / "compiler/move_flow.kova").read_text()
+        lower_func = (ROOT / "compiler/llvm_lower_func.kova").read_text()
+        lower_expr = (ROOT / "compiler/llvm_lower_expr.kova").read_text()
+        lower_stmt = (ROOT / "compiler/llvm_lower_stmt.kova").read_text()
+        blocks = (ROOT / "std/mem/blocks.kova").read_text()
 
         # @max_copy_bytes(N) compile-time budget gate (E0956)
         self.assertIn("max_copy_budget: StateCell", state_core)
@@ -277,9 +277,9 @@ class TestV050BreakingCompilerSyntaxUpgrade(unittest.TestCase):
         self.assertIn("pub fn into_unique_block_or_clone(", blocks)
 
     def test_opt2_bind_lazy_field_projection_and_sroa_inlinehint(self) -> None:
-        parser = (ROOT / "compiler/parser.keel").read_text()
-        lower_expr = (ROOT / "compiler/llvm_lower_expr.keel").read_text()
-        ann_effects = (ROOT / "compiler/annotation_effects.keel").read_text()
+        parser = (ROOT / "compiler/parser.kova").read_text()
+        lower_expr = (ROOT / "compiler/llvm_lower_expr.kova").read_text()
+        ann_effects = (ROOT / "compiler/annotation_effects.kova").read_text()
 
         self.assertIn("fn is_pure_projection_kir(", parser)
         self.assertIn("fn lil_try_project_struct_field(", lower_expr)
@@ -287,12 +287,12 @@ class TestV050BreakingCompilerSyntaxUpgrade(unittest.TestCase):
         self.assertIn("estimate_static_type_bytes", ann_effects)
 
     def test_opt3_proof_guided_llvm_metadata_invariant_load_and_loop_vectorize(self) -> None:
-        lower_emit = (ROOT / "compiler/llvm_lower_emit.keel").read_text()
-        lower_agg = (ROOT / "compiler/llvm_lower_aggregate.keel").read_text()
-        lower_stmt = (ROOT / "compiler/llvm_lower_stmt.keel").read_text()
-        kir_verify = (ROOT / "compiler/kir_verify.keel").read_text()
-        verified_frame = (ROOT / "std/bytes/verified_frame.keel").read_text()
-        mem_src = (ROOT / "std/mem/mem.keel").read_text()
+        lower_emit = (ROOT / "compiler/llvm_lower_emit.kova").read_text()
+        lower_agg = (ROOT / "compiler/llvm_lower_aggregate.kova").read_text()
+        lower_stmt = (ROOT / "compiler/llvm_lower_stmt.kova").read_text()
+        kir_verify = (ROOT / "compiler/kir_verify.kova").read_text()
+        verified_frame = (ROOT / "std/bytes/verified_frame.kova").read_text()
+        mem_src = (ROOT / "std/mem/mem.kova").read_text()
 
         self.assertIn("fn lil_load_ext(", lower_emit)
         self.assertIn("!invariant.load", lower_emit)
@@ -305,7 +305,7 @@ class TestV050BreakingCompilerSyntaxUpgrade(unittest.TestCase):
         self.assertIn("pub fn __block_slab_load_immutable[T](", mem_src)
 
     def test_opt4_monomorphized_inline_always_word_cursor_allocators(self) -> None:
-        mem_src = (ROOT / "std/mem/mem.keel").read_text()
+        mem_src = (ROOT / "std/mem/mem.kova").read_text()
         self.assertIn("pub fn alloc_fast_64(", mem_src)
         self.assertIn("fn budget_arena_alloc_slow(", mem_src)
         self.assertIn("pub fn alloc_slot_fast(", mem_src)
@@ -314,8 +314,8 @@ class TestV050BreakingCompilerSyntaxUpgrade(unittest.TestCase):
         self.assertGreaterEqual(mem_src.count("@inline(always)"), 7)
 
     def test_opt5_contextual_integer_literal_inference_and_parser_denoising(self) -> None:
-        parser = (ROOT / "compiler/parser.keel").read_text()
-        lower_ops = (ROOT / "compiler/parser_lower_ops.keel").read_text()
+        parser = (ROOT / "compiler/parser.kova").read_text()
+        lower_ops = (ROOT / "compiler/parser_lower_ops.kova").read_text()
         self.assertIn("let else_expected: i64 =", parser)
         self.assertIn("let shift_ctx_lhs: bool =", lower_ops)
 
@@ -324,12 +324,12 @@ class TestV050BreakingCompilerSyntaxUpgrade(unittest.TestCase):
             r"builtin\.(?:truncate|lossy_to)\[(?:u8|u16|u32|u64)\]\(\s*\d+\s*\)"
         )
         for rel in [
-            "std/csv/csv.keel",
-            "std/dotenv/dotenv.keel",
-            "std/json/project.keel",
-            "std/text/lexer.keel",
-            "x/toml/toml.keel",
-            "x/yaml/yaml.keel",
+            "std/csv/csv.kova",
+            "std/dotenv/dotenv.kova",
+            "std/json/project.kova",
+            "std/text/lexer.kova",
+            "x/toml/toml.kova",
+            "x/yaml/yaml.kova",
         ]:
             txt = (ROOT / rel).read_text()
             self.assertEqual(
@@ -339,12 +339,12 @@ class TestV050BreakingCompilerSyntaxUpgrade(unittest.TestCase):
             )
 
         conf_dir = ROOT / "tests/stage1_conformance"
-        self.assertTrue((conf_dir / "v05_pos_opt1_to_opt5_showcase.keel").is_file())
+        self.assertTrue((conf_dir / "v05_pos_opt1_to_opt5_showcase.kova").is_file())
         self.assertEqual((conf_dir / "v05_pos_opt1_to_opt5_showcase.stdout").read_text(), "281\n")
-        self.assertTrue((conf_dir / "v05_neg_max_copy_bytes_e0956.keel").is_file())
+        self.assertTrue((conf_dir / "v05_neg_max_copy_bytes_e0956.kova").is_file())
         parity_sh = (ROOT / "scripts/verify_stage1_parity.sh").read_text()
-        self.assertIn("v05_pos_opt1_to_opt5_showcase.keel", parity_sh)
-        self.assertIn("v05_neg_max_copy_bytes_e0956.keel", parity_sh)
+        self.assertIn("v05_pos_opt1_to_opt5_showcase.kova", parity_sh)
+        self.assertIn("v05_neg_max_copy_bytes_e0956.kova", parity_sh)
 
 if __name__ == "__main__":
     unittest.main()

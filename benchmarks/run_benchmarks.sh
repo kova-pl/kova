@@ -19,7 +19,7 @@ trap 'rm -rf -- "$run_dir"' EXIT
 cd -- "$run_dir"
 export TMPDIR="$run_dir"
 
-source="$root/benchmarks/bench_keel.keel"
+source="$root/benchmarks/bench_keel.kova"
 "$compiler" build "$source" -O3 -o "$run_dir/bench_keel"
 
 if ! results=$("$run_dir/bench_keel"); then

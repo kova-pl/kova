@@ -78,7 +78,7 @@ def check_declaration_annotation_layout(source, *expected):
 
 
 def verify_inspect(kova, env, temporary):
-    source = FIXTURES / "shape.keel"
+    source = FIXTURES / "shape.kova"
     command = [kova, "inspect", "wire-shape", source, "--json"]
     first = run(command, env).stdout
     assert first == run(command, env).stdout
@@ -125,17 +125,17 @@ def verify_inspect(kova, env, temporary):
 
     project = temporary / "package"
     (project / "src").mkdir(parents=True)
-    (project / "keel.mod").write_text(
+    (project / "mod.kova").write_text(
         '{ name: "wire_audit_fixture", version: "0.1.0", keel: "0.2.0" }\n'
     )
-    (project / "src" / "lib.keel").write_text(
+    (project / "src" / "lib.kova").write_text(
         "package wire_audit_fixture\nimport peer\nimport dependency\n"
         "pub struct PublicRoot { pub value: i64 }\n"
     )
-    (project / "src" / "peer.keel").write_text(
+    (project / "src" / "peer.kova").write_text(
         "package wire_audit_fixture\npub struct PublicPeer { pub value: bool }\n"
     )
-    (project / "src" / "dependency.keel").write_text(
+    (project / "src" / "dependency.kova").write_text(
         "package dependency\npub struct External { pub text: String }\n"
     )
     inspect = [kova, "inspect", "wire-shape"]
@@ -148,14 +148,14 @@ def verify_inspect(kova, env, temporary):
     dependency = run([*inspect, "dependency", "--json"], env, cwd=project).stdout
     assert [item["name"] for item in json.loads(dependency)["types"]] == ["External"]
 
-    invalid = temporary / "invalid.keel"
+    invalid = temporary / "invalid.kova"
     invalid.write_text("pub struct Broken { pub item: MissingType }\n")
     failed = run([*inspect, invalid, "--json"], env, check=False)
     assert failed.returncode and failed.stderr and not failed.stdout
 
 
 def verify_metadata_import(kova, env, temporary):
-    producer = temporary / "producer.keel"
+    producer = temporary / "producer.kova"
     producer_source = """
 package published
 
@@ -177,7 +177,7 @@ pub struct Published {
     producer.write_text(producer_source)
     header = run([kova, "check", producer, "--emit-bmeta"], env).stdout
     (temporary / "published.bmeta").write_text(header)
-    consumer = temporary / "consumer.keel"
+    consumer = temporary / "consumer.kova"
     consumer.write_text("""
 package client
 
@@ -207,7 +207,7 @@ fn main() {
     assert fields[1]["default"] == "[REDACTED]"
     assert types["Choice"]["deserialize"]["members"][0]["aliases"] == ["old"]
 
-    derived_producer = temporary / "derived_producer.keel"
+    derived_producer = temporary / "derived_producer.kova"
     derived_source = """
 package published_json
 
@@ -222,7 +222,7 @@ pub struct PublishedJson {
     derived_producer.write_text(derived_source)
     derived_header = run([kova, "check", derived_producer, "--emit-bmeta"], env).stdout
     (temporary / "published_json.bmeta").write_text(derived_header)
-    flatten = temporary / "flatten_consumer.keel"
+    flatten = temporary / "flatten_consumer.kova"
     flatten_source = """
 package flatten_client
 
@@ -241,7 +241,7 @@ fn main() {}
     flatten.write_text(flatten_source)
     run([kova, "check", flatten], env)
 
-    private_producer = temporary / "private_producer.keel"
+    private_producer = temporary / "private_producer.kova"
     private_source = """
 package published_private
 
@@ -255,7 +255,7 @@ pub struct Hidden {
     private_producer.write_text(private_source)
     private_header = run([kova, "check", private_producer, "--emit-bmeta"], env).stdout
     (temporary / "published_private.bmeta").write_text(private_header)
-    private_consumer = temporary / "private_flatten.keel"
+    private_consumer = temporary / "private_flatten.kova"
     private_consumer_source = """
 package private_client
 
@@ -277,7 +277,7 @@ fn main() {}
 
 def verify_config_diagnostics(kova, env, temporary):
     ambiguous_sources = {
-        "ambiguous_env.keel": """
+        "ambiguous_env.kova": """
 package ambiguous_env
 
 import std.config
@@ -294,7 +294,7 @@ fn main() {
     }
 }
 """,
-        "ambiguous_alias.keel": """
+        "ambiguous_alias.kova": """
 package ambiguous_alias
 
 import std.config
@@ -314,7 +314,7 @@ fn main() {
     }
 }
 """,
-        "ambiguous_flatten.keel": """
+        "ambiguous_flatten.kova": """
 package ambiguous_flatten
 
 import std.config
@@ -348,7 +348,7 @@ fn main() {
         assert failed.returncode, failed
         assert "E0828" in failed.stderr and "APP_SERVER_PORT" in failed.stderr, failed.stderr
 
-    root_decoder = temporary / "root_decoder.keel"
+    root_decoder = temporary / "root_decoder.kova"
     root_decoder_source = """
 package root_decoder
 
@@ -421,7 +421,7 @@ const CHECKED: i64 = if shapes_match[Sample]() { 1 } else { 1 / 0 }
     for with_reflection in (False, True):
         directory = temporary / ("reflected" if with_reflection else "baseline")
         directory.mkdir()
-        source = directory / "main.keel"
+        source = directory / "main.kova"
         text = "package issue73_footprint\n"
         if with_reflection:
             text += "import std.meta\n"
@@ -441,11 +441,11 @@ def main():
     args = parser.parse_args()
     kova = args.kova.resolve()
     env = dict(os.environ, KEEL_STD_DIR=str(ROOT / "std"))
-    for name in ("shape.keel", "config.keel"):
+    for name in ("shape.kova", "config.kova"):
         fixture = FIXTURES / name
         run([kova, "check", fixture], env)
         print(run([kova, "test", fixture, "--sanitize=mem"], env).stdout, end="")
-    effective = run([kova, "run", FIXTURES / "config.keel", "--sanitize=mem"], env).stdout
+    effective = run([kova, "run", FIXTURES / "config.kova", "--sanitize=mem"], env).stdout
     assert json.loads(effective)["token"]["value"] == "[REDACTED]"
     with tempfile.TemporaryDirectory(prefix="keel-issue73-") as directory:
         temporary = Path(directory)

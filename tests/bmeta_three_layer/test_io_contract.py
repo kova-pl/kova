@@ -39,7 +39,7 @@ class IoContract(unittest.TestCase):
 
     def test_l1_and_l3_survive_extraction_and_track_io(self):
         with tempfile.TemporaryDirectory() as directory:
-            source = Path(directory, "upstream.keel")
+            source = Path(directory, "upstream.kova")
             original = json.loads(self.emit(source, API))["summary"]
             extraction = API.replace("value + 1", "helper(value)") + (
                 "fn helper(value: i64) -> i64 { return value + 1 }\n"
@@ -56,9 +56,9 @@ class IoContract(unittest.TestCase):
     def test_import_reads_the_io_contract_from_metadata(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            source = root / "upstream.keel"
+            source = root / "upstream.kova"
             metadata = root / "upstream.bmeta"
-            consumer = root / "consumer.keel"
+            consumer = root / "consumer.kova"
             consumer.write_text(CONSUMER)
             for annotated in (False, True):
                 contents = API.replace("pub fn", "@io\npub fn") if annotated else API
@@ -75,9 +75,9 @@ class IoContract(unittest.TestCase):
             root = Path(directory)
             src = root / "src"
             src.mkdir()
-            (root / "keel.mod").write_text('{name: "downstream", version: "0.1.0", paths: ["src"]}\n')
-            (src / "main.keel").write_text(CONSUMER)
-            upstream = src / "upstream.keel"
+            (root / "mod.kova").write_text('{name: "downstream", version: "0.1.0", paths: ["src"]}\n')
+            (src / "main.kova").write_text(CONSUMER)
+            upstream = src / "upstream.kova"
             upstream.write_text(API)
             command = ["build", root, "--emit-obj", "-o", root / "out.o"]
             before = self.invoke(*command, cache=root / "cache")
@@ -93,7 +93,7 @@ class IoContract(unittest.TestCase):
     def test_bundled_foreign_effects_survive_metadata_import(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            foreign = root / "foreign.keel"
+            foreign = root / "foreign.kova"
             foreign_metadata = root / "foreign.bmeta"
             foreign_metadata.write_text(self.emit(
                 foreign, 'package foreign\n@pure\n@no_alloc\npub extern "C" fn opaque(x: f64) -> f64\n',
@@ -103,14 +103,14 @@ class IoContract(unittest.TestCase):
             std = root / "distribution" / "std"
             math_dir = std / "math"
             math_dir.mkdir(parents=True)
-            declarations = (ROOT / "std" / "math" / "math.keel").read_text()
+            declarations = (ROOT / "std" / "math" / "math.kova").read_text()
             sqrt = re.search(r'@pure\s+@no_alloc\s+pub extern "C" fn sqrt\([^\n]+', declarations)
             self.assertIsNotNone(sqrt)
-            math = root / "math.keel"
+            math = root / "math.kova"
             (math_dir / "math.bmeta").write_text(self.emit(math, "package std.math\n" + sqrt[0] + "\n"))
             math.unlink()
 
-            consumer = root / "consumer.keel"
+            consumer = root / "consumer.kova"
             consumer.write_text(
                 "import std.math.{sqrt}\n"
                 "pub fn root(x: f64) -> f64 { return unsafe { sqrt(x) } }\n"

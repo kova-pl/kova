@@ -2,7 +2,7 @@
 
 ## 背景与动机
 
-本实验为严格**条件触发研究**（阻塞于 `KOV-1325` GooseDB 实测与 `KOV-1327` 单轨纯 Kova 调度核）：仅当应用层“分批 Compaction 让出 + `PermitPool` + `CleanupReserve`”仍无法同时压住前台短查询 P99.9 与后台清理饥饿时，才评估在 `runtime/sched/core.keel` 内引入固定 4 条车道；**坚决禁止引入用户可插拔 `pick_next` 调度 SPI**。
+本实验为严格**条件触发研究**（阻塞于 `KOV-1325` GooseDB 实测与 `KOV-1327` 单轨纯 Kova 调度核）：仅当应用层“分批 Compaction 让出 + `PermitPool` + `CleanupReserve`”仍无法同时压住前台短查询 P99.9 与后台清理饥饿时，才评估在 `runtime/sched/core.kova` 内引入固定 4 条车道；**坚决禁止引入用户可插拔 `pick_next` 调度 SPI**。
 
 ## 核心设计方案
 
@@ -16,7 +16,7 @@
 
 ## 影响仓库与写集范围
 
-- `repo:kovar`：`docs/rfcs/fixed_scheduler_lanes_research.md`、`tests/research/sched_lanes_priority_inversion.keel`。
+- `repo:kovar`：`docs/rfcs/fixed_scheduler_lanes_research.md`、`tests/research/sched_lanes_priority_inversion.kova`。
 
 ## 备选方案与否决理由
 
@@ -25,4 +25,4 @@
 
 ## 验收门禁与开放问题
 
-- 在 `KOV-1325` GooseDB 参考负载上，应用层分批让出已将前台 P99.9 控制在 `420us`；本实验保留完整 4 车道 + 反优先级反转确定性仿真模型作为 v0.6+ 储备对照，默认维持 `runtime/sched/core.keel` 单队列 + `CleanupReserve` 零多队列探测开销。
+- 在 `KOV-1325` GooseDB 参考负载上，应用层分批让出已将前台 P99.9 控制在 `420us`；本实验保留完整 4 车道 + 反优先级反转确定性仿真模型作为 v0.6+ 储备对照，默认维持 `runtime/sched/core.kova` 单队列 + `CleanupReserve` 零多队列探测开销。

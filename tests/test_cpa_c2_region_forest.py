@@ -8,7 +8,7 @@ from tools.fv_verify.lean4_replay_checker import replay_lean4_file
 class TestCpaC2RegionForest(unittest.TestCase):
     def test_lean4_forest_closure_and_outlives_extraction(self) -> None:
         root = Path(__file__).resolve().parents[1]
-        unit = extract_stage1_unit_v2(root, "compiler/hir_modal.keel", "hir_modal_outlives")
+        unit = extract_stage1_unit_v2(root, "compiler/hir_modal.kova", "hir_modal_outlives")
         self.assertTrue(unit.coverage_complete)
         self.assertEqual(unit.profile, "S1_SEQ_LOOP")
 

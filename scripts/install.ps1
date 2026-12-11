@@ -282,12 +282,12 @@ try {
     Expand-Archive -LiteralPath $archive -DestinationPath $unpacked
     $package = Join-Path $unpacked $name
     $sharedCore = @(
-        'core/obs/event_ring.keel',
-        'core/obs/events.keel',
-        'core/obs/incident_sink.keel',
-        'core/obs/ledger.keel',
-        'core/obs/log_anchor.keel',
-        'core/obs/log_export.keel'
+        'core/obs/event_ring.kova',
+        'core/obs/events.kova',
+        'core/obs/incident_sink.kova',
+        'core/obs/ledger.kova',
+        'core/obs/log_anchor.kova',
+        'core/obs/log_export.kova'
     )
     foreach ($required in @('bin/kova.exe', 'lib/libkeel_rt.a') + $sharedCore) {
         $entry = Get-Item -LiteralPath (Join-Path $package $required) -Force -ErrorAction SilentlyContinue

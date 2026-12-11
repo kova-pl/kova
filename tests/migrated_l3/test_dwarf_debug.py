@@ -17,8 +17,8 @@ import sys
 from tempfile import TemporaryDirectory
 
 
-ENTRY_RECORD = '; @file 1 "@project/entry.keel"'
-FILE_RECORD = '; @file 0 "@project/src/alpha.keel"'
+ENTRY_RECORD = '; @file 1 "@project/entry.kova"'
+FILE_RECORD = '; @file 0 "@project/src/alpha.kova"'
 HELPERS = 18
 
 
@@ -35,11 +35,11 @@ def write_fixture(root):
     at(90, "fn add(a: i64, b: i64) -> i64 {", "", "    let sum = a + b", "    return sum", "}")
     at(100, "fn main() -> i64 {", "", "    let a = add(20, 21)", "    print_i64(a)",
        "    let b = h17(1)", "    print_i64(b)", "    return 0", "}")
-    source = root / "src" / "alpha.keel"
+    source = root / "src" / "alpha.kova"
     source.parent.mkdir(parents=True)
     source.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    (root / "keel.mod").write_text('.{ name: "dwarf_fixture", }\n', encoding="utf-8")
-    entry = root / "entry.keel"
+    (root / "mod.kova").write_text('.{ name: "dwarf_fixture", }\n', encoding="utf-8")
+    entry = root / "entry.kova"
     entry.parent.mkdir(parents=True, exist_ok=True)
     entry.write_text("import alpha\n", encoding="utf-8")
     return entry
@@ -84,7 +84,7 @@ def test_llvm_metadata(compiler, entry, work, env, llvm_opt):
     assert unit, "Debug IR lacks a DICompileUnit with a file"
     unit_id, file_id = unit.groups()
     assert f"!llvm.dbg.cu = !{{{unit_id}}}" in ir, "DICompileUnit is not registered"
-    assert re.search(rf'(?m)^{file_id} = !DIFile\(filename: "src/alpha\.keel", directory: "\."\)', ir), (
+    assert re.search(rf'(?m)^{file_id} = !DIFile\(filename: "src/alpha\.kova", directory: "\."\)', ir), (
         "Debug IR does not preserve the KIR file in the compile unit's DIFile"
     )
     flag = re.search(r'(?m)^(!\d+) = !\{i32 \d+, !"Dwarf Version", i32 5\}$', ir)

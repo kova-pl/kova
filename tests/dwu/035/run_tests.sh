@@ -44,7 +44,7 @@ cleanup() {
 trap cleanup EXIT HUP INT TERM
 
 cd "$ROOT"
-for source in tests/dwu/035/*_noncopyable.keel; do
+for source in tests/dwu/035/*_noncopyable.kova; do
     diagnostic="$TMP/$(basename "$source").stderr"
     if "$KOVA" check "$source" >/dev/null 2>"$diagnostic"; then
         printf 'expected a compile error for %s\n' "$source" >&2
@@ -57,6 +57,6 @@ for source in tests/dwu/035/*_noncopyable.keel; do
     fi
 done
 
-for test_file in tests/dwu/035/*_test.keel; do
+for test_file in tests/dwu/035/*_test.kova; do
     TMPDIR="$TMP" "$KOVA" test "$test_file" "$@"
 done

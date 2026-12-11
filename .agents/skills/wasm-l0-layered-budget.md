@@ -5,7 +5,7 @@ Changing the Wasm runtime, observation or crypto runtime, `std/core/`, or layere
 ## INVARIANTS & FORBIDDEN_ANTIPATTERNS
 
 - Sum the separate gzip sizes of `keel_rt_core` and `std_core` from the layered browser import map. The ceiling is 8,192 B and the target is 7,800 B or less. A 2.5 KB standalone build measures a different closure with app-specific pruning. Always measure the shared L0 modules.
-- CMake packs the portable crypto operators into `libkeel_rt_math_wasm32_pic.a`. Follow the archive and its digest in `compiler/host_wasm_emit.keel` and the `std.crypto` link and export ownership in `compiler/host_codegen_backend.keel`. Keep `keel_rt_crypto_*` exports out of both L0 modules. Exercise the linked operations and the host entropy import through the loader.
+- CMake packs the portable crypto operators into `libkeel_rt_math_wasm32_pic.a`. Follow the archive and its digest in `compiler/host_wasm_emit.kova` and the `std.crypto` link and export ownership in `compiler/host_codegen_backend.kova`. Keep `keel_rt_crypto_*` exports out of both L0 modules. Exercise the linked operations and the host entropy import through the loader.
 
 ## CANONICAL_COMMANDS
 

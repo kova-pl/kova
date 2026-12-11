@@ -340,12 +340,12 @@ jobs:
         root = self.temporary_repo()
         self.write_module(
             root,
-            "compiler/hidden_target.keel",
+            "compiler/hidden_target.kova",
             "fn hidden_target() -> i64 { return 0 }\n",
         )
         self.write_module(
             root,
-            "compiler/scanner_safe.keel",
+            "compiler/scanner_safe.kova",
             "/* outer\n"
             "   /* inner */\n"
             "   import hidden_target\n"
@@ -370,12 +370,12 @@ jobs:
         root = self.temporary_repo()
         self.write_module(
             root,
-            "compiler/lazy_cycle_a.keel",
+            "compiler/lazy_cycle_a.kova",
             "    lazy import lazy_cycle_b /* before dot */ . /* after dot */ { value }\n",
         )
         self.write_module(
             root,
-            "compiler/lazy_cycle_b.keel",
+            "compiler/lazy_cycle_b.kova",
             "package lazy_cycle\npub import lazy_cycle_a\n",
         )
 
@@ -391,10 +391,10 @@ jobs:
     def test_nested_directory_module_resolution_and_preference(self):
         with self.subTest("nested module back-edge"):
             root = self.temporary_repo()
-            self.write_module(root, "compiler/dev_cache/main.keel", "import feature_gate\n")
+            self.write_module(root, "compiler/dev_cache/main.kova", "import feature_gate\n")
             self.write_module(
                 root,
-                "compiler/dev_cache/feature_gate/feature_gate.keel",
+                "compiler/dev_cache/feature_gate/feature_gate.kova",
                 "import dev_cache.main\n",
             )
 
@@ -408,15 +408,15 @@ jobs:
 
         with self.subTest("flat layout preferred over nested"):
             root = self.temporary_repo()
-            self.write_module(root, "compiler/layout/use.keel", "import target\n")
+            self.write_module(root, "compiler/layout/use.kova", "import target\n")
             self.write_module(
                 root,
-                "compiler/layout/target.keel",
+                "compiler/layout/target.kova",
                 "import layout.use\n",
             )
             self.write_module(
                 root,
-                "compiler/layout/target/target.keel",
+                "compiler/layout/target/target.kova",
                 "fn nested_target() -> i64 { return 0 }\n",
             )
 
@@ -430,7 +430,7 @@ jobs:
 
     def test_singleton_self_loop(self):
         root = self.temporary_repo()
-        self.write_module(root, "compiler/self_loop.keel", "import self_loop\n")
+        self.write_module(root, "compiler/self_loop.kova", "import self_loop\n")
 
         result, report = self.audit_json(root)
 
@@ -445,20 +445,20 @@ jobs:
 
     def test_layering_entry_root_fallbacks(self):
         root = self.temporary_repo()
-        self.write_module(root, "compiler/fallback_leaf.keel", "fn fallback_leaf() -> i64 { return 0 }\n")
-        self.write_module(root, "compiler/local/parser.keel", "fn parse() -> i64 { return 0 }\n")
-        self.write_module(root, "std/uses_leaf.keel", "import missing.fallback_leaf\n")
-        self.write_module(root, "std/uses_local.keel", "import local.parser\n")
+        self.write_module(root, "compiler/fallback_leaf.kova", "fn fallback_leaf() -> i64 { return 0 }\n")
+        self.write_module(root, "compiler/local/parser.kova", "fn parse() -> i64 { return 0 }\n")
+        self.write_module(root, "std/uses_leaf.kova", "import missing.fallback_leaf\n")
+        self.write_module(root, "std/uses_local.kova", "import local.parser\n")
         self.write_module(
             root,
-            "std/line_after_comment.keel",
+            "std/line_after_comment.kova",
             "/* outer\n"
             "   /* inner */\n"
             "*/\n"
             "\n"
             "import stage1.local\n",
         )
-        self.write_module(root, "runtime/uses_leaf.keel", "import missing.fallback_leaf\n")
+        self.write_module(root, "runtime/uses_leaf.kova", "import missing.fallback_leaf\n")
 
         result, report = self.audit_json(root)
 
@@ -470,16 +470,16 @@ jobs:
         self.assertEqual(
             violations,
             {
-                ("std", "std/uses_leaf.keel", "missing.fallback_leaf"),
-                ("std", "std/uses_local.keel", "local.parser"),
-                ("std", "std/line_after_comment.keel", "stage1.local"),
-                ("rt", "runtime/uses_leaf.keel", "missing.fallback_leaf"),
+                ("std", "std/uses_leaf.kova", "missing.fallback_leaf"),
+                ("std", "std/uses_local.kova", "local.parser"),
+                ("std", "std/line_after_comment.kova", "stage1.local"),
+                ("rt", "runtime/uses_leaf.kova", "missing.fallback_leaf"),
             },
         )
         line_after_comment = next(
             item
             for item in report["layering_violations"]
-            if item["module"] == "std/line_after_comment.keel"
+            if item["module"] == "std/line_after_comment.kova"
         )
         self.assertEqual(line_after_comment["line"], 5)
 
@@ -487,13 +487,13 @@ jobs:
         root = self.temporary_repo()
         self.write_module(
             root,
-            "compiler/cycle_two_a.keel",
+            "compiler/cycle_two_a.kova",
             '// import cycle_two_ignored\nimport cycle_two_b\n',
         )
-        self.write_module(root, "compiler/cycle_two_b.keel", "import stage1.cycle_two_a\n")
-        self.write_module(root, "compiler/cycle_three_a.keel", "import cycle_three_b\n")
-        self.write_module(root, "compiler/cycle_three_b.keel", "import cycle_three_c\n")
-        self.write_module(root, "compiler/cycle_three_c.keel", "import stage1.cycle_three_a\n")
+        self.write_module(root, "compiler/cycle_two_b.kova", "import stage1.cycle_two_a\n")
+        self.write_module(root, "compiler/cycle_three_a.kova", "import cycle_three_b\n")
+        self.write_module(root, "compiler/cycle_three_b.kova", "import cycle_three_c\n")
+        self.write_module(root, "compiler/cycle_three_c.kova", "import stage1.cycle_three_a\n")
 
         result, report = self.audit_json(root)
 
@@ -508,10 +508,10 @@ jobs:
 
     def test_direct_and_transitive_facade_inversions(self):
         root = self.temporary_repo()
-        self.write_module(root, "compiler/foo.keel", "import foo_sub\nimport foo_a\n")
-        self.write_module(root, "compiler/foo_sub.keel", "import foo\n")
-        self.write_module(root, "compiler/foo_a.keel", "import helper\n")
-        self.write_module(root, "compiler/helper.keel", "import foo\n")
+        self.write_module(root, "compiler/foo.kova", "import foo_sub\nimport foo_a\n")
+        self.write_module(root, "compiler/foo_sub.kova", "import foo\n")
+        self.write_module(root, "compiler/foo_a.kova", "import helper\n")
+        self.write_module(root, "compiler/helper.kova", "import foo\n")
 
         result, report = self.audit_json(root)
 
@@ -529,19 +529,19 @@ jobs:
         root = self.temporary_repo()
         source = self.write_module(
             root,
-            "compiler/candidate_consumer.keel",
+            "compiler/candidate_consumer.kova",
             "fn consume() -> i64 { return 0 }\n",
         )
 
         with self.subTest("relative flat preferred over nested"):
             flat = self.write_module(
                 root,
-                "compiler/relative_flat.keel",
+                "compiler/relative_flat.kova",
                 "fn relative_flat() -> i64 { return 0 }\n",
             )
             self.write_module(
                 root,
-                "compiler/relative_flat/relative_flat.keel",
+                "compiler/relative_flat/relative_flat.kova",
                 "fn nested_relative_flat() -> i64 { return 0 }\n",
             )
             self.assertEqual(resolve_import(source, "relative_flat", root), flat)
@@ -549,7 +549,7 @@ jobs:
         with self.subTest("relative nested fallback"):
             nested = self.write_module(
                 root,
-                "compiler/relative_nested/relative_nested.keel",
+                "compiler/relative_nested/relative_nested.kova",
                 "fn relative_nested() -> i64 { return 0 }\n",
             )
             self.assertEqual(resolve_import(source, "relative_nested", root), nested)
@@ -557,12 +557,12 @@ jobs:
         with self.subTest("relative entry-root leaf before nested"):
             leaf = self.write_module(
                 root,
-                "compiler/entry_leaf.keel",
+                "compiler/entry_leaf.kova",
                 "fn entry_leaf() -> i64 { return 0 }\n",
             )
             self.write_module(
                 root,
-                "compiler/missing_relative/entry_leaf/entry_leaf.keel",
+                "compiler/missing_relative/entry_leaf/entry_leaf.kova",
                 "fn nested_entry_leaf() -> i64 { return 0 }\n",
             )
             self.assertEqual(
@@ -573,12 +573,12 @@ jobs:
         with self.subTest("explicit logical stage1 flat preferred over nested"):
             flat = self.write_module(
                 root,
-                "compiler/explicit_flat.keel",
+                "compiler/explicit_flat.kova",
                 "fn explicit_flat() -> i64 { return 0 }\n",
             )
             self.write_module(
                 root,
-                "compiler/explicit_flat/explicit_flat.keel",
+                "compiler/explicit_flat/explicit_flat.kova",
                 "fn nested_explicit_flat() -> i64 { return 0 }\n",
             )
             self.assertEqual(resolve_import(source, "stage1.explicit_flat", root), flat)
@@ -586,13 +586,13 @@ jobs:
         with self.subTest("explicit logical stage1 nested fallback retains stage1 prefix"):
             self.write_module(
                 root,
-                "compiler/explicit_nested/explicit_nested.keel",
+                "compiler/explicit_nested/explicit_nested.kova",
                 "fn explicit_nested() -> i64 { return 0 }\n",
             )
             self.assertIsNone(resolve_import(source, "stage1.explicit_nested", root))
             retained = self.write_module(
                 root,
-                "compiler/stage1/explicit_nested.keel",
+                "compiler/stage1/explicit_nested.kova",
                 "fn retained_explicit_nested() -> i64 { return 0 }\n",
             )
             self.assertEqual(
@@ -603,12 +603,12 @@ jobs:
         with self.subTest("explicit logical stage1 entry-root leaf before nested"):
             leaf = self.write_module(
                 root,
-                "compiler/explicit_entry_leaf.keel",
+                "compiler/explicit_entry_leaf.kova",
                 "fn explicit_entry_leaf() -> i64 { return 0 }\n",
             )
             self.write_module(
                 root,
-                "compiler/explicit_missing/explicit_entry_leaf/explicit_entry_leaf.keel",
+                "compiler/explicit_missing/explicit_entry_leaf/explicit_entry_leaf.kova",
                 "fn nested_explicit_entry_leaf() -> i64 { return 0 }\n",
             )
             self.assertEqual(
@@ -623,22 +623,22 @@ jobs:
         with self.subTest("mounted roots prefer nested before flat"):
             std_nested = self.write_module(
                 root,
-                "std/mounted_std/mounted_std.keel",
+                "std/mounted_std/mounted_std.kova",
                 "fn mounted_std() -> i64 { return 0 }\n",
             )
             self.write_module(
                 root,
-                "std/mounted_std.keel",
+                "std/mounted_std.kova",
                 "fn flat_std() -> i64 { return 0 }\n",
             )
             rt_nested = self.write_module(
                 root,
-                "runtime/mounted_rt/mounted_rt.keel",
+                "runtime/mounted_rt/mounted_rt.kova",
                 "fn mounted_rt() -> i64 { return 0 }\n",
             )
             self.write_module(
                 root,
-                "runtime/mounted_rt.keel",
+                "runtime/mounted_rt.kova",
                 "fn flat_rt() -> i64 { return 0 }\n",
             )
 
@@ -654,12 +654,12 @@ jobs:
         with self.subTest("mounted roots use flat when nested is absent"):
             std_flat = self.write_module(
                 root,
-                "std/flat_std.keel",
+                "std/flat_std.kova",
                 "fn flat_std_only() -> i64 { return 0 }\n",
             )
             rt_flat = self.write_module(
                 root,
-                "runtime/flat_rt.keel",
+                "runtime/flat_rt.kova",
                 "fn flat_rt_only() -> i64 { return 0 }\n",
             )
 
@@ -676,15 +676,15 @@ jobs:
         root = self.temporary_repo()
         self.write_module(
             root,
-            "compiler/kova_s1.keel",
+            "compiler/kova_s1.kova",
             "import driver_main\n"
             "import kova_s1_check\n"
             "\n"
             "fn main() -> i64 { return 0 }\n",
         )
-        self.write_module(root, "compiler/driver_main.keel", "import kova_s1\n")
-        self.write_module(root, "compiler/kova_s1_check.keel", "import helper\n")
-        self.write_module(root, "compiler/helper.keel", "import kova_s1\n")
+        self.write_module(root, "compiler/driver_main.kova", "import kova_s1\n")
+        self.write_module(root, "compiler/kova_s1_check.kova", "import helper\n")
+        self.write_module(root, "compiler/helper.kova", "import kova_s1\n")
 
         result, report = self.audit_json(root)
 
@@ -708,9 +708,9 @@ jobs:
 
     def test_thin_non_prefix_facade_inversion(self):
         root = self.temporary_repo()
-        self.write_module(root, "compiler/facade.keel", "import alpha\nimport beta\n")
-        self.write_module(root, "compiler/alpha.keel", "import facade\n")
-        self.write_module(root, "compiler/beta.keel", "fn beta() -> i64 { return 0 }\n")
+        self.write_module(root, "compiler/facade.kova", "import alpha\nimport beta\n")
+        self.write_module(root, "compiler/alpha.kova", "import facade\n")
+        self.write_module(root, "compiler/beta.kova", "fn beta() -> i64 { return 0 }\n")
 
         result, report = self.audit_json(root)
 
@@ -736,15 +736,15 @@ jobs:
         )
         with self.subTest("clean"):
             root = self.temporary_repo()
-            self.write_module(root, "compiler/parser.keel", parser_source)
+            self.write_module(root, "compiler/parser.kova", parser_source)
             self.write_module(
                 root,
-                "compiler/parser_core.keel",
+                "compiler/parser_core.kova",
                 "fn parse_core() -> i64 { return 0 }\n",
             )
             self.write_module(
                 root,
-                "compiler/parser_helper.keel",
+                "compiler/parser_helper.kova",
                 "fn parse_helper() -> i64 { return 0 }\n",
             )
 
@@ -756,15 +756,15 @@ jobs:
 
         with self.subTest("inverted"):
             root = self.temporary_repo()
-            self.write_module(root, "compiler/parser.keel", parser_source)
+            self.write_module(root, "compiler/parser.kova", parser_source)
             self.write_module(
                 root,
-                "compiler/parser_core.keel",
+                "compiler/parser_core.kova",
                 "fn parse_core() -> i64 { return 0 }\n",
             )
             self.write_module(
                 root,
-                "compiler/parser_helper.keel",
+                "compiler/parser_helper.kova",
                 "import parser\nfn parse_helper() -> i64 { return 0 }\n",
             )
 
@@ -784,7 +784,7 @@ jobs:
         root = self.temporary_repo()
         self.write_module(
             root,
-            "compiler/parser.keel",
+            "compiler/parser.kova",
             "import parser_core\n"
             "import parser_sub\n"
             "\n"
@@ -792,11 +792,11 @@ jobs:
         )
         self.write_module(
             root,
-            "compiler/parser_core.keel",
+            "compiler/parser_core.kova",
             "fn parse_core() -> i64 { return 0 }\n",
         )
-        self.write_module(root, "compiler/parser_sub.keel", "import helper\n")
-        self.write_module(root, "compiler/helper.keel", "import parser\n")
+        self.write_module(root, "compiler/parser_sub.kova", "import helper\n")
+        self.write_module(root, "compiler/helper.kova", "import parser\n")
 
         result, report = self.audit_json(root)
 
@@ -812,21 +812,21 @@ jobs:
 
     def test_repository_layering_violations(self):
         root = self.temporary_repo()
-        self.write_module(root, "compiler/compiler.keel", "fn compile() -> i64 { return 0 }\n")
-        self.write_module(root, "std/local/parser.keel", "fn parse() -> i64 { return 0 }\n")
-        self.write_module(root, "std/local/use_parser.keel", "import parser\n")
+        self.write_module(root, "compiler/compiler.kova", "fn compile() -> i64 { return 0 }\n")
+        self.write_module(root, "std/local/parser.kova", "fn parse() -> i64 { return 0 }\n")
+        self.write_module(root, "std/local/use_parser.kova", "import parser\n")
         self.write_module(
             root,
-            "std/clean.keel",
+            "std/clean.kova",
             '// import rt.mem\nfn clean() { let text = "import stage1.compiler" }\n',
         )
-        self.write_module(root, "std/uses_rt.keel", "import rt.mem\n")
-        self.write_module(root, "std/uses_stage1.keel", "import stage1.compiler\n")
-        self.write_module(root, "runtime/uses_rt.keel", "import rt.mem\n")
-        self.write_module(root, "runtime/uses_stage1.keel", "import stage1.compiler\n")
-        self.write_module(root, "core/clean.keel", "import core.leaf\n")
-        self.write_module(root, "core/leaf.keel", "fn leaf() {}\n")
-        self.write_module(root, "core/uses_upper.keel", "import rt.mem\nimport std.mem\n")
+        self.write_module(root, "std/uses_rt.kova", "import rt.mem\n")
+        self.write_module(root, "std/uses_stage1.kova", "import stage1.compiler\n")
+        self.write_module(root, "runtime/uses_rt.kova", "import rt.mem\n")
+        self.write_module(root, "runtime/uses_stage1.kova", "import stage1.compiler\n")
+        self.write_module(root, "core/clean.kova", "import core.leaf\n")
+        self.write_module(root, "core/leaf.kova", "fn leaf() {}\n")
+        self.write_module(root, "core/uses_upper.kova", "import rt.mem\nimport std.mem\n")
 
         result, report = self.audit_json(root)
 
@@ -839,11 +839,11 @@ jobs:
         self.assertEqual(
             violations,
             {
-                ("core", "core/uses_upper.keel", "rt.mem"),
-                ("core", "core/uses_upper.keel", "std.mem"),
-                ("std", "std/uses_rt.keel", "rt.mem"),
-                ("std", "std/uses_stage1.keel", "stage1.compiler"),
-                ("rt", "runtime/uses_stage1.keel", "stage1.compiler"),
+                ("core", "core/uses_upper.kova", "rt.mem"),
+                ("core", "core/uses_upper.kova", "std.mem"),
+                ("std", "std/uses_rt.kova", "rt.mem"),
+                ("std", "std/uses_stage1.kova", "stage1.compiler"),
+                ("rt", "runtime/uses_stage1.kova", "stage1.compiler"),
             },
         )
 

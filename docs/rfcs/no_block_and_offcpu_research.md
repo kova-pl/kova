@@ -16,7 +16,7 @@
 
 ## 影响仓库与写集范围
 
-- `repo:kovar`：`docs/rfcs/no_block_and_offcpu_research.md`、`tests/research/effect_no_block_probe.keel`（**不修改生产编译器默认语法**）。
+- `repo:kovar`：`docs/rfcs/no_block_and_offcpu_research.md`、`tests/research/effect_no_block_probe.kova`（**不修改生产编译器默认语法**）。
 
 ## 备选方案与否决理由
 
@@ -25,4 +25,4 @@
 
 ## 验收门禁与开放问题
 
-- 在 `tests/research/effect_no_block_probe.keel` 中完成 FFI 三态传播与假阳性率探针验证；待 `runtime/sys` 与 `std/{fs,net,crypto}` 的 `extern "C"` 阻塞标注覆盖率达到 100% 且假阳性率 `< 1%` 后，再提交 `P-KOV-6` 语法晋级提案。
+- 在 `tests/research/effect_no_block_probe.kova` 中完成 FFI 三态传播与假阳性率探针验证；待 `runtime/sys` 与 `std/{fs,net,crypto}` 的 `extern "C"` 阻塞标注覆盖率达到 100% 且假阳性率 `< 1%` 后，再提交 `P-KOV-6` 语法晋级提案。

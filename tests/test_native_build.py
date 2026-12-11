@@ -86,7 +86,7 @@ def test_native_project(work, env):
     root = work / "project"
     root.mkdir()
     run([compiler, "init", root], work, env)
-    manifest = root / "keel.mod"
+    manifest = root / "mod.kova"
     text = manifest.read_text()
     text = text.replace("capabilities: []", "capabilities: [.proc]")
     text = text.replace("{", '{\n    links_native: Some("z"),', 1)
@@ -96,10 +96,10 @@ def test_native_project(work, env):
     apple_sources = ', b.path("glue/objective.m"), b.path("glue/objective_plus.mm")' if apple else ""
     platform_libraries = ('app.link_system_library("framework:Foundation")\n'
                           '    app.link_system_library("Foundation.framework")') if apple else 'app.link_system_library("m")'
-    write(root / "build.keel", f"""
+    write(root / "build.kova", f"""
 pub fn build(mut b: Build) -> void {{
     let enable = b.option[bool]("native", "Build the native implementation", false)
-    let app = b.add_exe("project", b.path("src/main.keel"))
+    let app = b.add_exe("project", b.path("src/main.kova"))
     if enable {{
         let generator = b.add_system_cmd([{json.dumps(sys.executable)}, "generate.py", "two words"])
         let generated = generator.add_output_file("generated.c")
@@ -142,7 +142,7 @@ extern "C" int objcxx_value(void) { return (int)[@"Keel" length] + (int)std::str
 """)
     objc_declarations = 'extern "c" fn objc_value() -> i32\nextern "c" fn objcxx_value() -> i32\n' if apple else ""
     objc_values = " + objc_value() + objcxx_value()" if apple else ""
-    write(root / "src/main.keel", f"""
+    write(root / "src/main.kova", f"""
 package project
 extern "c" fn native_value() -> i32
 extern "c" fn cpp_value() -> i32
@@ -161,7 +161,7 @@ fn main() -> i64 {{
     expected = 41 if apple else 30
     run(command, work, env)
     run([binary], work, env, expect=expected)
-    cache = root / ".keel-cache/native"
+    cache = root / ".kova-cache/native"
     original = {path.name: path.stat().st_mtime_ns for path in cache.glob("*.o")}
     assert len(original) == (6 if apple else 4), original
     run(command, work, env)
@@ -176,7 +176,7 @@ def test_imported_native_package(work, env):
     root.mkdir()
     run([compiler, "init", root], work, env)
     package = work / "x/wave_native"
-    write(package / "wave_native.keel", """
+    write(package / "wave_native.kova", """
 package x.wave_native
 extern "c" fn wave_native_value() -> i32
 @io
@@ -184,8 +184,8 @@ pub fn value() -> i32 { return unsafe { wave_native_value() } }
 """)
     native = package / "native/impl.c"
     write(native, "int wave_native_value(void) { return 42; }\n")
-    write(package / "keel.mod", '.{ name: "wave_native", links_native: Some("z"), }\n')
-    write(root / "src/main.keel", """
+    write(package / "mod.kova", '.{ name: "wave_native", links_native: Some("z"), }\n')
+    write(root / "src/main.kova", """
 package consumer
 import x.wave_native.{value}
 fn main() -> i64 { return value() as i64 }
@@ -199,7 +199,7 @@ fn main() -> i64 { return value() as i64 }
     assert "whole-program frontend cache hit" in warm.stderr, warm.stderr
     run([binary], work, env, expect=43)
     write(native, '#error "unimported native package should not compile"\n')
-    write(root / "src/main.keel", "package consumer\nfn main() -> i64 { return 0 }\n")
+    write(root / "src/main.kova", "package consumer\nfn main() -> i64 { return 0 }\n")
     run(command, work, env)
 
 
@@ -207,17 +207,17 @@ def test_library_and_test_artifacts(work, env):
     root = work / "artifacts"
     root.mkdir()
     run([compiler, "init", root, "--lib"], work, env)
-    build = root / "build.keel"
+    build = root / "build.kova"
     write(build, """
 pub fn build(mut b: Build) -> void {
     let shared = b.option[bool]("shared", "Build a dynamic library", false)
     let library = if shared {
-        b.add_lib(name: "nativepack", root: b.path("src/lib.keel"), linkage: .dynamic)
+        b.add_lib(name: "nativepack", root: b.path("src/lib.kova"), linkage: .dynamic)
     } else {
-        b.add_lib(name: "nativepack", root: b.path("src/lib.keel"), linkage: .static)
+        b.add_lib(name: "nativepack", root: b.path("src/lib.kova"), linkage: .static)
     }
     library.add_c_source_files([b.path("glue/library.c")], [])
-    let tests = b.add_test("custom", b.path("checks/custom.keel"))
+    let tests = b.add_test("custom", b.path("checks/custom.kova"))
     tests.add_c_source_files([b.path("glue/test.c")], [])
 }
 """)
@@ -231,9 +231,9 @@ fn native_source_on_test_artifact() -> void {
 }
 """
     check_declaration_annotation_layout(custom_test_source, "test")
-    write(root / "checks/custom.keel", custom_test_source)
+    write(root / "checks/custom.kova", custom_test_source)
     run([compiler, "build", root], work, env)
-    out = root / "keel-out/lib"
+    out = root / "kova-out/lib"
     symbols = run(["nm", "-g", out / "libnativepack.a"], work, env).stdout
     assert "packaged_value" in symbols and "native_test_value" not in symbols, symbols
     run([compiler, "build", root, "-Dshared=true"], work, env)
@@ -245,11 +245,11 @@ fn native_source_on_test_artifact() -> void {
 
 def test_generated_root(work, env):
     root = work / "generated_root"
-    write(root / "keel.mod", '.{ name: "generated_root", capabilities: [.proc], }\n')
-    write(root / "build.keel", f"""
+    write(root / "mod.kova", '.{ name: "generated_root", capabilities: [.proc], }\n')
+    write(root / "build.kova", f"""
 pub fn build(mut b: Build) -> void {{
     let generator = b.add_system_cmd([{json.dumps(sys.executable)}, "generate.py"])
-    let source = generator.add_output_file("main.keel")
+    let source = generator.add_output_file("main.kova")
     let native = generator.add_output_file("value.c")
     let app = b.add_exe("app", source)
     app.add_c_source_files([native], [])
@@ -273,8 +273,8 @@ Path(sys.argv[2]).write_text("int generated_value(void) { return 17; }\\n")
 
 def test_command_only_install(work, env):
     root = work / "command_install"
-    write(root / "keel.mod", '.{ name: "command_install", capabilities: [.proc], }\n')
-    write(root / "build.keel", f"""
+    write(root / "mod.kova", '.{ name: "command_install", capabilities: [.proc], }\n')
+    write(root / "build.kova", f"""
 pub fn build(mut b: Build) -> void {{
     let command = b.add_system_cmd([{json.dumps(sys.executable)}, "generate.py"])
     let output = command.add_output_file("payload.txt")
@@ -286,7 +286,7 @@ from pathlib import Path
 import sys
 Path(sys.argv[1]).write_text(Path("input.txt").read_text())
 """)
-    installed = root / "keel-out/share/payload.txt"
+    installed = root / "kova-out/share/payload.txt"
     for payload in ["first build\n", "second build\n"]:
         write(root / "input.txt", payload)
         run([compiler, "build", root], work, env)
@@ -295,14 +295,14 @@ Path(sys.argv[1]).write_text(Path("input.txt").read_text())
 
 def test_command_consumes_artifacts(work, env):
     root = work / "artifact_command"
-    write(root / "keel.mod", '.{ name: "artifact_command", capabilities: [.proc], }\n')
-    write(root / "build.keel", f"""
+    write(root / "mod.kova", '.{ name: "artifact_command", capabilities: [.proc], }\n')
+    write(root / "build.kova", f"""
 pub fn build(mut b: Build) -> void {{
-    let tool = b.add_exe("generator", b.path("tools/generator.keel"))
+    let tool = b.add_exe("generator", b.path("tools/generator.kova"))
     tool.add_c_source_files([b.path("tools/value.c")], ["-DGENERATED_VALUE=29"])
     let generate = b.add_system_cmd([{json.dumps(sys.executable)}, "consume.py", "generator"])
     generate.add_file_arg(tool.emitted_bin())
-    let source = generate.add_output_file("main.keel")
+    let source = generate.add_output_file("main.kova")
     let app = b.add_exe("artifact_command", source)
     b.install_artifact(app)
     let report = b.add_system_cmd([{json.dumps(sys.executable)}, "consume.py", "artifact_command"])
@@ -311,7 +311,7 @@ pub fn build(mut b: Build) -> void {{
     b.add_install_file(payload, "share/report.txt")
 }}
 """)
-    write(root / "tools/generator.keel", """
+    write(root / "tools/generator.kova", """
 extern "c" fn tool_value() -> i32
 fn main() -> i64 { return unsafe { tool_value() } as i64 }
 """)
@@ -321,7 +321,7 @@ from pathlib import Path
 import subprocess
 import sys
 name, binary, output = sys.argv[1:]
-assert Path(binary).parts[-3:] == (".keel-cache", "exe", name), binary
+assert Path(binary).parts[-3:] == (".kova-cache", "exe", name), binary
 value = subprocess.run([binary]).returncode
 assert value == 29, value
 if name == "generator":
@@ -332,17 +332,17 @@ else:
     output = root / "custom output"
     run([compiler, "build", root, "-o", output], work, env)
     run([output], work, env, expect=29)
-    assert (root / "keel-out/share/report.txt").read_text() == "artifact exited 29\n"
+    assert (root / "kova-out/share/report.txt").read_text() == "artifact exited 29\n"
 
 
 def test_shared_test_root(work, env):
     root = work / "shared_test_root"
-    write(root / "keel.mod", '.{ name: "shared_test_root", }\n')
-    write(root / "build.keel", """
+    write(root / "mod.kova", '.{ name: "shared_test_root", }\n')
+    write(root / "build.kova", """
 pub fn build(mut b: Build) -> void {
-    let first = b.add_test("first", b.path("checks/shared.keel"))
+    let first = b.add_test("first", b.path("checks/shared.kova"))
     first.add_c_source_files([b.path("glue/first.c")], ["-DVALUE=11"])
-    let second = b.add_test("second", b.path("checks/shared.keel"))
+    let second = b.add_test("second", b.path("checks/shared.kova"))
     second.add_c_source_files([b.path("glue/second.c")], ["-DVALUE=22"])
 }
 """)
@@ -359,7 +359,7 @@ fn shared_test_root() -> void {
 }
 """
     check_declaration_annotation_layout(shared_test_source, "test")
-    write(root / "checks/shared.keel", shared_test_source)
+    write(root / "checks/shared.kova", shared_test_source)
     result = run([compiler, "test", root], work, env)
     assert result.stdout.count("native artifact first") == 1, result.stdout
     assert result.stdout.count("native artifact second") == 1, result.stdout
@@ -367,15 +367,15 @@ fn shared_test_root() -> void {
 
 def test_explicit_native_sources(work, env):
     root = work / "explicit"
-    write(root / "keel.mod", '.{ name: "explicit", }\n')
-    write(root / "build.keel", """
+    write(root / "mod.kova", '.{ name: "explicit", }\n')
+    write(root / "build.kova", """
 pub fn build(mut b: Build) -> void {
-    b.add_exe("app", b.path("src/main.keel"))
-    let tests = b.add_test("custom", b.path("checks/custom.keel"))
+    b.add_exe("app", b.path("src/main.kova"))
+    let tests = b.add_test("custom", b.path("checks/custom.kova"))
     tests.add_c_source_files([b.path("native/test.c")], ["-DTEST_ARTIFACT"])
 }
 """)
-    write(root / "src/main.keel", "fn main() -> i64 { return 0 }\n")
+    write(root / "src/main.kova", "fn main() -> i64 { return 0 }\n")
     write(root / "native/test.c", """
 #ifndef TEST_ARTIFACT
 #error "this source belongs to the test artifact"
@@ -390,40 +390,40 @@ fn explicit_native_input() -> void {
 }
 """
     check_declaration_annotation_layout(explicit_test_source, "test")
-    write(root / "checks/custom.keel", explicit_test_source)
+    write(root / "checks/custom.kova", explicit_test_source)
     run([compiler, "build", root], work, env)
     run([compiler, "test", root], work, env)
 
 
 def test_incremental_package_cache(work, env):
     root = work / "incremental"
-    write(root / "keel.mod", '.{ name: "incremental", }\n')
-    write(root / "src/main.keel", """
+    write(root / "mod.kova", '.{ name: "incremental", }\n')
+    write(root / "src/main.kova", """
 package incremental
 import leaf
 import other
 fn main() -> i64 { return leaf_value() + other_value() }
 """)
-    base = root / "src/base/base.keel"
+    base = root / "src/base/base.kova"
     write(base, """
 package base
 pub struct Base { pub value: i64, }
 pub fn make_base() -> Base { return Base { value: 7 } }
 """)
-    write(root / "src/middle/middle.keel", """
+    write(root / "src/middle/middle.kova", """
 package middle
 import base
 pub struct Middle { pub base: Base, }
 pub fn make_middle() -> Middle { return Middle { base: make_base() } }
 """)
-    leaf = root / "src/leaf/leaf.keel"
+    leaf = root / "src/leaf/leaf.kova"
     write(leaf, """
 package leaf
 import middle
 fn bias() -> i64 { return 2 }
 pub fn leaf_value() -> i64 { return make_middle().base.value + bias() }
 """)
-    other = root / "src/other/other.keel"
+    other = root / "src/other/other.kova"
     write(other, "package other\npub fn other_value() -> i64 { return 3 }\n")
     env = {**env, "KEEL_FRONTEND_CACHE": "1", "KEEL_CGU_CACHE": "1", "KEEL_CGU_COUNT": "4"}
     kir = work / "incremental.kir"
@@ -469,7 +469,7 @@ pub fn leaf_value() -> i64 { return make_middle().base.value + bias() }
     assert kir.read_bytes() == rebuilt
 
     mirror = work / "incremental-mirror"
-    shutil.copytree(root, mirror, ignore=shutil.ignore_patterns(".keel-cache"))
+    shutil.copytree(root, mirror, ignore=shutil.ignore_patterns(".kova-cache"))
     timings, trace = build(mirror, 16)
     assert timings["frontend_whole_hits"] == 1, (timings, trace)
     assert timings["cgu_hits"] == timings["cgu_total"] == 4, (timings, trace)
@@ -506,15 +506,15 @@ pub fn leaf_value() -> i64 { return make_middle().base.value + bias() }
 
 def test_package_patch_builtin_shadowing(work, env):
     root = work / "builtin-shadowing"
-    write(root / "keel.mod", '.{ name: "builtin_shadowing", }\n')
-    write(root / "src/main.keel", """
+    write(root / "mod.kova", '.{ name: "builtin_shadowing", }\n')
+    write(root / "src/main.kova", """
 package builtin_shadowing
 import caller
 import sibling
 fn main() -> i64 { return caller_value() + sibling_value() }
 """)
-    caller = root / "src/caller/caller.keel"
-    sibling = root / "src/sibling/sibling.keel"
+    caller = root / "src/caller/caller.kova"
+    sibling = root / "src/sibling/sibling.kova"
     write(caller, "package caller\npub fn caller_value() -> i64 { return 1 }\n")
     write(sibling, """
 package sibling
@@ -538,8 +538,8 @@ pub fn sibling_value() -> i64 { return assert(true) }
 
 def test_package_patch_json_diagnostics(work, env):
     root = work / "patch-diagnostics"
-    write(root / "keel.mod", '.{ name: "patch_diagnostics", }\n')
-    write(root / "src/main.keel", """
+    write(root / "mod.kova", '.{ name: "patch_diagnostics", }\n')
+    write(root / "src/main.kova", """
 package patch_diagnostics
 import first
 import second
@@ -547,7 +547,7 @@ fn main() -> i64 { return first_value() + second_value() }
 """)
     packages = {}
     for name in ("first", "second"):
-        source = root / f"src/{name}/{name}.keel"
+        source = root / f"src/{name}/{name}.kova"
         source_text = f"""
 package {name}
 @deprecated(note: "use a constant")
@@ -598,7 +598,7 @@ pub fn {name}_value() -> i64 {{ return 1 }}
 
 
 def test_check_without_text_kir(work, env):
-    source = work / "check-without-text-kir" / "main.keel"
+    source = work / "check-without-text-kir" / "main.kova"
     write(source, "package check_kir\npub fn main() -> i64 { return 0 }\n")
     env = {**env, "KEEL_FRONTEND_CACHE": "0"}
     command = [compiler, "check", source, "--timings", "--format=json"]
@@ -638,13 +638,13 @@ def test_check_without_text_kir(work, env):
 def test_check_diagnostic_parity(work, env):
     tests = Path(__file__).resolve().parent
     fixtures = {
-        "stage1_conformance/neg_sema_type.keel": "E0202",
-        "stage1_conformance/core_i5_neg_move_defer.keel": "E0208",
-        "stage1_conformance/core_i6_neg_no_alloc.keel": "E0219",
-        "conformance/effect_bc03_callback_negative.keel": "E0238",
-        "stage1_conformance/v05_neg_bind_unique_target_e0935.keel": "E0935",
-        "stage1_conformance/core_i5_neg_view_escape.keel": "E0936",
-        "stage1_conformance/v05_neg_bind_mut_forbidden_e0995.keel": "E0995",
+        "stage1_conformance/neg_sema_type.kova": "E0202",
+        "stage1_conformance/core_i5_neg_move_defer.kova": "E0208",
+        "stage1_conformance/core_i6_neg_no_alloc.kova": "E0219",
+        "conformance/effect_bc03_callback_negative.kova": "E0238",
+        "stage1_conformance/v05_neg_bind_unique_target_e0935.kova": "E0935",
+        "stage1_conformance/core_i5_neg_view_escape.kova": "E0936",
+        "stage1_conformance/v05_neg_bind_mut_forbidden_e0995.kova": "E0995",
     }
     env = {**env, "KEEL_FRONTEND_CACHE": "0"}
     for fixture, code in fixtures.items():
@@ -658,7 +658,7 @@ def test_check_diagnostic_parity(work, env):
 
 def test_check_snapshot_cache(work, env):
     root = work / "check-snapshot"
-    source = root / "main.keel"
+    source = root / "main.kova"
     write(source, "package check_snapshot\nfn main() -> i64 { return 0 }\n")
     cache = work / "check-cache"
     env = {**env, "KEEL_CACHE_DIR": str(cache)}
@@ -719,8 +719,8 @@ fn main() -> i64 { return legacy() }
 
 
 def test_check_metadata_cache_key(work, env):
-    producer = work / "metadata-producer" / "dependency.keel"
-    consumer = work / "metadata-consumer" / "main.keel"
+    producer = work / "metadata-producer" / "dependency.kova"
+    consumer = work / "metadata-consumer" / "main.kova"
     dependency = consumer.with_name("dependency.bmeta")
     write(producer, "package dependency\npub fn value() -> i64 { return 1 }\n")
     write(consumer, "package consumer\nimport dependency\nfn main() -> i64 { return value() }\n")
@@ -744,8 +744,8 @@ def test_check_bmeta_companion_mutation(work, env):
                else compiler.parent / "stage1-test-harness" / "stage1-tests")
     assert harness.is_file(), f"build kova_stage1_test_harness before running this suite: {harness}"
     root = work / "bmeta-companion"
-    producer = root / "producer" / "dependency.keel"
-    consumer = root / "consumer" / "main.keel"
+    producer = root / "producer" / "dependency.kova"
+    consumer = root / "consumer" / "main.kova"
     dependency = consumer.with_name("dependency.bmeta")
     write(producer, """@qualified_imports
 package dependency
@@ -782,8 +782,8 @@ fn main() -> i64 { return comptime dependency.answer(6) }
 
 def test_check_runtime_cache_key(work, env):
     distribution = work / "distribution"
-    dependency = distribution / "runtime" / "cache_test.keel"
-    source = work / "runtime-consumer" / "main.keel"
+    dependency = distribution / "runtime" / "cache_test.kova"
+    source = work / "runtime-consumer" / "main.kova"
     (distribution / "std").mkdir(parents=True)
     write(dependency, "package rt.cache_test\npub fn value() -> i64 { return 1 }\n")
     write(source, "import rt.cache_test\nfn main() -> i64 { return value() }\n")
@@ -804,10 +804,10 @@ def test_check_runtime_cache_key(work, env):
 
 def test_check_distribution_shadow_cache_key(work, env):
     distribution = work / "shadow-distribution"
-    source = work / "shadow-consumer" / "main.keel"
+    source = work / "shadow-consumer" / "main.kova"
     (distribution / "std").mkdir(parents=True)
     write(source, "import stage1.cache_test\nfn main() -> i64 { return value() }\n")
-    write(source.parent / "stage1/cache_test.keel",
+    write(source.parent / "stage1/cache_test.kova",
           "package stage1.cache_test\npub fn value() -> i64 { return 1 }\n")
     env = {**env, "KEEL_INSTALLED_ROOT": str(distribution), "KEEL_CACHE_DIR": str(work / "shadow-cache")}
     command = [compiler, "check", source, "--json", "--timings"]
@@ -819,7 +819,7 @@ def test_check_distribution_shadow_cache_key(work, env):
     assert json.loads(warm_timing)["check_cache_hits"] == 1
 
     for directory in ("compiler", "stage1"):
-        shadow = distribution / directory / "cache_test.keel"
+        shadow = distribution / directory / "cache_test.kova"
         write(shadow, 'package stage1.cache_test\npub fn value() -> String { return "shadow" }\n')
         diagnostic, timing = map(json.loads, run(command, work, env, expect=1).stdout.splitlines())
         assert diagnostic["error_count"] > 0, diagnostic
@@ -829,10 +829,10 @@ def test_check_distribution_shadow_cache_key(work, env):
 
 def test_scc_package_planning(work, env):
     root = work / "scc-planning"
-    write(root / "keel.mod", '.{ name: "scc_planning", }\n')
-    write(root / "src/main.keel", "package scc_planning\nimport user\nfn main() -> i64 { return value() }\n")
-    user = root / "src/user/user.keel"
-    dependency = root / "src/zdep/zdep.keel"
+    write(root / "mod.kova", '.{ name: "scc_planning", }\n')
+    write(root / "src/main.kova", "package scc_planning\nimport user\nfn main() -> i64 { return value() }\n")
+    user = root / "src/user/user.kova"
+    dependency = root / "src/zdep/zdep.kova"
     write(user, "package user\nimport zdep\npub fn value() -> i64 { return number() + 1 }\n")
     write(dependency, "package zdep\npub fn number() -> i64 { return 3 }\n")
     command = [compiler, "build", root, "--timings", "--format=json"]
@@ -847,7 +847,7 @@ def test_scc_package_planning(work, env):
 
     # Separate modules in a package can close a package SCC while the file
     # import graph stays acyclic.
-    helper = root / "src/user/helper.keel"
+    helper = root / "src/user/helper.kova"
     write(helper, "package user\npub fn bias() -> i64 { return 5 }\n")
     write(dependency, "package zdep\nimport user.helper\npub fn number() -> i64 { return bias() }\n")
     run(command, work, env)
@@ -857,7 +857,7 @@ def test_scc_package_planning(work, env):
 
 
 def test_live_json_field_table(work, env):
-    fixture = Path(__file__).parent / "stage1_conformance/s1_pos_derive_json_wide.keel"
+    fixture = Path(__file__).parent / "stage1_conformance/s1_pos_derive_json_wide.kova"
     checked = run([compiler, "check", fixture], work, env)
     assert "JSON derive field table: Wide" in checked.stderr, checked.stderr
     program = work / "derive-field-table"

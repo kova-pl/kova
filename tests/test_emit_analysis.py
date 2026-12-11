@@ -100,7 +100,7 @@ def check_declaration_annotation_layout(source, *expected):
 
 
 def check_schema(temp):
-    source = temp / "sample.keel"
+    source = temp / "sample.kova"
     source.write_text("""package demo.analysis
 
 @annotation(targets: [.fn, .struct, .enum])
@@ -230,7 +230,7 @@ fn main() {
 
 
 def check_type_package(temp):
-    source = temp / "types.keel"
+    source = temp / "types.kova"
     source.write_text("""package demo.types
 
 @repr(.c)
@@ -248,7 +248,7 @@ fn main() {}
 
 
 def check_target(temp):
-    source = temp / "target.keel"
+    source = temp / "target.kova"
     source.write_text("""package demo.layout
 @repr(.c)
 struct Pointer {
@@ -309,11 +309,11 @@ fn main() {
     assert by_name(wasm32["structs"])["demo.layout.Pointer"]["layout_fingerprint"] != (
         by_name(wasm64["structs"])["demo.layout.Pointer"]["layout_fingerprint"]
     )
-    run("run", FIXTURES / "meta_target_layout.keel")
+    run("run", FIXTURES / "meta_target_layout.kova")
 
 
 def check_effects(temp):
-    source = temp / "effects.keel"
+    source = temp / "effects.kova"
     source.write_text("""package demo.effects
 extern "c" fn keel_coro_yield()
 
@@ -351,7 +351,7 @@ fn open[T](item: T) {
 
 
 def check_mutable_call(temp):
-    source = temp / "mutable.keel"
+    source = temp / "mutable.kova"
     source.write_text("""package demo.mutable
 
 fn advance(mut value: i64) -> i64 {
@@ -383,7 +383,7 @@ fn main() -> i64 {
 
 
 def check_builtin_annotation(temp):
-    source = temp / "invalid-annotation.keel"
+    source = temp / "invalid-annotation.kova"
     source.write_text("@sync_lock_guard\nfn invalid() {}\n", newline="\n")
     diagnostics = json.loads(run("check", source, "--format=json", expected=1))["diagnostics"]
     assert [item["code"] for item in diagnostics] == ["E0801"], diagnostics
@@ -394,9 +394,9 @@ def check_annotated_layout(temp):
 @annotation(targets: [.struct])
 pub struct persisted {}
 """
-    (temp / "markers.keel").write_text(markers_source, newline="\n")
+    (temp / "markers.kova").write_text(markers_source, newline="\n")
     check_declaration_annotation_layout(markers_source, "annotation")
-    source = temp / "layouts.keel"
+    source = temp / "layouts.kova"
     source.write_text("""package demo.state
 import markers.{persisted}
 
@@ -479,9 +479,9 @@ pub fn apply[T](input: Input, transform: fn(i64) -> T) -> T {
     return transform(input.value)
 }
 """
-    (temp / "operations.keel").write_text(operations_source, newline="\n")
+    (temp / "operations.kova").write_text(operations_source, newline="\n")
     check_declaration_annotation_layout(operations_source, "annotation", "effects_of")
-    source = temp / "call_graph.keel"
+    source = temp / "call_graph.kova"
     source.write_text("""package demo.calls
 import operations
 
@@ -522,17 +522,17 @@ fn calculate(seed: i64) -> i64 {
 def check_project_layout_validation(temp):
     project = temp / "layout-validation"
     (project / "x").mkdir(parents=True)
-    entry = project / "main.keel"
+    entry = project / "main.kova"
     entry.write_text("import x.example\nfn main() {}\n")
-    module = project / "x/example.keel"
+    module = project / "x/example.kova"
     module.write_text("package x.example\npub struct Window { items: i64 }\n")
     report = export(entry, project / "analysis.json")
     source, = [source for source in report["sources"] if source["package"] == "x.example"]
-    assert source["path"] == "x/example.keel" and not source.get("from_bundled"), source
+    assert source["path"] == "x/example.kova" and not source.get("from_bundled"), source
 
     module.write_text("package x.example\npub struct Window { items: []i64 }\n")
     diagnostics = json.loads(run("check", entry, "--format=json", expected=1))["diagnostics"]
-    assert [(item["code"], item["file"]) for item in diagnostics] == [("E0906", "x/example.keel")]
+    assert [(item["code"], item["file"]) for item in diagnostics] == [("E0906", "x/example.kova")]
 
 
 with TemporaryDirectory(prefix="keel-analysis-") as temporary:

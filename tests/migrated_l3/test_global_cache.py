@@ -278,13 +278,13 @@ class GlobalCacheCase(unittest.TestCase):
     def make_worktree(self, name: str) -> Path:
         worktree = self.work / name
         worktree.mkdir(parents=True)
-        (worktree / "main.keel").write_text(function_source(41), encoding="utf-8")
+        (worktree / "main.kova").write_text(function_source(41), encoding="utf-8")
         return worktree
 
     def build(self, worktree: Path, output: str = "program", *options: str,
               env: dict | None = None, expect_cold: bool | None = None):
         arguments = [
-            "build", "main.keel", "--timings", "--json",
+            "build", "main.kova", "--timings", "--json",
             f"--global-cache-dir={self.cache}", *options, "-o", output,
         ]
         result = self.ok(arguments, cwd=worktree, env=env or self.env)
@@ -394,7 +394,7 @@ class GlobalCacheCase(unittest.TestCase):
         self.assert_cache_root()
         worktree = self.make_worktree("worktree-edit")
         _, cold, _ = self.build(worktree, expect_cold=True)
-        (worktree / "main.keel").write_text(single_function_edit(51), encoding="utf-8")
+        (worktree / "main.kova").write_text(single_function_edit(51), encoding="utf-8")
         binary, changed, _ = self.build(worktree)
         self.assertEqual(
             (changed["cgu_total"], changed["cgu_hits"], changed["cgu_misses"]),

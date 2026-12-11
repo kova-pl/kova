@@ -340,12 +340,12 @@ fi
     fail "archive does not contain lib/libkeel_rt.a"
 [ -d "$package/std" ] || fail "archive does not contain std/"
 for required in \
-    core/obs/event_ring.keel \
-    core/obs/events.keel \
-    core/obs/incident_sink.keel \
-    core/obs/ledger.keel \
-    core/obs/log_anchor.keel \
-    core/obs/log_export.keel
+    core/obs/event_ring.kova \
+    core/obs/events.kova \
+    core/obs/incident_sink.kova \
+    core/obs/ledger.kova \
+    core/obs/log_anchor.kova \
+    core/obs/log_export.kova
 do
     [ -f "$package/$required" ] && [ ! -L "$package/$required" ] ||
         fail "archive does not contain $required"

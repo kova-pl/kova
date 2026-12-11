@@ -20,11 +20,11 @@ LLVM23_BIN = Path(os.environ.get("LLVM23_BIN", Path(shutil.which("clang-23") or 
 EXEC_TMP_ROOT = Path(tempfile.gettempdir())
 
 D12_DEPS = [
-    "pass_fingerprint.keel",
-    "chunk_kview.keel",
-    "lean_disk_gc.keel",
-    "lazy_dwarf_link.keel",
-    "macho_adhoc_codesign.keel",
+    "pass_fingerprint.kova",
+    "chunk_kview.kova",
+    "lean_disk_gc.kova",
+    "lazy_dwarf_link.kova",
+    "macho_adhoc_codesign.kova",
 ]
 
 MH_MAGIC_64 = 0xFEEDFACF
@@ -182,8 +182,8 @@ class TestD12MacosArm64CodeSign(unittest.TestCase):
             pkg_dir = Path(tmp)
             for mod in D12_DEPS:
                 (pkg_dir / mod).symlink_to(REPO_ROOT / "compiler/dev_cache" / mod)
-            test_dst = pkg_dir / "test_d12_macos_arm64_codesign.keel"
-            shutil.copy2(REPO_ROOT / "tests/dev_cache/test_d12_macos_arm64_codesign.keel", test_dst)
+            test_dst = pkg_dir / "test_d12_macos_arm64_codesign.kova"
+            shutil.copy2(REPO_ROOT / "tests/dev_cache/test_d12_macos_arm64_codesign.kova", test_dst)
             proc = subprocess.run(
                 [str(KOVA_BIN), "test", "--sanitize=mem", str(test_dst)],
                 cwd=str(pkg_dir),
@@ -324,7 +324,7 @@ class TestD12MacosArm64CodeSign(unittest.TestCase):
             pkg_dir = Path(tmp)
             for mod in D12_DEPS:
                 (pkg_dir / mod).symlink_to(REPO_ROOT / "compiler/dev_cache" / mod)
-            parity_keel = pkg_dir / "test_cdhash_parity.keel"
+            parity_keel = pkg_dir / "test_cdhash_parity.kova"
             parity_keel.write_text(
                 f"""package dev_cache
 

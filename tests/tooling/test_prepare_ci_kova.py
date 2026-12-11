@@ -23,7 +23,7 @@ class PrepareCiKovaTests(unittest.TestCase):
                     sdk_name = f"kova-v{version}-{target}"
                     sdk = root / sdk_name
                     compiler = Path("bin") / f"kova{suffix}"
-                    for file in (compiler, Path("lib/libkeel_rt.a"), Path("std/core.keel")):
+                    for file in (compiler, Path("lib/libkeel_rt.a"), Path("std/core.kova")):
                         (sdk / file).parent.mkdir(parents=True, exist_ok=True)
                         (sdk / file).touch()
                     archive = Path(shutil.make_archive(str(root / "release"), archive_format, root, sdk_name))

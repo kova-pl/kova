@@ -34,6 +34,6 @@ The runner resolves the compiler in this order:
 3. `kova` on `PATH`
 
 It forwards extra flags such as `--sanitize=mem`, checks the
-`*_noncopyable.keel` compile-fail fixtures for `E0713`, compiles every
-`*_test.keel` file in this directory, and uses a temporary directory that is
+`*_noncopyable.kova` compile-fail fixtures for `E0713`, compiles every
+`*_test.kova` file in this directory, and uses a temporary directory that is
 removed on exit.

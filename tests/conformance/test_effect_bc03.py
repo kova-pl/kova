@@ -19,16 +19,16 @@ class EffectPolarity(unittest.TestCase):
     def test_configured_std_dir_does_not_exempt_user_code(self):
         with tempfile.TemporaryDirectory() as directory:
             std_dir = Path(directory)
-            (std_dir / "app.keel").write_text(
+            (std_dir / "app.kova").write_text(
                 'package std.impostor\n'
                 'pub fn publish() { println("message") }\n'
             )
-            (std_dir / "library.keel").write_text(
+            (std_dir / "library.kova").write_text(
                 'package library\n'
                 'pub fn publish() { println("message") }\n'
             )
-            (std_dir / "consumer.keel").write_text('import library\n')
-            for entry in ("app.keel", "consumer.keel"):
+            (std_dir / "consumer.kova").write_text('import library\n')
+            for entry in ("app.kova", "consumer.kova"):
                 with self.subTest(entry=entry):
                     result = subprocess.run(
                         [COMPILER, "check", std_dir / entry, "--format=json"],
@@ -46,7 +46,7 @@ class EffectPolarity(unittest.TestCase):
 
     def invoke(self, fixture, command, *arguments):
         return subprocess.run(
-            [COMPILER, command, FIXTURES / f"effect_bc03_{fixture}.keel", *arguments],
+            [COMPILER, command, FIXTURES / f"effect_bc03_{fixture}.kova", *arguments],
             env=ENV,
             text=True,
             capture_output=True,

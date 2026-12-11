@@ -3,7 +3,7 @@
 
 Usage: migrate_bc04_as.py {check,apply,report} [FILE_OR_DIRECTORY ...]
 The equivalent --check/--apply/--report spellings are accepted. Default: check
-compiler/state*.keel. report emits JSON and never writes; check exits 1 if casts
+compiler/state*.kova. report emits JSON and never writes; check exits 1 if casts
 remain; apply exits 1 if ambiguous casts remain. Errors exit 2. --pointer-width
 32|64 is required when a numeric decision depends on usize/isize's width.
 
@@ -491,13 +491,13 @@ def main(argv=None):
     parser.set_defaults(mode='check')
     parser.add_argument('--pointer-width', type=int, choices=(32, 64))
     parser.add_argument('paths', nargs='*', type=Path,
-                        default=sorted((ROOT / 'compiler').glob('state*.keel')))
+                        default=sorted((ROOT / 'compiler').glob('state*.kova')))
     args = parser.parse_args(argv)
     try:
         paths = set()
         for path in args.paths:
             if path.is_dir():
-                paths.update(path.rglob('*.keel'))
+                paths.update(path.rglob('*.kova'))
             elif path.is_file():
                 paths.add(path)
             else:

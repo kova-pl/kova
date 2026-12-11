@@ -2,9 +2,9 @@
 """Generate Kova's Unicode 16.0.0 property table module.
 
 The generator consumes the pinned dataset pipeline in ``tools/unicode16`` and
-emits ``tables.keel``. The emitted module embeds one deterministic table blob
+emits ``tables.kova``. The emitted module embeds one deterministic table blob
 and exposes only package-private layout and catalog helpers; the public query
-surface lives in ``properties.keel``.
+surface lives in ``properties.kova``.
 """
 
 from __future__ import annotations
@@ -28,8 +28,8 @@ from unicode16gen.build import CODE_POINT_MAX  # noqa: E402
 from unicode16gen.emit import artifact_bytes, dataset_digest  # noqa: E402
 
 
-OUTPUT_NAME = "tables.keel"
-# Frozen v1 binary identifier: changing it requires regenerating tables.keel.
+OUTPUT_NAME = "tables.kova"
+# Frozen v1 binary identifier: changing it requires regenerating tables.kova.
 BLOB_MAGIC = b"KOV" + b"ARU16"
 BLOB_FORMAT = 1
 HEX_CHUNK = 4096

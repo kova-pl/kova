@@ -1,0 +1,424 @@
+//! Object-safe, rooted filesystem capability contract for Kova.
+//!
+//! `Fs` is a capability over one backend root. Paths supplied to it are
+//! backend-relative paths, and every open operation must enforce confinement
+//! while walking components. Lexical helpers live in `std.path.components`;
+//! they do not establish security by themselves.
+//!
+//! The checked-in bridge source uses `.kova`; the Kova source name is
+//! `capability.kova`.
+
+package std.fs.capability
+
+import std.bytes.{ByteBuffer}
+import std.collections.{Vec}
+import std.path.components.{PathView}
+
+pub enum FsError {
+    NotFound,
+    PermissionDenied,
+    ReadOnly,
+    PathEscape,
+    SymlinkEscape,
+    CrossMount,
+    Unsupported,
+    InvalidPath,
+    InvalidOptions,
+    InvalidOffset,
+    InvalidHandle,
+    NotAFile,
+    NotADirectory,
+    AlreadyExists,
+    DirectoryNotEmpty,
+    LimitExceeded,
+    Closed,
+    Io,
+}
+
+pub enum FsOperation {
+    Open,
+    OpenDir,
+    ReadDir,
+    Metadata,
+    ReadAt,
+    WriteAt,
+    CreateDir,
+    RemoveFile,
+    RemoveDir,
+    Rename,
+    SyncFile,
+    SyncDir,
+}
+
+pub enum FileKind {
+    File,
+    Directory,
+    Symlink,
+    Other,
+}
+
+pub struct Metadata {
+    pub kind: FileKind,
+    pub len: u64,
+}
+
+impl Metadata {
+    pub fn size(self) -> u64 { return self.len }
+
+    pub fn is_dir(self) -> bool {
+        return match self.kind { FileKind.Directory => true, _ => false }
+    }
+
+    pub fn is_file(self) -> bool {
+        return match self.kind { FileKind.File => true, _ => false }
+    }
+}
+
+// `name` is one normal component, never a path and never "." or "..".
+pub struct DirEntry {
+    pub name: String,
+    pub kind: FileKind,
+}
+
+pub struct OpenOptions {
+    pub read: bool,
+    pub write: bool,
+    pub create: bool,
+    pub exclusive: bool,
+    pub truncate: bool,
+    pub append: bool,
+    pub follow_symlinks: bool,
+}
+
+impl OpenOptions {
+    pub fn read_only() -> OpenOptions {
+        return OpenOptions {
+            read: true,
+            write: false,
+            create: false,
+            exclusive: false,
+            truncate: false,
+            append: false,
+            follow_symlinks: false,
+        }
+    }
+
+    pub fn read_write() -> OpenOptions {
+        return OpenOptions {
+            read: true,
+            write: true,
+            create: false,
+            exclusive: false,
+            truncate: false,
+            append: false,
+            follow_symlinks: false,
+        }
+    }
+
+    pub fn write_only() -> OpenOptions {
+        return OpenOptions {
+            read: false,
+            write: true,
+            create: false,
+            exclusive: false,
+            truncate: false,
+            append: false,
+            follow_symlinks: false,
+        }
+    }
+
+    pub fn create_new() -> OpenOptions {
+        return OpenOptions {
+            read: false,
+            write: true,
+            create: true,
+            exclusive: true,
+            truncate: false,
+            append: false,
+            follow_symlinks: false,
+        }
+    }
+
+    pub fn is_valid(self) -> bool {
+        if !self.read && !self.write {
+            return false
+        }
+        if self.append && !self.write {
+            return false
+        }
+        if self.exclusive && !self.create {
+            return false
+        }
+        if self.truncate && !self.write {
+            return false
+        }
+        return true
+    }
+
+    pub fn needs_write(self) -> bool {
+        return self.write || self.create || self.truncate || self.append
+    }
+
+    // Positional writes use write_at and never inherit an append cursor.
+    pub fn allows_positional_write(self) -> bool {
+        return self.write
+    }
+}
+
+pub struct FsCapabilities {
+    pub open_read: bool,
+    pub open_write: bool,
+    pub open_dir: bool,
+    pub read_dir: bool,
+    pub metadata: bool,
+    pub read_at: bool,
+    pub write_at: bool,
+    pub create_dir: bool,
+    pub remove_file: bool,
+    pub remove_dir: bool,
+    pub rename: bool,
+    pub sync_file: bool,
+    pub sync_dir: bool,
+}
+
+impl FsCapabilities {
+    pub fn read_only() -> FsCapabilities {
+        return FsCapabilities {
+            open_read: true,
+            open_write: false,
+            open_dir: true,
+            read_dir: true,
+            metadata: true,
+            read_at: true,
+            write_at: false,
+            create_dir: false,
+            remove_file: false,
+            remove_dir: false,
+            rename: false,
+            sync_file: true,
+            sync_dir: true,
+        }
+    }
+
+    pub fn read_write() -> FsCapabilities {
+        return FsCapabilities {
+            open_read: true,
+            open_write: true,
+            open_dir: true,
+            read_dir: true,
+            metadata: true,
+            read_at: true,
+            write_at: true,
+            create_dir: true,
+            remove_file: true,
+            remove_dir: true,
+            rename: true,
+            sync_file: true,
+            sync_dir: true,
+        }
+    }
+
+    pub fn is_read_only(self) -> bool {
+        return !self.open_write && !self.write_at && !self.create_dir &&
+        !self.remove_file && !self.remove_dir && !self.rename
+    }
+
+    pub fn is_writable(self) -> bool {
+        return !self.is_read_only()
+    }
+
+    // `supports(Open)` reports whether any open mode is available. Callers
+    // that already selected options must use this exact admission check.
+    pub fn supports_open(self, options: OpenOptions) -> bool {
+        if !options.is_valid() {
+            return false
+        }
+        if options.read && !self.open_read {
+            return false
+        }
+        if options.needs_write() && !self.open_write {
+            return false
+        }
+        return true
+    }
+
+    pub fn supports(self, operation: FsOperation) -> bool {
+        return match operation {
+            // True when either read or write open is available. Use
+            // `supports_open(options)` to admit a specific access mode.
+            FsOperation.Open => self.open_read || self.open_write,
+            FsOperation.OpenDir => self.open_dir,
+            FsOperation.ReadDir => self.read_dir,
+            FsOperation.Metadata => self.metadata,
+            FsOperation.ReadAt => self.read_at,
+            FsOperation.WriteAt => self.write_at,
+            FsOperation.CreateDir => self.create_dir,
+            FsOperation.RemoveFile => self.remove_file,
+            FsOperation.RemoveDir => self.remove_dir,
+            FsOperation.Rename => self.rename,
+            FsOperation.SyncFile => self.sync_file,
+            FsOperation.SyncDir => self.sync_dir,
+        }
+    }
+}
+
+// Capability handles are backend-defined opaque tokens. The native owning
+// streaming handle is std.fs.File. Tokens never carry a host path:
+// reopening or resolving a path is always an `Fs` operation subject to the
+// same root and race checks.
+pub struct FileToken {
+    token: i64,
+}
+
+impl FileToken {
+    pub fn from_token(token: i64) -> FileToken {
+        return FileToken { token: token }
+    }
+
+    pub fn token(self) -> i64 {
+        return self.token
+    }
+}
+
+pub struct Dir {
+    token: i64,
+}
+
+impl Dir {
+    pub fn from_token(token: i64) -> Dir {
+        return Dir { token: token }
+    }
+
+    pub fn token(self) -> i64 {
+        return self.token
+    }
+}
+
+// Backends build a snapshot here, then transfer its storage with finish().
+@unique
+pub struct ReadDirBuilder {
+    entries: Vec[DirEntry],
+    max_entries: i64,
+}
+
+impl ReadDirBuilder {
+    pub fn create(max_entries: i64) -> Result[ReadDirBuilder, FsError] {
+        if max_entries < 0 {
+            return Err(FsError.InvalidOptions)
+        }
+        let entries = match Vec[DirEntry].try_owned_with_capacity(0) {
+            Some(value) => value,
+            None => { return Err(FsError.LimitExceeded) },
+        }
+        return Ok(ReadDirBuilder { entries: entries, max_entries: max_entries })
+    }
+
+    // A full snapshot or failed allocation leaves the entries unchanged.
+    pub fn try_push(mut self, entry: DirEntry) -> bool {
+        let len = self.entries.len()
+        if len >= self.max_entries || !self.entries.try_reserve(len + 1) {
+            return false
+        }
+        self.entries.push(entry)
+        return true
+    }
+
+    pub fn finish(move self) -> ReadDir {
+        let ReadDirBuilder { entries: entries,..} = move self
+        return ReadDir { entries: entries, cursor: 0, closed: false }
+    }
+
+    pub fn destroy(move self) -> void {
+        self.entries.destroy()
+    }
+}
+
+// A bounded directory snapshot. Backends reject snapshots over `max_entries`
+// with `LimitExceeded`; tests and deterministic backends may return entries in
+// any stable order.
+@unique
+pub struct ReadDir {
+    entries: Vec[DirEntry],
+    cursor: i64,
+    closed: bool,
+}
+
+impl ReadDir {
+    pub fn next(mut self) -> Result[Option[DirEntry], FsError] {
+        if self.closed {
+            return Err(FsError.Closed)
+        }
+        if self.cursor >= self.entries.len() {
+            return Ok(None)
+        }
+        let entry = match self.entries.get(self.cursor) {
+            Some(value) => value,
+            None => { return Ok(None) },
+        }
+        self.cursor += 1
+        return Ok(Some(entry))
+    }
+
+    pub fn remaining(self) -> i64 {
+        if self.closed {
+            return 0
+        }
+        return self.entries.len() - self.cursor
+    }
+
+    // Idempotent. After close, `next` returns `FsError.Closed`.
+    pub fn close(mut self) -> Result[void, FsError] {
+        if self.closed {
+            return Ok(void)
+        }
+        self.closed = true
+        let entries = self.entries
+        entries.destroy()
+        return Ok(void)
+    }
+
+    pub fn destroy(move self) -> void {
+        let ReadDir { entries: entries, closed: closed,..} = move self
+        if !closed {
+            entries.destroy()
+        }
+    }
+}
+
+pub trait Fs {
+    fn capabilities(self) -> FsCapabilities
+
+    // Both open operations are rooted at the backend root. The backend must
+    // reject absolute paths, parent components, symlink escapes, mount
+    // crossings, and component-swap races while walking the path. A lexical
+    // check before a separate open is not sufficient.
+    fn open(self, path: PathView, options: OpenOptions) -> Result[FileToken, FsError]
+    fn open_dir(self, path: PathView) -> Result[Dir, FsError]
+
+    // `max_entries` bounds the snapshot. The returned iterator owns its
+    // entries. Closing releases the snapshot; destroy consumes the iterator.
+    fn read_dir(self, dir: Dir, max_entries: i64) -> Result[ReadDir, FsError]
+
+    // Metadata follows symlinks only when requested and only when the backend
+    // can do so without escaping the root.
+    fn metadata(self, path: PathView, follow_symlinks: bool) -> Result[Metadata, FsError]
+
+    fn create_dir(self, path: PathView) -> Result[void, FsError]
+    fn remove_file(self, path: PathView) -> Result[void, FsError]
+    fn remove_dir(self, path: PathView) -> Result[void, FsError]
+    fn rename(self, from: PathView, to: PathView) -> Result[void, FsError]
+
+    // Offset-based I/O. Access rights are captured when the file is opened.
+    // `read_at` requires read access, `write_at` requires write access, and a
+    // closed handle fails with `Closed`. `read_at` starts at `offset`, never
+    // changes a cursor, and reads at most `max_bytes` into a newly owned
+    // buffer. `write_at` writes all bytes at `offset` and returns the byte
+    // count.
+    fn read_at(self, file: FileToken, offset: u64, max_bytes: i64) -> Result[ByteBuffer, FsError]
+    fn write_at(self, file: FileToken, offset: u64, data: ByteBuffer) -> Result[i64, FsError]
+
+    fn sync_file(self, file: FileToken) -> Result[void, FsError]
+    fn sync_dir(self, dir: Dir) -> Result[void, FsError]
+    fn close_file(self, file: FileToken) -> Result[void, FsError]
+    fn close_dir(self, dir: Dir) -> Result[void, FsError]
+}

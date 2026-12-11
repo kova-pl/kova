@@ -23,9 +23,9 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 SUITE = ROOT / "benchmarks/cross_lang"
 SERVER_SOURCES = (
-    SUITE / "b3_http_api/native.keel",
-    SUITE / "b3_http_api/api.keel",
-    SUITE / "order/order.keel",
+    SUITE / "b3_http_api/native.kova",
+    SUITE / "b3_http_api/api.kova",
+    SUITE / "order/order.kova",
 )
 RUNTIME_FLAGS = {
     "KEEL_CORO_MODE", "KEEL_STACK_RECLAIM_WATERMARK",
@@ -108,7 +108,7 @@ def build_servers(kova, work, env, workers):
     for mode in dict.fromkeys(mode for mode, _ in PROFILES.values()):
         binary = work / ("server-" + mode)
         subprocess.run(
-            [kova, "build", work / "native.keel", "-O3", f"--coro-mode={mode}", "-o", binary],
+            [kova, "build", work / "native.kova", "-O3", f"--coro-mode={mode}", "-o", binary],
             cwd=work, env=env, check=True, timeout=180, stdout=sys.stderr,
         )
         binaries[mode] = binary

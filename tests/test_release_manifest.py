@@ -17,12 +17,12 @@ TARGETS = {
     "windows-x86_64": ("zip", "x86_64-pc-windows-msvc"),
 }
 SHARED_CORE_MODULES = (
-    "core/obs/event_ring.keel",
-    "core/obs/events.keel",
-    "core/obs/incident_sink.keel",
-    "core/obs/ledger.keel",
-    "core/obs/log_anchor.keel",
-    "core/obs/log_export.keel",
+    "core/obs/event_ring.kova",
+    "core/obs/events.kova",
+    "core/obs/incident_sink.kova",
+    "core/obs/ledger.kova",
+    "core/obs/log_anchor.kova",
+    "core/obs/log_export.kova",
 )
 
 
@@ -46,13 +46,13 @@ def write_archive(directory, version, target, *, missing=(), extra=None, non_exe
         f"{root}/bin/kova-obsd{suffix}": companion,
         f"{root}/lib/libkeel_rt.a": b"runtime",
         f"{root}/lib/libkeel_crypto_rt.a": b"crypto",
-        f"{root}/std/sync/sync.keel": b"package std.sync\n",
+        f"{root}/std/sync/sync.kova": b"package std.sync\n",
         f"{root}/include/keel/runtime_sdk.h": b"#pragma once\n",
         f"{root}/README.md": b"Kova\n",
         f"{root}/LICENSE": b"license\n",
     }
     files.update({
-        f"{root}/{module}": f"package {module.removesuffix('.keel').replace('/', '.')}\n".encode()
+        f"{root}/{module}": f"package {module.removesuffix('.kova').replace('/', '.')}\n".encode()
         for module in SHARED_CORE_MODULES
     })
     files.update({name.format(root=root): payload for name, payload in (extra or {}).items()})
@@ -339,7 +339,7 @@ class ManifestTests(unittest.TestCase):
     def test_archives_missing_shared_core_obs_sources_are_rejected(self):
         for missing in (
             tuple("{root}/" + module for module in SHARED_CORE_MODULES),
-            ("{root}/core/obs/ledger.keel",),
+            ("{root}/core/obs/ledger.kova",),
         ):
             with self.subTest(missing=missing):
                 self.reset(missing=missing)
@@ -519,8 +519,8 @@ class LayoutTests(unittest.TestCase):
             shutil.copy2(ROOT / "scripts/package_release.sh", root / "scripts/package_release.sh")
             (root / "LICENSE").write_text("MIT\n", encoding="utf-8")
             (root / "README.md").write_text("Kova\n", encoding="utf-8")
-            (root / "std/sync/sync.keel").write_text("package std.sync\n", encoding="utf-8")
-            (root / "core/obs/ledger.keel").write_text("package core.obs.ledger\n", encoding="utf-8")
+            (root / "std/sync/sync.kova").write_text("package std.sync\n", encoding="utf-8")
+            (root / "core/obs/ledger.kova").write_text("package core.obs.ledger\n", encoding="utf-8")
             (root / "runtime/abi/include/keel/runtime_sdk.h").write_text("#pragma once\n", encoding="utf-8")
             (root / "editors/vscode/test_lsp_stdio.mjs").write_text("process.exit(0);\n", encoding="utf-8")
             build = root / "build"
@@ -549,7 +549,7 @@ class LayoutTests(unittest.TestCase):
                 '    realpath(argv[0], exe);\n'
                 '    char *slash = strrchr(exe, \'/\'); if (slash) *slash = 0;\n'
                 '    slash = strrchr(exe, \'/\'); if (slash) *slash = 0;\n'
-                r'    printf("{\"schema_version\":1,\"diagnostics\":[],\"files\":[{\"path\":\"%s/std/sync/sync.keel\"},{\"path\":\"%s/core/obs/ledger.keel\"}]}\n", exe, exe);' + "\n"
+                r'    printf("{\"schema_version\":1,\"diagnostics\":[],\"files\":[{\"path\":\"%s/std/sync/sync.kova\"},{\"path\":\"%s/core/obs/ledger.kova\"}]}\n", exe, exe);' + "\n"
                 '    return 0;\n'
                 '  }\n'
                 '  return kova_debug_marker_fn(0) - 42;\n'
@@ -585,7 +585,7 @@ class LayoutTests(unittest.TestCase):
             debug_tars = list(dist.glob("kova-v0.4.4-*-debug.tar.gz"))
             self.assertEqual(len(main_tars), 1)
             with tarfile.open(main_tars[0], "r:gz") as archive:
-                self.assertIn(f"{main_tars[0].name.removesuffix('.tar.gz')}/core/obs/ledger.keel", archive.getnames())
+                self.assertIn(f"{main_tars[0].name.removesuffix('.tar.gz')}/core/obs/ledger.kova", archive.getnames())
             if os.uname().sysname == "Linux":
                 self.assertEqual(len(debug_tars), 1)
                 sums = (dist / "SHA256SUMS.txt").read_text(encoding="utf-8")

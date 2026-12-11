@@ -22,7 +22,7 @@ def main():
                            KEEL_LOCAL_CACHE_DIR=str(work / "local-cache"))
         for name, target in (("host", None), ("module.wasm", "wasm32-unknown-unknown")):
             output = work / (name + (".exe" if os.name == "nt" and target is None else ""))
-            command = [str(compiler), "build", str(suite / "smoke.keel"), "--release", "-o", str(output)]
+            command = [str(compiler), "build", str(suite / "smoke.kova"), "--release", "-o", str(output)]
             if target:
                 command.append("--target=" + target)
             subprocess.run(command, cwd=work, env=environment, check=True, timeout=120)

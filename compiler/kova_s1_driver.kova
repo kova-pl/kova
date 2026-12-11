@@ -1,0 +1,649 @@
+package kova_stage1
+
+import host_codegen_driver
+import host_codegen_backend
+import direct_aarch64.{DIRECT_AARCH64_LINUX, direct_aarch64_linux_target, direct_aarch64_object}
+import direct_x86_64.dir_lower.{
+    DIRECT_X86_64_LINUX, DIRECT_X86_64_WINDOWS, direct_x86_64_linux_target,
+    direct_x86_64_windows_target, direct_x86_64_object_for_target,
+}
+import direct_wasm32.{direct_wasm32_object}
+import host_codegen_cache
+import llvm_ir_lower.{LilBackendOptions, LilBackend, LilInspectOptions, lil_backend_destroy, lil_backend_emit_native_object, lil_backend_inspect_kir_target, lil_backend_last_timing_us, lil_backend_link_native_object, lil_backend_link_wasm_kir_ex}
+import llvm_lower_cgu
+import target_abi.{lil_c_native_data_layout}
+import host_project_build
+import host_obs_cli
+import host_hotpatch_uds
+import host_driver_tools
+import host_test_runner.{
+    TEST_IMAGE_ROOT_ENV, TEST_BATCH_AGGREGATE_ENV, TestBatchDecision, TestBatchPlan, TestBatchStaging,
+    host_test_batch_probe, host_test_batch_plan, host_test_cached_image, host_test_image_path,
+    host_test_ensure_parent, host_test_host_enabled, host_test_record_image, host_test_stage_batch,
+}
+
+import host_platform_services
+
+import host_frontend_cache
+import host_noop_fastpath.{host_noop_build}
+
+import runtime_abi
+import state
+import lexer
+import loader
+import parser
+import patterns
+import annotation_effects
+import templates
+import comptime_vm
+import annotation_recipes
+import derive_json
+import wire_shape
+import inspect_wire
+import annotation_schema
+import aggregates
+import process
+import bmeta
+import value_equality
+import native_cleanup
+import native_evidence
+import stack_storage
+import native_isolate
+import native_select
+import const_generics
+import dyn_traits
+import sema_json
+import analysis_export
+import syntax
+import fmt_layout
+import kir_verify
+import kir_verify_borrow
+import driver_main
+import driver_cli
+import driver_check
+import driver_fmt_lint
+import driver_c_bindgen
+import driver_effect_reports
+import driver_lsp
+import driver_lsp_semantic
+import driver_stdio
+import std.bytes.{Bytes}
+import build_engine
+import build_fetch
+import std.collections.{Vec}
+import std.mem.{ArenaMgr}
+import std.text.{find_byte_offset, split_vec}
+import kova_s1_frontend
+import kova_s1_codegen
+
+fn stage1_compiler_options(frontend: Option[HfcScope], plan: DriverCommandPlan) -> CliOptions {
+    let mut opts = default_cli_options(plan.args_start)
+    opts.frontend = frontend
+    if !plan.inputs.is_empty() { opts.input = plan.inputs.index_get(0) }
+    if plan.output_specified { opts.output = plan.output }
+    opts.depfile_path = driver_option(plan, "--emit-depfile") ?? { "" }
+    opts.kir_path = driver_option(plan, "--emit-kir") ?? { "" }
+    opts.analysis_path = driver_option(plan, "--emit-analysis") ?? { "" }
+    opts.analysis_filter = driver_option(plan, "--analysis-filter") ?? { "" }
+    opts.object_path = driver_option(plan, "--keep-obj") ?? { "" }
+    opts.header_path = if plan.command == "emit-header" { opts.output } else { driver_option(plan, "--emit-c-header") ?? { "" } }
+    opts.global_cache_dir = driver_option(plan, "--global-cache-dir") ?? { "" }
+    if let Some(mut scope) = frontend {
+        scope.cache_override = opts.global_cache_dir
+        opts.frontend = Some(scope)
+    }
+    opts.graph = driver_option(plan, "--emit-mgr-graph") ?? { "" }
+    opts.target = driver_option(plan, "--target") ?? { "" }
+    opts.backend = driver_option(plan, "--backend") ?? { "llvm" }
+    opts.wasm_bridge_full = driver_option(plan, "--wasm-bridge") == Some("full")
+    opts.libc_mode = driver_option(plan, "--libc") ?? ""
+    opts.workspace = HpbWorkspaceScope { libc_mode: opts.libc_mode, all: driver_has_option(plan, "--workspace"),
+        packages: driver_option_lines(plan, "-p") + driver_option_lines(plan, "--package") }
+    opts.wasm_chunks = driver_option(plan, "--wasm-chunks") ?? { "single" }
+    opts.wasm_debug = driver_has_option(plan, "--wasm-debug")
+    opts.wasm_trace = driver_has_option(plan, "--wasm-trace")
+    opts.wasm_split_plan = driver_option(plan, "--wasm-split-plan") ?? { "" }
+    opts.apply_plan = driver_has_option(plan, "--apply-plan")
+    opts.dry_run = driver_has_option(plan, "--dry-run")
+    opts.wasm_static_manifest = driver_option(plan, "--wasm-static-manifest") ?? { "" }
+    opts.wasm_base_url = driver_option(plan, "--wasm-base-url") ?? { "" }
+    opts.obs_anchors = driver_option(plan, "--obs-anchors") ?? { "" }
+    opts.verify_perf_lock = driver_has_option(plan, "--verify-perf-lock")
+    opts.probe = driver_option(plan, "--probe") ?? { "" }
+    for option in plan.options {
+        if option.name == "-D" { buf_push_str(opts.definitions, option.value + "\n") }
+        if option.name == "--link-lib" { buf_push_str(opts.libraries, option.value + "\n") }
+    }
+    opts.opt_level = plan.opt_level
+    opts.coro_mode = driver_option(plan, "--coro-mode") ?? { "auto" }
+    opts.release_symbols = driver_option(plan, "--release-symbols") ?? { "" }
+    opts.sanitize_mem = driver_has_option(plan, "--sanitize")
+    opts.sanitize_quarantine = driver_option(plan, "--sanitize") == Some("mem,quarantine")
+    opts.test_sim = driver_has_option(plan, "--sim")
+    opts.test_seed = driver_option(plan, "--seed") ?? { "" }
+    opts.test_shrink = driver_has_option(plan, "--shrink")
+    opts.track_alloc = driver_option(plan, "--track-alloc") ?? { "" }
+    opts.emit_obj = driver_has_option(plan, "--emit-obj")
+    opts.export_only = driver_has_option(plan, "--export-only")
+    opts.emit_bmeta = driver_has_option(plan, "--emit-bmeta")
+    opts.emit_llvm = driver_has_option(plan, "--emit-llvm")
+    opts.emit_sema_json = driver_has_option(plan, "--emit-sema-json")
+    opts.json_diagnostics = plan.json_diagnostics
+    opts.warn_serial_suspend = driver_has_option(plan, "--warn-serial-suspend")
+    opts.timings_chrome = driver_option(plan, "--timings-chrome") ?? { "" }
+    opts.timings = driver_has_option(plan, "--timings") || driver_has_option(plan, "--time-report") || opts.timings_chrome != ""
+    opts.timings_json = plan.command == "build" && driver_has_option(plan, "--json")
+    opts.verify_llvm = driver_has_option(plan, "--verify-llvm")
+    opts.syntax_only = plan.syntax_only
+    opts.dump_ast = driver_has_option(plan, "--dump-ast")
+    opts.dump_ir = driver_has_option(plan, "--dump-ir")
+    opts.self_link = driver_has_option(plan, "--self-link")
+    opts.hotpatch_socket = driver_option(plan, "--hotpatch-sock") ?? { "" }
+    opts.hotpatch = driver_has_option(plan, "--hotpatch") || opts.hotpatch_socket != ""
+    opts.system_libs = driver_has_option(plan, "--system-libs")
+    opts.shared = driver_has_option(plan, "--shared")
+    opts.eject = driver_has_option(plan, "--eject-build")
+    opts.help = plan.action == "help"
+    return opts
+}
+
+fn stage1_format_source(path: String, content: String) -> String {
+    return fmt_format_source(content)
+}
+
+fn stage1_format_available() -> i64 {
+    return 1
+}
+
+fn stage1_dispatch_compiler(frontend: Option[HfcScope], plan: DriverCommandPlan) -> i64 {
+    if plan.command == "build" || plan.command == "run" || plan.command == "test" {
+        let _configured = lil_configured_cgus() catch message {
+            let _written = stage1_stderr("error: " + message + "\n")
+            return 2
+        }
+    }
+    if plan.command == "check" {
+        if driver_has_option(plan, "--watch") || driver_has_option(plan, "--watch-once") ||
+            driver_has_option(plan, "--watch-cycles") || driver_has_option(plan, "--all-targets") || plan.inputs.len() > 1 {
+            return stage1_check_report(frontend, plan)
+        }
+        if plan.inputs.len() == 1 && driver_check_is_collection(plan.inputs.index_get(0)) { return stage1_check_report(frontend, plan) }
+    }
+    if plan.command == "test" && driver_has_option(plan, "--json") && !driver_has_option(plan, "--probe") {
+        return stage1_special(frontend, plan)
+    }
+    let opts = stage1_compiler_options(frontend, plan)
+    defer { unsafe { keel_buf_free(opts.definitions); keel_buf_free(opts.libraries) } }
+    if stage1_verify_lowering(opts, plan.command == "test") {
+        return stage1_compile_command(plan.command, opts)
+    }
+    return host_noop_build(opts.frontend, plan, |active: Option[HfcScope]| {
+        let mut options = opts
+        options.frontend = active
+        return stage1_compile_command(plan.command, options)
+    })
+}
+
+fn stage1_compile_command(command: String, mut opts: CliOptions) -> i64 {
+    let report = host_begin_build_timings()
+    defer host_close_build_timings(report)
+    opts.build_timings = Some(report)
+    opts.backend_cache = Some(hcc_cache_services(opts.frontend))
+    return stage1_compile_command_with_timings(command, opts, report)
+}
+
+fn stage1_compile_command_with_timings(command: String, mut opts: CliOptions, report: HostBuildTimings) -> i64 {
+    if command == "build" && direct_aarch64_linux_target(opts.target) && (opts.emit_obj || opts.backend == "direct") {
+        opts.target = DIRECT_AARCH64_LINUX
+        opts.emit_obj = true
+    } else if opts.emit_obj && (opts.backend == "direct" || opts.backend == "direct-strict") && opts.target == "" &&
+        (host_arch() == "aarch64" || host_arch() == "arm64") {
+        opts.target = DIRECT_AARCH64_LINUX
+    } else if opts.emit_obj && (opts.backend == "direct" || opts.backend == "direct-strict") &&
+        (direct_x86_64_linux_target(opts.target) ||
+         (opts.target == "" && host_os() == "linux" && host_arch() == "x86_64")) {
+        opts.target = DIRECT_X86_64_LINUX
+    } else if opts.emit_obj && (opts.backend == "direct" || opts.backend == "direct-strict") &&
+        (direct_x86_64_windows_target(opts.target) ||
+         (opts.target == "" && host_os() == "windows" && host_arch() == "x86_64")) {
+        opts.target = DIRECT_X86_64_WINDOWS
+    } else if opts.target != "" && !wasm_target(opts.target) && !stage1_native_ir_check(command, opts) {
+        if unsafe { keel_llvm_bridge_is_host_target(opts.target) } == 0 {
+            cli_error("unsupported target '" + opts.target + "'. Use the host or a supported WebAssembly target")
+            return 2
+        }
+        // Object emission needs the requested ABI triple, including musl.
+        if !opts.emit_obj { opts.target = "" }
+    }
+    if opts.export_only && (!opts.emit_obj || opts.backend != "llvm") {
+        cli_error("--export-only requires LLVM native object emission (--emit-obj)")
+        return DRIVER_USAGE
+    }
+    if opts.emit_obj && opts.hotpatch_socket != "" {
+        cli_error("--hotpatch-sock requires a native executable build")
+        return DRIVER_USAGE
+    }
+    if opts.emit_obj && (wasm_target(opts.target) || opts.shared || opts.self_link || opts.eject ||
+        opts.object_path != "" || opts.header_path != "" || opts.verify_perf_lock || opts.obs_anchors != "") {
+        cli_error("object emission requires a native build without link or header outputs")
+        return DRIVER_USAGE
+    }
+    if opts.emit_sema_json { unsafe { keel_rt_set_env("KEEL_KIR_LOCS", "1") } }
+    let mut timings: i64 = 0
+    if opts.timings {
+        timings = timings_new()
+    }
+    let project = stage1_open_project(opts.frontend, opts.input, command, opts.target,
+        flag(opts.system_libs), flag(opts.eject), flag(opts.help), buf_as_str(opts.definitions), opts.workspace) catch error {
+        if opts.help { return 0 }
+        if opts.emit_sema_json || opts.json_diagnostics {
+            let st: CompilerState = st_new(false)
+            write_state_cell(st.structured_output, 1)
+            write_state_cell(st.json_diagnostics, 1)
+            save_error(st, "E0151", opts.input, 1, 1, 0, error)
+            if opts.emit_sema_json {
+                println(semantic_snapshot(st, false))
+            } else {
+                println(diagnostic_json(st, opts.input))
+            }
+        } else {
+            cli_error(error)
+        }
+        return 1
+    }
+    if timings != 0 { timing_mark(opts.build_timings, timings, 1) }
+    defer host_close_project(project)
+    let count = host_project_input_count(project)
+    if opts.depfile_path != "" && count != 1 && !opts.help {
+        cli_error("--emit-depfile requires one build input")
+        return DRIVER_USAGE
+    }
+    if opts.emit_obj && count != 1 {
+        cli_error("object emission requires one build input")
+        return DRIVER_USAGE
+    }
+    let mut codegen_project = 0
+    defer { unsafe { hcd_project_close(codegen_project) } }
+    if opts.wasm_split_plan != "" {
+        let input = if count == 1 { host_project_input(project, 0) } else { "" }
+        codegen_project = stage1_codegen_project(project)
+        if codegen_project == 0 { return 1 }
+        let status = unsafe { hcd_prepare_wasm_split(hcb_hooks(opts.frontend), codegen_project, input, project,
+            opts.wasm_split_plan, opts.target, flag(opts.apply_plan), flag(opts.dry_run)) }
+        if status != 0 { return if status < 0 { 0 } else { status } }
+    }
+    if str_eq(command, "test") && count > 1 && host_test_host_enabled() && host_test_batch_options_ok(opts) {
+        let batch_paths = host_test_batch_inputs(project, count)
+        let batch_sources = host_test_batch_sources(project, count)
+        let plan = host_test_batch_plan(batch_paths, batch_sources)
+        let mut batched = -1
+        if plan.eligible {
+            let decision = host_test_batch_probe(count)
+            batched = if decision.use_batch {
+                host_test_execute_aggregate(opts, project, plan, batch_paths, batch_sources)
+            } else { -1 }
+        }
+        batch_paths.destroy()
+        batch_sources.destroy()
+        if batched >= 0 {
+            if timings != 0 {
+                let now: i64 = unsafe { keel_monotonic_now_ns() }
+                ivec_set(timings, 10, (now - ivec_get(timings, 11)) / 1000)
+                print_timings(opts.frontend, timings, opts.json_diagnostics)
+            }
+            unsafe { host_frontend_end(opts.frontend) }
+            return batched
+        }
+    }
+    let depfile_targets = Vec[String].new()
+    defer depfile_targets.destroy()
+    opts.wasm_split_project = codegen_project
+    opts.depfile_targets = Some(depfile_targets)
+    let build_options = opts
+    let mut result = build_engine_execute_project(count, opts.analysis_path != "",
+        |index: i64| { return compile_target(command, build_options, project, index, timings) }, stage1_stderr)
+    let depfile_sources = if opts.depfile_path == "" { Vec[String].new() } else { host_loaded_sources(project) }
+    defer depfile_sources.destroy()
+    if timings != 0 {
+        let now: i64 = unsafe { keel_monotonic_now_ns() }
+        ivec_set(timings, 10, (now - ivec_get(timings, 11)) / 1000)
+        if str_eq(command, "build") {
+            let format: i64 = if opts.timings_json { 2 } else if opts.json_diagnostics { 0 } else { 1 }
+            let timing_status: i64 = host_finish_build_timings(report, opts.timings_chrome, format,
+                ivec_get(timings, 10), false, ivec_get(timings, 6), ivec_get(timings, 7), ivec_get(timings, 8),
+                ivec_get(timings, 9), ivec_get(timings, 13), ivec_get(timings, 14))
+            if format == 0 { print_timings(opts.frontend, timings, true) }
+            if result == 0 { result = timing_status }
+        } else { print_timings(opts.frontend, timings, opts.json_diagnostics) }
+    }
+    if result == 0 && opts.depfile_path != "" {
+        if depfile_targets.len() == 0 {
+            cli_error("cannot determine depfile target")
+            result = DRIVER_USAGE
+        } else if !hcd_write_depfile(opts.depfile_path, depfile_targets.index_get(0), depfile_sources) {
+            cli_error("cannot write depfile `" + opts.depfile_path + "`")
+            result = DRIVER_USAGE
+        }
+    }
+    unsafe { host_frontend_end(opts.frontend) }
+    return result
+}
+
+fn host_test_batch_inputs(project: i64, count: i64) -> Vec[String] {
+    let paths = Vec[String].new()
+    let mut index = 0
+    while index < count {
+        let path = host_project_input(project, index)
+        if str_eq(path, "") { return paths }
+        paths.push(path)
+        index += 1
+    }
+    return paths
+}
+
+fn host_test_batch_sources(project: i64, count: i64) -> Vec[String] {
+    let sources = Vec[String].new()
+    let mut index = 0
+    while index < count {
+        let path = host_project_input(project, index)
+        let source = unsafe { keel_read_file(path) }
+        if str_eq(source, "") { return sources }
+        sources.push(source)
+        index += 1
+    }
+    return sources
+}
+
+fn host_test_batch_options_ok(opts: CliOptions) -> bool {
+    if opts.warn_serial_suspend { return false }
+    return str_eq(opts.backend, "llvm") && str_eq(opts.target, "") && str_eq(opts.probe, "") && str_eq(opts.kir_path, "") &&
+        str_eq(opts.object_path, "") && str_eq(opts.header_path, "") && str_eq(opts.analysis_path, "") && str_eq(opts.depfile_path, "") &&
+        str_eq(opts.analysis_filter, "") && str_eq(opts.graph, "") && str_eq(opts.wasm_split_plan, "") &&
+        str_eq(opts.wasm_static_manifest, "") && str_eq(opts.wasm_base_url, "") &&
+        str_eq(opts.obs_anchors, "") && str_eq(opts.wasm_chunks, "single") &&
+        !opts.emit_llvm && !opts.dump_ir && !opts.dump_ast && !opts.emit_bmeta && !opts.emit_sema_json &&
+        !opts.syntax_only && !opts.wasm_debug && !opts.wasm_trace && !opts.verify_perf_lock &&
+        !opts.shared && !opts.eject && !opts.help
+}
+
+fn host_test_batch_variant(opts: CliOptions, libc: String) -> String {
+    return "opt=" + i64_text(opts.opt_level) + "\ncoro=" + opts.coro_mode +
+        "\nsystem=" + i64_text(flag(opts.system_libs)) + "\nverify=" + i64_text(flag(opts.verify_llvm)) +
+        "\nsanitize=" + i64_text(flag(opts.sanitize_mem)) + "\nquarantine=" + i64_text(flag(opts.sanitize_quarantine)) +
+        "\nlibc=" + libc + "\ndefinitions=" + buf_as_str(opts.definitions) + "\nlibraries=" + buf_as_str(opts.libraries)
+}
+
+fn host_test_batch_opt_flag(level: i64) -> String {
+    if level == 2 { return "-O2" }
+    if level == 3 { return "-O3" }
+    if level == 4 { return "-Os" }
+    if level == 5 { return "-Oz" }
+    return "-O0"
+}
+
+// Return a status only after the aggregate image ran to completion. Negative
+// values mean the aggregate path was unavailable, so the caller keeps the
+// existing per-input execution and reporting path.
+
+fn host_test_execute_aggregate(opts: CliOptions, project: i64, plan: TestBatchPlan,
+    paths: Vec[String], sources: Vec[String]) -> i64 {
+    let staged = host_test_stage_batch(host_project_cache_dir(project), paths, plan, sources, host_project_modern(project)) catch {
+        return -1
+    }
+    let libc = opts.libc_mode
+    let variant = host_test_batch_variant(opts, libc)
+    let cached = host_test_cached_image(staged.root, staged.aggregate_path, variant)
+    if cached != "" {
+        let status = unsafe { host_run_test(cached, host_project_cwd(project), flag(opts.test_sim),
+            opts.test_seed, flag(opts.test_shrink), opts.track_alloc, flag(opts.sanitize_quarantine), None) }
+        return if status >= 0 { status } else { -1 }
+    }
+    let image = host_test_image_path(staged.root)
+    let image_parent = path_dirname(image)
+    host_test_ensure_parent(image_parent) catch { return -1 }
+    let saved = Vec[DriverSavedEnv].new()
+    defer driver_env_restore(saved)
+    driver_env_set(saved, TEST_IMAGE_ROOT_ENV, image) catch { return -1 }
+    driver_env_set(saved, TEST_BATCH_AGGREGATE_ENV, "1") catch { return -1 }
+    let executable = unsafe { keel_rt_host_executable() }
+    if str_eq(executable, "") { return -1 }
+    let mut child = Cmd.new(executable) catch { return -1 }
+    child = child.arg("test")
+    child = child.arg(staged.aggregate_path)
+    child = child.arg(host_test_batch_opt_flag(opts.opt_level))
+    if libc != "" { child = child.arg("--libc=" + libc) }
+    if opts.coro_mode != "" { child = child.arg("--coro-mode=" + opts.coro_mode) }
+    if opts.system_libs { child = child.arg("--system-libs") }
+    if opts.verify_llvm { child = child.arg("--verify-llvm") }
+    let definitions = split_vec(buf_as_str(opts.definitions), "\n")
+    defer definitions.destroy()
+    for definition in definitions {
+        if definition != "" { child = child.arg("-D" + definition) }
+    }
+    let libraries = split_vec(buf_as_str(opts.libraries), "\n")
+    defer libraries.destroy()
+    for library in libraries {
+        if library != "" { child = child.arg("--link-lib=" + library) }
+    }
+    if opts.global_cache_dir != "" {
+        child = child.arg("--global-cache-dir")
+        child = child.arg(opts.global_cache_dir)
+    }
+    if opts.test_sim { child = child.arg("--sim") }
+    if opts.test_shrink { child = child.arg("--shrink") }
+    if opts.test_seed != "" { child = child.arg("--seed=" + opts.test_seed) }
+    if opts.track_alloc != "" { child = child.arg("--track-alloc=" + opts.track_alloc) }
+    if opts.sanitize_quarantine { child = child.arg("--sanitize=mem,quarantine") }
+    else if opts.sanitize_mem { child = child.arg("--sanitize=mem") }
+    let result = child.output() catch { return -1 }
+    defer result.destroy()
+    if result.timed_out || result.signaled { return -1 }
+    let error = result.stderr_str() catch { "" }
+    if result.exit_code != 0 { return -1 }
+    let output = result.stdout_str() catch { return -1 }
+    if error != "" && !stage1_stderr(error) { return 2 }
+    if output != "" && !stage1_stdout(output) { return 2 }
+    host_test_record_image(staged.root, staged.aggregate_path, image, variant) catch {}
+    return 0
+}
+
+fn stage1_check_report(frontend: Option[HfcScope], plan: DriverCommandPlan) -> i64 {
+    let opts = stage1_compiler_options(frontend, plan)
+    defer { unsafe { keel_buf_free(opts.definitions); keel_buf_free(opts.libraries) } }
+    if opts.target != "" && !wasm_target(opts.target) && !stage1_native_ir_check("check", opts) &&
+       (unsafe { keel_llvm_bridge_is_host_target(opts.target) }) == 0 {
+        cli_error("unsupported target '" + opts.target + "'. Use the host or a supported WebAssembly target")
+        return DRIVER_USAGE
+    }
+    let sources = driver_check_sources(plan.inputs, driver_has_option(plan, "--all-targets")) catch error {
+        let _written = stage1_stderr("error: " + error + "\n")
+        return DRIVER_USAGE
+    }
+    defer driver_sources_destroy(sources)
+    if opts.analysis_path != "" && sources.files.len() != 1 {
+        cli_error("--emit-analysis requires one checked input")
+        return DRIVER_USAGE
+    }
+    if opts.syntax_only || opts.emit_sema_json || opts.emit_bmeta || opts.emit_llvm || opts.dump_ast ||
+        opts.dump_ir || opts.graph != "" || opts.analysis_path != "" || opts.kir_path != "" || opts.timings ||
+        opts.wasm_chunks == "layered" {
+        let mut result = 0
+        for path in sources.files {
+            let mut target = opts
+            target.input = path
+            let status = stage1_compile_command("check", target)
+            if status != 0 && result != DRIVER_USAGE { result = status }
+        }
+        return result
+    }
+    let analyze = |path: String| { return stage1_check_source(path, opts) }
+    if driver_has_option(plan, "--watch") || driver_has_option(plan, "--watch-once") || driver_has_option(plan, "--watch-cycles") {
+        return driver_check_watch(plan, sources, analyze, stage1_stdout)
+    }
+    let report = driver_check_files(sources.files, analyze)
+    defer driver_check_report_destroy(report)
+    let output = if plan.json_diagnostics { driver_check_json(report) + "\n" } else { driver_check_human(report) }
+    return driver_write(output, stage1_stdout, report.status)
+}
+
+fn stage1_check_source(path: String, opts: CliOptions) -> Result[String, String] {
+    let project = try stage1_open_project(opts.frontend, path, "check", opts.target, flag(opts.system_libs), 0, 0,
+        buf_as_str(opts.definitions), HpbWorkspaceScope {})
+    defer { unsafe { host_close_project(project) } }
+    let arena = ArenaMgr.create(9223372036854775807)
+    defer arena.destroy()
+    let snapshot = Bytes.owned_with_capacity(0) catch { return Err("cannot retain check snapshot") }
+    defer snapshot.destroy()
+    with (mem: arena) {
+        let check = || { return stage1_check_source_snapshot(path, opts, project) }
+        let report = if standard_input_path(path) || opts.verify_llvm {
+            check().0
+        } else {
+            let options = frontend_cache_options_key("check-report", opts, project, path)
+            host_frontend_check(opts.frontend, project, path, options, true, check).report
+        }
+        snapshot.append_str(report) catch { return Err("cannot retain check snapshot") }
+    }
+    let text = snapshot.to_str() catch { return Err("invalid check snapshot") }
+    return Ok(text)
+}
+
+fn stage1_check_source_snapshot(path: String, opts: CliOptions, project: i64) -> (String, bool) {
+    let mut st = st_new(false)
+    if opts.warn_serial_suspend { st.serial_perf = Some(serial_perf()) }
+    st.frontend = opts.frontend
+    configure_annotation_target_triple(st, opts.target)
+    write_state_cell(st.check_only, 1)
+    write_state_cell(st.structured_output, flag(!opts.syntax_only))
+    write_state_cell(st.json_diagnostics, 1)
+    write_state_cell(st.snapshot_schema, 2)
+    write_state_cell(st.emit_lints, flag(!opts.syntax_only))
+    let starts = ivec_new()
+    if load_program(st, path, starts, project) && error_count(st) == 0 {
+        if opts.syntax_only { parse_program_syntax(st, starts, false) }
+        else {
+            let _checked = stage1_compile_check(st, starts, path, opts, 0, false)
+        }
+    }
+    let report = semantic_check_snapshot(st, !opts.syntax_only)
+    return (report, error_count(st) == 0)
+}
+
+fn stage1_open_project(frontend: Option[HfcScope], input: String, command: String, target: String, system_libs: i64,
+    eject: i64, help: i64, definitions: String, scope: HpbWorkspaceScope) -> Result[i64, String] {
+    let compile = |path: String, project: i64, triple: String, testing: i64| {
+        return stage1_build_artifact(frontend, path, project, triple, testing)
+    }
+    return host_resolve_project_with_compiler(input, command, target, system_libs, eject, help,
+        definitions, scope, compile)
+}
+
+fn stage1_fetch(args: Vec[String], out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
+    return build_engine_fetch_cli(args, |project: String, update: bool, offline: bool| {
+        return host_fetch_project(project, FetchOptions { update: update, offline: offline })
+    }, out, err)
+}
+
+fn stage1_special(frontend: Option[HfcScope], plan: DriverCommandPlan) -> i64 {
+    if plan.command == "explain" || plan.command == "diff" {
+        return driver_effect_report(plan)
+    }
+    if plan.command == "cache" {
+        return hac_cache_cli(plan.program_args) catch error { cli_error(error); 2 }
+    }
+    if plan.command == "init" {
+        host_init_project(plan.program_args) catch error { cli_error(error); return 1 }
+        return 0
+    }
+    if plan.command == "inspect" {
+        let path = plan.program_args.get(0) ?? { "" }
+        if path == "ai-context" {
+            return host_inspect_context(plan.program_args, stage1_lint_analysis) catch error { cli_error(error); 2 }
+        }
+        if path == "" { cli_error("inspect requires a source file"); return 2 }
+        if path == "--help" || path == "-h" { println("usage: kova inspect <file.kova>"); return 0 }
+        let snapshot = stage1_analysis_with_flags(path, 0) catch error { cli_error(error); return 1 }
+        println(snapshot)
+        let diagnostics = driver_lint_array(snapshot, "diagnostics")
+        defer diagnostics.destroy()
+        for diagnostic in diagnostics {
+            if driver_lint_text(diagnostic, "severity") == "error" { return 1 }
+        }
+        return 0
+    }
+    if plan.command == "test" {
+        let argv = hps_argv(0)
+        defer argv.destroy()
+        return host_test_report(hps_compiler_path(argv.index_get(0)), argv)
+    }
+    if plan.command == "wasm" || plan.command == "bench" || plan.command == "profile" || plan.command == "debug" {
+        return unsafe { hcd_codegen_tool(hcb_hooks(frontend), keel_argc()) }
+    }
+    cli_error("unsupported command " + plan.command)
+    return DRIVER_USAGE
+}
+
+fn stage1_compile_target(frontend: Option[HfcScope], plan: DriverCommandPlan, project: i64, index: i64) -> i64 {
+    let opts = stage1_compiler_options(frontend, plan)
+    defer { unsafe { keel_buf_free(opts.definitions); keel_buf_free(opts.libraries) } }
+    return compile_target(plan.command, opts, project, index, 0)
+}
+
+fn stage1_analysis(path: String) -> Result[String, String] {
+    return stage1_analysis_with_flags(path, 1)
+}
+
+fn stage1_analysis_with_flags(path: String, flags: i64) -> Result[String, String] {
+    let arena = ArenaMgr.create(9223372036854775807)
+    defer arena.destroy()
+    let snapshot = Bytes.owned_with_capacity(0) catch { return Err("cannot retain semantic snapshot") }
+    defer snapshot.destroy()
+    with (mem: arena) {
+        snapshot.append_str(stage1_analyze_snapshot(path, 0, flags)) catch { return Err("cannot retain semantic snapshot") }
+    }
+    let text = snapshot.to_str() catch { return Err("invalid semantic snapshot") }
+    return Ok(text)
+}
+
+fn stage1_lint_analysis(path: String, source: String) -> Result[String, String] {
+    let disk = try driver_tool_read(path)
+    if disk == source { return stage1_analysis_with_flags(path, 5) }
+    let documents = Vec[LspDocument].new()
+    defer documents.destroy()
+    documents.push(LspDocument { uri: lsp_path_uri(path), version: 0, text: source })
+    let arena = ArenaMgr.create(9223372036854775807)
+    defer arena.destroy()
+    let snapshot = Bytes.owned_with_capacity(0) catch { return Err("cannot retain semantic snapshot") }
+    defer snapshot.destroy()
+    with (mem: arena) {
+        let semantic = lsp_semantic_open(path, documents)
+        defer lsp_semantic_destroy(semantic)
+        snapshot.append_str(stage1_lint_snapshot(semantic.state, path)) catch { return Err("cannot retain semantic snapshot") }
+    }
+    let text = snapshot.to_str() catch { return Err("invalid semantic snapshot") }
+    return Ok(text)
+}
+
+fn stage1_c_interface(path: String) -> Result[DriverCInterface, String] {
+    return Err("C header emission requires a compiler command")
+}
+
+fn stage1_worker_analyze(request: HostAnalysisRequest) -> Result[HostAnalysisResult, String] {
+    let project = try host_open_analysis_project(request.entry, request.project_root, request.target)
+    defer host_close_project(project)
+    let _input = host_project_input(project, 0)
+    let count = svec_len(request.overlay)
+    let mut index = 0
+    while index + 1 < count {
+        host_set_analysis_overlay(project, svec_get(request.overlay, index), svec_get(request.overlay, index + 1))
+        index += 2
+    }
+    let document = Vec[String].new()
+    defer document.destroy()
+    let path = if request.output == "" { request.entry } else { request.output }
+    let sink = |text: String| -> i64 { document.push(text); return 0 }
+    let diagnostics = stage1_frontend(|_frontend: HfcScope| {
+        return stage1_check_analysis_with_sink(request.entry, project, request.target, request.filter, path, Some(sink))
+    })
+    return Ok(HostAnalysisResult { document: document.get(0) ?? { "" }, diagnostics: diagnostics })
+}

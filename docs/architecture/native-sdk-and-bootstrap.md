@@ -143,7 +143,7 @@ Changing only `runtime/native/` must not rebuild Stage 1 or the bridge.
 ## Kova test discovery
 
 `scripts/discover_kova_tests.py` supplements hand-maintained `add_test()`
-entries for pure-Kova suites. It discovers `.keel` files that contain a `@test`
+entries for pure-Kova suites. It discovers `.kova` files that contain a `@test`
 declaration under `tests/conformance`, `tests/std_compress`,
 `tests/std_units`, `tests/dev_cache`, `tests/compiler_opt`, `tests/rfc0018`,
 `tests/workspace` and `tests/mcp` by default.
@@ -155,7 +155,7 @@ Commands:
 python3 scripts/discover_kova_tests.py --list
 python3 scripts/discover_kova_tests.py --check
 python3 scripts/discover_kova_tests.py --compiler build/kova --parallel 8
-python3 scripts/discover_kova_tests.py --filter 'tests/std_*/*.keel' --json
+python3 scripts/discover_kova_tests.py --filter 'tests/std_*/*.kova' --json
 ```
 
 `--check` validates suite metadata without launching a compiler. Normal runs

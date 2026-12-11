@@ -39,7 +39,7 @@ audit note. The inventory is exact for this commit:
 | **`std/` + `x/`** | **56** | **226** | **88,345** |
 
 The 54 `std/` packages comprise 53 directories plus the legacy root module
-`std/std_test.keel`. Non-Keel assets under `std/` are not part of the Keel
+`std/std_test.kova`. Non-Keel assets under `std/` are not part of the Keel
 package graph: 20 README/contract/attribute files, two Unicode generator
 scripts, six `std.wasm` loader `.mjs` files, and three `std.web` `.mjs` files
 (36 non-Keel files total). `x/` contains exactly `x.toml` and `x.yaml`, one
@@ -135,7 +135,7 @@ is in the 21-package transitive closure.
 | `std.cache` | 5 / 1,063 | `std.collections`, `std.internal`, `std.json`, `std.sync`, `std.task` | `kova-pl/extras` | Optional; no compiler cost | S3-FIFO is a service utility. It must lose the opaque import and direct runtime bindings before extraction. |
 | `std.compress` | 23 / 13,368 | `std.bytes`, `std.collections`, `std.encoding`, `std.fmt`, `std.io`, `std.mem`, `std.text` | `kova-pl/data` | Optional; one compiler file imports `types` + `lz4` | The #334 leaf import already decouples compiler symbols. Keep a minimal LZ4 block codec in core or move it to a compiler-internal module before the full codec suite leaves. |
 | `std.extract` | 1 / 116 | — | `kova-pl/data` | Optional; no compiler cost | Bitpack readers are specialized data decoding. Pure Kova, no compiler callers. |
-| `std.http` | 22 / 4,967 | `std.bytes`, `std.collections`, `std.encoding`, `std.fmt`, `std.internal`, `std.mem`, `std.net`, `std.resilience`, `std.sync`, `std.task`, `std.text`, `std.tls` | `kova-pl/net` | Optional; no compiler cost | HTTP/WebSocket is a protocol layer, not a bootstrap primitive. `server.keel` has direct opaque debt; `wire.keel` uses the type implicitly through its sibling and needs an explicit-import cleanup. |
+| `std.http` | 22 / 4,967 | `std.bytes`, `std.collections`, `std.encoding`, `std.fmt`, `std.internal`, `std.mem`, `std.net`, `std.resilience`, `std.sync`, `std.task`, `std.text`, `std.tls` | `kova-pl/net` | Optional; no compiler cost | HTTP/WebSocket is a protocol layer, not a bootstrap primitive. `server.kova` has direct opaque debt; `wire.kova` uses the type implicitly through its sibling and needs an explicit-import cleanup. |
 | `std.regex` | 3 / 865 | `std.collections`, `std.internal` | `kova-pl/text` | Optional; no compiler cost | Regex engines are text-domain features. Remove it from the Wasm base list; schema keeps the dependency until its own extraction. |
 | `std.resilience` | 1 / 201 | `std.cache`, `std.task` | `kova-pl/extras` | Optional; no compiler cost | Token buckets and retry policy are service middleware. Extract after cache; HTTP currently imports it. |
 | `std.semver` | 4 / 811 | — | `kova-pl/extras` | Optional; no compiler cost | Version/range policy is package-manager ecosystem logic, not the compiler language core. Replace private `extern "C"` decls with core public imports during extraction. |
@@ -157,7 +157,7 @@ is in the 21-package transitive closure.
 
 Core is 32 top-level packages and 113 Keel files. R09 is 8 packages and 24
 files (22 under `std/`, 2 under `x/`). R10 is 11 packages and 70 files.
-Optional SDK is 5 packages and 19 files (including the root `std_test.keel`;
+Optional SDK is 5 packages and 19 files (including the root `std_test.kova`;
 `std.wasm` and `std.web` have no Keel files). The classification total is 56
 packages and 226 Keel files, exactly matching the live tree. The migration
 target is to remove 24 packages and 113 Keel files from the bootstrap-bound
@@ -208,7 +208,7 @@ an explicit baseline allowlist, not an endorsement of the dependency.
 
 There are 16 direct import sites in the live tree, all in `std/`; the manifest
 records the exact file paths and zero others. The extraction-sensitive sites
-are `std.cache/cache.keel` and `std.http/server.keel`. `std.http/wire.keel`
+are `std.cache/cache.kova` and `std.http/server.kova`. `std.http/wire.kova`
 uses `OpaqueHandle` through sibling visibility without a direct import; it must
 be made explicit-import clean when the package is extracted.
 
@@ -217,7 +217,7 @@ Extern-binding audit for extraction candidates:
 | Package | Files with extern `"C"` | Declarations | Required action before extraction |
 | :--- | ---: | ---: | :--- |
 | `std.cache` | 3 | 12 | Replace `OpaqueHandle` with a public typed handle in `std.mem`/`std.io`; keep only public runtime ABI calls. |
-| `std.http` | 1 | 32 | Replace `server.keel` opaque handle and the implicit `wire.keel` use with a public socket/shutdown capability. Audit the 32 `keel_http_*` calls against `include/keel/runtime/`. |
+| `std.http` | 1 | 32 | Replace `server.kova` opaque handle and the implicit `wire.kova` use with a public socket/shutdown capability. Audit the 32 `keel_http_*` calls against `include/keel/runtime/`. |
 | `std.sql` | 2 | 37 | Audit OS mutex/condition and file I/O declarations; do not let platform syscalls leak through a private namespace. |
 | `std.schema` | 1 | 1 | Replace `keel_buf_take_text_value` with a public core buffer API or a pure-Kova implementation. |
 | `std.cli` | 2 | 3 | Audit `getenv`/`strlen`/`read` platform bindings; move them behind `std.os`/`std.io`. |
@@ -234,7 +234,7 @@ carry them into an external repository.
 
 ### `std.diag -> std.cli`
 
-`std.diag/render.keel` imports `std.cli.term.{Ansi}`. This is the only
+`std.diag/render.kova` imports `std.cli.term.{Ansi}`. This is the only
 package-level diagnostic-to-CLI edge and prevents a clean R13 split. Resolution:
 move ANSI/terminal capability formatting into `std.fmt` (or a small
 `std.diag.ansi` module) and invert the dependency. Until then, `std.cli` is
@@ -242,7 +242,7 @@ classified `optional_sdk`, and the edge is a named prerequisite for R13.
 
 ### `input_discovery_index`: NFC core versus extended Unicode
 
-`stage1/opt/input_discovery_index.keel` imports
+`stage1/opt/input_discovery_index.kova` imports
 `std.unicode.text.{default_nfc_limits, nfc}` for canonical input-path
 normalization. `std.unicode.text` is 2,066 LOC of segmentation, UTF-8 helpers,
 NFC, and generated tables; `std.unicode.properties` is another 3,494 LOC of
@@ -270,8 +270,8 @@ symbol must provide a core/public ABI module, not a reverse source import.
 ## Wasm Base-Package Audit
 
 The base-package list is now centralized in
-`stage1/host_wasm_std_policy.keel` rather than duplicated in
-`host_wasm_classify.keel` and `host_artifact_cache_store.keel`; both consumers
+`stage1/host_wasm_std_policy.kova` rather than duplicated in
+`host_wasm_classify.kova` and `host_artifact_cache_store.kova`; both consumers
 call `wasm_is_standard_package` / `wasm_is_base_package`. The current
 `WASM_STD_PACKAGES` array has 16 entries:
 
@@ -328,7 +328,7 @@ serialized uniformly so every package has the same shape.
    empty legacy directories are ignored, and if both legacy and new roots are
    populated, both are scanned and a transition-coexistence violation fails
    the gate;
-2. classifies every top-level directory and root `.keel` module in `std/` and
+2. classifies every top-level directory and root `.kova` module in `std/` and
    `x/`;
 3. tokenizes top-level import statements after masking line comments, nested
    block comments, and quoted strings, including `lazy import`, aliases,

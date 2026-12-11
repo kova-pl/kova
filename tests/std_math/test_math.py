@@ -70,7 +70,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="keel-std-math-") as temporary:
         work = Path(temporary)
         log = work / "test.log"
-        for source in ("float.keel", "integer.keel"):
+        for source in ("float.kova", "integer.kova"):
             for opt in ("-O0", "-O2"):
                 run([compiler, "run", str(HERE / source), opt], env, log)
             for target in WASM_TARGETS:
@@ -81,7 +81,7 @@ def main():
                      'import {readFileSync} from "node:fs"; import assert from "node:assert/strict";'
                      'const {instance} = await WebAssembly.instantiate(readFileSync(process.argv[1]));'
                      'assert.equal(instance.exports.keel_fn_main(), 0n);', str(artifact)], env, log)
-        ir_command = [compiler, "check", str(HERE / "intrinsics.keel"), "--emit-llvm"]
+        ir_command = [compiler, "check", str(HERE / "intrinsics.kova"), "--emit-llvm"]
         run([*ir_command, "-O2"], env, log)
         check_intrinsics(log.read_text(), "native")
         for target in WASM_TARGETS:

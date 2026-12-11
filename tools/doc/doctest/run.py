@@ -18,8 +18,8 @@ sys.dont_write_bytecode = True
 from extract import Location, extract
 from snippets import SOURCE, context_for, mount_sources, prepare
 
-SUFFIXES = {".keel", ".md", ".markdown"}
-SKIP_DIRS = {"build", "keel-out", "__pycache__"}
+SUFFIXES = {".kova", ".md", ".markdown"}
+SKIP_DIRS = {"build", "kova-out", "__pycache__"}
 
 
 def discover(paths):
@@ -229,7 +229,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("paths", nargs="*", type=Path, default=[Path(".")])
     parser.add_argument("--compiler", default=os.environ.get("KOVA"))
-    parser.add_argument("--package-root", type=Path, help="package containing keel.mod for external Markdown")
+    parser.add_argument("--package-root", type=Path, help="package containing mod.kova for external Markdown")
     parser.add_argument("--json", action="store_true", help="emit a JSON report")
     parser.add_argument("--timeout", type=float, default=30, help="seconds allowed per subprocess")
     parser.add_argument("--sanitize", choices=["mem"], help="enable Keel's memory sanitizer")
@@ -238,8 +238,8 @@ def main():
         parser.error("--timeout must be finite and positive")
     if args.package_root is not None:
         args.package_root = args.package_root.resolve()
-        if not (args.package_root / "keel.mod").is_file():
-            parser.error("--package-root must contain keel.mod")
+        if not (args.package_root / "mod.kova").is_file():
+            parser.error("--package-root must contain mod.kova")
     counts = Counter(checked=0, passed=0, failed=0, skipped=0)
     results = []
     try:

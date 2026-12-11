@@ -175,7 +175,7 @@ pub fn main() -> i64 {
     channel.destroy()
     return 0
 }
-'@ | Set-Content -LiteralPath 'smoke/src/main.keel' -Encoding ascii
+'@ | Set-Content -LiteralPath 'smoke/src/main.kova' -Encoding ascii
 
         foreach ($mode in @('-O0', '--release')) {
             foreach ($command in @('build', 'run')) {
@@ -195,7 +195,7 @@ pub fn main() -> i64 {
             if (-not [IO.Path]::IsPathRooted($path)) { $path = Join-Path $sourceDir $path }
             [IO.Path]::GetFullPath($path)
         }
-        foreach ($path in @('std/sync/sync.keel', 'core/obs/ledger.keel')) {
+        foreach ($path in @('std/sync/sync.kova', 'core/obs/ledger.kova')) {
             $bundled = [IO.Path]::GetFullPath((Join-Path $unpacked "$name/$path"))
             if ($bundled -notin $resolvedFiles) {
                 throw "Package smoke expected bundled $bundled in the semantic snapshot."

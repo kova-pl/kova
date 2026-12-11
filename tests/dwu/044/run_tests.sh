@@ -42,14 +42,14 @@ trap cleanup EXIT HUP INT TERM
 
 cd "$ROOT"
 
-for fixture in tests/dwu/044/*_test.keel; do
+for fixture in tests/dwu/044/*_test.kova; do
     printf '== %s\n' "$fixture"
     TMPDIR="$BUILD_TMP" "$KOVA" check "$fixture"
     TMPDIR="$BUILD_TMP" "$KOVA" run "$fixture"
 done
 
 reject_log="$BUILD_TMP/evacuable_gate_reject.log"
-if TMPDIR="$BUILD_TMP" "$KOVA" check tests/dwu/044/evacuable_gate_reject.keel \
+if TMPDIR="$BUILD_TMP" "$KOVA" check tests/dwu/044/evacuable_gate_reject.kova \
     >"$reject_log" 2>&1; then
     printf 'error: non-evacuable value was accepted by put_evacuated\n' >&2
     exit 1

@@ -121,9 +121,9 @@ class TestWave4Kov1320To1328(unittest.TestCase):
         self.assertEqual(report["linux_oob_shm_recovery_contract"], sys.platform == "linux" or bool(container))
 
     def test_kov_1324_server_reference_and_kov_1325_goosedb_raftkv_chaos(self) -> None:
-        srv = (ROOT / "examples/server_reference/main.keel").read_text()
-        goose = (ROOT / "examples/goosedb_ref/main.keel").read_text()
-        raft = (ROOT / "examples/raftkv_ref/main.keel").read_text()
+        srv = (ROOT / "examples/server_reference/main.kova").read_text()
+        goose = (ROOT / "examples/goosedb_ref/main.kova").read_text()
+        raft = (ROOT / "examples/raftkv_ref/main.kova").read_text()
 
         self.assertIn("@composition_root", srv)
         self.assertIn("ByteBoundedChannel", srv)
@@ -160,14 +160,14 @@ class TestWave4Kov1320To1328(unittest.TestCase):
             self.assertIn("## 核心设计方案", txt)
             self.assertIn("## 备选方案与否决理由", txt)
 
-        no_panic_probe = (ROOT / "tests/research/range_proof_no_panic.keel").read_text()
+        no_panic_probe = (ROOT / "tests/research/range_proof_no_panic.kova").read_text()
         no_panic_code = "\n".join(ln.split("//")[0] for ln in no_panic_probe.splitlines())
         self.assertNotIn("wrapping_", no_panic_code)
-        self.assertTrue((ROOT / "tests/research/effect_no_block_probe.keel").is_file())
-        self.assertTrue((ROOT / "tests/research/sched_lanes_priority_inversion.keel").is_file())
+        self.assertTrue((ROOT / "tests/research/effect_no_block_probe.kova").is_file())
+        self.assertTrue((ROOT / "tests/research/sched_lanes_priority_inversion.kova").is_file())
 
         # Production compiler must NOT prematurely expose `@no_block` or `@no_panic` before research sign-off
-        annotations_keel = (ROOT / "compiler/annotations.keel").read_text()
+        annotations_keel = (ROOT / "compiler/annotations.kova").read_text()
         self.assertNotIn('"no_block"', annotations_keel)
         self.assertNotIn('"no_panic"', annotations_keel)
 

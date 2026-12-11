@@ -26,13 +26,13 @@ FIXTURES = Path(__file__).resolve().parent
 ROOT = FIXTURES.parents[2]
 
 DECLARED_FILES = [
-    ROOT / "std/csv/csv.keel",
-    ROOT / "std/dotenv/dotenv.keel",
-    ROOT / "x/config/layers.keel",
-    ROOT / "x/toml/toml.keel",
-    ROOT / "x/yaml/yaml.keel",
-    FIXTURES / "csv_dotenv_test.keel",
-    FIXTURES / "toml_yaml_config_test.keel",
+    ROOT / "std/csv/csv.kova",
+    ROOT / "std/dotenv/dotenv.kova",
+    ROOT / "x/config/layers.kova",
+    ROOT / "x/toml/toml.kova",
+    ROOT / "x/yaml/yaml.kova",
+    FIXTURES / "csv_dotenv_test.kova",
+    FIXTURES / "toml_yaml_config_test.kova",
 ]
 
 ALLOWED_STD_PURE_CALLEES = {
@@ -209,7 +209,7 @@ def verify_static_invariants() -> None:
 
     # Verify zero collisions with existing `std/` top-level free functions
     std_fn_names: set[str] = set()
-    for keel_file in (ROOT / "std").rglob("*.keel"):
+    for keel_file in (ROOT / "std").rglob("*.kova"):
         if keel_file in DECLARED_FILES:
             continue
         for line in keel_file.read_text(encoding="utf-8").splitlines():
@@ -286,7 +286,7 @@ def verify_static_invariants() -> None:
 
 def verify_with_kova(kova: Path) -> None:
     env = os.environ.copy()
-    for test_file in [FIXTURES / "csv_dotenv_test.keel", FIXTURES / "toml_yaml_config_test.keel"]:
+    for test_file in [FIXTURES / "csv_dotenv_test.kova", FIXTURES / "toml_yaml_config_test.kova"]:
         subprocess.run([str(kova), "check", str(test_file)], cwd=ROOT, env=env, check=True)
         wire_out = subprocess.run(
             [str(kova), "inspect", "wire-shape", str(test_file), "--json"],

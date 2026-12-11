@@ -99,7 +99,7 @@ def audit_runtime_loc(root):
     groups = {
         "C sources": sorted(root.glob("runtime/native/*.c")),
         "C headers": sorted([*root.glob("runtime/native/*.h"), *root.glob("runtime/abi/include/keel/runtime/*.h")]),
-        "Kova sources": sorted(root.glob("runtime/**/*.keel")),
+        "Kova sources": sorted(root.glob("runtime/**/*.kova")),
     }
     totals = {}
     for label, paths in groups.items():

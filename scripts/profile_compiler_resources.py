@@ -4,7 +4,7 @@ r"""Profile a compiler command with OS counters and sampled file footprints.
 Example:
     python3 scripts/profile_compiler_resources.py --cache-dir out/cas \
         --temp-dir out/tmp --track build=out/build --output out/program \
-        --json profile.json --markdown profile.md -- kova build main.keel -o out/program
+        --json profile.json --markdown profile.md -- kova build main.kova -o out/program
 
 Repeat the same command with the same cache for a warm run. Use a fresh cache
 for a cold run. Paths for tracking are relative to the workload's cwd.

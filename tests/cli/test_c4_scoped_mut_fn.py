@@ -20,7 +20,7 @@ def kova(tmp_path):
 
 def test_metadata_round_trip(kova):
     (kova.directory / "producer").mkdir()
-    library = kova.source("producer/c4_api.keel", """@qualified_imports
+    library = kova.source("producer/c4_api.kova", """@qualified_imports
 package c4_api
 pub struct Item {
     pub count: i64,
@@ -46,7 +46,7 @@ pub fn visit(callback: fn(mut Item, i64) -> i64) -> i64 {
     metadata.write_bytes(raw)
     kova.run("build", library, "--emit-obj", "-o", "c4_api.o")
     (kova.directory / library).unlink()
-    consumer = kova.source("consumer.keel", """@qualified_imports
+    consumer = kova.source("consumer.kova", """@qualified_imports
 package c4_consumer
 import c4_api
 fn main() -> i64 {
@@ -63,7 +63,7 @@ fn main() -> i64 {
     negative_dir = kova.directory / "negative"
     negative_dir.mkdir()
     (negative_dir / "c4_api.bmeta").write_bytes(raw)
-    negative = kova.source("negative/main.keel", """@qualified_imports
+    negative = kova.source("negative/main.kova", """@qualified_imports
 package c4_consumer
 import c4_api
 fn may_suspend() -> i64 { return select { tick(0) => 0 } }
@@ -118,15 +118,15 @@ fn main() -> i64 {
 }""", "E0707"),
 ])
 def test_scoped_callback_rejection(kova, source, code):
-    name = kova.source("invalid.keel", source + "\n")
+    name = kova.source("invalid.kova", source + "\n")
     assert code in {d["code"] for d in kova.diagnostics(name)}
 
 
 def test_agent_repair(kova):
-    source = kova.source("escape.keel", "struct Holder { callback: fn(mut i64) -> i64 }\n")
+    source = kova.source("escape.kova", "struct Holder { callback: fn(mut i64) -> i64 }\n")
     [record], summary = ndjson(kova.run("check", "--format=agent", source, status=1))
     assert record["code"] == "E0943"
-    assert record["loc"].startswith("escape.keel:1:")
+    assert record["loc"].startswith("escape.kova:1:")
     assert "Pass it directly" in record["hint"]
     assert summary["total_errors"] == 1
 
@@ -143,7 +143,7 @@ def test_offline_explain_scoped_callback(kova):
 
 
 def test_overlapping_mutable_arguments(kova):
-    source = kova.source("overlap.keel", """fn invoke(callback: fn(mut i64, mut i64) -> i64) -> i64 {
+    source = kova.source("overlap.kova", """fn invoke(callback: fn(mut i64, mut i64) -> i64) -> i64 {
     let mut value: i64 = 1
     return callback(mut value, mut value)
 }
@@ -154,7 +154,7 @@ def test_overlapping_mutable_arguments(kova):
 
 @pytest.mark.parametrize("arguments", ["mut p.count, mut q.count", "mut p.count, mut q.other"])
 def test_aliased_reference_arguments(kova, arguments):
-    source = kova.source("reference_overlap.keel", """struct Pair { count: i64, other: i64 }
+    source = kova.source("reference_overlap.kova", """struct Pair { count: i64, other: i64 }
 fn invoke(mut p: ref mut Pair, callback: fn(mut i64, mut i64) -> i64) -> i64 {
     let mut q = p
     return callback(""" + arguments + """)
@@ -164,7 +164,7 @@ fn invoke(mut p: ref mut Pair, callback: fn(mut i64, mut i64) -> i64) -> i64 {
 
 
 def test_disjoint_reference_fields(kova):
-    source = kova.source("reference_fields.keel", """struct Pair { count: i64, other: i64 }
+    source = kova.source("reference_fields.kova", """struct Pair { count: i64, other: i64 }
 fn invoke(mut p: ref mut Pair, callback: fn(mut i64, mut i64) -> i64) -> i64 {
     return callback(mut p.count, mut p.other)
 }
@@ -173,7 +173,7 @@ fn invoke(mut p: ref mut Pair, callback: fn(mut i64, mut i64) -> i64) -> i64 {
 
 
 def test_aliased_nested_reference_arguments(kova):
-    source = kova.source("nested_reference_overlap.keel", """struct Item { count: i64 }
+    source = kova.source("nested_reference_overlap.kova", """struct Item { count: i64 }
 struct Pair { left: ref mut Item, right: ref mut Item }
 fn invoke(mut pair: Pair, callback: fn(mut i64, mut i64) -> i64) -> i64 {
     return callback(mut pair.left.count, mut pair.right.count)
@@ -188,7 +188,7 @@ fn invoke(mut pair: Pair, callback: fn(mut i64, mut i64) -> i64) -> i64 {
     ("", "*mut []i64", "unsafe { *dst = array[..] }"),
 ])
 def test_scoped_slice_assignment_escape(kova, holder, destination, store):
-    source = kova.source("assignment_escape.keel", holder + """
+    source = kova.source("assignment_escape.kova", holder + """
 fn visit(callback: fn(mut [4]i64, """ + destination + """)) {}
 fn main() {
     visit(|array, dst| { """ + store + """ })
@@ -199,7 +199,7 @@ fn main() {
 
 @pytest.mark.parametrize("assignment", ["cb = raw_identity", "let forged: fn(mut i64) -> *mut i64 = raw_identity"])
 def test_scoped_callback_contract_cannot_be_forged(kova, assignment):
-    source = kova.source("forged_callback.keel", """@no_suspend
+    source = kova.source("forged_callback.kova", """@no_suspend
 fn raw_identity(p: *mut i64) -> *mut i64 { return p }
 fn replace(mut cb: fn(mut i64) -> *mut i64) {
     """ + assignment + """
@@ -209,7 +209,7 @@ fn replace(mut cb: fn(mut i64) -> *mut i64) {
 
 
 def test_scoped_callback_contract_cannot_be_erased(kova):
-    source = kova.source("erased_callback.keel", """fn replace(cb: fn(mut i64) -> *mut i64) {
+    source = kova.source("erased_callback.kova", """fn replace(cb: fn(mut i64) -> *mut i64) {
     let raw: @no_suspend fn(*mut i64) -> *mut i64 = cb
 }
 """)
@@ -226,7 +226,7 @@ pub fn apply""" + ("[T](value: T, action: fn(T) -> i64)" if generic else "(actio
 """
     action = "wait()" if suspending else "7"
     call = "apply[i64](0, |value| " + action + ")" if generic else "apply(|| " + action + ")"
-    source = kova.source("dependent_effects.keel", helper + """
+    source = kova.source("dependent_effects.kova", helper + """
 fn wait() -> i64 { return select { tick(0) => 0 } }
 fn visit(cb: fn(mut i64) -> i64) -> i64 {
     let mut value: i64 = 0
@@ -260,12 +260,12 @@ def assert_mutable_argument_lowering(kova, source, entity, count):
 
 
 def test_mutable_argument_lowering(kova):
-    source = CONFORMANCE / "c4_scoped_mut_fn_p0.keel"
+    source = CONFORMANCE / "c4_scoped_mut_fn_p0.kova"
     kova.run("run", source)
     assert_mutable_argument_lowering(kova, source, "Item", 2)
 
 
 def test_entity_store_leases(kova):
-    fixture = CONFORMANCE / "c4_entity_store_lease.keel"
+    fixture = CONFORMANCE / "c4_entity_store_lease.kova"
     kova.run("run", fixture, "--sanitize=mem")
     assert_mutable_argument_lowering(kova, fixture, "LargeEntity", 6)

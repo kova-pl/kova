@@ -17,7 +17,7 @@ class BindSeals(unittest.TestCase):
     def test_transparent_aliases_keep_the_original_seals(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            (root / "upstream.keel").write_text("""\
+            (root / "upstream.kova").write_text("""\
 package upstream
 
 @invariant(self.amount >= 0)
@@ -34,7 +34,7 @@ pub struct Open {
     pub amount: i64,
 }
 """)
-            (root / "forwarded.keel").write_text("""\
+            (root / "forwarded.kova").write_text("""\
 package forwarded
 
 import upstream.{Sealed, PrivateField, Open}
@@ -42,7 +42,7 @@ pub type SealedAlias = Sealed
 pub type PrivateFieldAlias = PrivateField
 pub type OpenAlias = Open
 """)
-            consumer = root / "consumer.keel"
+            consumer = root / "consumer.kova"
             source = """\
 package consumer
 

@@ -212,7 +212,7 @@ fi
     fi
     "$compiler" init smoke
     "$compiler" fetch smoke --offline
-    cat > smoke/src/main.keel <<'KEEL'
+    cat > smoke/src/main.kova <<'KEEL'
 package smoke
 import std.mem
 import std.sync
@@ -241,7 +241,7 @@ for bundled in sys.argv[1:]:
     expected = Path(bundled).resolve()
     if expected not in resolved:
         sys.exit(f"Package smoke expected bundled {expected} in the semantic snapshot.")
-' "$work/unpacked/$name/std/sync/sync.keel" "$work/unpacked/$name/core/obs/ledger.keel"
+' "$work/unpacked/$name/std/sync/sync.kova" "$work/unpacked/$name/core/obs/ledger.kova"
     node "$root/editors/vscode/test_lsp_stdio.mjs" "$compiler"
 )
 

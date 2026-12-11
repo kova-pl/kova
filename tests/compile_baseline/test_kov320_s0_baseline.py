@@ -68,7 +68,7 @@ def measure_real_kova_trajectory(src_code: str, extra_args: list[str] | None = N
     EXEC_TMP_ROOT.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=EXEC_TMP_ROOT) as tmp:
         td = Path(tmp)
-        src = td / "pkg.keel"
+        src = td / "pkg.kova"
         out_bin = td / "pkg_bin"
         src.write_text(src_code, encoding="utf-8")
         cmd = [str(KOVA_BIN), "build"] + (extra_args or []) + [str(src), "-o", str(out_bin)]
@@ -100,12 +100,12 @@ class TestKov320S0Baseline(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=EXEC_TMP_ROOT) as tmp:
             pkg = Path(tmp) / "compile_baseline"
             pkg.mkdir()
-            shutil.copy2(REPO_ROOT / "compiler/compile_baseline/s0_perf_baseline.keel", pkg / "s0_perf_baseline.keel")
-            shutil.copy2(REPO_ROOT / "tests/compile_baseline/test_kov320_s0_baseline.keel", pkg / "test_kov320_s0_baseline.keel")
+            shutil.copy2(REPO_ROOT / "compiler/compile_baseline/s0_perf_baseline.kova", pkg / "s0_perf_baseline.kova")
+            shutil.copy2(REPO_ROOT / "tests/compile_baseline/test_kov320_s0_baseline.kova", pkg / "test_kov320_s0_baseline.kova")
 
             env = dict(os.environ, TMPDIR=str(EXEC_TMP_ROOT))
             r = subprocess.run(
-                [str(KOVA_BIN), "test", "--sanitize=mem", str(pkg / "test_kov320_s0_baseline.keel")],
+                [str(KOVA_BIN), "test", "--sanitize=mem", str(pkg / "test_kov320_s0_baseline.kova")],
                 cwd=pkg,
                 env=env,
                 capture_output=True,

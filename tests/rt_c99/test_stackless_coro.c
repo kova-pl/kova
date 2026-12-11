@@ -894,10 +894,10 @@ static temp_source write_temp_source(const char* stem, const char* source) {
     snprintf(dir, dir_size, "%s/keel-stackless-XXXXXX", tmp);
     require(mkdtemp(dir) != NULL, "cannot create temporary source directory: %s", dir);
 
-    const size_t path_size = strlen(dir) + strlen(stem) + sizeof("/.keel");
+    const size_t path_size = strlen(dir) + strlen(stem) + sizeof("/.kova");
     char* path = malloc(path_size);
     require(path != NULL, "temporary source path allocation failed");
-    snprintf(path, path_size, "%s/%s.keel", dir, stem);
+    snprintf(path, path_size, "%s/%s.kova", dir, stem);
     FILE* output = fopen(path, "wb");
     require(output != NULL, "cannot open temporary Keel source: %s", path);
     const int written = fputs(source, output);

@@ -97,12 +97,12 @@ class ProvenanceTest(unittest.TestCase):
             left, right = root / "left", root / "right"
             left.mkdir()
             right.mkdir()
-            (left / "a.keel").write_text("one")
-            (right / "a.keel").write_text("one")
+            (left / "a.kova").write_text("one")
+            (right / "a.kova").write_text("one")
             self.assertEqual(run.tree_sha256(left), run.tree_sha256(right))
-            (right / "a.keel").write_text("two")
+            (right / "a.kova").write_text("two")
             self.assertNotEqual(run.tree_sha256(left), run.tree_sha256(right))
-            (right / "b.keel").write_text("one")
+            (right / "b.kova").write_text("one")
             self.assertNotEqual(run.tree_sha256(left), run.tree_sha256(right))
 
 

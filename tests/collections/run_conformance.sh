@@ -22,7 +22,7 @@ verify() {
     expected=$3
     shift 3
     status=0
-    "$kova" "$command" "tests/conformance/$fixture.keel" "$@" >"$work/$fixture.log" 2>&1 || status=$?
+    "$kova" "$command" "tests/conformance/$fixture.kova" "$@" >"$work/$fixture.log" 2>&1 || status=$?
     if [ -n "$expected" ]; then
         if [ "$status" -ne 0 ] && grep -Fq -- "$expected" "$work/$fixture.log"; then
             return

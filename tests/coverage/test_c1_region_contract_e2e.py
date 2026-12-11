@@ -33,13 +33,13 @@ class TestC1RegionContract(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=EXEC_TMP_ROOT) as tmp:
             pkg_dir = Path(tmp) / "coverage"
             pkg_dir.mkdir()
-            shutil.copy2(REPO_ROOT / "compiler" / "coverage" / "region_contract.keel", pkg_dir / "region_contract.keel")
-            shutil.copy2(REPO_ROOT / "tests" / "coverage" / "test_c1_region_contract.keel", pkg_dir / "test_c1_region_contract.keel")
+            shutil.copy2(REPO_ROOT / "compiler" / "coverage" / "region_contract.kova", pkg_dir / "region_contract.kova")
+            shutil.copy2(REPO_ROOT / "tests" / "coverage" / "test_c1_region_contract.kova", pkg_dir / "test_c1_region_contract.kova")
 
             env = os.environ.copy()
             env["TMPDIR"] = str(EXEC_TMP_ROOT)
             res = subprocess.run(
-                [str(KOVA_BIN), "test", "--sanitize=mem", str(pkg_dir / "test_c1_region_contract.keel")],
+                [str(KOVA_BIN), "test", "--sanitize=mem", str(pkg_dir / "test_c1_region_contract.kova")],
                 cwd=pkg_dir,
                 env=env,
                 capture_output=True,

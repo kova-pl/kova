@@ -1,0 +1,497 @@
+// The public test command assembles the internal-module harness below in a
+// temporary directory, retaining the compiler entry point and all its imports.
+import std.process.{Cmd}
+
+@test("declaration operations compiler harness")
+fn declaration_operations_compiler_harness() -> void {
+    let command = Cmd.new("python3") catch { assert(false); return }
+    let status = command.arg("-c").arg("from pathlib import Path\nimport os, platform, shutil, subprocess, sys, tempfile\nrepo = Path.cwd()\nsys.path.insert(0, str(repo / 'tests/migrated_l3'))\nfrom compiler_sidecar import stage_shared_bridge\nconfigured = next((os.environ[key] for key in ('KEEL_BIN', 'KOVAR_BIN', 'KOVA_BIN') if os.environ.get(key)), None)\nnames = ('kova.exe', 'kova') if os.name == 'nt' else ('kova',)\nhost = {'Darwin': 'macos', 'Linux': 'linux', 'Windows': 'windows'}.get(platform.system(), '')\ndirectories = [repo / 'build'] + sorted((repo / 'build').glob('*'), key=lambda path: (not path.name.startswith(host + '-'), not path.name.endswith('-release'), path.name))\ncandidates = [Path(shutil.which(os.path.expanduser(configured)) or configured).expanduser()] if configured else [directory / name for directory in directories for name in names]\ncompiler = next((path.resolve() for path in candidates if path.is_file() and os.access(path, os.X_OK)), None)\nif compiler is None:\n    raise FileNotFoundError('No executable kova found; set KEEL_BIN, KOVAR_BIN, or KOVA_BIN to a compiler binary')\nfixture = repo / 'tests/stage1_conformance/syntax_unification_decl_ops_test.kova'\nbody = fixture.read_text().split('// INTERNAL COMPILER HARNESS\\n/*\\n', 1)[1].rsplit('\\n*/', 1)[0]\nwith tempfile.TemporaryDirectory(prefix='decl-ops-') as directory:\n    root = Path(directory)\n    # O0 uses the full native runtime; O2 selects compact entry objects.\n    math_source = root / 'math_concat.kova'\n    math_source.write_text(fixture.read_text().split('// MATH CONCAT FIXTURE\\n/*\\n', 1)[1].split('\\n*/', 1)[0])\n    environment = {**os.environ, 'KEEL_BACKEND_RSP': os.environ.get('KEEL_BACKEND_RSP', str(compiler.parent / 'keel_backend_libs.rsp'))}\n    for optimization in (0, 2):\n        math_executable = root / ('math-concat.exe' if os.name == 'nt' else 'math-concat')\n        flags = ['--self-link', f'--opt={optimization}']\n        subprocess.run([str(compiler), 'build', str(math_source), '-o', str(math_executable), *flags], check=True, env=environment, timeout=120)\n        subprocess.run([str(math_executable)], check=True, timeout=120)\n        subprocess.run([str(compiler), 'run', str(math_source), *flags], check=True, env=environment, timeout=120)\n    shutil.copytree(repo / 'compiler', root / 'stage1')\n    entry = root / 'stage1/kova_s1.kova'\n    prefix, marker, _ = entry.read_text().partition('\\nfn main() -> i64 {')\n    assert marker\n    prefix = prefix.replace('package kova_stage1', 'package kova_stage1\\nimport std.sync\\nimport hir_kir', 1)\n    body = body[body.index('extern \"c\" fn keel_rt_audit_live_bytes'):]\n    entry.write_text(prefix + '\\n' + body)\n    executable = root / ('decl-ops.exe' if os.name == 'nt' else 'decl-ops')\n    subprocess.run([str(compiler), 'build', str(entry), '-o', str(executable), '--self-link', '--opt=0'], check=True,\n                   env={**os.environ, 'KEEL_BACKEND_RSP': os.environ.get('KEEL_BACKEND_RSP', str(compiler.parent / 'keel_backend_libs.rsp'))}, timeout=300)\n    stage_shared_bridge(compiler, executable)\n    subprocess.run([str(executable)], check=True, timeout=120)\n").status() catch { assert(false); return }
+    assert_eq(status, 0)
+}
+
+// MATH CONCAT FIXTURE
+/*
+import std.math.{total_cmp_f64}
+
+fn concat_parts(a: String, b: String, c: String, d: String) -> String {
+    return a + b + c + d
+}
+
+fn main() {
+    // Comparing NaNs exercises std.math's independently typed memcpy FFI.
+    let nan = 0.0 / 0.0
+    assert_eq(total_cmp_f64(nan, nan), 0)
+    assert_eq(total_cmp_f64(-0.0, 0.0), -1)
+    assert_eq(concat_parts("left", "", "\0", "right"), "left\0right")
+    assert_eq(concat_parts("", "", "", ""), "")
+    assert_eq(concat_parts("012345678901234567890123", "分段", "🙂", "tail"),
+        "012345678901234567890123分段🙂tail")
+    let mut value = "head"
+    value += "a" + "b" + "c"
+    assert_eq(value, "headabc")
+}
+*/
+
+// INTERNAL COMPILER HARNESS
+/*
+package kova_stage1
+
+// Run with the full kova_s1 imports/helpers, replacing its main (the same
+// internal-module harness used by the other syntax_unification_* tests).
+import runtime_abi
+import parser
+import hir_kir
+import std.sync
+
+extern "c" fn keel_rt_audit_live_bytes() -> i64
+extern "C" fn keel_rt_audit_live_handles() -> i64
+
+fn decl_fixture(source: String) -> CompilerState {
+    let st = st_new(false)
+    write_state_cell(st.json_diagnostics, 1)
+    write_state_cell(st.check_only, 1)
+    let _source = snapshot_source(st, "decl-ops.kova", source, "", 0)
+    lex_source(st, source, "decl-ops.kova")
+    collect_aggregate_names(st, 0)
+    enable_unwind_defers(st)
+    collect_trait_signatures(st, 0, true)
+    collect_trait_signatures(st, 0, false)
+    let tests = ivec_new()
+    if error_count(st) == 0 { collect_signatures(st, 0, tests) }
+    if error_count(st) == 0 { check_generic_definitions(st) }
+    let mut i = 0
+    while error_count(st) == 0 && i < ivec_len(st.declarations) {
+        emit_declaration(st, ivec_get(st.declarations, i))
+        i += 1
+    }
+    return st
+}
+
+fn decl_error(source: String, code: String, message: String) {
+    let st = decl_fixture(source)
+    let mut found = false
+    let mut i = 0
+    while i < svec_len(st.diagnostic_strings) {
+        if svec_get(st.diagnostic_strings, i + 1) == code &&
+            suspend_contains(svec_get(st.diagnostic_strings, i + 2), message) { found = true }
+        i += 4
+    }
+    assert_msg(found, source)
+}
+
+fn decl_occurrences(text: String, needle: String) -> i64 {
+    let mut count = 0
+    let mut i = 0
+    while i + str_len(needle) <= str_len(text) {
+        if str_slice(text, i, i + str_len(needle)) == needle { count += 1 }
+        i += 1
+    }
+    return count
+}
+
+fn decl_piece(order: StateCell, digit: i64, text: String) -> String {
+    write_state_cell(order, read_state_cell(order) * 10 + digit)
+    return text
+}
+
+fn decl_early(value: Option[String]) -> String {
+    return "left" + (value ?? { return "fallback" }) + "right"
+}
+
+fn decl_strings() {
+    let order = new_state_cell(0)
+    let value = decl_piece(order, 1, "a") + decl_piece(order, 2, "b") + decl_piece(order, 3, "c") + decl_piece(order, 4, "d")
+    assert_eq(value, "abcd")
+    assert_eq(read_state_cell(order), 1234)
+    let mut self = "a"
+    self += self + self
+    assert_eq(self, "aaa")
+    self += self
+    assert_eq(self, "aaaaaa")
+    let first: []mut String = ["a"]
+    let second: []mut String = ["b"]
+    let mut target = first
+    target[0] += { target = second; "x" }
+    assert_eq(first[0], "ax")
+    assert_eq(second[0], "b")
+    assert_eq("a" ++ "b", "ab")
+    let nul = "a\0" + "b\0" + "c"
+    assert_eq(nul.len(), 5)
+    assert_eq(decl_early(None), "fallback")
+    assert_eq(decl_early(Some("middle")), "leftmiddleright")
+    let handles = unsafe { keel_rt_audit_live_handles() }
+    let bytes = unsafe { keel_rt_audit_live_bytes() }
+    let mut attempts = 0
+    while attempts < 512 {
+        assert_eq(decl_early(None), "fallback")
+        attempts += 1
+    }
+    let missing: Option[String] = None
+    let mut iterations = 0
+    while iterations < 4 {
+        iterations += 1
+        let _unused = "left" + (missing ?? { continue }) + "right"
+        assert(false)
+    }
+    while true {
+        let _unused = "left" + (missing ?? { break }) + "right"
+        assert(false)
+    }
+    assert_eq(iterations, 4)
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, handles)
+    assert_eq(unsafe { keel_rt_audit_live_bytes() }, bytes)
+    decl_error("fn f() { let x = \"a\" + 1 }", "E0202", "String")
+    decl_error("@no_alloc\nfn f(a: String, b: String) -> String { return a + b }", "E0219", "concatenate strings")
+    decl_error("@no_alloc\nfn f() { let mut a = \"a\" a += \"b\" }", "E0219", "concatenate strings")
+    decl_error("fn f() { let mut a = \"a\" a += 1 }", "E0202", "String")
+    let st = decl_fixture("fn f(a: String, b: String, c: String, d: String) -> String { return a + b + c + d }")
+    assert_eq(error_count(st), 0)
+    assert_eq(decl_occurrences(buf_as_str(read_state_cell(st.kir_buf)), "(call $syntax.concat.4"), 1)
+}
+
+fn decl_hir_concat() {
+    let hir = hir_module("concat")
+    let string = hir_add_type(hir.types, hir_type(HIR_TY_STRING, "String"))
+    let id = hir_add_fn(hir, "concat", string)
+    let func = hir.functions.index_get(id.slot)
+    let mut left = hir_add_expr(hir, hir_expr(HIR_EXPR_STR, string, 1))
+    let mut i = 0
+    while i < 3 {
+        let mut literal = hir_expr(HIR_EXPR_STR, string, i + 2)
+        literal.text = "part"
+        let mut binary = hir_expr(HIR_EXPR_BINARY, string, i + 2)
+        binary.text = "+"
+        binary.operand = left
+        binary.right = hir_add_expr(hir, literal)
+        left = hir_add_expr(hir, binary)
+        i += 1
+    }
+    let mut ret = hir_stmt(HIR_STMT_RETURN, 5)
+    ret.value = left
+    let _ret = hir_add_stmt(hir, func.body, ret)
+    let diagnostics = Vec[HirDiagnostic].new()
+    let kir = hir_emit_module_kir_checked(hir, diagnostics)
+    assert_eq(diagnostics.len(), 0)
+    assert_eq(decl_occurrences(kir, "(call $syntax.concat.4"), 1)
+    assert_eq(decl_occurrences(kir, "(let $hir.concat."), 4)
+    assert_eq(decl_occurrences(kir, "EXT keel_copy_bytes void ptr_mut:void ptr:void usize"), 1)
+    assert_eq(decl_occurrences(hir_kir_concat_helper(4), "(call keel_copy_bytes "), 4)
+    assert_eq(decl_occurrences(kir, "EXT memcpy "), 0)
+    assert_eq(decl_occurrences(kir, "(call memcpy "), 0)
+}
+
+trait DeclFactory { fn make() -> i64 }
+struct DeclBox[U] { value: U }
+impl[U] DeclFactory for DeclBox[U] { fn make() -> i64 { return 42 } }
+fn decl_generic[T: DeclFactory]() -> i64 { return T.make() }
+fn decl_applied[T: DeclFactory, U]() -> i64 { return T[U].make() }
+fn decl_legacy[T: DeclFactory]() -> i64 { return T::make() }
+
+fn decl_const_value[const N: usize]() -> i64 { return N.lossy_to[i64]() }
+
+fn decl_closed_shadow[T: DeclFactory]() -> i64 {
+    if true { let T = 0 }
+    return T.make()
+}
+
+// Deliberately never instantiated: definition checking must see type access.
+fn decl_unused_closed_shadow[T: DeclFactory]() -> i64 {
+    if true { let mut T = 0 }
+    return T.make()
+}
+
+struct DeclLocal { value: i64 }
+impl DeclLocal {
+    fn read(self) -> i64 { return self.value }
+    fn keep(self, value: DeclLocal) -> DeclLocal { return value }
+}
+
+fn decl_live_shadow[T: DeclFactory]() -> i64 {
+    let T: DeclLocal = DeclLocal { value: 7 }
+    if true {
+        let T: DeclLocal = DeclLocal { value: 9 }
+        if true { assert_eq(T.read(), 9) }
+        assert_eq(T.read(), 9)
+    }
+    return T.read()
+}
+
+fn decl_conditional_shadow[T: DeclFactory](local: DeclLocal) -> i64 {
+    if let T = local
+        .keep(DeclLocal { value: 9 }) { assert_eq(T.read(), 9) }
+    assert_eq(T.make(), 42)
+    while let T = local
+        .keep(DeclLocal { value: 9 }) {
+        assert_eq(T.read(), 9)
+        if true { assert_eq(T.read(), 9) }
+        break
+    }
+    return T.make()
+}
+
+// Inspect signature normalization, then run the same source through the full
+// compiler entry point, including generic-definition checking and emission.
+fn decl_subject_access(body: String) {
+    let source = "trait Factory { fn make() -> i64 } struct DeclLocal { value: i64 } impl DeclLocal { fn read(self) -> i64 { return self.value } } impl Factory for DeclLocal { fn make() -> i64 { return 42 } } " + body
+    let st = st_new(false)
+    write_state_cell(st.json_diagnostics, 1)
+    write_state_cell(st.check_only, 1)
+    lex_source(st, source, "decl-subject.kova")
+    collect_aggregate_names(st, 0)
+    collect_trait_signatures(st, 0, true)
+    collect_trait_signatures(st, 0, false)
+    collect_signatures(st, 0, ivec_new())
+    let diagnostic = if svec_len(st.diagnostic_strings) > 0 { svec_get(st.diagnostic_strings, 2) } else { "" }
+    assert_msg(error_count(st) == 0, "signature normalization: " + diagnostic + "\n" + body)
+    let mut i = 0
+    while i + 2 < ivec_len(st.tok_kinds) {
+        if token_text(st, i) == "T" && token_text(st, i + 2) == "read" {
+            assert_eq(ivec_get(st.tok_kinds, i + 1), PARAMETER_VALUE_DOT)
+        }
+        if token_text(st, i) == "T" && token_text(st, i + 2) == "make" {
+            assert_eq(ivec_get(st.tok_kinds, i + 1), 266)
+        }
+        i += 1
+    }
+    let checked = st_new(false)
+    write_state_cell(checked.json_diagnostics, 1)
+    write_state_cell(checked.check_only, 1)
+    let _source = snapshot_source(checked, "decl-subject.kova", source, "", 0)
+    lex_source(checked, source, "decl-subject.kova")
+    let starts = ivec_new()
+    let _start = ivec_push(starts, 0)
+    let kir = compile_program_to_kir(checked, starts, 0, false, None)
+    let checked_diagnostic = if svec_len(checked.diagnostic_strings) > 0 { svec_get(checked.diagnostic_strings, 2) } else { "" }
+    assert_msg(error_count(checked) == 0, "compiler pipeline: " + checked_diagnostic + "\n" + body)
+    assert_msg(str_len(kir) > 0, body)
+}
+
+fn decl_conditional_subjects() {
+    decl_subject_access("fn f[T: Factory](DeclLocal: DeclLocal) -> i64 { while let T = DeclLocal { let value = T.read(); break } let made = T.make(); if let T = DeclLocal { return T.read() } return 0 } fn probe() -> i64 { return f[DeclLocal](DeclLocal { value: 7 }) }")
+    decl_subject_access("fn f[T: Factory](local: DeclLocal) -> i64 { let DeclLocal = local; while let T = DeclLocal { let value = T.read(); break } let made = T.make(); if let T = DeclLocal { return T.read() } return 0 } fn probe() -> i64 { return f[DeclLocal](DeclLocal { value: 7 }) }")
+    decl_subject_access("impl DeclLocal { fn f[T: Factory](self) -> i64 { while let T = Self { value: 9 } { let value = T.read(); break } let made = T.make(); if let T = Self { value: 9 } { return T.read() } return 0 } } fn probe(local: DeclLocal) -> i64 { return local.f[DeclLocal]() }")
+    decl_subject_access("impl DeclLocal { fn f[T: Factory](self, Self: DeclLocal) -> i64 { while let T = Self { let value = T.read(); break } let made = T.make(); if let T = Self { return T.read() } return 0 } } fn probe(local: DeclLocal) -> i64 { return local.f[DeclLocal](local) }")
+}
+
+fn decl_initializer_subjects() {
+    decl_subject_access("fn recover(local: DeclLocal) -> DeclLocal { return local } fn f[T: Factory](local: DeclLocal, result: Result[DeclLocal, i64]) -> i64 { let T = result catch recover(local)\n{ let value = T.read(); } return 0 } fn probe() -> i64 { return f[DeclLocal](DeclLocal { value: 7 }, Ok(DeclLocal { value: 9 })) }")
+    decl_subject_access("fn recover(local: DeclLocal) -> DeclLocal { return local } fn f[T: Factory](local: DeclLocal, result: Result[DeclLocal, i64]) -> i64 { let T = result catch |error| recover(local)\n{ let value = T.read(); } return 0 } fn probe() -> i64 { return f[DeclLocal](DeclLocal { value: 7 }, Ok(DeclLocal { value: 9 })) }")
+    decl_subject_access("fn f[T: Factory](local: DeclLocal, result: Result[DeclLocal, i64]) -> i64 { let T = result catch error { local }\n{ let value = T.read(); } return 0 } fn probe() -> i64 { return f[DeclLocal](DeclLocal { value: 7 }, Ok(DeclLocal { value: 9 })) }")
+    decl_subject_access("fn f[T: Factory](local: DeclLocal) -> i64 { let mut T = local; T.value = 1; T.value += 2; return T.read() } fn probe() -> i64 { return f[DeclLocal](DeclLocal { value: 7 }) }")
+    decl_subject_access("fn f[T: Factory]() -> i64 { let T = T.make(); return T } fn probe() -> i64 { return f[DeclLocal]() }")
+    decl_subject_access("fn f[T: Factory]() -> bool { let T = !{ T.make() == 0 }; return T } fn probe() -> bool { return f[DeclLocal]() }")
+    decl_subject_access("fn f[T: Factory]() -> i64 { let T = if !{ false } { T.make() } else { 0 }; return T } fn probe() -> i64 { return f[DeclLocal]() }")
+    decl_subject_access("fn f[T: Factory]() -> i64 { let T = -{ T.make() }; return T } fn probe() -> i64 { return f[DeclLocal]() }")
+    decl_subject_access("fn f[T: Factory]() -> i64 { let T = ~{ T.make() }; return T } fn probe() -> i64 { return f[DeclLocal]() }")
+    decl_subject_access("fn f[T: Factory]() -> i64 { let T = move { T.make() }; return T } fn probe() -> i64 { return f[DeclLocal]() }")
+    decl_subject_access("fn f[T: Factory]() -> Option[i64] { let T = try { Some(T.make()) }; return Some(T) } fn probe() -> Option[i64] { return f[DeclLocal]() }")
+    decl_subject_access("fn f[T: Factory]() -> i64 { let DeclLocal = { if let T = DeclLocal { value: T.make() } { let value = T.read() }; 0 }; return DeclLocal } fn probe() -> i64 { return f[DeclLocal]() }")
+    decl_subject_access("fn f[T: Factory]() -> i64 { let mut DeclLocal = { if let T = DeclLocal { value: T.make() } { let value = T.read() }; 0 }\nreturn DeclLocal } fn probe() -> i64 { return f[DeclLocal]() }")
+    // A type parameter becomes a value after its initializer, including when
+    // the next statement follows a line break rather than a semicolon.
+    decl_subject_access("fn f[T: Factory](local: DeclLocal) -> i64 { let T = local\nT.read(); return 0 } fn probe() -> i64 { return f[DeclLocal](DeclLocal { value: 7 }) }")
+    decl_subject_access("fn f[T: Factory](local: DeclLocal) -> i64 { let T = local\n{ let value = T.read(); } return 0 } fn probe() -> i64 { return f[DeclLocal](DeclLocal { value: 7 }) }")
+    decl_subject_access("fn f[T: Factory](local: DeclLocal) -> i64 { let T = local { let value = T.read(); } return 0 } fn probe() -> i64 { return f[DeclLocal](DeclLocal { value: 7 }) }")
+    decl_subject_access("fn f[T: Factory](local: DeclLocal) -> i64 { let T = if true { local } else { local }\n{ let value = T.read(); } return 0 } fn probe() -> i64 { return f[DeclLocal](DeclLocal { value: 7 }) }")
+    decl_subject_access("fn f[T: Factory](local: DeclLocal) -> i64 { let T = match true { true => local, false => local }\n{ let value = T.read(); } return 0 } fn probe() -> i64 { return f[DeclLocal](DeclLocal { value: 7 }) }")
+    decl_subject_access("fn f[T: Factory]() -> i64 { let T = DeclLocal { value: 7 }\n{ let value = T.read(); } return 0 } fn probe() -> i64 { return f[DeclLocal]() }")
+    decl_subject_access("fn f[T: Factory](local: DeclLocal) -> i64 { let create = || -> DeclLocal { local }; let T = create()\n{ let value = T.read(); } return 0 } fn probe() -> i64 { return f[DeclLocal](DeclLocal { value: 7 }) }")
+    decl_subject_access("fn f[T: Factory](local: DeclLocal) -> i64 { let DeclLocal = local if let T = DeclLocal { return T.read() } return 0 } fn probe() -> i64 { return f[DeclLocal](DeclLocal { value: 7 }) }")
+    decl_subject_access("fn f[T: Factory](local: DeclLocal) -> i64 { let T = local T.read(); return 0 } fn probe() -> i64 { return f[DeclLocal](DeclLocal { value: 7 }) }")
+    decl_subject_access("fn f[T: Factory]() -> i64 { let T = \"move\"\nT.len(); return 0 } fn probe() -> i64 { return f[DeclLocal]() }")
+}
+
+fn decl_generic_impl_subjects() {
+    decl_subject_access("struct Foo[U] { value: i64 } impl[U] Foo[U] { fn read(self) -> i64 { return self.value } fn f[T: Factory](self) -> i64 { while let T = Self { value: T.make() } { let value = T.read(); break } if let T = Self { value: T.make() } { return T.read() } return 0 } } fn probe(foo: Foo[i64]) -> i64 { return foo.f[DeclLocal]() }")
+    // Never instantiated: the generic-definition pass must also accept Self.
+    decl_subject_access("struct Foo[U] { value: i64 } impl[U] Foo[U] { fn read(self) -> i64 { return self.value } fn unused[T: Factory](self) -> i64 { if let T = Self { value: T.make() } { return T.read() } return 0 } }")
+}
+
+fn decl_self_projections() {
+    decl_subject_access("struct Record { Self: DeclLocal } impl DeclLocal { fn f[T: Factory](self, record: Record) -> i64 { while let T = record.Self { let value = T.read(); break } if let T = record.Self { return T.read() } return 0 } } fn probe(local: DeclLocal, record: Record) -> i64 { return local.f[DeclLocal](record) }")
+    decl_subject_access("struct Record { Self: DeclLocal } impl DeclLocal { fn f[T: Factory](self, record: Option[Record]) -> i64 { if let T = record?.Self { return if T.is_some() { 1 } else { 0 } } return 0 } } fn probe(local: DeclLocal, record: Option[Record]) -> i64 { return local.f[DeclLocal](record) }")
+    decl_subject_access("enum Record { Self } impl Record { fn read(self) -> i64 { return 7 } } impl DeclLocal { fn f[T: Factory](self) -> i64 { if let T = Record::Self { return T.read() } return 0 } } fn probe(local: DeclLocal) -> i64 { return local.f[DeclLocal]() }")
+}
+
+fn decl_associated() {
+    assert_eq(decl_const_value[4](), 4)
+    assert_eq(decl_closed_shadow[DeclBox[i64]](), 42)
+    assert_eq(decl_live_shadow[DeclBox[i64]](), 7)
+    assert_eq(decl_conditional_shadow[DeclBox[i64]](DeclLocal { value: 7 }), 42)
+    let unused = decl_fixture("trait Factory { fn make() -> i64 } fn unused[T: Factory]() -> i64 { if true { let T = 0 }; return T.make() }")
+    assert_eq(error_count(unused), 0)
+    // These functions stay uninstantiated: only definition checking can reject them.
+    decl_error("trait Factory { fn make() -> i64 } fn unused[T: Factory, U](U: T) -> i64 { return U.read() }", "E0913", "method `read` is absent from the declared bounds of `T`")
+    decl_error("trait Factory { fn make() -> i64 } fn unused[T: Factory, U](U: T) -> i64 { let U = U.read(); return 0 }", "E0913", "method `read` is absent from the declared bounds of `T`")
+    decl_error("trait Factory { fn make() -> i64 } fn unused[T: Factory, U](U: T) -> i64 { let mut U: i64 = { U.read() }; return 0 }", "E0913", "method `read` is absent from the declared bounds of `T`")
+    decl_error("trait Factory { fn make() -> i64 } fn unused[T: Factory, U](U: T) -> i64 { let U: i64 = U\n.read(); return 0 }", "E0913", "method `read` is absent from the declared bounds of `T`")
+    decl_error("trait Factory { fn make() -> i64 } fn unused[T: Factory](T: T) -> i64 { return T.read() }", "E0913", "method `read` is absent from the declared bounds of `T`")
+    decl_error("trait Factory { fn make() -> i64 } struct Holder[V] { value: V } fn unused[T: Factory, U](U: Holder[T]) -> i64 { return U.value.read() }", "E0913", "method `read` is absent from the declared bounds of `T`")
+    let receiver_bound = decl_fixture("trait Factory { fn read(self) -> i64 } fn unused[T: Factory, U](U: T) -> i64 { return U.read() }")
+    assert_eq(error_count(receiver_bound), 0)
+    let initializer_bound = decl_fixture("trait Factory { fn read(self) -> i64 } fn unused[T: Factory, U](U: T) -> i64 { let U = U.read()\n{ return U.lossy_to[i64]() } }")
+    assert_eq(error_count(initializer_bound), 0)
+    decl_error("fn f[T]() { T.inherent() }", "E0201", "no declared bound")
+    decl_error("fn f[T]() { let x = T.Red }", "E0201", "no declared bound")
+    decl_error("fn f[T]() { let x = T {} }", "E0201", "struct literal")
+    assert_eq(decl_generic[DeclBox[i64]](), 42)
+    assert_eq(decl_applied[DeclBox[i64], bool](), 42)
+    assert_eq(decl_legacy[DeclBox[i64]](), 42)
+    assert_eq(DeclBox[i64].make(), 42)
+    let c = decl_fixture("extern \"C\" fn foreign(value: i64) -> i64")
+    assert_eq(error_count(c), 0)
+    let callback = decl_fixture("fn f(cb: extern \"C\" fn(i64) -> i64) {}")
+    assert_eq(error_count(callback), 0)
+    let qualified = decl_fixture("struct Name {} impl Name { fn make() -> i64 { return 1 } } struct Value { make: i64 } fn f(Name: Value) -> i64 { return Name::make() }")
+    assert_eq(error_count(qualified), 0)
+    decl_error("struct Name {} impl Name { fn make() -> i64 { return 1 } } struct Value { make: i64 } fn f(Name: Value) { let value = Name.make }", "E0201", "ambiguous member access")
+}
+
+@test("checkout error", isolation: .process)
+fn decl_checkout_error() -> Result[void, i64] {
+    let payment: Result[void, i64] = Err(17)
+    try payment
+    assert(false)
+    return Ok(void)
+}
+
+@fuzz("parser bytes")
+fn decl_fuzz(input: String) { assert_eq(input, "input") }
+
+@bench
+fn decl_bench() {}
+
+test "legacy declaration block" { assert(true) }
+
+fn decl_discovery() {
+    match decl_checkout_error() { Ok(_) => assert(false), Err(error) => assert_eq(error, 17), }
+    decl_fuzz("input")
+    decl_bench()
+    let st = st_new(false)
+    write_state_cell(st.json_diagnostics, 1)
+    lex_source(st, "@test(\"display\", isolation: .process)\nfn real_name() -> Result[void, i64] { let value: Result[void, i64] = Err(9) try value return Ok(void) }\n@fuzz\nfn fuzz_input(input: String) {}\n@bench\nfn bench_work() {}\ntest \"old\" {}", "decl-ops.kova")
+    collect_aggregate_names(st, 0)
+    let tests = ivec_new()
+    collect_signatures(st, 0, tests)
+    assert_eq(error_count(st), 0)
+    assert_eq(ivec_len(tests), 8)
+    assert_eq(token_text(st, ivec_get(tests, 0)), "display")
+    assert_eq(discovered_test_function(st, tests, 0), "real_name")
+    assert_eq(test_discovery_id(st, tests, 0), "::real_name")
+    let mut i = 0
+    while i < ivec_len(st.declarations) {
+        emit_declaration(st, ivec_get(st.declarations, i))
+        i += 1
+    }
+    assert_eq(error_count(st), 0)
+    emit_test_main(st, tests)
+    let kir = buf_as_str(read_state_cell(st.kir_buf))
+    assert(suspend_contains(kir, "FN real_name res:void:i64"))
+    assert(suspend_contains(kir, "(call real_name)"))
+    assert(suspend_contains(kir, "annotated test returned Err"))
+    assert(!suspend_contains(kir, "(call fuzz_input)"))
+    decl_error("@test\n@bench\nfn duplicate() {}", "E0802", "conflicting test discovery")
+    decl_error("@test\nstruct Wrong {}", "E0801", "cannot target struct")
+}
+
+fn decl_warning(st: CompilerState, index: i64, line: i64, col: i64, length: i64, message: String) {
+    assert_eq(svec_get(st.diagnostic_strings, index * 4 + 1), "W0921")
+    assert_eq(svec_get(st.diagnostic_strings, index * 4 + 3), "warning")
+    let text = svec_get(st.diagnostic_strings, index * 4 + 2)
+    assert(suspend_contains(text, message))
+    assert(suspend_contains(text, "hint:"))
+    assert_eq(ivec_get(st.diagnostic_spans, index * 3), line)
+    assert_eq(ivec_get(st.diagnostic_spans, index * 3 + 1), col)
+    assert_eq(ivec_get(st.diagnostic_spans, index * 3 + 2), length)
+}
+
+fn decl_annotation_layout() {
+    assert_eq(STRICT_ANNOTATION_LAYOUT_ERROR, 0)
+    let inline = decl_fixture("  @no_alloc @pure pub fn first() {}\nfn recovered() {}")
+    assert_eq(error_count(inline), 0)
+    assert_eq(ivec_len(inline.declarations), 2)
+    assert_eq(svec_len(inline.diagnostic_strings), 8)
+    decl_warning(inline, 0, 1, 3, 9, "separate lines")
+    decl_warning(inline, 1, 1, 13, 5, "separate lines")
+    let blank = decl_fixture("@no_alloc\n\nfn first() {}\nfn recovered() {}")
+    assert_eq(error_count(blank), 0)
+    assert_eq(ivec_len(blank.declarations), 2)
+    assert_eq(svec_len(blank.diagnostic_strings), 4)
+    decl_warning(blank, 0, 1, 1, 9, "blank line")
+    let stacked = decl_fixture("@no_alloc\n\n@pure\nfn first() {}")
+    assert_eq(error_count(stacked), 0)
+    assert_eq(svec_len(stacked.diagnostic_strings), 4)
+    let comments = decl_fixture("@no_alloc\n// attached comment\nfn first() {}")
+    assert_eq(error_count(comments), 0)
+    assert_eq(svec_len(comments.diagnostic_strings), 0)
+    let multiline = decl_fixture("@inline(\n    .always\n) fn first() {}")
+    assert_eq(error_count(multiline), 0)
+    assert_eq(svec_len(multiline.diagnostic_strings), 4)
+    decl_warning(multiline, 0, 1, 1, 7, "separate lines")
+    let crlf = decl_fixture("@pure\r\n\r\nfn first() {}")
+    assert_eq(error_count(crlf), 0)
+    decl_warning(crlf, 0, 1, 1, 5, "blank line")
+    let hints = decl_fixture("fn f(value: bool) -> i64 { if @likely(value) { return 1 } if @unlikely(value) { return 2 } return 0 }")
+    assert_eq(error_count(hints), 0)
+    assert_eq(svec_len(hints.diagnostic_strings), 0)
+    let leading = decl_fixture("pub @pure\nfn first() {}")
+    assert_eq(error_count(leading), 0)
+    decl_warning(leading, 0, 1, 5, 5, "separate lines")
+    let clean = decl_fixture("@no_alloc\n@pure\npub fn first() {}")
+    assert_eq(error_count(clean), 0)
+    assert_eq(svec_len(clean.diagnostic_strings), 0)
+}
+
+fn decl_layout_snapshot_compatibility() {
+    let legacy = st_new(false)
+    write_state_cell(legacy.json_diagnostics, 1)
+    write_state_cell(legacy.structured_output, 1)
+    lex_source(legacy, "@pure fn legacy_snapshot() {}", "legacy-layout.kova")
+    collect_aggregate_names(legacy, 0)
+    assert_eq(error_count(legacy), 0)
+    assert_eq(svec_len(legacy.diagnostic_strings), 0)
+    let modern = st_new(false)
+    write_state_cell(modern.json_diagnostics, 1)
+    write_state_cell(modern.structured_output, 1)
+    write_state_cell(modern.check_only, 1)
+    lex_source(modern, "@pure fn check_snapshot() {}", "check-layout.kova")
+    collect_aggregate_names(modern, 0)
+    assert_eq(error_count(modern), 0)
+    decl_warning(modern, 0, 1, 1, 5, "separate lines")
+}
+
+// Build the same harness with only STRICT_ANNOTATION_LAYOUT_ERROR flipped to
+// exercise fatal severity and declaration recovery, without changing fixtures.
+fn decl_strict_layout_recovery() {
+    let st = st_new(false)
+    write_state_cell(st.json_diagnostics, 1)
+    lex_source(st, "@no_alloc fn first() {}\nfn recovered() {}", "strict-layout.kova")
+    collect_aggregate_names(st, 0)
+    let tests = ivec_new()
+    collect_signatures(st, 0, tests)
+    assert_eq(error_count(st), 1)
+    assert_eq(ivec_len(st.declarations), 2)
+    assert_eq(svec_get(st.diagnostic_strings, 1), "E0921")
+    assert_eq(svec_get(st.diagnostic_strings, 3), "error")
+}
+
+fn main() {
+    if STRICT_ANNOTATION_LAYOUT_ERROR != 0 {
+        decl_strict_layout_recovery()
+        println("syntax unification strict layout recovery PASS")
+        return
+    }
+    decl_strings()
+    decl_hir_concat()
+    decl_associated()
+    decl_conditional_subjects()
+    decl_initializer_subjects()
+    decl_generic_impl_subjects()
+    decl_self_projections()
+    decl_discovery()
+    decl_annotation_layout()
+    decl_layout_snapshot_compatibility()
+    println("syntax unification declaration operations PASS")
+}
+
+*/

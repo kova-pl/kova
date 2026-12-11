@@ -17,15 +17,15 @@ LLVM23_BIN = Path(os.environ.get("LLVM23_BIN", Path(shutil.which("clang-23") or 
 EXEC_TMP_ROOT = Path(tempfile.gettempdir())
 
 DEV_CACHE_MODULES = [
-    "feature_gate.keel",
-    "wire_canonical.keel",
-    "pass_fingerprint.keel",
-    "chunk_kview.keel",
-    "lean_disk_gc.keel",
-    "blast_canary.keel",
-    "pipeline_bridge.keel",
-    "cas_gc_quota.keel",
-    "cas_singleflight.keel",
+    "feature_gate.kova",
+    "wire_canonical.kova",
+    "pass_fingerprint.kova",
+    "chunk_kview.kova",
+    "lean_disk_gc.kova",
+    "blast_canary.kova",
+    "pipeline_bridge.kova",
+    "cas_gc_quota.kova",
+    "cas_singleflight.kova",
 ]
 
 
@@ -44,8 +44,8 @@ class TestD7PipelineWiring(unittest.TestCase):
             pkg_dir = Path(tmp)
             for mod in DEV_CACHE_MODULES:
                 (pkg_dir / mod).symlink_to(REPO_ROOT / "compiler/dev_cache" / mod)
-            test_dst = pkg_dir / "test_d7_pipeline_wiring.keel"
-            shutil.copy2(REPO_ROOT / "tests/dev_cache/test_d7_pipeline_wiring.keel", test_dst)
+            test_dst = pkg_dir / "test_d7_pipeline_wiring.kova"
+            shutil.copy2(REPO_ROOT / "tests/dev_cache/test_d7_pipeline_wiring.kova", test_dst)
             proc = subprocess.run(
                 [str(KOVA_BIN), "test", "--sanitize=mem", str(test_dst)],
                 cwd=str(pkg_dir),
@@ -127,14 +127,14 @@ release_fast:
             self.assertNotIn("dev_cache", nm_out)
 
     def test_stage1_mainline_hooks_present_and_clean(self) -> None:
-        cli_src = (REPO_ROOT / "compiler/driver_cli.keel").read_text(encoding="utf-8")
-        main_src = (REPO_ROOT / "compiler/driver_main.keel").read_text(encoding="utf-8")
+        cli_src = (REPO_ROOT / "compiler/driver_cli.kova").read_text(encoding="utf-8")
+        main_src = (REPO_ROOT / "compiler/driver_main.kova").read_text(encoding="utf-8")
         bmeta_src = "\n".join(
             path.read_text(encoding="utf-8")
-            for path in sorted((REPO_ROOT / "compiler").glob("bmeta*.keel"))
+            for path in sorted((REPO_ROOT / "compiler").glob("bmeta*.kova"))
         )
-        engine_src = (REPO_ROOT / "compiler/build_engine.keel").read_text(encoding="utf-8")
-        cas_src = (REPO_ROOT / "compiler/build_cas.keel").read_text(encoding="utf-8")
+        engine_src = (REPO_ROOT / "compiler/build_engine.kova").read_text(encoding="utf-8")
+        cas_src = (REPO_ROOT / "compiler/build_cas.kova").read_text(encoding="utf-8")
 
         self.assertIn("--compiler-dev", cli_src)
         self.assertIn("--dev-cache-max-bytes", cli_src)

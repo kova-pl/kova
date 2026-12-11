@@ -1,0 +1,459 @@
+package kova_stage1
+
+// Build as a replacement for kova_s1.kova's main, retaining its full imports
+// and helpers (as in syntax_unification_lexer_test.kova). Add std.sync to those
+// imports. Negative cases use the real parser; positive cases execute the new
+// syntax, including side effects that would expose eager lowering.
+import runtime_abi
+import lexer
+import parser
+import hir_cfg
+import std.sync
+
+// Match std.task's existing ABI bindings; runtime_abi already declares the
+// monotonic clock with the compiler's legacy i64 signature.
+extern "C" fn keel_vthread_isolated_create(workers: i64, max_tasks: i64) -> i64
+extern "C" fn keel_vthread_spawn_dispatch(manager: i64, entry: i64, arg: i64) -> i64
+extern "C" fn keel_vthread_join(manager: i64, deadline_ns: i64) -> i64
+extern "C" fn keel_vthread_destroy(manager: i64)
+
+struct SyntaxLeaf { value: i64 }
+struct SyntaxNode { leaf: Option[SyntaxLeaf], value: i64 }
+enum SyntaxChoice { Value(i64), Empty }
+
+impl SyntaxNode {
+    fn add(self, other: i64) -> i64 { return self.value + other }
+    fn child(self) -> Option[SyntaxLeaf] { return self.leaf }
+}
+
+fn syntax_bump(counter: StateCell) -> i64 {
+    write_state_cell(counter, read_state_cell(counter) + 1)
+    return read_state_cell(counter)
+}
+
+fn syntax_optional(counter: StateCell, present: bool) -> Option[SyntaxNode] {
+    let _count = syntax_bump(counter)
+    if !present { return None }
+    return Some(SyntaxNode { leaf: Some(SyntaxLeaf { value: 9 }), value: 20 })
+}
+
+fn syntax_option_try(counter: StateCell, value: Option[i64]) -> Option[i64] {
+    defer { write_state_cell(counter, read_state_cell(counter) * 10 + 1) }
+    defer { write_state_cell(counter, read_state_cell(counter) * 10 + 2) }
+    let payload = try value
+    write_state_cell(counter, read_state_cell(counter) * 10 + 3)
+    return Some(payload + 1)
+}
+
+fn syntax_result_try(counter: StateCell, fail: bool) -> Result[i64, i64] {
+    defer { write_state_cell(counter, read_state_cell(counter) * 10 + 1) }
+    errdefer { write_state_cell(counter, read_state_cell(counter) * 10 + 2) }
+    let input: Result[i64, i64] = if fail { Err(7) } else { Ok(8) }
+    let payload = try input
+    return Ok(payload + 1)
+}
+
+fn syntax_recover_then_try() -> Result[i64, i64] {
+    let nested: Result[Result[i64, i64], i64] = Err(9)
+    let value = try (nested catch error { Ok(error) })
+    return Ok(value + 1)
+}
+
+fn syntax_guard(choice: SyntaxChoice) -> i64 {
+    let SyntaxChoice.Value(value) = choice else { return -1 }
+    return value
+}
+
+fn syntax_pattern_value(value: Option[i64]) -> i64 {
+    if let Some(payload) = value { payload + 1 } else { 0 }
+}
+
+fn syntax_statement_pattern(first: bool, value: Option[i64]) -> i64 {
+    let mut out = 0
+    while true {
+        if first { out = 1 } else if let Some(payload) = value { out = payload }
+        break
+    }
+    return out
+}
+
+fn syntax_statement_chain(counter: StateCell, input: Option[i64], flag: bool) {
+    if let Some(value) = input {
+        write_state_cell(counter, value)
+    } else if flag {
+        write_state_cell(counter, 2)
+    }
+    while true {
+        if let Some(value) = input {
+            write_state_cell(counter, read_state_cell(counter) + value)
+        } else if let Some(value) = input {
+            write_state_cell(counter, value)
+        } else if flag {
+            write_state_cell(counter, read_state_cell(counter) + 3)
+        }
+        break
+    }
+}
+
+fn syntax_tail_optional(input: Option[SyntaxLeaf]) -> Option[i64] {
+    if let Some(value) = input { input } else { input }?.value
+}
+
+fn syntax_tail_coalesce(input: Option[i64]) -> i64 {
+    if let Some(value) = input { input } else { input }
+        ?? 19
+}
+
+fn syntax_match_catch(counter: StateCell, flag: bool, fail: bool) -> i64 {
+    let value = match flag {
+        true => syntax_result_try(counter, fail),
+        false => syntax_result_try(counter, fail),
+    } catch error { error + 10 }
+    return value
+}
+
+fn syntax_guarded_try(counter: StateCell, node: Option[SyntaxNode], argument: Option[i64]) -> Option[i64] {
+    let value = node?.add(try argument)
+    let _count = syntax_bump(counter)
+    return Some(value ?? 0)
+}
+
+fn syntax_fallback_try(counter: StateCell, first: Option[i64], fallback: Option[i64]) -> Option[i64] {
+    let value = first ?? try fallback
+    let _count = syntax_bump(counter)
+    return Some(value)
+}
+
+fn syntax_expressions() {
+    let counter = new_state_cell(0)
+    let contextual: Option[i64] = Some(SyntaxLeaf { value: 10 })?.value
+    let grouped: Option[i64] = (Some(SyntaxLeaf { value: 11 }))?.value
+    assert_eq(contextual ?? 0, 10)
+    assert_eq(grouped ?? 0, 11)
+    let absent: Option[SyntaxNode] = None
+    assert_eq(absent?.add(syntax_bump(counter)) ?? -1, -1)
+    assert_eq(read_state_cell(counter), 0)
+    let missing = syntax_optional(counter, false)?.child()?.value
+    assert_eq(missing ?? 17, 17)
+    assert_eq(read_state_cell(counter), 1)
+    let present = syntax_optional(counter, true)
+    assert_eq(present?.add(syntax_bump(counter)) ?? -1, 23)
+    assert_eq(read_state_cell(counter), 3)
+    let flat: Option[SyntaxLeaf] = present?.leaf
+    assert_eq(flat?.value ?? -1, 9)
+    let method_flat: Option[SyntaxLeaf] = present?.child()
+    assert_eq(method_flat?.value ?? -1, 9)
+    let no_leaf: Option[SyntaxNode] = Some(SyntaxNode { leaf: None, value: 4 })
+    assert_eq(no_leaf?.leaf?.value ?? 6, 6)
+    assert_eq(read_state_cell(counter), 3)
+    let first: Option[i64] = Some(12)
+    let second: Option[i64] = None
+    assert_eq(first ?? second ?? syntax_bump(counter), 12)
+    assert_eq(read_state_cell(counter), 3)
+    assert_eq(second ?? second ?? syntax_bump(counter), 4)
+    assert_eq(read_state_cell(counter), 4)
+    assert_eq(syntax_guarded_try(counter, absent, None) ?? -1, 0)
+    assert_eq(read_state_cell(counter), 5)
+    assert_eq(syntax_guarded_try(counter, present, None) ?? -1, -1)
+    assert_eq(read_state_cell(counter), 5)
+    assert_eq(syntax_guarded_try(counter, present, Some(2)) ?? -1, 22)
+    assert_eq(read_state_cell(counter), 6)
+    assert_eq(syntax_fallback_try(counter, Some(4), None) ?? -1, 4)
+    assert_eq(read_state_cell(counter), 7)
+    assert_eq(syntax_fallback_try(counter, None, None) ?? -1, -1)
+    assert_eq(read_state_cell(counter), 7)
+    let continued = second
+        ?? 21
+    assert_eq(continued, 21)
+    assert_eq(Some(8) ?? 0, 8)
+    assert_eq(syntax_pattern_value(Some(6)), 7)
+    assert_eq(syntax_pattern_value(None), 0)
+    assert_eq(syntax_statement_pattern(false, Some(7)), 7)
+    assert_eq(syntax_statement_pattern(false, None), 0)
+    assert_eq(syntax_statement_pattern(true, Some(7)), 1)
+    let chain_counter = new_state_cell(0)
+    syntax_statement_chain(chain_counter, None, false)
+    assert_eq(read_state_cell(chain_counter), 0)
+    syntax_statement_chain(chain_counter, None, true)
+    assert_eq(read_state_cell(chain_counter), 5)
+    syntax_statement_chain(chain_counter, Some(7), false)
+    assert_eq(read_state_cell(chain_counter), 14)
+    syntax_statement_chain(chain_counter, Some(8), true)
+    assert_eq(read_state_cell(chain_counter), 16)
+    assert_eq(syntax_tail_optional(Some(SyntaxLeaf { value: 23 })) ?? -1, 23)
+    assert_eq(syntax_tail_optional(None) ?? -1, -1)
+    assert_eq(syntax_tail_coalesce(Some(24)), 24)
+    assert_eq(syntax_tail_coalesce(None), 19)
+    assert_eq(if let Some(value) = first { value } else { 0 }, 12)
+    let chosen = if let Some(value) = second { value } else if let Some(value) = first { value } else { -1 }
+    assert_eq(chosen, 12)
+    assert_eq(syntax_guard(SyntaxChoice.Value(11)), 11)
+    assert_eq(syntax_guard(SyntaxChoice.Empty), -1)
+    let Ok(ok) = syntax_result_try(counter, false) else { assert(false) }
+    assert_eq(ok, 9)
+    assert_eq(read_state_cell(counter), 71)
+    let mut iterations = 0
+    while iterations < 3 {
+        iterations += 1
+        let Some(value) = second else { continue }
+        assert_eq(value, -1)
+    }
+    assert_eq(iterations, 3)
+    while true {
+        let Some(value) = second else { break }
+        assert_eq(value, -1)
+    }
+    let base = SyntaxLeaf { value: 1 }
+    let updated = SyntaxLeaf { value: 2, ..base, }
+    assert_eq(updated.value, 2)
+}
+
+fn syntax_cleanup_and_catch() {
+    let counter = new_state_cell(0)
+    assert_eq(syntax_option_try(counter, None) ?? -1, -1)
+    assert_eq(read_state_cell(counter), 21)
+    write_state_cell(counter, 0)
+    assert_eq(syntax_option_try(counter, Some(5)) ?? -1, 6)
+    assert_eq(read_state_cell(counter), 321)
+    write_state_cell(counter, 0)
+    let recovered = syntax_result_try(counter, true) catch error { error + 10 }
+    assert_eq(recovered, 17)
+    assert_eq(read_state_cell(counter), 21)
+    write_state_cell(counter, 0)
+    assert_eq(syntax_result_try(counter, false) catch { syntax_bump(counter) }, 9)
+    assert_eq(read_state_cell(counter), 1)
+    let failure: Result[i64, i64] = Err(2)
+    assert_eq(failure catch 15, 15)
+    let other: Result[SyntaxLeaf, i64] = Err(2)
+    let leaf = other catch (SyntaxLeaf { value: 22 })
+    assert_eq(leaf.value, 22)
+    let boolean: Result[bool, bool] = Err(true)
+    if (boolean catch error { error }) { write_state_cell(counter, read_state_cell(counter) + 1) }
+    assert_eq(read_state_cell(counter), 2)
+    let unit: Result[void, i64] = Err(3)
+    unit catch {}
+    let old: Result[i64, i64] = Err(5)
+    assert_eq(old catch error { error + 1 }, 6)
+    assert_eq(syntax_recover_then_try() catch 0, 10)
+    assert_eq(syntax_match_catch(counter, true, true), 17)
+    assert_eq(syntax_match_catch(counter, false, true), 17)
+    assert_eq(syntax_match_catch(counter, true, false), 9)
+    assert_eq(syntax_match_catch(counter, false, false), 9)
+}
+
+fn syntax_parse_fixture(source: String) -> CompilerState {
+    let st = st_new(false)
+    write_state_cell(st.json_diagnostics, 1)
+    lex_source(st, source, "syntax-control-flow.kova")
+    collect_aggregate_names(st, 0)
+    if error_count(st) != 0 { return st }
+    enable_unwind_defers(st)
+    let tests = ivec_new()
+    collect_signatures(st, 0, tests)
+    if error_count(st) != 0 { return st }
+    let mut i = 0
+    while i < ivec_len(st.declarations) {
+        emit_declaration(st, ivec_get(st.declarations, i))
+        i += 1
+    }
+    return st
+}
+
+fn syntax_require_error(source: String, code: String, message: String) {
+    let st = syntax_parse_fixture(source)
+    let mut found = false
+    let mut i = 0
+    while i < svec_len(st.diagnostic_strings) {
+        if svec_get(st.diagnostic_strings, i + 1) == code &&
+            suspend_contains(svec_get(st.diagnostic_strings, i + 2), message) { found = true }
+        i += 4
+    }
+    if !found {
+        i = 0
+        while i < svec_len(st.diagnostic_strings) {
+            println(svec_get(st.diagnostic_strings, i + 1) + ": " + svec_get(st.diagnostic_strings, i + 2))
+            i += 4
+        }
+    }
+    assert_msg(found, source)
+}
+
+fn syntax_diagnostics() {
+    // Guarded payloads are borrowed until conditional source moves are tracked.
+    syntax_require_error("struct Handle { value: i64 } impl Handle { fn consume(move self) -> i64 { return self.value } } fn f(opt: Option[Handle]) { opt?.consume() if let Some(move handle) = opt { handle.consume() } }", "E0713", "cannot move borrowed")
+    syntax_require_error("struct Handle { value: i64 } impl Handle { fn destroy(self) -> i64 { return self.value } } fn f(opt: Option[Handle]) { opt?.destroy() }", "E0713", "cannot move borrowed")
+    syntax_require_error("struct Handle { value: i64 } impl Handle { fn consume[T](move self, value: T) -> i64 { return self.value } } fn f(opt: Option[Handle]) { opt?.consume[i64](1) }", "E0713", "cannot move borrowed")
+    syntax_require_error("@unique struct Handle { value: i64 } impl Handle { fn consume(move self) -> i64 { return self.value } } fn f(move opt: Option[Handle]) { opt?.consume() }", "E0713", "cannot move borrowed")
+    let borrowed_optional = syntax_parse_fixture("struct Handle { value: i64 } impl Handle { fn read(self) -> i64 { return self.value } fn consume(move self) {} } fn f(opt: Option[Handle]) -> i64 { let value = opt?.read() ?? 0 if let Some(move handle) = opt { handle.consume() } return value }")
+    assert_eq(error_count(borrowed_optional), 0)
+    syntax_require_error("fn f() -> i64 { let Some(x) = Some(1) else {} return x }", "E0844", "must diverge")
+    syntax_require_error("fn f(b: bool) -> i64 { let Some(x) = Some(1) else { if b { return 0 } } return x }", "E0844", "must diverge")
+    syntax_require_error("fn f() -> i64 { let Some(x) = Some(1) else { while true { break } } return x }", "E0844", "must diverge")
+    // sizeof type-checks its operand but never executes its assertion.
+    syntax_require_error("fn f(v: Option[i64]) -> i64 { let Some(x) = v else { let _size = sizeof(assert(false)) } return x }", "E0844", "must diverge")
+    syntax_require_error("fn f(v: Option[i64]) -> i64 { let Some(x) = v else { let _size = sizeof(assert_msg(false, \"unused\")) } return x }", "E0844", "must diverge")
+    syntax_require_error("fn f(v: Option[i64]) -> i64 { let Some(x) = v else { let _size = sizeof(sizeof(assert(false))) } return x }", "E0844", "must diverge")
+    syntax_require_error("fn f(v: Option[i64]) -> i64 { let _size = sizeof(assert(false)) let Some(x) = v else {} return x }", "E0844", "must diverge")
+    syntax_require_error("fn f(v: Option[i64], flag: bool) -> i64 { let Some(x) = v else { match flag { true => { assert(false) }, false => { assert(true) } } } return x }", "E0844", "must diverge")
+    syntax_require_error("fn f(v: Option[i64], flag: bool) -> i64 { let Some(x) = v else { match flag { true => { assert(false) }, false => { assert(flag) } } } return x }", "E0844", "must diverge")
+    syntax_require_error("fn f() -> i64 { let Some(x) = Some(1) else { return x } return x }", "E0201", "undefined variable")
+    syntax_require_error("fn f() { let Some(x) = Some(1) }", "E0844", "irrefutable")
+    syntax_require_error("fn f() -> Option[i64] { errdefer {} return None }", "E0205", "errdefer")
+    syntax_require_error("fn f(v: Option[i64]) -> Result[i64, i64] { return Ok(try v) }", "E0205", "return an Option")
+    syntax_require_error("fn f() -> Option[i64] { return Some(try 1) }", "E0205", "Result or Option operand")
+    syntax_require_error("fn f(v: Result[i64, i64]) -> Option[i64] { return Some(try v) }", "E0205", "Result return type")
+    syntax_require_error("fn f(v: Result[i64, i64]) -> Result[i64, i64] { return Ok(try v catch 0) }", "E0207", "Result operand")
+    syntax_require_error("fn f() -> i64 { return 1 ?? 2 }", "E0202", "Option operand")
+    syntax_require_error("struct S { v: i64 } fn f(s: S) { let x = s?.v }", "E0202", "Option receiver")
+    syntax_require_error("fn f(v: Result[i64, i64]) -> i64 { return v catch {} }", "E0202", "produce a value")
+    syntax_require_error("fn f(v: Result[i64, i64]) -> i64 { return v catch e { true } }", "E0202", "recovery branch")
+    syntax_require_error("struct S { v: i64 } fn f(v: Result[S, i64]) -> S { return v catch S { v: 1 } }", "E0101", "expected an expression")
+    syntax_require_error("struct S { v: i64 } fn f(s: S) -> S { return S { ..s, v: 2 } }", "E0200", "last initializer")
+    syntax_require_error("struct S { v: i64 } fn f(s: S) -> S { return S { ..s, ..s } }", "E0200", "duplicate struct spread")
+    syntax_require_error("fn f(v: Option[i64]) -> i64 { return if let Some(x) = v { x } }", "E0101", "expected `else`")
+    syntax_require_error("fn f(v: Option[i64]) -> i64 { return if let Some(x) = v { x } else { true } }", "E0202", "if expression branch")
+    syntax_require_error("fn f(v: Option[i64]) -> i64 { return if let Some(x) = v { x } else { x } }", "E0201", "undefined variable")
+    syntax_require_error("struct S { value: i64 } fn f(v: Result[bool, i64]) { if v catch S { return } }", "E0201", "undefined variable `S`")
+    syntax_require_error("fn f() { select { x = tick_ns(0) => {} } }", "E0101", "only a recv")
+    syntax_require_error("fn f() { select { tick_ns(true) => {} } }", "E0853", "tick_ns duration")
+    let diverges = syntax_parse_fixture("fn f(v: Option[i64]) -> i64 { let Some(x) = v else { while true {} } return x }")
+    assert_eq(error_count(diverges), 0)
+    let asserted = syntax_parse_fixture("fn f(v: Option[i64]) -> i64 { let Some(x) = v else { assert(false) } return x }")
+    assert_eq(error_count(asserted), 0)
+    let sizeof_then_return = syntax_parse_fixture("fn f(v: Option[i64]) -> i64 { let Some(x) = v else { let _size = sizeof(assert(false)) return 0 } return x }")
+    assert_eq(error_count(sizeof_then_return), 0)
+    let sizeof_then_assert = syntax_parse_fixture("fn f(v: Option[i64]) -> i64 { let Some(x) = v else { let _size = sizeof(assert(false)) assert(false) } return x }")
+    assert_eq(error_count(sizeof_then_assert), 0)
+    let match_asserted = syntax_parse_fixture("fn f(v: Option[i64], flag: bool) -> i64 { let Some(x) = v else { match flag { true => { assert(false) }, false => { assert(false) } } } return x }")
+    assert_eq(error_count(match_asserted), 0)
+    let match_assert_msg = syntax_parse_fixture("fn f(v: Option[i64], flag: bool) -> i64 { let Some(x) = v else { match flag { true => { assert_msg(false, \"missing\") }, false => assert(false) } } return x }")
+    assert_eq(error_count(match_assert_msg), 0)
+    let trapped = syntax_parse_fixture("extern \"c\" fn keel_trap(message: String) fn f(v: Option[i64]) -> i64 { let Some(x) = v else { unsafe { keel_trap(\"missing\") } } return x }")
+    assert_eq(error_count(trapped), 0)
+    let literal = syntax_parse_fixture("fn f(v: bool) -> i64 { let true = v else { return 0 } return 1 }")
+    assert_eq(error_count(literal), 0)
+    let named_type = syntax_parse_fixture("struct S { value: i64 } fn f(v: Result[i64, i64]) -> i64 { return v catch S { S + 1 } }")
+    assert_eq(error_count(named_type), 0)
+    let after_if = syntax_parse_fixture("fn f(v: Result[i64, i64]) -> i64 { if false {} v catch error { error } }")
+    assert_eq(error_count(after_if), 0)
+    let after_match = syntax_parse_fixture("fn value() -> Result[i64, i64] { return Err(7) } fn f(flag: bool) -> i64 { let n = match flag { true => value(), false => value() } catch error { error } return n }")
+    assert_eq(error_count(after_match), 0)
+    let nested_match = syntax_parse_fixture("fn value() -> Result[i64, i64] { return Err(7) } fn f(flag: bool) -> i64 { return match match flag { true => true, false => false } { true => value(), false => value() } catch error { error } }")
+    assert_eq(error_count(nested_match), 0)
+    // Outer braces belong to the head; only parentheses enable error binding.
+    let head = syntax_parse_fixture("fn f(v: Result[bool, i64], fallback: bool) -> i64 { if v catch fallback { return 1 } return 0 }")
+    assert_eq(error_count(head), 0)
+    let while_head = syntax_parse_fixture("fn value() -> Result[bool, i64] { return Err(1) } fn f(fallback: bool) { while value() catch fallback { break } }")
+    assert_eq(error_count(while_head), 0)
+    let for_head = syntax_parse_fixture("fn f(value: Result[[]i64, i64], fallback: []i64) { for x in value catch fallback {} }")
+    assert_eq(error_count(for_head), 0)
+    let match_head = syntax_parse_fixture("fn f(value: Result[i64, i64], fallback: i64) -> i64 { return match value catch fallback { _ => 1 } }")
+    assert_eq(error_count(match_head), 0)
+    let completed_match_in_head = syntax_parse_fixture("fn value() -> Result[bool, i64] { return Err(7) } fn f(flag: bool, fallback: bool) -> i64 { if match flag { true => value(), false => value() } catch fallback { return 1 } return 0 }")
+    assert_eq(error_count(completed_match_in_head), 0)
+    let completed_match_in_match_head = syntax_parse_fixture("fn value() -> Result[i64, i64] { return Err(7) } fn f(flag: bool, fallback: i64) -> i64 { return match match flag { true => value(), false => value() } catch fallback { _ => 1 } }")
+    assert_eq(error_count(completed_match_in_match_head), 0)
+}
+
+fn syntax_cfg_cleanup(option: bool) {
+    let hir = hir_module("syntax-cleanup")
+    let integer = hir_add_type(hir.types, hir_type(HIR_TY_I64, "i64"))
+    let mut wrapper = hir_type(if option { HIR_TY_OPTION } else { HIR_TY_RESULT }, "carrier")
+    wrapper.element = integer
+    wrapper.second = integer
+    let carrier = hir_add_type(hir.types, wrapper)
+    let func_id = hir_add_fn(hir, "propagate", carrier)
+    let func = hir.functions.index_get(func_id.slot)
+    let binding = hir_add_binding(func, HirBinding {
+        name: "input", type_id: carrier, is_param: true, span_pos: 1,
+    })
+    let mut cleanup = hir_stmt(HIR_STMT_DEFER, 2)
+    cleanup.body = hir_add_body(hir)
+    let cleanup_id = hir_add_stmt(hir, func.body, cleanup)
+    let mut attempt = hir_expr(HIR_EXPR_TRY, integer, 3)
+    attempt.operand = hir_var(hir, func, binding, 3)
+    let mut statement = hir_stmt(HIR_STMT_EXPR, 3)
+    statement.value = hir_add_expr(hir, attempt)
+    let _statement = hir_add_stmt(hir, func.body, statement)
+    let diagnostics = Vec[HirDiagnostic].new()
+    let cfg = hir_build_cfg(hir, func, diagnostics)
+    assert_eq(diagnostics.len(), 0)
+    let check = if option { HIR_CFG_TEST_NONE } else { HIR_CFG_TEST_ERROR }
+    let reason = if option { HIR_EXIT_NORMAL } else { HIR_EXIT_ERROR }
+    let mut found_test = false
+    let mut found_cleanup = false
+    let mut i = 0
+    while i < cfg.blocks.len() {
+        let block = cfg.blocks.index_get(i)
+        if block.terminator.kind == HIR_TERM_BRANCH && block.terminator.check_kind == check { found_test = true }
+        let mut j = 0
+        while j < block.ops.len() {
+            let op = block.ops.index_get(j)
+            if op.kind == HIR_CFG_CLEANUP && op.stmt.slot == cleanup_id.slot && op.reason == reason { found_cleanup = true }
+            j += 1
+        }
+        i += 1
+    }
+    assert(found_test)
+    assert(found_cleanup)
+}
+
+fn syntax_cfg_errdefer(reference: bool) {
+    let hir = hir_module("syntax-errdefer")
+    let integer = hir_add_type(hir.types, hir_type(HIR_TY_I64, "i64"))
+    let mut wrapper = hir_type(HIR_TY_OPTION, "Option")
+    wrapper.element = integer
+    let option = hir_add_type(hir.types, wrapper)
+    let ret = if reference { hir_ref_type(hir.types, option, HIR_REF_ANY) } else { option }
+    let func = hir.functions.index_get(hir_add_fn(hir, "cleanup", ret).slot)
+    let mut cleanup = hir_stmt(HIR_STMT_ERRDEFER, 9)
+    cleanup.body = hir_add_body(hir)
+    let _cleanup = hir_add_stmt(hir, func.body, cleanup)
+    let diagnostics = Vec[HirDiagnostic].new()
+    let _cfg = hir_build_cfg(hir, func, diagnostics)
+    assert_eq(diagnostics.len(), if reference { 0 } else { 1 })
+    if !reference { assert_eq(diagnostics.index_get(0).code, "E0205") }
+}
+
+fn syntax_select_worker() {
+    let channel = Channel.create(1)
+    defer channel.destroy()
+    channel.send(31) catch { assert(false) }
+    let received = select biased {
+        value = recv(channel) => { value catch { -1 } },
+        tick_ns(0) => -2,
+    }
+    assert_eq(received, 31)
+    channel.close()
+    let closed = select {
+        value = recv(channel) => { match value { Err(SyncErr.Closed) => 1, _ => 0 } },
+    }
+    assert_eq(closed, 1)
+    assert_eq(select { tick_ns(-1) => 4 }, 4)
+    assert_eq(select { tick(0) => 5 }, 5)
+    let max_ns: u64 = 18446744073709551615
+    assert_eq(select biased {
+        tick(9223372036854775807) => -1,
+        tick_ns(max_ns) => -2,
+        tick(0) => 8,
+    }, 8)
+    // The old receive binding remains available during migration.
+    assert_eq(select { value = recv(channel) => { value catch { 7 } } }, 7)
+}
+
+fn keel_vthread_entry(entry: i64, arg: i64) { syntax_select_worker() }
+
+fn main() {
+    syntax_expressions()
+    syntax_cleanup_and_catch()
+    syntax_diagnostics()
+    syntax_cfg_cleanup(true)
+    syntax_cfg_cleanup(false)
+    syntax_cfg_errdefer(false)
+    syntax_cfg_errdefer(true)
+    let manager = unsafe { keel_vthread_isolated_create(1, 1) }
+    defer { unsafe { keel_vthread_destroy(manager) } }
+    assert_eq(unsafe { keel_vthread_spawn_dispatch(manager, 1, 0) }, 0)
+    assert_eq(unsafe { keel_vthread_join(manager, keel_monotonic_now_ns() + 5000000000) }, 1)
+    println("syntax unification control flow PASS")
+}

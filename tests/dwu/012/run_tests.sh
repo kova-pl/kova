@@ -18,7 +18,7 @@ trap cleanup EXIT HUP INT TERM
 
 cd "$ROOT"
 
-fixture=tests/dwu/012/arena_evacuation_e0905.keel
+fixture=tests/dwu/012/arena_evacuation_e0905.kova
 printf '== %s\n' "$fixture"
 if TMPDIR="$BUILD_TMP" "$KOVA" check "$fixture" >"$BUILD_TMP/evacuation.log" 2>&1; then
     printf 'Expected arena evacuation to fail with E0905\n' >&2
@@ -30,7 +30,7 @@ if ! grep -Fq 'error[E0905]: evacuate requires an Evacuable value' "$BUILD_TMP/e
 fi
 printf 'DWU 012 ring buffer evacuation rejected with E0905 PASS\n'
 
-for fixture in tests/dwu/012/*_test.keel; do
+for fixture in tests/dwu/012/*_test.kova; do
     printf '== %s\n' "$fixture"
     TMPDIR="$BUILD_TMP" "$KOVA" check "$fixture"
     TMPDIR="$BUILD_TMP" "$KOVA" run "$fixture"

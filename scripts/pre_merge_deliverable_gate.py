@@ -410,7 +410,7 @@ def check_migration(revisions: RevisionRange, templates: list[Template], verdict
                                    for error in workflow_errors(steps))
             verdict.failures.extend(f"migration_workflow_lock: {path}: {error}" for error in errors)
     for template in templates:
-        # keel.mod still has a legacy parser. Generated mod.kova uses the typed syntax.
+        # mod.kova still has a legacy parser. Generated mod.kova uses the typed syntax.
         if template.filename == "mod.kova" and not MOD_HEADER.match(template.header):
             verdict.failures.append(f"migration_workflow_lock: {template.path}:{template.line}: "
                                     "generated mod.kova must start with Mod {")

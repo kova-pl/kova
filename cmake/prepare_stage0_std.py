@@ -21,7 +21,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
     parser.add_argument("destination", type=Path)
-    parser.add_argument("mem_source", choices=("mem.keel", "mem.kova"))
+    parser.add_argument("mem_source", choices=("mem.kova",))
     parser.add_argument("--seed", action="store_true")
     args = parser.parse_args()
     standard = args.source / "std"
@@ -47,10 +47,10 @@ def main():
         staged_rt = args.destination / "rt"
         staged_rt.mkdir()
         for source in (args.source / "runtime").iterdir():
-            if source.name != "atomic.keel":
+            if source.name != "atomic.kova":
                 link_source(source, staged_rt / source.name)
-        atomic = (args.source / "core" / "atomic.keel").read_text(encoding="utf-8")
-        (staged_rt / "atomic.keel").write_text(
+        atomic = (args.source / "core" / "atomic.kova").read_text(encoding="utf-8")
+        (staged_rt / "atomic.kova").write_text(
             atomic.replace("package core.atomic", "package rt.atomic"), encoding="utf-8",
         )
         link_source(args.source / "runtime", args.destination / "runtime")

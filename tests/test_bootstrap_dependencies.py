@@ -15,7 +15,7 @@ import time
 
 BOOTSTRAP_MESSAGE = "Bootstrapping the self-hosted kova"
 COLD_BOOTSTRAP_MESSAGE = "Bootstrapping self-hosted kova from the Stage-1 seed"
-STAGE1_ENTRY = "compiler/kova_s1.keel"
+STAGE1_ENTRY = "compiler/kova_s1.kova"
 
 
 def run(command: list[str], *, expect_failure: bool = False) -> str:
@@ -217,18 +217,18 @@ def main() -> None:
             if not version.strip():
                 raise AssertionError("built compiler did not report a version")
 
-        vec = clone / "std/collections/vec.keel"
+        vec = clone / "std/collections/vec.kova"
         append_marker(vec, "bootstrap dependency regression marker", output=stage1_output)
-        check_build("changing std/collections/vec.keel should rebuild Stage-1", invoked=True, runs=2)
+        check_build("changing std/collections/vec.kova should rebuild Stage-1", invoked=True, runs=2)
 
-        stage1_test = clone / "compiler/tests/native_spawn.keel"
+        stage1_test = clone / "compiler/tests/native_spawn.kova"
         append_marker(stage1_test, "bootstrap test-source regression marker", output=stage1_output)
         check_build("changing compiler/tests should leave Stage-1 up to date", invoked=False, runs=2)
 
         vec.unlink()
         deleted_build = invoke_build(expect_failure=True)
         if "cannot resolve imported module `vec`" not in deleted_build:
-            raise AssertionError(f"deleting std/collections/vec.keel did not report the missing import\n{deleted_build}")
+            raise AssertionError(f"deleting std/collections/vec.kova did not report the missing import\n{deleted_build}")
 
 
 if __name__ == "__main__":

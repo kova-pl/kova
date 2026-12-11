@@ -17,7 +17,7 @@ def start_assertion(compiler, work, sanitize, actual, update=False):
     env.pop("KEEL_UPDATE_SNAPSHOTS", None)
     if update:
         env["KEEL_UPDATE_SNAPSHOTS"] = "1"
-    fixture = Path(__file__).resolve().parent / "fixtures" / "lock_worker.keel"
+    fixture = Path(__file__).resolve().parent / "fixtures" / "lock_worker.kova"
     flags = ["--sanitize=mem"] if sanitize else []
     command = [compiler, "run", fixture, *flags, "--", actual]
     with subprocess.Popen(

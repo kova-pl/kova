@@ -20,7 +20,7 @@ class CompilerOpts(unittest.TestCase):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
         self.root = Path(scratch.name)
-        self.source = self.root / "main.keel"
+        self.source = self.root / "main.kova"
 
     def kova(self, *args, env=None):
         standard_library = str(ROOT / "std")
@@ -69,7 +69,7 @@ fn main() {
 
     def test_outline_projects_implicit_prelude_with_attributes(self):
         std = self.root / "std"
-        prelude = std / "io" / "io.keel"
+        prelude = std / "io" / "io.kova"
         prelude.parent.mkdir(parents=True)
         prelude.write_text("""
 package std.io
@@ -139,7 +139,7 @@ fn main() {
 
     @unittest.skipUnless(platform.system() in ("Darwin", "Linux"), "native release CGU cache")
     def test_stackless_spawn_uses_reusable_cgus(self):
-        fixture = ROOT / "tests" / "fixtures" / "coro_stackless_demo.keel"
+        fixture = ROOT / "tests" / "fixtures" / "coro_stackless_demo.kova"
         self.source.write_text(fixture.read_text())
         output = self.root / "app"
         env = {"KEEL_CGU_COUNT": "4", "KEEL_CGU_CACHE": "1"}

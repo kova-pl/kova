@@ -1,0 +1,283 @@
+// The public test command builds the internal compiler harness below.
+import std.process.{Cmd}
+
+@test("retired syntax diagnostics and recovery")
+fn retired_syntax_diagnostics_and_recovery() -> void {
+    let command = Cmd.new("python3") catch { assert(false); return }
+    let output = command.arg("-c").arg("from pathlib import Path\nimport json, os, platform, shutil, subprocess, sys, tempfile\nrepo = Path.cwd()\nsys.path.insert(0, str(repo / 'tests/migrated_l3'))\nfrom compiler_sidecar import stage_shared_bridge\nconfigured = next((os.environ[k] for k in ('KEEL_BIN', 'KOVAR_BIN', 'KOVA_BIN') if os.environ.get(k)), None)\nhost = {'Darwin': 'macos', 'Linux': 'linux', 'Windows': 'windows'}.get(platform.system(), '')\ndirectories = [repo / 'build'] + sorted((repo / 'build').glob('*'), key=lambda p: (not p.name.startswith(host + '-'), not p.name.endswith('-release'), p.name))\nnames = ('kova.exe', 'kova') if os.name == 'nt' else ('kova',)\ncandidates = [Path(shutil.which(os.path.expanduser(configured)) or configured).expanduser()] if configured else [d / n for d in directories for n in names]\ncompiler = next((p.resolve() for p in candidates if p.is_file() and os.access(p, os.X_OK)), None)\nassert compiler, 'Set KEEL_BIN to an executable compiler'\nfixture = repo / 'tests/stage1_conformance/syntax_unification_retired_diagnostics_test.kova'\nbody = fixture.read_text().split('// INTERNAL COMPILER HARNESS\\n/*\\n', 1)[1].rsplit('\\n*/', 1)[0]\nwith tempfile.TemporaryDirectory(prefix='retired-syntax-') as directory:\n    root = Path(directory)\n    shutil.copytree(repo / 'compiler', root / 'stage1')\n    entry = root / 'stage1/kova_s1.kova'\n    prefix, marker, _ = entry.read_text().partition('\\nfn main() -> i64 {')\n    assert marker\n    entry.write_text(prefix + '\\n' + body)\n    executable = root / ('retired.exe' if os.name == 'nt' else 'retired')\n    environment = {**os.environ, 'KEEL_CACHE_DIR': str(root / 'cache'), 'KEEL_BACKEND_RSP': os.environ.get('KEEL_BACKEND_RSP', str(compiler.parent / 'keel_backend_libs.rsp'))}\n    for tree in ('std', 'runtime', 'x', 'core'):\n        shutil.copytree(repo / tree, root / tree)\n    harness_env = {**environment, 'KEEL_INSTALLED_ROOT': str(root), 'KEEL_STD_DIR': str(root / 'std')}\n    subprocess.run([str(compiler), 'build', str(entry), '-o', str(executable), '--self-link', '--opt=0'], check=True, env=harness_env, timeout=300)\n    stage_shared_bridge(compiler, executable)\n    subprocess.run([str(executable)], check=True, timeout=120)\n    source = root / 'migration.kova'\n    source.write_text('@no_alloc fn first() {}\\nfn old(value: i64 ! Error) -> []i64 ! Error { let a = \"a\" ++ \"b\" let b = value orelse 0 }\\n')\n    locations = None\n    for flags in (['--format=json'], ['--syntax-only', '--format=json'], ['--emit-sema-json']):\n        result = subprocess.run([str(compiler), 'check', str(source), *flags], env=environment, capture_output=True, text=True, timeout=60)\n        assert result.returncode == 1, (flags, result.stdout, result.stderr)\n        diagnostics = json.loads(result.stdout)['diagnostics']\n        assert [d['code'] for d in diagnostics] == ['E0921', 'E0121', 'E0121', 'E0920', 'E0920'], (flags, diagnostics)\n        assert all(d['severity'] == 'error' for d in diagnostics), diagnostics\n        current = [(d['line'], d['col'], d['offset'], d['length']) for d in diagnostics]\n        if locations is not None:\n            assert current == locations, (flags, current, locations)\n        locations = current\n        for d in diagnostics:\n            assert source.read_text()[d['offset']:].startswith('@no_alloc' if d['code'] == 'E0921' else '!' if d['code'] == 'E0121' else ('++' if d['length'] == 2 else 'orelse')), d\n    # Every check entry point must collect mixed migrations before the loader\n    # returns on lexical errors, in either source order and in nested types.\n    for text, expected in (\n        ('type Old = Result[(i64 ! Error, []i64), Error]\\nfn f() { let text = \"a\" ++ \"b\" }\\n', [('E0121', '!'), ('E0920', '++')]),\n        ('fn f() { let text = \"a\" ++ \"b\" let value: []i64 ! Error }\\n', [('E0920', '++'), ('E0121', '!')]),\n        ('struct Old { field: fn(i64 ! Error) -> i64 ! Error }\\nfn f() { let text = \"a\" ++ \"b\" }\\n', [('E0121', '!'), ('E0121', '!'), ('E0920', '++')]),\n        ('enum Old { Value(i64 ! Error, []i64 ! Error) }\\nfn f() { let text = \"a\" ++ \"b\" callback[i64 ! Error]() }\\n', [('E0121', '!'), ('E0121', '!'), ('E0920', '++'), ('E0121', '!')]),\n    ):\n        source.write_text(text)\n        locations = None\n        for flags in (['--format=json'], ['--syntax-only', '--format=json'], ['--emit-sema-json']):\n            result = subprocess.run([str(compiler), 'check', str(source), *flags], env=environment, capture_output=True, text=True, timeout=60)\n            assert result.returncode == 1, (flags, result.stdout, result.stderr)\n            diagnostics = json.loads(result.stdout)['diagnostics']\n            assert [d['code'] for d in diagnostics] == [code for code, _ in expected], (text, flags, diagnostics)\n            current = [(d['line'], d['col'], d['offset'], d['length']) for d in diagnostics]\n            if locations is not None:\n                assert current == locations, (text, flags, current, locations)\n            locations = current\n            for d, (code, token) in zip(diagnostics, expected):\n                assert d['severity'] == 'error' and d['length'] == len(token), d\n                assert text[d['offset']:].startswith(token), d\n                if code == 'E0121':\n                    assert 'use `Result[T, E]`' in d['message'], d\n    result = subprocess.run([str(compiler), 'fmt', '--stdin'], input='@no_alloc @pure fn f() {}', env=environment, capture_output=True, text=True, timeout=60)\n    assert result.returncode == 0 and result.stdout == '@no_alloc\\n@pure\\nfn f() {}\\n', (result.stdout, result.stderr)\n    source.write_text(result.stdout)\n    subprocess.run([str(compiler), 'check', str(source)], env=environment, check=True, timeout=60)\n    for generated in ('fn f(flag: bool) { let copy = flag as bool\\n!flag }\\n', '@derive(Json)\\nstruct S { value: i64 }\\n', 'struct S {\\n    @validate(min: 0)\\n    value: i64\\n}\\n'):\n        source.write_text(generated)\n        subprocess.run([str(compiler), 'check', str(source)], env=environment, check=True, timeout=60)\n").output() catch { assert_msg(false, "could not launch compiler harness"); return }
+    defer { output.destroy() }
+    let stdout = output.stdout_str() catch { assert(false); return }
+    let stderr = output.stderr_str() catch { assert(false); return }
+    assert_msg(output.exit_code == 0, stdout + stderr)
+}
+
+// INTERNAL COMPILER HARNESS
+/*
+fn migration_fixture(source: String) -> CompilerState {
+    let st = st_new(false)
+    write_state_cell(st.json_diagnostics, 1)
+    lex_source(st, source, "migration.kova")
+    return st
+}
+
+fn migration_diagnostic(st: CompilerState, index: i64, code: String, message: String,
+    line: i64, col: i64, length: i64) {
+    assert_eq(svec_get(st.diagnostic_strings, index * 4), "migration.kova")
+    assert_eq(svec_get(st.diagnostic_strings, index * 4 + 1), code)
+    assert(suspend_contains(svec_get(st.diagnostic_strings, index * 4 + 2), message))
+    assert_eq(svec_get(st.diagnostic_strings, index * 4 + 3), "error")
+    assert_eq(ivec_get(st.diagnostic_spans, index * 3), line)
+    assert_eq(ivec_get(st.diagnostic_spans, index * 3 + 1), col)
+    assert_eq(ivec_get(st.diagnostic_spans, index * 3 + 2), length)
+}
+
+fn migration_retired_spellings() {
+    let sources = svec_new()
+    let _a = svec_push(sources, "test \"old\" {}")
+    let _b = svec_push(sources, "fuzz \"old\" {}")
+    let _c = svec_push(sources, "bench \"old\" {}")
+    let _d = svec_push(sources, "\"a\" ++ \"b\"")
+    let _e = svec_push(sources, "T::method()")
+    let _f = svec_push(sources, "value orelse fallback")
+    let _g = svec_push(sources, "value catch |err| { err }")
+    let _h = svec_push(sources, "select { recv(channel) => |value| { value } }")
+    let hints = svec_new()
+    let _ha = svec_push(hints, "@test")
+    let _hb = svec_push(hints, "@fuzz")
+    let _hc = svec_push(hints, "@bench")
+    let _hd = svec_push(hints, "use `+`")
+    let _he = svec_push(hints, "use `.`")
+    let _hf = svec_push(hints, "use `??`")
+    let _hg = svec_push(hints, "catch error { ... }")
+    let _hh = svec_push(hints, "value = recv(channel)")
+    let cols = ivec_new()
+    let _ca = ivec_push(cols, 1)
+    let _cb = ivec_push(cols, 1)
+    let _cc = ivec_push(cols, 1)
+    let _cd = ivec_push(cols, 5)
+    let _ce = ivec_push(cols, 2)
+    let _cf = ivec_push(cols, 7)
+    let _cg = ivec_push(cols, 7)
+    let _ch = ivec_push(cols, 24)
+    let lengths = ivec_new()
+    let _la = ivec_push(lengths, 4)
+    let _lb = ivec_push(lengths, 4)
+    let _lc = ivec_push(lengths, 5)
+    let _ld = ivec_push(lengths, 2)
+    let _le = ivec_push(lengths, 2)
+    let _lf = ivec_push(lengths, 6)
+    let _lg = ivec_push(lengths, 5)
+    let _lh = ivec_push(lengths, 2)
+    let out = buf_new()
+    let mut i = 0
+    while i < svec_len(sources) {
+        let st = migration_fixture(svec_get(sources, i))
+        assert_eq(error_count(st), 1)
+        migration_diagnostic(st, 0, "E0920", svec_get(hints, i), 1,
+            ivec_get(cols, i), ivec_get(lengths, i))
+        buf_push_str(out, svec_get(sources, i) + "\n")
+        i += 1
+    }
+    let all = migration_fixture(buf_as_str(out))
+    assert_eq(error_count(all), 8)
+    assert_eq(svec_len(all.diagnostic_strings), 32)
+    i = 0
+    while i < 8 {
+        migration_diagnostic(all, i, "E0920", svec_get(hints, i), i + 1,
+            ivec_get(cols, i), ivec_get(lengths, i))
+        i += 1
+    }
+    let arguments = migration_fixture("@custom(value: \"a\" ++ \"b\", method: T::method, fallback: value orelse other)\nfn f() {}")
+    assert_eq(error_count(arguments), 3)
+    assert_eq(svec_get(arguments.diagnostic_strings, 1), "E0920")
+    assert_eq(svec_get(arguments.diagnostic_strings, 5), "E0920")
+    assert_eq(svec_get(arguments.diagnostic_strings, 9), "E0920")
+}
+
+fn migration_layout() {
+    let inline = migration_fixture("  @no_alloc @pure pub fn first() {}\nfn recovered() {}")
+    assert_eq(error_count(inline), 2)
+    migration_diagnostic(inline, 0, "E0921", "separate lines", 1, 3, 9)
+    migration_diagnostic(inline, 1, "E0921", "separate lines", 1, 13, 5)
+    collect_aggregate_names(inline, 0)
+    collect_signatures(inline, 0, ivec_new())
+    assert_eq(error_count(inline), 2)
+    assert_eq(ivec_len(inline.declarations), 2)
+    assert_eq(svec_len(inline.diagnostic_strings), 8)
+    let blank = migration_fixture("@no_alloc\n \t\nfn first() {}")
+    assert_eq(error_count(blank), 1)
+    migration_diagnostic(blank, 0, "E0921", "blank line", 1, 1, 9)
+    let crlf = migration_fixture("@pure\r\n\r\nfn first() {}")
+    migration_diagnostic(crlf, 0, "E0921", "blank line", 1, 1, 5)
+    let cr = migration_fixture("@pure\r\rfn first() {}")
+    migration_diagnostic(cr, 0, "E0921", "blank line", 1, 1, 5)
+    let multiline = migration_fixture("@inline(\n    .always\n) fn first() {}")
+    migration_diagnostic(multiline, 0, "E0921", "separate lines", 1, 1, 7)
+    let leading = migration_fixture("pub @pure\nfn first() {}")
+    migration_diagnostic(leading, 0, "E0921", "separate lines", 1, 5, 5)
+    let fields = migration_fixture("struct S { @sensitive value: i64 }\nenum E { @error(\"bad\") Bad }")
+    assert_eq(error_count(fields), 2)
+    migration_diagnostic(fields, 0, "E0921", "separate lines", 1, 12, 10)
+    migration_diagnostic(fields, 1, "E0921", "separate lines", 2, 10, 6)
+    let snapshot = st_new(false)
+    write_state_cell(snapshot.json_diagnostics, 1)
+    write_state_cell(snapshot.structured_output, 1)
+    lex_source(snapshot, "@pure fn f() {}", "migration.kova")
+    migration_diagnostic(snapshot, 0, "E0921", "separate lines", 1, 1, 5)
+    assert_eq(error_count(snapshot), 1)
+}
+
+fn migration_existing_diagnostics() {
+    let arrows = migration_fixture("fn old() i64 {}\nextern \"c\" fn c_old() void\ntrait T { fn method(self) i64 }\nimpl T for S { fn method(self) i64 {} }\ntype Callback = fn() i64")
+    assert_eq(error_count(arrows), 5)
+    let mut i = 0
+    while i < 5 {
+        assert_eq(svec_get(arrows.diagnostic_strings, i * 4 + 1), "E0701")
+        assert(suspend_contains(svec_get(arrows.diagnostic_strings, i * 4 + 2), "insert `->`"))
+        i += 1
+    }
+    let annotations = migration_fixture("@value\nstruct A {}\n@context_value\nstruct B {}\n@may_suspend\nfn f() {}")
+    assert_eq(error_count(annotations), 3)
+    migration_diagnostic(annotations, 0, "E0700", "pure values by default", 1, 2, 5)
+    migration_diagnostic(annotations, 1, "E0702", "pass a capability explicitly", 3, 2, 13)
+    migration_diagnostic(annotations, 2, "E0725", "Use `@no_suspend`", 5, 2, 11)
+    let union = migration_fixture("type Old = i64 ! Error")
+    assert_eq(error_count(union), 1)
+    migration_diagnostic(union, 0, "E0121", "use `Result[T, E]`", 1, 16, 1)
+    let slice_union = migration_fixture("type Old = []i64 ! Error")
+    assert_eq(error_count(slice_union), 1)
+    migration_diagnostic(slice_union, 0, "E0121", "use `Result[T, E]`", 1, 18, 1)
+    let nested = migration_fixture("type Old = Result[(i64 ! Error, []i64 ! Error), Error] ! Error")
+    assert_eq(error_count(nested), 3)
+    let signatures = migration_fixture("fn f(value: *const i64 ! Error, callback: fn(i64 ! Error) -> i64 ! Error) -> []i64 ! Error {}")
+    assert_eq(error_count(signatures), 4)
+    let generic = migration_fixture("type Old[const N: i64] = Array[i64, 4] ! Error\ntype Callback = (fn() -> i64, i64) ! Error\ntype Frozen = ref frozen [4]i64 ! Error")
+    assert_eq(error_count(generic), 3)
+    let payload = migration_fixture("enum Old { Value(i64 ! Error, []i64 ! Error) }\nfn f() { callback[i64 ! Error]() }")
+    assert_eq(error_count(payload), 3)
+    let arrowless = migration_fixture("fn f() i64 ! Error { let text = \"a\" ++ \"b\" }")
+    assert_eq(error_count(arrowless), 3)
+    migration_diagnostic(arrowless, 0, "E0701", "insert `->`", 1, 8, 3)
+    migration_diagnostic(arrowless, 1, "E0121", "use `Result[T, E]`", 1, 12, 1)
+    let generators = migration_fixture("gen fn f() { yield 1 }")
+    assert_eq(error_count(generators), 2)
+    migration_diagnostic(generators, 0, "E0860", "ordinary `fn` returning an iterator", 1, 1, 1)
+    migration_diagnostic(generators, 1, "E0860", "iterator's `next` method", 1, 14, 1)
+}
+
+fn migration_valid_syntax() {
+    let valid = migration_fixture("@no_alloc\n// attached comment\n@pure\npub fn f(value: bool, callback: @pure @no_alloc fn() -> bool) -> bool { return @likely(value) }\nfn g() -> bool { if @unlikely(false) { return true } return false }")
+    assert_eq(error_count(valid), 0)
+    let c_callback = migration_fixture("fn f(callback: @no_suspend extern \"c\" fn(i64) -> i64) {}")
+    assert_eq(error_count(c_callback), 0)
+    let comments = migration_fixture("@pure\n/* comment */\n/// documentation\nfn f() {}")
+    assert_eq(error_count(comments), 0)
+    let strings = migration_fixture("// test \"old\" {} ++ :: orelse\nfn f() { let text = \"++ :: orelse catch |x| test\" let c = '+' /* ++ /* :: */ orelse */ }")
+    assert_eq(error_count(strings), 0)
+    let closures = migration_fixture("fn f() { match n { recv(ch) => |x| { x }, _ => || { 0 } } }")
+    assert_eq(error_count(closures), 0)
+    let canonical = migration_fixture("@test(\"name\")\nfn test() { let fuzz = \"a\" + \"b\" let bench = value ?? fallback let x = value catch err { err } T.method() select { x = recv(ch) => { x } } return !false }")
+    assert_eq(error_count(canonical), 0)
+    assert_eq(error_count(migration_fixture("fn f(flag: bool) { flag\n!flag }")), 0)
+    assert_eq(error_count(migration_fixture("fn f(flag: bool) { let copy = flag\n!flag\nreturn !flag }")), 0)
+    assert_eq(error_count(migration_fixture("@custom(value: !false)\nfn f(flag: bool) { let values: [!flag]bool = values }")), 0)
+    assert_eq(error_count(migration_fixture("fn f(flag: bool) { let copy = flag as bool\n!flag }")), 0)
+    let malformed = migration_fixture("@custom(unclosed")
+    assert_eq(error_count(malformed), 0)
+    set_pos(malformed, 1)
+    assert_eq(read_annotation(malformed), 0)
+    assert_eq(error_count(malformed), 1)
+}
+
+fn migration_shared_inventory() {
+    let names = svec_new()
+    let _a = svec_push(names, "test")
+    let _b = svec_push(names, "fuzz")
+    let _c = svec_push(names, "bench")
+    let mut i = 0
+    while i < svec_len(names) {
+        let name = svec_get(names, i)
+        assert_eq(keyword_kind(name), TOK_IDENT)
+        assert_eq(fmt_keyword_kind(name), TOK_IDENT)
+        assert_eq(fmt_contextual_keyword(name, TOK_EOF), TOK_IDENT)
+        assert_eq(discovery_annotation_targets(name), "|fn|")
+        let st = migration_fixture(name + " " + name + "_suffix @" + name + "\nfn f() {}")
+        assert_eq(error_count(st), 1)
+        assert_eq(ivec_get(st.tok_kinds, 0), TOK_IDENT)
+        assert_eq(ivec_get(st.tok_kinds, 1), TOK_IDENT)
+        assert_eq(ivec_get(st.tok_kinds, 3), TOK_IDENT)
+        let source = "@" + name + "(\"name\") fn " + name + "() {}"
+        let formatted = fmt_format_source(source)
+        assert_eq(formatted, FMT_OK_PREFIX + "@" + name + "(\"name\")\nfn " + name + "() {}\n")
+        let body = str_slice(formatted, str_len(FMT_OK_PREFIX), str_len(formatted))
+        assert_eq(fmt_format_source(body), formatted)
+        assert_eq(error_count(migration_fixture(body)), 0)
+        i += 1
+    }
+    assert(expression_annotation("likely"))
+    assert(expression_annotation("unlikely"))
+    assert(!expression_annotation("custom.likely"))
+    assert(!expression_annotation("test"))
+    let recovered = fmt_format_source("@no_alloc @pure fn f() {}")
+    assert_eq(recovered, FMT_OK_PREFIX + "@no_alloc\n@pure\nfn f() {}\n")
+}
+
+fn migration_identifier_declarations() {
+    let st = migration_fixture("fn test() -> i64 { return 1 }\nfn fuzz(test: i64) -> i64 { return test }\nfn bench() -> i64 { let test = fuzz(1) return test }\n@test\nfn discovered() {}\n@fuzz\nfn fuzz_case(input: i64) {}\n@bench\nfn bench_case() {}")
+    collect_aggregate_names(st, 0)
+    let tests = ivec_new()
+    collect_signatures(st, 0, tests)
+    assert_eq(error_count(st), 0)
+    assert_eq(ivec_len(st.declarations), 6)
+    assert_eq(ivec_len(tests), 6)
+    let mut i = 0
+    while i < ivec_len(st.declarations) {
+        emit_declaration(st, ivec_get(st.declarations, i))
+        i += 1
+    }
+    assert_eq(error_count(st), 0)
+    let duplicate = migration_fixture("@test\n@bench\nfn f() {}")
+    collect_aggregate_names(duplicate, 0)
+    assert_eq(error_count(duplicate), 1)
+    assert_eq(svec_get(duplicate.diagnostic_strings, 1), "E0802")
+    let wrong = migration_fixture("@test\nstruct Wrong {}")
+    collect_aggregate_names(wrong, 0)
+    assert_eq(error_count(wrong), 1)
+    assert_eq(svec_get(wrong.diagnostic_strings, 1), "E0801")
+}
+
+fn migration_recipe_compatibility() {
+    let st = st_new(false)
+    write_state_cell(st.json_diagnostics, 1)
+    lex_source(st, "\"++\" ++ \"text\"", "source.kova (derived S)")
+    assert_eq(error_count(st), 0)
+    assert_eq(svec_get(st.tok_texts, 0), "++")
+    assert_eq(ivec_get(st.tok_kinds, 1), TOK_PLUS)
+    assert_eq(svec_get(st.tok_texts, 1), "+")
+    // An ordinary source path cannot acquire the compiler's generated suffix.
+    let source = st_new(false)
+    write_state_cell(source.json_diagnostics, 1)
+    lex_source(source, "\"a\" ++ \"b\"", "source (derived S).kova")
+    assert_eq(error_count(source), 1)
+    let metadata = st_new(false)
+    write_state_cell(metadata.json_diagnostics, 1)
+    lex_source(metadata, "@pure @no_alloc extern \"keel\" fn imported() -> void", "imported.bmeta")
+    assert_eq(error_count(metadata), 0)
+    set_pos(metadata, 0)
+    let _flags = parse_declaration_annotations(metadata, "")
+    assert_eq(error_count(metadata), 0)
+    assert_eq(svec_len(metadata.diagnostic_strings), 0)
+}
+
+fn main() -> i64 {
+    migration_retired_spellings()
+    migration_layout()
+    migration_existing_diagnostics()
+    migration_valid_syntax()
+    migration_shared_inventory()
+    migration_identifier_declarations()
+    migration_recipe_compatibility()
+    println("syntax unification retired diagnostics PASS")
+    return 0
+}
+*/

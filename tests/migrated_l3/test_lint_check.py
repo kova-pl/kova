@@ -201,18 +201,18 @@ class LintCheckMigrationTests(unittest.TestCase):
         return self.run_cli(['inspect', 'ai-context', *arguments], cwd=cwd, env=env, timeout=timeout)
 
     def write_lint_project(self):
-        self.write('keel.mod', '.{name: "lintdemo"}\n')
-        self.write('src/main.keel', LINT_MAIN)
-        self.write('src/helper.keel', 'package lintdemo.helper\n\npub fn ping() -> i64 { return 1 }\n')
+        self.write('mod.kova', '.{name: "lintdemo"}\n')
+        self.write('src/main.kova', LINT_MAIN)
+        self.write('src/helper.kova', 'package lintdemo.helper\n\npub fn ping() -> i64 { return 1 }\n')
 
     def write_ack_project(self):
-        self.write('keel.mod', '.{name: "ackdemo"}\n')
-        self.write('src/main.keel', ACK_MAIN)
+        self.write('mod.kova', '.{name: "ackdemo"}\n')
+        self.write('src/main.kova', ACK_MAIN)
 
     def test_lint_detection_and_exit_codes(self):
         """C++ 285-347: human/JSON rules, discovery, deny-warnings, and exit codes."""
         self.write_lint_project()
-        main = self.path('src/main.keel')
+        main = self.path('src/main.kova')
         human = self.run_lint(main)
         self.assertEqual(human.returncode, 0, f'lint must treat warnings as success: {human.stderr}')
         for expected in ('unused_imports', 'unused_variables', 'unused_mut', 'redundant_concat', 'unreachable_code', 'shadowed_binding', 'deprecated'):
@@ -234,11 +234,11 @@ class LintCheckMigrationTests(unittest.TestCase):
         self.assertEqual(json.loads(tree.stdout)['checked'], 2, 'recursive lint discovery must find both project sources')
         denied = self.run_lint(main, '--deny-warnings')
         self.assertEqual(denied.returncode, 1, '--deny-warnings must fail on warnings')
-        broken = self.write('src/broken.keel', 'package lintdemo.broken\npub fn broken() -> i64 {\n    let value: i64 = "not an integer"\n    return value\n}\n')
+        broken = self.write('src/broken.kova', 'package lintdemo.broken\npub fn broken() -> i64 {\n    let value: i64 = "not an integer"\n    return value\n}\n')
         errors = self.run_lint(broken, '--format=json')
         self.assertEqual(errors.returncode, 1, 'lint must fail on compiler errors')
         self.assertIn('"E0202"', errors.stdout, 'lint JSON must expose Stage-1 compiler diagnostics')
-        self.assertEqual(self.run_lint(self.path('missing.keel')).returncode, 2, 'lint must return 2 for a missing target')
+        self.assertEqual(self.run_lint(self.path('missing.kova')).returncode, 2, 'lint must return 2 for a missing target')
         self.assertEqual(self.run_lint(main, '--bogus').returncode, 2, 'lint must return 2 for invalid arguments')
 
     def test_split_stdlib_import_usage(self):
@@ -247,16 +247,16 @@ class LintCheckMigrationTests(unittest.TestCase):
         relocated.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(COMPILER, relocated)
         stage_shared_bridge(Path(COMPILER), relocated)
-        main = self.write('main.keel', 'package split_lint\n\nimport std.collections.{HashMap}\n\n@io\npub fn main() {\n    let mut counts = HashMap[String, i64].create()\n    let _inserted = counts.insert("a", 1)\n    println("ok")\n}\n')
+        main = self.write('main.kova', 'package split_lint\n\nimport std.collections.{HashMap}\n\n@io\npub fn main() {\n    let mut counts = HashMap[String, i64].create()\n    let _inserted = counts.insert("a", 1)\n    println("ok")\n}\n')
         result = self.run_lint(main, '--format=json', compiler=relocated)
         self.assertEqual(result.returncode, 0, f'split stdlib lint must succeed: {result.stderr}')
         self.assertNotIn('unused_imports', warning_rules(json.loads(result.stdout)), 'a member re-exported from a split stdlib module must count as a used import')
         fixtures = ROOT / 'tests/fixtures'
-        for name in ('std_http_sse_test_demo.keel', 'std_sync_col_demo.keel', 'std_ux_core_demo.keel'):
+        for name in ('std_http_sse_test_demo.kova', 'std_sync_col_demo.kova', 'std_ux_core_demo.kova'):
             demo = self.run_lint(fixtures / name, '--format=json', compiler=relocated)
             self.assertEqual(demo.returncode, 0, f'split stdlib demo lint must succeed for {name}: {demo.stderr}')
             self.assertNotIn('unused_imports', warning_rules(json.loads(demo.stdout)), f'split stdlib imports in {name} must not be reported as unused')
-        backend = self.run_lint(ROOT / 'examples/sql_demo/std_ux_backend_demo.keel', '--format=json', compiler=relocated)
+        backend = self.run_lint(ROOT / 'examples/sql_demo/std_ux_backend_demo.kova', '--format=json', compiler=relocated)
         self.assertEqual(backend.returncode, 0, f'split stdlib backend demo lint must succeed: {backend.stderr}')
         unused_imports = 0
         for warning in json.loads(backend.stdout)['warnings']:
@@ -270,8 +270,8 @@ class LintCheckMigrationTests(unittest.TestCase):
         """C++ 397-498: compiler, configured, checkout, invalid, and symlinked std roots."""
         for package in ('os', 'task'):
             source = f'package std.{package}\npub struct Unrelated {{ borrowed: ref i64, bytes: []u8 }}\n'
-            self.write(f'std/{package}/{package}.keel', source)
-            self.write(f'std/{package}.keel', source)
+            self.write(f'std/{package}/{package}.kova', source)
+            self.write(f'std/{package}.kova', source)
         project = self.fixture / 'tmp/project'
         project.mkdir(parents=True, exist_ok=True)
         relocated = self.fixture / 'install/bin' / Path(COMPILER).name
@@ -281,7 +281,7 @@ class LintCheckMigrationTests(unittest.TestCase):
 
         def verify(environment, executable):
             for package in ('os', 'task'):
-                source = self.write(f'tmp/project/{package}.keel', f'package std_root_test\nimport std.{package}\npub fn main() {{}}\n')
+                source = self.write(f'tmp/project/{package}.kova', f'package std_root_test\nimport std.{package}\npub fn main() {{}}\n')
                 for command in ('check', 'lint'):
                     result = self.run_cli([command, source, '--format=json'], compiler=executable, cwd=project, env=environment)
                     diagnostics = result.stdout + result.stderr
@@ -297,12 +297,12 @@ class LintCheckMigrationTests(unittest.TestCase):
         configured_root = self.fixture / 'configured'
         configured = configured_root / 'std/override'
         shutil.copytree(ROOT / 'std', configured)
-        self.write('root_probe.keel', 'package std.root_probe\npub struct ConfiguredLayout { bytes: []u8 }\npub fn value() -> i64 { return 42 }\n', base=configured)
+        self.write('root_probe.kova', 'package std.root_probe\npub struct ConfiguredLayout { bytes: []u8 }\npub fn value() -> i64 { return 42 }\n', base=configured)
         shutil.copytree(ROOT / 'core', configured_root / 'core')
         shutil.copytree(ROOT / 'runtime', configured_root / 'runtime')
         configured_env = self.env(KEEL_STD_DIR=configured, KEEL_INSTALLED_ROOT=configured_root)
         verify(configured_env, relocated)
-        probe = self.write('tmp/project/probe.keel', 'package configured_root_test\nimport std.root_probe\npub fn main() -> i64 { return value() }\n')
+        probe = self.write('tmp/project/probe.kova', 'package configured_root_test\nimport std.root_probe\npub fn main() -> i64 { return value() }\n')
         result = self.run_check(probe, compiler=relocated, cwd=project, env=configured_env)
         self.assertEqual(result.returncode, 0, 'explicit std root must resolve and retain layout exemptions: ' + result.stdout + result.stderr)
         installed_only = self.run_check(probe, '--format=json', compiler=relocated, cwd=project,
@@ -311,10 +311,10 @@ class LintCheckMigrationTests(unittest.TestCase):
         self.assertIn('cannot resolve imported module `std.root_probe`', installed_only.stdout)
         checkout = self.fixture / 'compiler-source'
         self.write('compiler-source/CMakeLists.txt', 'project(kova)\n')
-        self.write('compiler-source/compiler/runtime_abi.keel', 'package kova_stage1\n')
-        entry = self.write('compiler-source/compiler/kova_s1.keel', 'package bootstrap_root_test\nimport std.checkout_probe\npub fn main() {}\n')
-        self.write('compiler-source/std/checkout_probe.keel', 'package std.checkout_probe\nimport checkout_leaf\npub struct CheckoutLayout { bytes: []u8 }\n')
-        leaf = self.write('compiler-source/std/checkout_leaf.keel', 'package std.checkout_probe\n')
+        self.write('compiler-source/compiler/runtime_abi.kova', 'package kova_stage1\n')
+        entry = self.write('compiler-source/compiler/kova_s1.kova', 'package bootstrap_root_test\nimport std.checkout_probe\npub fn main() {}\n')
+        self.write('compiler-source/std/checkout_probe.kova', 'package std.checkout_probe\nimport checkout_leaf\npub struct CheckoutLayout { bytes: []u8 }\n')
+        leaf = self.write('compiler-source/std/checkout_leaf.kova', 'package std.checkout_probe\n')
         checkout_env = self.env(KEEL_STD_DIR=None, KEEL_INSTALLED_ROOT=None)
         initial = self.run_check(entry, '--format=json', compiler=relocated, cwd=checkout, env=checkout_env)
         self.assertEqual(initial.returncode, 0, 'compiler checkout std must retain layout exemptions: ' + initial.stdout + initial.stderr)
@@ -322,7 +322,7 @@ class LintCheckMigrationTests(unittest.TestCase):
         deleted = self.run_check(entry, '--format=json', compiler=relocated, cwd=checkout, env=checkout_env)
         self.assertNotEqual(deleted.returncode, 0)
         self.assertIn('cannot resolve imported module `checkout_leaf`', deleted.stdout, 'a compiler checkout must use its own std sources: ' + deleted.stdout + deleted.stderr)
-        missing = self.run_check(project / 'os.keel', '--format=json', compiler=relocated, cwd=project, env=self.env(KEEL_STD_DIR=self.fixture / 'missing-std'))
+        missing = self.run_check(project / 'os.kova', '--format=json', compiler=relocated, cwd=project, env=self.env(KEEL_STD_DIR=self.fixture / 'missing-std'))
         self.assertNotEqual(missing.returncode, 0)
         self.assertIn('E0151', missing.stdout, 'an invalid explicit std root must not fall back to ancestor or compiler std: ' + missing.stdout + missing.stderr)
         if os.name != 'nt':
@@ -334,14 +334,14 @@ class LintCheckMigrationTests(unittest.TestCase):
             if not alias.exists():
                 os.symlink(configured, alias, target_is_directory=True)
             verify(self.env(KEEL_STD_DIR='../.././std-alias', KEEL_INSTALLED_ROOT=configured_root), relocated)
-        user = self.write('configured-std-extra/escape.keel', 'package std.escape\npub struct UserLayout { borrowed: ref i64, bytes: []u8 }\n')
+        user = self.write('configured-std-extra/escape.kova', 'package std.escape\npub struct UserLayout { borrowed: ref i64, bytes: []u8 }\n')
         rejected = self.run_check(user, '--format=json', compiler=relocated, cwd=project, env=configured_env)
         self.assertNotEqual(rejected.returncode, 0)
         self.assertIn('E0901', rejected.stdout, 'a std package name outside the selected root must not gain layout exemptions: ' + rejected.stdout + rejected.stderr)
         self.assertIn('E0906', rejected.stdout, 'a std package name outside the selected root must not gain layout exemptions: ' + rejected.stdout + rejected.stderr)
         if os.name != 'nt':
-            os.symlink(user, configured / 'escape.keel')
-            escape = self.write('tmp/project/escape.keel', 'package escaped_root_test\nimport std.escape\npub fn main() {}\n')
+            os.symlink(user, configured / 'escape.kova')
+            escape = self.write('tmp/project/escape.kova', 'package escaped_root_test\nimport std.escape\npub fn main() {}\n')
             escaped = self.run_check(escape, '--format=json', compiler=relocated, cwd=project, env=configured_env)
             self.assertNotEqual(escaped.returncode, 0)
             self.assertIn('E0901', escaped.stdout, 'a symlink escaping std must not gain layout exemptions: ' + escaped.stdout + escaped.stderr)
@@ -349,13 +349,13 @@ class LintCheckMigrationTests(unittest.TestCase):
 
     def test_stage1_cross_package_generic_static(self):
         """C++ 500-505: cross-package generic static call trusts its trait contract."""
-        main = ROOT / 'tests/stage1_conformance/wfix_stage1_cross_pkg_generic_static/main.keel'
+        main = ROOT / 'tests/stage1_conformance/wfix_stage1_cross_pkg_generic_static/main.kova'
         result = self.run_check(main)
         self.assertEqual(result.returncode, 0, 'a cross-package T.combine[U](...) call must trust the trait contract: ' + result.stderr + result.stdout)
 
     def test_stage1_private_static_type_access(self):
         """C++ 507-517: reject private struct methods and enum variants through member access."""
-        main = ROOT / 'tests/stage1_conformance/wfix_stage1_private_static_types/main.keel'
+        main = ROOT / 'tests/stage1_conformance/wfix_stage1_private_static_types/main.kova'
         result = self.run_check(main)
         diagnostics = result.stderr + result.stdout
         self.assertEqual(result.returncode, 1, 'private types used through `::` must be rejected')
@@ -365,7 +365,7 @@ class LintCheckMigrationTests(unittest.TestCase):
 
     def test_stage1_generic_type_parameter_escapes(self):
         """C++ 519-538: generic type parameters cannot escape expression syntax."""
-        source = ROOT / 'tests/stage1_conformance/wfix_stage1_generic_type_parameter_escape.keel'
+        source = ROOT / 'tests/stage1_conformance/wfix_stage1_generic_type_parameter_escape.kova'
         result = self.run_check(source)
         diagnostics = result.stderr + result.stdout
         self.assertEqual(result.returncode, 1, 'generic type parameters must not escape through concrete expression syntax')
@@ -377,24 +377,24 @@ class LintCheckMigrationTests(unittest.TestCase):
     def test_stage1_with_err_suspend_transitive(self):
         """C++ 540-569: transitive suspension inside `with (err: ...)`."""
         tests = ROOT / 'tests'
-        transitive = self.run_check(tests / 'stage1_conformance/wfix_stage1_with_err_suspend_helpers.keel')
+        transitive = self.run_check(tests / 'stage1_conformance/wfix_stage1_with_err_suspend_helpers.kova')
         diagnostics = transitive.stderr + transitive.stdout
         self.assertEqual(transitive.returncode, 1, 'suspension reachable through helpers or methods must be rejected inside with (err: ...)')
         for callee in ('helper_yield', 'helper_channel', 'helper_reactor', 'helper_select', 'send', 'sleep_ns'):
             self.assertIn(f'suspendable function `{callee}`', diagnostics, f'{callee} must be reported as reachable suspension: {diagnostics}')
-        direct_select = self.run_check(tests / 'stage1_conformance/wfix_stage1_with_err_direct_select.keel')
+        direct_select = self.run_check(tests / 'stage1_conformance/wfix_stage1_with_err_direct_select.kova')
         select_diagnostics = direct_select.stderr + direct_select.stdout
         self.assertEqual(direct_select.returncode, 1)
         self.assertIn('cannot use `select`', select_diagnostics, 'a direct select inside with (err: ...) must report E0220')
-        pure = self.run_check(tests / 'stage1_conformance/wfix_stage1_with_err_pure_helpers.keel')
+        pure = self.run_check(tests / 'stage1_conformance/wfix_stage1_with_err_pure_helpers.kova')
         self.assertEqual(pure.returncode, 0, 'pure helpers and println must remain valid inside with (err: ...): ' + pure.stderr + pure.stdout)
-        managers = self.run_check(tests / 'fixtures/custom_managers_demo.keel')
+        managers = self.run_check(tests / 'fixtures/custom_managers_demo.kova')
         self.assertEqual(managers.returncode, 0, 'manager calls used by custom_managers_demo must not be treated as coroutine suspension: ' + managers.stderr + managers.stdout)
 
     def test_lint_fix(self):
         """C++ 571-608: --fix rewrites fixable findings and preserves the rest."""
         self.write_lint_project()
-        main = self.path('src/main.keel')
+        main = self.path('src/main.kova')
         fixed = self.run_lint(main, '--fix', '--format=json')
         self.assertEqual(fixed.returncode, 0, f'lint --fix must succeed when only warnings remain: {fixed.stderr}')
         self.assertGreaterEqual(json.loads(fixed.stdout)['applied_fixes'], 4, 'lint --fix must report every applied edit')
@@ -416,7 +416,7 @@ class LintCheckMigrationTests(unittest.TestCase):
     def test_finding_ids_and_inline_allow(self):
         """C++ 610-702: stable finding ids, line shifts, reasoned and bare @allow."""
         self.write_ack_project()
-        main = self.path('src/main.keel')
+        main = self.path('src/main.kova')
         initial = self.run_lint(main, '--format=json')
         self.assertEqual(initial.returncode, 0, f'tail-latency lint must be a non-fatal warning: {initial.stderr}')
         initial_document = json.loads(initial.stdout)
@@ -429,7 +429,7 @@ class LintCheckMigrationTests(unittest.TestCase):
         self.assertEqual(tail['ack_status'], 'unacked', 'new tail finding must be unacked')
         self.assertIn(finding_id, tail['ack_command'], 'ack_command must contain the stable finding id')
         self.assertIn('with (mem: arena)', tail['ai_hint'], 'tail finding must carry the arena hint')
-        self.write('src/main.keel', 'package ackdemo.main\n\n// inserted comment that must not invalidate a confirmation\n\npub fn build_batch(items: i64) -> String {\n    let mut text = ""\n    let mut i = 0\n    while i < items {\n        text = text + "x"\n        i = i + 1\n    }\n    return text\n}\n')
+        self.write('src/main.kova', 'package ackdemo.main\n\n// inserted comment that must not invalidate a confirmation\n\npub fn build_batch(items: i64) -> String {\n    let mut text = ""\n    let mut i = 0\n    while i < items {\n        text = text + "x"\n        i = i + 1\n    }\n    return text\n}\n')
         shifted = self.run_lint(main, '--format=json')
         self.assertEqual(shifted.returncode, 0, f'shifted lint must still run: {shifted.stderr}')
         shifted_document = json.loads(shifted.stdout)
@@ -437,7 +437,7 @@ class LintCheckMigrationTests(unittest.TestCase):
         self.assertIsNotNone(shifted_tail, 'shifted source must still report the tail finding')
         self.assertEqual(shifted_tail['finding_id'], finding_id, 'finding id must survive inserting blank/comment lines above the function')
         self.assertGreater(shifted_tail['line'], tail['line'], 'the shifted finding must report its new line number')
-        self.write('src/main.keel', 'package ackdemo.main\n\n@allow(W_TAIL_ALLOC_IN_LOOP, reason: "cold path bounded to eight items")\npub fn build_batch(items: i64) -> String {\n    let mut text = ""\n    let mut i = 0\n    while i < items {\n        text = text + "x"\n        i = i + 1\n    }\n    return text\n}\n')
+        self.write('src/main.kova', 'package ackdemo.main\n\n@allow(W_TAIL_ALLOC_IN_LOOP, reason: "cold path bounded to eight items")\npub fn build_batch(items: i64) -> String {\n    let mut text = ""\n    let mut i = 0\n    while i < items {\n        text = text + "x"\n        i = i + 1\n    }\n    return text\n}\n')
         allowed = self.run_lint(main, '--format=json')
         self.assertEqual(allowed.returncode, 0, f'reasoned @allow must suppress the warning cleanly: {allowed.stderr}')
         allowed_document = json.loads(allowed.stdout)
@@ -446,7 +446,7 @@ class LintCheckMigrationTests(unittest.TestCase):
         self.assertNotIn('W_TAIL_ALLOC_IN_LOOP', warning_rules(allowed_document), 'reasoned @allow must keep the tail warning out of the default warning list')
         allowed_denied = self.run_lint(main, '--deny-warnings')
         self.assertEqual(allowed_denied.returncode, 0, 'inline-acked warnings must not fail --deny-warnings')
-        self.write('src/main.keel', 'package ackdemo.main\n\n@allow(W_TAIL_ALLOC_IN_LOOP)\npub fn build_batch(items: i64) -> String {\n    let mut text = ""\n    let mut i = 0\n    while i < items {\n        text = text + "x"\n        i = i + 1\n    }\n    return text\n}\n')
+        self.write('src/main.kova', 'package ackdemo.main\n\n@allow(W_TAIL_ALLOC_IN_LOOP)\npub fn build_batch(items: i64) -> String {\n    let mut text = ""\n    let mut i = 0\n    while i < items {\n        text = text + "x"\n        i = i + 1\n    }\n    return text\n}\n')
         bare = self.run_lint(main, '--format=json')
         self.assertEqual(bare.returncode, 0, f'bare @allow must remain a warning, not a hard error: {bare.stderr}')
         bare_rules = warning_rules(json.loads(bare.stdout))
@@ -457,7 +457,7 @@ class LintCheckMigrationTests(unittest.TestCase):
     def test_baseline_ack_workflow(self):
         """C++ 704-794: ack ledger fields, deny/show behavior, and regressions."""
         self.write_ack_project()
-        main = self.path('src/main.keel')
+        main = self.path('src/main.kova')
         baseline_path = self.path('keel.baseline.json')
         initial = self.run_lint(main, '--format=json')
         initial_document = json.loads(initial.stdout)
@@ -475,7 +475,7 @@ class LintCheckMigrationTests(unittest.TestCase):
         entry = ledger['entries'][0]
         self.assertEqual(entry['id'], finding_id, 'baseline entry must keep the finding id')
         self.assertEqual(entry['rule'], 'W_TAIL_ALLOC_IN_LOOP', 'baseline entry must record the rule')
-        self.assertEqual(entry['file'], 'src/main.keel', 'baseline entry must record the project-relative file')
+        self.assertEqual(entry['file'], 'src/main.kova', 'baseline entry must record the project-relative file')
         self.assertEqual(entry['symbol'], 'build_batch', 'baseline entry must record the enclosing symbol')
         self.assertEqual(entry['status'], 'confirmed_ok', 'baseline entry status must be confirmed_ok')
         self.assertEqual(entry['reason'], 'reviewed safe', 'baseline entry must keep the confirmation reason')
@@ -491,7 +491,7 @@ class LintCheckMigrationTests(unittest.TestCase):
         self.assertIsNotNone(shown_warning, '--show-acked must include acked warnings')
         self.assertEqual(shown_warning['ack_status'], 'acked_baseline', '--show-acked must report acked_baseline')
         self.assertEqual(shown_warning['ack_reason'], 'reviewed safe', '--show-acked must report the baseline reason')
-        self.write('src/main.keel', 'package ackdemo.main\n\npub fn build_batch(items: i64) -> String {\n    let mut text = ""\n    let mut i = 0\n    while i < items {\n        text = text + "x"\n        i = i + 1\n    }\n    return text\n}\n\npub fn second_batch(items: i64) -> String {\n    let mut text = ""\n    let mut i = 0\n    while i < items {\n        text = text + "y"\n        i = i + 1\n    }\n    return text\n}\n')
+        self.write('src/main.kova', 'package ackdemo.main\n\npub fn build_batch(items: i64) -> String {\n    let mut text = ""\n    let mut i = 0\n    while i < items {\n        text = text + "x"\n        i = i + 1\n    }\n    return text\n}\n\npub fn second_batch(items: i64) -> String {\n    let mut text = ""\n    let mut i = 0\n    while i < items {\n        text = text + "y"\n        i = i + 1\n    }\n    return text\n}\n')
         regressed = self.run_lint(main, '--deny-warnings', '--format=json')
         self.assertEqual(regressed.returncode, 1, 'a new unacked warning must fail --deny-warnings')
         regressed_document = json.loads(regressed.stdout)
@@ -504,13 +504,13 @@ class LintCheckMigrationTests(unittest.TestCase):
     def test_baseline_stale_prune(self):
         """C++ 795-828: stale baseline reporting and --update-baseline pruning."""
         self.write_ack_project()
-        main = self.path('src/main.keel')
+        main = self.path('src/main.kova')
         baseline_path = self.path('keel.baseline.json')
         initial = self.run_lint(main, '--format=json')
         finding_id = find_warning(json.loads(initial.stdout), 'W_TAIL_ALLOC_IN_LOOP')['finding_id']
         acknowledged = self.run_lint(main, '--ack', finding_id, '--reason', 'reviewed safe')
         self.assertEqual(acknowledged.returncode, 0, 'initial acknowledgement must succeed')
-        self.write('src/main.keel', 'package ackdemo.main\n\npub fn build_batch(items: i64) -> i64 {\n    return items\n}\n')
+        self.write('src/main.kova', 'package ackdemo.main\n\npub fn build_batch(items: i64) -> i64 {\n    return items\n}\n')
         stale = self.run_lint(main, '--show-acked', '--format=json')
         self.assertEqual(stale.returncode, 0, f'stale baseline detection must be non-fatal: {stale.stderr}')
         stale_document = json.loads(stale.stdout)
@@ -523,38 +523,38 @@ class LintCheckMigrationTests(unittest.TestCase):
 
     def test_baseline_update_is_scoped(self):
         """C++ 830-895: updating one source must preserve the sibling's ledger entry."""
-        self.write('keel.mod', '.{name: "scoped"}\n')
-        first = self.write('src/a.keel', SCOPED_TAIL.format(name='a'))
-        second = self.write('src/b.keel', SCOPED_TAIL.format(name='b'))
+        self.write('mod.kova', '.{name: "scoped"}\n')
+        first = self.write('src/a.kova', SCOPED_TAIL.format(name='a'))
+        second = self.write('src/b.kova', SCOPED_TAIL.format(name='b'))
         baseline_path = self.path('keel.baseline.json')
         first_lint = self.run_lint(first, '--format=json')
         second_lint = self.run_lint(second, '--format=json')
         first_id = find_warning(json.loads(first_lint.stdout), 'W_TAIL_ALLOC_IN_LOOP')['finding_id']
         second_id = find_warning(json.loads(second_lint.stdout), 'W_TAIL_ALLOC_IN_LOOP')['finding_id']
         self.assertTrue(first_id and second_id and (first_id != second_id), 'scoped baseline fixtures need distinct findings')
-        self.assertEqual(self.run_lint(first, '--ack', first_id, '--reason', 'first reviewed').returncode, 0, 'acknowledging a.keel must succeed')
-        self.assertEqual(self.run_lint(second, '--ack', second_id, '--reason', 'second reviewed').returncode, 0, 'acknowledging b.keel must succeed')
+        self.assertEqual(self.run_lint(first, '--ack', first_id, '--reason', 'first reviewed').returncode, 0, 'acknowledging a.kova must succeed')
+        self.assertEqual(self.run_lint(second, '--ack', second_id, '--reason', 'second reviewed').returncode, 0, 'acknowledging b.kova must succeed')
         updated = self.run_lint(first, '--update-baseline', '--format=json')
         self.assertEqual(updated.returncode, 0, f'--update-baseline must succeed: {updated.stderr}')
         updated_document = json.loads(updated.stdout)
-        self.assertEqual(updated_document['stale_baseline_count'], 0, "linting a.keel must not report b.keel's baseline as stale")
-        self.assertNotIn('W_STALE_BASELINE_ENTRY', warning_rules(updated_document), 'scoped update must not emit W_STALE_BASELINE_ENTRY for b.keel')
+        self.assertEqual(updated_document['stale_baseline_count'], 0, "linting a.kova must not report b.kova's baseline as stale")
+        self.assertNotIn('W_STALE_BASELINE_ENTRY', warning_rules(updated_document), 'scoped update must not emit W_STALE_BASELINE_ENTRY for b.kova')
         ledger = json.loads(baseline_path.read_text())
         kept_first = False
         kept_second = False
         for entry in ledger['entries']:
             if entry['id'] == first_id:
                 kept_first = True
-                self.assertEqual(entry['file'], 'src/a.keel', 'a.keel entry must stay scoped to src/a.keel')
+                self.assertEqual(entry['file'], 'src/a.kova', 'a.kova entry must stay scoped to src/a.kova')
             if entry['id'] == second_id:
                 kept_second = True
-                self.assertEqual(entry['file'], 'src/b.keel', 'b.keel entry must stay scoped to src/b.keel')
-        self.assertTrue(kept_first and kept_second, 'linting a.keel --update-baseline must preserve b.keel entries')
+                self.assertEqual(entry['file'], 'src/b.kova', 'b.kova entry must stay scoped to src/b.kova')
+        self.assertTrue(kept_first and kept_second, 'linting a.kova --update-baseline must preserve b.kova entries')
 
     def test_lint_does_not_mutate_source(self):
         """C++ 897-930: lint preserves content, mtime, and inode."""
-        self.write('keel.mod', '.{name: "readonly"}\n')
-        main = self.write('src/main.keel', 'package readonly.main\n\n@allow(W_TAIL_ALLOC_IN_LOOP, reason: "bounded cold path")\npub fn build_batch(items: i64) -> String {\n    let mut text = ""\n    let mut i = 0\n    while i < items {\n        text = text + "x"\n        i = i + 1\n    }\n    return text\n}\n')
+        self.write('mod.kova', '.{name: "readonly"}\n')
+        main = self.write('src/main.kova', 'package readonly.main\n\n@allow(W_TAIL_ALLOC_IN_LOOP, reason: "bounded cold path")\npub fn build_batch(items: i64) -> String {\n    let mut text = ""\n    let mut i = 0\n    while i < items {\n        text = text + "x"\n        i = i + 1\n    }\n    return text\n}\n')
         before_content = main.read_bytes()
         before_stat = main.stat()
         linted = self.run_lint(main, '--format=json')
@@ -567,7 +567,7 @@ class LintCheckMigrationTests(unittest.TestCase):
 
     def test_bare_anyerror_erasure(self):
         """C++ 932-951: only the public bare AnyError boundary is hinted."""
-        source = ROOT / 'tests/issues/071_err_tree/boundary.keel'
+        source = ROOT / 'tests/issues/071_err_tree/boundary.kova'
         linted = self.run_lint(source, '--ai-hints', '--format=json')
         self.assertEqual(linted.returncode, 0, 'bare erasure must be a nonfatal AI hint: ' + linted.stderr + linted.stdout)
         count = 0
@@ -585,8 +585,8 @@ class LintCheckMigrationTests(unittest.TestCase):
 
     def test_ai_hints_and_hard_error_immunity(self):
         """C++ 953-1028: AI candidate hints and hard-error/baseline immunity."""
-        self.write('keel.mod', '.{name: "aidemo"}\n')
-        leaf = self.write('src/leaf.keel', 'package aidemo.leaf\n\npub fn add(left: i64, right: i64) -> i64 {\n    return left + right\n}\n')
+        self.write('mod.kova', '.{name: "aidemo"}\n')
+        leaf = self.write('src/leaf.kova', 'package aidemo.leaf\n\npub fn add(left: i64, right: i64) -> i64 {\n    return left + right\n}\n')
         hinted = self.run_lint(leaf, '--ai-hints', '--format=json')
         self.assertEqual(hinted.returncode, 0, f'--ai-hints must keep hints non-fatal: {hinted.stderr}')
         hinted_document = json.loads(hinted.stdout)
@@ -606,13 +606,13 @@ class LintCheckMigrationTests(unittest.TestCase):
         silent_rules = warning_rules(json.loads(silent.stdout))
         self.assertNotIn('W_MISSING_PURE_CANDIDATE', silent_rules)
         self.assertNotIn('W_MISSING_NO_ALLOC_CANDIDATE', silent_rules, 'optimization candidates must stay silent without --ai-hints')
-        broken = self.write('src/broken.keel', 'package aidemo.broken\n\n@allow(W_TAIL_ALLOC_IN_LOOP, reason: "attempt to hide a hard error")\npub fn broken() -> i64 {\n    let value: i64 = "not an integer"\n    return value\n}\n')
+        broken = self.write('src/broken.kova', 'package aidemo.broken\n\n@allow(W_TAIL_ALLOC_IN_LOOP, reason: "attempt to hide a hard error")\npub fn broken() -> i64 {\n    let value: i64 = "not an integer"\n    return value\n}\n')
         errors = self.run_lint(broken, '--format=json')
         self.assertEqual(errors.returncode, 1, 'hard errors must fail even when wrapped in @allow')
         error_document = json.loads(errors.stdout)
         self.assertGreaterEqual(error_document['error_count'], 1, 'hard errors must remain in the error list')
         self.assertIn('"E0202"', errors.stdout, '@allow must never suppress a hard E* diagnostic')
-        self.write('keel.baseline.json', '{\n  "schema_version": 1,\n  "entries": [\n    {\n      "id": "000000000001",\n      "rule": "E0202",\n      "file": "src/broken.keel",\n      "symbol": "broken",\n      "status": "confirmed_ok",\n      "reason": "attempt to hide a hard error",\n      "confirmed_at": "2026-11-26"\n    }\n  ]\n}\n')
+        self.write('keel.baseline.json', '{\n  "schema_version": 1,\n  "entries": [\n    {\n      "id": "000000000001",\n      "rule": "E0202",\n      "file": "src/broken.kova",\n      "symbol": "broken",\n      "status": "confirmed_ok",\n      "reason": "attempt to hide a hard error",\n      "confirmed_at": "2026-11-26"\n    }\n  ]\n}\n')
         baseline_errors = self.run_lint(broken, '--format=json')
         self.assertEqual(baseline_errors.returncode, 1, 'a baseline entry must never suppress a hard error')
         self.assertIn('"E0202"', baseline_errors.stdout, 'hard E* diagnostics must survive baseline matching')
@@ -684,14 +684,14 @@ class LintCheckMigrationTests(unittest.TestCase):
 
     def test_inspect_ai_context_json(self):
         """C++ 1073-1169: ai-context JSON, symbol filtering, human output, and acking."""
-        self.write('keel.mod', '.{name: "demo"}\n')
-        main = self.write('src/main.keel', AI_CONTEXT_MAIN)
+        self.write('mod.kova', '.{name: "demo"}\n')
+        main = self.write('src/main.kova', AI_CONTEXT_MAIN)
         result = self.run_ai_context(main, '--format=json')
         self.assertEqual(result.returncode, 0, 'inspect ai-context must succeed: ' + result.stderr + result.stdout)
         document = json.loads(result.stdout)
         self.assertEqual(document['schema_version'], 1, 'ai-context schema_version must be 1')
         self.assertEqual(document['command'], 'inspect.ai-context', 'ai-context command name is wrong')
-        self.assertIn('main.keel', document['file'], 'ai-context must report the inspected file')
+        self.assertIn('main.kova', document['file'], 'ai-context must report the inspected file')
         self.assertEqual(document['package'], 'demo.ai', 'ai-context must report the Stage-1 package')
         self.assertTrue(string_array_contains(document['imports'], 'std.math'), 'ai-context must report Stage-1 imports')
         symbols = document['symbols']
@@ -743,8 +743,8 @@ class LintCheckMigrationTests(unittest.TestCase):
 
     def test_ai_context_ack_argv_quotes_paths(self):
         """C++ 1171-1220: structured ack argv and shell-quoted spaced paths."""
-        self.write('keel.mod', '.{name: "spacedemo"}\n')
-        main = self.write('dir with spaces/main.keel', 'package spacedemo.main\n\nstruct WidePayload {\n    a: i64,\n    b: i64,\n    c: i64,\n    d: i64,\n    e: i64,\n    f: i64,\n    g: i64,\n    h: i64,\n    i: i64,\n}\n\npub fn consume(payload: WidePayload) -> i64 {\n    return payload.a\n}\n\npub fn main() -> i64 {\n    return 0\n}\n')
+        self.write('mod.kova', '.{name: "spacedemo"}\n')
+        main = self.write('dir with spaces/main.kova', 'package spacedemo.main\n\nstruct WidePayload {\n    a: i64,\n    b: i64,\n    c: i64,\n    d: i64,\n    e: i64,\n    f: i64,\n    g: i64,\n    h: i64,\n    i: i64,\n}\n\npub fn consume(payload: WidePayload) -> i64 {\n    return payload.a\n}\n\npub fn main() -> i64 {\n    return 0\n}\n')
         result = self.run_ai_context(main, '--format=json')
         self.assertEqual(result.returncode, 0, 'ai-context with a spaced path must succeed: ' + result.stderr + result.stdout)
         document = json.loads(result.stdout)
@@ -766,8 +766,8 @@ class LintCheckMigrationTests(unittest.TestCase):
 
     def test_large_value_copy_lint(self):
         """C++ 1245-1294: large-value warning details and reasoned suppression."""
-        self.write('keel.mod', '.{name: "large"}\n')
-        main = self.write('src/main.keel', LARGE_VALUE_MAIN)
+        self.write('mod.kova', '.{name: "large"}\n')
+        main = self.write('src/main.kova', LARGE_VALUE_MAIN)
         initial = self.run_lint(main, '--format=json')
         self.assertEqual(initial.returncode, 0, f'large value copy must be a non-fatal warning: {initial.stderr}')
         large = find_warning(json.loads(initial.stdout), 'W_LARGE_VALUE_COPY')
@@ -775,7 +775,7 @@ class LintCheckMigrationTests(unittest.TestCase):
         self.assertIn('72', large['message'], 'W_LARGE_VALUE_COPY message must include the exact byte size')
         self.assertIn('72', large['ai_hint'], 'W_LARGE_VALUE_COPY ai_hint must include the exact byte size')
         self.assertEqual(large['category'], 'tail_latency', 'W_LARGE_VALUE_COPY must be a tail-latency finding')
-        self.write('src/main.keel', 'package demo.large\n\nstruct Huge {\n    a: i64,\n    b: i64,\n    c: i64,\n    d: i64,\n    e: i64,\n    f: i64,\n    g: i64,\n    h: i64,\n    i: i64,\n}\n\n@allow(W_LARGE_VALUE_COPY, reason: "cold admin path")\npub fn consume(payload: Huge) -> i64 {\n    return payload.a\n}\n\npub fn main() -> i64 {\n    return 0\n}\n')
+        self.write('src/main.kova', 'package demo.large\n\nstruct Huge {\n    a: i64,\n    b: i64,\n    c: i64,\n    d: i64,\n    e: i64,\n    f: i64,\n    g: i64,\n    h: i64,\n    i: i64,\n}\n\n@allow(W_LARGE_VALUE_COPY, reason: "cold admin path")\npub fn consume(payload: Huge) -> i64 {\n    return payload.a\n}\n\npub fn main() -> i64 {\n    return 0\n}\n')
         allowed = self.run_lint(main, '--format=json')
         self.assertEqual(allowed.returncode, 0, f'reasoned @allow must silence large value copies: {allowed.stderr}')
         allowed_document = json.loads(allowed.stdout)
@@ -785,28 +785,28 @@ class LintCheckMigrationTests(unittest.TestCase):
 
     def test_annotation_driven_lints(self):
         """C++ 1296-1356: allocation and suspension inside negative-effect annotations."""
-        self.write('keel.mod', '.{name: "annotated"}\n')
-        alloc = self.write('src/alloc.keel', 'package demo.alloc\n\nimport std.collections\n\n@no_alloc\npub fn fast() -> i64 {\n    let values = Vec[i64].new()\n    return 0\n}\n')
+        self.write('mod.kova', '.{name: "annotated"}\n')
+        alloc = self.write('src/alloc.kova', 'package demo.alloc\n\nimport std.collections\n\n@no_alloc\npub fn fast() -> i64 {\n    let values = Vec[i64].new()\n    return 0\n}\n')
         alloc_result = self.run_lint(alloc, '--format=json')
         alloc_warning = find_warning(json.loads(alloc_result.stdout), 'W_ALLOC_IN_NO_ALLOC')
         self.assertIsNotNone(alloc_warning, 'expected W_ALLOC_IN_NO_ALLOC inside an @no_alloc function: ' + alloc_result.stdout)
         self.assertEqual(alloc_warning['category'], 'tail_latency', 'allocation in @no_alloc must be a tail_latency finding')
         self.assertEqual(alloc_warning['suggested_annotation'], '@no_alloc', 'allocation finding must suggest keeping @no_alloc')
-        suspend = self.write('src/suspend.keel', 'package demo.suspend\n\nimport std.sync\n\n@no_suspend\npub fn wait(channel: Channel) -> i64 {\n    let value = channel.recv()\n    return value\n}\n')
+        suspend = self.write('src/suspend.kova', 'package demo.suspend\n\nimport std.sync\n\n@no_suspend\npub fn wait(channel: Channel) -> i64 {\n    let value = channel.recv()\n    return value\n}\n')
         suspend_result = self.run_lint(suspend, '--format=json')
         suspend_warning = find_warning(json.loads(suspend_result.stdout), 'W_SUSPEND_IN_NO_SUSPEND')
         self.assertIsNotNone(suspend_warning, 'expected W_SUSPEND_IN_NO_SUSPEND inside @no_suspend: ' + suspend_result.stdout)
         self.assertEqual(suspend_warning['category'], 'tail_latency', 'suspend in @no_suspend must be a tail_latency finding')
         self.assertEqual(suspend_warning['suggested_annotation'], '@no_suspend', 'suspend finding must suggest keeping @no_suspend')
-        query = self.write('src/query.keel', 'package demo.query\n\n@no_suspend\npub fn query(value: i64) -> i64 {\n    return value * 2\n}\n\n@no_suspend\npub fn caller(value: i64) -> i64 {\n    return query(value)\n}\n')
+        query = self.write('src/query.kova', 'package demo.query\n\n@no_suspend\npub fn query(value: i64) -> i64 {\n    return value * 2\n}\n\n@no_suspend\npub fn caller(value: i64) -> i64 {\n    return query(value)\n}\n')
         quiet_result = self.run_lint(query, '--format=json')
         self.assertIsNone(find_warning(json.loads(quiet_result.stdout), 'W_SUSPEND_IN_NO_SUSPEND'), 'a @no_suspend callee named like a suspendable operation must not be flagged: ' + quiet_result.stdout)
 
     def test_check_recursive_targets(self):
         """C++ 1358-1395: recursive, src/..., and post-`--` target routing."""
-        self.write('keel.mod', '.{name: "checkdemo"}\n')
-        self.write('src/main.keel', 'package checkdemo.main\npub fn main() -> i64 { return 0 }\n')
-        self.write('src/nested/bad.keel', 'package checkdemo.nested.bad\npub fn broken() -> i64 {\n    let value: i64 = "text"\n    return value\n}\n')
+        self.write('mod.kova', '.{name: "checkdemo"}\n')
+        self.write('src/main.kova', 'package checkdemo.main\npub fn main() -> i64 { return 0 }\n')
+        self.write('src/nested/bad.kova', 'package checkdemo.nested.bad\npub fn broken() -> i64 {\n    let value: i64 = "text"\n    return value\n}\n')
         human = self.run_check('./...', cwd=self.fixture)
         self.assertEqual(human.returncode, 1, './... must fail when a nested target is broken')
         self.assertIn('checked 2 target(s): 1 passed, 1 failed', human.stdout, f'recursive check summary must count nested targets: {human.stdout}')
@@ -819,22 +819,22 @@ class LintCheckMigrationTests(unittest.TestCase):
         routed = self.run_check('src/...', cwd=self.fixture)
         self.assertEqual(routed.returncode, 1)
         self.assertIn('checked 2 target(s): 1 passed, 1 failed', routed.stdout, 'kova check src/... must route through the multi-target check tool: ' + routed.stdout + routed.stderr)
-        after_separator = self.run_check('--', 'src/main.keel', 'src/nested/bad.keel', cwd=self.fixture)
+        after_separator = self.run_check('--', 'src/main.kova', 'src/nested/bad.kova', cwd=self.fixture)
         self.assertEqual(after_separator.returncode, 1)
         self.assertIn('checked 2 target(s): 1 passed, 1 failed', after_separator.stdout, 'check must keep routing multiple positionals after --: ' + after_separator.stdout + after_separator.stderr)
 
     def test_check_explicit_targets(self):
         """C++ 1397-1442: directory/files selection, JSON schema, paths, and lints."""
-        self.write('keel.mod', '.{name: "checkdemo"}\n')
-        first = self.write('sub/a.keel', 'package checkdemo.a\npub fn a() -> i64 { let unused: i64 = 42; return 0 }\n')
-        second = self.write('sub/b.keel', 'package checkdemo.b\npub fn b() -> i64 { return 1 }\n')
-        self.write('other/bad.keel', 'package checkdemo.bad\npub fn broken() -> i64 { return "text" }\n')
-        for inputs in (('sub',), ('sub/a.keel', 'sub/b.keel')):
+        self.write('mod.kova', '.{name: "checkdemo"}\n')
+        first = self.write('sub/a.kova', 'package checkdemo.a\npub fn a() -> i64 { let unused: i64 = 42; return 0 }\n')
+        second = self.write('sub/b.kova', 'package checkdemo.b\npub fn b() -> i64 { return 1 }\n')
+        self.write('other/bad.kova', 'package checkdemo.bad\npub fn broken() -> i64 { return "text" }\n')
+        for inputs in (('sub',), ('sub/a.kova', 'sub/b.kova')):
             human = self.run_check(*inputs, cwd=self.fixture)
             self.assertEqual(human.returncode, 0)
             self.assertIn('checked 2 target(s): 2 passed, 0 failed', human.stdout)
-            self.assertIn('checking sub/a.keel\n', human.stdout)
-            self.assertIn('checking sub/b.keel\n', human.stdout, 'check must run only the requested targets: ' + human.stdout + human.stderr)
+            self.assertIn('checking sub/a.kova\n', human.stdout)
+            self.assertIn('checking sub/b.kova\n', human.stdout, 'check must run only the requested targets: ' + human.stdout + human.stderr)
         checked = self.run_check('sub', '--format=json', cwd=self.fixture)
         self.assertEqual(checked.returncode, 0, 'JSON check must ignore the broken sibling: ' + checked.stdout + checked.stderr)
         document = json.loads(checked.stdout)
@@ -855,24 +855,24 @@ class LintCheckMigrationTests(unittest.TestCase):
 
     def test_check_all_targets(self):
         """C++ 1444-1488: plain check versus --all-targets discovery and JSON counts."""
-        self.write('keel.mod', '.{name: "demo"}\n')
-        self.write('src/main.keel', 'package demo.main\npub fn main() -> i64 { return 0 }\n')
-        self.write('src/lib.keel', 'package demo\npub fn answer() -> i64 { return 42 }\n')
-        self.write('src/extra.keel', 'package demo.extra\npub fn broken() -> i64 {\n    let value: i64 = "nope"\n    return value\n}\n')
-        self.write('tests/logic_test.keel', 'package demo.logic_test\npub fn check_logic() -> i64 { return 0 }\n')
-        self.write('examples/sample.keel', 'package demo.sample\npub fn sample() -> i64 { return 1 }\n')
+        self.write('mod.kova', '.{name: "demo"}\n')
+        self.write('src/main.kova', 'package demo.main\npub fn main() -> i64 { return 0 }\n')
+        self.write('src/lib.kova', 'package demo\npub fn answer() -> i64 { return 42 }\n')
+        self.write('src/extra.kova', 'package demo.extra\npub fn broken() -> i64 {\n    let value: i64 = "nope"\n    return value\n}\n')
+        self.write('tests/logic_test.kova', 'package demo.logic_test\npub fn check_logic() -> i64 { return 0 }\n')
+        self.write('examples/sample.kova', 'package demo.sample\npub fn sample() -> i64 { return 1 }\n')
         normal = self.run_check(self.fixture, cwd=ROOT)
         self.assertEqual(normal.returncode, 0, 'plain kova check must only inspect the entry source')
         all_targets = self.run_check(self.fixture, '--all-targets', cwd=ROOT)
-        self.assertEqual(all_targets.returncode, 1, '--all-targets must catch the unreferenced src/extra.keel error')
+        self.assertEqual(all_targets.returncode, 1, '--all-targets must catch the unreferenced src/extra.kova error')
         self.assertIn('checked 5 target(s): 4 passed, 1 failed', all_targets.stdout, '--all-targets must discover bin, lib, tests, examples, and extra src files: ' + all_targets.stdout)
         reported = {
             canonical_path(ROOT / line.removeprefix('checking '))
             for line in all_targets.stdout.splitlines()
             if line.startswith('checking ')
         }
-        expected = ('src/main.keel', 'src/lib.keel', 'src/extra.keel',
-                    'tests/logic_test.keel', 'examples/sample.keel')
+        expected = ('src/main.kova', 'src/lib.kova', 'src/extra.kova',
+                    'tests/logic_test.kova', 'examples/sample.kova')
         self.assertEqual(reported, {canonical_path(self.path(path)) for path in expected})
         checked = self.run_check(self.fixture, '--all-targets', '--format=json', cwd=ROOT)
         self.assertEqual(checked.returncode, 1, '--all-targets JSON must propagate the failure')
@@ -882,8 +882,8 @@ class LintCheckMigrationTests(unittest.TestCase):
 
     def test_stage1_comptime_companion(self):
         """C++ 1490-1527: stable .bmeta and refreshed executable comptime companion."""
-        producer = self.write('lib/api.keel', 'package api\ncomptime fn helper(n: i64) -> i64 { return n + 1 }\npub comptime fn answer(n: i64) -> i64 { return helper(n) }\n')
-        consumer = self.write('lib/main.keel', 'package consumer\nimport api\nfn main() -> i64 {\n    assert_eq(comptime answer(40), 42)\n    return 0\n}\n')
+        producer = self.write('lib/api.kova', 'package api\ncomptime fn helper(n: i64) -> i64 { return n + 1 }\npub comptime fn answer(n: i64) -> i64 { return helper(n) }\n')
+        consumer = self.write('lib/main.kova', 'package consumer\nimport api\nfn main() -> i64 {\n    assert_eq(comptime answer(40), 42)\n    return 0\n}\n')
         header_path = producer.parent / 'api.bmeta'
         companion_path = producer.parent / 'api.comptime'
 
@@ -895,20 +895,20 @@ class LintCheckMigrationTests(unittest.TestCase):
         header = header_path.read_bytes()
         companion = companion_path.read_bytes()
         self.assertNotIn(b'comptime_body', header, 'the executable comptime body must be stored outside .bmeta')
-        self.write('lib/api.keel', 'package api\ncomptime fn helper(n: i64) -> i64 { return n + 2 }\npub comptime fn answer(n: i64) -> i64 { return helper(n) }\n')
+        self.write('lib/api.kova', 'package api\ncomptime fn helper(n: i64) -> i64 { return n + 2 }\npub comptime fn answer(n: i64) -> i64 { return helper(n) }\n')
         export_header()
         self.assertEqual(public_metadata(header_path.read_bytes()), public_metadata(header),
                          'private comptime edits must preserve L1 public contracts and L3 ABI')
         self.assertNotEqual(json.loads(header_path.read_bytes())['summary']['bmeta_layers']['l2_private_impl_summary'],
                             json.loads(header)['summary']['bmeta_layers']['l2_private_impl_summary'])
         self.assertNotEqual(companion_path.read_bytes(), companion, 'changing a private comptime function must refresh its executable asset')
-        producer.rename(self.fixture / 'producer.keel')
+        producer.rename(self.fixture / 'producer.kova')
         result = self.run_cli(['run', consumer], cwd=self.fixture)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_memory_sanitizer_cli(self):
         """C++ 1529-1553: --sanitize=mem reaches run args and tests."""
-        main = self.write('main.keel', 'package sanitize_demo\n\nimport std.os\n\nfn main() -> i64 {\n    assert_eq(env_get("KEEL_SANITIZE_MEM") ?? "", "1")\n    let arguments = args()\n    assert_eq(arguments.len(), 2)\n    assert_eq(arguments[1], "--sanitize=mem")\n    return 0\n}\n\n@test("memory sanitizer flag reaches tests")\nfn memory_sanitizer_flag_reaches_tests() -> void {\n    assert_eq(env_get("KEEL_SANITIZE_MEM") ?? "", "1")\n}\n')
+        main = self.write('main.kova', 'package sanitize_demo\n\nimport std.os\n\nfn main() -> i64 {\n    assert_eq(env_get("KEEL_SANITIZE_MEM") ?? "", "1")\n    let arguments = args()\n    assert_eq(arguments.len(), 2)\n    assert_eq(arguments[1], "--sanitize=mem")\n    return 0\n}\n\n@test("memory sanitizer flag reaches tests")\nfn memory_sanitizer_flag_reaches_tests() -> void {\n    assert_eq(env_get("KEEL_SANITIZE_MEM") ?? "", "1")\n}\n')
         run = self.run_cli(['run', main, '--sanitize=mem', '--', '--sanitize=mem'], cwd=self.fixture, timeout=240)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         test = self.run_cli(['test', main, '--sanitize=mem'], cwd=self.fixture, timeout=240)
@@ -916,7 +916,7 @@ class LintCheckMigrationTests(unittest.TestCase):
 
     def test_stage1_body_snapshot(self):
         """C++ 1555-1628: body facts, sidecar refresh, manager graph, and pure-leaf lint."""
-        fixture = ROOT / 'tests/stage1_conformance/v1_p1_bmeta_snapshot.keel'
+        fixture = ROOT / 'tests/stage1_conformance/v1_p1_bmeta_snapshot.kova'
         result = self.run_check(fixture, '--emit-sema-json', cwd=ROOT)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         snapshot = json.loads(result.stdout)
@@ -947,7 +947,7 @@ class LintCheckMigrationTests(unittest.TestCase):
         self.assertGreaterEqual(first, 0)
         self.assertGreaterEqual(end, 0, 'missing body-cutoff fixture function')
         source = source[:first] + 'fn additional_helper() -> i64 { return 43 }\n@io\npub fn process() -> i64 { return additional_helper() }\n\n' + source[end:]
-        modified = self.write('snapshot.keel', source, base=updated)
+        modified = self.write('snapshot.kova', source, base=updated)
 
         def invoke(path, flag):
             output = self.run_check(path, flag, cwd=ROOT)
@@ -968,18 +968,18 @@ class LintCheckMigrationTests(unittest.TestCase):
         contracts = 'package api\npub const LIMIT: i64 = 4 + 5\npub struct Entry { pub count: i64 = LIMIT }\npub enum Choice { Empty, Count(i64) }\npub trait Read { type Item; fn read(self) -> Self.Item; }\npub fn fixed[const N: i64](values: [N]i64) -> i64 { return N }\npub fn refs(a: ref Entry, b: ref mut Entry, c: ref frozen Entry) -> i64 { return a.count }\n'
 
         def run(executable):
-            result = self.run_check(self.path('api.keel'), '--emit-bmeta', compiler=executable, cwd=self.fixture)
+            result = self.run_check(self.path('api.kova'), '--emit-bmeta', compiler=executable, cwd=self.fixture)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             return result.stdout
-        self.write('api.keel', contracts + 'fn helper(n: i64) -> i64 { return n + 1 }\n@io\npub fn process(n: i64) -> i64 { return helper(n) }\n')
+        self.write('api.kova', contracts + 'fn helper(n: i64) -> i64 { return n + 1 }\n@io\npub fn process(n: i64) -> i64 { return helper(n) }\n')
         header = run(COMPILER)
         if BOOTSTRAP:
             self.assertEqual(header, run(BOOTSTRAP), 'Stage-0 and Stage-1 must agree on header bytes')
-        self.write('api.keel', contracts + 'fn extra(n: i64) -> i64 { return n + 2 }\nfn dynamic(input: dyn Read[Item = i64]) -> i64 { return input.read() }\nfn helper(n: i64) -> i64 { return extra(n) }\n@io\npub fn process(n: i64) -> i64 { print_i64(n); return n }\n')
+        self.write('api.kova', contracts + 'fn extra(n: i64) -> i64 { return n + 2 }\nfn dynamic(input: dyn Read[Item = i64]) -> i64 { return input.read() }\nfn helper(n: i64) -> i64 { return extra(n) }\n@io\npub fn process(n: i64) -> i64 { print_i64(n); return n }\n')
         self.assertEqual(public_metadata(run(COMPILER)), public_metadata(header), 'private helpers and body effects must preserve L1 contracts and L3 ABI')
         if BOOTSTRAP:
             self.assertEqual(public_metadata(run(BOOTSTRAP)), public_metadata(header))
-        self.write('api.keel', contracts + 'pub fn read_dynamic(input: dyn Read[Item = i64]) -> i64 { return input.read() }\n@no_suspend\n@inline(.always)\npub fn process(n: i64) -> i64 { return n }\n')
+        self.write('api.kova', contracts + 'pub fn read_dynamic(input: dyn Read[Item = i64]) -> i64 { return input.read() }\n@no_suspend\n@inline(.always)\npub fn process(n: i64) -> i64 { return n }\n')
         changed = run(COMPILER)
         if BOOTSTRAP:
             self.assertEqual(changed, run(BOOTSTRAP), 'Stage-0 and Stage-1 must agree on explicit effects')
@@ -988,17 +988,17 @@ class LintCheckMigrationTests(unittest.TestCase):
 
     def test_check_raw_modes(self):
         """C++ 1670-1705: semantic/syntax raw modes, manifest fetch, and concatenation."""
-        source = self.write('raw.keel', 'package raw\npub fn main() -> i64 { return 0 }\n')
+        source = self.write('raw.kova', 'package raw\npub fn main() -> i64 { return 0 }\n')
         semantic = self.run_check(source, '--emit-sema-json', cwd=self.fixture)
         self.assertEqual(semantic.returncode, 0, '--emit-sema-json must succeed')
         self.assertIn('"schema_version"', semantic.stdout, '--emit-sema-json must emit the Stage-1 snapshot')
         syntax = self.run_check(source, '--syntax-only', cwd=self.fixture)
         self.assertEqual(syntax.returncode, 0, '--syntax-only must succeed for valid source')
-        self.write('app/keel.mod', '{name: "app", paths: ["src"],\ndeps: .{mounted: .{package: "library", path: "../lib"}}}')
-        self.write('lib/keel.mod', '{name: "library", paths: ["src"]}')
-        self.write('lib/src/lib.keel', 'package library\npub fn answer() -> i64 { return 42 }\n')
-        first = self.write('app/src/first.keel', 'package app.first\nimport mounted.{answer}\nfn main() -> i64 { return answer() }\n')
-        second = self.write('app/src/second.keel', 'package app.second\nimport mounted.{answer}\nfn main() -> i64 { return answer() }\n')
+        self.write('app/mod.kova', '{name: "app", paths: ["src"],\ndeps: .{mounted: .{package: "library", path: "../lib"}}}')
+        self.write('lib/mod.kova', '{name: "library", paths: ["src"]}')
+        self.write('lib/src/lib.kova', 'package library\npub fn answer() -> i64 { return 42 }\n')
+        first = self.write('app/src/first.kova', 'package app.first\nimport mounted.{answer}\nfn main() -> i64 { return answer() }\n')
+        second = self.write('app/src/second.kova', 'package app.second\nimport mounted.{answer}\nfn main() -> i64 { return answer() }\n')
         fetch = self.run_cli(['fetch'], cwd=self.fixture / 'app')
         self.assertEqual(fetch.returncode, 0, "could not fetch the fixture's local manifest dependency: " + fetch.stdout + fetch.stderr)
         first_snapshot = self.run_check(first, '--emit-sema-json', cwd=ROOT)
@@ -1011,12 +1011,12 @@ class LintCheckMigrationTests(unittest.TestCase):
 
     def test_check_watch(self):
         """C++ 1963-2016: watch discovery excludes neighbors and repairs the target."""
-        self.write('keel.mod', '.{name: "watch"}\n')
-        untargeted = self.write('sub/untargeted.keel', 'package watch.untargeted\npub fn broken() -> i64 { return "text" }\n')
-        added = self.path('sub/added.keel')
-        ignored = self.path('other/ignored.keel')
+        self.write('mod.kova', '.{name: "watch"}\n')
+        untargeted = self.write('sub/untargeted.kova', 'package watch.untargeted\npub fn broken() -> i64 { return "text" }\n')
+        added = self.path('sub/added.kova')
+        ignored = self.path('other/ignored.kova')
         ignored.parent.mkdir(parents=True, exist_ok=True)
-        source = self.write('sub/main.keel', 'package watch.main\npub fn main() -> i64 {\n    let value: i64 = "broken"\n    return value\n}\n')
+        source = self.write('sub/main.kova', 'package watch.main\npub fn main() -> i64 {\n    let value: i64 = "broken"\n    return value\n}\n')
 
         log = self.tmp / 'watch.log'
         deadline = time.monotonic() + 60
@@ -1062,7 +1062,7 @@ class LintCheckMigrationTests(unittest.TestCase):
                 observed.add(displayed_path(line.split('changed: ', 1)[1]))
             elif line.startswith('checking '):
                 observed.add(displayed_path(line.removeprefix('checking ')))
-        self.assertIn(canonical_path(added), observed, f'watch must discover a newly created .keel file: {report}')
+        self.assertIn(canonical_path(added), observed, f'watch must discover a newly created .kova file: {report}')
         self.assertNotIn(canonical_path(untargeted), observed)
         self.assertNotIn(canonical_path(ignored), observed, 'watch must skip existing neighbors and files created in sibling directories: ' + report)
         self.assertIn('checked 1 target(s): 1 passed, 0 failed', report, 'watch must re-check the repaired target')
@@ -1077,7 +1077,7 @@ class LintCheckMigrationTests(unittest.TestCase):
             os.symlink(COMPILER, alias)
         except OSError as error:
             self.skipTest(f'could not create compiler symlink: {error}')
-        result = self.run_cli(['lint', self.path('src/main.keel')], compiler=alias, cwd=self.fixture)
+        result = self.run_cli(['lint', self.path('src/main.kova')], compiler=alias, cwd=self.fixture)
         self.assertEqual(result.returncode, 0, 'symlinked keel binary must still dispatch lint: ' + result.stdout + result.stderr)
 
     @unittest.skip('blocked: test_check_stage1_result (C++ 1707-1738) registers a custom C ABI Stage-1 analyzer, supplies a SourceOverlay handle, and inspects a legacy/lite snapshot selected by analyzer flags; no public kova CLI exposes these inputs or the resulting in-process snapshot fields.')

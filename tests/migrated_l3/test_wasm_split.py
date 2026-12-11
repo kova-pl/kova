@@ -57,22 +57,22 @@ fn view() -> i64 {
 """
 
 MODULES = {
-    "route.keel": """package route
+    "route.kova": """package route
 pub fn open() -> i64 { return 1 }
 """,
-    "charts.keel": """package charts
+    "charts.kova": """package charts
 pub fn draw() -> i64 { return 2 }
 """,
-    "pdf.keel": """package pdf
+    "pdf.kova": """package pdf
 pub struct Export { value: i64 }
 """,
-    "guarded.keel": """package guarded
+    "guarded.kova": """package guarded
 pub fn read() -> i64 { return 3 }
 """,
-    "already.keel": """package already
+    "already.kova": """package already
 pub fn ready() -> i64 { return 4 }
 """,
-    "helper.keel": """package app
+    "helper.kova": """package app
 """,
 }
 
@@ -98,39 +98,39 @@ SYMBOLS = {
         {"name": "already", "layer": "L2", "raw_bytes": 50},
     ],
     "functions": [
-        {"fn_id": 0, "name": "main", "package": "app", "file": "main.keel", "line": 20,
+        {"fn_id": 0, "name": "main", "package": "app", "file": "main.kova", "line": 20,
          "raw_bytes": 15, "no_suspend": False, "is_pub": False, "layer": "L1",
          "calls": [{"callee_fn_id": 1, "suspendable_boundary": False, "line": 21},
                    {"callee_fn_id": 2, "suspendable_boundary": False, "line": 22}]},
-        {"fn_id": 1, "name": "open", "package": "route", "file": "route.keel", "line": 1,
+        {"fn_id": 1, "name": "open", "package": "route", "file": "route.kova", "line": 1,
          "raw_bytes": 20, "no_suspend": False, "is_pub": True, "layer": "L1",
          "calls": [{"callee_fn_id": 6, "suspendable_boundary": False, "line": 2},
                    {"callee_fn_id": 7, "suspendable_boundary": False, "line": 3}]},
-        {"fn_id": 2, "name": "draw ✨", "package": "charts", "file": "charts.keel", "line": 1,
+        {"fn_id": 2, "name": "draw ✨", "package": "charts", "file": "charts.kova", "line": 1,
          "raw_bytes": 20, "no_suspend": False, "is_pub": True, "layer": "L1", "calls": []},
-        {"fn_id": 3, "name": "view", "package": "app", "file": "main.keel", "line": 12,
+        {"fn_id": 3, "name": "view", "package": "app", "file": "main.kova", "line": 12,
          "raw_bytes": 5, "no_suspend": True, "is_pub": False, "layer": "L1",
          "calls": [{"callee_fn_id": 4, "suspendable_boundary": False, "line": 13}]},
-        {"fn_id": 4, "name": "helper", "package": "app", "file": "helper.keel", "line": 5,
+        {"fn_id": 4, "name": "helper", "package": "app", "file": "helper.kova", "line": 5,
          "raw_bytes": 5, "no_suspend": False, "is_pub": False, "layer": "L1",
          "calls": [{"callee_fn_id": 5, "suspendable_boundary": False, "line": 7}]},
-        {"fn_id": 5, "name": "read", "package": "guarded", "file": "guard.keel", "line": 1,
+        {"fn_id": 5, "name": "read", "package": "guarded", "file": "guard.kova", "line": 1,
          "raw_bytes": 5, "no_suspend": False, "is_pub": True, "layer": "L1", "calls": []},
-        {"fn_id": 6, "name": "util", "package": "util", "file": "util.keel", "line": 1,
+        {"fn_id": 6, "name": "util", "package": "util", "file": "util.kova", "line": 1,
          "raw_bytes": 5, "no_suspend": False, "is_pub": True, "layer": "L1", "calls": []},
         {"fn_id": 7, "name": "decode", "package": "std.json", "file": "", "line": 0,
          "raw_bytes": 10, "no_suspend": False, "is_pub": True, "layer": "L0Std", "calls": []},
-        {"fn_id": 8, "name": "export", "package": "pdf", "file": "pdf.keel", "line": 1,
+        {"fn_id": 8, "name": "export", "package": "pdf", "file": "pdf.kova", "line": 1,
          "raw_bytes": 15, "no_suspend": False, "is_pub": True, "layer": "L1", "calls": []},
     ],
     "imports": [
-        {"file": "main.keel", "source_package": "app", "target_package": "route", "is_lazy": False},
-        {"file": "main.keel", "source_package": "app", "target_package": "charts", "is_lazy": False},
-        {"file": "main.keel", "source_package": "app", "target_package": "pdf", "is_lazy": False},
-        {"file": "main.keel", "source_package": "app", "target_package": "guarded", "is_lazy": False},
-        {"file": "main.keel", "source_package": "app", "target_package": "already", "is_lazy": True},
-        {"file": "route.keel", "source_package": "route", "target_package": "std.json", "is_lazy": False},
-        {"file": "route.keel", "source_package": "route", "target_package": "util", "is_lazy": False},
+        {"file": "main.kova", "source_package": "app", "target_package": "route", "is_lazy": False},
+        {"file": "main.kova", "source_package": "app", "target_package": "charts", "is_lazy": False},
+        {"file": "main.kova", "source_package": "app", "target_package": "pdf", "is_lazy": False},
+        {"file": "main.kova", "source_package": "app", "target_package": "guarded", "is_lazy": False},
+        {"file": "main.kova", "source_package": "app", "target_package": "already", "is_lazy": True},
+        {"file": "route.kova", "source_package": "route", "target_package": "std.json", "is_lazy": False},
+        {"file": "route.kova", "source_package": "route", "target_package": "util", "is_lazy": False},
     ],
     "source_hashes": {},
     "target": TARGET,
@@ -190,8 +190,8 @@ class CompilerTestCase(unittest.TestCase):
             "KEEL_LOCAL_CACHE_DIR": str(self.cache / "local"),
             "KEEL_CACHE_DIR": str(self.cache / "local"),
         }
-        (self.project / "keel.mod").write_text('{name: "app", version: "0.1.0"}\n', encoding="utf-8")
-        (self.project / "main.keel").write_text(SOURCE, encoding="utf-8", newline="\n")
+        (self.project / "mod.kova").write_text('{name: "app", version: "0.1.0"}\n', encoding="utf-8")
+        (self.project / "main.kova").write_text(SOURCE, encoding="utf-8", newline="\n")
         for name, text in MODULES.items():
             (self.project / name).write_text(text, encoding="utf-8")
 
@@ -276,7 +276,7 @@ class CompilerTestCase(unittest.TestCase):
 
     def layered(self, plan_path, *flags, expected=0):
         values = self.json_stream(
-            "build", "main.keel", f"--target={TARGET}", "-Oz",
+            "build", "main.kova", f"--target={TARGET}", "-Oz",
             "--wasm-chunks=layered",
             f"--wasm-split-plan={plan_path}",
             *flags,
@@ -366,7 +366,7 @@ class AnalyzerOwnershipTests(CompilerTestCase):
         self.assertEqual(
             (constraint["caller_fn"], constraint["caller_file"], constraint["caller_line"],
              constraint["callee_package"], constraint["cut_file"], constraint["cut_line"]),
-            ("view", "main.keel", 12, "guarded", "helper.keel", 7),
+            ("view", "main.kova", 12, "guarded", "helper.kova", 7),
             "wrong E0920 call path",
         )
 
@@ -443,7 +443,7 @@ class AnalyzerOwnershipTests(CompilerTestCase):
         constraint = report["no_suspend_constraints"][0]
         self.assertEqual((constraint["caller_fn"], constraint["callee_package"],
                           constraint["cut_file"], constraint["cut_line"]),
-                         ("view", "guarded", "main.keel", 13))
+                         ("view", "guarded", "main.kova", 13))
         separated = clone(symbols)
         separated["functions"][3]["calls"][0]["suspendable_boundary"] = True
         separated_report, separated_plan = self.analyze(symbols=separated, trace=trace)
@@ -451,7 +451,7 @@ class AnalyzerOwnershipTests(CompilerTestCase):
                          "boundary must stop protected-edge propagation")
         cut = clone(plan)
         cut["lazy_packages"].append("guarded")
-        cut["rewrite_imports"].append({"file": "main.keel", "target_package": "guarded", "make_lazy": True})
+        cut["rewrite_imports"].append({"file": "main.kova", "target_package": "guarded", "make_lazy": True})
         # Use the original unseparated symbols for the plan so the diagnostic
         # is driven by the public plan validator.
         plan_path = self.write_plan(cut, bundled_symbols=False, name="direct-cut.json")
@@ -459,10 +459,10 @@ class AnalyzerOwnershipTests(CompilerTestCase):
         result = self.layered(plan_path, "--apply-plan", expected=1)
         error = self.diagnostic(result, "E0920")[0]
         self.assertEqual((error["package"], error["file"], error["line"]),
-                         ("guarded", "main.keel", 13), "direct E0920 source")
+                         ("guarded", "main.kova", 13), "direct E0920 source")
 
     def test_net_savings_guidance_matches_first_load_economics(self):
-        self.command("check", "main.keel", f"--target={TARGET}")
+        self.command("check", "main.kova", f"--target={TARGET}")
 
         def analyze_net(name, *, cold_raw=180, cold_gzip=90, app_bytes=1140, monolith_gzip=570,
                         add_already=False):
@@ -477,7 +477,7 @@ class AnalyzerOwnershipTests(CompilerTestCase):
                     {"name": "cold", "layer": "L1", "raw_bytes": cold_raw, "gzip_bytes": cold_gzip},
                 ],
                 "functions": [],
-                "imports": [{"file": "main.keel", "source_package": "app",
+                "imports": [{"file": "main.kova", "source_package": "app",
                              "target_package": "cold", "is_lazy": False}],
                 "source_hashes": {},
                 "target": TARGET,
@@ -487,7 +487,7 @@ class AnalyzerOwnershipTests(CompilerTestCase):
             if add_already:
                 symbols["packages"].append(
                     {"name": "already", "layer": "L2", "raw_bytes": 1000, "gzip_bytes": 500})
-                symbols["imports"].append({"file": "main.keel", "source_package": "app",
+                symbols["imports"].append({"file": "main.kova", "source_package": "app",
                                           "target_package": "already", "is_lazy": True})
             trace = {
                 "schema": "keel.wasm-trace.v1",
@@ -636,7 +636,7 @@ class ValidationTests(CompilerTestCase):
         scoped["prefetch_hints"] = {"entry settings": ["route", "charts"]}
         prefetch_path = self.write_plan(scoped, name="prefetch.json")
         result = self.json_output(
-            "build", "main.keel", f"--target={TARGET}", "-Oz",
+            "build", "main.kova", f"--target={TARGET}", "-Oz",
             "--wasm-chunks=layered",
             f"--wasm-split-plan={prefetch_path}",
             "-o", "prefetch-out",
@@ -662,7 +662,7 @@ class ValidationTests(CompilerTestCase):
         # JSON fields and in the generated layout. The source remains untouched
         # during a dry run.
         self.command(
-            "build", "main.keel", f"--target={TARGET}", "-Oz",
+            "build", "main.kova", f"--target={TARGET}", "-Oz",
             "--wasm-chunks=layered",
             f"--wasm-split-plan={self.write_plan(grouped, name='grouped-build.json')}",
             "-o", "grouped-out",
@@ -691,8 +691,8 @@ class ValidationTests(CompilerTestCase):
 
         cycle_symbols = clone(SYMBOLS)
         cycle_symbols["imports"] += [
-            {"file": "guard.keel", "source_package": "guarded", "target_package": "util", "is_lazy": False},
-            {"file": "util.keel", "source_package": "util", "target_package": "guarded", "is_lazy": False},
+            {"file": "guard.kova", "source_package": "guarded", "target_package": "util", "is_lazy": False},
+            {"file": "util.kova", "source_package": "util", "target_package": "guarded", "is_lazy": False},
         ]
         cycle_plan_path = self.write_plan(plan, bundled_symbols=False, name="cycle.json")
         write_json(Path(str(cycle_plan_path) + ".symbols.json"), cycle_symbols)
@@ -714,7 +714,7 @@ class ValidationTests(CompilerTestCase):
 
 class ApplyTests(CompilerTestCase):
     def source(self):
-        return (self.project / "main.keel").read_text(encoding="utf-8")
+        return (self.project / "main.kova").read_text(encoding="utf-8")
 
     def expected_source(self, edits):
         source = SOURCE
@@ -763,17 +763,17 @@ class ApplyTests(CompilerTestCase):
         _, plan = self.analyze()
         plan_path = self.write_plan(plan, name="apply.json")
         before = self.source()
-        (self.project / ".keel-cache").write_text("unavailable lock directory", encoding="utf-8")
+        (self.project / ".kova-cache").write_text("unavailable lock directory", encoding="utf-8")
         result = self.layered(plan_path, "--apply-plan", expected=1)
         self.assertFalse(result["ok"], result)
         self.assertTrue(all(not edit["applied"] for edit in result["edits"]), result)
         self.assertEqual(self.source(), before, "lock failure allowed a source write")
-        (self.project / ".keel-cache").unlink()
+        (self.project / ".kova-cache").unlink()
 
         invalid = clone(plan)
         invalid["lazy_packages"].append("guarded")
         invalid["rewrite_imports"].append(
-            {"file": "main.keel", "target_package": "guarded", "make_lazy": True})
+            {"file": "main.kova", "target_package": "guarded", "make_lazy": True})
         result = self.layered(self.write_plan(invalid, name="invalid.json"),
                               "--apply-plan", expected=1)
         self.assertFalse(result["ok"], result)
@@ -786,7 +786,7 @@ class ApplyTests(CompilerTestCase):
     def test_apply_does_not_rewrite_malformed_source(self):
         _, plan = self.analyze()
         malformed = self.source() + "\nfn missing_close() {\n"
-        (self.project / "main.keel").write_text(malformed, encoding="utf-8")
+        (self.project / "main.kova").write_text(malformed, encoding="utf-8")
         result = self.layered(self.write_plan(plan, bundled_symbols=False, name="malformed.json"),
                               "--apply-plan", expected=1)
         self.assertFalse(result["ok"], result)
@@ -798,7 +798,7 @@ class ApplyTests(CompilerTestCase):
         # synthetic fixture omits hashes because the test cannot recreate them.
         trace = self.work / "stale-trace.wasm"
         self.command(
-            "build", "main.keel", f"--target={TARGET}", "-Oz",
+            "build", "main.kova", f"--target={TARGET}", "-Oz",
             "--wasm-trace", "-o", trace,
         )
         symbols_path = Path(str(trace) + ".symbols.json")
@@ -819,16 +819,16 @@ class ApplyTests(CompilerTestCase):
             "package_groups": {},
             "prefetch_hints": {},
             "rewrite_imports": [
-                {"file": "main.keel", "target_package": "charts", "make_lazy": True},
-                {"file": "main.keel", "target_package": "pdf", "make_lazy": True},
-                {"file": "main.keel", "target_package": "route", "make_lazy": True},
+                {"file": "main.kova", "target_package": "charts", "make_lazy": True},
+                {"file": "main.kova", "target_package": "pdf", "make_lazy": True},
+                {"file": "main.kova", "target_package": "route", "make_lazy": True},
             ],
             "rationale": "",
         }
         plan_path = self.write_plan(plan, bundled_symbols=False, name="stale.json")
         write_json(Path(str(plan_path) + ".symbols.json"), live_symbols)
         stale_source = self.source() + "\n// Changed after profiling.\n"
-        (self.project / "main.keel").write_text(stale_source, encoding="utf-8")
+        (self.project / "main.kova").write_text(stale_source, encoding="utf-8")
         result = self.layered(plan_path, "--apply-plan", expected=1)
         first = result[0] if isinstance(result, list) else result
         self.assertFalse(first["ok"], first)
@@ -841,7 +841,7 @@ class ApplyTests(CompilerTestCase):
         plan_path = self.write_plan(plan, bundled_symbols=False, name="unchecked.json")
         write_json(Path(str(plan_path) + ".symbols.json"), symbols)
         malformed = self.source() + "\nfn missing_close() {\n"
-        (self.project / "main.keel").write_text(malformed, encoding="utf-8")
+        (self.project / "main.kova").write_text(malformed, encoding="utf-8")
         result = self.layered(plan_path, "--apply-plan", expected=1)
         self.assertFalse(result["ok"], result)
         self.assertEqual(self.source(), malformed)
@@ -888,7 +888,7 @@ class CodecAndLockGaps(unittest.TestCase):
                       "emitted by the CLI are readable black-box artifacts.")
 
     def test_source_application_lock_is_unobservable(self):
-        self.skipTest("UNCOVERED: the in-process `.keel-cache` lock, concurrent second-applier "
+        self.skipTest("UNCOVERED: the in-process `.kova-cache` lock, concurrent second-applier "
                       "waiting, loser edit suppression, and atomic staged-source failure paths "
                       "require `apply_wasm_split_plan` in-process; the CLI does not expose a "
                       "lock hook or concurrent apply command.")
