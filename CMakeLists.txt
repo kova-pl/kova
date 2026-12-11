@@ -1268,11 +1268,14 @@ file(GLOB_RECURSE _kova_rt_sources CONFIGURE_DEPENDS
     "runtime/*.kova" "runtime/*.bmeta" "runtime/*.comptime")
 file(GLOB_RECURSE _keel_extension_sources CONFIGURE_DEPENDS "x/*.kova")
 # A removed source drops out of DEPENDS, so track changes to the list itself.
+set(_keel_stage1_source_manifest "${CMAKE_CURRENT_BINARY_DIR}/keel_stage1_sources.txt")
+list(JOIN _keel_stage1_sources "\n" _keel_stage1_source_list)
+file(CONFIGURE OUTPUT "${_keel_stage1_source_manifest}" CONTENT "@_keel_stage1_source_list@\n" @ONLY)
 set(_keel_std_source_manifest "${CMAKE_CURRENT_BINARY_DIR}/keel_std_sources.txt")
 list(JOIN _keel_std_sources "\n" _keel_std_source_list)
 file(CONFIGURE OUTPUT "${_keel_std_source_manifest}" CONTENT "@_keel_std_source_list@\n" @ONLY)
 set(_keel_bootstrap_source_deps ${_keel_stage1_sources} ${_keel_std_sources}
-    ${_keel_shared_core_sources} "${_keel_std_source_manifest}")
+    ${_keel_shared_core_sources} "${_keel_stage1_source_manifest}" "${_keel_std_source_manifest}")
 set(_keel_backend_rsp "${CMAKE_CURRENT_BINARY_DIR}/keel_backend_libs.rsp")
 if(KEEL_BOOTSTRAP_BACKEND_RSP)
     set(_keel_backend_rsp "${KEEL_BOOTSTRAP_BACKEND_RSP}")
