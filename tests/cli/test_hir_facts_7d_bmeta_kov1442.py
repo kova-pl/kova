@@ -210,8 +210,23 @@ class HirFacts7DBmetaTests(unittest.TestCase):
                 diags = json.loads(result.stdout)["diagnostics"]
                 self.assertEqual([item["code"] for item in diags], ["KFCT0003"])
         del document["summary"]["semantic_facts"]
+        document["version"] = 1
         self.write("provider.bmeta", json.dumps(document))
         self.run_kova("check", consumer)  # v1 summaries remain readable
+
+    def test_version_two_requires_an_explicit_fact_section(self):
+        source = self.write("provider.kova", "package provider\nfn helper() -> i64 { return 0 }\n")
+        document = self.emit(source)
+        self.assertEqual(document["version"], 2)
+        self.assertEqual(document["summary"]["semantic_facts"][3], [])
+        source.unlink()
+        consumer = self.write("consumer.kova", "import provider\nfn main() -> i64 { return 0 }\n")
+        self.write("provider.bmeta", json.dumps(document))
+        self.run_kova("check", consumer)
+        del document["summary"]["semantic_facts"]
+        self.write("provider.bmeta", json.dumps(document))
+        result = self.run_kova("check", consumer, "--format=json", status=1)
+        self.assertEqual([item["code"] for item in json.loads(result.stdout)["diagnostics"]], ["KFCT0003"])
 
     def test_fact_identities_must_match_exports_even_with_valid_checksum(self):
         source = self.write("provider.kova", "package provider\npub fn value() -> i64 { return 1 }\n")
@@ -267,7 +282,9 @@ class HirFacts7DBmetaTests(unittest.TestCase):
         blob = (cache / "cas" / digest[:2] / digest).read_bytes()
         self.assertEqual(blob[:4], b"KBM2")
         size = int.from_bytes(blob[16:20], "little")
-        return json.loads(blob[-32 - size:-32])["summary"]["semantic_facts"]
+        document = json.loads(blob[-32 - size:-32])
+        self.assertEqual(document["version"], 2)
+        return document["summary"]["semantic_facts"]
 
     def test_clean_incremental_parallel_fact_fingerprints(self):
         project = self.root / "project"
