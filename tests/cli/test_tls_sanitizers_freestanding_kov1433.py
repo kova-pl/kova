@@ -111,6 +111,75 @@ int main(void) {
         self.run_command(clang, "-pthread", driver, obj, ROOT / "build/libkeel_rt.a", "-o", executable)
         self.run_command(executable)
 
+    @unittest.skipUnless(os.name == "nt", "requires Windows fibers")
+    def test_fiber_deletion_does_not_drain_thread_destructors(self):
+        clang = os.environ.get("KOVA_TEST_CLANG") or self.tool("clang")
+        driver = self.source(r"""
+#include <windows.h>
+extern void keel_tls_register(void *, void (*)(void *));
+static int destroyed, cell;
+static void destroy(void *value) { if (value == &cell) ++destroyed; }
+static VOID WINAPI fiber(void *caller) {
+    keel_tls_register(&cell, destroy);
+    SwitchToFiber(caller);
+}
+static DWORD WINAPI worker(void *unused) {
+    (void)unused;
+    void *caller = ConvertThreadToFiber(NULL);
+    if (!caller) return 1;
+    void *child = CreateFiber(0, fiber, caller);
+    if (!child) return 2;
+    SwitchToFiber(child);
+    DeleteFiber(child);
+    if (destroyed) return 3;
+    return !ConvertFiberToThread();
+}
+int main(void) {
+    HANDLE thread = CreateThread(NULL, 0, worker, NULL, 0, NULL);
+    DWORD result;
+    if (!thread || WaitForSingleObject(thread, INFINITE) != WAIT_OBJECT_0 ||
+        !GetExitCodeThread(thread, &result)) return 4;
+    CloseHandle(thread);
+    return result || destroyed != 1;
+}
+""", "fiber.c")
+        executable = self.work / "fiber.exe"
+        self.run_command(clang, driver, ROOT / "runtime/native/kova_pal_tls.c", "-o", executable)
+        self.run_command(executable)
+
+    def test_initial_thread_destructors_run_on_main_return(self):
+        clang = os.environ.get("KOVA_TEST_CLANG") or self.tool("clang")
+        source = self.source("""
+package runtime.kov1433
+@thread_local(dtor: destroy)
+let mut first: i64 = 0
+@thread_local(dtor: destroy)
+let mut second: i64 = 0
+@no_suspend
+extern "C" fn record_destructor(value: i64)
+@no_suspend
+fn destroy(value: *mut i64) { unsafe { record_destructor(*value) } }
+@no_suspend
+@export("exercise_tls")
+fn exercise() {
+    first = 10
+    second = 20
+}
+""")
+        driver = self.source(r"""
+#include <stdint.h>
+#include <stdio.h>
+extern void exercise_tls(void);
+void record_destructor(int64_t value) { printf("%lld\n", (long long)value); }
+int main(void) { exercise_tls(); return 0; }
+""", "driver.c")
+        obj = self.work / "tls.o"
+        executable = self.work / "tls"
+        self.run_command(self.compiler, "build", source, "--emit-obj", "--export-only", "-o", obj)
+        self.run_command(clang, "-pthread", driver, obj, ROOT / "build/libkeel_rt.a", "-o", executable)
+        stdout, _ = self.run_command(executable)
+        self.assertEqual(stdout, "20\n10\n")
+
     def test_thread_local_target_models(self):
         source = self.source("""
 package std.internal.kov1433
