@@ -16,6 +16,8 @@ CARD_LIMIT = 450
 RESULT_LIMIT = 5
 SCHEMA_VERSION = 1
 PRIVATE_NAME = re.compile(r"\b_\w*")
+# The compiler reserves std.contracts alongside std.internal for trusted sources.
+PRIVATE_CONTRACT = re.compile(r"\bstd\.contracts\b")
 TOKEN = re.compile(
     r"(?P<attribute>@[A-Za-z_]\w*)"
     r"|(?P<visibility>\bpub\s+(?:extern\s+)?|\bextern\s+(?:pub\s+)?)?"
@@ -59,9 +61,9 @@ EXAMPLES = {
     "std.text.Regex": 'let re = Regex.compile("a+") catch { return }',
     "std.json.JsonBuilder": 'let mut json = JsonBuilder.create(); defer json.close()',
     "std.http.HttpClient":
-        'fn fetch() { let _ = HttpClient.get_url("http://localhost/") }',
+        'fn fetch() -> i64 { let r = HttpClient.get_url("http://localhost/") catch { return 0 }; return r.status }',
     "std.net.TcpListener": 'let mut s = TcpListener.bind("127.0.0.1", 0) catch { return }; defer s.close()',
-    "std.fs.File": 'fn read(file: File) { let _ = file.read(64) }',
+    "std.fs.File": 'fn read(file: File) -> i64 { let b = file.read(64) catch { return 0 }; return b.len() }',
 }
 PREFERRED_MEMBERS = {
     "std.collections.HashMap": ("insert", "get", "remove"),
@@ -92,7 +94,7 @@ def compact(text):
 
 
 def public_text(text):
-    return not (PRIVATE_NAME.search(text) or PRIVATE_NAMESPACE.search(text)
+    return not (PRIVATE_NAME.search(text) or PRIVATE_NAMESPACE.search(text) or PRIVATE_CONTRACT.search(text)
                 or re.search(r'\bextern\s+"C"', text) or "@internal" in text)
 
 
@@ -258,11 +260,11 @@ def words(name):
 
 
 def fallback_example(export, members):
-    if export.kind == "enum":
+    generic = export.signature.removeprefix(f"pub {export.kind} {export.name}").strip()
+    if export.kind == "enum" and not generic.startswith("["):
         for variant in members:
             if variant.kind == "variant" and variant.signature == variant.name:
                 return f"let value = {export.name}.{variant.name}"
-    generic = export.signature.removeprefix(f"pub {export.kind} {export.name}").strip()
     if generic.startswith("["):
         generic = generic[:balanced_end(generic, 0)]
     else:
