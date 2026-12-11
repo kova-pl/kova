@@ -2223,7 +2223,7 @@ add_test(NAME kova_bootstrap_dependencies
     COMMAND ${_keel_bootstrap_dependency_test}
             "--osx-architectures=${CMAKE_OSX_ARCHITECTURES}"
             --prebuilt-kova "${_keel_public_exe}" --prebuilt-backend-rsp "${_keel_backend_rsp}")
-set_tests_properties(kova_bootstrap_dependencies PROPERTIES TIMEOUT 1800)
+set_tests_properties(kova_bootstrap_dependencies PROPERTIES TIMEOUT 1800 RUN_SERIAL TRUE)
 if(KEEL_ENABLE_SLOW_BOOTSTRAP_TEST)
     add_test(NAME kova_bootstrap_dependencies_full
         COMMAND ${_keel_bootstrap_dependency_test}
