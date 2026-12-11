@@ -5,7 +5,7 @@ import runtime_abi
 import state
 import lexer
 import scalar_literals
-import stage1.pir.comptime_pir_vm.{ComptimePir, comptime_pir_new, CT_NAME, CT_BINARY, CT_INDEX, CT_STRUCT, CT_VARIANT}
+import stage1.pir.comptime_pir_vm.{ComptimePir, comptime_pir_new, CT_NAME, CT_BINARY, CT_INDEX, CT_STRUCT, CT_VARIANT, CT_REPEAT}
 import stage1.pir.pir_model.{PIR_NONE}
 import stage1.pir.pir_grammar.{PIR_CONST, PIR_CALL, PIR_RETURN, PIR_AGGREGATE}
 import std.collections.{Vec}
@@ -387,13 +387,9 @@ fn comptime_primary(vm: ComptimeVM, frame: ComptimeFrame, enabled: bool, depth: 
         return comptime_coerce(vm, pos, value.ty, comptime_integer(vm, pos, 45, 0, value.bits))
     }
     if kind == 2 || kind == 3 || kind == 5 || kind == 4 {
-        let text: String = peek_text(st)
         advance(st)
         if !enabled { return comptime_void() }
-        if kind == 2 { return comptime_number(vm, pos, false) }
-        if kind == 3 { return comptime_string_literal(vm, pos, text) }
-        if kind == 5 { return comptime_value(16, annotation_small_integer(st, pos), "") }
-        return comptime_float(vm, pos, 4, unsafe { keel_rt_host_strtod(text) })
+        return comptime_literal_at(vm, pos, false)
     }
     if consume_kind(st, 46) {
         let variant: String = peek_text(st)
@@ -1874,25 +1870,7 @@ fn comptime_array_literal(vm: ComptimeVM, frame: ComptimeFrame, pos: i64, enable
         let count: i64 = comptime_number(vm, count_pos, false).bits
         advance(st)
         let _close: bool = expect_kind(st, 93, "`]` after comptime array repeat")
-        let element: i64 = first.ty
-        if element < 0 || element == 3 {
-            comptime_fail(vm, pos, "E0811", "comptime array repeat cannot infer an element type")
-            return comptime_void()
-        }
-        if count < 0 {
-            comptime_fail(vm, pos, "E0813", "comptime array repeat count is invalid")
-            return comptime_void()
-        }
-        let ty: i64 = fixed_array_type(st, pos, count, element)
-        if ty < 0 { return comptime_void() }
-        let node: i64 = comptime_alloc(vm, pos, COMPTIME_NODE_ARRAY, ty, 0, count)
-        if node < 0 { return comptime_void() }
-        let mut i: i64 = 0
-        while i < count {
-            comptime_elem_set(st, node, i, comptime_clone(vm, pos, first, 1))
-            i += 1
-        }
-        return comptime_composite(COMPTIME_NODE_ARRAY, ty, 0, node)
+        return comptime_array_repeated(vm, pos, first, count)
     }
     let mut element: i64 = first.ty
     let mut value: ComptimeValue = first
@@ -1927,6 +1905,38 @@ fn comptime_array_literal(vm: ComptimeVM, frame: ComptimeFrame, pos: i64, enable
     return comptime_composite(COMPTIME_NODE_ARRAY, ty, 0, node)
 }
 
+fn comptime_array_repeated(vm: ComptimeVM, pos: i64, value: ComptimeValue, count: i64) -> ComptimeValue {
+    let st = vm.st
+    if value.ty < 0 || value.ty == TY_VOID {
+        comptime_fail(vm, pos, "E0811", "comptime array repeat cannot infer an element type")
+        return comptime_void()
+    }
+    if count < 0 {
+        comptime_fail(vm, pos, "E0813", "comptime array repeat count is invalid")
+        return comptime_void()
+    }
+    let ty = fixed_array_type(st, pos, count, value.ty)
+    if ty < 0 { return comptime_void() }
+    let node = comptime_alloc(vm, pos, COMPTIME_NODE_ARRAY, ty, 0, count)
+    if node < 0 { return comptime_void() }
+    let mut i = 0
+    while i < count && read_state_cell(vm.failed) == 0 {
+        comptime_elem_set(st, node, i, comptime_clone(vm, pos, value, 1))
+        i += 1
+    }
+    return comptime_composite(COMPTIME_NODE_ARRAY, ty, 0, node)
+}
+
+fn comptime_literal_at(vm: ComptimeVM, pos: i64, negative: bool) -> ComptimeValue {
+    let st = vm.st
+    let kind = ivec_get(st.tok_kinds, pos)
+    if kind == 2 { return comptime_number(vm, pos, negative) }
+    if kind == 5 { return comptime_value(16, annotation_small_integer(st, pos), "") }
+    let text = token_text(st, pos)
+    if kind == 3 { return comptime_string_literal(vm, pos, text) }
+    return comptime_float(vm, pos, 4, unsafe { keel_rt_host_strtod(text) })
+}
+
 // Lower the expression form shared by simple function bodies and comptime
 // blocks into postorder PIR. The speculative pass only moves the lexer
 // cursor. It does not resolve names, evaluate dependencies, or allocate values.
@@ -1938,6 +1948,10 @@ fn comptime_lower_pir_expr(st: CompilerState, pir: ComptimePir, precedence: i64,
     if kind == 2 || kind == 3 || kind == 4 || kind == 5 {
         advance(st)
         value = pir.emit(PIR_CONST, pos, 0, 0, 0)
+    } else if kind == 45 && peek_kind_at(st, 1) == 2 {
+        advance(st)
+        advance(st)
+        value = pir.emit(PIR_CONST, pos + 1, 1, 0, 0)
     } else if consume_kind(st, 40) {
         value = comptime_lower_pir_expr(st, pir, 1, depth + 1)
         if !consume_kind(st, 41) { return PIR_NONE }
@@ -1979,7 +1993,7 @@ fn comptime_lower_pir_expr(st: CompilerState, pir: ComptimePir, precedence: i64,
             continue
         }
         let binding = binary_precedence(op)
-        if binding < precedence { break }
+        if binding < precedence || token_line(st, at) != token_line(st, at - 1) { break }
         // The postorder form is eager. Short-circuit expressions require
         // control-flow edges and keep their existing evaluation semantics.
         if op == 15 || op == 16 || op == 22 { return PIR_NONE }
@@ -2006,6 +2020,13 @@ fn comptime_lower_pir_list(st: CompilerState, pir: ComptimePir, pos: i64,
         }
         let value = comptime_lower_pir_expr(st, pir, 1, depth + 1)
         if value == PIR_NONE { return PIR_NONE }
+        if opcode == PIR_AGGREGATE && count == 0 && consume_kind(st, 59) {
+            if peek_kind(st) != 2 { return PIR_NONE }
+            let length = pir.emit(PIR_CONST, cur_pos(st), 0, 0, 0)
+            advance(st)
+            if !consume_kind(st, close) { return PIR_NONE }
+            return pir.emit(CT_REPEAT, pos, value, length, 0)
+        }
         values.push(value)
         count += 1
         if !consume_kind(st, 44) { break }
@@ -2121,16 +2142,15 @@ fn comptime_execute_pir(vm: ComptimeVM, frame: ComptimeFrame, pir: ComptimePir, 
         let mut result = comptime_void()
         if inst.opcode == PIR_RETURN { return registers.index_get(a) }
         if inst.opcode == PIR_CONST {
-            let saved = cur_pos(st)
-            set_pos(st, pos)
-            result = comptime_primary(vm, frame, true, depth + 1)
-            set_pos(st, saved)
+            result = comptime_literal_at(vm, pos, a != 0)
         } else if inst.opcode == CT_NAME {
             result = comptime_pir_name(vm, frame, pos, depth + 1)
         } else if inst.opcode == CT_BINARY {
             result = comptime_binary(vm, pos, builtin.to[i64](inst.op2), registers.index_get(a), registers.index_get(b))
         } else if inst.opcode == CT_INDEX {
             result = comptime_index(vm, pos, registers.index_get(a), registers.index_get(b))
+        } else if inst.opcode == CT_REPEAT {
+            result = comptime_array_repeated(vm, pos, registers.index_get(a), registers.index_get(b).bits)
         } else if inst.opcode == PIR_CALL || inst.opcode == PIR_AGGREGATE ||
                   inst.opcode == CT_STRUCT || inst.opcode == CT_VARIANT {
             let arguments = comptime_frame()
