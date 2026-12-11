@@ -6,6 +6,7 @@ import state
 import lexer
 import scalar_literals
 import target_layout
+import stage1.pir.comptime_pir_vm.{ComptimeAddress, comptime_address_valid}
 
 extern "C" fn ilogb(value: f64) -> i32
 extern "C" fn keel_rt_host_scalbn(value: f64, exponent: i32) -> f64
@@ -61,26 +62,27 @@ fn comptime_node_len(st: CompilerState, id: i64) -> i64 {
 }
 
 fn comptime_node_elem(st: CompilerState, id: i64, index: i64) -> i64 {
-    let node: i64 = comptime_node_handle(st, id)
-    if node < 0 || index < 0 || index >= ivec_len(node) - 3 { return -1 }
-    return ivec_get(node, index + 3)
+    let address = ComptimeAddress { alloc_id: id, offset: index }
+    let node = comptime_node_handle(st, address.alloc_id)
+    if node < 0 || !comptime_address_valid(address, ivec_len(st.comptime_nodes), ivec_len(node) - 3) { return -1 }
+    return ivec_get(node, address.offset + 3)
 }
 
 fn comptime_elem_get(st: CompilerState, id: i64, index: i64) -> ComptimeValue {
     let slot: i64 = comptime_node_elem(st, id, index)
     if slot < 0 { return comptime_void() }
-    return comptime_load(slot)
+    return comptime_load(st, slot)
 }
 
 fn comptime_elem_set(st: CompilerState, id: i64, index: i64, value: ComptimeValue) {
     let slot: i64 = comptime_node_elem(st, id, index)
-    if slot >= 0 { comptime_store(slot, value) }
+    if slot >= 0 { comptime_store(st, slot, value) }
 }
 
 fn comptime_alloc(vm: ComptimeVM, pos: i64, kind: i64, ty: i64, tag: i64, count: i64) -> i64 {
     let used: i64 = read_state_cell(vm.st.comptime_bytes)
     if ivec_len(vm.st.comptime_nodes) >= COMPTIME_NODE_LIMIT ||
-        used > COMPTIME_BYTE_LIMIT - count * 8 {
+        count < 0 || count > (COMPTIME_BYTE_LIMIT - used) / 8 {
         comptime_fail(vm, pos, "E0813", "comptime composite quota exceeded")
         return -1
     }
@@ -181,24 +183,27 @@ fn comptime_local(frame: ComptimeFrame, name: String) -> i64 {
     return -1
 }
 
-fn comptime_store(slot: i64, value: ComptimeValue) {
+fn comptime_store(st: CompilerState, slot: i64, value: ComptimeValue) {
     ivec_set(slot, 0, value.ty)
     ivec_set(slot, 1, value.bits)
     ivec_set(slot, 2, value.result)
-    // The native string carries a byte length and survives embedded NULs.
-    let mut text = ivec_get(slot, 3)
-    if text == 0 && str_len(value.text) != 0 {
-        text = unsafe { keel_buf_take_text_value(buf_new()) }
-        ivec_set(slot, 3, text)
+    // A value slot stores a String ordinal. The declaration arena owns
+    // the bytes, including any embedded NUL, until compilation ends.
+    let texts = st.comptime_texts
+    let id = ivec_get(slot, 3)
+    if id >= 0 {
+        let _updated = texts.set(id, value.text)
+    } else if str_len(value.text) != 0 {
+        ivec_set(slot, 3, texts.len())
+        texts.push(value.text)
     }
-    if text != 0 { unsafe { ptr_store[String](text, 0, value.text) } }
     ivec_set(slot, 5, value.node)
     ivec_set(slot, 6, value.payload)
 }
 
-fn comptime_load(slot: i64) -> ComptimeValue {
-    let address = ivec_get(slot, 3)
-    let text = if address == 0 { "" } else { unsafe { ptr_load[String](address, 0) } }
+fn comptime_load(st: CompilerState, slot: i64) -> ComptimeValue {
+    let id = ivec_get(slot, 3)
+    let text = st.comptime_texts.get(id) ?? ""
     return ComptimeValue { ty: ivec_get(slot, 0), bits: ivec_get(slot, 1), result: ivec_get(slot, 2),
         text: text, node: ivec_get(slot, 5), payload: ivec_get(slot, 6) }
 }
@@ -208,7 +213,7 @@ fn comptime_slot() -> i64 {
     let _type: i64 = ivec_push(slot, 3)
     let _bits: i64 = ivec_push(slot, 0)
     let _result: i64 = ivec_push(slot, 0)
-    let _text: i64 = ivec_push(slot, 0)
+    let _text: i64 = ivec_push(slot, -1)
     let _mutable: i64 = ivec_push(slot, 0)
     let _node: i64 = ivec_push(slot, -1)
     let _payload: i64 = ivec_push(slot, -1)
@@ -228,7 +233,7 @@ fn comptime_bind(vm: ComptimeVM, pos: i64, frame: ComptimeFrame, name: String, v
     let mut mode: i64 = 0
     if mutable { mode = 1 }
     ivec_set(slot, 4, mode)
-    comptime_store(slot, comptime_clone(vm, pos, value, 0))
+    comptime_store(vm.st, slot, comptime_clone(vm, pos, value, 0))
     write_state_cell(frame.count, i + 1)
 }
 
