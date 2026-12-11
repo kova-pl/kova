@@ -95,6 +95,7 @@ extern "C" fn keel_mem_unlock_chunks()
 extern "C" fn keel_mem_find_chunk(base: usize) -> usize
 extern "C" fn keel_mem_acquire_chunk(pool: *mut ChunkPool) -> usize
 extern "C" fn keel_mem_release_chunk(entry: usize, reclaim: bool)
+extern "C" fn keel_mem_mark_chunk_frozen(entry: usize)
 extern "C" fn keel_mem_delete_chunk(entry: usize)
 extern "C" fn keel_mem_detach_chunk(entry: usize)
 extern "C" fn keel_mem_delete_first_chunk(chain: usize)
@@ -150,6 +151,24 @@ pub fn chunk_pool_release(pool: *mut ChunkPool, base: usize, reclaim: bool) {
             unsafe { keel_mem_release_chunk(entry, reclaim) }
         }
     }
+}
+
+pub fn chunk_pool_freeze(pool: *mut ChunkPool, base: usize) {
+    if builtin.addr(pool) == 0 || base == 0 { return }
+    unsafe { keel_mem_lock_chunks() }
+    defer { unsafe { keel_mem_unlock_chunks() } }
+    let entry = unsafe { keel_mem_find_chunk(base) }
+    let mut snapshot = unsafe { *pool }
+    if snapshot.closed || entry == 0 { return }
+    let chunk = record(entry)
+    if unsafe { (*chunk).pool } != builtin.addr(pool) || unsafe { (*chunk).state } != LEASED { return }
+    unsafe { keel_mem_mark_chunk_frozen(entry) }
+    if snapshot.frozen_count < 64 {
+        snapshot.frozen_chunks[snapshot.frozen_count as i64] = base
+        snapshot.frozen_count += 1
+    }
+    snapshot.total_frozen += 1
+    unsafe { *pool = snapshot }
 }
 
 pub fn chunk_pool_is_frozen(pool: *const ChunkPool, base: usize) -> bool {

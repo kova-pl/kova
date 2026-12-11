@@ -855,7 +855,6 @@ add_library(keel_rt_core_objects OBJECT
     ${_kova_native_bytes_sources}
     ${_keel_wasm_err_sources}
     ${_keel_wasm_debug_sources}
-    runtime/native/rt_mem_legacy.c
     runtime/native/rt_types_legacy.c
 )
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^wasm(32|64)$")

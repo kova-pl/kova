@@ -1827,6 +1827,51 @@ KEEL_WASM_ABI keel_chunk_mgr_t* keel_mem_island_arena_create(int64_t budget_byte
 }
 
 #if !defined(KEEL_WASM_LEAN_MEM)
+#if !defined(__wasm__)
+keel_chunk_pool_t* keel_mem_pool_global(void) { return &keel_mem_global_chunks; }
+chunk_chain_t* keel_mem_pool_cached_chain(void) { return &keel_mem_cached_arena_chunks; }
+arena_cache_t* keel_mem_pool_cache_list(void) { return keel_mem_arena_caches; }
+
+unsigned keel_mem_pool_cache_count(const arena_cache_t* cache) {
+    return keel_rt_atomic_load(&cache->chunk_count, memory_order_relaxed);
+}
+
+uint64_t keel_mem_pool_cache_reused(const arena_cache_t* cache) {
+    return keel_rt_atomic_load(&cache->reused, memory_order_relaxed);
+}
+
+unsigned keel_mem_pool_take_cached_count(arena_cache_t* cache) {
+    return keel_rt_atomic_exchange(&cache->chunk_count, 0, memory_order_acq_rel);
+}
+
+/* The Kova compatibility APIs mirror these native C layouts. */
+_Static_assert(sizeof(keel_chunk_pool_t) == 1096 && sizeof(chunk_record_t) == 112 &&
+               sizeof(keel_chunk_hdr_t) == 48, "native chunk metadata ABI");
+
+/* Native Kova reads only the chunk fields protected by the chunk gate and,
+ * for borrow metadata, the arena binding admitted by this function. */
+int keel_mem_admit_legacy_ref(chunk_record_t* entry, const void* ptr, uint64_t generation,
+                              bool check_generation, bool ending) {
+    enum arena_state state;
+    if (!entry || !keel_mem_is_arena_chunk(entry) ||
+        !keel_mem_admit_arena_ref(entry, ptr, check_generation ? &generation : NULL, ending, &state)) {
+        return -1;
+    }
+    return state;
+}
+
+void keel_mem_store_legacy_borrow_slots(chunk_record_t* entry, int8_t* slots) {
+    entry->legacy_borrows = slots;
+}
+
+void keel_mem_adjust_legacy_borrows(chunk_record_t* entry, int delta, enum arena_state state) {
+    ((keel_chunk_hdr_t*)entry->base)->active_borrows += delta;
+    keel_mem_adjust_arena_borrows(entry, delta, state);
+}
+
+void keel_mem_mark_chunk_frozen(chunk_record_t* entry) { entry->state = CHUNK_FROZEN; }
+#endif
+
 KEEL_WASM_ABI bool keel_mem_arena_owns(const keel_chunk_mgr_t* mgr, const void* ptr) {
     arena_mgr_t* arena = (arena_mgr_t*)mgr;
     keel_mem_lock_chunks();
