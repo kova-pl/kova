@@ -189,6 +189,35 @@ const char *keel_rt_host_realpath(const char *path) {
 #endif
 }
 
+const char *keel_rt_host_resolve_leaf(const char *path, int32_t *is_link) {
+    *is_link = 0;
+#if defined(_WIN32)
+    wchar_t *wide = host_wide(path);
+    if (!wide) return "";
+    const HANDLE file = CreateFileW(wide, FILE_READ_ATTRIBUTES,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    NULL, OPEN_EXISTING,
+                                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    free(wide);
+    if (file == INVALID_HANDLE_VALUE) return "";
+    FILE_ATTRIBUTE_TAG_INFO info;
+    const char *result = "";
+    if (GetFileInformationByHandleEx(file, FileAttributeTagInfo, &info, sizeof(info))) {
+        *is_link = (info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+        if (!*is_link) result = host_handle_path(file);
+    }
+    CloseHandle(file);
+    return result;
+#else
+    struct stat info;
+    if (lstat(path, &info) != 0) return "";
+    *is_link = S_ISLNK(info.st_mode) != 0;
+    if (*is_link) return "";
+    const char *result = host_copy_text(path, strlen(path));
+    return result ? result : "";
+#endif
+}
+
 int64_t keel_rt_host_file_stamp(const char *path) {
 #if defined(_WIN32)
     WIN32_FILE_ATTRIBUTE_DATA info;

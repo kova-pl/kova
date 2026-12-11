@@ -3,6 +3,7 @@
 #endif
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_fs.h"
+#include "keel/runtime/rt_host_os.h"
 #include "keel/runtime/rt_io.h"
 #include "keel/runtime/rt_keel_abi.h"
 #include <errno.h>
@@ -888,6 +889,33 @@ static void substitute_path(void* arg) {
 }
 #endif
 
+static void test_host_resolve_leaf(void) {
+    fs_fixture_t fixture;
+    fs_fixture_init(&fixture);
+    const test_path_t link = join_path(fixture.root.text, "link");
+    const test_path_t missing = join_path(fixture.root.text, "missing");
+    make_directory_link(link.text, fixture.outside.text);
+    int32_t is_link = 0;
+    CHECK(text_equals(keel_rt_host_resolve_leaf(link.text, &is_link), "") && is_link == 1);
+    CHECK(text_equals(keel_rt_host_resolve_leaf(missing.text, &is_link), "") && is_link == 0);
+#if defined(_WIN32)
+    const test_path_t alternate_case = join_path(fixture.scratch.text, "ROOT");
+    const char* expected = keel_rt_host_realpath(fixture.root.text);
+    const char* resolved = keel_rt_host_resolve_leaf(alternate_case.text, &is_link);
+    CHECK(*expected && text_equals(resolved, expected) && is_link == 0);
+    free((char*)resolved);
+    free((char*)expected);
+#else
+    const test_path_t dangling = join_path(fixture.root.text, "dangling");
+    make_directory_link(dangling.text, missing.text);
+    CHECK(text_equals(keel_rt_host_resolve_leaf(dangling.text, &is_link), "") && is_link == 1);
+    const char* resolved = keel_rt_host_resolve_leaf(fixture.root.text, &is_link);
+    CHECK(text_equals(resolved, fixture.root.text) && is_link == 0);
+    free((char*)resolved);
+#endif
+    fs_fixture_destroy(&fixture);
+}
+
 static void test_osfs_confinement(void) {
     fs_fixture_t fixture; fs_fixture_init(&fixture); const test_path_t sentinel = join_path(fixture.outside.text, "sentinel"); const test_path_t hop = join_path(fixture.root.text, "hop");
     const test_path_t escape = join_path(fixture.root.text, "escape"); write_test_file(sentinel.text, "outside"); make_directory_link(hop.text, fixture.outside.text);
@@ -1005,7 +1033,7 @@ int main(void) {
     }
     keel_reactor_destroy(standalone);
     test_offload_saturation(); test_offload_shutdown(); test_offload_deadlines(); test_single_carrier_destroy(); test_legacy_offload();
-    test_fs_os_scalars_and_scoped_strings(); test_fs_attenuation(); test_osfs_and_mounts(); test_osfs_confinement();
+    test_fs_os_scalars_and_scoped_strings(); test_fs_attenuation(); test_osfs_and_mounts(); test_host_resolve_leaf(); test_osfs_confinement();
 #if defined(__APPLE__) || defined(__linux__)
     test_osfs_root_path_identity();
 #endif

@@ -17,6 +17,9 @@ int keel_rt_host_errno(void);
 const char *keel_rt_host_executable(void);
 const char *keel_rt_host_stdout_path(void);
 const char *keel_rt_host_realpath(const char *path);
+/* Resolve an entry beneath a canonical parent without following its leaf.
+ * Return an empty string if unavailable and set is_link for links or reparse points. */
+const char *keel_rt_host_resolve_leaf(const char *path, int32_t *is_link);
 int64_t keel_rt_host_file_stamp(const char *path);
 int64_t keel_rt_host_file_size(const char *path);
 /* Read an immutable file snapshot. On success, view receives the address and
