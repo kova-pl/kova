@@ -60,6 +60,27 @@ def test_native_messages(kova):
     arena = kova.diagnostics(CONFORMANCE / "core_i37_neg_ref_escape.keel")
     assert any(d["code"] == "E0707" and "local arena manager" in d["message"] for d in arena), arena
 
+    copied = kova.source("copied_slice_value.keel", """
+struct Count { value: i64 }
+fn count(items: []i64) -> Count { return Count { value: items.len } }
+fn copy_count() -> Count {
+    let items: [2]i64 = [10, 20]
+    let view = items[..]
+    return count(view)
+}
+""")
+    kova.run("check", copied)
+
+    borrowed = kova.source("escaping_slice.keel", """
+struct View { items: []i64 }
+fn wrap(items: []i64) -> View { return View { items: items } }
+fn leak() -> View {
+    let items: [2]i64 = [10, 20]
+    return wrap(items[..])
+}
+""")
+    assert {d["code"] for d in kova.diagnostics(borrowed)} == {"E0707"}
+
     source = kova.source("optional_move.keel", """
 @unique
 struct Handle { value: i64 }

@@ -446,17 +446,36 @@ fn check_call_arity(st: CompilerState, pos: i64, name: String, arity: i64, argc:
     }
 }
 
-// The low bit distinguishes a lexical projection at the same scope depth.
+// The low bits distinguish stack slices, arena allocations and bind projections.
+const PLACEMENT_STACK_SLICE: i64 = 0
+const PLACEMENT_ARENA: i64 = 1
+const PLACEMENT_BIND: i64 = 2
+
+fn placement_scope_depth(origin: i64) -> i64 {
+    return origin / 4
+}
+
+fn merge_placement_origins(a: i64, b: i64) -> i64 {
+    let deeper = if a > b { a } else { b }
+    let other = if a > b { b } else { a }
+    // Keep arena and bind restrictions when the same value contains a slice.
+    if deeper % 4 == PLACEMENT_STACK_SLICE {
+        return deeper + other % 4
+    }
+    return deeper
+}
+
 fn remember_placement_origin(st: CompilerState, value: String, origin: i64) {
-    if origin / 2 > 0 {
+    let depth = placement_scope_depth(origin)
+    if depth > 0 {
         let _value = svec_push(read_state_cell(st.placed_refs), value)
-        let _depth = ivec_push(read_state_cell(st.placement_depths), origin / 2)
+        let _depth = ivec_push(read_state_cell(st.placement_depths), depth)
         let _origin = ivec_push(read_state_cell(st.placement_origins), origin)
     }
 }
 
 fn remember_placement(st: CompilerState, value: String, depth: i64) {
-    remember_placement_origin(st, value, depth * 2)
+    remember_placement_origin(st, value, depth * 4 + PLACEMENT_ARENA)
 }
 
 fn track_scoped_allocation(st: CompilerState, value: String) -> String {
@@ -470,6 +489,12 @@ fn track_scoped_allocation(st: CompilerState, value: String) -> String {
     return temporary
 }
 
+fn placement_carries_into(st: CompilerState, origin: i64, ty: i64) -> bool {
+    // A value computed from an array slice can leave the scope if its type
+    // cannot retain the slice or another pointer into the array.
+    return origin % 4 != PLACEMENT_STACK_SLICE || type_reaches(st, ty, 3, 0)
+}
+
 fn placement_origin(st: CompilerState, ty: i64, value: String) -> i64 {
     if ty < first_aggregate_type() && !type_reaches(st, ty, 3, 0) {
         return 0
@@ -480,16 +505,16 @@ fn placement_origin(st: CompilerState, ty: i64, value: String) -> i64 {
     let mut i: i64 = 0
     while i < svec_len(values) {
         let origin: i64 = ivec_get(origins, i)
-        if origin > result && contains_expression(value, svec_get(values, i)) {
-            result = origin
+        if contains_expression(value, svec_get(values, i)) && placement_carries_into(st, origin, ty) {
+            result = merge_placement_origins(result, origin)
         }
         i += 1
     }
     i = 0
     while i < var_count(st) {
         let origin: i64 = ivec_get(st.var_managers, i)
-        if origin > result && contains_expression(value, var_kir_value(st, i)) {
-            result = origin
+        if origin != 0 && contains_expression(value, var_kir_value(st, i)) && placement_carries_into(st, origin, ty) {
+            result = merge_placement_origins(result, origin)
         }
         i += 1
     }
@@ -497,16 +522,16 @@ fn placement_origin(st: CompilerState, ty: i64, value: String) -> i64 {
 }
 
 fn placement_depth(st: CompilerState, ty: i64, value: String) -> i64 {
-    return placement_origin(st, ty, value) / 2
+    return placement_scope_depth(placement_origin(st, ty, value))
 }
 
 fn check_placement_escape(st: CompilerState, pos: i64, origin: i64, destination: i64) {
-    check_placement_origin_escape(st, pos, origin * 2, destination)
+    check_placement_origin_escape(st, pos, origin * 4 + PLACEMENT_ARENA, destination)
 }
 
 fn check_placement_origin_escape(st: CompilerState, pos: i64, origin: i64, destination: i64) {
-    if origin / 2 > destination {
-        let message = if origin % 2 == 1 { "`bind[T]` projected view cannot escape its lexical scope" }
+    if placement_scope_depth(origin) > destination {
+        let message = if origin % 4 == PLACEMENT_BIND { "`bind[T]` projected view cannot escape its lexical scope" }
             else { "managed reference escapes its local arena manager" }
         report_error_at(st, pos, "E0707", message)
     }

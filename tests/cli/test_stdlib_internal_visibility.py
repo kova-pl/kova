@@ -1,0 +1,152 @@
+"""Run with KOVA_BIN set to the Stage-1 compiler."""
+
+import os
+from pathlib import Path
+
+import pytest
+
+from test_diag_agent_format import Compiler
+
+
+@pytest.fixture
+def kova(tmp_path):
+    return Compiler(Path(os.environ["KOVA_BIN"]).resolve(), tmp_path)
+
+
+@pytest.mark.parametrize("module", ["std.internal.task.{is_canceled}", "std.contracts.math", "core.obs"])
+def test_reserved_import(kova, module):
+    source = kova.source("consumer.keel", f"package std.task\nimport {module}\nfn main() -> i64 {{ return 0 }}\n")
+    [diagnostic] = kova.diagnostics(source)
+    assert diagnostic["code"] == "E0925"
+    assert "cannot import internal module" in diagnostic["message"]
+
+
+def test_std_dir_override_does_not_trust_entry(kova, monkeypatch):
+    monkeypatch.setenv("KOVA_STD_DIR", str(kova.directory))
+    (kova.directory / "internal").mkdir()
+    kova.source("internal/rt.keel", "package std.internal.rt\n")
+    source = kova.source("consumer.keel", """import std.internal.rt
+fn main() -> i64 { return 0 }
+""")
+    [diagnostic] = kova.diagnostics(source)
+    assert diagnostic["code"] == "E0925"
+    assert "cannot import internal module `std.internal.rt`" in diagnostic["message"]
+
+
+def test_public_cancellation_query(kova):
+    source = kova.source("consumer.keel", """import std.task.{is_canceled}
+fn main() -> i64 { return if is_canceled() { 1 } else { 0 } }
+""")
+    kova.run("check", source)
+    kova.run("run", source)
+
+
+def test_bundled_x_modules_can_use_internal_symbols(kova):
+    source = kova.source("consumer.keel", """import x.toml
+import x.yaml
+fn main() -> i64 { return 0 }
+""")
+    kova.run("check", source)
+
+
+def test_project_local_x_cannot_import_internal_module(kova):
+    (kova.directory / "x").mkdir()
+    kova.source("x/evil.keel", "package x.evil\nimport std.internal.rt\n")
+    source = kova.source("consumer.keel", "import x.evil\nfn main() -> i64 { return 0 }\n")
+    [diagnostic] = kova.diagnostics(source)
+    assert diagnostic["code"] == "E0925"
+    assert "cannot import internal module `std.internal.rt`" in diagnostic["message"]
+
+
+def test_transitively_loaded_internal_symbol(kova):
+    source = kova.source("consumer.keel", """import std.task
+fn main() -> i64 { return if is_cancelled() { 1 } else { 0 } }
+""")
+    [diagnostic] = kova.diagnostics(source)
+    assert diagnostic["code"] == "E0925"
+    assert "cannot access internal symbol `std.internal.task.is_cancelled`" in diagnostic["message"]
+
+
+@pytest.mark.parametrize("source_text", [
+    "import library.{hidden}\nfn main() -> i64 { return 0 }",
+    "import library as lib\nfn main() -> i64 { return lib.hidden() }",
+    "import library.{hidden_generic}\nfn main() -> i64 { return 0 }",
+    "import library.{HiddenType}\nfn main() -> i64 { return 0 }",
+    "import library\nfn main() -> i64 { return Visible.hidden_method() }",
+])
+def test_annotated_symbols(kova, source_text):
+    kova.source("library.keel", """package library
+@internal
+pub fn hidden() -> i64 { return 1 }
+@internal
+pub fn hidden_generic[T](x: T) -> T { return x }
+@internal
+pub type HiddenType = i64
+
+pub struct Visible {}
+impl Visible {
+    @internal
+    pub fn hidden_method() -> i64 { return 1 }
+}
+""")
+    source = kova.source("consumer.keel", source_text + "\n")
+    assert {diagnostic["code"] for diagnostic in kova.diagnostics(source)} == {"E0925"}
+
+
+def test_metadata_preserves_internal_visibility(kova):
+    library = kova.source("library.keel", """package library
+@internal
+pub fn hidden() -> i64 { return 1 }
+""")
+    metadata = kova.run("check", "--emit-bmeta", library).stdout
+    (kova.directory / library).unlink()
+    (kova.directory / "library.bmeta").write_bytes(metadata)
+    source = kova.source("consumer.keel", "import library.{hidden}\nfn main() -> i64 { return 0 }\n")
+    assert {diagnostic["code"] for diagnostic in kova.diagnostics(source)} == {"E0925"}
+
+
+@pytest.mark.parametrize("body", [
+    "return Revealer {}.reveal()",
+    "let erased: dyn SecretApi = Revealer {}\n    return erased.reveal()",
+])
+def test_internal_trait_method_through_dispatch(kova, body):
+    kova.source("library.keel", """package library
+pub trait SecretApi {
+    @internal
+    pub fn reveal(self) -> i64
+}
+
+pub struct Revealer {}
+impl SecretApi for Revealer {
+    pub fn reveal(self) -> i64 { return 42 }
+}
+""")
+    source = kova.source("consumer.keel", f"""import library.{{Revealer, SecretApi}}
+fn main() -> i64 {{
+    {body}
+}}
+""")
+    assert {diagnostic["code"] for diagnostic in kova.diagnostics(source)} == {"E0925"}
+
+
+def test_internal_trait_method_on_generic_impl(kova):
+    kova.source("library.keel", """package library
+pub trait SecretApi {
+    @internal
+    pub fn reveal(self) -> i64
+}
+
+pub struct Wrapper[T] { pub value: T }
+impl[T] SecretApi for Wrapper[T] {
+    pub fn reveal(self) -> i64 { return 42 }
+}
+""")
+    source = kova.source("consumer.keel", """import library.{Wrapper, SecretApi}
+fn main() -> i64 {
+    let wrapped = Wrapper[i64] { value: 7 }
+    return wrapped.reveal()
+}
+""")
+    [diagnostic] = kova.diagnostics(source)
+    assert diagnostic["code"] == "E0925"
+    assert "cannot access internal symbol `library.reveal`" in diagnostic["message"]

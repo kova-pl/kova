@@ -349,6 +349,38 @@ fn distribution_effect_module(file: String, package_name: String, entry: bool) -
         str_starts_with(file, path_join(distribution, "x") + "/")
 }
 
+fn standard_module_suggestion(name: String) -> String {
+    if name == "std.thread" || name == "std.concurrent" { return "std.task" }
+    if name == "std.atomic" || name == "std.mutex" || name == "std.channel" { return "std.sync" }
+    if name == "std.vec" || name == "std.map" || name == "std.set" { return "std.collections" }
+    if name == "std.error" { return "std.err" }
+    if name == "std.alloc" || name == "std.arena" { return "std.mem" }
+    if name == "std.string" || name == "std.str" { return "std.text" }
+    return ""
+}
+
+fn internal_source_file(file: String) -> bool {
+    let real = host_root_path(file)
+    let distribution = host_root_path(host_source_root())
+    if real == "" || distribution == "" { return false }
+    // Import resolution permits a standard library override. Internal access
+    // follows canonical compiler distribution paths.
+    for dir in ["std", "core", "runtime", "compiler", "rt", "stage1", "x",
+                "tests/conformance", "tests/stage1_conformance", "tests/std_math",
+                "tests/dwu", "tests/issues", "tests/migrated_l3", "tests/fixtures"] {
+        if str_starts_with(real, path_join(distribution, dir) + "/") { return true }
+    }
+    return false
+}
+
+fn check_internal_module_import(st: CompilerState, pos: i64, name: String) -> bool {
+    if !internal_module_name(name) || ivec_get(st.internal_source_modules, token_package(st, pos)) != 0 {
+        return true
+    }
+    report_error_at(st, pos, "E0925", "cannot import internal module `" + name + "`")
+    return false
+}
+
 fn load_module_exports(st: CompilerState, loader: ProgramLoader, root: String, file: String,
                        logical_name: String, eprintln_only: bool) -> bool {
     let paths = loader.paths
@@ -460,6 +492,8 @@ fn load_module_exports(st: CompilerState, loader: ProgramLoader, root: String, f
     let module = ivec_push(st.module_starts, start)
     let _package = svec_push(st.module_packages, package_name)
     let _attributes = ivec_push(st.module_package_attributes, attributes)
+    let trusted = from_overlay == 0 && origin != 1 && internal_source_file(file)
+    let _trusted = ivec_push(st.internal_source_modules, if trusted { 1 } else { 0 })
     if attributes >= 0 && annotation_named(st, attributes, "qualified_imports") != 0 {
         sym_index_insert(st.qualified_packages, package_name, module)
     }
@@ -569,6 +603,7 @@ fn load_module_exports(st: CompilerState, loader: ProgramLoader, root: String, f
         }
         let next = cur_pos(st)
 
+        if !check_internal_module_import(st, import_pos, name) { return false }
         if runtime_source {
             let violation = rt_import_violation_reason(package_name, name)
             if !str_eq(violation, "") {
@@ -580,7 +615,9 @@ fn load_module_exports(st: CompilerState, loader: ProgramLoader, root: String, f
         let mut owner = name
         if str_eq(resolved, "") {
             if !has_virtual_import(name) {
-                report_error_at(st, import_pos, "E0151", "cannot resolve imported module `" + name + "`")
+                let suggestion = standard_module_suggestion(name)
+                let hint = if suggestion == "" { "" } else { ". Try `" + suggestion + "`" }
+                report_error_at(st, import_pos, "E0151", "cannot resolve imported module `" + name + "`" + hint)
                 return false
             }
         } else {
@@ -598,7 +635,10 @@ fn load_module_exports(st: CompilerState, loader: ProgramLoader, root: String, f
                 return false
             }
             let imported = ivec_get(loaded, find_indexed_loaded_path(path_index, paths, resolved)) - 2
-            if imported >= 0 { owner = svec_get(st.module_packages, imported) }
+            if imported >= 0 {
+                owner = svec_get(st.module_packages, imported)
+                if !check_internal_module_import(st, import_pos, owner) { return false }
+            }
         }
         let mut binding = 0
         while binding < svec_len(bindings) {
