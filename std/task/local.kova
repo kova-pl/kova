@@ -2,16 +2,15 @@
 
 package std.task
 
-import std.fmt.{fmt_i64, fmt_hex_lower}
+import std.fmt.{fmt_i64}
 import std.mem.{__alloc_state, __free_state}
-import std.text.{byte_at, byte_len, byte_slice, parse_i64}
+import std.text.{parse_i64}
+import std.internal.rt.{keel_task_local_pop}
 
 @no_suspend
 extern "C" fn keel_task_local_create() -> i64
 @no_suspend
 extern "C" fn keel_task_local_push(id: i64, value_address: i64) -> i64
-@no_suspend
-extern "C" fn keel_task_local_pop(binding: i64) -> void
 @no_suspend
 extern "C" fn keel_task_local_get(id: i64, out_address: i64) -> bool
 @no_suspend
@@ -50,6 +49,9 @@ pub struct Local[T] {
 }
 
 impl[T: LocalValue] Local[T] {
+    @internal
+    pub fn reserved(id: i64) -> Local[T] { return Local[T] { id: id } }
+
     /// Allocates a fresh identity independent of other slots of the same type.
     pub fn create() -> Local[T] {
         return Local[T] { id: unsafe { keel_task_local_create() } }
@@ -88,214 +90,16 @@ impl[T: LocalValue] Local[T] {
 }
 
 /// Standard slots share their identity across modules and tasks.
-/// Native trace bindings must be 32 lowercase hexadecimal digits with a nonzero value.
-pub fn trace_id() -> Local[String] { return Local[String] { id: 1 } }
 pub fn request_id() -> Local[String] { return Local[String] { id: 2 } }
 pub fn locale() -> Local[String] { return Local[String] { id: 3 } }
-/// Native span bindings must be 16 lowercase hexadecimal digits with a nonzero value.
-pub fn span_id() -> Local[String] { return Local[String] { id: 5 } }
 
 // Internal single-flight reentrancy marker. The owner comparison keeps
 // inherited markers from affecting a child that runs its own callback.
+@internal
 pub fn __cache_callback_owner() -> Local[i64] { return Local[i64] { id: 4 } }
 
 /// The effective absolute monotonic deadline in nanoseconds, including shields.
 pub fn deadline() -> Option[i64] {
     let value = unsafe { keel_task_deadline_ns() }
     return if value == 0 { None } else { Some(value) }
-}
-
-pub enum TraceContextErr {
-    InvalidTraceparent,
-    InvalidTracestate,
-}
-
-pub struct TraceParent {
-    pub trace_id_hi: u64,
-    pub trace_id_lo: u64,
-    pub span_id: u64,
-    pub flags: u8,
-}
-
-fn lower_hex(s: String, start: i64, end: i64) -> Result[u64, TraceContextErr] {
-    let mut value: u64 = 0
-    let mut i = start
-    while i < end {
-        let byte = byte_at(s, i)
-        let digit = if byte >= 48 && byte <= 57 { byte - 48 }
-            else if byte >= 97 && byte <= 102 { byte - 87 }
-            else { return Err(TraceContextErr.InvalidTraceparent) }
-        value = (value << 4) | builtin.lossy_to[u64](digit)
-        i += 1
-    }
-    return Ok(value)
-}
-
-pub fn parse_traceparent(wire: String) -> Result[TraceParent, TraceContextErr] {
-    if byte_len(wire) != 55 || byte_at(wire, 0) != 48 || byte_at(wire, 1) != 48 ||
-        byte_at(wire, 2) != 45 || byte_at(wire, 35) != 45 || byte_at(wire, 52) != 45 {
-        return Err(TraceContextErr.InvalidTraceparent)
-    }
-    let hi = try lower_hex(wire, 3, 19)
-    let lo = try lower_hex(wire, 19, 35)
-    let span = try lower_hex(wire, 36, 52)
-    let flags = try lower_hex(wire, 53, 55)
-    if (hi == 0 && lo == 0) || span == 0 { return Err(TraceContextErr.InvalidTraceparent) }
-    return Ok(TraceParent {
-        trace_id_hi: hi, trace_id_lo: lo, span_id: span, flags: builtin.lossy_to[u8](flags),
-    })
-}
-
-fn padded_hex(value: u64, digits: i64) -> String {
-    let hex = fmt_hex_lower(builtin.bitcast[i64](value))
-    return byte_slice("0000000000000000", 0, digits - byte_len(hex)) + hex
-}
-
-pub fn format_traceparent(parent: TraceParent) -> Result[String, TraceContextErr] {
-    if (parent.trace_id_hi == 0 && parent.trace_id_lo == 0) || parent.span_id == 0 {
-        return Err(TraceContextErr.InvalidTraceparent)
-    }
-    return Ok("00-" + padded_hex(parent.trace_id_hi, 16) + padded_hex(parent.trace_id_lo, 16) +
-        "-" + padded_hex(parent.span_id, 16) + "-" + padded_hex(builtin.to[u64](parent.flags), 2))
-}
-
-/// Validated entries in wire order, with optional whitespace and empty members removed.
-pub struct TraceState {
-    wire: String,
-}
-
-fn trace_state_letter(ch: i64) -> bool { return ch >= 97 && ch <= 122 }
-fn trace_state_digit(ch: i64) -> bool { return ch >= 48 && ch <= 57 }
-fn trace_state_ows(ch: i64) -> bool { return ch == 32 || ch == 9 }
-
-fn trace_state_key(wire: String, start: i64, end: i64) -> bool {
-    if end - start < 1 || end - start > 256 { return false }
-    let mut at = -1
-    let mut i = start
-    while i < end {
-        let ch = byte_at(wire, i)
-        if ch == 64 && at == -1 {
-            at = i
-        } else if !trace_state_letter(ch) && !trace_state_digit(ch) &&
-            ch != 95 && ch != 45 && ch != 42 && ch != 47 {
-            return false
-        }
-        i += 1
-    }
-    let first = byte_at(wire, start)
-    if at == -1 { return trace_state_letter(first) }
-    return at > start && at - start <= 241 && end - at >= 2 && end - at <= 15 &&
-        (trace_state_letter(first) || trace_state_digit(first)) &&
-        trace_state_letter(byte_at(wire, at + 1))
-}
-
-pub fn parse_tracestate(wire: String) -> Result[TraceState, TraceContextErr] {
-    let mut keys: [32]String = [""; 32]
-    let mut size = 0
-    let mut members = 0
-    let mut first = 0
-    let end = byte_len(wire)
-    let mut canonical = ""
-    while first <= end {
-        members += 1
-        if members > 32 { return Err(TraceContextErr.InvalidTracestate) }
-        let mut next = first
-        while next < end && byte_at(wire, next) != 44 { next += 1 }
-        let mut last = next
-        while first < last && trace_state_ows(byte_at(wire, first)) { first += 1 }
-        while last > first && trace_state_ows(byte_at(wire, last - 1)) { last -= 1 }
-        if first < last {
-            let mut equal = first
-            while equal < last && byte_at(wire, equal) != 61 { equal += 1 }
-            if equal == last || last - equal <= 1 || last - equal > 257 ||
-                !trace_state_key(wire, first, equal) {
-                return Err(TraceContextErr.InvalidTracestate)
-            }
-            let mut i = equal + 1
-            while i < last {
-                let ch = byte_at(wire, i)
-                if ch < 32 || ch > 126 || ch == 61 { return Err(TraceContextErr.InvalidTracestate) }
-                i += 1
-            }
-            let key = byte_slice(wire, first, equal)
-            i = 0
-            while i < size {
-                if keys[i] == key { return Err(TraceContextErr.InvalidTracestate) }
-                i += 1
-            }
-            keys[size] = key
-            if size > 0 { canonical = canonical + "," }
-            canonical = canonical + byte_slice(wire, first, last)
-            size += 1
-        }
-        first = next + 1
-    }
-    return Ok(TraceState { wire: canonical })
-}
-
-pub fn format_tracestate(state: TraceState) -> String { return state.wire }
-
-@repr(.c)
-pub struct TaskLogField {
-    pub key: String,
-    pub text: String,
-    pub number: i64,
-    pub kind: i64,
-}
-
-@no_suspend
-extern "C" fn keel_task_log_fields_push(address: i64, count: i64) -> i64
-@no_suspend
-extern "C" fn keel_task_log_fields_count() -> i64
-@no_suspend
-extern "C" fn keel_task_log_fields_read(address: i64, count: i64) -> void
-
-/// Temporary storage for the standard loggers' task-local field snapshots.
-pub struct TaskLogFields {
-    address: i64,
-    count: i64,
-}
-
-impl TaskLogFields {
-    pub fn create(count: i64) -> TaskLogFields {
-        if count == 0 { return TaskLogFields { address: 0, count: 0 } }
-        let address = __alloc_state(count * sizeof[TaskLogField]())
-        assert_msg(address != 0, "cannot allocate task log field storage")
-        return TaskLogFields { address: address, count: count }
-    }
-
-    pub fn current() -> TaskLogFields {
-        let count = unsafe { keel_task_log_fields_count() }
-        let fields = TaskLogFields.create(count)
-        if count > 0 { unsafe { keel_task_log_fields_read(fields.address, count) } }
-        return fields
-    }
-
-    pub fn len(self) -> i64 { return self.count }
-
-    pub fn at(self, index: i64) -> TaskLogField {
-        assert(index >= 0 && index < self.count)
-        return unsafe { ptr_load[TaskLogField](self.address, index) }
-    }
-
-    pub fn set(self, index: i64, field: TaskLogField) -> void {
-        assert(index >= 0 && index < self.count)
-        unsafe { ptr_store[TaskLogField](self.address, index, field) }
-    }
-
-    pub fn destroy(self) -> void {
-        if self.address != 0 { __free_state(self.address) }
-    }
-
-    // Consumes the temporary storage after the native task has copied it.
-    pub fn bind[R](self, body: fn() -> R) -> R {
-        let binding = unsafe { keel_task_log_fields_push(self.address, self.count) }
-        self.destroy()
-        let result: Result[R, i64] = Ok(body())
-        unsafe { keel_task_local_pop(binding) }
-        return result catch {
-            assert_msg(false, "invalid task log field body result")
-            body()
-        }
-    }
 }

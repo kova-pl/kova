@@ -16,10 +16,10 @@ class StdPackageProvenanceTests(unittest.TestCase):
     def test_external_package_cannot_access_std_private_fields(self):
         compiler = Path(os.environ["KOVA_BIN"]).resolve()
         cases = (
-            ("std.bytes", "std.bytes.shared_bridge", "PageLease", "mapping_cookie"),
-            ("std.bytes", "std.bytes.verified_frame", "ExternalBufferCapsule", "release_cookie"),
-            ("core.mem", "std.bytes.shared_bridge", "PageLease", "mapping_cookie"),
-            ("core.mem", "std.bytes.verified_frame", "ExternalBufferCapsule", "release_cookie"),
+            ("std.bytes", "std.sys.mmap", "PageLease", "mapping_cookie"),
+            ("std.bytes", "std.sys.verified_frame", "ExternalBufferCapsule", "release_cookie"),
+            ("core.mem", "std.sys.mmap", "PageLease", "mapping_cookie"),
+            ("core.mem", "std.sys.verified_frame", "ExternalBufferCapsule", "release_cookie"),
         )
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "consumer.kova"

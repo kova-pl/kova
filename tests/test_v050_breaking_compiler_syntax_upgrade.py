@@ -291,7 +291,7 @@ class TestV050BreakingCompilerSyntaxUpgrade(unittest.TestCase):
         lower_agg = (ROOT / "compiler/llvm_lower_aggregate.kova").read_text()
         lower_stmt = (ROOT / "compiler/llvm_lower_stmt.kova").read_text()
         kir_verify = (ROOT / "compiler/kir_verify.kova").read_text()
-        verified_frame = (ROOT / "std/bytes/verified_frame.kova").read_text()
+        verified_frame = (ROOT / "std/sys/verified_frame.kova").read_text()
         mem_src = (ROOT / "std/mem/mem.kova").read_text()
 
         self.assertIn("fn lil_load_ext(", lower_emit)

@@ -31,9 +31,6 @@ def main():
         (standard / mem).read_text(encoding="utf-8"),
         flags=re.MULTILINE | re.DOTALL,
     )
-    # The bootstrap compiler only uses the core memory managers. Its loader
-    # cannot resolve the bundled core.obs modules behind the lease re-export.
-    compatible = compatible.replace("import foreign_lease\n", "")
     compatible = compatible.replace("import core.atomic.", "import rt.atomic.")
     if args.destination.exists():
         shutil.rmtree(args.destination)

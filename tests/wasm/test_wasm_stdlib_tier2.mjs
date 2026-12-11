@@ -196,7 +196,7 @@ function verifyMath(wasm) {
   }
 }
 
-async function verifyNativeMath(work, compiler, targets, objdump) {
+async function verifyNativeMath(work, compiler, targets, objdump, stage1) {
   const source = join(work, "native-math.kova")
   const nativeMath = [
     ["native_sqrt", "sqrt", "f64.sqrt", [[[81], 9], [[-0], -0], [[-1], NaN]]],
@@ -212,14 +212,17 @@ async function verifyNativeMath(work, compiler, targets, objdump) {
     const [args] = cases[0]
     const params = ["x", "y"].slice(0, args.length)
     const signature = params.map(param => `${param}: f64`).join(", ")
+    const expression = stage1 && ["sqrt", "floor", "ceil", "round"].includes(fn)
+      ? `x.${fn}()` : `unsafe { ${fn}(${params.join(", ")}) }`
     return [
       `@export(symbol: "${symbol}")\nfn ${symbol}(${signature}) -> f64 {`,
-      `    return unsafe { ${fn}(${params.join(", ")}) }`,
+      `    return ${expression}`,
       "}",
     ]
   })
   await writeFile(source, [
-    "import std.math.{sqrt, floor, ceil, round, abs_f64, min_f64, max_f64}",
+    stage1 ? "import std.math.{FloatMath, abs_f64, min_f64, max_f64}"
+      : "import std.math.{sqrt, floor, ceil, round, abs_f64, min_f64, max_f64}",
     ...ops,
     "",
   ].join("\n"))
@@ -440,7 +443,7 @@ async function verifyExhaustedWasiRandom(module) {
 const pureFixture = `
 import std.collections.{Vec}
 import std.decimal.{Decimal}
-import std.math.{sin, sqrt, pow, total_cmp_f64}
+import std.math.{FloatMath, total_cmp_f64}
 import std.rand.{Rng}
 import std.time.{Duration, DateTime}
 
@@ -454,7 +457,7 @@ fn decimal_formats_as(value: Decimal, expected: String) -> bool {
 }
 
 fn main() -> i64 {
-    if unsafe { sqrt(81.0) } != 9.0 || unsafe { sin(0.0) } != 0.0 || unsafe { pow(2.0, 10.0) } != 1024.0 {
+    if (81.0).sqrt() != 9.0 || (0.0).sin() != 0.0 || (2.0).pow(10.0) != 1024.0 {
         return 1
     }
     if total_cmp_f64(-0.0, 0.0) != -1 { return 2 }
@@ -608,7 +611,7 @@ test("Tier 2 WebAssembly stdlib", async t => {
       const targets = [wasmTarget, wasiTarget]
       if (existsSync(join(buildDir, "libkeel_rt_micro_wasm64.a")) && WebAssembly.validate(wasm64Probe()))
         targets.push("wasm64-unknown-unknown")
-      await verifyNativeMath(work, compiler, targets, objdump)
+      await verifyNativeMath(work, compiler, targets, objdump, isStage1)
     })
     await t.test(`${label} linked math FFI stays on the linker path`, async () => {
       await verifyLinkedMath(work, compiler, clang, objdump, wasmFlags, isStage1)
@@ -617,7 +620,11 @@ test("Tier 2 WebAssembly stdlib", async t => {
       const fixtures = await mkdtemp(join(work, "fixtures-"))
       // Only frozen Stage-0 inputs retain legacy fallback and early-return syntax.
       await writeFile(join(fixtures, "pure.kova"), isStage1 ? pureFixture
-        : pureFixture.replace("items.get(0) ?? 0", "items.get(0) orelse 0"))
+        : pureFixture.replace("items.get(0) ?? 0", "items.get(0) orelse 0")
+          .replace("FloatMath, total_cmp_f64", "sin, sqrt, pow, total_cmp_f64")
+          .replace("(81.0).sqrt()", "unsafe { sqrt(81.0) }")
+          .replace("(0.0).sin()", "unsafe { sin(0.0) }")
+          .replace("(2.0).pow(10.0)", "unsafe { pow(2.0, 10.0) }"))
       await writeFile(join(fixtures, "services.kova"), isStage1 ? servicesFixture
         : servicesFixture.replace(
           "let Some(future) = instant.checked_add_ns(3000000000) else { return 1 }",

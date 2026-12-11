@@ -30,7 +30,7 @@ class TestSectorsAbcdNextWave(unittest.TestCase):
 
     def test_sector_b_kov_405_403_1274_406_frozen_slot_page_lease_and_cancel_oracle(self) -> None:
         fvs = (ROOT / "std/mem/frozen_version_slot.kova").read_text()
-        bridge = (ROOT / "std/bytes/shared_bridge.kova").read_text()
+        bridge = (ROOT / "std/sys/mmap.kova").read_text()
 
         self.assertIn("pub struct FrozenVersionSlot[T]", fvs)
         self.assertIn("pub struct FrozenLease[T]", fvs)
