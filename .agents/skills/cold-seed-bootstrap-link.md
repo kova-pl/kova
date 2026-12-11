@@ -24,3 +24,9 @@ Inspect the Windows objects with `llvm-nm --defined-only` when validating COFF.
 
 - Verify the nine-symbol match and the clean seed link. Record the Windows COFF result when available.
 - Verify that changing only the Stage-0 std preparation script changes both cache keys.
+
+## LOCAL BUILDS
+
+Local builds default to `KOVA_AUTO_BOOTSTRAP_CACHE=ON`; CI and static builds bypass it. The candidate must pass a current-source compatibility check, otherwise CMake falls back to the seed. Force a cold start with `-DKOVA_AUTO_BOOTSTRAP_CACHE=OFF` or `-DKEEL_BOOTSTRAP_FROM_SEED=ON`.
+
+Use `python3 scripts/build_with_mem_budget.py cmake --build <build-dir> --target kova` to pace concurrent worktree builds using live memory pressure and compiler RSS.
