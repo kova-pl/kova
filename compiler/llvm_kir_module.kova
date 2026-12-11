@@ -692,6 +692,21 @@ fn lkp_frontend_expr(p: LkpParser, body: HirScalarBody, index: i64, signature: L
             operands.push(LkpOperand { kind: "expr", index: lkp_frontend_expr(p, body, right, signature, location) })
             "bin"
         },
+        HirScalarValue.Call(target, start, count) => {
+            operands.push(LkpOperand { kind: "word", text: target })
+            for i in start..(start + count) {
+                let child = lkp_frontend_expr(p, body, body.arguments.index_get(i), signature, location)
+                operands.push(LkpOperand { kind: "expr", index: child })
+            }
+            "call"
+        },
+        HirScalarValue.If(test, then_value, else_value) => {
+            operands.push(LkpOperand { kind: "type", index: ty })
+            for child in [test, then_value, else_value] {
+                operands.push(LkpOperand { kind: "expr", index: lkp_frontend_expr(p, body, child, signature, location) })
+            }
+            "ifexpr"
+        },
     }
     let id = p.module.instructions.len()
     p.module.instructions.push(LkpInst {
@@ -720,6 +735,8 @@ fn lkp_frontend_body(p: LkpParser, range: LkpBodyRange, body: HirScalarBody) -> 
 }
 
 fn lkp_frontend_body_for(source: LkpBodySource, range: LkpBodyRange) -> Option[HirScalarBody] {
+    // The current frontend producers supply single-RET bodies. A declaration
+    // that emitted setup or writeback statements needs the entire legacy body.
     if range.last != range.first + 2 { return None }
     let Some(bodies) = source.frontend_bodies else { return None }
     return bodies.get(source.parser.module.functions.index_get(range.function_id).signature.name)
@@ -744,7 +761,9 @@ impl LkpBodySource {
                 let f = self.parser.module.functions.index_get(range.function_id)
                 if !names.contains(f.signature.name) { continue }
             }
-            let Some(arena) = ArenaMgr.try_create(9223372036854775807) else { return Err("PIR body arena allocation failed") }
+            let frontend = lkp_frontend_body_for(self, range)
+            let limit = if frontend.is_some() { 2_000_000 } else { 9223372036854775807 }
+            let Some(arena) = ArenaMgr.try_create(limit) else { return Err("PIR body arena allocation failed") }
             defer arena.destroy()
             let mut p = self.parser
             with (mem: arena) {
@@ -753,8 +772,8 @@ impl LkpBodySource {
                 p.assignments = Vec[String].new()
             }
             let parsed: Result[LkpFunc, String] = with (mem: arena) {
-                if let Some(frontend) = lkp_frontend_body_for(self, range) {
-                    Ok(lkp_frontend_body(p, range, frontend))
+                if let Some(typed) = frontend {
+                    Ok(lkp_frontend_body(p, range, typed))
                 } else {
                     lkp_parse_body(p, range, false)
                 }

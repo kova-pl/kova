@@ -1,6 +1,7 @@
 """Regression coverage for the incremental frontend HIR body handoff."""
 
 import json
+import subprocess
 import unittest
 
 from test_direct_x86_64_pir_diff import CompilerTest
@@ -49,6 +50,91 @@ fn main() -> i64 {
         trace = self.command(self.compiler, "check", source, env=env, read=True)
         self.assertIn("kova stage memory: stage1_verify_emitted_kir ", trace)
         self.assertNotIn("kova stage memory: frontend_typed_hir_to_pir ", trace)
+
+    def test_typed_conditional_calls_generic_specialization(self):
+        source = self.directory / "typed-conditional.kova"
+        source.write_text(
+            """package frontend_hir_calls
+
+fn identity[T](x: T) -> T {
+    let copy = x
+    return copy
+}
+
+fn choose(n: i64) -> i64 {
+    return if n > 0 { identity[i64](n) } else { 0 }
+}
+
+fn main() -> i64 {
+    let value = choose(1)
+    return value - 1
+}
+""",
+            encoding="utf-8",
+        )
+        env = dict(self.env, KEEL_FRONTEND_CACHE="0", KOVA_STAGE_MEM_TRACE="1")
+        trace = self.command(self.compiler, "check", source, env=env, read=True)
+        self.assertIn("kova stage memory: frontend_typed_hir_to_pir ", trace)
+        self.command(self.compiler, "run", source)
+
+    def assert_mixed_pir_diagnostic(self, name, text, code):
+        source = self.directory / f"{name}.kova"
+        source.write_text(text, encoding="utf-8")
+        env = dict(self.env, KEEL_FRONTEND_CACHE="0", KOVA_STAGE_MEM_TRACE="1")
+        log = self.directory / "diagnostics.log"
+        with log.open("wb") as output:
+            result = subprocess.run(
+                [self.compiler, "check", source], cwd=self.directory, env=env,
+                stdout=output, stderr=subprocess.STDOUT, timeout=240, check=False,
+            )
+        tail = "\n".join(log.read_text(errors="replace").splitlines()[-80:])
+        self.assertEqual(result.returncode, 1, tail)
+        self.assertIn(f"error[{code}]", tail)
+        self.assertIn("kova stage memory: frontend_typed_hir_to_pir ", tail)
+
+    def test_scc_follows_typed_call_to_compatibility_body(self):
+        self.assert_mixed_pir_diagnostic(
+            "typed-recursion",
+            """package frontend_hir_recursive
+
+extern "C" fn keel_coro_yield()
+
+fn left(depth: i64) -> i64 { return right(depth) }
+
+fn right(depth: i64) -> i64 {
+    if depth == 0 { unsafe { keel_coro_yield() }; return 0 }
+    return left(depth - 1)
+}
+
+fn main() -> i64 {
+    let values: [3]i64 = [0, 1, 2]
+    let view = values[1..3]
+    let _ = left(1)
+    return view[0]
+}
+""",
+            "E0912",
+        )
+
+    def test_effect_contract_follows_typed_ffi_call(self):
+        self.assert_mixed_pir_diagnostic(
+            "typed-allocation",
+            """package frontend_hir_allocation
+
+@no_alloc
+@no_suspend
+extern "C" fn malloc(size: i64) -> i64
+
+@no_alloc
+fn allocate() -> i64 { return unsafe { malloc(8) } }
+
+fn main() -> i64 {
+    let address = allocate()
+    return address
+}
+""",
+            "E0219",
+        )
 
 
 if __name__ == "__main__":

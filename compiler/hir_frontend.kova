@@ -6,6 +6,12 @@ import kinds
 import runtime_abi
 import std.collections
 
+const HIR_SCALAR_CAPTURE_LIMIT: i64 = 128
+
+fn hir_scalar_type(ty: i64) -> bool {
+    return ty == 2 || (is_integer_type(ty) && ty < 17)
+}
+
 // The compatibility emitter and the typed producer share the parser's
 // resolved values. During migration, use the compatibility value as an
 // identity key so that an unconverted coercion or cleanup cannot silently
@@ -13,7 +19,7 @@ import std.collections
 fn hir_scalar_record(st: CompilerState, rendered: String, ty: i64, value: HirScalarValue) -> String {
     if let Some(capture) = st.hir_scalar_capture {
         // Keep the typed handoff small even for generated source programs.
-        if capture.expressions.len() < 128 {
+        if capture.expressions.len() < HIR_SCALAR_CAPTURE_LIMIT {
             capture.expressions.push((rendered, HirScalarExpr { ty: ty, value: value }))
         }
     }
@@ -48,6 +54,34 @@ fn hir_scalar_binary(st: CompilerState, rendered: String, ty: i64, op: String, l
     return rendered
 }
 
+fn hir_scalar_call(st: CompilerState, rendered: String, ty: i64, target: String, values: i64) -> String {
+    let Some(capture) = st.hir_scalar_capture else { return rendered }
+    let count = svec_len(values)
+    let start = capture.arguments.len()
+    if !hir_scalar_type(ty) || start + count > HIR_SCALAR_CAPTURE_LIMIT ||
+        capture.expressions.len() >= HIR_SCALAR_CAPTURE_LIMIT { return rendered }
+    let mut expected = "(call " + target
+    for i in 0..count {
+        let value = svec_get(values, i)
+        if hir_scalar_find(capture, value).is_none() { return rendered }
+        expected = expected + " " + value
+    }
+    // Calls with ABI-specific synthesized arguments use the compatibility reader.
+    if rendered != expected + ")" { return rendered }
+    for i in 0..count {
+        capture.arguments.push(hir_scalar_find(capture, svec_get(values, i)) ?? -1)
+    }
+    return hir_scalar_record(st, rendered, ty, HirScalarValue.Call(target, start, count))
+}
+
+fn hir_scalar_if(st: CompilerState, rendered: String, ty: i64, cond: String, yes: String, no: String) -> String {
+    let Some(capture) = st.hir_scalar_capture else { return rendered }
+    let test = hir_scalar_find(capture, cond) ?? { return rendered }
+    let then_value = hir_scalar_find(capture, yes) ?? { return rendered }
+    let else_value = hir_scalar_find(capture, no) ?? { return rendered }
+    return hir_scalar_record(st, rendered, ty, HirScalarValue.If(test, then_value, else_value))
+}
+
 fn hir_scalar_return(st: CompilerState, pos: i64, rendered: String, ty: i64) {
     let Some(capture) = st.hir_scalar_capture else { return }
     if pos != capture.first || inline_statements(st) { return }
@@ -67,13 +101,18 @@ fn hir_scalar_finish(st: CompilerState, symbol: String) {
         let (_, expr) = capture.expressions.index_get(i)
         expressions.push(expr)
     }
-    bodies.push(HirScalarBody { symbol: symbol, expressions: expressions, result: result })
+    bodies.push(HirScalarBody {
+        symbol: symbol, expressions: expressions, arguments: capture.arguments.clone(), result: result,
+    })
 }
 
 fn hir_scalar_begin(first: i64, parameters: i64) -> Option[HirScalarCapture] {
     let Some(expressions) = Vec[(String, HirScalarExpr)].try_owned_with_capacity(0) else { return None }
     let result = Vec[i64].try_owned_with_capacity(1) ?? { expressions.destroy(); return None }
-    return Some(HirScalarCapture { first: first, parameters: parameters, expressions: expressions, result: result })
+    let arguments = Vec[i64].try_owned_with_capacity(0) ?? { expressions.destroy(); result.destroy(); return None }
+    return Some(HirScalarCapture {
+        first: first, parameters: parameters, expressions: expressions, arguments: arguments, result: result,
+    })
 }
 
 // Resolve semantic types from the parser's interned declarations. Reserve
