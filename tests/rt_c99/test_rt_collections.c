@@ -374,6 +374,16 @@ static void test_heap_bytes(void) {
     keel_bytes_destroy(0);
     keel_bytes_destroy(0);
     check(!keel_bytes_create(-1) && !keel_bytes_is_arena_backed(0), "reject invalid Bytes capacity");
+    const int64_t alias = keel_bytes_create_owned(16);
+    check(alias != 0, "create buffer for aliased string append");
+    memcpy(keel_bytes_data(alias), "123456789abcdef", 16);
+    keel_bytes_commit(alias, 16);
+    const char* alias_text = keel_bytes_borrow_cstr(alias, 0);
+    check(alias_text && keel_bytes_append_str(alias, alias_text) &&
+              keel_bytes_capacity(alias) > 16 && keel_bytes_len(alias) == 31 &&
+              memcmp(keel_bytes_data(alias), "123456789abcdef\0" "123456789abcdef", 31) == 0,
+          "append a borrowed string across buffer growth");
+    keel_bytes_destroy(alias);
     const int64_t buffer = keel_bytes_create(1);
     check(buffer && !keel_bytes_is_arena_backed(buffer) && keel_bytes_push(buffer, 0xff),
           "create and push to heap Bytes");

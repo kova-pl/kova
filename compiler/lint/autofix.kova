@@ -1,0 +1,80 @@
+package kova_stage1
+
+import driver_cli
+import driver_check
+import driver_tool_inputs
+import host_platform
+import runtime_abi
+import lint.model
+import lint.registry
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.mem.{ArenaMgr}
+import std.text.{starts_with}
+
+fn driver_lint_fixable(item: DriverToolDiagnostic) -> bool {
+    return lint_rule_spec(item.code).machine_applicable && item.fix_title != "" && (item.fix_start != item.fix_end || item.fix_replacement != "")
+}
+
+fn driver_lint_edits(report: DriverLintRun, path: String, length: i64) -> Vec[DriverToolDiagnostic] {
+    let edits = Vec[DriverToolDiagnostic].new()
+    for warning in report.warnings {
+        let item = warning.diagnostic
+        if warning.ack_status == "unacked" && item.file == path && driver_lint_fixable(item) && item.fix_start >= 0 &&
+            item.fix_start <= item.fix_end && item.fix_end <= length {
+            edits.push(item)
+        }
+    }
+    edits.sort_by(|left: DriverToolDiagnostic, right: DriverToolDiagnostic| {
+        if left.fix_start != right.fix_start { return left.fix_start < right.fix_start }
+        if left.fix_end != right.fix_end { return left.fix_end > right.fix_end }
+        if left.fix_replacement != right.fix_replacement { return driver_string_less(left.fix_replacement, right.fix_replacement) }
+        return driver_string_less(left.fix_title, right.fix_title)
+    })
+    return edits
+}
+
+fn driver_lint_apply_fixes(report: DriverLintRun, originals: Vec[Bytes],
+    analyze: fn(String, String) -> Result[String, String]) -> i64 {
+    let mut applied = 0
+    for index in 0..report.files.len() {
+        let scratch = ArenaMgr.create(9223372036854775807)
+        defer scratch.destroy()
+        with (mem: scratch) {
+            let path = report.files.index_get(index)
+            let original = originals.index_get(index)
+            let length = original.len()
+            let edits = driver_lint_edits(report, path, length)
+            defer edits.destroy()
+            if edits.is_empty() { continue }
+            let source = original.to_str() catch { continue }
+            let mut offset = 0
+            let mut count = 0
+            let mut candidate = ""
+            let mut prior_start = -1
+            let mut prior_end = -1
+            let mut prior_replacement = ""
+            for edit in edits {
+                if edit.fix_start < offset || (edit.fix_start == prior_start &&
+                    edit.fix_end == prior_end && edit.fix_replacement == prior_replacement) { continue }
+                candidate = candidate + str_slice(source, offset, edit.fix_start) + edit.fix_replacement
+                offset = edit.fix_end
+                prior_start = edit.fix_start
+                prior_end = edit.fix_end
+                prior_replacement = edit.fix_replacement
+                count += 1
+            }
+            candidate = candidate + str_slice(source, offset, length)
+            if candidate == source { continue }
+            let snapshot = analyze(path, candidate) catch { continue }
+            let result = driver_check_snapshot(snapshot, path) catch { continue }
+            defer driver_check_outcome_destroy(result)
+            if !result.passed { continue }
+            let current = driver_tool_read(path) catch { continue }
+            if current != source { continue }
+            driver_tool_write(path, candidate) catch { continue }
+            applied += count
+        }
+    }
+    return applied
+}

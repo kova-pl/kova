@@ -58,12 +58,11 @@ enum {
     KEEL_BYTES_TEXT_INVALID,
     KEEL_BYTES_TEXT_OOM,
 };
-typedef struct {
-    keel_str_t text;
-    int64_t status;
-} keel_bytes_text_snapshot_t;
+typedef keel_str_snapshot_t keel_bytes_text_snapshot_t;
 /* Validates UTF-8 with no embedded NUL and copies the initialized bytes. */
 keel_bytes_text_snapshot_t keel_bytes_snapshot_text(int64_t handle);
+/* Borrows valid UTF-8 until the next mutation or destruction. May grow the buffer. */
+const char* keel_bytes_text_view(int64_t handle);
 /* Borrows a NUL-terminated buffer suffix, or returns NULL if it is out of
  * bounds or lacks a terminator. The caller validates text encoding. */
 const char* keel_bytes_borrow_cstr(int64_t handle, int64_t start);

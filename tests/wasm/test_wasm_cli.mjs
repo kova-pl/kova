@@ -176,7 +176,7 @@ struct Box { value: i64 }
 
 fn main() -> i64 {
     ${stage1 ? "let arena = ArenaMgr.create(65536)\n    defer arena.destroy()" : ""}
-    let island = ${stage1 ? "MutIsland[Box, ArenaMgr].create(arena" :
+    let island = ${stage1 ? "MutIsland[Box].create_with_mgr(arena" :
       "MutIsland[Box].create(65536"}, Box { value: 19 })
     let result = island.with_mut(|box: ref mut Box| -> i64 {
         box.value += 23
@@ -568,7 +568,7 @@ async function nestedSuspension(compiler, work, stage1) {
     ...(stage1 ? [
       "    let arena = ArenaMgr.create(65536)",
       "    defer arena.destroy()",
-      "    let island = MutIsland[Box, ArenaMgr].create(arena, Box { value: 1 })",
+      "    let island = MutIsland[Box].create_with_mgr(arena, Box { value: 1 })",
     ] : ["    let island = MutIsland[Box].create(65536, Box { value: 1 })"]),
     "    island.destroy()",
     "    return first.mount() + 1",

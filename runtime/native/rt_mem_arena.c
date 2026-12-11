@@ -377,8 +377,8 @@ bool keel_mem_arena_owns(const keel_chunk_mgr_t* mgr, const void* ptr) {
     return false;
 }
 
-void keel_mem_arena_freeze(keel_chunk_mgr_t* mgr) {
-    ((arena_mgr_t*)mgr)->island_flags = KEEL_CHUNK_FROZEN;
+void keel_mem_arena_set_frozen(keel_chunk_mgr_t* mgr, bool frozen) {
+    ((arena_mgr_t*)mgr)->island_flags = frozen ? KEEL_CHUNK_FROZEN : 0;
 }
 
 void keel_mem_arena_adopt(keel_chunk_mgr_t* parent, keel_chunk_mgr_t* child) {

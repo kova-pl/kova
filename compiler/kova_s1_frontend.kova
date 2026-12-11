@@ -62,6 +62,8 @@ import driver_main
 import driver_cli
 import driver_check
 import driver_fmt_lint
+import lint.engine
+import diag_perf_serial
 import driver_c_bindgen
 import driver_lsp
 import driver_lsp_semantic
@@ -770,12 +772,38 @@ fn stage1_perf_copy_lints(st: CompilerState, path: String) -> String {
     return "[" + bmeta_join(lints, ",") + "]"
 }
 
+fn stage1_progressive_lints(st: CompilerState) -> String {
+    let output = svec_new()
+    let mut index = 0
+    while index < svec_len(st.snapshot_files) {
+        let file = svec_get(st.snapshot_files, index)
+        let source = lint_source(st, file)
+        let tokens = driver_lint_tokens(source)
+        let symbols = driver_lint_symbols(tokens)
+        let findings = Vec[DriverToolDiagnostic].new()
+        for symbol in symbols {
+            if symbol.kind == "fn" && !driver_lint_has(tokens, symbol.prefix, symbol.start, "extern") {
+                driver_lint_phase_one(findings, file, source, tokens, symbol)
+            }
+        }
+        for item in findings {
+            lint_push(st, output, item.rule, item.code, item.message, file, item.line, item.col,
+                item.length, "", 0, 0, "")
+        }
+        findings.destroy(); symbols.destroy(); tokens.destroy()
+        index += 1
+    }
+    return "[" + bmeta_join(output, ",") + "]"
+}
+
 fn stage1_lint_snapshot(st: CompilerState, path: String) -> String {
-    let snapshot = semantic_snapshot_with_paths(st, false, false, true)
+    let progressive = stage1_progressive_lints(st)
     let perf = if read_state_cell(st.perf_lint_sites) != 0 && error_count(st) == 0 {
         ",\"perf_lints\":" + stage1_perf_copy_lints(st, path)
     } else { "" }
-    return str_slice(snapshot, 0, str_len(snapshot) - 1) + ",\"large_value_lints\":" + stage1_large_value_lints(st, path) + perf + "}"
+    let large = stage1_large_value_lints(st, path)
+    let snapshot = semantic_snapshot_with_paths(st, false, false, true)
+    return str_slice(snapshot, 0, str_len(snapshot) - 1) + ",\"large_value_lints\":" + large + ",\"progressive_lints\":" + progressive + perf + "}"
 }
 
 fn stage1_analyze_snapshot(entry_path: String, overlay_handle: i64, include_lints: i64) -> String {
@@ -786,13 +814,17 @@ fn stage1_analyze_project_snapshot(entry_path: String, project: i64, overlay_han
                                    include_kir_paths: bool) -> String {
     let want_lints = include_lints % 2 != 0
     let is_check_only = (include_lints / 2) % 2 != 0
-    let st: CompilerState = st_new(false)
+    let mut st: CompilerState = st_new(false)
     write_state_cell(st.check_only, flag(is_check_only))
     write_state_cell(st.structured_output, flag(!is_check_only || want_lints))
     write_state_cell(st.json_diagnostics, 1)
     write_state_cell(st.overlay_handle, overlay_handle)
     write_state_cell(st.snapshot_schema, 2)
     write_state_cell(st.emit_lints, flag(want_lints))
+    if include_lints == 5 || include_lints == 13 {
+        st.lint_package_unit = true
+        st.serial_perf = Some(serial_perf(true))
+    }
     if include_lints == 13 { write_state_cell(st.perf_lint_sites, ivec_new()) }
     // Backend snapshots use the same loader source identities as the compiled KIR.
     write_state_cell(st.emit_kir_locs, flag(include_kir_paths))
