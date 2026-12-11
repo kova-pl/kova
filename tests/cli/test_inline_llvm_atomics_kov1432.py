@@ -119,6 +119,21 @@ class InlineLLVMAtomics(unittest.TestCase):
         self.assertNotIn(b"__kovar_llvm_atomic_", binary)
         self.assertNotIn(b"__atomic_load_8", binary)
 
+    def test_runtime_min_max_use_signedness_of_operand(self):
+        for target, (pointer_bits, _) in TARGETS.items():
+            ir = self.run_kova("check", ROOT / "runtime/atomic.kova", "--emit-llvm", "--opt=0",
+                               f"--target={target}", bundled=False)
+            for width, bits in (("8", 8), ("16", 16), ("32", 32), ("64", 64), ("size", pointer_bits)):
+                for op in ("min", "max"):
+                    for sign, opcode in (("i", op), ("u", "u" + op)):
+                        name = f"atomic_fetch_{op}_{sign}{width}"
+                        with self.subTest(target=target, function=name):
+                            body = re.search(rf"^define [^\n]*@keel_fn_{name}\([^\n]*\n(.*?)\n}}", ir, re.M | re.S)
+                            self.assertIsNotNone(body, name)
+                            self.assertEqual(re.findall(r"atomicrmw (\w+)", body[1]), [opcode])
+                            self.assertRegex(body[1], rf", i{bits} [^\n]+ acq_rel, align {bits // 8}")
+                            self.assertNotIn("cmpxchg", body[1])
+
     def test_nine_compare_exchange_pairs_and_defaults(self):
         body = []
         for op in ("cmpxchg", "cmpxchg_weak"):
