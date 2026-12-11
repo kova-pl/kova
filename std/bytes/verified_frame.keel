@@ -110,7 +110,11 @@ impl ValidatedFrame {
 pub const EXT_CAPSULE_ACTIVE: i32 = 1
 pub const EXT_CAPSULE_RELEASED: i32 = 2
 
-// Single TCB wrapper for Arrow C Stream / sealed read-only mmap buffers (KOV-1138 / E0982).
+/// Linear release authorization for Arrow C Stream / sealed read-only mappings.
+/// This token does not own or release the external allocation. Its trusted owner
+/// must issue exactly one token per external resource lifetime, and release that
+/// resource only after release_once returns Ok(true). Uniqueness is per token;
+/// caller-supplied cookies are not globally registered or proof of ownership.
 @unique
 pub struct ExternalBufferCapsule {
     release_cookie: u64,
@@ -119,6 +123,10 @@ pub struct ExternalBufferCapsule {
 }
 
 impl ExternalBufferCapsule {
+    /// Validate immutable metadata and mint a release authorization. The caller
+    /// must own the resource's sole release authority and must not import its
+    /// cookie again for the same resource lifetime. No external buffer is mapped
+    /// or retained by this constructor.
     pub fn import_immutable(release_cookie: u64, byte_len: usize, is_writable_shared_mmap: bool) -> Result[ExternalBufferCapsule, FrameVerifyErr] {
         if is_writable_shared_mmap {
             return Err(FrameVerifyErr.MutableExternalMappingForbidden)
@@ -130,6 +138,8 @@ impl ExternalBufferCapsule {
         })
     }
 
+    /// Consume the token and report release permission; performs no FFI release.
+    /// Use this method when the transition result must be inspected.
     pub fn release_once(move self) -> Result[bool, FrameVerifyErr] {
         let ExternalBufferCapsule { state, .. } = move self
         if state != EXT_CAPSULE_ACTIVE {
@@ -138,7 +148,8 @@ impl ExternalBufferCapsule {
         return Ok(true)
     }
 
-    /// Discard the release token without issuing a release authorization.
+    /// Consume only the token, including with `defer token.destroy()`, without
+    /// authorizing or performing release. Use release_once for explicit approval.
     pub fn destroy(move self) -> void {
         let ExternalBufferCapsule { state: _state, .. } = move self
     }
