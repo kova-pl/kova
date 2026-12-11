@@ -16,6 +16,7 @@ import llvm_kir_types
 import llvm_kir_scan
 import llvm_kir_instr
 import hir
+import runtime_abi.{keel_eprintln}
 
 fn lkp_register_alias(p: LkpParser, c: LkpCursor) -> Result[void, String] {
     let name = try lkp_word(c, "")
@@ -670,11 +671,41 @@ fn lkp_frontend_type(p: LkpParser, name: String, location: LkpLocation) -> Resul
     return lkp_read_type(p, c)
 }
 
+fn lkp_frontend_branch(p: LkpParser, body: HirFrontendBody, index: i64, scope: LkpScope,
+                       location: LkpLocation) -> LkpOperand {
+    let expr = body.expressions.index_get(index)
+    if let HirFrontendValue.Block(start, count, tail, effect) = expr.value {
+        let cursor = Vec[i64].with_capacity(2)
+        cursor.push(start)
+        cursor.push(start + count)
+        let binding_base = scope.bindings.len()
+        let cleanup_base = scope.cleanups.len()
+        defer lkp_restore(scope, binding_base, cleanup_base)
+        let id = lkp_frontend_block(p, body, body.inline_blocks, cursor, location.kir_line, scope) catch { return LkpOperand { kind: "invalid" } }
+        let mut block = p.module.blocks.index_get(id)
+        if tail >= 0 {
+            let value = lkp_frontend_expr(p, body, tail, scope, location)
+            if effect {
+                let operands = Vec[LkpOperand].with_capacity(1)
+                operands.push(LkpOperand { kind: "expr", index: value })
+                block.instructions.push(p.module.instructions.len())
+                p.module.instructions.push(LkpInst {
+                    opcode: "expr", operands: operands, location: location, cleanups: Vec[i64].new(),
+                })
+            } else { block.tail = value }
+        }
+        let _set = p.module.blocks.set(id, block)
+        return LkpOperand { kind: "block", index: id }
+    }
+    return LkpOperand { kind: "expr", index: lkp_frontend_expr(p, body, index, scope, location) }
+}
+
 fn lkp_frontend_expr(p: LkpParser, body: HirFrontendBody, index: i64, scope: LkpScope,
                      location: LkpLocation) -> i64 {
     let expr = body.expressions.index_get(index)
     let mut ty = lkp_frontend_type(p, expr.type_name, location) catch { -1 }
     let operands = Vec[LkpOperand].with_capacity(3)
+    let cleanups = Vec[i64].new()
     let opcode = match expr.value {
         HirFrontendValue.Integer(bits) => {
             operands.push(LkpOperand { kind: "type", index: ty })
@@ -713,8 +744,8 @@ fn lkp_frontend_expr(p: LkpParser, body: HirFrontendBody, index: i64, scope: Lkp
         HirFrontendValue.If(test, then_value, else_value) => {
             operands.push(LkpOperand { kind: "type", index: ty })
             operands.push(LkpOperand { kind: "expr", index: lkp_frontend_expr(p, body, test, scope, location) })
-            operands.push(LkpOperand { kind: "expr", index: lkp_frontend_expr(p, body, then_value, scope, location) })
-            operands.push(LkpOperand { kind: "expr", index: lkp_frontend_expr(p, body, else_value, scope, location) })
+            operands.push(lkp_frontend_branch(p, body, then_value, scope, location))
+            operands.push(lkp_frontend_branch(p, body, else_value, scope, location))
             "ifexpr"
         },
         HirFrontendValue.Construct(op, name, variant, tag, start, count) => {
@@ -746,6 +777,63 @@ fn lkp_frontend_expr(p: LkpParser, body: HirFrontendBody, index: i64, scope: Lkp
             operands.push(LkpOperand { kind: "expr", index: lkp_frontend_expr(p, body, base, scope, location) })
             "SLICE_LEN"
         },
+        HirFrontendValue.Wrap(tag, payload, hook) => {
+            operands.push(LkpOperand { kind: "word", text: tag })
+            operands.push(LkpOperand { kind: "type", index: ty })
+            if payload >= 0 {
+                let value = lkp_frontend_expr(p, body, payload, scope, location)
+                operands.push(LkpOperand { kind: "expr", index: value })
+            }
+            if hook >= 0 {
+                let value = lkp_frontend_expr(p, body, hook, scope, location)
+                operands.push(LkpOperand { kind: "expr", index: value })
+            }
+            "wrap"
+        },
+        HirFrontendValue.Recover(op, subject, binding, error_type, handler) => {
+            let value = lkp_frontend_expr(p, body, subject, scope, location)
+            operands.push(LkpOperand { kind: "expr", index: value })
+            let binding_base = scope.bindings.len()
+            let cleanup_base = scope.cleanups.len()
+            defer lkp_restore(scope, binding_base, cleanup_base)
+            if op == "catch" {
+                let err = lkp_frontend_type(p, error_type, location) catch { -1 }
+                operands.push(LkpOperand { kind: "type", index: err })
+                operands.push(lkp_bind(p, scope, binding, err))
+            }
+            if handler >= 0 { operands.push(lkp_frontend_branch(p, body, handler, scope, location)) }
+            if op == "try" { lkp_exits(scope, 0, cleanups) }
+            op
+        },
+        HirFrontendValue.With(block) => {
+            operands.push(LkpOperand { kind: "type", index: ty })
+            operands.push(lkp_frontend_branch(p, body, block, scope, location))
+            "with_expr"
+        },
+        HirFrontendValue.Match(subject, start, count) => {
+            operands.push(LkpOperand { kind: "type", index: ty })
+            let selector = lkp_frontend_expr(p, body, subject, scope, location)
+            operands.push(LkpOperand { kind: "expr", index: selector })
+            for i in start..(start + count) {
+                let arm = body.match_arms.index_get(i)
+                let args = Vec[LkpOperand].with_capacity(4)
+                let defaulted = arm.pattern == "default"
+                if !defaulted {
+                    args.push(LkpOperand { kind: "word", text: arm.pattern })
+                    if arm.enum_name != "" { args.push(LkpOperand { kind: "word", text: arm.enum_name }) }
+                    args.push(LkpOperand { kind: "word", text: arm.tag_text })
+                }
+                args.push(lkp_frontend_branch(p, body, arm.branch, scope, location))
+                operands.push(LkpOperand { kind: "expr", index: p.module.instructions.len() })
+                p.module.instructions.push(LkpInst {
+                    opcode: if defaulted { "default" } else { "arm" },
+                    operands: args, location: location, cleanups: Vec[i64].new(),
+                    pattern: Some(LkpPattern { kind: arm.pattern, tag: arm.tag }),
+                })
+            }
+            "match_expr"
+        },
+        HirFrontendValue.Block(_, _, _, _) => { return -1 },
         HirFrontendValue.IndexLiteral(bits) => {
             operands.push(LkpOperand { kind: "word", integer_bits: Some(bits) })
             "int"
@@ -753,9 +841,94 @@ fn lkp_frontend_expr(p: LkpParser, body: HirFrontendBody, index: i64, scope: Lkp
     }
     let id = p.module.instructions.len()
     p.module.instructions.push(LkpInst {
-        opcode: opcode, operands: operands, type_id: ty, location: location, cleanups: Vec[i64].new(),
+        opcode: opcode, operands: operands, type_id: ty, location: location, cleanups: cleanups,
     })
     return id
+}
+
+fn lkp_frontend_block(p: LkpParser, body: HirFrontendBody, statements: Vec[HirFrontendStmt], cursor: Vec[i64], first: i64,
+                      scope: LkpScope) -> Result[i64, String] {
+    let id = lkp_new_block(p)
+    let block = p.module.blocks.index_get(id)
+    let cleanup_base = scope.cleanups.len()
+    let mut live = true
+    while cursor.index_get(0) < cursor.index_get(1) {
+        let i = cursor.index_get(0)
+        let stmt = statements.index_get(i)
+        if starts_with(stmt.opcode, "END") || stmt.opcode == "ELSE" { break }
+        let _next = cursor.set(0, i + 1)
+        let instruction = try lkp_frontend_stmt(p, body, statements, cursor, first, scope, stmt)
+        if live { block.instructions.push(instruction) }
+        if stmt.opcode == "RET" || stmt.opcode == "BREAK" || stmt.opcode == "CONTINUE" { live = false }
+    }
+    lkp_exits(scope, cleanup_base, block.cleanups)
+    return Ok(id)
+}
+
+fn lkp_frontend_end(statements: Vec[HirFrontendStmt], cursor: Vec[i64], opcode: String) -> Result[void, String] {
+    let i = cursor.index_get(0)
+    let row = statements.get(i) ?? { return Err("Typed HIR expected " + opcode) }
+    if row.opcode != opcode { return Err("Typed HIR expected " + opcode) }
+    let _next = cursor.set(0, i + 1)
+    return Ok(void)
+}
+
+fn lkp_frontend_stmt(p: LkpParser, body: HirFrontendBody, statements: Vec[HirFrontendStmt], cursor: Vec[i64], first: i64, scope: LkpScope,
+                     stmt: HirFrontendStmt) -> Result[i64, String] {
+    let location = lkp_location(p, scope, if stmt.line < 0 { first } else { first + stmt.line })
+    let operands = Vec[LkpOperand].with_capacity(4)
+    let opcode = stmt.opcode
+    let counted = opcode == "FOR"
+    if stmt.operator != "" && !counted { operands.push(LkpOperand { kind: "word", text: stmt.operator }) }
+    if stmt.place >= 0 {
+        let place = lkp_frontend_expr(p, body, stmt.place, scope, location)
+        operands.push(LkpOperand { kind: "expr", index: place })
+    }
+    if stmt.value >= 0 {
+        let value = lkp_frontend_expr(p, body, stmt.value, scope, location)
+        if opcode == "LET" {
+            let ty = try lkp_frontend_type(p, stmt.binding_type, location)
+            operands.push(LkpOperand { kind: "type", index: ty })
+            operands.push(LkpOperand { kind: "expr", index: value })
+            operands.push(lkp_bind(p, scope, stmt.binding, ty))
+        } else {
+            operands.push(LkpOperand { kind: "expr", index: value })
+        }
+    }
+    let cleanups = Vec[i64].new()
+    if opcode == "IF" {
+        let binding_base = scope.bindings.len()
+        let cleanup_base = scope.cleanups.len()
+        defer lkp_restore(scope, binding_base, cleanup_base)
+        lkp_block_arg(operands, try lkp_frontend_block(p, body, statements, cursor, first, scope))
+        lkp_restore(scope, binding_base, cleanup_base)
+        if let Some(next) = statements.get(cursor.index_get(0)) {
+            if next.opcode == "ELSE" {
+                try lkp_frontend_end(statements, cursor, "ELSE")
+                lkp_block_arg(operands, try lkp_frontend_block(p, body, statements, cursor, first, scope))
+            }
+        }
+        try lkp_frontend_end(statements, cursor, "ENDIF")
+    } else if opcode == "WHILE" || counted {
+        let binding_base = scope.bindings.len()
+        let cleanup_base = scope.cleanups.len()
+        defer lkp_restore(scope, binding_base, cleanup_base)
+        let mut loop = scope
+        loop.loop_base = cleanup_base
+        if counted {
+            operands.push(LkpOperand { kind: "word", text: stmt.operator })
+            operands.push(lkp_bind(p, loop, stmt.binding, lkp_primitive(p, "i64")))
+        }
+        lkp_block_arg(operands, try lkp_frontend_block(p, body, statements, cursor, first, loop))
+        try lkp_frontend_end(statements, cursor, if counted { "ENDFOR" } else { "ENDWHILE" })
+    } else if opcode == "RET" {
+        lkp_exits(scope, 0, cleanups)
+    } else if opcode == "BREAK" || opcode == "CONTINUE" {
+        lkp_exits(scope, scope.loop_base, cleanups)
+    }
+    let id = p.module.instructions.len()
+    p.module.instructions.push(LkpInst { opcode: opcode, operands: operands, location: location, cleanups: cleanups })
+    return Ok(id)
 }
 
 fn lkp_frontend_body(p: LkpParser, range: LkpBodyRange, body: HirFrontendBody) -> Result[LkpFunc, String] {
@@ -765,35 +938,13 @@ fn lkp_frontend_body(p: LkpParser, range: LkpBodyRange, body: HirFrontendBody) -
         let _binding = lkp_bind(p, scope, parameter.name, parameter.type_id)
     }
     let first = lkp_line(p, range.first).number + 1
+    let cursor = Vec[i64].with_capacity(2)
+    cursor.push(0)
+    cursor.push(body.statements.len())
     function.instruction_start = p.module.instructions.len()
-    let block = lkp_new_block(p)
-    let instructions = p.module.blocks.index_get(block).instructions
-    for stmt in body.statements {
-        let location = lkp_location(p, scope, first + stmt.line)
-        let operands = Vec[LkpOperand].with_capacity(3)
-        if stmt.operator != "" { operands.push(LkpOperand { kind: "word", text: stmt.operator }) }
-        if stmt.place >= 0 {
-            let place = lkp_frontend_expr(p, body, stmt.place, scope, location)
-            operands.push(LkpOperand { kind: "expr", index: place })
-        }
-        if stmt.value >= 0 {
-            let value = lkp_frontend_expr(p, body, stmt.value, scope, location)
-            if stmt.opcode == "LET" {
-                let ty = try lkp_frontend_type(p, stmt.binding_type, location)
-                operands.push(LkpOperand { kind: "type", index: ty })
-                operands.push(LkpOperand { kind: "expr", index: value })
-                operands.push(lkp_bind(p, scope, stmt.binding, ty))
-            } else {
-                operands.push(LkpOperand { kind: "expr", index: value })
-            }
-        }
-        instructions.push(p.module.instructions.len())
-        p.module.instructions.push(LkpInst {
-            opcode: stmt.opcode, operands: operands, location: location, cleanups: Vec[i64].new(),
-        })
-    }
-    function.body = block
+    function.body = try lkp_frontend_block(p, body, body.statements, cursor, first, scope)
     function.instruction_end = p.module.instructions.len()
+    if cursor.index_get(0) != cursor.index_get(1) { return Err("unbalanced Typed HIR body") }
     return Ok(function)
 }
 
@@ -816,6 +967,14 @@ impl LkpBodySource {
             }
         }
         return count
+    }
+
+    pub fn trace_frontend_bodies(self) {
+        for range in self.ranges {
+            if let Some(body) = lkp_frontend_body_for(self, range) {
+                if body.without_kir { unsafe { keel_eprintln("kova stage memory body: frontend_typed_hir_without_kir " + body.symbol) } }
+            }
+        }
     }
 
     pub fn visit(self, selected: Option[HashSet[String]],

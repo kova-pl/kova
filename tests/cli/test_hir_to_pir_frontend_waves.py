@@ -110,7 +110,97 @@ fn main() -> i64 {
         )
         env = dict(self.env, KEEL_FRONTEND_CACHE="0", KOVA_STAGE_MEM_TRACE="1")
         trace = self.command(self.compiler, "check", source, env=env, read=True)
-        self.assertIn("kova stage memory: frontend_typed_hir_without_kir ", trace)
+        self.assertIn("kova stage memory body: frontend_typed_hir_without_kir identity$i64$\n", trace)
+        self.assertIn("kova stage memory body: frontend_typed_hir_without_kir choose\n", trace)
+        self.command(self.compiler, "run", source)
+
+    def test_typed_loops_and_pattern_matching(self):
+        source = self.directory / "typed-control.kova"
+        source.write_text(
+            """package frontend_hir_control
+
+enum Reading { Empty, Count(i64) }
+
+fn main() -> i64 {
+    let mut sum = 0
+    let mut n = 3
+    while n > 0 {
+        n -= 1
+        if n == 1 { continue }
+        sum += n
+    }
+    for i in 0..4 {
+        if i == 3 { break }
+        sum += i
+    }
+    let offsets: [2]i64 = [1, 2]
+    for offset in offsets { sum += offset }
+    let extra = match Reading.Count(1) {
+        .Empty => 1,
+        .Count(_) => 2,
+    }
+    return match sum + extra {
+        10 => 0,
+        _ => 1,
+    }
+}
+""",
+            encoding="utf-8",
+        )
+        env = dict(self.env, KEEL_FRONTEND_CACHE="0", KOVA_STAGE_MEM_TRACE="1")
+        trace = self.command(self.compiler, "check", source, env=env, read=True)
+        self.assertIn("kova stage memory body: frontend_typed_hir_without_kir main\n", trace)
+        self.command(self.compiler, "run", source)
+
+    def test_pattern_matching_still_requires_exhaustiveness(self):
+        source = self.directory / "typed-match-missing.kova"
+        source.write_text(
+            """package frontend_hir_match_missing
+
+enum Reading { Empty, Count(i64) }
+
+fn main() -> i64 {
+    return match Reading.Count(1) { .Empty => 1 }
+}
+""",
+            encoding="utf-8",
+        )
+        with self.assertRaises(AssertionError) as error:
+            self.command(self.compiler, "check", source)
+        self.assertIn("non-exhaustive match", str(error.exception))
+
+    def test_typed_error_propagation_and_recovery(self):
+        source = self.directory / "typed-recovery.kova"
+        source.write_text(
+            """package frontend_hir_recovery
+
+enum Fault { Invalid }
+
+fn source(n: i64) -> Result[i64, Fault] {
+    if n < 0 { return Err(Fault.Invalid) }
+    return Ok(n)
+}
+
+fn propagate(n: i64) -> Result[i64, Fault] {
+    let value = source(n)?
+    return Ok(value + 1)
+}
+
+fn main() -> i64 {
+    let optional: Option[i64] = None
+    let base = optional ?? { 41 }
+    let good = propagate(base) catch { 0 }
+    let recovered = propagate(-1) catch { 23 }
+    return good + recovered - 65
+}
+""",
+            encoding="utf-8",
+        )
+        env = dict(self.env, KEEL_FRONTEND_CACHE="0", KOVA_STAGE_MEM_TRACE="1")
+        trace = self.command(self.compiler, "check", source, env=env, read=True)
+        self.assertIn("kova stage memory body: frontend_typed_hir_without_kir source\n", trace)
+        self.assertIn("kova stage memory body: frontend_typed_hir_without_kir propagate\n", trace)
+        self.assertIn("kova stage memory body: frontend_typed_hir_without_kir main\n", trace)
         self.command(self.compiler, "run", source)
 
     def assert_mixed_pir_diagnostic(self, name, text, code):

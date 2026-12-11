@@ -121,18 +121,142 @@ fn hir_frontend_if(st: CompilerState, rendered: String, ty: i64, cond: String, y
     return hir_frontend_record(st, rendered, ty, HirFrontendValue.If(test, then_value, else_value))
 }
 
+fn hir_frontend_wrap(st: CompilerState, rendered: String, ty: i64, tag: String, payload: String) -> String {
+    let Some(capture) = st.hir_frontend_capture else { return rendered }
+    let value = if payload == "" { -1 } else { hir_frontend_find(capture, payload) ?? { return rendered } }
+    return hir_frontend_record(st, rendered, ty, HirFrontendValue.Wrap(tag, value, -1))
+}
+
+fn hir_frontend_error_origin(st: CompilerState, rendered: String, ty: i64, original: String, call: String) -> String {
+    let Some(capture) = st.hir_frontend_capture else { return rendered }
+    let value = hir_frontend_find(capture, original) ?? { return rendered }
+    let hook = hir_frontend_find(capture, call) ?? { return rendered }
+    let (_, expr) = capture.expressions.index_get(value)
+    if let .Wrap(tag, payload, _) = expr.value {
+        return hir_frontend_record(st, rendered, ty, HirFrontendValue.Wrap(tag, payload, hook))
+    }
+    return rendered
+}
+
+fn hir_frontend_recover(st: CompilerState, rendered: String, ty: i64, op: String, subject: String,
+                        binding: String, error_type: i64, handler: String) -> String {
+    let Some(capture) = st.hir_frontend_capture else { return rendered }
+    let lhs = hir_frontend_find(capture, subject) ?? { return rendered }
+    let rhs = if handler == "" { -1 } else { hir_frontend_find(capture, handler) ?? { return rendered } }
+    let binding_type = if error_type < 0 { "" } else { ty_to_kir(st, error_type) }
+    return hir_frontend_record(st, rendered, ty, HirFrontendValue.Recover(op, lhs, binding, binding_type, rhs))
+}
+
+fn hir_frontend_scoped_expr(st: CompilerState, rendered: String, ty: i64, branch: String) -> String {
+    let Some(capture) = st.hir_frontend_capture else { return rendered }
+    let block = hir_frontend_find(capture, branch) ?? { return rendered }
+    return hir_frontend_record(st, rendered, ty, HirFrontendValue.With(block))
+}
+
+fn hir_frontend_match_pattern(st: CompilerState, group: PatternGroup, ty: i64,
+                              guarded: bool) -> Option[HirFrontendMatchArm] {
+    if guarded || ivec_len(group.nodes) != 1 || ivec_len(group.bindings) != 0 { return None }
+    let node = ivec_get(group.nodes, 0)
+    if node == 0 { return Some(HirFrontendMatchArm { pattern: "default" }) }
+    let kind = ivec_get(node, 0)
+    let key = coverage_label(node)
+    if kind == PATTERN_NODE_LITERAL && ty == TY_BOOL {
+        return Some(HirFrontendMatchArm { pattern: "bool", tag: if key == "true" { 1 } else { 0 },
+            tag_text: if key == "true" { "1" } else { "0" } })
+    }
+    if kind == PATTERN_NODE_LITERAL && ty == 0 {
+        let negative = str_starts_with(key, "-")
+        let bits = if negative { const_decimal_bits(str_slice(key, 1, str_len(key))) } else { const_decimal_bits(key) }
+        let tag = if negative && bits != -9223372036854775808 { -bits } else { bits }
+        return Some(HirFrontendMatchArm { pattern: "int", tag: tag, tag_text: key })
+    }
+    if kind == PATTERN_NODE_VARIANT && aggregate_kind(st, ty) == AGG_ENUM {
+        let children = ivec_get(node, 2)
+        for i in 0..ivec_len(children) {
+            if ivec_get(children, i) != 0 { return None }
+        }
+        let name = aggregate_name(st, ty)
+        let tag = lookup_member(st, ty, str_slice(key, str_len(name) + 1, str_len(key)))
+        if tag >= 0 { return Some(HirFrontendMatchArm { pattern: "variant", tag: tag, tag_text: i64_text(tag), enum_name: name }) }
+    }
+    return None
+}
+
+fn hir_frontend_match(st: CompilerState, rendered: String, ty: i64, subject: String, parts: i64,
+                      value_mode: bool, patterns: Vec[HirFrontendMatchArm]) -> String {
+    let Some(capture) = st.hir_frontend_capture else { return rendered }
+    let selector = hir_frontend_find(capture, subject) ?? { return rendered }
+    let first = capture.match_arms.len()
+    if patterns.is_empty() || first + patterns.len() > HIR_FRONTEND_CAPTURE_LIMIT { return rendered }
+    for i in 0..patterns.len() {
+        let arm = if value_mode { branch_at(parts, i) } else { effect_branch(parts, i) }
+        if hir_frontend_find(capture, arm).is_none() { return rendered }
+    }
+    for i in 0..patterns.len() {
+        let rendered_arm = if value_mode { branch_at(parts, i) } else { effect_branch(parts, i) }
+        let mut pattern = patterns.index_get(i)
+        pattern.branch = hir_frontend_find(capture, rendered_arm) ?? -1
+        capture.match_arms.push(pattern)
+    }
+    return hir_frontend_record(st, rendered, ty, HirFrontendValue.Match(selector, first, patterns.len()))
+}
+
 fn hir_frontend_statement(st: CompilerState, opcode: String, form: String, args: String,
                           binding: String, binding_type: String, operator: String, place: String, value: String) {
     emit_stmt(st, opcode, form, args)
+    if st.hir_frontend_capture.is_none() { return }
+    let rendered = if inline_statements(st) { " (" + form + args + ")" } else { "" }
+    hir_frontend_record_statement(st, opcode, binding, binding_type, operator, place, value, rendered)
+}
+
+fn hir_frontend_control(st: CompilerState, opcode: String, args: String, form: String,
+                        binding: String, flag: String, first: String, last: String) {
+    emit_control(st, opcode + args, form)
+    hir_frontend_record_statement(st, opcode, binding, "", flag, first, last, form)
+}
+
+fn hir_frontend_record_statement(st: CompilerState, opcode: String, binding: String, binding_type: String,
+                                 operator: String, place: String, value: String, rendered: String) {
     let Some(capture) = st.hir_frontend_capture else { return }
-    if inline_statements(st) || capture.statements.len() >= HIR_FRONTEND_CAPTURE_LIMIT { return }
-    let Some(lines) = st.kir_check_lines else { return }
+    let buffer = read_state_cell(st.kir_buf)
     let lhs = if place == "" { -1 } else { hir_frontend_find(capture, place) ?? { return } }
     let rhs = if value == "" { -1 } else { hir_frontend_find(capture, value) ?? { return } }
-    capture.statements.push(HirFrontendStmt {
+    let mut statement = HirFrontendStmt {
         opcode: opcode, binding: binding, binding_type: binding_type, operator: operator,
-        place: lhs, value: rhs, line: lines.len() - 1,
-    })
+        place: lhs, value: rhs, line: -1,
+    }
+    if inline_statements(st) {
+        if capture.inline_statements.len() < HIR_FRONTEND_CAPTURE_LIMIT {
+            capture.inline_statements.push(HirFrontendInlineStmt { buffer: buffer, rendered: rendered, statement: statement })
+        }
+    } else if buffer == 0 && capture.statements.len() < HIR_FRONTEND_CAPTURE_LIMIT {
+        let Some(lines) = st.kir_check_lines else { return }
+        statement.line = lines.len() - 1
+        capture.statements.push(statement)
+    }
+}
+
+fn hir_frontend_inline_block(st: CompilerState, buffer: i64, statements: String, tail: String, ty: i64) {
+    let Some(capture) = st.hir_frontend_capture else { return }
+    let value = if tail == "" { -1 } else { hir_frontend_find(capture, tail) ?? { return } }
+    let mut rendered = ""
+    let first = capture.inline_blocks.len()
+    for row in capture.inline_statements {
+        if row.buffer != buffer { continue }
+        if capture.inline_blocks.len() >= HIR_FRONTEND_CAPTURE_LIMIT { break }
+        rendered = rendered + row.rendered
+        capture.inline_blocks.push(row.statement)
+    }
+    if rendered != statements {
+        while capture.inline_blocks.len() > first { let _discarded = capture.inline_blocks.pop() }
+        return
+    }
+    let count = capture.inline_blocks.len() - first
+    let _branch = hir_frontend_record(st, kir_block(statements, tail), ty, HirFrontendValue.Block(first, count, value, false))
+    if tail != "" {
+        let effect = "(block" + statements + " (expr " + tail + "))"
+        let _effect = hir_frontend_record(st, effect, TY_VOID, HirFrontendValue.Block(first, count, value, true))
+    }
 }
 
 fn hir_frontend_finish(st: CompilerState, symbol: String, result_type: i64, first_line: i64) {
@@ -148,12 +272,6 @@ fn hir_frontend_finish(st: CompilerState, symbol: String, result_type: i64, firs
         covered += 1
     }
     if covered == 0 || covered != capture.statements.len() { return }
-    if result_type != TY_VOID && capture.statements.index_get(covered - 1).opcode != "RET" { return }
-    // The text plan prunes statements after a terminator.
-    for i in 0..(covered - 1) {
-        if capture.statements.index_get(i).opcode == "RET" { return }
-    }
-
     let expressions = Vec[HirFrontendExpr].with_capacity(capture.expressions.len())
     for (_, expr) in capture.expressions { expressions.push(expr) }
     let statements = Vec[HirFrontendStmt].with_capacity(covered)
@@ -166,6 +284,7 @@ fn hir_frontend_finish(st: CompilerState, symbol: String, result_type: i64, firs
     }
     bodies.push(HirFrontendBody {
         symbol: symbol, expressions: expressions, arguments: capture.arguments.clone(), statements: statements,
+        inline_blocks: capture.inline_blocks.clone(), match_arms: capture.match_arms.clone(),
         result_type: ty_to_kir(st, result_type), without_kir: st.omit_frontend_body_kir,
     })
 }
@@ -174,7 +293,19 @@ fn hir_frontend_begin() -> Option[HirFrontendCapture] {
     let Some(expressions) = Vec[(String, HirFrontendExpr)].try_owned_with_capacity(0) else { return None }
     let statements = Vec[HirFrontendStmt].try_owned_with_capacity(0) ?? { expressions.destroy(); return None }
     let arguments = Vec[HirFrontendArgument].try_owned_with_capacity(0) ?? { expressions.destroy(); statements.destroy(); return None }
-    return Some(HirFrontendCapture { expressions: expressions, arguments: arguments, statements: statements })
+    let blocks = Vec[HirFrontendStmt].try_owned_with_capacity(0) ?? {
+        expressions.destroy(); statements.destroy(); arguments.destroy(); return None
+    }
+    let inline = Vec[HirFrontendInlineStmt].try_owned_with_capacity(0) ?? {
+        expressions.destroy(); statements.destroy(); arguments.destroy(); blocks.destroy(); return None
+    }
+    let matches = Vec[HirFrontendMatchArm].try_owned_with_capacity(0) ?? {
+        expressions.destroy(); statements.destroy(); arguments.destroy(); blocks.destroy(); inline.destroy(); return None
+    }
+    return Some(HirFrontendCapture {
+        expressions: expressions, arguments: arguments, statements: statements,
+        inline_blocks: blocks, inline_statements: inline, match_arms: matches,
+    })
 }
 
 // Resolve semantic types from the parser's interned declarations. Reserve

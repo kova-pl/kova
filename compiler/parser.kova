@@ -226,7 +226,7 @@ fn parse_primary(st: CompilerState) -> String {
                 return "(void)"
             }
             set_last_ty(st, ty)
-            return "(wrap none " + ty_to_kir(st, ty) + ")"
+            return hir_frontend_wrap(st, "(wrap none " + ty_to_kir(st, ty) + ")", ty, "none", "")
         }
         if str_eq(name, "void") {
             set_last_ty(st, 3)
@@ -503,7 +503,7 @@ fn parse_constructor(st: CompilerState, pos: i64, name: String) -> String {
     set_last_ty(st, ty)
     let wrapped = "(wrap " + tag + " " + ty_to_kir(st, ty) + " " + payload + ")"
     if frame != 0 { record_island_value(st, wrapped, origin) }
-    return wrapped
+    return hir_frontend_wrap(st, wrapped, ty, tag, payload)
 }
 
 fn parse_operand(st: CompilerState, list: i64) {
@@ -3359,9 +3359,9 @@ fn parse_recovery(st: CompilerState, pos: i64, op: i64, lhs: String, ty: i64, mi
         if bytes >= 0 && handler_exits && tail == "" {
             return bytes_value_with_evidence(st, payload, value, bytes, placement_origin(st, ty, lhs))
         }
-        return value
+        return hir_frontend_recover(st, value, payload, "catch", lhs, binding, error_ty, handler)
     }
-    return "(orelse " + lhs + " " + handler + ")"
+    return hir_frontend_recover(st, "(orelse " + lhs + " " + handler + ")", payload, "orelse", lhs, "", -1, handler)
 }
 
 fn parse_expected(st: CompilerState, ty: i64) -> String {
@@ -3391,7 +3391,7 @@ fn parse_if(st: CompilerState, mode: i64) -> String {
     if mode != 0 {
         return parse_if_branches(st, cond, mode)
     }
-    emit_control(st, "IF " + cond, " (if " + cond + " (block")
+    hir_frontend_control(st, "IF", " " + cond, " (if " + cond + " (block", "", "", "", cond)
     let otherwise: i64 = flow_split(st, cond)
     let _then: String = parse_block(st, false)
     let then_flow: i64 = flow_current(st)
@@ -3399,7 +3399,7 @@ fn parse_if(st: CompilerState, mode: i64) -> String {
     let then_exits: bool = block_exits(st)
     let mut else_exits: bool = false
     if consume_kw(st, "else") {
-        emit_control(st, "ELSE", ") (block")
+        hir_frontend_control(st, "ELSE", "", ") (block", "", "", "", "")
         if at_kw(st, "if") {
             let _else_if: String = parse_if(st, 0)
         } else {
@@ -3408,7 +3408,7 @@ fn parse_if(st: CompilerState, mode: i64) -> String {
         else_exits = block_exits(st)
     }
     flow_join(st, then_flow)
-    emit_control(st, "ENDIF", "))")
+    hir_frontend_control(st, "ENDIF", "", "))", "", "", "", "")
     set_last_ty(st, 3)
     set_block_exit(st, (then_exits && else_exits) || (then_exits && str_eq(cond, "(bool 1)")) || (else_exits && str_eq(cond, "(bool 0)")))
     return ""
@@ -3639,14 +3639,15 @@ fn parse_for_stmt(st: CompilerState) {
     let loop: i64 = flow_enter_loop(st, head, exit)
     let binding: String = flow_reg_var(st, binding_pos, 0, 0)
     let header: String = binding + " " + svec_get(exprs, 0) + " " + svec_get(exprs, 1) + " " + inclusive
-    emit_control(st, "FOR " + header, " (for " + header + " (block")
+    hir_frontend_control(st, "FOR", " " + header, " (for " + header + " (block", binding, inclusive,
+        svec_get(exprs, 0), svec_get(exprs, 1))
     let depth: i64 = read_state_cell(st.loop_depth)
     write_state_cell(st.loop_depth, depth + 1)
     let _body: String = parse_block(st, false)
     flow_leave_loop(st, loop)
     write_state_cell(st.loop_depth, depth)
     restore_vars(st, base)
-    emit_control(st, "ENDFOR", "))")
+    hir_frontend_control(st, "ENDFOR", "", "))", "", "", "", "")
     emit_activation_loop_exit(st)
 }
 
@@ -3657,9 +3658,9 @@ fn parse_native_for(st: CompilerState, pos: i64, ty: i64, value: String, first: 
     let receiver: String = temporary_value(st, ty, value)
     let mut length: String = ""
     if aggregate_kind(st, ty) == 20 {
-        length = "(int " + i64_text(type_component(st, ty, 1)) + ")"
+        length = hir_frontend_index_literal(st, type_component(st, ty, 1))
     } else {
-        length = slice_expression(st, ty, "SLICE_LEN", " " + receiver)
+        length = hir_frontend_length(st, slice_expression(st, ty, "SLICE_LEN", " " + receiver), receiver)
     }
     let base: i64 = var_count(st)
     let head: i64 = flow_label(st)
@@ -3667,13 +3668,15 @@ fn parse_native_for(st: CompilerState, pos: i64, ty: i64, value: String, first: 
     let exit: i64 = flow_split(st, "")
     let loop: i64 = flow_enter_loop(st, head, exit)
     let index: String = new_temporary(st)
-    let header: String = index + " (int 0) " + length + " 0"
+    let start = hir_frontend_index_literal(st, 0)
+    let index_value = hir_frontend_record(st, "(var " + index + ")", 0, HirFrontendValue.Binding(index))
+    let header: String = index + " " + start + " " + length + " 0"
     let depth: i64 = read_state_cell(st.loop_depth)
     write_state_cell(st.loop_depth, depth + 1)
-    emit_control(st, "FOR " + header, " (for " + header + " (block")
-    let item: String = native_index_item(st, pos, ty, receiver, "(var " + index + ")")
+    hir_frontend_control(st, "FOR", " " + header, " (for " + header + " (block", index, "0", start, length)
+    let item: String = native_index_item(st, pos, ty, receiver, index_value)
     if second >= 0 {
-        emit_loop_binding(st, first, 0, "(var " + index + ")")
+        emit_loop_binding(st, first, 0, index_value)
         emit_loop_binding(st, second, element, item)
     } else {
         emit_loop_binding(st, first, element, item)
@@ -3683,7 +3686,7 @@ fn parse_native_for(st: CompilerState, pos: i64, ty: i64, value: String, first: 
     flow_leave_loop(st, loop)
     write_state_cell(st.loop_depth, depth)
     restore_vars(st, base)
-    emit_control(st, "ENDFOR", "))")
+    hir_frontend_control(st, "ENDFOR", "", "))", "", "", "", "")
     emit_activation_loop_exit(st)
 }
 
@@ -4194,12 +4197,12 @@ fn parse_annotated_stmt(st: CompilerState, allow_tail: bool) -> String {
         let exit: i64 = flow_split(st, cond)
         let loop: i64 = flow_enter_loop(st, head, exit)
         if str_eq(prelude, "") {
-            emit_control(st, "WHILE " + cond, " (while " + cond + " (block")
+            hir_frontend_control(st, "WHILE", " " + cond, " (while " + cond + " (block", "", "", "", cond)
         } else {
             emit_control(st, "WHILE (bool 1)", " (while (bool 1) (block")
             emit_statements(st, prelude)
             emit_control(st, "IF (un ! " + cond + ")", " (if (un ! " + cond + ") (block")
-            emit_stmt(st, "BREAK", "break", "")
+            hir_frontend_statement(st, "BREAK", "break", "", "", "", "", "", "")
             emit_control(st, "ENDIF", "))")
         }
         let depth: i64 = read_state_cell(st.loop_depth)
@@ -4210,7 +4213,7 @@ fn parse_annotated_stmt(st: CompilerState, allow_tail: bool) -> String {
         }
         flow_leave_loop(st, loop)
         write_state_cell(st.loop_depth, depth)
-        emit_control(st, "ENDWHILE", "))")
+        hir_frontend_control(st, "ENDWHILE", "", "))", "", "", "", "")
         emit_activation_loop_exit(st)
         set_block_exit(st, false)
         return ""
@@ -4242,10 +4245,10 @@ fn parse_annotated_stmt(st: CompilerState, allow_tail: bool) -> String {
         }
         if str_eq(keyword, "break") {
             flow_loop_jump(st, true)
-            emit_stmt(st, "BREAK", "break", "")
+            hir_frontend_statement(st, "BREAK", "break", "", "", "", "", "", "")
         } else {
             flow_loop_jump(st, false)
-            emit_stmt(st, "CONTINUE", "continue", "")
+            hir_frontend_statement(st, "CONTINUE", "continue", "", "", "", "", "", "")
         }
         flow_select(st, -1)
         set_block_exit(st, true)
@@ -4515,7 +4518,9 @@ fn parse_typed_branch(st: CompilerState, parts: i64, expected: i64, min_prec: i6
     } else {
         tail = resolve_numeric(st, parse_binary(st, min_prec), expected)
     }
+    let buffer = read_state_cell(st.kir_buf)
     let body: String = end_capture(st, previous)
+    hir_frontend_inline_block(st, buffer, body, tail, get_last_ty(st))
     write_state_cell(st.inline_mode, mode)
     write_state_cell(st.expected_expr_ty, old_expected)
     add_operand(parts, tail, body, get_last_ty(st))
@@ -4529,7 +4534,9 @@ fn parse_block_expr(st: CompilerState) -> String {
     if str_eq(body, "") && !str_eq(tail, "") {
         return tail
     }
-    return "(with_expr " + ty_to_kir(st, get_last_ty(st)) + " (mem none) " + kir_block(body, tail) + ")"
+    let block = kir_block(body, tail)
+    let ty = get_last_ty(st)
+    return hir_frontend_scoped_expr(st, "(with_expr " + ty_to_kir(st, ty) + " (mem none) " + block + ")", ty, block)
 }
 
 fn parse_manager_context(st: CompilerState) -> String {
@@ -4848,7 +4855,9 @@ fn parse_if_pattern_branches(st: CompilerState, cond: String, mode: i64, binding
             write_state_cell(st.expected_expr_ty, else_expected)
             let previous: i64 = begin_capture(st)
             let tail: String = parse_if(st, mode)
+            let buffer = read_state_cell(st.kir_buf)
             let body: String = end_capture(st, previous)
+            hir_frontend_inline_block(st, buffer, body, tail, get_last_ty(st))
             write_state_cell(st.expected_expr_ty, outer_expected)
             write_state_cell(st.inline_mode, old_mode)
             add_operand(arms, tail, body, get_last_ty(st))
@@ -4868,7 +4877,7 @@ fn parse_if_pattern_branches(st: CompilerState, cond: String, mode: i64, binding
     let value_mode: bool = mode == 1 || (mode == 2 && has_else && uses_branch_value(st))
     let mut ty: i64 = 3
     let mut yes: String = ""
-    let mut no: String = "(block)"
+    let mut no = hir_frontend_record(st, "(block)", TY_VOID, HirFrontendValue.Block(0, 0, -1, false))
     if value_mode {
         let expected: i64 = read_state_cell(st.expected_expr_ty)
         if aggregate_kind(st, expected) == 8 {
@@ -4907,15 +4916,16 @@ fn parse_if_pattern_branches(st: CompilerState, cond: String, mode: i64, binding
             no = effect_branch(arms, 1)
         }
     }
-    let value: String = "(ifexpr " + ty_to_kir(st, ty) + " " + cond + " " + yes + " " + no + ")"
+    let rendered = "(ifexpr " + ty_to_kir(st, ty) + " " + cond + " " + yes + " " + no + ")"
+    let value = hir_frontend_if(st, rendered, ty, cond, yes, no)
     let else_exits: bool = has_else && block_exits(st)
     set_block_exit(st, (then_exits && else_exits) || (then_exits && str_eq(cond, "(bool 1)")) || (else_exits && str_eq(cond, "(bool 0)")))
     set_last_ty(st, ty)
     if mode == 0 || (mode == 2 && ty == 3) {
-        emit_stmt(st, "EXPR", "expr", " " + value)
+        hir_frontend_statement(st, "EXPR", "expr", " " + value, "", "", "", "", value)
         return ""
     }
-    return hir_frontend_if(st, value, ty, cond, yes, no)
+    return value
 }
 
 fn parse_match(st: CompilerState, mode: i64) -> String {
@@ -4944,6 +4954,8 @@ fn parse_match(st: CompilerState, mode: i64) -> String {
     let routes: i64 = ivec_new()
     let arm_positions: i64 = ivec_new()
     let arms: i64 = operand_list()
+    let mut typed = st.hir_frontend_capture.is_some()
+    let patterns = Vec[HirFrontendMatchArm].new()
     let match_flow: i64 = flow_match_start(st, scrutinee)
     let mut missing: String = pattern_missing(st, coverage, ty)
     let mut arms_exit: bool = true
@@ -4961,6 +4973,11 @@ fn parse_match(st: CompilerState, mode: i64) -> String {
         }
 
         let guarded: bool = consume_kw(st, "if")
+        if typed && patterns.len() == HIR_FRONTEND_CAPTURE_LIMIT { typed = false }
+        if typed {
+            if let Some(pattern) = hir_frontend_match_pattern(st, group, ty, guarded) { patterns.push(pattern) }
+            else { typed = false }
+        }
         let mut binding_index = 0
         while view != HIR_REF_NONE && view != HIR_REF_MUT && binding_index < ivec_len(group.bindings) {
             let binding = ivec_get(group.bindings, binding_index)
@@ -5075,11 +5092,13 @@ fn parse_match(st: CompilerState, mode: i64) -> String {
         }
         i += 1
     }
-    let value: String = lower_pattern_match(plans, arms, ty_to_kir(st, result_ty), value_mode)
+    let rendered = lower_pattern_match(plans, arms, ty_to_kir(st, result_ty), value_mode)
+    let value = if typed && exhaustive { hir_frontend_match(st, rendered, result_ty, subject, arms, value_mode, patterns) }
+        else { rendered }
     set_last_ty(st, result_ty)
     set_block_exit(st, exhaustive && arms_exit)
     if mode == 2 && block_exits(st) && !inferred {
-        emit_stmt(st, "EXPR", "expr", " " + value)
+        hir_frontend_statement(st, "EXPR", "expr", " " + value, "", "", "", "", value)
         return ""
     }
     return value
@@ -5310,9 +5329,15 @@ fn emit_declaration(mut st: CompilerState, declaration: i64, cgu_bodies: BmetaBo
             let expressions = capture.expressions
             let arguments = capture.arguments
             let statements = capture.statements
+            let inline = capture.inline_statements
+            let blocks = capture.inline_blocks
+            let matches = capture.match_arms
             expressions.destroy()
             arguments.destroy()
             statements.destroy()
+            inline.destroy()
+            blocks.destroy()
+            matches.destroy()
             st.hir_frontend_capture = None
         }
         if captured_body {
