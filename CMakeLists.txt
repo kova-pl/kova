@@ -231,18 +231,19 @@ find_package(Python3 REQUIRED COMPONENTS Interpreter)
 set(_kova_seed_manifest "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/SEED_MANIFEST.txt")
 set(_kova_seed_fetcher "${CMAKE_CURRENT_SOURCE_DIR}/scripts/fetch_bootstrap_seeds.py")
 set(_kova_seed_default "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/stage1_seed.bc")
-set(_kova_seed_install_dir "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap")
-if(KEEL_BOOTSTRAP_SEED STREQUAL _kova_seed_default AND KEEL_BOOTSTRAP_FROM_SEED AND NOT KEEL_PREBUILT_STAGE1_COMPILER)
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_kova_seed_manifest}" "${_kova_seed_fetcher}")
-    execute_process(COMMAND "${Python3_EXECUTABLE}" "${_kova_seed_fetcher}" --manifest "${_kova_seed_manifest}"
-        RESULT_VARIABLE _kova_seed_result OUTPUT_VARIABLE _kova_seed_install_dir
-        ERROR_VARIABLE _kova_seed_error OUTPUT_STRIP_TRAILING_WHITESPACE)
-    if(NOT _kova_seed_result STREQUAL "0")
-        message(FATAL_ERROR "Bootstrap seed resolution failed: ${_kova_seed_error}")
-    endif()
-    # Do not overwrite the user-facing cache entry: a subsequent configure must
-    # re-resolve and re-verify the manifest and the selected environment.
-    set(KEEL_BOOTSTRAP_SEED "${_kova_seed_install_dir}/stage1_seed.bc")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_kova_seed_manifest}" "${_kova_seed_fetcher}")
+execute_process(COMMAND "${Python3_EXECUTABLE}" "${_kova_seed_fetcher}"
+    --manifest "${_kova_seed_manifest}" --format json
+    RESULT_VARIABLE _kova_seed_result OUTPUT_VARIABLE _kova_seed_paths
+    ERROR_VARIABLE _kova_seed_error OUTPUT_STRIP_TRAILING_WHITESPACE)
+if(NOT _kova_seed_result STREQUAL "0")
+    message(FATAL_ERROR "Bootstrap seed resolution failed: ${_kova_seed_error}")
+endif()
+string(JSON _kova_seed_bitcode GET "${_kova_seed_paths}" bitcode)
+string(JSON _kova_seed_kir GET "${_kova_seed_paths}" kir)
+if(KEEL_BOOTSTRAP_SEED STREQUAL _kova_seed_default)
+    # Keep the cache entry unchanged so subsequent configurations re-resolve it.
+    set(KEEL_BOOTSTRAP_SEED "${_kova_seed_bitcode}")
 endif()
 include(cmake/KeelToolchainCache.cmake)
 
@@ -1950,17 +1951,21 @@ if(KEEL_BOOTSTRAP_FROM_SEED)
         set(_keel_stage1_debug_opt --opt=2)
     endif()
     set(_keel_seed_obj "${_keel_seed_dir}/seed.o")
+    set(_keel_verified_seed "${_keel_seed_dir}/verified-seed.bc")
     add_custom_command(
         OUTPUT "${_keel_seed_exe}"
         BYPRODUCTS "${_keel_seed_obj}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_seed_dir}"
-        COMMAND "$<TARGET_FILE:kova-seed-boot>" "${KEEL_BOOTSTRAP_SEED}" "${_keel_seed_exe}" "${_keel_seed_obj}"
+        COMMAND "${Python3_EXECUTABLE}" "${_kova_seed_fetcher}" --manifest "${_kova_seed_manifest}"
+                --verify-file "${KEEL_BOOTSTRAP_SEED}" --output "${_keel_verified_seed}"
+        COMMAND "$<TARGET_FILE:kova-seed-boot>" "${_keel_verified_seed}" "${_keel_seed_exe}" "${_keel_seed_obj}"
                 --opt=0 --
                 ${_keel_seed_link_before} "${_keel_seed_obj}" $<TARGET_OBJECTS:keel_seed_wait_stubs>
                 "${_keel_seed_context_lib}"
                 "@${_keel_bootstrap_link_rsp}" "${_keel_seed_link_after}"
         DEPENDS kova-seed-boot "${_keel_seed_context_lib}" $<TARGET_OBJECTS:keel_seed_wait_stubs>
-                "${KEEL_BOOTSTRAP_SEED}" "${_keel_bootstrap_link_rsp}" ${_keel_seed_dll}
+                "${KEEL_BOOTSTRAP_SEED}" "${_kova_seed_manifest}" "${_kova_seed_fetcher}"
+                "${_keel_bootstrap_link_rsp}" ${_keel_seed_dll}
         COMMAND_EXPAND_LISTS
         VERBATIM
         COMMENT "Materializing Stage-1 from portable LLVM bitcode"
@@ -2448,7 +2453,7 @@ install(DIRECTORY core/ DESTINATION core FILES_MATCHING PATTERN "*.kova")
 install(DIRECTORY x/ DESTINATION x FILES_MATCHING PATTERN "*.kova")
 install(DIRECTORY runtime/ DESTINATION runtime FILES_MATCHING PATTERN "*.kova" PATTERN "*.def")
 install(DIRECTORY runtime/abi/include/keel/runtime DESTINATION include/keel)
-install(FILES "${_kova_seed_install_dir}/stage1_seed.bc" "${_kova_seed_install_dir}/stage1_seed.kir"
+install(FILES "${_kova_seed_bitcode}" "${_kova_seed_kir}"
     "${_kova_seed_manifest}" DESTINATION bootstrap)
 
 # Several test fixtures use the native SDK's C++ compiler.
