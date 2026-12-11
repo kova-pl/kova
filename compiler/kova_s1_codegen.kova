@@ -185,6 +185,9 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
                  cache_open: i64, patch_diagnostics: i64, check_result_only: bool,
                  todos: Option[Vec[TestTodoCase]]) -> String {
     let mut st: CompilerState = st_new_with_todos(testing, todos)
+    st.std_sdk = host_std_sdk_open(opts.std_sdk)
+    if st.std_sdk.is_some() { st.std_sdk_entries = Some(Vec[HpbStdSdkEntry].new()) }
+    defer { if let Some(entries) = st.std_sdk_entries { entries.destroy() } }
     if opts.warn_serial_suspend { st.serial_perf = Some(serial_perf()) }
     st.check_diagnostics = opts.check_diagnostics
     st.frontend = opts.frontend
@@ -522,6 +525,12 @@ fn compile_target_with_backend(command: String, mut opts: CliOptions, project: i
     let input: String = unsafe { host_project_input(project, index) }
     let testing: bool = str_eq(command, "test")
     let library_output: i64 = unsafe { host_project_library_output(project) }
+    if command == "build" && library_output != 1 && !opts.emit_obj && !opts.self_link &&
+        opts.wasm_chunks == "single" && !opts.wasm_trace && opts.coro_mode == "auto" &&
+        opts.backend == "llvm" && opts.probe == "" && buf_as_str(opts.definitions) == "" {
+        let libc = if opts.libc_mode == "" && (opts.shared || library_output == 2) { "gnu" } else { opts.libc_mode }
+        opts.std_sdk = host_std_sdk_directory(opts.target, libc)
+    }
     let release_cgus = command == "build" && (opts.opt_level == 2 || opts.opt_level == 3) &&
         !wasm_target(opts.target) && library_output == 0 && !opts.shared && !opts.self_link && !opts.emit_obj &&
         !opts.emit_llvm && !opts.dump_ir && opts.graph == "" && opts.object_path == ""
@@ -554,7 +563,7 @@ fn compile_target_with_backend(command: String, mut opts: CliOptions, project: i
         return stage1_check_target(input, project, opts, timings)
     }
     let mut cache_open: i64 = 0
-    if !standard_input_path(input) && frontend_cache_eligible(command, opts) {
+    if opts.std_sdk == "" && !standard_input_path(input) && frontend_cache_eligible(command, opts) {
         let key = frontend_cache_options_key(command, opts, project, input)
         cache_open = if opts.depfile_path == "" { host_frontend_begin(opts.frontend, project, key) }
             else { host_frontend_begin_exact(opts.frontend, project, key) }
@@ -660,9 +669,13 @@ fn compile_target_with_backend(command: String, mut opts: CliOptions, project: i
     let mut libraries: String = buf_as_str(opts.libraries)
     if !wasm_target(opts.target) {
         let status: i64 = unsafe { host_prepare_native_link(project, index, opts.target,
-            flag(testing), libraries, opts.global_cache_dir, flag(archive), shared, release_cgus) }
+            flag(testing), libraries, opts.global_cache_dir, flag(archive), shared, release_cgus, opts.std_sdk) }
         if status != 0 { return status }
         libraries = unsafe { host_native_link_args(project) }
+    } else if opts.std_sdk != "" {
+        let archives = host_std_sdk_archives(project, opts.std_sdk)
+        defer archives.destroy()
+        for path in archives { libraries = libraries + "\n" + path + "\n" }
     }
     if !str_eq(opts.probe, "") {
         if opts.sanitize_mem { unsafe { keel_rt_set_env("KEEL_SANITIZE_MEM", "1") } }

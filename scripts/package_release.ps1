@@ -91,6 +91,7 @@ try {
             Copy-Item -LiteralPath $assetPath -Destination $package -Recurse
         }
     }
+    Copy-Item -LiteralPath (Join-Path $build 'index') -Destination (Join-Path $package 'index') -Recurse
     $include = Join-Path $package 'include'
     New-Item -ItemType Directory -Force -Path $include | Out-Null
     Copy-Item -LiteralPath (Join-Path $root 'runtime/abi/include/keel') -Destination $include -Recurse

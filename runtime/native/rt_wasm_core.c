@@ -547,7 +547,7 @@ KEEL_WASM_ABI void keel_sync_resource_unlock(uintptr_t source) { (void)source; }
 #if defined(KEEL_WASM_MINIMAL)
 #define KEEL_TASK_ENVELOPE_BYTES 0u
 #else
-#include "../obs/task_envelope.h"
+#include "task_envelope.h"
 #endif
 
 #if defined(KEEL_WASM_MINIMAL)
@@ -563,7 +563,7 @@ KEEL_WASM_ABI bool keel_obs_task_trace_set(uint64_t trace_hi, uint64_t trace_lo,
 #endif
 
 #if defined(__wasm__)
-#include "../obs/log_export.h"
+#include "log_export.h"
 
 /* Freestanding Wasm has no output stream. Link the bounded mailbox only when
  * the application submits or polls logs. Host adapters can call an

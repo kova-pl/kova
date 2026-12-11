@@ -48,8 +48,8 @@ class TestWave1ToWave3Kov1314To1327(unittest.TestCase):
 
     def test_wave2_kov_1314_1315_1318_1319_runtime_and_std_obs(self) -> None:
         obs_stub = (ROOT / "runtime/native/rt_obs_stub.c").read_text()
-        flight_recorder = (ROOT / "runtime/obs/flight_recorder.inc").read_text()
-        flight_watchdog = (ROOT / "runtime/obs/flight_watchdog.inc").read_text()
+        flight_recorder = (ROOT / "runtime/native/flight_recorder.inc").read_text()
+        flight_watchdog = (ROOT / "runtime/native/flight_watchdog.inc").read_text()
         rt_core = (ROOT / "runtime/native/rt_core.c").read_text()
         rt_sl = (ROOT / "runtime/native/rt_stackless.c").read_text()
         host_sampler = (ROOT / "runtime/obs/host_sampler_linux.kova").read_text()
@@ -60,7 +60,7 @@ class TestWave1ToWave3Kov1314To1327(unittest.TestCase):
         std_obs = (ROOT / "std/obs/obs.kova").read_text()
 
         # KOV-1314
-        self.assertIn('#include "../obs/flight_recorder.inc"', obs_stub)
+        self.assertIn('#include "flight_recorder.inc"', obs_stub)
         self.assertIn("posix_fallocate", flight_recorder)
         self.assertIn("KEEL_OBS_RECOVERY_RUNNING_SNAPSHOT", flight_recorder)
         self.assertIn("keel_obs_shm_oob_read_ro", flight_recorder)

@@ -263,10 +263,16 @@ KEEL_WASM_ABI void keel_copy_bytes(void* dst, const void* src, size_t len) {
     if (len) memcpy(dst, src, len);
 }
 
-KEEL_WASM_ABI void keel_str_value_copy(keel_str_t* out, const uint8_t* data, size_t len, uint32_t require_backing) {
+KEEL_WASM_ABI bool keel_str_value_try_copy(keel_str_t* out, const uint8_t* data, size_t len, uint32_t require_backing) {
     bool ok;
     *out = copy_text(data, len, keel_mem_scoped_arena(), &ok, require_backing);
-    if (!ok) keel_trap(KEEL_RT_TRAP_TEXT("string allocation failed"));
+    return ok;
+}
+
+KEEL_WASM_ABI void keel_str_value_copy(keel_str_t* out, const uint8_t* data, size_t len, uint32_t require_backing) {
+    if (!keel_str_value_try_copy(out, data, len, require_backing)) {
+        keel_trap(KEEL_RT_TRAP_TEXT("string allocation failed"));
+    }
 }
 
 KEEL_WASM_ABI void keel_str_value_concat(keel_str_t* out, const keel_str_t* a, const keel_str_t* b) {
@@ -292,6 +298,14 @@ KEEL_WASM_ABI void keel_str_value_concat(keel_str_t* out, const keel_str_t* a, c
 
 KEEL_WASM_ABI void keel_str_value_evacuate(keel_str_t* out, const keel_str_t* s) {
     *out = keel_str_evacuate(*s, keel_mem_scoped_arena());
+}
+
+KEEL_WASM_ABI int64_t keel_str_value_byte_len(const keel_str_t* s) {
+    return (int64_t)text_length(s);
+}
+
+KEEL_WASM_ABI int64_t keel_str_value_byte_at(const keel_str_t* s, int64_t index) {
+    return keel_str_byte_at_known((const char*)keel_str_data(s), keel_str_value_byte_len(s), index);
 }
 
 KEEL_WASM_ABI void keel_str_value_slice_bytes(keel_str_t* out, const keel_str_t* s, int64_t start, int64_t end) {

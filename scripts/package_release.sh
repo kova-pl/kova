@@ -115,6 +115,7 @@ elif [[ "${KOVA_SKIP_SYSROOT_STUBS:-0}" != "1" ]] && { [[ "$target" == macos-arm
     python3 "$root/scripts/build_sysroot_stubs.py" --output-dir "$package/lib/sysroot" --target "$target"
 fi
 cp -R "$root/core" "$root/std" "$root/x" "$package/"
+cp -R "$build/index" "$package/index"
 mkdir -p "$package/include"
 cp -R "$root/runtime/abi/include/keel" "$package/include/"
 for asset in README.md LICENSE LICENSE-APACHE LICENSE-MIT; do

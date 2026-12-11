@@ -1,6 +1,6 @@
 // POSIX: link against the native keel_rt and kova_rt_core archives.
 #define _POSIX_C_SOURCE 200809L
-#include "../log_export.h"
+#include "../../native/log_export.h"
 
 #include <assert.h>
 #include <stdio.h>

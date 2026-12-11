@@ -11,6 +11,9 @@ import dir_frame
 import dir_ops
 import rax_cache
 import dwarf5_x86_64
+import pir_ingest
+import stage1.pir.lkp_to_pir.{lkp_to_pir}
+import stage1.pir.pir_model.{PirModule}
 import stage1.llvm_kir_parse.{
     LkpBlock, LkpField, LkpFunc, LkpGlobal, LkpInst, LkpLocation, LkpModule,
     LkpOperand, LkpPattern, LkpSignature, lkp_free_module, lkp_parse_kir,
@@ -26,6 +29,7 @@ import stage1.opt.elf64_direct_writer.{
 import std.bytes.{ByteBuffer}
 import std.collections.{HashMap, Vec}
 import std.text.{byte_at, byte_len, byte_slice, starts_with}
+import std.fmt.{fmt_i64}
 
 pub const DIRECT_X86_64_LINUX: String = "x86_64-unknown-linux-gnu"
 pub const DIRECT_X86_64_WINDOWS: String = "x86_64-pc-windows-msvc"
@@ -327,6 +331,34 @@ fn dx_lower_match_common(
     return Ok(dst)
 }
 
+fn dx_lower_text_call(ctx: DxLowerCtx, symbol: String, inst: LkpInst) -> Result[DxSlot, String] {
+    let args = inst.operands
+    let input = try dx_lower_expr(ctx, args.index_get(1).index)
+    let output = try dx_temp_slot(ctx.module, ctx.frame, inst.type_id)
+    let abi = ctx.frame.abi
+    dx_require_extern(ctx.frame, symbol)
+    if symbol == "keel_str_value_slice_bytes" {
+        let start = try dx_lower_expr(ctx, args.index_get(2).index)
+        let end = try dx_lower_expr(ctx, args.index_get(3).index)
+        dx_load_gpr_cached(ctx.module, ctx.enc, ctx.cache, start, dx_abi_arg_gpr(abi, 2))
+        dx_load_gpr_cached(ctx.module, ctx.enc, ctx.cache, end, dx_abi_arg_gpr(abi, 3))
+        dx_cache_invalidate_all(ctx.cache)
+        x64_lea_mem(ctx.enc, dx_abi_arg_gpr(abi, 0), RBP, output.rbp_off)
+        x64_lea_mem(ctx.enc, dx_abi_arg_gpr(abi, 1), RBP, input.rbp_off)
+        x64_call_symbol(ctx.enc, symbol)
+        return Ok(output)
+    }
+    if symbol == "keel_str_value_byte_at" {
+        let index = try dx_lower_expr(ctx, args.index_get(2).index)
+        dx_load_gpr_cached(ctx.module, ctx.enc, ctx.cache, index, dx_abi_arg_gpr(abi, 1))
+    }
+    dx_cache_invalidate_all(ctx.cache)
+    x64_lea_mem(ctx.enc, dx_abi_arg_gpr(abi, 0), RBP, input.rbp_off)
+    x64_call_symbol(ctx.enc, symbol)
+    dx_store_gpr_cached(ctx.module, ctx.enc, ctx.cache, output, RAX)
+    return Ok(output)
+}
+
 fn dx_lower_runtime_call(ctx: DxLowerCtx, name: String, inst: LkpInst) -> Result[DxSlot, String] {
     if name == "__keel_likely" || name == "__keel_unlikely" {
         return dx_lower_expr(ctx, inst.operands.index_get(1).index)
@@ -547,6 +579,9 @@ fn dx_lower_expr(ctx: DxLowerCtx, expr_id: i64) -> Result[DxSlot, String] {
     }
     if op == "call" {
         let name = args.index_get(0).text
+        if name == "keel_str_byte_len" { return dx_lower_text_call(ctx, "keel_str_value_byte_len", inst) }
+        if name == "keel_str_byte_at" { return dx_lower_text_call(ctx, "keel_str_value_byte_at", inst) }
+        if name == "keel_str_slice_cstr" { return dx_lower_text_call(ctx, "keel_str_value_slice_bytes", inst) }
         let Some(fn_idx) = ctx.fn_by_name.get(name) else {
             return dx_lower_runtime_call(ctx, name, inst)
         }
@@ -1662,21 +1697,8 @@ fn dx_emit_c_main_entry(
     return Ok(void)
 }
 
-pub fn direct_x86_64_object_for_target_with_stats(
-    kir: String,
-    input: String,
-    target: String,
-    out_hits: Option[Vec[i64]],
-) -> Result[ByteBuffer, String] {
-    let abi = try dx_target_abi_for(target)
-    let module = lkp_parse_kir(kir) catch message {
-        return Err("cannot deserialize KIR for direct_x86_64: " + message)
-    }
-    defer lkp_free_module(module)
-    if module.version != 2 {
-        return Err("direct_x86_64 requires KIR 2")
-    }
-
+fn dx_emit_module(module: LkpModule, input: String, abi: DxTargetAbi,
+    out_hits: Option[Vec[i64]]) -> Result[ByteBuffer, String] {
     let vtables_by_pair = HashMap[String, String].new()
     defer vtables_by_pair.destroy()
 
@@ -1935,10 +1957,6 @@ pub fn direct_x86_64_object_for_target_with_stats(
         try x64_resolve_fixups(enc)
     }
 
-    if let Some(stats_vec) = out_hits {
-        stats_vec.push(total_cache_hits)
-    }
-
     let extras = Vec[ElfExtraSection].new()
     defer {
         let mut ei: i64 = 0
@@ -1979,6 +1997,7 @@ pub fn direct_x86_64_object_for_target_with_stats(
         ) catch {
             return Err("cannot encode x86_64 COFF object")
         }
+        if let Some(stats_vec) = out_hits { stats_vec.push(total_cache_hits) }
         return Ok(obj)
     }
 
@@ -1990,7 +2009,103 @@ pub fn direct_x86_64_object_for_target_with_stats(
     ) catch {
         return Err("cannot encode x86_64 ELF64 object")
     }
+    if let Some(stats_vec) = out_hits { stats_vec.push(total_cache_hits) }
     return Ok(obj)
+}
+
+pub fn direct_x86_64_object_from_pir(abi_module: LkpModule, pir: PirModule, input: String,
+    target: String) -> Result[ByteBuffer, String] {
+    let abi = try dx_target_abi_for(target)
+    let module = try dx_pir_ingest(abi_module, pir)
+    defer dx_pir_destroy(module)
+    return dx_emit_module(module, input, abi, None)
+}
+
+fn dx_pir_err(stage: String) -> String { return "direct_x86_64 PIR " + stage + " failed" }
+
+struct DxPirAttempt {
+    object: Result[ByteBuffer, String],
+    bridge_ns: i64,
+    ingest_ns: i64 = 0,
+    emit_ns: i64 = 0,
+}
+
+fn dx_try_pir(module: LkpModule, input: String, abi: DxTargetAbi, out_hits: Option[Vec[i64]]) -> DxPirAttempt {
+    let bridge = dx_pir_now()
+    let bridged = lkp_to_pir(module, input)
+    let bridge_ns = dx_pir_now() - bridge
+    let pir = bridged catch {
+        return DxPirAttempt { object: Err(dx_pir_err("bridge")), bridge_ns: bridge_ns }
+    }
+    defer pir.destroy()
+
+    let ingest = dx_pir_now()
+    let ingested = dx_pir_ingest(module, pir)
+    let ingest_ns = dx_pir_now() - ingest
+    let projected = ingested catch message {
+        return DxPirAttempt { object: Err(message), bridge_ns: bridge_ns, ingest_ns: ingest_ns }
+    }
+    defer dx_pir_destroy(projected)
+
+    let emit = dx_pir_now()
+    let mut attempt = DxPirAttempt {
+        object: dx_emit_module(projected, input, abi, out_hits), bridge_ns: bridge_ns, ingest_ns: ingest_ns,
+    }
+    attempt.emit_ns = dx_pir_now() - emit
+    return attempt
+}
+
+fn dx_pir_log_timings(route: String, parse: i64, parse_ns: i64, bridge_ns: i64, ingest_ns: i64, emit_ns: i64) {
+    let total_ns = dx_pir_now() - parse
+    dx_pir_log("[direct-x86_64] route=" + route +
+        " parse_ns=" + fmt_i64(parse_ns) + " bridge_ns=" + fmt_i64(bridge_ns) +
+        " ingest_ns=" + fmt_i64(ingest_ns) + " emit_ns=" + fmt_i64(emit_ns) +
+        " total_ns=" + fmt_i64(total_ns))
+}
+
+pub fn direct_x86_64_object_for_target_with_stats(
+    kir: String,
+    input: String,
+    target: String,
+    out_hits: Option[Vec[i64]],
+) -> Result[ByteBuffer, String] {
+    let abi = try dx_target_abi_for(target)
+    let mode = dx_pir_env("KEEL_DIRECT_X86_64_IR")
+    let trace = dx_pir_env("KEEL_DIRECT_X86_64_IR_TIMINGS") == "1"
+    let parse = dx_pir_now()
+    let module = lkp_parse_kir(kir) catch message {
+        return Err("cannot deserialize KIR for direct_x86_64: " + message)
+    }
+    let parse_ns = dx_pir_now() - parse
+    defer lkp_free_module(module)
+    if module.version != 2 { return Err("direct_x86_64 requires KIR 2") }
+
+    let mut bridge_ns: i64 = 0
+    let mut ingest_ns: i64 = 0
+    let mut emit_ns: i64 = 0
+    if mode != "lkp" {
+        let attempt = dx_try_pir(module, input, abi, out_hits)
+        bridge_ns = attempt.bridge_ns
+        ingest_ns = attempt.ingest_ns
+        emit_ns = attempt.emit_ns
+        match attempt.object {
+            Ok(object) => {
+                if trace { dx_pir_log_timings("pir", parse, parse_ns, bridge_ns, ingest_ns, emit_ns) }
+                return Ok(object)
+            },
+            Err(message) => {
+                if mode == "pir" { return Err(message) }
+                if trace { dx_pir_log("[direct-x86_64] fallback=" + message) }
+            },
+        }
+    }
+
+    let emit = dx_pir_now()
+    let object = try dx_emit_module(module, input, abi, out_hits)
+    if trace {
+        dx_pir_log_timings("lkp", parse, parse_ns, bridge_ns, ingest_ns, emit_ns + (dx_pir_now() - emit))
+    }
+    return Ok(object)
 }
 
 pub fn direct_x86_64_object_for_target(kir: String, input: String, target: String) -> Result[ByteBuffer, String] {

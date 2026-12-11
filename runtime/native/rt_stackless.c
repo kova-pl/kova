@@ -1,4 +1,4 @@
-#include "../obs/carrier_heartbeat.h"
+#include "carrier_heartbeat.h"
 #if !defined(KEEL_WASM_MINIMAL)
 #include "keel/runtime/rt_perf_counters.h"
 #endif
@@ -10,7 +10,7 @@
 #include "rt_causal_internal.h"
 #include "rt_sched_sync_internal.h"
 #include "rt_task_local_internal.h"
-#include "../obs/task_envelope.h"
+#include "task_envelope.h"
 #include "keel/runtime/rt_keel_abi.h"
 #include "keel/runtime/rt_io.h"
 #include "keel/runtime/rt_sync.h"
@@ -98,7 +98,7 @@ uint64_t* keel_stackless_owner_id_slot(void) {
 /* A native carrier or reactor owns this slot for its entire thread lifetime. */
 static KEEL_THREAD_LOCAL keel_carrier_heartbeat_128b_t carrier_heartbeat;
 #if defined(__linux__)
-#include "../obs/flight_recorder.h"
+#include "flight_recorder.h"
 static KEEL_THREAD_LOCAL keel_carrier_heartbeat_128b_t* shared_heartbeat;
 static KEEL_THREAD_LOCAL keel_flight_carrier_state_t* shared_heartbeat_state;
 static KEEL_THREAD_LOCAL unsigned heartbeat_users;

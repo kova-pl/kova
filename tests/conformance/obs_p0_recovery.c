@@ -1,5 +1,5 @@
 #define _GNU_SOURCE
-#include "../../runtime/obs/flight_recorder.h"
+#include "../../runtime/native/flight_recorder.h"
 #include "keel/runtime/rt_core.h"
 #include "keel/runtime/rt_internal.h"
 

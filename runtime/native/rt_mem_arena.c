@@ -96,20 +96,39 @@ int keel_perf_counters_format_json(const keel_perf_counters_t* snap, char* out, 
 
 #if !defined(__wasm__)
 #include "keel/runtime/rt_debug.h"
+#include "rt_bench_native.h"
+
+// The linker pulls these hooks only for an instrumented benchmark executable.
+#if defined(__APPLE__) || defined(__linux__)
+extern void keel_bench_native_start(void) __attribute__((weak));
+extern void keel_bench_native_snapshot(keel_bench_native_snapshot_t* snapshot) __attribute__((weak));
+extern int keel_bench_native_dump(FILE* file, const keel_bench_native_snapshot_t* snapshot) __attribute__((weak));
+extern void keel_bench_profile_start(void) __attribute__((weak));
+extern int keel_bench_profile_dump(FILE* file, const keel_debug_image_record_t* image) __attribute__((weak));
+#endif
 
 static const char* perf_pmu_reason;
 
-static bool perf_write_build_id(FILE* output) {
+static bool perf_write_image(FILE* output) {
     keel_debug_image_record_t images[KEEL_CRASH_MAX_IMAGES];
     const size_t count = keel_debug_snapshot_images(images, KEEL_CRASH_MAX_IMAGES);
+    const keel_debug_image_record_t* main_image = NULL;
+    bool ok = true;
     for (size_t i = 0; i < count; ++i) {
+        if (!(images[i].flags & KEEL_DEBUG_IMAGE_MAIN)) continue;
+        main_image = &images[i];
         const char* id = images[i].build_id;
-        if ((images[i].flags & KEEL_DEBUG_IMAGE_MAIN) && *id &&
-            id[strspn(id, "0123456789abcdefABCDEF")] == '\0') {
-            return fprintf(output, ",\"build_id\":\"%s\"", id) >= 0;
+        if (*id && id[strspn(id, "0123456789abcdefABCDEF")] == '\0') {
+            ok = fprintf(output, ",\"build_id\":\"%s\"", id) >= 0;
         }
+        break;
     }
-    return true;
+#if defined(__APPLE__) || defined(__linux__)
+    if (keel_bench_profile_dump) ok &= keel_bench_profile_dump(output, main_image) >= 0;
+#else
+    (void)main_image;
+#endif
+    return ok;
 }
 
 #if defined(__linux__)
@@ -175,10 +194,20 @@ int keel_perf_counters_dump_env(void) {
     const int length = keel_perf_counters_format_json(&snap, json, sizeof(json));
     if (length < 0 || (size_t)length >= sizeof(json)) return -1;
 
+#if defined(__APPLE__) || defined(__linux__)
+    keel_bench_native_snapshot_t native_snapshot;
+    if (keel_bench_native_snapshot) keel_bench_native_snapshot(&native_snapshot);
+#endif
     FILE* output = fopen(path, "w");
     if (!output) return -1;
+    json[length - 1] = '\0';
     bool ok = fprintf(output, "{\"logical_counters\":%s", json) >= 0;
-    ok &= perf_write_build_id(output);
+#if defined(__APPLE__) || defined(__linux__)
+    if (keel_bench_native_snapshot && keel_bench_native_dump)
+        ok &= keel_bench_native_dump(output, &native_snapshot) >= 0;
+#endif
+    ok &= fputc('}', output) != EOF;
+    ok &= perf_write_image(output);
 #if defined(__linux__)
     if (measured) {
         ok &= fprintf(output, ",\"pmu\":{\"status\":\"ok\",\"instructions_retired\":%" PRIu64
@@ -202,6 +231,10 @@ void keel_perf_counters_start_from_env(void) {
     if (started || !path || !*path || atexit(perf_dump_at_exit) != 0) return;
     started = true;
     keel_perf_counters_reset();
+#if defined(__APPLE__) || defined(__linux__)
+    if (keel_bench_native_start) keel_bench_native_start();
+    if (keel_bench_profile_start) keel_bench_profile_start();
+#endif
     const char* pmu = getenv("KEEL_BENCH_PMU");
     if (pmu && strcmp(pmu, "1") == 0) {
 #if defined(__linux__)
@@ -1047,10 +1080,45 @@ KEEL_WASM_ABI keel_chunk_mgr_t* keel_chunk_mgr_create(int64_t budget_bytes) {
     return keel_mem_create_chunk_mgr(budget_bytes, false);
 }
 
+#if !defined(KEEL_WASM_MINIMAL) && !defined(__wasm__)
+/* A negative threshold is uninitialized. Zero caches disabled telemetry. */
+static KEEL_RT_ATOMIC(int64_t) arena_warn_bytes = -1;
+
+static int64_t parse_arena_warn_bytes(void) {
+    const char* value = getenv("KOVA_ARENA_WARN_BYTES");
+    if (!value) value = getenv("KEEL_ARENA_WARN_BYTES");
+    if (!value || *value < '0' || *value > '9') return 0;
+    char* end;
+    const unsigned long long budget = strtoull(value, &end, 10);
+    return *end || budget > INT64_MAX ? 0 : (int64_t)budget;
+}
+#endif
+
+static void warn_arena_high_watermark(const arena_mgr_t* mgr) {
+#if !defined(KEEL_WASM_MINIMAL) && !defined(__wasm__)
+    int64_t budget = keel_rt_atomic_load(&arena_warn_bytes, memory_order_relaxed);
+    if (budget < 0) {
+        const int64_t initial = parse_arena_warn_bytes();
+        if (keel_rt_atomic_cas(&arena_warn_bytes, &budget, initial,
+                              memory_order_relaxed, memory_order_relaxed)) {
+            budget = initial;
+        }
+    }
+    if (!budget || mgr->lease.stats.used_bytes < budget) return;
+    fprintf(stderr, "kova arena high-watermark: peak used_bytes=%" PRId64
+            " budget=%" PRId64 " arena_budget=%" PRId64 "\n",
+            mgr->lease.stats.used_bytes, budget, mgr->public.budget_bytes);
+#else
+    (void)mgr;
+#endif
+}
+
 static void poison_arena_chunk(const chunk_record_t* entry) {
     keel_chunk_hdr_t* hdr = entry->base;
     memset((unsigned char*)hdr + ARENA_START, KEEL_MEM_POISON_BYTE,
            (size_t)hdr->used_bytes - ARENA_START);
+    hdr->destroyed = true;
+    hdr->live_objects = 0;
 }
 
 static void poison_arena_chain(const chunk_chain_t* chain) {
@@ -1068,6 +1136,7 @@ static void clear_arena_handle(arena_mgr_t* mgr) {
 
 static void retire_cached(arena_mgr_t* mgr, arena_cache_t* cache, unsigned cached) {
     arena_lease_t* lease = &mgr->lease;
+    warn_arena_high_watermark(mgr);
     bool pinned = false;
     for (chunk_record_t* entry = lease->available.first; entry; entry = entry->arena_next) {
         unsigned old = keel_rt_atomic_and(&entry->binding, ~ARENA_BOUND, memory_order_acq_rel);
@@ -1095,6 +1164,7 @@ static void retire_cached(arena_mgr_t* mgr, arena_cache_t* cache, unsigned cache
 
 static void retire_shared(arena_mgr_t* mgr) {
     arena_lease_t* lease = &mgr->lease;
+    warn_arena_high_watermark(mgr);
     bool poison = keel_mem_sanitize_enabled();
     if (poison) {
         poison_arena_chain(&lease->available);

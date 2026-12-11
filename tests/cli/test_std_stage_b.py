@@ -1,0 +1,240 @@
+"""Check SDK packaging and native/Wasm output isolation."""
+
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import platform
+import subprocess
+import sys
+import tarfile
+import tempfile
+from threading import Event
+import unittest
+from unittest.mock import patch
+
+from test_diag_agent_format import Compiler
+
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+from precompile_std import SDK_ABI, publish, write_archive
+
+
+def sdk_tool(key, fallback):
+    build = Path(os.environ.get("KOVA_BUILD_DIR", ROOT / "build"))
+    config = build / "CMakeCache.txt"
+    if config.is_file():
+        for line in config.read_text().splitlines():
+            if line.startswith(f"{key}:FILEPATH="):
+                value = line.split("=", 1)[1]
+                if Path(value).is_file():
+                    return value
+    return fallback
+
+
+def native_sdk_target():
+    arch = platform.machine().lower()
+    arch = {"amd64": "x86_64", "arm64": "aarch64"}.get(arch, arch)
+    if sys.platform == "darwin":
+        return ("arm64" if arch == "aarch64" else arch) + "-apple-darwin"
+    if os.name == "nt":
+        return arch + "-pc-windows-msvc"
+    return arch + "-unknown-linux-gnu"
+
+
+class StageBSdkTests(unittest.TestCase):
+    def test_unused_battery_does_not_change_binary(self):
+        for target in ("native", "wasm32-unknown-unknown"):
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as directory:
+                self.check_unused_battery(Path(directory), target)
+
+
+    def check_unused_battery(self, tmp_path, target):
+        kova = Compiler(Path(os.environ["KOVA_BIN"]).resolve(), tmp_path)
+        std = tmp_path / "std"
+        used = std / "used_battery"
+        used.mkdir(parents=True)
+        (used / "used_battery.kova").write_text(
+            "package std.used_battery\npub fn answer() -> i64 { return 42 }\n",
+            encoding="utf-8",
+        )
+        source = kova.source("used.kova", "import std.used_battery.{answer}\nfn main() -> i64 { return answer() - 42 }\n")
+        output = tmp_path / ("used.exe" if target == "native" else "used.wasm")
+        flags = [] if target == "native" else [f"--target={target}"]
+        command = ("build", source, "--release", *flags, "-o", output)
+        with patch.dict(os.environ, {"KOVA_STD_DIR": str(std), "KEEL_NO_CACHE": "1"}):
+            kova.run(*command)
+        baseline = output.read_bytes()
+        assert baseline
+        if target.startswith("wasm"):
+            assert baseline.startswith(b"\x00asm")
+        else:
+            subprocess.run([output], check=True, timeout=30)
+
+        battery = std / "unused_battery"
+        battery.mkdir()
+        (battery / "unused_battery.kova").write_text(
+            "package std.unused_battery\npub fn unreferenced() -> i64 { return 1384 }\n",
+            encoding="utf-8",
+        )
+        output.unlink()
+        with patch.dict(os.environ, {"KOVA_STD_DIR": str(std), "KEEL_NO_CACHE": "1"}):
+            kova.run(*command)
+        assert output.read_bytes() == baseline
+
+
+    def test_offline_sdk_archive_layout(self):
+        directory = Path(os.environ.get("KOVA_STD_SDK", ROOT / "build/std-sdk"))
+        archives = sorted(directory.glob("kova-std-*.tar.gz"))
+        if not archives:
+            self.skipTest("build std-precompile or set KOVA_STD_SDK")
+        for archive in archives:
+            triple = archive.name.removeprefix("kova-std-").removesuffix(".tar.gz")
+            cache = f"std/cache/{triple}"
+            with tarfile.open(archive) as package:
+                assert package.getnames() == sorted(package.getnames())
+                assert all(item.isfile() and item.mtime == 0 for item in package.getmembers())
+                assert len(package.extractfile("index/std_capability_index.json").read()) <= 550
+                assert b"JsonCursor.expect_eof" in package.extractfile("index/std/std.json.txt").read()
+                records = json.load(package.extractfile(f"{cache}/packages.json"))
+                assert records["target"] == triple
+                assert records["abi"] == SDK_ABI
+                assert {"std.archive.tar", "std.http", "std.decimal"} <= records["packages"].keys()
+                for name, row in records["packages"].items():
+                    metadata = json.load(package.extractfile(f"{cache}/{row['bmeta']}"))
+                    assert metadata["version"] == 1 and metadata["fingerprint"]
+                    assert package.extractfile(f"{cache}/{row['archive']}").read(8) == b"!<arch>\n", name
+                    if "comptime" in row:
+                        assert package.getmember(f"{cache}/{row['comptime']}").size > 0
+
+    def test_consumer_links_precompiled_sdk(self):
+        for target in (native_sdk_target(), "wasm32-unknown-unknown"):
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as directory:
+                self.check_consumer_sdk(Path(directory), target)
+
+    def check_consumer_sdk(self, root, target):
+        kova = Compiler(Path(os.environ["KOVA_BIN"]).resolve(strict=True), root)
+        packages = {
+            "sdk_ready": "pub fn answer() -> i64 { return 41 }\n",
+            "sdk_generic": "pub fn identity[T](value: T) -> T { return value }\n"
+                           "pub fn one() -> i64 { return 1 }\n",
+            "sdk_uncached": "pub fn zero() -> i64 { return 0 }\n",
+        }
+        (root / "contracts").mkdir()
+        (root / "contracts/std_core_manifest.json").write_text(json.dumps({
+            "packages": {f"std.{name}": {"tier": "battery"} for name in packages},
+        }))
+        for name, body in packages.items():
+            module = root / "std" / name
+            module.mkdir(parents=True)
+            (module / f"{name}.kova").write_text(f"package std.{name}\n{body}")
+        result = subprocess.run([
+            sys.executable, "-B", ROOT / "scripts/precompile_std.py", "--root", root, "--out", root,
+            "--target", target, "--kova", kova.executable,
+            "--ar", sdk_tool("KEEL_WASM_AR", "ar"), "--clang", sdk_tool("KEEL_WASM_CLANG", "clang"),
+            "--package", "std.sdk_ready", "--package", "std.sdk_generic",
+        ], capture_output=True, timeout=90)
+        assert result.returncode == 0, result.stderr.decode()
+        cache = root / "std/cache" / target
+        manifest = cache / "packages.json"
+        records = json.loads(manifest.read_text())
+        ready = root / "std/sdk_ready/sdk_ready.kova"
+        fallback_source = ready.read_text()
+        ready.unlink()
+        source = kova.source("consumer.kova", "import std.sdk_ready.{answer}\n"
+                             "import std.sdk_generic.{identity, one}\nimport std.sdk_uncached.{zero}\n"
+                             "fn main() -> i64 { return identity[i64](answer()) + one() + zero() - 42 }\n")
+        wasm = target.startswith("wasm")
+        output = root / ("consumer.wasm" if wasm else "consumer.exe")
+        depfile = root / "consumer.d"
+        with patch.dict(os.environ, {"KOVA_STD_DIR": str(root / "std"), "KEEL_NO_CACHE": "1"}):
+            # The host build uses the native default target on macOS and Windows.
+            target_flags = [f"--target={target}"] if wasm or sys.platform.startswith("linux") else []
+            command = ("build", source, *target_flags, f"--emit-depfile={depfile}", "-o", output)
+            kova.run(*command)
+            dependencies = depfile.read_text()
+            for name, row in records["packages"].items():
+                assert row["bmeta"] in dependencies and row["archive"] in dependencies, name
+            assert "sdk_generic.kova" in dependencies and "sdk_uncached.kova" in dependencies
+            assert "sdk_ready.kova" not in dependencies
+            if wasm:
+                assert output.read_bytes().startswith(b"\x00asm")
+            else:
+                subprocess.run([output], check=True, capture_output=True, timeout=30)
+
+            generic = root / "std/sdk_generic/sdk_generic.kova"
+            generic.write_text(generic.read_text().replace("return 1", "return 2"))
+            kova.run(*command)
+            dependencies = depfile.read_text()
+            assert records["packages"]["std.sdk_ready"]["archive"] in dependencies
+            assert records["packages"]["std.sdk_generic"]["archive"] not in dependencies
+            if not wasm:
+                result = subprocess.run([output], capture_output=True, timeout=30)
+                assert result.returncode == 1
+
+            ready.write_text(fallback_source)
+            for key, value in (("abi", -1), ("target", "different-target-abi")):
+                with self.subTest(mismatch=key):
+                    manifest.write_text(json.dumps({**records, key: value}))
+                    kova.run(*command)
+                    dependencies = depfile.read_text()
+                    assert "sdk_ready.kova" in dependencies and "/cache/" not in dependencies
+
+    def test_concurrent_publication_serializes_cache_and_archive(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            triple = "arm64-apple-darwin"
+            relative = Path("std/cache") / triple
+            final_cache = root / relative
+            final_cache.parent.mkdir(parents=True)
+            final_archive = root / "sdk.tar.gz"
+            index = root / "index"
+            (index / "std").mkdir(parents=True)
+            (index / "std/x.stale.txt").write_text("stale\n")
+            (index / "std_capability_index.json").write_text("{}\n")
+            (index / "std_capability_files.txt").write_text("std_capability_index.json\n")
+
+            def stage(label):
+                cache = root / label / relative
+                cache.mkdir(parents=True)
+                (cache / "packages.json").write_text(label)
+                archive = root / label / "sdk.tar.gz"
+                write_archive(archive, cache, index, triple)
+                return cache, archive
+
+            first_cache, first_archive = stage("first")
+            second_cache, second_archive = stage("second")
+            first_locked = Event()
+            release_first = Event()
+            second_started = Event()
+            second_locked = Event()
+            replace = Path.replace
+
+            def delayed_replace(path, destination):
+                if path == first_archive:
+                    first_locked.set()
+                    assert release_first.wait(10)
+                if path == second_archive:
+                    second_locked.set()
+                return replace(path, destination)
+
+            def second_publish():
+                second_started.set()
+                publish(second_cache, second_archive, final_cache, final_archive)
+
+            with patch.object(Path, "replace", delayed_replace), ThreadPoolExecutor(2) as workers:
+                first = workers.submit(publish, first_cache, first_archive, final_cache, final_archive)
+                try:
+                    assert first_locked.wait(10)
+                    second = workers.submit(second_publish)
+                    assert second_started.wait(10)
+                    assert not second_locked.wait(0.2)
+                finally:
+                    release_first.set()
+                first.result()
+                second.result()
+            assert (final_cache / "packages.json").read_text() == "second"
+            with tarfile.open(final_archive) as sdk:
+                assert sdk.extractfile(f"{relative.as_posix()}/packages.json").read() == b"second"
+                assert sdk.getnames() == ["index/std_capability_index.json", f"{relative.as_posix()}/packages.json"]
