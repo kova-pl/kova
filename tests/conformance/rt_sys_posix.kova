@@ -12,10 +12,13 @@ import rt.sys.mod.{
     timespec_to_ns_saturated,
 }
 import rt.sys.posix.{
-    LinuxUcred, PosixSyscallOp, decode_linux_ucred, sys_madvise_dontneed, sys_mmap_anon,
-    sys_munmap, sys_openat_temp, sys_park_wait_u32, sys_unix_bind,
+    LinuxUcred, PosixSyscallOp, decode_linux_ucred, sys_clock_gettime_monotonic, sys_close,
+    sys_madvise_dontneed, sys_mmap_anon, sys_munmap, sys_openat_temp, sys_park_wait_u32,
+    sys_unix_accept_nonblock, sys_unix_bind, sys_unix_listen, sys_unix_socket_nonblock,
 }
 import rt.sys.{sys_decode_ret, sys_posix_nr, sys_verify_same_uid}
+import std.mem.{__alloc_state, __free_state}
+import std.text.{byte_at, byte_len}
 
 @pure
 @no_alloc
@@ -88,7 +91,7 @@ fn verify_syscall_error_and_page_rules() -> bool {
 @no_alloc
 @no_suspend
 fn verify_posix_numbers_and_guardrails() -> bool {
-    // Linux x86_64 vs Linux aarch64 vs macOS aarch64 syscall numbers.
+    // Raw syscall numbers are provided for Linux x86_64 and aarch64.
     if sys_posix_nr(HostOsKind.Linux, false, PosixSyscallOp.ClockGettime) != 228 {
         return false
     }
@@ -101,14 +104,14 @@ fn verify_posix_numbers_and_guardrails() -> bool {
     if sys_posix_nr(HostOsKind.Linux, true, PosixSyscallOp.Mmap) != 222 {
         return false
     }
-    if sys_posix_nr(HostOsKind.MacOs, true, PosixSyscallOp.Mmap) != (33554432 + 197) {
+    if sys_posix_nr(HostOsKind.MacOs, true, PosixSyscallOp.Mmap) != -1 {
         return false
     }
     if sys_posix_nr(HostOsKind.Linux, false, PosixSyscallOp.Openat) != 257 ||
     sys_posix_nr(HostOsKind.Linux, false, PosixSyscallOp.Renameat) != 264 {
         return false
     }
-    if sys_posix_nr(HostOsKind.MacOs, true, PosixSyscallOp.ParkWait) != (33554432 + 515) {
+    if sys_posix_nr(HostOsKind.MacOs, true, PosixSyscallOp.ParkWait) != -1 {
         return false
     }
 
@@ -200,10 +203,98 @@ fn test_rt_sys_posix_5_groups_and_peercred_uid_guard() {
 }
 
 @cfg(target_os: "macos", target_arch: "aarch64")
-@test("Darwin arm64 mmap and munmap use the native syscall ABI")
+@test("Darwin arm64 mmap and munmap use libSystem")
 fn test_darwin_arm64_native_mmap() {
     let mapped = sys_mmap_anon(HostOsKind.MacOs, true, 16384)
     assert_eq(mapped.errno, 0)
     assert_eq(sys_munmap(HostOsKind.MacOs, true, builtin.lossy_to[usize](mapped.value), 16384, 4096).errno, 0)
     assert_eq(sys_mmap_anon(HostOsKind.Linux, true, 16384).errno, 38)
+}
+
+@cfg(target_os: "macos", target_arch: "aarch64")
+@test("KOV-1427 Darwin monotonic clock uses libSystem")
+fn test_darwin_clock() {
+    let storage = __alloc_state(16)
+    assert(storage != 0)
+    defer { __free_state(storage) }
+    let addr = builtin.lossy_to[usize](storage)
+    assert_eq(sys_clock_gettime_monotonic(HostOsKind.MacOs, true, 0).errno, 22)
+    assert_eq(sys_clock_gettime_monotonic(HostOsKind.MacOs, true, addr).errno, 0)
+    let first = unsafe { timespec_to_ns_saturated(ptr_load[i64](storage, 0), ptr_load[i64](storage, 1)) }
+    assert(first > 0)
+    assert_eq(sys_clock_gettime_monotonic(HostOsKind.MacOs, true, addr).errno, 0)
+    let sec = unsafe { ptr_load[i64](storage, 0) }
+    let nsec = unsafe { ptr_load[i64](storage, 1) }
+    assert(nsec >= 0 && nsec < 1000000000)
+    assert(timespec_to_ns_saturated(sec, nsec) >= first)
+}
+
+extern "C" fn fcntl(fd: i32, cmd: i32) -> i32
+extern "C" fn getsockopt(fd: i32, level: i32, opt: i32, value: usize, len: usize) -> i32
+extern "C" fn mkdtemp(path: usize) -> usize
+extern "C" fn unlink(path: usize) -> i32
+extern "C" fn rmdir(path: usize) -> i32
+extern "C" fn connect(fd: i32, addr: usize, len: u32) -> i32
+
+@cfg(target_os: "macos", target_arch: "aarch64")
+fn check_darwin_socket_flags(fd: i32, option: i64) {
+    let status = unsafe { fcntl(fd, 3) } // F_GETFL
+    let descriptor = unsafe { fcntl(fd, 1) } // F_GETFD
+    assert(status >= 0 && (status & 0x4) != 0) // O_NONBLOCK
+    assert(descriptor >= 0 && (descriptor & 1) != 0) // FD_CLOEXEC
+    unsafe { ptr_store[u32](option, 1, 4) }
+    assert_eq(unsafe { getsockopt(fd, 0xffff, 0x1022, builtin.lossy_to[usize](option), builtin.lossy_to[usize](option + 4)) }, 0)
+    assert_eq(unsafe { ptr_load[i32](option, 0) }, 1) // SO_NOSIGPIPE
+}
+
+@cfg(target_os: "macos", target_arch: "aarch64")
+@test("KOV-1427 Darwin UDS creation and accept set descriptor and socket flags")
+fn test_darwin_uds_flags() {
+    let storage = __alloc_state(128)
+    assert(storage != 0)
+    defer { __free_state(storage) }
+    let os = HostOsKind.MacOs
+    let listener = sys_unix_socket_nonblock(os, true)
+    assert_eq(listener.errno, 0)
+    let fd = builtin.lossy_to[i32](listener.value)
+    defer { let _ = sys_close(os, true, fd) }
+    check_darwin_socket_flags(fd, storage + 112)
+
+    let template = "/tmp/kova-1427.XXXXXX"
+    let template_len = byte_len(template)
+    let path = storage + 2
+    for i in 0..template_len {
+        unsafe { ptr_store[u8](path, i, builtin.truncate[u8](byte_at(template, i))) }
+    }
+    let path_addr = builtin.lossy_to[usize](path)
+    unsafe { ptr_store[u8](path, template_len, 0) }
+    assert_eq(unsafe { mkdtemp(path_addr) }, path_addr)
+    defer {
+        let _ = unsafe { unlink(path_addr) }
+        unsafe { ptr_store[u8](path, template_len, 0) }
+        let _ = unsafe { rmdir(path_addr) }
+    }
+    let sockaddr_len = builtin.lossy_to[u32](template_len + 5)
+    let sockaddr_addr = builtin.lossy_to[usize](storage)
+    unsafe {
+        ptr_store[u8](path, template_len, 47) // '/'
+        ptr_store[u8](path, template_len + 1, 115) // 's'
+        ptr_store[u8](path, template_len + 2, 0)
+        ptr_store[u8](storage, 0, builtin.truncate[u8](sockaddr_len))
+        ptr_store[u8](storage, 1, 1) // AF_UNIX
+    }
+    assert_eq(sys_unix_bind(os, true, fd, sockaddr_addr, sockaddr_len).errno, 0)
+    assert_eq(sys_unix_listen(os, true, fd, 1).errno, 0)
+    assert_eq(sys_unix_accept_nonblock(os, true, fd).errno, 35) // EAGAIN before connect
+
+    let client = sys_unix_socket_nonblock(os, true)
+    assert_eq(client.errno, 0)
+    let client_fd = builtin.lossy_to[i32](client.value)
+    defer { let _ = sys_close(os, true, client_fd) }
+    assert_eq(unsafe { connect(client_fd, sockaddr_addr, sockaddr_len) }, 0)
+    let accepted = sys_unix_accept_nonblock(os, true, fd)
+    assert_eq(accepted.errno, 0)
+    let accepted_fd = builtin.lossy_to[i32](accepted.value)
+    defer { let _ = sys_close(os, true, accepted_fd) }
+    check_darwin_socket_flags(accepted_fd, storage + 112)
 }
