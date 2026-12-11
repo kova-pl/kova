@@ -556,41 +556,69 @@ fn lil_for(b: LilBody, at: i64, stop: i64, inline: bool, lets: i64) -> Result[i6
 // fixed array. Other loops keep LLVM's default vectorization policy.
 fn lil_loop_vectorize_safe(b: LilBody, first: i64, end: i64) -> bool {
     let m = b.module
-    let mut root_name = ""
-    let mut left: Option[CanonicalPlaceIntervalFact] = None
-    let mut right: Option[CanonicalPlaceIntervalFact] = None
-    for cursor in first..end {
-        if !m.nodes.index_get(cursor).form { continue }
-        let h = lil_head(m, cursor)
-        if h == "LET" || h == "let" || h == "var" || h == "int" || h == "scalar" { continue }
-        if h != "ARRAY_GET" || right.is_some() { return false }
-        let name = lil_var_name(m, lil_arg(m, cursor, 0))
-        if name == "" || (root_name != "" && root_name != name) ||
-            lil_loop_address_taken(b, name) || lil_loop_writes(m, first, end, name, -1) { return false }
-        root_name = name
-        let array = lil_local(b, name) catch { return false }
-        let extent = lil_array_info(m, array.ty) catch { return false }
-        let element = lil_type_key(lil_type_arg(m, extent.align, 4) catch { return false })
-        if element != "i64" || !m.stack_slots.contains(array.ptr) { return false }
-        let layout = lil_layout(m, array.ty, 0) catch { return false }
-        let alignment = if array.alignment > 1 { array.alignment } else { layout.align }
-        if alignment < 8 { return false }
-        let index = lil_literal_i64(m, lil_arg(m, cursor, 1)) ?? { return false }
-        if index < 0 || index >= extent.size { return false }
-        let interval = CanonicalPlaceIntervalFact {
-            root: StableLocalIdentity {
-                owner_item_key: name, scope_ordinal: 0, decl_ordinal: 0, debug_name: name,
-            },
-            field_path: "", lo: index, hi: index + 1,
-        }
-        if left.is_none() { left = Some(interval) } else { right = Some(interval) }
+    let mut first_read = -1
+    let mut second_read = -1
+    let mut facts = -1
+    let mut cursor = first
+    while cursor < end {
+        let head = lil_head(m, cursor)
+        if head == "@loop_facts" && facts < 0 {
+            facts = cursor
+        } else if head == "LET" || head == "let" {
+            let read = lil_arg(m, cursor, 2)
+            if read < 0 || lil_head(m, read) != "ARRAY_GET" || second_read >= 0 { return false }
+            if first_read < 0 { first_read = read } else { second_read = read }
+        } else if head != "@loc" { return false }
+        cursor = lil_next(m, cursor)
     }
-    let lhs = left ?? { return false }
-    let rhs = right ?? { return false }
-    let layout = LayoutWitnessFact { in_bounds: true, aligned: true, bit_valid: true, frozen_backing: true }
-    let effects = FnEffectCostFact { allocation_upper_bound: Some(0), trap_free: true }
-    fact_vectorize(layout, lhs, rhs, effects) catch { return false }
-    return true
+    if first_read < 0 || second_read < 0 || facts < 0 { return false }
+    return lil_vectorize_with_hir_facts(b, first, end, first_read, second_read, facts) catch { false }
+}
+
+fn lil_vectorize_with_hir_facts(b: LilBody, first: i64, end: i64, left: i64, right: i64,
+                               facts: i64) -> Result[bool, String] {
+    let m = b.module
+    let name = lil_var_name(m, lil_arg(m, left, 0))
+    if name == "" || name != lil_var_name(m, lil_arg(m, right, 0)) { return Ok(false) }
+    let array = try lil_local(b, name)
+    let extent = try lil_array_info(m, array.ty)
+    if lil_type_key(try lil_type_arg(m, extent.align, 4)) != "i64" { return Ok(false) }
+    let target_layout = try lil_layout(m, array.ty, 0)
+    let alignment = if array.alignment > 1 { array.alignment } else { target_layout.align }
+    let ordinal = try lil_nat(try lil_word(m, facts, 1))
+    if ordinal > 4294967295 { return Ok(false) }
+    let root = StableLocalIdentity {
+        owner_item_key: try lil_word(m, facts, 0), scope_ordinal: 0,
+        decl_ordinal: builtin.lossy_to[u32](ordinal), debug_name: name,
+    }
+    let lhs = CanonicalPlaceIntervalFact {
+        root: root, field_path: "", lo: try lil_nat(try lil_word(m, facts, 2)),
+        hi: try lil_nat(try lil_word(m, facts, 3)),
+    }
+    let rhs = CanonicalPlaceIntervalFact {
+        root: root, field_path: "", lo: try lil_nat(try lil_word(m, facts, 4)),
+        hi: try lil_nat(try lil_word(m, facts, 5)),
+    }
+    let allocation = parse_i64(try lil_word(m, facts, 6))
+    let effects = FnEffectCostFact {
+        allocation_upper_bound: allocation,
+        trap_free: (try lil_word(m, facts, 7)) == "1",
+    }
+    let layout = LayoutWitnessFact {
+        alignment: Some(alignment), aligned: alignment >= 8,
+        in_bounds: lil_loop_read_matches(m, left, lhs, extent.size) &&
+            lil_loop_read_matches(m, right, rhs, extent.size),
+        bit_valid: (try lil_word(m, facts, 8)) == "1",
+        frozen_backing: m.stack_slots.contains(array.ptr) && !lil_loop_address_taken(b, name) &&
+            !lil_loop_writes(m, first, end, name, -1),
+    }
+    try fact_vectorize(layout, lhs, rhs, effects)
+    return Ok(true)
+}
+
+fn lil_loop_read_matches(m: LilLowerer, read: i64, interval: CanonicalPlaceIntervalFact, extent: i64) -> bool {
+    return interval.lo >= 0 && interval.lo < extent && interval.hi == interval.lo + 1 &&
+        lil_literal_i64(m, lil_arg(m, read, 1)) == Some(interval.lo)
 }
 
 fn lil_statement(b: LilBody, at: i64, stop: i64, lets: i64) -> Result[i64, String] {

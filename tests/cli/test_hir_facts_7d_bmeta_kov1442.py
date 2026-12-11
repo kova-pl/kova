@@ -269,9 +269,29 @@ pub fn read_overlap(values: [4]i64) {
         let _b = values[0]
     }
 }
+
+fn effect() { println("effect") }
+
+@io
+pub fn read_effectful(values: [4]i64) {
+    for _i in 0..4 {
+        let _a = values[0]
+        let _b = values[1]
+        effect()
+    }
+}
+
+pub fn read_dynamic(values: [4]i64, index: i64) {
+    for _i in 0..4 {
+        let _a = values[0]
+        let _b = values[index]
+    }
+}
 """)
         kir = self.root / "loops.kir"
         self.run_kova("check", source, f"--emit-kir={kir}")
+        kir_text = kir.read_text(encoding="utf-8")
+        self.assertEqual(kir_text.count("; @loop_facts "), 2)
         # Inspect the production lowering before LLVM eliminates unused reads.
         inspect = self.write("inspect.kova", """\
 import stage1.llvm_ir_lower.{LilLowerOptions, LilTarget, lil_lower_module_to_ll}
@@ -286,12 +306,14 @@ fn main() -> i64 {
     println(lowered.ll)
     return 0
 }
-""".replace("KIR_TEXT", json.dumps(kir.read_text(encoding="utf-8"), ensure_ascii=False)))
+""".replace("KIR_TEXT", json.dumps(kir_text, ensure_ascii=False)))
         ir = self.run_kova("run", inspect).stdout
-        loops = dict(re.findall(r'define[^\n]*@"?keel_fn_(read_pair|read_overlap)"?\([^\n]*\{\n(.*?)\n}', ir, re.S))
-        self.assertEqual(set(loops), {"read_pair", "read_overlap"})
+        loops = dict(re.findall(r'define[^\n]*@"?keel_fn_(read_\w+)"?\([^\n]*\{\n(.*?)\n}', ir, re.S))
+        self.assertEqual(set(loops), {"read_pair", "read_overlap", "read_effectful", "read_dynamic"})
         self.assertIn("!llvm.loop", loops["read_pair"])
-        self.assertNotIn("!llvm.loop", loops["read_overlap"])
+        for name in ("read_overlap", "read_effectful", "read_dynamic"):
+            with self.subTest(name=name):
+                self.assertNotIn("!llvm.loop", loops[name])
 
     def test_entity_callback_arbitration_in_source(self):
         source = """\

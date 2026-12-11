@@ -3,7 +3,10 @@ package kova_stage1
 import state
 import hir_modal
 import hir_facts.fact_query
-import stage1.hir_facts.fact_contract.{HirValueFacts, FACT_ANY_BIT_PATTERN, FACT_BITWISE_COPY, FACT_NO_UNINIT_PADDING}
+import stage1.hir_facts.fact_contract.{
+    HirValueFacts, StableLocalIdentity, fact_capability_grant,
+    FACT_ANY_BIT_PATTERN, FACT_BITWISE_COPY, FACT_NO_UNINIT_PADDING,
+}
 import kinds
 import runtime_abi
 import std.collections
@@ -331,6 +334,8 @@ fn hir_frontend_record_statement(st: CompilerState, opcode: String, binding: Str
         if capture.inline_statements.len() < HIR_FRONTEND_CAPTURE_LIMIT {
             capture.inline_statements.push(HirFrontendInlineStmt { buffer: buffer, rendered: rendered, statement: statement })
         }
+    } else if buffer == capture.statement_buffer && capture.statements.len() < HIR_FRONTEND_CAPTURE_LIMIT {
+        capture.statements.push(statement)
     } else if buffer == 0 && capture.statements.len() < HIR_FRONTEND_CAPTURE_LIMIT {
         let Some(lines) = st.kir_check_lines else { return }
         statement.line = lines.len() - 1
@@ -435,7 +440,7 @@ fn hir_frontend_lift(st: CompilerState, symbol: String, result_type: i64, block:
     return st.omit_frontend_body_kir
 }
 
-fn hir_frontend_begin() -> Option[HirFrontendCapture] {
+fn hir_frontend_begin(statement_buffer: i64) -> Option[HirFrontendCapture] {
     let Some(expressions) = Vec[(String, HirFrontendExpr)].try_owned_with_capacity(0) else { return None }
     let statements = Vec[HirFrontendStmt].try_owned_with_capacity(0) ?? { expressions.destroy(); return None }
     let arguments = Vec[HirFrontendArgument].try_owned_with_capacity(0) ?? { expressions.destroy(); statements.destroy(); return None }
@@ -450,8 +455,121 @@ fn hir_frontend_begin() -> Option[HirFrontendCapture] {
     }
     return Some(HirFrontendCapture {
         expressions: expressions, arguments: arguments, statements: statements,
-        inline_blocks: blocks, inline_statements: inline, match_arms: matches,
+        inline_blocks: blocks, inline_statements: inline, match_arms: matches, statement_buffer: statement_buffer,
     })
+}
+
+fn hir_frontend_end(capture: HirFrontendCapture) {
+    let expressions = capture.expressions
+    let arguments = capture.arguments
+    let statements = capture.statements
+    let inline = capture.inline_statements
+    let blocks = capture.inline_blocks
+    let matches = capture.match_arms
+    expressions.destroy()
+    arguments.destroy()
+    statements.destroy()
+    inline.destroy()
+    blocks.destroy()
+    matches.destroy()
+}
+
+// Translate the resolved source reads to the shared HIR place query. Emit the
+// proof with the loop so cached KIR and whole-module lowering use the same facts.
+fn hir_frontend_emit_loop_facts(st: CompilerState, capture: HirFrontendCapture, base: i64) {
+    if capture.statements.len() != 2 { return }
+    let owner = read_state_cell(st.suspend_scope)
+    if owner < 0 { return }
+    let left = capture.statements.index_get(0)
+    let right = capture.statements.index_get(1)
+    if left.opcode != "LET" || right.opcode != "LET" ||
+        left.binding_type != "i64" || right.binding_type != "i64" || left.value < 0 || right.value < 0 { return }
+    let .Index(left_base, left_index) = capture.expressions.index_get(left.value).1.value else { return }
+    let .Index(right_base, right_index) = capture.expressions.index_get(right.value).1.value else { return }
+    let binding = operand_binding(st, capture.expressions.index_get(left_base).0, false)
+    if binding < 0 || binding >= base ||
+        binding != operand_binding(st, capture.expressions.index_get(right_base).0, false) { return }
+    let array_ty = var_type(st, binding)
+    if aggregate_kind(st, array_ty) != AGG_ARRAY || type_component(st, array_ty, 0) != 0 { return }
+
+    let symbol = kir_function_name(st, svec_get(st.fn_names, owner))
+    let hir = hir_module(symbol)
+    let types = FrontendHirTypes { table: hir.types, slots: ivec_new() }
+    let element = frontend_hir_type(st, types, type_component(st, array_ty, 0))
+    let array = frontend_hir_type(st, types, array_ty)
+    let function = hir_add_fn(hir, symbol, element)
+    let func = hir.functions.index_get(function.slot)
+    defer hir_destroy_loop_projection(hir, func)
+    let pos = ivec_get(st.var_positions, binding)
+    let name = var_kir_name(st, binding)
+    let local = hir_add_binding(func, HirBinding { name: name, type_id: array, span_pos: pos })
+    let ordinal = pos - ivec_get(st.fn_positions, owner)
+    if ordinal < 0 || ordinal > 4294967295 { return }
+    let root = StableLocalIdentity {
+        owner_item_key: symbol, scope_ordinal: 0, decl_ordinal: builtin.lossy_to[u32](ordinal), debug_name: name,
+    }
+    let array_expr = hir_var(hir, func, local, pos)
+    let left_read = hir_frontend_loop_index(hir, capture, array_expr, element, left_index) ?? { return }
+    let right_read = hir_frontend_loop_index(hir, capture, array_expr, element, right_index) ?? { return }
+    let lhs = hir_query_place_interval(hir, left_read, local, root) ?? { return }
+    let rhs = hir_query_place_interval(hir, right_read, local, root) ?? { return }
+    let effects = hir_query_index_pair_effects(hir, left_read, right_read, lhs, rhs)
+    let allocation = effects.allocation_upper_bound ?? -1
+    let caps = hir_query_value_facts(hir_get_type(hir.types, element)).capabilities
+    let bit_valid = fact_capability_grant(caps, FACT_ANY_BIT_PATTERN | FACT_NO_UNINIT_PADDING) catch { false }
+    emit_line(st, "; @loop_facts " + symbol + " " + i64_text(ordinal) +
+        " " + i64_text(lhs.lo) + " " + i64_text(lhs.hi) + " " + i64_text(rhs.lo) + " " + i64_text(rhs.hi) +
+        " " + i64_text(allocation) + " " + (if effects.trap_free { "1" } else { "0" }) +
+        " " + (if bit_valid { "1" } else { "0" }))
+}
+
+fn hir_frontend_loop_index(hir: HirModule, capture: HirFrontendCapture, base: HirExprId,
+                           element: HirTypeId, offset: i64) -> Option[HirExprId] {
+    let source = capture.expressions.index_get(offset).1
+    let value = match source.value {
+        HirFrontendValue.Integer(value) => value,
+        HirFrontendValue.IndexLiteral(value) => value,
+        _ => { return None },
+    }
+    let mut index = hir_expr(HIR_EXPR_INT, element, -1)
+    index.number = builtin.bitcast[i64](value)
+    let mut read = hir_expr(HIR_EXPR_INDEX, element, -1)
+    read.operand = base
+    read.right = hir_add_expr(hir, index)
+    return Some(hir_add_expr(hir, read))
+}
+
+fn hir_destroy_loop_projection(hir: HirModule, func: HirFn) {
+    for expr in hir.exprs {
+        let args = expr.args
+        let fields = expr.arg_fields
+        let params = expr.param_types
+        args.destroy()
+        fields.destroy()
+        params.destroy()
+    }
+    for ty in hir.types.rows {
+        let fields = ty.fields
+        let variants = ty.variants
+        fields.destroy()
+        variants.destroy()
+    }
+    let types = hir.types.rows
+    let bindings = func.bindings
+    let body = hir.bodies.index_get(func.body.slot).stmts
+    let functions = hir.functions
+    let bodies = hir.bodies
+    let exprs = hir.exprs
+    let stmts = hir.stmts
+    let islands = hir.islands
+    types.destroy()
+    bindings.destroy()
+    body.destroy()
+    functions.destroy()
+    bodies.destroy()
+    exprs.destroy()
+    stmts.destroy()
+    islands.destroy()
 }
 
 // Resolve semantic types from the parser's interned declarations. Reserve

@@ -3704,12 +3704,31 @@ fn parse_for_stmt(st: CompilerState) {
         svec_get(exprs, 0), svec_get(exprs, 1))
     let depth: i64 = read_state_cell(st.loop_depth)
     write_state_cell(st.loop_depth, depth + 1)
-    let _body: String = parse_block(st, false)
+    parse_vector_loop_body(st, base)
     flow_leave_loop(st, loop)
     write_state_cell(st.loop_depth, depth)
     restore_vars(st, base)
     hir_frontend_control(st, "ENDFOR", "", "))", "", "", "", "")
     emit_activation_loop_exit(st)
+}
+
+fn parse_vector_loop_body(st: CompilerState, base: i64) {
+    let buffer = read_state_cell(st.kir_buf)
+    let outer = st.hir_frontend_capture
+    let capture_buffer = if let Some(parent) = outer { parent.statement_buffer } else { buffer }
+    if buffer == 0 || inline_statements(st) || buffer != capture_buffer {
+        let _body = parse_block(st, false)
+        return
+    }
+    if let Some(capture) = hir_frontend_begin(buffer) {
+        let mut parsing = st
+        parsing.hir_frontend_capture = Some(capture)
+        let _body = parse_block(parsing, false)
+        hir_frontend_emit_loop_facts(st, capture, base)
+        hir_frontend_end(capture)
+    } else {
+        let _body = parse_block(st, false)
+    }
 }
 
 // `for x in slice` and `for x in array` desugar to an index loop over the
@@ -5400,7 +5419,7 @@ fn emit_declaration(mut st: CompilerState, declaration: i64, cgu_bodies: BmetaBo
             parameter_index += 1
         }
         let direct_candidate = st.hir_frontend_bodies.is_some() && !captured_body && !sdk_import
-        if direct_candidate { st.hir_frontend_capture = hir_frontend_begin() }
+        if direct_candidate { st.hir_frontend_capture = hir_frontend_begin(-1) }
         let tail: String = parse_block_impl(st, ret_ty != 3, true, false)
         record_lint_policy_range(st, subject, cur_pos(st))
         write_state_cell(st.cleanup_addressing, old_cleanup_addressing)
@@ -5417,18 +5436,7 @@ fn emit_declaration(mut st: CompilerState, declaration: i64, cgu_bodies: BmetaBo
         }
         if let Some(capture) = st.hir_frontend_capture {
             hir_frontend_finish(st, kir_name, ret_ty, body_start_line)
-            let expressions = capture.expressions
-            let arguments = capture.arguments
-            let statements = capture.statements
-            let inline = capture.inline_statements
-            let blocks = capture.inline_blocks
-            let matches = capture.match_arms
-            expressions.destroy()
-            arguments.destroy()
-            statements.destroy()
-            inline.destroy()
-            blocks.destroy()
-            matches.destroy()
+            hir_frontend_end(capture)
             st.hir_frontend_capture = None
         }
         if captured_body {
