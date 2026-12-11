@@ -64,6 +64,7 @@ pub fn main() -> i64 {
             (root / "audit.kova").write_text(
                 """package audit_probe
 extern "C" fn pal_allocations() -> i64
+@io
 pub fn main() -> i64 { return unsafe { pal_allocations() } }
 """,
                 encoding="utf-8",
