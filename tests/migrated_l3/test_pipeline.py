@@ -693,7 +693,28 @@ class AdditionalContractTests(Case):
 class AnnotationContractTests(Case):
 
     def test_comptime_and_annotation_diagnostics(self) -> None:
-        cases = (('E0809', '@preview("simd_v1")\nfn preview_fn() -> void {}'), ('E0800', '@unknown_magic\nfn bad_anno() -> void {}'), ('E0801', '@inline\nstruct S {}'), ('E0801', '@unique\nfn f() {}'), ('E0802', '@cold\n@hot\nfn f() {}'), ('E0803', '@annotation(targets: [.fn])\nstruct Tag { count: i64 }\n@Tag(count: false)\nfn f() {}'), ('E0804', '@annotation(targets: [.fn])\n@unique\nstruct Tag {}'), ('E0805', '@allow(must_use, reason: " ")\nfn f() {}'), ('E0806', '@forbid(must_use)\nfn f() { @allow(must_use, reason: "why") return }'), ('E0807', '@deny(E0711)\nfn f() {}'), ('E0808', '@forbid(unknown)\nfn f() {}'), ('E0815', '@repr(.u8)\nstruct S {}'), ('E0816', '@align(3)\nstruct S {}'), ('E0817', '@export(abi: .cpp)\nfn f() {}'), ('E0827', '@derive(Unregistered)\nstruct S {}'), ('E0810', 'const A = comptime B; const B = comptime A;'), ('E0811', 'fn f() { let value = comptime println(1) }'), ('E0814', 'comptime fn parse(s: String) -> Result[i64, String] { return Err(s) }\nconst BAD = comptime parse("invalid input");'), ('E0813', 'const OVERFLOW = comptime (-9223372036854775808 / -1);'), ('E0812', 'comptime fn inf_loop() -> i64 { while true {} return 0 }\nconst X = comptime inf_loop();'))
+        cases = (
+            ('E0920', '@preview("simd_v1")\nfn preview_fn() -> void {}'),
+            ('E0800', '@unknown_magic\nfn bad_anno() -> void {}'),
+            ('E0920', '@inline\nstruct S {}'),
+            ('E0801', '@unique\nfn f() {}'),
+            ('E0920', '@cold\n@hot\nfn f() {}'),
+            ('E0803', '@annotation(targets: [.fn])\nstruct Tag { count: i64 }\n@Tag(count: false)\nfn f() {}'),
+            ('E0804', '@annotation(targets: [.fn])\n@unique\nstruct Tag {}'),
+            ('E0805', '@allow(must_use, reason: " ")\nfn f() {}'),
+            ('E0920', '@forbid(must_use)\nfn f() { @allow(must_use, reason: "why") return }'),
+            ('E0807', '@deny(E0711)\nfn f() {}'),
+            ('E0920', '@forbid(unknown)\nfn f() {}'),
+            ('E0815', '@repr(.u8)\nstruct S {}'),
+            ('E0920', '@align(3)\nstruct S {}'),
+            ('E0817', '@export(abi: .cpp)\nfn f() {}'),
+            ('E0827', '@derive(Unregistered)\nstruct S {}'),
+            ('E0810', 'const A = comptime B; const B = comptime A;'),
+            ('E0811', 'fn f() { let value = comptime println(1) }'),
+            ('E0814', 'comptime fn parse(s: String) -> Result[i64, String] { return Err(s) }\nconst BAD = comptime parse("invalid input");'),
+            ('E0813', 'const OVERFLOW = comptime (-9223372036854775808 / -1);'),
+            ('E0812', 'comptime fn inf_loop() -> i64 { while true {} return 0 }\nconst X = comptime inf_loop();'),
+        )
         for index, (code, program) in enumerate(cases):
             path = self.source(f'annot-{index}.kova', program + '\n')
             _, report = self.diagnostics(path)
