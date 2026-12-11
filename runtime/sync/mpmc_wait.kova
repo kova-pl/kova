@@ -2,9 +2,14 @@
 package rt.sync.mpmc_wait
 
 import rt.sync.carrier_queue.{queue_push}
-import rt.sync.waiters.{Wake, deliver_wakes, retire, claim_waiter, waiter_limits, register_ready, sync_interrupted, try_commit}
+import rt.sync.waiters.{Wake, deliver_wakes, retire, claim_waiter, waiter_limits, register_ready,
+                        sync_interrupted, try_commit, op_lock, op_unlock, op_limits, has_cancel,
+                        interrupted_locked_abi, keel_wait_op_outcome, keel_wait_op_claim_locked,
+                        read, write, empty_wake}
+import rt.sync.os_mutex.{keel_os_mutex_lock, keel_os_mutex_unlock}
+import rt.sync.storage.{cancel_registry}
 import rt.atomic.{atomic_load_u64, kova_atomic_fetch_add_u64_seq_cst}
-import rt.sync.mpmc.{mpmc_ring, mpmc_closed, mpmc_ring_count, mpmc_publish, mpmc_apply,
+import rt.sync.mpmc.{mpmc_ring, mpmc_closed, mpmc_ring_count, mpmc_publish, mpmc_apply, mpmc_claim_direct,
                     kova_channel_hint, kova_channel_queue, kova_channel_reservation,
                     kova_channel_reserved_peer, kova_channel_wait_order,
                     kova_channel_lock, kova_channel_unlock}
@@ -46,10 +51,6 @@ struct KovaChannelWaiterApply { source: KovaChannelWaiterSource, owner: usize, a
 struct KovaChannelWaiterRetire { apply: KovaChannelWaiterApply, data: usize, arm: usize, retire: usize }
 
 extern "C" fn keel_sync_channel_pump_unlock(ch: usize)
-extern "C" fn keel_sync_channel_pair(waiter: usize, peer: usize, limits: usize,
-                                     wakes: usize, out: usize, value: i64) -> bool
-extern "C" fn keel_sync_channel_direct_commit(ch: usize, waiter: usize, value: i64, wake: usize) -> i32
-
 fn word(address: usize, index: i64) -> usize {
     return unsafe { ptr_load[usize](builtin.lossy_to[i64](address), index) }
 }
@@ -99,7 +100,63 @@ fn set_channel_winner(winner: usize, waiter: usize) {
     unsafe { ptr_store[usize](builtin.lossy_to[i64](winner), 0, arm_of(waiter)) }
 }
 
-// The source gate keeps both queue nodes live until the native carrier
+// Address ordering keeps opposite select arms from deadlocking across channels.
+fn claim_pair(waiter: usize, peer: usize, limits: usize, wakes: usize, out: usize, value: i64) -> bool {
+    let actor = wait_op(waiter)
+    let other = wait_op(peer)
+    if actor == other { return false }
+    let peer_limits = op_limits(other)
+    let check_cancel = has_cancel(limits) || has_cancel(peer_limits)
+    let gate = if check_cancel { unsafe { (*cancel_registry()).gate } } else { unsafe { ptr.from_addr[*mut void](0) } }
+    if check_cancel { unsafe { keel_os_mutex_lock(gate) } }
+    let interrupted = interrupted_locked_abi(limits, 0) != PENDING || interrupted_locked_abi(peer_limits, 0) != PENDING
+    if check_cancel { unsafe { keel_os_mutex_unlock(gate) } }
+    if interrupted { return false }
+
+    let actor_first = actor != 0 && actor < other
+    let first = if actor_first { actor } else { other }
+    let second = if actor_first { other } else { actor }
+    op_lock(first)
+    if second != 0 { op_lock(second) }
+    let stale = unsafe { keel_wait_op_outcome(other) } != PENDING
+    let matched = !stale && (actor == 0 || unsafe { keel_wait_op_outcome(actor) } == PENDING)
+    if matched {
+        if out != 0 { write[i64](out, value) }
+        let actor_wake = if actor == 0 { empty_wake() }
+            else { unsafe { keel_wait_op_claim_locked(actor, READY, arm_of(waiter), 0) } }
+        write[Wake](wakes, actor_wake)
+        write[Wake](wake_at(wakes, 1), unsafe { keel_wait_op_claim_locked(other, READY, arm_of(peer), 0) })
+    }
+    if second != 0 { op_unlock(second) }
+    op_unlock(first)
+    if stale || matched { retire(peer) }
+    return matched
+}
+
+fn direct_commit(ch: usize, waiter: usize, value: i64, wake: usize) -> i32 {
+    let op = wait_op(waiter)
+    if sync_interrupted(op_limits(op), 0) != PENDING { return -1 }
+    op_lock(op)
+    if unsafe { keel_wait_op_outcome(op) } != PENDING {
+        op_unlock(op)
+        retire(waiter)
+        return -1
+    }
+    let direct = mpmc_claim_direct(ch, value)
+    if direct == 2 {
+        let out = transfer(waiter).delivery.out
+        if out != 0 { write[i64](out, value) }
+        write[Wake](wake, unsafe { keel_wait_op_claim_locked(op, READY, arm_of(waiter), 0) })
+    }
+    op_unlock(op)
+    if direct == 2 {
+        if read[Wake](wake).target == 0 { return 0 }
+        retire(waiter)
+    }
+    return direct
+}
+
+// The source gate keeps both queue nodes live until arbitration
 // commits or rejects their operation pair.
 fn rendezvous(waiter: usize, limits: usize, wakes: usize) -> bool {
     let ch = owner_of(waiter)
@@ -118,7 +175,7 @@ fn rendezvous(waiter: usize, limits: usize, wakes: usize) -> bool {
         if wait_op(peer) == reserved || other.reserve { continue }
         let destination = if actor.send { other.out } else { actor.out }
         let value = if actor.send { actor.value } else { other.value }
-        if unsafe { keel_sync_channel_pair(waiter, peer, limits, wakes, destination, value) } { return true }
+        if claim_pair(waiter, peer, limits, wakes, destination, value) { return true }
     }
     return false
 }
@@ -183,7 +240,7 @@ fn try_direct(ch: usize, value: i64, wake: usize) -> bool {
         while node != 0 {
             let waiter = waiter_for(node)
             node = word(node, 1)
-            let direct = keel_sync_channel_direct_commit(ch, waiter, value, wake)
+            let direct = direct_commit(ch, waiter, value, wake)
             if direct < 0 { continue }
             if direct == 0 { break }
             kova_channel_unlock(ch)

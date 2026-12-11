@@ -72,7 +72,6 @@ typedef struct {
 
 extern keel_os_mutex_t* keel_os_mutex_create(void);
 extern void keel_os_mutex_delete(keel_os_mutex_t* mutex);
-extern keel_os_mutex_t* kova_sync_cancel_gate(void);
 extern sync_source_t* kova_sync_source_for(const void* resource);
 
 static bool source_init(sync_source_t* source) {
@@ -184,11 +183,6 @@ static sync_limits_t sync_limits(keel_cancel_state_t* cancel, int64_t deadline) 
     return limits;
 }
 
-static bool sync_has_cancel(const sync_limits_t* limits) {
-    return limits && (limits->cancel || limits->count);
-}
-
-extern keel_wait_outcome_t kova_sync_interrupted_locked(const sync_limits_t*, size_t*);
 extern keel_wait_outcome_t keel_sync_interrupted(const sync_limits_t*, size_t*);
 extern keel_wait_outcome_t keel_sync_try_commit(sync_waiter_t*, const sync_limits_t*, size_t*);
 extern void keel_sync_retire_waiter(sync_waiter_t*);
@@ -225,11 +219,6 @@ static void sync_waiter_bind_node(sync_waiter_t* w, keel_wait_op_t* op) {
     w->node->op = op;
     w->node->arm_index = w->arm;
     w->node->owner_ctx = w;
-}
-
-static const sync_limits_t* sync_op_limits(const keel_wait_op_t* op) {
-    const sync_request_t* request = op->user;
-    return request ? &request->limits : NULL;
 }
 
 static void sync_register(sync_waiter_t* waiter) {
@@ -405,7 +394,6 @@ keel_mpmc_chan_t* keel_sync_channel_allocate(size_t ring_size) {
 
 extern int32_t keel_sync_channel_apply(keel_mpmc_chan_t* ch, bool send, bool reserve,
                                         int64_t value, int64_t* out, keel_wait_op_t* receiver);
-extern int32_t keel_sync_ring_claim_direct(keel_mpmc_chan_t* ch, int64_t value);
 
 _Static_assert(offsetof(keel_mpmc_chan_t, recv_waiters) == 256, "channel receiver hint offset");
 _Static_assert(offsetof(keel_mpmc_chan_t, send_waiters) == 320, "channel sender hint offset");
@@ -450,74 +438,6 @@ void keel_mpmc_chan_destroy(keel_mpmc_chan_t* ch) {
     if (ch->reserved) keel_trap("channel destroyed with an outstanding send permit");
     keel_os_mutex_delete(ch->source.gate);
     chan_free(ch);
-}
-
-/* Rendezvous is the only path with two operation gates. Take them in address
- * order because two selects can have opposite arms on different channels. */
-bool keel_sync_channel_pair(sync_waiter_t* waiter, sync_waiter_t* peer,
-                             const sync_limits_t* limits, keel_carrier_waker_t wakes[2],
-                             int64_t* out, int64_t value) {
-    keel_wait_op_t* actor = waiter->node->op;
-    keel_wait_op_t* other = peer->node->op;
-    if (actor == other) return false;
-
-    const sync_limits_t* peer_limits = sync_op_limits(other);
-    bool check_cancel = sync_has_cancel(limits) || sync_has_cancel(peer_limits);
-    size_t interrupted_arm = KEEL_WAIT_NO_ARM;
-    if (check_cancel) {
-        keel_os_mutex_lock(kova_sync_cancel_gate());
-    }
-    bool interrupted = kova_sync_interrupted_locked(limits, &interrupted_arm) != KEEL_WAIT_PENDING ||
-                       kova_sync_interrupted_locked(peer_limits, &interrupted_arm) != KEEL_WAIT_PENDING;
-    if (check_cancel) keel_os_mutex_unlock(kova_sync_cancel_gate());
-    if (interrupted) return false;
-
-    keel_wait_op_t* first = other;
-    keel_wait_op_t* second = actor;
-    if (actor && (uintptr_t)actor < (uintptr_t)other) {
-        first = actor;
-        second = other;
-    }
-    keel_wait_gate_lock(&first->gate);
-    if (second) keel_wait_gate_lock(&second->gate);
-
-    bool stale = keel_wait_op_outcome(other) != KEEL_WAIT_PENDING;
-    bool matched = !stale && (!actor || keel_wait_op_outcome(actor) == KEEL_WAIT_PENDING);
-    if (matched) {
-        if (out) *out = value;
-        wakes[0] = actor ? keel_wait_op_claim_locked(actor, KEEL_WAIT_COMPLETED, waiter->arm, 0)
-                         : (keel_carrier_waker_t){0};
-        wakes[1] = keel_wait_op_claim_locked(other, KEEL_WAIT_COMPLETED, peer->arm, 0);
-    }
-    if (second) keel_wait_gate_unlock(&second->gate);
-    keel_wait_gate_unlock(&first->gate);
-    if (stale || matched) keel_sync_retire_waiter(peer);
-    return matched;
-}
-
-int32_t keel_sync_channel_direct_commit(keel_mpmc_chan_t* ch, sync_waiter_t* waiter,
-                                        int64_t value, keel_carrier_waker_t* wake) {
-    keel_wait_op_t* op = waiter->node->op;
-    size_t interrupted_arm = KEEL_WAIT_NO_ARM;
-    if (keel_sync_interrupted(sync_op_limits(op), &interrupted_arm) != KEEL_WAIT_PENDING) return -1;
-    keel_wait_gate_lock(&op->gate);
-    if (keel_wait_op_outcome(op) != KEEL_WAIT_PENDING) {
-        keel_wait_gate_unlock(&op->gate);
-        keel_sync_retire_waiter(waiter);
-        return -1;
-    }
-    int32_t direct = keel_sync_ring_claim_direct(ch, value);
-    if (direct == 2) {
-        channel_transfer_t* transfer = waiter->data;
-        if (transfer->out) *transfer->out = value;
-        *wake = keel_wait_op_claim_locked(op, KEEL_WAIT_COMPLETED, waiter->arm, 0);
-    }
-    keel_wait_gate_unlock(&op->gate);
-    if (direct == 2) {
-        if (!wake->target) return 0;
-        keel_sync_retire_waiter(waiter);
-    }
-    return direct;
 }
 
 static keel_wait_outcome_t channel_try_commit(sync_waiter_t* waiter, const sync_limits_t* limits,
