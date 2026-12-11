@@ -17,16 +17,16 @@ package tests.conformance.std_prod_primitives
 
 import rt.obs.incident_sink.{init_pre_reserved_incident_sink}
 import rt.obs.ledger.{OwnerResourceLedger, can_reclaim_canceled_region, init_owner_ledger}
-import std.mem.foreign_lease.{ForeignMemoryLedger, SUB_BUCKET_DATA, SUB_BUCKET_FFI_ARROW}
+import std.sys.foreign_lease.{ForeignMemoryLedger, SUB_BUCKET_DATA, SUB_BUCKET_FFI_ARROW}
 
 import std.diag.progress.{PROGRESS_INCIDENT_STALLED, ProgressIncident, ProgressProvider}
-import std.sync.narrow_cap.{BoundedSpanLinks4, CausalContext, ConnCap, NarrowCap, RetryBudget, TxCap}
+import std.obs.narrow_cap.{BoundedSpanLinks4, CausalContext, ConnCap, NarrowCap, RetryBudget, TxCap}
 import std.sync.byte_channel.{
     ByteBoundedChannel, ByteChanErr, HOLD_REASON_BYTE_QUOTA_FULL,
 }
 import std.sync.permit_pool.{HOLD_REASON_PERMIT_EXHAUSTED, PermitErr, PermitPool}
 import std.sync.{Mutex}
-import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
+import std.task.{SpawnErr, TaskMgr, TaskScope, monotonic_now_ns}
 
 fn verify_byte_quota_conservation() -> bool {
     let mut channel = ByteBoundedChannel[i64].create(64)
@@ -141,7 +141,7 @@ fn test_byte_concurrent_fifo() {
         let mut index: i64 = 0
         while index < 256 {
             let ticket = channel.reserve_until(1, deadline) catch { assert(false); return }
-            let _ = channel.send(ticket, ByteTestEnvelope { index: index, checksum: index * 3 }) catch { assert(false); return }
+            channel.send(ticket, ByteTestEnvelope { index: index, checksum: index * 3 }) catch { assert(false); return }
             index += 1
         }
         channel.close()
@@ -159,7 +159,7 @@ fn test_byte_concurrent_fifo() {
             _ => assert(false),
         }
     }) catch { assert(false) }
-    assert_eq(scope.join(), 0)
+    assert(scope.join().is_ok())
     let snapshot = channel.snapshot()
     assert_eq(snapshot.used_bytes, 0)
     assert_eq(snapshot.reserved_bytes, 0)
@@ -170,20 +170,21 @@ fn test_byte_concurrent_fifo() {
 fn verify_permit_conservation_and_timeout() {
     let pool = PermitPool.create(17, 2)
     defer pool.destroy()
-    let (_, move first) = pool.try_acquire(2, 1000)
+    let first = pool.try_acquire(2)
     let lease = first catch { assert(false); return }
-    let (_, move exhausted) = pool.try_acquire(1, 3000)
+    let exhausted = pool.try_acquire(1)
     match exhausted {
         Err(PermitErr.Exhausted(code)) => assert_eq(code, HOLD_REASON_PERMIT_EXHAUSTED),
         _ => assert(false),
     }
-    let (_, move timed) = pool.acquire_until(1, monotonic_now_ns() + 1000000)
+    let timed = pool.acquire_until(1, monotonic_now_ns() + 1000000)
     match timed {
         Err(PermitErr.TimedOut) => {},
         _ => assert(false),
     }
     assert_eq(pool.snapshot().available_permits, 0)
-    let (_, returned) = pool.release(lease, 1001001)
+    let released_at = lease.acquired_mono_ns + 1000001
+    let returned = pool.release(lease, released_at)
     assert_eq(returned catch { assert(false); return }, 2)
     let snapshot = pool.snapshot()
     assert_eq(snapshot.available_permits, 2)
@@ -201,23 +202,24 @@ fn verify_permit_concurrent_release() {
     let deadline = monotonic_now_ns() + 5000000000
     let scope = TaskScope.create(manager, deadline)
     defer scope.destroy()
-    let (_, move held) = pool.try_acquire(4, 0)
+    let held = pool.try_acquire(4)
     let initial = held catch { assert(false); return }
     let mut index: i64 = 0
     while index < 32 {
         scope.spawn(move || {
-            let (_, move acquired) = pool.acquire_until(1, deadline)
+            let acquired = pool.acquire_until(1, deadline)
             let lease = acquired catch { assert(false); return }
             let acquired_at = lease.acquired_mono_ns
-            let (_, result) = pool.release(lease, acquired_at)
+            let result = pool.release(lease, acquired_at)
             let _ = result catch { assert(false); return }
         }) catch { assert(false) }
         index += 1
     }
     // Admission may race the release, including publication before a waiter parks.
-    let (_, returned) = pool.release(initial, 1800000000001)
+    let released_at = initial.acquired_mono_ns + 1800000000001
+    let returned = pool.release(initial, released_at)
     let _ = returned catch { assert(false); return }
-    assert_eq(scope.join(), 0)
+    assert(scope.join().is_ok())
     let snapshot = pool.snapshot()
     assert_eq(snapshot.available_permits, 4)
     assert_eq(snapshot.live_leases, 0)
@@ -341,17 +343,25 @@ fn test_inline_foreign_claim_replay() {
     assert_eq(settled.external_registered_bytes, 0)
 }
 
+@test("signed monotonic progress age crosses zero")
+fn test_progress_signed_elapsed() {
+    let mut provider = ProgressProvider.new(2)
+    let sink = init_pre_reserved_incident_sink(0, 0, 0, false, false)
+    let (snapshot, report) = provider.observe_with_sink(0, 1, -1, 1, sink, false)
+    assert_eq(snapshot.oldest_active_age_ns, 2)
+}
+
 @test("KOV-1323 monotonic progress trips and admits one incident per stall")
 fn test_progress_stall_incident() {
-    let provider = ProgressProvider.create(2)
+    let mut provider = ProgressProvider.new(2)
     let record_bytes = builtin.lossy_to[u64](sizeof[ProgressIncident]())
     let sink = init_pre_reserved_incident_sink(0, record_bytes, record_bytes * 2, false, false)
-    let (started, progress, first) = provider.observe_with_sink(8, 3, 100, 120, sink, false)
+    let (progress, first) = provider.observe_with_sink(8, 3, 100, 120, sink, false)
     assert(!progress.circuit_tripped && first.record == None)
     assert_eq(progress.oldest_active_age_ns, 20)
-    let (stalled, waiting, second) = started.observe_with_sink(7, 3, 100, 130, first.sink, false)
+    let (waiting, second) = provider.observe_with_sink(7, 3, 100, 130, first.sink, false)
     assert_eq(waiting.stall_streak, 1)
-    let (tripped, blocked, incident) = stalled.observe_with_sink(8, 3, 100, 125, second.sink, false)
+    let (blocked, incident) = provider.observe_with_sink(8, 3, 100, 125, second.sink, false)
     assert(blocked.tripped_now)
     let Some(record) = incident.record else { assert(false); return }
     assert_eq(record.reason, PROGRESS_INCIDENT_STALLED)
@@ -362,15 +372,15 @@ fn test_progress_stall_incident() {
     assert_eq(record.stall_streak, 2)
     assert_eq(incident.sink.hourly_bytes_used, record_bytes)
 
-    let (still_tripped, stable, quiet) = tripped.observe_with_sink(8, 3, 100, 150, incident.sink, false)
+    let (stable, quiet) = provider.observe_with_sink(8, 3, 100, 150, incident.sink, false)
     assert(stable.circuit_tripped && !stable.tripped_now && quiet.record == None)
-    let (idle, empty, idle_report) = still_tripped.observe_with_sink(0, 0, 100, 160, quiet.sink, false)
+    let (empty, idle_report) = provider.observe_with_sink(0, 0, 100, 160, quiet.sink, false)
     assert(!empty.circuit_tripped)
-    assert_eq(idle.last_completed_seq, 8)
+    assert_eq(provider.last_completed_seq, 8)
     assert_eq(empty.oldest_active_age_ns, 0)
-    let (waiting_again, started_again, idle_sink) = idle.observe_with_sink(7, 2, 160, 170, idle_report.sink, false)
+    let (started_again, idle_sink) = provider.observe_with_sink(7, 2, 160, 170, idle_report.sink, false)
     assert_eq(started_again.stall_streak, 1)
-    let (_, second_trip, dropped) = waiting_again.observe_with_sink(7, 2, 160, 180, idle_sink.sink, true)
+    let (second_trip, dropped) = provider.observe_with_sink(7, 2, 160, 180, idle_sink.sink, true)
     assert(second_trip.tripped_now && dropped.record == None)
     assert_eq(dropped.sink.dropped_io_backpressure, 1)
     assert_eq(dropped.sink.hourly_bytes_used, record_bytes)
@@ -438,7 +448,7 @@ fn test_retry_budget_fanout() {
         }) catch { assert(false) }
         index += 1
     }
-    assert_eq(scope.join(), 0)
+    assert(scope.join().is_ok())
     let settled = budget.snapshot()
     assert_eq(settled.remaining, 0)
     assert_eq(settled.spent, 257)
@@ -450,7 +460,7 @@ fn test_retry_budget_fanout() {
 fn test_byte_cancel_wait() {
     let channel = ByteBoundedChannel[i64].create(1)
     defer channel.destroy()
-    let _ = channel.try_send(1, 42) catch { assert(false); return }
+    channel.try_send(1, 42) catch { assert(false); return }
     let manager = TaskMgr.local(0)
     defer manager.destroy()
     let scope = TaskScope.create(manager, 0)
@@ -464,7 +474,7 @@ fn test_byte_cancel_wait() {
     }) catch { assert(false); return }
     manager.spawn(move || { scope.cancel() }) catch { assert(false); return }
     assert(manager.join(monotonic_now_ns() + 5000000000))
-    assert_eq(scope.join(), -1)
+    assert(scope.join() == Err(SpawnErr.ShuttingDown))
     assert_eq(channel.snapshot().reserved_bytes, 0)
     assert_eq(channel.try_recv() catch { assert(false); return }, 42)
     let reservation = channel.reserve(1) catch { assert(false); return }
@@ -477,8 +487,8 @@ fn test_byte_cancel_wait() {
 fn test_byte_reservation_fifo() {
     let channel = ByteBoundedChannel[i64].create(10)
     defer channel.destroy()
-    let _ = channel.try_send(1, 1) catch { assert(false); return }
-    let _ = channel.try_send(9, 9) catch { assert(false); return }
+    channel.try_send(1, 1) catch { assert(false); return }
+    channel.try_send(9, 9) catch { assert(false); return }
     let manager = TaskMgr.local(0)
     defer manager.destroy()
     let deadline = monotonic_now_ns() + 5000000000
@@ -516,8 +526,8 @@ fn test_byte_reservation_head_retirement() {
 fn verify_byte_reservation_head_retirement(cancel_head: bool) {
     let channel = ByteBoundedChannel[i64].create(10)
     defer channel.destroy()
-    let _ = channel.try_send(1, 1) catch { assert(false); return }
-    let _ = channel.try_send(9, 9) catch { assert(false); return }
+    channel.try_send(1, 1) catch { assert(false); return }
+    channel.try_send(9, 9) catch { assert(false); return }
     let manager = TaskMgr.local(0)
     defer manager.destroy()
     let scope = TaskScope.create(manager, 0)
@@ -543,7 +553,7 @@ fn verify_byte_reservation_head_retirement(cancel_head: bool) {
         if cancel_head { scope.cancel() }
     }) catch { assert(false); return }
     assert(manager.join(deadline))
-    assert_eq(scope.join(), if cancel_head { -1 } else { 0 })
+    assert(scope.join() == if cancel_head { Err(SpawnErr.ShuttingDown) } else { Ok(void) })
     assert_eq(channel.snapshot().live_reservations, 0)
 }
 
@@ -555,41 +565,41 @@ fn test_permit_wake_before_park_and_shutdown() {
     defer manager.destroy()
     let scope = TaskScope.create(manager, 0)
     defer scope.destroy()
-    let (_, move held) = pool.try_acquire(2, 0)
+    let held = pool.try_acquire(2)
     let initial = held catch { assert(false); return }
 
     scope.spawn(move || {
-        let (_, move acquired) = pool.acquire(2)
+        let acquired = pool.acquire(2)
         let lease = acquired catch { assert(false); return }
         let acquired_at = lease.acquired_mono_ns
-        let (_, returned) = pool.release(lease, acquired_at)
+        let returned = pool.release(lease, acquired_at)
         let _ = returned catch { assert(false); return }
     }) catch { assert(false); return }
-    let (_, returned) = pool.release(initial, 0)
+    let returned = pool.release(initial, 0)
     let _ = returned catch { assert(false); return }
     assert_eq(manager.completed(), 0)
     assert(manager.join(monotonic_now_ns() + 5000000000))
-    assert_eq(scope.join(), 0)
+    assert(scope.join().is_ok())
     assert_eq(pool.snapshot().available_permits, 2)
 
-    let (_, move held_again) = pool.try_acquire(2, 0)
+    let held_again = pool.try_acquire(2)
     let initial_again = held_again catch { assert(false); return }
     let canceled_scope = TaskScope.create(manager, 0)
     defer canceled_scope.destroy()
     canceled_scope.spawn(move || {
-        let (_, move acquired) = pool.acquire(1)
+        let acquired = pool.acquire(1)
         assert(match acquired { Err(PermitErr.Canceled) => true, _ => false })
     }) catch { assert(false); return }
     manager.spawn(move || { canceled_scope.cancel() }) catch { assert(false); return }
     manager.spawn(move || {
-        let (_, move acquired) = pool.acquire(1)
+        let acquired = pool.acquire(1)
         assert(match acquired { Err(PermitErr.Closed) => true, _ => false })
     }) catch { assert(false); return }
     manager.spawn(move || { pool.close() }) catch { assert(false); return }
     assert(manager.join(monotonic_now_ns() + 5000000000))
-    assert_eq(canceled_scope.join(), -1)
+    assert(canceled_scope.join() == Err(SpawnErr.ShuttingDown))
     assert_eq(pool.snapshot().canceled, 1)
-    let (_, final_release) = pool.release(initial_again, 0)
+    let final_release = pool.release(initial_again, 0)
     let _ = final_release catch { assert(false); return }
     let snapshot = pool.snapshot()
     assert(snapshot.closed)

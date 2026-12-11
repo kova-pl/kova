@@ -5,6 +5,7 @@ import state
 import lexer
 import move_flow
 import kinds
+import lint.registry
 import rt_atomic_intrinsics.{is_rt_atomic_intrinsic_symbol, rt_atomic_llvm_op_kind}
 import rt_pkg_policy.{is_rt_package_name}
 import std.collections.{Vec}
@@ -76,7 +77,9 @@ fn annotation_word_argument(st: CompilerState, arg: i64) -> String {
 fn annotation_policy_rule(st: CompilerState, entry: i64) -> String {
     let first = ivec_get(annotation_arguments(st, entry), 0)
     if first == 0 || ivec_get(first, 0) >= 0 { return "" }
-    return annotation_word_argument(st, first)
+    let name = annotation_word_argument(st, first)
+    let slug = driver_lint_rule(name)
+    return if slug == "" { name } else { slug }
 }
 
 fn hard_diagnostic_name(name: String) -> bool {
@@ -91,26 +94,36 @@ fn hard_diagnostic_name(name: String) -> bool {
 
 fn annotation_scope(st: CompilerState, subject: i64, parent: i64) -> i64 {
     let entries = annotations_at(st, subject)
-    if entries == 0 { return parent }
+    let mut found = false
+    let mut i = 0
+    while i < ivec_len(entries) {
+        let name = annotation_name(ivec_get(entries, i))
+        if name == "allow" || name == "expect" || name == "deny" || name == "forbid" { found = true; break }
+        i += 1
+    }
+    if !found { return parent }
     let scope = ivec_new()
     let _records = ivec_push(scope, entries)
     let _parent = ivec_push(scope, parent)
     return scope
 }
 
+fn record_lint_policy_range(st: CompilerState, first: i64, last: i64) {
+    let scope = read_state_cell(st.policy_scope)
+    if scope == 0 || read_state_cell(st.emit_lints) == 0 { return }
+    let _first = ivec_push(st.lint_policy_ranges, first)
+    let _last = ivec_push(st.lint_policy_ranges, last)
+    let _scope = ivec_push(st.lint_policy_ranges, scope)
+}
+
 fn known_policy_rule(rule: String) -> bool {
-    return str_eq(rule, "must_use") || str_eq(rule, "deprecated") ||
-        str_eq(rule, "unfulfilled_expect") || str_eq(rule, "unused_variable") ||
-        str_eq(rule, "unused_import") || str_eq(rule, "unused_mut") ||
-        str_eq(rule, "dead_code") || str_eq(rule, "unreachable_code") ||
-        str_eq(rule, "shadowed_binding") || str_eq(rule, "unclosed_resource") ||
-        str_eq(rule, "bare_anyerror_erasure")
+    return driver_lint_rule(rule) != ""
 }
 
 fn register_expect_annotation(st: CompilerState, entry: i64, rule: String) {
     let mut i: i64 = 0
     while i < ivec_len(st.expect_entries) {
-        if ivec_get(st.expect_entries, i) == entry { return }
+        if ivec_get(ivec_get(st.expect_entries, i), 0) == ivec_get(entry, 0) { return }
         i += 1
     }
     let _e = ivec_push(st.expect_entries, entry)
@@ -125,7 +138,7 @@ fn fulfill_expect_in_records(st: CompilerState, records: i64, rule: String) -> b
         if str_eq(annotation_name(entry), "expect") && str_eq(annotation_policy_rule(st, entry), rule) {
             let mut j: i64 = 0
             while j < ivec_len(st.expect_entries) {
-                if ivec_get(st.expect_entries, j) == entry {
+                if ivec_get(ivec_get(st.expect_entries, j), 0) == ivec_get(entry, 0) {
                     ivec_set(st.expect_fulfilled, j, 1)
                     return true
                 }
@@ -191,6 +204,7 @@ fn effective_policy(st: CompilerState, pos: i64, rule: String) -> i64 {
 
 fn validate_annotation_policy(st: CompilerState, records: i64, entry: i64, name: String) {
     let pos = ivec_get(entry, 0)
+    write_state_cell(st.has_warning_policies, 1)
     let rule = annotation_policy_rule(st, entry)
     if hard_diagnostic_name(rule) {
         report_error_at(st, pos, "E0807", "policy cannot govern hard language error " + rule)
@@ -420,7 +434,7 @@ fn kir_direct_target(value: String) -> String {
     return str_slice(value, 6, end)
 }
 
-fn check_must_use(st: CompilerState, pos: i64, value: String, ty: i64) {
+fn must_use_annotation(st: CompilerState, value: String, ty: i64) -> i64 {
     let name = kir_direct_target(value)
     let id = lookup_fn(st, name)
     let mut annotation = function_annotation(st, id, "must_use")
@@ -428,7 +442,13 @@ fn check_must_use(st: CompilerState, pos: i64, value: String, ty: i64) {
         aggregate_kind(st, ty) <= AGG_ENUM {
         annotation = annotation_named(st, ivec_get(aggregate_entry(st, ty), 0) - 1, "must_use")
     }
-    if annotation != 0 {
+    return annotation
+}
+
+fn check_must_use(st: CompilerState, pos: i64, annotation: i64) {
+    if annotation == 0 { return }
+    let policy = effective_policy(st, pos, "must_use")
+    if read_state_cell(st.emit_lints) == 0 || policy == POLICY_EXPECT || policy >= POLICY_DENY {
         warn_policy(st, pos, "must_use", "unused value: " + template_text(token_text(st, ivec_get(annotation, 1))))
     }
 }
@@ -796,16 +816,18 @@ fn modeled_non_io_foreign(st: CompilerState, id: i64, flags: i64) -> bool {
     }
     // These operations use process-local memory and retain their declared
     // allocation and suspension guarantees.
+    if owner == "std.internal.allocation" && (name == "malloc" || name == "free") {
+        return true
+    }
     if owner == "std.mem" &&
-        (name == "malloc" || name == "free" ||
-         name == "keel_mem_cell_alloc" || name == "keel_island_create_root" ||
+        (name == "keel_mem_cell_alloc" || name == "keel_island_create_root" ||
          name == "keel_arena_create" || name == "keel_arena_alloc" || name == "keel_local_gc_create") {
         return true
     }
     if owner == "std.internal.rt" &&
         (name == "keel_chunk_mgr_create" || name == "keel_chunk_mgr_alloc" || name == "keel_str_slice_cstr" ||
          name == "keel_str_eq_cstr" || name == "keel_bytes_data" || name == "keel_bytes_commit" ||
-         name == "keel_bytes_len" || name == "keel_bytes_at") {
+         name == "keel_bytes_len" || name == "keel_bytes_at" || name == "keel_task_local_pop") {
         return true
     }
     if owner == "std.bytes" &&
@@ -836,11 +858,10 @@ fn modeled_non_io_foreign(st: CompilerState, id: i64, flags: i64) -> bool {
         return true
     }
     if owner == "std.task" &&
-        (name == "keel_task_local_create" || name == "keel_task_local_push" ||
-         name == "keel_task_local_pop" || name == "keel_task_local_get") {
+        (name == "keel_task_local_create" || name == "keel_task_local_push" || name == "keel_task_local_get") {
         return true
     }
-    if owner == "std.sync" &&
+    if owner == "std.obs.narrow_cap" &&
         (name == "keel_retry_counter_init" || name == "keel_retry_counter_load" ||
          name == "keel_retry_counter_try_debit") {
         return true

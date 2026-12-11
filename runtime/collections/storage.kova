@@ -1,0 +1,98 @@
+//! Common storage operations for the mutable runtime buffers.
+
+package rt.collections.storage
+
+extern "C" fn malloc(size: usize) -> usize
+extern "C" fn realloc(address: usize, size: usize) -> usize
+extern "C" fn calloc(count: usize, size: usize) -> usize
+extern "C" fn free(address: usize)
+extern "C" fn keel_mem_has_scoped_arena() -> bool
+extern "C" fn keel_mem_current() -> usize
+
+pub extern "C" fn keel_mem_scoped_alloc(arena: usize, size: usize, alignment: usize) -> usize
+pub extern "C" fn memcpy(destination: usize, source: usize, size: usize) -> usize
+pub extern "C" fn memmove(destination: usize, source: usize, size: usize) -> usize
+pub extern "C" fn memset(destination: usize, fill: i32, size: usize) -> usize
+pub extern "C" fn strlen(address: usize) -> usize
+pub extern "C" fn memcmp(left: usize, right: usize, size: usize) -> i32
+pub extern "C" fn memchr(address: usize, byte: i32, size: usize) -> usize
+pub extern "C" fn keel_trap(message: String)
+
+pub fn byte_limit() -> usize {
+    return ~(0 as usize) >> (if sizeof[usize]() == 8 { 1 } else { 0 })
+}
+
+pub fn scoped_arena() -> usize {
+    return if unsafe { keel_mem_has_scoped_arena() } { unsafe { keel_mem_current() } } else { 0 }
+}
+
+extern "C" fn keel_rt_audit_allow_alloc() -> bool
+extern "C" fn keel_rt_audit_resize(old_size: usize, size: usize)
+extern "C" fn keel_rt_audit_change_handles(delta: i32)
+
+@cfg(target_os: "linux")
+pub fn allow_allocation() -> bool { return unsafe { keel_rt_audit_allow_alloc() } }
+
+@cfg(target_os: "macos")
+pub fn allow_allocation() -> bool { return unsafe { keel_rt_audit_allow_alloc() } }
+
+@cfg(target_os: "windows")
+pub fn allow_allocation() -> bool { return unsafe { keel_rt_audit_allow_alloc() } }
+
+@cfg(target_os: "unknown")
+pub fn allow_allocation() -> bool { return true }
+
+@cfg(target_os: "linux")
+pub fn account_bytes(old_size: usize, size: usize) { unsafe { keel_rt_audit_resize(old_size, size) } }
+
+@cfg(target_os: "macos")
+pub fn account_bytes(old_size: usize, size: usize) { unsafe { keel_rt_audit_resize(old_size, size) } }
+
+@cfg(target_os: "windows")
+pub fn account_bytes(old_size: usize, size: usize) { unsafe { keel_rt_audit_resize(old_size, size) } }
+
+@cfg(target_os: "unknown")
+pub fn account_bytes(old_size: usize, size: usize) {}
+
+@cfg(target_os: "linux")
+pub fn account_handles(delta: i32) { unsafe { keel_rt_audit_change_handles(delta) } }
+
+@cfg(target_os: "macos")
+pub fn account_handles(delta: i32) { unsafe { keel_rt_audit_change_handles(delta) } }
+
+@cfg(target_os: "windows")
+pub fn account_handles(delta: i32) { unsafe { keel_rt_audit_change_handles(delta) } }
+
+@cfg(target_os: "unknown")
+pub fn account_handles(delta: i32) {}
+
+pub fn allocate(size: usize) -> usize {
+    if !allow_allocation() { return 0 }
+    let address = unsafe { malloc(size) }
+    if address != 0 { account_bytes(0, size) }
+    return address
+}
+
+pub fn allocate_zeroed(size: usize) -> usize {
+    if !allow_allocation() { return 0 }
+    let address = unsafe { calloc(1, size) }
+    if address != 0 { account_bytes(0, size) }
+    return address
+}
+
+pub fn resize(address: usize, old_size: usize, size: usize) -> usize {
+    if !allow_allocation() { return 0 }
+    let data = unsafe { realloc(address, size) }
+    if data != 0 { account_bytes(old_size, size) }
+    return data
+}
+
+pub fn release(address: usize, size: usize) {
+    if address == 0 { return }
+    unsafe { free(address) }
+    account_bytes(size, 0)
+}
+
+pub fn allocate_in(arena: usize, size: usize, alignment: usize) -> usize {
+    return if arena != 0 { unsafe { keel_mem_scoped_alloc(arena, size, alignment) } } else { allocate(size) }
+}

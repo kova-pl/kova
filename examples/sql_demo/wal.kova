@@ -15,7 +15,7 @@ const SQL_WAL_OVERHEAD: i64 = 24
 const SQL_WAL_MAGIC: u64 = 0x314c534b // KSL1
 const SQL_WAL_COMMITTED: u64 = 0x454e4f44 // DONE
 
-fn sql_bytes(capacity: i64) -> Result[Bytes, SqlRuntimeErr] {
+fn sql_bytes(capacity: i64) -> Result[Bytes, SqlErr] {
     return Ok(Bytes.owned_with_capacity(capacity) catch { return Err(sql_oom()) })
 }
 
@@ -37,7 +37,7 @@ fn sql_wal_number(address: i64, width: i64) -> u64 {
     return number
 }
 
-fn sql_wal_put(bytes: Bytes, number: u64, width: i64) -> Result[void, SqlRuntimeErr] {
+fn sql_wal_put(bytes: Bytes, number: u64, width: i64) -> Result[void, SqlErr] {
     bytes.reserve(width) catch { return Err(sql_oom()) }
     let start = bytes.len()
     let address = sql_bytes_address(bytes) + start
@@ -52,7 +52,7 @@ fn sql_wal_put(bytes: Bytes, number: u64, width: i64) -> Result[void, SqlRuntime
     return Ok(void)
 }
 
-fn sql_wal_put_text(bytes: Bytes, text: SqlText) -> Result[void, SqlRuntimeErr] {
+fn sql_wal_put_text(bytes: Bytes, text: SqlText) -> Result[void, SqlErr] {
     try sql_wal_put(bytes, builtin.lossy_to[u64](text.length), 8)
     bytes.reserve(text.length) catch { return Err(sql_oom()) }
     let start = bytes.len()
@@ -66,7 +66,7 @@ fn sql_wal_put_text(bytes: Bytes, text: SqlText) -> Result[void, SqlRuntimeErr] 
     return Ok(void)
 }
 
-fn sql_wal_encode(bytes: Bytes, snapshot: SqlSnapshot) -> Result[void, SqlRuntimeErr] {
+fn sql_wal_encode(bytes: Bytes, snapshot: SqlSnapshot) -> Result[void, SqlErr] {
     try sql_wal_put(bytes, builtin.lossy_to[u64](snapshot.tables.len()), 8)
     let mut t = 0
     while t < snapshot.tables.len() {
@@ -112,19 +112,19 @@ struct SqlWalInput {
 impl SqlWalInput {
     fn left(self) -> i64 { return self.length - self.pos }
 
-    fn take(mut self, size: u64) -> Result[i64, SqlRuntimeErr] {
+    fn take(mut self, size: u64) -> Result[i64, SqlErr] {
         if size > builtin.lossy_to[u64](self.left()) { return Err(sql_error("invalid WAL snapshot")) }
         let address = self.address + self.pos
         self.pos += builtin.lossy_to[i64](size)
         return Ok(address)
     }
 
-    fn number(mut self, width: i64) -> Result[u64, SqlRuntimeErr] {
+    fn number(mut self, width: i64) -> Result[u64, SqlErr] {
         let address = try self.take(builtin.lossy_to[u64](width))
         return Ok(sql_wal_number(address, width))
     }
 
-    fn text(mut self, identifier: bool) -> Result[SqlText, SqlRuntimeErr] {
+    fn text(mut self, identifier: bool) -> Result[SqlText, SqlErr] {
         let size = try self.number(8)
         let address = try self.take(size)
         let length = builtin.lossy_to[i64](size)
@@ -143,7 +143,7 @@ impl SqlWalInput {
         return Ok(text)
     }
 
-    fn cell(mut self, column: SqlColumnType) -> Result[SqlValue, SqlRuntimeErr] {
+    fn cell(mut self, column: SqlColumnType) -> Result[SqlValue, SqlErr] {
         let marker = try self.number(1)
         if marker == 0 { return Ok(SqlValue.Null) }
         if marker != 1 { return Err(sql_error("invalid WAL value")) }
@@ -158,7 +158,7 @@ impl SqlWalInput {
         }
     }
 
-    fn table(mut self, name: SqlText) -> Result[SqlTable, SqlRuntimeErr] {
+    fn table(mut self, name: SqlText) -> Result[SqlTable, SqlErr] {
         // Keep ownership of the name until the table constructor takes it.
         defer name.release()
         let width = try self.number(8)
@@ -200,7 +200,7 @@ impl SqlWalInput {
     }
 }
 
-fn sql_wal_decode(bytes: Bytes) -> Result[SqlSnapshot, SqlRuntimeErr] {
+fn sql_wal_decode(bytes: Bytes) -> Result[SqlSnapshot, SqlErr] {
     let mut input = SqlWalInput { address: sql_bytes_address(bytes), length: bytes.len(), pos: 0 }
     let count = try input.number(8)
     if count > builtin.lossy_to[u64](input.left() / 35) { return Err(sql_error("invalid WAL table count")) }
@@ -230,7 +230,7 @@ struct SqlRecovery {
     snapshot: SqlSnapshot,
 }
 
-fn sql_wal_replay(file: SqlFile, size: i64) -> Result[SqlRecovery, SqlRuntimeErr] {
+fn sql_wal_replay(file: SqlFile, size: i64) -> Result[SqlRecovery, SqlErr] {
     if sql_file_seek(file, 0, 0) != 0 { return Err(sql_error("cannot seek WAL file")) }
     let header = try sql_bytes(SQL_WAL_HEADER)
     defer header.destroy()
@@ -275,7 +275,7 @@ fn sql_wal_replay(file: SqlFile, size: i64) -> Result[SqlRecovery, SqlRuntimeErr
     return Ok(SqlRecovery { journal: SqlJournal { file: file, end: end, poisoned: false }, snapshot: snapshot })
 }
 
-fn sql_wal_open(path: String) -> Result[SqlRecovery, SqlRuntimeErr] {
+fn sql_wal_open(path: String) -> Result[SqlRecovery, SqlErr] {
     let opened = try sql_file_open(path)
     let recovery = sql_wal_replay(opened.file, opened.size) catch error {
         sql_file_close(opened.file)
@@ -285,7 +285,7 @@ fn sql_wal_open(path: String) -> Result[SqlRecovery, SqlRuntimeErr] {
 }
 
 impl SqlJournal {
-    fn append(mut self, snapshot: SqlSnapshot) -> Result[void, SqlRuntimeErr] {
+    fn append(mut self, snapshot: SqlSnapshot) -> Result[void, SqlErr] {
         let payload = try sql_bytes(0)
         defer payload.destroy()
         try sql_wal_encode(payload, snapshot)

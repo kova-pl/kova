@@ -24,6 +24,10 @@ extern "C" fn keel_tls_close(handle: i64, deadline_ns: u64) -> i32
 
 const TLS_VERSION_1_2: i32 = 771
 
+fn tls_abi_deadline(deadline_ns: i64) -> u64 {
+    return if deadline_ns < 0 { 1 } else { builtin.bitcast[u64](deadline_ns) }
+}
+
 pub enum TlsErr {
     BackendUnavailable,
     BadConfig,
@@ -89,13 +93,16 @@ pub struct TlsClientConfig {
     pub hostname: String,
     pub ca_file: String,
     // Absolute monotonic handshake deadline in nanoseconds, or zero.
-    pub deadline_ns: u64,
+    pub deadline_ns: i64,
 }
 
 impl TlsClientConfig {
-    pub fn create(hostname: String) -> TlsClientConfig {
+    pub fn new(hostname: String) -> TlsClientConfig {
         return TlsClientConfig { hostname: hostname, ca_file: "", deadline_ns: 0 }
     }
+
+    @doc(hidden)
+    pub fn create(hostname: String) -> TlsClientConfig { return TlsClientConfig.new(hostname) }
 
     pub fn with_ca(self, ca_file: String) -> TlsClientConfig {
         return TlsClientConfig { hostname: self.hostname, ca_file: ca_file, deadline_ns: self.deadline_ns }
@@ -121,13 +128,16 @@ impl TlsClientConfig {
 pub struct TlsServerConfig {
     pub cert_file: String,
     pub key_file: String,
-    pub deadline_ns: u64,
+    pub deadline_ns: i64,
 }
 
 impl TlsServerConfig {
-    pub fn create(cert_file: String, key_file: String) -> TlsServerConfig {
+    pub fn new(cert_file: String, key_file: String) -> TlsServerConfig {
         return TlsServerConfig { cert_file: cert_file, key_file: key_file, deadline_ns: 0 }
     }
+
+    @doc(hidden)
+    pub fn create(cert_file: String, key_file: String) -> TlsServerConfig { return TlsServerConfig.new(cert_file, key_file) }
 
     // Load and validate the certificate and key before accepting connection work.
     pub fn prepare(self) -> Result[SharedTlsServerConfig, TlsErr] {
@@ -155,29 +165,33 @@ pub struct TlsStream {
 }
 
 impl TlsStream {
+    pub fn new(stream: TcpStream, config: TlsClientConfig) -> Result[TlsStream, TlsErr] {
+        return TlsStream.connect(stream, config)
+    }
+
     // The deadline is absolute monotonic time in nanoseconds, or zero.
     // On failure the caller still owns the TCP stream.
-    pub fn connect_prepared(stream: TcpStream, config: SharedTlsClientConfig, deadline_ns: u64) -> Result[TlsStream, TlsErr] {
-        let handle = unsafe { keel_tls_connect_config(stream.fd, config.handle.raw(), deadline_ns) }
+    pub fn connect_prepared(stream: TcpStream, config: SharedTlsClientConfig, deadline_ns: i64) -> Result[TlsStream, TlsErr] {
+        let handle = unsafe { keel_tls_connect_config(stream.fd, config.handle.raw(), tls_abi_deadline(deadline_ns)) }
         if handle < 0 { return Err(tls_error(handle)) }
         return Ok(TlsStream { handle: OpaqueHandle[TlsStreamTag].from_raw(handle) })
     }
 
-    pub fn accept_prepared(stream: TcpStream, config: SharedTlsServerConfig, deadline_ns: u64) -> Result[TlsStream, TlsErr] {
-        let handle = unsafe { keel_tls_accept_config(stream.fd, config.handle.raw(), deadline_ns) }
+    pub fn accept_prepared(stream: TcpStream, config: SharedTlsServerConfig, deadline_ns: i64) -> Result[TlsStream, TlsErr] {
+        let handle = unsafe { keel_tls_accept_config(stream.fd, config.handle.raw(), tls_abi_deadline(deadline_ns)) }
         if handle < 0 { return Err(tls_error(handle)) }
         return Ok(TlsStream { handle: OpaqueHandle[TlsStreamTag].from_raw(handle) })
     }
 
     // On failure the caller must close the original TCP stream.
     pub fn connect(stream: TcpStream, config: TlsClientConfig) -> Result[TlsStream, TlsErr] {
-        let handle = unsafe { keel_tls_connect_fd(stream.fd, config.hostname, config.ca_file, config.deadline_ns) }
+        let handle = unsafe { keel_tls_connect_fd(stream.fd, config.hostname, config.ca_file, tls_abi_deadline(config.deadline_ns)) }
         if handle < 0 { return Err(tls_error(handle)) }
         return Ok(TlsStream { handle: OpaqueHandle[TlsStreamTag].from_raw(handle) })
     }
 
     pub fn accept(stream: TcpStream, config: TlsServerConfig) -> Result[TlsStream, TlsErr] {
-        let handle = unsafe { keel_tls_accept_fd(stream.fd, config.cert_file, config.key_file, config.deadline_ns) }
+        let handle = unsafe { keel_tls_accept_fd(stream.fd, config.cert_file, config.key_file, tls_abi_deadline(config.deadline_ns)) }
         if handle < 0 { return Err(tls_error(handle)) }
         return Ok(TlsStream { handle: OpaqueHandle[TlsStreamTag].from_raw(handle) })
     }
@@ -249,7 +263,7 @@ impl TlsStream {
     // The deadline is absolute monotonic time in nanoseconds. Zero leaves
     // the shutdown bounded only by the current task's cancellation scope.
     pub fn close_with_deadline(self, deadline_ns: i64) -> Result[void, TlsErr] {
-        let deadline = if deadline_ns < 0 { builtin.bitcast[u64](1) } else { builtin.bitcast[u64](deadline_ns) }
+        let deadline = tls_abi_deadline(deadline_ns)
         let status = unsafe { keel_tls_close(self.handle.raw(), deadline) }
         if status < 0 { return Err(tls_error(builtin.to[i64](status))) }
         return Ok(void)

@@ -6,9 +6,11 @@ import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.encoding.{hex_decode}
 import std.fs.{OsFs}
-import std.mem.{ArenaMgr, __alloc_state, __free_state}
+import std.mem.{ArenaMgr}
+import std.sys.allocation.{allocate_state, free_state}
 import sql
 import std.sync.{Completion, Semaphore}
+import std.task.{monotonic_now_ns}
 import std.text.{contains}
 
 const MAX_I64: i64 = 9223372036854775807
@@ -19,14 +21,14 @@ const ITERATIONS: i64 = 40
 
 fn require(condition: bool) -> void { assert_eq(if condition { 1 } else { 0 }, 1) }
 
-fn error_message[T](move result: Result[T, SqlRuntimeErr]) -> String {
+fn error_message[T](move result: Result[T, SqlErr]) -> String {
     match result {
-        Err(error) => { require(error.message != ""); return error.message },
+        Err(error) => { require(error.message() != ""); return error.message() },
         Ok(_) => { require(false); return "" },
     }
 }
 
-fn assert_rows(move rows: SqlStmt, expected: []i64) -> Result[void, SqlRuntimeErr] {
+fn assert_rows(move rows: SqlStmt, expected: []i64) -> Result[void, SqlErr] {
     defer rows.finalize()
     let mut values = Vec[i64].new()
     defer values.destroy()
@@ -43,7 +45,7 @@ fn assert_rows(move rows: SqlStmt, expected: []i64) -> Result[void, SqlRuntimeEr
     return Ok(void)
 }
 
-fn read_int(move statement: SqlStmt) -> Result[i64, SqlRuntimeErr] {
+fn read_int(move statement: SqlStmt) -> Result[i64, SqlErr] {
     defer statement.finalize()
     require(try statement.step())
     let value = try statement.col_i64(0)
@@ -51,7 +53,7 @@ fn read_int(move statement: SqlStmt) -> Result[i64, SqlRuntimeErr] {
     return Ok(value)
 }
 
-fn crud_and_binding() -> Result[void, SqlRuntimeErr] {
+fn crud_and_binding() -> Result[void, SqlErr] {
     let db = try SqlDb.open_memory()
     defer db.close()
     assert_eq(try db.exec("  CrEaTe TABLE Users (Id INT, Name TEXT, Active BOOL); \n"), 0)
@@ -140,7 +142,7 @@ fn crud_and_binding() -> Result[void, SqlRuntimeErr] {
     return Ok(void)
 }
 
-fn rejected_queries() -> Result[void, SqlRuntimeErr] {
+fn rejected_queries() -> Result[void, SqlErr] {
     let db = try SqlDb.open_memory()
     defer db.close()
     assert_eq(try db.exec("CREATE TABLE t (n INT, s TEXT, b BOOL)"), 0)
@@ -179,7 +181,7 @@ fn rejected_queries() -> Result[void, SqlRuntimeErr] {
     return Ok(void)
 }
 
-fn transactions() -> Result[void, SqlRuntimeErr] {
+fn transactions() -> Result[void, SqlErr] {
     let db = try SqlDb.open_memory()
     defer db.close()
     error_message(db.commit())
@@ -236,9 +238,9 @@ fn transactions() -> Result[void, SqlRuntimeErr] {
     return Ok(void)
 }
 
-fn wal_io_error() -> SqlRuntimeErr { return SqlRuntimeErr { message: "cannot read test WAL" } }
+fn wal_io_error() -> SqlErr { return SqlErr.Runtime("cannot read test WAL") }
 
-fn read_wal(fs: OsFs, path: String) -> Result[Bytes, SqlRuntimeErr] {
+fn read_wal(fs: OsFs, path: String) -> Result[Bytes, SqlErr] {
     let bytes = fs.read_bytes(path, MAX_WAL) catch { return Err(wal_io_error()) }
     return Ok(bytes)
 }
@@ -247,39 +249,39 @@ fn read_wal(fs: OsFs, path: String) -> Result[Bytes, SqlRuntimeErr] {
 extern "C" fn GetFileAttributesExA(path: String, level: i32, info: i64) -> i32
 
 @cfg(target_os: "windows")
-fn file_size(fs: OsFs, path: String) -> Result[i64, SqlRuntimeErr] {
+fn file_size(fs: OsFs, path: String) -> Result[i64, SqlErr] {
     // Query metadata without reading through the mandatory journal lock.
-    let info = __alloc_state(36)
+    let info = allocate_state(36)
     require(info != 0)
-    defer __free_state(info)
+    defer free_state(info)
     require(unsafe { GetFileAttributesExA(path, 0, info) } != 0)
     return Ok(builtin.to[i64](unsafe { ptr_load[u32](info + 32, 0) }))
 }
 
-fn posix_file_size(fs: OsFs, path: String) -> Result[i64, SqlRuntimeErr] {
+fn posix_file_size(fs: OsFs, path: String) -> Result[i64, SqlErr] {
     let bytes = try read_wal(fs, path)
     defer bytes.destroy()
     return Ok(bytes.len())
 }
 
 @cfg(target_os: "macos")
-fn file_size(fs: OsFs, path: String) -> Result[i64, SqlRuntimeErr] { return posix_file_size(fs, path) }
+fn file_size(fs: OsFs, path: String) -> Result[i64, SqlErr] { return posix_file_size(fs, path) }
 
 @cfg(target_os: "linux")
-fn file_size(fs: OsFs, path: String) -> Result[i64, SqlRuntimeErr] { return posix_file_size(fs, path) }
+fn file_size(fs: OsFs, path: String) -> Result[i64, SqlErr] { return posix_file_size(fs, path) }
 
 fn write_wal(fs: OsFs, path: String, bytes: Bytes) -> void {
     fs.write_bytes_atomic(path, bytes) catch { require(false) }
 }
 
-fn same_wal(fs: OsFs, path: String, expected: Bytes) -> Result[void, SqlRuntimeErr] {
+fn same_wal(fs: OsFs, path: String, expected: Bytes) -> Result[void, SqlErr] {
     let actual = try read_wal(fs, path)
     defer actual.destroy()
     require(actual.eq(expected))
     return Ok(void)
 }
 
-fn wal_recovery(fs: OsFs, directory: String) -> Result[void, SqlRuntimeErr] {
+fn wal_recovery(fs: OsFs, directory: String) -> Result[void, SqlErr] {
     let path = directory + "/database.wal"
     let torn = directory + "/torn.wal"
     let corrupt = directory + "/corrupt.wal"
@@ -385,7 +387,7 @@ extern "C" fn getrlimit(resource: i32, limits: i64) -> i32
 extern "C" fn setrlimit(resource: i32, limits: i64) -> i32
 extern "C" fn signal(number: i32, handler: i64) -> i64
 
-fn posix_wal_write_failure(fs: OsFs, path: String) -> Result[void, SqlRuntimeErr] {
+fn posix_wal_write_failure(fs: OsFs, path: String) -> Result[void, SqlErr] {
     defer { fs.remove(path) catch {} }
     {
         let db = try SqlDb.open(path)
@@ -394,9 +396,9 @@ fn posix_wal_write_failure(fs: OsFs, path: String) -> Result[void, SqlRuntimeErr
         try db.exec("INSERT INTO t VALUES (1)")
         let committed = try read_wal(fs, path)
         defer committed.destroy()
-        let limits = __alloc_state(32)
+        let limits = allocate_state(32)
         require(limits != 0)
-        defer __free_state(limits)
+        defer free_state(limits)
         assert_eq(builtin.to[i64](unsafe { getrlimit(1, limits) }), 0) // RLIMIT_FSIZE
         let restricted = limits + 16
         unsafe {
@@ -427,20 +429,18 @@ fn posix_wal_write_failure(fs: OsFs, path: String) -> Result[void, SqlRuntimeErr
 }
 
 @cfg(target_os: "macos")
-fn wal_write_failure(fs: OsFs, path: String) -> Result[void, SqlRuntimeErr] { return posix_wal_write_failure(fs, path) }
+fn wal_write_failure(fs: OsFs, path: String) -> Result[void, SqlErr] { return posix_wal_write_failure(fs, path) }
 
 @cfg(target_os: "linux")
-fn wal_write_failure(fs: OsFs, path: String) -> Result[void, SqlRuntimeErr] { return posix_wal_write_failure(fs, path) }
+fn wal_write_failure(fs: OsFs, path: String) -> Result[void, SqlErr] { return posix_wal_write_failure(fs, path) }
 
 @cfg(target_os: "windows")
-fn wal_write_failure(fs: OsFs, path: String) -> Result[void, SqlRuntimeErr] { return Ok(void) }
+fn wal_write_failure(fs: OsFs, path: String) -> Result[void, SqlErr] { return Ok(void) }
 
 extern "C" fn keel_os_thread_start(out: i64, entry: extern "C" fn(i64) -> void, data: i64) -> bool
 extern "C" fn keel_os_thread_join(thread: i64) -> void
-extern "C" fn keel_monotonic_now_ns() -> u64
-
-fn deadline(milliseconds: u64) -> i64 {
-    return builtin.lossy_to[i64](unsafe { keel_monotonic_now_ns() } + milliseconds * 1000000)
+fn sql_test_deadline(milliseconds: i64) -> i64 {
+    return monotonic_now_ns() + milliseconds * 1000000
 }
 
 struct ConcurrentSql {
@@ -452,7 +452,7 @@ struct ConcurrentSql {
     observed: i64,
 }
 
-fn observe_transaction(shared: ConcurrentSql) -> Result[void, SqlRuntimeErr] {
+fn observe_transaction(shared: ConcurrentSql) -> Result[void, SqlErr] {
     require(error_message(sql_transaction(shared.ticket, SqlCommand.Commit)) == "no transaction owned by this thread")
     require(error_message(sql_transaction(shared.ticket, SqlCommand.Rollback)) == "no transaction owned by this thread")
     shared.started.complete()
@@ -462,7 +462,7 @@ fn observe_transaction(shared: ConcurrentSql) -> Result[void, SqlRuntimeErr] {
     return Ok(void)
 }
 
-fn increment_counter(shared: ConcurrentSql) -> Result[void, SqlRuntimeErr] {
+fn increment_counter(shared: ConcurrentSql) -> Result[void, SqlErr] {
     let read = try sql_prepare(shared.ticket, "SELECT n FROM counter")
     defer read.finalize()
     let update = try sql_prepare(shared.ticket, "UPDATE counter SET n = $1")
@@ -481,7 +481,7 @@ fn increment_counter(shared: ConcurrentSql) -> Result[void, SqlRuntimeErr] {
     return Ok(void)
 }
 
-fn concurrent_transactions() -> Result[void, SqlRuntimeErr] {
+fn concurrent_transactions() -> Result[void, SqlErr] {
     // Native callbacks borrow the ticket underneath the unique public
     // owner. The main thread closes it after joining every worker.
     let db = try SqlDb.open_memory()
@@ -491,14 +491,14 @@ fn concurrent_transactions() -> Result[void, SqlRuntimeErr] {
     try db.begin()
     assert_eq(try db.exec("UPDATE counter SET n = 99"), 1)
 
-    let observed = __alloc_state(8)
-    let shared_slot = __alloc_state(sizeof[ConcurrentSql]())
-    let threads = __alloc_state(WORKERS * 8)
+    let observed = allocate_state(8)
+    let shared_slot = allocate_state(sizeof[ConcurrentSql]())
+    let threads = allocate_state(WORKERS * 8)
     require(observed != 0 && shared_slot != 0 && threads != 0)
     defer {
-        __free_state(threads)
-        __free_state(observed)
-        __free_state(shared_slot)
+        free_state(threads)
+        free_state(observed)
+        free_state(shared_slot)
     }
     let started = Completion.create()
     defer started.destroy()
@@ -514,23 +514,23 @@ fn concurrent_transactions() -> Result[void, SqlRuntimeErr] {
     unsafe { ptr_store[ConcurrentSql](shared_slot, 0, shared) }
     let observer: extern "C" fn(i64) -> void = |data: i64| {
         observe_transaction(unsafe { ptr_load[ConcurrentSql](data, 0) }) catch error {
-            println(error.message)
+            println(error.message())
             require(false)
         }
     }
     require(unsafe { keel_os_thread_start(threads, observer, shared_slot) })
-    started.wait_until(deadline(5000)) catch { require(false) }
+    started.wait_until(sql_test_deadline(5000)) catch { require(false) }
     let mut blocked = false
-    finished.wait_until(deadline(30)) catch { blocked = true }
+    finished.wait_until(sql_test_deadline(30)) catch { blocked = true }
     require(blocked)
     try db.rollback()
-    finished.wait_until(deadline(5000)) catch { require(false) }
+    finished.wait_until(sql_test_deadline(5000)) catch { require(false) }
     unsafe { keel_os_thread_join(ptr_load[i64](threads, 0)) }
     assert_eq(unsafe { ptr_load[i64](observed, 0) }, 0)
 
     let writer: extern "C" fn(i64) -> void = |data: i64| {
         increment_counter(unsafe { ptr_load[ConcurrentSql](data, 0) }) catch error {
-            println(error.message)
+            println(error.message())
             require(false)
         }
     }
@@ -544,7 +544,7 @@ fn concurrent_transactions() -> Result[void, SqlRuntimeErr] {
     return Ok(void)
 }
 
-fn legacy_wal(fs: OsFs, directory: String) -> Result[void, SqlRuntimeErr] {
+fn legacy_wal(fs: OsFs, directory: String) -> Result[void, SqlErr] {
     let old = directory + "/legacy.wal"
     let current = directory + "/current.wal"
     defer {
@@ -586,7 +586,7 @@ fn legacy_wal(fs: OsFs, directory: String) -> Result[void, SqlRuntimeErr] {
     return Ok(void)
 }
 
-fn run_suite(fs: OsFs, directory: String) -> Result[void, SqlRuntimeErr] {
+fn run_suite(fs: OsFs, directory: String) -> Result[void, SqlErr] {
     try crud_and_binding()
     try rejected_queries()
     try transactions()
@@ -602,7 +602,7 @@ fn main() -> i64 {
     defer fs.destroy()
     let directory = fs.temp_dir() catch { return 1 }
     defer { fs.remove(directory) catch {} }
-    run_suite(fs, directory) catch error { println(error.message); return 1 }
+    run_suite(fs, directory) catch error { println(error.message()); return 1 }
     println("embedded SQL comprehensive suite PASS")
     return 0
 }

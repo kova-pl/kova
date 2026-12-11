@@ -89,9 +89,9 @@ class TestWave1ToWave3Kov1314To1327(unittest.TestCase):
     def test_wave3_kov_1323_std_primitives(self) -> None:
         byte_ch = (ROOT / "std/sync/byte_channel.kova").read_text()
         permit_pool = (ROOT / "std/sync/permit_pool.kova").read_text()
-        foreign_lease = (ROOT / "std/mem/foreign_lease.kova").read_text()
+        foreign_lease = (ROOT / "std/sys/foreign_lease.kova").read_text()
         progress = (ROOT / "std/diag/progress.kova").read_text()
-        narrow_cap = (ROOT / "std/sync/narrow_cap.kova").read_text()
+        narrow_cap = (ROOT / "std/obs/narrow_cap.kova").read_text()
 
         self.assertIn("pub struct ByteBoundedChannel[T]", byte_ch)
         self.assertIn("@must_use", byte_ch)
@@ -100,10 +100,7 @@ class TestWave1ToWave3Kov1314To1327(unittest.TestCase):
         self.assertIn("pub struct ProgressProvider", progress)
         self.assertIn("pub struct ConnCap", narrow_cap)
         self.assertIn("pub struct SharedRetryBudget", narrow_cap)
-        imports = re.findall(r"(?m)^import\s+std\.diag\.narrow_cap\.\{([^}]+)\}", progress)
-        self.assertEqual(len(imports), 1)
-        for handle in ("ConnCap", "SharedRetryBudget"):
-            self.assertIn(handle, [symbol.strip() for symbol in imports[0].split(",")])
+        self.assertNotIn("std.obs.narrow_cap", progress)
 
     def test_wave3_kov_1327_scheduler_runtime(self) -> None:
         build_dir = os.environ.get("KOVA_TEST_BUILD_DIR")

@@ -161,6 +161,21 @@ fn read(island: MutIsland[Resource]) {
 }
 """, "E0905", "ModeCrossing")
 
+    def test_manager_island_constructors_reject_any_error(self):
+        for constructor in ("new", "create", "create_with_mgr"):
+            with self.subTest(constructor=constructor):
+                self.reject(f"""\
+import std.err.{{AnyError}}
+import std.mem.{{ArenaMgr, MutIsland}}
+
+struct Root {{ problem: Option[AnyError] }}
+
+fn store(manager: ArenaMgr) {{
+    let island = MutIsland[Root].{constructor}(manager, Root {{ problem: None }})
+    island.destroy()
+}}
+""", "E0907", "AnyError cannot be stored in an arena allocation")
+
 
 if __name__ == "__main__":
     unittest.main()

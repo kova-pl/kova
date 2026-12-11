@@ -3,8 +3,7 @@ package std.mem
 import blocks
 import endian
 import witness
-import control_alloc
-import foreign_lease
+import std.internal.allocation.{malloc, free}
 import core.atomic.{atomic_cmpxchg_u64_raw, atomic_fetch_add_u64, atomic_load_u64, atomic_store_u64}
 import std.internal.opaque.{OpaqueHandle}
 import std.internal.rt.{ManagedRef, keel_chunk_mgr_create, keel_chunk_mgr_alloc}
@@ -35,10 +34,12 @@ fn mem_state_load(address: i64) -> i64 {
 // State-plane allocation helpers shared by the other standard managers. The
 // C symbols themselves may only be declared once per program, so packages that
 // need control-plane storage import these instead of redeclaring malloc/free.
+@internal
 pub fn __alloc_state(bytes: i64) -> i64 {
     return unsafe { malloc(bytes) }
 }
 
+@internal
 pub fn __free_state(address: i64) -> void {
     unsafe { free(address) }
 }
@@ -53,9 +54,12 @@ pub struct ArenaMgr {
 }
 
 impl ArenaMgr {
-    pub fn create(budget: i64) -> ArenaMgr {
+    pub fn new(budget: i64) -> ArenaMgr {
         return ArenaMgr { handle: unsafe { keel_arena_create(budget) } }
     }
+
+    @doc(hidden)
+    pub fn create(budget: i64) -> ArenaMgr { return ArenaMgr.new(budget) }
 
     pub fn try_create(budget: i64) -> Option[ArenaMgr] {
         let handle = unsafe { keel_chunk_mgr_create(budget) }
@@ -81,6 +85,7 @@ impl ArenaMgr {
 }
 
 // Borrows the current arena for lexical code that joins all its workers.
+@internal
 pub fn __current_arena() -> ArenaMgr {
     return ArenaMgr { handle: builtin.lossy_to[ArenaWord](unsafe { keel_mem_current() }) }
 }
@@ -93,6 +98,10 @@ pub struct ArenaRef[T] {
 }
 
 impl[T] ArenaRef[T] {
+    pub fn new(arena: ArenaMgr) -> Option[ArenaRef[T]] {
+        return ArenaRef[T].try_alloc(arena)
+    }
+
     // Allocate uninitialized storage for T. Keep the arena alive during
     // allocation. The chunk manager supports alignments up to 64 bytes.
     pub fn try_alloc(arena: ArenaMgr) -> Option[ArenaRef[T]] {
@@ -143,9 +152,12 @@ pub struct LocalGcMgr {
 }
 
 impl LocalGcMgr {
-    pub fn create(budget: i64) -> LocalGcMgr {
+    pub fn new(budget: i64) -> LocalGcMgr {
         return LocalGcMgr { handle: unsafe { keel_local_gc_create(budget) } }
     }
+
+    @doc(hidden)
+    pub fn create(budget: i64) -> LocalGcMgr { return LocalGcMgr.new(budget) }
 
     pub fn destroy(move self) -> void {
         let LocalGcMgr { handle: handle } = move self
@@ -193,11 +205,14 @@ pub struct UnsafeCell[T] {
 }
 
 impl[T] UnsafeCell[T] {
-    pub fn create(value: T) -> UnsafeCell[T] {
+    pub fn new(value: T) -> UnsafeCell[T] {
         let storage = unsafe { builtin.ptr_cast[*mut T](keel_mem_cell_alloc(sizeof[T](), alignof[T]())) }
         unsafe { *storage = value }
         return UnsafeCell[T] { storage: storage }
     }
+
+    @doc(hidden)
+    pub fn create(value: T) -> UnsafeCell[T] { return UnsafeCell[T].new(value) }
 
     pub fn get(self) -> T {
         return unsafe { *self.storage }
@@ -268,8 +283,18 @@ pub struct FrozenIsland[Root] {
 impl[Root] MutIsland[Root] {
     /// Creates an island with the manager's configured limit. The caller owns
     /// the manager and remains responsible for destroying it.
-    pub fn create_with_mgr[Mgr: IslandManager](mgr: Mgr, value: Root) -> MutIsland[Root] {
+    pub fn new[Mgr: IslandManager](mgr: Mgr, value: Root) -> MutIsland[Root] {
         return MutIsland[Root].create_with_budget(mgr.island_budget(), value)
+    }
+
+    @doc(hidden)
+    pub fn create[Mgr: IslandManager](mgr: Mgr, value: Root) -> MutIsland[Root] {
+        return MutIsland[Root].new(mgr, value)
+    }
+
+    /// Creates an island with the manager's configured limit.
+    pub fn create_with_mgr[Mgr: IslandManager](mgr: Mgr, value: Root) -> MutIsland[Root] {
+        return MutIsland[Root].new(mgr, value)
     }
 
     /// The caller owns the manager on both success and failure.
@@ -413,9 +438,12 @@ pub struct PolicyMgr {
 }
 
 impl PolicyMgr {
-    pub fn create(backing: dyn MemManager, policy: dyn MemPolicy) -> PolicyMgr {
+    pub fn new(backing: dyn MemManager, policy: dyn MemPolicy) -> PolicyMgr {
         return PolicyMgr { backing: backing, policy: policy }
     }
+
+    @doc(hidden)
+    pub fn create(backing: dyn MemManager, policy: dyn MemPolicy) -> PolicyMgr { return PolicyMgr.new(backing, policy) }
 }
 
 impl MemManager for PolicyMgr {
@@ -483,7 +511,7 @@ pub struct QuotaArenaMgr {
 }
 
 impl QuotaArenaMgr {
-    pub fn create(limit_bytes: i64) -> QuotaArenaMgr {
+    pub fn new(limit_bytes: i64) -> QuotaArenaMgr {
         let mut limit = limit_bytes
         if limit < 0 { limit = 0 }
         let address = unsafe { malloc(sizeof[QuotaState]()) }
@@ -496,6 +524,9 @@ impl QuotaArenaMgr {
         })
         return QuotaArenaMgr { state: OpaqueHandle[QuotaState].from_raw(address) }
     }
+
+    @doc(hidden)
+    pub fn create(limit_bytes: i64) -> QuotaArenaMgr { return QuotaArenaMgr.new(limit_bytes) }
 
     pub fn destroy(self) -> void {
         let state = quota_state(self.state.raw())
@@ -639,7 +670,7 @@ pub struct PoolMgr {
 }
 
 impl PoolMgr {
-    pub fn create(slot_size: i64, slot_count: i64) -> PoolMgr {
+    pub fn new(slot_size: i64, slot_count: i64) -> PoolMgr {
         let mut stride = slot_size
         if stride < 16 { stride = 16 }
         let mut count = slot_count
@@ -665,6 +696,9 @@ impl PoolMgr {
         pool_rebuild_free_list(address)
         return PoolMgr { state: OpaqueHandle[PoolState].from_raw(address) }
     }
+
+    @doc(hidden)
+    pub fn create(slot_size: i64, slot_count: i64) -> PoolMgr { return PoolMgr.new(slot_size, slot_count) }
 
     pub fn alloc_slot(self) -> i64 {
         let state = pool_state(self.state.raw())
@@ -805,7 +839,14 @@ fn budget_arena_alloc_slow(raw_state: i64, size: i64, align: i64) -> i64 {
 }
 
 impl BudgetArenaMgr {
-    pub fn create(pool_id: u32, limit_bytes: i64) -> BudgetArenaMgr {
+    pub fn new(limit_bytes: i64) -> BudgetArenaMgr {
+        return BudgetArenaMgr.with_id(0, limit_bytes)
+    }
+
+    @doc(hidden)
+    pub fn create(pool_id: u32, limit_bytes: i64) -> BudgetArenaMgr { return BudgetArenaMgr.with_id(pool_id, limit_bytes) }
+
+    pub fn with_id(pool_id: u32, limit_bytes: i64) -> BudgetArenaMgr {
         let backing = QuotaArenaMgr.create(limit_bytes)
         let slab_cap = if limit_bytes > 0 && limit_bytes <= 16777216 { limit_bytes } else { 0 }
         let fast_raw = if slab_cap > 0 { __alloc_state(slab_cap + 64) } else { 0 }
@@ -935,7 +976,14 @@ pub struct GenPool64Mgr {
 }
 
 impl GenPool64Mgr {
-    pub fn create(pool_id: u32, slot_size: i64, slot_count: i64) -> GenPool64Mgr {
+    pub fn new(slot_size: i64, slot_count: i64) -> GenPool64Mgr {
+        return GenPool64Mgr.with_id(0, slot_size, slot_count)
+    }
+
+    @doc(hidden)
+    pub fn create(pool_id: u32, slot_size: i64, slot_count: i64) -> GenPool64Mgr { return GenPool64Mgr.with_id(pool_id, slot_size, slot_count) }
+
+    pub fn with_id(pool_id: u32, slot_size: i64, slot_count: i64) -> GenPool64Mgr {
         let mut stride = if slot_size < 64 { 64 } else { slot_size }
         let rem = stride & 63
         if rem != 0 { stride = stride + (64 - rem) }

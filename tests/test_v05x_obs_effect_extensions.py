@@ -92,7 +92,7 @@ class TestV05xObsEffectExtensions13(unittest.TestCase):
     def test_06_r_boot_r_spin_r_frag_r_holder_s_subbucket_s_netslow_s_digest(self) -> None:
         obs_h = (ROOT / "runtime/abi/include/keel/runtime/rt_obs_stub.h").read_text()
         sync_h = (ROOT / "runtime/abi/include/keel/runtime/rt_sync.h").read_text()
-        fl = (ROOT / "std/mem/foreign_lease.kova").read_text()
+        fl = (ROOT / "std/sys/foreign_lease.kova").read_text()
         ns = (ROOT / "std/net/slowpath_diag.kova").read_text()
         insp_k = (ROOT / "cmd/kova_inspect/main.kova").read_text()
         insp_c = (ROOT / "cmd/kova_inspect/kova_inspect_linux.c").read_text()

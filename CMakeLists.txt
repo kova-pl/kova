@@ -18,6 +18,7 @@ option(KOVA_STATIC_TOOLCHAIN
     "Build static/self-contained host compiler binaries (Linux musl -static, macOS 13.0 static archives, Windows /MT)"
     OFF)
 option(KOVA_STATIC_DIST "Build with the static distribution toolchain" OFF)
+option(KOVA_RT_PURE_TYPES "Use Kova implementations of native runtime data structures" OFF)
 if(KOVA_STATIC_DIST)
     set(KOVA_STATIC_TOOLCHAIN ON)
 endif()
@@ -595,6 +596,38 @@ set(_keel_wasm_debug_sources runtime/native/rt_wasm_debug.c)
 set(_keel_wasm_task_sources runtime/native/rt_task_local.c)
 set(_keel_wasm_loader_source runtime/native/rt_wasm_loader.c)
 
+# Keep the seed and its first self-link on the C ABI. The published runtime
+# resolves the migrated symbols from kova_rt_core.
+set(_kova_native_micro_sources ${_keel_wasm_micro_sources})
+set(_kova_native_collections_sources ${_keel_wasm_collections_sources})
+set(_kova_native_bytes_sources ${_keel_wasm_bytes_sources})
+if(KOVA_RT_PURE_TYPES)
+    if(KEEL_PREBUILT_RUNTIME_DIR OR KEEL_PREBUILT_STAGE1_COMPILER OR _keel_compiler_only)
+        message(FATAL_ERROR "KOVA_RT_PURE_TYPES requires a source runtime and a relinkable Stage-1")
+    endif()
+    set(_kova_seed_type_sources
+        runtime/native/rt_retry_counter.c
+        ${_kova_native_collections_sources}
+        ${_kova_native_bytes_sources}
+        runtime/native/rt_wasm_json.c)
+    list(REMOVE_ITEM _kova_native_micro_sources runtime/native/rt_retry_counter.c)
+    set(_kova_native_collections_sources)
+    set(_kova_native_bytes_sources)
+    set(_kova_native_retry_counter "${CMAKE_CURRENT_SOURCE_DIR}/runtime/types/retry_counter.kova")
+    set(_kova_pure_micro "${CMAKE_CURRENT_SOURCE_DIR}/runtime/types/retry_counter_wasm.kova")
+    set(_kova_pure_collections "${CMAKE_CURRENT_SOURCE_DIR}/runtime/collections/typed_buffer.kova")
+    set(_kova_pure_bytes "${CMAKE_CURRENT_SOURCE_DIR}/runtime/collections/bytes.kova")
+    set(_kova_pure_json "${CMAKE_CURRENT_SOURCE_DIR}/runtime/json/binary64.kova")
+    # The legacy vector ABI shares a translation unit with the libc-based
+    # JSON adapter. Give that adapter private names in the Kova runtime build.
+    set(_kova_legacy_json_definitions
+        keel_json_decimal_point=kova_legacy_json_decimal_point
+        keel_json_format_f64=kova_legacy_json_format_f64
+        keel_json_parse_f64=kova_legacy_json_parse_f64)
+    set_property(SOURCE runtime/native/rt_types_legacy.c APPEND PROPERTY COMPILE_DEFINITIONS
+        ${_kova_legacy_json_definitions})
+endif()
+
 # Use a target-capable Clang independently of the host C/C++ compiler.
 find_program(KEEL_WASM_CLANG NAMES clang clang-23 HINTS "${LLVM_TOOLS_BINARY_DIR}")
 find_program(KEEL_WASM_AR NAMES llvm-ar llvm-ar-23 HINTS "${LLVM_TOOLS_BINARY_DIR}")
@@ -694,7 +727,24 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
         set(compat_objects "")
         foreach(pack IN ITEMS micro gc collections bytes err json debug task)
             set(sources ${_keel_wasm_${pack}_sources})
+            set(pack_pic_flags ${pic_flags})
+            if(KOVA_RT_PURE_TYPES AND _kova_pure_${pack})
+                get_filename_component(pure_stem "${_kova_pure_${pack}}" NAME_WE)
+                if(pack STREQUAL "micro")
+                    list(REMOVE_ITEM sources runtime/native/rt_retry_counter.c)
+                elseif(pack STREQUAL "json")
+                    # The PIC C member still implements the JSON string scanner.
+                    foreach(definition IN LISTS _kova_legacy_json_definitions)
+                        list(APPEND pack_pic_flags "-D${definition}")
+                    endforeach()
+                else()
+                    set(sources)
+                endif()
+            endif()
             set(standalone_sources ${sources})
+            if(KOVA_RT_PURE_TYPES AND pack STREQUAL "json")
+                set(standalone_sources)
+            endif()
             set(extra_depends "")
             if(pack STREQUAL "micro")
                 list(APPEND standalone_sources runtime/native/rt_wasm_builtins.c)
@@ -710,14 +760,20 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
             if(pack STREQUAL "gc")
                 list(APPEND objects "${directory}/standalone/gc_exports.o")
             endif()
+            if(KOVA_RT_PURE_TYPES AND _kova_pure_${pack})
+                list(APPEND objects "${directory}/standalone/${pure_stem}.o")
+            endif()
             keel_add_wasm_archive("${pack}_${arch}" ${objects})
             if(pack STREQUAL "micro")
                 list(APPEND sources "${_keel_wasm_loader_source}")
             endif()
             keel_compile_wasm_objects(objects "${triple}" "${directory}/pic"
-                SOURCES ${sources} FLAGS ${pic_flags} EXTRA_DEPENDS ${extra_depends})
+                SOURCES ${sources} FLAGS ${pack_pic_flags} EXTRA_DEPENDS ${extra_depends})
             if(pack STREQUAL "gc")
                 list(APPEND objects "${directory}/pic/gc_exports.o")
+            endif()
+            if(KOVA_RT_PURE_TYPES AND _kova_pure_${pack})
+                list(APPEND objects "${directory}/pic/${pure_stem}.o")
             endif()
             keel_add_wasm_archive("${pack}_${arch}_pic" ${objects})
             if(NOT pack STREQUAL "debug")
@@ -758,11 +814,11 @@ if(KEEL_PREBUILT_RUNTIME_DIR)
 else()
 set(_keel_runtime_link_scope PUBLIC)
 add_library(keel_rt_core_objects OBJECT
-    ${_keel_wasm_micro_sources}
+    ${_kova_native_micro_sources}
     ${_keel_wasm_task_sources}
     ${_keel_wasm_gc_sources}
-    ${_keel_wasm_collections_sources}
-    ${_keel_wasm_bytes_sources}
+    ${_kova_native_collections_sources}
+    ${_kova_native_bytes_sources}
     ${_keel_wasm_err_sources}
     ${_keel_wasm_debug_sources}
     runtime/native/rt_mem_legacy.c
@@ -1401,8 +1457,8 @@ set(_keel_stage1_dir "${CMAKE_CURRENT_BINARY_DIR}/stage1-bin")
 set(_keel_stage1_exe "${_keel_stage1_dir}/kova${CMAKE_EXECUTABLE_SUFFIX}")
 set(_keel_runtime_compiler "${_keel_stage1_exe}")
 set(_keel_bootstrap_link_rsp "${_keel_backend_rsp}")
-if(APPLE AND NOT _keel_compiler_only AND NOT KEEL_PREBUILT_STAGE1_COMPILER)
-    set(_keel_runtime_compiler "${_keel_stage1_dir}/kova-bootstrap")
+if((APPLE OR KOVA_RT_PURE_TYPES) AND NOT _keel_compiler_only AND NOT KEEL_PREBUILT_STAGE1_COMPILER)
+    set(_keel_runtime_compiler "${_keel_stage1_dir}/kova-bootstrap${CMAKE_EXECUTABLE_SUFFIX}")
     set(_keel_bootstrap_link_rsp "${CMAKE_CURRENT_BINARY_DIR}/keel_bootstrap_libs.rsp")
 endif()
 set(_keel_public_alias "${CMAKE_CURRENT_BINARY_DIR}/kova${CMAKE_EXECUTABLE_SUFFIX}")
@@ -1545,7 +1601,9 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
     add_library(keel_seed_wait_stubs OBJECT bootstrap/seed_wait_stubs.c)
     target_include_directories(keel_seed_wait_stubs PRIVATE runtime/abi/include)
     if(NOT _keel_runtime_compiler STREQUAL _keel_stage1_exe)
-        add_library(keel_bootstrap_wait_core STATIC $<TARGET_OBJECTS:keel_seed_wait_stubs>)
+        add_library(keel_bootstrap_wait_core STATIC $<TARGET_OBJECTS:keel_seed_wait_stubs> ${_kova_seed_type_sources})
+        target_include_directories(keel_bootstrap_wait_core PRIVATE runtime/abi/include)
+        target_compile_options(keel_bootstrap_wait_core PRIVATE ${_keel_rt_atomic_flags})
     endif()
     add_executable(kova-seed-boot bootstrap/boot_from_kir.c $<TARGET_OBJECTS:keel_seed_wait_stubs>)
     target_link_libraries(kova-seed-boot PRIVATE ${_keel_static_tls_target} keel_llvm_bridge keel_rt)
@@ -1859,6 +1917,10 @@ if(KEEL_BOOTSTRAP_FROM_SEED)
         set(_keel_stage1_debug_opt --opt=2)
     endif()
     set(_keel_seed_obj "${_keel_seed_dir}/seed.o")
+    set(_kova_seed_rsp "${_keel_backend_rsp}")
+    if(KOVA_RT_PURE_TYPES)
+        set(_kova_seed_rsp "${_keel_bootstrap_link_rsp}")
+    endif()
     add_custom_command(
         OUTPUT "${_keel_seed_exe}"
         BYPRODUCTS "${_keel_seed_obj}"
@@ -1867,9 +1929,9 @@ if(KEEL_BOOTSTRAP_FROM_SEED)
                 --opt=0 --
                 ${_keel_seed_link_before} "${_keel_seed_obj}" $<TARGET_OBJECTS:keel_seed_wait_stubs>
                 "${_keel_seed_context_lib}"
-                "@${_keel_backend_rsp}" "${_keel_seed_link_after}"
+                "@${_kova_seed_rsp}" "${_keel_seed_link_after}"
         DEPENDS kova-seed-boot "${_keel_seed_context_lib}" $<TARGET_OBJECTS:keel_seed_wait_stubs>
-                "${KEEL_BOOTSTRAP_SEED}" "${_keel_backend_rsp}" ${_keel_seed_dll}
+                "${KEEL_BOOTSTRAP_SEED}" "${_kova_seed_rsp}" ${_keel_seed_dll}
         COMMAND_EXPAND_LISTS
         VERBATIM
         COMMENT "Materializing Stage-1 from portable LLVM bitcode"
@@ -1927,6 +1989,7 @@ if(KOVA_USE_EXACT_DEPFILE AND NOT _keel_compiler_only)
         DEPENDS "${_keel_stage1_exe}" ${_keel_stage1_dll} ${_keel_public_dll}
         VERBATIM)
 endif()
+add_custom_target(keel_stage1_executable DEPENDS "${_keel_stage1_exe}" ${_keel_stage1_dll})
 add_custom_target(kova ALL
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_keel_public_copy_dep}" "${_keel_public_alias}"
     DEPENDS "${_keel_public_copy_dep}" ${_keel_stage1_dll} ${_keel_public_dll}
@@ -1998,6 +2061,10 @@ foreach(piece IN LISTS _kova_rt_subsystem_candidates)
     list(APPEND _kova_rt_subsystem_roots "${selected}")
 endforeach()
 list(REMOVE_DUPLICATES _kova_rt_subsystem_roots)
+if(KOVA_RT_PURE_TYPES)
+    list(APPEND _kova_rt_subsystem_roots
+        "${_kova_native_retry_counter}" "${_kova_pure_collections}" "${_kova_pure_bytes}" "${_kova_pure_json}")
+endif()
 keel_source_path(_kova_rt_entry "${CMAKE_CURRENT_SOURCE_DIR}/runtime/c_abi_exports")
 keel_source_path(_kova_rt_wait_exports "${CMAKE_CURRENT_SOURCE_DIR}/runtime/sync/wait_core_exports")
 keel_source_path(_kova_rt_gc_exports "${CMAKE_CURRENT_SOURCE_DIR}/runtime/mem/gc_exports")
@@ -2024,13 +2091,23 @@ elseif(APPLE)
     if(NOT _kova_rt_macos_min)
         set(_kova_rt_macos_min "14.0")
     endif()
-    list(APPEND _kova_rt_target_args "--target=${CMAKE_SYSTEM_PROCESSOR}-apple-macosx${_kova_rt_macos_min}")
+    if(KOVA_RT_PURE_TYPES)
+        # Kova reads the second component for cfg unless it is a recognized
+        # vendor. LLVM reads the versioned macOS component for deployment.
+        list(APPEND _kova_rt_target_args "--target=${CMAKE_SYSTEM_PROCESSOR}-macos-macosx${_kova_rt_macos_min}")
+    else()
+        list(APPEND _kova_rt_target_args "--target=${CMAKE_SYSTEM_PROCESSOR}-apple-macosx${_kova_rt_macos_min}")
+    endif()
 endif()
 # Use relative paths and content digests so this stamp survives a checkout
 # move and detects file additions, edits, and removals before using an archive.
 set(_kova_rt_source_manifest "${CMAKE_CURRENT_BINARY_DIR}/kova_rt_core.inputs")
 set(_kova_rt_inputs
     "${CMAKE_SYSTEM_NAME}/${CMAKE_SYSTEM_PROCESSOR}/${CMAKE_BUILD_TYPE}/${_kova_rt_sync_opt}/${_kova_rt_target_args}\n${KEEL_RUNTIME_CORE_PRODUCER_KEY}\n")
+if(KOVA_RT_PURE_TYPES)
+    set(_kova_rt_types_cache_option "KOVA_RT_PURE_TYPES=ON")
+    string(APPEND _kova_rt_inputs "${_kova_rt_types_cache_option}\n")
+endif()
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_kova_rt_sources})
 foreach(source IN LISTS _kova_rt_sources)
     file(RELATIVE_PATH relative "${CMAKE_CURRENT_SOURCE_DIR}" "${source}")
@@ -2041,6 +2118,21 @@ file(CONFIGURE OUTPUT "${_kova_rt_source_manifest}" CONTENT "@_kova_rt_inputs@" 
 
 # The seed and Stage-1 link native archives. Compile the freestanding GC
 # pack after Stage-1 exists so the runtime packs do not feed back into bootstrap.
+if(KOVA_RT_PURE_TYPES)
+    set(_kova_wasm_emit "${CMAKE_CURRENT_BINARY_DIR}/emit_pure_runtime_wasm.cmake")
+    file(CONFIGURE OUTPUT "${_kova_wasm_emit}" CONTENT [=[
+execute_process(
+    COMMAND "${compiler}" check "${source}" "--target=${triple}" --opt=z --emit-llvm
+    OUTPUT_VARIABLE ir COMMAND_ERROR_IS_FATAL ANY)
+string(REGEX REPLACE "(^|\n)define ([^\n]+) @(\"?keel_fn_)" "\\1define internal \\2 @\\3" ir "${ir}")
+string(REGEX REPLACE " \"wasm-export-name\"=\"[^\"]+\"" "" ir "${ir}")
+if(NOT layered)
+    string(REGEX REPLACE "(^|\n)define ([^\n]+) @(keel_[a-z0-9_]+)" "\\1define hidden \\2 @\\3" ir "${ir}")
+    string(REPLACE "define hidden internal " "define internal " ir "${ir}")
+endif()
+file(WRITE "${output}" "${ir}")
+]=] @ONLY)
+endif()
 if(NOT KEEL_PREBUILT_RUNTIME_DIR)
     foreach(arch IN ITEMS wasm32 wasm64)
         if(NOT KEEL_HAS_RUNTIME_${arch})
@@ -2071,6 +2163,25 @@ if(NOT KEEL_PREBUILT_RUNTIME_DIR)
                 BYPRODUCTS "${directory}/gc_exports.ll"
                 WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
                 VERBATIM)
+            if(KOVA_RT_PURE_TYPES)
+                foreach(piece IN ITEMS "${_kova_pure_micro}" "${_kova_pure_collections}"
+                                       "${_kova_pure_bytes}" "${_kova_pure_json}")
+                    get_filename_component(stem "${piece}" NAME_WE)
+                    set(ir "${directory}/${stem}.ll")
+                    add_custom_command(OUTPUT "${directory}/${stem}.o"
+                        COMMAND "${CMAKE_COMMAND}" -E make_directory "${directory}"
+                        COMMAND ${_keel_stage1_bootstrap_env} "${CMAKE_COMMAND}"
+                            "-Dcompiler=${_keel_stage1_exe}" "-Dsource=${piece}"
+                            "-Dtriple=${triple}" "-Dlayered=${layered}" "-Doutput=${ir}"
+                            -P "${_kova_wasm_emit}"
+                        COMMAND "${KEEL_WASM_CLANG}" "--target=${triple}" -Oz -ffreestanding
+                            -mbulk-memory -msign-ext -mnontrapping-fptoint ${flags}
+                            -c "${ir}" -o "${directory}/${stem}.o"
+                        DEPENDS "${_keel_stage1_exe}" "${piece}" ${_kova_rt_sources} "${_kova_wasm_emit}"
+                        BYPRODUCTS "${ir}"
+                        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" VERBATIM)
+                endforeach()
+            endif()
         endforeach()
     endforeach()
 endif()
@@ -2125,7 +2236,7 @@ elseif(_keel_development_config AND NOT KEEL_PREBUILT_RUNTIME_DIR AND _keel_llvm
                 "${CMAKE_CURRENT_SOURCE_DIR}/scripts/ci_cache_helper.py"
             OPTIONS "${PROJECT_VERSION}" "${_kova_rt_producer_kind}" "${_keel_llvm-bridge_cache_key}"
                 "${KEEL_CACHE_STAGE1_OBJECTS}" "${KOVA_BOOTSTRAP_CGU_COUNT}"
-                ${_kova_rt_sync_opt} ${_kova_rt_target_args})
+                ${_kova_rt_types_cache_option} ${_kova_rt_sync_opt} ${_kova_rt_target_args})
         if(_keel_runtime-core_cache_hit)
             set(_kova_rt_cached TRUE)
             set(_kova_rt_cached_archive "${_keel_runtime-core_cache_artifact}")
@@ -2559,6 +2670,11 @@ foreach(_opt IN ITEMS 0 3)
         COMMAND "${_keel_public_exe}" test --opt=${_opt} "${_keel_task_local_test}")
     set_tests_properties(kova_task_local_O${_opt} PROPERTIES TIMEOUT 120)
 endforeach()
+
+add_test(NAME kova_rt_pure_types_ab_parity
+    COMMAND "${_keel_public_exe}" test --release
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/conformance/rt_pure_types_ab_parity.kova")
+set_tests_properties(kova_rt_pure_types_ab_parity PROPERTIES TIMEOUT 120)
 
 foreach(_fixture IN ITEMS wa55_pos_comptime_bitwise wb56_pos_comptime_composites)
     keel_source_path(_test_source "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/${_fixture}")
@@ -3417,7 +3533,12 @@ if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 
 if(NOT KEEL_PREBUILT_RUNTIME_DIR)
-    add_executable(kova_rt_wasm_json_tests tests/test_rt_wasm_json.c runtime/native/rt_wasm_json.c)
+    add_executable(kova_rt_wasm_json_tests tests/test_rt_wasm_json.c)
+    if(KOVA_RT_PURE_TYPES)
+        target_link_libraries(kova_rt_wasm_json_tests PRIVATE keel_rt kova_rt_core keel_rt)
+    else()
+        target_sources(kova_rt_wasm_json_tests PRIVATE runtime/native/rt_wasm_json.c)
+    endif()
     target_include_directories(kova_rt_wasm_json_tests PRIVATE runtime/abi/include)
     keel_enable_warnings(kova_rt_wasm_json_tests)
     add_test(NAME kova_rt_wasm_json_tests COMMAND kova_rt_wasm_json_tests)

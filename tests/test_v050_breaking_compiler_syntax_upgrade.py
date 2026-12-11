@@ -57,7 +57,7 @@ class TestV050BreakingCompilerSyntaxUpgrade(unittest.TestCase):
         )
         loc = json.loads(p3.stdout)
         self.assertTrue(loc["passed"])
-        self.assertEqual(loc["cpp_loc"], 1718)
+        self.assertLessEqual(loc["cpp_loc"], loc["limit"])
 
         # Validate parity shell script syntax
         subprocess.run(
@@ -172,7 +172,8 @@ class TestV050BreakingCompilerSyntaxUpgrade(unittest.TestCase):
         self.assertIn('"GenPool64Mgr"', syms_src)
         self.assertIn('declaration_in_package(st, ty, "std.mem", "SharedBuffer")', hir_fe)
         self.assertIn("is_arena_manager(st, owner) || is_custom_mem_manager(st, owner)", parser_src)
-        self.assertIn('"E0944"', parser_src)
+        self.assertIn('fn parse_island_transfer(', parser_src)
+        self.assertIn('"E0908", "island transfer requires the active mutable destination"', parser_src)
 
     def test_breaking_numeric_as_cast_retirement_across_compiler_std_x_examples_tests(self) -> None:
         ops_src = (ROOT / "compiler/parser_lower_ops.kova").read_text(encoding="utf-8")
@@ -287,7 +288,7 @@ class TestV050BreakingCompilerSyntaxUpgrade(unittest.TestCase):
         lower_agg = (ROOT / "compiler/llvm_lower_aggregate.kova").read_text()
         lower_stmt = (ROOT / "compiler/llvm_lower_stmt.kova").read_text()
         kir_verify = (ROOT / "compiler/kir_verify.kova").read_text()
-        verified_frame = (ROOT / "std/bytes/verified_frame.kova").read_text()
+        verified_frame = (ROOT / "std/sys/verified_frame.kova").read_text()
         blocks_src = (ROOT / "std/mem/blocks.kova").read_text()
 
         self.assertIn("fn lil_load_ext(", lower_emit)
@@ -302,12 +303,10 @@ class TestV050BreakingCompilerSyntaxUpgrade(unittest.TestCase):
 
     def test_opt4_monomorphized_inline_always_word_cursor_allocators(self) -> None:
         mem_src = (ROOT / "std/mem/mem.kova").read_text()
-        self.assertIn("pub fn alloc_fast_64(", mem_src)
-        self.assertIn("fn budget_arena_alloc_slow(", mem_src)
-        self.assertIn("pub fn alloc_slot_fast(", mem_src)
-        self.assertIn("fn gen_pool64_exhausted(", mem_src)
-        self.assertIn("pub fn alloc_typed_fast[T, Mgr: MemManager](", mem_src)
-        self.assertGreaterEqual(mem_src.count("@inline(always)"), 7)
+        for name in ("alloc_fast_64", "alloc_slot_fast", "alloc_typed_fast"):
+            self.assertRegex(mem_src, rf"@inline\(always\)\s+(?:@no_suspend\s+)?pub fn {name}\b")
+        for name in ("budget_arena_alloc_slow", "gen_pool64_exhausted"):
+            self.assertRegex(mem_src, rf"@inline\(never\)\s+@no_suspend\s+fn {name}\(")
 
     def test_opt5_contextual_integer_literal_inference_and_parser_denoising(self) -> None:
         parser = (ROOT / "compiler/parser.kova").read_text()

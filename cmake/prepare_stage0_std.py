@@ -17,6 +17,20 @@ def link_source(source, destination):
             shutil.copy2(source, destination)
 
 
+def strip_visibility_annotations(text):
+    # The portable seed predates these visibility annotations. The current
+    # compiler reads the original standard library and enforces them there.
+    return re.sub(r"(?m)^[ \t]*@(?:doc\(hidden\)|internal)[ \t]*\n", "", text)
+
+
+def stage_std_source(source, destination):
+    if source.suffix != ".kova":
+        shutil.copy2(source, destination)
+        return
+    text = source.read_text(encoding="utf-8")
+    destination.write_text(strip_visibility_annotations(text), encoding="utf-8")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
@@ -31,9 +45,6 @@ def main():
         (standard / mem).read_text(encoding="utf-8"),
         flags=re.MULTILINE | re.DOTALL,
     )
-    # The bootstrap compiler only uses the core memory managers. Its loader
-    # cannot resolve the bundled core.obs modules behind the lease re-export.
-    compatible = compatible.replace("import foreign_lease\n", "")
     # The endian value types use layout witness derives introduced after the seed.
     compatible = compatible.replace("import endian\n", "")
     compatible = compatible.replace("import core.atomic.", "import rt.atomic.")
@@ -48,16 +59,15 @@ def main():
                 continue
             destination = args.destination / path.relative_to(args.source)
             destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(path, destination)
-    (args.destination / "std" / mem).write_text(compatible, encoding="utf-8")
+            stage_std_source(path, destination)
+    (args.destination / "std" / mem).write_text(strip_visibility_annotations(compatible), encoding="utf-8")
 
-    link_source(args.source / "core", args.destination / "core")
+    # The compiler canonicalizes source paths to verify that bundled modules
+    # belong to the selected distribution. Keep their sources inside it.
+    shutil.copytree(args.source / "core", args.destination / "core")
     # The seed and the prebuilt Stage-0 authorize atomic intrinsics in rt.atomic.
     staged_rt = args.destination / "runtime"
-    staged_rt.mkdir()
-    for source in (args.source / "runtime").iterdir():
-        if source.name != "atomic.kova":
-            link_source(source, staged_rt / source.name)
+    shutil.copytree(args.source / "runtime", staged_rt)
     atomic = (args.source / "core" / "atomic.kova").read_text(encoding="utf-8")
     # Older bootstrap compilers classify unannotated foreign atomics as I/O.
     # This compatibility annotation is confined to the generated Stage-0 copy;

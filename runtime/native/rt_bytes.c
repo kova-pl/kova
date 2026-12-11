@@ -167,8 +167,16 @@ KEEL_WASM_ABI int32_t keel_bytes_append_str(int64_t handle, const char* text) {
     bytes_t* buffer = bytes(handle);
     size_t length = strlen(text);
     if (!length) return 1;
+    const uintptr_t base = (uintptr_t)buffer->ptr;
+    const uintptr_t source = (uintptr_t)text;
+    const bool aliased = buffer->ptr && source >= base && source - base < buffer->cap;
+    const size_t offset = aliased ? (size_t)(source - base) : 0;
     if (!bytes_reserve(buffer, length)) return 0;
-    memcpy(buffer->ptr + buffer->len, text, length);
+    if (aliased) {
+        memmove(buffer->ptr + buffer->len, buffer->ptr + offset, length);
+    } else {
+        memcpy(buffer->ptr + buffer->len, text, length);
+    }
     buffer->len += length;
     return 1;
 }
@@ -236,16 +244,11 @@ KEEL_WASM_ABI int32_t keel_bytes_valid_text(int64_t handle) {
 }
 
 KEEL_WASM_ABI keel_bytes_text_snapshot_t keel_bytes_snapshot_text(int64_t handle) {
-    keel_bytes_text_snapshot_t result = {0};
     if (!handle || !keel_bytes_valid_text(handle)) {
-        result.status = KEEL_BYTES_TEXT_INVALID;
-        return result;
+        return (keel_bytes_text_snapshot_t){.status = KEEL_BYTES_TEXT_INVALID};
     }
     const bytes_t* buffer = bytes(handle);
-    if (!keel_str_value_try_copy(&result.text, (const uint8_t*)buffer->ptr, buffer->len, false)) {
-        result.status = KEEL_BYTES_TEXT_OOM;
-    }
-    return result;
+    return keel_str_copy_snapshot((const uint8_t*)buffer->ptr, buffer->len, KEEL_BYTES_TEXT_OOM);
 }
 
 const char* keel_bytes_borrow_cstr(int64_t handle, int64_t start) {
