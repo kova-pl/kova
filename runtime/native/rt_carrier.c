@@ -15,6 +15,12 @@
 #include "keel/runtime/rt_debug.h"
 #endif
 
+#if defined(__linux__)
+#include "flight_recorder.h"
+#pragma weak keel_obs_flight_lock_tracking
+#pragma weak keel_obs_flight_lock_wait
+#endif
+
 #include <errno.h>
 #include <inttypes.h>
 #include <stdio.h>
@@ -962,6 +968,26 @@ void keel_coro_disarm_waker(keel_carrier_waker_t waker) {
     if (!waker.target) return;
     keel_current_carrier_t current = keel_current_carrier();
     current.hooks->disarm(current.carrier, waker);
+}
+
+void keel_carrier_spin_yield(void) { keel_wait_spin_yield(); }
+
+int32_t keel_obs_holder_snapshot(const void* lock, uint64_t waiter, uint32_t site, uint64_t owner) {
+#if defined(__linux__)
+    if (keel_obs_flight_lock_wait && keel_obs_flight_lock_tracking && keel_obs_flight_lock_tracking())
+        if (!keel_obs_flight_lock_wait(lock, waiter, site, &owner)) return -1;
+#else
+    (void)lock; (void)site;
+#endif
+    return owner != 0 && owner == waiter;
+}
+
+void keel_obs_holder_release(const void* lock) {
+#if defined(__linux__)
+    (void)keel_obs_holder_snapshot(lock, 0, 0, 0);
+#else
+    (void)lock;
+#endif
 }
 
 static _Thread_local keel_wait_obs_sink_t wait_obs_sink;

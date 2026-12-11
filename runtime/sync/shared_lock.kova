@@ -1,11 +1,30 @@
-// Poison detection returns to the native entry point before raising a trap.
+// Shared mutexes and rwlocks use carrier cleanup nodes to poison on unwind.
 package rt.sync.shared_lock
 
 import rt.atomic.{kova_atomic_fetch_sub_release_i32, atomic_load_bool, atomic_load_i32,
-                  atomic_store_i32, kova_atomic_try_acquire_i32}
+                  atomic_store_i32, kova_atomic_try_acquire_i32, atomic_store_bool,
+                  atomic_load_u32, atomic_store_u32, atomic_store_u64, atomic_load_u64, atomic_fetch_add_u32}
 
-extern "C" fn keel_sync_shared_yield()
-extern "C" fn keel_sync_mutex_contended(state: usize)
+extern "C" fn keel_carrier_is_coroutine() -> bool
+extern "C" fn keel_coro_yield()
+extern "C" fn keel_carrier_spin_yield()
+extern "C" fn keel_sched_obs_begin_resource_wait(kind: u16, resource: usize) -> bool
+extern "C" fn keel_sched_obs_end_resource_wait()
+
+fn shared_yield() {
+    unsafe {
+        if keel_carrier_is_coroutine() { keel_coro_yield() }
+        else { keel_carrier_spin_yield() }
+    }
+}
+
+fn mutex_contended(state: usize) {
+    unsafe {
+        let observed = keel_sched_obs_begin_resource_wait(3, state)
+        shared_yield()
+        if observed { keel_sched_obs_end_resource_wait() }
+    }
+}
 extern "C" fn keel_task_is_canceled() -> bool
 
 pub fn shared_acquire(state: usize, poisoned: usize, held: i32, reader: bool) -> i32 {
@@ -29,9 +48,192 @@ pub fn shared_acquire(state: usize, poisoned: usize, held: i32, reader: bool) ->
                 return -1
             }
             if keel_task_is_canceled() { return 0 }
-            if !reader && held == 1 { keel_sync_mutex_contended(state) }
-            else { keel_sync_shared_yield() }
+            if !reader && held == 1 { mutex_contended(state) }
+            else { shared_yield() }
         }
         return 0
     }
+}
+
+type Cleanup = extern "C" fn(usize, i32)
+
+extern "C" fn keel_cleanup_push(node: usize, kind: i32, cleanup: Cleanup, context: usize)
+extern "C" fn keel_cleanup_remove(node: usize)
+extern "C" fn keel_cleanup_try_remove(node: usize) -> bool
+extern "C" fn keel_trap_unwinding() -> bool
+extern "C" fn keel_trap_with_kind(kind: i32, message: String)
+extern "C" fn keel_carrier_current_owner_id() -> u64
+extern "C" fn keel_rt_enter_shared_write_lock()
+extern "C" fn keel_rt_exit_shared_write_lock()
+extern "C" fn memset(address: usize, byte: i32, size: usize) -> usize
+extern "C" fn keel_obs_holder_snapshot(lock: usize, waiter: u64, site: u32, owner: u64) -> i32
+extern "C" fn keel_obs_holder_release(lock: usize)
+
+const NORMAL: i32 = 0
+const TRAP: i32 = 2
+const LOCK_POISON: i32 = 4
+const POISONED_LOCK: i32 = 5
+
+// Prefix offsets match keel_mutex_t and keel_rwlock_t in rt_sync.h.
+const POISONED: usize = 4
+const TRAP_ON_POISON: usize = 5
+const MUTEX_OWNER: usize = 8
+const MUTEX_CLEANUP: usize = 16
+const RWLOCK_CLEANUP: usize = 8
+const CLEANUP_BYTES: usize = 32
+
+fn acquire(lock: usize, held: i32, reader: bool) -> bool {
+    let status = shared_acquire(lock, lock + POISONED, held, reader)
+    if status < 0 && atomic_load_bool(lock + POISONED, .Acquire) &&
+       atomic_load_bool(lock + TRAP_ON_POISON, .Relaxed) {
+        unsafe { keel_trap_with_kind(POISONED_LOCK, "acquisition of a poisoned shared lock") }
+    }
+    return status > 0
+}
+
+fn release(lock: usize, reason: i32) {
+    if reason == TRAP {
+        atomic_store_bool(lock + TRAP_ON_POISON, true, .Relaxed)
+        atomic_store_bool(lock + POISONED, true, .Release)
+    }
+    unsafe { keel_rt_exit_shared_write_lock() }
+    atomic_store_i32(lock, 0, .Release)
+}
+
+fn mutex_cleanup(lock: usize, reason: i32) {
+    atomic_store_u64(lock + MUTEX_OWNER, 0, .Relaxed)
+    release(lock, reason)
+}
+
+fn cleanup_reason() -> i32 {
+    return if unsafe { keel_trap_unwinding() } { TRAP } else { NORMAL }
+}
+
+@export("keel_mutex_init")
+fn mutex_init(lock: usize) {
+    unsafe { let _cleared = memset(lock, 0, MUTEX_CLEANUP + CLEANUP_BYTES) }
+}
+
+@export("keel_mutex_lock")
+fn mutex_lock(lock: usize) -> bool {
+    if !acquire(lock, 1, false) { return false }
+    let callback: Cleanup = |address: usize, reason: i32| { mutex_cleanup(address, reason) }
+    unsafe {
+        atomic_store_u64(lock + MUTEX_OWNER, keel_carrier_current_owner_id(), .Release)
+        keel_rt_enter_shared_write_lock()
+        keel_cleanup_push(lock + MUTEX_CLEANUP, LOCK_POISON, callback, lock)
+    }
+    return true
+}
+
+@export("keel_mutex_unlock")
+fn mutex_unlock(lock: usize) {
+    unsafe { keel_cleanup_remove(lock + MUTEX_CLEANUP) }
+    mutex_cleanup(lock, cleanup_reason())
+}
+
+@export("keel_mutex_mark_poisoned")
+fn mutex_mark_poisoned(lock: usize) {
+    atomic_store_bool(lock + POISONED, true, .Release)
+    if unsafe { keel_cleanup_try_remove(lock + MUTEX_CLEANUP) } {
+        mutex_cleanup(lock, cleanup_reason())
+    }
+}
+
+@export("keel_rwlock_init")
+fn rwlock_init(lock: usize) {
+    unsafe { let _cleared = memset(lock, 0, RWLOCK_CLEANUP + CLEANUP_BYTES) }
+}
+
+@export("keel_rwlock_read_lock")
+fn rwlock_read_lock(lock: usize) -> bool { return acquire(lock, 0, true) }
+
+@export("keel_rwlock_read_unlock")
+fn rwlock_read_unlock(lock: usize) { let _prior = kova_atomic_fetch_sub_release_i32(lock, 1) }
+
+@export("keel_rwlock_write_lock")
+fn rwlock_write_lock(lock: usize) -> bool {
+    if !acquire(lock, -1, false) { return false }
+    let callback: Cleanup = |address: usize, reason: i32| { release(address, reason) }
+    unsafe {
+        keel_rt_enter_shared_write_lock()
+        keel_cleanup_push(lock + RWLOCK_CLEANUP, LOCK_POISON, callback, lock)
+    }
+    return true
+}
+
+@export("keel_rwlock_write_unlock")
+fn rwlock_write_unlock(lock: usize) {
+    unsafe { keel_cleanup_remove(lock + RWLOCK_CLEANUP) }
+    release(lock, cleanup_reason())
+}
+
+@export("keel_rwlock_mark_poisoned")
+fn rwlock_mark_poisoned(lock: usize) {
+    atomic_store_bool(lock + POISONED, true, .Release)
+    if unsafe { keel_cleanup_try_remove(lock + RWLOCK_CLEANUP) } {
+        release(lock, cleanup_reason())
+    }
+}
+
+const HOLDER_WAITER_COUNT: usize = 4
+const HOLDER_OWNER: usize = 8
+const HOLDER_RESOURCE: usize = 16
+const HOLDER_SITE: usize = 20
+const HOLDER_GENERATION: usize = 24
+const HOLDER_LAST_WAITER: usize = 32
+
+@export("keel_mutex_holder64_init")
+fn holder_init(lock: usize, resource: u32, generation: u64) {
+    if lock == 0 { return }
+    unsafe {
+        let _cleared = memset(lock, 0, 64)
+        let id = ptr.from_addr[*mut u32](lock + HOLDER_RESOURCE)
+        let generation_slot = ptr.from_addr[*mut u64](lock + HOLDER_GENERATION)
+        *id = resource
+        *generation_slot = generation
+    }
+}
+
+fn holder_try_publish(lock: usize, task: u64, site: u32) -> bool {
+    // State 3 reserves the lock until the owner and site are visible.
+    if !kova_atomic_try_acquire_i32(lock, 0, 3, false) { return false }
+    atomic_store_u64(lock + HOLDER_OWNER, task, .Relaxed)
+    atomic_store_u32(lock + HOLDER_SITE, site, .Relaxed)
+    atomic_store_u32(lock, 1, .Release)
+    return true
+}
+
+@export("keel_mutex_holder64_try_or_contend")
+fn holder_try_or_contend(lock: usize, task: u64, site: u32) -> i32 {
+    if holder_try_publish(lock, task, site) { return 1 }
+    while true {
+        let state = atomic_load_u32(lock, .Acquire)
+        if state == 3 {
+            unsafe { keel_carrier_spin_yield() }
+            continue
+        }
+        if state == 0 {
+            if holder_try_publish(lock, task, site) { return 1 }
+            continue
+        }
+        let owner = atomic_load_u64(lock + HOLDER_OWNER, .Relaxed)
+        if task != 0 {
+            let observed = unsafe { keel_obs_holder_snapshot(lock, task, site, owner) }
+            if observed < 0 { continue }
+            if observed > 0 { return -1 }
+        }
+        let _prior = atomic_fetch_add_u32(lock + HOLDER_WAITER_COUNT, 1)
+        atomic_store_u64(lock + HOLDER_LAST_WAITER, task, .Release)
+        return 0
+    }
+    return 0
+}
+
+@export("keel_mutex_holder64_unlock")
+fn holder_unlock(lock: usize) {
+    atomic_store_u32(lock, 3, .Release)
+    unsafe { keel_obs_holder_release(lock) }
+    atomic_store_u64(lock + HOLDER_OWNER, 0, .Relaxed)
+    atomic_store_u32(lock, 0, .Release)
 }
