@@ -2004,7 +2004,11 @@ static inline void holder64_publish_owner(keel_mutex_holder64_t* m, uint64_t tas
     atomic_store_explicit(&m->state, 1u, memory_order_release);
 }
 
+#if defined(__GNUC__) || defined(__clang__)
 __attribute__((cold, noinline))
+#elif defined(_MSC_VER)
+__declspec(noinline)
+#endif
 static int32_t keel_mutex_holder64_contended_slow(keel_mutex_holder64_t* m,
                                                   uint64_t self_task_id_gen,
                                                   uint32_t site_id) {
@@ -2041,13 +2045,19 @@ static int32_t keel_mutex_holder64_contended_slow(keel_mutex_holder64_t* m,
     return KEEL_HOLDER_LOCK_CONTENDED;
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+#define KEEL_SYNC_LIKELY(x) __builtin_expect(!!(x), 1)
+#else
+#define KEEL_SYNC_LIKELY(x) (x)
+#endif
+
 int32_t keel_mutex_holder64_try_or_contend(keel_mutex_holder64_t* m,
                                            uint64_t self_task_id_gen,
                                            uint32_t site_id) {
     uint32_t expected = 0u;
     /* Reserve state 3 until the owner and site are visible to contenders. */
-    if (__builtin_expect(atomic_compare_exchange_strong_explicit(
-            &m->state, &expected, 3u, memory_order_acquire, memory_order_relaxed), 1)) {
+    if (KEEL_SYNC_LIKELY(atomic_compare_exchange_strong_explicit(
+            &m->state, &expected, 3u, memory_order_acquire, memory_order_relaxed))) {
         holder64_publish_owner(m, self_task_id_gen, site_id);
         return KEEL_HOLDER_LOCK_OK;
     }

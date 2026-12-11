@@ -1585,7 +1585,11 @@ uint64_t keel_sim_cap_rng_next_u64(uint64_t chaos_handle) {
     return val;
 }
 
+#if defined(__GNUC__) || defined(__clang__)
 __attribute__((cold, noinline))
+#elif defined(_MSC_VER)
+__declspec(noinline)
+#endif
 void keel_sim_cap_invariant_fatal(uint32_t site_id, uint32_t build_id_fold32,
                                   uint64_t chaos_seed, uint64_t transcript_hash,
                                   uint64_t lhs_val, uint64_t rhs_val) {
