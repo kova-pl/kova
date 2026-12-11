@@ -1,12 +1,13 @@
-//! std.sql — Pure Keel SQL identifier validator, parameterized QueryBuilder, SqlDriver trait, and Transaction guard
+//! Experimental SQL demo — Pure Keel SQL identifier validator, parameterized QueryBuilder, SqlDriver trait, and Transaction guard
 
-package std.sql
+package sql_demo.sql
 
 import parser
 import storage
 import engine
+import std.collections.{Vec}
 import std.internal.rt
-import std.mem.{ArenaMgr, ArenaRef}
+import std.mem.{ArenaMgr, ArenaRef, UnsafeCell}
 
 pub enum SqlErr {
     InvalidIdentifier,
@@ -135,6 +136,7 @@ pub struct SqlDb {
 }
 
 impl SqlDb {
+    @io
     pub fn open(path: String) -> Result[SqlDb, SqlRuntimeErr] {
         let Some(arena) = ArenaMgr.try_create(0) else { return Err(sql_oom()) }
         let Some(reference) = ArenaRef[Option[SqlConnection]].try_alloc(arena) else {
@@ -149,19 +151,23 @@ impl SqlDb {
         return Ok(SqlDb { ticket: SqlTicket { reference: reference }, arena: arena })
     }
 
+    @io
     pub fn open_memory() -> Result[SqlDb, SqlRuntimeErr] {
         return SqlDb.open(":memory:")
     }
 
+    @io
     pub fn exec(self, sql: String) -> Result[i64, SqlRuntimeErr] {
         return sql_exec(self.ticket, sql)
     }
 
+    @io
     pub fn prepare(self, sql: String) -> Result[SqlStmt, SqlRuntimeErr] {
         return sql_prepare(self.ticket, sql)
     }
 
     // Return the first column of the first row, or None if there is no row.
+    @io
     pub fn query_i64(self, sql: String) -> Result[Option[i64], SqlErr] {
         let stmt = self.prepare(sql) catch error { return Err(SqlErr.Runtime(error)) }
         defer stmt.finalize()
@@ -171,6 +177,7 @@ impl SqlDb {
         return Ok(Some(value))
     }
 
+    @io
     pub fn query_text(self, sql: String) -> Result[Option[String], SqlErr] {
         let stmt = self.prepare(sql) catch error { return Err(SqlErr.Runtime(error)) }
         defer stmt.finalize()
@@ -180,42 +187,53 @@ impl SqlDb {
         return Ok(Some(value))
     }
 
+    @io
     pub fn query_str(self, sql: String) -> Result[Option[String], SqlErr] {
         return self.query_text(sql)
     }
 
+    @io
     pub fn exec_in_tx(self, sql_list: []String) -> Result[void, SqlRuntimeErr] {
+        let mut statements = Vec[String].new()
+        defer statements.destroy()
+        for statement in sql_list {
+            statements.push(statement)
+        }
         let tx = try self.transaction()
         defer tx.rollback_if_uncommitted()
-        let mut i = 0
-        while i < sql_list.len {
-            try tx.exec(sql_list[i])
-            i += 1
+        for statement in statements {
+            try tx.exec(statement)
         }
         return tx.commit()
     }
 
+    @io
     pub fn exec_tx(self, sql_list: []String) -> Result[void, SqlRuntimeErr] {
         return self.exec_in_tx(sql_list)
     }
 
+    @io
     pub fn begin(self) -> Result[void, SqlRuntimeErr] {
         return sql_transaction(self.ticket, SqlCommand.Begin)
     }
 
+    @io
     pub fn transaction(self) -> Result[TxGuard, SqlRuntimeErr] {
         try self.begin()
-        return Ok(TxGuard { ticket: self.ticket, active: [true] })
+        return Ok(TxGuard { ticket: self.ticket, active: UnsafeCell[bool].create(true) })
     }
 
+    @io
     pub fn commit(self) -> Result[void, SqlRuntimeErr] {
         return sql_transaction(self.ticket, SqlCommand.Commit)
     }
 
+    @io
     pub fn rollback(self) -> Result[void, SqlRuntimeErr] {
         return sql_transaction(self.ticket, SqlCommand.Rollback)
     }
 
+    @io
     pub fn close(move self) -> void { self.destroy() }
 
     fn destroy(self) -> void {
@@ -251,22 +269,28 @@ pub struct SqlStmt {
 }
 
 impl SqlStmt {
+    @io
     pub fn bind_i64(self, idx: i64, value: i64) -> Result[void, SqlRuntimeErr] {
         return self.prepared.bind(idx, SqlLiteral.Int(value))
     }
 
+    @io
     pub fn bind_text(self, idx: i64, value: String) -> Result[void, SqlRuntimeErr] {
         return self.prepared.bind(idx, SqlLiteral.Text(value))
     }
 
+    @io
     pub fn bind_bool(self, idx: i64, value: bool) -> Result[void, SqlRuntimeErr] {
         return self.bind_i64(idx, if value { 1 } else { 0 })
     }
 
+    @io
     pub fn exec(self) -> Result[i64, SqlRuntimeErr] { return self.prepared.exec() }
 
+    @io
     pub fn step(self) -> Result[bool, SqlRuntimeErr] { return self.prepared.step() }
 
+    @io
     pub fn col_i64(self, col: i64) -> Result[i64, SqlRuntimeErr] {
         let stmt = self.prepared
         stmt.db.lock.lock()
@@ -275,6 +299,7 @@ impl SqlStmt {
         return value.integer()
     }
 
+    @io
     pub fn col_text(self, col: i64) -> Result[String, SqlRuntimeErr] {
         let stmt = self.prepared
         stmt.db.lock.lock()
@@ -284,6 +309,7 @@ impl SqlStmt {
         return Err(sql_error("column is not a TEXT value"))
     }
 
+    @io
     pub fn finalize(move self) -> void { self.destroy() }
 
     fn destroy(self) -> void { self.prepared.finalize() }
@@ -293,12 +319,13 @@ impl SqlStmt {
 // commit or rollback. Like SqlDb.begin(), the guard stays on its native thread.
 pub struct TxGuard {
     ticket: SqlTicket,
-    active: []mut bool,
+    active: UnsafeCell[bool],
 }
 
 impl TxGuard {
+    @io
     pub fn exec(self, sql: String) -> Result[i64, SqlRuntimeErr] {
-        if !self.active[0] { return Err(SqlRuntimeErr { message: "transaction is closed" }) }
+        if !self.active.get() { return Err(SqlRuntimeErr { message: "transaction is closed" }) }
         let mut pos = 0
         while sql_space(sql_byte(sql, pos)) { pos += 1 }
         if sql_tx_control(sql, pos) {
@@ -307,21 +334,24 @@ impl TxGuard {
         return sql_exec(self.ticket, sql)
     }
 
+    @io
     pub fn commit(self) -> Result[void, SqlRuntimeErr] {
-        if !self.active[0] { return Err(SqlRuntimeErr { message: "transaction is closed" }) }
+        if !self.active.get() { return Err(SqlRuntimeErr { message: "transaction is closed" }) }
         try sql_transaction(self.ticket, SqlCommand.Commit)
-        self.active[0] = false
+        self.active.set(false)
         return Ok(void)
     }
 
+    @io
     pub fn rollback(self) -> Result[void, SqlRuntimeErr] {
-        if !self.active[0] { return Ok(void) }
+        if !self.active.get() { return Ok(void) }
         try sql_transaction(self.ticket, SqlCommand.Rollback)
-        self.active[0] = false
+        self.active.set(false)
         return Ok(void)
     }
 
     // Register immediately after begin to cover early returns and try failures.
+    @io
     pub fn rollback_if_uncommitted(self) -> void {
         self.rollback() catch {}
     }
@@ -330,6 +360,7 @@ impl TxGuard {
 
 // Finish an open, synchronous transaction. The guard rolls back if the body
 // returns an error or commit fails.
+@io
 pub fn in_tx[T](tx: TxGuard, body: fn(TxGuard) -> Result[T, SqlRuntimeErr]) -> Result[T, SqlRuntimeErr] {
     defer tx.rollback_if_uncommitted()
     let result = try body(tx)

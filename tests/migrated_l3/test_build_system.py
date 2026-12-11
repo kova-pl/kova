@@ -797,7 +797,7 @@ package build
 lazy import std.build.{Build as Builder}
 enum Flavor { dev(), release }
 pub comptime fn build(own mut b: (i64),) -> (void) {
-    using let mut label: String = "before"
+    let mut label: String = "before"
     label = if true { "build" ++ "-label" } else { "other" }
     const signed = -0x8_0
     if false { let value = missing[0].another }

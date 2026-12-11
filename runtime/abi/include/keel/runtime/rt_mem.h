@@ -142,6 +142,8 @@ typedef struct keel_island {
  * fiber across threads. Publication of a frozen handle uses normal external
  * synchronization. Retain and release may run concurrently on owned handles. */
 keel_island_t* keel_island_create(int64_t budget_bytes);
+/* Tests the first aligned allocation against a fresh island's budget. */
+bool keel_island_root_fits_budget(int64_t budget_bytes, size_t size, size_t alignment);
 void keel_island_pin_mut(keel_island_t* island, uint64_t fiber_id);
 void keel_island_unpin_mut(keel_island_t* island, uint64_t fiber_id);
 void keel_island_set_root(keel_island_t* island, void* root);

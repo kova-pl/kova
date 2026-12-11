@@ -275,6 +275,63 @@ int64_t keel_vthread_spawn_native(int64_t handle, keel_coro_fn_t fn, void* arg) 
                              : keel_local_sched_spawn(manager->sched.local, fn, arg);
 }
 
+typedef struct {
+    void* reservation;
+    void* payload;
+    keel_spawn_permit_callback_t run;
+    keel_spawn_permit_callback_t drop;
+    bool canceled;
+} vthread_spawn_permit_t;
+
+static void run_permitted_task(void* arg) {
+    vthread_spawn_permit_t* permit = arg;
+    keel_spawn_permit_callback_t entry = permit->canceled || keel_task_is_cancelled() ? permit->drop : permit->run;
+    /* Both callbacks take the payload and free the permit before invoking Keel code. */
+    entry((int64_t)(intptr_t)permit);
+}
+
+int64_t keel_vthread_spawn_prepare(int64_t handle, int64_t size, int64_t alignment) {
+    vthread_manager_t* manager = (vthread_manager_t*)(intptr_t)handle;
+    if (!manager || keel_task_is_cancelled() ||
+        atomic_load_explicit(&manager->shutting_down, memory_order_acquire))
+        return -KEEL_SPAWN_SHUTTING_DOWN;
+    if (size < 0 || alignment <= 0 || (alignment & (alignment - 1)) != 0 ||
+        (uint64_t)alignment > SIZE_MAX - sizeof(vthread_spawn_permit_t) ||
+        (uint64_t)size > SIZE_MAX - sizeof(vthread_spawn_permit_t) - (size_t)alignment)
+        return -KEEL_SPAWN_OVERLOADED;
+
+    vthread_spawn_permit_t* permit = malloc(sizeof(*permit) + (size_t)size + (size_t)alignment);
+    if (!permit) return -KEEL_SPAWN_OVERLOADED;
+    uintptr_t mask = (uintptr_t)alignment - 1;
+    permit->payload = (void*)(((uintptr_t)(permit + 1) + mask) & ~mask);
+    keel_spawn_err_t status = keel_sched_prepare_spawn(manager->isolated ? manager->sched.ws : NULL,
+        manager->isolated ? NULL : manager->sched.local, run_permitted_task, permit, &permit->reservation);
+    if (status != KEEL_SPAWN_OK) {
+        free(permit);
+        return -(int64_t)status;
+    }
+    return (int64_t)(intptr_t)permit;
+}
+
+int64_t keel_vthread_spawn_permit_storage(int64_t handle) {
+    return (int64_t)(intptr_t)((vthread_spawn_permit_t*)(intptr_t)handle)->payload;
+}
+
+void keel_vthread_spawn_permit_commit(int64_t handle, keel_spawn_permit_callback_t run,
+                                      keel_spawn_permit_callback_t drop) {
+    vthread_spawn_permit_t* permit = (vthread_spawn_permit_t*)(intptr_t)handle;
+    permit->run = run;
+    permit->drop = drop;
+    permit->canceled = keel_task_is_cancelled();
+    keel_sched_commit_spawn(permit->reservation);
+}
+
+void keel_vthread_spawn_permit_abort(int64_t handle) {
+    vthread_spawn_permit_t* permit = (vthread_spawn_permit_t*)(intptr_t)handle;
+    keel_sched_abort_spawn(permit->reservation);
+    free(permit);
+}
+
 int64_t keel_vthread_spawn_stackless(int64_t handle, keel_sl_entry_fn_t entry, void* arg) {
     vthread_manager_t* manager = (vthread_manager_t*)(intptr_t)handle;
     if (!manager || !entry) return KEEL_SPAWN_SHUTTING_DOWN;
@@ -407,6 +464,10 @@ void KEEL_ENTRY_FALLBACK(int64_t entry, int64_t arg) {
     keel_trap("virtual-thread spawn requires keel_vthread_entry");
 }
 #undef KEEL_ENTRY_FALLBACK
+
+void keel_vthread_call_entry(int64_t entry, int64_t arg) {
+    keel_fn_keel_vthread_entry(entry, arg);
+}
 
 typedef struct {
     int64_t entry;
@@ -857,8 +918,15 @@ void keel_sync_mutex_unlock(int64_t mutex) {
     if (mutex) keel_comutex_unlock((keel_comutex_t*)(intptr_t)mutex);
 }
 
+#if defined(__linux__)
+extern void keel_sync_comutex_observe(const void* mutex, bool acquired);
+#endif
+
 void keel_sync_mutex_destroy(int64_t mutex) {
     unshare_sync_handle(mutex, KEEL_SYNC_SHARE_MUTEX);
+#if defined(__linux__)
+    if (mutex) keel_sync_comutex_observe((void*)(intptr_t)mutex, false);
+#endif
     free((void*)(intptr_t)mutex);
 }
 
@@ -933,21 +1001,14 @@ static keel_path_view_t cstr_path(const char* path) {
 }
 
 int64_t keel_fs_os_open(const char* root) {
-    keel_osfs_t* fs = malloc(sizeof(*fs));
-    if (!fs) {
-        fs_os_error = KEEL_IO_OTHER;
-        return 0;
-    }
-    fs_os_error = keel_osfs_init(fs, root);
-    if (fs_os_error != KEEL_IO_OK) {
-        free(fs);
-        return 0;
-    }
-    return (int64_t)(intptr_t)fs;
+    return keel_osfs_open_handle(root, &fs_os_error);
 }
 
 int64_t keel_fs_os_mkdir_all(int64_t fs, const char* path) {
-    return keel_osfs_mkdir_all((keel_osfs_t*)(intptr_t)fs, cstr_path(path));
+    keel_osfs_t* handle = keel_osfs_acquire_handle(fs);
+    keel_io_err_t result = keel_osfs_mkdir_all(handle, cstr_path(path));
+    keel_osfs_release_handle(handle);
+    return result;
 }
 
 const char* keel_fs_os_temp_dir(int64_t fs) {
@@ -957,17 +1018,23 @@ const char* keel_fs_os_temp_dir(int64_t fs) {
         fs_os_error = KEEL_IO_OTHER;
         return "";
     }
-    fs_os_error = keel_osfs_temp_dir((keel_osfs_t*)(intptr_t)fs, name, capacity);
+    keel_osfs_t* handle = keel_osfs_acquire_handle(fs);
+    fs_os_error = keel_osfs_temp_dir(handle, name, capacity);
+    keel_osfs_release_handle(handle);
     if (fs_os_error == KEEL_IO_OK) return name;
+    if (!keel_mem_has_scoped_arena()) free(name);
     return "";
 }
 
 int64_t keel_fs_os_write_atomic(int64_t fs, const char* path, const char* content) {
     if (!fs) return KEEL_IO_CLOSED;
     if (!content) return KEEL_IO_OTHER;
-    keel_fs_t view = keel_osfs_as_fs((keel_osfs_t*)(intptr_t)fs);
-    return view.write_atomic(view.ctx, view.read_only, cstr_path(path),
-                             (const uint8_t*)content, strlen(content));
+    keel_osfs_t* handle = keel_osfs_acquire_handle(fs);
+    keel_fs_t view = keel_osfs_as_fs(handle);
+    keel_io_err_t result = view.write_atomic(view.ctx, view.read_only, cstr_path(path),
+                                            (const uint8_t*)content, strlen(content));
+    keel_osfs_release_handle(handle);
+    return result;
 }
 
 int64_t keel_fs_os_write_bytes_atomic(int64_t fs, const char* path, int64_t bytes_handle) {
@@ -977,22 +1044,16 @@ int64_t keel_fs_os_write_bytes_atomic(int64_t fs, const char* path, int64_t byte
     const uint8_t* data = (const uint8_t*)keel_bytes_data(bytes_handle);
     int64_t len = keel_bytes_len(bytes_handle);
     if (len < 0 || (!data && len > 0)) return KEEL_IO_OTHER;
-    keel_fs_t view = keel_osfs_as_fs((keel_osfs_t*)(intptr_t)fs);
-    return view.write_atomic(view.ctx, view.read_only, cstr_path(path), data, (size_t)len);
+    keel_osfs_t* handle = keel_osfs_acquire_handle(fs);
+    keel_fs_t view = keel_osfs_as_fs(handle);
+    keel_io_err_t result = view.write_atomic(view.ctx, view.read_only, cstr_path(path), data, (size_t)len);
+    keel_osfs_release_handle(handle);
+    return result;
 }
 
-const char* keel_fs_os_read_string(int64_t fs, const char* path, int64_t max_bytes) {
-    if (!fs) {
-        fs_os_error = KEEL_IO_CLOSED;
-        return "";
-    }
-    if (!fits_size(max_bytes) || (uint64_t)max_bytes == SIZE_MAX) {
-        fs_os_error = KEEL_IO_LIMIT_EXCEEDED;
-        return "";
-    }
-    keel_fs_t view = keel_osfs_as_fs((keel_osfs_t*)(intptr_t)fs);
+static const char* osfs_read_string(keel_osfs_t* fs, const char* path, size_t limit) {
+    keel_fs_t view = keel_osfs_as_fs(fs);
     keel_path_view_t name = cstr_path(path);
-    size_t limit = (size_t)max_bytes;
     size_t capacity;
     fs_os_error = view.read_bounded(view.ctx, name, NULL, limit, &capacity);
     if (fs_os_error != KEEL_IO_OK) return "";
@@ -1022,15 +1083,26 @@ const char* keel_fs_os_read_string(int64_t fs, const char* path, int64_t max_byt
     }
 }
 
-int64_t keel_fs_os_remove(int64_t fs, const char* path) {
-    return keel_osfs_remove((keel_osfs_t*)(intptr_t)fs, cstr_path(path));
+const char* keel_fs_os_read_string(int64_t fs, const char* path, int64_t max_bytes) {
+    if (!fs) {
+        fs_os_error = KEEL_IO_CLOSED;
+        return "";
+    }
+    if (!fits_size(max_bytes) || (uint64_t)max_bytes == SIZE_MAX) {
+        fs_os_error = KEEL_IO_LIMIT_EXCEEDED;
+        return "";
+    }
+    keel_osfs_t* handle = keel_osfs_acquire_handle(fs);
+    const char* result = osfs_read_string(handle, path, (size_t)max_bytes);
+    keel_osfs_release_handle(handle);
+    return result;
 }
 
-void keel_fs_os_destroy(int64_t fs) {
-    keel_osfs_t* root = (keel_osfs_t*)(intptr_t)fs;
-    if (!root) return;
-    keel_osfs_destroy(root);
-    free(root);
+int64_t keel_fs_os_remove(int64_t fs, const char* path) {
+    keel_osfs_t* handle = keel_osfs_acquire_handle(fs);
+    keel_io_err_t result = keel_osfs_remove(handle, cstr_path(path));
+    keel_osfs_release_handle(handle);
+    return result;
 }
 
 int64_t keel_fs_os_last_err(void) {

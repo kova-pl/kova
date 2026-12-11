@@ -695,13 +695,13 @@ verify_stdlib_batteries() {
         verify_stage1 run "$fixture.keel" 0 "$fixture.stdout"
     done
     verify_stage1 run "$root_dir/tests/fixtures/std_resilience_demo.keel" 0
-    verify_stage1 run "$root_dir/tests/fixtures/std_sql_real_demo.keel" 0
+    verify_stage1 run "$root_dir/examples/sql_demo/std_sql_real_demo.keel" 0
     verify_stage1 run "$root_dir/tests/fixtures/std_eco_demo.keel" 0
     verify_stage1 run "$root_dir/tests/fixtures/std_http_prod_demo.keel" 0
     verify_stage1 run "$root_dir/tests/fixtures/std_http_wire_demo.keel" 0
     verify_stage1 run "$root_dir/tests/fixtures/std_os_crypto_time_demo.keel" 0
     verify_stage1 run "$root_dir/tests/fixtures/std_json_typed_demo.keel" 0
-    verify_stage1 run "$root_dir/tests/fixtures/std_unique_resources_demo.keel" 0
+    verify_stage1 run "$root_dir/examples/sql_demo/std_unique_resources_demo.keel" 0
     verify_stage1 run "$root_dir/tests/fixtures/std_v02_integration_demo.keel" 0
     verify_stage1 run "$root_dir/tests/fixtures/wg_lang_alloc_demo.keel" 0
     verify_stage1 run "$root_dir/tests/fixtures/std_foundations_demo.keel" 0
@@ -711,7 +711,7 @@ verify_stdlib_batteries() {
     verify_stage1 run "$root_dir/tests/fixtures/std_sync_col_demo.keel" 0
     verify_stage1 run "$root_dir/tests/fixtures/std_http_sse_test_demo.keel" 0
     verify_stage1 run "$root_dir/tests/fixtures/std_ux_core_demo.keel" 0
-    verify_stage1 run "$root_dir/tests/fixtures/std_ux_backend_demo.keel" 0
+    verify_stage1 run "$root_dir/examples/sql_demo/std_ux_backend_demo.keel" 0
     verify_stage1 run "$root_dir/std/std_test.keel" 0
 }
 
@@ -1117,7 +1117,7 @@ verify_v1() {
         "$fixtures"/v1_hardening_s1_*.keel \
         "$fixtures/v1_p0_s0_enum_snapshot.keel" \
         "$fixtures/v1_p0_s0_mvs.keel" \
-        "$root_dir/tests/fixtures/v1_spring_aop_replacement.keel"; do
+        "$root_dir/examples/sql_demo/v1_spring_aop_replacement.keel"; do
         name=${source##*/}
         case "$name" in
             v1_hardening_s1_bounded_containers.keel)
@@ -1156,7 +1156,6 @@ verify_v1() {
             v1_p0_s1_neg_cross_island.keel|v1_p0_s1_neg_cross_write.keel|\
             v1_p0_s1_neg_parallel_allocation.keel|v1_p0_s1_neg_spawn_capture.keel) code=E0908 ;;
             v1_p0_s1_neg_overlap.keel) code=E0909 ;;
-            v1_p1_s1_using_neg.keel) code=E0910 ;;
             v1_p1_s1_isolate_crossing_neg.keel|v1_p1_s1_isolate_mut_neg.keel) code=E0911 ;;
             v1_p1_s1_error_manager_neg.keel) code=E0912 ;;
             v1_p1_s1_generic_bound_neg.keel) code=E0913 ;;

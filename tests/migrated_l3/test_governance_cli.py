@@ -127,27 +127,8 @@ def main():
         def cli(*arguments):
             return run((compiler, *arguments), cwd=work, environment=environment)
 
-        # Original: a clean checkout without a base exits 2.
-        closed = cli("check", "--ci-governance", "--json")
-        assert closed.returncode == 2, (
-            "a clean checkout without a base must exit 2",
-            closed.returncode,
-            closed.stdout,
-            closed.stderr,
-        )
-
-        # Original: three substring checks over closed.err.
-        closed_hints = (
-            "governance base is required on a clean checkout",
-            "--governance-base",
-            "KEEL_CI_GOVERNANCE_BASE",
-        )
-        for hint in closed_hints:
-            assert hint in closed.stderr, (
-                f"the closed failure must explain {hint!r} on stderr",
-                closed.stdout,
-                closed.stderr,
-            )
+        default_base = cli("check", "--ci-governance", "--json")
+        assert_finding(default_base, "the HEAD~1 fallback on a clean checkout")
         # Original: explicit base exits 1 and emits E1901 on stdout.
         explicit_base = cli(
             "check", "--ci-governance", "--json", f"--governance-base={side}"

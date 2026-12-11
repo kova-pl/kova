@@ -934,20 +934,6 @@ void* keel_arena_alloc(void* mgr, int64_t size) {
     return ref.ptr;
 }
 
-void* keel_chunk_mgr_alloc_aligned(keel_chunk_mgr_t* mgr, size_t size, size_t align) {
-    if (size == 0) size = 8;
-    if (align == 0) align = 16;
-    if ((align & (align - 1)) != 0) {
-        keel_trap("invalid scoped allocation alignment");
-    }
-    if (align <= 16) return keel_chunk_mgr_alloc_bytes(mgr, size);
-    const size_t padding = align - 16;
-    if (size > SIZE_MAX - padding) return NULL;
-    unsigned char* base = keel_chunk_mgr_alloc_bytes(mgr, size + padding);
-    if (!base) return NULL;
-    return base + ((-(uintptr_t)base) & (align - 1));
-}
-
 void* keel_mem_scoped_alloc(void* arena, size_t size, size_t align) {
     if (!arena) return NULL;
     if ((align & (align - 1)) != 0) {

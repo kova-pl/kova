@@ -145,13 +145,13 @@ class SetupPosixStaticLlvmTests(unittest.TestCase):
             encoding="utf-8"
         )
         self.assertIn("keel_crypto_random_bytes", os_crypto)
-        for binding in ("EVP_Q_mac", "EVP_CIPHER_fetch", "KEEL_CRYPTO_STATIC_OPENSSL", "KEEL_CRYPTO_STATIC_AWS_LC"):
+        for binding in ("HMAC(", "EVP_sha256", "KEEL_HAS_STATIC_CRYPTO", "openssl/"):
             self.assertNotIn(binding, os_crypto)
 
         openssl = (ROOT / "runtime" / "native" / "rt_crypto_openssl.c").read_text(
             encoding="utf-8"
         )
-        for binding in ("EVP_Q_mac", "EVP_CIPHER_fetch", "KEEL_CRYPTO_STATIC_OPENSSL"):
+        for binding in ("HMAC(", "EVP_sha256", "KEEL_HAS_STATIC_CRYPTO"):
             self.assertIn(binding, openssl)
 
     def test_static_musl_binds_crypto_into_keel_rt_and_crypto_archive(self):
@@ -167,19 +167,18 @@ class SetupPosixStaticLlvmTests(unittest.TestCase):
         for source in ("runtime/native/rt_os_crypto.c", "runtime/native/rt_crypto_openssl.c"):
             self.assertIn(source, runtime_sources.group(1))
         static_binding = re.search(
-            r"if\(_keel_musl_triple AND NOT KEEL_PREBUILT_RUNTIME_DIR\)\n"
-            r"    # The static-musl crypto unit.*?\n"
+            r"if\(_keel_static_crypto\)\n"
             r"(.*?)\nendif\(\)",
             cmake,
             re.DOTALL,
         )
         self.assertIsNotNone(static_binding)
         self.assertIn(
-            "target_compile_definitions(keel_rt_sys_objects PRIVATE KEEL_CRYPTO_STATIC_OPENSSL)",
+            "set_source_files_properties(runtime/native/rt_crypto_openssl.c runtime/native/rt_crypto_provider.c",
             static_binding.group(1),
         )
         self.assertIn(
-            "target_compile_definitions(keel_rt_sys_objects PRIVATE KEEL_CRYPTO_STATIC_AWS_LC)",
+            'COMPILE_DEFINITIONS KEEL_HAS_STATIC_CRYPTO INCLUDE_DIRECTORIES "${_keel_crypto_includes}"',
             static_binding.group(1),
         )
         self.assertIn(
@@ -187,8 +186,7 @@ class SetupPosixStaticLlvmTests(unittest.TestCase):
             cmake,
         )
         crypto = re.search(
-            r"if\(_keel_musl_triple AND NOT KEEL_PREBUILT_RUNTIME_DIR\)\n"
-            r"    # Generated musl binaries link libkeel_rt\.a followed by\n"
+            r"if\(_keel_static_crypto AND NOT KEEL_PREBUILT_RUNTIME_DIR\)\n"
             r"(.*?)\nelseif\(NOT KEEL_PREBUILT_RUNTIME_DIR\)",
             cmake,
             re.DOTALL,
@@ -198,7 +196,7 @@ class SetupPosixStaticLlvmTests(unittest.TestCase):
         self.assertIn("add_library(keel_crypto_rt STATIC IMPORTED GLOBAL)", crypto.group(1))
         self.assertIn('"${CMAKE_CURRENT_BINARY_DIR}/${CMAKE_STATIC_LIBRARY_PREFIX}keel_crypto_rt', crypto.group(1))
         self.assertIn(
-            'list(APPEND _keel_rt_system_libraries "${_keel_static_crypto}")',
+            '${_keel_rt_system_libraries} keel_crypto_rt)',
             cmake,
         )
         self.assertNotIn(

@@ -516,6 +516,22 @@ class DocToolTests(unittest.TestCase):
                 "outcome, but cannot expose the code text or exact declaration positions."
             )
 
+    def test_doctest_kova_fences(self):
+        fixture = Path(__file__).resolve().parents[1] / "conformance/r10_moat_patches_p0.keel"
+        result = self.run_doctest(fixture)
+        self.assert_status(result, 0)
+        self.assert_contains(result.stdout, "running 2 doc-tests")
+        self.assert_contains(result.stdout, "2 passed; 0 failed; 0 ignored")
+
+        source = fixture.read_text(encoding="utf-8")
+        for before, after in (("6 * 7, 42", "6 * 7, 43"), ("AnyError", "i64")):
+            with self.subTest(fence=before):
+                invalid = self.temp / "invalid.keel"
+                self.write(invalid, source.replace(before, after, 1))
+                result = self.run_doctest(invalid)
+                self.assert_status(result, 1)
+                self.assert_contains(result.stdout, "1 passed; 1 failed; 0 ignored")
+
     def test_doctest_classifier_behavior(self):
         # Public substitutes for the scanner and wrapper assertions, split into
         # observable exit/summary behavior because three-backtick literal text

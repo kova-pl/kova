@@ -75,9 +75,10 @@ CLEANUP_SOURCE = """\
 struct Resource { id: i64 }
 impl Resource { fn destroy(self) { print_i64(self.id) } }
 fn release(consume: bool) -> Result[void, i64] {
-    using let resource = Resource { id: 1 }
+    let resource = Resource { id: 1 }
+    defer resource.destroy()
     errdefer print_i64(2)
-    if consume { resource.destroy(); return Err(3) }
+    if consume { return Err(3) }
     return Ok(void)
 }
 fn normal() { errdefer print_i64(9) }
@@ -385,7 +386,6 @@ class CguCodegenTests(unittest.TestCase):
         self.assertRegex(llvm, r'alloca (?:\{ ptr, ptr, ptr, i32, i32 \}|%"struct\.\$stack\.words\.5")')
         for marker in (
             "call void @keel_cleanup_push",
-            "call void @keel_cleanup_disarm",
             "call void @keel_cleanup_unwind_to",
         ):
             self.assertIn(marker, llvm)

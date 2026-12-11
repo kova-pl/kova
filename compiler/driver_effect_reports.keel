@@ -124,10 +124,107 @@ fn effect_report_diff(args: Vec[String]) -> Result[String, String] {
     return Ok(json.finish())
 }
 
+fn diagnostic_rule_card(code: String) -> Option[(String, String, String)] {
+    let cards = [
+        ("E0101", "Each declaration, statement, and expression must follow the parser grammar.",
+            "Write `fn square(x i64)` without the parameter separator.",
+            "Insert the token or construct named in the diagnostic, such as `x: i64`."),
+        ("E0151", "Each source file and imported module must resolve to readable source with valid package metadata.",
+            "Import a module whose package or dependency path is missing.",
+            "Check the import spelling, source path, and manifest or lockfile entry."),
+        ("E0201", "Every referenced identifier, field, member, or variant must be defined and unambiguous in scope.",
+            "Refer to an undefined variable, unknown field, or unknown enum variant.",
+            "Declare or import the symbol in scope and match the exact field or variant name."),
+        ("E0202", "Every expression, literal, cast, and generic argument must match its expected type.",
+            "Pass a value whose type does not match the parameter, field, or return type.",
+            "Convert or construct a value of the expected type and supply required type arguments."),
+        ("E0203", "Mutation requires a writable place and a supported mutation operation.",
+            "Assign a new value to a binding declared with `let x`.",
+            "Declare `let mut x` for a binding you own, or use the type's mutation API."),
+        ("E0208", "A binding must contain a live value at every read, including deferred reads.",
+            "Read a resource after moving it, including from an active `defer`.",
+            "Complete reads before the move, borrow the resource, or use its new owner."),
+        ("E0209", "A pure function may only perform pure operations.",
+            "Call an impure function from a pure function.", "Move the impure call outside the pure function."),
+        ("E0212", "Private fields cannot be constructed or destructured outside their defining package.",
+            "Construct or pattern-match a struct with a private field from another package.",
+            "Use the defining package's public constructor or accessor methods."),
+        ("E0219", "A no_alloc function must have a proven allocation-free call chain.",
+            "Allocate an object from a no_alloc function.", "Prepare the object before calling the no_alloc function."),
+        ("E0220", "A no_suspend function must have a proven non-suspending call chain.",
+            "Wait for a task inside a no_suspend function.", "Wait before entering the no_suspend function."),
+        ("E0238", "An I/O effect must be permitted by the function or trait contract.",
+            "Read a file in a method of a non-I/O trait.", "Read the file before the method call and pass its contents."),
+        ("E0707", "A projected view or arena reference must stay within its origin's lifetime.",
+            "Return a local bind[T] projection.", "Use the projection within its lexical scope."),
+        ("E0709", "A live unique resource needs an explicit owner until it is consumed.",
+            "Overwrite a live unique resource.", "Consume the current resource before assigning a replacement."),
+        ("E0710", "An unobserved Result cannot be implicitly copied.",
+            "Bind `let second = first` while `first` holds an unobserved Result.",
+            "Match Ok and Err or propagate with `?`, then use the handled value."),
+        ("E0711", "Every Result value must be explicitly observed, propagated, or matched before being dropped.",
+            "Discard a Result return value without handling Ok/Err.",
+            "Propagate with ? or match the Result to handle both Ok and Err."),
+        ("E0713", "A unique resource can move only from a place you own.",
+            "Move a borrowed unique resource.", "Borrow it for the operation, or move it from its owner after the borrow ends."),
+        ("E0714", "A unique resource cannot be placed behind a shared reference.",
+            "Allocate a unique resource with new in shared storage.", "Keep the unique resource in an owned binding."),
+        ("E0844", "A pattern must fit its subject type and the binding form's refutability rules.",
+            "Use `let Some(x) = value` without handling None.",
+            "Use a compatible pattern and handle failure with `match`, `if let`, or a diverging `let else`."),
+        ("E0846", "A match must cover every possible input.",
+            "Match only Some(x) for an Option.", "Add a None arm."),
+        ("E0850", "A select expression must have at least one arm.",
+            "Write `select {}`.", "Add an arm such as `tick(0) => void`."),
+        ("E0851", "A select send or recv arm requires a std.sync.Channel operand.",
+            "Write `recv(true)`.", "Pass a `Channel[T]` as the first operand of recv or send."),
+        ("E0852", "A select send payload must match its channel's element type.",
+            "Send `true` on a `Channel[i64]`.", "Send an i64 payload such as `send(ch, 1)`."),
+        ("E0853", "Select timer durations must be integers.",
+            "Write `tick(false)`.", "Pass integer milliseconds to tick or integer nanoseconds to tick_ns."),
+        ("E0854", "All select arms must produce compatible result types.",
+            "Return an i64 from one arm and a bool from another.",
+            "Return the same type from every arm, or make every arm produce void."),
+        ("E0907", "AnyError cannot be stored in arena-backed memory.",
+            "Put AnyError in an arena allocation.", "Store a typed error value that supports arena placement."),
+        ("E0935", "bind[T] projections require a plain non-@unique struct without cross-package @invariant or private-field violations.",
+            "Use bind[T] across packages on a struct with @invariant or private fields.",
+            "Project into a plain public DTO struct or call the target package's public constructor."),
+        ("E0973", "Legacy lossy or sign-changing numeric `as` casts are disallowed outside bootstrap code.",
+            "Use `x as u32` for a narrowing or sign-changing numeric conversion.",
+            "Use an explicit checked/saturating/widening conversion method instead of lossy `as`."),
+        ("E0975", "A sync_lock_guard must not be live across a potentially suspending call.",
+            "Call wait while a guard is live.", "Put the guarded work in a scope that ends before the call."),
+    ]
+    for card in cards {
+        let (id, invariant, wrong, right) = card
+        if id == code { return Some((invariant, wrong, right)) }
+    }
+    return None
+}
+
+fn explain_diagnostic(args: Vec[String]) -> i64 {
+    let code = args.get(1) ?? ""
+    let header = "{\"schema\":\"kova.diag-explain.v1\",\"code\":" + bmeta_quote(code)
+    if args.len() != 2 || code == "" {
+        println(header + ",\"error\":\"expected one diagnostic code\"}")
+        return DRIVER_USAGE
+    }
+    let Some(rule) = diagnostic_rule_card(code) else {
+        println(header + ",\"error\":\"unknown diagnostic code\"}")
+        return DRIVER_FAILURE
+    }
+    let (invariant, wrong, right) = rule
+    println(header + ",\"invariant\":" + bmeta_quote(invariant) +
+        ",\"wrong\":" + bmeta_quote(wrong) + ",\"right\":" + bmeta_quote(right) + "}")
+    return DRIVER_SUCCESS
+}
+
 pub fn driver_effect_report(plan: DriverCommandPlan) -> i64 {
     let args = plan.program_args
     let first = args.get(0) ?? { "" }
     let explain = plan.command == "explain"
+    if explain && first == "--diagnostic" { return explain_diagnostic(args) }
     let usage = if explain { "kova explain <symbol> [metadata.json]" }
         else { "kova diff effects <before.analysis.json> <after.analysis.json> [<before-source> <after-source>]" }
     if first == "--help" || first == "-h" || (!explain && first == "effects" && args.len() == 2 &&
