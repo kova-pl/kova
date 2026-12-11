@@ -1683,7 +1683,9 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool, isolating: bool,
     let mut i: i64 = 0
     while i < ivec_len(params) {
         let ty: i64 = ivec_get(params, i)
-        let name: String = flow_reg_var(st, ivec_get(locations, i), ty, 0)
+        let param_pos = ivec_get(locations, i)
+        let name: String = flow_reg_var(st, param_pos, ty, 0)
+        track_borrowed_parameter(st, param_pos, ty)
         buf_push_str(param_kir, " " + name + ":" + ty_to_kir(st, ty))
         i += 1
     }
@@ -1719,6 +1721,9 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool, isolating: bool,
             check_discard(st, tail_pos, tail, actual)
             emit_stmt(st, "EXPR", "expr", " " + tail)
         } else {
+            if !block_body {
+                check_return_placement(st, body_pos, placement_origin(st, actual, tail), actual)
+            }
             let value: String = coerce_value(st, tail_pos, ret, tail, "closure body")
             if ret == 3 { emit_stmt(st, "EXPR", "expr", " " + value) }
             else {
@@ -4000,7 +4005,7 @@ fn parse_annotated_stmt(st: CompilerState, allow_tail: bool) -> String {
             if inferring {
                 record_closure_return(st, pos, actual)
             }
-            check_placement_origin_escape(st, value_pos, placement_origin(st, actual, value), 0)
+            check_return_placement(st, value_pos, placement_origin(st, actual, value), actual)
             flow_transfer_return(st, value_pos, value, actual)
             if must_tail == 0 {
                 let coerced: String = if inferring { value } else {
@@ -4158,7 +4163,11 @@ fn parse_block_impl(st: CompilerState, allow_tail: bool, returning: bool) -> Str
     if !str_eq(tail, "") {
         remember_island_value(st, tail, island_value_origin(st, get_last_ty(st), tail))
         let origin: i64 = placement_origin(st, get_last_ty(st), tail)
-        check_placement_origin_escape(st, cur_pos(st) - 1, origin, depth)
+        if returning {
+            check_return_placement(st, tail_pos, origin, get_last_ty(st))
+        } else {
+            check_placement_origin_escape(st, cur_pos(st) - 1, origin, depth)
+        }
         remember_placement_origin(st, tail, origin)
     }
     let mut reason = HIR_EXIT_NORMAL
@@ -4864,6 +4873,7 @@ fn emit_declaration(st: CompilerState, declaration: i64, cgu_bodies: BmetaBodyIn
             }
             let moves: bool = ivec_get(ivec_get(declaration_signature, 11), i) != 0
             let binding: String = flow_reg_parameter(st, pos, param_ty, ivec_get(param_mut, i), moves)
+            track_borrowed_parameter(st, pos, param_ty)
             let type_pos: i64 = ivec_get(ivec_get(declaration_signature, 4), i)
             let type_end: i64 = ivec_get(ivec_get(declaration_signature, 8), i)
             ivec_set(st.var_type_parameters, var_count(st) - 1, bare_type_parameter(st, type_pos, type_end))

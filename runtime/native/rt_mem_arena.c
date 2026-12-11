@@ -1416,7 +1416,170 @@ void keel_mem_adjust_arena_borrows(chunk_record_t* entry, int delta, enum arena_
         }
     }
 }
+
+typedef struct arena_dma_pin {
+    struct arena_dma_pin* next;
+    keel_chunk_mgr_t* manager;
+    const void* address;
+    chunk_record_t* chunk;
+    unsigned count;
+} arena_dma_pin_t;
+
+/* The chunk gate protects the pin list and prevents retirement from racing
+ * the last release. Pins have separate identities from legacy ref borrows. */
+static arena_dma_pin_t* arena_dma_pins;
+
+static arena_dma_pin_t** find_dma_pin(keel_chunk_mgr_t* mgr, const void* ptr) {
+    arena_dma_pin_t** link = &arena_dma_pins;
+    while (*link && ((*link)->manager != mgr || (*link)->address != ptr)) link = &(*link)->next;
+    return link;
+}
+
+static chunk_record_t* dma_chunk_in_chain(const chunk_chain_t* chain, const void* ptr) {
+    for (chunk_record_t* entry = chain->first; entry; entry = entry->arena_next) {
+        if (keel_mem_arena_contains(entry->base, ptr)) return entry;
+    }
+    return NULL;
+}
+
+static chunk_record_t* find_dma_chunk(arena_mgr_t* mgr, const void* ptr) {
+    if (mgr->current && keel_mem_arena_contains(mgr->current->base, ptr)) return mgr->current;
+    chunk_record_t* entry = dma_chunk_in_chain(&mgr->lease.available, ptr);
+    if (entry) return entry;
+    entry = dma_chunk_in_chain(&mgr->lease.oversized, ptr);
+    if (entry) return entry;
+    /* The pool's owned list is authoritative even after ordinary borrows
+     * detach a chunk from the arena chains. The caller holds chunk_gate and
+     * this manager's admission. Other managers can retire cached bindings
+     * without the gate, so pin a binding before reading its lease pointer. */
+    for (entry = keel_mem_global_chunks.owned_chunks; entry; entry = entry->pool_next) {
+        unsigned expected = ARENA_BOUND;
+        if (!keel_rt_atomic_cas(&entry->binding, &expected, ARENA_BOUND | ARENA_PINNED,
+                                memory_order_acquire, memory_order_relaxed)) continue;
+        bool owned = entry->arena == &mgr->lease;
+        keel_rt_atomic_and(&entry->binding, ~ARENA_PINNED, memory_order_release);
+        /* Admission keeps our own chunk bound and its range stable. Use
+         * used_bytes so later pages of oversized chunks remain eligible. */
+        if (owned && keel_mem_is_arena_chunk(entry) && keel_mem_arena_contains(entry->base, ptr)) return entry;
+    }
+    return NULL;
+}
 #endif
+
+KEEL_WASM_ABI bool kova_arena_dma_pin(keel_chunk_mgr_t* mgr, const void* ptr) {
+#if defined(KEEL_WASM_LEAN_MEM)
+    (void)mgr;
+    (void)ptr;
+    return false;
+#else
+    if (!mgr || !ptr) return false;
+    arena_mgr_t* impl = (arena_mgr_t*)mgr;
+    arena_lease_t* lease = &impl->lease;
+    bool pinned = false;
+    keel_mem_lock_chunks();
+    enum arena_state state = keel_mem_admit_arena(lease);
+    if ((state == ARENA_PRIVATE_BUSY || state == ARENA_SHARED_BUSY) &&
+        !impl->modal && lease->stats.active_borrows < INT32_MAX) {
+        arena_dma_pin_t** link = find_dma_pin(mgr, ptr);
+        arena_dma_pin_t* pin = *link;
+        chunk_record_t* entry = pin ? pin->chunk : find_dma_chunk(impl, ptr);
+        if (entry) {
+            if (!pin) {
+                pin = malloc(sizeof(*pin));
+                if (pin) {
+                    *pin = (arena_dma_pin_t){.manager = mgr, .address = ptr, .chunk = entry};
+                    *link = pin;
+                }
+            }
+            if (pin) {
+                if (state == ARENA_PRIVATE_BUSY) state = share_arena(lease);
+                ++pin->count;
+                ++((keel_chunk_hdr_t*)entry->base)->active_borrows;
+                keel_mem_adjust_arena_borrows(entry, 1, state);
+                pinned = true;
+            }
+        }
+    }
+    keel_mem_leave_arena(lease, state);
+    keel_mem_unlock_chunks();
+    return pinned;
+#endif
+}
+
+KEEL_WASM_ABI bool kova_arena_dma_unpin(keel_chunk_mgr_t* mgr, const void* ptr) {
+#if defined(KEEL_WASM_LEAN_MEM)
+    (void)mgr;
+    (void)ptr;
+    return false;
+#else
+    keel_mem_lock_chunks();
+    arena_dma_pin_t** link = find_dma_pin(mgr, ptr);
+    arena_dma_pin_t* pin = *link;
+    if (!pin) {
+        keel_mem_unlock_chunks();
+        return false;
+    }
+    chunk_record_t* entry = pin->chunk;
+    arena_lease_t* lease = entry->arena;
+    enum arena_state state = keel_mem_admit_arena(lease);
+    if (--pin->count == 0) {
+        *link = pin->next;
+        free(pin);
+    }
+    --((keel_chunk_hdr_t*)entry->base)->active_borrows;
+    keel_mem_adjust_arena_borrows(entry, -1, state);
+    /* Reclaiming the last oversized chunk can free a disposed manager. */
+    if (state == ARENA_SHARED_BUSY) keel_mem_leave_arena(lease, state);
+    keel_mem_unlock_chunks();
+    return true;
+#endif
+}
+
+KEEL_WASM_ABI kova_arena_dma_completion_t kova_arena_dma_final_completion(uint64_t operation) {
+    return (kova_arena_dma_completion_t){operation};
+}
+
+typedef struct external_buffer_claim {
+    struct external_buffer_claim* next;
+    uint64_t id;
+} external_buffer_claim_t;
+
+enum { EXTERNAL_CLAIM_BUCKETS = 64 };
+static external_buffer_claim_t* external_claims[EXTERNAL_CLAIM_BUCKETS];
+
+KEEL_WASM_ABI uint64_t kova_external_buffer_claim(void) {
+    external_buffer_claim_t* claim = malloc(sizeof(*claim));
+    if (!claim) return 0;
+    uint64_t id = keel_resource_next_incarnation();
+    size_t bucket = id % EXTERNAL_CLAIM_BUCKETS;
+    claim->id = id;
+#if !defined(KEEL_WASM_LEAN_MEM)
+    keel_mem_lock_chunks();
+#endif
+    claim->next = external_claims[bucket];
+    external_claims[bucket] = claim;
+#if !defined(KEEL_WASM_LEAN_MEM)
+    keel_mem_unlock_chunks();
+#endif
+    return id;
+}
+
+KEEL_WASM_ABI bool kova_external_buffer_take_claim(uint64_t id) {
+    if (!id) return false;
+#if !defined(KEEL_WASM_LEAN_MEM)
+    keel_mem_lock_chunks();
+#endif
+    external_buffer_claim_t** link = &external_claims[id % EXTERNAL_CLAIM_BUCKETS];
+    while (*link && (*link)->id != id) link = &(*link)->next;
+    external_buffer_claim_t* claim = *link;
+    if (claim) *link = claim->next;
+#if !defined(KEEL_WASM_LEAN_MEM)
+    keel_mem_unlock_chunks();
+#endif
+    if (!claim) return false;
+    free(claim);
+    return true;
+}
 
 KEEL_WASM_ABI uint32_t keel_chunk_flags(const keel_chunk_hdr_t* chunk) {
     return chunk && chunk->island_flags ? *chunk->island_flags : 0;

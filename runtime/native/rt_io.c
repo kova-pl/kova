@@ -1817,6 +1817,7 @@ struct keel_iobuf {
     void* data;
     size_t size;
     size_t alignment;
+    keel_chunk_mgr_t* arena;
     keel_iobuf_state_t state;
 };
 
@@ -1842,20 +1843,26 @@ static size_t iobuf_page_size(void) {
 #endif
 }
 
-keel_iobuf_t* keel_iobuf_alloc(size_t size) {
+static keel_iobuf_t* iobuf_alloc(keel_chunk_mgr_t* arena, size_t size) {
     if (!size || size > INT_MAX) return NULL;
     size_t alignment = iobuf_page_size();
     if (!alignment) return NULL;
     keel_iobuf_t* buf = malloc(sizeof(*buf));
     if (!buf) return NULL;
-    keel_allocator_t allocator = keel_system_allocator();
-    void* data = allocator.alloc(allocator.ctx, (keel_layout_t){size, alignment}, NULL);
+    void* data;
+    if (arena) {
+        data = keel_chunk_mgr_alloc_aligned(arena, size, alignment);
+        if (data && !kova_arena_dma_pin(arena, data)) data = NULL;
+    } else {
+        keel_allocator_t allocator = keel_system_allocator();
+        data = allocator.alloc(allocator.ctx, (keel_layout_t){size, alignment}, NULL);
+    }
     if (!data) {
         free(buf);
         return NULL;
     }
 
-    *buf = (keel_iobuf_t){.data = data, .size = size, .alignment = alignment,
+    *buf = (keel_iobuf_t){.data = data, .size = size, .alignment = alignment, .arena = arena,
                           .state = KEEL_IOBUF_OWNED_USER};
     keel_wait_gate_lock(&iobuf_gate);
     *iobuf_link(buf) = buf;
@@ -1864,10 +1871,20 @@ keel_iobuf_t* keel_iobuf_alloc(size_t size) {
     return buf;
 }
 
+keel_iobuf_t* keel_iobuf_alloc(size_t size) { return iobuf_alloc(NULL, size); }
+
+keel_iobuf_t* keel_iobuf_alloc_arena(keel_chunk_mgr_t* arena, size_t size) {
+    return arena ? iobuf_alloc(arena, size) : NULL;
+}
+
 static void iobuf_release_storage(void* arg) {
     keel_iobuf_t* buf = arg;
-    keel_allocator_t allocator = keel_system_allocator();
-    allocator.free(allocator.ctx, buf->data, buf->size, buf->alignment);
+    if (buf->arena) {
+        if (!kova_arena_dma_unpin(buf->arena, buf->data)) keel_rt_fatal_trap("E0981: missing arena I/O pin");
+    } else {
+        keel_allocator_t allocator = keel_system_allocator();
+        allocator.free(allocator.ctx, buf->data, buf->size, buf->alignment);
+    }
     free(buf);
 }
 
