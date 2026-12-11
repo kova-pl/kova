@@ -4,6 +4,7 @@ import runtime_abi
 import state
 import lexer
 import hir_frontend
+import snapshot_forms
 
 extern "C" fn keel_rt_host_strtof(text: String) -> f32
 
@@ -252,4 +253,34 @@ fn resolve_numeric(st: CompilerState, value: String, expected: i64) -> String {
     }
     set_last_ty(st, ty)
     return render_numeric(st, node, ty)
+}
+
+// Read a resolved scalar or unary negation. Use a wider accumulator so both
+// u64::MAX and the magnitude of i64::MIN can be represented during evaluation.
+fn scalar_integer_constant(st: CompilerState, value: String, ty: i64) -> Option[i128] {
+    let width = integer_bit_width_for_target(ty, configured_pointer_width(st))
+    if !is_integer_type(ty) || width <= 0 || width > 64 ||
+        !(str_starts_with(value, "(scalar ") || str_starts_with(value, "(un - ")) { return None }
+    let form = snapshot_form(value)
+    if !form.valid { return None }
+    let mut start = 0
+    while body_token(form, start + 1) == "un" && body_token(form, start + 2) == "-" { start += 3 }
+    if body_token(form, start + 1) != "scalar" || body_token(form, start + 2) != ty_to_kir(st, ty) {
+        return None
+    }
+    let raw = body_token(form, start + 3)
+    let negative = str_at(raw, 0) == 45
+    let Some(magnitude) = lkp_magnitude(raw, if negative { 1 } else { 0 }, 10) else { return None }
+    let mut number = builtin.to[i128](magnitude)
+    if negative { number = -number }
+    let unsigned = is_unsigned_type(ty)
+    let one: i128 = 1
+    let limit = one << builtin.to[i128](if unsigned { width } else { width - 1 })
+    let lower = if unsigned { 0 } else { -limit }
+    while start > 0 {
+        number = -number
+        if number < lower || number >= limit { return None }
+        start -= 3
+    }
+    return Some(number)
 }

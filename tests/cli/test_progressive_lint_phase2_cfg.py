@@ -249,10 +249,12 @@ class ProgressiveLintPhase2Tests(CliTest):
         self.assertIn("Timeout, Invalid", wildcard["message"])
         self.assertFalse(wildcard["denied"])
 
-    def test_eager_fallback_fix_moves_only_a_pure_single_use_call(self):
+    def test_eager_fallback_fix_requires_a_terminating_single_use_call(self):
         path = self.source("""
             @pure
             fn expensive() -> i64 { return 42 }
+            @pure
+            fn recursive() -> i64 { return recursive() }
             pub fn eager(value: Option[i64]) -> i64 {
                 let fallback = expensive()
                 return value ?? fallback
@@ -265,13 +267,33 @@ class ProgressiveLintPhase2Tests(CliTest):
                 let result = value ?? fallback
                 return result + fallback
             }
+            pub fn diverging(value: Option[i64]) -> i64 {
+                let fallback = recursive()
+                return value ?? fallback
+            }
         """)
         report = self.lint(path, "--ai-hints")
-        findings = self.findings(report, "W1104", "eager", "shared")
+        findings = self.findings(report, "W1104", "eager", "shared", "diverging")
         self.assertEqual([item["symbol"] for item in findings if item["fixable"]], ["eager"])
         self.assertGreater(self.lint(path, "--ai-hints", "--fix")["applied_fixes"], 0)
         self.assertIn("return value ?? expensive()", path.read_text().split("pub fn lazy")[0])
-        self.findings(self.lint(path, "--ai-hints"), "W1104", "shared")
+        self.assertIn("let fallback = recursive()", path.read_text())
+        self.findings(self.lint(path, "--ai-hints"), "W1104", "shared", "diverging")
+
+    def test_placeholder_assert_uses_the_resolved_builtin(self):
+        path = self.source("""
+            fn assert(value: bool) -> bool { return value }
+            pub fn shadowed() -> bool { return assert(true) }
+        """)
+        self.findings(self.lint(path, "--preset=agent"), "W1105")
+        path.write_text(path.read_text() + """
+pub fn placeholder() { builtin.assert(true) }
+@test("assertion")
+fn assertion_test() { builtin.assert(true) }
+""")
+        report = json.loads(self.invoke(path, "--preset=agent", status=1))
+        placeholder, = self.findings(report, "W1105", "placeholder")
+        self.assertTrue(placeholder["denied"])
 
     def test_blocking_foreign_call_requires_a_suspending_caller(self):
         path = self.source("""
@@ -309,6 +331,10 @@ class ProgressiveLintPhase2Tests(CliTest):
             pub fn overflow() -> i8 {
                 return builtin.lossy_to[i8](300)
             }
+            pub fn negative() -> u8 { return builtin.lossy_to[u8](-1) }
+            pub fn negated() -> u8 { return builtin.lossy_to[u8](-(1)) }
+            pub fn signed_min() -> i8 { return builtin.lossy_to[i8](-128) }
+            pub fn signed_underflow() -> i8 { return builtin.lossy_to[i8](-129) }
             pub fn known_some() -> i64 {
                 let value = Some(7)
                 return value ?? 0
@@ -317,7 +343,8 @@ class ProgressiveLintPhase2Tests(CliTest):
             pub fn in_range() -> i8 { return builtin.lossy_to[i8](120) }
             pub fn numeric(value: f32) -> f64 { return builtin.to[f64](value) }
         """)
-        self.findings(self.lint(path, "--ai-hints"), "W1107", "float_bits", "overflow", "known_some")
+        self.findings(self.lint(path, "--ai-hints"), "W1107",
+                      "float_bits", "overflow", "negative", "negated", "signed_underflow", "known_some")
 
     def test_loop_allocation_checks_pir_escape_and_managed_scope(self):
         path = self.source("""

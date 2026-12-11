@@ -4,6 +4,8 @@ import state
 import runtime_abi
 import hir
 import hir_frontend
+import kinds
+import scalar_literals
 import snapshot_forms
 import lint.registry
 import driver_tool_inputs
@@ -21,7 +23,7 @@ struct LintFallback {
     initializer_start: i64,
     initializer_end: i64,
     statement: i64,
-    pure: bool,
+    safe_to_skip: bool,
 }
 
 fn lint_source_rule(st: CompilerState, pos: i64) -> bool {
@@ -32,6 +34,12 @@ fn lint_source_rule(st: CompilerState, pos: i64) -> bool {
 fn hir_lint_report(st: CompilerState, code: String, message: String, pos: i64) {
     let Some(out) = st.hir_lint_findings else { return }
     if lint_source_rule(st, pos) { lint_at(st, out, code, message, pos) }
+}
+
+fn lint_production_placeholder(st: CompilerState, pos: i64) {
+    if lint_source_rule(st, pos) && function_annotation(st, read_state_cell(st.current_fn_id), "test") == 0 {
+        hir_lint_report(st, "W1105", "replace the production placeholder with an implementation or assertion", pos)
+    }
 }
 
 fn lint_recovery(st: CompilerState, pos: i64, option: String, catching: bool, body: String,
@@ -69,11 +77,32 @@ fn lint_recovery(st: CompilerState, pos: i64, option: String, catching: bool, bo
             st.lint_fallbacks.push(LintFallback {
                 binding: declaration, use_pos: branch_pos, initializer_start: ivec_get(candidates, index + 1),
                 initializer_end: ivec_get(candidates, index + 2), statement: read_state_cell(st.kir_stmt_pos),
-                pure: kind == 3,
+                safe_to_skip: kind == 3,
             })
         }
         index += 4
     }
+}
+
+// Purity alone permits recursion and traps. Prove the entire callee body is
+// a single scalar literal return before skipping its evaluation on Some.
+fn lint_literal_producer(st: CompilerState, id: i64) -> bool {
+    if id < 0 || !has_decl_flag(ivec_get(st.fn_flags, id), 32) ||
+        ivec_len(fn_param_types(st, id)) != 0 { return false }
+    for i in 0..ivec_len(st.declarations) {
+        let declaration = ivec_get(st.declarations, i)
+        if ivec_get(declaration, 0) != id { continue }
+        let body = ivec_get(ivec_get(declaration, 1), 7)
+        if body < 0 || token_text(st, body + 1) != "return" || token_text(st, body + 3) != "}" {
+            return false
+        }
+        let ty = fn_ret(st, id)
+        let kind = ivec_get(st.tok_kinds, body + 2)
+        let literal = token_text(st, body + 2)
+        return (kind == TOK_INT && is_integer_type(ty)) || (kind == TOK_FLOAT && is_float_type(ty)) ||
+            (ty == 2 && (literal == "true" || literal == "false"))
+    }
+    return false
 }
 
 fn lint_record_initializer(st: CompilerState, binding: i64, first: i64, last: i64, value: String) {
@@ -85,8 +114,9 @@ fn lint_record_initializer(st: CompilerState, binding: i64, first: i64, last: i6
         kind = 1
     } else if direct != "" {
         let id = lookup_fn(st, direct)
-        kind = if id >= 0 && has_decl_flag(ivec_get(st.fn_flags, id), 32) &&
-            ivec_get(st.tok_kinds, first + 1) == 40 && ivec_get(st.tok_kinds, first + 2) == 41 { 3 } else { 2 }
+        kind = if value == "(call " + direct + ")" && last == first + 3 &&
+            ivec_get(st.tok_kinds, first + 1) == 40 && ivec_get(st.tok_kinds, first + 2) == 41 &&
+            lint_literal_producer(st, id) { 3 } else { 2 }
     } else if token_text(st, first) == "new" {
         kind = 2
     }
@@ -115,12 +145,12 @@ fn lint_fallback_edits(st: CompilerState, out: Vec[DriverToolDiagnostic]) {
             let ch = str_at(gap, i)
             if ch != 32 && ch != 9 && ch != 10 && ch != 13 { adjacent = false }
         }
-        // Restrict changes to adjacent simple uses and a resolved pure,
-        // zero-argument producer whose binding has no other references.
+        // Restrict changes to adjacent simple uses of an initializer
+        // which can be skipped and whose binding has no other references.
         let simple = token_text(st, pos - 1) == "??" && ivec_get(st.tok_kinds, pos - 2) == 1 &&
             ((statement == pos - 3 && token_text(st, statement) == "return") ||
              (statement == pos - 5 && token_text(st, statement) == "let" && token_text(st, statement + 2) == "="))
-        let fix = candidate.pure && adjacent && simple && lint_reference_target_count(st, binding) == 1
+        let fix = candidate.safe_to_skip && adjacent && simple && lint_reference_target_count(st, binding) == 1
         let replacement = if fix {
             str_slice(source, copy_start, token_offset(st, pos)) +
                 str_slice(source, token_offset(st, candidate.initializer_start), value_end)
@@ -202,16 +232,17 @@ fn lint_identical_match_arm(st: CompilerState, arms: i64, prior: i64, pos: i64) 
     }
 }
 
-fn lint_integer_cast(st: CompilerState, pos: i64, value: String, target: i64) {
-    if !lint_source_rule(st, pos) || !str_starts_with(value, "(scalar ") { return }
-    let form = snapshot_form(value)
-    let Some(number) = lint_guard_literal(form, 0) else { return }
-    let signed = !is_unsigned_type(target)
+fn lint_integer_cast(st: CompilerState, pos: i64, value: String, source: i64, target: i64) {
+    if !lint_source_rule(st, pos) { return }
+    let Some(number) = scalar_integer_constant(st, value, source) else { return }
+    let unsigned = is_unsigned_type(target)
     let width = integer_bit_width_for_target(target, configured_pointer_width(st))
-    if width <= 0 || width >= 64 { return }
-    let limit = 1 << (if signed { width - 1 } else { width })
-    let lower = if signed { -limit } else { 0 }
-    if number < lower || number >= limit {
+    let outside = if width > 64 { unsigned && number < 0 } else {
+        let one: i128 = 1
+        let limit = one << builtin.to[i128](if unsigned { width } else { width - 1 })
+        number < (if unsigned { 0 } else { -limit }) || number >= limit
+    }
+    if outside {
         hir_lint_report(st, "W1107", "constant is outside the target integer range and will wrap", pos)
     }
 }
