@@ -121,7 +121,8 @@ fn flight_unlink(source: usize, address: usize) {
 }
 
 fn flight_abandon(address: usize) {
-    let owner = read[FlightEntry](address).flight
+    // The next link belongs to the shard. Read only the immutable owner before locking.
+    let owner = read[usize](address + sizeof[usize]() as usize)
     let source = resource_lock(owner)
     flight_unlink(source, address)
     // A waiting caller can become the new leader for this key.
@@ -129,10 +130,9 @@ fn flight_abandon(address: usize) {
     unsafe { free(address) }
 }
 
-fn flight_publish(call_address: usize, value: i64) {
+fn flight_publish(call_address: usize, owner: usize, value: i64) {
     unsafe {
         let call = ptr.from_addr[*mut FlightCall](call_address)
-        let owner = (*call).entry.flight
         let source = resource_lock(owner)
         let mut state = *call
         state.entry.value = value
@@ -274,12 +274,12 @@ fn execute_flight(flight: usize, key: i64, loader: usize, ctx: usize, cache: boo
     }
     let status = wait_resource(source, flight, apply, address, cancel, deadline)
     if status == WAIT_READY {
-        if !read[FlightCall](address).shared {
+        if !read[bool](address + sizeof[FlightEntry]() as usize) {
             let mut cleanup_node: [4]usize = [0; 4]
             let cleanup: FlightCleanup = |call: usize, _reason: i32| { flight_abandon(call) }
             let node = unsafe { builtin.addr(builtin.stack_addr(cleanup_node)) }
             unsafe { keel_cleanup_push(node, CLEANUP_DEFER, cleanup, address) }
-            flight_publish(address, load_value(loader, key, ctx))
+            flight_publish(address, flight, load_value(loader, key, ctx))
             unsafe { keel_cleanup_pop(node) }
         }
         let result = read[FlightCall](address)
