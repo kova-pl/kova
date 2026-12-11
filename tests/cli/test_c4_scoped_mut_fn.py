@@ -127,6 +127,16 @@ def test_agent_repair(kova):
     assert summary["total_errors"] == 1
 
 
+def test_overlapping_mutable_arguments(kova):
+    source = kova.source("overlap.keel", """fn invoke(callback: fn(mut i64, mut i64) -> i64) -> i64 {
+    let mut value: i64 = 1
+    return callback(mut value, mut value)
+}
+""")
+    diagnostics = kova.diagnostics(source)
+    assert any("overlap" in diagnostic["message"].lower() for diagnostic in diagnostics), diagnostics
+
+
 def assert_mutable_argument_lowering(kova, source, entity, count):
     ir = kova.run("build", source, "--emit-llvm", "--opt=0", "-o", "scoped").stdout.decode()
     callbacks = re.findall(r"^define [^\n]*\$closure\.[^\n]*\n.*?^}", ir, re.MULTILINE | re.DOTALL)
