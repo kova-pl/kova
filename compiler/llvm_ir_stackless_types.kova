@@ -4,7 +4,11 @@ package kova_stage1
 import std.bytes.{Bytes}
 import std.collections.{HashMap, Vec}
 import std.fmt.{Buf, fmt_hex_upper}
+import runtime_abi
+import std.internal.rt.{keel_buf_free}
 import std.text.{byte_at, byte_len, byte_slice, contains}
+
+extern "C" fn keel_buf_reset(buffer: i64) -> void
 
 // Names of functions are decoded LLVM symbol names. Local operands and labels
 // use their LLVM spelling, including quotes where needed. All locals and
@@ -269,11 +273,33 @@ fn lis_rhs(result: String) -> String {
     return if result == "" { "" } else { result + " = " }
 }
 
-fn lis_line(mut out: Buf, line: String) { out.append("  " + line + "\n") }
-fn lis_label(mut out: Buf, label: String) { out.append(label + ":\n") }
-fn lis_branch(out: Buf, label: String) { lis_line(out, "br label %" + label) }
+// The stackless planner emits one function at a time. The module sink can
+// keep those records for the native builder or collect a standalone IR dump.
+struct LisEmit { buffer: i64, records: Option[Vec[String]] = None }
 
-fn lis_cond(out: Buf, cond: String, yes: String, no: String) {
+impl LisEmit {
+    fn append(self, text: String) { buf_push_str(self.buffer, text) }
+
+    fn flush(self) {
+        if let Some(records) = self.records {
+            lmr_read_buffer(self.buffer, records)
+            unsafe { keel_buf_reset(self.buffer) }
+        }
+    }
+
+    fn finish(self) -> String {
+        let address = unsafe { keel_buf_take_text_value(self.buffer) }
+        return unsafe { ptr_load[String](address, 0) }
+    }
+
+    fn close(self) { unsafe { keel_buf_free(self.buffer) } }
+}
+
+fn lis_line(mut out: LisEmit, line: String) { out.append("  " + line + "\n") }
+fn lis_label(mut out: LisEmit, label: String) { out.append(label + ":\n") }
+fn lis_branch(out: LisEmit, label: String) { lis_line(out, "br label %" + label) }
+
+fn lis_cond(out: LisEmit, cond: String, yes: String, no: String) {
     lis_line(out, "br i1 " + cond + ", label %" + yes + ", label %" + no)
 }
 
@@ -281,7 +307,7 @@ fn lis_slot(ty: String) -> String {
     return if ty == "void" { "{ ptr }" } else { "{ ptr, " + ty + " }" }
 }
 
-fn lis_slot_gep(out: Buf, result: String, ty: String, slot: String, field: String) {
+fn lis_slot_gep(out: LisEmit, result: String, ty: String, slot: String, field: String) {
     lis_line(out, result + " = getelementptr inbounds " + lis_slot(ty) +
         ", ptr " + slot + ", i32 0, i32 " + field)
 }
@@ -292,7 +318,7 @@ fn lis_with_args(first: String, added: String) -> String {
     return first + ", " + added
 }
 
-fn lis_phi(mut out: Buf, phi: LisPhi, predecessor: HashMap[String, String]) {
+fn lis_phi(mut out: LisEmit, phi: LisPhi, predecessor: HashMap[String, String]) {
     out.append("  " + phi.result + " = phi " + phi.ty + " ")
     for i in 0..phi.incoming.len() {
         let item = phi.incoming.index_get(i)

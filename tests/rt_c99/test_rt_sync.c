@@ -25,6 +25,7 @@
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_io.h"
 #include "keel/runtime/rt_keel_abi.h"
+#include "keel/runtime/rt_types.h"
 #if defined(__clang__)
 #pragma clang diagnostic pop
 #elif defined(__GNUC__)
@@ -153,11 +154,16 @@ static void count_cancel(void* arg) { TEST_ATOMIC(int)* hits = arg;
 static void test_cancel_subscriptions(void) { keel_cancel_state_t root, branch, shield;
     keel_cancel_init(&root, NULL, 0); keel_cancel_init(&branch, &root, 0); keel_cancel_init_shielded(&shield, 0); keel_cancel_state_t leaves[40];
     keel_cancel_subscription_t* subscriptions[40]; TEST_ATOMIC(int) hits = 0;
+    TEST_ATOMIC(int) legacy_hits = 0;
+    keel_wait_node_t legacy[] = {{.waker = {&legacy_hits, count_cancel}}, {.waker = {&legacy_hits, count_cancel}}};
+    for (size_t i = 0; i < ARRAY_COUNT(legacy); ++i) keel_wait_queue_push(&root.waiters, &legacy[i]);
     for (size_t i = 0; i < ARRAY_COUNT(leaves); ++i) {
         keel_cancel_init(&leaves[i], &branch, 0); subscriptions[i] = keel_cancel_subscribe(&leaves[i], count_cancel, &hits); CHECK(44, subscriptions[i] != NULL); }
     keel_cancel_unsubscribe(subscriptions[0]); keel_cancel_subscription_t* shield_subscription = keel_cancel_subscribe(&shield, count_cancel, &hits);
     keel_os_thread_t ancestor = start_thread(trigger_cancel, &root); keel_os_thread_t descendant = start_thread(trigger_cancel, &branch); keel_os_thread_join(ancestor);
     keel_os_thread_join(descendant); CHECK(52, test_load(&hits) == 39); CHECK(53, !keel_cancel_is_canceled(&shield)); keel_cancel_unsubscribe(shield_subscription);
+    CHECK(3212, test_load(&legacy_hits) == 2 && !root.waiters.head && !root.waiters.tail && !root.waiters.count);
+    CHECK(3213, legacy[0].woken && legacy[1].woken && !legacy[0].next && !legacy[1].next);
     for (size_t i = 1; i < ARRAY_COUNT(leaves); ++i) keel_cancel_unsubscribe(subscriptions[i]);
     CHECK(56, keel_cancel_subscribe(&leaves[0], count_cancel, &hits) == NULL && test_load(&hits) == 40); }
 static const int64_t second = INT64_C(1000000000);
@@ -790,6 +796,85 @@ static void test_singleflight_and_once_map(void) { WS(1470, ws, 4);
                   test_load(&test.calls) == 2); }
         keel_once_map_destroy(test.map); }
     keel_ws_sched_destroy(ws); }
+
+typedef struct {
+    keel_singleflight_t flight;
+    keel_completion_t release_loader;
+    unsigned loads;
+    bool trap;
+} FrozenFlight;
+
+typedef struct {
+    FrozenFlight* test;
+    keel_wait_status_t status;
+    int64_t value;
+    bool shared;
+} FrozenFlightCall;
+
+static int64_t load_frozen_flight(int64_t key, void* arg) {
+    FrozenFlight* test = arg;
+    if (++test->loads == 1) {
+        WAIT_EVENT(3240, &test->release_loader, after(5 * second));
+        if (test->trap) keel_trap("single-flight loader trapped");
+    }
+    return key * 100;
+}
+
+static int64_t run_frozen_flight(void* arg) {
+    FrozenFlightCall* call = arg;
+    FrozenFlight* test = call->test;
+    call->status = keel_singleflight_do_wait(&test->flight, 7, load_frozen_flight, test,
+                                            &call->value, &call->shared, NULL, after(5 * second));
+    return 0;
+}
+
+static void lead_frozen_flight(void* arg) {
+    FrozenFlightCall* call = arg;
+    keel_trap_info_t trap = {0};
+    bool ok = keel_rt_isolate_call(run_frozen_flight, call, NULL, NULL, NULL, &trap);
+    CHECK(3241, ok == !call->test->trap);
+    if (!ok) CHECK(3242, strcmp(trap.message, "single-flight loader trapped") == 0);
+}
+
+static void follow_frozen_flight(void* arg) {
+    (void)run_frozen_flight(arg);
+}
+
+static void test_suspended_singleflight(bool trap) {
+    LOCAL(3243, local, 0);
+    keel_local_sched_set_freeze(local, true);
+    FrozenFlight test = {.trap = trap};
+    keel_singleflight_init(&test.flight);
+    FrozenFlightCall leader = {.test = &test};
+    FrozenFlightCall followers[] = {{.test = &test}, {.test = &test}};
+    SPAWN_LOCAL(3244, local, lead_frozen_flight, &leader);
+    CHECK(3245, !keel_local_sched_wait_idle(local, after(second / 50)) && test.loads == 1);
+    if (KEEL_CORO_FREEZE_SUPPORTED) CHECK(3246, keel_local_sched_stack_stats(local).frozen_live == 1);
+
+    // These calls run on the same worker while the leader's stack is parked.
+    for (size_t i = 0; i < ARRAY_COUNT(followers); ++i) {
+        SPAWN_LOCAL(3247, local, follow_frozen_flight, &followers[i]);
+    }
+    CHECK(3248, !keel_local_sched_wait_idle(local, after(second / 50)) && test.loads == 1);
+    if (KEEL_CORO_FREEZE_SUPPORTED) {
+        CHECK(3254, keel_local_sched_stack_stats(local).frozen_live == 1 + ARRAY_COUNT(followers));
+    }
+    keel_completion_signal(&test.release_loader);
+    LOCAL_IDLE(3249, local, after(5 * second));
+
+    if (!trap) CHECK(3250, leader.status == KEEL_WAIT_OK && leader.value == 700 && !leader.shared);
+    unsigned shared = 0;
+    for (size_t i = 0; i < ARRAY_COUNT(followers); ++i) {
+        CHECK(3251, followers[i].status == KEEL_WAIT_OK && followers[i].value == 700);
+        shared += followers[i].shared;
+    }
+    CHECK(3252, shared == (trap ? 1u : 2u) && test.loads == (trap ? 2u : 1u));
+    FrozenFlightCall retry = {.test = &test};
+    (void)run_frozen_flight(&retry);
+    CHECK(3253, retry.status == KEEL_WAIT_OK && retry.value == 700 && !retry.shared);
+    keel_local_sched_destroy(local);
+}
+
 typedef struct { keel_ws_sched_t* ws;
     keel_local_sched_t* local; keel_mpmc_chan_t* channel; keel_vsupervisor_t* supervisor; keel_cancel_state_t root; keel_shutdown_t never_triggered;
     keel_completion_t owner_parked, child_parked, child_canceled, allow_exit; TEST_ATOMIC(bool) child_exited, owner_exited; bool detached;
@@ -818,6 +903,65 @@ static void join_scope_children(void* arg) { ScopeTest* test = arg;
 SCOPED_TASK(increment_scope_child) {
     UNUSED_SCOPE_METADATA; TEST_ATOMIC(int)* calls = arg; test_fetch_add(calls, 1);
     return 0; }
+
+static int legacy_scope_child(keel_cancel_state_t* cancel, void* arg, int64_t* result) {
+    *result = *(int*)arg;
+    return keel_cancel_is_canceled(cancel) ? -1 : (int)*result;
+}
+
+static void test_legacy_scope_outcomes(void) {
+    keel_task_scope_group_t scope;
+    int failure = 27;
+    int success = 0;
+    keel_task_scope_group_init(&scope, NULL, 0);
+    CHECK(3201, keel_task_scope_spawn(&scope, legacy_scope_child, &failure) == 0);
+    CHECK(3202, keel_task_scope_spawn(&scope, legacy_scope_child, &success) == 1);
+    CHECK(3203, keel_task_scope_join_all(&scope) == failure);
+    CHECK(3204, scope.first_error == failure && scope.error_count == 1 && scope.fail_fast_triggered);
+    CHECK(3205, scope.tasks[0].finished && scope.tasks[0].status == failure && scope.tasks[0].result == failure);
+    CHECK(3206, scope.tasks[1].finished && scope.tasks[1].status == -1);
+
+    keel_task_scope_group_init(&scope, NULL, 0);
+    CHECK(3207, keel_task_scope_spawn(&scope, legacy_scope_child, &failure) == 0);
+    CHECK(3208, keel_task_scope_spawn(&scope, legacy_scope_child, &success) == 1);
+    CHECK(3209, keel_task_scope_spawn(&scope, legacy_scope_child, &success) == 2);
+    size_t winner = SIZE_MAX;
+    int64_t result = -1;
+    CHECK(3210, keel_task_scope_race(&scope, &winner, &result) == 0 && winner == 1 && result == 0);
+    CHECK(3211, scope.tasks[2].finished && scope.tasks[2].status == -1);
+}
+
+static void join_failures_after_cancel(void* arg) {
+    keel_vscope_t* scope = keel_vscope_create_local(arg, NULL, 0);
+    CHECK(3220, scope);
+    int64_t scope_handle = (int64_t)(intptr_t)scope;
+    int64_t before = keel_cold_err_live_count();
+    keel_cold_err_t first = keel_cold_err_new("FIRST_FAILURE", "first child failed", 1);
+    keel_cold_err_t second_error = keel_cold_err_new("SECOND_FAILURE", "second child failed", 2);
+    CHECK(3221, first && second_error);
+    keel_vthread_scope_record_error(scope_handle, first, false);
+    keel_vthread_scope_record_error(scope_handle, second_error, false);
+
+    keel_task_cancel_current();
+    CHECK(3222, keel_task_is_canceled());
+    keel_cold_err_t error = keel_vthread_scope_join_error(scope_handle);
+    keel_vscope_destroy(scope);
+    CHECK(3223, error && keel_cold_err_live_count() == before + 1);
+    CHECK(3224, strcmp(keel_cold_err_code(error), "TASK_FAILED") == 0);
+    CHECK(3225, keel_cold_err_cause_count(error) == 2);
+    CHECK(3226, keel_cold_err_has_code(error, "FIRST_FAILURE"));
+    CHECK(3227, keel_cold_err_has_code(error, "SECOND_FAILURE"));
+    keel_cold_err_free(error);
+    CHECK(3228, keel_cold_err_live_count() == before);
+}
+
+static void test_canceled_scope_join_error(void) {
+    LOCAL(3229, local, 0);
+    SPAWN_LOCAL(3230, local, join_failures_after_cancel, local);
+    LOCAL_IDLE(3231, local, after(5 * second));
+    keel_local_sched_destroy(local);
+}
+
 typedef struct { keel_local_sched_t* local; keel_completion_t canceled; bool cleaned, joined; } ScopeDeadlineTest;
 static int deadline_scope_child(keel_cancel_state_t* cancel, void* ctx, int64_t* out) {
     (void)out; ScopeDeadlineTest* child_state = ctx; keel_cancel_subscription_t* sub = keel_cancel_subscribe(cancel, signal_completion, &child_state->canceled);
@@ -1260,7 +1404,9 @@ int main(void) {
     test_abi_select_inline_fast_path(); test_abi_select_inline_ex_channel_fast_path(); test_abi_select_closed();
     test_abi_select_ticks(); test_abi_select_cancellation(); test_abi_select_cross_carrier();
     test_channel_families(); test_lock_handoffs(); test_comutex_contention(); test_once_retry(); test_singleflight_and_once_map();
+    test_suspended_singleflight(false); test_suspended_singleflight(true);
     test_scope_cleanup(false); test_scope_deadlines(); test_scope_exit_races(); test_scope_cleanup(true);
+    test_legacy_scope_outcomes(); test_canceled_scope_join_error();
     test_mpmc_wait_op_arm(); test_mpmc_arm_rendezvous_retire(); test_reserved_select_group(true); test_reserved_select_group(false);
     test_reserved_select_registration_order(); test_buffered_direct_handoff_fifo(); test_select_stress(true); test_wait_gate_contention();
     return 0;

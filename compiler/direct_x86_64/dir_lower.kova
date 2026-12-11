@@ -12,6 +12,7 @@ import dir_ops
 import rax_cache
 import dwarf5_x86_64
 import pir_ingest
+import stage1.pir.lkp_from_pir.{lkp_from_pir, lkp_from_pir_destroy}
 import stage1.pir.lkp_to_pir.{lkp_to_pir}
 import stage1.pir.pir_model.{PirModule}
 import stage1.llvm_kir_parse.{
@@ -2017,13 +2018,17 @@ pub fn direct_x86_64_object_from_pir(abi_module: LkpModule, pir: PirModule, inpu
     target: String) -> Result[ByteBuffer, String] {
     let abi = try dx_target_abi_for(target)
     let module = try dx_ingest_verified_pir(abi_module, pir)
-    defer dx_pir_destroy(module)
+    defer lkp_from_pir_destroy(module)
     return dx_emit_module(module, input, abi, None)
 }
 
 fn dx_ingest_verified_pir(abi_module: LkpModule, pir: PirModule) -> Result[LkpModule, String] {
     if !pir.is_publishable() { return Err("direct_x86_64 requires verified PIR") }
-    return dx_pir_ingest(abi_module, pir.read_pools())
+    let module = lkp_from_pir(abi_module, pir.read_pools()) catch message {
+        if message == "PIR ABI identity mismatch" { return Err("direct_x86_64 " + message) }
+        return Err(message)
+    }
+    return Ok(module)
 }
 
 fn dx_pir_err(stage: String) -> String { return "direct_x86_64 PIR " + stage + " failed" }
@@ -2050,7 +2055,7 @@ fn dx_try_pir(module: LkpModule, input: String, abi: DxTargetAbi, out_hits: Opti
     let projected = ingested catch message {
         return DxPirAttempt { object: Err(message), bridge_ns: bridge_ns, ingest_ns: ingest_ns }
     }
-    defer dx_pir_destroy(projected)
+    defer lkp_from_pir_destroy(projected)
 
     let emit = dx_pir_now()
     let mut attempt = DxPirAttempt {

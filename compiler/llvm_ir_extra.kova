@@ -54,14 +54,6 @@ pub fn lie_wasm_runtime_dir() -> String {
     return ""
 }
 
-fn lie_load(cgu: LilCgu, ll: String) -> Result[void, String] {
-    let ir = Bytes.from_str(ll) catch { return Err("cannot allocate LLVM assembly input") }
-    defer ir.destroy()
-    let status = unsafe { keel_llvm_bridge_cgu_load_ir(cgu.handle, ir.as_mut_ptr(),
-        builtin.lossy_to[usize](ir.len()), cgu.error.as_mut_ptr()) }
-    return lil_bridge_check(status, cgu.error, "load LLVM IR")
-}
-
 fn lie_emit(cgu: LilCgu, ll: String, object: String, options: LilBackendOptions,
             storage: Vec[Bytes]) -> Result[void, String] {
     try lil_cgu_load(cgu, ll, options)
@@ -101,17 +93,10 @@ fn lie_split_coroutines(ll: String, options: LilBackendOptions, pic: bool) -> Re
     defer lil_free_storage(storage)
     let cgu = try lil_cgu_open(options, pic, storage)
     defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
-    try lie_load(cgu, ll)
+    try lil_cgu_parse(cgu, ll)
     let status = unsafe { keel_llvm_bridge_cgu_run_coroutine_passes(cgu.handle, cgu.error.as_mut_ptr()) }
     try lil_bridge_check(status, cgu.error, "run LLVM coroutine passes")
-    let scratch = hcd_scratch_dir("keel-coro-ir-")
-    if scratch == "" { return Err("cannot create LLVM coroutine scratch directory") }
-    defer hpb_remove_scratch(scratch)
-    let path = host_path_join(scratch, "split.ll")
-    let out = try lil_cstring(path, storage, false)
-    let emitted = unsafe { keel_llvm_bridge_cgu_emit_ir(cgu.handle, out, cgu.error.as_mut_ptr()) }
-    try lil_bridge_check(emitted, cgu.error, "write LLVM assembly")
-    return hws_read(path)
+    return lil_cgu_render_ir(cgu)
 }
 
 fn lie_legacy_spawn(opt: i64) -> bool {

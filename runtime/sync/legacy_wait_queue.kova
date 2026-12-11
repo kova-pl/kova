@@ -1,0 +1,106 @@
+package rt.sync.legacy_wait_queue
+
+@repr(.c)
+pub struct KovaLegacyWaitQueue { pub head: usize, pub tail: usize, pub count: usize }
+
+// The queue owns the links. The caller owns the waker and wait metadata.
+@repr(.c)
+struct KovaWaitNodePrefix { carrier: usize, wake: usize, span: u64, deadline: i64 }
+
+@repr(.c)
+struct KovaWaitNodeLinks { woken: bool, next: usize }
+
+type KovaLegacyWake = extern "C" fn(usize)
+
+pub fn kova_wait_queue_empty() -> KovaLegacyWaitQueue {
+    return KovaLegacyWaitQueue { head: 0, tail: 0, count: 0 }
+}
+
+fn kova_wait_node_links(node: usize) -> *mut KovaWaitNodeLinks {
+    return unsafe { ptr.from_addr[*mut KovaWaitNodeLinks](node + sizeof[KovaWaitNodePrefix]() as usize) }
+}
+
+fn kova_wait_node_set_next(node: usize, next: usize) {
+    let links = kova_wait_node_links(node)
+    unsafe {
+        let mut state = *links
+        state.next = next
+        *links = state
+    }
+}
+
+pub fn kova_wait_queue_push(queue: *mut KovaLegacyWaitQueue, address: usize) {
+    unsafe {
+        let mut state = *queue
+        let links = kova_wait_node_links(address)
+        *links = KovaWaitNodeLinks { woken: false, next: 0 }
+        if state.tail != 0 { kova_wait_node_set_next(state.tail, address) }
+        else { state.head = address }
+        state.tail = address
+        state.count = state.count.wrapping_add(1)
+        *queue = state
+    }
+}
+
+pub fn kova_wait_queue_remove(queue: *mut KovaLegacyWaitQueue, address: usize) -> bool {
+    let mut state = unsafe { *queue }
+    let mut cursor = state.head
+    let mut prior: usize = 0
+    while cursor != 0 {
+        let next = unsafe { (*kova_wait_node_links(cursor)).next }
+        if cursor == address {
+            if prior != 0 { kova_wait_node_set_next(prior, next) }
+            else { state.head = next }
+            if state.tail == cursor { state.tail = prior }
+            kova_wait_node_set_next(cursor, 0)
+            state.count = state.count.wrapping_sub(1)
+            unsafe { *queue = state }
+            return true
+        }
+        prior = cursor
+        cursor = next
+    }
+    return false
+}
+
+fn kova_wait_node_wake(node: usize, links: *mut KovaWaitNodeLinks) {
+    unsafe {
+        let prefix = *ptr.from_addr[*const KovaWaitNodePrefix](node)
+        *links = KovaWaitNodeLinks { woken: true, next: 0 }
+        if prefix.wake != 0 {
+            let callback = *ptr.from_addr[*const KovaLegacyWake](node + sizeof[usize]() as usize)
+            callback(prefix.carrier)
+        }
+    }
+}
+
+pub fn kova_wait_queue_wake_detached(head: usize) {
+    let mut node = head
+    while node != 0 {
+        let links = kova_wait_node_links(node)
+        let next = unsafe { (*links).next }
+        kova_wait_node_wake(node, links)
+        node = next
+    }
+}
+
+@export("keel_wait_queue_wake_one")
+fn wake_one(queue: *mut KovaLegacyWaitQueue) -> bool {
+    let mut state = unsafe { *queue }
+    let head = state.head
+    if head == 0 { return false }
+    let links = kova_wait_node_links(head)
+    state.head = unsafe { (*links).next }
+    if state.tail == head { state.tail = 0 }
+    state.count = state.count.wrapping_sub(1)
+    unsafe { *queue = state }
+    kova_wait_node_wake(head, links)
+    return true
+}
+
+@export("keel_wait_queue_wake_all")
+fn wake_all(queue: *mut KovaLegacyWaitQueue) -> usize {
+    let mut count: usize = 0
+    while wake_one(queue) { count = count.wrapping_add(1) }
+    return count
+}

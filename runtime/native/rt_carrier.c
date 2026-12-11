@@ -333,6 +333,17 @@ static KEEL_THREAD_LOCAL keel_task_envelope_64b_t thread_envelope;
 static KEEL_THREAD_LOCAL keel_task_envelope_64b_t* active_envelope;
 static keel_exec_rec_t* thread_root(void);
 
+/* Fixed storage for the Kova occurrence allocator. */
+static _Alignas(8) uint64_t kova_causal_next_occurrence = 1;
+
+uint64_t* kova_causal_counter_address(void) { return &kova_causal_next_occurrence; }
+#if !defined(__linux__)
+void kova_obs_publish_causal_site(uint32_t site_id, const keel_task_causal_slot_t* slot) {
+    (void)site_id;
+    (void)slot;
+}
+#endif
+
 #if defined(__linux__)
 /* Standalone flight recorder clients can link the carrier without stackless tasks. */
 #pragma weak keel_stackless_causal_slot
@@ -953,6 +964,11 @@ void keel_coro_disarm_waker(keel_carrier_waker_t waker) {
     current.hooks->disarm(current.carrier, waker);
 }
 
+_Atomic size_t* keel_os_sync_storage(void) { static _Atomic size_t slot; return &slot; }
+size_t keel_os_mutex_size(void) { return sizeof(keel_os_mutex_t); }
+size_t keel_os_cond_size(void) { return sizeof(keel_os_cond_t); }
+void keel_carrier_spin_yield(void) { keel_wait_spin_yield(); }
+
 static _Thread_local keel_wait_obs_sink_t wait_obs_sink;
 static _Thread_local void* wait_obs_context;
 
@@ -1069,34 +1085,6 @@ bool keel_wait_op_try_complete(keel_wait_op_t* op, keel_wait_outcome_t outcome,
     keel_waker_wake(notification);
     keel_waker_release(notification);
     return won;
-}
-
-void keel_carrier_wait_queue_init(keel_carrier_wait_queue_t* queue) {
-    *queue = (keel_carrier_wait_queue_t){0};
-}
-
-void keel_carrier_wait_queue_push(keel_carrier_wait_queue_t* queue, keel_carrier_wait_node_t* node) {
-    if (node->queue) abort();
-    atomic_store_explicit(&node->done, 0, memory_order_relaxed);
-    node->queue = queue;
-    node->prev = queue->tail;
-    node->next = NULL;
-    if (queue->tail) queue->tail->next = node;
-    else queue->head = node;
-    queue->tail = node;
-    ++queue->count;
-}
-
-bool keel_carrier_wait_queue_remove(keel_carrier_wait_queue_t* queue, keel_carrier_wait_node_t* node) {
-    if (node->queue != queue) return false;
-    if (node->prev) node->prev->next = node->next;
-    else queue->head = node->next;
-    if (node->next) node->next->prev = node->prev;
-    else queue->tail = node->prev;
-    node->prev = node->next = NULL;
-    node->queue = NULL;
-    --queue->count;
-    return true;
 }
 
 static keel_exec_rec_t* exec_create(bool coroutine, keel_coro_fn_t fn, void* arg,

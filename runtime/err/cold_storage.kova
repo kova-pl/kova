@@ -1,0 +1,263 @@
+//! Cold packets own their blocks. Short records share a slab until their
+//! packet is destroyed or aggregate ownership transfers the block list.
+package rt.err.cold_storage
+
+import rt.atomic.{atomic_load_u64, atomic_store_u64, kova_atomic_cmpxchg_weak_u64_relaxed_failure, kova_atomic_fetch_add_u64_relaxed}
+import rt.err.cold_layout.{KovaColdErrorBlock, KovaColdErrorPacket, KovaColdErrorSlab, KovaColdPacketStorage, kova_cold_mut_view, kova_cold_owner, kova_cold_packet_owner, kova_cold_packet_storage, kova_cold_view}
+
+extern "C" fn malloc(size: usize) -> usize
+extern "C" fn free(address: usize)
+extern "C" fn keel_trap(message: String)
+extern "C" fn kova_cold_store_address() -> usize
+extern "C" fn kova_cold_lock_store()
+extern "C" fn kova_cold_unlock_store()
+extern "C" fn kova_cold_malloc_alignment() -> usize
+extern "C" fn kova_cold_track_alloc(address: usize, size: usize, root: bool)
+extern "C" fn kova_cold_track_free(address: usize)
+
+const KOVA_CELL_SIZE: usize = 256
+const KOVA_SLAB_CELLS: usize = 64
+const KOVA_LIVE_COUNTER: usize = 0
+const KOVA_FAIL_AFTER: usize = 1
+const KOVA_FAIL_COUNTER: usize = 2
+
+@repr(.c)
+struct KovaColdCounters { cells: [3]u64 }
+
+fn kova_cold_counter(index: usize) -> usize {
+    return unsafe { kova_cold_store_address() } + index * sizeof[u64]() as usize
+}
+
+fn kova_cold_slab_head() -> *mut *mut KovaColdErrorSlab {
+    return unsafe { ptr.from_addr[*mut *mut KovaColdErrorSlab](kova_cold_store_address() + sizeof[KovaColdCounters]() as usize) }
+}
+
+fn kova_cold_align(size: usize, alignment: usize) -> usize {
+    let mask = alignment - 1
+    return (size + mask) & ~mask
+}
+
+fn kova_cold_block_header_size(alignment: usize) -> usize {
+    return kova_cold_align(sizeof[KovaColdErrorBlock]() as usize, alignment)
+}
+
+fn kova_cold_link_slab(slab: *mut KovaColdErrorSlab) {
+    unsafe {
+        let head = kova_cold_slab_head()
+        let first = *head
+        let mut entry = *slab
+        entry.next = first
+        entry.link = head
+        *slab = entry
+        if builtin.addr(first) != 0 {
+            let mut prior = *first
+            prior.link = ptr.from_addr[*mut *mut KovaColdErrorSlab](builtin.addr(slab))
+            *first = prior
+        }
+        *head = slab
+    }
+}
+
+fn kova_cold_unlink_slab(slab: *mut KovaColdErrorSlab) {
+    unsafe {
+        let entry = *slab
+        let link = entry.link
+        *link = entry.next
+        if builtin.addr(entry.next) != 0 {
+            let next = entry.next
+            let mut sibling = *next
+            sibling.link = link
+            *next = sibling
+        }
+    }
+}
+
+@io
+fn kova_cold_new_slab(alignment: usize) -> *mut KovaColdErrorSlab {
+    unsafe {
+        let header = kova_cold_align(sizeof[KovaColdErrorSlab]() as usize, alignment)
+        let address = malloc(header + KOVA_SLAB_CELLS * KOVA_CELL_SIZE)
+        let slab = ptr.from_addr[*mut KovaColdErrorSlab](address)
+        if address == 0 { return slab }
+        let mut available = ptr.from_addr[*mut KovaColdErrorBlock](0)
+        for cell in 0..builtin.lossy_to[i64](KOVA_SLAB_CELLS) {
+            let block = ptr.from_addr[*mut KovaColdErrorBlock](address + header + (cell as usize) * KOVA_CELL_SIZE)
+            *block = KovaColdErrorBlock { next: available, slab: slab }
+            available = block
+        }
+        *slab = KovaColdErrorSlab {
+            next: ptr.from_addr[*mut KovaColdErrorSlab](0),
+            link: ptr.from_addr[*mut *mut KovaColdErrorSlab](0),
+            available: available, used: 0,
+        }
+        kova_cold_link_slab(slab)
+        return slab
+    }
+}
+
+@io
+fn kova_cold_allocate_block(size: usize, alignment: usize) -> *mut KovaColdErrorBlock {
+    unsafe {
+        let header = kova_cold_block_header_size(alignment)
+        if size > KOVA_CELL_SIZE - header {
+            if size > (0 as usize).wrapping_sub(1) - header { return ptr.from_addr[*mut KovaColdErrorBlock](0) }
+            let address = malloc(header + size)
+            let block = ptr.from_addr[*mut KovaColdErrorBlock](address)
+            if address != 0 {
+                *block = KovaColdErrorBlock { next: ptr.from_addr[*mut KovaColdErrorBlock](0), slab: ptr.from_addr[*mut KovaColdErrorSlab](0) }
+            }
+            return block
+        }
+        kova_cold_lock_store()
+        defer { kova_cold_unlock_store() }
+        let head = *kova_cold_slab_head()
+        let slab = if builtin.addr(head) == 0 { kova_cold_new_slab(alignment) } else { head }
+        if builtin.addr(slab) == 0 { return ptr.from_addr[*mut KovaColdErrorBlock](0) }
+        let mut entry = *slab
+        let block = entry.available
+        entry.available = (*block).next
+        entry.used += 1
+        *slab = entry
+        if entry.used == KOVA_SLAB_CELLS { kova_cold_unlink_slab(slab) }
+        return block
+    }
+}
+
+@io
+fn kova_cold_free_block(block: *mut KovaColdErrorBlock) {
+    unsafe {
+        let mut cell = *block
+        let slab = cell.slab
+        if builtin.addr(slab) == 0 {
+            free(builtin.addr(block))
+            return
+        }
+        kova_cold_lock_store()
+        defer { kova_cold_unlock_store() }
+        if (*slab).used == KOVA_SLAB_CELLS { kova_cold_link_slab(slab) }
+        let mut entry = *slab
+        entry.used -= 1
+        cell.next = entry.available
+        *block = cell
+        entry.available = block
+        *slab = entry
+        if entry.used == 0 && (builtin.addr(*kova_cold_slab_head()) != builtin.addr(slab) || builtin.addr(entry.next) != 0) {
+            kova_cold_unlink_slab(slab)
+            free(builtin.addr(slab))
+        }
+    }
+}
+
+fn kova_cold_allow_alloc() -> bool {
+    let counter = kova_cold_counter(KOVA_FAIL_AFTER)
+    let mut remaining = atomic_load_u64(counter, .Relaxed)
+    while remaining != 0 {
+        if kova_atomic_cmpxchg_weak_u64_relaxed_failure(counter, remaining, remaining - 1, .AcqRel) {
+            if remaining > 1 { return true }
+            let _ = kova_atomic_fetch_add_u64_relaxed(kova_cold_counter(KOVA_FAIL_COUNTER), 1)
+            return false
+        }
+        remaining = atomic_load_u64(counter, .Relaxed)
+    }
+    return true
+}
+
+@io
+fn kova_cold_try_allocate(existing: *mut void, size: usize) -> usize {
+    if !kova_cold_allow_alloc() { return 0 }
+    unsafe {
+        let alignment = kova_cold_malloc_alignment()
+        let block = kova_cold_allocate_block(size, alignment)
+        if builtin.addr(block) == 0 { return 0 }
+        let address = builtin.addr(block) + kova_cold_block_header_size(alignment)
+        let root = builtin.addr(existing) == 0
+        let owner = if root { ptr.from_addr[*mut KovaColdErrorPacket](address) } else { kova_cold_packet_owner(existing) }
+        let storage = kova_cold_packet_storage(owner)
+        let mut cell = *block
+        if root {
+            cell.next = ptr.from_addr[*mut KovaColdErrorBlock](0)
+            *block = cell
+            *storage = KovaColdPacketStorage {
+                owner: ptr.from_addr[*mut KovaColdErrorPacket](0), blocks: block, tail: block,
+                pins: 0, aggregate_seen: false,
+            }
+            let _ = kova_atomic_fetch_add_u64_relaxed(kova_cold_counter(KOVA_LIVE_COUNTER), 1)
+        } else {
+            let mut state = *storage
+            cell.next = state.blocks
+            *block = cell
+            state.blocks = block
+            *storage = state
+        }
+        kova_cold_track_alloc(address, size, root)
+        return address
+    }
+}
+
+@export("kova_cold_try_record")
+fn kova_cold_try_record(packet: *mut void, size: usize) -> usize {
+    return kova_cold_try_allocate(packet, size)
+}
+
+@export("kova_cold_allocate_record")
+fn kova_cold_allocate_record(packet: *mut void, size: usize) -> usize {
+    let address = kova_cold_try_allocate(packet, size)
+    if address == 0 { unsafe { keel_trap("cold error allocation failed") } }
+    return address
+}
+
+@export("kova_cold_subtract_live")
+fn kova_cold_subtract_live(count: i64) {
+    let delta = (0 as u64).wrapping_sub(builtin.lossy_to[u64](count))
+    let _ = kova_atomic_fetch_add_u64_relaxed(kova_cold_counter(KOVA_LIVE_COUNTER), delta)
+}
+
+@export("keel_cold_err_live_count")
+fn kova_cold_live_count() -> i64 {
+    return builtin.lossy_to[i64](atomic_load_u64(kova_cold_counter(KOVA_LIVE_COUNTER), .Relaxed))
+}
+
+@export("keel_cold_err_free")
+fn kova_cold_free(handle: i64) {
+    if handle == 0 { return }
+    unsafe {
+        let state = *kova_cold_packet_storage(kova_cold_owner(handle))
+        if state.pins > 0 { return }
+        let header = kova_cold_block_header_size(kova_cold_malloc_alignment())
+        let mut block = state.blocks
+        while builtin.addr(block) != 0 {
+            let next = (*block).next
+            kova_cold_track_free(builtin.addr(block) + header)
+            kova_cold_free_block(block)
+            block = next
+        }
+        kova_cold_subtract_live(1)
+    }
+}
+
+@export("keel_cold_err_next_cause")
+fn kova_cold_next_cause(handle: i64) -> i64 {
+    return unsafe { (*kova_cold_view(handle)).next_cause }
+}
+
+@export("keel_cold_err_link_cause")
+fn kova_cold_link_cause(previous: i64, next: i64) {
+    unsafe {
+        let cause = kova_cold_mut_view(previous)
+        let mut view = *cause
+        view.next_cause = next
+        *cause = view
+    }
+}
+
+@export("keel_cold_err_test_fail_alloc")
+fn kova_cold_test_fail_alloc(fail_after: i64) {
+    atomic_store_u64(kova_cold_counter(KOVA_FAIL_COUNTER), 0, .Relaxed)
+    let state: u64 = if fail_after < 0 { 0 } else { builtin.lossy_to[u64](fail_after) + 1 }
+    atomic_store_u64(kova_cold_counter(KOVA_FAIL_AFTER), state, .Release)
+}
+
+@export("keel_cold_err_test_alloc_failures")
+fn kova_cold_test_alloc_failures() -> i64 {
+    return builtin.lossy_to[i64](atomic_load_u64(kova_cold_counter(KOVA_FAIL_COUNTER), .Relaxed))
+}

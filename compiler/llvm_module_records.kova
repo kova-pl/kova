@@ -1,0 +1,1397 @@
+//! Materialize the LLVM dialect produced by Stage 1 using LLVM's C builder API.
+//! The producer owns ABI classification, coroutine planning, and instruction order.
+package kova_stage1
+
+import runtime_abi
+import llvm_lower_pir
+import std.bytes.{Bytes}
+import std.collections.{HashMap, Vec}
+import std.internal.rt.{keel_str_address, keel_buf_free}
+import std.text.{parse_i64}
+
+extern "C" fn keel_buf_data_address(buffer: i64) -> i64
+extern "C" fn keel_buf_byte_len(buffer: i64) -> usize
+
+fn lmr_read_buffer(buffer: i64, records: Vec[String]) {
+    let address = unsafe { keel_buf_data_address(buffer) }
+    let length = unsafe { builtin.lossy_to[i64](keel_buf_byte_len(buffer)) }
+    lmr_read_span(address, length, records)
+}
+
+fn lmr_read_text(text: String, records: Vec[String]) {
+    lmr_read_span(unsafe { keel_str_address(text) }, str_len(text), records)
+}
+
+fn lmr_read_span(address: i64, length: i64, records: Vec[String]) {
+    let scratch = buf_new()
+    defer { unsafe { keel_buf_free(scratch) } }
+    let mut start = 0
+    for i in 0..length {
+        if unsafe { ptr_load[u8](address, i) } == 10 {
+            if i > start { lmr_copy_record(scratch, address + start, i - start, records) }
+            start = i + 1
+        }
+    }
+    if length > start { lmr_copy_record(scratch, address + start, length - start, records) }
+}
+
+fn lmr_copy_record(scratch: i64, address: i64, length: i64, records: Vec[String]) {
+    unsafe {
+        keel_buf_push_span(scratch, address, builtin.lossy_to[usize](length))
+        records.push(ptr_load[String](keel_buf_take_text_value(scratch), 0))
+    }
+}
+
+struct LmrCursor {
+    text: String,
+    end: i64,
+    address: i64,
+    offset: Vec[i64],
+}
+
+struct LmrModule {
+    api: *const LilLlvmApi,
+    module: LlvmRef,
+    ctx: LlvmRef,
+    builder: LlvmRef,
+    di: LlvmRef,
+    types: HashMap[String, LlvmRef],
+    symbols: HashMap[String, LlvmRef],
+    metadata: HashMap[String, LlvmRef],
+}
+
+fn lmr_null() -> LlvmRef { return unsafe { ptr.from_addr[LlvmRef](0) } }
+fn lmr_present(ref: LlvmRef) -> bool { return builtin.addr(ref) != 0 }
+
+fn lmr_pointer(text: String) -> *mut u8 {
+    return unsafe { ptr.from_addr[*mut u8](builtin.lossy_to[usize](keel_str_address(text))) }
+}
+
+fn lmr_u32(value: i64) -> u32 { return builtin.lossy_to[u32](value) }
+fn lmr_size(text: String) -> usize { return builtin.lossy_to[usize](str_len(text)) }
+
+fn lmr_refs(refs: Vec[LlvmRef]) -> Result[Bytes, String] {
+    return lil_llvm_refs(refs.len(), |i: i64| { return refs.index_get(i) })
+}
+
+fn lmr_items(bytes: Bytes) -> *mut LlvmRef {
+    return unsafe { ptr.from_addr[*mut LlvmRef](builtin.addr(bytes.as_mut_ptr())) }
+}
+
+fn lmr_cursor(text: String, mut offset: Vec[i64]) -> LmrCursor {
+    offset.index_set(0, 0)
+    return LmrCursor { text: text, end: str_len(text), address: unsafe { keel_str_address(text) }, offset: offset }
+}
+
+fn lmr_seek(c: LmrCursor, position: i64) {
+    let mut offset = c.offset
+    offset.index_set(0, position)
+}
+
+fn lmr_error(c: LmrCursor, reason: String) -> String {
+    return reason + " at byte " + i64_text(c.offset.index_get(0)) + " in LLVM producer record " + c.text
+}
+
+fn lmr_punctuation(b: i64) -> bool {
+    return b == 40 || b == 41 || b == 44 || b == 58 || b == 61 ||
+           b == 91 || b == 93 || b == 123 || b == 125 || b == 60 || b == 62 || b == 124
+}
+
+// Sigils are separate tokens so quoted and bare names have the same semantics.
+// Keep byte strings escaped until a builder operand actually needs them.
+fn lmr_next(c: LmrCursor) -> String {
+    let mut i = c.offset.index_get(0)
+    while i < c.end && unsafe { builtin.to[i64](ptr_load[u8](c.address, i)) } <= 32 { i += 1 }
+    if i == c.end { lmr_seek(c, i); return "" }
+    let start = i
+    let byte = unsafe { builtin.to[i64](ptr_load[u8](c.address, i)) }
+    i += 1
+    if byte == 34 {
+        while i < c.end {
+            let ch = unsafe { builtin.to[i64](ptr_load[u8](c.address, i)) }
+            i += 1
+            if ch == 34 { break }
+            if ch == 92 { i += 2 }
+        }
+    } else if byte != 37 && byte != 64 && byte != 33 && !lmr_punctuation(byte) {
+        while i < c.end {
+            let ch = unsafe { builtin.to[i64](ptr_load[u8](c.address, i)) }
+            if ch <= 32 || ch == 34 || ch == 37 || ch == 64 || ch == 33 || lmr_punctuation(ch) { break }
+            i += 1
+        }
+    }
+    lmr_seek(c, i)
+    return lil_slice(c.text, start, i)
+}
+
+fn lmr_peek(c: LmrCursor) -> String {
+    let saved = c.offset.index_get(0)
+    let token = lmr_next(c)
+    lmr_seek(c, saved)
+    return token
+}
+
+fn lmr_take(c: LmrCursor, token: String) -> bool {
+    let saved = c.offset.index_get(0)
+    if lmr_next(c) == token { return true }
+    lmr_seek(c, saved)
+    return false
+}
+
+fn lmr_expect(c: LmrCursor, token: String) -> Result[void, String] {
+    if lmr_take(c, token) { return Ok(void) }
+    return Err(lmr_error(c, "expected '" + token + "'"))
+}
+
+fn lmr_number(c: LmrCursor) -> Result[i64, String] {
+    return Ok(parse_i64(lmr_next(c)) ?? { return Err(lmr_error(c, "expected an integer")) })
+}
+
+fn lmr_unquote(text: String) -> String {
+    if !str_starts_with(text, "\"") { return text }
+    let out = buf_new()
+    let end = str_len(text) - 1
+    let mut i = 1
+    while i < end {
+        let byte = str_at(text, i)
+        if byte == 92 && i + 2 < end {
+            buf_push_byte(out, lil_hex_digit(str_at(text, i + 1)) * 16 + lil_hex_digit(str_at(text, i + 2)))
+            i += 3
+        } else {
+            buf_push_byte(out, byte)
+            i += 1
+        }
+    }
+    return lil_take(out)
+}
+
+fn lmr_name(c: LmrCursor) -> Result[String, String] {
+    let token = lmr_next(c)
+    if token == "" { return Err(lmr_error(c, "expected a name")) }
+    return Ok(lmr_unquote(token))
+}
+
+fn lmr_type_list(m: LmrModule, c: LmrCursor, close: String, types: Vec[LlvmRef]) -> Result[void, String] {
+    if lmr_take(c, close) { return Ok(void) }
+    while true {
+        types.push(try lmr_type(m, c))
+        if !lmr_take(c, ",") { break }
+    }
+    return lmr_expect(c, close)
+}
+
+fn lmr_type(m: LmrModule, c: LmrCursor) -> Result[LlvmRef, String] {
+    let token = lmr_next(c)
+    if token == "%" {
+        let name = try lmr_name(c)
+        return Ok(m.types.get(name) ?? { return Err(lmr_error(c, "unknown type " + name)) })
+    }
+    if token == "[" {
+        let count = try lmr_number(c)
+        try lmr_expect(c, "x")
+        let element = try lmr_type(m, c)
+        try lmr_expect(c, "]")
+        return Ok(unsafe { (*m.api).array_type(element, builtin.lossy_to[u64](count)) })
+    }
+    if token == "<" && lmr_peek(c) != "{" {
+        let count = try lmr_number(c)
+        try lmr_expect(c, "x")
+        let element = try lmr_type(m, c)
+        try lmr_expect(c, ">")
+        return Ok(unsafe { (*m.api).vector_type(element, lmr_u32(count)) })
+    }
+    if token == "{" || token == "<" {
+        let packed = token == "<"
+        if packed { try lmr_expect(c, "{") }
+        let types = Vec[LlvmRef].new()
+        defer types.destroy()
+        try lmr_type_list(m, c, "}", types)
+        if packed { try lmr_expect(c, ">") }
+        let refs = try lmr_refs(types)
+        defer refs.destroy()
+        return Ok(unsafe { (*m.api).struct_type(m.ctx, lmr_items(refs), lmr_u32(types.len()), if packed { 1 } else { 0 }) })
+    }
+    if str_starts_with(token, "i") {
+        if let Some(bits) = parse_i64(lil_tail(token, 1)) {
+            return Ok(unsafe { (*m.api).int_type(m.ctx, lmr_u32(bits)) })
+        }
+    }
+    unsafe {
+        if token == "ptr" { return Ok((*m.api).pointer_type(m.ctx, 0)) }
+        if token == "void" { return Ok((*m.api).void_type(m.ctx)) }
+        if token == "float" { return Ok((*m.api).floating(m.ctx)) }
+        if token == "double" { return Ok((*m.api).double_type(m.ctx)) }
+        if token == "metadata" { return Ok((*m.api).metadata_type(m.ctx)) }
+        if token == "token" { return Ok((*m.api).token_type(m.ctx)) }
+    }
+    return Err(lmr_error(c, "unsupported type " + token))
+}
+
+fn lmr_named_type(m: LmrModule, c: LmrCursor, declare: bool) -> Result[void, String] {
+    try lmr_expect(c, "%")
+    let name = try lmr_name(c)
+    if declare {
+        let ty = unsafe { (*m.api).named_struct(m.ctx, lmr_pointer(name)) }
+        m.types.insert(name, ty)
+        return Ok(void)
+    }
+    try lmr_expect(c, "=")
+    try lmr_expect(c, "type")
+    if lmr_take(c, "opaque") { return Ok(void) }
+    let packed = lmr_take(c, "<")
+    try lmr_expect(c, "{")
+    let fields = Vec[LlvmRef].new()
+    defer fields.destroy()
+    try lmr_type_list(m, c, "}", fields)
+    if packed { try lmr_expect(c, ">") }
+    let refs = try lmr_refs(fields)
+    defer refs.destroy()
+    let ty = m.types.get(name) ?? { return Err(lmr_error(c, "missing type " + name)) }
+    unsafe { (*m.api).struct_body(ty, lmr_items(refs), lmr_u32(fields.len()), if packed { 1 } else { 0 }) }
+    return Ok(void)
+}
+
+fn lmr_symbol(m: LmrModule, c: LmrCursor) -> Result[LlvmRef, String] {
+    let name = try lmr_name(c)
+    return Ok(m.symbols.get(name) ?? { return Err(lmr_error(c, "unknown symbol " + name)) })
+}
+
+fn lmr_constant_bytes(m: LmrModule, text: String) -> Result[LlvmRef, String] {
+    let bytes = try lil_bytes(str_len(text))
+    defer bytes.destroy()
+    let end = str_len(text) - 1
+    let mut i = 1
+    while i < end {
+        let byte = str_at(text, i)
+        let decoded = if byte == 92 && i + 2 < end {
+            let value = lil_hex_digit(str_at(text, i + 1)) * 16 + lil_hex_digit(str_at(text, i + 2))
+            i += 3
+            value
+        } else { i += 1; byte }
+        bytes.push_byte(builtin.lossy_to[u8](decoded)) catch { return Err("cannot decode LLVM constant bytes") }
+    }
+    return Ok(unsafe { (*m.api).const_bytes(m.ctx, bytes.as_mut_ptr(), builtin.lossy_to[usize](bytes.len()), 1) })
+}
+
+fn lmr_constant(m: LmrModule, c: LmrCursor, ty: LlvmRef) -> Result[LlvmRef, String] {
+    let token = lmr_next(c)
+    if token == "@" { return lmr_symbol(m, c) }
+    if token == "none" || token == "null" || token == "zeroinitializer" { return Ok(unsafe { (*m.api).null_value(ty) }) }
+    if token == "undef" { return Ok(unsafe { (*m.api).undef_value(ty) }) }
+    if token == "poison" { return Ok(unsafe { (*m.api).poison_value(ty) }) }
+    if token == "true" || token == "false" {
+        return Ok(unsafe { (*m.api).const_int(ty, if token == "true" { 1 } else { 0 }, 0) })
+    }
+    if token == "c" {
+        return lmr_constant_bytes(m, lmr_next(c))
+    }
+    if token == "getelementptr" { return lmr_const_gep(m, c) }
+    if token == "bitcast" || token == "inttoptr" || token == "ptrtoint" {
+        try lmr_expect(c, "(")
+        let from = try lmr_type(m, c)
+        let value = try lmr_constant(m, c, from)
+        try lmr_expect(c, "to")
+        let to = try lmr_type(m, c)
+        try lmr_expect(c, ")")
+        return Ok(unsafe {
+            if token == "inttoptr" { (*m.api).const_inttoptr(value, to) }
+            else if token == "ptrtoint" { (*m.api).const_ptrtoint(value, to) }
+            else { (*m.api).const_bitcast(value, to) }
+        })
+    }
+    if token == "[" || token == "{" || token == "<" {
+        let packed = token == "<" && lmr_take(c, "{")
+        let vector = token == "<" && !packed
+        let close = if token == "[" { "]" } else if vector { ">" } else { "}" }
+        let values = Vec[LlvmRef].new()
+        defer values.destroy()
+        if !lmr_take(c, close) {
+            while true {
+                let element = try lmr_type(m, c)
+                values.push(try lmr_constant(m, c, element))
+                if !lmr_take(c, ",") { break }
+            }
+            try lmr_expect(c, close)
+        }
+        if packed { try lmr_expect(c, ">") }
+        let refs = try lmr_refs(values)
+        defer refs.destroy()
+        return Ok(unsafe {
+            if token == "[" { (*m.api).const_array((*m.api).array_element(ty), lmr_items(refs), builtin.lossy_to[u64](values.len())) }
+            else if vector { (*m.api).const_vector(lmr_items(refs), lmr_u32(values.len())) }
+            else { (*m.api).const_struct(ty, lmr_items(refs), lmr_u32(values.len())) }
+        })
+    }
+    let kind = unsafe { (*m.api).type_kind(ty) }
+    if kind == 8 && token != "" {
+        return Ok(unsafe { (*m.api).int_text(ty, lmr_pointer(token), lmr_u32(str_len(token)), 10) })
+    }
+    if (kind == 2 || kind == 3) && str_starts_with(token, "0x") {
+        let digits = lil_tail(token, 2)
+        return Ok(unsafe {
+            let i64_type = (*m.api).int_type(m.ctx, 64)
+            let double_type = (*m.api).double_type(m.ctx)
+            let bits = (*m.api).int_text(i64_type, lmr_pointer(digits), lmr_u32(str_len(digits)), 16)
+            let value = (*m.api).const_bitcast(bits, double_type)
+            if kind == 2 { (*m.api).build_cast(m.builder, 37, value, ty, lmr_pointer("")) } else { value }
+        })
+    }
+    if (kind == 2 || kind == 3) && token != "" {
+        return Ok(unsafe { (*m.api).float_text(ty, lmr_pointer(token), lmr_u32(str_len(token))) })
+    }
+    return Err(lmr_error(c, "unsupported constant " + token))
+}
+
+fn lmr_const_gep(m: LmrModule, c: LmrCursor) -> Result[LlvmRef, String] {
+    let flags: u32 = if lmr_take(c, "inbounds") { 1 } else { 0 }
+    try lmr_expect(c, "(")
+    let source = try lmr_type(m, c)
+    try lmr_expect(c, ",")
+    let pointer_type = try lmr_type(m, c)
+    let base = try lmr_constant(m, c, pointer_type)
+    let indices = Vec[LlvmRef].new()
+    defer indices.destroy()
+    while lmr_take(c, ",") {
+        let ty = try lmr_type(m, c)
+        indices.push(try lmr_constant(m, c, ty))
+    }
+    try lmr_expect(c, ")")
+    let refs = try lmr_refs(indices)
+    defer refs.destroy()
+    return Ok(unsafe { (*m.api).const_gep(source, base, lmr_items(refs), lmr_u32(indices.len()), flags) })
+}
+
+fn lmr_modref(c: LmrCursor, effect: String) -> Result[u64, String] {
+    if effect == "none" { return Ok(0) }
+    if effect == "read" { return Ok(1) }
+    if effect == "write" { return Ok(2) }
+    if effect == "readwrite" { return Ok(3) }
+    return Err(lmr_error(c, "unknown memory effect " + effect))
+}
+
+fn lmr_memory_effects(c: LmrCursor) -> Result[u64, String] {
+    let mut result: u64 = 0
+    while true {
+        let key = lmr_next(c)
+        if lmr_take(c, ":") {
+            // LLVM 23 MemoryEffects uses two ModRef bits per IR location.
+            let shift: u64 = if key == "argmem" { 0 }
+                else if key == "inaccessiblemem" { 2 }
+                else if key == "errnomem" { 4 }
+                else if key == "other" { 6 }
+                else { return Err(lmr_error(c, "unknown memory location " + key)) }
+            let effect = try lmr_modref(c, lmr_next(c))
+            result = (result & ~(3 << shift)) | (effect << shift)
+        } else { result = (try lmr_modref(c, key)) * 0x555 }
+        if !lmr_take(c, ",") { break }
+    }
+    return Ok(result)
+}
+
+struct LmrAttr { token: String, value: LlvmRef, slot: u32 }
+
+fn lmr_attr(m: LmrModule, c: LmrCursor, slot: u32) -> Result[Option[LmrAttr], String] {
+    let token = lmr_peek(c)
+    if str_starts_with(token, "\"") {
+        let key = lmr_unquote(lmr_next(c))
+        let text = if lmr_take(c, "=") { lmr_unquote(lmr_next(c)) } else { "" }
+        let value = unsafe {
+            (*m.api).string_attr(m.ctx, lmr_pointer(key), lmr_u32(str_len(key)), lmr_pointer(text), lmr_u32(str_len(text)))
+        }
+        return Ok(Some(LmrAttr { token: key, value: value, slot: slot }))
+    }
+    let spelling = if token == "nocapture" { "captures" } else { token }
+    let kind = unsafe { (*m.api).enum_attr_kind(lmr_pointer(spelling), lmr_size(spelling)) }
+    if kind == 0 { return Ok(None) }
+    let _word = lmr_next(c)
+    if token == "sret" || token == "byval" || token == "byref" || token == "inalloca" ||
+       token == "preallocated" || token == "elementtype" {
+        try lmr_expect(c, "(")
+        let ty = try lmr_type(m, c)
+        try lmr_expect(c, ")")
+        let value = unsafe { (*m.api).type_attr(m.ctx, kind, ty) }
+        return Ok(Some(LmrAttr { token: token, value: value, slot: slot }))
+    }
+    let parameter: u64 = if token == "align" { builtin.lossy_to[u64](try lmr_number(c)) }
+        else if lmr_take(c, "(") {
+            let value = if token == "memory" { try lmr_memory_effects(c) }
+                else {
+                    let param = lmr_next(c)
+                    if token == "captures" && param == "none" { 0 }
+                    else { builtin.lossy_to[u64](parse_i64(param) ?? { return Err(lmr_error(c, "unsupported attribute payload " + token)) }) }
+                }
+            try lmr_expect(c, ")")
+            value
+        } else { 0 }
+    let value = unsafe { (*m.api).enum_attr(m.ctx, kind, parameter) }
+    return Ok(Some(LmrAttr { token: token, value: value, slot: slot }))
+}
+
+fn lmr_attrs(m: LmrModule, c: LmrCursor, slot: u32, attrs: Vec[LmrAttr]) -> Result[void, String] {
+    while let Some(attr) = try lmr_attr(m, c, slot) { attrs.push(attr) }
+    return Ok(void)
+}
+
+struct LmrLinkage {
+    linkage: u32 = 0,
+    visibility: u32 = 0,
+    dll: u32 = 0,
+    unnamed: u32 = 0,
+    tls: u32 = 0,
+}
+
+fn lmr_linkage(c: LmrCursor) -> Result[LmrLinkage, String] {
+    let mut props = LmrLinkage {}
+    while true {
+        let token = lmr_peek(c)
+        if token == "external" {}
+        else if token == "linkonce_odr" { props.linkage = 3 }
+        else if token == "weak" { props.linkage = 5 }
+        else if token == "weak_odr" { props.linkage = 6 }
+        else if token == "appending" { props.linkage = 7 }
+        else if token == "internal" { props.linkage = 8 }
+        else if token == "private" { props.linkage = 9 }
+        else if token == "extern_weak" { props.linkage = 12 }
+        else if token == "hidden" { props.visibility = 1 }
+        else if token == "protected" { props.visibility = 2 }
+        else if token == "dllimport" { props.dll = 1 }
+        else if token == "dllexport" { props.dll = 2 }
+        else if token == "local_unnamed_addr" { props.unnamed = 1 }
+        else if token == "unnamed_addr" { props.unnamed = 2 }
+        else if token == "thread_local" {
+            let _thread_local = lmr_next(c)
+            props.tls = 1
+            if lmr_take(c, "(") {
+                let mode = lmr_next(c)
+                props.tls = if mode == "localdynamic" { 2 }
+                    else if mode == "initialexec" { 3 }
+                    else if mode == "localexec" { 4 }
+                    else { return Err(lmr_error(c, "unknown TLS model " + mode)) }
+                try lmr_expect(c, ")")
+            }
+            continue
+        } else { break }
+        let _word = lmr_next(c)
+    }
+    return Ok(props)
+}
+
+fn lmr_set_linkage(m: LmrModule, value: LlvmRef, props: LmrLinkage) {
+    unsafe {
+        (*m.api).set_linkage(value, props.linkage)
+        (*m.api).set_visibility(value, props.visibility)
+        (*m.api).set_dll_storage(value, props.dll)
+        (*m.api).unnamed(value, props.unnamed)
+    }
+}
+
+fn lmr_calling_convention(c: LmrCursor) -> Result[u32, String] {
+    if lmr_take(c, "fastcc") { return Ok(8) }
+    if lmr_take(c, "coldcc") { return Ok(9) }
+    if lmr_take(c, "cc") { return Ok(lmr_u32(try lmr_number(c))) }
+    let _default = lmr_take(c, "ccc")
+    return Ok(0)
+}
+
+fn lmr_function_type(m: LmrModule, result: LlvmRef, types: Vec[LlvmRef], vararg: bool) -> Result[LlvmRef, String] {
+    let refs = try lmr_refs(types)
+    defer refs.destroy()
+    return Ok(unsafe { (*m.api).function_type(result, lmr_items(refs), lmr_u32(types.len()), if vararg { 1 } else { 0 }) })
+}
+
+fn lmr_global(m: LmrModule, c: LmrCursor, declare: bool) -> Result[void, String] {
+    try lmr_expect(c, "@")
+    let name = try lmr_name(c)
+    try lmr_expect(c, "=")
+    let props = try lmr_linkage(c)
+    let constant = lmr_take(c, "constant")
+    if !constant { try lmr_expect(c, "global") }
+    let ty = try lmr_type(m, c)
+    if declare {
+        let value = unsafe { (*m.api).global_variable(m.module, ty, lmr_pointer(name)) }
+        m.symbols.insert(name, value)
+        lmr_set_linkage(m, value, props)
+        unsafe {
+            if constant { (*m.api).global_constant(value, 1) }
+            if props.tls != 0 { (*m.api).tls(value, props.tls) }
+        }
+        return Ok(void)
+    }
+    let value = m.symbols.get(name) ?? { return Err(lmr_error(c, "missing global " + name)) }
+    if lmr_peek(c) != "" && lmr_peek(c) != "," {
+        let initializer = try lmr_constant(m, c, ty)
+        unsafe { (*m.api).initializer(value, initializer) }
+    }
+    while lmr_take(c, ",") {
+        let key = lmr_next(c)
+        if key == "align" {
+            let alignment = try lmr_number(c)
+            unsafe { (*m.api).alignment(value, lmr_u32(alignment)) }
+        } else if key == "section" {
+            let name = lmr_unquote(lmr_next(c))
+            unsafe { (*m.api).section(value, lmr_pointer(name)) }
+        } else { return Err(lmr_error(c, "unsupported global suffix " + key)) }
+    }
+    return Ok(void)
+}
+
+fn lmr_function(m: LmrModule, c: LmrCursor, names: Vec[String]) -> Result[LlvmRef, String] {
+    let defining = lmr_next(c) == "define"
+    let props = try lmr_linkage(c)
+    let cc = try lmr_calling_convention(c)
+    let attrs = Vec[LmrAttr].new()
+    defer attrs.destroy()
+    try lmr_attrs(m, c, 0, attrs)
+    let ret = try lmr_type(m, c)
+    try lmr_expect(c, "@")
+    let name = try lmr_name(c)
+    try lmr_expect(c, "(")
+    let types = Vec[LlvmRef].new()
+    defer types.destroy()
+    let mut vararg = false
+    if !lmr_take(c, ")") {
+        while true {
+            if lmr_take(c, "...") { vararg = true; break }
+            types.push(try lmr_type(m, c))
+            try lmr_attrs(m, c, lmr_u32(types.len()), attrs)
+            names.push(if lmr_take(c, "%") { try lmr_name(c) } else { "" })
+            if !lmr_take(c, ",") { break }
+        }
+        try lmr_expect(c, ")")
+    }
+    let ty = try lmr_function_type(m, ret, types, vararg)
+    if m.symbols.contains(name) { return Err(lmr_error(c, "duplicate function " + name)) }
+    let value = unsafe { (*m.api).add_function(m.module, lmr_pointer(name), ty) }
+    m.symbols.insert(name, value)
+    lmr_set_linkage(m, value, props)
+    if cc != 0 { unsafe { (*m.api).function_cc(value, cc) } }
+    for i in 0..names.len() {
+        let param = names.index_get(i)
+        if defining && param != "" {
+            unsafe { (*m.api).value_name((*m.api).get_param(value, lmr_u32(i)), lmr_pointer(param), lmr_size(param)) }
+        }
+    }
+    try lmr_attrs(m, c, LLVM_FUNCTION_ATTRIBUTE, attrs)
+    for attr in attrs { unsafe { (*m.api).add_attr(value, attr.slot, attr.value) } }
+    if lmr_take(c, "section") {
+        let section = lmr_unquote(lmr_next(c))
+        unsafe { (*m.api).section(value, lmr_pointer(section)) }
+    }
+    if lmr_take(c, "!") {
+        try lmr_expect(c, "dbg")
+        try lmr_expect(c, "!")
+        let scope = try lmr_metadata_reference(m, c)
+        unsafe { (*m.api).set_subprogram(value, scope) }
+    }
+    try lmr_expect(c, if defining { "{" } else { "" })
+    return Ok(value)
+}
+
+fn lmr_metadata_reference(m: LmrModule, c: LmrCursor) -> Result[LlvmRef, String] {
+    let key = lmr_next(c)
+    return Ok(m.metadata.get(key) ?? { return Err(lmr_error(c, "unknown metadata !" + key)) })
+}
+
+fn lmr_metadata_operand(m: LmrModule, c: LmrCursor) -> Result[LlvmRef, String] {
+    if lmr_take(c, "null") { return Ok(lmr_null()) }
+    if lmr_take(c, "!") {
+        if str_starts_with(lmr_peek(c), "\"") {
+            let text = lmr_unquote(lmr_next(c))
+            return Ok(unsafe { (*m.api).metadata_string(m.ctx, lmr_pointer(text), lmr_size(text)) })
+        }
+        return lmr_metadata_reference(m, c)
+    }
+    let ty = try lmr_type(m, c)
+    let value = try lmr_constant(m, c, ty)
+    return Ok(unsafe { (*m.api).value_metadata(value) })
+}
+
+fn lmr_metadata_fields(c: LmrCursor, fields: HashMap[String, String]) -> Result[void, String] {
+    try lmr_expect(c, "(")
+    if lmr_take(c, ")") { return Ok(void) }
+    while true {
+        let key = lmr_next(c)
+        try lmr_expect(c, ":")
+        let _ref = lmr_take(c, "!")
+        let value = lmr_unquote(lmr_next(c))
+        fields.insert(key, value)
+        while lmr_take(c, "|") {
+            let flag = lmr_next(c)
+            fields.insert(flag, "true")
+        }
+        if !lmr_take(c, ",") { break }
+    }
+    return lmr_expect(c, ")")
+}
+
+fn lmr_field_ref(m: LmrModule, fields: HashMap[String, String], key: String, c: LmrCursor) -> Result[LlvmRef, String] {
+    let ref = fields.get(key) ?? { return Err(lmr_error(c, "missing debug operand " + key)) }
+    return Ok(m.metadata.get(ref) ?? { return Err(lmr_error(c, "unknown debug operand !" + ref)) })
+}
+
+fn lmr_debug_node(m: LmrModule, c: LmrCursor, kind: String) -> Result[LlvmRef, String] {
+    let fields = HashMap[String, String].new()
+    defer fields.destroy()
+    try lmr_metadata_fields(c, fields)
+    if kind == "DIFile" {
+        let name = fields.get("filename") ?? ""
+        let dir = fields.get("directory") ?? ""
+        return Ok(unsafe { (*m.api).di_file(m.di, lmr_pointer(name), lmr_size(name), lmr_pointer(dir), lmr_size(dir)) })
+    }
+    if kind == "DICompileUnit" {
+        let file = try lmr_field_ref(m, fields, "file", c)
+        let producer = fields.get("producer") ?? ""
+        let split = fields.get("splitDebugFilename") ?? ""
+        let optimized: i32 = if fields.get("isOptimized") == Some("true") { 1 } else { 0 }
+        let emission: u32 = if fields.get("emissionKind") == Some("LineTablesOnly") { 2 } else { 1 }
+        let empty = lmr_pointer("")
+        // LLVM's DWARF source-language enum assigns 28 to C11.
+        return Ok(unsafe {
+            (*m.api).di_unit(m.di, 28, file, lmr_pointer(producer), lmr_size(producer), optimized,
+                empty, 0, 0, lmr_pointer(split), lmr_size(split), emission, 0, 0, 0, empty, 0, empty, 0)
+        })
+    }
+    if kind == "DISubroutineType" {
+        return Ok(unsafe { (*m.api).di_signature(m.di, lmr_null(), ptr.from_addr[*mut LlvmRef](0), 0, 0) })
+    }
+    let scope = try lmr_field_ref(m, fields, "scope", c)
+    let line = lmr_u32(parse_i64(fields.get("line") ?? "") ?? 0)
+    if kind == "DILocation" {
+        let column = lmr_u32(parse_i64(fields.get("column") ?? "") ?? 0)
+        return Ok(unsafe { (*m.api).di_location(m.ctx, line, column, scope, lmr_null()) })
+    }
+    let file = try lmr_field_ref(m, fields, "file", c)
+    if kind == "DILexicalBlockFile" {
+        let discriminator = lmr_u32(parse_i64(fields.get("discriminator") ?? "") ?? 0)
+        return Ok(unsafe { (*m.api).di_lexical(m.di, scope, file, discriminator) })
+    }
+    if kind == "DISubprogram" {
+        let name = fields.get("name") ?? ""
+        let linkage = fields.get("linkageName") ?? ""
+        let scope_line = lmr_u32(parse_i64(fields.get("scopeLine") ?? "") ?? 0)
+        let signature = try lmr_field_ref(m, fields, "type", c)
+        let artificial: u32 = if fields.get("flags") == Some("DIFlagArtificial") { 64 } else { 0 }
+        let optimized: i32 = if fields.contains("DISPFlagOptimized") { 1 } else { 0 }
+        return Ok(unsafe {
+            (*m.api).di_function(m.di, scope, lmr_pointer(name), lmr_size(name), lmr_pointer(linkage),
+                lmr_size(linkage), file, line, signature, 0, 1, scope_line, artificial, optimized)
+        })
+    }
+    return Err(lmr_error(c, "unsupported debug record " + kind))
+}
+
+fn lmr_metadata(m: LmrModule, c: LmrCursor, named: bool) -> Result[void, String] {
+    try lmr_expect(c, "!")
+    let key = lmr_next(c)
+    if (parse_i64(key).is_none()) != named { return Ok(void) }
+    try lmr_expect(c, "=")
+    let distinct = lmr_take(c, "distinct")
+    try lmr_expect(c, "!")
+    if !lmr_take(c, "{") {
+        let node = try lmr_debug_node(m, c, lmr_next(c))
+        m.metadata.insert(key, node)
+        return Ok(void)
+    }
+    let placeholder = if distinct {
+        let temp = unsafe { (*m.api).metadata_temp(m.ctx, ptr.from_addr[*mut LlvmRef](0), 0) }
+        m.metadata.insert(key, temp)
+        temp
+    } else { lmr_null() }
+    let items = Vec[LlvmRef].new()
+    defer items.destroy()
+    if !lmr_take(c, "}") {
+        while true {
+            items.push(try lmr_metadata_operand(m, c))
+            if !lmr_take(c, ",") { break }
+        }
+        try lmr_expect(c, "}")
+    }
+    if named {
+        // DIBuilder registers compile units as it creates them.
+        if key != "llvm.dbg.cu" {
+            for item in items {
+                unsafe { (*m.api).append_metadata(m.module, lmr_pointer(key), (*m.api).metadata_value(m.ctx, item)) }
+            }
+        }
+    } else {
+        let refs = try lmr_refs(items)
+        defer refs.destroy()
+        let count = builtin.lossy_to[usize](items.len())
+        let value = unsafe {
+            if distinct { (*m.api).metadata_distinct(m.ctx, lmr_items(refs), count) }
+            else { (*m.api).metadata_tuple(m.ctx, lmr_items(refs), count) }
+        }
+        m.metadata.insert(key, value)
+        if distinct { unsafe { (*m.api).metadata_replace(placeholder, value) } }
+    }
+    return Ok(void)
+}
+
+fn lmr_attachment(m: LmrModule, c: LmrCursor, inst: LlvmRef) -> Result[void, String] {
+    try lmr_expect(c, "!")
+    let kind = lmr_next(c)
+    try lmr_expect(c, "!")
+    let node = try lmr_metadata_reference(m, c)
+    unsafe {
+        if lmr_present((*m.api).is_instruction(inst)) {
+            if kind == "dbg" { (*m.api).set_debug_location(inst, node) }
+            else {
+                let id = (*m.api).metadata_kind(m.ctx, lmr_pointer(kind), lmr_u32(str_len(kind)))
+                (*m.api).set_metadata(inst, id, (*m.api).metadata_value(m.ctx, node))
+            }
+        }
+    }
+    return Ok(void)
+}
+
+struct LmrPhi {
+    inst: LlvmRef,
+    constant: LlvmRef,
+    from: String,
+    block: LlvmRef,
+}
+
+struct LmrBody {
+    m: LmrModule,
+    locals: HashMap[String, LlvmRef],
+    blocks: HashMap[String, LlvmRef],
+    phis: Vec[LmrPhi],
+}
+
+struct LmrValue { ty: LlvmRef, value: LlvmRef }
+
+fn lmr_operand(b: LmrBody, c: LmrCursor, ty: LlvmRef) -> Result[LlvmRef, String] {
+    if lmr_take(c, "%") {
+        let name = try lmr_name(c)
+        return Ok(b.locals.get(name) ?? { return Err(lmr_error(c, "unknown SSA value %" + name)) })
+    }
+    if lmr_take(c, "!") {
+        let md = try lmr_metadata_reference(b.m, c)
+        return Ok(unsafe { (*b.m.api).metadata_value(b.m.ctx, md) })
+    }
+    return lmr_constant(b.m, c, ty)
+}
+
+fn lmr_value(b: LmrBody, c: LmrCursor) -> Result[LmrValue, String] {
+    let ty = try lmr_type(b.m, c)
+    return Ok(LmrValue { ty: ty, value: try lmr_operand(b, c, ty) })
+}
+
+fn lmr_label(b: LmrBody, c: LmrCursor) -> Result[LlvmRef, String] {
+    try lmr_expect(c, "%")
+    let name = try lmr_name(c)
+    return Ok(b.blocks.get(name) ?? { return Err(lmr_error(c, "unknown basic block " + name)) })
+}
+
+fn lmr_call(b: LmrBody, c: LmrCursor, tail: u32) -> Result[LlvmRef, String] {
+    let m = b.m
+    let cc = try lmr_calling_convention(c)
+    let attrs = Vec[LmrAttr].new()
+    defer attrs.destroy()
+    try lmr_attrs(m, c, 0, attrs)
+    let ret = try lmr_type(m, c)
+    let types = Vec[LlvmRef].new()
+    defer types.destroy()
+    let mut signature = lmr_null()
+    if lmr_take(c, "(") {
+        let mut vararg = false
+        if !lmr_take(c, ")") {
+            while true {
+                if lmr_take(c, "...") { vararg = true; break }
+                types.push(try lmr_type(m, c))
+                if !lmr_take(c, ",") { break }
+            }
+            try lmr_expect(c, ")")
+        }
+        signature = try lmr_function_type(m, ret, types, vararg)
+        types.clear()
+    }
+    let callee = if lmr_take(c, "@") {
+        let symbol = try lmr_symbol(m, c)
+        if !lmr_present(signature) { signature = unsafe { (*m.api).function_value_type(symbol) } }
+        symbol
+    } else if lmr_take(c, "asm") {
+        let side_effects: i32 = if lmr_take(c, "sideeffect") { 1 } else { 0 }
+        let text = lmr_unquote(lmr_next(c))
+        try lmr_expect(c, ",")
+        let constraints = lmr_unquote(lmr_next(c))
+        signature = try lmr_function_type(m, ret, types, false)
+        unsafe {
+            (*m.api).inline_asm(signature, lmr_pointer(text), lmr_size(text), lmr_pointer(constraints),
+                lmr_size(constraints), side_effects, 0, 0, 0)
+        }
+    } else {
+        let pointer_type = unsafe { (*m.api).pointer_type(m.ctx, 0) }
+        try lmr_operand(b, c, pointer_type)
+    }
+    try lmr_expect(c, "(")
+    let args = Vec[LlvmRef].new()
+    defer args.destroy()
+    if !lmr_take(c, ")") {
+        while true {
+            let ty = try lmr_type(m, c)
+            types.push(ty)
+            try lmr_attrs(m, c, lmr_u32(types.len()), attrs)
+            args.push(try lmr_operand(b, c, ty))
+            if !lmr_take(c, ",") { break }
+        }
+        try lmr_expect(c, ")")
+    }
+    if !lmr_present(signature) { signature = try lmr_function_type(m, ret, types, false) }
+    let refs = try lmr_refs(args)
+    defer refs.destroy()
+    let call = unsafe { (*m.api).build_call(m.builder, signature, callee, lmr_items(refs), lmr_u32(args.len()), lmr_pointer("")) }
+    try lmr_attrs(m, c, LLVM_FUNCTION_ATTRIBUTE, attrs)
+    unsafe {
+        if tail != 0 { (*m.api).set_tail(call, tail) }
+        if cc != 0 { (*m.api).call_cc(call, cc) }
+        for attr in attrs { (*m.api).call_attr(call, attr.slot, attr.value) }
+    }
+    return Ok(call)
+}
+
+// LLVMOpcode values are part of the versioned LLVM C API.
+fn lmr_binary_opcode(op: String) -> u32 {
+    return if op == "add" { 8 }
+        else if op == "fadd" { 9 }
+        else if op == "sub" { 10 }
+        else if op == "fsub" { 11 }
+        else if op == "mul" { 12 }
+        else if op == "fmul" { 13 }
+        else if op == "udiv" { 14 }
+        else if op == "sdiv" { 15 }
+        else if op == "fdiv" { 16 }
+        else if op == "urem" { 17 }
+        else if op == "srem" { 18 }
+        else if op == "frem" { 19 }
+        else if op == "shl" { 20 }
+        else if op == "lshr" { 21 }
+        else if op == "ashr" { 22 }
+        else if op == "and" { 23 }
+        else if op == "or" { 24 }
+        else if op == "xor" { 25 }
+        else { 0 }
+}
+
+fn lmr_cast_opcode(op: String) -> u32 {
+    return if op == "trunc" { 30 }
+        else if op == "zext" { 31 }
+        else if op == "sext" { 32 }
+        else if op == "fptoui" { 33 }
+        else if op == "fptosi" { 34 }
+        else if op == "uitofp" { 35 }
+        else if op == "sitofp" { 36 }
+        else if op == "fptrunc" { 37 }
+        else if op == "fpext" { 38 }
+        else if op == "ptrtoint" { 39 }
+        else if op == "inttoptr" { 40 }
+        else if op == "bitcast" { 41 }
+        else if op == "addrspacecast" { 60 }
+        else { 0 }
+}
+
+fn lmr_predicate(word: String, floating: bool) -> u32 {
+    if floating {
+        return if word == "false" { 0 }
+        else if word == "oeq" { 1 }
+        else if word == "ogt" { 2 }
+        else if word == "oge" { 3 }
+        else if word == "olt" { 4 }
+        else if word == "ole" { 5 }
+        else if word == "one" { 6 }
+        else if word == "ord" { 7 }
+        else if word == "uno" { 8 }
+        else if word == "ueq" { 9 }
+        else if word == "ugt" { 10 }
+        else if word == "uge" { 11 }
+        else if word == "ult" { 12 }
+        else if word == "ule" { 13 }
+        else if word == "une" { 14 }
+        else if word == "true" { 15 }
+        else { 16 }
+    }
+    return if word == "eq" { 32 }
+        else if word == "ne" { 33 }
+        else if word == "ugt" { 34 }
+        else if word == "uge" { 35 }
+        else if word == "ult" { 36 }
+        else if word == "ule" { 37 }
+        else if word == "sgt" { 38 }
+        else if word == "sge" { 39 }
+        else if word == "slt" { 40 }
+        else if word == "sle" { 41 }
+        else { 0 }
+}
+
+fn lmr_ordering(c: LmrCursor) -> Result[u32, String] {
+    let word = lmr_next(c)
+    return Ok(if word == "unordered" { 1 }
+        else if word == "monotonic" { 2 }
+        else if word == "acquire" { 4 }
+        else if word == "release" { 5 }
+        else if word == "acq_rel" { 6 }
+        else if word == "seq_cst" { 7 }
+        else { return Err(lmr_error(c, "unknown atomic ordering")) })
+}
+
+fn lmr_sync_scope(c: LmrCursor) -> Result[i32, String] {
+    if !lmr_take(c, "syncscope") { return Ok(0) }
+    try lmr_expect(c, "(")
+    try lmr_expect(c, "\"singlethread\"")
+    try lmr_expect(c, ")")
+    return Ok(1)
+}
+
+fn lmr_atomic(b: LmrBody, c: LmrCursor, op: String) -> Result[LlvmRef, String] {
+    let m = b.m
+    if op == "fence" {
+        let scope = try lmr_sync_scope(c)
+        let order = try lmr_ordering(c)
+        return Ok(unsafe { (*m.api).build_fence(m.builder, order, scope, lmr_pointer("")) })
+    }
+    let weak = lmr_take(c, "weak")
+    let volatile = lmr_take(c, "volatile")
+    let mode = if op == "atomicrmw" { lmr_next(c) } else { "" }
+    let address = try lmr_value(b, c)
+    try lmr_expect(c, ",")
+    let value = try lmr_value(b, c)
+    let inst = if op == "cmpxchg" {
+        try lmr_expect(c, ",")
+        let replacement = try lmr_value(b, c)
+        let scope = try lmr_sync_scope(c)
+        let success = try lmr_ordering(c)
+        let failure = try lmr_ordering(c)
+        unsafe {
+            let cmp = (*m.api).build_cmpxchg(m.builder, address.value, value.value, replacement.value, success, failure, scope)
+            if weak { (*m.api).set_weak(cmp, 1) }
+            cmp
+        }
+    } else {
+        let binop: u32 = if mode == "xchg" { 0 }
+        else if mode == "add" { 1 }
+        else if mode == "sub" { 2 }
+        else if mode == "and" { 3 }
+        else if mode == "nand" { 4 }
+        else if mode == "or" { 5 }
+        else if mode == "xor" { 6 }
+        else if mode == "max" { 7 }
+        else if mode == "min" { 8 }
+        else if mode == "umax" { 9 }
+        else if mode == "umin" { 10 }
+        else { return Err(lmr_error(c, "unsupported atomic operation " + mode)) }
+        let scope = try lmr_sync_scope(c)
+        let order = try lmr_ordering(c)
+        unsafe { (*m.api).build_atomic_rmw(m.builder, binop, address.value, value.value, order, scope) }
+    }
+    if volatile { unsafe { (*m.api).set_volatile(inst, 1) } }
+    return Ok(inst)
+}
+
+fn lmr_gep(b: LmrBody, c: LmrCursor) -> Result[LlvmRef, String] {
+    let m = b.m
+    let flags: u32 = if lmr_take(c, "inbounds") { 1 } else { 0 }
+    let source = try lmr_type(m, c)
+    try lmr_expect(c, ",")
+    let pointer = try lmr_value(b, c)
+    let indices = Vec[LlvmRef].new()
+    defer indices.destroy()
+    while true {
+        let offset = c.offset.index_get(0)
+        if !lmr_take(c, ",") { break }
+        if lmr_peek(c) == "!" { lmr_seek(c, offset); break }
+        indices.push((try lmr_value(b, c)).value)
+    }
+    let refs = try lmr_refs(indices)
+    defer refs.destroy()
+    return Ok(unsafe {
+        (*m.api).build_gep(m.builder, source, pointer.value, lmr_items(refs), lmr_u32(indices.len()), lmr_pointer(""), flags)
+    })
+}
+
+fn lmr_phi(b: LmrBody, c: LmrCursor) -> Result[LlvmRef, String] {
+    let m = b.m
+    let ty = try lmr_type(m, c)
+    let phi = unsafe { (*m.api).build_phi(m.builder, ty, lmr_pointer("")) }
+    while true {
+        try lmr_expect(c, "[")
+        let from = if lmr_take(c, "%") { try lmr_name(c) } else { "" }
+        let value = if from == "" { try lmr_operand(b, c, ty) } else { lmr_null() }
+        try lmr_expect(c, ",")
+        let block = try lmr_label(b, c)
+        try lmr_expect(c, "]")
+        // Queue every edge to retain the producer's ordering, including constants.
+        b.phis.push(LmrPhi { inst: phi, constant: value, from: from, block: block })
+        let offset = c.offset.index_get(0)
+        if !lmr_take(c, ",") { break }
+        if lmr_peek(c) != "[" { lmr_seek(c, offset); break }
+    }
+    return Ok(phi)
+}
+
+fn lmr_switch(b: LmrBody, c: LmrCursor) -> Result[LlvmRef, String] {
+    let m = b.m
+    let cond = try lmr_value(b, c)
+    try lmr_expect(c, ",")
+    try lmr_expect(c, "label")
+    let fallback = try lmr_label(b, c)
+    let inst = unsafe { (*m.api).build_switch(m.builder, cond.value, fallback, 0) }
+    try lmr_expect(c, "[")
+    while !lmr_take(c, "]") {
+        let key = try lmr_value(b, c)
+        try lmr_expect(c, ",")
+        try lmr_expect(c, "label")
+        let label = try lmr_label(b, c)
+        unsafe { (*m.api).add_case(inst, key.value, label) }
+    }
+    return Ok(inst)
+}
+
+fn lmr_load_store(b: LmrBody, c: LmrCursor, op: String) -> Result[LlvmRef, String] {
+    let m = b.m
+    let atomic = lmr_take(c, "atomic")
+    let volatile = lmr_take(c, "volatile")
+    let ty = try lmr_type(m, c)
+    let stored = if op == "store" { try lmr_operand(b, c, ty) } else { lmr_null() }
+    try lmr_expect(c, ",")
+    let pointer = try lmr_value(b, c)
+    let inst = unsafe {
+        if op == "store" { (*m.api).build_store(m.builder, stored, pointer.value) }
+        else { (*m.api).build_load(m.builder, ty, pointer.value, lmr_pointer("")) }
+    }
+    if atomic {
+        let scope = try lmr_sync_scope(c)
+        if scope != 0 { return Err(lmr_error(c, "unsupported load/store sync scope")) }
+        let order = try lmr_ordering(c)
+        unsafe { (*m.api).set_ordering(inst, order) }
+    }
+    if volatile { unsafe { (*m.api).set_volatile(inst, 1) } }
+    return Ok(inst)
+}
+
+fn lmr_alloca(b: LmrBody, c: LmrCursor) -> Result[LlvmRef, String] {
+    let m = b.m
+    let ty = try lmr_type(m, c)
+    let offset = c.offset.index_get(0)
+    if lmr_take(c, ",") && lmr_peek(c) != "align" && lmr_peek(c) != "!" {
+        let count = try lmr_value(b, c)
+        return Ok(unsafe { (*m.api).build_array_alloca(m.builder, ty, count.value, lmr_pointer("")) })
+    }
+    lmr_seek(c, offset)
+    return Ok(unsafe { (*m.api).build_alloca(m.builder, ty, lmr_pointer("")) })
+}
+
+fn lmr_binary(b: LmrBody, c: LmrCursor, opcode: u32) -> Result[LlvmRef, String] {
+    let m = b.m
+    let nuw = lmr_take(c, "nuw")
+    let nsw = lmr_take(c, "nsw")
+    let exact = lmr_take(c, "exact")
+    let lhs = try lmr_value(b, c)
+    try lmr_expect(c, ",")
+    let rhs = try lmr_operand(b, c, lhs.ty)
+    let inst = unsafe { (*m.api).build_bin(m.builder, opcode, lhs.value, rhs, lmr_pointer("")) }
+    unsafe {
+        if lmr_present((*m.api).is_instruction(inst)) {
+            if nuw { (*m.api).set_nuw(inst, 1) }
+            if nsw { (*m.api).set_nsw(inst, 1) }
+            if exact { (*m.api).set_exact(inst, 1) }
+        }
+    }
+    return Ok(inst)
+}
+
+fn lmr_aggregate(b: LmrBody, c: LmrCursor, insert: bool) -> Result[LlvmRef, String] {
+    let m = b.m
+    let aggregate = try lmr_value(b, c)
+    try lmr_expect(c, ",")
+    let inserted = if insert {
+        let value = try lmr_value(b, c)
+        try lmr_expect(c, ",")
+        value.value
+    } else { lmr_null() }
+    let indices = Vec[u32].new()
+    defer indices.destroy()
+    while true {
+        indices.push(lmr_u32(try lmr_number(c)))
+        let offset = c.offset.index_get(0)
+        if !lmr_take(c, ",") { break }
+        if lmr_peek(c) == "!" { lmr_seek(c, offset); break }
+    }
+    let bytes = try lil_bytes(indices.len() * sizeof[u32]())
+    defer bytes.destroy()
+    let data = lil_bytes_addr(bytes)
+    return Ok(unsafe {
+        for i in 0..indices.len() { ptr_store[u32](data + i * sizeof[u32](), 0, indices.index_get(i)) }
+        (*m.api).build_aggregate(m.builder, aggregate.value, inserted,
+            ptr.from_addr[*mut u32](builtin.lossy_to[usize](data)), builtin.lossy_to[usize](indices.len()))
+    })
+}
+
+fn lmr_operation(b: LmrBody, c: LmrCursor, op: String) -> Result[LlvmRef, String] {
+    let m = b.m
+    let builder = m.builder
+    let empty = lmr_pointer("")
+    if op == "call" { return lmr_call(b, c, 0) }
+    if op == "tail" || op == "musttail" || op == "notail" {
+        try lmr_expect(c, "call")
+        return lmr_call(b, c, if op == "tail" { 1 } else if op == "musttail" { 2 } else { 3 })
+    }
+    if op == "ret" {
+        if lmr_take(c, "void") { return Ok(unsafe { (*m.api).build_ret_void(builder) }) }
+        let value = try lmr_value(b, c)
+        return Ok(unsafe { (*m.api).build_ret(builder, value.value) })
+    }
+    if op == "unreachable" { return Ok(unsafe { (*m.api).build_unreachable(builder) }) }
+    if op == "br" {
+        if lmr_take(c, "label") {
+            let target = try lmr_label(b, c)
+            return Ok(unsafe { (*m.api).build_br(builder, target) })
+        }
+        let cond = try lmr_value(b, c)
+        try lmr_expect(c, ",")
+        try lmr_expect(c, "label")
+        let yes = try lmr_label(b, c)
+        try lmr_expect(c, ",")
+        try lmr_expect(c, "label")
+        let no = try lmr_label(b, c)
+        return Ok(unsafe { (*m.api).build_cond_br(builder, cond.value, yes, no) })
+    }
+    if op == "phi" { return lmr_phi(b, c) }
+    if op == "switch" { return lmr_switch(b, c) }
+    if op == "alloca" { return lmr_alloca(b, c) }
+    if op == "load" || op == "store" { return lmr_load_store(b, c, op) }
+    if op == "getelementptr" { return lmr_gep(b, c) }
+    if op == "fence" || op == "atomicrmw" || op == "cmpxchg" { return lmr_atomic(b, c, op) }
+    if op == "insertvalue" || op == "extractvalue" { return lmr_aggregate(b, c, op == "insertvalue") }
+    if op == "select" {
+        let cond = try lmr_value(b, c)
+        try lmr_expect(c, ",")
+        let yes = try lmr_value(b, c)
+        try lmr_expect(c, ",")
+        let no = try lmr_value(b, c)
+        return Ok(unsafe { (*m.api).build_select(builder, cond.value, yes.value, no.value, empty) })
+    }
+    if op == "fneg" {
+        let value = try lmr_value(b, c)
+        return Ok(unsafe { (*m.api).build_fneg(builder, value.value, empty) })
+    }
+    if op == "icmp" || op == "fcmp" {
+        let floating = op == "fcmp"
+        let predicate = lmr_predicate(lmr_next(c), floating)
+        if (floating && predicate == 16) || (!floating && predicate == 0) {
+            return Err(lmr_error(c, "invalid comparison predicate"))
+        }
+        let lhs = try lmr_value(b, c)
+        try lmr_expect(c, ",")
+        let rhs = try lmr_operand(b, c, lhs.ty)
+        return Ok(unsafe {
+            if floating { (*m.api).build_fcmp(builder, predicate, lhs.value, rhs, empty) }
+            else { (*m.api).build_icmp(builder, predicate, lhs.value, rhs, empty) }
+        })
+    }
+    let binary = lmr_binary_opcode(op)
+    if binary != 0 { return lmr_binary(b, c, binary) }
+    let cast = lmr_cast_opcode(op)
+    if cast != 0 {
+        let value = try lmr_value(b, c)
+        try lmr_expect(c, "to")
+        let ty = try lmr_type(m, c)
+        return Ok(unsafe { (*m.api).build_cast(builder, cast, value.value, ty, empty) })
+    }
+    return Err(lmr_error(c, "unsupported instruction " + op))
+}
+
+fn lmr_instruction(b: LmrBody, c: LmrCursor) -> Result[void, String] {
+    let m = b.m
+    let name = if lmr_take(c, "%") {
+        let name = try lmr_name(c)
+        try lmr_expect(c, "=")
+        name
+    } else { "" }
+    let op = lmr_next(c)
+    let inst = try lmr_operation(b, c, op)
+    if name != "" {
+        if b.locals.contains(name) { return Err(lmr_error(c, "duplicate SSA value %" + name)) }
+        b.locals.insert(name, inst)
+        unsafe {
+            if lmr_present((*m.api).is_instruction(inst)) { (*m.api).value_name(inst, lmr_pointer(name), lmr_size(name)) }
+        }
+    }
+    while lmr_take(c, ",") {
+        if lmr_take(c, "align") {
+            let alignment = try lmr_number(c)
+            unsafe { (*m.api).alignment(inst, lmr_u32(alignment)) }
+        } else { try lmr_attachment(m, c, inst) }
+    }
+    return lmr_expect(c, "")
+}
+
+struct LmrFunction { value: LlvmRef, names: Vec[String], start: i64, end: i64 }
+
+fn lmr_body_label(text: String) -> bool {
+    return str_len(text) > 0 && str_at(text, 0) > 32 && str_at(text, str_len(text) - 1) == 58
+}
+
+fn lmr_body(m: LmrModule, lines: Vec[String], offset: Vec[i64], f: LmrFunction) -> Result[void, String] {
+    let locals = HashMap[String, LlvmRef].new()
+    let blocks = HashMap[String, LlvmRef].new()
+    let phis = Vec[LmrPhi].new()
+    defer { locals.destroy(); blocks.destroy(); phis.destroy() }
+    let b = LmrBody { m: m, locals: locals, blocks: blocks, phis: phis }
+    for i in 0..f.names.len() {
+        let name = f.names.index_get(i)
+        if name != "" { locals.insert(name, unsafe { (*m.api).get_param(f.value, lmr_u32(i)) }) }
+    }
+    for i in f.start..f.end {
+        let text = lines.index_get(i)
+        if lmr_body_label(text) {
+            let name = lmr_unquote(lil_slice(text, 0, str_len(text) - 1))
+            let block = unsafe { (*m.api).append_block(m.ctx, f.value, lmr_pointer(name)) }
+            blocks.insert(name, block)
+        }
+    }
+    let mut i = f.start
+    while i < f.end {
+        let text = lines.index_get(i)
+        i += 1
+        if text == "" { continue }
+        if lmr_body_label(text) {
+            let name = lmr_unquote(lil_slice(text, 0, str_len(text) - 1))
+            let block = blocks.get(name) ?? { return Err("missing LLVM block " + name) }
+            unsafe { (*m.api).position_builder(m.builder, block) }
+            continue
+        }
+        let mut record = text
+        if str_at(text, str_len(text) - 1) == 91 {
+            // Stackless coroutine switches can have one case per record.
+            while i < f.end {
+                let next = lines.index_get(i)
+                record = record + " " + next
+                i += 1
+                if str_at(next, str_len(next) - 1) == 93 { break }
+            }
+        }
+        try lmr_instruction(b, lmr_cursor(record, offset))
+    }
+    for edge in phis {
+        let incoming = if edge.from == "" { edge.constant } else {
+            locals.get(edge.from) ?? { return Err("unknown incoming value %" + edge.from) }
+        }
+        let values = try lil_llvm_refs(1, |_i: i64| { return incoming })
+        defer values.destroy()
+        let blocks = try lil_llvm_refs(1, |_i: i64| { return edge.block })
+        defer blocks.destroy()
+        unsafe { (*m.api).add_incoming(edge.inst, lmr_items(values), lmr_items(blocks), 1) }
+    }
+    return Ok(void)
+}
+
+fn lmr_replay(m: LmrModule, lines: Vec[String], offset: Vec[i64]) -> Result[void, String] {
+    for text in lines {
+        if str_starts_with(text, "%") { try lmr_named_type(m, lmr_cursor(text, offset), true) }
+    }
+    for text in lines {
+        if str_starts_with(text, "%") { try lmr_named_type(m, lmr_cursor(text, offset), false) }
+        else if str_starts_with(text, "!") { try lmr_metadata(m, lmr_cursor(text, offset), false) }
+    }
+    for text in lines {
+        if str_starts_with(text, "!") { try lmr_metadata(m, lmr_cursor(text, offset), true) }
+    }
+    let functions = Vec[LmrFunction].new()
+    defer {
+        for f in functions { f.names.destroy() }
+        functions.destroy()
+    }
+    let mut i = 0
+    while i < lines.len() {
+        let text = lines.index_get(i)
+        i += 1
+        if str_starts_with(text, "@") {
+            try lmr_global(m, lmr_cursor(text, offset), true)
+        } else if str_starts_with(text, "declare ") || str_starts_with(text, "define ") {
+            let names = Vec[String].new()
+            let value = lmr_function(m, lmr_cursor(text, offset), names) catch error { names.destroy(); return Err(error) }
+            let start = i
+            if str_starts_with(text, "define ") {
+                while i < lines.len() && lines.index_get(i) != "}" { i += 1 }
+            }
+            functions.push(LmrFunction { value: value, names: names, start: start, end: i })
+            if start != i { i += 1 }
+        } else if text != "" && !str_starts_with(text, "target ") && !str_starts_with(text, "!") &&
+                  !str_starts_with(text, "%") && !str_starts_with(text, ";") {
+            return Err("unsupported LLVM module record " + text)
+        }
+    }
+    for text in lines {
+        if str_starts_with(text, "@") { try lmr_global(m, lmr_cursor(text, offset), false) }
+    }
+    for f in functions {
+        if f.start != f.end { try lmr_body(m, lines, offset, f) }
+    }
+    return Ok(void)
+}
+
+fn lmr_construct(cgu: LilCgu, lines: Vec[String]) -> Result[void, String] {
+    let api = unsafe { keel_llvm_bridge_module_api(4) }
+    if builtin.addr(api) == 0 { return Err("LLVM module builder ABI unavailable") }
+    let handle = try lil_bytes(sizeof[usize]())
+    defer handle.destroy()
+    let status = unsafe {
+        keel_llvm_bridge_cgu_begin_module(cgu.handle, lmr_pointer("<llvm bridge>"),
+            ptr.from_addr[*mut usize](builtin.addr(handle.as_mut_ptr())), cgu.error.as_mut_ptr())
+    }
+    try lil_bridge_check(status, cgu.error, "begin LLVM module")
+    let address = unsafe { ptr_load[usize](lil_bytes_addr(handle), 0) }
+    let module = unsafe { ptr.from_addr[LlvmRef](address) }
+    try lmr_populate(api, module, lines)
+    let verified = unsafe { keel_llvm_bridge_cgu_finish_module(cgu.handle, cgu.error.as_mut_ptr()) }
+    return lil_bridge_check(verified, cgu.error, "verify constructed LLVM module")
+}
+
+fn lmr_populate(api: *const LilLlvmApi, module: LlvmRef, lines: Vec[String]) -> Result[void, String] {
+    let ctx = unsafe { (*api).module_context(module) }
+    let builder = unsafe { (*api).create_builder(ctx) }
+    let di = unsafe { (*api).di_create(module) }
+    let types = HashMap[String, LlvmRef].new()
+    let symbols = HashMap[String, LlvmRef].new()
+    let metadata = HashMap[String, LlvmRef].new()
+    let offset = Vec[i64].new()
+    offset.push(0)
+    let m = LmrModule { api: api, module: module, ctx: ctx, builder: builder,
+        di: di, types: types, symbols: symbols, metadata: metadata }
+    defer {
+        offset.destroy()
+        types.destroy()
+        symbols.destroy()
+        metadata.destroy()
+        unsafe { (*api).dispose_builder(builder); (*api).di_dispose(di) }
+    }
+    try lmr_replay(m, lines, offset)
+    unsafe { (*api).di_finalize(di) }
+    return Ok(void)
+}
+
+fn lmr_inspect_target(target: LilTarget, records: Vec[String]) -> Result[String, String] {
+    let api = unsafe { keel_llvm_bridge_module_api(4) }
+    if builtin.addr(api) == 0 { return Err("LLVM module builder ABI unavailable") }
+    let ctx = unsafe { (*api).context_create() }
+    defer { unsafe { (*api).context_dispose(ctx) } }
+    let module = unsafe { (*api).inspection_module(ctx, lmr_pointer(target.triple), lmr_pointer(target.data_layout)) }
+    if !lmr_present(module) { return Err("cannot construct LLVM inspection module") }
+    defer { unsafe { (*api).dispose_module(module) } }
+    try lmr_populate(api, module, records)
+    let output = try lil_bytes(sizeof[usize]())
+    defer output.destroy()
+    let slot = unsafe { ptr.from_addr[*mut usize](builtin.addr(output.as_mut_ptr())) }
+    // LLVMReturnStatusAction reports verifier errors without aborting.
+    let failed = unsafe { (*api).verify_module(module, 2, slot) }
+    let diagnostic = unsafe { ptr_load[usize](lil_bytes_addr(output), 0) }
+    if diagnostic != 0 {
+        defer { unsafe { (*api).dispose_message(ptr.from_addr[*mut u8](diagnostic)) } }
+        if failed != 0 { return Err(lil_read_cstr(diagnostic, 4096)) }
+    }
+    if failed != 0 { return Err("could not verify LLVM inspection module") }
+    let text = unsafe { (*api).print_module(module, slot) }
+    if builtin.addr(text) == 0 { return Err("cannot print LLVM inspection module") }
+    defer { unsafe { (*api).dispose_message(text) } }
+    return lil_copy_llvm_message(text, unsafe { ptr_load[usize](lil_bytes_addr(output), 0) })
+}

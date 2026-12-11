@@ -1,0 +1,282 @@
+// Resource predicates commit under the source gate and the carrier operation gate.
+package rt.sync.waiters
+
+import rt.atomic.{atomic_load_u8, atomic_store_u8, atomic_load_u32, atomic_store_u32,
+                  atomic_fetch_sub_usize, kova_atomic_try_acquire_i32}
+import rt.sync.cancel_registry.{kova_cancel_is_set_locked}
+import rt.sync.carrier_queue.{WaitRegistration, WaitNodeLinks, node_done, queue_push, queue_remove}
+import rt.sync.os_mutex.{keel_os_mutex_lock, keel_os_mutex_unlock}
+import rt.sync.storage.{cancel_registry}
+
+pub const WAIT_PENDING: i32 = 0
+pub const WAIT_READY: i32 = 1
+pub const WAIT_CANCELED: i32 = 2
+pub const WAIT_TIMED_OUT: i32 = 3
+pub const WAIT_CLOSED: i32 = 4
+pub const NO_ARM: usize = 18446744073709551615
+
+@repr(.c)
+pub struct WaitLimits {
+    pub deadline: u64, pub deadline_arm: usize,
+    pub cancel: usize, pub cancel_arm: usize,
+    pub task: usize, pub uninterruptible: bool,
+    pub arms: usize, pub count: usize,
+}
+
+@repr(.c)
+struct CancelArm { kind: i32, resource: usize, payload: i64 }
+
+@repr(.c)
+pub struct Wake { pub target: usize, pub ops: usize }
+
+struct Decision { status: i32, arm: usize }
+struct Claim { wake: Wake, retired: bool }
+
+type Apply = extern "C" fn(usize) -> i32
+type Retire = extern "C" fn(usize)
+
+// Layout of the carrier wait op, source and waiter prefixes.
+pub const OP_WINNER: usize = 64
+pub const OP_USER: usize = 96
+pub const SOURCE_QUEUE: usize = 8
+pub const SOURCE_FLIGHTS: usize = 32
+pub const WAITER_NODE: usize = 0
+pub const WAITER_EMBEDDED: usize = 8
+pub const WAITER_SOURCE: usize = 64
+pub const WAITER_OWNER: usize = 72
+pub const WAITER_APPLY: usize = 80
+pub const WAITER_DATA: usize = 88
+pub const WAITER_ARM: usize = 96
+pub const WAITER_RETIRE: usize = 104
+pub const WAITER_HINT: usize = 112
+pub const WAITER_PREDICATE: usize = 120
+
+pub extern "C" fn keel_wait_op_outcome(op: usize) -> i32
+pub extern "C" fn keel_wait_op_claim_locked(op: usize, status: i32, arm: usize, result: usize) -> Wake
+extern "C" fn keel_carrier_spin_yield()
+extern "C" fn keel_waker_wake(wake: Wake)
+extern "C" fn keel_waker_release(wake: Wake)
+extern "C" fn keel_monotonic_now_ns() -> u64
+extern "C" fn keel_task_exec_canceled(task: usize) -> bool
+
+pub fn read[T](address: usize) -> T {
+    return unsafe { ptr_load[T](builtin.lossy_to[i64](address), 0) }
+}
+
+pub fn write[T](address: usize, value: T) {
+    unsafe { ptr_store[T](builtin.lossy_to[i64](address), 0, value) }
+}
+
+pub fn source_lock(source: usize) {
+    unsafe { keel_os_mutex_lock(read[*mut void](source)) }
+}
+
+pub fn source_unlock(source: usize) {
+    unsafe { keel_os_mutex_unlock(read[*mut void](source)) }
+}
+
+pub fn op_lock(op: usize) {
+    while !kova_atomic_try_acquire_i32(op, 0, 1, false) {
+        let mut spins = 0
+        while atomic_load_u32(op, .Relaxed) != 0 {
+            if spins == 64 {
+                unsafe { keel_carrier_spin_yield() }
+                spins = 0
+            }
+            spins += 1
+        }
+    }
+}
+
+pub fn op_unlock(op: usize) { atomic_store_u32(op, 0, .Release) }
+
+pub fn registration(node: usize) -> WaitRegistration {
+    return read[WaitRegistration](node + sizeof[WaitNodeLinks]() as usize)
+}
+
+pub fn waiter_op(waiter: usize) -> usize {
+    return registration(read[usize](waiter + WAITER_NODE)).op
+}
+
+pub fn op_limits(op: usize) -> usize {
+    let request: usize = if op == 0 { 0 } else { read[usize](op + OP_USER) }
+    return if request == 0 { 0 } else { request + sizeof[usize]() as usize }
+}
+
+fn pending_decision() -> Decision { return Decision { status: WAIT_PENDING, arm: NO_ARM } }
+
+pub fn has_cancel(address: usize) -> bool {
+    if address == 0 { return false }
+    let limits = read[WaitLimits](address)
+    return limits.cancel != 0 || limits.count != 0
+}
+
+fn interrupted_locked(address: usize) -> Decision {
+    if address == 0 { return pending_decision() }
+    let limits = read[WaitLimits](address)
+    if unsafe { keel_task_exec_canceled(limits.task) } || kova_cancel_is_set_locked(limits.cancel) {
+        return Decision { status: WAIT_CANCELED, arm: limits.cancel_arm }
+    }
+    let mut i: usize = 0
+    while i < limits.count {
+        let candidate = read[CancelArm](limits.arms + i * (sizeof[CancelArm]() as usize))
+        if candidate.kind == 3 && kova_cancel_is_set_locked(candidate.resource) {
+            return Decision { status: WAIT_CANCELED, arm: i }
+        }
+        i += 1
+    }
+    if limits.deadline != 0 && unsafe { keel_monotonic_now_ns() } >= limits.deadline {
+        return Decision { status: WAIT_TIMED_OUT, arm: limits.deadline_arm }
+    }
+    return pending_decision()
+}
+
+pub fn is_interrupted_locked(limits: usize) -> bool {
+    return interrupted_locked(limits).status != WAIT_PENDING
+}
+
+fn interrupted(limits: usize) -> Decision {
+    if !has_cancel(limits) { return interrupted_locked(limits) }
+    let gate = unsafe { (*cancel_registry()).gate }
+    unsafe { keel_os_mutex_lock(gate) }
+    let result = interrupted_locked(limits)
+    unsafe { keel_os_mutex_unlock(gate) }
+    return result
+}
+
+fn deliver_decision(result: Decision, arm: usize) -> i32 {
+    if result.status != WAIT_PENDING && arm != 0 { write[usize](arm, result.arm) }
+    return result.status
+}
+
+pub fn sync_interrupted(limits: usize, arm: usize) -> i32 {
+    return deliver_decision(interrupted(limits), arm)
+}
+
+fn try_apply(waiter: usize) -> Decision {
+    let apply = read[Apply](waiter + WAITER_APPLY)
+    let status = unsafe { apply(waiter) }
+    return if status == WAIT_PENDING { pending_decision() }
+           else { Decision { status: status, arm: read[usize](waiter + WAITER_ARM) } }
+}
+
+pub fn try_commit(waiter: usize, limits: usize, arm: usize) -> i32 {
+    let status = interrupted(limits)
+    return deliver_decision(if status.status == WAIT_PENDING { try_apply(waiter) } else { status }, arm)
+}
+
+pub fn empty_wake() -> Wake { return Wake { target: 0, ops: 0 } }
+
+pub fn notify(wake: Wake) {
+    if wake.target != 0 {
+        unsafe { keel_waker_wake(wake); keel_waker_release(wake) }
+    }
+}
+
+fn claim_ready(waiter: usize) -> Claim {
+    let op = waiter_op(waiter)
+    let mut wake = empty_wake()
+    let mut decision = interrupted(op_limits(op))
+    op_lock(op)
+    unsafe {
+        if keel_wait_op_outcome(op) == WAIT_PENDING {
+            if decision.status == WAIT_PENDING { decision = try_apply(waiter) }
+            if decision.status != WAIT_PENDING {
+                wake = keel_wait_op_claim_locked(op, decision.status, decision.arm, 0)
+            }
+        }
+        let retired = keel_wait_op_outcome(op) != WAIT_PENDING
+        op_unlock(op)
+        return Claim { wake: wake, retired: retired }
+    }
+}
+
+pub fn retire(waiter: usize) {
+    let node = read[usize](waiter + WAITER_NODE)
+    let links = read[WaitNodeLinks](node)
+    if links.queue != 0 { let _removed = queue_remove(links.queue, node) }
+    let hint = read[usize](waiter + WAITER_HINT)
+    if hint != 0 {
+        let _prior = atomic_fetch_sub_usize(hint, 1)
+        write[usize](waiter + WAITER_HINT, 0)
+    }
+    if read[usize](waiter + WAITER_RETIRE) != 0 {
+        let callback = read[Retire](waiter + WAITER_RETIRE)
+        unsafe { callback(waiter) }
+    }
+    // Foreign owners can release the waiter as soon as this store is observed.
+    atomic_store_u8(node_done(node), 1, .Release)
+}
+
+pub fn claim_waiter(waiter: usize, wake: usize) -> bool {
+    let claim = claim_ready(waiter)
+    write[Wake](wake, claim.wake)
+    if claim.retired { retire(waiter) }
+    return claim.retired
+}
+
+pub fn register_ready_locked(waiter: usize, queue: usize) -> Wake {
+    let claim = claim_ready(waiter)
+    if claim.retired { retire(waiter) }
+    else { queue_push(queue, read[usize](waiter + WAITER_NODE)) }
+    return claim.wake
+}
+
+pub fn register_ready(waiter: usize, queue: usize, wake: usize) -> bool {
+    let result = register_ready_locked(waiter, queue)
+    write[Wake](wake, result)
+    return result.target != 0
+}
+
+pub fn waiter_limits(waiter: usize) -> usize { return op_limits(waiter_op(waiter)) }
+
+pub fn deliver_wakes(wakes: usize, count: usize) {
+    let mut i: usize = 0
+    while i < count {
+        notify(read[Wake](wakes + i * (sizeof[Wake]() as usize)))
+        i += 1
+    }
+}
+
+pub fn pump_unlock(source: usize, owner: usize) {
+    while true {
+        let mut wakes: [16]Wake = [empty_wake(); 16]
+        let mut count: i64 = 0
+        let mut node = read[usize](source + SOURCE_QUEUE)
+        while node != 0 && count < 16 {
+            let next = read[WaitNodeLinks](node).next
+            let waiter = registration(node).owner
+            if read[usize](waiter + WAITER_OWNER) == owner {
+                let claim = claim_ready(waiter)
+                if claim.retired { retire(waiter) }
+                if claim.wake.target != 0 {
+                    wakes[count] = claim.wake
+                    count += 1
+                }
+            }
+            node = next
+        }
+        source_unlock(source)
+        for i in 0..count { notify(wakes[i]) }
+        if count < 16 { return }
+        source_lock(source)
+    }
+}
+
+pub fn unregister(waiter: usize) {
+    let node = read[usize](waiter + WAITER_NODE)
+    if atomic_load_u8(node_done(node), .Acquire) != 0 { return }
+    let source = read[usize](waiter + WAITER_SOURCE)
+    source_lock(source)
+    if atomic_load_u8(node_done(node), .Relaxed) == 0 {
+        let owner = read[usize](waiter + WAITER_OWNER)
+        let pump = read[usize](waiter + WAITER_PREDICATE) != 0 && read[WaitNodeLinks](node).queue == source + SOURCE_QUEUE
+        retire(waiter)
+        // A canceled or expired predicate may be gating its successors.
+        if pump {
+            pump_unlock(source, owner)
+            return
+        }
+    }
+    source_unlock(source)
+}

@@ -1,5 +1,20 @@
-// Select chooses a probe order before the carrier publishes any wait nodes.
+// Probe select arms in the chosen order before publishing their registrations.
 package rt.sync.select
+
+import rt.sync.waiters.{sync_interrupted, WaitLimits, WAIT_CLOSED, OP_USER, OP_WINNER,
+                        WAITER_SOURCE, SOURCE_QUEUE, read, write, register_ready_locked,
+                        notify, source_lock, source_unlock, unregister}
+import rt.sync.blocking.{Waiter, Transfer, WaitRequest, WaitCancellation, WaitApply,
+                         initialize_waiter, empty_waiter, wait_limits, shield_deadline, probe_waiter,
+                         bind_node, subscribe_wait, unsubscribe_wait, keel_carrier_may_freeze,
+                         keel_coro_pin_freeze, keel_coro_unpin_freeze, keel_wait_op_init,
+                         keel_wait_op_destroy, keel_wait_op_try_complete}
+import rt.sync.resources.{completion_apply}
+import rt.sync.storage.{source_for}
+import rt.sync.mpmc_wait.{channel_transfer, setup_channel_waiter, probe_channel, register_channel}
+import rt.sync.select_entropy.{kova_select_next_rotation, kova_select_random_word}
+import rt.sync.cancel_layout.{kova_cancel_deadline}
+import rt.sync.cancel_registry.{kova_cancel_is_canceled}
 
 const PENDING: i32 = 0
 const CANCELED: i32 = 2
@@ -13,28 +28,19 @@ const ORDERED_SENTINEL: i32 = 5
 pub struct SelectArm { pub kind: i32, pub resource: usize, pub payload: i64 }
 
 @repr(.c)
-struct Limits {
-    deadline: u64,
-    deadline_arm: usize,
-    cancel: usize,
-    cancel_arm: usize,
-    task: usize,
-    uninterruptible: bool,
-    arms: usize,
-    count: usize,
-}
+struct SelectRegistration { waiter: Waiter, transfer: Transfer, cancellation: WaitCancellation }
 
-type Plan = extern "C" fn(usize, usize, i64, i64, *mut Limits, usize, bool) -> i32
+const RECV_ARM: i32 = 0
+const SEND_ARM: i32 = 1
+const COMPLETE_ARM: i32 = 2
+const LOCAL_ARMS: usize = 8
+const MAX_REGISTRATION_BYTES: usize = 18446744073709551615
 
-extern "C" fn keel_sync_select_park(arms: usize, count: usize, cancel: *mut void, deadline: i64,
-                                    winner: usize, ordered: bool, origin: i64, plan: Plan) -> i32
-extern "C" fn keel_sync_select_probe(arm: usize, index: usize, limits: usize, winner: usize) -> i32
-extern "C" fn keel_sync_interrupted(limits: usize, winner: usize) -> i32
-extern "C" fn keel_sync_select_entropy() -> usize
-extern "C" fn keel_sync_shield_deadline() -> u64
+extern "C" fn calloc(count: usize, size: usize) -> usize
+extern "C" fn free(address: usize)
+extern "C" fn keel_wait_op_park(op: usize, deadline: u64) -> i32
 extern "C" fn keel_monotonic_now_ns() -> u64
 extern "C" fn keel_task_exec_canceled(task: usize) -> bool
-extern "C" fn keel_cancel_is_canceled(cancel: usize) -> bool
 
 fn arm_at(arms: usize, index: usize) -> usize {
     return arms + index * builtin.lossy_to[usize](sizeof[SelectArm]())
@@ -44,12 +50,7 @@ fn read_arm(arms: usize, index: usize) -> SelectArm {
     return unsafe { *ptr.from_addr[*const SelectArm](arm_at(arms, index)) }
 }
 
-fn cancel_deadline(cancel: usize) -> i64 {
-    if cancel == 0 { return 0 }
-    return unsafe { ptr_load[i64](builtin.lossy_to[i64](cancel), 1) }
-}
-
-fn add_deadline(mut limits: Limits, deadline: i64, arm: usize) -> Limits {
+fn add_deadline(mut limits: WaitLimits, deadline: i64, arm: usize) -> WaitLimits {
     if deadline > 0 {
         let time = builtin.lossy_to[u64](deadline)
         if limits.deadline == 0 || time < limits.deadline {
@@ -60,9 +61,9 @@ fn add_deadline(mut limits: Limits, deadline: i64, arm: usize) -> Limits {
     return limits
 }
 
-fn plan_limits(arms: usize, count: usize, initial: Limits, deadline: i64, ordered: bool) -> Limits {
+fn plan_limits(arms: usize, count: usize, initial: WaitLimits, deadline: i64, ordered: bool) -> WaitLimits {
     let mut limits = initial
-    if ordered { limits.deadline = unsafe { keel_sync_shield_deadline() } }
+    if ordered { limits.deadline = unsafe { shield_deadline() } }
     let mut i: usize = 0
     while i < count {
         let arm = read_arm(arms, i)
@@ -71,11 +72,11 @@ fn plan_limits(arms: usize, count: usize, initial: Limits, deadline: i64, ordere
         } else if arm.kind == CANCEL_ARM {
             if ordered && limits.cancel_arm == NO_ARM {
                 limits.cancel_arm = i
-                limits = add_deadline(limits, cancel_deadline(limits.cancel), i)
+                limits = add_deadline(limits, kova_cancel_deadline(limits.cancel), i)
             } else if !ordered && arm.resource != 0 {
                 limits.arms = arms
                 limits.count = count
-                limits = add_deadline(limits, cancel_deadline(arm.resource), i)
+                limits = add_deadline(limits, kova_cancel_deadline(arm.resource), i)
             }
         }
         i += 1
@@ -83,7 +84,7 @@ fn plan_limits(arms: usize, count: usize, initial: Limits, deadline: i64, ordere
     if ordered {
         limits = add_deadline(limits, deadline, NO_ARM)
         if limits.cancel_arm == NO_ARM {
-            limits = add_deadline(limits, cancel_deadline(limits.cancel), NO_ARM)
+            limits = add_deadline(limits, kova_cancel_deadline(limits.cancel), NO_ARM)
         }
     }
     return limits
@@ -93,12 +94,12 @@ fn set_winner(winner: usize, index: usize) {
     if winner != 0 { unsafe { ptr_store[usize](builtin.lossy_to[i64](winner), 0, index) } }
 }
 
-fn ordered_probe(arms: usize, count: usize, origin: i64, deadline: i64, limits: Limits, winner: usize) -> i32 {
+fn ordered_probe(arms: usize, count: usize, origin: i64, deadline: i64, limits: WaitLimits, winner: usize) -> i32 {
     unsafe {
-        let shield = keel_sync_shield_deadline()
+        let shield = shield_deadline()
         if shield != 0 && keel_monotonic_now_ns() >= shield { return TIMED_OUT }
-        let canceled = keel_task_exec_canceled(limits.task) || keel_cancel_is_canceled(limits.cancel)
-        let inherited = cancel_deadline(limits.cancel)
+        let canceled = keel_task_exec_canceled(limits.task) || kova_cancel_is_canceled(limits.cancel)
+        let inherited = kova_cancel_deadline(limits.cancel)
         let interruption = if canceled { CANCELED }
             else if inherited > 0 && builtin.lossy_to[u64](inherited) <= keel_monotonic_now_ns() { TIMED_OUT }
             else { PENDING }
@@ -118,23 +119,12 @@ fn ordered_probe(arms: usize, count: usize, origin: i64, deadline: i64, limits: 
                 set_winner(winner, i)
                 return TIMED_OUT
             }
-            let outcome = keel_sync_select_probe(arm_at(arms, i), i, 0, winner)
+            let outcome = probe_arm(arm_at(arms, i), i, 0, winner)
             if outcome != PENDING { return outcome }
             i += 1
         }
         return PENDING
     }
-}
-
-fn random_word(state: usize) -> usize {
-    let address = builtin.lossy_to[i64](state)
-    let mut x = unsafe { ptr_load[u64](address, 0) }
-    if x == 0 { x = builtin.to[u64](state) | 1 }
-    x ^= x >> 12
-    x ^= x << 25
-    x ^= x >> 27
-    unsafe { ptr_store[u64](address, 0, x) }
-    return builtin.lossy_to[usize](x.wrapping_mul(2685821657736338717))
 }
 
 fn gcd(mut a: usize, mut b: usize) -> usize {
@@ -148,16 +138,12 @@ fn gcd(mut a: usize, mut b: usize) -> usize {
 
 fn random_probe(arms: usize, count: usize, limits: usize, winner: usize) -> i32 {
     unsafe {
-        let interrupted = keel_sync_interrupted(limits, winner)
+        let interrupted = sync_interrupted(limits, winner)
         if interrupted != PENDING || count == 0 { return interrupted }
-        if count == 1 { return keel_sync_select_probe(arms, 0, limits, winner) }
-        let state = keel_sync_select_entropy()
-        let rotation_address = builtin.lossy_to[i64](state) + 8
-        let rotation = ptr_load[u32](rotation_address, 0)
-        ptr_store[u32](rotation_address, 0, rotation.wrapping_add(1))
-        let first = builtin.to[usize](rotation) % count
+        if count == 1 { return probe_arm(arms, 0, limits, winner) }
+        let first = builtin.to[usize](kova_select_next_rotation()) % count
         if count <= 16 {
-            let initial = keel_sync_select_probe(arm_at(arms, first), first, limits, winner)
+            let initial = probe_arm(arm_at(arms, first), first, limits, winner)
             if initial != PENDING { return initial }
             let mut order: [16]usize = [0; 16]
             let mut remaining: i64 = 0
@@ -172,22 +158,22 @@ fn random_probe(arms: usize, count: usize, limits: usize, winner: usize) -> i32 
             // Draw one arm at a time from the remaining Fisher-Yates pool.
             while remaining != 0 {
                 let draw = if remaining > 1 {
-                    builtin.lossy_to[i64](random_word(state) % builtin.lossy_to[usize](remaining))
+                    builtin.lossy_to[i64](kova_select_random_word() % builtin.lossy_to[usize](remaining))
                 } else { 0 }
                 let index = order[draw]
-                let outcome = keel_sync_select_probe(arm_at(arms, index), index, limits, winner)
+                let outcome = probe_arm(arm_at(arms, index), index, limits, winner)
                 if outcome != PENDING { return outcome }
                 remaining -= 1
                 order[draw] = order[remaining]
             }
         } else {
             // A stride coprime to count visits all arms with constant storage.
-            let mut stride = 1 + random_word(state) % (count - 1)
-            while gcd(stride, count) != 1 { stride = 1 + random_word(state) % (count - 1) }
+            let mut stride = 1 + kova_select_random_word() % (count - 1)
+            while gcd(stride, count) != 1 { stride = 1 + kova_select_random_word() % (count - 1) }
             let mut index = first
             let mut i: usize = 0
             while i < count {
-                let outcome = keel_sync_select_probe(arm_at(arms, index), index, limits, winner)
+                let outcome = probe_arm(arm_at(arms, index), index, limits, winner)
                 if outcome != PENDING { return outcome }
                 index = if index >= count - stride { index - (count - stride) } else { index + stride }
                 i += 1
@@ -197,17 +183,140 @@ fn random_probe(arms: usize, count: usize, limits: usize, winner: usize) -> i32 
     }
 }
 
+fn setup_arm(waiter: usize, arm: SelectArm, index: usize, data: usize) -> bool {
+    if arm.kind == RECV_ARM || arm.kind == SEND_ARM {
+        let send = arm.kind == SEND_ARM
+        let transfer = if send { channel_transfer(arm.payload, 0, true, false) }
+            else { channel_transfer(0, builtin.bitcast[usize](arm.payload), false, false) }
+        write[Transfer](data, transfer)
+        setup_channel_waiter(waiter, arm.resource, data, index)
+        return true
+    }
+    if arm.kind == COMPLETE_ARM {
+        let apply: WaitApply = |arg: usize| { return completion_apply(arg) }
+        initialize_waiter(waiter, source_for(arm.resource), arm.resource, apply, 0, index)
+        return true
+    }
+    return false
+}
+
+fn probe_arm(address: usize, index: usize, limits: usize, winner: usize) -> i32 {
+    let arm = read[SelectArm](address)
+    let mut transfer = channel_transfer(0, 0, false, false)
+    let mut storage = empty_waiter()
+    let waiter = unsafe { builtin.addr(builtin.stack_addr(storage)) }
+    if setup_arm(waiter, arm, index, unsafe { builtin.addr(builtin.stack_addr(transfer)) }) {
+        if arm.kind == COMPLETE_ARM { return probe_waiter(waiter, limits, winner) }
+        return probe_channel(waiter, limits, winner, 0)
+    }
+    if arm.kind == CANCEL_ARM || arm.kind == DEADLINE_ARM { return PENDING }
+    set_winner(winner, index)
+    return WAIT_CLOSED
+}
+
+fn register_arm(waiter: usize, arm: SelectArm, index: usize, data: usize, op: usize) {
+    if !setup_arm(waiter, arm, index, data) { return }
+    bind_node(waiter, op)
+    if arm.kind == COMPLETE_ARM {
+        let source = read[usize](waiter + WAITER_SOURCE)
+        source_lock(source)
+        let wake = register_ready_locked(waiter, source + SOURCE_QUEUE)
+        source_unlock(source)
+        notify(wake)
+    } else {
+        register_channel(waiter)
+    }
+}
+
+fn select_park(arms: usize, count: usize, limits: WaitLimits, cancel: usize, registrations: usize, out: usize) -> i32 {
+    let pin = unsafe { keel_carrier_may_freeze() }
+    if pin { unsafe { keel_coro_pin_freeze() } }
+    let mut slot: [13]usize = [0; 13]
+    let op = unsafe { builtin.addr(builtin.stack_addr(slot)) }
+    if !unsafe { keel_wait_op_init(op) } {
+        if pin { unsafe { keel_coro_unpin_freeze() } }
+        return WAIT_CLOSED
+    }
+    let size = sizeof[SelectRegistration]() as usize
+    let transfer_offset = sizeof[Waiter]() as usize
+    let cancellation_offset = transfer_offset + (sizeof[Transfer]() as usize)
+    let mut req = WaitRequest { op: op, limits: limits }
+    let request = unsafe { builtin.addr(builtin.stack_addr(req)) }
+    write[usize](op + OP_USER, request)
+    let mut overall = WaitCancellation { request: 0, arm: 0, subscription: [0; 7] }
+    let whole = unsafe { builtin.addr(builtin.stack_addr(overall)) }
+    subscribe_wait(whole, request, limits.cancel_arm, cancel)
+    if limits.count != 0 {
+        let mut i: usize = 0
+        while i < count {
+            let arm = read_arm(arms, i)
+            if arm.kind == CANCEL_ARM && arm.resource != 0 {
+                subscribe_wait(registrations + i * size + cancellation_offset, request, i, arm.resource)
+            }
+            i += 1
+        }
+    }
+
+    let mut interrupted_arm = NO_ARM
+    let interruption = sync_interrupted(request + 8, unsafe { builtin.addr(builtin.stack_addr(interrupted_arm)) })
+    if interruption != PENDING {
+        let _completed = unsafe { keel_wait_op_try_complete(op, interruption, interrupted_arm, 0) }
+    } else {
+        let mut i: usize = 0
+        while i < count {
+            let waiter = registrations + i * size
+            register_arm(waiter, read_arm(arms, i), i, waiter + transfer_offset, op)
+            i += 1
+        }
+    }
+
+    let outcome = unsafe { keel_wait_op_park(op, limits.deadline) }
+    let mut i: usize = 0
+    while i < count {
+        let waiter = registrations + i * size
+        if read[usize](waiter + WAITER_SOURCE) != 0 { unregister(waiter) }
+        unsubscribe_wait(waiter + cancellation_offset)
+        i += 1
+    }
+    unsubscribe_wait(whole)
+    let op_arm = read[usize](op + OP_WINNER)
+    let winner = if op_arm != NO_ARM { op_arm }
+        else if outcome == TIMED_OUT { limits.deadline_arm }
+        else if outcome == CANCELED { limits.cancel_arm }
+        else { NO_ARM }
+    unsafe { keel_wait_op_destroy(op) }
+    if pin { unsafe { keel_coro_unpin_freeze() } }
+    set_winner(out, winner)
+    return outcome
+}
+
 pub fn select_wait(arms: usize, count: usize, cancel: *mut void, deadline: i64, winner: usize) -> i32 {
     set_winner(winner, NO_ARM)
     let ordered = count != 0 && read_arm(arms, 0).kind == ORDERED_SENTINEL
     let origin = if ordered { builtin.bitcast[i64](read_arm(arms, 0).resource) } else { 0 }
     let resources = if ordered { arm_at(arms, 1) } else { arms }
     let length = if ordered { count - 1 } else { count }
-    let plan: Plan = |array: usize, n: usize, start: i64, end: i64, state: *mut Limits, out: usize, ordered: bool| {
-        let limits = plan_limits(array, n, unsafe { *state }, end, ordered)
-        unsafe { *state = limits }
-        if ordered { return ordered_probe(array, n, start, end, limits, out) }
-        return random_probe(array, n, builtin.addr(state), out)
+    let size = sizeof[SelectRegistration]() as usize
+    if length > MAX_REGISTRATION_BYTES / size { return WAIT_CLOSED }
+    let cancel_address = builtin.addr(cancel)
+    let mut limits = plan_limits(resources, length, wait_limits(cancel_address, deadline), deadline, ordered)
+    let mut chosen = NO_ARM
+    let out = unsafe { builtin.addr(builtin.stack_addr(chosen)) }
+    let initial = if ordered { ordered_probe(resources, length, origin, deadline, limits, out) }
+        else { random_probe(resources, length, unsafe { builtin.addr(builtin.stack_addr(limits)) }, out) }
+    if initial != PENDING {
+        set_winner(winner, chosen)
+        return initial
     }
-    return unsafe { keel_sync_select_park(resources, length, cancel, deadline, winner, ordered, origin, plan) }
+
+    let empty = SelectRegistration { waiter: empty_waiter(), transfer: channel_transfer(0, 0, false, false),
+        cancellation: WaitCancellation { request: 0, arm: 0, subscription: [0; 7] } }
+    let mut stack: [8]SelectRegistration = [empty; 8]
+    let dynamic = length > LOCAL_ARMS
+    let registrations = if dynamic { unsafe { calloc(length, size) } }
+        else { unsafe { builtin.addr(builtin.stack_addr(stack)) } }
+    if registrations == 0 { return WAIT_CLOSED }
+    let outcome = select_park(resources, length, limits, cancel_address, registrations, winner)
+    if dynamic { unsafe { free(registrations) } }
+    return outcome
 }
