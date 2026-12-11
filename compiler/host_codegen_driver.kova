@@ -15,7 +15,7 @@ import std.bytes.{Bytes}
 import std.collections.{Vec, HashMap}
 import std.mem.{malloc, free}
 import std.process.{Cmd, CmdOutput, env_get}
-import std.text.{find_byte_offset, starts_with, ends_with}
+import std.text.{contains, find_byte_offset, starts_with, ends_with}
 
 const HCD_FILE_LIMIT: i64 = 536870912
 const HCD_WASM_TARGET: String = "wasm32-unknown-unknown"
@@ -538,6 +538,7 @@ const HCD_COUNTERS: [18]String = [
 struct HcdBenchOptions {
     input: String, opt: i64, iterations: u64, warmup: u64,
     baseline: String, pmu: bool, json: bool, metric: String,
+    libraries: Vec[String], system_libs: bool, filter: String,
 }
 
 struct HcdBenchCounter {
@@ -631,9 +632,10 @@ fn hcd_bench_status(output: CmdOutput) -> i64 {
 
 fn hcd_bench_execute(opts: HcdBenchOptions, result: Vec[HcdBenchResult]) -> Result[void, String] {
     let fixture = hps_real(opts.input)
-    if fixture == "" || !hps_regular(fixture) { return Err("benchmark fixture must be a source file") }
+    if fixture == "" { return Err("benchmark fixture must be a source file or package") }
     let mut report = result.index_get(0)
-    report.digest = try hcd_file_digest(fixture)
+    report.digest = if hps_regular(fixture) { try hcd_file_digest(fixture) }
+        else { try hpb_dependency_digest(fixture, false) }
     let _stored = result.set(0, report)
 
     let scratch = hcd_scratch_dir("keel-bench-")
@@ -646,9 +648,12 @@ fn hcd_bench_execute(opts: HcdBenchOptions, result: Vec[HcdBenchResult]) -> Resu
     defer driver_env_restore(saved)
     try hcd_bench_env(saved, "KEEL_BENCH_COUNTERS_OUT", None)
     try hcd_bench_env(saved, "KEEL_BENCH_PMU", None)
+    try hcd_bench_env(saved, "KEEL_BENCH_FILTER", if opts.filter == "" { None } else { Some(opts.filter) })
     try hcd_bench_env(saved, "KEEL_BENCH_BUILD", Some("1"))
     let mut compile = Cmd.new(compiler) catch { return Err("cannot resolve benchmark compiler") }
     compile = compile.arg("build").arg(fixture).arg(report.optimization).arg("-o").arg(program)
+    if opts.system_libs { compile = compile.arg("--system-libs") }
+    for library in opts.libraries { compile = compile.arg("--link-lib=" + library) }
     if host_os() == "linux" { compile = compile.arg("--link-lib=--build-id") }
     let compiled = compile.output() catch { return Err("benchmark compilation failed") }
     defer compiled.destroy()
@@ -880,9 +885,12 @@ fn hcd_help(arg: String) -> bool { return arg == "--help" || arg == "-h" }
 fn hcd_positional(arg: String) -> bool { return arg != "" && !starts_with(arg, "-") }
 
 fn hcd_bench_cli(args: Vec[String], profile: bool) -> i64 {
+    let libraries = Vec[String].new()
+    defer libraries.destroy()
     let mut opts = HcdBenchOptions {
         input: "", opt: 3, iterations: if profile { 1 } else { 10 }, warmup: if profile { 0 } else { 1 },
         baseline: "", pmu: false, json: false, metric: "evacuate_bytes",
+        libraries: libraries, system_libs: false, filter: "",
     }
     let usage = if profile { HCD_PROFILE_USAGE } else { HCD_BENCH_USAGE }
     let mut i = 2
@@ -891,6 +899,16 @@ fn hcd_bench_cli(args: Vec[String], profile: bool) -> i64 {
         i += 1
         if hcd_help(arg) { return hcd_usage(usage, true) }
         if arg == "--json" { opts.json = true }
+        else if arg == "--system-libs" { opts.system_libs = true }
+        else if arg == "--link-lib" || starts_with(arg, "--link-lib=") ||
+            arg == "--filter" || starts_with(arg, "--filter=") {
+            let option = hcd_cli_option(args, i - 1)
+            i += option.consumed - 1
+            if option.value == "" || contains(option.value, "\n") || contains(option.value, "\r") {
+                return hcd_usage("invalid value for " + option.name, false)
+            }
+            if option.name == "--link-lib" { libraries.push(option.value) } else { opts.filter = option.value }
+        }
         else if let Some(level) = build_opt_flag(arg) { opts.opt = level }
         else if profile && arg == "--metric" && hcd_positional(args.get(i) ?? { "" }) {
             opts.metric = args.index_get(i); i += 1

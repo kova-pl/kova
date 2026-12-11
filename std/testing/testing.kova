@@ -4,6 +4,7 @@ package std.testing
 
 import std.collections.{Vec}
 import std.fmt.{fmt_i64, fmt_u64}
+import std.process.{env_get}
 import std.rand.{Rng}
 import std.task.{monotonic_now_ns}
 import std.text.{contains, starts_with}
@@ -347,8 +348,12 @@ pub fn black_box_i64(value: i64) -> i64 {
     return unsafe { keel_black_box_i64(value) }
 }
 
-pub fn bench (name: String, iterations: i64, work: fn() -> void) -> BenchResult {
-    let count = if iterations < 0 { 0 } else { iterations }
+fn bench_selected(name: String) -> bool {
+    let filter = env_get("KEEL_BENCH_FILTER") ?? { "" }
+    return filter == "" || contains(name, filter)
+}
+
+fn bench_measure(name: String, count: i64, work: fn() -> void) -> BenchResult {
     let start = monotonic_now_ns()
     bench_batch(count, work)
     let mut elapsed = monotonic_now_ns() - start
@@ -362,6 +367,12 @@ pub fn bench (name: String, iterations: i64, work: fn() -> void) -> BenchResult 
         total_ns: elapsed,
         ns_per_op: per_op,
     }
+}
+
+/// Run a named batch. A batch excluded by the CLI filter reports zero iterations.
+pub fn bench (name: String, iterations: i64, work: fn() -> void) -> BenchResult {
+    if !bench_selected(name) { return BenchResult { name: name, iterations: 0, total_ns: 0, ns_per_op: 0 } }
+    return bench_measure(name, if iterations < 0 { 0 } else { iterations }, work)
 }
 
 pub struct BenchMeasurement {
@@ -386,13 +397,17 @@ impl BenchMeasurement {
 /// Only the final batch contributes to the returned timing. Use bench for an exact call count.
 pub fn bench_adaptive(name: String, min_iterations: i64, warmup: i64,
     bytes_per_op: u64, work: fn() -> void) -> BenchMeasurement {
+    if !bench_selected(name) {
+        let skipped = BenchResult { name: name, iterations: 0, total_ns: 0, ns_per_op: 0 }
+        return BenchMeasurement { timing: skipped, bytes_per_op: bytes_per_op }
+    }
     let batch_limit = 16777216
     bench_batch(warmup, work)
     let mut count = if min_iterations < 1 { 1 } else { min_iterations }
-    let mut timing = bench(name, count, work)
+    let mut timing = bench_measure(name, count, work)
     while timing.total_ns < 1000000 && count < batch_limit {
         count = if count > batch_limit / 2 { batch_limit } else { count * 2 }
-        timing = bench(name, count, work)
+        timing = bench_measure(name, count, work)
     }
     return BenchMeasurement { timing: timing, bytes_per_op: bytes_per_op }
 }
