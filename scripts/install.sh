@@ -431,7 +431,7 @@ for directory in bin lib include core std x index; do
     esac
 done
 
-for directory in bin lib include core std x; do
+for directory in bin lib include core std x index; do
     staged="$transaction/new/$directory"
     [ -d "$staged" ] || continue
     destination="$prefix/$directory"

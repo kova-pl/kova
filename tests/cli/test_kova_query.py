@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import statistics
 import subprocess
@@ -34,7 +35,10 @@ class QueryIndexTests(unittest.TestCase):
         scripts = ROOT / "scripts"
         self.assertIn('cp -R "$build/index" "$package/index"', (scripts / "package_release.sh").read_text())
         self.assertIn("Join-Path $build 'index'", (scripts / "package_release.ps1").read_text())
-        self.assertIn('for directory in bin lib include core std x index; do', (scripts / "install.sh").read_text())
+        install_loops = re.findall(r"for directory in ([^;]+); do", (scripts / "install.sh").read_text())
+        self.assertEqual(len(install_loops), 2, install_loops)
+        for directories in install_loops:
+            self.assertIn("index", directories.split())
         self.assertIn("'core', 'std', 'x', 'index'", (scripts / "install.ps1").read_text())
 
     def test_surface_filter_handles_attributes_ffi_and_private_owners(self):
