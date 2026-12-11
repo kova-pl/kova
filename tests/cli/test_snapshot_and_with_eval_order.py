@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
@@ -98,10 +99,18 @@ fn main() {}
 import std.mem.{ArenaMgr}
 import std.collections.{Vec}
 import std.err.{AnyError}
+fn join(a: String, b: String) -> String { return a + b }
 fn main() {
     let arena = ArenaMgr.create(4096)
     defer arena.destroy()
-    with (mem: arena, budget: { let errors = Vec[AnyError].new(); 42 }) {
+    let before = arena.used()
+    with (mem: arena, budget: {
+        let errors = Vec[AnyError].new()
+        let text = join("abcdefghijklmnopqrst", "uvwxyz")
+        assert(text.len == 26)
+        42
+    }) {
+        assert_eq(arena.used(), before)
         let _value = context.budget
     }
 }
@@ -110,7 +119,18 @@ fn main() {
         kir = self.directory / "out.kir"
         self.ok("build", source, "-o", self.directory / "app", f"--emit-kir={kir}")
         text = kir.read_text(encoding="utf-8")
-        self.assertLess(text.index("Vec"), text.index("(mem ("))
+        main = re.search(r"(?m)^FN main\b[^\n]*\n(.*?)^ENDFN\s*$", text, re.DOTALL)
+        self.assertIsNotNone(main, "main function missing from emitted KIR")
+        body = main.group(1)
+        constructor = re.search(r"\(call \$impl\.Vec\.new\$[^\s()]+", body)
+        binding = re.search(r"\(with_expr\s+\S+\s+\(mem\s+\(", body)
+        self.assertIsNotNone(constructor, body)
+        self.assertIsNotNone(binding, body)
+        self.assertLess(constructor.start(), binding.start(), body)
+        self.assertLess(body.index("(call join "), binding.start(), body)
+        result = subprocess.run([str(self.directory / "app")], cwd=self.directory,
+                                text=True, capture_output=True, timeout=180)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
         source = self.source('''package snapshot_order
 import std.mem.{ArenaMgr}
@@ -124,6 +144,48 @@ fn main() {
         result = self.invoke("check", "--format=json", source)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("E0907", [d["code"] for d in json.loads(result.stdout)["diagnostics"]])
+
+    def test_nested_blocks_and_explicit_manager_switches_at_runtime(self):
+        source = self.source('''package snapshot_order
+import std.mem.{ArenaMgr}
+fn join(a: String, b: String) -> String { return a + b }
+fn main() {
+    let outer = ArenaMgr.create(65536)
+    defer outer.destroy()
+    let inner = ArenaMgr.create(65536)
+    defer inner.destroy()
+    with (mem: outer) {
+        let before = outer.used()
+        let value = { let slice: []mut i64 = [1, 2]; slice[0] }
+        assert_eq(value, 1)
+        assert(outer.used() > before)
+        let outer_before = outer.used()
+        let inner_before = inner.used()
+        let copied = with (mem: inner) {
+            let none_before = inner.used()
+            let value = { let slice: []mut i64 = [3, 4]; slice[0] }
+            assert_eq(value, 3)
+            assert(inner.used() > none_before)
+            inner.evacuate(join("abcdefghijklmnopqrst", "uvwxyz"))
+        }
+        assert(inner.used() > inner_before)
+        assert(outer.used() > outer_before)
+        assert(copied == "abcdefghijklmnopqrstuvwxyz")
+        let empty_before = outer.used()
+        let empty: []mut i64 = []
+        assert_eq(empty.len, 0)
+        assert_eq(outer.used(), empty_before)
+        let nonempty: []mut i64 = [7]
+        assert_eq(nonempty[0], 7)
+        assert(outer.used() > empty_before)
+    }
+}
+''')
+        app = self.directory / "app"
+        self.ok("build", source, "-o", app)
+        result = subprocess.run([str(app)], cwd=self.directory, text=True,
+                                capture_output=True, timeout=180)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
 if __name__ == "__main__":
