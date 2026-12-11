@@ -1,5 +1,6 @@
 """Declaration-time PIR, dependency cycles, and the comptime sandbox."""
 
+import json
 import subprocess
 import unittest
 
@@ -67,6 +68,42 @@ fn main() -> i64 {
         (self.directory / "repeated.comptime").unlink()
         source.unlink()
         self.command(self.compiler, "run", app)
+
+    def test_mutable_reassignment_preserves_cached_constants(self):
+        source = self.source("cached_constants", """\
+package cached_constants
+pub struct Box { value: i64 }
+pub const BASE: [1]i64 = [1]
+pub const BOX: Box = Box { value: 3 }
+comptime fn modify() -> i64 {
+    let mut x = BASE
+    x = BASE
+    x[0] = 2
+    let mut box = BOX
+    box = BOX
+    box.value = 4
+    return x[0] + box.value
+}
+pub const MODIFIED = modify()
+fn main() -> i64 {
+    assert_eq(MODIFIED, 6)
+    assert_eq(BASE[0], 1)
+    assert_eq(BOX.value, 3)
+    return 0
+}
+""")
+        baseline = self.source("baseline", """\
+package cached_constants
+pub struct Box { value: i64 }
+pub const BASE: [1]i64 = [1]
+pub const BOX: Box = Box { value: 3 }
+""")
+        original, _ = self.emit_metadata(baseline, baseline.with_suffix(".bmeta"))
+        emitted, _ = self.emit_metadata(source, source.with_suffix(".bmeta"))
+        constants = {entry["name"]: entry for entry in json.loads(emitted)["consts"]}
+        for entry in json.loads(original)["consts"]:
+            self.assertEqual(constants[entry["name"]], entry)
+        self.command(self.compiler, "run", source)
 
     def test_dependency_cycles(self):
         cases = [
