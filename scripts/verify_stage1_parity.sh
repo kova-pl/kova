@@ -988,7 +988,7 @@ verify_stage1_v02() {
     verify_stage1_v02_case run wb56_pos_comptime_crc_table.kova
     verify_stage1_v02_case run wb56_pos_comptime_composites.kova
     verify_stage1_v02_case check wb56_neg_comptime_unique.kova E0811
-    verify_stage1_v02_case check wb56_neg_comptime_view.kova E0936
+    verify_stage1_v02_case check wb56_neg_comptime_view.kova E0920
     verify_stage1_v02_case check wb56_neg_comptime_new.kova E0812
     verify_stage1_v02_case check wb56_neg_comptime_ref.kova E0812
     verify_stage1_v02_case check wb56_neg_comptime_quota.kova E0813
