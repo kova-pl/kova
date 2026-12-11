@@ -1,0 +1,88 @@
+#!/usr/bin/env python3
+"""Produce a deterministic matrix of pinned nightly build targets."""
+import argparse
+from datetime import datetime, timezone
+import json
+import re
+import sys
+
+BRANCH = re.compile(r"dev/([0-9]+\.[0-9]+\.[0-9]+)\Z")
+BASE = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+\Z")
+SHA = re.compile(r"[0-9a-f]{40}\Z")
+
+
+def stamp_value(stamp):
+    if not re.fullmatch(r"[0-9]{8}(?:[0-9]{4})?", stamp):
+        raise ValueError("nightly date_stamp must use YYYYMMDDHHMM or YYYYMMDD")
+    if not 1900 <= int(stamp[:4]) <= 2099:
+        raise ValueError("nightly date_stamp year must be between 1900 and 2099")
+    try:
+        datetime.strptime(stamp, "%Y%m%d%H%M" if len(stamp) == 12 else "%Y%m%d")
+    except ValueError as error:
+        raise ValueError("nightly date_stamp is not a valid UTC calendar date and time") from error
+    return stamp
+
+
+def matrix(branches, main_sha, main_epoch, base, stamp, now, hours, include=True, target=""):
+    stamp_value(stamp)
+    if not BASE.fullmatch(base) or not SHA.fullmatch(main_sha) or main_epoch < 0:
+        raise ValueError("invalid main version, commit, or epoch")
+    if hours <= 0:
+        raise ValueError("lookback_hours must be positive")
+    if target and target != "main" and not BRANCH.fullmatch(target):
+        raise ValueError("target_branch must be main or dev/X.Y.Z")
+    def make(branch, sha, epoch, version_base, prefix):
+        version = f"{version_base}-nightly.{stamp}"
+        rolling = "nightly" if branch == "main" else f"nightly-{prefix}"
+        return dict(branch=branch, source_commit=sha, source_date_epoch=str(epoch),
+                    base_version=version_base, date_stamp=stamp, version=version,
+                    semver_tag=version, dated_tag=f"{rolling}-{stamp}",
+                    rolling_tag=rolling, artifact_prefix=prefix)
+    result = []
+    if not target or target == "main":
+        result.append(make("main", main_sha, main_epoch, base, "main"))
+    seen = set()
+    for item in sorted(branches, key=lambda b: b["name"]):
+        name = item["name"]
+        match = BRANCH.fullmatch(name)
+        if not match or not include or (target and target != name):
+            continue
+        if name in seen:
+            raise ValueError(f"duplicate branch: {name}")
+        seen.add(name)
+        sha = item["sha"]
+        epoch = int(datetime.fromisoformat(item["committer_date"].replace("Z", "+00:00")).timestamp())
+        if not SHA.fullmatch(sha):
+            raise ValueError(f"invalid commit for {name}")
+        if now - hours * 3600 <= epoch <= now + 300:
+            result.append(make(name, sha, epoch, "v" + match[1], "dev-" + match[1]))
+    if target and not result:
+        raise ValueError(f"target branch is missing or inactive: {target}")
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--branches-json", required=True)
+    parser.add_argument("--main-sha", required=True)
+    parser.add_argument("--main-epoch", required=True, type=int)
+    parser.add_argument("--base-version", default="v0.4.5")
+    parser.add_argument("--date-stamp", default=datetime.now(timezone.utc).strftime("%Y%m%d%H%M"))
+    parser.add_argument("--now-epoch", type=int, default=int(datetime.now(timezone.utc).timestamp()))
+    parser.add_argument("--lookback-hours", type=int, default=24)
+    parser.add_argument("--include-dev-branches", choices=("true", "false"), default="true")
+    parser.add_argument("--target-branch", default="")
+    args = parser.parse_args()
+    try:
+        with open(args.branches_json, encoding="utf-8") as stream:
+            branches = json.load(stream)
+        print(json.dumps(matrix(branches, args.main_sha, args.main_epoch, args.base_version,
+                                args.date_stamp, args.now_epoch, args.lookback_hours,
+                                args.include_dev_branches == "true", args.target_branch),
+                         separators=(",", ":")))
+    except (ValueError, KeyError, TypeError, OSError) as error:
+        parser.exit(2, f"error: {error}\n")
+
+
+if __name__ == "__main__":
+    main()
