@@ -1,16 +1,15 @@
 package stage1.pir.lkp_to_pir
 
 import stage1.llvm_kir_parse.{
-    LkpFunc, LkpInst, LkpLocation, LkpModule, LkpOperand, LkpPattern, lkp_display_type,
+    LkpField, LkpFunc, LkpInst, LkpLocation, LkpModule, LkpOperand, LkpPattern, LkpSignature,
 }
 import std.bytes.{Bytes}
 import std.collections.{HashMap, Vec}
-import std.fmt.{fmt_i64}
 import std.text.{byte_at, byte_len, byte_slice}
 import pir_model
 import pir_grammar
-import pir_bytes.{pir_append_range, pir_append_word}
-import pir_hash.{pir_check_body_budget, pir_hash_validated_body}
+import pir_bytes.{pir_append_digest, pir_append_word, pir_blake3}
+import pir_hash.{PIR_MAX_HASH_BYTES, pir_check_body_budget, pir_hash_validated_body}
 import pir_validate.{pir_validate}
 
 // Private producer profile carried by ordinary KPIR v1 records. Structured
@@ -64,11 +63,11 @@ fn lkpp_type_id(id: i64) -> Result[u32, PirError] {
     return lkpp_id32(id + LKP_PIR_TYPE_BASE)
 }
 
-fn lkpp_append_text(pools: PirPools, text: String) -> Result[void, PirError] {
+fn lkpp_append_text(out: Bytes, text: String) -> Result[void, PirError] {
     let len = byte_len(text)
-    pools.content.reserve(len) catch { return Err(PirError.OutOfMemory) }
+    out.reserve(len) catch { return Err(PirError.OutOfMemory) }
     for i in 0..len {
-        pools.content.push_byte(builtin.truncate[u8](byte_at(text, i))) catch {
+        out.push_byte(builtin.truncate[u8](byte_at(text, i))) catch {
             return Err(PirError.OutOfMemory)
         }
     }
@@ -85,7 +84,7 @@ fn lkpp_operand(pools: PirPools, kind: u32, ty: u32, start: i64) -> Result[u32, 
 
 fn lkpp_text_operand(pools: PirPools, kind: u32, ty: u32, text: String) -> Result[u32, PirError] {
     let start = pools.content.len()
-    try lkpp_append_text(pools, text)
+    try lkpp_append_text(pools.content, text)
     return lkpp_operand(pools, kind, ty, start)
 }
 
@@ -115,50 +114,92 @@ fn lkpp_ordinal(pools: PirPools, index: i64) -> Result[u32, PirError] {
     return lkpp_number(pools, builtin.truncate[u32](LKP_PIR_INDEX), builtin.bitcast[u64](index), 8)
 }
 
-fn lkpp_type_name(module: LkpModule, id: i64) -> String {
-    if id < 0 { return "-" }
-    let ty = module.types.index_get(id)
-    return ty.kind + ":" + lkp_display_type(module, id, true)
+fn lkpp_identity_budget(out: Bytes, extra: i64) -> Result[void, PirError] {
+    if extra > PIR_MAX_HASH_BYTES - out.len() { return Err(PirError.TooLarge) }
+    return Ok(void)
 }
 
-fn lkpp_layout_ref(module: LkpModule, id: i64, depth: i64, mut active: Vec[bool]) -> String {
-    if id < 0 { return "-" }
-    let name = lkpp_type_name(module, id)
-    if depth >= 64 || active.index_get(id) { return name }
-    let ty = module.types.index_get(id)
-    active.index_set(id, true)
-    defer active.index_set(id, false)
-    let mut key = name + "@" + ty.package_fingerprint + ":" + ty.repr + ":" +
-        fmt_i64(ty.alignment) + ":" + fmt_i64(ty.tag_bits)
-    key = key + "[" + lkpp_layout_ref(module, ty.first, depth + 1, active) + "," +
-        lkpp_layout_ref(module, ty.second, depth + 1, active) + "," +
-        lkpp_layout_ref(module, ty.array_element, depth + 1, active)
-    for member in ty.members { key = key + "," + lkpp_layout_ref(module, member, depth + 1, active) }
-    for field in ty.fields {
-        key = key + "," + field.name + ":" + fmt_i64(field.alignment) + ":" +
-            lkpp_layout_ref(module, field.type_id, depth + 1, active)
-    }
-    for case_sig in ty.cases {
-        key = key + "," + case_sig.name + "("
-        for param in case_sig.params { key = key + lkpp_layout_ref(module, param.type_id, depth + 1, active) + "," }
-        key = key + ")"
-    }
-    return key + "]"
+fn lkpp_identity_word(out: Bytes, value: u64) -> Result[void, PirError] {
+    try lkpp_identity_budget(out, 8)
+    return pir_append_word(out, value, 8)
 }
 
-fn lkpp_signature(builder: LkpPirBuilder, f: LkpFunc) -> Result[u32, PirError] {
-    let pools = builder.pools
-    let start = pools.content.len()
-    try lkpp_append_text(pools, if f.signature.runtime { "runtime(" } else { "fn(" })
-    for param in f.signature.params {
-        let ty = pools.operands.index_get(builtin.to[i64](try lkpp_type_id(param.type_id)))
-        try pir_append_range(pools.content, pools.content, builtin.to[i64](ty.lo), builtin.to[i64](ty.hi))
-        try lkpp_append_text(pools, ",")
+fn lkpp_identity_int(out: Bytes, value: i64) -> Result[void, PirError] {
+    return lkpp_identity_word(out, builtin.bitcast[u64](value))
+}
+
+fn lkpp_identity_text(out: Bytes, text: String) -> Result[void, PirError] {
+    let len = byte_len(text)
+    try lkpp_identity_int(out, len)
+    try lkpp_identity_budget(out, len)
+    return lkpp_append_text(out, text)
+}
+
+fn lkpp_identity_fields(out: Bytes, fields: Vec[LkpField]) -> Result[void, PirError] {
+    try lkpp_identity_int(out, fields.len())
+    for field in fields {
+        try lkpp_identity_text(out, field.name)
+        try lkpp_identity_int(out, field.type_id)
+        try lkpp_identity_int(out, field.alignment)
     }
-    try lkpp_append_text(pools, ")->")
-    let ret = pools.operands.index_get(builtin.to[i64](try lkpp_type_id(f.signature.result)))
-    try pir_append_range(pools.content, pools.content, builtin.to[i64](ret.lo), builtin.to[i64](ret.hi))
-    if f.borrow_mut_self { try lkpp_append_text(pools, ":borrow_mut_self") }
+    return Ok(void)
+}
+
+fn lkpp_identity_signature(out: Bytes, sig: LkpSignature) -> Result[void, PirError] {
+    try lkpp_identity_text(out, sig.name)
+    try lkpp_identity_int(out, sig.result)
+    try lkpp_identity_int(out, if sig.runtime { 1 } else { 0 })
+    return lkpp_identity_fields(out, sig.params)
+}
+
+// Encode each type once in ABI table order. Edges are indices, including
+// back edges through pointers. The graph digest makes transitive layout
+// changes visible in the fixed-size identity of every indexed type.
+fn lkpp_type_graph(module: LkpModule) -> Result[PirDigest, PirError] {
+    let out = Bytes.create() catch { return Err(PirError.OutOfMemory) }
+    defer out.destroy()
+    try lkpp_identity_text(out, "lkp.type-graph.v1")
+    try lkpp_identity_int(out, module.types.len())
+    for ty in module.types {
+        try lkpp_identity_text(out, ty.kind)
+        try lkpp_identity_text(out, ty.name)
+        try lkpp_identity_text(out, ty.package_fingerprint)
+        try lkpp_identity_text(out, ty.repr)
+        try lkpp_identity_int(out, ty.abi_slot)
+        try lkpp_identity_int(out, ty.alignment)
+        try lkpp_identity_int(out, ty.tag_bits)
+        try lkpp_identity_int(out, ty.first)
+        try lkpp_identity_int(out, ty.second)
+        try lkpp_identity_int(out, ty.array_element)
+        if let Some(len) = ty.array_length {
+            try lkpp_identity_int(out, 1)
+            try lkpp_identity_word(out, len)
+        } else {
+            try lkpp_identity_int(out, 0)
+        }
+        try lkpp_identity_int(out, ty.members.len())
+        for member in ty.members { try lkpp_identity_int(out, member) }
+        try lkpp_identity_fields(out, ty.fields)
+        try lkpp_identity_int(out, ty.cases.len())
+        for case_sig in ty.cases { try lkpp_identity_signature(out, case_sig) }
+    }
+    return pir_blake3(out)
+}
+
+fn lkpp_identity_digest(out: Bytes, digest: PirDigest) -> Result[void, PirError] {
+    try lkpp_identity_budget(out, 32)
+    return pir_append_digest(out, digest)
+}
+
+fn lkpp_signature(pools: PirPools, f: LkpFunc, graph: PirDigest) -> Result[u32, PirError] {
+    let out = pools.content
+    let start = out.len()
+    try lkpp_identity_digest(out, graph)
+    try lkpp_identity_signature(out, f.signature)
+    try lkpp_identity_int(out, if f.borrow_mut_self { 1 } else { 0 })
+    try lkpp_identity_int(out, if f.is_extern { 1 } else { 0 })
+    try lkpp_identity_int(out, if f.is_imported { 1 } else { 0 })
+    try lkpp_identity_text(out, f.export_symbol)
     return lkpp_operand(pools, PIR_TYPE, PIR_NONE, start)
 }
 
@@ -189,7 +230,7 @@ fn lkpp_span(body: LkpPirBody, location: LkpLocation) -> Result[u32, PirError] {
             if pools.files.len() >= 65536 { return Err(PirError.TooLarge) }
             let next = builtin.truncate[u16](pools.files.len())
             let start = try lkpp_id32(pools.content.len())
-            try lkpp_append_text(pools, path)
+            try lkpp_append_text(pools.content, path)
             try lkpp_push(pools.files, PirFile { start: start, len: try lkpp_id32(pools.content.len() - builtin.to[i64](start)) })
             let _stored = builder.files.insert(path, next)
             next
@@ -283,7 +324,7 @@ fn lkpp_lower_operand(body: LkpPirBody, op: LkpOperand) -> Result[u32, PirError]
     if op.kind == "binding" {
         let start = pools.content.len()
         try pir_append_word(pools.content, builtin.bitcast[u64](op.index), 8)
-        try lkpp_append_text(pools, op.text)
+        try lkpp_append_text(pools.content, op.text)
         return lkpp_operand(pools, PIR_LITERAL, builtin.truncate[u32](LKP_PIR_BINDING), start)
     }
     if op.kind == "string" {
@@ -299,7 +340,7 @@ fn lkpp_lower_operand(body: LkpPirBody, op: LkpOperand) -> Result[u32, PirError]
     try pir_append_word(pools.content, flags, 1)
     try pir_append_word(pools.content, op.integer_bits ?? 0, 8)
     try pir_append_word(pools.content, try lkpp_float_bits(op.float_value ?? 0.0, false), 8)
-    try lkpp_append_text(pools, op.text)
+    try lkpp_append_text(pools.content, op.text)
     return lkpp_operand(pools, PIR_LITERAL, builtin.truncate[u32](LKP_PIR_NUMERIC_WORD), start)
 }
 
@@ -542,14 +583,15 @@ fn lkpp_lower(builder: LkpPirBuilder) -> Result[void, PirError] {
     let profile = ["lkp.intrinsic", "lkp.index", "lkp.word", "lkp.string", "lkp.type-ref",
         "lkp.block-ref", "lkp.binding", "lkp.numeric-word", "lkp.expr-ref"]
     for name in profile { let _stored = try lkpp_text_operand(pools, PIR_TYPE, PIR_NONE, name) }
-    let active = Vec[bool].new()
-    defer active.destroy()
-    for _ in builder.module.types { try lkpp_push(active, false) }
+    let graph = try lkpp_type_graph(builder.module)
     for i in 0..builder.module.types.len() {
-        let _stored = try lkpp_text_operand(pools, PIR_TYPE, PIR_NONE, lkpp_layout_ref(builder.module, i, 0, active))
+        let start = pools.content.len()
+        try lkpp_identity_digest(pools.content, graph)
+        try lkpp_identity_int(pools.content, i)
+        let _stored = try lkpp_operand(pools, PIR_TYPE, PIR_NONE, start)
     }
     for f in builder.module.functions {
-        let sig = try lkpp_signature(builder, f)
+        let sig = try lkpp_signature(pools, f, graph)
         let _stored = builder.signatures.insert(f.signature.name, sig)
     }
     for f in builder.module.functions {

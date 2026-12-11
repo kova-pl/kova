@@ -335,6 +335,22 @@ class DirectPirDifferential(CompilerTest):
         # movabs into rax of the String ABI's flags and byte length.
         self.assertIn(b"\x48\xb8" + struct.pack("<II", len(literal), 0x40000000), pir)
 
+    def test_shared_pointer_struct_diamond_has_bounded_identities(self):
+        source = self.directory / "slice.kir"
+        env = dict(self.env, KOVA_PIR_DIFF_ACTION="kpir")
+        kpir = self.directory / "slice.kpir"
+        self.command(self.binary, env=env)
+        baseline_size = kpir.stat().st_size
+        declarations = ["STRUCT Diamond0 value:i64"]
+        for i in range(1, 33):
+            pointer = f"ptr:struct:Diamond{i - 1}"
+            declarations.append(f"STRUCT Diamond{i} left:{pointer} right:{pointer}")
+        source.write_text(KIR.replace("KIR 2\n", "KIR 2\n" + "\n".join(declarations) + "\n", 1))
+        self.addCleanup(source.write_text, KIR)
+        self.command(self.binary, env=env)
+        self.assertLess(kpir.stat().st_size - baseline_size, 8192)
+        self.assertEqual(self.direct("pir").read_bytes(), self.direct("lkp").read_bytes())
+
     def test_llvm_elf_and_macho_reference_structure(self):
         for target in (LINUX, MACOS):
             with self.subTest(target=target):
