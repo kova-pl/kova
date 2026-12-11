@@ -16,6 +16,8 @@ import time
 MIN_FREE = float(os.getenv('KOVA_BUILD_MIN_FREE_PCT', '38'))
 BUDGET = float(os.getenv('KOVA_BUILD_BUDGET_GB', '32')) * 1024**3
 ESTIMATE = float(os.getenv('KOVA_BUILD_EST_GB', '10')) * 1024**3
+MAX_SWAP = float(os.getenv('KOVA_BUILD_MAX_SWAP_GB', '6.0')) * 1024**3
+MAX_COMP = float(os.getenv('KOVA_BUILD_MAX_COMP_GB', '12.0')) * 1024**3
 STAGGER = float(os.getenv('KOVA_BUILD_STAGGER_SEC', '2'))
 HEAVY = re.compile(r'(^|[/\\\s])(kova(?:-seed(?:-boot)?)?|__internal_llvm_worker|clang(?:\+\+)?(?:-\d+)?|(?:ld\.)?lld)(?:[\s.]|$)')
 
@@ -60,6 +62,60 @@ def heavy_rss():
     return total
 
 
+def parse_size(value):
+    match = re.fullmatch(r'\s*(\d+(?:\.\d+)?)\s*([KMGT]?)(?:i?B)?\s*', value, re.I)
+    if not match:
+        raise ValueError(f'invalid memory size: {value!r}')
+    return float(match.group(1)) * 1024 ** (' KMGT'.index(match.group(2).upper()))
+
+
+def parse_swap_usage(output):
+    match = re.search(r'\bused\s*=\s*(\d+(?:\.\d+)?\s*[KMGT]?(?:i?B)?)', output, re.I)
+    if not match:
+        raise ValueError('sysctl did not report swap used')
+    return parse_size(match.group(1))
+
+
+def parse_top(output):
+    match = re.search(r'\b(\d+(?:\.\d+)?\s*[KMGT]?(?:i?B)?)\s+compressor\b', output, re.I)
+    if not match:
+        raise ValueError('top did not report compressor memory')
+    compressor = parse_size(match.group(1))
+    processes = {}
+    in_table = False
+    for line in output.splitlines():
+        if re.match(r'^\s*PID\s+MEM\s*$', line):
+            in_table = True
+            continue
+        if in_table:
+            parts = line.split()
+            if len(parts) >= 2 and parts[0].isdigit():
+                processes[int(parts[0])] = parse_size(parts[1].rstrip('+-'))
+    if not in_table:
+        raise ValueError('top did not report PID and MEM columns')
+    return compressor, processes
+
+
+def macos_memory():
+    swap = parse_swap_usage(subprocess.check_output(['sysctl', 'vm.swapusage'], text=True))
+    compressor, footprints = parse_top(subprocess.check_output(
+        ['top', '-l', '1', '-s', '0', '-o', 'mem', '-n', '40', '-stats', 'pid,mem'], text=True))
+    lines = subprocess.check_output(['ps', '-A', '-o', 'pid=', '-o', 'rss=', '-o', 'comm='], text=True).splitlines()
+    used = 0
+    count = 0
+    for line in lines:
+        parts = line.strip().split(None, 2)
+        if len(parts) == 3 and HEAVY.search(parts[2]):
+            used += max(footprints.get(int(parts[0]), 0), int(parts[1]) * 1024, 4 * 1024**3)
+            count += 1
+    return swap, compressor, used, count
+
+
+def macos_admit(free, swap, compressor, used, count):
+    return (free >= MIN_FREE and swap < MAX_SWAP and compressor < MAX_COMP
+            and (used + ESTIMATE <= BUDGET or count == 0))
+
+
 def lock(file):
     if os.name == 'nt':
         import msvcrt
@@ -88,7 +144,7 @@ def unlock(file):
 def main():
     if len(sys.argv) < 2:
         sys.exit(__doc__)
-    if not 0 <= MIN_FREE <= 100 or BUDGET <= 0 or ESTIMATE <= 0 or STAGGER < 0 or ESTIMATE > BUDGET:
+    if not 0 <= MIN_FREE <= 100 or BUDGET <= 0 or ESTIMATE <= 0 or STAGGER < 0 or ESTIMATE > BUDGET or MAX_SWAP <= 0 or MAX_COMP <= 0:
         sys.exit('Invalid memory budget configuration')
     path = Path(tempfile.gettempdir()) / 'kova-build-memory-admission.lock'
     with path.open('a+b') as gate:
@@ -96,12 +152,20 @@ def main():
             lock(gate)
             try:
                 free = available_percent()
-                used = heavy_rss()
-                if free >= MIN_FREE and used + ESTIMATE <= BUDGET:
+                if sys.platform == 'darwin':
+                    swap, compressor, used, count = macos_memory()
+                    admitted = macos_admit(free, swap, compressor, used, count)
+                    detail = (f'{used / 1024**3:.1f} GiB compiler footprint, '
+                              f'{swap / 1024**3:.1f} GiB swap, {compressor / 1024**3:.1f} GiB compressor')
+                else:
+                    used = heavy_rss()
+                    admitted = free >= MIN_FREE and used + ESTIMATE <= BUDGET
+                    detail = f'{used / 1024**3:.1f} GiB compiler RSS'
+                if admitted:
                     child = subprocess.Popen(sys.argv[1:])
                     time.sleep(STAGGER)
                     break
-                print(f'build waiting: {free:.1f}% available, {used / 1024**3:.1f} GiB compiler RSS', file=sys.stderr, flush=True)
+                print(f'build waiting: {free:.1f}% available, {detail}', file=sys.stderr, flush=True)
             finally:
                 unlock(gate)
             time.sleep(max(2, STAGGER))

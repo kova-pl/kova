@@ -1,15 +1,56 @@
 """Configure-time bootstrap selection and atomic refresh integration tests."""
 import concurrent.futures
+import importlib.util
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 MODULE = ROOT / 'cmake/kova_local_bootstrap_cache.cmake'
 REFRESH = ROOT / 'scripts/update_bootstrap_cache.py'
+spec = importlib.util.spec_from_file_location('build_with_mem_budget', ROOT / 'scripts/build_with_mem_budget.py')
+memory_budget = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(memory_budget)
+
+
+class MacOSMemoryBudgetTests(unittest.TestCase):
+    def test_swap_and_top_sizes(self):
+        self.assertEqual(memory_budget.parse_swap_usage('vm.swapusage: total = 8.00G  used = 1536.00M  free = 6.50G'), 1.5 * 1024**3)
+        compressor, processes = memory_budget.parse_top('''PhysMem: 20G used (3G wired, 1.5G compressor), 12G unused.
+PID    MEM
+123    512M+
+456    4G
+789    100K-
+''')
+        self.assertEqual(compressor, 1.5 * 1024**3)
+        self.assertEqual(processes, {123: 512 * 1024**2, 456: 4 * 1024**3, 789: 100 * 1024})
+        with self.assertRaises(ValueError):
+            memory_budget.parse_swap_usage('vm.swapusage: unavailable')
+        with self.assertRaises(ValueError):
+            memory_budget.parse_top('PhysMem: unavailable')
+
+    @mock.patch.object(memory_budget.subprocess, 'check_output')
+    def test_macos_uses_top_rss_and_minimum_for_each_heavy_process(self, check_output):
+        check_output.side_effect = [
+            'vm.swapusage: total = 8G used = 2G free = 6G',
+            'PhysMem: 20G used (3G wired, 5G compressor), 12G unused.\nPID MEM\n1 7G\n2 1G\n',
+            '1 1024 /usr/bin/clang\n2 5242880 /usr/bin/lld\n3 10 /bin/kova\n4 100 /bin/other\n',
+        ]
+        self.assertEqual(memory_budget.macos_memory(), (2 * 1024**3, 5 * 1024**3, 16 * 1024**3, 3))
+
+    def test_admission_waits_for_swap_compressor_and_budget(self):
+        gb = 1024**3
+        with mock.patch.multiple(memory_budget, MIN_FREE=38, MAX_SWAP=6*gb, MAX_COMP=12*gb, BUDGET=32*gb, ESTIMATE=10*gb):
+            self.assertTrue(memory_budget.macos_admit(50, 2*gb, 5*gb, 20*gb, 2))
+            self.assertFalse(memory_budget.macos_admit(50, 6*gb, 5*gb, 20*gb, 2))
+            self.assertFalse(memory_budget.macos_admit(50, 2*gb, 12*gb, 20*gb, 2))
+            self.assertFalse(memory_budget.macos_admit(50, 2*gb, 5*gb, 23*gb, 2))
+            self.assertFalse(memory_budget.macos_admit(37, 2*gb, 5*gb, 0, 0))
+            self.assertTrue(memory_budget.macos_admit(50, 2*gb, 5*gb, 23*gb, 0))
 
 
 @unittest.skipIf(os.name == 'nt', 'executable shell mocks require POSIX')
