@@ -4,15 +4,20 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
+from contextlib import ExitStack
 import hashlib
 import http.client
+import io
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import ssl
 import stat
+import string
 import subprocess
 import sys
 import tempfile
@@ -28,6 +33,11 @@ DEFAULT_LOCKFILE = ROOT / "toolchain-sdk.lock.json"
 HOST_TOOLS_LOCKFILE = ROOT / "toolchain-host-tools.lock.json"
 MARKER = ".kova-sdk-sha256"
 HOST_TOOLS_MARKER = ".kova-host-tools-sha256"
+AWS_LC_ARTIFACTS = (
+    "include/openssl/base.h",
+    "include/openssl/service_indicator.h",
+    "share/licenses/AWS-LC.txt",
+)
 TARGET_ALIASES = {
     "linux-x86_64": "linux-x86_64",
     "linux-x64": "linux-x86_64",
@@ -170,16 +180,27 @@ def validate_sdk(dest: Path, target: str, lock: dict, record: dict) -> None:
         raise SdkError(
             f"sdk-metadata.json target {actual_target!r} does not match {target!r}"
         )
-    for artifact in record["required_artifacts"]:
+    artifacts = record["required_artifacts"]
+    aws_lc = metadata.get("schema_version") == 2 or AWS_LC_ARTIFACTS[0] in artifacts
+    provider_artifacts = AWS_LC_ARTIFACTS if aws_lc else ()
+    for artifact in dict.fromkeys((*artifacts, *provider_artifacts)):
         path = dest / artifact
         if not path.is_file():
             raise SdkError(f"SDK at {dest} is missing {artifact}")
-    if target.startswith("linux-"):
-        # AWS-LC enables threading for Linux in its target header.
-        aws_lc = "share/licenses/AWS-LC.txt" in record["required_artifacts"]
-        thread_header = "target.h" if aws_lc else "configuration.h"
-        if not has_openssl_threads(dest / "include" / "openssl" / thread_header):
-            raise SdkError(f"SDK at {dest} lacks OPENSSL_THREADS in {thread_header}")
+    headers = dest / "include" / "openssl"
+    if aws_lc:
+        if not header_defines(headers / "base.h", "OPENSSL_IS_AWSLC"):
+            raise SdkError(f"SDK at {dest} lacks OPENSSL_IS_AWSLC in include/openssl/base.h")
+        # For these desktop targets, AWS-LC enables threads in target.h.
+        config = headers / "opensslconf.h"
+        no_threads = "OPENSSL_NO_THREADS_CORRUPT_MEMORY_AND_LEAK_SECRETS_IF_THREADED"
+        if header_defines(config, no_threads) or not (
+            header_defines(config, "OPENSSL_THREADS")
+            or header_defines(headers / "target.h", "OPENSSL_THREADS")
+        ):
+            raise SdkError(f"SDK at {dest} lacks AWS-LC thread support (OPENSSL_THREADS)")
+    elif target.startswith("linux-") and not header_defines(headers / "configuration.h", "OPENSSL_THREADS"):
+        raise SdkError(f"SDK at {dest} lacks OPENSSL_THREADS")
 
 
 def validate_marker(dest: Path, name: str, record: dict) -> None:
@@ -207,42 +228,153 @@ def validate_host_tools(dest: Path, record: dict) -> None:
             raise SdkError(f"host tools at {dest} are missing a usable {artifact}")
 
 
-def has_openssl_threads(path: Path) -> bool:
+def header_defines(path: Path, name: str) -> bool:
     try:
         text = path.read_text(encoding="utf-8")
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return False
-    for line in text.splitlines():
-        stripped = line.strip()
-        if "OPENSSL_THREADS" not in stripped:
-            continue
-        words = re.findall(r"[\w#]+", stripped)
-        for index, word in enumerate(words):
-            if word in {"#define", "define"} and index + 1 < len(words):
-                if words[index + 1] == "OPENSSL_THREADS":
-                    return True
-    return False
+    return re.search(rf"^[ \t]*#[ \t]*define[ \t]+{name}\b", text, re.MULTILINE) is not None
 
 
-def _response_socket(response: object):
-    raw = getattr(getattr(response, "fp", None), "raw", None)
-    candidate = getattr(raw, "_sock", None)
-    if candidate is not None:
-        return candidate
+class _DeadlineReader(io.RawIOBase):
+    def __init__(self, raw, sock, socket_timeout: Callable[[], float]):
+        self.raw = raw
+        self.sock = sock
+        self.socket_timeout = socket_timeout
 
-    raw = getattr(response, "raw", None)
-    for attribute in ("_fp", "fp", "raw"):
-        if raw is None:
-            return None
-        raw = getattr(raw, attribute, None)
-    return getattr(raw, "_sock", None)
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        self.sock.settimeout(self.socket_timeout())
+        return self.raw.readinto(buffer)
+
+    def close(self):
+        try:
+            super().close()
+        finally:
+            self.raw.close()
 
 
-def _cap_response_socket_timeout(response: object, timeout: float) -> None:
-    socket = _response_socket(response)
-    settimeout = getattr(socket, "settimeout", None)
-    if settimeout is not None:
-        settimeout(timeout)
+class _DeadlineHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, host, *, socket_timeout: Callable[[], float], **kwargs):
+        super().__init__(host, **kwargs)
+        self.socket_timeout = socket_timeout
+        self._create_connection = self._connect_socket
+
+    def _connect_socket(self, address, _timeout, source_address):
+        # As in socket.create_connection, try the resolved addresses in order.
+        # Give each candidate the remaining budget instead of a fresh timeout.
+        last_error = OSError("getaddrinfo returns an empty list")
+        for family, kind, proto, _, peer in socket.getaddrinfo(*address, type=socket.SOCK_STREAM):
+            try:
+                with ExitStack() as cleanup:
+                    sock = socket.socket(family, kind, proto)
+                    cleanup.callback(sock.close)
+                    if source_address:
+                        sock.bind(source_address)
+                    sock.settimeout(self.socket_timeout())
+                    sock.connect(peer)
+                    sock.settimeout(self.socket_timeout())
+                    cleanup.pop_all()
+                    return sock
+            except OSError as error:
+                last_error = error
+        raise last_error
+
+    def _tunnel(self):
+        super()._tunnel()
+        # HTTPSConnection uses the socket timeout for the entire TLS handshake.
+        self.sock.settimeout(self.socket_timeout())
+
+    def send(self, data):
+        if self.sock is None and self.auto_open:
+            self.connect()
+        if self.sock is not None:
+            self.sock.settimeout(self.socket_timeout())
+        super().send(data)
+
+    def response_class(self, sock, *args, **kwargs):
+        response = http.client.HTTPResponse(sock, *args, **kwargs)
+        # One buffered readline can make many socket reads, including when
+        # parsing the proxy's CONNECT response. Apply the timeout below it.
+        raw = response.fp.detach()
+        response.fp = io.BufferedReader(_DeadlineReader(raw, sock, self.socket_timeout))
+        return response
+
+
+class _DeadlineHTTPSConnection(_DeadlineHTTPConnection, http.client.HTTPSConnection):
+    pass
+
+
+class _DeadlineHTTPHandler(urllib.request.HTTPHandler):
+    def __init__(self, socket_timeout: Callable[[], float]):
+        super().__init__()
+        self.socket_timeout = socket_timeout
+
+    def http_open(self, request):
+        return self.do_open(_DeadlineHTTPConnection, request, socket_timeout=self.socket_timeout)
+
+
+class _DeadlineHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, socket_timeout: Callable[[], float]):
+        super().__init__()
+        self.socket_timeout = socket_timeout
+
+    def https_open(self, request):
+        return self.do_open(
+            _DeadlineHTTPSConnection, request, socket_timeout=self.socket_timeout, context=self._context
+        )
+
+
+class _DeadlineRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def __init__(self, socket_timeout: Callable[[], float]):
+        self.socket_timeout = socket_timeout
+
+    def http_request(self, request: urllib.request.Request) -> urllib.request.Request:
+        # urllib propagates the previous request's timeout when it opens a redirect.
+        request.timeout = self.socket_timeout()
+        return request
+
+    https_request = ftp_request = http_request
+
+    def http_error_302(self, request, fp, code, message, headers):
+        # Keep urllib's URL validation and redirect limits, then release the
+        # old connection before opening the next hop.
+        try:
+            location = headers.get("Location", headers.get("URI"))
+            if location is None:
+                return None
+
+            parts = urllib.parse.urlparse(location)
+            if parts.scheme not in ("http", "https", "ftp", ""):
+                raise urllib.error.HTTPError(
+                    location, code, f"{message} - Redirection to url '{location}' is not allowed", headers, fp
+                )
+            if not parts.path and parts.netloc:
+                parts = parts._replace(path="/")
+            # HTTP headers decode as ISO-8859-1. Quote the original bytes.
+            location = urllib.parse.quote(
+                urllib.parse.urlunparse(parts), encoding="iso-8859-1", safe=string.punctuation
+            )
+            new_url = urllib.parse.urljoin(request.full_url, location)
+            redirected = self.redirect_request(request, fp, code, message, headers, new_url)
+            if redirected is None:
+                return None
+
+            visited = getattr(request, "redirect_dict", None)
+            if visited is None:
+                visited = request.redirect_dict = {}
+            elif visited.get(new_url, 0) >= self.max_repeats or len(visited) >= self.max_redirections:
+                raise urllib.error.HTTPError(request.full_url, code, self.inf_msg + message, headers, fp)
+            redirected.redirect_dict = visited
+            visited[new_url] = visited.get(new_url, 0) + 1
+        finally:
+            fp.close()
+
+        return self.parent.open(redirected, timeout=request.timeout)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
 
 def download_record(
@@ -253,13 +385,8 @@ def download_record(
 ) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
     url = record["url"]
-    request = urllib.request.Request(url)
     origin = urllib.parse.urlsplit(url)
     token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
-    if token and origin.scheme == "https" and origin.netloc in {"github.com", "api.github.com"}:
-        # urllib copies ordinary headers to redirects, including cross-host redirects.
-        request.add_unredirected_header("Authorization", f"Bearer {token}")
-
     clock = time.monotonic
 
     def timeout_error() -> TimeoutError:
@@ -267,32 +394,40 @@ def download_record(
             f"download attempt exceeded {attempt_timeout:g}-second wall-clock deadline"
         )
 
+    def socket_timeout() -> float:
+        remaining = deadline - clock()
+        if remaining <= 0:
+            raise timeout_error()
+        return min(DOWNLOAD_SOCKET_TIMEOUT_SECONDS, remaining)
+
+    opener = urllib.request.build_opener(
+        _DeadlineHTTPHandler(socket_timeout),
+        _DeadlineHTTPSHandler(socket_timeout),
+        _DeadlineRedirectHandler(socket_timeout),
+    )
     for attempt in range(4):
+        request = urllib.request.Request(url)
+        if token and origin.scheme == "https" and origin.netloc in {"github.com", "api.github.com"}:
+            # urllib copies ordinary headers to redirects, including cross-host redirects.
+            request.add_unredirected_header("Authorization", f"Bearer {token}")
         deadline = clock() + attempt_timeout
         try:
-            remaining = deadline - clock()
-            if remaining <= 0:
-                raise timeout_error()
-            with urllib.request.urlopen(
-                request, timeout=min(DOWNLOAD_SOCKET_TIMEOUT_SECONDS, remaining)
-            ) as response, destination.open("wb") as stream:
-                read_chunk = getattr(response, "read1", response.read)
-                while True:
-                    remaining = deadline - clock()
-                    if remaining <= 0:
-                        raise timeout_error()
-                    _cap_response_socket_timeout(
-                        response, min(DOWNLOAD_SOCKET_TIMEOUT_SECONDS, remaining)
-                    )
-                    chunk = read_chunk(DOWNLOAD_CHUNK_SIZE)
-                    if clock() > deadline:
-                        raise timeout_error()
-                    if not chunk:
-                        break
-                    stream.write(chunk)
-                content_length = response.headers.get("Content-Length")
-                if content_length and stream.tell() < int(content_length):
-                    raise ConnectionError("incomplete HTTP response")
+            with opener.open(request) as response:
+                if clock() >= deadline:
+                    raise timeout_error()
+                with destination.open("wb") as stream:
+                    read_chunk = getattr(response, "read1", response.read)
+                    while True:
+                        socket_timeout()
+                        chunk = read_chunk(DOWNLOAD_CHUNK_SIZE)
+                        if clock() > deadline:
+                            raise timeout_error()
+                        if not chunk:
+                            break
+                        stream.write(chunk)
+                    content_length = response.headers.get("Content-Length")
+                    if content_length and stream.tell() < int(content_length):
+                        raise ConnectionError("incomplete HTTP response")
             return
         except urllib.error.HTTPError as error:
             error.close()

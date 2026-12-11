@@ -404,48 +404,38 @@ struct KirBorrowError {
     message: String,
 }
 
-fn kir_borrow_report_copied(st: CompilerState, failed: bool, file_bytes: Result[Bytes, String],
-                            line: i64, column: i64, message_bytes: Result[Bytes, String],
+fn kir_borrow_report_copied(st: CompilerState, failed: bool, file_buf: Bytes, has_file: bool,
+                            line: i64, column: i64, msg_buf: Bytes, has_msg: bool,
                             fallback: String) -> bool {
-    let file = match file_bytes {
-        Ok(copy) => {
-            defer copy.destroy()
-            copy.to_str() catch { fallback }
-        },
-        Err(_) => fallback,
-    }
-    let message = match message_bytes {
-        Ok(copy) => {
-            defer copy.destroy()
-            copy.to_str() catch { "" }
-        },
-        Err(_) => "",
-    }
-    if failed {
-        report_error(st, "E0912", file, line, column, message)
-        return false
-    }
-    return true
+    if !failed { return true }
+    let file = if has_file { (file_buf.to_str() catch { fallback }) + "" } else { fallback }
+    let message = if has_msg { (msg_buf.to_str() catch { "" }) + "" } else { "" }
+    report_error(st, "E0912", file, line, column, message)
+    return false
 }
 
 fn kir_verify_suspend_borrows(st: CompilerState, text: String, fallback: String) -> bool {
     if !kir_may_suspend(text) { return true }
+    let file_buf = Bytes.owned_with_capacity(0) catch { return false }
+    defer file_buf.destroy()
+    let msg_buf = Bytes.owned_with_capacity(0) catch { return false }
+    defer msg_buf.destroy()
     let scratch = ArenaMgr.create(9223372036854775807)
-    let (failed, file_bytes, line, column, message_bytes) = with (mem: scratch) {
+    let (failed, has_file, line, column, has_msg) = with (mem: scratch) {
         let parsed = lkp_parse_kir(text)
         match parsed {
             Ok(kir) => {
                 defer lkp_free_module(kir)
                 match kir_verify_borrow_module(st, kir, fallback) {
-                    Some(err) => (true, Bytes.owned_from_str(err.file), err.line, err.column, Bytes.owned_from_str(err.message)),
-                    None => (false, Bytes.owned_from_str(""), 0, 0, Bytes.owned_from_str("")),
+                    Some(err) => (true, file_buf.append_str(err.file).is_ok(), err.line, err.column, msg_buf.append_str(err.message).is_ok()),
+                    None => (false, false, 0, 0, false),
                 }
             },
-            Err(_) => (false, Bytes.owned_from_str(""), 0, 0, Bytes.owned_from_str("")),
+            Err(_) => (false, false, 0, 0, false),
         }
     }
     scratch.destroy()
-    return kir_borrow_report_copied(st, failed, file_bytes, line, column, message_bytes, fallback)
+    return kir_borrow_report_copied(st, failed, file_buf, has_file, line, column, msg_buf, has_msg, fallback)
 }
 
 fn kir_verify_line_borrows(st: CompilerState, forms: Vec[String], fallback: String) -> bool {
@@ -454,22 +444,26 @@ fn kir_verify_line_borrows(st: CompilerState, forms: Vec[String], fallback: Stri
         if kir_may_suspend(form) { may_suspend = true; break }
     }
     if !may_suspend { return true }
+    let file_buf = Bytes.owned_with_capacity(0) catch { return false }
+    defer file_buf.destroy()
+    let msg_buf = Bytes.owned_with_capacity(0) catch { return false }
+    defer msg_buf.destroy()
     let scratch = ArenaMgr.create(9223372036854775807)
-    let (failed, file_bytes, line, column, message_bytes) = with (mem: scratch) {
+    let (failed, has_file, line, column, has_msg) = with (mem: scratch) {
         let parsed = lkp_parse_kir_lines(forms)
         match parsed {
             Ok(kir) => {
                 defer lkp_free_module(kir)
                 match kir_verify_borrow_module(st, kir, fallback) {
-                    Some(err) => (true, Bytes.owned_from_str(err.file), err.line, err.column, Bytes.owned_from_str(err.message)),
-                    None => (false, Bytes.owned_from_str(""), 0, 0, Bytes.owned_from_str("")),
+                    Some(err) => (true, file_buf.append_str(err.file).is_ok(), err.line, err.column, msg_buf.append_str(err.message).is_ok()),
+                    None => (false, false, 0, 0, false),
                 }
             },
-            Err(_) => (false, Bytes.owned_from_str(""), 0, 0, Bytes.owned_from_str("")),
+            Err(_) => (false, false, 0, 0, false),
         }
     }
     scratch.destroy()
-    return kir_borrow_report_copied(st, failed, file_bytes, line, column, message_bytes, fallback)
+    return kir_borrow_report_copied(st, failed, file_buf, has_file, line, column, msg_buf, has_msg, fallback)
 }
 
 fn kir_verify_borrow_module(st: CompilerState, kir: LkpModule, fallback: String) -> Option[KirBorrowError] {

@@ -112,6 +112,19 @@ fn stage1_compile_check(st: CompilerState, starts: i64, input: String, opts: Cli
     return status
 }
 
+fn stage1_restore_loaded_sources(project: i64, packed: Bytes) {
+    let mut start = 0
+    // The packed list contains NUL separators, which Bytes.to_str rejects.
+    while let Some(end) = packed.index_of_byte(0, start) {
+        if end > start {
+            let path = packed.slice(start, end) catch { return }
+            defer path.destroy()
+            if let Ok(text) = path.to_str() { host_record_loaded_source(project, text) }
+        }
+        start = end + 1
+    }
+}
+
 fn stage1_check_target(input: String, project: i64, opts: CliOptions, timings: i64) -> i64 {
     // Direct diagnostics can contain absolute paths or virtual paths in
     // source spans and messages. Bind the presentation to the checkout.
@@ -129,33 +142,27 @@ fn stage1_check_target(input: String, project: i64, opts: CliOptions, timings: i
         let mut check_options = opts
         check_options.check_diagnostics = Some(diagnosed)
         if opts.json_diagnostics { check_options.check_capture = Some(capture) }
+        let diag_buf = Bytes.owned_with_capacity(0) catch { return ("failed", false) }
+        defer diag_buf.destroy()
+        let loaded_buf = Bytes.owned_with_capacity(0) catch { return ("failed", false) }
+        defer loaded_buf.destroy()
         let frontend_arena = ArenaMgr.create(9223372036854775807)
-        let (ok, diag_bytes, loaded_bytes) = with (mem: frontend_arena) {
+        let (ok, has_diag) = with (mem: frontend_arena) {
             let kir = compile_input(input, project, false, check_options, timings, 0, 0, !opts.json_diagnostics, None)
             let diag = if opts.json_diagnostics { capture.get(0) ?? "null" } else { "" }
-            let loaded = host_snapshot_loaded_sources(project)
-            (kir != "", Bytes.owned_from_str(diag), loaded)
+            let copied_diag = if opts.json_diagnostics { diag_buf.append_str(diag).is_ok() } else { false }
+            host_snapshot_loaded_sources_into(project, loaded_buf)
+            (kir != "", copied_diag)
         }
         host_reset_loaded_sources(project)
         frontend_arena.destroy()
-        for item in loaded_bytes {
-            if let Ok(text) = item.to_str() { host_record_loaded_source(project, text) }
-            item.destroy()
-        }
-        loaded_bytes.destroy()
+        stage1_restore_loaded_sources(project, loaded_buf)
         if opts.json_diagnostics {
-            let diagnostic = match diag_bytes {
-                Ok(copy) => {
-                    defer copy.destroy()
-                    copy.to_str() catch { "null" }
-                },
-                Err(_) => "null",
-            }
+            let diagnostic = if has_diag { (diag_buf.to_str() catch { "null" }) + "" } else { "null" }
             let status = if ok { "0" } else { "1" }
             let report = "{\"status\":" + status + ",\"diagnostic\":" + diagnostic + "}"
             return (report, ok && diagnostic != "null")
         }
-        if let Ok(copy) = diag_bytes { copy.destroy() }
         return if !ok { ("failed", false) } else { ("ok", !diagnosed.index_get(0)) }
     })
     if result.hit && timings != 0 {
@@ -396,6 +403,31 @@ fn stage1_record_depfile_target(status: i64, opts: CliOptions, output: String) -
     return status
 }
 
+fn stage1_compile_fresh_kir(input: String, project: i64, testing: bool, opts: CliOptions,
+                            timings: i64, cache_open: i64, todos: Vec[TestTodoCase],
+                            test_frontend_arena: Option[ArenaMgr]) -> String {
+    let kir_buf = Bytes.owned_with_capacity(0) catch { return "" }
+    defer kir_buf.destroy()
+    let loaded_buf = Bytes.owned_with_capacity(0) catch { return "" }
+    defer loaded_buf.destroy()
+    let frontend_arena = test_frontend_arena ?? { ArenaMgr.create(9223372036854775807) }
+    let copy_ok = with (mem: frontend_arena) {
+        let emitted = compile_input(input, project, testing, opts, timings, cache_open, 0, false, Some(todos))
+        let mut ok_append = emitted != ""
+        if ok_append {
+            kir_buf.append_str(emitted) catch { ok_append = false }
+        }
+        host_snapshot_loaded_sources_into(project, loaded_buf)
+        if cache_open != 0 { unsafe { host_frontend_end(opts.frontend) } }
+        ok_append
+    }
+    host_reset_loaded_sources(project)
+    if !testing { frontend_arena.destroy() }
+    stage1_restore_loaded_sources(project, loaded_buf)
+    if !copy_ok { return "" }
+    return (kir_buf.to_str() catch { return "" }) + ""
+}
+
 fn compile_target_with_backend(command: String, mut opts: CliOptions, project: i64, index: i64, timings: i64,
                                backend: LilBackend) -> i64 {
     let input: String = unsafe { host_project_input(project, index) }
@@ -448,24 +480,7 @@ fn compile_target_with_backend(command: String, mut opts: CliOptions, project: i
     let kir = if cache_mode == 1 {
         unsafe { host_frontend_kir(opts.frontend) }
     } else {
-        let frontend_arena = test_frontend_arena ?? { ArenaMgr.create(9223372036854775807) }
-        let (kir_bytes, loaded_bytes) = with (mem: frontend_arena) {
-            let emitted = compile_input(input, project, testing, opts, timings, cache_open, 0, false, Some(todos))
-            let copied = Bytes.owned_from_str(emitted)
-            let loaded = host_snapshot_loaded_sources(project)
-            if cache_open != 0 { unsafe { host_frontend_end(opts.frontend) } }
-            (copied, loaded)
-        }
-        host_reset_loaded_sources(project)
-        if !testing { frontend_arena.destroy() }
-        for item in loaded_bytes {
-            if let Ok(text) = item.to_str() { host_record_loaded_source(project, text) }
-            item.destroy()
-        }
-        loaded_bytes.destroy()
-        let copied = kir_bytes catch { return 1 }
-        defer copied.destroy()
-        copied.to_str() catch { return 1 }
+        stage1_compile_fresh_kir(input, project, testing, opts, timings, cache_open, todos, test_frontend_arena)
     }
     if str_eq(kir, "") { return 1 }
     if opts.syntax_only { return 0 }
