@@ -1887,6 +1887,9 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
     set(_keel_seed_context_source "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_context_compat.c")
     add_library(keel_seed_context_compat STATIC "${_keel_seed_context_source}")
     target_include_directories(keel_seed_context_compat PRIVATE runtime/abi/include)
+    if(MSVC)
+        target_compile_options(keel_seed_context_compat PRIVATE /experimental:c11atomics)
+    endif()
     keel_enable_warnings(keel_seed_context_compat)
     set(_keel_seed_context_lib "$<TARGET_FILE:keel_seed_context_compat>")
     set(_keel_seed_context_option "--link-lib=${_keel_seed_context_lib}")
@@ -1914,7 +1917,8 @@ if(NOT _keel_compiler_only AND NOT KOVA_BOOTSTRAP MATCHES "\\.py$")
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/prepare_stage0_std.py"
                 "${CMAKE_CURRENT_SOURCE_DIR}" "${_keel_bootstrap_inputs}"
                 "${_keel_bootstrap_mem_name}"
-        DEPENDS ${_keel_bootstrap_source_deps} ${_kova_rt_sources} cmake/prepare_stage0_std.py
+        DEPENDS ${_keel_bootstrap_source_deps} ${_kova_rt_sources}
+                cmake/prepare_stage0_std.py bootstrap/stage0_atomic.kova
         VERBATIM
         COMMENT "Preparing the Stage-0 standard library")
 endif()
@@ -2230,7 +2234,8 @@ elseif(_keel_development_config AND NOT KEEL_PREBUILT_RUNTIME_DIR AND _keel_llvm
         set(_kova_rt_producer_kind portable-seed)
         set(_kova_rt_producer "${KEEL_BOOTSTRAP_SEED}" ${_keel_stage1_sources}
             ${_keel_tier0_sources} "${_keel_tier0_manifest}"
-            "${CMAKE_CURRENT_SOURCE_DIR}/cmake/prepare_stage0_std.py")
+            "${CMAKE_CURRENT_SOURCE_DIR}/cmake/prepare_stage0_std.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/stage0_atomic.kova")
     endif()
     if(_kova_rt_producer AND "$ENV{KOVA_LLVM_BRIDGE_WORKER_EXE}" STREQUAL "")
         # Verify local static SDK inputs again on publication. The shared

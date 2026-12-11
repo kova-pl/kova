@@ -754,7 +754,9 @@ def stage1_keys(
     compiler = hashlib.sha256(
         f'{keys["native_bridge_key"]}\n{sources}\n{bootstrap_sources}\n'.encode()
     ).hexdigest()[:24]
-    stage0_std_inputs = ("cmake/prepare_stage0_std.py", "cmake/std_bootstrap_tier0.txt")
+    stage0_std_inputs = (
+        "cmake/prepare_stage0_std.py", "cmake/std_bootstrap_tier0.txt", "bootstrap/stage0_atomic.kova",
+    )
     stage0_std_preparation = tree_hash(root, (), stage0_std_inputs)
     objects = hashlib.sha256(
         f"{compiler}\n{stage0_std_preparation}\n".encode()
