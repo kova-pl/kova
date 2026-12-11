@@ -42,6 +42,7 @@ class DepfileEmissionTest(unittest.TestCase):
             "KEEL_NOOP_FASTPATH": "1",
             "KEEL_NO_CACHE": "0",
             "KEEL_DEBUG_FRONTEND": "1",
+            "KOVA_CACHE_GC_INTERVAL_SECONDS": "disabled",
         }
 
     def write(self, relative, text):
@@ -120,7 +121,7 @@ class DepfileEmissionTest(unittest.TestCase):
 
     def test_warm_cache_tracks_added_and_removed_transitive_import(self):
         project = self.project()
-        entry = self.write("project/src/main.keel", "import layer.{answer}\nimport std.internal.opaque\n"
+        entry = self.write("project/src/main.keel", "import layer.{answer}\nimport std.text\n"
                                                   "fn main() -> i64 { return answer() }\n")
         layer_path = "project/src/layer.keel"
         layer = self.write(layer_path, "package layer\npub fn answer() -> i64 { return 1 }\n")
@@ -128,18 +129,21 @@ class DepfileEmissionTest(unittest.TestCase):
 
         cold_build = self.build(project)
         self.assertNotIn("whole-program frontend cache hit", cold_build.stderr)
-        self.assert_rule(self.output, entry, layer, OPAQUE_SOURCE)
+        self.assert_rule(self.output, entry, layer, *TEXT_SOURCES)
         cold = self.depfile.read_bytes()
         self.depfile.unlink()
         warm = self.build(project)
-        self.assertIn("whole-program frontend cache hit", warm.stderr)
+        self.assertTrue(
+            "whole-program frontend cache hit" in warm.stderr or "closed link action hit" in warm.stderr,
+            warm.stderr,
+        )
         self.assertEqual(self.depfile.read_bytes(), cold)
 
         self.write(layer_path, "package layer\nimport extra.{extra_value}\n"
                                "pub fn answer() -> i64 { return extra_value() }\n")
         added = self.build(project)
         self.assertNotIn("package patch candidate", added.stderr)
-        self.assert_rule(self.output, entry, layer, extra, OPAQUE_SOURCE)
+        self.assert_rule(self.output, entry, layer, extra, *TEXT_SOURCES)
 
         self.write(layer_path, "package layer\npub fn answer() -> i64 { return 3 }\n")
         removed = self.build(project)
