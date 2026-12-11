@@ -4,7 +4,7 @@
 package examples.goosedb_ref
 
 import std.diag.progress.{ProgressProvider}
-import std.mem.foreign_lease.{OwnerResourceLedger}
+import std.sys.foreign_lease.{OwnerResourceLedger}
 import std.sync.permit_pool.{PermitPool}
 
 struct FrozenVersionLease {
@@ -24,6 +24,7 @@ struct CompactionBatchOutcome {
 fn run_goosedb_compaction_simulation() -> CompactionBatchOutcome {
     // Disk & connection permit pool (4 concurrent I/O permits).
     let pool0 = PermitPool.create(51, 4)
+    defer pool0.destroy()
     // Slow reader task 90042 pins generation 17 (reproducing MySQL Read View blocking Purge).
     let slow_reader = FrozenVersionLease {
         snapshot_gen: 17,
@@ -39,13 +40,11 @@ fn run_goosedb_compaction_simulation() -> CompactionBatchOutcome {
 
     // Batched compaction yields after every 2 versions so foreground short queries keep P99.9 < 800us.
     let mut progress = ProgressProvider.create(3)
-    let mut pool = pool0
     let mut generation: u64 = 14
     let mut purged: i64 = 0
     let mut pinned_holder: u64 = 0
     while generation <= 20 {
-        let (p_acq, lease_res) = pool.try_acquire(1, generation * 1000)
-        pool = p_acq
+        let lease_res = pool0.try_acquire(1)
         match lease_res {
             Ok(io_lease) => {
                 if slow_reader.active && generation >= slow_reader.snapshot_gen {
@@ -53,13 +52,12 @@ fn run_goosedb_compaction_simulation() -> CompactionBatchOutcome {
                 } else {
                     purged += 1
                 }
-                let (p_rel, _rem) = pool.release(io_lease, generation * 1000 + 250000)
-                pool = p_rel
+                let released_at = io_lease.acquired_mono_ns + 250000
+                let _rem = pool0.release(io_lease, released_at)
             },
             Err(_) => {},
         }
-        let (next_prog, _snap) = progress.observe(builtin.lossy_to[u64](purged), builtin.lossy_to[i64](20 - generation), 400000)
-        progress = next_prog
+        let _snapshot = progress.observe(builtin.lossy_to[u64](purged), builtin.lossy_to[i64](20 - generation), 400000)
         generation += 1
     }
     let _ledger2 = ledger1.release_foreign(flease)

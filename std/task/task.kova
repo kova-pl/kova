@@ -6,7 +6,9 @@ import local
 
 import std.collections.{Vec}
 import std.internal.opaque.{OpaqueHandle}
-import std.mem.{__alloc_state, __free_state, keel_sync_resource_lock, keel_sync_resource_unlock}
+import std.mem.{__alloc_state, __free_state}
+import std.internal.sync.{keel_sync_resource_lock, keel_sync_resource_unlock}
+import std.internal.rt.{keel_monotonic_now_ns}
 import std.internal.task.{is_cancelled}
 import std.sync.{Completion}
 
@@ -30,8 +32,6 @@ extern "C" fn keel_vthread_destroy(manager: i64) -> void
 extern "C" fn keel_vthread_offload_cpu(manager: i64, entry: extern "C" fn(i64) -> i64, arg: i64) -> i64
 @no_suspend
 extern "C" fn keel_vthread_worker_index() -> i64
-@no_suspend
-extern "C" fn keel_monotonic_now_ns() -> u64
 
 extern "C" fn keel_vthread_scope_create(manager: i64, deadline_ns: i64) -> i64
 extern "C" fn keel_vthread_scope_spawn_dispatch(scope: i64, entry: i64, arg: i64) -> i64
@@ -182,11 +182,14 @@ pub struct TaskScope {
 impl TaskScope {
     // The manager must outlive this scope. Zero leaves the deadline unset
     // unless the creating task has an inherited deadline.
-    pub fn create(mgr: TaskMgr, deadline_ns: i64) -> TaskScope {
+    pub fn new(mgr: TaskMgr, deadline_ns: i64) -> TaskScope {
         let handle = unsafe { keel_vthread_scope_create(mgr.handle, deadline_ns) }
         assert_eq(if handle != 0 { 1 } else { 0 }, 1)
         return TaskScope { handle: handle, guarded: false }
     }
+
+    @doc(hidden)
+    pub fn create(mgr: TaskMgr, deadline_ns: i64) -> TaskScope { return TaskScope.new(mgr, deadline_ns) }
 
     pub fn spawn(self, body: TaskEntry) -> Result[void, SpawnErr] {
         assert_msg(false, "spawn requires a direct call")
@@ -202,11 +205,12 @@ impl TaskScope {
         unsafe { keel_vthread_scope_cancel(self.handle) }
     }
 
-    // Closes admission and waits for the children. Returns 0 on success
-    // and -1 on cancellation. A local manager must be running while joining
-    // pending children. Its owner can drain it first with TaskMgr.join.
-    pub fn join(self) -> i64 {
-        return unsafe { keel_vthread_scope_join(self.handle) }
+    // Closes admission and waits for the children. The owner of a local
+    // manager can drain it with TaskMgr.join before joining pending children.
+    pub fn join(self) -> Result[void, SpawnErr] {
+        let status = unsafe { keel_vthread_scope_join(self.handle) }
+        if status == 0 { return Ok(void) }
+        return Err(if status < 0 { SpawnErr.ShuttingDown } else { SpawnErr.Other })
     }
 
     pub fn destroy(self) -> void {
@@ -222,7 +226,7 @@ pub fn worker_index() -> i64 {
 
 @no_suspend
 pub fn monotonic_now_ns() -> i64 {
-    return unsafe { builtin.bitcast[i64](keel_monotonic_now_ns()) }
+    return unsafe { keel_monotonic_now_ns() }
 }
 
 // The object-safe task admission contract. `spawn_entry` dispatches to
@@ -270,7 +274,7 @@ pub struct LimitMgr {
 }
 
 impl LimitMgr {
-    pub fn create(inner: TaskMgr, max_concurrent: i64) -> LimitMgr {
+    pub fn new(inner: TaskMgr, max_concurrent: i64) -> LimitMgr {
         let mut limit = max_concurrent
         if limit <= 0 { limit = 1 }
         let address = __alloc_state(sizeof[LimitState]())
@@ -283,6 +287,9 @@ impl LimitMgr {
         })
         return LimitMgr { inner: inner, state: OpaqueHandle[LimitState].from_raw(address) }
     }
+
+    @doc(hidden)
+    pub fn create(inner: TaskMgr, max_concurrent: i64) -> LimitMgr { return LimitMgr.new(inner, max_concurrent) }
 
     fn lock(self) -> usize {
         return unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](self.state.raw())) }
@@ -443,15 +450,17 @@ fn register_scope_cleanup(address: i64) -> void {
 pub fn scope[T](mgr: TaskMgr, deadline_ns: i64, body: fn(TaskScope) -> T) -> Result[T, SpawnErr] {
     return try with_task_scope[Result[T, SpawnErr]](mgr, deadline_ns, |children| {
         let result: Result[T, SpawnErr] = Ok(body(children))
-        let status = children.join()
-        if status == 0 { return result }
-        match result { Ok(_) => {}, Err(_) => {} };
-        return Err(if status < 0 { SpawnErr.ShuttingDown } else { SpawnErr.Other })
+        children.join() catch error {
+            match result { Ok(_) => {}, Err(_) => {} };
+            return Err(error)
+        }
+        return result
     })
 }
 
 // Launches a batch of workers that may depend on one another. A failed
 // admission cancels the workers already running before the scope joins them.
+@internal
 pub fn __scope_workers(mgr: TaskMgr, count: i64, worker: fn(TaskScope) -> void) -> Result[void, SpawnErr] {
     let admission = Vec[Option[SpawnErr]].with_capacity(1)
     defer admission.destroy()
@@ -578,14 +587,17 @@ fn par_spawn[T, E](children: TaskScope, batch_address: i64, storage: i64, index:
 fn par_join(children: TaskScope, address: i64) -> Result[i64, SpawnErr] {
     let start = unsafe { ptr_load[ParBatch](address, 0) }.start
     start.complete()
-    let status = children.join()
+    let join_error: Option[SpawnErr] = match children.join() {
+        Ok(_) => None,
+        Err(error) => Some(error),
+    }
     // Branch failure cancels the child scope. Cancellation of the joining
     // task takes precedence over the recorded branch error.
     if is_cancelled() { return Err(SpawnErr.ShuttingDown) }
     let batch = unsafe { ptr_load[ParBatch](address, 0) }
     if batch.winner != 0 { return Ok(batch.winner) }
-    if status != 0 { return Err(if status < 0 { SpawnErr.ShuttingDown } else { SpawnErr.Other }) }
-    return Ok(0)
+    let Some(error) = join_error else { return Ok(0) }
+    return Err(error)
 }
 
 fn par_invariant[T](message: String) -> T {

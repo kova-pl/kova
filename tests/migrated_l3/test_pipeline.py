@@ -416,12 +416,49 @@ class Stage0LlvmPerfTests(Stage0CodegenCase):
     def test_inline_select(self) -> None:
         from test_llvm_perf import INLINE_SELECT
 
-        # The scalar Channel API also works with Stage-0. Use it in isolation
-        # to avoid pulling in the newer builtins used by typed channels.
-        channel, delimiter, _ = read(ROOT / 'std' / 'sync' / 'channel.kova').partition('pub struct ChannelOf[T]')
-        self.assertTrue(delimiter)
-        scalar_channel = '\n'.join(line for line in channel.splitlines() if not line.startswith('import '))
-        source = self.source('select.kova', scalar_channel + '\n' + INLINE_SELECT.split('\n', 1)[1])
+        # Stage-0's select recognises the scalar channel layout.
+        scalar_channel = """package std.sync
+
+extern "C" fn keel_vthread_chan_create(capacity: i64) -> i64
+extern "C" fn keel_vthread_chan_close(channel: i64) -> void
+extern "C" fn keel_vthread_slot_create() -> i64
+extern "C" fn keel_vthread_slot_value(slot: i64) -> i64
+extern "C" fn keel_vthread_slot_destroy(slot: i64) -> void
+extern "C" fn keel_sync_chan_send(channel: i64, value: i64) -> i64
+extern "C" fn keel_sync_chan_recv(channel: i64, slot: i64) -> i64
+extern "C" fn keel_sync_chan_destroy(channel: i64) -> void
+
+pub enum SyncErr { Closed, TimedOut, Canceled, Empty, Other }
+
+pub struct Channel {
+    handle: i64,
+    owned: bool,
+}
+
+impl Channel {
+    pub fn create(capacity: i64) -> Channel {
+        return Channel { handle: unsafe { keel_vthread_chan_create(capacity) }, owned: true }
+    }
+
+    pub fn send(self, value: i64) -> Result[void, SyncErr] {
+        if unsafe { keel_sync_chan_send(self.handle, value) } == 1 { return Ok(void) }
+        return Err(SyncErr.Closed)
+    }
+
+    pub fn recv(self) -> Result[i64, SyncErr] {
+        let slot = unsafe { keel_vthread_slot_create() }
+        defer { unsafe { keel_vthread_slot_destroy(slot) } }
+        if unsafe { keel_sync_chan_recv(self.handle, slot) } == 1 {
+            return Ok(unsafe { keel_vthread_slot_value(slot) })
+        }
+        return Err(SyncErr.Closed)
+    }
+
+    pub fn close(self) -> void { unsafe { keel_vthread_chan_close(self.handle) } }
+    pub fn destroy(self) -> void { unsafe { keel_sync_chan_destroy(self.handle) } }
+}
+"""
+        source = self.source('select.kova', scalar_channel + INLINE_SELECT.split('\n', 1)[1])
         output = self.work / f'select{SUFFIX}'
         llvm = self.build_verified(source, output, 3)
         self.assertIn('keel_abi_select_wait_inline_ex', llvm)

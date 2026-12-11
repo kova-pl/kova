@@ -1,19 +1,19 @@
 import std.http.middleware.{auth, post, rate_limit}
 import std.mem.{ArenaMgr, UnsafeCell}
 import std.resilience.{RetryPolicy, TokenBucket, retry_sync}
-import sql.{SqlDb, SqlRuntimeErr, TxGuard, in_tx}
+import sql.{SqlDb, SqlErr, TxGuard, in_tx}
 
-import std.task.{span_id}
+import std.obs.trace.{span_id}
 
-fn load_order_limit(attempt: i64) -> Result[i64, SqlRuntimeErr] {
-    if attempt == 0 { return Err(SqlRuntimeErr { message: "temporary catalog miss" }) }
+fn load_order_limit(attempt: i64) -> Result[i64, SqlErr] {
+    if attempt == 0 { return Err(SqlErr.Runtime("temporary catalog miss")) }
     return Ok(10)
 }
 
-fn insert_order(tx: TxGuard, tenant: i64) -> Result[i64, SqlRuntimeErr] {
+fn insert_order(tx: TxGuard, tenant: i64) -> Result[i64, SqlErr] {
     assert_eq(tenant, 7)
     assert_eq(span_id().get_or(""), "42")
-    let limit = try retry_sync[i64, SqlRuntimeErr](RetryPolicy.create(2, 0, 0), load_order_limit)
+    let limit = try retry_sync[i64, SqlErr](RetryPolicy.create(2, 0, 0), load_order_limit)
     assert_eq(limit, 10)
     return tx.exec(f"INSERT INTO orders VALUES ({tenant})")
 }
@@ -21,7 +21,7 @@ fn insert_order(tx: TxGuard, tenant: i64) -> Result[i64, SqlRuntimeErr] {
 @post("/orders")
 @auth(role: "member")
 @rate_limit(rps: 500)
-fn create_order(tenant: i64) -> Result[i64, SqlRuntimeErr] {
+fn create_order(tenant: i64) -> Result[i64, SqlErr] {
     let db = try SqlDb.open_memory()
     defer db.close()
     try db.exec("CREATE TABLE orders (tenant INT)")
@@ -34,7 +34,7 @@ fn create_order(tenant: i64) -> Result[i64, SqlRuntimeErr] {
         Err(_) => {},
     }
     let rows = db.query_i64("SELECT tenant FROM orders ORDER BY tenant DESC") catch {
-        return Err(SqlRuntimeErr { message: "could not read orders" })
+        return Err(SqlErr.Runtime("could not read orders"))
     }
     assert_eq(rows ?? 0, 7)
     println("explicit transaction, retry, and rollback PASS")
@@ -65,9 +65,9 @@ fn route_orders(bucket: TokenBucket, method: String, path: String, role: String)
     return 500
 }
 
-fn reject_order(tx: TxGuard) -> Result[i64, SqlRuntimeErr] {
+fn reject_order(tx: TxGuard) -> Result[i64, SqlErr] {
     try tx.exec("INSERT INTO orders VALUES (99)")
-    return Err(SqlRuntimeErr { message: "business rule rejected order" })
+    return Err(SqlErr.Runtime("business rule rejected order"))
 }
 
 fn main() -> i64 {

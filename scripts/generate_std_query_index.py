@@ -46,20 +46,20 @@ ALIASES = {
 COMPILER_SURFACE = {
     "select": (
         "std.sync.Channel",
-        'fn receive(ch: Channel) -> i64 { return select { v = recv(ch) => { v catch { -1 } } } }',
+        'fn receive(ch: Channel[i64]) -> i64 { return select { v = recv(ch) => { v catch { -1 } } } }',
     ),
 }
 EXAMPLES = {
     "std.task.TaskMgr": 'let tasks = TaskMgr.new(1); defer tasks.destroy()',
-    "std.sync.Mutex": 'let lock = Mutex[i64].create(0); defer lock.destroy()',
-    "std.sync.Channel": 'let ch = Channel.create(1); defer ch.destroy()',
+    "std.sync.Mutex": 'let lock = Mutex[i64].new(0); defer lock.destroy()',
+    "std.sync.Channel": 'let ch = Channel[i64].new(1); defer ch.destroy()',
     "std.mem.SharedBuffer":
         'fn share(buf: SharedBuffer[u8]) -> SharedBuffer[u8] { return buf.retain() }',
     "std.err.AnyError": 'fn report() -> AnyError { return AnyError.msg("missing configuration") }',
     "std.collections.HashMap": 'let map = HashMap[String, i64].new(); defer map.destroy()',
     "std.collections.Vec": 'let values = Vec[i64].new(); defer values.destroy()',
     "std.text.Regex": 'let re = Regex.compile("a+") catch { return }',
-    "std.json.JsonBuilder": 'let mut json = JsonBuilder.create(); defer json.close()',
+    "std.json.JsonBuilder": 'let mut json = JsonBuilder.new(); defer json.close()',
     "std.http.HttpClient":
         'fn fetch() -> i64 { let r = HttpClient.get_url("http://localhost/") catch { return 0 }; return r.status }',
     "std.net.TcpListener": 'let mut s = TcpListener.bind("127.0.0.1", 0) catch { return }; defer s.close()',
@@ -163,6 +163,7 @@ def enum_variants(source, masked, start, owner):
 def scan_exports(source, masked):
     index = 0
     internal = False
+    hidden = False
     forbidden = set()
     exports = set()
     scopes = []
@@ -173,7 +174,9 @@ def scan_exports(source, masked):
             internal |= match[0] == "@internal"
             suffix = re.match(r"\s*\(", masked[index:])
             if suffix:
-                index = balanced_end(masked, index + suffix.end() - 1)
+                end = balanced_end(masked, index + suffix.end() - 1)
+                hidden |= match[0] == "@doc" and masked[index + suffix.end():end - 1].strip() == "hidden"
+                index = end
             continue
         if match[0] == "impl" and not scopes:
             index += len(masked[index:]) - len(masked[index:].lstrip())
@@ -199,7 +202,7 @@ def scan_exports(source, masked):
             signature = compact(source[match.start():end])
             if kind == "const":
                 signature = signature.split("=", 1)[0].rstrip()
-            if ("pub" in visibility and not external and not internal
+            if ("pub" in visibility and not external and not internal and not hidden
                     and public_text(signature) and (not owner or kind == "fn")):
                 if owner:
                     signature = signature.removeprefix("pub fn ")
@@ -208,6 +211,7 @@ def scan_exports(source, masked):
                     exports.update(enum_variants(source, masked, end, name))
             index = end
         internal = False
+        hidden = False
     return exports, forbidden
 
 
@@ -334,6 +338,8 @@ def render(row):
 
 def build_rows(root):
     exact, domains, keywords, summary = (defaultdict(dict) for _ in range(4))
+    policy = json.loads((root / "contracts/std_core_manifest.json").read_text(encoding="utf-8"))
+    core = {name for name, package in policy["packages"].items() if package["tier"] == "core"}
     modules = public_modules(root)
     declarations = {}
     members = defaultdict(list)
@@ -373,13 +379,16 @@ def build_rows(root):
                 exact[f"{module}.{short}.{member.name}".lower()][symbol] = result(
                     *declarations[symbol], members[symbol], preferred=member.name
                 )
-        for key in words(module.removeprefix("std.")):
-            package = ".".join(module.split(".")[:2])
-            summary[key][package] = {"symbol": package, "kind": "module", "module": package}
+        package = ".".join(module.split(".")[:2])
+        if package in core:
+            for key in words(module.removeprefix("std.")):
+                summary[key][package] = {"symbol": package, "kind": "module", "module": package}
 
     for key, matches in keywords.items():
         for row in matches.values():
             package = ".".join(row["module"].split(".")[:2])
+            if package not in core:
+                continue
             if package not in modules:
                 package = row["module"]
             summary[key][package] = {"symbol": package, "kind": "module", "module": package}

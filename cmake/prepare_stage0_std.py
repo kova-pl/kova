@@ -17,6 +17,19 @@ def link_source(source, destination):
             shutil.copy2(source, destination)
 
 
+def strip_doc_hidden(text):
+    # Documentation visibility has no effect on Stage-0 compilation.
+    return re.sub(r"(?m)^[ \t]*@doc\(hidden\)[ \t]*\n", "", text)
+
+
+def stage_std_source(source, destination):
+    if source.suffix != ".kova":
+        shutil.copy2(source, destination)
+        return
+    text = source.read_text(encoding="utf-8")
+    destination.write_text(strip_doc_hidden(text), encoding="utf-8")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
@@ -31,9 +44,6 @@ def main():
         (standard / mem).read_text(encoding="utf-8"),
         flags=re.MULTILINE | re.DOTALL,
     )
-    # The bootstrap compiler only uses the core memory managers. Its loader
-    # cannot resolve the bundled core.obs modules behind the lease re-export.
-    compatible = compatible.replace("import foreign_lease\n", "")
     compatible = compatible.replace("import core.atomic.", "import rt.atomic.")
     if args.destination.exists():
         shutil.rmtree(args.destination)
@@ -46,15 +56,19 @@ def main():
                 continue
             destination = args.destination / path.relative_to(args.source)
             destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(path, destination)
-    (args.destination / "std" / mem).write_text(compatible, encoding="utf-8")
+            stage_std_source(path, destination)
+    (args.destination / "std" / mem).write_text(strip_doc_hidden(compatible), encoding="utf-8")
 
     link_source(args.source / "core", args.destination / "core")
     # The seed and the prebuilt Stage-0 authorize atomic intrinsics in rt.atomic.
     staged_rt = args.destination / "runtime"
     staged_rt.mkdir()
     for source in (args.source / "runtime").iterdir():
-        if source.name != "atomic.kova":
+        if source.name == "sync":
+            # The bootstrap compiler resolves real paths for bundled effect
+            # checks. Keep the wait implementation under the staged root.
+            shutil.copytree(source, staged_rt / source.name)
+        elif source.name != "atomic.kova":
             link_source(source, staged_rt / source.name)
     atomic = (args.source / "core" / "atomic.kova").read_text(encoding="utf-8")
     # Older bootstrap compilers classify unannotated foreign atomics as I/O.

@@ -81,7 +81,7 @@ fn worker(address: i64, state: usize) -> void {
         assert(lease.epoch >= previous_epoch)
         previous_epoch = lease.epoch
         let value = worker_index() * ITERATIONS + i + 1
-        match slot.try_admit_and_publish(Snapshot { value: value, check: 0 - value }, 16) {
+        match slot.publish(Snapshot { value: value, check: 0 - value }, 16) {
             Ok(epoch) => {
                 assert(epoch > lease.epoch)
                 let _ = atomic_fetch_add_u64(state + 8, 1)
@@ -130,14 +130,14 @@ fn take_publish_slot(address: i64) -> FrozenVersionSlotRef[i64] {
 fn publish_until_owner_releases(address: i64, state: usize) -> void {
     let slot = take_publish_slot(address)
     assert(worker_index() >= 0)
-    assert(match slot.try_admit_and_publish(1, 8) { Ok(_) => true, Err(_) => false })
+    assert(match slot.publish(1, 8) { Ok(_) => true, Err(_) => false })
     atomic_store_u64(state, 1, .Release)
 
     let deadline = monotonic_now_ns() + 10000000000
     let mut closed = false
     while !closed {
         assert_msg(monotonic_now_ns() < deadline, "publisher did not observe owner release")
-        match slot.try_admit_and_publish(2, 8) {
+        match slot.publish(2, 8) {
             Ok(_) => {},
             Err(.SlotClosed) => { closed = true },
             Err(_) => assert_msg(false, "unexpected teardown publish failure"),
@@ -191,10 +191,10 @@ fn exercise_publish_rejections() -> void {
         assert_msg(false, "could not create rejection test slot")
         return
     }
-    assert(match owner.try_admit_and_publish(20, -1) {
+    assert(match owner.publish(20, -1) {
         Err(.InvalidCandidateBytes) => true, _ => false,
     })
-    assert(match owner.try_admit_and_publish(20, 17) {
+    assert(match owner.publish(20, 17) {
         Err(.BudgetBackpressure) => true, _ => false,
     })
     assert_eq(owner.active_budget_bytes(), 8)
@@ -203,7 +203,7 @@ fn exercise_publish_rejections() -> void {
         assert_msg(false, "could not acquire initial rejection test lease")
         return
     }
-    assert(match owner.try_admit_and_publish(20, 8) { Ok(_) => true, _ => false })
+    assert(match owner.publish(20, 8) { Ok(_) => true, _ => false })
     let current = owner.acquire_lease() catch {
         (move old).release()
         (move owner).release_slot_owner()
@@ -212,22 +212,22 @@ fn exercise_publish_rejections() -> void {
     }
     // Both cohorts are leased: reject even a zero-byte candidate without
     // changing either snapshot or leaving the publisher gate set.
-    assert(match owner.try_admit_and_publish(30, 0) {
+    assert(match owner.publish(30, 0) {
         Err(.BudgetBackpressure) => true, _ => false,
     })
     assert_eq(old.get(), 10)
     assert_eq(current.get(), 20)
     assert_eq(owner.active_budget_bytes(), 16)
     (move old).release()
-    assert(match owner.try_admit_and_publish(30, 8) { Ok(_) => true, _ => false })
+    assert(match owner.publish(30, 8) { Ok(_) => true, _ => false })
     (move current).release()
-    assert(match owner.try_admit_and_publish(40, 8) { Ok(_) => true, _ => false })
+    assert(match owner.publish(40, 8) { Ok(_) => true, _ => false })
     assert(match owner.close() { Ok(_) => true, _ => false })
-    assert(match owner.try_admit_and_publish(50, 8) { Err(.SlotClosed) => true, _ => false })
+    assert(match owner.publish(50, 8) { Err(.SlotClosed) => true, _ => false })
     assert(match owner.close() { Err(.AlreadyClosed) => true, _ => false })
     let retained = owner.retain()
     (move owner).release_slot_owner()
-    assert(match retained.try_admit_and_publish(60, 8) { Err(.SlotClosed) => true, _ => false })
+    assert(match retained.publish(60, 8) { Err(.SlotClosed) => true, _ => false })
     assert_msg((move retained).release(), "closed slot was not reclaimed")
 }
 
@@ -467,17 +467,17 @@ fn exercise_owned_lifetime[T: OwnedPayload + VersionSlotValue]() -> void {
 
     let next = budget.allocate[T](2) catch { assert(false); return }
     let next_observer = next.retain_version()
-    assert(match slot.try_admit_and_publish(move next, BACKING_BYTES) { Ok(_) => true, _ => false })
+    assert(match slot.publish(move next, BACKING_BYTES) { Ok(_) => true, _ => false })
     let current = slot.acquire_lease() catch { assert(false); return }
 
     let rejected = budget.allocate[T](3) catch { assert(false); return }
     let rejected_observer = rejected.retain_version()
     expect_backing_exhaustion[T](budget)
-    assert(match slot.try_admit_and_publish(rejected.retain_version(), -1) {
+    assert(match slot.publish(rejected.retain_version(), -1) {
         Err(.InvalidCandidateBytes) => true,
         _ => false,
     })
-    assert(match slot.try_admit_and_publish(move rejected, BACKING_BYTES) {
+    assert(match slot.publish(move rejected, BACKING_BYTES) {
         Err(.BudgetBackpressure) => true,
         _ => false,
     })
@@ -490,13 +490,13 @@ fn exercise_owned_lifetime[T: OwnedPayload + VersionSlotValue]() -> void {
 
     let retry = budget.allocate[T](4) catch { assert(false); return }
     let retry_observer = retry.retain_version()
-    assert(match slot.try_admit_and_publish(move retry, BACKING_BYTES) { Ok(_) => true, _ => false })
+    assert(match slot.publish(move retry, BACKING_BYTES) { Ok(_) => true, _ => false })
     (move next_observer).release_final()
     budget.reclaimed()
     let installed = slot.acquire_lease() catch { assert(false); return }
     let retained_slot = slot.retain()
     (move slot).destroy()
-    assert(match retained_slot.try_admit_and_publish(retry_observer.retain_version(), BACKING_BYTES) {
+    assert(match retained_slot.publish(retry_observer.retain_version(), BACKING_BYTES) {
         Err(.SlotClosed) => true,
         _ => false,
     })
@@ -534,7 +534,7 @@ fn publish_owned[T: OwnedPayload + VersionSlotValue](address: i64, state: usize,
     wait_for(state, WORKERS, "owned publishers did not reach four carriers")
     let mut i = 0
     while i < OWNED_PUBLISHES {
-        match slot.try_admit_and_publish(source.retain_version(), BACKING_BYTES) {
+        match slot.publish(source.retain_version(), BACKING_BYTES) {
             Ok(_) => { let _ = atomic_fetch_add_u64(state + 8, 1) },
             Err(.ConcurrentPublishRejected) => {},
             Err(.BudgetBackpressure) => {},
@@ -547,7 +547,7 @@ fn publish_owned[T: OwnedPayload + VersionSlotValue](address: i64, state: usize,
         wait_for(state + 16, WORKERS, "owned publishers did not finish")
         cancel_current()
         assert(is_cancelled())
-        assert(match slot.try_admit_and_publish(source.retain_version(), BACKING_BYTES) {
+        assert(match slot.publish(source.retain_version(), BACKING_BYTES) {
             Err(.Cancelled) => true,
             _ => false,
         })
