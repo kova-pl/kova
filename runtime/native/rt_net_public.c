@@ -1,7 +1,9 @@
 #if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
-#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#elif defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
 #define _DARWIN_C_SOURCE
 #endif
 
@@ -280,9 +282,6 @@ static void dns_release(dns_job_t* job) {
 }
 
 static struct addrinfo* lookup(const char* host, const char* service, int type, int flags) {
-#if !defined(_WIN32) && !defined(_GNU_SOURCE)
-#define _GNU_SOURCE
-#endif
 #if !defined(_WIN32)
     flags |= AI_NUMERICSERV;
 #endif
@@ -624,12 +623,6 @@ int64_t keel_net_recv_buffer(int64_t fd, int64_t buffer) {
 
 /* S-NetSlow (KOV-1323-ext): Invoked strictly on connection timeout / EOF / ECONNRESET / EADDRNOTAVAIL
  * error slow paths. Zero syscalls on normal send/recv fast paths. */
-#if defined(__linux__)
-#ifndef SOL_TCP
-#define SOL_TCP 6
-#endif
-#endif
-
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((cold, noinline))
 #elif defined(_MSC_VER)
@@ -648,7 +641,7 @@ int32_t keel_net_capture_tcp_slowpath_info(int64_t fd, uint32_t trigger_kind, in
     int64_t lp = keel_net_local_port(fd);
     out->local_port = lp > 0 ? (uint32_t)lp : 0u;
 
-#if defined(__linux__)
+#if defined(__linux__) && defined(TCP_INFO)
     if (fd >= 0) {
         struct tcp_info tcpi;
         socklen_t len = (socklen_t)sizeof(tcpi);
