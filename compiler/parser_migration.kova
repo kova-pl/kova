@@ -6,6 +6,33 @@ import state
 import annotations
 import std.text.{contains}
 
+fn syntax_migration_message(rule: String) -> String {
+    if rule == "bind" { return "`bind[T](...)` is retired; use `T { ... }`" }
+    if rule == "string" { return "`string` and `str` type aliases are retired; use `String`" }
+    if rule == "pointer" { return "unqualified raw pointer `*T` is retired; use `*const T`" }
+    if rule == "own" { return "`own` is retired; use `move` to transfer ownership" }
+    if rule == "len" { return "built-in `.len` property is retired; use `.len()`" }
+    if rule == "extern" { return "lowercase C ABI is retired; use `extern \"C\"`" }
+    if rule == "header" { return "`[hdr:N] T` is retired; use an explicit header field in a struct" }
+    if rule == "tick" { return "`tick(ms)` is retired; use `tick_ns(ms.saturating_mul(1000000))`" }
+    if rule == "lazy" { return "`lazy import` is retired; use `import`" }
+    if rule == "option" { return "`Option.unwrap_or(default)` is retired; use `option ?? default`" }
+    if rule == "result" { return "`Result.unwrap_or(default)` is retired; use `result catch { default }`" }
+    if rule == "with" { return "positional `with` is retired; use `with (mem: manager)` for an arena or the corresponding `task:` or `err:` slot" }
+    if rule == "fields" { return "legacy field reflection syntax is retired; use `meta.fields(comptime T)`" }
+    if rule == "export" { return "named export aliases are retired; use `@export(\"symbol\")`" }
+    return "annotation argument `key=value` is retired; use `key: value`"
+}
+
+fn report_syntax_migration(st: CompilerState, pos: i64, rule: String) {
+    report_error_at(st, pos, "E0920", syntax_migration_message(rule))
+}
+
+fn skip_retired_call_arguments(st: CompilerState) {
+    let end = migration_after_pair(st, cur_pos(st) - 1, TOK_LPAREN, TOK_RPAREN)
+    if end >= 0 { set_pos(st, end) }
+}
+
 // Legacy syntax migration diagnostics and token repair.
 // Run once per freshly lexed file, before semantic passes can stop at the
 // first invalid declaration. Keep tokens intact for formatter/parser recovery.
@@ -31,13 +58,7 @@ fn check_migration_syntax(st: CompilerState, first: i64, source: String) {
         if kind == TOK_BANG && migration_error_union(st, pos, first, arrowless_returns, in_enum) {
             report_error_at(st, pos, "E0121", "legacy error-union syntax `T ! E` was removed; use `Result[T, E]`")
         } else if kind == TOK_CONCAT {
-            // The pinned recipe producers still generate concatenation with
-            // `++`. Canonicalize those internal tokens while source files
-            // receive the migration error. String literal contents stay intact.
-            if migration_recipe_source(svec_get(st.tok_files, pos)) {
-                ivec_set(st.tok_kinds, pos, TOK_PLUS)
-                svec_set(st.tok_texts, pos, "+")
-            } else { message = "string concatenation `++` is retired; use `+`" }
+            message = "string concatenation `++` is retired; use `+`"
         } else if kind == TOK_COLON_COLON {
             message = "static member separator `::` is retired; use `.`"
         } else if kind == TOK_ORELSE {
@@ -48,6 +69,17 @@ fn check_migration_syntax(st: CompilerState, first: i64, source: String) {
             depth > 0 && ivec_get(scopes, depth - 1) == 2 && migration_receive_arm(st, pos, first) {
             message = "select receive pipe bindings are retired; use `value = recv(channel) => { ... }`"
         } else if kind == TOK_IDENT {
+            if word == "extern" && ivec_get(st.tok_kinds, pos + 1) == TOK_STR &&
+                token_text(st, pos + 1) == "c" && !metadata_declaration(st, pos) {
+                report_syntax_migration(st, pos + 1, "extern")
+            }
+            if migration_legacy_fields(st, pos, word) {
+                report_syntax_migration(st, pos, "fields")
+            }
+            if word == "hdr" && ivec_get(st.tok_kinds, pos - 1) == TOK_LBRACKET &&
+                ivec_get(st.tok_kinds, pos + 1) == TOK_COLON {
+                report_syntax_migration(st, pos, "header")
+            }
             if (word == "Key" && ivec_get(st.tok_kinds, pos + 1) == TOK_LBRACKET) ||
                 (word == "context" && ivec_get(st.tok_kinds, pos + 1) == 46 && token_text(st, pos + 2) == "get") {
                 report_error_at(st, pos, "E0733",
@@ -208,9 +240,18 @@ fn migration_error_union(st: CompilerState, bang: i64, first: i64, returns: i64,
     return false
 }
 
-fn migration_recipe_source(file: String) -> bool {
-    return file == "<JSON derive support>" ||
-        (str_at(file, str_len(file) - 1) == TOK_RPAREN && suspend_contains(file, " (derived "))
+fn migration_legacy_fields(st: CompilerState, pos: i64, name: String) -> bool {
+    if name != "fields" && name != "fields_of" { return false }
+    let next = ivec_get(st.tok_kinds, pos + 1)
+    let member = ivec_get(st.tok_kinds, pos - 1) == TOK_DOT
+    let meta = member && token_text(st, pos - 2) == "meta" &&
+        (ivec_get(st.tok_kinds, pos - 3) != TOK_DOT || token_text(st, pos - 4) == "std")
+    if name == "fields" { return meta && next == TOK_LBRACKET }
+    if token_text(st, pos - 1) == "fn" || (member && !meta) { return false }
+    if next == TOK_LPAREN { return token_text(st, pos + 2) == "comptime" }
+    if next != TOK_LBRACKET { return false }
+    let end = migration_after_pair(st, pos + 1, TOK_LBRACKET, TOK_RBRACKET)
+    return end >= 0 && ivec_get(st.tok_kinds, end) == TOK_LPAREN
 }
 
 fn migration_function_return(st: CompilerState, function: i64) -> i64 {
