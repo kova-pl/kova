@@ -2199,6 +2199,21 @@ if(_keel_wasm_archives)
     install(FILES ${_keel_wasm_archives} DESTINATION lib)
 endif()
 install(DIRECTORY std/ DESTINATION std)
+set(_kova_std_index_script "${CMAKE_CURRENT_SOURCE_DIR}/scripts/generate_std_capability_index.py")
+set(_kova_std_policy "${CMAKE_CURRENT_SOURCE_DIR}/contracts/std_core_manifest.json")
+set(_kova_std_index_dir "${CMAKE_CURRENT_BINARY_DIR}/index")
+set(_kova_std_index "${_kova_std_index_dir}/std_capability_index.json")
+list(JOIN _keel_std_sources "\n" _kova_std_index_sources)
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/kova_std_index_sources.txt"
+    CONTENT "@_kova_std_index_sources@\n" @ONLY)
+add_custom_command(OUTPUT "${_kova_std_index}"
+    COMMAND "${Python3_EXECUTABLE}" "${_kova_std_index_script}" --out "${_kova_std_index_dir}"
+    DEPENDS "${_kova_std_index_script}" "${_kova_std_policy}" ${_keel_std_sources}
+        scripts/audit_std_core_boundaries.py "${CMAKE_CURRENT_BINARY_DIR}/kova_std_index_sources.txt"
+    VERBATIM
+    COMMENT "Generating the offline std capability index")
+add_custom_target(std-capability-index ALL DEPENDS "${_kova_std_index}")
+install(DIRECTORY "${_kova_std_index_dir}/" DESTINATION index)
 install(DIRECTORY core/ DESTINATION core FILES_MATCHING PATTERN "*.kova")
 install(DIRECTORY x/ DESTINATION x FILES_MATCHING PATTERN "*.kova")
 install(DIRECTORY runtime/ DESTINATION runtime FILES_MATCHING PATTERN "*.kova" PATTERN "*.def")
