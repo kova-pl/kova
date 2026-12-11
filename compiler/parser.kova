@@ -842,9 +842,12 @@ fn append_member_hint(hint: String, separator: String, name: String) -> String {
     return hint + separator + name
 }
 
-fn member_discovery_hint(st: CompilerState, owner: i64, query: String, instance: bool, constructors: bool) -> String {
+fn member_discovery_hint(st: CompilerState, owner: i64, query: String, instance: bool, constructors: bool,
+                         method_call: bool) -> String {
     let kind = aggregate_kind(st, owner)
     if kind < AGG_STRUCT || kind > AGG_ENUM { return "" }
+    let methods_only = method_call &&
+        str_starts_with(package_name(st, ivec_get(aggregate_entry(st, owner), 0)), "std.")
     let prefix = if instance { "" } else { aggregate_base_name(st, owner) + "." }
     let methods = public_member_names(st, owner, instance, constructors)
     defer methods.destroy()
@@ -856,7 +859,7 @@ fn member_discovery_hint(st: CompilerState, owner: i64, query: String, instance:
         for method in methods { candidates.push(method) }
         let fields = member_names(st, owner)
         let flags = ivec_get(aggregate_entry(st, owner), 8)
-        if instance {
+        if instance && !methods_only {
             let mut i = 0
             while i < svec_len(fields) {
                 if public_hint_member(ivec_get(flags, i)) { candidates.push(svec_get(fields, i)) }
@@ -886,15 +889,25 @@ fn member_discovery_hint(st: CompilerState, owner: i64, query: String, instance:
         }
     }
     let mut hint = ""
-    for name in nearby {
-        hint = append_member_hint(hint, if hint == "" { ". Try " } else { ", " }, prefix + name)
-    }
     let mut listed = 0
+    let emitted = HashSet[String].create()
+    defer emitted.destroy()
+    for name in nearby {
+        let next = append_member_hint(hint, if hint == "" { ". Try " } else { ", " }, prefix + name)
+        if methods_only && next != hint {
+            let _added = emitted.insert(name)
+            listed += 1
+        }
+        hint = next
+    }
+    let limit = if methods_only { 6 } else { 8 }
+    let mut first = true
     for name in methods {
-        if listed >= 8 { break }
-        let separator = if hint == "" { ". Try " } else if nearby.len() > 0 && listed == 0 { ". Available " } else { ", " }
+        if listed >= limit { break }
+        if methods_only && emitted.contains(name) { continue }
+        let separator = if hint == "" { ". Try " } else if nearby.len() > 0 && first { ". Available " } else { ", " }
         let next = append_member_hint(hint, separator, prefix + name)
-        if next != hint { listed += 1 }
+        if next != hint { listed += 1; first = false }
         hint = next
     }
     return hint
@@ -916,7 +929,7 @@ fn parse_struct_literal(st: CompilerState, pos: i64, ty: i64) -> String {
         while i < ivec_len(flags) {
             if !has_decl_flag(ivec_get(flags, i), 16) {
                 let field: String = svec_get(member_names(st, ty), i)
-                let constructors = member_discovery_hint(st, ty, "", false, true)
+                let constructors = member_discovery_hint(st, ty, "", false, true, false)
                 report_error_at(st, pos, "E0212", "cannot construct struct `" + display + "` with private field `" +
                     field + "` outside package `" + svec_get(st.module_packages, owner) + "`" + constructors)
                 break
@@ -980,7 +993,7 @@ fn parse_struct_literal(st: CompilerState, pos: i64, ty: i64) -> String {
         let mut coerced: String = value
         if index < 0 {
             report_error_at(st, field_pos, "E0201", "unknown field `" + field + "` on `" + display + "`" +
-                member_discovery_hint(st, ty, field, true, false))
+                member_discovery_hint(st, ty, field, true, false, false))
         } else if contains_number(seen, index) {
             report_error_at(st, field_pos, "E0200", "duplicate field `" + field + "`")
         } else {
@@ -2648,7 +2661,7 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
     } else if id < 0 {
         if owner != TY_ERROR {
             report_error_at(st, pos, "E0201", "unknown method `" + name + "` on " +
-                diagnostic_type_name(st, owner) + member_discovery_hint(st, owner, name, instance, false))
+                diagnostic_type_name(st, owner) + member_discovery_hint(st, owner, name, instance, false, true))
         }
     } else if has_receiver(st, id) != instance {
         report_error_at(st, pos, "E0202", "incorrect receiver for method `" + name + "`")
