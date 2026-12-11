@@ -1,5 +1,7 @@
 package kova_stage1
 
+import lint.hir_pass
+import lint.rules_cfg
 import parser_atomic
 import rt_atomic_intrinsics.{is_rt_atomic_intrinsic_symbol}
 import opt.generic_gec.{GenericExactEntry, gec_exact_instance}
@@ -2767,6 +2769,11 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
         emit_arguments(st, operands)
     }
     if id >= 0 {
+        if instance && lint_flow_active(st) {
+            if name == "destroy" || name == "close" || name == "release" || name == "shutdown" {
+                lint_flow_binding_event(st, LINT_FLOW_RELEASE, operand_binding(st, receiver, false), pos)
+            }
+        }
         let effects = resolved_scoped_call_effects(st, id, call_effects, operands)
         check_scoped_suspend(st, pos, name, effects)
         check_lazy_call_effects(st, pos, id, name, effects, owner)
@@ -3277,6 +3284,10 @@ fn parse_binary_tail(st: CompilerState, min_prec: i64, initial: String) -> Strin
             }
             write_state_cell(st.expected_expr_ty, expected)
             let prelude: String = end_capture(st, previous)
+            if short_circuit && lint_flow_active(st) && prelude == "" && lint_guards_opposite(lhs, rhs) {
+                if kind == 15 { true_exit = flow_label(st) }
+                else { false_exit = flow_label(st) }
+            }
             lhs = combine_binary(st, pos, kind, lhs, left_ty, rhs, prelude)
             if short_circuit { flow_boolean_result(st, lhs, true_exit, false_exit) }
         }
@@ -3852,6 +3863,7 @@ fn parse_let(st: CompilerState) {
     let bytes = if is_mut == 0 { owned_bytes_evidence(st, ty, init) } else { -1 }
     let name = reg_var(st, name_pos, ty, is_mut)
     let binding = var_count(st) - 1
+    hir_lint_local(st, binding, false, false)
     ivec_set(st.var_bytes_evidence, binding, bytes)
     serial_observe_value(st, init, binding)
     ivec_set(st.var_effect_nodes, binding, target)
@@ -3939,6 +3951,7 @@ fn parse_assignment(st: CompilerState, op: i64) {
     advance(st)
     let id: i64 = lookup_var(st, name)
     flow_capture_assignment(st, id)
+    lint_flow_binding_event(st, LINT_FLOW_WRITE, id, pos)
     record_closure_capture(st, id)
     let whole_binding: bool = peek_kind(st) != 46 && peek_kind(st) != PARAMETER_VALUE_DOT && peek_kind(st) != 91
     let modal_projection = id >= 0 && !whole_binding && modal_binding_downgraded(st, id) &&
@@ -4114,6 +4127,7 @@ fn parse_defer_stmt(st: CompilerState, on_error: bool) {
     }
     if on_error { ivec_set(cleanup, 8, 1) }
     flow_defer_finish(st, cleanup)
+    if lint_flow_active(st) { let _site = lint_flow_event(st, LINT_FLOW_REGISTER, cleanup, origin) }
     write_state_cell(st.return_ty, return_ty)
     write_state_cell(st.loop_depth, depth)
     write_state_cell(st.perf_lint_condition, perf_condition)
@@ -4128,6 +4142,14 @@ fn parse_defer_stmt(st: CompilerState, on_error: bool) {
 
 // A nonempty return value is the last expression of a value block.
 fn parse_stmt(st: CompilerState, allow_tail: bool) -> String {
+    let first = cur_pos(st)
+    let site = if lint_flow_active(st) && peek_kind(st) != 59 { lint_flow_event(st, LINT_FLOW_STMT, -1, first) } else { 0 }
+    let value = parse_stmt_with_policy(st, allow_tail)
+    if site != 0 { ivec_set(site, 1, cur_pos(st)) }
+    return value
+}
+
+fn parse_stmt_with_policy(st: CompilerState, allow_tail: bool) -> String {
     write_state_cell(st.kir_stmt_pos, cur_pos(st))
     if peek_kind(st) != 64 || branch_hint_start(st) {
         return parse_annotated_stmt(st, allow_tail)
@@ -4460,7 +4482,8 @@ fn parse_block_impl(st: CompilerState, allow_tail: bool, returning: bool, activa
     let mut previous = SerialHirCall {}
     while peek_kind(st) != 125 && peek_kind(st) != 0 {
         tail_pos = cur_pos(st)
-        if exits && !reported_unreachable && peek_kind(st) != 59 && read_state_cell(st.emit_lints) != 0 {
+        if exits && !reported_unreachable && peek_kind(st) != 59 && read_state_cell(st.emit_lints) != 0 &&
+            st.hir_lint_findings.is_none() {
             let policy = effective_policy(st, tail_pos, "unreachable_code")
             if policy == POLICY_EXPECT || policy >= POLICY_DENY {
                 warn_policy(st, tail_pos, "unreachable_code", "unreachable statement")
@@ -5151,6 +5174,7 @@ fn emit_declaration(st: CompilerState, declaration: i64, cgu_bodies: BmetaBodyIn
             }
             let moves: bool = ivec_get(ivec_get(declaration_signature, 11), i) != 0
             let binding: String = flow_reg_parameter(st, pos, param_ty, ivec_get(param_mut, i), moves)
+            hir_lint_local(st, var_count(st) - 1, true, i == 0 && container_mut_receiver(st, id))
             track_borrowed_parameter(st, pos, param_ty)
             let type_pos: i64 = ivec_get(ivec_get(declaration_signature, 4), i)
             let type_end: i64 = ivec_get(ivec_get(declaration_signature, 8), i)

@@ -1,6 +1,7 @@
 package kova_stage1
 
 import state
+import lint.registry
 import runtime_abi
 import driver_tool_inputs
 import std.collections.{Vec}
@@ -98,6 +99,12 @@ fn lint_push(st: CompilerState, output: Vec[DriverToolDiagnostic], rule: String,
     })
 }
 
+fn lint_at(st: CompilerState, output: Vec[DriverToolDiagnostic], code: String, message: String, pos: i64) {
+    if pos < 0 { return }
+    lint_push(st, output, driver_lint_rule(code), code, message, svec_get(st.tok_files, pos),
+        token_line(st, pos), ivec_get(st.tok_cols, pos), str_len(token_text(st, pos)), "", 0, 0, "")
+}
+
 fn lint_reference_target_count(st: CompilerState, target: i64) -> i64 {
     if target < 0 { return 0 }
     let key = snapshot_reference_location_key(svec_get(st.tok_files, target), token_offset(st, target))
@@ -183,78 +190,6 @@ fn lint_contains(s: String, needle: String) -> bool {
     let mut i: i64 = 0
     while i + str_len(needle) <= str_len(s) {
         if str_eq(str_slice(s, i, i + str_len(needle)), needle) { return true }
-        i += 1
-    }
-    return false
-}
-
-fn lint_assignment(kind: i64) -> bool {
-    return kind == 61 || (kind >= 18 && kind <= 19) || (kind >= 258 && kind <= 265)
-}
-
-fn lint_mutating_method(name: String) -> bool {
-    return str_eq(name, "push") || str_eq(name, "pop") || str_eq(name, "clear") ||
-        str_eq(name, "set") || str_eq(name, "remove") || str_eq(name, "insert") ||
-        str_eq(name, "resize") || str_eq(name, "append") || str_eq(name, "sort") ||
-        str_eq(name, "destroy") || str_eq(name, "close") || str_eq(name, "send") ||
-        str_eq(name, "write") || str_eq(name, "reset") || str_eq(name, "update")
-}
-
-fn lint_mutated(st: CompilerState, name: String, from: i64) -> bool {
-    let file: String = svec_get(st.tok_files, from)
-    let bounds: i64 = lint_file_tokens(st, file)
-    let end: i64 = ivec_get(bounds, 1)
-    let mut i: i64 = from + 1
-    while i < end {
-        if ivec_get(st.tok_kinds, i) == 1 && str_eq(token_text(st, i), name) {
-            let mut j: i64 = i + 1
-            while j + 1 < end && ivec_get(st.tok_kinds, j) == 46 && ivec_get(st.tok_kinds, j + 1) == 1 {
-                if lint_mutating_method(token_text(st, j + 1)) { return true }
-                j += 2
-            }
-            while j < end && ivec_get(st.tok_kinds, j) == 91 {
-                let mut depth: i64 = 1
-                j += 1
-                while j < end && depth > 0 {
-                    if ivec_get(st.tok_kinds, j) == 91 { depth += 1 }
-                    if ivec_get(st.tok_kinds, j) == 93 { depth -= 1 }
-                    j += 1
-                }
-            }
-            if j < end && lint_assignment(ivec_get(st.tok_kinds, j)) { return true }
-        }
-        i += 1
-    }
-    return false
-}
-
-fn lint_closed(st: CompilerState, name: String, from: i64) -> bool {
-    let file: String = svec_get(st.tok_files, from)
-    let bounds: i64 = lint_file_tokens(st, file)
-    let end: i64 = ivec_get(bounds, 1)
-    let mut i: i64 = from
-    while i < end {
-        if ivec_get(st.tok_kinds, i) == 1 &&
-            (str_eq(token_text(st, i), "defer") || str_eq(token_text(st, i), "return")) {
-            let line: i64 = token_line(st, i)
-            let mut j: i64 = i + 1
-            while j < end && token_line(st, j) == line && j < i + 32 {
-                if ivec_get(st.tok_kinds, j) == 1 && str_eq(token_text(st, j), name) { return true }
-                j += 1
-            }
-        }
-        if ivec_get(st.tok_kinds, i) == 1 && str_eq(token_text(st, i), name) &&
-            i + 2 < end && ivec_get(st.tok_kinds, i + 1) == 46 {
-            let method: String = token_text(st, i + 2)
-            if str_eq(method, "destroy") || str_eq(method, "close") { return true }
-        }
-        if ivec_get(st.tok_kinds, i) == 1 && str_eq(token_text(st, i), name) && i > from && i + 1 < end {
-            let previous: i64 = ivec_get(st.tok_kinds, i - 1)
-            let next: i64 = ivec_get(st.tok_kinds, i + 1)
-            if str_eq(token_text(st, i - 1), "move") { return true }
-            let transferred: bool = previous == 40 || previous == 44
-            if transferred && (next == 41 || next == 44) { return true }
-        }
         i += 1
     }
     return false
@@ -351,31 +286,6 @@ fn lint_unused_variables(st: CompilerState, output: Vec[DriverToolDiagnostic]) {
                 file, line, col, length,
                 if lint_resource(st, ivec_get(st.snapshot_locals, i + 1)) || lint_name_in_file(st, file, "_" + name) { "" } else { "Prefix unused variable with `_`" },
                 offset, offset, "_")
-        }
-        i += 4
-    }
-}
-
-fn lint_unused_mut(st: CompilerState, output: Vec[DriverToolDiagnostic]) {
-    let mut i: i64 = 0
-    while i < ivec_len(st.snapshot_locals) {
-        let pos: i64 = ivec_get(st.snapshot_locals, i)
-        let name: String = svec_get(st.snapshot_local_strings, i / 4 * 2)
-        if ivec_get(st.snapshot_locals, i + 2) != 0 && !str_eq(name, "_") && !str_starts_with(name, "_") &&
-            !lint_mutated(st, name, pos) {
-            let file: String = svec_get(st.tok_files, pos)
-            let line: i64 = token_line(st, pos)
-            let col: i64 = ivec_get(st.tok_cols, pos)
-            if pos > 0 && str_eq(token_text(st, pos - 1), "mut") {
-                let start = token_offset(st, pos - 1)
-                let source = lint_source(st, file)
-                let mut end = start + 3
-                while end < token_offset(st, pos) && (str_at(source, end) == 32 || str_at(source, end) == 9) {
-                    end += 1
-                }
-                lint_push(st, output, "unused_mut", "W0103", "variable `" + name + "` does not need to be mutable",
-                    file, line, col, str_len(name), "Remove `mut`", start, end, "")
-            }
         }
         i += 4
     }
@@ -488,25 +398,6 @@ fn lint_resource(st: CompilerState, ty: i64) -> bool {
             lookup_fn(st, method_name(st, ty, "close")) >= 0))
 }
 
-fn lint_unclosed_resources(st: CompilerState, output: Vec[DriverToolDiagnostic]) {
-    let mut i: i64 = 0
-    while i < ivec_len(st.snapshot_locals) {
-        let pos: i64 = ivec_get(st.snapshot_locals, i)
-        let ty: i64 = ivec_get(st.snapshot_locals, i + 1)
-        let name: String = svec_get(st.snapshot_local_strings, i / 4 * 2)
-        let kind: i64 = aggregate_kind(st, ty)
-        if kind >= 1 && kind <= 3 && !str_eq(name, "_") &&
-            (lookup_fn(st, method_name(st, ty, "destroy")) >= 0 || lookup_fn(st, method_name(st, ty, "close")) >= 0) &&
-            !lint_closed(st, name, pos) {
-            let file: String = svec_get(st.tok_files, pos)
-            lint_push(st, output, "unclosed_resource", "W0108",
-                "resource `" + name + "` is not explicitly closed",
-                file, token_line(st, pos), ivec_get(st.tok_cols, pos), str_len(name), "", 0, 0, "")
-        }
-        i += 4
-    }
-}
-
 fn lint_must_use(st: CompilerState, output: Vec[DriverToolDiagnostic]) {
     let mut i: i64 = 0
     while i < ivec_len(st.must_use_sites) {
@@ -559,12 +450,12 @@ fn hir_lint_collect(st: CompilerState, output: Vec[DriverToolDiagnostic]) {
     if read_state_cell(st.emit_lints) == 0 { return }
     lint_unused_imports(st, output)
     lint_unused_variables(st, output)
-    lint_unused_mut(st, output)
     lint_dead_code(st, output)
-    lint_unreachable(st, output)
+    if let Some(findings) = st.hir_lint_findings {
+        for finding in findings { output.push(finding) }
+    } else { lint_unreachable(st, output) }
     lint_shadowed_bindings(st, output)
     lint_redundant_concat(st, output)
-    lint_unclosed_resources(st, output)
     lint_must_use(st, output)
     lint_deprecated(st, output)
     lint_bare_anyerror_erasure(st, output)
