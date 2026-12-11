@@ -139,14 +139,15 @@ class TestV050BreakingCompilerSyntaxUpgrade(unittest.TestCase):
                         )
                         pos = j
 
-    def test_first_class_bind_projection_escape_pinning_and_bind_mut_rejection(self) -> None:
+    def test_bind_retirement_and_placement_pinning(self) -> None:
         parser_src = (ROOT / "compiler/parser.kova").read_text(encoding="utf-8")
+        migration_src = (ROOT / "compiler/parser_migration.kova").read_text(encoding="utf-8")
         prs_src = (ROOT / "compiler/parser_runtime_support.kova").read_text(encoding="utf-8")
-        self.assertIn("fn parse_bind_projection(", parser_src)
+        self.assertNotIn("fn parse_bind_projection(", parser_src)
+        self.assertIn('report_syntax_migration(st, pos, "bind")', parser_src)
+        self.assertIn('`bind[T](...)` is retired; use `T { ... }`', migration_src)
         self.assertIn('"E0995"', parser_src)
         self.assertIn("[HIR_VOM_MUTABLE_BIND_FORBIDDEN]", parser_src)
-        self.assertIn('"E0930"', parser_src)
-        self.assertIn('"E0935"', parser_src)
         self.assertIn("if ty < first_aggregate_type() && !type_reaches(st, ty, 3, 0)", prs_src)
 
     def test_breaking_single_root_mut_island_aligned_blocks_and_evacuate(self) -> None:
@@ -273,12 +274,10 @@ class TestV050BreakingCompilerSyntaxUpgrade(unittest.TestCase):
         self.assertIn("pub fn map_in_place(", blocks)
         self.assertIn("pub fn into_unique_block_or_clone(", blocks)
 
-    def test_opt2_bind_lazy_field_projection_and_sroa_inlinehint(self) -> None:
-        parser = (ROOT / "compiler/parser.kova").read_text()
+    def test_opt2_struct_field_projection_and_sroa_inlinehint(self) -> None:
         lower_expr = (ROOT / "compiler/llvm_lower_expr.kova").read_text()
         ann_effects = (ROOT / "compiler/annotation_effects.kova").read_text()
 
-        self.assertIn("fn is_pure_projection_kir(", parser)
         self.assertIn("fn lil_try_project_struct_field(", lower_expr)
         self.assertIn("inlinehint", ann_effects)
         self.assertIn("estimate_static_type_bytes", ann_effects)
