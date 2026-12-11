@@ -49,11 +49,10 @@ fn f() { call(arg: str) }
 '''
         output, issues, _ = codemod.analyze(source)
         self.assertEqual(source, output)
-        self.assertEqual(['template', 'len_property'], [i['rule'] for i in issues])
+        self.assertEqual(['len_property'], [i['rule'] for i in issues])
 
     def test_review_items_do_not_change_source(self):
         samples = {
-            'pointer': 'let p: *T = value',
             'ownership': 'let p: own Thing = value',
             'bind': 'let p = bind[Thing](x: 1)',
             'header': 'let x: [hdr:4] Thing = value',
@@ -61,7 +60,7 @@ fn f() { call(arg: str) }
             'lazy_import': 'lazy import std.io',
             'unwrap_or': 'let x = value.unwrap_or(1)',
             'with': 'with (arena) { run() }',
-            'meta_fields': 'for f in meta.fields[T] { run() }',
+            'meta_fields': 'for f in meta.fields[T]() { run() }',
             'export_alias': '@export(symbol: "foo")\nfn f() {}',
         }
         for rule, source in samples.items():
@@ -70,6 +69,18 @@ fn f() { call(arg: str) }
                 self.assertEqual(source, output)
                 self.assertIn(rule, {i['rule'] for i in issues if i['status'] == 'review'})
                 self.assertEqual(output, codemod.analyze(output)[0])
+
+    def test_canonical_spellings_and_non_timer_tick(self):
+        source = '''@export("ffi")
+fn f(a: *mut T, b: *const T, c: *T) {
+    let own = tick(1)
+    let same = (value == own)
+    let x = std.meta.fields(comptime T)
+}
+'''
+        output, issues, _ = codemod.analyze(source)
+        self.assertEqual(source.replace('c: *T', 'c: *const T'), output)
+        self.assertEqual(['pointer'], [item['rule'] for item in issues])
 
     def test_skip_and_modes(self):
         with tempfile.TemporaryDirectory() as tmp:

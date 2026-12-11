@@ -7,8 +7,8 @@ returns success unless input cannot be read/lexed. JSON contains each finding
 and counts by rule and status; skipped files are included with their reason.
 Semantic changes (ownership, lifetimes, scheduling, linking, and fallback
 behavior) are review items, never guessed. A .len read is rewritten only for
-a locally declared String receiver; other receivers need type resolution. Template literals are kept opaque,
-including their interpolation holes, which are flagged for manual review.
+a locally declared String receiver; other receivers need type resolution.
+Template literals, including their interpolation holes, are kept opaque.
 """
 import argparse
 from bisect import bisect_right
@@ -23,7 +23,7 @@ from migrate_v042_syntax import (IDENT, NUMBER, OPERATORS, TAGS, ReviewRequired,
 
 RULES = ('len_property', 'extern_c', 'string_type', 'pointer', 'ownership',
          'bind', 'header', 'tick', 'lazy_import', 'unwrap_or', 'with',
-         'meta_fields', 'export_alias', 'annotation_equals', 'template')
+         'meta_fields', 'export_alias', 'annotation_equals')
 
 
 def tokenize(source):
@@ -180,6 +180,18 @@ def analyze(source):
                            reason=reason, **({'replacement': replacement} if replacement is not None else {})))
         if replacement is not None:
             edits.append((start, end, replacement))
+    def pair_end(i, close):
+        stack = [close]
+        pairs = {'(': ')', '[': ']', '{': '}'}
+        for j in range(i + 1, len(tokens)):
+            t = value(j)
+            if t in pairs:
+                stack.append(pairs[t])
+            elif t == stack[-1]:
+                stack.pop()
+                if not stack:
+                    return j
+        return -1
     for i, tok in enumerate(tokens):
         t = tok[0]
         prev, nxt = value(i-1), value(i+1)
@@ -194,25 +206,30 @@ def analyze(source):
             add('extern_c', i, '"C"', 'canonical C ABI spelling')
         elif t in ('string', 'str') and prev not in ('.', '::') and nxt not in ('.', '::', ':') and type_position(tokens, i):
             add('string_type', i, 'String', 'legacy type spelling')
-        elif t == '*' and type_position(tokens, i) and (tokens[i+1][4] == 'ident' if i+1 < len(tokens) else False):
-            add('pointer', i)
-        elif t == 'own' and nxt and nxt not in ('=', ':', '(', '.', ',') and prev not in ('.', 'let', 'mut'):
+        elif t == '*' and nxt not in ('mut', 'const') and type_position(tokens, i):
+            add('pointer', i, '*const ', 'make the default raw pointer qualifier explicit')
+        elif t == 'own' and nxt and (tokens[i+1][4] == 'ident' or nxt in ('*', '[', '(')) and type_position(tokens, i):
             add('ownership', i)
-        elif t == 'bind' and nxt == '[' and prev != '.':
+        elif t == 'bind' and nxt == '[' and prev not in ('.', 'fn'):
             add('bind', i)
         elif t == 'hdr' and prev == '[' and nxt == ':':
             add('header', i)
         elif t == 'tick' and nxt == '(' and prev not in ('.', 'fn'):
-            add('tick', i, reason='check whether this is a select timer or an ordinary function')
+            end = pair_end(i + 1, ')')
+            if end >= 0 and value(end + 1) == '=>':
+                add('tick', i, reason='convert select duration to nanoseconds, preserving saturation')
         elif t == 'lazy' and nxt == 'import':
             add('lazy_import', i)
         elif t == 'unwrap_or' and prev == '.' and nxt == '(':
             add('unwrap_or', i)
-        elif t == 'with' and nxt == '(' and prev != '.' and value(i+3) != ':':
+        elif t == 'with' and nxt == '(' and prev not in ('.', 'fn') and value(i+3) != ':':
             add('with', i, reason='manager kind requires type information')
-        elif t == 'fields' and prev == '.' and value(i-2) == 'meta':
+        elif ((t in ('fields', 'fields_of') and prev == '.' and value(i-2) == 'meta' and nxt == '[')
+              or (t == 'fields_of' and prev != 'fn' and nxt == '[')):
             add('meta_fields', i)
-        elif t == 'export' and prev == '@' and nxt == '(':
+        elif t == 'export' and prev == '@' and nxt == '(' and any(
+                value(j) in ('name', 'symbol') and value(j + 1) in (':', '=')
+                for j in range(i + 2, pair_end(i + 1, ')'))):
             add('export_alias', i, reason='export name and ABI are externally observable')
         elif t == '=' and i >= 3 and tokens[i-1][4] == 'ident':
             # An equals sign in an annotation argument list only, at top level.
@@ -221,8 +238,6 @@ def analyze(source):
                 j -= 1
             if value(j) == '(' and j >= 2 and value(j-2) == '@':
                 add('annotation_equals', i, ':', 'canonical named annotation argument')
-        elif tok[4] == 'template' and '{' in t.replace('{{', '').replace('}}', ''):
-            add('template', i, reason='inspect interpolation expressions manually')
     out = source
     for start, end, replacement in reversed(edits):
         out = out[:start] + replacement + out[end:]
@@ -249,7 +264,7 @@ def main(argv=None):
     modes.add_argument('--check', action='store_true')
     modes.add_argument('--write', action='store_true')
     modes.add_argument('--report-audit', action='store_true')
-    parser.add_argument('--paths', nargs='+', default=['std', 'compiler', 'tests'])
+    parser.add_argument('--paths', nargs='+', default=['compiler', 'std', 'runtime', 'tests'])
     parser.add_argument('--json', action='store_true')
     args = parser.parse_args(argv)
     results, pending = [], []
