@@ -796,6 +796,85 @@ static void test_singleflight_and_once_map(void) { WS(1470, ws, 4);
                   test_load(&test.calls) == 2); }
         keel_once_map_destroy(test.map); }
     keel_ws_sched_destroy(ws); }
+
+typedef struct {
+    keel_singleflight_t flight;
+    keel_completion_t release_loader;
+    unsigned loads;
+    bool trap;
+} FrozenFlight;
+
+typedef struct {
+    FrozenFlight* test;
+    keel_wait_status_t status;
+    int64_t value;
+    bool shared;
+} FrozenFlightCall;
+
+static int64_t load_frozen_flight(int64_t key, void* arg) {
+    FrozenFlight* test = arg;
+    if (++test->loads == 1) {
+        WAIT_EVENT(3240, &test->release_loader, after(5 * second));
+        if (test->trap) keel_trap("single-flight loader trapped");
+    }
+    return key * 100;
+}
+
+static int64_t run_frozen_flight(void* arg) {
+    FrozenFlightCall* call = arg;
+    FrozenFlight* test = call->test;
+    call->status = keel_singleflight_do_wait(&test->flight, 7, load_frozen_flight, test,
+                                            &call->value, &call->shared, NULL, after(5 * second));
+    return 0;
+}
+
+static void lead_frozen_flight(void* arg) {
+    FrozenFlightCall* call = arg;
+    keel_trap_info_t trap = {0};
+    bool ok = keel_rt_isolate_call(run_frozen_flight, call, NULL, NULL, NULL, &trap);
+    CHECK(3241, ok == !call->test->trap);
+    if (!ok) CHECK(3242, strcmp(trap.message, "single-flight loader trapped") == 0);
+}
+
+static void follow_frozen_flight(void* arg) {
+    (void)run_frozen_flight(arg);
+}
+
+static void test_suspended_singleflight(bool trap) {
+    LOCAL(3243, local, 0);
+    keel_local_sched_set_freeze(local, true);
+    FrozenFlight test = {.trap = trap};
+    keel_singleflight_init(&test.flight);
+    FrozenFlightCall leader = {.test = &test};
+    FrozenFlightCall followers[] = {{.test = &test}, {.test = &test}};
+    SPAWN_LOCAL(3244, local, lead_frozen_flight, &leader);
+    CHECK(3245, !keel_local_sched_wait_idle(local, after(second / 50)) && test.loads == 1);
+    if (KEEL_CORO_FREEZE_SUPPORTED) CHECK(3246, keel_local_sched_stack_stats(local).frozen_live == 1);
+
+    // These calls run on the same worker while the leader's stack is parked.
+    for (size_t i = 0; i < ARRAY_COUNT(followers); ++i) {
+        SPAWN_LOCAL(3247, local, follow_frozen_flight, &followers[i]);
+    }
+    CHECK(3248, !keel_local_sched_wait_idle(local, after(second / 50)) && test.loads == 1);
+    if (KEEL_CORO_FREEZE_SUPPORTED) {
+        CHECK(3254, keel_local_sched_stack_stats(local).frozen_live == 1 + ARRAY_COUNT(followers));
+    }
+    keel_completion_signal(&test.release_loader);
+    LOCAL_IDLE(3249, local, after(5 * second));
+
+    if (!trap) CHECK(3250, leader.status == KEEL_WAIT_OK && leader.value == 700 && !leader.shared);
+    unsigned shared = 0;
+    for (size_t i = 0; i < ARRAY_COUNT(followers); ++i) {
+        CHECK(3251, followers[i].status == KEEL_WAIT_OK && followers[i].value == 700);
+        shared += followers[i].shared;
+    }
+    CHECK(3252, shared == (trap ? 1u : 2u) && test.loads == (trap ? 2u : 1u));
+    FrozenFlightCall retry = {.test = &test};
+    (void)run_frozen_flight(&retry);
+    CHECK(3253, retry.status == KEEL_WAIT_OK && retry.value == 700 && !retry.shared);
+    keel_local_sched_destroy(local);
+}
+
 typedef struct { keel_ws_sched_t* ws;
     keel_local_sched_t* local; keel_mpmc_chan_t* channel; keel_vsupervisor_t* supervisor; keel_cancel_state_t root; keel_shutdown_t never_triggered;
     keel_completion_t owner_parked, child_parked, child_canceled, allow_exit; TEST_ATOMIC(bool) child_exited, owner_exited; bool detached;
@@ -1325,6 +1404,7 @@ int main(void) {
     test_abi_select_inline_fast_path(); test_abi_select_inline_ex_channel_fast_path(); test_abi_select_closed();
     test_abi_select_ticks(); test_abi_select_cancellation(); test_abi_select_cross_carrier();
     test_channel_families(); test_lock_handoffs(); test_comutex_contention(); test_once_retry(); test_singleflight_and_once_map();
+    test_suspended_singleflight(false); test_suspended_singleflight(true);
     test_scope_cleanup(false); test_scope_deadlines(); test_scope_exit_races(); test_scope_cleanup(true);
     test_legacy_scope_outcomes(); test_canceled_scope_join_error();
     test_mpmc_wait_op_arm(); test_mpmc_arm_rendezvous_retire(); test_reserved_select_group(true); test_reserved_select_group(false);

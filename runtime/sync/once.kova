@@ -8,15 +8,20 @@ import rt.sync.blocking.{WaitApply, wait_resource, keel_task_is_canceled}
 import rt.sync.storage.{source_for}
 import rt.sync.os_mutex.{keel_os_mutex_create, keel_os_mutex_delete, keel_os_mutex_lock, keel_os_mutex_unlock}
 
+type FlightCleanup = extern "C" fn(usize, i32)
+
 extern "C" fn abort()
 extern "C" fn calloc(count: usize, width: usize) -> usize
 extern "C" fn free(address: usize)
 extern "C" fn memset(address: usize, byte: i32, length: usize) -> usize
+extern "C" fn keel_cleanup_push(node: usize, kind: i32, cleanup: FlightCleanup, context: usize)
+extern "C" fn keel_cleanup_pop(node: usize)
 
 const ONCE_IDLE: u8 = 0
 const ONCE_RUNNING: u8 = 1
 const ONCE_DONE: u8 = 2
 const ONCE_LEADER: i32 = 7
+const CLEANUP_DEFER: i32 = 0
 
 fn once_elect(owner: usize) -> i32 {
     unsafe {
@@ -107,7 +112,24 @@ fn flight_apply(call_address: usize, head: *mut usize) -> bool {
     }
 }
 
-fn flight_publish(call_address: usize, head: *mut usize, value: i64) {
+fn flight_unlink(source: usize, address: usize) {
+    unsafe {
+        let mut link = ptr.from_addr[*mut usize](source + SOURCE_FLIGHTS)
+        while *link != address { link = ptr.from_addr[*mut usize](*link) }
+        *link = read[FlightEntry](address).next
+    }
+}
+
+fn flight_abandon(address: usize) {
+    let owner = read[FlightEntry](address).flight
+    let source = resource_lock(owner)
+    flight_unlink(source, address)
+    // A waiting caller can become the new leader for this key.
+    resource_publish(source, owner, 0)
+    unsafe { free(address) }
+}
+
+fn flight_publish(call_address: usize, value: i64) {
     unsafe {
         let call = ptr.from_addr[*mut FlightCall](call_address)
         let owner = (*call).entry.flight
@@ -120,9 +142,7 @@ fn flight_publish(call_address: usize, head: *mut usize, value: i64) {
         resource_publish(source, owner, 0)
 
         let locked = resource_lock(owner)
-        let mut link = head
-        while *link != call_address { link = ptr.from_addr[*mut usize](*link) }
-        *link = (*call).entry.next
+        flight_unlink(locked, call_address)
         source_unlock(locked)
     }
 }
@@ -242,23 +262,31 @@ fn load_value(loader: usize, key: i64, ctx: usize) -> i64 {
 fn execute_flight(flight: usize, key: i64, loader: usize, ctx: usize, cache: bool, out: usize,
                   shared: usize, cancel: usize, deadline: i64) -> i32 {
     let source = source_for(flight)
-    let mut call = FlightCall { entry: FlightEntry { next: 0, flight: flight, key: key,
-        value: 0, cache: cache, ready: false }, shared: false }
-    let address = unsafe { builtin.addr(builtin.stack_addr(call)) }
+    // A published entry can be read by other tasks while the loader's stack is frozen.
+    let address = unsafe { calloc(1, sizeof[FlightCall]() as usize) }
+    if address == 0 { return WAIT_CLOSED }
+    write[FlightCall](address, FlightCall { entry: FlightEntry { next: 0, flight: flight, key: key,
+        value: 0, cache: cache, ready: false }, shared: false })
     let apply: WaitApply = |waiter: usize| {
         let link = read[usize](waiter + WAITER_SOURCE) + SOURCE_FLIGHTS
         let head = unsafe { ptr.from_addr[*mut usize](link) }
         return if flight_apply(read[usize](waiter + WAITER_DATA), head) { WAIT_READY } else { WAIT_PENDING }
     }
     let status = wait_resource(source, flight, apply, address, cancel, deadline)
-    if status != WAIT_READY { return status }
-    if !read[FlightCall](address).shared {
-        let head = unsafe { ptr.from_addr[*mut usize](source + SOURCE_FLIGHTS) }
-        flight_publish(address, head, load_value(loader, key, ctx))
+    if status == WAIT_READY {
+        if !read[FlightCall](address).shared {
+            let mut cleanup_node: [4]usize = [0; 4]
+            let cleanup: FlightCleanup = |call: usize, _reason: i32| { flight_abandon(call) }
+            let node = unsafe { builtin.addr(builtin.stack_addr(cleanup_node)) }
+            unsafe { keel_cleanup_push(node, CLEANUP_DEFER, cleanup, address) }
+            flight_publish(address, load_value(loader, key, ctx))
+            unsafe { keel_cleanup_pop(node) }
+        }
+        let result = read[FlightCall](address)
+        if out != 0 { write[i64](out, result.entry.value) }
+        if shared != 0 { write[bool](shared, result.shared) }
     }
-    let result = read[FlightCall](address)
-    if out != 0 { write[i64](out, result.entry.value) }
-    if shared != 0 { write[bool](shared, result.shared) }
+    unsafe { free(address) }
     return status
 }
 
