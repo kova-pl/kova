@@ -141,7 +141,7 @@ pub struct DriverServices {
 }
 pub struct DriverExecutable {
     compile: fn(DriverCommandPlan) -> i64,
-    analyze_overlay: fn(String, String) -> Result[String, String],
+    analyze_overlay: fn(String, String, bool) -> Result[String, String],
     fetch: fn(Vec[String], fn(String) -> bool, fn(String) -> bool) -> i64,
     lsp: fn() -> i64,
 }
@@ -153,7 +153,7 @@ pub fn driver_usage() -> String {
         "  run [file|project] [-- <args...>]\n" +
         "  test [file|project] [--doc] [--json|--format=agent] [--seed=N]\n" +
         "  fmt <file|directory> [--check] [--diff], fmt --stdin\n" +
-        "  lint [file|directory|./...] [--deny-warnings] [--format=json]\n" +
+        "  lint [file|directory|./...] [--deny-warnings] [--perf-hints] [--format=json|agent]\n" +
         "  print-link-args [--target=<triple>] [--emit-obj-runtime] [--json]\n" +
         "  doc [file|directory] [--html] [-o <output>] [--json]\n" +
         "  emit-header <file> -o <header>\n" +
@@ -276,10 +276,11 @@ fn driver_fmt_output(services: DriverServices, report: DriverFmtReport) -> i64 {
 }
 
 fn driver_lint(plan: DriverCommandPlan, services: DriverServices,
-    analyze: fn(String, String) -> Result[String, String]) -> i64 {
+    analyze: fn(String, String, bool) -> Result[String, String]) -> i64 {
     let options = DriverLintOptions {
         deny_warnings: driver_has_option(plan, "--deny-warnings"),
         ai_hints: driver_has_option(plan, "--ai-hints"),
+        perf_hints: driver_has_option(plan, "--perf-hints"),
         strict_ai: driver_has_option(plan, "--strict-ai"),
         show_acked: driver_has_option(plan, "--show-acked"),
         no_baseline: driver_has_option(plan, "--no-baseline"),
@@ -296,7 +297,10 @@ fn driver_lint(plan: DriverCommandPlan, services: DriverServices,
     if (profile != "" || manifest != "") && (profile == "" || (!options.ai_hints && !options.strict_ai)) {
         return driver_write("error: profile attribution requires --ai-hints --profile <file>\n", services.err, DRIVER_USAGE)
     }
-    let report = driver_lint_run_overlay(plan.inputs, options, analyze)
+    let perf_hints = options.perf_hints
+    let report = driver_lint_run_overlay(plan.inputs, options, |path: String, source: String| {
+        return analyze(path, source, perf_hints)
+    })
     defer driver_lint_run_destroy(report)
     if report.status == DRIVER_USAGE {
         for error in report.errors {
@@ -409,7 +413,7 @@ pub fn driver_main_with_compiler(argv: Vec[String], services: DriverServices,
         if agent { return driver_agent_usage(plan, services.out) }
         return driver_usage_errors(plan, services)
     }
-    if agent && plan.action != "help" {
+    if agent && plan.action != "help" && plan.command != "lint" {
         return driver_agent_run(plan, services.compiler, services.out)
     }
     if executable.is_some() && plan.command == "resources" && plan.action == "host" {

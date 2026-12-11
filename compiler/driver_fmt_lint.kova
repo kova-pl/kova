@@ -190,7 +190,7 @@ fn driver_push_finding(items: Vec[DriverToolDiagnostic], item: DriverToolDiagnos
 fn driver_read_findings(snapshot: String, path: String, items: Vec[DriverToolDiagnostic]) -> Result[void, JsonDecodeErr] {
     let cursor = JsonCursor.create(snapshot); try cursor.expect_object_start(); let mut found = false
     while true { let Some(field) = (try cursor.next_object_field()) else { break }
-        if field == "diagnostics" || field == "lints" || field == "large_value_lints" {
+        if field == "diagnostics" || field == "lints" || field == "large_value_lints" || field == "perf_lints" {
             found = true; try cursor.expect_array_start()
             while try cursor.next_array_elem() { let item = try driver_read_finding(cursor, path)
                 // The semantic engine already provides the rules and fix data.
@@ -232,6 +232,7 @@ pub fn driver_lint_paths(inputs: Vec[String], deny_warnings: bool,
 // embedder can pass options without tying lint policy to process-global argv.
 pub struct DriverLintOptions {
     deny_warnings: bool = false, ai_hints: bool = false, strict_ai: bool = false,
+    perf_hints: bool = false,
     show_acked: bool = false, no_baseline: bool = false, baseline: String = "",
     ack: String = "", ack_all: bool = false, reason: String = "", reason_set: bool = false, update_baseline: bool = false,
     fix: bool = false,
@@ -272,6 +273,10 @@ pub fn driver_lint_rule(code: String) -> String {
     if code == "W1208" { return "W_ALLOC_IN_NO_ALLOC" }
     if code == "W1209" { return "W_SUSPEND_IN_NO_SUSPEND" }
     return ""
+}
+
+fn driver_lint_perf_rule(rule: String) -> bool {
+    return rule == "W_PERF_LARGE_PARAM" || rule == "W_PERF_LARGE_RETURN" || rule == "W_PERF_LARGE_PTR_COPY"
 }
 
 fn driver_lint_space(c: i64) -> bool { return c == 32 || c == 9 || c == 10 || c == 13 || c == 11 || c == 12 }
@@ -581,6 +586,12 @@ fn driver_lint_metadata(item: DriverToolDiagnostic, relative: String, symbol: St
     if item.code == "W1207" { finding.category = "tail_latency"; finding.ai_hint = item.message; finding.suggested_annotation = "ref" }
     if item.code == "W1208" { finding.category = "tail_latency"; finding.ai_hint = "Remove the allocation or move it outside the annotated function."; finding.suggested_annotation = "@no_alloc" }
     if item.code == "W1209" { finding.category = "tail_latency"; finding.ai_hint = "Move the suspending operation outside the annotated function."; finding.suggested_annotation = "@no_suspend" }
+    if driver_lint_perf_rule(item.rule) {
+        finding.category = "tail_latency"
+        finding.ai_hint = if item.rule == "W_PERF_LARGE_PARAM" { "Pass a ref or pass only the fields the callee needs." }
+            else if item.rule == "W_PERF_LARGE_RETURN" { "Write into caller-provided storage or return only the fields the caller needs." }
+            else { "Access only the needed fields in place, or move the whole-struct access outside the loop." }
+    }
     return finding
 }
 
@@ -684,9 +695,14 @@ fn driver_lint_apply_baseline(report: DriverLintRun, entries: Vec[DriverLintBase
 // Only successfully analyzed files participate in pruning. A partial run must
 // preserve confirmations for files it did not inspect, including failed targets.
 pub fn driver_lint_prune_baseline(entries: Vec[DriverLintBaselineEntry], warnings: Vec[DriverLintFinding], analyzed: Vec[String]) {
+    driver_lint_prune_active_baseline(entries, warnings, analyzed, true)
+}
+
+fn driver_lint_prune_active_baseline(entries: Vec[DriverLintBaselineEntry], warnings: Vec[DriverLintFinding],
+    analyzed: Vec[String], perf_hints: bool) {
     let keep = Vec[DriverLintBaselineEntry].new(); defer keep.destroy()
     for entry in entries {
-        let mut current = driver_string_index(analyzed, entry.file) < 0
+        let mut current = driver_string_index(analyzed, entry.file) < 0 || (!perf_hints && driver_lint_perf_rule(entry.rule))
         for warning in warnings { if !warning.stale && warning.finding_id == entry.id { current = true } }
         if current { keep.push(entry) }
     }
@@ -755,7 +771,7 @@ pub fn driver_lint_run_overlay(inputs: Vec[String], options: DriverLintOptions,
     }
     if !matched { return driver_lint_usage_error(report, "finding id `" + options.ack + "` does not match a current warning") }
     if options.update_baseline {
-        driver_lint_prune_baseline(entries, report.warnings, report.analyzed)
+        driver_lint_prune_active_baseline(entries, report.warnings, report.analyzed, options.perf_hints)
         if options.reason_set || options.reason != "" { for warning in report.warnings { if warning.ack_status == "unacked" { driver_lint_upsert(entries, warning, options.reason) } } }
     }
     if added || options.update_baseline || (options.ack_all && driver_lint_path_exists(report.baseline_path)) {
@@ -763,6 +779,7 @@ pub fn driver_lint_run_overlay(inputs: Vec[String], options: DriverLintOptions,
         report.acked_count = driver_lint_apply_baseline(report, entries)
     }
     for entry in entries {
+        if !options.perf_hints && driver_lint_perf_rule(entry.rule) { continue }
         if driver_string_index(report.analyzed, entry.file) < 0 { continue }
         let mut current = false; for warning in report.warnings { if warning.finding_id == entry.id { current = true; break } }
         if current { continue }; report.stale_baseline_count += 1
@@ -810,6 +827,7 @@ fn driver_lint_gather(report: DriverLintRun, root: String, options: DriverLintOp
             }; snapshot_files.destroy()
         }
         for item in findings {
+            if driver_lint_perf_rule(item.rule) && (!options.perf_hints || failed) { continue }
             if !ai && (item.code == "W0111" || item.code == "W1202" || item.code == "W1203" || item.code == "W1204") { continue }
             let mut duplicate = false
             for previous in seen { if driver_same_finding(previous, item) { duplicate = true; break } }
@@ -914,6 +932,7 @@ fn driver_lint_ack_args(finding: DriverLintFinding) -> Vec[String] {
     let args = Vec[String].new(); args.push("kova"); args.push("lint")
     if finding.stale { args.push("--update-baseline") }
     else { args.push(finding.diagnostic.file); args.push("--ack"); args.push(finding.finding_id); args.push("--reason"); args.push("<why this is safe>") }
+    if driver_lint_perf_rule(finding.diagnostic.rule) { args.push("--perf-hints") }
     return args
 }
 fn driver_lint_shell_join(args: Vec[String]) -> String {
@@ -972,6 +991,7 @@ pub fn driver_lint_text_report(report: DriverLintRun, options: DriverLintOptions
             if warning.stale { output = output + " (stale)" }; if warning.ack_reason != "" { output = output + " reason: " + warning.ack_reason }
         }
         if driver_lint_fixable(item) { output = output + " [fixable: " + item.fix_title + "]" }
+        if options.ai_hints && driver_lint_perf_rule(item.rule) { output = output + " [hint: " + warning.ai_hint + "]" }
         if options.deny_warnings && warning.ack_status == "unacked" {
             let args = driver_lint_ack_args(warning); output = output + " [ack: " + driver_lint_shell_join(args) + "]"; args.destroy()
         }
@@ -1027,7 +1047,7 @@ pub fn driver_lint_analysis_source(source: String) -> String {
             rule != "W_MISSING_PURE_CANDIDATE" && rule != "W_MISSING_NO_ALLOC_CANDIDATE" &&
             rule != "W_ALLOW_MISSING_REASON" && rule != "W_LARGE_VALUE_COPY" &&
             rule != "W_ALLOC_IN_NO_ALLOC" && rule != "W_SUSPEND_IN_NO_SUSPEND" &&
-            rule != "W_STALE_BASELINE_ENTRY" { i += 1; continue }
+            rule != "W_STALE_BASELINE_ENTRY" && !driver_lint_perf_rule(rule) { i += 1; continue }
         let close = driver_lint_match(tokens, i + 2, "(", ")")
         if close >= tokens.len() { i += 1; continue }
         let begin = tokens.index_get(i).offset; let end = tokens.index_get(close).offset + 1
