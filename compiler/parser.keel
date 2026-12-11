@@ -1784,7 +1784,7 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool, isolating: bool,
     let capture_parameters: i64 = buf_new()
     let loads: i64 = buf_new()
     let mut stack_only: bool = spawning || isolating
-    let mut managed_origin: i64 = old_ambient * 2
+    let mut managed_origin: i64 = if old_ambient > 0 { old_ambient * 4 + PLACEMENT_ARENA } else { 0 }
     i = 0
     while i < ivec_len(captures) {
         let binding: i64 = ivec_get(captures, i)
@@ -1811,7 +1811,7 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool, isolating: bool,
             report_error_at(st, pos, "E0905", "closure cannot capture a reference from an activation")
         }
         let scope: i64 = ivec_get(st.var_managers, binding)
-        if scope > managed_origin { managed_origin = scope }
+        managed_origin = merge_placement_origins(managed_origin, scope)
         buf_push_str(fields, " " + field + ":" + kir_type)
         buf_push_str(initializers, " " + field + "=" + var_kir_value(st, binding))
         buf_push_str(capture_parameters, " " + name + ":" + kir_type)
@@ -3589,7 +3589,7 @@ fn parse_let(st: CompilerState) {
     ivec_set(st.var_evacuation, var_count(st) - 1, evacuation)
     let placement = placement_origin(st, ty, init)
     ivec_set(st.var_managers, binding, placement)
-    let manager_depth = placement / 2
+    let manager_depth = placement_scope_depth(placement)
     let ambient_depth: i64 = read_state_cell(st.ambient_manager_depth)
     ivec_set(st.var_arena_depths, var_count(st) - 1,
         if ambient_depth > manager_depth { ambient_depth } else { manager_depth })
@@ -3776,9 +3776,7 @@ fn parse_assignment(st: CompilerState, op: i64) {
     write_fixed_array_places(st, array_places)
     if !indexed && id >= 0 && writable && !through_heap {
         let placement = placement_origin(st, get_last_ty(st), rhs)
-        if placement > ivec_get(st.var_managers, id) {
-            ivec_set(st.var_managers, id, placement)
-        }
+        ivec_set(st.var_managers, id, merge_placement_origins(ivec_get(st.var_managers, id), placement))
         check_placement_origin_escape(st, rhs_pos, placement, ivec_get(st.var_depths, id))
         flow_binding_event(st, id, 7, pos)
         if whole_binding { flow_binding_event(st, id, 3, pos) }
@@ -6079,7 +6077,7 @@ fn parse_bind_projection(st: CompilerState, pos: i64, type_args: i64) -> String 
         ",\"readonly\":true,\"scope_depth\":" + i64_text(read_state_cell(st.scope_depth)) +
         ",\"fields\":[" + bmeta_join(fact_fields, ",") + "]}"
     let _recorded_fact = svec_push(st.bind_sites, bind_fact)
-    remember_placement_origin(st, final_kir, read_state_cell(st.scope_depth) * 2 + 1)
+    remember_placement_origin(st, final_kir, read_state_cell(st.scope_depth) * 4 + PLACEMENT_BIND)
     set_last_ty(st, ty)
     return final_kir
 }
