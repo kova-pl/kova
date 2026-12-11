@@ -114,6 +114,16 @@ fn build_cache_validate_leaf(path: String) -> Result[String, String] {
     return Ok(if canonical == "" { path } else { canonical })
 }
 
+fn build_cache_parent_path(path: String, root_end: i64) -> Result[String, String] {
+    let real = host_root_path(path)
+    if real != "" { return Ok(real) }
+    if path.len <= root_end { return Ok(path) }
+    let leaf = path_basename(path)
+    if leaf == ".." { return Err("cannot resolve parent directory in cache path: " + path) }
+    let base = try build_cache_parent_path(path_dirname(path), root_end)
+    return Ok(if leaf == "." || leaf == "" { base } else { path_join(base, leaf) })
+}
+
 fn build_cache_root_path(path: String) -> Result[String, String] {
     let windows = unsafe { keel_rt_host_os() } == "windows"
     let drive = windows && has_drive_root(path)
@@ -137,11 +147,17 @@ fn build_cache_root_path(path: String) -> Result[String, String] {
     let leaf = path_basename(clean)
     let parent = if leaf == ".." { clean } else { path_dirname(clean) }
     // Resolve the original parent before interpreting parent-directory components.
-    // An unreachable UNC share still needs a lexical path for cache diagnostics.
-    let base = if unc {
-        let real = host_root_path(parent)
-        if real == "" { build_cas_normalize_path(parent) } else { real }
-    } else { host_weak_path(parent) }
+    // Win32 path lookup can collapse `..` before checking the preceding directory.
+    if windows {
+        let mut offset = root_end - 1
+        while let Some(slash) = find_byte_offset(parent, "/..", offset) {
+            offset = slash + 3
+            if offset < parent.len && str_at(parent, offset) != 47 { continue }
+            let prefix = str_slice(parent, 0, if slash < root_end { root_end } else { slash })
+            if host_root_path(prefix) == "" { return Err("cannot resolve parent directory in cache path: " + parent) }
+        }
+    }
+    let base = try build_cache_parent_path(parent, root_end)
     return build_cache_validate_leaf(if leaf == ".." { base } else { path_join(base, leaf) })
 }
 

@@ -476,6 +476,32 @@ class GitFetchTests(Case):
         self.assertEqual(Path(info["global_cache"]), cache)
         self.ok(["fetch", self.app, "--offline"], env=env)
 
+    @unittest.skipIf(os.name == "nt", "POSIX symlink and parent resolution")
+    def test_git_fetch_and_cas_reject_unresolvable_parent(self) -> None:
+        dangling = self.work / "dangling"
+        dangling.symlink_to(self.work / "missing", target_is_directory=True)
+        for ancestor in (self.work / "missing", dangling):
+            for suffix in ("cache", "cache/nested"):
+                configured = ancestor / ".." / suffix
+                env = {**self.env, "KOVA_CACHE_DIR": str(configured)}
+                for args in (["fetch", self.app], ["cache", "info", "--format=json"]):
+                    with self.subTest(path=configured, command=args[0]):
+                        result = self.invoke(args, env=env)
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn("cannot resolve parent directory in cache path", result.stderr)
+                        self.assertFalse((self.work / "cache").exists())
+
+    def test_git_fetch_creates_missing_cache_directories(self) -> None:
+        for cache in (self.work / "new_cache", self.work / "a" / "b"):
+            with self.subTest(cache=cache):
+                self.assertFalse(cache.exists())
+                env = {**self.env, "KOVA_CACHE_DIR": str(cache)}
+                self.ok(["fetch", self.app], env=env)
+                digest = self.entries(self.app)[0]["hash"][7:]
+                self.assertTrue((cache / "p" / digest[:2] / digest / "mod.kova").is_file())
+                info = json.loads(self.ok(["cache", "info", "--format=json"], env=env).stdout)
+                self.assertEqual(Path(info["global_cache"]), cache)
+
     def test_fetch_publishes_read_only_content_addressed_package(self) -> None:
         self.ok(["fetch", self.app])
         entry = self.entries(self.app)[0]
