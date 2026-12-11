@@ -392,9 +392,12 @@ fn main() -> void {{
     check_lifetimes(calls, results)
     _, _, loop = function(ir, "keel_fn_verify_loop")
     arrays = set(re.findall(r"^  (%[\w.]+) = alloca \[8 x i64\]", loop, re.M))
-    captured = arrays.intersection(re.findall(r"insertvalue \{ i64, ptr \} \{ i64 \d+, ptr null \}, ptr (%[\w.]+), 1", loop))
-    assert captured, "missing aggregate captured by defer"
-    for slot in captured:
+    # Deferred bodies are expanded at exits. Their captured aggregate and its
+    # initial copy must survive continue, break and suspension without a reuse
+    # lifetime, whether cleanup needs a runtime closure or inline statements.
+    assert arrays, "missing aggregate retained by defer"
+    for slot in arrays:
+        assert re.search(rf"getelementptr .* ptr {re.escape(slot)},", loop), slot
         assert not re.search(rf"@llvm.lifetime.\w+\.p0\(ptr {re.escape(slot)}\)", loop)
 
     for level in ("-O0", "-O2"):
