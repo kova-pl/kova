@@ -18,6 +18,7 @@ struct DerivePiece {
 
 enum DeriveArg {
     Name(String),
+    Method(String, i64),
     Number(i64),
     Text(String),
     Type(i64),
@@ -32,6 +33,7 @@ fn derive_piece(out: Vec[DerivePiece], kind: i64, text: String, first: i64, end:
 fn derive_append(out: Vec[DerivePiece], arg: DeriveArg) {
     match arg {
         .Name(name) => { derive_piece(out, TOK_IDENT, name, 0, 0) },
+        .Method(name, trait_ty) => { derive_piece(out, TOK_IDENT, name, -2 - trait_ty, 0) },
         .Number(value) => { derive_piece(out, TOK_INT, i64_text(value), 0, 0) },
         .Text(text) => {
             let quoted = kir_quote(text)
@@ -195,8 +197,10 @@ fn derive_format_item(st: CompilerState, out: Vec[DerivePiece], ty: i64, value: 
         derive_emit(out, ")\n", [])
     } else if derive_supports(st, ty, if debug { "Debug" } else { "Display" },
         if debug { "debug_str" } else { "to_string" }, 1) && ty != 3 {
-        derive_emit(out, "__format_buffer.push_str(@.@())\n",
-            [value, DeriveArg.Name(if debug { "debug_str" } else { "to_string" })])
+        let method = if debug { "debug_str" } else { "to_string" }
+        let trait_ty = lookup_trait(st, if debug { "Debug" } else { "Display" })
+        let target = if trait_ty >= 0 && implements_trait(st, trait_ty, pointee_type(st, ty)) { trait_ty } else { -1 }
+        derive_emit(out, "__format_buffer.push_str(@.@())\n", [value, DeriveArg.Method(method, target)])
     } else {
         derive_emit(out, "__format_buffer.push_str(@)\n", [DeriveArg.Text("<" + type_name(st, ty) + ">")])
     }
@@ -264,7 +268,7 @@ fn derive_clone_value(st: CompilerState, out: Vec[DerivePiece], ty: i64, value: 
     } else if ty == 3 || template_accepts(ty, "") {
         derive_append(out, value)
     } else {
-        derive_emit(out, "@.clone()", [value])
+        derive_emit(out, "@.@()", [value, DeriveArg.Method("clone", -1)])
     }
 }
 
@@ -295,7 +299,7 @@ fn derive_hash_value(st: CompilerState, out: Vec[DerivePiece], ty: i64, value: D
         else if ty == 4 || ty == 15 {
             derive_emit(out, "(if @ == 0.0 { 0 } else { builtin.bitcast[i64](builtin.to[f64](@)) })", [value, value])
         } else if is_integer_type(ty) { derive_emit(out, "builtin.lossy_to[i64](@)", [value]) }
-        else { derive_emit(out, "@.hash()", [value]) }
+        else { derive_emit(out, "@.@()", [value, DeriveArg.Method("hash", -1)]) }
         derive_emit(out, ").wrapping_mul(1099511628211)\n", [])
     }
 }

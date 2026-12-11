@@ -65,6 +65,61 @@ fn main() {
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(json.loads(result.stdout), {"inner": {"value": 7}})
 
+    def test_public_generic_with_private_type_argument(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "wrapper.kova").write_text('''\
+package wrapper
+@derive(Debug, Display, Eq, Hash, Clone, Json)
+pub struct Wrapper[T] { pub value: T }
+''', encoding="utf-8")
+            source = root / "main.kova"
+            source.write_text('''\
+import wrapper.{Wrapper}
+@derive(Debug, Display, Eq, Hash, Clone, Json)
+struct Local { value: i64 }
+fn main() -> i64 {
+    let item = Wrapper[Local] { value: Local { value: 7 } }
+    assert_eq(item.debug_str(), "Wrapper { value: Local { value: 7 } }")
+    assert_eq(item.to_string(), "Wrapper { value: Local { value: 7 } }")
+    let copy = item.clone()
+    assert_eq(item.eq(copy), true)
+    assert_eq(item.hash(), copy.hash())
+    let raw = item.to_json()
+    assert_eq(raw, "{\\"value\\":{\\"value\\":7}}")
+    let decoded = Wrapper[Local].from_json(raw) catch { return 1 }
+    assert_eq(item.eq(decoded), true)
+    println("private generic ok")
+    return 0
+}
+''', encoding="utf-8")
+            result = self.invoke(["run"], source)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(result.stdout.strip(), "private generic ok")
+
+    def test_derived_display_uses_trait_not_inherent_method(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "display.kova"
+            source.write_text('''\
+struct Item { value: i64 }
+impl Display for Item {
+    pub fn to_string(self) -> String { return "trait display" }
+}
+impl Item {
+    pub fn to_string(self) -> i64 { return 42 }
+}
+@derive(Display)
+struct Wrapper[T] { value: T }
+fn main() {
+    let value = Wrapper[Item] { value: Item { value: 7 } }
+    assert_eq(value.to_string(), "Wrapper { value: trait display }")
+    println("trait dispatch ok")
+}
+''', encoding="utf-8")
+            result = self.invoke(["run"], source)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(result.stdout.strip(), "trait dispatch ok")
+
     def test_distribution_generic_derive_keeps_provenance(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -80,7 +135,8 @@ fn main() {
                 "package std.example\n"
                 "@derive(Debug)\n"
                 "pub struct Record[T] { secret: T }\n"
-                "pub fn sample() -> Record[i64] { return Record[i64] { secret: 7 } }\n",
+                "pub fn sample() -> Record[i64] { return Record[i64] { secret: 7 } }\n"
+                "pub fn wrap[T](value: T) -> Record[T] { return Record[T] { secret: value } }\n",
                 encoding="utf-8",
             )
             env = {
@@ -94,8 +150,10 @@ fn main() {
             }
             source = root / "consumer.kova"
             source.write_text(
-                "import std.example.{sample}\n"
-                "fn main() { let _ = sample().debug_str() }\n",
+                "import std.example.{sample, wrap}\n"
+                "@derive(Debug)\nstruct Local { value: i64 }\n"
+                "fn main() { let _ = sample().debug_str()\n"
+                "let _ = wrap(Local { value: 7 }).debug_str() }\n",
                 encoding="utf-8",
             )
             result = self.invoke(["check", "--format=agent"], source, env=env)
