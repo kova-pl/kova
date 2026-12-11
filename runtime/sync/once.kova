@@ -1,13 +1,14 @@
-// State transitions for once initialization and single-flight lookup.
-// Native callers invoke user callbacks between these transitions.
+// Once initialization and per-key single-flight lookups.
 package rt.sync.once
 
-import rt.sync.resources.{resource_lock, resource_publish}
-import rt.sync.waiters.{source_unlock}
+import rt.sync.resources.{resource_lock, resource_publish, Predicate, wait_native}
+import rt.sync.waiters.{source_unlock, SOURCE_FLIGHTS, WAITER_DATA, WAITER_SOURCE, WAIT_READY, WAIT_PENDING,
+                        WAIT_CANCELED, WAIT_CLOSED, read, write}
+import rt.sync.blocking.{WaitApply, wait_resource, keel_task_is_canceled}
+import rt.sync.storage.{source_for}
+import rt.sync.os_mutex.{keel_os_mutex_create, keel_os_mutex_delete, keel_os_mutex_lock, keel_os_mutex_unlock}
 
-import rt.sync.os_mutex.{keel_os_mutex_lock, keel_os_mutex_unlock}
-
-extern "C" fn keel_sync_once_map_release(map: usize)
+extern "C" fn abort()
 extern "C" fn calloc(count: usize, width: usize) -> usize
 extern "C" fn free(address: usize)
 extern "C" fn memset(address: usize, byte: i32, length: usize) -> usize
@@ -17,7 +18,7 @@ const ONCE_RUNNING: u8 = 1
 const ONCE_DONE: u8 = 2
 const ONCE_LEADER: i32 = 7
 
-pub fn once_elect(owner: usize) -> i32 {
+fn once_elect(owner: usize) -> i32 {
     unsafe {
         let once = ptr.from_addr[*mut u8](owner)
         if *once == ONCE_RUNNING { return 0 }
@@ -29,7 +30,7 @@ pub fn once_elect(owner: usize) -> i32 {
     }
 }
 
-pub fn once_publish(owner: usize, initialized: bool) {
+fn once_publish(owner: usize, initialized: bool) {
     let source = unsafe { resource_lock(owner) }
     unsafe {
         let once = ptr.from_addr[*mut u8](owner)
@@ -43,7 +44,8 @@ struct CacheEntry { key: i64, value: i64, ready: bool, calls: u32 }
 
 const CACHE_COUNT_OFFSET: i64 = 768
 
-pub fn flight_init(flight: usize) {
+@export("keel_singleflight_init")
+fn flight_init(flight: usize) {
     let _cleared = unsafe { memset(flight, 0, 776) }
 }
 
@@ -66,7 +68,7 @@ fn cache_flight(flight: usize, key: i64, value: i64) {
     }
 }
 
-pub fn flight_apply(call_address: usize, head: *mut usize) -> bool {
+fn flight_apply(call_address: usize, head: *mut usize) -> bool {
     unsafe {
         let call = ptr.from_addr[*mut FlightCall](call_address)
         let mut state = *call
@@ -105,7 +107,7 @@ pub fn flight_apply(call_address: usize, head: *mut usize) -> bool {
     }
 }
 
-pub fn flight_publish(call_address: usize, head: *mut usize, value: i64) {
+fn flight_publish(call_address: usize, head: *mut usize, value: i64) {
     unsafe {
         let call = ptr.from_addr[*mut FlightCall](call_address)
         let owner = (*call).entry.flight
@@ -129,7 +131,7 @@ pub fn flight_publish(call_address: usize, head: *mut usize, value: i64) {
 struct MapEntry { next: usize, once: u8, key: i64, value: i64, users: usize, cached: bool }
 
 fn kova_once_map_gate(map: usize) -> *mut void {
-    return unsafe { ptr.from_addr[*mut void](map + sizeof[[64]usize]() as usize) }
+    return read[*mut void](map + sizeof[[64]usize]() as usize)
 }
 
 fn map_bucket(map: usize, key: i64) -> *mut usize {
@@ -137,7 +139,7 @@ fn map_bucket(map: usize, key: i64) -> *mut usize {
     return unsafe { ptr.from_addr[*mut usize](map + builtin.lossy_to[usize](((hash ^ (hash >> 32)) & 63) << 3)) }
 }
 
-pub fn once_map_enter(map: usize, key: i64) -> usize {
+fn once_map_enter(map: usize, key: i64) -> usize {
     unsafe {
         let bucket = map_bucket(map, key)
         let gate = kova_once_map_gate(map)
@@ -166,7 +168,7 @@ pub fn once_map_enter(map: usize, key: i64) -> usize {
     }
 }
 
-pub fn once_map_leave(map: usize, address: usize, success: bool, out: *mut i64) {
+fn once_map_leave(map: usize, address: usize, success: bool, out: *mut i64) {
     unsafe {
         let fields = builtin.lossy_to[i64](address)
         let gate = kova_once_map_gate(map)
@@ -188,7 +190,8 @@ pub fn once_map_leave(map: usize, address: usize, success: bool, out: *mut i64) 
     }
 }
 
-pub fn once_map_destroy(map: usize) {
+@export("keel_once_map_destroy")
+fn once_map_destroy(map: usize) {
     if map == 0 { return }
     unsafe {
         for i in 0..64 {
@@ -199,6 +202,109 @@ pub fn once_map_destroy(map: usize) {
                 entry = next
             }
         }
-        keel_sync_once_map_release(map)
+        keel_os_mutex_delete(kova_once_map_gate(map))
+        free(map)
     }
+}
+
+type OnceInitializer = extern "C" fn(usize) -> bool
+type FlightLoader = extern "C" fn(i64, usize) -> i64
+
+@export("keel_once_init")
+pub fn once_init_abi(once: usize) { write[u8](once, ONCE_IDLE) }
+
+fn once_wait_for_leader(owner: usize, cancel: usize, deadline: i64) -> i32 {
+    let elect: Predicate = |address: usize, _a: usize, _b: usize, _c: usize, _node: usize| {
+        return once_elect(address)
+    }
+    return wait_native(owner, elect, 0, 0, 0, unsafe { ptr.from_addr[*mut void](cancel) },
+        deadline, false, false, true)
+}
+
+@export("keel_once_call")
+fn once_call(once: usize, init: usize, arg: usize, cancel: usize, deadline: i64) -> i32 {
+    let status = once_wait_for_leader(once, cancel, deadline)
+    if status != ONCE_LEADER { return status }
+    let mut address = init
+    let callback = read[OnceInitializer](unsafe { builtin.addr(builtin.stack_addr(address)) })
+    let initialized = init != 0 && unsafe { callback(arg) }
+    once_publish(once, initialized)
+    return if initialized { WAIT_READY } else { 6 }
+}
+
+fn load_value(loader: usize, key: i64, ctx: usize) -> i64 {
+    if loader == 0 { return 0 }
+    let mut address = loader
+    let callback = read[FlightLoader](unsafe { builtin.addr(builtin.stack_addr(address)) })
+    return unsafe { callback(key, ctx) }
+}
+
+fn execute_flight(flight: usize, key: i64, loader: usize, ctx: usize, cache: bool, out: usize,
+                  shared: usize, cancel: usize, deadline: i64) -> i32 {
+    let source = source_for(flight)
+    let mut call = FlightCall { entry: FlightEntry { next: 0, flight: flight, key: key,
+        value: 0, cache: cache, ready: false }, shared: false }
+    let address = unsafe { builtin.addr(builtin.stack_addr(call)) }
+    let apply: WaitApply = |waiter: usize| {
+        let link = read[usize](waiter + WAITER_SOURCE) + SOURCE_FLIGHTS
+        let head = unsafe { ptr.from_addr[*mut usize](link) }
+        return if flight_apply(read[usize](waiter + WAITER_DATA), head) { WAIT_READY } else { WAIT_PENDING }
+    }
+    let status = wait_resource(source, flight, apply, address, cancel, deadline)
+    if status != WAIT_READY { return status }
+    if !read[FlightCall](address).shared {
+        let head = unsafe { ptr.from_addr[*mut usize](source + SOURCE_FLIGHTS) }
+        flight_publish(address, head, load_value(loader, key, ctx))
+    }
+    let result = read[FlightCall](address)
+    if out != 0 { write[i64](out, result.entry.value) }
+    if shared != 0 { write[bool](shared, result.shared) }
+    return status
+}
+
+@export("keel_singleflight_do")
+fn singleflight_do(flight: usize, key: i64, loader: usize, ctx: usize, shared: usize) -> i64 {
+    let mut out: i64 = 0
+    let address = unsafe { builtin.addr(builtin.stack_addr(out)) }
+    if execute_flight(flight, key, loader, ctx, true, address, shared, 0, 0) != WAIT_READY {
+        unsafe { abort() }
+    }
+    return out
+}
+
+@export("keel_singleflight_do_wait")
+fn singleflight_do_wait(flight: usize, key: i64, loader: usize, ctx: usize, out: usize,
+                        shared: usize, cancel: usize, deadline: i64) -> i32 {
+    return execute_flight(flight, key, loader, ctx, false, out, shared, cancel, deadline)
+}
+
+@export("keel_once_map_create")
+fn once_map_create() -> usize {
+    let buckets = sizeof[[64]usize]() as usize
+    let map = unsafe { calloc(1, buckets + (sizeof[usize]() as usize)) }
+    if map == 0 { return 0 }
+    let gate = unsafe { keel_os_mutex_create() }
+    if builtin.addr(gate) == 0 {
+        unsafe { free(map) }
+        return 0
+    }
+    write[*mut void](map + buckets, gate)
+    return map
+}
+
+@export("keel_once_map_get_wait")
+fn once_map_get_wait(map: usize, key: i64, loader: usize, ctx: usize, out: *mut i64,
+                     cancel: usize, deadline: i64) -> i32 {
+    if unsafe { keel_task_is_canceled() } { return WAIT_CANCELED }
+    let entry = once_map_enter(map, key)
+    if entry == 0 { return WAIT_CLOSED }
+    let once = entry + 8
+    let mut status = once_wait_for_leader(once, cancel, deadline)
+    if status == ONCE_LEADER {
+        write[i64](entry + 24, load_value(loader, key, ctx))
+        once_publish(once, true)
+        status = WAIT_READY
+    }
+    once_map_leave(map, entry, status == WAIT_READY, out)
+    return status
 }
