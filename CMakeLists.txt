@@ -604,7 +604,7 @@ set(_keel_wasm_micro_sources
     runtime/native/rt_wasm_core.c
     runtime/native/rt_wasm_waker.c
     runtime/native/rt_mem_arena.c
-    runtime/native/rt_mem_island.c
+    runtime/native/rt_mem_storage.c
     runtime/native/rt_retry_counter.c
     runtime/native/rt_types_core.c
     runtime/native/rt_stackless.c

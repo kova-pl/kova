@@ -1128,6 +1128,22 @@ static void check_island_trap(keel_isolated_fn fn, void* arg, const char* messag
 }
 typedef char ChunkHeaderFitsCacheLine[(sizeof(keel_chunk_hdr_t) <= 64) ? 1 : -1];
 typedef struct { keel_island_t* island; void* root; } RootUpdate;
+static int64_t release_missing_foreign_borrow(void* arg) {
+    (void)arg;
+    keel_foreign_borrow_release(5, 17);
+    return 0;
+}
+
+static void test_foreign_borrow_shard_survives_trap(void) {
+    check_island_trap(release_missing_foreign_borrow, NULL, "no active foreign borrow for owner");
+    assert(keel_foreign_borrow_acquire(5, 17, 1));
+    assert(!keel_foreign_borrow_acquire(5, 17, 1));
+    assert(keel_foreign_borrow_count(5, 17) == 1);
+    assert(keel_foreign_borrow_count(5, 18) == 0);
+    keel_foreign_borrow_release(5, 17);
+    assert(keel_foreign_borrow_count(5, 17) == 0);
+}
+
 static void unpin_source_island(void* arg) { keel_island_unpin_mut(arg, 17); }
 static void read_frozen_root(void* arg) { keel_island_t* handle = arg; const unsigned char* value = keel_island_get_root(handle); assert(*value == 11); keel_island_release_frozen(handle); }
 static int64_t set_foreign_island_root(void* arg) { const RootUpdate* update = (const RootUpdate*)arg; keel_island_set_root(update->island, update->root); return 0; }
@@ -1357,7 +1373,7 @@ int main(void) {
         test_shared_write_lock_forces_abort, test_recursive_trap_handler_aborts,
 #endif
         test_suspend_inside_isolation_succeeds, test_custom_mem_manager, test_custom_mem_collection_routing,
-        test_custom_mem_descriptor_reuse, test_modal_islands, test_modal_island_retirement,
+        test_custom_mem_descriptor_reuse, test_foreign_borrow_shard_survives_trap, test_modal_islands, test_modal_island_retirement,
         test_local_gc_cycles_and_poisoning, test_local_gc_deep_graph, test_local_gc_exact_island_edges,
         test_local_gc_quiescence, test_local_gc_layouts,
     };

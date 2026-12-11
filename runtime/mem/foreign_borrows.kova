@@ -1,0 +1,127 @@
+// A sharded table of active foreign borrows, keyed by owner and generation.
+package rt.mem.foreign_borrows
+
+import rt.atomic.{atomic_load_u32, atomic_store_u32, kova_atomic_try_acquire_i32}
+import rt.mem.allocation.{free}
+
+extern "C" fn malloc(size: usize) -> usize
+extern "C" fn keel_mem_foreign_shards() -> usize
+extern "C" fn keel_mem_spin_pause()
+extern "C" fn keel_trap(message: String)
+
+const SHARD_COUNT: u64 = 64
+
+@repr(.c)
+struct Owner {
+    next: usize,
+    id: u64,
+    generation: u64,
+    count: u32,
+}
+
+fn shard_lock(id: u64, generation: u64) -> usize {
+    let hash = id.wrapping_mul(0x9e3779b97f4a7c15) ^ generation
+    let index = ((hash ^ (hash >> 32)) % SHARD_COUNT) as usize
+    let word = sizeof[usize]() as usize
+    let shard = unsafe { keel_mem_foreign_shards() } + index * 2 * word
+    while !kova_atomic_try_acquire_i32(shard, 0, 1, false) {
+        while atomic_load_u32(shard, .Relaxed) != 0 {
+            unsafe { keel_mem_spin_pause() }
+        }
+    }
+    return shard
+}
+
+fn shard_unlock(shard: usize) { atomic_store_u32(shard, 0, .Release) }
+
+fn head(shard: usize) -> *mut usize {
+    return unsafe { ptr.from_addr[*mut usize](shard + sizeof[usize]() as usize) }
+}
+
+fn find_link(shard: usize, id: u64, generation: u64) -> *mut usize {
+    let mut link = head(shard)
+    unsafe {
+        while *link != 0 {
+            let address = *link
+            let owner = *ptr.from_addr[*const Owner](address)
+            if owner.id == id && owner.generation == generation { break }
+            // The list's link is the first field of Owner.
+            link = ptr.from_addr[*mut usize](address)
+        }
+    }
+    return link
+}
+
+fn increment(address: usize, limit: u32) -> bool {
+    unsafe {
+        let entry = ptr.from_addr[*mut Owner](address)
+        let mut owner = *entry
+        if owner.count >= limit { return false }
+        owner.count += 1
+        *entry = owner
+    }
+    return true
+}
+
+@export("keel_foreign_borrow_acquire")
+fn acquire(id: u64, generation: u64, limit: u32) -> bool {
+    if limit == 0 { return false }
+    let shard = shard_lock(id, generation)
+    let owner = unsafe { *find_link(shard, id, generation) }
+    if owner != 0 {
+        let granted = increment(owner, limit)
+        shard_unlock(shard)
+        return granted
+    }
+    shard_unlock(shard)
+
+    let fresh = unsafe { malloc(sizeof[Owner]() as usize) }
+    if fresh == 0 { return false }
+    let locked = shard_lock(id, generation)
+    let existing = unsafe { *find_link(locked, id, generation) }
+    if existing != 0 {
+        let granted = increment(existing, limit)
+        shard_unlock(locked)
+        unsafe { free(fresh) }
+        return granted
+    }
+    unsafe {
+        let first = head(locked)
+        let entry = ptr.from_addr[*mut Owner](fresh)
+        *entry = Owner { next: *first, id: id, generation: generation, count: 1 }
+        *first = fresh
+    }
+    shard_unlock(locked)
+    return true
+}
+
+@export("keel_foreign_borrow_release")
+fn foreign_release(id: u64, generation: u64) {
+    let shard = shard_lock(id, generation)
+    let link = find_link(shard, id, generation)
+    let address = unsafe { *link }
+    if address == 0 {
+        shard_unlock(shard)
+        unsafe { keel_trap("no active foreign borrow for owner") }
+        return
+    }
+    let entry = unsafe { ptr.from_addr[*mut Owner](address) }
+    let mut owner = unsafe { *entry }
+    owner.count -= 1
+    if owner.count != 0 {
+        unsafe { *entry = owner }
+        shard_unlock(shard)
+        return
+    }
+    unsafe { *link = owner.next }
+    shard_unlock(shard)
+    unsafe { free(address) }
+}
+
+@export("keel_foreign_borrow_count")
+fn count(id: u64, generation: u64) -> u32 {
+    let shard = shard_lock(id, generation)
+    defer { shard_unlock(shard) }
+    let address = unsafe { *find_link(shard, id, generation) }
+    return if address == 0 { 0 } else { unsafe { (*ptr.from_addr[*const Owner](address)).count } }
+}
