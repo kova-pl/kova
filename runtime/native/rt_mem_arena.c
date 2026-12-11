@@ -1448,10 +1448,19 @@ static chunk_record_t* find_dma_chunk(arena_mgr_t* mgr, const void* ptr) {
     if (entry) return entry;
     entry = dma_chunk_in_chain(&mgr->lease.oversized, ptr);
     if (entry) return entry;
-    /* Detached chunks are still addressable, including pages beyond the
-     * first 64 KiB of an oversized allocation. */
-    for (arena_dma_pin_t* pin = arena_dma_pins; pin; pin = pin->next) {
-        if (pin->manager == &mgr->public && keel_mem_arena_contains(pin->chunk->base, ptr)) return pin->chunk;
+    /* The pool's owned list is authoritative even after ordinary borrows
+     * detach a chunk from the arena chains. The caller holds chunk_gate and
+     * this manager's admission. Other managers can retire cached bindings
+     * without the gate, so pin a binding before reading its lease pointer. */
+    for (entry = keel_mem_global_chunks.owned_chunks; entry; entry = entry->pool_next) {
+        unsigned expected = ARENA_BOUND;
+        if (!keel_rt_atomic_cas(&entry->binding, &expected, ARENA_BOUND | ARENA_PINNED,
+                                memory_order_acquire, memory_order_relaxed)) continue;
+        bool owned = entry->arena == &mgr->lease;
+        keel_rt_atomic_and(&entry->binding, ~ARENA_PINNED, memory_order_release);
+        /* Admission keeps our own chunk bound and its range stable. Use
+         * used_bytes so later pages of oversized chunks remain eligible. */
+        if (owned && keel_mem_is_arena_chunk(entry) && keel_mem_arena_contains(entry->base, ptr)) return entry;
     }
     return NULL;
 }
