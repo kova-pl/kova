@@ -970,6 +970,30 @@ void keel_coro_disarm_waker(keel_carrier_waker_t waker) {
     current.hooks->disarm(current.carrier, waker);
 }
 
+/* The native ABI owns synchronization object sizes and the process slot.
+ * The language runtime publishes and owns the slot's contents. */
+_Atomic size_t* keel_os_sync_storage(void) {
+    static _Atomic size_t slot;
+    return &slot;
+}
+
+keel_os_mutex_t* keel_os_mutex_create(void) {
+    keel_os_mutex_t* mutex = malloc(sizeof(*mutex));
+    if (mutex && !keel_os_mutex_init(mutex)) { free(mutex); return NULL; }
+    return mutex;
+}
+
+void keel_os_mutex_delete(keel_os_mutex_t* mutex) {
+    keel_os_mutex_destroy(mutex);
+    free(mutex);
+}
+
+keel_os_cond_t* keel_os_cond_create(void) {
+    keel_os_cond_t* cond = malloc(sizeof(*cond));
+    if (cond && !keel_os_cond_init(cond)) { free(cond); return NULL; }
+    return cond;
+}
+
 void keel_carrier_spin_yield(void) { keel_wait_spin_yield(); }
 
 int32_t keel_obs_holder_snapshot(const void* lock, uint64_t waiter, uint32_t site, uint64_t owner) {

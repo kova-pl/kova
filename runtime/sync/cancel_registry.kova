@@ -4,6 +4,7 @@ package rt.sync.cancel_registry
 
 import rt.sync.cancel_layout.{KovaCancelHeader, KovaCancelStorage}
 import rt.sync.legacy_wait_queue.{KovaLegacyWaitQueue, kova_wait_queue_empty, kova_wait_queue_wake_detached}
+import rt.sync.storage.{cancel_registry}
 import rt.sync.os_mutex.{keel_os_mutex_lock, keel_os_mutex_unlock}
 import rt.sync.wait_core.{ADMIT_CLEANUP_RESERVE, CLEANUP_CANCEL, cleanup_reserve_admit, cleanup_reserve_release}
 
@@ -25,12 +26,8 @@ struct KovaCancelSubscriptionFlags { linked: bool, firing: bool }
 @repr(.c)
 struct KovaCancelSubscription { prefix: KovaCancelSubscriptionPrefix, flags: KovaCancelSubscriptionFlags }
 
-@repr(.c)
-struct KovaCancelRegistry { gate: *mut void, drained: *mut void, head: *mut usize }
-
 type KovaCancelNotify = extern "C" fn(usize)
 
-extern "C" fn kova_cancel_registry() -> *const KovaCancelRegistry
 extern "C" fn keel_os_cond_wait(cond: *mut void, gate: *mut void, deadline: u64) -> bool
 extern "C" fn keel_os_cond_broadcast(cond: *mut void)
 extern "C" fn kova_sched_cleanup_reserve() -> *mut void
@@ -111,7 +108,7 @@ pub fn kova_cancel_attach(sub: usize, state: usize, task: usize, notify: usize, 
             flags: KovaCancelSubscriptionFlags { linked: false, firing: false },
         }
         if state == 0 { return false }
-        let registry = *kova_cancel_registry()
+        let registry = *cancel_registry()
         keel_os_mutex_lock(registry.gate)
         let canceled = kova_cancel_is_set_locked(state) || keel_task_exec_canceled(task)
         if !canceled {
@@ -136,7 +133,7 @@ pub fn kova_cancel_attach(sub: usize, state: usize, task: usize, notify: usize, 
 
 pub fn kova_cancel_detach(sub: usize) {
     unsafe {
-        let registry = *kova_cancel_registry()
+        let registry = *cancel_registry()
         keel_os_mutex_lock(registry.gate)
         let flags = kova_cancel_flags(sub)
         if (*flags).linked { kova_cancel_unlink_locked(registry.head, sub) }
@@ -150,7 +147,7 @@ pub fn kova_cancel_detach(sub: usize) {
 pub fn kova_cancel_is_canceled(state: usize) -> bool {
     if state == 0 { return false }
     unsafe {
-        let registry = *kova_cancel_registry()
+        let registry = *cancel_registry()
         keel_os_mutex_lock(registry.gate)
         let canceled = kova_cancel_is_set_locked(state)
         keel_os_mutex_unlock(registry.gate)
@@ -187,7 +184,7 @@ pub fn kova_cancel_unsubscribe(sub: usize) {
 
 fn kova_cancel_propagate(state: usize, task: usize) {
     unsafe {
-        let registry = *kova_cancel_registry()
+        let registry = *cancel_registry()
         keel_os_mutex_lock(registry.gate)
         let canceled = ptr.from_addr[*mut bool](state)
         let first = !*canceled
