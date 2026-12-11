@@ -301,19 +301,21 @@ fn f() -> i64 {
 
     def test_codemod_pattern_bindings_block_module_fallback(self):
         bodies = (
-            'for name in records { name.len }',
-            'for (key, name) in records { name.len }',
-            'let (key, name) = record; name.len',
-            'if let Some(name) = record { name.len }',
-            'while let Some(name) = next() { name.len }',
-            'match record { Some(name) => name.len, _ => 0 }',
-            'match record { name => name.len }',
-            'try work() catch |name| { name.len }',
-            'apply(|name| { name.len })',
-            'apply(|\n name\n| { name.len })',
+            'for error in records { error.len }',
+            'for (key, error) in records { error.len }',
+            'let (key, error) = record; error.len',
+            'if let Some(error) = record { error.len }',
+            'while let Some(error) = next() { error.len }',
+            'match record { Some(error) => error.len, _ => 0 }',
+            'match record { Ok(error) => error.len, _ => 0 }',
+            'match record { error => error.len }',
+            'try work() catch |error| { error.len }',
+            'try work() catch error { error.len }',
+            'apply(|error| { error.len })',
+            'apply(|\n error\n| { error.len })',
         )
         for body in bodies:
-            source = 'const name: String = "hi"\nfn f() { ' + body + ' }\n'
+            source = 'const error: String = "hi"\nfn f() { ' + body + ' }\n'
             with self.subTest(body=body), tempfile.TemporaryDirectory() as directory:
                 path = Path(directory) / 'example.kova'
                 path.write_text(source, encoding='utf-8')

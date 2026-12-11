@@ -231,6 +231,9 @@ def analyze(source, *, audit_ambiguous_lengths=False):
             end = pattern_end(n + 1, 'in')
             if end >= 0:
                 uncertain_pattern(n + 1, end)
+        if (scopes[n] and token[0] == 'catch' and n + 2 < len(tokens)
+                and tokens[n+1][4] == 'ident' and value_at(tokens, n+2) == '{'):
+            uncertain_pattern(n + 1, n + 2)
         if scopes[n] and token[0] == '|':
             # A closure or catch parameter list contains only pattern tokens.
             end = n + 1
