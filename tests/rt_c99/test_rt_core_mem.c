@@ -806,8 +806,26 @@ static bool same_deliveries(const SimReplay* a, const SimReplay* b) {
 }
 
 static void test_deterministic_sim_replay(void) {
-    SimReplay first = run_sim_replay(2026, 0x51); SimReplay second = run_sim_replay(2026, 0x51); assert(first.hash && first.hash == second.hash && first.drops == second.drops && same_deliveries(&first, &second));
+    SimReplay first = run_sim_replay(2026, 0x51);
+    SimReplay second = run_sim_replay(2026, 0x51);
+    assert(first.hash == UINT64_C(15384028677881716744));
+    assert(first.drops == 252 && first.delivery_count == 268);
+    assert(first.hash == second.hash && first.drops == second.drops && same_deliveries(&first, &second));
     assert(first.hash != run_sim_replay(2027, 0x51).hash); assert(first.hash != run_sim_replay(2026, 0x52).hash);
+}
+
+static void test_decision_log_canonical_hash(void) {
+    keel_sim_decision_log_t log;
+    keel_sim_decision_log_init(&log);
+    assert(keel_sim_decision_log_push(&log, (keel_sim_decision_t){KEEL_SIM_STEP_TASK, 0, 42, 4, {0}}));
+    assert(keel_sim_decision_log_push(&log, (keel_sim_decision_t){
+        KEEL_SIM_PAYLOAD_BYTES, 3, 7, 0, {0, 255, 42, 99},
+    }));
+    assert(log.decisions[1].payload[3] == 0);
+    assert(log.transcript_hash == UINT64_C(15716018144929430051));
+    assert(log.transcript_hash == keel_sim_decision_log_hash(&log));
+    log.decisions[1].payload_len = KEEL_SIM_DECISION_PAYLOAD_CAP + 1;
+    assert(keel_sim_decision_log_hash(&log) == 0);
 }
 typedef struct { int handler_calls; const char *kind, *message; int64_t holding_lock; bool ran_after_trap; } TrapProbe;
 static const TrapProbe empty_trap_probe = {.holding_lock = -1};
@@ -1207,7 +1225,7 @@ int main(void) {
         test_os_task_inherited_arena, test_migrating_context,
         test_shared_root_string, test_manual_clock_and_audit, test_allocation_sites_and_audit_json,
         test_allocation_tracking_environment, test_domain_resource_tracking, test_public_test_domain_frame_binding,
-        test_deterministic_sim_replay, test_trap_isolation, test_nested_trap_isolation,
+        test_deterministic_sim_replay, test_decision_log_canonical_hash, test_trap_isolation, test_nested_trap_isolation,
         test_err_mgr_scope, test_nested_err_depth_restore,
 #if !defined(_WIN32)
         test_shared_write_lock_forces_abort, test_recursive_trap_handler_aborts,
