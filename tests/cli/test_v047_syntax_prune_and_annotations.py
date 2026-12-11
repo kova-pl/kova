@@ -189,6 +189,27 @@ fn invoke(callback: fn(mut i64) -> i64) -> i64 {
         self.check(source.replace("callback(value)", "callback(mut value)"), status=0)
         self.check(source.replace("fn(mut i64)", "fn(i64)"), status=0)
 
+    def test_named_callback_mut_parameter_mismatch_and_both_repairs(self):
+        source = """\
+fn next(value: i64) -> i64 { return value + 1 }
+fn invoke(callback: fn(mut i64) -> i64) -> i64 {
+    let mut value: i64 = 1
+    return callback(mut value)
+}
+fn f() -> i64 { return invoke(next) }
+"""
+        entries = [json.loads(line) for line in self.check(source, mode="--format=agent").splitlines()]
+        mismatch, = [item for item in entries if item.get("code")]
+        self.assertEqual(mismatch["code"], "E0202")
+        self.assertIn("add `mut` at the call site", mismatch["hint"])
+        self.assertIn("return a new value", mismatch["hint"])
+
+        self.check(source.replace("invoke(next)", "invoke(|value| { value += 1; return value })"), status=0)
+        self.check(source.replace("fn(mut i64)", "fn(i64)").replace("callback(mut value)", "callback(value)"), status=0)
+
+        escaped = self.check("struct Holder { callback: fn(mut i64) -> i64 }\n")
+        self.assertEqual({item["code"] for item in json.loads(escaped)["diagnostics"]}, {"E0943"})
+
     def test_canonical_syntax_and_user_fields(self):
         self.check("""\
 struct Record { len: i64 }
