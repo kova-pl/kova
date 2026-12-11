@@ -151,14 +151,18 @@ class WorkflowContractTests(unittest.TestCase):
         path = ROOT / ".github/workflows/nightly.yml"
         text = path.read_text()
         data = load_yaml_text(text)
+        build_text = (ROOT / ".github/workflows/_nightly-build.yml").read_text()
+        build_data = load_yaml_text(build_text)
         self.assertIn("cron: '0 18 * * *'", text)
         self.assertIn("workflow_dispatch:", text)
         self.assertIn("date_stamp:", text)
-        self.assertNotIn("CMAKE_BUILD_PARALLEL_LEVEL", text)
-        self.assertEqual(text.count("timeout-minutes: 120"), 7)
+        self.assertIn("include: ${{ fromJson(needs.discover.outputs.matrix) }}", text)
+        self.assertIn("uses: ./.github/workflows/_nightly-build.yml", text)
+        self.assertNotIn("CMAKE_BUILD_PARALLEL_LEVEL", build_text)
+        self.assertEqual(build_text.count("timeout-minutes: 120"), 6)
         for job in ("plan", "linux", "linux-x64-cold-seed", "macos-arm64", "windows-x64",
                     "verify-bundle", "publish"):
-            self.assertIn(f"  {job}:", text)
+            self.assertIn(f"  {job}:", build_text)
         for token in (
             "linux-x86_64",
             "linux-aarch64",
@@ -177,11 +181,21 @@ class WorkflowContractTests(unittest.TestCase):
             "nightly-metadata/$tag/manifest.json",
             "release/SHA256SUMS.txt",
         ):
-            self.assertIn(token, text)
+            self.assertIn(token, build_text)
         if data is not None:
             self.assertEqual(data["on"]["schedule"], [{"cron": "0 18 * * *"}])
-            self.assertEqual(data["permissions"], {"contents": "read"})
-            self.assertEqual(data["jobs"]["publish"]["permissions"], {"contents": "write"})
+            self.assertIn("workflow_dispatch", data["on"])
+            nightly = data["jobs"]["nightly"]
+            self.assertEqual(nightly["strategy"]["matrix"]["include"],
+                             "${{ fromJson(needs.discover.outputs.matrix) }}")
+            self.assertEqual(nightly["needs"], "discover")
+            self.assertEqual(set(nightly["with"]), set(build_data["on"]["workflow_call"]["inputs"]))
+            self.assertEqual(build_data["permissions"], {"actions": "read", "contents": "read"})
+            self.assertEqual(build_data["jobs"]["publish"]["permissions"], {"contents": "write"})
+            for job in ("linux", "linux-x64-cold-seed", "macos-arm64", "windows-x64",
+                        "verify-bundle", "publish"):
+                self.assertEqual(build_data["jobs"][job]["timeout-minutes"], 120)
+            self.assertEqual(build_data["jobs"]["publish"]["needs"], ["plan", "verify-bundle"])
 
     def test_required_checks_match_workflow_job_names(self):
         ci = (ROOT / ".github/workflows/ci.yml").read_text()

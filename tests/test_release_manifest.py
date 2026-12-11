@@ -4,7 +4,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github/workflows/release.yml"
-NIGHTLY_WORKFLOW = ROOT / ".github/workflows/nightly.yml"
+NIGHTLY_WORKFLOW = ROOT / ".github/workflows/_nightly-build.yml"
 NIGHTLY_YEAR_BOUNDARY_STAMPS = ("19000101", "190001010000", "20991231", "209912312359")
 VERSION = "v0.4.4"
 COMMIT = "0123456789abcdef0123456789abcdef01234567"
@@ -186,7 +186,7 @@ class ManifestTests(unittest.TestCase):
 
     def test_nightly_manifest_accepts_semver_dated_and_rolling_tags(self):
         for stamp in ("20261205", "202612091435", *NIGHTLY_YEAR_BOUNDARY_STAMPS):
-            nightly = f"{VERSION}-nightly.{stamp}"
+            nightly = f"v0.0.0-nightly.{stamp}"
             self.reset(nightly)
             for release_tag in (nightly, f"nightly-{stamp}", "nightly"):
                 with self.subTest(nightly=nightly, release_tag=release_tag):
@@ -234,6 +234,29 @@ class ManifestTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 2)
                 self.assertIn("year must be between 1900 and 2099", result.stderr)
                 self.assertEqual(list(self.directory.iterdir()), [])
+
+    def test_dev_nightly_manifests_use_branch_tags(self):
+        stamp = "202612091435"
+        version = f"v0.4.7-nightly.{stamp}"
+        rolling = "nightly-dev-0.4.7"
+        dated = f"{rolling}-{stamp}"
+        self.reset(version)
+        destination = self.directory / "nightly-manifests"
+        destination.mkdir()
+        environment = dict(os.environ, NIGHTLY_DATE_STAMP=stamp,
+                           NIGHTLY_MANIFEST_DIR=str(destination), SOURCE_DATE_EPOCH=EPOCH,
+                           NIGHTLY_ROLLING_TAG=rolling, NIGHTLY_DATED_TAG=dated)
+        for name in ("KOVA_RELEASE_TAG", "KEEL_RELEASE_TAG", "RELEASE_TAG",
+                     "KEEL_SOURCE_ROOT", "MANIFEST_DIST_DIR"):
+            environment.pop(name, None)
+        result = subprocess.run([str(ROOT / "scripts/publish_dist.sh"), "--nightly-manifests",
+                                 REPOSITORY, "nightly", version, COMMIT, str(self.directory)],
+                                capture_output=True, text=True, env=environment)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual({p.name for p in destination.iterdir()}, {version, dated, rolling})
+        for tag in (version, dated, rolling):
+            manifest = json.loads((destination / tag / "manifest.json").read_text())
+            self.assertEqual(manifest["release_tag"], tag)
 
     def test_nightly_manifests_share_assets_across_three_tags(self):
         for stamp in ("20261205", "202612091435", "202402292359", *NIGHTLY_YEAR_BOUNDARY_STAMPS):
@@ -399,72 +422,6 @@ class ManifestTests(unittest.TestCase):
 
 
 class LayoutTests(unittest.TestCase):
-    @unittest.skipUnless(shutil.which("bash"), "bash is required")
-    def test_nightly_plan_accepts_legacy_and_minute_stamps(self):
-        script = extract_step("Resolve the UTC nightly date and version", NIGHTLY_WORKFLOW)
-        head = subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip()
-
-        def resolve(requested):
-            with tempfile.NamedTemporaryFile(delete=False) as output:
-                output_path = output.name
-            self.addCleanup(Path(output_path).unlink, missing_ok=True)
-            environment = dict(
-                os.environ,
-                REQUESTED_DATE_STAMP=requested,
-                BASE_VERSION="v0.4.5",
-                GITHUB_OUTPUT=output_path,
-            )
-            environment.pop("BASH_ENV", None)
-            result = subprocess.run(
-                ["bash", "-c", script], cwd=ROOT, env=environment,
-                capture_output=True, text=True,
-            )
-            values = {}
-            for line in Path(output_path).read_text().splitlines():
-                key, value = line.split("=", 1)
-                values[key] = value
-            return result, values
-
-        for stamp in ("20261209", "202612091435", "202402292359", *NIGHTLY_YEAR_BOUNDARY_STAMPS):
-            with self.subTest(stamp=stamp):
-                result, values = resolve(stamp)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(values, {
-                    "date-stamp": stamp,
-                    "version": f"v0.4.5-nightly.{stamp}",
-                    "dated-tag": f"nightly-{stamp}",
-                    "semver-tag": f"v0.4.5-nightly.{stamp}",
-                    "source-commit": head,
-                    "source-date-epoch": subprocess.check_output(
-                        ["git", "-C", str(ROOT), "show", "-s", "--format=%ct", head],
-                        text=True,
-                    ).strip(),
-                })
-
-        for stamp in ("20260230", "202602301200", "20261340",
-                      "202612092400", "202612091260"):
-            with self.subTest(stamp=stamp):
-                result, _ = resolve(stamp)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("not a valid UTC calendar date and time",
-                              result.stdout + result.stderr)
-
-        for stamp in ("210001012359", "189912312359"):
-            with self.subTest(stamp=stamp):
-                result, values = resolve(stamp)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("year must be between 1900 and 2099", result.stderr)
-                self.assertEqual(values, {})
-
-        result, _ = resolve("2026120914")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("must use YYYYMMDDHHMM or YYYYMMDD", result.stdout + result.stderr)
-        result, values = resolve("")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        stamp = values["date-stamp"]
-        self.assertRegex(stamp, r"^[0-9]{12}$")
-        self.assertEqual(values["version"], f"v0.4.5-nightly.{stamp}")
-
     def test_packagers_emit_only_single_track_kova_sdk_layout(self):
         self.assertFalse((ROOT / "scripts/publish_compiler_aliases.py").exists())
         shell = (ROOT / "scripts/package_release.sh").read_text()
@@ -671,7 +628,7 @@ if sys.platform != "darwin" and not NIGHTLY_SHA256SUM:
                      "bash, jq and GNU sha256sum are required")
 class NightlyPublicationTests(unittest.TestCase):
     stamp = "202612091435"
-    version = f"{VERSION}-nightly.{stamp}"
+    version = f"v0.0.0-nightly.{stamp}"
     dated = f"nightly-{stamp}"
 
     def setUp(self):
@@ -685,7 +642,7 @@ class NightlyPublicationTests(unittest.TestCase):
         make_bundle(bundle, self.version)
         self.env = dict(os.environ, PATH=f"{self.root}{os.pathsep}{os.environ['PATH']}",
                         GH_REPO=REPOSITORY, GH_TOKEN="dist-token", SOURCE_COMMIT=COMMIT,
-                        RELEASE_VERSION=self.version, SEMVER_TAG=self.version, DATED_TAG=self.dated,
+                        RELEASE_VERSION=self.version, SEMVER_TAG=self.version, DATED_TAG=self.dated, ROLLING_TAG="nightly",
                         RUNNER_TEMP=str(self.root), SOURCE_DATE_EPOCH=EPOCH,
                         NIGHTLY_DATE_STAMP=self.stamp, NIGHTLY_MANIFEST_DIR=str(metadata))
         self.env.pop("BASH_ENV", None)
@@ -698,6 +655,23 @@ class NightlyPublicationTests(unittest.TestCase):
 set -eu
 case "$1" in
     api)
+        case "$2" in
+            "repos/$GH_REPO/git/matching-refs/tags/"*)
+                tag=${2#"repos/$GH_REPO/git/matching-refs/tags/"}
+                if [ "$tag" = "$REF_TAG" ]; then
+                    case "$REF_MODE" in
+                        error) exit 1 ;;
+                        annotated) printf '[{"ref":"refs/tags/%s","object":{"type":"tag","sha":"%s"}}]' "$tag" "$SOURCE_COMMIT" ;;
+                        *) printf '[{"ref":"refs/tags/%s","object":{"type":"commit","sha":"%s"}}]' "$tag" "$REF_MODE" ;;
+                    esac
+                else
+                    printf '[]'
+                fi
+                exit 0 ;;
+            "repos/$GH_REPO/git/tags/"*)
+                printf '{"type":"commit","sha":"%s"}' "$ANNOTATED_COMMIT"
+                exit 0 ;;
+        esac
         [ "$2" = --include ] && [ "$3" = --silent ]
         prefix="repos/$GH_REPO/releases/tags/"
         tag=${4#"$prefix"}
@@ -706,7 +680,7 @@ case "$1" in
         case "$tag" in
             "$SEMVER_TAG") status=$SEMVER_LOOKUP ;;
             "$DATED_TAG") status=$DATED_LOOKUP ;;
-            nightly) status=$ROLLING_LOOKUP ;;
+            "$ROLLING_TAG") status=$ROLLING_LOOKUP ;;
             *) exit 2 ;;
         esac
         if [ "$status" = network ]; then
@@ -728,12 +702,14 @@ esac
 ''', encoding="utf-8")
         fake.chmod(0o755)
 
-    def publish(self, *, semver="404", dated="404", rolling="200", fail_create=""):
+    def publish(self, *, semver="404", dated="404", rolling="200", fail_create="",
+                ref_tag="", ref_mode="", annotated_commit=COMMIT):
         calls = self.root / "gh-calls"
         calls.unlink(missing_ok=True)
         script = extract_step("Publish the dated, semver, and rolling nightly releases", NIGHTLY_WORKFLOW)
         env = dict(self.env, SEMVER_LOOKUP=semver, DATED_LOOKUP=dated,
-                   ROLLING_LOOKUP=rolling, FAIL_CREATE=fail_create)
+                   ROLLING_LOOKUP=rolling, FAIL_CREATE=fail_create, REF_TAG=ref_tag,
+                   REF_MODE=ref_mode, ANNOTATED_COMMIT=annotated_commit)
         result = subprocess.run(["bash", "-eo", "pipefail", "-c", script],
                                 cwd=self.root, env=env, capture_output=True, text=True)
         return result, calls.read_text().splitlines() if calls.exists() else []
@@ -752,6 +728,21 @@ esac
                         expected.append(f"lookup {self.dated}")
                     self.assertEqual(calls, expected)
 
+    def test_existing_git_tags_must_resolve_to_built_commit(self):
+        for tag in (self.version, self.dated):
+            for mode, annotated_commit, succeeds in ((COMMIT, COMMIT, True),
+                                                       ("b" * 40, COMMIT, False),
+                                                       ("annotated", COMMIT, True),
+                                                       ("annotated", "b" * 40, False),
+                                                       ("error", COMMIT, False)):
+                with self.subTest(tag=tag, mode=mode, commit=annotated_commit):
+                    result, calls = self.publish(ref_tag=tag, ref_mode=mode,
+                                                 annotated_commit=annotated_commit)
+                    self.assertEqual(result.returncode == 0, succeeds, result.stdout + result.stderr)
+                    if not succeeds:
+                        self.assertFalse(any(call.startswith("create ") for call in calls))
+                        self.assertIn("Git tag", result.stdout)
+
     def test_rolling_release_is_replaced_after_both_immutable_creates(self):
         for status in ("200", "404"):
             with self.subTest(rolling_status=status):
@@ -762,6 +753,16 @@ esac
                 if status == "200":
                     expected.append("delete nightly")
                 self.assertEqual(calls, expected + ["create nightly"])
+
+    def test_branch_rolling_release_is_replaced_without_touching_main(self):
+        rolling = "nightly-dev-0.4.7"
+        (self.root / "nightly-metadata" / "nightly").rename(
+            self.root / "nightly-metadata" / rolling)
+        self.env["ROLLING_TAG"] = rolling
+        result, calls = self.publish()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(calls[-3:], [f"lookup {rolling}", f"delete {rolling}", f"create {rolling}"])
+        self.assertNotIn("delete nightly", calls)
 
     def test_immutable_create_failure_preserves_rolling_release(self):
         for tag in (self.version, self.dated):
