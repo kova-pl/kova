@@ -18,6 +18,7 @@ from generate_std_query_index import mask_keel_source, scan_std
 
 PROGRAM = """\
 import std.collections.{Vec}
+import std.time.{MonoInstant}
 import std.mem.{Block, BufferBuilder, BudgetArenaMgr, GenPool64Mgr, SharedBuffer}
 import std.mem.frozen_version_slot.{FrozenVersionSlot}
 import std.sync.{ByteBoundedChannel, ByteChanErr, Channel, PermitErr, PermitLease, PermitPool, SyncErr}
@@ -76,6 +77,12 @@ fn channels() -> void {
     assert_eq(bytes.recv() catch { -1 }, 42)
 }
 
+fn signed_clock_elapsed() -> void {
+    assert_eq(MonoInstant.new(1).saturating_duration_since(MonoInstant.new(-1)).as_nanos(), 2)
+    assert_eq(MonoInstant.new(-1).saturating_duration_since(MonoInstant.new(1)).as_nanos(), 0)
+
+}
+
 fn memory() -> void {
     let arena = BudgetArenaMgr.new(64)
     defer { unsafe { arena.destroy() } }
@@ -121,6 +128,7 @@ fn main() -> i64 {
     joined catch { return 1 }
     permits()
     channels()
+    signed_clock_elapsed()
     memory()
     println("stdlib pre-1.0 surface PASS")
     return 0
