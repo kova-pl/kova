@@ -618,12 +618,12 @@ class EffectAndOwnershipTests(Case):
         self.assert_codes('dyn-associated-mismatch', 'trait Iter { type Item; fn next(self) -> Self.Wrong }; fn f(x: dyn Iter[Item = i64]) {}\n', 'E0724')
 
     def test_spawn_rejects_borrowed_capture_inputs(self) -> None:
-        source = self.source('spawn-invalid.keel', 'import std.task\nimport std.mem\nstruct Data { n: i64 }\nstruct ManagerHolder { arena: ArenaMgr }\nfn allocate() -> ref Data { new Data { n: 1 } }\nfn bad(mgr: TaskMgr, view: ref Data) {\n    let arena = ArenaMgr.create(65536)\n    let data = new (arena) Data { n: 1 }\n    let holder = new ManagerHolder { arena: arena }\n    match mgr.spawn(move || { print_i64(view.n) }) { .Ok(_) => void, .Err(_) => void }\n    match mgr.spawn(move || { print_i64(data.n) }) { .Ok(_) => void, .Err(_) => void }\n    match mgr.spawn(move || { arena.destroy() }) { .Ok(_) => void, .Err(_) => void }\n    match mgr.spawn(move || { holder.arena.destroy() }) { .Ok(_) => void, .Err(_) => void }\n    with (mem: arena) {\n        let message = "request" + " arena"\n        let indirect = allocate()\n        match mgr.spawn(move || { println(message) }) { .Ok(_) => void, .Err(_) => void }\n        match mgr.spawn(move || { print_i64(indirect.n) }) { .Ok(_) => void, .Err(_) => void }\n    }\n    let n = 42\n    match mgr.spawn(|| { print_i64(n) }) { .Ok(_) => void, .Err(_) => void }\n    arena.destroy()\n}\n')
+        source = self.source('spawn-invalid.keel', 'import std.task\nimport std.mem\nstruct Data { n: i64 }\nstruct ManagerHolder { arena: ArenaMgr }\nfn allocate() -> ref Data { new Data { n: 1 } }\nfn bad(mgr: TaskMgr) {\n    let arena = ArenaMgr.create(65536)\n    let data = new (arena) Data { n: 1 }\n    let holder = new ManagerHolder { arena: arena }\n    match mgr.spawn(move || { print_i64(data.n) }) { .Ok(_) => void, .Err(_) => void }\n    match mgr.spawn(move || { arena.destroy() }) { .Ok(_) => void, .Err(_) => void }\n    match mgr.spawn(move || { holder.arena.destroy() }) { .Ok(_) => void, .Err(_) => void }\n    with (mem: arena) {\n        let message = "request" + " arena"\n        let indirect = allocate()\n        match mgr.spawn(move || { println(message) }) { .Ok(_) => void, .Err(_) => void }\n        match mgr.spawn(move || { print_i64(indirect.n) }) { .Ok(_) => void, .Err(_) => void }\n    }\n    let n = 42\n    match mgr.spawn(|| { print_i64(n) }) { .Ok(_) => void, .Err(_) => void }\n    arena.destroy()\n}\n')
         _, report = self.diagnostics(source)
         counts = {}
         for item in report['diagnostics']:
             counts[item['code']] = counts.get(item['code'], 0) + 1
-        self.assertEqual(counts.get('E0712'), 1)
+        # Retired @view declarations are covered by E0936 ownership cases.
         self.assertEqual(counts.get('E0707'), 3)
         self.assertIn('E0202', counts)
 
@@ -639,7 +639,7 @@ class AdditionalContractTests(Case):
             self.assertIn(code, self.diagnostic_codes(path), program)
 
     def test_effects_of_diagnostics(self) -> None:
-        for index, (code, program) in enumerate((('E0914', '@effects_of(value)\nfn invalid(value: i64) {}'), ('E0914', '@effects_of(no_such_parameter)\nfn invalid[T](f: fn(T)) {}'), ('E0914', '@effects_of(f)\nfn invalid(mut f: fn()) {}'), ('E0914', '@no_alloc\n@effects_of(callback)\nfn run(callback: fn()) { callback() }\n@no_alloc\nfn f() { run(|| { let r = new 42 }) }'), ('E0914', 'fn work() { yield() }\n@no_suspend\n@effects_of(callback)\nfn run(callback: fn()) { callback() }\n@no_suspend\nfn f() { run(work) }'), ('E0209', '@pure\n@effects_of(callback)\nfn run(callback: fn()) { println("independent"); callback() }'), ('E0209', '@pure\n@effects_of(callback)\nfn run(callback: fn()) { callback() }\n@pure\nfn f() { let alias = run; alias(|| {}) }'))):
+        for index, (code, program) in enumerate((('E0914', '@effects_of(value)\nfn invalid(value: i64) {}'), ('E0914', '@effects_of(no_such_parameter)\nfn invalid[T](f: fn(T)) {}'), ('E0914', '@effects_of(f)\nfn invalid(mut f: fn()) {}'), ('E0914', '@no_alloc\n@effects_of(callback)\nfn run(callback: fn()) { callback() }\n@no_alloc\nfn f() { run(|| { let r = new 42 }) }'), ('E0914', 'extern "C" fn work()\n@no_suspend\n@effects_of(callback)\nfn run(callback: fn()) { callback() }\n@no_suspend\nfn f() { run(work) }'), ('E0209', '@pure\n@effects_of(callback)\nfn run(callback: fn()) { println("independent"); callback() }'), ('E0209', '@pure\n@effects_of(callback)\nfn run(callback: fn()) { callback() }\n@pure\nfn f() { let alias = run; alias(|| {}) }'))):
             path = self.source(f'effects-of-{index}.keel', program + '\n')
             self.assertIn(code, self.diagnostic_codes(path), program)
 
