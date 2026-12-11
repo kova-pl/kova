@@ -1631,10 +1631,14 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
         set(_keel_seed_causal_inputs "$<TARGET_OBJECTS:keel_seed_causal_stubs>")
     endif()
     set(_keel_seed_cold_inputs)
+    set(_keel_seed_cancel_inputs)
     if(NOT KEEL_PREBUILT_RUNTIME_DIR)
         add_library(keel_seed_cold_stubs OBJECT bootstrap/seed_cold_stubs.c)
         target_include_directories(keel_seed_cold_stubs PRIVATE runtime/abi/include)
         set(_keel_seed_cold_inputs "$<TARGET_OBJECTS:keel_seed_cold_stubs>")
+        add_library(keel_seed_cancel_stubs OBJECT bootstrap/seed_cancel_stubs.c)
+        target_include_directories(keel_seed_cancel_stubs PRIVATE runtime/abi/include)
+        set(_keel_seed_cancel_inputs "$<TARGET_OBJECTS:keel_seed_cancel_stubs>")
     endif()
     if(NOT _keel_runtime_compiler STREQUAL _keel_stage1_exe)
         # The portable seed imports the capability ABI before it can emit the Kova core.
@@ -1642,6 +1646,7 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
             $<TARGET_OBJECTS:keel_seed_wait_stubs>
             ${_keel_seed_causal_inputs}
             ${_keel_seed_cold_inputs}
+            ${_keel_seed_cancel_inputs}
             bootstrap/seed_core_compat.c
             bootstrap/seed_sim_stubs.c
             ${_kova_seed_type_sources})
@@ -1649,7 +1654,7 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
         target_compile_options(keel_bootstrap_wait_core PRIVATE ${_keel_rt_atomic_flags})
     endif()
     add_executable(kova-seed-boot bootstrap/boot_from_kir.c $<TARGET_OBJECTS:keel_seed_wait_stubs>
-        ${_keel_seed_causal_inputs} ${_keel_seed_cold_inputs})
+        ${_keel_seed_causal_inputs} ${_keel_seed_cold_inputs} ${_keel_seed_cancel_inputs})
     target_link_libraries(kova-seed-boot PRIVATE ${_keel_static_tls_target} keel_llvm_bridge keel_rt)
     if(WIN32)
         # COFF bootstrap extracts only the two UDS compatibility functions.
@@ -2288,6 +2293,7 @@ elseif(_keel_development_config AND NOT KEEL_PREBUILT_RUNTIME_DIR AND _keel_llvm
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_wait_stubs.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_causal_stubs.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_cold_stubs.c"
+                "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_cancel_stubs.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_core_compat.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_sim_stubs.c"
                 ${_keel_seed_context_source}

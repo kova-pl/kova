@@ -186,53 +186,7 @@ static void cancel_detach(keel_cancel_subscription_t* sub) {
     keel_os_mutex_unlock(&cancel_gate);
 }
 
-void keel_cancel_init(keel_cancel_state_t* cs, keel_cancel_state_t* parent, int64_t deadline_ns) {
-    memset(cs, 0, sizeof(*cs));
-    cs->parent = parent;
-    cs->deadline_ns = deadline_ns;
-    /* Parent links and deadlines are immutable once published. */
-    if (parent && parent->deadline_ns > 0 &&
-        (deadline_ns <= 0 || parent->deadline_ns < deadline_ns)) {
-        cs->deadline_ns = parent->deadline_ns;
-    }
-}
-
-void keel_cancel_init_shielded(keel_cancel_state_t* cs, int64_t own_deadline_ns) {
-    keel_cancel_init(cs, NULL, own_deadline_ns);
-    cs->shielded = true;
-}
-
-/* Task groups publish heap-owned states. Standalone C tokens still borrow
- * their parents according to the caller's lifetime contract. */
-struct keel_cancel_owner {
-    keel_cancel_state_t state;
-    struct keel_cancel_owner* parent;
-    atomic_size_t refs;
-};
-
-struct keel_cancel_owner* keel_cancel_owner_retain(const keel_cancel_state_t* state) {
-    struct keel_cancel_owner* owner = state ? state->owner : NULL;
-    if (owner) atomic_fetch_add_explicit(&owner->refs, 1, memory_order_relaxed);
-    return owner;
-}
-
-void keel_cancel_owner_release(struct keel_cancel_owner* owner) {
-    while (owner && atomic_fetch_sub_explicit(&owner->refs, 1, memory_order_acq_rel) == 1) {
-        struct keel_cancel_owner* parent = owner->parent;
-        free(owner);
-        owner = parent;
-    }
-}
-
-static keel_cancel_state_t* cancel_create_owned(keel_cancel_state_t* parent, int64_t deadline_ns) {
-    struct keel_cancel_owner* owner = malloc(sizeof(*owner));
-    if (!owner) return NULL;
-    keel_cancel_init(&owner->state, parent, deadline_ns);
-    owner->state.owner = owner;
-    owner->parent = keel_cancel_owner_retain(parent);
-    atomic_init(&owner->refs, 1);
-    return &owner->state;
-}
+keel_cancel_state_t* kova_cancel_create_owned(keel_cancel_state_t* parent, int64_t deadline_ns);
 
 typedef struct {
     keel_cancel_state_t* state;
@@ -1529,7 +1483,7 @@ static bool task_group_init(task_group_t* group, keel_ws_sched_t* ws, keel_local
     if ((!ws && !local) || !source_init(&group->drain)) return false;
     group->ws = ws;
     group->local = local;
-    group->cancel = cancel_create_owned(parent, deadline_ns);
+    group->cancel = kova_cancel_create_owned(parent, deadline_ns);
     if (group->cancel) return true;
     keel_os_mutex_destroy(&group->drain.gate);
     return false;
