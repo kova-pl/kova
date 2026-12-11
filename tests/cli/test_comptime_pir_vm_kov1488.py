@@ -238,6 +238,14 @@ fn main() -> i64 { return 0 }
         diagnostic = self.reject(fixture, "E0810", "dependency cycle", ".A2047 -> ", ".A0")
         self.assertNotIn("error[E0813]", diagnostic)
 
+    def test_long_nested_generic_type_alias_ring(self):
+        length = 200
+        fixture = self.source("nested_generic_alias_ring", "struct Use { value: A0[i64] }\n" + "".join(
+            f"type A{i}[T] = A{i + 1}[A{i + 2}[T]]\n" for i in range(length - 2)
+        ) + "type A198[T] = A199[A0[T]]\ntype A199[T] = A0[T]\n")
+        diagnostic = self.reject(fixture, "E0810", "dependency cycle", ".A199 -> ", ".A0")
+        self.assertNotIn("error[E0813]", diagnostic)
+
     def test_scalar_call_frames_are_reused(self):
         def allocation_growth(iterations):
             fixture = self.source("scalar_calls", f"""\

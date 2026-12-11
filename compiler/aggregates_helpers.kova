@@ -345,6 +345,39 @@ fn lookup_type_alias(st: CompilerState, name: String) -> i64 {
     return found
 }
 
+struct TypeAliasDependency {
+    alias: i64,
+    pos: i64,
+}
+
+// Check declaration dependencies before parsing any of their type arguments.
+// Exit entries keep the comptime declaration path in sync with the DFS stack.
+fn type_alias_dependency_cycle(st: CompilerState, alias: i64, pos: i64) -> bool {
+    let saved = cur_pos(st)
+    let depth = read_state_cell(st.comptime_declaration_depth)
+    defer {
+        set_pos(st, saved)
+        write_state_cell(st.comptime_declaration_depth, depth)
+    }
+    let work = Vec[TypeAliasDependency].new()
+    defer work.destroy()
+    let visited = HashSet[i64].create()
+    defer visited.destroy()
+    work.push(TypeAliasDependency { alias: alias, pos: pos })
+    while let Some(edge) = work.pop() {
+        if edge.pos < 0 {
+            comptime_leave_declaration(st)
+            let _visited = visited.insert(edge.alias)
+            continue
+        }
+        if visited.contains(edge.alias) { continue }
+        if !comptime_enter_declaration(st, edge.pos, ivec_get(edge.alias, 0)) { return true }
+        work.push(TypeAliasDependency { alias: edge.alias, pos: -1 })
+        collect_type_alias_dependencies(st, edge.alias, work)
+    }
+    return false
+}
+
 fn resolve_type_alias(st: CompilerState, pos: i64, alias: i64, args: i64) -> i64 {
     let saved = cur_pos(st)
     let depth = read_state_cell(st.comptime_declaration_depth)
