@@ -7,7 +7,8 @@ returns success unless input cannot be read/lexed. JSON contains each finding
 and counts by rule and status; skipped files are included with their reason.
 Semantic changes (ownership, lifetimes, scheduling, linking, and fallback
 behavior) are review items, never guessed. A .len read is rewritten only for
-a locally declared String receiver; other receivers need type resolution.
+a locally declared String receiver. Audit mode also reports ambiguous receivers
+for review; the compiler diagnoses typed length properties.
 Template literals, including their interpolation holes, are kept opaque.
 """
 import argparse
@@ -149,7 +150,7 @@ def type_position(tokens, idx):
     return False
 
 
-def analyze(source):
+def analyze(source, *, audit_ambiguous_lengths=False):
     tokens, comments = tokenize(source)
     if any(re.search(r'//\s*codemod-ignore\b', c) for c in comments):
         return source, [], 'codemod-ignore'
@@ -200,7 +201,7 @@ def analyze(source):
             if (string_names[receiver] == 1 and receiver not in other_names
                     and value(i-3) not in ('.', '::')):
                 add('len_property', i, 'len()', 'locally declared String property')
-            else:
+            elif audit_ambiguous_lengths:
                 add('len_property', i, reason='receiver type may have a field named len')
         elif t == '"c"' and prev == 'extern':
             add('extern_c', i, '"C"', 'canonical C ABI spelling')
@@ -224,8 +225,9 @@ def analyze(source):
             add('unwrap_or', i)
         elif t == 'with' and nxt == '(' and prev not in ('.', 'fn') and value(i+3) != ':':
             add('with', i, reason='manager kind requires type information')
-        elif ((t in ('fields', 'fields_of') and prev == '.' and value(i-2) == 'meta' and nxt == '[')
-              or (t == 'fields_of' and prev != 'fn' and nxt == '[')):
+        elif ((t == 'fields' and prev == '.' and value(i-2) == 'meta' and nxt == '[')
+              or (t == 'fields_of' and prev != 'fn' and
+                  (nxt == '[' or (nxt == '(' and value(i+2) == 'comptime')))):
             add('meta_fields', i)
         elif t == 'export' and prev == '@' and nxt == '(' and any(
                 value(j) in ('name', 'symbol') and value(j + 1) in (':', '=')
@@ -280,7 +282,8 @@ def main(argv=None):
                 try:
                     with path.open('r', encoding='utf-8', newline='') as f:
                         source = f.read()
-                    output, issues, skipped = analyze(source)
+                    output, issues, skipped = analyze(
+                        source, audit_ambiguous_lengths=args.report_audit)
                     record['issues'] = issues
                     if skipped:
                         record['skipped'] = skipped

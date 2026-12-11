@@ -337,7 +337,7 @@ fn main() -> i64 {{
                 let wide = builtin.lossy_to[i64](value)
                 let narrow = builtin.lossy_to[i8](value)
                 let bits = builtin.bitcast[u32](value)
-                return wide + builtin.to[i64](narrow) + builtin.to[i64](bits) + text.len
+                return wide + builtin.to[i64](narrow) + builtin.to[i64](bits) + text.len()
             }
         """)
         warnings = self.warnings(path, "--preset=agent", "--no-baseline", status=1)

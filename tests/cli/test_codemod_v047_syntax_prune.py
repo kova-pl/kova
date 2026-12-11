@@ -47,7 +47,8 @@ value.len()
 let read = value.len
 fn f() { call(arg: str) }
 '''
-        output, issues, _ = codemod.analyze(source)
+        self.assertEqual((source, [], None), codemod.analyze(source))
+        output, issues, _ = codemod.analyze(source, audit_ambiguous_lengths=True)
         self.assertEqual(source, output)
         self.assertEqual(['len_property'], [i['rule'] for i in issues])
 
