@@ -67,11 +67,13 @@ static inline bool keel_mem_arena_contains(const keel_chunk_hdr_t* hdr, const vo
     return offset >= first && offset < (uintptr_t)hdr->used_bytes;
 }
 
-#if defined(KEEL_WASM_LEAN_MEM)
-bool keel_mem_arena_owns(const keel_chunk_mgr_t* mgr, const void* ptr);
-void keel_mem_arena_set_frozen(keel_chunk_mgr_t* mgr, bool frozen);
-void keel_mem_arena_adopt(keel_chunk_mgr_t* dst, keel_chunk_mgr_t* src);
-#else
+KEEL_WASM_ABI bool keel_mem_arena_owns(const keel_chunk_mgr_t* mgr, const void* ptr);
+KEEL_WASM_ABI void keel_mem_arena_set_frozen(keel_chunk_mgr_t* mgr, bool frozen);
+KEEL_WASM_ABI void keel_mem_arena_adopt(keel_chunk_mgr_t* dst, keel_chunk_mgr_t* src);
+KEEL_WASM_ABI keel_chunk_mgr_t* keel_mem_island_arena_create(int64_t budget_bytes);
+KEEL_WASM_ABI void keel_mem_island_event(void* island, unsigned event);
+
+#if !defined(KEEL_WASM_LEAN_MEM)
 enum chunk_state { CHUNK_LEASED, CHUNK_CACHED, CHUNK_FROZEN, CHUNK_FROZEN_RETURNED };
 enum chunk_kind { CHUNK_RAW, CHUNK_ARENA, CHUNK_ARENA_LARGE, CHUNK_LOCAL_GC };
 enum arena_state {
@@ -173,86 +175,4 @@ bool keel_mem_admit_arena_ref(chunk_record_t* entry, const void* ptr, const uint
 void keel_mem_adjust_arena_borrows(chunk_record_t* entry, int delta, enum arena_state state);
 #endif
 
-static inline bool island_require_frozen(const keel_island_t* island) {
-    if (keel_island_is_frozen(island)) return true;
-    keel_trap(KEEL_RT_TRAP_TEXT("operation requires a frozen island"));
-    return false;
-}
-
-static inline bool keel_mem_island_require_unpinned(uint32_t pin_depth) {
-    if (!pin_depth) return true;
-    keel_trap(KEEL_RT_TRAP_TEXT("operation requires an unpinned island"));
-    return false;
-}
-
-static inline void keel_mem_island_pin_mut(uint32_t* depth, uint64_t* pinned_fiber, uint64_t fiber_id) {
-    if (*depth && *pinned_fiber != fiber_id) {
-        keel_trap(KEEL_RT_TRAP_TEXT("mutable island is pinned by another fiber"));
-        return;
-    }
-    if (*depth == UINT32_MAX) {
-        keel_trap(KEEL_RT_TRAP_TEXT("mutable island pin overflow"));
-        return;
-    }
-    *pinned_fiber = fiber_id;
-    ++*depth;
-}
-
-static inline bool keel_mem_island_unpin_mut(uint32_t* depth, uint64_t* pinned_fiber, uint64_t fiber_id) {
-    if (!*depth || *pinned_fiber != fiber_id) {
-        keel_trap(KEEL_RT_TRAP_TEXT("invalid mutable island unpin"));
-        return false;
-    }
-    if (--*depth == 0) {
-        *pinned_fiber = 0;
-        return true;
-    }
-    return false;
-}
-
-static inline size_t island_import_index(keel_island_t* const* imports, size_t count, uint64_t id) {
-    size_t lo = 0;
-    size_t hi = count;
-    while (lo < hi) {
-        size_t mid = lo + (hi - lo) / 2;
-        if (imports[mid]->mgr_id < id) lo = mid + 1;
-        else hi = mid;
-    }
-    return lo;
-}
-
-static inline bool island_reserve_imports(keel_island_t*** imports, size_t count, size_t* capacity, size_t extra) {
-    const size_t limit = SIZE_MAX / sizeof(**imports);
-    if (extra > limit - count) return false;
-    size_t need = count + extra;
-    if (need <= *capacity) return true;
-    size_t cap = *capacity < 4 ? 4 : *capacity;
-    while (cap < need) cap = cap > limit / 2 ? need : cap * 2;
-    keel_island_t** resized = realloc(*imports, cap * sizeof(*resized));
-    if (!resized) return false;
-    *imports = resized;
-    *capacity = cap;
-    return true;
-}
-
-static inline const void* keel_mem_island_import_frozen(keel_island_t*** imports, size_t* count, size_t* capacity,
-                                        keel_island_t* src) {
-    if (!island_require_frozen(src)) return NULL;
-    size_t pos = island_import_index(*imports, *count, src->mgr_id);
-    if (pos == *count || (*imports)[pos] != src) {
-        if (!island_reserve_imports(imports, *count, capacity, 1)) {
-            keel_trap(KEEL_RT_TRAP_TEXT("island import allocation failed"));
-            return NULL;
-        }
-        if (!keel_island_retain_frozen(src)) return NULL;
-        memmove(*imports + pos + 1, *imports + pos, (*count - pos) * sizeof(**imports));
-        (*imports)[pos] = src;
-        ++*count;
-    }
-    return src->root;
-}
-#if !defined(KEEL_WASM_LEAN_MEM)
-void keel_mem_island_drop_ref(keel_island_t* island, keel_island_t** pending);
-void keel_mem_island_reclaim(keel_island_t* pending);
-#endif
 #endif /* !__cplusplus */

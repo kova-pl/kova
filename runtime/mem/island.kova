@@ -1,0 +1,401 @@
+// Mutable island ownership and the frozen import DAG.
+package rt.mem.island
+
+import rt.atomic.{atomic_cmpxchg_u64_raw, atomic_fetch_sub_u64, atomic_load_u32,
+                  atomic_load_u64, atomic_store_u32, atomic_store_u64}
+import rt.mem.allocation.{calloc, free, realloc}
+import rt.mem.owners.{Imports, Pin, adjust_pin, require_unpinned}
+
+extern "C" fn keel_mem_island_arena_create(budget: i64) -> usize
+extern "C" fn keel_mem_arena_owns(manager: usize, address: usize) -> bool
+extern "C" fn keel_mem_arena_set_frozen(manager: usize, frozen: bool)
+extern "C" fn keel_mem_arena_adopt(parent: usize, child: usize)
+extern "C" fn keel_mem_island_event(island: usize, event: u32)
+extern "C" fn keel_chunk_mgr_stats(manager: usize) -> ArenaStats
+extern "C" fn keel_chunk_mgr_dispose(manager: usize)
+extern "C" fn keel_chunk_mgr_alloc_aligned(manager: usize, size: usize, alignment: usize) -> usize
+extern "C" fn keel_trap(message: String)
+extern "C" fn memmove(dest: usize, source: usize, bytes: usize) -> usize
+
+const MUTABLE: u32 = 0
+const FROZEN: u32 = 1
+const EVENT_CREATE: u32 = 0
+const EVENT_FREEZE: u32 = 1
+const EVENT_ADOPT: u32 = 2
+const EVENT_RELEASE: u32 = 3
+
+@repr(.c)
+struct Arena {
+    chunk: usize,
+    id: u64,
+    generation: u64,
+    budget: i64,
+}
+
+@repr(.c)
+struct ArenaStats {
+    used: i64,
+    objects: i64,
+    borrows: i32,
+}
+
+// These records match keel_island_t. Keep the atomic mode and reference
+// count separate from fields written only by the exclusive owner.
+@repr(.c)
+struct Identity {
+    mode: u32,
+    id: u64,
+    manager: usize,
+}
+
+@repr(.c)
+struct Links {
+    imports: Imports,
+    root: usize,
+    release_next: usize,
+}
+
+@repr(.c)
+struct Island {
+    identity: Identity,
+    pin: Pin,
+    refs: u64,
+    links: Links,
+}
+
+fn read[T](address: usize) -> T {
+    return unsafe { ptr_load[T](builtin.lossy_to[i64](address), 0) }
+}
+
+fn write[T](address: usize, value: T) {
+    unsafe { ptr_store[T](builtin.lossy_to[i64](address), 0, value) }
+}
+
+fn pin_address(island: usize) -> usize { return island + sizeof[Identity]() as usize }
+fn refs_address(island: usize) -> usize { return pin_address(island) + sizeof[Pin]() as usize }
+fn links_address(island: usize) -> usize { return refs_address(island) + sizeof[u64]() as usize }
+
+fn pin_at(island: usize) -> *mut Pin {
+    return unsafe { ptr.from_addr[*mut Pin](pin_address(island)) }
+}
+
+fn imports_at(island: usize) -> *mut Imports {
+    return unsafe { ptr.from_addr[*mut Imports](links_address(island)) }
+}
+
+fn require_mutable(island: usize) -> bool {
+    if island != 0 && atomic_load_u32(island, .Acquire) == MUTABLE { return true }
+    unsafe { keel_trap("operation requires a mutable island") }
+    return false
+}
+
+fn require_frozen(island: usize) -> bool {
+    if is_frozen(island) { return true }
+    unsafe { keel_trap("operation requires a frozen island") }
+    return false
+}
+
+@export("keel_island_create")
+fn create(budget: i64) -> usize {
+    let island = unsafe { calloc(1, sizeof[Island]() as usize) }
+    if island == 0 { return 0 }
+    let manager = unsafe { keel_mem_island_arena_create(budget) }
+    if manager == 0 {
+        unsafe { free(island) }
+        return 0
+    }
+    write[Identity](island, Identity { mode: MUTABLE, id: read[Arena](manager).id, manager: manager })
+    unsafe { keel_mem_island_event(island, EVENT_CREATE) }
+    return island
+}
+
+@export("keel_island_pin_mut")
+fn pin(island: usize, fiber: u64) {
+    if require_mutable(island) { let _ = adjust_pin(pin_at(island), fiber, false) }
+}
+
+@export("keel_island_unpin_mut")
+fn unpin(island: usize, fiber: u64) {
+    if require_mutable(island) { let _ = adjust_pin(pin_at(island), fiber, true) }
+}
+
+@export("keel_island_is_pinned")
+fn is_pinned(island: usize) -> bool {
+    return island != 0 && read[Pin](pin_address(island)).depth != 0
+}
+
+@export("keel_island_is_frozen")
+fn is_frozen(island: usize) -> bool {
+    return island != 0 && atomic_load_u32(island, .Acquire) == FROZEN
+}
+
+@export("keel_island_mgr_id")
+fn manager_id(island: usize) -> u64 {
+    return if island == 0 { 0 } else { read[Identity](island).id }
+}
+
+@export("keel_island_get_manager")
+fn manager(island: usize) -> usize {
+    return if island == 0 { 0 } else { read[Identity](island).manager }
+}
+
+@export("keel_island_get_root")
+fn root(island: usize) -> usize {
+    return if island == 0 { 0 } else { read[Links](links_address(island)).root }
+}
+
+fn update_root(island: usize, value: usize) {
+    let address = links_address(island)
+    let mut links = read[Links](address)
+    links.root = value
+    write[Links](address, links)
+}
+
+@export("keel_island_set_root")
+fn set_root(island: usize, value: usize) {
+    if !require_mutable(island) { return }
+    if value != 0 && !unsafe { keel_mem_arena_owns(manager(island), value) } {
+        unsafe { keel_trap("island root must belong to its island") }
+        return
+    }
+    update_root(island, value)
+}
+
+@export("keel_island_freeze")
+fn freeze(island: usize) -> usize {
+    if !require_mutable(island) || !require_unpinned(read[Pin](pin_address(island)).depth) { return 0 }
+    unsafe { keel_mem_arena_set_frozen(manager(island), true) }
+    atomic_store_u64(refs_address(island), 1, .Release)
+    atomic_store_u32(island, FROZEN, .Release)
+    unsafe { keel_mem_island_event(island, EVENT_FREEZE) }
+    return island
+}
+
+@export("keel_island_try_thaw")
+fn try_thaw(island: usize) -> bool {
+    if !is_frozen(island) || !atomic_cmpxchg_u64_raw(refs_address(island), 1, 0, 0) { return false }
+    unsafe { keel_mem_arena_set_frozen(manager(island), false) }
+    atomic_store_u32(island, MUTABLE, .Release)
+    return true
+}
+
+@export("keel_island_retain_frozen")
+fn retain(island: usize) -> usize {
+    if !require_frozen(island) { return 0 }
+    let address = refs_address(island)
+    while true {
+        let refs = atomic_load_u64(address, .Relaxed)
+        if refs == 0 || refs == ~(0 as u64) {
+            unsafe { keel_trap("invalid frozen island retain") }
+            return 0
+        }
+        if atomic_cmpxchg_u64_raw(address, refs, refs + 1, 0) { return island }
+    }
+    return 0
+}
+
+@export("keel_island_import_frozen")
+fn import_frozen(dst: usize, src: usize) -> usize {
+    if !require_mutable(dst) { return 0 }
+    return import_island(imports_at(dst), src)
+}
+
+fn merge_imports(destination: *mut Imports, source: Imports) {
+    if source.count == 0 { return }
+    let mut dest = unsafe { *destination }
+    let mut left = dest.count
+    let mut right = source.count
+    let end = left + right
+    let mut write_at = end
+    let width = sizeof[usize]() as usize
+    while left != 0 && right != 0 {
+        let a = import_at(dest, left - 1)
+        let b = import_at(source, right - 1)
+        let from_left = manager_id(a) >= manager_id(b)
+        write_at -= 1
+        write[usize](dest.islands + write_at * width, if from_left { a } else { b })
+        if from_left {
+            left -= 1
+            if a == b {
+                release(b)
+                right -= 1
+            }
+        } else {
+            right -= 1
+        }
+    }
+    while right != 0 {
+        write_at -= 1
+        right -= 1
+        write[usize](dest.islands + write_at * width, import_at(source, right))
+    }
+    let merged = end - write_at
+    unsafe {
+        let _ = memmove(dest.islands + left * width, dest.islands + write_at * width, merged * width)
+        dest.count = left + merged
+        *destination = dest
+    }
+}
+
+@export("keel_island_adopt")
+fn adopt(parent: usize, child: usize) -> usize {
+    if !require_mutable(parent) || !require_mutable(child) ||
+        !require_unpinned(read[Pin](pin_address(child)).depth) { return 0 }
+    if parent == child {
+        unsafe { keel_trap("an island cannot adopt itself") }
+        return 0
+    }
+    let dst = manager(parent)
+    let src = manager(child)
+    let remaining = read[Arena](dst).budget - unsafe { keel_chunk_mgr_stats(dst) }.used
+    if unsafe { keel_chunk_mgr_stats(src) }.used > remaining {
+        unsafe { keel_trap("island adoption exceeds the destination budget") }
+        return 0
+    }
+    let child_links = read[Links](links_address(child))
+    let destination = imports_at(parent)
+    if !reserve_imports(destination, child_links.imports.count) {
+        unsafe { keel_trap("island import allocation failed") }
+        return 0
+    }
+    unsafe { keel_mem_arena_adopt(dst, src) }
+    merge_imports(destination, child_links.imports)
+    free_island(child, child_links)
+    unsafe { keel_mem_island_event(parent, EVENT_ADOPT) }
+    return child_links.root
+}
+
+fn free_island(island: usize, links: Links) {
+    unsafe {
+        free(links.imports.islands)
+        keel_mem_island_event(island, EVENT_RELEASE)
+        free(island)
+    }
+}
+
+// The last reference moves an island to the intrusive reclaim worklist.
+fn enqueue_release(island: usize, pending: usize) -> usize {
+    if atomic_fetch_sub_u64(refs_address(island), 1) != 1 { return pending }
+    let address = links_address(island)
+    let mut links = read[Links](address)
+    links.release_next = pending
+    write[Links](address, links)
+    return island
+}
+
+@export("keel_mem_island_drop_ref")
+fn drop_ref(island: usize, pending: *mut usize) {
+    unsafe { *pending = enqueue_release(island, *pending) }
+}
+
+@export("keel_mem_island_reclaim")
+fn reclaim(mut pending: usize) {
+    while pending != 0 {
+        let island = pending
+        let links = read[Links](links_address(island))
+        pending = links.release_next
+        unsafe { keel_chunk_mgr_dispose(manager(island)) }
+        for i in 0..(links.imports.count as i64) {
+            pending = enqueue_release(import_at(links.imports, i as usize), pending)
+        }
+        free_island(island, links)
+    }
+}
+
+@export("keel_island_release_frozen")
+fn release(island: usize) {
+    if require_frozen(island) { reclaim(enqueue_release(island, 0)) }
+}
+
+@export("keel_island_destroy")
+fn destroy(island: usize) {
+    if island == 0 || !require_unpinned(read[Pin](pin_address(island)).depth) { return }
+    if is_frozen(island) { release(island) } else { reclaim(island) }
+}
+
+@export("keel_island_create_root")
+fn create_root(budget: i64, size: i64, alignment: i64) -> usize {
+    let island = create(budget)
+    if island != 0 && size >= 0 && alignment > 0 {
+        let value = unsafe { keel_chunk_mgr_alloc_aligned(manager(island), size as usize, alignment as usize) }
+        if value != 0 {
+            update_root(island, value)
+            return island
+        }
+    }
+    destroy(island)
+    unsafe { keel_trap("island root allocation failed") }
+    return 0
+}
+
+fn import_at(imports: Imports, index: usize) -> usize {
+    return unsafe { ptr_load[usize](builtin.lossy_to[i64](imports.islands), index as i64) }
+}
+
+fn find(imports: Imports, id: u64) -> usize {
+    let mut lo: usize = 0
+    let mut hi = imports.count
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if manager_id(import_at(imports, mid)) < id {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    return lo
+}
+
+fn reserve_imports(imports: *mut Imports, extra: usize) -> bool {
+    let mut state = unsafe { *imports }
+    let limit = (~(0 as usize)) / sizeof[usize]() as usize
+    if extra > limit - state.count { return false }
+    let required = state.count + extra
+    if required <= state.capacity { return true }
+    let mut capacity: usize = if state.capacity == 0 { 4 } else { state.capacity }
+    while capacity < required {
+        capacity = if capacity <= limit / 2 { capacity * 2 } else { required }
+    }
+    let buffer = unsafe { realloc(state.islands, capacity * sizeof[usize]() as usize) }
+    if buffer == 0 { return false }
+    state.islands = buffer
+    state.capacity = capacity
+    unsafe { *imports = state }
+    return true
+}
+
+@export("keel_mem_gc_import")
+fn import_island(imports: *mut Imports, island: usize) -> usize {
+    if !require_frozen(island) { return 0 }
+    let mut state = unsafe { *imports }
+    let pos = find(state, manager_id(island))
+    if pos < state.count && import_at(state, pos) == island {
+        return root(island)
+    }
+    if !reserve_imports(imports, 1) {
+        unsafe { keel_trap("island import allocation failed") }
+        return 0
+    }
+    if retain(island) == 0 { return 0 }
+    state = unsafe { *imports }
+    let width = sizeof[usize]() as usize
+    let slot = state.islands + pos * width
+    unsafe {
+        let _ = memmove(slot + width, slot, (state.count - pos) * width)
+        ptr_store[usize](builtin.lossy_to[i64](slot), 0, island)
+        state.count += 1
+        *imports = state
+        return root(island)
+    }
+}
+
+@export("keel_mem_gc_release_imports")
+fn release_imports(imports: *const Imports) {
+    let state = unsafe { *imports }
+    let mut pending: usize = 0
+    for i in 0..(state.count as i64) {
+        pending = enqueue_release(import_at(state, i as usize), pending)
+    }
+    reclaim(pending)
+    unsafe { free(state.islands) }
+}

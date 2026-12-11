@@ -778,6 +778,8 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
                 SOURCES ${standalone_sources} EXTRA_DEPENDS ${extra_depends})
             if(pack STREQUAL "gc")
                 list(APPEND objects "${directory}/standalone/gc_exports.o")
+            elseif(pack STREQUAL "micro")
+                list(APPEND objects "${directory}/standalone/island.o")
             endif()
             if(KOVA_RT_PURE_TYPES AND _kova_pure_${pack})
                 list(APPEND objects "${directory}/standalone/${pure_stem}.o")
@@ -796,6 +798,8 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
                 SOURCES ${sources} FLAGS ${pack_pic_flags} EXTRA_DEPENDS ${extra_depends})
             if(pack STREQUAL "gc")
                 list(APPEND objects "${directory}/pic/gc_exports.o")
+            elseif(pack STREQUAL "micro")
+                list(APPEND objects "${directory}/pic/island.o")
             endif()
             if(KOVA_RT_PURE_TYPES AND _kova_pure_${pack})
                 list(APPEND objects "${directory}/pic/${pure_stem}.o")
@@ -2171,6 +2175,8 @@ endif()
 keel_source_path(_kova_rt_entry "${CMAKE_CURRENT_SOURCE_DIR}/runtime/c_abi_exports")
 keel_source_path(_kova_rt_wait_exports "${CMAKE_CURRENT_SOURCE_DIR}/runtime/sync/wait_core_exports")
 keel_source_path(_kova_rt_gc_exports "${CMAKE_CURRENT_SOURCE_DIR}/runtime/mem/gc_exports")
+keel_source_path(_kova_rt_island_exports "${CMAKE_CURRENT_SOURCE_DIR}/runtime/mem/island")
+list(APPEND _kova_rt_subsystem_roots "${_kova_rt_island_exports}")
 # Exact depfiles name only the current import closure. Put a deterministic
 # source-membership hash in each edge's command line so additions and removals
 # invalidate it without relying on filesystem timestamp resolution.
@@ -2223,7 +2229,7 @@ file(CONFIGURE OUTPUT "${_kova_rt_source_manifest}" CONTENT "@_kova_rt_inputs@" 
 # The seed and Stage-1 link native archives. Compile the freestanding Wasm
 # packs after Stage-1 exists so the packs do not feed back into bootstrap.
 if(NOT KEEL_PREBUILT_RUNTIME_DIR)
-    set(_kova_wasm_pieces "${_kova_rt_gc_exports}" ${_kova_wasm_err_roots})
+    set(_kova_wasm_pieces "${_kova_rt_gc_exports}" "${_kova_rt_island_exports}" ${_kova_wasm_err_roots})
     if(KOVA_RT_PURE_TYPES)
         list(APPEND _kova_wasm_pieces "${_kova_pure_micro}" "${_kova_pure_collections}"
              "${_kova_pure_bytes}" "${_kova_pure_json}")

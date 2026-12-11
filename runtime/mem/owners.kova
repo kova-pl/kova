@@ -1,30 +1,20 @@
 // Ownership checks shared by local memory managers.
 package rt.mem.owners
 
-import rt.mem.allocation.{free, realloc}
-
 extern "C" fn keel_trap(message: String)
-extern "C" fn keel_island_is_frozen(island: usize) -> bool
-extern "C" fn keel_island_mgr_id(island: usize) -> u64
-extern "C" fn keel_island_get_root(island: usize) -> usize
-extern "C" fn keel_island_retain_frozen(island: usize) -> usize
-extern "C" fn keel_island_release_frozen(island: usize)
-extern "C" fn memmove(dest: usize, src: usize, size: usize) -> usize
-
 @repr(.c)
 pub struct Pin {
-    fiber: u64,
+    pub fiber: u64,
     pub depth: u32,
 }
 
 @repr(.c)
 pub struct Imports {
-    islands: usize,
-    count: usize,
-    capacity: usize,
+    pub islands: usize,
+    pub count: usize,
+    pub capacity: usize,
 }
 
-@export("keel_mem_gc_pin")
 pub fn adjust_pin(owner: *mut Pin, fiber: u64, ending: bool) -> bool {
     let mut pin = unsafe { *owner }
     if ending {
@@ -50,80 +40,8 @@ pub fn adjust_pin(owner: *mut Pin, fiber: u64, ending: bool) -> bool {
     return ending && pin.depth == 0
 }
 
-@export("keel_mem_gc_require_unpinned")
 pub fn require_unpinned(depth: u32) -> bool {
     if depth == 0 { return true }
     unsafe { keel_trap("operation requires an unpinned island") }
     return false
-}
-
-fn at(imports: Imports, index: usize) -> usize {
-    return unsafe { ptr_load[usize](builtin.lossy_to[i64](imports.islands), index as i64) }
-}
-
-fn find(imports: Imports, id: u64) -> usize {
-    let mut lo: usize = 0
-    let mut hi = imports.count
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2
-        if unsafe { keel_island_mgr_id(at(imports, mid)) } < id {
-            lo = mid + 1
-        } else {
-            hi = mid
-        }
-    }
-    return lo
-}
-
-fn grow(imports: *mut Imports) -> bool {
-    let mut state = unsafe { *imports }
-    if state.count < state.capacity { return true }
-    let limit = (~(0 as usize)) / sizeof[usize]() as usize
-    if state.count == limit { return false }
-    let capacity: usize = if state.capacity == 0 { 4 } else if state.capacity <= limit / 2 {
-        state.capacity * 2
-    } else { limit }
-    let buffer = unsafe { realloc(state.islands, capacity * sizeof[usize]() as usize) }
-    if buffer == 0 { return false }
-    state.islands = buffer
-    state.capacity = capacity
-    unsafe { *imports = state }
-    return true
-}
-
-@export("keel_mem_gc_import")
-pub fn import_island(imports: *mut Imports, island: usize) -> usize {
-    if !unsafe { keel_island_is_frozen(island) } {
-        unsafe { keel_trap("operation requires a frozen island") }
-        return 0
-    }
-    let mut state = unsafe { *imports }
-    let pos = find(state, unsafe { keel_island_mgr_id(island) })
-    if pos < state.count && at(state, pos) == island {
-        return unsafe { keel_island_get_root(island) }
-    }
-    if !grow(imports) {
-        unsafe { keel_trap("island import allocation failed") }
-        return 0
-    }
-    if unsafe { keel_island_retain_frozen(island) } == 0 { return 0 }
-    state = unsafe { *imports }
-    let width = sizeof[usize]() as usize
-    let slot = state.islands + pos * width
-    unsafe {
-        let _ = memmove(slot + width, slot, (state.count - pos) * width)
-        ptr_store[usize](builtin.lossy_to[i64](slot), 0, island)
-        state.count += 1
-        *imports = state
-        return keel_island_get_root(island)
-    }
-}
-
-@export("keel_mem_gc_release_imports")
-pub fn release_imports(imports: *const Imports) {
-    let state = unsafe { *imports }
-    for i in 0..(state.count as i64) {
-        unsafe { keel_island_release_frozen(at(state, i as usize)) }
-    }
-    unsafe { free(state.islands) }
 }

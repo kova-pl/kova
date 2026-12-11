@@ -1817,3 +1817,95 @@ KEEL_WASM_ABI void* keel_mem_cell_alloc(int64_t size, int64_t align) {
     if (!cell) keel_trap(KEEL_RT_TRAP_TEXT("UnsafeCell allocation failed"));
     return cell;
 }
+
+KEEL_WASM_ABI keel_chunk_mgr_t* keel_mem_island_arena_create(int64_t budget_bytes) {
+#if defined(KEEL_WASM_LEAN_MEM)
+    return keel_chunk_mgr_create(budget_bytes);
+#else
+    return keel_mem_create_chunk_mgr(budget_bytes, true);
+#endif
+}
+
+#if !defined(KEEL_WASM_LEAN_MEM)
+KEEL_WASM_ABI bool keel_mem_arena_owns(const keel_chunk_mgr_t* mgr, const void* ptr) {
+    arena_mgr_t* arena = (arena_mgr_t*)mgr;
+    keel_mem_lock_chunks();
+    chunk_record_t* entry = keel_mem_find_chunk(keel_chunk_from_ptr(ptr));
+    enum arena_state state;
+    bool admitted = entry && keel_mem_is_arena_chunk(entry) &&
+                    keel_mem_admit_arena_ref(entry, ptr, NULL, false, &state);
+    bool valid = admitted && entry->arena == &arena->lease;
+    if (admitted) keel_mem_leave_arena(entry->arena, state);
+    keel_mem_unlock_chunks();
+    /* A large allocation can start past its first aligned page. */
+    for (entry = arena->lease.oversized.first; !valid && entry; entry = entry->arena_next) {
+        valid = keel_mem_arena_contains(entry->base, ptr);
+    }
+    return valid;
+}
+
+KEEL_WASM_ABI void keel_mem_arena_set_frozen(keel_chunk_mgr_t* mgr, bool frozen) {
+    arena_mgr_t* arena = (arena_mgr_t*)mgr;
+    enum arena_state state = keel_mem_admit_arena(&arena->lease);
+    arena->island_flags = frozen ? KEEL_CHUNK_FROZEN : 0;
+    keel_mem_leave_arena(&arena->lease, state);
+}
+
+static void island_move_chunks(arena_mgr_t* parent, arena_mgr_t* child,
+                               chunk_chain_t* target, chunk_chain_t* source) {
+    for (chunk_record_t* entry = source->first; entry; entry = entry->arena_next) {
+        keel_chunk_hdr_t* hdr = entry->base;
+        hdr->mgr_id = parent->public.mgr_id;
+        hdr->island_flags = &parent->island_flags;
+        entry->arena = &parent->lease;
+#if !defined(KEEL_WASM_MINIMAL)
+        keel_alloc_track_domain_transfer(entry->base, KEEL_ALLOC_TRACK_CHUNK);
+#endif
+        /* Existing German values keep their allocation origin as a token. */
+        if (!entry->origin) {
+            entry->origin = &child->lease;
+            ++child->lease.refs;
+        }
+    }
+    parent->lease.refs += source->count;
+    child->lease.refs -= source->count;
+    keel_mem_chain_splice(target, source);
+}
+
+KEEL_WASM_ABI void keel_mem_arena_adopt(keel_chunk_mgr_t* dst, keel_chunk_mgr_t* src) {
+    arena_mgr_t* dst_arena = (arena_mgr_t*)dst;
+    arena_mgr_t* src_arena = (arena_mgr_t*)src;
+    keel_mem_lock_chunks();
+    enum arena_state dst_state = keel_mem_admit_arena(&dst_arena->lease);
+    keel_mem_admit_arena(&src_arena->lease);
+    island_move_chunks(dst_arena, src_arena, &dst_arena->lease.available, &src_arena->lease.available);
+    island_move_chunks(dst_arena, src_arena, &dst_arena->lease.oversized, &src_arena->lease.oversized);
+    dst_arena->lease.stats.used_bytes += src_arena->lease.stats.used_bytes;
+    dst_arena->lease.stats.live_objects += src_arena->lease.stats.live_objects;
+    dst_arena->current = src_arena->current;
+    src_arena->public.chunk = NULL;
+    src_arena->current = NULL;
+    keel_mem_publish_arena(&src_arena->lease, ARENA_RETIRED_SHARED);
+    keel_mem_release_arena_lease(&src_arena->lease);
+    keel_mem_leave_arena(&dst_arena->lease, dst_state);
+    keel_mem_unlock_chunks();
+}
+#endif
+
+/* The Wasm micro pack omits native tracking and performance instrumentation. */
+KEEL_WASM_ABI void keel_mem_island_event(void* island, unsigned event) {
+#if !defined(KEEL_WASM_MINIMAL)
+    switch (event) {
+        case 0:
+            keel_perf_count(KEEL_PERF_island_creates, 1);
+            keel_alloc_track_domain_record(island, KEEL_ALLOC_TRACK_ISLAND, sizeof(keel_island_t));
+            break;
+        case 1: keel_perf_count(KEEL_PERF_island_freezes, 1); break;
+        case 2: keel_perf_count(KEEL_PERF_island_adopts, 1); break;
+        case 3: keel_alloc_track_domain_release(island, KEEL_ALLOC_TRACK_ISLAND); break;
+    }
+#else
+    (void)island;
+    (void)event;
+#endif
+}

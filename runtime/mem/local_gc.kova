@@ -2,7 +2,7 @@
 package rt.mem.local_gc
 
 import rt.mem.allocation.{calloc, free, memset}
-import rt.mem.owners.{Imports, Pin, adjust_pin, import_island, release_imports, require_unpinned}
+import rt.mem.owners.{Imports, Pin, adjust_pin, require_unpinned}
 
 const CHUNK_BYTES: usize = 65536
 const SMALL_MAX: usize = 128
@@ -78,6 +78,8 @@ extern "C" fn keel_mem_gc_acquire_page(id: u64) -> usize
 extern "C" fn keel_mem_gc_release_page(page: usize)
 extern "C" fn keel_mem_gc_poison_enabled() -> bool
 extern "C" fn keel_mem_gc_scrub(payload: usize, size: usize)
+extern "C" fn keel_mem_gc_import(imports: *mut Imports, island: usize) -> usize
+extern "C" fn keel_mem_gc_release_imports(imports: *const Imports)
 extern "C" fn keel_trap(message: String)
 extern "C" fn keel_mem_gc_record_collection(reclaimed: u64)
 
@@ -90,6 +92,14 @@ pub struct Scope {
     armed: u32,
     pub collector: usize,
 }
+
+@export("keel_mem_gc_pin")
+fn gc_pin(owner: *mut Pin, fiber: u64, ending: bool) -> bool {
+    return adjust_pin(owner, fiber, ending)
+}
+
+@export("keel_mem_gc_require_unpinned")
+fn gc_require_unpinned(depth: u32) -> bool { return require_unpinned(depth) }
 
 @export("keel_mem_gc_prepare_destroy")
 fn prepare_destroy(scope: *mut Scope, depth: u32) -> bool {
@@ -190,7 +200,7 @@ pub fn pin(gc: usize, fiber: u64, ending: bool) -> bool {
 }
 
 pub fn import_frozen(gc: usize, island: usize) -> usize {
-    return if gc == 0 { 0 } else { import_island(unsafe { ptr.from_addr[*mut Imports](imports_address(gc)) }, island) }
+    return if gc == 0 { 0 } else { unsafe { keel_mem_gc_import(ptr.from_addr[*mut Imports](imports_address(gc)), island) } }
 }
 
 fn bucket_address(buckets: usize, count: usize, page: usize) -> usize {
@@ -527,7 +537,7 @@ pub fn destroy(gc: usize) {
         page = chunk.next
     }
     unsafe {
-        release_imports(ptr.from_addr[*const Imports](imports_address(gc)))
+        keel_mem_gc_release_imports(ptr.from_addr[*const Imports](imports_address(gc)))
         free(index.buckets)
         free(gc)
     }
