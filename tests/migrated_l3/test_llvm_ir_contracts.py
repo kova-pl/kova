@@ -427,13 +427,18 @@ def main():
         debug, o2, o3 = modules
 
         mutation = work / "mutation.keel"
-        mutation.write_text("""struct Payload { value: i64 }
+        mutation.write_text("""import std.mem
+struct Payload { value: i64 }
 @inline(.never)
 fn update(target: ref mut Payload) { target.value = 42 }
 fn main() -> i64 {
-    let target = new Payload { value: 1 }
-    update(target)
-    assert_eq(target.value, 42)
+    let island = MutIsland[Payload, ArenaMgr].create_with_budget(65536, Payload { value: 1 })
+    let result = island.with_mut(|target: ref mut Payload| -> i64 {
+        update(target)
+        return target.value
+    })
+    island.destroy()
+    assert_eq(result, 42)
     return 0
 }
 """, encoding="utf-8")
