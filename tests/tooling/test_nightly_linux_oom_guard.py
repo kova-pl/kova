@@ -9,7 +9,7 @@ except ImportError:
     yaml = None
 
 
-WORKFLOW = Path(__file__).resolve().parents[2] / ".github/workflows/nightly.yml"
+WORKFLOW = Path(__file__).resolve().parents[2] / ".github/workflows/_nightly-build.yml"
 LINUX_BUILD_STEPS = {
     "linux": ("Configure and build", "Verify public compiler bootstrap fixed point"),
     "linux-x64-cold-seed": ("Verify cold-seed bootstrap fixed point",),

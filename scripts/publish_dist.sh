@@ -98,7 +98,7 @@ component='(0|[1-9][0-9]*)'
 stable_pattern="v$component\\.$component\\.$component"
 preview_pattern="$stable_pattern-preview\\.[1-9][0-9]*"
 nightly_stamp_pattern='[0-9]{8}([0-9]{4})?'
-nightly_pattern="$stable_pattern-nightly\\.$nightly_stamp_pattern"
+nightly_pattern="v[0-9]+\\.[0-9]+\\.[0-9]+-nightly\\.$nightly_stamp_pattern"
 legacy_pattern='v[0-9]+\.[0-9]+\.[0-9]+([-+][A-Za-z0-9.+-]+)?'
 case "$channel" in
     stable) version_pattern=$stable_pattern ;;
