@@ -25,13 +25,39 @@ fn select_channel(st: CompilerState, value: String, ty: i64) -> String {
     return "(field " + value + " handle " + i64_text(lookup_member(st, channel, "handle")) + ")"
 }
 
-fn select_arm_setup(st: CompilerState, pos: i64, scratch: String, index: i64, elements: i64, slots: i64) -> String {
+fn select_delay(st: CompilerState, delay: String, ty: i64) -> String {
+    let unsigned = is_unsigned_type(ty)
+    let maximum = hir_frontend_index_literal(st, 9223372036854775807)
+    let zero = hir_frontend_index_literal(st, 0)
+    let wide = hir_frontend_cast(st, if unsigned { 12 } else { 0 }, delay)
+    let limit = if unsigned { hir_frontend_cast(st, 12, maximum) } else { maximum }
+    let mut nanos = hir_frontend_cast(st, 0, wide)
+    if !unsigned {
+        let negative = hir_frontend_binary(st, "(bin < " + wide + " " + zero + ")", TY_BOOL, "<", wide, zero)
+        nanos = hir_frontend_if(st, "(ifexpr i64 " + negative + " " + zero + " " + nanos + ")", 0, negative, zero, nanos)
+    }
+    let excess = hir_frontend_binary(st, "(bin > " + wide + " " + limit + ")", TY_BOOL, ">", wide, limit)
+    return hir_frontend_if(st, "(ifexpr i64 " + excess + " " + maximum + " " + nanos + ")", 0, excess, maximum, nanos)
+}
+
+fn select_setting(st: CompilerState, target: String, scratch: String, index: i64, delay: String, typed: i64) -> String {
+    let args = svec_new()
+    let _scratch = svec_push(args, scratch)
+    let _index = svec_push(args, hir_frontend_index_literal(st, index))
+    if delay != "" { let _delay = svec_push(args, delay) }
+    let call = hir_frontend_render_call(st, TY_VOID, target, args)
+    let _setting = svec_push(typed, call)
+    return " (expr " + call + ")"
+}
+
+fn select_arm_setup(st: CompilerState, pos: i64, scratch: String, index: i64, elements: i64, slots: i64,
+                    typed: i64) -> String {
     let operation: String = token_text(st, pos)
     let args: String = " " + scratch + " (int " + i64_text(index) + ")"
     let _element: i64 = ivec_push(elements, -1)
     let _slot: i64 = svec_push(slots, "")
     if str_eq(operation, "canceled") {
-        return " (expr (call keel_abi_select_set_canceled" + args + "))"
+        return select_setting(st, "keel_abi_select_set_canceled", scratch, index, "", typed)
     }
     let recv: bool = str_eq(operation, "recv")
     let send: bool = str_eq(operation, "send")
@@ -85,21 +111,25 @@ fn select_arm_setup(st: CompilerState, pos: i64, scratch: String, index: i64, el
         if !is_integer_type(ty) {
             report_error_at(st, operand_pos, "E0853", "select " + operation + " duration must be an integer")
         }
-        let delay: String = temporary_value(st, ty, operand)
-        let unsigned: bool = is_unsigned_type(ty)
-        let mut limit: String = "(int 9223372036854775807)"
-        let mut wide: String = "(cast i64 " + delay + ")"
-        if unsigned {
-            wide = "(cast u64 " + delay + ")"
-            limit = "(cast u64 " + limit + ")"
-        }
-        let mut nanos: String = "(cast i64 " + wide + ")"
-        if !unsigned { nanos = "(ifexpr i64 (bin < " + wide + " (int 0)) (int 0) " + nanos + ")" }
-        nanos = "(ifexpr i64 (bin > " + wide + " " + limit + ") (int 9223372036854775807) " + nanos + ")"
-        call = "keel_abi_select_set_tick" + args + " " + nanos
+        let nanos = select_delay(st, temporary_value(st, ty, operand), ty)
+        let _close = expect_kind(st, 41, "`)` after select operands")
+        return select_setting(st, "keel_abi_select_set_tick", scratch, index, nanos, typed)
     }
     let _close: bool = expect_kind(st, 41, "`)` after select operands")
     return prepare + " (expr (call " + call + "))"
+}
+
+fn select_dispatch_branch(st: CompilerState, arms: i64, index: i64, binding: String,
+                           ty: i64, value_mode: bool) -> String {
+    let branch = pattern_match_branch(arms, index, binding, ty_to_kir(st, ty), value_mode)
+    if binding != "" { return branch }
+    let block = if value_mode { branch_at(arms, index) } else { effect_branch(arms, index) }
+    if block == branch { return branch }
+    return hir_frontend_scoped_expr(st, branch, ty, block)
+}
+
+fn select_named_value(st: CompilerState, name: String, value: String) {
+    hir_frontend_statement(st, "LET", "let", " " + name + " i64 " + value, name, "i64", "", "", value)
 }
 
 fn select_sync_error(st: CompilerState, ty: i64, name: String) -> String {
@@ -162,8 +192,9 @@ fn parse_select(st: CompilerState, mode: i64) -> String {
     let elements: i64 = ivec_new()
     let send_slots: i64 = svec_new()
     let setup: i64 = buf_new()
+    let typed_setup = svec_new()
     let scratch_name: String = new_temporary(st)
-    let scratch: String = "(var " + scratch_name + ")"
+    let scratch = hir_frontend_record(st, "(var " + scratch_name + ")", 0, HirFrontendValue.Binding(scratch_name))
     let status_name: String = new_temporary(st)
     let value_name: String = new_temporary(st)
     let old_inline: i64 = read_state_cell(st.inline_mode)
@@ -188,7 +219,7 @@ fn parse_select(st: CompilerState, mode: i64) -> String {
             token_text(st, arm_pos + 2) == "0" && token_text(st, arm_pos + 3) == ")")
         let index: i64 = ivec_push(positions, arm_pos)
         advance(st)
-        buf_push_str(setup, select_arm_setup(st, arm_pos, scratch, index, elements, send_slots))
+        buf_push_str(setup, select_arm_setup(st, arm_pos, scratch, index, elements, send_slots, typed_setup))
         if !expect_kind(st, 21, "`=>` after the select operation") { break }
         let header: i64 = flow_current(st)
         let entry: i64 = flow_label(st)
@@ -236,7 +267,8 @@ fn parse_select(st: CompilerState, mode: i64) -> String {
         }
     }
     let _close: bool = expect_kind(st, 125, "`}` after select arms")
-    let headers: String = end_capture(st, previous)
+    let header_buffer = read_state_cell(st.kir_buf)
+    write_state_cell(st.kir_buf, previous)
     write_state_cell(st.inline_mode, old_inline)
     let count: i64 = ivec_len(starts)
     if count == 0 {
@@ -274,39 +306,67 @@ fn parse_select(st: CompilerState, mode: i64) -> String {
     if !value_mode { result = 3 }
     let kir: String = ty_to_kir(st, result)
     let winner: String = new_temporary(st)
-    let winner_value: String = "(var " + winner + ")"
+    let winner_value = hir_frontend_record(st, "(var " + winner + ")", 0, HirFrontendValue.Binding(winner))
     let status: String = "(var " + status_name + ")"
     let slot: String = "(var " + value_name + ")"
-    let wait: String = if biased || count == 1 { "(call keel_abi_select_wait " } else { "(SELECT_WAIT_FAIR " }
-    let mut body: String = headers + " (let " + scratch_name + " i64 (call keel_abi_select_create (int " +
-        i64_text(count) + ")))" + buf_as_str(setup) + " (let " + winner + " i64 " + wait + scratch + "))"
+    write_state_cell(st.inline_mode, 1)
+    write_state_cell(st.kir_buf, header_buffer)
+    let create_args = svec_new()
+    let _count = svec_push(create_args, hir_frontend_index_literal(st, count))
+    select_named_value(st, scratch_name, hir_frontend_render_call(st, 0, "keel_abi_select_create", create_args))
+    if svec_len(typed_setup) == count {
+        for index in 0..count {
+            let setting = svec_get(typed_setup, index)
+            hir_frontend_statement(st, "EXPR", "expr", " " + setting, "", "", "", "", setting)
+        }
+    } else { buf_push_str(header_buffer, buf_as_str(setup)) }
+    let wait_args = svec_new()
+    let _scratch = svec_push(wait_args, scratch)
+    let wait = if biased || count == 1 { hir_frontend_render_call(st, 0, "keel_abi_select_wait", wait_args) } else {
+        hir_frontend_operand_form(st, "(SELECT_WAIT_FAIR " + scratch + ")", 0, "SELECT_WAIT_FAIR", wait_args)
+    }
+    select_named_value(st, winner, wait)
     if needs_status || needs_value {
-        body = body + " (let " + status_name + " i64 (call keel_abi_select_status " + scratch + "))"
+        select_named_value(st, status_name, hir_frontend_render_call(st, 0, "keel_abi_select_status", wait_args))
     }
     if needs_value {
-        body = body + " (let " + value_name + " i64 (call keel_abi_select_value " + scratch + "))"
+        select_named_value(st, value_name, hir_frontend_render_call(st, 0, "keel_abi_select_value", wait_args))
     }
-    body = body + " (expr (call keel_abi_select_destroy " + scratch + "))"
+    let destroy = hir_frontend_render_call(st, TY_VOID, "keel_abi_select_destroy", wait_args)
+    hir_frontend_statement(st, "EXPR", "expr", " " + destroy, "", "", "", "", destroy)
     i = 0
     while i < count {
-        body = body + select_slot_cleanup(st, ivec_get(elements, i), svec_get(send_slots, i), slot,
-            winner_value, status, i, !str_eq(svec_get(bindings, i), ""))
+        buf_push_str(header_buffer, select_slot_cleanup(st, ivec_get(elements, i), svec_get(send_slots, i), slot,
+            winner_value, status, i, !str_eq(svec_get(bindings, i), "")))
         i += 1
     }
-    body = body +
-        " (if (bin < " + winner_value + " (int 0)) (block (expr (call keel_trap (str \"select wait failed\")))))"
+    let zero = hir_frontend_index_literal(st, 0)
+    let failed = hir_frontend_binary(st, "(bin < " + winner_value + " " + zero + ")", TY_BOOL, "<", winner_value, zero)
+    hir_frontend_control(st, "IF", " " + failed, " (if " + failed + " (block", "", "", "", failed)
+    let trap_args = svec_new()
+    let message = hir_frontend_record(st, "(str \"select wait failed\")", 1, HirFrontendValue.Text("select wait failed"))
+    let _message = svec_push(trap_args, message)
+    let trap = hir_frontend_render_call(st, TY_VOID, "keel_trap", trap_args)
+    hir_frontend_statement(st, "EXPR", "expr", " " + trap, "", "", "", "", trap)
+    hir_frontend_control(st, "ENDIF", "", "))", "", "", "", "")
+    let body = end_capture(st, previous)
+    write_state_cell(st.inline_mode, old_inline)
     i = count - 1
-    let mut value: String = pattern_match_branch(arms, i, svec_get(bindings, i), kir, value_mode)
+    let mut value = select_dispatch_branch(st, arms, i, svec_get(bindings, i), result, value_mode)
     while i > 0 {
         i -= 1
-        value = "(ifexpr " + kir + " (bin == " + winner_value + " (int " + i64_text(i) + ")) " +
-            pattern_match_branch(arms, i, svec_get(bindings, i), kir, value_mode) + " " + value + ")"
+        let index = hir_frontend_index_literal(st, i)
+        let cond = hir_frontend_binary(st, "(bin == " + winner_value + " " + index + ")", TY_BOOL, "==", winner_value, index)
+        let selected = select_dispatch_branch(st, arms, i, svec_get(bindings, i), result, value_mode)
+        value = hir_frontend_if(st, "(ifexpr " + kir + " " + cond + " " + selected + " " + value + ")", result, cond, selected, value)
     }
     set_last_ty(st, result)
     set_block_exit(st, exits)
-    value = "(with_expr " + kir + " none " + kir_block(body, value) + ")"
+    hir_frontend_inline_block(st, header_buffer, body, value, result)
+    let branch = kir_block(body, value)
+    value = hir_frontend_scoped_expr(st, "(with_expr " + kir + " none " + branch + ")", result, branch)
     if mode == 2 && exits && !known {
-        emit_stmt(st, "EXPR", "expr", " " + value)
+        hir_frontend_statement(st, "EXPR", "expr", " " + value, "", "", "", "", value)
         return ""
     }
     return value
