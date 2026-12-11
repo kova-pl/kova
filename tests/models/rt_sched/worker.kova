@@ -10,7 +10,7 @@
 //!      if new work arrived in the window between Phase 1 and Phase 2, worker aborts sleep
 //!      (`AbortedWorkArrived`) and returns immediately to `Running` with zero lost wakeups!
 
-package rt.sched.worker
+package tests.models.rt_sched.worker
 
 import rt.atomic.{AtomicU32}
 import rt.sys.mod.{HostOsKind, SysResult, sys_ok}
@@ -57,10 +57,10 @@ pub struct WorkerParkOutcome {
 @no_suspend
 pub fn worker_phase_code(phase: WorkerPhase) -> u8 {
     return match phase {
-        WorkerPhase.Running => 0 as u8,
-        WorkerPhase.Searching => 1 as u8,
-        WorkerPhase.PreparingPark => 2 as u8,
-        WorkerPhase.Parked => 3 as u8,
+        WorkerPhase.Running => builtin.lossy_to[u8](0),
+        WorkerPhase.Searching => builtin.lossy_to[u8](1),
+        WorkerPhase.PreparingPark => builtin.lossy_to[u8](2),
+        WorkerPhase.Parked => builtin.lossy_to[u8](3),
     }
 }
 
@@ -69,10 +69,10 @@ pub fn worker_phase_code(phase: WorkerPhase) -> u8 {
 @no_suspend
 pub fn park_result_code(res: ParkTransitionResult) -> u8 {
     return match res {
-        ParkTransitionResult.OkParked => 0 as u8,
-        ParkTransitionResult.AbortedWorkArrived => 1 as u8,
-        ParkTransitionResult.WokenByProducer => 2 as u8,
-        ParkTransitionResult.InvalidPhase => 3 as u8,
+        ParkTransitionResult.OkParked => builtin.lossy_to[u8](0),
+        ParkTransitionResult.AbortedWorkArrived => builtin.lossy_to[u8](1),
+        ParkTransitionResult.WokenByProducer => builtin.lossy_to[u8](2),
+        ParkTransitionResult.InvalidPhase => builtin.lossy_to[u8](3),
     }
 }
 
@@ -83,12 +83,12 @@ pub fn init_worker_park_state(worker_id: u16, initial_work_seq: u64) -> WorkerPa
     return WorkerParkState {
         worker_id: worker_id,
         phase_code: worker_phase_code(WorkerPhase.Running),
-        reserved_u8: 0 as u8,
-        park_word: AtomicU32 { value: 0 as u32 },
+        reserved_u8: builtin.lossy_to[u8](0),
+        park_word: AtomicU32 { value: builtin.lossy_to[u32](0) },
         observed_work_seq: initial_work_seq,
         global_work_seq: initial_work_seq,
-        wake_signals_sent: 0 as u64,
-        aborted_park_count: 0 as u64,
+        wake_signals_sent: builtin.lossy_to[u64](0),
+        aborted_park_count: builtin.lossy_to[u64](0),
     }
 }
 
@@ -109,7 +109,7 @@ pub fn worker_begin_searching(state: WorkerParkState) -> WorkerParkState {
 pub fn worker_prepare_park(state: WorkerParkState) -> WorkerParkState {
     let mut next = state
     next.phase_code = worker_phase_code(WorkerPhase.PreparingPark)
-    next.park_word = AtomicU32 { value: 1 as u32 }
+    next.park_word = AtomicU32 { value: builtin.lossy_to[u32](1) }
     next.observed_work_seq = next.global_work_seq
     return next
 }
@@ -121,12 +121,12 @@ pub fn worker_prepare_park(state: WorkerParkState) -> WorkerParkState {
 @no_suspend
 pub fn producer_publish_work_and_notify(state: WorkerParkState) -> WorkerParkOutcome {
     let mut next = state
-    next.global_work_seq = next.global_work_seq + (1 as u64)
-    let was_armed = next.park_word.value == (1 as u32)
-    next.park_word = AtomicU32 { value: 0 as u32 }
+    next.global_work_seq = next.global_work_seq + (builtin.lossy_to[u64](1))
+    let was_armed = next.park_word.value == (builtin.lossy_to[u32](1))
+    next.park_word = AtomicU32 { value: builtin.lossy_to[u32](0) }
     let need_os_wake = was_armed && next.phase_code == worker_phase_code(WorkerPhase.Parked)
     if was_armed {
-        next.wake_signals_sent = next.wake_signals_sent + (1 as u64)
+        next.wake_signals_sent = next.wake_signals_sent + (builtin.lossy_to[u64](1))
         if next.phase_code == worker_phase_code(WorkerPhase.Parked) {
             next.phase_code = worker_phase_code(WorkerPhase.Running)
         }
@@ -152,10 +152,10 @@ pub fn worker_commit_park(state: WorkerParkState) -> WorkerParkOutcome {
         }
     }
     let mut next = state
-    if next.global_work_seq != next.observed_work_seq || next.park_word.value != (1 as u32) {
-        next.park_word = AtomicU32 { value: 0 as u32 }
+    if next.global_work_seq != next.observed_work_seq || next.park_word.value != (builtin.lossy_to[u32](1)) {
+        next.park_word = AtomicU32 { value: builtin.lossy_to[u32](0) }
         next.phase_code = worker_phase_code(WorkerPhase.Running)
-        next.aborted_park_count = next.aborted_park_count + (1 as u64)
+        next.aborted_park_count = next.aborted_park_count + (builtin.lossy_to[u64](1))
         return WorkerParkOutcome {
             state: next,
             result_code: park_result_code(ParkTransitionResult.AbortedWorkArrived),
@@ -173,6 +173,7 @@ pub fn worker_commit_park(state: WorkerParkState) -> WorkerParkOutcome {
 // Thin `@no_alloc @no_suspend` cross-platform OS wait/wake dispatchers.
 @no_alloc
 @no_suspend
+@io
 pub fn os_worker_park_wait(
     os: HostOsKind,
     arm64: bool,
@@ -200,6 +201,7 @@ pub fn os_worker_park_wait(
 
 @no_alloc
 @no_suspend
+@io
 pub fn os_worker_park_wake(
     os: HostOsKind,
     arm64: bool,

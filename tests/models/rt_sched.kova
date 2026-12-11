@@ -4,16 +4,16 @@
 //!
 //! Strictly pure-Kovar `@no_alloc @no_suspend` with zero imports from `std.*` or `stage1.*`.
 
-package rt.sched
+package tests.models.rt_sched
 
-import rt.coro.{TrampolineItem, TrampolinePath, trampoline_path_code}
+import tests.models.rt_coro.{TrampolineItem, TrampolinePath, trampoline_path_code}
 import rt.obs.event_ring.{ProducerRingHeader, RingPublishResult, try_publish_ring_slot}
 import rt.obs.events.{
     PrivacyClass, RtSemanticEvent, SemanticEventFamily, SemanticEventOp, make_semantic_event,
 }
-import rt.sched.chase_lev.{ChaseLevDeque8, DequeOpOutcome, deque_push_bottom, deque_steal_top}
-import rt.sched.timer_wheel.{TimerAdvanceOutcome, TimerWheel4, wheel_advance_to_tick}
-import rt.sched.worker.{WorkerParkOutcome, WorkerParkState, producer_publish_work_and_notify}
+import tests.models.rt_sched.chase_lev.{ChaseLevDeque8, DequeOpOutcome, deque_push_bottom, deque_steal_top}
+import tests.models.rt_sched.timer_wheel.{TimerAdvanceOutcome, TimerWheel4, wheel_advance_to_tick}
+import tests.models.rt_sched.worker.{WorkerParkOutcome, WorkerParkState, producer_publish_work_and_notify}
 
 @repr(.c)
 pub struct SchedStealTelemetryOutcome {
@@ -22,6 +22,12 @@ pub struct SchedStealTelemetryOutcome {
     pub obs_ring: ProducerRingHeader,
     pub last_event: RtSemanticEvent,
     pub stolen_task_id: u64,
+}
+
+@repr(.c)
+pub struct SchedTimerWakeOutcome {
+    pub advance: TimerAdvanceOutcome,
+    pub trampoline: TrampolineItem,
 }
 
 @pure
@@ -36,27 +42,27 @@ pub fn sched_steal_and_record_obs(
     mono_ns: u64,
 ) -> SchedStealTelemetryOutcome {
     let stole: DequeOpOutcome = deque_steal_top(victim, false)
-    if stole.status_code != (0 as u8) || stole.task_id == (0 as u64) {
+    if stole.status_code != (builtin.lossy_to[u8](0)) || stole.task_id == (builtin.lossy_to[u64](0)) {
         let idle_ev = make_semantic_event(
-            0 as u64,
+            builtin.lossy_to[u64](0),
             mono_ns,
-            300 as u32,
+            builtin.lossy_to[u32](300),
             thief_worker_id,
             SemanticEventFamily.TaskLifecycle,
             SemanticEventOp.WaitEpochEnter,
             PrivacyClass.SafeMetadata,
-            1 as u32,
-            0 as u64,
-            0 as u64,
+            builtin.lossy_to[u32](1),
+            builtin.lossy_to[u64](0),
+            builtin.lossy_to[u64](0),
             victim_worker_id as u64,
-            0 as u64,
+            builtin.lossy_to[u64](0),
         )
         return SchedStealTelemetryOutcome {
             victim_deque: stole.deque,
             thief_deque: thief,
             obs_ring: obs_ring,
             last_event: idle_ev,
-            stolen_task_id: 0 as u64,
+            stolen_task_id: builtin.lossy_to[u64](0),
         }
     }
 
@@ -69,14 +75,14 @@ pub fn sched_steal_and_record_obs(
     let ev = make_semantic_event(
         pub_res.assigned_seq,
         mono_ns,
-        301 as u32,
+        builtin.lossy_to[u32](301),
         thief_worker_id,
         SemanticEventFamily.TaskLifecycle,
         SemanticEventOp.TaskAdmit,
         PrivacyClass.SafeMetadata,
-        1 as u32,
+        builtin.lossy_to[u32](1),
         stole.task_id,
-        1 as u64,
+        builtin.lossy_to[u64](1),
         victim_worker_id as u64,
         stole.deque.steal_success_count,
     )
@@ -95,26 +101,28 @@ pub fn sched_steal_and_record_obs(
 pub fn sched_advance_timers_to_trampoline(
     wheel: TimerWheel4,
     now_tick: u64,
-) -> TrampolineItem {
+) -> SchedTimerWakeOutcome {
     let adv: TimerAdvanceOutcome = wheel_advance_to_tick(wheel, now_tick)
-    if adv.expired_count == (0 as u32) {
-        return TrampolineItem {
-            task_id: 0 as u64,
-            task_epoch: 0 as u64,
-            next_chain_depth: 0 as u32,
+    let trampoline = if adv.expired_count == (builtin.lossy_to[u32](0)) {
+        TrampolineItem {
+            task_id: builtin.lossy_to[u64](0),
+            task_epoch: builtin.lossy_to[u64](0),
+            next_chain_depth: builtin.lossy_to[u32](0),
             path_code: trampoline_path_code(TrampolinePath.None),
-            active: 0 as u8,
-            reserved_u16: 0 as u16,
+            active: builtin.lossy_to[u8](0),
+            reserved_u16: builtin.lossy_to[u16](0),
+        }
+    } else {
+        TrampolineItem {
+            task_id: adv.expired_task_ids[0],
+            task_epoch: builtin.lossy_to[u64](1),
+            next_chain_depth: adv.expired_count - (builtin.lossy_to[u32](1)),
+            path_code: trampoline_path_code(TrampolinePath.Resume),
+            active: builtin.lossy_to[u8](1),
+            reserved_u16: builtin.lossy_to[u16](0),
         }
     }
-    return TrampolineItem {
-        task_id: adv.first_expired_task_id,
-        task_epoch: 1 as u64,
-        next_chain_depth: adv.expired_count - (1 as u32),
-        path_code: trampoline_path_code(TrampolinePath.Resume),
-        active: 1 as u8,
-        reserved_u16: 0 as u16,
-    }
+    return SchedTimerWakeOutcome { advance: adv, trampoline: trampoline }
 }
 
 @pure

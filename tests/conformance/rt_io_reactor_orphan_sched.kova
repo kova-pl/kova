@@ -13,29 +13,27 @@
 
 package tests.conformance.rt_io_reactor_orphan_sched
 
-import rt.coro.{TrampolinePath, trampoline_path_code}
-import rt.io.in_flight_op.{
+import tests.models.rt_coro.{TrampolinePath, trampoline_path_code}
+import tests.models.rt_io.in_flight_op.{
     InFlightOpState, InFlightOpStatus, get_in_flight_entry, in_flight_state_code,
     in_flight_status_code, init_in_flight_op_table,
 }
-import rt.io.reactor.{
-    empty_ready_event, linux_reactor_notify_wakeup, linux_reactor_open_x64, make_ready_batch_4,
-    make_ready_event,
-}
-import rt.io.token_table.{
+import tests.models.rt_io.reactor.{empty_ready_event, make_ready_batch_4, make_ready_event}
+import rt.io.reactor.{reactor_wakeup_sentinel_token}
+import tests.models.rt_io.token_table.{
     bind_io_waiter, init_io_token_table, io_interest_readable, io_interest_writable, pack_io_token,
-    reactor_wakeup_sentinel_token, register_io_source,
+    register_io_source,
 }
-import rt.io.{
+import tests.models.rt_io.{
     io_cancel_to_orphan_quiescence, io_complete_and_wake_sched, io_drive_reactor_turn,
     io_next_poll_timeout_ms, io_submit_and_track,
 }
 import rt.obs.event_ring.{init_producer_ring_header}
 import rt.obs.events.{SemanticEventOp, event_op_code}
 import rt.obs.ledger.{can_reclaim_canceled_region, init_owner_ledger, refresh_external_borrows}
-import rt.sched.chase_lev.{deque_pop_bottom, deque_push_bottom, init_chase_lev_deque_8}
-import rt.sched.timer_wheel.{init_timer_wheel_4, wheel_register_timer}
-import rt.sched.worker.{init_worker_park_state, worker_commit_park, worker_prepare_park}
+import tests.models.rt_sched.chase_lev.{deque_len, deque_pop_bottom, deque_push_bottom, init_chase_lev_deque_8}
+import tests.models.rt_sched.timer_wheel.{init_timer_wheel_4, wheel_advance_to_tick, wheel_register_timer}
+import tests.models.rt_sched.worker.{init_worker_park_state, worker_commit_park, worker_prepare_park}
 import std.sys.foreign_lease.{ForeignMemoryLedger}
 
 @no_alloc
@@ -257,14 +255,6 @@ fn verify_normal_completion_and_reactor_sched_wakeup_loop() -> bool {
     return pop_last.task_id == (builtin.lossy_to[u64](803)) && pop_prev.task_id == (builtin.lossy_to[u64](802))
 }
 
-@no_alloc
-@no_suspend
-fn verify_linux_reactor_handle_guards() -> bool {
-    let bad_open = linux_reactor_open_x64(builtin.lossy_to[usize](0))
-    let bad_wake = linux_reactor_notify_wakeup(-builtin.truncate[i32](1), builtin.lossy_to[usize](0))
-    return bad_open.errno == (builtin.truncate[i32](22)) && bad_wake.errno == (builtin.truncate[i32](22))
-}
-
 @test("kov_743_orphan_buffer_quiescence_prevents_uaf")
 fn test_kov_743_orphan_buffer_quiescence_prevents_uaf() {
     assert_msg(
@@ -280,6 +270,106 @@ fn test_kov_743_normal_completion_and_reactor_sched_wakeup_loop() {
         verify_normal_completion_and_reactor_sched_wakeup_loop(),
         "Reactor timeout derivation, generational batch ingestion, Chase-Lev routing, or peer worker wakeup failed",
     )
+}
+
+@test("KOV-1427 duplicate timer expirations schedule a task once")
+fn test_reactor_deduplicates_same_tick_timer_tasks() {
+    let first = wheel_register_timer(init_timer_wheel_4(10), 20, 42)
+    let second = wheel_register_timer(first.wheel, 20, 42)
+    assert_eq(first.status_code, 0)
+    assert_eq(second.status_code, 0)
+    let expired = wheel_advance_to_tick(second.wheel, 20)
+    assert_eq(expired.expired_count, 2)
+    assert_eq(expired.expired_task_ids[0], 42)
+    assert_eq(expired.expired_task_ids[1], 42)
+
+    let empty = empty_ready_event()
+    let batch = make_ready_batch_4(empty, empty, empty, empty, 0)
+    let turn = io_drive_reactor_turn(
+        init_io_token_table(), second.wheel, init_chase_lev_deque_8(),
+        init_worker_park_state(0, 0), batch, 20,
+    )
+    assert_eq(turn.total_woken_tasks, 1)
+    assert_eq(turn.direct_trampoline.task_id, 42)
+    assert_eq(turn.direct_trampoline.next_chain_depth, 0)
+    assert_eq(deque_len(turn.local_deque), 0)
+    assert_eq(turn.timer_wheel.active_count, 0)
+}
+
+@test("KOV-1427 duplicate timers do not cross the wake budget boundary")
+fn test_reactor_disarms_duplicate_timers_with_full_deque() {
+    let first = wheel_register_timer(init_timer_wheel_4(10), 20, 42)
+    let second = wheel_register_timer(first.wheel, 20, 42)
+    assert_eq(first.status_code, 0)
+    assert_eq(second.status_code, 0)
+    let mut full = init_chase_lev_deque_8()
+    for task_id in 10..18 {
+        full = deque_push_bottom(full, builtin.lossy_to[u64](task_id)).deque
+    }
+    assert_eq(deque_len(full), 8)
+    let empty = empty_ready_event()
+    let batch = make_ready_batch_4(empty, empty, empty, empty, 0)
+    let tokens = init_io_token_table()
+    let worker = init_worker_park_state(0, 0)
+
+    let turn = io_drive_reactor_turn(tokens, second.wheel, full, worker, batch, 20)
+    assert_eq(turn.total_woken_tasks, 1)
+    assert_eq(turn.direct_trampoline.task_id, 42)
+    assert_eq(turn.timer_wheel.active_count, 0)
+    assert_eq(deque_len(turn.local_deque), 8)
+
+    let retry = io_drive_reactor_turn(tokens, turn.timer_wheel, turn.local_deque, worker, batch, 20)
+    assert_eq(retry.total_woken_tasks, 0)
+    assert_eq(retry.direct_trampoline.active, 0)
+    assert_eq(retry.timer_wheel.active_count, 0)
+}
+
+@test("KOV-1427 all four same-tick timers wake and are removed")
+fn test_reactor_wakes_all_timers_due_on_the_same_tick() {
+    let mut wheel = init_timer_wheel_4(10)
+    for task_id in 1..5 {
+        let registered = wheel_register_timer(wheel, 20, builtin.lossy_to[u64](task_id))
+        assert_eq(registered.status_code, 0)
+        wheel = registered.wheel
+    }
+    let empty = empty_ready_event()
+    let batch = make_ready_batch_4(empty, empty, empty, empty, 0)
+    let tokens = init_io_token_table()
+    let worker = init_worker_park_state(0, 0)
+    let deque = init_chase_lev_deque_8()
+
+    let early = io_drive_reactor_turn(tokens, wheel, deque, worker, batch, 19)
+    assert_eq(early.total_woken_tasks, 0)
+    assert_eq(early.timer_wheel.active_count, 4)
+
+    let turn = io_drive_reactor_turn(tokens, early.timer_wheel, deque, worker, batch, 20)
+    assert_eq(turn.total_woken_tasks, 4)
+    assert_eq(turn.direct_trampoline.task_id, 1)
+    assert_eq(turn.direct_trampoline.next_chain_depth, 3)
+    let mut pending = turn.local_deque
+    let mut task_id: u64 = 4
+    while task_id > 1 {
+        let pop = deque_pop_bottom(pending)
+        assert_eq(pop.task_id, task_id)
+        pending = pop.deque
+        task_id -= 1
+    }
+    assert_eq(turn.timer_wheel.active_count, 0)
+    assert_eq(io_drive_reactor_turn(tokens, turn.timer_wheel, pending, worker, batch, 20).total_woken_tasks, 0)
+
+    // A full local queue leaves the timers that cannot run armed for another turn.
+    let mut full = deque
+    for task_id in 10..18 {
+        full = deque_push_bottom(full, builtin.lossy_to[u64](task_id)).deque
+    }
+    let limited = io_drive_reactor_turn(tokens, wheel, full, worker, batch, 20)
+    assert_eq(limited.total_woken_tasks, 1)
+    assert_eq(limited.direct_trampoline.task_id, 1)
+    assert_eq(limited.timer_wheel.active_count, 3)
+    let retry = io_drive_reactor_turn(tokens, limited.timer_wheel, deque, worker, batch, 20)
+    assert_eq(retry.total_woken_tasks, 3)
+    assert_eq(retry.direct_trampoline.task_id, 2)
+    assert_eq(retry.timer_wheel.active_count, 0)
 }
 
 @test("kov_1323 live foreign borrow blocks quiescence after final I/O completion")
@@ -314,12 +404,4 @@ fn test_final_io_completion_with_live_foreign_borrow() {
     let settled = refresh_external_borrows(ledger)
     assert_eq(settled.external_borrows_active, 0)
     assert_eq(settled.quiescent_verified, 1)
-}
-
-@test("kov_743_linux_reactor_handle_guards")
-fn test_kov_743_linux_reactor_handle_guards() {
-    assert_msg(
-        verify_linux_reactor_handle_guards(),
-        "Linux epoll + eventfd2 reactor defensive EINVAL guards failed",
-    )
 }

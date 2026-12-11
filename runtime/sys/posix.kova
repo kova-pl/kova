@@ -1,4 +1,4 @@
-//! Layer-0 POSIX (`Linux x86_64/aarch64` & `macOS aarch64`) raw OS syscall wrappers (KOV-526).
+//! Layer-0 POSIX (`Linux x86_64/aarch64` & `macOS aarch64`) OS wrappers (KOV-526).
 //!
 //! Covers the 5 foundational OS primitive groups required by the pure-Kovar runtime:
 //! 1. Monotonic clock (`clock_gettime(CLOCK_MONOTONIC)`)
@@ -11,7 +11,7 @@ package rt.sys.posix
 
 import rt.arch.{kovar_posix_syscall7}
 import rt.sys.mod.{
-    HostOsKind, PeerCredResult, SysResult, decode_raw_syscall_ret, is_page_aligned, sys_err,
+    HostOsKind, PeerCredResult, SysResult, decode_raw_syscall_ret, is_page_aligned, sys_err, sys_ok,
 }
 
 @repr(.u8)
@@ -34,6 +34,9 @@ pub enum PosixSyscallOp {
     Close,
     ParkWait,
     ParkWake,
+    Kqueue,
+    Kevent64,
+    Read,
 }
 
 @repr(.c)
@@ -83,6 +86,8 @@ pub fn posix_syscall_number(os: HostOsKind, arm64: bool, op: PosixSyscallOp) -> 
                     .Close => { return 57 }
                     .ParkWait => { return 98 }
                     .ParkWake => { return 98 }
+                    .Kqueue | .Kevent64 => { return -1 }
+                    .Read => { return 63 }
                 }
             }
             match op {
@@ -104,30 +109,8 @@ pub fn posix_syscall_number(os: HostOsKind, arm64: bool, op: PosixSyscallOp) -> 
                 .Close => { return 3 }
                 .ParkWait => { return 202 }
                 .ParkWake => { return 202 }
-            }
-        }
-        .MacOs => {
-            // Darwin BSD syscall class = 0x2000000 (33554432).
-            let bsd_class: i64 = 33554432
-            match op {
-                .ClockGettime => { return -1 }
-                .Mmap => { return bsd_class + 197 }
-                .Munmap => { return bsd_class + 73 }
-                .Madvise => { return bsd_class + 75 }
-                .Socket => { return bsd_class + 97 }
-                .Bind => { return bsd_class + 104 }
-                .Listen => { return bsd_class + 106 }
-                .AcceptNonblock => { return bsd_class + 30 }
-                .Getsockopt => { return bsd_class + 118 }
-                .Sendto => { return bsd_class + 133 }
-                .Recvfrom => { return bsd_class + 29 }
-                .Openat => { return bsd_class + 463 }
-                .Write => { return bsd_class + 4 }
-                .Fsync => { return bsd_class + 95 }
-                .Renameat => { return bsd_class + 465 }
-                .Close => { return bsd_class + 6 }
-                .ParkWait => { return bsd_class + 515 }
-                .ParkWake => { return bsd_class + 516 }
+                .Kqueue | .Kevent64 => { return -1 }
+                .Read => { return 0 }
             }
         }
         _ => {
@@ -138,7 +121,209 @@ pub fn posix_syscall_number(os: HostOsKind, arm64: bool, op: PosixSyscallOp) -> 
 
 @no_alloc
 @no_suspend
-fn dispatch_posix_syscall6(
+extern "C" fn __error() -> *const i32
+
+@no_alloc
+@no_suspend
+extern "C" fn clock_gettime(clock: i32, ts: *mut PosixTimespec) -> i32
+
+@no_alloc
+@no_suspend
+extern "C" fn mmap(addr: usize, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> i64
+
+@no_alloc
+@no_suspend
+extern "C" fn munmap(addr: usize, len: usize) -> i32
+
+@no_alloc
+@no_suspend
+extern "C" fn madvise(addr: usize, len: usize, advice: i32) -> i32
+
+@no_alloc
+@no_suspend
+extern "C" fn socket(domain: i32, kind: i32, protocol: i32) -> i32
+
+@no_alloc
+@no_suspend
+extern "C" fn bind(fd: i32, addr: usize, len: u32) -> i32
+
+@no_alloc
+@no_suspend
+extern "C" fn listen(fd: i32, backlog: i32) -> i32
+
+@no_alloc
+@no_suspend
+extern "C" fn accept(fd: i32, addr: usize, len: usize) -> i32
+
+@no_alloc
+@no_suspend
+extern "C" fn getsockopt(fd: i32, level: i32, opt: i32, value: usize, len: usize) -> i32
+
+@no_alloc
+@no_suspend
+extern "C" fn kova_darwin_enable_nosigpipe(fd: i32) -> i32
+
+@no_alloc
+@no_suspend
+extern "C" fn sendto(fd: i32, buf: usize, len: usize, flags: i32, addr: usize, addr_len: u32) -> i64
+
+@no_alloc
+@no_suspend
+extern "C" fn recvfrom(fd: i32, buf: usize, len: usize, flags: i32, addr: usize, addr_len: usize) -> i64
+
+@no_alloc
+@no_suspend
+extern "C" fn write(fd: i32, buf: usize, len: usize) -> i64
+
+@no_alloc
+@no_suspend
+extern "C" fn fsync(fd: i32) -> i32
+
+@no_alloc
+@no_suspend
+extern "C" fn renameat(old_fd: i32, old_path: usize, new_fd: i32, new_path: usize) -> i32
+
+@no_alloc
+@no_suspend
+extern "C" fn close(fd: i32) -> i32
+
+@no_alloc
+@no_suspend
+extern "C" fn __ulock_wait(op: u32, addr: usize, value: u64, timeout_us: u32) -> i32
+
+@no_alloc
+@no_suspend
+extern "C" fn __ulock_wake(op: u32, addr: usize, value: u64) -> i32
+
+@no_alloc
+@no_suspend
+extern "C" fn kqueue() -> i32
+
+@no_alloc
+@no_suspend
+extern "C" fn kevent64(fd: i32, changes: usize, nchanges: i32, events: usize, nevents: i32, flags: u32, timeout: usize) -> i32
+
+@no_alloc
+@no_suspend
+extern "C" fn read(fd: i32, buf: usize, len: usize) -> i64
+
+@no_alloc
+@no_suspend
+extern "C" fn kova_darwin_fcntl_int(fd: i32, cmd: i32, arg: i32) -> i32
+
+@no_alloc
+@no_suspend
+extern "C" fn kova_darwin_openat_mode(fd: i32, path: usize, flags: i32, mode: u32) -> i32
+
+@cfg(target_os: "macos", target_arch: "aarch64")
+@no_alloc
+@no_suspend
+fn darwin_libc_result(value: i64) -> SysResult {
+    if value == -1 { return sys_err(unsafe { *__error() }) }
+    return sys_ok(value)
+}
+
+@cfg(target_os: "macos", target_arch: "aarch64")
+@no_alloc
+@no_suspend
+fn configure_darwin_socket(fd: i32) -> SysResult {
+    if fd < 0 { return darwin_libc_result(fd as i64) }
+
+    let flags = unsafe { kova_darwin_fcntl_int(fd, 3, 0) } // F_GETFL
+    if flags == -1 ||
+        unsafe { kova_darwin_fcntl_int(fd, 4, flags | 0x4) } == -1 || // F_SETFL, O_NONBLOCK
+        unsafe { kova_darwin_fcntl_int(fd, 2, 1) } == -1 || // F_SETFD, FD_CLOEXEC
+        unsafe { kova_darwin_enable_nosigpipe(fd) } == -1 {
+        let failed = darwin_libc_result(-1)
+        let _ = unsafe { close(fd) }
+        return failed
+    }
+    return sys_ok(fd as i64)
+}
+
+@cfg(target_os: "macos", target_arch: "aarch64")
+@no_alloc
+@no_suspend
+fn dispatch_darwin_posix(
+    op: PosixSyscallOp, a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64,
+) -> SysResult {
+    let fd = a0 as i32
+    let result: i64 = unsafe {
+        match op {
+            .ClockGettime => clock_gettime(6, ptr.from_addr[*mut PosixTimespec](a1 as usize)) as i64, // CLOCK_MONOTONIC
+            .Mmap => mmap(a0 as usize, a1 as usize, a2 as i32, a3 as i32, a4 as i32, a5),
+            .Munmap => munmap(a0 as usize, a1 as usize) as i64,
+            .Madvise => madvise(a0 as usize, a1 as usize, a2 as i32) as i64,
+            .Socket => { return configure_darwin_socket(socket(fd, a1 as i32, a2 as i32)) }
+            .Bind => bind(fd, a1 as usize, a2 as u32) as i64,
+            .Listen => listen(fd, a1 as i32) as i64,
+            .AcceptNonblock => { return configure_darwin_socket(accept(fd, 0, 0)) }
+            .Getsockopt => getsockopt(fd, a1 as i32, a2 as i32, a3 as usize, a4 as usize) as i64,
+            .Sendto => sendto(fd, a1 as usize, a2 as usize, a3 as i32, a4 as usize, a5 as u32),
+            .Recvfrom => recvfrom(fd, a1 as usize, a2 as usize, a3 as i32, a4 as usize, a5 as usize),
+            .Openat => kova_darwin_openat_mode(fd, a1 as usize, a2 as i32, a3 as u32) as i64,
+            .Write => write(fd, a1 as usize, a2 as usize),
+            .Fsync => fsync(fd) as i64,
+            .Renameat => renameat(fd, a1 as usize, a2 as i32, a3 as usize) as i64,
+            .Close => close(fd) as i64,
+            .ParkWait => __ulock_wait(a0 as u32, a1 as usize, a2 as u64, a3 as u32) as i64,
+            .ParkWake => __ulock_wake(a0 as u32, a1 as usize, a2 as u64) as i64,
+            .Kqueue => kqueue() as i64,
+            .Kevent64 => kevent64(fd, a1 as usize, a2 as i32, a3 as usize, a4 as i32, 0, a5 as usize) as i64,
+            .Read => read(fd, a1 as usize, a2 as usize),
+        }
+    }
+    return darwin_libc_result(result)
+}
+
+@cfg(target_os: "linux")
+@no_alloc
+@no_suspend
+fn dispatch_darwin_posix(
+    op: PosixSyscallOp, a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64,
+) -> SysResult {
+    return sys_err(38)
+}
+
+@cfg(target_os: "windows")
+@no_alloc
+@no_suspend
+fn dispatch_darwin_posix(
+    op: PosixSyscallOp, a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64,
+) -> SysResult {
+    return sys_err(38)
+}
+
+@cfg(target_os: "macos", target_arch: "x86_64")
+@no_alloc
+@no_suspend
+fn dispatch_darwin_posix(
+    op: PosixSyscallOp, a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64,
+) -> SysResult {
+    return sys_err(38)
+}
+
+@cfg(target_arch: "wasm32")
+@no_alloc
+@no_suspend
+fn dispatch_darwin_posix(
+    op: PosixSyscallOp, a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64,
+) -> SysResult {
+    return sys_err(38)
+}
+
+@cfg(target_arch: "wasm64")
+@no_alloc
+@no_suspend
+fn dispatch_darwin_posix(
+    op: PosixSyscallOp, a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64,
+) -> SysResult {
+    return sys_err(38)
+}
+
+@no_alloc
+@no_suspend
+pub fn dispatch_posix_syscall6(
     os: HostOsKind,
     arm64: bool,
     op: PosixSyscallOp,
@@ -149,6 +334,9 @@ fn dispatch_posix_syscall6(
     a4: i64,
     a5: i64,
 ) -> SysResult {
+    if os == HostOsKind.MacOs && arm64 {
+        return dispatch_darwin_posix(op, a0, a1, a2, a3, a4, a5)
+    }
     return dispatch_target_syscall6(os, arm64, posix_syscall_number(os, arm64, op), a0, a1, a2, a3, a4, a5)
 }
 
@@ -171,7 +359,6 @@ pub fn dispatch_target_syscall7(
     }
     let abi: i64 = match os {
         .Linux => { if arm64 { 2 } else { 1 } }
-        .MacOs => { if arm64 { 3 } else { 0 } }
         _ => { 0 }
     }
     return decode_raw_syscall_ret(unsafe { kovar_posix_syscall7(abi, nr, a0, a1, a2, a3, a4, a5, a6) })
