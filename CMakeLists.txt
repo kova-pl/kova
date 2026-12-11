@@ -2531,6 +2531,7 @@ set(_keel_bootstrap_dependency_test
     --source-dir "${CMAKE_CURRENT_SOURCE_DIR}"
     --cmake "${CMAKE_COMMAND}"
     --generator "${CMAKE_GENERATOR}"
+    --jobs 1
     "--build-type=${CMAKE_BUILD_TYPE}"
     "--c-compiler=${CMAKE_C_COMPILER}"
     "--cxx-compiler=${CMAKE_CXX_COMPILER}"
