@@ -184,12 +184,43 @@ class HirFacts7DBmetaTests(unittest.TestCase):
         self.assertEqual(shared[10:], [True, None])  # D7 frozen with no static length
         self.assertEqual(array[10:], [None, 4])  # D7 initialized prefix for a checked array value
         self.assertEqual(items["fn", "unknown"][4][-2:], [None, None])
-        self.assertEqual(items["fn", "cleanup"][4][-2:], [7, None])  # D7 normal, error, cancel
+        self.assertEqual(items["fn", "cleanup"][4][-2:], [2, None])  # Both cleanups use the error edge.
 
         imitation = self.write("imitation.kova", "package std.mem\npub struct SharedBuffer { pub value: i64 }\n")
         [row] = self.emit(imitation)["summary"]["semantic_facts"][3]
         self.assertEqual(row[3][0][2:5], [0, 0, 0])
         self.assertEqual(row[3][0][9:], [0, None, None])
+
+    def test_cleanup_edges_follow_reachable_control_flow(self):
+        source = self.write("cleanup.kova", """\
+package cleanup
+pub fn defer_error() -> Result[i64, i64] {
+    defer { let _cleanup = 1 }
+    return Err(1)
+}
+pub fn errdefer_error() -> Result[i64, i64] {
+    errdefer { let _cleanup = 1 }
+    return Err(1)
+}
+pub fn errdefer_success() -> Result[i64, i64] {
+    errdefer { let _cleanup = 1 }
+    return Ok(1)
+}
+pub fn dead_cleanup() -> Result[i64, i64] {
+    if false {
+        defer { let _cleanup = 1 }
+        return Err(1)
+    }
+    return Ok(1)
+}
+""")
+        rows = self.emit(source)["summary"]["semantic_facts"][3]
+        self.assertEqual({row[1]: row[4][-2:] for row in rows}, {
+            "defer_error": [2, None],
+            "errdefer_error": [2, None],
+            "errdefer_success": [0, None],
+            "dead_cleanup": [0, None],
+        })
 
     def test_truth_tables_use_compiler_contract(self):
         self.run_kova("run", self.write("arbitration.kova", ARBITRATION))

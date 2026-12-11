@@ -4,6 +4,7 @@ import runtime_abi
 import state
 import native_cleanup
 import hir_cfg
+import hir_facts.fact_query
 
 fn move_flow_start(st: CompilerState) {
     let graph: i64 = ivec_new()
@@ -25,6 +26,7 @@ fn move_flow_start(st: CompilerState) {
     let _condition_join: i64 = ivec_push(graph, -1)
     let _true_exit: i64 = ivec_push(graph, -1)
     let _false_exit: i64 = ivec_push(graph, -1)
+    let _has_cleanup: i64 = ivec_push(graph, 0)
     write_state_cell(st.move_flow, graph)
     write_state_cell(st.placed_refs, svec_new())
     write_state_cell(st.placement_depths, ivec_new())
@@ -223,6 +225,7 @@ fn flow_pattern_match_end(st: CompilerState, match_graph: i64, routes: i64) {
 
 const FLOW_OWNED_CAPTURE: i64 = 5
 const FLOW_EXIT_UNKNOWN: i64 = -1
+const FLOW_OP_CLEANUP_GAP: i64 = 14
 
 fn flow_binding_event(st: CompilerState, id: i64, op: i64, pos: i64) {
     let graph: i64 = read_state_cell(st.move_flow)
@@ -498,6 +501,7 @@ fn flow_defer_finish(st: CompilerState, cleanup: i64) {
         ivec_set(cleanups, count, cleanup)
     }
     ivec_set(graph, 6, count + 1)
+    ivec_set(graph, 14, 1)
 }
 
 fn flow_defer_is_error_only(cleanup: i64) -> bool {
@@ -514,6 +518,9 @@ fn flow_capture_assignment(st: CompilerState, id: i64) {
 fn flow_run_defers_for(st: CompilerState, base: i64, reason: i64) {
     let graph = read_state_cell(st.move_flow)
     let cleanups = ivec_get(graph, 5)
+    if reason == HIR_EXIT_TRAP && ivec_get(graph, 7) != 0 {
+        flow_note_cleanup_gap(st, -1)
+    }
     let mut i = flow_defer_count(st)
     while i > base {
         i -= 1
@@ -521,7 +528,9 @@ fn flow_run_defers_for(st: CompilerState, base: i64, reason: i64) {
         let on_error = flow_defer_is_error_only(cleanup)
         if !on_error || reason != HIR_EXIT_NORMAL {
             let op = if on_error && reason == FLOW_EXIT_UNKNOWN { 12 } else { 5 }
-            flow_step(st, flow_node(graph, op, cleanup, -1))
+            let node = flow_node(graph, op, cleanup, -1)
+            let _reason = ivec_push(ivec_get(ivec_get(graph, 0), node), reason)
+            flow_step(st, node)
         }
     }
 }
@@ -687,6 +696,49 @@ fn check_move_binding(st: CompilerState, graph: i64, binding: i64, obligation: i
     let _exit: i64 = solve_move_region(st, analysis, 0, count, -1, initial)
 }
 
+// The move graph records actual source exits. It does not model unwind from
+// a potentially suspending call, so a live cleanup there leaves a gap.
+fn flow_note_cleanup_gap(st: CompilerState, pos: i64) {
+    let graph = read_state_cell(st.move_flow)
+    if graph == 0 || (flow_defer_count(st) == 0 && ivec_get(graph, 7) == 0) { return }
+    flow_step(st, flow_node(graph, FLOW_OP_CLEANUP_GAP, -1, pos))
+}
+
+// Project the source CFG into the common cleanup query before the frontend
+// discards it. Detached defer bodies are reachable through cleanup calls.
+fn flow_publish_cleanup_facts(st: CompilerState, graph: i64) {
+    let scope = read_state_cell(st.effect_scope)
+    if scope == 0 || ivec_get(graph, 14) == 0 || read_state_cell(st.suppress_diagnostics) != 0 { return }
+    let nodes = ivec_get(graph, 0)
+    let edges = ivec_get(graph, 1)
+    let cfg = hir_cfg_new()
+    for i in 0..ivec_len(nodes) {
+        let _block = hir_cfg_block(cfg, 0)
+    }
+    for i in 0..cfg.blocks.len() {
+        let node = ivec_get(nodes, i)
+        let op = ivec_get(node, 0)
+        let id = HirBlockId { slot: i }
+        if op == 5 || op == 12 {
+            let reason = ivec_get(node, 4)
+            hir_cfg_op(cfg, id, HirCfgOp { kind: HIR_CFG_CLEANUP, pos: -1, reason: reason })
+            let entry = ivec_get(ivec_get(node, 1), 0)
+            hir_cfg_edge(cfg, id, HirBlockId { slot: entry })
+        } else if op == FLOW_OP_CLEANUP_GAP {
+            hir_cfg_op(cfg, id, HirCfgOp { kind: HIR_CFG_CLEANUP_GAP, pos: ivec_get(node, 2) })
+        }
+        let mut edge = ivec_get(node, 3)
+        while edge != 0 {
+            hir_cfg_edge(cfg, id, HirBlockId { slot: ivec_get(edges, edge - 1) })
+            edge = ivec_get(edges, edge)
+        }
+    }
+    let mut effect = st.effect_nodes.index_get(scope - 1)
+    effect.cleanup_edges = hir_query_cleanup_edges(cfg)
+    let _stored = st.effect_nodes.set(scope - 1, effect)
+    hir_cfg_destroy(cfg)
+}
+
 fn move_flow_finish(st: CompilerState) {
     let graph: i64 = read_state_cell(st.move_flow)
     let moved: i64 = ivec_get(graph, 2)
@@ -695,5 +747,6 @@ fn move_flow_finish(st: CompilerState) {
         check_move_binding(st, graph, ivec_get(moved, i), ivec_get(ivec_get(graph, 8), i))
         i += 1
     }
+    flow_publish_cleanup_facts(st, graph)
     write_state_cell(st.move_flow, 0)
 }

@@ -162,31 +162,35 @@ fn hir_query_decl_effect_cost(guarantees: i64, scoped_mut_mask: i64) -> FnEffect
     }
 }
 
-// Retain the exit reasons registered by source lowering when a full HirCfg
-// is unavailable. No mask is published for functions without recorded edges.
-fn hir_note_cleanup_edge(st: CompilerState, on_error: bool) {
-    let scope = read_state_cell(st.effect_scope)
-    if scope == 0 || read_state_cell(st.suppress_diagnostics) != 0 { return }
-    let mut node = st.effect_nodes.index_get(scope - 1)
-    node.cleanup_edges |= if on_error { FACT_CLEANUP_ERROR | FACT_CLEANUP_CANCEL } else { FACT_CLEANUP_NORMAL }
-    let _stored = st.effect_nodes.set(scope - 1, node)
-}
-
-// The checked CFG already models the ordered cleanup stack per exit. A
-// prefix watermark and task quiescence need separate, operation-level proof.
-fn hir_query_function_facts(effects: FnEffectCostFact, cfg: Option[HirCfg]) -> HirFunctionFacts {
-    let mut cleanup = PrefixCleanupQuiescenceFact {}
-    if let Some(graph) = cfg {
-        let mut edges = 0
-        for block in graph.blocks {
-            for op in block.ops {
-                if op.kind != HIR_CFG_CLEANUP { continue }
-                if op.reason == HIR_EXIT_NORMAL { edges |= FACT_CLEANUP_NORMAL }
-                if op.reason == HIR_EXIT_ERROR { edges |= FACT_CLEANUP_ERROR }
-                if op.reason == HIR_EXIT_CANCEL { edges |= FACT_CLEANUP_CANCEL }
+// Follow only reachable operations. An unavailable exit reason or a gap in
+// source CFG coverage prevents publishing a complete edge mask.
+fn hir_query_cleanup_edges(cfg: HirCfg) -> Option[i64] {
+    let visited = Vec[bool].new()
+    let queue = Vec[HirBlockId].new()
+    defer visited.destroy()
+    defer queue.destroy()
+    for _block in cfg.blocks { visited.push(false) }
+    let _entry = visited.set(cfg.entry.slot, true)
+    queue.push(cfg.entry)
+    let mut mask = 0
+    let mut next = 0
+    while next < queue.len() {
+        let block = cfg.blocks.index_get(queue.index_get(next).slot)
+        next += 1
+        for op in block.ops {
+            if op.kind == HIR_CFG_CLEANUP_GAP { return None }
+            if op.kind != HIR_CFG_CLEANUP { continue }
+            if op.reason == HIR_EXIT_NORMAL { mask |= FACT_CLEANUP_NORMAL }
+            else if op.reason == HIR_EXIT_ERROR { mask |= FACT_CLEANUP_ERROR }
+            else if op.reason == HIR_EXIT_CANCEL { mask |= FACT_CLEANUP_CANCEL }
+            else if op.reason != HIR_EXIT_TRAP { return None }
+        }
+        for successor in block.succs {
+            if !visited.index_get(successor.slot) {
+                let _seen = visited.set(successor.slot, true)
+                queue.push(successor)
             }
         }
-        cleanup.cleanup_edges = Some(edges)
     }
-    return HirFunctionFacts { effects: effects, cleanup: cleanup }
+    return Some(mask)
 }
