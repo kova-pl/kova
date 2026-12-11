@@ -1047,10 +1047,29 @@ KEEL_WASM_ABI keel_chunk_mgr_t* keel_chunk_mgr_create(int64_t budget_bytes) {
     return keel_mem_create_chunk_mgr(budget_bytes, false);
 }
 
+/* Retirement is cold: reuse bump accounting without adding allocation work. */
+static void warn_arena_high_watermark(const arena_mgr_t* mgr) {
+#if !defined(KEEL_WASM_MINIMAL) && !defined(__wasm__)
+    const char* value = getenv("KOVA_ARENA_WARN_BYTES");
+    if (!value) value = getenv("KEEL_ARENA_WARN_BYTES");
+    if (!value || *value < '0' || *value > '9') return;
+    char* end;
+    const unsigned long long budget = strtoull(value, &end, 10);
+    if (*end || !budget || budget > INT64_MAX || mgr->lease.stats.used_bytes < (int64_t)budget) return;
+    fprintf(stderr, "kova arena high-watermark: peak used_bytes=%" PRId64
+            " budget=%" PRIu64 " arena_budget=%" PRId64 "\n",
+            mgr->lease.stats.used_bytes, (uint64_t)budget, mgr->public.budget_bytes);
+#else
+    (void)mgr;
+#endif
+}
+
 static void poison_arena_chunk(const chunk_record_t* entry) {
     keel_chunk_hdr_t* hdr = entry->base;
     memset((unsigned char*)hdr + ARENA_START, KEEL_MEM_POISON_BYTE,
            (size_t)hdr->used_bytes - ARENA_START);
+    hdr->destroyed = true;
+    hdr->live_objects = 0;
 }
 
 static void poison_arena_chain(const chunk_chain_t* chain) {
@@ -1068,6 +1087,7 @@ static void clear_arena_handle(arena_mgr_t* mgr) {
 
 static void retire_cached(arena_mgr_t* mgr, arena_cache_t* cache, unsigned cached) {
     arena_lease_t* lease = &mgr->lease;
+    warn_arena_high_watermark(mgr);
     bool pinned = false;
     for (chunk_record_t* entry = lease->available.first; entry; entry = entry->arena_next) {
         unsigned old = keel_rt_atomic_and(&entry->binding, ~ARENA_BOUND, memory_order_acq_rel);
@@ -1095,6 +1115,7 @@ static void retire_cached(arena_mgr_t* mgr, arena_cache_t* cache, unsigned cache
 
 static void retire_shared(arena_mgr_t* mgr) {
     arena_lease_t* lease = &mgr->lease;
+    warn_arena_high_watermark(mgr);
     bool poison = keel_mem_sanitize_enabled();
     if (poison) {
         poison_arena_chain(&lease->available);

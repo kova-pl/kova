@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -11,13 +12,20 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 BINARY = Path(os.environ.get("KOVA_BIN", ROOT / "build/kova")).resolve()
-if len(sys.argv) > 1 and not sys.argv[1].startswith("-"):
+if len(sys.argv) > 1 and Path(sys.argv[1]).is_file():
     BINARY = Path(sys.argv.pop(1)).resolve()
 
 IMPORTS = """import std.mem.{ArenaMgr}
 import std.collections.{Vec, HashMap, HashSet}
 import std.collections.inline_vec.{IndexMap, IndexSet}
 import std.bytes.{Bytes}
+"""
+
+RAW_ARENA = """
+extern "C" fn keel_chunk_mgr_create(budget: i64) -> i64
+extern "C" fn keel_chunk_mgr_destroy(manager: i64) -> void
+extern "C" fn keel_chunk_mgr_dispose(manager: i64) -> void
+extern "C" fn keel_arena_alloc(manager: i64, size: i64) -> *mut u8
 """
 
 
@@ -27,9 +35,9 @@ class ArenaEscapeTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.directory = Path(self.temp.name)
 
-    def source(self, text):
+    def source(self, text, imports=True):
         path = self.directory / "main.kova"
-        path.write_text(IMPORTS + text, encoding="utf-8")
+        path.write_text((IMPORTS if imports else "") + text, encoding="utf-8")
         return path
 
     def invoke(self, *args, env=None):
@@ -168,6 +176,75 @@ fn main() -> i64 {
 """)
         self.assert_ok("check", source)
         self.assert_ok("run", source, "--sanitize=mem")
+
+    def test_destroy_immediately_poisons_cached_and_shared_chunks(self):
+        for chunks in (1, 5):
+            with self.subTest(chunks=chunks):
+                source = self.source(RAW_ARENA + f"""
+fn main() -> i64 {{
+    let arena = unsafe {{ keel_chunk_mgr_create(655360) }}
+    let first = unsafe {{ keel_arena_alloc(arena, 60000) }}
+    let mut last = first
+    for _ in 1..{chunks} {{ last = unsafe {{ keel_arena_alloc(arena, 60000) }} }}
+    unsafe {{ *first = 17; *last = 18; keel_chunk_mgr_destroy(arena) }}
+    // Deliberately bypass safe lifetime checks to inspect the retired payload.
+    assert_eq(unsafe {{ *first }}, 221)
+    assert_eq(unsafe {{ *last }}, 221)
+    unsafe {{ keel_chunk_mgr_destroy(arena); keel_chunk_mgr_dispose(arena) }}
+    return 0
+}}
+""", imports=False)
+                self.assert_ok("run", source, "--sanitize=mem")
+
+    def test_high_watermark_environment_and_boundary(self):
+        source = self.source(RAW_ARENA + """
+fn main() -> i64 {
+    let arena = unsafe { keel_chunk_mgr_create(65536) }
+    let first = unsafe { keel_arena_alloc(arena, 4096) }
+    unsafe { *first = 17; keel_chunk_mgr_destroy(arena) }
+    unsafe { keel_chunk_mgr_destroy(arena); keel_chunk_mgr_dispose(arena) }
+    return 0
+}
+""", imports=False)
+        executable = self.directory / ("budget.exe" if os.name == "nt" else "budget")
+        self.assert_ok("build", source, "-o", executable)
+
+        def run(env):
+            clean_env = dict(os.environ)
+            for name in ("KOVA_ARENA_WARN_BYTES", "KEEL_ARENA_WARN_BYTES"):
+                clean_env.pop(name, None)
+            clean_env.update(env)
+            result = subprocess.run([str(executable)], capture_output=True, text=True, env=clean_env, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            return result.stderr
+
+        pattern = r"kova arena high-watermark: peak used_bytes=(\d+) budget=(\d+) arena_budget=65536"
+        warning = run({"KOVA_ARENA_WARN_BYTES": "1"})
+        [match] = re.findall(pattern, warning)
+        used, budget = map(int, match)
+        self.assertGreaterEqual(used, 4096)
+        self.assertEqual(budget, 1)
+        self.assertEqual(len(warning.splitlines()), 1, warning)
+
+        for env, expected in [
+            ({}, False),
+            ({"KEEL_ARENA_WARN_BYTES": "1"}, True),
+            ({"KOVA_ARENA_WARN_BYTES": str(used)}, True),
+            ({"KEEL_ARENA_WARN_BYTES": str(used)}, True),
+            ({"KOVA_ARENA_WARN_BYTES": str(used + 1)}, False),
+            ({"KEEL_ARENA_WARN_BYTES": str(used + 1)}, False),
+            ({"KOVA_ARENA_WARN_BYTES": str(used + 1), "KEEL_ARENA_WARN_BYTES": "1"}, False),
+            ({"KOVA_ARENA_WARN_BYTES": "1", "KEEL_ARENA_WARN_BYTES": str(used + 1)}, True),
+        ]:
+            with self.subTest(env=env):
+                stderr = run(env)
+                self.assertEqual(bool(re.search(pattern, stderr)), expected, stderr)
+                self.assertEqual(len(stderr.splitlines()), int(expected), stderr)
+        for name in ("KOVA_ARENA_WARN_BYTES", "KEEL_ARENA_WARN_BYTES"):
+            for invalid in ("", "0", "-1", "+1", " 1", "1x", "invalid", "9223372036854775808", "18446744073709551616"):
+                with self.subTest(name=name, invalid=invalid):
+                    env = {"KEEL_ARENA_WARN_BYTES": "1", name: invalid} if name.startswith("KOVA") else {name: invalid}
+                    self.assertEqual(run(env), "")
 
 
 if __name__ == "__main__":
