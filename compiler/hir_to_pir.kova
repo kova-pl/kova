@@ -1,0 +1,42 @@
+package stage1.hir_to_pir
+
+import stage1.llvm_kir_types.{LkpFunc, LkpInst, LkpModule}
+import std.collections.{Vec}
+
+pub const FN_HIR_ARENA_LIMIT: i64 = 2097151
+
+// The worklist contains concrete declarations, including specializations and
+// lifted closure bodies. Its order defines the order of the emitted pods.
+pub fn hir_monomorphization_worklist(module: LkpModule) -> Vec[LkpFunc] {
+    let worklist = Vec[LkpFunc].with_capacity(module.functions.len())
+    for declaration in module.functions {
+        if declaration.body >= 0 { worklist.push(declaration) }
+    }
+    return worklist
+}
+
+pub enum HirLoweringKind { Other, Closure, Match, Select, With }
+
+// Typed body nodes borrow the declaration type table and the source operand
+// lists. The node row itself belongs to the current function window.
+pub struct HirLoweringNode {
+    pub kind: HirLoweringKind,
+    pub instruction: LkpInst,
+}
+
+pub fn hir_lowering_node(instruction: LkpInst) -> HirLoweringNode {
+    let opcode = instruction.opcode
+    let kind = if opcode == "CLOSURE" {
+        HirLoweringKind.Closure
+    } else if opcode == "MATCH" || opcode == "match" {
+        HirLoweringKind.Match
+    } else if opcode == "SELECT_WAIT_FAIR" || (opcode == "call" &&
+        instruction.operands.len() > 0 && instruction.operands.index_get(0).text == "keel_abi_select_wait") {
+        HirLoweringKind.Select
+    } else if opcode == "with_expr" || opcode == "WITH_MEM" || opcode == "WITH_CTX" {
+        HirLoweringKind.With
+    } else {
+        HirLoweringKind.Other
+    }
+    return HirLoweringNode { kind: kind, instruction: instruction }
+}

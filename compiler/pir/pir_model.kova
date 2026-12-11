@@ -2,7 +2,7 @@ package stage1.pir.pir_model
 
 import std.bytes.{Bytes}
 import std.collections.{Vec}
-import std.mem.{__alloc_state, __free_state}
+import std.mem.{ArenaMgr, __alloc_state, __free_state}
 
 pub const PIR_NONE: u32 = 0xffffffff
 pub const PIR_SYMBOL: u32 = 1
@@ -124,107 +124,137 @@ pub struct PirPools {
 @repr(.c)
 pub struct PirModule {
     storage: i64,
+    ir_arena: Option[ArenaMgr],
+}
+
+struct PirStorage {
+    pools: PirPools,
+    fn_hir_high_watermark: i64 = 0,
 }
 
 impl PirModule {
     pub fn create() -> Result[PirModule, PirError] {
-        let content = Bytes.create() catch { return Err(PirError.OutOfMemory) }
-        let storage = __alloc_state(sizeof[PirPools]())
-        if storage == 0 {
-            content.destroy()
-            return Err(PirError.OutOfMemory)
-        }
-        let pods = Vec[PirPod].try_with_capacity(0) catch {
-            __free_state(storage)
-            content.destroy()
-            return Err(PirError.OutOfMemory)
-        }
-        let insts = Vec[PirInst].try_with_capacity(0) catch {
-            pods.destroy()
-            __free_state(storage)
-            content.destroy()
-            return Err(PirError.OutOfMemory)
-        }
-        let operands = Vec[PirOperand].try_with_capacity(0) catch {
-            insts.destroy()
-            pods.destroy()
-            __free_state(storage)
-            content.destroy()
-            return Err(PirError.OutOfMemory)
-        }
-        let spans = Vec[PirSpan8].try_with_capacity(0) catch {
-            operands.destroy()
-            insts.destroy()
-            pods.destroy()
-            __free_state(storage)
-            content.destroy()
-            return Err(PirError.OutOfMemory)
-        }
-        let edges = Vec[PirEdge].try_with_capacity(0) catch {
-            spans.destroy()
-            operands.destroy()
-            insts.destroy()
-            pods.destroy()
-            __free_state(storage)
-            content.destroy()
-            return Err(PirError.OutOfMemory)
-        }
-        let scopes = Vec[PirScope].try_with_capacity(0) catch {
-            edges.destroy()
-            spans.destroy()
-            operands.destroy()
-            insts.destroy()
-            pods.destroy()
-            __free_state(storage)
-            content.destroy()
-            return Err(PirError.OutOfMemory)
-        }
-        let extra_u32_pool = Vec[u32].try_with_capacity(0) catch {
-            scopes.destroy()
-            edges.destroy()
-            spans.destroy()
-            operands.destroy()
-            insts.destroy()
-            pods.destroy()
-            __free_state(storage)
-            content.destroy()
-            return Err(PirError.OutOfMemory)
-        }
-        let files = Vec[PirFile].try_with_capacity(0) catch {
-            extra_u32_pool.destroy()
-            scopes.destroy()
-            edges.destroy()
-            spans.destroy()
-            operands.destroy()
-            insts.destroy()
-            pods.destroy()
-            __free_state(storage)
-            content.destroy()
-            return Err(PirError.OutOfMemory)
-        }
-        let pools = PirPools {
-            pods: pods,
-            insts: insts,
-            operands: operands,
-            spans: spans,
-            edges: edges,
-            scopes: scopes,
-            extra_u32_pool: extra_u32_pool,
-            files: files,
-            content: content,
-        }
-        unsafe { ptr_store[PirPools](storage, 0, pools) }
-        return Ok(PirModule { storage: storage })
+        return pir_create_pools(None)
+    }
+
+    pub fn create_in_arena() -> Result[PirModule, PirError] {
+        let Some(arena) = ArenaMgr.try_create(9223372036854775807) else { return Err(PirError.OutOfMemory) }
+        let created = with (mem: arena) { pir_create_pools(Some(arena)) }
+        let module = created catch error { arena.destroy(); return Err(error) }
+        return Ok(module)
     }
 
     pub fn pools(self) -> PirPools {
-        return unsafe { ptr_load[PirPools](self.storage, 0) }
+        return unsafe { ptr_load[PirStorage](self.storage, 0).pools }
+    }
+
+    pub fn fn_hir_high_watermark(self) -> i64 {
+        return unsafe { ptr_load[PirStorage](self.storage, 0).fn_hir_high_watermark }
+    }
+
+    pub fn record_fn_hir_watermark(self, bytes: i64) {
+        let mut state = unsafe { ptr_load[PirStorage](self.storage, 0) }
+        if bytes > state.fn_hir_high_watermark {
+            state.fn_hir_high_watermark = bytes
+            unsafe { ptr_store[PirStorage](self.storage, 0, state) }
+        }
     }
 
     pub fn destroy(self) {
         self.pools().destroy()
+        if let Some(arena) = self.ir_arena { arena.destroy() }
         __free_state(self.storage)
     }
+}
+
+fn pir_create_pools(arena: Option[ArenaMgr]) -> Result[PirModule, PirError] {
+    let content = Bytes.create() catch { return Err(PirError.OutOfMemory) }
+    let storage = __alloc_state(sizeof[PirStorage]())
+    if storage == 0 {
+        content.destroy()
+        return Err(PirError.OutOfMemory)
+    }
+    let pods = Vec[PirPod].try_with_capacity(0) catch {
+        __free_state(storage)
+        content.destroy()
+        return Err(PirError.OutOfMemory)
+    }
+    let insts = Vec[PirInst].try_with_capacity(0) catch {
+        pods.destroy()
+        __free_state(storage)
+        content.destroy()
+        return Err(PirError.OutOfMemory)
+    }
+    let operands = Vec[PirOperand].try_with_capacity(0) catch {
+        insts.destroy()
+        pods.destroy()
+        __free_state(storage)
+        content.destroy()
+        return Err(PirError.OutOfMemory)
+    }
+    let spans = Vec[PirSpan8].try_with_capacity(0) catch {
+        operands.destroy()
+        insts.destroy()
+        pods.destroy()
+        __free_state(storage)
+        content.destroy()
+        return Err(PirError.OutOfMemory)
+    }
+    let edges = Vec[PirEdge].try_with_capacity(0) catch {
+        spans.destroy()
+        operands.destroy()
+        insts.destroy()
+        pods.destroy()
+        __free_state(storage)
+        content.destroy()
+        return Err(PirError.OutOfMemory)
+    }
+    let scopes = Vec[PirScope].try_with_capacity(0) catch {
+        edges.destroy()
+        spans.destroy()
+        operands.destroy()
+        insts.destroy()
+        pods.destroy()
+        __free_state(storage)
+        content.destroy()
+        return Err(PirError.OutOfMemory)
+    }
+    let extra_u32_pool = Vec[u32].try_with_capacity(0) catch {
+        scopes.destroy()
+        edges.destroy()
+        spans.destroy()
+        operands.destroy()
+        insts.destroy()
+        pods.destroy()
+        __free_state(storage)
+        content.destroy()
+        return Err(PirError.OutOfMemory)
+    }
+    let files = Vec[PirFile].try_with_capacity(0) catch {
+        extra_u32_pool.destroy()
+        scopes.destroy()
+        edges.destroy()
+        spans.destroy()
+        operands.destroy()
+        insts.destroy()
+        pods.destroy()
+        __free_state(storage)
+        content.destroy()
+        return Err(PirError.OutOfMemory)
+    }
+    let pools = PirPools {
+        pods: pods,
+        insts: insts,
+        operands: operands,
+        spans: spans,
+        edges: edges,
+        scopes: scopes,
+        extra_u32_pool: extra_u32_pool,
+        files: files,
+        content: content,
+    }
+    unsafe { ptr_store[PirStorage](storage, 0, PirStorage { pools: pools }) }
+    return Ok(PirModule { storage: storage, ir_arena: arena })
 }
 
 impl PirPools {

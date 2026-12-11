@@ -1,5 +1,8 @@
 package stage1.pir.lkp_to_pir
 
+import stage1.hir_to_pir.{FN_HIR_ARENA_LIMIT, HirLoweringKind, HirLoweringNode, hir_lowering_node, hir_monomorphization_worklist}
+import std.mem.{ArenaMgr}
+
 import stage1.llvm_kir_parse.{
     LkpField, LkpFunc, LkpInst, LkpLocation, LkpModule, LkpOperand, LkpPattern, LkpSignature,
 }
@@ -423,10 +426,10 @@ fn lkpp_lower_switch(body: LkpPirBody, index: i64, node: LkpInst, mut row: PirIn
     return Ok(Some(try lkpp_finish_extra(pools, row)))
 }
 
-fn lkpp_lower_node(body: LkpPirBody, index: i64) -> Result[PirInst, PirError] {
+fn lkpp_lower_node(body: LkpPirBody, index: i64, typed: HirLoweringNode) -> Result[PirInst, PirError] {
     let builder = body.builder
     let pools = builder.pools
-    let node = builder.module.instructions.index_get(index)
+    let node = typed.instruction
     let args = node.operands
     let op = node.opcode
     let ty = if node.type_id < 0 { PIR_NONE } else { try lkpp_type_id(node.type_id) }
@@ -490,7 +493,7 @@ fn lkpp_lower_node(body: LkpPirBody, index: i64) -> Result[PirInst, PirError] {
         try lkpp_add_edge(body, index, row.op2)
         return Ok(row)
     }
-    if op == "MATCH" {
+    if typed.kind == HirLoweringKind.Match && op == "MATCH" {
         if let Some(selected) = try lkpp_lower_switch(body, index, node, row) { return Ok(selected) }
     }
 
@@ -545,7 +548,17 @@ fn lkpp_lower_block_descriptor(body: LkpPirBody, block_id: i64, local: i64) -> R
     return lkpp_push(pools.insts, try lkpp_finish_extra(pools, descriptor))
 }
 
-fn lkpp_lower_function(builder: LkpPirBuilder, f: LkpFunc) -> Result[void, PirError] {
+fn lkpp_stage_body(body: LkpPirBody) -> Result[Vec[HirLoweringNode], PirError] {
+    let count = body.instruction_order.len()
+    if count > FN_HIR_ARENA_LIMIT / sizeof[HirLoweringNode]() { return Err(PirError.TooLarge) }
+    let nodes = Vec[HirLoweringNode].try_with_capacity(count) catch { return Err(PirError.TooLarge) }
+    for id in body.instruction_order {
+        try lkpp_push(nodes, hir_lowering_node(body.builder.module.instructions.index_get(id)))
+    }
+    return Ok(nodes)
+}
+
+fn lkpp_lower_function(builder: LkpPirBuilder, f: LkpFunc, pir: PirModule) -> Result[void, PirError] {
     let pools = builder.pools
     let blocks = HashMap[i64, u32].new()
     let block_order = Vec[i64].new()
@@ -563,14 +576,19 @@ fn lkpp_lower_function(builder: LkpPirBuilder, f: LkpFunc) -> Result[void, PirEr
         statement_blocks: statement_blocks, spans_start: pools.spans.len(),
     }
     try lkpp_collect_body(body)
+    let Some(fn_hir_arena) = ArenaMgr.try_create(FN_HIR_ARENA_LIMIT) else { return Err(PirError.OutOfMemory) }
+    defer fn_hir_arena.destroy()
+    let staged = with (mem: fn_hir_arena) { lkpp_stage_body(body) }
+    let nodes = try staged
+    pir.record_fn_hir_watermark(fn_hir_arena.used())
 
     let insts = pools.insts.len()
     let edges = pools.edges.len()
     let scopes = pools.scopes.len()
     let decl = try lkpp_span(body, f.location, true)
     try lkpp_push(pools.scopes, PirScope { parent_id: PIR_NONE, span_id: decl })
-    for i in instruction_order {
-        try lkpp_push(pools.insts, try lkpp_lower_node(body, i))
+    for i in 0..instruction_order.len() {
+        try lkpp_push(pools.insts, try lkpp_lower_node(body, instruction_order.index_get(i), nodes.index_get(i)))
     }
     for b in 0..body.block_order.len() {
         try lkpp_lower_block_descriptor(body, body.block_order.index_get(b), b)
@@ -650,7 +668,7 @@ pub fn lkp_pir_check_abi(module: LkpModule, pools: PirPools) -> Result[void, Pir
     return Ok(void)
 }
 
-fn lkpp_lower(builder: LkpPirBuilder) -> Result[void, PirError] {
+fn lkpp_lower(builder: LkpPirBuilder, pir: PirModule) -> Result[void, PirError] {
     let mut pools = builder.pools
     try lkpp_identity_prefix(builder.module, pools)
     let signature_base = lkpp_signature_base(builder.module)
@@ -658,9 +676,10 @@ fn lkpp_lower(builder: LkpPirBuilder) -> Result[void, PirError] {
         let f = builder.module.functions.index_get(i)
         let _stored = builder.signatures.insert(f.signature.name, try lkpp_id32(signature_base + i))
     }
-    for f in builder.module.functions {
-        if f.body >= 0 { try lkpp_lower_function(builder, f) }
-    }
+    let Some(decl_arena) = ArenaMgr.try_create(9223372036854775807) else { return Err(PirError.OutOfMemory) }
+    defer decl_arena.destroy()
+    let worklist = with (mem: decl_arena) { hir_monomorphization_worklist(builder.module) }
+    for f in worklist { try lkpp_lower_function(builder, f, pir) }
     try pir_validate(pools)
     try pir_check_body_budget(pools)
     for i in 0..pools.pods.len() {
@@ -673,7 +692,7 @@ fn lkpp_lower(builder: LkpPirBuilder) -> Result[void, PirError] {
 
 pub fn lkp_to_pir(module: LkpModule, input: String) -> Result[PirModule, PirError] {
     if module.version != 2 { return Err(PirError.UnsupportedVersion) }
-    let pir = try PirModule.create()
+    let pir = try PirModule.create_in_arena()
     let symbols = HashMap[String, u32].new()
     let files = HashMap[String, u16].new()
     let signatures = HashMap[String, u32].new()
@@ -684,7 +703,7 @@ pub fn lkp_to_pir(module: LkpModule, input: String) -> Result[PirModule, PirErro
         module: module, pools: pir.pools(), symbols: symbols, files: files, signatures: signatures,
         fallback_file: if input == "" { "module.kova" } else { input },
     }
-    lkpp_lower(builder) catch err {
+    lkpp_lower(builder, pir) catch err {
         pir.destroy()
         return Err(err)
     }
