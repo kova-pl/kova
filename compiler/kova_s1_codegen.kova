@@ -172,31 +172,35 @@ fn stage1_check_target(input: String, project: i64, opts: CliOptions, timings: i
         defer diag_buf.destroy()
         let loaded_buf = Bytes.owned_with_capacity(0) catch { return ("failed", false) }
         defer loaded_buf.destroy()
-        let frontend_arena = ArenaMgr.create(9223372036854775807)
-        let plans = Vec[CheckVerification].with_capacity(1)
-        defer plans.destroy()
-        if !opts.json_diagnostics { check_options.check_verification = Some(plans) }
-        let (compiled, has_diag) = with (mem: frontend_arena) {
-            let kir = compile_input(input, project, false, check_options, timings, 0, 0, !opts.json_diagnostics, None)
-            // Keep only reachable forms and the source facts the verifier
-            // needs, so the frontend arena can retire before verification.
-            if let Some(plan) = plans.pop() { plans.push(frontend_arena.evacuate(plan)) }
-            let diag = if opts.json_diagnostics { capture.get(0) ?? "null" } else { "" }
-            let copied_diag = if opts.json_diagnostics { diag_buf.append_str(diag).is_ok() } else { false }
-            host_snapshot_loaded_sources_into(project, loaded_buf)
-            (kir != "", copied_diag)
+        let verification_arena = ArenaMgr.create(9223372036854775807)
+        let (ok, has_diag) = with (mem: verification_arena) {
+            let frontend_arena = ArenaMgr.create(9223372036854775807)
+            let plans = Vec[CheckVerification].with_capacity(1)
+            if !opts.json_diagnostics { check_options.check_verification = Some(plans) }
+            let (compiled, has_diag) = with (mem: frontend_arena) {
+                let kir = compile_input(input, project, false, check_options, timings, 0, 0, !opts.json_diagnostics, None)
+                // Keep only reachable forms and the source facts the verifier
+                // needs, so the frontend arena can retire before verification.
+                if let Some(plan) = plans.pop() { plans.push(frontend_arena.evacuate(plan)) }
+                let diag = if opts.json_diagnostics { capture.get(0) ?? "null" } else { "" }
+                let copied_diag = if opts.json_diagnostics { diag_buf.append_str(diag).is_ok() } else { false }
+                host_snapshot_loaded_sources_into(project, loaded_buf)
+                (kir != "", copied_diag)
+            }
+            host_reset_loaded_sources(project)
+            frontend_arena.destroy()
+            let mut ok = compiled
+            if let Some(plan) = plans.get(0) {
+                let mut verifier = st_new(false)
+                verifier.check_diagnostics = Some(diagnosed)
+                verifier.trace_memory = plan.trace_memory
+                stage_mem_mark(plan.trace_memory, "frontend_released")
+                ok = ok && stage1_verify_check_lines(verifier, plan.lines, input, plan.verify_lowering, Some(plan.borrows))
+            }
+            (ok, has_diag)
         }
-        host_reset_loaded_sources(project)
-        frontend_arena.destroy()
+        verification_arena.destroy()
         stage1_restore_loaded_sources(project, loaded_buf)
-        let mut ok = compiled
-        if let Some(plan) = plans.get(0) {
-            let mut verifier = st_new(false)
-            verifier.check_diagnostics = Some(diagnosed)
-            verifier.trace_memory = plan.trace_memory
-            stage_mem_mark(plan.trace_memory, "frontend_released")
-            ok = ok && stage1_verify_check_lines(verifier, plan.lines, input, plan.verify_lowering, Some(plan.borrows))
-        }
         if opts.json_diagnostics {
             let diagnostic = if has_diag { (diag_buf.to_str() catch { "null" }) + "" } else { "null" }
             let status = if ok { "0" } else { "1" }
