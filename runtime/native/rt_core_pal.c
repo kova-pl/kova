@@ -129,11 +129,11 @@ static FILE* kova_core_open_env_output(const char* name, const char* mode) {
 
 void kova_core_append_evidence(const char* text) {
     FILE* evidence = kova_core_open_env_output("KEEL_TEST_EVIDENCE_OUT", "a");
-    if (evidence) {
-        fputs(text, evidence);
-        fclose(evidence);
-    }
+    if (evidence) { fputs(text, evidence); fclose(evidence); }
 }
+
+FILE* kova_core_open_test_evidence(void) { return kova_core_open_env_output("KEEL_TEST_EVIDENCE_OUT", "a"); }
+void kova_core_finish_test_evidence(FILE* evidence, const char* report) { if (report) fprintf(evidence, "{\"kind\":\"domain_audit\",\"report\":%s}\n", report); fclose(evidence); }
 
 typedef struct {
     keel_alloc_track_entry_t allocation;

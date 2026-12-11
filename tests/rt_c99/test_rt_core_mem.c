@@ -727,6 +727,45 @@ static void set_track_alloc_env(const char* category) {
 #endif
 }
 
+/* Leak sanitizers exercise this with no scoped arena, where report strings use malloc. */
+#if defined(__has_feature)
+#if __has_feature(leak_sanitizer) || (__has_feature(address_sanitizer) && defined(__linux__))
+#define KOVA_TEST_LSAN 1
+#endif
+#endif
+#if defined(__SANITIZE_ADDRESS__) && defined(__linux__)
+#define KOVA_TEST_LSAN 1
+#endif
+#if defined(KOVA_TEST_LSAN)
+extern int __lsan_do_recoverable_leak_check(void);
+#endif
+static void test_tracking_only_domain_destroy(void) {
+    char* saved = save_track_alloc_env();
+    const char* path = getenv("KEEL_TEST_EVIDENCE_OUT");
+    char* saved_path = NULL;
+    if (path) { saved_path = malloc(strlen(path) + 1); assert(saved_path); strcpy(saved_path, path); }
+#if defined(_WIN32)
+    assert(_putenv_s("KEEL_TEST_EVIDENCE_OUT", "") == 0);
+#else
+    assert(unsetenv("KEEL_TEST_EVIDENCE_OUT") == 0);
+#endif
+    set_track_alloc_env("1");
+    for (int i = 0; i < 32; ++i) {
+        const int64_t domain = keel_std_test_domain_create(19); assert(domain);
+        keel_std_test_domain_destroy(domain);
+    }
+    keel_alloc_track_disable(); keel_alloc_track_reset(); set_track_alloc_env(saved); free(saved);
+#if defined(_WIN32)
+    assert(_putenv_s("KEEL_TEST_EVIDENCE_OUT", saved_path ? saved_path : "") == 0);
+#else
+    assert((saved_path ? setenv("KEEL_TEST_EVIDENCE_OUT", saved_path, 1) : unsetenv("KEEL_TEST_EVIDENCE_OUT")) == 0);
+#endif
+    free(saved_path);
+#if defined(KOVA_TEST_LSAN)
+    assert(__lsan_do_recoverable_leak_check() == 0);
+#endif
+}
+
 static void test_allocation_tracking_environment(void) {
     char* saved = save_track_alloc_env(); keel_test_domain_t td = {0}; set_track_alloc_env("heap"); keel_test_domain_init(&td, 19);
     keel_allocator_t allocator = keel_test_domain_allocator(&td); void* ptr = allocator.alloc(allocator.ctx, (keel_layout_t){16, 8}, NULL); char json[audit_json_capacity]; assert(ptr);
@@ -1310,7 +1349,7 @@ int main(void) {
         test_scoped_string_scalar_helpers, test_scoped_byte_alignment, test_scoped_string_buffers,
         test_os_task_inherited_arena, test_migrating_context,
         test_shared_root_string, test_manual_clock_and_audit, test_allocation_sites_and_audit_json,
-        test_allocation_tracking_environment, test_domain_resource_tracking, test_public_test_domain_frame_binding,
+        test_allocation_tracking_environment, test_tracking_only_domain_destroy, test_domain_resource_tracking, test_public_test_domain_frame_binding,
         test_deterministic_sim_replay, test_decision_log_canonical_hash, test_fuzz_replay_and_bench_percentiles,
         test_trap_isolation, test_nested_trap_isolation,
         test_err_mgr_scope, test_nested_err_depth_restore,
