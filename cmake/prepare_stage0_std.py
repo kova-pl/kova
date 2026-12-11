@@ -17,9 +17,10 @@ def link_source(source, destination):
             shutil.copy2(source, destination)
 
 
-def strip_doc_hidden(text):
-    # Documentation visibility has no effect on Stage-0 compilation.
-    return re.sub(r"(?m)^[ \t]*@doc\(hidden\)[ \t]*\n", "", text)
+def strip_visibility_annotations(text):
+    # The portable seed predates these visibility annotations. The current
+    # compiler reads the original standard library and enforces them there.
+    return re.sub(r"(?m)^[ \t]*@(?:doc\(hidden\)|internal)[ \t]*\n", "", text)
 
 
 def stage_std_source(source, destination):
@@ -27,7 +28,7 @@ def stage_std_source(source, destination):
         shutil.copy2(source, destination)
         return
     text = source.read_text(encoding="utf-8")
-    destination.write_text(strip_doc_hidden(text), encoding="utf-8")
+    destination.write_text(strip_visibility_annotations(text), encoding="utf-8")
 
 
 def main():
@@ -44,6 +45,8 @@ def main():
         (standard / mem).read_text(encoding="utf-8"),
         flags=re.MULTILINE | re.DOTALL,
     )
+    # The endian value types use layout witness derives introduced after the seed.
+    compatible = compatible.replace("import endian\n", "")
     compatible = compatible.replace("import core.atomic.", "import rt.atomic.")
     if args.destination.exists():
         shutil.rmtree(args.destination)
@@ -57,7 +60,7 @@ def main():
             destination = args.destination / path.relative_to(args.source)
             destination.parent.mkdir(parents=True, exist_ok=True)
             stage_std_source(path, destination)
-    (args.destination / "std" / mem).write_text(strip_doc_hidden(compatible), encoding="utf-8")
+    (args.destination / "std" / mem).write_text(strip_visibility_annotations(compatible), encoding="utf-8")
 
     # The compiler canonicalizes source paths to verify that bundled modules
     # belong to the selected distribution. Keep their sources inside it.

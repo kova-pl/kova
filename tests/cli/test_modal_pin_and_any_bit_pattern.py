@@ -64,10 +64,10 @@ fn main() {}
 
     def test_with_ref_rejects_nested_activation_of_pinned_island(self):
         diagnostic = self.check_source("""\
-import std.mem.{ArenaMgr, MutIsland}
+import std.mem.{MutIsland}
 
 fn main() {
-    let island = MutIsland[i64, ArenaMgr].create_with_budget(65536, 0)
+    let island = MutIsland[i64].create_with_budget(65536, 0)
     island.with_mut(|root: ref mut i64| -> void {
         island.with_ref(|inner: ref i64| -> void {})
     })
@@ -80,15 +80,15 @@ fn main() {
     def test_activation_returns_outer_heap_buffers(self):
         self.check_source("""\
 import std.collections.{Vec}
-import std.mem.{ArenaMgr, MutIsland}
+import std.mem.{MutIsland}
 
-fn return_text(move island: MutIsland[i64, ArenaMgr], text: String) -> String {
+fn return_text(move island: MutIsland[i64], text: String) -> String {
     let result = island.with_mut(|root: ref mut i64| -> String { return text })
     island.destroy()
     return result
 }
 
-fn return_values(move island: MutIsland[i64, ArenaMgr], values: Vec[i64]) -> Vec[i64] {
+fn return_values(move island: MutIsland[i64], values: Vec[i64]) -> Vec[i64] {
     let result = island.with_mut(|root: ref mut i64| -> Vec[i64] {
         let alias = values
         alias
@@ -102,11 +102,11 @@ fn main() {}
 
     def test_activation_returns_buffer_owned_by_parent_island(self):
         self.check_source("""\
-import std.mem.{ArenaMgr, MutIsland}
+import std.mem.{MutIsland}
 
 fn main() {
-    let outer = MutIsland[i64, ArenaMgr].create_with_budget(65536, 0)
-    let inner = MutIsland[i64, ArenaMgr].create_with_budget(65536, 0)
+    let outer = MutIsland[i64].create_with_budget(65536, 0)
+    let inner = MutIsland[i64].create_with_budget(65536, 0)
     outer.with_mut(|root: ref mut i64| -> void {
         let text = "allocated in the outer island " + "with another fragment"
         let result = inner.with_mut(|nested: ref mut i64| -> String { return text })
@@ -124,7 +124,7 @@ fn main() {
 import std.mem.{{ArenaMgr, MutIsland}}
 
 fn main() {{
-    let island = MutIsland[i64, ArenaMgr].create_with_budget(65536, 0)
+    let island = MutIsland[i64].create_with_budget(65536, 0)
     let result = island.with_mut(|root: ref mut i64| -> String {{
         let text = "allocated inside the island " + "with another fragment"
         {result}
@@ -136,9 +136,20 @@ fn main() {{
                 self.assertIn("error[E0905]", diagnostic)
                 self.assertIn("evacuate island-owned buffers", diagnostic)
 
+    def test_any_bit_pattern_annotation_is_retired(self):
+        diagnostic = self.check_source("""\
+@repr(.c)
+@any_bit_pattern
+struct Packet { bits: u32 }
+
+fn main() {}
+""", 1)
+        self.assertIn("error[E0946]", diagnostic)
+        self.assertIn("@derive(BitwiseCopy, AnyBitPattern, NoPadding)", diagnostic)
+
     def test_any_bit_pattern_requires_c_layout(self):
         source = """\
-@any_bit_pattern
+@derive(BitwiseCopy, AnyBitPattern, NoPadding)
 struct Packet { bits: u32 }
 
 fn main() -> i64 { return 0 }
@@ -156,7 +167,7 @@ fn main() -> i64 { return 0 }
 
     def test_unused_generic_any_bit_pattern_requires_c_layout(self):
         source = """\
-@any_bit_pattern
+@derive(BitwiseCopy, AnyBitPattern, NoPadding)
 struct Packet[T] { bits: T }
 
 fn main() {}
