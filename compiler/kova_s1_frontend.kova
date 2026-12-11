@@ -3,6 +3,8 @@ package kova_stage1
 import lint.hir_pass
 import lint.rules_cfg
 import lint.rules_agent_traps
+import lint.pir_pass
+import lint.rules_perf
 import lint.output
 import rt_atomic_intrinsics.{threaded_wasm_atomic_target}
 import host_codegen_driver
@@ -676,116 +678,6 @@ fn stage1_write_c_header(st: CompilerState, declarations: LkpModule, pir: PirMod
     return driver_tool_write(output, header)
 }
 
-fn stage1_large_value_lints(st: CompilerState, path: String) -> String {
-    let parameters = ivec_new()
-    let types = ivec_new()
-    let seen = sym_index_new()
-    for i in 0..ivec_len(st.declarations) {
-        let declaration = ivec_get(st.declarations, i)
-        let id = ivec_get(declaration, 0)
-        let name = ivec_get(st.fn_positions, id)
-        if name < 0 || driver_graph_path(host_path_dirname(path), svec_get(st.tok_files, name)) != path { continue }
-        let signature = ivec_get(declaration, 1)
-        if ivec_get(signature, 7) < 0 { continue }
-        let positions = ivec_get(signature, 1)
-        let param_types = fn_param_types(st, id)
-        for index in 0..ivec_len(positions) {
-            let ty = ivec_get(param_types, index)
-            if !is_struct_type(st, ty) || parameter_use(ivec_get(signature, 11), index) == 2 { continue }
-            let _position = ivec_push(parameters, ivec_get(positions, index))
-            let _type = ivec_push(parameters, ty)
-            collect_layout_types(st, seen, types, ty)
-        }
-    }
-    if ivec_len(parameters) == 0 { return "[]" }
-    let layout = target_layout_open(st, types)
-    if layout.declarations == "" { return "[]" }
-    let lints = Vec[DriverToolDiagnostic].new(); defer lints.destroy()
-    let mut index = 0
-    while index < ivec_len(parameters) {
-        let pos = ivec_get(parameters, index)
-        let ty = ivec_get(parameters, index + 1)
-        index += 2
-        let metrics = target_layout_get(st, layout, ty)
-        if ivec_len(metrics) == 0 { continue }
-        let bytes = ivec_get(metrics, 0)
-        if bytes < 64 || (bytes == 64 && read_state_cell(st.perf_lint_sites) != 0) { continue }
-        let spelling = type_name(st, ty)
-        let message = "parameter `" + token_text(st, pos) + ": " + spelling + "` copies " + i64_text(bytes) +
-            " bytes by value; take `ref " + spelling + "`, `mut " + spelling + "`, or `move " + spelling + "`"
-        lint_push(st, lints, "W_LARGE_VALUE_COPY", "W1207", message, svec_get(st.tok_files, pos),
-            token_line(st, pos), ivec_get(st.tok_cols, pos), str_len(token_text(st, pos)), "", 0, 0, "")
-    }
-    return lint_snapshot_json(lints)
-}
-
-fn stage1_perf_copy_lints(st: CompilerState, path: String) -> String {
-    let sites = read_state_cell(st.perf_lint_sites)
-    for index in 0..ivec_len(st.declarations) {
-        let declaration = ivec_get(st.declarations, index)
-        let id = ivec_get(declaration, 0)
-        let signature = ivec_get(declaration, 1)
-        if ivec_get(signature, 7) < 0 || !perf_lint_annotated(st, id) { continue }
-        let name = ivec_get(st.fn_positions, id)
-        if name < 0 || driver_graph_path(host_path_dirname(path), svec_get(st.tok_files, name)) != path { continue }
-        let positions = ivec_get(signature, 1)
-        let params = fn_param_types(st, id)
-        for param in 0..ivec_len(positions) {
-            if parameter_use(ivec_get(signature, 11), param) != 2 {
-                perf_lint_record(st, ivec_get(positions, param), ivec_get(params, param), PERF_COPY_ARG, param + 1)
-            }
-        }
-        perf_lint_record(st, name, fn_ret(st, id), PERF_COPY_RETURN, 0)
-    }
-
-    let types = ivec_new()
-    let seen = sym_index_new()
-    let local = ivec_new()
-    let mut index = 0
-    while index < ivec_len(sites) {
-        let file = svec_get(st.tok_files, ivec_get(sites, index))
-        if driver_graph_path(host_path_dirname(path), file) == path {
-            let _site = ivec_push(local, index)
-            collect_layout_types(st, seen, types, ivec_get(sites, index + 1))
-        }
-        index += 4
-    }
-    if ivec_len(local) == 0 { return "[]" }
-    let layout = target_layout_open(st, types)
-    let sizes = ivec_new()
-    for row in 0..ivec_len(types) {
-        let _size = ivec_push(sizes, -1)
-    }
-    let lints = Vec[DriverToolDiagnostic].new(); defer lints.destroy()
-    for row in 0..ivec_len(local) {
-        let site = ivec_get(local, row)
-        let ty = ivec_get(sites, site + 1)
-        let slot = sym_index_find(seen, i64_text(ty))
-        let mut bytes = ivec_get(sizes, slot)
-        if bytes < 0 {
-            let metrics = target_layout_get(st, layout, ty)
-            bytes = if ivec_len(metrics) == 0 { 0 } else { ivec_get(metrics, 0) }
-            ivec_set(sizes, slot, bytes)
-        }
-        if bytes <= 128 { continue }
-        let kind = ivec_get(sites, site + 2)
-        let spelling = "`" + type_name(st, ty) + "`"
-        let (code, rule, operation) = if kind == PERF_COPY_ARG {
-            ("KOV-PERF-001", "W_PERF_LARGE_PARAM", "by-value argument " + i64_text(ivec_get(sites, site + 3)))
-        } else if kind == PERF_COPY_RETURN {
-            ("KOV-PERF-002", "W_PERF_LARGE_RETURN", "by-value return")
-        } else if kind == PERF_COPY_LOAD {
-            ("KOV-PERF-003", "W_PERF_LARGE_PTR_COPY", "`ptr_load`")
-        } else {
-            ("KOV-PERF-003", "W_PERF_LARGE_PTR_COPY", "`ptr_store`")
-        }
-        let pos = ivec_get(sites, site)
-        lint_push(st, lints, rule, code, operation + " copies " + i64_text(bytes) + " bytes of " + spelling + " on a hot path",
-            svec_get(st.tok_files, pos), token_line(st, pos), ivec_get(st.tok_cols, pos), str_len(token_text(st, pos)), "", 0, 0, "")
-    }
-    return lint_snapshot_json(lints)
-}
-
 fn stage1_progressive_lints(st: CompilerState) -> String {
     let output = Vec[DriverToolDiagnostic].new(); defer output.destroy()
     let mut index = 0
@@ -813,11 +705,13 @@ fn stage1_progressive_lints(st: CompilerState) -> String {
 fn stage1_lint_snapshot(st: CompilerState, path: String) -> String {
     let progressive = stage1_progressive_lints(st)
     let perf = if read_state_cell(st.perf_lint_sites) != 0 && error_count(st) == 0 {
-        ",\"perf_lints\":" + stage1_perf_copy_lints(st, path)
+        let sites = Vec[DriverToolDiagnostic].new()
+        defer sites.destroy()
+        stage1_perf_copy_lints(st, path, sites)
+        ",\"perf_lints\":" + lint_snapshot_json(sites)
     } else { "" }
-    let large = stage1_large_value_lints(st, path)
     let snapshot = semantic_snapshot_with_paths(st, false, false, true)
-    return str_slice(snapshot, 0, str_len(snapshot) - 1) + ",\"large_value_lints\":" + large + ",\"progressive_lints\":" + progressive + perf + "}"
+    return str_slice(snapshot, 0, str_len(snapshot) - 1) + ",\"progressive_lints\":" + progressive + perf + "}"
 }
 
 fn stage1_analyze_snapshot(entry_path: String, overlay_handle: i64, include_lints: i64) -> String {
@@ -837,12 +731,13 @@ fn stage1_analyze_project_snapshot(entry_path: String, project: i64, overlay_han
     write_state_cell(st.emit_lints, flag(want_lints))
     if include_lints == 5 || include_lints == 13 {
         st.lint_package_unit = true
+        st.lint_entry = entry_path
         st.hir_lint_findings = Some(Vec[DriverToolDiagnostic].new())
         st.serial_perf = Some(serial_perf(true))
     }
     if include_lints == 13 { write_state_cell(st.perf_lint_sites, ivec_new()) }
     // Backend snapshots use the same loader source identities as the compiled KIR.
-    write_state_cell(st.emit_kir_locs, flag(include_kir_paths))
+    write_state_cell(st.emit_kir_locs, flag(include_kir_paths || want_lints && st.lint_package_unit))
     let starts: i64 = ivec_new()
     if load_program(st, entry_path, starts, project) {
         if error_count(st) == 0 {
