@@ -1,6 +1,7 @@
-//! KIR 2 recursive AST lowerer to standalone Linux x86_64 ELF64 `.o`
-//! with multi-file DWARF v5 + `.eh_frame` (M3), closures, `dyn Trait` vtables,
-//! and write-through `RAX`/`XMM0` caching (M4) (KOV-1391..KOV-1395).
+//! KIR 2 recursive AST lowerer to standalone x86_64 ELF64 `.o` (Linux System V)
+//! and PE/COFF `.obj` (Windows x64) with multi-file DWARF v5 + `.eh_frame` (Linux),
+//! `.pdata`/`.xdata` SEH unwind tables (Windows), closures, `dyn Trait` vtables,
+//! and write-through `RAX`/`XMM0` caching (KOV-1391..KOV-1395 / KOV-1467).
 
 package direct_x86_64
 
@@ -14,6 +15,9 @@ import stage1.llvm_kir_parse.{
     LkpBlock, LkpField, LkpFunc, LkpGlobal, LkpInst, LkpLocation, LkpModule,
     LkpOperand, LkpPattern, LkpSignature, lkp_free_module, lkp_parse_kir,
 }
+import stage1.opt.coff_x86_64_writer.{
+    CoffUnwindFn, build_coff_x86_64_relocatable,
+}
 import stage1.opt.elf64_direct_writer.{
     ELF_ALLOC, ELF_FUNC, ELF_OBJECT, ELF_WRITE, ElfExtraSection, ElfMachine,
     ElfRelocation, ElfSymbol, R_X86_64_64, binary_buffer, binary_zeroes,
@@ -24,11 +28,24 @@ import std.collections.{HashMap, Vec}
 import std.text.{byte_at, byte_len, byte_slice, starts_with}
 
 pub const DIRECT_X86_64_LINUX: String = "x86_64-unknown-linux-gnu"
+pub const DIRECT_X86_64_WINDOWS: String = "x86_64-pc-windows-msvc"
 
 pub fn direct_x86_64_linux_target(target: String) -> bool {
     return target == DIRECT_X86_64_LINUX || target == "x86_64" || target == "linux-x86_64" ||
         target == "x86_64-linux" || target == "x86_64-linux-gnu" ||
         target == "x86_64-pc-linux-gnu" || target == "x86_64-unknown-linux-musl"
+}
+
+pub fn direct_x86_64_windows_target(target: String) -> bool {
+    return target == DIRECT_X86_64_WINDOWS || target == "windows-x86_64" ||
+        target == "x86_64-windows" || target == "x86_64-windows-msvc" ||
+        target == "win64"
+}
+
+fn dx_target_abi_for(target: String) -> Result[DxTargetAbi, String] {
+    if direct_x86_64_windows_target(target) { return Ok(DxTargetAbi.Win64) }
+    if target == "" || direct_x86_64_linux_target(target) { return Ok(DxTargetAbi.SysV) }
+    return Err("unsupported direct_x86_64 target: " + target)
 }
 
 struct DxLowerCtx {
@@ -324,8 +341,8 @@ fn dx_lower_runtime_call(ctx: DxLowerCtx, name: String, inst: LkpInst) -> Result
         let dst = try dx_temp_slot(ctx.module, ctx.frame, inst.type_id)
         dx_cache_invalidate_all(ctx.cache)
         dx_require_extern(ctx.frame, "keel_str_value_evacuate")
-        x64_lea_mem(ctx.enc, RDI, RBP, dst.rbp_off)
-        x64_lea_mem(ctx.enc, RSI, RBP, src.rbp_off)
+        x64_lea_mem(ctx.enc, dx_abi_arg_gpr(ctx.frame.abi, 0), RBP, dst.rbp_off)
+        x64_lea_mem(ctx.enc, dx_abi_arg_gpr(ctx.frame.abi, 1), RBP, src.rbp_off)
         x64_call_symbol(ctx.enc, "keel_str_value_evacuate")
         return Ok(dst)
     }
@@ -333,8 +350,8 @@ fn dx_lower_runtime_call(ctx: DxLowerCtx, name: String, inst: LkpInst) -> Result
         let a = try dx_lower_expr(ctx, inst.operands.index_get(1).index)
         let b = try dx_lower_expr(ctx, inst.operands.index_get(2).index)
         dx_require_extern(ctx.frame, "keel_assert_eq")
-        dx_load_gpr_cached(ctx.module, ctx.enc, ctx.cache, b, RSI)
-        dx_load_gpr_cached(ctx.module, ctx.enc, ctx.cache, a, RDI)
+        dx_load_gpr_cached(ctx.module, ctx.enc, ctx.cache, b, dx_abi_arg_gpr(ctx.frame.abi, 1))
+        dx_load_gpr_cached(ctx.module, ctx.enc, ctx.cache, a, dx_abi_arg_gpr(ctx.frame.abi, 0))
         dx_cache_invalidate_all(ctx.cache)
         x64_call_symbol(ctx.enc, "keel_assert_eq")
         return Ok(dx_void_slot(ctx.void_type_id))
@@ -350,11 +367,11 @@ fn dx_lower_runtime_call(ctx: DxLowerCtx, name: String, inst: LkpInst) -> Result
     let vty = ctx.module.types.index_get(v.type_id)
     dx_require_extern(ctx.frame, sym)
     if vty.kind == "String" {
-        dx_emit_string_to_cstr(ctx.enc, ctx.cache, ctx.frame, v, RDI)
+        dx_emit_string_to_cstr(ctx.enc, ctx.cache, ctx.frame, v, dx_abi_arg_gpr(ctx.frame.abi, 0))
     } else if dx_is_float_kind(vty.kind) {
         dx_load_xmm_cached(ctx.module, ctx.enc, ctx.cache, v, XMM0)
     } else {
-        dx_load_gpr_cached(ctx.module, ctx.enc, ctx.cache, v, RDI)
+        dx_load_gpr_cached(ctx.module, ctx.enc, ctx.cache, v, dx_abi_arg_gpr(ctx.frame.abi, 0))
     }
     dx_cache_invalidate_all(ctx.cache)
     x64_call_symbol(ctx.enc, sym)
@@ -669,8 +686,8 @@ fn dx_lower_expr(ctx: DxLowerCtx, expr_id: i64) -> Result[DxSlot, String] {
         } else {
             dx_cache_invalidate_all(ctx.cache)
             dx_require_extern(ctx.frame, "keel_arena_alloc")
-            x64_mov_ri64(ctx.enc, RDI, 0)
-            x64_mov_ri64(ctx.enc, RSI, builtin.bitcast[u64](dx_max(1, val.size)))
+            x64_mov_ri64(ctx.enc, dx_abi_arg_gpr(ctx.frame.abi, 0), 0)
+            x64_mov_ri64(ctx.enc, dx_abi_arg_gpr(ctx.frame.abi, 1), builtin.bitcast[u64](dx_max(1, val.size)))
             x64_call_symbol(ctx.enc, "keel_arena_alloc")
             x64_store_mem(ctx.enc, RAX, RBP, dst.rbp_off, 8)
             if val.size > 0 {
@@ -906,8 +923,8 @@ fn dx_lower_expr(ctx: DxLowerCtx, expr_id: i64) -> Result[DxSlot, String] {
         let val = try dx_lower_expr(ctx, args.index_get(if explicit { 1 } else { 0 }).index)
         dx_cache_invalidate_all(ctx.cache)
         dx_require_extern(ctx.frame, "keel_arena_alloc")
-        x64_load_mem(ctx.enc, RDI, RBP, mgr_off, 8, false)
-        x64_mov_ri64(ctx.enc, RSI, builtin.bitcast[u64](dx_max(1, val.size)))
+        x64_load_mem(ctx.enc, dx_abi_arg_gpr(ctx.frame.abi, 0), RBP, mgr_off, 8, false)
+        x64_mov_ri64(ctx.enc, dx_abi_arg_gpr(ctx.frame.abi, 1), builtin.bitcast[u64](dx_max(1, val.size)))
         x64_call_symbol(ctx.enc, "keel_arena_alloc")
         x64_store_mem(ctx.enc, RAX, RBP, dst.rbp_off, 8)
         if val.size > 0 {
@@ -923,7 +940,7 @@ fn dx_lower_expr(ctx: DxLowerCtx, expr_id: i64) -> Result[DxSlot, String] {
                 let mgr = try dx_lower_expr(ctx, pnode.operands.index_get(0).index)
                 dx_cache_invalidate_all(ctx.cache)
                 dx_require_extern(ctx.frame, "keel_mem_scope_push")
-                x64_load_mem(ctx.enc, RDI, RBP, mgr.rbp_off, 8, false)
+                x64_load_mem(ctx.enc, dx_abi_arg_gpr(ctx.frame.abi, 0), RBP, mgr.rbp_off, 8, false)
                 x64_call_symbol(ctx.enc, "keel_mem_scope_push")
             }
             i += 1
@@ -946,9 +963,9 @@ fn dx_lower_expr(ctx: DxLowerCtx, expr_id: i64) -> Result[DxSlot, String] {
         x64_cmp_ri(ctx.enc, RAX, 0, 32)
         x64_jcc(ctx.enc, CC_NE, pass_lbl)
         let msg = try dx_lower_expr(ctx, args.index_get(1).index)
-        dx_emit_string_to_cstr(ctx.enc, ctx.cache, ctx.frame, msg, RSI)
+        dx_emit_string_to_cstr(ctx.enc, ctx.cache, ctx.frame, msg, dx_abi_arg_gpr(ctx.frame.abi, 1))
         dx_require_extern(ctx.frame, "keel_trap_with_kind")
-        x64_mov_ri64(ctx.enc, RDI, 8)
+        x64_mov_ri64(ctx.enc, dx_abi_arg_gpr(ctx.frame.abi, 0), 8)
         x64_call_symbol(ctx.enc, "keel_trap_with_kind")
         x64_ud2(ctx.enc)
         dx_bind_label_cached(ctx.enc, ctx.cache, pass_lbl)
@@ -1077,7 +1094,7 @@ fn dx_lower_expr(ctx: DxLowerCtx, expr_id: i64) -> Result[DxSlot, String] {
             x64_alu_rr(ctx.enc, ALU_CMP, RAX, RCX, 64)
             try dx_emit_trap_if_cc(ctx.enc, ctx.cache, ctx.frame, ctx.rodata, CC_AE, 2, "slice index out of bounds")
             dx_cache_invalidate_all(ctx.cache)
-            x64_lea_mem(ctx.enc, RDI, RBP, base.rbp_off)
+            x64_lea_mem(ctx.enc, dx_abi_arg_gpr(ctx.frame.abi, 0), RBP, base.rbp_off)
             x64_call_symbol(ctx.enc, "keel_str_value_address")
             x64_load_mem(ctx.enc, RCX, RBP, idx.rbp_off, 8, false)
             x64_alu_rr(ctx.enc, ALU_ADD, RAX, RCX, 64)
@@ -1334,7 +1351,7 @@ fn dx_lower_stmt(ctx: DxLowerCtx, stmt_id: i64) -> Result[void, String] {
             let mgr = try dx_lower_expr(ctx, pnode.operands.index_get(0).index)
             dx_cache_invalidate_all(ctx.cache)
             dx_require_extern(ctx.frame, "keel_mem_scope_push")
-            x64_load_mem(ctx.enc, RDI, RBP, mgr.rbp_off, 8, false)
+            x64_load_mem(ctx.enc, dx_abi_arg_gpr(ctx.frame.abi, 0), RBP, mgr.rbp_off, 8, false)
             x64_call_symbol(ctx.enc, "keel_mem_scope_push")
         }
         let _body = try dx_lower_block(ctx, args.index_get(1).index, ctx.void_type_id)
@@ -1397,12 +1414,13 @@ fn dx_emit_epilogue_params(module: LkpModule, enc: X64Encoder, cache: DxRaxCache
         }
     }
 
-    let ret_abi = try dx_classify_abi(module, frame.ret_type_id)
-    if ret_abi.eightbytes < 0 {
+    let ret_abi = try dx_abi_classify_ret(frame.abi, module, frame.ret_type_id)
+    if ret_abi.pass_mode == DX_PASS_SRET {
         x64_load_mem(enc, RDI, RBP, frame.ret_sret_slot, 8, false)
         dx_copy_mem_cached(enc, cache, RDI, 0, RBP, frame.ret_val_slot, ret_abi.size)
-        x64_mov_rr64(enc, RAX, RDI)
-    } else if ret_abi.eightbytes > 0 {
+        // Reload original sret pointer after copy (rep movsb advances RDI for >24B aggregates).
+        x64_load_mem(enc, RAX, RBP, frame.ret_sret_slot, 8, false)
+    } else if ret_abi.pass_mode == DX_PASS_DIRECT {
         let rslot = DxSlot { rbp_off: frame.ret_val_slot, type_id: frame.ret_type_id, size: ret_abi.size }
         if dx_is_scalar_reg_type(module, frame.ret_type_id) {
             let rk = module.types.index_get(frame.ret_type_id).kind
@@ -1411,6 +1429,8 @@ fn dx_emit_epilogue_params(module: LkpModule, enc: X64Encoder, cache: DxRaxCache
             } else {
                 dx_load_gpr_cached(module, enc, cache, rslot, RAX)
             }
+        } else if frame.abi == DxTargetAbi.Win64 {
+            x64_load_mem(enc, RAX, RBP, frame.ret_val_slot, ret_abi.size, false)
         } else {
             let tmp16 = dx_alloc_slot(frame, 16, 8)
             dx_zero_mem_cached(enc, cache, RBP, tmp16, 16)
@@ -1434,19 +1454,17 @@ fn dx_emit_epilogue_params(module: LkpModule, enc: X64Encoder, cache: DxRaxCache
         }
     }
 
-    x64_mov_rr64(enc, RSP, RBP)
-    x64_pop(enc, RBP)
-    let frame_restored = x64_pos(enc)
-    x64_ret(enc)
-    return Ok(frame_restored)
+    return Ok(dx_emit_epilogue_restore(enc, frame.abi))
 }
 
 // Emits a type-erased receiver adapter thunk `keel_vthunk_<table>_<fn_sym>`
 // when a vtable method takes a concrete struct receiver BY VALUE instead of `ptr %self`.
 fn dx_emit_vtable_thunk(
+    abi: DxTargetAbi,
     module: LkpModule,
     enc: X64Encoder,
     definitions: Vec[ElfSymbol],
+    unwind_fns: Vec[CoffUnwindFn],
     extern_set: HashMap[String, i64],
     externs: Vec[String],
     debug_fns: Vec[DxDebugFn],
@@ -1497,9 +1515,10 @@ fn dx_emit_vtable_thunk(
     let cache = dx_cache_new()
     defer dx_cache_destroy(cache)
 
-    let sub_imm_off = dx_emit_prologue(enc)
+    let sub_imm_off = dx_emit_prologue(enc, abi)
     let epilogue_lbl = x64_new_label(enc)
     let mut frame = DxFrame {
+        abi: abi,
         stack_bytes: stack_bytes,
         sub_rsp_imm_offset: sub_imm_off,
         epilogue_label: epilogue_lbl,
@@ -1514,16 +1533,19 @@ fn dx_emit_vtable_thunk(
     }
 
     let ret_lay = try dx_type_layout(module, target_fn.signature.result)
-    let ret_abi = try dx_classify_abi(module, target_fn.signature.result)
-    if ret_abi.eightbytes < 0 {
+    let ret_abi = try dx_abi_classify_ret(abi, module, target_fn.signature.result)
+    if ret_abi.pass_mode == DX_PASS_SRET {
         frame.ret_sret_slot = dx_alloc_slot(frame, 8, 8)
     }
     if ret_lay.size > 0 {
         frame.ret_val_slot = dx_alloc_slot(frame, ret_lay.size, dx_max(8, ret_lay.align))
-        dx_zero_mem_cached(enc, cache, RBP, frame.ret_val_slot, ret_lay.size)
     }
 
+    // Spill incoming ABI registers BEFORE zeroing `ret_val_slot` (rep stosb clobbers RCX/RDI!).
     try dx_spill_signature_params(module, enc, frame, target_fn.signature.result, thunk_params, false)
+    if ret_lay.size > 0 {
+        dx_zero_mem_cached(enc, cache, RBP, frame.ret_val_slot, ret_lay.size)
+    }
 
     // Unbox `*Concrete` from `$self_ptr.0` into an unboxed `Concrete` slot
     let Some(ptr_local) = frame.locals_map.get("$self_ptr.0") else {
@@ -1559,6 +1581,7 @@ fn dx_emit_vtable_thunk(
 
     let fn_size = x64_pos(enc) - fn_start
     definitions.push(ElfSymbol { name: thunk_sym, section: ".text", offset: fn_start, size: fn_size, kind: ELF_FUNC })
+    unwind_fns.push(CoffUnwindFn { begin_offset: fn_start, end_offset: fn_start + fn_size })
     debug_fns.push(DxDebugFn {
         source_name: thunk_sym,
         linkage_name: thunk_sym,
@@ -1576,9 +1599,11 @@ fn dx_emit_vtable_thunk(
 }
 
 fn dx_emit_c_main_entry(
+    abi: DxTargetAbi,
     module: LkpModule,
     enc: X64Encoder,
     definitions: Vec[ElfSymbol],
+    unwind_fns: Vec[CoffUnwindFn],
     extern_set: HashMap[String, i64],
     externs: Vec[String],
     debug_fns: Vec[DxDebugFn],
@@ -1599,9 +1624,13 @@ fn dx_emit_c_main_entry(
     add_ext("keel_rt_domain_shutdown")
 
     let start = x64_pos(enc)
+    if abi == DxTargetAbi.Win64 {
+        x64_push(enc, RDI)
+        x64_push(enc, RSI)
+    }
     x64_push(enc, RBP)
     x64_mov_rr64(enc, RBP, RSP)
-    x64_sub_rsp(enc, 16)
+    x64_sub_rsp(enc, 16 + dx_abi_shadow_bytes(abi))
     x64_call_symbol(enc, "keel_rt_set_args")
     x64_call_symbol(enc, "keel_rt_domain_boot")
     x64_call_symbol(enc, dx_fn_symbol(main_fn))
@@ -1614,12 +1643,10 @@ fn dx_emit_c_main_entry(
     }
     x64_call_symbol(enc, "keel_rt_domain_shutdown")
     x64_load_mem(enc, RAX, RBP, -8, 4, false)
-    x64_mov_rr64(enc, RSP, RBP)
-    x64_pop(enc, RBP)
-    let restored = x64_pos(enc)
-    x64_ret(enc)
+    let restored = dx_emit_epilogue_restore(enc, abi)
     let size = x64_pos(enc) - start
     definitions.push(ElfSymbol { name: "main", section: ".text", offset: start, size: size, kind: ELF_FUNC })
+    unwind_fns.push(CoffUnwindFn { begin_offset: start, end_offset: start + size })
     debug_fns.push(DxDebugFn {
         source_name: "main",
         linkage_name: "main",
@@ -1635,7 +1662,13 @@ fn dx_emit_c_main_entry(
     return Ok(void)
 }
 
-pub fn direct_x86_64_object_with_stats(kir: String, input: String, out_hits: Option[Vec[i64]]) -> Result[ByteBuffer, String] {
+pub fn direct_x86_64_object_for_target_with_stats(
+    kir: String,
+    input: String,
+    target: String,
+    out_hits: Option[Vec[i64]],
+) -> Result[ByteBuffer, String] {
+    let abi = try dx_target_abi_for(target)
     let module = lkp_parse_kir(kir) catch message {
         return Err("cannot deserialize KIR for direct_x86_64: " + message)
     }
@@ -1653,7 +1686,8 @@ pub fn direct_x86_64_object_with_stats(kir: String, input: String, out_hits: Opt
         if g.kind == "VTABLE" {
             let concrete_name = module.types.index_get(g.type_id).name
             let _v = vtables_by_pair.insert(g.target + "::" + concrete_name, g.name)
-        } else if g.kind != "TRAIT" && g.kind != "CTX_KEY" && g.kind != "CTX_SLOT" {
+        } else if g.kind != "TRAIT" && g.kind != "CTX_KEY" && g.kind != "CTX_SLOT" &&
+            g.kind != "@specialization" && g.kind != "@wasm-package" {
             return Err("unsupported KIR global `" + g.kind + "` in direct_x86_64")
         }
         gi += 1
@@ -1687,6 +1721,8 @@ pub fn direct_x86_64_object_with_stats(kir: String, input: String, out_hits: Opt
 
     let definitions = Vec[ElfSymbol].new()
     defer definitions.destroy()
+    let unwind_fns = Vec[CoffUnwindFn].new()
+    defer unwind_fns.destroy()
     let extern_set = HashMap[String, i64].new()
     defer extern_set.destroy()
     let externs = Vec[String].new()
@@ -1754,9 +1790,10 @@ pub fn direct_x86_64_object_with_stats(kir: String, input: String, out_hits: Opt
             }
         }
 
-        let sub_imm_off = dx_emit_prologue(enc)
+        let sub_imm_off = dx_emit_prologue(enc, abi)
         let epilogue_lbl = x64_new_label(enc)
         let mut frame = DxFrame {
+            abi: abi,
             stack_bytes: stack_bytes,
             sub_rsp_imm_offset: sub_imm_off,
             epilogue_label: epilogue_lbl,
@@ -1771,16 +1808,19 @@ pub fn direct_x86_64_object_with_stats(kir: String, input: String, out_hits: Opt
         }
 
         let ret_lay = try dx_type_layout(module, f.signature.result)
-        let ret_abi = try dx_classify_abi(module, f.signature.result)
-        if ret_abi.eightbytes < 0 {
+        let ret_abi = try dx_abi_classify_ret(abi, module, f.signature.result)
+        if ret_abi.pass_mode == DX_PASS_SRET {
             frame.ret_sret_slot = dx_alloc_slot(frame, 8, 8)
         }
         if ret_lay.size > 0 {
             frame.ret_val_slot = dx_alloc_slot(frame, ret_lay.size, dx_max(8, ret_lay.align))
-            dx_zero_mem_cached(enc, cache, RBP, frame.ret_val_slot, ret_lay.size)
         }
 
+        // Spill incoming ABI registers BEFORE zeroing `ret_val_slot` (rep stosb clobbers RCX/RDI!).
         try dx_spill_parameters(module, enc, frame, f)
+        if ret_lay.size > 0 {
+            dx_zero_mem_cached(enc, cache, RBP, frame.ret_val_slot, ret_lay.size)
+        }
 
         if f.location.line > 0 {
             line_rows.push(DxDebugLineRow {
@@ -1822,6 +1862,7 @@ pub fn direct_x86_64_object_with_stats(kir: String, input: String, out_hits: Opt
         if f.export_symbol != "" && f.export_symbol != sym {
             definitions.push(ElfSymbol { name: f.export_symbol, section: ".text", offset: fn_start, size: fn_size, kind: ELF_FUNC })
         }
+        unwind_fns.push(CoffUnwindFn { begin_offset: fn_start, end_offset: fn_start + fn_size })
 
         transferred_debug = true
         debug_fns.push(DxDebugFn {
@@ -1860,7 +1901,7 @@ pub fn direct_x86_64_object_with_stats(kir: String, input: String, out_hits: Opt
                 }
                 let mfn = module.functions.index_get(m_idx)
                 let entry_sym = try dx_emit_vtable_thunk(
-                    module, enc, definitions, extern_set, externs, debug_fns, g.name, mfn, i64_id
+                    abi, module, enc, definitions, unwind_fns, extern_set, externs, debug_fns, g.name, mfn, i64_id
                 )
                 data_relocs.push(ElfRelocation {
                     offset: vt_off + mi * 8,
@@ -1888,7 +1929,7 @@ pub fn direct_x86_64_object_with_stats(kir: String, input: String, out_hits: Opt
     if main_idx >= 0 {
         while x64_pos(enc) % 16 != 0 { x64_b(enc, 0x90) }
         try dx_emit_c_main_entry(
-            module, enc, definitions, extern_set, externs, debug_fns,
+            abi, module, enc, definitions, unwind_fns, extern_set, externs, debug_fns,
             module.functions.index_get(main_idx), main_file_idx
         )
         try x64_resolve_fixups(enc)
@@ -1932,6 +1973,15 @@ pub fn direct_x86_64_object_with_stats(kir: String, input: String, out_hits: Opt
         })
     }
 
+    if abi == DxTargetAbi.Win64 {
+        let obj = build_coff_x86_64_relocatable(
+            enc.buf, definitions, externs, enc.relocs, extras, unwind_fns
+        ) catch {
+            return Err("cannot encode x86_64 COFF object")
+        }
+        return Ok(obj)
+    }
+
     try dx_append_dwarf5_sections(extras, module, debug_files, enc.buf.len(), debug_fns)
 
     let primary_base = debug_files.files.index_get(0).basename
@@ -1943,6 +1993,14 @@ pub fn direct_x86_64_object_with_stats(kir: String, input: String, out_hits: Opt
     return Ok(obj)
 }
 
+pub fn direct_x86_64_object_for_target(kir: String, input: String, target: String) -> Result[ByteBuffer, String] {
+    return direct_x86_64_object_for_target_with_stats(kir, input, target, None)
+}
+
+pub fn direct_x86_64_object_with_stats(kir: String, input: String, out_hits: Option[Vec[i64]]) -> Result[ByteBuffer, String] {
+    return direct_x86_64_object_for_target_with_stats(kir, input, DIRECT_X86_64_LINUX, out_hits)
+}
+
 pub fn direct_x86_64_object(kir: String, input: String) -> Result[ByteBuffer, String] {
-    return direct_x86_64_object_with_stats(kir, input, None)
+    return direct_x86_64_object_for_target_with_stats(kir, input, DIRECT_X86_64_LINUX, None)
 }

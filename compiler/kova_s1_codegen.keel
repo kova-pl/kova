@@ -3,7 +3,10 @@ package kova_stage1
 import host_codegen_driver
 import host_codegen_backend
 import direct_aarch64.{DIRECT_AARCH64_LINUX, direct_aarch64_linux_target, direct_aarch64_object}
-import direct_x86_64.dir_lower.{DIRECT_X86_64_LINUX, direct_x86_64_linux_target, direct_x86_64_object}
+import direct_x86_64.dir_lower.{
+    DIRECT_X86_64_LINUX, DIRECT_X86_64_WINDOWS, direct_x86_64_linux_target,
+    direct_x86_64_windows_target, direct_x86_64_object_for_target,
+}
 import direct_wasm32.{direct_wasm32_object}
 import host_codegen_cache
 import llvm_ir_lower.{LilBackendOptions, LilBackend, LilInspectOptions, lil_backend_destroy, lil_backend_emit_native_object, lil_backend_inspect_kir_target, lil_backend_last_timing_us, lil_backend_link_native_object, lil_backend_link_wasm_kir_ex}
@@ -368,11 +371,51 @@ fn direct_backend_note(opts: CliOptions, message: String) {
     }
 }
 
-fn stage1_direct_x86_64_eligible(opts: CliOptions, inspect_ir: bool) -> bool {
-    let target_ok = (opts.target == "" && host_os() == "linux" && host_arch() == "x86_64") ||
-        direct_x86_64_linux_target(opts.target)
-    return target_ok && !opts.verify_llvm && !inspect_ir &&
-        opts.coro_mode != "stackless" && !opts.sanitize_mem
+fn stage1_direct_x86_64_target(opts: CliOptions, inspect_ir: bool, emit_obj_only: bool) -> String {
+    if opts.verify_llvm || inspect_ir || opts.coro_mode == "stackless" || opts.sanitize_mem {
+        return ""
+    }
+    if direct_x86_64_linux_target(opts.target) {
+        if emit_obj_only || (host_os() == "linux" && host_arch() == "x86_64") {
+            return DIRECT_X86_64_LINUX
+        }
+        return ""
+    }
+    if direct_x86_64_windows_target(opts.target) {
+        if emit_obj_only || (host_os() == "windows" && host_arch() == "x86_64") {
+            return DIRECT_X86_64_WINDOWS
+        }
+        return ""
+    }
+    if opts.target == "" && host_arch() == "x86_64" {
+        if host_os() == "linux" { return DIRECT_X86_64_LINUX }
+        if host_os() == "windows" { return DIRECT_X86_64_WINDOWS }
+    }
+    return ""
+}
+
+fn stage1_direct_x86_64_format_label(target: String) -> String {
+    if target == DIRECT_X86_64_WINDOWS { return "x86_64 COFF" }
+    return "x86_64 ELF64"
+}
+
+fn stage1_direct_x86_64_obj_suffix(target: String) -> String {
+    if target == DIRECT_X86_64_WINDOWS { return ".obj" }
+    return ".o"
+}
+
+fn stage1_direct_object_path(project: i64, output: String, target: String) -> String {
+    if target != DIRECT_X86_64_WINDOWS {
+        return debug_object_path(project, output)
+    }
+    let root: String = unsafe { host_project_root(project) }
+    if str_eq(root, "") {
+        return output + ".obj"
+    }
+    let object: String = path_join(path_join(host_project_cache_dir(project), "obj"),
+        path_stem(output) + ".obj")
+    let _created: i64 = unsafe { host_create_output_directory(object) }
+    return object
 }
 
 fn stage1_emit_native_object(opts: CliOptions, backend: LilBackend, kir: String, input: String,
@@ -380,12 +423,14 @@ fn stage1_emit_native_object(opts: CliOptions, backend: LilBackend, kir: String,
     let started = if timings != 0 { unsafe { keel_monotonic_now_ns() } } else { 0 }
     let strict = opts.backend == "direct-strict"
     if opts.backend == "direct" || strict {
-        if stage1_direct_x86_64_eligible(opts, inspect_ir) {
-            match direct_x86_64_object(kir, input) {
+        let direct_target = stage1_direct_x86_64_target(opts, inspect_ir, true)
+        if direct_target != "" {
+            match direct_x86_64_object_for_target(kir, input, direct_target) {
                 Ok(contents) => {
                     defer contents.destroy()
+                    if unsafe { host_create_output_directory(output) } != 0 { return 1 }
                     if !hcd_write_atomic(output, contents) { cli_error("cannot write " + output); return 2 }
-                    direct_backend_note(opts, "direct (x86_64 ELF64)")
+                    direct_backend_note(opts, "direct (" + stage1_direct_x86_64_format_label(direct_target) + ")")
                     if timings != 0 { backend_timing_span(opts.build_timings, timings, started) }
                     return 0
                 },
@@ -663,16 +708,19 @@ fn compile_target_with_backend(command: String, mut opts: CliOptions, project: i
                         direct_backend_note(opts, "direct -> llvm (" + reason + ")")
                     },
                 }
-            } else if stage1_direct_x86_64_eligible(opts, inspect_ir) && !opts.wasm_trace &&
+            } else if stage1_direct_x86_64_target(opts, inspect_ir, false) != "" && !opts.wasm_trace &&
                 !opts.verify_perf_lock && str_eq(opts.obs_anchors, "") && !shared && !archive &&
                 opts.opt_level == 0 {
-                match direct_x86_64_object(kir, input) {
+                let direct_target = stage1_direct_x86_64_target(opts, inspect_ir, false)
+                match direct_x86_64_object_for_target(kir, input, direct_target) {
                     Ok(contents) => {
                         defer contents.destroy()
-                        let obj_out = if !str_eq(object_path, "") { object_path } else { debug_object_path(project, output) }
+                        let obj_out = if !str_eq(object_path, "") { object_path } else { stage1_direct_object_path(project, output, direct_target) }
+                        if unsafe { host_create_output_directory(obj_out) } != 0 { return 1 }
+                        if unsafe { host_create_output_directory(output) } != 0 { return 1 }
                         if !hcd_write_atomic(obj_out, contents) { cli_error("cannot write " + obj_out); return 2 }
                         let link_opts = LilBackendOptions {
-                            libc_mode: opts.libc_mode, opt_level: 0, target: DIRECT_X86_64_LINUX,
+                            libc_mode: opts.libc_mode, opt_level: 0, target: direct_target,
                             keep_object: object_path, self_link: opts.self_link, libraries: libraries,
                             retain_debug_object: true, global_cache_dir: opts.global_cache_dir,
                         }
@@ -682,7 +730,7 @@ fn compile_target_with_backend(command: String, mut opts: CliOptions, project: i
                             capture_backend_timings(timings, backend)
                         }
                         if link_rc != 0 { return link_rc }
-                        direct_backend_note(opts, "direct (x86_64 ELF64 + native link)")
+                        direct_backend_note(opts, "direct (" + stage1_direct_x86_64_format_label(direct_target) + " + native link)")
                         let finished = unsafe { host_finish_project_build(project, index, output) }
                         if finished == 0 && opts.hotpatch_socket != "" {
                             host_hotpatch_publish_with_object(output, obj_out, opts.hotpatch_socket)
@@ -747,23 +795,28 @@ fn compile_target_with_backend(command: String, mut opts: CliOptions, project: i
     let mut used_direct_run = false
     let mut rc: i64 = 1
     let strict_run = opts.backend == "direct-strict"
-    if (opts.backend == "direct" || strict_run) && stage1_direct_x86_64_eligible(opts, inspect_ir) && opts.opt_level == 0 {
-        match direct_x86_64_object(kir, input) {
+    let direct_run_target = stage1_direct_x86_64_target(opts, inspect_ir, false)
+    if (opts.backend == "direct" || strict_run) && direct_run_target != "" && opts.opt_level == 0 {
+        match direct_x86_64_object_for_target(kir, input, direct_run_target) {
             Ok(contents) => {
                 defer contents.destroy()
-                let obj_tmp = if !str_eq(opts.object_path, "") { opts.object_path } else { directory + "/direct.o" }
+                let obj_tmp = if !str_eq(opts.object_path, "") {
+                    opts.object_path
+                } else {
+                    directory + "/direct" + stage1_direct_x86_64_obj_suffix(direct_run_target)
+                }
                 if !hcd_write_atomic(obj_tmp, contents) {
                     let _d = unsafe { keel_remove_dir(directory) }
                     cli_error("cannot write " + obj_tmp)
                     return 2
                 }
                 rc = host_kir_status(lil_backend_link_native_object(backend, obj_tmp, executable, LilBackendOptions {
-                    libc_mode: opts.libc_mode, opt_level: 0, target: DIRECT_X86_64_LINUX,
+                    libc_mode: opts.libc_mode, opt_level: 0, target: direct_run_target,
                     keep_object: opts.object_path, libraries: libraries,
                     global_cache_dir: opts.global_cache_dir,
                 }, false, false))
                 if str_eq(opts.object_path, "") { let _rm = unsafe { keel_remove_file(obj_tmp) } }
-                direct_backend_note(opts, "direct (x86_64 ELF64 run/test)")
+                direct_backend_note(opts, "direct (" + stage1_direct_x86_64_format_label(direct_run_target) + " run/test)")
                 used_direct_run = true
             },
             Err(reason) => {

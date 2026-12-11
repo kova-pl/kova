@@ -1,0 +1,172 @@
+package win64_direct_e2e
+
+struct Tiny1 { a: u8 }
+struct Tiny2 { a: u8, b: u8 }
+struct Odd3 { a: u8, b: u8, c: u8 }
+struct Small4 { a: i16, b: i16 }
+struct Odd5 { a: u8, b: u8, c: u8, d: u8, e: u8 }
+struct Small8 { a: i32, b: i32 }
+struct Vec2 { x: i64, y: i64 }
+struct Big40 { a: i64, b: i64, c: i64, d: i64, e: i64 }
+
+enum Shape {
+    Box(i64, i64),
+    Dot,
+}
+
+trait Scorer {
+    fn score(self, x: i64) -> i64
+}
+
+struct LinearScorer { slope: i64, offset: i64 }
+struct BonusScorer { bonus: i64 }
+
+impl Scorer for LinearScorer {
+    fn score(self, x: i64) -> i64 { return self.slope * x + self.offset }
+}
+
+impl Scorer for BonusScorer {
+    fn score(self, x: i64) -> i64 { return x + self.bonus }
+}
+
+struct Counter { value: i64 }
+impl Counter {
+    fn bump(mut self, delta: i64) -> i64 {
+        self.value = self.value + delta
+        return self.value
+    }
+}
+
+fn sum8(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64) -> i64 {
+    return a * 1 + b * 2 + c * 3 + d * 4 + e * 5 + f * 6 + g * 7 + h * 8
+}
+
+fn mix_int_float6(a: i64, b: f64, c: i64, d: f64, e: i64, f: f64) -> i64 {
+    let s = (builtin.lossy_to[f64](a) + b) + (builtin.lossy_to[f64](c) + d) + (builtin.lossy_to[f64](e) + f)
+    return builtin.lossy_to[i64](s * 10.0)
+}
+
+fn roundtrip_tiny1(v: Tiny1) -> Tiny1 { return Tiny1 { a: v.a + 1 } }
+fn roundtrip_tiny2(v: Tiny2) -> Tiny2 { return Tiny2 { a: v.a + 1, b: v.b + 2 } }
+fn roundtrip_odd3(v: Odd3) -> Odd3 { return Odd3 { a: v.a + 1, b: v.b + 2, c: v.c + 3 } }
+fn roundtrip_small4(v: Small4) -> Small4 { return Small4 { a: v.a + 10, b: v.b + 20 } }
+fn roundtrip_odd5(v: Odd5) -> Odd5 { return Odd5 { a: v.a + 1, b: v.b + 1, c: v.c + 1, d: v.d + 1, e: v.e + 1 } }
+fn roundtrip_small8(v: Small8) -> Small8 { return Small8 { a: v.a + 5, b: v.b + 7 } }
+
+fn add_vec2(a: Vec2, b: Vec2) -> Vec2 {
+    return Vec2 { x: a.x + b.x, y: a.y + b.y }
+}
+
+fn sum_big40(p0: i64, p1: i64, p2: i64, p3: i64, big: Big40) -> Big40 {
+    return Big40 {
+        a: big.a + p0,
+        b: big.b + p1,
+        c: big.c + p2,
+        d: big.d + p3,
+        e: big.e + p0 + p1 + p2 + p3,
+    }
+}
+
+fn area(s: Shape) -> i64 {
+    return match s {
+        Shape.Box(w, h) => w * h,
+        Shape.Dot => 1,
+    }
+}
+
+fn fib(n: i64) -> i64 {
+    if n <= 1 { return n }
+    return fib(n - 1) + fib(n - 2)
+}
+
+fn apply_closure(f: fn(i64) -> i64, v: i64) -> i64 {
+    return f(v)
+}
+
+fn eval_dyn(s: dyn Scorer, x: i64) -> i64 {
+    return s.score(x)
+}
+
+fn probe_large_stack_frame(seed: i64) -> i64 {
+    // 1024 * 8 = 8192 bytes (> 2 Windows 4 KiB guard pages -> requires __chkstk!)
+    let mut buf: [1024]i64 = [0; 1024]
+    let mut i: i64 = 0
+    while i < 1024 {
+        buf[i] = seed + i
+        i += 1
+    }
+    let mut acc: i64 = 0
+    i = 0
+    while i < 1024 {
+        if i == 0 || i == 511 || i == 512 || i == 1023 {
+            acc += buf[i]
+        }
+        i += 1
+    }
+    return acc
+}
+
+fn greet(prefix: String, name: String) -> String {
+    return prefix + ", " + name + "!"
+}
+
+fn main() -> i64 {
+    // 1. >4 args (8 integers + 6 mixed int/float)
+    assert_eq(sum8(1, 2, 3, 4, 5, 6, 7, 8), 204)
+    assert_eq(mix_int_float6(1, 0.5, 2, 1.5, 3, 2.5), 105)
+
+    // 2. All struct sizes: 1B, 2B, 3B (non-pow2), 4B, 5B (non-pow2), 8B, 16B, 40B (>24B sret + stack CallerCopy)
+    let t1 = roundtrip_tiny1(Tiny1 { a: 41 })
+    assert_eq(builtin.to[i64](t1.a), 42)
+    let t2 = roundtrip_tiny2(Tiny2 { a: 10, b: 20 })
+    assert_eq(builtin.to[i64](t2.a) + builtin.to[i64](t2.b), 33)
+    let o3 = roundtrip_odd3(Odd3 { a: 1, b: 2, c: 3 })
+    assert_eq(builtin.to[i64](o3.a) + builtin.to[i64](o3.b) + builtin.to[i64](o3.c), 12)
+    let s4 = roundtrip_small4(Small4 { a: 3, b: 4 })
+    assert_eq(builtin.to[i64](s4.a) + builtin.to[i64](s4.b), 37)
+    let o5 = roundtrip_odd5(Odd5 { a: 1, b: 2, c: 3, d: 4, e: 5 })
+    assert_eq(builtin.to[i64](o5.a) + builtin.to[i64](o5.b) + builtin.to[i64](o5.c) + builtin.to[i64](o5.d) + builtin.to[i64](o5.e), 20)
+    let s8 = roundtrip_small8(Small8 { a: 10, b: 20 })
+    assert_eq(builtin.to[i64](s8.a) + builtin.to[i64](s8.b), 42)
+    let v2 = add_vec2(Vec2 { x: 10, y: 5 }, Vec2 { x: 9, y: 7 })
+    assert_eq(v2.x, 19)
+    assert_eq(v2.y, 12)
+    let b40 = sum_big40(1, 2, 3, 4, Big40 { a: 10, b: 20, c: 30, d: 40, e: 50 })
+    assert_eq(b40.a + b40.b + b40.c + b40.d + b40.e, 170)
+
+    // 3. Enums + recursion
+    assert_eq(area(Shape.Box(6, 7)), 42)
+    assert_eq(area(Shape.Dot), 1)
+    assert_eq(fib(10), 55)
+
+    // 4. Borrowed mut self
+    let mut ctr = Counter { value: 10 }
+    assert_eq(ctr.bump(5), 15)
+    assert_eq(ctr.bump(7), 22)
+    assert_eq(ctr.value, 22)
+
+    // 5. Closures (capturing + plain)
+    let factor: i64 = 3
+    let bias: i64 = 5
+    let captured = |x: i64| -> i64 { return x * factor + bias }
+    let plain = |x: i64| -> i64 { return x + 2 }
+    assert_eq(apply_closure(captured, 10), 35)
+    assert_eq(apply_closure(plain, 5), 7)
+
+    // 6. dyn Trait vtables & receiver adapter thunks
+    let d1: dyn Scorer = LinearScorer { slope: 4, offset: 3 }
+    let d2: dyn Scorer = BonusScorer { bonus: 12 }
+    assert_eq(eval_dyn(d1, 5), 23)
+    assert_eq(eval_dyn(d2, 9), 21)
+
+    // 7. >4 KiB stack frame (__chkstk probe across multiple guard pages)
+    let probe = probe_large_stack_frame(100)
+    assert_eq(probe, 100 + 611 + 612 + 1123)
+
+    // 8. Strings (.rdata, concat, eq, runtime println)
+    let msg = greet("Hello", "Win64")
+    assert(msg == "Hello, Win64!")
+    assert(msg != "Other")
+    println(msg)
+    return 0
+}
