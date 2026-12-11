@@ -580,6 +580,17 @@ fn bind_source_import(st: CompilerState, spec: SourceImport, resolved: String, i
     return true
 }
 
+fn sdk_function_import(st: CompilerState, pos: i64, name: String) -> bool {
+    let Some(entries) = st.std_sdk_entries else { return false }
+    let module = token_package(st, pos)
+    if !contains_number(st.bundled_layout_modules, module) { return false }
+    let owner = package_name(st, pos)
+    for entry in entries {
+        if entry.owner == owner && build_json_flag(entry.exports, name) { return true }
+    }
+    return false
+}
+
 fn load_module_exports(st: CompilerState, loader: ProgramLoader, root: String, file: String,
                        logical_name: String, eprintln_only: bool) -> bool {
     let paths = loader.paths
@@ -729,7 +740,14 @@ fn load_module_exports(st: CompilerState, loader: ProgramLoader, root: String, f
             }
         }
         let local_bare_import = package_local && name == spec.first && spec.first != "std" && spec.first != "rt"
-        let resolved = resolve_module_import(st, project, dir, root, spec.first, name, spec.relative, spec.leaf, local_bare_import)
+        let source_path = resolve_module_import(st, project, dir, root, spec.first, name, spec.relative, spec.leaf, local_bare_import)
+        let sdk_entry: Option[HpbStdSdkEntry] = if spec.first == "std" && str_starts_with(name, "std.") {
+            if let Some(sdk) = st.std_sdk { host_std_sdk_entry(sdk, name, source_path) } else { None }
+        } else { None }
+        let mut resolved = source_path
+        if let Some(entry) = sdk_entry {
+            if entry.standalone { resolved = entry.metadata }
+        }
         let mut imported: i64 = -1
         if str_eq(resolved, "") {
             if !has_virtual_import(name) {
@@ -759,6 +777,14 @@ fn load_module_exports(st: CompilerState, loader: ProgramLoader, root: String, f
                 return false
             }
             imported = ivec_get(loaded, find_indexed_loaded_path(path_index, paths, resolved)) - 2
+            if let Some(entry) = sdk_entry {
+                if imported >= 0 && contains_number(st.bundled_layout_modules, imported) &&
+                    svec_get(st.module_packages, imported) == entry.owner {
+                    if let Some(entries) = st.std_sdk_entries { entries.push(entry) }
+                    if resolved != entry.metadata { host_record_loaded_source(project, entry.metadata) }
+                    host_record_loaded_source(project, entry.archive)
+                }
+            }
         }
         if !bind_source_import(st, spec, resolved, imported) { return false }
         if snapshot != 0 {

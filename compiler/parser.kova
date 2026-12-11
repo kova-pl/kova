@@ -5056,20 +5056,23 @@ fn emit_declaration(st: CompilerState, declaration: i64, cgu_bodies: BmetaBodyIn
     let param_types: i64 = fn_param_types(st, id)
     let param_positions: i64 = ivec_get(declaration_signature, 1)
     let param_mut: i64 = ivec_get(declaration_signature, 2)
+    let pos = ivec_get(st.fn_positions, id)
+    let name: String = svec_get(st.fn_names, id)
+    let sdk_import = st.std_sdk_entries.is_some() && ivec_len(ivec_get(declaration, 3)) == 0 &&
+        function_annotation(st, id, "export") == 0 && function_annotation(st, id, "may_suspend") == 0 &&
+        sdk_function_import(st, pos, name)
     let validate_c_abi: bool = is_extern_c(ivec_get(st.fn_flags, id)) && !bootstrap_foreign_signature(st, id)
     if validate_c_abi && !c_abi_type(st, ret_ty, true) {
         report_error_at(st, ivec_get(declaration_signature, 5), "E0226", "extern C return type must use a C-ABI type")
     }
     let signature: i64 = buf_new()
-    if start < 0 {
-        let pos = ivec_get(st.fn_positions, id)
-        let package_import = !is_extern_c(ivec_get(st.fn_flags, id)) &&
-            qualified_package(st, token_package(st, pos)) && metadata_declaration(st, pos)
+    if start < 0 || sdk_import {
+        let package_import = sdk_import || (!is_extern_c(ivec_get(st.fn_flags, id)) &&
+            qualified_package(st, token_package(st, pos)) && metadata_declaration(st, pos))
         buf_push_str(signature, if package_import { "IMPORT " } else { "EXT " })
     } else {
         buf_push_str(signature, "FN ")
     }
-    let name: String = svec_get(st.fn_names, id)
     let kir_name: String = kir_function_name(st, name)
     buf_push_str(signature, kir_name + " " + ty_to_kir(st, ret_ty))
     restore_vars(st, 0)
@@ -5098,12 +5101,15 @@ fn emit_declaration(st: CompilerState, declaration: i64, cgu_bodies: BmetaBodyIn
             let type_pos: i64 = ivec_get(ivec_get(declaration_signature, 4), i)
             let type_end: i64 = ivec_get(ivec_get(declaration_signature, 8), i)
             ivec_set(st.var_type_parameters, var_count(st) - 1, bare_type_parameter(st, type_pos, type_end))
-            buf_push_str(signature, binding + ":")
+            if !sdk_import { buf_push_str(signature, binding + ":") }
         }
         buf_push_str(signature, ty_to_kir(st, param_ty))
         i += 1
     }
     emit_function_attributes(st, id, start < 0)
+    if sdk_import && !qualified_package(st, token_package(st, pos)) {
+        emit_line(st, "ATTR fn " + kir_name + " package_abi")
+    }
     let generic_args: i64 = ivec_get(declaration, 3)
     if start >= 0 && read_state_cell(st.emit_kir_locs) == 1 && ivec_len(generic_args) > 0 {
         let args: i64 = svec_new()
@@ -5135,6 +5141,9 @@ fn emit_declaration(st: CompilerState, declaration: i64, cgu_bodies: BmetaBodyIn
         }
     }
     if start >= 0 {
+        // Keep source-based effect and generic analysis for packages whose
+        // metadata cannot describe their full layout or implementation.
+        let sdk_capture = if sdk_import { begin_capture(st) } else { 0 }
         let implementation: i64 = ivec_get(declaration, 5)
         if st.emit_cgu_sources {
             let pos = ivec_get(st.fn_positions, id)
@@ -5283,6 +5292,7 @@ fn emit_declaration(st: CompilerState, declaration: i64, cgu_bodies: BmetaBodyIn
         write_state_cell(st.active_trait, -1)
         write_state_cell(st.active_impl_owner, old_owner)
         write_state_cell(st.effect_scope, 0)
+        if sdk_import { let _body = end_capture(st, sdk_capture) }
     }
     write_state_cell(st.active_type_params, 0)
     write_state_cell(st.active_type_args, 0)
