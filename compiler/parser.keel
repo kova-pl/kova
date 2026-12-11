@@ -1611,6 +1611,21 @@ fn check_scoped_borrow_transfer(st: CompilerState, pos: i64, ty: i64, value: Str
     }
 }
 
+fn scoped_mut_address(st: CompilerState, param: i64, place: String) -> String {
+    let pointee = type_component(st, param, 0)
+    let name = buf_new()
+    buf_push_str(name, "$scoped_mut.address.")
+    mangle_type(st, name, pointee)
+    let intrinsic = buf_as_str(name)
+    // A typed declaration lets the KIR reader validate the operand and
+    // result. LLVM lowers the intrinsic directly to the place's address.
+    let declaration = "EXT " + intrinsic + " " + ty_to_kir(st, param) + " " + ty_to_kir(st, pointee)
+    if find_member_name(st.closure_functions, declaration) < 0 {
+        let _entry = svec_push(st.closure_functions, declaration)
+    }
+    return "(call " + intrinsic + " " + place + ")"
+}
+
 fn parse_scoped_mut_arguments(st: CompilerState, pos: i64, ty: i64, operands: i64) -> String {
     let loans = read_state_cell(st.receiver_loans)
     let types = member_types(st, ty)
@@ -1636,9 +1651,7 @@ fn parse_scoped_mut_arguments(st: CompilerState, pos: i64, ty: i64, operands: i6
                     report_error_at(st, arg_pos, "E0943", "scoped mutable callback requires a mutable place. Pass `mut binding`.")
                 }
                 let values = ivec_get(operands, 0)
-                // Preserve the pointer type in KIR's typed operand form.
-                let address = "(un &mut " + svec_get(values, operand) + ")"
-                svec_set(values, operand, "(cast " + ty_to_kir(st, param) + " " + address + ")")
+                svec_set(values, operand, scoped_mut_address(st, param, svec_get(values, operand)))
                 ivec_set(ivec_get(operands, 2), operand, param)
             }
         } else {
@@ -3787,6 +3800,21 @@ fn parse_raw_assignment(st: CompilerState, op: i64) {
     }
 }
 
+fn write_assignment_array_places(st: CompilerState, places: i64, scoped: bool) {
+    if !scoped {
+        write_fixed_array_places(st, places)
+        return
+    }
+    let mut i = svec_len(places) / 3
+    while i > 0 {
+        i -= 1
+        let array = svec_get(places, 3 * i)
+        let index = svec_get(places, 3 * i + 1)
+        let value = svec_get(places, 3 * i + 2)
+        emit_stmt(st, "ARRAY_SET", "ARRAY_SET", " " + fixed_array_set(st, 0, array, index, value))
+    }
+}
+
 fn parse_assignment(st: CompilerState, op: i64) {
     let pos: i64 = cur_pos(st)
     if read_state_cell(st.guard_depth) > 0 {
@@ -3834,7 +3862,7 @@ fn parse_assignment(st: CompilerState, op: i64) {
         } else if peek_kind(st) == 91 {
             if is_struct_type(st, pointee_type(st, base_ty)) && peek_kind_at(st, after_subscript(st, 0)) == op {
                 parse_container_set(st, place, base_ty, writable && read_only_ref == HIR_REF_NONE, op)
-                write_fixed_array_places(st, array_places)
+                write_assignment_array_places(st, array_places, scoped_place)
                 return
             }
             indexed = true
@@ -3844,7 +3872,7 @@ fn parse_assignment(st: CompilerState, op: i64) {
                 writable = slice_is_mutable(st, base_ty)
             }
             if array_places == 0 { array_places = svec_new() }
-            place = parse_index_place(st, place, if scoped_place && aggregate_kind(st, base_ty) == 20 { 0 } else { array_places })
+            place = parse_index_place(st, place, array_places)
         } else { break }
     }
     if read_only_ref == HIR_REF_TEMP_RO {
@@ -3908,12 +3936,12 @@ fn parse_assignment(st: CompilerState, op: i64) {
     if old_string != "" {
         value = string_update_value(st, old_string, value)
         emit_stmt(st, "SET", "set", " " + place + " " + value)
-        write_fixed_array_places(st, array_places)
+        write_assignment_array_places(st, array_places, scoped_place)
         return
     }
     if op != 61 {
         emit_stmt(st, "UPDATE", "update", " " + token_text(st, op_pos) + " " + place + " " + value)
-        write_fixed_array_places(st, array_places)
+        write_assignment_array_places(st, array_places, scoped_place)
         return
     }
     if indexed && id >= 0 {
@@ -3921,7 +3949,7 @@ fn parse_assignment(st: CompilerState, op: i64) {
             ivec_get(st.var_arena_depths, id))
     }
     emit_stmt(st, "SET", "set", " " + place + " " + value)
-    write_fixed_array_places(st, array_places)
+    write_assignment_array_places(st, array_places, scoped_place)
     if !indexed && id >= 0 && writable && !through_heap {
         let placement = placement_origin(st, get_last_ty(st), rhs)
         ivec_set(st.var_managers, id, merge_placement_origins(ivec_get(st.var_managers, id), placement))

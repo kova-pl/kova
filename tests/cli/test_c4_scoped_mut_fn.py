@@ -38,7 +38,7 @@ pub fn visit(callback: fn(mut Item, i64) -> i64) -> i64 {
     document = json.loads(raw)
     summary = document["summary"]
     [signature] = summary["fns"]
-    assert signature["params"] == ["@no_suspend fn(mut Item,i64)->i64"]
+    assert signature["params"] == ["@no_suspend fn(mut c4_api.Item,i64)->i64"]
     assert signature["scoped_mut_cb_mask"] == [1]
     assert "scoped_mut_callbacks_v2" in summary["required_features"]
 
