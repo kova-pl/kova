@@ -96,20 +96,39 @@ int keel_perf_counters_format_json(const keel_perf_counters_t* snap, char* out, 
 
 #if !defined(__wasm__)
 #include "keel/runtime/rt_debug.h"
+#include "rt_bench_native.h"
+
+// The linker pulls these hooks only for an instrumented benchmark executable.
+#if defined(__APPLE__) || defined(__linux__)
+extern void keel_bench_native_start(void) __attribute__((weak));
+extern void keel_bench_native_snapshot(keel_bench_native_snapshot_t* snapshot) __attribute__((weak));
+extern int keel_bench_native_dump(FILE* file, const keel_bench_native_snapshot_t* snapshot) __attribute__((weak));
+extern void keel_bench_profile_start(void) __attribute__((weak));
+extern int keel_bench_profile_dump(FILE* file, const keel_debug_image_record_t* image) __attribute__((weak));
+#endif
 
 static const char* perf_pmu_reason;
 
-static bool perf_write_build_id(FILE* output) {
+static bool perf_write_image(FILE* output) {
     keel_debug_image_record_t images[KEEL_CRASH_MAX_IMAGES];
     const size_t count = keel_debug_snapshot_images(images, KEEL_CRASH_MAX_IMAGES);
+    const keel_debug_image_record_t* main_image = NULL;
+    bool ok = true;
     for (size_t i = 0; i < count; ++i) {
+        if (!(images[i].flags & KEEL_DEBUG_IMAGE_MAIN)) continue;
+        main_image = &images[i];
         const char* id = images[i].build_id;
-        if ((images[i].flags & KEEL_DEBUG_IMAGE_MAIN) && *id &&
-            id[strspn(id, "0123456789abcdefABCDEF")] == '\0') {
-            return fprintf(output, ",\"build_id\":\"%s\"", id) >= 0;
+        if (*id && id[strspn(id, "0123456789abcdefABCDEF")] == '\0') {
+            ok = fprintf(output, ",\"build_id\":\"%s\"", id) >= 0;
         }
+        break;
     }
-    return true;
+#if defined(__APPLE__) || defined(__linux__)
+    if (keel_bench_profile_dump) ok &= keel_bench_profile_dump(output, main_image) >= 0;
+#else
+    (void)main_image;
+#endif
+    return ok;
 }
 
 #if defined(__linux__)
@@ -175,10 +194,20 @@ int keel_perf_counters_dump_env(void) {
     const int length = keel_perf_counters_format_json(&snap, json, sizeof(json));
     if (length < 0 || (size_t)length >= sizeof(json)) return -1;
 
+#if defined(__APPLE__) || defined(__linux__)
+    keel_bench_native_snapshot_t native_snapshot;
+    if (keel_bench_native_snapshot) keel_bench_native_snapshot(&native_snapshot);
+#endif
     FILE* output = fopen(path, "w");
     if (!output) return -1;
+    json[length - 1] = '\0';
     bool ok = fprintf(output, "{\"logical_counters\":%s", json) >= 0;
-    ok &= perf_write_build_id(output);
+#if defined(__APPLE__) || defined(__linux__)
+    if (keel_bench_native_snapshot && keel_bench_native_dump)
+        ok &= keel_bench_native_dump(output, &native_snapshot) >= 0;
+#endif
+    ok &= fputc('}', output) != EOF;
+    ok &= perf_write_image(output);
 #if defined(__linux__)
     if (measured) {
         ok &= fprintf(output, ",\"pmu\":{\"status\":\"ok\",\"instructions_retired\":%" PRIu64
@@ -202,6 +231,10 @@ void keel_perf_counters_start_from_env(void) {
     if (started || !path || !*path || atexit(perf_dump_at_exit) != 0) return;
     started = true;
     keel_perf_counters_reset();
+#if defined(__APPLE__) || defined(__linux__)
+    if (keel_bench_native_start) keel_bench_native_start();
+    if (keel_bench_profile_start) keel_bench_profile_start();
+#endif
     const char* pmu = getenv("KEEL_BENCH_PMU");
     if (pmu && strcmp(pmu, "1") == 0) {
 #if defined(__linux__)

@@ -1,6 +1,5 @@
 #include "keel/runtime/rt_collections.h"
 #include "keel/runtime/rt_mem.h"
-#include "keel/runtime/rt_types.h"
 #define KEEL_RT_WASM_INTERNAL
 #include "keel/runtime/rt_wasm.h"
 #include "keel/runtime/rt_audit_internal.h"
@@ -236,11 +235,35 @@ KEEL_WASM_ABI int32_t keel_bytes_valid_text(int64_t handle) {
             keel_utf8_validate((const uint8_t*)buffer->ptr, buffer->len));
 }
 
+KEEL_WASM_ABI keel_bytes_text_snapshot_t keel_bytes_snapshot_text(int64_t handle) {
+    keel_bytes_text_snapshot_t result = {0};
+    if (!handle || !keel_bytes_valid_text(handle)) {
+        result.status = KEEL_BYTES_TEXT_INVALID;
+        return result;
+    }
+    const bytes_t* buffer = bytes(handle);
+    if (!keel_str_value_try_copy(&result.text, (const uint8_t*)buffer->ptr, buffer->len, false)) {
+        result.status = KEEL_BYTES_TEXT_OOM;
+    }
+    return result;
+}
+
 const char* keel_bytes_borrow_cstr(int64_t handle, int64_t start) {
     const bytes_t* buffer = bytes(handle);
     if (!buffer || start < 0 || (uint64_t)start >= buffer->len || buffer->ptr[buffer->len - 1] != '\0')
         return NULL;
     return buffer->ptr + start;
+}
+
+/* Temporary, NUL-terminated view for bootstrap compatibility.
+ * The caller must copy it before any buffer mutation or destruction. */
+KEEL_WASM_ABI const char* keel_bytes_text_view(int64_t handle) {
+    if (!handle || !keel_bytes_valid_text(handle)) return NULL;
+    bytes_t* buffer = bytes(handle);
+    if (!buffer->len) return "";
+    if (!bytes_reserve(buffer, 1)) return NULL;
+    buffer->ptr[buffer->len] = '\0';
+    return buffer->ptr;
 }
 
 KEEL_WASM_ABI const char* keel_bytes_to_str(int64_t handle) {

@@ -166,13 +166,17 @@ fn validate_todo_argument(st: CompilerState, entry: i64, target: String) {
     }
 }
 
-fn annotation_first_int(st: CompilerState, entry: i64) -> i64 {
+fn max_copy_bytes_budget(st: CompilerState, entry: i64) -> i64 {
     if entry == 0 { return -1 }
-    let named = annotation_arg(st, entry, "bytes")
-    let alt = if named >= 0 { named } else { annotation_arg(st, entry, "limit") }
-    let pos = if alt >= 0 { alt } else { ivec_get(entry, 1) }
-    let end = ivec_get(entry, 2)
-    if pos < 0 || pos >= end || ivec_get(st.tok_kinds, pos) != 2 { return -1 }
+    let mut pos = ivec_get(entry, 1)
+    let mut end = ivec_get(entry, 2)
+    if end > pos && ivec_get(st.tok_kinds, end - 1) == 44 { end -= 1 }
+    let separator = ivec_get(st.tok_kinds, pos + 1)
+    if end - pos == 3 && (token_text(st, pos) == "bytes" || token_text(st, pos) == "limit") &&
+        (separator == 58 || separator == 61) {
+        pos += 2
+    }
+    if pos + 1 != end || ivec_get(st.tok_kinds, pos) != 2 { return -1 }
     let raw = token_text(st, pos)
     let mut acc: i64 = 0
     let mut i: i64 = 0
@@ -180,7 +184,9 @@ fn annotation_first_int(st: CompilerState, entry: i64) -> i64 {
         let ch = str_at(raw, i)
         if ch == 95 { i += 1; continue }
         if ch < 48 || ch > 57 { return -1 }
-        acc = acc * 10 + (ch - 48)
+        let digit = ch - 48
+        if acc > (9223372036854775807 - digit) / 10 { return -1 }
+        acc = acc * 10 + digit
         i += 1
     }
     return acc
@@ -521,6 +527,8 @@ fn parse_annotation_prefix(st: CompilerState, host: String) -> i64 {
                 validate_policy_arguments(st, entry, name)
             } else if str_eq(name, "export") {
                 validate_export_arguments(st, entry)
+            } else if str_eq(name, "max_copy_bytes") && max_copy_bytes_budget(st, entry) < 0 {
+                report_error_at(st, pos, "E0803", "`@max_copy_bytes` requires one non-negative decimal integer that fits in i64")
             } else if str_eq(name, "json") {
                 validate_wire_annotation(st, entry, target)
             } else if annotation_no_arguments(name) && ivec_get(entry, 1) != ivec_get(entry, 2) {

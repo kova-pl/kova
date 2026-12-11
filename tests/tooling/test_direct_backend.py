@@ -42,6 +42,23 @@ pub fn choose(value: i32) -> i32 {
 fn main() -> i32 { return choose(0) }
 """
 
+X86_TEXT_SOURCE = r"""
+extern "C" fn keel_str_byte_len(text: String) -> i64
+extern "C" fn keel_str_byte_at(text: String, index: i64) -> i64
+extern "C" fn keel_str_slice_cstr(text: String, start: i64, end: i64) -> String
+
+fn main() -> i64 {
+    let text = "prefix\0suffix beyond the inline capacity"
+    let size = unsafe { keel_str_byte_len(text) }
+    let slice = unsafe { keel_str_slice_cstr(text, 3, size) }
+    if unsafe { keel_str_byte_len(slice) } != size - 3 { return 1 }
+    if unsafe { keel_str_byte_at(slice, 3) } != 0 { return 2 }
+    if unsafe { keel_str_byte_at(slice, 4) } != 115 { return 3 }
+    if slice != "fix\0suffix beyond the inline capacity" { return 4 }
+    return 0
+}
+"""
+
 WASM = ("--target=wasm32-unknown-unknown",)
 ELF = ("--target=linux-aarch64", "--emit-obj")
 ARM_HOST = platform.machine().lower() in {"aarch64", "arm64"}
@@ -178,6 +195,17 @@ assert.equal(exp.wide(1n), -9223372036854775808n);
     invalid = fixture.compile("wasm.kova", "invalid.wasm", WASM, "invalid", status=2)
     assert "--backend" in invalid.stderr and not (fixture.root / "invalid.wasm").exists()
 
+    x86 = ("--target=x86_64-unknown-linux-gnu",)
+    compiled = fixture.compile("x86_text.kova", "x86_text.o", (*x86, "--emit-obj"), "direct")
+    assert "backend: direct (x86_64 ELF64)" in compiled.stderr, compiled.stderr
+    obj = (fixture.root / "x86_text.o").read_bytes()
+    for symbol in (b"keel_str_value_byte_len", b"keel_str_value_byte_at", b"keel_str_value_slice_bytes"):
+        assert symbol + b"\0" in obj, symbol
+    if platform.system() == "Linux" and platform.machine() == "x86_64":
+        linked = fixture.compile("x86_text.kova", "x86_text", x86, "direct")
+        assert "backend: direct (x86_64 ELF64 + native link)" in linked.stderr, linked.stderr
+        run([fixture.root / "x86_text"], fixture.root)
+
 
 def benchmark(fixture, runs):
     cases = [("Wasm32", "wasm.kova", "bench.wasm", (*WASM, "--wasm-bridge=none"))]
@@ -205,11 +233,12 @@ def main():
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="kova-direct-backend-") as directory:
         root = Path(directory)
-        for name, source in (("wasm", WASM_SOURCE), ("native", NATIVE_SOURCE), ("fallback", FALLBACK_SOURCE)):
+        for name, source in (("wasm", WASM_SOURCE), ("native", NATIVE_SOURCE),
+                             ("fallback", FALLBACK_SOURCE), ("x86_text", X86_TEXT_SOURCE)):
             (root / f"{name}.kova").write_text(source, encoding="utf-8")
         fixture = Fixture(args.compiler.absolute(), args.node.absolute(), root)
         verify(fixture)
-        print("Direct Wasm32 execution, AArch64 ELF64/DWARF5, and LLVM fallback verified")
+        print("Direct Wasm32, AArch64 ELF64/DWARF5, x86-64 text lowering, and LLVM fallback verified")
         if args.bench_runs > 0:
             benchmark(fixture, args.bench_runs)
 

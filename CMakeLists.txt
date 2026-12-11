@@ -796,6 +796,9 @@ add_library(keel_rt_sys_objects OBJECT
     ${_keel_wasm_crypto_sources}
     runtime/native/rt_debug.c
 )
+if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_sources(keel_rt_sys_objects PRIVATE runtime/native/rt_bench_native.c runtime/native/rt_bench_profile.c)
+endif()
 if(_keel_static_crypto)
     set_source_files_properties(runtime/native/rt_crypto_openssl.c runtime/native/rt_crypto_provider.c
         PROPERTIES COMPILE_DEFINITIONS KEEL_HAS_STATIC_CRYPTO INCLUDE_DIRECTORIES "${_keel_crypto_includes}")
@@ -1943,6 +1946,27 @@ elseif(KEEL_SHARED_LLVM_BRIDGE AND TARGET keel_llvm_bridge)
     install(FILES "$<TARGET_FILE:keel_llvm_bridge>" DESTINATION bin)
 endif()
 
+# The public compiler reads this generated data at runtime. Keep the std
+# battery inputs on the packaging target, outside the Stage-1 compile edge.
+set(_kova_query_script "${CMAKE_CURRENT_SOURCE_DIR}/scripts/generate_std_query_index.py")
+set(_kova_query_index "${CMAKE_CURRENT_BINARY_DIR}/index/std_query.index")
+set(_kova_query_examples "${CMAKE_CURRENT_BINARY_DIR}/index/std_query_examples.kova")
+list(JOIN _keel_std_sources "\n" _kova_query_sources)
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/kova_std_query_sources.txt"
+    CONTENT "@_kova_query_sources@\n" @ONLY)
+add_custom_command(OUTPUT "${_kova_query_index}" "${_kova_query_examples}"
+    COMMAND "${Python3_EXECUTABLE}" -B "${_kova_query_script}"
+        --out "${_kova_query_index}" --doc-examples "${_kova_query_examples}"
+    DEPENDS "${_kova_query_script}" ${_keel_std_sources}
+        scripts/generate_std_capability_index.py scripts/audit_std_core_boundaries.py
+        contracts/std_core_manifest.json compiler/kova_s1.kova compiler/parser.kova
+        "${CMAKE_CURRENT_BINARY_DIR}/kova_std_query_sources.txt"
+    VERBATIM
+    COMMENT "Generating the offline std query index and doc-tests")
+add_custom_target(std-query-index DEPENDS "${_kova_query_index}" "${_kova_query_examples}")
+add_dependencies(kova std-query-index)
+install(FILES "${_kova_query_index}" "${_kova_query_examples}" DESTINATION index)
+
 # The prebuilt compiler and response file provide the inputs for the same
 # Stage-1 rules above without configuring the native toolchain.
 if(_keel_compiler_only)
@@ -2475,6 +2499,11 @@ endif()
 add_test(NAME kova_stage1_check_snapshot
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stage1_check_snapshot.py"
             "${_keel_public_exe}" "${_keel_stage1_test_exe}")
+add_test(NAME kova_frontend_p0_syntax_parity
+    COMMAND "${CMAKE_COMMAND}" -E env "KOVA_BIN=${_keel_public_exe}"
+            "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_frontend_p0_syntax_parity.py)
+set_tests_properties(kova_frontend_p0_syntax_parity PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 300)
 if(KEEL_LINUX_CI_TEST_SHARDS)
     foreach(shard RANGE 1 2)
         add_test(NAME kova_stage1_golden_sentinels_${shard}
@@ -2578,6 +2607,16 @@ add_test(NAME kova_kpir_binary_protocol
 set_tests_properties(kova_kpir_binary_protocol PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_TEST_CC=${CMAKE_C_COMPILER}")
 set_tests_properties(kova_pir_roundtrip_and_hash kova_kpir_binary_protocol PROPERTIES TIMEOUT 180)
+
+add_test(NAME kova_direct_x86_64_pir_diff
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test_direct_x86_64_pir_diff.py"
+            DirectPirDifferential)
+add_test(NAME kova_direct_x86_64_smoke
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test_direct_x86_64_pir_diff.py"
+            DirectSmokeFixtures)
+set_tests_properties(kova_direct_x86_64_pir_diff kova_direct_x86_64_smoke PROPERTIES
+    TIMEOUT 600
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_TEST_CC=${CMAKE_C_COMPILER};KOVA_TEST_LLVM_BIN=${LLVM_TOOLS_BINARY_DIR}")
 
 foreach(_fixture IN ITEMS cmap frozen)
     keel_source_path(_test_source "${CMAKE_CURRENT_SOURCE_DIR}/tests/issues/77/${_fixture}")
