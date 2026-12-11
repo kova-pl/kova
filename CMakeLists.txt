@@ -2394,6 +2394,9 @@ add_test(NAME kova_stage1_target_abi_contract
 set_tests_properties(kova_stage1_target_abi_contract PROPERTIES TIMEOUT 60)
 
 add_test(NAME kova_stage1_kir_post_emit_verify_test COMMAND "${_keel_stage1_test_exe}" kir-post-emit)
+if(UNIX)
+    add_test(NAME kova_gnu_link_candidate_fingerprint COMMAND "${_keel_stage1_test_exe}" gnu-link-candidate)
+endif()
 add_test(NAME kova_stage1_diag_type_name_stdin_test
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stage1_v044.py"
         "${_keel_public_exe}" diag_type_name_stdin_test.kova "${_keel_stage1_test_exe}")

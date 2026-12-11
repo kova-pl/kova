@@ -187,11 +187,35 @@ fn hac_link_report(path: String, os: String, deps: HacLinkDependencies) -> Resul
     }
     return Ok(void)
 }
+
+fn hac_gnu_library_probes(recording: Option[HnoCapture], flags: Vec[String], cwd: String,
+                          dirs: Vec[String], names: Vec[String]) {
+    // LLD's dependency file lists selected inputs. Probe both suffixes in
+    // every explicit search directory, including paths skipped by LLD.
+    for name in names {
+        for dir in dirs {
+            for suffix in [".so", ".a"] {
+                let path = host_path_join(dir, "lib" + name + suffix)
+                let absolute = if starts_with(path, "/") { path } else { host_path_join(cwd, path) }
+                let target = hfc_canonical(absolute)
+                flags.push(absolute)
+                flags.push(target)
+                if let Some(capture) = recording {
+                    if !capture.project.is_empty() {
+                        hno_track_alias(capture, absolute, target) catch error { hno_abort(capture, error) }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn hac_link_seed(recording: Option[HnoCapture], action: LilLinkAction, os: String, compiler: String, objects: Vec[String],
                  flags: Vec[String], content_key: bool) -> Result[String, String] {
+    let cwd = hfc_canonical(".")
     flags.push(host_path_basename(action.output))
     flags.push(os)
-    flags.push(hfc_canonical("."))
+    flags.push(cwd)
     if os == "windows" {
         for name in ["LINK", "_LINK_", "LLD_REPRODUCE"] {
             if unsafe { keel_env_get(name) } != "" { return Err("opaque COFF linker environment") }
@@ -208,6 +232,10 @@ fn hac_link_seed(recording: Option[HnoCapture], action: LilLinkAction, os: Strin
     }
     let mut sdk = ""
     let mut reproducible = false
+    let gnu_dirs = Vec[String].new()
+    let gnu_libraries = Vec[String].new()
+    defer gnu_dirs.destroy()
+    defer gnu_libraries.destroy()
     let mut i = 0
     while i < action.args.len() {
         let arg = action.args.index_get(i)
@@ -245,6 +273,11 @@ fn hac_link_seed(recording: Option[HnoCapture], action: LilLinkAction, os: Strin
             flags.push(arg)
             flags.push(f"{stamp}")
             hno_discover_search(recording, directory)
+            gnu_dirs.push(directory)
+        } else if os == "linux" && (arg == "-lgcc" || arg == "-ldl" || arg == "-lm" || arg == "-lc" ||
+                    arg == "-lSystem" || arg == "-lpthread") {
+            flags.push(arg)
+            gnu_libraries.push(str_slice(arg, 2, arg.len))
         } else if os == "linux" && (arg == "--push-state" || arg == "--as-needed" ||
                     arg == "--pop-state" || arg == "--build-id=sha1") {
             flags.push(arg)
@@ -255,8 +288,7 @@ fn hac_link_seed(recording: Option[HnoCapture], action: LilLinkAction, os: Strin
             hno_discover_path(recording, arg)
         } else if arg == "-lSystem" || arg == "-dead_strip" || arg == "-no_deduplicate" || arg == "-pie" || arg == "--eh-frame-hdr" ||
                     arg == "-static" || arg == "-Bstatic" || arg == "--no-dynamic-linker" ||
-                    arg == "--gc-sections" || arg == "--build-id" || arg == "-lgcc" || arg == "-ldl" ||
-                    arg == "-lm" || arg == "-lc" || starts_with(arg, "--rpath=") {
+                    arg == "--gc-sections" || arg == "--build-id" || starts_with(arg, "--rpath=") {
             flags.push(arg)
         } else if !starts_with(arg, "-") && !starts_with(arg, "@") &&
                     (ends_with(arg, ".o") || ends_with(arg, ".a")) && hfc_is_file(arg) {
@@ -267,6 +299,7 @@ fn hac_link_seed(recording: Option[HnoCapture], action: LilLinkAction, os: Strin
         i += 1
     }
     if os == "windows" && !reproducible { return Err("COFF link requires /Brepro") }
+    if os == "linux" { hac_gnu_library_probes(recording, flags, cwd, gnu_dirs, gnu_libraries) }
     if os == "macos" {
         if sdk == "" { return Err("native link has no SDK root") }
         // Include alternative libSystem candidates even if a successful
