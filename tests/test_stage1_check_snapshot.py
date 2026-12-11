@@ -138,6 +138,7 @@ fn main() {
     let values = [1, 2, 3]
     let triple: (i64, i64, i64) = (1, 2, 3)
     while let Some(item) = next_value() { consume(item) }
+    update(mut claims[0].value)
 }
 """, encoding="utf-8")
         assert_syntax_clean(compiler, arrays)
