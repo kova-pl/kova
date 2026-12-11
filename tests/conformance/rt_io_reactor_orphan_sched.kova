@@ -31,8 +31,8 @@ import tests.models.rt_io.{
 import rt.obs.event_ring.{init_producer_ring_header}
 import rt.obs.events.{SemanticEventOp, event_op_code}
 import rt.obs.ledger.{can_reclaim_canceled_region, init_owner_ledger, refresh_external_borrows}
-import tests.models.rt_sched.chase_lev.{deque_pop_bottom, deque_push_bottom, init_chase_lev_deque_8}
-import tests.models.rt_sched.timer_wheel.{init_timer_wheel_4, wheel_register_timer}
+import tests.models.rt_sched.chase_lev.{deque_len, deque_pop_bottom, deque_push_bottom, init_chase_lev_deque_8}
+import tests.models.rt_sched.timer_wheel.{init_timer_wheel_4, wheel_advance_to_tick, wheel_register_timer}
 import tests.models.rt_sched.worker.{init_worker_park_state, worker_commit_park, worker_prepare_park}
 import std.sys.foreign_lease.{ForeignMemoryLedger}
 
@@ -270,6 +270,30 @@ fn test_kov_743_normal_completion_and_reactor_sched_wakeup_loop() {
         verify_normal_completion_and_reactor_sched_wakeup_loop(),
         "Reactor timeout derivation, generational batch ingestion, Chase-Lev routing, or peer worker wakeup failed",
     )
+}
+
+@test("KOV-1427 duplicate timer expirations schedule a task once")
+fn test_reactor_deduplicates_same_tick_timer_tasks() {
+    let first = wheel_register_timer(init_timer_wheel_4(10), 20, 42)
+    let second = wheel_register_timer(first.wheel, 20, 42)
+    assert_eq(first.status_code, 0)
+    assert_eq(second.status_code, 0)
+    let expired = wheel_advance_to_tick(second.wheel, 20)
+    assert_eq(expired.expired_count, 2)
+    assert_eq(expired.expired_task_ids[0], 42)
+    assert_eq(expired.expired_task_ids[1], 42)
+
+    let empty = empty_ready_event()
+    let batch = make_ready_batch_4(empty, empty, empty, empty, 0)
+    let turn = io_drive_reactor_turn(
+        init_io_token_table(), second.wheel, init_chase_lev_deque_8(),
+        init_worker_park_state(0, 0), batch, 20,
+    )
+    assert_eq(turn.total_woken_tasks, 1)
+    assert_eq(turn.direct_trampoline.task_id, 42)
+    assert_eq(turn.direct_trampoline.next_chain_depth, 0)
+    assert_eq(deque_len(turn.local_deque), 0)
+    assert_eq(turn.timer_wheel.active_count, 0)
 }
 
 @test("KOV-1427 all four same-tick timers wake and are removed")
