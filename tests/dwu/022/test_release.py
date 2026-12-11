@@ -200,7 +200,8 @@ if(MSVC)
 else()
     # Put the archives after stage1.c.o for GNU ld's left-to-right scan.
     # Keep @ expansion in the linker; Clang expands -Xlinker @file itself.
-    target_link_libraries(stage1-link PRIVATE "-Wl,@${{_keel_backend_rsp}}")
+    # CMake emits the flag verbatim, so quote the response-file path here.
+    target_link_libraries(stage1-link PRIVATE "-Wl,@\"${{_keel_backend_rsp}}\"")
 endif()
 set_property(TARGET stage1-link APPEND PROPERTY LINK_DEPENDS "${{_keel_backend_rsp}}")
 add_dependencies(stage1-link backend-rsp)
@@ -237,6 +238,8 @@ cmake_language(DEFER CALL check_replacement)
             capture_output=True, text=True)
 
     def test_release_replaces_stale_links_and_maps_published_stage1(self):
+        # Exercise response-file quoting even when TMPDIR has no spaces.
+        self.build = self.build.with_name("build with spaces")
         self.build_release(self.release_fixture())
         result = self.check_map()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
