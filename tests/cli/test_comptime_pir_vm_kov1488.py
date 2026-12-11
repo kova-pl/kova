@@ -102,7 +102,7 @@ const VALUE = spin()
             ("string_memory", """\
 comptime fn grow() -> String {
     let mut text = "x"
-    while true { text = text ++ text }
+    while true { text = text + text }
     return text
 }
 const VALUE = grow()

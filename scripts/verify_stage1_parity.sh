@@ -324,7 +324,7 @@ verify_issue7() {
     verify check "$fixtures/core_i7_neg_annotation_target.kova" 1 E0801
     verify check "$fixtures/core_i7_neg_annotation_conflict.kova" 1 E0802
     verify check "$fixtures/core_i7_neg_annotation_argument.kova" 1 E0803
-    verify check "$fixtures/core_i7_neg_annotation_schema.kova" 1 E0920
+    verify check "$fixtures/core_i7_neg_annotation_schema.kova" 1 E0804
     verify check "$fixtures/core_i7_neg_allow_reason.kova" 1 E0805
     verify check "$fixtures/core_i7_neg_allow_forbidden.kova" 1 E0920
     verify check "$fixtures/core_i7_neg_policy_hard_error.kova" 1 E0807
