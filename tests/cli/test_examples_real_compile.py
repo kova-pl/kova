@@ -24,9 +24,9 @@ class RealExampleTests(unittest.TestCase):
         cls.env = os.environ.copy()
         std_dir = Path(cls.env.get("KOVA_STD_DIR", ROOT / "std")).resolve()
         cls.env["KOVA_STD_DIR"] = str(std_dir)
-        if std_dir == ROOT / "std":
+        if "KEEL_INSTALLED_ROOT" not in cls.env:
             # The installed compiler checks private std imports against its distribution root.
-            cls.env["KEEL_INSTALLED_ROOT"] = str(ROOT)
+            cls.env["KEEL_INSTALLED_ROOT"] = str(std_dir.parent)
         cls.env["KEEL_NO_CACHE"] = "1"
         cls.env.pop("KEEL_COMPLETE", None)
 
@@ -69,7 +69,7 @@ class RealExampleTests(unittest.TestCase):
             timeout=10,
         )
         self.assertEqual(run.returncode, 0, run.stderr.decode("utf-8", errors="replace"))
-        self.assertEqual(run.stdout, expected)
+        self.assertEqual(run.stdout.replace(b"\r\n", b"\n"), expected)
 
     def test_json_cli(self):
         binary = self.build_example("json_cli")
