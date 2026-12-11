@@ -3,9 +3,13 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
+
+
+ROOT = Path(__file__).resolve().parents[2]
 
 
 class StdPackageProvenanceTests(unittest.TestCase):
@@ -69,6 +73,68 @@ class StdPackageProvenanceTests(unittest.TestCase):
                 capture_output=True, text=True, timeout=90,
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_distribution_derived_module_keeps_private_field_access(self):
+        compiler = Path(os.environ["KOVA_BIN"]).resolve()
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            distribution = workspace / "distribution"
+            std = distribution / "std"
+            # Debug lowering uses the bundled formatter; stage it as part of the
+            # distribution so every loaded module has trusted provenance.
+            for relative in ("fmt/fmt.kova", "internal/rt/rt.kova"):
+                target = std / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(ROOT / "std" / relative, target)
+            example = std / "example" / "example.kova"
+            example.parent.mkdir(parents=True)
+            example.write_text(
+                "package std.example\n\n"
+                "@derive(Debug)\n"
+                "pub struct Record {\n"
+                "    secret: i64\n"
+                "}\n\n"
+                "pub fn sample() -> Record { return Record { secret: 7 } }\n",
+                encoding="utf-8")
+            environment = {
+                **os.environ,
+                "KEEL_INSTALLED_ROOT": str(distribution),
+                "KEEL_SOURCE_ROOT": str(distribution),
+                "KOVA_STD_DIR": str(std),
+                "KEEL_STD_DIR": str(std),
+                "KEEL_NO_CACHE": "1",
+                "KEEL_GLOBAL_CACHE_DIR": str(workspace / "cache"),
+            }
+
+            consumer = workspace / "consumer.kova"
+            consumer.write_text(
+                "import std.example.{Record, sample}\n"
+                "fn main() -> i64 {\n"
+                "    let record = sample()\n"
+                "    let _ = record.debug_str()\n"
+                "    return 0\n"
+                "}\n", encoding="utf-8")
+            result = subprocess.run(
+                [compiler, "check", "--format=agent", consumer], cwd=workspace,
+                env=environment, capture_output=True, text=True, timeout=90,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+            spoof = workspace / "spoof.kova"
+            spoof.write_text(
+                "package std.example\n"
+                "import std.example.{Record}\n"
+                "fn probe(value: Record) -> i64 { return value.secret }\n",
+                encoding="utf-8")
+            result = subprocess.run(
+                [compiler, "check", "--format=agent", spoof], cwd=workspace,
+                env=environment, capture_output=True, text=True, timeout=90,
+            )
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            records = [json.loads(line) for line in result.stdout.splitlines()]
+            errors = [item for item in records if item.get("code") == "E0212"]
+            self.assertTrue(errors, records)
+            self.assertIn("secret", errors[0]["msg"])
 
 
 if __name__ == "__main__":
