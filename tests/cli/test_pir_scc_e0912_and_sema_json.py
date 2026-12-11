@@ -107,11 +107,13 @@ RET (int 0)
 ENDIF
 RET (call first (bin - (var depth) (int 1)))
 ENDFN
+ATTR fn second no_suspend
 """
 
 PIR_DRIVER = """package verify_pir_scc
 
 import stage1.llvm_kir_parse.{lkp_parse_kir, lkp_free_module}
+import stage1.pir.kpir_codec.{kpir_decode, kpir_encode}
 import stage1.pir.lkp_to_pir.{
     LKP_PIR_BLOCK_REF, LKP_PIR_EXPR_REF, LKP_PIR_INTRINSIC, LKP_PIR_TYPE_BASE, LKP_PIR_TYPE_REF, PirVerification,
     lkp_pir_verify, lkp_to_pir_lowered,
@@ -219,6 +221,20 @@ fn main() -> i64 {
     let verified = lkp_pir_verify(parsed, pir, views, Some(contracts)) catch { return 7 }
     match verified { PirVerification.Published => {}, _ => { return 8 }, }
     assert(pir.is_publishable())
+    let encoded = kpir_encode(pir) catch { return 10 }
+    defer encoded.destroy()
+    let decoded = kpir_decode(encoded) catch { return 11 }
+    defer decoded.destroy()
+    let _restore = contracts.set(0, PirEffectContract { symbol: "first", forbidden: PIR_EFFECT_ALLOC })
+    let roundtrip = lkp_pir_verify(parsed, decoded, views, Some(contracts)) catch { return 12 }
+    match roundtrip {
+        PirVerification.Effect(issue) => {
+            assert(issue.symbol == "first")
+            assert(issue.effects == PIR_EFFECT_ALLOC) // E0219
+        },
+        _ => { return 13 },
+    }
+    assert(!decoded.is_publishable())
     let typed = fs.read_to_string("typed.kir", 2097152) catch { return 9 }
     assert(typed_forms(typed))
     return 0
@@ -259,7 +275,7 @@ class PirSccAndTooling(CompilerTest):
         allocation = self.source("pir-allocation.kova", PIR_ONLY_ALLOC_SOURCE)
         self.assertIn("effect contract violated in", self.check_failure(allocation, "E0219"))
 
-    def test_effect_masks_and_publication_cover_the_entire_component(self):
+    def test_effect_masks_and_no_alloc_violation_survive_kpir_roundtrip(self):
         source = self.source("typed.kova", TYPED_SOURCE)
         kir = self.directory / "typed.kir"
         self.command(self.compiler, "emit-header", source, "-o", self.directory / "typed.h", f"--emit-kir={kir}")
