@@ -19,8 +19,8 @@ import rt.io.in_flight_op.{
     in_flight_status_code, init_in_flight_op_table,
 }
 import rt.io.reactor.{
-    empty_ready_event, linux_reactor_notify_wakeup, linux_reactor_open_x64, make_ready_batch_4,
-    make_ready_event,
+    empty_ready_event, linux_reactor_close, linux_reactor_notify_wakeup, linux_reactor_open_x64,
+    linux_reactor_poll_x64, make_ready_batch_4, make_ready_event,
 }
 import rt.io.token_table.{
     bind_io_waiter, init_io_token_table, io_interest_readable, io_interest_writable, pack_io_token,
@@ -36,6 +36,7 @@ import rt.obs.ledger.{can_reclaim_canceled_region, init_owner_ledger, refresh_ex
 import rt.sched.chase_lev.{deque_pop_bottom, deque_push_bottom, init_chase_lev_deque_8}
 import rt.sched.timer_wheel.{init_timer_wheel_4, wheel_register_timer}
 import rt.sched.worker.{init_worker_park_state, worker_commit_park, worker_prepare_park}
+import rt.sys.reactor_posix.{epoll_edge_read_events, pack_epoll_x64_event}
 import std.sys.foreign_lease.{ForeignMemoryLedger}
 
 @no_alloc
@@ -322,4 +323,30 @@ fn test_kov_743_linux_reactor_handle_guards() {
         verify_linux_reactor_handle_guards(),
         "Linux epoll + eventfd2 reactor defensive EINVAL guards failed",
     )
+}
+
+@cfg(target_os: "linux", target_arch: "x86_64")
+@test("KOV-1427 eventfd registers the packed epoll mask and wake token")
+fn test_linux_reactor_wake_event() {
+    let mut scratch = [0 as u32, 0 as u32, 0 as u32]
+    let scratch_addr = builtin.addr(scratch.as_mut_ptr())
+    let handles = linux_reactor_open_x64(scratch_addr)
+    assert_eq(handles.errno, 0)
+    defer { let _ = linux_reactor_close(handles) }
+
+    let sentinel = reactor_wakeup_sentinel_token()
+    let expected = pack_epoll_x64_event(epoll_edge_read_events(false), sentinel)
+    assert_eq(scratch[0], expected.events)
+    assert_eq(scratch[1], expected.data_lo)
+    assert_eq(scratch[2], expected.data_hi)
+
+    let mut ready = [0 as u32, 0 as u32, 0 as u32]
+    let ready_addr = builtin.addr(ready.as_mut_ptr())
+    assert_eq(linux_reactor_poll_x64(handles.epfd, ready_addr, 1, 0).value, 0)
+    let mut increment = [1 as u64]
+    assert_eq(linux_reactor_notify_wakeup(handles.wake_eventfd, builtin.addr(increment.as_mut_ptr())).value, 8)
+    assert_eq(linux_reactor_poll_x64(handles.epfd, ready_addr, 1, 100).value, 1)
+    assert_eq(ready[0], 1 as u32)
+    assert_eq(ready[1], expected.data_lo)
+    assert_eq(ready[2], expected.data_hi)
 }
