@@ -64,28 +64,6 @@ KEEL_SYNC_COFF_FALLBACK(keel_wait_queue_push)
 #undef KEEL_SYNC_COFF_FALLBACK
 #endif
 
-static void kova_wait_queue_unlink_head(keel_wait_queue_t* queue, keel_wait_node_t* head) {
-    queue->head = head->next;
-    if (queue->tail == head) queue->tail = NULL;
-    head->next = NULL;
-    queue->count--;
-}
-
-bool keel_wait_queue_wake_one(keel_wait_queue_t* q) {
-    keel_wait_node_t* n = q->head;
-    if (!n) return false;
-    kova_wait_queue_unlink_head(q, n);
-    n->woken = true;
-    if (n->waker.wake_fn) n->waker.wake_fn(n->waker.carrier_ctx);
-    return true;
-}
-
-size_t keel_wait_queue_wake_all(keel_wait_queue_t* q) {
-    size_t woken = 0;
-    while (keel_wait_queue_wake_one(q)) woken++;
-    return woken;
-}
-
 static keel_os_mutex_t cancel_gate;
 static keel_os_cond_t cancel_drained;
 static keel_cancel_subscription_t* subscriptions;
@@ -939,7 +917,7 @@ void keel_sync_resource_publish_one(sync_source_t* source, const void* owner,
     keel_wait_queue_t legacy = {0};
     if (waiters->head) {
         keel_wait_node_t* first = waiters->head;
-        kova_wait_queue_unlink_head(waiters, first);
+        keel_wait_queue_remove(waiters, first);
         keel_wait_queue_push(&legacy, first);
     }
     sync_pump_unlock(source, owner);
