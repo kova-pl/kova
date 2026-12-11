@@ -7,7 +7,7 @@ package direct_x86_64
 
 import x86_64_enc
 import layout_abi
-import stage1.llvm_kir_parse.{LkpFunc, LkpModule}
+import stage1.llvm_kir_parse.{LkpField, LkpFunc, LkpModule}
 import stage1.opt.elf64_direct_writer.{ElfRelocation, binary_buffer, binary_patch_le}
 import std.bytes.{ByteBuffer}
 import std.collections.{HashMap, Vec}
@@ -202,11 +202,22 @@ pub fn dx_spill_parameters(
     frame: DxFrame,
     f: LkpFunc,
 ) -> Result[void, String] {
+    return dx_spill_signature_params(module, enc, frame, f.signature.result, f.signature.params, f.borrow_mut_self)
+}
+
+pub fn dx_spill_signature_params(
+    module: LkpModule,
+    enc: X64Encoder,
+    frame: DxFrame,
+    result_type_id: i64,
+    params: Vec[LkpField],
+    borrow_mut_self: bool,
+) -> Result[void, String] {
     let mut gpr_idx: i64 = 0
     let mut xmm_idx: i64 = 0
     let mut incoming_stack_off: i64 = 16 // [rbp + 16] is first stack parameter
 
-    let ret_abi = try dx_classify_abi(module, f.signature.result)
+    let ret_abi = try dx_classify_abi(module, result_type_id)
     if ret_abi.eightbytes < 0 {
         // Hidden sret pointer arrives in RDI.
         x64_store_mem(enc, RDI, RBP, frame.ret_sret_slot, 8)
@@ -214,9 +225,9 @@ pub fn dx_spill_parameters(
     }
 
     let mut pi: i64 = 0
-    while pi < f.signature.params.len() {
-        let param = f.signature.params.index_get(pi)
-        if pi == 0 && f.borrow_mut_self {
+    while pi < params.len() {
+        let param = params.index_get(pi)
+        if pi == 0 && borrow_mut_self {
             // Borrowed mutable receiver arrives as an 8-byte pointer; copy pointee or bind pointer?
             // Wait: in KIR, inside a `borrow_mut_self` method, `self` has `param.type_id` (the struct value type),
             // OR does `borrow_mut_self` mutate `self` in-place through that pointer?

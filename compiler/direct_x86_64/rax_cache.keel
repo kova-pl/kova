@@ -1,0 +1,131 @@
+//! Intra-basic-block write-through RAX / XMM0 stack-slot register cache (KOV-1395 / M4).
+//! Keeps `[rbp - off]` stack memory strictly write-through so GDB/LLDB `DW_OP_fbreg`
+//! inspection and addressable places always observe up-to-date memory, while eliding
+//! redundant reloads of the most recently computed GPR (`RAX`) and FP (`XMM0`) slots.
+
+package direct_x86_64
+
+import x86_64_enc
+import layout_abi
+import stage1.llvm_kir_parse.{LkpModule}
+import std.collections.{Vec}
+
+pub struct DxRaxCache {
+    // Packed mutable state vector to avoid pass-by-value struct copy staleness:
+    // [0] = gpr_valid (0/1)
+    // [1] = gpr_rbp_off
+    // [2] = gpr_size
+    // [3] = gpr_signed (0/1)
+    // [4] = xmm_valid (0/1)
+    // [5] = xmm_rbp_off
+    // [6] = xmm_is_f64 (0/1)
+    // [7] = hits counter (telemetry / test verification)
+    pub state: Vec[i64],
+}
+
+pub fn dx_cache_new() -> DxRaxCache {
+    let st = Vec[i64].new()
+    let mut i: i64 = 0
+    while i < 8 {
+        st.push(0)
+        i += 1
+    }
+    return DxRaxCache { state: st }
+}
+
+pub fn dx_cache_destroy(cache: DxRaxCache) {
+    let st = cache.state
+    st.destroy()
+}
+
+pub fn dx_cache_invalidate_all(cache: DxRaxCache) {
+    let _g = cache.state.set(0, 0)
+    let _x = cache.state.set(4, 0)
+}
+
+pub fn dx_cache_invalidate_gpr(cache: DxRaxCache) {
+    let _g = cache.state.set(0, 0)
+}
+
+pub fn dx_cache_invalidate_xmm(cache: DxRaxCache) {
+    let _x = cache.state.set(4, 0)
+}
+
+pub fn dx_cache_invalidate_range(cache: DxRaxCache, rbp_off: i64, size: i64) {
+    if size <= 0 { return }
+    let w_start = rbp_off
+    let w_end = rbp_off + size
+    if cache.state.index_get(0) != 0 {
+        let g_start = cache.state.index_get(1)
+        let g_end = g_start + cache.state.index_get(2)
+        if w_start < g_end && g_start < w_end {
+            let _g = cache.state.set(0, 0)
+        }
+    }
+    if cache.state.index_get(4) != 0 {
+        let x_start = cache.state.index_get(5)
+        let x_end = x_start + (if cache.state.index_get(6) != 0 { 8 } else { 4 })
+        if w_start < x_end && x_start < w_end {
+            let _x = cache.state.set(4, 0)
+        }
+    }
+}
+
+pub fn dx_cache_hits(cache: DxRaxCache) -> i64 {
+    return cache.state.index_get(7)
+}
+
+pub fn dx_cache_record_gpr(cache: DxRaxCache, rbp_off: i64, size: i64, signed: bool) {
+    let _s0 = cache.state.set(0, 1)
+    let _s1 = cache.state.set(1, rbp_off)
+    let _s2 = cache.state.set(2, size)
+    let _s3 = cache.state.set(3, if signed { 1 } else { 0 })
+}
+
+pub fn dx_cache_record_xmm(cache: DxRaxCache, rbp_off: i64, is_f64: bool) {
+    let _s4 = cache.state.set(4, 1)
+    let _s5 = cache.state.set(5, rbp_off)
+    let _s6 = cache.state.set(6, if is_f64 { 1 } else { 0 })
+}
+
+pub fn dx_cache_try_load_gpr(
+    cache: DxRaxCache,
+    enc: X64Encoder,
+    rbp_off: i64,
+    size: i64,
+    signed: bool,
+    dst: i64,
+) -> bool {
+    let want_s = if signed { 1 } else { 0 }
+    if cache.state.index_get(0) != 0 &&
+        cache.state.index_get(1) == rbp_off &&
+        cache.state.index_get(2) == size &&
+        (size == 8 || cache.state.index_get(3) == want_s) {
+        let _h = cache.state.set(7, cache.state.index_get(7) + 1)
+        if dst != RAX {
+            x64_mov_rr64(enc, dst, RAX)
+        }
+        return true
+    }
+    return false
+}
+
+pub fn dx_cache_try_load_xmm(
+    cache: DxRaxCache,
+    enc: X64Encoder,
+    rbp_off: i64,
+    is_f64: bool,
+    dst_xmm: i64,
+) -> bool {
+    let want_f64 = if is_f64 { 1 } else { 0 }
+    if cache.state.index_get(4) != 0 &&
+        cache.state.index_get(5) == rbp_off &&
+        cache.state.index_get(6) == want_f64 {
+        let _h = cache.state.set(7, cache.state.index_get(7) + 1)
+        if dst_xmm != XMM0 {
+            x64_mov_xmm_rr(enc, is_f64, dst_xmm, XMM0)
+        }
+        return true
+    }
+    return false
+}
