@@ -6,7 +6,7 @@ import std.bytes.{Bytes}
 import std.text.{byte_at, byte_len, byte_slice, starts_with, find_byte_offset, to_lower, contains}
 import std.fmt.{fmt_i64, fmt_u64}
 import std.crypto.{blake3_hex}
-import std.internal.rt.{keel_buf_new, keel_buf_free, keel_buf_push_byte, keel_buf_push_str, keel_buf_as_str}
+import std.internal.rt.{keel_buf_new, keel_buf_free, keel_buf_push_byte, keel_buf_push_str, keel_buf_as_str, keel_str_slice_cstr}
 import compile_baseline.r2_release_nonlto_cache.{r2_persistent_object_key}
 import compile_baseline.cgu_partition.{r20_assign_hash_bucket}
 import opt.target_layout.{layout_target, llvm_scalar_layout}
@@ -14,7 +14,7 @@ import opt.coro_cgu_unlock.{CoroSpawnEdge, coro_body_affinity, coro_cgu_bucket}
 import llvm_kir_types
 
 fn lkp_cursor(line: LkpLine) -> LkpCursor {
-    let position = Vec[i64].new()
+    let position = Vec[i64].with_capacity(1)
     position.push(0)
     return LkpCursor { line: line, position: position }
 }
@@ -55,7 +55,7 @@ fn lkp_word(c: LkpCursor, extra: String) -> Result[String, String] {
     }
     if start == at { return Err(lkp_error(c, "expected an operand")) }
     let _set = c.position.set(0, at)
-    return Ok(byte_slice(c.line.text, start, at))
+    return Ok(unsafe { keel_str_slice_cstr(c.line.text, start, at) })
 }
 
 fn lkp_quoted(c: LkpCursor, comment: bool) -> Result[String, String] {
@@ -340,7 +340,9 @@ fn lkp_new_parser(module: LkpModule, legacy: bool, lines: Vec[LkpLine]) -> LkpPa
         primitives: HashMap[String, i64].new(), semantic_count: Vec[i64].new(),
         traits: HashMap[String, i64].new(), functions: HashMap[String, i64].new(),
         runtime: HashMap[String, LkpSignature].new(), aliases: HashMap[String, u64].new(),
-        contexts: HashMap[u64, i64].new(), comments: Vec[LkpLocation].new(), cgu_sources: HashMap[i64, LkpCguOrigin].new(),
+        contexts: HashMap[u64, i64].new(),
+        comments: Vec[LkpLocation].try_owned_with_capacity(0) ?? Vec[LkpLocation].new(),
+        cgu_sources: HashMap[i64, LkpCguOrigin].new(),
         source_cursor: Vec[i64].new(), binding_counter: Vec[i64].new(), cleanup_compat: Vec[bool].new(),
         assignments: Vec[String].new(),
     }
@@ -538,7 +540,7 @@ fn lkp_scan_line(p: LkpParser, line: String, number: i64) {
     while first < stop && lkp_space(byte_at(line, first)) { first += 1 }
     if first == stop { return }
     if byte_at(line, first) == 59 {
-        let c = lkp_cursor(LkpLine { text: byte_slice(line, first + 1, stop), number: number })
+        let c = lkp_cursor(LkpLine { text: unsafe { keel_str_slice_cstr(line, first + 1, stop) }, number: number })
         match lkp_record_comment(p, c) { Ok(_) => {}, Err(_) => {}, }
         c.position.destroy()
     } else {
@@ -853,8 +855,14 @@ fn lkp_location(p: LkpParser, scope: LkpScope, number: i64) -> LkpLocation {
 
 fn lkp_node(p: LkpParser, c: LkpCursor, scope: LkpScope, opcode: String) -> i64 {
     let id = p.module.instructions.len()
+    // Most expression nodes have a fixed operand count. Reserve it directly
+    // so the arena does not keep eight slots for every variable and literal.
+    let capacity = if opcode == "bin" { 3 }
+        else if opcode == "un" || opcode == "field" { 2 }
+        else if opcode == "var" || opcode == "str" || opcode == "int" || opcode == "bool" || opcode == "float" { 1 }
+        else { 0 }
     p.module.instructions.push(LkpInst {
-        opcode: opcode, operands: Vec[LkpOperand].new(),
+        opcode: opcode, operands: Vec[LkpOperand].with_capacity(capacity),
         location: lkp_location(p, scope, c.line.number), cleanups: Vec[i64].new(),
     })
     return id

@@ -8,7 +8,7 @@ import std.http.{HttpClient, HttpClientConn, HttpErr, HttpMiddleware, HttpReques
     parse_http_request}
 import std.json.{JsonBuilder, JsonCursor, JsonDecodeErr}
 import std.net.{http_format_get}
-import sql.{SqlDb, SqlErr, SqlRuntimeErr, sql_build_select_eq_i64}
+import sql.{SqlDb, SqlErr, sql_build_select_eq_i64}
 import std.sync.{Channel}
 import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
 import std.text.{contains}
@@ -108,7 +108,7 @@ fn check_http_client_headers() -> Result[void, HttpErr] {
     let response = try client.request_with_headers("POST", "/echo?mode=live",
         "X-Trace: trace-7\r\n", "application/json", "{\"name\":\"keel\"}")
     require("custom-header response", response.status == 201 && (response.body_text() catch { "" }) == "{\"echo\":true}")
-    assert_eq(scope.join(), 0)
+    assert(scope.join().is_ok())
     return Ok(void)
 }
 
@@ -146,21 +146,19 @@ fn check_http_urls() -> Result[void, HttpErr] {
     require("get_url response", get.status == 200 && (get.body_text() catch { "" }) == "url-get")
     let post = try HttpClient.post_url(base + "/echo", "text/plain", "url-body")
     require("post_url response", post.status == 200 && (post.body_text() catch { "" }) == "url-post")
-    assert_eq(scope.join(), 0)
+    assert(scope.join().is_ok())
     return Ok(void)
 }
 
 fn check_sql() -> Result[void, SqlErr] {
-    let db = SqlDb.open_memory() catch error { return Err(SqlErr.from(error)) }
+    let db = try SqlDb.open_memory()
     defer db.close()
-    db.exec("CREATE TABLE items (id INT, active BOOL)") catch error { return Err(SqlErr.from(error)) }
-    let insert = db.prepare("INSERT INTO items (id, active) VALUES ($1, $2)") catch error {
-        return Err(SqlErr.from(error))
-    }
+    try db.exec("CREATE TABLE items (id INT, active BOOL)")
+    let insert = try db.prepare("INSERT INTO items (id, active) VALUES ($1, $2)")
     defer insert.finalize()
-    insert.bind_i64(1, 7) catch error { return Err(SqlErr.from(error)) }
-    insert.bind_bool(2, true) catch error { return Err(SqlErr.from(error)) }
-    assert_eq(insert.exec() catch error { return Err(SqlErr.from(error)) }, 1)
+    try insert.bind_i64(1, 7)
+    try insert.bind_bool(2, true)
+    assert_eq(try insert.exec(), 1)
     let value = try db.query_i64("SELECT id FROM items WHERE id = 7")
     require("unified SQL try", value == Some(7))
     let active = try db.query_i64("SELECT active FROM items WHERE id = 7")
@@ -169,11 +167,7 @@ fn check_sql() -> Result[void, SqlErr] {
         return Err(SqlErr.InvalidIdentifier)
     }
     require("select builder", text == "SELECT id FROM users WHERE name = 42")
-    let mapped = SqlErr.from(SqlRuntimeErr { message: "mapped" })
-    require("SqlErr.from", match mapped {
-        SqlErr.Runtime(error) => error.message == "mapped",
-        _ => false,
-    })
+    require("SQL diagnostic message", SqlErr.Runtime("mapped").message() == "mapped")
     return Ok(void)
 }
 

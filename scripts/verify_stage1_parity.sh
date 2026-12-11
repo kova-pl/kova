@@ -976,7 +976,7 @@ verify_stage1_v02() {
     verify_stage1_v02_case run lang2_derive_macros.kova
     verify_stage1_v02_case check v02_neg_derive_display_trait.kova E0827
     verify_stage1_v02_case check v02_neg_derive_json_field.kova E0827
-    verify_stage1_v02_case check v02_neg_derive_generic.kova E0827
+    verify_stage1_v02_case check v02_neg_derive_generic_bound.kova E0724
     verify_stage1_v02_case run wa55_pos_comptime_bitwise.kova
     verify_stage1_v02_case check wa55_neg_comptime_shift_width.kova E0813
     verify_stage1_v02_case check wa55_neg_comptime_shift_negative.kova E0813

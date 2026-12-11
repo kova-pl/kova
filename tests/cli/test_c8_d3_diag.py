@@ -115,7 +115,7 @@ fn leak(input: ref Payload) -> ref Child {{ return {expression} }}
 
 
 def test_capsule_moves(kova):
-    prefix = "import std.bytes.verified_frame.{ExternalBufferCapsule}\n"
+    prefix = "import std.sys.verified_frame.{ExternalBufferCapsule}\n"
     lost = kova.source("lost_capsule.kova", prefix + """
 fn lose(move cap: ExternalBufferCapsule) {}
 """)

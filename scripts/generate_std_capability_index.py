@@ -21,7 +21,7 @@ DECLARATION = re.compile(
     r"|impl\b)|[{}]"
 )
 IMPL_NAME = re.compile(r"impl\s*(?:\[[^\]]*\]\s*)?([A-Za-z_]\w*)")
-INTERNAL_ATTRIBUTE = re.compile(r"@internal\b(?:\s*@\w+(?:\([^\n]*\))?)*\s*$")
+HIDDEN_ATTRIBUTE = re.compile(r"(?:@internal\b|@doc\(\s*hidden\s*\))(?:\s*@\w+(?:\([^\n]*\))?)*\s*$")
 
 
 def signature_end(masked, declaration, kind):
@@ -62,10 +62,10 @@ def public_signatures(source, masked):
         elif match[1] and (not scope or (len(scope) == 1 and scope[0] and match[1] == "fn")):
             end = signature_end(masked, match, match[1])
             offset = end
-            if INTERNAL_ATTRIBUTE.search(masked[max(0, match.start() - 256):match.start()]):
+            if HIDDEN_ATTRIBUTE.search(masked[max(0, match.start() - 256):match.start()]):
                 continue
             signature = " ".join(source[match.start():end].split())
-            if PRIVATE_NAMESPACE.search(signature) or not signature:
+            if PRIVATE_NAMESPACE.search(signature) or re.search(r'\bextern\s+"[cC]"', signature) or not signature:
                 continue
             if scope:
                 signature = f"{scope[0]}.{signature.removeprefix('pub fn ')}"

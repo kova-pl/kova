@@ -3,6 +3,7 @@
 #include "keel/runtime/rt_host_os.h"
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_types.h"
+#include "rt_mem_handle.h"
 
 #if !defined(KEEL_WASM_MINIMAL)
 #include "keel/runtime/rt_test.h"
@@ -541,7 +542,6 @@ static _Atomic(keel_chunk_mgr_t*) g_virtual_root_arena;
  * pointers stay untagged. Descriptors live in a reusable table: destroying one
  * returns its slot to the free list, so repeated `with (mem: custom)` scopes
  * use O(1) control-plane memory and a stale handle cannot alias a newer scope. */
-#define KEEL_CUSTOM_MEM_TAG ((uintptr_t)1)
 #define KEEL_CUSTOM_MEM_SLOTS 1024
 #define KEEL_CUSTOM_MEM_INDEX_BITS 10
 #define KEEL_CUSTOM_MEM_INDEX_MASK ((uintptr_t)(KEEL_CUSTOM_MEM_SLOTS - 1))
@@ -569,10 +569,6 @@ static void lock_custom_mem(void) {
 
 static void unlock_custom_mem(void) {
     atomic_flag_clear_explicit(&g_custom_mem_gate, memory_order_release);
-}
-
-static bool handle_is_custom(const void* handle) {
-    return ((uintptr_t)handle & KEEL_CUSTOM_MEM_TAG) != 0;
 }
 
 static bool custom_mem_parts(const void* handle, size_t* index_out, uint64_t* generation_out) {
@@ -875,7 +871,7 @@ void* keel_arena_create(int64_t capacity) {
 }
 
 void keel_arena_destroy(void* mgr) {
-    if (handle_is_custom(mgr)) {
+    if (keel_mem_handle_is_custom(mgr)) {
         keel_custom_mem_mgr_destroy((int64_t)(uintptr_t)mgr);
         return;
     }
@@ -883,12 +879,12 @@ void keel_arena_destroy(void* mgr) {
 }
 
 int64_t keel_arena_used(void* mgr) {
-    if (handle_is_custom(mgr)) return keel_custom_mem_mgr_used((int64_t)(uintptr_t)mgr);
+    if (keel_mem_handle_is_custom(mgr)) return keel_custom_mem_mgr_used((int64_t)(uintptr_t)mgr);
     return keel_chunk_mgr_stats(mgr).used_bytes;
 }
 
 int64_t keel_arena_live(void* mgr) {
-    if (handle_is_custom(mgr)) return 0;
+    if (keel_mem_handle_is_custom(mgr)) return 0;
     return keel_chunk_mgr_stats(mgr).live_objects;
 }
 
@@ -915,7 +911,7 @@ void keel_mem_pop(void) {
 void* keel_arena_alloc(void* mgr, int64_t size) {
     void* target = mgr ? mgr : keel_mem_current();
     if (size <= 0) size = 8;
-    if (handle_is_custom(target)) {
+    if (keel_mem_handle_is_custom(target)) {
         keel_custom_mem_mgr_t* custom = custom_mem_mgr(target);
         if (!custom) keel_trap("invalid custom MemManager handle");
         void* ptr = custom_mem_alloc(custom, size);
@@ -939,7 +935,7 @@ void* keel_mem_scoped_alloc(void* arena, size_t size, size_t align) {
     if ((align & (align - 1)) != 0) {
         keel_trap("invalid scoped allocation alignment");
     }
-    if (handle_is_custom(arena)) {
+    if (keel_mem_handle_is_custom(arena)) {
         keel_custom_mem_mgr_t* custom = custom_mem_mgr(arena);
         if (!custom) keel_trap("invalid custom MemManager handle");
         return custom_mem_alloc_aligned(custom, size == 0 ? 8 : (int64_t)size,
@@ -961,7 +957,7 @@ char* keel_rt_alloc_cstr(size_t len) {
     if (len == SIZE_MAX) return NULL;
     void* arena = keel_mem_scoped_arena();
     if (!arena) return malloc(len + 1);
-    if (handle_is_custom(arena)) {
+    if (keel_mem_handle_is_custom(arena)) {
         keel_custom_mem_mgr_t* custom = custom_mem_mgr(arena);
         if (!custom) keel_trap("invalid custom MemManager handle");
         return custom_mem_alloc(custom, (int64_t)(len + 1));

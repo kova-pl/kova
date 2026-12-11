@@ -4,8 +4,10 @@ import driver_cli
 import host_platform
 import driver_check
 import runtime_abi
-import std.collections.{Vec}
+import std.bytes.{Bytes}
+import std.collections.{HashMap, HashSet, Vec}
 import std.json.{JsonCursor, JsonDecodeErr, JsonBuilder}
+import std.mem.{ArenaMgr}
 import std.text.{starts_with, byte_slice, byte_len, trim, contains, to_lower}
 
 extern "C" fn keel_fs_os_read_string(fs: i64, path: String, max_bytes: i64) -> String
@@ -190,7 +192,7 @@ fn driver_push_finding(items: Vec[DriverToolDiagnostic], item: DriverToolDiagnos
 fn driver_read_findings(snapshot: String, path: String, items: Vec[DriverToolDiagnostic]) -> Result[void, JsonDecodeErr] {
     let cursor = JsonCursor.create(snapshot); try cursor.expect_object_start(); let mut found = false
     while true { let Some(field) = (try cursor.next_object_field()) else { break }
-        if field == "diagnostics" || field == "lints" || field == "large_value_lints" {
+        if field == "diagnostics" || field == "lints" || field == "large_value_lints" || field == "perf_lints" {
             found = true; try cursor.expect_array_start()
             while try cursor.next_array_elem() { let item = try driver_read_finding(cursor, path)
                 // The semantic engine already provides the rules and fix data.
@@ -232,6 +234,7 @@ pub fn driver_lint_paths(inputs: Vec[String], deny_warnings: bool,
 // embedder can pass options without tying lint policy to process-global argv.
 pub struct DriverLintOptions {
     deny_warnings: bool = false, ai_hints: bool = false, strict_ai: bool = false,
+    perf_hints: bool = false,
     show_acked: bool = false, no_baseline: bool = false, baseline: String = "",
     ack: String = "", ack_all: bool = false, reason: String = "", reason_set: bool = false, update_baseline: bool = false,
     fix: bool = false,
@@ -242,7 +245,7 @@ pub struct DriverLintFinding {
     ack_status: String = "unacked", ack_reason: String = "", stale: bool = false,
 }
 pub struct DriverLintRun {
-    status: i64 = 0, files: Vec[String], analyzed: Vec[String], errors: Vec[DriverToolDiagnostic],
+    status: i64 = 0, files: Vec[String], analyzed: Vec[String], perf_analyzed: Vec[String], errors: Vec[DriverToolDiagnostic],
     warnings: Vec[DriverLintFinding], baseline_path: String = "", acked_count: i64 = 0, stale_baseline_count: i64 = 0, applied_fixes: i64 = 0,
 }
 pub struct DriverLintBaselineEntry {
@@ -254,7 +257,7 @@ struct DriverLintSymbol { name: String, kind: String, start: i64, open: i64, clo
 
 pub fn driver_lint_run_destroy(report: DriverLintRun) {
     let files = report.files; let analyzed = report.analyzed; let errors = report.errors; let warnings = report.warnings
-    files.destroy(); analyzed.destroy(); errors.destroy(); warnings.destroy()
+    files.destroy(); analyzed.destroy(); report.perf_analyzed.destroy(); errors.destroy(); warnings.destroy()
 }
 
 pub fn driver_lint_rule(code: String) -> String {
@@ -272,6 +275,10 @@ pub fn driver_lint_rule(code: String) -> String {
     if code == "W1208" { return "W_ALLOC_IN_NO_ALLOC" }
     if code == "W1209" { return "W_SUSPEND_IN_NO_SUSPEND" }
     return ""
+}
+
+fn driver_lint_perf_rule(rule: String) -> bool {
+    return rule == "W_PERF_LARGE_PARAM" || rule == "W_PERF_LARGE_RETURN" || rule == "W_PERF_LARGE_PTR_COPY"
 }
 
 fn driver_lint_space(c: i64) -> bool { return c == 32 || c == 9 || c == 10 || c == 13 || c == 11 || c == 12 }
@@ -424,7 +431,7 @@ fn driver_lint_array(object: String, name: String) -> Vec[String] {
 fn driver_lint_flag(object: String, name: String) -> bool { return driver_lint_field(object, name) == "true" }
 fn driver_lint_relative(path: String, root: String) -> String {
     if root != "" && starts_with(path, root + "/") { return str_slice(path, str_len(root) + 1, str_len(path)) }
-    let cwd = unsafe { keel_path_realpath(".") }
+    let cwd = hps_real(".")
     if starts_with(path, cwd + "/") { return str_slice(path, str_len(cwd) + 1, str_len(path)) }; return path
 }
 
@@ -441,13 +448,58 @@ fn driver_lint_io_name(text: String) -> bool {
         text == "request" || text == "response" || text == "connect" || text == "listen" || text == "accept" || text == "assert" || text == "assert_eq"
 }
 
+struct DriverLintSemanticDecl {
+    qualified: String = "",
+    pure: bool = false,
+    no_alloc: bool = false,
+}
+
+fn driver_lint_semantic_key(name: String, line: i64) -> String {
+    return i64_text(line) + ":" + name
+}
+
+fn driver_lint_index_declarations(snapshot: String, file: String, index: HashMap[String, DriverLintSemanticDecl]) {
+    let declarations = driver_lint_array(snapshot, "symbols"); defer declarations.destroy()
+    let directory = host_path_dirname(file)
+    for declaration in declarations {
+        if driver_lint_text(declaration, "kind") != "fn" ||
+            driver_graph_path(directory, driver_lint_text(declaration, "file")) != file { continue }
+        let key = driver_lint_semantic_key(driver_lint_text(declaration, "name"), driver_lint_number(declaration, "line"))
+        let mut facts = index.get(key) ?? DriverLintSemanticDecl {}
+        facts.qualified = driver_lint_text(declaration, "qualified_name")
+        let annotations = driver_lint_array(declaration, "effects")
+        for annotation in annotations {
+            facts.pure = facts.pure || annotation == "\"pure\""
+            facts.no_alloc = facts.no_alloc || annotation == "\"no_alloc\""
+        }
+        annotations.destroy()
+        let _old = index.insert(key, facts)
+    }
+}
+
+fn driver_lint_index_effects(snapshot: String, index: HashMap[String, String], nonleaf: HashSet[String]) {
+    let effects = driver_lint_array(snapshot, "inferred_effects"); defer effects.destroy()
+    for effect in effects {
+        let _old = index.insert(driver_lint_text(effect, "function"), effect)
+    }
+    let calls = driver_lint_array(snapshot, "call_graph"); defer calls.destroy()
+    for call in calls { let _call = nonleaf.insert(driver_lint_text(call, "caller")) }
+    let contexts = driver_lint_array(snapshot, "context_uses"); defer contexts.destroy()
+    for use_site in contexts { let _context = nonleaf.insert(driver_lint_text(use_site, "function")) }
+}
+
 fn driver_lint_progressive(snapshot: String, file: String, source: String, tokens: Vec[DriverLintToken],
     symbols: Vec[DriverLintSymbol], ai: bool, items: Vec[DriverToolDiagnostic]) {
     let semantic = driver_lint_number(snapshot, "schema_version") >= 2 || driver_lint_field(snapshot, "inferred_effects") != ""
-    let effects = driver_lint_array(snapshot, "inferred_effects"); defer effects.destroy()
-    let declarations = driver_lint_array(snapshot, "symbols"); defer declarations.destroy()
-    let calls = driver_lint_array(snapshot, "call_graph"); defer calls.destroy()
-    let contexts = driver_lint_array(snapshot, "context_uses"); defer contexts.destroy()
+    let body_facts = semantic && driver_lint_flag(snapshot, "body_facts_available")
+    let declarations = HashMap[String, DriverLintSemanticDecl].new()
+    let effects = HashMap[String, String].new()
+    let nonleaf = HashSet[String].create()
+    defer { declarations.destroy(); effects.destroy(); nonleaf.destroy() }
+    if semantic {
+        driver_lint_index_declarations(snapshot, file, declarations)
+        if body_facts { driver_lint_index_effects(snapshot, effects, nonleaf) }
+    }
     for i in 0..tokens.len() {
         if driver_lint_tok(tokens, i) != "@" || driver_lint_tok(tokens, i + 1) != "allow" ||
             driver_lint_tok(tokens, i + 2) != "(" { continue }
@@ -495,18 +547,13 @@ fn driver_lint_progressive(snapshot: String, file: String, source: String, token
         let mut pure = driver_lint_has(tokens, symbol.prefix, symbol.start, "pure")
         let mut no_alloc = driver_lint_has(tokens, symbol.prefix, symbol.start, "no_alloc")
         let no_suspend = driver_lint_has(tokens, symbol.prefix, symbol.start, "no_suspend")
-        let mut inferred = ""; let mut qualified = ""
         if semantic {
-            for declaration in declarations {
-                if driver_lint_text(declaration, "kind") == "fn" && driver_lint_text(declaration, "name") == symbol.name &&
-                    driver_lint_number(declaration, "line") == token.line && driver_graph_path(host_path_dirname(file), driver_lint_text(declaration, "file")) == file {
-                    qualified = driver_lint_text(declaration, "qualified_name")
-                    let annotations = driver_lint_array(declaration, "effects")
-                    for annotation in annotations { if annotation == "\"pure\"" { pure = true }; if annotation == "\"no_alloc\"" { no_alloc = true } }; annotations.destroy()
-                }
-            }
-            for effect in effects { if qualified != "" && driver_lint_text(effect, "function") == qualified { inferred = effect } }
-            if inferred != "" && driver_lint_flag(snapshot, "body_facts_available") {
+            let facts = declarations.get(driver_lint_semantic_key(symbol.name, token.line)) ?? DriverLintSemanticDecl {}
+            pure = pure || facts.pure
+            no_alloc = no_alloc || facts.no_alloc
+            let qualified = facts.qualified
+            let inferred = if qualified == "" { "" } else { effects.get(qualified) ?? "" }
+            if inferred != "" {
                 let sites = driver_lint_array(inferred, "allocations")
                 for site in sites { if driver_lint_flag(site, "in_loop") && !driver_lint_flag(site, "managed") {
                     let mut location = token; location.line = driver_lint_number(site, "line"); location.col = 1; location.offset = 0
@@ -523,9 +570,7 @@ fn driver_lint_progressive(snapshot: String, file: String, source: String, token
                         "`@no_suspend` body reaches a potentially suspending operation", token)
                 }
                 // Semantic effects replace source guesses for leaf purity.
-                leaf = !driver_lint_flag(inferred, "has_side_effects")
-                for call in calls { if driver_lint_text(call, "caller") == qualified { leaf = false } }
-                for use_site in contexts { if driver_lint_text(use_site, "function") == qualified { leaf = false } }
+                leaf = !driver_lint_flag(inferred, "has_side_effects") && !nonleaf.contains(qualified)
                 any_allocation = driver_lint_flag(inferred, "may_allocate")
             } else {
                 leaf = false
@@ -581,6 +626,12 @@ fn driver_lint_metadata(item: DriverToolDiagnostic, relative: String, symbol: St
     if item.code == "W1207" { finding.category = "tail_latency"; finding.ai_hint = item.message; finding.suggested_annotation = "ref" }
     if item.code == "W1208" { finding.category = "tail_latency"; finding.ai_hint = "Remove the allocation or move it outside the annotated function."; finding.suggested_annotation = "@no_alloc" }
     if item.code == "W1209" { finding.category = "tail_latency"; finding.ai_hint = "Move the suspending operation outside the annotated function."; finding.suggested_annotation = "@no_suspend" }
+    if driver_lint_perf_rule(item.rule) {
+        finding.category = "tail_latency"
+        finding.ai_hint = if item.rule == "W_PERF_LARGE_PARAM" { "Pass a ref or pass only the fields the callee needs." }
+            else if item.rule == "W_PERF_LARGE_RETURN" { "Write into caller-provided storage or return only the fields the caller needs." }
+            else { "Access only the needed fields in place, or move the whole-struct access outside the loop." }
+    }
     return finding
 }
 
@@ -684,9 +735,15 @@ fn driver_lint_apply_baseline(report: DriverLintRun, entries: Vec[DriverLintBase
 // Only successfully analyzed files participate in pruning. A partial run must
 // preserve confirmations for files it did not inspect, including failed targets.
 pub fn driver_lint_prune_baseline(entries: Vec[DriverLintBaselineEntry], warnings: Vec[DriverLintFinding], analyzed: Vec[String]) {
+    driver_lint_prune_active_baseline(entries, warnings, analyzed, analyzed)
+}
+
+fn driver_lint_prune_active_baseline(entries: Vec[DriverLintBaselineEntry], warnings: Vec[DriverLintFinding],
+    analyzed: Vec[String], perf_analyzed: Vec[String]) {
     let keep = Vec[DriverLintBaselineEntry].new(); defer keep.destroy()
     for entry in entries {
-        let mut current = driver_string_index(analyzed, entry.file) < 0
+        let coverage = if driver_lint_perf_rule(entry.rule) { perf_analyzed } else { analyzed }
+        let mut current = driver_string_index(coverage, entry.file) < 0
         for warning in warnings { if !warning.stale && warning.finding_id == entry.id { current = true } }
         if current { keep.push(entry) }
     }
@@ -702,7 +759,7 @@ fn driver_lint_usage_error(report: DriverLintRun, message: String) -> DriverLint
 // policies can be hidden from semantic annotation validation without disk I/O.
 pub fn driver_lint_run(inputs: Vec[String], options: DriverLintOptions, analyze: fn(String) -> Result[String, String]) -> DriverLintRun {
     if options.fix {
-        let report = DriverLintRun { files: Vec[String].new(), analyzed: Vec[String].new(),
+        let report = DriverLintRun { files: Vec[String].new(), analyzed: Vec[String].new(), perf_analyzed: Vec[String].new(),
             errors: Vec[DriverToolDiagnostic].new(), warnings: Vec[DriverLintFinding].new() }
         return driver_lint_usage_error(report, "--fix requires analysis of source overlays")
     }
@@ -713,7 +770,7 @@ pub fn driver_lint_run_overlay(inputs: Vec[String], options: DriverLintOptions,
     analyze: fn(String, String) -> Result[String, String]) -> DriverLintRun {
     let errors = Vec[DriverToolDiagnostic].new(); let requested = Vec[String].new(); defer requested.destroy()
     if inputs.is_empty() { requested.push(".") } else { for input in inputs { requested.push(input) } }
-    let mut report = DriverLintRun { files: Vec[String].new(), analyzed: Vec[String].new(), errors: errors, warnings: Vec[DriverLintFinding].new() }
+    let mut report = DriverLintRun { files: Vec[String].new(), analyzed: Vec[String].new(), perf_analyzed: Vec[String].new(), errors: errors, warnings: Vec[DriverLintFinding].new() }
     if (options.ack != "" || options.ack_all) && trim(options.reason) == "" {
         return driver_lint_usage_error(report, "--ack/--ack-all require a nonblank --reason")
     }
@@ -726,14 +783,17 @@ pub fn driver_lint_run_overlay(inputs: Vec[String], options: DriverLintOptions,
     if !errors.is_empty() { report.status = 2; return report }
     let root = driver_find_project_root(report.files.index_get(0))
     if !options.no_baseline {
-        report.baseline_path = if options.baseline != "" { driver_graph_path(unsafe { keel_path_realpath(".") }, options.baseline) }
+        report.baseline_path = if options.baseline != "" { driver_graph_path(hps_real("."), options.baseline) }
             else { (if root != "" { root } else { host_path_dirname(report.files.index_get(0)) }) + "/keel.baseline.json" }
     }
     let entries = if options.no_baseline { Vec[DriverLintBaselineEntry].new() }
         else { driver_lint_read_baseline(report.baseline_path) catch error { return driver_lint_usage_error(report, error) } }
     defer entries.destroy()
-    let originals = Vec[String].new()
-    defer originals.destroy()
+    let originals = Vec[Bytes].new()
+    defer {
+        for source in originals { source.destroy() }
+        originals.destroy()
+    }
     let mut pass = 0
     while true {
         driver_lint_gather(report, root, options, analyze, originals)
@@ -743,6 +803,8 @@ pub fn driver_lint_run_overlay(inputs: Vec[String], options: DriverLintOptions,
         report.applied_fixes += applied
         report.warnings.clear()
         report.analyzed.clear()
+        report.perf_analyzed.clear()
+        for source in originals { source.destroy() }
         originals.clear()
         pass += 1
     }
@@ -755,7 +817,7 @@ pub fn driver_lint_run_overlay(inputs: Vec[String], options: DriverLintOptions,
     }
     if !matched { return driver_lint_usage_error(report, "finding id `" + options.ack + "` does not match a current warning") }
     if options.update_baseline {
-        driver_lint_prune_baseline(entries, report.warnings, report.analyzed)
+        driver_lint_prune_active_baseline(entries, report.warnings, report.analyzed, report.perf_analyzed)
         if options.reason_set || options.reason != "" { for warning in report.warnings { if warning.ack_status == "unacked" { driver_lint_upsert(entries, warning, options.reason) } } }
     }
     if added || options.update_baseline || (options.ack_all && driver_lint_path_exists(report.baseline_path)) {
@@ -763,7 +825,8 @@ pub fn driver_lint_run_overlay(inputs: Vec[String], options: DriverLintOptions,
         report.acked_count = driver_lint_apply_baseline(report, entries)
     }
     for entry in entries {
-        if driver_string_index(report.analyzed, entry.file) < 0 { continue }
+        let coverage = if driver_lint_perf_rule(entry.rule) { report.perf_analyzed } else { report.analyzed }
+        if driver_string_index(coverage, entry.file) < 0 { continue }
         let mut current = false; for warning in report.warnings { if warning.finding_id == entry.id { current = true; break } }
         if current { continue }; report.stale_baseline_count += 1
         if options.show_acked || ai {
@@ -785,49 +848,69 @@ pub fn driver_lint_run_overlay(inputs: Vec[String], options: DriverLintOptions,
 }
 
 fn driver_lint_gather(report: DriverLintRun, root: String, options: DriverLintOptions,
-    analyze: fn(String, String) -> Result[String, String], originals: Vec[String]) {
+    analyze: fn(String, String) -> Result[String, String], originals: Vec[Bytes]) {
     let errors = report.errors
     let ai = options.ai_hints || options.strict_ai
     let seen = Vec[DriverToolDiagnostic].new(); defer seen.destroy()
     for path in report.files {
-        let source = driver_tool_read(path) catch error { errors.push(driver_tool_error(path, error)); continue }
-        if options.fix { originals.push(source) }
-        let tokens = driver_lint_tokens(source); defer tokens.destroy()
-        let symbols = driver_lint_symbols(tokens); defer symbols.destroy()
-        let snapshot = analyze(path, driver_lint_analysis_source(source)) catch error { errors.push(driver_tool_error(path, error)); continue }
-        let findings = Vec[DriverToolDiagnostic].new(); defer findings.destroy()
-        driver_collect_lint(snapshot, path, findings) catch error { errors.push(driver_tool_error(path, error)); continue }
-        let mut failed = false
-        for item in findings { if item.severity == "error" || starts_with(item.code, "E") { failed = true } }
-        driver_lint_progressive(snapshot, path, source, tokens, symbols, ai && !failed, findings)
-        if !failed {
-            driver_unique_push(report.analyzed, driver_lint_relative(path, root))
-            let snapshot_files = driver_lint_array(snapshot, "files")
-            for record in snapshot_files {
-                let reported = driver_lint_text(record, "path")
-                if reported == "" { continue }; let resolved = driver_graph_path(host_path_dirname(path), reported)
-                if resolved == path || (root != "" && starts_with(resolved, root + "/")) { driver_unique_push(report.analyzed, driver_lint_relative(resolved, root)) }
-            }; snapshot_files.destroy()
-        }
-        for item in findings {
-            if !ai && (item.code == "W0111" || item.code == "W1202" || item.code == "W1203" || item.code == "W1204") { continue }
-            let mut duplicate = false
-            for previous in seen { if driver_same_finding(previous, item) { duplicate = true; break } }
-            if duplicate { continue }; seen.push(item)
-            if item.severity == "error" || starts_with(item.code, "E") { driver_push_finding(errors, item); continue }
-            if item.file != path && (root == "" || !starts_with(item.file, root + "/")) { continue }
-            // Resolve metadata against the finding's file, including imports.
-            let own_source = if item.file == path { source } else { driver_tool_read(item.file) catch { "" } }
-            let own_tokens = if item.file == path { tokens } else { driver_lint_tokens(own_source) }
-            let own_symbols = if item.file == path { symbols } else { driver_lint_symbols(own_tokens) }
-            let mut name = ""; let mut width = 9223372036854775807
-            for symbol in own_symbols {
-                let first = driver_lint_token_line(own_tokens, symbol.start); let last = driver_lint_token_line(own_tokens, symbol.close)
-                if first <= item.line && last >= item.line && last - first < width { name = symbol.name; width = last - first }
+        let scratch = ArenaMgr.create(9223372036854775807)
+        defer scratch.destroy()
+        with (mem: scratch) {
+            let source = driver_tool_read(path) catch error { errors.push(scratch.evacuate(driver_tool_error(path, error))); continue }
+            if options.fix {
+                let original = Bytes.owned_from_str(source) catch {
+                    errors.push(scratch.evacuate(driver_tool_error(path, "cannot retain original source")))
+                    continue
+                }
+                originals.push(original)
             }
-            let finding = driver_lint_metadata(item, driver_lint_relative(item.file, root), name, own_source)
-            report.warnings.push(driver_lint_inline(finding, own_tokens, own_symbols))
-            if item.file != path { own_tokens.destroy(); own_symbols.destroy() }
+            let tokens = driver_lint_tokens(source); defer tokens.destroy()
+            let symbols = driver_lint_symbols(tokens); defer symbols.destroy()
+            let snapshot = analyze(path, driver_lint_analysis_source(source)) catch error { errors.push(scratch.evacuate(driver_tool_error(path, error))); continue }
+            let findings = Vec[DriverToolDiagnostic].new(); defer findings.destroy()
+            driver_collect_lint(snapshot, path, findings) catch error { errors.push(scratch.evacuate(driver_tool_error(path, error))); continue }
+            let mut failed = false
+            for item in findings { if item.severity == "error" || starts_with(item.code, "E") { failed = true } }
+            driver_lint_progressive(snapshot, path, source, tokens, symbols, ai && !failed, findings)
+            if !failed {
+                let relative = driver_lint_relative(path, root)
+                if driver_string_index(report.analyzed, relative) < 0 { report.analyzed.push(scratch.evacuate(relative)) }
+                if options.perf_hints && contains(snapshot, "\"perf_lints\":") && driver_string_index(report.perf_analyzed, relative) < 0 {
+                    report.perf_analyzed.push(scratch.evacuate(relative))
+                }
+                let snapshot_files = driver_lint_array(snapshot, "files")
+                for record in snapshot_files {
+                    let reported = driver_lint_text(record, "path")
+                    if reported == "" { continue }; let resolved = driver_graph_path(host_path_dirname(path), reported)
+                    if resolved == path || (root != "" && starts_with(resolved, root + "/")) {
+                        let relative = driver_lint_relative(resolved, root)
+                        if driver_string_index(report.analyzed, relative) < 0 { report.analyzed.push(scratch.evacuate(relative)) }
+                    }
+                }; snapshot_files.destroy()
+            }
+            for item in findings {
+                if driver_lint_perf_rule(item.rule) && (!options.perf_hints || failed) { continue }
+                if !ai && (item.code == "W0111" || item.code == "W1202" || item.code == "W1203" || item.code == "W1204") { continue }
+                let mut duplicate = false
+                for previous in seen { if driver_same_finding(previous, item) { duplicate = true; break } }
+                if duplicate { continue }
+                let retained = scratch.evacuate(item)
+                seen.push(retained)
+                if item.severity == "error" || starts_with(item.code, "E") { driver_push_finding(errors, retained); continue }
+                if item.file != path && (root == "" || !starts_with(item.file, root + "/")) { continue }
+                // Resolve metadata against the finding's file, including imports.
+                let own_source = if item.file == path { source } else { driver_tool_read(item.file) catch { "" } }
+                let own_tokens = if item.file == path { tokens } else { driver_lint_tokens(own_source) }
+                let own_symbols = if item.file == path { symbols } else { driver_lint_symbols(own_tokens) }
+                let mut name = ""; let mut width = 9223372036854775807
+                for symbol in own_symbols {
+                    let first = driver_lint_token_line(own_tokens, symbol.start); let last = driver_lint_token_line(own_tokens, symbol.close)
+                    if first <= item.line && last >= item.line && last - first < width { name = symbol.name; width = last - first }
+                }
+                let finding = driver_lint_metadata(item, driver_lint_relative(item.file, root), name, own_source)
+                report.warnings.push(scratch.evacuate(driver_lint_inline(finding, own_tokens, own_symbols)))
+                if item.file != path { own_tokens.destroy(); own_symbols.destroy() }
+            }
         }
     }
     errors.sort_by(|a: DriverToolDiagnostic, b: DriverToolDiagnostic| {
@@ -859,49 +942,54 @@ fn driver_lint_edits(report: DriverLintRun, path: String, length: i64) -> Vec[Dr
     return edits
 }
 
-fn driver_lint_apply_fixes(report: DriverLintRun, originals: Vec[String],
+fn driver_lint_apply_fixes(report: DriverLintRun, originals: Vec[Bytes],
     analyze: fn(String, String) -> Result[String, String]) -> i64 {
     let mut applied = 0
     for index in 0..report.files.len() {
-        let path = report.files.index_get(index)
-        let source = originals.index_get(index)
-        let length = str_len(source)
-        let edits = driver_lint_edits(report, path, length)
-        defer edits.destroy()
-        if edits.is_empty() { continue }
-        let mut offset = 0
-        let mut count = 0
-        let mut candidate = ""
-        let mut prior_start = -1
-        let mut prior_end = -1
-        let mut prior_replacement = ""
-        for edit in edits {
-            if edit.fix_start < offset || (edit.fix_start == prior_start &&
-                edit.fix_end == prior_end && edit.fix_replacement == prior_replacement) { continue }
-            candidate = candidate + str_slice(source, offset, edit.fix_start) + edit.fix_replacement
-            offset = edit.fix_end
-            prior_start = edit.fix_start
-            prior_end = edit.fix_end
-            prior_replacement = edit.fix_replacement
-            count += 1
+        let scratch = ArenaMgr.create(9223372036854775807)
+        defer scratch.destroy()
+        with (mem: scratch) {
+            let path = report.files.index_get(index)
+            let original = originals.index_get(index)
+            let length = original.len()
+            let edits = driver_lint_edits(report, path, length)
+            defer edits.destroy()
+            if edits.is_empty() { continue }
+            let source = original.to_str() catch { continue }
+            let mut offset = 0
+            let mut count = 0
+            let mut candidate = ""
+            let mut prior_start = -1
+            let mut prior_end = -1
+            let mut prior_replacement = ""
+            for edit in edits {
+                if edit.fix_start < offset || (edit.fix_start == prior_start &&
+                    edit.fix_end == prior_end && edit.fix_replacement == prior_replacement) { continue }
+                candidate = candidate + str_slice(source, offset, edit.fix_start) + edit.fix_replacement
+                offset = edit.fix_end
+                prior_start = edit.fix_start
+                prior_end = edit.fix_end
+                prior_replacement = edit.fix_replacement
+                count += 1
+            }
+            candidate = candidate + str_slice(source, offset, length)
+            if candidate == source { continue }
+            let snapshot = analyze(path, driver_lint_analysis_source(candidate)) catch { continue }
+            let result = driver_check_snapshot(snapshot, path) catch { continue }
+            defer driver_check_outcome_destroy(result)
+            if !result.passed { continue }
+            let current = driver_tool_read(path) catch { continue }
+            if current != source { continue }
+            driver_tool_write(path, candidate) catch { continue }
+            applied += count
         }
-        candidate = candidate + str_slice(source, offset, length)
-        if candidate == source { continue }
-        let snapshot = analyze(path, driver_lint_analysis_source(candidate)) catch { continue }
-        let result = driver_check_snapshot(snapshot, path) catch { continue }
-        defer driver_check_outcome_destroy(result)
-        if !result.passed { continue }
-        let current = driver_tool_read(path) catch { continue }
-        if current != source { continue }
-        driver_tool_write(path, candidate) catch { continue }
-        applied += count
     }
     return applied
 }
 
 fn driver_lint_token_line(tokens: Vec[DriverLintToken], index: i64) -> i64 { return tokens.index_get(index).line }
 
-fn driver_lint_path_exists(path: String) -> bool { return unsafe { keel_path_realpath(path) } != "" }
+fn driver_lint_path_exists(path: String) -> bool { return hps_real(path) != "" }
 
 fn driver_lint_visible(finding: DriverLintFinding, options: DriverLintOptions) -> bool {
     if finding.stale { return options.show_acked || options.ai_hints || options.strict_ai }
@@ -914,6 +1002,7 @@ fn driver_lint_ack_args(finding: DriverLintFinding) -> Vec[String] {
     let args = Vec[String].new(); args.push("kova"); args.push("lint")
     if finding.stale { args.push("--update-baseline") }
     else { args.push(finding.diagnostic.file); args.push("--ack"); args.push(finding.finding_id); args.push("--reason"); args.push("<why this is safe>") }
+    if driver_lint_perf_rule(finding.diagnostic.rule) { args.push("--perf-hints") }
     return args
 }
 fn driver_lint_shell_join(args: Vec[String]) -> String {
@@ -972,6 +1061,7 @@ pub fn driver_lint_text_report(report: DriverLintRun, options: DriverLintOptions
             if warning.stale { output = output + " (stale)" }; if warning.ack_reason != "" { output = output + " reason: " + warning.ack_reason }
         }
         if driver_lint_fixable(item) { output = output + " [fixable: " + item.fix_title + "]" }
+        if options.ai_hints && driver_lint_perf_rule(item.rule) { output = output + " [hint: " + warning.ai_hint + "]" }
         if options.deny_warnings && warning.ack_status == "unacked" {
             let args = driver_lint_ack_args(warning); output = output + " [ack: " + driver_lint_shell_join(args) + "]"; args.destroy()
         }
@@ -998,7 +1088,7 @@ fn driver_lint_today() -> String {
 }
 
 pub fn driver_lint_write_baseline(path: String, entries: Vec[DriverLintBaselineEntry]) -> Result[void, String] {
-    let path = driver_graph_path(unsafe { keel_path_realpath(".") }, path)
+    let path = driver_graph_path(hps_real("."), path)
     let parent = host_path_dirname(path); let mut ancestor = parent
     while !driver_lint_path_exists(ancestor) {
         let next = host_path_dirname(ancestor)
@@ -1027,7 +1117,7 @@ pub fn driver_lint_analysis_source(source: String) -> String {
             rule != "W_MISSING_PURE_CANDIDATE" && rule != "W_MISSING_NO_ALLOC_CANDIDATE" &&
             rule != "W_ALLOW_MISSING_REASON" && rule != "W_LARGE_VALUE_COPY" &&
             rule != "W_ALLOC_IN_NO_ALLOC" && rule != "W_SUSPEND_IN_NO_SUSPEND" &&
-            rule != "W_STALE_BASELINE_ENTRY" { i += 1; continue }
+            rule != "W_STALE_BASELINE_ENTRY" && !driver_lint_perf_rule(rule) { i += 1; continue }
         let close = driver_lint_match(tokens, i + 2, "(", ")")
         if close >= tokens.len() { i += 1; continue }
         let begin = tokens.index_get(i).offset; let end = tokens.index_get(close).offset + 1

@@ -91,7 +91,7 @@ pub fn driver_external_name(command: String) -> bool {
 }
 
 pub fn driver_command_known(command: String) -> bool {
-    return driver_compile_command(command) || command == "fmt" || command == "lint" || command == "doc" || command == "lsp" ||
+    return driver_compile_command(command) || command == "fmt" || command == "lint" || command == "doc" || command == "lsp" || command == "print-link-args" ||
         command == "init" || command == "fetch" || command == "bindgen" || command == "inspect" || command == "std" ||
         command == "tidy" || command == "cache" || command == "wasm" || command == "bench" ||
         command == "debug" || command == "obs" || command == "profile" || command == "resources" || command == "explain" || command == "diff"
@@ -146,7 +146,7 @@ fn driver_option_allowed(command: String, name: String) -> bool {
 fn driver_valid_value(command: String, name: String, value: String) -> bool {
     if value == "" || contains(value, "\n") || contains(value, "\r") || contains(value, "\0") { return false }
     if name == "--format" {
-        return value == "json" || (value == "agent" && (command == "check" || command == "build" || command == "test")) ||
+        return value == "json" || (value == "agent" && (command == "check" || command == "build" || command == "test" || command == "lint")) ||
             (command == "doc" && (value == "markdown" || value == "md"))
     }
     if name == "--diagnostic-page" {
@@ -262,11 +262,13 @@ fn driver_parse_tool(mut plan: DriverCommandPlan, argv: Vec[String]) -> DriverCo
         let lint_value = plan.command == "lint" && (name == "--baseline" || name == "--ack" || name == "--reason" || name == "--profile" || name == "--obs-manifest")
         let lint_host = plan.command == "lint" && (lint_value || name == "--fix" || name == "--no-baseline" ||
             name == "--update-baseline" || name == "--show-acked" || name == "--ai-hints" || name == "--strict-ai" || name == "--ack-all")
-        let valued = lint_value || name == "--format" || (name == "-o" && plan.command == "doc")
+        let link_args = plan.command == "print-link-args"
+        let valued = lint_value || name == "--format" || (name == "-o" && plan.command == "doc") || (link_args && name == "--target")
         let allowed = lint_host || name == "--help" || name == "-h" ||
             (plan.command == "fmt" && (name == "--check" || name == "--diff" || name == "--stdin")) ||
-            (plan.command == "lint" && (name == "--deny-warnings" || name == "--format" || name == "--json")) ||
-            (plan.command == "doc" && (name == "--html" || name == "-o" || name == "--format" || name == "--json"))
+            (plan.command == "lint" && (name == "--deny-warnings" || name == "--format" || name == "--json" || name == "--perf-hints")) ||
+            (plan.command == "doc" && (name == "--html" || name == "-o" || name == "--format" || name == "--json")) ||
+            (link_args && (name == "--target" || name == "--emit-obj-runtime" || name == "--json"))
         if !allowed || (!valued && equal >= 0) { driver_bad(plan, at, "unknown option: " + arg); break }
         if valued && equal < 0 {
             if i >= argv.len() || starts_with(argv.index_get(i), "-") { driver_bad(plan, at, "missing value for " + name); break }
@@ -286,6 +288,9 @@ fn driver_parse_tool(mut plan: DriverCommandPlan, argv: Vec[String]) -> DriverCo
         if driver_has_option(plan, "--html") && !plan.output_specified { driver_bad(plan, -1, "--html requires -o <output>") }
     }
     if plan.command == "lsp" && !plan.inputs.is_empty() { driver_bad(plan, -1, "lsp takes no operands") }
+    if plan.command == "print-link-args" && !plan.inputs.is_empty() {
+        driver_bad(plan, -1, "print-link-args takes no operands")
+    }
     if plan.command == "fmt" {
         if plan.inputs.is_empty() && !driver_has_option(plan, "--stdin") { driver_bad(plan, -1, "fmt requires a file, directory or --stdin") }
         if !plan.inputs.is_empty() && driver_has_option(plan, "--stdin") { driver_bad(plan, -1, "--stdin cannot be combined with paths") }
@@ -314,7 +319,9 @@ pub fn driver_parse_cli(argv: Vec[String]) -> DriverCommandPlan {
         // Host tools and external plugins own their grammars, help, diagnostics
         // and exit statuses. Preserve argv, including delimiters and empty slots.
         plan.action = "tool"
-        if first == "fmt" || first == "lint" || first == "doc" || first == "lsp" { return driver_parse_tool(plan, argv) }
+        if first == "fmt" || first == "lint" || first == "doc" || first == "lsp" || first == "print-link-args" {
+            return driver_parse_tool(plan, argv)
+        }
         plan.action = "host"
         while i < argv.len() { let arg = argv.index_get(i)
             if contains(arg, "\0") { driver_bad(plan, i, "NUL byte in argument"); break }

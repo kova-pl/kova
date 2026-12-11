@@ -227,6 +227,7 @@ fn compile_program_to_kir(st: CompilerState, starts: i64, timings: i64, check_re
 
 fn compile_program(mut st: CompilerState, starts: i64, timings: i64, check_result_only: bool,
                    build_timings: Option[HostBuildTimings], check: Option[KirCheckOutput]) -> String {
+    defer stage_mem_mark(st.trace_memory, "compile_program_to_kir")
     if let Some(output) = check {
         if output.retain { st.kir_check_lines = Some(output.body) }
         write_state_cell(st.kir_buf, 0)
@@ -291,6 +292,7 @@ fn compile_program(mut st: CompilerState, starts: i64, timings: i64, check_resul
     validate_selective_package_imports(st)
     check_generic_definitions(st)
     validate_pending_struct_defaults(st)
+    stage_mem_mark(st.trace_memory, "parse_declarations")
     if error_count(st) != 0 {
         return ""
     }
@@ -301,6 +303,7 @@ fn compile_program(mut st: CompilerState, starts: i64, timings: i64, check_resul
     validate_schema_applications(st)
     generate_recipes(st)
     process_trait_impls(st, false)
+    stage_mem_mark(st.trace_memory, "prepare_declarations")
     if error_count(st) != 0 {
         return ""
     }
@@ -321,7 +324,9 @@ fn compile_program(mut st: CompilerState, starts: i64, timings: i64, check_resul
         i += 1
     }
     validate_pending_arena_escapes(st)
+    stage_mem_mark(st.trace_memory, "emit_declaration")
     if error_count(st) == 0 { validate_body_effects(st) }
+    stage_mem_mark(st.trace_memory, "validate_body_effects")
     if error_count(st) != 0 {
         return ""
     }
@@ -392,7 +397,7 @@ fn compile_program(mut st: CompilerState, starts: i64, timings: i64, check_resul
     buf_push_str(read_state_cell(st.kir_buf), program)
     if timings != 0 { timing_mark(build_timings, timings, 5) }
     let kir = buf_as_str(read_state_cell(st.kir_buf))
-    return if check_result_only { kir } else { kir_deduplicate_locations(kir) }
+    return if check_result_only { kir } else { kir_deduplicate_locations(kir, st.trace_memory) }
 }
 
 // ── CLI Driver ────────────────────────────────────────────────────────────────
@@ -402,6 +407,7 @@ struct CliOptions {
     frontend: Option[HfcScope] = None,
     check_diagnostics: Option[Vec[bool]] = None,
     check_capture: Option[Vec[String]] = None,
+    check_verification: Option[Vec[CheckVerification]] = None,
     check_without_kir: bool = false,
     build_timings: Option[HostBuildTimings] = None,
     depfile_targets: Option[Vec[String]] = None,
@@ -667,8 +673,9 @@ fn stage1_large_value_lints(st: CompilerState, path: String) -> String {
         let ty = ivec_get(parameters, index + 1)
         index += 2
         let metrics = target_layout_get(st, layout, ty)
-        if ivec_len(metrics) == 0 || ivec_get(metrics, 0) < 64 { continue }
+        if ivec_len(metrics) == 0 { continue }
         let bytes = ivec_get(metrics, 0)
+        if bytes < 64 || (bytes == 64 && read_state_cell(st.perf_lint_sites) != 0) { continue }
         let spelling = type_name(st, ty)
         let message = "parameter `" + token_text(st, pos) + ": " + spelling + "` copies " + i64_text(bytes) +
             " bytes by value; take `ref " + spelling + "`, `mut " + spelling + "`, or `move " + spelling + "`"
@@ -678,9 +685,79 @@ fn stage1_large_value_lints(st: CompilerState, path: String) -> String {
     return "[" + bmeta_join(lints, ",") + "]"
 }
 
+fn stage1_perf_copy_lints(st: CompilerState, path: String) -> String {
+    let sites = read_state_cell(st.perf_lint_sites)
+    for index in 0..ivec_len(st.declarations) {
+        let declaration = ivec_get(st.declarations, index)
+        let id = ivec_get(declaration, 0)
+        let signature = ivec_get(declaration, 1)
+        if ivec_get(signature, 7) < 0 || !perf_lint_annotated(st, id) { continue }
+        let name = ivec_get(st.fn_positions, id)
+        if name < 0 || driver_graph_path(host_path_dirname(path), svec_get(st.tok_files, name)) != path { continue }
+        let positions = ivec_get(signature, 1)
+        let params = fn_param_types(st, id)
+        for param in 0..ivec_len(positions) {
+            if parameter_use(ivec_get(signature, 11), param) != 2 {
+                perf_lint_record(st, ivec_get(positions, param), ivec_get(params, param), PERF_COPY_ARG, param + 1)
+            }
+        }
+        perf_lint_record(st, name, fn_ret(st, id), PERF_COPY_RETURN, 0)
+    }
+
+    let types = ivec_new()
+    let seen = sym_index_new()
+    let local = ivec_new()
+    let mut index = 0
+    while index < ivec_len(sites) {
+        let file = svec_get(st.tok_files, ivec_get(sites, index))
+        if driver_graph_path(host_path_dirname(path), file) == path {
+            let _site = ivec_push(local, index)
+            collect_layout_types(st, seen, types, ivec_get(sites, index + 1))
+        }
+        index += 4
+    }
+    if ivec_len(local) == 0 { return "[]" }
+    let layout = target_layout_open(st, types)
+    let sizes = ivec_new()
+    for row in 0..ivec_len(types) {
+        let _size = ivec_push(sizes, -1)
+    }
+    let lints = svec_new()
+    for row in 0..ivec_len(local) {
+        let site = ivec_get(local, row)
+        let ty = ivec_get(sites, site + 1)
+        let slot = sym_index_find(seen, i64_text(ty))
+        let mut bytes = ivec_get(sizes, slot)
+        if bytes < 0 {
+            let metrics = target_layout_get(st, layout, ty)
+            bytes = if ivec_len(metrics) == 0 { 0 } else { ivec_get(metrics, 0) }
+            ivec_set(sizes, slot, bytes)
+        }
+        if bytes <= 128 { continue }
+        let kind = ivec_get(sites, site + 2)
+        let spelling = "`" + type_name(st, ty) + "`"
+        let (code, rule, operation) = if kind == PERF_COPY_ARG {
+            ("KOV-PERF-001", "W_PERF_LARGE_PARAM", "by-value argument " + i64_text(ivec_get(sites, site + 3)))
+        } else if kind == PERF_COPY_RETURN {
+            ("KOV-PERF-002", "W_PERF_LARGE_RETURN", "by-value return")
+        } else if kind == PERF_COPY_LOAD {
+            ("KOV-PERF-003", "W_PERF_LARGE_PTR_COPY", "`ptr_load`")
+        } else {
+            ("KOV-PERF-003", "W_PERF_LARGE_PTR_COPY", "`ptr_store`")
+        }
+        let pos = ivec_get(sites, site)
+        lint_push(st, lints, rule, code, operation + " copies " + i64_text(bytes) + " bytes of " + spelling + " on a hot path",
+            svec_get(st.tok_files, pos), token_line(st, pos), ivec_get(st.tok_cols, pos), str_len(token_text(st, pos)), "", 0, 0, "")
+    }
+    return "[" + bmeta_join(lints, ",") + "]"
+}
+
 fn stage1_lint_snapshot(st: CompilerState, path: String) -> String {
     let snapshot = semantic_snapshot_with_paths(st, false, false, true)
-    return str_slice(snapshot, 0, str_len(snapshot) - 1) + ",\"large_value_lints\":" + stage1_large_value_lints(st, path) + "}"
+    let perf = if read_state_cell(st.perf_lint_sites) != 0 && error_count(st) == 0 {
+        ",\"perf_lints\":" + stage1_perf_copy_lints(st, path)
+    } else { "" }
+    return str_slice(snapshot, 0, str_len(snapshot) - 1) + ",\"large_value_lints\":" + stage1_large_value_lints(st, path) + perf + "}"
 }
 
 fn stage1_analyze_snapshot(entry_path: String, overlay_handle: i64, include_lints: i64) -> String {
@@ -698,6 +775,7 @@ fn stage1_analyze_project_snapshot(entry_path: String, project: i64, overlay_han
     write_state_cell(st.overlay_handle, overlay_handle)
     write_state_cell(st.snapshot_schema, 2)
     write_state_cell(st.emit_lints, flag(want_lints))
+    if include_lints == 13 { write_state_cell(st.perf_lint_sites, ivec_new()) }
     // Backend snapshots use the same loader source identities as the compiled KIR.
     write_state_cell(st.emit_kir_locs, flag(include_kir_paths))
     let starts: i64 = ivec_new()
@@ -707,6 +785,6 @@ fn stage1_analyze_project_snapshot(entry_path: String, project: i64, overlay_han
         }
     }
     if is_check_only { return semantic_check_snapshot(st, want_lints) }
-    if include_lints == 5 { return stage1_lint_snapshot(st, entry_path) }
+    if include_lints == 5 || include_lints == 13 { return stage1_lint_snapshot(st, entry_path) }
     return semantic_snapshot_with_paths(st, false, include_kir_paths, false)
 }

@@ -300,8 +300,9 @@ fn cold_error_site(st: CompilerState, pos: i64) -> String {
 
 fn cold_error_site_method(st: CompilerState, owner: i64, name: String) -> i64 {
     if !declaration_in_package(st, owner, "std.err", "AnyError") { return -1 }
+    if str_eq(name, "new") { return lookup_fn(st, method_name(st, owner, "__msg_at")) }
     if str_eq(name, "coded") || str_eq(name, "msg") || str_eq(name, "context") ||
-        str_eq(name, "context_coded") || str_eq(name, "from_report") || str_eq(name, "aggregate") {
+        str_eq(name, "context_coded") || str_eq(name, "aggregate") {
         return lookup_fn(st, method_name(st, owner, "__" + name + "_at"))
     }
     return -1
@@ -317,8 +318,52 @@ fn has_mutable_arguments(operands: i64) -> bool {
     return false
 }
 
+const PERF_COPY_ARG: i64 = 1
+const PERF_COPY_RETURN: i64 = 2
+const PERF_COPY_LOAD: i64 = 3
+const PERF_COPY_STORE: i64 = 4
+
+fn perf_lint_annotated(st: CompilerState, id: i64) -> bool {
+    return function_annotation(st, id, "hot") != 0 || function_annotation(st, id, "no_alloc") != 0
+}
+
+fn perf_lint_in_loop(st: CompilerState) -> bool {
+    let scope = current_suspend_scope(st)
+    return read_state_cell(st.loop_depth) > 0 ||
+        (scope != -1 && scope == read_state_cell(st.perf_lint_condition))
+}
+
+fn perf_lint_active(st: CompilerState) -> bool {
+    return read_state_cell(st.perf_lint_sites) != 0 &&
+        (perf_lint_in_loop(st) || perf_lint_annotated(st, current_suspend_scope(st)))
+}
+
+fn perf_lint_record(st: CompilerState, pos: i64, ty: i64, kind: i64, argument: i64) {
+    if !is_struct_type(st, ty) || pos < 0 { return }
+    let sites = read_state_cell(st.perf_lint_sites)
+    let _pos = ivec_push(sites, pos)
+    let _ty = ivec_push(sites, ty)
+    let _kind = ivec_push(sites, kind)
+    let _argument = ivec_push(sites, argument)
+}
+
+fn perf_lint_call(st: CompilerState, pos: i64, params: i64, moves: i64, ret: i64, operands: i64, first: i64) {
+    if !perf_lint_active(st) { return }
+    let borrows = ivec_get(operands, 3)
+    for index in first..ivec_len(params) {
+        if ivec_get(moves, index) == 0 && ivec_get(borrows, index) == 0 {
+            perf_lint_record(st, pos, ivec_get(params, index), PERF_COPY_ARG, index - first + 1)
+        }
+    }
+    perf_lint_record(st, pos, ret, PERF_COPY_RETURN, 0)
+}
+
 fn finish_mutable_call(st: CompilerState, pos: i64, id: i64, target: String, args: String, operands: i64) -> String {
     check_arena_collection(st, pos, get_last_ty(st))
+    if id >= 0 && read_state_cell(st.perf_lint_sites) != 0 {
+        let first = if source_has_extension(target, ".$place") { 1 } else { 0 }
+        perf_lint_call(st, pos, fn_param_types(st, id), ivec_get(st.fn_moves, id), fn_ret(st, id), operands, first)
+    }
     let call = "(call " + target + args + ")"
     let record = read_state_cell(st.analysis_site_index) != 0 && id >= 0
     if !has_mutable_arguments(operands) || id < 0 {
@@ -439,12 +484,6 @@ fn cold_error_conversion(st: CompilerState, pos: i64, target: i64, source: i64, 
     if !declaration_in_package(st, target, "std.err", "AnyError") { return "" }
     let kind = aggregate_kind(st, source)
     if kind < AGG_STRUCT || kind > AGG_ENUM { return "" }
-    if declaration_in_package(st, source, "std.err", "ErrReport") {
-        let id = cold_error_site_method(st, target, "from_report")
-        if id < 0 { return "" }
-        check_resolved_call_effects(st, pos, id, "from_report", declared_effect_mask(ivec_get(st.fn_flags, id)), false)
-        return "(call " + svec_get(st.fn_names, id) + " " + binding + cold_error_site(st, pos) + ")"
-    }
     let id = cold_error_site_method(st, target, "coded")
     if id < 0 { return "" }
     check_resolved_call_effects(st, pos, id, "coded", declared_effect_mask(ivec_get(st.fn_flags, id)), false)
@@ -998,15 +1037,21 @@ fn lower_activation_try(st: CompilerState, state: i64, pos: i64, operand_pos: i6
         " (set" + activation_result_assignment(activation, returned) + ") (break))))"
 }
 
-fn activation_buffer_crosses(st: CompilerState, facts: i64) -> bool {
-    return (facts & HIR_MODAL_BUFFER) == 0 ||
-        (read_state_cell(st.evacuated_from) != 0 && read_state_cell(st.evacuated_from) == read_state_cell(st.island_frame))
+fn activation_buffer_crosses(st: CompilerState, ty: i64, value: String) -> bool {
+    let origin = island_value_origin(st, ty, value)
+    if origin == 0 { return true }
+    let mut frame = ivec_get(read_state_cell(st.island_frame), 0)
+    while frame != 0 {
+        if origin == frame { return true }
+        frame = ivec_get(frame, 0)
+    }
+    return false
 }
 
-fn check_activation_result(st: CompilerState, pos: i64, ty: i64) {
+fn check_activation_result(st: CompilerState, pos: i64, ty: i64, value: String) {
     if ty < 0 { return }
     let facts = frontend_hir_type_facts(st, ty)
-    if !hir_modal_type_can_cross(facts) || !activation_buffer_crosses(st, facts) {
+    if !hir_modal_type_can_cross(facts) || ((facts & HIR_MODAL_BUFFER) != 0 && !activation_buffer_crosses(st, ty, value)) {
         report_error_at(st, pos, "E0905", "activation result must be ModeCrossing; evacuate island-owned buffers")
     }
 }

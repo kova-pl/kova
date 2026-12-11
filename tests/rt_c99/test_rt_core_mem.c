@@ -943,6 +943,7 @@ static void test_custom_mem_manager(void) {
     BumpState bump = {.limit = bump_capacity}; const int64_t handle = keel_custom_mem_mgr_create(&bump, bump_alloc, bump_destroy, bump_used);
     assert(handle != 0 && (handle & 1) == 1 && keel_custom_mem_mgr_used(handle) == 0); void* active = (void*)(uintptr_t)handle; keel_mem_push(active);
     assert(keel_mem_current() == active && keel_mem_has_scoped_arena()); int* numbers = keel_arena_alloc(NULL, sizeof(int) * 4); *numbers = 7; char* text = keel_rt_alloc_cstr(8);
+    keel_stage_mem_trace("custom-manager-test");
     strcpy(text, "custom"); const char* joined = keel_str_concat("cu", "stom!"); assert((uintptr_t)numbers % 16 == 0 && bump.allocs == 3 && *numbers == 7 && strcmp(text, "custom") == 0 && strcmp(joined, "custom!") == 0);
     assert(keel_custom_mem_mgr_used(handle) == bump.used && keel_arena_used(active) == bump.used && keel_arena_live(active) == 0);
     const int64_t remaining = bump.limit - bump.used; assert(!keel_rt_alloc_cstr((size_t)(remaining + 1))); TrapProbe probe = empty_trap_probe; int64_t trapped = -1;

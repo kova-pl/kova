@@ -45,11 +45,17 @@ struct KirVerifyValue {
     closed: bool = false,
 }
 
+struct KirVerifyOperand {
+    value: KirVerifyValue,
+    position: i64,
+}
+
 struct KirVerifyWalk {
     stage: i64,
     cleanup: i64,
     functions: i64,
     signatures: Vec[KirVerifySignature],
+    operands: Vec[KirVerifyOperand],
     enums: i64,
     arrays: i64,
     array_elements: i64,
@@ -90,6 +96,10 @@ fn kir_verify_decimal(text: String) -> i64 {
 }
 
 fn kir_verify_normal_type(text: String) -> String {
+    let length = str_len(text)
+    let mut next = 0
+    while next < length && str_at(text, next) != 40 && str_at(text, next) != 41 { next += 1 }
+    if next == length { return if text == "String" { "str" } else { text } }
     let out = buf_new()
     let opens = ivec_new()
     let mut depth = 0
@@ -113,23 +123,31 @@ fn kir_verify_normal_type(text: String) -> String {
     return if str_eq(result, "String") { "str" } else { result }
 }
 
+fn kir_verify_callable_suffix(form: SnapshotForm, i: i64) -> bool {
+    if i >= svec_len(form.tokens) || !str_eq(body_token(form, i), "(") { return false }
+    let prefix = body_token(form, i - 1)
+    return str_starts_with(prefix, "fnptr:") || str_starts_with(prefix, "closure:") ||
+        str_at(prefix, str_len(prefix) - 1) == 58
+}
+
 // SnapshotForm separates parentheses. Rejoin the parentheses inside callable
 // types without mistaking their parameter list for an expression operand.
 fn kir_verify_type(form: SnapshotForm, start: i64) -> KirVerifyType {
-    let out = buf_new()
     let mut i = start
     if i >= svec_len(form.tokens) { return KirVerifyType { text: "", next: i } }
-    if str_eq(body_token(form, i), "(") {
+    let token = body_token(form, i)
+    if token != "(" && !kir_verify_callable_suffix(form, i + 1) {
+        return KirVerifyType { text: kir_verify_normal_type(token), next: i + 1 }
+    }
+    let out = buf_new()
+    if token == "(" {
         let end = body_next(form, i)
         while i < end { buf_push_str(out, body_token(form, i)); i += 1 }
     } else {
         buf_push_str(out, body_token(form, i))
         i += 1
     }
-    while i < svec_len(form.tokens) && str_eq(body_token(form, i), "(") &&
-        (str_starts_with(body_token(form, i - 1), "fnptr:") ||
-         str_starts_with(body_token(form, i - 1), "closure:") ||
-         str_at(body_token(form, i - 1), str_len(body_token(form, i - 1)) - 1) == 58) {
+    while kir_verify_callable_suffix(form, i) {
         let end = body_next(form, i)
         while i < end { buf_push_str(out, body_token(form, i)); i += 1 }
         if i < svec_len(form.tokens) && str_starts_with(body_token(form, i), ":") {
@@ -449,8 +467,9 @@ fn kir_verify_operation(w: KirVerifyWalk, form: SnapshotForm, head: String, firs
     // Catch and match-arm bindings are introduced after the subject/pattern.
     let mut catch_at = -1
     if str_eq(head, "catch") { catch_at = body_next(form, first) }
-    let mut values = Vec[KirVerifyValue].new()
-    let positions = ivec_new()
+    // Nested operations leave the parent's operands below their base.
+    let values = w.operands
+    let operand_base = values.len()
     let mut pending_on_branch = ""
     let mut i = operand_start
     while i < end && svec_len(w.problem) == 0 {
@@ -463,15 +482,14 @@ fn kir_verify_operation(w: KirVerifyWalk, form: SnapshotForm, head: String, firs
         if str_eq(body_token(form, i), "(") {
             let mut operand = walk
             // Lowering evaluates the condition or bounds in the enclosing loop.
-            if values.len() == body_operand { operand.loop_break = body_break }
-            let branch = cleanup_branches && values.len() > 0
+            if values.len() - operand_base == body_operand { operand.loop_break = body_break }
+            let branch = cleanup_branches && values.len() > operand_base
             if branch { operand.cleanup = kir_verify_cleanup_copy(walk.cleanup) }
             let value = kir_verify_form(operand, form, i)
             if branch && !value.stops {
                 pending_on_branch = kir_verify_cleanup_merge(w, pending_on_branch, svec_get(operand.cleanup, 1))
             }
-            values.push(value)
-            let _position = ivec_push(positions, i)
+            values.push(KirVerifyOperand { value: value, position: i })
             i = body_next(form, i)
         } else {
             if calling || binding || returning || indirect || str_eq(head, "EXPR") || str_eq(head, "expr") {
@@ -480,19 +498,20 @@ fn kir_verify_operation(w: KirVerifyWalk, form: SnapshotForm, head: String, firs
             i += 1
         }
     }
-    let a = if values.len() > 0 { values.index_get(0) } else { KirVerifyValue {} }
-    let b = if values.len() > 1 { values.index_get(1) } else { KirVerifyValue {} }
+    let operand_count = values.len() - operand_base
+    let a = if operand_count > 0 { values.index_get(operand_base).value } else { KirVerifyValue {} }
+    let b = if operand_count > 1 { values.index_get(operand_base + 1).value } else { KirVerifyValue {} }
     if cleanup_branches {
         // A fallback or loop body can be skipped, so only a complete set
         // of alternatives can discharge a mark from the incoming path.
-        let pending = if conditional && values.len() == 3 { pending_on_branch }
+        let pending = if conditional && operand_count == 3 { pending_on_branch }
             else if match_expression { svec_get(w.cleanup, 1) }
             else { kir_verify_cleanup_merge(w, svec_get(w.cleanup, 1), pending_on_branch) }
         svec_set(w.cleanup, 1, pending)
     }
     let mut result = KirVerifyValue {}
     if binding {
-        if values.len() != 1 { kir_verify_problem(w, "local initializer requires one operand") }
+        if operand_count != 1 { kir_verify_problem(w, "local initializer requires one operand") }
         kir_verify_check_type(w, declared.text, a.ty, "local initializer")
         kir_verify_bind(w, body_token(form, first), declared.text)
         if w.stage == KIR_VERIFY_CLEANUP && str_eq(body_token(form, operand_start + 1), "call") &&
@@ -508,10 +527,10 @@ fn kir_verify_operation(w: KirVerifyWalk, form: SnapshotForm, head: String, firs
         if id < 0 { kir_verify_problem(w, "undefined call target '" + target + "'") }
         else {
             let sig = w.signatures.index_get(id)
-            if values.len() != svec_len(sig.params) { kir_verify_problem(w, "wrong argument count for '" + target + "'") }
+            if operand_count != svec_len(sig.params) { kir_verify_problem(w, "wrong argument count for '" + target + "'") }
             let mut arg = 0
-            while arg < values.len() && arg < svec_len(sig.params) {
-                let actual = values.index_get(arg).ty
+            while arg < operand_count && arg < svec_len(sig.params) {
+                let actual = values.index_get(operand_base + arg).value.ty
                 let expected = svec_get(sig.params, arg)
                 let loaded = arg == 0 && str_eq(kir_verify_unwrap(actual), expected) &&
                     !str_eq(expected, "str") && !str_eq(expected, "mem") && !str_starts_with(expected, "ref:")
@@ -528,10 +547,10 @@ fn kir_verify_operation(w: KirVerifyWalk, form: SnapshotForm, head: String, firs
     } else if indirect {
         if str_starts_with(a.ty, "fnptr:") || str_starts_with(a.ty, "closure:") {
             let sig = kir_verify_callable(a.ty)
-            if values.len() - 1 != svec_len(sig.params) { kir_verify_problem(w, "wrong argument count for indirect call") }
+            if operand_count - 1 != svec_len(sig.params) { kir_verify_problem(w, "wrong argument count for indirect call") }
             let mut arg = 1
-            while arg < values.len() && arg - 1 < svec_len(sig.params) {
-                kir_verify_check_type(w, svec_get(sig.params, arg - 1), values.index_get(arg).ty, "indirect call argument")
+            while arg < operand_count && arg - 1 < svec_len(sig.params) {
+                kir_verify_check_type(w, svec_get(sig.params, arg - 1), values.index_get(operand_base + arg).value.ty, "indirect call argument")
                 arg += 1
             }
             result.ty = sig.result
@@ -539,8 +558,8 @@ fn kir_verify_operation(w: KirVerifyWalk, form: SnapshotForm, head: String, firs
     } else if returning {
         if w.stage == KIR_VERIFY_CLEANUP && !a.stops { kir_verify_cleanup_exit(w) }
         if w.deferred { kir_verify_problem(w, "return exits a deferred block") }
-        if values.len() > 1 { kir_verify_problem(w, "return requires at most one operand") }
-        kir_verify_check_type(w, w.result, if values.len() == 0 { "void" } else { a.ty }, "return type")
+        if operand_count > 1 { kir_verify_problem(w, "return requires at most one operand") }
+        kir_verify_check_type(w, w.result, if operand_count == 0 { "void" } else { a.ty }, "return type")
         result.stops = true
         result.closed = true
     } else if str_eq(head, "break") || str_eq(head, "BREAK") || str_eq(head, "continue") || str_eq(head, "CONTINUE") {
@@ -555,16 +574,16 @@ fn kir_verify_operation(w: KirVerifyWalk, form: SnapshotForm, head: String, firs
             let kind = if str_eq(head, "FN_ADDR") { "fnptr:" } else { "closure:" }
             if !str_starts_with(result.ty, kind) {
                 kir_verify_problem(w, "invalid callable representation for " + head)
-            } else if values.len() > (if str_eq(head, "CLOSURE") { 1 } else { 0 }) {
+            } else if operand_count > (if str_eq(head, "CLOSURE") { 1 } else { 0 }) {
                 kir_verify_problem(w, "wrong operand count for " + head)
-            } else if values.len() == 1 && a.ty == "" {
+            } else if operand_count == 1 && a.ty == "" {
                 kir_verify_problem(w, "unknown closure environment type")
             } else {
                 kir_verify_entry(w, body_token(form, operand_start), kir_verify_callable(result.ty), a.ty)
             }
         }
-        if str_eq(head, "ifexpr") && values.len() == 3 {
-            let c = values.index_get(2)
+        if str_eq(head, "ifexpr") && operand_count == 3 {
+            let c = values.index_get(operand_base + 2).value
             // Exiting branches produce no value; every other branch must
             // satisfy the annotation, even if the condition is a literal.
             if !str_eq(result.ty, "void") {
@@ -573,20 +592,20 @@ fn kir_verify_operation(w: KirVerifyWalk, form: SnapshotForm, head: String, firs
             }
             result.stops = b.stops && c.stops
             // A literal condition has only one reachable successor.
-            if str_eq(body_token(form, ivec_get(positions, 0) + 1), "bool") {
-                result.stops = if str_eq(body_token(form, ivec_get(positions, 0) + 2), "1") { b.stops } else { c.stops }
+            if str_eq(body_token(form, values.index_get(operand_base).position + 1), "bool") {
+                result.stops = if str_eq(body_token(form, values.index_get(operand_base).position + 2), "1") { b.stops } else { c.stops }
             }
         }
-        if str_eq(head, "with_expr") && values.len() > 0 { result.stops = values.index_get(values.len() - 1).stops }
+        if str_eq(head, "with_expr") && operand_count > 0 { result.stops = values.index_get(values.len() - 1).value.stops }
         if str_eq(head, "match_expr") {
             let seen = sym_index_new()
             let mut covered = 0
             let mut complete = false
-            let mut exits = values.len() > 1
+            let mut exits = operand_count > 1
             let mut arm = 1
-            while arm < values.len() {
-                exits = exits && values.index_get(arm).stops
-                let pos = ivec_get(positions, arm)
+            while arm < operand_count {
+                exits = exits && values.index_get(operand_base + arm).value.stops
+                let pos = values.index_get(operand_base + arm).position
                 if str_eq(body_token(form, pos + 1), "default") { complete = true }
                 let tag = kir_verify_match_tag(body_token(form, pos + 2))
                 if !str_eq(tag, "") && sym_index_find(seen, tag) < 0 {
@@ -609,7 +628,7 @@ fn kir_verify_operation(w: KirVerifyWalk, form: SnapshotForm, head: String, firs
         let id = sym_index_find(w.arrays, a.ty)
         if id >= 0 { result.ty = svec_get(w.array_elements, id) }
     } else if str_eq(head, "orelse") {
-        if values.len() != 2 { kir_verify_problem(w, "orelse requires two operands") }
+        if operand_count != 2 { kir_verify_problem(w, "orelse requires two operands") }
         if str_starts_with(a.ty, "opt:") { result.ty = str_slice(a.ty, 4, str_len(a.ty)) }
         else if str_starts_with(a.ty, "OPT_REF:") { result.ty = "ref:" + str_slice(a.ty, 8, str_len(a.ty)) }
         else if !str_eq(a.ty, "") { kir_verify_problem(w, "orelse requires an optional operand") }
@@ -627,7 +646,7 @@ fn kir_verify_operation(w: KirVerifyWalk, form: SnapshotForm, head: String, firs
         result.ty = "struct:" + body_token(form, first)
     } else if str_eq(head, "enum") { result.ty = "enum:" + body_token(form, first)
     } else if str_eq(head, "field") {
-        let field = if values.len() == 0 { "" } else { body_token(form, body_next(form, first)) }
+        let field = if operand_count == 0 { "" } else { body_token(form, body_next(form, first)) }
         let id = sym_index_find(w.fields, kir_verify_unwrap(a.ty) + "." + field)
         if id >= 0 { result.ty = svec_get(w.field_types, id) }
     } else if str_eq(head, "bool") || str_eq(head, "likely") || str_eq(head, "unlikely") { result.ty = "bool"
@@ -676,7 +695,7 @@ fn kir_verify_operation(w: KirVerifyWalk, form: SnapshotForm, head: String, firs
         if !opaque { kir_verify_problem(w, "unknown KIR operation '" + head + "'") }
     }
     if scoped || str_eq(head, "defer") { kir_verify_restore(w, base) }
-    values.destroy()
+    while values.len() > operand_base { let _operand = values.pop() }
     return result
 }
 
@@ -747,7 +766,7 @@ fn kir_verify_stage(text: String, fallback: String, stage: i64) -> KirVerificati
     return kir_verify_copy_out(valid, file_buf, has_file, line, column, msg_buf, has_msg, fallback)
 }
 
-fn kir_verify_lines(forms: Vec[String], fallback: String, stage: i64) -> KirVerification {
+fn kir_verify_lines(forms: Vec[String], fallback: String, stage: i64, trace_memory: bool) -> KirVerification {
     let file_buf = Bytes.owned_with_capacity(0) catch {
         return KirVerification { valid: false, file: fallback, line: 1, column: 1, message: "out of memory" }
     }
@@ -759,6 +778,7 @@ fn kir_verify_lines(forms: Vec[String], fallback: String, stage: i64) -> KirVeri
     let scratch = ArenaMgr.create(9223372036854775807)
     let (valid, has_file, line, column, has_msg) = with (mem: scratch) {
         let res = kir_verify_lines_impl(forms, fallback, stage)
+        stage_mem_mark(trace_memory, "kir_verify_lines_scratch")
         let hf = file_buf.append_str(res.file).is_ok()
         let hm = msg_buf.append_str(res.message).is_ok()
         (res.valid, hf, res.line, res.column, hm)
@@ -777,7 +797,7 @@ fn kir_verify_lines_impl(forms: Vec[String], fallback: String, stage: i64) -> Ki
     let mut column = 1
     let mut w = KirVerifyWalk {
         stage: stage, cleanup: if stage == KIR_VERIFY_CLEANUP { kir_verify_cleanup_scope() } else { 0 },
-        functions: sym_index_new(), signatures: Vec[KirVerifySignature].new(),
+        functions: sym_index_new(), signatures: Vec[KirVerifySignature].new(), operands: Vec[KirVerifyOperand].new(),
         enums: sym_index_new(), arrays: sym_index_new(), array_elements: svec_new(),
         fields: sym_index_new(), field_types: svec_new(), locals: sym_index_new(),
         heads: ivec_new(), names: svec_new(), types: svec_new(), previous: ivec_new(),

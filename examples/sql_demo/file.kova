@@ -4,7 +4,7 @@ package sql_demo.sql
 
 import parser
 import std.fs.{path_dirname}
-import std.mem.{__alloc_state, __free_state}
+import std.sys.allocation.{allocate_state, free_state}
 
 struct SqlDescriptor {
     handle: i64,
@@ -71,9 +71,9 @@ extern "C" fn gettid() -> i32
 
 @cfg(target_os: "macos")
 fn sql_thread_id() -> u64 {
-    let output = __alloc_state(8)
+    let output = allocate_state(8)
     if output == 0 { return builtin.lossy_to[u64](unsafe { pthread_self() }) }
-    defer __free_state(output)
+    defer free_state(output)
     if unsafe { pthread_threadid_np(0, output) } != 0 { return builtin.lossy_to[u64](unsafe { pthread_self() }) }
     return unsafe { ptr_load[u64](output, 0) }
 }
@@ -186,9 +186,9 @@ impl SqlPosix {
 
     fn sync_creation(self, file: SqlFile, path: String) -> bool {
         // Both POSIX targets use PATH_MAX of at most 4096.
-        let resolved = __alloc_state(4096)
+        let resolved = allocate_state(4096)
         if resolved == 0 { return false }
-        defer __free_state(resolved)
+        defer free_state(resolved)
         let absolute = unsafe { realpath(path, resolved) }
         if absolute == "" { return false }
         let fd = self.descriptor(path_dirname(absolute), true)
@@ -198,10 +198,10 @@ impl SqlPosix {
         return sql_sync_fd(parent) && sql_file_sync(file)
     }
 
-    fn open_wal(self, path: String) -> Result[SqlOpenFile, SqlRuntimeErr] {
-        let info = __alloc_state(256)
+    fn open_wal(self, path: String) -> Result[SqlOpenFile, SqlErr] {
+        let info = allocate_state(256)
         if info == 0 { return Err(sql_error("out of memory")) }
-        defer __free_state(info)
+        defer free_state(info)
         let fd = self.descriptor(path, false)
         if fd < 0 { return Err(sql_error("cannot open WAL file")) }
         let descriptor = SqlDescriptor { handle: builtin.to[i64](fd), errno: self.errno }
@@ -228,12 +228,12 @@ impl SqlPosix {
 }
 
 @cfg(target_os: "macos")
-fn sql_file_open(path: String) -> Result[SqlOpenFile, SqlRuntimeErr] {
+fn sql_file_open(path: String) -> Result[SqlOpenFile, SqlErr] {
     return SqlPosix { open: sql_open_descriptor, mode: sql_posix_mode, errno: sql_posix_errno, sync: sql_posix_sync }.open_wal(path)
 }
 
 @cfg(target_os: "linux")
-fn sql_file_open(path: String) -> Result[SqlOpenFile, SqlRuntimeErr] {
+fn sql_file_open(path: String) -> Result[SqlOpenFile, SqlErr] {
     return SqlPosix { open: sql_open_descriptor, mode: sql_posix_mode, errno: sql_posix_errno, sync: sql_posix_sync }.open_wal(path)
 }
 
@@ -264,17 +264,17 @@ fn sql_windows_close(descriptor: SqlDescriptor) -> void {
 }
 
 fn sql_windows_seek(descriptor: SqlDescriptor, offset: i64, origin: i32) -> i64 {
-    let position = __alloc_state(8)
+    let position = allocate_state(8)
     if position == 0 { return -1 }
-    defer __free_state(position)
+    defer free_state(position)
     if unsafe { SetFilePointerEx(descriptor.handle, offset, position, builtin.lossy_to[u32](origin)) } == 0 { return -1 }
     return unsafe { ptr_load[i64](position, 0) }
 }
 
 fn sql_windows_transfer(descriptor: SqlDescriptor, data: i64, count: i64, writing: bool) -> i64 {
-    let transferred = __alloc_state(4)
+    let transferred = allocate_state(4)
     if transferred == 0 { return -1 }
-    defer __free_state(transferred)
+    defer free_state(transferred)
     let length = builtin.truncate[u32](count)
     let ok = if writing { unsafe { WriteFile(descriptor.handle, data, length, transferred, 0) } }
         else { unsafe { ReadFile(descriptor.handle, data, length, transferred, 0) } }
@@ -288,12 +288,12 @@ fn sql_windows_truncate(descriptor: SqlDescriptor, size: i64) -> bool {
 }
 
 @cfg(target_os: "windows")
-fn sql_file_open(path: String) -> Result[SqlOpenFile, SqlRuntimeErr] {
+fn sql_file_open(path: String) -> Result[SqlOpenFile, SqlErr] {
     let length = unsafe { MultiByteToWideChar(65001, 8, path, -1, 0, 0) }
     if length <= 0 { return Err(sql_error("invalid WAL path")) }
-    let buffer = __alloc_state(builtin.to[i64](length) * 2)
+    let buffer = allocate_state(builtin.to[i64](length) * 2)
     if buffer == 0 { return Err(sql_error("out of memory")) }
-    defer __free_state(buffer)
+    defer free_state(buffer)
     if unsafe { MultiByteToWideChar(65001, 8, path, -1, buffer, length) } != length {
         return Err(sql_error("invalid WAL path"))
     }
@@ -325,11 +325,11 @@ fn sql_thread_id() -> u64 { return 1 }
 fn sql_thread_id() -> u64 { return 1 }
 
 @cfg(target_os: "unknown")
-fn sql_file_open(path: String) -> Result[SqlOpenFile, SqlRuntimeErr] {
+fn sql_file_open(path: String) -> Result[SqlOpenFile, SqlErr] {
     return Err(sql_error("file-backed SQL requires a native target"))
 }
 
 @cfg(target_os: "wasip2")
-fn sql_file_open(path: String) -> Result[SqlOpenFile, SqlRuntimeErr] {
+fn sql_file_open(path: String) -> Result[SqlOpenFile, SqlErr] {
     return Err(sql_error("file-backed SQL requires a native target"))
 }

@@ -17,6 +17,19 @@ def link_source(source, destination):
             shutil.copy2(source, destination)
 
 
+def strip_doc_hidden(text):
+    # Documentation visibility has no effect on Stage-0 compilation.
+    return re.sub(r"(?m)^[ \t]*@doc\(hidden\)[ \t]*\n", "", text)
+
+
+def stage_std_source(source, destination):
+    if source.suffix != ".kova":
+        shutil.copy2(source, destination)
+        return
+    text = source.read_text(encoding="utf-8")
+    destination.write_text(strip_doc_hidden(text), encoding="utf-8")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
@@ -31,9 +44,6 @@ def main():
         (standard / mem).read_text(encoding="utf-8"),
         flags=re.MULTILINE | re.DOTALL,
     )
-    # The bootstrap compiler only uses the core memory managers. Its loader
-    # cannot resolve the bundled core.obs modules behind the lease re-export.
-    compatible = compatible.replace("import foreign_lease\n", "")
     compatible = compatible.replace("import core.atomic.", "import rt.atomic.")
     if args.destination.exists():
         shutil.rmtree(args.destination)
@@ -46,8 +56,8 @@ def main():
                 continue
             destination = args.destination / path.relative_to(args.source)
             destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(path, destination)
-    (args.destination / "std" / mem).write_text(compatible, encoding="utf-8")
+            stage_std_source(path, destination)
+    (args.destination / "std" / mem).write_text(strip_doc_hidden(compatible), encoding="utf-8")
 
     # The compiler canonicalizes source paths to verify that bundled modules
     # belong to the selected distribution. Keep their sources inside it.
@@ -56,6 +66,12 @@ def main():
     staged_rt = args.destination / "runtime"
     shutil.copytree(args.source / "runtime", staged_rt)
     atomic = (args.source / "core" / "atomic.kova").read_text(encoding="utf-8")
+    # Older bootstrap compilers classify unannotated foreign atomics as I/O.
+    # This compatibility annotation is confined to the generated Stage-0 copy;
+    # the current compiler models these intrinsics as non-I/O without claiming
+    # their memory operations are pure.
+    atomic = atomic.replace('extern "C" fn __kovar_llvm_atomic_',
+                            '@pure\nextern "C" fn __kovar_llvm_atomic_')
     (staged_rt / "atomic.kova").write_text(
         atomic.replace("package core.atomic", "package rt.atomic"), encoding="utf-8",
     )

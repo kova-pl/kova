@@ -284,7 +284,7 @@ impl ErrorManagerV1 for Policy {
 
 def check_effects_cli(compiler, work):
     effects = """package effects
-import std.err.{AnyError, ErrReport}
+import std.err.{AnyError}
 import std.mem.{ArenaMgr}
 
 fn pure_value() -> i64 { return 42 }
@@ -294,7 +294,7 @@ fn evacuate_value(arena: ArenaMgr) -> i64 {
 fn caller(arena: ArenaMgr) -> i64 { return evacuate_value(arena) }
 fn construct() -> AnyError { return AnyError.msg("cold") }
 fn construct_caller() -> AnyError { return construct() }
-fn construct_from_report(report: ErrReport) -> AnyError { return AnyError.from_report(report) }
+fn construct_coded() -> AnyError { return AnyError.coded("CODE", "cold") }
 fn with_context(err: AnyError) -> AnyError { return err.context("cold") }
 fn with_field(err: AnyError) -> AnyError { return err.with_field("key", "value") }
 fn access(err: AnyError) -> String { return err.code() }
@@ -339,7 +339,7 @@ fn main() -> i64 { return 0 }
     add_rule("access", False, False)
     add_rule("evacuate_value", True, False)
     add_rule("caller", True, False)
-    for name in ("construct", "construct_caller", "construct_from_report",
+    for name in ("construct", "construct_caller", "construct_coded",
                  "with_context", "with_field"):
         add_rule(name, False, True)
     for name in ("invoke", "invoke_dyn", "invoke_opaque"):
