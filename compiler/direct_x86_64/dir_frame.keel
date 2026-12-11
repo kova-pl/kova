@@ -8,7 +8,7 @@ package direct_x86_64
 import x86_64_enc
 import layout_abi
 import stage1.llvm_kir_parse.{LkpField, LkpFunc, LkpModule}
-import stage1.opt.elf64_direct_writer.{ElfRelocation, binary_buffer, binary_patch_le}
+import stage1.opt.elf64_direct_writer.{ElfRelocation, R_X86_64_PLT32, binary_buffer, binary_patch_le}
 import std.bytes.{ByteBuffer}
 import std.collections.{HashMap, Vec}
 import std.text.{byte_at, byte_len, byte_slice}
@@ -107,11 +107,12 @@ pub fn dx_rodata_intern_raw_cstr(pool: DxRodataPool, text: String) -> Result[i64
 }
 
 pub struct DxFrame {
+    pub abi: DxTargetAbi,
     pub stack_bytes: Vec[i64],     // 1-element mutable cell: current bytes below RBP
-    pub sub_rsp_imm_offset: i64,   // offset in `.text` of `sub rsp, imm32` immediate
+    pub sub_rsp_imm_offset: i64,   // SysV: imm32 offset in `sub rsp, imm32`; Win64: start of 13B alloc slot
     pub epilogue_label: i64,
     pub ret_type_id: i64,
-    pub ret_sret_slot: i64,        // non-zero negative RBP offset storing caller's hidden sret RDI
+    pub ret_sret_slot: i64,        // non-zero negative RBP offset storing caller's hidden sret pointer
     pub ret_val_slot: i64,         // negative RBP offset holding return value before epilogue
     pub locals_map: HashMap[String, DxLocalInfo],
     pub locals_list: Vec[DxLocalInfo],
@@ -176,7 +177,29 @@ pub fn dx_require_extern(frame: DxFrame, symbol: String) {
     }
 }
 
-pub fn dx_emit_prologue(enc: X64Encoder) -> i64 {
+pub fn dx_emit_prologue(enc: X64Encoder, abi: DxTargetAbi) -> i64 {
+    if abi == DxTargetAbi.Win64 {
+        // Canonical 6-byte Win64 frame-pointer prologue matching `.xdata` UNWIND_INFO:
+        // push rdi (1B) + push rsi (1B) + push rbp (1B) + mov rbp, rsp (3B) = 6B, RSP % 16 == 0.
+        x64_push(enc, RDI)
+        x64_push(enc, RSI)
+        x64_push(enc, RBP)
+        x64_mov_rr64(enc, RBP, RSP)
+        // Reserve a fixed 13-byte stack allocation slot:
+        //   < 4096B : `48 81 EC <imm32>` (7B) + 6x NOP (6B)
+        //   >= 4096B: `B8 <imm32>` (5B) + `E8 00 00 00 00` (`call __chkstk`, 5B) + `48 29 C4` (`sub rsp, rax`, 3B)
+        let alloc_slot = x64_pos(enc)
+        x64_rex(enc, true, 0, 0, RSP, false)
+        x64_b(enc, 0x81)
+        x64_modrm(enc, 3, 5, RSP)
+        x64_i32(enc, 0)
+        let mut ni: i64 = 0
+        while ni < 6 {
+            x64_b(enc, 0x90)
+            ni += 1
+        }
+        return alloc_slot
+    }
     x64_push(enc, RBP)
     x64_mov_rr64(enc, RBP, RSP)
     // Always emit 32-bit `48 81 EC <imm32>` so we can patch exact 16-byte aligned frame size.
@@ -188,7 +211,44 @@ pub fn dx_emit_prologue(enc: X64Encoder) -> i64 {
     return imm_off
 }
 
+pub fn dx_emit_epilogue_restore(enc: X64Encoder, abi: DxTargetAbi) -> i64 {
+    x64_mov_rr64(enc, RSP, RBP)
+    x64_pop(enc, RBP)
+    if abi == DxTargetAbi.Win64 {
+        x64_pop(enc, RSI)
+        x64_pop(enc, RDI)
+    }
+    let frame_restored = x64_pos(enc)
+    x64_ret(enc)
+    return frame_restored
+}
+
 pub fn dx_patch_frame_size(enc: X64Encoder, frame: DxFrame) -> i64 {
+    if frame.abi == DxTargetAbi.Win64 {
+        let locals_aligned = dx_align_up(frame.stack_bytes.index_get(0), 16)
+        let total_sub = locals_aligned + dx_abi_shadow_bytes(frame.abi)
+        let slot = frame.sub_rsp_imm_offset
+        if dx_abi_needs_chkstk(frame.abi, total_sub) {
+            // Patch 13-byte slot: `mov eax, total_sub; call __chkstk; sub rsp, rax`
+            binary_patch_le(enc.buf, slot, 0xB8, 1)
+            binary_patch_le(enc.buf, slot + 1, builtin.bitcast[u64](total_sub), 4)
+            binary_patch_le(enc.buf, slot + 5, 0xE8, 1)
+            binary_patch_le(enc.buf, slot + 6, 0, 4)
+            binary_patch_le(enc.buf, slot + 10, 0x48, 1)
+            binary_patch_le(enc.buf, slot + 11, 0x29, 1)
+            binary_patch_le(enc.buf, slot + 12, 0xC4, 1)
+            dx_require_extern(frame, "__chkstk")
+            enc.relocs.push(ElfRelocation {
+                offset: slot + 6,
+                target: "__chkstk",
+                kind: R_X86_64_PLT32,
+                addend: -4,
+            })
+        } else {
+            binary_patch_le(enc.buf, slot + 3, builtin.bitcast[u64](total_sub), 4)
+        }
+        return total_sub
+    }
     let aligned = dx_align_up(dx_max(16, frame.stack_bytes.index_get(0)), 16)
     binary_patch_le(enc.buf, frame.sub_rsp_imm_offset, builtin.bitcast[u64](aligned), 4)
     return aligned
@@ -205,6 +265,140 @@ pub fn dx_spill_parameters(
     return dx_spill_signature_params(module, enc, frame, f.signature.result, f.signature.params, f.borrow_mut_self)
 }
 
+struct DxWin64DeferredCopy {
+    kind: i64,          // 0 = direct stack slot -> local, 1 = indirect ptr in ptr_slot -> local, 2 = stack ptr -> ptr_slot + indirect copy
+    src_off: i64,       // stack [rbp + src_off] or ptr_slot [rbp + ptr_slot]
+    ptr_slot: i64,      // for kind == 2: store loaded stack ptr here before copying
+    dst_off: i64,       // [rbp + dst_off]
+    size: i64,
+}
+
+fn dx_spill_signature_params_win64(
+    module: LkpModule,
+    enc: X64Encoder,
+    frame: DxFrame,
+    result_type_id: i64,
+    params: Vec[LkpField],
+    borrow_mut_self: bool,
+) -> Result[void, String] {
+    let stack_base = dx_abi_incoming_stack_base(frame.abi)
+    let deferred = Vec[DxWin64DeferredCopy].new()
+    defer deferred.destroy()
+
+    let mut slot_idx: i64 = 0
+    let ret_abi = try dx_abi_classify_ret(frame.abi, module, result_type_id)
+    if ret_abi.pass_mode == DX_PASS_SRET {
+        x64_store_mem(enc, dx_abi_sret_gpr(frame.abi), RBP, frame.ret_sret_slot, 8)
+        slot_idx = 1
+    }
+
+    // Phase A: Capture all incoming registers (RCX/RDX/R8/R9, XMM0..XMM3) without clobbering any GPR.
+    let mut pi: i64 = 0
+    while pi < params.len() {
+        let param = params.index_get(pi)
+        if pi == 0 && borrow_mut_self {
+            let ptr_slot = dx_alloc_slot(frame, 8, 8)
+            let _save = frame.locals_map.insert("$borrow_self_ptr", DxLocalInfo {
+                name: "$borrow_self_ptr", source_name: "", type_id: param.type_id,
+                rbp_offset: ptr_slot, size: 8, align: 8, is_param: false,
+            })
+            let info = try dx_bind_local(module, frame, param.name, param.type_id, true)
+            if slot_idx < 4 {
+                x64_store_mem(enc, dx_abi_arg_gpr(frame.abi, slot_idx), RBP, ptr_slot, 8)
+                if info.size > 0 {
+                    deferred.push(DxWin64DeferredCopy {
+                        kind: 1, src_off: ptr_slot, ptr_slot: ptr_slot, dst_off: info.rbp_offset, size: info.size,
+                    })
+                }
+            } else {
+                let st_off = stack_base + (slot_idx - 4) * 8
+                deferred.push(DxWin64DeferredCopy {
+                    kind: 2, src_off: st_off, ptr_slot: ptr_slot, dst_off: info.rbp_offset, size: info.size,
+                })
+            }
+            slot_idx += 1
+            pi += 1
+            continue
+        }
+
+        let info = try dx_bind_local(module, frame, param.name, param.type_id, true)
+        let pabi = try dx_abi_classify_param(frame.abi, module, param.type_id)
+        if pabi.pass_mode == DX_PASS_VOID {
+            pi += 1
+            continue
+        }
+
+        if pabi.pass_mode == DX_PASS_INDIRECT_PTR {
+            let ptr_slot = dx_alloc_slot(frame, 8, 8)
+            if slot_idx < 4 {
+                x64_store_mem(enc, dx_abi_arg_gpr(frame.abi, slot_idx), RBP, ptr_slot, 8)
+                deferred.push(DxWin64DeferredCopy {
+                    kind: 1, src_off: ptr_slot, ptr_slot: ptr_slot, dst_off: info.rbp_offset, size: info.size,
+                })
+            } else {
+                let st_off = stack_base + (slot_idx - 4) * 8
+                deferred.push(DxWin64DeferredCopy {
+                    kind: 2, src_off: st_off, ptr_slot: ptr_slot, dst_off: info.rbp_offset, size: info.size,
+                })
+            }
+            slot_idx += 1
+            pi += 1
+            continue
+        }
+
+        // DX_PASS_DIRECT: scalar or power-of-two aggregate <= 8 bytes
+        if slot_idx < 4 {
+            if pabi.cls0 == DX_CLASS_SSE {
+                let tk = module.types.index_get(param.type_id).kind
+                x64_store_xmm_mem(enc, tk == "f64", dx_abi_arg_xmm(frame.abi, slot_idx), RBP, info.rbp_offset)
+            } else {
+                x64_store_mem(enc, dx_abi_arg_gpr(frame.abi, slot_idx), RBP, info.rbp_offset, info.size)
+            }
+        } else {
+            let st_off = stack_base + (slot_idx - 4) * 8
+            deferred.push(DxWin64DeferredCopy {
+                kind: 0, src_off: st_off, ptr_slot: 0, dst_off: info.rbp_offset, size: info.size,
+            })
+        }
+        slot_idx += 1
+        pi += 1
+    }
+
+    // Phase B: Perform all stack loads and indirect memory copies safely after registers are captured.
+    let mut di: i64 = 0
+    while di < deferred.len() {
+        let d = deferred.index_get(di)
+        if d.kind == 0 {
+            if d.size == 1 || d.size == 2 || d.size == 4 || d.size == 8 {
+                x64_load_mem(enc, R10, RBP, d.src_off, d.size, false)
+                x64_store_mem(enc, R10, RBP, d.dst_off, d.size)
+            } else if d.size > 0 {
+                x64_lea_mem(enc, RSI, RBP, d.src_off)
+                x64_lea_mem(enc, RDI, RBP, d.dst_off)
+                x64_mov_ri64(enc, RCX, builtin.bitcast[u64](d.size))
+                x64_rep_movsb(enc)
+            }
+        } else if d.kind == 1 {
+            if d.size > 0 {
+                x64_load_mem(enc, RSI, RBP, d.src_off, 8, false)
+                x64_lea_mem(enc, RDI, RBP, d.dst_off)
+                x64_mov_ri64(enc, RCX, builtin.bitcast[u64](d.size))
+                x64_rep_movsb(enc)
+            }
+        } else {
+            x64_load_mem(enc, RSI, RBP, d.src_off, 8, false)
+            x64_store_mem(enc, RSI, RBP, d.ptr_slot, 8)
+            if d.size > 0 {
+                x64_lea_mem(enc, RDI, RBP, d.dst_off)
+                x64_mov_ri64(enc, RCX, builtin.bitcast[u64](d.size))
+                x64_rep_movsb(enc)
+            }
+        }
+        di += 1
+    }
+    return Ok(void)
+}
+
 pub fn dx_spill_signature_params(
     module: LkpModule,
     enc: X64Encoder,
@@ -213,9 +407,12 @@ pub fn dx_spill_signature_params(
     params: Vec[LkpField],
     borrow_mut_self: bool,
 ) -> Result[void, String] {
+    if frame.abi == DxTargetAbi.Win64 {
+        return dx_spill_signature_params_win64(module, enc, frame, result_type_id, params, borrow_mut_self)
+    }
     let mut gpr_idx: i64 = 0
     let mut xmm_idx: i64 = 0
-    let mut incoming_stack_off: i64 = 16 // [rbp + 16] is first stack parameter
+    let mut incoming_stack_off: i64 = dx_abi_incoming_stack_base(frame.abi)
 
     let ret_abi = try dx_classify_abi(module, result_type_id)
     if ret_abi.eightbytes < 0 {

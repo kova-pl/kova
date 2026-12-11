@@ -1,15 +1,24 @@
-//! Linux x86_64 System V AMD64 type layout & 2-eightbyte ABI classifier (KOV-1391 / KOV-1393).
-//! Matches LLVM DataLayout (`e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128`).
+//! x86_64 System V AMD64 & Win64 type layout and target-ABI classifier (KOV-1391 / KOV-1393 / KOV-1467).
+//! Matches LLVM DataLayouts (`e-m:e-...` and `e-m:w-...`).
 
 package direct_x86_64
 
+import x86_64_enc.{RCX, RDI, RDX, RSI, R8, R9}
 import stage1.llvm_kir_parse.{LkpModule, LkpType}
 import std.collections.{Vec}
+
+pub enum DxTargetAbi { SysV, Win64 }
 
 pub const DX_CLASS_NONE: i64 = 0
 pub const DX_CLASS_INTEGER: i64 = 1
 pub const DX_CLASS_SSE: i64 = 2
 pub const DX_CLASS_MEMORY: i64 = 3
+
+pub const DX_PASS_VOID: i64 = 0
+pub const DX_PASS_DIRECT: i64 = 1
+pub const DX_PASS_SRET: i64 = 2
+pub const DX_PASS_INDIRECT_PTR: i64 = 3
+pub const DX_PASS_MEMORY_BYVAL: i64 = 4
 
 pub struct DxLayout {
     pub size: i64,
@@ -17,11 +26,61 @@ pub struct DxLayout {
 }
 
 pub struct DxAbiClass {
-    pub eightbytes: i64, // 0 (void), 1, 2, or -1 (MEMORY)
+    pub pass_mode: i64,
+    pub eightbytes: i64, // 0 (void), 1, 2, or -1 (MEMORY/SRET)
     pub cls0: i64,
     pub cls1: i64,
     pub size: i64,
     pub align: i64,
+}
+
+pub fn dx_abi_arg_gpr(abi: DxTargetAbi, idx: i64) -> i64 {
+    if abi == DxTargetAbi.Win64 {
+        if idx == 0 { return RCX }
+        if idx == 1 { return RDX }
+        if idx == 2 { return R8 }
+        if idx == 3 { return R9 }
+        return -1
+    }
+    if idx == 0 { return RDI }
+    if idx == 1 { return RSI }
+    if idx == 2 { return RDX }
+    if idx == 3 { return RCX }
+    if idx == 4 { return R8 }
+    if idx == 5 { return R9 }
+    return -1
+}
+
+pub fn dx_abi_arg_xmm(abi: DxTargetAbi, idx: i64) -> i64 {
+    let limit = if abi == DxTargetAbi.Win64 { 4 } else { 8 }
+    if idx >= 0 && idx < limit { return idx }
+    return -1
+}
+
+pub fn dx_abi_sret_gpr(abi: DxTargetAbi) -> i64 {
+    return dx_abi_arg_gpr(abi, 0)
+}
+
+pub fn dx_abi_max_gpr_args(abi: DxTargetAbi) -> i64 {
+    return if abi == DxTargetAbi.Win64 { 4 } else { 6 }
+}
+
+pub fn dx_abi_max_xmm_args(abi: DxTargetAbi) -> i64 {
+    return if abi == DxTargetAbi.Win64 { 4 } else { 8 }
+}
+
+pub fn dx_abi_shadow_bytes(abi: DxTargetAbi) -> i64 {
+    return if abi == DxTargetAbi.Win64 { 32 } else { 0 }
+}
+
+pub fn dx_abi_incoming_stack_base(abi: DxTargetAbi) -> i64 {
+    // SysV: [rbp+0]=rbp, [rbp+8]=ret, [rbp+16]=stack arg 0.
+    // Win64: [rbp+0]=rbp, [rbp+8]=rsi, [rbp+16]=rdi, [rbp+24]=ret, [rbp+32..63]=shadow, [rbp+64]=arg 5.
+    return if abi == DxTargetAbi.Win64 { 64 } else { 16 }
+}
+
+pub fn dx_abi_needs_chkstk(abi: DxTargetAbi, sub_bytes: i64) -> bool {
+    return abi == DxTargetAbi.Win64 && sub_bytes >= 4096
 }
 
 pub fn dx_align_up(value: i64, alignment: i64) -> i64 {
@@ -311,10 +370,16 @@ fn dx_classify_at(module: LkpModule, type_id: i64, base_off: i64, classes: Vec[i
 pub fn dx_classify_abi(module: LkpModule, type_id: i64) -> Result[DxAbiClass, String] {
     let lay = try dx_type_layout(module, type_id)
     if lay.size == 0 {
-        return Ok(DxAbiClass { eightbytes: 0, cls0: DX_CLASS_NONE, cls1: DX_CLASS_NONE, size: 0, align: lay.align })
+        return Ok(DxAbiClass {
+            pass_mode: DX_PASS_VOID, eightbytes: 0, cls0: DX_CLASS_NONE, cls1: DX_CLASS_NONE,
+            size: 0, align: lay.align,
+        })
     }
     if lay.size > 16 {
-        return Ok(DxAbiClass { eightbytes: -1, cls0: DX_CLASS_MEMORY, cls1: DX_CLASS_MEMORY, size: lay.size, align: lay.align })
+        return Ok(DxAbiClass {
+            pass_mode: DX_PASS_MEMORY_BYVAL, eightbytes: -1, cls0: DX_CLASS_MEMORY, cls1: DX_CLASS_MEMORY,
+            size: lay.size, align: lay.align,
+        })
     }
     let classes = Vec[i64].new()
     defer classes.destroy()
@@ -324,10 +389,78 @@ pub fn dx_classify_abi(module: LkpModule, type_id: i64) -> Result[DxAbiClass, St
     let c0 = classes.index_get(0)
     let c1 = classes.index_get(1)
     if c0 == DX_CLASS_MEMORY || c1 == DX_CLASS_MEMORY {
-        return Ok(DxAbiClass { eightbytes: -1, cls0: DX_CLASS_MEMORY, cls1: DX_CLASS_MEMORY, size: lay.size, align: lay.align })
+        return Ok(DxAbiClass {
+            pass_mode: DX_PASS_MEMORY_BYVAL, eightbytes: -1, cls0: DX_CLASS_MEMORY, cls1: DX_CLASS_MEMORY,
+            size: lay.size, align: lay.align,
+        })
     }
     let ebs = if lay.size > 8 { 2 } else { 1 }
     let eff0 = if c0 == DX_CLASS_NONE { DX_CLASS_INTEGER } else { c0 }
     let eff1 = if ebs == 2 && c1 == DX_CLASS_NONE { DX_CLASS_INTEGER } else { c1 }
-    return Ok(DxAbiClass { eightbytes: ebs, cls0: eff0, cls1: eff1, size: lay.size, align: lay.align })
+    return Ok(DxAbiClass {
+        pass_mode: DX_PASS_DIRECT, eightbytes: ebs, cls0: eff0, cls1: eff1,
+        size: lay.size, align: lay.align,
+    })
+}
+
+fn dx_is_win64_reg_size(size: i64) -> bool {
+    return size == 1 || size == 2 || size == 4 || size == 8
+}
+
+fn dx_classify_win64(module: LkpModule, type_id: i64, is_ret: bool) -> Result[DxAbiClass, String] {
+    let lay = try dx_type_layout(module, type_id)
+    if lay.size == 0 {
+        return Ok(DxAbiClass {
+            pass_mode: DX_PASS_VOID, eightbytes: 0, cls0: DX_CLASS_NONE, cls1: DX_CLASS_NONE,
+            size: 0, align: lay.align,
+        })
+    }
+    if dx_is_scalar_reg_type(module, type_id) {
+        let tk = module.types.index_get(type_id).kind
+        let cls = if dx_is_float_kind(tk) { DX_CLASS_SSE } else { DX_CLASS_INTEGER }
+        return Ok(DxAbiClass {
+            pass_mode: DX_PASS_DIRECT, eightbytes: 1, cls0: cls, cls1: DX_CLASS_NONE,
+            size: lay.size, align: lay.align,
+        })
+    }
+    // Win64 x64 ABI (matching compiler/target_abi.keel): only power-of-two aggregates
+    // of 1, 2, 4, or 8 bytes are passed/returned directly in a single integer register.
+    if dx_is_win64_reg_size(lay.size) {
+        return Ok(DxAbiClass {
+            pass_mode: DX_PASS_DIRECT, eightbytes: 1, cls0: DX_CLASS_INTEGER, cls1: DX_CLASS_NONE,
+            size: lay.size, align: lay.align,
+        })
+    }
+    if is_ret {
+        return Ok(DxAbiClass {
+            pass_mode: DX_PASS_SRET, eightbytes: -1, cls0: DX_CLASS_MEMORY, cls1: DX_CLASS_MEMORY,
+            size: lay.size, align: lay.align,
+        })
+    }
+    // Win64 CallerCopy: caller copies aggregate into a 16-byte-aligned temporary and passes its pointer.
+    return Ok(DxAbiClass {
+        pass_mode: DX_PASS_INDIRECT_PTR, eightbytes: 1, cls0: DX_CLASS_INTEGER, cls1: DX_CLASS_NONE,
+        size: lay.size, align: lay.align,
+    })
+}
+
+pub fn dx_abi_classify_param(abi: DxTargetAbi, module: LkpModule, type_id: i64) -> Result[DxAbiClass, String] {
+    if abi == DxTargetAbi.Win64 {
+        return dx_classify_win64(module, type_id, false)
+    }
+    return dx_classify_abi(module, type_id)
+}
+
+pub fn dx_abi_classify_ret(abi: DxTargetAbi, module: LkpModule, type_id: i64) -> Result[DxAbiClass, String] {
+    if abi == DxTargetAbi.Win64 {
+        return dx_classify_win64(module, type_id, true)
+    }
+    let sysv = try dx_classify_abi(module, type_id)
+    if sysv.eightbytes < 0 {
+        return Ok(DxAbiClass {
+            pass_mode: DX_PASS_SRET, eightbytes: -1, cls0: sysv.cls0, cls1: sysv.cls1,
+            size: sysv.size, align: sysv.align,
+        })
+    }
+    return Ok(sysv)
 }
