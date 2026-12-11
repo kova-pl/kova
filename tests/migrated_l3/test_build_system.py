@@ -81,7 +81,7 @@ def discard_cached_checkout(path: Path) -> None:
 class Case(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory(prefix="keel-build-py-")
-        self.work = Path(self.tmp.name)
+        self.work = Path(self.tmp.name).resolve()
         self.env = {
             **os.environ,
             "KEEL_GLOBAL_CACHE_DIR": str(self.work / "global-cache"),
