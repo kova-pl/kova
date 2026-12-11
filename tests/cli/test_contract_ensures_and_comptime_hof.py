@@ -104,6 +104,19 @@ fn target(x: i64) -> i64 {{ return x }}
                 result = self.invoke("check", source, status=1)
                 self.assertIn(diagnostic, result.stderr)
 
+    def test_old_reads_parameters_including_result_in_a_void_function(self):
+        source = self.source("""\
+@ensures(old(result) == old(x))
+fn target(result: i64, x: i64) {}
+""")
+        analysis = self.directory / "analysis.json"
+        self.invoke("check", source, f"--emit-analysis={analysis}")
+        functions = json.loads(analysis.read_text())["functions"]
+        target = next(fn for fn in functions if fn["name"] == "target")
+        self.assertEqual(target["annotations"][0]["typed_expr"], [
+            "bin", "==", ["old", ["var", "result"]], ["old", ["var", "x"]],
+        ])
+
     def test_mutable_and_unique_arguments_are_forwarded(self):
         self.invoke("check", FIXTURE)
         self.invoke("run", FIXTURE)
