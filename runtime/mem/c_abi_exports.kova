@@ -1,7 +1,8 @@
 package rt.mem.c_abi_exports
 
+import rt.mem.allocation.{calloc, free}
 import rt.mem.gc_exports
-import rt.mem.local_gc.{create, destroy, pin, request_collect, set_scope}
+import rt.mem.local_gc.{Scope, create, destroy, pin, request_collect, set_scope}
 import rt.mem.gc_retention.{GcRetention, gc_retention}
 import rt.mem.legacy.{
     ChunkPool, ManagedRef, PoolStats, adjust_borrow, chunk_pool_acquire, chunk_pool_destroy,
@@ -66,13 +67,36 @@ fn c_borrow_write_begin_ref(value: ManagedRef) -> bool {
     return adjust_borrow(value, true, true, false)
 }
 
-extern "C" fn keel_mem_gc_install_scope(gc: usize) -> usize
+type ScopeCleanup = extern "C" fn(usize, i32)
+extern "C" fn keel_cleanup_push(node: usize, kind: u32, cleanup: ScopeCleanup, context: usize)
+
+fn scope_cleanup(address: usize) {
+    let gc = unsafe { (*ptr.from_addr[*const Scope](address)).collector }
+    if gc != 0 { set_scope(gc, 0) }
+    unsafe { free(address) }
+    destroy(gc)
+}
+
+@export("keel_mem_gc_install_scope")
+fn install_scope(gc: usize) -> usize {
+    let address = unsafe { calloc(1, sizeof[Scope]() as usize) }
+    if address == 0 { return 0 }
+    unsafe {
+        let scope = ptr.from_addr[*mut Scope](address)
+        let mut entry = *scope
+        entry.collector = gc
+        *scope = entry
+        let cleanup: ScopeCleanup = |arg: usize, _reason: i32| { scope_cleanup(arg) }
+        keel_cleanup_push(address, 2, cleanup, address)
+    }
+    return address
+}
 
 @export("keel_local_gc_create_scoped")
 fn gc_create_scoped(budget: i64) -> usize {
     let gc = create(budget)
     if gc == 0 { return 0 }
-    let scope = unsafe { keel_mem_gc_install_scope(gc) }
+    let scope = install_scope(gc)
     if scope == 0 {
         destroy(gc)
         return 0

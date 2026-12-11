@@ -2,6 +2,7 @@
 package rt.mem.local_gc
 
 import rt.mem.allocation.{calloc, free, memset}
+import rt.mem.owners.{Imports, Pin, adjust_pin, import_island, release_imports, require_unpinned}
 
 const CHUNK_BYTES: usize = 65536
 const SMALL_MAX: usize = 128
@@ -42,19 +43,6 @@ struct ChunkIndex {
 }
 
 @repr(.c)
-struct Pin {
-    fiber: u64,
-    depth: u32,
-}
-
-@repr(.c)
-struct Imports {
-    islands: usize,
-    count: usize,
-    capacity: usize,
-}
-
-@repr(.c)
 struct Collector {
     mgr_id: u64,
     budget: u64,
@@ -90,14 +78,42 @@ extern "C" fn keel_mem_gc_acquire_page(id: u64) -> usize
 extern "C" fn keel_mem_gc_release_page(page: usize)
 extern "C" fn keel_mem_gc_poison_enabled() -> bool
 extern "C" fn keel_mem_gc_scrub(payload: usize, size: usize)
-extern "C" fn keel_mem_gc_pin(owner: usize, fiber: u64, ending: bool) -> bool
-extern "C" fn keel_mem_gc_require_unpinned(depth: u32) -> bool
-extern "C" fn keel_mem_gc_prepare_destroy(scope: usize, depth: u32) -> bool
-extern "C" fn keel_mem_gc_import(imports: usize, island: usize) -> usize
-extern "C" fn keel_mem_gc_release_imports(imports: usize)
-extern "C" fn keel_mem_gc_bad_root()
-extern "C" fn keel_mem_gc_bad_edge()
+extern "C" fn keel_trap(message: String)
 extern "C" fn keel_mem_gc_record_collection(reclaimed: u64)
+
+@repr(.c)
+pub struct Scope {
+    previous: usize,
+    cleanup: usize,
+    context: usize,
+    kind: u32,
+    armed: u32,
+    pub collector: usize,
+}
+
+@export("keel_mem_gc_prepare_destroy")
+fn prepare_destroy(scope: *mut Scope, depth: u32) -> bool {
+    if !require_unpinned(depth) { return false }
+    if builtin.addr(scope) != 0 {
+        // A saved unwind mark may still name the cleanup node.
+        unsafe {
+            let mut entry = *scope
+            entry.collector = 0
+            *scope = entry
+        }
+    }
+    return true
+}
+
+@export("keel_mem_gc_bad_root")
+fn bad_root() {
+    unsafe { keel_trap("local GC root must be a live object with its exact trace descriptor") }
+}
+
+@export("keel_mem_gc_bad_edge")
+fn bad_edge() {
+    unsafe { keel_trap("local GC trace offset exceeds object size") }
+}
 
 // The private allocations place the class tables after the fixed-size state.
 fn index_address(gc: usize) -> usize { return gc + sizeof[Collector]() as usize }
@@ -170,11 +186,11 @@ pub fn request_collect(gc: usize) -> bool {
 }
 
 pub fn pin(gc: usize, fiber: u64, ending: bool) -> bool {
-    return gc != 0 && unsafe { keel_mem_gc_pin(pin_address(gc), fiber, ending) }
+    return gc != 0 && adjust_pin(unsafe { ptr.from_addr[*mut Pin](pin_address(gc)) }, fiber, ending)
 }
 
 pub fn import_frozen(gc: usize, island: usize) -> usize {
-    return if gc == 0 { 0 } else { unsafe { keel_mem_gc_import(imports_address(gc), island) } }
+    return if gc == 0 { 0 } else { import_island(unsafe { ptr.from_addr[*mut Imports](imports_address(gc)) }, island) }
 }
 
 fn bucket_address(buckets: usize, count: usize, page: usize) -> usize {
@@ -334,7 +350,7 @@ pub fn set_root(gc: usize, address: usize, trace: usize) {
         valid = slot != 0 && load[Slot](slot).trace == trace
     }
     if !valid {
-        unsafe { keel_mem_gc_bad_root() }
+        bad_root()
         return
     }
     state.root = address
@@ -405,7 +421,7 @@ fn mark(gc: usize, epoch: u32) -> bool {
         for i in 0..(trace.edge_count as i64) {
             let next = edge(gc, slot, trace, i as u32, epoch)
             if next == 1 {
-                unsafe { keel_mem_gc_bad_edge() }
+                bad_edge()
                 return false
             }
             if next != 0 {
@@ -471,7 +487,7 @@ fn sweep(gc: usize, state: Collector, mut stats: Stats, epoch: u32) -> Stats {
 }
 
 pub fn collect(gc: usize) {
-    if gc == 0 || !unsafe { keel_mem_gc_require_unpinned(pin_depth(gc)) } { return }
+    if gc == 0 || !require_unpinned(pin_depth(gc)) { return }
     let epoch = next_epoch(gc)
     if !mark(gc, epoch) { return }
     let mut state = load[Collector](gc)
@@ -495,7 +511,7 @@ pub fn maybe_collect(gc: usize) {
 pub fn destroy(gc: usize) {
     if gc == 0 { return }
     let state = load[Collector](gc)
-    if !unsafe { keel_mem_gc_prepare_destroy(state.scope, pin_depth(gc)) } { return }
+    if !prepare_destroy(unsafe { ptr.from_addr[*mut Scope](state.scope) }, pin_depth(gc)) { return }
     let index = load[ChunkIndex](index_address(gc))
     let mut page = index.first
     while page != 0 {
@@ -511,7 +527,7 @@ pub fn destroy(gc: usize) {
         page = chunk.next
     }
     unsafe {
-        keel_mem_gc_release_imports(imports_address(gc))
+        release_imports(ptr.from_addr[*const Imports](imports_address(gc)))
         free(index.buckets)
         free(gc)
     }

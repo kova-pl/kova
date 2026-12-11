@@ -609,7 +609,7 @@ set(_keel_wasm_micro_sources
     runtime/native/rt_types_core.c
     runtime/native/rt_stackless.c
 )
-set(_keel_wasm_gc_sources runtime/mem/gc_pal.c)
+set(_keel_wasm_gc_sources runtime/native/rt_mem_gc_pages.c)
 set(_keel_wasm_collections_sources runtime/native/rt_collections.c)
 set(_keel_wasm_bytes_sources runtime/native/rt_bytes.c)
 set(_keel_wasm_err_sources runtime/native/rt_cold_storage_pal.c)
