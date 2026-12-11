@@ -1,7 +1,6 @@
-/* The portable seed can initialize borrowed tokens and release native task
- * records. Creating an owned cancellation tree requires the Kova runtime. */
-#include "keel/runtime/rt_conc.h"
-#include "keel/runtime/rt_internal.h"
+/* The portable seed can initialize borrowed tokens, park without a token,
+ * and release native records. Live subscriptions require the Kova runtime. */
+#include "rt_cancel_internal.h"
 
 #include <stdlib.h>
 
@@ -24,3 +23,35 @@ keel_cancel_state_t* kova_cancel_create_owned(keel_cancel_state_t* parent, int64
     (void)deadline;
     abort();
 }
+
+bool kova_cancel_is_set_locked(const keel_cancel_state_t* state) {
+    for (; state; state = state->shielded ? NULL : state->parent) {
+        if (state->canceled) return true;
+    }
+    return false;
+}
+
+bool keel_cancel_is_canceled(const keel_cancel_state_t* state) { return kova_cancel_is_set_locked(state); }
+
+bool kova_cancel_attach(keel_cancel_subscription_t* sub, keel_cancel_state_t* state,
+                        keel_exec_rec_t* task, keel_cancel_notify_fn notify, void* arg) {
+    if (state) abort();
+    *sub = (keel_cancel_subscription_t){.task = task, .notify = notify, .arg = arg};
+    return false;
+}
+
+void kova_cancel_detach(keel_cancel_subscription_t* sub) { if (sub->state) abort(); }
+
+void kova_cancel_unlink_locked(keel_cancel_subscription_t** head, keel_cancel_subscription_t* sub) {
+    (void)head;
+    (void)sub;
+    abort();
+}
+
+keel_cancel_subscription_t* keel_cancel_subscribe(keel_cancel_state_t* state, keel_cancel_notify_fn notify, void* arg) {
+    (void)arg;
+    if (state && notify) abort();
+    return NULL;
+}
+
+void keel_cancel_unsubscribe(keel_cancel_subscription_t* sub) { if (sub) abort(); }

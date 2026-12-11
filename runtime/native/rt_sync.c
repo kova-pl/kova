@@ -2,6 +2,7 @@
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_keel_abi.h"
 #include "keel/runtime/rt_types.h"
+#include "rt_cancel_internal.h"
 #include "rt_sched_sync_internal.h"
 
 #if defined(__linux__)
@@ -85,20 +86,6 @@ size_t keel_wait_queue_wake_all(keel_wait_queue_t* q) {
     return woken;
 }
 
-/* Only live subscriptions enter the registry. A child with no waiters
- * needs no registration or destructor, and a parent never retains a child
- * stack address after its last subscription is removed. */
-struct keel_cancel_subscription {
-    keel_cancel_subscription_t* prev;
-    keel_cancel_subscription_t* next;
-    keel_cancel_state_t* state;
-    keel_exec_rec_t* task;
-    keel_cancel_notify_fn notify;
-    void* arg;
-    bool linked;
-    bool firing;
-};
-
 static keel_os_mutex_t cancel_gate;
 static keel_os_cond_t cancel_drained;
 static keel_cancel_subscription_t* subscriptions;
@@ -147,46 +134,17 @@ static void sync_ensure_init(void) {
 }
 #endif
 
-static bool cancel_is_set_locked(const keel_cancel_state_t* cs) {
-    for (; cs; cs = cs->shielded ? NULL : cs->parent) {
-        if (cs->canceled) return true;
-    }
-    return false;
-}
+typedef struct {
+    keel_os_mutex_t* gate;
+    keel_os_cond_t* drained;
+    keel_cancel_subscription_t** head;
+} kova_cancel_registry_t;
 
-static void cancel_unlink_locked(keel_cancel_subscription_t* sub) {
-    if (sub->prev) sub->prev->next = sub->next;
-    else subscriptions = sub->next;
-    if (sub->next) sub->next->prev = sub->prev;
-    sub->linked = false;
-}
-
-static bool cancel_attach(keel_cancel_subscription_t* sub, keel_cancel_state_t* state,
-                          keel_exec_rec_t* task, keel_cancel_notify_fn notify, void* arg) {
-    *sub = (keel_cancel_subscription_t){.state = state, .task = task, .notify = notify, .arg = arg};
-    if (!state) return false;
+const kova_cancel_registry_t* kova_cancel_registry(void) {
+    static const kova_cancel_registry_t registry = {&cancel_gate, &cancel_drained, &subscriptions};
     sync_ensure_init();
-    keel_os_mutex_lock(&cancel_gate);
-    bool canceled = cancel_is_set_locked(state) || keel_task_exec_canceled(task);
-    if (!canceled) {
-        sub->next = subscriptions;
-        if (subscriptions) subscriptions->prev = sub;
-        subscriptions = sub;
-        sub->linked = true;
-    }
-    keel_os_mutex_unlock(&cancel_gate);
-    if (canceled) notify(arg);
-    return !canceled;
+    return &registry;
 }
-
-static void cancel_detach(keel_cancel_subscription_t* sub) {
-    keel_os_mutex_lock(&cancel_gate);
-    if (sub->linked) cancel_unlink_locked(sub);
-    while (sub->firing) keel_os_cond_wait(&cancel_drained, &cancel_gate, 0);
-    keel_os_mutex_unlock(&cancel_gate);
-}
-
-keel_cancel_state_t* kova_cancel_create_owned(keel_cancel_state_t* parent, int64_t deadline_ns);
 
 typedef struct {
     keel_cancel_state_t* state;
@@ -213,8 +171,8 @@ static void cancel_propagate(void* arg) {
     keel_cancel_subscription_t* pending = NULL;
     for (keel_cancel_subscription_t* sub = subscriptions; sub;) {
         keel_cancel_subscription_t* next = sub->next;
-        if ((task && sub->task == task) || (first && cancel_is_set_locked(sub->state))) {
-            cancel_unlink_locked(sub);
+        if ((task && sub->task == task) || (first && kova_cancel_is_set_locked(sub->state))) {
+            kova_cancel_unlink_locked(&subscriptions, sub);
             sub->firing = true;
             sub->next = pending;
             pending = sub;
@@ -247,35 +205,6 @@ void keel_cancel_notify_task(keel_exec_rec_t* task, keel_cancel_state_t* task_st
     /* The carrier publishes sticky cancellation before we scan. Concurrent
      * attaches either join this scan or observe cancellation themselves. */
     cancel_trigger(task_state, task);
-}
-
-bool keel_cancel_is_canceled(const keel_cancel_state_t* cs) {
-    if (!cs) return false;
-    sync_ensure_init();
-    keel_os_mutex_lock(&cancel_gate);
-    bool canceled = cancel_is_set_locked(cs);
-    keel_os_mutex_unlock(&cancel_gate);
-    return canceled;
-}
-
-keel_cancel_subscription_t* keel_cancel_subscribe(keel_cancel_state_t* cs,
-                                                  keel_cancel_notify_fn notify, void* arg) {
-    if (!cs || !notify) return NULL;
-    keel_cancel_subscription_t* sub = malloc(sizeof(*sub));
-    if (!sub) abort();
-    keel_exec_rec_t* task = cs->shielded ? NULL : keel_task_interruptible_exec();
-    if (task) keel_exec_retain(task);
-    if (cancel_attach(sub, cs, task, notify, arg)) return sub;
-    if (task) keel_exec_release(task);
-    free(sub);
-    return NULL;
-}
-
-void keel_cancel_unsubscribe(keel_cancel_subscription_t* sub) {
-    if (!sub) return;
-    cancel_detach(sub);
-    if (sub->task) keel_exec_release(sub->task);
-    free(sub);
 }
 
 _Static_assert((int)KEEL_WAIT_OK == (int)KEEL_WAIT_COMPLETED, "wait status mismatch");
@@ -359,11 +288,11 @@ static void sync_subscribe(sync_cancellation_t* reg, sync_request_t* request,
                            size_t arm, keel_cancel_state_t* cancel) {
     reg->request = request;
     reg->arm = arm;
-    cancel_attach(&reg->subscription, cancel, NULL, sync_cancel, reg);
+    kova_cancel_attach(&reg->subscription, cancel, NULL, sync_cancel, reg);
 }
 
 static void sync_unsubscribe(sync_cancellation_t* reg) {
-    if (reg->subscription.state) cancel_detach(&reg->subscription);
+    if (reg->subscription.state) kova_cancel_detach(&reg->subscription);
 }
 
 static void sync_add_deadline(sync_limits_t* limits, int64_t deadline, size_t arm) {
@@ -392,13 +321,13 @@ static bool sync_has_cancel(const sync_limits_t* limits) {
 
 static keel_wait_outcome_t sync_interrupted_locked(const sync_limits_t* limits, size_t* arm) {
     if (!limits) return KEEL_WAIT_PENDING;
-    if (keel_task_exec_canceled(limits->task) || cancel_is_set_locked(limits->cancel)) {
+    if (keel_task_exec_canceled(limits->task) || kova_cancel_is_set_locked(limits->cancel)) {
         *arm = limits->cancel_arm;
         return KEEL_WAIT_CANCELED;
     }
     for (size_t i = 0; i < limits->count; ++i) {
         const keel_select_arm_t* candidate = &limits->arms[i];
-        if (candidate->kind == KEEL_SELECT_CANCEL && cancel_is_set_locked(candidate->as.cancel)) {
+        if (candidate->kind == KEEL_SELECT_CANCEL && kova_cancel_is_set_locked(candidate->as.cancel)) {
             *arm = i;
             return KEEL_WAIT_CANCELED;
         }
@@ -1529,12 +1458,12 @@ static void group_child_run(void* arg) {
     }
 
     if (group->sticky_children) {
-        cancel_attach(&child->task_cancellation, group->cancel, NULL, group_cancel_child,
+        kova_cancel_attach(&child->task_cancellation, group->cancel, NULL, group_cancel_child,
                       keel_task_current_exec());
     }
     int64_t result = 0;
     int status = child->fn(group->cancel, child->arg, &result);
-    if (group->sticky_children) cancel_detach(&child->task_cancellation);
+    if (group->sticky_children) kova_cancel_detach(&child->task_cancellation);
     if (status && !group->detached) {
         keel_os_mutex_lock(&group->drain.gate);
         bool fail_fast = status > 0 && !group->first_error;

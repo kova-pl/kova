@@ -5,8 +5,8 @@ import argparse
 from pathlib import Path
 
 
-# KOV-1435 retires C cold errors and cancellation ownership, including their seed compatibility in the budget.
-DEFAULT_MAX_LINES = 41_973
+# KOV-1435 migrates cold errors and cancellation to Kova and budgets the seed stubs.
+DEFAULT_MAX_LINES = 41_955
 
 
 def main():
