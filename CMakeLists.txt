@@ -19,7 +19,6 @@ option(KOVA_STATIC_TOOLCHAIN
     OFF)
 option(KOVA_STATIC_DIST "Build with the static distribution toolchain" OFF)
 option(KOVA_RT_PURE_TYPES "Use Kova implementations of native runtime data structures" OFF)
-option(KOVA_RT_PURE_CAUSAL "Use Kova task causal slots in the native runtime" OFF)
 if(KOVA_STATIC_DIST)
     set(KOVA_STATIC_TOOLCHAIN ON)
 endif()
@@ -613,7 +612,7 @@ set(_keel_wasm_micro_sources
 set(_keel_wasm_gc_sources runtime/mem/gc_pal.c)
 set(_keel_wasm_collections_sources runtime/native/rt_collections.c)
 set(_keel_wasm_bytes_sources runtime/native/rt_bytes.c)
-set(_keel_wasm_err_sources runtime/native/rt_err_cold.c runtime/native/rt_cold_storage_pal.c)
+set(_keel_wasm_err_sources runtime/native/rt_cold_storage_pal.c)
 set(_keel_wasm_json_sources runtime/native/rt_wasm_json.c)
 set(_keel_wasm_debug_sources runtime/native/rt_wasm_debug.c)
 set(_keel_wasm_task_sources runtime/native/rt_task_local.c)
@@ -659,16 +658,16 @@ if(KOVA_RT_PURE_TYPES)
     set_property(SOURCE runtime/native/rt_types_legacy.c APPEND PROPERTY COMPILE_DEFINITIONS
         ${_kova_legacy_json_definitions})
 endif()
-if(KOVA_RT_PURE_CAUSAL AND (KEEL_PREBUILT_RUNTIME_DIR OR _keel_compiler_only OR
-                          NOT CMAKE_SYSTEM_NAME MATCHES "^(Darwin|Linux|Windows)$"))
-    message(FATAL_ERROR "KOVA_RT_PURE_CAUSAL requires a source native runtime")
-endif()
 if(NOT KEEL_PREBUILT_RUNTIME_DIR AND NOT _keel_compiler_only)
     set(_kova_cold_roots
         "${CMAKE_CURRENT_SOURCE_DIR}/runtime/err/cold_view.kova"
         "${CMAKE_CURRENT_SOURCE_DIR}/runtime/err/cold_records.kova"
         "${CMAKE_CURRENT_SOURCE_DIR}/runtime/err/cold_aggregate.kova"
         "${CMAKE_CURRENT_SOURCE_DIR}/runtime/err/cold_storage.kova")
+    set(_kova_wasm_err_roots ${_kova_cold_roots}
+        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/err/task_causal_wasm.kova")
+    set(_kova_native_err_roots ${_kova_cold_roots}
+        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/err/task_causal.kova")
 endif()
 
 # Use a target-capable Clang independently of the host C/C++ compiler.
@@ -784,7 +783,7 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
                 list(APPEND objects "${directory}/standalone/${pure_stem}.o")
             endif()
             if(pack STREQUAL "err")
-                foreach(piece IN LISTS _kova_cold_roots)
+                foreach(piece IN LISTS _kova_wasm_err_roots)
                     get_filename_component(stem "${piece}" NAME_WE)
                     list(APPEND objects "${directory}/standalone/${stem}.o")
                 endforeach()
@@ -802,7 +801,7 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
                 list(APPEND objects "${directory}/pic/${pure_stem}.o")
             endif()
             if(pack STREQUAL "err")
-                foreach(piece IN LISTS _kova_cold_roots)
+                foreach(piece IN LISTS _kova_wasm_err_roots)
                     get_filename_component(stem "${piece}" NAME_WE)
                     list(APPEND objects "${directory}/pic/${stem}.o")
                 endforeach()
@@ -885,10 +884,6 @@ add_library(keel_rt_sys_objects OBJECT
     ${_keel_wasm_crypto_sources}
     runtime/native/rt_debug.c
 )
-if(KOVA_RT_PURE_CAUSAL)
-    target_compile_definitions(keel_rt_core_objects PRIVATE KOVA_RT_PURE_CAUSAL)
-    target_compile_definitions(keel_rt_sys_objects PRIVATE KOVA_RT_PURE_CAUSAL)
-endif()
 if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_sources(keel_rt_sys_objects PRIVATE runtime/native/rt_bench_native.c runtime/native/rt_bench_profile.c)
 endif()
@@ -1630,7 +1625,7 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
     add_library(keel_seed_wait_stubs OBJECT bootstrap/seed_wait_stubs.c)
     target_include_directories(keel_seed_wait_stubs PRIVATE runtime/abi/include)
     set(_keel_seed_causal_inputs)
-    if(KOVA_RT_PURE_CAUSAL AND NOT KEEL_PREBUILT_RUNTIME_DIR)
+    if(NOT KEEL_PREBUILT_RUNTIME_DIR)
         add_library(keel_seed_causal_stubs OBJECT bootstrap/seed_causal_stubs.c)
         target_include_directories(keel_seed_causal_stubs PRIVATE runtime/abi/include runtime/native)
         set(_keel_seed_causal_inputs "$<TARGET_OBJECTS:keel_seed_causal_stubs>")
@@ -2154,10 +2149,7 @@ foreach(piece IN LISTS _kova_rt_subsystem_candidates)
 endforeach()
 list(REMOVE_DUPLICATES _kova_rt_subsystem_roots)
 list(APPEND _kova_rt_subsystem_roots ${_kova_native_core_roots})
-list(APPEND _kova_rt_subsystem_roots ${_kova_cold_roots})
-if(KOVA_RT_PURE_CAUSAL)
-    list(APPEND _kova_rt_subsystem_roots "${CMAKE_CURRENT_SOURCE_DIR}/runtime/err/task_causal.kova")
-endif()
+list(APPEND _kova_rt_subsystem_roots ${_kova_native_err_roots})
 if(KOVA_RT_PURE_TYPES)
     list(APPEND _kova_rt_subsystem_roots
         "${_kova_native_retry_counter}" "${_kova_pure_collections}" "${_kova_pure_bytes}" "${_kova_pure_json}")
@@ -2206,9 +2198,6 @@ if(KOVA_RT_PURE_TYPES)
     string(APPEND _kova_rt_inputs "${_kova_rt_types_cache_option}\n")
 endif()
 string(APPEND _kova_rt_inputs "native-core=kova\n")
-if(KOVA_RT_PURE_CAUSAL)
-    string(APPEND _kova_rt_inputs "KOVA_RT_PURE_CAUSAL=ON\n")
-endif()
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_kova_rt_sources})
 foreach(source IN LISTS _kova_rt_sources)
     file(RELATIVE_PATH relative "${CMAKE_CURRENT_SOURCE_DIR}" "${source}")
@@ -2220,7 +2209,7 @@ file(CONFIGURE OUTPUT "${_kova_rt_source_manifest}" CONTENT "@_kova_rt_inputs@" 
 # The seed and Stage-1 link native archives. Compile the freestanding Wasm
 # packs after Stage-1 exists so the packs do not feed back into bootstrap.
 if(NOT KEEL_PREBUILT_RUNTIME_DIR)
-    set(_kova_wasm_pieces "${_kova_rt_gc_exports}" ${_kova_cold_roots})
+    set(_kova_wasm_pieces "${_kova_rt_gc_exports}" ${_kova_wasm_err_roots})
     if(KOVA_RT_PURE_TYPES)
         list(APPEND _kova_wasm_pieces "${_kova_pure_micro}" "${_kova_pure_collections}"
              "${_kova_pure_bytes}" "${_kova_pure_json}")
@@ -2307,7 +2296,6 @@ elseif(_keel_development_config AND NOT KEEL_PREBUILT_RUNTIME_DIR AND _keel_llvm
             OPTIONS "${PROJECT_VERSION}" "${_kova_rt_producer_kind}" "${_keel_llvm-bridge_cache_key}"
                 "${KEEL_CACHE_STAGE1_OBJECTS}" "${KOVA_BOOTSTRAP_CGU_COUNT}"
                 ${_kova_rt_types_cache_option}
-                "KOVA_RT_PURE_CAUSAL=${KOVA_RT_PURE_CAUSAL}"
                 ${_kova_rt_sync_opt} ${_kova_rt_target_args})
         if(_keel_runtime-core_cache_hit)
             set(_kova_rt_cached TRUE)
@@ -3259,9 +3247,6 @@ if(KEEL_NATIVE_SANITIZER_TESTS)
     endif()
     target_include_directories(keel_rt_native_sanitizers PUBLIC runtime/abi/include)
     target_compile_definitions(keel_rt_native_sanitizers PRIVATE KEEL_ASAN_FIBERS=1)
-    if(KOVA_RT_PURE_CAUSAL)
-        target_compile_definitions(keel_rt_native_sanitizers PRIVATE KOVA_RT_PURE_CAUSAL)
-    endif()
     target_compile_options(keel_rt_native_sanitizers PUBLIC
         -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -fexceptions)
     target_link_options(keel_rt_native_sanitizers INTERFACE -fsanitize=address,undefined)

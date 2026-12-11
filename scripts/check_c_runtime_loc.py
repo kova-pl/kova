@@ -5,8 +5,8 @@ import argparse
 from pathlib import Path
 
 
-# KOV-1433 adds 98 TLS PAL lines and removes 6 lines from UTF-8 validation.
-DEFAULT_MAX_LINES = 42_861
+# KOV-1435 retires the C cold-error runtime and counts the remaining PAL and seed stubs.
+DEFAULT_MAX_LINES = 41_993
 
 
 def main():
