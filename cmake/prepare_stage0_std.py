@@ -42,9 +42,9 @@ def main():
     (args.destination / "std" / mem).write_text(compatible, encoding="utf-8")
     if args.seed:
         link_source(args.source / "core", args.destination / "core")
-        # Portable seeds predate root-level core modules. Keep their atomic
-        # implementation at rt.atomic without changing the working source tree.
-        staged_rt = args.destination / "rt"
+        # Portable seeds authorize the atomic intrinsics in rt.atomic. Stage
+        # that implementation in both runtime layouts before loading any facade.
+        staged_rt = args.destination / "runtime"
         staged_rt.mkdir()
         for source in (args.source / "runtime").iterdir():
             if source.name != "atomic.kova":
@@ -53,7 +53,7 @@ def main():
         (staged_rt / "atomic.kova").write_text(
             atomic.replace("package core.atomic", "package rt.atomic"), encoding="utf-8",
         )
-        link_source(args.source / "runtime", args.destination / "runtime")
+        link_source(staged_rt, args.destination / "rt")
         link_source(args.source / "compiler", args.destination / "stage1")
         link_source(args.source / "compiler", args.destination / "compiler")
 
