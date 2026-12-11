@@ -15,10 +15,20 @@ fn leak() -> []i64 {
     items[..]
 }
 """)
+    parameter = kova.source("borrowed_parameter.keel", """
+struct Payload { value: i64 }
+fn slice(input: []u8) -> []u8 {
+    let alias = input[0..1]
+    return alias
+}
+fn reference(input: ref Payload) -> ref Payload { return input }
+fn owned(input: ref Payload) -> ref Payload { return new Payload { value: input.value } }
+""")
     cases = [
         ("E0712", CONFORMANCE / "v02_neg_array_slice_escape.keel",
          ("Span", "ValidatedFrame", "SharedBuffer[u8].slice(offset, len)")),
         ("E0712", tail, ("Span", "ValidatedFrame")),
+        ("E0712", parameter, ("Span", "ValidatedFrame")),
         ("E0906", CONFORMANCE / "v1_hardening_s1_bounded_containers_e0906.keel",
          ("borrow", "view", "mutating", "evacuating")),
         ("E0936", CONFORMANCE / "v05_neg_view_struct_retired_e0936.keel",
@@ -31,6 +41,7 @@ fn leak() -> []i64 {
         legacy = kova.diagnostics(source)
         assert any(d["code"] == code and "hint" not in d for d in legacy), legacy
         assert all(d["code"] != "E0980" for d in legacy), legacy
+    assert [d["code"] for d in kova.diagnostics(parameter)] == ["E0712", "E0712"]
 
 
 def test_rule_cards(kova):
