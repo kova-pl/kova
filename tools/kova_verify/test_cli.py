@@ -108,6 +108,53 @@ pub fn target() -> i64 {
 """, status=1, verdict="CONTRACT_COMPILE_ERROR", function="target")
         self.assertIn("FOR", report["failure_detail"])
 
+    def test_callee_requires_checked_when_inlined_and_summarized(self):
+        for body in ("return 7", "let mut n = 6\n    while n < 7 { n += 1 }\n    return n"):
+            for argument, status, verdict in ((1, 0, "PROVED"), (0, 1, "REFUTED")):
+                with self.subTest(body=body, argument=argument):
+                    report = self.verify(f"""\
+package verify_smoke
+
+@requires(x > 0)
+@ensures(result == 7)
+fn callee(x: i64) -> i64 {{
+    {body}
+}}
+
+@ensures(result == 7)
+pub fn target() -> i64 {{ return callee({argument}) }}
+""", status=status, verdict=verdict, function="target")
+                    if status:
+                        self.assertIn("call_precondition", report["failure_detail"])
+
+    def test_callee_contract_translation_errors_fail_verification(self):
+        for clause, body in (
+            ("requires", "return 7"),
+            ("requires", "while false {}\n    return 7"),
+            ("ensures", "while false {}\n    return 7"),
+        ):
+            with self.subTest(clause=clause, body=body):
+                report = self.verify(f"""\
+package verify_smoke
+
+@pure
+fn unsupported(x: i64) -> bool {{
+    if x == 0 {{ return false }}
+    return true
+}}
+
+@{clause}(unsupported(x))
+@ensures(result == 7)
+fn callee(x: i64) -> i64 {{
+    {body}
+}}
+
+@ensures(result == 7)
+pub fn target() -> i64 {{ return callee(0) }}
+""", status=1, verdict="CONTRACT_COMPILE_ERROR", function="target")
+                self.assertIn(f"@{clause}", report["failure_detail"])
+                self.assertIn("unsupported typed contract", report["failure_detail"])
+
 
 if __name__ == "__main__":
     if len(sys.argv) == 2 and not sys.argv[1].startswith("-"):

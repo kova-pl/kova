@@ -1260,35 +1260,52 @@ fn eval_kir_call(ctx: VcCtx, expr_node: i64, start_env: SymEnv, start_pc: String
         let callee_params = j_get(a, callee_node, "params")
         let callee_effects = j_get(a, callee_node, "effects")
         let callee_kir = j_get(a, callee_node, "kir_body")
+        let has_call_contract = callee_contracts.requires_exprs.len() > 0 || callee_contracts.ensures_exprs.len() > 0
+        if has_call_contract && j_len(a, callee_params) != arg_vals.len() {
+            ctx.errors.push("cannot bind arguments to the contract of " + link_name)
+            return ExprOut { val: smt_bv_zero(64, true), env: env, continuing_pc: "false" }
+        }
+
+        let callee_env = sym_env_new()
+        sym_env_set(callee_env, "__heap_len", smt_array_expr(get_heap_expr(env, "__heap_len", "heap_len_0"), "arr_i64"))
+        sym_env_set(callee_env, "__heap_cap", smt_array_expr(get_heap_expr(env, "__heap_cap", "heap_cap_0"), "arr_i64"))
+        sym_env_set(callee_env, "__heap_alive", smt_array_expr(get_heap_expr(env, "__heap_alive", "heap_alive_0"), "arr_bool"))
+        sym_env_set(callee_env, "__heap_mem", smt_array_expr(get_heap_expr(env, "__heap_mem", "heap_mem_0"), "arr_i64"))
+        sym_env_set(callee_env, "__heap_init", smt_array_expr(get_heap_expr(env, "__heap_init", "heap_init_0"), "arr_bool"))
+        sym_env_set(callee_env, "__heap_ptr", smt_array_expr(get_heap_expr(env, "__heap_ptr", "heap_ptr_0"), "arr_i64"))
+        sym_env_set(callee_env, "__word_cap", smt_array_expr(get_heap_expr(env, "__word_cap", "word_cap_0"), "arr_i64"))
+        sym_env_set(callee_env, "__word_alive", smt_array_expr(get_heap_expr(env, "__word_alive", "word_alive_0"), "arr_bool"))
+        sym_env_set(callee_env, "__word_mem", smt_array_expr(get_heap_expr(env, "__word_mem", "word_mem_0"), "arr_i64"))
+        sym_env_set(callee_env, "__word_init", smt_array_expr(get_heap_expr(env, "__word_init", "word_init_0"), "arr_bool"))
+        let mut pi = 0
+        while pi < j_len(a, callee_params) && pi < arg_vals.len() {
+            let pname = j_get_str(a, j_at(a, callee_params, pi), "name")
+            let av = arg_vals.index_get(pi)
+            if av.bits == 0 && !av.is_bool && !av.is_array && av.expr != "" {
+                sym_env_copy_prefix(callee_env, env, pname, av.expr)
+                sym_env_set(callee_env, pname, SmtVal { expr: pname, ty: av.ty, bits: 0, signed: false, is_bool: false, is_array: false, data_handle: "" })
+            } else {
+                sym_env_set(callee_env, pname, av)
+            }
+            pi += 1
+        }
+
+        let call_old = sym_env_clone(callee_env)
+        for rq in callee_contracts.requires_exprs {
+            let rq_v = compile_vc_contract(ctx, rq, callee_env, call_old, meta_i64(), pc) catch error {
+                ctx.errors.push("callee " + link_name + " @requires(" + rq.source + "): " + error)
+                return ExprOut { val: smt_bv_zero(64, true), env: env, continuing_pc: "false" }
+            }
+            emit_safety_vc(ctx, pc, "call_precondition", "callee " + link_name + " @requires: " + rq.source, rq_v.expr)
+            // A summary can constrain only paths where its preconditions hold.
+            pc = smt_and(pc, rq_v.expr)
+        }
 
         if ctx.inline_depth < 4 && !j_get_bool(a, callee_effects, "has_while") && j_kind(a, callee_kir) == J_ARR && j_len(a, callee_kir) > 0 && link_name != j_get_str(a, ctx.fn_node, "link_name") {
             let error = unsupported_loop_control(a, callee_kir)
             if error != "" {
                 ctx.errors.push(link_name + ": " + error)
                 return ExprOut { val: smt_bv_zero(64, true), env: env, continuing_pc: "false" }
-            }
-            let callee_env = sym_env_new()
-            sym_env_set(callee_env, "__heap_len", smt_array_expr(get_heap_expr(env, "__heap_len", "heap_len_0"), "arr_i64"))
-            sym_env_set(callee_env, "__heap_cap", smt_array_expr(get_heap_expr(env, "__heap_cap", "heap_cap_0"), "arr_i64"))
-            sym_env_set(callee_env, "__heap_alive", smt_array_expr(get_heap_expr(env, "__heap_alive", "heap_alive_0"), "arr_bool"))
-            sym_env_set(callee_env, "__heap_mem", smt_array_expr(get_heap_expr(env, "__heap_mem", "heap_mem_0"), "arr_i64"))
-            sym_env_set(callee_env, "__heap_init", smt_array_expr(get_heap_expr(env, "__heap_init", "heap_init_0"), "arr_bool"))
-            sym_env_set(callee_env, "__heap_ptr", smt_array_expr(get_heap_expr(env, "__heap_ptr", "heap_ptr_0"), "arr_i64"))
-            sym_env_set(callee_env, "__word_cap", smt_array_expr(get_heap_expr(env, "__word_cap", "word_cap_0"), "arr_i64"))
-            sym_env_set(callee_env, "__word_alive", smt_array_expr(get_heap_expr(env, "__word_alive", "word_alive_0"), "arr_bool"))
-            sym_env_set(callee_env, "__word_mem", smt_array_expr(get_heap_expr(env, "__word_mem", "word_mem_0"), "arr_i64"))
-            sym_env_set(callee_env, "__word_init", smt_array_expr(get_heap_expr(env, "__word_init", "word_init_0"), "arr_bool"))
-            let mut pi = 0
-            while pi < j_len(a, callee_params) && pi < arg_vals.len() {
-                let pname = j_get_str(a, j_at(a, callee_params, pi), "name")
-                let av = arg_vals.index_get(pi)
-                if av.bits == 0 && !av.is_bool && !av.is_array && av.expr != "" {
-                    sym_env_copy_prefix(callee_env, env, pname, av.expr)
-                    sym_env_set(callee_env, pname, SmtVal { expr: pname, ty: av.ty, bits: 0, signed: false, is_bool: false, is_array: false, data_handle: "" })
-                } else {
-                    sym_env_set(callee_env, pname, av)
-                }
-                pi += 1
             }
             let sub_ctx = VcCtx {
                 arena: a,
@@ -1303,6 +1320,7 @@ fn eval_kir_call(ctx: VcCtx, expr_node: i64, start_env: SymEnv, start_pc: String
                 inline_depth: ctx.inline_depth + 1,
                 buffer_widths: ctx.buffer_widths,
                 errors: ctx.errors,
+                contract_depth: ctx.contract_depth,
             }
             let sub_exec = exec_kir_stmt_range(sub_ctx, callee_kir, 1, j_len(a, callee_kir), callee_env, pc)
             if sub_exec.fallthrough_pc != "false" && callee_ret_ty == "void" {
@@ -1347,33 +1365,17 @@ fn eval_kir_call(ctx: VcCtx, expr_node: i64, start_env: SymEnv, start_pc: String
             return ExprOut { val: smt_bv_zero(64, true), env: env, continuing_pc: pc }
         }
 
-        if callee_contracts.requires_exprs.len() > 0 || callee_contracts.ensures_exprs.len() > 0 {
-            let call_env = sym_env_clone(env)
-            let mut pi = 0
-            while pi < j_len(a, callee_params) && pi < arg_vals.len() {
-                let pname = j_get_str(a, j_at(a, callee_params, pi), "name")
-                bind_value_to_path(call_env, pname, arg_vals.index_get(pi))
-                pi += 1
-            }
-            let call_old = sym_env_clone(call_env)
-            let mut rqi = 0
-            while rqi < callee_contracts.requires_exprs.len() {
-                let rq = callee_contracts.requires_exprs.index_get(rqi)
-                if let Ok(rq_v) = compile_vc_contract(ctx, rq, call_env, call_old, meta_i64(), pc) {
-                    emit_safety_vc(ctx, pc, "call_precondition", "callee " + link_name + " @requires: " + rq.source, rq_v.expr)
-                }
-                rqi += 1
-            }
+        if has_call_contract {
             let ret_slot = "$callret." + fmt_i64(vc_next_id(ctx, CNT_AGG))
-            let ret_v = declare_fresh_value(ctx, env, ret_slot, "callret", callee_ret_ty, 0)
-            bind_value_to_path(call_env, "result", ret_v)
-            let mut eni = 0
-            while eni < callee_contracts.ensures_exprs.len() {
-                let en = callee_contracts.ensures_exprs.index_get(eni)
-                if let Ok(en_v) = compile_vc_contract(ctx, en, call_env, call_old, meta_i64(), pc) {
-                    ctx.assumptions.push("(=> " + pc + " " + en_v.expr + ")")
+            let ret_v = declare_fresh_value(ctx, callee_env, ret_slot, "callret", callee_ret_ty, 0)
+            sym_env_copy_prefix(env, callee_env, ret_slot, ret_slot)
+            bind_value_to_path(callee_env, "result", ret_v)
+            for en in callee_contracts.ensures_exprs {
+                let en_v = compile_vc_contract(ctx, en, callee_env, call_old, meta_i64(), pc) catch error {
+                    ctx.errors.push("callee " + link_name + " @ensures(" + en.source + "): " + error)
+                    return ExprOut { val: smt_bv_zero(64, true), env: env, continuing_pc: "false" }
                 }
-                eni += 1
+                ctx.assumptions.push("(=> " + pc + " " + en_v.expr + ")")
             }
             return ExprOut { val: ret_v, env: env, continuing_pc: pc }
         }
@@ -1457,6 +1459,7 @@ fn compile_vc_contract(ctx: VcCtx, clause: ContractClause, env: SymEnv, old_env:
     nested.contract_old = Some(old_env)
     nested.contract_depth += 1
     let result = eval_kir_expr(nested, node, sym_env_clone(env), pc)
+    if ctx.errors.len() > 0 { return Err(ctx.errors.index_get(0)) }
     if !result.val.is_bool { return Err("typed contract expression must yield bool") }
     return Ok(result.val)
 }
