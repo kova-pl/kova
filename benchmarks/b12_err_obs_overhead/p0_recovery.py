@@ -48,22 +48,23 @@ def linux_recovery_passed(report: dict) -> bool:
     )
 
 
-def recover(cc: str, work: Path) -> dict:
+def recover(cc: str, work: Path, runtime_dir: Path | None = None) -> dict:
     linux = sys.platform == "linux"
     if not linux and sys.platform != "darwin":
         raise RuntimeError("P0 recovery requires a Linux or macOS host")
     binary = work / "recovery"
-    sources = [ROOT / "tests/conformance/obs_p0_recovery.c"]
-    flags = []
+    source = ROOT / "tests/conformance/obs_p0_recovery.c"
+    inputs = []
     if linux:
-        sources.extend(
-            ROOT / "runtime/native" / source
-            for source in ("rt_carrier.c", "rt_core.c", "rt_debug.c", "rt_err_cold.c",
-                           "keel_rt.c", "rt_stack.c", "rt_types_core.c")
-        )
-        sources.append(ROOT / "runtime/arch/native.S")
-        flags.extend(("-DKEEL_RT_COMPACT=1", "-pthread", "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections"))
-    logged([cc, "-O2", "-I", ROOT / "runtime/abi/include", *flags, *sources, "-o", binary], work)
+        runtime = runtime_dir or ROOT / "build"
+        archives = [runtime / name for name in (
+            "libkeel_rt_compact.a", "libkeel_rt.a", "libkova_rt_core.a", "libkeel_crypto_rt.a",
+        )]
+        for archive in archives:
+            if not archive.is_file():
+                raise FileNotFoundError(f"Linux recovery requires the native runtime archive {archive}")
+        inputs = ["-pthread", "-Wl,--gc-sections,--start-group", *archives, "-Wl,--end-group", "-ldl", "-lm"]
+    logged([cc, "-O2", "-I", ROOT / "runtime/abi/include", source, *inputs, "-o", binary], work)
 
     def flight_path(directory: Path) -> Path:
         paths = list(directory.glob("kova/*/flight-*.shm"))
@@ -122,6 +123,7 @@ def recover(cc: str, work: Path) -> dict:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cc", default=os.environ.get("CC", "cc"))
+    parser.add_argument("--runtime-dir", type=Path, help="directory with the built Linux runtime archives")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="kova-p0-recovery-") as directory:
-        print(json.dumps(recover(args.cc, Path(directory)), sort_keys=True))
+        print(json.dumps(recover(args.cc, Path(directory), args.runtime_dir), sort_keys=True))
