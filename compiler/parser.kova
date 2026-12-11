@@ -210,9 +210,9 @@ fn parse_primary(st: CompilerState) -> String {
             return parse_isolate(st, pos)
         }
         let meta_prefix = meta_prefix_length(st, pos)
-        if meta_prefix > 0 || (str_eq(name, "fields_of") && peek_kind(st) == 91) {
+        if meta_prefix > 0 {
             set_pos(st, pos + meta_prefix)
-            return parse_meta_primary(st, pos, meta_prefix == 4)
+            return parse_meta_primary(st, pos)
         }
         let meta_binding: i64 = meta_binding_find(st, name)
         if meta_binding >= 0 && lookup_var(st, name) < 0 {
@@ -264,6 +264,17 @@ fn parse_primary(st: CompilerState) -> String {
                 "[HIR_VOM_MUTABLE_BIND_FORBIDDEN] mutable virtual projection `bind mut[T]` is permanently rejected; repair: mutate entities via `store.modify(id, |mut e| ...)` or `store.modify_pair(...)`")
             set_last_ty(st, -1)
             return "(void)"
+        }
+        if name == "bind" && peek_kind(st) == TOK_LBRACKET && !has_import &&
+            (compiler_builtin || (generic_suffix && lookup_fn(st, name) < 0 && lookup_function_template(st, name) == 0)) {
+            let end = migration_after_pair(st, cur_pos(st), TOK_LBRACKET, TOK_RBRACKET)
+            if end >= 0 && ivec_get(st.tok_kinds, end) == TOK_LPAREN {
+                report_syntax_migration(st, pos, "bind")
+                set_pos(st, end + 1)
+                skip_retired_call_arguments(st)
+                set_last_ty(st, -1)
+                return "(void)"
+            }
         }
         if peek_kind(st) == 91 && generic_suffix {
             let parameters: i64 = if compiler_builtin { 0 } else { named_generic_parameters(st, name) }
@@ -414,7 +425,7 @@ fn parse_primary(st: CompilerState) -> String {
         }
         check_scoped_capture(st, pos, var_id)
         let scoped = scoped_mut_cb_mask(st, var_type(st, var_id))
-        if scoped != 0 && scoped != scoped_mut_cb_mask(st, read_state_cell(st.expected_expr_ty)) {
+        if scoped != 0 && scoped_mut_cb_mask(st, read_state_cell(st.expected_expr_ty)) == 0 {
             scoped_mut_type_error(st, pos)
         }
         record_closure_capture(st, var_id)
@@ -1429,10 +1440,6 @@ fn parse_call(st: CompilerState, pos: i64, name: String, type_args: i64, importe
     if str_eq(name, "sizeof") {
         return parse_sizeof(st, pos, type_args)
     }
-    if str_eq(name, "bind") && (compiler_builtin || (lookup_fn(st, name) < 0 && lookup_function_template(st, name) == 0)) {
-        if !compiler_builtin { note_builtin_call_fallback(st, name) }
-        return parse_bind_projection(st, pos, type_args)
-    }
     if is_pointer_conversion(name) && (compiler_builtin ||
         (lookup_fn(st, name) < 0 && lookup_function_template(st, name) == 0)) {
         if !compiler_builtin { note_builtin_call_fallback(st, name) }
@@ -1685,7 +1692,8 @@ fn parse_scoped_mut_arguments(st: CompilerState, pos: i64, ty: i64, operands: i6
         let param = if index + 2 < ivec_len(types) { ivec_get(types, index + 2) } else { -1 }
         let operand = index + 1
         if scoped_mut_parameter(mask, index) {
-            if at_kw(st, "mut") && peek_kind_at(st, 1) == 42 {
+            let explicit_mut = at_kw(st, "mut")
+            if explicit_mut && peek_kind_at(st, 1) == 42 {
                 advance(st)
                 advance(st)
                 if read_state_cell(st.unsafe_depth) == 0 {
@@ -1696,7 +1704,10 @@ fn parse_scoped_mut_arguments(st: CompilerState, pos: i64, ty: i64, operands: i6
             } else {
                 let expected = type_component(st, param, 0)
                 capture_borrowed_argument(st, arg_pos, operands, expected, false, operand, -1)
-                if ivec_get(ivec_get(operands, 3), operand) == 0 {
+                if !explicit_mut {
+                    report_error_at(st, arg_pos, "E0202",
+                        "mutable callback parameter requires a `mut` argument; hint: add `mut` at the call site or return a new value instead of mutating the parameter")
+                } else if ivec_get(ivec_get(operands, 3), operand) == 0 {
                     report_error_at(st, arg_pos, "E0943", "scoped mutable callback requires a mutable place. Pass `mut binding`.")
                 }
                 let values = ivec_get(operands, 0)
@@ -2218,8 +2229,10 @@ fn infer_call_arguments(st: CompilerState, template: i64, args: i64, operands: i
         if scoped != 0 {
             if scoped_mut_cb_mask(st, actual) == scoped {
                 infer_signature_type(st, callback_return, parameters, args, type_component(st, actual, 0))
+            } else if callable_type(st, actual) {
+                scoped_mut_callback_mismatch(st, arg_pos)
             } else if actual >= 0 {
-                scoped_mut_type_error(st, arg_pos)
+                let _match = require_type(st, arg_pos, expected, actual, "callback argument")
             }
         } else {
             infer_signature_type(st, source, parameters, args, actual)
@@ -2333,18 +2346,11 @@ fn parse_option_method(st: CompilerState, pos: i64, ty: i64, receiver: String, n
         return "(match_expr bool " + subject + " (arm " + option_pattern(st, "_", payload) + " " +
             present + ") (default " + missing + "))"
     }
-    if str_eq(name, "unwrap_or") {
-        let operands: i64 = operand_list()
-        parse_typed_operand(st, operands, payload)
-        let _close: bool = expect_kind(st, 41, "`)` after `unwrap_or(`")
-        let argc: i64 = svec_len(ivec_get(operands, 0))
-        check_call_arity(st, pos, name, 1, argc)
-        coerce_operand(st, operands, 0, pos, payload, "`unwrap_or` default")
-        let value: String = svec_get(ivec_get(operands, 0), 0)
-        let prelude: String = svec_get(ivec_get(operands, 1), 0)
+    if name == "unwrap_or" {
+        report_syntax_migration(st, pos, "option")
+        skip_retired_call_arguments(st)
         set_last_ty(st, payload)
-        let subject: String = temporary_value(st, ty, receiver)
-        return "(orelse " + subject + " " + kir_branch(prelude, value) + ")"
+        return "(void)"
     }
     return ""
 }
@@ -2427,21 +2433,11 @@ fn parse_result_method(st: CompilerState, pos: i64, ty: i64, receiver: String, n
         return "(match_expr bool " + subject + " (arm " + ok_arm + " " + present + ") (arm " +
             err_arm + " " + missing + "))"
     }
-    if str_eq(name, "unwrap_or") {
-        let operands: i64 = operand_list()
-        parse_typed_operand(st, operands, ok)
-        let _close: bool = expect_kind(st, 41, "`)` after `unwrap_or(`")
-        let argc: i64 = svec_len(ivec_get(operands, 0))
-        check_call_arity(st, pos, name, 1, argc)
-        coerce_operand(st, operands, 0, pos, ok, "`unwrap_or` default")
-        let value: String = svec_get(ivec_get(operands, 0), 0)
-        let prelude: String = svec_get(ivec_get(operands, 1), 0)
+    if name == "unwrap_or" {
+        report_syntax_migration(st, pos, "result")
+        skip_retired_call_arguments(st)
         set_last_ty(st, ok)
-        let subject: String = temporary_value(st, ty, receiver)
-        let binding: String = new_temporary(st)
-        let fallback: String = kir_branch(prelude, value)
-        return "(match_expr " + ty_to_kir(st, ok) + " " + subject + " (arm ok:" + binding + ":" +
-            ty_to_kir(st, ok) + " (var " + binding + ")) (arm " + err_arm + " " + fallback + "))"
+        return "(void)"
     }
     return ""
 }
@@ -3027,9 +3023,6 @@ fn collect_effect_arguments(st: CompilerState, name: String, params: i64, moves:
         let value = svec_get(values, argc)
         let actual = get_last_ty(st)
         check_scoped_borrow_transfer(st, arg_pos, actual, value)
-        if scoped_mut_cb_mask(st, expected) != scoped_mut_cb_mask(st, actual) {
-            scoped_mut_type_error(st, arg_pos)
-        }
         flow_value_use(st, arg_pos, value, actual, parameter_use(moves, argc))
         if track {
             let secret = declaration_in_package(st, actual, "std.config", "SecretString")
@@ -4585,7 +4578,9 @@ fn parse_with(st: CompilerState) -> String {
         let mut slot: i64 = 0
         let mut name: String = ""
         let named: i64 = with_binding_length(st)
-        if named != 0 {
+        if named == 0 {
+            report_syntax_migration(st, pos, "with")
+        } else {
             let end: i64 = pos + named
             while cur_pos(st) < end {
                 name = name + peek_text(st)
@@ -4610,55 +4605,6 @@ fn parse_with(st: CompilerState) -> String {
             let _binding: i64 = svec_push(prelude, " (let " + temporary + " " +
                 ty_to_kir(st, ty) + " " + raw + ")")
             raw = "(var " + temporary + ")"
-        }
-        if str_eq(name, "") {
-            if is_memory_manager(st, ty) {
-                slot = 9
-            } else if is_custom_mem_manager(st, ty) || is_task_manager(st, ty) || is_error_manager(st, ty) || typed_error_trait(st, ty) >= 0 {
-                let custom_mem: bool = is_custom_mem_manager(st, ty)
-                let task_mgr: bool = is_task_manager(st, ty)
-                let typed_err = typed_error_trait(st, ty) >= 0
-                let err_mgr = is_error_manager(st, ty) || typed_err
-                if custom_mem {
-                    if contains_number(seen, 9) {
-                        report_error_at(st, pos, "E0732", "duplicate context binding `mem`")
-                    }
-                    let _seen: i64 = ivec_push(seen, 9)
-                    let custom_binding = operand_binding(st, source_raw, false)
-                    arena_evacuation = ivec_new()
-                    let _custom_dst = ivec_push(arena_evacuation, evacuation_destination(ambient))
-                    let _custom_own = ivec_push(arena_evacuation, if custom_binding >= 0 { ivec_get(st.var_positions, custom_binding) } else { -1 })
-                    body_arena = 0
-                    body_island_memory = 0
-                    body_ambient = manager_scope(st, source_raw)
-                    let _kind: i64 = ivec_push(kinds, 3)
-                    let _value: i64 = svec_push(values, raw)
-                    let _id: i64 = ivec_push(ids, ty)
-                }
-                if task_mgr {
-                    if contains_number(seen, 10) {
-                        report_error_at(st, pos, "E0732", "duplicate context binding `task`")
-                    }
-                    let _seen: i64 = ivec_push(seen, 10)
-                    let _kind: i64 = ivec_push(kinds, 4)
-                    let _value: i64 = svec_push(values, raw)
-                    let _id: i64 = ivec_push(ids, ty)
-                }
-                if err_mgr {
-                    if contains_number(seen, 11) {
-                        report_error_at(st, pos, "E0732", "duplicate context binding `err`")
-                    }
-                    let _seen: i64 = ivec_push(seen, 11)
-                    has_err = !typed_err
-                    let _kind = ivec_push(kinds, if typed_err { 6 } else { 5 })
-                    let _value = svec_push(values, raw)
-                    let _id = ivec_push(ids, ty)
-                }
-                slot = -1
-            } else {
-                report_error_at(st, pos, "E0733",
-                    "`with` requires a built-in manager binding or a struct implementing MemManager, TaskManager, or ErrorManager")
-            }
         }
         if slot == 9 {
             if is_memory_manager(st, ty) {
@@ -5824,8 +5770,8 @@ fn parse_meta_for_body(st: CompilerState, first: i64, second: i64) {
     let member_pos = cur_pos(st)
     if !expect_kind(st, 1, "fields or variants after `meta.`") { return }
     let member = token_text(st, member_pos)
-    if is_meta_fields(member) {
-        let owner = read_meta_fields(st, pos, prefix == 4 || str_eq(member, "fields_of"), true)
+    if member == "fields" {
+        let owner = read_meta_fields(st, pos, true)
         if owner < 0 {
             if peek_kind(st) == 123 { let _skip = skip_braced_body(st) }
             return
@@ -6223,153 +6169,4 @@ fn parse_island_transfer(st: CompilerState, pos: i64, destination: i64, receiver
         hir_kir_island_handle(source_value, lookup_member(st, source, "handle")))
     set_last_ty(st, result)
     return stack_reinterpret(st, pos, "island_transfer", call, ty_to_kir(st, result))
-}
-
-
-fn is_pure_projection_kir(expr: String) -> bool {
-    return str_starts_with(expr, "(var ") ||
-        str_starts_with(expr, "(scalar ") ||
-        str_starts_with(expr, "(int ") ||
-        str_starts_with(expr, "(bool ") ||
-        str_starts_with(expr, "(str ") ||
-        (str_starts_with(expr, "(field ") && !contains(expr, "(call "))
-}
-
-fn parse_bind_projection(st: CompilerState, pos: i64, type_args: i64) -> String {
-    if type_args == 0 || ivec_len(type_args) != 1 {
-        let _discard = collect_arguments(st, "bind", 0, 0, operand_list(), false)
-        report_error_at(st, pos, "E0935",
-            "[HIR_VOM_TARGET_ADMISSION] `bind[T](...)` requires exactly one concrete struct target type; repair: write `bind[TargetStruct](field: expr, ...)`")
-        set_last_ty(st, -1)
-        return "(void)"
-    }
-    let ty: i64 = ivec_get(type_args, 0)
-    if !is_struct_type(st, ty) || type_is_unique(st, ty) {
-        let _discard = collect_arguments(st, "bind", 0, 0, operand_list(), false)
-        report_error_at(st, pos, "E0935",
-            "[HIR_VOM_TARGET_ADMISSION] `bind[T]` target `" + type_name(st, ty) +
-            "` must be a non-`@unique` struct; repair: project into a plain value/DTO struct")
-        set_last_ty(st, -1)
-        return "(void)"
-    }
-    let name: String = aggregate_name(st, ty)
-    let decl_pos: i64 = ivec_get(aggregate_entry(st, ty), 0)
-    let owner: i64 = token_package(st, decl_pos)
-    if !same_package(st, token_package(st, pos), owner) {
-        if struct_has_invariant(st, decl_pos) {
-            report_error_at(st, pos, "E0935",
-                "[HIR_VOM_INVARIANT_SEAL] cannot `bind[" + name + "]` across package boundaries because `" +
-                name + "` carries an `@invariant` seal; repair: construct via `" + name + "`'s public constructor")
-        }
-        let flags: i64 = ivec_get(aggregate_entry(st, ty), 8)
-        let mut fi: i64 = 0
-        while fi < ivec_len(flags) {
-            if !has_decl_flag(ivec_get(flags, fi), 16) {
-                let priv_field: String = svec_get(member_names(st, ty), fi)
-                report_error_at(st, pos, "E0935",
-                    "[HIR_VOM_PRIVATE_FIELD] cannot `bind[" + name + "]` with private field `" + priv_field +
-                    "` outside package `" + svec_get(st.module_packages, owner) + "`")
-                break
-            }
-            fi += 1
-        }
-    }
-    // KOV-1228: Record LSP symbol reference on `bind[TargetStruct]` for hover & go-to-definition.
-    record_reference(st, pos, name, decl_pos, name, "struct", ty)
-    let seen: i64 = ivec_new()
-    let names: i64 = member_names(st, ty)
-    let types: i64 = member_types(st, ty)
-    let ordered_vals: i64 = svec_new()
-    let ordered_kinds: i64 = svec_new()
-    let mut init_i: i64 = 0
-    while init_i < svec_len(names) {
-        let _empty = svec_push(ordered_vals, "")
-        let _ekind = svec_push(ordered_kinds, "owned")
-        init_i += 1
-    }
-    let preludes = buf_new()
-    while peek_kind(st) != 41 && peek_kind(st) != 0 {
-        let field_pos: i64 = cur_pos(st)
-        let field: String = peek_text(st)
-        if !expect_kind(st, 1, "a projected field name in `bind[T](...)`") {
-            break
-        }
-        let index: i64 = lookup_member(st, ty, field)
-        let mut field_ty: i64 = -1
-        if index >= 0 {
-            field_ty = ivec_get(types, index)
-        }
-        let mut value_pos: i64 = cur_pos(st)
-        let mut value: String = ""
-        if consume_kind(st, 58) {
-            value_pos = cur_pos(st)
-            let previous: i64 = begin_capture(st)
-            value = parse_expected(st, field_ty)
-            flow_value_use(st, value_pos, value, get_last_ty(st), 8)
-            buf_push_str(preludes, end_capture(st, previous))
-        } else {
-            value = parse_struct_field_shorthand(st, field_pos, field)
-        }
-        if index < 0 {
-            report_error_at(st, field_pos, "E0201", "unknown projected field `" + field + "` on `" + name + "`")
-        } else if contains_number(seen, index) {
-            report_error_at(st, field_pos, "E0200", "duplicate projected field `" + field + "` in `bind[" + name + "]`")
-        } else {
-            let _seen = ivec_push(seen, index)
-            let coerced = coerce_value(st, value_pos, field_ty, value, "projected field `" + field + "`")
-            let is_bound_place = is_pure_projection_kir(coerced)
-            let projected_val = if is_bound_place {
-                coerced
-            } else {
-                temporary_value(st, field_ty, coerced)
-            }
-            svec_set(ordered_vals, index, projected_val)
-            svec_set(ordered_kinds, index, if is_bound_place { "bound" } else { "owned" })
-        }
-        if !consume_kind(st, 44) {
-            break
-        }
-    }
-    let _close = expect_kind(st, 41, "`)` after `bind[T](...)` fields")
-    let out = buf_new()
-    // Keep projection provenance in the function body through cache splicing.
-    buf_push_str(out, "(struct_view " + name)
-    let mut k: i64 = 0
-    while k < svec_len(names) {
-        let fname: String = svec_get(names, k)
-        let fval: String = svec_get(ordered_vals, k)
-        if str_eq(fval, "") {
-            report_error_at(st, pos, "E0202", "missing required projected field `" + fname + "` in `bind[" + name + "]`")
-            buf_push_str(out, " " + fname + "=(void)")
-        } else {
-            buf_push_str(out, " " + fname + "=" + fval)
-        }
-        k += 1
-    }
-    buf_push_str(out, ")")
-    let pre_str = buf_as_str(preludes)
-    let struct_expr = buf_as_str(out)
-    let final_kir = if str_eq(pre_str, "") {
-        struct_expr
-    } else {
-        "(with_expr " + ty_to_kir(st, ty) + " (mem none) " + kir_block(pre_str, struct_expr) + ")"
-    }
-    // KOV-1228: Emit structured `.sema.json` VOM permission & field provenance fact (`Bound` vs `Owned`).
-    let fact_fields = svec_new()
-    let mut fk: i64 = 0
-    while fk < svec_len(names) {
-        let _ff = svec_push(fact_fields, "{\"name\":\"" + svec_get(names, fk) +
-            "\",\"source_kind\":\"" + svec_get(ordered_kinds, fk) + "\"}")
-        fk += 1
-    }
-    let bind_fact = "{\"target_type\":\"" + name +
-        "\",\"file\":\"" + svec_get(st.tok_files, pos) +
-        "\",\"line\":" + i64_text(token_line(st, pos)) +
-        ",\"col\":" + i64_text(ivec_get(st.tok_cols, pos)) +
-        ",\"readonly\":true,\"scope_depth\":" + i64_text(read_state_cell(st.scope_depth)) +
-        ",\"fields\":[" + bmeta_join(fact_fields, ",") + "]}"
-    let _recorded_fact = svec_push(st.bind_sites, bind_fact)
-    remember_placement_origin(st, final_kir, read_state_cell(st.scope_depth) * 4 + PLACEMENT_BIND)
-    set_last_ty(st, ty)
-    return final_kir
 }

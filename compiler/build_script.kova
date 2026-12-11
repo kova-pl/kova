@@ -22,7 +22,7 @@ pub fn build_script_destroy(script: BuildScript) { let mut i = 0; while i < scri
     script_vec_free(script.nodes); script_vec_free(script.declarations); script_vec_free(script.imports)
 }
 fn script_diagnostic(script: BuildScript, offset: i64, message: String) -> String { let mut line = 1; let mut column = 1; let mut i = 0
-    while i < offset && i < script.source.len {
+    while i < offset && i < script.source.len() {
         if build_text_at(script.source, i) == 10 { line += 1; column = 1 } else { column += 1 }
         i += 1
     }
@@ -41,16 +41,16 @@ fn script_lex_segment(script: BuildScript, tokens: Vec[ScriptToken], offset: i64
     if depth > script.limits.depth { return Err(script_diagnostic(script, offset, "template nesting limit exceeded")) }
     let mut i = offset
     let closes = Vec[i64].new(); defer closes.destroy()
-    while i < script.source.len {
+    while i < script.source.len() {
         let c = build_text_at(script.source, i); let start = i; let mut kind = "symbol"; let mut text = ""
         if c == 32 || c == 9 || c == 13 { i += 1; continue }
         if c == 47 && build_text_at(script.source, i + 1) == 47 {
-            while i < script.source.len && build_text_at(script.source, i) != 10 { i += 1 }; continue
+            while i < script.source.len() && build_text_at(script.source, i) != 10 { i += 1 }; continue
         }
         if c == 47 && build_text_at(script.source, i + 1) == 42 {
             i += 2; let mut nesting = 1
             while nesting > 0 {
-                if i >= script.source.len { return Err(script_diagnostic(script, start, "unterminated comment")) }
+                if i >= script.source.len() { return Err(script_diagnostic(script, start, "unterminated comment")) }
                 if build_text_at(script.source, i) == 47 && build_text_at(script.source, i + 1) == 42 { nesting += 1; i += 2 }
                 else if build_text_at(script.source, i) == 42 && build_text_at(script.source, i + 1) == 47 { nesting -= 1; i += 2 }
                 else { i += 1 }
@@ -122,7 +122,7 @@ fn script_lex_segment(script: BuildScript, tokens: Vec[ScriptToken], offset: i64
         }
         tokens.push(ScriptToken { text: text, kind: kind, offset: start })
     }
-    if hole || !closes.is_empty() { return Err(script_diagnostic(script, script.source.len, "unclosed delimiter")) }
+    if hole || !closes.is_empty() { return Err(script_diagnostic(script, script.source.len(), "unclosed delimiter")) }
     return Ok(i)
 }
 
@@ -300,7 +300,11 @@ fn script_read(r: ScriptReader) -> Result[void, String] {
         script_semis(r)
     }
     while script_is(r, "import") || script_is(r, "lazy") {
-        let offset = script_peek(r).offset; let _lazy = script_take(r, "lazy"); try script_expect(r, "import")
+        let offset = script_peek(r).offset
+        if script_is(r, "lazy") {
+            return Err(script_diagnostic(r.script, offset, "E0920: " + syntax_migration_message("lazy")))
+        }
+        try script_expect(r, "import")
         let root = try script_name(r); try script_expect(r, "."); let name = try script_name(r)
         if root != "std" || name != "build" { return Err(script_diagnostic(r.script, offset, "only std.build may be imported")) }
         if script_take(r, ".") {
@@ -331,10 +335,15 @@ fn script_read(r: ScriptReader) -> Result[void, String] {
         } else {
             try script_expect(r, "fn"); let name = try script_name(r); try script_expect(r, "(")
             script_lines(r)
-            // Older build files used `own` on either side of `mut`.
-            let _leading_ownership = script_take(r, "move") || script_take(r, "own")
+            let ownership_offset = script_peek(r).offset
+            if script_is(r, "own") {
+                return Err(script_diagnostic(r.script, ownership_offset, "E0920: " + syntax_migration_message("own")))
+            }
+            let _leading_ownership = script_take(r, "move")
             let _mutable = script_take(r, "mut")
-            let _trailing_ownership = script_take(r, "own")
+            if script_is(r, "own") {
+                return Err(script_diagnostic(r.script, script_peek(r).offset, "E0920: " + syntax_migration_message("own")))
+            }
             let param_start = script_peek(r).offset; let param = try script_name(r); try script_expect(r, ":"); let param_type = try script_type(r, 0)
             script_lines(r); let _comma = script_take(r, ","); script_lines(r); try script_expect(r, ")"); let mut ret = "void"
             if script_take(r, "->") { ret = try script_type(r, 0) }; script_lines(r)
@@ -355,7 +364,7 @@ pub fn build_script_parse_with_limits(source: String, file: String, limits: Buil
        limits.nodes <= 0 || limits.nodes > maximum.nodes || limits.work <= 0 || limits.work > maximum.work {
         return Err(script_diagnostic(script, 0, "invalid build script limits"))
     }
-    if source.len > limits.source_bytes { return Err(script_diagnostic(script, 0, host_path_basename(file) + " exceeds size limit")) }
+    if source.len() > limits.source_bytes { return Err(script_diagnostic(script, 0, host_path_basename(file) + " exceeds size limit")) }
     let tokens = Vec[ScriptToken].new(); defer tokens.destroy(); try script_lex(script, tokens); let position = Vec[i64].new(); position.push(0); defer position.destroy()
     try script_read(ScriptReader { script: script, tokens: tokens, position: position })
     success = true; return Ok(script)
@@ -474,7 +483,7 @@ fn script_integer(text: String, negative: bool) -> Option[i64] { let mut base: u
     else if build_text_starts(text, "0o") || build_text_starts(text, "0O") { base = 8; start = 2 }
     let limit: u64 = if negative { 9223372036854775808 } else { 9223372036854775807 }
     let mut value: u64 = 0; let mut digits = 0; let mut i = start
-    while i < text.len {
+    while i < text.len() {
         let c = build_text_at(text, i)
         if c != 95 {
             let digit = if script_digit(c) { c - 48 } else if c >= 65 && c <= 70 { c - 55 } else if c >= 97 && c <= 102 { c - 87 } else { -1 }
@@ -622,8 +631,8 @@ fn script_binary(e: ScriptEvaluator, n: BuildScriptNode, depth: i64) -> Result[i
             return Ok(script_value(e, "bool", "", if equal == (n.text == "==") { 1 } else { 0 }))
         }
         if n.text == "+" && left.kind == "string" {
-            if left.text.len + right.text.len > e.script.limits.source_bytes { return Err(script_fail(e, n, "build string exceeds size limit")) }
-            try script_charge(e, n.offset, left.text.len + right.text.len)
+            if left.text.len() + right.text.len() > e.script.limits.source_bytes { return Err(script_fail(e, n, "build string exceeds size limit")) }
+            try script_charge(e, n.offset, left.text.len() + right.text.len())
             return Ok(script_value(e, "string", left.text + right.text, 0))
         }
     }; return Err(script_fail(e, n, "unsupported binary build expression"))
@@ -632,10 +641,10 @@ fn script_path(raw: String) -> Option[String] {
     if raw == "" || build_text_starts(raw, "/") { return None }
     let parts = Vec[String].new(); defer parts.destroy()
     let mut i = 0; let mut start = 0
-    while i <= raw.len {
+    while i <= raw.len() {
         let c = build_text_at(raw, i)
-        if i < raw.len && (c < 32 || c == 127 || c == 92 || c == 58) { return None }
-        if i == raw.len || c == 47 {
+        if i < raw.len() && (c < 32 || c == 127 || c == 92 || c == 58) { return None }
+        if i == raw.len() || c == 47 {
             let part = build_text_slice(raw, start, i)
             if part == ".." { return None }
             if part != "" && part != "." { if !parts.is_empty() { parts.push("/") }; parts.push(part) }
@@ -644,8 +653,8 @@ fn script_path(raw: String) -> Option[String] {
     }
     if parts.is_empty() { return None }; return Some(script_join(parts, 0, parts.len()))
 }
-fn script_basename(path: String) -> String { let mut i = path.len - 1
-    while i >= 0 { if build_text_at(path, i) == 47 { return build_text_slice(path, i + 1, path.len) }; i -= 1 }; return path
+fn script_basename(path: String) -> String { let mut i = path.len() - 1
+    while i >= 0 { if build_text_at(path, i) == 47 { return build_text_slice(path, i + 1, path.len()) }; i -= 1 }; return path
 }
 fn script_add_step(e: ScriptEvaluator, kind: String, name: String, output: String, side_effect: bool) -> i64 { let id = e.result.steps.len()
     e.result.steps.push(ScriptStep { kind: kind, name: name, root: "", output: output, target: "", optimize: "", shared: false,
@@ -724,7 +733,7 @@ fn script_builder_call(e: ScriptEvaluator, n: BuildScriptNode, method: BuildScri
     let name = method.text; let a = script_arg(e, args, 0); let b = script_arg(e, args, 1)
     if name == "option" { return script_option(e, n, method, args, fallback, depth) }
     if name == "path" && args.len() == 1 && a.kind == "string" {
-        try script_charge(e, n.offset, a.text.len)
+        try script_charge(e, n.offset, a.text.len())
         let Some(path) = script_path(a.text) else { return Err(script_fail(e, n, "expected a relative source path inside the package")) }
         return Ok(script_value(e, "path", path, -1))
     }
@@ -733,7 +742,7 @@ fn script_builder_call(e: ScriptEvaluator, n: BuildScriptNode, method: BuildScri
     if name == "add_exe" || name == "add_lib" || name == "add_test" || name == "add_bench" || name == "add_doc" {
         let offset = if a.kind == "string" { 1 } else { 0 }; let root = script_arg(e, args, offset)
         if root.kind != "path" { return Err(script_fail(e, n, "expected a compile root")) }
-        let raw = if offset == 1 { a.text } else { root.text }; try script_charge(e, n.offset, raw.len)
+        let raw = if offset == 1 { a.text } else { root.text }; try script_charge(e, n.offset, raw.len())
         let Some(mut label) = script_path(raw) else { return Err(script_fail(e, n, "invalid build artifact name")) }
         if build_text_starts(label, ".") || (offset == 1 && build_text_contains(label, "/")) {
             if offset == 1 { return Err(script_fail(e, n, "invalid build artifact name")) }; label = script_basename(root.text)
@@ -753,7 +762,7 @@ fn script_builder_call(e: ScriptEvaluator, n: BuildScriptNode, method: BuildScri
             let mut step = e.result.steps.index_get(id); step.root = root.text; e.result.steps.set(id, step); script_consume(e, id, root)
             return Ok(script_value(e, "step", "", id))
         }
-        let kind = build_text_slice(name, 4, name.len)
+        let kind = build_text_slice(name, 4, name.len())
         let id = try script_compile(e, kind, label, root, target, optimize, linkage == "dynamic", n.offset)
         return Ok(script_value(e, "step", "", id))
     }
@@ -793,7 +802,7 @@ fn script_builder_call(e: ScriptEvaluator, n: BuildScriptNode, method: BuildScri
         }
     }
     if name == "add_install_file" && args.len() == 2 && a.kind == "path" && b.kind == "string" {
-        try script_charge(e, n.offset, b.text.len)
+        try script_charge(e, n.offset, b.text.len())
         let Some(path) = script_path(b.text) else { return Err(script_fail(e, n, "invalid install path")) }
         return Ok(script_value(e, "step", "", script_install(e, a, e.output + "/" + path)))
     }
@@ -824,10 +833,10 @@ fn script_step_call(e: ScriptEvaluator, n: BuildScriptNode, id: i64, name: Strin
         script_entry(step.packages, a.text, b.text); return Ok(script_void(e))
     }
     if name == "link_system_library" && compile && args.len() == 1 && a.kind == "string" {
-        let library = if build_text_starts(a.text, "framework:") { build_text_slice(a.text, 10, a.text.len) }
-            else if build_text_ends(a.text, ".framework") { build_text_slice(a.text, 0, a.text.len - 10) } else { a.text }
+        let library = if build_text_starts(a.text, "framework:") { build_text_slice(a.text, 10, a.text.len()) }
+            else if build_text_ends(a.text, ".framework") { build_text_slice(a.text, 0, a.text.len() - 10) } else { a.text }
         let mut i = 0; let mut valid = library != "" && !build_text_starts(library, "-")
-        while i < library.len { let c = build_text_at(library, i)
+        while i < library.len() { let c = build_text_at(library, i)
             if !script_letter(c) && !script_digit(c) && c != 45 && c != 46 && c != 43 { valid = false }; i += 1
         }
         if !valid { return Err(script_fail(e, n, "invalid system library name")) }; step.libraries.push(a.text); return Ok(script_void(e))
@@ -850,14 +859,14 @@ fn script_step_call(e: ScriptEvaluator, n: BuildScriptNode, id: i64, name: Strin
     if name == "add_arg" && command && args.len() == 1 && a.kind == "string" && !build_text_contains(a.text, "\0") { step.arguments.push(a.text); return Ok(script_void(e)) }
     if name == "add_file_arg" && command && args.len() == 1 && a.kind == "path" { step.arguments.push(a.text); script_consume(e, id, a); return Ok(script_void(e)) }
     if name == "add_output_file" && command && args.len() == 1 && a.kind == "string" {
-        try script_charge(e, n.offset, a.text.len)
+        try script_charge(e, n.offset, a.text.len())
         let Some(relative) = script_path(a.text) else { return Err(script_fail(e, n, "invalid generated path")) }
         let path = e.cache + f"/gen/{id}/" + relative; step.arguments.push(path); step.outputs.push(path)
         let mut cached = step; cached.side_effect = false; e.result.steps.set(id, cached)
         return Ok(script_value(e, "path", path, id))
     }
     if name == "add" && (step.kind == "write" || step.kind == "update-source") && args.len() == 2 && a.kind == "string" && b.kind == "string" {
-        try script_charge(e, n.offset, a.text.len)
+        try script_charge(e, n.offset, a.text.len())
         let Some(relative) = script_path(a.text) else { return Err(script_fail(e, n, "invalid generated path")) }
         let path = if step.kind == "write" { e.cache + f"/files/{id}/" + relative } else { relative }
         if script_entry_index(step.files, path) >= 0 { return Err(script_fail(e, n, "invalid or duplicate generated file")) }
@@ -870,7 +879,7 @@ fn script_step_call(e: ScriptEvaluator, n: BuildScriptNode, id: i64, name: Strin
     if name == "add_options" && compile && args.len() == 2 && a.kind == "string" && build_name_valid(a.text) && b.kind == "options" {
         if script_entry_index(step.modules, a.text) >= 0 { return Err(script_fail(e, n, "invalid or duplicate generated module")) }
         let contents = script_emit_options(e.result.option_sets.index_get(b.number), a.text)
-        try script_charge(e, n.offset, contents.len)
+        try script_charge(e, n.offset, contents.len())
         let generated = script_add_step(e, "write", "options:" + a.text, "", false); let path = e.cache + f"/files/{generated}/" + a.text + e.extension
         e.result.steps.index_get(generated).files.push(ManifestEntry { name: path, value: contents })
         script_entry(step.modules, a.text, path)
@@ -904,16 +913,16 @@ fn script_call(e: ScriptEvaluator, n: BuildScriptNode, depth: i64, fallback: i64
     return Err(script_fail(e, n, "invalid std.build method receiver"))
 }
 fn script_name_less(a: String, b: String) -> bool {
-    let mut i = 0; while i < a.len && i < b.len { let x = build_text_at(a, i); let y = build_text_at(b, i); if x != y { return x < y }; i += 1 }
-    return a.len < b.len
+    let mut i = 0; while i < a.len() && i < b.len() { let x = build_text_at(a, i); let y = build_text_at(b, i); if x != y { return x < y }; i += 1 }
+    return a.len() < b.len()
 }
 fn script_quote(text: String) -> String { let parts = Vec[String].new(); defer parts.destroy(); parts.push("\""); let mut start = 0; let mut i = 0
-    while i < text.len {
+    while i < text.len() {
         let c = build_text_at(text, i); let escape = if c == 34 { "\\\"" } else if c == 92 { "\\\\" } else if c == 10 { "\\n" }
             else if c == 13 { "\\r" } else if c == 9 { "\\t" } else { "" }
         if escape != "" { parts.push(build_text_slice(text, start, i)); parts.push(escape); start = i + 1 }; i += 1
     }
-    parts.push(build_text_slice(text, start, text.len)); parts.push("\""); return script_join(parts, 0, parts.len())
+    parts.push(build_text_slice(text, start, text.len())); parts.push("\""); return script_join(parts, 0, parts.len())
 }
 fn script_emit_options(options: BuildOptions, package_name: String) -> String { let definitions = options.definitions.clone(); defer definitions.destroy()
     definitions.sort_by(|a: BuildOptionDef, b: BuildOptionDef| { return script_name_less(a.name, b.name) })

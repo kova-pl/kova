@@ -319,28 +319,29 @@ verify_issue6_bmeta() {
 
 verify_issue7() {
     verify run "$fixtures/core_i7_pos_annotations_comptime.kova" 0
+    verify check "$root_dir/core/obs/task_context.kova" 0
     verify check "$fixtures/core_i7_neg_unknown_annotation.kova" 1 E0800
     verify check "$fixtures/core_i7_neg_annotation_target.kova" 1 E0801
     verify check "$fixtures/core_i7_neg_annotation_conflict.kova" 1 E0802
     verify check "$fixtures/core_i7_neg_annotation_argument.kova" 1 E0803
-    verify check "$fixtures/core_i7_neg_annotation_schema.kova" 1 E0804
+    verify check "$fixtures/core_i7_neg_annotation_schema.kova" 1 E0920
     verify check "$fixtures/core_i7_neg_allow_reason.kova" 1 E0805
-    verify check "$fixtures/core_i7_neg_allow_forbidden.kova" 1 E0806
+    verify check "$fixtures/core_i7_neg_allow_forbidden.kova" 1 E0920
     verify check "$fixtures/core_i7_neg_policy_hard_error.kova" 1 E0807
     verify check "$fixtures/core_i7_neg_policy_unknown_rule.kova" 1 E0808
-    KEEL_PREVIEWS= verify check "$fixtures/core_i7_neg_preview_disabled.kova" 1 E0809
+    verify check "$fixtures/core_i7_neg_preview_disabled.kova" 1 E0920
     verify check "$fixtures/core_i7_neg_must_use_denied.kova" 1 E0809
     verify check "$fixtures/core_i7_neg_comptime_effect.kova" 1 E0811
     verify check "$fixtures/core_i7_neg_comptime_budget.kova" 1 E0812
     verify check "$fixtures/core_i7_neg_comptime_arithmetic.kova" 1 E0813
     verify check "$fixtures/core_i7_neg_comptime_parse.kova" 1 E0814
     verify check "$fixtures/core_i7_neg_repr_transparent.kova" 1 E0815
-    verify check "$fixtures/core_i7_neg_alignment.kova" 1 E0816
+    verify check "$fixtures/core_i7_neg_alignment.kova" 1 E0920
     verify check "$fixtures/core_i7_neg_export_duplicate.kova" 1 E0818
-    verify check "$fixtures/core_i7_neg_tail_pending_defer.kova" 1 E0819
-    verify check "$fixtures/core_i7_neg_validate_constraint.kova" 1 E0820
-    verify check "$fixtures/core_i7_neg_invariant_type.kova" 1 E0821
-    verify check "$fixtures/core_i7_neg_error_payload.kova" 1 E0822
+    verify check "$fixtures/core_i7_neg_tail_pending_defer.kova" 1 E0920
+    verify check "$fixtures/core_i7_neg_validate_constraint.kova" 1 E0920
+    verify check "$fixtures/core_i7_neg_invariant_type.kova" 1 E0920
+    verify check "$fixtures/core_i7_neg_error_payload.kova" 1 E0920
     verify check "$fixtures/core_i7_neg_unknown_derive.kova" 1 E0827
 }
 
@@ -1093,7 +1094,7 @@ verify_mgr() {
     verify_stage1 run "$fixtures/wg2_mgr_pos_err_isolate.kova" 0
     verify_stage1 run "$fixtures/wg2_mgr_pos_composite.kova" 0
     verify_stage1_v02_case run wg2_mgr_trap_strict_propagates.kova 'fatal via strict manager'
-    verify_stage1 check "$fixtures/wg2_mgr_neg_not_a_manager.kova" 1 E0733
+    verify_stage1 check "$fixtures/wg2_mgr_neg_not_a_manager.kova" 1 E0920
     verify_stage1 check "$fixtures/wg2_mgr_neg_mem_not_manager.kova" 1 E0202
     verify_stage1 check "$fixtures/wg2_mgr_neg_task_not_manager.kova" 1 E0202
     verify_stage1 check "$fixtures/wg2_mgr_neg_err_not_manager.kova" 1 E0202
@@ -1200,9 +1201,9 @@ verify_v05_breaking_syntax() {
     verify run "$fixtures/v05_pos_server_ref_chaos_gates.kova" 0
     verify run "$fixtures/v05_pos_db_chaos_dst_gates.kova" 0
     verify run "$fixtures/v05_pos_vom_methods_frozen_slot_expect.kova" 0
-    verify check "$fixtures/v05_neg_bind_let_mut_e0930.kova" 1 E0930
-    verify check "$fixtures/v05_neg_bind_escape_e0707.kova" 1 E0707
-    verify check "$fixtures/v05_neg_bind_unique_target_e0935.kova" 1 E0935
+    verify check "$fixtures/v05_neg_bind_let_mut_e0930.kova" 1 E0920
+    verify check "$fixtures/v05_neg_bind_escape_e0707.kova" 1 E0920
+    verify check "$fixtures/v05_neg_bind_unique_target_e0935.kova" 1 E0920
     verify check "$fixtures/v05_neg_view_struct_retired_e0936.kova" 1 E0936
     verify check "$fixtures/v05_neg_any_bit_pattern_bool_e0946.kova" 1 E0946
     verify check "$fixtures/v05_neg_lossy_as_cast_e0973.kova" 1 E0973

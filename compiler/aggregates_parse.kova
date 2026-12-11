@@ -59,7 +59,9 @@ fn parse_primary_type(st: CompilerState) -> i64 {
     if peek_kind(st) == TOK_DERIVE_TYPE { return parse_derived_type(st) }
     if consume_kind(st, TOK_STAR) {
         let mutable = consume_kw(st, "mut")
-        if !mutable { let _const = consume_kw(st, "const") }
+        if !mutable && !consume_kw(st, "const") && !metadata_declaration(st, pos) {
+            report_syntax_migration(st, pos, "pointer")
+        }
         return raw_pointer_type(st, pos, parse_primary_type(st), mutable)
     }
     if consume_kind(st, TOK_LBRACKET) {
@@ -132,6 +134,10 @@ fn parse_primary_type(st: CompilerState) -> i64 {
     }
     let name = peek_text(st)
     advance(st)
+    if name == "own" && ivec_get(st.tok_kinds, pos + 1) == TOK_IDENT {
+        report_syntax_migration(st, pos, "own")
+        return parse_primary_type(st)
+    }
     if peek_kind(st) == TOK_DOT && str_eq(package_name(st, pos), "std.config") {
         let binding = meta_binding_find(st, name)
         if binding >= 0 && meta_binding_index(st, binding, 1) == META_WIRE_FIELD {
@@ -215,10 +221,8 @@ fn parse_primary_type(st: CompilerState) -> i64 {
     if peek_kind(st) == TOK_LBRACKET {
         return instantiate_aggregate(st, pos, name, parse_parameter_arguments(st, ivec_get(lookup_aggregate_template(st, name), 2), 0))
     }
-    let scalar = scalar_type(name)
-    if scalar >= 0 {
-        return scalar
-    }
+    let scalar = source_scalar_type(st, pos, name)
+    if scalar >= 0 { return scalar }
     let ty = lookup_aggregate(st, name)
     if ty < 0 && channel_template(st, name, lookup_aggregate_template(st, name)) {
         return default_channel(st, pos, name)
@@ -251,6 +255,12 @@ fn scoped_mut_parameter(mask: i64, index: i64) -> bool {
 
 fn scoped_mut_type_error(st: CompilerState, pos: i64) {
     report_error_at(st, pos, "E0943", "scoped mutable callback escapes. Pass it directly to a `fn(mut T) -> R` parameter.")
+}
+
+fn scoped_mut_callback_mismatch(st: CompilerState, pos: i64) {
+    report_error_at(st, pos, "E0202", "callback `mut` parameters do not match; hint: " +
+        "pass a scoped closure with matching mutable parameters and add `mut` at the call site, " +
+        "or use a value-taking callback type and return a new value instead of mutating the parameter")
 }
 
 // Type spans are also reparsed for generic specialization and metadata

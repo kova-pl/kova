@@ -6,9 +6,10 @@ edits and fails while review items remain. --report-audit is read-only and
 returns success unless input cannot be read/lexed. JSON contains each finding
 and counts by rule and status; skipped files are included with their reason.
 Semantic changes (ownership, lifetimes, scheduling, linking, and fallback
-behavior) are review items, never guessed. A .len read is rewritten only for
-a locally declared String receiver; other receivers need type resolution. Template literals are kept opaque,
-including their interpolation holes, which are flagged for manual review.
+behavior) are review items, never guessed. String literals and locally typed
+String receivers get .len() edits. Locally typed slices and arrays get review
+findings in every mode. Audit mode also reports ambiguous receivers.
+Template literals, including their interpolation holes, are kept opaque.
 """
 import argparse
 from bisect import bisect_right
@@ -23,7 +24,7 @@ from migrate_v042_syntax import (IDENT, NUMBER, OPERATORS, TAGS, ReviewRequired,
 
 RULES = ('len_property', 'extern_c', 'string_type', 'pointer', 'ownership',
          'bind', 'header', 'tick', 'lazy_import', 'unwrap_or', 'with',
-         'meta_fields', 'export_alias', 'annotation_equals', 'template')
+         'meta_fields', 'export_alias', 'annotation_equals')
 
 
 def tokenize(source):
@@ -149,28 +150,113 @@ def type_position(tokens, idx):
     return False
 
 
-def analyze(source):
+def analyze(source, *, audit_ambiguous_lengths=False):
     tokens, comments = tokenize(source)
     if any(re.search(r'//\s*codemod-ignore\b', c) for c in comments):
         return source, [], 'codemod-ignore'
     issues, edits = [], []
-    # Avoid changing reads of user-defined fields called len. Even an explicit
-    # annotation is only trusted when it is the built-in String type; shadowed
-    # declarations are treated as ambiguous.
+    # Assign signatures and bodies to their enclosing function. Declarations in
+    # unrelated functions must not affect the classification of a receiver.
+    scopes = [0] * len(tokens)
+    pairs = {'(': ')', '[': ']', '{': '}'}
+    for start, token in enumerate(tokens):
+        if token[0] != 'fn':
+            continue
+        stack, body = [], False
+        for end in range(start + 1, len(tokens)):
+            item = tokens[end][0]
+            if item == ';' and not stack:
+                break
+            if item == '{' and not stack:
+                body = True
+            if item in pairs:
+                stack.append(pairs[item])
+            elif stack and item == stack[-1]:
+                stack.pop()
+                if body and not stack:
+                    for j in range(start, end + 1):
+                        scopes[j] = start + 1
+                    break
+
+    # Repeated declarations of the same known kind are safe to classify. An
+    # unknown binding or mixed kinds require review rather than a guessed edit.
     string_names = Counter()
+    sequence_names = Counter()
     other_names = set()
+
+    def uncertain_pattern(start, end):
+        # Over-approximating pattern identifiers is deliberate: without type
+        # information a constructor or field name can be a binding as well.
+        for j in range(start, end):
+            if tokens[j][4] == 'ident' and tokens[j][0] not in ('mut', 'ref', '_'):
+                other_names.add((scopes[j], tokens[j][0]))
+
+    def pattern_end(start, terminator):
+        stack = []
+        for j in range(start, len(tokens)):
+            item = tokens[j][0]
+            if not stack and item == terminator:
+                return j
+            if not stack and item in (';', '}'):
+                break
+            if item in pairs:
+                stack.append(pairs[item])
+            elif stack and item == stack[-1]:
+                stack.pop()
+        return -1
+
     for n, token in enumerate(tokens):
         if token[4] == 'ident' and n + 2 < len(tokens) and tokens[n+1][0] == ':':
-            if tokens[n+2][0] == 'String' and type_position(tokens, n+2):
-                string_names[token[0]] += 1
+            if scopes[n] == 0 and not (value_at(tokens, n-1) in ('let', 'const') or
+                                       (value_at(tokens, n-1) == 'mut' and value_at(tokens, n-2) in ('let', 'const'))):
+                continue
+            name, spelling = (scopes[n], token[0]), tokens[n+2][0]
+            if spelling in ('String', 'string', 'str', '[') and type_position(tokens, n+2):
+                names = sequence_names if spelling == '[' else string_names
+                names[name] += 1
             else:
-                other_names.add(token[0])
+                other_names.add(name)
         if token[0] in ('let', 'const'):
             k = n + 1
             if k < len(tokens) and tokens[k][0] == 'mut':
                 k += 1
             if k < len(tokens) and tokens[k][4] == 'ident' and (k + 1 >= len(tokens) or tokens[k+1][0] != ':'):
-                other_names.add(tokens[k][0])
+                other_names.add((scopes[k], tokens[k][0]))
+            if scopes[n] and k < len(tokens) and (value_at(tokens, k) in ('(', '[', '{') or (
+                    tokens[k][4] == 'ident' and value_at(tokens, k+1) in ('(', '{'))):
+                end = pattern_end(k, '=')
+                if end >= 0:
+                    uncertain_pattern(k, end)
+        if scopes[n] and token[0] == 'for':
+            end = pattern_end(n + 1, 'in')
+            if end >= 0:
+                uncertain_pattern(n + 1, end)
+        if (scopes[n] and token[0] == 'catch' and n + 2 < len(tokens)
+                and tokens[n+1][4] == 'ident' and value_at(tokens, n+2) == '{'):
+            uncertain_pattern(n + 1, n + 2)
+        if scopes[n] and token[0] == '|':
+            # A closure or catch parameter list contains only pattern tokens.
+            end = n + 1
+            while end < len(tokens) and value_at(tokens, end) not in ('|', ';', '{', '}', '=', '=>'):
+                end += 1
+            if value_at(tokens, end) == '|':
+                uncertain_pattern(n + 1, end)
+        if scopes[n] and token[0] == '=>':
+            # Scan backwards across nested constructor/tuple patterns to the
+            # start of the arm. Names from guards also conservatively block.
+            stack = []
+            j = n - 1
+            reverse_pairs = {')': '(', ']': '[', '}': '{'}
+            while j >= 0 and scopes[j] == scopes[n]:
+                item = value_at(tokens, j)
+                if not stack and item in ('{', '}', ',', ';', '=>'):
+                    break
+                if item in reverse_pairs:
+                    stack.append(reverse_pairs[item])
+                elif stack and item == stack[-1]:
+                    stack.pop()
+                j -= 1
+            uncertain_pattern(j + 1, n)
     def value(i):
         return tokens[i][0] if 0 <= i < len(tokens) else ''
     def add(rule, i, replacement=None, reason='requires semantic review'):
@@ -180,39 +266,71 @@ def analyze(source):
                            reason=reason, **({'replacement': replacement} if replacement is not None else {})))
         if replacement is not None:
             edits.append((start, end, replacement))
+    def pair_end(i, close):
+        stack = [close]
+        pairs = {'(': ')', '[': ']', '{': '}'}
+        for j in range(i + 1, len(tokens)):
+            t = value(j)
+            if t in pairs:
+                stack.append(pairs[t])
+            elif t == stack[-1]:
+                stack.pop()
+                if not stack:
+                    return j
+        return -1
     for i, tok in enumerate(tokens):
         t = tok[0]
         prev, nxt = value(i-1), value(i+1)
         if t == 'len' and prev == '.' and nxt not in ('(', ':', '=', '+=', '-=', '*=', '/='):
             receiver = value(i-2)
-            if (string_names[receiver] == 1 and receiver not in other_names
-                    and value(i-3) not in ('.', '::')):
+            name = (scopes[i], receiver)
+            module_name = (0, receiver)
+            module_known = string_names[module_name] or sequence_names[module_name]
+            shadowed = name in other_names and module_known
+            if not (string_names[name] or sequence_names[name] or name in other_names):
+                name = module_name
+            simple = value(i-3) not in ('.', '::')
+            known_string = string_names[name]
+            known_sequence = sequence_names[name]
+            if i >= 2 and tokens[i-2][4] == 'string':
+                add('len_property', i, 'len()', 'String literal length property')
+            elif simple and known_string and not known_sequence and name not in other_names:
                 add('len_property', i, 'len()', 'locally declared String property')
-            else:
+            elif simple and known_sequence and not known_string and name not in other_names:
+                add('len_property', i, reason='locally declared slice or array length; use .len()')
+            elif simple and (known_string or known_sequence or shadowed):
+                add('len_property', i, reason='receiver has ambiguous declarations; review length property')
+            elif audit_ambiguous_lengths:
                 add('len_property', i, reason='receiver type may have a field named len')
         elif t == '"c"' and prev == 'extern':
             add('extern_c', i, '"C"', 'canonical C ABI spelling')
         elif t in ('string', 'str') and prev not in ('.', '::') and nxt not in ('.', '::', ':') and type_position(tokens, i):
             add('string_type', i, 'String', 'legacy type spelling')
-        elif t == '*' and type_position(tokens, i) and (tokens[i+1][4] == 'ident' if i+1 < len(tokens) else False):
-            add('pointer', i)
-        elif t == 'own' and nxt and nxt not in ('=', ':', '(', '.', ',') and prev not in ('.', 'let', 'mut'):
+        elif t == '*' and nxt not in ('mut', 'const') and type_position(tokens, i):
+            add('pointer', i, '*const ', 'make the default raw pointer qualifier explicit')
+        elif t == 'own' and nxt and (tokens[i+1][4] == 'ident' or nxt in ('*', '[', '(')) and type_position(tokens, i):
             add('ownership', i)
-        elif t == 'bind' and nxt == '[' and prev != '.':
+        elif t == 'bind' and nxt == '[' and prev not in ('.', 'fn'):
             add('bind', i)
         elif t == 'hdr' and prev == '[' and nxt == ':':
             add('header', i)
         elif t == 'tick' and nxt == '(' and prev not in ('.', 'fn'):
-            add('tick', i, reason='check whether this is a select timer or an ordinary function')
+            end = pair_end(i + 1, ')')
+            if end >= 0 and value(end + 1) == '=>':
+                add('tick', i, reason='convert select duration to nanoseconds, preserving saturation')
         elif t == 'lazy' and nxt == 'import':
             add('lazy_import', i)
         elif t == 'unwrap_or' and prev == '.' and nxt == '(':
             add('unwrap_or', i)
-        elif t == 'with' and nxt == '(' and prev != '.' and value(i+3) != ':':
+        elif t == 'with' and nxt == '(' and prev not in ('.', 'fn') and value(i+3) != ':':
             add('with', i, reason='manager kind requires type information')
-        elif t == 'fields' and prev == '.' and value(i-2) == 'meta':
+        elif ((t == 'fields' and prev == '.' and value(i-2) == 'meta' and nxt == '[')
+              or (t == 'fields_of' and prev != 'fn' and
+                  (nxt == '[' or (nxt == '(' and value(i+2) == 'comptime')))):
             add('meta_fields', i)
-        elif t == 'export' and prev == '@' and nxt == '(':
+        elif t == 'export' and prev == '@' and nxt == '(' and any(
+                value(j) in ('name', 'symbol') and value(j + 1) in (':', '=')
+                for j in range(i + 2, pair_end(i + 1, ')'))):
             add('export_alias', i, reason='export name and ABI are externally observable')
         elif t == '=' and i >= 3 and tokens[i-1][4] == 'ident':
             # An equals sign in an annotation argument list only, at top level.
@@ -221,8 +339,6 @@ def analyze(source):
                 j -= 1
             if value(j) == '(' and j >= 2 and value(j-2) == '@':
                 add('annotation_equals', i, ':', 'canonical named annotation argument')
-        elif tok[4] == 'template' and '{' in t.replace('{{', '').replace('}}', ''):
-            add('template', i, reason='inspect interpolation expressions manually')
     out = source
     for start, end, replacement in reversed(edits):
         out = out[:start] + replacement + out[end:]
@@ -249,7 +365,7 @@ def main(argv=None):
     modes.add_argument('--check', action='store_true')
     modes.add_argument('--write', action='store_true')
     modes.add_argument('--report-audit', action='store_true')
-    parser.add_argument('--paths', nargs='+', default=['std', 'compiler', 'tests'])
+    parser.add_argument('--paths', nargs='+', default=['compiler', 'std', 'runtime', 'tests'])
     parser.add_argument('--json', action='store_true')
     args = parser.parse_args(argv)
     results, pending = [], []
@@ -265,7 +381,8 @@ def main(argv=None):
                 try:
                     with path.open('r', encoding='utf-8', newline='') as f:
                         source = f.read()
-                    output, issues, skipped = analyze(source)
+                    output, issues, skipped = analyze(
+                        source, audit_ambiguous_lengths=args.report_audit)
                     record['issues'] = issues
                     if skipped:
                         record['skipped'] = skipped

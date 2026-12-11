@@ -128,7 +128,13 @@ fn main() {
             for relative in ("fmt/fmt.kova", "internal/rt/rt.kova"):
                 target = std / relative
                 target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(ROOT / "std" / relative, target)
+                bundled = (ROOT / "std" / relative).read_text(encoding="utf-8")
+                # The lookup override exercises derive provenance with source
+                # that can pass the application annotation gate.
+                target.write_text("".join(
+                    line for line in bundled.splitlines(keepends=True)
+                    if line.strip() != "@doc(hidden)"
+                ), encoding="utf-8")
             example = std / "example" / "example.kova"
             example.parent.mkdir()
             example.write_text(

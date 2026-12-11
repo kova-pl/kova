@@ -10,6 +10,22 @@ import process
 import annotation_effects
 import annotation_schema
 
+// Closed inventory for application source. Target metadata also describes
+// annotations used by the bundled implementation and the compiler itself.
+const PUBLIC_ANNOTATIONS: [17]String = [
+    "allow", "cfg", "deny", "deprecated", "derive", "expect", "export",
+    "hot", "io", "json", "must_use", "no_alloc", "no_suspend", "pure",
+    "repr", "test", "unique",
+]
+
+fn internal_annotation(name: String) -> bool {
+    if annotation_targets(name) == "" && !discovery_annotation(name) { return false }
+    for public_name in PUBLIC_ANNOTATIONS {
+        if name == public_name { return false }
+    }
+    return true
+}
+
 // Each annotated subject is indexed by its first token after the prefix.
 // An annotation retains the name position and the half-open argument span.
 fn annotations_at(st: CompilerState, subject: i64) -> i64 {
@@ -312,7 +328,25 @@ fn read_annotation(st: CompilerState) -> i64 {
     let names: i64 = svec_new()
     let _name: i64 = svec_push(names, name)
     let _names: i64 = ivec_push(entry, names)
-    if has_args { advance(st) }
+    if has_args {
+        advance(st)
+        if !metadata_declaration(st, pos) {
+            let args = annotation_arguments(st, entry)
+            let mut i = 0
+            while i < ivec_len(args) {
+                let label_pos = ivec_get(ivec_get(args, i), 0)
+                if label_pos >= 0 {
+                    let label = token_text(st, label_pos)
+                    if name == "export" && (label == "symbol" || label == "name") {
+                        report_syntax_migration(st, label_pos, "export")
+                    } else if ivec_get(st.tok_kinds, label_pos + 1) == TOK_EQ {
+                        report_syntax_migration(st, label_pos + 1, "annotation_equals")
+                    }
+                }
+                i += 1
+            }
+        }
+    }
     return entry
 }
 

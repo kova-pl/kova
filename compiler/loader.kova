@@ -436,6 +436,25 @@ fn internal_source_file(file: String) -> bool {
     return false
 }
 
+fn distribution_annotation_source(file: String) -> bool {
+    let real = host_root_path(file)
+    if real == "" { return false }
+    // Lookup overrides can select source trees, but only the executable's
+    // distribution or enclosing checkout can confer annotation privileges.
+    let executable = host_root_path(unsafe { keel_rt_host_executable() })
+    let checkout = host_source_ancestor(executable)
+    if checkout != "" && str_starts_with(real, host_path_join(checkout, "compiler") + "/") {
+        return true
+    }
+    for distribution in [checkout, host_executable_distribution(executable)] {
+        if distribution == "" { continue }
+        for dir in ["std", "core", "runtime"] {
+            if str_starts_with(real, host_path_join(distribution, dir) + "/") { return true }
+        }
+    }
+    return false
+}
+
 fn check_internal_module_import(st: CompilerState, pos: i64, name: String) -> bool {
     if !internal_module_name(name) || ivec_get(st.internal_source_modules, token_package(st, pos)) != 0 {
         return true
@@ -644,7 +663,8 @@ fn load_module_exports(st: CompilerState, loader: ProgramLoader, root: String, f
     if from_metadata != 0 && !source_has_extension(display, ".bmeta") {
         display = display + ".bmeta"
     }
-    if from_metadata != 0 || source_has_extension(file, ".bmeta") {
+    let decoded_metadata = from_metadata != 0 || source_has_extension(file, ".bmeta")
+    if decoded_metadata {
         let before = error_count(st)
         let imports = if from_metadata != 0 { unsafe { host_frontend_imports(st.frontend, file) } } else { "" }
         source = bmeta_module_source(st, source, display, logical_name, imports)
@@ -669,7 +689,9 @@ fn load_module_exports(st: CompilerState, loader: ProgramLoader, root: String, f
     }
     let origin = if from_overlay != 0 { 0 } else { unsafe { host_source_origin(project, file) } }
     let snapshot = snapshot_source(st, display, source, logical_name, origin)
-    lex_source(st, source, display)
+    let internal_annotations = decoded_metadata ||
+        (from_overlay == 0 && origin != 1 && distribution_annotation_source(file))
+    lex_module_source(st, source, display, None, internal_annotations)
     if error_count(st) != 0 {
         return false
     }
