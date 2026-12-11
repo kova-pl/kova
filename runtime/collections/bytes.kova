@@ -1,0 +1,325 @@
+//! Mutable byte buffers with explicit heap and scoped-arena ownership.
+
+package rt.collections.bytes
+
+import rt.collections.storage.{
+    account_handles, allocate_in, allow_allocation, byte_limit,
+    keel_mem_scoped_alloc, keel_trap, memchr, memcmp, memcpy, memmove,
+    memset, release, resize, scoped_arena, strlen,
+}
+
+@repr(.c)
+struct ByteBuffer {
+    data: usize,
+    length: usize,
+    capacity: usize,
+    arena: usize,
+    arena_backed: bool,
+}
+
+extern "C" fn abort()
+extern "C" fn keel_utf8_validate(address: usize, length: usize) -> bool
+extern "C" fn keel_rt_alloc_cstr(length: usize) -> usize
+extern "C" fn keel_str_address(text: String) -> i64
+
+fn buffer_at(handle: i64) -> *mut ByteBuffer {
+    return unsafe { ptr.from_addr[*mut ByteBuffer](builtin.lossy_to[usize](handle)) }
+}
+
+fn create(capacity: i64, arena: usize) -> i64 {
+    if capacity < 0 || builtin.lossy_to[u64](capacity) > builtin.to[u64](byte_limit()) { return 0 }
+    let header_size = sizeof[ByteBuffer]() as usize
+    let address = allocate_in(arena, header_size, 16)
+    if address == 0 { return 0 }
+
+    let size = builtin.lossy_to[usize](capacity)
+    let mut data: usize = 0
+    if size != 0 {
+        data = allocate_in(arena, size, 16)
+        if data == 0 {
+            if arena == 0 { release(address, header_size) }
+            return 0
+        }
+        let _ = unsafe { memset(data, 0, size) }
+    }
+    let handle = builtin.lossy_to[i64](address)
+    let buffer = buffer_at(handle)
+    unsafe {
+        *buffer = ByteBuffer { data: data, length: 0, capacity: size, arena: arena, arena_backed: arena != 0 }
+    }
+    if arena == 0 { account_handles(1) }
+    return handle
+}
+
+@export("keel_bytes_create")
+fn create_scoped(capacity: i64) -> i64 { return create(capacity, scoped_arena()) }
+
+@export("keel_bytes_create_owned")
+fn create_owned(capacity: i64) -> i64 { return create(capacity, 0) }
+
+@export("keel_bytes_destroy")
+fn destroy(handle: i64) {
+    if handle == 0 { return }
+    let buffer = unsafe { *buffer_at(handle) }
+    if buffer.arena_backed { return }
+    release(buffer.data, buffer.capacity)
+    release(builtin.lossy_to[usize](handle), sizeof[ByteBuffer]() as usize)
+    account_handles(-1)
+}
+
+@export("keel_bytes_len")
+fn length(handle: i64) -> i64 { return builtin.lossy_to[i64](unsafe { (*buffer_at(handle)).length }) }
+
+@export("keel_bytes_capacity")
+fn capacity(handle: i64) -> i64 { return builtin.lossy_to[i64](unsafe { (*buffer_at(handle)).capacity }) }
+
+@export("keel_bytes_data")
+fn data(handle: i64) -> *mut u8 {
+    return unsafe { ptr.from_addr[*mut u8]((*buffer_at(handle)).data) }
+}
+
+@cfg(target_os: "macos")
+fn invalid_commit() { unsafe { abort() } }
+
+@cfg(target_os: "linux")
+fn invalid_commit() { unsafe { abort() } }
+
+@cfg(target_os: "windows")
+fn invalid_commit() { unsafe { abort() } }
+
+@cfg(target_os: "unknown")
+fn invalid_commit() { unsafe { keel_trap("byte buffer commit exceeds capacity") } }
+
+@export("keel_bytes_commit")
+fn commit(handle: i64, length: i64) {
+    let ptr = buffer_at(handle)
+    let mut buffer = unsafe { *ptr }
+    if length < 0 || builtin.lossy_to[u64](length) > builtin.to[u64](buffer.capacity) {
+        invalid_commit()
+        return
+    }
+    buffer.length = builtin.lossy_to[usize](length)
+    unsafe { *ptr = buffer }
+}
+
+@export("keel_bytes_clear")
+fn clear(handle: i64) { commit(handle, 0) }
+
+@export("keel_bytes_is_arena_backed")
+fn is_arena_backed(handle: i64) -> i32 {
+    return if handle != 0 && unsafe { (*buffer_at(handle)).arena_backed } { 1 } else { 0 }
+}
+
+fn reserve(ptr: *mut ByteBuffer, extra: usize) -> bool {
+    let mut buffer = unsafe { *ptr }
+    let limit = byte_limit()
+    if extra > limit - buffer.length { return false }
+    let needed = buffer.length + extra
+    if needed <= buffer.capacity { return true }
+    let old_capacity = buffer.capacity
+    let mut capacity = if old_capacity < 8 { 8 as usize } else { old_capacity }
+    if capacity <= limit / 2 { capacity *= 2 }
+    if capacity < needed { capacity = needed }
+
+    let address = if buffer.arena_backed { unsafe { keel_mem_scoped_alloc(buffer.arena, capacity, 16) } }
+        else { resize(buffer.data, old_capacity, capacity) }
+    if address == 0 { return false }
+    unsafe {
+        if buffer.arena_backed {
+            let _ = memset(address, 0, capacity)
+            if old_capacity != 0 { let _ = memcpy(address, buffer.data, old_capacity) }
+        } else {
+            let _ = memset(address + old_capacity, 0, capacity - old_capacity)
+        }
+    }
+    buffer.data = address
+    buffer.capacity = capacity
+    unsafe { *ptr = buffer }
+    return true
+}
+
+@export("keel_bytes_reserve")
+fn reserve_abi(handle: i64, extra: i64) -> i32 {
+    if handle == 0 || extra < 0 || builtin.lossy_to[u64](extra) > builtin.to[u64](byte_limit()) { return 0 }
+    return if reserve(buffer_at(handle), builtin.lossy_to[usize](extra)) { 1 } else { 0 }
+}
+
+fn copy(data: usize, size: usize, arena: usize) -> i64 {
+    if size > byte_limit() { return 0 }
+    let handle = create(builtin.lossy_to[i64](size), arena)
+    if handle != 0 && size != 0 {
+        let ptr = buffer_at(handle)
+        let mut buffer = unsafe { *ptr }
+        let _ = unsafe { memcpy(buffer.data, data, size) }
+        buffer.length = size
+        unsafe { *ptr = buffer }
+    }
+    return handle
+}
+
+@export("keel_bytes_from_str")
+fn from_str(text: *const u8) -> i64 {
+    let address = builtin.addr(text)
+    return if address == 0 { 0 } else { copy(address, unsafe { strlen(address) }, scoped_arena()) }
+}
+
+@export("keel_bytes_from_str_owned")
+fn from_str_owned(text: *const u8) -> i64 {
+    let address = builtin.addr(text)
+    return if address == 0 { 0 } else { copy(address, unsafe { strlen(address) }, 0) }
+}
+
+@export("keel_bytes_evacuate")
+fn evacuate(handle: i64) -> i64 {
+    let buffer = unsafe { *buffer_at(handle) }
+    return copy(buffer.data, buffer.length, scoped_arena())
+}
+
+@export("keel_bytes_push")
+fn push(handle: i64, byte: i64) -> i32 {
+    let ptr = buffer_at(handle)
+    if byte < 0 || byte > 255 || !reserve(ptr, 1) { return 0 }
+    let mut buffer = unsafe { *ptr }
+    unsafe {
+        ptr_store[u8](builtin.lossy_to[i64](buffer.data), builtin.lossy_to[i64](buffer.length), builtin.lossy_to[u8](byte))
+        buffer.length += 1
+        *ptr = buffer
+    }
+    return 1
+}
+
+@export("keel_bytes_append")
+fn append(handle: i64, source: i64) -> i32 {
+    let ptr = buffer_at(handle)
+    let input = buffer_at(source)
+    let size = unsafe { (*input).length }
+    if size == 0 { return 1 }
+    if !reserve(ptr, size) { return 0 }
+    let mut buffer = unsafe { *ptr }
+    // Read the input pointer after growth, including when source is handle.
+    let _ = unsafe { memcpy(buffer.data + buffer.length, (*input).data, size) }
+    buffer.length += size
+    unsafe { *ptr = buffer }
+    return 1
+}
+
+@export("keel_bytes_append_str")
+fn append_str(handle: i64, text: *const u8) -> i32 {
+    let address = builtin.addr(text)
+    if address == 0 { return 0 }
+    let size = unsafe { strlen(address) }
+    if size == 0 { return 1 }
+    let ptr = buffer_at(handle)
+    let before = unsafe { *ptr }
+    let offset = address.wrapping_sub(before.data)
+    if !reserve(ptr, size) { return 0 }
+    let mut buffer = unsafe { *ptr }
+    let source = if offset < before.capacity { buffer.data + offset } else { address }
+    let _ = unsafe { memmove(buffer.data + buffer.length, source, size) }
+    buffer.length += size
+    unsafe { *ptr = buffer }
+    return 1
+}
+
+@export("keel_bytes_at")
+fn at(handle: i64, index: i64) -> i64 {
+    let buffer = unsafe { *buffer_at(handle) }
+    if index < 0 || builtin.lossy_to[u64](index) >= builtin.to[u64](buffer.length) { return -1 }
+    return builtin.to[i64](unsafe { ptr_load[u8](builtin.lossy_to[i64](buffer.data), index) })
+}
+
+@export("keel_bytes_set")
+fn set(handle: i64, index: i64, byte: i64) -> i32 {
+    let buffer = unsafe { *buffer_at(handle) }
+    if index < 0 || builtin.lossy_to[u64](index) >= builtin.to[u64](buffer.length) || byte < 0 || byte > 255 { return 0 }
+    unsafe { ptr_store[u8](builtin.lossy_to[i64](buffer.data), index, builtin.lossy_to[u8](byte)) }
+    return 1
+}
+
+fn slice(handle: i64, start: i64, end: i64, arena: usize) -> i64 {
+    let buffer = unsafe { *buffer_at(handle) }
+    if start < 0 || end < start || builtin.lossy_to[u64](end) > builtin.to[u64](buffer.length) { return 0 }
+    if start == end { return create(0, arena) }
+    return copy(buffer.data + builtin.lossy_to[usize](start), builtin.lossy_to[usize](end - start), arena)
+}
+
+@export("keel_bytes_slice")
+fn slice_scoped(handle: i64, start: i64, end: i64) -> i64 { return slice(handle, start, end, scoped_arena()) }
+
+@export("keel_bytes_slice_owned")
+fn slice_owned(handle: i64, start: i64, end: i64) -> i64 { return slice(handle, start, end, 0) }
+
+@export("keel_bytes_eq")
+fn equal(left: i64, right: i64) -> i32 {
+    let a = unsafe { *buffer_at(left) }
+    let b = unsafe { *buffer_at(right) }
+    return if a.length == b.length && (a.length == 0 || unsafe { memcmp(a.data, b.data, a.length) == 0 }) { 1 } else { 0 }
+}
+
+@export("keel_bytes_starts_with")
+fn starts_with(handle: i64, prefix: i64) -> i32 {
+    let buffer = unsafe { *buffer_at(handle) }
+    let part = unsafe { *buffer_at(prefix) }
+    return if part.length == 0 || (part.length <= buffer.length && unsafe { memcmp(buffer.data, part.data, part.length) == 0 }) { 1 } else { 0 }
+}
+
+@export("keel_bytes_ends_with")
+fn ends_with(handle: i64, suffix: i64) -> i32 {
+    let buffer = unsafe { *buffer_at(handle) }
+    let part = unsafe { *buffer_at(suffix) }
+    if part.length == 0 { return 1 }
+    if part.length > buffer.length { return 0 }
+    let offset = buffer.length - part.length
+    return if unsafe { memcmp(buffer.data + offset, part.data, part.length) == 0 } { 1 } else { 0 }
+}
+
+@export("keel_bytes_index_of_byte")
+fn index_of_byte(handle: i64, byte: i64, start: i64) -> i64 {
+    let buffer = unsafe { *buffer_at(handle) }
+    if byte < 0 || byte > 255 || start < 0 || builtin.lossy_to[u64](start) >= builtin.to[u64](buffer.length) { return -1 }
+    let offset = builtin.lossy_to[usize](start)
+    let address = unsafe { memchr(buffer.data + offset, builtin.lossy_to[i32](byte), buffer.length - offset) }
+    return if address == 0 { -1 } else { builtin.lossy_to[i64](address - buffer.data) }
+}
+
+@export("keel_bytes_valid_text")
+fn valid_text(handle: i64) -> i32 {
+    let buffer = unsafe { *buffer_at(handle) }
+    return if buffer.length == 0 || unsafe {
+        memchr(buffer.data, 0, buffer.length) == 0 && keel_utf8_validate(buffer.data, buffer.length)
+    } { 1 } else { 0 }
+}
+
+@export("keel_bytes_borrow_cstr")
+fn borrow_cstr(handle: i64, start: i64) -> *const u8 {
+    let null = unsafe { ptr.from_addr[*const u8](0) }
+    if handle == 0 || start < 0 { return null }
+    let buffer = unsafe { *buffer_at(handle) }
+    if builtin.lossy_to[u64](start) >= builtin.to[u64](buffer.length) { return null }
+    if unsafe { ptr_load[u8](builtin.lossy_to[i64](buffer.data), builtin.lossy_to[i64](buffer.length) - 1) } != 0 {
+        return null
+    }
+    return unsafe { ptr.from_addr[*const u8](buffer.data + builtin.lossy_to[usize](start)) }
+}
+
+@export("keel_bytes_to_str")
+fn to_str(handle: i64) -> *const u8 {
+    let null = unsafe { ptr.from_addr[*const u8](0) }
+    if valid_text(handle) == 0 { return null }
+    let buffer = unsafe { *buffer_at(handle) }
+    if buffer.length == 0 {
+        let empty = unsafe { keel_str_address("\0empty mutable byte buffer") }
+        return unsafe { ptr.from_addr[*const u8](builtin.lossy_to[usize](empty)) }
+    }
+    if buffer.length == ~(0 as usize) || (scoped_arena() == 0 && !allow_allocation()) { return null }
+    let text = unsafe { keel_rt_alloc_cstr(buffer.length) }
+    if text == 0 { return null }
+    unsafe {
+        let _ = memcpy(text, buffer.data, buffer.length)
+        ptr_store[u8](builtin.lossy_to[i64](text), builtin.lossy_to[i64](buffer.length), 0)
+        return ptr.from_addr[*const u8](text)
+    }
+}
+
+@export("keel_bytes_has_text")
+fn has_text(text: *const u8) -> i32 { return if builtin.addr(text) == 0 { 0 } else { 1 } }
