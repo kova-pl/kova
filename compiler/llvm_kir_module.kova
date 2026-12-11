@@ -15,6 +15,8 @@ import opt.coro_cgu_unlock.{CoroSpawnEdge, coro_body_affinity, coro_cgu_bucket}
 import llvm_kir_types
 import llvm_kir_scan
 import llvm_kir_instr
+import hir
+import kinds.{primitive_kir_type}
 
 fn lkp_register_alias(p: LkpParser, c: LkpCursor) -> Result[void, String] {
     let name = try lkp_word(c, "")
@@ -656,10 +658,83 @@ fn lkp_parse_into(module: LkpModule, text: String, declarations_only: bool,
 pub struct LkpBodySource {
     parser: LkpParser,
     ranges: Vec[LkpBodyRange],
+    frontend_bodies: Option[HashMap[String, HirScalarBody]] = None,
+}
+
+fn lkp_frontend_expr(p: LkpParser, body: HirScalarBody, index: i64, signature: LkpSignature,
+                     location: LkpLocation) -> i64 {
+    let expr = body.expressions.index_get(index)
+    let ty = lkp_primitive(p, primitive_kir_type(expr.ty))
+    let operands = Vec[LkpOperand].with_capacity(3)
+    let opcode = match expr.value {
+        HirScalarValue.Integer(bits) => {
+            operands.push(LkpOperand { kind: "type", index: ty })
+            operands.push(LkpOperand { kind: "word", integer_bits: Some(bits) })
+            "scalar"
+        },
+        HirScalarValue.Boolean(value) => {
+            operands.push(LkpOperand { kind: "word", integer_bits: Some(if value { 1 } else { 0 }) })
+            "bool"
+        },
+        HirScalarValue.Parameter(index) => {
+            let parameter = signature.params.index_get(index)
+            operands.push(LkpOperand { kind: "binding", text: parameter.name, index: parameter.type_id })
+            "var"
+        },
+        HirScalarValue.Unary(op, child) => {
+            operands.push(LkpOperand { kind: "word", text: op })
+            operands.push(LkpOperand { kind: "expr", index: lkp_frontend_expr(p, body, child, signature, location) })
+            "un"
+        },
+        HirScalarValue.Binary(op, left, right) => {
+            operands.push(LkpOperand { kind: "word", text: op })
+            operands.push(LkpOperand { kind: "expr", index: lkp_frontend_expr(p, body, left, signature, location) })
+            operands.push(LkpOperand { kind: "expr", index: lkp_frontend_expr(p, body, right, signature, location) })
+            "bin"
+        },
+    }
+    let id = p.module.instructions.len()
+    p.module.instructions.push(LkpInst {
+        opcode: opcode, operands: operands, type_id: ty, location: location, cleanups: Vec[i64].new(),
+    })
+    return id
+}
+
+fn lkp_frontend_body(p: LkpParser, range: LkpBodyRange, body: HirScalarBody) -> LkpFunc {
+    let mut function = p.module.functions.index_get(range.function_id)
+    let scope = lkp_scope(range.function_id)
+    let location = lkp_location(p, scope, lkp_line(p, range.first + 1).number)
+    function.instruction_start = p.module.instructions.len()
+    let result = lkp_frontend_expr(p, body, body.result, function.signature, location)
+    let statement = p.module.instructions.len()
+    let operands = Vec[LkpOperand].with_capacity(1)
+    operands.push(LkpOperand { kind: "expr", index: result })
+    p.module.instructions.push(LkpInst {
+        opcode: "RET", operands: operands, location: location, cleanups: Vec[i64].new(),
+    })
+    let id = lkp_new_block(p)
+    p.module.blocks.index_get(id).instructions.push(statement)
+    function.body = id
+    function.instruction_end = p.module.instructions.len()
+    return function
+}
+
+fn lkp_frontend_body_for(source: LkpBodySource, range: LkpBodyRange) -> Option[HirScalarBody] {
+    if range.last != range.first + 2 { return None }
+    let Some(bodies) = source.frontend_bodies else { return None }
+    return bodies.get(source.parser.module.functions.index_get(range.function_id).signature.name)
 }
 
 impl LkpBodySource {
     pub fn declarations(self) -> LkpModule { return self.parser.module }
+
+    pub fn frontend_body_count(self) -> i64 {
+        let mut count = 0
+        for range in self.ranges {
+            if lkp_frontend_body_for(self, range).is_some() { count += 1 }
+        }
+        return count
+    }
 
     pub fn visit(self, selected: Option[HashSet[String]],
                  body: fn(LkpModule, LkpFunc, ArenaMgr) -> Result[void, String]) -> Result[void, String] {
@@ -677,7 +752,13 @@ impl LkpBodySource {
                 p.module.blocks = Vec[LkpBlock].new()
                 p.assignments = Vec[String].new()
             }
-            let parsed = with (mem: arena) { lkp_parse_body(p, range, false) }
+            let parsed: Result[LkpFunc, String] = with (mem: arena) {
+                if let Some(frontend) = lkp_frontend_body_for(self, range) {
+                    Ok(lkp_frontend_body(p, range, frontend))
+                } else {
+                    lkp_parse_body(p, range, false)
+                }
+            }
             let f = parsed catch error { return Err(lkp_copy_text(error)) }
             try body(p.module, f, arena)
         }
@@ -687,6 +768,11 @@ impl LkpBodySource {
 
 pub fn lkp_with_body_source[T](text: String, forms: Option[Vec[String]],
                               run: fn(LkpBodySource) -> Result[T, String]) -> Result[T, String] {
+    return lkp_with_frontend_body_source(text, forms, None, run)
+}
+
+fn lkp_with_frontend_body_source[T](text: String, forms: Option[Vec[String]], frontend: Option[Vec[HirScalarBody]],
+                                   run: fn(LkpBodySource) -> Result[T, String]) -> Result[T, String] {
     let Some(declarations) = ArenaMgr.try_create(9223372036854775807) else { return Err("PIR declaration arena allocation failed") }
     defer declarations.destroy()
     let module = lkp_new_module()
@@ -699,7 +785,13 @@ pub fn lkp_with_body_source[T](text: String, forms: Option[Vec[String]],
     defer lkp_free_parser(scanner)
     let mut parser = try lkp_prepare_module(scanner, ranges, text, forms, false)
     parser.declaration_arena = Some(declarations)
-    return run(LkpBodySource { parser: parser, ranges: ranges })
+    let index: Option[HashMap[String, HirScalarBody]] = if let Some(bodies) = frontend {
+        let names = HashMap[String, HirScalarBody].create()
+        for body in bodies { let _insert = names.insert(body.symbol, body) }
+        Some(names)
+    } else { None }
+    defer { if let Some(names) = index { names.destroy() } }
+    return run(LkpBodySource { parser: parser, ranges: ranges, frontend_bodies: index })
 }
 
 fn lkp_include_body(f: LkpFunc, selection: Option[HashSet[String]]) -> bool {

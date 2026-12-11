@@ -6,6 +6,76 @@ import kinds
 import runtime_abi
 import std.collections
 
+// The compatibility emitter and the typed producer share the parser's
+// resolved values. During migration, use the compatibility value as an
+// identity key so that an unconverted coercion or cleanup cannot silently
+// substitute a different expression for the recorded node.
+fn hir_scalar_record(st: CompilerState, rendered: String, ty: i64, value: HirScalarValue) -> String {
+    if let Some(capture) = st.hir_scalar_capture {
+        // Keep the typed handoff small even for generated source programs.
+        if capture.expressions.len() < 128 {
+            capture.expressions.push((rendered, HirScalarExpr { ty: ty, value: value }))
+        }
+    }
+    return rendered
+}
+
+fn hir_scalar_find(capture: HirScalarCapture, rendered: String) -> Option[i64] {
+    let mut i = capture.expressions.len()
+    while i > 0 {
+        i -= 1
+        let (text, _) = capture.expressions.index_get(i)
+        if text == rendered { return Some(i) }
+    }
+    return None
+}
+
+fn hir_scalar_unary(st: CompilerState, rendered: String, ty: i64, op: String, operand: String) -> String {
+    if let Some(capture) = st.hir_scalar_capture {
+        if let Some(child) = hir_scalar_find(capture, operand) {
+            return hir_scalar_record(st, rendered, ty, HirScalarValue.Unary(op, child))
+        }
+    }
+    return rendered
+}
+
+fn hir_scalar_binary(st: CompilerState, rendered: String, ty: i64, op: String, left: String, right: String) -> String {
+    if let Some(capture) = st.hir_scalar_capture {
+        let lhs = hir_scalar_find(capture, left) ?? { return rendered }
+        let rhs = hir_scalar_find(capture, right) ?? { return rendered }
+        return hir_scalar_record(st, rendered, ty, HirScalarValue.Binary(op, lhs, rhs))
+    }
+    return rendered
+}
+
+fn hir_scalar_return(st: CompilerState, pos: i64, rendered: String, ty: i64) {
+    let Some(capture) = st.hir_scalar_capture else { return }
+    if pos != capture.first || inline_statements(st) { return }
+    let Some(result) = hir_scalar_find(capture, rendered) else { return }
+    let (_, expr) = capture.expressions.index_get(result)
+    if expr.ty == ty { capture.result.push(result) }
+}
+
+fn hir_scalar_finish(st: CompilerState, symbol: String) {
+    let Some(capture) = st.hir_scalar_capture else { return }
+    let Some(result) = capture.result.get(0) else { return }
+    let Some(bodies) = st.hir_scalar_bodies else { return }
+    // The sliding window retires when the parser leaves this declaration.
+    // The small typed record is kept until declaration IDs are finalized.
+    let expressions = Vec[HirScalarExpr].with_capacity(result + 1)
+    for i in 0..(result + 1) {
+        let (_, expr) = capture.expressions.index_get(i)
+        expressions.push(expr)
+    }
+    bodies.push(HirScalarBody { symbol: symbol, expressions: expressions, result: result })
+}
+
+fn hir_scalar_begin(first: i64, parameters: i64) -> Option[HirScalarCapture] {
+    let Some(expressions) = Vec[(String, HirScalarExpr)].try_owned_with_capacity(0) else { return None }
+    let result = Vec[i64].try_owned_with_capacity(1) ?? { expressions.destroy(); return None }
+    return Some(HirScalarCapture { first: first, parameters: parameters, expressions: expressions, result: result })
+}
+
 // Resolve semantic types from the parser's interned declarations. Reserve
 // each nominal row before descending into its fields so graph types can
 // refer to themselves through references.
