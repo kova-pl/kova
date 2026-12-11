@@ -171,6 +171,21 @@ fn invoke(mut pair: Pair, callback: fn(mut i64, mut i64) -> i64) -> i64 {
     assert any(d["code"] == "E0943" for d in kova.diagnostics(source))
 
 
+@pytest.mark.parametrize(("holder", "destination", "store"), [
+    ("struct Holder { view: []i64 }", "ref mut Holder", "dst.view = array[..]"),
+    ("struct Holder { views: [1][]i64 }", "ref mut Holder", "dst.views[0] = array[..]"),
+    ("", "*mut []i64", "unsafe { *dst = array[..] }"),
+])
+def test_scoped_slice_assignment_escape(kova, holder, destination, store):
+    source = kova.source("assignment_escape.keel", holder + """
+fn visit(callback: fn(mut [4]i64, """ + destination + """)) {}
+fn main() {
+    visit(|array, dst| { """ + store + """ })
+}
+""")
+    assert any(d["code"] == "E0943" for d in kova.diagnostics(source))
+
+
 def assert_mutable_argument_lowering(kova, source, entity, count):
     ir = kova.run("build", source, "--emit-llvm", "--opt=0", "-o", "scoped").stdout.decode()
     callbacks = re.findall(r"^define [^\n]*\$closure\.[^\n]*\n.*?^}", ir, re.MULTILINE | re.DOTALL)
