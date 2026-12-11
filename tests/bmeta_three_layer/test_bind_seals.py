@@ -10,8 +10,10 @@ import tempfile
 import unittest
 
 
-COMPILER = Path(sys.argv.pop(1)).resolve()
 ROOT = Path(__file__).resolve().parents[2]
+COMPILER = Path(os.environ.get("KOVA_BIN", ROOT / "build" / "kova")).resolve()
+if __name__ == "__main__" and len(sys.argv) > 1 and not sys.argv[1].startswith("-"):
+    COMPILER = Path(sys.argv.pop(1)).resolve()
 
 
 class BindSeals(unittest.TestCase):
