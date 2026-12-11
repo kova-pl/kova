@@ -208,9 +208,10 @@ class ProgressiveLintPhase2Tests(CliTest):
                 return count
             }
         """)
-        output = self.run_command([COMPILER, "check", "--format=json", path], cwd=self.work)
-        codes = [item["code"] for item in json.loads(output)["lints"]]
-        self.assertEqual([code for code in codes if code in {"W0103", "W0108"}], ["W0103", "W0108"])
+        output = self.run_command([COMPILER, "check", "--format=json", self.work], cwd=self.work)
+        target, = json.loads(output)["targets"]
+        codes = [item["code"] for item in target["lints"]]
+        self.assertCountEqual([code for code in codes if code in {"W0103", "W0108"}], ["W0103", "W0108"])
 
         document = {"uri": path.as_uri()}
         session = (
