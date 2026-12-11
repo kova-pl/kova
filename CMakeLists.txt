@@ -2420,6 +2420,8 @@ foreach(_fixture IN ITEMS v1_p0_hir_selfcheck obs_agent_stream_test win64_path_v
                 "${_keel_public_exe}" "${_source_name}")
     set_tests_properties(kova_stage1_${_fixture} PROPERTIES TIMEOUT 660)
 endforeach()
+set_tests_properties(kova_stage1_v1_p0_hir_selfcheck kova_stage1_kir_post_emit_verify_test
+    PROPERTIES RUN_SERIAL TRUE)
 foreach(_case IN ITEMS word-width stdin managers relative-import-root)
     add_test(NAME kova_stage1_${_case}
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stage1_v044.py"
