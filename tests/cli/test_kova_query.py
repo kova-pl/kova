@@ -248,14 +248,18 @@ class KovaQueryTests(unittest.TestCase):
 
     def test_subprocess_latency(self):
         self.run_query("thread", "--json")
-        elapsed = []
-        for query in ("thread", "anyhow", "offload", "std.http", "not-a-match") * 5:
-            started = time.perf_counter_ns()
-            self.run_query(query, "--json")
-            elapsed.append(time.perf_counter_ns() - started)
-        self.assertLess(statistics.median(elapsed) / 1_000_000, 50)
+        # Process startup varies across CI hosts; the in-process test below
+        # separately enforces the 5 ms index-to-serialized-result budget.
+        for args in (("std.collections.Vec.push",), ("offload", "--layer=all"), ("not-a-match",)):
+            elapsed = []
+            for _ in range(5):
+                started = time.perf_counter_ns()
+                self.run_query(*args, "--json")
+                elapsed.append(time.perf_counter_ns() - started)
+            with self.subTest(args=args):
+                self.assertLess(statistics.median(elapsed) / 1_000_000, 50)
 
-    def test_in_process_index_read_and_lookup_latency(self):
+    def test_in_process_index_read_lookup_and_serialization_latency(self):
         with tempfile.TemporaryDirectory() as temp:
             project = Path(temp)
             # Preserve canonical compiler paths for imports of private std modules.
@@ -271,17 +275,25 @@ import driver_query
 import host_platform.{{driver_tool_read}}
 import runtime_abi
 
+fn benchmark_output(text: String) -> bool {{ return text != "" }}
+
 fn main() -> i64 {{
-    let mut iteration = 0
-    while iteration < 9 {{
-        let before = unsafe {{ keel_monotonic_now_ns() }}
-        let data = driver_tool_read("{INDEX_NAME}") catch {{ return 1 }}
-        let index = query_open(data, "{version}") ?? {{ return 2 }}
-        let (_, offsets) = query_results(index, "thread", false)
-        let elapsed = unsafe {{ keel_monotonic_now_ns() }} - before
-        if offsets == "" {{ return 3 }}
-        println("lookup-ns=" + i64_text(elapsed))
-        iteration += 1
+    let mut case = 0
+    while case < 3 {{
+        let key = if case == 0 {{ "std.collections.vec.push" }} else if case == 1 {{ "offload" }} else {{ "not-a-match" }}
+        let mut iteration = 0
+        while iteration < 9 {{
+            let before = unsafe {{ keel_monotonic_now_ns() }}
+            let data = driver_tool_read("{INDEX_NAME}") catch {{ return 1 }}
+            let index = query_open(data, "{version}") ?? {{ return 2 }}
+            let (layer, offsets) = query_results(index, key, key == "offload")
+            if (key == "not-a-match") != (offsets == "") {{ return 3 }}
+            if query_write(index, key, layer, offsets, true, benchmark_output, benchmark_output) != 0 {{ return 4 }}
+            let elapsed = unsafe {{ keel_monotonic_now_ns() }} - before
+            println("lookup-ns=" + i64_text(elapsed))
+            iteration += 1
+        }}
+        case += 1
     }}
     return 0
 }}
@@ -289,8 +301,10 @@ fn main() -> i64 {{
             samples = self.run_logged([str(BIN), "run", source.name, "--release"], project,
                                       self.compiler_env(), 180, b"lookup-ns=")
         measurements = [int(line.split("=", 1)[1]) for line in samples]
-        self.assertEqual(len(measurements), 9, samples)
-        self.assertLess(statistics.median(measurements) / 1_000_000, 5)
+        self.assertEqual(len(measurements), 27, samples)
+        for start in range(0, 27, 9):
+            with self.subTest(case=start // 9):
+                self.assertLess(statistics.median(measurements[start:start + 9]) / 1_000_000, 5)
 
     @staticmethod
     def compiler_env():
