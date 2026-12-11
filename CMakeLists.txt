@@ -2475,6 +2475,11 @@ endif()
 add_test(NAME kova_stage1_check_snapshot
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stage1_check_snapshot.py"
             "${_keel_public_exe}" "${_keel_stage1_test_exe}")
+add_test(NAME kova_frontend_p0_syntax_parity
+    COMMAND "${CMAKE_COMMAND}" -E env "KOVA_BIN=${_keel_public_exe}"
+            "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_frontend_p0_syntax_parity.py)
+set_tests_properties(kova_frontend_p0_syntax_parity PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 300)
 if(KEEL_LINUX_CI_TEST_SHARDS)
     foreach(shard RANGE 1 2)
         add_test(NAME kova_stage1_golden_sentinels_${shard}
