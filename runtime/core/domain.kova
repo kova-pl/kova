@@ -1,0 +1,187 @@
+//! Domain admission, ordered shutdown, and task budgets for rt_core.h.
+
+package rt.core.domain
+
+import rt.core.replay.{KOVA_REPLAY_DEFAULT_SEED}
+
+extern "C" fn memset(address: usize, value: i32, bytes: usize) -> usize
+extern "C" fn keel_monotonic_now_ns() -> u64
+extern "C" fn kova_core_lock_domain()
+extern "C" fn kova_core_unlock_domain()
+extern "C" fn keel_budget_ledger_init(ledger: i64, parent: i64, limit: i64)
+extern "C" fn keel_budget_ledger_try_charge(ledger: i64, bytes: i64) -> bool
+extern "C" fn keel_budget_ledger_release(ledger: i64, bytes: i64) -> bool
+extern "C" fn keel_budget_ledger_used(ledger: i64) -> i64
+
+@repr(.c)
+struct KovaCapability { mask: u64 }
+
+@repr(.c)
+struct KovaShutdownHook {
+    phase: i32,
+    callback: usize,
+    callback_ctx: usize,
+}
+
+type KovaShutdown = extern "C" fn(i64, i32, usize)
+
+const KOVA_DOMAIN_BYTES: usize = 504
+const KOVA_DOMAIN_RNG_SEED: i64 = 8
+const KOVA_ROOT_BUDGET: i64 = 16
+const KOVA_DOMAIN_USED: i64 = 24
+const KOVA_ACCEPTING: i64 = 32
+const KOVA_SHUTDOWN_PHASES: i64 = 36
+const KOVA_SHUTDOWN_COUNT: i64 = 56
+const KOVA_BUDGET_USERS: i64 = 64
+const KOVA_HOOK_COUNT: i64 = 72
+const KOVA_HOOKS: i64 = 80
+const KOVA_HOOK_CALLBACK: i64 = 8
+const KOVA_CEILING: i64 = 464
+const KOVA_DOMAIN_LEDGER: i64 = 472
+const KOVA_HOOK_CAP: usize = 16
+
+const KOVA_SCOPE_BYTES: usize = 80
+const KOVA_SCOPE_DEADLINE: i64 = 8
+const KOVA_SCOPE_LIMIT: i64 = 16
+const KOVA_SCOPE_USED: i64 = 24
+const KOVA_SCOPE_LEDGER: i64 = 48
+
+const KOVA_BUDGET_CLOSED: u32 = 0x80000000
+const KOVA_MAX_I64: i64 = 9223372036854775807
+const KOVA_CLOSE_ADMISSION: i32 = 1
+const KOVA_DESTROY_ROOT_MEM: i32 = 5
+
+fn kova_domain_load[T](address: i64) -> T { return unsafe { ptr_load[T](address, 0) } }
+fn kova_domain_store[T](address: i64, value: T) { unsafe { ptr_store[T](address, 0, value) } }
+
+@export("keel_domain_boot")
+fn kova_domain_boot(domain: i64, domain_id: u64, budget: i64, seed: u64) {
+    kova_domain_boot_with_cap(domain, domain_id, budget, seed, KovaCapability { mask: ~(0 as u64) })
+}
+
+@export("keel_domain_boot_with_cap")
+fn kova_domain_boot_with_cap(domain: i64, domain_id: u64, budget: i64, seed: u64, capability: KovaCapability) {
+    let _zeroed = unsafe { memset(builtin.lossy_to[usize](domain), 0, KOVA_DOMAIN_BYTES) }
+    kova_domain_store[u64](domain, domain_id)
+    kova_domain_store[u64](domain + KOVA_DOMAIN_RNG_SEED, if seed == 0 { KOVA_REPLAY_DEFAULT_SEED } else { seed })
+    kova_domain_store[i64](domain + KOVA_ROOT_BUDGET, budget)
+    kova_domain_store[KovaCapability](domain + KOVA_CEILING, capability)
+    unsafe { keel_budget_ledger_init(domain + KOVA_DOMAIN_LEDGER, 0, if budget > 0 { budget } else { KOVA_MAX_I64 }) }
+    kova_domain_store[bool](domain + KOVA_ACCEPTING, true)
+}
+
+@export("keel_domain_accepts_tasks")
+fn kova_domain_accepts_tasks(domain: i64) -> bool {
+    if domain == 0 { return false }
+    unsafe { kova_core_lock_domain() }
+    let accepting = kova_domain_load[bool](domain + KOVA_ACCEPTING)
+    unsafe { kova_core_unlock_domain() }
+    return accepting
+}
+
+@export("keel_domain_budget_used")
+fn kova_domain_budget_used(domain: i64) -> i64 {
+    if domain == 0 { return 0 }
+    unsafe { kova_core_lock_domain() }
+    let used = if kova_domain_load[u32](domain + KOVA_BUDGET_USERS) == 0 {
+        unsafe { keel_budget_ledger_used(domain + KOVA_DOMAIN_LEDGER) }
+    } else { 0 }
+    unsafe { kova_core_unlock_domain() }
+    return used
+}
+
+@export("keel_domain_on_shutdown")
+fn kova_domain_on_shutdown(domain: i64, phase: i32, callback: usize, callback_ctx: usize) -> bool {
+    if domain == 0 || callback == 0 || phase < KOVA_CLOSE_ADMISSION || phase > KOVA_DESTROY_ROOT_MEM { return false }
+    unsafe { kova_core_lock_domain() }
+    let count = kova_domain_load[usize](domain + KOVA_HOOK_COUNT)
+    let added = count < KOVA_HOOK_CAP && kova_domain_load[bool](domain + KOVA_ACCEPTING)
+    if added {
+        unsafe {
+            ptr_store[KovaShutdownHook](domain + KOVA_HOOKS, builtin.lossy_to[i64](count),
+                KovaShutdownHook { phase: phase, callback: callback, callback_ctx: callback_ctx })
+        }
+        kova_domain_store[usize](domain + KOVA_HOOK_COUNT, count + 1)
+    }
+    unsafe { kova_core_unlock_domain() }
+    return added
+}
+
+@export("keel_domain_shutdown")
+fn kova_domain_shutdown(domain: i64) {
+    if domain == 0 { return }
+    unsafe { kova_core_lock_domain() }
+    let first = kova_domain_load[bool](domain + KOVA_ACCEPTING)
+    kova_domain_store[bool](domain + KOVA_ACCEPTING, false)
+    unsafe { kova_core_unlock_domain() }
+    if !first { return }
+
+    let hooks = kova_domain_load[usize](domain + KOVA_HOOK_COUNT)
+    for step in 0..5 {
+        let phase = KOVA_CLOSE_ADMISSION + builtin.lossy_to[i32](step)
+        for index in 0..builtin.lossy_to[i64](hooks) {
+            let address = domain + KOVA_HOOKS + index * sizeof[KovaShutdownHook]()
+            let hook = kova_domain_load[KovaShutdownHook](address)
+            if hook.phase == phase {
+                let callback = kova_domain_load[KovaShutdown](address + KOVA_HOOK_CALLBACK)
+                unsafe { callback(domain, phase, hook.callback_ctx) }
+            }
+        }
+        if phase == KOVA_DESTROY_ROOT_MEM {
+            unsafe { kova_core_lock_domain() }
+            kova_domain_store[u32](domain + KOVA_BUDGET_USERS, KOVA_BUDGET_CLOSED)
+            kova_domain_store[i64](domain + KOVA_DOMAIN_USED, 0)
+            unsafe { kova_core_unlock_domain() }
+        }
+        let completed = kova_domain_load[i32](domain + KOVA_SHUTDOWN_COUNT)
+        unsafe { ptr_store[i32](domain + KOVA_SHUTDOWN_PHASES, builtin.to[i64](completed), phase) }
+        kova_domain_store[i32](domain + KOVA_SHUTDOWN_COUNT, completed + 1)
+    }
+}
+
+@export("keel_task_scope_init")
+fn kova_task_scope_init(scope: i64, domain: i64, deadline: i64, timeout: i64, limit: i64) {
+    let _zeroed = unsafe { memset(builtin.lossy_to[usize](scope), 0, KOVA_SCOPE_BYTES) }
+    kova_domain_store[i64](scope, domain)
+    kova_domain_store[i64](scope + KOVA_SCOPE_LIMIT, limit)
+    let parent = if domain == 0 { 0 } else { domain + KOVA_DOMAIN_LEDGER }
+    unsafe { keel_budget_ledger_init(scope + KOVA_SCOPE_LEDGER, parent, if limit > 0 { limit } else { KOVA_MAX_I64 }) }
+    let mut end = deadline
+    if timeout > 0 {
+        let now = unsafe { keel_monotonic_now_ns() }
+        let maximum = builtin.lossy_to[u64](KOVA_MAX_I64 - timeout)
+        let candidate = if now > maximum { KOVA_MAX_I64 } else { builtin.lossy_to[i64](now) + timeout }
+        if deadline <= 0 || deadline > candidate { end = candidate }
+    }
+    kova_domain_store[i64](scope + KOVA_SCOPE_DEADLINE, end)
+}
+
+fn kova_task_budget_adjust(scope: i64, bytes: i64, release: bool) -> bool {
+    if scope == 0 || bytes <= 0 { return true }
+    let domain = kova_domain_load[i64](scope)
+    let ledger = scope + KOVA_SCOPE_LEDGER
+    unsafe { kova_core_lock_domain() }
+    let open = domain == 0 || kova_domain_load[u32](domain + KOVA_BUDGET_USERS) == 0
+    let adjusted = open && unsafe {
+        if release { keel_budget_ledger_release(ledger, bytes) } else { keel_budget_ledger_try_charge(ledger, bytes) }
+    }
+    if adjusted {
+        kova_domain_store[i64](scope + KOVA_SCOPE_USED, unsafe { keel_budget_ledger_used(ledger) })
+        if domain != 0 {
+            kova_domain_store[i64](domain + KOVA_DOMAIN_USED,
+                unsafe { keel_budget_ledger_used(domain + KOVA_DOMAIN_LEDGER) })
+        }
+    }
+    unsafe { kova_core_unlock_domain() }
+    return adjusted
+}
+
+@export("keel_task_budget_charge")
+fn kova_task_budget_charge(scope: i64, bytes: i64) -> bool {
+    return kova_task_budget_adjust(scope, bytes, false)
+}
+
+@export("keel_task_budget_release")
+fn kova_task_budget_release(scope: i64, bytes: i64) -> bool {
+    return kova_task_budget_adjust(scope, bytes, true)
+}

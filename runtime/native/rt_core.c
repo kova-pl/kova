@@ -25,12 +25,10 @@
 #endif
 #endif
 
-#if !defined(KOVA_SEED_BUDGET_ONLY)
 #define BUDGET_CLOSED (UINT32_C(1) << 31)
 
 /* Keep public struct storage and alignment identical in C and C++. */
 static atomic_flag domain_gate = ATOMIC_FLAG_INIT;
-static atomic_flag test_alloc_gate = ATOMIC_FLAG_INIT;
 
 static void lock_gate(atomic_flag* gate) {
     while (atomic_flag_test_and_set_explicit(gate, memory_order_acquire)) {}
@@ -39,6 +37,14 @@ static void lock_gate(atomic_flag* gate) {
 static void unlock_gate(atomic_flag* gate) {
     atomic_flag_clear_explicit(gate, memory_order_release);
 }
+
+#if defined(KOVA_RT_PURE_CORE)
+void kova_core_lock_domain(void) { lock_gate(&domain_gate); }
+void kova_core_unlock_domain(void) { unlock_gate(&domain_gate); }
+#endif
+
+#if !defined(KOVA_SEED_CORE_ONLY)
+static atomic_flag test_alloc_gate = ATOMIC_FLAG_INIT;
 
 static void scoped_slot_cleanup(void* ctx, keel_cleanup_reason_t reason) {
     (void)reason;
@@ -200,7 +206,7 @@ int64_t keel_budget_ledger_remaining(const keel_budget_ledger_t* ledger) {
 }
 #endif
 
-#if !defined(KOVA_SEED_BUDGET_ONLY)
+#if !defined(KOVA_RT_PURE_CORE)
 void keel_domain_boot(keel_domain_t* dom, uint64_t domain_id, int64_t budget_bytes, uint64_t rng_seed) {
     keel_domain_boot_with_cap(dom, domain_id, budget_bytes, rng_seed,
                               (keel_attenuation_cap_t){UINT64_MAX});
@@ -313,7 +319,9 @@ bool keel_task_budget_charge(keel_task_scope_t* scope, int64_t bytes) {
 bool keel_task_budget_release(keel_task_scope_t* scope, int64_t bytes) {
     return !scope || bytes <= 0 || task_budget_adjust(scope, bytes, true);
 }
+#endif
 
+#if !defined(KOVA_SEED_CORE_ONLY)
 enum { FATAL_EMPTY, FATAL_READY, FATAL_EMITTED };
 _Static_assert(KEEL_ATOMIC_ALWAYS_LOCK_FREE(unsigned int, ATOMIC_INT_LOCK_FREE),
                "fatal packet requires lock-free publication");

@@ -609,6 +609,7 @@ if(KOVA_RT_PURE_CORE)
     set(_kova_native_core_roots
         "${CMAKE_CURRENT_SOURCE_DIR}/runtime/core/budget.kova"
         "${CMAKE_CURRENT_SOURCE_DIR}/runtime/core/clock.kova"
+        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/core/domain.kova"
         "${CMAKE_CURRENT_SOURCE_DIR}/runtime/core/sim.kova")
 endif()
 if(KOVA_RT_PURE_TYPES)
@@ -1619,12 +1620,12 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
         target_include_directories(keel_bootstrap_wait_core PRIVATE runtime/abi/include)
         target_compile_options(keel_bootstrap_wait_core PRIVATE ${_keel_rt_atomic_flags})
         if(KOVA_RT_PURE_CORE)
-            # Domain startup calls the ledger before the seed can emit Kova objects.
-            add_library(kova_seed_budget OBJECT runtime/native/rt_core.c)
-            target_compile_definitions(kova_seed_budget PRIVATE KOVA_SEED_BUDGET_ONLY=1)
-            target_include_directories(kova_seed_budget PRIVATE runtime/abi/include)
-            target_compile_options(kova_seed_budget PRIVATE ${_keel_rt_atomic_flags})
-            target_sources(keel_bootstrap_wait_core PRIVATE $<TARGET_OBJECTS:kova_seed_budget>)
+            # The seed starts a domain before it can emit Kova objects.
+            add_library(kova_seed_core OBJECT runtime/native/rt_core.c)
+            target_compile_definitions(kova_seed_core PRIVATE KOVA_SEED_CORE_ONLY=1)
+            target_include_directories(kova_seed_core PRIVATE runtime/abi/include)
+            target_compile_options(kova_seed_core PRIVATE ${_keel_rt_atomic_flags})
+            target_sources(keel_bootstrap_wait_core PRIVATE $<TARGET_OBJECTS:kova_seed_core>)
             target_sources(keel_bootstrap_wait_core PRIVATE bootstrap/seed_sim_stubs.c)
         endif()
     endif()
