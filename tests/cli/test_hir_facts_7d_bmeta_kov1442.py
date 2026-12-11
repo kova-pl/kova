@@ -245,6 +245,19 @@ class HirFacts7DBmetaTests(unittest.TestCase):
                 result = self.run_kova("check", consumer, "--format=json", status=1)
                 self.assertEqual([item["code"] for item in json.loads(result.stdout)["diagnostics"]], ["KFCT0003"])
 
+    def test_cross_target_layout_proofs_are_rejected(self):
+        source = self.write("provider.kova", "package provider\npub fn value() -> i64 { return 1 }\n")
+        document = self.emit(source)
+        self.assertEqual(document["summary"]["semantic_facts"][3][0][3][0][6], 8)
+        source.unlink()
+        self.write("provider.bmeta", json.dumps(document))
+        consumer = self.write("consumer.kova", "import provider.{value}\nfn main() -> i64 { return 0 }\n")
+        self.run_kova("check", consumer)
+        result = self.run_kova("check", consumer, "--target=wasm32-unknown-unknown", "--format=json", status=1)
+        diagnostics = json.loads(result.stdout)["diagnostics"]
+        self.assertEqual([item["code"] for item in diagnostics], ["E0890"])
+        self.assertIn("layout target differs", json.dumps(diagnostics))
+
     def cached_facts(self, cache):
         entries = list((cache / "frontend-v1" / "entries").glob("*/*.json"))
         self.assertTrue(entries, "build did not publish a frontend cache entry")

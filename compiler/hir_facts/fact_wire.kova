@@ -11,6 +11,7 @@ import std.json.{JsonCursor, JsonDecodeErr}
 
 const FACT_WIRE_VERSION: i64 = 2
 const FACT_WIRE_MAX_INT: i64 = 9223372036854775807
+const FACT_WIRE_TARGET_ERROR: String = "semantic fact layout target differs from the active compilation"
 const FACT_WIRE_ID_ERROR: String = "KFCT0003: invalid or transient identity in semantic facts"
 
 // Rows are closed, fixed-width tuples. The package is the summary's package,
@@ -37,6 +38,18 @@ pub fn bmeta_close_facts(facts: BmetaSemanticFacts) {
     facts.items.destroy()
 }
 
+fn bmeta_fact_target_matches(facts: BmetaSemanticFacts, expected_target: String) -> bool {
+    if expected_target != "" && facts.target == expected_target { return true }
+    for item in facts.items {
+        for value in item.values {
+            let layout = value.layout
+            if layout.size != None || layout.alignment != None || layout.in_bounds ||
+                layout.aligned || layout.bit_valid { return false }
+        }
+    }
+    return true
+}
+
 fn bmeta_find_fact_item(facts: BmetaSemanticFacts, identity: StableItemIdentity) -> Option[BmetaFactItem] {
     for item in facts.items {
         let key = item.identity
@@ -49,13 +62,17 @@ fn bmeta_find_fact_item(facts: BmetaSemanticFacts, identity: StableItemIdentity)
     return None
 }
 
-pub fn bmeta_query_value_facts(facts: BmetaSemanticFacts, identity: StableItemIdentity, parameter: Option[i64]) -> Option[HirValueFacts] {
+pub fn bmeta_query_value_facts(facts: BmetaSemanticFacts, identity: StableItemIdentity, parameter: Option[i64],
+                               expected_target: String) -> Option[HirValueFacts] {
     let item = bmeta_find_fact_item(facts, identity) ?? { return None }
-    if let Some(index) = parameter {
-        if index < 0 || index >= item.values.len() - 1 { return None }
-        return Some(item.values.index_get(index + 1))
+    let mut index = 0
+    if let Some(ordinal) = parameter {
+        if ordinal < 0 || ordinal >= item.values.len() - 1 { return None }
+        index = ordinal + 1
     }
-    return Some(item.values.index_get(0))
+    let mut value = item.values.index_get(index)
+    if expected_target == "" || facts.target != expected_target { value.layout = LayoutWitnessFact {} }
+    return Some(value)
 }
 
 pub fn bmeta_query_function_facts(facts: BmetaSemanticFacts, identity: StableItemIdentity) -> Option[HirFunctionFacts] {
