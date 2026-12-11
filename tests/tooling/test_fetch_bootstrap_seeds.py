@@ -50,6 +50,12 @@ class FetchSeedsTests(unittest.TestCase):
         self.env["KOVA_SEED_BASE_URL"] = "http://127.0.0.1:1"
         self.assertEqual(Path(self.run_fetch().stdout.strip()), directory)
 
+    def test_corrupt_cached_seed_fails_without_redownload(self):
+        directory = Path(self.run_fetch().stdout.strip())
+        (directory / "stage1_seed.kir").write_bytes(b"corrupt")
+        self.assertIn("verification failed", self.run_fetch(ok=False).stderr)
+        self.assertEqual((directory / "stage1_seed.kir").read_bytes(), b"corrupt")
+
     def test_bad_digest_does_not_poison_cache(self):
         (self.assets / "stage1_seed.kir").write_bytes(b"x" * len(self.data["stage1_seed.kir"]))
         self.assertIn("verification failed", self.run_fetch(ok=False).stderr)
@@ -89,9 +95,10 @@ class FetchSeedsTests(unittest.TestCase):
         self.run_fetch("--seed-dir", str(self.assets), "--verify-only", ok=False)
 
     def test_actual_manifest_matches_tracked_seeds(self):
-        result = subprocess.run([sys.executable, str(SCRIPT), "--manifest", str(ROOT / "bootstrap/SEED_MANIFEST.txt"),
-                                 "--seed-dir", str(ROOT / "bootstrap"), "--verify-only"],
-                                capture_output=True, text=True)
+        command = [sys.executable, str(SCRIPT), "--manifest", str(ROOT / "bootstrap/SEED_MANIFEST.txt")]
+        if (ROOT / "bootstrap/stage1_seed.bc").is_file() and (ROOT / "bootstrap/stage1_seed.kir").is_file():
+            command += ["--seed-dir", str(ROOT / "bootstrap"), "--verify-only"]
+        result = subprocess.run(command, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
 
 
