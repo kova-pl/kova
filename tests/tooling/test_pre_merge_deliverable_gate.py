@@ -209,9 +209,11 @@ class GateTests(unittest.TestCase):
         self.commit()
         status, report = self.run_gate()
         self.assertEqual(status, 1)
-        self.assertEqual(len(report["failures"]), 2)
+        self.assertEqual(len(report["failures"]), 3)
         self.assertIn("version: 0.4.3", report["failures"][0])
         self.assertIn("scripts/gen.py:2: generated mod.kova must start with Mod {", report["failures"][1])
+        self.assertIn("tests/fixtures/legacy/mod.kova:1: generated mod.kova must start with Mod {",
+                      report["failures"][2])
 
     def test_workflow_step_anchors_require_a_pin_in_each_job(self) -> None:
         workflow = "jobs:\n  build:\n" + PIN + "  reuse:\n    steps:\n      - *read-pin\n      - *install\n"
