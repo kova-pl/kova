@@ -2,6 +2,7 @@
 package kova_stage1
 
 // The interpreter files share this package and its public API.
+import comptime_declarations
 import comptime_value
 import comptime_eval
 import comptime_meta
@@ -69,7 +70,7 @@ fn comptime_vm(st: CompilerState) -> ComptimeVM {
 
 fn comptime_fail(vm: ComptimeVM, pos: i64, code: String, message: String) {
     if read_state_cell(vm.failed) == 0 {
-        report_error_at(vm.st, pos, if vm.error_code == "" { code } else { vm.error_code }, message)
+        report_error_at(vm.st, pos, if vm.error_code == "" || code == "E0810" { code } else { vm.error_code }, message)
         write_state_cell(vm.failed, 1)
     }
 }
@@ -105,20 +106,39 @@ fn comptime_constant(vm: ComptimeVM, entry: i64, pos: i64, depth: i64) -> Compti
     if !comptime_step(vm, pos, depth) { return comptime_void() }
     let state: i64 = ivec_get(entry, 4)
     if state == 2 { return comptime_load(ivec_get(entry, 5)) }
-    if state == 1 {
-        comptime_fail(vm, pos, "E0810", "comptime constant dependency cycle")
-        return comptime_void()
-    }
     if state == 3 {
         write_state_cell(vm.failed, 1)
         return comptime_void()
     }
     let st: CompilerState = vm.st
-    let saved: i64 = cur_pos(st)
-    let start: i64 = ivec_get(entry, 1)
-    set_pos(st, start)
+    let decl = ivec_get(entry, 0)
+    if !comptime_enter_declaration(st, pos, decl) {
+        write_state_cell(vm.failed, 1)
+        return comptime_void()
+    }
+    defer comptime_leave_declaration(st)
+    let saved = cur_pos(st)
+    let params = read_state_cell(st.active_type_params)
+    let args = read_state_cell(st.active_type_args)
+    defer {
+        set_pos(st, saved)
+        write_state_cell(st.active_type_params, params)
+        write_state_cell(st.active_type_args, args)
+    }
+    write_state_cell(st.active_type_params, 0)
+    write_state_cell(st.active_type_args, 0)
     ivec_set(entry, 4, 1)
-    let ty: i64 = ivec_get(entry, 3)
+    let errors = error_count(st)
+    set_pos(st, decl + 1)
+    let ty = if consume_kind(st, 58) { parse_type(st) } else { -1 }
+    ivec_set(entry, 3, ty)
+    if error_count(st) != errors {
+        ivec_set(entry, 4, 3)
+        write_state_cell(vm.failed, 1)
+        return comptime_void()
+    }
+    let start = ivec_get(entry, 1)
+    set_pos(st, start)
     let mut value: ComptimeValue = comptime_void()
     if (ty == 12 || ty == 14) && peek_kind(st) == 2 && start + 1 == ivec_get(entry, 2) {
         let literal: String = integer_literal_text(st, start, ty, false)
@@ -131,12 +151,12 @@ fn comptime_constant(vm: ComptimeVM, entry: i64, pos: i64, depth: i64) -> Compti
     if cur_pos(st) != ivec_get(entry, 2) {
         let _bad: ComptimeValue = comptime_not_allowed(vm, cur_pos(st), "evaluate the rest of this initializer")
     }
-    set_pos(st, saved)
-    if read_state_cell(vm.failed) == 0 {
+    if read_state_cell(vm.failed) == 0 && error_count(st) == errors {
         comptime_store(ivec_get(entry, 5), value)
         ivec_set(entry, 4, 2)
     } else {
         ivec_set(entry, 4, 3)
+        write_state_cell(vm.failed, 1)
     }
     return value
 }

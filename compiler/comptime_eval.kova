@@ -446,6 +446,8 @@ fn comptime_primary(vm: ComptimeVM, frame: ComptimeFrame, enabled: bool, depth: 
                         return comptime_call(vm, frame, pos, first + "." + member, enabled, depth)
                     }
                     let owner: i64 = lookup_aggregate(st, name)
+                    if enabled && aggregate_kind(st, owner) == 3 &&
+                        !comptime_require_aggregate(vm, pos, owner) { return comptime_void() }
                     if aggregate_kind(st, owner) == 3 && lookup_member(st, owner, member) >= 0 {
                         return comptime_enum_literal(vm, frame, pos, owner, lookup_member(st, owner, member), enabled, depth + 1)
                     }
@@ -457,6 +459,7 @@ fn comptime_primary(vm: ComptimeVM, frame: ComptimeFrame, enabled: bool, depth: 
             let ty: i64 = lookup_aggregate(st, name)
             let kind: i64 = aggregate_kind(st, ty)
             if kind == 1 || kind == 2 {
+                if enabled && !comptime_require_aggregate(vm, pos, ty) { return comptime_void() }
                 return comptime_struct_literal(vm, frame, pos, ty, enabled, depth + 1)
             }
         }
@@ -1031,38 +1034,58 @@ fn comptime_expression_end(st: CompilerState, comma: bool) -> i64 {
     return cur_pos(st)
 }
 
-fn collect_comptime_constant(st: CompilerState, flags: i64) -> bool {
-    let pos: i64 = cur_pos(st)
+// Index initializer spans during name discovery. Their types and bodies can
+// depend on declarations whose signatures and fields have yet to be read.
+fn discover_comptime_constant(st: CompilerState, flags: i64) -> bool {
+    let pos = cur_pos(st)
     if !expect_kind(st, 1, "a constant name") { return false }
-    let mut ty: i64 = -1
-    if consume_kind(st, 58) { ty = parse_type(st) }
+    if consume_kind(st, 58) {
+        let mut depth = 0
+        while peek_kind(st) != 0 {
+            let kind = peek_kind(st)
+            if depth == 0 && (kind == 61 || kind == 59 || kind == 125) { break }
+            if kind == 40 || kind == 91 { depth += 1 }
+            if kind == 41 || kind == 93 { depth -= 1 }
+            advance(st)
+        }
+    }
     if !expect_kind(st, 61, "`=` before the constant initializer") { return false }
-    let first: i64 = cur_pos(st)
-    let end: i64 = comptime_expression_end(st, false)
-    let name: String = token_text(st, pos)
+    let first = cur_pos(st)
+    let end = comptime_expression_end(st, false)
+    let name = token_text(st, pos)
     check_package_import_shadow(st, pos)
     if first == end {
         report_error_at(st, pos, "E0101", "empty constant initializer")
         return false
     }
-    let existing: i64 = comptime_constant_named_at(st, name, pos)
-    if existing != 0 && same_package(st, token_package(st, ivec_get(existing, 0)), token_package(st, pos)) {
+    let key = package_symbol(package_name(st, pos), name)
+    if sym_index_find(st.comptime_constant_index, key) >= 0 {
         report_error_at(st, pos, "E0200", "duplicate constant `" + name + "`")
         return false
     }
-    let entry: i64 = ivec_new()
-    let _pos: i64 = ivec_push(entry, pos)
-    let _init: i64 = ivec_push(entry, first)
-    let _end: i64 = ivec_push(entry, end)
-    let _type: i64 = ivec_push(entry, ty)
-    let _state: i64 = ivec_push(entry, 0)
-    let _value: i64 = ivec_push(entry, comptime_slot())
-    let _flags: i64 = ivec_push(entry, flags)
-    let _entry: i64 = ivec_push(st.comptime_constants, entry)
-    sym_index_insert(st.comptime_constant_index, package_symbol(package_name(st, pos), name), entry)
+    let entry = ivec_new()
+    let _pos = ivec_push(entry, pos)
+    let _init = ivec_push(entry, first)
+    let _end = ivec_push(entry, end)
+    let _type = ivec_push(entry, -1)
+    let _state = ivec_push(entry, 0)
+    let _value = ivec_push(entry, comptime_slot())
+    let _flags = ivec_push(entry, flags)
+    let _entry = ivec_push(st.comptime_constants, entry)
+    sym_index_insert(st.comptime_constant_index, key, entry)
     return true
 }
 
+fn collect_comptime_constant(st: CompilerState, flags: i64) -> bool {
+    let pos = cur_pos(st)
+    let entry = comptime_constant_named(st, peek_text(st))
+    if entry == 0 || ivec_get(entry, 0) != pos {
+        return discover_comptime_constant(st, flags)
+    }
+    ivec_set(entry, 6, flags)
+    set_pos(st, ivec_get(entry, 2))
+    return true
+}
 
 fn comptime_tagged_type(st: CompilerState, ty: i64) -> bool {
     if ty == 5 { return true }
@@ -1244,24 +1267,39 @@ fn comptime_call(vm: ComptimeVM, frame: ComptimeFrame, pos: i64, name: String, e
         if str_eq(name, "Err") { tag = 2 }
         return ComptimeValue { ty: value.ty, bits: value.bits, text: value.text, result: tag, node: value.node, payload: -1 }
     }
-    let id: i64 = lookup_fn(st, name)
+    let id = lookup_fn(st, name)
     if name == "builtin.rotl" || name == "builtin.rotr" || (id < 0 && is_rotate_operation(name)) {
         if count != 2 { return comptime_not_allowed(vm, pos, "rotate without two operands") }
         return comptime_rotate(vm, pos, name == "rotl" || name == "builtin.rotl",
             comptime_load(ivec_get(arguments.values, 0)), comptime_load(ivec_get(arguments.values, 1)))
     }
-    if id < 0 || !has_decl_flag(ivec_get(st.fn_flags, id), 1024) {
+    let source = if id < 0 { comptime_function_source(st, name) } else { -1 }
+    if id < 0 && source < 0 { return comptime_not_allowed(vm, pos, "call `" + name + "`") }
+    let flags = if id >= 0 { ivec_get(st.fn_flags, id) } else { ivec_get(source, 1) }
+    let decl = if id >= 0 { ivec_get(st.fn_positions, id) } else { ivec_get(source, 0) }
+    if !has_decl_flag(flags, 1024) || is_extern_c(flags) || has_decl_flag(flags, DECL_IO) {
         return comptime_not_allowed(vm, pos, "call `" + name + "`")
     }
-    let signature: i64 = ivec_get(st.comptime_signatures, id)
-    let first: i64 = ivec_get(signature, 7)
-    let types: i64 = fn_param_types(st, id)
+    if !comptime_enter_declaration(st, pos, decl) {
+        write_state_cell(vm.failed, 1)
+        return comptime_void()
+    }
+    defer comptime_leave_declaration(st)
+    let before = error_count(st)
+    check_decl_access(st, pos, decl, flags, "function", "call")
+    let signature = if id >= 0 { ivec_get(st.comptime_signatures, id) } else {
+        lower_comptime_signature(st, source)
+    }
+    if error_count(st) != before {
+        write_state_cell(vm.failed, 1)
+        return comptime_void()
+    }
+    let first = ivec_get(signature, 7)
+    let types = ivec_get(signature, 0)
     if signature == 0 || first < 0 || count != ivec_len(types) {
         return comptime_not_allowed(vm, pos, "call `" + name + "` with these arguments")
     }
-    let decl: i64 = ivec_get(st.fn_positions, id)
     record_tidy_call(st, pos, decl)
-    check_decl_access(st, pos, decl, ivec_get(st.fn_flags, id), "function", "call")
     let callee: ComptimeFrame = comptime_frame()
     let mut i: i64 = 0
     while i < count {
@@ -1273,9 +1311,12 @@ fn comptime_call(vm: ComptimeVM, frame: ComptimeFrame, pos: i64, name: String, e
     }
     let saved: i64 = cur_pos(st)
     set_pos(st, first)
-    let result: ComptimeValue = comptime_block(vm, callee, true, depth + 1)
+    let result = comptime_block(vm, callee, true, depth + 1)
     set_pos(st, saved)
-    return result
+    if read_state_cell(vm.failed) != 0 { return comptime_void() }
+    let ty = ivec_get(signature, 6)
+    if !comptime_pure_type(vm, pos, ty) { return comptime_void() }
+    return comptime_coerce(vm, pos, ty, result)
 }
 
 fn comptime_call_generic(vm: ComptimeVM, frame: ComptimeFrame, pos: i64, name: String,
@@ -1301,6 +1342,12 @@ fn comptime_call_generic(vm: ComptimeVM, frame: ComptimeFrame, pos: i64, name: S
     if !comptime_template {
         return comptime_not_allowed(vm, pos, "call `" + name + "`")
     }
+    let decl = ivec_get(template, 0)
+    if !comptime_enter_declaration(st, pos, decl) {
+        write_state_cell(vm.failed, 1)
+        return comptime_void()
+    }
+    defer comptime_leave_declaration(st)
     let parameters: i64 = ivec_get(template, 1)
     if ivec_len(parameters) != ivec_len(types) {
         comptime_fail(vm, pos, "E0202", "incorrect number of type arguments for `" + name + "`")
