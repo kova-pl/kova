@@ -1,0 +1,106 @@
+//! Verify the uses of scoped TLS addresses after lowering local assignments.
+package kova_stage1
+
+import llvm_kir_module
+import llvm_kir_types
+import state
+import std.mem.{ArenaMgr}
+import std.collections.{HashSet}
+import std.text.{starts_with}
+
+fn tls_operand_address(module: LkpModule, operand: LkpOperand, values: HashSet[i64]) -> bool {
+    if operand.kind == "expr" { return values.contains(operand.index) }
+    if operand.kind != "block" { return false }
+    return values.contains(module.blocks.index_get(operand.index).tail)
+}
+
+fn tls_assigned_binding(module: LkpModule, operand: LkpOperand) -> String {
+    if operand.kind == "binding" { return operand.text }
+    if operand.kind != "expr" { return "" }
+    let place = module.instructions.index_get(operand.index)
+    if place.opcode != "var" { return "" }
+    return place.operands.index_get(0).text
+}
+
+fn tls_address_aliases(module: LkpModule, function: LkpFunc, values: HashSet[i64]) {
+    for id in function.instruction_start..function.instruction_end {
+        let node = module.instructions.index_get(id)
+        if node.opcode == "call" && starts_with(node.operands.index_get(0).text, "$tls.") {
+            let _seed = values.insert(id)
+        }
+    }
+    if values.len() == 0 { return }
+    let bindings = HashSet[String].create()
+    defer bindings.destroy()
+    let mut changed = true
+    while changed {
+        changed = false
+        for id in function.instruction_start..function.instruction_end {
+            let node = module.instructions.index_get(id)
+            let op = node.opcode
+            let args = node.operands
+            if op == "var" && bindings.contains(args.index_get(0).text) && values.insert(id) {
+                changed = true
+            } else if (op == "LET" || op == "let" || op == "SET" || op == "set") &&
+                tls_operand_address(module, args.index_get(1), values) {
+                let binding = if op == "LET" || op == "let" { args.index_get(2).text }
+                    else { tls_assigned_binding(module, args.index_get(0)) }
+                if binding != "" && bindings.insert(binding) { changed = true }
+            }
+        }
+    }
+}
+
+fn tls_place_borrow(module: LkpModule, operand: LkpOperand, values: HashSet[i64]) -> bool {
+    if operand.kind != "expr" { return false }
+    let node = module.instructions.index_get(operand.index)
+    if node.opcode == "field" { return tls_place_borrow(module, node.operands.index_get(0), values) }
+    return node.opcode == "un" && node.operands.index_get(0).text == "*" &&
+        tls_operand_address(module, node.operands.index_get(1), values)
+}
+
+fn tls_address_escape(module: LkpModule, function: LkpFunc) -> Option[LkpLocation] {
+    let values = HashSet[i64].create()
+    defer values.destroy()
+    tls_address_aliases(module, function, values)
+    if values.len() == 0 { return None }
+    for id in function.instruction_start..function.instruction_end {
+        let node = module.instructions.index_get(id)
+        let op = node.opcode
+        let args = node.operands
+        if op == "call" && args.len() > 1 && tls_place_borrow(module, args.index_get(1), values) {
+            let callee = args.index_get(0).text
+            for candidate in module.functions {
+                if candidate.signature.name == callee && candidate.borrow_mut_self { return Some(node.location) }
+            }
+        }
+        for index in 0..args.len() {
+            if !tls_operand_address(module, args.index_get(index), values) { continue }
+            if op == "un" && args.index_get(0).text == "*" && index == 1 { continue }
+            if (op == "LET" || op == "let") && index == 1 { continue }
+            if (op == "SET" || op == "set") && tls_assigned_binding(module, args.index_get(0)) != "" { continue }
+            if op == "EXPR" || op == "expr" { continue }
+            return Some(node.location)
+        }
+    }
+    let tail = module.blocks.index_get(function.body).tail
+    if values.contains(tail) { return Some(module.instructions.index_get(tail).location) }
+    return None
+}
+
+fn verify_thread_local_addresses(st: CompilerState, source: LkpBodySource, fallback: String) -> Result[void, String] {
+    let declarations = source.declarations()
+    let mut has_tls = false
+    for function in declarations.functions {
+        if starts_with(function.signature.name, "$tls.") { has_tls = true; break }
+    }
+    if !has_tls { return Ok(void) }
+    return source.visit(None, |module: LkpModule, function: LkpFunc, _: ArenaMgr| -> Result[void, String] {
+        if let Some(location) = tls_address_escape(module, function) {
+            report_error(st, "E0924", module.files.get(location.file_id) ?? fallback, location.line, location.column,
+                "thread-local address escapes its `@no_suspend` function")
+            return Err("thread-local address escape")
+        }
+        return Ok(void)
+    })
+}

@@ -1,0 +1,180 @@
+//! Internal thread-local storage declarations and source-level contracts.
+package kova_stage1
+
+import runtime_abi
+import state
+import lexer
+import kinds
+import std.text.{contains}
+import annotations
+import annotation_effects
+import comptime_vm
+import comptime_expr
+import comptime_value
+import parser_imports
+import scalar_literals
+
+fn tls_symbol(st: CompilerState, pos: i64) -> String {
+    return "$tls." + package_symbol(package_name(st, pos), token_text(st, pos))
+}
+
+fn tls_lookup(st: CompilerState, pos: i64, name: String) -> Option[ThreadLocalDecl] {
+    let symbol = "$tls." + if str_starts_with(name, "$pkg.") { name }
+        else { package_symbol(package_name(st, pos), name) }
+    let declaration = st.thread_locals.get(symbol) ?? { return None }
+    if !same_package(st, token_package(st, pos), token_package(st, declaration.pos)) { return None }
+    return Some(declaration)
+}
+
+fn collect_thread_local(st: CompilerState, annotation: i64) -> bool {
+    let constant = consume_kw(st, "const")
+    if !constant { advance(st) }
+    let mutable = !constant && consume_kw(st, "mut")
+    let pos = cur_pos(st)
+    if !expect_kind(st, TOK_IDENT, "a thread-local binding name") { return false }
+    if !expect_kind(st, TOK_COLON, "an explicit thread-local POD type") { return false }
+    let ty = parse_type(st)
+    if !expect_kind(st, TOK_EQ, "`=` before the thread-local initializer") { return false }
+    let first = cur_pos(st)
+    let end = comptime_expression_end(st, false)
+    let arg = ivec_get(annotation, 1)
+    let arg_end = ivec_get(annotation, 2)
+    let mut destructor = ""
+    if arg != arg_end {
+        if arg + 3 != arg_end || token_text(st, arg) != "dtor" ||
+            ivec_get(st.tok_kinds, arg + 1) != TOK_COLON || ivec_get(st.tok_kinds, arg + 2) != TOK_IDENT {
+            report_error_at(st, arg, "E0929", "`@thread_local` expects a single named `dtor: function` argument")
+            return false
+        }
+        destructor = token_text(st, arg + 2)
+    }
+    let symbol = tls_symbol(st, pos)
+    if st.thread_locals.get(symbol).is_some() {
+        report_error_at(st, pos, "E0200", "duplicate thread-local binding")
+        return false
+    }
+    st.thread_locals.insert(symbol, ThreadLocalDecl {
+        pos: pos, ty: ty, first: first, end: end, mutable: mutable, destructor: destructor,
+    })
+    st.thread_local_order.push(symbol)
+    return true
+}
+
+fn tls_pod(st: CompilerState, ty: i64, depth: i64) -> bool {
+    if depth > 32 || ty < 0 { return false }
+    if is_integer_type(ty) || ty == TY_BOOL || ty == TY_CHAR || is_float_type(ty) { return true }
+    let kind = aggregate_kind(st, ty)
+    if kind == AGG_ARRAY { return tls_pod(st, type_component(st, ty, 0), depth + 1) }
+    if !is_struct_type(st, ty) || has_decl_flag(ivec_get(aggregate_entry(st, ty), 7), 8) { return false }
+    let fields = member_types(st, ty)
+    for i in 0..ivec_len(fields) {
+        if !tls_pod(st, ivec_get(fields, i), depth + 1) { return false }
+    }
+    return true
+}
+
+fn tls_zero(st: CompilerState, value: ComptimeValue) -> bool {
+    if is_float_type(value.ty) { return value.text == "0x0p0" }
+    if value.node < 0 { return value.bits == 0 }
+    for i in 0..comptime_node_len(st, value.node) {
+        if !tls_zero(st, comptime_elem_get(st, value.node, i)) { return false }
+    }
+    return true
+}
+
+fn configure_thread_locals(st: CompilerState) {
+    if st.thread_local_order.is_empty() { return }
+    let arch = svec_get(st.target_config, 1)
+    let os = svec_get(st.target_config, 0)
+    let triple = svec_get(st.target_config, 3)
+    let single_wasm = arch == "wasm32" && !contains(triple, "+atomics")
+    let native = (arch == "x86_64" || arch == "aarch64") &&
+        (os == "macos" || os == "linux" || os == "windows" || str_starts_with(os, "macosx"))
+    let saved = cur_pos(st)
+    defer { set_pos(st, saved) }
+    for symbol in st.thread_local_order {
+        let mut declaration = st.thread_locals.get(symbol) ?? { continue }
+        let pos = declaration.pos
+        if !native && !single_wasm || (single_wasm && declaration.destructor != "") {
+            report_error_at(st, pos, "E0938", "target cannot honor this thread-local lifecycle")
+            continue
+        }
+        if !tls_pod(st, declaration.ty, 0) || declaration.first == declaration.end {
+            report_error_at(st, pos, "E0929", "`@thread_local` requires a constant zero initializer and POD type")
+            continue
+        }
+        let mut vm = comptime_vm(st)
+        vm.error_code = "E0929"
+        set_pos(st, declaration.first)
+        let raw = comptime_expression(vm, comptime_frame(), 1, true, 0)
+        let value = comptime_coerce(vm, pos, declaration.ty, comptime_result(vm, pos, raw))
+        if read_state_cell(vm.failed) != 0 { continue }
+        if cur_pos(st) != declaration.end || !tls_zero(st, value) {
+            report_error_at(st, pos, "E0929", "`@thread_local` requires a constant zero initializer")
+            continue
+        }
+        declaration.pointer = raw_pointer_type(st, pos, declaration.ty, declaration.mutable)
+        if declaration.destructor != "" {
+            let name = local_package_name(st, pos, declaration.destructor, false)
+            let id = lookup_fn(st, name)
+            let flags = if id >= 0 { ivec_get(st.fn_flags, id) } else { 0 }
+            let params = if id >= 0 { fn_param_types(st, id) } else { 0 }
+            if id < 0 || !declaration.mutable || !has_decl_flag(flags, 128) || is_extern_c(flags) ||
+                !same_package(st, token_package(st, pos), token_package(st, ivec_get(st.fn_positions, id))) ||
+                ivec_len(params) != 1 || ivec_get(params, 0) != declaration.pointer ||
+                ivec_get(st.fn_rets, id) != TY_VOID {
+                report_error_at(st, pos, "E0929", "thread-local destructor must be a local `@no_suspend fn(*mut T) -> void`")
+                continue
+            }
+            declaration.dtor_id = id
+        }
+        st.thread_locals.insert(symbol, declaration)
+    }
+}
+
+fn emit_thread_local_declarations(st: CompilerState) {
+    for symbol in st.thread_local_order {
+        let declaration = st.thread_locals.get(symbol) ?? { continue }
+        let destructor = if declaration.dtor_id < 0 { "-" }
+            else { kir_function_name(st, svec_get(st.fn_names, declaration.dtor_id)) }
+        emit_line(st, "EXT " + symbol + " " + ty_to_kir(st, declaration.pointer))
+        emit_line(st, "ATTR fn " + symbol + " thread_local " + destructor)
+    }
+}
+
+fn tls_require_pinned(st: CompilerState, pos: i64) {
+    let id = read_state_cell(st.current_fn_id)
+    if id < 0 || !has_decl_flag(ivec_get(st.fn_flags, id), 128) ||
+        read_state_cell(st.effect_scope) != function_effect_node(st, id) {
+        report_error_at(st, pos, "E0924", "thread-local address requires a `@no_suspend` function")
+        return
+    }
+    st.thread_local_pins.insert(id, pos)
+}
+
+fn validate_thread_local_effects(st: CompilerState) {
+    for pin in st.thread_local_pins {
+        let node = ivec_get(st.fn_effect_nodes, pin.key)
+        if node > 0 && (st.effect_nodes.index_get(node - 1).mask & BODY_EFFECT_SUSPEND) != 0 {
+            report_error_at(st, pin.value, "E0924", "thread-local address cannot cross a suspension point")
+        }
+    }
+    for pair in st.thread_locals {
+        let declaration = pair.value
+        if declaration.dtor_id < 0 { continue }
+        let node = ivec_get(st.fn_effect_nodes, declaration.dtor_id)
+        if node > 0 && (st.effect_nodes.index_get(node - 1).mask & BODY_EFFECT_SUSPEND) != 0 {
+            report_error_at(st, declaration.pos, "E0929", "thread-local destructor may suspend")
+        }
+    }
+}
+
+fn tls_address(st: CompilerState, declaration: ThreadLocalDecl) -> String {
+    note_body_effect(st, cur_pos(st) - 1, "thread-local access", BODY_EFFECT_IMPURE)
+    return "(call " + tls_symbol(st, declaration.pos) + ")"
+}
+
+fn tls_value(st: CompilerState, declaration: ThreadLocalDecl) -> String {
+    set_last_ty(st, declaration.ty)
+    return "(un * " + tls_address(st, declaration) + ")"
+}

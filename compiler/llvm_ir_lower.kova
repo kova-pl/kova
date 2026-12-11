@@ -42,6 +42,7 @@ pub struct LilLowerOptions {
     pub coff_executable: bool = false,
     pub export_only: bool = false,
     pub bench_profile: bool = false,
+    pub tls_pic: bool = false,
     pub freestanding_archive: String = "",
 }
 
@@ -200,6 +201,7 @@ pub struct LilBackendOptions {
     pub opt_level: i64 = 0,
     pub keep_object: String = "",
     pub sanitizer: u32 = 0,
+    pub inspect_shared: bool = false,
     pub freestanding_archive: String = "",
     pub export_only: bool = false,
     pub retain_debug_object: bool = false,
@@ -335,7 +337,9 @@ fn lil_backend_build(backend: LilBackend, kir: String, output: String,
     let coro = unsafe { keel_env_get("KEEL_CORO_MODE") }
     let release = lil_can_shard_release(options, kind, cgu.target)
     let requested = lil_requested_cgus(options, kind, coro, cgu.target, configured)
-    let shardable = requested >= 0 && options.freestanding_archive == "" && backend.hooks.transform.is_none()
+    // TLS globals have internal linkage and must have one definition.
+    let shardable = requested >= 0 && options.freestanding_archive == "" &&
+        !contains(kir, "\nATTR fn $tls.") && backend.hooks.transform.is_none()
     let services: Option[LilCacheServices] = if shardable && (options.opt_level == 0 || release) {
         backend.cache_services
     } else { None }
@@ -464,8 +468,10 @@ pub fn lil_backend_emit_native_object(backend: LilBackend, kir: String, output: 
     defer lkp_free_module(parsed)
     lil_tick(backend, 0, parse_start)
     lil_one_cgu(backend)
+    let mut lowering = lil_lower_options(options, cgu.target, false)
+    lowering.tls_pic = cgu.target.kind == 1
     lil_emit_object(backend, cgu, options, output, storage, || {
-        return lil_prepare(backend, parsed, kir, lil_lower_options(options, cgu.target, false), false)
+        return lil_prepare(backend, parsed, kir, lowering, false)
     }) catch message { return lil_backend_status(3, message) }
     return lil_backend_status(0, "")
 }
@@ -579,7 +585,7 @@ pub fn lil_backend_inspect_kir_target(backend: LilBackend, kir: String, options:
     if request.emit_llvm {
         let storage = Vec[Bytes].new()
         defer lil_free_storage(storage)
-        let cgu = lil_cgu_open(options, options.freestanding_archive == "layered", storage) catch message {
+        let cgu = lil_cgu_open(options, options.freestanding_archive == "layered" || options.inspect_shared, storage) catch message {
             // Release builds may lack the foreign target machine.
             let layout = lil_c_native_data_layout(options.target)
             if options.opt_level != 0 || layout == "" { return Err(message) }
@@ -589,7 +595,7 @@ pub fn lil_backend_inspect_kir_target(backend: LilBackend, kir: String, options:
             return Ok(result)
         }
         defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
-        let ll = try lil_prepare(backend, parsed, kir, lil_lower_options(options, cgu.target, true), false)
+        let ll = try lil_prepare(backend, parsed, kir, lil_lower_options(options, cgu.target, true), options.inspect_shared)
         let emit_start = lil_now()
         defer lil_tick(backend, 2, emit_start)
         try lil_cgu_load(cgu, ll, options)

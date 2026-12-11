@@ -43,9 +43,9 @@ class Kov1433Tests(unittest.TestCase):
         path.write_text(code, encoding="utf-8")
         return path
 
-    def diagnostic(self, code, expected):
+    def diagnostic(self, code, expected, *options):
         source = self.source(code)
-        stdout, _ = self.run_command(self.compiler, "check", "--emit-sema-json", source, status=1)
+        stdout, _ = self.run_command(self.compiler, "check", "--emit-sema-json", source, *options, status=1)
         diagnostics = json.loads(stdout)["diagnostics"]
         self.assertIn(expected, [item["code"] for item in diagnostics], diagnostics)
 
@@ -54,6 +54,101 @@ class Kov1433Tests(unittest.TestCase):
         if not path:
             self.skipTest(f"{name} is required")
         return path
+
+    def test_native_thread_local_storage_and_lifo_destructors(self):
+        clang = os.environ.get("KOVA_TEST_CLANG") or self.tool("clang")
+        source = self.source("""
+package runtime.kov1433
+@thread_local(dtor: destroy)
+let mut first: i64 = 0
+@thread_local(dtor: destroy)
+let mut second: i64 = 0
+
+@no_suspend
+extern "C" fn record_destructor(value: i64)
+@no_suspend
+fn destroy(value: *mut i64) { unsafe { record_destructor(*value) } }
+
+@no_suspend
+@export("exercise_tls")
+fn exercise(value: i64) -> i64 {
+    let address = &first
+    let previous = unsafe { *address }
+    unsafe { *address = value }
+    second = value + 1
+    return previous
+}
+""")
+        driver = self.source(r"""
+#include <pthread.h>
+#include <stdint.h>
+extern int64_t exercise_tls(int64_t);
+static int64_t destroyed[4];
+static int count;
+void record_destructor(int64_t value) {
+    if (count < 4) destroyed[count] = value;
+    ++count;
+}
+static void *exercise(void *arg) {
+    int64_t value = (intptr_t)arg;
+    if (exercise_tls(value - 1) || exercise_tls(value) != value - 1) return arg;
+    return NULL;
+}
+int main(void) {
+    for (intptr_t value = 10; value <= 20; value += 10) {
+        pthread_t thread;
+        void *result;
+        if (pthread_create(&thread, NULL, exercise, (void *)value) ||
+            pthread_join(thread, &result) || result) return 1;
+    }
+    return !(count == 4 && destroyed[0] == 11 && destroyed[1] == 10 &&
+             destroyed[2] == 21 && destroyed[3] == 20);
+}
+""", "driver.c")
+        obj = self.work / "tls.o"
+        executable = self.work / "tls"
+        self.run_command(self.compiler, "build", source, "--emit-obj", "--export-only", "-o", obj)
+        self.run_command(clang, "-pthread", driver, obj, ROOT / "build/libkeel_rt.a", "-o", executable)
+        self.run_command(executable)
+
+    def test_thread_local_target_models(self):
+        source = self.source("""
+package std.internal.kov1433
+@thread_local
+let mut cell: i64 = 2 - 2
+@export("tls_read")
+fn read() -> i64 { return cell }
+""")
+        base = (self.compiler, "check", source, "--emit-llvm", "-O0")
+        for model, flags in (("initialexec", ()), ("localdynamic", ("--shared",))):
+            with self.subTest(model=model):
+                ir, _ = self.run_command(*base, "--target=x86_64-unknown-linux-gnu", *flags)
+                self.assertIn(f"internal thread_local({model}) global i64 0", ir)
+                self.assertRegex(ir, r"call ptr @llvm\.threadlocal\.address\.p0\(")
+        ir, _ = self.run_command(*base, "--target=wasm32-unknown-unknown")
+        self.assertRegex(ir, r'(?m)^@[^\n]*cell[^\n]* = internal global i64 0')
+        self.assertNotIn("llvm.threadlocal.address", ir)
+
+    def test_thread_local_diagnostics(self):
+        package = "package runtime.kov1433\n"
+        declaration = "@thread_local\nlet mut cell: i64 = 0\n"
+        cases = (
+            ("package client\n" + declaration, "E0928", ()),
+            (package + "pub " + declaration, "E0928", ()),
+            (package + '@thread_local\nlet cell: String = ""\n', "E0929", ()),
+            (package + "@thread_local\nlet cell: i64 = 1\n", "E0929", ()),
+            (package + "@thread_local(dtor: missing)\nlet mut cell: i64 = 0\n", "E0929", ()),
+            (package + declaration + "@no_suspend\nfn escape() -> *mut i64 {\n"
+             "    let address = &cell\n    return address\n}\n", "E0924", ()),
+            (package + declaration + 'extern "C" fn keel_coro_yield()\n'
+             "@no_suspend\nfn crosses_suspend() -> i64 {\n"
+             "    let address = &cell\n    unsafe { keel_coro_yield() }\n"
+             "    return unsafe { *address }\n}\n", "E0924", ()),
+            (package + declaration, "E0938", ("--target=wasm64-unknown-unknown",)),
+        )
+        for code, expected, flags in cases:
+            with self.subTest(code=code, expected=expected):
+                self.diagnostic(code, expected, *flags)
 
     def test_freestanding_archive_visibility_and_dual_member_link(self):
         ar = self.tool("llvm-ar")
@@ -112,7 +207,7 @@ package runtime.kov1433
 @no_sanitize
 @export("unsanitized_store")
 fn store(data: *mut i64, value: i64) {
-    unsafe { ptr_store[i64](data, 0, value) }
+    unsafe { *data = value }
 }
 """)
         for sanitizer in ("address", "thread"):
@@ -162,7 +257,8 @@ int main(void) {
         source = self.source("""
 @export("kova_store")
 fn store(data: *mut i64, index: i64, value: i64) {
-    unsafe { ptr_store[i64](data, index, value) }
+    let address = builtin.lossy_to[i64](builtin.addr(data))
+    unsafe { ptr_store[i64](address, index, value) }
 }
 """)
         driver = self.source(harness, "driver.c")

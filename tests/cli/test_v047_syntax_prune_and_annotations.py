@@ -80,7 +80,7 @@ class SyntaxPruneAndAnnotationsTests(unittest.TestCase):
             "fn annotation_has_target(", 1,
         )[0]
         recognized = set(re.findall(r'"(\w+)"', targets)) | {"test", "bench", "fuzz"}
-        internal = sorted(recognized - PUBLIC - {"no_sanitize"})
+        internal = sorted(recognized - PUBLIC - {"no_sanitize", "thread_local"})
         source = "\n".join(f"@{name}\nfn f_{name}() {{}}" for name in internal)
         diagnostics = json.loads(self.check(source + "\n"))["diagnostics"]
         migrations = [item["message"] for item in diagnostics if item["code"] == "E0920"]

@@ -127,6 +127,7 @@ fn lil_register_attribute(m: LilLowerer, at: i64) -> Result[void, String] {
         else if attr == "package_abi" { info.package_abi = true }
         else if attr == "wasm_math_intrinsic" { info.wasm_math = true }
         else if attr == "borrow_mut_self" { info.borrowed = true }
+        else if attr == "thread_local" { info.tls_destructor = try lil_word(m, at, 3) }
         else if attr == "no_sanitize" { info.attrs = info.attrs + " disable_sanitizer_instrumentation noinline" }
         else if attr == "inlinehint" || attr == "alwaysinline" || attr == "noinline" || attr == "cold" || attr == "hot" {
             info.attrs = info.attrs + " " + attr
@@ -307,6 +308,21 @@ fn lil_vtable(m: LilLowerer, at: i64) -> Result[void, String] {
     return Ok(void)
 }
 
+fn lil_tls_global(f: LilFunction) -> String { return lil_symbol(f.symbol + ".cell") }
+
+fn lil_emit_thread_local(m: LilLowerer, f: LilFunction) -> Result[void, String] {
+    let ty = lil_inner(f.ty)
+    let triple = m.options.target.triple
+    let storage = if m.options.target.kind != 1 { "" }
+        else if contains(triple, "-linux-") {
+            if m.shared || m.options.tls_pic { "thread_local(localdynamic) " }
+            else { "thread_local(initialexec) " }
+        } else { "thread_local " }
+    lil_line(m.globals, lil_tls_global(f) + " = internal " + storage + "global " +
+        (try lil_type(m, ty)) + " zeroinitializer, align " + i64_text(lil_alignment(m, ty)))
+    return Ok(void)
+}
+
 fn lil_profile_function(m: LilLowerer, f: LilFunction, line: i64) -> bool {
     if !m.options.bench_profile || line == 0 || contains(f.attrs, "keel.may_suspend") { return false }
     // LLVM requires the return to immediately follow a musttail call.
@@ -319,6 +335,7 @@ fn lil_profile_function(m: LilLowerer, f: LilFunction, line: i64) -> bool {
 
 fn lil_emit_function(mut m: LilLowerer, f: LilFunction, file: i64, line: i64, column: i64) -> Result[void, String] {
     let name = try lil_word(m, f.header, 0)
+    if f.tls_destructor != "" { return lil_emit_thread_local(m, f) }
     if f.foreign && str_starts_with(name, "$scoped_mut.address.") { return Ok(void) }
     if f.foreign { return lil_foreign_declare(m, f, name) }
     let outside_shard = if let Some(shard) = m.shard { shard.definitions.get(name).is_none() } else { false }

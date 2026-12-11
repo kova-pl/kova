@@ -873,6 +873,7 @@ add_library(keel_rt_sys_objects OBJECT
     runtime/native/rt_io.c
     runtime/native/rt_net_public.c
     runtime/native/rt_tls_dyn.c
+    runtime/native/kova_pal_tls.c
     runtime/native/rt_http_tls.c
     runtime/native/rt_fs.c
     runtime/native/rt_host_os.c
