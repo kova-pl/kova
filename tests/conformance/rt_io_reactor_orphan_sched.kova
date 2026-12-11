@@ -13,30 +13,27 @@
 
 package tests.conformance.rt_io_reactor_orphan_sched
 
-import rt.coro.{TrampolinePath, trampoline_path_code}
-import rt.io.in_flight_op.{
+import tests.models.rt_coro.{TrampolinePath, trampoline_path_code}
+import tests.models.rt_io.in_flight_op.{
     InFlightOpState, InFlightOpStatus, get_in_flight_entry, in_flight_state_code,
     in_flight_status_code, init_in_flight_op_table,
 }
-import rt.io.reactor.{
-    empty_ready_event, linux_reactor_close, linux_reactor_notify_wakeup, linux_reactor_open_x64,
-    linux_reactor_poll_x64, make_ready_batch_4, make_ready_event,
-}
-import rt.io.token_table.{
+import tests.models.rt_io.reactor.{empty_ready_event, make_ready_batch_4, make_ready_event}
+import rt.io.reactor.{reactor_wakeup_sentinel_token}
+import tests.models.rt_io.token_table.{
     bind_io_waiter, init_io_token_table, io_interest_readable, io_interest_writable, pack_io_token,
-    reactor_wakeup_sentinel_token, register_io_source,
+    register_io_source,
 }
-import rt.io.{
+import tests.models.rt_io.{
     io_cancel_to_orphan_quiescence, io_complete_and_wake_sched, io_drive_reactor_turn,
     io_next_poll_timeout_ms, io_submit_and_track,
 }
 import rt.obs.event_ring.{init_producer_ring_header}
 import rt.obs.events.{SemanticEventOp, event_op_code}
 import rt.obs.ledger.{can_reclaim_canceled_region, init_owner_ledger, refresh_external_borrows}
-import rt.sched.chase_lev.{deque_pop_bottom, deque_push_bottom, init_chase_lev_deque_8}
-import rt.sched.timer_wheel.{init_timer_wheel_4, wheel_register_timer}
-import rt.sched.worker.{init_worker_park_state, worker_commit_park, worker_prepare_park}
-import rt.sys.reactor_posix.{epoll_edge_read_events, pack_epoll_x64_event}
+import tests.models.rt_sched.chase_lev.{deque_pop_bottom, deque_push_bottom, init_chase_lev_deque_8}
+import tests.models.rt_sched.timer_wheel.{init_timer_wheel_4, wheel_register_timer}
+import tests.models.rt_sched.worker.{init_worker_park_state, worker_commit_park, worker_prepare_park}
 import std.sys.foreign_lease.{ForeignMemoryLedger}
 
 @no_alloc
@@ -258,14 +255,6 @@ fn verify_normal_completion_and_reactor_sched_wakeup_loop() -> bool {
     return pop_last.task_id == (builtin.lossy_to[u64](803)) && pop_prev.task_id == (builtin.lossy_to[u64](802))
 }
 
-@no_alloc
-@no_suspend
-fn verify_linux_reactor_handle_guards() -> bool {
-    let bad_open = linux_reactor_open_x64(builtin.lossy_to[usize](0))
-    let bad_wake = linux_reactor_notify_wakeup(-builtin.truncate[i32](1), builtin.lossy_to[usize](0))
-    return bad_open.errno == (builtin.truncate[i32](22)) && bad_wake.errno == (builtin.truncate[i32](22))
-}
-
 @test("kov_743_orphan_buffer_quiescence_prevents_uaf")
 fn test_kov_743_orphan_buffer_quiescence_prevents_uaf() {
     assert_msg(
@@ -363,38 +352,4 @@ fn test_final_io_completion_with_live_foreign_borrow() {
     let settled = refresh_external_borrows(ledger)
     assert_eq(settled.external_borrows_active, 0)
     assert_eq(settled.quiescent_verified, 1)
-}
-
-@test("kov_743_linux_reactor_handle_guards")
-fn test_kov_743_linux_reactor_handle_guards() {
-    assert_msg(
-        verify_linux_reactor_handle_guards(),
-        "Linux epoll + eventfd2 reactor defensive EINVAL guards failed",
-    )
-}
-
-@cfg(target_os: "linux", target_arch: "x86_64")
-@test("KOV-1427 eventfd registers the packed epoll mask and wake token")
-fn test_linux_reactor_wake_event() {
-    let mut scratch = [0 as u32, 0 as u32, 0 as u32]
-    let scratch_addr = builtin.addr(scratch.as_mut_ptr())
-    let handles = linux_reactor_open_x64(scratch_addr)
-    assert_eq(handles.errno, 0)
-    defer { let _ = linux_reactor_close(handles) }
-
-    let sentinel = reactor_wakeup_sentinel_token()
-    let expected = pack_epoll_x64_event(epoll_edge_read_events(false), sentinel)
-    assert_eq(scratch[0], expected.events)
-    assert_eq(scratch[1], expected.data_lo)
-    assert_eq(scratch[2], expected.data_hi)
-
-    let mut ready = [0 as u32, 0 as u32, 0 as u32]
-    let ready_addr = builtin.addr(ready.as_mut_ptr())
-    assert_eq(linux_reactor_poll_x64(handles.epfd, ready_addr, 1, 0).value, 0)
-    let mut increment = [1 as u64]
-    assert_eq(linux_reactor_notify_wakeup(handles.wake_eventfd, builtin.addr(increment.as_mut_ptr())).value, 8)
-    assert_eq(linux_reactor_poll_x64(handles.epfd, ready_addr, 1, 100).value, 1)
-    assert_eq(ready[0], 1 as u32)
-    assert_eq(ready[1], expected.data_lo)
-    assert_eq(ready[2], expected.data_hi)
 }

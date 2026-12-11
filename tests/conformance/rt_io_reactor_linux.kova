@@ -1,0 +1,58 @@
+//! Live epoll and eventfd conformance for the Linux x86_64 reactor.
+
+package tests.conformance.rt_io_reactor_linux
+
+import rt.io.reactor.{
+    linux_reactor_close, linux_reactor_notify_wakeup, linux_reactor_open_x64,
+    linux_reactor_poll_x64, reactor_wakeup_sentinel_token,
+}
+import rt.sys.reactor_posix.{epoll_edge_read_events, pack_epoll_x64_event}
+import std.mem.{__alloc_state, __free_state}
+
+@no_alloc
+@no_suspend
+fn verify_linux_reactor_handle_guards() -> bool {
+    let bad_open = linux_reactor_open_x64(builtin.lossy_to[usize](0))
+    let bad_wake = linux_reactor_notify_wakeup(-builtin.truncate[i32](1), builtin.lossy_to[usize](0))
+    return bad_open.errno == (builtin.truncate[i32](22)) && bad_wake.errno == (builtin.truncate[i32](22))
+}
+
+@test("kov_743_linux_reactor_handle_guards")
+fn test_kov_743_linux_reactor_handle_guards() {
+    assert_msg(
+        verify_linux_reactor_handle_guards(),
+        "Linux epoll + eventfd2 reactor defensive EINVAL guards failed",
+    )
+}
+
+@cfg(target_os: "linux", target_arch: "x86_64")
+@test("KOV-1427 eventfd registers the packed epoll mask and wake token")
+fn test_linux_reactor_wake_event() {
+    let scratch = __alloc_state(32)
+    assert(scratch != 0)
+    defer { __free_state(scratch) }
+    unsafe {
+        ptr_store[u32](scratch, 0, 0)
+        ptr_store[u32](scratch, 1, 0)
+        ptr_store[u32](scratch, 2, 0)
+        ptr_store[u64](scratch + 24, 0, 1)
+    }
+    let scratch_addr = builtin.lossy_to[usize](scratch)
+    let handles = linux_reactor_open_x64(scratch_addr)
+    assert_eq(handles.errno, 0)
+    defer { let _ = linux_reactor_close(handles) }
+
+    let sentinel = reactor_wakeup_sentinel_token()
+    let expected = pack_epoll_x64_event(epoll_edge_read_events(false), sentinel)
+    assert_eq(unsafe { ptr_load[u32](scratch, 0) }, expected.events)
+    assert_eq(unsafe { ptr_load[u32](scratch, 1) }, expected.data_lo)
+    assert_eq(unsafe { ptr_load[u32](scratch, 2) }, expected.data_hi)
+
+    let ready_addr = scratch_addr + 12
+    assert_eq(linux_reactor_poll_x64(handles.epfd, ready_addr, 1, 0).value, 0)
+    assert_eq(linux_reactor_notify_wakeup(handles.wake_eventfd, scratch_addr + 24).value, 8)
+    assert_eq(linux_reactor_poll_x64(handles.epfd, ready_addr, 1, 100).value, 1)
+    assert_eq(unsafe { ptr_load[u32](scratch + 12, 0) }, builtin.truncate[u32](1))
+    assert_eq(unsafe { ptr_load[u32](scratch + 12, 1) }, expected.data_lo)
+    assert_eq(unsafe { ptr_load[u32](scratch + 12, 2) }, expected.data_hi)
+}

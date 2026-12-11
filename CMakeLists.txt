@@ -2763,6 +2763,7 @@ foreach(_fixture IN ITEMS
     sync_guard_short_circuit
     rt_wait_core_races
     rt_io_sys_poller_token
+    rt_io_reactor_linux
     rt_io_reactor_orphan_sched
     rt_obs_event_ledger
     obs_capture_integration
