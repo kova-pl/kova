@@ -901,9 +901,20 @@ fn lint_unused_imports(st: CompilerState, output: i64) {
                 let col: i64 = ivec_get(st.tok_cols, start)
                 let length: i64 = str_len(token_text(st, start))
                 let line_bounds: i64 = lint_line_bounds(st, file, line)
+                let source = lint_source(st, file)
+                let begin = ivec_get(line_bounds, 0)
+                let end = ivec_get(line_bounds, 1)
+                let next_import = ivec_get(positions, i * 2 + 1)
+                let last = next_import - 1
+                let mut after = token_offset(st, last) + str_len(token_text(st, last))
+                while after < end && (str_at(source, after) == 32 || str_at(source, after) == 9) { after += 1 }
+                let trailing_comment = str_at(source, after) == 47 && str_at(source, after + 1) == 47
+                let single_line = last >= start && token_line(st, last) == line &&
+                    (trailing_comment || str_at(source, after) == 10 || str_at(source, after) == 13 || after == end)
                 lint_push(st, output, "unused_imports", "W0101", "unused import `" + path + "`",
-                    file, line, col, length, "Remove unused import `" + path + "`",
-                    ivec_get(line_bounds, 0), ivec_get(line_bounds, 1), "")
+                    file, line, col, length, if single_line { "Remove unused import `" + path + "`" } else { "" },
+                    if trailing_comment { token_offset(st, start) } else { begin },
+                    if trailing_comment { after } else { end }, "")
             }
             i += 1
         }
@@ -924,7 +935,9 @@ fn lint_unused_variables(st: CompilerState, output: i64) {
             let col: i64 = ivec_get(st.tok_cols, pos)
             let length: i64 = str_len(name)
             lint_push(st, output, "unused_variables", "W0102", "unused variable `" + name + "`",
-                file, line, col, length, "Prefix unused variable with `_`", offset, offset, "_")
+                file, line, col, length,
+                if lint_resource(st, ivec_get(st.snapshot_locals, i + 1)) { "" } else { "Prefix unused variable with `_`" },
+                offset, offset, "_")
         }
         i += 4
     }
@@ -999,61 +1012,14 @@ fn lint_dead_code(st: CompilerState, output: i64) {
 }
 
 fn lint_unreachable(st: CompilerState, output: i64) {
-    let mut f: i64 = 0
-    while f < svec_len(st.snapshot_files) {
-        let file: String = svec_get(st.snapshot_files, f)
-        let bounds: i64 = lint_file_tokens(st, file)
-        let start: i64 = ivec_get(bounds, 0)
-        let end: i64 = ivec_get(bounds, 1)
-        let mut brace_depth: i64 = 0
-        let mut paren_depth: i64 = 0
-        let mut bracket_depth: i64 = 0
-        let mut i: i64 = start
-        while i < end {
-            let kind: i64 = ivec_get(st.tok_kinds, i)
-            if kind == 123 { brace_depth += 1 }
-            if kind == 125 { brace_depth -= 1 }
-            if kind == 40 { paren_depth += 1 }
-            if kind == 41 { paren_depth -= 1 }
-            if kind == 91 { bracket_depth += 1 }
-            if kind == 93 { bracket_depth -= 1 }
-            if kind == 1 {
-                let keyword: String = token_text(st, i)
-                if brace_depth > 0 && paren_depth == 0 && bracket_depth == 0 &&
-                    lint_block_statement_start(st, i) &&
-                    (str_eq(keyword, "return") || str_eq(keyword, "break") || str_eq(keyword, "continue")) {
-                    let line: i64 = token_line(st, i)
-                    let mut j: i64 = i + 1
-                    let mut nested: i64 = brace_depth
-                    while j < end {
-                        let next: i64 = ivec_get(st.tok_kinds, j)
-                        if next == 123 { nested += 1 }
-                        if next == 125 {
-                            if nested == brace_depth { break }
-                            nested -= 1
-                        }
-                        let starts_statement: bool = next == 1 || next == 2 || next == 3 || next == 4 ||
-                            next == 5 || next == 40 || next == 64 || next == 91
-                        if nested == brace_depth && token_line(st, j) > line && starts_statement {
-                            lint_push(st, output, "unreachable_code", "W0105", "unreachable statement",
-                                file, token_line(st, j), ivec_get(st.tok_cols, j),
-                                str_len(token_text(st, j)), "", 0, 0, "")
-                            break
-                        }
-                        j += 1
-                    }
-                }
-            }
-            i += 1
-        }
-        f += 1
+    let mut i = 0
+    while i < ivec_len(st.unreachable_sites) {
+        let pos = ivec_get(st.unreachable_sites, i)
+        lint_push(st, output, "unreachable_code", "W0105", "unreachable statement",
+            svec_get(st.tok_files, pos), token_line(st, pos), ivec_get(st.tok_cols, pos),
+            str_len(token_text(st, pos)), "", 0, 0, "")
+        i += 1
     }
-}
-
-fn lint_block_statement_start(st: CompilerState, pos: i64) -> bool {
-    if pos <= 0 { return false }
-    let previous: i64 = ivec_get(st.tok_kinds, pos - 1)
-    return previous == 59 || previous == 123 || previous == 125
 }
 
 fn lint_shadowed_bindings(st: CompilerState, output: i64) {
@@ -1081,23 +1047,26 @@ fn lint_redundant_concat(st: CompilerState, output: i64) {
         while i + 2 < end {
             if ivec_get(st.tok_kinds, i) == 3 && str_eq(token_text(st, i), "") &&
                 str_eq(token_text(st, i + 1), "+") {
-                let fix_start: i64 = token_offset(st, i)
-                let fix_end: i64 = token_offset(st, i + 2)
                 lint_push(st, output, "redundant_concat", "W0107", "redundant concatenation with an empty string",
                     file, token_line(st, i), ivec_get(st.tok_cols, i), 2,
-                    "Remove the empty string", fix_start, fix_end, "")
+                    "", 0, 0, "")
             } else if str_eq(token_text(st, i), "+") && ivec_get(st.tok_kinds, i + 1) == 3 &&
                 str_eq(token_text(st, i + 1), "") {
-                let fix_start: i64 = token_offset(st, i)
-                let fix_end: i64 = token_offset(st, i + 1) + 2
                 lint_push(st, output, "redundant_concat", "W0107", "redundant concatenation with an empty string",
                     file, token_line(st, i), ivec_get(st.tok_cols, i), 2,
-                    "Remove the empty string", fix_start, fix_end, "")
+                    "", 0, 0, "")
             }
             i += 1
         }
         f += 1
     }
+}
+
+fn lint_resource(st: CompilerState, ty: i64) -> bool {
+    let kind = aggregate_kind(st, ty)
+    return type_is_unique(st, ty) || (kind >= AGG_STRUCT && kind <= AGG_ENUM &&
+        (lookup_fn(st, method_name(st, ty, "destroy")) >= 0 ||
+            lookup_fn(st, method_name(st, ty, "close")) >= 0))
 }
 
 fn lint_unclosed_resources(st: CompilerState, output: i64) {
@@ -1107,7 +1076,7 @@ fn lint_unclosed_resources(st: CompilerState, output: i64) {
         let ty: i64 = ivec_get(st.snapshot_locals, i + 1)
         let name: String = svec_get(st.snapshot_local_strings, i / 4 * 2)
         let kind: i64 = aggregate_kind(st, ty)
-        if kind >= 1 && kind <= 3 && !str_eq(name, "_") && !str_starts_with(name, "_") &&
+        if kind >= 1 && kind <= 3 && !str_eq(name, "_") &&
             (lookup_fn(st, method_name(st, ty, "destroy")) >= 0 || lookup_fn(st, method_name(st, ty, "close")) >= 0) &&
             !lint_closed(st, name, pos) {
             let file: String = svec_get(st.tok_files, pos)
@@ -1168,11 +1137,10 @@ fn snapshot_lints(st: CompilerState) -> String {
     lint_must_use(st, output)
     lint_deprecated(st, output)
     lint_bare_anyerror_erasure(st, output)
-    lint_unfulfilled_expects(st, output)
     return "[" + bmeta_join(output, ",") + "]"
 }
 
-fn lint_unfulfilled_expects(st: CompilerState, output: i64) {
+fn lint_unfulfilled_expects(st: CompilerState) {
     let mut i: i64 = 0
     while i < ivec_len(st.expect_entries) {
         if ivec_get(st.expect_fulfilled, i) == 0 {
@@ -1181,8 +1149,7 @@ fn lint_unfulfilled_expects(st: CompilerState, output: i64) {
             let rule = svec_get(st.expect_rules, i)
             let msg = "unfulfilled `@expect(" + rule + ")`: expected diagnostic did not occur; remove stale `@expect`"
             warn_policy(st, pos, "unfulfilled_expect", msg)
-            lint_push(st, output, "unfulfilled_expect", "W0112", msg,
-                svec_get(st.tok_files, pos), token_line(st, pos), ivec_get(st.tok_cols, pos), 7, "", 0, 0, "")
+
         }
         i += 1
     }
@@ -1371,11 +1338,13 @@ fn hir_modal_check_trap_decisions(st: CompilerState) {
 
 fn semantic_check_snapshot(st: CompilerState, include_lints: bool) -> String {
     hir_modal_check_trap_decisions(st)
+    let lints = if include_lints { snapshot_lints(st) } else { "[]" }
+    lint_unfulfilled_expects(st)
     return "{\"schema_version\":" + i64_text(read_state_cell(st.snapshot_schema)) +
         ",\"check_only\":true,\"files\":" + snapshot_files_json(st, false) +
         ",\"symbols\":[],\"obs_anchors\":[],\"sensitive_types\":[],\"evacuate_sites\":[],\"bind_projections\":[" + bmeta_join(st.bind_sites, ",") + "],\"references\":[]" +
         ",\"diagnostics\":" + snapshot_diagnostics(st, false) +
-        ",\"lints\":" + (if include_lints { snapshot_lints(st) } else { "[]" }) + "}"
+        ",\"lints\":" + lints + "}"
 }
 
 fn semantic_snapshot(st: CompilerState, syntax_only: bool) -> String {
@@ -1388,6 +1357,8 @@ fn semantic_snapshot_with_paths(st: CompilerState, syntax_only: bool, include_ki
     let sensitive = svec_new()
     let symbols = snapshot_symbols(st, anchors, sensitive, include_ownership)
     let body_facts = snapshot_body_facts(st, syntax_only)
+    let lints = snapshot_lints(st)
+    lint_unfulfilled_expects(st)
     return "{\"schema_version\":" + i64_text(read_state_cell(st.snapshot_schema)) +
         ",\"files\":" + snapshot_files_json(st, include_kir_paths) +
         ",\"symbols\":" + symbols +
@@ -1397,11 +1368,12 @@ fn semantic_snapshot_with_paths(st: CompilerState, syntax_only: bool, include_ki
         ",\"bind_projections\":[" + bmeta_join(st.bind_sites, ",") + "]" +
         ",\"references\":" + snapshot_references_json(st) +
         ",\"diagnostics\":" + snapshot_diagnostics(st, false) +
-        ",\"lints\":" + snapshot_lints(st) + body_facts + "}"
+        ",\"lints\":" + lints + body_facts + "}"
 }
 
 fn diagnostic_json(st: CompilerState, path: String) -> String {
     hir_modal_check_trap_decisions(st)
+    lint_unfulfilled_expects(st)
     let mut file: String = path
     if svec_len(st.snapshot_files) > 0 { file = svec_get(st.snapshot_files, 0) }
     return diagnostic_envelope(file, error_count(st), snapshot_diagnostics(st, true))

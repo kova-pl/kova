@@ -3792,12 +3792,6 @@ fn parse_let(st: CompilerState) {
     } else if annotated {
         init = coerce_value(st, init_pos, ty, init, "initializer of `" + token_text(st, name_pos) + "`")
     }
-    if str_starts_with(token_text(st, name_pos), "_") {
-        let callee: i64 = lookup_fn(st, kir_direct_target(init))
-        if aggregate_kind(st, ty) == 5 || (callee >= 0 && function_annotation(st, callee, "must_use") != 0) {
-            record_must_use_site(st, init_pos)
-        }
-    }
     if str_eq(token_text(st, name_pos), "_") {
         serial_observe_value(st, init, -1)
         check_discard(st, init_pos, init, ty)
@@ -4411,9 +4405,19 @@ fn parse_block_impl(st: CompilerState, allow_tail: bool, returning: bool, activa
     let mut tail: String = ""
     let mut tail_pos = cur_pos(st)
     let mut exits: bool = false
+    let mut reported_unreachable = false
     let mut previous = SerialHirCall {}
     while peek_kind(st) != 125 && peek_kind(st) != 0 {
         tail_pos = cur_pos(st)
+        if exits && !reported_unreachable && peek_kind(st) != 59 && read_state_cell(st.emit_lints) != 0 {
+            let policy = effective_policy(st, tail_pos, "unreachable_code")
+            if policy == POLICY_EXPECT || policy >= POLICY_DENY {
+                warn_policy(st, tail_pos, "unreachable_code", "unreachable statement")
+            } else {
+                let _site = ivec_push(st.unreachable_sites, tail_pos)
+            }
+            reported_unreachable = true
+        }
         if st.serial_perf.is_some() {
             let (value, statement) = serial_parse_stmt(st, allow_tail, previous)
             previous = statement

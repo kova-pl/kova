@@ -5,6 +5,7 @@ import state
 import lexer
 import move_flow
 import kinds
+import lint.registry
 import rt_atomic_intrinsics.{is_rt_atomic_intrinsic_symbol, rt_atomic_llvm_op_kind}
 import rt_pkg_policy.{is_rt_package_name}
 import std.collections.{Vec}
@@ -76,7 +77,9 @@ fn annotation_word_argument(st: CompilerState, arg: i64) -> String {
 fn annotation_policy_rule(st: CompilerState, entry: i64) -> String {
     let first = ivec_get(annotation_arguments(st, entry), 0)
     if first == 0 || ivec_get(first, 0) >= 0 { return "" }
-    return annotation_word_argument(st, first)
+    let name = annotation_word_argument(st, first)
+    let slug = driver_lint_rule(name)
+    return if slug == "" { name } else { slug }
 }
 
 fn hard_diagnostic_name(name: String) -> bool {
@@ -99,12 +102,7 @@ fn annotation_scope(st: CompilerState, subject: i64, parent: i64) -> i64 {
 }
 
 fn known_policy_rule(rule: String) -> bool {
-    return str_eq(rule, "must_use") || str_eq(rule, "deprecated") ||
-        str_eq(rule, "unfulfilled_expect") || str_eq(rule, "unused_variable") ||
-        str_eq(rule, "unused_import") || str_eq(rule, "unused_mut") ||
-        str_eq(rule, "dead_code") || str_eq(rule, "unreachable_code") ||
-        str_eq(rule, "shadowed_binding") || str_eq(rule, "unclosed_resource") ||
-        str_eq(rule, "bare_anyerror_erasure")
+    return driver_lint_rule(rule) != ""
 }
 
 fn register_expect_annotation(st: CompilerState, entry: i64, rule: String) {
@@ -420,7 +418,7 @@ fn kir_direct_target(value: String) -> String {
     return str_slice(value, 6, end)
 }
 
-fn check_must_use(st: CompilerState, pos: i64, value: String, ty: i64) {
+fn must_use_annotation(st: CompilerState, value: String, ty: i64) -> i64 {
     let name = kir_direct_target(value)
     let id = lookup_fn(st, name)
     let mut annotation = function_annotation(st, id, "must_use")
@@ -428,7 +426,13 @@ fn check_must_use(st: CompilerState, pos: i64, value: String, ty: i64) {
         aggregate_kind(st, ty) <= AGG_ENUM {
         annotation = annotation_named(st, ivec_get(aggregate_entry(st, ty), 0) - 1, "must_use")
     }
-    if annotation != 0 {
+    return annotation
+}
+
+fn check_must_use(st: CompilerState, pos: i64, annotation: i64) {
+    if annotation == 0 { return }
+    let policy = effective_policy(st, pos, "must_use")
+    if read_state_cell(st.emit_lints) == 0 || policy == POLICY_EXPECT || policy >= POLICY_DENY {
         warn_policy(st, pos, "must_use", "unused value: " + template_text(token_text(st, ivec_get(annotation, 1))))
     }
 }

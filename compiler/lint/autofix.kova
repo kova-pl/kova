@@ -6,20 +6,21 @@ import driver_tool_inputs
 import host_platform
 import runtime_abi
 import lint.model
+import lint.registry
 import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.mem.{ArenaMgr}
 import std.text.{starts_with}
 
 fn driver_lint_fixable(item: DriverToolDiagnostic) -> bool {
-    return item.fix_title != "" && (item.fix_start != item.fix_end || item.fix_replacement != "")
+    return lint_rule_spec(item.code).machine_applicable && item.fix_title != "" && (item.fix_start != item.fix_end || item.fix_replacement != "")
 }
 
 fn driver_lint_edits(report: DriverLintRun, path: String, length: i64) -> Vec[DriverToolDiagnostic] {
     let edits = Vec[DriverToolDiagnostic].new()
     for warning in report.warnings {
         let item = warning.diagnostic
-        if item.file == path && driver_lint_fixable(item) && item.fix_start >= 0 &&
+        if warning.ack_status == "unacked" && item.file == path && driver_lint_fixable(item) && item.fix_start >= 0 &&
             item.fix_start <= item.fix_end && item.fix_end <= length {
             edits.push(item)
         }
@@ -34,7 +35,7 @@ fn driver_lint_edits(report: DriverLintRun, path: String, length: i64) -> Vec[Dr
 }
 
 fn driver_lint_apply_fixes(report: DriverLintRun, originals: Vec[Bytes],
-    analyze: fn(String, String) -> Result[String, String], prepare: fn(String) -> String) -> i64 {
+    analyze: fn(String, String) -> Result[String, String]) -> i64 {
     let mut applied = 0
     for index in 0..report.files.len() {
         let scratch = ArenaMgr.create(9223372036854775807)
@@ -65,7 +66,7 @@ fn driver_lint_apply_fixes(report: DriverLintRun, originals: Vec[Bytes],
             }
             candidate = candidate + str_slice(source, offset, length)
             if candidate == source { continue }
-            let snapshot = analyze(path, prepare(candidate)) catch { continue }
+            let snapshot = analyze(path, candidate) catch { continue }
             let result = driver_check_snapshot(snapshot, path) catch { continue }
             defer driver_check_outcome_destroy(result)
             if !result.passed { continue }

@@ -7,7 +7,7 @@ import host_platform
 import runtime_abi
 import lint.model
 import lint.registry
-import std.collections.{Vec}
+import std.collections.{HashSet, Vec}
 import std.json.{JsonCursor, JsonDecodeErr, JsonBuilder}
 
 extern "C" fn keel_fs_os_mkdir_all(fs: i64, path: String) -> i64
@@ -15,7 +15,7 @@ extern "C" fn keel_fs_os_mkdir_all(fs: i64, path: String) -> i64
 fn driver_lint_baseline_parse(text: String, entries: Vec[DriverLintBaselineEntry]) -> Result[void, JsonDecodeErr] {
     let cursor = JsonCursor.create(text); try cursor.expect_object_start()
     while true { let Some(field) = (try cursor.next_object_field()) else { break }
-        if field == "schema_version" { if (try cursor.read_i64()) != 1 { return Err(JsonDecodeErr.InvalidSyntax) } }
+        if field == "schema_version" { let version = try cursor.read_i64(); if version != 1 && version != 2 { return Err(JsonDecodeErr.InvalidSyntax) } }
         else if field == "entries" {
             try cursor.expect_array_start()
             while try cursor.next_array_elem() {
@@ -23,8 +23,10 @@ fn driver_lint_baseline_parse(text: String, entries: Vec[DriverLintBaselineEntry
                 while true { let Some(key) = (try cursor.next_object_field()) else { break }
                     if key == "id" { entry.id = try cursor.read_string() }
                     else if key == "rule" { entry.rule = try cursor.read_string() }
-                    else if key == "file" { entry.file = try cursor.read_string() }
+                    else if key == "file" || key == "rel_file" { entry.file = try cursor.read_string() }
                     else if key == "symbol" { entry.symbol = try cursor.read_string() }
+                    else if key == "ast_subject_key" { entry.ast_subject_key = try cursor.read_string() }
+                    else if key == "ordinal" { entry.ordinal = try cursor.read_i64() }
                     else if key == "status" { entry.status = try cursor.read_string() }
                     else if key == "reason" { entry.reason = try cursor.read_string() }
                     else if key == "confirmed_at" { entry.confirmed_at = try cursor.read_string() }
@@ -52,12 +54,13 @@ pub fn driver_lint_baseline_json(entries: Vec[DriverLintBaselineEntry]) -> Strin
         if a.rule != b.rule { return driver_string_less(a.rule, b.rule) }
         if a.symbol != b.symbol { return driver_string_less(a.symbol, b.symbol) }; return driver_string_less(a.id, b.id)
     })
-    let mut builder = JsonBuilder.create(); defer builder.close(); builder.begin_object(); builder.field_i64("schema_version", 1)
+    let mut builder = JsonBuilder.create(); defer builder.close(); builder.begin_object(); builder.field_i64("schema_version", 2)
     builder.begin_field_array("entries"); let seen = Vec[String].new(); defer seen.destroy()
     for entry in sorted {
         if driver_string_index(seen, entry.id) >= 0 { continue }; seen.push(entry.id)
-        builder.begin_object(); builder.field_str("id", entry.id); builder.field_str("rule", entry.rule); builder.field_str("file", entry.file)
-        builder.field_str("symbol", entry.symbol); builder.field_str("status", entry.status); builder.field_str("reason", entry.reason)
+        builder.begin_object(); builder.field_str("id", entry.id); builder.field_str("rule", entry.rule); builder.field_str("rel_file", entry.file)
+        builder.field_str("symbol", entry.symbol); builder.field_str("ast_subject_key", entry.ast_subject_key)
+        builder.field_i64("ordinal", entry.ordinal); builder.field_str("status", entry.status); builder.field_str("reason", entry.reason)
         builder.field_str("confirmed_at", entry.confirmed_at); builder.end_object()
     }; builder.end_array(); builder.end_object(); return builder.finish() + "\n"
 }
@@ -70,30 +73,50 @@ fn driver_lint_upsert(entries: Vec[DriverLintBaselineEntry], finding: DriverLint
     while i < entries.len() { if entries.index_get(i).id == entry.id { entries.set(i, entry); return }; i += 1 }; entries.push(entry)
 }
 
-fn driver_lint_apply_baseline(report: DriverLintRun, entries: Vec[DriverLintBaselineEntry]) -> i64 {
-    let mut count = 0; let mut i = 0
-    while i < report.warnings.len() { let mut finding = report.warnings.index_get(i)
-        if finding.ack_status == "acked_baseline" { finding.ack_status = "unacked"; finding.ack_reason = "" }
-        if finding.ack_status == "unacked" {
-            for entry in entries { if entry.id == finding.finding_id { finding.ack_status = "acked_baseline"; finding.ack_reason = entry.reason; break } }
-        }
-        if finding.ack_status != "unacked" { count += 1 }; report.warnings.set(i, finding); i += 1
-    }; return count
+fn driver_lint_entry_matches(entry: DriverLintBaselineEntry, finding: DriverLintFinding) -> bool {
+    if entry.ast_subject_key == "" { return entry.id == finding.legacy_id || entry.id == finding.finding_id }
+    return entry.file == finding.relative_file && entry.rule == finding.diagnostic.rule &&
+        entry.symbol == finding.symbol && entry.ast_subject_key == finding.ast_subject_key && entry.ordinal == finding.ordinal
 }
 
-// Only successfully analyzed files participate in pruning. A partial run must
-// preserve confirmations for files it did not inspect, including failed targets.
+fn driver_lint_apply_baseline(report: DriverLintRun, entries: Vec[DriverLintBaselineEntry]) -> i64 {
+    let consumed = HashSet[i64].new(); defer consumed.destroy()
+    let mut count = 0
+    for i in 0..report.warnings.len() {
+        let mut finding = report.warnings.index_get(i)
+        if finding.ack_status == "acked_baseline" { finding.ack_status = "unacked"; finding.ack_reason = "" }
+        for index in 0..entries.len() {
+            let entry = entries.index_get(index)
+            if !consumed.contains(index) && driver_lint_entry_matches(entry, finding) {
+                consumed.insert(index)
+                if finding.ack_status == "unacked" {
+                    finding.ack_status = "acked_baseline"; finding.ack_reason = entry.reason
+                }
+                break
+            }
+        }
+        if finding.ack_status != "unacked" { count += 1 }; report.warnings.set(i, finding)
+    }
+    return count
+}
+
+fn driver_lint_baseline_covered(entry: DriverLintBaselineEntry, analyzed: Vec[String],
+    perf_analyzed: Vec[String], options: DriverLintOptions) -> bool {
+    if !driver_lint_rule_active(entry.rule, options) { return false }
+    let coverage = if driver_lint_perf_rule(entry.rule) { perf_analyzed } else { analyzed }
+    return driver_string_index(coverage, entry.file) >= 0
+}
+
 pub fn driver_lint_prune_baseline(entries: Vec[DriverLintBaselineEntry], warnings: Vec[DriverLintFinding], analyzed: Vec[String]) {
-    driver_lint_prune_active_baseline(entries, warnings, analyzed, analyzed)
+    driver_lint_prune_active_baseline(entries, warnings, analyzed, analyzed, DriverLintOptions { ai_hints: true, perf_hints: true })
 }
 
 fn driver_lint_prune_active_baseline(entries: Vec[DriverLintBaselineEntry], warnings: Vec[DriverLintFinding],
-    analyzed: Vec[String], perf_analyzed: Vec[String]) {
+    analyzed: Vec[String], perf_analyzed: Vec[String], options: DriverLintOptions) {
     let keep = Vec[DriverLintBaselineEntry].new(); defer keep.destroy()
     for entry in entries {
-        let coverage = if driver_lint_perf_rule(entry.rule) { perf_analyzed } else { analyzed }
-        let mut current = driver_string_index(coverage, entry.file) < 0
-        for warning in warnings { if !warning.stale && warning.finding_id == entry.id { current = true } }
+        let mut current = !driver_lint_baseline_covered(entry, analyzed, perf_analyzed, options)
+        for warning in warnings { if !warning.stale && driver_lint_entry_matches(entry, warning) { current = true; break } }
         if current { keep.push(entry) }
     }
     entries.clear(); for entry in keep { entries.push(entry) }
