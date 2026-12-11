@@ -11,6 +11,10 @@ import dir_frame
 import dir_ops
 import rax_cache
 import dwarf5_x86_64
+import pir_ingest
+import stage1.pir.lkp_to_pir.{lkp_to_pir}
+import stage1.pir.pir_model.{PirModule}
+import stage1.pir.kpir_codec.{kpir_decode, kpir_encode}
 import stage1.llvm_kir_parse.{
     LkpBlock, LkpField, LkpFunc, LkpGlobal, LkpInst, LkpLocation, LkpModule,
     LkpOperand, LkpPattern, LkpSignature, lkp_free_module, lkp_parse_kir,
@@ -26,6 +30,9 @@ import stage1.opt.elf64_direct_writer.{
 import std.bytes.{ByteBuffer}
 import std.collections.{HashMap, Vec}
 import std.text.{byte_at, byte_len, byte_slice, starts_with}
+import std.fmt.{fmt_i64}
+import std.io.{eprintln}
+import std.os.{env_get}
 
 pub const DIRECT_X86_64_LINUX: String = "x86_64-unknown-linux-gnu"
 pub const DIRECT_X86_64_WINDOWS: String = "x86_64-pc-windows-msvc"
@@ -1662,21 +1669,8 @@ fn dx_emit_c_main_entry(
     return Ok(void)
 }
 
-pub fn direct_x86_64_object_for_target_with_stats(
-    kir: String,
-    input: String,
-    target: String,
-    out_hits: Option[Vec[i64]],
-) -> Result[ByteBuffer, String] {
-    let abi = try dx_target_abi_for(target)
-    let module = lkp_parse_kir(kir) catch message {
-        return Err("cannot deserialize KIR for direct_x86_64: " + message)
-    }
-    defer lkp_free_module(module)
-    if module.version != 2 {
-        return Err("direct_x86_64 requires KIR 2")
-    }
-
+fn dx_emit_module(module: LkpModule, input: String, abi: DxTargetAbi,
+    out_hits: Option[Vec[i64]]) -> Result[ByteBuffer, String] {
     let vtables_by_pair = HashMap[String, String].new()
     defer vtables_by_pair.destroy()
 
@@ -1991,6 +1985,90 @@ pub fn direct_x86_64_object_for_target_with_stats(
         return Err("cannot encode x86_64 ELF64 object")
     }
     return Ok(obj)
+}
+
+pub fn direct_x86_64_object_from_pir(abi_module: LkpModule, pir: PirModule, input: String,
+    target: String) -> Result[ByteBuffer, String] {
+    let abi = try dx_target_abi_for(target)
+    let module = try dx_pir_ingest(abi_module, pir)
+    defer dx_pir_destroy(module)
+    return dx_emit_module(module, input, abi, None)
+}
+
+fn dx_pir_err(stage: String) -> String { return "direct_x86_64 PIR " + stage + " failed" }
+
+fn dx_pir_roundtrip(pir: PirModule) -> Result[PirModule, String] {
+    let bytes = kpir_encode(pir) catch { return Err(dx_pir_err("encode")) }
+    defer bytes.destroy()
+    return Ok(kpir_decode(bytes) catch { return Err(dx_pir_err("decode")) })
+}
+
+fn dx_try_pir(module: LkpModule, input: String, abi: DxTargetAbi, out_hits: Option[Vec[i64]],
+    mode: String, trace: bool, parse_ns: i64) -> Result[ByteBuffer, String] {
+    let bridge = dx_pir_now()
+    let pir = lkp_to_pir(module, input) catch { return Err(dx_pir_err("bridge")) }
+    let bridge_ns = (dx_pir_now() - bridge)
+    defer pir.destroy()
+
+    let mut wire_ns: i64 = 0
+    let received = if mode == "pir-roundtrip" {
+        let wire = dx_pir_now()
+        let decoded = try dx_pir_roundtrip(pir)
+        wire_ns = (dx_pir_now() - wire)
+        decoded
+    } else { pir }
+    defer { if mode == "pir-roundtrip" { received.destroy() } }
+
+    let ingest = dx_pir_now()
+    let projected = try dx_pir_ingest(module, received)
+    let ingest_ns = (dx_pir_now() - ingest)
+    defer dx_pir_destroy(projected)
+
+    let emit = dx_pir_now()
+    let object = try dx_emit_module(projected, input, abi, out_hits)
+    let emit_ns = (dx_pir_now() - emit)
+    if trace {
+        eprintln("[direct-x86_64] route=" + (if mode == "pir-roundtrip" { mode } else { "pir" }) +
+            " parse_ns=" + fmt_i64(parse_ns) + " bridge_ns=" + fmt_i64(bridge_ns) +
+            " wire_ns=" + fmt_i64(wire_ns) + " ingest_ns=" + fmt_i64(ingest_ns) + " emit_ns=" + fmt_i64(emit_ns))
+    }
+    return Ok(object)
+}
+
+pub fn direct_x86_64_object_for_target_with_stats(
+    kir: String,
+    input: String,
+    target: String,
+    out_hits: Option[Vec[i64]],
+) -> Result[ByteBuffer, String] {
+    let abi = try dx_target_abi_for(target)
+    let mode = env_get("KEEL_DIRECT_X86_64_IR") ?? ""
+    let trace = (env_get("KEEL_DIRECT_X86_64_IR_TIMINGS") ?? "") == "1"
+    let parse = dx_pir_now()
+    let module = lkp_parse_kir(kir) catch message {
+        return Err("cannot deserialize KIR for direct_x86_64: " + message)
+    }
+    let parse_ns = (dx_pir_now() - parse)
+    defer lkp_free_module(module)
+    if module.version != 2 { return Err("direct_x86_64 requires KIR 2") }
+
+    if mode != "lkp" {
+        match dx_try_pir(module, input, abi, out_hits, mode, trace, parse_ns) {
+            Ok(object) => { return Ok(object) },
+            Err(message) => {
+                if mode == "pir" || mode == "pir-roundtrip" { return Err(message) }
+                if trace { eprintln("[direct-x86_64] fallback=" + message) }
+            },
+        }
+    }
+
+    let emit = dx_pir_now()
+    let object = try dx_emit_module(module, input, abi, out_hits)
+    if trace {
+        eprintln("[direct-x86_64] route=lkp parse_ns=" + fmt_i64(parse_ns) +
+            " bridge_ns=0 wire_ns=0 ingest_ns=0 emit_ns=" + fmt_i64((dx_pir_now() - emit)))
+    }
+    return Ok(object)
 }
 
 pub fn direct_x86_64_object_for_target(kir: String, input: String, target: String) -> Result[ByteBuffer, String] {
