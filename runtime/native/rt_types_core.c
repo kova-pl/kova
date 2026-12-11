@@ -61,23 +61,17 @@ KEEL_WASM_ABI bool keel_utf8_validate(const uint8_t* s, size_t len) {
     if (!s && len) return false;
     size_t i = 0;
     while (i < len) {
-        uint8_t c = s[i];
-        if (c <= 0x7F) {
-            i += 1;
-        } else if ((c & 0xE0) == 0xC0) {
-            if (i + 1 >= len || (s[i + 1] & 0xC0) != 0x80 || c < 0xC2) return false;
-            i += 2;
-        } else if ((c & 0xF0) == 0xE0) {
-            if (i + 2 >= len || (s[i + 1] & 0xC0) != 0x80 || (s[i + 2] & 0xC0) != 0x80) return false;
-            if ((c == 0xE0 && s[i + 1] < 0xA0) || (c == 0xED && s[i + 1] >= 0xA0)) return false;
-            i += 3;
-        } else if ((c & 0xF8) == 0xF0) {
-            if (i + 3 >= len || c > 0xF4 || (s[i + 1] & 0xC0) != 0x80 ||
-                (s[i + 2] & 0xC0) != 0x80 || (s[i + 3] & 0xC0) != 0x80) return false;
-            if ((c == 0xF0 && s[i + 1] < 0x90) || (c == 0xF4 && s[i + 1] >= 0x90)) return false;
-            i += 4;
-        } else {
-            return false;
+        uint8_t lead = s[i++];
+        if (lead < 0x80) continue;
+        if (lead < 0xC2 || lead > 0xF4) return false;
+        size_t width = lead < 0xE0 ? 1 : (lead < 0xF0 ? 2 : 3);
+        if (len - i < width) return false;
+        uint8_t first = s[i];
+        if ((lead == 0xE0 && first < 0xA0) || (lead == 0xED && first >= 0xA0) ||
+            (lead == 0xF0 && first < 0x90) || (lead == 0xF4 && first >= 0x90)) return false;
+        size_t end = i + width;
+        while (i < end) {
+            if ((s[i++] & 0xC0) != 0x80) return false;
         }
     }
     return true;

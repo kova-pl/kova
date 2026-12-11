@@ -5,8 +5,8 @@ import argparse
 from pathlib import Path
 
 
-# KOV-1433 adds 98 lines for the single-key TLS PAL, including Darwin TLV teardown.
-DEFAULT_MAX_LINES = 42_867
+# KOV-1433 adds 98 TLS PAL lines and removes 6 lines from UTF-8 validation.
+DEFAULT_MAX_LINES = 42_861
 
 
 def main():
