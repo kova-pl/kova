@@ -1,6 +1,6 @@
 // Build on Linux with cc -std=c11 -I runtime/abi/include tools/debug/kova_inspect.c.
 #define _GNU_SOURCE
-#include "../../runtime/obs/flight_recorder.h"
+#include "../../runtime/native/flight_recorder.h"
 
 #include <inttypes.h>
 #include <stdio.h>

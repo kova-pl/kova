@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Report physical C runtime lines and optionally enforce a CI budget."""
+"""Report physical C/ASM runtime lines and optionally enforce a CI budget."""
 
 import argparse
 from pathlib import Path
@@ -15,17 +15,26 @@ def main():
         parser.error("--max-lines must be non-negative")
 
     root = Path(__file__).resolve().parent.parent
+    # Explicit production roots keep runtime tests out of the ledger. Physical
+    # lines include comments and blanks; a file appears in exactly one group.
     groups = (
-        ("C sources", "runtime/native", {".c"}),
-        ("Private headers and includes", "runtime/native", {".h", ".inc"}),
-        ("Public headers", "runtime/abi/include/keel/runtime", {".h"}),
+        ("Implementation", (("runtime/native", {".c", ".inc", ".S"}),
+                            ("runtime/obs", {".inc"}),
+                            ("runtime/mem", {".c", ".inc", ".S"}),
+                            ("runtime/arch", {".c", ".inc", ".S"}),
+                            ("bootstrap", {".c", ".inc", ".S"}))),
+        ("Private headers", (("runtime/native", {".h"}),
+                             ("runtime/obs", {".h"}))),
+        ("Public ABI headers", (("runtime/abi/include/keel/runtime", {".h"}),)),
     )
     total = 0
-    for label, directory, suffixes in groups:
-        paths = sorted(path for path in (root / directory).rglob("*")
-                       if path.is_file() and path.suffix in suffixes)
+    for label, roots in groups:
+        paths = sorted(path for directory, suffixes in roots
+                       for path in (root / directory).rglob("*")
+                       if path.is_file() and path.suffix in suffixes
+                       and "tests" not in path.relative_to(root).parts)
         if not paths:
-            parser.error(f"no {label.lower()} found in {directory}")
+            parser.error(f"no {label.lower()} found")
         subtotal = 0
         for path in paths:
             with path.open("rb") as source:

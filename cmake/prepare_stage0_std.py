@@ -37,7 +37,16 @@ def main():
     compatible = compatible.replace("import core.atomic.", "import rt.atomic.")
     if args.destination.exists():
         shutil.rmtree(args.destination)
-    shutil.copytree(standard, args.destination / "std")
+    tier0 = args.source / "cmake/std_bootstrap_tier0.txt"
+    for entry in tier0.read_text(encoding="utf-8").splitlines():
+        source = args.source / entry
+        files = source.rglob("*") if source.is_dir() else (source,)
+        for path in files:
+            if path.suffix not in (".kova", ".bmeta", ".comptime"):
+                continue
+            destination = args.destination / path.relative_to(args.source)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, destination)
     (args.destination / "std" / mem).write_text(compatible, encoding="utf-8")
 
     link_source(args.source / "core", args.destination / "core")

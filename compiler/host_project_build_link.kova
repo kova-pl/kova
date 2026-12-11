@@ -811,6 +811,124 @@ pub fn host_std_root() -> String {
     return ""
 }
 
+const STD_SDK_ABI: String = "1"
+
+struct HpbStdSdk {
+    directory: String,
+    packages: String,
+}
+
+struct HpbStdSdkEntry {
+    owner: String,
+    metadata: String,
+    archive: String,
+    exports: String,
+    standalone: bool,
+}
+
+fn hpb_std_sdk_target(target: String, libc: String) -> String {
+    if target != "" { return target }
+    let arch = hpb_arch()
+    let os = hpb_os()
+    if os == "macos" { return (if arch == "aarch64" { "arm64" } else { arch }) + "-apple-darwin" }
+    if os == "windows" { return arch + "-pc-windows-msvc" }
+    if os == "linux" {
+        let probe = if libc == "" { "musl" } else { libc }
+        let abi = if libc == "musl" || host_native_musl_libdir(false, probe) != "" { "musl" } else { "gnu" }
+        return arch + "-unknown-linux-" + abi
+    }
+    return ""
+}
+
+fn host_std_sdk_directory(target: String, libc: String) -> String {
+    if unsafe { keel_env_get("KEEL_STD_SDK_PRECOMPILE") } == "1" { return "" }
+    let triple = hpb_std_sdk_target(target, libc)
+    if !manifest_path_valid(triple, false, false) || !build_text_contains(triple, "-") ||
+        build_text_contains(triple, "/") || build_text_contains(triple, "\\") { return "" }
+    let root = host_std_root()
+    if root == "" { return "" }
+    let directory = host_path_join(root, "cache/" + triple)
+    return if hpb_real(directory) == directory &&
+        hpb_is_file(host_path_join(directory, "packages.json")) { directory } else { "" }
+}
+
+fn host_std_sdk_open(directory: String) -> Option[HpbStdSdk] {
+    if directory == "" { return None }
+    let text = hpb_read(host_path_join(directory, "packages.json"), HPB_FILE_LIMIT) catch { return None }
+    if build_json_raw(text, "abi") != STD_SDK_ABI ||
+        build_json_text(text, "target") != host_path_basename(directory) ||
+        build_json_text(text, "compiler") != "kova " + stage1_version() + " (stage1 self-hosted)" { return None }
+    return Some(HpbStdSdk { directory: directory, packages: build_json_raw(text, "packages") })
+}
+
+fn hpb_std_sdk_file(sdk: HpbStdSdk, row: String, key: String) -> String {
+    let relative = build_json_text(row, key)
+    if !manifest_path_valid(relative, false, false) { return "" }
+    let path = hpb_real(host_path_join(sdk.directory, relative))
+    return if path != "" && fetch_within(sdk.directory, path) &&
+        !build_text_contains(path, "\n") && hpb_is_file(path) { path } else { "" }
+}
+
+fn hpb_std_sdk_inputs_match(inputs: String) -> bool {
+    let std_root = host_std_root()
+    let distribution = host_source_root()
+    let cursor = BuildJsonCursor.create(inputs)
+    defer cursor.close()
+    cursor.expect_object_start() catch { return false }
+    let mut count = 0
+    while true {
+        let next = cursor.next_object_field() catch { return false }
+        let Some(relative) = next else { break }
+        if !manifest_path_valid(relative, false, false) { return false }
+        let path = if build_text_starts(relative, "std/") {
+            host_path_join(std_root, build_text_slice(relative, 4, relative.len))
+        } else { host_path_join(distribution, relative) }
+        let digest = cursor.read_string() catch { return false }
+        let contents = hpb_read(path, HPB_FILE_LIMIT) catch { return false }
+        if host_content_sha256(contents) != digest { return false }
+        count += 1
+    }
+    return count > 0
+}
+
+fn host_std_sdk_entry(sdk: HpbStdSdk, name: String, source: String) -> Option[HpbStdSdkEntry] {
+    let row = build_json_raw(sdk.packages, name)
+    let exports = build_json_raw(row, "exports")
+    if exports == "" || exports == "{}" { return None }
+    let metadata = hpb_std_sdk_file(sdk, row, "bmeta")
+    let archive = hpb_std_sdk_file(sdk, row, "archive")
+    if !build_text_ends(metadata, ".bmeta") ||
+        (!build_text_ends(archive, ".a") && !build_text_ends(archive, ".lib")) { return None }
+    let document = hpb_read(metadata, HPB_FILE_LIMIT) catch { return None }
+    if build_json_raw(document, "version") != "1" ||
+        build_json_text(document, "fingerprint") == "" ||
+        host_content_sha256(document) != build_json_text(row, "metadata_sha256") { return None }
+    let owner = build_json_text(build_json_raw(document, "summary"), "package")
+    if !build_text_starts(owner, "std.") { return None }
+    let standalone = build_json_flag(row, "standalone") && owner == name
+    if source == "" {
+        if !standalone { return None }
+    } else {
+        let relative = build_json_text(row, "source")
+        if !manifest_path_valid(relative, false, false) || source != hpb_real(host_path_join(host_std_root(), relative)) { return None }
+        if !hpb_std_sdk_inputs_match(build_json_raw(row, "inputs")) { return None }
+    }
+    return Some(HpbStdSdkEntry { owner: owner, metadata: metadata, archive: archive,
+        exports: exports, standalone: standalone })
+}
+
+fn host_std_sdk_archives(project: i64, directory: String) -> Vec[String] {
+    let archives = Vec[String].new()
+    let handle = hpb_active(project)
+    if directory == "" || handle == 0 { return archives }
+    for path in hpb_get(handle).loaded {
+        if fetch_within(directory, path) && (build_text_ends(path, ".a") || build_text_ends(path, ".lib")) {
+            hpb_unique(archives, path)
+        }
+    }
+    return archives
+}
+
 fn hpb_source_key(path: String) -> String {
     if path == "" { return "" }
     return hpb_weak_path(hpb_absolute(hpb_real("."), path))
@@ -1095,25 +1213,30 @@ fn hpb_status(result: Result[void, String]) -> i64 {
 }
 
 fn hpb_set_link(project: HpbProject, entry: HpbEntry, target: String, testing: bool,
-    libraries: String, cache: String, archive: bool, shared: bool, prelink: bool) -> Result[void, String] {
+    libraries: String, cache: String, archive: bool, shared: bool, prelink: bool,
+    std_archives: Vec[String]) -> Result[void, String] {
     project.link_args.clear()
     let mut link = hpb_new_link()
     link.prelink = prelink && hpb_os() == "linux" && unsafe { keel_env_get("KOVA_COMPILER_DEV") } == "fast"
     link.musl_libdir = host_native_musl_libdir(shared, project.libc_mode)
     defer hpb_link_destroy(link)
     try hpb_prepare(project, entry, target, testing, try hpb_cache(project, cache), link)
+    for path in std_archives { hpb_unique(link.objects, path) }
     project.link_args.push(try hpb_link_text(link, libraries, archive))
     return Ok(void)
 }
 
 pub fn host_prepare_native_link(project: i64, index: i64, target: String, testing: i64,
-    libraries: String, cache: String, archive: i64, shared: bool, prelink: bool) -> i64 {
+    libraries: String, cache: String, archive: i64, shared: bool, prelink: bool,
+    std_sdk: String) -> i64 {
     let selected = hpb_target(project, index)
     if selected.project == 0 { return hpb_status(Err("invalid project input")) }
     let p = hpb_get(selected.project)
     hpb_get(project).active.set(0, if selected.project == project { 0 } else { selected.project })
+    let std_archives = host_std_sdk_archives(project, std_sdk)
+    defer std_archives.destroy()
     return hpb_status(hpb_set_link(p, p.inputs.index_get(selected.index), target, testing != 0,
-        libraries, cache, archive != 0, shared, prelink))
+        libraries, cache, archive != 0, shared, prelink, std_archives))
 }
 
 pub fn host_native_link_args(project: i64) -> String {
