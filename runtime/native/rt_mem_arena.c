@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #endif
 #include "rt_mem_internal.h"
+#include "rt_mem_handle.h"
 
 static KEEL_RT_ATOMIC(uint64_t) last_resource_incarnation;
 
@@ -1316,7 +1317,7 @@ void keel_stage_mem_trace(const char* phase) {
     int64_t used = 0, allocations = 0;
     uint64_t chunks = 0;
     arena_mgr_t* mgr = keel_mem_current();
-    if (mgr) {
+    if (mgr && !keel_mem_handle_is_custom(mgr)) {
         arena_lease_t* lease = &mgr->lease;
         enum arena_state state = admit_manager(mgr);
         if (state == ARENA_PRIVATE_BUSY || state == ARENA_SHARED_BUSY) {
