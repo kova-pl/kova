@@ -10,7 +10,7 @@ import kinds
 import hir_frontend
 import hir_facts.fact_wire
 import target_layout
-import stage1.hir_facts.fact_contract.{HirFunctionFacts, HirValueFacts, PrefixCleanupQuiescenceFact}
+import stage1.hir_facts.fact_contract.{HirFunctionFacts, HirValueFacts, PrefixCleanupQuiescenceFact, StableLocalIdentity}
 import std.collections.{HashMap, HashSet, Vec}
 import std.mem.{ArenaMgr}
 
@@ -111,14 +111,13 @@ fn bmeta_fact_boolean(value: Option[bool]) -> String {
     return if let Some(flag) = value { bmeta_bool(flag) } else { "null" }
 }
 
-fn bmeta_fact_value(value: HirValueFacts, parameter: bool) -> String {
+fn bmeta_fact_value(value: HirValueFacts) -> String {
     let layout = value.layout
     let witnesses = flag(layout.in_bounds) | (flag(layout.aligned) << 1) |
         (flag(layout.bit_valid) << 2) | (flag(layout.frozen_backing) << 3)
     let prefix = value.lifecycle.initialized_prefix
-    // Only ABI parameter roots can appear in exported place facts. A
-    // positive fixed-array extent proves the full half-open range.
-    let extent: Option[i64] = if parameter && (prefix ?? 0) > 0 { prefix } else { None }
+    // The wire representation contains whole ABI parameter roots only.
+    let extent: Option[i64] = if let Some(interval) = value.interval { Some(interval.hi) } else { None }
     return "[" + i64_text(value.capabilities.known) + "," + i64_text(value.capabilities.flags) + "," +
         i64_text(bmeta_fact_storage_tag(value.storage)) + "," + i64_text(bmeta_fact_access_tag(value.modality.access)) +
         "," + i64_text(bmeta_fact_keepalive_tag(value.modality.keepalive)) + "," + bmeta_fact_number(extent) +
@@ -135,8 +134,7 @@ fn bmeta_fact_function(value: HirFunctionFacts) -> String {
         "," + bmeta_fact_number(value.cleanup.cleanup_edges) + "," + bmeta_fact_boolean(value.cleanup.cancel_quiescent) + "]"
 }
 
-fn bmeta_fact_insert(rows: i64, kind: String, record: String, values: String, function: HirFunctionFacts) {
-    let key = bmeta_fact_decl_key(record, kind) catch { return }
+fn bmeta_fact_insert(rows: i64, kind: String, key: String, values: String, function: HirFunctionFacts) {
     if key == "" { return }
     let start = kind.len() + 1
     let end = key.len() - 65
@@ -868,7 +866,8 @@ fn bmeta_collect_type(st: CompilerState, owner: i64, entry: i64, parameters: i64
     }
     if let Some(cache) = fact_cache {
         let value = bmeta_value_facts(st, cache, ty)
-        bmeta_fact_insert(fact_rows, "type", record, bmeta_fact_value(value, false), HirFunctionFacts {})
+        let key = bmeta_fact_decl_key(record, "type") catch { "" }
+        bmeta_fact_insert(fact_rows, "type", key, bmeta_fact_value(value), HirFunctionFacts {})
     }
 }
 
@@ -910,8 +909,9 @@ fn bmeta_collect_function(st: CompilerState, owner: i64, functions: i64, methods
     }
     bmeta_insert(exports, record)
     if let Some(cache) = fact_cache {
+        let key = bmeta_fact_decl_key(record, "fn") catch { "" }
         let values = svec_new()
-        let _result = svec_push(values, bmeta_fact_value(bmeta_value_facts(st, cache, ivec_get(signature, 6)), false))
+        let _result = svec_push(values, bmeta_fact_value(bmeta_value_facts(st, cache, ivec_get(signature, 6))))
         let params = ivec_get(signature, 0)
         let mut scoped = 0
         for param in 0..ivec_len(params) {
@@ -921,13 +921,21 @@ fn bmeta_collect_function(st: CompilerState, owner: i64, functions: i64, methods
             if (scoped_mut_cb_mask(st, ty) | syntax) != 0 {
                 scoped = if param >= 63 || scoped < 0 { -1 } else { scoped | (1 << param) }
             }
-            let _arg = svec_push(values, bmeta_fact_value(bmeta_value_facts(st, cache, ty), true))
+            let mut value = bmeta_value_facts(st, cache, ty)
+            if aggregate_kind(st, ty) == AGG_ARRAY && key != "" {
+                let local = StableLocalIdentity {
+                    owner_item_key: package_name(st, pos) + "/" + key, scope_ordinal: 0,
+                    decl_ordinal: builtin.truncate[u32](param), debug_name: "",
+                }
+                value.interval = hir_query_parameter_interval(cache.types.table, frontend_hir_type(st, cache.types, ty), local)
+            }
+            let _arg = svec_push(values, bmeta_fact_value(value))
         }
         let effects = hir_query_decl_effect_cost(effect_mask(flags), scoped)
         let node = if id >= 0 { ivec_get(st.fn_effect_nodes, id) } else { 0 }
-        let edges = if node > 0 { st.effect_nodes.index_get(node - 1).cleanup_edges } else { None }
+        let edges: Option[i64] = if node > 0 { st.effect_nodes.index_get(node - 1).cleanup_edges } else { None }
         let facts = HirFunctionFacts { effects: effects, cleanup: PrefixCleanupQuiescenceFact { cleanup_edges: edges } }
-        bmeta_fact_insert(fact_rows, "fn", record, bmeta_join(values, ","), facts)
+        bmeta_fact_insert(fact_rows, "fn", key, bmeta_join(values, ","), facts)
     }
     let types = ivec_get(signature, 0)
     let mut i = 0

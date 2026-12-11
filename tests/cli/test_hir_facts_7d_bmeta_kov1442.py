@@ -222,6 +222,96 @@ pub fn dead_cleanup() -> Result[i64, i64] {
             "dead_cleanup": [0, None],
         })
 
+    def test_source_lowering_uses_storage_frame_and_partition_facts(self):
+        source = self.write("lowering.kova", """\
+package lowering
+import std.collections.{split_at_mut}
+import std.sys.verified_frame.{ValidatedFrame}
+
+struct Large { a: i64, b: i64, c: i64 }
+fn large(value: i64) -> Large { return Large { a: value, b: 2, c: 3 } }
+
+pub fn verified(frame: ValidatedFrame, base: i64) -> i64 {
+    return frame.read_element_verified[i64](base, 0, 0) catch _ { 0 }
+}
+
+fn main() -> i64 {
+    let original = large(5)
+    let moved = original
+    let mut values: []mut i64 = [1, 2, 3, 4]
+    if let Some(parts) = split_at_mut[i64](values, 2) {
+        let (left, right) = parts
+        left[1] = moved.a
+        right[0] = moved.c
+    }
+    assert_eq(values[1], 5)
+    assert_eq(values[2], 3)
+    return 0
+}
+""")
+        ir = self.run_kova("build", source, "--opt=2", "--emit-llvm", "-o", self.root / "lowering").stdout
+        self.assertRegex(ir, r"sret\(")
+        self.assertIn("!invariant.load", ir)
+        self.run_kova("run", source, "--opt=2")
+
+    def test_source_loops_only_request_vectorization_for_disjoint_accesses(self):
+        source = self.write("loops.kova", """\
+pub fn read_pair(values: [4]i64) {
+    for _i in 0..4 {
+        let _a = values[0]
+        let _b = values[1]
+    }
+}
+
+pub fn read_overlap(values: [4]i64) {
+    for _i in 0..4 {
+        let _a = values[0]
+        let _b = values[0]
+    }
+}
+""")
+        kir = self.root / "loops.kir"
+        self.run_kova("check", source, f"--emit-kir={kir}")
+        # Inspect the production lowering before LLVM eliminates unused reads.
+        inspect = self.write("inspect.kova", """\
+import stage1.llvm_ir_lower.{LilLowerOptions, LilTarget, lil_lower_module_to_ll}
+fn main() -> i64 {
+    let target = LilTarget { kind: 1, triple: "arm64-apple-macosx13.0.0",
+        data_layout: "e-m:o-i64:64-i128:128-n32:64-S128-Fn32" }
+    let options = LilLowerOptions {
+        target: target, entry: false, line_tables: false, optimized: true, split_dwarf_name: "",
+    }
+    let lowered = lil_lower_module_to_ll(KIR_TEXT, options)
+    assert_msg(lowered.diagnostic == "", lowered.diagnostic)
+    println(lowered.ll)
+    return 0
+}
+""".replace("KIR_TEXT", json.dumps(kir.read_text(encoding="utf-8"), ensure_ascii=False)))
+        ir = self.run_kova("run", inspect).stdout
+        loops = dict(re.findall(r'define[^\n]*@"?keel_fn_(read_pair|read_overlap)"?\([^\n]*\{\n(.*?)\n}', ir, re.S))
+        self.assertEqual(set(loops), {"read_pair", "read_overlap"})
+        self.assertIn("!llvm.loop", loops["read_pair"])
+        self.assertNotIn("!llvm.loop", loops["read_overlap"])
+
+    def test_entity_callback_arbitration_in_source(self):
+        source = """\
+import std.collections.entity_store.{EntityStore}
+fn wait() -> i64 { return select { tick_ns(0) => 0 } }
+fn main() -> i64 {
+    let mut store = EntityStore[i64].create(1)
+    let id = store.insert(4)
+    let result = store.modify(id, CALLBACK) catch _ { 0 }
+    store.destroy()
+    return 0
+}
+"""
+        self.run_kova("check", self.write("allowed.kova", source.replace("CALLBACK", "|value| value + 1")))
+        for callback in ("|value| wait()", "|value| { let escaped = || value; return escaped() }"):
+            with self.subTest(callback=callback):
+                result = self.run_kova("check", self.write("rejected.kova", source.replace("CALLBACK", callback)),
+                                       "--format=json", status=1)
+                self.assertIn("E0943", {item["code"] for item in json.loads(result.stdout)["diagnostics"]})
+
     def test_truth_tables_use_compiler_contract(self):
         self.run_kova("run", self.write("arbitration.kova", ARBITRATION))
 

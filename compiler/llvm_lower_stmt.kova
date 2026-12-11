@@ -2,6 +2,10 @@
 package kova_stage1
 
 import runtime_abi
+import stage1.hir_facts.fact_contract.{
+    CanonicalPlaceIntervalFact, FnEffectCostFact, LayoutWitnessFact, StableLocalIdentity,
+    fact_storage_reuse, fact_vectorize,
+}
 import std.collections.{Vec}
 import std.text.{parse_i64}
 
@@ -70,7 +74,8 @@ fn lil_try_dps_or_last_use_let(b: LilBody, at: i64, next: i64, stop: i64, name: 
     if rhs_head == "call" {
         let callee = try lil_word(m, rhs, 0)
         if let Some(f) = m.symbols.get(callee) {
-            if f.dps_sret && f.ty == ty {
+            // The new destination has no active loans and cannot alias an input.
+            if f.dps_sret && f.ty == ty && fact_storage_reuse(Some(0), Some(false)) {
                 let slot = try lil_alloca(b, ty)
                 let _void = try lil_direct_call_into(b, rhs, false, slot.ptr)
                 if !lil_dead(b) {
@@ -87,7 +92,7 @@ fn lil_try_dps_or_last_use_let(b: LilBody, at: i64, next: i64, stop: i64, name: 
         if layout.size > 16 && src_name != name &&
            !lil_local_mentioned_between(m, next, b.function_end, src_name) &&
            !lil_loop_writes(m, next, b.function_end, name, -1) &&
-           !lil_loop_address_taken(b, src_name) {
+           fact_storage_reuse(if lil_loop_address_taken(b, src_name) { None } else { Some(0) }, Some(true)) {
             if let Ok(src_place) = lil_local(b, src_name) {
                 if src_place.ty == ty {
                     b.locals.push(LilBinding { name: name, ty: ty, slot: src_place.ptr })
@@ -533,7 +538,7 @@ fn lil_for(b: LilBody, at: i64, stop: i64, inline: bool, lets: i64) -> Result[i6
         current
     }
     try lil_store(b, counter, lil_value(b, "i64", "add nsw i64 " + current.ir + ", 1"))
-    if proof.is_some() && m.options.optimized && lil_loop_vectorize_safe(m, first, end) {
+    if proof.is_some() && m.options.optimized && lil_loop_vectorize_safe(b, first, end) {
         let vec_prop = "!" + i64_text(lil_fresh(m))
         let loop_id = "!" + i64_text(lil_fresh(m))
         lil_line(m.metadata, vec_prop + " = !{!\"llvm.loop.vectorize.enable\", i1 true}")
@@ -546,18 +551,45 @@ fn lil_for(b: LilBody, at: i64, stop: i64, inline: bool, lets: i64) -> Result[i6
     return Ok(next)
 }
 
-fn lil_loop_vectorize_safe(m: LilLowerer, first: i64, end: i64) -> bool {
-    if end <= first { return false }
+// Start with a small proof-producing subset. Each body operation must be
+// trap-free and allocation-free, and both reads must use the same unaliased
+// fixed array. Other loops keep LLVM's default vectorization policy.
+fn lil_loop_vectorize_safe(b: LilBody, first: i64, end: i64) -> bool {
+    let m = b.module
+    let mut root_name = ""
+    let mut left: Option[CanonicalPlaceIntervalFact] = None
+    let mut right: Option[CanonicalPlaceIntervalFact] = None
     for cursor in first..end {
         if !m.nodes.index_get(cursor).form { continue }
         let h = lil_head(m, cursor)
-        if h == "call" || h == "dyn_call" || h == "dyn_call_nosuspend" || h == "DEFER" || h == "defer" ||
-           h == "WITH_MEM" || h == "WITH_CTX" || h == "SPAWN_CLOSURE" ||
-           h == "SCOPE_SPAWN_CLOSURE" || h == "RET" || h == "ret" ||
-           h == "BREAK" || h == "break" || h == "try" || h == "catch" {
-            return false
+        if h == "LET" || h == "let" || h == "var" || h == "int" || h == "scalar" { continue }
+        if h != "ARRAY_GET" || right.is_some() { return false }
+        let name = lil_var_name(m, lil_arg(m, cursor, 0))
+        if name == "" || (root_name != "" && root_name != name) ||
+            lil_loop_address_taken(b, name) || lil_loop_writes(m, first, end, name, -1) { return false }
+        root_name = name
+        let array = lil_local(b, name) catch { return false }
+        let extent = lil_array_info(m, array.ty) catch { return false }
+        let element = lil_type_key(lil_type_arg(m, extent.align, 4) catch { return false })
+        if element != "i64" || !m.stack_slots.contains(array.ptr) { return false }
+        let layout = lil_layout(m, array.ty, 0) catch { return false }
+        let alignment = if array.alignment > 1 { array.alignment } else { layout.align }
+        if alignment < 8 { return false }
+        let index = lil_literal_i64(m, lil_arg(m, cursor, 1)) ?? { return false }
+        if index < 0 || index >= extent.size { return false }
+        let interval = CanonicalPlaceIntervalFact {
+            root: StableLocalIdentity {
+                owner_item_key: name, scope_ordinal: 0, decl_ordinal: 0, debug_name: name,
+            },
+            field_path: "", lo: index, hi: index + 1,
         }
+        if left.is_none() { left = Some(interval) } else { right = Some(interval) }
     }
+    let lhs = left ?? { return false }
+    let rhs = right ?? { return false }
+    let layout = LayoutWitnessFact { in_bounds: true, aligned: true, bit_valid: true, frozen_backing: true }
+    let effects = FnEffectCostFact { allocation_upper_bound: Some(0), trap_free: true }
+    fact_vectorize(layout, lhs, rhs, effects) catch { return false }
     return true
 }
 

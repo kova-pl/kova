@@ -31,6 +31,7 @@ import native_evidence
 import native_isolate
 import native_select
 import native_spawn
+import stage1.hir_facts.fact_contract.{fact_entity_bind_escape, fact_entity_lease}
 import native_channel
 import const_generics
 import dyn_traits
@@ -1660,7 +1661,8 @@ fn resolved_scoped_call_effects(st: CompilerState, id: i64, effects: i64, operan
 fn check_scoped_suspend(st: CompilerState, pos: i64, name: String, effects: i64) {
     if has_decl_flag(effects, 1) && !is_suspend_primitive(name) { return }
     flow_note_cleanup_gap(st, pos)
-    if has_decl_flag(read_state_cell(st.current_fn_flags), SCOPED_MUT_BODY_FLAG) {
+    let active = has_decl_flag(read_state_cell(st.current_fn_flags), SCOPED_MUT_BODY_FLAG)
+    fact_entity_lease(Some(active), false, true) catch {
         report_error_at(st, pos, "E0943", "scoped mutable callback may suspend at `" + name +
             "`. Move the operation outside the callback or call a `@no_suspend` function.")
     }
@@ -1669,10 +1671,11 @@ fn check_scoped_suspend(st: CompilerState, pos: i64, name: String, effects: i64)
 fn check_scoped_capture(st: CompilerState, pos: i64, binding: i64) {
     let base = read_state_cell(st.closure_base)
     if read_state_cell(st.closure_captures) == 0 || binding >= base { return }
-    if scoped_mut_cb_mask(st, var_type(st, binding)) != 0 ||
+    let escapes = scoped_mut_cb_mask(st, var_type(st, binding)) != 0 ||
         str_starts_with(svec_get(st.var_cleanup_places, binding), "$scoped_mut.") ||
         (ivec_get(st.var_managers, binding) != 0 && type_reaches(st, var_type(st, binding), 3, 0) &&
-            has_scoped_mut_binding(st, base)) {
+            has_scoped_mut_binding(st, base))
+    fact_entity_bind_escape(escapes) catch {
         report_error_at(st, pos, "E0943", "closure captures a scoped mutable borrow. Use the borrow inside its callback.")
     }
 }
@@ -1687,8 +1690,9 @@ fn has_scoped_mut_binding(st: CompilerState, limit: i64) -> bool {
 }
 
 fn check_scoped_borrow_transfer(st: CompilerState, pos: i64, ty: i64, value: String) {
-    if has_decl_flag(read_state_cell(st.current_fn_flags), SCOPED_MUT_BODY_FLAG) &&
-        type_reaches(st, ty, 3, 0) && placement_origin(st, ty, value) != 0 {
+    let escapes = has_decl_flag(read_state_cell(st.current_fn_flags), SCOPED_MUT_BODY_FLAG) &&
+        type_reaches(st, ty, 3, 0) && placement_origin(st, ty, value) != 0
+    fact_entity_bind_escape(escapes) catch {
         report_error_at(st, pos, "E0943", "scoped mutable borrow may escape through this value. Pass an owned value instead.")
     }
 }
