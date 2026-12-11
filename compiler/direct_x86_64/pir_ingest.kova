@@ -22,6 +22,7 @@ import stage1.pir.pir_validate.{pir_validate}
 import std.bytes.{Bytes}
 import std.collections.{HashMap, Vec}
 import std.encoding.{ByteString}
+import std.internal.rt.{keel_buf_free}
 
 struct DxPirReader {
     pools: PirPools,
@@ -46,6 +47,20 @@ fn dxpi_content_text(pools: PirPools, start: i64, len: i64) -> Result[String, St
 
 fn dxpi_text(reader: DxPirReader, op: PirOperand, skip: i64) -> Result[String, String] {
     return dxpi_content_text(reader.pools, dxpi_index(op.lo) + skip, dxpi_index(op.hi) - skip)
+}
+
+fn dxpi_string_literal(reader: DxPirReader, literal: PirOperand) -> Result[String, String] {
+    let buffer = buf_new()
+    if buffer == 0 { return Err("cannot allocate direct_x86_64 PIR string literal") }
+    defer { unsafe { keel_buf_free(buffer) } }
+    let start = dxpi_index(literal.lo)
+    for i in 0..dxpi_index(literal.hi) {
+        let byte = reader.content.at(start + i) ?? 0
+        if unsafe { keel_buf_push_byte_r(buffer, builtin.to[i64](byte)) } < 0 {
+            return Err("cannot allocate direct_x86_64 PIR string literal")
+        }
+    }
+    return Ok(unsafe { ptr_load[String](keel_buf_take_text_value(buffer), 0) })
 }
 
 fn dxpi_type_index(reader: DxPirReader, id: u32) -> Result[i64, String] {
@@ -201,7 +216,7 @@ fn dxpi_read_const(reader: DxPirReader, row: PirInst, mut node: LkpInst) -> Resu
     let kind = reader.module.types.index_get(node.type_id).kind
     if kind == "String" {
         node.opcode = "str"
-        node.operands.push(LkpOperand { kind: "string", text: try dxpi_text(reader, literal, 0) })
+        node.operands.push(LkpOperand { kind: "string", text: try dxpi_string_literal(reader, literal) })
     } else {
         if literal.hi == 0 || literal.hi > 8 { return Err(dxpi_invalid()) }
         let bits = dxpi_word(reader, literal, 0, dxpi_index(literal.hi))

@@ -323,6 +323,18 @@ class DirectPirDifferential(CompilerTest):
         self.assertEqual((self.directory / "roundtrip.o").read_bytes(), legacy.read_bytes())
         self.check_object(pir, LINUX, subprograms=True)
 
+    def test_embedded_nul_literal_matches_legacy_bytes_and_length(self):
+        source = self.directory / "slice.kir"
+        source.write_text(KIR.replace("abcdefghijklmnopqrstuvwx", r"before\0middle\0after"))
+        self.addCleanup(source.write_text, KIR)
+        legacy = self.direct("lkp").read_bytes()
+        pir = self.direct("pir").read_bytes()
+        self.assertEqual(pir, legacy)
+        literal = b"before\0middle\0after"
+        self.assertIn(literal + b"\0", pir)
+        # movabs into rax of the String ABI's flags and byte length.
+        self.assertIn(b"\x48\xb8" + struct.pack("<II", len(literal), 0x40000000), pir)
+
     def test_llvm_elf_and_macho_reference_structure(self):
         for target in (LINUX, MACOS):
             with self.subTest(target=target):
