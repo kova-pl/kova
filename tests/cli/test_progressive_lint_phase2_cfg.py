@@ -459,6 +459,23 @@ fn assertion_test() { builtin.assert(true) }
                 }
                 return total
             }
+            pub fn slices() -> i64 {
+                let mut total = 0
+                for i in 0..2 {
+                    let items = [i, i + 1]
+                    total += items[0]
+                }
+                return total
+            }
+            pub fn empty_and_fixed() -> i64 {
+                let mut total = 0
+                for i in 0..2 {
+                    let empty = []
+                    let fixed: [2]i64 = [i, i + 1]
+                    total += empty.len() + fixed[0]
+                }
+                return total
+            }
             @io
             pub fn managed() -> i64 {
                 let arena = ArenaMgr.create(4096)
@@ -467,13 +484,14 @@ fn assertion_test() { builtin.assert(true) }
                 with (mem: arena) {
                     for i in 0..2 {
                         let item = new Node { id: i }
-                        total += item.id
+                        let items = [i, i + 1]
+                        total += item.id + items[0]
                     }
                 }
                 return total
             }
         """)
-        self.findings(self.lint(path), "W1201", "unmanaged")
+        self.findings(self.lint(path), "W1201", "unmanaged", "slices")
 
     def test_large_copy_uses_exact_layout_and_honors_explicit_budget(self):
         # The copy budget annotation is available in bundled sources.
@@ -493,13 +511,17 @@ fn assertion_test() { builtin.assert(true) }
             fn budgeted(value: CacheLine) -> i64 { return value.words[0] }
             @max_copy_bytes(32)
             fn over_budget(value: CacheLine) -> i64 { return value.words[0] }
+            @max_copy_bytes(32)
+            fn smaller_budget(value: Below) -> i64 { return value.words[0] }
         """)
         path = fixture.rename(sdk / "core" / fixture.name)
         env = dict(os.environ, KEEL_INSTALLED_ROOT=str(ROOT))
-        report = json.loads(self.invoke(path, compiler=compiler, env=env))
-        self.assertEqual(report["errors"], [])
-        copies = self.findings(report, "W1207", "boundary", "over_budget")
-        self.assertTrue(all("64 bytes" in item["message"] for item in copies))
+        for options in ((), ("--perf-hints",)):
+            report = json.loads(self.invoke(path, *options, compiler=compiler, env=env))
+            self.assertEqual(report["errors"], [])
+            copies = self.findings(report, "W1207", "boundary", "over_budget", "smaller_budget")
+            self.assertCountEqual([item["message"].split(" copies ")[1].split(" by value")[0] for item in copies],
+                                  ["64 bytes", "64 bytes", "56 bytes"])
 
         bundled = sdk / "std" / fixture.name
         bundled.write_text("package std.copy_policy\n\n" + path.read_text() + textwrap.dedent("""
@@ -510,7 +532,7 @@ fn assertion_test() { builtin.assert(true) }
         """))
         report = json.loads(self.invoke(bundled, compiler=compiler, env=env))
         self.assertEqual(report["errors"], [])
-        self.findings(report, "W1207", "hot", "over_budget")
+        self.findings(report, "W1207", "hot", "over_budget", "smaller_budget")
 
     def test_quadratic_string_concat_requires_a_loop_carried_accumulator(self):
         path = self.source("""
@@ -529,9 +551,42 @@ fn assertion_test() { builtin.assert(true) }
                 for _index in 0..4 { text = piece + "!" }
                 return text
             }
+            pub fn reset_before() -> String {
+                let mut text = ""
+                for _index in 0..4 {
+                    text = ""
+                    text += "x"
+                }
+                return text
+            }
+            pub fn reset_on_back_edge() -> String {
+                let mut text = ""
+                for index in 0..4 {
+                    text += "x"
+                    if index == 3 { break }
+                    text = ""
+                }
+                return text
+            }
+            pub fn no_back_edge(flag: bool) -> String {
+                let mut text = ""
+                while flag {
+                    text += "x"
+                    break
+                }
+                return text
+            }
+            pub fn conditional_reset(reset: bool) -> String {
+                let mut text = ""
+                for _index in 0..4 {
+                    if reset { text = "" }
+                    text += "x"
+                }
+                return text
+            }
         """)
-        concat, = self.findings(self.lint(path), "W1213", "quadratic")
-        self.assertIn("Buf", concat["message"])
+        findings = self.findings(self.lint(path), "W1213", "quadratic", "conditional_reset")
+        self.assertTrue(all("Buf" in item["message"] for item in findings))
 
     def test_agent_pages_stay_within_byte_budget_for_phase_two_findings(self):
         path = self.source("".join(

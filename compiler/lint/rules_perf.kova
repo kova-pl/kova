@@ -3,6 +3,8 @@ package kova_stage1
 import state
 import runtime_abi
 import driver_tool_inputs
+import hir_cfg
+import stage1.pir.pir_bytes.{pir_read_word}
 import stage1.pir.pir_model.{PIR_NONE, PIR_VALUE, PirModule, PirPod, PirReadPools, PirInst}
 import stage1.pir.pir_grammar.{PIR_CALL, PIR_RETURN}
 import stage1.pir.pir_verify_scc.{pir_symbol}
@@ -89,6 +91,14 @@ fn pir_lint_allocations(st: CompilerState, output: Vec[DriverToolDiagnostic], pi
         for index in first..(first + builtin.to[i64](pod.insts_len)) {
             let inst = pool.insts.index_get(index)
             if lint_pir_callee(pool, inst) != site.callee { continue }
+            if site.callee == "SLICE_LITERAL" {
+                // Structured calls store the operand count after the callee.
+                // The first operand is the slice type, followed by its items.
+                let count = pool.extra_u32_pool.index_get(builtin.to[i64](inst.op0) + 1)
+                let offset = builtin.to[i64](pool.operands.index_get(builtin.to[i64](count)).lo)
+                let bytes = pool.content.slice(offset, offset + 8) catch { continue }
+                if pir_read_word(bytes, 0, 8) <= 1 { continue }
+            }
             if inst.span_id != PIR_NONE {
                 let span = pool.spans.index_get(builtin.to[i64](pod.spans_start) + builtin.to[i64](inst.span_id))
                 let line = builtin.to[i64](span.line)
@@ -105,18 +115,70 @@ fn pir_lint_allocations(st: CompilerState, output: Vec[DriverToolDiagnostic], pi
 }
 
 fn lint_string_update(st: CompilerState, pos: i64, id: i64, ty: i64, op: i64, rhs_pos: i64, rhs: String) {
-    if ty != 1 || !lint_source_rule(st, pos) || id < 0 || read_state_cell(st.loop_depth) == 0 { return }
+    if ty != 1 || id < 0 || !lint_flow_active(st) || !lint_source_rule(st, pos) { return }
     let graph = read_state_cell(st.move_flow)
     let loop = ivec_get(graph, 4)
-    if graph == 0 || loop == 0 || id >= ivec_get(loop, 3) { return }
+    let binding = ivec_get(st.var_positions, id)
     let appended = op == 18 && rhs != "(str \"\")"
     let root_token = token_text(st, rhs_pos)
     let spelling = token_text(st, rhs_pos + 1)
     let concat = op == 61 && root_token == token_text(st, pos) && lookup_var(st, root_token) == id &&
         (spelling == "+" || spelling == "++") &&
-        (str_starts_with(rhs, "(bin ++ ") || str_starts_with(rhs, "(ifexpr str ")) &&
-        !(ivec_get(st.tok_kinds, rhs_pos + 2) == 3 && token_text(st, rhs_pos + 2) == "" && cur_pos(st) == rhs_pos + 3)
-    if appended || concat {
-        hir_lint_report(st, "W1213", "repeated string concatenation copies the accumulated prefix; append to a Buf instead", pos)
+        (str_starts_with(rhs, "(bin ++ ") || str_starts_with(rhs, "(ifexpr str "))
+    let empty = ivec_get(st.tok_kinds, rhs_pos + 2) == 3 && token_text(st, rhs_pos + 2) == "" &&
+        cur_pos(st) == rhs_pos + 3
+    if loop != 0 && id < ivec_get(loop, 3) && (appended || (concat && !empty)) {
+        let row = lint_flow_event(st, LINT_FLOW_STRING_GROW, binding, pos)
+        let _loop = ivec_push(row, loop)
+    } else if op == 61 && !concat && operand_binding(st, rhs, false) != id &&
+        (loop != 0 || read_state_cell(st.loop_depth) > 0) {
+        let _reset = lint_flow_event(st, LINT_FLOW_STRING_RESET, binding, pos)
+    }
+}
+
+fn lint_string_path(cfg: HirCfg, binding: i64, start: i64, goal: i64, exit: i64) -> bool {
+    let seen = HashSet[i64].create()
+    let pending = Vec[i64].new()
+    defer { seen.destroy(); pending.destroy() }
+    let _start = seen.insert(start)
+    pending.push(start)
+    let mut i = 0
+    while i < pending.len() {
+        let index = pending.index_get(i)
+        i += 1
+        if index == goal { return true }
+        if index == exit { continue }
+        let block = cfg.blocks.index_get(index)
+        let mut preserves = true
+        for op in block.ops {
+            if op.use_kind == LINT_FLOW_STRING_RESET && op.binding.slot == binding {
+                preserves = false
+            } else if op.kind == HIR_CFG_CLEANUP && op.use_kind == 5 {
+                let cleanup = op.binding.slot
+                preserves = preserves && lint_string_path(cfg, binding, ivec_get(cleanup, 0), ivec_get(cleanup, 1), -1)
+            }
+        }
+        if !preserves { continue }
+        for edge in block.succs {
+            if seen.insert(edge.slot) { pending.push(edge.slot) }
+        }
+    }
+    return false
+}
+
+fn lint_check_string_growth(st: CompilerState, output: Vec[DriverToolDiagnostic], graph: i64,
+                            cfg: HirCfg, reachable: HashSet[i64]) {
+    let nodes = ivec_get(graph, 0)
+    for index in 0..ivec_len(nodes) {
+        let row = ivec_get(nodes, index)
+        if ivec_get(row, 0) != LINT_FLOW_STRING_GROW || !reachable.contains(index) { continue }
+        let binding = ivec_get(row, 1)
+        let loop = ivec_get(row, 4)
+        let head = ivec_get(loop, 0)
+        let exit = ivec_get(loop, 1)
+        if lint_string_path(cfg, binding, index, head, exit) && lint_string_path(cfg, binding, head, index, exit) {
+            lint_at(st, output, "W1213", "repeated string concatenation copies the accumulated prefix; append to a Buf instead",
+                ivec_get(row, 2))
+        }
     }
 }
