@@ -48,6 +48,18 @@ def linux_recovery_passed(report: dict) -> bool:
     )
 
 
+def linux_runtime_archives(runtime: Path) -> list[Path]:
+    required = ("libkeel_rt_compact.a", "libkeel_rt.a", "libkeel_crypto_rt.a")
+    archives = [runtime / name for name in required]
+    for archive in archives:
+        if not archive.is_file():
+            raise FileNotFoundError(f"Linux recovery requires the native runtime archive {archive}")
+    core = runtime / "libkova_rt_core.a"
+    if core.is_file():
+        archives.insert(2, core)
+    return archives
+
+
 def recover(cc: str, work: Path, runtime_dir: Path | None = None) -> dict:
     linux = sys.platform == "linux"
     if not linux and sys.platform != "darwin":
@@ -57,12 +69,7 @@ def recover(cc: str, work: Path, runtime_dir: Path | None = None) -> dict:
     inputs = []
     if linux:
         runtime = runtime_dir or ROOT / "build"
-        archives = [runtime / name for name in (
-            "libkeel_rt_compact.a", "libkeel_rt.a", "libkova_rt_core.a", "libkeel_crypto_rt.a",
-        )]
-        for archive in archives:
-            if not archive.is_file():
-                raise FileNotFoundError(f"Linux recovery requires the native runtime archive {archive}")
+        archives = linux_runtime_archives(runtime)
         inputs = ["-pthread", "-Wl,--gc-sections,--start-group", *archives, "-Wl,--end-group", "-ldl", "-lm"]
     logged([cc, "-O2", "-I", ROOT / "runtime/abi/include", source, *inputs, "-o", binary], work)
 

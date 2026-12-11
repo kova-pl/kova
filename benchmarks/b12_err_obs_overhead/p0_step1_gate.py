@@ -37,6 +37,11 @@ def compiler_path(argument: str | None) -> Path:
     return path
 
 
+def runtime_path(compiler: Path) -> Path | None:
+    candidates = (compiler.parent, compiler.parent.parent, compiler.parent.parent / "lib")
+    return next((path for path in candidates if (path / "libkeel_rt.a").is_file()), None)
+
+
 def check_breadcrumb_ir(module: str) -> None:
     declaration = re.search(rf"^declare void {HOOK}\(i32\) #(\d+)$", module, re.M)
     attrs = re.search(rf"^attributes #{declaration[1]} = \{{ (.*) \}}$", module, re.M) if declaration else None
@@ -260,8 +265,7 @@ def measure(compiler: Path, work: Path, args: argparse.Namespace) -> dict:
 
     recovery_dir = work / "recovery-tests"
     recovery_dir.mkdir()
-    runtime_dirs = (compiler.parent, compiler.parent.parent, compiler.parent.parent / "lib")
-    runtime = next((path for path in runtime_dirs if (path / "libkova_rt_core.a").is_file()), None)
+    runtime = runtime_path(compiler)
     local = recover(args.cc, recovery_dir, runtime)
     recovery = {local["platform"]: local}
     if args.linux_container:
