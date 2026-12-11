@@ -62,6 +62,21 @@ fn main() {}
 """, 1)
         self.assertIn("error[E0904]", diagnostic)
 
+    def test_with_ref_rejects_nested_activation_of_pinned_island(self):
+        diagnostic = self.check_source("""\
+import std.mem.{ArenaMgr, MutIsland}
+
+fn main() {
+    let island = MutIsland[i64, ArenaMgr].create_with_budget(65536, 0)
+    island.with_mut(|root: ref mut i64| -> void {
+        island.with_ref(|inner: ref i64| -> void {})
+    })
+    island.destroy()
+}
+""", 1)
+        self.assertIn("error[E0904]", diagnostic)
+        self.assertIn("island already has an active root borrow", diagnostic)
+
     def test_any_bit_pattern_requires_c_layout(self):
         source = """\
 @any_bit_pattern
