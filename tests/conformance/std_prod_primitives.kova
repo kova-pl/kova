@@ -170,20 +170,21 @@ fn test_byte_concurrent_fifo() {
 fn verify_permit_conservation_and_timeout() {
     let pool = PermitPool.create(17, 2)
     defer pool.destroy()
-    let (_, move first) = pool.try_acquire(2, 1000)
+    let first = pool.try_acquire(2)
     let lease = first catch { assert(false); return }
-    let (_, move exhausted) = pool.try_acquire(1, 3000)
+    let exhausted = pool.try_acquire(1)
     match exhausted {
         Err(PermitErr.Exhausted(code)) => assert_eq(code, HOLD_REASON_PERMIT_EXHAUSTED),
         _ => assert(false),
     }
-    let (_, move timed) = pool.acquire_until(1, monotonic_now_ns() + 1000000)
+    let timed = pool.acquire_until(1, monotonic_now_ns() + 1000000)
     match timed {
         Err(PermitErr.TimedOut) => {},
         _ => assert(false),
     }
     assert_eq(pool.snapshot().available_permits, 0)
-    let (_, returned) = pool.release(lease, 1001001)
+    let released_at = lease.acquired_mono_ns + 1000001
+    let returned = pool.release(lease, released_at)
     assert_eq(returned catch { assert(false); return }, 2)
     let snapshot = pool.snapshot()
     assert_eq(snapshot.available_permits, 2)
@@ -201,21 +202,22 @@ fn verify_permit_concurrent_release() {
     let deadline = monotonic_now_ns() + 5000000000
     let scope = TaskScope.create(manager, deadline)
     defer scope.destroy()
-    let (_, move held) = pool.try_acquire(4, 0)
+    let held = pool.try_acquire(4)
     let initial = held catch { assert(false); return }
     let mut index: i64 = 0
     while index < 32 {
         scope.spawn(move || {
-            let (_, move acquired) = pool.acquire_until(1, deadline)
+            let acquired = pool.acquire_until(1, deadline)
             let lease = acquired catch { assert(false); return }
             let acquired_at = lease.acquired_mono_ns
-            let (_, result) = pool.release(lease, acquired_at)
+            let result = pool.release(lease, acquired_at)
             let _ = result catch { assert(false); return }
         }) catch { assert(false) }
         index += 1
     }
     // Admission may race the release, including publication before a waiter parks.
-    let (_, returned) = pool.release(initial, 1800000000001)
+    let released_at = initial.acquired_mono_ns + 1800000000001
+    let returned = pool.release(initial, released_at)
     let _ = returned catch { assert(false); return }
     assert_eq(scope.join(), 0)
     let snapshot = pool.snapshot()
@@ -555,24 +557,24 @@ fn test_permit_wake_before_park_and_shutdown() {
     defer manager.destroy()
     let scope = TaskScope.create(manager, 0)
     defer scope.destroy()
-    let (_, move held) = pool.try_acquire(2, 0)
+    let held = pool.try_acquire(2)
     let initial = held catch { assert(false); return }
 
     scope.spawn(move || {
         let (_, move acquired) = pool.acquire(2)
         let lease = acquired catch { assert(false); return }
         let acquired_at = lease.acquired_mono_ns
-        let (_, returned) = pool.release(lease, acquired_at)
+        let returned = pool.release(lease, acquired_at)
         let _ = returned catch { assert(false); return }
     }) catch { assert(false); return }
-    let (_, returned) = pool.release(initial, 0)
+    let returned = pool.release(initial, 0)
     let _ = returned catch { assert(false); return }
     assert_eq(manager.completed(), 0)
     assert(manager.join(monotonic_now_ns() + 5000000000))
     assert_eq(scope.join(), 0)
     assert_eq(pool.snapshot().available_permits, 2)
 
-    let (_, move held_again) = pool.try_acquire(2, 0)
+    let held_again = pool.try_acquire(2)
     let initial_again = held_again catch { assert(false); return }
     let canceled_scope = TaskScope.create(manager, 0)
     defer canceled_scope.destroy()
@@ -589,7 +591,7 @@ fn test_permit_wake_before_park_and_shutdown() {
     assert(manager.join(monotonic_now_ns() + 5000000000))
     assert_eq(canceled_scope.join(), -1)
     assert_eq(pool.snapshot().canceled, 1)
-    let (_, final_release) = pool.release(initial_again, 0)
+    let final_release = pool.release(initial_again, 0)
     let _ = final_release catch { assert(false); return }
     let snapshot = pool.snapshot()
     assert(snapshot.closed)
