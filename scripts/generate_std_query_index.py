@@ -51,7 +51,7 @@ COMPILER_SURFACE = {
 }
 EXAMPLES = {
     "std.task.TaskMgr": 'let tasks = TaskMgr.new(1); defer tasks.destroy()',
-    "std.sync.Mutex": 'let lock = Mutex[i64].create(0); defer lock.destroy()',
+    "std.sync.Mutex": 'let lock = Mutex[i64].new(0); defer lock.destroy()',
     "std.sync.Channel": 'let ch = Channel[i64].new(1); defer ch.destroy()',
     "std.mem.SharedBuffer":
         'fn share(buf: SharedBuffer[u8]) -> SharedBuffer[u8] { return buf.retain() }',
@@ -59,7 +59,7 @@ EXAMPLES = {
     "std.collections.HashMap": 'let map = HashMap[String, i64].new(); defer map.destroy()',
     "std.collections.Vec": 'let values = Vec[i64].new(); defer values.destroy()',
     "std.text.Regex": 'let re = Regex.compile("a+") catch { return }',
-    "std.json.JsonBuilder": 'let mut json = JsonBuilder.create(); defer json.close()',
+    "std.json.JsonBuilder": 'let mut json = JsonBuilder.new(); defer json.close()',
     "std.http.HttpClient":
         'fn fetch() -> i64 { let r = HttpClient.get_url("http://localhost/") catch { return 0 }; return r.status }',
     "std.net.TcpListener": 'let mut s = TcpListener.bind("127.0.0.1", 0) catch { return }; defer s.close()',
