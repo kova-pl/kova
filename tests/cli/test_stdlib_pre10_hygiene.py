@@ -136,6 +136,30 @@ fn main() -> i64 {
 """
 
 
+CUSTOM_ERROR_MANAGER_PROGRAM = """\
+import std.err.{ErrorManager, TrapAction}
+
+struct CustomErrorManager {}
+
+impl ErrorManager for CustomErrorManager {
+    pub fn on_trap(self, message: String) -> TrapAction {
+        return TrapAction.IsolateTask
+    }
+
+    pub fn trap_count(self) -> i64 { return 0 }
+    pub fn last_trap(self) -> String { return "" }
+}
+
+fn main() -> i64 {
+    let manager = CustomErrorManager {}
+    assert(match manager.on_trap("test") { TrapAction.IsolateTask => true, _ => false })
+    assert_eq(manager.trap_count(), 0)
+    println("custom error manager PASS")
+    return 0
+}
+"""
+
+
 class StdlibPre10HygieneTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -232,6 +256,18 @@ fn main() -> i64 {
                                         env=env, capture_output=True, text=True, timeout=120)
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn("task_arg", result.stdout + result.stderr)
+
+    def test_custom_error_manager_compiles_and_runs_in_application(self):
+        compiler = Path(os.environ.get("KOVA_BIN", ROOT / "build/kova")).resolve()
+        with tempfile.TemporaryDirectory(prefix="kova-custom-error-manager-") as directory:
+            source = Path(directory, "main.kova")
+            source.write_text(CUSTOM_ERROR_MANAGER_PROGRAM, encoding="utf-8")
+            env = {**os.environ, "KEEL_SOURCE_ROOT": str(ROOT),
+                   "KOVA_STD_DIR": str(ROOT / "std"), "KEEL_STD_DIR": str(ROOT / "std")}
+            result = subprocess.run([str(compiler), "run", str(source)], cwd=directory,
+                                    env=env, capture_output=True, text=True, timeout=120)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("custom error manager PASS", result.stdout)
 
     def test_primary_constructors_compile_and_run(self):
         compiler = Path(os.environ.get("KOVA_BIN", ROOT / "build/kova")).resolve()
