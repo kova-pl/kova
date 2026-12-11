@@ -19,10 +19,12 @@ class LinkMapTests(unittest.TestCase):
     def test_apple_gnu_and_msvc_maps(self):
         for text in (
             "[ 12] /sdk/libLLVMAArch64CodeGen.a(AArch64ISel.cpp.o)\n"
-            "[ 13] /sdk/libLLVMWebAssemblyCodeGen.a(WebAssemblyISel.cpp.o)",
-            "LOAD /sdk/libLLVMAArch64CodeGen.a\nLOAD /sdk/libLLVMWebAssemblyCodeGen.a",
-            "0001:0000 symbol LLVMX86CodeGen:X86ISel.obj\n"
-            "0001:0001 symbol LLVMWebAssemblyCodeGen:WebAssemblyISel.obj",
+            "[ 13] /sdk/libLLVMWebAssemblyCodeGen.a(WebAssemblyISel.cpp.o)\n"
+            "0x100AC3C00\t0x00000027\t[  1] literal string: checked KIR arithmetic requires LLVM: \n",
+            "LOAD /sdk/libLLVMAArch64CodeGen.a\nLOAD /sdk/libLLVMWebAssemblyCodeGen.a\n"
+            "fa725c 2fa725c fc 1 llvm::InitLLVM::InitLLVM(int&, char const**&, bool, bool)\n",
+            "0001:0000 symbol 0000000140001000 f LLVMX86CodeGen:X86ISel.obj\n"
+            "0001:0001 symbol 0000000140001001 f LLVMWebAssemblyCodeGen:WebAssemblyISel.obj",
         ):
             host = "X86" if "LLVMX86" in text else "AArch64"
             with self.subTest(text=text):
@@ -35,6 +37,16 @@ class LinkMapTests(unittest.TestCase):
                       "libLLVM.a", "liblldMachO.dylib"):
             with self.subTest(extra=extra), self.assertRaises(ValueError):
                 verify(valid + " " + extra, {"AArch64", "WebAssembly"}, KNOWN)
+
+    def test_coff_lib_object_column_rejects_monolithic_and_foreign_inputs(self):
+        valid = ("0001:0000 symbol 0000000140001000 f LLVMX86CodeGen:X86ISel.obj\n"
+                 "0001:0001 symbol 0000000140001001 f LLVMWebAssemblyCodeGen:WebAssemblyISel.obj\n")
+        for library, message in (("LLVM", "monolithic LLVM"),
+                                 ("LLVM-23", "monolithic LLVM"),
+                                 ("LLVMRISCVCodeGen", "foreign LLVM target families: RISCV")):
+            with self.subTest(library=library), self.assertRaisesRegex(ValueError, message):
+                verify(valid + f"0001:0002 symbol 0000000140001002 f {library}:fixture.obj",
+                       {"X86", "WebAssembly"}, KNOWN)
 
     def test_incomplete_and_empty_maps_fail(self):
         for text in ("", "# Object files:", "libLLVMAArch64CodeGen.a(obj)",
