@@ -18,6 +18,8 @@ struct PatternPlan {
     node: i64,
 }
 
+const TUPLE_COVERAGE_LABEL: String = "tuple"
+
 fn pattern_plan(condition: String, key: String) -> PatternPlan {
     return PatternPlan { condition: condition, key: key, bindings: ivec_new(), node: 0 }
 }
@@ -497,10 +499,38 @@ fn variant_pattern_record(st: CompilerState, record: String, payload: i64, selec
     return buf_as_str(out)
 }
 
+fn parse_tuple_pattern(st: CompilerState, pos: i64, ty: i64, subject: String) -> PatternPlan {
+    let tuple = aggregate_kind(st, ty) == AGG_TUPLE
+    let arity = if tuple { ivec_len(member_types(st, ty)) } else { 0 }
+    let bindings = ivec_new()
+    let nodes = ivec_new()
+    let mut condition = "(bool 1)"
+    let mut index = 0
+    while peek_kind(st) != TOK_RPAREN && peek_kind(st) != TOK_EOF {
+        let field_ty = if index < arity { type_component(st, ty, index) } else { -1 }
+        let field = pattern_field(subject, "_" + i64_text(index), index)
+        let part = parse_nested_pattern(st, field_ty, field)
+        let _node = ivec_push(nodes, part.node)
+        append_pattern_bindings(st, bindings, part.bindings)
+        condition = pattern_and(condition, part.condition)
+        index += 1
+        if !consume_kind(st, TOK_COMMA) { break }
+    }
+    let _close = expect_kind(st, TOK_RPAREN, "`)` after tuple pattern")
+    if !tuple {
+        report_error_at(st, pos, "E0844", "tuple pattern requires a tuple subject, found " + type_name(st, ty))
+    } else if index != arity {
+        report_error_at(st, pos, "E0844", "tuple pattern expects " + i64_text(arity) + " elements, got " + i64_text(index))
+    }
+    let node = coverage_node(PATTERN_NODE_STRUCT, TUPLE_COVERAGE_LABEL, nodes, 0, -1, 0)
+    return PatternPlan { condition: condition, key: "tuple", bindings: bindings, node: node }
+}
+
 fn parse_pattern(st: CompilerState, ty: i64, subject: String) -> PatternPlan {
     let pos = cur_pos(st)
     let kind = peek_kind(st)
     if consume_kind(st, TOK_LPAREN) {
+        if group_is_tuple_literal(st) { return parse_tuple_pattern(st, pos, ty, subject) }
         let plan: PatternPlan = parse_nested_pattern(st, ty, subject)
         let _close = expect_kind(st, TOK_RPAREN, "`)` after parenthesized pattern")
         return plan
@@ -703,6 +733,59 @@ fn parse_pattern_group(st: CompilerState, ty: i64, subject: String) -> PatternGr
     return PatternGroup { bindings: first.bindings, conditions: conditions, keys: keys, nodes: nodes }
 }
 
+fn pattern_contains_tuple(node: i64) -> bool {
+    if ivec_get(node, 0) == PATTERN_NODE_STRUCT && coverage_label(node) == TUPLE_COVERAGE_LABEL { return true }
+    let children = ivec_get(node, 2)
+    let mut i = 0
+    while i < ivec_len(children) {
+        if pattern_contains_tuple(ivec_get(children, i)) { return true }
+        i += 1
+    }
+    return false
+}
+
+fn pattern_coverage_state(st: CompilerState) -> CompilerState {
+    // The coverage engine solves struct products field by field. Present tuple
+    // layouts as positional products in a local view of the aggregate table.
+    let mut view = st
+    view.aggregates = ivec_new()
+    let labels = svec_new()
+    let _label = svec_push(labels, TUPLE_COVERAGE_LABEL)
+    let mut i = 0
+    while i < ivec_len(st.aggregates) {
+        let ty = first_aggregate_type() + i
+        let mut entry = aggregate_entry(st, ty)
+        if aggregate_kind(st, ty) == AGG_TUPLE {
+            entry = ivec_new()
+            let _pos = ivec_push(entry, 0)
+            let _kind = ivec_push(entry, AGG_STRUCT)
+            let _names = ivec_push(entry, member_names(st, ty))
+            let _types = ivec_push(entry, member_types(st, ty))
+            let _name = ivec_push(entry, labels)
+        }
+        let _entry = ivec_push(view.aggregates, entry)
+        i += 1
+    }
+    return view
+}
+
+fn solve_pattern(st: CompilerState, rows: i64, ty: i64, node: i64) -> i64 {
+    if pattern_contains_tuple(node) { return pattern_solution(pattern_coverage_state(st), rows, ty, node) }
+    let mut i = 0
+    while i < ivec_len(rows) {
+        if pattern_contains_tuple(ivec_get(ivec_get(rows, i), 0)) {
+            return pattern_solution(pattern_coverage_state(st), rows, ty, node)
+        }
+        i += 1
+    }
+    return pattern_solution(st, rows, ty, node)
+}
+
+fn pattern_missing(st: CompilerState, rows: i64, ty: i64) -> String {
+    let witness = solve_pattern(st, rows, ty, 0)
+    return if witness == 0 { "" } else { svec_get(witness, 0) }
+}
+
 fn pattern_group_witness(st: CompilerState, group: PatternGroup, ty: i64) -> String {
     let rows = ivec_new()
     let mut i = 0
@@ -710,7 +793,7 @@ fn pattern_group_witness(st: CompilerState, group: PatternGroup, ty: i64) -> Str
         let _row = ivec_push(rows, coverage_type_vector(ivec_get(group.nodes, i)))
         i += 1
     }
-    return coverage_missing(st, rows, ty)
+    return pattern_missing(st, rows, ty)
 }
 
 fn register_pattern_bindings(st: CompilerState, bindings: i64) -> bool {
