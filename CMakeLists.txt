@@ -614,6 +614,7 @@ if(KOVA_RT_PURE_CORE)
         "${CMAKE_CURRENT_SOURCE_DIR}/runtime/core/domain.kova"
         "${CMAKE_CURRENT_SOURCE_DIR}/runtime/core/fatal.kova"
         "${CMAKE_CURRENT_SOURCE_DIR}/runtime/core/sim.kova"
+        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/core/testing.kova"
         "${CMAKE_CURRENT_SOURCE_DIR}/runtime/core/test_domain.kova")
 endif()
 if(KOVA_RT_PURE_TYPES)

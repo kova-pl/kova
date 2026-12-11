@@ -1019,8 +1019,6 @@ uint64_t keel_test_seed_from_environment(uint64_t seed) {
     }
     return parsed;
 }
-#endif
-
 static FILE* open_env_output(const char* name, const char* mode) {
 #if defined(_WIN32)
     wchar_t* path = host_wide_env(name);
@@ -1051,7 +1049,6 @@ void keel_rt_ephemeral_probe_hit(const int64_t* values, uint32_t count, uint32_t
     fclose(output);
 }
 
-#if !defined(KOVA_RT_PURE_CORE)
 int64_t keel_std_test_domain_create(uint64_t seed) {
     keel_test_domain_t* td = malloc(sizeof(*td));
     if (!td) return 0;
@@ -1142,7 +1139,6 @@ int32_t keel_std_test_domain_clock_cancel(int64_t clock, uint64_t timer) {
 }
 #endif
 #endif
-#endif
 
 int64_t keel_black_box_i64(int64_t v) {
     volatile int64_t sink = v;
@@ -1184,7 +1180,6 @@ bool keel_fuzz_run(uint64_t seed, size_t iterations, keel_fuzz_target_fn fn, uin
     return true;
 }
 
-#if !defined(KOVA_RT_PURE_CORE)
 enum sim_trace_kind {
     SIM_TRACE_INIT = 1, SIM_TRACE_SPAWN, SIM_TRACE_PARTITION, SIM_TRACE_DROP_RATE,
     SIM_TRACE_SEND, SIM_TRACE_DELIVER, SIM_TRACE_DROP, SIM_TRACE_CRASH, SIM_TRACE_REBOOT,

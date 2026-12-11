@@ -214,3 +214,31 @@ keel_allocator_t kova_core_make_test_allocator(keel_test_domain_t* td) {
     return (keel_allocator_t){td, kova_core_test_alloc, kova_core_test_resize,
                               kova_core_test_realloc, kova_core_test_free};
 }
+
+static _Atomic uint32_t kova_probe_hits;
+
+void* kova_core_probe_counter(void) { return &kova_probe_hits; }
+
+FILE* kova_core_open_probe(void) {
+    return kova_core_open_env_output("KEEL_EPHEMERAL_PROBE_OUT", "ab");
+}
+
+void kova_core_write_probe(FILE* output, keel_ephemeral_probe_hit_t hit) {
+    (void)fwrite(&hit, sizeof(hit), 1, output);
+    fclose(output);
+}
+
+int64_t kova_core_volatile_i64(int64_t value) {
+    volatile int64_t sink = value;
+    return sink;
+}
+
+typedef bool (*kova_fuzz_work_t)(uint64_t, size_t, intptr_t, intptr_t, intptr_t, intptr_t);
+
+bool kova_core_with_fuzz_scratch(kova_fuzz_work_t work, uint64_t seed, size_t iterations,
+                                 keel_fuzz_target_fn target, uint64_t* failing) {
+    keel_test_domain_t domain;
+    uint8_t buffer[32];
+    return work(seed, iterations, (intptr_t)&target, (intptr_t)failing,
+                (intptr_t)&domain, (intptr_t)buffer);
+}

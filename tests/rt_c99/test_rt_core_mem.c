@@ -851,6 +851,39 @@ static void test_decision_log_canonical_hash(void) {
     log.decisions[1].payload_len = KEEL_SIM_DECISION_PAYLOAD_CAP + 1;
     assert(keel_sim_decision_log_hash(&log) == 0);
 }
+
+static uint64_t fuzz_replay_hash;
+static size_t fuzz_replay_calls;
+static bool fuzz_fail_at_four;
+
+static bool fuzz_replay_probe(const uint8_t* bytes, size_t length, keel_test_domain_t* domain) {
+    assert(domain->seed == (99 ^ fuzz_replay_calls));
+    fuzz_replay_hash = (fuzz_replay_hash ^ length) * UINT64_C(1099511628211);
+    for (size_t i = 0; i < length; ++i) {
+        fuzz_replay_hash = (fuzz_replay_hash ^ bytes[i]) * UINT64_C(1099511628211);
+    }
+    return fuzz_replay_calls++ != 4 || !fuzz_fail_at_four;
+}
+
+static void test_fuzz_replay_and_bench_percentiles(void) {
+    int64_t samples[] = {7, INT64_MAX, 2, -9, 0, INT64_MIN, -4, 3, 2, 1};
+    const keel_bench_stats_t stats = keel_bench_compute_percentiles(samples, ARRAY_COUNT(samples));
+    assert(stats.iterations == ARRAY_COUNT(samples) && stats.p50_ns == 2);
+    assert(stats.p99_ns == INT64_MAX && stats.p999_ns == INT64_MAX);
+    assert(samples[0] == INT64_MIN && samples[ARRAY_COUNT(samples) - 1] == INT64_MAX);
+    assert(keel_black_box_i64(INT64_MIN) == INT64_MIN);
+
+    uint64_t failed = UINT64_MAX;
+    fuzz_replay_hash = UINT64_C(14695981039346656037);
+    assert(keel_fuzz_run(99, 32, fuzz_replay_probe, &failed));
+    assert(fuzz_replay_calls == 32 && failed == UINT64_MAX);
+    assert(fuzz_replay_hash == UINT64_C(8374620358459105130));
+
+    fuzz_replay_calls = 0;
+    fuzz_fail_at_four = true;
+    assert(!keel_fuzz_run(99, 32, fuzz_replay_probe, &failed));
+    assert(fuzz_replay_calls == 5 && failed == 4);
+}
 typedef struct { int handler_calls; const char *kind, *message; int64_t holding_lock; bool ran_after_trap; } TrapProbe;
 static const TrapProbe empty_trap_probe = {.holding_lock = -1};
 static int64_t isolate_handler(void* ctx, const char* kind, const char* msg, int64_t holding_lock) {
@@ -1250,7 +1283,8 @@ int main(void) {
         test_os_task_inherited_arena, test_migrating_context,
         test_shared_root_string, test_manual_clock_and_audit, test_allocation_sites_and_audit_json,
         test_allocation_tracking_environment, test_domain_resource_tracking, test_public_test_domain_frame_binding,
-        test_deterministic_sim_replay, test_decision_log_canonical_hash, test_trap_isolation, test_nested_trap_isolation,
+        test_deterministic_sim_replay, test_decision_log_canonical_hash, test_fuzz_replay_and_bench_percentiles,
+        test_trap_isolation, test_nested_trap_isolation,
         test_err_mgr_scope, test_nested_err_depth_restore,
 #if !defined(_WIN32)
         test_shared_write_lock_forces_abort, test_recursive_trap_handler_aborts,
