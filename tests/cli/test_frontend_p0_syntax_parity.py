@@ -138,6 +138,14 @@ class FrontendParityTest(unittest.TestCase):
             with self.subTest(snippet=snippet):
                 self.parity(self.source(snippet), *fragments)
 
+    def test_single_shorthand_field_in_match_subject(self):
+        self.parity(self.source("""
+            struct Wrap { flag: bool }
+            fn f(flag: bool) -> i64 {
+                return match Wrap { flag } { _ => 0 }
+            }
+            """), "(match (struct_lit Wrap (flag (ident flag))) (arm (int 0)))")
+
     def test_build_script_uses_current_operators(self):
         self.source('Mod { name: "parity" }\n', "mod.kova")
         self.source("fn main() { println(\"build parity\") }\n", "src/main.kova")
