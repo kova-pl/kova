@@ -199,12 +199,13 @@ pub comptime fn seed() -> i64 { return 9 }
 pub struct Payload { pub number: i64, pub flag: bool }
 extern "c" fn keel_coro_yield()
 @inline(.always)
+@io
 pub fn calculate(item: Payload) -> i64 {
     unsafe { keel_coro_yield() }
     return item.number + 7
 }
 """
-    check_declaration_annotation_layout(shared_edit, "inline")
+    check_declaration_annotation_layout(shared_edit, "inline", "io")
     output = root / "worker.json"
     clean = root / "clean.json"
     request = {"entry": str(entry), "project_root": str(root), "output": str(output)}
