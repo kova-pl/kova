@@ -16,6 +16,7 @@ const LINT_FLOW_WRITE: i64 = 21
 const LINT_FLOW_RELEASE: i64 = 22
 const LINT_FLOW_END: i64 = 23
 const LINT_FLOW_REGISTER: i64 = 24
+const LINT_FLOW_TRY_SUCCESS: i64 = 25
 
 fn lint_flow_active(st: CompilerState) -> bool {
     return st.hir_lint_findings.is_some() && read_state_cell(st.move_flow) != 0
@@ -32,6 +33,12 @@ fn lint_flow_binding_event(st: CompilerState, kind: i64, binding: i64, pos: i64)
     if binding < 0 || !lint_flow_active(st) { return }
     if kind != LINT_FLOW_WRITE && !lint_resource(st, var_type(st, binding)) { return }
     let _event = lint_flow_event(st, kind, ivec_get(st.var_positions, binding), pos)
+}
+
+fn lint_flow_try_success(st: CompilerState, pos: i64) {
+    if lint_flow_active(st) {
+        let _event = lint_flow_event(st, LINT_FLOW_TRY_SUCCESS, -1, pos)
+    }
 }
 
 fn hir_lint_local(st: CompilerState, id: i64, param: bool, mut_self: bool) {
@@ -199,6 +206,48 @@ fn lint_resource_region(flow: LintResourceFlow, entry: i64, stop: i64, initial: 
     return exit_states
 }
 
+fn lint_releases_resource(op: HirCfgOp, binding: i64) -> bool {
+    return op.binding.slot == binding && (op.kind == HIR_CFG_END || op.use_kind == LINT_FLOW_RELEASE ||
+        op.use_kind == 2 || op.use_kind == 4)
+}
+
+fn lint_cleanup_after_try(flow: LintResourceFlow, reachable: HashSet[i64], pos: i64) -> bool {
+    let seen = HashSet[i64].create()
+    let queue = Vec[i64].new()
+    let exits = Vec[i64].new()
+    defer { seen.destroy(); queue.destroy(); exits.destroy() }
+    let probe = LintResourceFlow { cfg: flow.cfg, binding: flow.binding, stray: exits }
+    for index in 0..flow.cfg.blocks.len() {
+        if !reachable.contains(index) { continue }
+        for op in flow.cfg.blocks.index_get(index).ops {
+            if op.use_kind == LINT_FLOW_TRY_SUCCESS && op.pos == pos && seen.insert(index) {
+                queue.push(index)
+            }
+        }
+    }
+    let mut cursor = 0
+    while cursor < queue.len() {
+        let block = flow.cfg.blocks.index_get(queue.index_get(cursor))
+        cursor += 1
+        let mut live = true
+        for op in block.ops {
+            if lint_releases_resource(op, flow.binding) {
+                live = false
+            } else if live && op.use_kind == LINT_FLOW_REGISTER && op.pos > pos {
+                let cleanup = op.binding.slot
+                if lint_resource_region(probe, ivec_get(cleanup, 0), ivec_get(cleanup, 1), 1) == 1 {
+                    return true
+                }
+            }
+        }
+        if !live { continue }
+        for edge in block.succs {
+            if seen.insert(edge.slot) { queue.push(edge.slot) }
+        }
+    }
+    return false
+}
+
 fn lint_check_resource(st: CompilerState, output: Vec[DriverToolDiagnostic], cfg: HirCfg, seen: HashSet[i64], local: HirBinding) {
     if local.is_param { return }
     let stray = Vec[i64].new()
@@ -209,18 +258,9 @@ fn lint_check_resource(st: CompilerState, output: Vec[DriverToolDiagnostic], cfg
     lint_at(st, output, "W0108", "resource `" + local.name + "` can leave scope without release", local.span_pos)
     for pos in stray {
         let token = token_text(st, pos)
-        if token != "?" && token != "try" { continue }
-        for index in 0..cfg.blocks.len() {
-            if !seen.contains(index) { continue }
-            for op in cfg.blocks.index_get(index).ops {
-                if op.use_kind != LINT_FLOW_REGISTER || op.pos <= pos { continue }
-                let cleanup = op.binding.slot
-                let exits = lint_resource_region(flow, ivec_get(cleanup, 0), ivec_get(cleanup, 1), 1)
-                if exits == 1 {
-                    lint_at(st, output, "W1003", "register cleanup for `" + local.name + "` before this fallible step", pos)
-                    return
-                }
-            }
+        if (token == "?" || token == "try") && lint_cleanup_after_try(flow, seen, pos) {
+            lint_at(st, output, "W1003", "register cleanup for `" + local.name + "` before this fallible step", pos)
+            return
         }
     }
 }
@@ -259,6 +299,8 @@ fn hir_lint_finish_flow(st: CompilerState, graph: i64) {
         }
     }
     let types = frontend_hir_types()
+    let type_rows = types.table.rows
+    defer type_rows.destroy()
     let bindings = ivec_get(graph, 14)
     let mut index = 0
     while index < ivec_len(bindings) {
