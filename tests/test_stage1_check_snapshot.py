@@ -130,6 +130,15 @@ def main():
         root = Path(directory)
         assert_check_cache_source_mutation(harness, root)
         assert_syntax_clean(compiler, ROOT / "std/mem/mem.keel")
+        arrays = root / "repeated_arrays.keel"
+        arrays.write_text("""struct Claim { value: i64 }
+fn main() {
+    let claims = [Claim { value: 0 }; 32]
+    let empty: [0]i64 = [0; 0]
+    let values = [1, 2, 3]
+}
+""", encoding="utf-8")
+        assert_syntax_clean(compiler, arrays)
         pointer_types = root / "pointer_types.keel"
         pointer_types.write_text('''fn probe() -> void {
     let _ = cast[*T](value)
