@@ -2579,6 +2579,16 @@ set_tests_properties(kova_kpir_binary_protocol PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_TEST_CC=${CMAKE_C_COMPILER}")
 set_tests_properties(kova_pir_roundtrip_and_hash kova_kpir_binary_protocol PROPERTIES TIMEOUT 180)
 
+add_test(NAME kova_direct_x86_64_pir_diff
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test_direct_x86_64_pir_diff.py"
+            DirectPirDifferential)
+add_test(NAME kova_direct_x86_64_smoke
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test_direct_x86_64_pir_diff.py"
+            DirectSmokeFixtures)
+set_tests_properties(kova_direct_x86_64_pir_diff kova_direct_x86_64_smoke PROPERTIES
+    TIMEOUT 600
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_TEST_CC=${CMAKE_C_COMPILER};KOVA_TEST_LLVM_BIN=${LLVM_TOOLS_BINARY_DIR}")
+
 foreach(_fixture IN ITEMS cmap frozen)
     keel_source_path(_test_source "${CMAKE_CURRENT_SOURCE_DIR}/tests/issues/77/${_fixture}")
     add_test(NAME kova_std_${_fixture}_publication COMMAND "${_keel_public_exe}" test
