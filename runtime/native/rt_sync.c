@@ -775,6 +775,8 @@ _Static_assert(offsetof(keel_mpmc_chan_t, recv_waiters) == 256, "channel receive
 _Static_assert(offsetof(keel_mpmc_chan_t, send_waiters) == 320, "channel sender hint offset");
 _Static_assert(offsetof(keel_mpmc_chan_t, recv_queue) == 328, "channel receiver queue offset");
 _Static_assert(offsetof(keel_mpmc_chan_t, send_queue) == 352, "channel sender queue offset");
+_Static_assert(offsetof(keel_mpmc_chan_t, source.gate) ==
+               offsetof(keel_mpmc_chan_t, send_queue) + sizeof(keel_carrier_wait_queue_t), "channel gate layout");
 _Static_assert(offsetof(sync_waiter_t, owner) == 72 && offsetof(sync_waiter_t, data) == 88 &&
                offsetof(sync_waiter_t, arm) == 96 &&
                offsetof(sync_waiter_t, parked_counter) == 112, "channel waiter layout");
@@ -831,8 +833,6 @@ static void channel_retire(sync_waiter_t* waiter) {
     if (ch->reserved_receiver_op == waiter->node->op) ch->reserved_receiver_op = NULL;
 }
 
-void keel_sync_channel_lock(keel_mpmc_chan_t* ch) { keel_os_mutex_lock(&ch->source.gate); }
-void keel_sync_channel_unlock(keel_mpmc_chan_t* ch) { keel_os_mutex_unlock(&ch->source.gate); }
 void keel_sync_channel_pump_unlock(keel_mpmc_chan_t* ch) { chan_pump_unlock(ch); }
 
 void keel_mpmc_chan_destroy(keel_mpmc_chan_t* ch) {
@@ -949,10 +949,6 @@ keel_wait_status_t keel_sync_channel_wait(keel_mpmc_chan_t* ch, int64_t value, i
     keel_wait_outcome_t outcome = channel_try_commit(&waiter, &limits, &arm, NULL);
     return outcome != KEEL_WAIT_PENDING ? (keel_wait_status_t)outcome
          : sync_wait_blocking(&waiter, limits, channel_register, false, &transfer);
-}
-
-void keel_sync_channel_permit_fault(void) {
-    keel_rt_fatal_trap("channel send permit lost its reserved capacity");
 }
 
 typedef struct {

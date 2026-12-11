@@ -4,6 +4,7 @@ package rt.sync.mpmc
 
 import rt.atomic.{atomic_cmpxchg_weak_u64_raw, kova_atomic_cmpxchg_weak_u64_relaxed_failure,
                   atomic_load_u32, atomic_load_u64, atomic_store_u32, atomic_store_u64}
+import rt.sync.os_mutex.{keel_os_mutex_lock, keel_os_mutex_unlock}
 
 const CAPACITY_LIMIT: u64 = 9223372036854775807
 
@@ -85,8 +86,22 @@ pub fn kova_channel_wait_order(ch: usize) -> *mut u64 {
 }
 
 extern "C" fn keel_sync_channel_allocate(ring_size: u64) -> usize
-extern "C" fn keel_sync_channel_lock(ch: usize)
 extern "C" fn keel_sync_channel_pump_unlock(ch: usize)
+
+fn kova_channel_gate(ch: usize) -> *mut void {
+    // The OS mutex is the first field of the source. The carrier queues
+    // immediately precede it in the native channel record.
+    let address = kova_channel_queue(ch, true) + sizeof[KovaChannelQueue]() as usize
+    return unsafe { ptr.from_addr[*mut void](address) }
+}
+
+pub fn kova_channel_lock(ch: usize) {
+    unsafe { keel_os_mutex_lock(kova_channel_gate(ch)) }
+}
+
+pub fn kova_channel_unlock(ch: usize) {
+    unsafe { keel_os_mutex_unlock(kova_channel_gate(ch)) }
+}
 
 pub fn mpmc_ring(ch: usize) -> Ring {
     return unsafe { *ptr.from_addr[*const Ring](ch) }
@@ -136,7 +151,7 @@ pub fn mpmc_create(capacity: u64, permits: bool) -> usize {
 // readable after close, including slots whose producers have yet to publish.
 pub fn mpmc_close(ch: usize) {
     let r = mpmc_ring(ch)
-    if r.permits { unsafe { keel_sync_channel_lock(ch) } }
+    if r.permits { kova_channel_lock(ch) }
     atomic_store_u32(kova_channel_closed_cell(ch), 1, .Release)
     if r.capacity != 0 {
         let cursor = kova_channel_enqueue(ch)
@@ -146,7 +161,7 @@ pub fn mpmc_close(ch: usize) {
             head = atomic_load_u64(cursor, .Acquire)
         }
     }
-    if !r.permits { unsafe { keel_sync_channel_lock(ch) } }
+    if !r.permits { kova_channel_lock(ch) }
     unsafe { keel_sync_channel_pump_unlock(ch) }
 }
 
