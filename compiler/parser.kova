@@ -4288,6 +4288,10 @@ fn parse_stmt(st: CompilerState, allow_tail: bool) -> String {
 }
 
 fn parse_stmt_with_policy(st: CompilerState, allow_tail: bool) -> String {
+    let saved_pos = if st.kir_inline_location_files != 0 { read_state_cell(st.kir_stmt_pos) } else { -1 }
+    defer {
+        if st.kir_inline_location_files != 0 { write_state_cell(st.kir_stmt_pos, saved_pos) }
+    }
     write_state_cell(st.kir_stmt_pos, cur_pos(st))
     if peek_kind(st) != 64 || branch_hint_start(st) {
         return parse_annotated_stmt(st, allow_tail)
@@ -4643,6 +4647,7 @@ fn parse_block_impl(st: CompilerState, allow_tail: bool, returning: bool, activa
     }
     let _close: bool = expect_kind(st, 125, "`}`")
     if !str_eq(tail, "") {
+        if returning && st.kir_inline_location_files != 0 { write_state_cell(st.kir_stmt_pos, tail_pos) }
         if activation { check_activation_result(st, tail_pos, get_last_ty(st), tail) }
         remember_island_value(st, tail, island_value_origin(st, get_last_ty(st), tail))
         let origin: i64 = placement_origin(st, get_last_ty(st), tail)
@@ -5533,6 +5538,9 @@ fn emit_declaration_body(mut st: CompilerState, declaration: i64, cgu_bodies: Bm
         }
         let direct_candidate = st.hir_frontend_bodies.is_some() && !captured_body && !sdk_import
         if direct_candidate { st.hir_frontend_capture = hir_frontend_begin(-1) }
+        if aspect_inner && has_outputs && read_state_cell(st.emit_kir_locs) == 1 {
+            st.kir_inline_location_files = buf_new()
+        }
         let tail: String = parse_block_impl(st, ret_ty != 3, true, false)
         record_lint_policy_range(st, subject, cur_pos(st))
         write_state_cell(st.cleanup_addressing, old_cleanup_addressing)
@@ -5555,6 +5563,7 @@ fn emit_declaration_body(mut st: CompilerState, declaration: i64, cgu_bodies: Bm
         if captured_body {
             let body: String = end_capture(st, previous)
             write_state_cell(st.inline_mode, mode)
+            if st.kir_inline_location_files != 0 { emit_statements(st, buf_as_str(st.kir_inline_location_files)) }
             let block: String = "EXPR (with_expr void none " + kir_block(setup + body, "") + ")"
             emit_line(st, block)
             emit_line(st, "ENDFN")
@@ -5571,6 +5580,7 @@ fn emit_declaration_body(mut st: CompilerState, declaration: i64, cgu_bodies: Bm
             if has_outputs {
                 let header = buf_as_str(signature)
                 if place_receiver { emit_line(st, "ATTR fn " + kir_name + ".$mut borrow_mut_self") }
+                if aspect_inner { emit_kir_location(st, ivec_get(st.fn_positions, id)) }
                 emit_line(st, "FN " + kir_name + ".$mut" +
                     str_slice(header, 3 + str_len(kir_name), str_len(header)) + outputs)
                 let writeback = " (defer (block" + snapshot + "))"

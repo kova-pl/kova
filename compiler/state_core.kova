@@ -189,6 +189,7 @@ struct CompilerState {
     emit_cgu_sources: bool,
     cgu_emission_scopes: Vec[CguEmissionScope],
     kir_stmt_pos: StateCell,
+    kir_inline_location_files: i64 = 0,
     snapshot_file_records: i64,
     snapshot_impls: i64,
     snapshot_references: i64,
@@ -941,6 +942,7 @@ fn inline_statements(st: CompilerState) -> bool {
 
 fn emit_stmt(st: CompilerState, directive: String, form: String, args: String) {
     if inline_statements(st) {
+        if st.kir_inline_location_files != 0 { emit_kir_location(st, read_state_cell(st.kir_stmt_pos)) }
         buf_push_str(read_state_cell(st.kir_buf), " (" + form + args + ")")
     } else {
         emit_kir_location(st, read_state_cell(st.kir_stmt_pos))
@@ -950,6 +952,9 @@ fn emit_stmt(st: CompilerState, directive: String, form: String, args: String) {
 
 fn emit_control(st: CompilerState, directive: String, inline_form: String) {
     if inline_statements(st) {
+        if st.kir_inline_location_files != 0 && str_starts_with(inline_form, " (") {
+            emit_kir_location(st, read_state_cell(st.kir_stmt_pos))
+        }
         buf_push_str(read_state_cell(st.kir_buf), inline_form)
     } else {
         emit_kir_location(st, read_state_cell(st.kir_stmt_pos))
@@ -993,11 +998,21 @@ fn emit_kir_location(st: CompilerState, pos: i64) {
 }
 
 fn emit_kir_source_location(st: CompilerState, pos: i64, is_pub: bool) {
-    if read_state_cell(st.emit_kir_locs) != 1 || pos < 0 || inline_statements(st) { return }
+    let inline = inline_statements(st)
+    if read_state_cell(st.emit_kir_locs) != 1 || pos < 0 || (inline && st.kir_inline_location_files == 0) { return }
     let display = svec_get(st.tok_files, pos)
     let file = st.kir_source_paths.get(display) ?? display
     let known: i64 = svec_len(st.source_files)
     let id: i64 = kir_source_file_id(st, file)
+    if inline {
+        if id == known {
+            buf_push_str(st.kir_inline_location_files, "; @file " + i64_text(id) + " " + kir_comment_quote(file))
+            buf_push_byte(st.kir_inline_location_files, 10)
+        }
+        buf_push_str(read_state_cell(st.kir_buf), " (@loc " + i64_text(id) + " " +
+            i64_text(token_line(st, pos)) + " " + i64_text(ivec_get(st.tok_cols, pos)) + ")")
+        return
+    }
     if id == known {
         emit_line(st, "; @file " + i64_text(id) + " " + kir_comment_quote(file))
     }

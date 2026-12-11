@@ -236,3 +236,26 @@ fn target(x: i64) -> i64 { return x }
         self.assertEqual([(p["name"], p["type_ref"]) for p in inner["params"]], [("x", "i64")])
         self.assertEqual(inner["return_type_ref"], "i64")
         self.assertIn(["RET", ["var", "x"]], inner["kir_body"])
+
+    def test_mutable_aspect_inner_retains_original_dwarf_locations(self):
+        source = self.source("fn hook() {}\n" + FACTORY + """@aspect(aspect_factory())
+fn target(mut x: i64) -> i64 {
+    let increment = x + 2
+    x = increment * 3
+    return x
+}
+fn main() -> i64 {
+    let mut x = 1
+    return target(mut x) - 9
+}
+""")
+        self.env["KEEL_KIR_LOCS"] = "1"
+        ir = self.invoke("check", source, "--emit-llvm", "--opt=0").stdout
+        scope = re.search(r'^(!\d+) = distinct !DISubprogram\(name: "target\$inner\.\$mut"', ir, re.M)
+        self.assertIsNotNone(scope, ir)
+        body = re.search(rf"^define [^\n]+ !dbg {scope[1]}\b[^\n]*\n(.*?)^}}", ir, re.M | re.S)
+        self.assertIsNotNone(body, ir)
+        for marker in ("let increment", "x = increment", "return x"):
+            line = next(i for i, text in enumerate(source.read_text().splitlines(), 1) if marker in text)
+            locations = re.findall(rf"^(!\d+) = !DILocation\(line: {line}, [^\n]*scope: {scope[1]}\b", ir, re.M)
+            self.assertTrue(any(re.search(rf"!dbg {location}\b", body[1]) for location in locations), marker)
