@@ -3,6 +3,7 @@
 
 #include <lld/Common/Driver.h>
 #include <llvm-c/Core.h>
+#include <llvm-c/DebugInfo.h>
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/SmallString.h>
 #include <llvm/ADT/SmallVector.h>
@@ -124,7 +125,15 @@ using State = keel_llvm_bridge_cgu::State;
 
 char* print_module_ir(const keel_llvm_bridge_cgu* cgu, size_t* size);
 
-// Keep this table in the same order as LilLlvmApi. Version 1 ends at add_module_flag.
+LLVMMetadataRef distinct_metadata(LLVMContextRef context, LLVMMetadataRef* items, size_t count) {
+    llvm::SmallVector<llvm::Metadata*, 8> operands;
+    for (auto item : llvm::ArrayRef(items, count))
+        operands.push_back(llvm::unwrap(item));
+    return llvm::wrap(llvm::MDTuple::getDistinct(*llvm::unwrap(context), operands));
+}
+
+// Append new fields to preserve older ModuleApi prefixes.
+// Version 1 ends at add_module_flag and version 2 ends at dispose_message.
 struct ModuleApi {
     decltype(&LLVMGetModuleContext) module_context = &LLVMGetModuleContext;
     decltype(&LLVMIntTypeInContext) int_type = &LLVMIntTypeInContext;
@@ -155,6 +164,95 @@ struct ModuleApi {
     decltype(&LLVMAddModuleFlag) add_module_flag = &LLVMAddModuleFlag;
     decltype(&print_module_ir) print_ir = &print_module_ir;
     decltype(&LLVMDisposeMessage) dispose_message = &LLVMDisposeMessage;
+    decltype(&LLVMTypeOf) type_of = &LLVMTypeOf;
+    decltype(&LLVMSetValueName2) value_name = &LLVMSetValueName2;
+    decltype(&LLVMFloatTypeInContext) floating = &LLVMFloatTypeInContext;
+    decltype(&LLVMDoubleTypeInContext) double_type = &LLVMDoubleTypeInContext;
+    decltype(&LLVMArrayType2) array_type = &LLVMArrayType2;
+    decltype(&LLVMStructTypeInContext) struct_type = &LLVMStructTypeInContext;
+    decltype(&LLVMStructCreateNamed) named_struct = &LLVMStructCreateNamed;
+    decltype(&LLVMStructSetBody) struct_body = &LLVMStructSetBody;
+    decltype(&LLVMGlobalGetValueType) function_value_type = &LLVMGlobalGetValueType;
+    decltype(&LLVMAddGlobal) global_variable = &LLVMAddGlobal;
+    decltype(&LLVMSetInitializer) initializer = &LLVMSetInitializer;
+    decltype(&LLVMSetGlobalConstant) global_constant = &LLVMSetGlobalConstant;
+    decltype(&LLVMSetUnnamedAddress) unnamed = &LLVMSetUnnamedAddress;
+    decltype(&LLVMSetThreadLocalMode) tls = &LLVMSetThreadLocalMode;
+    decltype(&LLVMSetSection) section = &LLVMSetSection;
+    decltype(&LLVMSetAlignment) alignment = &LLVMSetAlignment;
+    decltype(&LLVMSetFunctionCallConv) function_cc = &LLVMSetFunctionCallConv;
+    decltype(&LLVMSetInstructionCallConv) call_cc = &LLVMSetInstructionCallConv;
+    decltype(&LLVMPositionBuilderBefore) position = &LLVMPositionBuilderBefore;
+    decltype(&LLVMGetFirstInstruction) first_instruction = &LLVMGetFirstInstruction;
+    decltype(&LLVMConstIntOfStringAndSize) int_text = &LLVMConstIntOfStringAndSize;
+    decltype(&LLVMConstRealOfStringAndSize) float_text = &LLVMConstRealOfStringAndSize;
+    decltype(&LLVMConstNull) null_value = &LLVMConstNull;
+    decltype(&LLVMGetUndef) undef_value = &LLVMGetUndef;
+    decltype(&LLVMGetPoison) poison_value = &LLVMGetPoison;
+    decltype(&LLVMConstNamedStruct) const_struct = &LLVMConstNamedStruct;
+    decltype(&LLVMConstArray2) const_array = &LLVMConstArray2;
+    decltype(&LLVMConstStringInContext2) const_bytes = &LLVMConstStringInContext2;
+    decltype(&LLVMConstGEPWithNoWrapFlags) const_gep = &LLVMConstGEPWithNoWrapFlags;
+    decltype(&LLVMConstIntToPtr) const_inttoptr = &LLVMConstIntToPtr;
+    decltype(&LLVMConstPtrToInt) const_ptrtoint = &LLVMConstPtrToInt;
+    decltype(&LLVMBuildBinOp) build_bin = &LLVMBuildBinOp;
+    decltype(&LLVMBuildCast) build_cast = &LLVMBuildCast;
+    decltype(&LLVMBuildFNeg) build_fneg = &LLVMBuildFNeg;
+    decltype(&LLVMBuildICmp) build_icmp = &LLVMBuildICmp;
+    decltype(&LLVMBuildFCmp) build_fcmp = &LLVMBuildFCmp;
+    decltype(&LLVMBuildRetVoid) build_ret_void = &LLVMBuildRetVoid;
+    decltype(&LLVMBuildUnreachable) build_unreachable = &LLVMBuildUnreachable;
+    decltype(&LLVMBuildBr) build_br = &LLVMBuildBr;
+    decltype(&LLVMBuildCondBr) build_cond_br = &LLVMBuildCondBr;
+    decltype(&LLVMBuildSwitch) build_switch = &LLVMBuildSwitch;
+    decltype(&LLVMAddCase) add_case = &LLVMAddCase;
+    decltype(&LLVMBuildPhi) build_phi = &LLVMBuildPhi;
+    decltype(&LLVMAddIncoming) add_incoming = &LLVMAddIncoming;
+    decltype(&LLVMBuildSelect) build_select = &LLVMBuildSelect;
+    decltype(&LLVMBuildAlloca) build_alloca = &LLVMBuildAlloca;
+    decltype(&LLVMBuildArrayAlloca) build_array_alloca = &LLVMBuildArrayAlloca;
+    decltype(&LLVMBuildLoad2) build_load = &LLVMBuildLoad2;
+    decltype(&LLVMBuildStore) build_store = &LLVMBuildStore;
+    decltype(&LLVMBuildGEPWithNoWrapFlags) build_gep = &LLVMBuildGEPWithNoWrapFlags;
+    decltype(&LLVMBuildExtractValue) build_extract = &LLVMBuildExtractValue;
+    decltype(&LLVMBuildInsertValue) build_insert = &LLVMBuildInsertValue;
+    decltype(&LLVMSetOrdering) set_ordering = &LLVMSetOrdering;
+    decltype(&LLVMSetVolatile) set_volatile = &LLVMSetVolatile;
+    decltype(&LLVMSetWeak) set_weak = &LLVMSetWeak;
+    decltype(&LLVMBuildAtomicRMW) build_atomic_rmw = &LLVMBuildAtomicRMW;
+    decltype(&LLVMBuildAtomicCmpXchg) build_cmpxchg = &LLVMBuildAtomicCmpXchg;
+    decltype(&LLVMBuildFence) build_fence = &LLVMBuildFence;
+    decltype(&LLVMSetTailCallKind) set_tail = &LLVMSetTailCallKind;
+    decltype(&LLVMCreateTypeAttribute) type_attr = &LLVMCreateTypeAttribute;
+    decltype(&LLVMAddCallSiteAttribute) call_attr = &LLVMAddCallSiteAttribute;
+    decltype(&LLVMValueAsMetadata) value_metadata = &LLVMValueAsMetadata;
+    decltype(&LLVMMetadataAsValue) metadata_value = &LLVMMetadataAsValue;
+    decltype(&LLVMMDNodeInContext2) metadata_tuple = &LLVMMDNodeInContext2;
+    decltype(&distinct_metadata) metadata_distinct = &distinct_metadata;
+    decltype(&LLVMTemporaryMDNode) metadata_temp = &LLVMTemporaryMDNode;
+    decltype(&LLVMMetadataReplaceAllUsesWith) metadata_replace = &LLVMMetadataReplaceAllUsesWith;
+    decltype(&LLVMGetMDKindIDInContext) metadata_kind = &LLVMGetMDKindIDInContext;
+    decltype(&LLVMSetMetadata) set_metadata = &LLVMSetMetadata;
+    decltype(&LLVMAddNamedMetadataOperand) append_metadata = &LLVMAddNamedMetadataOperand;
+    decltype(&LLVMSetSubprogram) set_subprogram = &LLVMSetSubprogram;
+    decltype(&LLVMInstructionSetDebugLoc) set_debug_location = &LLVMInstructionSetDebugLoc;
+    decltype(&LLVMDIBuilderCreateFile) di_file = &LLVMDIBuilderCreateFile;
+    decltype(&LLVMDIBuilderCreateCompileUnit) di_unit = &LLVMDIBuilderCreateCompileUnit;
+    decltype(&LLVMDIBuilderCreateFunction) di_function = &LLVMDIBuilderCreateFunction;
+    decltype(&LLVMDIBuilderCreateSubroutineType) di_signature = &LLVMDIBuilderCreateSubroutineType;
+    decltype(&LLVMDIBuilderCreateDebugLocation) di_location = &LLVMDIBuilderCreateDebugLocation;
+    decltype(&LLVMDIBuilderCreateLexicalBlockFile) di_lexical = &LLVMDIBuilderCreateLexicalBlockFile;
+    decltype(&LLVMCreateDIBuilder) di_create = &LLVMCreateDIBuilder;
+    decltype(&LLVMDIBuilderFinalize) di_finalize = &LLVMDIBuilderFinalize;
+    decltype(&LLVMGetTypeKind) type_kind = &LLVMGetTypeKind;
+    decltype(&LLVMMetadataTypeInContext) metadata_type = &LLVMMetadataTypeInContext;
+    decltype(&LLVMGetElementType) array_element = &LLVMGetElementType;
+    decltype(&LLVMRemoveEnumAttributeAtIndex) remove_attr = &LLVMRemoveEnumAttributeAtIndex;
+    decltype(&LLVMSetNUW) set_nuw = &LLVMSetNUW;
+    decltype(&LLVMSetNSW) set_nsw = &LLVMSetNSW;
+    decltype(&LLVMSetExact) set_exact = &LLVMSetExact;
+    decltype(&LLVMIsAInstruction) is_instruction = &LLVMIsAInstruction;
+    decltype(&LLVMDisposeDIBuilder) di_dispose = &LLVMDisposeDIBuilder;
 };
 constexpr ModuleApi module_api{};
 
@@ -854,7 +952,7 @@ Status emit_module(const keel_llvm_bridge_cgu* cgu, const char* path, Write writ
 extern "C" {
 
 const void* keel_llvm_bridge_module_api(uint32_t version) {
-    return version == 1 || version == 2 ? &module_api : nullptr;
+    return version >= 1 && version <= 3 ? &module_api : nullptr;
 }
 
 Status keel_llvm_bridge_cgu_create(const keel_llvm_bridge_cgu_options* options,
