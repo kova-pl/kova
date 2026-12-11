@@ -100,6 +100,50 @@ int64_t pal_allocations(void) {
             self.assertLess(tracked["native_alloc_leak_bytes"], tracked["native_alloc_bytes"])
             self.assertEqual(tracked["native_alloc_dropped"], 0)
 
+    def test_profile_metrics_have_symbolized_sites(self):
+        with tempfile.TemporaryDirectory(prefix="kova-profile-sites-") as directory:
+            root = Path(directory)
+            (root / "profile.kova").write_text(
+                """package profile_probe
+import std.mem.{free, malloc}
+import std.testing.{black_box_i64}
+
+struct Engine { size: i64, }
+
+impl Engine {
+    pub fn work(self) -> i64 {
+        let address = unsafe { malloc(self.size) }
+        let mut value = 0
+        for i in 0..40000 { value = black_box_i64(value + i) }
+        unsafe { free(address) }
+        return value
+    }
+}
+
+pub fn main() -> i64 {
+    assert(Engine { size: 128 }.work() > 0)
+    return 0
+}
+""",
+                encoding="utf-8",
+            )
+            for metric in ("cpu", "instructions", "cache-misses", "allocs"):
+                with self.subTest(metric=metric):
+                    output = self.invoke(root, "profile", "profile.kova", f"--metric={metric}", "--json")
+                    profile = json.loads(output)
+                    self.assertEqual(profile["metric"], metric)
+                    self.assertEqual(profile["data"]["optimization"], "-O3")
+                    sites = profile["hot_sites"]
+                    work = next((row for row in sites if row["symbol"].startswith("profile_probe::Engine.work (")), None)
+                    self.assertIsNotNone(work, output)
+                    self.assertRegex(work["symbol"], r"\(profile\.kova:[1-9][0-9]*\)$")
+                    self.assertGreater(work["calls"], 0)
+                    if metric in {"cpu", "allocs"} or profile["status"] != "unavailable":
+                        self.assertGreater(work["cost"], 0)
+                    else:
+                        self.assertIsNone(profile["data"]["value"])
+                        self.assertTrue(profile["coverage"]["missing"])
+
     def test_std_testing_adaptive_bench(self):
         compiler = Path(os.environ.get("KOVA_BIN", ROOT / "build" / "kova")).resolve()
         with tempfile.TemporaryDirectory(prefix="kova-adaptive-bench-") as directory:
