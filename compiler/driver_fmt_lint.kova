@@ -4,6 +4,7 @@ import driver_cli
 import host_platform
 import driver_check
 import runtime_abi
+import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.json.{JsonCursor, JsonDecodeErr, JsonBuilder}
 import std.text.{starts_with, byte_slice, byte_len, trim, contains, to_lower}
@@ -732,8 +733,11 @@ pub fn driver_lint_run_overlay(inputs: Vec[String], options: DriverLintOptions,
     let entries = if options.no_baseline { Vec[DriverLintBaselineEntry].new() }
         else { driver_lint_read_baseline(report.baseline_path) catch error { return driver_lint_usage_error(report, error) } }
     defer entries.destroy()
-    let originals = Vec[String].new()
-    defer originals.destroy()
+    let originals = Vec[Bytes].new()
+    defer {
+        for source in originals { source.destroy() }
+        originals.destroy()
+    }
     let mut pass = 0
     while true {
         driver_lint_gather(report, root, options, analyze, originals)
@@ -743,6 +747,7 @@ pub fn driver_lint_run_overlay(inputs: Vec[String], options: DriverLintOptions,
         report.applied_fixes += applied
         report.warnings.clear()
         report.analyzed.clear()
+        for source in originals { source.destroy() }
         originals.clear()
         pass += 1
     }
@@ -785,49 +790,65 @@ pub fn driver_lint_run_overlay(inputs: Vec[String], options: DriverLintOptions,
 }
 
 fn driver_lint_gather(report: DriverLintRun, root: String, options: DriverLintOptions,
-    analyze: fn(String, String) -> Result[String, String], originals: Vec[String]) {
+    analyze: fn(String, String) -> Result[String, String], originals: Vec[Bytes]) {
     let errors = report.errors
     let ai = options.ai_hints || options.strict_ai
     let seen = Vec[DriverToolDiagnostic].new(); defer seen.destroy()
     for path in report.files {
-        let source = driver_tool_read(path) catch error { errors.push(driver_tool_error(path, error)); continue }
-        if options.fix { originals.push(source) }
-        let tokens = driver_lint_tokens(source); defer tokens.destroy()
-        let symbols = driver_lint_symbols(tokens); defer symbols.destroy()
-        let snapshot = analyze(path, driver_lint_analysis_source(source)) catch error { errors.push(driver_tool_error(path, error)); continue }
-        let findings = Vec[DriverToolDiagnostic].new(); defer findings.destroy()
-        driver_collect_lint(snapshot, path, findings) catch error { errors.push(driver_tool_error(path, error)); continue }
-        let mut failed = false
-        for item in findings { if item.severity == "error" || starts_with(item.code, "E") { failed = true } }
-        driver_lint_progressive(snapshot, path, source, tokens, symbols, ai && !failed, findings)
-        if !failed {
-            driver_unique_push(report.analyzed, driver_lint_relative(path, root))
-            let snapshot_files = driver_lint_array(snapshot, "files")
-            for record in snapshot_files {
-                let reported = driver_lint_text(record, "path")
-                if reported == "" { continue }; let resolved = driver_graph_path(host_path_dirname(path), reported)
-                if resolved == path || (root != "" && starts_with(resolved, root + "/")) { driver_unique_push(report.analyzed, driver_lint_relative(resolved, root)) }
-            }; snapshot_files.destroy()
-        }
-        for item in findings {
-            if !ai && (item.code == "W0111" || item.code == "W1202" || item.code == "W1203" || item.code == "W1204") { continue }
-            let mut duplicate = false
-            for previous in seen { if driver_same_finding(previous, item) { duplicate = true; break } }
-            if duplicate { continue }; seen.push(item)
-            if item.severity == "error" || starts_with(item.code, "E") { driver_push_finding(errors, item); continue }
-            if item.file != path && (root == "" || !starts_with(item.file, root + "/")) { continue }
-            // Resolve metadata against the finding's file, including imports.
-            let own_source = if item.file == path { source } else { driver_tool_read(item.file) catch { "" } }
-            let own_tokens = if item.file == path { tokens } else { driver_lint_tokens(own_source) }
-            let own_symbols = if item.file == path { symbols } else { driver_lint_symbols(own_tokens) }
-            let mut name = ""; let mut width = 9223372036854775807
-            for symbol in own_symbols {
-                let first = driver_lint_token_line(own_tokens, symbol.start); let last = driver_lint_token_line(own_tokens, symbol.close)
-                if first <= item.line && last >= item.line && last - first < width { name = symbol.name; width = last - first }
+        let scratch = ArenaMgr.create(9223372036854775807)
+        defer scratch.destroy()
+        with (mem: scratch) {
+            let source = driver_tool_read(path) catch error { errors.push(scratch.evacuate(driver_tool_error(path, error))); continue }
+            if options.fix {
+                let original = Bytes.owned_from_str(source) catch {
+                    errors.push(scratch.evacuate(driver_tool_error(path, "cannot retain original source")))
+                    continue
+                }
+                originals.push(original)
             }
-            let finding = driver_lint_metadata(item, driver_lint_relative(item.file, root), name, own_source)
-            report.warnings.push(driver_lint_inline(finding, own_tokens, own_symbols))
-            if item.file != path { own_tokens.destroy(); own_symbols.destroy() }
+            let tokens = driver_lint_tokens(source); defer tokens.destroy()
+            let symbols = driver_lint_symbols(tokens); defer symbols.destroy()
+            let snapshot = analyze(path, driver_lint_analysis_source(source)) catch error { errors.push(scratch.evacuate(driver_tool_error(path, error))); continue }
+            let findings = Vec[DriverToolDiagnostic].new(); defer findings.destroy()
+            driver_collect_lint(snapshot, path, findings) catch error { errors.push(scratch.evacuate(driver_tool_error(path, error))); continue }
+            let mut failed = false
+            for item in findings { if item.severity == "error" || starts_with(item.code, "E") { failed = true } }
+            driver_lint_progressive(snapshot, path, source, tokens, symbols, ai && !failed, findings)
+            if !failed {
+                let relative = driver_lint_relative(path, root)
+                if driver_string_index(report.analyzed, relative) < 0 { report.analyzed.push(scratch.evacuate(relative)) }
+                let snapshot_files = driver_lint_array(snapshot, "files")
+                for record in snapshot_files {
+                    let reported = driver_lint_text(record, "path")
+                    if reported == "" { continue }; let resolved = driver_graph_path(host_path_dirname(path), reported)
+                    if resolved == path || (root != "" && starts_with(resolved, root + "/")) {
+                        let relative = driver_lint_relative(resolved, root)
+                        if driver_string_index(report.analyzed, relative) < 0 { report.analyzed.push(scratch.evacuate(relative)) }
+                    }
+                }; snapshot_files.destroy()
+            }
+            for item in findings {
+                if !ai && (item.code == "W0111" || item.code == "W1202" || item.code == "W1203" || item.code == "W1204") { continue }
+                let mut duplicate = false
+                for previous in seen { if driver_same_finding(previous, item) { duplicate = true; break } }
+                if duplicate { continue }
+                let retained = scratch.evacuate(item)
+                seen.push(retained)
+                if item.severity == "error" || starts_with(item.code, "E") { driver_push_finding(errors, retained); continue }
+                if item.file != path && (root == "" || !starts_with(item.file, root + "/")) { continue }
+                // Resolve metadata against the finding's file, including imports.
+                let own_source = if item.file == path { source } else { driver_tool_read(item.file) catch { "" } }
+                let own_tokens = if item.file == path { tokens } else { driver_lint_tokens(own_source) }
+                let own_symbols = if item.file == path { symbols } else { driver_lint_symbols(own_tokens) }
+                let mut name = ""; let mut width = 9223372036854775807
+                for symbol in own_symbols {
+                    let first = driver_lint_token_line(own_tokens, symbol.start); let last = driver_lint_token_line(own_tokens, symbol.close)
+                    if first <= item.line && last >= item.line && last - first < width { name = symbol.name; width = last - first }
+                }
+                let finding = driver_lint_metadata(item, driver_lint_relative(item.file, root), name, own_source)
+                report.warnings.push(scratch.evacuate(driver_lint_inline(finding, own_tokens, own_symbols)))
+                if item.file != path { own_tokens.destroy(); own_symbols.destroy() }
+            }
         }
     }
     errors.sort_by(|a: DriverToolDiagnostic, b: DriverToolDiagnostic| {
@@ -859,42 +880,47 @@ fn driver_lint_edits(report: DriverLintRun, path: String, length: i64) -> Vec[Dr
     return edits
 }
 
-fn driver_lint_apply_fixes(report: DriverLintRun, originals: Vec[String],
+fn driver_lint_apply_fixes(report: DriverLintRun, originals: Vec[Bytes],
     analyze: fn(String, String) -> Result[String, String]) -> i64 {
     let mut applied = 0
     for index in 0..report.files.len() {
-        let path = report.files.index_get(index)
-        let source = originals.index_get(index)
-        let length = str_len(source)
-        let edits = driver_lint_edits(report, path, length)
-        defer edits.destroy()
-        if edits.is_empty() { continue }
-        let mut offset = 0
-        let mut count = 0
-        let mut candidate = ""
-        let mut prior_start = -1
-        let mut prior_end = -1
-        let mut prior_replacement = ""
-        for edit in edits {
-            if edit.fix_start < offset || (edit.fix_start == prior_start &&
-                edit.fix_end == prior_end && edit.fix_replacement == prior_replacement) { continue }
-            candidate = candidate + str_slice(source, offset, edit.fix_start) + edit.fix_replacement
-            offset = edit.fix_end
-            prior_start = edit.fix_start
-            prior_end = edit.fix_end
-            prior_replacement = edit.fix_replacement
-            count += 1
+        let scratch = ArenaMgr.create(9223372036854775807)
+        defer scratch.destroy()
+        with (mem: scratch) {
+            let path = report.files.index_get(index)
+            let original = originals.index_get(index)
+            let length = original.len()
+            let edits = driver_lint_edits(report, path, length)
+            defer edits.destroy()
+            if edits.is_empty() { continue }
+            let source = original.to_str() catch { continue }
+            let mut offset = 0
+            let mut count = 0
+            let mut candidate = ""
+            let mut prior_start = -1
+            let mut prior_end = -1
+            let mut prior_replacement = ""
+            for edit in edits {
+                if edit.fix_start < offset || (edit.fix_start == prior_start &&
+                    edit.fix_end == prior_end && edit.fix_replacement == prior_replacement) { continue }
+                candidate = candidate + str_slice(source, offset, edit.fix_start) + edit.fix_replacement
+                offset = edit.fix_end
+                prior_start = edit.fix_start
+                prior_end = edit.fix_end
+                prior_replacement = edit.fix_replacement
+                count += 1
+            }
+            candidate = candidate + str_slice(source, offset, length)
+            if candidate == source { continue }
+            let snapshot = analyze(path, driver_lint_analysis_source(candidate)) catch { continue }
+            let result = driver_check_snapshot(snapshot, path) catch { continue }
+            defer driver_check_outcome_destroy(result)
+            if !result.passed { continue }
+            let current = driver_tool_read(path) catch { continue }
+            if current != source { continue }
+            driver_tool_write(path, candidate) catch { continue }
+            applied += count
         }
-        candidate = candidate + str_slice(source, offset, length)
-        if candidate == source { continue }
-        let snapshot = analyze(path, driver_lint_analysis_source(candidate)) catch { continue }
-        let result = driver_check_snapshot(snapshot, path) catch { continue }
-        defer driver_check_outcome_destroy(result)
-        if !result.passed { continue }
-        let current = driver_tool_read(path) catch { continue }
-        if current != source { continue }
-        driver_tool_write(path, candidate) catch { continue }
-        applied += count
     }
     return applied
 }
