@@ -10,6 +10,12 @@ struct GermanValue {
     words: [3]u64,
 }
 
+@repr(.c)
+struct BytesTextSnapshot {
+    text: String,
+    status: i64,
+}
+
 extern "C" fn keel_utf8_validate(address: usize, len: usize) -> bool
 extern "C" fn keel_str_from_utf8(address: usize, len: usize, ok: usize) -> GermanValue
 extern "C" fn keel_str_len(value: GermanValue) -> usize
@@ -28,7 +34,10 @@ extern "C" fn keel_bytes_from_str_owned(text: String) -> i64
 extern "C" fn keel_bytes_append(handle: i64, source: i64) -> i32
 extern "C" fn keel_bytes_len(handle: i64) -> i64
 extern "C" fn keel_bytes_at(handle: i64, index: i64) -> i64
+extern "C" fn keel_bytes_set(handle: i64, index: i64, byte: i64) -> i32
 extern "C" fn keel_bytes_destroy(handle: i64)
+extern "C" fn keel_bytes_snapshot_text(handle: i64) -> BytesTextSnapshot
+extern "C" fn keel_bytes_text_view(handle: i64) -> *const u8
 extern "C" fn keel_typed_buf_create_owned(size: i64, alignment: i64, capacity: i64) -> i64
 extern "C" fn keel_typed_buf_destroy(handle: i64)
 extern "C" fn keel_typed_buf_data(handle: i64) -> i64
@@ -123,6 +132,39 @@ fn collection_growth() {
         assert(keel_typed_buf_data(vector) == original && keel_typed_buf_version(vector) == version)
         assert(keel_typed_buf_reserve(vector, 4) == 1 && keel_typed_buf_version(vector) == version + 1)
         assert(ptr_load[u64](keel_typed_buf_data(vector), 0) == 0xfedcba9876543210)
+    }
+}
+
+@test("byte snapshots own their text and borrowed views terminate it")
+fn bytes_text_abi() {
+    let empty = unsafe { keel_bytes_from_str_owned("") }
+    let bytes = unsafe { keel_bytes_from_str_owned("abc") }
+    defer { unsafe { keel_bytes_destroy(empty); keel_bytes_destroy(bytes) } }
+    assert(empty != 0 && bytes != 0)
+    unsafe {
+        let absent = keel_bytes_snapshot_text(0)
+        assert(absent.status == 1 && absent.text == "")
+        assert(builtin.addr(keel_bytes_text_view(0)) == 0)
+
+        let empty_snapshot = keel_bytes_snapshot_text(empty)
+        assert(empty_snapshot.status == 0 && empty_snapshot.text == "")
+        let empty_view = keel_bytes_text_view(empty)
+        assert(builtin.addr(empty_view) != 0 && *empty_view == 0)
+
+        let snapshot = keel_bytes_snapshot_text(bytes)
+        assert(snapshot.status == 0 && snapshot.text == "abc")
+        keel_rt_audit_oom_arm(0)
+        let failed_view = keel_bytes_text_view(bytes)
+        keel_rt_audit_oom_disarm()
+        assert(builtin.addr(failed_view) == 0 && keel_bytes_len(bytes) == 3)
+
+        let view = builtin.lossy_to[i64](builtin.addr(keel_bytes_text_view(bytes)))
+        assert(view != 0 && ptr_load[u8](view, 3) == 0)
+        assert(keel_bytes_len(bytes) == 3 && keel_bytes_at(bytes, 2) == 99)
+        assert(keel_bytes_set(bytes, 0, 0) == 1)
+        assert(snapshot.text == "abc")
+        assert(keel_bytes_snapshot_text(bytes).status == 1)
+        assert(builtin.addr(keel_bytes_text_view(bytes)) == 0)
     }
 }
 
