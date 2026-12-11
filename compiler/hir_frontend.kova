@@ -3,7 +3,7 @@ package kova_stage1
 import state
 import hir_modal
 import hir_facts.fact_query
-import stage1.hir_facts.fact_contract.{HirValueFacts}
+import stage1.hir_facts.fact_contract.{HirValueFacts, FACT_ANY_BIT_PATTERN, FACT_BITWISE_COPY, FACT_NO_UNINIT_PADDING}
 import kinds
 import runtime_abi
 import std.collections
@@ -575,8 +575,8 @@ fn frontend_hir_type(st: CompilerState, types: FrontendHirTypes, ty: i64) -> Hir
         row.has_invariant_seal = struct_has_invariant(st, ivec_get(entry, 0))
     }
     if kind == HIR_TY_BYTES {
-        row.has_frozen_backing = declaration_in_package(st, ty, "std.mem", "SharedBuffer") ||
-            declaration_in_package(st, ty, "std.bytes", "ValidatedFrame")
+        row.has_frozen_backing = declaration_in_package(st, ty, "std.mem", "SharedBuffer") &&
+            bundled_mem_declaration(st, ivec_get(aggregate_entry(st, ty), 0))
     }
     let id = hir_add_type(types.table, row)
     ivec_set(types.slots, ty, id.slot)
@@ -640,7 +640,16 @@ fn frontend_hir_type_facts(st: CompilerState, ty: i64) -> i64 {
 fn frontend_query_value_facts(st: CompilerState, types: FrontendHirTypes, ty: i64) -> HirValueFacts {
     let id = frontend_hir_type(st, types, ty)
     if id.slot < 0 { return HirValueFacts {} }
-    return hir_query_value_facts(hir_get_type(types.table, id))
+    let row = hir_get_type(types.table, id)
+    let mut facts = hir_query_value_facts(row)
+    if row.ref_kind == HIR_REF_NONE && is_struct_type(st, ty) {
+        let witnesses = (if implements_layout_witness(st, ty, "BitwiseCopy") { FACT_BITWISE_COPY } else { 0 }) |
+            (if implements_layout_witness(st, ty, "AnyBitPattern") { FACT_ANY_BIT_PATTERN } else { 0 }) |
+            (if implements_layout_witness(st, ty, "NoPadding") { FACT_NO_UNINIT_PADDING } else { 0 })
+        facts.capabilities.known |= witnesses
+        facts.capabilities.flags |= witnesses
+    }
+    return facts
 }
 
 fn report_hir_diagnostics(st: CompilerState, diagnostics: Vec[HirDiagnostic]) {

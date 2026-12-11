@@ -143,6 +143,15 @@ fn bmeta_fact_insert(rows: i64, kind: String, name: String, signature: String,
     bmeta_insert(rows, row)
 }
 
+fn bmeta_fact_target(st: CompilerState) -> String {
+    let triple = svec_get(st.target_config, 3)
+    let layout = target_layout_description(triple)
+    if layout != "" { return layout }
+    if triple != "" { return triple }
+    return svec_get(st.target_config, 1) + "-" + svec_get(st.target_config, 0) + "-" +
+        svec_get(st.target_config, 2)
+}
+
 fn bmeta_fact_section(rows: i64, owner: String, target: String) -> String {
     // Empty packages have no fact rows and retain the legacy metadata shape.
     if svec_len(rows) == 0 { return "" }
@@ -862,7 +871,7 @@ fn bmeta_collect_type(st: CompilerState, owner: i64, entry: i64, parameters: i64
     }
 }
 
-fn bmeta_collect_function(st: CompilerState, owner: i64, functions: i64, methods: i64, pos: i64,
+fn bmeta_collect_function(st: CompilerState, owner: i64, functions: i64, methods: i64, id: i64, pos: i64,
                           signature: i64, flags: i64, template: i64, trait_impl: i64,
                           implementation: bool, layout_roots: i64, fact_rows: i64, fact_cache: Option[BmetaFactCache]) {
     if !bmeta_is_export(st, owner, pos, flags) {
@@ -907,8 +916,13 @@ fn bmeta_collect_function(st: CompilerState, owner: i64, functions: i64, methods
             let _arg = svec_push(values, bmeta_fact_value(bmeta_value_facts(st, cache, ty), true))
         }
         let effects = hir_query_decl_effect_cost(effect_mask(flags), scoped)
-        bmeta_fact_insert(fact_rows, "fn", stable_name, contract, bmeta_join(values, ","),
-            hir_query_function_facts(effects, None))
+        let mut facts = hir_query_function_facts(effects, None)
+        let node = if id >= 0 { ivec_get(st.fn_effect_nodes, id) } else { 0 }
+        if node > 0 {
+            let edges = st.effect_nodes.index_get(node - 1).cleanup_edges
+            if edges != 0 { facts.cleanup.cleanup_edges = Some(edges) }
+        }
+        bmeta_fact_insert(fact_rows, "fn", stable_name, contract, bmeta_join(values, ","), facts)
     }
     if qualified_package(st, token_package(st, pos)) {
         let trait_field = if trait_ty < 0 { "" } else { ",\"trait\":" + bmeta_quote(bmeta_type(st, trait_ty)) }
@@ -937,7 +951,7 @@ fn bmeta_collect_functions(st: CompilerState, owner: i64, functions: i64, method
         let declaration = ivec_get(st.declarations, i)
         let id = ivec_get(declaration, 0)
         if ivec_get(declaration, 4) == 0 {
-            bmeta_collect_function(st, owner, functions, methods, ivec_get(st.fn_positions, id),
+            bmeta_collect_function(st, owner, functions, methods, id, ivec_get(st.fn_positions, id),
                                    ivec_get(declaration, 1), body_effect_signature_flags(st, id, ivec_get(st.fn_flags, id)),
                                    0, ivec_get(declaration, 5), implementation, layout_roots, fact_rows, fact_cache)
         }
@@ -946,7 +960,7 @@ fn bmeta_collect_functions(st: CompilerState, owner: i64, functions: i64, method
     i = 0
     while i < ivec_len(st.fn_templates) {
         let template = ivec_get(st.fn_templates, i)
-        bmeta_collect_function(st, owner, functions, methods, ivec_get(template, 0), ivec_get(template, 3),
+        bmeta_collect_function(st, owner, functions, methods, -1, ivec_get(template, 0), ivec_get(template, 3),
                                ivec_get(template, 6), template, 0, implementation, layout_roots, fact_rows, fact_cache)
         i += 1
     }
