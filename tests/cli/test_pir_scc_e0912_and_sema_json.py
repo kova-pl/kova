@@ -220,6 +220,8 @@ class PirSccAndTooling(CompilerTest):
         self.command(self.compiler, "check", source, f"--emit-analysis={analysis}")
         functions = json.loads(analysis.read_bytes())["functions"]
         self.assertTrue(next(entry for entry in functions if entry["name"] == "main")["effects"]["may_suspend"])
+        arena_used = next(entry for entry in functions if entry["link_name"] == "$method.ArenaMgr.used")
+        self.assertFalse(arena_used["effects"]["may_suspend"])
 
         header = self.directory / "typed.h"
         kir = self.directory / "typed.kir"
