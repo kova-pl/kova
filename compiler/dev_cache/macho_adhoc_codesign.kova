@@ -90,19 +90,33 @@ pub struct MachoCodeSignRefreshResult {
     pub cdhash_lo64: i64
 }
 
-struct MachoCodeView {
-    size: i64,
-    byte: fn(i64) -> i64,
+enum MachoCodeView {
+    Words(Vec[i64]),
+    Buffer(Bytes),
+}
+
+impl MachoCodeView {
+    fn size(self) -> i64 {
+        return match self {
+            MachoCodeView.Words(image) => image.len(),
+            MachoCodeView.Buffer(image) => image.len(),
+        }
+    }
+
+    fn byte(self, offset: i64) -> i64 {
+        return match self {
+            MachoCodeView.Words(image) => image.index_get(offset) & 255,
+            MachoCodeView.Buffer(image) => builtin.to[i64](image.at(offset) ?? 0),
+        }
+    }
 }
 
 fn read_u32_le(buf: MachoCodeView, off: i64) -> i64 {
-    let get = buf.byte
-    return get(off) | (get(off + 1) << 8) | (get(off + 2) << 16) | (get(off + 3) << 24)
+    return buf.byte(off) | (buf.byte(off + 1) << 8) | (buf.byte(off + 2) << 16) | (buf.byte(off + 3) << 24)
 }
 
 fn read_u32_be(buf: MachoCodeView, off: i64) -> i64 {
-    let get = buf.byte
-    return (get(off) << 24) | (get(off + 1) << 16) | (get(off + 2) << 8) | get(off + 3)
+    return (buf.byte(off) << 24) | (buf.byte(off + 1) << 16) | (buf.byte(off + 2) << 8) | buf.byte(off + 3)
 }
 
 @no_suspend
@@ -386,7 +400,8 @@ fn parse_macho_codedir(image: MachoCodeView) -> ParsedMachoCodeDir {
         code_limit: 0,
         page_shift: 0,
     }
-    if image.size < 64 {
+    let image_size = image.size()
+    if image_size < 64 {
         return bad_geom
     }
     let magic = read_u32_le(image, 0)
@@ -394,7 +409,7 @@ fn parse_macho_codedir(image: MachoCodeView) -> ParsedMachoCodeDir {
     let ncmds = read_u32_le(image, 16)
     let sizeofcmds = read_u32_le(image, 20)
     let min_code_off = 32 + sizeofcmds
-    if magic != MH_MAGIC_64 || cputype != CPU_TYPE_ARM64 || read_u32_le(image, 12) != MH_EXECUTE || ncmds <= 0 || min_code_off > image.size {
+    if magic != MH_MAGIC_64 || cputype != CPU_TYPE_ARM64 || read_u32_le(image, 12) != MH_EXECUTE || ncmds <= 0 || min_code_off > image_size {
         return bad_geom
     }
 
@@ -422,7 +437,7 @@ fn parse_macho_codedir(image: MachoCodeView) -> ParsedMachoCodeDir {
         i += 1
     }
 
-    if lc_off != min_code_off || sig_off < min_code_off || sig_len < 12 || sig_off + sig_len > image.size {
+    if lc_off != min_code_off || sig_off < min_code_off || sig_len < 12 || sig_off + sig_len > image_size {
         return bad_geom
     }
     let sb_magic = read_u32_be(image, sig_off)
@@ -478,10 +493,9 @@ fn parse_macho_codedir(image: MachoCodeView) -> ParsedMachoCodeDir {
     let n_special = read_u32_be(image, cd_off + 24)
     let n_code = read_u32_be(image, cd_off + 28)
     let code_limit = read_u32_be(image, cd_off + 32)
-    let byte = image.byte
-    let hash_size = byte(cd_off + 36)
-    let hash_type = byte(cd_off + 37)
-    let page_shift = byte(cd_off + 39)
+    let hash_size = image.byte(cd_off + 36)
+    let hash_type = image.byte(cd_off + 37)
+    let page_shift = image.byte(cd_off + 39)
 
     if cd_magic != CSMAGIC_CODEDIRECTORY || cd_len < 44 || cd_off + cd_len > sig_off + sb_len {
         return bad_geom
@@ -538,15 +552,11 @@ fn parse_macho_codedir(image: MachoCodeView) -> ParsedMachoCodeDir {
 }
 
 pub fn parse_macho_arm64_codedir(image: Vec[i64]) -> ParsedMachoCodeDir {
-    return parse_macho_codedir(MachoCodeView {
-        size: image.len(), byte: |offset: i64| { return image.index_get(offset) & 255 },
-    })
+    return parse_macho_codedir(MachoCodeView.Words(image))
 }
 
 pub fn parse_macho_arm64_codedir_bytes(image: Bytes) -> ParsedMachoCodeDir {
-    return parse_macho_codedir(MachoCodeView {
-        size: image.len(), byte: |offset: i64| { return builtin.to[i64](image.at(offset) ?? 0) },
-    })
+    return parse_macho_codedir(MachoCodeView.Buffer(image))
 }
 
 fn verify_single_code_slot(image: Vec[i64], cd: ParsedMachoCodeDir, slot_idx: i64) -> bool {
@@ -785,7 +795,9 @@ pub struct MachoCodeEdit {
     pub instruction: u32,
 }
 
+// Hashes the supplied bytes into the caller's output buffer.
 @cfg(target_os: "macos")
+@pure
 extern "C" fn keel_host_sha256(data: *const u8, length: u32, output: *mut u8) -> *mut u8
 
 @cfg(target_os: "macos")
@@ -796,6 +808,7 @@ fn codesign_ptr(image: Bytes, offset: i64) -> *mut u8 {
 // The caller owns a fresh staging inode and writes the indicated ranges from
 // image back to it. A failure leaves the staging inode disposable.
 @cfg(target_os: "macos")
+@effects_of(write_range)
 pub fn refresh_macho_arm64_staging(image: Bytes, cd: ParsedMachoCodeDir, live_inode: i64,
     staging_inode: i64, edits: Vec[MachoCodeEdit], write_range: fn(i64, i64) -> bool) -> Result[i64, i64] {
     if staging_inode <= 0 || staging_inode == live_inode {
