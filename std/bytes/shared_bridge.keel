@@ -1,5 +1,7 @@
 //! KOV-403, KOV-1274 & KOV-406:
 //!   - `Bytes` <-> `SharedBuffer[u8]` validated conversion & zero-copy sub-slice bridge (`KOV-403`)
+//!     `Bytes.slice(start, end)` copies a half-open byte range.
+//!     `SharedBuffer.slice(offset, length)` retains a zero-copy view of `length` elements.
 //!   - `PageLease` checked read-only file-mapping / page-aligned external lease (`KOV-1274`)
 //!   - `SuspendFrameCancelLedger` tracking suspend-frame pin, `ExternalAccessEnded`, secondary
 //!     cleanup suspension, and exactly-once physical reclamation (`KOV-406`).
@@ -37,11 +39,12 @@ pub fn shared_buffer_from_bytes(alloc_id: u64, pool_id: u32, src: Bytes) -> Resu
     return (move blk).freeze()
 }
 
+@unique
 pub struct PageLease {
-    pub mapping_cookie: u64,
-    pub byte_len: usize,
-    pub page_align: usize,
-    pub state: i32,
+    mapping_cookie: u64,
+    byte_len: usize,
+    page_align: usize,
+    state: i32,
 }
 
 impl PageLease {
@@ -60,47 +63,58 @@ impl PageLease {
         })
     }
 
-    pub fn request_cancel(mut self) -> PageLease {
-        if self.state == PAGE_STATE_ACTIVE {
-            self.state = PAGE_STATE_CANCEL_REQUESTED
-        }
-        return self
+    fn with_state(move self, state: i32) -> PageLease {
+        let PageLease { mapping_cookie, byte_len, page_align, .. } = move self
+        return PageLease { mapping_cookie, byte_len, page_align, state }
     }
 
-    pub fn mark_external_access_ended(mut self) -> PageLease {
-        if self.state == PAGE_STATE_ACTIVE || self.state == PAGE_STATE_CANCEL_REQUESTED {
-            self.state = PAGE_STATE_EXTERNAL_ACCESS_ENDED
-        }
-        return self
+    pub fn request_cancel(move self) -> PageLease {
+        let state = if self.state == PAGE_STATE_ACTIVE { PAGE_STATE_CANCEL_REQUESTED } else { self.state }
+        return (move self).with_state(state)
     }
 
-    pub fn finalize_unmap_once(mut self) -> (PageLease, Result[bool, PageLeaseErr]) {
+    pub fn mark_external_access_ended(move self) -> PageLease {
+        let can_end = self.state == PAGE_STATE_ACTIVE || self.state == PAGE_STATE_CANCEL_REQUESTED
+        let state = if can_end { PAGE_STATE_EXTERNAL_ACCESS_ENDED } else { self.state }
+        return (move self).with_state(state)
+    }
+
+    pub fn finalize_unmap_once(move self) -> (PageLease, Result[bool, PageLeaseErr]) {
         if self.state == PAGE_STATE_FINALIZED_ONCE {
-            return (self, Err(PageLeaseErr.AlreadyFinalized))
+            return (move self, Err(PageLeaseErr.AlreadyFinalized))
         }
         if self.state != PAGE_STATE_EXTERNAL_ACCESS_ENDED {
-            return (self, Err(PageLeaseErr.InFlightExternalAccess))
+            return (move self, Err(PageLeaseErr.InFlightExternalAccess))
         }
-        self.state = PAGE_STATE_FINALIZED_ONCE
-        return (self, Ok(true))
+        return ((move self).with_state(PAGE_STATE_FINALIZED_ONCE), Ok(true))
+    }
+
+    /// Discard the mapping token without authorizing unmap.
+    pub fn destroy(move self) -> void {
+        let PageLease { state: _state, .. } = move self
     }
 }
 
+@unique
 pub struct SuspendFrameCancelLedger {
-    pub frame_gen: u64,
-    pub pinned_for_ffi: bool,
-    pub cancel_requested: bool,
-    pub external_access_ended: bool,
-    pub cleanup_suspended_count: i64,
-    pub cleanup_completed_count: i64,
-    pub physically_freed: bool,
+    state: SuspendFrameCancelState,
+}
+
+struct SuspendFrameCancelState {
+    frame_gen: u64,
+    pinned_for_ffi: bool,
+    cancel_requested: bool,
+    external_access_ended: bool,
+    cleanup_suspended_count: i64,
+    cleanup_completed_count: i64,
+    physically_freed: bool,
 }
 
 impl SuspendFrameCancelLedger {
     @no_alloc
     @no_suspend
     pub fn new(frame_gen: u64, pinned_for_ffi: bool) -> SuspendFrameCancelLedger {
-        return SuspendFrameCancelLedger {
+        return SuspendFrameCancelLedger { state: SuspendFrameCancelState {
             frame_gen: frame_gen,
             pinned_for_ffi: pinned_for_ffi,
             cancel_requested: false,
@@ -108,34 +122,45 @@ impl SuspendFrameCancelLedger {
             cleanup_suspended_count: 0,
             cleanup_completed_count: 0,
             physically_freed: false,
-        }
+        } }
     }
 
     @no_alloc
     @no_suspend
-    pub fn on_late_io_completion(mut self, completion_gen: u64) -> (SuspendFrameCancelLedger, bool) {
-        if completion_gen != self.frame_gen {
-            return (self, false)
+    pub fn on_late_io_completion(move self, completion_gen: u64) -> (SuspendFrameCancelLedger, bool) {
+        let SuspendFrameCancelLedger { state: state } = move self
+        let mut ledger = state
+        if completion_gen != ledger.frame_gen {
+            return (SuspendFrameCancelLedger { state: ledger }, false)
         }
-        self.external_access_ended = true
-        return (self, true)
+        ledger.external_access_ended = true
+        return (SuspendFrameCancelLedger { state: ledger }, true)
     }
 
     @no_alloc
     @no_suspend
-    pub fn run_cleanup_with_resuspend(mut self) -> SuspendFrameCancelLedger {
-        self.cleanup_suspended_count += 1
-        self.cleanup_completed_count += 1
-        return self
+    pub fn run_cleanup_with_resuspend(move self) -> SuspendFrameCancelLedger {
+        let SuspendFrameCancelLedger { state: state } = move self
+        let mut ledger = state
+        ledger.cleanup_suspended_count += 1
+        ledger.cleanup_completed_count += 1
+        return SuspendFrameCancelLedger { state: ledger }
     }
 
     @no_alloc
     @no_suspend
-    pub fn try_reclaim_frame(mut self) -> (SuspendFrameCancelLedger, bool) {
-        if self.physically_freed || !self.external_access_ended || self.cleanup_completed_count != 1 {
-            return (self, false)
+    pub fn try_reclaim_frame(move self) -> (SuspendFrameCancelLedger, bool) {
+        let SuspendFrameCancelLedger { state: state } = move self
+        let mut ledger = state
+        if ledger.physically_freed || !ledger.external_access_ended || ledger.cleanup_completed_count != 1 {
+            return (SuspendFrameCancelLedger { state: ledger }, false)
         }
-        self.physically_freed = true
-        return (self, true)
+        ledger.physically_freed = true
+        return (SuspendFrameCancelLedger { state: ledger }, true)
+    }
+
+    /// Discard the tracking token without authorizing reclamation.
+    pub fn destroy(move self) -> void {
+        let SuspendFrameCancelLedger { state: _state } = move self
     }
 }
