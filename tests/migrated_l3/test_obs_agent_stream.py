@@ -17,6 +17,7 @@ import argparse
 import os
 from pathlib import Path
 import subprocess
+import shutil
 import tempfile
 import unittest
 
@@ -195,9 +196,17 @@ class AgentStreamTests(unittest.TestCase):
             TMP=str(cls.work),
             TEMP=str(cls.work),
         )
+        # This white-box probe imports compiler internals. Stage it inside a
+        # canonical distribution, as the shared Stage-1 harness does.
+        for tree in ("std", "core", "runtime", "x"):
+            shutil.copytree(ROOT / tree, cls.work / tree)
+        sources = cls.work / "compiler"
+        sources.mkdir()
+        cls.env.update(KEEL_SOURCE_ROOT=str(cls.work), KEEL_INSTALLED_ROOT=str(cls.work),
+                       KEEL_STD_DIR=str(cls.work / "std"), KOVA_STD_DIR=str(cls.work / "std"))
         for name in ("obs_agent_stream.keel", "runtime_abi.keel"):
-            (cls.work / name).write_bytes((STAGE1 / name).read_bytes())
-        cls.source = cls.work / "main.keel"
+            (sources / name).write_bytes((STAGE1 / name).read_bytes())
+        cls.source = sources / "main.keel"
         cls.source.write_text(PROBE, encoding="utf-8")
         cls.binary = cls.work / ("probe" + cls.compiler.suffix)
         result = subprocess.run(
