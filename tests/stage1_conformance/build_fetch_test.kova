@@ -52,7 +52,6 @@ fn test_fetch_unc_cache_path() {
     let native = fetch_must(fetch_filesystem_path("\\\\server\\share\\cache", "windows"))
     assert_msg(native == cache, "native UNC separators normalize to slashes")
     assert_msg(fetch_must(fetch_filesystem_path(root + "/cache/..", "windows")) == root, "UNC share is a root")
-    assert_msg(fetch_cache_root(root) == root, "cache ancestor resolution stops at the share")
     fetch_bad(fetch_filesystem_path(root + "/../cache", "windows"), "escapes")
     fetch_bad(fetch_filesystem_path("//server", "windows"), "invalid UNC path")
     assert_msg(fetch_must(fetch_filesystem_path("//server/share/cache", "linux")) == "/server/share/cache", "POSIX normalization")
@@ -99,6 +98,7 @@ fn main() -> i64 {
         fetch_fixture_dir(fs, "digest")
         test_fetch_validation(); test_fetch_unc_cache_path(); test_fetch_digest(root + "/digest"); test_fetch_sealing(root, fs); test_fetch_manifest(); test_fetch_locks(root, fs); test_fetch_cache_roots(root)
         test_fetch_paths(root, fs); test_fetch_symlinks(root, fs); test_fetch_git(root, fs); test_fetch_cache_git(root, fs)
+        test_fetch_cache_parent_resolution(root, fs)
     }
     println("build fetch conformance PASS"); return 0
 }
@@ -414,6 +414,26 @@ fn test_fetch_cache_roots(root: String) {
     fetch_test_cache_root(root, empty, "linux", root + "/.kova-cache", false)
     let _zero = fetch_test_env("KEEL_GLOBAL_CACHE", "0")
     fetch_test_cache_root(root, empty, "linux", root + "/.kova-cache", false)
+}
+
+fn test_fetch_cache_parent_resolution(root: String, fs: BuildCacheFs) {
+    fetch_fixture_dir(fs, "cache-parent-resolution/child")
+    let base = root + "/cache-parent-resolution"
+    let args = Vec[String].new(); defer args.destroy()
+    args.push("-s"); args.push(base + "/child"); args.push(base + "/ancestor")
+    fetch_fixture_command("ln", args)
+    args.clear(); args.push("-s"); args.push(base + "/missing"); args.push(base + "/cache")
+    fetch_fixture_command("ln", args)
+    defer {
+        let _ancestor = unsafe { keel_remove_file(base + "/ancestor") }
+        let _cache = unsafe { keel_remove_file(base + "/cache") }
+        fs.remove("cache-parent-resolution/child") catch {}
+        fs.remove("cache-parent-resolution") catch {}
+    }
+    let configured = base + "/ancestor/../cache"
+    fetch_bad(build_cache_root_path(configured + "/."), "symbolic link")
+    assert_eq(unsafe { keel_remove_file(base + "/cache") }, 0)
+    assert_msg(fetch_must(build_cache_root_path(configured)) == base + "/cache", "cache leaf follows the OS-resolved parent")
 }
 fn test_fetch_cache_git(root: String, fs: BuildCacheFs) {
     let handle = unsafe { keel_fs_os_open(root) }; defer { unsafe { keel_fs_os_destroy(handle) } }

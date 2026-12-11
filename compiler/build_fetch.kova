@@ -7,14 +7,14 @@ import std.workspace.{ManifestOption, ManifestDependency, BuildManifest, Manifes
     manifest_uint, manifest_scalar, manifest_fingerprint_valid, manifest_lower_hex, manifest_hash,
     manifest_http, build_manifest_destroy, manifest_package, manifest_end, manifest_package_path_valid,
     parse_manifest, BuildOptionValue}
-import runtime_abi.{keel_rt_host_os, keel_rt_host_realpath, has_drive_root, path_dirname, path_basename, path_join, path_relative}
+import runtime_abi.{keel_rt_host_os, keel_rt_host_realpath, has_drive_root, path_dirname, path_basename, path_join, path_relative, path_unc_share_end}
 import build_options
 import build_dag
 import std.bytes.{Bytes}
 import std.collections.{Vec}
 import build_cas
 import std.process.{Cmd}
-import std.text.{find_byte_offset, replace_all, to_lower}
+import std.text.{replace_all, to_lower}
 import std.internal.rt
 
 // Only filesystem and process primitives cross the runtime boundary. Validation, framing,
@@ -117,17 +117,6 @@ pub fn fetch_normal_path(path: String) -> Result[String, String] {
 pub fn fetch_within(root: String, path: String) -> bool {
     return path == root || build_text_starts(path, if build_text_ends(root, "/") { root } else { root + "/" })
 }
-fn fetch_unc_share_end(path: String) -> i64 {
-    if !build_text_starts(path, "//") { return -1 }
-    let Some(separator) = find_byte_offset(path, "/", 2) else { return -1 }
-    let end = find_byte_offset(path, "/", separator + 1) ?? { path.len }
-    let server = build_text_slice(path, 2, separator)
-    let share = build_text_slice(path, separator + 1, end)
-    if server == "" || server == "." || server == ".." || server == "?" ||
-        share == "" || share == "." || share == ".." { return -1 }
-    return end
-}
-
 // Native drive and UNC share prefixes belong to the filesystem root.
 // Manifest and local lockfile paths still use fetch_normal_path.
 fn fetch_filesystem_path(path: String, host_os: String) -> Result[String, String] {
@@ -137,7 +126,7 @@ fn fetch_filesystem_path(path: String, host_os: String) -> Result[String, String
         return Ok(build_text_slice(native, 0, 2) + (try fetch_normal_path(build_text_slice(native, 2, native.len))))
     }
     if build_text_starts(native, "//") {
-        let end = fetch_unc_share_end(native)
+        let end = path_unc_share_end(native)
         if end < 0 || !fetch_clean(native) || build_text_contains(native, ":") { return Err("invalid UNC path") }
         let root = build_text_slice(native, 0, end)
         if end == native.len { return Ok(root) }
@@ -601,36 +590,21 @@ fn fetch_state(root: String, options: FetchOptions, prior: FetchLock) -> Result[
     return fetch_state_for_os(root, options, prior, fetch_host_os())
 }
 fn fetch_host_os() -> String { return unsafe { keel_rt_host_os() } }
-// Resolve existing ancestors, including platform aliases such as /tmp on macOS,
-// without following a link at the cache entry itself. Missing suffixes stay lexical.
-fn fetch_cache_ancestor(path: String) -> String {
-    let real = fetch_realpath(path)
-    if real != "" { return real }
-    return fetch_cache_root(path)
-}
-fn fetch_cache_root(path: String) -> String {
-    if build_text_ends(path, "/") || fetch_unc_share_end(path) == path.len { return path }
-    return path_join(fetch_cache_ancestor(path_dirname(path)), path_basename(path))
-}
 fn fetch_state_for_os(root: String, options: FetchOptions, prior: FetchLock, host_os: String) -> Result[FetchState, String] {
     let configured_opt = unsafe { keel_env_get("KOVA_GLOBAL_CACHE") }
     let opt = if configured_opt != "" { configured_opt } else { unsafe { keel_env_get("KEEL_GLOBAL_CACHE") } }
     let global = build_cas_has_explicit_root() || (opt != "" && opt != "0" && opt != "false")
     let cache = if global {
         let selected = build_cas_resolve_root("", host_os)
-        let configured = fetch_cache_root(try fetch_filesystem_path(selected.configured, host_os))
-        let actual = fetch_realpath(configured)
-        if actual != "" && actual != configured { return Err("Git cache path contains a symbolic link: " + configured) }
+        if selected.error != "" { return Err(selected.error) }
         selected.path
-    } else { fetch_cache_root(try fetch_join(root, ".kova-cache", host_os)) }
+    } else { try build_cache_root_path(path_join(root, ".kova-cache")) }
     return Ok(FetchState { root: root, cache: cache, global: global, options: options, prior: prior,
         result: FetchLock { entries: Vec[FetchLockEntry].new() }, sources: Vec[DependencySource].new(), visiting: Vec[String].new(), selected: Vec[String].new(), links: Vec[ManifestEntry].new() })
 }
 fn fetch_open_directory(path: String) -> Result[BuildCacheFs, String] {
-    let actual = fetch_realpath(path)
-    if actual != "" && actual != path { return Err("Git cache path contains a symbolic link: " + path) }
     let opened = BuildCacheFs.open(path) catch {
-        if build_text_ends(path, "/") || fetch_unc_share_end(path) == path.len { return Err("cannot open Git cache root") }
+        if build_text_ends(path, "/") || path_unc_share_end(path) == path.len { return Err("cannot open Git cache root") }
         let parent = path_dirname(path); let leaf = path_basename(path)
         let fs = try fetch_open_directory(parent); defer fs.destroy()
         fs.mkdir_all(leaf) catch { return Err("cannot create Git cache") }
@@ -702,7 +676,7 @@ fn fetch_checkout(state: FetchState, dep: ManifestDependency, source: FetchGitSo
     }, None => {} }
     if state.options.offline { return Err("offline Git dependency is missing from cache: " + dep.package) }
     let fs = try fetch_open_directory(state.cache); defer fs.destroy()
-    if fetch_realpath(state.cache) != state.cache { return Err("Git cache path contains a symbolic link") }
+    let _cache = try build_cache_validate_leaf(state.cache)
     let staging = fs.temp_dir() catch { return Err("cannot create fetch staging directory") }
     let handle = unsafe { keel_fs_os_open(state.cache) }; defer { unsafe { keel_fs_os_destroy(handle) } }
     defer fetch_remove_tree(state.cache, fs, handle, staging, 0)

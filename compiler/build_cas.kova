@@ -62,7 +62,7 @@ pub fn build_cas_close(cache: BuildCas) {
     if cache.pin != 0 { unsafe { keel_rt_host_unlock_file(cache.pin) } }
     cache.fs.destroy()
 }
-pub struct BuildCasRoot { pub path: String, pub source: String, pub configured: String, }
+pub struct BuildCasRoot { pub path: String, pub source: String, error: String = "", }
 
 const BUILD_CAS_ROOT_VARIABLES: [3]String = ["KOVA_CACHE_DIR", "KEEL_CACHE_DIR", "KEEL_GLOBAL_CACHE_DIR"]
 
@@ -105,35 +105,76 @@ fn build_cas_normalize_path(path: String) -> String {
     return if result == "" { "." } else { result }
 }
 
+fn build_cache_validate_leaf(path: String) -> Result[String, String] {
+    let status = Bytes.with_capacity(4) catch { return Err("cannot allocate cache leaf status") }
+    defer status.destroy()
+    let is_link = unsafe { builtin.ptr_cast[*mut i32](status.as_mut_ptr()) }
+    let canonical = unsafe { keel_rt_host_resolve_leaf(path, is_link) }
+    if unsafe { *is_link } != 0 { return Err("Git cache path contains a symbolic link: " + path) }
+    return Ok(if canonical == "" { path } else { canonical })
+}
+
+fn build_cache_root_path(path: String) -> Result[String, String] {
+    let windows = unsafe { keel_rt_host_os() } == "windows"
+    let drive = windows && has_drive_root(path)
+    let unc = windows && build_cas_is_unc(path)
+    let share_end = if unc { path_unc_share_end(path) } else { -1 }
+    if unc && share_end < 0 { return Err("invalid UNC path") }
+    let root_end = if unc { share_end } else if drive { 3 } else { 1 }
+    for i in (if drive { 2 } else { 0 })..path.len {
+        let byte = str_at(path, i)
+        if byte < 32 || byte == 127 || byte == 58 || byte == 92 { return Err("invalid cache path") }
+    }
+    // Strip directory markers so a trailing slash or /. cannot hide a link.
+    let mut end = path.len
+    while end > root_end {
+        if str_at(path, end - 1) == 47 { end -= 1 }
+        else if str_at(path, end - 1) == 46 && str_at(path, end - 2) == 47 { end -= 1 }
+        else { break }
+    }
+    let clean = str_slice(path, 0, end)
+    if end == root_end { return build_cache_validate_leaf(clean) }
+    let leaf = path_basename(clean)
+    let parent = if leaf == ".." { clean } else { path_dirname(clean) }
+    // Resolve the original parent before interpreting parent-directory components.
+    // An unreachable UNC share still needs a lexical path for cache diagnostics.
+    let base = if unc {
+        let real = host_root_path(parent)
+        if real == "" { build_cas_normalize_path(parent) } else { real }
+    } else { host_weak_path(parent) }
+    return build_cache_validate_leaf(if leaf == ".." { base } else { path_join(base, leaf) })
+}
+
 fn build_cas_root(path: String, source: String) -> BuildCasRoot {
     let normalized = if unsafe { keel_rt_host_os() } == "windows" || starts_with(path, "\\\\") {
         replace_all(path, "\\", "/")
     } else { path }
     let absolute = if str_starts_with(normalized, "/") || has_drive_root(normalized) { normalized }
         else { path_join(host_root_path("."), normalized) }
-    // A missing or unreachable share has no local ancestor to canonicalize.
-    let resolved = if build_cas_is_unc(absolute) { build_cas_normalize_path(absolute) } else { host_weak_path(absolute) }
-    return BuildCasRoot { path: resolved, source: source, configured: absolute }
+    let resolved = build_cache_root_path(absolute) catch error {
+        return BuildCasRoot { path: "", source: source, error: error }
+    }
+    return BuildCasRoot { path: resolved, source: source }
 }
 
 pub fn build_cas_resolve_root(override: String, host_os: String) -> BuildCasRoot {
-    let unset = BuildCasRoot { path: "", source: "", configured: "" }
+    let unset = BuildCasRoot { path: "", source: "" }
     let explicit = if override == "" { unset } else { build_cas_root(override, "explicit") }
     let mut selected = unset
     for name in BUILD_CAS_ROOT_VARIABLES {
         let value = unsafe { keel_env_get(name) }
         if value == "" { continue }
         let candidate = build_cas_root(value, name)
-        if selected.path == "" { selected = candidate }
+        if selected.source == "" { selected = candidate }
         else if selected.path != candidate.path {
-            let winner = if explicit.path == "" { selected.source + "='" + selected.path + "'" }
+            let winner = if explicit.source == "" { selected.source + "='" + selected.path + "'" }
                 else { "explicit cache root '" + explicit.path + "'" }
             let _written = stage1_stderr("warning: conflicting cache roots " + selected.source + "='" +
                 selected.path + "' and " + name + "='" + candidate.path + "'. Using " + winner + "\n")
         }
     }
-    if explicit.path != "" { return explicit }
-    if selected.path != "" { return selected }
+    if explicit.source != "" { return explicit }
+    if selected.source != "" { return selected }
     let home_name = if host_os == "windows" && unsafe { keel_env_get("HOME") } == "" { "USERPROFILE" } else { "HOME" }
     let home = unsafe { keel_env_get(home_name) }
     if home != "" { return build_cas_root(home + "/.cache/kova", home_name) }

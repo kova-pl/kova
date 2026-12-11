@@ -240,6 +240,18 @@ class FetchTests(Case):
         write(self.work / "nested" / "mod.kova", 'Mod {name: "nested"}')
         return app, lib
 
+    @unittest.skipUnless(os.name == "nt", "Windows cache directory casing")
+    def test_path_project_accepts_cache_leaf_case_mismatch(self) -> None:
+        app, _ = self.path_project()
+        write(app / "src" / "main.kova", "package app\nfn main() -> i64 { 0 }\n")
+        cache = self.work / "Global-Cache"
+        cache.mkdir()
+        env = {**self.env, "KOVA_CACHE_DIR": str(self.work / "GLOBAL-CACHE")}
+        self.ok(["fetch", app], env=env)
+        self.ok(["check", app], env=env)
+        info = json.loads(self.ok(["cache", "info", "--format=json"], env=env).stdout)
+        self.assertEqual(Path(info["global_cache"]).name, cache.name)
+
     def test_path_fetch_writes_deterministic_lock(self) -> None:
         # test_fetch_path_dependencies: success plus "relative path dependency
         # and digest" and "deterministic path lock".
@@ -419,22 +431,50 @@ class GitFetchTests(Case):
         self.assertEqual(read(self.app / "kova.lock"), updated)
 
     def test_git_fetch_rejects_symlinked_cache_leaf(self) -> None:
-        # test_fetch_git_dependencies: symlinked cache leaf with and without
-        # trailing slash reports "symbolic link".
         self.ok(["fetch", self.app])
         target = self.work / "cache-target"
         link = self.work / "cache-link"
         target.mkdir()
         try:
-            link.symlink_to(target)
+            link.symlink_to(target, target_is_directory=True)
         except (OSError, NotImplementedError):
             self.skipTest("host does not permit directory symlinks")
-        for value in (str(link), str(link) + "/"):
+        for value in (str(link), str(link) + "/", str(link) + "/."):
             env = {k: v for k, v in self.env.items() if k not in ("KEEL_GLOBAL_CACHE_DIR", "KEEL_GLOBAL_CACHE")}
             env["KEEL_CACHE_DIR"] = value
             result = self.invoke(["fetch", self.app], env=env)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("symbolic link", result.stderr)
+
+    @unittest.skipIf(os.name == "nt", "POSIX symlink and parent resolution")
+    def test_git_fetch_and_cas_resolve_parent_before_checking_leaf(self) -> None:
+        parent = self.work / "parent"
+        child = parent / "child"
+        child.mkdir(parents=True)
+        ancestor = self.work / "ancestor"
+        ancestor.symlink_to(child, target_is_directory=True)
+        lexical_cache = self.work / "cache"
+        lexical_cache.mkdir()
+        cache = parent / "cache"
+        target = self.work / "target"
+        target.mkdir()
+        cache.symlink_to(target, target_is_directory=True)
+        configured = ancestor / ".." / "cache"
+        env = {**self.env, "KOVA_CACHE_DIR": str(configured)}
+        for args in (["fetch", self.app], ["cache", "info", "--format=json"]):
+            result = self.invoke(args, env=env)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("symbolic link", result.stderr)
+        self.assertEqual(list(target.iterdir()), [])
+
+        cache.unlink()
+        self.ok(["fetch", self.app], env=env)
+        digest = self.entries(self.app)[0]["hash"][7:]
+        self.assertTrue((cache / "p" / digest[:2] / digest / "mod.kova").is_file())
+        self.assertEqual(list(lexical_cache.iterdir()), [])
+        info = json.loads(self.ok(["cache", "info", "--format=json"], env=env).stdout)
+        self.assertEqual(Path(info["global_cache"]), cache)
+        self.ok(["fetch", self.app, "--offline"], env=env)
 
     def test_fetch_publishes_read_only_content_addressed_package(self) -> None:
         self.ok(["fetch", self.app])
