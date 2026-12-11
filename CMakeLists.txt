@@ -2213,7 +2213,47 @@ add_custom_command(OUTPUT "${_kova_std_index}"
     VERBATIM
     COMMENT "Generating the offline std capability index")
 add_custom_target(std-capability-index ALL DEPENDS "${_kova_std_index}")
-install(DIRECTORY "${_kova_std_index_dir}/" DESTINATION index)
+install(DIRECTORY "${_kova_std_index_dir}/" DESTINATION index OPTIONAL)
+
+set(KOVA_STD_TARGETS "" CACHE STRING "Semicolon-separated target triples for std-precompile (default: host)")
+set(_kova_std_targets ${KOVA_STD_TARGETS})
+if(NOT _kova_std_targets)
+    if(_keel_musl_triple)
+        set(_kova_std_targets "${_keel_musl_triple}")
+    elseif(APPLE)
+        set(_kova_std_targets "${CMAKE_SYSTEM_PROCESSOR}-apple-darwin")
+    elseif(CMAKE_C_COMPILER_TARGET)
+        set(_kova_std_targets "${CMAKE_C_COMPILER_TARGET}")
+    elseif(KEEL_WASM_CLANG)
+        execute_process(COMMAND "${KEEL_WASM_CLANG}" -dumpmachine
+            OUTPUT_VARIABLE _kova_std_targets OUTPUT_STRIP_TRAILING_WHITESPACE)
+    endif()
+endif()
+set(_kova_std_sdk "${CMAKE_CURRENT_BINARY_DIR}/std-sdk")
+set(_kova_std_precompile "${CMAKE_CURRENT_SOURCE_DIR}/scripts/precompile_std.py")
+set(_kova_std_archives)
+if(KEEL_WASM_AR AND _kova_std_targets)
+    list(REMOVE_DUPLICATES _kova_std_targets)
+    foreach(triple IN LISTS _kova_std_targets)
+        if(NOT triple MATCHES "^[A-Za-z0-9_]+(-[A-Za-z0-9_.]+)(-[A-Za-z0-9_.]+)+$")
+            message(FATAL_ERROR "Invalid KOVA_STD_TARGETS triple: ${triple}")
+        endif()
+        set(archive "${_kova_std_sdk}/kova-std-${triple}.tar.gz")
+        add_custom_command(OUTPUT "${archive}"
+            BYPRODUCTS "${_kova_std_sdk}/std/cache/${triple}/packages.json"
+            COMMAND "${Python3_EXECUTABLE}" "${_kova_std_precompile}"
+                --out "${_kova_std_sdk}" --target "${triple}" --kova "${_keel_public_exe}"
+                --ar "${KEEL_WASM_AR}" --clang "${KEEL_WASM_CLANG}" --index "${_kova_std_index_dir}"
+            DEPENDS kova "${_keel_stage1_exe}" "${_kova_std_precompile}" "${_kova_std_index}"
+                ${_keel_std_sources} ${_keel_tier0_sources}
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+            COMMENT "Precompiling std batteries for ${triple}"
+            VERBATIM)
+        list(APPEND _kova_std_archives "${archive}")
+    endforeach()
+    add_custom_target(std-precompile DEPENDS ${_kova_std_archives})
+    install(DIRECTORY "${_kova_std_sdk}/std/cache/" DESTINATION std/cache OPTIONAL)
+endif()
 install(DIRECTORY core/ DESTINATION core FILES_MATCHING PATTERN "*.kova")
 install(DIRECTORY x/ DESTINATION x FILES_MATCHING PATTERN "*.kova")
 install(DIRECTORY runtime/ DESTINATION runtime FILES_MATCHING PATTERN "*.kova" PATTERN "*.def")
