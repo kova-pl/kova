@@ -1,0 +1,675 @@
+//! Standalone Linux x86_64 direct machine-code encoder (KOV-1391 / M0).
+//! Encodes integer, memory, control-flow, relocation, and SSE2 floating-point
+//! instructions directly into a contiguous ByteBuffer with 32-bit branch fixups.
+
+package direct_x86_64
+
+import stage1.opt.elf64_direct_writer.{
+    ElfError, ElfRelocation, R_X86_64_PC32, R_X86_64_PLT32,
+    binary_buffer, binary_patch_le,
+}
+import std.bytes.{ByteBuffer}
+import std.collections.{Vec}
+
+pub const RAX: i64 = 0
+pub const RCX: i64 = 1
+pub const RDX: i64 = 2
+pub const RBX: i64 = 3
+pub const RSP: i64 = 4
+pub const RBP: i64 = 5
+pub const RSI: i64 = 6
+pub const RDI: i64 = 7
+pub const R8: i64 = 8
+pub const R9: i64 = 9
+pub const R10: i64 = 10
+pub const R11: i64 = 11
+pub const R12: i64 = 12
+pub const R13: i64 = 13
+pub const R14: i64 = 14
+pub const R15: i64 = 15
+
+pub const XMM0: i64 = 0
+pub const XMM1: i64 = 1
+pub const XMM2: i64 = 2
+pub const XMM3: i64 = 3
+pub const XMM4: i64 = 4
+pub const XMM5: i64 = 5
+pub const XMM6: i64 = 6
+pub const XMM7: i64 = 7
+
+pub const CC_O: i64 = 0
+pub const CC_NO: i64 = 1
+pub const CC_B: i64 = 2
+pub const CC_AE: i64 = 3
+pub const CC_E: i64 = 4
+pub const CC_NE: i64 = 5
+pub const CC_BE: i64 = 6
+pub const CC_A: i64 = 7
+pub const CC_S: i64 = 8
+pub const CC_NS: i64 = 9
+pub const CC_P: i64 = 10
+pub const CC_NP: i64 = 11
+pub const CC_L: i64 = 12
+pub const CC_GE: i64 = 13
+pub const CC_LE: i64 = 14
+pub const CC_G: i64 = 15
+
+pub const ALU_ADD: i64 = 0
+pub const ALU_OR: i64 = 1
+pub const ALU_AND: i64 = 4
+pub const ALU_SUB: i64 = 5
+pub const ALU_XOR: i64 = 6
+pub const ALU_CMP: i64 = 7
+pub const ALU_IMUL: i64 = 8
+pub const ALU_TEST: i64 = 9
+
+pub const SHIFT_SHL: i64 = 4
+pub const SHIFT_SHR: i64 = 5
+pub const SHIFT_SAR: i64 = 7
+
+pub fn sysv_arg_gpr(idx: i64) -> i64 {
+    if idx == 0 { return RDI }
+    if idx == 1 { return RSI }
+    if idx == 2 { return RDX }
+    if idx == 3 { return RCX }
+    if idx == 4 { return R8 }
+    if idx == 5 { return R9 }
+    return -1
+}
+
+pub struct X64Fixup {
+    pub patch_offset: i64,
+    pub next_ip: i64,
+    pub label_id: i64,
+}
+
+pub struct X64Encoder {
+    pub buf: ByteBuffer,
+    pub labels: Vec[i64],
+    pub fixups: Vec[X64Fixup],
+    pub relocs: Vec[ElfRelocation],
+}
+
+pub fn x64_new() -> Result[X64Encoder, String] {
+    let buf = binary_buffer(4096) catch { return Err("cannot allocate x86_64 code buffer") }
+    return Ok(X64Encoder {
+        buf: buf,
+        labels: Vec[i64].new(),
+        fixups: Vec[X64Fixup].new(),
+        relocs: Vec[ElfRelocation].new(),
+    })
+}
+
+pub fn x64_destroy(enc: X64Encoder) {
+    let buf = enc.buf
+    let labels = enc.labels
+    let fixups = enc.fixups
+    let relocs = enc.relocs
+    buf.destroy()
+    labels.destroy()
+    fixups.destroy()
+    relocs.destroy()
+}
+
+pub fn x64_pos(enc: X64Encoder) -> i64 {
+    return enc.buf.len()
+}
+
+pub fn x64_b(enc: X64Encoder, b: i64) {
+    enc.buf.push_byte(builtin.truncate[u8](builtin.bitcast[u64](b))) catch {}
+}
+
+pub fn x64_u16(enc: X64Encoder, v: i64) {
+    x64_b(enc, v & 255)
+    x64_b(enc, (v >> 8) & 255)
+}
+
+pub fn x64_i32(enc: X64Encoder, v: i64) {
+    let u = builtin.bitcast[u64](v)
+    x64_b(enc, builtin.lossy_to[i64](u & 255))
+    x64_b(enc, builtin.lossy_to[i64]((u >> 8) & 255))
+    x64_b(enc, builtin.lossy_to[i64]((u >> 16) & 255))
+    x64_b(enc, builtin.lossy_to[i64]((u >> 24) & 255))
+}
+
+pub fn x64_u64(enc: X64Encoder, u: u64) {
+    let mut i: i64 = 0
+    while i < 8 {
+        x64_b(enc, builtin.lossy_to[i64]((u >> builtin.bitcast[u64](i * 8)) & 255))
+        i += 1
+    }
+}
+
+pub fn x64_fits_i8(v: i64) -> bool {
+    return v >= -128 && v <= 127
+}
+
+pub fn x64_fits_i32(v: i64) -> bool {
+    return v >= -2147483648 && v <= 2147483647
+}
+
+pub fn x64_rex(enc: X64Encoder, w: bool, r: i64, x: i64, b: i64, force_byte: bool) {
+    let mut bits: i64 = 0
+    if w { bits = bits | 8 }
+    if (r & 8) != 0 { bits = bits | 4 }
+    if (x & 8) != 0 { bits = bits | 2 }
+    if (b & 8) != 0 { bits = bits | 1 }
+    if bits != 0 || force_byte {
+        x64_b(enc, 0x40 | bits)
+    }
+}
+
+pub fn x64_modrm(enc: X64Encoder, md: i64, reg: i64, rm: i64) {
+    x64_b(enc, ((md & 3) << 6) | ((reg & 7) << 3) | (rm & 7))
+}
+
+pub fn x64_mem_modrm(enc: X64Encoder, reg_field: i64, base: i64, disp: i64) {
+    let low = base & 7
+    let need_sib = low == 4
+    if disp == 0 && low != 5 {
+        x64_modrm(enc, 0, reg_field, low)
+        if need_sib { x64_b(enc, 0x24) }
+    } else if x64_fits_i8(disp) {
+        x64_modrm(enc, 1, reg_field, low)
+        if need_sib { x64_b(enc, 0x24) }
+        x64_b(enc, disp & 255)
+    } else {
+        x64_modrm(enc, 2, reg_field, low)
+        if need_sib { x64_b(enc, 0x24) }
+        x64_i32(enc, disp)
+    }
+}
+
+pub fn x64_new_label(enc: X64Encoder) -> i64 {
+    let id = enc.labels.len()
+    enc.labels.push(-1)
+    return id
+}
+
+pub fn x64_bind_label(enc: X64Encoder, label_id: i64) {
+    let _set = enc.labels.set(label_id, enc.buf.len())
+}
+
+pub fn x64_resolve_fixups(enc: X64Encoder) -> Result[void, String] {
+    let mut i: i64 = 0
+    while i < enc.fixups.len() {
+        let fx = enc.fixups.index_get(i)
+        let target = enc.labels.index_get(fx.label_id)
+        if target < 0 { return Err("unbound x86_64 branch label") }
+        let rel = target - fx.next_ip
+        if !x64_fits_i32(rel) { return Err("x86_64 branch displacement exceeds 32-bit range") }
+        binary_patch_le(enc.buf, fx.patch_offset, builtin.bitcast[u64](rel), 4)
+        i += 1
+    }
+    enc.fixups.clear()
+    return Ok(void)
+}
+
+pub fn x64_push(enc: X64Encoder, reg: i64) {
+    if (reg & 8) != 0 { x64_b(enc, 0x41) }
+    x64_b(enc, 0x50 + (reg & 7))
+}
+
+pub fn x64_pop(enc: X64Encoder, reg: i64) {
+    if (reg & 8) != 0 { x64_b(enc, 0x41) }
+    x64_b(enc, 0x58 + (reg & 7))
+}
+
+pub fn x64_ret(enc: X64Encoder) {
+    x64_b(enc, 0xC3)
+}
+
+pub fn x64_ud2(enc: X64Encoder) {
+    x64_b(enc, 0x0F)
+    x64_b(enc, 0x0B)
+}
+
+pub fn x64_mov_rr64(enc: X64Encoder, dst: i64, src: i64) {
+    if dst == src { return }
+    x64_rex(enc, true, src, 0, dst, false)
+    x64_b(enc, 0x89)
+    x64_modrm(enc, 3, src, dst)
+}
+
+pub fn x64_mov_ri64(enc: X64Encoder, dst: i64, bits: u64) {
+    if bits == 0 {
+        x64_rex(enc, false, dst, 0, dst, false)
+        x64_b(enc, 0x31)
+        x64_modrm(enc, 3, dst, dst)
+        return
+    }
+    if bits <= 0x7FFFFFFF {
+        if (dst & 8) != 0 { x64_b(enc, 0x41) }
+        x64_b(enc, 0xB8 + (dst & 7))
+        x64_i32(enc, builtin.bitcast[i64](bits))
+        return
+    }
+    let signed = builtin.bitcast[i64](bits)
+    if signed >= -2147483648 && signed < 0 {
+        x64_rex(enc, true, 0, 0, dst, false)
+        x64_b(enc, 0xC7)
+        x64_modrm(enc, 3, 0, dst)
+        x64_i32(enc, signed)
+        return
+    }
+    x64_rex(enc, true, 0, 0, dst, false)
+    x64_b(enc, 0xB8 + (dst & 7))
+    x64_u64(enc, bits)
+}
+
+pub fn x64_sub_rsp(enc: X64Encoder, bytes: i64) {
+    if bytes == 0 { return }
+    x64_rex(enc, true, 0, 0, RSP, false)
+    if x64_fits_i8(bytes) {
+        x64_b(enc, 0x83)
+        x64_modrm(enc, 3, 5, RSP)
+        x64_b(enc, bytes & 255)
+    } else {
+        x64_b(enc, 0x81)
+        x64_modrm(enc, 3, 5, RSP)
+        x64_i32(enc, bytes)
+    }
+}
+
+pub fn x64_add_rsp(enc: X64Encoder, bytes: i64) {
+    if bytes == 0 { return }
+    x64_rex(enc, true, 0, 0, RSP, false)
+    if x64_fits_i8(bytes) {
+        x64_b(enc, 0x83)
+        x64_modrm(enc, 3, 0, RSP)
+        x64_b(enc, bytes & 255)
+    } else {
+        x64_b(enc, 0x81)
+        x64_modrm(enc, 3, 0, RSP)
+        x64_i32(enc, bytes)
+    }
+}
+
+pub fn x64_lea_mem(enc: X64Encoder, dst: i64, base: i64, disp: i64) {
+    x64_rex(enc, true, dst, 0, base, false)
+    x64_b(enc, 0x8D)
+    x64_mem_modrm(enc, dst, base, disp)
+}
+
+pub fn x64_lea_rip_symbol(enc: X64Encoder, dst: i64, symbol: String, addend_extra: i64) {
+    x64_rex(enc, true, dst, 0, 0, false)
+    x64_b(enc, 0x8D)
+    x64_modrm(enc, 0, dst, 5)
+    let rel_off = enc.buf.len()
+    x64_i32(enc, 0)
+    enc.relocs.push(ElfRelocation {
+        offset: rel_off,
+        target: symbol,
+        kind: R_X86_64_PC32,
+        addend: addend_extra - 4,
+    })
+}
+
+pub fn x64_load_mem(enc: X64Encoder, dst: i64, base: i64, disp: i64, size_bytes: i64, signed: bool) {
+    if size_bytes == 1 {
+        x64_rex(enc, signed, dst, 0, base, false)
+        x64_b(enc, 0x0F)
+        x64_b(enc, if signed { 0xBE } else { 0xB6 })
+        x64_mem_modrm(enc, dst, base, disp)
+    } else if size_bytes == 2 {
+        x64_rex(enc, signed, dst, 0, base, false)
+        x64_b(enc, 0x0F)
+        x64_b(enc, if signed { 0xBF } else { 0xB7 })
+        x64_mem_modrm(enc, dst, base, disp)
+    } else if size_bytes == 4 {
+        if signed {
+            x64_rex(enc, true, dst, 0, base, false)
+            x64_b(enc, 0x63)
+            x64_mem_modrm(enc, dst, base, disp)
+        } else {
+            x64_rex(enc, false, dst, 0, base, false)
+            x64_b(enc, 0x8B)
+            x64_mem_modrm(enc, dst, base, disp)
+        }
+    } else {
+        x64_rex(enc, true, dst, 0, base, false)
+        x64_b(enc, 0x8B)
+        x64_mem_modrm(enc, dst, base, disp)
+    }
+}
+
+pub fn x64_store_mem(enc: X64Encoder, src: i64, base: i64, disp: i64, size_bytes: i64) {
+    if size_bytes == 1 {
+        x64_rex(enc, false, src, 0, base, src >= 4)
+        x64_b(enc, 0x88)
+        x64_mem_modrm(enc, src, base, disp)
+    } else if size_bytes == 2 {
+        x64_b(enc, 0x66)
+        x64_rex(enc, false, src, 0, base, false)
+        x64_b(enc, 0x89)
+        x64_mem_modrm(enc, src, base, disp)
+    } else if size_bytes == 4 {
+        x64_rex(enc, false, src, 0, base, false)
+        x64_b(enc, 0x89)
+        x64_mem_modrm(enc, src, base, disp)
+    } else {
+        x64_rex(enc, true, src, 0, base, false)
+        x64_b(enc, 0x89)
+        x64_mem_modrm(enc, src, base, disp)
+    }
+}
+
+pub fn x64_alu_rr(enc: X64Encoder, op: i64, dst: i64, src: i64, bits: i64) {
+    let w = bits == 64
+    if op == ALU_IMUL {
+        if bits == 16 { x64_b(enc, 0x66) }
+        x64_rex(enc, w, dst, 0, src, false)
+        x64_b(enc, 0x0F)
+        x64_b(enc, 0xAF)
+        x64_modrm(enc, 3, dst, src)
+        return
+    }
+    if op == ALU_TEST {
+        if bits == 8 {
+            x64_rex(enc, false, src, 0, dst, src >= 4 || dst >= 4)
+            x64_b(enc, 0x84)
+            x64_modrm(enc, 3, src, dst)
+        } else {
+            if bits == 16 { x64_b(enc, 0x66) }
+            x64_rex(enc, w, src, 0, dst, false)
+            x64_b(enc, 0x85)
+            x64_modrm(enc, 3, src, dst)
+        }
+        return
+    }
+    let byte_op = bits == 8
+    let base_opc = if op == ALU_ADD { 0x00 }
+        else if op == ALU_OR { 0x08 }
+        else if op == ALU_AND { 0x20 }
+        else if op == ALU_SUB { 0x28 }
+        else if op == ALU_XOR { 0x30 }
+        else { 0x38 }
+    if byte_op {
+        x64_rex(enc, false, src, 0, dst, src >= 4 || dst >= 4)
+        x64_b(enc, base_opc)
+        x64_modrm(enc, 3, src, dst)
+    } else {
+        if bits == 16 { x64_b(enc, 0x66) }
+        x64_rex(enc, w, src, 0, dst, false)
+        x64_b(enc, base_opc + 1)
+        x64_modrm(enc, 3, src, dst)
+    }
+}
+
+pub fn x64_cmp_ri(enc: X64Encoder, reg: i64, imm: i64, bits: i64) {
+    let w = bits == 64
+    if bits == 16 { x64_b(enc, 0x66) }
+    x64_rex(enc, w, 0, 0, reg, bits == 8 && reg >= 4)
+    if bits == 8 {
+        x64_b(enc, 0x80)
+        x64_modrm(enc, 3, 7, reg)
+        x64_b(enc, imm & 255)
+    } else if x64_fits_i8(imm) {
+        x64_b(enc, 0x83)
+        x64_modrm(enc, 3, 7, reg)
+        x64_b(enc, imm & 255)
+    } else {
+        x64_b(enc, 0x81)
+        x64_modrm(enc, 3, 7, reg)
+        x64_i32(enc, imm)
+    }
+}
+
+pub fn x64_add_ri64(enc: X64Encoder, reg: i64, imm: i64) {
+    if imm == 0 { return }
+    x64_rex(enc, true, 0, 0, reg, false)
+    if x64_fits_i8(imm) {
+        x64_b(enc, 0x83)
+        x64_modrm(enc, 3, 0, reg)
+        x64_b(enc, imm & 255)
+    } else {
+        x64_b(enc, 0x81)
+        x64_modrm(enc, 3, 0, reg)
+        x64_i32(enc, imm)
+    }
+}
+
+pub fn x64_neg(enc: X64Encoder, reg: i64, bits: i64) {
+    if bits == 16 { x64_b(enc, 0x66) }
+    x64_rex(enc, bits == 64, 0, 0, reg, bits == 8 && reg >= 4)
+    x64_b(enc, if bits == 8 { 0xF6 } else { 0xF7 })
+    x64_modrm(enc, 3, 3, reg)
+}
+
+pub fn x64_not(enc: X64Encoder, reg: i64, bits: i64) {
+    if bits == 16 { x64_b(enc, 0x66) }
+    x64_rex(enc, bits == 64, 0, 0, reg, bits == 8 && reg >= 4)
+    x64_b(enc, if bits == 8 { 0xF6 } else { 0xF7 })
+    x64_modrm(enc, 3, 2, reg)
+}
+
+pub fn x64_shift_cl(enc: X64Encoder, subop: i64, dst: i64, bits: i64) {
+    if bits == 16 { x64_b(enc, 0x66) }
+    x64_rex(enc, bits == 64, 0, 0, dst, bits == 8 && dst >= 4)
+    x64_b(enc, if bits == 8 { 0xD2 } else { 0xD3 })
+    x64_modrm(enc, 3, subop, dst)
+}
+
+pub fn x64_rot_cl(enc: X64Encoder, left: bool, dst: i64, bits: i64) {
+    x64_rex(enc, bits == 64, 0, 0, dst, false)
+    x64_b(enc, 0xD3)
+    x64_modrm(enc, 3, if left { 0 } else { 1 }, dst)
+}
+
+pub fn x64_div_rem(enc: X64Encoder, divisor: i64, bits: i64, signed: bool) {
+    if signed {
+        if bits == 64 {
+            x64_b(enc, 0x48)
+            x64_b(enc, 0x99) // cqo
+        } else {
+            x64_b(enc, 0x99) // cdq
+        }
+    } else {
+        x64_mov_ri64(enc, RDX, 0)
+    }
+    let eff_bits = if bits == 64 { 64 } else { 32 }
+    x64_rex(enc, eff_bits == 64, 0, 0, divisor, false)
+    x64_b(enc, 0xF7)
+    x64_modrm(enc, 3, if signed { 7 } else { 6 }, divisor)
+}
+
+pub fn x64_sign_or_zero_extend_in_place(enc: X64Encoder, reg: i64, bits: i64, signed: bool) {
+    if bits == 64 { return }
+    if bits == 1 {
+        x64_rex(enc, false, 0, 0, reg, false)
+        x64_b(enc, 0x83)
+        x64_modrm(enc, 3, 4, reg)
+        x64_b(enc, 1)
+        return
+    }
+    if bits == 8 {
+        x64_rex(enc, signed, reg, 0, reg, reg >= 4)
+        x64_b(enc, 0x0F)
+        x64_b(enc, if signed { 0xBE } else { 0xB6 })
+        x64_modrm(enc, 3, reg, reg)
+        return
+    }
+    if bits == 16 {
+        x64_rex(enc, signed, reg, 0, reg, false)
+        x64_b(enc, 0x0F)
+        x64_b(enc, if signed { 0xBF } else { 0xB7 })
+        x64_modrm(enc, 3, reg, reg)
+        return
+    }
+    if bits == 32 {
+        if signed {
+            x64_rex(enc, true, reg, 0, reg, false)
+            x64_b(enc, 0x63)
+            x64_modrm(enc, 3, reg, reg)
+        } else {
+            x64_rex(enc, false, reg, 0, reg, false)
+            x64_b(enc, 0x89)
+            x64_modrm(enc, 3, reg, reg)
+        }
+    }
+}
+
+pub fn x64_setcc_zx64(enc: X64Encoder, cc: i64, dst: i64) {
+    x64_rex(enc, false, 0, 0, dst, dst >= 4)
+    x64_b(enc, 0x0F)
+    x64_b(enc, 0x90 + (cc & 15))
+    x64_modrm(enc, 3, 0, dst)
+    x64_rex(enc, false, dst, 0, dst, dst >= 4)
+    x64_b(enc, 0x0F)
+    x64_b(enc, 0xB6)
+    x64_modrm(enc, 3, dst, dst)
+}
+
+pub fn x64_cmovcc64(enc: X64Encoder, cc: i64, dst: i64, src: i64) {
+    x64_rex(enc, true, dst, 0, src, false)
+    x64_b(enc, 0x0F)
+    x64_b(enc, 0x40 + (cc & 15))
+    x64_modrm(enc, 3, dst, src)
+}
+
+pub fn x64_jmp(enc: X64Encoder, label_id: i64) {
+    x64_b(enc, 0xE9)
+    let patch = enc.buf.len()
+    x64_i32(enc, 0)
+    enc.fixups.push(X64Fixup { patch_offset: patch, next_ip: enc.buf.len(), label_id: label_id })
+}
+
+pub fn x64_jcc(enc: X64Encoder, cc: i64, label_id: i64) {
+    x64_b(enc, 0x0F)
+    x64_b(enc, 0x80 + (cc & 15))
+    let patch = enc.buf.len()
+    x64_i32(enc, 0)
+    enc.fixups.push(X64Fixup { patch_offset: patch, next_ip: enc.buf.len(), label_id: label_id })
+}
+
+pub fn x64_call_symbol(enc: X64Encoder, symbol: String) {
+    x64_b(enc, 0xE8)
+    let rel_off = enc.buf.len()
+    x64_i32(enc, 0)
+    enc.relocs.push(ElfRelocation {
+        offset: rel_off,
+        target: symbol,
+        kind: R_X86_64_PLT32,
+        addend: -4,
+    })
+}
+
+pub fn x64_call_reg(enc: X64Encoder, reg: i64) {
+    if (reg & 8) != 0 { x64_b(enc, 0x41) }
+    x64_b(enc, 0xFF)
+    x64_modrm(enc, 3, 2, reg)
+}
+
+// Inline `cld; rep movsb` (copies RCX bytes from [RSI] to [RDI]).
+pub fn x64_rep_movsb(enc: X64Encoder) {
+    x64_b(enc, 0xFC)
+    x64_b(enc, 0xF3)
+    x64_b(enc, 0xA4)
+}
+
+// Inline `cld; rep stosb` (writes AL to RCX bytes at [RDI]).
+pub fn x64_rep_stosb(enc: X64Encoder) {
+    x64_b(enc, 0xFC)
+    x64_b(enc, 0xF3)
+    x64_b(enc, 0xAA)
+}
+
+// ── SSE2 Scalar Floating-Point Encodings (f64 / f32) ──────────────────────────
+
+fn x64_sse_prefix_rr(enc: X64Encoder, prefix: i64, opc: i64, dst: i64, src: i64) {
+    if prefix != 0 { x64_b(enc, prefix) }
+    x64_rex(enc, false, dst, 0, src, false)
+    x64_b(enc, 0x0F)
+    x64_b(enc, opc)
+    x64_modrm(enc, 3, dst, src)
+}
+
+fn x64_sse_prefix_mem(enc: X64Encoder, prefix: i64, opc: i64, xmm: i64, base: i64, disp: i64) {
+    if prefix != 0 { x64_b(enc, prefix) }
+    x64_rex(enc, false, xmm, 0, base, false)
+    x64_b(enc, 0x0F)
+    x64_b(enc, opc)
+    x64_mem_modrm(enc, xmm, base, disp)
+}
+
+pub fn x64_mov_xmm_rr(enc: X64Encoder, is_f64: bool, dst: i64, src: i64) {
+    if dst == src { return }
+    x64_sse_prefix_rr(enc, if is_f64 { 0xF2 } else { 0xF3 }, 0x10, dst, src)
+}
+
+pub fn x64_load_xmm_mem(enc: X64Encoder, is_f64: bool, xmm: i64, base: i64, disp: i64) {
+    x64_sse_prefix_mem(enc, if is_f64 { 0xF2 } else { 0xF3 }, 0x10, xmm, base, disp)
+}
+
+pub fn x64_store_xmm_mem(enc: X64Encoder, is_f64: bool, xmm: i64, base: i64, disp: i64) {
+    x64_sse_prefix_mem(enc, if is_f64 { 0xF2 } else { 0xF3 }, 0x11, xmm, base, disp)
+}
+
+pub fn x64_movq_xmm_r64(enc: X64Encoder, xmm: i64, gpr: i64) {
+    x64_b(enc, 0x66)
+    x64_rex(enc, true, xmm, 0, gpr, false)
+    x64_b(enc, 0x0F)
+    x64_b(enc, 0x6E)
+    x64_modrm(enc, 3, xmm, gpr)
+}
+
+pub fn x64_movq_r64_xmm(enc: X64Encoder, gpr: i64, xmm: i64) {
+    x64_b(enc, 0x66)
+    x64_rex(enc, true, xmm, 0, gpr, false)
+    x64_b(enc, 0x0F)
+    x64_b(enc, 0x7E)
+    x64_modrm(enc, 3, xmm, gpr)
+}
+
+pub fn x64_movd_xmm_r32(enc: X64Encoder, xmm: i64, gpr: i64) {
+    x64_b(enc, 0x66)
+    x64_rex(enc, false, xmm, 0, gpr, false)
+    x64_b(enc, 0x0F)
+    x64_b(enc, 0x6E)
+    x64_modrm(enc, 3, xmm, gpr)
+}
+
+pub fn x64_movd_r32_xmm(enc: X64Encoder, gpr: i64, xmm: i64) {
+    x64_b(enc, 0x66)
+    x64_rex(enc, false, xmm, 0, gpr, false)
+    x64_b(enc, 0x0F)
+    x64_b(enc, 0x7E)
+    x64_modrm(enc, 3, xmm, gpr)
+}
+
+// opc: 0x58 add, 0x5C sub, 0x59 mul, 0x5E div
+pub fn x64_fp_arith(enc: X64Encoder, is_f64: bool, opc: i64, dst: i64, src: i64) {
+    x64_sse_prefix_rr(enc, if is_f64 { 0xF2 } else { 0xF3 }, opc, dst, src)
+}
+
+pub fn x64_ucomis(enc: X64Encoder, is_f64: bool, lhs: i64, rhs: i64) {
+    x64_sse_prefix_rr(enc, if is_f64 { 0x66 } else { 0 }, 0x2E, lhs, rhs)
+}
+
+pub fn x64_xorps(enc: X64Encoder, dst: i64, src: i64) {
+    x64_sse_prefix_rr(enc, 0, 0x57, dst, src)
+}
+
+pub fn x64_cvtsi2fp(enc: X64Encoder, is_f64: bool, xmm: i64, gpr64: i64) {
+    x64_b(enc, if is_f64 { 0xF2 } else { 0xF3 })
+    x64_rex(enc, true, xmm, 0, gpr64, false)
+    x64_b(enc, 0x0F)
+    x64_b(enc, 0x2A)
+    x64_modrm(enc, 3, xmm, gpr64)
+}
+
+pub fn x64_cvttfp2si64(enc: X64Encoder, is_f64: bool, gpr64: i64, xmm: i64) {
+    x64_b(enc, if is_f64 { 0xF2 } else { 0xF3 })
+    x64_rex(enc, true, gpr64, 0, xmm, false)
+    x64_b(enc, 0x0F)
+    x64_b(enc, 0x2C)
+    x64_modrm(enc, 3, gpr64, xmm)
+}
+
+pub fn x64_cvtss2sd(enc: X64Encoder, dst: i64, src: i64) {
+    x64_sse_prefix_rr(enc, 0xF3, 0x5A, dst, src)
+}
+
+pub fn x64_cvtsd2ss(enc: X64Encoder, dst: i64, src: i64) {
+    x64_sse_prefix_rr(enc, 0xF2, 0x5A, dst, src)
+}

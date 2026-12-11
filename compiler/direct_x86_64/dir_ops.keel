@@ -1,0 +1,845 @@
+//! Scalar & aggregate operations, checked arithmetic traps, String/FFI helpers,
+//! and System V AMD64 direct/indirect call marshalling (KOV-1392 / KOV-1393).
+
+package direct_x86_64
+
+import x86_64_enc
+import layout_abi
+import dir_frame
+import stage1.llvm_kir_parse.{LkpField, LkpFunc, LkpModule, LkpType}
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+
+pub struct DxSlot {
+    pub rbp_off: i64,
+    pub type_id: i64,
+    pub size: i64,
+}
+
+pub fn dx_void_slot(void_type_id: i64) -> DxSlot {
+    return DxSlot { rbp_off: 0, type_id: void_type_id, size: 0 }
+}
+
+pub fn dx_temp_slot(module: LkpModule, frame: DxFrame, type_id: i64) -> Result[DxSlot, String] {
+    let lay = try dx_type_layout(module, type_id)
+    if lay.size <= 0 {
+        return Ok(DxSlot { rbp_off: 0, type_id: type_id, size: 0 })
+    }
+    let off = dx_alloc_slot(frame, lay.size, dx_max(lay.align, if lay.size >= 8 { 8 } else { lay.align }))
+    return Ok(DxSlot { rbp_off: off, type_id: type_id, size: lay.size })
+}
+
+pub fn dx_zero_mem(enc: X64Encoder, base_reg: i64, disp: i64, size: i64) {
+    if size <= 0 { return }
+    x64_mov_ri64(enc, RAX, 0)
+    if size == 1 || size == 2 || size == 4 || size == 8 {
+        x64_store_mem(enc, RAX, base_reg, disp, size)
+        return
+    }
+    if size == 16 {
+        x64_store_mem(enc, RAX, base_reg, disp, 8)
+        x64_store_mem(enc, RAX, base_reg, disp + 8, 8)
+        return
+    }
+    if size == 24 {
+        x64_store_mem(enc, RAX, base_reg, disp, 8)
+        x64_store_mem(enc, RAX, base_reg, disp + 8, 8)
+        x64_store_mem(enc, RAX, base_reg, disp + 16, 8)
+        return
+    }
+    x64_lea_mem(enc, RDI, base_reg, disp)
+    x64_mov_ri64(enc, RCX, builtin.bitcast[u64](size))
+    x64_rep_stosb(enc)
+}
+
+pub fn dx_copy_mem(enc: X64Encoder, dst_base: i64, dst_disp: i64, src_base: i64, src_disp: i64, size: i64) {
+    if size <= 0 { return }
+    if dst_base == src_base && dst_disp == src_disp { return }
+    if size == 1 || size == 2 || size == 4 || size == 8 {
+        x64_load_mem(enc, R10, src_base, src_disp, size, false)
+        x64_store_mem(enc, R10, dst_base, dst_disp, size)
+        return
+    }
+    if size == 16 {
+        x64_load_mem(enc, R10, src_base, src_disp, 8, false)
+        x64_load_mem(enc, R11, src_base, src_disp + 8, 8, false)
+        x64_store_mem(enc, R10, dst_base, dst_disp, 8)
+        x64_store_mem(enc, R11, dst_base, dst_disp + 8, 8)
+        return
+    }
+    if size == 24 {
+        x64_load_mem(enc, R10, src_base, src_disp, 8, false)
+        x64_load_mem(enc, R11, src_base, src_disp + 8, 8, false)
+        x64_store_mem(enc, R10, dst_base, dst_disp, 8)
+        x64_store_mem(enc, R11, dst_base, dst_disp + 8, 8)
+        x64_load_mem(enc, R10, src_base, src_disp + 16, 8, false)
+        x64_store_mem(enc, R10, dst_base, dst_disp + 16, 8)
+        return
+    }
+    x64_lea_mem(enc, RSI, src_base, src_disp)
+    x64_lea_mem(enc, RDI, dst_base, dst_disp)
+    x64_mov_ri64(enc, RCX, builtin.bitcast[u64](size))
+    x64_rep_movsb(enc)
+}
+
+pub fn dx_load_gpr(module: LkpModule, enc: X64Encoder, slot: DxSlot, dst: i64) {
+    let ty = module.types.index_get(slot.type_id)
+    let signed = !dx_is_unsigned_kind(ty.kind) && dx_is_integer_kind(ty.kind)
+    x64_load_mem(enc, dst, RBP, slot.rbp_off, slot.size, signed)
+}
+
+pub fn dx_store_gpr(enc: X64Encoder, slot: DxSlot, src: i64) {
+    if slot.size <= 0 { return }
+    x64_store_mem(enc, src, RBP, slot.rbp_off, slot.size)
+}
+
+pub fn dx_load_xmm(module: LkpModule, enc: X64Encoder, slot: DxSlot, xmm: i64) {
+    let is_f64 = module.types.index_get(slot.type_id).kind == "f64"
+    x64_load_xmm_mem(enc, is_f64, xmm, RBP, slot.rbp_off)
+}
+
+pub fn dx_store_xmm(module: LkpModule, enc: X64Encoder, slot: DxSlot, xmm: i64) {
+    let is_f64 = module.types.index_get(slot.type_id).kind == "f64"
+    x64_store_xmm_mem(enc, is_f64, xmm, RBP, slot.rbp_off)
+}
+
+pub fn dx_f64_to_u64_bits(val: f64) -> Result[u64, String] {
+    let buf = Bytes.owned_with_capacity(8) catch { return Err("out of memory converting float literal") }
+    defer buf.destroy()
+    buf.set_len(8)
+    let addr = builtin.lossy_to[i64](unsafe { builtin.addr(buf.as_mut_ptr()) })
+    let bits = unsafe {
+        ptr_store[f64](addr, 0, val)
+        ptr_load[u64](addr, 0)
+    }
+    return Ok(bits)
+}
+
+pub fn dx_f32_to_u32_bits(val: f64) -> Result[u64, String] {
+    let buf = Bytes.owned_with_capacity(4) catch { return Err("out of memory converting f32 literal") }
+    defer buf.destroy()
+    buf.set_len(4)
+    let f32_val = builtin.lossy_to[f32](val)
+    let addr = builtin.lossy_to[i64](unsafe { builtin.addr(buf.as_mut_ptr()) })
+    let bits = unsafe {
+        ptr_store[f32](addr, 0, f32_val)
+        ptr_load[u32](addr, 0)
+    }
+    return Ok(builtin.to[u64](bits))
+}
+
+pub fn dx_emit_trap_call(enc: X64Encoder, frame: DxFrame, rodata: DxRodataPool, kind: i64, msg: String) -> Result[void, String] {
+    let c_off = try dx_rodata_intern_raw_cstr(rodata, msg)
+    dx_require_extern(frame, "keel_trap_with_kind")
+    x64_mov_ri64(enc, RDI, builtin.bitcast[u64](kind))
+    x64_lea_rip_symbol(enc, RSI, ".rodata", c_off)
+    x64_call_symbol(enc, "keel_trap_with_kind")
+    x64_ud2(enc)
+    return Ok(void)
+}
+
+pub fn dx_emit_trap_if_cc(
+    enc: X64Encoder,
+    frame: DxFrame,
+    rodata: DxRodataPool,
+    cc: i64,
+    kind: i64,
+    msg: String,
+) -> Result[void, String] {
+    let ok_lbl = x64_new_label(enc)
+    let trap_lbl = x64_new_label(enc)
+    x64_jcc(enc, cc, trap_lbl)
+    x64_jmp(enc, ok_lbl)
+    x64_bind_label(enc, trap_lbl)
+    try dx_emit_trap_call(enc, frame, rodata, kind, msg)
+    x64_bind_label(enc, ok_lbl)
+    return Ok(void)
+}
+
+pub fn dx_emit_string_literal(
+    module: LkpModule,
+    enc: X64Encoder,
+    frame: DxFrame,
+    rodata: DxRodataPool,
+    str_type_id: i64,
+    raw: String,
+) -> Result[DxSlot, String] {
+    let dst = try dx_temp_slot(module, frame, str_type_id)
+    if raw == "" {
+        dx_zero_mem(enc, RBP, dst.rbp_off, 24)
+        return Ok(dst)
+    }
+    let (ro_off, byte_count) = try dx_rodata_intern_kir_str(rodata, raw)
+    x64_lea_rip_symbol(enc, RAX, ".rodata", ro_off)
+    x64_store_mem(enc, RAX, RBP, dst.rbp_off, 8)
+    x64_mov_ri64(enc, RAX, 0)
+    x64_store_mem(enc, RAX, RBP, dst.rbp_off + 8, 8)
+    // bytes [16..20) = u32 length; bytes [20..24) = [0, 0, 0, 0x40] (0x40000000 << 32)
+    let meta_word: u64 = (builtin.bitcast[u64](byte_count) & 0xFFFFFFFF) | (0x40000000 << 32)
+    x64_mov_ri64(enc, RAX, meta_word)
+    x64_store_mem(enc, RAX, RBP, dst.rbp_off + 16, 8)
+    return Ok(dst)
+}
+
+pub fn dx_emit_string_to_cstr(enc: X64Encoder, frame: DxFrame, str_slot: DxSlot, dst_gpr: i64) {
+    let scratch_off = dx_alloc_slot(frame, 24, 8)
+    dx_require_extern(frame, "keel_str_value_cstr")
+    x64_lea_mem(enc, RDI, RBP, str_slot.rbp_off)
+    x64_lea_mem(enc, RSI, RBP, scratch_off)
+    x64_call_symbol(enc, "keel_str_value_cstr")
+    x64_mov_rr64(enc, dst_gpr, RAX)
+}
+
+// Emits binary arithmetic, bitwise, shift, string concat, or comparison on two evaluated slots.
+pub fn dx_emit_binary(
+    module: LkpModule,
+    enc: X64Encoder,
+    frame: DxFrame,
+    rodata: DxRodataPool,
+    op: String,
+    res_type_id: i64,
+    lhs: DxSlot,
+    rhs: DxSlot,
+) -> Result[DxSlot, String] {
+    let dst = try dx_temp_slot(module, frame, res_type_id)
+    let lty = module.types.index_get(lhs.type_id)
+    let lk = lty.kind
+
+    if op == "++" {
+        dx_require_extern(frame, "keel_str_value_concat")
+        x64_lea_mem(enc, RDI, RBP, dst.rbp_off)
+        x64_lea_mem(enc, RSI, RBP, lhs.rbp_off)
+        x64_lea_mem(enc, RDX, RBP, rhs.rbp_off)
+        x64_call_symbol(enc, "keel_str_value_concat")
+        return Ok(dst)
+    }
+
+    if lk == "String" && (op == "==" || op == "!=") {
+        dx_require_extern(frame, "keel_str_value_eq")
+        x64_lea_mem(enc, RDI, RBP, lhs.rbp_off)
+        x64_lea_mem(enc, RSI, RBP, rhs.rbp_off)
+        x64_call_symbol(enc, "keel_str_value_eq")
+        x64_sign_or_zero_extend_in_place(enc, RAX, 1, false)
+        if op == "!=" {
+            x64_mov_ri64(enc, RCX, 1)
+            x64_alu_rr(enc, ALU_XOR, RAX, RCX, 32)
+        }
+        dx_store_gpr(enc, dst, RAX)
+        return Ok(dst)
+    }
+
+    if dx_is_float_kind(lk) {
+        let is_f64 = lk == "f64"
+        dx_load_xmm(module, enc, lhs, XMM0)
+        dx_load_xmm(module, enc, rhs, XMM1)
+        if op == "+" || op == "-" || op == "*" || op == "/" {
+            let opc = if op == "+" { 0x58 } else if op == "-" { 0x5C } else if op == "*" { 0x59 } else { 0x5E }
+            x64_fp_arith(enc, is_f64, opc, XMM0, XMM1)
+            dx_store_xmm(module, enc, dst, XMM0)
+            return Ok(dst)
+        }
+        // IEEE-754 ordered floating-point comparisons (NaN yields false except `!=` which is unordered-or-ne)
+        if op == "==" {
+            x64_ucomis(enc, is_f64, XMM0, XMM1)
+            x64_setcc_zx64(enc, CC_E, RAX)
+            x64_setcc_zx64(enc, CC_NP, RCX)
+            x64_alu_rr(enc, ALU_AND, RAX, RCX, 32)
+        } else if op == "!=" {
+            x64_ucomis(enc, is_f64, XMM0, XMM1)
+            x64_setcc_zx64(enc, CC_NE, RAX)
+            x64_setcc_zx64(enc, CC_P, RCX)
+            x64_alu_rr(enc, ALU_OR, RAX, RCX, 32)
+        } else if op == ">" || op == ">=" {
+            x64_ucomis(enc, is_f64, XMM0, XMM1)
+            x64_setcc_zx64(enc, if op == ">" { CC_A } else { CC_AE }, RAX)
+        } else if op == "<" || op == "<=" {
+            // Swap operands so `ucomisd xmm1, xmm0` uses above/above-equal (automatically false on NaN!)
+            x64_ucomis(enc, is_f64, XMM1, XMM0)
+            x64_setcc_zx64(enc, if op == "<" { CC_A } else { CC_AE }, RAX)
+        } else {
+            return Err("unsupported floating-point operator: " + op)
+        }
+        dx_store_gpr(enc, dst, RAX)
+        return Ok(dst)
+    }
+
+    // Aggregate byte-equality fallback for structs/enums/Option/Result
+    if !dx_is_scalar_reg_type(module, lhs.type_id) && (op == "==" || op == "!=") {
+        if lhs.size == 0 {
+            x64_mov_ri64(enc, RAX, if op == "==" { 1 } else { 0 })
+            dx_store_gpr(enc, dst, RAX)
+            return Ok(dst)
+        }
+        dx_require_extern(frame, "memcmp")
+        x64_lea_mem(enc, RDI, RBP, lhs.rbp_off)
+        x64_lea_mem(enc, RSI, RBP, rhs.rbp_off)
+        x64_mov_ri64(enc, RDX, builtin.bitcast[u64](lhs.size))
+        x64_call_symbol(enc, "memcmp")
+        x64_cmp_ri(enc, RAX, 0, 32)
+        x64_setcc_zx64(enc, if op == "==" { CC_E } else { CC_NE }, RAX)
+        dx_store_gpr(enc, dst, RAX)
+        return Ok(dst)
+    }
+
+    let bits = {
+        let b = dx_int_bits(lk)
+        if b > 0 { b } else { 64 }
+    }
+    let unsigned = dx_is_unsigned_kind(lk) || lk == "ptr" || lk == "ptr_mut" || lk == "ref"
+    let alu_bits = if bits <= 8 { 8 } else if bits == 16 { 16 } else if bits == 32 { 32 } else { 64 }
+
+    dx_load_gpr(module, enc, lhs, RAX)
+    dx_load_gpr(module, enc, rhs, RCX)
+
+    if op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=" {
+        let cmp_bits = if bits == 1 { 8 } else { alu_bits }
+        x64_alu_rr(enc, ALU_CMP, RAX, RCX, cmp_bits)
+        let cc = if op == "==" { CC_E }
+            else if op == "!=" { CC_NE }
+            else if op == "<" { if unsigned { CC_B } else { CC_L } }
+            else if op == "<=" { if unsigned { CC_BE } else { CC_LE } }
+            else if op == ">" { if unsigned { CC_A } else { CC_G } }
+            else { if unsigned { CC_AE } else { CC_GE } }
+        x64_setcc_zx64(enc, cc, RAX)
+        dx_store_gpr(enc, dst, RAX)
+        return Ok(dst)
+    }
+
+    if op == "+" || op == "-" || op == "*" {
+        if op == "*" && alu_bits == 8 {
+            // Widen 8-bit checked multiply to 16-bit and check bounds
+            x64_alu_rr(enc, ALU_IMUL, RAX, RCX, 32)
+            if unsigned {
+                x64_cmp_ri(enc, RAX, 255, 32)
+                try dx_emit_trap_if_cc(enc, frame, rodata, CC_A, 3, "arithmetic overflow")
+            } else {
+                x64_mov_rr64(enc, RDX, RAX)
+                x64_sign_or_zero_extend_in_place(enc, RDX, 8, true)
+                x64_alu_rr(enc, ALU_CMP, RAX, RDX, 32)
+                try dx_emit_trap_if_cc(enc, frame, rodata, CC_NE, 3, "arithmetic overflow")
+            }
+        } else if op == "*" && unsigned {
+            // `mul rcx` sets CF/OF on unsigned overflow!
+            let mul_bits = if alu_bits == 16 { 16 } else if alu_bits == 32 { 32 } else { 64 }
+            if mul_bits == 16 { x64_b(enc, 0x66) }
+            x64_rex(enc, mul_bits == 64, 0, 0, RCX, false)
+            x64_b(enc, 0xF7)
+            x64_modrm(enc, 3, 4, RCX) // mul rcx
+            try dx_emit_trap_if_cc(enc, frame, rodata, CC_O, 3, "arithmetic overflow")
+        } else {
+            let aop = if op == "+" { ALU_ADD } else if op == "-" { ALU_SUB } else { ALU_IMUL }
+            x64_alu_rr(enc, aop, RAX, RCX, alu_bits)
+            let ov_cc = if unsigned { CC_B } else { CC_O }
+            try dx_emit_trap_if_cc(enc, frame, rodata, ov_cc, 3, "arithmetic overflow")
+        }
+        x64_sign_or_zero_extend_in_place(enc, RAX, bits, !unsigned)
+        dx_store_gpr(enc, dst, RAX)
+        return Ok(dst)
+    }
+
+    if op == "/" || op == "%" {
+        x64_cmp_ri(enc, RCX, 0, alu_bits)
+        try dx_emit_trap_if_cc(enc, frame, rodata, CC_E, 4,
+            if op == "/" { "division by zero" } else { "modulo by zero" })
+        if !unsigned {
+            // Guard `INT_MIN / -1` and `INT_MIN % -1` (x86_64 idiv raises SIGFPE!)
+            let min_bits: u64 = if alu_bits == 8 { builtin.bitcast[u64](-128) }
+                else if alu_bits == 16 { builtin.bitcast[u64](-32768) }
+                else if alu_bits == 32 { builtin.bitcast[u64](-2147483648) }
+                else { 0x8000000000000000 }
+            let safe_div = x64_new_label(enc)
+            let mod_zero = x64_new_label(enc)
+            let done_div = x64_new_label(enc)
+            x64_cmp_ri(enc, RCX, -1, 64)
+            x64_jcc(enc, CC_NE, safe_div)
+            x64_mov_ri64(enc, R10, min_bits)
+            x64_alu_rr(enc, ALU_CMP, RAX, R10, 64)
+            x64_jcc(enc, CC_NE, safe_div)
+            if op == "/" {
+                try dx_emit_trap_call(enc, frame, rodata, 3, "signed division overflow")
+            } else {
+                x64_jmp(enc, mod_zero)
+            }
+            x64_bind_label(enc, safe_div)
+            x64_div_rem(enc, RCX, if alu_bits == 64 { 64 } else { 32 }, true)
+            if op == "%" { x64_mov_rr64(enc, RAX, RDX) }
+            x64_jmp(enc, done_div)
+            if op == "%" {
+                x64_bind_label(enc, mod_zero)
+                x64_mov_ri64(enc, RAX, 0)
+            }
+            x64_bind_label(enc, done_div)
+        } else {
+            x64_div_rem(enc, RCX, if alu_bits == 64 { 64 } else { 32 }, false)
+            if op == "%" { x64_mov_rr64(enc, RAX, RDX) }
+        }
+        x64_sign_or_zero_extend_in_place(enc, RAX, bits, !unsigned)
+        dx_store_gpr(enc, dst, RAX)
+        return Ok(dst)
+    }
+
+    if op == "<<" || op == ">>" {
+        x64_cmp_ri(enc, RCX, alu_bits, 64)
+        try dx_emit_trap_if_cc(enc, frame, rodata, CC_AE, 0, "shift count out of bounds")
+        let subop = if op == "<<" { SHIFT_SHL } else if unsigned { SHIFT_SHR } else { SHIFT_SAR }
+        x64_shift_cl(enc, subop, RAX, alu_bits)
+        x64_sign_or_zero_extend_in_place(enc, RAX, bits, !unsigned)
+        dx_store_gpr(enc, dst, RAX)
+        return Ok(dst)
+    }
+
+    if op == "&" || op == "|" || op == "^" {
+        let bop = if op == "&" { ALU_AND } else if op == "|" { ALU_OR } else { ALU_XOR }
+        x64_alu_rr(enc, bop, RAX, RCX, if bits == 1 { 8 } else { alu_bits })
+        x64_sign_or_zero_extend_in_place(enc, RAX, bits, !unsigned)
+        dx_store_gpr(enc, dst, RAX)
+        return Ok(dst)
+    }
+
+    return Err("unsupported binary operator in direct_x86_64: " + op)
+}
+
+pub fn dx_emit_intop(
+    module: LkpModule,
+    enc: X64Encoder,
+    frame: DxFrame,
+    op: String,
+    res_type_id: i64,
+    lhs: DxSlot,
+    rhs: DxSlot,
+) -> Result[DxSlot, String] {
+    let dst = try dx_temp_slot(module, frame, res_type_id)
+    let lty = module.types.index_get(lhs.type_id)
+    let bits = dx_int_bits(lty.kind)
+    let unsigned = dx_is_unsigned_kind(lty.kind)
+    let alu_bits = if bits <= 8 { 8 } else if bits == 16 { 16 } else if bits == 32 { 32 } else { 64 }
+
+    dx_load_gpr(module, enc, lhs, RAX)
+    dx_load_gpr(module, enc, rhs, RCX)
+
+    if op == "rotl" || op == "rotr" {
+        x64_rot_cl(enc, op == "rotl", RAX, if bits == 64 { 64 } else { 32 })
+        x64_sign_or_zero_extend_in_place(enc, RAX, bits, false)
+        dx_store_gpr(enc, dst, RAX)
+        return Ok(dst)
+    }
+
+    let is_add = op == "wrapping_add" || op == "overflowing_add" || op == "checked_add" || op == "saturating_add"
+    let is_sub = op == "wrapping_sub" || op == "overflowing_sub" || op == "checked_sub" || op == "saturating_sub"
+    let is_checked = op == "checked_add" || op == "checked_sub" || op == "checked_mul"
+    let is_sat = op == "saturating_add" || op == "saturating_sub" || op == "saturating_mul"
+
+    // Save original sign relationship in R8 for signed saturating limit selection
+    if is_sat && !unsigned {
+        x64_mov_rr64(enc, R8, RAX)
+        if is_sub {
+            x64_alu_rr(enc, ALU_XOR, R8, RCX, 64) // irrelevant for sub: result limit sign = sign of lhs (RAX)!
+            x64_mov_rr64(enc, R8, RAX)
+        } else if is_add {
+            x64_mov_rr64(enc, R8, RAX)
+        } else {
+            x64_alu_rr(enc, ALU_XOR, R8, RCX, 64)
+        }
+    }
+
+    let mut ov_cc = if unsigned { CC_B } else { CC_O }
+    if !is_add && !is_sub && unsigned && alu_bits >= 16 {
+        if alu_bits == 16 { x64_b(enc, 0x66) }
+        x64_rex(enc, alu_bits == 64, 0, 0, RCX, false)
+        x64_b(enc, 0xF7)
+        x64_modrm(enc, 3, 4, RCX) // mul rcx
+        ov_cc = CC_O
+    } else if !is_add && !is_sub && alu_bits == 8 {
+        x64_alu_rr(enc, ALU_IMUL, RAX, RCX, 32)
+        if unsigned {
+            x64_cmp_ri(enc, RAX, 255, 32)
+            ov_cc = CC_A
+        } else {
+            x64_mov_rr64(enc, RDX, RAX)
+            x64_sign_or_zero_extend_in_place(enc, RDX, 8, true)
+            x64_alu_rr(enc, ALU_CMP, RAX, RDX, 32)
+            ov_cc = CC_NE
+        }
+    } else {
+        let aop = if is_add { ALU_ADD } else if is_sub { ALU_SUB } else { ALU_IMUL }
+        x64_alu_rr(enc, aop, RAX, RCX, alu_bits)
+    }
+
+    if is_checked {
+        // Store Option[T]: byte 0 = !overflow, offset pay_off = RAX (or 0 on overflow)
+        x64_setcc_zx64(enc, ov_cc, R10) // R10 = 1 if overflow else 0
+        dx_zero_mem(enc, RBP, dst.rbp_off, dst.size)
+        let done_chk = x64_new_label(enc)
+        x64_cmp_ri(enc, R10, 0, 32)
+        x64_jcc(enc, CC_NE, done_chk)
+        x64_mov_ri64(enc, R11, 1)
+        x64_store_mem(enc, R11, RBP, dst.rbp_off, 1)
+        let pay_off = try dx_opt_payload_offset(module, res_type_id)
+        x64_store_mem(enc, RAX, RBP, dst.rbp_off + pay_off, lhs.size)
+        x64_bind_label(enc, done_chk)
+        return Ok(dst)
+    }
+
+    if is_sat {
+        x64_setcc_zx64(enc, ov_cc, R10)
+        let no_ov = x64_new_label(enc)
+        x64_cmp_ri(enc, R10, 0, 32)
+        x64_jcc(enc, CC_E, no_ov)
+        if unsigned {
+            x64_mov_ri64(enc, RAX, 0xFFFFFFFFFFFFFFFF)
+        } else {
+            let max_u: u64 = if alu_bits == 8 { 127 }
+                else if alu_bits == 16 { 32767 }
+                else if alu_bits == 32 { 2147483647 }
+                else { 0x7FFFFFFFFFFFFFFF }
+            let min_u: u64 = if alu_bits == 8 { builtin.bitcast[u64](-128) }
+                else if alu_bits == 16 { builtin.bitcast[u64](-32768) }
+                else if alu_bits == 32 { builtin.bitcast[u64](-2147483648) }
+                else { 0x8000000000000000 }
+            x64_mov_ri64(enc, RAX, max_u)
+            x64_mov_ri64(enc, R11, min_u)
+            x64_cmp_ri(enc, R8, 0, 64)
+            x64_cmovcc64(enc, CC_L, RAX, R11)
+        }
+        x64_bind_label(enc, no_ov)
+    }
+
+    x64_sign_or_zero_extend_in_place(enc, RAX, bits, !unsigned)
+    dx_store_gpr(enc, dst, RAX)
+    return Ok(dst)
+}
+
+pub fn dx_emit_cast(
+    module: LkpModule,
+    enc: X64Encoder,
+    frame: DxFrame,
+    rodata: DxRodataPool,
+    dst_type_id: i64,
+    src: DxSlot,
+    is_bitcast: bool,
+) -> Result[DxSlot, String] {
+    let dst = try dx_temp_slot(module, frame, dst_type_id)
+    let sty = module.types.index_get(src.type_id)
+    let dty = module.types.index_get(dst_type_id)
+    let sk = sty.kind
+    let dk = dty.kind
+
+    if is_bitcast {
+        dx_copy_mem(enc, RBP, dst.rbp_off, RBP, src.rbp_off, dst.size)
+        return Ok(dst)
+    }
+
+    if dx_is_float_kind(sk) && dx_is_float_kind(dk) {
+        dx_load_xmm(module, enc, src, XMM0)
+        if sk == "f32" && dk == "f64" { x64_cvtss2sd(enc, XMM0, XMM0) }
+        else if sk == "f64" && dk == "f32" { x64_cvtsd2ss(enc, XMM0, XMM0) }
+        dx_store_xmm(module, enc, dst, XMM0)
+        return Ok(dst)
+    }
+
+    if !dx_is_float_kind(sk) && dx_is_float_kind(dk) {
+        dx_load_gpr(module, enc, src, RAX)
+        let is_f64 = dk == "f64"
+        if sk == "u64" || sk == "usize" {
+            // Full 64-bit unsigned -> float conversion
+            let non_neg = x64_new_label(enc)
+            let done_u = x64_new_label(enc)
+            x64_cmp_ri(enc, RAX, 0, 64)
+            x64_jcc(enc, CC_GE, non_neg)
+            x64_mov_rr64(enc, RDX, RAX)
+            x64_mov_ri64(enc, RCX, 1)
+            x64_shift_cl(enc, SHIFT_SHR, RDX, 64)
+            x64_alu_rr(enc, ALU_AND, RAX, RCX, 64)
+            x64_alu_rr(enc, ALU_OR, RDX, RAX, 64)
+            x64_cvtsi2fp(enc, is_f64, XMM0, RDX)
+            x64_fp_arith(enc, is_f64, 0x58, XMM0, XMM0) // * 2.0
+            x64_jmp(enc, done_u)
+            x64_bind_label(enc, non_neg)
+            x64_cvtsi2fp(enc, is_f64, XMM0, RAX)
+            x64_bind_label(enc, done_u)
+        } else {
+            x64_cvtsi2fp(enc, is_f64, XMM0, RAX)
+        }
+        dx_store_xmm(module, enc, dst, XMM0)
+        return Ok(dst)
+    }
+
+    if dx_is_float_kind(sk) && !dx_is_float_kind(dk) {
+        dx_load_xmm(module, enc, src, XMM0)
+        let is_f64 = sk == "f64"
+        // Trap on NaN (`ucomis` sets PF=1)
+        x64_ucomis(enc, is_f64, XMM0, XMM0)
+        try dx_emit_trap_if_cc(enc, frame, rodata, CC_P, 0, "cannot convert NaN to integer")
+        x64_cvttfp2si64(enc, is_f64, RAX, XMM0)
+        let dbits = {
+            let b = dx_int_bits(dk)
+            if b > 0 { b } else { 64 }
+        }
+        x64_sign_or_zero_extend_in_place(enc, RAX, dbits, !dx_is_unsigned_kind(dk))
+        dx_store_gpr(enc, dst, RAX)
+        return Ok(dst)
+    }
+
+    dx_load_gpr(module, enc, src, RAX)
+    if dk == "char" && sk != "char" {
+        x64_cmp_ri(enc, RAX, 1114111, 64)
+        try dx_emit_trap_if_cc(enc, frame, rodata, CC_A, 0, "invalid unicode scalar value in char cast")
+    }
+    let dbits = {
+        let b = dx_int_bits(dk)
+        if b > 0 { b } else { 64 }
+    }
+    x64_sign_or_zero_extend_in_place(enc, RAX, dbits, !dx_is_unsigned_kind(dk))
+    dx_store_gpr(enc, dst, RAX)
+    return Ok(dst)
+}
+
+// Marshals evaluated argument slots and invokes either a direct symbol (`callee_sym != ""`)
+// or an indirect function pointer stored at `[rbp + fn_ptr_rbp_off]`.
+pub fn dx_emit_abi_call(
+    module: LkpModule,
+    enc: X64Encoder,
+    frame: DxFrame,
+    callee_sym: String,
+    fn_ptr_rbp_off: i64,
+    is_foreign_c: bool,
+    ret_type_id: i64,
+    arg_slots: Vec[DxSlot],
+    borrowed_self_addr_off: i64, // 0 if normal, else negative RBP slot storing 8-byte self ptr
+) -> Result[DxSlot, String] {
+    let ret_ty = module.types.index_get(ret_type_id)
+    let foreign_str_ret = is_foreign_c && ret_ty.kind == "String"
+    let dst = try dx_temp_slot(module, frame, ret_type_id)
+
+    let ret_abi = if foreign_str_ret {
+        DxAbiClass { eightbytes: 1, cls0: DX_CLASS_INTEGER, cls1: DX_CLASS_NONE, size: 8, align: 8 }
+    } else {
+        try dx_classify_abi(module, ret_type_id)
+    }
+
+    // Pass 1: convert any foreign C `String` arguments into temporary C-string pointer slots
+    // BEFORE loading call registers (since `keel_str_value_cstr` itself clobbers RDI/RSI/RAX!).
+    let eff_slots = Vec[DxSlot].new()
+    defer eff_slots.destroy()
+    let eff_is_ptr_override = Vec[bool].new()
+    defer eff_is_ptr_override.destroy()
+
+    let mut ai: i64 = 0
+    while ai < arg_slots.len() {
+        let s = arg_slots.index_get(ai)
+        if ai == 0 && borrowed_self_addr_off != 0 {
+            eff_slots.push(DxSlot { rbp_off: borrowed_self_addr_off, type_id: s.type_id, size: 8 })
+            eff_is_ptr_override.push(true)
+            ai += 1
+            continue
+        }
+        let aty = module.types.index_get(s.type_id)
+        if is_foreign_c && aty.kind == "String" {
+            let cstr_off = dx_alloc_slot(frame, 8, 8)
+            dx_emit_string_to_cstr(enc, frame, s, RAX)
+            x64_store_mem(enc, RAX, RBP, cstr_off, 8)
+            eff_slots.push(DxSlot { rbp_off: cstr_off, type_id: s.type_id, size: 8 })
+            eff_is_ptr_override.push(true)
+        } else {
+            eff_slots.push(s)
+            eff_is_ptr_override.push(false)
+        }
+        ai += 1
+    }
+
+    // Pass 2: determine register vs outgoing-stack placement for every argument.
+    let mut gpr_idx: i64 = if ret_abi.eightbytes < 0 { 1 } else { 0 }
+    let mut xmm_idx: i64 = 0
+    let mut stack_bytes: i64 = 0
+
+    let arg_in_regs = Vec[bool].new()
+    defer arg_in_regs.destroy()
+    let arg_stack_off = Vec[i64].new()
+    defer arg_stack_off.destroy()
+    let arg_abis = Vec[DxAbiClass].new()
+    defer arg_abis.destroy()
+
+    ai = 0
+    while ai < eff_slots.len() {
+        let s = eff_slots.index_get(ai)
+        let abi = if eff_is_ptr_override.index_get(ai) {
+            DxAbiClass { eightbytes: 1, cls0: DX_CLASS_INTEGER, cls1: DX_CLASS_NONE, size: 8, align: 8 }
+        } else {
+            try dx_classify_abi(module, s.type_id)
+        }
+        arg_abis.push(abi)
+        if abi.eightbytes == 0 {
+            arg_in_regs.push(true)
+            arg_stack_off.push(0)
+            ai += 1
+            continue
+        }
+        let mut need_g: i64 = 0
+        let mut need_x: i64 = 0
+        if abi.eightbytes > 0 {
+            if abi.cls0 == DX_CLASS_SSE { need_x += 1 } else { need_g += 1 }
+            if abi.eightbytes == 2 {
+                if abi.cls1 == DX_CLASS_SSE { need_x += 1 } else { need_g += 1 }
+            }
+        }
+        if abi.eightbytes > 0 && (gpr_idx + need_g <= 6) && (xmm_idx + need_x <= 8) {
+            arg_in_regs.push(true)
+            arg_stack_off.push(0)
+            gpr_idx += need_g
+            xmm_idx += need_x
+        } else {
+            arg_in_regs.push(false)
+            stack_bytes = dx_align_up(stack_bytes, dx_max(8, abi.align))
+            arg_stack_off.push(stack_bytes)
+            stack_bytes += dx_align_up(abi.size, 8)
+        }
+        ai += 1
+    }
+
+    let rsp_adjust = dx_align_up(stack_bytes, 16)
+    if rsp_adjust > 0 {
+        x64_sub_rsp(enc, rsp_adjust)
+    }
+
+    // Copy stack arguments into `[rsp + off]` FIRST (uses RSI/RDI/RCX before loading GPR args!).
+    ai = 0
+    while ai < eff_slots.len() {
+        if !arg_in_regs.index_get(ai) {
+            let s = eff_slots.index_get(ai)
+            let abi = arg_abis.index_get(ai)
+            let soff = arg_stack_off.index_get(ai)
+            dx_copy_mem(enc, RSP, soff, RBP, s.rbp_off, abi.size)
+        }
+        ai += 1
+    }
+
+    // Load register arguments into RDI..R9 and XMM0..XMM7.
+    gpr_idx = 0
+    xmm_idx = 0
+    if ret_abi.eightbytes < 0 {
+        x64_lea_mem(enc, RDI, RBP, dst.rbp_off)
+        gpr_idx = 1
+    }
+
+    ai = 0
+    while ai < eff_slots.len() {
+        if arg_in_regs.index_get(ai) {
+            let s = eff_slots.index_get(ai)
+            let abi = arg_abis.index_get(ai)
+            if abi.eightbytes > 0 {
+                if eff_is_ptr_override.index_get(ai) {
+                    let r = sysv_arg_gpr(gpr_idx)
+                    gpr_idx += 1
+                    x64_load_mem(enc, r, RBP, s.rbp_off, 8, false)
+                } else if dx_is_scalar_reg_type(module, s.type_id) {
+                    let tk = module.types.index_get(s.type_id).kind
+                    if dx_is_float_kind(tk) {
+                        dx_load_xmm(module, enc, s, xmm_idx)
+                        xmm_idx += 1
+                    } else {
+                        let r = sysv_arg_gpr(gpr_idx)
+                        gpr_idx += 1
+                        dx_load_gpr(module, enc, s, r)
+                    }
+                } else {
+                    // 1- or 2-eightbyte aggregate loaded into GPR/XMM
+                    if abi.cls0 == DX_CLASS_SSE {
+                        x64_load_xmm_mem(enc, abi.size >= 8, xmm_idx, RBP, s.rbp_off)
+                        xmm_idx += 1
+                    } else {
+                        let r0 = sysv_arg_gpr(gpr_idx)
+                        gpr_idx += 1
+                        if abi.size >= 8 {
+                            x64_load_mem(enc, r0, RBP, s.rbp_off, 8, false)
+                        } else {
+                            let tmp = dx_alloc_slot(frame, 8, 8)
+                            dx_zero_mem(enc, RBP, tmp, 8)
+                            dx_copy_mem(enc, RBP, tmp, RBP, s.rbp_off, abi.size)
+                            x64_load_mem(enc, r0, RBP, tmp, 8, false)
+                        }
+                    }
+                    if abi.eightbytes == 2 {
+                        let tail = abi.size - 8
+                        if abi.cls1 == DX_CLASS_SSE {
+                            x64_load_xmm_mem(enc, tail == 8, xmm_idx, RBP, s.rbp_off + 8)
+                            xmm_idx += 1
+                        } else {
+                            let r1 = sysv_arg_gpr(gpr_idx)
+                            gpr_idx += 1
+                            if tail == 8 {
+                                x64_load_mem(enc, r1, RBP, s.rbp_off + 8, 8, false)
+                            } else {
+                                let tmp = dx_alloc_slot(frame, 8, 8)
+                                dx_zero_mem(enc, RBP, tmp, 8)
+                                dx_copy_mem(enc, RBP, tmp, RBP, s.rbp_off + 8, tail)
+                                x64_load_mem(enc, r1, RBP, tmp, 8, false)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ai += 1
+    }
+
+    // For foreign C calls (which might be variadic like printf/snprintf), AL holds XMM count.
+    if is_foreign_c {
+        x64_mov_ri64(enc, RAX, builtin.bitcast[u64](xmm_idx))
+    }
+
+    if callee_sym != "" {
+        x64_call_symbol(enc, callee_sym)
+    } else {
+        x64_load_mem(enc, R11, RBP, fn_ptr_rbp_off, 8, false)
+        x64_call_reg(enc, R11)
+    }
+
+    if rsp_adjust > 0 {
+        x64_add_rsp(enc, rsp_adjust)
+    }
+
+    // Store return value into `dst`
+    if foreign_str_ret {
+        let raw_ptr_off = dx_alloc_slot(frame, 8, 8)
+        x64_store_mem(enc, RAX, RBP, raw_ptr_off, 8)
+        dx_require_extern(frame, "keel_str_value_borrow_cstr")
+        x64_lea_mem(enc, RDI, RBP, dst.rbp_off)
+        x64_load_mem(enc, RSI, RBP, raw_ptr_off, 8, false)
+        x64_call_symbol(enc, "keel_str_value_borrow_cstr")
+        return Ok(dst)
+    }
+
+    if ret_abi.eightbytes <= 0 {
+        return Ok(dst)
+    }
+
+    if dx_is_scalar_reg_type(module, ret_type_id) {
+        if dx_is_float_kind(ret_ty.kind) {
+            dx_store_xmm(module, enc, dst, XMM0)
+        } else {
+            dx_store_gpr(enc, dst, RAX)
+        }
+        return Ok(dst)
+    }
+
+    // 1- or 2-eightbyte aggregate returned in (RAX/RDX) and/or (XMM0/XMM1)
+    let tmp16 = dx_alloc_slot(frame, 16, 8)
+    let mut g_out: i64 = 0
+    let mut x_out: i64 = 0
+    if ret_abi.cls0 == DX_CLASS_SSE {
+        x64_store_xmm_mem(enc, true, XMM0, RBP, tmp16)
+        x_out = 1
+    } else {
+        x64_store_mem(enc, RAX, RBP, tmp16, 8)
+        g_out = 1
+    }
+    if ret_abi.eightbytes == 2 {
+        if ret_abi.cls1 == DX_CLASS_SSE {
+            x64_store_xmm_mem(enc, true, if x_out == 0 { XMM0 } else { XMM1 }, RBP, tmp16 + 8)
+        } else {
+            x64_store_mem(enc, if g_out == 0 { RAX } else { RDX }, RBP, tmp16 + 8, 8)
+        }
+    }
+    dx_copy_mem(enc, RBP, dst.rbp_off, RBP, tmp16, dst.size)
+    return Ok(dst)
+}
