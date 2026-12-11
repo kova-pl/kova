@@ -31,13 +31,24 @@ def main():
     # The bootstrap compiler only uses the core memory managers. Its loader
     # cannot resolve the bundled core.obs modules behind the lease re-export.
     compatible = compatible.replace("import foreign_lease\n", "")
+    compatible = compatible.replace("import core.atomic.", "import rt.atomic.")
     if args.destination.exists():
         shutil.rmtree(args.destination)
     shutil.copytree(standard, args.destination / "std")
     (args.destination / "std" / mem).write_text(compatible, encoding="utf-8")
     if args.seed:
         link_source(args.source / "core", args.destination / "core")
-        link_source(args.source / "runtime", args.destination / "rt")
+        # Portable seeds predate root-level core modules. Keep their atomic
+        # implementation at rt.atomic without changing the working source tree.
+        staged_rt = args.destination / "rt"
+        staged_rt.mkdir()
+        for source in (args.source / "runtime").iterdir():
+            if source.name != "atomic.keel":
+                link_source(source, staged_rt / source.name)
+        atomic = (args.source / "core" / "atomic.keel").read_text(encoding="utf-8")
+        (staged_rt / "atomic.keel").write_text(
+            atomic.replace("package core.atomic", "package rt.atomic"), encoding="utf-8",
+        )
         link_source(args.source / "runtime", args.destination / "runtime")
         link_source(args.source / "compiler", args.destination / "stage1")
         link_source(args.source / "compiler", args.destination / "compiler")
