@@ -1924,7 +1924,7 @@ if(NOT KOVA_BOOTSTRAP MATCHES "\\.py$")
                 cmake/prepare_stage0_std.py bootstrap/stage0_atomic.kova
         VERBATIM
         COMMENT "Preparing the Stage-0 standard library")
-    if(_keel_compiler_only)
+    if(KOVA_BOOTSTRAP)
         # Retired bundled annotations are accepted only inside the running
         # compiler's distribution, which must contain the staged sources.
         set(_keel_bootstrap_bin "${_keel_bootstrap_inputs}/bin")
