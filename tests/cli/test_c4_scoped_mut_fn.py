@@ -102,6 +102,12 @@ fn main() -> i64 {
     leak(|item| { return item.child })
     return 0
 }""", "E0707"),
+    ("""struct ItemView { count: i64 }
+fn leak(callback: fn(mut i64) -> ItemView) {}
+fn main() -> i64 {
+    leak(|item| { return bind[ItemView](count: item) })
+    return 0
+}""", "E0707"),
 ])
 def test_scoped_callback_rejection(kova, source, code):
     name = kova.source("invalid.keel", source + "\n")
@@ -117,23 +123,30 @@ def test_agent_repair(kova):
     assert summary["total_errors"] == 1
 
 
+def assert_mutable_argument_lowering(kova, source, entity, count):
+    ir = kova.run("build", source, "--emit-llvm", "--opt=0", "-o", "scoped").stdout.decode()
+    callbacks = re.findall(r"^define [^\n]*\$closure\.[^\n]*\n.*?^}", ir, re.MULTILINE | re.DOTALL)
+    scoped = [body for body in callbacks if "$scoped_mut." in body.splitlines()[0]]
+    assert len(scoped) == count
+    assert any(body.splitlines()[0].count("$scoped_mut.") == 2 for body in scoped)
+    for body in scoped:
+        params = body.splitlines()[0].split(",")
+        for param in (p for p in params if "$scoped_mut." in p):
+            assert "ptr noalias" in param and "nonnull" in param, param
+            assert "nocapture" in param or "captures(none)" in param, param
+        assert not re.search(r"\b(load|store|alloca)\s+(?:\[1024 x i64\]|%struct\." + entity + r"\b)", body), body
+        assert "llvm.memcpy" not in body
+
+
 def test_mutable_argument_lowering(kova):
     source = CONFORMANCE / "c4_scoped_mut_fn_p0.keel"
     kova.run("run", source)
-    ir = kova.run("build", source, "--emit-llvm", "-o", "scoped").stdout.decode()
-    callbacks = re.findall(r"^define [^\n]*\$closure\.[^\n]*\n.*?^}", ir, re.MULTILINE | re.DOTALL)
-    scoped = [body for body in callbacks if "ptr noalias nocapture nonnull" in body.splitlines()[0]]
-    assert len(scoped) == 2, ir
-    assert any(body.splitlines()[0].count("ptr noalias nocapture nonnull") == 2 for body in scoped)
-    for body in scoped:
-        assert "[1024 x i64]" not in "\n".join(
-            line for line in body.splitlines() if re.search(r"\b(load|store|alloca)\b", line)
-        ), body
-        assert "llvm.memcpy" not in body
+    assert_mutable_argument_lowering(kova, source, "Item", 2)
 
 
 def test_entity_store_leases(kova):
     fixture = CONFORMANCE / "c4_entity_store_lease.keel"
     kova.run("run", fixture, "--sanitize=mem")
+    assert_mutable_argument_lowering(kova, fixture, "LargeEntity", 6)
     existing = CONFORMANCE.parent / "stage1_conformance/v05_pos_verified_layout_and_entity_store.keel"
     assert kova.run("run", existing).stdout == b"46\n"
