@@ -2595,6 +2595,11 @@ add_test(NAME kova_arena_escape_and_budget_lint
 set_tests_properties(kova_arena_escape_and_budget_lint PROPERTIES
     ENVIRONMENT "${_keel_depfile_test_environment}" TIMEOUT 300)
 
+add_test(NAME kova_generic_effects COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/conformance/test_effect_bc03.py" "${_keel_public_exe}" -k unused_generic)
+add_test(NAME kova_warm_noop COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/dev_cache/test_warm_noop.py" "${_keel_public_exe}")
+
 # The snapshot, codegen and white-box fixtures share one self-linked compiler build.
 set(_keel_stage1_test_dir "${CMAKE_CURRENT_BINARY_DIR}/stage1-test-harness")
 set(_keel_stage1_test_exe "${_keel_stage1_test_dir}/stage1-tests${CMAKE_EXECUTABLE_SUFFIX}")

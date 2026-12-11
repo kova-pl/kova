@@ -80,7 +80,11 @@ def exercise(compiler: Path, root: Path) -> None:
         KEEL_BENCH_COUNTERS_OUT="",
         KEEL_CRASH_OUT="",
         KEEL_DEBUG_FRONTEND="1",
+        KOVA_CACHE_GC_INTERVAL_SECONDS="3600",
     )
+    # Finish initial cache maintenance before comparing filesystem snapshots.
+    cache.mkdir()
+    checked_run([compiler, "cache", "gc"], cwd=workspace, env=env)
 
     last_stderr = ""
 
@@ -181,6 +185,8 @@ def exercise(compiler: Path, root: Path) -> None:
         "wall_ns": timing["total_wall_us"] * 1000,
     }, timing
 
+    # Refresh the original memo if the other timing invocation changed the output stamp.
+    build()
     hit(build())
     executable = output.read_bytes()
     stat = output.stat()
@@ -197,6 +203,7 @@ def exercise(compiler: Path, root: Path) -> None:
              if blob.stat().st_size == len(executable) and blob.read_bytes() == executable]
     assert blobs, "linked executable was not published to the CAS"
     for blob in blobs:
+        blob.chmod(0o600)
         blob.write_bytes(b"corrupt")
     output.unlink()
     miss(build())
@@ -206,6 +213,7 @@ def exercise(compiler: Path, root: Path) -> None:
     bundles = list(cache.glob("cas/std-kbm3-*.kbm3"))
     assert bundles, "stdlib input bundle was not created"
     for bundle in bundles:
+        bundle.chmod(0o600)
         bundle.write_bytes(b"corrupt")
     miss(build())
     hit(build())
