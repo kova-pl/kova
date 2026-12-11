@@ -6,6 +6,7 @@ import kinds.{AGG_ENUM}
 import hir_kir
 import runtime_abi
 import rt_atomic_intrinsics
+import snapshot_forms
 import state
 
 fn atomic_intrinsic_source(st: CompilerState, pos: i64) -> bool {
@@ -60,13 +61,39 @@ fn atomic_constant_order(st: CompilerState, ty: i64, value: String) -> String {
     return atomic_order(variant)
 }
 
+fn atomic_constant_address_bits(form: SnapshotForm, at: i64) -> Option[i64] {
+    let head = body_token(form, at + 1)
+    let ty = scalar_type(body_token(form, at + 2))
+    if head == "scalar" && is_integer_type(ty) {
+        let digits = body_token(form, at + 3)
+        if str_starts_with(digits, "-") {
+            return Some(-const_decimal_bits(str_slice(digits, 1, str_len(digits))))
+        }
+        return Some(const_decimal_bits(digits))
+    }
+    // Integer conversions preserve the low bits used for natural alignment.
+    // A conversion wraps its cast in a block to keep argument evaluation local.
+    if head == "cast" && is_integer_type(ty) {
+        return atomic_constant_address_bits(form, at + 3)
+    }
+    if head == "with_expr" && is_integer_type(ty) && body_token(form, at + 3) == "none" &&
+        body_token(form, at + 5) == "block" && body_token(form, at + 7) == "tail" &&
+        body_next(form, at + 6) == body_next(form, at + 4) - 1 {
+        return atomic_constant_address_bits(form, at + 8)
+    }
+    return None
+}
+
 fn atomic_aligned_address(value: String, alignment: i64) -> bool {
-    // A dynamic address is an unsafe caller obligation. Reject known
-    // misalignment here, before LLVM can lower an underaligned access.
-    let prefix = "(scalar usize "
-    if !str_starts_with(value, prefix) { return true }
-    let bits = const_decimal_bits(str_slice(value, str_len(prefix), str_len(value) - 1))
-    return bits % alignment == 0
+    // A dynamic address is an unsafe caller obligation.
+    if !str_starts_with(value, "(scalar ") && !str_starts_with(value, "(with_expr ") { return true }
+    let form = snapshot_form(value)
+    if form.valid {
+        if let Some(bits) = atomic_constant_address_bits(form, 0) {
+            return bits % alignment == 0
+        }
+    }
+    return true
 }
 
 fn parse_atomic_call(st: CompilerState, pos: i64, name: String, id: i64, operands: i64) -> String {

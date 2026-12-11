@@ -161,12 +161,18 @@ class InlineLLVMAtomics(unittest.TestCase):
             "bad order type": "let _ = __kova_atomic_load_u64(addr, 7)",
             "signed operand": "__kova_atomic_store_u64(addr, signed, .Release)",
             "misalignment": "let _ = __kova_atomic_load_u64(3, .Relaxed)",
+            "lossy conversion": "let _ = __kova_atomic_load_u64(builtin.lossy_to[usize](3), .Relaxed)",
+            "lossless conversion": (
+                "let _ = __kova_atomic_load_u64(builtin.to[usize](builtin.lossy_to[u8](3)), .Relaxed)"
+            ),
         }
         for label, body in cases.items():
             with self.subTest(case=label):
                 path = self.source(PREAMBLE + "fn bad(addr: usize, order: MemoryOrder, signed: i64) {\n"
                                    + f"    unsafe {{ {body} }}\n}}\n")
-                self.run_kova("check", path, diagnostic="E0923")
+                details = self.run_kova("check", path, diagnostic="E0923")
+                if label in {"misalignment", "lossy conversion", "lossless conversion"}:
+                    self.assertIn("atomic address requires 8-byte alignment", details)
         path = self.source(PREAMBLE + """
 extern "C" fn __kova_atomic_load_u128(addr: usize, order: MemoryOrder) -> u128
 """)
