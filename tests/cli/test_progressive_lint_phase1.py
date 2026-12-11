@@ -98,6 +98,20 @@ class ProgressiveLintTests(CliTest):
         self.assertIn("let resource = Resource", source)
         self.assertIn('text + ""', source)
 
+    def test_unused_fix_does_not_shadow_existing_name(self):
+        path = self.source("shadow.kova", """
+            fn main() -> i64 {
+                let _count = 1
+                let count = 2
+                return _count
+            }
+        """)
+        warning, = self.warnings(path, "--no-baseline", code="W0102")
+        self.assertFalse(warning["fixable"])
+        self.lint(path, "--no-baseline", "--fix")
+        self.assertIn("let count = 2", path.read_text())
+        self.invoke("run", path, status=1)
+
     def test_import_fix_preserves_trailing_comment(self):
         self.source("support.kova", "package support\npub fn value() -> i64 { return 42 }")
         path = self.source("consumer.kova", """
