@@ -186,6 +186,25 @@ fn main() {
     assert any(d["code"] == "E0943" for d in kova.diagnostics(source))
 
 
+@pytest.mark.parametrize("assignment", ["cb = raw_identity", "let forged: fn(mut i64) -> *mut i64 = raw_identity"])
+def test_scoped_callback_contract_cannot_be_forged(kova, assignment):
+    source = kova.source("forged_callback.keel", """@no_suspend
+fn raw_identity(p: *mut i64) -> *mut i64 { return p }
+fn replace(mut cb: fn(mut i64) -> *mut i64) {
+    """ + assignment + """
+}
+""")
+    assert any(d["code"] == "E0943" for d in kova.diagnostics(source))
+
+
+def test_scoped_callback_contract_cannot_be_erased(kova):
+    source = kova.source("erased_callback.keel", """fn replace(cb: fn(mut i64) -> *mut i64) {
+    let raw: @no_suspend fn(*mut i64) -> *mut i64 = cb
+}
+""")
+    assert any(d["code"] == "E0943" for d in kova.diagnostics(source))
+
+
 def assert_mutable_argument_lowering(kova, source, entity, count):
     ir = kova.run("build", source, "--emit-llvm", "--opt=0", "-o", "scoped").stdout.decode()
     callbacks = re.findall(r"^define [^\n]*\$closure\.[^\n]*\n.*?^}", ir, re.MULTILINE | re.DOTALL)
