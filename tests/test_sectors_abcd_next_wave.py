@@ -35,7 +35,7 @@ class TestSectorsAbcdNextWave(unittest.TestCase):
         self.assertIn("pub struct FrozenVersionSlot[T]", fvs)
         self.assertIn("pub struct FrozenLease[T]", fvs)
         self.assertIn("BudgetBackpressure", fvs)
-        self.assertIn("pub fn try_admit_and_publish(", fvs)
+        self.assertIn("pub fn publish(", fvs)
         self.assertIn("pub fn shared_buffer_from_bytes(", bridge)
         self.assertIn("pub struct PageLease", bridge)
         self.assertIn("pub struct SuspendFrameCancelLedger", bridge)
