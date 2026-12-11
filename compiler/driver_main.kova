@@ -8,14 +8,16 @@ import driver_cli
 import driver_diag_agent
 import driver_check
 import driver_fmt_lint
+import driver_link_args
 import driver_doc
 import driver_std.{driver_std_cli}
+import driver_query.{driver_query_cli}
 import driver_c_bindgen
 import driver_lsp
 import dev_cache.feature_gate.{dev_cache_mode_name}
 import dev_cache.pipeline_bridge.{pipeline_parse_cli_plan}
 import runtime_abi
-import driver_stdio.{AGENT_TEST_DIAGNOSTICS_ENV}
+import driver_stdio.{AGENT_TEST_DIAGNOSTICS_ENV, driver_missing_external_tool}
 import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.json.{JsonBuilder}
@@ -141,7 +143,7 @@ pub struct DriverServices {
 }
 pub struct DriverExecutable {
     compile: fn(DriverCommandPlan) -> i64,
-    analyze_overlay: fn(String, String) -> Result[String, String],
+    analyze_overlay: fn(String, String, bool) -> Result[String, String],
     fetch: fn(Vec[String], fn(String) -> bool, fn(String) -> bool) -> i64,
     lsp: fn() -> i64,
 }
@@ -153,9 +155,11 @@ pub fn driver_usage() -> String {
         "  run [file|project] [-- <args...>]\n" +
         "  test [file|project] [--doc] [--json|--format=agent] [--seed=N]\n" +
         "  fmt <file|directory> [--check] [--diff], fmt --stdin\n" +
-        "  lint [file|directory|./...] [--deny-warnings] [--format=json]\n" +
+        "  lint [file|directory|./...] [--deny-warnings] [--perf-hints] [--format=json|agent]\n" +
+        "  print-link-args [--target=<triple>] [--emit-obj-runtime] [--json]\n" +
         "  doc [file|directory] [--html] [-o <output>] [--json]\n" +
         "  std <package> --compact\n" +
+        "  query <q> [--json] [--layer=l0|all]\n" +
         "  emit-header <file> -o <header>\n" +
         "  init [dir] [--lib|--bin|--work]\n" +
         "  fetch [project_dir] [--update] [--offline]\n" +
@@ -197,6 +201,49 @@ pub fn driver_usage() -> String {
         "Lint options: --fix, --ai-hints, --strict-ai, --baseline <path>, --no-baseline,\n" +
         "  --ack <id>, --ack-all, --reason <text>, --update-baseline, --show-acked.\n" +
         "Exit status: 0 success, 1 command failure, 2 invalid usage or output failure.\n"
+}
+
+fn driver_scoped_usage(command: String) -> String {
+    let native = "  --link-lib=<lib>              Link a native library (repeatable)\n" +
+        "  --link-search=<dir>           Add a native library search directory\n" +
+        "  --system-libs                 Allow system libraries in package builds\n"
+    let named = "  --filter=<pattern>            Run batches whose name contains the pattern\n" + native +
+        "  --track-alloc=none|native     Audit linked native allocations on macOS and Linux\n" +
+        "  --alloc-audit                 Alias for --track-alloc=native\n" +
+        "  --json                        Print a JSON report\n"
+    if command == "bench" {
+        return "Usage: kova bench <file|package> [options]\n\n" +
+            "  -O0|-O2|-O3|-Os|-Oz           Select optimization (default -O3)\n" +
+            "  --iterations=N                Number of measured processes (default 10)\n" +
+            "  --warmup=N                    Number of warmup processes (default 1)\n" +
+            "  --baseline=<path>             Compare stable counters against a JSON baseline\n" +
+            "  --pmu                         Collect retired instructions on supported Linux hosts\n" + named +
+            "\nExamples\n  kova bench bench.kova --iterations=3\n" +
+            "  kova bench . --link-lib=./libpal.a --system-libs --filter=read --track-alloc=native --json\n"
+    }
+    if command == "profile" {
+        return "Usage: kova profile <file|package> [options]\n\n" +
+            "  --metric=cpu|instructions|cache-misses|allocs\n" +
+            "                                Select a metric (default cpu). Existing logical counter names also work.\n" +
+            "  --metrics=<metric,...>        Profile one or more metrics (JSON array for multiple)\n" +
+            "  -O0|-O2|-O3|-Os|-Oz           Select optimization (site metrics require -O2 or -O3)\n" + named +
+            "\nExamples\n  kova profile bench.kova --metric=cpu --json\n" +
+            "  kova profile . --metric=allocs --link-lib=./libpal.a --filter=read --json\n"
+    }
+    if command == "test" {
+        return "Usage: kova test [file|package] [options]\n\n" +
+            "  --workspace | -p <package>    Select workspace packages\n" +
+            "  --batch                       Build and run tests together where supported\n" +
+            "  --doc [--compiler <kova>]     Run documentation examples\n" +
+            "  --sim --seed=N --shrink       Configure simulation and shrinking\n" +
+            "  --track-alloc=all|chunk|island|iobuf|cold_err|heap|pin\n" +
+            "                                Select a runtime allocation category\n" +
+            "  --sanitize=mem|mem,quarantine Enable memory sanitization\n" + native +
+            "  --json | --format=agent       Select report format\n" +
+            "\nExamples\n  kova test tests/main_test.kova\n" +
+            "  kova test . --sim --seed=1 --track-alloc=heap --json\n"
+    }
+    return ""
 }
 
 fn driver_write(text: String, write: fn(String) -> bool, status: i64) -> i64 {
@@ -276,10 +323,11 @@ fn driver_fmt_output(services: DriverServices, report: DriverFmtReport) -> i64 {
 }
 
 fn driver_lint(plan: DriverCommandPlan, services: DriverServices,
-    analyze: fn(String, String) -> Result[String, String]) -> i64 {
+    analyze: fn(String, String, bool) -> Result[String, String]) -> i64 {
     let options = DriverLintOptions {
         deny_warnings: driver_has_option(plan, "--deny-warnings"),
         ai_hints: driver_has_option(plan, "--ai-hints"),
+        perf_hints: driver_has_option(plan, "--perf-hints"),
         strict_ai: driver_has_option(plan, "--strict-ai"),
         show_acked: driver_has_option(plan, "--show-acked"),
         no_baseline: driver_has_option(plan, "--no-baseline"),
@@ -296,7 +344,10 @@ fn driver_lint(plan: DriverCommandPlan, services: DriverServices,
     if (profile != "" || manifest != "") && (profile == "" || (!options.ai_hints && !options.strict_ai)) {
         return driver_write("error: profile attribution requires --ai-hints --profile <file>\n", services.err, DRIVER_USAGE)
     }
-    let report = driver_lint_run_overlay(plan.inputs, options, analyze)
+    let perf_hints = options.perf_hints
+    let report = driver_lint_run_overlay(plan.inputs, options, |path: String, source: String| {
+        return analyze(path, source, perf_hints)
+    })
     defer driver_lint_run_destroy(report)
     if report.status == DRIVER_USAGE {
         for error in report.errors {
@@ -364,20 +415,21 @@ fn driver_bindgen(plan: DriverCommandPlan, services: DriverServices) -> i64 {
 // Resolve candidates here so embedders retain the missing-tool diagnostic
 // even when their special callback only implements built-in tools.
 fn driver_external_available(command: String, compiler: String) -> bool {
-    let name = "keel-" + command
     let suffix = unsafe { host_executable_suffix() }
-    let beside = host_path_join(host_path_dirname(replace_all(compiler, "\\", "/")), name)
-    if compiler != "" && canonical_file(compiler) != "" && (canonical_file(beside + suffix) != "" || canonical_file(beside) != "") { return true }
-    for key in ["KOVA_TOOL_PATH", "PATH"] {
-        let value = if key == "KOVA_TOOL_PATH" { driver_env_get(key) ?? { driver_env_get("KEEL_TOOL_PATH") ?? { "" } } }
-            else { driver_env_get(key) ?? { "" } }
-        if value == "" { continue }
-        let separator = if suffix == ".exe" { ";" } else { ":" }
-        let paths = split_vec(if key == "KOVA_TOOL_PATH" { replace_all(value, ";", separator) } else { value }, separator)
-        defer paths.destroy()
-        for directory in paths {
-            let candidate = host_path_join(if directory == "" { "." } else { directory }, name)
-            if canonical_file(candidate + suffix) != "" || canonical_file(candidate) != "" { return true }
+    for prefix in ["kova-", "keel-"] {
+        let name = prefix + command
+        let beside = host_path_join(host_path_dirname(replace_all(compiler, "\\", "/")), name)
+        if compiler != "" && canonical_file(compiler) != "" && (canonical_file(beside + suffix) != "" || canonical_file(beside) != "") { return true }
+        for key in ["KOVA_TOOL_PATH", "KEEL_TOOL_PATH", "PATH"] {
+            let value = driver_env_get(key) ?? { "" }
+            if value == "" { continue }
+            let separator = if suffix == ".exe" { ";" } else { ":" }
+            let paths = split_vec(if key != "PATH" { replace_all(value, ";", separator) } else { value }, separator)
+            defer paths.destroy()
+            for directory in paths {
+                let candidate = host_path_join(if directory == "" { "." } else { directory }, name)
+                if canonical_file(candidate + suffix) != "" || canonical_file(candidate) != "" { return true }
+            }
         }
     }
     return false
@@ -393,6 +445,9 @@ pub fn driver_main_with_compiler(argv: Vec[String], services: DriverServices,
     executable: Option[DriverExecutable]) -> i64 {
     if executable.is_some() && argv.len() >= 2 && argv.index_get(1) == "std" {
         return driver_std_cli(argv, services.out, services.err)
+    }
+    if executable.is_some() && argv.len() >= 2 && argv.index_get(1) == "query" {
+        return driver_query_cli(argv, services.version, services.out, services.err)
     }
     let mut plan = driver_parse_cli(argv); defer driver_plan_destroy(plan)
     let agent = driver_option(plan, "--format") == Some("agent")
@@ -412,7 +467,7 @@ pub fn driver_main_with_compiler(argv: Vec[String], services: DriverServices,
         if agent { return driver_agent_usage(plan, services.out) }
         return driver_usage_errors(plan, services)
     }
-    if agent && plan.action != "help" {
+    if agent && plan.action != "help" && plan.command != "lint" {
         return driver_agent_run(plan, services.compiler, services.out)
     }
     if executable.is_some() && plan.command == "resources" && plan.action == "host" {
@@ -448,16 +503,19 @@ pub fn driver_main_with_compiler(argv: Vec[String], services: DriverServices,
             return host_dispatch_external_tool(plan.command, services.compiler, plan.program_args)
         }
         if driver_command_known(plan.command) || driver_external_available(plan.command, services.compiler) { return services.special(plan) }
-        let name = "keel-" + plan.command
-        return driver_write("kova: unknown subcommand '" + plan.command + "' " +
-            "(external tool '" + name + "' not found beside kova or in PATH; install '" + name +
-            "' to enable 'kova " + plan.command + "')\n", services.err, 127)
+        return driver_write(driver_missing_external_tool(plan.command), services.err, 127)
     }
     // Explicit build targets resolve project options through the compiler dispatcher.
     if plan.action == "help" && (plan.command != "build" || plan.inputs.is_empty()) {
-        return driver_write(driver_usage(), services.out, DRIVER_SUCCESS)
+        if plan.command == "print-link-args" { return driver_write(driver_link_args_usage(), services.out, DRIVER_SUCCESS) }
+        let scoped = driver_scoped_usage(plan.command)
+        return driver_write(if scoped == "" { driver_usage() } else { scoped }, services.out, DRIVER_SUCCESS)
     }
     if plan.action == "version" { return driver_write("kova " + services.version + " (stage1 self-hosted)\n", services.out, DRIVER_SUCCESS) }
+    if plan.command == "print-link-args" {
+        let output = driver_link_args(plan) catch error { return driver_main_error(plan, services, error, DRIVER_FAILURE) }
+        return driver_write(output, services.out, DRIVER_SUCCESS)
+    }
     if driver_compile_command(plan.command) && plan.action != "help" {
         plan = driver_prepare_environment(plan, saved) catch error { return driver_main_error(plan, services, error, DRIVER_USAGE) }
     }

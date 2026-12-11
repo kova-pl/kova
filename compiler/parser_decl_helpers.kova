@@ -177,28 +177,24 @@ fn parse_no_argument_method(st: CompilerState, pos: i64, name: String) -> bool {
 }
 
 fn parse_slice_method(st: CompilerState, pos: i64, ty: i64, receiver: String, name: String) -> String {
-    if str_eq(name, "len") {
-        if !parse_no_argument_method(st, pos, name) {
-            set_last_ty(st, -1)
-            return "(int 0)"
-        }
-        set_last_ty(st, 0)
-        if aggregate_kind(st, ty) == 20 {
-            return "(int " + i64_text(type_component(st, ty, 1)) + ")"
-        }
-        return slice_expression(st, ty, "SLICE_LEN", " " + receiver)
+    let empty = str_eq(name, "is_empty")
+    if !empty && !str_eq(name, "len") { return "" }
+    if !parse_no_argument_method(st, pos, name) {
+        set_last_ty(st, -1)
+        return if empty { "(bool 0)" } else { "(int 0)" }
     }
-    if str_eq(name, "is_empty") {
-        if !parse_no_argument_method(st, pos, name) {
-            set_last_ty(st, -1)
-            return "(bool 0)"
-        }
-        set_last_ty(st, 2)
-        let mut length: String = "(int " + i64_text(type_component(st, ty, 1)) + ")"
-        if aggregate_kind(st, ty) != 20 { length = slice_expression(st, ty, "SLICE_LEN", " " + receiver) }
-        return "(bin == " + length + " (int 0))"
+    let result_ty = if empty { 2 } else { 0 }
+    set_last_ty(st, result_ty)
+    if aggregate_kind(st, ty) == 20 {
+        let count = type_component(st, ty, 1)
+        let result = if empty { if count == 0 { "(bool 1)" } else { "(bool 0)" } }
+            else { "(int " + i64_text(count) + ")" }
+        // Keep evaluation here, including when the query is in a lazy branch.
+        return "(with_expr " + ty_to_kir(st, result_ty) + " (mem none) " +
+            kir_block(" (expr " + receiver + ")", result) + ")"
     }
-    return ""
+    let length = slice_expression(st, ty, "SLICE_LEN", " " + receiver)
+    return if empty { "(bin == " + length + " (int 0))" } else { length }
 }
 
 fn container_method(st: CompilerState, pos: i64, receiver: String, owner: i64, name: String) -> i64 {
@@ -416,6 +412,10 @@ fn tuple_binding_start(st: CompilerState) -> bool {
             if mode == "mut" || mode == "move" { offset += 1 }
         }
         if peek_kind_at(st, offset) != 1 { return false }
+        let pos = cur_pos(st) + offset
+        let name = token_text(st, pos)
+        if name == "true" || name == "false" || name == "null" || name == "none" || name == "void" ||
+            builtin_pattern_variant(name) || imported_pattern_variant(st, pos) >= 0 { return false }
         offset += 1
         count += 1
         if peek_kind_at(st, offset) == 44 {
@@ -462,34 +462,13 @@ fn emit_container_bindings(st: CompilerState, first: i64, second: i64, ty: i64, 
         emit_loop_binding(st, first, ty, value)
         return
     }
-    let tuple: bool = aggregate_kind(st, ty) == 22
-    let fields: i64 = member_names(st, ty)
-    if !tuple && (!is_struct_type(st, ty) || svec_len(fields) != 2) {
-        report_error_at(st, first, "E0202", "loop destructuring requires a two-element tuple or two-field struct")
+    if aggregate_kind(st, ty) != AGG_TUPLE || ivec_len(member_types(st, ty)) != 2 {
+        report_error_at(st, first, "E0202", "loop destructuring requires a two-element tuple")
         return
     }
     let item: String = temporary_value(st, ty, value)
-    let mut names: i64 = fields
-    if tuple {
-        names = svec_new()
-        let _first: i64 = svec_push(names, "_0")
-        let _second: i64 = svec_push(names, "_1")
-    } else {
-        check_named_type_access(st, first, ty)
-    }
-    let mut i: i64 = 0
-    while i < 2 {
-        let field: String = svec_get(names, i)
-        let entry: i64 = aggregate_entry(st, ty)
-        if !tuple && !same_package(st, token_package(st, first), token_package(st, ivec_get(entry, 0))) &&
-            !has_decl_flag(ivec_get(ivec_get(entry, 8), i), 16) {
-            report_error_at(st, first, "E0212", "cannot destructure private field `" + field + "`")
-        }
-        let mut binding: i64 = first
-        if i == 1 { binding = second }
-        emit_loop_binding(st, binding, type_component(st, ty, i), pattern_field(item, field, i))
-        i += 1
-    }
+    emit_loop_binding(st, first, type_component(st, ty, 0), pattern_field(item, "_0", 0))
+    emit_loop_binding(st, second, type_component(st, ty, 1), pattern_field(item, "_1", 1))
 }
 
 fn assignment_operator(kind: i64) -> i64 {

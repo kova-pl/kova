@@ -144,8 +144,6 @@ struct CompilerState {
     island_values: i64,
     island_origins: i64,
     var_island_origins: i64,
-    evacuated_from: StateCell,
-    var_evacuation: i64,
     projection_place: StateCell,
     projection_view: StateCell,
     receiver_loans: StateCell,
@@ -171,6 +169,8 @@ struct CompilerState {
     kir_source_paths: HashMap[String, String],
     analysis_site_index: StateCell,
     analysis_sites: Vec[AnalysisSite],
+    perf_lint_sites: StateCell,
+    perf_lint_condition: StateCell,
     emit_kir_locs: StateCell,
     emit_cgu_sources: bool,
     cgu_emission_scopes: Vec[CguEmissionScope],
@@ -638,8 +638,6 @@ fn st_new_with_todos(running_tests: bool, todos: Option[Vec[TestTodoCase]]) -> C
         island_values: svec_new(),
         island_origins: ivec_new(),
         var_island_origins: ivec_new(),
-        evacuated_from: new_state_cell(0),
-        var_evacuation: ivec_new(),
         projection_place: new_state_cell(0),
         projection_view: new_state_cell(HIR_REF_NONE),
         receiver_loans: new_state_cell(0),
@@ -664,6 +662,8 @@ fn st_new_with_todos(running_tests: bool, todos: Option[Vec[TestTodoCase]]) -> C
         source_files: svec_new(),
         kir_source_paths: HashMap[String, String].new(),
         analysis_site_index: new_state_cell(0),
+        perf_lint_sites: new_state_cell(0),
+        perf_lint_condition: new_state_cell(-1),
         analysis_sites: Vec[AnalysisSite].new(),
         emit_kir_locs: new_state_cell(kir_locs),
         emit_cgu_sources: mode == "2" || mode == "3",
@@ -1019,7 +1019,14 @@ fn modal_package(st: CompilerState, pos: i64) -> bool {
 }
 
 fn same_package(st: CompilerState, left: i64, right: i64) -> bool {
-    return left == right || str_eq(svec_get(st.module_packages, left), svec_get(st.module_packages, right))
+    if left == right { return true }
+    let name = svec_get(st.module_packages, left)
+    if !str_eq(name, svec_get(st.module_packages, right)) { return false }
+    if str_starts_with(name, "std.") || str_starts_with(name, "core.") {
+        // A matching package declaration cannot confer distribution privileges.
+        return ivec_get(st.internal_source_modules, left) == ivec_get(st.internal_source_modules, right)
+    }
+    return true
 }
 
 // Declaration flags share one representation across the parser and metadata.
@@ -1314,7 +1321,6 @@ fn expect_kind(st: CompilerState, kind: i64, what: String) -> bool {
 }
 
 fn set_last_ty(st: CompilerState, ty: i64) {
-    if read_state_cell(st.evacuated_from) != 0 { write_state_cell(st.evacuated_from, 0) }
     if read_state_cell(st.projection_place) != 0 { write_state_cell(st.projection_place, 0) }
     if read_state_cell(st.projection_view) != HIR_REF_NONE { write_state_cell(st.projection_view, HIR_REF_NONE) }
     write_state_cell(st.last_expr_ty, ty)

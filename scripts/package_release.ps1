@@ -55,7 +55,7 @@ try {
     }
 
     # The compiler's relocatable runtime lookup uses these names on every platform.
-    foreach ($runtimeName in @('keel_rt', 'keel_crypto_rt', 'keel_rt_compact', 'keel_rt_obs_stub', 'kova_rt_core')) {
+    foreach ($runtimeName in @('keel_rt', 'keel_crypto_rt', 'keel_rt_compact', 'keel_rt_obs_stub')) {
         $runtimeArchive = Join-Path $build "$runtimeName.lib"
         if (-not (Test-Path -LiteralPath $runtimeArchive -PathType Leaf)) {
             $runtimeArchive = Join-Path $build "lib$runtimeName.a"
@@ -64,15 +64,17 @@ try {
             Copy-Item -LiteralPath $runtimeArchive -Destination (Join-Path $lib "lib$runtimeName.a")
         }
     }
-    foreach ($pattern in @('libkeel_rt_*_wasm*.a', 'libkova_rt_*_wasm*.a')) {
-        foreach ($wasmArchive in Get-ChildItem -LiteralPath $build -Filter $pattern -File) {
-            Copy-Item -LiteralPath $wasmArchive.FullName -Destination $lib
-        }
+    $coreArchive = Join-Path $build 'libkova_rt_core.a'
+    if (Test-Path -LiteralPath $coreArchive -PathType Leaf) {
+        & python (Join-Path $root 'scripts/package_sdk_runtime.py') $build (Join-Path $lib 'libkeel_rt.a') $coreArchive
+        if ($LASTEXITCODE -ne 0) { throw "Failed to combine native runtime archives ($LASTEXITCODE)." }
     }
-    foreach ($wasiName in @('libkeel_rt_wasip2.a', 'libkova_rt_wasip2.a')) {
-        $wasiArchive = Join-Path $build $wasiName
-        if (Test-Path -LiteralPath $wasiArchive -PathType Leaf) {
-            Copy-Item -LiteralPath $wasiArchive -Destination $lib
+    foreach ($pattern in @('libkeel_rt_*_wasm*.a', 'libkova_rt_*_wasm*.a', 'libkeel_rt_wasip2.a', 'libkova_rt_wasip2.a')) {
+        foreach ($wasmArchive in Get-ChildItem -LiteralPath $build -Filter $pattern -File) {
+            $arch = if ($wasmArchive.Name -like '*_wasm64*.a') { 'wasm64' } else { 'wasm32' }
+            $wasmLib = Join-Path $lib $arch
+            New-Item -ItemType Directory -Force -Path $wasmLib | Out-Null
+            Copy-Item -LiteralPath $wasmArchive.FullName -Destination $wasmLib
         }
     }
     $builtSysroot = Join-Path $build 'sysroot'
@@ -89,6 +91,7 @@ try {
             Copy-Item -LiteralPath $assetPath -Destination $package -Recurse
         }
     }
+    Copy-Item -LiteralPath (Join-Path $build 'index') -Destination (Join-Path $package 'index') -Recurse
     $include = Join-Path $package 'include'
     New-Item -ItemType Directory -Force -Path $include | Out-Null
     Copy-Item -LiteralPath (Join-Path $root 'runtime/abi/include/keel') -Destination $include -Recurse
@@ -150,7 +153,7 @@ try {
     Push-Location -LiteralPath $clean
     try {
         $versionLine = & $compiler --version
-        if ($LASTEXITCODE -ne 0 -or $versionLine -cnotmatch '^kova [0-9]+\.[0-9]+\.[0-9]+ \(stage1 self-hosted\)$') {
+        if ($LASTEXITCODE -ne 0 -or $versionLine -cnotmatch '^kova [0-9]+\.[0-9]+\.[0-9]+([-+][A-Za-z0-9.+-]+)? \(stage1 self-hosted\)$') {
             throw "Package smoke expected Stage-1 kova, got '$versionLine'."
         }
         Write-Host $versionLine
@@ -170,6 +173,7 @@ package smoke
 import std.mem
 import std.sync
 
+@io
 pub fn main() -> i64 {
     let channel = Channel.create(1)
     channel.destroy()

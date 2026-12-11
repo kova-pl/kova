@@ -2,6 +2,8 @@
 
 #include <stdint.h>
 
+#include "keel/runtime/rt_types.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -51,6 +53,17 @@ int32_t keel_bytes_ends_with(int64_t handle, int64_t suffix);
 /* Returns -1 if the start is out of bounds or the byte is absent. */
 int64_t keel_bytes_index_of_byte(int64_t handle, int64_t byte, int64_t start);
 int32_t keel_bytes_valid_text(int64_t handle);
+enum {
+    KEEL_BYTES_TEXT_OK,
+    KEEL_BYTES_TEXT_INVALID,
+    KEEL_BYTES_TEXT_OOM,
+};
+typedef struct {
+    keel_str_t text;
+    int64_t status;
+} keel_bytes_text_snapshot_t;
+/* Validates UTF-8 with no embedded NUL and copies the initialized bytes. */
+keel_bytes_text_snapshot_t keel_bytes_snapshot_text(int64_t handle);
 /* Borrows a NUL-terminated buffer suffix, or returns NULL if it is out of
  * bounds or lacks a terminator. The caller validates text encoding. */
 const char* keel_bytes_borrow_cstr(int64_t handle, int64_t start);

@@ -93,12 +93,21 @@ for runtime_name in keel_rt keel_crypto_rt; do
     if [[ "$target" == windows-x86_64 && ! -f "$runtime" ]]; then runtime="$build/$runtime_name.lib"; fi
     install -m 644 "$runtime" "$package/lib/lib$runtime_name.a"
 done
-# Include all WASM packs, including the standalone and PIC math archives.
-for runtime_glob in "$build"/libkeel_rt_{compact,obs_stub}.a "$build"/libkeel_rt_*_wasm*.a \
-        "$build"/libkeel_rt_wasip2.a "$build"/libkova_rt_core.a "$build"/libkova_rt_*_wasm*.a "$build"/libkova_rt_wasip2.a; do
-    if [[ -f "$runtime_glob" ]]; then
-        install -m 644 "$runtime_glob" "$package/lib/${runtime_glob##*/}"
+if [[ -f "$build/libkova_rt_core.a" ]]; then
+    python3 "$root/scripts/package_sdk_runtime.py" "$build" "$package/lib/libkeel_rt.a" "$build/libkova_rt_core.a"
+fi
+for runtime in "$build"/libkeel_rt_{compact,obs_stub}.a "$build"/libkeel_rt_*_wasm*.a \
+        "$build"/libkeel_rt_wasip2.a "$build"/libkova_rt_*_wasm*.a "$build"/libkova_rt_wasip2.a; do
+    [[ -f "$runtime" ]] || continue
+    destination="$package/lib"
+    case "${runtime##*/}" in
+        *_wasm32*.a|*_wasip2.a) destination="$destination/wasm32" ;;
+        *_wasm64*.a) destination="$destination/wasm64" ;;
+    esac
+    if [[ ! -d "$destination" ]]; then
+        mkdir -p "$destination"
     fi
+    install -m 644 "$runtime" "$destination/${runtime##*/}"
 done
 if [[ -d "$build/sysroot" ]]; then
     cp -R "$build/sysroot" "$package/lib/sysroot"
@@ -106,6 +115,7 @@ elif [[ "${KOVA_SKIP_SYSROOT_STUBS:-0}" != "1" ]] && { [[ "$target" == macos-arm
     python3 "$root/scripts/build_sysroot_stubs.py" --output-dir "$package/lib/sysroot" --target "$target"
 fi
 cp -R "$root/core" "$root/std" "$root/x" "$package/"
+cp -R "$build/index" "$package/index"
 mkdir -p "$package/include"
 cp -R "$root/runtime/abi/include/keel" "$package/include/"
 for asset in README.md LICENSE LICENSE-APACHE LICENSE-MIT; do
@@ -206,7 +216,12 @@ fi
     fi
     compiler="$work/unpacked/$name/bin/kova$suffix"
     test ! -e "$work/unpacked/$name/bin/keel-obsd$suffix"
-    "$compiler" --version | grep -E '^kova [0-9]+\.[0-9]+\.[0-9]+ \(stage1 self-hosted\)$'
+    version_line=$("$compiler" --version)
+    if ! [[ "$version_line" =~ ^kova\ [0-9]+\.[0-9]+\.[0-9]+([-+][A-Za-z0-9.+-]+)?\ \(stage1\ self-hosted\)$ ]]; then
+        printf 'Package smoke expected Stage-1 kova, got %s\n' "$version_line" >&2
+        exit 1
+    fi
+    printf '%s\n' "$version_line"
     if [[ -f "$work/unpacked/$name/bin/kova-obsd$suffix" ]]; then
         "$work/unpacked/$name/bin/kova-obsd$suffix" --version | grep -E '^kova-obsd [0-9]+\.[0-9]+\.[0-9]+'
     fi
@@ -217,6 +232,7 @@ package smoke
 import std.mem
 import std.sync
 
+@io
 pub fn main() -> i64 {
     let channel = Channel.create(1)
     channel.destroy()

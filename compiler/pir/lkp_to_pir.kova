@@ -1,0 +1,692 @@
+package stage1.pir.lkp_to_pir
+
+import stage1.llvm_kir_parse.{
+    LkpField, LkpFunc, LkpInst, LkpLocation, LkpModule, LkpOperand, LkpPattern, LkpSignature,
+}
+import std.bytes.{Bytes}
+import std.collections.{HashMap, Vec}
+import std.text.{byte_at, byte_len, byte_slice}
+import pir_model
+import pir_grammar
+import pir_bytes.{pir_append_digest, pir_append_word, pir_blake3}
+import pir_hash.{PIR_MAX_HASH_BYTES, pir_check_body_budget, pir_hash_validated_body}
+import pir_validate.{pir_validate}
+
+// Private producer profile carried by ordinary KPIR v1 records. Structured
+// operations that have no v1 opcode use intrinsic calls. A block descriptor
+// carries the execution order, tail, and fallthrough cleanups of an LKP block.
+// The ABI environment (type declarations, external signatures and globals)
+// is supplied separately by the caller.
+pub const LKP_PIR_INTRINSIC: i64 = 0
+pub const LKP_PIR_INDEX: i64 = 1
+pub const LKP_PIR_WORD: i64 = 2
+pub const LKP_PIR_STRING: i64 = 3
+pub const LKP_PIR_TYPE_REF: i64 = 4
+pub const LKP_PIR_BLOCK_REF: i64 = 5
+pub const LKP_PIR_BINDING: i64 = 6
+pub const LKP_PIR_NUMERIC_WORD: i64 = 7
+pub const LKP_PIR_EXPR_REF: i64 = 8
+pub const LKP_PIR_TYPE_BASE: i64 = 9
+pub const LKP_PIR_BLOCK_BODY: String = "/lkp/block"
+
+struct LkpPirBuilder {
+    module: LkpModule,
+    pools: PirPools,
+    symbols: HashMap[String, u32],
+    files: HashMap[String, u16],
+    signatures: HashMap[String, u32],
+    fallback_file: String,
+}
+
+struct LkpPirBody {
+    builder: LkpPirBuilder,
+    function: LkpFunc,
+    blocks: HashMap[i64, u32],
+    block_order: Vec[i64],
+    instructions: HashMap[i64, u32],
+    instruction_order: Vec[i64],
+    statement_blocks: HashMap[i64, u32],
+    spans_start: i64,
+}
+
+fn lkpp_push[T](rows: Vec[T], value: T) -> Result[void, PirError] {
+    rows.try_push(value) catch { return Err(PirError.OutOfMemory) }
+    return Ok(void)
+}
+
+fn lkpp_id32(value: i64) -> Result[u32, PirError] {
+    if value < 0 || value >= builtin.to[i64](PIR_NONE) { return Err(PirError.TooLarge) }
+    return Ok(builtin.truncate[u32](value))
+}
+
+fn lkpp_type_id(id: i64) -> Result[u32, PirError] {
+    return lkpp_id32(id + LKP_PIR_TYPE_BASE)
+}
+
+fn lkpp_append_text(out: Bytes, text: String) -> Result[void, PirError] {
+    let len = byte_len(text)
+    out.reserve(len) catch { return Err(PirError.OutOfMemory) }
+    for i in 0..len {
+        out.push_byte(builtin.truncate[u8](byte_at(text, i))) catch {
+            return Err(PirError.OutOfMemory)
+        }
+    }
+    return Ok(void)
+}
+
+fn lkpp_operand(pools: PirPools, kind: u32, ty: u32, start: i64) -> Result[u32, PirError] {
+    let id = try lkpp_id32(pools.operands.len())
+    try lkpp_push(pools.operands, PirOperand {
+        kind: kind, type_id: ty, lo: try lkpp_id32(start), hi: try lkpp_id32(pools.content.len() - start),
+    })
+    return Ok(id)
+}
+
+fn lkpp_text_operand(pools: PirPools, kind: u32, ty: u32, text: String) -> Result[u32, PirError] {
+    let start = pools.content.len()
+    try lkpp_append_text(pools.content, text)
+    return lkpp_operand(pools, kind, ty, start)
+}
+
+fn lkpp_float_bits(value: f64, narrow: bool) -> Result[u64, PirError] {
+    let bytes = Bytes.owned_with_capacity(8) catch { return Err(PirError.OutOfMemory) }
+    defer bytes.destroy()
+    let addr = builtin.lossy_to[i64](unsafe { builtin.addr(bytes.as_mut_ptr()) })
+    if narrow {
+        return Ok(unsafe {
+            ptr_store[f32](addr, 0, builtin.lossy_to[f32](value))
+            builtin.to[u64](ptr_load[u32](addr, 0))
+        })
+    }
+    return Ok(unsafe {
+        ptr_store[f64](addr, 0, value)
+        ptr_load[u64](addr, 0)
+    })
+}
+
+fn lkpp_number(pools: PirPools, ty: u32, bits: u64, width: i64) -> Result[u32, PirError] {
+    let start = pools.content.len()
+    try pir_append_word(pools.content, bits, width)
+    return lkpp_operand(pools, PIR_LITERAL, ty, start)
+}
+
+fn lkpp_ordinal(pools: PirPools, index: i64) -> Result[u32, PirError] {
+    return lkpp_number(pools, builtin.truncate[u32](LKP_PIR_INDEX), builtin.bitcast[u64](index), 8)
+}
+
+fn lkpp_identity_budget(out: Bytes, extra: i64) -> Result[void, PirError] {
+    if extra > PIR_MAX_HASH_BYTES - out.len() { return Err(PirError.TooLarge) }
+    return Ok(void)
+}
+
+fn lkpp_identity_word(out: Bytes, value: u64) -> Result[void, PirError] {
+    try lkpp_identity_budget(out, 8)
+    return pir_append_word(out, value, 8)
+}
+
+fn lkpp_identity_int(out: Bytes, value: i64) -> Result[void, PirError] {
+    return lkpp_identity_word(out, builtin.bitcast[u64](value))
+}
+
+fn lkpp_identity_text(out: Bytes, text: String) -> Result[void, PirError] {
+    let len = byte_len(text)
+    try lkpp_identity_int(out, len)
+    try lkpp_identity_budget(out, len)
+    return lkpp_append_text(out, text)
+}
+
+fn lkpp_identity_fields(out: Bytes, fields: Vec[LkpField]) -> Result[void, PirError] {
+    try lkpp_identity_int(out, fields.len())
+    for field in fields {
+        try lkpp_identity_text(out, field.name)
+        try lkpp_identity_int(out, field.type_id)
+        try lkpp_identity_int(out, field.alignment)
+    }
+    return Ok(void)
+}
+
+fn lkpp_identity_signature(out: Bytes, sig: LkpSignature) -> Result[void, PirError] {
+    try lkpp_identity_text(out, sig.name)
+    try lkpp_identity_int(out, sig.result)
+    try lkpp_identity_int(out, if sig.runtime { 1 } else { 0 })
+    return lkpp_identity_fields(out, sig.params)
+}
+
+// Encode each type once in ABI table order. Edges are indices, including
+// back edges through pointers. The graph digest makes transitive layout
+// changes visible in the fixed-size identity of every indexed type.
+fn lkpp_type_graph(module: LkpModule) -> Result[PirDigest, PirError] {
+    let out = Bytes.create() catch { return Err(PirError.OutOfMemory) }
+    defer out.destroy()
+    try lkpp_identity_text(out, "lkp.type-graph.v1")
+    try lkpp_identity_int(out, module.types.len())
+    for ty in module.types {
+        try lkpp_identity_text(out, ty.kind)
+        try lkpp_identity_text(out, ty.name)
+        try lkpp_identity_text(out, ty.package_fingerprint)
+        try lkpp_identity_text(out, ty.repr)
+        try lkpp_identity_int(out, ty.abi_slot)
+        try lkpp_identity_int(out, ty.alignment)
+        try lkpp_identity_int(out, ty.tag_bits)
+        try lkpp_identity_int(out, ty.first)
+        try lkpp_identity_int(out, ty.second)
+        try lkpp_identity_int(out, ty.array_element)
+        if let Some(len) = ty.array_length {
+            try lkpp_identity_int(out, 1)
+            try lkpp_identity_word(out, len)
+        } else {
+            try lkpp_identity_int(out, 0)
+        }
+        try lkpp_identity_int(out, ty.members.len())
+        for member in ty.members { try lkpp_identity_int(out, member) }
+        try lkpp_identity_fields(out, ty.fields)
+        try lkpp_identity_int(out, ty.cases.len())
+        for case_sig in ty.cases { try lkpp_identity_signature(out, case_sig) }
+    }
+    return pir_blake3(out)
+}
+
+fn lkpp_identity_digest(out: Bytes, digest: PirDigest) -> Result[void, PirError] {
+    try lkpp_identity_budget(out, 32)
+    return pir_append_digest(out, digest)
+}
+
+fn lkpp_signature(pools: PirPools, f: LkpFunc, graph: PirDigest) -> Result[u32, PirError] {
+    let out = pools.content
+    let start = out.len()
+    try lkpp_identity_digest(out, graph)
+    try lkpp_identity_signature(out, f.signature)
+    try lkpp_identity_int(out, if f.borrow_mut_self { 1 } else { 0 })
+    try lkpp_identity_int(out, if f.is_extern { 1 } else { 0 })
+    try lkpp_identity_int(out, if f.is_imported { 1 } else { 0 })
+    try lkpp_identity_text(out, f.export_symbol)
+    return lkpp_operand(pools, PIR_TYPE, PIR_NONE, start)
+}
+
+fn lkpp_callee(builder: LkpPirBuilder, name: String, intrinsic: bool, ty: u32) -> Result[u32, PirError] {
+    let key = (if intrinsic { "intrinsic/" } else { "function/" }) + name
+    if let Some(existing) = builder.symbols.get(key) { return Ok(existing) }
+    let sig = if intrinsic { builtin.truncate[u32](LKP_PIR_INTRINSIC) }
+        else { builder.signatures.get(name) ?? ty }
+    let id = try lkpp_text_operand(builder.pools, PIR_SYMBOL, sig, name)
+    let _stored = builder.symbols.insert(key, id)
+    return Ok(id)
+}
+
+fn lkpp_decl_path(body: LkpPirBody) -> String {
+    let f = body.function
+    let builder = body.builder
+    if f.source_file != "" { return f.source_file }
+    if f.location.line > 0 && f.location.file_id >= 0 {
+        if let Some(path) = builder.module.files.get(f.location.file_id) {
+            return if path == "" { "module.kova" } else { path }
+        }
+    }
+    return builder.fallback_file
+}
+
+fn lkpp_span(body: LkpPirBody, location: LkpLocation, declaration: bool) -> Result[u32, PirError] {
+    if location.line <= 0 { return Ok(PIR_NONE) }
+    if location.column <= 0 || location.column > 65535 { return Err(PirError.InvalidRecord) }
+    let builder = body.builder
+    let statement_path = if declaration || location.file_id < 0 { "" }
+        else { builder.module.files.get(location.file_id) ?? "" }
+    let path = if statement_path == "" { lkpp_decl_path(body) } else { statement_path }
+    let file = match builder.files.get(path) {
+        Some(id) => id,
+        None => {
+            let pools = builder.pools
+            if pools.files.len() >= 65536 { return Err(PirError.TooLarge) }
+            let next = builtin.truncate[u16](pools.files.len())
+            let start = try lkpp_id32(pools.content.len())
+            try lkpp_append_text(pools.content, path)
+            try lkpp_push(pools.files, PirFile { start: start, len: try lkpp_id32(pools.content.len() - builtin.to[i64](start)) })
+            let _stored = builder.files.insert(path, next)
+            next
+        },
+    }
+    let pools = builder.pools
+    let index = try lkpp_id32(pools.spans.len() - body.spans_start)
+    try lkpp_push(pools.spans, PirSpan8 {
+        line: try lkpp_id32(location.line), column: builtin.truncate[u16](location.column), file_id: file,
+    })
+    return Ok(index)
+}
+
+fn lkpp_add_block(body: LkpPirBody, block: i64) -> Result[void, PirError] {
+    if body.blocks.get(block).is_some() { return Ok(void) }
+    if block < 0 || block >= body.builder.module.blocks.len() { return Err(PirError.InvalidRecord) }
+    let id = try lkpp_id32(body.block_order.len())
+    try lkpp_push(body.block_order, block)
+    let _stored = body.blocks.insert(block, id)
+    for stmt in body.builder.module.blocks.index_get(block).instructions {
+        let _stored = body.statement_blocks.insert(stmt, id)
+    }
+    return Ok(void)
+}
+
+fn lkpp_local_id(body: LkpPirBody, index: i64) -> Result[u32, PirError] {
+    let id = body.instructions.get(index) ?? { return Err(PirError.InvalidRecord) }
+    return Ok(id)
+}
+
+fn lkpp_add_node(body: LkpPirBody, id: i64) -> Result[void, PirError] {
+    if body.instructions.get(id).is_some() { return Ok(void) }
+    if id < 0 || id >= body.builder.module.instructions.len() { return Err(PirError.InvalidRecord) }
+    let local = try lkpp_id32(body.instruction_order.len())
+    try lkpp_push(body.instruction_order, id)
+    let _entry = body.instructions.insert(id, local)
+    return Ok(void)
+}
+
+fn lkpp_collect_body(body: LkpPirBody) -> Result[void, PirError] {
+    try lkpp_add_block(body, body.function.body)
+    let mut b = 0
+    let mut n = 0
+    while b < body.block_order.len() || n < body.instruction_order.len() {
+        while b < body.block_order.len() {
+            let block = body.builder.module.blocks.index_get(body.block_order.index_get(b))
+            for id in block.instructions { try lkpp_add_node(body, id) }
+            if block.tail >= 0 { try lkpp_add_node(body, block.tail) }
+            for id in block.cleanups { try lkpp_add_node(body, id) }
+            b += 1
+        }
+        while n < body.instruction_order.len() {
+            let node = body.builder.module.instructions.index_get(body.instruction_order.index_get(n))
+            for op in node.operands {
+                if op.kind == "block" { try lkpp_add_block(body, op.index) }
+                if op.kind == "expr" { try lkpp_add_node(body, op.index) }
+            }
+            for id in node.cleanups { try lkpp_add_node(body, id) }
+            n += 1
+        }
+    }
+    return Ok(void)
+}
+
+fn lkpp_as_value(body: LkpPirBody, index: i64) -> Result[u32, PirError] {
+    let pools = body.builder.pools
+    let local = try lkpp_local_id(body, index)
+    let ty = body.builder.module.instructions.index_get(index).type_id
+    if ty < 0 { return Err(PirError.InvalidRecord) }
+    let id = try lkpp_id32(pools.operands.len())
+    try lkpp_push(pools.operands, PirOperand { kind: PIR_VALUE, type_id: try lkpp_type_id(ty), lo: local, hi: 0 })
+    return Ok(id)
+}
+
+fn lkpp_lower_operand(body: LkpPirBody, op: LkpOperand) -> Result[u32, PirError] {
+    let pools = body.builder.pools
+    if op.kind == "expr" {
+        let index = try lkpp_local_id(body, op.index)
+        if body.builder.module.instructions.index_get(op.index).type_id >= 0 {
+            return lkpp_as_value(body, op.index)
+        }
+        return lkpp_number(pools, builtin.truncate[u32](LKP_PIR_EXPR_REF), builtin.to[u64](index), 8)
+    }
+    if op.kind == "block" {
+        let block = body.blocks.get(op.index) ?? { return Err(PirError.InvalidRecord) }
+        return lkpp_number(pools, builtin.truncate[u32](LKP_PIR_BLOCK_REF), builtin.to[u64](block), 8)
+    }
+    if op.kind == "type" {
+        return lkpp_number(pools, builtin.truncate[u32](LKP_PIR_TYPE_REF), builtin.bitcast[u64](op.index), 8)
+    }
+    if op.kind == "binding" {
+        let start = pools.content.len()
+        try pir_append_word(pools.content, builtin.bitcast[u64](op.index), 8)
+        try lkpp_append_text(pools.content, op.text)
+        return lkpp_operand(pools, PIR_LITERAL, builtin.truncate[u32](LKP_PIR_BINDING), start)
+    }
+    if op.kind == "string" {
+        return lkpp_text_operand(pools, PIR_LITERAL, builtin.truncate[u32](LKP_PIR_STRING), op.text)
+    }
+    if op.kind != "word" { return Err(PirError.InvalidRecord) }
+    if op.integer_bits.is_none() && op.float_value.is_none() {
+        return lkpp_text_operand(pools, PIR_LITERAL, builtin.truncate[u32](LKP_PIR_WORD), op.text)
+    }
+    let start = pools.content.len()
+    let flags: u64 = (if op.integer_bits.is_some() { 1 } else { 0 }) +
+        (if op.float_value.is_some() { 2 } else { 0 })
+    try pir_append_word(pools.content, flags, 1)
+    try pir_append_word(pools.content, op.integer_bits ?? 0, 8)
+    try pir_append_word(pools.content, try lkpp_float_bits(op.float_value ?? 0.0, false), 8)
+    try lkpp_append_text(pools.content, op.text)
+    return lkpp_operand(pools, PIR_LITERAL, builtin.truncate[u32](LKP_PIR_NUMERIC_WORD), start)
+}
+
+fn lkpp_extra(pools: PirPools, id: u32) -> Result[void, PirError] {
+    return lkpp_push(pools.extra_u32_pool, id)
+}
+
+fn lkpp_finish_extra(pools: PirPools, mut row: PirInst) -> Result[PirInst, PirError] {
+    row.op1 = try lkpp_id32(pools.extra_u32_pool.len() - builtin.to[i64](row.op0))
+    return Ok(row)
+}
+
+pub fn lkp_pir_binary_name(op: u16) -> String {
+    return match op {
+        7 => "+", 8 => "-", 9 => "*", 10 => "/", 11 => "==", 12 => "<", _ => "",
+    }
+}
+
+fn lkpp_binary_opcode(name: String) -> u16 {
+    if name == "+" { return PIR_ADD }
+    if name == "-" { return PIR_SUB }
+    if name == "*" { return PIR_MUL }
+    if name == "/" { return PIR_DIV }
+    if name == "==" { return PIR_EQ }
+    if name == "<" { return PIR_LT }
+    return PIR_NOP
+}
+
+fn lkpp_add_edge(body: LkpPirBody, index: i64, target: u32) -> Result[void, PirError] {
+    let from = body.statement_blocks.get(index) ?? { return Err(PirError.InvalidRecord) }
+    return lkpp_push(body.builder.pools.edges, PirEdge { from_block: from, to_block: target })
+}
+
+// A scalar statement match with explicit default and block arms maps to
+// Switch. Pattern binding and value-producing matches use the structured form.
+fn lkpp_switch_target(body: LkpPirBody, arm_id: i64) -> Option[(LkpPattern, u32)] {
+    let arm = body.builder.module.instructions.index_get(arm_id)
+    let Some(pattern) = arm.pattern else { return None }
+    if pattern.kind != "int" && pattern.kind != "bool" && pattern.kind != "default" { return None }
+    let target = arm.operands.index_get(arm.operands.len() - 1)
+    if target.kind != "block" { return None }
+    let Some(block) = body.blocks.get(target.index) else { return None }
+    return Some((pattern, block))
+}
+
+fn lkpp_lower_switch(body: LkpPirBody, index: i64, node: LkpInst, mut row: PirInst) -> Result[Option[PirInst], PirError] {
+    let pools = body.builder.pools
+    let args = node.operands
+    if args.len() < 2 { return Ok(None) }
+    let Some(fallback) = lkpp_switch_target(body, args.index_get(args.len() - 1).index) else { return Ok(None) }
+    let otherwise = fallback.1
+    if fallback.0.kind != "default" { return Ok(None) }
+    for i in 1..(args.len() - 1) {
+        if lkpp_switch_target(body, args.index_get(i).index).is_none() { return Ok(None) }
+    }
+    let selector = args.index_get(0).index
+    let selector_type = body.builder.module.instructions.index_get(selector).type_id
+    let ty = try lkpp_type_id(selector_type)
+    row.opcode = PIR_SWITCH
+    row.op0 = try lkpp_id32(pools.extra_u32_pool.len())
+    try lkpp_extra(pools, try lkpp_as_value(body, selector))
+    try lkpp_extra(pools, otherwise)
+    for i in 1..(args.len() - 1) {
+        let Some(arm) = lkpp_switch_target(body, args.index_get(i).index) else { return Err(PirError.InvalidRecord) }
+        let target = arm.1
+        try lkpp_extra(pools, try lkpp_number(pools, ty, builtin.bitcast[u64](arm.0.tag), 8))
+        try lkpp_extra(pools, target)
+        try lkpp_add_edge(body, index, target)
+    }
+    try lkpp_add_edge(body, index, otherwise)
+    return Ok(Some(try lkpp_finish_extra(pools, row)))
+}
+
+fn lkpp_lower_node(body: LkpPirBody, index: i64) -> Result[PirInst, PirError] {
+    let builder = body.builder
+    let pools = builder.pools
+    let node = builder.module.instructions.index_get(index)
+    let args = node.operands
+    let op = node.opcode
+    let ty = if node.type_id < 0 { PIR_NONE } else { try lkpp_type_id(node.type_id) }
+    let mut row = PirInst {
+        opcode: PIR_NOP, flags: 0, result_id: if ty == PIR_NONE { PIR_NONE } else { try lkpp_local_id(body, index) },
+        type_id: ty, op0: 0, op1: 0, op2: 0, span_id: try lkpp_span(body, node.location, false), scope_id: 0,
+    }
+    if op == "bin" && lkpp_binary_opcode(args.index_get(0).text) != PIR_NOP {
+        row.opcode = lkpp_binary_opcode(args.index_get(0).text)
+        row.op0 = try lkpp_as_value(body, args.index_get(1).index)
+        row.op1 = try lkpp_as_value(body, args.index_get(2).index)
+        return Ok(row)
+    }
+    if op == "str" || op == "int" || op == "bool" || op == "scalar" || op == "float" {
+        let value = args.index_get(args.len() - 1)
+        row.opcode = PIR_CONST
+        if op == "str" {
+            row.op0 = try lkpp_text_operand(pools, PIR_LITERAL, ty, value.text)
+        } else {
+            let kind = builder.module.types.index_get(node.type_id).kind
+            let bits = if kind == "f32" || kind == "f64" {
+                try lkpp_float_bits(value.float_value ?? 0.0, kind == "f32")
+            } else { value.integer_bits ?? 0 }
+            let width = if kind == "i8" || kind == "u8" || kind == "bool" { 1 }
+                else if kind == "i16" || kind == "u16" { 2 }
+                else if kind == "i32" || kind == "u32" || kind == "f32" || kind == "char" { 4 }
+                else { 8 }
+            row.op0 = try lkpp_number(pools, ty, bits, width)
+        }
+        return Ok(row)
+    }
+    if op == "struct" {
+        let fields = builder.module.types.index_get(node.type_id).fields
+        if args.len() == 1 + 2 * fields.len() {
+            let mut in_layout_order = true
+            for i in 0..fields.len() {
+                let word = args.index_get(1 + 2 * i).text
+                let n = byte_len(word)
+                let name = if n > 0 && byte_at(word, n - 1) == 61 { byte_slice(word, 0, n - 1) } else { word }
+                if name != fields.index_get(i).name { in_layout_order = false }
+            }
+            if in_layout_order {
+                row.opcode = PIR_AGGREGATE
+                row.op0 = try lkpp_id32(pools.extra_u32_pool.len())
+                for i in 0..fields.len() { try lkpp_extra(pools, try lkpp_as_value(body, args.index_get(2 + 2 * i).index)) }
+                return lkpp_finish_extra(pools, row)
+            }
+        }
+    }
+    if (op == "RET" || op == "ret") && node.cleanups.is_empty() {
+        row.opcode = PIR_RETURN
+        row.op0 = if args.is_empty() { PIR_NONE } else { try lkpp_as_value(body, args.index_get(0).index) }
+        return Ok(row)
+    }
+    if (op == "IF" || op == "if") && args.len() == 3 {
+        row.opcode = PIR_BRANCH
+        row.op0 = try lkpp_as_value(body, args.index_get(0).index)
+        row.op1 = body.blocks.get(args.index_get(1).index) ?? { return Err(PirError.InvalidRecord) }
+        row.op2 = body.blocks.get(args.index_get(2).index) ?? { return Err(PirError.InvalidRecord) }
+        try lkpp_add_edge(body, index, row.op1)
+        try lkpp_add_edge(body, index, row.op2)
+        return Ok(row)
+    }
+    if op == "MATCH" {
+        if let Some(selected) = try lkpp_lower_switch(body, index, node, row) { return Ok(selected) }
+    }
+
+    row.opcode = PIR_CALL
+    row.op0 = try lkpp_id32(pools.extra_u32_pool.len())
+    if op == "call" || op == "INVOKE" || op == "INVOKE_NOSUSPEND" {
+        let target = if op == "call" {
+            try lkpp_callee(builder, args.index_get(0).text, false, if ty == PIR_NONE { builtin.truncate[u32](LKP_PIR_INDEX) } else { ty })
+        } else { try lkpp_as_value(body, args.index_get(0).index) }
+        try lkpp_extra(pools, target)
+        for i in 1..args.len() { try lkpp_extra(pools, try lkpp_as_value(body, args.index_get(i).index)) }
+    } else {
+        try lkpp_extra(pools, try lkpp_callee(builder, op, true, PIR_NONE))
+        try lkpp_extra(pools, try lkpp_ordinal(pools, args.len()))
+        for arg in args { try lkpp_extra(pools, try lkpp_lower_operand(body, arg)) }
+        let pattern = node.pattern ?? LkpPattern { kind: "" }
+        try lkpp_extra(pools, try lkpp_text_operand(pools, PIR_LITERAL, builtin.truncate[u32](LKP_PIR_WORD), pattern.kind))
+        if pattern.kind != "" {
+            try lkpp_extra(pools, try lkpp_ordinal(pools, pattern.tag))
+            try lkpp_extra(pools, try lkpp_ordinal(pools, pattern.member))
+        }
+        for cleanup in node.cleanups {
+            try lkpp_extra(pools, try lkpp_ordinal(pools, builtin.to[i64](try lkpp_local_id(body, cleanup))))
+        }
+    }
+    return lkpp_finish_extra(pools, row)
+}
+
+fn lkpp_lower_block_descriptor(body: LkpPirBody, block_id: i64, local: i64) -> Result[void, PirError] {
+    let pools = body.builder.pools
+    let block = body.builder.module.blocks.index_get(block_id)
+    let row = PirInst {
+        opcode: PIR_BLOCK, flags: 0, result_id: PIR_NONE, type_id: PIR_NONE, op0: try lkpp_id32(local),
+        op1: 0, op2: 0, span_id: PIR_NONE, scope_id: 0,
+    }
+    try lkpp_push(pools.insts, row)
+    let start = try lkpp_id32(pools.extra_u32_pool.len())
+    try lkpp_extra(pools, try lkpp_callee(body.builder, LKP_PIR_BLOCK_BODY, true, PIR_NONE))
+    try lkpp_extra(pools, try lkpp_ordinal(pools, block.instructions.len()))
+    let tail = if block.tail < 0 { -1 } else { builtin.to[i64](try lkpp_local_id(body, block.tail)) }
+    try lkpp_extra(pools, try lkpp_ordinal(pools, tail))
+    for stmt in block.instructions {
+        try lkpp_extra(pools, try lkpp_ordinal(pools, builtin.to[i64](try lkpp_local_id(body, stmt))))
+    }
+    for cleanup in block.cleanups {
+        try lkpp_extra(pools, try lkpp_ordinal(pools, builtin.to[i64](try lkpp_local_id(body, cleanup))))
+    }
+    let descriptor = PirInst {
+        opcode: PIR_CALL, flags: 0, result_id: PIR_NONE, type_id: PIR_NONE, op0: start,
+        op1: 0, op2: 0, span_id: PIR_NONE, scope_id: 0,
+    }
+    return lkpp_push(pools.insts, try lkpp_finish_extra(pools, descriptor))
+}
+
+fn lkpp_lower_function(builder: LkpPirBuilder, f: LkpFunc) -> Result[void, PirError] {
+    let pools = builder.pools
+    let blocks = HashMap[i64, u32].new()
+    let block_order = Vec[i64].new()
+    let instructions = HashMap[i64, u32].new()
+    let instruction_order = Vec[i64].new()
+    let statement_blocks = HashMap[i64, u32].new()
+    defer blocks.destroy()
+    defer block_order.destroy()
+    defer instructions.destroy()
+    defer instruction_order.destroy()
+    defer statement_blocks.destroy()
+    let body = LkpPirBody {
+        builder: builder, function: f, blocks: blocks, block_order: block_order,
+        instructions: instructions, instruction_order: instruction_order,
+        statement_blocks: statement_blocks, spans_start: pools.spans.len(),
+    }
+    try lkpp_collect_body(body)
+
+    let insts = pools.insts.len()
+    let edges = pools.edges.len()
+    let scopes = pools.scopes.len()
+    let decl = try lkpp_span(body, f.location, true)
+    try lkpp_push(pools.scopes, PirScope { parent_id: PIR_NONE, span_id: decl })
+    for i in instruction_order {
+        try lkpp_push(pools.insts, try lkpp_lower_node(body, i))
+    }
+    for b in 0..body.block_order.len() {
+        try lkpp_lower_block_descriptor(body, body.block_order.index_get(b), b)
+    }
+
+    let sig = builder.signatures.get(f.signature.name) ?? { return Err(PirError.InvalidRecord) }
+    let symbol = try lkpp_callee(builder, f.signature.name, false, sig)
+    return lkpp_push(pools.pods, PirPod {
+        symbol_id: symbol, signature_id: sig, insts_start: try lkpp_id32(insts), insts_len: try lkpp_id32(pools.insts.len() - insts),
+        spans_start: try lkpp_id32(body.spans_start), spans_len: try lkpp_id32(pools.spans.len() - body.spans_start),
+        edges_start: try lkpp_id32(edges), edges_len: try lkpp_id32(pools.edges.len() - edges),
+        scopes_start: try lkpp_id32(scopes), scopes_len: 1, decl_span_id: decl, scope_id: 0,
+        effect_mask: 0, body_blake3: pir_empty_digest(),
+    })
+}
+
+fn lkpp_signature_base(module: LkpModule) -> i64 {
+    return LKP_PIR_TYPE_BASE + module.types.len()
+}
+
+fn lkpp_identity_prefix(module: LkpModule, pools: PirPools) -> Result[void, PirError] {
+    let profile = ["lkp.intrinsic", "lkp.index", "lkp.word", "lkp.string", "lkp.type-ref",
+        "lkp.block-ref", "lkp.binding", "lkp.numeric-word", "lkp.expr-ref"]
+    for name in profile { let _stored = try lkpp_text_operand(pools, PIR_TYPE, PIR_NONE, name) }
+    let graph = try lkpp_type_graph(module)
+    for i in 0..module.types.len() {
+        let start = pools.content.len()
+        try lkpp_identity_digest(pools.content, graph)
+        try lkpp_identity_int(pools.content, i)
+        let _stored = try lkpp_operand(pools, PIR_TYPE, PIR_NONE, start)
+    }
+    for f in module.functions { let _stored = try lkpp_signature(pools, f, graph) }
+    return Ok(void)
+}
+
+// The caller must validate the PIR pools and pod references first.
+pub fn lkp_pir_check_abi(module: LkpModule, pools: PirPools) -> Result[void, PirError] {
+    if module.version != 2 { return Err(PirError.UnsupportedVersion) }
+    let signature_base = lkpp_signature_base(module)
+    let count = signature_base + module.functions.len()
+    if pools.operands.len() < count { return Err(PirError.InvalidRecord) }
+    let expected = try PirModule.create()
+    defer expected.destroy()
+    let identities = expected.pools()
+    try lkpp_identity_prefix(module, identities)
+    for i in 0..count {
+        let want = identities.operands.index_get(i)
+        let have = pools.operands.index_get(i)
+        if have.kind != PIR_TYPE || have.hi != want.hi { return Err(PirError.InvalidRecord) }
+        let a = builtin.to[i64](want.lo)
+        let b = builtin.to[i64](have.lo)
+        for j in 0..builtin.to[i64](want.hi) {
+            if identities.content.at(a + j) != pools.content.at(b + j) {
+                return Err(PirError.InvalidRecord)
+            }
+        }
+    }
+    let mut next = 0
+    for i in 0..module.functions.len() {
+        let f = module.functions.index_get(i)
+        if f.body < 0 { continue }
+        if next >= pools.pods.len() { return Err(PirError.InvalidRecord) }
+        let pod = pools.pods.index_get(next)
+        if pod.signature_id != (try lkpp_id32(signature_base + i)) { return Err(PirError.InvalidRecord) }
+        let symbol = pools.operands.index_get(builtin.to[i64](pod.symbol_id))
+        let len = byte_len(f.signature.name)
+        if builtin.to[i64](symbol.hi) != len { return Err(PirError.InvalidRecord) }
+        let start = builtin.to[i64](symbol.lo)
+        for j in 0..len {
+            if pools.content.at(start + j) != Some(builtin.truncate[u8](byte_at(f.signature.name, j))) {
+                return Err(PirError.InvalidRecord)
+            }
+        }
+        next += 1
+    }
+    if next != pools.pods.len() { return Err(PirError.InvalidRecord) }
+    return Ok(void)
+}
+
+fn lkpp_lower(builder: LkpPirBuilder) -> Result[void, PirError] {
+    let mut pools = builder.pools
+    try lkpp_identity_prefix(builder.module, pools)
+    let signature_base = lkpp_signature_base(builder.module)
+    for i in 0..builder.module.functions.len() {
+        let f = builder.module.functions.index_get(i)
+        let _stored = builder.signatures.insert(f.signature.name, try lkpp_id32(signature_base + i))
+    }
+    for f in builder.module.functions {
+        if f.body >= 0 { try lkpp_lower_function(builder, f) }
+    }
+    try pir_validate(pools)
+    try pir_check_body_budget(pools)
+    for i in 0..pools.pods.len() {
+        let mut pod = pools.pods.index_get(i)
+        pod.body_blake3 = try pir_hash_validated_body(pools, pod)
+        pools.pods.index_set(i, pod)
+    }
+    return Ok(void)
+}
+
+pub fn lkp_to_pir(module: LkpModule, input: String) -> Result[PirModule, PirError] {
+    if module.version != 2 { return Err(PirError.UnsupportedVersion) }
+    let pir = try PirModule.create()
+    let symbols = HashMap[String, u32].new()
+    let files = HashMap[String, u16].new()
+    let signatures = HashMap[String, u32].new()
+    defer symbols.destroy()
+    defer files.destroy()
+    defer signatures.destroy()
+    let builder = LkpPirBuilder {
+        module: module, pools: pir.pools(), symbols: symbols, files: files, signatures: signatures,
+        fallback_file: if input == "" { "module.kova" } else { input },
+    }
+    lkpp_lower(builder) catch err {
+        pir.destroy()
+        return Err(err)
+    }
+    return Ok(pir)
+}

@@ -32,6 +32,8 @@ pub struct LilNativeRuntimeLibs {
 
 extern "C" fn keel_rt_host_executable_access(path: String) -> i32
 extern "C" fn keel_rt_host_file_size(path: String) -> i64
+extern "C" fn keel_llvm_bridge_default_host_triple(out: *mut u8, capacity: usize) -> i32
+extern "C" fn keel_llvm_bridge_is_host_target(triple: String) -> i32
 extern "C" fn keel_fs_os_open(root: String) -> i64
 extern "C" fn keel_fs_os_is_file(fs: i64, path: String) -> i64
 extern "C" fn keel_fs_os_destroy(fs: i64)
@@ -126,11 +128,14 @@ pub fn lil_find_wasm_archive(roots: LilRoots, name: String) -> String {
     if name == "" || host_path_basename(name) != name || name == "." || name == ".." { return "" }
     let executable = lil_executable_dir(roots)
     let build = if roots.runtime == "" { "" } else { host_path_dirname(lil_normal_path(roots.runtime)) }
+    let arch = if contains(name, "_wasm64") { "wasm64" } else { "wasm32" }
     let paths = Vec[String].new()
     defer paths.destroy()
     if executable != "" {
+        let lib = host_path_join(host_path_dirname(executable), "lib")
+        lil_add_path(paths, host_path_join(host_path_join(lib, arch), name))
         lil_add_path(paths, host_path_join(executable, name))
-        lil_add_path(paths, host_path_join(host_path_join(host_path_dirname(executable), "lib"), name))
+        lil_add_path(paths, host_path_join(lib, name))
     }
     if build != "" { lil_add_path(paths, host_path_join(build, name)) }
     for path in paths { if lil_file_exists(path) { return path } }
@@ -689,6 +694,48 @@ fn host_llvm_default_roots() -> LilRoots {
         crypto: host_path_join(directory, if windows { "keel_crypto_rt.lib" } else { "libkeel_crypto_rt.a" }),
         compact: host_path_join(directory, if windows { "keel_rt_compact.lib" } else { "libkeel_rt_compact.a" }),
     }
+}
+
+pub fn lil_external_link_args(args: Vec[String], requested: String, object_runtime: bool) -> Result[String, String] {
+    let roots = host_llvm_default_roots()
+    let wasm32 = requested == "wasm32-unknown-unknown" || requested == "wasm32-unknown-wasip2" || requested == "wasm32-wasip2"
+    if wasm32 || requested == "wasm64-unknown-unknown" {
+        if object_runtime { return Err("--emit-obj-runtime requires a native target") }
+        let objects = Vec[String].new()
+        defer objects.destroy()
+        args.push("-m")
+        args.push(if wasm32 { "wasm32" } else { "wasm64" })
+        args.push("--no-entry")
+        let target = LilTarget { kind: if wasm32 { 2 } else { 3 }, triple: requested, data_layout: "" }
+        try lil_wasm_inputs(args, objects, LilBackendOptions {}, target, roots, false)
+        return Ok(requested)
+    }
+    if requested != "" && unsafe { keel_llvm_bridge_is_host_target(requested) } == 0 {
+        return Err("no SDK runtime for target " + requested + "; select a host-compatible native or supported Wasm target")
+    }
+    let buffer = try lil_bytes(256)
+    defer buffer.destroy()
+    if unsafe { keel_llvm_bridge_default_host_triple(buffer.as_mut_ptr(), 256) } != 0 {
+        return Err("cannot determine native SDK target")
+    }
+    let libs = try lil_find_native_runtime_libs(roots, false)
+    args.push(libs.full)
+    if libs.kova_core != "" {
+        // Build trees and older SDKs still have two archives. The release SDK
+        // uses one indexed archive and needs no ELF rescan.
+        args.push(libs.kova_core)
+        args.push(libs.full)
+    }
+    args.push(libs.crypto)
+    let os = host_os()
+    if os == "macos" || os == "darwin" { args.push("-lSystem") }
+    else if os == "windows" { lil_append_windows_libraries(args) }
+    else if os == "linux" {
+        args.push("-pthread")
+        args.push("-ldl")
+        args.push("-lm")
+    } else { return Err("unsupported native linker host " + os) }
+    return Ok(if requested == "" { lil_read_cstr(builtin.addr(buffer.as_mut_ptr()), 256) } else { requested })
 }
 
 fn lil_symbol_tool(tool: String, fallback: String) -> String {
