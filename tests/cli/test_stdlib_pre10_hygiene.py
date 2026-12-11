@@ -60,7 +60,9 @@ fn channels() -> void {
 
     let legacy = Channel.create(1)
     defer legacy.destroy()
-    let sent: Result[void, SyncErr] = legacy.send(17)
+    let token = legacy.task_arg()
+    let Some(borrowed) = Channel[i64].from_task_arg(token) else { assert(false); return }
+    let sent: Result[void, SyncErr] = borrowed.send(17)
     sent catch { assert(false); return }
     assert_eq(legacy.recv() catch { -1 }, 17)
 
@@ -202,6 +204,26 @@ class StdlibPre10HygieneTests(unittest.TestCase):
                         primary.add(symbol)
         self.assertTrue({"std.sync.Channel", "std.mem.BufferBuilder"} <= primary)
         self.assertEqual(sorted(factories - primary), [])
+
+    def test_legacy_channel_tokens_reject_non_i64_payloads(self):
+        compiler = Path(os.environ.get("KOVA_BIN", ROOT / "build/kova")).resolve()
+        env = {**os.environ, "KEEL_SOURCE_ROOT": str(ROOT),
+               "KOVA_STD_DIR": str(ROOT / "std"), "KEEL_STD_DIR": str(ROOT / "std")}
+        for operation in ("Channel[BigStruct].from_task_arg(1)",
+                          "Channel[BigStruct].new(1).task_arg()"):
+            with self.subTest(operation=operation), tempfile.TemporaryDirectory(prefix="kova-channel-token-") as directory:
+                source = Path(directory, "main.kova")
+                source.write_text("""import std.sync.{Channel}
+struct BigStruct { first: i64, second: i64 }
+fn main() -> i64 {
+    let value = OPERATION
+    return 0
+}
+""".replace("OPERATION", operation), encoding="utf-8")
+                result = subprocess.run([str(compiler), "check", str(source)], cwd=directory,
+                                        env=env, capture_output=True, text=True, timeout=120)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("task_arg", result.stdout + result.stderr)
 
     def test_primary_constructors_compile_and_run(self):
         compiler = Path(os.environ.get("KOVA_BIN", ROOT / "build/kova")).resolve()
