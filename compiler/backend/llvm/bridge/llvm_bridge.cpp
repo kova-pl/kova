@@ -252,6 +252,9 @@ struct ModuleApi {
     decltype(&LLVMSetNSW) set_nsw = &LLVMSetNSW;
     decltype(&LLVMSetExact) set_exact = &LLVMSetExact;
     decltype(&LLVMIsAInstruction) is_instruction = &LLVMIsAInstruction;
+    decltype(&LLVMTokenTypeInContext) token_type = &LLVMTokenTypeInContext;
+    decltype(&LLVMGetInlineAsm) inline_asm = &LLVMGetInlineAsm;
+    decltype(&LLVMConstBitCast) const_bitcast = &LLVMConstBitCast;
     decltype(&LLVMDisposeDIBuilder) di_dispose = &LLVMDisposeDIBuilder;
 };
 constexpr ModuleApi module_api{};
