@@ -80,7 +80,7 @@ pub fn hac_add_path_mapping(mappings: Vec[HacPathMapping], real: String, virtual
 fn hac_path_suffix(root: String, path: String) -> Option[String] {
     if root == "" || path == "" { return None }
     if path == root { return Some("") }
-    let prefix = path_join(root, "")
+    let prefix = host_path_join(root, "")
     if !starts_with(path, prefix) { return None }
     return Some(str_slice(path, prefix.len, path.len))
 }
@@ -91,7 +91,7 @@ fn hac_mapped_path(mappings: Vec[HacPathMapping], canonical: String) -> String {
     for row in mappings {
         if row.real_prefix.len <= length { continue }
         let Some(suffix) = hac_path_suffix(row.real_prefix, canonical) else { continue }
-        result = if suffix == "" { row.virtual_prefix } else { path_join(row.virtual_prefix, suffix) }
+        result = if suffix == "" { row.virtual_prefix } else { host_path_join(row.virtual_prefix, suffix) }
         length = row.real_prefix.len
     }
     return result
@@ -106,11 +106,11 @@ fn hac_source_mappings(project: i64, root: String, standard: String) -> Vec[HacP
     let mappings = Vec[HacPathMapping].new()
     let executable = host_root_path(unsafe { keel_rt_host_executable() })
     let toolchain = host_source_root()
-    if executable != "" { hac_add_path_mapping(mappings, path_dirname(executable), "@toolchain/bin") }
+    if executable != "" { hac_add_path_mapping(mappings, host_path_dirname(executable), "@toolchain/bin") }
     hac_add_path_mapping(mappings, toolchain, "@toolchain")
     hac_add_path_mapping(mappings, root, "@project")
     let response = host_root_path(unsafe { keel_env_get("KEEL_BACKEND_RSP") })
-    let build = if response != "" { path_dirname(response) }
+    let build = if response != "" { host_path_dirname(response) }
         else { host_root_path(unsafe { keel_rt_host_build_directory() }) }
     if build != host_root_path(root) && build != toolchain {
         hac_add_path_mapping(mappings, build, "@build")
@@ -124,7 +124,7 @@ fn hac_frontend_source_path(project: i64, path: String) -> String {
     let mappings = hac_source_mappings(project, host_project_root(project), host_std_root())
     defer mappings.destroy()
     let virtual = hac_mapped_path(mappings, host_root_path(path))
-    return if virtual != "" { virtual } else { "@external/" + path_basename(path) }
+    return if virtual != "" { virtual } else { "@external/" + host_path_basename(path) }
 }
 pub fn hac_global_cache_root(override: String) -> String {
     return build_cas_global_root(override, host_os())
@@ -132,7 +132,7 @@ pub fn hac_global_cache_root(override: String) -> String {
 pub fn hac_local_cache_root(project: String, override: String) -> String {
     let configured = hpb_env("LOCAL_CACHE_DIR")
     let root = if override != "" { override } else if configured != "" { configured }
-        else if project == "" { ".kova-cache" } else { path_join(project, ".kova-cache") }
+        else if project == "" { ".kova-cache" } else { host_path_join(project, ".kova-cache") }
     return hac_normalize_cache_path(root)
 }
 pub fn hac_cgu_cache_root(enabled: bool, compiler_digest: String, override: String) -> String {
@@ -150,7 +150,7 @@ fn hac_slot(area: String, key: String, name: String) -> String {
     return area + "/" + shard + "/" + name
 }
 fn hac_layout_path(layout: HacCacheLayout, relative: String) -> String {
-    return if layout.root == "" { relative } else { path_join(layout.root, relative) }
+    return if layout.root == "" { relative } else { host_path_join(layout.root, relative) }
 }
 pub fn hac_cas_path(layout: HacCacheLayout, digest: String) -> String {
     return hac_layout_path(layout, hac_slot("cas", digest, digest))
@@ -197,7 +197,7 @@ fn hac_parse_index(path: String, text: String) -> Vec[String] {
     let digests = Vec[String].new()
     if text.len < 130 || text.len % 65 != 0 || build_text_at(text, 64) != 10 { return digests }
     let rows = str_slice(text, 65, text.len)
-    if str_slice(text, 0, 64) != blake3_hex(path_basename(path) + rows) { return digests }
+    if str_slice(text, 0, 64) != blake3_hex(host_path_basename(path) + rows) { return digests }
     let mut i = 0
     while i < rows.len {
         let hash = str_slice(rows, i, i + 64)
@@ -250,7 +250,7 @@ fn hac_render_index(path: String, digests: Vec[String]) -> Result[String, String
         buf_push_byte(out, 10)
     }
     let rows = buf_as_str(out)
-    return Ok(blake3_hex(path_basename(path) + rows) + "\n" + rows)
+    return Ok(blake3_hex(host_path_basename(path) + rows) + "\n" + rows)
 }
 fn hac_publish_index(fs: BuildCacheFs, path: String, digests: Vec[String]) -> Result[void, String] {
     let bytes = Bytes.from_str(try hac_render_index(path, digests)) catch { return Err("cannot allocate cache index") }
@@ -264,9 +264,9 @@ pub fn hac_file_digest(path: String, allow_empty: bool) -> String {
     return blake3_hex_bytes_buf(bytes)
 }
 fn hac_touch_cache_hit(path: String) {
-    let fs = BuildCacheFs.open(path_dirname(path)) catch { return }
+    let fs = BuildCacheFs.open(host_path_dirname(path)) catch { return }
     defer fs.destroy()
-    fs.touch_cache_hit(path_basename(path))
+    fs.touch_cache_hit(host_path_basename(path))
 }
 pub fn hac_cgu_lookup(layout: HacCacheLayout, key: String, split_dwarf: bool) -> Option[String] {
     if layout.root == "" || !build_digest_valid(key) { return None }
@@ -308,8 +308,8 @@ pub fn hac_cgu_store(layout: HacCacheLayout, key: String, object: Bytes, dwo: Op
     if let Some(bytes) = dwo {
         digests.push(blake3_hex_bytes_buf(bytes))
     }
-    let name = hac_slot("cas", key, path_basename(path))
-    try fs.mkdir_all(path_dirname(name))
+    let name = hac_slot("cas", key, host_path_basename(path))
+    try fs.mkdir_all(host_path_dirname(name))
     let shared = share_blob && unsafe { keel_rt_host_os() } != "windows" &&
         hac_publish_cgu_blob(layout, fs, name, digest, object).is_ok()
     if !shared { try fs.publish_cache_file(name, object) }
@@ -343,7 +343,7 @@ pub fn hac_kir_store(layout: HacCacheLayout, key: String, keys: Vec[String]) -> 
         let object = hac_cgu_object_path(layout, cgu)
         let digests = hac_read_index(object + ".digests")
         defer digests.destroy()
-        let relative = hac_slot("cas", cgu, path_basename(object))
+        let relative = hac_slot("cas", cgu, host_path_basename(object))
         if digests.is_empty() || !fs.is_file(relative) || (digests.len() == 2 && !fs.is_file(relative + ".dwo")) {
             return Err("cannot publish KIR manifest without CGU index")
         }
@@ -407,7 +407,7 @@ pub struct HacCacheLock {
 }
 fn hac_lock_file(path: String) -> Result[i64, String] {
     let error = "cannot lock " + path
-    if !hps_create_directory(path_dirname(path)) { return Err(error) }
+    if !hps_create_directory(host_path_dirname(path)) { return Err(error) }
     let lock = unsafe { keel_rt_host_lock_file(path) }
     if lock == 0 { return Err(error) }
     return Ok(lock)
@@ -672,7 +672,7 @@ pub fn hac_wasm_static_resolve(manifest: HacWasmStaticManifest, target: String, 
         }
         if !hac_wasm_url_valid(row.url) { return Err("invalid WASM static manifest URL for `" + chunk.name + "`") }
         let base = if base_override == "" { manifest.base_url } else { base_override }
-        let url = if base == "" { row.url } else { path_join(base, row.url) }
+        let url = if base == "" { row.url } else { host_path_join(base, row.url) }
         return Ok(Some(HacWasmExternal { url: url, integrity: row.integrity }))
     }
     return Ok(None)

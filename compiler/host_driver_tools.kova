@@ -21,7 +21,7 @@ import std.process.{Cmd}
 import std.text.{starts_with, split_vec, to_lower, find_byte_offset}
 
 fn host_init_name(directory: String) -> String {
-    let name = path_basename(hps_absolute(directory))
+    let name = host_path_basename(hps_absolute(directory))
     let buffer = buf_new()
     defer { unsafe { keel_buf_free(buffer) } }
     for i in 0..str_len(name) {
@@ -37,7 +37,7 @@ fn host_init_name(directory: String) -> String {
 extern "C" fn fwrite(data: i64, width: i64, count: i64, stream: i64) -> i64
 
 fn host_init_publish(path: String, text: String) -> Result[void, String] {
-    if !hps_create_directory(path_dirname(path)) { return Err("cannot create parent of " + path) }
+    if !hps_create_directory(host_path_dirname(path)) { return Err("cannot create parent of " + path) }
     let file = unsafe { fopen(path, "wbx") }
     if file == 0 { return Err("package initialization would overwrite " + path) }
     let buffer = buf_new()
@@ -79,7 +79,7 @@ fn host_init_project(args: Vec[String]) -> Result[void, String] {
     }
     let root = hps_absolute(if requested == "" { "." } else { requested })
     if mode == "--work" {
-        return host_init_publish(path_join(root, "kova.work"), "Workspace {\n    members: [\"packages/app\"],\n}\n")
+        return host_init_publish(host_path_join(root, "kova.work"), "Workspace {\n    members: [\"packages/app\"],\n}\n")
     }
     let name = host_init_name(root)
     let source = if mode == "--lib" { "src/lib.kova" } else { "src/main.kova" }
@@ -97,7 +97,7 @@ fn host_init_project(args: Vec[String]) -> Result[void, String] {
     let published = Vec[String].new()
     defer published.destroy()
     for i in 0..3 {
-        let path = path_join(root, files[i])
+        let path = host_path_join(root, files[i])
         host_init_publish(path, contents[i]) catch error {
             for file in published { let _removed = unsafe { keel_remove_file(file) } }
             return Err(error)
@@ -111,8 +111,8 @@ fn host_test_report(compiler: String, argv: Vec[String]) -> i64 {
     let start = unsafe { keel_monotonic_now_ns() }
     let directory = unsafe { keel_make_temp_dir("keel-test-json-") }
     if directory == "" { return 1 }
-    let ids = path_join(directory, "build-ids")
-    let evidence = path_join(directory, "evidence.jsonl")
+    let ids = host_path_join(directory, "build-ids")
+    let evidence = host_path_join(directory, "evidence.jsonl")
     defer {
         let _ids = unsafe { keel_remove_file(ids) }
         let _evidence = unsafe { keel_remove_file(evidence) }
@@ -185,15 +185,15 @@ fn host_cache_file_size(path: String) -> i64 { return unsafe { keel_rt_host_file
 struct HostCacheEntry { path: String, size: i64, stamp: i64, }
 
 fn host_cache_collect(fs: i64, root: String, folder: String, files: Vec[HostCacheEntry]) {
-    let names = hps_children(if folder == "." { hps_absolute(root) } else { path_join(root, folder) })
+    let names = hps_children(if folder == "." { hps_absolute(root) } else { host_path_join(root, folder) })
     defer names.destroy()
     for name in names {
         if name == "" { continue }
-        let relative = if folder == "." { name } else { path_join(folder, name) }
+        let relative = if folder == "." { name } else { host_path_join(folder, name) }
         if unsafe { keel_fs_os_is_dir(fs, relative) } != 0 {
             host_cache_collect(fs, root, relative, files)
         } else if unsafe { keel_fs_os_is_file(fs, relative) } != 0 {
-            let path = path_join(root, relative)
+            let path = host_path_join(root, relative)
             files.push(HostCacheEntry { path: relative, size: host_cache_file_size(path), stamp: host_file_stamp(path) })
         }
     }
@@ -201,7 +201,7 @@ fn host_cache_collect(fs: i64, root: String, folder: String, files: Vec[HostCach
 
 fn host_cache_shard(path: String, area: String) -> bool {
     if !starts_with(path, area + "/") { return false }
-    let digest = path_basename(path)
+    let digest = host_path_basename(path)
     return build_digest_valid(digest) && path == build_cache_path(area, digest)
 }
 
@@ -283,7 +283,7 @@ fn host_cache_verify(fs: i64, entries: Vec[HostCacheEntry]) -> i64 {
     for entry in entries {
         if !host_cache_shard(entry.path, "cas") { continue }
         checked += 1
-        let filename = path_basename(entry.path)
+        let filename = host_path_basename(entry.path)
         let bytes = cache.read_bytes(entry.path, 536870912) catch {
             corrupted += 1
             let _written = stage1_stderr("corrupted: " + filename + "\n")
@@ -363,7 +363,7 @@ fn host_cache_gc_audit(fs: i64, root: String, entries: Vec[HostCacheEntry], coun
     defer inventory.destroy()
     for entry in entries {
         if unsafe { keel_fs_os_is_file(fs, entry.path) } == 0 { continue }
-        let (device, inode) = if let Ok(identity) = hca_file_stamp(path_join(root, entry.path)) {
+        let (device, inode) = if let Ok(identity) = hca_file_stamp(host_path_join(root, entry.path)) {
             (builtin.bitcast[i64](identity.device), builtin.bitcast[i64](identity.inode))
         } else { (0, 0) }
         let blob = host_cache_shard(entry.path, "cas")
@@ -431,7 +431,7 @@ fn host_cache_cli(args: Vec[String]) -> Result[i64, String] {
     if resolved.error != "" { return Err(resolved.error) }
     global = resolved.path
     if local == "" { local = hpb_env("LOCAL_CACHE_DIR") }
-    if local == "" { local = path_join(project, ".kova-cache") }
+    if local == "" { local = host_path_join(project, ".kova-cache") }
     let fs = unsafe { keel_fs_os_open(global) }
     defer { if fs != 0 { unsafe { keel_fs_os_destroy(fs) } } }
     if action == "gc" {
@@ -454,9 +454,9 @@ fn host_cache_cli(args: Vec[String]) -> Result[i64, String] {
         defer { if pin != 0 { unsafe { keel_rt_host_unlock_file(pin) } } }
         for area in ["cas", "ac", "p", "rt", "locks", "early", "link-actions-v2", "macho-hotpatch-v1", "projection-v1"] {
             if fs != 0 && unsafe { keel_fs_os_is_dir(fs, area) } != 0 {
-                let children = hps_children(path_join(global, area))
+                let children = hps_children(host_path_join(global, area))
                 defer children.destroy()
-                for child in children { if child != "" { try hps_tidy_remove(global, fs, path_join(area, child)) } }
+                for child in children { if child != "" { try hps_tidy_remove(global, fs, host_path_join(area, child)) } }
             }
         }
         println("cleaned global cache " + global)

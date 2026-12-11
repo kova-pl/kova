@@ -40,11 +40,11 @@ fn hps_children(path: String) -> Vec[String] {
 }
 
 fn hps_walk_tidy(root: String, fs: i64, relative: String, files: Vec[String]) {
-    let names = hps_children(if relative == "" { root } else { path_join(root, relative) })
+    let names = hps_children(if relative == "" { root } else { host_path_join(root, relative) })
     defer names.destroy()
     for name in names {
         if name == "" { continue }
-        let path = if relative == "" { name } else { path_join(relative, name) }
+        let path = if relative == "" { name } else { host_path_join(relative, name) }
         if unsafe { keel_fs_os_is_dir(fs, path) } != 0 {
             if name != "target" && !driver_excluded_directory(name) { hps_walk_tidy(root, fs, path, files) }
         } else if name != "mod.kova" &&
@@ -63,7 +63,7 @@ fn hps_tidy_scan(root: String, manifest_source: String, imports: Vec[String], mo
         let arena = ArenaMgr.create(9223372036854775807)
         defer arena.destroy()
         // The caller's sets outlive this per-file scanner.
-        let source = try driver_tool_read(path_join(root, file))
+        let source = try driver_tool_read(host_path_join(root, file))
         let stem = str_slice(file, 0, str_len(file) - 5)
         let path = if str_starts_with(stem, "src/") { str_slice(stem, 4, str_len(stem)) } else { stem }
         hps_add(modules, replace_all(path, "/", "."))
@@ -126,7 +126,7 @@ struct HpsLocalPackage { alias: String, package: String, root: String, version: 
 fn hps_local_package(root: String, alias: String, out: Vec[HpsLocalPackage], replace: bool) -> Result[void, String] {
     let leaf = hpb_manifest_file(root)
     if leaf == "" { return Ok(void) }
-    let manifest = try parse_manifest(try driver_tool_read(path_join(root, leaf)))
+    let manifest = try parse_manifest(try driver_tool_read(host_path_join(root, leaf)))
     defer build_manifest_destroy(manifest)
     let name = if alias == "" { manifest.name } else { alias }
     let item = HpsLocalPackage { alias: name, package: manifest.name, root: root, version: manifest.version, fingerprint: manifest.fingerprint }
@@ -146,7 +146,7 @@ fn hps_tidy_members(dir: String, pattern: Vec[String], offset: i64, out: Vec[Hps
     if offset == pattern.len() { return hps_local_package(dir, "", out, false) }
     let member = pattern.index_get(offset)
     if member == "" || member == "." { return hps_tidy_members(dir, pattern, offset + 1, out) }
-    if member != "*" { return hps_tidy_members(path_join(dir, member), pattern, offset + 1, out) }
+    if member != "*" { return hps_tidy_members(host_path_join(dir, member), pattern, offset + 1, out) }
     let fs = unsafe { keel_fs_os_open(dir) }
     if fs == 0 { return Ok(void) }
     defer { unsafe { keel_fs_os_destroy(fs) } }
@@ -154,7 +154,7 @@ fn hps_tidy_members(dir: String, pattern: Vec[String], offset: i64, out: Vec[Hps
     defer children.destroy()
     for child in children {
         if child != "" && unsafe { keel_fs_os_is_dir(fs, child) } != 0 {
-            try hps_tidy_members(path_join(dir, child), pattern, offset + 1, out)
+            try hps_tidy_members(host_path_join(dir, child), pattern, offset + 1, out)
         }
     }
     return Ok(void)
@@ -174,10 +174,10 @@ fn hps_tidy_discover(root: String, workspace: Vec[HpsLocalPackage], cached: Vec[
             defer members.destroy()
             try hpb_members(selected, members)
             for member in members { try hps_local_package(member, "", workspace, false) }
-            for item in manifest.overrides { try hps_local_package(hps_canonical(path_join(dir, item.value)), item.name, workspace, true) }
+            for item in manifest.overrides { try hps_local_package(hps_canonical(host_path_join(dir, item.value)), item.name, workspace, true) }
             break
         }
-        let parent = path_dirname(dir)
+        let parent = host_path_dirname(dir)
         if parent == dir { break }
         dir = parent
     }
@@ -186,12 +186,12 @@ fn hps_tidy_discover(root: String, workspace: Vec[HpsLocalPackage], cached: Vec[
     if fs != 0 {
         defer { unsafe { keel_fs_os_destroy(fs) } }
         if unsafe { keel_fs_os_is_dir(fs, cache) } != 0 {
-            let children = hps_children(path_join(root, cache))
+            let children = hps_children(host_path_join(root, cache))
             defer children.destroy()
             for child in children {
-                let relative = path_join(cache, child)
+                let relative = host_path_join(cache, child)
                 if child != "" && unsafe { keel_fs_os_is_dir(fs, relative) } != 0 {
-                    try hps_local_package(path_join(root, relative), "", cached, false)
+                    try hps_local_package(host_path_join(root, relative), "", cached, false)
                 }
             }
         }
@@ -203,8 +203,8 @@ fn hps_tidy_find(root: String, alias: String, workspace: Vec[HpsLocalPackage], c
     for item in workspace { if item.alias == alias { return Ok(Some(item)) } }
     let siblings = Vec[HpsLocalPackage].new()
     defer siblings.destroy()
-    try hps_local_package(path_join(path_dirname(root), alias), "", siblings, false)
-    try hps_local_package(path_join(root, alias), "", siblings, false)
+    try hps_local_package(host_path_join(host_path_dirname(root), alias), "", siblings, false)
+    try hps_local_package(host_path_join(root, alias), "", siblings, false)
     for item in siblings { if item.alias == alias { return Ok(Some(item)) } }
     for item in cached { if item.alias == alias { return Ok(Some(item)) } }
     return Ok(None)
@@ -398,14 +398,14 @@ fn hps_tidy_alias(state: HpsTidyLock, alias: String, package: String) {
 }
 
 fn hps_tidy_path_dep(state: HpsTidyLock, declaring: String, dep: ManifestDependency) -> Result[String, String] {
-    let path = if hps_absolute_path(hps_path(dep.path)) { dep.path } else { path_join(declaring, dep.path) }
+    let path = if hps_absolute_path(hps_path(dep.path)) { dep.path } else { host_path_join(declaring, dep.path) }
     let root = hps_canonical(path)
     if hps_has(state.visiting, root) { return Err("cyclic tidy dependency at " + root) }
     state.visiting.push(root)
     defer { let _removed = state.visiting.pop() }
     let leaf = hpb_manifest_file(root)
     if leaf == "" { return Err("cannot find mod.kova in " + root) }
-    let package = try parse_manifest(try driver_tool_read(path_join(root, leaf)))
+    let package = try parse_manifest(try driver_tool_read(host_path_join(root, leaf)))
     if (dep.package != "" && dep.package != package.name) ||
         (dep.fingerprint != 0 && package.fingerprint != 0 && dep.fingerprint != package.fingerprint) ||
         !fetch_version_matches(dep.version, package.version) {
@@ -494,19 +494,19 @@ fn hps_tidy_orphans(root: String, lock: FetchLock, orphans: Vec[String]) {
         hps_add(packages, entry.name)
         hps_add(active, entry.name)
         if str_len(entry.git_revision) >= 12 { hps_add(active, entry.name + "-" + str_slice(entry.git_revision, 0, 12)) }
-        if str_starts_with(entry.url, "path:") { hps_add(active, path_basename(str_slice(entry.url, 5, entry.url.len))) }
+        if str_starts_with(entry.url, "path:") { hps_add(active, host_path_basename(str_slice(entry.url, 5, entry.url.len))) }
     }
-    let names = hps_children(path_join(root, cache))
+    let names = hps_children(host_path_join(root, cache))
     defer names.destroy()
     for name in names {
         if name == "" || name == "files" || name == "gen" || name == "actions" || name == "cas" ||
             name == "build_cfg.kova" || name == "graph.key" || hps_has(active, name) { continue }
-        let relative = path_join(cache, name)
+        let relative = host_path_join(cache, name)
         if unsafe { keel_fs_os_is_dir(fs, relative) } == 0 { continue }
-        let package = path_join(root, relative)
+        let package = host_path_join(root, relative)
         let leaf = hpb_manifest_file(package)
         if leaf == "" { continue }
-        let text = driver_tool_read(path_join(package, leaf)) catch { continue }
+        let text = driver_tool_read(host_path_join(package, leaf)) catch { continue }
         let manifest = parse_manifest(text) catch { continue }
         if !hps_has(packages, manifest.name) { orphans.push(relative) }
         build_manifest_destroy(manifest)
@@ -514,12 +514,12 @@ fn hps_tidy_orphans(root: String, lock: FetchLock, orphans: Vec[String]) {
 }
 
 fn hps_tidy_remove(root: String, fs: i64, relative: String) -> Result[void, String] {
-    let path = path_join(root, relative)
+    let path = host_path_join(root, relative)
     if unsafe { keel_fs_os_is_dir(fs, relative) } != 0 {
         let names = hps_children(path)
         defer names.destroy()
         for name in names {
-            if name != "" { try hps_tidy_remove(root, fs, path_join(relative, name)) }
+            if name != "" { try hps_tidy_remove(root, fs, host_path_join(relative, name)) }
         }
     }
     if unsafe { keel_fs_os_remove(fs, relative) } != 0 { return Err("cannot prune " + path) }
@@ -536,7 +536,7 @@ fn hps_tidy_project(project: String, check: bool) -> Result[HpsTidyReport, Strin
     if root == "" { return Err("cannot find mod.kova from " + project) }
     let leaf = hpb_manifest_file(root)
     let modern = true
-    let file = path_join(root, leaf)
+    let file = host_path_join(root, leaf)
     let original = try driver_tool_read(file)
     let manifest = try parse_manifest(original)
     let work: Option[HpbWorkspace] = if modern { try hpb_find_workspace(root) } else { None }
@@ -607,7 +607,7 @@ fn hps_tidy_project(project: String, check: bool) -> Result[HpsTidyReport, Strin
     if hps_tidy_manifest(round_trip) != record { return Err("internal tidy manifest error: rewritten package differs") }
     let owner = match work { Some(w) => w.root, None => root }
     let lock_name = "kova.lock"
-    let lock_path = path_join(owner, lock_name)
+    let lock_path = host_path_join(owner, lock_name)
     let lock_exists = hps_regular(lock_path)
     let old_lock = if lock_exists { try driver_tool_read(lock_path) } else { "" }
     let prior = try fetch_prior(owner)

@@ -7,7 +7,7 @@ import std.workspace.{ManifestOption, ManifestDependency, BuildManifest, Manifes
     manifest_uint, manifest_scalar, manifest_fingerprint_valid, manifest_lower_hex, manifest_hash,
     manifest_http, build_manifest_destroy, manifest_package, manifest_end, manifest_package_path_valid,
     parse_manifest, BuildOptionValue}
-import runtime_abi.{keel_rt_host_os, keel_rt_host_realpath, has_drive_root, path_dirname, path_basename, path_join, path_relative, path_unc_share_end}
+import runtime_abi.{keel_rt_host_os, keel_rt_host_realpath, has_drive_root, host_path_dirname, host_path_basename, host_path_join, path_relative, path_unc_share_end}
 import build_options
 import build_dag
 import std.bytes.{Bytes}
@@ -137,7 +137,7 @@ fn fetch_filesystem_path(path: String, host_os: String) -> Result[String, String
 }
 fn fetch_join(root: String, path: String, host_os: String) -> Result[String, String] {
     let absolute = build_text_starts(path, "/") || (host_os == "windows" && has_drive_root(path))
-    return fetch_filesystem_path(if absolute { path } else { path_join(root, path) }, host_os)
+    return fetch_filesystem_path(if absolute { path } else { host_path_join(root, path) }, host_os)
 }
 fn fetch_realpath(path: String) -> String {
     return unsafe { keel_rt_host_realpath(path) }
@@ -206,7 +206,7 @@ fn fetch_collect(root: String, fs: BuildCacheFs, handle: i64, leaf: String, dir:
                 (previous != "" && !build_less(previous, name)) { return Err("invalid dependency entry") }; previous = name
             if git || (name != ".git" && name != "kova-out" && name != ".kova-cache") {
                 let path = if dir == "." { name } else { dir + "/" + name }
-                let full = path_join(root, path)
+                let full = host_path_join(root, path)
                 if fetch_realpath(full) != full { return Err("symbolic link in dependency tree: " + path) }
                 if fs.is_dir(path) { try fetch_collect(root, fs, handle, leaf, path, git, files, depth + 1) }
                 else if !fs.is_file(path) { return Err("non-regular dependency entry: " + path) }
@@ -214,7 +214,7 @@ fn fetch_collect(root: String, fs: BuildCacheFs, handle: i64, leaf: String, dir:
                     fetch_native_input(path) || path == "native/singletons" { files.push(path) }
             } else {
                 let path = if dir == "." { name } else { dir + "/" + name }
-                if fetch_realpath(path_join(root, path)) == "" { return Err("invalid excluded dependency entry") }
+                if fetch_realpath(host_path_join(root, path)) == "" { return Err("invalid excluded dependency entry") }
             }
         }; i += 1
     }
@@ -226,7 +226,7 @@ pub fn fetch_tree_digest(root: String, git: bool) -> Result[String, String] {
 
 fn fetch_package_digest(root: String, git: bool) -> Result[String, String] {
     let real = try fetch_package_root(root); let fs = BuildCacheFs.open(real) catch { return Err("cannot open dependency tree") }; defer fs.destroy()
-    let parent = path_dirname(real); let leaf = path_basename(real)
+    let parent = host_path_dirname(real); let leaf = host_path_basename(real)
     let handle = unsafe { keel_fs_os_open(parent) }
     if handle == 0 { return Err("cannot enumerate dependency tree") }; defer { unsafe { keel_fs_os_destroy(handle) } }
     let files = Vec[String].new(); defer files.destroy(); try fetch_collect(real, fs, handle, leaf, ".", git, files, 0)
@@ -598,14 +598,14 @@ fn fetch_state_for_os(root: String, options: FetchOptions, prior: FetchLock, hos
         let selected = build_cas_resolve_root("", host_os)
         if selected.error != "" { return Err(selected.error) }
         selected.path
-    } else { try build_cache_root_path(path_join(root, ".kova-cache")) }
+    } else { try build_cache_root_path(host_path_join(root, ".kova-cache")) }
     return Ok(FetchState { root: root, cache: cache, global: global, options: options, prior: prior,
         result: FetchLock { entries: Vec[FetchLockEntry].new() }, sources: Vec[DependencySource].new(), visiting: Vec[String].new(), selected: Vec[String].new(), links: Vec[ManifestEntry].new() })
 }
 fn fetch_open_directory(path: String) -> Result[BuildCacheFs, String] {
     let opened = BuildCacheFs.open(path) catch {
         if build_text_ends(path, "/") || path_unc_share_end(path) == path.len { return Err("cannot open Git cache root") }
-        let parent = path_dirname(path); let leaf = path_basename(path)
+        let parent = host_path_dirname(path); let leaf = host_path_basename(path)
         let fs = try fetch_open_directory(parent); defer fs.destroy()
         fs.mkdir_all(leaf) catch { return Err("cannot create Git cache") }
         let created = BuildCacheFs.open(path) catch { return Err("cannot open Git cache") }; return Ok(created)
@@ -653,7 +653,7 @@ extern "C" fn keel_rt_host_seal_file(path: String) -> i32
 fn fetch_seal_file(path: String) -> bool { return unsafe { keel_rt_host_seal_file(path) } == 0 }
 fn fetch_seal_package(root: String) -> Result[void, String] {
     let fs = BuildCacheFs.open(root) catch { return Err("cannot open package to seal") }; defer fs.destroy()
-    let parent = path_dirname(root); let leaf = path_basename(root)
+    let parent = host_path_dirname(root); let leaf = host_path_basename(root)
     let handle = unsafe { keel_fs_os_open(parent) }
     if handle == 0 { return Err("cannot enumerate package to seal") }; defer { unsafe { keel_fs_os_destroy(handle) } }
     let files = Vec[String].new(); defer files.destroy(); try fetch_collect(root, fs, handle, leaf, ".", true, files, 0)
@@ -886,8 +886,8 @@ fn fetch_project(project: String) -> Result[String, String] {
 // The legacy exists/is_file queries reject symlinks and report false. Inspect
 // the parent entry names as well so a dangling lock/cache link is not "missing".
 fn fetch_path_exists(path: String) -> bool {
-    let parent = path_dirname(path); let leaf = path_basename(path)
-    let grandparent = path_dirname(parent); let directory = path_basename(parent)
+    let parent = host_path_dirname(path); let leaf = host_path_basename(path)
+    let grandparent = host_path_dirname(parent); let directory = host_path_basename(parent)
     let handle = unsafe { keel_fs_os_open(grandparent) }; if handle == 0 { return false }; defer { unsafe { keel_fs_os_destroy(handle) } }
     let names = unsafe { keel_fs_os_read_dir(handle, directory) }; let mut start = 0; let mut i = 0
     while i < names.len { if build_text_at(names, i) == 10 { if build_text_slice(names, start, i) == leaf { return true }; start = i + 1 }; i += 1 }

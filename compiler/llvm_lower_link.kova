@@ -42,7 +42,7 @@ fn lil_normal_path(path: String) -> String {
 
 fn lil_executable_dir(roots: LilRoots) -> String {
     let path = if roots.executable != "" { roots.executable } else { unsafe { keel_rt_host_executable() } }
-    return if path == "" { "" } else { path_dirname(lil_normal_path(path)) }
+    return if path == "" { "" } else { host_path_dirname(lil_normal_path(path)) }
 }
 
 fn lil_dir_exists(path: String) -> bool {
@@ -60,17 +60,17 @@ fn lil_file_exists(path: String) -> bool {
     // filesystem API. The size helper reports zero for missing paths too.
     let real = lil_normal_path(unsafe { keel_rt_host_realpath(path) })
     if real == "" { return false }
-    let fs = unsafe { keel_fs_os_open(path_dirname(real)) }
+    let fs = unsafe { keel_fs_os_open(host_path_dirname(real)) }
     if fs == 0 { return false }
     defer { unsafe { keel_fs_os_destroy(fs) } }
-    return unsafe { keel_fs_os_is_file(fs, path_basename(real)) } != 0
+    return unsafe { keel_fs_os_is_file(fs, host_path_basename(real)) } != 0
 }
 
 pub fn lil_backend_installed_root(roots: LilRoots) -> String {
     let executable = lil_executable_dir(roots)
     if executable == "" { return "" }
-    let root = path_dirname(executable)
-    if lil_dir_exists(path_join(root, "std")) { return root }
+    let root = host_path_dirname(executable)
+    if lil_dir_exists(host_path_join(root, "std")) { return root }
     return ""
 }
 
@@ -88,21 +88,21 @@ fn lil_add_path(paths: Vec[String], path: String) {
 
 fn lil_add_dir(paths: Vec[String], dir: String, installed: String, built: String) {
     if dir == "" { return }
-    lil_add_path(paths, path_join(dir, installed))
-    if built != "" && built != installed { lil_add_path(paths, path_join(dir, built)) }
+    lil_add_path(paths, host_path_join(dir, installed))
+    if built != "" && built != installed { lil_add_path(paths, host_path_join(dir, built)) }
 }
 
 fn lil_native_archive(executable: String, override: String, built: String, installed: String,
                       main: bool) -> Result[String, String] {
     let paths = Vec[String].new()
     defer paths.destroy()
-    let basename = path_basename(built)
+    let basename = host_path_basename(built)
     lil_add_dir(paths, executable, installed, basename)
     if override != "" {
         if main { lil_add_path(paths, override) }
-        lil_add_dir(paths, path_dirname(override), installed, basename)
+        lil_add_dir(paths, host_path_dirname(override), installed, basename)
     }
-    if executable != "" { lil_add_dir(paths, path_join(path_dirname(executable), "lib"), installed, basename) }
+    if executable != "" { lil_add_dir(paths, host_path_join(host_path_dirname(executable), "lib"), installed, basename) }
     lil_add_path(paths, built)
     for path in paths { if lil_file_exists(path) { return Ok(path) } }
     return Err("native runtime archive `" + installed + "` not found\nSearched paths\n  " + lil_join(paths, "\n  "))
@@ -116,23 +116,23 @@ pub fn lil_find_native_runtime_libs(roots: LilRoots, compact: bool) -> Result[Li
     let full = try lil_native_archive(exe, override, roots.runtime, "libkeel_rt.a", true)
     let crypto = try lil_native_archive(exe, override, roots.crypto, "libkeel_crypto_rt.a", false)
     let small = if compact { try lil_native_archive(exe, override, roots.compact, "libkeel_rt_compact.a", false) } else { "" }
-    let core = path_join(path_dirname(full), "libkova_rt_core.a")
+    let core = host_path_join(host_path_dirname(full), "libkova_rt_core.a")
     let use_core = unsafe { keel_env_get("KOVA_BOOTSTRAP_WITHOUT_RT_CORE") } != "1" && lil_file_exists(core)
     return Ok(LilNativeRuntimeLibs { full: full, kova_core: if use_core { core } else { "" },
                                      crypto: crypto, compact: small })
 }
 
 pub fn lil_find_wasm_archive(roots: LilRoots, name: String) -> String {
-    if name == "" || path_basename(name) != name || name == "." || name == ".." { return "" }
+    if name == "" || host_path_basename(name) != name || name == "." || name == ".." { return "" }
     let executable = lil_executable_dir(roots)
-    let build = if roots.runtime == "" { "" } else { path_dirname(lil_normal_path(roots.runtime)) }
+    let build = if roots.runtime == "" { "" } else { host_path_dirname(lil_normal_path(roots.runtime)) }
     let paths = Vec[String].new()
     defer paths.destroy()
     if executable != "" {
-        lil_add_path(paths, path_join(executable, name))
-        lil_add_path(paths, path_join(path_join(path_dirname(executable), "lib"), name))
+        lil_add_path(paths, host_path_join(executable, name))
+        lil_add_path(paths, host_path_join(host_path_join(host_path_dirname(executable), "lib"), name))
     }
-    if build != "" { lil_add_path(paths, path_join(build, name)) }
+    if build != "" { lil_add_path(paths, host_path_join(build, name)) }
     for path in paths { if lil_file_exists(path) { return path } }
     return ""
 }
@@ -140,19 +140,19 @@ pub fn lil_find_wasm_archive(roots: LilRoots, name: String) -> String {
 pub fn lil_bundled_sysroot(roots: LilRoots, subdir: String) -> String {
     let env_root = unsafe { keel_env_get("KOVA_SYSROOT_DIR") }
     if env_root != "" {
-        let direct = path_join(env_root, subdir)
+        let direct = host_path_join(env_root, subdir)
         if lil_dir_exists(direct) { return direct }
         if lil_dir_exists(env_root) { return env_root }
     }
     let exe = lil_executable_dir(roots)
     if exe != "" {
-        let sdk_sysroot = path_join(path_join(path_dirname(exe), "lib"), path_join("sysroot", subdir))
+        let sdk_sysroot = host_path_join(host_path_join(host_path_dirname(exe), "lib"), host_path_join("sysroot", subdir))
         if lil_dir_exists(sdk_sysroot) { return sdk_sysroot }
-        let sibling_sysroot = path_join(path_join(exe, "sysroot"), subdir)
+        let sibling_sysroot = host_path_join(host_path_join(exe, "sysroot"), subdir)
         if lil_dir_exists(sibling_sysroot) { return sibling_sysroot }
     }
     if roots.runtime != "" {
-        let build_sysroot = path_join(path_join(path_dirname(lil_normal_path(roots.runtime)), "sysroot"), subdir)
+        let build_sysroot = host_path_join(host_path_join(host_path_dirname(lil_normal_path(roots.runtime)), "sysroot"), subdir)
         if lil_dir_exists(build_sysroot) { return build_sysroot }
     }
     return ""
@@ -173,11 +173,11 @@ fn lil_resolve_linux_static_sysroot(arch: String, roots: LilRoots, shared: bool,
     native_sources: bool, mode: String) -> String {
     if shared || mode == "gnu" || mode == "system" { return "" }
     let explicit_env = unsafe { keel_env_get("KOVA_STATIC_TOOLCHAIN_SYSROOT") }
-    if explicit_env != "" && lil_file_exists(path_join(explicit_env, "libc.a")) { return explicit_env }
+    if explicit_env != "" && lil_file_exists(host_path_join(explicit_env, "libc.a")) { return explicit_env }
     if mode != "musl" && (native_sources || lil_has_dynamic_ffi_inputs(libraries)) { return "" }
     let subdir = "linux-" + arch + "-musl"
     let bundled = lil_bundled_sysroot(roots, subdir)
-    if bundled != "" && lil_file_exists(path_join(bundled, "libc.a")) { return bundled }
+    if bundled != "" && lil_file_exists(host_path_join(bundled, "libc.a")) { return bundled }
     return ""
 }
 
@@ -209,10 +209,10 @@ fn lil_backend_rsp(roots: LilRoots) -> String {
     let name = "keel_backend_libs.rsp"
     if lil_file_exists(name) { return name }
     let exe = lil_executable_dir(roots)
-    let installed = path_join(exe, name)
+    let installed = host_path_join(exe, name)
     if exe != "" && lil_file_exists(installed) { return installed }
     if roots.runtime != "" {
-        let build = path_join(path_dirname(roots.runtime), name)
+        let build = host_path_join(host_path_dirname(roots.runtime), name)
         if lil_file_exists(build) { return build }
     }
     return ""
@@ -312,8 +312,8 @@ fn lil_linux_library(target: LilTarget, roots: LilRoots, name: String) -> String
     let dirs = Vec[String].new()
     defer dirs.destroy()
     if roots.sdk != "" {
-        let lib = path_join(roots.sdk, "usr/lib")
-        dirs.push(path_join(lib, machine))
+        let lib = host_path_join(roots.sdk, "usr/lib")
+        dirs.push(host_path_join(lib, machine))
         dirs.push(lib)
     }
     dirs.push("/usr/lib/" + machine)
@@ -323,7 +323,7 @@ fn lil_linux_library(target: LilTarget, roots: LilRoots, name: String) -> String
         if name == "" {
             if lil_dir_exists(dir) { return dir }
         } else {
-            let file = path_join(dir, name)
+            let file = host_path_join(dir, name)
             if lil_file_exists(file) { return file }
         }
     }
@@ -380,13 +380,13 @@ fn lil_linux_gcc_dir(target: LilTarget) -> String {
         hps_list_names(root, triples) catch { continue }
         for triple in triples {
             if !str_starts_with(triple, prefix) || !contains(triple + "-", "-linux-") { continue }
-            let triple_dir = path_join(root, triple)
+            let triple_dir = host_path_join(root, triple)
             let versions = Vec[String].new()
             defer versions.destroy()
             hps_list_names(triple_dir, versions) catch { continue }
             for name in versions {
-                let dir = path_join(triple_dir, name)
-                if !lil_gcc_version(name, version) || !lil_file_exists(path_join(dir, "libgcc.a")) { continue }
+                let dir = host_path_join(triple_dir, name)
+                if !lil_gcc_version(name, version) || !lil_file_exists(host_path_join(dir, "libgcc.a")) { continue }
                 if lil_gcc_newer(version, latest, dir, selected) {
                     for i in 0..4 { latest.set(i, version.index_get(i)) }
                     selected = dir
@@ -406,7 +406,7 @@ fn lil_append_linux_libraries(args: Vec[String], target: LilTarget, roots: LilRo
     // Resolve it from the host when linking against the host's dynamic libc.
     let mut unwind = lil_linux_library(target, roots, "libgcc_s.so.1")
     if unwind == "" && gcc != "" {
-        let candidate = path_join(gcc, "libgcc_s.so.1")
+        let candidate = host_path_join(gcc, "libgcc_s.so.1")
         if lil_file_exists(candidate) { unwind = candidate }
     }
     if unwind != "" {
@@ -464,7 +464,7 @@ pub fn lil_native_inputs(args: Vec[String], objects: Vec[String], options: LilBa
         args.push("-dead_strip")
         if options.macho_hotpatch { args.push("-no_deduplicate") }
         if options.self_link && !shared { args.push("-stack_size"); args.push("0x800000") }
-        if shared { args.push("-install_name"); args.push("@rpath/" + path_basename(output)) }
+        if shared { args.push("-install_name"); args.push("@rpath/" + host_path_basename(output)) }
     } else if format == "windows" {
         if !shared {
             args.push("/subsystem:console")
@@ -477,7 +477,7 @@ pub fn lil_native_inputs(args: Vec[String], objects: Vec[String], options: LilBa
         if bundled_win != "" { args.push("/libpath:" + bundled_win) }
     } else if format == "linux" {
         if static_sysroot != "" {
-            let rcrt = path_join(static_sysroot, "rcrt1.o")
+            let rcrt = host_path_join(static_sysroot, "rcrt1.o")
             let static_pie = !options.self_link && lil_file_exists(rcrt)
             if static_pie {
                 args.push("-static")
@@ -491,9 +491,9 @@ pub fn lil_native_inputs(args: Vec[String], objects: Vec[String], options: LilBa
             args.push("-z")
             args.push("stack-size=8388608")
             if options.release_symbols { args.push("--build-id=sha1") }
-            let start_crt = if static_pie { rcrt } else { path_join(static_sysroot, "crt1.o") }
+            let start_crt = if static_pie { rcrt } else { host_path_join(static_sysroot, "crt1.o") }
             args.push(start_crt)
-            args.push(path_join(static_sysroot, "crti.o"))
+            args.push(host_path_join(static_sysroot, "crti.o"))
         } else {
             if !shared {
                 args.push("-pie")
@@ -526,12 +526,12 @@ pub fn lil_native_inputs(args: Vec[String], objects: Vec[String], options: LilBa
     } else {
         if static_sysroot != "" {
             args.push("-L" + static_sysroot)
-            let unwind = path_join(static_sysroot, "libunwind.a")
+            let unwind = host_path_join(static_sysroot, "libunwind.a")
             if lil_file_exists(unwind) { args.push(unwind) }
             args.push("-lc")
-            let builtins = path_join(static_sysroot, "libcompiler_rt.a")
+            let builtins = host_path_join(static_sysroot, "libcompiler_rt.a")
             if lil_file_exists(builtins) { args.push(builtins) }
-            args.push(path_join(static_sysroot, "crtn.o"))
+            args.push(host_path_join(static_sysroot, "crtn.o"))
         } else {
             if shared { args.push("-lpthread") }
             lil_append_linux_libraries(args, target, roots)
@@ -642,7 +642,7 @@ fn lil_link_objects(backend: LilBackend, cgu: LilCgu, kind: u32, output: String,
                     // executing. Durable CGU and retained .o paths still
                     // belong to the Mach-O debug map's identity.
                     discard_object_paths: !options.retain_debug_object && objects.len() == 1 &&
-                        str_starts_with(path_basename(path_dirname(objects.index_get(0))), "keel-lil-"),
+                        str_starts_with(host_path_basename(host_path_dirname(objects.index_get(0))), "keel-lil-"),
                 }
                 return link(request, |arguments: Vec[String]| {
                     return lil_bridge_link(cgu, kind, output, arguments, storage)
@@ -664,14 +664,14 @@ fn host_llvm_default_roots() -> LilRoots {
     let executable = host_root_path(unsafe { keel_rt_host_executable() })
     let response = host_root_path(unsafe { keel_env_get("KEEL_BACKEND_RSP") })
     let built = host_root_path(unsafe { keel_rt_host_build_directory() })
-    let directory = if response != "" { path_dirname(response) }
-        else if built != "" { built } else { path_dirname(executable) }
+    let directory = if response != "" { host_path_dirname(response) }
+        else if built != "" { built } else { host_path_dirname(executable) }
     let windows = unsafe { keel_rt_host_os() } == "windows"
     return LilRoots {
         executable: executable, source: host_source_root(), backend_rsp: response,
-        runtime: path_join(directory, if windows { "keel_rt.lib" } else { "libkeel_rt.a" }),
-        crypto: path_join(directory, if windows { "keel_crypto_rt.lib" } else { "libkeel_crypto_rt.a" }),
-        compact: path_join(directory, if windows { "keel_rt_compact.lib" } else { "libkeel_rt_compact.a" }),
+        runtime: host_path_join(directory, if windows { "keel_rt.lib" } else { "libkeel_rt.a" }),
+        crypto: host_path_join(directory, if windows { "keel_crypto_rt.lib" } else { "libkeel_crypto_rt.a" }),
+        compact: host_path_join(directory, if windows { "keel_rt_compact.lib" } else { "libkeel_rt_compact.a" }),
     }
 }
 
@@ -682,11 +682,11 @@ fn lil_symbol_tool(tool: String, fallback: String) -> String {
     for name in [tool, fallback] {
         if name == "" { continue }
         if configured != "" {
-            let path = path_join(configured, name)
+            let path = host_path_join(configured, name)
             if lil_file_exists(path) && unsafe { keel_rt_host_executable_access(path) } == 0 { return path }
         }
         for dir in dirs {
-            let path = path_join(if dir == "" { "." } else { dir }, name)
+            let path = host_path_join(if dir == "" { "." } else { dir }, name)
             if lil_file_exists(path) && unsafe { keel_rt_host_executable_access(path) } == 0 { return path }
         }
     }
