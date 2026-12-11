@@ -41,6 +41,23 @@ fn main() -> i64 { return if is_canceled() { 1 } else { 0 } }
     kova.run("run", source)
 
 
+def test_bundled_x_modules_can_use_internal_symbols(kova):
+    source = kova.source("consumer.keel", """import x.toml
+import x.yaml
+fn main() -> i64 { return 0 }
+""")
+    kova.run("check", source)
+
+
+def test_project_local_x_cannot_import_internal_module(kova):
+    (kova.directory / "x").mkdir()
+    kova.source("x/evil.keel", "package x.evil\nimport std.internal.rt\n")
+    source = kova.source("consumer.keel", "import x.evil\nfn main() -> i64 { return 0 }\n")
+    [diagnostic] = kova.diagnostics(source)
+    assert diagnostic["code"] == "E0925"
+    assert "cannot import internal module `std.internal.rt`" in diagnostic["message"]
+
+
 def test_transitively_loaded_internal_symbol(kova):
     source = kova.source("consumer.keel", """import std.task
 fn main() -> i64 { return if is_cancelled() { 1 } else { 0 } }
