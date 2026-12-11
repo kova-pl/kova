@@ -4,6 +4,10 @@ import std.bytes.{Bytes}
 import std.encoding.{ByteString}
 import std.fs.{OsFs}
 import std.process.{env_get}
+import std.collections.{HashSet, Vec}
+import stage1.llvm_kir_parse.{lkp_parse_kir, lkp_free_module}
+import stage1.pir.lkp_to_pir.{lkp_pir_verify, PirVerification}
+import stage1.pir.pir_verify_scc.{PirEffectContract}
 import stage1.pir.pir_model.{
     PirModule, PirPools, PirPod, PirInst, PirOperand, PirSpan8, PirEdge, PirScope, PirFile, PirDigest, PirError,
     PIR_NONE, PIR_SYMBOL, PIR_TYPE, PIR_LITERAL, PIR_VALUE, pir_empty_digest, pir_digest_eq,
@@ -16,7 +20,18 @@ import stage1.pir.pir_hash.{pir_body_blake3}
 import stage1.pir.pir_printer.{pir_print}
 import stage1.pir.kpir_codec.{kpir_encode, kpir_decode}
 
-const EFFECTS: u64 = 0x0102030405060708
+const EFFECTS: u64 = 0x0102030405060709
+
+fn verify_fixture(module: PirModule) -> Result[void, PirError] {
+    let parsed = lkp_parse_kir("KIR 2\n") catch { return Err(PirError.InvalidRecord) }
+    defer lkp_free_module(parsed)
+    let views = HashSet[String].create()
+    let contracts = Vec[PirEffectContract].new()
+    defer { views.destroy(); contracts.destroy() }
+    contracts.push(PirEffectContract { symbol: "demo.entry", roots: EFFECTS })
+    let result = try lkp_pir_verify(parsed, module, views, Some(contracts))
+    return match result { PirVerification.Published => Ok(void), _ => Err(PirError.InvalidRecord), }
+}
 
 fn add_content(pools: PirPools, kind: u32, ty: u32, value: String) -> Result[void, PirError] {
     let start = pools.content.len()
@@ -122,8 +137,8 @@ fn fixture(shifted: bool) -> Result[PirModule, PirError] {
         module.destroy()
         return Err(error)
     }
-    // This synthetic fixture exercises the wire format independently of lowering.
-    module.mark_publishable() catch error {
+    // The synthetic wire-format fixture must pass the publication verifier.
+    verify_fixture(module) catch error {
         module.destroy()
         return Err(error)
     }
@@ -199,7 +214,7 @@ fn kpir_roundtrip_and_disassembly() -> Result[void, PirError] {
         "  return 0x00:\"u8\" ; span=0 scope=0\n" +
         "  edge bb0 -> bb1\n" +
         "end\n" +
-        "fn @\"demo.entry\":\"(fnptr)->Pair\" effects=0x102030405060708 decl_span=0 scope=1\n" +
+        "fn @\"demo.entry\":\"(fnptr)->Pair\" effects=0x102030405060709 decl_span=0 scope=1\n" +
         "  span 0 \"demo.kova\":10:1\n" +
         "  span 1 \"demo.kova\":12:5\n" +
         "  scope 0 parent=- span=0\n" +
@@ -261,14 +276,12 @@ fn malformed_extra_operands_are_rejected() -> Result[void, PirError] {
     let pools = module.pools()
     let mut words = pools.extra_u32_pool
     words.index_set(0, 6) // A literal cannot be a callee.
-    try module.mark_publishable()
     assert(kpir_encode(module).is_err())
     words.index_set(0, 5)
     let mut insts = pools.insts
     let mut switch = insts.index_get(8)
     switch.op1 = 3 // A case requires both a literal and a block.
     insts.index_set(8, switch)
-    try module.mark_publishable()
     assert(kpir_encode(module).is_err())
     return Ok(void)
 }
@@ -277,7 +290,7 @@ fn malformed_extra_operands_are_rejected() -> Result[void, PirError] {
 fn empty_module_roundtrips() -> Result[void, PirError] {
     let module = try PirModule.create()
     defer module.destroy()
-    try module.mark_publishable()
+    try verify_fixture(module)
     let data = try kpir_encode(module)
     defer data.destroy()
     let loaded = try kpir_decode(data)

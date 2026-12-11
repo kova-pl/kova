@@ -181,7 +181,7 @@ class KpirBinaryProtocol(unittest.TestCase):
         self.assertEqual(len(pod_data), 2 * 88)
         pods = tuple(POD.iter_unpack(pod_data))
         self.assertEqual(pods[0][:-1], (5, 3, 0, 4, 0, 1, 0, 1, 0, 1, 0, 0, 0))
-        self.assertEqual(pods[1][:-1], (4, 0, 4, 10, 1, 2, 1, 3, 1, 2, 0, 1, 0x0102030405060708))
+        self.assertEqual(pods[1][:-1], (4, 0, 4, 10, 1, 2, 1, 3, 1, 2, 0, 1, 0x0102030405060709))
         # Bytes 44..48 are the actual scope id, including all of its zero high bytes.
         self.assertEqual(pod_data[44:48], b"\0" * 4)
         self.assertEqual(pod_data[88 + 44:88 + 48], b"\1\0\0\0")
