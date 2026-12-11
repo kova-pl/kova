@@ -21,7 +21,7 @@ class RuntimeLayoutTests(unittest.TestCase):
     def test_consolidated_trees_exist(self):
         for relative in (
             "runtime/arch.kova",
-            "runtime/mem.kova",
+            "runtime/native/rt_mem_arena.c",
             "runtime/native/keel_rt.c",
             "runtime/native/obs_windows/transport.inc",
             "compiler/backend/llvm/bridge/llvm_bridge.cpp",
@@ -30,13 +30,15 @@ class RuntimeLayoutTests(unittest.TestCase):
         ):
             self.assertTrue((ROOT / relative).is_file(), relative)
 
+        self.assertTrue((ROOT / "tests/models/rt_mem.kova").is_file())
+
     def test_loader_prefers_runtime_and_falls_back_to_rt(self):
         source = LOADER.read_text(encoding="utf-8")
         helper = source.split("fn resolve_logical_runtime_import", 1)[1].split(
             "\n}\n", 1
         )[0]
-        runtime = helper.index('path_join(path_join(source, "runtime"), logical')
-        legacy = helper.index('path_join(path_join(source, "rt"), logical')
+        runtime = helper.index('host_path_join(host_path_join(source, "runtime"), logical')
+        legacy = helper.index('host_path_join(host_path_join(source, "rt"), logical')
         self.assertLess(runtime, legacy)
         resolution = source.split("fn resolve_module_import", 1)[1]
         self.assertIn('let extensions = [".kova", ".bmeta"]', resolution)
@@ -52,13 +54,13 @@ class RuntimeLayoutTests(unittest.TestCase):
         self.assertIn('let header = "keel/runtime/rt_types.h"', lookup)
         installed, checkout = lookup.split("let source = host_source_root()", 1)
         self.assertIn("let installed = host_installed_root()", installed)
-        self.assertIn('let include = path_join(installed, "include")', installed)
-        self.assertIn("if hpb_is_file(path_join(include, header)) { return include }", installed)
-        self.assertIn('let include = path_join(source, "runtime/abi/include")', checkout)
-        source_check = checkout.index("if hpb_is_file(path_join(include, header)) { return include }")
-        legacy_path = checkout.index('let legacy = path_join(source, "include")')
+        self.assertIn('let include = host_path_join(installed, "include")', installed)
+        self.assertIn("if hpb_is_file(host_path_join(include, header)) { return include }", installed)
+        self.assertIn('let include = host_path_join(source, "runtime/abi/include")', checkout)
+        source_check = checkout.index("if hpb_is_file(host_path_join(include, header)) { return include }")
+        legacy_path = checkout.index('let legacy = host_path_join(source, "include")')
         self.assertLess(source_check, legacy_path)
-        self.assertIn('if hpb_is_file(path_join(legacy, header)) { legacy } else { "" }', checkout)
+        self.assertIn('if hpb_is_file(host_path_join(legacy, header)) { legacy } else { "" }', checkout)
 
     def test_build_ci_and_loc_guard_reference_new_paths(self):
         cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
