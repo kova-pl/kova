@@ -34,6 +34,8 @@ def main():
     # The bootstrap compiler only uses the core memory managers. Its loader
     # cannot resolve the bundled core.obs modules behind the lease re-export.
     compatible = compatible.replace("import foreign_lease\n", "")
+    # The endian value types use layout witness derives introduced after the seed.
+    compatible = compatible.replace("import endian\n", "")
     compatible = compatible.replace("import core.atomic.", "import rt.atomic.")
     if args.destination.exists():
         shutil.rmtree(args.destination)
@@ -48,16 +50,6 @@ def main():
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(path, destination)
     (args.destination / "std" / mem).write_text(compatible, encoding="utf-8")
-
-    # The seed predates layout witness derives. The endian wrappers are not used
-    # by the compiler; the current frontend checks their full declarations.
-    endian = args.destination / "std" / "mem" / "endian.kova"
-    endian.write_text(
-        endian.read_text(encoding="utf-8").replace(
-            "@derive(BitwiseCopy, AnyBitPattern, NoPadding)\n", ""
-        ),
-        encoding="utf-8",
-    )
 
     link_source(args.source / "core", args.destination / "core")
     # The seed and the prebuilt Stage-0 authorize atomic intrinsics in rt.atomic.
