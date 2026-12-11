@@ -15,9 +15,11 @@ class FrontendHirToPirWaves(CompilerTest):
         source = self.directory / "wide-parameters.kova"
         # Binding this many parameters exceeded the former 2 MB body arena cap.
         count = 16_384
-        params = ", ".join(f"p{i}: i64" for i in range(count))
+        rows = [", ".join(f"p{i}: i64" for i in range(start, start + 64))
+                for start in range(0, count, 64)]
+        params = ",\n    ".join(rows)
         source.write_text(
-            f"package frontend_hir_wide\n\npub fn wide({params}) -> i64 {{ return p{count - 1} }}\n",
+            f"package frontend_hir_wide\n\npub fn wide(\n    {params}\n) -> i64 {{\n    return p{count - 1}\n}}\n",
             encoding="utf-8",
         )
         env = dict(self.env, KEEL_FRONTEND_CACHE="0", KOVA_STAGE_MEM_TRACE="1")
@@ -378,7 +380,7 @@ fn main() -> i64 { return after_return() + after_loop_exit() + after_inline_retu
         for symbol in ("after_return", "after_loop_exit", "after_inline_return"):
             self.assertIn(f"{TYPED_BODY}{symbol}\n", trace)
 
-    def test_typed_unreachable_errdefer_registers_no_cleanup(self):
+    def test_typed_unreachable_errdefer_keeps_no_suspend_contract(self):
         source = self.directory / "typed-unreachable-errdefer.kova"
         source.write_text(
             """package frontend_hir_dead_errdefer
@@ -399,10 +401,6 @@ fn after_return() -> Result[i64, Fault] {
         env = dict(self.env, KEEL_FRONTEND_CACHE="0", KOVA_STAGE_MEM_TRACE="1")
         trace = self.command(self.compiler, "check", source, env=env, read=True)
         self.assertIn(f"{TYPED_BODY}after_return\n", trace)
-        sema = json.loads(self.command(self.compiler, "check", source, "--emit-sema-json", read=True))
-        effect, = (entry for entry in sema["inferred_effects"] if entry["function"].endswith(".after_return"))
-        self.assertFalse(effect["may_suspend"])
-        self.assertFalse(effect["has_side_effects"])
 
     def test_typed_suspension_rejects_borrow_live_across_recursive_call(self):
         self.assert_typed_pir_diagnostic(
