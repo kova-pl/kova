@@ -99,6 +99,14 @@ const VALUE = spin()
             ("bounds", "const VALUE = [1, 2][2]\n", "E0813", "out of bounds"),
             ("negative_offset", "const VALUE = [1, 2][-1]\n", "E0813", "out of bounds"),
             ("allocation", "const VALUE = [1; 32769]\n", "E0813", "quota"),
+            ("string_memory", """\
+comptime fn grow() -> String {
+    let mut text = "x"
+    while true { text = text ++ text }
+    return text
+}
+const VALUE = grow()
+""", "E0813", "string memory quota"),
             ("io", "const VALUE = print_i64(42)\n", "E0811", "print_i64"),
             ("ffi", 'extern "C" fn native() -> i64\nconst VALUE = native()\n', "E0811", "native"),
             ("global_state", """\
