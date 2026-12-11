@@ -179,12 +179,37 @@ fn test_capsule() -> void {
     assert_eq(unsafe { ptr_load[i64](address, 0) }, 5)
 }
 
+// Exercise the retained result-returning release API against the C8 claim
+// registry, including a duplicate injected outside the static move rules.
+fn test_capsule_release_once() -> void {
+    let address = __alloc_state(16)
+    assert(address != 0)
+    defer __free_state(address)
+    unsafe { ptr_store[i64](address, 0, 0) }
+    let slot = __alloc_state(sizeof[ExternalBufferCapsule]())
+    assert(slot != 0)
+    defer __free_state(slot)
+    let unique = import_test_buffer(address, false) catch { assert(false); return }
+    let pointer = unsafe { ptr.from_addr[*mut ExternalBufferCapsule](builtin.lossy_to[usize](slot)) }
+    unsafe { *pointer = move unique }
+    let owner = unsafe { *pointer }
+    let duplicate = unsafe { *pointer }
+    assert(owner.release_once() catch { false })
+    assert_eq(unsafe { ptr_load[i64](address, 0) }, 1)
+    match duplicate.release_once() {
+        Err(.CapsuleAlreadyReleased) => {},
+        _ => assert(false),
+    }
+    assert_eq(unsafe { ptr_load[i64](address, 0) }, 1)
+}
+
 fn main() -> i64 {
     test_late_dma(4096, IoErr.Canceled)
     test_late_dma(131089, IoErr.TimedOut)
     test_failed_submission()
     println("C8 DMA cancel and timeout reclaim passed")
     test_capsule()
+    test_capsule_release_once()
     println("C8 external buffer capsule release passed")
     return 0
 }
