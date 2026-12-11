@@ -327,6 +327,34 @@ fn dx_lower_match_common(
     return Ok(dst)
 }
 
+fn dx_lower_text_call(ctx: DxLowerCtx, symbol: String, inst: LkpInst) -> Result[DxSlot, String] {
+    let args = inst.operands
+    let input = try dx_lower_expr(ctx, args.index_get(1).index)
+    let output = try dx_temp_slot(ctx.module, ctx.frame, inst.type_id)
+    let abi = ctx.frame.abi
+    dx_require_extern(ctx.frame, symbol)
+    if symbol == "keel_str_value_slice_bytes" {
+        let start = try dx_lower_expr(ctx, args.index_get(2).index)
+        let end = try dx_lower_expr(ctx, args.index_get(3).index)
+        dx_load_gpr_cached(ctx.module, ctx.enc, ctx.cache, start, dx_abi_arg_gpr(abi, 2))
+        dx_load_gpr_cached(ctx.module, ctx.enc, ctx.cache, end, dx_abi_arg_gpr(abi, 3))
+        dx_cache_invalidate_all(ctx.cache)
+        x64_lea_mem(ctx.enc, dx_abi_arg_gpr(abi, 0), RBP, output.rbp_off)
+        x64_lea_mem(ctx.enc, dx_abi_arg_gpr(abi, 1), RBP, input.rbp_off)
+        x64_call_symbol(ctx.enc, symbol)
+        return Ok(output)
+    }
+    if symbol == "keel_str_value_byte_at" {
+        let index = try dx_lower_expr(ctx, args.index_get(2).index)
+        dx_load_gpr_cached(ctx.module, ctx.enc, ctx.cache, index, dx_abi_arg_gpr(abi, 1))
+    }
+    dx_cache_invalidate_all(ctx.cache)
+    x64_lea_mem(ctx.enc, dx_abi_arg_gpr(abi, 0), RBP, input.rbp_off)
+    x64_call_symbol(ctx.enc, symbol)
+    dx_store_gpr_cached(ctx.module, ctx.enc, ctx.cache, output, RAX)
+    return Ok(output)
+}
+
 fn dx_lower_runtime_call(ctx: DxLowerCtx, name: String, inst: LkpInst) -> Result[DxSlot, String] {
     if name == "__keel_likely" || name == "__keel_unlikely" {
         return dx_lower_expr(ctx, inst.operands.index_get(1).index)
@@ -547,6 +575,9 @@ fn dx_lower_expr(ctx: DxLowerCtx, expr_id: i64) -> Result[DxSlot, String] {
     }
     if op == "call" {
         let name = args.index_get(0).text
+        if name == "keel_str_byte_len" { return dx_lower_text_call(ctx, "keel_str_value_byte_len", inst) }
+        if name == "keel_str_byte_at" { return dx_lower_text_call(ctx, "keel_str_value_byte_at", inst) }
+        if name == "keel_str_slice_cstr" { return dx_lower_text_call(ctx, "keel_str_value_slice_bytes", inst) }
         let Some(fn_idx) = ctx.fn_by_name.get(name) else {
             return dx_lower_runtime_call(ctx, name, inst)
         }

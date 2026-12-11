@@ -294,6 +294,14 @@ KEEL_WASM_ABI void keel_str_value_evacuate(keel_str_t* out, const keel_str_t* s)
     *out = keel_str_evacuate(*s, keel_mem_scoped_arena());
 }
 
+KEEL_WASM_ABI int64_t keel_str_value_byte_len(const keel_str_t* s) {
+    return (int64_t)text_length(s);
+}
+
+KEEL_WASM_ABI int64_t keel_str_value_byte_at(const keel_str_t* s, int64_t index) {
+    return keel_str_byte_at_known((const char*)keel_str_data(s), keel_str_value_byte_len(s), index);
+}
+
 KEEL_WASM_ABI void keel_str_value_slice_bytes(keel_str_t* out, const keel_str_t* s, int64_t start, int64_t end) {
     size_t len = text_length(s);
     if (start < 0 || end <= start || (uint64_t)start >= len) {

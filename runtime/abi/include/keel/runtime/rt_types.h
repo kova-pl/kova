@@ -72,6 +72,8 @@ void keel_copy_bytes(void* dst, const void* src, size_t len);
 void keel_str_value_concat(keel_str_t* out, const keel_str_t* a, const keel_str_t* b);
 void keel_str_value_copy(keel_str_t* out, const uint8_t* data, size_t len, uint32_t require_backing);
 void keel_str_value_evacuate(keel_str_t* out, const keel_str_t* s);
+int64_t keel_str_value_byte_len(const keel_str_t* s);
+int64_t keel_str_value_byte_at(const keel_str_t* s, int64_t index);
 void keel_str_value_slice_bytes(keel_str_t* out, const keel_str_t* s, int64_t start, int64_t end);
 bool keel_str_value_eq(const keel_str_t* a, const keel_str_t* b);
 /* Borrow a C result for the lifetime promised by its FFI function. A null
