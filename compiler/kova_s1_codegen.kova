@@ -84,11 +84,29 @@ fn stage1_verify_lowering(opts: CliOptions, testing: bool) -> bool {
 }
 
 fn stage1_verify_emitted_kir(st: CompilerState, kir: String, input: String, verify_lowering: bool) -> bool {
+    defer stage_mem_mark(st.trace_memory, "stage1_verify_emitted_kir")
     if verify_lowering {
         return kir_verify_report_stage(st, kir, input, KIR_VERIFY_CLOSURES) &&
             kir_verify_report_stage(st, kir, input, KIR_VERIFY_CLEANUP)
     }
     return kir_verify_report(st, kir, input)
+}
+
+struct CheckVerification {
+    lines: Vec[String],
+    pir_facts: PirCheckContext,
+    verify_lowering: bool,
+    trace_memory: bool,
+}
+
+fn stage1_verify_check_lines(st: CompilerState, live: Vec[String], input: String,
+                             verify_lowering: bool) -> bool {
+    defer stage_mem_mark(st.trace_memory, "stage1_verify_emitted_kir")
+    if verify_lowering {
+        return kir_verify_diagnostic(st, kir_verify_lines(live, input, KIR_VERIFY_CLOSURES, st.trace_memory), KIR_VERIFY_CLOSURES) &&
+            kir_verify_diagnostic(st, kir_verify_lines(live, input, KIR_VERIFY_CLEANUP, st.trace_memory), KIR_VERIFY_CLEANUP)
+    }
+    return kir_verify_diagnostic(st, kir_verify_lines(live, input, KIR_VERIFY_FINAL, st.trace_memory), KIR_VERIFY_FINAL)
 }
 
 fn stage1_compile_check(st: CompilerState, starts: i64, input: String, opts: CliOptions, timings: i64,
@@ -102,17 +120,20 @@ fn stage1_compile_check(st: CompilerState, starts: i64, input: String, opts: Cli
         Some(KirCheckOutput { header: header, body: body, retain: retain }))
     if status == "" || !retain { return status }
     let live = Vec[String].new()
-    defer live.destroy()
     kir_reachable_lines(header, body, live)
-    if verify_lowering {
-        if !kir_verify_diagnostic(st, kir_verify_lines(live, input, KIR_VERIFY_CLOSURES), KIR_VERIFY_CLOSURES) ||
-            !kir_verify_diagnostic(st, kir_verify_lines(live, input, KIR_VERIFY_CLEANUP), KIR_VERIFY_CLEANUP) { return "" }
-    } else if !kir_verify_diagnostic(st, kir_verify_lines(live, input, KIR_VERIFY_FINAL), KIR_VERIFY_FINAL) {
-        return ""
+    stage_mem_mark(st.trace_memory, "kir_reachable_lines")
+    if let Some(plans) = opts.check_verification {
+        plans.push(CheckVerification {
+            lines: live, pir_facts: stage1_pir_check_context(st),
+            verify_lowering: verify_lowering, trace_memory: st.trace_memory,
+        })
+        return status
     }
+    defer live.destroy()
+    if !stage1_verify_check_lines(st, live, input, verify_lowering) { return "" }
     if opts.analysis_path != "" {
         if !emit_analysis_lines(st, live, opts.analysis_path, opts.analysis_filter, stage1_version(), None) { return "" }
-    } else if !kir_verify_effects(st, "", Some(live), input) { return "" }
+    } else if !kir_verify_effects(st, "", Some(live), input, None) { return "" }
     return status
 }
 
@@ -150,16 +171,35 @@ fn stage1_check_target(input: String, project: i64, opts: CliOptions, timings: i
         defer diag_buf.destroy()
         let loaded_buf = Bytes.owned_with_capacity(0) catch { return ("failed", false) }
         defer loaded_buf.destroy()
-        let frontend_arena = ArenaMgr.create(9223372036854775807)
-        let (ok, has_diag) = with (mem: frontend_arena) {
-            let kir = compile_input(input, project, false, check_options, timings, 0, 0, !opts.json_diagnostics, None)
-            let diag = if opts.json_diagnostics { capture.get(0) ?? "null" } else { "" }
-            let copied_diag = if opts.json_diagnostics { diag_buf.append_str(diag).is_ok() } else { false }
-            host_snapshot_loaded_sources_into(project, loaded_buf)
-            (kir != "", copied_diag)
+        let verification_arena = ArenaMgr.create(9223372036854775807)
+        let (ok, has_diag) = with (mem: verification_arena) {
+            let frontend_arena = ArenaMgr.create(9223372036854775807)
+            let plans = Vec[CheckVerification].with_capacity(1)
+            if !opts.json_diagnostics { check_options.check_verification = Some(plans) }
+            let (compiled, has_diag) = with (mem: frontend_arena) {
+                let kir = compile_input(input, project, false, check_options, timings, 0, 0, !opts.json_diagnostics, None)
+                // Keep only reachable forms and the source facts the verifier
+                // needs, so the frontend arena can retire before verification.
+                if let Some(plan) = plans.pop() { plans.push(frontend_arena.evacuate(plan)) }
+                let diag = if opts.json_diagnostics { capture.get(0) ?? "null" } else { "" }
+                let copied_diag = if opts.json_diagnostics { diag_buf.append_str(diag).is_ok() } else { false }
+                host_snapshot_loaded_sources_into(project, loaded_buf)
+                (kir != "", copied_diag)
+            }
+            host_reset_loaded_sources(project)
+            frontend_arena.destroy()
+            let mut ok = compiled
+            if let Some(plan) = plans.get(0) {
+                let mut verifier = st_new(false)
+                verifier.check_diagnostics = Some(diagnosed)
+                verifier.trace_memory = plan.trace_memory
+                stage_mem_mark(plan.trace_memory, "frontend_released")
+                ok = ok && stage1_verify_check_lines(verifier, plan.lines, input, plan.verify_lowering) &&
+                    kir_verify_effects(verifier, "", Some(plan.lines), input, Some(plan.pir_facts))
+            }
+            (ok, has_diag)
         }
-        host_reset_loaded_sources(project)
-        frontend_arena.destroy()
+        verification_arena.destroy()
         stage1_restore_loaded_sources(project, loaded_buf)
         if opts.json_diagnostics {
             let diagnostic = if has_diag { (diag_buf.to_str() catch { "null" }) + "" } else { "null" }
@@ -185,6 +225,13 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
                  cache_open: i64, patch_diagnostics: i64, check_result_only: bool,
                  todos: Option[Vec[TestTodoCase]]) -> String {
     let mut st: CompilerState = st_new_with_todos(testing, todos)
+    if opts.check_without_kir && opts.analysis_path == "" {
+        // The check verifier needs source anchors, while CGU body hashes are
+        // consumed by the frontend cache and code generator.
+        st.emit_cgu_sources = false
+    }
+    st.trace_memory = (unsafe { keel_env_get("KOVA_STAGE_MEM_TRACE") }) == "1"
+    stage_mem_mark(st.trace_memory, "frontend_start")
     st.std_sdk = host_std_sdk_open(opts.std_sdk)
     if st.std_sdk.is_some() { st.std_sdk_entries = Some(Vec[HpbStdSdkEntry].new()) }
     defer { if let Some(entries) = st.std_sdk_entries { entries.destroy() } }
@@ -206,10 +253,13 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
     if opts.json_diagnostics || patching { write_state_cell(st.json_diagnostics, 1) }
     if opts.dump_ast { write_state_cell(st.syntax_dump, 1) }
     let mut kir: String = ""
-    if load_program(st, in_path, starts, project) {
+    let loaded = load_program(st, in_path, starts, project)
+    stage_mem_mark(st.trace_memory, "load_program")
+    if loaded {
         if timings != 0 { timing_mark(opts.build_timings, timings, 2) }
         if opts.syntax_only || opts.dump_ast {
             parse_program_syntax(st, starts, opts.dump_ast)
+            stage_mem_mark(st.trace_memory, "parse_program_syntax")
         }
         if error_count(st) == 0 {
             if opts.syntax_only { kir = "syntax checked" }

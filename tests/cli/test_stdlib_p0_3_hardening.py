@@ -9,11 +9,11 @@ from test_diag_agent_format import Compiler
 
 
 TOKENS = [
-    ("ExternalBufferCapsule", "std.bytes.verified_frame",
+    ("ExternalBufferCapsule", "std.sys.verified_frame",
      "ExternalBufferCapsule.import_immutable(1, 64, false) catch { return 1 }"),
-    ("PageLease", "std.bytes.shared_bridge",
+    ("PageLease", "std.sys.mmap",
      "PageLease.map_readonly_checked(1, 4096, 4096, false) catch { return 1 }"),
-    ("SuspendFrameCancelLedger", "std.bytes.shared_bridge",
+    ("SuspendFrameCancelLedger", "std.sys.mmap",
      "SuspendFrameCancelLedger.new(1, true)"),
 ]
 

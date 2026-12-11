@@ -20,11 +20,12 @@ fn kir_may_suspend(text: String) -> bool {
 
 fn kir_verify_suspend_borrows(st: CompilerState, text: String, fallback: String) -> bool {
     if !kir_may_suspend(text) { return true }
-    return kir_verify_effects(st, text, None, fallback)
+    return kir_verify_effects(st, text, None, fallback, None)
 }
 
-fn kir_verify_effects(st: CompilerState, text: String, forms: Option[Vec[String]], fallback: String) -> bool {
-    let pir = stage1_open_pir_source(st, text, forms, fallback) catch error {
+fn kir_verify_effects(st: CompilerState, text: String, forms: Option[Vec[String]], fallback: String,
+                      facts: Option[PirCheckContext]) -> bool {
+    let pir = stage1_open_pir(st, text, forms, fallback, facts) catch error {
         if error_count(st) == 0 { report_error(st, "E0916", fallback, 1, 1, error) }
         return false
     }
@@ -61,18 +62,45 @@ fn stage1_pir_contracts(st: CompilerState) -> Vec[PirEffectContract] {
     return contracts
 }
 
-fn stage1_verify_pir_source(st: CompilerState, source: LkpBodySource, pir: PirModule, fallback: String) -> Result[void, String] {
-    try lkp_pir_lower_source(source, pir, fallback)
-    let kir = source.declarations()
-    let views = HashSet[String].create()
-    let contracts = stage1_pir_contracts(st)
-    defer { views.destroy(); contracts.destroy() }
+struct PirCheckSource {
+    display: String,
+    kir_path: String,
+}
+
+struct PirCheckContext {
+    views: Vec[String],
+    sources: Vec[PirCheckSource],
+    contracts: Vec[PirEffectContract],
+}
+
+fn stage1_pir_check_context(st: CompilerState) -> PirCheckContext {
+    let views = Vec[String].new()
     let begin = first_aggregate_type()
     for slot in 0..ivec_len(aggregate_table(st)) {
         let ty = begin + slot
-        if is_view_struct(st, ty) { let _view = views.insert(aggregate_name(st, ty)) }
+        if is_view_struct(st, ty) { views.push(aggregate_name(st, ty)) }
     }
-    let verification = try lkp_pir_verify_source(source, pir, views, contracts)
+    let sources = Vec[PirCheckSource].new()
+    for mapping in st.kir_source_paths {
+        sources.push(PirCheckSource { display: mapping.key, kir_path: mapping.value })
+    }
+    return PirCheckContext { views: views, sources: sources, contracts: stage1_pir_contracts(st) }
+}
+
+fn stage1_verify_pir_source(st: CompilerState, source: LkpBodySource, pir: PirModule, fallback: String,
+                             facts: Option[PirCheckContext]) -> Result[void, String] {
+    let inputs = facts ?? stage1_pir_check_context(st)
+    defer {
+        if facts.is_none() { inputs.views.destroy(); inputs.sources.destroy(); inputs.contracts.destroy() }
+    }
+    stage_mem_mark(st.trace_memory, "kir_verify_borrow_parse_scratch")
+    defer stage_mem_mark(st.trace_memory, "kir_verify_borrow_walk_scratch")
+    try lkp_pir_lower_source(source, pir, fallback)
+    let kir = source.declarations()
+    let views = HashSet[String].create()
+    defer views.destroy()
+    for name in inputs.views { let _view = views.insert(name) }
+    let verification = try lkp_pir_verify_source(source, pir, views, inputs.contracts)
     match verification {
         PirVerification.Effect(issue) => {
             let code = pir_effect_diagnostic(issue.effects)
@@ -88,8 +116,8 @@ fn stage1_verify_pir_source(st: CompilerState, source: LkpBodySource, pir: PirMo
         PirVerification.Borrow(issue) => {
             let loc = issue.location
             let mut file = kir.files.get(loc.file_id) ?? fallback
-            for mapping in st.kir_source_paths {
-                if mapping.value == file { file = mapping.key; break }
+            for mapping in inputs.sources {
+                if mapping.kir_path == file { file = mapping.display; break }
             }
             report_error(st, "E0912", file, loc.line, loc.column,
                 "short-lived borrow or Arena view is live across a suspension point in " + issue.symbol)
@@ -100,9 +128,14 @@ fn stage1_verify_pir_source(st: CompilerState, source: LkpBodySource, pir: PirMo
 }
 
 fn stage1_open_pir_source(st: CompilerState, text: String, forms: Option[Vec[String]], fallback: String) -> Result[PirModule, String] {
+    return stage1_open_pir(st, text, forms, fallback, None)
+}
+
+fn stage1_open_pir(st: CompilerState, text: String, forms: Option[Vec[String]], fallback: String,
+                   facts: Option[PirCheckContext]) -> Result[PirModule, String] {
     return lkp_with_body_source[PirModule](text, forms, |source: LkpBodySource| -> Result[PirModule, String] {
         let pir = PirModule.create_in_arena() catch { return Err("PIR module allocation failed") }
-        stage1_verify_pir_source(st, source, pir, fallback) catch error {
+        stage1_verify_pir_source(st, source, pir, fallback, facts) catch error {
             pir.destroy()
             return Err(error)
         }

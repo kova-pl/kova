@@ -1,0 +1,358 @@
+package kova_stage1
+
+import runtime_abi
+import state
+import kinds
+import lexer
+import templates
+import std.collections.{Vec}
+
+// Recipe syntax is fixed. Substitutions carry tokens, source ranges, or
+// concrete type IDs, so specialization never has to spell or re-resolve a type.
+struct DerivePiece {
+    kind: i64,
+    text: String,
+    first: i64,
+    end: i64,
+}
+
+enum DeriveArg {
+    Name(String),
+    Method(String, i64),
+    Number(i64),
+    Text(String),
+    Type(i64),
+    Copy(i64, i64),
+    Code(Vec[DerivePiece]),
+}
+
+fn derive_piece(out: Vec[DerivePiece], kind: i64, text: String, first: i64, end: i64) {
+    out.push(DerivePiece { kind: kind, text: text, first: first, end: end })
+}
+
+fn derive_append(out: Vec[DerivePiece], arg: DeriveArg) {
+    match arg {
+        .Name(name) => { derive_piece(out, TOK_IDENT, name, 0, 0) },
+        .Method(name, trait_ty) => { derive_piece(out, TOK_IDENT, name, -2 - trait_ty, 0) },
+        .Number(value) => { derive_piece(out, TOK_INT, i64_text(value), 0, 0) },
+        .Text(text) => {
+            let quoted = kir_quote(text)
+            derive_piece(out, TOK_STR, str_slice(quoted, 1, str_len(quoted) - 1), 0, 0)
+        },
+        .Type(ty) => { derive_piece(out, TOK_DERIVE_TYPE, "", ty, 0) },
+        .Copy(first, end) => { derive_piece(out, -2, "", first, end) },
+        .Code(parts) => {
+            for i in 0..parts.len() { out.push(parts.index_get(i)) }
+        },
+    }
+}
+
+fn derive_emit(out: Vec[DerivePiece], syntax: String, args: []DeriveArg) {
+    let mut first = 0
+    let mut slot = 0
+    let len = str_len(syntax)
+    for i in 0..len {
+        if scan_at(syntax, len, i) == 64 {
+            if first < i { derive_piece(out, -1, str_slice(syntax, first, i), 0, 0) }
+            derive_append(out, args[slot])
+            slot += 1
+            first = i + 1
+        }
+    }
+    if first < len { derive_piece(out, -1, str_slice(syntax, first, len), 0, 0) }
+}
+
+fn derive_expr(syntax: String, args: []DeriveArg) -> Vec[DerivePiece] {
+    let out = Vec[DerivePiece].create()
+    derive_emit(out, syntax, args)
+    return out
+}
+
+fn derive_interpolation(out: Vec[DerivePiece], value: DeriveArg, spec: String) {
+    derive_piece(out, TOK_TEMPLATE_START, "f", 0, 0)
+    derive_piece(out, TOK_TEMPLATE_TEXT, "", 0, 0)
+    derive_piece(out, TOK_TEMPLATE_HOLE, "", 0, 0)
+    derive_append(out, value)
+    derive_piece(out, TOK_TEMPLATE_HOLE_END, spec, 0, 0)
+    derive_piece(out, TOK_TEMPLATE_TEXT, "", 0, 0)
+    derive_piece(out, TOK_TEMPLATE_END, "", 0, 0)
+}
+
+fn lower_derive_tokens(st: CompilerState, code: Vec[DerivePiece], file: String) {
+    let mut line = 1
+    for i in 0..code.len() {
+        let part = code.index_get(i)
+        if part.kind == -1 {
+            let len = str_len(part.text)
+            let mut start = 0
+            while start < len {
+                if scan_at(part.text, len, start) == 10 {
+                    line += 1
+                    start += 1
+                } else {
+                    start = lex_token(st, part.text, len, start, file, line, 1)
+                }
+            }
+        } else if part.kind == -2 {
+            for pos in part.first..part.end {
+                if pos > part.first { line += token_line(st, pos) - token_line(st, pos - 1) }
+                push_tok(st, ivec_get(st.tok_kinds, pos), token_text(st, pos), file, line, 1, 0)
+            }
+        } else {
+            let text = if part.kind == TOK_DERIVE_TYPE { type_name(st, part.first) } else { part.text }
+            push_tok(st, part.kind, text, file, line, 1, part.first)
+        }
+    }
+    push_tok(st, TOK_EOF, "", file, line, 1, 0)
+}
+
+fn parse_derived_type(st: CompilerState) -> i64 {
+    let ty = ivec_get(st.tok_offsets, cur_pos(st))
+    advance(st)
+    return ty
+}
+
+// A member requirement is checked after substitution. Explicit bounds on
+// the declaration still use the ordinary trait-bound machinery.
+fn derive_supports(st: CompilerState, ty: i64, recipe: String, method: String, result: i64) -> bool {
+    if ty == 3 || template_accepts(ty, "") { return true }
+    let ty = if recipe == "Debug" || recipe == "Display" { pointee_type(st, ty) } else { ty }
+    let kind = aggregate_kind(st, ty)
+    if kind == AGG_OPTION || kind == AGG_RESULT {
+        return derive_supports(st, type_component(st, ty, 0), recipe, method, result) &&
+            (kind == AGG_OPTION || derive_supports(st, type_component(st, ty, 1), recipe, method, result))
+    }
+    if kind >= AGG_STRUCT && kind <= AGG_ENUM {
+        let pos = ivec_get(aggregate_entry(st, ty), 0)
+        if has_derive_recipe(st, pos - 1, recipe) { return true }
+        if lookup_function_template(st, impl_template_name(package_declaration_name(st, pos), method)) != 0 {
+            return true
+        }
+    }
+    let id = lookup_fn(st, method_name(st, ty, method))
+    let result = if recipe == "Clone" { ty } else { result }
+    if id >= 0 && has_receiver(st, id) && ivec_len(fn_param_types(st, id)) == 1 && fn_ret(st, id) == result {
+        return true
+    }
+    let trait_ty = lookup_trait(st, recipe)
+    return trait_ty >= 0 && lookup_member(st, trait_ty, method) >= 0 && implements_trait(st, trait_ty, ty)
+}
+
+fn derive_check_members(st: CompilerState, owner: i64, pos: i64, recipe: String, method: String, result: i64) -> bool {
+    let types = member_types(st, owner)
+    let names = member_names(st, owner)
+    let tagged = aggregate_kind(st, owner) == AGG_ENUM
+    for i in 0..ivec_len(types) {
+        let member = ivec_get(types, i)
+        let count = if tagged { ivec_len(member) } else { 1 }
+        for j in 0..count {
+            let ty = if tagged { ivec_get(member, j) } else { member }
+            let supported = if recipe == "Eq" { supports_value_equality(st, ty, ivec_new()) }
+                else { derive_supports(st, ty, recipe, method, result) }
+            if !supported {
+                report_error_at(st, pos, "E0724", diagnostic_type_name(st, owner) + " cannot derive " + recipe +
+                    ": member `" + svec_get(names, i) + "` has type " + diagnostic_type_name(st, ty) +
+                    " which does not satisfy " + recipe)
+                return false
+            }
+        }
+    }
+    return true
+}
+
+fn derive_payload_bindings(out: Vec[DerivePiece], payload: i64) {
+    let count = ivec_len(payload)
+    if count == 0 { return }
+    derive_emit(out, "(", [])
+    for i in 0..count {
+        if i > 0 { derive_emit(out, ",", []) }
+        derive_append(out, DeriveArg.Name(recipe_payload_name(i)))
+    }
+    derive_emit(out, ")", [])
+}
+
+fn derive_format_item(st: CompilerState, out: Vec[DerivePiece], ty: i64, value: DeriveArg,
+                      debug: bool, depth: i64) {
+    let kind = aggregate_kind(st, ty)
+    if kind == AGG_OPTION || kind == AGG_RESULT {
+        let local = DeriveArg.Name("__format_value" + i64_text(depth))
+        let tag = if kind == AGG_OPTION { "Some" } else { "Ok" }
+        derive_emit(out, "match @ { @(@) => {\n__format_buffer.push_str(@)\n",
+            [value, DeriveArg.Name(tag), local, DeriveArg.Text(tag + "(")])
+        derive_format_item(st, out, type_component(st, ty, 0), local, debug, depth + 1)
+        derive_emit(out, "__format_buffer.push_str(\")\")\n},\n", [])
+        if kind == AGG_OPTION {
+            derive_emit(out, "None => { __format_buffer.push_str(\"None\") },\n", [])
+        } else {
+            derive_emit(out, "Err(@) => {\n__format_buffer.push_str(\"Err(\")\n", [local])
+            derive_format_item(st, out, type_component(st, ty, 1), local, debug, depth + 1)
+            derive_emit(out, "__format_buffer.push_str(\")\")\n},\n", [])
+        }
+        derive_emit(out, "}\n", [])
+    } else if ty == 1 && !debug {
+        derive_emit(out, "__format_buffer.push_str(@)\n", [value])
+    } else if template_accepts(ty, "") {
+        derive_emit(out, "__format_buffer.push_str(", [])
+        derive_interpolation(out, value, if debug { "?" } else { "" })
+        derive_emit(out, ")\n", [])
+    } else if derive_supports(st, ty, if debug { "Debug" } else { "Display" },
+        if debug { "debug_str" } else { "to_string" }, 1) && ty != 3 {
+        let method = if debug { "debug_str" } else { "to_string" }
+        let trait_ty = lookup_trait(st, if debug { "Debug" } else { "Display" })
+        let target = if trait_ty >= 0 && implements_trait(st, trait_ty, pointee_type(st, ty)) { trait_ty } else { -1 }
+        derive_emit(out, "__format_buffer.push_str(@.@())\n", [value, DeriveArg.Method(method, target)])
+    } else {
+        derive_emit(out, "__format_buffer.push_str(@)\n", [DeriveArg.Text("<" + type_name(st, ty) + ">")])
+    }
+}
+
+fn derive_format(st: CompilerState, out: Vec[DerivePiece], ty: i64, pos: i64, debug: bool) {
+    let recipe = if debug { "Debug" } else { "Display" }
+    let method = if debug { "debug_str" } else { "to_string" }
+    let trait_ty = format_recipe_trait(st, pos, recipe, method)
+    if trait_ty < 0 { return }
+    let generic = aggregate_arguments(st, ty) != 0
+    if generic && !derive_check_members(st, ty, pos, recipe, method, 1) { return }
+    derive_emit(out, "impl @ for @ { pub fn @(self) -> String {\n" +
+        "let mut __format_buffer = Buf.create()\ndefer { __format_buffer.close() }\n",
+        [DeriveArg.Type(trait_ty), DeriveArg.Type(ty), DeriveArg.Name(method)])
+    let name = if generic { aggregate_base_name(st, ty) } else { aggregate_name(st, ty) }
+    let names = member_names(st, ty)
+    let types = member_types(st, ty)
+    if aggregate_kind(st, ty) == AGG_ENUM {
+        derive_emit(out, "match self {\n", [])
+        for i in 0..svec_len(names) {
+            let variant = svec_get(names, i)
+            let payload = ivec_get(types, i)
+            derive_emit(out, ".@", [DeriveArg.Name(variant)])
+            derive_payload_bindings(out, payload)
+            derive_emit(out, " => {\n__format_buffer.push_str(@)\n", [DeriveArg.Text(name + "." + variant)])
+            for j in 0..ivec_len(payload) {
+                let separator = if j == 0 { "(" } else { ", " }
+                derive_emit(out, "__format_buffer.push_str(@)\n", [DeriveArg.Text(separator)])
+                derive_format_item(st, out, ivec_get(payload, j), DeriveArg.Name(recipe_payload_name(j)), debug, 0)
+            }
+            if ivec_len(payload) > 0 { derive_emit(out, "__format_buffer.push_str(\")\")\n", []) }
+            derive_emit(out, "},\n", [])
+        }
+        derive_emit(out, "}\n", [])
+    } else {
+        derive_emit(out, "__format_buffer.push_str(@)\n", [DeriveArg.Text(name + " {")])
+        for i in 0..svec_len(names) {
+            let field = svec_get(names, i)
+            let separator = if i == 0 { " " } else { ", " }
+            derive_emit(out, "__format_buffer.push_str(@)\n", [DeriveArg.Text(separator + field + ": ")])
+            let value = derive_expr("self.@", [DeriveArg.Name(field)])
+            derive_format_item(st, out, ivec_get(types, i), DeriveArg.Code(value), debug, 0)
+            value.destroy()
+        }
+        derive_emit(out, "__format_buffer.push_str(\" }\")\n", [])
+    }
+    derive_emit(out, "return __format_buffer.finish()\n} }\n", [])
+}
+
+fn derive_clone_value(st: CompilerState, out: Vec[DerivePiece], ty: i64, value: DeriveArg, depth: i64) {
+    let kind = aggregate_kind(st, ty)
+    if kind == AGG_OPTION || kind == AGG_RESULT {
+        let local = DeriveArg.Name("__clone_value" + i64_text(depth))
+        let tag = DeriveArg.Name(if kind == AGG_OPTION { "Some" } else { "Ok" })
+        derive_emit(out, "match @ { @(@) => @(", [value, tag, local, tag])
+        derive_clone_value(st, out, type_component(st, ty, 0), local, depth + 1)
+        if kind == AGG_OPTION {
+            derive_emit(out, "), None => None }", [])
+        } else {
+            derive_emit(out, "), Err(@) => Err(", [local])
+            derive_clone_value(st, out, type_component(st, ty, 1), local, depth + 1)
+            derive_emit(out, ") }", [])
+        }
+    } else if ty == 3 || template_accepts(ty, "") {
+        derive_append(out, value)
+    } else {
+        derive_emit(out, "@.@()", [value, DeriveArg.Method("clone", -1)])
+    }
+}
+
+fn derive_hash_value(st: CompilerState, out: Vec[DerivePiece], ty: i64, value: DeriveArg, depth: i64) {
+    let kind = aggregate_kind(st, ty)
+    if kind == AGG_OPTION || kind == AGG_RESULT {
+        let local = DeriveArg.Name("__hash_value" + i64_text(depth))
+        let tag = DeriveArg.Name(if kind == AGG_OPTION { "Some" } else { "Ok" })
+        derive_emit(out, "match @ { @(@) => {\n__hash = (__hash ^ 1).wrapping_mul(1099511628211)\n",
+            [value, tag, local])
+        derive_hash_value(st, out, type_component(st, ty, 0), local, depth + 1)
+        if kind == AGG_OPTION {
+            derive_emit(out, "}, None => { __hash = __hash.wrapping_mul(1099511628211) } }\n", [])
+        } else {
+            derive_emit(out, "}, Err(@) => {\n__hash = __hash.wrapping_mul(1099511628211)\n", [local])
+            derive_hash_value(st, out, type_component(st, ty, 1), local, depth + 1)
+            derive_emit(out, "} }\n", [])
+        }
+    } else if ty == 1 || ty == 16 {
+        derive_emit(out, "{ let __text = ", [])
+        if ty == 1 { derive_append(out, value) }
+        else { derive_interpolation(out, value, "") }
+        derive_emit(out, "\n__hash = (__hash ^ __text.len()).wrapping_mul(1099511628211)\n" +
+            "for __i in 0..__text.len() { __hash = (__hash ^ builtin.to[i64](__text[__i])).wrapping_mul(1099511628211) } }\n", [])
+    } else if ty != 3 {
+        derive_emit(out, "__hash = (__hash ^ ", [])
+        if ty == 2 { derive_emit(out, "(if @ { 1 } else { 0 })", [value]) }
+        else if ty == 4 || ty == 15 {
+            derive_emit(out, "(if @ == 0.0 { 0 } else { builtin.bitcast[i64](builtin.to[f64](@)) })", [value, value])
+        } else if is_integer_type(ty) { derive_emit(out, "builtin.lossy_to[i64](@)", [value]) }
+        else { derive_emit(out, "@.@()", [value, DeriveArg.Method("hash", -1)]) }
+        derive_emit(out, ").wrapping_mul(1099511628211)\n", [])
+    }
+}
+
+fn derive_clone_or_hash(st: CompilerState, out: Vec[DerivePiece], ty: i64, clone: bool) {
+    let types = member_types(st, ty)
+    let names = member_names(st, ty)
+    let tagged = aggregate_kind(st, ty) == AGG_ENUM
+    if clone {
+        derive_emit(out, "pub fn clone(self) -> @ {\nreturn ", [DeriveArg.Type(ty)])
+    } else {
+        derive_emit(out, "pub fn hash(self) -> i64 {\nlet mut __hash: i64 = 1469598103934665603\n", [])
+    }
+    if tagged {
+        derive_emit(out, "match self {\n", [])
+        for i in 0..svec_len(names) {
+            let variant = DeriveArg.Name(svec_get(names, i))
+            let payload = ivec_get(types, i)
+            derive_emit(out, ".@", [variant])
+            derive_payload_bindings(out, payload)
+            if clone {
+                derive_emit(out, " => @.@", [DeriveArg.Type(ty), variant])
+                if ivec_len(payload) > 0 { derive_emit(out, "(", []) }
+            } else {
+                derive_emit(out, " => {\n__hash = (__hash ^ @).wrapping_mul(1099511628211)\n",
+                    [DeriveArg.Number(i)])
+            }
+            for j in 0..ivec_len(payload) {
+                let value = DeriveArg.Name(recipe_payload_name(j))
+                if clone {
+                    if j > 0 { derive_emit(out, ", ", []) }
+                    derive_clone_value(st, out, ivec_get(payload, j), value, 0)
+                } else { derive_hash_value(st, out, ivec_get(payload, j), value, 0) }
+            }
+            if clone && ivec_len(payload) > 0 { derive_emit(out, ")", []) }
+            if !clone { derive_emit(out, "}", []) }
+            derive_emit(out, ",\n", [])
+        }
+        derive_emit(out, "}\n", [])
+    } else {
+        if clone { derive_emit(out, "@ {\n", [DeriveArg.Type(ty)]) }
+        for i in 0..svec_len(names) {
+            let field = DeriveArg.Name(svec_get(names, i))
+            let value = derive_expr("self.@", [field])
+            if clone {
+                derive_emit(out, "@: ", [field])
+                derive_clone_value(st, out, ivec_get(types, i), DeriveArg.Code(value), 0)
+                derive_emit(out, ",\n", [])
+            } else { derive_hash_value(st, out, ivec_get(types, i), DeriveArg.Code(value), 0) }
+            value.destroy()
+        }
+        if clone { derive_emit(out, "}\n", []) }
+    }
+    if !clone { derive_emit(out, "return __hash\n", []) }
+    derive_emit(out, "}\n", [])
+}

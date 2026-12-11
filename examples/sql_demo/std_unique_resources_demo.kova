@@ -11,7 +11,7 @@ fn require(passed: bool) -> void {
     assert_eq(if passed { 1 } else { 0 }, 1)
 }
 
-fn commit_order(path: String) -> Result[void, SqlRuntimeErr] {
+fn commit_order(path: String) -> Result[void, SqlErr] {
     let opened = try SqlDb.open(path)
     let db = move opened
     defer db.close()
@@ -24,20 +24,20 @@ fn commit_order(path: String) -> Result[void, SqlRuntimeErr] {
     return Ok(void)
 }
 
-fn fail_order(tx: TxGuard) -> Result[void, SqlRuntimeErr] {
+fn fail_order(tx: TxGuard) -> Result[void, SqlErr] {
     defer tx.rollback_if_uncommitted()
     try tx.exec("INSERT INTO orders VALUES (99, 'discarded')")
     try tx.exec("INSERT INTO absent VALUES (1)")
     return Ok(void)
 }
 
-fn verify_orders(path: String) -> Result[void, SqlRuntimeErr] {
+fn verify_orders(path: String) -> Result[void, SqlErr] {
     let db = try SqlDb.open(path)
     defer db.close()
 
     let tx = try db.transaction()
     let mut failed = false
-    fail_order(tx) catch error { failed = error.message == "unknown table" }
+    fail_order(tx) catch error { failed = error.message() == "unknown table" }
     require(failed)
 
     let mut batch_failed = false
@@ -57,25 +57,25 @@ fn verify_orders(path: String) -> Result[void, SqlRuntimeErr] {
     require(!(try rows.step()))
 
     let id = db.query_i64("SELECT id FROM orders WHERE id = 42") catch {
-        return Err(SqlRuntimeErr { message: "scalar integer query failed" })
+        return Err(SqlErr.Runtime("scalar integer query failed"))
     }
     require(id == Some(42))
     let label = db.query_text("SELECT label FROM orders WHERE id = 42") catch {
-        return Err(SqlRuntimeErr { message: "scalar text query failed" })
+        return Err(SqlErr.Runtime("scalar text query failed"))
     }
     require(label == Some("committed"))
     let missing = db.query_i64("SELECT id FROM orders WHERE id = 99") catch {
-        return Err(SqlRuntimeErr { message: "failed to query the rolled-back row" })
+        return Err(SqlErr.Runtime("failed to query the rolled-back row"))
     }
     require(missing == None)
     db.query_i64("SELECT missing FROM orders") catch error {
         require(match error {
-            SqlErr.Runtime(runtime) => runtime.message == "unknown column",
+            SqlErr.Runtime(message) => message == "unknown column",
             _ => false,
         })
         return Ok(void)
     }
-    return Err(SqlRuntimeErr { message: "scalar query accepted a missing column" })
+    return Err(SqlErr.Runtime("scalar query accepted a missing column"))
 }
 
 fn exercise_sql(fs: OsFs) -> Result[void, FsErr] {
@@ -86,8 +86,8 @@ fn exercise_sql(fs: OsFs) -> Result[void, FsErr] {
         fs.remove(dir) catch {}
     }
 
-    commit_order(path) catch error { println(error.message); return Err(FsErr.Other) }
-    verify_orders(path) catch error { println(error.message); return Err(FsErr.Other) }
+    commit_order(path) catch error { println(error.message()); return Err(FsErr.Other) }
+    verify_orders(path) catch error { println(error.message()); return Err(FsErr.Other) }
     return Ok(void)
 }
 

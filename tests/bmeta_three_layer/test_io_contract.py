@@ -103,11 +103,9 @@ class IoContract(unittest.TestCase):
             std = root / "distribution" / "std"
             math_dir = std / "math"
             math_dir.mkdir(parents=True)
-            declarations = (ROOT / "std" / "math" / "math.kova").read_text()
-            sqrt = re.search(r'@pure\s+@no_alloc\s+pub extern "C" fn sqrt\([^\n]+', declarations)
-            self.assertIsNotNone(sqrt)
             math = root / "math.kova"
-            (math_dir / "math.bmeta").write_text(self.emit(math, "package std.math\n" + sqrt[0] + "\n"))
+            sqrt = '@pure\n@no_alloc\npub extern "C" fn sqrt(x: f64) -> f64\n'
+            (math_dir / "math.bmeta").write_text(self.emit(math, "package std.math\n" + sqrt))
             math.unlink()
 
             consumer = root / "consumer.kova"

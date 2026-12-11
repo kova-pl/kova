@@ -75,9 +75,9 @@ pub fn main() -> i64 {
     let bump = move |v: i64| -> i64 { v + 1 }
     let mut counts = HashMap[String, i64].create()
     let _inserted = counts.insert("a", 1)
-    for (key, value) in counts {
-        assert(key != "")
-        assert_msg(value > 0, "positive")
+    for entry in counts {
+        assert(entry.key != "")
+        assert_msg(entry.value > 0, "positive")
     }
     if part.len() > 0 { return untyped + paired + offset + bump(1) + scaled }
     return untyped
