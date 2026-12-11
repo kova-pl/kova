@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 
 import pytest
 
@@ -18,7 +19,21 @@ def kova(tmp_path):
     return Compiler(Path(os.environ["KOVA_BIN"]).resolve(), tmp_path)
 
 
-def test_metadata_round_trip(kova):
+def test_metadata_round_trip(kova, monkeypatch):
+    # Exercise the bundled effect and qualified-import annotations through
+    # metadata while keeping them retired for application sources.
+    binary = kova.directory / "bin" / kova.executable.name
+    binary.parent.mkdir()
+    shutil.copy2(kova.executable, binary)
+    for pattern in ("libkeel_llvm_bridge.*", "keel_llvm_bridge.dll"):
+        for library in kova.executable.parent.glob(pattern):
+            shutil.copy2(library, binary.parent)
+    root = CONFORMANCE.parents[1]
+    monkeypatch.setenv("KEEL_INSTALLED_ROOT", str(root))
+    monkeypatch.setenv("KEEL_SOURCE_ROOT", str(root))
+    sources = kova.directory / "std"
+    sources.mkdir()
+    kova = Compiler(binary, sources)
     (kova.directory / "producer").mkdir()
     library = kova.source("producer/c4_api.kova", """@qualified_imports
 package c4_api
@@ -66,7 +81,7 @@ fn main() -> i64 {
     negative = kova.source("negative/main.kova", """@qualified_imports
 package c4_consumer
 import c4_api
-fn may_suspend() -> i64 { return select { tick(0) => 0 } }
+fn may_suspend() -> i64 { return select { tick_ns(0) => 0 } }
 fn main() -> i64 { return c4_api.visit(|item, delta| may_suspend()) }
 """)
     diagnostics = kova.diagnostics(negative)
