@@ -1,0 +1,153 @@
+package kova_stage1
+
+import state
+import driver_tool_inputs
+import runtime_abi
+import stage1.pir.pir_model.{PirModule}
+import stage1.pir.pir_verify_scc.{pir_symbol}
+import std.collections.{HashMap, HashSet, Vec}
+
+struct PirLintParameter {
+    pos: i64,
+    ty: i64,
+    budget: i64,
+}
+
+fn pir_lint_run(st: CompilerState, pir: PirModule, output: Vec[DriverToolDiagnostic]) {
+    let path = st.lint_entry
+    if path == "" { return }
+    let pool = pir.read_pools()
+    let declarations = HashMap[String, i64].new()
+    defer declarations.destroy()
+    let parameters = Vec[PirLintParameter].new()
+    defer parameters.destroy()
+    let types = ivec_new()
+    let seen = sym_index_new()
+    for i in 0..ivec_len(st.declarations) {
+        let declaration = ivec_get(st.declarations, i)
+        let id = ivec_get(declaration, 0)
+        let name = ivec_get(st.fn_positions, id)
+        if name < 0 || driver_graph_path(host_path_dirname(path), svec_get(st.tok_files, name)) != path { continue }
+        // Bundled APIs opt in to copy diagnostics with an explicit hot path
+        // or copy budget. The no-allocation contract is independent of copies.
+        if lint_bundled_file(st, name, svec_get(st.tok_files, name)) &&
+            function_annotation(st, id, "hot") == 0 && function_annotation(st, id, "max_copy_bytes") == 0 { continue }
+        let signature = ivec_get(declaration, 1)
+        if ivec_get(signature, 7) < 0 { continue }
+        let symbol = kir_function_name(st, svec_get(st.fn_names, id))
+        let _prior = declarations.insert(symbol, declaration)
+    }
+    for pod in pool.pods {
+        let symbol = pir_symbol(pool, pod.symbol_id) catch { continue }
+        let Some(declaration) = declarations.get(symbol) else { continue }
+        let id = ivec_get(declaration, 0)
+        let signature = ivec_get(declaration, 1)
+        let positions = ivec_get(signature, 1)
+        let param_types = fn_param_types(st, id)
+        let budget = max_copy_bytes_budget(st, function_annotation(st, id, "max_copy_bytes"))
+        for index in 0..ivec_len(positions) {
+            let ty = ivec_get(param_types, index)
+            let owner = aggregate_kind(st, ty)
+            if (!is_struct_type(st, ty) && owner != AGG_ARRAY && owner != AGG_TUPLE && owner != AGG_ENUM) ||
+                parameter_use(ivec_get(signature, 11), index) == 2 || managed_ref_kind(st, ty) != HIR_REF_NONE ||
+                ivec_get(ivec_get(signature, 2), index) != 0 { continue }
+            parameters.push(PirLintParameter { pos: ivec_get(positions, index), ty: ty, budget: budget })
+            collect_layout_types(st, seen, types, ty)
+        }
+    }
+    pir_lint_large_parameters(st, output, parameters, types)
+    pir_lint_allocations(st, output, pir)
+}
+
+fn pir_lint_large_parameters(st: CompilerState, output: Vec[DriverToolDiagnostic],
+                             parameters: Vec[PirLintParameter], types: i64) {
+    if parameters.is_empty() { return }
+    let layout = target_layout_open(st, types)
+    if layout.declarations == "" { return }
+    let sizes = HashMap[i64, i64].new()
+    defer sizes.destroy()
+    let reported = HashSet[i64].create()
+    defer reported.destroy()
+    for parameter in parameters {
+        let ty = parameter.ty
+        let bytes = sizes.get(ty) ?? {
+            let metrics = target_layout_get(st, layout, ty)
+            let size = if ivec_len(metrics) == 0 { 0 } else { ivec_get(metrics, 0) }
+            let _prior = sizes.insert(ty, size)
+            size
+        }
+        let large = if parameter.budget >= 0 { bytes > parameter.budget } else { bytes >= 64 }
+        if !large { continue }
+        let pos = parameter.pos
+        if !reported.insert(pos) { continue }
+        let spelling = type_name(st, ty)
+        let message = "parameter `" + token_text(st, pos) + ": " + spelling + "` copies " + i64_text(bytes) +
+            " bytes by value; take `ref " + spelling + "`, `mut " + spelling + "`, or `move " + spelling + "`"
+        lint_at(st, output, "W1207", message, pos)
+    }
+}
+
+fn stage1_perf_copy_lints(st: CompilerState, path: String, lints: Vec[DriverToolDiagnostic]) {
+    let sites = read_state_cell(st.perf_lint_sites)
+    for index in 0..ivec_len(st.declarations) {
+        let declaration = ivec_get(st.declarations, index)
+        let id = ivec_get(declaration, 0)
+        let signature = ivec_get(declaration, 1)
+        if ivec_get(signature, 7) < 0 || !perf_lint_annotated(st, id) { continue }
+        let name = ivec_get(st.fn_positions, id)
+        if name < 0 || driver_graph_path(host_path_dirname(path), svec_get(st.tok_files, name)) != path { continue }
+        let positions = ivec_get(signature, 1)
+        let params = fn_param_types(st, id)
+        for param in 0..ivec_len(positions) {
+            if parameter_use(ivec_get(signature, 11), param) != 2 {
+                perf_lint_record(st, ivec_get(positions, param), ivec_get(params, param), PERF_COPY_ARG, param + 1)
+            }
+        }
+        perf_lint_record(st, name, fn_ret(st, id), PERF_COPY_RETURN, 0)
+    }
+
+    let types = ivec_new()
+    let seen = sym_index_new()
+    let local = ivec_new()
+    let mut index = 0
+    while index < ivec_len(sites) {
+        let file = svec_get(st.tok_files, ivec_get(sites, index))
+        if driver_graph_path(host_path_dirname(path), file) == path {
+            let _site = ivec_push(local, index)
+            collect_layout_types(st, seen, types, ivec_get(sites, index + 1))
+        }
+        index += 4
+    }
+    if ivec_len(local) == 0 { return }
+    let layout = target_layout_open(st, types)
+    let sizes = ivec_new()
+    for row in 0..ivec_len(types) {
+        let _size = ivec_push(sizes, -1)
+    }
+    for row in 0..ivec_len(local) {
+        let site = ivec_get(local, row)
+        let ty = ivec_get(sites, site + 1)
+        let slot = sym_index_find(seen, i64_text(ty))
+        let mut bytes = ivec_get(sizes, slot)
+        if bytes < 0 {
+            let metrics = target_layout_get(st, layout, ty)
+            bytes = if ivec_len(metrics) == 0 { 0 } else { ivec_get(metrics, 0) }
+            ivec_set(sizes, slot, bytes)
+        }
+        if bytes <= 128 { continue }
+        let kind = ivec_get(sites, site + 2)
+        let spelling = "`" + type_name(st, ty) + "`"
+        let (code, rule, operation) = if kind == PERF_COPY_ARG {
+            ("KOV-PERF-001", "W_PERF_LARGE_PARAM", "by-value argument " + i64_text(ivec_get(sites, site + 3)))
+        } else if kind == PERF_COPY_RETURN {
+            ("KOV-PERF-002", "W_PERF_LARGE_RETURN", "by-value return")
+        } else if kind == PERF_COPY_LOAD {
+            ("KOV-PERF-003", "W_PERF_LARGE_PTR_COPY", "`ptr_load`")
+        } else {
+            ("KOV-PERF-003", "W_PERF_LARGE_PTR_COPY", "`ptr_store`")
+        }
+        let pos = ivec_get(sites, site)
+        lint_push(st, lints, rule, code, operation + " copies " + i64_text(bytes) + " bytes of " + spelling + " on a hot path",
+            svec_get(st.tok_files, pos), token_line(st, pos), ivec_get(st.tok_cols, pos), str_len(token_text(st, pos)), "", 0, 0, "")
+    }
+}

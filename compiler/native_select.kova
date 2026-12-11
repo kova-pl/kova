@@ -51,13 +51,13 @@ fn select_setting(st: CompilerState, target: String, scratch: String, index: i64
 }
 
 fn select_arm_setup(st: CompilerState, pos: i64, scratch: String, index: i64, elements: i64, slots: i64,
-                    typed: i64) -> String {
+                    typed: i64, lint_timer: bool) -> (String, bool) {
     let operation: String = token_text(st, pos)
     let args: String = " " + scratch + " (int " + i64_text(index) + ")"
     let _element: i64 = ivec_push(elements, -1)
     let _slot: i64 = svec_push(slots, "")
     if str_eq(operation, "canceled") {
-        return select_setting(st, "keel_abi_select_set_canceled", scratch, index, "", typed)
+        return (select_setting(st, "keel_abi_select_set_canceled", scratch, index, "", typed), false)
     }
     let recv: bool = str_eq(operation, "recv")
     let send: bool = str_eq(operation, "send")
@@ -66,9 +66,9 @@ fn select_arm_setup(st: CompilerState, pos: i64, scratch: String, index: i64, el
     if tick { report_syntax_migration(st, pos, "tick") }
     if !(recv || send || tick || tick_ns) {
         report_error_at(st, pos, "E0101", "expected recv, send, tick_ns, or canceled select arm")
-        return ""
+        return ("", false)
     }
-    if !expect_kind(st, 40, "`(` after the select operation") { return "" }
+    if !expect_kind(st, 40, "`(` after the select operation") { return ("", false) }
     let operand_pos: i64 = cur_pos(st)
     let operand: String = parse_expected(st, -1)
     let ty: i64 = get_last_ty(st)
@@ -113,10 +113,15 @@ fn select_arm_setup(st: CompilerState, pos: i64, scratch: String, index: i64, el
         }
         let nanos = select_delay(st, temporary_value(st, ty, operand), ty)
         let _close = expect_kind(st, 41, "`)` after select operands")
-        return select_setting(st, "keel_abi_select_set_tick", scratch, index, nanos, typed)
+        // Signed negative durations are clamped to zero by select_delay.
+        let mut ready = false
+        if tick_ns && lint_timer {
+            if let Some(duration) = scalar_integer_constant(st, operand, ty) { ready = duration <= 0 }
+        }
+        return (select_setting(st, "keel_abi_select_set_tick", scratch, index, nanos, typed), ready)
     }
     let _close: bool = expect_kind(st, 41, "`)` after select operands")
-    return prepare + " (expr (call " + call + "))"
+    return (prepare + " (expr (call " + call + "))", false)
 }
 
 fn select_dispatch_branch(st: CompilerState, arms: i64, index: i64, binding: String,
@@ -203,6 +208,9 @@ fn parse_select(st: CompilerState, mode: i64) -> String {
     let mut needs_value: bool = false
     let mut needs_status: bool = false
     let mut exits: bool = true
+    let mut cancel = false
+    let mut busy = false
+    let lint_timer = read_state_cell(st.loop_depth) > 0 && lint_source_rule(st, pos)
     while peek_kind(st) != 125 && peek_kind(st) != 0 {
         let mut binder: i64 = -1
         if peek_kind(st) == 1 && peek_kind_at(st, 1) == 61 {
@@ -211,9 +219,14 @@ fn parse_select(st: CompilerState, mode: i64) -> String {
             advance(st)
         }
         let arm_pos: i64 = cur_pos(st)
+        let operation = token_text(st, arm_pos)
+        cancel = cancel || operation == "canceled"
         let index: i64 = ivec_push(positions, arm_pos)
         advance(st)
-        buf_push_str(setup, select_arm_setup(st, arm_pos, scratch, index, elements, send_slots, typed_setup))
+        let (setting, ready) = select_arm_setup(st, arm_pos, scratch, index, elements, send_slots, typed_setup,
+            lint_timer && !busy)
+        buf_push_str(setup, setting)
+        busy = busy || ready
         if !expect_kind(st, 21, "`=>` after the select operation") { break }
         let header: i64 = flow_current(st)
         let entry: i64 = flow_label(st)
@@ -268,6 +281,11 @@ fn parse_select(st: CompilerState, mode: i64) -> String {
     if count == 0 {
         set_last_ty(st, -1)
         return "(void)"
+    }
+    if busy {
+        hir_lint_report(st, "W1004", "an immediately ready timer can busy-spin this select loop", pos)
+    } else if !cancel {
+        hir_lint_report(st, "W1004", "select has no explicit canceled arm", pos)
     }
     let header_exit: i64 = flow_current(st)
     let join: i64 = flow_label(st)

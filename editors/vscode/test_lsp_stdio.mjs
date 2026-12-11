@@ -73,7 +73,8 @@ pub fn main() -> i64 {
     let part = text[0..2]
     let offset = sizeof[Point]() as i64
     let bump = move |v: i64| -> i64 { v + 1 }
-    let mut counts = HashMap[String, i64].create()
+    let counts = HashMap[String, i64].create()
+    defer counts.destroy()
     let _inserted = counts.insert("a", 1)
     for entry in counts {
         assert(entry.key != "")
