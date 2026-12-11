@@ -243,7 +243,7 @@ pub struct DriverLintFinding {
     ack_status: String = "unacked", ack_reason: String = "", stale: bool = false,
 }
 pub struct DriverLintRun {
-    status: i64 = 0, files: Vec[String], analyzed: Vec[String], errors: Vec[DriverToolDiagnostic],
+    status: i64 = 0, files: Vec[String], analyzed: Vec[String], perf_analyzed: Vec[String], errors: Vec[DriverToolDiagnostic],
     warnings: Vec[DriverLintFinding], baseline_path: String = "", acked_count: i64 = 0, stale_baseline_count: i64 = 0, applied_fixes: i64 = 0,
 }
 pub struct DriverLintBaselineEntry {
@@ -255,7 +255,7 @@ struct DriverLintSymbol { name: String, kind: String, start: i64, open: i64, clo
 
 pub fn driver_lint_run_destroy(report: DriverLintRun) {
     let files = report.files; let analyzed = report.analyzed; let errors = report.errors; let warnings = report.warnings
-    files.destroy(); analyzed.destroy(); errors.destroy(); warnings.destroy()
+    files.destroy(); analyzed.destroy(); report.perf_analyzed.destroy(); errors.destroy(); warnings.destroy()
 }
 
 pub fn driver_lint_rule(code: String) -> String {
@@ -695,14 +695,15 @@ fn driver_lint_apply_baseline(report: DriverLintRun, entries: Vec[DriverLintBase
 // Only successfully analyzed files participate in pruning. A partial run must
 // preserve confirmations for files it did not inspect, including failed targets.
 pub fn driver_lint_prune_baseline(entries: Vec[DriverLintBaselineEntry], warnings: Vec[DriverLintFinding], analyzed: Vec[String]) {
-    driver_lint_prune_active_baseline(entries, warnings, analyzed, true)
+    driver_lint_prune_active_baseline(entries, warnings, analyzed, analyzed)
 }
 
 fn driver_lint_prune_active_baseline(entries: Vec[DriverLintBaselineEntry], warnings: Vec[DriverLintFinding],
-    analyzed: Vec[String], perf_hints: bool) {
+    analyzed: Vec[String], perf_analyzed: Vec[String]) {
     let keep = Vec[DriverLintBaselineEntry].new(); defer keep.destroy()
     for entry in entries {
-        let mut current = driver_string_index(analyzed, entry.file) < 0 || (!perf_hints && driver_lint_perf_rule(entry.rule))
+        let coverage = if driver_lint_perf_rule(entry.rule) { perf_analyzed } else { analyzed }
+        let mut current = driver_string_index(coverage, entry.file) < 0
         for warning in warnings { if !warning.stale && warning.finding_id == entry.id { current = true } }
         if current { keep.push(entry) }
     }
@@ -718,7 +719,7 @@ fn driver_lint_usage_error(report: DriverLintRun, message: String) -> DriverLint
 // policies can be hidden from semantic annotation validation without disk I/O.
 pub fn driver_lint_run(inputs: Vec[String], options: DriverLintOptions, analyze: fn(String) -> Result[String, String]) -> DriverLintRun {
     if options.fix {
-        let report = DriverLintRun { files: Vec[String].new(), analyzed: Vec[String].new(),
+        let report = DriverLintRun { files: Vec[String].new(), analyzed: Vec[String].new(), perf_analyzed: Vec[String].new(),
             errors: Vec[DriverToolDiagnostic].new(), warnings: Vec[DriverLintFinding].new() }
         return driver_lint_usage_error(report, "--fix requires analysis of source overlays")
     }
@@ -729,7 +730,7 @@ pub fn driver_lint_run_overlay(inputs: Vec[String], options: DriverLintOptions,
     analyze: fn(String, String) -> Result[String, String]) -> DriverLintRun {
     let errors = Vec[DriverToolDiagnostic].new(); let requested = Vec[String].new(); defer requested.destroy()
     if inputs.is_empty() { requested.push(".") } else { for input in inputs { requested.push(input) } }
-    let mut report = DriverLintRun { files: Vec[String].new(), analyzed: Vec[String].new(), errors: errors, warnings: Vec[DriverLintFinding].new() }
+    let mut report = DriverLintRun { files: Vec[String].new(), analyzed: Vec[String].new(), perf_analyzed: Vec[String].new(), errors: errors, warnings: Vec[DriverLintFinding].new() }
     if (options.ack != "" || options.ack_all) && trim(options.reason) == "" {
         return driver_lint_usage_error(report, "--ack/--ack-all require a nonblank --reason")
     }
@@ -759,6 +760,7 @@ pub fn driver_lint_run_overlay(inputs: Vec[String], options: DriverLintOptions,
         report.applied_fixes += applied
         report.warnings.clear()
         report.analyzed.clear()
+        report.perf_analyzed.clear()
         originals.clear()
         pass += 1
     }
@@ -771,7 +773,7 @@ pub fn driver_lint_run_overlay(inputs: Vec[String], options: DriverLintOptions,
     }
     if !matched { return driver_lint_usage_error(report, "finding id `" + options.ack + "` does not match a current warning") }
     if options.update_baseline {
-        driver_lint_prune_active_baseline(entries, report.warnings, report.analyzed, options.perf_hints)
+        driver_lint_prune_active_baseline(entries, report.warnings, report.analyzed, report.perf_analyzed)
         if options.reason_set || options.reason != "" { for warning in report.warnings { if warning.ack_status == "unacked" { driver_lint_upsert(entries, warning, options.reason) } } }
     }
     if added || options.update_baseline || (options.ack_all && driver_lint_path_exists(report.baseline_path)) {
@@ -779,8 +781,8 @@ pub fn driver_lint_run_overlay(inputs: Vec[String], options: DriverLintOptions,
         report.acked_count = driver_lint_apply_baseline(report, entries)
     }
     for entry in entries {
-        if !options.perf_hints && driver_lint_perf_rule(entry.rule) { continue }
-        if driver_string_index(report.analyzed, entry.file) < 0 { continue }
+        let coverage = if driver_lint_perf_rule(entry.rule) { report.perf_analyzed } else { report.analyzed }
+        if driver_string_index(coverage, entry.file) < 0 { continue }
         let mut current = false; for warning in report.warnings { if warning.finding_id == entry.id { current = true; break } }
         if current { continue }; report.stale_baseline_count += 1
         if options.show_acked || ai {
@@ -819,6 +821,9 @@ fn driver_lint_gather(report: DriverLintRun, root: String, options: DriverLintOp
         driver_lint_progressive(snapshot, path, source, tokens, symbols, ai && !failed, findings)
         if !failed {
             driver_unique_push(report.analyzed, driver_lint_relative(path, root))
+            if options.perf_hints && contains(snapshot, "\"perf_lints\":") {
+                driver_unique_push(report.perf_analyzed, driver_lint_relative(path, root))
+            }
             let snapshot_files = driver_lint_array(snapshot, "files")
             for record in snapshot_files {
                 let reported = driver_lint_text(record, "path")

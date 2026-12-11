@@ -140,6 +140,23 @@ class PerfHintsTest(CliTest):
     def warnings(self, source, *args):
         return json.loads(self.lint(source, *args))["warnings"]
 
+    def test_scoped_update_preserves_imported_perf_acknowledgment(self):
+        imported = self.write("shared.kova", """package shared
+struct Huge { words: [20]i64 }
+@hot
+pub fn consume(value: Huge) -> i64 { return value.words[0] }
+""")
+        main = self.write("main.kova", "import shared\nfn main() -> i64 { return 0 }\n")
+        baseline = self.work / "baseline.json"
+        common = ["--perf-hints", f"--baseline={baseline}"]
+        self.run_command([BUILD / KOVA, "lint", imported, *common, "--ack-all", "--reason=test"], cwd=self.work)
+        before = json.loads(baseline.read_text(encoding="utf-8"))["entries"]
+        self.assertTrue(any(entry["rule"] == "W_PERF_LARGE_PARAM" for entry in before))
+        result = json.loads(self.run_command([BUILD / KOVA, "lint", main, *common, "--format=json", "--show-acked"], cwd=self.work))
+        self.assertEqual(result["stale_baseline_count"], 0)
+        self.run_command([BUILD / KOVA, "lint", main, *common, "--update-baseline"], cwd=self.work)
+        self.assertEqual(json.loads(baseline.read_text(encoding="utf-8"))["entries"], before)
+
     def test_large_copies_in_hot_contexts_are_opt_in(self):
         source = self.write("large.kova", """struct Huge { words: [70]i64 }
 struct Boundary { words: [16]i64 }
