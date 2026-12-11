@@ -123,6 +123,26 @@ fn main() -> i64 {
             )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_lookup_roots_do_not_grant_annotation_privileges(self):
+        compiler = Path(os.environ.get("KOVA_BIN", ROOT / "build/kova")).resolve()
+        with tempfile.TemporaryDirectory(prefix="kova-fake-distribution-") as directory:
+            root = Path(directory)
+            (root / "std").mkdir()
+            (root / "compiler").mkdir()
+            source = root / "compiler" / "foo.kova"
+            source.write_text("@align(64)\nstruct Aligned { value: i64 }\n", encoding="utf-8")
+            for override in ("KEEL_INSTALLED_ROOT", "KEEL_SOURCE_ROOT"):
+                with self.subTest(override=override):
+                    result = subprocess.run(
+                        [compiler, "check", "--emit-sema-json", source], cwd=root,
+                        env={**os.environ, override: directory},
+                        capture_output=True, text=True, timeout=60,
+                    )
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    diagnostics = json.loads(result.stdout)["diagnostics"]
+                    self.assertEqual([item["code"] for item in diagnostics], ["E0920"])
+                    self.assertIn("`@align`", diagnostics[0]["message"])
+
     def test_mut_parameter_hint_and_both_repairs(self):
         source = """\
 fn invoke(callback: fn(mut i64) -> i64) -> i64 {
