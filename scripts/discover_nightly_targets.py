@@ -45,7 +45,9 @@ def matrix(branches, main_sha, main_epoch, base, stamp, now, hours, include=True
     for item in sorted(branches, key=lambda b: b["name"]):
         name = item["name"]
         match = BRANCH.fullmatch(name)
-        if not match or not include or (target and target != name):
+        if not match or (target not in ("", "main") and target != name):
+            continue
+        if target in ("", "main") and not include:
             continue
         if name in seen:
             raise ValueError(f"duplicate branch: {name}")
@@ -54,10 +56,10 @@ def matrix(branches, main_sha, main_epoch, base, stamp, now, hours, include=True
         epoch = int(datetime.fromisoformat(item["committer_date"].replace("Z", "+00:00")).timestamp())
         if not SHA.fullmatch(sha):
             raise ValueError(f"invalid commit for {name}")
-        if now - hours * 3600 <= epoch <= now + 300:
+        if target == name or now - hours * 3600 <= epoch <= now + 300:
             result.append(make(name, sha, epoch, "v" + match[1], "dev-" + match[1]))
     if target and not result:
-        raise ValueError(f"target branch is missing or inactive: {target}")
+        raise ValueError(f"target branch is missing: {target}")
     return result
 
 
@@ -66,7 +68,7 @@ def main():
     parser.add_argument("--branches-json", required=True)
     parser.add_argument("--main-sha", required=True)
     parser.add_argument("--main-epoch", required=True, type=int)
-    parser.add_argument("--base-version", default="v0.4.5")
+    parser.add_argument("--base-version", default="v0.0.0")
     parser.add_argument("--date-stamp", default=datetime.now(timezone.utc).strftime("%Y%m%d%H%M"))
     parser.add_argument("--now-epoch", type=int, default=int(datetime.now(timezone.utc).timestamp()))
     parser.add_argument("--lookback-hours", type=int, default=24)

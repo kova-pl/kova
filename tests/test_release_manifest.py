@@ -186,7 +186,7 @@ class ManifestTests(unittest.TestCase):
 
     def test_nightly_manifest_accepts_semver_dated_and_rolling_tags(self):
         for stamp in ("20261205", "202612091435", *NIGHTLY_YEAR_BOUNDARY_STAMPS):
-            nightly = f"{VERSION}-nightly.{stamp}"
+            nightly = f"v0.0.0-nightly.{stamp}"
             self.reset(nightly)
             for release_tag in (nightly, f"nightly-{stamp}", "nightly"):
                 with self.subTest(nightly=nightly, release_tag=release_tag):
@@ -628,7 +628,7 @@ if sys.platform != "darwin" and not NIGHTLY_SHA256SUM:
                      "bash, jq and GNU sha256sum are required")
 class NightlyPublicationTests(unittest.TestCase):
     stamp = "202612091435"
-    version = f"{VERSION}-nightly.{stamp}"
+    version = f"v0.0.0-nightly.{stamp}"
     dated = f"nightly-{stamp}"
 
     def setUp(self):
