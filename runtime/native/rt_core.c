@@ -45,7 +45,23 @@ void kova_core_unlock_domain(void) { unlock_gate(&domain_gate); }
 
 #if !defined(KOVA_SEED_CORE_ONLY)
 static atomic_flag test_alloc_gate = ATOMIC_FLAG_INIT;
+#endif
 
+#if defined(KOVA_RT_PURE_CORE)
+bool kova_core_slot_cleanup_matches(const keel_cleanup_node_t* node, keel_cleanup_fn_t callback) {
+    return node->fn == callback;
+}
+
+static void kova_core_free_cap_slot(keel_scoped_slot_t* slot) { free(slot); }
+
+void kova_core_mark_heap_cap_slot(keel_scoped_slot_t* slot) {
+    slot->dispose = kova_core_free_cap_slot;
+}
+
+bool kova_core_is_heap_cap_slot(const keel_scoped_slot_t* slot) {
+    return slot->dispose == kova_core_free_cap_slot;
+}
+#else
 static void scoped_slot_cleanup(void* ctx, keel_cleanup_reason_t reason) {
     (void)reason;
     keel_scoped_slot_t* slot = ctx;
