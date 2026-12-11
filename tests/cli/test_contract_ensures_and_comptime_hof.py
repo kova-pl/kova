@@ -205,3 +205,17 @@ fn main() -> i64 { return target(1) - 9 }
         for marker in ("let shifted", "return shifted"):
             line = next(i for i, text in enumerate(source.read_text().splitlines(), 1) if marker in text)
             self.assertRegex(ir, rf"!DILocation\(line: {line}, [^\n]*scope: {scope[1]}\b")
+
+    def test_filtered_analysis_exports_aspect_inner_signature_and_body(self):
+        source = self.source("fn hook() {}\n" + FACTORY + """@aspect(aspect_factory())
+@ensures(result == x)
+fn target(x: i64) -> i64 { return x }
+""")
+        analysis = self.directory / "analysis.json"
+        self.invoke("check", source, f"--emit-analysis={analysis}", "--analysis-filter=ensures")
+        data = json.loads(analysis.read_text())
+        self.assertEqual([fn["name"] for fn in data["functions"]], ["target"])
+        inner = next(symbol for symbol in data["symbols"] if symbol["link_name"] == "target$inner")
+        self.assertEqual([(p["name"], p["type_ref"]) for p in inner["params"]], [("x", "i64")])
+        self.assertEqual(inner["return_type_ref"], "i64")
+        self.assertIn(["RET", ["var", "x"]], inner["kir_body"])

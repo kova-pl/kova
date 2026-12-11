@@ -155,6 +155,22 @@ pub fn target() -> i64 {{ return callee(0) }}
                 self.assertIn(f"@{clause}", report["failure_detail"])
                 self.assertIn("unsupported typed contract", report["failure_detail"])
 
+    def test_aspect_wrapper_proves_identity_through_typed_inner(self):
+        self.verify("""\
+package verify_smoke
+
+fn hook() {}
+
+@pure
+comptime fn aspect_factory() -> ComptimeClosure {
+    return static_closure(hook)
+}
+
+@aspect(aspect_factory())
+@ensures(result == x)
+pub fn target(x: i64) -> i64 { return x }
+""", status=0, verdict="PROVED", function="target")
+
 
 if __name__ == "__main__":
     if len(sys.argv) == 2 and not sys.argv[1].startswith("-"):
