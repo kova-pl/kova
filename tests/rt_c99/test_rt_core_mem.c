@@ -103,6 +103,30 @@ static void test_atomic_budget(void) {
     assert(!keel_task_budget_charge(&shared_scope, INT64_MAX)); assert(keel_task_budget_release(&shared_scope, 1) && keel_domain_budget_used(&domain) == 0);
     assert(!keel_task_budget_release(&shared_scope, 1)); keel_domain_shutdown(&domain); assert(!keel_task_budget_charge(&shared_scope, 1));
 }
+
+static void test_budget_ledger_rolls_back_ancestors(void) {
+    keel_budget_ledger_t root, branch, first, second;
+    keel_budget_ledger_init(&root, NULL, 10);
+    keel_budget_ledger_init(&branch, &root, INT64_MAX);
+    keel_budget_ledger_init(&first, &branch, 9);
+    keel_budget_ledger_init(&second, &branch, 9);
+
+    assert(keel_budget_ledger_try_charge(&first, 7));
+    assert(!keel_budget_ledger_try_charge(&second, 4));
+    assert(keel_budget_ledger_used(&second) == 0);
+    assert(keel_budget_ledger_used(&branch) == 7 && keel_budget_ledger_used(&root) == 7);
+    assert(keel_budget_ledger_remaining(&first) == 2 && keel_budget_ledger_remaining(&second) == 3);
+    assert(!keel_budget_ledger_release(&branch, 1) && !keel_budget_ledger_release(&second, 1));
+    assert(keel_budget_ledger_try_charge(&second, 3) && keel_budget_ledger_remaining(&branch) == 0);
+    assert(keel_budget_ledger_release(&first, 7) && keel_budget_ledger_release(&second, 3));
+    assert(keel_budget_ledger_used(&branch) == 0 && keel_budget_ledger_used(&root) == 0);
+
+    keel_budget_ledger_init(&root, NULL, INT64_MAX);
+    assert(keel_budget_ledger_try_charge(&root, INT64_MAX));
+    assert(!keel_budget_ledger_try_charge(&root, 1));
+    assert(keel_budget_ledger_release(&root, INT64_MAX));
+    assert(keel_budget_ledger_remaining(&root) == INT64_MAX);
+}
 typedef struct { keel_task_scope_t* scope; atomic_uint *start, *ready; } FullScopeWorker;
 static void charge_full_scope(void* arg) {
     FullScopeWorker* worker = arg; atomic_fetch_add(worker->ready, 1);
@@ -1215,7 +1239,8 @@ int main(void) {
 #else
         test_chunk_quarantine,
 #endif
-        test_thread_exit_with_cached_and_live_arenas, test_atomic_budget, test_exhausted_scopes_leave_domain_capacity,
+        test_thread_exit_with_cached_and_live_arenas, test_atomic_budget, test_budget_ledger_rolls_back_ancestors,
+        test_exhausted_scopes_leave_domain_capacity,
         test_domain_shutdown, test_concurrent_allocator_audit, test_fatal_packet,
         test_fatal_emission, test_private_arena_reuse, test_private_arena_promotion,
         test_private_arena_thread_caches, test_cross_thread_arena_sharing, test_private_retirement_race,

@@ -25,6 +25,7 @@
 #endif
 #endif
 
+#if !defined(KOVA_SEED_BUDGET_ONLY)
 #define BUDGET_CLOSED (UINT32_C(1) << 31)
 
 /* Keep public struct storage and alignment identical in C and C++. */
@@ -135,7 +136,9 @@ void keel_cap_pop(keel_attenuation_cap_t prev) {
 bool keel_cap_require(uint64_t bit) {
     return (keel_cap_current().mask & bit) == bit;
 }
+#endif
 
+#if !defined(KOVA_RT_PURE_CORE)
 void keel_budget_ledger_init(keel_budget_ledger_t* ledger, keel_budget_ledger_t* parent, int64_t limit) {
     ledger->parent = parent;
     atomic_init(&ledger->used, 0);
@@ -195,7 +198,9 @@ int64_t keel_budget_ledger_remaining(const keel_budget_ledger_t* ledger) {
     }
     return remaining;
 }
+#endif
 
+#if !defined(KOVA_SEED_BUDGET_ONLY)
 void keel_domain_boot(keel_domain_t* dom, uint64_t domain_id, int64_t budget_bytes, uint64_t rng_seed) {
     keel_domain_boot_with_cap(dom, domain_id, budget_bytes, rng_seed,
                               (keel_attenuation_cap_t){UINT64_MAX});
@@ -1874,4 +1879,5 @@ int64_t keel_std_sim_shrink_original_steps(int64_t handle) {
 int64_t keel_std_sim_shrink_candidates_tested(int64_t handle) {
     return (int64_t)((const keel_sim_shrink_result_t*)(intptr_t)handle)->candidates_tested;
 }
+#endif
 #endif
