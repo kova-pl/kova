@@ -72,6 +72,7 @@ fn main() -> i64 {
         cases = [
             ("direct_const", "const A = A\n", ("A",)),
             ("mutual_const", "const A = B\nconst B = A\n", ("A", "B")),
+            ("mutual_alias", "type A = B\ntype B = A\n", ("A", "B")),
             ("direct_function", """\
 comptime fn recur() -> i64 { return recur() }
 const VALUE = recur()
