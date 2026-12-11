@@ -16,6 +16,7 @@ type LlvmRef = *mut void
 
 extern "C" fn keel_llvm_bridge_cgu_begin_module(cgu: LlvmRef, name: *mut u8, out: *mut usize, error: *mut u8) -> i32
 extern "C" fn keel_llvm_bridge_cgu_finish_module(cgu: LlvmRef, error: *mut u8) -> i32
+extern "C" fn keel_buf_push_span(buffer: i64, data: i64, length: usize)
 // Matches ModuleApi in llvm_bridge.cpp.
 @repr(.c)
 struct LilLlvmApi {
@@ -46,9 +47,35 @@ struct LilLlvmApi {
     add_attr: extern "C" fn(LlvmRef, u32, LlvmRef) -> void,
     metadata_string: extern "C" fn(LlvmRef, *mut u8, usize) -> LlvmRef,
     add_module_flag: extern "C" fn(LlvmRef, u32, *mut u8, usize, LlvmRef) -> void,
+    print_ir: extern "C" fn(LlvmRef, *mut usize) -> *mut u8,
+    dispose_message: extern "C" fn(*mut u8) -> void,
 }
 
 extern "C" fn keel_llvm_bridge_module_api(version: u32) -> *const LilLlvmApi
+
+fn lil_module_api() -> Result[LilLlvmApi, String] {
+    let api = unsafe { keel_llvm_bridge_module_api(2) }
+    let address = builtin.lossy_to[i64](unsafe { builtin.addr(api) })
+    if address == 0 { return Err("LLVM module builder ABI unavailable") }
+    return Ok(unsafe { ptr_load[LilLlvmApi](address, 0) })
+}
+
+fn lil_cgu_render_ir(cgu: LilCgu) -> Result[String, String] {
+    let api = try lil_module_api()
+    let size = try lil_bytes(sizeof[usize]())
+    defer size.destroy()
+    let address = builtin.addr(size.as_mut_ptr())
+    let text = unsafe { api.print_ir(cgu.handle, ptr.from_addr[*mut usize](address)) }
+    if builtin.addr(text) == 0 { return Err("cannot print LLVM module") }
+    defer { unsafe { api.dispose_message(text) } }
+    let length = unsafe { ptr_load[usize](builtin.lossy_to[i64](address), 0) }
+    let out = buf_new()
+    if out == 0 { return Err("cannot allocate printed LLVM module") }
+    unsafe { keel_buf_push_span(out, builtin.lossy_to[i64](builtin.addr(text)), length) }
+    let ir = lil_take(out)
+    if builtin.lossy_to[usize](str_len(ir)) != length { return Err("cannot copy printed LLVM module") }
+    return Ok(ir)
+}
 
 const LLVM_FUNCTION_ATTRIBUTE: u32 = 0xffffffff
 const LLVM_INTERNAL_LINKAGE: u32 = 8
@@ -290,10 +317,7 @@ fn lil_pir_populate_module(cgu: LilCgu, module: LkpModule, options: LilLowerOpti
     }
     try lil_bridge_check(status, cgu.error, "LLVM module construction failed")
     let llvm = unsafe { ptr.from_addr[LlvmRef](ptr_load[usize](lil_bytes_addr(out), 0)) }
-    let api_ptr = unsafe { keel_llvm_bridge_module_api(1) }
-    let api_addr = builtin.lossy_to[i64](unsafe { builtin.addr(api_ptr) })
-    if api_addr == 0 { return Err("LLVM module builder ABI unavailable") }
-    let api = unsafe { ptr_load[LilLlvmApi](api_addr, 0) }
+    let api = try lil_module_api()
     let ir = unsafe {
         let ctx = api.module_context(llvm)
         let kind = api.enum_attr_kind(nounwind, 8)

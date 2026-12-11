@@ -122,7 +122,9 @@ using Status = keel_llvm_bridge_status;
 using Error = keel_llvm_bridge_error;
 using State = keel_llvm_bridge_cgu::State;
 
-// Keep this table in the same order as LilLlvmApi. It is append-only within v1.
+char* print_module_ir(const keel_llvm_bridge_cgu* cgu, size_t* size);
+
+// Keep this table in the same order as LilLlvmApi. Version 1 ends at add_module_flag.
 struct ModuleApi {
     decltype(&LLVMGetModuleContext) module_context = &LLVMGetModuleContext;
     decltype(&LLVMIntTypeInContext) int_type = &LLVMIntTypeInContext;
@@ -151,6 +153,8 @@ struct ModuleApi {
     decltype(&LLVMAddAttributeAtIndex) add_attr = &LLVMAddAttributeAtIndex;
     decltype(&LLVMMDStringInContext2) metadata_string = &LLVMMDStringInContext2;
     decltype(&LLVMAddModuleFlag) add_module_flag = &LLVMAddModuleFlag;
+    decltype(&print_module_ir) print_ir = &print_module_ir;
+    decltype(&LLVMDisposeMessage) dispose_message = &LLVMDisposeMessage;
 };
 constexpr ModuleApi module_api{};
 
@@ -245,6 +249,16 @@ bool nonempty(const char* text) {
 
 bool has_loaded_module(State state) {
     return state == State::Loaded || state == State::Optimized;
+}
+
+char* print_module_ir(const keel_llvm_bridge_cgu* cgu, size_t* size) {
+    *size = 0;
+    if (!cgu || !has_loaded_module(cgu->state))
+        return nullptr;
+    auto* text = LLVMPrintModuleToString(llvm::wrap(cgu->module.get()));
+    if (text)
+        *size = std::strlen(text);
+    return text;
 }
 
 Status copy_output(llvm::StringRef value, char* buf, size_t cap, Error* error) {
@@ -840,7 +854,7 @@ Status emit_module(const keel_llvm_bridge_cgu* cgu, const char* path, Write writ
 extern "C" {
 
 const void* keel_llvm_bridge_module_api(uint32_t version) {
-    return version == 1 ? &module_api : nullptr;
+    return version == 1 || version == 2 ? &module_api : nullptr;
 }
 
 Status keel_llvm_bridge_cgu_create(const keel_llvm_bridge_cgu_options* options,
