@@ -13,7 +13,10 @@ def kova(tmp_path):
     return Compiler(Path(os.environ["KOVA_BIN"]).resolve(), tmp_path)
 
 
-@pytest.mark.parametrize("module", ["std.internal.task.{is_canceled}", "std.contracts.math", "core.obs"])
+@pytest.mark.parametrize("module", [
+    "std.internal.task.{is_canceled}", "std.contracts.math", "core.obs",
+    "core.atomic", "core.obs.task_context",
+])
 def test_reserved_import(kova, module):
     source = kova.source("consumer.keel", f"package std.task\nimport {module}\nfn main() -> i64 {{ return 0 }}\n")
     [diagnostic] = kova.diagnostics(source)
@@ -39,6 +42,34 @@ fn main() -> i64 { return if is_canceled() { 1 } else { 0 } }
 """)
     kova.run("check", source)
     kova.run("run", source)
+
+
+@pytest.mark.parametrize("imports, atomic_call, context_call", [
+    ("import rt.atomic\nimport rt.obs.task_context", "atomic.memory_order_code", "task_context.task_envelope_empty"),
+    ("import rt.atomic.{MemoryOrder, memory_order_code}\nimport rt.obs.task_context.{TaskEnvelope64, task_envelope_empty}",
+     "memory_order_code", "task_envelope_empty"),
+    ("@qualified_imports\npackage consumer\nimport rt.atomic as atom\nimport rt.obs.task_context as ctx",
+     "atom.memory_order_code", "ctx.task_envelope_empty"),
+])
+def test_runtime_compat_imports(kova, imports, atomic_call, context_call):
+    source = kova.source("consumer.keel", f"""{imports}
+fn main() -> i64 {{
+    assert_eq({atomic_call}(.Acquire), 2)
+    assert_eq({context_call}().task_id_gen, 0)
+    return 0
+}}
+""")
+    kova.run("run", source)
+
+
+def test_indirect_runtime_import_keeps_core_symbols_internal(kova):
+    kova.source("relay.keel", "package relay\nimport rt.atomic\n")
+    source = kova.source("consumer.keel", """import relay
+fn main() -> i64 { return builtin.to[i64](memory_order_code(.Relaxed)) }
+""")
+    [diagnostic] = kova.diagnostics(source)
+    assert diagnostic["code"] == "E0925"
+    assert "cannot access internal symbol `core.atomic.memory_order_code`" in diagnostic["message"]
 
 
 def test_bundled_x_modules_can_use_internal_symbols(kova):

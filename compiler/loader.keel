@@ -235,11 +235,10 @@ fn resolve_relative_import(st: CompilerState, project: i64, dir: String, root: S
 fn resolve_module_import(st: CompilerState, project: i64, dir: String, root: String,
                          first: String, name: String, relative: String, leaf: String) -> String {
     let x_package = first == "x" && name != first
-    // Bundled observable-runtime modules are distribution-owned. All other
+    // Bundled atomic and observable-runtime modules are distribution-owned. All other
     // `core.*` imports keep the project-local precedence they had before the
     // shared core sources were added to the compiler distribution.
-    let core_obs = first == "core" &&
-        (str_eq(name, "core.obs") || str_starts_with(name, "core.obs."))
+    let bundled_core = name == "core.atomic" || name == "core.obs" || str_starts_with(name, "core.obs.")
     let project_root = if x_package && project != 0 { unsafe { host_project_root(project) } } else { "" }
     let local_x = project_root != "" && unsafe { host_project_x_dependency(project) } != 0
     let extensions = [".kova", ".keel", ".bmeta"]
@@ -249,7 +248,7 @@ fn resolve_module_import(st: CompilerState, project: i64, dir: String, root: Str
             if resolved != "" { return resolved }
         }
     }
-    if first == "core" && !core_obs {
+    if first == "core" && !bundled_core {
         // Probe every project-local spelling before consulting the bundled
         // distribution so a local `.keel` cannot lose to a bundled `.kova`.
         for extension in extensions {
@@ -264,7 +263,7 @@ fn resolve_module_import(st: CompilerState, project: i64, dir: String, root: Str
     }
     for extension in extensions {
         let mut resolved = ""
-        if first == "std" || first == "rt" || core_obs || x_package {
+        if first == "std" || first == "rt" || bundled_core || x_package {
             if first == "rt" { resolved = resolve_logical_runtime_import(st, relative, extension) }
             if resolved == "" { resolved = resolve_bundled_import(st, dir, relative, leaf, extension, project_root) }
         } else {
@@ -382,6 +381,21 @@ fn check_internal_module_import(st: CompilerState, pos: i64, name: String) -> bo
     }
     report_error_at(st, pos, "E0925", "cannot import internal module `" + name + "`")
     return false
+}
+
+// Only the two bundled compatibility files can re-export core declarations.
+fn runtime_compat_target(name: String, owner: String, file: String) -> String {
+    let relative = if name == "rt.atomic" && owner == "core.atomic_compat" { "atomic.keel" }
+        else if name == "rt.obs.task_context" && owner == "core.obs.task_context_compat" { "obs/task_context.keel" }
+        else { return "" }
+    let distribution = host_source_root()
+    for dir in ["runtime", "rt"] {
+        let facade = canonical_file(path_join(path_join(distribution, dir), relative))
+        if facade != "" && file == facade {
+            return if name == "rt.atomic" { "core.atomic" } else { "core.obs.task_context" }
+        }
+    }
+    return ""
 }
 
 fn load_module_exports(st: CompilerState, loader: ProgramLoader, root: String, file: String,
@@ -616,6 +630,7 @@ fn load_module_exports(st: CompilerState, loader: ProgramLoader, root: String, f
         }
         let resolved = resolve_module_import(st, project, dir, root, first, name, relative, leaf)
         let mut owner = name
+        let mut compat_module: i64 = -1
         if str_eq(resolved, "") {
             if !has_virtual_import(name) {
                 let suggestion = standard_module_suggestion(name)
@@ -640,13 +655,20 @@ fn load_module_exports(st: CompilerState, loader: ProgramLoader, root: String, f
             let imported = ivec_get(loaded, find_indexed_loaded_path(path_index, paths, resolved)) - 2
             if imported >= 0 {
                 owner = svec_get(st.module_packages, imported)
-                if !check_internal_module_import(st, import_pos, owner) { return false }
+                let target = if ivec_get(st.internal_source_modules, imported) != 0 {
+                    runtime_compat_target(name, owner, resolved)
+                } else { "" }
+                if target != "" {
+                    compat_module = imported
+                    owner = target
+                } else if !check_internal_module_import(st, import_pos, owner) { return false }
             }
         }
         let mut binding = 0
         while binding < svec_len(bindings) {
             st.package_imports.push(PackageImport { module: module, position: import_pos, end: import_end,
-                owner: owner, path: name, binding: svec_get(bindings, binding), item: svec_get(items, binding) })
+                owner: owner, path: name, binding: svec_get(bindings, binding), item: svec_get(items, binding),
+                compat_module: compat_module })
             binding += 1
         }
         if snapshot != 0 {
