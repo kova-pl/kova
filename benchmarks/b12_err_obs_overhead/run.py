@@ -374,6 +374,10 @@ def build_error_programs(kova, work, env):
                            "-o", binaries["cpp-exceptions"]],
     }
     for profile, spec in specs.items():
+        if profile != "keel-o3" and not shutil.which(spec[0], path=env.get("PATH")):
+            print(f"{spec[0]} unavailable: skipping {profile} baseline", file=sys.stderr)
+            del binaries[profile]
+            continue
         print(f"build error profile {profile}", file=sys.stderr, flush=True)
         command(spec, env=env, cwd=work)
     return binaries
@@ -386,7 +390,7 @@ def measure_error_workload(binaries, calls, rounds, warmup, env):
         checksum = expected_checksum(calls, rate)
         for round_index in range(-warmup, rounds):
             tag = "warmup" if round_index < 0 else f"round {round_index + 1}"
-            for profile in rotated(ERROR_PROFILES, rate_index + max(round_index, 0)):
+            for profile in rotated(tuple(binaries), rate_index + max(round_index, 0)):
                 print(
                     f"error rate={rate}% {profile} {tag}",
                     file=sys.stderr,
@@ -462,8 +466,12 @@ def build_http_programs(kova, work, env, headers):
         f"--link-lib={obs_runtime_archive(kova)}",
     ], env=env, cwd=work)
     print("build HTTP load generator", file=sys.stderr, flush=True)
-    command(["go", "build", "-trimpath", "-o", loadgen, loadgen_source],
-            env=env, cwd=work)
+    if shutil.which("go", path=env.get("PATH")):
+        command(["go", "build", "-trimpath", "-o", loadgen, loadgen_source],
+                env=env, cwd=work)
+    else:
+        print("Go unavailable: using Python HTTP load generator", file=sys.stderr)
+        loadgen = None
     return {
         "off": server_off,
         "stub_idle": server_stub,
@@ -990,8 +998,9 @@ def validate_loadgen(data, requests):
 
 
 def run_loadgen(loadgen, port, requests, env):
+    prefix = [loadgen] if loadgen else [sys.executable, SUITE_PATH / "obs_overhead/loadgen.py"]
     result = command([
-        loadgen, "-port", port, "-workers", HTTP_CONNECTIONS,
+        *prefix, "-port", port, "-workers", HTTP_CONNECTIONS,
         "-requests", requests, "-warmup", HTTP_WARMUP_PER_CONNECTION,
     ], env=env, timeout=120)
     try:
@@ -1154,13 +1163,13 @@ def measure_http_workload(binaries, base_env, obsd, requests, rounds, warmup):
     return samples
 
 
-def aggregate_error_samples(samples, calls):
+def aggregate_error_samples(samples, calls, selected_profiles=ERROR_PROFILES):
     rates = {}
     for rate in ERROR_RATES:
         ok, errors = expected_counts(calls, rate)
         checksum = expected_checksum(calls, rate)
         profiles = {}
-        for profile in ERROR_PROFILES:
+        for profile in selected_profiles:
             rows = sorted(
                 (row for row in samples if row["rate"] == rate and row["profile"] == profile),
                 key=lambda row: row["round"],
@@ -1250,10 +1259,11 @@ def collect_provenance(kova, obsd_path, rounds, warmup, smoke, suite_hash):
         "timestamp_utc": datetime.now(timezone.utc).isoformat(timespec="microseconds"),
         "toolchains": {
             "kova": probe_value((kova, "--version"), fallback="version unavailable"),
-            "go": value("go", "version"),
-            "rustc": value("rustc", "--version"),
+            "go": probe_value(("go", "version")),
+            "http_load_generator": "go" if shutil.which("go") else "python asyncio",
+            "rustc": probe_value(("rustc", "--version")),
             "clang": value("clang", "--version").splitlines()[0],
-            "clang++": value("clang++", "--version").splitlines()[0],
+            "clang++": probe_value(("clang++", "--version")).splitlines()[0],
             "openssl": probe_value(("openssl", "version")),
             "keel_obsd_sha256": sha256(obsd_path) if obsd_path is not None else None,
             "python": platform.python_version(),
@@ -1326,7 +1336,7 @@ def report_markdown(report, json_sha256):
         )
         keel_rows = error_metrics[str(rate)]["keel-o3"]["metrics"]
         keel_ns = keel_rows["ns_per_call"]["median"]
-        for profile in ERROR_PROFILES:
+        for profile in configuration["error_profiles"]:
             measured = error_metrics[str(rate)][profile]
             metrics = measured["metrics"]
             verification = measured["verification"]
@@ -1530,7 +1540,7 @@ def verify_sync(directory):
 
 
 def make_report(meta, configuration, error_samples, http_samples):
-    error_metrics = aggregate_error_samples(error_samples, configuration["error_calls"])
+    error_metrics = aggregate_error_samples(error_samples, configuration["error_calls"], configuration["error_profiles"])
     http_profiles = aggregate_http_samples(http_samples)
     deltas = compute_http_deltas(http_profiles)
     verification_rates = {}
@@ -1563,7 +1573,7 @@ def make_report(meta, configuration, error_samples, http_samples):
             "ok": ok,
             "err": errors,
             "checksum": expected_checksum(calls, rate),
-            "profiles": list(ERROR_PROFILES),
+            "profiles": list(configuration["error_profiles"]),
         }
     live_expected = (
         configuration["http_requests"] + 1
@@ -1655,6 +1665,7 @@ def run_benchmark(args, kova):
         work = Path(temporary)
         env = environment(work)
         error_binaries = build_error_programs(kova, work, env)
+        configuration["error_profiles"] = list(error_binaries)
         error_samples = measure_error_workload(
             error_binaries,
             configuration["error_calls"],
