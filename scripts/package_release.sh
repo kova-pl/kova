@@ -115,6 +115,12 @@ elif [[ "${KOVA_SKIP_SYSROOT_STUBS:-0}" != "1" ]] && { [[ "$target" == macos-arm
     python3 "$root/scripts/build_sysroot_stubs.py" --output-dir "$package/lib/sysroot" --target "$target"
 fi
 cp -R "$root/core" "$root/std" "$root/x" "$package/"
+# Keep the same runtime source surface as the CMake SDK install.
+while IFS= read -r -d '' source; do
+    relative=${source#"$root/"}
+    mkdir -p "$package/${relative%/*}"
+    cp "$source" "$package/$relative"
+done < <(find "$root/runtime" -type f \( -name '*.kova' -o -name '*.def' \) -print0)
 cp -R "$build/index" "$package/index"
 mkdir -p "$package/include"
 cp -R "$root/runtime/abi/include/keel" "$package/include/"
@@ -229,6 +235,7 @@ fi
     "$compiler" fetch smoke --offline
     cat > smoke/src/main.kova <<'KEEL'
 package smoke
+import std.collections.resource.semantic
 import std.mem
 import std.sync
 
@@ -257,7 +264,8 @@ for bundled in sys.argv[1:]:
     expected = Path(bundled).resolve()
     if expected not in resolved:
         sys.exit(f"Package smoke expected bundled {expected} in the semantic snapshot.")
-' "$work/unpacked/$name/std/sync/sync.kova" "$work/unpacked/$name/core/obs/ledger.kova"
+' "$work/unpacked/$name/std/sync/sync.kova" "$work/unpacked/$name/core/obs/ledger.kova" \
+  "$work/unpacked/$name/runtime/atomic.kova"
     node "$root/editors/vscode/test_lsp_stdio.mjs" "$compiler"
 )
 
