@@ -87,6 +87,22 @@ class SyntaxPruneAndAnnotationsTests(unittest.TestCase):
         for name in internal:
             self.assertTrue(any(f"`@{name}`" in message for message in migrations), name)
 
+    def test_comptime_casts_require_canonical_string_spelling(self):
+        cases = [
+            'fn f() -> String { return comptime { "keel" as TYPE } }',
+            '''fn f() -> i64 {
+    return comptime { match "keel" { "keel" as TYPE => 1, _ => 0 } }
+}''',
+        ]
+        for template in cases:
+            self.check(template.replace("TYPE", "String") + "\n", status=0)
+            for spelling in ("string", "str"):
+                source = template.replace("TYPE", spelling) + "\n"
+                with self.subTest(source=source):
+                    diagnostics = json.loads(self.check(source))["diagnostics"]
+                    self.assertEqual([item["code"] for item in diagnostics], ["E0920"])
+                    self.assertIn("use `String`", diagnostics[0]["message"])
+
     def test_agent_migration_hint(self):
         source = '@inline\nfn f() {}\n'
         entries = [json.loads(line) for line in self.check(source, mode="--format=agent").splitlines()]
