@@ -184,27 +184,16 @@ fn parse_primary(st: CompilerState) -> String {
         }
         let module = if compiler_builtin { -1 } else { token_package(st, root_pos) }
         let strict = qualified_package(st, module)
-        let mut imported = ""
-        if strict {
-            if lookup_var(st, name) < 0 {
-                let binding = sym_index_find(st.package_import_index, package_import_key(module, name))
-                if binding >= 0 {
-                    let import = st.package_imports.index_get(binding)
-                    let dot = import_variant_dot(import.item)
-                    if dot >= 0 {
-                        let ty = imported_enum_type(st, import, dot)
-                        return parse_enum_constructor(st, pos, ty, str_slice(import.item, dot + 1, str_len(import.item)))
-                    }
-                }
-                imported = resolve_package_binding(st, pos, name, false)
+        if strict && lookup_var(st, name) < 0 {
+            let binding = primary_import_variant(st, module, name)
+            if binding >= 0 {
+                let import = st.package_imports.index_get(binding)
+                let dot = import_variant_dot(import.item)
+                let ty = imported_enum_type(st, import, dot)
+                return parse_enum_constructor(st, pos, ty, str_slice(import.item, dot + 1, str_len(import.item)))
             }
-        } else if !compiler_builtin {
-            imported = lazy_call_binding(st, module, name)
-            if imported == "" { imported = legacy_package_call_binding(st, module, name) }
         }
-        if !strict && !compiler_builtin && str_eq(imported, "") {
-            imported = explicit_import_binding(st, module, name)
-        }
+        let imported = if compiler_builtin { "" } else { primary_import_binding(st, pos, module, name, strict) }
         let has_import = !str_eq(imported, "")
         if has_import { name = imported }
         if !compiler_builtin && !has_import && str_eq(name, "ptr") &&
@@ -314,7 +303,8 @@ fn parse_primary(st: CompilerState) -> String {
             name = std_io_eprintln_name()
         }
         if consume_kind(st, 40) {
-            if type_args == 0 && (str_eq(name, "Some") || str_eq(name, "Ok") || str_eq(name, "Err")) {
+            if type_args == 0 && is_wrapper_constructor(name) && (compiler_builtin ||
+                (!has_import && var_id < 0 && lookup_fn(st, name) < 0 && lookup_function_template(st, name) == 0)) {
                 return parse_constructor(st, pos, name)
             }
             return track_scoped_allocation(st, parse_call(st, pos, name, type_args,
@@ -478,6 +468,10 @@ fn parse_primary(st: CompilerState) -> String {
     advance(st)
     set_last_ty(st, -1)
     return "(int 0)"
+}
+
+fn is_wrapper_constructor(name: String) -> bool {
+    return name == "Some" || name == "Ok" || name == "Err"
 }
 
 fn parse_constructor(st: CompilerState, pos: i64, name: String) -> String {

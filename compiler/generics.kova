@@ -469,8 +469,6 @@ fn note_generic_effect_arguments(st: CompilerState, signature: i64, locals: Vec[
 fn check_generic_direct_call(st: CompilerState, parameters: i64, signature: i64,
                              locals: Vec[GenericBodyBinding], pos: i64, open: i64) -> bool {
     let name = token_text(st, pos)
-    // The parser handles these unqualified constructors before local calls.
-    if open == pos + 1 && (name == "Some" || name == "Ok" || name == "Err") { return true }
     let binding = generic_definition_binding_index(st, locals, name)
     if binding >= 0 {
         if read_state_cell(st.effect_scope) != 0 {
@@ -482,11 +480,23 @@ fn check_generic_direct_call(st: CompilerState, parameters: i64, signature: i64,
         }
         return true
     }
-    let target = generic_definition_call_name(st, pos, name)
+    let module = token_package(st, pos)
+    let strict = qualified_package(st, module)
+    if strict && primary_import_variant(st, module, name) >= 0 { return true }
+    let saved = cur_pos(st)
+    set_pos(st, pos + 1)
+    let imported = primary_import_binding(st, pos, module, name, strict)
+    set_pos(st, saved)
+    let target = if imported != "" { imported }
+        else if strict && type_parameter_index(st, parameters, name) < 0 { local_package_name(st, pos, name, false) }
+        else { name }
     let template = lookup_function_template(st, target)
-    check_generic_definition_call(st, parameters, locals, template, open + 1)
     let id = lookup_fn(st, target)
-    let resolved = if id < 0 && target == "eprintln" { lookup_fn(st, std_io_eprintln_name()) } else { id }
+    if open == pos + 1 && imported == "" && template == 0 && id < 0 && is_wrapper_constructor(target) { return true }
+    check_generic_definition_call(st, parameters, locals, template, open + 1)
+    let resolved = if !strict && id < 0 && template == 0 && target == "eprintln" {
+        lookup_fn(st, std_io_eprintln_name())
+    } else { id }
     if resolved >= 0 || template != 0 {
         record_tidy_call(st, pos, if template != 0 { ivec_get(template, 0) } else { ivec_get(st.fn_positions, resolved) })
     }
