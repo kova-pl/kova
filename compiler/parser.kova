@@ -14,6 +14,7 @@ import generics
 import scalar_literals
 import value_equality
 import move_flow
+import kinds.{TOK_DERIVE_TYPE, TOK_LBRACE, TOK_DOT, AGG_ENUM}
 import hir_frontend
 import hir_kir
 import evacuation
@@ -48,6 +49,16 @@ fn parse_primary(st: CompilerState) -> String {
     let k: i64 = peek_kind(st)
     if branch_hint_start(st) {
         return parse_branch_hint(st)
+    }
+    if k == TOK_DERIVE_TYPE {
+        let pos = cur_pos(st)
+        let ty = parse_derived_type(st)
+        if peek_kind(st) == TOK_LBRACE { return parse_struct_literal(st, pos, ty) }
+        let _dot = expect_kind(st, TOK_DOT, "`.` after derived type")
+        if aggregate_kind(st, ty) == AGG_ENUM && lookup_member(st, ty, peek_text(st)) >= 0 {
+            return parse_enum_literal(st, ty)
+        }
+        return track_scoped_allocation(st, parse_method_call(st, ty, "", false))
     }
     if k == 24 { return track_scoped_allocation(st, parse_template(st)) }
     if k == 91 { return parse_slice_literal(st) }
@@ -2475,6 +2486,8 @@ fn parse_static_method_call(st: CompilerState, receiver_ty: i64, type_parameter:
 fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, receiver: String,
                                          instance: bool, type_parameter: i64, defer_receiver: bool) -> String {
     let pos: i64 = cur_pos(st)
+    // Negative offsets are compiler-generated method tokens carrying a validated trait.
+    let derived_target = ivec_get(st.tok_offsets, pos)
     let projection = if instance { read_state_cell(st.projection_place) } else { 0 }
     let name: String = peek_text(st)
     if !expect_kind(st, 1, "a method name") {
@@ -2485,7 +2498,9 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
     let kind: i64 = aggregate_kind(st, owner)
     let mut bound: i64 = -1
     let mut bound_error: bool = false
-    if instance {
+    if instance && derived_target < -1 {
+        bound = -2 - derived_target
+    } else if instance {
         let parameter = receiver_type_parameter(st, receiver)
         bound = param_trait_bound(st, parameter, owner, name)
         if bound == -2 {
@@ -2514,6 +2529,7 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
         template = lookup_function_template(st, template_name)
     }
     if bound >= 0 {
+        if derived_target < -1 { template = 0 }
         let trait_name: String = trait_impl_method_name(st, bound, owner, name)
         let trait_template: i64 = lookup_function_template(st, trait_name)
         if trait_template != 0 {
@@ -2528,7 +2544,7 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
             template = lookup_function_template(st, trait_name)
         }
     }
-    if template == 0 && kind >= 1 && kind <= 3 && aggregate_arguments(st, owner) != 0 {
+    if template == 0 && derived_target >= -1 && kind >= 1 && kind <= 3 && aggregate_arguments(st, owner) != 0 {
         template_name = impl_template_name(package_declaration_name(st, ivec_get(aggregate_entry(st, owner), 0)), name)
         template = lookup_function_template(st, template_name)
     }
@@ -2584,7 +2600,7 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
         if explicit == 0 && str_eq(name, "evacuate") && (is_arena_manager(st, owner) || is_custom_mem_manager(st, owner)) {
             return parse_evacuation(st, pos, receiver, true)
         }
-        let builtin: String = parse_builtin_method(st, pos, receiver_ty, receiver, name, explicit)
+        let builtin: String = if derived_target < -1 { "" } else { parse_builtin_method(st, pos, receiver_ty, receiver, name, explicit) }
         if !str_eq(builtin, "") { return builtin }
         if aggregate_kind(st, receiver_ty) == 8 {
             return parse_dyn_call(st, pos, receiver_ty, receiver, name, explicit)
@@ -2602,12 +2618,13 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
     let mut target: String = name
     let mut id: i64 = -1
     if kind >= 1 && kind <= 3 && !bound_error && (instance || type_parameter < 0) {
-        if instance && !through_bound {
+        if instance && !through_bound && derived_target >= 0 {
             check_named_type_access(st, pos, owner)
         }
         target = method_name(st, owner, name)
         id = lookup_fn(st, target)
     }
+    if derived_target < -1 { id = -1 }
     if instance && explicit == 0 {
         let permitted = str_eq(name, "spawn_with_permit") && declaration_in_package(st, owner, "std.task", "SpawnPermit")
         if permitted && id < 0 { id = container_method(st, pos, receiver, owner, name) }
