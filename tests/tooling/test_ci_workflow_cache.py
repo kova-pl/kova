@@ -613,7 +613,7 @@ class WorkflowCacheTests(unittest.TestCase):
         self.assertIn(name, gate["needs"])
         step = next(step for step in gate["steps"] if "COLD_SEED_RESULT" in step.get("env", {}))
         self.assertEqual(step["env"]["COLD_SEED_RESULT"], "${{ needs.linux-x64-cold-seed.result }}")
-        self.assertIn("false:skipped|true:success", step["run"])
+        self.assertIn("false:skipped:*|true:success:false|true:skipped:true", step["run"])
         ci_steps = ci["jobs"][name]["steps"]
         ci_cold = next(step for step in ci_steps
                        if step.get("name") == "Verify cold-seed bootstrap fixed point")

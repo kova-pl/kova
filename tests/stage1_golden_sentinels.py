@@ -20,7 +20,7 @@ FIXTURES = ROOT / "tests" / "stage1_conformance"
 MANIFEST = Path(__file__).with_name("stage1_golden_manifest.json")
 SENTINEL_COUNT = 228
 # Sorted invocation identities from the expanded parity gate.
-SENTINEL_INVENTORY_SHA256 = "6b1e4187367990734451012478115abef4922b394e4b1687082df5080c044129"
+SENTINEL_INVENTORY_SHA256 = "f9ca948aab8441d716f505cbb1e9c6adb9643d5c8d59ea0f25be65953a90059d"
 WORK_PREFIX = "@work/"
 LOCATION = r"(.+):([1-9][0-9]*):([1-9][0-9]*)"
 ERROR = r"error\[([^\]]*)\]:"
@@ -171,7 +171,7 @@ def prepare_bundled_extension(compiler, work, project):
                   "package x.bundle_probe\npub fn bundled_answer() -> i64 { return 42 }\n")
     write_fixture(work / "extension-caller/x/bundle_probe/bundle_probe.kova",
                   "package x.bundle_probe\n")
-    write_fixture(project / "mod.kova", '{name: "bundled_extension", version: "0.1.0"}\n')
+    write_fixture(project / "mod.kova", 'Mod {name: "bundled_extension", version: "0.1.0"}\n')
     write_fixture(project / "src/main.kova", """package bundled_extension
 import x.bundle_probe.{bundled_answer}
 pub fn main() -> i64 {
@@ -184,8 +184,8 @@ pub fn main() -> i64 {
 def prepare_x_dependency(compiler, work, project, env):
     dependency = work / "x-dependency"
     write_fixture(project / "mod.kova",
-                  '{name: "x_alias", version: "0.1.0", deps: {x: {package: "x_dependency", path: "../x-dependency"}}}\n')
-    write_fixture(dependency / "mod.kova", '{name: "x_dependency", version: "0.1.0"}\n')
+                  'Mod {name: "x_alias", version: "0.1.0", deps: {x: {package: "x_dependency", path: "../x-dependency"}}}\n')
+    write_fixture(dependency / "mod.kova", 'Mod {name: "x_dependency", version: "0.1.0"}\n')
     write_fixture(dependency / "src/lib.kova", "package x_dependency\npub fn x_answer() -> i64 { return 42 }\n")
     write_fixture(dependency / "src/pg.kova", "package x_dependency.pg\npub fn x_pg_answer() -> i64 { return 42 }\n")
     write_fixture(project / "src/main.kova", """package x_alias

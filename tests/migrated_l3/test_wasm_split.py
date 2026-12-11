@@ -190,7 +190,7 @@ class CompilerTestCase(unittest.TestCase):
             "KEEL_LOCAL_CACHE_DIR": str(self.cache / "local"),
             "KEEL_CACHE_DIR": str(self.cache / "local"),
         }
-        (self.project / "mod.kova").write_text('{name: "app", version: "0.1.0"}\n', encoding="utf-8")
+        (self.project / "mod.kova").write_text('Mod {name: "app", version: "0.1.0"}\n', encoding="utf-8")
         (self.project / "main.kova").write_text(SOURCE, encoding="utf-8", newline="\n")
         for name, text in MODULES.items():
             (self.project / name).write_text(text, encoding="utf-8")

@@ -502,7 +502,7 @@ pub fn build_batch(items: i64) -> String {
     return text
 }
 """
-    write(work / "mod.kova", '.{name: "app"}\n')
+    write(work / "mod.kova", 'Mod {name: "app"}\n')
     write(work / "src/main.kova", program)
     source = work / "src/main.kova"
     profile_path = work / "profile with spaces.json"

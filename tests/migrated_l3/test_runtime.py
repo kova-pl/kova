@@ -1057,7 +1057,7 @@ def verify_runtime(compiler):
         source.write_text(KEEL_MAIN, encoding="utf-8")
         (project / "runtime_probe.c").write_text(C_PROBE, encoding="utf-8")
         (project / "mod.kova").write_text(
-            '.{ name: "runtime_probe", capabilities: [.fs, .proc, .env, .ffi, .unsafe], }\n',
+            'Mod { name: "runtime_probe", capabilities: [.fs, .proc, .env, .ffi, .unsafe], }\n',
             encoding="utf-8",
         )
         headers = json.dumps(f"-iquote{INCLUDE_DIR}", ensure_ascii=False)

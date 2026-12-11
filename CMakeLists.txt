@@ -73,6 +73,8 @@ set(KEEL_PREBUILT_STAGE1_OBJECTS "" CACHE PATH "Directory of verified Stage-1 li
 set(KEEL_PREBUILT_RUNTIME_CORE_DIR "" CACHE PATH "Directory of the verified Kova runtime archive")
 set(KEEL_RUNTIME_CORE_PRODUCER_KEY "" CACHE STRING "Cache key of the compiler producing the Kova runtime")
 
+set(_keel_backend_candidate "${KEEL_BOOTSTRAP_BACKEND_RSP}")
+set(_keel_prebuilt_backend_inputs "")
 if(KOVA_PREBUILT_COMPILER AND NOT KEEL_PREBUILT_STAGE1_COMPILER)
     if(KOVA_BOOTSTRAP AND NOT KOVA_BOOTSTRAP STREQUAL KOVA_PREBUILT_COMPILER)
         message(FATAL_ERROR "KOVA_PREBUILT_COMPILER and KOVA_BOOTSTRAP select different compilers")
@@ -82,8 +84,25 @@ if(KOVA_PREBUILT_COMPILER AND NOT KEEL_PREBUILT_STAGE1_COMPILER)
     if(NOT KEEL_BOOTSTRAP_BACKEND_RSP AND NOT KEEL_CACHE_STAGE1_OBJECTS AND NOT KEEL_SHARED_LLVM_BRIDGE)
         get_filename_component(_keel_prebuilt_dir "${KOVA_PREBUILT_COMPILER}" DIRECTORY)
         if(EXISTS "${_keel_prebuilt_dir}/keel_backend_libs.rsp")
-            set(KEEL_BOOTSTRAP_BACKEND_RSP "${_keel_prebuilt_dir}/keel_backend_libs.rsp")
+            set(_keel_backend_candidate "${_keel_prebuilt_dir}/keel_backend_libs.rsp")
         endif()
+    endif()
+endif()
+
+if(_keel_backend_candidate)
+    include(cmake/KeelBootstrapBackend.cmake)
+    keel_read_bootstrap_backend("${_keel_backend_candidate}" _keel_prebuilt_backend_inputs _keel_backend_error)
+    if(NOT _keel_backend_error AND NOT KEEL_PREBUILT_STAGE1_COMPILER)
+        keel_check_bootstrap_host_shims("${_keel_backend_candidate}" _keel_backend_error
+            ${_keel_prebuilt_backend_inputs})
+    endif()
+    if(NOT _keel_backend_error)
+        set(KEEL_BOOTSTRAP_BACKEND_RSP "${_keel_backend_candidate}")
+    elseif(KEEL_BOOTSTRAP_BACKEND_RSP)
+        message(FATAL_ERROR "${_keel_backend_error}")
+    else()
+        message(STATUS "${_keel_backend_error}. Building the native runtime with the prebuilt compiler.")
+        set(_keel_prebuilt_backend_inputs "")
     endif()
 endif()
 
@@ -770,6 +789,7 @@ add_library(keel_rt_sys_objects OBJECT
     runtime/native/rt_fs.c
     runtime/native/rt_host_os.c
     runtime/native/rt_hotpatch.c
+    runtime/native/rt_host_cache.c
     runtime/native/rt_os_crypto.c
     runtime/native/rt_crypto_openssl.c
     runtime/native/rt_crypto_provider.c
@@ -783,7 +803,8 @@ endif()
 # Release executables can select these entry objects ahead of keel_rt.
 # The full runtime remains available to diagnostics clients and embedders.
 add_library(keel_rt_compact_objects OBJECT
-    runtime/native/keel_rt.c runtime/native/rt_debug.c runtime/native/rt_host_os.c)
+    runtime/native/keel_rt.c runtime/native/rt_debug.c runtime/native/rt_host_os.c
+    runtime/native/rt_host_cache.c)
 if(MSVC)
     set_source_files_properties(runtime/native/rt_host_os.c PROPERTIES COMPILE_OPTIONS "/W3")
 else()
@@ -1251,14 +1272,7 @@ file(CONFIGURE OUTPUT "${_keel_std_source_manifest}" CONTENT "@_keel_std_source_
 set(_keel_bootstrap_source_deps ${_keel_stage1_sources} ${_keel_std_sources}
     ${_keel_shared_core_sources} "${_keel_std_source_manifest}")
 set(_keel_backend_rsp "${CMAKE_CURRENT_BINARY_DIR}/keel_backend_libs.rsp")
-set(_keel_prebuilt_backend_inputs "")
 if(KEEL_BOOTSTRAP_BACKEND_RSP)
-    if((NOT KOVA_BOOTSTRAP AND NOT KEEL_PREBUILT_STAGE1_COMPILER)
-       OR NOT EXISTS "${KEEL_BOOTSTRAP_BACKEND_RSP}"
-       OR IS_DIRECTORY "${KEEL_BOOTSTRAP_BACKEND_RSP}")
-        message(FATAL_ERROR
-            "KEEL_BOOTSTRAP_BACKEND_RSP requires an existing response file and KOVA_BOOTSTRAP or KEEL_PREBUILT_STAGE1_COMPILER")
-    endif()
     set(_keel_backend_rsp "${KEEL_BOOTSTRAP_BACKEND_RSP}")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_keel_backend_rsp}")
     file(STRINGS "${_keel_backend_rsp}" _keel_unexpanded_link_entries REGEX "\\$<" LIMIT_COUNT 1)
@@ -1917,6 +1931,7 @@ endif()
 # Native sync and obs export roots compile their imported Kova implementation
 # into kova_rt_core. The freestanding GC pack below has its own export root.
 file(GLOB _kova_rt_subsystem_candidates CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/*/c_abi_exports.kova"
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/*/c_abi_exports.kova")
 set(_kova_rt_subsystem_roots)
 foreach(piece IN LISTS _kova_rt_subsystem_candidates)
@@ -2392,7 +2407,7 @@ foreach(_fixture IN ITEMS v1_p0_hir_selfcheck obs_agent_stream_test win64_path_v
                 "${_keel_public_exe}" "${_source_name}")
     set_tests_properties(kova_stage1_${_fixture} PROPERTIES TIMEOUT 660)
 endforeach()
-foreach(_case IN ITEMS word-width stdin managers)
+foreach(_case IN ITEMS word-width stdin managers relative-import-root)
     add_test(NAME kova_stage1_${_case}
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stage1_v044.py"
                 "${_keel_public_exe}" "${_case}")
@@ -2898,7 +2913,12 @@ endif()
 add_test(NAME kova_native_extensions
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_native_kova_extensions.py"
         "${_keel_public_exe}" native)
-set_tests_properties(kova_native_extensions PROPERTIES TIMEOUT 300)
+set_tests_properties(kova_native_extensions PROPERTIES TIMEOUT 600)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64"
+   AND CMAKE_BUILD_TYPE STREQUAL "Release")
+    # Reserve all four release CI slots for the cold build to avoid oversubscription.
+    set_tests_properties(kova_native_extensions PROPERTIES PROCESSORS 4)
+endif()
 if(KEEL_HAS_RUNTIME_wasm32)
     add_test(NAME kova_native_extensions_wasm
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_native_kova_extensions.py"

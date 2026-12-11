@@ -174,10 +174,10 @@ import sys
 # Native host APIs belong behind a runtime or backend entry point. Keep the
 # accepted C library surface explicit, including the approved math functions.
 portable_libc = set("""
-    malloc calloc realloc free memcpy memmove memset memcmp strlen strcmp
-    strncmp strchr fopen fclose fread fwrite fseek ftell fflush fputs getenv
+    malloc calloc realloc free memcpy memmove memset memcmp memchr strlen strcmp
+    strncmp strchr strrchr fopen fclose fread fwrite fseek ftell fflush fputs getenv
     exit abort copysign ilogb ldexp sqrt fabs floor ceil round trunc sin cos
-    tan exp log pow fmod fma isnan isinf
+    tan exp log pow fmod fma fmin fmax isnan isinf
 """.split())
 owned_symbol = re.compile(r"(?:keel|rt)_[A-Za-z0-9_]+")
 rejected = {}

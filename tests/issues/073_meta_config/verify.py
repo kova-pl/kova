@@ -126,7 +126,7 @@ def verify_inspect(kova, env, temporary):
     project = temporary / "package"
     (project / "src").mkdir(parents=True)
     (project / "mod.kova").write_text(
-        '{ name: "wire_audit_fixture", version: "0.1.0", keel: "0.2.0" }\n'
+        'Mod { name: "wire_audit_fixture", version: "0.1.0", keel: "0.2.0" }\n'
     )
     (project / "src" / "lib.kova").write_text(
         "package wire_audit_fixture\nimport peer\nimport dependency\n"

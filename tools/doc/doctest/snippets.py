@@ -7,7 +7,7 @@ from pathlib import Path
 
 from extract import Line, erase_block_docs, lexemes
 
-SOURCE = "_keel_doctest_example.kova"
+SOURCE = "_kova_doctest_example.kova"
 PACKAGE = re.compile(r"[ \t]*package\b")
 PACKAGE_NAME = re.compile(r"(\s*package\s+)([A-Za-z_]\w*(?:\s*\.\s*[A-Za-z_]\w*)*)")
 IMPORT = re.compile(r"\s*(?:lazy\s+)?import\s+([A-Za-z_]\w*(?:\s*\.\s*[A-Za-z_]\w*)*)")

@@ -2,7 +2,7 @@
 
 Run `python3 tools/lsp/rename/server.py` with Python 3.10 or later. The standalone server accepts LSP `Content-Length` frames and newline-delimited JSON-RPC on stdin. Each reply uses the request's transport.
 
-Initialize the server with `rootUri`, `workspaceFolders`, or both. The rename index uses `.kova` and `.kova` files under those roots, their source imports, and open documents. It applies full or incremental `textDocument/didChange` notifications to the open document overlay. All positions and ranges use zero-based UTF-16 coordinates.
+Initialize the server with `rootUri`, `workspaceFolders`, or both. The rename index uses `.kova` files under those roots, their source imports, and open documents. It applies full or incremental `textDocument/didChange` notifications to the open document overlay. All positions and ranges use zero-based UTF-16 coordinates.
 
 Ordinary import lookup uses the importing file, the compiler entry directory, and the nearest `mod.kova` to find sources. If those searches produce competing targets for an affected import, the server rejects the rename.
 

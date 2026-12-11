@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """FV2-01 (KOV-890): Structured `while` Loop Induction (`@loop_invariant` + `@decreases`)
-Automatic Z3 Proof DAG + Lean 4.14.0 Small-Kernel Replay Prover (`.kova` & `.kova`).
+Automatic Z3 Proof DAG + Lean 4.14.0 Small-Kernel Replay Prover (`.kova`).
 """
 
 from __future__ import annotations
@@ -576,7 +576,7 @@ def verify_structured_function(
     require_total: bool = True,
     source_ext: str = ".kova",
 ) -> dict[str, Any]:
-    if source_ext not in (".kova", ".kova"):
+    if source_ext != ".kova":
         return {"accepted": False, "verdict": "unsupported", "reason": f"unsupported_extension:{source_ext}"}
 
     try:

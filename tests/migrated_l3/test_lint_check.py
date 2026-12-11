@@ -201,12 +201,12 @@ class LintCheckMigrationTests(unittest.TestCase):
         return self.run_cli(['inspect', 'ai-context', *arguments], cwd=cwd, env=env, timeout=timeout)
 
     def write_lint_project(self):
-        self.write('mod.kova', '.{name: "lintdemo"}\n')
+        self.write('mod.kova', 'Mod {name: "lintdemo"}\n')
         self.write('src/main.kova', LINT_MAIN)
         self.write('src/helper.kova', 'package lintdemo.helper\n\npub fn ping() -> i64 { return 1 }\n')
 
     def write_ack_project(self):
-        self.write('mod.kova', '.{name: "ackdemo"}\n')
+        self.write('mod.kova', 'Mod {name: "ackdemo"}\n')
         self.write('src/main.kova', ACK_MAIN)
 
     def test_lint_detection_and_exit_codes(self):
@@ -523,7 +523,7 @@ class LintCheckMigrationTests(unittest.TestCase):
 
     def test_baseline_update_is_scoped(self):
         """C++ 830-895: updating one source must preserve the sibling's ledger entry."""
-        self.write('mod.kova', '.{name: "scoped"}\n')
+        self.write('mod.kova', 'Mod {name: "scoped"}\n')
         first = self.write('src/a.kova', SCOPED_TAIL.format(name='a'))
         second = self.write('src/b.kova', SCOPED_TAIL.format(name='b'))
         baseline_path = self.path('keel.baseline.json')
@@ -553,7 +553,7 @@ class LintCheckMigrationTests(unittest.TestCase):
 
     def test_lint_does_not_mutate_source(self):
         """C++ 897-930: lint preserves content, mtime, and inode."""
-        self.write('mod.kova', '.{name: "readonly"}\n')
+        self.write('mod.kova', 'Mod {name: "readonly"}\n')
         main = self.write('src/main.kova', 'package readonly.main\n\n@allow(W_TAIL_ALLOC_IN_LOOP, reason: "bounded cold path")\npub fn build_batch(items: i64) -> String {\n    let mut text = ""\n    let mut i = 0\n    while i < items {\n        text = text + "x"\n        i = i + 1\n    }\n    return text\n}\n')
         before_content = main.read_bytes()
         before_stat = main.stat()
@@ -585,7 +585,7 @@ class LintCheckMigrationTests(unittest.TestCase):
 
     def test_ai_hints_and_hard_error_immunity(self):
         """C++ 953-1028: AI candidate hints and hard-error/baseline immunity."""
-        self.write('mod.kova', '.{name: "aidemo"}\n')
+        self.write('mod.kova', 'Mod {name: "aidemo"}\n')
         leaf = self.write('src/leaf.kova', 'package aidemo.leaf\n\npub fn add(left: i64, right: i64) -> i64 {\n    return left + right\n}\n')
         hinted = self.run_lint(leaf, '--ai-hints', '--format=json')
         self.assertEqual(hinted.returncode, 0, f'--ai-hints must keep hints non-fatal: {hinted.stderr}')
@@ -684,7 +684,7 @@ class LintCheckMigrationTests(unittest.TestCase):
 
     def test_inspect_ai_context_json(self):
         """C++ 1073-1169: ai-context JSON, symbol filtering, human output, and acking."""
-        self.write('mod.kova', '.{name: "demo"}\n')
+        self.write('mod.kova', 'Mod {name: "demo"}\n')
         main = self.write('src/main.kova', AI_CONTEXT_MAIN)
         result = self.run_ai_context(main, '--format=json')
         self.assertEqual(result.returncode, 0, 'inspect ai-context must succeed: ' + result.stderr + result.stdout)
@@ -743,7 +743,7 @@ class LintCheckMigrationTests(unittest.TestCase):
 
     def test_ai_context_ack_argv_quotes_paths(self):
         """C++ 1171-1220: structured ack argv and shell-quoted spaced paths."""
-        self.write('mod.kova', '.{name: "spacedemo"}\n')
+        self.write('mod.kova', 'Mod {name: "spacedemo"}\n')
         main = self.write('dir with spaces/main.kova', 'package spacedemo.main\n\nstruct WidePayload {\n    a: i64,\n    b: i64,\n    c: i64,\n    d: i64,\n    e: i64,\n    f: i64,\n    g: i64,\n    h: i64,\n    i: i64,\n}\n\npub fn consume(payload: WidePayload) -> i64 {\n    return payload.a\n}\n\npub fn main() -> i64 {\n    return 0\n}\n')
         result = self.run_ai_context(main, '--format=json')
         self.assertEqual(result.returncode, 0, 'ai-context with a spaced path must succeed: ' + result.stderr + result.stdout)
@@ -766,7 +766,7 @@ class LintCheckMigrationTests(unittest.TestCase):
 
     def test_large_value_copy_lint(self):
         """C++ 1245-1294: large-value warning details and reasoned suppression."""
-        self.write('mod.kova', '.{name: "large"}\n')
+        self.write('mod.kova', 'Mod {name: "large"}\n')
         main = self.write('src/main.kova', LARGE_VALUE_MAIN)
         initial = self.run_lint(main, '--format=json')
         self.assertEqual(initial.returncode, 0, f'large value copy must be a non-fatal warning: {initial.stderr}')
@@ -785,7 +785,7 @@ class LintCheckMigrationTests(unittest.TestCase):
 
     def test_annotation_driven_lints(self):
         """C++ 1296-1356: allocation and suspension inside negative-effect annotations."""
-        self.write('mod.kova', '.{name: "annotated"}\n')
+        self.write('mod.kova', 'Mod {name: "annotated"}\n')
         alloc = self.write('src/alloc.kova', 'package demo.alloc\n\nimport std.collections\n\n@no_alloc\npub fn fast() -> i64 {\n    let values = Vec[i64].new()\n    return 0\n}\n')
         alloc_result = self.run_lint(alloc, '--format=json')
         alloc_warning = find_warning(json.loads(alloc_result.stdout), 'W_ALLOC_IN_NO_ALLOC')
@@ -804,7 +804,7 @@ class LintCheckMigrationTests(unittest.TestCase):
 
     def test_check_recursive_targets(self):
         """C++ 1358-1395: recursive, src/..., and post-`--` target routing."""
-        self.write('mod.kova', '.{name: "checkdemo"}\n')
+        self.write('mod.kova', 'Mod {name: "checkdemo"}\n')
         self.write('src/main.kova', 'package checkdemo.main\npub fn main() -> i64 { return 0 }\n')
         self.write('src/nested/bad.kova', 'package checkdemo.nested.bad\npub fn broken() -> i64 {\n    let value: i64 = "text"\n    return value\n}\n')
         human = self.run_check('./...', cwd=self.fixture)
@@ -825,7 +825,7 @@ class LintCheckMigrationTests(unittest.TestCase):
 
     def test_check_explicit_targets(self):
         """C++ 1397-1442: directory/files selection, JSON schema, paths, and lints."""
-        self.write('mod.kova', '.{name: "checkdemo"}\n')
+        self.write('mod.kova', 'Mod {name: "checkdemo"}\n')
         first = self.write('sub/a.kova', 'package checkdemo.a\npub fn a() -> i64 { let unused: i64 = 42; return 0 }\n')
         second = self.write('sub/b.kova', 'package checkdemo.b\npub fn b() -> i64 { return 1 }\n')
         self.write('other/bad.kova', 'package checkdemo.bad\npub fn broken() -> i64 { return "text" }\n')
@@ -855,7 +855,7 @@ class LintCheckMigrationTests(unittest.TestCase):
 
     def test_check_all_targets(self):
         """C++ 1444-1488: plain check versus --all-targets discovery and JSON counts."""
-        self.write('mod.kova', '.{name: "demo"}\n')
+        self.write('mod.kova', 'Mod {name: "demo"}\n')
         self.write('src/main.kova', 'package demo.main\npub fn main() -> i64 { return 0 }\n')
         self.write('src/lib.kova', 'package demo\npub fn answer() -> i64 { return 42 }\n')
         self.write('src/extra.kova', 'package demo.extra\npub fn broken() -> i64 {\n    let value: i64 = "nope"\n    return value\n}\n')
@@ -994,8 +994,8 @@ class LintCheckMigrationTests(unittest.TestCase):
         self.assertIn('"schema_version"', semantic.stdout, '--emit-sema-json must emit the Stage-1 snapshot')
         syntax = self.run_check(source, '--syntax-only', cwd=self.fixture)
         self.assertEqual(syntax.returncode, 0, '--syntax-only must succeed for valid source')
-        self.write('app/mod.kova', '{name: "app", paths: ["src"],\ndeps: .{mounted: .{package: "library", path: "../lib"}}}')
-        self.write('lib/mod.kova', '{name: "library", paths: ["src"]}')
+        self.write('app/mod.kova', 'Mod {name: "app", paths: ["src"],\ndeps: .{mounted: .{package: "library", path: "../lib"}}}')
+        self.write('lib/mod.kova', 'Mod {name: "library", paths: ["src"]}')
         self.write('lib/src/lib.kova', 'package library\npub fn answer() -> i64 { return 42 }\n')
         first = self.write('app/src/first.kova', 'package app.first\nimport mounted.{answer}\nfn main() -> i64 { return answer() }\n')
         second = self.write('app/src/second.kova', 'package app.second\nimport mounted.{answer}\nfn main() -> i64 { return answer() }\n')
@@ -1011,7 +1011,7 @@ class LintCheckMigrationTests(unittest.TestCase):
 
     def test_check_watch(self):
         """C++ 1963-2016: watch discovery excludes neighbors and repairs the target."""
-        self.write('mod.kova', '.{name: "watch"}\n')
+        self.write('mod.kova', 'Mod {name: "watch"}\n')
         untargeted = self.write('sub/untargeted.kova', 'package watch.untargeted\npub fn broken() -> i64 { return "text" }\n')
         added = self.path('sub/added.kova')
         ignored = self.path('other/ignored.kova')

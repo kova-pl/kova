@@ -166,7 +166,7 @@ def check_overlay_parity(root):
     source = root / "src"
     source.mkdir(parents=True)
     manifest = root / "mod.kova"
-    manifest.write_text('.{name: "app", version: "0.1.0"}\n')
+    manifest.write_text('Mod {name: "app", version: "0.1.0"}\n')
     entry = source / "main.kova"
     entry.write_text("""package app
 import leaf.{leaf_value}
@@ -297,7 +297,7 @@ pub fn calculate(item: Payload) -> i64 {
         manifest.write_text("invalid manifest\n")
         _, failed = check("invalid manifest")
         assert failed["ok"] is False, failed
-        manifest.write_text('.{name: "app", version: "0.1.1"}\n')
+        manifest.write_text('Mod {name: "app", version: "0.1.1"}\n')
         compare("restored manifest")
         _, shutdown = send({"id": "done", "cmd": "shutdown"})
         assert shutdown == {"id": "done", "ok": True}, shutdown
@@ -392,7 +392,7 @@ pub fn child() -> Counter { return Counter { count: 42 } }
 def check_warm_edit_latency(project):
     source = project / "src"
     source.mkdir(parents=True)
-    (project / "mod.kova").write_text('.{name: "p000", version: "0.1.0"}\n')
+    (project / "mod.kova").write_text('Mod {name: "p000", version: "0.1.0"}\n')
     entry = source / "main.kova"
     entry.write_text("package p000\n" + "".join(f"import p{i:03}.{{value_{i:03}}}\n" for i in range(1, 50))
                      + "fn main() -> i64 { return value_017() }\n")

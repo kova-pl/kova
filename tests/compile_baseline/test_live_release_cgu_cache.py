@@ -20,7 +20,7 @@ class LiveReleaseCguCache(unittest.TestCase):
                 work = Path(tmp)
                 src = work / "src"
                 src.mkdir()
-                (work / "mod.kova").write_text('{ name: "release_cgus", paths: ["src"] }\n')
+                (work / "mod.kova").write_text('Mod { name: "release_cgus", paths: ["src"] }\n')
                 main = []
                 for package in ("alpha", "beta", "gamma", "delta"):
                     directory = src / package

@@ -127,7 +127,7 @@ def _verify_payload(payload: dict[str, Any]) -> dict[str, Any]:
         return {"accepted": False, "verdict": "unsupported", "reason": "unmodeled_unsafe_or_ffi_effect"}
 
     canonical_src = _reconstruct_canonical_kovar_from_typed_hir(payload)
-    ext = ".kova" if str(payload.get("source_file", "")).endswith(".kova") else ".kova"
+    ext = ".kova"
     if payload["hir_body"]["loop"] is not None:
         res = verify_structured_function(canonical_src, require_total=True, source_ext=ext)
     else:

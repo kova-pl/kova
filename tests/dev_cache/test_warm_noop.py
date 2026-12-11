@@ -30,7 +30,7 @@ PHASES = (
     "lld_link_us",
     "cgu_total",
 )
-MANIFEST = '{name: "warm_noop", version: "0.1.0", keel: "0.2.0", paths: ["src", "mod.kova"]}\n'
+MANIFEST = 'Mod {name: "warm_noop", version: "0.1.0", keel: "0.2.0", paths: ["src", "mod.kova"]}\n'
 
 
 def snapshot(root: Path) -> dict[Path, tuple[int, int, int]]:

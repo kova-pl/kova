@@ -632,7 +632,7 @@ typedef struct { test_path_t scratch, root, outside; keel_osfs_t os; } fs_fixtur
 static void fs_fixture_init(fs_fixture_t* fixture) {
     test_path_t cwd; current_path(&cwd); uint64_t stamp = keel_monotonic_now_ns();
     for (int attempt = 0; attempt < 32; ++attempt) {
-        char name[64]; snprintf(name, sizeof(name), ".keel-iofs-%" PRIu64 "-%d", stamp, attempt); fixture->scratch = join_path(cwd.text, name);
+        char name[64]; snprintf(name, sizeof(name), ".kova-iofs-%" PRIu64 "-%d", stamp, attempt); fixture->scratch = join_path(cwd.text, name);
         if (create_directory(fixture->scratch.text)) break;
         fixture->scratch.text[0] = '\0';
     }

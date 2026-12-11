@@ -115,7 +115,7 @@ def make_workspace(workspace, packages, engine):
     source = workspace / "src"
     source.mkdir(parents=True)
     if engine == "keel":
-        (workspace / "mod.kova").write_text('.{name: "p000", version: "0.1.0"}\n')
+        (workspace / "mod.kova").write_text('Mod {name: "p000", version: "0.1.0"}\n')
         imports = "".join(f"import p{i:03}.{{card_{i:03}}}\n" for i in range(1, packages))
         (source / "main.kova").write_text(keel_source(0, imports=imports) + "fn main() -> i64 { return 0 }\n")
         for i in range(1, packages):

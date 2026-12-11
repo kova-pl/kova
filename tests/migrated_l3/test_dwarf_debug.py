@@ -38,7 +38,7 @@ def write_fixture(root):
     source = root / "src" / "alpha.kova"
     source.parent.mkdir(parents=True)
     source.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    (root / "mod.kova").write_text('.{ name: "dwarf_fixture", }\n', encoding="utf-8")
+    (root / "mod.kova").write_text('Mod { name: "dwarf_fixture", }\n', encoding="utf-8")
     entry = root / "entry.kova"
     entry.parent.mkdir(parents=True, exist_ok=True)
     entry.write_text("import alpha\n", encoding="utf-8")

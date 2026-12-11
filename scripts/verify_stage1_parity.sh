@@ -760,7 +760,7 @@ verify_bundled_extension_imports() {
 package x.bundle_probe
 pub fn bundled_answer() -> i64 { return 42 }
 KEEL
-    printf '{name: "bundled_extension", version: "0.1.0"}\n' > "$project/mod.kova"
+    printf 'Mod {name: "bundled_extension", version: "0.1.0"}\n' > "$project/mod.kova"
     cat > "$project/src/main.kova" <<'KEEL'
 package bundled_extension
 import x.bundle_probe.{bundled_answer}
@@ -781,9 +781,9 @@ verify_x_dependency() {
     local project="$work_dir/x-alias" dependency="$work_dir/x-dependency"
     mkdir -p "$project/src" "$dependency/src"
     cat > "$project/mod.kova" <<'KEEL'
-{name: "x_alias", version: "0.1.0", deps: {x: {package: "x_dependency", path: "../x-dependency"}}}
+Mod {name: "x_alias", version: "0.1.0", deps: {x: {package: "x_dependency", path: "../x-dependency"}}}
 KEEL
-    printf '{name: "x_dependency", version: "0.1.0"}\n' > "$dependency/mod.kova"
+    printf 'Mod {name: "x_dependency", version: "0.1.0"}\n' > "$dependency/mod.kova"
     cat > "$dependency/src/lib.kova" <<'KEEL'
 package x_dependency
 pub fn x_answer() -> i64 { return 42 }

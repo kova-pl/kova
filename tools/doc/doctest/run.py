@@ -136,7 +136,7 @@ def execute(example, context, args):
     if mode == "ignore":
         return "skipped", []
 
-    with tempfile.TemporaryDirectory(prefix=".keel-doctest-", dir=context.root) as temp:
+    with tempfile.TemporaryDirectory(prefix=".kova-doctest-", dir=context.root) as temp:
         directory = Path(temp).resolve()
         source_paths, alias_paths = mount_sources(context, directory)
 

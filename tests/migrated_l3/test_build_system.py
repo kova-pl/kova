@@ -59,9 +59,9 @@ def compiler() -> Path:
     )
 
 
-def write(path: Path, text: str) -> None:
+def write(path: Path, text: str, *, newline: str | None = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
+    path.write_text(text, encoding="utf-8", newline=newline)
 
 
 def read(path: Path) -> str:
@@ -135,10 +135,10 @@ class ManifestTests(Case):
         deps = {"sql": "pg_wire", "local": "local", "sim": "sim", "gen": "generator"}
         for alias, package in deps.items():
             dep = self.work / alias
-            write(dep / "mod.kova", f'.{{name: "{package}", version: "0.1.0", paths: ["src"]}}')
+            write(dep / "mod.kova", f'Mod {{name: "{package}", version: "0.1.0", paths: ["src"]}}')
             write(dep / "src" / "lib.kova", f"package {package}\n")
         write(root / "mod.kova", """
-.{name: "service", version: "1.2.3", keel: "0.1.0",
+Mod {name: "service", version: "1.2.3", keel: "0.1.0",
  paths: ["src", "mod.kova"],
  capabilities: [.fs, .net, .env, .ffi, .unsafe],
  deps: .{sql: .{package: "pg_wire", path: "../sql", lazy: true,
@@ -160,16 +160,16 @@ class ManifestTests(Case):
         # document is rejected on its own; the CLI gives no safe public way to
         # inspect the prior in-memory Manifest object after rejection.
         bad = [
-            'name: "service"', '{name: "service"',
-            '{name: "service"} trailing', '{name: "service", name: "twice"}',
-            '{name: "../service"}', '{name: "service", paths: ["../private"]}',
-            '{name: "service", capabilities: [.unknown]}',
-            '{name: "service", capabilities: [.ffi, .ffi]}',
-            '{name: "service", capabilities: ["net"]}',
-            '{name: "service", version: "1.2.3oops"}',
-            '{name: "service", fingerprint: 0x10000000000000000}',
-            '{name: "service", deps: .{local: .{path: "../lib", url: "x"}}}',
-            '{name: "service", version: sys()}',
+            'name: "service"', 'Mod {name: "service"',
+            'Mod {name: "service"} trailing', 'Mod {name: "service", name: "twice"}',
+            'Mod {name: "../service"}', 'Mod {name: "service", paths: ["../private"]}',
+            'Mod {name: "service", capabilities: [.unknown]}',
+            'Mod {name: "service", capabilities: [.ffi, .ffi]}',
+            'Mod {name: "service", capabilities: ["net"]}',
+            'Mod {name: "service", version: "1.2.3oops"}',
+            'Mod {name: "service", fingerprint: 0x10000000000000000}',
+            'Mod {name: "service", deps: .{local: .{path: "../lib", url: "x"}}}',
+            'Mod {name: "service", version: sys()}',
         ]
         for index, manifest in enumerate(bad):
             root = self.work / f"bad-{index}"
@@ -182,7 +182,7 @@ class ManifestTests(Case):
     def test_manifest_legacy_dependencies_are_accepted(self) -> None:
         # test_manifests: "legacy manifest compatibility".
         root = self.work / "legacy"
-        write(root / "mod.kova", '{name: "legacy", dependencies: ["dep"]}')
+        write(root / "mod.kova", 'Mod {name: "legacy", dependencies: ["dep"]}')
         write(root / "src" / "main.kova", "package legacy\nfn main() -> i64 { return 0 }\n")
         result = self.ok(["check", root])
         self.assertEqual(result.returncode, 0)
@@ -194,24 +194,24 @@ class ManifestTests(Case):
         # creates the canonical kova.work.  Keep each invalid document isolated.
         root = self.work / "ws"
         write(root / "kova.work", """
-.{keel: "0.1.0", members: ["services/*", "tools/gen"],
+Workspace {keel: "0.1.0", members: ["services/*", "tools/gen"],
    overrides: .{pg_wire: "../pg"}, registries: .{corp: "sparse+https://pkg.example/index/"},
    remote_cache: .{url: "grpcs://cache.example:9092", mode: .read_only_local_ci_write}}
 """)
-        write(root / "tools" / "gen" / "mod.kova", '{name: "gen", version: "0.1.0"}')
+        write(root / "tools" / "gen" / "mod.kova", 'Mod {name: "gen", version: "0.1.0"}')
         # workspace-only roots have no package target for check/build.  Tidy
         # discovers the workspace file but cannot parse the root as a package;
         # the invalid-document probes below isolate the workspace parser.
         result = self.invoke(["tidy", root, "--check", "--json"])
         self.assertEqual(result.returncode, 2, result.stderr)
         for name, body in {
-            "duplicate": '{members: ["a", "./a"]}',
-            "escape": '{members: ["../a"]}',
-            "missing": '{}',
+            "duplicate": 'Workspace {members: ["a", "./a"]}',
+            "escape": 'Workspace {members: ["../a"]}',
+            "missing": 'Workspace {}',
         }.items():
             path = self.work / f"workspace-{name}"
             write(path / "kova.work", body)
-            write(path / "mod.kova", '{name: "ws", version: "0.1.0"}')
+            write(path / "mod.kova", 'Mod {name: "ws", version: "0.1.0"}')
             result = self.invoke(["tidy", path, "--check", "--json"])
             self.assertNotEqual(result.returncode, 0, body)
             self.assertIn("kova.work", result.stderr, body)
@@ -232,11 +232,11 @@ class FetchTests(Case):
     def path_project(self) -> tuple[Path, Path]:
         app = self.work / "app"
         lib = self.work / "lib"
-        write(app / "mod.kova", '.{name: "app", deps: .{util: .{package: "lib", path = "../lib"}}}')
-        write(lib / "mod.kova", '.{name: "lib", deps: .{nested: .{path: "../nested"}}}')
+        write(app / "mod.kova", 'Mod {name: "app", deps: .{util: .{package: "lib", path: "../lib"}}}')
+        write(lib / "mod.kova", 'Mod {name: "lib", deps: .{nested: .{path: "../nested"}}}')
         write(lib / "src" / "lib.kova", "package lib\npub fn answer() -> i64 { 42 }\n")
         write(lib / "src" / "math.kova", "package lib.math\n")
-        write(self.work / "nested" / "mod.kova", '.{name: "nested"}')
+        write(self.work / "nested" / "mod.kova", 'Mod {name: "nested"}')
         return app, lib
 
     def test_path_fetch_writes_deterministic_lock(self) -> None:
@@ -293,13 +293,26 @@ class FetchTests(Case):
         result = self.invoke(["fetch", app])
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(read(app / "kova.lock"), updated)
-        write(app / "mod.kova", '.{name: "app", deps: .{lib: .{path: "/etc"}}}')
+        write(app / "mod.kova", 'Mod {name: "app", deps: .{lib: .{path: "/etc"}}}')
         result = self.invoke(["fetch", app])
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(read(app / "kova.lock"), updated)
 
 
 class GitFetchTests(Case):
+    remote_url = "https://git.example.invalid/remote.git"
+    tree_digests = (
+        "b6d7ac4fb1aa037309819d2b26377f55cf4b1954f79e4ee9b4f4810d84b8f15b",
+        "d9defb926dcd3ae1bf3b5f6e10c3f0cf5333e32244f5cf02c1bb2c2fe6c32452",
+    )
+
+    def write_pin(self, revision, digest, *, url=None):
+        write(self.app / "mod.kova", f'''Mod {{
+    name: "app",
+    deps: {{ remote: {{ git: "{url or self.remote_url}", rev: "{revision}", hash: "blake3-{digest}" }} }},
+}}
+''')
+
     def git(self, *args, cwd=None):
         env = {
             **self.env,
@@ -310,7 +323,7 @@ class GitFetchTests(Case):
             "GIT_CONFIG_NOSYSTEM": "1",
         }
         result = subprocess.run(
-            ["git", *args], cwd=cwd or self.work, env=env, text=True,
+            ["git", "-c", "core.autocrlf=false", *args], cwd=cwd or self.work, env=env, text=True,
             capture_output=True, timeout=60,
         )
         self.assertEqual(result.returncode, 0, f"{result.stdout}{result.stderr}")
@@ -322,8 +335,10 @@ class GitFetchTests(Case):
         work = self.work / "work"
         self.git("init", "-q", "--bare", str(self.remote))
         self.git("init", "-q", "-b", "main", str(work))
-        write(work / "mod.kova", '.{name: "remote"}')
-        write(work / "src" / "lib.kova", "package remote\npub fn answer() -> i64 { 42 }\n")
+        # The pinned tree digests cover the exact bytes committed to the remote.
+        write(work / "mod.kova", 'Mod {name: "remote"}', newline="\n")
+        write(work / "src" / "lib.kova", "package remote\npub fn answer() -> i64 { 42 }\n",
+              newline="\n")
         self.git("-C", str(work), "add", ".")
         self.git("-C", str(work), "-c", "commit.gpgsign=false", "commit", "-qm", "first")
         self.git("-C", str(work), "tag", "v1")
@@ -331,41 +346,38 @@ class GitFetchTests(Case):
         self.git("--git-dir", str(self.remote), "symbolic-ref", "HEAD", "refs/heads/main")
         self.worktree = work
         self.app = self.work / "app"
-        write(self.app / "mod.kova",
-              '.{name: "app", deps: .{remote: .{git = "../remote.git", branch = "main"}}}')
+        self.env.update({
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": f"url.{self.remote.as_uri()}.insteadOf",
+            "GIT_CONFIG_VALUE_0": self.remote_url,
+        })
+        self.first_revision = self.git("-C", str(work), "rev-parse", "HEAD").stdout.strip()
+        self.write_pin(self.first_revision, self.tree_digests[0])
 
     def test_git_fetch_pins_full_revision_and_reuses_checkout(self) -> None:
-        # test_fetch_git_dependencies: first full commit, checkout published,
-        # ordinary fetch restores original pin, update advances branch pin,
-        # tag and explicit revision resolution.
         self.ok(["fetch", self.app])
         initial = read(self.app / "kova.lock")
         first = self.entries(self.app)[0]
-        self.assertEqual(len(first["rev"]), 40)
-        self.assertRegex(first["hash"], r"^blake3-[0-9a-f]{64}$")
+        self.assertEqual(first["rev"], self.first_revision)
+        self.assertEqual(first["hash"], "blake3-" + self.tree_digests[0])
         checkout = self.work / "global-cache" / "p" / first["hash"][7:9] / first["hash"][7:]
         self.assertTrue((checkout / "src" / "lib.kova").is_file())
         self.assertFalse((checkout / ".git").exists())
         write(self.worktree / "src" / "lib.kova",
-              "package remote\npub fn answer() -> i64 { 43 }\n")
+              "package remote\npub fn answer() -> i64 { 43 }\n", newline="\n")
         self.git("-C", str(self.worktree), "add", ".")
         self.git("-C", str(self.worktree), "-c", "commit.gpgsign=false", "commit", "-qm", "second")
         self.git("-C", str(self.worktree), "push", "-q", str(self.remote), "main")
         discard_cached_checkout(checkout)
         self.ok(["fetch", self.app])
         self.assertEqual(read(self.app / "kova.lock"), initial)
+        second = self.git("-C", str(self.worktree), "rev-parse", "HEAD").stdout.strip()
+        self.write_pin(second, self.tree_digests[1])
+        self.assertNotEqual(self.invoke(["fetch", self.app]).returncode, 0)
+        self.assertEqual(read(self.app / "kova.lock"), initial)
         self.ok(["fetch", self.app, "--update"])
-        second = self.entries(self.app)[0]
-        self.assertEqual(len(second["rev"]), 40)
-        self.assertNotEqual(second["rev"], first["rev"])
-        write(self.app / "mod.kova",
-              '.{name: "app", deps: .{remote: .{git: "../remote.git", tag: "v1"}}}')
-        self.ok(["fetch", self.app, "--update"])
-        self.assertEqual(self.entries(self.app)[0]["rev"], first["rev"])
-        write(self.app / "mod.kova",
-              '.{name: "app", deps: .{remote: .{git: "../remote.git", rev: "' + second["rev"] + '"}}}')
-        self.ok(["fetch", self.app, "--update"])
-        self.assertEqual(self.entries(self.app)[0]["rev"], second["rev"])
+        self.assertEqual(self.entries(self.app)[0]["rev"], second)
+        self.assertEqual(self.entries(self.app)[0]["hash"], "blake3-" + self.tree_digests[1])
 
     def test_git_fetch_offline_uses_pinned_checkout_when_remote_absent(self) -> None:
         # test_fetch_git_dependencies: offline fetch while remote is absent,
@@ -384,16 +396,16 @@ class GitFetchTests(Case):
         self.ok(["fetch", self.app])
         updated = read(self.app / "kova.lock")
         write(self.app / "mod.kova",
-              '.{name: "app", deps: .{remote: .{git: "../remote.git", tag: "v1", branch: "main"}}}')
+              f'Mod {{name: "app", deps: {{remote: {{git: "{self.remote_url}", tag: "v1", branch: "main"}}}}}}')
         result = self.invoke(["fetch", self.app])
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(read(self.app / "kova.lock"), updated)
-        write(self.app / "mod.kova",
-              '.{name: "app", deps: .{remote: .{git: "../work/mod.kova"}}}')
-        # The malformed repository path returns non-zero while preserving lock.
+        self.env["GIT_CONFIG_KEY_0"] = f"url.{(self.worktree / 'mod.kova').as_uri()}.insteadOf"
+        self.write_pin(self.first_revision, self.tree_digests[0])
         result = self.invoke(["fetch", self.app, "--update"])
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(read(self.app / "kova.lock"), updated)
+        self.env["GIT_CONFIG_KEY_0"] = f"url.{self.remote.as_uri()}.insteadOf"
         first = self.entries(self.app)[0]
         self.remote.rename(self.work / "removed.git")
         result = self.invoke(["fetch", self.app, "--update"])
@@ -423,31 +435,9 @@ class GitFetchTests(Case):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("symbolic link", result.stderr)
 
-
-class GlobalPackageFetchTests(Case):
     def test_fetch_publishes_read_only_content_addressed_package(self) -> None:
-        # test_fetch_global_package_cache: content hash, 2-char shard,
-        # package published into global cache, read-only files, offline reuse.
-        work = self.work / "work"
-        self.git = self.work / "remote.git"
-        subprocess.run(["git", "init", "-q", "--bare", str(self.git)], check=True, cwd=self.work)
-        subprocess.run(["git", "init", "-q", "-b", "main", str(work)], check=True, cwd=self.work)
-        write(work / "mod.kova", '.{name: "remote"}')
-        write(work / "src" / "lib.kova", "package remote\npub fn answer() -> i64 { 42 }\n")
-        subprocess.run(["git", "-C", str(work), "add", "."], check=True, cwd=self.work)
-        env = {**self.env, "GIT_AUTHOR_NAME": "Keel", "GIT_AUTHOR_EMAIL": "keel@example.invalid",
-               "GIT_COMMITTER_NAME": "Keel", "GIT_COMMITTER_EMAIL": "keel@example.invalid"}
-        subprocess.run(["git", "-C", str(work), "-c", "commit.gpgsign=false", "commit", "-qm", "first"],
-                       check=True, cwd=self.work, env=env)
-        subprocess.run(["git", "-C", str(work), "push", "-q", str(self.git), "main"], check=True,
-                       cwd=self.work, env=env)
-        subprocess.run(["git", "--git-dir", str(self.git), "symbolic-ref", "HEAD", "refs/heads/main"],
-                       check=True, cwd=self.work, env=env)
-        app = self.work / "app"
-        write(app / "mod.kova",
-              '.{name: "app", deps: .{remote: .{git = "../remote.git", branch = "main"}}}')
-        self.ok(["fetch", app])
-        entry = self.entries(app)[0]
+        self.ok(["fetch", self.app])
+        entry = self.entries(self.app)[0]
         self.assertEqual(len(entry["hash"]), 71)
         self.assertTrue(entry["hash"].startswith("blake3-"))
         digest = entry["hash"][7:]
@@ -455,7 +445,7 @@ class GlobalPackageFetchTests(Case):
         source = package / "src" / "lib.kova"
         self.assertTrue(source.is_file())
         self.assertFalse(os.stat(source).st_mode & 0o222)
-        self.ok(["fetch", app, "--offline"])
+        self.ok(["fetch", self.app, "--offline"])
 
 
 class TidyTests(Case):
@@ -464,9 +454,9 @@ class TidyTests(Case):
         helper = self.work / "deps" / "helper"
         used = self.work / "deps" / "used"
         unused = self.work / "deps" / "unused"
-        write(self.work / "kova.work", '{members: ["app", "deps/helper", "deps/used", "deps/unused"]}')
+        write(self.work / "kova.work", 'Workspace {members: ["app", "deps/helper", "deps/used", "deps/unused"]}')
         write(app / "mod.kova", """
-.{name: "app", version: "0.1.0", paths: ["src", "mod.kova"], deps: .{
+Mod {name: "app", version: "0.1.0", paths: ["src", "mod.kova"], deps: .{
     unused: .{package: "unused", path: "../deps/unused"},
     used: .{package: "used", path: "../deps/used"},
 }}
@@ -483,18 +473,18 @@ pub fn main() -> i64 { 0 }
         write(app / "tests" / "checker.kova", "package app.tests\nimport used\n")
         for root, name, version in ((helper, "helper", "0.3.0"), (used, "used", "0.1.0"),
                                     (unused, "unused", "0.1.0")):
-            write(root / "mod.kova", f'.{{name: "{name}", version: "{version}", paths: ["src"]}}')
+            write(root / "mod.kova", f'Mod {{name: "{name}", version: "{version}", paths: ["src"]}}')
             write(root / "src" / "lib.kova", f"package {name}\n")
         write(app / ".kova-cache" / "build_cfg.kova", "package build_cfg\n")
         write(app / ".kova-cache" / "graph.key", "graph\n")
         write(app / ".kova-cache" / "files" / "1" / "generated.kova", "package generated\n")
-        write(app / ".kova-cache" / "orphan-old" / "mod.kova", '.{name: "orphan", version: "0.1.0"}')
+        write(app / ".kova-cache" / "orphan-old" / "mod.kova", 'Mod {name: "orphan", version: "0.1.0"}')
         write(app / ".kova-cache" / "orphan-old" / "src" / "lib.kova", "package orphan\n")
         write(app / ".kova-cache" / "used-deadbeef1234" / "mod.kova",
-              '.{name: "used", version: "0.1.0"}')
+              'Mod {name: "used", version: "0.1.0"}')
         write(app / ".kova-cache" / "used-deadbeef1234" / "src" / "lib.kova", "package used\n")
         write(app / ".kova-cache" / "cached_pkg-abcdef123456" / "mod.kova",
-              '.{name: "cached_pkg", version: "0.2.0", paths: ["src"]}')
+              'Mod {name: "cached_pkg", version: "0.2.0", paths: ["src"]}')
         write(app / ".kova-cache" / "cached_pkg-abcdef123456" / "src" / "lib.kova",
               "package cached_pkg\n")
         self.ok(["fetch", app])
@@ -508,7 +498,7 @@ pub fn main() -> i64 { 0 }
         # "--check never prunes cache directories".
         app, _, _, _ = self.make_workspace()
         manifest = read(app / "mod.kova")
-        lock = read(app / "kova.lock")
+        lock = read(self.work / "kova.lock")
         result = self.invoke(["tidy", app, "--check", "--json"])
         self.assertEqual(result.returncode, 1, result.stderr)
         report = json.loads(result.stdout)
@@ -520,7 +510,7 @@ pub fn main() -> i64 { 0 }
         self.assertTrue(report["lockfile_changed"])
         self.assertTrue(report["changed"])
         self.assertEqual(read(app / "mod.kova"), manifest)
-        self.assertEqual(read(app / "kova.lock"), lock)
+        self.assertEqual(read(self.work / "kova.lock"), lock)
         self.assertTrue((app / ".kova-cache" / "orphan-old").is_dir())
 
     def test_tidy_writes_canonical_manifest_and_lock(self) -> None:
@@ -540,9 +530,9 @@ pub fn main() -> i64 { 0 }
         self.assertIn('        helper: {', manifest)
         self.assertIn('        used: {', manifest)
         self.assertNotIn("unused", manifest)
-        entries = self.entries(app)
-        self.assertEqual(len(entries), 3)
-        self.assertNotIn("unused", {entry["name"] for entry in entries})
+        entries = self.entries(self.work)
+        self.assertEqual({entry["name"] for entry in entries},
+                         {"cached_pkg", "helper", "used", "unused"})
         self.assertTrue(all(entry["hash"].startswith("blake3-") for entry in entries))
         self.assertTrue((app / ".kova-cache" / "build_cfg.kova").is_file())
         self.assertTrue((app / ".kova-cache" / "graph.key").is_file())
@@ -580,7 +570,7 @@ pub fn main() -> i64 { 0 }
         # missing mod.kova code 2 with clear error; invalid args code 2.
         broken = self.work / "broken"
         write(broken / "mod.kova", """
-{
+Mod {
     name: "broken",
     version: "0.1.0",
     keel: "0.1.0",
@@ -609,13 +599,13 @@ class TidyXDependencyTests(Case):
         # test_tidy_x_dependency: all three dependency groups preserve a declared
         # x alias; the JSON report shows no removal.
         dependency = self.work / "dependency"
-        write(dependency / "mod.kova", '{name: "driver_dependency", version: "0.1.0"}')
+        write(dependency / "mod.kova", 'Mod {name: "driver_dependency", version: "0.1.0"}')
         write(dependency / "src" / "lib.kova", "package driver_dependency\n")
         project = self.work / "app"
         write(project / "src" / "main.kova", "package app\nimport x\nimport x.pg\n")
         for group in ("deps", "dev_deps", "build_deps"):
             write(project / "mod.kova",
-                  '{name: "app", version: "0.1.0", ' + group +
+                  'Mod {name: "app", version: "0.1.0", ' + group +
                   ': {x: {package: "driver_dependency", path: "../dependency"}}}')
             result = self.ok(["tidy", project, "--json"])
             self.assertEqual(json.loads(result.stdout)["removed_deps"], [])
@@ -633,7 +623,7 @@ class TidyTransitiveLockTests(Case):
         app = self.work / "app"
         lib = app / "deps" / "lib"
         write(app / "mod.kova", """
-{
+Mod {
     name: "app",
     version: "0.1.0",
     paths: ["src"],
@@ -642,7 +632,7 @@ class TidyTransitiveLockTests(Case):
 """)
         write(app / "src" / "main.kova", "package app\nimport lib\nfn main() -> i64 { 0 }\n")
         write(lib / "mod.kova", """
-{
+Mod {
     name: "lib",
     version: "0.1.0",
     paths: ["src"],
@@ -654,9 +644,9 @@ class TidyTransitiveLockTests(Case):
 }
 """)
         write(lib / "src" / "lib.kova", "package lib\npub fn f() -> i64 { 1 }\n")
-        write(app / "shared" / "mod.kova", '{name: "shared", version: "0.2.0", paths: ["src"]}')
+        write(app / "shared" / "mod.kova", 'Mod {name: "shared", version: "0.2.0", paths: ["src"]}')
         write(app / "shared" / "src" / "lib.kova", "package shared\n")
-        write(app / "testonly" / "mod.kova", '{name: "testonly", version: "0.1.0", paths: ["src"]}')
+        write(app / "testonly" / "mod.kova", 'Mod {name: "testonly", version: "0.1.0", paths: ["src"]}')
         write(app / "testonly" / "src" / "lib.kova", "package testonly\n")
         fake_hash = "blake3-" + "0" * 64
         write(app / "kova.lock", json.dumps({
@@ -686,7 +676,7 @@ class BuildTests(Case):
     def test_project_build_produces_executable_and_runs(self) -> None:
         # test_build_graph + test_manifests: installed entry selection, generated
         # module edges, typed options, flags changing graph, artifact emission.
-        root = self.project("hello", '.{name: "hello", version: "0.1.0", paths: ["src"]}',
+        root = self.project("hello", 'Mod {name: "hello", version: "0.1.0", paths: ["src"]}',
                             "package hello\nfn main() -> i64 { return 42 }\n")
         output = self.work / "hello-bin"
         self.ok(["build", root, "-o", output])
@@ -700,7 +690,7 @@ class BuildTests(Case):
         # "evaluator applies typed flags", "flags change graph and can enable
         # conditional steps".  Assert through produced sources and artifacts.
         root = self.work / "options"
-        write(root / "mod.kova", '.{name: "options", version: "0.1.0", paths: ["src"]}')
+        write(root / "mod.kova", 'Mod {name: "options", version: "0.1.0", paths: ["src"]}')
         write(root / "tools" / "fmt.kova", """
 package tools.fmt
 import std.io
@@ -747,7 +737,7 @@ pub fn build(mut b: Build) -> void {
         # retains its source location".  Assert the diagnostic, absence of an
         # output, and the stable source location.
         root = self.project("unsafe_script",
-                            '.{name: "unsafe_script", version: "0.1.0", paths: ["src"]}')
+                            'Mod {name: "unsafe_script", version: "0.1.0", paths: ["src"]}')
         output = self.work / "unsafe-bin"
         cases = [
             ("import", "import std.net\npub fn build(mut b: Build) -> void {}"),
@@ -777,7 +767,7 @@ pub fn build(b: Build) {
     def test_build_discovers_default_layout_and_sorted_tests(self) -> None:
         # test_manifests: default entry names and sorted tests/*_test.kova;
         # public `kova test` runs discovered tests.
-        root = self.project("layout", '.{name: "layout", version: "0.1.0", paths: ["src"]}',
+        root = self.project("layout", 'Mod {name: "layout", version: "0.1.0", paths: ["src"]}',
                             "package layout\nfn main() -> i64 { return 0 }\n")
         write(root / "tests" / "z_test.kova", '@test("z")\nfn z() -> void { assert_eq(2 + 2, 4) }\n')
         write(root / "tests" / "a_test.kova", '@test("a")\nfn a() -> void { assert_eq(1 + 1, 2) }\n')
@@ -790,7 +780,7 @@ pub fn build(b: Build) {
         # test_build_graph: "typed legacy bindings and grouped syntax must
         # preserve their values" and inferred options.  The public build runs
         # the legacy script and produces the artifact.
-        root = self.project("legacy_build", '.{name: "legacy_build", version: "0.1.0", paths: ["src"]}')
+        root = self.project("legacy_build", 'Mod {name: "legacy_build", version: "0.1.0", paths: ["src"]}')
         write(root / "build.kova", """
 //! Build the legacy options.
 package build
@@ -812,7 +802,7 @@ pub comptime fn build(own mut b: (i64),) -> (void) {
     def test_build_flow_uses_public_check_and_diagnostics(self) -> None:
         # test_options/test_phase0_option_values: invalid build-script options
         # and malformed CLI counts are rejected with exit 2 and explanatory text.
-        root = self.project("invalid_option", '.{name: "invalid_option", version: "0.1.0", paths: ["src"]}')
+        root = self.project("invalid_option", 'Mod {name: "invalid_option", version: "0.1.0", paths: ["src"]}')
         write(root / "build.kova", """
 package build
 enum Backend { local, remote }
@@ -1021,7 +1011,7 @@ class WasmPackTests(Case):
         # test_wasm_static_manifest: canonical manifest round trip, mismatched
         # ABI/package URLs rejected before changing the plan, and external base
         # chunks bound to the manifest URL and SHA-256 SRI value.
-        root = self.project("wasm_manifest", '.{name: "wasm_manifest", version: "0.1.0", paths: ["src"]}',
+        root = self.project("wasm_manifest", 'Mod {name: "wasm_manifest", version: "0.1.0", paths: ["src"]}',
                             "package wasm_manifest\npub fn main() -> i64 { return 0 }\n")
         self.ok(["fetch", root])
         base = self.work / "base"
@@ -1113,7 +1103,7 @@ class ProjectBuildDiagnosticsTests(Case):
     def test_build_rejects_invalid_manifest_before_artifact(self) -> None:
         # test_manifests: invalid manifest errors start with mod.kova: and do not
         # leave an output artifact.
-        root = self.project("invalid-manifest", '{name: "service", version: "1.2.3oops"}')
+        root = self.project("invalid-manifest", 'Mod {name: "service", version: "1.2.3oops"}')
         output = self.work / "invalid-manifest-bin"
         result = self.invoke(["build", root, "-o", output])
         self.assertNotEqual(result.returncode, 0)

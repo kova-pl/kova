@@ -59,10 +59,10 @@ REPORTED_PHASES = (
     "lld_link_us",
 )
 
-MANIFEST = """{
+MANIFEST = """Mod {
     name: "bench_monorepo",
     version: "0.1.0",
-    keel: "0.2.0",
+    kova: "0.2.0",
     paths: ["src", "mod.kova"],
     capabilities: [],
 }

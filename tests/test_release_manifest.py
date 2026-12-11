@@ -313,7 +313,7 @@ class ManifestTests(unittest.TestCase):
         self.assertIn(debug_tar.name, records)
         self.assertIn(win_debug_zip.name, records)
 
-    def test_linux_sdk_archive_allows_only_named_openssl_licenses(self):
+    def test_linux_sdk_archive_allows_only_named_crypto_licenses(self):
         make_bundle(self.directory)
         target = "linux-aarch64"
         licenses = {

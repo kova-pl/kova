@@ -51,7 +51,7 @@ class LiveDevCache(unittest.TestCase):
     def frontend_project(self, source):
         project = self.work / "project"
         (project / "src").mkdir(parents=True)
-        (project / "mod.kova").write_text('{name: "live_cache", version: "0.1.0", paths: ["src"]}\n')
+        (project / "mod.kova").write_text('Mod {name: "live_cache", version: "0.1.0", paths: ["src"]}\n')
         (project / "src" / "main.kova").write_text("package live_cache\n" + source)
         return str(project)
 

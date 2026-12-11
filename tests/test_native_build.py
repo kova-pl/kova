@@ -184,7 +184,7 @@ pub fn value() -> i32 { return unsafe { wave_native_value() } }
 """)
     native = package / "native/impl.c"
     write(native, "int wave_native_value(void) { return 42; }\n")
-    write(package / "mod.kova", '.{ name: "wave_native", links_native: Some("z"), }\n')
+    write(package / "mod.kova", 'Mod { name: "wave_native", links_native: Some("z"), }\n')
     write(root / "src/main.kova", """
 package consumer
 import x.wave_native.{value}
@@ -245,7 +245,7 @@ fn native_source_on_test_artifact() -> void {
 
 def test_generated_root(work, env):
     root = work / "generated_root"
-    write(root / "mod.kova", '.{ name: "generated_root", capabilities: [.proc], }\n')
+    write(root / "mod.kova", 'Mod { name: "generated_root", capabilities: [.proc], }\n')
     write(root / "build.kova", f"""
 pub fn build(mut b: Build) -> void {{
     let generator = b.add_system_cmd([{json.dumps(sys.executable)}, "generate.py"])
@@ -273,7 +273,7 @@ Path(sys.argv[2]).write_text("int generated_value(void) { return 17; }\\n")
 
 def test_command_only_install(work, env):
     root = work / "command_install"
-    write(root / "mod.kova", '.{ name: "command_install", capabilities: [.proc], }\n')
+    write(root / "mod.kova", 'Mod { name: "command_install", capabilities: [.proc], }\n')
     write(root / "build.kova", f"""
 pub fn build(mut b: Build) -> void {{
     let command = b.add_system_cmd([{json.dumps(sys.executable)}, "generate.py"])
@@ -295,7 +295,7 @@ Path(sys.argv[1]).write_text(Path("input.txt").read_text())
 
 def test_command_consumes_artifacts(work, env):
     root = work / "artifact_command"
-    write(root / "mod.kova", '.{ name: "artifact_command", capabilities: [.proc], }\n')
+    write(root / "mod.kova", 'Mod { name: "artifact_command", capabilities: [.proc], }\n')
     write(root / "build.kova", f"""
 pub fn build(mut b: Build) -> void {{
     let tool = b.add_exe("generator", b.path("tools/generator.kova"))
@@ -337,7 +337,7 @@ else:
 
 def test_shared_test_root(work, env):
     root = work / "shared_test_root"
-    write(root / "mod.kova", '.{ name: "shared_test_root", }\n')
+    write(root / "mod.kova", 'Mod { name: "shared_test_root", }\n')
     write(root / "build.kova", """
 pub fn build(mut b: Build) -> void {
     let first = b.add_test("first", b.path("checks/shared.kova"))
@@ -367,7 +367,7 @@ fn shared_test_root() -> void {
 
 def test_explicit_native_sources(work, env):
     root = work / "explicit"
-    write(root / "mod.kova", '.{ name: "explicit", }\n')
+    write(root / "mod.kova", 'Mod { name: "explicit", }\n')
     write(root / "build.kova", """
 pub fn build(mut b: Build) -> void {
     b.add_exe("app", b.path("src/main.kova"))
@@ -397,7 +397,7 @@ fn explicit_native_input() -> void {
 
 def test_incremental_package_cache(work, env):
     root = work / "incremental"
-    write(root / "mod.kova", '.{ name: "incremental", }\n')
+    write(root / "mod.kova", 'Mod { name: "incremental", }\n')
     write(root / "src/main.kova", """
 package incremental
 import leaf
@@ -506,7 +506,7 @@ pub fn leaf_value() -> i64 { return make_middle().base.value + bias() }
 
 def test_package_patch_builtin_shadowing(work, env):
     root = work / "builtin-shadowing"
-    write(root / "mod.kova", '.{ name: "builtin_shadowing", }\n')
+    write(root / "mod.kova", 'Mod { name: "builtin_shadowing", }\n')
     write(root / "src/main.kova", """
 package builtin_shadowing
 import caller
@@ -538,7 +538,7 @@ pub fn sibling_value() -> i64 { return assert(true) }
 
 def test_package_patch_json_diagnostics(work, env):
     root = work / "patch-diagnostics"
-    write(root / "mod.kova", '.{ name: "patch_diagnostics", }\n')
+    write(root / "mod.kova", 'Mod { name: "patch_diagnostics", }\n')
     write(root / "src/main.kova", """
 package patch_diagnostics
 import first
@@ -829,7 +829,7 @@ def test_check_distribution_shadow_cache_key(work, env):
 
 def test_scc_package_planning(work, env):
     root = work / "scc-planning"
-    write(root / "mod.kova", '.{ name: "scc_planning", }\n')
+    write(root / "mod.kova", 'Mod { name: "scc_planning", }\n')
     write(root / "src/main.kova", "package scc_planning\nimport user\nfn main() -> i64 { return value() }\n")
     user = root / "src/user/user.kova"
     dependency = root / "src/zdep/zdep.kova"

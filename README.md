@@ -21,10 +21,7 @@ Install Kova from [Kova Releases](https://github.com/kova-pl/kova/releases), whi
 
 CI workflows can use the [`kova-pl/setup-kova`](https://github.com/kova-pl/setup-kova) GitHub Action to install, verify, and cache a Kova toolchain.
 
-## License
+## Governance & Licensing
 
-Original Kova code is dual-licensed under the [Apache License, Version 2.0](./LICENSE-APACHE) or the [MIT License](./LICENSE-MIT), at your option (`Apache-2.0 OR MIT`). See [LICENSE](./LICENSE) for details.
-
-### Brand & Artwork Copyright
-
-The **Kova** name, logo, wordmark, and artwork under [`assets/brand/`](./assets/brand/) are **not open source** — they are separately copyrighted (`Copyright (c) 2026 Kova Project (kova-pl). All rights reserved.`) and excluded from the Apache-2.0 / MIT code licenses. See [TRADEMARK.md](./TRADEMARK.md) for permitted referential uses.
+Original Kova code and documentation are available under [Apache 2.0](./LICENSE-APACHE) or [MIT](./LICENSE-MIT) at your option (`Apache-2.0 OR MIT`). See [LICENSE](./LICENSE).
+See the [governance](https://github.com/kova-pl/.github/blob/main/GOVERNANCE.md), [contribution guide](https://github.com/kova-pl/.github/blob/main/CONTRIBUTING.md), [AI policy](https://github.com/kova-pl/.github/blob/main/AI_POLICY.md), and [trademark and brand artwork policy](https://github.com/kova-pl/.github/blob/main/TRADEMARK.md).

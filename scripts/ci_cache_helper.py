@@ -50,7 +50,7 @@ HARNESS_INPUTS = (
     "tests/migrated_l3/cgu_codegen_probe.kova",
 )
 STAGE1_ENTRY = "compiler/kova_s1.kova"
-SOURCE_EXTENSIONS = (".kova", ".bmeta", ".kova")
+SOURCE_EXTENSIONS = (".kova", ".bmeta")
 IMPORT_PATH = re.compile(r"\bimport\s+([a-zA-Z_]\w*(?:\s*\.\s*[a-zA-Z_]\w*)*)")
 SOURCE_TRIVIA = re.compile(r"""//[^\r\n]*|/\*|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'""")
 COMMENT_DELIMITER = re.compile(r"/\*|\*/")
@@ -1559,7 +1559,7 @@ def cache_stats_root(command: list[str]) -> str:
             return str(Path(xdg) / "keel")
         if home := os.environ.get("HOME"):
             return str(Path(home) / ".cache" / "keel")
-    return str(Path(os.environ.get("TMPDIR") or "/tmp") / "keel-cache")
+    return str(Path(os.environ.get("TMPDIR") or "/tmp") / "kova-cache")
 
 
 def command_cache_stats(args: argparse.Namespace) -> int:

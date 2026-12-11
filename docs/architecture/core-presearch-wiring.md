@@ -46,7 +46,7 @@ for rev in 80dfd76a HEAD; do
   git ls-tree -r --name-only "$rev" -- stage1/arg_governor stage1/compile_baseline stage1/dev_cache stage1/opt
   git grep -nE '^import[[:space:]]+' "$rev" -- stage1
 done
-git grep -nE 'r2_persistent_object_key|materialize_thinlto_blob|s1_emit_(append|reuse)_native|scratch\.append_c_string|r1_with_llvm_cgu|gec_exact_instance|plan_package_prelink\(|lazy_dwarf_cgu_mode' -- 'stage1/*.kova'
+git grep -nE 'r2_persistent_object_key|materialize_thinlto_blob|s1_emit_(append|reuse)_native|scratch\.append_c_string|r1_with_llvm_cgu|gec_exact_instance|plan_package_prelink\(|lazy_dwarf_cgu_mode' -- 'compiler/*.kova'
 ```
 
 The baseline reaches `link_action_input`, `input_discovery_index`,

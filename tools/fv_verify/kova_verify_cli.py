@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Offline source-contract verifier for .kova and .kova files.
+"""Offline source-contract verifier for .kova files.
 
-Supports `.kova` and `.kova` source files, Typed-HIR JSON emission (`--emit-typed-hir`),
+Supports `.kova` source files, Typed-HIR JSON emission (`--emit-typed-hir`),
 goal discovery (`--list-goals`), and full Z3 Proof DAG + Lean 4.14.0 small-kernel verification.
 """
 
@@ -16,7 +16,7 @@ from tools.fv_verify.typed_hir_bridge import export_typed_hir_unit, verify_from_
 
 
 def split_contract_functions_in_file(text: str) -> list[str]:
-    """Extract all `@requires` / `@ensures` annotated functions from a `.kova` or `.kova` module."""
+    """Extract all `@requires` / `@ensures` annotated functions from a `.kova` module."""
     lines = text.splitlines()
     units: list[str] = []
     i = 0
@@ -53,7 +53,7 @@ def run_kova_verify_on_file(
 ) -> dict[str, Any]:
     if mode not in ("verify", "list-goals", "emit-typed-hir"):
         return {"exit_code": 2, "error": f"unsupported_mode:{mode}"}
-    if file_path.suffix not in (".kova", ".kova"):
+    if file_path.suffix != ".kova":
         return {"exit_code": 2, "error": f"unsupported_file_extension:{file_path.suffix}"}
 
     try:
@@ -101,7 +101,7 @@ def run_kova_verify_on_file(
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="kova-verify")
-    ap.add_argument("target", help="Path to .kova or .kova file")
+    ap.add_argument("target", help="Path to .kova file")
     ap.add_argument("--mode", choices=("verify", "list-goals", "emit-typed-hir"), default="verify")
     ap.add_argument("--worktree", default="default")
     args = ap.parse_args(argv)

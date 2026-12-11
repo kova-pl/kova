@@ -101,6 +101,100 @@ def stdin_cli(compiler, work):
     invoke(compiler, ["check", "-"], work, source=large)
 
 
+def relative_import_root(compiler, work):
+    project = work / "app"
+    nested = project / "nested"
+    nested.mkdir(parents=True)
+    entry = project / "main.kova"
+    entry.write_text(
+        "package app\nimport nested.consumer\nfn main() -> i64 { return consume() }\n",
+        encoding="utf-8",
+    )
+    (nested / "consumer.kova").write_text(
+        "package app\nimport scan\nfn consume() -> i64 { return app_scan() }\n",
+        encoding="utf-8",
+    )
+
+    text = work / "std" / "text"
+    text.mkdir(parents=True)
+    (text / "text.kova").write_text(
+        "package std.text\nimport scan\npub fn package_probe() -> i64 { return scanner_probe() }\n",
+        encoding="utf-8",
+    )
+    extension = project / "x" / "probe"
+    extension.mkdir(parents=True)
+    (extension / "probe.kova").write_text(
+        "package x.probe\nimport helper\npub fn package_probe() -> i64 { return 42 }\n",
+        encoding="utf-8",
+    )
+    (extension / "helper.kova").write_text(
+        "package probe\nimport scan\nfn helper_probe() -> i64 { return scanner_probe() }\n",
+        encoding="utf-8",
+    )
+
+    env = {**os.environ, "KOVA_STD_DIR": str(text.parent), "KEEL_INSTALLED_ROOT": str(work)}
+    for module, owner, sibling in (
+        ("std.text", "std.text", text / "scan.kova"),
+        ("x.probe", "probe", extension / "scan" / "scan.kova"),
+    ):
+        (project / "scan.kova").write_text(
+            f"package app\nimport {module}.{{package_probe}}\n"
+            "fn app_scan() -> i64 { return package_probe() }\n",
+            encoding="utf-8",
+        )
+        sibling.parent.mkdir(parents=True, exist_ok=True)
+        sibling.write_text(
+            f"package {owner}\npub fn scanner_probe() -> i64 {{ return 42 }}\n",
+            encoding="utf-8",
+        )
+        invoke(compiler, ["check", entry], project, env=env)
+        # Keep the importing module in source form and install only scan's metadata.
+        metadata = invoke(compiler, ["check", sibling, "--emit-bmeta"], project, env=env)
+        compiled = sibling.with_suffix(".bmeta")
+        compiled.write_text(metadata, encoding="utf-8")
+        sibling.unlink()
+        invoke(compiler, ["check", entry], project, env=env)
+
+        compiled.unlink()
+        output = invoke(compiler, ["check", entry, "--emit-sema-json"], project, env=env, status=1)
+        diagnostic, = json.loads(output)["diagnostics"]
+        assert diagnostic["code"] == "E0151", (module, diagnostic)
+        assert "cannot resolve imported module `scan`" in diagnostic["message"], (module, diagnostic)
+
+
+def relative_import_order(compiler, work):
+    project = work / "order" / "x"
+    extension = project / "probe"
+    scan = extension / "scan" / "scan.kova"
+    scan.parent.mkdir(parents=True)
+    (extension / "probe.kova").write_text("package x.probe\nimport scan\n", encoding="utf-8")
+    scan.write_text("package probe\nimport helper\n", encoding="utf-8")
+    (project / "helper.kova").write_text("package app\n", encoding="utf-8")
+    (project / "plain").mkdir()
+    (project / "plain" / "consumer.kova").write_text("package app\nimport helper\n", encoding="utf-8")
+
+    entry = project / "main.kova"
+    env = {**os.environ, "KEEL_INSTALLED_ROOT": str(work)}
+    # Both routes resolve to probe/scan/scan.kova.
+    orders = (("probe.scan", "x.probe"), ("x.probe", "probe.scan"))
+    for order in orders:
+        entry.write_text(
+            f"package app\nimport {order[0]}\nimport {order[1]}\nimport plain.consumer\n"
+            "fn main() -> i64 { return 0 }\n",
+            encoding="utf-8",
+        )
+        output = invoke(compiler, ["check", entry, "--emit-sema-json"], project, env=env, status=1)
+        diagnostic, = json.loads(output)["diagnostics"]
+        assert diagnostic["code"] == "E0151", (order, diagnostic)
+        assert diagnostic["file"] == "probe/scan/scan.kova", (order, diagnostic)
+        assert "cannot resolve imported module `helper`" in diagnostic["message"], (order, diagnostic)
+
+        sibling = scan.with_name("helper.kova")
+        sibling.write_text("package probe\n", encoding="utf-8")
+        invoke(compiler, ["check", entry], project, env=env)
+        sibling.unlink()
+
+
 def compile_fail_blocks(compiler, work, fixture, cwd, *, support=()):
     for block in fixture.read_text().split("// BEGIN compile-fail ")[1:]:
         header, _, tail = block.partition("\n")
@@ -137,6 +231,9 @@ def main():
             word_width(compiler, work)
         elif case == "stdin":
             stdin_cli(compiler, work)
+        elif case == "relative-import-root":
+            relative_import_root(compiler, work)
+            relative_import_order(compiler, work)
         elif case == "managers":
             fixture = ROOT / "tests/fixtures/custom_managers_demo.kova"
             invoke(compiler, ["run", fixture], work)

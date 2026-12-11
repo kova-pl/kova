@@ -30,7 +30,7 @@ from pathlib import Path
 
 
 MANIFEST = """\
-{
+Mod {
     name: "doc_demo_pkg",
     version: "0.2.0",
     keel: "0.2.0",
@@ -652,7 +652,7 @@ class DocToolTests(unittest.TestCase):
         package = self.temp / "doc_import_pkg"
         self.write(
             package / "mod.kova",
-            '{name: "doc_import_pkg", version: "0.1.0", keel: "0.2.0", paths: ["src"]}\n',
+            'Mod {name: "doc_import_pkg", version: "0.1.0", keel: "0.2.0", paths: ["src"]}\n',
         )
         self.write(
             package / "src" / "doc_import_pkg.kova",
@@ -674,7 +674,7 @@ class DocToolTests(unittest.TestCase):
         directory = self.temp / "doc"
         self.write(
             directory / "mod.kova",
-            '{name: "doc_paths", version: "0.1.0", keel: "0.2.0", paths: ["src"]}\n',
+            'Mod {name: "doc_paths", version: "0.1.0", keel: "0.2.0", paths: ["src"]}\n',
         )
         self.write(
             directory / "src" / "doc_paths.kova",

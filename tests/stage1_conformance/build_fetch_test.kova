@@ -45,14 +45,26 @@ fn test_fetch_validation() {
     fetch_bad(fetch_git_ref("branch", "a/../b"), "ref")
     fetch_bad(fetch_git_ref("branch", "a@{b"), "ref")
 }
+fn test_fetch_unc_cache_path() {
+    let root = "//server/share"
+    let cache = fetch_must(fetch_filesystem_path("//server/share/base/../cache/.", "windows"))
+    assert_msg(cache == root + "/cache", "UNC cache keeps its share root")
+    let native = fetch_must(fetch_filesystem_path("\\\\server\\share\\cache", "windows"))
+    assert_msg(native == cache, "native UNC separators normalize to slashes")
+    assert_msg(fetch_must(fetch_filesystem_path(root + "/cache/..", "windows")) == root, "UNC share is a root")
+    assert_msg(fetch_cache_root(root) == root, "cache ancestor resolution stops at the share")
+    fetch_bad(fetch_filesystem_path(root + "/../cache", "windows"), "escapes")
+    fetch_bad(fetch_filesystem_path("//server", "windows"), "invalid UNC path")
+    assert_msg(fetch_must(fetch_filesystem_path("//server/share/cache", "linux")) == "/server/share/cache", "POSIX normalization")
+}
 fn test_fetch_digest(root: String) {
     let fs = BuildCacheFs.open(root) catch { assert_msg(false, "fixture root"); return }; defer fs.destroy()
-    fetch_write(fs, "mod.kova", "{name: \"lib\"}")
+    fetch_write(fs, "mod.kova", "Mod {name: \"lib\"}")
     fs.mkdir_all("a") catch { assert_msg(false, "fixture dir") }
     fetch_write(fs, "a/z.kova", "z\0body")
     fetch_write(fs, "a.kova", "a")
     let digest = fetch_must(fetch_tree_digest(root, false))
-    let expected = "keel.fetch.path.v1" + "6:a.keel1:a" + "8:a/z.keel6:z\0body" + "8:keel.mod13:{name: \"lib\"}"
+    let expected = "keel.fetch.path.v1" + "6:a.kova1:a" + "8:a/z.kova6:z\0body" + "8:mod.kova17:Mod {name: \"lib\"}"
     assert_msg(digest == "blake3-" + build_blake3_hex(expected), "native framing, global sort and embedded NUL")
     fetch_write(fs, "ignored.txt", "first")
     fs.mkdir_all(".kova-cache") catch { assert_msg(false, "cache dir") }
@@ -73,13 +85,19 @@ fn main() -> i64 {
         let old_global = fetch_test_env("KEEL_GLOBAL_CACHE_DIR", ""); defer { let _old = fetch_test_env("KEEL_GLOBAL_CACHE_DIR", old_global) }
         let old_opt = fetch_test_env("KEEL_GLOBAL_CACHE", ""); defer { let _old = fetch_test_env("KEEL_GLOBAL_CACHE", old_opt) }
         let root = host_root_path(unsafe { keel_make_temp_dir("keel-fetch-test.") }); assert_msg(root != "", "private fixture directory")
+        let old_git_count = fetch_test_env("GIT_CONFIG_COUNT", "1")
+        defer { let _old = fetch_test_env("GIT_CONFIG_COUNT", old_git_count) }
+        let old_git_key = fetch_test_env("GIT_CONFIG_KEY_0", "url.file://" + root + "/repo.insteadOf")
+        defer { let _old = fetch_test_env("GIT_CONFIG_KEY_0", old_git_key) }
+        let old_git_url = fetch_test_env("GIT_CONFIG_VALUE_0", "https://git.example.invalid/repo")
+        defer { let _old = fetch_test_env("GIT_CONFIG_VALUE_0", old_git_url) }
         let fs = BuildCacheFs.open(root) catch { assert_msg(false, "fixture filesystem"); return 1 }; defer fs.destroy()
         let handle = unsafe { keel_fs_os_open(root) }; defer { unsafe { keel_fs_os_destroy(handle) } }
         defer { fetch_remove_tree(root, fs, handle, "digest", 0); fetch_remove_tree(root, fs, handle, "app", 0); fetch_remove_tree(root, fs, handle, "lib", 0)
             fetch_remove_tree(root, fs, handle, "leaf", 0); fetch_remove_tree(root, fs, handle, "gitapp", 0); fetch_remove_tree(root, fs, handle, "repo", 0)
             fs.remove("kova.lock") catch {}; let _removed = unsafe { keel_remove_dir(root) } }
         fetch_fixture_dir(fs, "digest")
-        test_fetch_validation(); test_fetch_digest(root + "/digest"); test_fetch_sealing(root, fs); test_fetch_manifest(); test_fetch_locks(root, fs); test_fetch_cache_roots(root)
+        test_fetch_validation(); test_fetch_unc_cache_path(); test_fetch_digest(root + "/digest"); test_fetch_sealing(root, fs); test_fetch_manifest(); test_fetch_locks(root, fs); test_fetch_cache_roots(root)
         test_fetch_paths(root, fs); test_fetch_symlinks(root, fs); test_fetch_git(root, fs); test_fetch_cache_git(root, fs)
     }
     println("build fetch conformance PASS"); return 0
@@ -179,9 +197,9 @@ fn test_fetch_locks(root: String, fs: BuildCacheFs) {
 }
 fn test_fetch_paths(root: String, fs: BuildCacheFs) {
     fetch_fixture_dir(fs, "app"); fetch_fixture_dir(fs, "lib"); fetch_fixture_dir(fs, "leaf")
-    fetch_write(fs, "app/mod.kova", "{name: \"app\", deps: {local: {package: \"lib\", path: \"../lib\", version: \"1.0.0\", options: {enabled: true}}}}")
-    fetch_write(fs, "lib/mod.kova", "{name: \"lib\", version: \"1.2.3\", build_deps: {leaf: {path: \"../leaf\"}}}")
-    fetch_write(fs, "leaf/mod.kova", "{name: \"leaf\"}"); fetch_write(fs, "leaf/lib.kova", "pub fn value() -> i64 { return 7 }")
+    fetch_write(fs, "app/mod.kova", "Mod {name: \"app\", deps: {local: {package: \"lib\", path: \"../lib\", version: \"1.0.0\", options: {enabled: true}}}}")
+    fetch_write(fs, "lib/mod.kova", "Mod {name: \"lib\", version: \"1.2.3\", build_deps: {leaf: {path: \"../leaf\"}}}")
+    fetch_write(fs, "leaf/mod.kova", "Mod {name: \"leaf\"}"); fetch_write(fs, "leaf/lib.kova", "pub fn value() -> i64 { return 7 }")
     let online = FetchOptions { update: false, offline: false }; let offline = FetchOptions { update: false, offline: true }
     fetch_bad(fetch_dependencies(root + "/app", offline), "no lockfile pin")
     fetch_bad(fetch_dependencies(root + "/app", FetchOptions { update: true, offline: true }), "cannot be combined")
@@ -198,20 +216,20 @@ fn test_fetch_paths(root: String, fs: BuildCacheFs) {
     fetch_bad(fetch_dependencies(root + "/app", online), "expected")
     assert_msg(fetch_fixture_read(fs, "app/kova.lock") == "{broken", "bad prior lock is never replaced")
     fs.remove("app/kova.lock") catch { assert_msg(false, "remove broken lock") }
-    fetch_write(fs, "leaf/mod.kova", "{name: \"leaf\", deps: {app: {path: \"../app\"}}}")
+    fetch_write(fs, "leaf/mod.kova", "Mod {name: \"leaf\", deps: {app: {path: \"../app\"}}}")
     fetch_bad(fetch_dependencies(root + "/app", online), "cyclic")
-    fetch_write(fs, "leaf/mod.kova", "{name: \"wrong\"}")
+    fetch_write(fs, "leaf/mod.kova", "Mod {name: \"wrong\"}")
     fetch_bad(fetch_dependencies(root + "/app", online), "identity")
-    fetch_write(fs, "leaf/mod.kova", "{name: \"leaf\"}")
-    fetch_write(fs, "lib/mod.kova", "{name: \"lib\", version: \"1.2.3\", links_native: \"same\"}")
-    fetch_write(fs, "app/mod.kova", "{name: \"app\", links_native: \"same\", deps: {lib: {path: \"../lib\"}}}")
+    fetch_write(fs, "leaf/mod.kova", "Mod {name: \"leaf\"}")
+    fetch_write(fs, "lib/mod.kova", "Mod {name: \"lib\", version: \"1.2.3\", links_native: \"same\"}")
+    fetch_write(fs, "app/mod.kova", "Mod {name: \"app\", links_native: \"same\", deps: {lib: {path: \"../lib\"}}}")
     fetch_bad(fetch_dependencies(root + "/app", online), "links_native")
-    fetch_write(fs, "lib/mod.kova", "{name: \"lib\", version: \"1.2.3\"}")
-    fetch_write(fs, "app/mod.kova", "{name: \"app\", deps: {one: {package: \"lib\", path: \"../lib\", options: {x: true}}, two: {package: \"lib\", path: \"../lib\", options: {x: false}}}}")
+    fetch_write(fs, "lib/mod.kova", "Mod {name: \"lib\", version: \"1.2.3\"}")
+    fetch_write(fs, "app/mod.kova", "Mod {name: \"app\", deps: {one: {package: \"lib\", path: \"../lib\", options: {x: true}}, two: {package: \"lib\", path: \"../lib\", options: {x: false}}}}")
     fetch_bad(fetch_dependencies(root + "/app", online), "conflicting dependency selections")
-    fetch_write(fs, "app/mod.kova", "{name: \"app\", deps: {lib: {path: \"../lib\", version: \"2.0.0\"}}}")
+    fetch_write(fs, "app/mod.kova", "Mod {name: \"app\", deps: {lib: {path: \"../lib\", version: \"2.0.0\"}}}")
     fetch_bad(fetch_dependencies(root + "/app", online), "version mismatch")
-    fetch_write(fs, "app/mod.kova", "{name: \"app\"}")
+    fetch_write(fs, "app/mod.kova", "Mod {name: \"app\"}")
     let empty = fetch_must(load_dependency_sources(root + "/app")); defer loaded_dependency_sources_destroy(empty); assert_eq(empty.sources.len(), 0)
     fetch_ok(fetch_dependencies(root + "/app", offline))
 }
@@ -233,7 +251,7 @@ fn fetch_test_mode(path: String, expected: String) {
 }
 fn test_fetch_sealing(root: String, fs: BuildCacheFs) {
     fetch_fixture_dir(fs, "digest/seal")
-    fetch_write(fs, "digest/seal/mod.kova", "{name: \"sealed\"}")
+    fetch_write(fs, "digest/seal/mod.kova", "Mod {name: \"sealed\"}")
     let path = root + "/digest/seal/tool with spaces.sh"
     fetch_write(fs, "digest/seal/tool with spaces.sh", "#!/bin/sh\nexit 0\n")
     let args = Vec[String].new(); defer args.destroy()
@@ -258,10 +276,30 @@ fn test_fetch_symlinks(root: String, fs: BuildCacheFs) {
     fetch_fixture_command("ln", args); fetch_bad(fetch_dependencies(root + "/app", FetchOptions { update: false, offline: false }), "regular file")
     assert_eq(unsafe { keel_remove_file(root + "/app/kova.lock") }, 0)
 }
+fn fetch_fixture_git_revision(repo: String, ref: String) -> String {
+    let args = Vec[String].new()
+    defer args.destroy()
+    args.push("-C"); args.push(repo); args.push("rev-parse"); args.push(ref)
+    return build_text_slice(fetch_must(fetch_git(args)), 0, 40)
+}
+
+fn fetch_fixture_git_digest(root: String, repo: String) -> String {
+    let handle = unsafe { keel_fs_os_open(root) }
+    defer { unsafe { keel_fs_os_destroy(handle) } }
+    assert_eq(unsafe { keel_fs_os_rename(handle, "repo/.git", "repo-git") }, 0)
+    defer { assert_eq(unsafe { keel_fs_os_rename(handle, "repo-git", "repo/.git") }, 0) }
+    return fetch_must(fetch_tree_digest(repo, true))
+}
+
+fn fetch_fixture_git_manifest(rev: String, hash: String) -> String {
+    return "Mod {name: \"app\", deps: {gitlib: {git: \"https://git.example.invalid/repo\", rev: " +
+        build_quote(rev) + ", hash: " + build_quote(hash) + "}}}"
+}
+
 fn test_fetch_git(root: String, fs: BuildCacheFs) {
     fetch_fixture_dir(fs, "repo"); fetch_fixture_dir(fs, "gitapp")
     let repo = root + "/repo"; let app = root + "/gitapp"
-    fetch_write(fs, "repo/mod.kova", "{name: \"gitlib\", version: \"1.0.0\"}"); fetch_write(fs, "repo/data.txt", "all Git files are hashed")
+    fetch_write(fs, "repo/mod.kova", "Mod {name: \"gitlib\", version: \"1.0.0\"}"); fetch_write(fs, "repo/data.txt", "all Git files are hashed")
     fetch_fixture_dir(fs, "repo/nested"); fetch_write(fs, "repo/nested/data.txt", "nested package file")
     fetch_write(fs, "repo/nested/run tool.sh", "#!/bin/sh\nexit 0\n")
     let modes = Vec[String].new(); defer modes.destroy(); modes.push("0755"); modes.push(repo + "/nested/run tool.sh"); fetch_fixture_command("chmod", modes)
@@ -270,7 +308,11 @@ fn test_fetch_git(root: String, fs: BuildCacheFs) {
     args.clear(); args.push("-C"); args.push(repo); args.push("-c"); args.push("user.name=Fetch Test"); args.push("-c"); args.push("user.email=fetch@example.invalid")
     args.push("-c"); args.push("commit.gpgsign=false"); args.push("commit"); args.push("--quiet"); args.push("-m"); args.push("fixture"); fetch_fixture_command("git", args)
     fetch_fixture_git(repo, "tag", "v1")
-    fetch_write(fs, "gitapp/mod.kova", "{name: \"app\", deps: {gitlib: {git: \"../repo\", tag: \"v1\"}}}")
+    let initial_hash = fetch_fixture_git_digest(root, repo)
+    let initial_manifest = fetch_fixture_git_manifest(fetch_fixture_git_revision(repo, "v1"), initial_hash)
+    fetch_write(fs, "gitapp/mod.kova", initial_manifest)
+    fetch_fixture_dir(fs, "cacheapp")
+    fetch_write(fs, "cacheapp/mod.kova", initial_manifest)
     let online = FetchOptions { update: false, offline: false }; let offline = FetchOptions { update: false, offline: true }
     fetch_bad(fetch_dependencies(app, offline), "no lockfile pin")
     fetch_ok(fetch_dependencies(app, online)); let text = fetch_fixture_read(fs, "gitapp/kova.lock")
@@ -283,22 +325,25 @@ fn test_fetch_git(root: String, fs: BuildCacheFs) {
     fetch_write(tree, "data.txt", "tampered")
     fetch_bad(fetch_dependencies(app, offline), "digest mismatch")
     fetch_write(tree, "data.txt", "all Git files are hashed")
-    fetch_write(fs, "gitapp/mod.kova", "{name: \"app\", deps: {gitlib: {git: \"../repo\", rev: \"0000000\"}}}")
+    let missing_rev = "0000000000000000000000000000000000000000"
+    fetch_write(fs, "gitapp/mod.kova", fetch_fixture_git_manifest(missing_rev, initial_hash))
     fetch_bad(fetch_dependencies(app, offline), "differs from")
     fetch_bad(fetch_dependencies(app, FetchOptions { update: true, offline: false }), "Git command failed")
     assert_msg(fetch_fixture_read(fs, "gitapp/kova.lock") == text, "failed Git update preserves lock")
-    // A changed tag keeps the existing pin until an explicit update.
+    // A new pinned revision requires an explicit update.
     fetch_write(fs, "repo/data.txt", "updated tree")
     args.clear(); args.push("-C"); args.push(repo); args.push("add"); args.push("."); fetch_fixture_command("git", args)
     args.clear(); args.push("-C"); args.push(repo); args.push("-c"); args.push("user.name=Fetch Test"); args.push("-c"); args.push("user.email=fetch@example.invalid")
     args.push("-c"); args.push("commit.gpgsign=false"); args.push("commit"); args.push("--quiet"); args.push("-m"); args.push("update"); fetch_fixture_command("git", args)
     fetch_fixture_git(repo, "tag", "v2")
-    fetch_write(fs, "gitapp/mod.kova", "{name: \"app\", deps: {gitlib: {git: \"../repo\", tag: \"v2\"}}}")
-    fetch_ok(fetch_dependencies(app, online)); assert_msg(fetch_fixture_read(fs, "gitapp/kova.lock") == text, "tag change retains lock pin")
+    let updated_hash = fetch_fixture_git_digest(root, repo)
+    fetch_write(fs, "gitapp/mod.kova", fetch_fixture_git_manifest(fetch_fixture_git_revision(repo, "v2"), updated_hash))
+    fetch_bad(fetch_dependencies(app, online), "differs from")
+    assert_msg(fetch_fixture_read(fs, "gitapp/kova.lock") == text, "revision change retains lock pin")
     fetch_ok(fetch_dependencies(app, FetchOptions { update: true, offline: false }))
     let updated_text = fetch_fixture_read(fs, "gitapp/kova.lock"); assert_msg(updated_text != text, "explicit update changes locked commit")
     let updated = fetch_must(parse_fetch_lock(updated_text)); defer fetch_lock_destroy(updated)
-    let declaration = fetch_must(parse_fetch_manifest(fetch_fixture_read(fs, "gitapp/mod.kova"))); defer fetch_manifest_destroy(declaration)
+    let declaration = fetch_must(fetch_read_manifest(app)); defer fetch_manifest_destroy(declaration)
     let empty_cache = FetchLock { entries: Vec[FetchLockEntry].new() }; defer fetch_lock_destroy(empty_cache)
     let cache_state = fetch_must(fetch_state(app, offline, empty_cache)); defer fetch_state_destroy(cache_state)
     let cache = fetch_must(BuildCacheFs.open(cache_state.cache)); defer cache.destroy()
@@ -317,7 +362,7 @@ fn test_fetch_git(root: String, fs: BuildCacheFs) {
     args.clear(); args.push("-C"); args.push(repo); args.push("-c"); args.push("user.name=Fetch Test"); args.push("-c"); args.push("user.email=fetch@example.invalid")
     args.push("-c"); args.push("commit.gpgsign=false"); args.push("commit"); args.push("--quiet"); args.push("-m"); args.push("symlink"); fetch_fixture_command("git", args)
     fetch_fixture_git(repo, "tag", "v3")
-    fetch_write(fs, "gitapp/mod.kova", "{name: \"app\", deps: {gitlib: {git: \"../repo\", tag: \"v3\"}}}")
+    fetch_write(fs, "gitapp/mod.kova", fetch_fixture_git_manifest(fetch_fixture_git_revision(repo, "v3"), updated_hash))
     let cache_parent = cache_state.cache; let mut split = cache_parent.len - 1
     while split > 0 && build_text_at(cache_parent, split) != 47 { split -= 1 }
     let parent = build_text_slice(cache_parent, 0, split); let leaf = build_text_slice(cache_parent, split + 1, cache_parent.len)
@@ -374,8 +419,7 @@ fn test_fetch_cache_git(root: String, fs: BuildCacheFs) {
     let handle = unsafe { keel_fs_os_open(root) }; defer { unsafe { keel_fs_os_destroy(handle) } }
     defer { fetch_remove_tree(root, fs, handle, "cacheapp", 0); fetch_remove_tree(root, fs, handle, "cache-parent", 0)
         let _link = unsafe { keel_remove_file(root + "/cache-link") } }
-    fetch_fixture_dir(fs, "cacheapp"); fetch_fixture_dir(fs, "cache-parent/existing")
-    fetch_write(fs, "cacheapp/mod.kova", "{name: \"app\", deps: {gitlib: {git: \"../repo\", tag: \"v1\"}}}")
+    fetch_fixture_dir(fs, "cache-parent/existing")
     let args = Vec[String].new(); defer args.destroy(); args.push("-s"); args.push("cache-parent"); args.push(root + "/cache-link")
     fetch_fixture_command("ln", args)
     let old_local = fetch_test_env("KOVA_CACHE_DIR", root + "/cache-link/existing"); defer { let _old = fetch_test_env("KOVA_CACHE_DIR", old_local) }

@@ -19,10 +19,12 @@ class LinkMapTests(unittest.TestCase):
     def test_apple_gnu_and_msvc_maps(self):
         for text in (
             "[ 12] /sdk/libLLVMAArch64CodeGen.a(AArch64ISel.cpp.o)\n"
-            "[ 13] /sdk/libLLVMWebAssemblyCodeGen.a(WebAssemblyISel.cpp.o)",
-            "LOAD /sdk/libLLVMAArch64CodeGen.a\nLOAD /sdk/libLLVMWebAssemblyCodeGen.a",
-            "0001:0000 symbol LLVMX86CodeGen:X86ISel.obj\n"
-            "0001:0001 symbol LLVMWebAssemblyCodeGen:WebAssemblyISel.obj",
+            "[ 13] /sdk/libLLVMWebAssemblyCodeGen.a(WebAssemblyISel.cpp.o)\n"
+            "0x100AC3C00\t0x00000027\t[  1] literal string: checked KIR arithmetic requires LLVM: \n",
+            "LOAD /sdk/libLLVMAArch64CodeGen.a\nLOAD /sdk/libLLVMWebAssemblyCodeGen.a\n"
+            "fa725c 2fa725c fc 1 llvm::InitLLVM::InitLLVM(int&, char const**&, bool, bool)\n",
+            "0001:0000 symbol 0000000140001000 f LLVMX86CodeGen:X86ISel.obj\n"
+            "0001:0001 symbol 0000000140001001 f LLVMWebAssemblyCodeGen:WebAssemblyISel.obj",
         ):
             host = "X86" if "LLVMX86" in text else "AArch64"
             with self.subTest(text=text):
@@ -35,6 +37,16 @@ class LinkMapTests(unittest.TestCase):
                       "libLLVM.a", "liblldMachO.dylib"):
             with self.subTest(extra=extra), self.assertRaises(ValueError):
                 verify(valid + " " + extra, {"AArch64", "WebAssembly"}, KNOWN)
+
+    def test_coff_lib_object_column_rejects_monolithic_and_foreign_inputs(self):
+        valid = ("0001:0000 symbol 0000000140001000 f LLVMX86CodeGen:X86ISel.obj\n"
+                 "0001:0001 symbol 0000000140001001 f LLVMWebAssemblyCodeGen:WebAssemblyISel.obj\n")
+        for library, message in (("LLVM", "monolithic LLVM"),
+                                 ("LLVM-23", "monolithic LLVM"),
+                                 ("LLVMRISCVCodeGen", "foreign LLVM target families: RISCV")):
+            with self.subTest(library=library), self.assertRaisesRegex(ValueError, message):
+                verify(valid + f"0001:0002 symbol 0000000140001002 f {library}:fixture.obj",
+                       {"X86", "WebAssembly"}, KNOWN)
 
     def test_incomplete_and_empty_maps_fail(self):
         for text in ("", "# Object files:", "libLLVMAArch64CodeGen.a(obj)",
@@ -186,8 +198,10 @@ add_executable(stage1-link stage1.c)
 if(MSVC)
     target_link_options(stage1-link PRIVATE "@${{_keel_backend_rsp}}")
 else()
+    # Put the archives after stage1.c.o for GNU ld's left-to-right scan.
     # Keep @ expansion in the linker; Clang expands -Xlinker @file itself.
-    target_link_options(stage1-link PRIVATE "-Wl,@${{_keel_backend_rsp}}")
+    # CMake emits the flag verbatim, so quote the response-file path here.
+    target_link_libraries(stage1-link PRIVATE "-Wl,@\"${{_keel_backend_rsp}}\"")
 endif()
 set_property(TARGET stage1-link APPEND PROPERTY LINK_DEPENDS "${{_keel_backend_rsp}}")
 add_dependencies(stage1-link backend-rsp)
@@ -224,6 +238,8 @@ cmake_language(DEFER CALL check_replacement)
             capture_output=True, text=True)
 
     def test_release_replaces_stale_links_and_maps_published_stage1(self):
+        # Exercise response-file quoting even when TMPDIR has no spaces.
+        self.build = self.build.with_name("build with spaces")
         self.build_release(self.release_fixture())
         result = self.check_map()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

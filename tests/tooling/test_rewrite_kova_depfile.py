@@ -88,8 +88,12 @@ class RewriteKovaDepfileTests(unittest.TestCase):
         self.assertIn('for tree in ("std", "runtime", "x", "core")', harness)
         self.assertIn('sources = root / "compiler"', harness)
         self.assertIn(
-            'set(_keel_stage1_test_entry "${_keel_stage1_test_sources}/compiler/${_keel_stage1_harness_name}")',
-            cmake.splitlines(),
+            '"${_keel_stage1_test_sources}/compiler/${_keel_stage1_harness_name}"',
+            cmake,
+        )
+        self.assertNotIn(
+            '"${_keel_stage1_test_sources}/stage1/stage1_test_harness.kova"',
+            cmake,
         )
 
 

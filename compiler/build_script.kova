@@ -666,7 +666,11 @@ fn script_named(e: ScriptEvaluator, name: String) -> i64 {
     let id = script_add_step(e, "aggregate", name, "", false); e.result.targets.push(ScriptTarget { name: name, step: id }); return id
 }
 fn script_compile_kind(kind: String) -> bool { return kind == "exe" || kind == "lib" || kind == "test" || kind == "bench" }
-fn script_compile(e: ScriptEvaluator, kind: String, name: String, root: ScriptValue, target: String, optimize: String, shared: bool) -> i64 {
+fn script_compile(e: ScriptEvaluator, kind: String, name: String, root: ScriptValue, target: String,
+    optimize: String, shared: bool, offset: i64) -> Result[i64, String] {
+    if !build_text_ends(root.text, e.extension) {
+        return Err(script_diagnostic(e.script, offset, "unsupported compile root extension: expected .kova source: " + root.text))
+    }
     let suffix = if kind != "lib" { "" } else if !shared { ".a" } else if build_text_contains(target, "-macos-") { ".dylib" }
         else if build_text_contains(target, "-windows-") { ".dll" } else { ".so" }
     let id = script_add_step(e, kind, "compile:" + kind + ":" + name, e.cache + "/" + kind + "/" + name + suffix, false)
@@ -677,7 +681,7 @@ fn script_compile(e: ScriptEvaluator, kind: String, name: String, root: ScriptVa
         i = 0; while i < e.manifest.dev_deps.len() { let dep = e.manifest.dev_deps.index_get(i); script_entry(step.packages, dep.alias, dep.package); i += 1 }
     }
     if e.state.index_get(4) == -1 && (kind == "exe" || kind == "lib") { e.state.set(4, id); e.state.set(5, id) }
-    else if e.state.index_get(5) == -1 { e.state.set(5, id) }; return id
+    else if e.state.index_get(5) == -1 { e.state.set(5, id) }; return Ok(id)
 }
 fn script_install(e: ScriptEvaluator, path: ScriptValue, destination: String) -> i64 { let id = script_add_step(e, "install", "install:" + destination, destination, false)
     let mut step = e.result.steps.index_get(id); step.root = path.text; e.result.steps.set(id, step)
@@ -742,7 +746,8 @@ fn script_builder_call(e: ScriptEvaluator, n: BuildScriptNode, method: BuildScri
             return Ok(script_value(e, "step", "", id))
         }
         let kind = build_text_slice(name, 4, name.len)
-        return Ok(script_value(e, "step", "", script_compile(e, kind, label, root, target, optimize, linkage == "dynamic")))
+        let id = try script_compile(e, kind, label, root, target, optimize, linkage == "dynamic", n.offset)
+        return Ok(script_value(e, "step", "", id))
     }
     if name == "add_run_artifact" && args.len() == 1 && a.kind == "step" {
         let source = e.result.steps.index_get(a.number)
@@ -978,12 +983,11 @@ fn script_graph_validate(e: ScriptEvaluator) -> Result[void, String] { let outpu
 // Both triples are explicit so cross compilation and cache behavior never
 // depend on the machine executing the evaluator. flags and manifest are borrowed.
 pub fn build_script_evaluate(script: BuildScript, manifest: BuildManifest, target: String, host: String, flags: Vec[ManifestEntry]) -> Result[BuildScriptResult, String] {
-    return build_script_evaluate_mode(script, manifest, target, host, flags,
-        build_text_ends(script.file, ".kova"), "")
+    return build_script_evaluate_mode(script, manifest, target, host, flags, "")
 }
 
 fn build_script_evaluate_mode(script: BuildScript, manifest: BuildManifest, target: String, host: String,
-    flags: Vec[ManifestEntry], modern: bool, implicit_entry: String) -> Result[BuildScriptResult, String] {
+    flags: Vec[ManifestEntry], implicit_entry: String) -> Result[BuildScriptResult, String] {
     try build_script_validate(script)
     let triple = build_target_parse(target) catch error { return Err(script_diagnostic(script, 0, error)) }
     let host_triple = build_target_parse(host) catch error { return Err(script_diagnostic(script, 0, error)) }
@@ -996,9 +1000,9 @@ fn build_script_evaluate_mode(script: BuildScript, manifest: BuildManifest, targ
     let bindings = Vec[ScriptBinding].new(); defer bindings.destroy()
     let e = ScriptEvaluator { script: script, manifest: manifest, target: triple.arch + "-" + triple.os + "-" + triple.abi,
         host: host_triple.arch + "-" + host_triple.os + "-" + host_triple.abi, flags: flags, result: result, bindings: bindings, state: state,
-        cache: if modern { ".kova-cache" } else { ".keel-cache" },
-        output: if modern { "kova-out" } else { "keel-out" },
-        extension: if modern { ".kova" } else { ".keel" } }
+        cache: ".kova-cache",
+        output: "kova-out",
+        extension: ".kova" }
     let mut i = 0; let mut entry = -1
     while i < script.declarations.len() {
         let id = script.declarations.index_get(i); if script.nodes.index_get(id).kind == "fn" { entry = id }; i += 1
@@ -1013,7 +1017,7 @@ fn build_script_evaluate_mode(script: BuildScript, manifest: BuildManifest, targ
     if state.index_get(2) == 1 && result.steps.is_empty() {
         let root = if implicit_entry != "" { implicit_entry } else { "src/main" + e.extension }
         let source = result.values.index_get(script_value(e, "path", root, -1))
-        let id = script_compile(e, "exe", manifest.name, source, e.target, "", false)
+        let id = try script_compile(e, "exe", manifest.name, source, e.target, "", false, function.offset)
         let path = result.values.index_get(script_value(e, "path", result.steps.index_get(id).output, id)); let _install = script_install(e, path, e.output + "/bin/" + manifest.name)
     }
     try script_graph_validate(e)

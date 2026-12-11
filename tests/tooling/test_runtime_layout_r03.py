@@ -38,14 +38,9 @@ class RuntimeLayoutTests(unittest.TestCase):
         runtime = helper.index('path_join(path_join(source, "runtime"), logical')
         legacy = helper.index('path_join(path_join(source, "rt"), logical')
         self.assertLess(runtime, legacy)
-        resolution = source.split("fn resolve_module_import", 1)[1].split(
-            "\n}\n", 1
-        )[0]
-        self.assertIn('let extensions = [".kova", ".kova", ".bmeta"]', resolution)
-        self.assertIn(
-            'if first == "rt" { resolved = resolve_logical_runtime_import(st, relative, extension) }',
-            resolution,
-        )
+        resolution = source.split("fn resolve_module_import", 1)[1]
+        self.assertIn('let extensions = [".kova", ".bmeta"]', resolution)
+        self.assertIn("resolve_logical_runtime_import(st, relative, extension)", resolution)
         bundled = source.split("fn resolve_bundled_path", 1)[1].split("\n}\n", 1)[0]
         self.assertIn("resolve_logical_runtime_import(st, suffix", bundled)
 

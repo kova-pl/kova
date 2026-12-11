@@ -1,6 +1,7 @@
 #ifndef KEEL_RUNTIME_RT_HOST_OS_H
 #define KEEL_RUNTIME_RT_HOST_OS_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -30,6 +31,13 @@ int keel_rt_host_copy_executable(const char *source, const char *destination);
 int keel_rt_host_seal_file(const char *path);
 int keel_rt_host_seal_cache_file(const char *path);
 int keel_rt_host_copy_file_mode(const char *source, const char *destination);
+int32_t keel_host_hard_link(const char *source, const char *destination);
+int32_t keel_host_clonefile(const char *source, const char *destination, int32_t flags);
+int32_t keel_host_file_fileno(int64_t file_handle);
+int64_t keel_host_pwrite(int32_t fd, const uint8_t *bytes, size_t count, int64_t offset);
+int32_t keel_host_fsync(int32_t fd);
+/* Write the 32-byte digest to output and return output on success. */
+uint8_t *keel_host_sha256(const uint8_t *data, uint32_t length, uint8_t *output);
 /* The parent must exist. Zero denotes failure. */
 int64_t keel_rt_host_lock_file(const char *path);
 void keel_rt_host_unlock_file(int64_t lock);
@@ -53,6 +61,18 @@ int keel_rt_host_dir_fd(int64_t directory);
 void keel_rt_host_dir_rewind(int64_t directory);
 /* Write device, inode, owner and mode to four consecutive 64-bit slots. */
 int keel_rt_host_file_identity(const char *path, int fd, int follow, uint64_t fields[4]);
+
+typedef struct {
+    uint64_t device;
+    uint64_t inode;
+    int64_t size;
+    int64_t mtime_ns;
+    int64_t ctime_ns;
+    uint32_t mode;
+} keel_host_stat;
+
+/* Read POSIX metadata without following symlinks. Return -1 on failure. */
+int32_t keel_host_lstat_raw(const char *path, keel_host_stat *output);
 uint32_t keel_rt_host_euid(void);
 
 int keel_rt_host_socket_error(void);

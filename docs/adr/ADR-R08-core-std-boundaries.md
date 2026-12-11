@@ -242,7 +242,7 @@ classified `optional_sdk`, and the edge is a named prerequisite for R13.
 
 ### `input_discovery_index`: NFC core versus extended Unicode
 
-`stage1/opt/input_discovery_index.kova` imports
+`compiler/opt/input_discovery_index.kova` imports
 `std.unicode.text.{default_nfc_limits, nfc}` for canonical input-path
 normalization. `std.unicode.text` is 2,066 LOC of segmentation, UTF-8 helpers,
 NFC, and generated tables; `std.unicode.properties` is another 3,494 LOC of
@@ -270,7 +270,7 @@ symbol must provide a core/public ABI module, not a reverse source import.
 ## Wasm Base-Package Audit
 
 The base-package list is now centralized in
-`stage1/host_wasm_std_policy.kova` rather than duplicated in
+`compiler/host_wasm_std_policy.kova` rather than duplicated in
 `host_wasm_classify.kova` and `host_artifact_cache_store.kova`; both consumers
 call `wasm_is_standard_package` / `wasm_is_base_package`. The current
 `WASM_STD_PACKAGES` array has 16 entries:

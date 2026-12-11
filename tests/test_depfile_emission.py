@@ -73,7 +73,7 @@ class DepfileEmissionTest(unittest.TestCase):
         self.assertEqual(self.depfile.read_bytes(), expected)
 
     def project(self):
-        self.write("project/mod.kova", '{name: "depfile_test", version: "0.1.0", paths: ["src"]}\n')
+        self.write("project/mod.kova", 'Mod {name: "depfile_test", version: "0.1.0", paths: ["src"]}\n')
         return self.work / "project"
 
     @staticmethod
@@ -110,8 +110,8 @@ class DepfileEmissionTest(unittest.TestCase):
 
     def test_mounted_dependency_uses_its_physical_source_path(self):
         project = self.work / "project"
-        self.write("project/mod.kova", '{name: "app", deps: {support: {path: "../support"}}}\n')
-        self.write("support/mod.kova", '{name: "support"}\n')
+        self.write("project/mod.kova", 'Mod {name: "app", deps: {support: {path: "../support"}}}\n')
+        self.write("support/mod.kova", 'Mod {name: "support"}\n')
         entry = self.write("project/src/main.kova", "import support.{value}\n"
                                                   "fn main() -> i64 { return value() }\n")
         support = self.write("support/src/lib.kova", "package support\npub fn value() -> i64 { return 0 }\n")

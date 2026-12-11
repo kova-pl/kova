@@ -12,10 +12,10 @@ from pathlib import Path
 MIX_COUNT = 24
 GO_MODULE = "example.com/bench-monorepo"
 
-KEEL_MANIFEST = """{
+KEEL_MANIFEST = """Mod {
     name: "bench_monorepo",
     version: "0.1.0",
-    keel: "0.2.0",
+    kova: "0.2.0",
     paths: ["src", "mod.kova"],
     capabilities: [],
 }

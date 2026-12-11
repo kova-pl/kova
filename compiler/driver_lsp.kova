@@ -1,5 +1,6 @@
 package kova_stage1
 
+import driver_cli
 import driver_lsp_semantic
 import driver_stdio
 
@@ -188,7 +189,7 @@ fn lsp_normalized(input: String) -> String {
     return unsafe { keel_buf_as_str(buffer) } + ""
 }
 
-pub fn lsp_path_for(uri: String) -> String {
+fn lsp_decode_file_uri(uri: String) -> String {
     let mut at = if starts_with(uri, "file://localhost/") { 16 } else if starts_with(uri, "file:///") { 7 } else { return "" }
     let buffer = unsafe { keel_buf_new() }; defer { unsafe { keel_buf_free(buffer) } }
     while at < byte_len(uri) {
@@ -201,11 +202,27 @@ pub fn lsp_path_for(uri: String) -> String {
         if ch == 0 { return "" }
         unsafe { keel_buf_push_byte(buffer, ch) }; at += 1
     }
-    let decoded = unsafe { keel_buf_as_str(buffer) } + ""
+    return unsafe { keel_buf_as_str(buffer) } + ""
+}
+
+fn lsp_normalize_uri_path(decoded: String) -> String {
     if starts_with(decoded, "/") && lsp_drive_absolute(byte_slice(decoded, 1, byte_len(decoded))) {
         return lsp_normalized(byte_slice(decoded, 1, byte_len(decoded)))
     }
     return lsp_normalized(decoded)
+}
+
+pub fn lsp_path_for(uri: String) -> String {
+    return lsp_normalize_uri_path(lsp_decode_file_uri(uri))
+}
+
+fn lsp_source_path(uri: String) -> Result[String, String] {
+    let decoded = lsp_decode_file_uri(uri)
+    if decoded == "" { return Ok("") }
+    if !driver_source_file(decoded) { return Err(driver_unsupported_source(decoded)) }
+    let path = lsp_normalize_uri_path(decoded)
+    if path != "" && !driver_source_file(path) { return Err(driver_unsupported_source(path)) }
+    return Ok(path)
 }
 
 pub fn lsp_path_uri(path: String) -> String {
@@ -390,11 +407,10 @@ fn lsp_dispatch_one(server: LspServer, body: String,
     if request {
         if !lsp_query_method(method) { return lsp_error(id, -32601, "Method not found") }
         if byte_at(params, 0) != 123 { return lsp_error(id, -32602, "Invalid params") }
-        if method != "workspace/symbol" && lsp_string(params, "textDocument.uri").is_none() {
-            return lsp_error(id, -32602, "Invalid params")
-        }
-        if method != "workspace/symbol" && lsp_path_for(lsp_string(params, "textDocument.uri") ?? { "" }) == "" {
-            return lsp_reply(id, lsp_empty_result(method))
+        if method != "workspace/symbol" {
+            let Some(uri) = lsp_string(params, "textDocument.uri") else { return lsp_error(id, -32602, "Invalid params") }
+            let path = lsp_source_path(uri) catch error { return lsp_error(id, -32602, error) }
+            if path == "" { return lsp_reply(id, lsp_empty_result(method)) }
         }
         let result = query(method, params, server.documents) catch error { return lsp_adapter_error(id, error) }
         let _valid = json_get_path(result, "$") catch { return lsp_error(id, -32603, "Invalid query result") }
@@ -402,7 +418,13 @@ fn lsp_dispatch_one(server: LspServer, body: String,
     }
     if method != "textDocument/didOpen" && method != "textDocument/didChange" && method != "textDocument/didClose" { return "" }
     let Some(uri) = lsp_string(params, "textDocument.uri") else { return "" }
-    if lsp_path_for(uri) == "" { return "" }
+    let path = lsp_source_path(uri) catch error {
+        if method != "textDocument/didOpen" { return "" }
+        let version = lsp_integer(params, "textDocument.version") ?? { 0 }
+        let document = LspDocument { uri: uri, version: version, text: "" }
+        return lsp_publish(document, "[" + lsp_diagnostic_json("", "E0000", 1, error, 0, 0) + "]")
+    }
+    if path == "" { return "" }
     let index = lsp_document_index(server, uri)
     if method == "textDocument/didClose" {
         if index < 0 { return "" }
@@ -417,7 +439,7 @@ fn lsp_dispatch_one(server: LspServer, body: String,
         if index >= 0 { server.documents.set(index, document) } else { server.documents.push(document) }
         lsp_remember_uri(server, uri)
         if server.workspace.index_get(0) == "" {
-            let path = lsp_path_for(uri); let mut end = byte_len(path) - 1
+            let mut end = byte_len(path) - 1
             while end > 0 && byte_at(path, end) != 47 { end -= 1 }
             server.workspace.set(0, if end == 0 { "/" } else { byte_slice(path, 0, end) })
         }

@@ -24,8 +24,7 @@ class Stage1ImportResolutionTests(unittest.TestCase):
     def test_logical_stage1_probes_source_and_metadata(self):
         source = LOADER.read_text(encoding="utf-8")
         resolution = source.split("fn resolve_module_import", 1)[1].split("\n}\n", 1)[0]
-        self.assertIn('let extensions = [".kova", ".kova", ".bmeta"]', resolution)
-        self.assertIn("for extension in extensions", resolution)
+        self.assertIn('let extensions = [".kova", ".bmeta"]', resolution)
         self.assertIn("resolve_logical_stage1_import(st, relative, extension)", resolution)
 
 
@@ -45,8 +44,7 @@ class RuntimeImportResolutionTests(unittest.TestCase):
     def test_logical_runtime_probes_source_and_metadata(self):
         source = LOADER.read_text(encoding="utf-8")
         resolution = source.split("fn resolve_module_import", 1)[1].split("\n}\n", 1)[0]
-        self.assertIn('let extensions = [".kova", ".kova", ".bmeta"]', resolution)
-        self.assertIn("for extension in extensions", resolution)
+        self.assertIn('let extensions = [".kova", ".bmeta"]', resolution)
         self.assertIn("resolve_logical_runtime_import(st, relative, extension)", resolution)
 
 

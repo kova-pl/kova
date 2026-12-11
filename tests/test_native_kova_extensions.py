@@ -28,17 +28,8 @@ def read(path):
 
 def stage_distribution(work):
     distribution = work / "distribution"
-    for relative in sorted({path.relative_to(ROOT / "std").with_suffix(".kova")
-                            for path in (ROOT / "std").rglob("*")
-                            if path.suffix in {".kova", ".kova"} and path.is_file()}):
-        original = ROOT / "std" / relative
-        legacy = original.with_suffix(".kova")
-        if not original.is_file():
-            original = legacy
-        text = read(original)
-        if legacy.is_file() and text.startswith(("// Reference-only ", "// Keel public API reference ")):
-            text = read(legacy)
-        write(distribution / "std", relative, text)
+    for source in sorted((ROOT / "std").rglob("*.kova")):
+        write(distribution / "std", source.relative_to(ROOT / "std"), read(source))
     for loader in (ROOT / "std/wasm/loader").glob("*.mjs"):
         write(distribution / "std/wasm/loader", loader.name, read(loader))
     write(distribution, "compiler/cutover_compiler.kova",
@@ -63,12 +54,12 @@ def stage_distribution(work):
     }
 
 
-def invoke(compiler, env, project, *args, status=0, stdin=None, diagnostic=None):
+def invoke(compiler, env, project, *args, status=0, stdin=None, diagnostic=None, timeout=180):
     command = [compiler, *args]
     result = subprocess.run(command, cwd=project, env=env, input=stdin,
-                            capture_output=True, timeout=180)
-    assert result.returncode == status, (command, result.returncode,
-                                         result.stdout.decode(), result.stderr.decode())
+                            capture_output=True, timeout=timeout)
+    success = result.returncode != 0 if status is None else result.returncode == status
+    assert success, (command, result.returncode, result.stdout.decode(), result.stderr.decode())
     if diagnostic is not None:
         assert diagnostic in result.stderr.decode(), (command, result.stderr.decode())
     return result.stdout
@@ -112,6 +103,32 @@ def check_lsp(compiler, env, app, main, definition=None):
                 "end": {"line": 1, "character": 7 + len(symbol)},
             },
         }, response
+
+
+def rejects_legacy_lsp(compiler, env, work, legacy):
+    document = {"uri": legacy.as_uri()}
+    session = (
+        lsp_frame("initialize", request_id=1, params={})
+        + lsp_frame("initialized", params={})
+        + lsp_frame("textDocument/didOpen", params={"textDocument": {
+            **document, "version": 1, "languageId": "kova", "text": read(legacy),
+        }})
+        + lsp_frame("textDocument/formatting", request_id=2, params={
+            "textDocument": document, "options": {"tabSize": 4, "insertSpaces": True},
+        })
+        + lsp_frame("workspace/symbol", request_id=3, params={"query": "main"})
+        + lsp_frame("shutdown", request_id=4)
+        + lsp_frame("exit")
+    )
+    messages = list(lsp_responses(invoke(compiler, env, work, "lsp", stdin=session)))
+    published, = [m["params"] for m in messages if m.get("method") == "textDocument/publishDiagnostics"]
+    assert published["uri"] == document["uri"] and published["version"] == 1, published
+    diagnostic, = published["diagnostics"]
+    expected = "unsupported file extension: expected .kova source"
+    assert diagnostic["severity"] == 1 and expected in diagnostic["message"], diagnostic
+    responses = {m["id"]: m for m in messages if "id" in m}
+    assert responses[2]["error"]["code"] == -32602 and expected in responses[2]["error"]["message"], responses[2]
+    assert responses[3]["result"] == [], responses[3]
 
 
 def tidy_workspace_options(compiler, env, work):
@@ -210,7 +227,8 @@ pub fn total() -> i64 {
     assert json.loads(read(lock))["packages"][0]["url"] == "path:../answer"
     invoke(compiler, env, app, "tidy", "--check", "--json")
 
-    invoke(compiler, env, app, "build")
+    # The first build compiles the manifest runner and app with cold caches.
+    invoke(compiler, env, app, "build", timeout=360)
     exe = app / "kova-out" / "bin" / ("cutover.exe" if os.name == "nt" else "cutover")
     assert exe.is_file(), exe
     subprocess.run([exe], cwd=app, check=True, timeout=30, capture_output=True)
@@ -230,86 +248,44 @@ pub fn total() -> i64 {
     assert (work / "kova.lock").is_file()
     assert_pure(work)
 
-    # In a mixed checkout the resolver must use the modern sibling.
-    write(app, "src/helper.kova", "invalid legacy source\n")
+    legacy_helper = write(app, "src/helper.keel", "invalid legacy source\n")
     invoke(compiler, env, app, "check", main)
+    (app / "src/helper.kova").unlink()
+    invoke(compiler, env, app, "check", main, status=None, diagnostic="helper")
+    invoke(compiler, env, app, "build", legacy_helper, status=None,
+           diagnostic="unsupported file extension: expected .kova source")
 
-    # Existing std packages can have a reference beside the implementation.
-    std = Path(env["KOVA_STD_DIR"])
-    unicode_source = "unicode/text/text.kova"
-    write(std, "unicode/text/text.kova", read(std / unicode_source))
-    write(std, unicode_source, "// Reference-only Kova surface\ninvalid reference\n")
-    invoke(compiler, env, app, "check", main)
-    legacy_path_pin(compiler, env, work)
-    legacy_mod_dependency(compiler, env, work)
+    with TemporaryDirectory(prefix="kova-unpacked-") as directory:
+        rejects_legacy_paths(compiler, env, Path(directory).resolve())
     declared_x_precedence(compiler, env, work)
     implicit_build_entry(compiler, env, work)
+    rejects_legacy_build_roots(compiler, env, work)
+    rejects_nested_legacy_manifest(compiler, env, work)
 
 
-def legacy_path_pin(compiler, env, work):
-    app = work / "legacy-pin"
-    dep = app / "src/physical"
-    write(app, "mod.kova", '.{ name: "oldapp", deps: .{ olddep: .{ path: "src/physical" } } }\n')
-    main = write(app, "src/main.kova", """package oldapp
-import olddep.lib.{value}
-fn main() -> i64 { value() - 7 }
-""")
-    write(dep, "mod.kova", '.{ name: "olddep" }\n')
-    write(dep, "src/lib.kova", "package olddep.lib\npub fn value() -> i64 { 7 }\n")
-    reference = write(dep, "src/lib.kova", "// Reference-only Kova surface\ninvalid reference\n")
-    # The v1 legacy digest covers mod.kova and lib.kova.
-    lock = write(app, "kova.lock", """{
-  "lock_version": 1,
-  "packages": [
-    {"name":"olddep","vers":"0.1.0","hash":"blake3-8705ab000f082b1b7a8343d706bc0c608c4ec43a45b0d5bb829475de953fd29b","url":"path:src/physical","lazy":false,"capabilities":[],"options":{},"deps":{}}
-  ]
-}
-""")
-    original = read(lock)
-    invoke(compiler, env, app, "fetch", "--offline")
-    invoke(compiler, env, app, "build")
-    # Resolving through the real dependency directory must also select lib.kova.
-    write(main.parent, main.name, read(main).replace("import olddep.lib", "import physical.src.lib"))
-    invoke(compiler, env, app, "build")
-    assert read(lock) == original
+def rejects_legacy_paths(compiler, env, work):
+    unpacked = work
+    source = 'fn main() -> i64 { println("cutover"); return 0 }\n'
+    modern = write(unpacked, "main.kova", source)
+    legacy = write(unpacked, "main.keel", source)
+    output = invoke(compiler, env, unpacked, "run", modern)
+    assert output.replace(b"\r\n", b"\n") == b"cutover\n"
+    for command in (("build", legacy), ("run", legacy), ("check", legacy), (legacy,)):
+        invoke(compiler, env, unpacked, *command, status=None,
+               diagnostic="unsupported file extension: expected .kova source")
 
-    mismatch = "offline path dependency does not match kova.lock: olddep"
-    inert = read(reference)
-    write(reference.parent, reference.name, "package olddep.lib\npub fn value() -> i64 { 9 }\n")
-    invoke(compiler, env, app, "fetch", "--offline", status=1, diagnostic=mismatch)
-    invoke(compiler, env, app, "build", status=1, diagnostic=mismatch)
-    write(reference.parent, reference.name, inert)
+    unformatted = b"fn main()->i64{0}\n"
+    legacy.write_bytes(unformatted)
+    invoke(compiler, env, unpacked, "fmt", legacy.name, status=2,
+           diagnostic="unsupported file extension: expected .kova source")
+    assert legacy.read_bytes() == unformatted
+    output = invoke(compiler, env, unpacked, "fmt", "--stdin", stdin=unformatted)
+    assert output.replace(b"\r\n", b"\n") == b"fn main() -> i64 { 0 }\n"
+    rejects_legacy_lsp(compiler, env, unpacked, legacy)
 
-    added = write(dep, "src/.kova-cache/extra.kova",
-                  "// Reference-only Kova surface\npackage olddep.extra\npub fn extra() -> i64 { 1 }\n")
-    invoke(compiler, env, app, "fetch", "--offline", status=1, diagnostic=mismatch)
-    invoke(compiler, env, app, "build", status=1, diagnostic=mismatch)
-
-    # With only the excluded source present, both digest modes produce the same hash.
-    reference.unlink()
-    invoke(compiler, env, app, "fetch", "--offline", status=1, diagnostic=mismatch)
-    invoke(compiler, env, app, "build", status=1, diagnostic=mismatch)
-    assert read(lock) == original
-    added.unlink()
-    invoke(compiler, env, app, "fetch", "--offline")
-
-
-def legacy_mod_dependency(compiler, env, work):
-    root = work / "legacy-mod-dependency"
-    app = root / "app"
-    write(app, "mod.kova", '.{ name: "legacy_app", deps: .{ modern_dep: .{ path: "../modern" } } }\n')
-    write(app, "src/main.kova", """package legacy_app
-import modern_dep.lib.{value}
-fn main() -> i64 { value() - 13 }
-""")
-    write(root, "modern/mod.kova", 'Mod { name: "modern_dep" }\n')
-    write(root, "modern/src/lib.kova", "package modern_dep.lib\npub fn value() -> i64 { 13 }\n")
-    invoke(compiler, env, app, "fetch")
-    lock = json.loads(read(app / "kova.lock"))
-    assert [entry["name"] for entry in lock["packages"]] == ["modern_dep"], lock
-    invoke(compiler, env, app, "fetch", "--offline")
-    invoke(compiler, env, app, "build")
-    assert not (app / "kova.lock").exists()
+    write(unpacked, "keel.mod", '.{ name: "legacy" }\n')
+    invoke(compiler, env, unpacked, "build", status=None, diagnostic="no mod.kova found")
+    invoke(compiler, env, unpacked, "fetch", status=None, diagnostic="no mod.kova found")
 
 
 def declared_x_precedence(compiler, env, work):
@@ -317,8 +293,8 @@ def declared_x_precedence(compiler, env, work):
     app = root / "app"
     write(Path(env["KEEL_INSTALLED_ROOT"]), "x/foo.kova",
           "package x.foo\npub fn bundled_value() -> i64 { 1 }\n")
-    write(app, "mod.kova", '.{ name: "x_user", deps: .{ x: .{ path: "../local-x" } } }\n')
-    write(root, "local-x/mod.kova", '.{ name: "x" }\n')
+    write(app, "mod.kova", 'Mod { name: "x_user", deps: { x: { path: "../local-x" } } }\n')
+    write(root, "local-x/mod.kova", 'Mod { name: "x" }\n')
     write(root, "local-x/src/foo.kova", "package x.foo\npub fn declared_value() -> i64 { 17 }\n")
     main = write(app, "src/main.kova", """package x_user
 import x.foo.{declared_value}
@@ -359,25 +335,49 @@ pub fn build(b: i64) -> void {}
     assert executable.is_file(), executable
 
 
-def cold_legacy_wasm(compiler, env, work):
-    app = work / "wasm-legacy"
-    write(app, "mod.kova", '.{ name: "legacy_wasm" }\n')
-    for source in (ROOT / "tests/wasm/fixtures/layered/src").glob("*.kova"):
-        write(app / "src", source.name, read(source))
-    assert not (app / ".kova-cache").exists()
-    invoke(compiler, env, app, "build", WASM_TARGET, "--wasm-chunks=layered")
-    assert (app / ".kova-cache/wasm").is_dir()
-    assert (app / "kova-out/wasm/importmap.json").is_file()
-    assert not (app / ".kova-cache").exists()
+def rejects_legacy_build_roots(compiler, env, work):
+    app = work / "legacy-build-roots"
+    manifest = 'Mod { name: "legacy_build_roots" }\n'
+    write(app, "mod.kova", manifest)
+    write(app, "src/main.keel", "package legacy_build_roots\nfn main() -> i64 { 0 }\n")
+    write(app, "build.kova", """import std.build.{Build}
+pub fn build(mut b: Build) -> void {
+    let exe = b.add_exe("legacy_build_roots", b.path("src/main.keel"))
+    b.install_artifact(exe)
+}
+""")
+    expected = "unsupported compile root extension: expected .kova source:"
+    invoke(compiler, env, app, "build", status=None, diagnostic=expected + " src/main.keel")
+
+    write(app, "build.kova", """import std.build.{Build}
+pub fn build(mut b: Build) -> void {
+    let files = b.add_write_files()
+    let generated = files.add("generated.keel", "fn main() -> i64 { 0 }")
+    let exe = b.add_exe("legacy_build_roots", generated)
+    b.install_artifact(exe)
+}
+""")
+    invoke(compiler, env, app, "build", status=None, diagnostic=expected)
+
+
+def rejects_nested_legacy_manifest(compiler, env, work):
+    parent = work / "modern-parent"
+    write(parent, "mod.kova", 'Mod { name: "modern_parent" }\n')
+    write(parent, "src/main.kova", "package modern_parent\nfn main() -> i64 { 0 }\n")
+    legacy = write(parent, "legacy-child/keel.mod", '.{ name: "legacy_child" }\n')
+    expected = "no mod.kova found: migrate legacy manifest"
+    invoke(compiler, env, legacy.parent, "build", status=None, diagnostic=expected)
+    invoke(compiler, env, legacy.parent, "fetch", status=None, diagnostic=expected)
+    assert not (parent / "kova-out").exists()
+    assert not (parent / "kova.lock").exists()
 
 
 def wasm(compiler, env, work):
     app = work / "wasm"
     write(app, "mod.kova", 'Mod { name: "wasm_cutover" }\n')
     fixtures = ROOT / "tests/wasm/fixtures/layered/src"
-    for path in fixtures.iterdir():
-        if path.suffix in {".kova", ".kova"}:
-            write(app / "src", path.with_suffix(".kova").name, read(path))
+    for path in fixtures.glob("*.kova"):
+        write(app / "src", path.name, read(path))
     flags = (WASM_TARGET, "--wasm-chunks=layered")
     mapping = json.loads(invoke(compiler, env, app, "check", *flags))
     assert mapping["entry"] in mapping["imports"], mapping
@@ -390,7 +390,6 @@ def wasm(compiler, env, work):
     report = json.loads(invoke(compiler, env, app, "wasm", "size", output, "--json"))
     assert report, report
     assert_pure(work)
-    cold_legacy_wasm(compiler, env, work)
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@ package kova_stage1
 
 import std.workspace.{ManifestDependency, BuildManifest, ManifestEntry, WorkspaceManifest, ModKovaManifest,
     manifest_path_valid, manifest_dependency_destroy, manifest_new, build_manifest_destroy,
-    workspace_manifest_destroy, parse_keel_work, mod_kova_manifest_destroy, parse_mod_kova,
+    workspace_manifest_destroy, mod_kova_manifest_destroy, parse_mod_kova,
     inherit_workspace_dependency, BuildOptionValue}
 import std.workspace.governance.{workspace_relative_path, workspace_path_excluded, workspace_path_segments,
     workspace_segment_matches, workspace_selects_package, workspace_host_build_allowed}
@@ -397,7 +397,7 @@ fn hpb_package(root: String, file: String, workspace: Option[HpbWorkspace], defi
     project.libc_mode = libc_mode
     project.x_dependency = hpb_x_dependency(parsed.manifest)
     hpb_flags(definitions, project.flags)
-    try hpb_load_dependencies(root, file, parsed, workspace, project.dependencies)
+    try hpb_load_dependencies(root, parsed, workspace, project.dependencies)
     let mounted = HashSet[String].create()
     let links = Vec[ManifestEntry].new()
     defer { mounted.destroy(); links.destroy() }
@@ -434,7 +434,7 @@ fn hpb_select_entry(handle: i64, input: String, command: String, target: String,
     project.cwd = project.root
     unsafe { ptr_store[HpbProject](handle, 0, project) }
     let root = project.root
-    let out = path_join(root, if project.modern { "kova-out" } else { "kova-out" })
+    let out = path_join(root, "kova-out")
     if command != "test" && eject {
         try hpb_eject(project)
         return Ok(void)
@@ -458,7 +458,7 @@ fn hpb_select_entry(handle: i64, input: String, command: String, target: String,
                 return Ok(void)
             }
             let cache = hpb_package_cache_dir(project)
-            try hpb_write(path_join(cache, if project.modern { "build_cfg.kova" } else { "build_cfg.kova" }), build_options_emit_build_cfg(script.graph.options))
+            try hpb_write(path_join(cache, "build_cfg.kova"), build_options_emit_build_cfg(script.graph.options))
             try hpb_write(path_join(cache, "graph.key"), hpb_graph_key(project, script) + "\n")
             let id = script.graph.entry_step
             if id >= 0 {
@@ -542,11 +542,6 @@ fn hpb_workspace_package_name(root: String) -> Result[String, String] {
         defer mod_kova_manifest_destroy(doc)
         if let Some(package) = doc.package { return Ok(package.name) }
     }
-    if hpb_is_file(path_join(root, "mod.kova")) {
-        let value = try parse_fetch_manifest(try hpb_read(path_join(root, "mod.kova"), HPB_FILE_LIMIT))
-        defer fetch_manifest_destroy(value)
-        return Ok(value.manifest.name)
-    }
     return Ok("")
 }
 
@@ -556,11 +551,6 @@ fn hpb_workspace_scope(workspace: HpbWorkspace, scope: HpbWorkspaceScope, roots:
     try hpb_members(workspace, members)
     let root_name = try hpb_workspace_package_name(workspace.root)
     if root_name != "" { hpb_unique(members, workspace.root) }
-    if !workspace.modern && scope.packages == "" {
-        for i in 0..members.len() { roots.push(members.index_get(i)) }
-        return Ok(void)
-    }
-
     let selected = split_vec(scope.packages, "\n")
     defer selected.destroy()
     // The compiler passes a newline-separated list of explicit package specs.
@@ -649,8 +639,11 @@ fn hpb_resolve(input: String, command: String, target: String, eject: bool, help
     let stdin = standard_input_path(input)
     let path = if stdin { "<stdin>" } else if input == "" { cwd } else { hpb_weak_path(hpb_absolute(cwd, input)) }
     let directory = input == "" || hpb_is_dir(path)
+    if !stdin && !directory && !driver_source_file(input) {
+        return Err(driver_unsupported_source(input))
+    }
     let location = try hpb_discover(if stdin { cwd } else if directory { path } else { path_dirname(path) })
-    if location.root == "" && directory { return Err("no mod.kova found (also checked mod.kova)") }
+    if location.root == "" && directory { return Err("no mod.kova found") }
 
     let workspace: Option[HpbWorkspace] = if location.root == "" { None } else { try hpb_find_workspace(location.root) }
     defer { if let Some(w) = workspace { workspace_manifest_destroy(w.manifest) } }
@@ -660,11 +653,9 @@ fn hpb_resolve(input: String, command: String, target: String, eject: bool, help
         return hpb_open_workspace(w, scope, command, target, eject, help, definitions, compile)
     }
     let mut file = location.file
-    if file == "mod.kova" {
+    if file != "" {
         let doc = try hpb_read_mod_kova(location.root)
-        if !doc.package.is_some() {
-            file = if hpb_is_file(path_join(location.root, "mod.kova")) { "mod.kova" } else { "" }
-        }
+        if !doc.package.is_some() { file = "" }
         mod_kova_manifest_destroy(doc)
     }
     if let Some(w) = workspace {
@@ -779,10 +770,6 @@ pub fn host_project_root(project: i64) -> String {
     return hpb_get(handle).root
 }
 
-fn host_project_modern(project: i64) -> bool {
-    let handle = hpb_active(project)
-    return handle != 0 && hpb_get(handle).modern
-}
 
 pub fn host_project_cache_dir(project: i64) -> String {
     let handle = hpb_active(project)
@@ -936,15 +923,7 @@ pub fn host_source_path(project: i64, candidate: String, importer_dir: String) -
     return hpb_scoped_source(p, path, importer_dir)
 }
 
-pub fn host_legacy_pin_blocks_source(project: i64, path: String) -> bool {
-    if !build_text_ends(path, ".kova") { return false }
-    let handle = hpb_active(project)
-    if handle == 0 { return false }
-    for dep in hpb_get(handle).dependencies {
-        if dep.legacy_path_pin && fetch_within(dep.root, path) { return true }
-    }
-    return false
-}
+
 
 pub fn host_mounted_source(project: i64, path: String) -> String {
     let handle = hpb_active(project)

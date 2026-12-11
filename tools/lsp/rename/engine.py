@@ -11,7 +11,7 @@ from source import InvalidParams, Source, identifier, lex
 from syntax import Binding, Scope, Syntax
 
 
-EXTENSIONS = {".kova", ".kova"}
+EXTENSIONS = {".kova"}
 REPO_ROOT = Path(__file__).resolve().parents[3]
 TYPE_KINDS = {"struct", "enum", "trait"}
 TYPE_REFERENCES = TYPE_KINDS | {"type", "generic", "module"}

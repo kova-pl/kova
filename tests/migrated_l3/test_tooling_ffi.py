@@ -94,7 +94,7 @@ class ToolingFFI(unittest.TestCase):
             r"^kova \d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)? \(stage1 self-hosted\)$",
         )
         project = self.root / "cli_project"
-        self.write("cli_project/mod.kova", """{
+        self.write("cli_project/mod.kova", """Mod {
     name: "cli_project",
     version: "0.2.0",
     keel: "0.2.0",
@@ -502,7 +502,7 @@ fn call(p: *mut void) { imported_native(p) }
         self.check("init", project)
         self.check("init", support, "--lib")
         self.write("support/src/lib.kova", "package support\npub fn answer() -> i64 { return 42 }\n")
-        self.write("public project/mod.kova", '.{name: "public_project", deps: .{support: .{path: "../support"}}}')
+        self.write("public project/mod.kova", 'Mod {name: "public_project", deps: .{support: .{path: "../support"}}}')
         self.write("public project/src/main.kova", """package public_project
 import support
 extern "c" fn keel_argv(index: i64) -> String
