@@ -1,0 +1,207 @@
+"""Typed PIR publication and compiler tooling regressions for KOV-1486."""
+
+import json
+import subprocess
+import unittest
+
+from test_direct_x86_64_pir_diff import CompilerTest
+
+
+TYPED_SOURCE = """package typed_window
+
+import std.mem.{ArenaMgr}
+
+@repr(.c)
+struct Packet { tag: i8, data: [3]i16, }
+
+@export(abi: .c, symbol: "typed_widths")
+fn widths(packet: Packet, n: usize, f: f32) -> u32 {
+    if f > 0.0 { return 1 }
+    return 0
+}
+
+pub fn characters(value: char) -> char { return value }
+
+fn main() -> i64 {
+    let arena = ArenaMgr.create(65536)
+    defer arena.destroy()
+    let bias = 2
+    let adjust: fn(i64) -> i64 = |x: i64| x + bias
+    return with (mem: arena) {
+        let chosen = select { tick(0) => 1, tick(1) => 2 }
+        match chosen {
+            1 => adjust(40),
+            _ => 0,
+        }
+    }
+}
+"""
+
+BORROW_SOURCE = """package recursive_borrow
+
+extern "C" fn keel_coro_yield()
+
+fn left(depth: i64) {
+    if depth > 0 { right(depth - 1) }
+}
+
+fn right(depth: i64) {
+    if depth == 0 { unsafe { keel_coro_yield() } }
+    else { left(depth - 1) }
+}
+
+fn main() -> i64 {
+    let values: [3]i64 = [0, 1, 2]
+    let view = values[1..3]
+    left(1)
+    return view[0]
+}
+"""
+
+ALLOC_SOURCE = """package recursive_alloc
+
+@no_alloc
+fn left(depth: i64, input: String) -> String {
+    if depth == 0 { return input }
+    return right(depth - 1, input)
+}
+
+fn right(depth: i64, input: String) -> String {
+    if depth == 0 { return input + input }
+    return left(depth - 1, input)
+}
+
+fn main() -> i64 { let _ = left(1, "x"); return 0 }
+"""
+
+SCC_KIR = """KIR 2
+EXT heap void
+FN first i64 depth:i64
+IF (bin == (var depth) (int 0))
+RET (int 0)
+ENDIF
+RET (call second (bin - (var depth) (int 1)))
+ENDFN
+FN second i64 depth:i64
+IF (bin == (var depth) (int 0))
+EXPR (call heap)
+RET (int 0)
+ENDIF
+RET (call first (bin - (var depth) (int 1)))
+ENDFN
+"""
+
+PIR_DRIVER = """package verify_pir_scc
+
+import stage1.llvm_kir_parse.{lkp_parse_kir, lkp_free_module}
+import stage1.pir.lkp_to_pir.{PirVerification, lkp_pir_verify, lkp_to_pir_lowered}
+import stage1.pir.pir_verify_scc.{PIR_EFFECT_ALLOC, PirEffectContract}
+import std.collections.{HashSet, Vec}
+import std.fs.{OsFs}
+import std.process.{env_get}
+
+@io
+fn main() -> i64 {
+    let fs = OsFs.open(env_get("KOVA_PIR_DIFF_DIR") ?? "") catch { return 1 }
+    defer fs.destroy()
+    let text = fs.read_to_string("scc.kir", 4096) catch { return 2 }
+    let parsed = lkp_parse_kir(text) catch { return 3 }
+    defer lkp_free_module(parsed)
+    let pir = lkp_to_pir_lowered(parsed, "scc.kova") catch { return 4 }
+    defer pir.destroy()
+    assert(!pir.is_publishable())
+    assert(pir.fn_hir_high_watermark() > 0)
+    assert(pir.fn_hir_high_watermark() < 2097152)
+    let contracts = Vec[PirEffectContract].new()
+    defer contracts.destroy()
+    let views = HashSet[String].create()
+    defer views.destroy()
+    contracts.push(PirEffectContract { symbol: "first", forbidden: PIR_EFFECT_ALLOC })
+    contracts.push(PirEffectContract { symbol: "heap", roots: PIR_EFFECT_ALLOC })
+    let rejected = lkp_pir_verify(parsed, pir, views, Some(contracts)) catch { return 5 }
+    match rejected {
+        PirVerification.Effect(issue) => {
+            assert(issue.symbol == "first")
+            assert(issue.effects == PIR_EFFECT_ALLOC)
+        },
+        _ => { return 6 },
+    }
+    assert(!pir.is_publishable())
+    for pod in pir.pools().pods { assert((pod.effect_mask & PIR_EFFECT_ALLOC) != 0) }
+    let _updated = contracts.set(0, PirEffectContract { symbol: "first" })
+    let verified = lkp_pir_verify(parsed, pir, views, Some(contracts)) catch { return 7 }
+    match verified { PirVerification.Published => {}, _ => { return 8 }, }
+    assert(pir.is_publishable())
+    return 0
+}
+"""
+
+
+class PirSccAndTooling(CompilerTest):
+    def source(self, name, text):
+        result = self.directory / name
+        result.write_text(text, encoding="utf-8")
+        return result
+
+    def check_failure(self, source, code, *flags):
+        log = self.directory / "rejected.log"
+        with log.open("wb") as output:
+            run = subprocess.run(
+                [self.compiler, "check", source, *flags], cwd=self.directory,
+                env=self.env, stdout=output, stderr=subprocess.STDOUT,
+                timeout=240, check=False,
+            )
+        tail = "\n".join(log.read_text(errors="replace").splitlines()[-80:])
+        self.assertNotEqual(run.returncode, 0, tail)
+        self.assertIn(code, tail)
+
+    def test_recursive_borrow_and_effect_contract_diagnostics(self):
+        borrow = self.source("borrow.kova", BORROW_SOURCE)
+        self.check_failure(borrow, "E0912", "--emit-sema-json")
+        before = self.source("before.kova", BORROW_SOURCE.replace(
+            "    left(1)\n    return view[0]", "    let value = view[0]\n    left(1)\n    return value",
+        ))
+        self.command(self.compiler, "check", before, "--emit-sema-json")
+        allocation = self.source("allocation.kova", ALLOC_SOURCE)
+        self.check_failure(allocation, "E0219")
+
+    def test_effect_masks_and_publication_cover_the_entire_component(self):
+        self.source("scc.kir", SCC_KIR)
+        driver = self.source("scc.kova", PIR_DRIVER)
+        binary = self.directory / "verify-scc"
+        self.command(self.compiler, "build", driver, "-o", binary)
+        self.command(binary)
+
+    def test_semantic_analysis_and_header_parity(self):
+        source = self.source("typed.kova", TYPED_SOURCE)
+        flags = (self.compiler, "check", source, "--emit-sema-json")
+        snapshot = json.loads(self.command(*flags, read=True))
+        self.assertEqual(snapshot, json.loads(self.command(*flags, read=True)))
+        self.assertTrue(snapshot["body_facts_available"])
+        self.assertLess(0, snapshot["fn_hir_arena_high_watermark"])
+        self.assertLess(snapshot["fn_hir_arena_high_watermark"], 2 * 1024 * 1024)
+        types = {entry.get("type") for entry in snapshot["symbols"]}
+        self.assertTrue({"i8", "[3]i16", "usize", "f32", "char"} <= types, types)
+        self.assertIn("fn(Packet, usize, f32) -> u32", types)
+        self.assertTrue(any(entry["function"].endswith(".main") and entry["may_suspend"]
+                            for entry in snapshot["inferred_effects"]))
+
+        analysis = self.directory / "analysis.json"
+        self.command(self.compiler, "check", source, f"--emit-analysis={analysis}")
+        functions = json.loads(analysis.read_bytes())["functions"]
+        self.assertTrue(next(entry for entry in functions if entry["name"] == "main")["effects"]["may_suspend"])
+
+        header = self.directory / "typed.h"
+        kir = self.directory / "typed.kir"
+        self.command(self.compiler, "emit-header", source, "-o", header, f"--emit-kir={kir}")
+        forms = kir.read_text()
+        for term in ("(CLOSURE ", "match", "(SELECT_WAIT_FAIR ", "(with_expr "):
+            self.assertIn(term, forms)
+        content = header.read_text()
+        self.assertRegex(content, r"int8_t tag;")
+        self.assertRegex(content, r"int16_t data\[3\];")
+        self.assertRegex(content, r"uint32_t typed_widths\([^;]*size_t n, float f\);")
+
+
+if __name__ == "__main__":
+    unittest.main()
