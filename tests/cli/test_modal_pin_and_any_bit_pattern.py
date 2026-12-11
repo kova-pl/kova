@@ -136,9 +136,20 @@ fn main() {{
                 self.assertIn("error[E0905]", diagnostic)
                 self.assertIn("evacuate island-owned buffers", diagnostic)
 
+    def test_any_bit_pattern_annotation_is_retired(self):
+        diagnostic = self.check_source("""\
+@repr(.c)
+@any_bit_pattern
+struct Packet { bits: u32 }
+
+fn main() {}
+""", 1)
+        self.assertIn("error[E0946]", diagnostic)
+        self.assertIn("@derive(BitwiseCopy, AnyBitPattern, NoPadding)", diagnostic)
+
     def test_any_bit_pattern_requires_c_layout(self):
         source = """\
-@any_bit_pattern
+@derive(BitwiseCopy, AnyBitPattern, NoPadding)
 struct Packet { bits: u32 }
 
 fn main() -> i64 { return 0 }
@@ -156,7 +167,7 @@ fn main() -> i64 { return 0 }
 
     def test_unused_generic_any_bit_pattern_requires_c_layout(self):
         source = """\
-@any_bit_pattern
+@derive(BitwiseCopy, AnyBitPattern, NoPadding)
 struct Packet[T] { bits: T }
 
 fn main() {}
