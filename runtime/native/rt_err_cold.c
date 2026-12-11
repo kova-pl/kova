@@ -398,6 +398,7 @@ static bool cold_err_test_allow_alloc(void) {
 }
 #endif
 
+#if !defined(KOVA_RT_PURE_COLD_VIEW)
 KEEL_WASM_ABI bool keel_cold_err_same_packet(keel_cold_err_t left, keel_cold_err_t right) {
     return left && right && cold_err_owner(cold_err_view(left)->packet) == cold_err_owner(cold_err_view(right)->packet);
 }
@@ -423,6 +424,7 @@ KEEL_WASM_ABI void keel_cold_err_unpin_packet(keel_cold_err_t h) {
     if (packet->pins == 0) keel_rt_fatal_trap("cold error packet unpin underflow");
     --packet->pins;
 }
+#endif
 
 static void* cold_err_try_alloc(cold_err_packet_t* packet, size_t size) {
     if (packet) packet = cold_err_owner(packet);

@@ -2,11 +2,14 @@
 //! leaf even when the packet's frame list continues into an aggregate.
 package rt.err.cold_view
 
-import rt.err.cold_layout.{kova_cold_view, kova_cold_frame, kova_cold_first}
+import rt.err.cold_layout.{kova_cold_view, kova_cold_frame, kova_cold_first, kova_cold_owner, kova_cold_pin_cell}
 import rt.err.cold_render.{kova_cold_format}
 
 extern "C" fn keel_str_address(text: String) -> i64
 extern "C" fn strcmp(left: *const u8, right: *const u8) -> i32
+extern "C" fn keel_rt_fatal_trap(message: String)
+
+const KOVA_COLD_PIN_LIMIT: i64 = 9223372036854775807
 
 @io
 pub fn kova_cold_empty_text() -> *const u8 {
@@ -101,3 +104,35 @@ fn kova_cold_format_chain(handle: i64) -> *const u8 { return kova_cold_format(ha
 
 @export("keel_cold_err_format_json")
 fn kova_cold_format_json(handle: i64) -> *const u8 { return kova_cold_format(handle, true) }
+
+@export("keel_cold_err_same_packet")
+fn kova_cold_same_packet(left: i64, right: i64) -> bool {
+    return left != 0 && right != 0 && builtin.addr(kova_cold_owner(left)) == builtin.addr(kova_cold_owner(right))
+}
+
+@export("keel_cold_err_packet_pinned")
+fn kova_cold_packet_pinned(handle: i64) -> bool {
+    if handle == 0 { return false }
+    return unsafe { *kova_cold_pin_cell(kova_cold_owner(handle)) > 0 }
+}
+
+@export("keel_cold_err_pin_packet")
+fn kova_cold_pin_packet(handle: i64) -> bool {
+    if handle == 0 { return false }
+    let pins = kova_cold_pin_cell(kova_cold_owner(handle))
+    unsafe {
+        if *pins == KOVA_COLD_PIN_LIMIT { return false }
+        *pins = *pins + 1
+    }
+    return true
+}
+
+@export("keel_cold_err_unpin_packet")
+fn kova_cold_unpin_packet(handle: i64) {
+    if handle == 0 { return }
+    let pins = kova_cold_pin_cell(kova_cold_owner(handle))
+    unsafe {
+        if *pins == 0 { keel_rt_fatal_trap("cold error packet unpin underflow") }
+        *pins = (*pins).wrapping_sub(1)
+    }
+}
