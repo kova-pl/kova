@@ -26,6 +26,7 @@ fn main() -> i32 { return scale(7) }
 NATIVE_SOURCE = """\
 extern "C" fn adjust(value: i64) -> i64
 @export("w14_answer")
+@io
 pub fn answer(value: i64) -> i64 {
     let offset = value.wrapping_add(7)
     return unsafe { adjust(offset) }

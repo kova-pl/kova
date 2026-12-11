@@ -2,7 +2,7 @@
 
 import std.bytes.{Bytes, ByteBuffer}
 import std.http.{HttpErr, HttpRequest, HttpResponse, HttpRoute, HttpRouter, HttpTestClient,
-    MiddlewareContext, RouteMatch, RouteParams, SseEvent, WsErr, WsFrame, WsOpcode,
+    MiddlewareContext, RouteMatch, RouteParams, Router, SseEvent, WsErr, WsFrame, WsOpcode,
     parse_http_request, sse_parse, ws_accept_key, ws_decode_frame, ws_encode_frame}
 import std.text.{byte_len, contains}
 
@@ -256,6 +256,7 @@ fn test_stream(request: HttpRequest, params: RouteParams) -> Result[HttpResponse
 }
 
 fn test_static_route(route: RouteMatch, state: MiddlewareContext) -> Result[HttpResponse, HttpErr] {
+    if route.route_id != 7 { return Err(HttpErr.Malformed) }
     let Some(id) = route.param("id") else { return Err(HttpErr.Malformed) }
     return Ok(HttpResponse.ok(id))
 }
@@ -284,14 +285,23 @@ fn test_in_memory_client() -> void {
         streamed.response.content_type == "text/event-stream; charset=utf-8" &&
         (streamed.response.body_text() catch { "" }) == "data: token\n\n")
 
+    let client_with_fallback = HttpTestClient.simple_with_handler(router, test_static_route)
+    let callback_hit = client_with_fallback.get("/users/42")
+    require("registered callback takes precedence over the fallback", callback_hit.response.status == 200 &&
+        (callback_hit.response.body_text() catch { "" }) == "{\"id\":\"42\"}")
+
     let routes: []HttpRoute = [
         HttpRoute { method: "GET", pattern: "/static/:id", id: 7 },
     ]
-    let mut static_router = HttpRouter.create(routes)
+    let mut static_router = HttpRouter.from_routes(routes)
     defer static_router.destroy()
+    static_router.get("/users/:id", test_get_user)
     let static_client = HttpTestClient.simple_with_handler(static_router, test_static_route)
+    let mixed_callback_hit = static_client.get("/users/42")
+    require("callback dispatch in a mixed route table", mixed_callback_hit.response.status == 200 &&
+        (mixed_callback_hit.response.body_text() catch { "" }) == "{\"id\":\"42\"}")
     let static_hit = static_client.get("/static/9")
-    require("static router in test client", static_hit.response.status == 200 &&
+    require("ID-only fallback in a mixed route table", static_hit.response.status == 200 &&
         (static_hit.response.body_text() catch { "" }) == "9")
 
     let parsed = parse_http_request(
@@ -299,6 +309,45 @@ fn test_in_memory_client() -> void {
         return
     }
     require("public parse copies body", (parsed.body_text() catch { "" }) == "abc" && parsed.path == "/body")
+}
+
+fn assert_router_dispatch(router: HttpRouter) -> Result[void, HttpErr] {
+    let request = try parse_http_request("GET /users/42 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    let found = router.handle(request)
+    require("constructor dispatches the same handler", found.response.status == 200 &&
+        (try found.response.body_text()) == "{\"id\":\"42\"}")
+    let route = router.lookup("GET", request.path)
+    require("constructor looks up the registered route", route.status == 200 &&
+        route.route_id == 1 && route.param("id") == Some("42"))
+
+    let missing = try parse_http_request("GET /missing HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    require("constructor returns 404 through handle", router.handle(missing).response.status == 404)
+    require("constructor returns 404 through lookup", router.lookup("GET", missing.path).status == 404)
+    return Ok(void)
+}
+
+fn test_router_constructors() -> Result[void, HttpErr] {
+    let mut empty = HttpRouter.new()
+    defer empty.destroy()
+    empty.get("/users/:id", test_get_user)
+    try assert_router_dispatch(empty)
+
+    let routes: []HttpRoute = [
+        HttpRoute { method: "GET", pattern: "/users/:id", id: 1, handler: Some(test_get_user) },
+    ]
+    let mut seeded = HttpRouter.from_routes(routes)
+    defer seeded.destroy()
+    let legacy = HttpRouter.create(routes)
+    defer legacy.destroy()
+    let aliased: Router = Router.create(routes)
+    defer aliased.destroy()
+
+    try assert_router_dispatch(seeded)
+    seeded.get("/events", test_stream)
+    require("seeded router accepts new routes", seeded.lookup("GET", "/events").route_id == 2)
+    try assert_router_dispatch(legacy)
+    try assert_router_dispatch(aliased)
+    return Ok(void)
 }
 
 fn main() -> i64 {
@@ -312,6 +361,7 @@ fn main() -> i64 {
     test_sse()
     test_response_builders()
     test_in_memory_client()
+    test_router_constructors() catch { require("router constructors", false) }
     println("std HTTP SSE/WebSocket demo passed")
     return 0
 }

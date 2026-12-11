@@ -613,6 +613,65 @@ fn main() -> i64 {
         self.assertEqual(edit["newText"], canonical.read_text(encoding="utf-8"))
         self.assertEqual(stopped, {"jsonrpc": "2.0", "id": 4, "result": None})
 
+    def test_lsp_open_unchanged_bundled_stdlib(self):
+        path = Path(__file__).resolve().parents[2] / "std" / "mem" / "mem.keel"
+        text = path.read_bytes().decode("utf-8")
+        document = {"uri": path.as_uri()}
+        symbol = "__alloc_state"
+        line, declaration = next(
+            (line, source) for line, source in enumerate(text.splitlines())
+            if source.startswith(f"pub fn {symbol}(")
+        )
+        session = (
+            lsp_frame("initialize", request_id=1, params={})
+            + lsp_frame("initialized", params={})
+            + lsp_frame("textDocument/didOpen", params={"textDocument": {
+                **document, "version": 1, "languageId": "keel", "text": text,
+            }})
+            + lsp_frame("textDocument/hover", request_id=2, params={
+                "textDocument": document,
+                "position": {"line": line, "character": declaration.index(symbol)},
+            })
+            + lsp_frame("textDocument/didChange", params={
+                "textDocument": {**document, "version": 2},
+                "contentChanges": [{"text": text + "\n// Unsaved change\n"}],
+            })
+            + lsp_frame("shutdown", request_id=3)
+            + lsp_frame("exit")
+        )
+        _, opened, hover, changed, _ = lsp_responses(self.check("lsp", input=session))
+        self.assertEqual(opened["method"], "textDocument/publishDiagnostics")
+        self.assertEqual([d for d in opened["params"]["diagnostics"] if d["severity"] == 1], [])
+        self.assertIn(f"fn {symbol}(", hover["result"]["contents"]["value"])
+        self.assertEqual(changed["params"]["version"], 2)
+        self.assertEqual([d["code"] for d in changed["params"]["diagnostics"] if d["severity"] == 1], ["E0925"])
+
+    def test_lsp_runtime_compat_imports(self):
+        document = {"uri": (self.root / "consumer.keel").as_uri()}
+        public_source = """import rt.atomic.{MemoryOrder, memory_order_code}
+import rt.obs.task_context as ctx
+fn main() -> void {
+    assert_eq(memory_order_code(.Acquire), 2)
+    assert_eq(ctx.task_envelope_empty().task_id_gen, 0)
+}
+"""
+        session = (
+            lsp_frame("initialize", request_id=1, params={})
+            + lsp_frame("initialized", params={})
+            + lsp_frame("textDocument/didOpen", params={"textDocument": {
+                **document, "version": 1, "languageId": "keel", "text": public_source,
+            }})
+            + lsp_frame("textDocument/didChange", params={
+                "textDocument": {**document, "version": 2},
+                "contentChanges": [{"text": public_source.replace("rt.atomic", "core.atomic")}],
+            })
+            + lsp_frame("shutdown", request_id=2)
+            + lsp_frame("exit")
+        )
+        _, opened, changed, _ = lsp_responses(self.check("lsp", input=session))
+        self.assertEqual([d for d in opened["params"]["diagnostics"] if d["severity"] == 1], [])
+        self.assertEqual([d["code"] for d in changed["params"]["diagnostics"] if d["severity"] == 1], ["E0925"])
+
     def test_optimization_options(self):
         source = self.write("optimization.keel", """fn square(n: i64) -> i64 { return n * n }
 fn main() -> i64 { return square(6) + 6 }

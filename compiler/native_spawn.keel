@@ -13,29 +13,7 @@ fn task_spawn_owner(st: CompilerState, owner: i64) -> bool {
         return false
     }
     let name: String = aggregate_base_name(st, owner)
-    return str_eq(name, "TaskMgr") || str_eq(name, "TaskScope")
-}
-
-// Distinguish the callable overload before parsing the argument, so closures
-// see a void return context and legacy arguments keep their i64 context.
-fn spawn_has_one_argument(st: CompilerState) -> bool {
-    if peek_kind(st) == 41 || peek_kind(st) == 0 { return false }
-    let mut depth: i64 = 0
-    let mut look: i64 = 0
-    while peek_kind_at(st, look) != 0 {
-        let kind: i64 = peek_kind_at(st, look)
-        if depth == 0 {
-            if kind == 41 { return true }
-            if kind == 44 { return peek_kind_at(st, look + 1) == 41 }
-        }
-        if kind == 40 || kind == 91 || kind == 123 {
-            depth += 1
-        } else if kind == 41 || kind == 93 || kind == 125 {
-            depth -= 1
-        }
-        look += 1
-    }
-    return false
+    return name == "TaskMgr" || name == "TaskScope" || name == "LimitMgr"
 }
 
 fn parse_spawn_operand(st: CompilerState, signature: i64, permitted: bool) -> String {
@@ -106,6 +84,7 @@ fn parse_spawn_call(st: CompilerState, pos: i64, owner: i64, receiver_ty: i64, r
     if permitted && read_state_cell(st.guard_depth) > 0 {
         report_error_at(st, pos, "E0845", "match guard cannot commit a spawn permit")
     }
+    let limited = aggregate_base_name(st, owner) == "LimitMgr"
     let handle: i64 = lookup_member(st, owner, "handle")
     let arg_pos: i64 = cur_pos(st)
     let signature: i64 = function_type(st, pos, ivec_new(), 3, 0)
@@ -168,6 +147,8 @@ fn parse_spawn_call(st: CompilerState, pos: i64, owner: i64, receiver_ty: i64, r
         if permitted {
             flow_move_operand(st, pos, receiver)
             call = emit_spawn_permit_commit(st, arg_pos, ty, value, receiver_handle, trampoline)
+        } else if limited {
+            call = emit_limit_spawn(st, method, manager, trampoline, value)
         } else {
             let env: String = temporary_value(st, 0, "(BOX_ALLOC " + value + ")")
             let op = if scoped { "SCOPE_SPAWN_CLOSURE" } else { "SPAWN_CLOSURE" }
@@ -182,6 +163,20 @@ fn parse_spawn_call(st: CompilerState, pos: i64, owner: i64, receiver_ty: i64, r
     let ret: i64 = fn_ret(st, method)
     set_last_ty(st, ret)
     return "(with_expr " + ty_to_kir(st, ret) + " none " + kir_block(body, call) + ")"
+}
+
+fn emit_limit_spawn(st: CompilerState, method: i64, manager: String, trampoline: String, value: String) -> String {
+    let result_ty = fn_ret(st, method)
+    let result_kir = ty_to_kir(st, result_ty)
+    let env = temporary_value(st, 0, "(BOX_ALLOC " + value + ")")
+    let callback = "(FN_ADDR (fnptr:((i64)):(void)) " + trampoline + ")"
+    let spawn = "(call limit_spawn_closure " + manager + " " + callback + " " + env + ")"
+    let result = temporary_value(st, result_ty,
+        "(ifexpr " + result_kir + " (bin == " + env + " (int 0)) (call spawn_result (int 1)) " + spawn + ")")
+    let error_ty = ty_to_kir(st, type_component(st, result_ty, 1))
+    let rejected = "(match_expr bool " + result + " (arm ok:_:void (bool 0)) (arm err:_:" + error_ty + " (bool 1)))"
+    emit_stmt(st, "IF", "if", " " + rejected + " (block (expr (BOX_FREE " + env + ")))")
+    return result
 }
 
 fn emit_spawn_trampoline(st: CompilerState, ty: i64, scoped: bool, permitted: bool) -> String {

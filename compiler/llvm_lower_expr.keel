@@ -515,6 +515,11 @@ fn lil_direct_call_into(b: LilBody, at: i64, musttail: bool, dps_dest: String) -
     let m = b.module
     let name = try lil_word(m, at, 0)
     let f = m.symbols.get(name) ?? { return lil_call_runtime(b, name, at) }
+    if str_starts_with(name, "$scoped_mut.address.") {
+        let place = try lil_place(b, try lil_required(m, at, 1))
+        if f.ty != "ptr_mut:" + place.ty { return Err("scoped mutable callback address type mismatch") }
+        return Ok(LilValue { ty: f.ty, ir: place.ptr })
+    }
     if f.foreign { return lil_foreign_call(b, f, name, at, musttail) }
     let arguments = Vec[String].new()
     defer arguments.destroy()
@@ -677,10 +682,6 @@ fn lil_logic(b: LilBody, at: i64, op: String, a: LilValue) -> Result[LilValue, S
 fn lil_unary(b: LilBody, at: i64) -> Result[LilValue, String] {
     let op = try lil_word(b.module, at, 0)
     if op == "*" { return lil_load(b, try lil_place(b, at)) }
-    if op == "&" || op == "&mut" {
-        let slot = try lil_place(b, try lil_required(b.module, at, 1))
-        return Ok(LilValue { ty: (if op == "&mut" { "ptr_mut:" } else { "ptr:" }) + slot.ty, ir: slot.ptr })
-    }
     let value = try lil_operand(b, at, 1)
     if op == "!" && value.ty == "bool" { return Ok(lil_value(b, "bool", "xor i1 " + value.ir + ", true")) }
     if op == "~" && lil_integer_bits(b.module, value.ty) > 0 {
@@ -848,6 +849,7 @@ fn lil_expr(b: LilBody, at: i64) -> Result[LilValue, String] {
     if head == "enum" { return lil_enum_literal(b, at) }
     if head == "field" {
         let operand = try lil_required(m, at, 0)
+        if lil_scoped_place(m, operand) { return lil_load(b, try lil_place(b, at)) }
         let source = lil_head(m, operand)
         if m.options.optimized && m.options.target.kind == 1 && (source == "new" || source == "NEW") {
             return lil_modal_field(b, at, operand)

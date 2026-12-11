@@ -2426,11 +2426,16 @@ foreach(_fixture IN ITEMS std_json_typed_demo std_sync_col_demo)
         "${_test_source}")
     set_tests_properties(kova_${_fixture} PROPERTIES TIMEOUT 120)
 endforeach()
-keel_source_path(_keel_std_http_wire_demo "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/std_http_wire_demo")
-add_test(NAME kova_std_http_wire_demo COMMAND "${_keel_public_exe}" run
-    "${_keel_std_http_wire_demo}")
-set_tests_properties(kova_std_http_wire_demo PROPERTIES TIMEOUT 120
-    ENVIRONMENT "KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std")
+foreach(_fixture IN ITEMS std_http_wire_demo std_http_sse_test_demo)
+    keel_source_path(_test_source "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/${_fixture}")
+    add_test(NAME kova_${_fixture} COMMAND "${_keel_public_exe}" run "${_test_source}")
+    set_tests_properties(kova_${_fixture} PROPERTIES TIMEOUT 120
+        ENVIRONMENT "KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std")
+endforeach()
+add_test(NAME kova_std_external_import_gate
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_std_external_import_gate.py"
+        "${_keel_public_exe}")
+set_tests_properties(kova_std_external_import_gate PROPERTIES TIMEOUT 300 COST 30)
 foreach(_fixture IN ITEMS std_sql_real_demo std_sql_comprehensive)
     keel_source_path(_test_source "${CMAKE_CURRENT_SOURCE_DIR}/examples/sql_demo/${_fixture}")
     add_test(NAME kova_${_fixture} COMMAND "${_keel_public_exe}" run "${_test_source}")
@@ -2494,6 +2499,12 @@ keel_source_path(_keel_mem_modal_mt_stress "${CMAKE_CURRENT_SOURCE_DIR}/tests/co
 add_test(NAME kova_rt_mem_modal_mt_stress COMMAND "${_keel_public_exe}" run
     "${_keel_mem_modal_mt_stress}" --coro-mode=stackful --sanitize=mem)
 set_tests_properties(kova_rt_mem_modal_mt_stress PROPERTIES TIMEOUT 120
+    ENVIRONMENT "${_keel_library_conformance_env}")
+
+keel_source_path(_keel_c8_iotransfer "${CMAKE_CURRENT_SOURCE_DIR}/tests/conformance/c8_iotransfer_capsule_p0")
+add_test(NAME kova_c8_iotransfer_capsule_p0 COMMAND "${_keel_public_exe}" run
+    "${_keel_c8_iotransfer}" --sanitize=mem)
+set_tests_properties(kova_c8_iotransfer_capsule_p0 PROPERTIES TIMEOUT 120
     ENVIRONMENT "${_keel_library_conformance_env}")
 
 foreach(_kernel IN ITEMS
@@ -3360,6 +3371,18 @@ add_custom_command(
 target_sources(kova_rt_http_tls_tests PRIVATE "${_keel_http_frame_object}")
 keel_add_runtime_test(os_crypto)
 keel_add_runtime_test(core_mem)
+keel_add_runtime_test(arena_dma_reclaim)
+set_tests_properties(kova_rt_arena_dma_reclaim_tests PROPERTIES TIMEOUT 30)
+if(KEEL_NATIVE_SANITIZER_TESTS)
+    add_executable(kova_rt_arena_dma_reclaim_sanitizers tests/rt_c99/test_rt_arena_dma_reclaim.c)
+    set_target_properties(kova_rt_arena_dma_reclaim_sanitizers PROPERTIES
+        C_STANDARD ${_keel_runtime_test_c_standard} C_EXTENSIONS OFF)
+    target_link_libraries(kova_rt_arena_dma_reclaim_sanitizers PRIVATE
+        keel_rt_native_sanitizers kova_rt_core keel_rt_native_sanitizers)
+    add_test(NAME kova_rt_arena_dma_reclaim_sanitizers COMMAND kova_rt_arena_dma_reclaim_sanitizers)
+    set_tests_properties(kova_rt_arena_dma_reclaim_sanitizers PROPERTIES TIMEOUT 30 ENVIRONMENT
+        "ASAN_OPTIONS=detect_leaks=1:halt_on_error=1;UBSAN_OPTIONS=halt_on_error=1;LSAN_OPTIONS=exitcode=23")
+endif()
 keel_add_runtime_test(mem_arena_obs)
 keel_add_runtime_test(mem_gc_reclaim)
 keel_add_runtime_test(debug)

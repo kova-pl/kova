@@ -158,7 +158,8 @@ def public(compiler, work, opt):
                        "--format=json", f"--emit-kir={work / 'borrow.kir'}", expected=1, env=env)
     diagnostic, timing = map(json.loads, checked.stdout.splitlines())
     assert diagnostic["diagnostics"][0]["code"] == "E0912", diagnostic
-    assert diagnostic == json.loads(materialized.stdout.splitlines()[0])
+    materialized_diagnostic = json.loads(materialized.stdout.splitlines()[0])
+    assert diagnostic == materialized_diagnostic, (diagnostic, materialized_diagnostic)
     assert timing["kir_materialization_skipped"] is True, timing
     indirect = work / "no_suspend.keel"
     indirect.write_text((FIXTURES / "coro_borrow_indirect.keel").read_text(encoding="utf-8")

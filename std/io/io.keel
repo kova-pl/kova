@@ -2,6 +2,8 @@
 
 package std.io
 
+import transfer
+
 import std.internal.opaque.{OpaqueHandle}
 
 import std.bytes.{Bytes, ByteBuffer}
@@ -271,6 +273,8 @@ impl[R: Reader] Reader for LimitedReader[R] {
     }
 }
 
+/// Buffered adapter for copyable Reader values. For an owned unique File use
+/// std.fs.BufFileReader, which also consumes or returns the file on teardown.
 pub struct BufReader[R] {
     inner: R,
     buffer: ByteBuffer,
@@ -436,6 +440,8 @@ impl[R: Reader] Reader for BufReader[R] {
     }
 }
 
+/// Buffered adapter for copyable Writer values. For an owned unique File use
+/// std.fs.BufFileWriter, which also consumes or returns the file on teardown.
 pub struct BufWriter[W] {
     inner: W,
     buffer: ByteBuffer,
@@ -474,8 +480,15 @@ impl[W: Writer] BufWriter[W] {
     }
 
     pub fn destroy(mut self) -> void {
-        self.flush() catch {}
+        self.finish() catch {}
+    }
+
+    /// Flush and free the buffer even on error. The caller still owns the inner
+    /// writer. Inspect this result when discarding flush errors is unacceptable.
+    pub fn finish(mut self) -> Result[void, IoErr] {
+        let result = self.flush()
         self.buffer.destroy()
+        return result
     }
 }
 
@@ -489,8 +502,7 @@ fn io_write_fully[W: Writer](mut writer: W, src: ByteBuffer, count: i64) -> Resu
         } else {
             src.slice(offset, count) catch { return Err(IoErr.Other) }
         }
-        let mut sink = writer
-        let written = sink.write_bytes(remaining) catch error {
+        let written = writer.write_bytes(remaining) catch error {
             if offset != 0 { remaining.destroy() }
             return Err(error)
         }
@@ -514,7 +526,7 @@ impl[W: Writer] Writer for BufWriter[W] {
             if self.buffer.len() > 0 {
                 try self.flush()
             }
-            return io_write_fully(self.inner, src, count)
+            return io_write_fully(mut self.inner, src, count)
         }
         if self.buffer.len() + count > self.capacity {
             try self.flush()
@@ -542,8 +554,7 @@ impl[W: Writer] Writer for BufWriter[W] {
                     break
                 }
             }
-            let mut sink = self.inner
-            let written = sink.write_bytes(remaining) catch error {
+            let written = self.inner.write_bytes(remaining) catch error {
                 if offset != 0 { remaining.destroy() }
                 failure = Some(error)
                 break
@@ -576,11 +587,12 @@ impl[W: Writer] Writer for BufWriter[W] {
             Some(error) => { return Err(error) },
             None => {},
         }
-        let mut sink = self.inner
-        return sink.flush()
+        return self.inner.flush()
     }
 }
 
+/// Copy through copyable Reader/Writer views; the caller retains their owners.
+/// Use std.fs.io_copy_files to transfer and close unique File owners instead.
 pub fn io_copy[
     R: Reader,
     W: Writer,
@@ -597,7 +609,7 @@ pub fn io_copy[
         if count == 0 {
             break
         }
-        let _ = try io_write_fully(writer, buffer, count)
+        let _ = try io_write_fully(mut writer, buffer, count)
         total += count
     }
     try writer.flush()
@@ -622,7 +634,7 @@ pub fn io_copy_n[
         if count == 0 {
             break
         }
-        let _ = try io_write_fully(writer, buffer, count)
+        let _ = try io_write_fully(mut writer, buffer, count)
         total += count
         remaining -= count
     }

@@ -34,9 +34,9 @@ struct Payload { a: i64; b: i64; c: i64 }
 @repr(.packed)
 struct Packed { pad: u8; wide: i64 }
 fn sync_increment(n: i32) -> i32 { return n + 1 }
-fn modal_borrows(dst: ref mut Payload, src: ref frozen Payload, packed: ref mut Packed) -> ref mut Payload {
+fn modal_borrows(dst: ref mut Payload, src: ref frozen Payload, packed: ref mut Packed) -> i64 {
     dst.a = src.a + packed.wide
-    return dst
+    return dst.a
 }
 fn slice_accepts_empty(bytes: []u8) -> i64 { return bytes.len() }
 fn empty_slice() -> i64 {
@@ -156,10 +156,12 @@ def test_param_and_scalar_signature_invariants(debug, optimized):
     assert result == "i32" and re.fullmatch(rf"i32 {SSA}", params), (result, params)
 
     result, params, body = function(debug, "keel_fn_modal_borrows")
+    assert "readonly" not in params.split(", ", 1)[0].split(), params
     packed = params.rsplit(", ", 1)[1]
     assert "align" not in packed.split(), packed
     assert re.search(r"\bload i64, ptr [^,]+, align 1\b", body), body
-    assert "noalias" not in result.split(), result
+    # C8 rejects returning caller-owned references; inspect a copied scalar.
+    assert result == "i64", result
 
     _, params, _ = function(optimized, "keel_fn_modal_borrows")
     dst, src, _ = re.split(r", (?![^()]*\))", params)
@@ -390,9 +392,12 @@ fn main() -> void {{
     check_lifetimes(calls, results)
     _, _, loop = function(ir, "keel_fn_verify_loop")
     arrays = set(re.findall(r"^  (%[\w.]+) = alloca \[8 x i64\]", loop, re.M))
-    captured = arrays.intersection(re.findall(r"insertvalue \{ i64, ptr \} \{ i64 \d+, ptr null \}, ptr (%[\w.]+), 1", loop))
-    assert captured, "missing aggregate captured by defer"
-    for slot in captured:
+    # Deferred bodies are expanded at exits. Their captured aggregate and its
+    # initial copy must survive continue, break and suspension without a reuse
+    # lifetime, whether cleanup needs a runtime closure or inline statements.
+    assert arrays, "missing aggregate retained by defer"
+    for slot in arrays:
+        assert re.search(rf"getelementptr .* ptr {re.escape(slot)},", loop), slot
         assert not re.search(rf"@llvm.lifetime.\w+\.p0\(ptr {re.escape(slot)}\)", loop)
 
     for level in ("-O0", "-O2"):
@@ -423,6 +428,24 @@ def main():
             run(work, opt, "-passes=verify", "-disable-output", path)
             modules.append(ir)
         debug, o2, o3 = modules
+
+        mutation = work / "mutation.keel"
+        mutation.write_text("""import std.mem
+struct Payload { value: i64 }
+@inline(.never)
+fn update(target: ref mut Payload) { target.value = 42 }
+fn main() -> i64 {
+    let island = MutIsland[Payload, ArenaMgr].create_with_budget(65536, Payload { value: 1 })
+    let result = island.with_mut(|target: ref mut Payload| -> i64 {
+        update(target)
+        return target.value
+    })
+    island.destroy()
+    assert_eq(result, 42)
+    return 0
+}
+""", encoding="utf-8")
+        run(work, compiler, "run", mutation, "--opt=3")
 
         test_param_and_scalar_signature_invariants(debug, o2)
         test_fresh_unique_return(o2)

@@ -55,7 +55,7 @@ class TestWave1ToWave3Kov1314To1327(unittest.TestCase):
         host_sampler = (ROOT / "runtime/obs/host_sampler_linux.keel").read_text()
         wait_core = (ROOT / "runtime/sync/wait_core.keel").read_text()
         wait_abi = (ROOT / "runtime/sync/wait_core_exports.keel").read_text()
-        task_env = (ROOT / "runtime/obs/task_context.keel").read_text()
+        task_env = (ROOT / "core/obs/task_context.keel").read_text()
         wasm_core = (ROOT / "runtime/native/rt_wasm_core.c").read_text()
         std_obs = (ROOT / "std/obs/obs.keel").read_text()
 

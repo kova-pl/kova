@@ -44,9 +44,9 @@ def find_warning(document, rule):
 def string_array_contains(values, needle):
     return any((needle in item for item in values))
 ACK_MAIN = 'package ackdemo.main\n\npub fn build_batch(items: i64) -> String {\n    let mut text = ""\n    let mut i = 0\n    while i < items {\n        text = text + "x"\n        i = i + 1\n    }\n    return text\n}\n'
-LINT_MAIN = 'package lintdemo.main\n\nimport std.math\nimport std.io\nimport helper\n\n@deprecated(since: "0.1", note: "use fresh")\npub fn legacy() -> String { return "old" }\n\npub fn main() -> i64 {\n    let mut counter = 0\n    let unused = 7\n    let text = "" + "hello"\n    if counter == 0 {\n        return 0\n        println("unreachable")\n    }\n    let shadow_me = 1\n    if shadow_me == 1 {\n        let shadow_me = 2\n        return shadow_me\n    }\n    let old = legacy()\n    println(text + old)\n    return counter\n}\n'
+LINT_MAIN = 'package lintdemo.main\n\nimport std.math\nimport std.io\nimport helper\n\n@deprecated(since: "0.1", note: "use fresh")\npub fn legacy() -> String { return "old" }\n\n@io\npub fn main() -> i64 {\n    let mut counter = 0\n    let unused = 7\n    let text = "" + "hello"\n    if counter == 0 {\n        return 0\n        println("unreachable")\n    }\n    let shadow_me = 1\n    if shadow_me == 1 {\n        let shadow_me = 2\n        return shadow_me\n    }\n    let old = legacy()\n    println(text + old)\n    return counter\n}\n'
 SCOPED_TAIL = 'package scoped.{name}\n\npub fn build_batch(items: i64) -> String {{\n    let mut text = ""\n    let mut i = 0\n    while i < items {{\n        text = text + "x"\n        i = i + 1\n    }}\n    return text\n}}\n'
-AI_CONTEXT_MAIN = 'package demo.ai\n\nimport std.math\nimport std.mem\n\nstruct Small {\n    x: i64,\n}\n\nstruct BigPayload {\n    a: i64,\n    b: i64,\n    c: i64,\n    d: i64,\n    e: i64,\n    f: i64,\n    g: i64,\n    h: i64,\n    i: i64,\n}\n\npub fn compute(input: BigPayload) -> i64 {\n    let slot = context.budget ?? 0\n    let arena = ArenaMgr.create(4096)\n    defer arena.destroy()\n    with (mem: arena) {\n        let item = new Small { x: slot }\n        assert_eq(item.x, slot)\n    }\n    return helper(input)\n}\n\n@pure\nfn helper(payload: BigPayload) -> i64 {\n    return payload.a\n}\n\npub fn main() -> i64 {\n    return 0\n}\n'
+AI_CONTEXT_MAIN = 'package demo.ai\n\nimport std.math\nimport std.mem\n\nstruct Small {\n    x: i64,\n}\n\nstruct BigPayload {\n    a: i64,\n    b: i64,\n    c: i64,\n    d: i64,\n    e: i64,\n    f: i64,\n    g: i64,\n    h: i64,\n    i: i64,\n}\n\n@io\npub fn compute(input: BigPayload) -> i64 {\n    let slot = context.budget ?? 0\n    let arena = ArenaMgr.create(4096)\n    defer arena.destroy()\n    with (mem: arena) {\n        let item = new Small { x: slot }\n        assert_eq(item.x, slot)\n    }\n    return helper(input)\n}\n\n@pure\nfn helper(payload: BigPayload) -> i64 {\n    return payload.a\n}\n\npub fn main() -> i64 {\n    return 0\n}\n'
 LARGE_VALUE_MAIN = 'package demo.large\n\nstruct Huge {\n    a: i64,\n    b: i64,\n    c: i64,\n    d: i64,\n    e: i64,\n    f: i64,\n    g: i64,\n    h: i64,\n    i: i64,\n}\n\npub fn consume(payload: Huge) -> i64 {\n    return payload.a\n}\n\npub fn main() -> i64 {\n    return 0\n}\n'
 
 def cleanup_temp_directory(directory):
@@ -138,12 +138,20 @@ class CleanupTempDirectoryTests(unittest.TestCase):
         sleep.assert_not_called()
 
 
+def public_metadata(text):
+    header = json.loads(text)
+    header.pop('fingerprint', None)
+    header.pop('semantic_fingerprint', None)
+    header['summary']['bmeta_layers'].pop('l2_private_impl_summary')
+    return header
+
+
 class LintCheckMigrationTests(unittest.TestCase):
     """Migrate test_lint_check.cpp assertions to observable subprocess contracts."""
 
     def setUp(self):
         self._directory = tempfile.TemporaryDirectory(prefix='keel-lint-check-')
-        self.root = Path(self._directory.name)
+        self.root = Path(self._directory.name).resolve()
         self.fixture = self.root / 'fixture'
         self.home = self.root / 'home'
         self.tmp = self.root / 'tmp'
@@ -151,6 +159,7 @@ class LintCheckMigrationTests(unittest.TestCase):
             directory.mkdir(parents=True, exist_ok=True)
         self.base_env = dict(os.environ)
         self.base_env.pop('KEEL_STD_DIR', None)
+        self.base_env.pop('KOVA_STD_DIR', None)
         self.base_env['KEEL_SOURCE_ROOT'] = str(ROOT)
         self.base_env['HOME'] = str(self.home)
         self.base_env['TMPDIR'] = str(self.tmp)
@@ -238,7 +247,7 @@ class LintCheckMigrationTests(unittest.TestCase):
         relocated.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(COMPILER, relocated)
         stage_shared_bridge(Path(COMPILER), relocated)
-        main = self.write('main.keel', 'package split_lint\n\nimport std.collections.{HashMap}\n\npub fn main() {\n    let mut counts = HashMap[String, i64].create()\n    let _inserted = counts.insert("a", 1)\n    println("ok")\n}\n')
+        main = self.write('main.keel', 'package split_lint\n\nimport std.collections.{HashMap}\n\n@io\npub fn main() {\n    let mut counts = HashMap[String, i64].create()\n    let _inserted = counts.insert("a", 1)\n    println("ok")\n}\n')
         result = self.run_lint(main, '--format=json', compiler=relocated)
         self.assertEqual(result.returncode, 0, f'split stdlib lint must succeed: {result.stderr}')
         self.assertNotIn('unused_imports', warning_rules(json.loads(result.stdout)), 'a member re-exported from a split stdlib module must count as a used import')
@@ -283,27 +292,36 @@ class LintCheckMigrationTests(unittest.TestCase):
         shutil.copytree(ROOT / 'std', installed_std)
         shutil.copytree(ROOT / 'core', self.fixture / 'install/core')
         shutil.copytree(ROOT / 'runtime', self.fixture / 'install/runtime')
-        verify(self.env(KEEL_STD_DIR=''), relocated)
+        verify(self.env(KEEL_STD_DIR='', KEEL_INSTALLED_ROOT=None), relocated)
         shutil.rmtree(installed_std)
-        configured = self.fixture / 'configured-std'
+        configured_root = self.fixture / 'configured'
+        configured = configured_root / 'std/override'
         shutil.copytree(ROOT / 'std', configured)
-        self.write('configured-std/root_probe.keel', 'package std.root_probe\npub struct ConfiguredLayout { bytes: []u8 }\npub fn value() -> i64 { return 42 }\n')
-        configured_env = self.env(KEEL_STD_DIR=configured)
+        self.write('root_probe.keel', 'package std.root_probe\npub struct ConfiguredLayout { bytes: []u8 }\npub fn value() -> i64 { return 42 }\n', base=configured)
+        shutil.copytree(ROOT / 'core', configured_root / 'core')
+        shutil.copytree(ROOT / 'runtime', configured_root / 'runtime')
+        configured_env = self.env(KEEL_STD_DIR=configured, KEEL_INSTALLED_ROOT=configured_root)
         verify(configured_env, relocated)
         probe = self.write('tmp/project/probe.keel', 'package configured_root_test\nimport std.root_probe\npub fn main() -> i64 { return value() }\n')
         result = self.run_check(probe, compiler=relocated, cwd=project, env=configured_env)
         self.assertEqual(result.returncode, 0, 'explicit std root must resolve and retain layout exemptions: ' + result.stdout + result.stderr)
+        installed_only = self.run_check(probe, '--format=json', compiler=relocated, cwd=project,
+                                        env=self.env(KEEL_STD_DIR=None, KEEL_INSTALLED_ROOT=configured_root))
+        self.assertNotEqual(installed_only.returncode, 0)
+        self.assertIn('cannot resolve imported module `std.root_probe`', installed_only.stdout)
         checkout = self.fixture / 'compiler-source'
         self.write('compiler-source/CMakeLists.txt', 'project(kova)\n')
         self.write('compiler-source/compiler/runtime_abi.keel', 'package kova_stage1\n')
-        entry = self.write('compiler-source/compiler/kova_s1.keel', 'package bootstrap_root_test\nimport std.collections\npub fn main() {}\n')
-        shutil.copytree(configured, checkout / 'std')
-        initial = self.run_check(entry, '--format=json', compiler=relocated, cwd=checkout, env=self.env(KEEL_STD_DIR=None))
+        entry = self.write('compiler-source/compiler/kova_s1.keel', 'package bootstrap_root_test\nimport std.checkout_probe\npub fn main() {}\n')
+        self.write('compiler-source/std/checkout_probe.keel', 'package std.checkout_probe\nimport checkout_leaf\npub struct CheckoutLayout { bytes: []u8 }\n')
+        leaf = self.write('compiler-source/std/checkout_leaf.keel', 'package std.checkout_probe\n')
+        checkout_env = self.env(KEEL_STD_DIR=None, KEEL_INSTALLED_ROOT=None)
+        initial = self.run_check(entry, '--format=json', compiler=relocated, cwd=checkout, env=checkout_env)
         self.assertEqual(initial.returncode, 0, 'compiler checkout std must retain layout exemptions: ' + initial.stdout + initial.stderr)
-        (checkout / 'std/collections/vec.keel').unlink()
-        deleted = self.run_check(entry, '--format=json', compiler=relocated, cwd=checkout, env=self.env(KEEL_STD_DIR=None))
+        leaf.unlink()
+        deleted = self.run_check(entry, '--format=json', compiler=relocated, cwd=checkout, env=checkout_env)
         self.assertNotEqual(deleted.returncode, 0)
-        self.assertIn('cannot resolve imported module `vec`', deleted.stdout, 'a compiler checkout must not hide deleted std sources behind prebuilt std: ' + deleted.stdout + deleted.stderr)
+        self.assertIn('cannot resolve imported module `checkout_leaf`', deleted.stdout, 'a compiler checkout must use its own std sources: ' + deleted.stdout + deleted.stderr)
         missing = self.run_check(project / 'os.keel', '--format=json', compiler=relocated, cwd=project, env=self.env(KEEL_STD_DIR=self.fixture / 'missing-std'))
         self.assertNotEqual(missing.returncode, 0)
         self.assertIn('E0151', missing.stdout, 'an invalid explicit std root must not fall back to ancestor or compiler std: ' + missing.stdout + missing.stderr)
@@ -311,11 +329,11 @@ class LintCheckMigrationTests(unittest.TestCase):
             std_link = self.fixture / 'install/std'
             if not std_link.exists():
                 os.symlink(ROOT / 'std', std_link, target_is_directory=True)
-            verify(self.env(KEEL_STD_DIR=''), relocated)
+            verify(self.env(KEEL_STD_DIR='', KEEL_INSTALLED_ROOT=ROOT), relocated)
             alias = self.fixture / 'std-alias'
             if not alias.exists():
                 os.symlink(configured, alias, target_is_directory=True)
-            verify(self.env(KEEL_STD_DIR='../../std-alias/../std-alias'), relocated)
+            verify(self.env(KEEL_STD_DIR='../.././std-alias', KEEL_INSTALLED_ROOT=configured_root), relocated)
         user = self.write('configured-std-extra/escape.keel', 'package std.escape\npub struct UserLayout { borrowed: ref i64, bytes: []u8 }\n')
         rejected = self.run_check(user, '--format=json', compiler=relocated, cwd=project, env=configured_env)
         self.assertNotEqual(rejected.returncode, 0)
@@ -879,7 +897,10 @@ class LintCheckMigrationTests(unittest.TestCase):
         self.assertNotIn(b'comptime_body', header, 'the executable comptime body must be stored outside .bmeta')
         self.write('lib/api.keel', 'package api\ncomptime fn helper(n: i64) -> i64 { return n + 2 }\npub comptime fn answer(n: i64) -> i64 { return helper(n) }\n')
         export_header()
-        self.assertEqual(header_path.read_bytes(), header, 'changing a private comptime function must preserve the header')
+        self.assertEqual(public_metadata(header_path.read_bytes()), public_metadata(header),
+                         'private comptime edits must preserve L1 public contracts and L3 ABI')
+        self.assertNotEqual(json.loads(header_path.read_bytes())['summary']['bmeta_layers']['l2_private_impl_summary'],
+                            json.loads(header)['summary']['bmeta_layers']['l2_private_impl_summary'])
         self.assertNotEqual(companion_path.read_bytes(), companion, 'changing a private comptime function must refresh its executable asset')
         producer.rename(self.fixture / 'producer.keel')
         result = self.run_cli(['run', consumer], cwd=self.fixture)
@@ -921,18 +942,18 @@ class LintCheckMigrationTests(unittest.TestCase):
         updated = self.root / 'updated'
         updated.mkdir(parents=True, exist_ok=True)
         source = fixture.read_text()
-        first = source.find('pub fn process()')
+        first = source.find('@io\npub fn process()')
         end = source.find('fn main()', first)
         self.assertGreaterEqual(first, 0)
         self.assertGreaterEqual(end, 0, 'missing body-cutoff fixture function')
-        source = source[:first] + 'fn additional_helper() -> i64 { return 43 }\npub fn process() -> i64 { return additional_helper() }\n\n' + source[end:]
+        source = source[:first] + 'fn additional_helper() -> i64 { return 43 }\n@io\npub fn process() -> i64 { return additional_helper() }\n\n' + source[end:]
         modified = self.write('snapshot.keel', source, base=updated)
 
         def invoke(path, flag):
             output = self.run_check(path, flag, cwd=ROOT)
             self.assertEqual(output.returncode, 0, output.stdout + output.stderr)
             return output.stdout
-        self.assertEqual(invoke(fixture, '--emit-bmeta'), invoke(modified, '--emit-bmeta'), 'removing the nested manager scope and adding a private helper must preserve .bmeta')
+        self.assertEqual(public_metadata(invoke(fixture, '--emit-bmeta')), public_metadata(invoke(modified, '--emit-bmeta')), 'private edits must preserve the L1 public contract and L3 entry ABI')
         updated_json = invoke(modified, '--emit-sema-json')
         changed = json.loads(updated_json)
         self.assertTrue(changed.get('body_facts_available'))
@@ -950,14 +971,14 @@ class LintCheckMigrationTests(unittest.TestCase):
             result = self.run_check(self.path('api.keel'), '--emit-bmeta', compiler=executable, cwd=self.fixture)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             return result.stdout
-        self.write('api.keel', contracts + 'fn helper(n: i64) -> i64 { return n + 1 }\npub fn process(n: i64) -> i64 { return helper(n) }\n')
+        self.write('api.keel', contracts + 'fn helper(n: i64) -> i64 { return n + 1 }\n@io\npub fn process(n: i64) -> i64 { return helper(n) }\n')
         header = run(COMPILER)
         if BOOTSTRAP:
             self.assertEqual(header, run(BOOTSTRAP), 'Stage-0 and Stage-1 must agree on header bytes')
-        self.write('api.keel', contracts + 'fn extra(n: i64) -> i64 { return n + 2 }\nfn dynamic(input: dyn Read[Item = i64]) -> i64 { return input.read() }\nfn helper(n: i64) -> i64 { return extra(n) }\npub fn process(n: i64) -> i64 { print_i64(n); return n }\n')
-        self.assertEqual(run(COMPILER), header, 'private helpers, dyn instantiations, and body effects must leave metadata byte-identical')
+        self.write('api.keel', contracts + 'fn extra(n: i64) -> i64 { return n + 2 }\nfn dynamic(input: dyn Read[Item = i64]) -> i64 { return input.read() }\nfn helper(n: i64) -> i64 { return extra(n) }\n@io\npub fn process(n: i64) -> i64 { print_i64(n); return n }\n')
+        self.assertEqual(public_metadata(run(COMPILER)), public_metadata(header), 'private helpers and body effects must preserve L1 contracts and L3 ABI')
         if BOOTSTRAP:
-            self.assertEqual(run(BOOTSTRAP), header)
+            self.assertEqual(public_metadata(run(BOOTSTRAP)), public_metadata(header))
         self.write('api.keel', contracts + 'pub fn read_dynamic(input: dyn Read[Item = i64]) -> i64 { return input.read() }\n@no_suspend\n@inline(.always)\npub fn process(n: i64) -> i64 { return n }\n')
         changed = run(COMPILER)
         if BOOTSTRAP:

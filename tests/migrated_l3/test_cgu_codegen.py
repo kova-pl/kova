@@ -516,7 +516,12 @@ fn main() -> i64 { return 0 }
         _, cold, _ = self.build(located_kir(base), "located-base", mode="debug")
         self.all_misses(cold, 2)
         _, relocated, _ = self.build(located_kir(moved), "located-relocated", mode="debug")
-        self.all_hits(relocated, cold["cgu_total"])
+        # Raw external paths have distinct /keel-ext/<digest> debug identities.
+        # Only the CGU carrying those locations must miss; the location-free
+        # entry remains reusable. Repeating the same identity is a full hit.
+        self.one_miss(relocated, cold["cgu_total"])
+        _, repeated, _ = self.build(located_kir(moved), "located-repeated", mode="debug")
+        self.all_hits(repeated, cold["cgu_total"])
         _, shifted, _ = self.build(located_kir(base, shift_line=True), "located-shifted", mode="debug")
         self.one_miss(shifted, cold["cgu_total"])
 

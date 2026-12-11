@@ -62,6 +62,20 @@ fn emit_operand_preludes(st: CompilerState, list: i64, first: i64) {
     let exprs: i64 = ivec_get(list, 0)
     let preludes: i64 = ivec_get(list, 1)
     let types: i64 = ivec_get(list, 2)
+    let mut operand = 0
+    while operand < svec_len(exprs) {
+        let value = svec_get(exprs, operand)
+        let ty = ivec_get(types, operand)
+        if ivec_get(ivec_get(list, 3), operand) == 0 && parameter_scalar_copy(st, ty, value) {
+            // Evaluate the copy in its argument's prelude, preserving order.
+            // Mutable argument places must keep their original identity.
+            let previous = begin_capture(st)
+            svec_set(exprs, operand, temporary_value(st, ty, value))
+            let copy = end_capture(st, previous)
+            svec_set(preludes, operand, svec_get(preludes, operand) + copy)
+        }
+        operand += 1
+    }
     let mut last: i64 = svec_len(preludes) - 1
     while last >= 0 && str_eq(svec_get(preludes, operand_index(last, first)), "") {
         last -= 1
@@ -71,7 +85,12 @@ fn emit_operand_preludes(st: CompilerState, list: i64, first: i64) {
         let index: i64 = operand_index(i, first)
         emit_statements(st, svec_get(preludes, index))
         if i < last && ivec_get(types, index) >= 0 && ivec_get(ivec_get(list, 3), index) == 0 {
-            svec_set(exprs, index, temporary_value(st, ivec_get(types, index), svec_get(exprs, index)))
+            let ty = ivec_get(types, index)
+            let value = svec_get(exprs, index)
+            let origin = placement_origin(st, ty, value)
+            let temporary = temporary_value(st, ty, value)
+            remember_placement_origin(st, temporary, origin)
+            svec_set(exprs, index, temporary)
         }
         i += 1
     }
@@ -99,7 +118,7 @@ fn finish_slice_range(st: CompilerState, pos: i64, base_ty: i64, operands: i64, 
         let ty: i64 = slice_type(st, pos, type_component(st, base_ty, 0), false)
         let value: String = temporary_value(st, ty, "(ARRAY_SUB " + svec_get(values, 0) + " " +
             svec_get(values, 1) + " " + svec_get(values, 2) + ")")
-        remember_placement(st, value, read_state_cell(st.scope_depth))
+        remember_placement_origin(st, value, read_state_cell(st.scope_depth) * 4 + PLACEMENT_STACK_SLICE)
         set_last_ty(st, ty)
         return value
     }

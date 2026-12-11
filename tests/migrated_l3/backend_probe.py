@@ -16,11 +16,12 @@ def build_probe(compiler, work, source, *, env=None, opt=0):
     environment.setdefault("KEEL_BACKEND_RSP", str(compiler.with_name("keel_backend_libs.rsp")))
     # Keep both relative and stage1-qualified imports on one source tree.
     source_root = work / "source"
-    stage1 = source_root / "stage1"
+    stage1 = source_root / "compiler"
     shutil.copytree(ROOT / "compiler", stage1)
     for tree in ("std", "runtime", "x", "core"):
         shutil.copytree(ROOT / tree, source_root / tree)
     environment["KEEL_INSTALLED_ROOT"] = str(source_root)
+    environment["KEEL_SOURCE_ROOT"] = str(source_root)
     environment.setdefault("KEEL_STD_DIR", str(source_root / "std"))
     if "import kova_s1\n" in source:
         driver = stage1 / "kova_s1.keel"

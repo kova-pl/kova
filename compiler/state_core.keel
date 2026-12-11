@@ -91,6 +91,7 @@ struct PackageImport {
     path: String,
     binding: String,
     item: String,
+    compat_module: i64 = -1,
 }
 
 struct CompilerState {
@@ -105,6 +106,7 @@ struct CompilerState {
     var_effect_nodes: i64,
     callable_effect_index: i64,
     bundled_effect_modules: i64,
+    internal_source_modules: i64,
     // A singleton also records a completed read of an empty stdin stream.
     stdin_source: i64,
     tok_kinds: i64,
@@ -799,6 +801,7 @@ fn st_new_with_todos(running_tests: bool, todos: Option[Vec[TestTodoCase]]) -> C
         var_effect_nodes: ivec_new(),
         callable_effect_index: sym_index_new(),
         bundled_effect_modules: ivec_new(),
+        internal_source_modules: ivec_new(),
         current_fn_flags: new_state_cell(0),
         current_fn_id: new_state_cell(-1),
         bmeta_contracts: new_state_cell(0),
@@ -1025,6 +1028,7 @@ const DECL_CACHE_INVARIANT: i64 = 16384
 const DECL_ANY_BIT_PATTERN: i64 = 32768
 const DECL_SYNC_LOCK_GUARD: i64 = 262144
 const DECL_IO: i64 = 524288
+const DECL_INTERNAL: i64 = 1048576
 
 // Legacy metadata stores only unconditional effects. Source declarations
 // retain the dependent contract and its original guarantees.
@@ -1130,8 +1134,43 @@ fn check_no_alloc(st: CompilerState, pos: i64, operation: String) {
     }
 }
 
+fn internal_module_name(name: String) -> bool {
+    return name == "std.internal" || str_starts_with(name, "std.internal.") ||
+        name == "std.contracts" || str_starts_with(name, "std.contracts.") ||
+        name == "core" || str_starts_with(name, "core.")
+}
+
+fn runtime_compat_access(st: CompilerState, module: i64, declaration: i64, owner: String) -> bool {
+    if ivec_get(st.internal_source_modules, token_package(st, declaration)) == 0 { return false }
+    let name = token_text(st, declaration)
+    for binding in st.package_imports {
+        if binding.module != module || binding.compat_module < 0 || binding.owner != owner { continue }
+        if binding.item != "" && binding.item != name && !str_starts_with(binding.item, name + ".") { continue }
+        for exported in st.package_imports {
+            if exported.module == binding.compat_module && exported.owner == owner && exported.item == name {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+fn check_internal_access(st: CompilerState, pos: i64, declaration: i64, flags: i64) -> bool {
+    if declaration < 0 || ivec_get(st.internal_source_modules, token_package(st, pos)) != 0 {
+        return true
+    }
+    let owner = package_name(st, declaration)
+    if !has_decl_flag(flags, DECL_INTERNAL) && (!internal_module_name(owner) ||
+        (has_decl_flag(flags, 16) && runtime_compat_access(st, token_package(st, pos), declaration, owner))) {
+        return true
+    }
+    report_error_at(st, pos, "E0925", "cannot access internal symbol `" +
+        owner + "." + token_text(st, declaration) + "`")
+    return false
+}
+
 fn check_decl_access(st: CompilerState, use_pos: i64, decl_pos: i64, flags: i64, kind: String, action: String) {
-    if decl_pos < 0 || has_decl_flag(flags, 16) {
+    if !check_internal_access(st, use_pos, decl_pos, flags) || decl_pos < 0 || has_decl_flag(flags, 16) {
         return
     }
     let owner: i64 = token_package(st, decl_pos)

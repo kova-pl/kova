@@ -1,0 +1,42 @@
+import std.sync.{Channel}
+import std.task.{LimitMgr, SpawnErr, TaskEntry, TaskMgr, TaskScope}
+
+fn go() -> void {}
+
+fn main() -> i64 {
+    let ready = Channel.create(4)
+    defer ready.destroy()
+
+    let manager = TaskMgr.new(1)
+    defer manager.destroy()
+    let entry: TaskEntry = go
+    manager.spawn(entry) catch { assert_msg(false, "manager admits TaskEntry") }
+    let scope = TaskScope.create(manager, 0)
+    defer scope.destroy()
+    let n = 42
+    scope.spawn(move || { ready.send(n) catch { assert_msg(false, "send scope value") } }) catch {
+        assert_msg(false, "scope admits a capturing closure")
+    }
+    assert_eq(scope.join(), 0)
+    assert_eq(ready.try_recv() ?? 0, n)
+    assert_msg(manager.join(0), "manager drains")
+    assert_eq(manager.completed(), 2)
+
+    let limiter = LimitMgr.create(TaskMgr.local(0), 1)
+    defer limiter.destroy()
+    limiter.spawn(move || { ready.send(n + 1) catch { assert_msg(false, "send limiter value") } }) catch {
+        assert_msg(false, "limiter admits a capturing closure")
+    }
+    assert_msg(limiter.spawn(|| { assert_msg(false, "rejected closure ran") }).is_err(), "admission obeys the limit")
+    assert_eq(limiter.active_count(), 1)
+    assert_eq(limiter.admitted_count(), 1)
+    assert_eq(limiter.rejected_count(), 1)
+    assert_msg(limiter.join_all(0), "limiter drains")
+    assert_eq(ready.try_recv() ?? 0, n + 1)
+    assert_eq(limiter.active_count(), 0)
+    limiter.spawn(entry) catch { assert_msg(false, "limiter reuses the released slot") }
+    assert_msg(limiter.join_all(0), "limiter drains again")
+    assert_eq(limiter.admitted_count(), 2)
+    println("stdlib closure spawn PASS")
+    return 0
+}

@@ -40,10 +40,11 @@ class CMakeDepfileIncrementalTest(unittest.TestCase):
         if not candidate.is_file():
             self.skipTest("ninja not available")
         self.ninja = candidate.resolve()
-        std = Path(os.environ.get("KOVA_STD_DIR") or os.environ.get("KEEL_STD_DIR") or ROOT / "std")
-        opaque = Path("internal/opaque/opaque.keel")
-        (self.work / "std" / opaque.parent).mkdir(parents=True)
-        shutil.copyfile(std / opaque, self.work / "std" / opaque)
+        fixture = Path("depfile/depfile.keel")
+        (self.work / "std" / fixture.parent).mkdir(parents=True)
+        (self.work / "std" / fixture).write_text(
+            "package std.depfile\npub struct Marker { value: i64 }\n", encoding="utf-8",
+        )
         self.env = {
             **os.environ,
             "KOVA_STD_DIR": str(self.work / "std"),
@@ -157,7 +158,7 @@ add_custom_target(program ALL DEPENDS "${output}")
         self.assert_no_rebuild(2)
 
     def test_ninja_rebuilds_only_the_current_import_closure(self):
-        self.write("main.keel", "import dep_a.{answer}\nimport std.internal.opaque\n"
+        self.write("main.keel", "import dep_a.{answer}\nimport std.depfile\n"
                                 "fn main() -> i64 { return answer() }\n")
         dep_a = self.write("dep_a.keel", "package dep_a\nimport dep_b.{value}\n"
                                          "pub fn answer() -> i64 { return value() }\n")
@@ -172,7 +173,7 @@ add_custom_target(program ALL DEPENDS "${output}")
         self.assertTrue(self.depfile.is_file())
         self.run_command(self.output, status=11)
         rule = self.depfile.read_text(encoding="utf-8")
-        for expected in ("dep_a.keel", "dep_b.keel", "std/internal/opaque/opaque.keel"):
+        for expected in ("dep_a.keel", "dep_b.keel", "std/depfile/depfile.keel"):
             self.assertIn(expected, rule)
         for path in unused:
             self.assertNotIn(path.relative_to(self.work).as_posix(), rule)

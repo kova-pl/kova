@@ -7,7 +7,7 @@ with `kova check --emit-sema-json`.
 ```sh
 export KOVA_STD_DIR="$PWD/std"
 mcp_tools=$(mktemp -d)
-kova build std/mcp/cli.keel -o "$mcp_tools/keel-mcp"
+kova build tools/mcp/cli.keel -o "$mcp_tools/keel-mcp"
 kova check tests/mcp/fixtures/model.keel --emit-sema-json > "$mcp_tools/model.json"
 KOVA_TOOL_PATH="$mcp_tools" kova mcp --snapshot "$mcp_tools/model.json" \
   --source model.keel tests/mcp/fixtures/model.keel \

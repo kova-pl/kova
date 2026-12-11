@@ -53,16 +53,18 @@ class RuntimeImportResolutionTests(unittest.TestCase):
 class CoreImportResolutionTests(unittest.TestCase):
     def setUp(self):
         source = LOADER.read_text(encoding="utf-8")
+        self.bundled_core = source.split("fn bundled_core_import", 1)[1].split("\n}\n", 1)[0]
         self.resolution = source.split("fn resolve_module_import", 1)[1].split(
             "\n}\n", 1
         )[0]
 
-    def test_core_obs_imports_use_distribution_only(self):
-        self.assertIn('let core_obs = first == "core" &&', self.resolution)
-        self.assertIn('str_eq(name, "core.obs")', self.resolution)
-        self.assertIn('str_starts_with(name, "core.obs.")', self.resolution)
+    def test_bundled_atomic_and_observation_imports_use_distribution_only(self):
+        self.assertIn('name == "core.atomic"', self.bundled_core)
+        self.assertIn('name == "core.obs"', self.bundled_core)
+        self.assertIn('str_starts_with(name, "core.obs.")', self.bundled_core)
+        self.assertIn('let bundled_core = bundled_core_import(name)', self.resolution)
         self.assertIn(
-            'if first == "std" || first == "rt" || core_obs || x_package {',
+            'if first == "std" || first == "rt" || bundled_core || x_package {',
             self.resolution,
         )
         self.assertNotIn('(first == "core" && name != first)', self.resolution)
@@ -82,7 +84,7 @@ class CoreImportResolutionTests(unittest.TestCase):
         # A project-local `core/helpers.keel` must be found while probing the
         # full project-local extension list, before a bundled
         # `core/helpers.kova` gets a chance to shadow it.
-        core = self.resolution.index('if first == "core" && !core_obs {')
+        core = self.resolution.index('if first == "core" && !bundled_core {')
         bundled = self.resolution.index(
             'resolve_bundled_import(st, dir, relative, leaf, extension, "")', core
         )

@@ -281,9 +281,38 @@ fn frontend_projection(st: CompilerState, hir: HirModule, types: FrontendHirType
     return subject
 }
 
+// A binding slot proves stack identity, but a reference stored in that slot (or
+// in a projected field) can alias references reached through other slots.
+fn receiver_projection_has_reference(st: CompilerState, place: i64, start: i64) -> bool {
+    let mut i = start
+    while i + 1 < ivec_len(place) {
+        let ty = if i == 0 { var_type(st, ivec_get(place, 0)) } else { ivec_get(place, i) }
+        if managed_ref_kind(st, ty) != HIR_REF_NONE { return true }
+        i += 2
+    }
+    return false
+}
+
 fn verify_receiver_projections(st: CompilerState, prior: i64, current: i64, pos: i64) {
     let binding = ivec_get(current, 0)
-    if binding != ivec_get(prior, 0) { return }
+    if binding != ivec_get(prior, 0) {
+        if receiver_projection_has_reference(st, prior, 0) || receiver_projection_has_reference(st, current, 0) {
+            report_error_at(st, pos, "E0943", "mutable arguments may overlap through aliased references. Use distinct stack roots or disjoint fields of the same reference.")
+        }
+        return
+    }
+    let mut field = 1
+    while field < ivec_len(prior) && field < ivec_len(current) {
+        if token_text(st, ivec_get(prior, field)) != token_text(st, ivec_get(current, field)) {
+            if receiver_projection_has_reference(st, prior, field + 1) ||
+                receiver_projection_has_reference(st, current, field + 1) {
+                report_error_at(st, pos, "E0943", "mutable arguments may overlap through aliased reference fields.")
+                return
+            }
+            break
+        }
+        field += 2
+    }
     let hir = hir_module("mut self projections")
     let types = FrontendHirTypes { table: hir.types, slots: ivec_new() }
     let unit = frontend_hir_type(st, types, TY_VOID)

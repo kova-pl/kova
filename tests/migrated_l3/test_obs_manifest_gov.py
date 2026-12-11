@@ -651,7 +651,9 @@ def check_manifest_cli(compiler, work):
     observed = json.loads((work / "observed.obs-manifest.json").read_text())
     assert observed["schema"] == "keel.obs-manifest.v1", observed
     assert observed["anchor_mode"] == "explicit", observed
-    assert observed["stackful_fallbacks"] == 1, observed
+    # Both native spawn wrappers remain carriers with the public Mutex API;
+    # the worker and its child frames still have independent stackless evidence.
+    assert observed["stackful_fallbacks"] == 2, observed
     frame = next(
         item for item in observed["sites"]
         if item["symbol"] == "coro_stackless_demo.spill_child")

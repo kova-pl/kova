@@ -307,17 +307,10 @@ fn member(error: AnyError) -> AnyError { error.context("detail") }
         syntax = self.invoke(
             ["check", str(self.source("v01_syntax.keel", formatted)), "--syntax-only", "--format=json"]
         )
-        # Tuple bindings now parse. The original mutable call argument is
-        # still rejected by the Stage-1 syntax checker.
+        # Tuple bindings and explicit mutable call arguments both parse.
         syntax_doc = json.loads(syntax.stdout)
-        self.assertEqual(syntax.returncode, 1)
-        self.assertEqual(
-            [(item["code"], item["message"]) for item in syntax_doc["diagnostics"]],
-            [
-                ("E0101", "expected a closing delimiter after expressions"),
-                ("E0101", "expected `}` after block"),
-            ],
-        )
+        self.assertEqual(syntax.returncode, 0, syntax_doc)
+        self.assertEqual(syntax_doc["diagnostics"], [])
         status, valid = self.check_json(formatted.replace("uid: x, mut y", "uid: x, y"), "--syntax-only")
         self.assertEqual(status, 0, valid)
         self.assertEqual(valid["diagnostics"], [])

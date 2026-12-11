@@ -20,7 +20,9 @@ struct EntitySlot[T] {
     generation: u32,
     occupied: bool,
     active_borrows: i32,
-    value: Option[T],
+    // A single-element buffer keeps the payload stable if inserting another
+    // entity grows the slot table while this slot is leased.
+    value: Vec[T],
 }
 
 pub struct EntityStore[T] {
@@ -41,11 +43,13 @@ impl[T] EntityStore[T] {
             assert_msg(false, "EntityStore index exceeds usize")
             return EntityId { store_id: self.store_id, index: 0, generation: 0 }
         }
+        let mut storage = Vec[T].with_capacity(1)
+        storage.push(value)
         self.slots.push(EntitySlot[T] {
             generation: 1,
             occupied: true,
             active_borrows: 0,
-            value: Some(value),
+            value: storage,
         })
         return EntityId {
             store_id: self.store_id,
@@ -54,6 +58,7 @@ impl[T] EntityStore[T] {
         }
     }
 
+    @no_suspend
     pub fn validate_id(self, id: EntityId) -> Result[usize, LeaseErr] {
         if id.store_id != self.store_id { return Err(LeaseErr.StaleOrInvalidEntity) }
         let Some(index) = builtin.try_to[i64](id.index) else { return Err(LeaseErr.StaleOrInvalidEntity) }
@@ -65,6 +70,14 @@ impl[T] EntityStore[T] {
         return Ok(id.index)
     }
 
+    @no_suspend
+    fn set_active_borrows(self, index: i64, count: i32) -> void {
+        let mut slots = self.slots
+        let mut slot = slots.index_get(index)
+        slot.active_borrows = count
+        slots.index_set(index, slot)
+    }
+
     @effects_of(reader)
     pub fn read[R](self, id: EntityId, reader: fn(T) -> R) -> Result[R, LeaseErr] {
         let idx = builtin.lossy_to[i64](try self.validate_id(id))
@@ -72,34 +85,30 @@ impl[T] EntityStore[T] {
         if slot.active_borrows < 0 {
             return Err(LeaseErr.ReentrancyLeaseConflict)
         }
-        let Some(val) = slot.value else {
-            return Err(LeaseErr.StaleOrInvalidEntity)
+        self.set_active_borrows(idx, slot.active_borrows + 1)
+        defer {
+            self.set_active_borrows(idx, self.slots.index_get(idx).active_borrows - 1)
         }
-        return Ok(reader(val))
+        return Ok(reader(slot.value.index_get(0)))
     }
 
+    @no_suspend
     @effects_of(modifier)
-    pub fn modify[R](mut self, id: EntityId, modifier: fn(T) -> (T, R)) -> Result[R, LeaseErr] {
+    pub fn modify[R](mut self, id: EntityId, modifier: fn(mut T) -> R) -> Result[R, LeaseErr] {
         let idx = builtin.lossy_to[i64](try self.validate_id(id))
         let slot = self.slots.index_get(idx)
         if slot.active_borrows != 0 {
             return Err(LeaseErr.ReentrancyLeaseConflict)
         }
-        let Some(val) = slot.value else {
-            return Err(LeaseErr.StaleOrInvalidEntity)
-        }
-        let (next_val, out) = modifier(val)
-        let _ok = self.slots.set(idx, EntitySlot[T] {
-            generation: slot.generation,
-            occupied: true,
-            active_borrows: 0,
-            value: Some(next_val),
-        })
-        return Ok(out)
+        self.set_active_borrows(idx, -1)
+        defer self.set_active_borrows(idx, 0)
+        let value = entity_payload_ptr[T](slot.value)
+        return Ok(unsafe { modifier(mut *value) })
     }
 
+    @no_suspend
     @effects_of(modifier)
-    pub fn modify_pair[R](mut self, left_id: EntityId, right_id: EntityId, modifier: fn(T, T) -> (T, T, R)) -> Result[R, LeaseErr] {
+    pub fn modify_pair[R](mut self, left_id: EntityId, right_id: EntityId, modifier: fn(mut T, mut T) -> R) -> Result[R, LeaseErr] {
         let left_idx = builtin.lossy_to[i64](try self.validate_id(left_id))
         let right_idx = builtin.lossy_to[i64](try self.validate_id(right_id))
         if left_idx == right_idx {
@@ -110,22 +119,15 @@ impl[T] EntityStore[T] {
         if left_slot.active_borrows != 0 || right_slot.active_borrows != 0 {
             return Err(LeaseErr.ReentrancyLeaseConflict)
         }
-        let Some(left_val) = left_slot.value else { return Err(LeaseErr.StaleOrInvalidEntity) }
-        let Some(right_val) = right_slot.value else { return Err(LeaseErr.StaleOrInvalidEntity) }
-        let (next_left, next_right, out) = modifier(left_val, right_val)
-        let _ok_l = self.slots.set(left_idx, EntitySlot[T] {
-            generation: left_slot.generation,
-            occupied: true,
-            active_borrows: 0,
-            value: Some(next_left),
-        })
-        let _ok_r = self.slots.set(right_idx, EntitySlot[T] {
-            generation: right_slot.generation,
-            occupied: true,
-            active_borrows: 0,
-            value: Some(next_right),
-        })
-        return Ok(out)
+        self.set_active_borrows(left_idx, -1)
+        self.set_active_borrows(right_idx, -1)
+        defer {
+            self.set_active_borrows(right_idx, 0)
+            self.set_active_borrows(left_idx, 0)
+        }
+        let left = entity_payload_ptr[T](left_slot.value)
+        let right = entity_payload_ptr[T](right_slot.value)
+        return Ok(unsafe { modifier(mut *left, mut *right) })
     }
 
     pub fn remove(mut self, id: EntityId) -> Result[T, LeaseErr] {
@@ -134,19 +136,37 @@ impl[T] EntityStore[T] {
         if slot.active_borrows != 0 {
             return Err(LeaseErr.ReentrancyLeaseConflict)
         }
-        let Some(val) = slot.value else {
+        let Some(val) = slot.value.pop() else {
             return Err(LeaseErr.StaleOrInvalidEntity)
         }
         let _ok = self.slots.set(idx, EntitySlot[T] {
             generation: slot.generation + 1,
             occupied: false,
             active_borrows: 0,
-            value: None,
+            value: slot.value,
         })
+        slot.value.destroy()
         return Ok(val)
     }
 
     pub fn destroy(move self) -> void {
+        let mut index = 0
+        while index < self.slots.len() {
+            assert_msg(self.slots.index_get(index).active_borrows == 0, "cannot destroy an EntityStore during an active lease")
+            index += 1
+        }
+        index = 0
+        while index < self.slots.len() {
+            let slot = self.slots.index_get(index)
+            if slot.occupied { slot.value.destroy() }
+            index += 1
+        }
         self.slots.destroy()
     }
+}
+
+@no_suspend
+fn entity_payload_ptr[T](value: Vec[T]) -> *mut T {
+    let address = unsafe { keel_typed_buf_data(value.handle) }
+    return unsafe { ptr.from_addr[*mut T](builtin.lossy_to[usize](address)) }
 }

@@ -1,5 +1,5 @@
 """Verify KOV-75 structured config & tabular codec suite (`std/csv`, `std/dotenv`,
-`std/config/layers`, `x/toml`, `x/yaml`).
+`x/config/layers`, `x/toml`, `x/yaml`).
 
 Supports two modes:
 1. Static compiler-invariant & write-scope verification (`python3 verify.py`):
@@ -28,7 +28,7 @@ ROOT = FIXTURES.parents[2]
 DECLARED_FILES = [
     ROOT / "std/csv/csv.keel",
     ROOT / "std/dotenv/dotenv.keel",
-    ROOT / "std/config/layers.keel",
+    ROOT / "x/config/layers.keel",
     ROOT / "x/toml/toml.keel",
     ROOT / "x/yaml/yaml.keel",
     FIXTURES / "csv_dotenv_test.keel",
