@@ -1464,6 +1464,9 @@ fn parse_call(st: CompilerState, pos: i64, name: String, type_args: i64, importe
         let ty = var_type(st, binding)
         return parse_indirect_call(st, pos, ty, hir_frontend_binding(st, binding, ty))
     }
+    if compiler_builtin && name == "stack_addr" {
+        return parse_runtime_stack_address(st, pos, type_args)
+    }
     if str_eq(name, "__keel_invariant_check") { return parse_invariant_check(st, pos) }
     if str_eq(name, "sizeof") {
         return parse_sizeof(st, pos, type_args)
@@ -1762,6 +1765,24 @@ fn scoped_mut_address(st: CompilerState, param: i64, place: String) -> String {
         let _entry = svec_push(st.closure_functions, declaration)
     }
     return "(call " + intrinsic + " " + place + ")"
+}
+
+// Raw addresses allow the native sync pack to publish stack wait records.
+// The caller must pin the stack when a foreign thread can access the record.
+fn parse_runtime_stack_address(st: CompilerState, pos: i64, type_args: i64) -> String {
+    let name = peek_text(st)
+    let binding = lookup_var(st, name)
+    let valid = consume_kind(st, TOK_IDENT) && binding >= 0 && var_mutable(st, binding)
+    let _close = expect_kind(st, TOK_RPAREN, "`)` after stack_addr argument")
+    if type_args != 0 || !valid || read_state_cell(st.unsafe_depth) == 0 ||
+       !str_starts_with(package_name(st, pos), "rt.sync.") {
+        report_error_at(st, pos, "E0223", "builtin.stack_addr requires an unsafe native sync call on a mutable local")
+        set_last_ty(st, -1)
+        return "(void)"
+    }
+    let pointer = raw_pointer_type(st, pos, var_type(st, binding), true)
+    set_last_ty(st, pointer)
+    return scoped_mut_address(st, pointer, var_kir_value(st, binding))
 }
 
 fn parse_scoped_mut_arguments(st: CompilerState, pos: i64, ty: i64, operands: i64) -> String {

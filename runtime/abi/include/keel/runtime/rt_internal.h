@@ -366,8 +366,7 @@ typedef struct keel_wait_op {
     size_t winning_arm;
     uintptr_t result;
     keel_carrier_waker_t waker;
-    /* Engine-private back pointer for wait-op users (rt_sync stores its
-     * request there instead of relying on strict-aliasing tricks). */
+    /* Engine-private back pointer to the sync runtime's request. */
     void* user;
 } keel_wait_op_t;
 

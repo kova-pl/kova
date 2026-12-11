@@ -567,11 +567,15 @@ static void admission_release(admission_t* admission, uint8_t lane) {
         keel_rt_fatal_trap("scheduler admission release without a slot");
 }
 
-void keel_sched_run_cleanup_inline(uint8_t lane, keel_coro_fn_t fn, void* arg) {
+keel_cleanup_reserve_t* kova_sched_cleanup_reserve(void) {
     ready_task_t* task = current_ready_task();
-    keel_cleanup_reserve_t* slots = &foreign_cleanup_slots;
-    if (task) slots = &task->sched->admission.slots;
-    else if (current_os_mgr) slots = &current_os_mgr->admission.slots;
+    if (task) return &task->sched->admission.slots;
+    if (current_os_mgr) return &current_os_mgr->admission.slots;
+    return &foreign_cleanup_slots;
+}
+
+void keel_sched_run_cleanup_inline(uint8_t lane, keel_coro_fn_t fn, void* arg) {
+    keel_cleanup_reserve_t* slots = kova_sched_cleanup_reserve();
 
     /* A live task holds its scheduler through the callback. Backend threads
      * have no task owner and use the process ledger. Cleanup must finish even

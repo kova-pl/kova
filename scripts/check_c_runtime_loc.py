@@ -5,8 +5,8 @@ import argparse
 from pathlib import Path
 
 
-# KOV-1433 adds 98 TLS PAL lines and removes 6 lines from UTF-8 validation.
-DEFAULT_MAX_LINES = 42_861
+# KOV-1435 removes 1,858 C lines from the sync runtime.
+DEFAULT_MAX_LINES = 40_044
 
 
 def main():

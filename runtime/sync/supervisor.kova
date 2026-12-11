@@ -1,0 +1,63 @@
+// Legacy task-manager supervisor ABI. Structured supervisors use task_groups.
+package rt.sync.supervisor
+
+import rt.sync.cancel_layout.{KovaCancelState}
+import rt.sync.cancel_owner.{kova_cancel_init}
+import rt.sync.cancel_registry.{kova_cancel_trigger}
+import rt.sync.waiters.{read, write}
+
+@repr(.c)
+struct TaskManager {
+    mode: i32, maximum: usize, active: usize, shutting_down: bool,
+    queue: [256]usize, head: usize, tail: usize, count: usize, stack_pool: usize,
+}
+
+@repr(.c)
+struct LegacySupervisor {
+    manager: TaskManager, cancel: KovaCancelState, maximum: usize, spawned: usize,
+    stopping: bool, frozen: u64,
+}
+
+const MANAGER_CANCEL: usize = 2112
+const DETACHED_LIMIT: usize = 2296
+const DETACHED_COUNT: usize = 2304
+const STOPPING: usize = 2312
+const FROZEN_ALERTS: usize = 2320
+
+extern "C" fn memset(address: usize, fill: i32, bytes: usize) -> usize
+extern "C" fn keel_task_mgr_init(manager: usize, mode: i32, maximum: usize)
+extern "C" fn keel_task_mgr_spawn(manager: usize, entry: usize, arg: usize) -> i32
+extern "C" fn keel_task_mgr_run_all(manager: usize)
+extern "C" fn keel_task_mgr_shutdown(manager: usize)
+extern "C" fn keel_chunk_pool_freeze_64k(pool: usize, chunk: usize)
+
+@export("keel_supervisor_init")
+fn supervisor_init(supervisor: usize, limit: usize) {
+    unsafe {
+        let _initialized = memset(supervisor, 0, sizeof[LegacySupervisor]() as usize)
+        keel_task_mgr_init(supervisor, 1, limit)
+    }
+    write[usize](supervisor + DETACHED_LIMIT, limit)
+    kova_cancel_init(supervisor + MANAGER_CANCEL, 0, 0, false)
+}
+
+@export("keel_supervisor_spawn_detached")
+fn spawn_detached(supervisor: usize, entry: usize, arg: usize) -> i32 {
+    if read[bool](supervisor + STOPPING) { return 2 }
+    let count = read[usize](supervisor + DETACHED_COUNT)
+    if count >= read[usize](supervisor + DETACHED_LIMIT) { return 1 }
+    let status = unsafe { keel_task_mgr_spawn(supervisor, entry, arg) }
+    if status == 0 { write[usize](supervisor + DETACHED_COUNT, count + 1) }
+    return status
+}
+
+@export("keel_supervisor_shutdown_and_drain")
+fn shutdown_and_drain(supervisor: usize, pool: usize, stuck_chunk: usize) {
+    write[bool](supervisor + STOPPING, true)
+    kova_cancel_trigger(supervisor + MANAGER_CANCEL, 0)
+    unsafe { keel_task_mgr_run_all(supervisor); keel_task_mgr_shutdown(supervisor) }
+    if pool != 0 && stuck_chunk != 0 {
+        unsafe { keel_chunk_pool_freeze_64k(pool, stuck_chunk) }
+        write[u64](supervisor + FROZEN_ALERTS, read[u64](supervisor + FROZEN_ALERTS).wrapping_add(1))
+    }
+}

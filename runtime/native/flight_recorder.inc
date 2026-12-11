@@ -546,10 +546,11 @@ void keel_obs_flight_comutex(const void* lock, uint64_t task, keel_flight_mutex_
     pthread_mutex_unlock(&flight_lock);
 }
 
-void keel_obs_record_err_site(uint32_t site_id) {
 #if defined(KEEL_FLIGHT_TASK_CAUSAL)
-    const keel_task_causal_slot_t* causal = keel_task_causal_note_site(site_id);
+void kova_obs_publish_causal_site(uint32_t site_id, const keel_task_causal_slot_t* causal) {
     const keel_failure_cause_t* failure = &causal->failure;
+#else
+void keel_obs_record_err_site(uint32_t site_id) {
 #endif
     flight_writer_t* writer = flight_try_event(NULL);
     if (!writer) return;
@@ -574,6 +575,12 @@ void keel_obs_record_err_site(uint32_t site_id) {
 #endif
     flight_finish_event(writer, &event);
 }
+
+#if defined(KEEL_FLIGHT_TASK_CAUSAL)
+void keel_obs_record_err_site(uint32_t site_id) {
+    kova_obs_publish_causal_site(site_id, keel_task_causal_note_site(site_id));
+}
+#endif
 
 void keel_obs_flight_log_anchor(const keel_obs_log_anchor_t* anchor) {
     flight_writer_t* writer = flight_try_event(NULL);

@@ -13,6 +13,9 @@ import sys
 ENTRY_OBJECTS = {
     "boot_from_kir.c.o", "boot_from_kir.c.obj",
     "seed_wait_stubs.c.o", "seed_wait_stubs.c.obj",
+    "seed_causal_stubs.c.o", "seed_causal_stubs.c.obj",
+    "seed_cold_stubs.c.o", "seed_cold_stubs.c.obj",
+    "seed_cancel_stubs.c.o", "seed_cancel_stubs.c.obj",
     "main.cpp.o", "main.cpp.obj",
 }
 INPUT_FILE = re.compile(r"\.(?:a|lib|o|obj|dylib|tbd|dll|so(?:\.\d+)*)$", re.IGNORECASE)
@@ -28,7 +31,7 @@ EXECUTABLE_FLAGS = {
     "-pie", "-no-pie", "--no-pie", "-shared", "-dynamiclib", "-static", "-Bstatic",
     "--no-dynamic-linker", "-nostdlib++", "-rdynamic", "-headerpad_max_install_names",
     "-search_paths_first", "-s", "--strip-all", "--strip-debug", "--export-dynamic",
-    "-dead_strip", "-execute",
+    "-dead_strip", "--gc-sections", "-execute",
 }
 DIRECTORY_OPTIONS = {"-L", "-F", "--library-path"}
 
@@ -393,6 +396,10 @@ def main():
             if "$<" in argument:
                 raise ValueError(f"unexpanded CMake generator expression in {argument!r}")
         entries = list(linker_arguments(raw, build_dir))
+        if args.bootstrap_archive:
+            bootstrap_archive = args.bootstrap_archive.resolve()
+            entries = [arg for arg in entries
+                       if not INPUT_FILE.search(arg) or Path(arg).resolve() != bootstrap_archive]
         if not entries:
             raise ValueError(f"no native link inputs for {target} in {build_dir}")
         if args.static_toolchain and sys.platform != "win32":

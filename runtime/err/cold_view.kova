@@ -1,0 +1,130 @@
+//! Read-only traversal of cold error packets. A view ends at its last
+//! leaf even when the packet's frame list continues into an aggregate.
+package rt.err.cold_view
+
+import rt.err.cold_layout.{kova_cold_view, kova_cold_frame, kova_cold_first, kova_cold_owner, kova_cold_pin_cell, kova_cold_empty_text}
+import rt.err.cold_render.{kova_cold_format}
+
+extern "C" fn strcmp(left: *const u8, right: *const u8) -> i32
+extern "C" fn keel_rt_fatal_trap(message: String)
+
+const KOVA_COLD_PIN_LIMIT: i64 = 9223372036854775807
+
+@export("keel_cold_err_code")
+fn kova_cold_code(handle: i64) -> *const u8 {
+    if handle == 0 { return kova_cold_empty_text() }
+    return unsafe { (*kova_cold_first(handle)).code }
+}
+
+@export("keel_cold_err_message")
+fn kova_cold_message(handle: i64) -> *const u8 {
+    if handle == 0 { return kova_cold_empty_text() }
+    return unsafe { (*kova_cold_first(handle)).message }
+}
+
+@export("keel_cold_err_root_code")
+fn kova_cold_root_code(handle: i64) -> *const u8 {
+    if handle == 0 { return kova_cold_empty_text() }
+    unsafe {
+        let leaf = (*kova_cold_view(handle)).prefix.first_leaf
+        return (*leaf).code
+    }
+}
+
+@export("keel_cold_err_root_message")
+fn kova_cold_root_message(handle: i64) -> *const u8 {
+    if handle == 0 { return kova_cold_empty_text() }
+    unsafe {
+        let leaf = (*kova_cold_view(handle)).prefix.first_leaf
+        return (*leaf).message
+    }
+}
+
+@export("keel_cold_err_depth")
+fn kova_cold_depth(handle: i64) -> i64 {
+    return if handle == 0 { 0 } else { unsafe { (*kova_cold_view(handle)).prefix.depth } }
+}
+
+@export("keel_cold_err_cause_count")
+fn kova_cold_cause_count(handle: i64) -> i64 {
+    return if handle == 0 { 0 } else { unsafe { (*kova_cold_view(handle)).cause_count } }
+}
+
+@export("keel_cold_err_first_frame")
+fn kova_cold_first_frame(handle: i64) -> i64 {
+    if handle == 0 { return 0 }
+    return builtin.lossy_to[i64](builtin.addr(kova_cold_first(handle)))
+}
+
+@export("keel_cold_err_next_frame")
+fn kova_cold_next_frame(handle: i64, cursor: i64) -> i64 {
+    if handle == 0 || cursor == 0 { return 0 }
+    let last = unsafe { (*kova_cold_view(handle)).prefix.last_leaf }
+    let frame = kova_cold_frame(cursor)
+    if builtin.addr(frame) == builtin.addr(last) { return 0 }
+    return unsafe { builtin.lossy_to[i64](builtin.addr((*frame).next)) }
+}
+
+@export("keel_cold_err_frame_step")
+fn kova_cold_frame_step(cursor: i64) -> i64 { return unsafe { (*kova_cold_frame(cursor)).step } }
+
+@export("keel_cold_err_frame_code")
+fn kova_cold_frame_code(cursor: i64) -> *const u8 { return unsafe { (*kova_cold_frame(cursor)).code } }
+
+@export("keel_cold_err_frame_message")
+fn kova_cold_frame_message(cursor: i64) -> *const u8 { return unsafe { (*kova_cold_frame(cursor)).message } }
+
+@export("keel_cold_err_frame_site_id")
+fn kova_cold_frame_site_id(cursor: i64) -> u32 { return unsafe { (*kova_cold_frame(cursor)).site_id } }
+
+@export("keel_cold_err_has_code")
+fn kova_cold_has_code(handle: i64, code: *const u8) -> bool {
+    if handle == 0 || builtin.addr(code) == 0 { return false }
+    let last = unsafe { (*kova_cold_view(handle)).prefix.last_leaf }
+    let mut frame = kova_cold_first(handle)
+    while builtin.addr(frame) != 0 {
+        let current = unsafe { *frame }
+        if unsafe { strcmp(current.code, code) } == 0 { return true }
+        if builtin.addr(frame) == builtin.addr(last) { break }
+        frame = current.next
+    }
+    return false
+}
+
+@export("keel_cold_err_format_chain")
+fn kova_cold_format_chain(handle: i64) -> *const u8 { return kova_cold_format(handle, false) }
+
+@export("keel_cold_err_format_json")
+fn kova_cold_format_json(handle: i64) -> *const u8 { return kova_cold_format(handle, true) }
+
+@export("keel_cold_err_same_packet")
+fn kova_cold_same_packet(left: i64, right: i64) -> bool {
+    return left != 0 && right != 0 && builtin.addr(kova_cold_owner(left)) == builtin.addr(kova_cold_owner(right))
+}
+
+@export("keel_cold_err_packet_pinned")
+fn kova_cold_packet_pinned(handle: i64) -> bool {
+    if handle == 0 { return false }
+    return unsafe { *kova_cold_pin_cell(kova_cold_owner(handle)) > 0 }
+}
+
+@export("keel_cold_err_pin_packet")
+fn kova_cold_pin_packet(handle: i64) -> bool {
+    if handle == 0 { return false }
+    let pins = kova_cold_pin_cell(kova_cold_owner(handle))
+    unsafe {
+        if *pins == KOVA_COLD_PIN_LIMIT { return false }
+        *pins = *pins + 1
+    }
+    return true
+}
+
+@export("keel_cold_err_unpin_packet")
+fn kova_cold_unpin_packet(handle: i64) {
+    if handle == 0 { return }
+    let pins = kova_cold_pin_cell(kova_cold_owner(handle))
+    unsafe {
+        if *pins == 0 { keel_rt_fatal_trap("cold error packet unpin underflow") }
+        *pins = (*pins).wrapping_sub(1)
+    }
+}

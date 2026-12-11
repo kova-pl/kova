@@ -6,6 +6,9 @@
 #include "keel/runtime/rt_io.h"
 #include "keel/runtime/rt_mem.h"
 #include "rt_alloc_alignment.h"
+#if defined(__linux__)
+#include "flight_recorder.h"
+#endif
 
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -918,14 +921,10 @@ void keel_sync_mutex_unlock(int64_t mutex) {
     if (mutex) keel_comutex_unlock((keel_comutex_t*)(intptr_t)mutex);
 }
 
-#if defined(__linux__)
-extern void keel_sync_comutex_observe(const void* mutex, bool acquired);
-#endif
-
 void keel_sync_mutex_destroy(int64_t mutex) {
     unshare_sync_handle(mutex, KEEL_SYNC_SHARE_MUTEX);
 #if defined(__linux__)
-    if (mutex) keel_sync_comutex_observe((void*)(intptr_t)mutex, false);
+    if (mutex) keel_obs_flight_comutex((void*)(intptr_t)mutex, 0, KEEL_FLIGHT_MUTEX_RELEASE);
 #endif
     free((void*)(intptr_t)mutex);
 }

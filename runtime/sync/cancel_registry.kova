@@ -1,0 +1,244 @@
+// The registry holds only live subscriptions. Cancellation unlinks a waiter
+// before calling it, and detach waits for any outstanding notification.
+package rt.sync.cancel_registry
+
+import rt.sync.cancel_layout.{KovaCancelHeader, KovaCancelStorage}
+import rt.sync.legacy_wait_queue.{KovaLegacyWaitQueue, kova_wait_queue_empty, kova_wait_queue_wake_detached}
+import rt.sync.storage.{cancel_registry}
+import rt.sync.os_mutex.{keel_os_mutex_lock, keel_os_mutex_unlock}
+import rt.sync.wait_core.{ADMIT_CLEANUP_RESERVE, CLEANUP_CANCEL, cleanup_reserve_admit, cleanup_reserve_release}
+
+@repr(.c)
+struct KovaCancelLinks { previous: usize, next: usize }
+
+@repr(.c)
+struct KovaCancelSubject { state: usize, task: usize }
+
+@repr(.c)
+struct KovaCancelPayload { subject: KovaCancelSubject, notify: usize, arg: usize }
+
+@repr(.c)
+struct KovaCancelSubscriptionPrefix { links: KovaCancelLinks, payload: KovaCancelPayload }
+
+@repr(.c)
+struct KovaCancelSubscriptionFlags { linked: bool, firing: bool }
+
+@repr(.c)
+struct KovaCancelSubscription { prefix: KovaCancelSubscriptionPrefix, flags: KovaCancelSubscriptionFlags }
+
+type KovaCancelNotify = extern "C" fn(usize)
+
+extern "C" fn keel_os_cond_wait(cond: *mut void, gate: *mut void, deadline: u64) -> bool
+extern "C" fn keel_os_cond_broadcast(cond: *mut void)
+extern "C" fn kova_sched_cleanup_reserve() -> *mut void
+extern "C" fn keel_task_exec_canceled(task: usize) -> bool
+extern "C" fn keel_task_interruptible_exec() -> usize
+extern "C" fn keel_exec_retain(task: usize)
+extern "C" fn keel_exec_release(task: usize)
+extern "C" fn malloc(size: usize) -> usize
+extern "C" fn free(address: usize)
+extern "C" fn abort()
+extern "C" fn keel_rt_fatal_trap(message: String)
+
+fn kova_cancel_links(sub: usize) -> *mut KovaCancelLinks {
+    return unsafe { ptr.from_addr[*mut KovaCancelLinks](sub) }
+}
+
+fn kova_cancel_flags(sub: usize) -> *mut KovaCancelSubscriptionFlags {
+    return unsafe { ptr.from_addr[*mut KovaCancelSubscriptionFlags](sub + sizeof[KovaCancelSubscriptionPrefix]() as usize) }
+}
+
+fn kova_cancel_payload(sub: usize) -> *const KovaCancelPayload {
+    return unsafe { ptr.from_addr[*const KovaCancelPayload](sub + sizeof[KovaCancelLinks]() as usize) }
+}
+
+fn kova_cancel_notify(sub: usize, arg: usize) {
+    unsafe {
+        // The immutable notification follows the two payload pointers.
+        let address = sub + sizeof[KovaCancelLinks]() as usize + sizeof[KovaCancelSubject]() as usize
+        let notify = *ptr.from_addr[*const KovaCancelNotify](address)
+        notify(arg)
+    }
+}
+
+pub fn kova_cancel_is_set_locked(state: usize) -> bool {
+    let mut current = state
+    unsafe {
+        while current != 0 {
+            let header = *ptr.from_addr[*const KovaCancelHeader](current)
+            if header.flags.canceled { return true }
+            current = if header.flags.shielded { 0 } else { header.parent }
+        }
+    }
+    return false
+}
+
+fn kova_cancel_unlink_locked(head: *mut usize, sub: usize) {
+    unsafe {
+        let entry = *kova_cancel_links(sub)
+        if entry.previous != 0 {
+            let previous = kova_cancel_links(entry.previous)
+            let mut links = *previous
+            links.next = entry.next
+            *previous = links
+        } else {
+            *head = entry.next
+        }
+        if entry.next != 0 {
+            let next = kova_cancel_links(entry.next)
+            let mut links = *next
+            links.previous = entry.previous
+            *next = links
+        }
+        let flags = kova_cancel_flags(sub)
+        let mut state = *flags
+        state.linked = false
+        *flags = state
+    }
+}
+
+pub fn kova_cancel_attach(sub: usize, state: usize, task: usize, notify: usize, arg: usize) -> bool {
+    unsafe {
+        let storage = ptr.from_addr[*mut KovaCancelSubscription](sub)
+        *storage = KovaCancelSubscription {
+            prefix: KovaCancelSubscriptionPrefix {
+                links: KovaCancelLinks { previous: 0, next: 0 },
+                payload: KovaCancelPayload { subject: KovaCancelSubject { state: state, task: task }, notify: notify, arg: arg },
+            },
+            flags: KovaCancelSubscriptionFlags { linked: false, firing: false },
+        }
+        if state == 0 { return false }
+        let registry = *cancel_registry()
+        keel_os_mutex_lock(registry.gate)
+        let canceled = kova_cancel_is_set_locked(state) || keel_task_exec_canceled(task)
+        if !canceled {
+            let first = *registry.head
+            let links = kova_cancel_links(sub)
+            *links = KovaCancelLinks { previous: 0, next: first }
+            if first != 0 {
+                let prior = kova_cancel_links(first)
+                let mut prior_links = *prior
+                prior_links.previous = sub
+                *prior = prior_links
+            }
+            *registry.head = sub
+            let flags = kova_cancel_flags(sub)
+            *flags = KovaCancelSubscriptionFlags { linked: true, firing: false }
+        }
+        keel_os_mutex_unlock(registry.gate)
+        if canceled { kova_cancel_notify(sub, arg) }
+        return !canceled
+    }
+}
+
+pub fn kova_cancel_detach(sub: usize) {
+    unsafe {
+        let registry = *cancel_registry()
+        keel_os_mutex_lock(registry.gate)
+        let flags = kova_cancel_flags(sub)
+        if (*flags).linked { kova_cancel_unlink_locked(registry.head, sub) }
+        while (*flags).firing {
+            let _signaled = keel_os_cond_wait(registry.drained, registry.gate, 0)
+        }
+        keel_os_mutex_unlock(registry.gate)
+    }
+}
+
+pub fn kova_cancel_is_canceled(state: usize) -> bool {
+    if state == 0 { return false }
+    unsafe {
+        let registry = *cancel_registry()
+        keel_os_mutex_lock(registry.gate)
+        let canceled = kova_cancel_is_set_locked(state)
+        keel_os_mutex_unlock(registry.gate)
+        return canceled
+    }
+}
+
+pub fn kova_cancel_subscribe(state: usize, notify: usize, arg: usize) -> usize {
+    if state == 0 || notify == 0 { return 0 }
+    unsafe {
+        let sub = malloc(sizeof[KovaCancelSubscription]() as usize)
+        if sub == 0 { abort() }
+        // Cancellation can change while registering. Read only the immutable
+        // shield flag before taking the gate in attach.
+        let shielded = *ptr.from_addr[*const bool](state + sizeof[bool]() as usize)
+        let task: usize = if shielded { 0 } else { keel_task_interruptible_exec() }
+        if task != 0 { keel_exec_retain(task) }
+        if kova_cancel_attach(sub, state, task, notify, arg) { return sub }
+        if task != 0 { keel_exec_release(task) }
+        free(sub)
+        return 0
+    }
+}
+
+pub fn kova_cancel_unsubscribe(sub: usize) {
+    if sub == 0 { return }
+    kova_cancel_detach(sub)
+    unsafe {
+        let task = (*kova_cancel_payload(sub)).subject.task
+        if task != 0 { keel_exec_release(task) }
+        free(sub)
+    }
+}
+
+fn kova_cancel_propagate(state: usize, task: usize) {
+    unsafe {
+        let registry = *cancel_registry()
+        keel_os_mutex_lock(registry.gate)
+        let canceled = ptr.from_addr[*mut bool](state)
+        let first = !*canceled
+        if !first && task == 0 {
+            keel_os_mutex_unlock(registry.gate)
+            return
+        }
+        let mut legacy_head: usize = 0
+        if first {
+            *canceled = true
+            let queue = ptr.from_addr[*mut KovaLegacyWaitQueue](state + sizeof[KovaCancelStorage]() as usize)
+            legacy_head = (*queue).head
+            *queue = kova_wait_queue_empty()
+        }
+        let mut pending: usize = 0
+        let mut sub = *registry.head
+        while sub != 0 {
+            let link = kova_cancel_links(sub)
+            let mut links = *link
+            let next = links.next
+            let subject = (*kova_cancel_payload(sub)).subject
+            if (task != 0 && subject.task == task) || (first && kova_cancel_is_set_locked(subject.state)) {
+                kova_cancel_unlink_locked(registry.head, sub)
+                let flags = kova_cancel_flags(sub)
+                *flags = KovaCancelSubscriptionFlags { linked: false, firing: true }
+                links.next = pending
+                *link = links
+                pending = sub
+            }
+            sub = next
+        }
+        keel_os_mutex_unlock(registry.gate)
+
+        while pending != 0 {
+            let entry = pending
+            pending = (*kova_cancel_links(entry)).next
+            kova_cancel_notify(entry, (*kova_cancel_payload(entry)).arg)
+            keel_os_mutex_lock(registry.gate)
+            let flags = kova_cancel_flags(entry)
+            *flags = KovaCancelSubscriptionFlags { linked: false, firing: false }
+            keel_os_cond_broadcast(registry.drained)
+            keel_os_mutex_unlock(registry.gate)
+        }
+        kova_wait_queue_wake_detached(legacy_head)
+    }
+}
+
+pub fn kova_cancel_trigger(state: usize, task: usize) {
+    if state == 0 { return }
+    let reserve = unsafe { kova_sched_cleanup_reserve() }
+    let ledger = builtin.lossy_to[i64](builtin.addr(reserve))
+    let reserved = cleanup_reserve_admit(ledger, CLEANUP_CANCEL) == ADMIT_CLEANUP_RESERVE
+    kova_cancel_propagate(state, task)
+    if reserved && !cleanup_reserve_release(ledger, CLEANUP_CANCEL) {
+        unsafe { keel_rt_fatal_trap("scheduler cleanup release without a slot") }
+    }
+}
