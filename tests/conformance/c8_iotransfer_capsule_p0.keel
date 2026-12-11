@@ -1,0 +1,116 @@
+package tests.conformance.c8_iotransfer_capsule_p0
+
+import std.io.{ArenaDmaBuffer, DmaTransfer, IoErr, IoTransferErr, kova_arena_dma_final_completion}
+import std.mem.{ArenaMgr, __alloc_state, __free_state}
+import std.task.{TaskMgr, monotonic_now_ns}
+
+@unique
+struct PendingDma {
+    transfer: DmaTransfer,
+    address: usize,
+}
+
+fn destroy_arena_on_worker(address: i64) -> void {
+    let arena = unsafe { ptr_load[ArenaMgr](address, 0) }
+    defer arena.destroy()
+}
+
+fn cancel_and_destroy(size: usize, error: IoErr) -> Result[PendingDma, IoErr] {
+    let arena = ArenaMgr.create(262144)
+    let buffer = ArenaDmaBuffer.allocate(arena, size) catch failure {
+        arena.destroy()
+        return Err(failure)
+    }
+    let address = buffer.address()
+    unsafe {
+        let first = ptr.from_addr[*mut u8](address)
+        let last = ptr.from_addr[*mut u8](address + size - 1)
+        *first = 51
+        *last = 52
+    }
+    let mut transfer = (move buffer).submit()
+    match transfer.cancel(error) {
+        .CanceledInFlight(_) => {},
+        .Returned(_, move returned) => {
+            (move returned).destroy()
+            assert_msg(false, "E0981: cancel returned a kernel-owned buffer")
+        },
+    }
+    let slot = __alloc_state(sizeof[ArenaMgr]())
+    assert(slot != 0)
+    defer __free_state(slot)
+    unsafe { ptr_store[ArenaMgr](slot, 0, arena) }
+    let tasks = TaskMgr.isolated(1, 0)
+    defer tasks.destroy()
+    tasks.spawn(move || { destroy_arena_on_worker(slot) }) catch {
+        arena.destroy()
+        assert_msg(false, "could not start the arena owner")
+    }
+    assert(tasks.join(monotonic_now_ns() + 10000000000))
+    return Ok(PendingDma { transfer: move transfer, address: address })
+}
+
+fn final_buffer(move transfer: DmaTransfer) -> Option[ArenaDmaBuffer] {
+    let completion = unsafe { kova_arena_dma_final_completion(transfer.operation_id()) }
+    match (move transfer).complete(completion) {
+        Ok(move buffer) => { return move buffer },
+        Err(move pending) => {
+            if let Some(move buffer) = final_buffer(move pending) { (move buffer).destroy() }
+            assert_msg(false, "final completion rejected its own operation id")
+            return None
+        },
+    }
+}
+
+fn test_late_dma(size: usize, error: IoErr) -> void {
+    let result = cancel_and_destroy(size, error) catch {
+        assert_msg(false, "DMA submission failed")
+        return
+    }
+    let PendingDma { transfer: move transfer, address } = move result
+    // The arena owner has already left. Simulate the late DMA write at the
+    // far end of the buffer while the completion owner still has the pin.
+    let start = unsafe { ptr.from_addr[*mut u8](address) }
+    let end = unsafe { ptr.from_addr[*mut u8](address + size - 1) }
+    assert(unsafe { *start } == 51)
+    assert(unsafe { *end } == 52)
+    unsafe { *end = 99 }
+    assert(unsafe { *end } == 99)
+    if let Some(move buffer) = final_buffer(move transfer) {
+        (move buffer).destroy()
+        assert_msg(false, "orphan completion returned a buffer to the waiter")
+    }
+}
+
+fn test_failed_submission() -> void {
+    let arena = ArenaMgr.create(65536)
+    defer arena.destroy()
+    let buffer = ArenaDmaBuffer.allocate(arena, 16) catch {
+        assert_msg(false, "could not allocate a DMA buffer")
+        return
+    }
+    let address = buffer.address()
+    let transfer = (move buffer).submit()
+    let completion = unsafe { kova_arena_dma_final_completion(transfer.operation_id()) }
+    let result = (move transfer).complete_failed(completion, IoErr.InvalidInput) catch move pending {
+        if let Some(move remaining) = final_buffer(move pending) { (move remaining).destroy() }
+        assert_msg(false, "failed submission rejected its own operation id")
+        return
+    }
+    match move result {
+        .Returned(.InvalidInput, move returned) => {
+            assert(returned.address() == address && returned.len() == 16)
+            (move returned).destroy()
+        },
+        .Returned(_, move returned) => { (move returned).destroy(); assert(false) },
+        .CanceledInFlight(_) => assert(false),
+    }
+}
+
+fn main() -> i64 {
+    test_late_dma(4096, IoErr.Canceled)
+    test_late_dma(131089, IoErr.TimedOut)
+    test_failed_submission()
+    println("C8 DMA cancel and timeout reclaim passed")
+    return 0
+}

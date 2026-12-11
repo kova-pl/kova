@@ -89,6 +89,18 @@ void keel_chunk_mgr_dispose(keel_chunk_mgr_t* mgr);
 keel_chunk_mgr_stats_t keel_chunk_mgr_stats(const keel_chunk_mgr_t* mgr);
 keel_managed_ref_t keel_chunk_mgr_alloc(keel_chunk_mgr_t* mgr, size_t size);
 
+/* Pin the chunk containing ptr for an external I/O operation. The caller
+ * keeps mgr live during admission and owns the submitted buffer range.
+ * Every successful pin must be matched by an unpin after final completion.
+ * Unpin can use the original handle after destroy or dispose. */
+bool kova_arena_dma_pin(keel_chunk_mgr_t* mgr, const void* ptr);
+bool kova_arena_dma_unpin(keel_chunk_mgr_t* mgr, const void* ptr);
+
+typedef struct { uint64_t operation; } kova_arena_dma_completion_t;
+/* OS adapter boundary. The adapter must have observed external access end
+ * for this operation, including failed submissions with no kernel owner. */
+kova_arena_dma_completion_t kova_arena_dma_final_completion(uint64_t operation);
+
 /* Drop idle cached 64 KiB chunks owned by this thread and the global pool.
  * Live arenas and checked-out chunks are untouched. */
 void keel_chunk_pool_reclaim_idle(void);
