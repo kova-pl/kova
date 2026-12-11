@@ -1,6 +1,7 @@
 #pragma once
 
 #include "keel/runtime/rt_conc.h"
+#include "keel/runtime/rt_mem.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -51,6 +52,9 @@ typedef enum {
 /* Only runtime-allocated buffers can be submitted. A data borrow ends at
  * submission or free. The state accessor is intended for diagnostics. */
 keel_iobuf_t* keel_iobuf_alloc(size_t size);
+/* The caller keeps the arena handle live during allocation. The buffer's
+ * pin keeps storage live through user ownership and kernel completion. */
+keel_iobuf_t* keel_iobuf_alloc_arena(keel_chunk_mgr_t* arena, size_t size);
 bool keel_iobuf_free(keel_iobuf_t* buf);
 void* keel_iobuf_data(keel_iobuf_t* buf);
 size_t keel_iobuf_size(const keel_iobuf_t* buf);
