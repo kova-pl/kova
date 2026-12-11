@@ -46,18 +46,12 @@ KEEL_SYNC_COFF_FALLBACK(keel_select_wait)
 KEEL_SYNC_COFF_FALLBACK(keel_semaphore_acquire_wait)
 KEEL_SYNC_COFF_FALLBACK(keel_semaphore_init)
 KEEL_SYNC_COFF_FALLBACK(keel_semaphore_release)
-KEEL_SYNC_COFF_FALLBACK(keel_sync_channel_apply)
-KEEL_SYNC_COFF_FALLBACK(keel_sync_channel_probe)
-KEEL_SYNC_COFF_FALLBACK(keel_sync_channel_pump)
-KEEL_SYNC_COFF_FALLBACK(keel_sync_channel_register)
 KEEL_SYNC_COFF_FALLBACK(keel_sync_flight_apply)
 KEEL_SYNC_COFF_FALLBACK(keel_sync_flight_publish)
 KEEL_SYNC_COFF_FALLBACK(keel_sync_once_elect)
 KEEL_SYNC_COFF_FALLBACK(keel_sync_once_map_enter)
 KEEL_SYNC_COFF_FALLBACK(keel_sync_once_map_leave)
 KEEL_SYNC_COFF_FALLBACK(keel_sync_once_publish)
-KEEL_SYNC_COFF_FALLBACK(keel_sync_ring_claim_direct)
-KEEL_SYNC_COFF_FALLBACK(keel_sync_shared_acquire)
 KEEL_SYNC_COFF_FALLBACK(keel_wait_queue_push)
 #undef KEEL_SYNC_COFF_FALLBACK
 #endif
@@ -105,19 +99,6 @@ typedef struct {
     size_t arm;
     keel_cancel_subscription_t subscription;
 } sync_cancellation_t;
-
-typedef struct {
-    bool send;
-    bool reserve;
-    int64_t value;
-    int64_t* out;
-    uint64_t wait_order;
-    /* On a fixed-VA stack a foreign waker must not write through a pointer
-     * that lives in the frozen slice. The value lands here and the resumed
-     * task copies it out. */
-    int64_t out_value;
-    int64_t* deferred_out;
-} channel_transfer_t;
 
 typedef struct sync_waiter sync_waiter_t;
 /* Test readiness and commit under the resource lock and the operation gate.
@@ -181,28 +162,10 @@ static sync_limits_t sync_limits(keel_cancel_state_t* cancel, int64_t deadline) 
     return limits;
 }
 
-extern keel_wait_outcome_t keel_sync_interrupted(const sync_limits_t*, size_t*);
-extern keel_wait_outcome_t keel_sync_try_commit(sync_waiter_t*, const sync_limits_t*, size_t*);
-extern void keel_sync_retire_waiter(sync_waiter_t*);
 extern void kova_sync_pump_unlock(sync_source_t*, const void*);
-extern keel_carrier_waker_t kova_sync_register_ready_locked(sync_waiter_t*, keel_carrier_wait_queue_t*);
 extern void kova_sync_unregister(sync_waiter_t*);
 
 _Static_assert(offsetof(keel_wait_op_t, user) == 96, "wait operation user layout");
-
-static keel_wait_outcome_t sync_probe(sync_waiter_t* waiter,
-                                     const sync_limits_t* limits, size_t* arm) {
-    sync_source_t* source = waiter->source;
-    keel_os_mutex_lock(source->gate);
-    keel_wait_outcome_t outcome = keel_sync_try_commit(waiter, limits, arm);
-    keel_os_mutex_unlock(source->gate);
-    return outcome;
-}
-
-static void sync_notify(keel_carrier_waker_t notification) {
-    keel_waker_wake(notification);
-    keel_waker_release(notification);
-}
 
 static void sync_waiter_init(sync_waiter_t* w, sync_source_t* source, const void* owner,
                              sync_apply_fn apply, void* data, size_t arm) {
@@ -229,7 +192,6 @@ static void sync_register(sync_waiter_t* waiter) {
 typedef struct {
     sync_waiter_t waiter;
     sync_request_t request;
-    channel_transfer_t transfer;
 } sync_frame_t;
 
 /* Channel waits extend the scheduler snapshot wait kinds with wire value 6. */
@@ -262,8 +224,7 @@ static keel_wait_outcome_t sync_run_wait(sync_waiter_t* waiter, sync_request_t* 
 
 static keel_wait_status_t sync_wait_blocking(sync_waiter_t* waiter, sync_limits_t limits,
                                              void (*register_waiter)(sync_waiter_t*),
-                                             bool data_on_stack,
-                                             const channel_transfer_t* transfer) {
+                                             bool data_on_stack) {
     bool may_freeze = keel_carrier_may_freeze();
     bool pin = may_freeze && (data_on_stack || limits.cancel || limits.count);
     if (!may_freeze || pin) {
@@ -290,14 +251,6 @@ static keel_wait_status_t sync_wait_blocking(sync_waiter_t* waiter, sync_limits_
     frame->waiter.flight_task = waiter->flight_task;
 #endif
     frame->waiter.wait_kind = waiter->wait_kind;
-    if (transfer) {
-        frame->transfer = *transfer;
-        if (transfer->out) {
-            frame->transfer.deferred_out = transfer->out;
-            frame->transfer.out = &frame->transfer.out_value;
-        }
-        frame->waiter.data = &frame->transfer;
-    }
     bool inline_op = false;
     frame->request = (sync_request_t){
         .op = keel_carrier_acquire_wait_op(&inline_op), .limits = limits,
@@ -307,9 +260,6 @@ static keel_wait_status_t sync_wait_blocking(sync_waiter_t* waiter, sync_limits_
         return KEEL_SYNC_WAIT_CLOSED;
     }
     keel_wait_outcome_t outcome = sync_run_wait(&frame->waiter, &frame->request, register_waiter);
-    if (outcome == KEEL_WAIT_COMPLETED && frame->transfer.deferred_out) {
-        *frame->transfer.deferred_out = frame->transfer.out_value;
-    }
     keel_carrier_release_wait_op(frame->request.op, inline_op);
     free(frame);
     return (keel_wait_status_t)outcome;
@@ -322,332 +272,7 @@ static keel_wait_status_t sync_wait(sync_source_t* source, const void* owner,
     sync_waiter_t waiter;
     sync_waiter_init(&waiter, source, owner, apply, data, KEEL_WAIT_NO_ARM);
     return sync_wait_blocking(&waiter, sync_limits(cancel, deadline), sync_register,
-                              data != NULL, NULL);
-}
-
-/* The fixed prefix is shared with runtime/sync/mpmc.kova on 64-bit native targets. */
-typedef struct {
-    _Alignas(64) atomic_size_t seq;
-    int64_t value;
-} keel_mpmc_slot_t;
-
-struct keel_mpmc_chan {
-    size_t capacity;
-    size_t ring_size;
-    size_t mask;
-    keel_mpmc_slot_t* slots;
-    bool permits;
-    size_t reserved;
-    keel_wait_op_t* reserved_receiver_op;
-    uint64_t wait_order;
-    _Alignas(64) atomic_size_t enqueue_pos;
-    _Alignas(64) atomic_size_t dequeue_pos;
-    _Alignas(64) _Atomic uint32_t closed;
-    _Alignas(64) atomic_size_t recv_waiters;
-    _Alignas(64) atomic_size_t send_waiters;
-    keel_carrier_wait_queue_t recv_queue;
-    keel_carrier_wait_queue_t send_queue;
-    sync_source_t source;
-    _Alignas(64) keel_mpmc_slot_t buffer[];
-};
-
-_Static_assert(sizeof(size_t) == 8 && sizeof(keel_mpmc_slot_t) == 64, "channel ring layout");
-_Static_assert(offsetof(keel_mpmc_chan_t, slots) == 24, "channel slots offset");
-_Static_assert(offsetof(keel_mpmc_chan_t, reserved_receiver_op) == 48, "channel permit offset");
-_Static_assert(offsetof(keel_mpmc_chan_t, permits) == 32, "channel permit flag offset");
-_Static_assert(offsetof(keel_mpmc_chan_t, enqueue_pos) == 64, "channel enqueue offset");
-_Static_assert(offsetof(keel_mpmc_chan_t, dequeue_pos) == 128, "channel dequeue offset");
-_Static_assert(offsetof(keel_mpmc_chan_t, closed) == 192, "channel close offset");
-
-extern int32_t keel_sync_channel_apply(keel_mpmc_chan_t* ch, bool send, bool reserve,
-                                        int64_t value, int64_t* out, keel_wait_op_t* receiver);
-
-_Static_assert(offsetof(keel_mpmc_chan_t, recv_waiters) == 256, "channel receiver hint offset");
-_Static_assert(offsetof(keel_mpmc_chan_t, send_waiters) == 320, "channel sender hint offset");
-_Static_assert(offsetof(keel_mpmc_chan_t, recv_queue) == 328, "channel receiver queue offset");
-_Static_assert(offsetof(keel_mpmc_chan_t, send_queue) == 352, "channel sender queue offset");
-_Static_assert(offsetof(keel_mpmc_chan_t, source.gate) ==
-               offsetof(keel_mpmc_chan_t, send_queue) + sizeof(keel_carrier_wait_queue_t), "channel gate layout");
-_Static_assert(offsetof(sync_waiter_t, owner) == 72 && offsetof(sync_waiter_t, data) == 88 &&
-               offsetof(sync_waiter_t, arm) == 96 &&
-               offsetof(sync_waiter_t, parked_counter) == 112, "channel waiter layout");
-_Static_assert(offsetof(keel_carrier_wait_node_t, owner_ctx) == 40, "carrier node layout");
-_Static_assert(offsetof(channel_transfer_t, wait_order) == 24, "channel transfer layout");
-_Static_assert(sizeof(keel_carrier_waker_t) == 16, "carrier wake layout");
-
-extern void keel_sync_channel_pump(keel_mpmc_chan_t* ch, keel_carrier_waker_t* notifications);
-extern int32_t keel_sync_channel_probe(sync_waiter_t* waiter, const sync_limits_t* limits,
-                                       size_t* arm, keel_wait_op_t* probe_op, keel_carrier_waker_t* wakes);
-extern void keel_sync_channel_register(sync_waiter_t* waiter, keel_carrier_waker_t* wakes);
-
-static void chan_pump_unlock(keel_mpmc_chan_t* ch) {
-    keel_carrier_waker_t notifications[16];
-    keel_sync_channel_pump(ch, notifications);
-}
-
-static keel_wait_outcome_t channel_apply(sync_waiter_t* waiter) {
-    keel_mpmc_chan_t* ch = (keel_mpmc_chan_t*)waiter->owner;
-    const channel_transfer_t* transfer = waiter->data;
-    keel_wait_op_t* receiver = transfer->reserve && ch->recv_queue.head ? ch->recv_queue.head->op : NULL;
-    return (keel_wait_outcome_t)keel_sync_channel_apply(
-        ch, transfer->send, transfer->reserve, transfer->value, transfer->out, receiver);
-}
-
-static void channel_retire(sync_waiter_t* waiter) {
-    keel_mpmc_chan_t* ch = (keel_mpmc_chan_t*)waiter->owner;
-    if (ch->reserved_receiver_op == waiter->node->op) ch->reserved_receiver_op = NULL;
-}
-
-void keel_sync_channel_pump_unlock(keel_mpmc_chan_t* ch) { chan_pump_unlock(ch); }
-
-static keel_wait_outcome_t channel_try_commit(sync_waiter_t* waiter, const sync_limits_t* limits,
-                                               size_t* arm, keel_wait_op_t* probe_op) {
-    keel_carrier_waker_t wakes[2];
-    return (keel_wait_outcome_t)keel_sync_channel_probe(waiter, limits, arm, probe_op, wakes);
-}
-
-static void channel_register(sync_waiter_t* waiter) {
-    keel_carrier_waker_t wakes[2];
-    keel_sync_channel_register(waiter, wakes);
-}
-
-static void channel_waiter(sync_waiter_t* waiter, keel_mpmc_chan_t* ch,
-                           channel_transfer_t* transfer, size_t arm) {
-    sync_waiter_init(waiter, &ch->source, ch, channel_apply, transfer, arm);
-    waiter->wait_kind = KEEL_OBS_WAIT_CHANNEL;
-    if (ch->permits && !ch->capacity) waiter->retire = channel_retire;
-}
-
-keel_wait_status_t keel_sync_channel_try(keel_mpmc_chan_t* ch, int64_t value, int64_t* out, bool send) {
-    channel_transfer_t transfer = {.send = send, .value = value, .out = out};
-    sync_waiter_t waiter;
-    channel_waiter(&waiter, ch, &transfer, KEEL_WAIT_NO_ARM);
-    size_t arm;
-    return (keel_wait_status_t)channel_try_commit(&waiter, NULL, &arm, NULL);
-}
-
-keel_wait_status_t keel_sync_channel_wait(keel_mpmc_chan_t* ch, int64_t value, int64_t* out,
-                                          bool send, bool reserve, keel_cancel_state_t* cancel,
-                                          int64_t deadline) {
-    if (keel_task_is_canceled()) return KEEL_SYNC_WAIT_CANCELED;
-    channel_transfer_t transfer = {.send = send, .reserve = reserve, .value = value, .out = out};
-    sync_waiter_t waiter;
-    channel_waiter(&waiter, ch, &transfer, KEEL_WAIT_NO_ARM);
-    sync_limits_t limits = sync_limits(cancel, deadline);
-    size_t arm;
-    keel_wait_outcome_t outcome = channel_try_commit(&waiter, &limits, &arm, NULL);
-    return outcome != KEEL_WAIT_PENDING ? (keel_wait_status_t)outcome
-         : sync_wait_blocking(&waiter, limits, channel_register, false, &transfer);
-}
-
-typedef struct {
-    sync_waiter_t waiter;
-    channel_transfer_t transfer;
-} mpmc_arm_t;
-
-static void mpmc_arm_retire(sync_waiter_t* waiter) {
-    channel_retire(waiter);
-    waiter->node->owner_ctx = NULL;
-    free((mpmc_arm_t*)waiter); /* waiter is the first member */
-}
-
-bool keel_sync_channel_arm(keel_mpmc_chan_t* ch, int64_t value, int64_t* out, bool send,
-                            keel_wait_op_t* op, keel_carrier_wait_node_t* node,
-                            keel_wait_status_t* out_status) {
-    channel_transfer_t transfer = {.send = send, .value = value, .out = out};
-    if (!ch || !op || !node) {
-        if (out_status) *out_status = KEEL_SYNC_WAIT_CLOSED;
-        return true;
-    }
-    sync_waiter_t probe;
-    channel_waiter(&probe, ch, &transfer, KEEL_WAIT_NO_ARM);
-    size_t arm;
-    keel_wait_outcome_t immediate = channel_try_commit(&probe, NULL, &arm, op);
-    if (immediate != KEEL_WAIT_PENDING) {
-        if (out_status) *out_status = (keel_wait_status_t)immediate;
-        return true;
-    }
-    mpmc_arm_t* armed = calloc(1, sizeof(*armed));
-    if (!armed) {
-        if (out_status) *out_status = KEEL_SYNC_WAIT_CLOSED;
-        return true;
-    }
-    armed->transfer = transfer;
-    channel_waiter(&armed->waiter, ch, &armed->transfer, KEEL_WAIT_NO_ARM);
-    armed->waiter.node = node;
-    armed->waiter.retire = mpmc_arm_retire;
-    node->prev = NULL;
-    node->next = NULL;
-    node->queue = NULL;
-    sync_waiter_bind_node(&armed->waiter, op);
-    if (out_status) *out_status = KEEL_WAIT_PENDING;
-    channel_register(&armed->waiter);
-    return false;
-}
-
-void keel_mpmc_chan_wait_op_cancel_recv(keel_mpmc_chan_t* ch, keel_wait_op_t* op,
-                                       keel_carrier_wait_node_t* node) {
-    if (!ch || !node) return;
-    keel_os_mutex_lock(ch->source.gate);
-    bool queued = node->queue == &ch->recv_queue || node->queue == &ch->send_queue;
-    if (queued) keel_sync_retire_waiter(node->owner_ctx);
-    keel_os_mutex_unlock(ch->source.gate);
-    if (queued && op) keel_wait_op_try_complete(op, KEEL_WAIT_CANCELED, KEEL_WAIT_NO_ARM, 0);
-}
-
-_Static_assert(offsetof(keel_wait_node_t, woken) == 32 &&
-               offsetof(keel_wait_node_t, next) == 40, "legacy wait node layout");
-
-/* Layout of the legacy channel records consumed by the Kova ABI. */
-_Static_assert(offsetof(keel_oneshot_i64_t, sent) == 8, "oneshot sent offset");
-_Static_assert(offsetof(keel_oneshot_i64_t, closed) == 9, "oneshot closed offset");
-_Static_assert(offsetof(keel_oneshot_i64_t, waiters) == 16, "oneshot queue offset");
-_Static_assert(offsetof(keel_watch_i64_t, waiters) == 16, "watch queue offset");
-_Static_assert(offsetof(keel_broadcast_i64_t, waiters) == 136, "broadcast queue offset");
-_Static_assert(offsetof(keel_semaphore_t, waiters) == 8, "semaphore queue offset");
-_Static_assert(sizeof(keel_upgradable_rwlock_t) == 8, "rwlock layout");
-
-static keel_wait_outcome_t completion_apply(sync_waiter_t* waiter) {
-    const keel_completion_t* completion = waiter->owner;
-    return completion->completed ? KEEL_WAIT_COMPLETED : KEEL_WAIT_PENDING;
-}
-
-typedef struct {
-    sync_waiter_t waiter;
-    channel_transfer_t transfer;
-    sync_cancellation_t cancellation;
-} select_registration_t;
-
-static bool select_waiter(sync_waiter_t* waiter, const keel_select_arm_t* arm, size_t index,
-                          channel_transfer_t* transfer) {
-    switch (arm->kind) {
-    case KEEL_SELECT_SEND:
-        *transfer = (channel_transfer_t){.send = true, .value = arm->as.send.value};
-        channel_waiter(waiter, arm->as.send.channel, transfer, index);
-        return true;
-    case KEEL_SELECT_RECV:
-        *transfer = (channel_transfer_t){.out = arm->as.recv.out};
-        channel_waiter(waiter, arm->as.recv.channel, transfer, index);
-        return true;
-    case KEEL_SELECT_COMPLETION:
-        sync_waiter_init(waiter, kova_sync_source_for(arm->as.completion), arm->as.completion,
-                         completion_apply, NULL, index);
-        return true;
-    default:
-        return false;
-    }
-}
-
-keel_wait_outcome_t keel_sync_select_probe(const keel_select_arm_t* arm, size_t index,
-                                        const sync_limits_t* limits, size_t* winner) {
-    channel_transfer_t transfer;
-    sync_waiter_t waiter;
-    if (select_waiter(&waiter, arm, index, &transfer)) {
-        return arm->kind == KEEL_SELECT_COMPLETION
-            ? sync_probe(&waiter, limits, winner)
-            : channel_try_commit(&waiter, limits, winner, NULL);
-    }
-    if (arm->kind == KEEL_SELECT_CANCEL || arm->kind == KEEL_SELECT_DEADLINE) return KEEL_WAIT_PENDING;
-    *winner = index;
-    return KEEL_WAIT_CLOSED;
-}
-
-/* The carrier keeps stack ownership of limits, the wait op, and the
- * registrations. Kova plans the selection before any arm is published. */
-typedef int32_t (*sync_select_plan_fn)(const keel_select_arm_t*, size_t, int64_t, int64_t,
-                                       sync_limits_t*, size_t*, bool);
-
-_Static_assert(sizeof(keel_select_arm_t) == 24 && offsetof(keel_select_arm_t, as) == 8, "select arm layout");
-_Static_assert(sizeof(sync_limits_t) == 64 && offsetof(sync_limits_t, arms) == 48, "select limits layout");
-_Static_assert(offsetof(keel_cancel_state_t, deadline_ns) == 8, "cancel deadline offset");
-
-uint64_t keel_sync_shield_deadline(void) { return keel_task_shield_state().deadline_ns; }
-
-keel_wait_status_t keel_sync_select_park(const keel_select_arm_t* arms, size_t count,
-                                        keel_cancel_state_t* cancel, int64_t deadline_ns, size_t* winner,
-                                        bool ordered, int64_t origin, sync_select_plan_fn plan) {
-    if (count > SIZE_MAX / sizeof(select_registration_t)) return KEEL_SYNC_WAIT_CLOSED;
-    size_t winning_arm = KEEL_WAIT_NO_ARM;
-    sync_limits_t limits = sync_limits(cancel, deadline_ns);
-    keel_wait_outcome_t outcome = (keel_wait_outcome_t)plan(arms, count, origin, deadline_ns,
-                                                          &limits, &winning_arm, ordered);
-    if (outcome != KEEL_WAIT_PENDING) {
-        if (winner) *winner = winning_arm;
-        return (keel_wait_status_t)outcome;
-    }
-
-    select_registration_t local[8];
-    select_registration_t* registrations = local;
-    if (count > sizeof(local) / sizeof(local[0])) {
-        registrations = malloc(count * sizeof(*registrations));
-        if (!registrations) return KEEL_SYNC_WAIT_CLOSED;
-    }
-    for (size_t i = 0; i < count; ++i) {
-        registrations[i].waiter.source = NULL;
-        registrations[i].cancellation.subscription = (keel_cancel_subscription_t){0};
-    }
-    /* Resource arms publish stack-resident registration pointers to foreign
-     * threads, so keep this task on its fixed-VA stack for the whole wait. */
-    bool pin = keel_carrier_may_freeze();
-    if (pin) keel_coro_pin_freeze();
-    keel_wait_op_t op;
-    sync_request_t request = {.limits = limits, .op = &op};
-    if (!keel_wait_op_init(request.op)) {
-        if (registrations != local) free(registrations);
-        if (pin) keel_coro_unpin_freeze();
-        return KEEL_SYNC_WAIT_CLOSED;
-    }
-    request.op->user = &request;
-    sync_cancellation_t whole_select;
-    sync_subscribe(&whole_select, &request, limits.cancel_arm, cancel);
-    if (limits.count) {
-        for (size_t i = 0; i < count; ++i) {
-            if (arms[i].kind == KEEL_SELECT_CANCEL && arms[i].as.cancel) {
-                sync_subscribe(&registrations[i].cancellation, &request, i, arms[i].as.cancel);
-            }
-        }
-    }
-
-    /* This also resolves an interrupted selection with no resource arms. */
-    outcome = keel_sync_interrupted(&limits, &winning_arm);
-    if (outcome != KEEL_WAIT_PENDING) {
-        keel_wait_op_try_complete(request.op, outcome, winning_arm, 0);
-    } else {
-        for (size_t i = 0; i < count; ++i) {
-            const keel_select_arm_t* arm = &arms[i];
-            select_registration_t* reg = &registrations[i];
-            if (!select_waiter(&reg->waiter, arm, i, &reg->transfer)) continue;
-            sync_waiter_bind_node(&reg->waiter, request.op);
-            if (arm->kind == KEEL_SELECT_COMPLETION) {
-                sync_source_t* source = reg->waiter.source;
-                keel_os_mutex_lock(source->gate);
-                keel_carrier_waker_t notification = kova_sync_register_ready_locked(&reg->waiter,
-                                                                              &source->queue);
-                keel_os_mutex_unlock(source->gate);
-                if (notification.target) sync_notify(notification);
-            } else {
-                channel_register(&reg->waiter);
-            }
-        }
-    }
-
-    outcome = keel_wait_op_park(request.op, limits.deadline);
-    for (size_t i = 0; i < count; ++i) {
-        if (registrations[i].waiter.source) kova_sync_unregister(&registrations[i].waiter);
-        sync_unsubscribe(&registrations[i].cancellation);
-    }
-    sync_unsubscribe(&whole_select);
-    if (winner) {
-        *winner = request.op->winning_arm;
-        if (*winner == KEEL_WAIT_NO_ARM) {
-            if (outcome == KEEL_WAIT_TIMED_OUT) *winner = limits.deadline_arm;
-            if (outcome == KEEL_WAIT_CANCELED) *winner = limits.cancel_arm;
-        }
-    }
-    keel_wait_op_destroy(request.op);
-    if (registrations != local) free(registrations);
-    if (pin) keel_coro_unpin_freeze();
-    return (keel_wait_status_t)outcome;
+                              data != NULL);
 }
 
 enum { SYNC_NATIVE_ONCE_LEADER = 7 };
@@ -933,7 +558,7 @@ void keel_sync_task_group_wait(task_group_t* group) {
     sync_waiter_t waiter;
     sync_waiter_init(&waiter, &group->drain, group, task_group_drained, NULL, KEEL_WAIT_NO_ARM);
     sync_limits_t limits = {.uninterruptible = true};
-    if (sync_wait_blocking(&waiter, limits, sync_register, false, NULL) != KEEL_WAIT_OK) abort();
+    if (sync_wait_blocking(&waiter, limits, sync_register, false) != KEEL_WAIT_OK) abort();
 }
 
 static keel_vscope_t* vscope_create(keel_ws_sched_t* ws, keel_local_sched_t* local,

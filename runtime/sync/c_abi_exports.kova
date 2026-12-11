@@ -11,8 +11,9 @@ import rt.sync.legacy_wait_queue.{KovaLegacyWaitQueue, kova_wait_queue_empty, ko
 import rt.sync.once.{once_elect, once_publish, flight_init, flight_apply, flight_publish,
                      once_map_enter, once_map_leave, once_map_destroy}
 import rt.sync.select.{select_wait}
-import rt.sync.mpmc_wait.{mpmc_pump, mpmc_notify, mpmc_probe, mpmc_register, mpmc_finish_permit}
-import rt.sync.mpmc.{mpmc_ring, mpmc_create, mpmc_close, mpmc_pop, mpmc_apply, mpmc_claim_direct}
+import rt.sync.mpmc_wait.{mpmc_notify, mpmc_finish_permit, mpmc_close, try_channel, wait_channel,
+                          arm_channel, cancel_channel}
+import rt.sync.mpmc.{mpmc_ring, mpmc_create, mpmc_pop}
 
 import rt.sync.resources.{Predicate, resource_lock, resource_publish, resource_publish_one,
                            resource_preceded, wait_native, wait_comutex, comutex_observe,
@@ -450,16 +451,6 @@ fn mpmc_create_with_permits_abi(capacity: usize) -> *mut void {
 @export("keel_mpmc_chan_close")
 fn mpmc_close_abi(ch: *mut void) { mpmc_close(builtin.addr(ch)) }
 
-@export("keel_sync_channel_apply")
-fn channel_apply_abi(ch: *mut void, send: bool, reserve: bool, value: i64, out: *mut i64, receiver: *mut void) -> i32 {
-    return mpmc_apply(builtin.addr(ch), send, reserve, value, builtin.addr(out), builtin.addr(receiver))
-}
-
-@export("keel_sync_ring_claim_direct")
-fn ring_claim_direct_abi(ch: *mut void, value: i64) -> i32 {
-    return mpmc_claim_direct(builtin.addr(ch), value)
-}
-
 @export("keel_select_wait")
 fn select_wait_abi(arms: *const void, count: usize, cancel: *mut void, deadline: i64, winner: *mut usize) -> i32 {
     return select_wait(builtin.addr(arms), count, cancel, deadline, builtin.addr(winner))
@@ -506,30 +497,8 @@ fn once_map_leave_abi(map: *mut void, entry: *mut void, success: bool, out: *mut
     once_map_leave(builtin.addr(map), builtin.addr(entry), success, out)
 }
 
-@export("keel_sync_channel_pump")
-fn channel_pump_abi(ch: *mut void, wakes: *mut void) { mpmc_pump(builtin.addr(ch), builtin.addr(wakes)) }
-
-@export("keel_sync_channel_probe")
-fn channel_probe_abi(waiter: *mut void, limits: *const void, winner: *mut usize,
-                     probe_op: *mut void, wakes: *mut void) -> i32 {
-    return mpmc_probe(builtin.addr(waiter), builtin.addr(limits), builtin.addr(winner),
-                      builtin.addr(probe_op), builtin.addr(wakes))
-}
-
-@export("keel_sync_channel_register")
-fn channel_register_abi(waiter: *mut void, wakes: *mut void) {
-    mpmc_register(builtin.addr(waiter), builtin.addr(wakes))
-}
-
-extern "C" fn keel_sync_channel_try(ch: *mut void, value: i64, out: usize, send: bool) -> i32
-extern "C" fn keel_sync_channel_wait(ch: *mut void, value: i64, out: usize, send: bool, reserve: bool,
-                                   cancel: *mut void, deadline: i64) -> i32
-extern "C" fn keel_sync_channel_arm(ch: *mut void, value: i64, out: usize, send: bool,
-                                  op: *mut void, node: *mut void, status: *mut i32) -> bool
-extern "C" fn keel_mpmc_chan_wait_op_cancel_recv(ch: *mut void, op: *mut void, node: *mut void)
-
 fn channel_try_status(ch: *mut void, value: i64, out: usize, send: bool, status: *mut i32) -> bool {
-    let outcome = unsafe { keel_sync_channel_try(ch, value, out, send) }
+    let outcome = unsafe { try_channel(builtin.addr(ch), value, out, send) }
     if builtin.addr(status) != 0 { unsafe { *status = outcome } }
     return outcome != PENDING
 }
@@ -546,7 +515,7 @@ fn channel_try_recv_status(ch: *mut void, out: *mut i64, status: *mut i32) -> bo
 
 @export("keel_mpmc_chan_try_send")
 fn channel_try_send(ch: *mut void, value: i64) -> bool {
-    return unsafe { keel_sync_channel_try(ch, value, 0, true) } == READY
+    return unsafe { try_channel(builtin.addr(ch), value, 0, true) } == READY
 }
 
 @export("keel_mpmc_chan_try_recv")
@@ -554,7 +523,7 @@ fn channel_try_recv(ch: *mut void, out: *mut i64) -> bool {
     let address = builtin.addr(ch)
     let ring = mpmc_ring(address)
     if ring.capacity == 0 || ring.permits {
-        return unsafe { keel_sync_channel_try(ch, 0, builtin.addr(out), false) } == READY
+        return unsafe { try_channel(builtin.addr(ch), 0, builtin.addr(out), false) } == READY
     }
     if !mpmc_pop(address, builtin.addr(out)) { return false }
     mpmc_notify(address, false)
@@ -564,7 +533,7 @@ fn channel_try_recv(ch: *mut void, out: *mut i64) -> bool {
 @export("keel_mpmc_chan_reserve_wait")
 fn channel_reserve_wait(ch: *mut void, cancel: *mut void, deadline: i64) -> i32 {
     if !mpmc_ring(builtin.addr(ch)).permits { return 6 }
-    return unsafe { keel_sync_channel_wait(ch, 0, 0, true, true, cancel, deadline) }
+    return unsafe { wait_channel(builtin.addr(ch), 0, 0, true, true, builtin.addr(cancel), deadline) }
 }
 
 @export("keel_mpmc_chan_finish_permit")
@@ -574,27 +543,27 @@ fn channel_finish_permit(ch: *mut void, send: bool, value: i64) {
 
 @export("keel_mpmc_chan_send_wait")
 fn channel_send_wait(ch: *mut void, value: i64, cancel: *mut void, deadline: i64) -> i32 {
-    return unsafe { keel_sync_channel_wait(ch, value, 0, true, false, cancel, deadline) }
+    return unsafe { wait_channel(builtin.addr(ch), value, 0, true, false, builtin.addr(cancel), deadline) }
 }
 
 @export("keel_mpmc_chan_recv_wait")
 fn channel_recv_wait(ch: *mut void, out: *mut i64, cancel: *mut void, deadline: i64) -> i32 {
-    return unsafe { keel_sync_channel_wait(ch, 0, builtin.addr(out), false, false, cancel, deadline) }
+    return unsafe { wait_channel(builtin.addr(ch), 0, builtin.addr(out), false, false, builtin.addr(cancel), deadline) }
 }
 
 @export("keel_mpmc_chan_wait_op_arm_recv")
 fn channel_arm_recv(ch: *mut void, op: *mut void, node: *mut void, out: *mut i64, status: *mut i32) -> bool {
-    return unsafe { keel_sync_channel_arm(ch, 0, builtin.addr(out), false, op, node, status) }
+    return unsafe { arm_channel(builtin.addr(ch), 0, builtin.addr(out), false, builtin.addr(op), builtin.addr(node), builtin.addr(status)) }
 }
 
 @export("keel_mpmc_chan_wait_op_arm_send")
 fn channel_arm_send(ch: *mut void, value: i64, op: *mut void, node: *mut void, status: *mut i32) -> bool {
-    return unsafe { keel_sync_channel_arm(ch, value, 0, true, op, node, status) }
+    return unsafe { arm_channel(builtin.addr(ch), value, 0, true, builtin.addr(op), builtin.addr(node), builtin.addr(status)) }
 }
 
 @export("keel_mpmc_chan_wait_op_cancel_send")
 fn channel_cancel_send(ch: *mut void, op: *mut void, node: *mut void) {
-    unsafe { keel_mpmc_chan_wait_op_cancel_recv(ch, op, node) }
+    unsafe { cancel_channel(builtin.addr(ch), builtin.addr(op), builtin.addr(node)) }
 }
 
 extern "C" fn keel_sync_vsupervisor_create(ws: usize, local: usize, limit: usize) -> *mut void
