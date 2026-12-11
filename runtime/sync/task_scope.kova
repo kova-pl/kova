@@ -2,12 +2,33 @@
 // callback execution and the cleanup frames required for C++ unwinding.
 package rt.sync.task_scope
 
-const GROUP_BYTES: usize = 7384
-const GROUP_COUNT: i64 = 7352
-const FIRST_TASK: usize = 184
-const TASK_BYTES: usize = 224
-const TASK_CANCEL: usize = 16
-const SCOPE_DEADLINE: i64 = 8
+import rt.sync.cancel_layout.{KovaCancelState, kova_cancel_deadline}
+
+const KOVA_SCOPE_MAX_TASKS: usize = 32
+
+@repr(.c)
+struct KovaScopedTaskHeader { entry: usize, arg: usize }
+
+@repr(.c)
+struct KovaScopedTask {
+    header: KovaScopedTaskHeader,
+    cancel: KovaCancelState,
+    status: i32,
+    result: i64,
+    finished: bool,
+}
+
+@repr(.c)
+struct KovaScopeStorage { root: KovaCancelState, tasks: [32]KovaScopedTask }
+
+@repr(.c)
+struct KovaScopeGroup {
+    storage: KovaScopeStorage,
+    count: usize,
+    first_error: i32,
+    error_count: usize,
+    fail_fast_triggered: bool,
+}
 
 extern "C" fn memset(address: usize, byte: i32, length: usize) -> usize
 extern "C" fn keel_cancel_init(cancel: usize, parent: usize, deadline: i64)
@@ -15,26 +36,26 @@ extern "C" fn keel_monotonic_now_ns() -> u64
 
 pub fn scope_init(group: usize, parent: usize, deadline: i64) {
     unsafe {
-        let _cleared = memset(group, 0, GROUP_BYTES)
+        let _cleared = memset(group, 0, sizeof[KovaScopeGroup]() as usize)
         keel_cancel_init(group, parent, deadline)
     }
 }
 
 pub fn scope_spawn(group: usize, entry: usize, arg: usize) -> i32 {
     if group == 0 { return -1 }
-    let address = builtin.lossy_to[i64](group)
     unsafe {
-        let count = ptr_load[usize](address + GROUP_COUNT, 0)
-        if count >= 32 { return -1 }
-        let deadline = ptr_load[i64](address + SCOPE_DEADLINE, 0)
+        let count_slot = ptr.from_addr[*mut usize](group + sizeof[KovaScopeStorage]() as usize)
+        let count = *count_slot
+        if count >= KOVA_SCOPE_MAX_TASKS { return -1 }
+        let deadline = kova_cancel_deadline(group)
         if deadline > 0 && keel_monotonic_now_ns() >= builtin.lossy_to[u64](deadline) { return -1 }
-        let task = group + FIRST_TASK + count * TASK_BYTES
-        let _cleared = memset(task, 0, TASK_BYTES)
-        let task_fields = builtin.lossy_to[i64](task)
-        ptr_store[usize](task_fields, 0, entry)
-        ptr_store[usize](task_fields, 1, arg)
-        keel_cancel_init(task + TASK_CANCEL, group, deadline)
-        ptr_store[usize](address + GROUP_COUNT, 0, count + 1)
+        let task_size = sizeof[KovaScopedTask]() as usize
+        let task = group + sizeof[KovaCancelState]() as usize + count * task_size
+        let _cleared = memset(task, 0, task_size)
+        let header = ptr.from_addr[*mut KovaScopedTaskHeader](task)
+        *header = KovaScopedTaskHeader { entry: entry, arg: arg }
+        keel_cancel_init(task + sizeof[KovaScopedTaskHeader]() as usize, group, deadline)
+        *count_slot = count + 1
         return builtin.lossy_to[i32](count)
     }
 }
