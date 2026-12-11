@@ -877,6 +877,9 @@ fn bmeta_comptime_signature(st: CompilerState, signature: i64, flags: i64, imple
 }
 
 fn bmeta_target_extension(st: CompilerState, owner: i64) -> String {
+    let scoped = bmeta_scoped_mut_package(st, owner)
+    let mut features = if scoped { "\"scoped_mut_callbacks_v2\"" } else { "" }
+    let mut layout = ""
     let mut ty = first_aggregate_type()
     while ty < first_aggregate_type() + ivec_len(aggregate_table(st)) {
         let entry = aggregate_entry(st, ty)
@@ -885,14 +888,64 @@ fn bmeta_target_extension(st: CompilerState, owner: i64) -> String {
             bmeta_is_export(st, owner, ivec_get(entry, 0), ivec_get(entry, 7)) &&
             bmeta_has_target_layout(st, entry) {
             configure_annotation_target(st)
-            return ",\"required_features\":[\"target_layout\"],\"target_layout\":{" +
+            if scoped { features = features + "," }
+            features = features + "\"target_layout\""
+            layout = ",\"target_layout\":{" +
                 "\"pointer_width\":" + svec_get(st.target_config, 2) +
                 ",\"target_arch\":" + bmeta_quote(svec_get(st.target_config, 1)) +
                 ",\"target_os\":" + bmeta_quote(svec_get(st.target_config, 0)) + "}"
+            break
         }
         ty += 1
     }
-    return ""
+    if features == "" { return "" }
+    return ",\"required_features\":[" + features + "]" + layout
+}
+
+fn bmeta_signature_has_scoped_mut(st: CompilerState, signature: i64) -> bool {
+    let types = ivec_get(signature, 0)
+    let starts = ivec_get(signature, 4)
+    let mut i = 0
+    while i < ivec_len(types) {
+        let (syntax, _) = scoped_mut_type_syntax(st, ivec_get(starts, i))
+        if syntax != 0 || scoped_mut_cb_mask(st, ivec_get(types, i)) != 0 { return true }
+        i += 1
+    }
+    return false
+}
+
+fn bmeta_scoped_mut_package(st: CompilerState, owner: i64) -> bool {
+    let mut i = 0
+    while i < ivec_len(st.declarations) {
+        let entry = ivec_get(st.declarations, i)
+        let id = ivec_get(entry, 0)
+        if bmeta_is_export(st, owner, ivec_get(st.fn_positions, id), ivec_get(st.fn_flags, id)) &&
+            bmeta_signature_has_scoped_mut(st, ivec_get(entry, 1)) { return true }
+        i += 1
+    }
+    i = 0
+    while i < ivec_len(st.fn_templates) {
+        let entry = ivec_get(st.fn_templates, i)
+        if bmeta_is_export(st, owner, ivec_get(entry, 0), ivec_get(entry, 6)) &&
+            bmeta_signature_has_scoped_mut(st, ivec_get(entry, 3)) { return true }
+        i += 1
+    }
+    let mut ty = first_aggregate_type()
+    while ty < first_aggregate_type() + ivec_len(aggregate_table(st)) {
+        if aggregate_kind(st, ty) == AGG_TRAIT {
+            let entry = aggregate_entry(st, ty)
+            if bmeta_is_export(st, owner, ivec_get(entry, 0), ivec_get(entry, 7)) {
+                let methods = ivec_get(entry, 3)
+                let mut method = 0
+                while method < ivec_len(methods) {
+                    if bmeta_signature_has_scoped_mut(st, ivec_get(methods, method)) { return true }
+                    method += 1
+                }
+            }
+        }
+        ty += 1
+    }
+    return false
 }
 
 // The JSON lexer preserves escape spellings for legacy metadata. Decode the
@@ -1009,7 +1062,8 @@ fn bmeta_valid_comptime_body(body: String) -> bool {
 
 fn bmeta_known_extension(feature: String) -> bool {
     return str_eq(feature, "annotations") || str_eq(feature, "comptime") || str_eq(feature, "target_layout") ||
-        str_eq(feature, "const_generics") || str_eq(feature, "dyn_trait") || feature == "qualified_imports"
+        str_eq(feature, "const_generics") || str_eq(feature, "dyn_trait") || feature == "qualified_imports" ||
+        feature == "scoped_mut_callbacks_v2"
 }
 
 fn bmeta_check_extensions(st: CompilerState, meta: CompilerState, requirements: i64, file: String) -> bool {
@@ -1097,6 +1151,9 @@ fn bmeta_validate_signature(meta: CompilerState, node: i64) -> bool {
     let params = bmeta_array(params_node)
     if params_node != 0 && ivec_get(params_node, 0) != 91 { return false }
     let count = ivec_len(params)
+    let scoped_node = bmeta_field(meta, node, "scoped_mut_cb_mask")
+    let scoped = bmeta_array(scoped_node)
+    if scoped_node != 0 && (ivec_get(scoped_node, 0) != TOK_LBRACKET || ivec_len(scoped) != count) { return false }
     let effects = bmeta_field(meta, node, "effect_mask")
     if effects != 0 {
         let mask = bmeta_number(meta, effects)
@@ -1106,7 +1163,21 @@ fn bmeta_validate_signature(meta: CompilerState, node: i64) -> bool {
     if ret != 0 && str_eq(bmeta_source_type(bmeta_decoded(meta, ret)), "") { return false }
     let mut i = 0
     while i < count {
-        if str_eq(bmeta_source_type(bmeta_decoded(meta, ivec_get(params, i))), "") { return false }
+        let ty = bmeta_source_type(bmeta_decoded(meta, ivec_get(params, i)))
+        if ty == "" { return false }
+        let mut mask = 0
+        if suspend_contains(ty, "fn(") && suspend_contains(ty, "mut ") {
+            let source = st_new(false)
+            lex_source(source, ty, "<metadata callback type>")
+            let (actual, _) = scoped_mut_type_syntax(source, 0)
+            mask = actual
+            if mask != 0 && !suspend_contains(ty, "@no_suspend ") { return false }
+        }
+        if scoped_node == 0 {
+            if mask != 0 { return false }
+        } else if bmeta_number(meta, ivec_get(scoped, i)) != mask {
+            return false
+        }
         i += 1
     }
     return bmeta_parameter_flags(meta, bmeta_field(meta, node, "param_mut"), count) &&
