@@ -74,6 +74,18 @@ fn right(depth: i64, input: String) -> String {
 fn main() -> i64 { let _ = left(1, "x"); return 0 }
 """
 
+PIR_ONLY_ALLOC_SOURCE = """package pir_only_alloc
+
+@no_alloc
+@no_suspend
+extern "C" fn malloc(size: i64) -> i64
+
+@no_alloc
+fn allocate() -> i64 { return unsafe { malloc(8) } }
+
+fn main() -> i64 { return allocate() }
+"""
+
 SCC_KIR = """KIR 2
 EXT heap void
 FN first i64 depth:i64
@@ -223,6 +235,7 @@ class PirSccAndTooling(CompilerTest):
         tail = "\n".join(log.read_text(errors="replace").splitlines()[-80:])
         self.assertNotEqual(run.returncode, 0, tail)
         self.assertIn(code, tail)
+        return tail
 
     def test_recursive_borrow_and_effect_contract_diagnostics(self):
         borrow = self.source("borrow.kova", BORROW_SOURCE)
@@ -233,6 +246,10 @@ class PirSccAndTooling(CompilerTest):
         self.command(self.compiler, "check", before, "--emit-sema-json")
         allocation = self.source("allocation.kova", ALLOC_SOURCE)
         self.check_failure(allocation, "E0219")
+
+    def test_plain_check_runs_pir_on_allocation_only_kir(self):
+        allocation = self.source("pir-allocation.kova", PIR_ONLY_ALLOC_SOURCE)
+        self.assertIn("effect contract violated in", self.check_failure(allocation, "E0219"))
 
     def test_effect_masks_and_publication_cover_the_entire_component(self):
         source = self.source("typed.kova", TYPED_SOURCE)
