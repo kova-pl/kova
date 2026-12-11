@@ -611,24 +611,29 @@ impl[K: HashKey, V] HashMap[K, V] {
     }
 
     /// Clean up live key-value pairs in iteration order and retain capacity.
-    /// The callback must leave the collection unchanged.
+    /// Reads through aliases see an empty map. The callback must not mutate
+    /// or destroy the map.
     pub fn clear_with(self, cleanup: fn(K, V) -> void) -> void {
         self.cleanup_entries(cleanup)
-        self.clear()
     }
 
     /// Run element cleanup before destroying backing storage.
-    /// The callback must leave the collection unchanged.
+    /// Reads through aliases see an empty map during cleanup. The callback
+    /// must not mutate or destroy the map.
     pub fn destroy_with(self, cleanup: fn(K, V) -> void) -> void {
         self.cleanup_entries(cleanup)
         self.destroy()
     }
 
     fn cleanup_entries(self, cleanup: fn(K, V) -> void) -> void {
-        let state = map_load_header(self.header.raw())
-        for index in 0..(state.length + state.holes) {
+        let current = map_load_header(self.header.raw())
+        let state = if current.holes > 0 { self.compact(current) } else { current }
+        // Clearing resets the logical length and bucket generation in place.
+        // The compacted entries still occupy the retained backing storage.
+        self.clear_buckets(state)
+        for index in 0..state.length {
             let entry = map_entry_at[K, V](state.entries, index)
-            if entry.alive { cleanup(entry.key, entry.value) }
+            cleanup(entry.key, entry.value)
         }
     }
 
@@ -859,17 +864,17 @@ impl[T: HashKey] HashSet[T] {
     }
 
     /// Clean up live elements in iteration order and retain capacity.
-    /// The callback must leave the set unchanged.
+    /// Reads through aliases see an empty set. The callback must not mutate
+    /// or destroy the set.
     pub fn clear_with(self, cleanup: fn(T) -> void) -> void {
-        for value in self { cleanup(value) }
-        self.clear()
+        self.map.clear_with(|value, _| { cleanup(value) })
     }
 
     /// Run element cleanup before destroying backing storage.
-    /// The callback must leave the set unchanged.
+    /// Reads through aliases see an empty set during cleanup. The callback
+    /// must not mutate or destroy the set.
     pub fn destroy_with(self, cleanup: fn(T) -> void) -> void {
-        self.clear_with(cleanup)
-        self.destroy()
+        self.map.destroy_with(|value, _| { cleanup(value) })
     }
 
     pub fn iter_len(self) -> i64 { return self.map.iter_len() }

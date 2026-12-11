@@ -175,6 +175,52 @@ fn check_collection_cleanup() -> void {
     assert_eq(seen[1], 3)
 }
 
+fn check_map_cleanup_alias(destroy: bool) -> void {
+    let map = HashMap[i64, Bytes].new()
+    for key in 1..5 {
+        let value = Bytes.owned_from_str(fmt_i64(key)) catch { assert(false); return }
+        let _ = map.insert(key, value)
+    }
+    let removed = map.remove(1) ?? { assert(false); return }
+    removed.destroy()
+
+    let alias = map
+    let seen = Vec[i64].new()
+    defer seen.destroy()
+    let lengths = Vec[i64].new()
+    defer lengths.destroy()
+    let cleanup = |key: i64, value: Bytes| {
+        lengths.push(alias.iter_len())
+        assert_eq(alias.len(), 0)
+        assert(match alias.get(key) { None => true, Some(_) => false })
+        assert_eq(value.to_str() catch { "" }, fmt_i64(key))
+        seen.push(key)
+        value.destroy()
+    }
+    if destroy {
+        map.destroy_with(cleanup)
+    } else {
+        map.clear_with(cleanup)
+        assert(map.is_empty())
+        let value = Bytes.owned_from_str("reused") catch { assert(false); return }
+        let _ = map.insert(4, value)
+        assert_eq(map.iter_len(), 1)
+        assert_eq(map.iter_get(0).key, 4)
+        map.destroy_with(|_, value| { value.destroy() })
+    }
+    assert_eq(seen.len(), 3)
+    for index in 0..3 {
+        assert_eq(seen[index], index + 2)
+        assert_eq(lengths[index], 0)
+    }
+}
+
+@test("HashMap cleanup detaches live entries before callbacks read an alias")
+fn check_map_cleanup_aliases() -> void {
+    check_map_cleanup_alias(false)
+    check_map_cleanup_alias(true)
+}
+
 @test("Canonical collection constructors and teardown")
 fn check_collection_constructors() -> void {
     let min = MinHeap[i64].new()
@@ -303,6 +349,7 @@ fn main() -> i64 {
     check_map_reserved()
     check_map_front_removals()
     check_collection_cleanup()
+    check_map_cleanup_aliases()
     check_collection_constructors()
     check_release_tokens()
     check_file_teardown()
