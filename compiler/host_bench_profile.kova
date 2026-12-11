@@ -1,0 +1,113 @@
+//! Symbol resolution for profile samples from the benchmark runtime.
+package kova_stage1
+
+import bmeta
+import build_options
+import host_debug_symbolize
+import host_frontend_cache_inputs
+import host_platform
+import host_platform_governance
+import host_test_runner
+import std.collections.{Vec}
+import std.path.components.{PathView}
+import std.text.{find_byte_offset, starts_with, strip_prefix}
+
+struct HcdProfileData {
+    sites: String = "[]",
+    maximum: u64 = 0,
+    available: bool = false,
+    reason: String = "",
+    dropped: u64 = 0,
+}
+
+fn hcd_profile_metric(metric: String) -> bool {
+    return metric == "cpu" || metric == "instructions" || metric == "cache-misses" || metric == "allocs"
+}
+
+fn hcd_profile_unit(metric: String) -> String {
+    if metric == "cpu" { return "thread_cpu_ns" }
+    if metric == "allocs" { return "native_allocation_calls" }
+    return metric
+}
+
+struct HcdProfileName { package_name: String, name: String, }
+
+fn hcd_demangle_profile(raw: String) -> HcdProfileName {
+    let symbol = strip_prefix(raw, "_") ?? raw
+    let unprefixed = strip_prefix(symbol, "keel_fn_") ?? strip_prefix(symbol, "kova_fn_") ?? symbol
+    let bare = strip_prefix(unprefixed, "$method.") ?? unprefixed
+    let fallback = HcdProfileName { package_name: "", name: bare }
+    let Some(encoded) = strip_prefix(bare, "$pkg.") else { return fallback }
+    let separator = find_byte_offset(encoded, "_", 0) ?? { return fallback }
+    let length = build_cli_uint(str_slice(encoded, 0, separator)) ?? { return fallback }
+    if length == 0 || length >= builtin.lossy_to[u64](encoded.len - separator - 1) { return fallback }
+    let end = separator + 1 + builtin.lossy_to[i64](length)
+    let name_separator = find_byte_offset(encoded, "_", end) ?? { return fallback }
+    return HcdProfileName {
+        package_name: str_slice(encoded, separator + 1, end),
+        name: str_slice(encoded, name_separator + 1, encoded.len),
+    }
+}
+
+fn hcd_profile_package(fixture: String, file: String) -> String {
+    let standalone = hps_regular(fixture)
+    let root = if standalone { host_path_dirname(fixture) } else { fixture }
+    let source = if hps_absolute_path(file) { file } else { host_path_join(root, file) }
+    let text = hfc_read_text(source, 2097152) catch {
+        if standalone && host_path_basename(file) == host_path_basename(fixture) {
+            hfc_read_text(fixture, 2097152) catch { "" }
+        } else { "" }
+    }
+    let package_name = host_test_package_name(text)
+    return if package_name == "" { "" } else { package_name + "::" }
+}
+
+fn hcd_resolve_profile(counters: String, program: String, fixture: String) -> HcdProfileData {
+    let text = hfc_read_text(counters, 65536) catch { return HcdProfileData { reason: "profile_data_missing" } }
+    let raw = build_json_raw(text, "profile")
+    let entries = hps_required_items(raw, "sites") catch { return HcdProfileData { reason: "profile_data_missing" } }
+    defer entries.destroy()
+    let sidecar = if host_os() == "macos" { hdd_dsym_file(program + ".dSYM", host_path_basename(program)) }
+        else { program + ".debug" }
+    let image = hdd_read_object(sidecar) catch { return HcdProfileData { reason: "symbol_file_missing" } }
+    defer hdd_destroy_object(image)
+    let reason = build_json_text(raw, "missing")
+    let mut report = HcdProfileData { reason: reason,
+        dropped: build_cli_uint(build_json_raw(raw, "dropped")) ?? { 0 }, available: reason == "",
+    }
+    let mut rows = ""
+    let mut id = 0
+    let chain = Vec[HddInlineFrame].new()
+    defer chain.destroy()
+    for entry in entries {
+        let address = build_cli_uint(build_json_raw(entry, "address")) ?? { report.dropped += 1; continue }
+        let cost = build_cli_uint(build_json_raw(entry, "cost")) ?? { report.dropped += 1; continue }
+        let calls = build_cli_uint(build_json_raw(entry, "calls")) ?? { report.dropped += 1; continue }
+        chain.clear()
+        hdd_symbolize(image, address, chain) catch { report.dropped += 1; continue }
+        let frame = chain.get(0) ?? { report.dropped += 1; continue }
+        if frame.function_name == "" || frame.file == "" || frame.line == 0 {
+            report.dropped += 1
+            continue
+        }
+        let file = PathView.posix(frame.file).normalize_lexical().as_str()
+        let name = hcd_demangle_profile(frame.function_name)
+        let package_name = if name.package_name != "" { name.package_name + "::" }
+            else { hcd_profile_package(fixture, file) }
+        let line = frame.line
+        let symbol = package_name + name.name + " (" + file + f":{line})"
+        if id > 0 { rows = rows + "," }
+        id += 1
+        rows = rows + f"{{\"site_id\":{id},\"cost\":{cost},\"calls\":{calls},\"line\":{line}," +
+            "\"symbol\":" + bmeta_quote(symbol) + ",\"file\":" + bmeta_quote(file) + ",\"call_path\":[]}"
+        if cost > report.maximum { report.maximum = cost }
+    }
+    report.sites = "[" + rows + "]"
+    return report
+}
+
+fn hcd_print_profile_sites(sites: String) {
+    let rows = hps_required_items("{\"sites\":" + sites + "}", "sites") catch { return }
+    defer rows.destroy()
+    for row in rows { println("  " + build_json_raw(row, "cost") + "  " + build_json_text(row, "symbol")) }
+}
