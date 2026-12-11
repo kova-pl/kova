@@ -114,6 +114,8 @@ static void test_module_builder(const char *directory)
     void *duplicate;
     char output[4096];
 
+    CHECK(keel_llvm_bridge_module_api(1) != NULL);
+    CHECK(keel_llvm_bridge_module_api(0) == NULL);
     STATUS(keel_llvm_bridge_cgu_finish_module(cgu, &error), KEEL_LLVM_BRIDGE_INVALID_STATE);
     STATUS(keel_llvm_bridge_cgu_begin_module(cgu, "builder.kova", &module, &error),
            KEEL_LLVM_BRIDGE_OK);

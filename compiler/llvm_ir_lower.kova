@@ -18,6 +18,7 @@ import llvm_lower_stmt
 import llvm_lower_func
 import llvm_lower_link
 import llvm_lower_cgu
+import llvm_lower_pir
 import std.fmt.{fmt_u64}
 import std.bytes.{Bytes}
 import std.collections.{Vec, HashMap}
@@ -430,9 +431,7 @@ fn lil_backend_build(backend: LilBackend, kir: String, output: String,
     }
     if object == options.split_dwarf_output { return lil_backend_status(1, "object and split DWARF outputs must be distinct") }
 
-    lil_emit_object(backend, cgu, options, object, storage, || {
-        return lil_prepare(backend, parsed, kir, lowering, kind == 2)
-    }) catch message {
+    lil_emit_backend_object(backend, cgu, parsed, kir, lowering, options, kind == 2, object, storage) catch message {
         return lil_backend_status(3, message)
     }
 
@@ -447,6 +446,20 @@ fn lil_backend_build(backend: LilBackend, kir: String, output: String,
         write(output) catch message { return lil_backend_status(4, message) }
     }
     return lil_backend_status(0, "")
+}
+
+fn lil_emit_backend_object(backend: LilBackend, cgu: LilCgu, parsed: LkpModule, kir: String,
+                           lowering: LilLowerOptions, options: LilBackendOptions, shared: bool,
+                           output: String, storage: Vec[Bytes]) -> Result[void, String] {
+    if try lil_try_load_pir_leaf(backend, cgu, parsed, lowering, shared, storage) {
+        let start = lil_now()
+        defer lil_tick(backend, 2, start)
+        try lil_cgu_optimize(cgu, options.opt_level, options.sanitizer)
+        return lil_emit_loaded_object(cgu, options, output, storage)
+    }
+    return lil_emit_object(backend, cgu, options, output, storage, || {
+        return lil_prepare(backend, parsed, kir, lowering, shared)
+    })
 }
 
 pub fn lil_backend_emit_native_object(backend: LilBackend, kir: String, output: String,
@@ -471,9 +484,9 @@ pub fn lil_backend_emit_native_object(backend: LilBackend, kir: String, output: 
     lil_one_cgu(backend)
     let mut lowering = lil_lower_options(options, cgu.target, false)
     lowering.tls_pic = cgu.target.kind == 1
-    lil_emit_object(backend, cgu, options, output, storage, || {
-        return lil_prepare(backend, parsed, kir, lowering, false)
-    }) catch message { return lil_backend_status(3, message) }
+    lil_emit_backend_object(backend, cgu, parsed, kir, lowering, options, false, output, storage) catch message {
+        return lil_backend_status(3, message)
+    }
     return lil_backend_status(0, "")
 }
 
@@ -596,10 +609,13 @@ pub fn lil_backend_inspect_kir_target(backend: LilBackend, kir: String, options:
             return Ok(result)
         }
         defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
-        let ll = try lil_prepare(backend, parsed, kir, lil_lower_options(options, cgu.target, true), options.inspect_shared)
+        let lowering = lil_lower_options(options, cgu.target, true)
+        let loaded = try lil_try_load_pir_leaf(backend, cgu, parsed, lowering, options.inspect_shared, storage)
+        let ll = if loaded { "" } else { try lil_prepare(backend, parsed, kir, lowering, options.inspect_shared) }
         let emit_start = lil_now()
         defer lil_tick(backend, 2, emit_start)
-        try lil_cgu_load(cgu, ll, options)
+        if loaded { try lil_cgu_optimize(cgu, options.opt_level, options.sanitizer) }
+        else { try lil_cgu_load(cgu, ll, options) }
         let scratch = unsafe { keel_make_temp_dir("keel-lil-inspect-") }
         if scratch == "" { return Err("cannot make LLVM inspection scratch directory") }
         let path = host_path_join(lil_normal_path(scratch), "module.ll")

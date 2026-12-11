@@ -192,6 +192,9 @@ keel_llvm_bridge_status keel_llvm_bridge_cgu_load_ir(
  */
 keel_llvm_bridge_status keel_llvm_bridge_cgu_begin_module(
     keel_llvm_bridge_cgu *cgu, const char *name, void **out_module, keel_llvm_bridge_error *error);
+/* Borrow the immutable, versioned LLVM C API dispatch table used by the
+ * compiler's module builder. An unsupported version returns NULL. */
+const void *keel_llvm_bridge_module_api(uint32_t version);
 keel_llvm_bridge_status keel_llvm_bridge_cgu_finish_module(
     keel_llvm_bridge_cgu *cgu, keel_llvm_bridge_error *error);
 /* Load bitcode with an empty triple and data layout into a native CGU.
@@ -344,6 +347,12 @@ static inline keel_llvm_bridge_status keel_llvm_bridge_cgu_finish_module(
 {
     (void)cgu;
     return keel_llvm_bridge_stub_error(error);
+}
+
+static inline const void *keel_llvm_bridge_module_api(uint32_t version)
+{
+    (void)version;
+    return NULL;
 }
 
 static inline keel_llvm_bridge_status keel_llvm_bridge_cgu_optimize(

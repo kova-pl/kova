@@ -1,0 +1,331 @@
+//! Direct LLVM module construction for scalar leaf bodies in the PIR producer profile.
+package kova_stage1
+
+import llvm_kir_parse
+import llvm_lower_cgu
+import runtime_abi
+import stage1.pir.lkp_from_pir.{lkp_from_pir, lkp_from_pir_destroy}
+import stage1.pir.lkp_to_pir.{lkp_to_pir}
+import stage1.pir.pir_model.{PirModule}
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.crypto.{blake3_hex}
+import std.text.{contains}
+
+type LlvmRef = *mut void
+
+extern "C" fn keel_llvm_bridge_cgu_begin_module(cgu: LlvmRef, name: *mut u8, out: *mut usize, error: *mut u8) -> i32
+extern "C" fn keel_llvm_bridge_cgu_finish_module(cgu: LlvmRef, error: *mut u8) -> i32
+// Matches ModuleApi in llvm_bridge.cpp.
+@repr(.c)
+struct LilLlvmApi {
+    module_context: extern "C" fn(LlvmRef) -> LlvmRef,
+    int_type: extern "C" fn(LlvmRef, u32) -> LlvmRef,
+    void_type: extern "C" fn(LlvmRef) -> LlvmRef,
+    pointer_type: extern "C" fn(LlvmRef, u32) -> LlvmRef,
+    function_type: extern "C" fn(LlvmRef, *mut LlvmRef, u32, i32) -> LlvmRef,
+    add_function: extern "C" fn(LlvmRef, *mut u8, LlvmRef) -> LlvmRef,
+    set_linkage: extern "C" fn(LlvmRef, u32) -> void,
+    set_visibility: extern "C" fn(LlvmRef, u32) -> void,
+    set_dll_storage: extern "C" fn(LlvmRef, u32) -> void,
+    create_builder: extern "C" fn(LlvmRef) -> LlvmRef,
+    dispose_builder: extern "C" fn(LlvmRef) -> void,
+    append_block: extern "C" fn(LlvmRef, LlvmRef, *mut u8) -> LlvmRef,
+    position_builder: extern "C" fn(LlvmRef, LlvmRef) -> void,
+    get_param: extern "C" fn(LlvmRef, u32) -> LlvmRef,
+    const_int: extern "C" fn(LlvmRef, u64, i32) -> LlvmRef,
+    build_and: extern "C" fn(LlvmRef, LlvmRef, LlvmRef, *mut u8) -> LlvmRef,
+    build_or: extern "C" fn(LlvmRef, LlvmRef, LlvmRef, *mut u8) -> LlvmRef,
+    build_xor: extern "C" fn(LlvmRef, LlvmRef, LlvmRef, *mut u8) -> LlvmRef,
+    build_ret: extern "C" fn(LlvmRef, LlvmRef) -> LlvmRef,
+    build_call: extern "C" fn(LlvmRef, LlvmRef, LlvmRef, *mut LlvmRef, u32, *mut u8) -> LlvmRef,
+    build_trunc: extern "C" fn(LlvmRef, LlvmRef, LlvmRef, *mut u8) -> LlvmRef,
+    enum_attr_kind: extern "C" fn(*mut u8, usize) -> u32,
+    enum_attr: extern "C" fn(LlvmRef, u32, u64) -> LlvmRef,
+    string_attr: extern "C" fn(LlvmRef, *mut u8, u32, *mut u8, u32) -> LlvmRef,
+    add_attr: extern "C" fn(LlvmRef, u32, LlvmRef) -> void,
+    metadata_string: extern "C" fn(LlvmRef, *mut u8, usize) -> LlvmRef,
+    add_module_flag: extern "C" fn(LlvmRef, u32, *mut u8, usize, LlvmRef) -> void,
+}
+
+extern "C" fn keel_llvm_bridge_module_api(version: u32) -> *const LilLlvmApi
+
+const LLVM_FUNCTION_ATTRIBUTE: u32 = 0xffffffff
+const LLVM_INTERNAL_LINKAGE: u32 = 8
+const LLVM_HIDDEN_VISIBILITY: u32 = 1
+const LLVM_DLL_EXPORT: u32 = 2
+const LLVM_MODULE_FLAG_ERROR: u32 = 0
+
+// The scalar C ABI is identical to the internal ABI for these two types on
+// all supported targets. Small integers require the general ABI classifier.
+fn lil_pir_word(abi: LkpModule, id: i64) -> bool {
+    if id < 0 { return false }
+    let kind = abi.types.index_get(id).kind
+    return kind == "i64" || kind == "u64"
+}
+
+fn lil_pir_leaf_result(module: LkpModule, body: i64) -> i64 {
+    let block = module.blocks.index_get(body)
+    if !block.cleanups.is_empty() { return -1 }
+    if block.instructions.is_empty() { return block.tail }
+    if block.instructions.len() != 1 || block.tail >= 0 { return -1 }
+    let node = module.instructions.index_get(block.instructions.index_get(0))
+    if (node.opcode != "RET" && node.opcode != "ret") || node.operands.len() != 1 { return -1 }
+    return node.operands.index_get(0).index
+}
+
+fn lil_pir_leaf_profile(module: LkpModule) -> bool {
+    if module.version != 2 || !module.globals.is_empty() { return false }
+    let mut definitions = 0
+    for function in module.functions {
+        // The frontend appends these declarations even when no body uses them.
+        let name = function.signature.name
+        if function.is_extern && !function.is_imported &&
+           (name == "keel_custom_mem_mgr_create" || name == "keel_custom_mem_mgr_destroy" ||
+            name == "keel_custom_mem_mgr_used" || name == "keel_err_mgr_push" ||
+            name == "keel_err_mgr_pop" || name == "keel_rt_trap_try_call") { continue }
+        if function.body < 0 || function.is_extern || function.borrow_mut_self ||
+           function.suspension == "may_suspend" || function.inline_mode != "" || function.temperature != "" {
+            return false
+        }
+        if !lil_pir_word(module, function.signature.result) { return false }
+        for parameter in function.signature.params {
+            if !lil_pir_word(module, parameter.type_id) { return false }
+        }
+        if lil_pir_leaf_result(module, function.body) < 0 { return false }
+        definitions += 1
+    }
+    for node in module.instructions {
+        if !node.cleanups.is_empty() { return false }
+        if node.opcode == "RET" || node.opcode == "ret" { continue }
+        if !lil_pir_word(module, node.type_id) { return false }
+        if node.opcode == "int" || node.opcode == "scalar" || node.opcode == "var" { continue }
+        if node.opcode == "bin" {
+            let operation = node.operands.index_get(0).text
+            if operation == "&" || operation == "|" || operation == "^" { continue }
+        }
+        return false
+    }
+    return definitions > 0
+}
+
+struct LilPirBuilder {
+    api: LilLlvmApi,
+    module: LlvmRef,
+    context: LlvmRef,
+    builder: LlvmRef,
+    word: LlvmRef,
+    empty: *mut u8,
+    entry: *mut u8,
+    nounwind: LlvmRef,
+}
+
+fn lil_pir_leaf_value(ir: LilPirBuilder, module: LkpModule, signature: LkpSignature,
+                      function: LlvmRef, index: i64) -> Result[LlvmRef, String] {
+    let node = module.instructions.index_get(index)
+    if node.opcode == "var" {
+        let name = node.operands.index_get(0).text
+        for i in 0..signature.params.len() {
+            if signature.params.index_get(i).name == name {
+                return Ok(unsafe { ir.api.get_param(function, builtin.lossy_to[u32](i)) })
+            }
+        }
+        return Err("PIR parameter reference has no ABI binding")
+    }
+    if node.opcode == "scalar" {
+        let bits = node.operands.index_get(0).integer_bits ?? { return Err("PIR scalar has no integer value") }
+        return Ok(unsafe { ir.api.const_int(ir.word, bits, 0) })
+    }
+    if node.opcode != "bin" { return Err("unsupported LLVM PIR leaf expression") }
+    let left = try lil_pir_leaf_value(ir, module, signature, function, node.operands.index_get(1).index)
+    let right = try lil_pir_leaf_value(ir, module, signature, function, node.operands.index_get(2).index)
+    let operation = node.operands.index_get(0).text
+    return Ok(unsafe {
+        if operation == "&" { ir.api.build_and(ir.builder, left, right, ir.empty) }
+        else if operation == "|" { ir.api.build_or(ir.builder, left, right, ir.empty) }
+        else { ir.api.build_xor(ir.builder, left, right, ir.empty) }
+    })
+}
+
+fn lil_pir_leaf_body(ir: LilPirBuilder, module: LkpModule, declaration: LkpFunc,
+                     value: LlvmRef) -> Result[void, String] {
+    unsafe {
+        let block = ir.api.append_block(ir.context, value, ir.entry)
+        ir.api.position_builder(ir.builder, block)
+    }
+    let result = try lil_pir_leaf_value(ir, module, declaration.signature, value,
+                                       lil_pir_leaf_result(module, declaration.body))
+    let _return = unsafe { ir.api.build_ret(ir.builder, result) }
+    return Ok(void)
+}
+
+fn lil_pir_refs(count: i64, get: fn(i64) -> LlvmRef) -> Result[Bytes, String] {
+    let refs = try lil_bytes(count * sizeof[usize]())
+    let address = lil_bytes_addr(refs)
+    unsafe {
+        for i in 0..count {
+            ptr_store[usize](address + i * sizeof[usize](), 0, builtin.addr(get(i)))
+        }
+    }
+    return Ok(refs)
+}
+
+fn lil_pir_signature(ir: LilPirBuilder, count: i64) -> Result[LlvmRef, String] {
+    let params = try lil_pir_refs(count, |_i: i64| { return ir.word })
+    defer params.destroy()
+    return Ok(unsafe { ir.api.function_type(ir.word, ptr.from_addr[*mut LlvmRef](builtin.addr(params.as_mut_ptr())),
+                                       builtin.lossy_to[u32](count), 0) })
+}
+
+fn lil_pir_add_function(ir: LilPirBuilder, signature: LlvmRef, name: String,
+                        storage: Vec[Bytes]) -> Result[LlvmRef, String] {
+    let symbol = try lil_cstring(name, storage, false)
+    return Ok(unsafe {
+        let function = ir.api.add_function(ir.module, symbol, signature)
+        ir.api.add_attr(function, LLVM_FUNCTION_ATTRIBUTE, ir.nounwind)
+        function
+    })
+}
+
+fn lil_pir_string_attribute(ir: LilPirBuilder, function: LlvmRef, key: String, value: String,
+                            storage: Vec[Bytes]) -> Result[void, String] {
+    let name = try lil_cstring(key, storage, false)
+    let text = try lil_cstring(value, storage, false)
+    unsafe {
+        let attr = ir.api.string_attr(ir.context, name, builtin.lossy_to[u32](str_len(key)),
+                                            text, builtin.lossy_to[u32](str_len(value)))
+        ir.api.add_attr(function, LLVM_FUNCTION_ATTRIBUTE, attr)
+    }
+    return Ok(void)
+}
+
+fn lil_pir_native_entry(ir: LilPirBuilder, implementation: LlvmRef, implementation_ty: LlvmRef,
+                        signed_result: bool, storage: Vec[Bytes]) -> Result[void, String] {
+    let i32_ty = unsafe { ir.api.int_type(ir.context, 32) }
+    let pointer = unsafe { ir.api.pointer_type(ir.context, 0) }
+    let void_ty = unsafe { ir.api.void_type(ir.context) }
+    let types = try lil_pir_refs(2, |i: i64| { return if i == 0 { i32_ty } else { pointer } })
+    defer types.destroy()
+    let c_main_ty = unsafe { ir.api.function_type(i32_ty, ptr.from_addr[*mut LlvmRef](builtin.addr(types.as_mut_ptr())), 2, 0) }
+    let set_args_ty = unsafe { ir.api.function_type(void_ty, ptr.from_addr[*mut LlvmRef](builtin.addr(types.as_mut_ptr())), 2, 0) }
+    let no_args = unsafe { ptr.from_addr[*mut LlvmRef](0) }
+    let void_call_ty = unsafe { ir.api.function_type(void_ty, no_args, 0, 0) }
+    let c_main = try lil_pir_add_function(ir, c_main_ty, "main", storage)
+    let set_args_name = try lil_cstring("keel_rt_set_args", storage, false)
+    let boot_name = try lil_cstring("keel_rt_domain_boot", storage, false)
+    let shutdown_name = try lil_cstring("keel_rt_domain_shutdown", storage, false)
+    let args = try lil_pir_refs(2, |i: i64| { return unsafe { ir.api.get_param(c_main, builtin.lossy_to[u32](i)) } })
+    defer args.destroy()
+    unsafe {
+        let set_args = ir.api.add_function(ir.module, set_args_name, set_args_ty)
+        let boot = ir.api.add_function(ir.module, boot_name, void_call_ty)
+        let shutdown = ir.api.add_function(ir.module, shutdown_name, void_call_ty)
+        ir.api.position_builder(ir.builder, ir.api.append_block(ir.context, c_main, ir.entry))
+        let _args = ir.api.build_call(ir.builder, set_args_ty, set_args,
+                                 ptr.from_addr[*mut LlvmRef](builtin.addr(args.as_mut_ptr())), 2, ir.empty)
+        let _boot = ir.api.build_call(ir.builder, void_call_ty, boot, no_args, 0, ir.empty)
+        let result = ir.api.build_call(ir.builder, implementation_ty, implementation, no_args, 0, ir.empty)
+        let _shutdown = ir.api.build_call(ir.builder, void_call_ty, shutdown, no_args, 0, ir.empty)
+        let status = if signed_result { ir.api.build_trunc(ir.builder, result, i32_ty, ir.empty) }
+                     else { ir.api.const_int(i32_ty, 0, 0) }
+        let _ret = ir.api.build_ret(ir.builder, status)
+    }
+    return Ok(void)
+}
+
+fn lil_pir_emit_functions(ir: LilPirBuilder, module: LkpModule, options: LilLowerOptions,
+                          storage: Vec[Bytes]) -> Result[void, String] {
+    for declaration in module.functions {
+        if declaration.is_extern { continue }
+        let signature = try lil_pir_signature(ir, declaration.signature.params.len())
+        let implementation = try lil_pir_add_function(ir, signature, "keel_fn_" + declaration.signature.name, storage)
+        if options.export_only || options.freestanding_archive != "" ||
+           (options.coff_executable && declaration.signature.name != "main" && declaration.export_symbol == "") {
+            unsafe { ir.api.set_linkage(implementation, LLVM_INTERNAL_LINKAGE) }
+        }
+        if declaration.suspension == "no_suspend" {
+            try lil_pir_string_attribute(ir, implementation, "keel.no_suspend", "", storage)
+        }
+        try lil_pir_leaf_body(ir, module, declaration, implementation)
+        if options.entry && declaration.signature.name == "main" {
+            if !declaration.signature.params.is_empty() {
+                return Err("main requires a local definition without parameters")
+            }
+            let signed_result = module.types.index_get(declaration.signature.result).kind == "i64"
+            try lil_pir_native_entry(ir, implementation, signature, signed_result, storage)
+        }
+        if declaration.export_symbol != "" {
+            let exported = try lil_pir_add_function(ir, signature, declaration.export_symbol, storage)
+            if options.freestanding_archive == "standalone" {
+                unsafe { ir.api.set_visibility(exported, LLVM_HIDDEN_VISIBILITY) }
+            }
+            if !options.export_only && contains(options.target.triple, "windows") {
+                unsafe { ir.api.set_dll_storage(exported, LLVM_DLL_EXPORT) }
+            }
+            if options.target.kind != 1 && options.freestanding_archive == "" {
+                try lil_pir_string_attribute(ir, exported, "wasm-export-name", declaration.export_symbol, storage)
+            }
+            try lil_pir_leaf_body(ir, module, declaration, exported)
+        }
+    }
+    return Ok(void)
+}
+
+fn lil_pir_populate_module(cgu: LilCgu, module: LkpModule, options: LilLowerOptions,
+                           storage: Vec[Bytes]) -> Result[void, String] {
+    let name = try lil_cstring("<llvm bridge>", storage, false)
+    let entry = try lil_cstring("entry", storage, false)
+    let empty = try lil_cstring("", storage, false)
+    let nounwind = try lil_cstring("nounwind", storage, false)
+    let flag_key = try lil_cstring("keel.abi.fingerprint", storage, false)
+    let fingerprint = blake3_hex("stage1-llvm-v1\n" + cgu.target.triple + "\n" + cgu.target.data_layout)
+    let flag_value = try lil_cstring(fingerprint, storage, false)
+    let out = try lil_bytes(sizeof[usize]())
+    defer out.destroy()
+    let status = unsafe {
+        keel_llvm_bridge_cgu_begin_module(cgu.handle, name, ptr.from_addr[*mut usize](builtin.addr(out.as_mut_ptr())),
+                                         cgu.error.as_mut_ptr())
+    }
+    try lil_bridge_check(status, cgu.error, "LLVM module construction failed")
+    let llvm = unsafe { ptr.from_addr[LlvmRef](ptr_load[usize](lil_bytes_addr(out), 0)) }
+    let api_ptr = unsafe { keel_llvm_bridge_module_api(1) }
+    let api_addr = builtin.lossy_to[i64](unsafe { builtin.addr(api_ptr) })
+    if api_addr == 0 { return Err("LLVM module builder ABI unavailable") }
+    let api = unsafe { ptr_load[LilLlvmApi](api_addr, 0) }
+    let ir = unsafe {
+        let ctx = api.module_context(llvm)
+        let kind = api.enum_attr_kind(nounwind, 8)
+        let value = api.metadata_string(ctx, flag_value, builtin.lossy_to[usize](str_len(fingerprint)))
+        api.add_module_flag(llvm, LLVM_MODULE_FLAG_ERROR, flag_key, 20, value)
+        LilPirBuilder { api: api, module: llvm, context: ctx, builder: api.create_builder(ctx),
+                        word: api.int_type(ctx, 64), empty: empty, entry: entry,
+                        nounwind: api.enum_attr(ctx, kind, 0) }
+    }
+    defer { unsafe { ir.api.dispose_builder(ir.builder) } }
+    return lil_pir_emit_functions(ir, module, options, storage)
+}
+
+fn lil_load_pir_leaf(cgu: LilCgu, abi: LkpModule, pir: PirModule, options: LilLowerOptions,
+                     storage: Vec[Bytes]) -> Result[void, String] {
+    let projected = try lkp_from_pir(abi, pir.read_pools())
+    defer lkp_from_pir_destroy(projected)
+    try lil_pir_populate_module(cgu, projected, options, storage)
+    let status = unsafe { keel_llvm_bridge_cgu_finish_module(cgu.handle, cgu.error.as_mut_ptr()) }
+    return lil_bridge_check(status, cgu.error, "LLVM module verification failed")
+}
+
+fn lil_try_load_pir_leaf(backend: LilBackend, cgu: LilCgu, parsed: LkpModule, options: LilLowerOptions,
+                         shared: bool, storage: Vec[Bytes]) -> Result[bool, String] {
+    if shared || (options.entry && options.target.kind != 1) ||
+       options.line_tables || options.size_level < 2 || options.size_level > 3 ||
+       backend.hooks.transform.is_some() || !lil_pir_leaf_profile(parsed) { return Ok(false) }
+    let start = lil_now()
+    defer lil_tick(backend, 1, start)
+    let pir = lkp_to_pir(parsed, "module.kova") catch { return Err("cannot publish scalar PIR for LLVM") }
+    defer pir.destroy()
+    try lil_load_pir_leaf(cgu, parsed, pir, options, storage)
+    if unsafe { keel_env_get("KOVA_LLVM_IR_TRACE") } == "1" {
+        unsafe { keel_eprintln("kova llvm input: pir-module") }
+    }
+    return Ok(true)
+}

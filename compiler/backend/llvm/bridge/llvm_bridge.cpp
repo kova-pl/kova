@@ -2,6 +2,7 @@
 #include <hotpatch_reloc_core.h>
 
 #include <lld/Common/Driver.h>
+#include <llvm-c/Core.h>
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/SmallString.h>
 #include <llvm/ADT/SmallVector.h>
@@ -120,6 +121,38 @@ namespace {
 using Status = keel_llvm_bridge_status;
 using Error = keel_llvm_bridge_error;
 using State = keel_llvm_bridge_cgu::State;
+
+// Keep this table in the same order as LilLlvmApi. It is append-only within v1.
+struct ModuleApi {
+    decltype(&LLVMGetModuleContext) module_context = &LLVMGetModuleContext;
+    decltype(&LLVMIntTypeInContext) int_type = &LLVMIntTypeInContext;
+    decltype(&LLVMVoidTypeInContext) void_type = &LLVMVoidTypeInContext;
+    decltype(&LLVMPointerTypeInContext) pointer_type = &LLVMPointerTypeInContext;
+    decltype(&LLVMFunctionType) function_type = &LLVMFunctionType;
+    decltype(&LLVMAddFunction) add_function = &LLVMAddFunction;
+    decltype(&LLVMSetLinkage) set_linkage = &LLVMSetLinkage;
+    decltype(&LLVMSetVisibility) set_visibility = &LLVMSetVisibility;
+    decltype(&LLVMSetDLLStorageClass) set_dll_storage = &LLVMSetDLLStorageClass;
+    decltype(&LLVMCreateBuilderInContext) create_builder = &LLVMCreateBuilderInContext;
+    decltype(&LLVMDisposeBuilder) dispose_builder = &LLVMDisposeBuilder;
+    decltype(&LLVMAppendBasicBlockInContext) append_block = &LLVMAppendBasicBlockInContext;
+    decltype(&LLVMPositionBuilderAtEnd) position_builder = &LLVMPositionBuilderAtEnd;
+    decltype(&LLVMGetParam) get_param = &LLVMGetParam;
+    decltype(&LLVMConstInt) const_int = &LLVMConstInt;
+    decltype(&LLVMBuildAnd) build_and = &LLVMBuildAnd;
+    decltype(&LLVMBuildOr) build_or = &LLVMBuildOr;
+    decltype(&LLVMBuildXor) build_xor = &LLVMBuildXor;
+    decltype(&LLVMBuildRet) build_ret = &LLVMBuildRet;
+    decltype(&LLVMBuildCall2) build_call = &LLVMBuildCall2;
+    decltype(&LLVMBuildTrunc) build_trunc = &LLVMBuildTrunc;
+    decltype(&LLVMGetEnumAttributeKindForName) enum_attr_kind = &LLVMGetEnumAttributeKindForName;
+    decltype(&LLVMCreateEnumAttribute) enum_attr = &LLVMCreateEnumAttribute;
+    decltype(&LLVMCreateStringAttribute) string_attr = &LLVMCreateStringAttribute;
+    decltype(&LLVMAddAttributeAtIndex) add_attr = &LLVMAddAttributeAtIndex;
+    decltype(&LLVMMDStringInContext2) metadata_string = &LLVMMDStringInContext2;
+    decltype(&LLVMAddModuleFlag) add_module_flag = &LLVMAddModuleFlag;
+};
+constexpr ModuleApi module_api{};
 
 constexpr int worker_status_base = 64;
 constexpr char worker_command[] = "__internal_llvm_worker";
@@ -805,6 +838,10 @@ Status emit_module(const keel_llvm_bridge_cgu* cgu, const char* path, Write writ
 } // namespace
 
 extern "C" {
+
+const void* keel_llvm_bridge_module_api(uint32_t version) {
+    return version == 1 ? &module_api : nullptr;
+}
 
 Status keel_llvm_bridge_cgu_create(const keel_llvm_bridge_cgu_options* options,
                                    keel_llvm_bridge_cgu** out_cgu, Error* error) {
