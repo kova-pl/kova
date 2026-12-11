@@ -64,3 +64,22 @@ def test_optimized_front_removals(tmp_path):
     output = kova.run("run", source, "--opt=3").stdout.decode()
     elapsed = next(line for line in output.splitlines() if line.startswith("front_remove_ns="))
     assert 0 <= int(elapsed.split("=", 1)[1]) < 10_000_000, output
+
+
+@pytest.mark.parametrize("entry", ["decode", "from_string"])
+def test_json_cursor_rejects_suspending_reader(tmp_path, entry):
+    kova = Compiler(Path(os.environ["KOVA_BIN"]).resolve(), tmp_path)
+    source = kova.source("cursor_callback.keel", f"""
+import std.json
+extern "C" fn keel_coro_yield()
+fn read(cursor: JsonCursor) -> Result[i64, JsonDecodeErr] {{
+    unsafe {{ keel_coro_yield() }}
+    return cursor.read_i64()
+}}
+fn main() -> i64 {{
+    let value = {entry}[i64]("42", read) catch {{ return 1 }}
+    return value - 42
+}}
+""")
+    errors = kova.diagnostics(source)
+    assert [error["code"] for error in errors] == ["E0729"], errors
