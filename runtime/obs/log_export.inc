@@ -87,15 +87,35 @@ static void log_write_record(const keel_obs_log_record_t* record) {
     out = log_format_text(out, &record->message);
     memcpy(out, ",\"fields\":{", 11);
     out += 11;
-    for (unsigned i = 0; i < record->field_count && i < 8; ++i) {
+    bool has_trace_id = false, has_span_id = false;
+    unsigned i = 0;
+    for (; i < record->field_count && i < 8; ++i) {
         const keel_obs_log_field_t* field = &record->fields[i];
         if (i) *out++ = ',';
         if (field->key_id) out += sprintf(out, "\"%" PRIu32 "\"", field->key_id);
-        else out = log_format_text(out, &field->key);
+        else {
+            out = log_format_text(out, &field->key);
+            if (!field->key.truncated) {
+                has_trace_id |= field->key.len == sizeof("trace_id") - 1u &&
+                    memcmp(field->key.bytes, "trace_id", sizeof("trace_id") - 1u) == 0;
+                has_span_id |= field->key.len == sizeof("span_id") - 1u &&
+                    memcmp(field->key.bytes, "span_id", sizeof("span_id") - 1u) == 0;
+            }
+        }
         *out++ = ':';
         if (field->kind == 1) out += sprintf(out, "%" PRId64, field->number);
         else if (field->kind == 2) out += sprintf(out, "%s", field->number ? "true" : "false");
         else out = log_format_text(out, &field->text);
+    }
+    const keel_obs_log_anchor_t* anchor = &record->anchor;
+    if (!has_trace_id && (anchor->trace_id_hi || anchor->trace_id_lo)) {
+        if (i++) *out++ = ',';
+        out += sprintf(out, "\"trace_id\":\"%016" PRIx64 "%016" PRIx64 "\"",
+                       anchor->trace_id_hi, anchor->trace_id_lo);
+    }
+    if (!has_span_id && anchor->span_id) {
+        if (i) *out++ = ',';
+        out += sprintf(out, "\"span_id\":\"%016" PRIx64 "\"", anchor->span_id);
     }
     memcpy(out, "}}\n", 3);
     out += 3;

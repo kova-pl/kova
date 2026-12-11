@@ -159,7 +159,7 @@ bool keel_obs_pal_initialize(keel_obs_stub_t *stub) {
     if (stub->rings == MAP_FAILED) return false;
     stub->listener = -1;
     stub->peer_uid = stub->config.peer_uid_configured ? (uid_t)stub->config.peer_uid : geteuid();
-#if defined(__linux__)
+#if defined(__linux__) && !defined(KEEL_WASM_MINIMAL)
     keel_obs_flight_start();
 #endif
 #else
@@ -580,11 +580,14 @@ int keel_obs_serve_once(keel_obs_stub_t *stub) {
 #include "obs_windows/transport.inc"
 #endif
 
-#if defined(__linux__)
+#if defined(__linux__) && !defined(KEEL_WASM_MINIMAL)
 #pragma weak keel_obs_resolve_xdg_runtime_dir
 #pragma weak keel_obs_populate_boot_contract_v1
 #pragma weak keel_obs_shm_oob_open
 #pragma weak keel_obs_flight_start
+#pragma weak keel_obs_flight_lock_wait
+#pragma weak keel_obs_flight_lock_tracking
+#pragma weak keel_obs_flight_comutex
 #pragma weak keel_obs_flight_attach
 #pragma weak keel_obs_flight_detach
 #pragma weak keel_obs_shm_oob_publish_event

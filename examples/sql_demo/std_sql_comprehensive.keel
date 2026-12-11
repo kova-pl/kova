@@ -1,12 +1,13 @@
 //! Embedded SQL dialect, statement lifecycle, journal recovery, and native concurrency.
 
-package std.sql
+package sql_demo.sql
 
 import std.bytes.{Bytes}
+import std.collections.{Vec}
 import std.encoding.{hex_decode}
 import std.fs.{OsFs}
 import std.mem.{ArenaMgr, __alloc_state, __free_state}
-import std.sql
+import sql
 import std.sync.{Completion, Semaphore}
 import std.text.{contains}
 
@@ -27,13 +28,18 @@ fn error_message[T](move result: Result[T, SqlRuntimeErr]) -> String {
 
 fn assert_rows(move rows: SqlStmt, expected: []i64) -> Result[void, SqlRuntimeErr] {
     defer rows.finalize()
+    let mut values = Vec[i64].new()
+    defer values.destroy()
+    for value in expected {
+        values.push(value)
+    }
     let mut index = 0
     while try rows.step() {
-        require(index < expected.len)
-        assert_eq(try rows.col_i64(0), expected[index])
+        require(index < values.len())
+        assert_eq(try rows.col_i64(0), values.index_get(index))
         index += 1
     }
-    assert_eq(index, expected.len)
+    assert_eq(index, values.len())
     return Ok(void)
 }
 
@@ -138,7 +144,7 @@ fn rejected_queries() -> Result[void, SqlRuntimeErr] {
     let db = try SqlDb.open_memory()
     defer db.close()
     assert_eq(try db.exec("CREATE TABLE t (n INT, s TEXT, b BOOL)"), 0)
-    let invalid_syntax = [
+    let invalid_syntax: [13]String = [
         "", "SELECT n FROM t; DELETE FROM t", "CREATE TABLE t (a INT, A TEXT)",
         "CREATE TABLE t ()", "SELECT n FROM t WHERE n = $0", "SELECT n FROM t LIMIT -1",
         "SELECT n FROM t WHERE n = 9223372036854775808",
@@ -146,15 +152,15 @@ fn rejected_queries() -> Result[void, SqlRuntimeErr] {
         "INSERT INTO t (n, s) VALUES (1)", "INSERT INTO t (n) VALUES (1, 'too many')",
         "DELETE FROM t WHERE n == 5", "INSERT INTO t (n) VALUES (5x)",
     ]
-    for sql in invalid_syntax { error_message(db.prepare(sql)) }
+    for i in 0..invalid_syntax.len { error_message(db.prepare(invalid_syntax[i])) }
     assert_eq(try db.exec("INSERT INTO t VALUES (1, '', TRUE)"), 1)
-    let invalid_exec = [
+    let invalid_exec: [9]String = [
         "INSERT INTO t VALUES (1)", "INSERT INTO t (n, n) VALUES (1, 2)", "INSERT INTO t (n) VALUES ('one')",
         "UPDATE t SET n = 0, b = 'wrong type'", "UPDATE t SET n = 2, n = 3",
         "DELETE FROM t WHERE nonexistent = 0", "SELECT n FROM t ORDER BY nonexistent LIMIT 0",
         "SELECT nonexistent FROM t", "SELECT n FROM nonexistent",
     ]
-    for sql in invalid_exec { error_message(db.exec(sql)) }
+    for i in 0..invalid_exec.len { error_message(db.exec(invalid_exec[i])) }
     assert_eq(try read_int(try db.prepare("SELECT n FROM t")), 1)
 
     let wrong = try db.prepare("UPDATE t SET s = $1")
@@ -337,7 +343,9 @@ fn wal_recovery(fs: OsFs, directory: String) -> Result[void, SqlRuntimeErr] {
     defer complete.destroy()
     let frame_size = committed_size - previous_size
     assert_eq(complete.len(), committed_size)
-    for n in [1, 15, 16, frame_size / 2, frame_size - 1] {
+    let torn_lengths: [5]i64 = [1, 15, 16, frame_size / 2, frame_size - 1]
+    for i in 0..torn_lengths.len {
+        let n = torn_lengths[i]
         let prefix = complete.slice(0, previous_size + n) catch { return Err(wal_io_error()) }
         write_wal(fs, torn, prefix)
         prefix.destroy()
@@ -360,7 +368,9 @@ fn wal_recovery(fs: OsFs, directory: String) -> Result[void, SqlRuntimeErr] {
 
     // Damage the header and then the footer independently. Neither should
     // be recovered as a torn write or cause changes to the file.
-    for offset in [previous_size + 12, committed_size - 8] {
+    let damage_offsets: [2]i64 = [previous_size + 12, committed_size - 8]
+    for i in 0..damage_offsets.len {
+        let offset = damage_offsets[i]
         let Some(original) = complete.at(offset) else { require(false); return Ok(void) }
         complete.set(offset, original ^ 1) catch { require(false) }
         write_wal(fs, corrupt, complete)
@@ -598,7 +608,7 @@ fn main() -> i64 {
 }
 
 // BEGIN compile-fail missing-text E0202
-//| import std.sql
+//| import sql
 //| fn reject(move stmt: SqlStmt) -> void {
 //|     defer stmt.finalize()
 //|     stmt.bind_text(1, None) catch {}
@@ -606,7 +616,7 @@ fn main() -> i64 {
 // END compile-fail
 
 // BEGIN compile-fail finalized-statement E0208
-//| import std.sql
+//| import sql
 //| fn reject(move stmt: SqlStmt) -> void {
 //|     stmt.finalize()
 //|     stmt.finalize()
@@ -616,7 +626,7 @@ fn main() -> i64 {
 // END compile-fail
 
 // BEGIN compile-fail closed-database E0208
-//| import std.sql
+//| import sql
 //| fn reject(move db: SqlDb) -> void {
 //|     db.close()
 //|     db.begin() catch {}

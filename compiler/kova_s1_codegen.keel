@@ -13,7 +13,7 @@ import host_obs_cli
 import host_hotpatch_uds
 import host_driver_tools
 import host_test_runner.{
-    TEST_IMAGE_ROOT_ENV, TestBatchDecision, TestBatchPlan, TestBatchStaging,
+    TEST_IMAGE_ROOT_ENV, TEST_BATCH_AGGREGATE_ENV, TestTodoCase, TestBatchDecision, TestBatchPlan, TestBatchStaging,
     host_test_batch_probe, host_test_batch_plan, host_test_cached_image, host_test_image_path,
     host_test_ensure_parent, host_test_host_enabled, host_test_record_image, host_test_stage_batch,
 }
@@ -114,18 +114,15 @@ fn stage1_compile_check(st: CompilerState, starts: i64, input: String, opts: Cli
 }
 
 fn stage1_restore_loaded_sources(project: i64, packed: Bytes) {
-    let text = packed.to_str() catch { return }
-    let n = str_len(text)
     let mut start = 0
-    let mut i = 0
-    while i < n {
-        if str_at(text, i) == 0 {
-            if i > start {
-                host_record_loaded_source(project, str_slice(text, start, i))
-            }
-            start = i + 1
+    // The packed list contains NUL separators, which Bytes.to_str rejects.
+    while let Some(end) = packed.index_of_byte(0, start) {
+        if end > start {
+            let path = packed.slice(start, end) catch { return }
+            defer path.destroy()
+            if let Ok(text) = path.to_str() { host_record_loaded_source(project, text) }
         }
-        i += 1
+        start = end + 1
     }
 }
 
@@ -152,7 +149,7 @@ fn stage1_check_target(input: String, project: i64, opts: CliOptions, timings: i
         defer loaded_buf.destroy()
         let frontend_arena = ArenaMgr.create(9223372036854775807)
         let (ok, has_diag) = with (mem: frontend_arena) {
-            let kir = compile_input(input, project, false, check_options, timings, 0, 0, !opts.json_diagnostics)
+            let kir = compile_input(input, project, false, check_options, timings, 0, 0, !opts.json_diagnostics, None)
             let diag = if opts.json_diagnostics { capture.get(0) ?? "null" } else { "" }
             let copied_diag = if opts.json_diagnostics { diag_buf.append_str(diag).is_ok() } else { false }
             host_snapshot_loaded_sources_into(project, loaded_buf)
@@ -182,8 +179,10 @@ fn stage1_check_target(input: String, project: i64, opts: CliOptions, timings: i
 }
 
 fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions, timings: i64,
-                 cache_open: i64, patch_diagnostics: i64, check_result_only: bool) -> String {
-    let mut st: CompilerState = st_new(testing)
+                 cache_open: i64, patch_diagnostics: i64, check_result_only: bool,
+                 todos: Option[Vec[TestTodoCase]]) -> String {
+    let mut st: CompilerState = st_new_with_todos(testing, todos)
+    if opts.warn_serial_suspend { st.serial_perf = Some(serial_perf()) }
     st.check_diagnostics = opts.check_diagnostics
     st.frontend = opts.frontend
     let retain_locations = read_state_cell(st.emit_kir_locs) != 0
@@ -253,7 +252,7 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
             unsafe { keel_eprintln("[frontend-cache] partial frontend failed " + diagnostic_json(st, in_path)) }
         }
         unsafe { host_frontend_disable_patch(opts.frontend) }
-        return compile_input(in_path, project, testing, opts, timings, cache_open, 0, false)
+        return compile_input(in_path, project, testing, opts, timings, cache_open, 0, false, todos)
     }
     if opts.emit_sema_json {
         println(semantic_snapshot(st, opts.syntax_only))
@@ -273,7 +272,7 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
             let patched = unsafe { host_frontend_patch(opts.frontend, kir, changed_meta) }
             if patched == 0 {
                 unsafe { host_frontend_disable_patch(opts.frontend) }
-                return compile_input(in_path, project, testing, opts, timings, cache_open, 0, false)
+                return compile_input(in_path, project, testing, opts, timings, cache_open, 0, false, todos)
             }
             let mut diagnostics = patch_diagnostics
             if emit_success_json {
@@ -281,7 +280,7 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
                 append_snapshot_diagnostics(st, true, diagnostics)
             }
             if patched == 2 {
-                return compile_input(in_path, project, testing, opts, timings, cache_open, diagnostics, false)
+                return compile_input(in_path, project, testing, opts, timings, cache_open, diagnostics, false, todos)
             }
             if emit_success_json {
                 println(diagnostic_envelope(in_path, 0, "[" + bmeta_join(diagnostics, ",") + "]"))
@@ -446,14 +445,15 @@ fn stage1_record_depfile_target(status: i64, opts: CliOptions, output: String) -
 }
 
 fn stage1_compile_fresh_kir(input: String, project: i64, testing: bool, opts: CliOptions,
-                            timings: i64, cache_open: i64) -> String {
+                            timings: i64, cache_open: i64, todos: Vec[TestTodoCase],
+                            test_frontend_arena: Option[ArenaMgr]) -> String {
     let kir_buf = Bytes.owned_with_capacity(0) catch { return "" }
     defer kir_buf.destroy()
     let loaded_buf = Bytes.owned_with_capacity(0) catch { return "" }
     defer loaded_buf.destroy()
-    let frontend_arena = ArenaMgr.create(9223372036854775807)
+    let frontend_arena = test_frontend_arena ?? { ArenaMgr.create(9223372036854775807) }
     let copy_ok = with (mem: frontend_arena) {
-        let emitted = compile_input(input, project, testing, opts, timings, cache_open, 0, false)
+        let emitted = compile_input(input, project, testing, opts, timings, cache_open, 0, false, Some(todos))
         let mut ok_append = emitted != ""
         if ok_append {
             kir_buf.append_str(emitted) catch { ok_append = false }
@@ -463,7 +463,7 @@ fn stage1_compile_fresh_kir(input: String, project: i64, testing: bool, opts: Cl
         ok_append
     }
     host_reset_loaded_sources(project)
-    frontend_arena.destroy()
+    if !testing { frontend_arena.destroy() }
     stage1_restore_loaded_sources(project, loaded_buf)
     if !copy_ok { return "" }
     return (kir_buf.to_str() catch { return "" }) + ""
@@ -512,13 +512,21 @@ fn compile_target_with_backend(command: String, mut opts: CliOptions, project: i
             else { host_frontend_begin_exact(opts.frontend, project, key) }
     }
     let cache_mode = if cache_open != 0 { unsafe { host_frontend_mode(opts.frontend) } } else { 0 }
+    // TODO test metadata borrows frontend strings through the test run.
+    let test_frontend_arena: Option[ArenaMgr] =
+        if testing { Some(ArenaMgr.create(9223372036854775807)) } else { None }
+    defer { if let Some(arena) = test_frontend_arena { arena.destroy() } }
+    let todos = Vec[TestTodoCase].new()
+    defer todos.destroy()
     let kir = if cache_mode == 1 {
         unsafe { host_frontend_kir(opts.frontend) }
     } else {
-        stage1_compile_fresh_kir(input, project, testing, opts, timings, cache_open)
+        stage1_compile_fresh_kir(input, project, testing, opts, timings, cache_open, todos, test_frontend_arena)
     }
     if str_eq(kir, "") { return 1 }
     if opts.syntax_only { return 0 }
+    // The aggregate caller retries per input if any imported test requires isolation.
+    if !todos.is_empty() && driver_env_get(TEST_BATCH_AGGREGATE_ENV) == Some("1") { return 1 }
     // compile_input verifies fresh KIR before stripping location comments.
     // Cache hits, spliced programs and appended Wasm contracts need their
     // final form verified here.
@@ -788,7 +796,7 @@ fn compile_target_with_backend(command: String, mut opts: CliOptions, project: i
         if opts.sanitize_mem { unsafe { keel_rt_set_env("KEEL_SANITIZE_MEM", "1") } }
         if testing {
             rc = unsafe { host_run_test(executable, cwd, flag(opts.test_sim),
-                opts.test_seed, flag(opts.test_shrink), opts.track_alloc, flag(opts.sanitize_quarantine)) }
+                opts.test_seed, flag(opts.test_shrink), opts.track_alloc, flag(opts.sanitize_quarantine), Some(todos)) }
         } else {
             rc = unsafe { host_run_inherited(executable, opts.args_start, cwd) }
         }
@@ -856,7 +864,7 @@ fn stage1_build_artifact(parent: Option[HfcScope], input: String, project: i64, 
         frontend.gc_queue = hfc_gc_queue(parent)
         let mut options = opts
         options.frontend = Some(frontend)
-        return compile_input(input, project, testing != 0, options, 0, 0, 0, false)
+        return compile_input(input, project, testing != 0, options, 0, 0, 0, false, None)
     })
 }
 

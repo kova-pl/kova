@@ -18,7 +18,7 @@ import json_ast.{
 }
 import contract_smt.{
     SmtVal, SymEnv, TypeMeta,
-    compile_contract_expr, split_contract_goal_clauses, split_top_level_conjuncts, heap_data_region_expr, heap_slot_addr_expr, pack_agg_to_word64,
+    compile_contract_expr, split_contract_goal_clauses, split_top_level_conjuncts, heap_data_region_expr, heap_slot_key_expr, pack_agg_to_word64,
     meta_i64, resolve_machine_type,
     smt_align_pair, smt_array_expr, smt_bool, smt_bool_expr, smt_bv_expr,
     smt_bv_lit_decimal, smt_bv_zero, smt_cast_bv, smt_expr_needs_aufbv, smt_signed_min_expr, smt_sort_for,
@@ -88,6 +88,11 @@ const CNT_WORD_USED: i64 = 4
 const CNT_MIX_HASH_USED: i64 = 5
 const CNT_AUFBV_USED: i64 = 6
 
+struct BufferWidth {
+    handle: String,
+    elem_size: String,
+}
+
 struct VcCtx {
     arena: JsonArena,
     fn_node: i64,
@@ -99,6 +104,7 @@ struct VcCtx {
     counters: Vec[i64],
     contracts: FnContracts,
     inline_depth: i64,
+    buffer_widths: Vec[BufferWidth],
 }
 
 fn vc_next_id(ctx: VcCtx, slot: i64) -> i64 {
@@ -373,7 +379,7 @@ fn declare_fresh_value(ctx: VcCtx, env: SymEnv, logical_path: String, smt_prefix
         let inner_ty = str_sub(ty_ref, 4, ty_ref.len)
         let _is_some = declare_fresh_value(ctx, env, logical_path + ".is_some", smt_prefix, "bool", depth + 1)
         let _val = declare_fresh_value(ctx, env, logical_path + ".value", smt_prefix, inner_ty, depth + 1)
-        let marker = SmtVal { expr: logical_path, ty: ty_ref, bits: 0, signed: false, is_bool: false, is_array: false }
+        let marker = SmtVal { expr: logical_path, ty: ty_ref, bits: 0, signed: false, is_bool: false, is_array: false, data_handle: "" }
         sym_env_set(env, logical_path, marker)
         return marker
     }
@@ -382,7 +388,7 @@ fn declare_fresh_value(ctx: VcCtx, env: SymEnv, logical_path: String, smt_prefix
         let _is_ok = declare_fresh_value(ctx, env, logical_path + ".is_ok", smt_prefix, "bool", depth + 1)
         let _ok_v = declare_fresh_value(ctx, env, logical_path + ".value", smt_prefix, sp.index_get(0), depth + 1)
         let _err_v = declare_fresh_value(ctx, env, logical_path + ".err", smt_prefix, sp.index_get(1), depth + 1)
-        let marker = SmtVal { expr: logical_path, ty: ty_ref, bits: 0, signed: false, is_bool: false, is_array: false }
+        let marker = SmtVal { expr: logical_path, ty: ty_ref, bits: 0, signed: false, is_bool: false, is_array: false, data_handle: "" }
         sym_env_set(env, logical_path, marker)
         return marker
     }
@@ -399,7 +405,7 @@ fn declare_fresh_value(ctx: VcCtx, env: SymEnv, logical_path: String, smt_prefix
                 fi += 1
             }
         }
-        let marker = SmtVal { expr: logical_path, ty: ty_ref, bits: 0, signed: false, is_bool: false, is_array: false }
+        let marker = SmtVal { expr: logical_path, ty: ty_ref, bits: 0, signed: false, is_bool: false, is_array: false, data_handle: "" }
         sym_env_set(env, logical_path, marker)
         return marker
     }
@@ -418,10 +424,83 @@ fn bind_value_to_path(env: SymEnv, dst_path: String, val: SmtVal) -> void {
             signed: false,
             is_bool: false,
             is_array: false,
+            data_handle: "",
         })
         return
     }
     sym_env_set(env, dst_path, val)
+}
+
+fn merge_bv(cond: String, then_val: SmtVal, else_val: SmtVal) -> SmtVal {
+    let pair = smt_align_pair(then_val, else_val)
+    let a = pair.index_get(0)
+    let b = pair.index_get(1)
+    let m = TypeMeta { canonical: a.ty, bits: a.bits, signed: a.signed, is_bool: false, is_supported: true }
+    let mut val = smt_bv_expr("(ite " + cond + " " + a.expr + " " + b.expr + ")", m)
+    if a.data_handle == b.data_handle {
+        val.data_handle = a.data_handle
+    } else {
+        let ah = if a.data_handle == "" { "(_ bv0 64)" } else { a.data_handle }
+        let bh = if b.data_handle == "" { "(_ bv0 64)" } else { b.data_handle }
+        val.data_handle = "(ite " + cond + " " + ah + " " + bh + ")"
+    }
+    return val
+}
+
+struct PointerSlot {
+    index: String,
+    in_bounds: String,
+    width_compatible: String,
+}
+
+// A typed slot array has one element width per buffer. Allocation/Bytes metadata
+// fixes it when known; opaque handles infer it from their first typed access.
+// Conservatively keep witnesses for the whole bundle (including all branches,
+// inlined calls and loop bodies), so merges, loop exits and heap havoc cannot
+// forget an earlier width. Mutually exclusive mixed-width paths may be rejected.
+// Compatibility is a proof obligation, never an assumption that could make a
+// mixed-width path inconsistent and thus prove an arbitrary postcondition.
+fn record_buffer_width(ctx: VcCtx, handle: String, elem_size: String) -> String {
+    let mut compatible = "true"
+    let mut i = 0
+    while i < ctx.buffer_widths.len() {
+        let prior = ctx.buffer_widths.index_get(i)
+        if prior.elem_size != elem_size {
+            compatible = smt_and(compatible, "(or (not (= " + handle + " " + prior.handle + ")) (= " + elem_size + " " + prior.elem_size + "))")
+        }
+        i += 1
+    }
+    ctx.buffer_widths.push(BufferWidth { handle: handle, elem_size: elem_size })
+    return compatible
+}
+
+// Addresses carry byte displacements; heap arrays and buf_at use typed elements.
+// Widen before scaling so an overflowing byte offset cannot become a valid slot.
+fn pointer_slot_index(ctx: VcCtx, ptr: SmtVal, index: String, elem_ty: String, capacity: String) -> PointerSlot {
+    let base = heap_data_region_expr(ptr.data_handle)
+    let elem_meta = resolve_machine_type(elem_ty)
+    // Opaque aggregate slots have no byte layout and cannot mix with scalars.
+    let elem_size = if !elem_meta.is_supported { -1 } else { if elem_meta.bits < 8 { 1 } else { elem_meta.bits / 8 } }
+    let width = if elem_size < 0 { "(_ bv18446744073709551615 64)" } else { "(_ bv" + fmt_i64(elem_size) + " 64)" }
+    let width_compatible = record_buffer_width(ctx, ptr.data_handle, width)
+    if !elem_meta.is_supported {
+        // Aggregate values use opaque element slots, with no modeled byte layout.
+        // Only an unadjusted base can safely address those slots.
+        return PointerSlot { index: index, in_bounds: if ptr.expr == base {
+            "(and (bvsge " + index + " (_ bv0 64)) (bvslt " + index + " " + capacity + "))"
+        } else { "false" }, width_compatible: width_compatible }
+    }
+    let size = "(_ bv" + fmt_i64(elem_size) + " 128)"
+    let displacement = if ptr.expr == base { "(_ bv0 128)" }
+        else { "((_ sign_extend 64) (bvsub " + ptr.expr + " " + base + "))" }
+    let offset = "(bvadd " + displacement + " (bvmul ((_ sign_extend 64) " + index + ") " + size + "))"
+    let cap_bytes = "(bvmul ((_ sign_extend 64) " + capacity + ") " + size + ")"
+    let aligned = "(= (bvsrem " + offset + " " + size + ") (_ bv0 128))"
+    return PointerSlot {
+        index: "((_ extract 63 0) (bvsdiv " + offset + " " + size + "))",
+        in_bounds: "(and (bvsge " + offset + " (_ bv0 128)) (bvsle (bvadd " + offset + " " + size + ") " + cap_bytes + ") " + aligned + ")",
+        width_compatible: width_compatible,
+    }
 }
 
 fn merge_two_envs(ctx: VcCtx, cond_expr: String, then_env: SymEnv, else_env: SymEnv) -> SymEnv {
@@ -431,18 +510,14 @@ fn merge_two_envs(ctx: VcCtx, cond_expr: String, then_env: SymEnv, else_env: Sym
         let k = then_env.names.index_get(i)
         let tv = then_env.vals.index_get(i)
         if let Some(ev) = sym_env_find(else_env, k) {
-            if tv.expr == ev.expr {
+            if tv.expr == ev.expr && tv.data_handle == ev.data_handle {
                 sym_env_set(merged, k, tv)
             } else if tv.is_bool && ev.is_bool {
                 sym_env_set(merged, k, smt_bool_expr("(ite " + cond_expr + " " + tv.expr + " " + ev.expr + ")"))
             } else if tv.is_array && ev.is_array {
                 sym_env_set(merged, k, smt_array_expr("(ite " + cond_expr + " " + tv.expr + " " + ev.expr + ")", tv.ty))
             } else if tv.bits > 0 && ev.bits > 0 {
-                let pair = smt_align_pair(tv, ev)
-                let a = pair.index_get(0)
-                let b = pair.index_get(1)
-                let m = TypeMeta { canonical: a.ty, bits: a.bits, signed: a.signed, is_bool: false, is_supported: true }
-                sym_env_set(merged, k, smt_bv_expr("(ite " + cond_expr + " " + a.expr + " " + b.expr + ")", m))
+                sym_env_set(merged, k, merge_bv(cond_expr, tv, ev))
             }
         } else {
             sym_env_set(merged, k, tv)
@@ -515,28 +590,33 @@ fn push_unique_witness(ws: Vec[String], cand: String) -> void {
     ws.push(t)
 }
 
+fn smt_arg_end(s: String, start: i64) -> i64 {
+    if start >= s.len { return -1 }
+    if str_byte(s, start) == 40 { return sexpr_end(s, start) }
+    let mut end = start
+    while end < s.len && !is_ident_boundary(str_byte(s, end)) {
+        end += 1
+    }
+    return end
+}
+
 fn collect_slot_index_witnesses(s: String, ws: Vec[String]) -> void {
-    let marker = " (_ bv20 64))) "
+    let heap_key = "(concat "
+    let word_slot = " (_ bv20 64))) "
     let mut i: i64 = 0
-    while i + marker.len < s.len && ws.len() < 12 {
-        if str_sub(s, i, i + marker.len) == marker {
-            let arg_start = i + marker.len
-            if str_byte(s, arg_start) == 40 {
-                let arg_end = sexpr_end(s, arg_start)
-                if arg_end > arg_start {
-                    push_unique_witness(ws, str_sub(s, arg_start, arg_end))
-                }
-            } else {
-                let mut k = arg_start
-                while k < s.len && !is_ident_boundary(str_byte(s, k)) {
-                    k += 1
-                }
-                if k > arg_start {
-                    push_unique_witness(ws, str_sub(s, arg_start, k))
-                }
+    while i < s.len && ws.len() < 12 {
+        let mut arg_start: i64 = -1
+        if i + heap_key.len < s.len && str_sub(s, i, i + heap_key.len) == heap_key {
+            let handle_end = smt_arg_end(s, i + heap_key.len)
+            if handle_end > 0 { arg_start = handle_end + 1 }
+        } else if i + word_slot.len < s.len && str_sub(s, i, i + word_slot.len) == word_slot {
+            arg_start = i + word_slot.len
+        }
+        if arg_start > 0 {
+            let arg_end = smt_arg_end(s, arg_start)
+            if arg_end > arg_start {
+                push_unique_witness(ws, str_sub(s, arg_start, arg_end))
             }
-            i = arg_start
-            continue
         }
         i += 1
     }
@@ -709,10 +789,24 @@ fn init_heap_env(env: SymEnv) -> void {
     sym_env_set(env, "__heap_alive", smt_array_expr("heap_alive_0", "arr_bool"))
     sym_env_set(env, "__heap_mem", smt_array_expr("heap_mem_0", "arr_i64"))
     sym_env_set(env, "__heap_init", smt_array_expr("heap_init_0", "arr_bool"))
+    sym_env_set(env, "__heap_ptr", smt_array_expr("heap_ptr_0", "arr_i64"))
     sym_env_set(env, "__word_cap", smt_array_expr("word_cap_0", "arr_i64"))
     sym_env_set(env, "__word_alive", smt_array_expr("word_alive_0", "arr_bool"))
     sym_env_set(env, "__word_mem", smt_array_expr("word_mem_0", "arr_i64"))
     sym_env_set(env, "__word_init", smt_array_expr("word_init_0", "arr_bool"))
+}
+
+fn havoc_heap_contents(ctx: VcCtx, env: SymEnv) -> void {
+    let id = fmt_i64(vc_next_id(ctx, CNT_SYM))
+    let mem = "__havoc_mem_" + id
+    let init = "__havoc_init_" + id
+    let ptr = "__havoc_ptr_" + id
+    ctx.decls.push("(declare-const " + mem + " (Array (_ BitVec 128) (_ BitVec 64)))")
+    ctx.decls.push("(declare-const " + init + " (Array (_ BitVec 128) Bool))")
+    ctx.decls.push("(declare-const " + ptr + " (Array (_ BitVec 128) (_ BitVec 64)))")
+    sym_env_set(env, "__heap_mem", smt_array_expr(mem, "arr_i64"))
+    sym_env_set(env, "__heap_init", smt_array_expr(init, "arr_bool"))
+    sym_env_set(env, "__heap_ptr", smt_array_expr(ptr, "arr_i64"))
 }
 
 fn get_heap_expr(env: SymEnv, key: String, fallback: String) -> String {
@@ -723,7 +817,7 @@ fn get_heap_expr(env: SymEnv, key: String, fallback: String) -> String {
 }
 
 fn constrain_live_handle(ctx: VcCtx, h_expr: String) -> void {
-    ctx.assumptions.push("(=> (select heap_alive_0 " + h_expr + ") (and (bvsgt " + h_expr + " (_ bv0 64)) (bvslt " + h_expr + " (_ bv1048576 64)) (bvsge (select heap_len_0 " + h_expr + ") (_ bv0 64)) (bvsle (select heap_len_0 " + h_expr + ") (select heap_cap_0 " + h_expr + ")) (bvsle (select heap_cap_0 " + h_expr + ") (_ bv1048576 64))))")
+    ctx.assumptions.push("(=> (select heap_alive_0 " + h_expr + ") (and (bvsgt " + h_expr + " (_ bv0 64)) (bvslt " + h_expr + " (_ bv1048576 64)) (bvsge (select heap_len_0 " + h_expr + ") (_ bv0 64)) (bvsle (select heap_len_0 " + h_expr + ") (select heap_cap_0 " + h_expr + "))))")
 }
 
 fn constrain_live_word_handle(ctx: VcCtx, h_expr: String) -> void {
@@ -835,7 +929,7 @@ fn eval_kir_call(ctx: VcCtx, expr_node: i64, start_env: SymEnv, start_pc: String
     if str_has_prefix(link_name, "$impl.OpaqueHandle.from_raw") && arg_vals.len() == 1 {
         let agg = "$agg." + fmt_i64(vc_next_id(ctx, CNT_AGG))
         sym_env_set(env, agg + ".word", arg_vals.index_get(0))
-        let marker = SmtVal { expr: agg, ty: "struct:OpaqueHandle", bits: 0, signed: false, is_bool: false, is_array: false }
+        let marker = SmtVal { expr: agg, ty: "struct:OpaqueHandle", bits: 0, signed: false, is_bool: false, is_array: false, data_handle: "" }
         sym_env_set(env, agg, marker)
         return ExprOut { val: marker, env: env, continuing_pc: pc }
     }
@@ -844,6 +938,12 @@ fn eval_kir_call(ctx: VcCtx, expr_node: i64, start_env: SymEnv, start_pc: String
     }
 
     // TypedBuffer & Bytes runtime FFI heap model (`QF_ABV`)
+    if str_has_prefix(link_name, "keel_bytes_") && link_name != "keel_bytes_create" && link_name != "keel_bytes_create_owned" && arg_vals.len() > 0 {
+        vc_mark_heap(ctx)
+        let h = smt_cast_bv(arg_vals.index_get(0), meta_i64()).expr
+        let compatible = record_buffer_width(ctx, h, "(_ bv1 64)")
+        emit_safety_vc(ctx, pc, "heap_element_width", "Bytes requires one-byte heap elements", compatible)
+    }
     if link_name == "keel_typed_buf_len" || link_name == "keel_bytes_len" {
         vc_mark_heap(ctx)
         let h = smt_cast_bv(arg_vals.index_get(0), meta_i64()).expr
@@ -868,7 +968,9 @@ fn eval_kir_call(ctx: VcCtx, expr_node: i64, start_env: SymEnv, start_pc: String
         constrain_live_handle(ctx, h)
         let alive_arr = get_heap_expr(env, "__heap_alive", "heap_alive_0")
         emit_safety_vc(ctx, pc, "heap_liveness", link_name + " live handle", "(select " + alive_arr + " " + h + ")")
-        return ExprOut { val: smt_bv_expr(heap_data_region_expr(h), meta_i64()), env: env, continuing_pc: pc }
+        let mut base = smt_bv_expr(heap_data_region_expr(h), meta_i64())
+        base.data_handle = h
+        return ExprOut { val: base, env: env, continuing_pc: pc }
     }
     if link_name == "keel_typed_buf_set_len" {
         vc_mark_heap(ctx)
@@ -880,7 +982,7 @@ fn eval_kir_call(ctx: VcCtx, expr_node: i64, start_env: SymEnv, start_pc: String
         let len_arr = get_heap_expr(env, "__heap_len", "heap_len_0")
         let init_arr = get_heap_expr(env, "__heap_init", "heap_init_0")
         let old_len = "(select " + len_arr + " " + h + ")"
-        let grow_init_ok = "(=> (bvsgt " + nlen + " " + old_len + ") (select " + init_arr + " " + heap_slot_addr_expr(h, old_len) + "))"
+        let grow_init_ok = "(=> (bvsgt " + nlen + " " + old_len + ") (select " + init_arr + " " + heap_slot_key_expr(h, old_len) + "))"
         emit_safety_vc(ctx, pc, "heap_set_len_safety", "keel_typed_buf_set_len bounds & prior initialization",
             "(and (select " + alive_arr + " " + h + ") (bvsge " + nlen + " (_ bv0 64)) (bvsle " + nlen + " (select " + cap_arr + " " + h + ")) " + grow_init_ok + ")")
         sym_env_set(env, "__heap_len", smt_array_expr("(store " + len_arr + " " + h + " " + nlen + ")", "arr_i64"))
@@ -920,18 +1022,29 @@ fn eval_kir_call(ctx: VcCtx, expr_node: i64, start_env: SymEnv, start_pc: String
         let cap_arr = get_heap_expr(env, "__heap_cap", "heap_cap_0")
         emit_safety_vc(ctx, pc, "heap_reserve", link_name + " live & non-negative needed_cap",
             "(and (select " + alive_arr + " " + h + ") (bvsge " + needed_cap + " (_ bv0 64)))")
+        let old_cap = "(select " + cap_arr + " " + h + ")"
+        let fits = "(bvsle " + needed_cap + " " + old_cap + ")"
         let ncap_sym = "res_cap_" + fmt_i64(vc_next_id(ctx, CNT_SYM))
+        let alloc_ok = "res_ok_" + fmt_i64(vc_next_id(ctx, CNT_SYM))
         ctx.decls.push("(declare-const " + ncap_sym + " (_ BitVec 64))")
-        ctx.assumptions.push("(and (bvsge " + ncap_sym + " (select " + cap_arr + " " + h + ")) (bvsge " + ncap_sym + " " + needed_cap + ") (bvsle " + ncap_sym + " (_ bv1048576 64)))")
+        ctx.decls.push("(declare-const " + alloc_ok + " Bool)")
+        let grows = smt_and("(not " + fits + ")", alloc_ok)
+        let succeeded = "(or " + fits + " " + alloc_ok + ")"
+        // Native growth uses the request or doubles the old capacity when
+        // that fits the byte budget. Element size and platform limits are
+        // abstract here, so allow requests through the signed i64 limit.
+        let doubled = "(bvadd " + old_cap + " " + old_cap + ")"
+        let growth = "(or (= " + ncap_sym + " " + needed_cap + ") (and (bvsle " +
+            old_cap + " (_ bv4611686018427387903 64)) (= " + ncap_sym + " " + doubled +
+            ") (bvsge " + ncap_sym + " " + needed_cap + ")))"
+        ctx.assumptions.push("(=> " + smt_and(pc, grows) + " " + growth + ")")
+        let grown = "(ite " + grows + " (store " + cap_arr + " " + h + " " + ncap_sym + ") " + cap_arr + ")"
+        sym_env_set(env, "__heap_cap", smt_array_expr(grown, "arr_i64"))
         if link_name == "typed_buffer_reserve" {
-            sym_env_set(env, "__heap_cap", smt_array_expr("(store " + cap_arr + " " + h + " " + ncap_sym + ")", "arr_i64"))
-            return ExprOut { val: smt_bv_lit_decimal("1", meta_i64()), env: env, continuing_pc: pc }
+            // The void wrapper asserts that reserve succeeded.
+            return ExprOut { val: smt_bv_zero(64, true), env: env, continuing_pc: smt_and(pc, succeeded) }
         }
-        let ok_sym = "res_ok_" + fmt_i64(vc_next_id(ctx, CNT_SYM))
-        ctx.decls.push("(declare-const " + ok_sym + " Bool)")
-        let next_cap_expr = "(ite " + ok_sym + " " + ncap_sym + " (select " + cap_arr + " " + h + "))"
-        sym_env_set(env, "__heap_cap", smt_array_expr("(store " + cap_arr + " " + h + " " + next_cap_expr + ")", "arr_i64"))
-        let ret_expr = "(ite " + ok_sym + " (_ bv1 64) (_ bv0 64))"
+        let ret_expr = "(ite " + succeeded + " (_ bv1 64) (_ bv0 64))"
         return ExprOut { val: smt_bv_expr(ret_expr, meta_i64()), env: env, continuing_pc: pc }
     }
     if link_name == "keel_bytes_reserve" {
@@ -949,7 +1062,12 @@ fn eval_kir_call(ctx: VcCtx, expr_node: i64, start_env: SymEnv, start_pc: String
         let ncap_sym = "bytes_res_cap_" + fmt_i64(vc_next_id(ctx, CNT_SYM))
         ctx.decls.push("(declare-const " + ok_sym + " Bool)")
         ctx.decls.push("(declare-const " + ncap_sym + " (_ BitVec 64))")
-        ctx.assumptions.push("(and (bvsge " + ncap_sym + " (select " + cap_arr + " " + h + ")) (bvsge " + ncap_sym + " (bvadd (select " + len_arr + " " + h + ") " + extra + ")) (bvsle " + ncap_sym + " (_ bv1048576 64)))")
+        let old_len = "(select " + len_arr + " " + h + ")"
+        let needed_cap = "(bvadd " + old_len + " " + extra + ")"
+        let success = "(and (bvsge " + needed_cap + " " + old_len + ") (bvsge " + ncap_sym +
+            " (select " + cap_arr + " " + h + ")) (bvsge " + ncap_sym + " " + needed_cap +
+            ") (bvsle " + ncap_sym + " (_ bv1048576 64)))"
+        ctx.assumptions.push("(=> " + smt_and(pc, ok_sym) + " " + success + ")")
         sym_env_set(env, "__heap_cap", smt_array_expr("(ite " + ok_sym + " (store " + cap_arr + " " + h + " " + ncap_sym + ") " + cap_arr + ")", "arr_i64"))
         return ExprOut {
             val: smt_bv_expr("(ite " + ok_sym + " (_ bv1 64) (_ bv0 64))", meta_i64()),
@@ -976,11 +1094,13 @@ fn eval_kir_call(ctx: VcCtx, expr_node: i64, start_env: SymEnv, start_pc: String
         let old_len = "(select " + len_arr + " " + h + ")"
         let new_len = "(bvadd " + old_len + " (_ bv1 64))"
         ctx.assumptions.push("(and (bvsge " + ncap_sym + " (select " + cap_arr + " " + h + ")) (bvsge " + ncap_sym + " " + new_len + ") (bvsle " + ncap_sym + " (_ bv1048576 64)))")
-        let slot_addr = heap_slot_addr_expr(h, old_len)
+        let slot_addr = heap_slot_key_expr(h, old_len)
         sym_env_set(env, "__heap_len", smt_array_expr("(ite " + ok_sym + " (store " + len_arr + " " + h + " " + new_len + ") " + len_arr + ")", "arr_i64"))
         sym_env_set(env, "__heap_cap", smt_array_expr("(ite " + ok_sym + " (store " + cap_arr + " " + h + " " + ncap_sym + ") " + cap_arr + ")", "arr_i64"))
         sym_env_set(env, "__heap_mem", smt_array_expr("(ite " + ok_sym + " (store " + mem_arr + " " + slot_addr + " " + bval + ") " + mem_arr + ")", "arr_i64"))
         sym_env_set(env, "__heap_init", smt_array_expr("(ite " + ok_sym + " (store " + init_arr + " " + slot_addr + " true) " + init_arr + ")", "arr_bool"))
+        let ptr_arr = get_heap_expr(env, "__heap_ptr", "heap_ptr_0")
+        sym_env_set(env, "__heap_ptr", smt_array_expr("(ite " + ok_sym + " (store " + ptr_arr + " " + slot_addr + " (_ bv0 64)) " + ptr_arr + ")", "arr_i64"))
         return ExprOut {
             val: smt_bv_expr("(ite " + ok_sym + " (_ bv1 64) (_ bv0 64))", meta_i64()),
             env: env,
@@ -1080,6 +1200,8 @@ fn eval_kir_call(ctx: VcCtx, expr_node: i64, start_env: SymEnv, start_pc: String
         sym_env_set(env, "__heap_alive", smt_array_expr("(store " + alive_arr + " " + nh + " true)", "arr_bool"))
         sym_env_set(env, "__heap_len", smt_array_expr("(store " + len_arr + " " + nh + " (_ bv0 64))", "arr_i64"))
         sym_env_set(env, "__heap_cap", smt_array_expr("(store " + cap_arr + " " + nh + " " + cap64 + ")", "arr_i64"))
+        let elem_size = if arg_vals.len() == 3 { smt_cast_bv(arg_vals.index_get(0), meta_i64()).expr } else { "(_ bv1 64)" }
+        let _width = record_buffer_width(ctx, nh, elem_size)
         return ExprOut { val: smt_bv_expr(nh, meta_i64()), env: env, continuing_pc: pc }
     }
 
@@ -1093,22 +1215,23 @@ fn eval_kir_call(ctx: VcCtx, expr_node: i64, start_env: SymEnv, start_pc: String
 
         if ctx.inline_depth < 4 && !j_get_bool(a, callee_effects, "has_while") && j_kind(a, callee_kir) == J_ARR && j_len(a, callee_kir) > 0 && link_name != j_get_str(a, ctx.fn_node, "link_name") {
             let callee_env = sym_env_new()
-            sym_env_set(callee_env, "__heap_len", SmtVal { expr: get_heap_expr(env, "__heap_len", "heap_len_0"), ty: "arr_i64", bits: 64, signed: true, is_bool: false, is_array: true })
-            sym_env_set(callee_env, "__heap_cap", SmtVal { expr: get_heap_expr(env, "__heap_cap", "heap_cap_0"), ty: "arr_i64", bits: 64, signed: true, is_bool: false, is_array: true })
-            sym_env_set(callee_env, "__heap_alive", SmtVal { expr: get_heap_expr(env, "__heap_alive", "heap_alive_0"), ty: "arr_bool", bits: 64, signed: true, is_bool: false, is_array: true })
-            sym_env_set(callee_env, "__heap_mem", SmtVal { expr: get_heap_expr(env, "__heap_mem", "heap_mem_0"), ty: "arr_i64", bits: 64, signed: true, is_bool: false, is_array: true })
-            sym_env_set(callee_env, "__heap_init", SmtVal { expr: get_heap_expr(env, "__heap_init", "heap_init_0"), ty: "arr_bool", bits: 64, signed: true, is_bool: false, is_array: true })
-            sym_env_set(callee_env, "__word_cap", SmtVal { expr: get_heap_expr(env, "__word_cap", "word_cap_0"), ty: "arr_i64", bits: 64, signed: true, is_bool: false, is_array: true })
-            sym_env_set(callee_env, "__word_alive", SmtVal { expr: get_heap_expr(env, "__word_alive", "word_alive_0"), ty: "arr_bool", bits: 64, signed: true, is_bool: false, is_array: true })
-            sym_env_set(callee_env, "__word_mem", SmtVal { expr: get_heap_expr(env, "__word_mem", "word_mem_0"), ty: "arr_i64", bits: 64, signed: true, is_bool: false, is_array: true })
-            sym_env_set(callee_env, "__word_init", SmtVal { expr: get_heap_expr(env, "__word_init", "word_init_0"), ty: "arr_bool", bits: 64, signed: true, is_bool: false, is_array: true })
+            sym_env_set(callee_env, "__heap_len", smt_array_expr(get_heap_expr(env, "__heap_len", "heap_len_0"), "arr_i64"))
+            sym_env_set(callee_env, "__heap_cap", smt_array_expr(get_heap_expr(env, "__heap_cap", "heap_cap_0"), "arr_i64"))
+            sym_env_set(callee_env, "__heap_alive", smt_array_expr(get_heap_expr(env, "__heap_alive", "heap_alive_0"), "arr_bool"))
+            sym_env_set(callee_env, "__heap_mem", smt_array_expr(get_heap_expr(env, "__heap_mem", "heap_mem_0"), "arr_i64"))
+            sym_env_set(callee_env, "__heap_init", smt_array_expr(get_heap_expr(env, "__heap_init", "heap_init_0"), "arr_bool"))
+            sym_env_set(callee_env, "__heap_ptr", smt_array_expr(get_heap_expr(env, "__heap_ptr", "heap_ptr_0"), "arr_i64"))
+            sym_env_set(callee_env, "__word_cap", smt_array_expr(get_heap_expr(env, "__word_cap", "word_cap_0"), "arr_i64"))
+            sym_env_set(callee_env, "__word_alive", smt_array_expr(get_heap_expr(env, "__word_alive", "word_alive_0"), "arr_bool"))
+            sym_env_set(callee_env, "__word_mem", smt_array_expr(get_heap_expr(env, "__word_mem", "word_mem_0"), "arr_i64"))
+            sym_env_set(callee_env, "__word_init", smt_array_expr(get_heap_expr(env, "__word_init", "word_init_0"), "arr_bool"))
             let mut pi = 0
             while pi < j_len(a, callee_params) && pi < arg_vals.len() {
                 let pname = j_get_str(a, j_at(a, callee_params, pi), "name")
                 let av = arg_vals.index_get(pi)
                 if av.bits == 0 && !av.is_bool && !av.is_array && av.expr != "" {
                     sym_env_copy_prefix(callee_env, env, pname, av.expr)
-                    sym_env_set(callee_env, pname, SmtVal { expr: pname, ty: av.ty, bits: 0, signed: false, is_bool: false, is_array: false })
+                    sym_env_set(callee_env, pname, SmtVal { expr: pname, ty: av.ty, bits: 0, signed: false, is_bool: false, is_array: false, data_handle: "" })
                 } else {
                     sym_env_set(callee_env, pname, av)
                 }
@@ -1125,6 +1248,7 @@ fn eval_kir_call(ctx: VcCtx, expr_node: i64, start_env: SymEnv, start_pc: String
                 counters: ctx.counters,
                 contracts: callee_contracts,
                 inline_depth: ctx.inline_depth + 1,
+                buffer_widths: ctx.buffer_widths,
             }
             let sub_exec = exec_kir_stmt_range(sub_ctx, callee_kir, 1, j_len(a, callee_kir), callee_env, pc)
             if sub_exec.fallthrough_pc != "false" && callee_ret_ty == "void" {
@@ -1145,6 +1269,7 @@ fn eval_kir_call(ctx: VcCtx, expr_node: i64, start_env: SymEnv, start_pc: String
                     if let Some(ha) = sym_env_find(rp.env, "__heap_alive") { sym_env_set(step_env, "__heap_alive", ha) }
                     if let Some(hm) = sym_env_find(rp.env, "__heap_mem") { sym_env_set(step_env, "__heap_mem", hm) }
                     if let Some(hi) = sym_env_find(rp.env, "__heap_init") { sym_env_set(step_env, "__heap_init", hi) }
+                    if let Some(hp) = sym_env_find(rp.env, "__heap_ptr") { sym_env_set(step_env, "__heap_ptr", hp) }
                     if let Some(wc) = sym_env_find(rp.env, "__word_cap") { sym_env_set(step_env, "__word_cap", wc) }
                     if let Some(wa) = sym_env_find(rp.env, "__word_alive") { sym_env_set(step_env, "__word_alive", wa) }
                     if let Some(wm) = sym_env_find(rp.env, "__word_mem") { sym_env_set(step_env, "__word_mem", wm) }
@@ -1161,7 +1286,7 @@ fn eval_kir_call(ctx: VcCtx, expr_node: i64, start_env: SymEnv, start_pc: String
                         return ExprOut { val: direct_v, env: merged_env, continuing_pc: pc }
                     }
                 }
-                let marker = SmtVal { expr: agg_ret, ty: callee_ret_ty, bits: 0, signed: false, is_bool: false, is_array: false }
+                let marker = SmtVal { expr: agg_ret, ty: callee_ret_ty, bits: 0, signed: false, is_bool: false, is_array: false, data_handle: "" }
                 sym_env_set(merged_env, agg_ret, marker)
                 return ExprOut { val: marker, env: merged_env, continuing_pc: pc }
             }
@@ -1206,33 +1331,6 @@ fn eval_kir_call(ctx: VcCtx, expr_node: i64, start_env: SymEnv, start_pc: String
 }
 
 
-fn extract_known_data_handle(ptr64: String) -> String {
-    let pfx = "(bvadd (_ bv4294967296 64) (bvshl "
-    let sfx = " (_ bv20 64)))"
-    if ptr64.len > pfx.len + sfx.len && str_has_prefix(ptr64, pfx) {
-        let tail = str_sub(ptr64, ptr64.len - sfx.len, ptr64.len)
-        if tail == sfx {
-            return str_sub(ptr64, pfx.len, ptr64.len - sfx.len)
-        }
-    }
-    return ""
-}
-
-fn is_known_hdr_handle(ctx: VcCtx, pc: String, ptr64: String) -> bool {
-    let pat = "(bvslt " + ptr64 + " (_ bv1048576 64))"
-    if str_contains(pc, pat) {
-        return true
-    }
-    let mut i = 0
-    while i < ctx.assumptions.len() {
-        if str_contains(ctx.assumptions.index_get(i), pat) {
-            return true
-        }
-        i += 1
-    }
-    return false
-}
-
 fn eval_kir_expr(ctx: VcCtx, node: i64, start_env: SymEnv, start_pc: String) -> ExprOut {
     let a = ctx.arena
     if j_kind(a, node) != J_ARR || j_len(a, node) == 0 {
@@ -1258,7 +1356,7 @@ fn eval_kir_expr(ctx: VcCtx, node: i64, start_env: SymEnv, start_pc: String) -> 
         if let Some(v) = sym_env_find(start_env, name) {
             return ExprOut { val: v, env: start_env, continuing_pc: start_pc }
         }
-        return ExprOut { val: SmtVal { expr: name, ty: "agg", bits: 0, signed: false, is_bool: false, is_array: false }, env: start_env, continuing_pc: start_pc }
+        return ExprOut { val: SmtVal { expr: name, ty: "agg", bits: 0, signed: false, is_bool: false, is_array: false, data_handle: "" }, env: start_env, continuing_pc: start_pc }
     }
     if tag == "field" {
         let base_out = eval_kir_expr(ctx, j_at(a, node, 1), start_env, start_pc)
@@ -1268,7 +1366,7 @@ fn eval_kir_expr(ctx: VcCtx, node: i64, start_env: SymEnv, start_pc: String) -> 
             return ExprOut { val: fv, env: base_out.env, continuing_pc: base_out.continuing_pc }
         }
         return ExprOut {
-            val: SmtVal { expr: path, ty: "agg", bits: 0, signed: false, is_bool: false, is_array: false },
+            val: SmtVal { expr: path, ty: "agg", bits: 0, signed: false, is_bool: false, is_array: false, data_handle: "" },
             env: base_out.env,
             continuing_pc: base_out.continuing_pc,
         }
@@ -1288,7 +1386,7 @@ fn eval_kir_expr(ctx: VcCtx, node: i64, start_env: SymEnv, start_pc: String) -> 
             bind_value_to_path(env, agg + "." + fname, fo.val)
             idx += 2
         }
-        let marker = SmtVal { expr: agg, ty: "struct:" + sname, bits: 0, signed: false, is_bool: false, is_array: false }
+        let marker = SmtVal { expr: agg, ty: "struct:" + sname, bits: 0, signed: false, is_bool: false, is_array: false, data_handle: "" }
         sym_env_set(env, agg, marker)
         return ExprOut { val: marker, env: env, continuing_pc: pc }
     }
@@ -1337,7 +1435,7 @@ fn eval_kir_expr(ctx: VcCtx, node: i64, start_env: SymEnv, start_pc: String) -> 
                 let _d_err = declare_fresh_value(ctx, env, agg + ".err", "err_void", err_ty, 1)
             }
         }
-        let marker = SmtVal { expr: agg, ty: wrap_ty, bits: 0, signed: false, is_bool: false, is_array: false }
+        let marker = SmtVal { expr: agg, ty: wrap_ty, bits: 0, signed: false, is_bool: false, is_array: false, data_handle: "" }
         sym_env_set(env, agg, marker)
         return ExprOut { val: marker, env: env, continuing_pc: pc }
     }
@@ -1379,80 +1477,86 @@ fn eval_kir_expr(ctx: VcCtx, node: i64, start_env: SymEnv, start_pc: String) -> 
         let init_arr = get_heap_expr(env, "__heap_init", "heap_init_0")
         let dst_m = resolve_machine_type(elem_ty)
 
-        let known_dh = extract_known_data_handle(ptr64)
-        if known_dh.len > 0 {
-            constrain_live_handle(ctx, known_dh)
-            let full_addr = "(bvadd " + ptr64 + " " + idx64 + ")"
-            let is_slot_init = "(or (select " + init_arr + " " + full_addr + ") (bvslt " + idx64 + " (select " + len_arr + " " + known_dh + ")))"
-            emit_safety_vc(ctx, pc, "ptr_load_safety",
-                "ptr_load live, in-bounds & initialized",
-                "(and (bvsgt " + known_dh + " (_ bv0 64)) (bvslt " + known_dh + " (_ bv1048576 64)) (select " + alive_arr + " " + known_dh + ") (bvsge " + idx64 + " (_ bv0 64)) (bvslt " + idx64 + " (select " + cap_arr + " " + known_dh + ")) " + is_slot_init + ")")
-            let raw64 = smt_bv_expr("(select " + mem_arr + " " + full_addr + ")", meta_i64())
-            let res_v = if dst_m.is_supported { smt_cast_bv(raw64, dst_m) } else { raw64 }
-            return ExprOut { val: res_v, env: env, continuing_pc: pc }
-        }
+        // A header access can expose either the data base or the length.
+        // The base retains its buffer identity even when the field is symbolic.
+        let is_data_field = "(= " + idx64 + " (_ bv0 64))"
+        let hdr_access = "(and (bvsgt " + ptr64 + " (_ bv0 64)) (bvslt " + ptr64 + " (_ bv1048576 64)) (select " + alive_arr + " " + ptr64 + ") (or " + is_data_field + " (= " + idx64 + " (_ bv1 64))))"
+        let mut base = smt_bv_expr(heap_data_region_expr(ptr64), meta_i64())
+        base.data_handle = ptr64
+        let length = smt_bv_expr("(select " + len_arr + " " + ptr64 + ")", meta_i64())
+        let header_val = if idx64 == "(_ bv0 64)" { base }
+            else if idx64 == "(_ bv1 64)" { length }
+            else { merge_bv(is_data_field, base, length) }
 
-        if is_known_hdr_handle(ctx, pc, ptr64) {
+        let data_h = po.val.data_handle
+        let mut raw64 = header_val
+        let mut safe = hdr_access
+        if data_h == "" {
             constrain_live_handle(ctx, ptr64)
-            emit_safety_vc(ctx, pc, "ptr_load_safety",
-                "ptr_load header live & valid field offset",
-                "(and (bvsgt " + ptr64 + " (_ bv0 64)) (bvslt " + ptr64 + " (_ bv1048576 64)) (select " + alive_arr + " " + ptr64 + ") (or (= " + idx64 + " (_ bv0 64)) (= " + idx64 + " (_ bv1 64))))")
-            let hdr_expr = if idx64 == "(_ bv0 64)" {
-                heap_data_region_expr(ptr64)
-            } else if idx64 == "(_ bv1 64)" {
-                "(select " + len_arr + " " + ptr64 + ")"
-            } else {
-                "(ite (= " + idx64 + " (_ bv0 64)) " + heap_data_region_expr(ptr64) + " (select " + len_arr + " " + ptr64 + "))"
+        } else {
+            let is_data = "(not (= " + data_h + " (_ bv0 64)))"
+            let access = pointer_slot_index(ctx, po.val, idx64, elem_ty, "(select " + cap_arr + " " + data_h + ")")
+            let slot = access.index
+            let key = heap_slot_key_expr(data_h, slot)
+            let slot_init = "(or (select " + init_arr + " " + key + ") (bvslt " + slot + " (select " + len_arr + " " + data_h + ")))"
+            let data_access = "(and (select " + alive_arr + " " + data_h + ") " + access.width_compatible + " " + access.in_bounds + " " + slot_init + ")"
+            safe = "(ite " + is_data + " " + data_access + " " + hdr_access + ")"
+            let mut data_val = smt_bv_expr("(select " + mem_arr + " " + key + ")", meta_i64())
+            // The bits retain adjusted offsets; the parallel array retains identity.
+            let ptr_arr = get_heap_expr(env, "__heap_ptr", "heap_ptr_0")
+            data_val.data_handle = "(select " + ptr_arr + " " + key + ")"
+            if access.width_compatible != "true" {
+                // An incompatible read must not inherit either bits or pointer
+                // identity from a differently sized typed slot.
+                let unknown = declare_fresh_value(ctx, env, "$cross_width_load", "cross_width_load", "i64", 0)
+                data_val = merge_bv(access.width_compatible, data_val, unknown)
             }
-            let raw64 = smt_bv_expr(hdr_expr, meta_i64())
-            let res_v = if dst_m.is_supported { smt_cast_bv(raw64, dst_m) } else { raw64 }
-            return ExprOut { val: res_v, env: env, continuing_pc: pc }
+            raw64 = merge_bv(is_data, data_val, header_val)
         }
-
-        let is_hdr = "(and (bvsgt " + ptr64 + " (_ bv0 64)) (bvslt " + ptr64 + " (_ bv1048576 64)))"
-        constrain_live_handle(ctx, ptr64)
-        let data_h = "(bvlshr (bvsub " + ptr64 + " (_ bv4294967296 64)) (_ bv20 64))"
-        constrain_live_handle(ctx, data_h)
-        let full_addr = "(bvadd " + ptr64 + " " + idx64 + ")"
-        let is_slot_init = "(or (select " + init_arr + " " + full_addr + ") (bvslt " + idx64 + " (select " + len_arr + " " + data_h + ")))"
-        emit_safety_vc(ctx, pc, "ptr_load_safety",
-            "ptr_load live, in-bounds & initialized",
-            "(ite " + is_hdr + " (and (select " + alive_arr + " " + ptr64 + ") (or (= " + idx64 + " (_ bv0 64)) (= " + idx64 + " (_ bv1 64)))) (and (bvsge " + ptr64 + " (_ bv4294967296 64)) (select " + alive_arr + " " + data_h + ") (bvsge " + idx64 + " (_ bv0 64)) (bvslt " + idx64 + " (select " + cap_arr + " " + data_h + ")) " + is_slot_init + "))")
-        let hdr_val = "(ite (= " + idx64 + " (_ bv0 64)) " + heap_data_region_expr(ptr64) + " (select " + len_arr + " " + ptr64 + "))"
-        let raw64 = smt_bv_expr("(ite " + is_hdr + " " + hdr_val + " (select " + mem_arr + " " + full_addr + "))", meta_i64())
+        emit_safety_vc(ctx, pc, "ptr_load_safety", "ptr_load live, width-compatible, in-bounds & initialized", safe)
         let res_v = if dst_m.is_supported { smt_cast_bv(raw64, dst_m) } else { raw64 }
         return ExprOut { val: res_v, env: env, continuing_pc: pc }
     }
     if tag == "PTR_STORE" {
         vc_mark_heap(ctx)
+        let elem_ty = j_str(a, j_at(a, node, 1))
         let po = eval_kir_expr(ctx, j_at(a, node, 2), start_env, start_pc)
         let io = eval_kir_expr(ctx, j_at(a, node, 3), po.env, po.continuing_pc)
         let vo = eval_kir_expr(ctx, j_at(a, node, 4), io.env, io.continuing_pc)
-        let ptr64 = smt_cast_bv(po.val, meta_i64()).expr
         let idx64 = smt_cast_bv(io.val, meta_i64()).expr
-        let val64 = pack_agg_to_word64(vo.env, vo.val).expr
+        let stored = pack_agg_to_word64(vo.env, vo.val)
+        let val64 = stored.expr
         let env = vo.env
         let pc = vo.continuing_pc
         let alive_arr = get_heap_expr(env, "__heap_alive", "heap_alive_0")
         let cap_arr = get_heap_expr(env, "__heap_cap", "heap_cap_0")
         let mem_arr = get_heap_expr(env, "__heap_mem", "heap_mem_0")
         let init_arr = get_heap_expr(env, "__heap_init", "heap_init_0")
-        let known_dh = extract_known_data_handle(ptr64)
-        let full_addr = "(bvadd " + ptr64 + " " + idx64 + ")"
-        if known_dh.len > 0 {
-            constrain_live_handle(ctx, known_dh)
-            emit_safety_vc(ctx, pc, "ptr_store_safety",
-                "ptr_store live & within allocated capacity",
-                "(and (bvsgt " + known_dh + " (_ bv0 64)) (bvslt " + known_dh + " (_ bv1048576 64)) (select " + alive_arr + " " + known_dh + ") (bvsge " + idx64 + " (_ bv0 64)) (bvslt " + idx64 + " (select " + cap_arr + " " + known_dh + ")))")
-        } else {
-            let data_h = "(bvlshr (bvsub " + ptr64 + " (_ bv4294967296 64)) (_ bv20 64))"
-            constrain_live_handle(ctx, data_h)
-            emit_safety_vc(ctx, pc, "ptr_store_safety",
-                "ptr_store live & within allocated capacity",
-                "(and (bvsge " + ptr64 + " (_ bv4294967296 64)) (select " + alive_arr + " " + data_h + ") (bvsge " + idx64 + " (_ bv0 64)) (bvslt " + idx64 + " (select " + cap_arr + " " + data_h + ")))")
+        let data_h = po.val.data_handle
+        if data_h == "" {
+            emit_safety_vc(ctx, pc, "ptr_store_safety", "ptr_store needs a modeled buffer data base", "false")
+            havoc_heap_contents(ctx, env)
+            return ExprOut { val: smt_bv_zero(64, true), env: env, continuing_pc: pc }
         }
-        sym_env_set(env, "__heap_mem", smt_array_expr("(store " + mem_arr + " " + full_addr + " " + val64 + ")", "arr_i64"))
-        sym_env_set(env, "__heap_init", smt_array_expr("(store " + init_arr + " " + full_addr + " true)", "arr_bool"))
+        let access = pointer_slot_index(ctx, po.val, idx64, elem_ty, "(select " + cap_arr + " " + data_h + ")")
+        let slot = access.index
+        let key = heap_slot_key_expr(data_h, slot)
+        emit_safety_vc(ctx, pc, "ptr_store_safety",
+            "ptr_store live, width-compatible, aligned & within allocated byte capacity",
+            "(and (not (= " + data_h + " (_ bv0 64))) (select " + alive_arr + " " + data_h + ") " + access.width_compatible + " " + access.in_bounds + ")")
+        let stored_mem = "(store " + mem_arr + " " + key + " " + val64 + ")"
+        let stored_init = "(store " + init_arr + " " + key + " true)"
+        let ptr_arr = get_heap_expr(env, "__heap_ptr", "heap_ptr_0")
+        let stored_handle = if stored.data_handle == "" { "(_ bv0 64)" } else { stored.data_handle }
+        let stored_ptr = "(store " + ptr_arr + " " + key + " " + stored_handle + ")"
+        if access.width_compatible != "true" {
+            // Safety VCs do not constrain later VCs. An incompatible store
+            // must forget bits, initialization and identity independently.
+            havoc_heap_contents(ctx, env)
+        }
+        sym_env_set(env, "__heap_mem", smt_array_expr(if access.width_compatible == "true" { stored_mem } else { "(ite " + access.width_compatible + " " + stored_mem + " " + get_heap_expr(env, "__heap_mem", "heap_mem_0") + ")" }, "arr_i64"))
+        sym_env_set(env, "__heap_init", smt_array_expr(if access.width_compatible == "true" { stored_init } else { "(ite " + access.width_compatible + " " + stored_init + " " + get_heap_expr(env, "__heap_init", "heap_init_0") + ")" }, "arr_bool"))
+        sym_env_set(env, "__heap_ptr", smt_array_expr(if access.width_compatible == "true" { stored_ptr } else { "(ite " + access.width_compatible + " " + stored_ptr + " " + get_heap_expr(env, "__heap_ptr", "heap_ptr_0") + ")" }, "arr_i64"))
         return ExprOut { val: smt_bv_zero(64, true), env: env, continuing_pc: pc }
     }
     if tag == "intop" {
@@ -1484,7 +1588,7 @@ fn eval_kir_expr(ctx: VcCtx, node: i64, start_env: SymEnv, start_pc: String) -> 
         }
         sym_env_set(env, agg + ".is_some", smt_bool_expr(ok_expr))
         sym_env_set(env, agg + ".value", smt_bv_expr(res_expr, m))
-        let marker = SmtVal { expr: agg, ty: "opt:" + lv.ty, bits: 0, signed: false, is_bool: false, is_array: false }
+        let marker = SmtVal { expr: agg, ty: "opt:" + lv.ty, bits: 0, signed: false, is_bool: false, is_array: false, data_handle: "" }
         sym_env_set(env, agg, marker)
         return ExprOut { val: marker, env: env, continuing_pc: pc }
     }
@@ -1562,14 +1666,25 @@ fn eval_kir_expr(ctx: VcCtx, node: i64, start_env: SymEnv, start_pc: String) -> 
             if lv.signed {
                 emit_safety_vc(ctx, pc, "arith_overflow", "signed addition no overflow", signed_add_no_overflow(lv, rv, e))
             }
-            return ExprOut { val: smt_bv_expr(e, m), env: env, continuing_pc: pc }
+            let mut val = smt_bv_expr(e, m)
+            if lv.data_handle != "" && rv.data_handle == "" { val.data_handle = lv.data_handle }
+            if lv.data_handle == "" && rv.data_handle != "" { val.data_handle = rv.data_handle }
+            if lv.data_handle != "" && rv.data_handle != "" {
+                val.data_handle = "(ite (= " + lv.data_handle + " (_ bv0 64)) " + rv.data_handle + " (ite (= " + rv.data_handle + " (_ bv0 64)) " + lv.data_handle + " (_ bv0 64)))"
+            }
+            return ExprOut { val: val, env: env, continuing_pc: pc }
         }
         if op == "-" {
             let e = "(bvsub " + lv.expr + " " + rv.expr + ")"
             if lv.signed {
                 emit_safety_vc(ctx, pc, "arith_overflow", "signed subtraction no overflow", signed_sub_no_overflow(lv, rv, e))
             }
-            return ExprOut { val: smt_bv_expr(e, m), env: env, continuing_pc: pc }
+            let mut val = smt_bv_expr(e, m)
+            if lv.data_handle != "" && rv.data_handle == "" { val.data_handle = lv.data_handle }
+            if lv.data_handle != "" && rv.data_handle != "" {
+                val.data_handle = "(ite (= " + rv.data_handle + " (_ bv0 64)) " + lv.data_handle + " (_ bv0 64))"
+            }
+            return ExprOut { val: val, env: env, continuing_pc: pc }
         }
         if op == "*" {
             let e = "(bvmul " + lv.expr + " " + rv.expr + ")"
@@ -1628,11 +1743,7 @@ fn eval_kir_expr(ctx: VcCtx, node: i64, start_env: SymEnv, start_pc: String) -> 
             return ExprOut { val: smt_bool_expr("(ite " + to.continuing_pc + " " + to.val.expr + " " + eo.val.expr + ")"), env: merged_env, continuing_pc: out_pc }
         }
         if to.val.bits > 0 && eo.val.bits > 0 {
-            let pair = smt_align_pair(to.val, eo.val)
-            let lv = pair.index_get(0)
-            let rv = pair.index_get(1)
-            let m = TypeMeta { canonical: lv.ty, bits: lv.bits, signed: lv.signed, is_bool: false, is_supported: true }
-            return ExprOut { val: smt_bv_expr("(ite " + to.continuing_pc + " " + lv.expr + " " + rv.expr + ")", m), env: merged_env, continuing_pc: out_pc }
+            return ExprOut { val: merge_bv(to.continuing_pc, to.val, eo.val), env: merged_env, continuing_pc: out_pc }
         }
         let agg = "$agg." + fmt_i64(vc_next_id(ctx, CNT_AGG))
         let t_copy = sym_env_clone(to.env)
@@ -1640,7 +1751,7 @@ fn eval_kir_expr(ctx: VcCtx, node: i64, start_env: SymEnv, start_pc: String) -> 
         bind_value_to_path(t_copy, agg, to.val)
         bind_value_to_path(e_copy, agg, eo.val)
         let merged_agg = merge_two_envs(ctx, to.continuing_pc, t_copy, e_copy)
-        let marker = SmtVal { expr: agg, ty: res_ty, bits: 0, signed: false, is_bool: false, is_array: false }
+        let marker = SmtVal { expr: agg, ty: res_ty, bits: 0, signed: false, is_bool: false, is_array: false, data_handle: "" }
         sym_env_set(merged_agg, agg, marker)
         return ExprOut { val: marker, env: merged_agg, continuing_pc: out_pc }
     }
@@ -1722,13 +1833,9 @@ fn eval_kir_expr(ctx: VcCtx, node: i64, start_env: SymEnv, start_pc: String) -> 
                     if acc_val.is_bool && bo.val.is_bool {
                         acc_val = smt_bool_expr("(ite " + take_pc + " " + bo.val.expr + " " + acc_val.expr + ")")
                     } else if acc_val.bits > 0 && bo.val.bits > 0 {
-                        let pair = smt_align_pair(bo.val, acc_val)
-                        let lv = pair.index_get(0)
-                        let rv = pair.index_get(1)
-                        let m = TypeMeta { canonical: lv.ty, bits: lv.bits, signed: lv.signed, is_bool: false, is_supported: true }
-                        acc_val = smt_bv_expr("(ite " + take_pc + " " + lv.expr + " " + rv.expr + ")", m)
+                        acc_val = merge_bv(take_pc, bo.val, acc_val)
                     } else {
-                        acc_val = SmtVal { expr: agg, ty: res_ty, bits: 0, signed: false, is_bool: false, is_array: false }
+                        acc_val = SmtVal { expr: agg, ty: res_ty, bits: 0, signed: false, is_bool: false, is_array: false, data_handle: "" }
                     }
                 }
             }
@@ -2066,10 +2173,13 @@ fn exec_kir_stmt_range(ctx: VcCtx, kir: i64, start_idx: i64, end_idx: i64, start
                     let hmid = vc_next_id(ctx, CNT_SYM)
                     let hm_sym = "havoc_heap_mem_" + fmt_i64(hmid)
                     let hi_sym = "havoc_heap_init_" + fmt_i64(hmid)
-                    ctx.decls.push("(declare-const " + hm_sym + " (Array (_ BitVec 64) (_ BitVec 64)))")
-                    ctx.decls.push("(declare-const " + hi_sym + " (Array (_ BitVec 64) Bool))")
+                    let hp_sym = "havoc_heap_ptr_" + fmt_i64(hmid)
+                    ctx.decls.push("(declare-const " + hm_sym + " (Array (_ BitVec 128) (_ BitVec 64)))")
+                    ctx.decls.push("(declare-const " + hi_sym + " (Array (_ BitVec 128) Bool))")
+                    ctx.decls.push("(declare-const " + hp_sym + " (Array (_ BitVec 128) (_ BitVec 64)))")
                     sym_env_set(havoc_env, "__heap_mem", smt_array_expr(hm_sym, "arr_i64"))
                     sym_env_set(havoc_env, "__heap_init", smt_array_expr(hi_sym, "arr_bool"))
+                    sym_env_set(havoc_env, "__heap_ptr", smt_array_expr(hp_sym, "arr_i64"))
                 }
                 if loop_body_mutates_kind(a, kir, i + 1, endw, 1) {
                     vc_mark_heap(ctx)
@@ -2216,6 +2326,7 @@ pub fn build_function_vc_bundle(a: JsonArena, fn_node: i64) -> Result[VcBundle, 
         counters: counters,
         contracts: contracts,
         inline_depth: 0,
+        buffer_widths: Vec[BufferWidth].create(),
     }
 
     let env = sym_env_new()
@@ -2355,8 +2466,10 @@ pub fn build_function_vc_bundle(a: JsonArena, fn_node: i64) -> Result[VcBundle, 
         final_decls.push("(declare-const heap_len_0 (Array (_ BitVec 64) (_ BitVec 64)))")
         final_decls.push("(declare-const heap_cap_0 (Array (_ BitVec 64) (_ BitVec 64)))")
         final_decls.push("(declare-const heap_alive_0 (Array (_ BitVec 64) Bool))")
-        final_decls.push("(declare-const heap_mem_0 (Array (_ BitVec 64) (_ BitVec 64)))")
-        final_decls.push("(declare-const heap_init_0 (Array (_ BitVec 64) Bool))")
+        final_decls.push("(declare-const heap_mem_0 (Array (_ BitVec 128) (_ BitVec 64)))")
+        final_decls.push("(declare-const heap_init_0 (Array (_ BitVec 128) Bool))")
+        // Unmodeled initial words carry no proven pointer identity.
+        final_decls.push("(define-fun heap_ptr_0 () (Array (_ BitVec 128) (_ BitVec 64)) ((as const (Array (_ BitVec 128) (_ BitVec 64))) (_ bv0 64)))")
     }
     if uses_word {
         final_decls.push("(declare-const word_cap_0 (Array (_ BitVec 64) (_ BitVec 64)))")

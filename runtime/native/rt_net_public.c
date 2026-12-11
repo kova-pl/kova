@@ -246,7 +246,13 @@ bool keel_net_egress_check(const char* host, int64_t port) {
     return egress_check(host, port, NULL, false);
 }
 
-enum { DNS_WORKERS = 2, DNS_QUEUE_CAPACITY = 64, DNS_HOST_CAPACITY = 1025 };
+enum {
+    DNS_WORKERS = 4,
+    DNS_MAX_WORKERS = 32,
+    DNS_QUEUE_CAPACITY = 512,
+    DNS_MAX_QUEUE_CAPACITY = 4096,
+    DNS_HOST_CAPACITY = 1025,
+};
 
 typedef struct dns_job {
     atomic_uint refs;
@@ -258,10 +264,11 @@ typedef struct dns_job {
     struct addrinfo* addresses;
 } dns_job_t;
 
-static keel_offload_pool_t* dns_pool;
+static bool dns_started;
 static keel_os_mutex_t dns_gate;
 static keel_os_cond_t dns_available;
-static dns_job_t* dns_queue[DNS_QUEUE_CAPACITY];
+static dns_job_t** dns_queue;
+static size_t dns_capacity;
 static size_t dns_head;
 static size_t dns_count;
 
@@ -290,51 +297,58 @@ static struct addrinfo* lookup(const char* host, const char* service, int type, 
     return getaddrinfo(host, service, &hints, &addresses) == 0 ? addresses : NULL;
 }
 
-static int64_t dns_run(void* arg) {
-    dns_job_t* job = arg;
-    if (!atomic_load_explicit(&job->abandoned, memory_order_acquire)) {
-        job->addresses = lookup(job->host, job->service, job->socket_type, 0);
-    }
-    return 0;
-}
-
-static void dns_dispatch(void* unused) {
+static void dns_worker(void* unused) {
     (void)unused;
     for (;;) {
         keel_os_mutex_lock(&dns_gate);
         while (!dns_count) keel_os_cond_wait(&dns_available, &dns_gate, 0);
         dns_job_t* job = dns_queue[dns_head];
-        dns_head = (dns_head + 1) % DNS_QUEUE_CAPACITY;
+        dns_queue[dns_head] = NULL;
+        dns_head = (dns_head + 1) % dns_capacity;
         --dns_count;
         keel_os_mutex_unlock(&dns_gate);
 
         if (!atomic_load_explicit(&job->abandoned, memory_order_acquire)) {
-            (void)keel_offload_pool_run(dns_pool, dns_run, job, NULL, NULL);
+            job->addresses = lookup(job->host, job->service, job->socket_type, 0);
         }
         /* Publication happens before the completion latch releases the caller.
-         * The dispatcher still owns a reference if the caller has left. */
+         * The worker still owns a reference if the caller has left. */
         keel_completion_complete(&job->done);
         dns_release(job);
     }
 }
 
+static unsigned dns_setting(const char* name, unsigned fallback, unsigned maximum) {
+    const char* value = getenv(name);
+    if (!value) return fallback;
+    unsigned number = 0;
+    for (; *value; ++value) {
+        if (*value < '0' || *value > '9') return fallback;
+        number = number * 10 + (unsigned)(*value - '0');
+        if (number > maximum) return fallback;
+    }
+    return number ? number : fallback;
+}
+
 static void dns_init(void) {
+    /* The process-wide pool reads these settings once on first DNS use. */
+    const unsigned workers = dns_setting("KEEL_DNS_WORKERS", DNS_WORKERS, DNS_MAX_WORKERS);
+    dns_capacity = dns_setting("KEEL_DNS_QUEUE_CAPACITY", DNS_QUEUE_CAPACITY, DNS_MAX_QUEUE_CAPACITY);
     if (!keel_os_mutex_init(&dns_gate)) return;
     if (!keel_os_cond_init(&dns_available)) {
         keel_os_mutex_destroy(&dns_gate);
         return;
     }
-    dns_pool = keel_offload_pool_create(DNS_WORKERS, DNS_WORKERS);
-    unsigned started = 0;
-    while (dns_pool && started < DNS_WORKERS) {
-        keel_os_thread_t dispatcher;
-        if (!keel_os_thread_start(&dispatcher, dns_dispatch, NULL)) break;
-        keel_os_thread_detach(dispatcher);
-        ++started;
+    dns_queue = calloc(dns_capacity, sizeof(*dns_queue));
+    for (unsigned i = 0; dns_queue && i < workers; ++i) {
+        keel_os_thread_t worker;
+        if (!keel_os_thread_start(&worker, dns_worker, NULL)) break;
+        keel_os_thread_detach(worker);
+        dns_started = true;
     }
-    if (!started) {
-        if (dns_pool) keel_offload_pool_destroy(dns_pool);
-        dns_pool = NULL;
+    if (!dns_started) {
+        free(dns_queue);
+        dns_queue = NULL;
         keel_os_cond_destroy(&dns_available);
         keel_os_mutex_destroy(&dns_gate);
     }
@@ -348,14 +362,77 @@ static BOOL CALLBACK dns_init_once(PINIT_ONCE once, PVOID arg, PVOID* context) {
     return TRUE;
 }
 static bool dns_ready(void) {
-    return InitOnceExecuteOnce(&dns_once, dns_init_once, NULL, NULL) && dns_pool;
+    return InitOnceExecuteOnce(&dns_once, dns_init_once, NULL, NULL) && dns_started;
 }
 #else
 static pthread_once_t dns_once = PTHREAD_ONCE_INIT;
 static bool dns_ready(void) {
-    return pthread_once(&dns_once, dns_init) == 0 && dns_pool;
+    return pthread_once(&dns_once, dns_init) == 0 && dns_started;
 }
 #endif
+
+static dns_job_t* dns_create_job(const char* host, size_t host_length,
+                                 const char* service, int type) {
+    dns_job_t* job = calloc(1, sizeof(*job));
+    if (!job) return NULL;
+    atomic_init(&job->refs, 2); /* Waiter and queue, once admitted. */
+    atomic_init(&job->abandoned, false);
+    keel_completion_init(&job->done);
+    memcpy(job->host, host, host_length + 1);
+    memcpy(job->service, service, strlen(service) + 1);
+    job->socket_type = type;
+    return job;
+}
+
+static bool dns_enqueue_locked(dns_job_t* job) {
+    if (dns_count == dns_capacity) return false;
+    dns_queue[(dns_head + dns_count) % dns_capacity] = job;
+    ++dns_count;
+    keel_os_cond_signal(&dns_available);
+    return true;
+}
+
+static struct addrinfo* dns_wait(dns_job_t* job, keel_cancel_state_t* cancel, uint64_t deadline) {
+    struct addrinfo* addresses = NULL;
+    if (keel_completion_wait(&job->done, cancel, deadline) == KEEL_WAIT_OK) {
+        addresses = job->addresses;
+        job->addresses = NULL;
+    } else {
+        atomic_store_explicit(&job->abandoned, true, memory_order_release);
+    }
+    dns_release(job);
+    return addresses;
+}
+
+/* Queue a whole test burst before letting workers dequeue anything. Uses
+ * the same admission, resolver, and completion paths as resolve(). */
+int64_t keel_net_dns_burst_for_test(void) {
+    dns_job_t* jobs[256];
+    size_t submitted = 0;
+    if (!keel_default_reactor() || !dns_ready()) return 0;
+
+    keel_os_mutex_lock(&dns_gate);
+    for (; submitted < sizeof(jobs) / sizeof(*jobs); ++submitted) {
+        dns_job_t* job = dns_create_job("localhost", sizeof("localhost") - 1, "80", SOCK_STREAM);
+        if (!job || !dns_enqueue_locked(job)) {
+            free(job);
+            break;
+        }
+        jobs[submitted] = job;
+    }
+    keel_os_mutex_unlock(&dns_gate);
+
+    int64_t completed = 0;
+    const uint64_t deadline = keel_monotonic_now_ns() + UINT64_C(15000000000);
+    for (size_t i = 0; i < submitted; ++i) {
+        struct addrinfo* addresses = dns_wait(jobs[i], NULL, deadline);
+        if (addresses) {
+            ++completed;
+            freeaddrinfo(addresses);
+        }
+    }
+    return completed;
+}
 
 typedef enum {
     RESOLVE_DESTINATION,
@@ -381,35 +458,17 @@ static struct addrinfo* resolve(const char* host, int64_t port, int type, resolv
     if (mode == RESOLVE_BIND && !keel_net_egress_check(host, port)) return NULL;
     if (!dns_ready()) return NULL;
 
-    dns_job_t* job = calloc(1, sizeof(*job));
+    dns_job_t* job = dns_create_job(host, host_length, service, type);
     if (!job) return NULL;
-    atomic_init(&job->refs, 2);
-    atomic_init(&job->abandoned, false);
-    keel_completion_init(&job->done);
-    memcpy(job->host, host, host_length + 1);
-    memcpy(job->service, service, strlen(service) + 1);
-    job->socket_type = type;
 
     keel_os_mutex_lock(&dns_gate);
-    if (dns_count == DNS_QUEUE_CAPACITY) {
-        keel_os_mutex_unlock(&dns_gate);
+    bool queued = dns_enqueue_locked(job);
+    keel_os_mutex_unlock(&dns_gate);
+    if (!queued) {
         free(job);
         return NULL;
     }
-    dns_queue[(dns_head + dns_count) % DNS_QUEUE_CAPACITY] = job;
-    ++dns_count;
-    keel_os_cond_signal(&dns_available);
-    keel_os_mutex_unlock(&dns_gate);
-
-    struct addrinfo* addresses = NULL;
-    if (keel_completion_wait(&job->done, cancel, 0) == KEEL_WAIT_OK) {
-        addresses = job->addresses;
-        job->addresses = NULL;
-    } else {
-        atomic_store_explicit(&job->abandoned, true, memory_order_release);
-    }
-    dns_release(job);
-    return addresses;
+    return dns_wait(job, cancel, 0);
 }
 
 static bool numeric_address(const struct addrinfo* address, char* text, keel_socklen_t capacity) {

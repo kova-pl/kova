@@ -16,9 +16,19 @@ fn move_flow_start(st: CompilerState) {
     let _defer_count: i64 = ivec_push(graph, 0)
     let _capture: i64 = ivec_push(graph, 0)
     let _obligations: i64 = ivec_push(graph, ivec_new())
+    let _suspend_calls: i64 = ivec_push(graph, svec_new())
+    // The most recent boolean result keeps detached true/false exits. Its
+    // join is used by value consumers; condition consumers reuse the exits.
+    let condition: i64 = svec_new()
+    let _value: i64 = svec_push(condition, "")
+    let _condition: i64 = ivec_push(graph, condition)
+    let _condition_join: i64 = ivec_push(graph, -1)
+    let _true_exit: i64 = ivec_push(graph, -1)
+    let _false_exit: i64 = ivec_push(graph, -1)
     write_state_cell(st.move_flow, graph)
     write_state_cell(st.placed_refs, svec_new())
     write_state_cell(st.placement_depths, ivec_new())
+    write_state_cell(st.placement_origins, ivec_new())
     write_state_cell(st.parameter_count, 0)
     st.bind_locals.clear()
     flow_select(st, flow_label(st))
@@ -26,7 +36,8 @@ fn move_flow_start(st: CompilerState) {
 
 // Operations are read (1), move (2), initialize (3), move during a
 // live defer borrow (4), run defer (5), exit (6), overwrite (7),
-// copy (8), observe a Result (9), and initialize a borrowed parameter (10).
+// copy (8), observe a Result (9), initialize a borrowed parameter (10),
+// and check a sync guard at a potentially suspending call (13).
 fn flow_node(graph: i64, op: i64, binding: i64, pos: i64) -> i64 {
     let node: i64 = ivec_new()
     let _op: i64 = ivec_push(node, op)
@@ -79,6 +90,12 @@ fn flow_step(st: CompilerState, target: i64) {
 }
 
 fn flow_split(st: CompilerState, condition: String) -> i64 {
+    let graph: i64 = read_state_cell(st.move_flow)
+    if graph != 0 && flow_current(st) == ivec_get(graph, 11) &&
+        !str_eq(condition, "") && str_eq(condition, svec_get(ivec_get(graph, 10), 0)) {
+        flow_select(st, ivec_get(graph, 12))
+        return ivec_get(graph, 13)
+    }
     let start: i64 = flow_current(st)
     let yes: i64 = flow_label(st)
     let no: i64 = flow_label(st)
@@ -96,6 +113,24 @@ fn flow_join(st: CompilerState, other: i64) {
     let join: i64 = flow_label(st)
     flow_link(st, other, join)
     flow_step(st, join)
+}
+
+fn flow_boolean_result(st: CompilerState, condition: String, yes: i64, no: i64) {
+    flow_select(st, yes)
+    flow_join(st, no)
+    let graph: i64 = read_state_cell(st.move_flow)
+    if graph != 0 {
+        svec_set(ivec_get(graph, 10), 0, condition)
+        ivec_set(graph, 11, flow_current(st))
+        ivec_set(graph, 12, yes)
+        ivec_set(graph, 13, no)
+    }
+}
+
+fn flow_boolean_not(st: CompilerState, operand: String, result: String) {
+    let no: i64 = flow_split(st, operand)
+    let yes: i64 = flow_current(st)
+    flow_boolean_result(st, result, no, yes)
 }
 
 fn literal_match_key(scrutinee: String) -> String {
@@ -186,7 +221,7 @@ fn flow_pattern_match_end(st: CompilerState, match_graph: i64, routes: i64) {
     flow_select(st, ivec_get(match_graph, 1))
 }
 
-const FLOW_USING: i64 = 4
+const FLOW_OWNED_CAPTURE: i64 = 5
 const FLOW_EXIT_UNKNOWN: i64 = -1
 
 fn flow_binding_event(st: CompilerState, id: i64, op: i64, pos: i64) {
@@ -198,7 +233,6 @@ fn flow_binding_event(st: CompilerState, id: i64, op: i64, pos: i64) {
     // scopes have released or reused their variable table slots.
     let binding: i64 = ivec_get(st.var_positions, id)
     let mut operation: i64 = op
-    let record = using_record(st, id)
     if op == 2 {
         let pin = active_island_pin(st, id)
         if pin >= 0 {
@@ -207,16 +241,9 @@ fn flow_binding_event(st: CompilerState, id: i64, op: i64, pos: i64) {
             return
         }
     }
-    if op == 2 && !str_eq(record, "") {
-        if id < read_state_cell(st.closure_base) {
-            report_error_at(st, pos, "E0910", "cannot consume a using binding captured from an enclosing scope")
-        } else {
-            using_set_armed(st, record, false)
-        }
-    }
     if op == 1 {
         flow_capture_read(graph, id, binding)
-    } else if op == 2 || op == 3 || op == 10 || op == 11 {
+    } else if op == 2 || op == 3 || op == 10 {
         let tracked: i64 = ivec_get(graph, 2)
         let mut obligation: i64 = 0
         if op == 3 || op == 10 {
@@ -225,10 +252,6 @@ fn flow_binding_event(st: CompilerState, id: i64, op: i64, pos: i64) {
                 obligation = 3
                 operation = 3
             }
-        }
-        if op == 11 {
-            obligation = FLOW_USING
-            operation = 3
         }
         if (obligation != 0 || op == 2) && !contains_number(tracked, binding) {
             let _binding: i64 = ivec_push(tracked, binding)
@@ -239,6 +262,29 @@ fn flow_binding_event(st: CompilerState, id: i64, op: i64, pos: i64) {
         }
     }
     flow_step(st, flow_node(graph, operation, binding, pos))
+}
+
+fn report_live_sync_guard(st: CompilerState, binding: i64, pos: i64, callee: String) {
+    report_error_at_with_trace(st, pos, "E0975",
+        "cannot call potentially suspending function `" + callee + "` while `@sync_lock_guard` `" +
+        token_text(st, binding) + "` is live in lexical scope; drop/unlock guard first or use cooperative `CoMutex`", callee)
+}
+
+fn flow_check_sync_guard(st: CompilerState, binding: i64, pos: i64, callee: String) {
+    let graph: i64 = read_state_cell(st.move_flow)
+    if graph == 0 {
+        report_live_sync_guard(st, binding, pos, callee)
+        return
+    }
+    let tracked: i64 = ivec_get(graph, 2)
+    if !contains_number(tracked, binding) {
+        let _binding: i64 = ivec_push(tracked, binding)
+        let _obligation: i64 = ivec_push(ivec_get(graph, 8), 0)
+    }
+    let node: i64 = flow_node(graph, 13, binding, pos)
+    let call: i64 = svec_push(ivec_get(graph, 9), callee)
+    let _call: i64 = ivec_push(ivec_get(ivec_get(graph, 0), node), call)
+    flow_step(st, node)
 }
 
 fn flow_reg_var(st: CompilerState, pos: i64, ty: i64, is_mut: i64) -> String {
@@ -291,10 +337,6 @@ fn operand_binding(st: CompilerState, operand: String, allow_field: bool) -> i64
 
 fn flow_move_operand(st: CompilerState, pos: i64, operand: String) {
     let binding = operand_binding(st, operand, true)
-    if !str_eq(using_record(st, binding), "") && operand_binding(st, operand, false) < 0 {
-        report_error_at(st, pos, "E0910", "cannot partially move a using binding")
-        return
-    }
     flow_binding_event(st, binding, 2, pos)
 }
 
@@ -331,9 +373,6 @@ fn flow_value_use(st: CompilerState, pos: i64, value: String, ty: i64, use: i64)
         flow_move_operand(st, pos, value)
     } else if linear_obligation(st, ty) != 0 {
         flow_binding_event(st, operand_binding(st, value, true), use, pos)
-    } else {
-        let binding = operand_binding(st, value, false)
-        if !str_eq(using_record(st, binding), "") { flow_binding_event(st, binding, use, pos) }
     }
 }
 
@@ -513,7 +552,10 @@ struct MoveAnalysis {
 fn report_move_failure(st: CompilerState, analysis: MoveAnalysis, pos: i64, code: String, message: String) {
     if !contains_number(analysis.reported, pos) {
         let _reported: i64 = ivec_push(analysis.reported, pos)
-        report_error_at(st, pos, code, message + " `" + token_text(st, analysis.binding) + "`")
+        let suffix = if analysis.binding >= 0 && ivec_get(st.tok_kinds, analysis.binding) == 1 {
+            " `" + token_text(st, analysis.binding) + "`"
+        } else { "" }
+        report_error_at(st, pos, code, message + suffix)
     }
 }
 
@@ -570,13 +612,15 @@ fn solve_move_region(st: CompilerState, analysis: MoveAnalysis, first: i64, limi
             let deferred = defer_move_states(st, analysis, ivec_get(node, 1), moved)
             states = if op == 12 { states | deferred } else { deferred }
         } else if ivec_get(node, 1) == analysis.binding {
-            if op == 1 && moved == 1 {
-                let code = if analysis.obligation == FLOW_USING { "E0910" } else { "E0208" }
-                report_move_failure(st, analysis, pos, code, "use of moved value")
+            if op == 13 && moved == 0 {
+                if !contains_number(analysis.reported, pos) {
+                    let _reported: i64 = ivec_push(analysis.reported, pos)
+                    report_live_sync_guard(st, analysis.binding, pos, svec_get(ivec_get(analysis.graph, 9), ivec_get(node, 4)))
+                }
+            } else if op == 1 && moved == 1 {
+                report_move_failure(st, analysis, pos, "E0208", "use of moved value")
             } else if op == 2 || op == 4 {
-                if analysis.obligation == FLOW_USING && moved == 1 {
-                    report_move_failure(st, analysis, pos, "E0910", "use of moved value")
-                } else if op == 4 {
+                if op == 4 {
                     report_move_failure(st, analysis, pos, "E0208", "active `defer` reads the moved value")
                 } else if analysis.obligation == 3 {
                     report_move_failure(st, analysis, pos, "E0713", "cannot move borrowed `@unique` value")
@@ -585,17 +629,13 @@ fn solve_move_region(st: CompilerState, analysis: MoveAnalysis, first: i64, limi
             } else if op == 3 {
                 states = 1
             } else if (op == 6 || op == 7) && moved == 0 {
-                if analysis.obligation == FLOW_USING && op == 7 {
-                    report_move_failure(st, analysis, pos, "E0910", "overwriting armed using binding")
-                } else if analysis.obligation == 1 {
+                if analysis.obligation == 1 || analysis.obligation == FLOW_OWNED_CAPTURE {
                     report_move_failure(st, analysis, pos, "E0709", "live `@unique` resource would be lost")
                 } else if analysis.obligation == 2 {
                     report_move_failure(st, analysis, pos, "E0711", "unobserved Result would be lost")
                 }
             } else if op == 8 && moved == 0 {
-                if analysis.obligation == FLOW_USING {
-                    report_move_failure(st, analysis, pos, "E0910", "implicit copy of a using binding")
-                } else if analysis.obligation == 1 || analysis.obligation == 3 {
+                if analysis.obligation == 1 || analysis.obligation == 3 || analysis.obligation == FLOW_OWNED_CAPTURE {
                     report_move_failure(st, analysis, pos, "E0713", "implicit copy of `@unique` value")
                 } else if analysis.obligation == 2 {
                     report_move_failure(st, analysis, pos, "E0710", "implicit copy of unobserved Result")
@@ -641,7 +681,7 @@ fn check_move_binding(st: CompilerState, graph: i64, binding: i64, obligation: i
     }
     let analysis: MoveAnalysis = MoveAnalysis { graph: graph, binding: binding, reported: ivec_new(), summaries: summaries, obligation: obligation }
     let mut initial: i64 = 0
-    if obligation != 0 {
+    if obligation != 0 && obligation != FLOW_OWNED_CAPTURE {
         initial = 1
     }
     let _exit: i64 = solve_move_region(st, analysis, 0, count, -1, initial)

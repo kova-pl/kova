@@ -164,7 +164,7 @@ class TestV050BreakingCompilerSyntaxUpgrade(unittest.TestCase):
         self.assertIn("pub struct BudgetArenaMgr", mem_src)
         self.assertIn("pub struct GenPool64Mgr", mem_src)
         self.assertIn("pub fn __block_slab_create(", mem_src)
-        self.assertIn("MutIsland[T, ArenaMgr].create(", swap_src)
+        self.assertIn("MutIsland[T, ArenaMgr].create_with_budget(", swap_src)
         self.assertIn("pub struct BufferBuilder[T]", blocks_src)
         self.assertIn("pub struct Block[T]", blocks_src)
         self.assertIn("pub struct SharedBuffer[T]", blocks_src)

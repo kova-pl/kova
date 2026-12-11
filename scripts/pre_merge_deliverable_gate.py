@@ -182,7 +182,7 @@ def check_wasm(revisions: RevisionRange, verdict: Verdict) -> None:
         raise GateError("install Node.js with node:test and Response support")
     with tempfile.TemporaryDirectory(prefix="kova-gate-wasm-") as temporary:
         root = Path(temporary)
-        revisions.extract(root, "tests/wasm", "std", "runtime", "x")
+        revisions.extract(root, "tests/wasm", "std", "runtime", "core", "x")
         env = {**os.environ, "STD_DIR": str(root / "std"), "KEEL_SOURCE_ROOT": str(root),
                "KEEL_WASM_RUNTIME_DIR": str(runtime),
                "FORCE_COLOR": "0", "NODE_OPTIONS": ""}
