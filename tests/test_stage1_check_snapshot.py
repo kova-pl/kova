@@ -137,6 +137,7 @@ fn main() {
     let empty: [0]i64 = [0; 0]
     let values = [1, 2, 3]
     let triple: (i64, i64, i64) = (1, 2, 3)
+    while let Some(item) = next_value() { consume(item) }
 }
 """, encoding="utf-8")
         assert_syntax_clean(compiler, arrays)
