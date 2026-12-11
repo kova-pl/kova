@@ -134,6 +134,22 @@ fn target() -> i64 {
         self.assertEqual(loop[-1][0]["name"], "loop_invariant")
         self.assertEqual(loop[-1][0]["typed_expr"][:2], ["bin", "<="])
 
+    def test_contract_specialization_survives_contract_arena_teardown(self):
+        source = self.source("""\
+@pure
+fn identity[T](value: T) -> T { return value }
+
+@requires(identity[i64](x) == x)
+fn target(x: i64) -> i64 { return identity(x) }
+
+fn main() -> i64 { return target(7) - 7 }
+""")
+        analysis = self.directory / "analysis.json"
+        self.invoke("check", source, f"--emit-analysis={analysis}")
+        target = next(fn for fn in json.loads(analysis.read_text())["functions"] if fn["name"] == "target")
+        self.assertEqual(target["annotations"][0]["typed_expr"][2][0], "call")
+        self.invoke("run", source)
+
     def test_mutable_and_unique_arguments_are_forwarded(self):
         self.invoke("check", FIXTURE)
         self.invoke("run", FIXTURE)

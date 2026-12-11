@@ -7,7 +7,7 @@ import kinds
 import runtime_abi
 import state
 import std.collections.{Vec}
-import std.mem.{ArenaMgr}
+import std.mem.{ArenaMgr, __current_arena}
 
 // The verifier's existing labeled string clauses have their own expression
 // language. Unlabeled clauses use the source frontend and its type system.
@@ -89,7 +89,9 @@ fn hir_contract_expression(st: CompilerState, entry: i64, return_type: i64) -> S
         return ""
     }
     defer fn_hir_arena.destroy()
-    let capture = with (mem: fn_hir_arena) { hir_contract_capture() }
+    let declaration_arena = __current_arena()
+    let mut parsing = st
+    parsing.contract_declaration_arena = Some(declaration_arena)
     let previous = read_state_cell(st.contract_context)
     let previous_result = read_state_cell(st.contract_result_binding)
     let flow = read_state_cell(st.move_flow)
@@ -113,16 +115,26 @@ fn hir_contract_expression(st: CompilerState, entry: i64, return_type: i64) -> S
     if result {
         let _binding = reg_named_var(st, pos, "result", return_type, 0)
     }
-    let value = hir_contract_parse(st, capture, first, end, pos, name)
-    if value == "" { return "" }
-    let checked = with (mem: fn_hir_arena) { fn_hir_arena.evacuate(value) }
-    if read_state_cell(st.analysis_site_index) != 0 { let _saved = st.checked_contracts.insert(pos, checked) }
+    let checked = with (mem: fn_hir_arena) {
+        let value = hir_contract_parse(parsing, hir_contract_capture(), first, end, name)
+        fn_hir_arena.evacuate(value)
+    }
+    if checked != "" && read_state_cell(st.analysis_site_index) != 0 {
+        let _saved = st.checked_contracts.insert(pos, checked)
+    }
     return checked
 }
 
 fn hir_contract_parse(mut st: CompilerState, capture: HirFrontendCapture, first: i64,
-                      end: i64, pos: i64, name: String) -> String {
+                      end: i64, name: String) -> String {
     st.hir_frontend_capture = Some(capture)
+    st.numeric_nodes = ivec_new()
+    st.kir_inline_location_files = 0
+    let previous_inline = read_state_cell(st.inline_mode)
+    let previous_buffer = begin_capture(st)
+    write_state_cell(st.inline_mode, 1)
+    defer write_state_cell(st.inline_mode, previous_inline)
+    defer write_state_cell(st.kir_buf, previous_buffer)
     set_pos(st, first)
     let before = error_count(st)
     let value = parse_expected(st, TY_BOOL)
@@ -136,7 +148,8 @@ fn hir_contract_parse(mut st: CompilerState, capture: HirFrontendCapture, first:
         report_error_at(st, first, "E0891", "unsupported expression in @" + name + " contract")
         return ""
     }
-    return value
+    let prelude = buf_as_str(read_state_cell(st.kir_buf))
+    return if prelude == "" { value } else { kir_block(prelude, value) }
 }
 
 fn hir_contracts_check(st: CompilerState, subject: i64, return_type: i64, statement: bool) {
