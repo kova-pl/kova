@@ -54,6 +54,28 @@ def test_rule_cards(kova):
     assert json.loads(kova.run("explain", "--diagnostic", "E0980", status=1).stdout)["error"] == "unknown diagnostic code"
 
 
+def test_aggregate_parameter_returns(kova):
+    # Check each return independently so another error cannot mask a bypass.
+    for borrowed_type in ("[]u8", "ref Payload"):
+        for result_type, expression in (
+            (f"Option[{borrowed_type}]", "Some(input)"),
+            (f"Result[{borrowed_type}, i64]", "Ok(input)"),
+            (f"Result[i64, {borrowed_type}]", "Err(input)"),
+            (f"({borrowed_type}, i64)", "(input, 1)"),
+            ("Wrapped", "Wrapped { item: input }"),
+            ("Option[Wrapped]", "Some(Wrapped { item: input })"),
+        ):
+            for explicit in (True, False):
+                body = f"return {expression}" if explicit else expression
+                source = kova.source("aggregate_return.keel", f"""
+struct Payload {{ value: i64 }}
+struct Wrapped {{ item: {borrowed_type} }}
+fn leak(input: {borrowed_type}) -> {result_type} {{ {body} }}
+""")
+                errors = kova.diagnostics(source)
+                assert [d["code"] for d in errors] == ["E0712"], (body, result_type, errors)
+
+
 def test_capsule_moves(kova):
     prefix = "import std.bytes.verified_frame.{ExternalBufferCapsule}\n"
     lost = kova.source("lost_capsule.keel", prefix + """
@@ -82,6 +104,7 @@ if __name__ == "__main__":
     with TemporaryDirectory() as directory:
         compiler = Compiler(Path(sys.argv[1]).resolve(), Path(directory))
         test_d3_repairs(compiler)
+        test_aggregate_parameter_returns(compiler)
         test_rule_cards(compiler)
         test_capsule_moves(compiler)
     print("C8 D3 diagnostic CLI tests passed")

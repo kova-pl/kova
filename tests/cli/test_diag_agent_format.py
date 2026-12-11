@@ -79,7 +79,7 @@ fn leak() -> View {
     return wrap(items[..])
 }
 """)
-    assert {d["code"] for d in kova.diagnostics(borrowed)} == {"E0707"}
+    assert {d["code"] for d in kova.diagnostics(borrowed)} == {"E0707", "E0712"}
 
     source = kova.source("optional_move.keel", """
 @unique
