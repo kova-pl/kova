@@ -3695,6 +3695,19 @@ fn parse_container_for(st: CompilerState, pos: i64, ty: i64, value: String, firs
     emit_activation_loop_exit(st)
 }
 
+fn is_bind_projection(st: CompilerState, value: String) -> bool {
+    let values = read_state_cell(st.placed_refs)
+    let origins = read_state_cell(st.placement_origins)
+    let mut i = svec_len(values)
+    while i > 0 {
+        i -= 1
+        if ivec_get(origins, i) % 4 == PLACEMENT_BIND && str_eq(svec_get(values, i), value) {
+            return true
+        }
+    }
+    return false
+}
+
 fn parse_let(st: CompilerState) {
     if destructuring_start(st) {
         parse_destructuring_let(st)
@@ -3717,12 +3730,6 @@ fn parse_let(st: CompilerState) {
     if !expect_kind(st, 61, "`=` in a variable declaration") {
         return
     }
-    let is_bind_rhs: bool = peek_kind(st) == 1 && str_eq(peek_text(st), "bind") && peek_kind_at(st, 1) == 91
-    if is_mut != 0 && is_bind_rhs {
-        report_error_at(st, name_pos, "E0930",
-            "[HIR_VOM_READONLY_PROJECTION] read-only `bind[T]` projection cannot be bound to `let mut`; repair: use immutable `let " +
-            token_text(st, name_pos) + " = bind[...](...)`")
-    }
     if peek_kind(st) == 1 && str_eq(peek_text(st), "meta") && peek_kind_at(st, 1) == 46 &&
         str_eq(token_text(st, cur_pos(st) + 2), "builder") {
         parse_builder_decl(st, name_pos, ty)
@@ -3733,6 +3740,12 @@ fn parse_let(st: CompilerState) {
     let mut init: String = parse_expected(st, ty)
     let sensitivity = end_sensitive_value(st, enclosing, init_pos)
     if sensitivity != 0 { mark_sensitive_expression(st) }
+    let is_bind_rhs = is_bind_projection(st, init)
+    if is_mut != 0 && is_bind_rhs {
+        report_error_at(st, name_pos, "E0930",
+            "[HIR_VOM_READONLY_PROJECTION] read-only `bind[T]` projection cannot be bound to `let mut`; repair: use immutable `let " +
+            token_text(st, name_pos) + " = bind[...](...)`")
+    }
     let evacuation = read_state_cell(st.evacuated_from)
     let else_pos = cur_pos(st)
     if consume_kw(st, "else") {
