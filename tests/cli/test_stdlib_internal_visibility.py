@@ -65,11 +65,11 @@ fn main() -> i64 {{
 def test_indirect_runtime_import_keeps_core_symbols_internal(kova):
     kova.source("relay.keel", "package relay\nimport rt.atomic\n")
     source = kova.source("consumer.keel", """import relay
-fn main() -> i64 { return builtin.to[i64](memory_order_code(.Relaxed)) }
+fn main() -> void { atomic_fence_acq_rel() }
 """)
     [diagnostic] = kova.diagnostics(source)
     assert diagnostic["code"] == "E0925"
-    assert "cannot access internal symbol `core.atomic.memory_order_code`" in diagnostic["message"]
+    assert "cannot access internal symbol `core.atomic.atomic_fence_acq_rel`" in diagnostic["message"]
 
 
 def test_bundled_x_modules_can_use_internal_symbols(kova):
