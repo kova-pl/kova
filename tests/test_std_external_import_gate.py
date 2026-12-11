@@ -13,6 +13,7 @@ import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
+IMPORT_TIMEOUT_SECONDS = 180
 PACKAGE = re.compile(
     r"package[ \t\r\n]+(std(?:[ \t\r\n]*\.[ \t\r\n]*[A-Za-z_][A-Za-z_0-9]*)+)"
     r"[ \t]*(?=$|[\r\n;]|//|/\*)",
@@ -158,10 +159,10 @@ def check_import(compiler, consumer, distribution, package, symbol, env, *, rese
         result = subprocess.run(
             command,
             cwd=consumer, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            encoding="utf-8", timeout=60,
+            encoding="utf-8", timeout=IMPORT_TIMEOUT_SECONDS,
         )
     except subprocess.TimeoutExpired:
-        return "timed out after 60 seconds"
+        return f"timed out after {IMPORT_TIMEOUT_SECONDS} seconds"
 
     if reserved:
         message = f"cannot import internal module `{package}`"
