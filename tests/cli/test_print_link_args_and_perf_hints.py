@@ -245,6 +245,16 @@ pub fn exercise(value: Small, addr: i64) -> i64 {
 """)
         self.assertEqual(self.warnings(source, "--perf-hints", "--format=agent"), [])
 
+    def test_default_lint_warns_on_sixty_four_byte_parameter(self):
+        source = self.write("boundary.kova", """struct Boundary { words: [8]i64 }
+fn consume(value: Boundary) -> i64 { return value.words[0] }
+""")
+        proc = subprocess.run([BUILD / KOVA, "lint", source, "--no-baseline", "--deny-warnings", "--format=json"],
+                              cwd=self.work, text=True, capture_output=True, timeout=180)
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        warnings = json.loads(proc.stdout)["warnings"]
+        self.assertTrue(any(item["code"] == "W1207" and "64 bytes" in item["message"] for item in warnings), warnings)
+
 
 if __name__ == "__main__":
     unittest.main()
