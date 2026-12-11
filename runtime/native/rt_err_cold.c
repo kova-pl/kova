@@ -440,6 +440,10 @@ static void* cold_err_try_alloc(cold_err_packet_t* packet, size_t size) {
         packet->tail = block;
         packet->pins = 0;
         packet->aggregate_seen = false;
+        keel_rt_atomic_add(&cold_err_live, 1, memory_order_relaxed);
+#if !defined(KEEL_WASM_MINIMAL)
+        keel_perf_count(KEEL_PERF_cold_err_allocs_total, 1);
+#endif
     }
     block->next = next;
     packet->blocks = block;
@@ -455,15 +459,11 @@ static void* cold_err_alloc(cold_err_packet_t* packet, size_t size) {
     return data;
 }
 
-/* Include the two terminators in the same allocation as the owning record. */
-static size_t cold_err_record_size(size_t prefix, const char* first, const char* second) {
-    size_t first_size = strlen(first) + 1;
-    size_t second_size = strlen(second) + 1;
-    if (first_size > SIZE_MAX - prefix || second_size > SIZE_MAX - prefix - first_size) {
-        keel_trap("cold error size overflow");
-        return 0;
-    }
-    return prefix + first_size + second_size;
+#if !defined(KOVA_RT_PURE_COLD_VIEW)
+static size_t cold_err_record_size(size_t prefix, size_t first, size_t second) {
+    if (first <= SIZE_MAX - prefix && second <= SIZE_MAX - prefix - first) return prefix + first + second;
+    keel_trap("cold error size overflow");
+    return 0;
 }
 
 static void cold_err_copy_pair(char* dst, const char* first, const char* second,
@@ -476,16 +476,11 @@ static void cold_err_copy_pair(char* dst, const char* first, const char* second,
 KEEL_WASM_ABI keel_cold_err_t keel_cold_err_from_report(const char* code, const char* msg, const char* context, uint32_t site_id) {
     if (!code) code = "";
     if (!msg) msg = "";
-    size_t size = cold_err_record_size(sizeof(cold_err_packet_t), code, msg);
-    if (!size) return 0;
     size_t context_size = context && *context ? strlen(context) + 1 : 0;
-    if (context_size && (size > SIZE_MAX - sizeof(cold_err_field_t) ||
-                         context_size > SIZE_MAX - size - sizeof(cold_err_field_t))) {
-        keel_trap("cold error size overflow");
-        return 0;
-    }
-    size_t extra = context_size ? sizeof(cold_err_field_t) + context_size : 0;
-    cold_err_packet_t* packet = cold_err_alloc(NULL, size + extra);
+    size_t prefix = cold_err_record_size(sizeof(cold_err_packet_t), context_size ? sizeof(cold_err_field_t) : 0, context_size);
+    size_t size = prefix ? cold_err_record_size(prefix, strlen(code) + 1, strlen(msg) + 1) : 0;
+    if (!size) return 0;
+    cold_err_packet_t* packet = cold_err_alloc(NULL, size);
     if (!packet) return 0;
     packet->root = (cold_err_view_t){
         .packet = packet, .depth = 1,
@@ -502,10 +497,6 @@ KEEL_WASM_ABI keel_cold_err_t keel_cold_err_from_report(const char* code, const 
         text = value + context_size;
     }
     cold_err_copy_pair(text, code, msg, &packet->root.frame.code, &packet->root.frame.message);
-    keel_rt_atomic_add(&cold_err_live, 1, memory_order_relaxed);
-#if !defined(KEEL_WASM_MINIMAL)
-    keel_perf_count(KEEL_PERF_cold_err_allocs_total, 1);
-#endif
     return (keel_cold_err_t)(uintptr_t)&packet->root;
 }
 
@@ -518,7 +509,7 @@ KEEL_WASM_ABI keel_cold_err_t keel_cold_err_context(keel_cold_err_t h, const cha
     if (!code) code = "";
     if (!msg) msg = "";
     cold_err_view_t* prior = cold_err_view(h);
-    size_t size = cold_err_record_size(sizeof(cold_err_view_t), code, msg);
+    size_t size = cold_err_record_size(sizeof(cold_err_view_t), strlen(code) + 1, strlen(msg) + 1);
     if (!size) return 0;
     if (prior->depth == INT64_MAX) {
         keel_trap("cold error depth overflow");
@@ -536,6 +527,35 @@ KEEL_WASM_ABI keel_cold_err_t keel_cold_err_context(keel_cold_err_t h, const cha
     cold_err_copy_pair((char*)(view + 1), code, msg, &view->frame.code, &view->frame.message);
     return (keel_cold_err_t)(uintptr_t)view;
 }
+
+KEEL_WASM_ABI keel_cold_err_t keel_cold_err_with_field(keel_cold_err_t h, const char* key, const char* val, bool opaque) {
+    if (!h) return h;
+    if (!key) key = "";
+    if (opaque) val = "[REDACTED]";
+    if (!val) val = "";
+    struct field_record {
+        cold_err_view_t view;
+        cold_err_field_t field;
+    };
+    size_t size = cold_err_record_size(sizeof(struct field_record), strlen(key) + 1, strlen(val) + 1);
+    if (!size) return 0;
+    cold_err_view_t* prior = cold_err_view(h);
+    struct field_record* record = cold_err_alloc(prior->packet, size);
+    if (!record) return 0;
+    record->view = *prior;
+    record->view.formatted = NULL;
+    record->view.json = NULL;
+    record->view.next_cause = 0;
+    if (prior->last_leaf == &prior->frame) {
+        record->view.first_leaf = &record->view.frame;
+        record->view.last_leaf = &record->view.frame;
+    }
+    record->field = (cold_err_field_t){.next = prior->frame.fields, .opaque = opaque};
+    cold_err_copy_pair((char*)(record + 1), key, val, &record->field.key, &record->field.value);
+    record->view.frame.fields = &record->field;
+    return (keel_cold_err_t)(uintptr_t)&record->view;
+}
+#endif
 
 /* Each occurrence needs its own cursor links. Its text and fields still live
  * in the source packet, whose blocks will be transferred once. */
@@ -709,34 +729,6 @@ keel_cold_err_t keel_cold_err_group(keel_cold_err_t causes) {
     keel_cleanup_pop(&cleanup);
     if (!group) cold_err_free_causes(&causes, KEEL_CLEANUP_ERROR);
     return group;
-}
-
-KEEL_WASM_ABI keel_cold_err_t keel_cold_err_with_field(keel_cold_err_t h, const char* key, const char* val, bool opaque) {
-    if (!h) return h;
-    if (!key) key = "";
-    if (opaque) val = "[REDACTED]";
-    if (!val) val = "";
-    struct field_record {
-        cold_err_view_t view;
-        cold_err_field_t field;
-    };
-    size_t size = cold_err_record_size(sizeof(struct field_record), key, val);
-    if (!size) return 0;
-    cold_err_view_t* prior = cold_err_view(h);
-    struct field_record* record = cold_err_alloc(prior->packet, size);
-    if (!record) return 0;
-    record->view = *prior;
-    record->view.formatted = NULL;
-    record->view.json = NULL;
-    record->view.next_cause = 0;
-    if (prior->last_leaf == &prior->frame) {
-        record->view.first_leaf = &record->view.frame;
-        record->view.last_leaf = &record->view.frame;
-    }
-    record->field = (cold_err_field_t){.next = prior->frame.fields, .opaque = opaque};
-    cold_err_copy_pair((char*)(record + 1), key, val, &record->field.key, &record->field.value);
-    record->view.frame.fields = &record->field;
-    return (keel_cold_err_t)(uintptr_t)&record->view;
 }
 
 #if !defined(KOVA_RT_PURE_COLD_VIEW)
@@ -930,7 +922,7 @@ static const char* cold_err_format(keel_cold_err_t h, bool json) {
 KEEL_WASM_ABI const char* keel_cold_err_format_chain(keel_cold_err_t h) { return cold_err_format(h, false); }
 KEEL_WASM_ABI const char* keel_cold_err_format_json(keel_cold_err_t h) { return cold_err_format(h, true); }
 #else
-uintptr_t kova_cold_allocate_format(void* packet, size_t size) {
+uintptr_t kova_cold_allocate_record(void* packet, size_t size) {
     return (uintptr_t)cold_err_alloc(packet, size);
 }
 #endif
