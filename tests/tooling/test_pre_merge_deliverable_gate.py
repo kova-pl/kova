@@ -162,6 +162,7 @@ class GateTests(unittest.TestCase):
         # Use a known missing symbol regardless of whether the live repo fixes
         # the historical seed stubs later.
         code = re.sub(r"\nint32_t keel_wait_core_wake\([^)]*\)\s*\{[^}]*\}\n", "\n", code)
+        code = re.sub(r"(?m)^SEED_WAIT_STUB\(int32_t, keel_wait_core_wake, [^\n]+\n", "", code)
         self.put(gate.SEED_STUBS, code)
         self.commit()
         status, report = self.run_gate()

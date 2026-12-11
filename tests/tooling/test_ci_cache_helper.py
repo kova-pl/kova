@@ -444,7 +444,7 @@ class NativeKeysTests(RepositoryFixture):
             "compiler/compiler.kova", "compiler/asset.txt", "std/bytes.kova",
             "runtime/mem/arena.kova", "runtime/native/runtime.c", "runtime/mem/gc_pal.c",
             "runtime/core/domain.kova", "bootstrap/seed_core_compat.c", "bootstrap/seed_sim_stubs.c",
-            "runtime/arch/atomic.ll", "runtime/abi/include/keel/runtime/rt.h",
+            "runtime/arch/native.S", "runtime/abi/include/keel/runtime/rt.h",
             "compiler/backend/llvm/bridge/llvm_bridge.cpp", "bootstrap/boot_from_kir.c",
             "scripts/gen_backend_rsp.py", "cmake/host.cmake",
         ):
@@ -491,6 +491,19 @@ class NativeKeysTests(RepositoryFixture):
         lock["artifacts"]["macos-arm64"]["sha256"] = "f" * 64
         self.write("bootstrap.lock", json.dumps(lock))
         self.assertNotEqual(key("stage0"), stage0)
+
+    def test_stage0_preparation_invalidates_stage1_objects_and_executable(self):
+        sdk = self.make_sdk()
+        args = ("--llvm-root", str(sdk), "--linkage", "static")
+        environment = self.environment()
+        baseline = self.native_keys(*args, environment=environment)
+        for path in ("cmake/prepare_stage0_std.py", "bootstrap/stage0_atomic.kova"):
+            with self.subTest(path=path):
+                self.write(path, "stage0 source preparation changed\n")
+                changed = self.native_keys(*args, environment=environment)
+                for key in ("stage1_objects_action_key", "stage1_exe_action_key"):
+                    self.assertNotEqual(changed[key], baseline[key])
+                baseline = changed
 
     def test_shared_bridge_key_tracks_bridge_and_link_configuration(self):
         sdk = self.make_sdk()

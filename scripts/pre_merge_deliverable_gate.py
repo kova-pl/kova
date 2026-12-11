@@ -235,8 +235,11 @@ if unchanged:
 
 
 def check_cold_seed(revisions: RevisionRange, verdict: Verdict) -> None:
+    seed_source = revisions.read(SEED_STUBS)
     stubs = set(re.findall(r"^\s*(?:bool|int32_t)\s+(keel_wait_\w+)\s*\([^)]*\)\s*\{",
-                           revisions.read(SEED_STUBS), re.MULTILINE))
+                           seed_source, re.MULTILINE))
+    stubs.update(re.findall(r"^\s*SEED_WAIT_STUB\(\s*(?:bool|int32_t)\s*,\s*(keel_wait_\w+)\s*,",
+                            seed_source, re.MULTILINE))
     export_paths = [path for path in revisions.paths("runtime/sync") if path.startswith(WAIT_EXPORTS + ".")]
     exports = {
         symbol
