@@ -64,7 +64,11 @@ def main():
     staged_rt = args.destination / "runtime"
     staged_rt.mkdir()
     for source in (args.source / "runtime").iterdir():
-        if source.name != "atomic.kova":
+        if source.name == "sync":
+            # The bootstrap compiler resolves real paths for bundled effect
+            # checks. Keep the wait implementation under the staged root.
+            shutil.copytree(source, staged_rt / source.name)
+        elif source.name != "atomic.kova":
             link_source(source, staged_rt / source.name)
     atomic = (args.source / "core" / "atomic.kova").read_text(encoding="utf-8")
     (staged_rt / "atomic.kova").write_text(
