@@ -227,10 +227,6 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(self.cli_verify(), (0, ""))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class MissingToolchainTest(unittest.TestCase):
     def test_build_skips_missing_baselines_and_uses_python_client(self):
         with tempfile.TemporaryDirectory() as temp, \
@@ -273,3 +269,7 @@ class MissingToolchainTest(unittest.TestCase):
             self.assertGreaterEqual(result["heartbeats"], 8)
             self.assertGreaterEqual(result["p50_us"], 5000)
         asyncio.run(scenario())
+
+
+if __name__ == "__main__":
+    unittest.main()
