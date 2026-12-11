@@ -25,6 +25,7 @@ extern "C" fn keel_std_test_domain_clock_schedule_callback(
     handle: i64, delay_ns: i64, on_fire: extern "C" fn(*mut void) -> void,
 ) -> u64
 extern "C" fn keel_std_test_domain_clock_cancel(handle: i64, timer: u64) -> i32
+extern "C" fn keel_black_box_i64(value: i64) -> i64
 
 // Destroy the domain once, after its clock and other borrowed resources.
 pub struct TestDomain {
@@ -331,14 +332,25 @@ impl BenchResult {
     }
 }
 
-pub fn bench (name: String, iterations: i64, work: fn() -> void) -> BenchResult {
-    let count = if iterations < 0 { 0 } else { iterations }
-    let start = monotonic_now_ns()
+// Keep the callback indirect even when bench is inlined at the caller.
+@inline(never)
+fn bench_batch(count: i64, work: fn() -> void) -> void {
     let mut index = 0
     while index < count {
         work()
         index += 1
     }
+}
+
+/// Pass a native benchmark input or result through an optimization barrier.
+pub fn black_box_i64(value: i64) -> i64 {
+    return unsafe { keel_black_box_i64(value) }
+}
+
+pub fn bench (name: String, iterations: i64, work: fn() -> void) -> BenchResult {
+    let count = if iterations < 0 { 0 } else { iterations }
+    let start = monotonic_now_ns()
+    bench_batch(count, work)
     let mut elapsed = monotonic_now_ns() - start
     if elapsed < 0 {
         elapsed = 0
@@ -350,6 +362,39 @@ pub fn bench (name: String, iterations: i64, work: fn() -> void) -> BenchResult 
         total_ns: elapsed,
         ns_per_op: per_op,
     }
+}
+
+pub struct BenchMeasurement {
+    pub timing: BenchResult,
+    pub bytes_per_op: u64,
+}
+
+impl BenchMeasurement {
+    pub fn ns_per_op(self) -> f64 {
+        if self.timing.iterations == 0 { return 0.0 }
+        return builtin.lossy_to[f64](self.timing.total_ns) / builtin.lossy_to[f64](self.timing.iterations)
+    }
+
+    pub fn mb_per_second(self) -> f64 {
+        let ns = self.ns_per_op()
+        if ns == 0.0 { return 0.0 }
+        return builtin.lossy_to[f64](self.bytes_per_op) * 1000.0 / ns
+    }
+}
+
+/// Warm up, then grow the batch until it lasts at least 1 ms or reaches the batch limit.
+/// Only the final batch contributes to the returned timing. Use bench for an exact call count.
+pub fn bench_adaptive(name: String, min_iterations: i64, warmup: i64,
+    bytes_per_op: u64, work: fn() -> void) -> BenchMeasurement {
+    let batch_limit = 16777216
+    bench_batch(warmup, work)
+    let mut count = if min_iterations < 1 { 1 } else { min_iterations }
+    let mut timing = bench(name, count, work)
+    while timing.total_ns < 1000000 && count < batch_limit {
+        count = if count > batch_limit / 2 { batch_limit } else { count * 2 }
+        timing = bench(name, count, work)
+    }
+    return BenchMeasurement { timing: timing, bytes_per_op: bytes_per_op }
 }
 
 pub fn prop_check_i64(name: String, seed: u64, cases: i64, min_val: i64, max_val: i64,
