@@ -97,6 +97,12 @@ int keel_perf_counters_format_json(const keel_perf_counters_t* snap, char* out, 
 #if !defined(__wasm__)
 #include "keel/runtime/rt_debug.h"
 
+// The linker pulls these hooks only for an instrumented benchmark executable.
+#if defined(__APPLE__) || defined(__linux__)
+extern void keel_bench_native_start(void) __attribute__((weak));
+extern int keel_bench_native_dump(FILE* file) __attribute__((weak));
+#endif
+
 static const char* perf_pmu_reason;
 
 static bool perf_write_build_id(FILE* output) {
@@ -177,7 +183,12 @@ int keel_perf_counters_dump_env(void) {
 
     FILE* output = fopen(path, "w");
     if (!output) return -1;
+    json[length - 1] = '\0';
     bool ok = fprintf(output, "{\"logical_counters\":%s", json) >= 0;
+#if defined(__APPLE__) || defined(__linux__)
+    if (keel_bench_native_dump) ok &= keel_bench_native_dump(output) >= 0;
+#endif
+    ok &= fputc('}', output) != EOF;
     ok &= perf_write_build_id(output);
 #if defined(__linux__)
     if (measured) {
@@ -202,6 +213,9 @@ void keel_perf_counters_start_from_env(void) {
     if (started || !path || !*path || atexit(perf_dump_at_exit) != 0) return;
     started = true;
     keel_perf_counters_reset();
+#if defined(__APPLE__) || defined(__linux__)
+    if (keel_bench_native_start) keel_bench_native_start();
+#endif
     const char* pmu = getenv("KEEL_BENCH_PMU");
     if (pmu && strcmp(pmu, "1") == 0) {
 #if defined(__linux__)

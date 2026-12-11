@@ -58,6 +58,48 @@ pub fn main() -> i64 {
                     )
                     self.assertTrue(json.loads(output)["build_id"])
 
+    def test_native_allocation_audit(self):
+        with tempfile.TemporaryDirectory(prefix="kova-native-audit-") as directory:
+            root = Path(directory)
+            (root / "audit.kova").write_text(
+                """package audit_probe
+extern "C" fn pal_allocations() -> i64
+pub fn main() -> i64 { return unsafe { pal_allocations() } }
+""",
+                encoding="utf-8",
+            )
+            (root / "pal.c").write_text(
+                """#include <stdint.h>
+#include <stdlib.h>
+static void *leak;
+int64_t pal_allocations(void) {
+    void *buffer = malloc(65536);
+    leak = calloc(2, 32768);
+    if (!buffer || !leak) return 1;
+    void *larger = realloc(buffer, 131072);
+    if (!larger) { free(buffer); return 2; }
+    free(larger);
+    return 0;
+}
+""",
+                encoding="utf-8",
+            )
+            subprocess.run(["cc", "-std=c11", "-c", "pal.c", "-o", "pal.o"], cwd=root, check=True)
+            subprocess.run(["ar", "rcs", "libpal.a", "pal.o"], cwd=root, check=True)
+            args = ("bench", "audit.kova", "--iterations=1", "--warmup=0", "--link-lib=libpal.a", "--json")
+            plain = json.loads(self.invoke(root, *args))["data"]["logical_counters"]
+            tracked = json.loads(self.invoke(root, *args, "--track-alloc=native"))["data"]["logical_counters"]
+            self.assertNotIn("native_alloc_calls", plain)
+            for operation in ("malloc", "calloc", "realloc", "free"):
+                self.assertGreaterEqual(tracked[f"native_{operation}_calls"], 1)
+            self.assertEqual(tracked["native_alloc_calls"], sum(
+                tracked[f"native_{operation}_calls"] for operation in ("malloc", "calloc", "realloc")
+            ))
+            self.assertGreaterEqual(tracked["native_alloc_bytes"], 196608)
+            self.assertGreaterEqual(tracked["native_alloc_leak_bytes"], 65536)
+            self.assertLess(tracked["native_alloc_leak_bytes"], tracked["native_alloc_bytes"])
+            self.assertEqual(tracked["native_alloc_dropped"], 0)
+
     def test_std_testing_adaptive_bench(self):
         compiler = Path(os.environ.get("KOVA_BIN", ROOT / "build" / "kova")).resolve()
         with tempfile.TemporaryDirectory(prefix="kova-adaptive-bench-") as directory:
