@@ -162,13 +162,13 @@ fn lkpp_identity_signature(out: Bytes, sig: LkpSignature) -> Result[void, PirErr
     return lkpp_identity_fields(out, sig.params)
 }
 
-// Encode each type once in ABI table order. Edges are indices, including
-// back edges through pointers. The graph digest makes transitive layout
-// changes visible in the fixed-size identity of every indexed type.
-fn lkpp_type_graph(module: LkpModule) -> Result[PirDigest, PirError] {
+// Encode types and globals once in ABI table order. Edges are indices,
+// including back edges through pointers. Each indexed identity carries
+// the same digest of the declaration environment.
+fn lkpp_abi_graph(module: LkpModule) -> Result[PirDigest, PirError] {
     let out = Bytes.create() catch { return Err(PirError.OutOfMemory) }
     defer out.destroy()
-    try lkpp_identity_text(out, "lkp.type-graph.v1")
+    try lkpp_identity_text(out, "lkp.abi-graph.v1")
     try lkpp_identity_int(out, module.types.len())
     for ty in module.types {
         try lkpp_identity_text(out, ty.kind)
@@ -193,6 +193,17 @@ fn lkpp_type_graph(module: LkpModule) -> Result[PirDigest, PirError] {
         try lkpp_identity_int(out, ty.cases.len())
         for case_sig in ty.cases { try lkpp_identity_signature(out, case_sig) }
     }
+    try lkpp_identity_int(out, module.globals.len())
+    for global in module.globals {
+        try lkpp_identity_text(out, global.kind)
+        try lkpp_identity_text(out, global.name)
+        try lkpp_identity_text(out, global.target)
+        try lkpp_identity_text(out, global.text)
+        try lkpp_identity_int(out, global.type_id)
+        try lkpp_identity_word(out, global.context_id)
+        try lkpp_identity_int(out, global.symbols.len())
+        for symbol in global.symbols { try lkpp_identity_text(out, symbol) }
+    }
     return pir_blake3(out)
 }
 
@@ -209,6 +220,11 @@ fn lkpp_signature(pools: PirPools, f: LkpFunc, graph: PirDigest) -> Result[u32, 
     try lkpp_identity_int(out, if f.borrow_mut_self { 1 } else { 0 })
     try lkpp_identity_int(out, if f.is_extern { 1 } else { 0 })
     try lkpp_identity_int(out, if f.is_imported { 1 } else { 0 })
+    try lkpp_identity_int(out, if f.location.is_pub { 1 } else { 0 })
+    try lkpp_identity_int(out, if f.wasm_math_intrinsic { 1 } else { 0 })
+    try lkpp_identity_text(out, f.inline_mode)
+    try lkpp_identity_text(out, f.temperature)
+    try lkpp_identity_text(out, f.suspension)
     try lkpp_identity_text(out, f.export_symbol)
     return lkpp_operand(pools, PIR_TYPE, PIR_NONE, start)
 }
@@ -664,7 +680,7 @@ fn lkpp_identity_prefix(module: LkpModule, pools: PirPools) -> Result[void, PirE
     let profile = ["lkp.intrinsic", "lkp.index", "lkp.word", "lkp.string", "lkp.type-ref",
         "lkp.block-ref", "lkp.binding", "lkp.numeric-word", "lkp.expr-ref"]
     for name in profile { let _stored = try lkpp_text_operand(pools, PIR_TYPE, PIR_NONE, name) }
-    let graph = try lkpp_type_graph(module)
+    let graph = try lkpp_abi_graph(module)
     for i in 0..module.types.len() {
         let start = pools.content.len()
         try lkpp_identity_digest(pools.content, graph)
@@ -818,8 +834,81 @@ fn lkpp_suspend_set(pir: PirModule, contracts: Vec[PirEffectContract], may_suspe
     return Ok(void)
 }
 
+// Compare all canonical pool entries, including source metadata and unused
+// operands. SCC verification and publication recompute effects and digests.
+fn lkpp_matching_pools(actual: PirPools, expected: PirPools) -> bool {
+    if actual.pods.len() != expected.pods.len() || actual.insts.len() != expected.insts.len() ||
+        actual.operands.len() != expected.operands.len() || actual.spans.len() != expected.spans.len() ||
+        actual.edges.len() != expected.edges.len() || actual.scopes.len() != expected.scopes.len() ||
+        actual.extra_u32_pool.len() != expected.extra_u32_pool.len() || actual.files.len() != expected.files.len() ||
+        !actual.content.eq(expected.content) { return false }
+    for i in 0..expected.pods.len() {
+        let a = actual.pods.index_get(i)
+        let b = expected.pods.index_get(i)
+        if a.symbol_id != b.symbol_id || a.signature_id != b.signature_id ||
+            a.insts_start != b.insts_start || a.insts_len != b.insts_len ||
+            a.spans_start != b.spans_start || a.spans_len != b.spans_len ||
+            a.edges_start != b.edges_start || a.edges_len != b.edges_len ||
+            a.scopes_start != b.scopes_start || a.scopes_len != b.scopes_len ||
+            a.decl_span_id != b.decl_span_id || a.scope_id != b.scope_id { return false }
+    }
+    for i in 0..expected.insts.len() {
+        let a = actual.insts.index_get(i)
+        let b = expected.insts.index_get(i)
+        if a.opcode != b.opcode || a.flags != b.flags || a.result_id != b.result_id || a.type_id != b.type_id ||
+            a.op0 != b.op0 || a.op1 != b.op1 || a.op2 != b.op2 ||
+            a.span_id != b.span_id || a.scope_id != b.scope_id { return false }
+    }
+    for i in 0..expected.operands.len() {
+        let a = actual.operands.index_get(i)
+        let b = expected.operands.index_get(i)
+        if a.kind != b.kind || a.type_id != b.type_id || a.lo != b.lo || a.hi != b.hi { return false }
+    }
+    for i in 0..expected.spans.len() {
+        let a = actual.spans.index_get(i)
+        let b = expected.spans.index_get(i)
+        if a.line != b.line || a.column != b.column || a.file_id != b.file_id { return false }
+    }
+    for i in 0..expected.edges.len() {
+        let a = actual.edges.index_get(i)
+        let b = expected.edges.index_get(i)
+        if a.from_block != b.from_block || a.to_block != b.to_block { return false }
+    }
+    for i in 0..expected.scopes.len() {
+        let a = actual.scopes.index_get(i)
+        let b = expected.scopes.index_get(i)
+        if a.parent_id != b.parent_id || a.span_id != b.span_id { return false }
+    }
+    for i in 0..expected.extra_u32_pool.len() {
+        if actual.extra_u32_pool.index_get(i) != expected.extra_u32_pool.index_get(i) { return false }
+    }
+    for i in 0..expected.files.len() {
+        let a = actual.files.index_get(i)
+        let b = expected.files.index_get(i)
+        if a.start != b.start || a.len != b.len { return false }
+    }
+    return true
+}
+
 pub fn lkp_pir_verify(module: LkpModule, pir: PirModule, views: HashSet[String],
                      additional: Option[Vec[PirEffectContract]]) -> Result[PirVerification, PirError] {
+    return lkp_pir_verify_with_input(module, pir, views, additional, "")
+}
+
+// Supply the same fallback source path used for lowering if KIR locations
+// rely on it. A decoded module must pass this comparison before publication.
+pub fn lkp_pir_verify_with_input(module: LkpModule, pir: PirModule, views: HashSet[String],
+                                additional: Option[Vec[PirEffectContract]], input: String) -> Result[PirVerification, PirError] {
+    pir.mark_lowered()
+    let expected = try lkp_to_pir_lowered(module, input)
+    let matches = lkpp_matching_pools(pir.pools(), expected.pools())
+    expected.destroy()
+    if !matches { return Err(PirError.InvalidRecord) }
+    return lkpp_verify_lowered(module, pir, views, additional)
+}
+
+fn lkpp_verify_lowered(module: LkpModule, pir: PirModule, views: HashSet[String],
+                       additional: Option[Vec[PirEffectContract]]) -> Result[PirVerification, PirError] {
     let contracts = lkpp_effect_contracts(module, additional)
     defer contracts.destroy()
     if let Some(issue) = try pir_verify_scc(pir, contracts) { return Ok(PirVerification.Effect(issue)) }
@@ -844,7 +933,7 @@ pub fn lkp_pir_verify(module: LkpModule, pir: PirModule, views: HashSet[String],
 // Body-derived types must have final IDs before the ABI prefix is written.
 // Discover them in the same window used for lowering, then reopen only
 // suspending bodies after the call graph's effects reach a fixed point.
-pub fn lkp_pir_lower_source(source: LkpBodySource, pir: PirModule, input: String) -> Result[void, String] {
+fn lkpp_lower_source(source: LkpBodySource, pir: PirModule, input: String) -> Result[void, String] {
     let declarations = source.declarations()
     if declarations.version != 2 { return Err("PIR requires KIR version 2") }
     try source.visit(None, |_, _, arena| {
@@ -864,8 +953,8 @@ pub fn lkp_pir_lower_source(source: LkpBodySource, pir: PirModule, input: String
     return Ok(void)
 }
 
-pub fn lkp_pir_verify_source(source: LkpBodySource, pir: PirModule, views: HashSet[String],
-                            additional: Vec[PirEffectContract]) -> Result[PirVerification, String] {
+fn lkpp_verify_source(source: LkpBodySource, pir: PirModule, views: HashSet[String],
+                      additional: Vec[PirEffectContract]) -> Result[PirVerification, String] {
     let module = source.declarations()
     let contracts = lkpp_effect_contracts(module, Some(additional))
     defer contracts.destroy()
@@ -896,10 +985,24 @@ pub fn lkp_pir_verify_source(source: LkpBodySource, pir: PirModule, views: HashS
     return Ok(PirVerification.Published)
 }
 
+pub fn lkp_pir_build_source(source: LkpBodySource, input: String, views: HashSet[String],
+                           additional: Vec[PirEffectContract]) -> Result[(PirModule, PirVerification), String] {
+    let pir = PirModule.create_in_arena() catch { return Err("PIR module allocation failed") }
+    lkpp_lower_source(source, pir, input) catch error {
+        pir.destroy()
+        return Err(error)
+    }
+    let verification = lkpp_verify_source(source, pir, views, additional) catch error {
+        pir.destroy()
+        return Err(error)
+    }
+    return Ok((pir, verification))
+}
+
 fn lkpp_verify_and_publish(module: LkpModule, pir: PirModule) -> Result[void, PirError] {
     let views = HashSet[String].create()
     defer views.destroy()
-    return match try lkp_pir_verify(module, pir, views, None) {
+    return match try lkpp_verify_lowered(module, pir, views, None) {
         PirVerification.Published => Ok(void),
         PirVerification.Effect(_) => Err(PirError.EffectContract),
         PirVerification.Borrow(_) => Err(PirError.SuspendBorrow),

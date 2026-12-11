@@ -1,7 +1,7 @@
 package kova_stage1
 
 import llvm_kir_module
-import stage1.pir.lkp_to_pir.{PirVerification, lkp_pir_lower_source, lkp_pir_verify_source}
+import stage1.pir.lkp_to_pir.{PirVerification, lkp_pir_build_source}
 import stage1.pir.pir_model.{PirModule}
 import stage1.pir.pir_verify_scc.{PIR_EFFECT_ALLOC, PIR_EFFECT_SUSPEND, PirEffectContract}
 import annotation_effects.{bundled_effect_declaration}
@@ -87,8 +87,8 @@ fn stage1_pir_check_context(st: CompilerState) -> PirCheckContext {
     return PirCheckContext { views: views, sources: sources, contracts: stage1_pir_contracts(st) }
 }
 
-fn stage1_verify_pir_source(st: CompilerState, source: LkpBodySource, pir: PirModule, fallback: String,
-                             facts: Option[PirCheckContext]) -> Result[void, String] {
+fn stage1_verify_pir_source(st: CompilerState, source: LkpBodySource, fallback: String,
+                             facts: Option[PirCheckContext]) -> Result[PirModule, String] {
     let inputs = facts ?? stage1_pir_check_context(st)
     defer {
         if facts.is_none() {
@@ -102,12 +102,11 @@ fn stage1_verify_pir_source(st: CompilerState, source: LkpBodySource, pir: PirMo
     }
     stage_mem_mark(st.trace_memory, "kir_verify_borrow_parse_scratch")
     defer stage_mem_mark(st.trace_memory, "kir_verify_borrow_walk_scratch")
-    try lkp_pir_lower_source(source, pir, fallback)
-    let kir = source.declarations()
     let views = HashSet[String].create()
     defer views.destroy()
     for name in inputs.views { let _view = views.insert(name) }
-    let verification = try lkp_pir_verify_source(source, pir, views, inputs.contracts)
+    let (pir, verification) = try lkp_pir_build_source(source, fallback, views, inputs.contracts)
+    let kir = source.declarations()
     match verification {
         PirVerification.Effect(issue) => {
             let code = pir_effect_diagnostic(issue.effects)
@@ -118,6 +117,7 @@ fn stage1_verify_pir_source(st: CompilerState, source: LkpBodySource, pir: PirMo
                     "effect contract violated in " + issue.symbol)
                 break
             }
+            pir.destroy()
             return Err("PIR effect contract failed")
         },
         PirVerification.Borrow(issue) => {
@@ -128,9 +128,10 @@ fn stage1_verify_pir_source(st: CompilerState, source: LkpBodySource, pir: PirMo
             }
             report_error(st, "E0912", file, loc.line, loc.column,
                 "short-lived borrow or Arena view is live across a suspension point in " + issue.symbol)
+            pir.destroy()
             return Err("PIR borrow verification failed")
         },
-        PirVerification.Published => { return Ok(void) },
+        PirVerification.Published => { return Ok(pir) },
     }
 }
 
@@ -141,11 +142,6 @@ fn stage1_open_pir_source(st: CompilerState, text: String, forms: Option[Vec[Str
 fn stage1_open_pir(st: CompilerState, text: String, forms: Option[Vec[String]], fallback: String,
                    facts: Option[PirCheckContext]) -> Result[PirModule, String] {
     return lkp_with_body_source[PirModule](text, forms, |source: LkpBodySource| -> Result[PirModule, String] {
-        let pir = PirModule.create_in_arena() catch { return Err("PIR module allocation failed") }
-        stage1_verify_pir_source(st, source, pir, fallback, facts) catch error {
-            pir.destroy()
-            return Err(error)
-        }
-        return Ok(pir)
+        return stage1_verify_pir_source(st, source, fallback, facts)
     })
 }

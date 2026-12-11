@@ -117,8 +117,8 @@ def body_digest(pod, instructions, operands, extra, edges, content):
         return U32.pack(kind) + (identity(type_id) if kind != 2 else b"") + payload
 
     # Physical operand shapes for the opcodes present in this fixture.
-    fixed = {1: "i", 2: "i", 18: "i", 20: "o"}
-    variable = {13: "o", 14: "oioi", 15: "o"}
+    fixed = {1: "i", 3: "o", 20: "o"}
+    variable = {13: "o", 14: "oi", 15: "o"}
     _, signature, first, count, _, _, edge_start, edge_count, *_, effects, _ = pod
     stream = bytearray(b"kova.pir.body.v1" + dereference(signature) + struct.pack("<QI", effects, count))
     for opcode, flags, result, ty, a, b, _, _, _ in instructions[first:first + count]:
@@ -165,6 +165,9 @@ class KpirBinaryProtocol(unittest.TestCase):
             tail = "\n".join(log.read_text(errors="replace").splitlines()[-80:])
             raise AssertionError(f"{args} exited {result.returncode}, expected {status}\n{tail}")
 
+    def test_publication_requires_matching_kir(self):
+        self.command(self.fixture, env=dict(self.env, KOVA_KPIR_FIXTURE_MODE="publication"))
+
     def test_wire_records_and_hashes(self):
         self.assertEqual(
             blake3_256(b"").hex(), "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
@@ -178,42 +181,54 @@ class KpirBinaryProtocol(unittest.TestCase):
         )
         sections = read_kpir(self.data)
         pod_data, inst_data, operands, spans, edges, scopes, extra, files, content = (s[1] for s in sections)
-        self.assertEqual(len(pod_data), 2 * 88)
+        self.assertEqual(len(pod_data), 2 * POD.size)
         pods = tuple(POD.iter_unpack(pod_data))
-        self.assertEqual(pods[0][:-1], (5, 3, 0, 4, 0, 1, 0, 1, 0, 1, 0, 0, 0))
-        self.assertEqual(pods[1][:-1], (4, 0, 4, 10, 1, 2, 1, 3, 1, 2, 0, 1, 0x0102030405060709))
-        # Bytes 44..48 are the actual scope id, including all of its zero high bytes.
+        self.assertEqual(pods[0][:-1], (76, 38, 0, 14, 0, 9, 0, 2, 0, 1, 0, 0, 0))
+        self.assertEqual(pods[1][:-1], (125, 39, 14, 15, 9, 14, 2, 0, 1, 1, 0, 0, 0x0102030405060709))
         self.assertEqual(pod_data[44:48], b"\0" * 4)
-        self.assertEqual(pod_data[88 + 44:88 + 48], b"\1\0\0\0")
-        self.assertEqual(list(SPAN.iter_unpack(spans)), [(4, 1, 0), (10, 1, 0), (12, 5, 0)])
-        self.assertEqual(list(PAIR.iter_unpack(scopes)), [(NONE, 0), (NONE, 0), (0, 1)])
+        self.assertEqual(tuple(SPAN.iter_unpack(spans)), ((4, 1, 0),) + ((5, 3, 0),) * 8 + (
+            (10, 1, 1), (11, 5, 1), (12, 5, 1), (13, 5, 1), (14, 5, 1),
+            (11, 5, 1), (12, 5, 1), (13, 5, 1), (14, 5, 1),
+            (11, 5, 1), (13, 5, 1), (13, 5, 1), (14, 5, 1), (14, 5, 1),
+        ))
+        self.assertEqual(tuple(PAIR.iter_unpack(scopes)), ((NONE, 0), (NONE, 0)))
         edge_rows = tuple(PAIR.iter_unpack(edges))
-        self.assertEqual(edge_rows, ((0, 1), (0, 1), (0, 2), (1, 2)))
+        self.assertEqual(edge_rows, ((0, 1), (0, 2)))
 
         operand_rows = tuple(OPERAND.iter_unpack(operands))
-        self.assertEqual(operand_rows, (
-            (2, NONE, 0, 13), (2, NONE, 13, 2), (2, NONE, 15, 11), (2, NONE, 26, 11),
-            (1, 0, 37, 10), (1, 3, 47, 11), (3, 1, 58, 1), (3, 1, 59, 1),
-            (4, 3, 0, 0), (4, 1, 1, 0), (4, 1, 2, 0), (4, 2, 3, 0),
-        ))
-        self.assertEqual(tuple(PAIR.iter_unpack(files)), ((60, 9),))
-        self.assertEqual(content, b"(fnptr)->Pairu8Pair{u8,u8}(u8,u8)->u8demo.entrydemo.helper\0\1demo.kova")
+        for operand_id, tag, type_id, payload in (
+            (0, 2, NONE, b"lkp.intrinsic"),
+            (41, 3, 14, struct.pack("<Q", 0)),
+            (62, 3, 14, struct.pack("<Q", 1)),
+            (76, 1, 38, b"demo.helper"),
+            (125, 1, 39, b"demo.entry"),
+        ):
+            kind, ty, start, size = operand_rows[operand_id]
+            self.assertEqual((kind, ty, content[start:start + size]), (tag, type_id, payload))
+        self.assertEqual(operand_rows[100], (4, 37, 9, 0))
+        self.assertEqual(tuple(content[start:start + size] for start, size in PAIR.iter_unpack(files)),
+                         (b"helper.kova", b"entry.kova"))
 
         insts = tuple(INST.iter_unpack(inst_data))
-        self.assertEqual(tuple(inst[0] for inst in insts), (1, 18, 1, 20, 1, 2, 13, 13, 14, 1, 18, 1, 15, 20))
-        self.assertEqual(insts[6], (13, 0, 1, 1, 0, 3, 0, 1, 1))
-        self.assertEqual(insts[7], (13, 0, 2, 1, 3, 3, 0, 1, 1))
-        self.assertEqual(insts[8], (14, 0, NONE, NONE, 6, 4, 0, 1, 1))
-        self.assertEqual(insts[12], (15, 0, 3, 2, 10, 2, 0, 1, 1))
+        self.assertEqual(len(insts), 29)
+        self.assertEqual(insts[0], (14, 0, NONE, NONE, 0, 4, 0, 1, 0))
+        self.assertEqual(insts[6], (3, 0, 6, 14, 62, 0, 0, 7, 0))
+        self.assertEqual(insts[18], (13, 0, 4, 14, 56, 2, 0, 5, 0))
+        self.assertEqual(insts[20], (13, 0, 6, 14, 63, 2, 0, 7, 0))
+        self.assertEqual(insts[21], (15, 0, 7, 31, 65, 2, 0, 8, 0))
         words = tuple(value for value, in U32.iter_unpack(extra))
-        self.assertEqual(words, (5, 6, 7, 8, 9, 7, 10, 2, 6, 1, 9, 10, 0xDEADBEEF))
+        self.assertEqual(words[:4], (40, 2, 41, 1))  # Switch selector, default, case and block.
+        self.assertEqual(words[56:58], (76, 94))     # Direct call.
+        self.assertEqual(words[63:65], (100, 101))   # Indirect call.
+        self.assertEqual(words[65:67], (102, 103))   # Aggregate fields.
         for pod in pods:
             self.assertEqual(pod[-1], body_digest(pod, insts, operand_rows, words, edge_rows, content))
 
     def test_decoder_rejects_malformed_files(self):
         sections = read_kpir(self.data)
         pod_offset, inst_offset, extra_offset = (sections[i][0] for i in (0, 1, 6))
-        padding = extra_offset + len(sections[6][1])
+        content_offset, content = sections[8]
+        padding = content_offset + len(content)
         cases = (
             ("magic", 0, b"X", False, 10),
             ("version", 4, b"\x02", False, 11),
@@ -223,9 +238,9 @@ class KpirBinaryProtocol(unittest.TestCase):
             ("section count overflow", 80, b"\xff" * 8, True, 12),
             ("nonzero alignment padding", padding, b"\xff", True, 12),
             ("checksum", extra_offset, b"\xfe", False, 13),
-            ("out-of-bounds operand", extra_offset, U32.pack(128), True, 14),
+            ("out-of-bounds operand", extra_offset, U32.pack(NONE), True, 14),
             ("invalid opcode", inst_offset, b"\xff\xff", True, 14),
-            ("decl span", pod_offset + 88 + 40, U32.pack(2), True, 14),
+            ("decl span", pod_offset + POD.size + 40, U32.pack(NONE - 1), True, 14),
             ("body digest", pod_offset + 56, b"\0" * 32, True, 15),
         )
         env = dict(self.env, KOVA_KPIR_FIXTURE_MODE="decode")
@@ -261,29 +276,35 @@ class KpirBinaryProtocol(unittest.TestCase):
             return HEADER.pack(b"KPIR", 1, HEADER.size, offset, HEADER.size, 9, 0,
                                blake3_256(covered)) + covered
 
-        # Preserve the first pod; replace the second with repeated aggregate
-        # instructions referencing one shared, valid range of literal operands.
+        # Preserve the first pod and its extra words. The second pod's
+        # aggregates all reference the same appended range of literal operands.
+        operand_rows = tuple(OPERAND.iter_unpack(sections[2]))
+        literal_id = next(i for i, row in enumerate(operand_rows) if row[0] == 3)
+        literal_type = operand_rows[literal_id][1]
+
         def repeated(count, words):
             parts = [bytearray(part) for part in sections]
-            pod = list(POD.unpack_from(parts[0], 88))
+            pod = list(POD.unpack_from(parts[0], POD.size))
+            start = pod[2]
             pod[3] = count
-            parts[0][88:176] = POD.pack(*pod)
-            aggregate = INST.pack(15, 0, 3, 2, 0, words, 0, 1, 1)
-            parts[1] = parts[1][:4 * INST.size] + aggregate * count
-            parts[6] = bytearray(U32.pack(6) * words)
+            POD.pack_into(parts[0], POD.size, *pod)
+            extra_start = len(parts[6]) // U32.size
+            aggregate = INST.pack(15, 0, 0, literal_type, extra_start, words, 0, NONE, 0)
+            parts[1] = parts[1][:start * INST.size] + aggregate * count
+            parts[6] += U32.pack(literal_id) * words
             return parts
 
+        input_file.write_bytes(make_file(repeated(1, 1000)))
+        self.command(self.fixture, env=env, status=15)
         parts = repeated(1050, 1000)
         input_file.write_bytes(make_file(parts))
         self.command(self.fixture, env=env, status=17)
 
         # Stay below the extra-word budget while repeatedly expanding a large
         # type identity. This exercises the independent cumulative byte cap.
-        parts = repeated(1000, 3)
-        operand = list(OPERAND.unpack_from(parts[2], OPERAND.size))
-        operand[2:] = [0, 30000]
-        OPERAND.pack_into(parts[2], OPERAND.size, *operand)
-        parts[8] += bytes(30000 - len(parts[8]))
+        parts = repeated(800, 3)
+        OPERAND.pack_into(parts[2], literal_type * OPERAND.size, 2, NONE, len(parts[8]), 30000)
+        parts[8] += bytes(30000)
         input_file.write_bytes(make_file(parts))
         self.command(self.fixture, env=env, status=17)
 
