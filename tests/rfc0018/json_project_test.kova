@@ -4,6 +4,7 @@ import std.json.{JsonProject, JsonProjectErr, JsonProjectOwned, JsonSliceCursor,
                  json_field, project_slice, project_slice_with, project_slice_with_scratch, slice_eq_str}
 
 @pure
+@no_suspend
 extern "C" fn keel_rt_audit_alloc_total() -> u64
 
 struct ScalarQuota {
@@ -78,13 +79,36 @@ fn json_owned_projection() -> void {
     })
 }
 
+// The fixture checks the decoded bytes without storing a borrow in RouteMeta.
+struct RouteText {
+    bytes: [16]u8,
+    length: i64,
+}
+
+@no_alloc
+@no_suspend
+fn route_text(input: []u8) -> Result[RouteText, JsonProjectErr] {
+    if input.len > 16 { return Err(JsonProjectErr.ValidationFailed) }
+    let mut bytes: [16]u8 = [0; 16]
+    let mut i = 0
+    while i < input.len {
+        bytes[i] = input[i]
+        i += 1
+    }
+    return Ok(RouteText { bytes: bytes, length: input.len })
+}
+
+fn route_text_eq(text: RouteText, expected: String) -> bool {
+    return slice_eq_str(text.bytes[0..text.length], expected)
+}
+
 struct RouteMeta {
     @json_field(path: Some("route.dir"))
-    direction: []u8,
+    direction: RouteText,
     @json_field(path: Some("route.ttl"))
     ttl: u8,
     @json_field(rename: Some("trace_id"))
-    trace: Option[[]u8],
+    trace: Option[RouteText],
 }
 
 impl JsonProject for RouteMeta {
@@ -108,9 +132,9 @@ impl JsonProject for RouteMeta {
 @effects_of(visit)
 fn read_route[R](input: []u8, scratch: Option[[]mut u8], visit: fn(RouteMeta) -> R) -> Result[R, JsonProjectErr] {
     let mut cursor = JsonSliceCursor { input: input }
-    let mut direction: Option[[]u8] = None
+    let mut direction: Option[RouteText] = None
     let mut ttl: Option[u8] = None
-    let mut trace: Option[[]u8] = None
+    let mut trace: Option[RouteText] = None
     let mut seen_trace = false
     try cursor.expect_object_start()
     while true {
@@ -125,8 +149,9 @@ fn read_route[R](input: []u8, scratch: Option[[]mut u8], visit: fn(RouteMeta) ->
                 let Some(field) = key else { break }
                 if slice_eq_str(field, "dir") {
                     if direction.is_some() { return Err(JsonProjectErr.DuplicateField) }
-                    direction = Some(if let Some(buffer) = scratch { try cursor.read_slice_into_scratch(buffer) }
-                        else { try cursor.read_slice_unescaped() })
+                    let text = if let Some(buffer) = scratch { try cursor.read_slice_into_scratch(buffer) }
+                        else { try cursor.read_slice_unescaped() }
+                    direction = Some(try route_text(text))
                 } else if slice_eq_str(field, "ttl") {
                     if ttl.is_some() { return Err(JsonProjectErr.DuplicateField) }
                     let value = try cursor.read_u8()
@@ -140,8 +165,9 @@ fn read_route[R](input: []u8, scratch: Option[[]mut u8], visit: fn(RouteMeta) ->
             if seen_trace { return Err(JsonProjectErr.DuplicateField) }
             seen_trace = true
             if !(try cursor.consume_if_null()) {
-                trace = Some(if let Some(buffer) = scratch { try cursor.read_slice_into_scratch(buffer) }
-                    else { try cursor.read_slice_unescaped() })
+                let text = if let Some(buffer) = scratch { try cursor.read_slice_into_scratch(buffer) }
+                    else { try cursor.read_slice_unescaped() }
+                trace = Some(try route_text(text))
             }
         } else {
             try cursor.skip_value()
@@ -155,11 +181,14 @@ fn read_route[R](input: []u8, scratch: Option[[]mut u8], visit: fn(RouteMeta) ->
 
 @test("scoped projection reads nested fields and decodes escaped keys and values into scratch")
 fn json_scratch_projection() -> void {
-    with_json_input("{\"route\":{\"d\\u0069r\":\"in\\ngress\",\"ttl\":12},\"trace_id\":\"a\\u002db\\uD83D\\uDE00\"}", |bytes: []u8| -> void {
+    let escaped = "{\"route\":{\"d\\u0069r\":\"in\\ngress\",\"ttl\":12},\"trace_id\":\"a\\u002db\\uD83D\\uDE00\"}"
+    with_json_input(escaped, |bytes: []u8| -> void {
         match project_slice_with[RouteMeta, bool](bytes, |_: RouteMeta| -> bool { false }) {
             Err(JsonProjectErr.EscapedStringRequiresScratch) => {},
             _ => assert(false),
         }
+    })
+    with_json_input(escaped, |bytes: []u8| -> void {
         let scratch: []mut u8 = [
             0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
             0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -167,7 +196,7 @@ fn json_scratch_projection() -> void {
         let before = unsafe { keel_rt_audit_alloc_total() }
         let result = project_slice_with_scratch[RouteMeta, bool](bytes, scratch, |route: RouteMeta| -> bool {
             let Some(trace) = route.trace else { return false }
-            return route.ttl == 12 && slice_eq_str(route.direction, "in\ngress") && slice_eq_str(trace, "a-b😀")
+            return route.ttl == 12 && route_text_eq(route.direction, "in\ngress") && route_text_eq(trace, "a-b😀")
         })
         let after = unsafe { keel_rt_audit_alloc_total() }
         assert_eq(after, before)
@@ -175,7 +204,10 @@ fn json_scratch_projection() -> void {
             Ok(decoded) => assert(decoded),
             Err(_) => assert(false),
         }
-        match project_slice_with_scratch[RouteMeta, bool](bytes, scratch[0..2], |_: RouteMeta| -> bool { false }) {
+    })
+    with_json_input(escaped, |bytes: []u8| -> void {
+        let scratch: []mut u8 = [0, 0]
+        match project_slice_with_scratch[RouteMeta, bool](bytes, scratch, |_: RouteMeta| -> bool { false }) {
             Err(JsonProjectErr.EscapedStringRequiresScratch) => {},
             _ => assert(false),
         }
@@ -184,14 +216,14 @@ fn json_scratch_projection() -> void {
 
 @test("projection rejects missing, duplicate, invalid and trailing data")
 fn json_projection_errors() -> void {
-    let cases: []String = [
+    let cases: [5]String = [
         "{\"active\":true}",
         "{\"qps\":1,\"qps\":2,\"active\":true}",
         "{\"qps\":0,\"active\":true}",
         "{\"qps\":1,\"active\":true} []",
         "{\"qps\":1,\"active\":true,\"noise\":[1,]}",
     ]
-    let errors: []JsonProjectErr = [
+    let errors: [5]JsonProjectErr = [
         JsonProjectErr.MissingField,
         JsonProjectErr.DuplicateField,
         JsonProjectErr.ValidationFailed,
@@ -212,7 +244,7 @@ fn json_projection_errors() -> void {
 
     with_json_input("{\"route\":{\"dir\":\"ingress\",\"ttl\":64},\"trace_id\":null}", |bytes: []u8| -> void {
         let result = project_slice_with[RouteMeta, bool](bytes, |route: RouteMeta| -> bool {
-            return route.ttl == 64 && slice_eq_str(route.direction, "ingress") && route.trace.is_none()
+            return route.ttl == 64 && route_text_eq(route.direction, "ingress") && route.trace.is_none()
         })
         match result {
             Ok(projected) => assert(projected),
