@@ -356,42 +356,32 @@ fn hps_safe_tool(tool: String) -> bool {
     return i > 0
 }
 
-fn hps_tool_in(directory: String, tool: String) -> String {
+fn hps_tool_in(directory: String, name: String) -> String {
     let directory = if directory == "" { "." } else { directory }
     let suffix = host_executable_suffix()
-    for prefix in ["kova-", "keel-"] {
-        let candidate = host_path_join(directory, prefix + tool)
-        let found = hps_executable(candidate + suffix)
-        if found != "" { return found }
-        if suffix != "" {
-            let bare = hps_executable(candidate)
-            if bare != "" { return bare }
-        }
-    }
-    return ""
+    let candidate = host_path_join(directory, name)
+    let found = hps_executable(candidate + suffix)
+    return if found == "" && suffix != "" { hps_executable(candidate) } else { found }
 }
 
 pub fn host_find_external_tool(tool: String, compiler: String) -> String {
     if !hps_safe_tool(tool) { return "" }
-    // Preserve installed sibling precedence over environment directories.
+    // Preserve directory precedence within each executable prefix.
     let path = hps_compiler_path(compiler)
-    if path != "" {
-        let found = hps_tool_in(host_path_dirname(path), tool)
-        if found != "" { return found }
-    }
-    for key in ["KOVA_TOOL_PATH", "KEEL_TOOL_PATH"] {
-        let dirs = hps_search_dirs(unsafe { keel_env_get(key) }, true)
-        defer dirs.destroy()
-        for dir in dirs {
-            let found = hps_tool_in(dir, tool)
+    for prefix in ["kova-", "keel-"] {
+        let name = prefix + tool
+        if path != "" {
+            let found = hps_tool_in(host_path_dirname(path), name)
             if found != "" { return found }
         }
-    }
-    let dirs = hps_search_dirs(unsafe { keel_env_get("PATH") }, false)
-    defer dirs.destroy()
-    for dir in dirs {
-        let found = hps_tool_in(dir, tool)
-        if found != "" { return found }
+        for key in ["KOVA_TOOL_PATH", "KEEL_TOOL_PATH", "PATH"] {
+            let dirs = hps_search_dirs(unsafe { keel_env_get(key) }, key != "PATH")
+            defer dirs.destroy()
+            for dir in dirs {
+                let found = hps_tool_in(dir, name)
+                if found != "" { return found }
+            }
+        }
     }
     return ""
 }
@@ -404,10 +394,7 @@ pub fn host_dispatch_external_tool(tool: String, compiler: String, argv: Vec[Str
     }
     let executable = host_find_external_tool(tool, compiler)
     if executable == "" {
-        let name = "keel-" + tool
-        let _written = stage1_stderr("kova: unknown subcommand '" + tool +
-            "' (external tool '" + name + "' not found beside kova or in PATH; install '" + name +
-            "' to enable 'kova " + tool + "')\n")
+        let _written = stage1_stderr(driver_missing_external_tool(tool))
         return 127
     }
     let env = Vec[HpsEnvironment].new()
