@@ -1,0 +1,163 @@
+//! Run against the public compiler from each KOVA_RT_PURE_TYPES build.
+
+package conformance.rt_pure_types_ab_parity
+
+import std.mem.control_alloc.{malloc, free}
+import std.task.{Local, TaskMgr}
+
+@repr(.c)
+struct GermanValue {
+    words: [3]u64,
+}
+
+extern "C" fn keel_utf8_validate(address: usize, len: usize) -> bool
+extern "C" fn keel_str_from_utf8(address: usize, len: usize, ok: usize) -> GermanValue
+extern "C" fn keel_str_len(value: GermanValue) -> usize
+extern "C" fn keel_str_is_sso(value: GermanValue) -> bool
+extern "C" fn keel_str_is_island(value: GermanValue) -> bool
+extern "C" fn keel_str_slice(value: GermanValue, start: usize, end: usize, ok: usize) -> GermanValue
+extern "C" fn keel_json_format_f64(value: f64, address: i64) -> String
+extern "C" fn keel_json_parse_f64(text: String) -> f64
+extern "C" fn keel_retry_counter_init(address: usize, count: i64)
+extern "C" fn keel_retry_counter_load(address: usize) -> i64
+extern "C" fn keel_retry_counter_try_debit(address: usize) -> bool
+extern "C" fn keel_rt_audit_oom_arm(fail_after: i64)
+extern "C" fn keel_rt_audit_oom_disarm()
+extern "C" fn keel_rt_audit_oom_hits() -> i64
+extern "C" fn keel_bytes_from_str_owned(text: String) -> i64
+extern "C" fn keel_bytes_append(handle: i64, source: i64) -> i32
+extern "C" fn keel_bytes_len(handle: i64) -> i64
+extern "C" fn keel_bytes_at(handle: i64, index: i64) -> i64
+extern "C" fn keel_bytes_destroy(handle: i64)
+extern "C" fn keel_typed_buf_create_owned(size: i64, alignment: i64, capacity: i64) -> i64
+extern "C" fn keel_typed_buf_destroy(handle: i64)
+extern "C" fn keel_typed_buf_data(handle: i64) -> i64
+extern "C" fn keel_typed_buf_set_len(handle: i64, length: i64)
+extern "C" fn keel_typed_buf_reserve(handle: i64, capacity: i64) -> i64
+extern "C" fn keel_typed_buf_version(handle: i64) -> u32
+
+@test("24-byte String ABI handles the SSO limit and UTF-8 slice boundaries")
+fn string_abi() {
+    let bytes = unsafe { malloc(32) }
+    assert(bytes != 0)
+    defer { unsafe { free(bytes) } }
+    let raw = builtin.lossy_to[usize](bytes)
+    let ok = raw + 31
+    unsafe {
+        for index in 0..24 { ptr_store[u8](bytes, index, 120) }
+        let inline = keel_str_from_utf8(raw, 23, ok)
+        assert(ptr_load[bool](bytes, 31))
+        assert(keel_str_is_sso(inline))
+        assert(keel_str_len(inline) == 23)
+
+        let backed = keel_str_from_utf8(raw, 24, ok)
+        assert(ptr_load[bool](bytes, 31))
+        assert(keel_str_is_island(backed))
+        assert(keel_str_len(backed) == 24)
+
+        ptr_store[u8](bytes, 22, 0xc2)
+        ptr_store[u8](bytes, 23, 0xa2)
+        assert(keel_utf8_validate(raw, 24))
+        assert(!keel_utf8_validate(raw, 23))
+        let multibyte = keel_str_from_utf8(raw, 24, ok)
+        let character = keel_str_slice(multibyte, 22, 24, ok)
+        assert(ptr_load[bool](bytes, 31) && keel_str_len(character) == 2)
+        let invalid = keel_str_slice(multibyte, 23, 24, ok)
+        assert(!ptr_load[bool](bytes, 31) && keel_str_len(invalid) == 0)
+
+        ptr_store[u8](bytes, 22, 0xc0)
+        assert(!keel_utf8_validate(raw, 24))
+        let overlong = keel_str_from_utf8(raw, 24, ok)
+        assert(!ptr_load[bool](bytes, 31) && keel_str_len(overlong) == 0)
+        assert(keel_utf8_validate(0, 0) && !keel_utf8_validate(0, 1))
+    }
+}
+
+@test("binary64 conversion rounds halfway inputs to the even significand")
+fn binary64_rounding() {
+    let address = unsafe { malloc(64) }
+    assert(address != 0)
+    defer { unsafe { free(address) } }
+    unsafe {
+        assert(keel_json_format_f64(42.5, address) == "42.5")
+        assert(keel_json_format_f64(-0.0, address) == "-0")
+        assert(builtin.bitcast[u64](keel_json_parse_f64("-0")) == 0x8000000000000000)
+        let tie = keel_json_parse_f64("1.00000000000000011102230246251565404236316680908203125")
+        let above = keel_json_parse_f64("1.00000000000000011102230246251565404236316680908203126")
+        assert(builtin.bitcast[u64](tie) == 0x3ff0000000000000)
+        assert(builtin.bitcast[u64](above) == 0x3ff0000000000001)
+        assert(builtin.bitcast[u64](keel_json_parse_f64("2.4703282292062327e-324")) == 0)
+        assert(builtin.bitcast[u64](keel_json_parse_f64("2.4703282292062328e-324")) == 1)
+        assert(builtin.bitcast[u64](keel_json_parse_f64("1.7976931348623159e308")) == 0x7ff0000000000000)
+    }
+}
+
+@test("self-append and typed buffer growth preserve data across injected OOM")
+fn collection_growth() {
+    let bytes = unsafe { keel_bytes_from_str_owned("abc") }
+    assert(bytes != 0)
+    defer { unsafe { keel_bytes_destroy(bytes) } }
+    let vector = unsafe { keel_typed_buf_create_owned(8, 8, 1) }
+    assert(vector != 0)
+    defer { unsafe { keel_typed_buf_destroy(vector) } }
+
+    unsafe {
+        keel_rt_audit_oom_arm(0)
+        let failed_append = keel_bytes_append(bytes, bytes)
+        let append_hits = keel_rt_audit_oom_hits()
+        keel_rt_audit_oom_disarm()
+        assert(failed_append == 0 && append_hits == 1)
+        assert(keel_bytes_len(bytes) == 3 && keel_bytes_at(bytes, 2) == 99)
+        assert(keel_bytes_append(bytes, bytes) == 1 && keel_bytes_len(bytes) == 6)
+        for index in 0..6 { assert(keel_bytes_at(bytes, index) == 97 + index % 3) }
+
+        let original = keel_typed_buf_data(vector)
+        ptr_store[u64](original, 0, 0xfedcba9876543210)
+        keel_typed_buf_set_len(vector, 1)
+        let version = keel_typed_buf_version(vector)
+        keel_rt_audit_oom_arm(0)
+        let failed_reserve = keel_typed_buf_reserve(vector, 4)
+        let reserve_hits = keel_rt_audit_oom_hits()
+        keel_rt_audit_oom_disarm()
+        assert(failed_reserve == 0 && reserve_hits == 1)
+        assert(keel_typed_buf_data(vector) == original && keel_typed_buf_version(vector) == version)
+        assert(keel_typed_buf_reserve(vector, 4) == 1 && keel_typed_buf_version(vector) == version + 1)
+        assert(ptr_load[u64](keel_typed_buf_data(vector), 0) == 0xfedcba9876543210)
+    }
+}
+
+@test("a child retains its task-local snapshot after the parent pops it")
+fn task_snapshot() {
+    let slot = Local[String].create()
+    let tasks = TaskMgr.local(1)
+    defer tasks.destroy()
+    slot.with("inherited long task-local snapshot", || {
+        assert(tasks.spawn(move || {
+            assert(slot.get_or("") == "inherited long task-local snapshot")
+            slot.with("child binding", || { assert(slot.get_or("") == "child binding") })
+            assert(slot.get_or("") == "inherited long task-local snapshot")
+        }).is_ok())
+    })
+    assert(slot.get().is_none())
+    assert(tasks.join(0))
+}
+
+@test("retry counter debits through zero and can be reset")
+fn retry_debit() {
+    let address = unsafe { malloc(8) }
+    assert(address != 0)
+    defer { unsafe { free(address) } }
+    let counter = builtin.lossy_to[usize](address)
+    unsafe {
+        keel_retry_counter_init(counter, 3)
+        for remaining in 0..3 {
+            assert(keel_retry_counter_try_debit(counter))
+            assert(keel_retry_counter_load(counter) == 2 - remaining)
+        }
+        assert(!keel_retry_counter_try_debit(counter))
+        assert(keel_retry_counter_load(counter) == 0)
+        keel_retry_counter_init(counter, 1)
+        assert(keel_retry_counter_try_debit(counter))
+        assert(!keel_retry_counter_try_debit(counter))
+    }
+}

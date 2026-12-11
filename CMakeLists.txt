@@ -2525,6 +2525,11 @@ foreach(_opt IN ITEMS 0 3)
     set_tests_properties(kova_task_local_O${_opt} PROPERTIES TIMEOUT 120)
 endforeach()
 
+add_test(NAME kova_rt_pure_types_ab_parity
+    COMMAND "${_keel_public_exe}" test --release
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/conformance/rt_pure_types_ab_parity.kova")
+set_tests_properties(kova_rt_pure_types_ab_parity PROPERTIES TIMEOUT 120)
+
 foreach(_fixture IN ITEMS wa55_pos_comptime_bitwise wb56_pos_comptime_composites)
     keel_source_path(_test_source "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/${_fixture}")
     add_test(NAME kova_${_fixture} COMMAND "${_keel_public_exe}" run
@@ -3372,7 +3377,12 @@ if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 
 if(NOT KEEL_PREBUILT_RUNTIME_DIR)
-    add_executable(kova_rt_wasm_json_tests tests/test_rt_wasm_json.c runtime/native/rt_wasm_json.c)
+    add_executable(kova_rt_wasm_json_tests tests/test_rt_wasm_json.c)
+    if(KOVA_RT_PURE_TYPES)
+        target_link_libraries(kova_rt_wasm_json_tests PRIVATE keel_rt kova_rt_core keel_rt)
+    else()
+        target_sources(kova_rt_wasm_json_tests PRIVATE runtime/native/rt_wasm_json.c)
+    endif()
     target_include_directories(kova_rt_wasm_json_tests PRIVATE runtime/abi/include)
     keel_enable_warnings(kova_rt_wasm_json_tests)
     add_test(NAME kova_rt_wasm_json_tests COMMAND kova_rt_wasm_json_tests)
