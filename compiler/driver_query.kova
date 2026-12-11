@@ -1,0 +1,188 @@
+package kova_stage1
+
+import runtime_abi
+import host_platform.{driver_tool_read}
+import std.collections.{Vec}
+import std.json.{JsonBuilder}
+import std.text.{byte_address, parse_i64, replace_all, split_vec, starts_with, to_lower, trim}
+
+const QUERY_USAGE: String = "Usage: kova query <q> [--json] [--layer=l0|all]\n"
+
+struct QueryIndex {
+    data: String,
+    size: i64,
+    version: String,
+    first_key: i64,
+    payload: i64,
+}
+
+fn query_byte(base: i64, offset: i64) -> i64 {
+    return builtin.to[i64](unsafe { ptr_load[u8](base, offset) })
+}
+
+fn query_delimiter(base: i64, start: i64, end: i64, byte: i64) -> i64 {
+    let mut offset = start
+    while offset < end && query_byte(base, offset) != byte {
+        offset += 1
+    }
+    return offset
+}
+
+fn query_open(data: String, version: String) -> Option[QueryIndex] {
+    let header = "KOVA-QUERY-1\t" + version + "\n"
+    if !starts_with(data, header) { return None }
+    let size = str_len(data)
+    let start = str_len(header)
+    let end = query_delimiter(byte_address(data), start, size, 10)
+    let first_key = end + 1
+    let raw = str_slice(data, start, end)
+    let length = parse_i64(raw) ?? { return None }
+    if length <= 0 || length > size - first_key { return None }
+    let payload = first_key + length
+    if str_at(data, payload - 1) != 10 { return None }
+    return Some(QueryIndex { data: data, size: size, version: version, first_key: first_key, payload: payload })
+}
+
+fn query_key_order(base: i64, start: i64, end: i64, key: String) -> i64 {
+    let key_base = byte_address(key)
+    let length = str_len(key)
+    let mut offset = 0
+    while offset < length && start + offset < end {
+        let difference = query_byte(base, start + offset) - query_byte(key_base, offset)
+        if difference != 0 { return difference }
+        offset += 1
+    }
+    return end - start - length
+}
+
+// The directory is sorted by ASCII key. Return just the offsets of the
+// matched payloads so lookup cost grows logarithmically with the index.
+fn query_find(index: QueryIndex, key: String) -> String {
+    let base = byte_address(index.data)
+    let mut low = index.first_key
+    let mut high = index.payload
+    while low < high {
+        let mut start = low + (high - low) / 2
+        while start > low && query_byte(base, start - 1) != 10 { start -= 1 }
+        let end = query_delimiter(base, start, high, 10)
+        let tab = query_delimiter(base, start, end, 9)
+        let order = query_key_order(base, start, tab, key)
+        if order == 0 {
+            return str_slice(index.data, tab + 1, end)
+        }
+        if order < 0 { low = end + 1 } else { high = start }
+    }
+    return ""
+}
+
+fn query_results(index: QueryIndex, key: String, all: bool) -> (String, String) {
+    for prefix in ["e:", "d:", "a:", "l:"] {
+        if prefix == "a:" && !all { continue }
+        let offsets = query_find(index, prefix + key)
+        if offsets != "" {
+            return (if prefix == "l:" { "l0" } else { "l1" }, offsets)
+        }
+    }
+    return (if all { "l1" } else { "l0" }, "")
+}
+
+fn query_load(version: String) -> Option[QueryIndex] {
+    let executable = unsafe { keel_rt_host_executable() }
+    if executable == "" { return None }
+    let directory = host_path_dirname(executable)
+    let prefix = host_path_dirname(directory)
+    for root in [directory, prefix, host_path_join(prefix, "share/kova")] {
+        let data = driver_tool_read(host_path_join(root, "index/std_query.index")) catch { continue }
+        if let Some(index) = query_open(data, version) { return Some(index) }
+    }
+    return None
+}
+
+fn query_record(index: QueryIndex, span: String) -> Option[(String, String)] {
+    let length = str_len(span)
+    let colon = query_delimiter(byte_address(span), 0, length, 58)
+    if colon == length { return None }
+    let offset = parse_i64(str_slice(span, 0, colon)) ?? { return None }
+    let size = parse_i64(str_slice(span, colon + 1, length)) ?? { return None }
+    let available = index.size - index.payload
+    if offset < 0 || offset >= available || size <= 0 || size > available - offset { return None }
+    let start = index.payload + offset
+    let end = start + size
+    let tab = query_delimiter(byte_address(index.data), start, end, 9)
+    if tab == end { return None }
+    return Some((str_slice(index.data, start, tab), str_slice(index.data, tab + 1, end)))
+}
+
+fn query_write(index: QueryIndex, input: String, layer: String, offsets: String, json: bool,
+    out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
+    let mut output = ""
+    let mut builder = JsonBuilder.create()
+    defer builder.close()
+    if json {
+        builder.begin_object()
+        builder.field_i64("schema_version", 1)
+        builder.field_str("version", index.version)
+        builder.field_str("query", input)
+        builder.field_str("layer", layer)
+        builder.begin_field_array("results")
+    }
+    if offsets != "" {
+        let records = split_vec(offsets, ",")
+        defer records.destroy()
+        for span in records {
+            let (record, card) = query_record(index, span) ?? {
+                let _written = err("kova query: invalid offline index record\n")
+                return 1
+            }
+            if json {
+                builder.elem_raw(record)
+            } else {
+                if output != "" { output = output + "\n" }
+                output = output + card
+            }
+        }
+    }
+    if json {
+        builder.end_array()
+        builder.end_object()
+        output = builder.finish() + "\n"
+    } else if output == "" {
+        output = "No results for '" + input + "'\n"
+    }
+    return if out(output) { 0 } else { 1 }
+}
+
+pub fn driver_query_cli(argv: Vec[String], version: String, out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
+    let mut input = ""
+    let mut json = false
+    let mut all = false
+    let mut explicit_layer = false
+    let mut at = 2
+    while at < argv.len() {
+        let arg = argv.index_get(at)
+        at += 1
+        if arg == "--help" || arg == "-h" { return if out(QUERY_USAGE) { 0 } else { 1 } }
+        if arg == "--json" && !json {
+            json = true
+        } else if (arg == "--layer=l0" || arg == "--layer=all") && !explicit_layer {
+            all = arg == "--layer=all"
+            explicit_layer = true
+        } else if input == "" && !starts_with(arg, "-") {
+            input = trim(arg)
+        } else {
+            let _written = err(QUERY_USAGE)
+            return 2
+        }
+    }
+    if input == "" {
+        let _written = err(QUERY_USAGE)
+        return 2
+    }
+    let index = query_load(version) ?? {
+        let _written = err("kova query: offline index missing or incompatible with kova " + version + "\n")
+        return 1
+    }
+    let key = to_lower(replace_all(input, "::", "."))
+    let (layer, offsets) = query_results(index, key, all)
+    return query_write(index, input, layer, offsets, json, out, err)
+}
