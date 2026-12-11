@@ -18,6 +18,14 @@ def branch(name, seconds):
 
 
 class DiscoveryTests(unittest.TestCase):
+    def test_reserved_version_and_duplicate_tags(self):
+        with self.assertRaisesRegex(ValueError, "reserved for main"):
+            matrix([branch("dev/0.0.0", 0)], SHA, NOW, "v0.0.0", STAMP, NOW, 24)
+        with self.assertRaisesRegex(ValueError, "reserved for main"):
+            self.targets(target="dev/0.0.0")
+        with self.assertRaisesRegex(ValueError, "duplicate nightly tag"):
+            matrix([branch("dev/0.4.7", 0)], SHA, NOW, "v0.4.7", STAMP, NOW, 24)
+
     def targets(self, **kwargs):
         return matrix([branch("dev/0.4.7", 7200), branch("dev/0.4.6", 108000),
                        branch("dev/0.4.8", 86340), branch("dev/foo", 0),

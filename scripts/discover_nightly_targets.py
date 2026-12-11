@@ -31,6 +31,8 @@ def matrix(branches, main_sha, main_epoch, base, stamp, now, hours, include=True
         raise ValueError("lookback_hours must be positive")
     if target and target != "main" and not BRANCH.fullmatch(target):
         raise ValueError("target_branch must be main or dev/X.Y.Z")
+    if target == "dev/0.0.0":
+        raise ValueError("dev/0.0.0 is reserved for main")
     def make(branch, sha, epoch, version_base, prefix):
         version = f"{version_base}-nightly.{stamp}"
         rolling = "nightly" if branch == "main" else f"nightly-{prefix}"
@@ -49,6 +51,8 @@ def matrix(branches, main_sha, main_epoch, base, stamp, now, hours, include=True
             continue
         if target in ("", "main") and not include:
             continue
+        if name == "dev/0.0.0":
+            raise ValueError("dev/0.0.0 is reserved for main")
         if name in seen:
             raise ValueError(f"duplicate branch: {name}")
         seen.add(name)
@@ -60,6 +64,13 @@ def matrix(branches, main_sha, main_epoch, base, stamp, now, hours, include=True
             result.append(make(name, sha, epoch, "v" + match[1], "dev-" + match[1]))
     if target and not result:
         raise ValueError(f"target branch is missing: {target}")
+    tags = {}
+    for item in result:
+        for field in ("semver_tag", "dated_tag", "rolling_tag"):
+            tag = item[field]
+            if tag in tags:
+                raise ValueError(f"duplicate nightly tag {tag}: {tags[tag]} and {item['branch']}")
+            tags[tag] = item["branch"]
     return result
 
 
