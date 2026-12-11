@@ -7,7 +7,8 @@ import storage
 import file
 import wal
 import std.collections.{Vec}
-import std.mem.{ArenaMgr, ArenaRef, __alloc_state, __free_state}
+import std.mem.{ArenaMgr, ArenaRef}
+import std.sys.allocation.{allocate_state, free_state}
 // Use the runtime's portable OS mutex and condition variable. Waiting must
 // stay on the native thread so a transaction cannot migrate between calls.
 extern "C" fn keel_os_mutex_init(mutex: i64) -> bool
@@ -30,16 +31,16 @@ struct SqlLock {
 
 impl SqlLock {
     fn create() -> Result[SqlLock, SqlErr] {
-        let mutex = __alloc_state(2 * SQL_SYNC_SLOT)
+        let mutex = allocate_state(2 * SQL_SYNC_SLOT)
         if mutex == 0 { return Err(sql_oom()) }
         if !unsafe { keel_os_mutex_init(mutex) } {
-            __free_state(mutex)
+            free_state(mutex)
             return Err(sql_error("cannot initialize database lock"))
         }
         let changed = mutex + SQL_SYNC_SLOT
         if !unsafe { keel_os_cond_init(changed) } {
             unsafe { keel_os_mutex_destroy(mutex) }
-            __free_state(mutex)
+            free_state(mutex)
             return Err(sql_error("cannot initialize database lock"))
         }
         return Ok(SqlLock { mutex: mutex, changed: changed })
@@ -58,7 +59,7 @@ impl SqlLock {
             keel_os_cond_destroy(self.changed)
             keel_os_mutex_destroy(self.mutex)
         }
-        __free_state(self.mutex)
+        free_state(self.mutex)
     }
 }
 
@@ -80,17 +81,17 @@ struct SqlConnection {
 impl SqlConnection {
     fn open(path: String) -> Result[SqlConnection, SqlErr] {
         if path == "" || sql_byte(path, 0) == 0 { return Err(sql_error("database path is empty")) }
-        let address = __alloc_state(sizeof[SqlState]())
+        let address = allocate_state(sizeof[SqlState]())
         if address == 0 { return Err(sql_oom()) }
         let lock = SqlLock.create() catch error {
-            __free_state(address)
+            free_state(address)
             return Err(error)
         }
         let mut keep = false
         defer {
             if !keep {
                 lock.destroy()
-                __free_state(address)
+                free_state(address)
             }
         }
         let mut state = SqlState {
@@ -129,7 +130,7 @@ impl SqlConnection {
         lock.unlock()
         if state.refs == 0 {
             lock.destroy()
-            __free_state(address)
+            free_state(address)
         }
     }
 
@@ -299,14 +300,14 @@ impl SqlPrepared {
         defer { if !keep_arena { arena.destroy() } }
         // The statement owns the parse arena through finalize. Publish its
         // plan through a state slot so no lexical arena borrow escapes.
-        let parsed = __alloc_state(sizeof[SqlPlan]())
+        let parsed = allocate_state(sizeof[SqlPlan]())
         if parsed == 0 { return Err(sql_oom()) }
-        defer __free_state(parsed)
+        defer free_state(parsed)
         let status = with (mem: arena) { sql_parse_into(sql, parsed) }
         try status
         let plan = unsafe { ptr_load[SqlPlan](parsed, 0) }
         let bindings = try sql_vector[Option[SqlValue]](plan.parameters.len())
-        let address = __alloc_state(sizeof[SqlPreparedState]())
+        let address = allocate_state(sizeof[SqlPreparedState]())
         if address == 0 {
             bindings.destroy()
             return Err(sql_oom())
@@ -437,7 +438,7 @@ impl SqlPrepared {
         }
         bindings.destroy()
         arena.destroy()
-        __free_state(address)
+        free_state(address)
         db.lock.unlock()
         db.release()
     }

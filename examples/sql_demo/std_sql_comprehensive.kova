@@ -6,7 +6,8 @@ import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.encoding.{hex_decode}
 import std.fs.{OsFs}
-import std.mem.{ArenaMgr, __alloc_state, __free_state}
+import std.mem.{ArenaMgr}
+import std.sys.allocation.{allocate_state, free_state}
 import sql
 import std.sync.{Completion, Semaphore}
 import std.text.{contains}
@@ -249,9 +250,9 @@ extern "C" fn GetFileAttributesExA(path: String, level: i32, info: i64) -> i32
 @cfg(target_os: "windows")
 fn file_size(fs: OsFs, path: String) -> Result[i64, SqlErr] {
     // Query metadata without reading through the mandatory journal lock.
-    let info = __alloc_state(36)
+    let info = allocate_state(36)
     require(info != 0)
-    defer __free_state(info)
+    defer free_state(info)
     require(unsafe { GetFileAttributesExA(path, 0, info) } != 0)
     return Ok(builtin.to[i64](unsafe { ptr_load[u32](info + 32, 0) }))
 }
@@ -394,9 +395,9 @@ fn posix_wal_write_failure(fs: OsFs, path: String) -> Result[void, SqlErr] {
         try db.exec("INSERT INTO t VALUES (1)")
         let committed = try read_wal(fs, path)
         defer committed.destroy()
-        let limits = __alloc_state(32)
+        let limits = allocate_state(32)
         require(limits != 0)
-        defer __free_state(limits)
+        defer free_state(limits)
         assert_eq(builtin.to[i64](unsafe { getrlimit(1, limits) }), 0) // RLIMIT_FSIZE
         let restricted = limits + 16
         unsafe {
@@ -491,14 +492,14 @@ fn concurrent_transactions() -> Result[void, SqlErr] {
     try db.begin()
     assert_eq(try db.exec("UPDATE counter SET n = 99"), 1)
 
-    let observed = __alloc_state(8)
-    let shared_slot = __alloc_state(sizeof[ConcurrentSql]())
-    let threads = __alloc_state(WORKERS * 8)
+    let observed = allocate_state(8)
+    let shared_slot = allocate_state(sizeof[ConcurrentSql]())
+    let threads = allocate_state(WORKERS * 8)
     require(observed != 0 && shared_slot != 0 && threads != 0)
     defer {
-        __free_state(threads)
-        __free_state(observed)
-        __free_state(shared_slot)
+        free_state(threads)
+        free_state(observed)
+        free_state(shared_slot)
     }
     let started = Completion.create()
     defer started.destroy()
