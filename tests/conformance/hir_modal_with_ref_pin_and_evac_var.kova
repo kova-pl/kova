@@ -63,7 +63,74 @@ fn check_with_ref_pin() {
     require_modal_error(out, "E0904", 5)
 }
 
+fn bind_modal_value(hir: HirModule, func: HirFn, body: HirBodyId, name: String,
+                    world: HirIslandId, value: HirExprId, pos: i64) -> HirExprId {
+    let binding = hir_add_binding(func, HirBinding {
+        name: name, type_id: hir.exprs.index_get(value.slot).type_id, island_id: world, span_pos: pos,
+    })
+    let mut stmt = hir_stmt(HIR_STMT_LET, pos)
+    stmt.binding = binding
+    stmt.value = value
+    let _local = hir_add_stmt(hir, body, stmt)
+    return hir_var(hir, func, binding, pos)
+}
+
+fn check_buffer_crossing(kind: i64, name: String, inner_allocation: bool, evacuate: bool) {
+    let hir = hir_module("buffer crossing")
+    let unit = hir_add_type(hir.types, hir_type(HIR_TY_VOID, "void"))
+    let integer = hir_add_type(hir.types, hir_type(HIR_TY_I64, "i64"))
+    let mut buffer_type = hir_type(kind, name)
+    if kind == HIR_TY_VEC { buffer_type.element = integer }
+    let buffer = hir_add_type(hir.types, buffer_type)
+    let mut handle_type = hir_type(HIR_TY_MUT_ISLAND, "MutIsland")
+    handle_type.element = integer
+    let handle_ty = hir_add_type(hir.types, handle_type)
+    let heap = HirIslandId { slot: -1 }
+    let island = hir_add_island(hir, HirIsland { parent: heap, mode: HIR_WORLD_LOCAL_MUT, span_pos: 10 })
+    let id = hir_add_fn(hir, "check", unit)
+    let func = hir.functions.index_get(id.slot)
+    let binding = hir_add_binding(func, HirBinding {
+        name: "island", type_id: handle_ty, island_id: island, span_pos: 11, is_param: true, is_borrowed: true,
+    })
+    let handle = hir_var(hir, func, binding, 11)
+
+    let origin = if inner_allocation { island } else { heap }
+    let mut allocation = hir_expr(HIR_EXPR_CALL, buffer, 13)
+    allocation.island_id = origin
+    let value = hir_add_expr(hir, allocation)
+    let mut x = HirExprId { slot: -1 }
+    if !inner_allocation {
+        x = bind_modal_value(hir, func, func.body, "x", origin, value, 13)
+    }
+    let body = add_activation(hir, func.body, HIR_STMT_WITH_MUT, handle, island, buffer, 12)
+    if inner_allocation {
+        x = bind_modal_value(hir, func, body, "x", origin, value, 13)
+    }
+    let mut output = x
+    if evacuate {
+        let mut copy = hir_expr(HIR_EXPR_EVACUATE, buffer, 14)
+        copy.operand = handle
+        copy.right = x
+        output = bind_modal_value(hir, func, body, "y", heap, hir_add_expr(hir, copy), 14)
+    }
+    let mut returned = hir_stmt(HIR_STMT_RETURN, 15)
+    returned.value = output
+    let _return = hir_add_stmt(hir, body, returned)
+
+    let out = modal_diagnostics(hir, func)
+    if inner_allocation && !evacuate {
+        assert_eq(out.len(), 1)
+        require_modal_error(out, "E0905", 15)
+    } else {
+        assert_msg(out.len() == 0, "expected " + name + " with outer-heap storage to cross")
+    }
+}
+
 fn main() -> i64 {
     check_with_ref_pin()
+    check_buffer_crossing(HIR_TY_VEC, "Vec[i64]", false, false)
+    check_buffer_crossing(HIR_TY_STRING, "String", false, false)
+    check_buffer_crossing(HIR_TY_STRING, "String", true, true)
+    check_buffer_crossing(HIR_TY_VEC, "Vec[i64]", true, false)
     return 0
 }
