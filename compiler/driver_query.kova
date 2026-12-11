@@ -3,7 +3,7 @@ package kova_stage1
 import runtime_abi
 import host_platform.{driver_tool_read}
 import std.collections.{Vec}
-import std.json.{JsonBuilder}
+import std.json.{JsonBuilder, JsonCursor}
 import std.text.{byte_address, parse_i64, replace_all, split_vec, starts_with, to_lower, trim}
 
 const QUERY_USAGE: String = "Usage: kova query <q> [--json] [--layer=l0|all]\n"
@@ -13,6 +13,7 @@ struct QueryIndex {
     size: i64,
     version: String,
     first_key: i64,
+    directory_end: i64,
     payload: i64,
 }
 
@@ -29,18 +30,22 @@ fn query_delimiter(base: i64, start: i64, end: i64, byte: i64) -> i64 {
 }
 
 fn query_open(data: String, version: String) -> Option[QueryIndex] {
-    let header = "KOVA-QUERY-1\t" + version + "\n"
-    if !starts_with(data, header) { return None }
+    let header = "{\"schema_version\":1,\"version\":\"" + version + "\",\"directory_bytes\":"
+    let directory_marker = ",\n\"directory\":{\n"
+    let records_marker = "},\n\"records\":[\n"
     let size = str_len(data)
     let start = str_len(header)
-    let end = query_delimiter(byte_address(data), start, size, 10)
-    let first_key = end + 1
-    let raw = str_slice(data, start, end)
-    let length = parse_i64(raw) ?? { return None }
+    if size < start || str_slice(data, 0, start) != header { return None }
+    let end = query_delimiter(byte_address(data), start, size, 44)
+    let length = parse_i64(str_slice(data, start, end)) ?? { return None }
+    let first_key = end + str_len(directory_marker)
+    if first_key > size || str_slice(data, end, first_key) != directory_marker { return None }
     if length <= 0 || length > size - first_key { return None }
-    let payload = first_key + length
-    if str_at(data, payload - 1) != 10 { return None }
-    return Some(QueryIndex { data: data, size: size, version: version, first_key: first_key, payload: payload })
+    let directory_end = first_key + length
+    let payload = directory_end + str_len(records_marker)
+    if payload > size || str_slice(data, directory_end, payload) != records_marker { return None }
+    return Some(QueryIndex { data: data, size: size, version: version, first_key: first_key,
+        directory_end: directory_end, payload: payload })
 }
 
 fn query_key_order(base: i64, start: i64, end: i64, key: String) -> i64 {
@@ -60,15 +65,16 @@ fn query_key_order(base: i64, start: i64, end: i64, key: String) -> i64 {
 fn query_find(index: QueryIndex, key: String) -> String {
     let base = byte_address(index.data)
     let mut low = index.first_key
-    let mut high = index.payload
+    let mut high = index.directory_end
     while low < high {
         let mut start = low + (high - low) / 2
         while start > low && query_byte(base, start - 1) != 10 { start -= 1 }
         let end = query_delimiter(base, start, high, 10)
-        let tab = query_delimiter(base, start, end, 9)
-        let order = query_key_order(base, start, tab, key)
-        if order == 0 {
-            return str_slice(index.data, tab + 1, end)
+        let key_end = query_delimiter(base, start + 1, end, 34)
+        let order = query_key_order(base, start + 1, key_end, key)
+        if order == 0 && key_end + 3 < end {
+            let spans_end = query_delimiter(base, key_end + 3, end, 34)
+            return str_slice(index.data, key_end + 3, spans_end)
         }
         if order < 0 { low = end + 1 } else { high = start }
     }
@@ -109,8 +115,8 @@ fn query_record(index: QueryIndex, span: String) -> Option[(String, String)] {
     let start = index.payload + offset
     let end = start + size
     let tab = query_delimiter(byte_address(index.data), start, end, 9)
-    if tab == end { return None }
-    return Some((str_slice(index.data, start, tab), str_slice(index.data, tab + 1, end)))
+    if tab <= start || tab == end || query_byte(byte_address(index.data), tab - 1) != 44 { return None }
+    return Some((str_slice(index.data, start, tab - 1), str_slice(index.data, tab + 1, end)))
 }
 
 fn query_write(index: QueryIndex, input: String, layer: String, offsets: String, json: bool,
@@ -138,7 +144,11 @@ fn query_write(index: QueryIndex, input: String, layer: String, offsets: String,
                 builder.elem_raw(record)
             } else {
                 if output != "" { output = output + "\n" }
-                output = output + card
+                let rendered = JsonCursor.create(card).read_string() catch {
+                    let _written = err("kova query: invalid offline index card\n")
+                    return 1
+                }
+                output = output + rendered
             }
         }
     }

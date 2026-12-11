@@ -14,7 +14,7 @@ from generate_std_capability_index import PACKAGE_LINE, PRIVATE_NAMESPACE, impor
 
 CARD_LIMIT = 450
 RESULT_LIMIT = 5
-MAGIC = "KOVA-QUERY-1"
+SCHEMA_VERSION = 1
 PRIVATE_NAME = re.compile(r"\b_\w*")
 TOKEN = re.compile(
     r"(?P<attribute>@[A-Za-z_]\w*)"
@@ -404,22 +404,28 @@ def build_rows(root):
 
 
 def index_bytes(rows, version):
-    # The sorted directory contains byte offsets into deduplicated payloads.
-    # The native query can bisect the directory without decoding the payloads.
+    # Each sorted directory entry occupies one line. Offsets address the
+    # contents of a record pair, relative to the start of the records array.
     payload = bytearray()
     directory = []
     spans = {}
     for key, rows_at_key in sorted(rows.items()):
         offsets = []
         for row in rows_at_key:
-            record = (encoded(row) + "\t" + render(row) + "\n").encode()
+            record = (encoded(row) + ",\t" + encoded(render(row) + "\n")).encode()
             if record not in spans:
+                if payload:
+                    payload.extend(b",\n")
+                payload.extend(b"[")
                 spans[record] = f"{len(payload)}:{len(record)}"
                 payload.extend(record)
+                payload.extend(b"]")
             offsets.append(spans[record])
-        directory.append(f"{key}\t{','.join(offsets)}\n")
-    directory = "".join(directory).encode("ascii")
-    return f"{MAGIC}\t{version}\n{len(directory)}\n".encode("ascii") + directory + payload
+        directory.append(f'{encoded(key)}:"{",".join(offsets)}"')
+    directory_bytes = (",\n".join(directory) + "\n").encode("ascii")
+    header = (f'{{"schema_version":{SCHEMA_VERSION},"version":{encoded(version)},'
+              f'"directory_bytes":{len(directory_bytes)},\n"directory":{{\n').encode("ascii")
+    return header + directory_bytes + b'},\n"records":[\n' + payload + b"\n]}\n"
 
 
 def doc_examples(examples):
