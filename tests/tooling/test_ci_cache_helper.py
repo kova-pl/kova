@@ -487,6 +487,11 @@ class NativeKeysTests(RepositoryFixture):
         self.write("bootstrap/stage1_seed.bc", b"new seed")
         self.assertNotEqual(key("seed"), seed)
         self.assertEqual(key("stage0"), stage0)
+        (self.root / "bootstrap/stage1_seed.bc").unlink()
+        self.write("bootstrap/SEED_MANIFEST.txt", "bitcode_sha256=" + "a" * 64 + "\n")
+        manifest_seed = key("seed")
+        self.write("bootstrap/SEED_MANIFEST.txt", "bitcode_sha256=" + "b" * 64 + "\n")
+        self.assertNotEqual(key("seed"), manifest_seed)
         lock = self.lock_document()
         lock["artifacts"]["macos-arm64"]["sha256"] = "f" * 64
         self.write("bootstrap.lock", json.dumps(lock))
