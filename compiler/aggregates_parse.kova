@@ -69,6 +69,14 @@ fn parse_primary_type(st: CompilerState) -> i64 {
             let writable = consume_kw(st, "mut")
             return slice_type(st, pos, parse_primary_type(st), writable)
         }
+        if array_type_has_element_prefix(st) {
+            let element = parse_type(st)
+            if !expect_kind(st, TOK_SEMI, "`;` before array length") { return -1 }
+            let length = evaluate_array_length(st)
+            let _close = expect_kind(st, TOK_RBRACKET, "`]` after array length")
+            if length < 0 || element < 0 { return -1 }
+            return fixed_array_type(st, pos, length, element)
+        }
         let length = parse_const_argument(st, 14, true)
         let _close = expect_kind(st, TOK_RBRACKET, "`]` after array length")
         let element = parse_primary_type(st)
@@ -212,6 +220,10 @@ fn parse_primary_type(st: CompilerState) -> i64 {
     let name = resolve_package_type_name(st, pos, name)
     let alias = lookup_type_alias(st, name)
     if alias != 0 {
+        if type_alias_dependency_cycle(st, alias, pos) {
+            if peek_kind(st) == TOK_LBRACKET { skip_type_arguments(st) }
+            return -1
+        }
         let mut args = 0
         if peek_kind(st) == TOK_LBRACKET {
             args = parse_parameter_arguments(st, ivec_get(alias, 1), 0)
@@ -507,6 +519,136 @@ fn skip_type_arguments(st: CompilerState) {
     }
 }
 
+struct TypeAliasRhsList {
+    close: i64,
+    parameters: i64,
+    argument: i64,
+    function_parameters: bool,
+    associated_bindings: bool,
+}
+
+// Walk the RHS without lowering types or evaluating const operands. The list
+// stack lets nested arguments, tuples, arrays, and callbacks expose their type
+// names without nesting calls to parse_type or crossing into the next item.
+fn collect_type_alias_dependencies(st: CompilerState, alias: i64, mut work: Vec[TypeAliasDependency]) {
+    let suppression = read_state_cell(st.suppress_diagnostics)
+    write_state_cell(st.suppress_diagnostics, 1)
+    defer write_state_cell(st.suppress_diagnostics, suppression)
+    let lists = Vec[TypeAliasRhsList].new()
+    defer lists.destroy()
+    let first_edge = work.len()
+    let parameters = ivec_get(alias, 1)
+    set_pos(st, ivec_get(alias, 2))
+    let mut list = TypeAliasRhsList { close: TOK_EOF, parameters: 0, argument: 0,
+        function_parameters: false, associated_bindings: false }
+    let mut start_item = true
+    let mut need_type = true
+    while peek_kind(st) != TOK_EOF {
+        if !need_type || peek_kind(st) == list.close {
+            if consume_kind(st, TOK_PIPE) || consume_kind(st, TOK_BANG) {
+                need_type = true
+                continue
+            }
+            if list.close == TOK_EOF { break }
+            if consume_kind(st, TOK_COMMA) {
+                list.argument += 1
+                start_item = true
+                need_type = true
+                continue
+            }
+            if list.close == TOK_RBRACKET && consume_kind(st, TOK_SEMI) { skip_const_operand(st) }
+            let close = cur_pos(st)
+            if !consume_kind(st, list.close) { break }
+            need_type = list.function_parameters &&
+                (consume_kind(st, TOK_ARROW) || starts_arrowless_return(st, close, true))
+            let Some(parent) = lists.pop() else { break }
+            list = parent
+            start_item = false
+            continue
+        }
+        if start_item {
+            start_item = false
+            if const_parameter_type(st, ivec_get(list.parameters, list.argument)) >= 0 {
+                skip_const_operand(st)
+                need_type = false
+                continue
+            }
+            if list.function_parameters { let _mutable = consume_kw(st, "mut") }
+            if list.associated_bindings && peek_kind(st) == TOK_IDENT && peek_kind_at(st, 1) == TOK_EQ {
+                set_pos(st, cur_pos(st) + 2)
+            }
+        }
+        if consume_kind(st, TOK_STAR) {
+            if !consume_kw(st, "mut") { let _constant = consume_kw(st, "const") }
+            continue
+        }
+        if consume_kw(st, "ref") {
+            let _qualifier = consume_ref_qualifier(st)
+            continue
+        }
+        if at_kw(st, "own") && peek_kind_at(st, 1) == TOK_IDENT { advance(st); continue }
+
+        let mut nested = TypeAliasRhsList { close: TOK_RBRACKET, parameters: 0, argument: 0,
+            function_parameters: false, associated_bindings: false }
+        if consume_kind(st, TOK_LBRACKET) {
+            if consume_kind(st, TOK_RBRACKET) {
+                let _mutable = consume_kw(st, "mut")
+                continue
+            }
+            if !array_type_has_element_prefix(st) {
+                skip_const_operand(st)
+                if !consume_kind(st, TOK_RBRACKET) { break }
+                continue
+            }
+        } else if peek_kind(st) == TOK_LPAREN || peek_kind(st) == TOK_AT || at_kw(st, "fn") || at_kw(st, "extern") {
+            if consume_kw(st, "extern") && !consume_kind(st, TOK_STR) { break }
+            while consume_kind(st, TOK_AT) {
+                if read_annotation(st) == 0 { break }
+            }
+            nested.function_parameters = consume_kw(st, "fn")
+            if !consume_kind(st, TOK_LPAREN) { break }
+            nested.close = TOK_RPAREN
+        } else {
+            nested.associated_bindings = consume_kw(st, "dyn")
+            let pos = cur_pos(st)
+            let name = peek_text(st)
+            if consume_kind(st, TOK_DERIVE_TYPE) { need_type = false; continue }
+            if !consume_kind(st, TOK_IDENT) { break }
+            let trait_ty = read_state_cell(st.active_trait)
+            if name == "Self" && (trait_ty >= 0 || read_state_cell(st.active_impl_owner) >= 0) {
+                if consume_kind(st, TOK_DOT) { let _member = consume_kind(st, TOK_IDENT) }
+            } else if type_parameter_index(st, parameters, name) < 0 &&
+                (trait_ty < 0 || find_member_name(trait_assoc_names(st, trait_ty), name) < 0) {
+                let resolved = resolve_package_type_name(st, pos, name)
+                if !nested.associated_bindings && name != "Option" && name != "Result" {
+                    let dependency = lookup_type_alias(st, resolved)
+                    if dependency != 0 {
+                        work.push(TypeAliasDependency { alias: dependency, pos: pos })
+                        nested.parameters = ivec_get(dependency, 1)
+                    } else if peek_kind(st) == TOK_LBRACKET {
+                        nested.parameters = ivec_get(lookup_aggregate_template(st, resolved), 2)
+                    }
+                }
+            }
+            if !consume_kind(st, TOK_LBRACKET) { need_type = false; continue }
+        }
+        lists.push(list)
+        list = nested
+        start_item = true
+    }
+
+    // The work stack pops the first RHS reference first.
+    let mut left = first_edge
+    let mut right = work.len() - 1
+    while left < right {
+        let edge = work.index_get(left)
+        work.index_set(left, work.index_get(right))
+        work.index_set(right, edge)
+        left += 1
+        right -= 1
+    }
+}
+
 fn parse_type_arguments(st: CompilerState) -> i64 {
     return parse_parameter_arguments(st, 0, 0)
 }
@@ -622,7 +764,7 @@ fn struct_field_default_value(st: CompilerState, pos: i64, field_ty: i64, start:
     let saved = cur_pos(st)
     set_pos(st, start)
     let vm = comptime_vm(st)
-    let value = comptime_expression(vm, comptime_frame(), 1, true, 0)
+    let value = comptime_root_expression(vm, pos, 1, 0)
     if read_state_cell(vm.failed) == 0 {
         let coerced = comptime_coerce(vm, pos, field_ty, value)
         if read_state_cell(vm.failed) == 0 {
@@ -650,14 +792,17 @@ fn validate_struct_field_default(st: CompilerState, pos: i64, field_ty: i64,
     }
     let saved = cur_pos(st)
     let saved_diagnostics = read_state_cell(st.suppress_diagnostics)
-    write_state_cell(st.suppress_diagnostics, 1)
+    let errors = error_count(st)
+    if saved_diagnostics == 0 {
+        write_state_cell(st.suppress_diagnostics, DIAGNOSTICS_CYCLES_ONLY)
+    }
     set_pos(st, start)
     // Preserve the field default's direct concatenation restriction without
     // changing the evaluation of constants and comptime functions it calls.
     let mut vm = comptime_vm(st)
     vm.field_default_start = start
     vm.field_default_end = end
-    let value = comptime_expression(vm, comptime_frame(), 1, true, 0)
+    let value = comptime_evaluate_span(vm, end, 0)
     let mut pure = read_state_cell(vm.failed) == 0 && cur_pos(st) == end
     let mut coerced = pure
     let mut actual = value.ty
@@ -668,6 +813,8 @@ fn validate_struct_field_default(st: CompilerState, pos: i64, field_ty: i64,
     }
     write_state_cell(st.suppress_diagnostics, saved_diagnostics)
     set_pos(st, saved)
+    // A dependency cycle is already diagnosed at the edge that closed it.
+    if error_count(st) != errors { return false }
     if !pure {
         report_error_at(st, pos, "E0804", "struct field default must be a pure compile-time constant")
         return false

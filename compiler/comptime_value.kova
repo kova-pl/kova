@@ -6,6 +6,8 @@ import state
 import lexer
 import scalar_literals
 import target_layout
+import stage1.pir.comptime_pir_vm.{ComptimeAddress, comptime_address_valid}
+import std.collections.{Vec}
 
 extern "C" fn ilogb(value: f64) -> i32
 extern "C" fn keel_rt_host_scalbn(value: f64, exponent: i32) -> f64
@@ -18,7 +20,18 @@ const COMPTIME_NODE_STRUCT: i64 = 1
 const COMPTIME_NODE_ENUM: i64 = 2
 const COMPTIME_NODE_ARRAY: i64 = 3
 const COMPTIME_NODE_LIMIT: i64 = 16384
-const COMPTIME_BYTE_LIMIT: i64 = 262144
+const COMPTIME_COMPOSITE_SLOT_LIMIT: i64 = 32768
+// Leave room for VM bookkeeping when text alone reaches its 16 MiB limit.
+const COMPTIME_STORAGE_LIMIT: i64 = 34 * 1024 * 1024
+
+// Charge retained arena storage per compilation, including vector headers and
+// growth. Pooled frame capacity is charged once and reused by later calls.
+fn comptime_reserve_storage(st: CompilerState, bytes: i64) -> bool {
+    let used = read_state_cell(st.comptime_storage_bytes)
+    if bytes > COMPTIME_STORAGE_LIMIT - used { return false }
+    write_state_cell(st.comptime_storage_bytes, used + bytes)
+    return true
+}
 
 fn comptime_node_handle(st: CompilerState, id: i64) -> i64 {
     if id < 0 || id >= ivec_len(st.comptime_nodes) { return -1 }
@@ -61,30 +74,36 @@ fn comptime_node_len(st: CompilerState, id: i64) -> i64 {
 }
 
 fn comptime_node_elem(st: CompilerState, id: i64, index: i64) -> i64 {
-    let node: i64 = comptime_node_handle(st, id)
-    if node < 0 || index < 0 || index >= ivec_len(node) - 3 { return -1 }
-    return ivec_get(node, index + 3)
+    let address = ComptimeAddress { alloc_id: id, offset: index }
+    let node = comptime_node_handle(st, address.alloc_id)
+    if node < 0 || !comptime_address_valid(address, ivec_len(st.comptime_nodes), ivec_len(node) - 3) { return -1 }
+    return ivec_get(node, address.offset + 3)
 }
 
 fn comptime_elem_get(st: CompilerState, id: i64, index: i64) -> ComptimeValue {
     let slot: i64 = comptime_node_elem(st, id, index)
     if slot < 0 { return comptime_void() }
-    return comptime_load(slot)
+    return comptime_load(st, slot)
 }
 
 fn comptime_elem_set(st: CompilerState, id: i64, index: i64, value: ComptimeValue) {
     let slot: i64 = comptime_node_elem(st, id, index)
-    if slot >= 0 { comptime_store(slot, value) }
+    if slot >= 0 { comptime_store(st, slot, value) }
 }
 
 fn comptime_alloc(vm: ComptimeVM, pos: i64, kind: i64, ty: i64, tag: i64, count: i64) -> i64 {
-    let used: i64 = read_state_cell(vm.st.comptime_bytes)
+    if read_state_cell(vm.failed) != 0 { return -1 }
+    let used = read_state_cell(vm.st.comptime_composite_slots)
     if ivec_len(vm.st.comptime_nodes) >= COMPTIME_NODE_LIMIT ||
-        used > COMPTIME_BYTE_LIMIT - count * 8 {
+        count < 0 || count > COMPTIME_COMPOSITE_SLOT_LIMIT - used {
         comptime_fail(vm, pos, "E0813", "comptime composite quota exceeded")
         return -1
     }
-    write_state_cell(vm.st.comptime_bytes, used + count * 8)
+    if !comptime_reserve_storage(vm.st, 256 + count * 256) {
+        comptime_fail(vm, pos, "E0813", "comptime VM storage quota exceeded")
+        return -1
+    }
+    write_state_cell(vm.st.comptime_composite_slots, used + count)
     let node: i64 = ivec_new()
     let _kind: i64 = ivec_push(node, kind)
     let _ty: i64 = ivec_push(node, ty)
@@ -97,18 +116,39 @@ fn comptime_alloc(vm: ComptimeVM, pos: i64, kind: i64, ty: i64, tag: i64, count:
     return ivec_push(vm.st.comptime_nodes, node)
 }
 
+fn comptime_reserve_string(vm: ComptimeVM, pos: i64, length: i64) -> bool {
+    let bytes = vm.st.comptime_text_bytes
+    let used = read_state_cell(bytes)
+    if length > 16777216 - used {
+        comptime_fail(vm, pos, "E0813", "comptime string memory quota exceeded")
+        return false
+    }
+    if !comptime_reserve_storage(vm.st, 128 + length * 2) {
+        comptime_fail(vm, pos, "E0813", "comptime VM storage quota exceeded")
+        return false
+    }
+    write_state_cell(bytes, used + length)
+    return true
+}
+
+fn comptime_string_literal(vm: ComptimeVM, pos: i64, source: String) -> ComptimeValue {
+    if !comptime_reserve_string(vm, pos, str_len(source)) { return comptime_void() }
+    return comptime_value(TY_STRING, 0, template_text(source))
+}
+
 fn comptime_composite(kind: i64, ty: i64, tag: i64, node: i64) -> ComptimeValue {
     return ComptimeValue { ty: ty, bits: tag, text: "", result: 0, node: node, payload: -1 }
 }
 
-fn comptime_type_has_ref(st: CompilerState, ty: i64, visited: i64) -> bool {
+fn comptime_type_has_ref(st: CompilerState, ty: i64, visited: Vec[i64]) -> bool {
     let kind: i64 = aggregate_kind(st, ty)
     if kind == 9 { return true }
     if kind != 1 && kind != 2 && kind != 3 && kind != 4 && kind != 5 && kind != 6 && kind != 20 && kind != 22 {
         return false
     }
-    if ty < first_aggregate_type() || contains_number(visited, ty) { return false }
-    let _visit: i64 = ivec_push(visited, ty)
+    if ty < first_aggregate_type() { return false }
+    for seen in visited { if seen == ty { return false } }
+    visited.push(ty)
     if kind == 20 { return comptime_type_has_ref(st, type_component(st, ty, 0), visited) }
     let types: i64 = member_types(st, ty)
     let mut i: i64 = 0
@@ -131,6 +171,7 @@ fn comptime_type_has_ref(st: CompilerState, ty: i64, visited: i64) -> bool {
 // The comptime domain holds pure values only: no `@unique` resources, no
 // `@view` aliases, and no managed `ref`/`new` allocations.
 fn comptime_pure_type(vm: ComptimeVM, pos: i64, ty: i64) -> bool {
+    if ty < first_aggregate_type() { return true }
     let st: CompilerState = vm.st
     if type_is_unique(st, ty) {
         comptime_fail(vm, pos, "E0811", "comptime cannot construct `@unique` resource `" + type_name(st, ty) + "`")
@@ -140,7 +181,12 @@ fn comptime_pure_type(vm: ComptimeVM, pos: i64, ty: i64) -> bool {
         comptime_fail(vm, pos, "E0811", "comptime cannot construct `@view` value `" + type_name(st, ty) + "`")
         return false
     }
-    if comptime_type_has_ref(st, ty, ivec_new()) {
+    let Some(visited) = Vec[i64].try_owned_with_capacity(0) else {
+        comptime_fail(vm, pos, "E0813", "unable to allocate comptime type traversal")
+        return false
+    }
+    defer visited.destroy()
+    if comptime_type_has_ref(st, ty, visited) {
         comptime_fail(vm, pos, "E0812", "comptime cannot construct a value containing a managed reference")
         return false
     }
@@ -176,29 +222,32 @@ fn comptime_local(frame: ComptimeFrame, name: String) -> i64 {
     let mut i: i64 = read_state_cell(frame.count)
     while i > 0 {
         i -= 1
-        if str_eq(svec_get(frame.names, i), name) { return i }
+        if str_eq(frame.locals.index_get(i).name, name) { return i }
     }
     return -1
 }
 
-fn comptime_store(slot: i64, value: ComptimeValue) {
+fn comptime_store(st: CompilerState, slot: i64, value: ComptimeValue) {
     ivec_set(slot, 0, value.ty)
     ivec_set(slot, 1, value.bits)
     ivec_set(slot, 2, value.result)
-    // The native string carries a byte length and survives embedded NULs.
-    let mut text = ivec_get(slot, 3)
-    if text == 0 && str_len(value.text) != 0 {
-        text = unsafe { keel_buf_take_text_value(buf_new()) }
-        ivec_set(slot, 3, text)
+    // A value slot stores a String ordinal. The declaration arena owns
+    // the bytes, including any embedded NUL, until compilation ends.
+    let texts = st.comptime_texts
+    let id = ivec_get(slot, 3)
+    if id >= 0 {
+        let _updated = texts.set(id, value.text)
+    } else if str_len(value.text) != 0 {
+        ivec_set(slot, 3, texts.len())
+        texts.push(value.text)
     }
-    if text != 0 { unsafe { ptr_store[String](text, 0, value.text) } }
     ivec_set(slot, 5, value.node)
     ivec_set(slot, 6, value.payload)
 }
 
-fn comptime_load(slot: i64) -> ComptimeValue {
-    let address = ivec_get(slot, 3)
-    let text = if address == 0 { "" } else { unsafe { ptr_load[String](address, 0) } }
+fn comptime_load(st: CompilerState, slot: i64) -> ComptimeValue {
+    let id = ivec_get(slot, 3)
+    let text = st.comptime_texts.get(id) ?? ""
     return ComptimeValue { ty: ivec_get(slot, 0), bits: ivec_get(slot, 1), result: ivec_get(slot, 2),
         text: text, node: ivec_get(slot, 5), payload: ivec_get(slot, 6) }
 }
@@ -208,7 +257,7 @@ fn comptime_slot() -> i64 {
     let _type: i64 = ivec_push(slot, 3)
     let _bits: i64 = ivec_push(slot, 0)
     let _result: i64 = ivec_push(slot, 0)
-    let _text: i64 = ivec_push(slot, 0)
+    let _text: i64 = ivec_push(slot, -1)
     let _mutable: i64 = ivec_push(slot, 0)
     let _node: i64 = ivec_push(slot, -1)
     let _payload: i64 = ivec_push(slot, -1)
@@ -216,19 +265,22 @@ fn comptime_slot() -> i64 {
 }
 
 fn comptime_bind(vm: ComptimeVM, pos: i64, frame: ComptimeFrame, name: String, value: ComptimeValue, mutable: bool) {
+    if read_state_cell(vm.failed) != 0 { return }
     let i: i64 = read_state_cell(frame.count)
-    let mut slot: i64 = ivec_get(frame.values, i)
-    if i == ivec_len(frame.values) {
-        slot = comptime_slot()
-        let _slot: i64 = ivec_push(frame.values, slot)
-        let _name: i64 = svec_push(frame.names, name)
-    } else {
-        svec_set(frame.names, i, name)
+    if i == frame.locals.capacity() {
+        let capacity = if i == 0 { 8 } else { 2 * i }
+        if !comptime_reserve_storage(vm.st, capacity * 80) {
+            comptime_fail(vm, pos, "E0813", "comptime VM storage quota exceeded")
+            return
+        }
+        frame.locals.reserve(capacity)
     }
-    let mut mode: i64 = 0
-    if mutable { mode = 1 }
-    ivec_set(slot, 4, mode)
-    comptime_store(slot, comptime_clone(vm, pos, value, 0))
+    let local = ComptimeLocal { name: name, value: comptime_clone(vm, pos, value, 0), writable: mutable }
+    if i == frame.locals.len() {
+        frame.locals.push(local)
+    } else {
+        let _replaced = frame.locals.set(i, local)
+    }
     write_state_cell(frame.count, i + 1)
 }
 
@@ -489,13 +541,18 @@ fn comptime_hex_mantissa(value: i64) -> String {
 fn comptime_float(vm: ComptimeVM, pos: i64, ty: i64, value: f64) -> ComptimeValue {
     let sign: f64 = unsafe { copysign(1.0, value) }
     let magnitude: f64 = unsafe { copysign(value, 1.0) }
-    let mut prefix: String = ""
-    if sign < 0.0 { prefix = "-" }
-    if magnitude == 0.0 { return comptime_value(ty, 0, prefix + "0x0p0") }
     if magnitude > 1.7976931348623157e308 {
         comptime_fail(vm, pos, "E0813", "comptime floating-point overflow")
         return comptime_void()
     }
+    // The exact spelling and its formatting buffers live in the arena.
+    if !comptime_reserve_storage(vm.st, if magnitude == 0.0 { 128 } else { 1024 }) {
+        comptime_fail(vm, pos, "E0813", "comptime VM storage quota exceeded")
+        return comptime_void()
+    }
+    let mut prefix: String = ""
+    if sign < 0.0 { prefix = "-" }
+    if magnitude == 0.0 { return comptime_value(ty, 0, prefix + "0x0p0") }
     let exponent: i64 = builtin.to[i64](unsafe { ilogb(magnitude) })
     let shift: i32 = builtin.truncate[i32](52 - exponent)
     let mantissa: i64 = builtin.lossy_to[i64](unsafe { keel_rt_host_scalbn(magnitude, shift) })
@@ -620,8 +677,7 @@ fn comptime_binary(vm: ComptimeVM, pos: i64, op: i64, left: ComptimeValue, right
         if pos >= vm.field_default_start && pos < vm.field_default_end {
             return comptime_not_allowed(vm, pos, "concatenate strings directly in a struct field default")
         }
-        if str_len(left.text) + str_len(right.text) > 16777216 {
-            comptime_fail(vm, pos, "E0813", "comptime string size exceeded")
+        if !comptime_reserve_string(vm, pos, str_len(left.text) + str_len(right.text)) {
             return comptime_void()
         }
         return comptime_value(1, 0, left.text + right.text)
