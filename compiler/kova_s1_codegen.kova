@@ -100,13 +100,13 @@ struct CheckVerification {
 }
 
 fn stage1_verify_check_lines(st: CompilerState, live: Vec[String], input: String,
-                             verify_lowering: bool) -> bool {
+                             verify_lowering: bool, frontend: Option[Vec[HirScalarBody]]) -> bool {
     defer stage_mem_mark(st.trace_memory, "stage1_verify_emitted_kir")
     if verify_lowering {
-        return kir_verify_diagnostic(st, kir_verify_lines(live, input, KIR_VERIFY_CLOSURES, st.trace_memory), KIR_VERIFY_CLOSURES) &&
-            kir_verify_diagnostic(st, kir_verify_lines(live, input, KIR_VERIFY_CLEANUP, st.trace_memory), KIR_VERIFY_CLEANUP)
+        return kir_verify_diagnostic(st, kir_verify_lines(live, input, KIR_VERIFY_CLOSURES, st.trace_memory, frontend), KIR_VERIFY_CLOSURES) &&
+            kir_verify_diagnostic(st, kir_verify_lines(live, input, KIR_VERIFY_CLEANUP, st.trace_memory, frontend), KIR_VERIFY_CLEANUP)
     }
-    return kir_verify_diagnostic(st, kir_verify_lines(live, input, KIR_VERIFY_FINAL, st.trace_memory), KIR_VERIFY_FINAL)
+    return kir_verify_diagnostic(st, kir_verify_lines(live, input, KIR_VERIFY_FINAL, st.trace_memory, frontend), KIR_VERIFY_FINAL)
 }
 
 fn stage1_compile_check(st: CompilerState, starts: i64, input: String, opts: CliOptions, timings: i64,
@@ -130,7 +130,7 @@ fn stage1_compile_check(st: CompilerState, starts: i64, input: String, opts: Cli
         return status
     }
     defer live.destroy()
-    if !stage1_verify_check_lines(st, live, input, verify_lowering) { return "" }
+    if !stage1_verify_check_lines(st, live, input, verify_lowering, st.hir_scalar_bodies) { return "" }
     if opts.analysis_path != "" {
         if !emit_analysis_lines(st, live, opts.analysis_path, opts.analysis_filter, stage1_version(), None) { return "" }
     } else if !kir_verify_effects(st, "", Some(live), input, None) { return "" }
@@ -194,7 +194,7 @@ fn stage1_check_target(input: String, project: i64, opts: CliOptions, timings: i
                 verifier.check_diagnostics = Some(diagnosed)
                 verifier.trace_memory = plan.trace_memory
                 stage_mem_mark(plan.trace_memory, "frontend_released")
-                ok = ok && stage1_verify_check_lines(verifier, plan.lines, input, plan.verify_lowering) &&
+                ok = ok && stage1_verify_check_lines(verifier, plan.lines, input, plan.verify_lowering, plan.pir_facts.frontend_bodies) &&
                     kir_verify_effects(verifier, "", Some(plan.lines), input, Some(plan.pir_facts))
             }
             (ok, has_diag)
@@ -232,6 +232,7 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
         // The check verifier needs source anchors, while CGU body hashes are
         // consumed by the frontend cache and code generator.
         st.emit_cgu_sources = false
+        st.omit_scalar_body_kir = opts.header_path == "" && !opts.emit_sema_json
     }
     st.trace_memory = (unsafe { keel_env_get("KOVA_STAGE_MEM_TRACE") }) == "1"
     stage_mem_mark(st.trace_memory, "frontend_start")

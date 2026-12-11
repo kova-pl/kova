@@ -4,8 +4,9 @@ import state
 import snapshot_forms
 import hir_kir
 import kir_lines
+import kinds.{primitive_kir_type}
 import std.bytes.{Bytes}
-import std.collections.{Vec}
+import std.collections.{Vec, HashMap}
 import std.mem.{ArenaMgr}
 
 const KIR_VERIFY_FINAL: i64 = 0
@@ -757,7 +758,7 @@ fn kir_verify_stage(text: String, fallback: String, stage: i64) -> KirVerificati
         let forms = Vec[String].new()
         defer forms.destroy()
         kir_append_lines(forms, text, false)
-        let res = kir_verify_lines_impl(forms, fallback, stage)
+        let res = kir_verify_lines_impl(forms, fallback, stage, None)
         let hf = file_buf.append_str(res.file).is_ok()
         let hm = msg_buf.append_str(res.message).is_ok()
         (res.valid, hf, res.line, res.column, hm)
@@ -766,7 +767,8 @@ fn kir_verify_stage(text: String, fallback: String, stage: i64) -> KirVerificati
     return kir_verify_copy_out(valid, file_buf, has_file, line, column, msg_buf, has_msg, fallback)
 }
 
-fn kir_verify_lines(forms: Vec[String], fallback: String, stage: i64, trace_memory: bool) -> KirVerification {
+fn kir_verify_lines(forms: Vec[String], fallback: String, stage: i64, trace_memory: bool,
+                    frontend: Option[Vec[HirScalarBody]]) -> KirVerification {
     let file_buf = Bytes.owned_with_capacity(0) catch {
         return KirVerification { valid: false, file: fallback, line: 1, column: 1, message: "out of memory" }
     }
@@ -777,7 +779,7 @@ fn kir_verify_lines(forms: Vec[String], fallback: String, stage: i64, trace_memo
     defer msg_buf.destroy()
     let scratch = ArenaMgr.create(9223372036854775807)
     let (valid, has_file, line, column, has_msg) = with (mem: scratch) {
-        let res = kir_verify_lines_impl(forms, fallback, stage)
+        let res = kir_verify_lines_impl(forms, fallback, stage, frontend)
         stage_mem_mark(trace_memory, "kir_verify_lines_scratch")
         let hf = file_buf.append_str(res.file).is_ok()
         let hm = msg_buf.append_str(res.message).is_ok()
@@ -787,9 +789,19 @@ fn kir_verify_lines(forms: Vec[String], fallback: String, stage: i64, trace_memo
     return kir_verify_copy_out(valid, file_buf, has_file, line, column, msg_buf, has_msg, fallback)
 }
 
-fn kir_verify_lines_impl(forms: Vec[String], fallback: String, stage: i64) -> KirVerification {
+fn kir_verify_lines_impl(forms: Vec[String], fallback: String, stage: i64,
+                         frontend: Option[Vec[HirScalarBody]]) -> KirVerification {
     let lines = Vec[KirVerifyLine].new()
     defer lines.destroy()
+    let direct = HashMap[String, i64].new()
+    defer direct.destroy()
+    if let Some(bodies) = frontend {
+        for body in bodies {
+            if body.without_kir {
+                let _added = direct.insert(body.symbol, body.expressions.index_get(body.result).ty)
+            }
+        }
+    }
     let files = sym_index_new()
     let paths = svec_new()
     let mut file = fallback
@@ -939,6 +951,14 @@ fn kir_verify_lines_impl(forms: Vec[String], fallback: String, stage: i64) -> Ki
             kir_verify_restore(w, 0)
             if stage == KIR_VERIFY_CLEANUP { w.cleanup = kir_verify_cleanup_scope() }
             w.result = kir_verify_type(form, 2).text
+            if let Some(ty) = direct.get(body_token(form, 1)) {
+                let Some(end) = lines.get(n) else { return kir_verify_failure(row, "missing ENDFN") }
+                if body_token(end.form, 0) != "ENDFN" || w.result != primitive_kir_type(ty) {
+                    return kir_verify_failure(row, "typed HIR return does not match function declaration")
+                }
+                stopped = true
+                continue
+            }
             let mut p = kir_verify_type(form, 2).next
             while p < svec_len(form.tokens) {
                 if str_eq(body_token(form, p), "[") || str_eq(body_token(form, p), "]") { p += 1; continue }

@@ -24,6 +24,9 @@ fn main() -> i64 { return (21 + 20) - 41 }
         trace = self.command(self.compiler, "check", source, env=env, read=True)
         self.assertIn("kova stage memory: frontend_released ", trace)
         self.assertIn("kova stage memory: frontend_typed_hir_to_pir ", trace)
+        self.assertIn("kova stage memory: frontend_typed_hir_without_kir ", trace)
+        json_trace = self.command(self.compiler, "check", source, "--json", env=env, read=True)
+        self.assertIn("kova stage memory: frontend_typed_hir_without_kir ", json_trace)
 
         sema = json.loads(self.command(
             self.compiler, "check", source, "--emit-sema-json", read=True,
@@ -50,6 +53,7 @@ fn main() -> i64 {
         trace = self.command(self.compiler, "check", source, env=env, read=True)
         self.assertIn("kova stage memory: stage1_verify_emitted_kir ", trace)
         self.assertNotIn("kova stage memory: frontend_typed_hir_to_pir ", trace)
+        self.assertNotIn("kova stage memory: frontend_typed_hir_without_kir ", trace)
 
     def test_typed_conditional_calls_generic_specialization(self):
         source = self.directory / "typed-conditional.kova"
@@ -74,7 +78,7 @@ fn main() -> i64 {
         )
         env = dict(self.env, KEEL_FRONTEND_CACHE="0", KOVA_STAGE_MEM_TRACE="1")
         trace = self.command(self.compiler, "check", source, env=env, read=True)
-        self.assertIn("kova stage memory: frontend_typed_hir_to_pir ", trace)
+        self.assertIn("kova stage memory: frontend_typed_hir_without_kir ", trace)
         self.command(self.compiler, "run", source)
 
     def assert_mixed_pir_diagnostic(self, name, text, code):
@@ -91,6 +95,7 @@ fn main() -> i64 {
         self.assertEqual(result.returncode, 1, tail)
         self.assertIn(f"error[{code}]", tail)
         self.assertIn("kova stage memory: frontend_typed_hir_to_pir ", tail)
+        self.assertIn("kova stage memory: frontend_typed_hir_without_kir ", tail)
 
     def test_scc_follows_typed_call_to_compatibility_body(self):
         self.assert_mixed_pir_diagnostic(
