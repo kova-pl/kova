@@ -30,6 +30,13 @@ def find_file(name):
 
 
 class QueryIndexTests(unittest.TestCase):
+    def test_release_scripts_package_and_install_index(self):
+        scripts = ROOT / "scripts"
+        self.assertIn('cp -R "$build/index" "$package/index"', (scripts / "package_release.sh").read_text())
+        self.assertIn("Join-Path $build 'index'", (scripts / "package_release.ps1").read_text())
+        self.assertIn('for directory in bin lib include core std x index; do', (scripts / "install.sh").read_text())
+        self.assertIn("'core', 'std', 'x', 'index'", (scripts / "install.ps1").read_text())
+
     def test_surface_filter_handles_attributes_ffi_and_private_owners(self):
         source = """
 package std.sample
