@@ -349,6 +349,55 @@ fn main() -> i64 {
         result = self.run_kova("check", consumer, "--format=json", status=1)
         self.assertEqual([item["code"] for item in json.loads(result.stdout)["diagnostics"]], ["KFCT0003"])
 
+    def test_v2_binary_envelope_rejects_downgraded_json_without_facts(self):
+        document = self.emit(self.write("empty.kova", "package provider\n"))
+        variants = []
+        for version in (1, None, 2):
+            damaged = copy.deepcopy(document)
+            del damaged["summary"]["semantic_facts"]
+            if version is None:
+                del damaged["version"]
+            else:
+                damaged["version"] = version
+            variants.append(damaged)
+        # Also reject a downgraded JSON version even if the fact section remains.
+        damaged = copy.deepcopy(document)
+        damaged["version"] = 1
+        variants.append(damaged)
+        checks = []
+        for item, accepted in [(document, True), *((variant, False) for variant in variants)]:
+            payload = json.dumps(item, separators=(",", ":")).encode()
+            header = (b"KBM2" + (2).to_bytes(2, "little") + bytes(2) + bytes(4) +
+                      (8).to_bytes(2, "little") + bytes(2) + len(payload).to_bytes(4, "little") +
+                      bytes(64) + b"provider" + payload)
+            checks.append("    check([" + ",".join(map(str, header)) + "], " +
+                          str(accepted).lower() + ")\n")
+        source = '''\
+import std.bytes.{Bytes}
+import std.crypto.{blake3_hex_bytes_buf}
+import stage1.build_dag.{build_bmeta_decode}
+fn hex(c: u8) -> i64 {
+    let n = builtin.to[i64](c)
+    if n >= 97 { return n - 87 }
+    return n - 48
+}
+fn check(input: []u8, accepted: bool) {
+    let bytes = Bytes.new() catch { assert(false); return }
+    defer bytes.destroy()
+    for byte in input { bytes.push_byte(byte) catch { assert(false) } }
+    let digest = blake3_hex_bytes_buf(bytes)
+    for i in 0..32 {
+        bytes.push_byte(builtin.truncate[u8](hex(digest[i * 2]) * 16 + hex(digest[i * 2 + 1]))) catch { assert(false) }
+    }
+    match build_bmeta_decode(bytes) {
+        Ok(_) => assert(accepted),
+        Err(error) => { assert(!accepted); assert_eq(error, "KFCT0003: invalid or transient identity in semantic facts") },
+    }
+}
+fn main() -> i64 {
+''' + "".join(checks) + "    return 0\n}\n"
+        self.run_kova("run", self.write("envelope.kova", source))
+
     def test_fact_identities_must_match_exports_even_with_valid_checksum(self):
         source = self.write("provider.kova", "package provider\npub fn value() -> i64 { return 1 }\n")
         document = self.emit(source)
