@@ -117,6 +117,23 @@ fn target(result: i64, x: i64) {}
             "bin", "==", ["old", ["var", "result"]], ["old", ["var", "x"]],
         ])
 
+    def test_range_for_exports_its_typed_loop_invariant(self):
+        source = self.source("""\
+fn target() -> i64 {
+    let mut n = 0
+    @loop_invariant(n <= 2)
+    for i in 0..2 { n += 1 }
+    return n
+}
+""")
+        analysis = self.directory / "analysis.json"
+        self.invoke("check", source, f"--emit-analysis={analysis}")
+        functions = json.loads(analysis.read_text())["functions"]
+        target = next(fn for fn in functions if fn["name"] == "target")
+        loop = next(stmt for stmt in target["kir_body"] if stmt[0] == "FOR")
+        self.assertEqual(loop[-1][0]["name"], "loop_invariant")
+        self.assertEqual(loop[-1][0]["typed_expr"][:2], ["bin", "<="])
+
     def test_mutable_and_unique_arguments_are_forwarded(self):
         self.invoke("check", FIXTURE)
         self.invoke("run", FIXTURE)
