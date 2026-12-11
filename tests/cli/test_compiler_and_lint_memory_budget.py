@@ -134,17 +134,16 @@ class CompilerAndLintMemoryBudgetTests(unittest.TestCase):
 fn b(n: i64) -> i64 { return n + 1 }
 fn a(n: i64) -> i64 { return b(n) + 2 }
 
-@inline(.always)
-pub fn formula(n: i64) -> i64 { return a(n) + b(n) }
+pub fn formula[T](n: T) -> T { return a(n) + b(n) }
 
-pub fn main() -> i64 { return formula(4) - 12 }
+pub fn main() -> i64 { return formula[i64](4) - 12 }
 """, encoding="utf-8")
         self.env["KEEL_KIR_LOCS"] = "2"
         output = self.directory / "digest.kir"
         plain, _ = self.invoke("check", source, f"--emit-kir={output}")
         self.assert_exit(plain, 0)
         expected = output.read_bytes()
-        self.assertIn(b'"memory_lint.digest" "fce600411b2826b5"', expected)
+        self.assertIn(b'"memory_lint.digest" "f870a4a42f6022c0"', expected)
         traced, _ = self.invoke("check", source, f"--emit-kir={output}", trace=True)
         self.assert_exit(traced, 0)
         self.assertEqual(output.read_bytes(), expected)
