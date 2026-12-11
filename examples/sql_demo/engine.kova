@@ -29,7 +29,7 @@ struct SqlLock {
 }
 
 impl SqlLock {
-    fn create() -> Result[SqlLock, SqlRuntimeErr] {
+    fn create() -> Result[SqlLock, SqlErr] {
         let mutex = __alloc_state(2 * SQL_SYNC_SLOT)
         if mutex == 0 { return Err(sql_oom()) }
         if !unsafe { keel_os_mutex_init(mutex) } {
@@ -78,7 +78,7 @@ struct SqlConnection {
 }
 
 impl SqlConnection {
-    fn open(path: String) -> Result[SqlConnection, SqlRuntimeErr] {
+    fn open(path: String) -> Result[SqlConnection, SqlErr] {
         if path == "" || sql_byte(path, 0) == 0 { return Err(sql_error("database path is empty")) }
         let address = __alloc_state(sizeof[SqlState]())
         if address == 0 { return Err(sql_oom()) }
@@ -150,7 +150,7 @@ impl SqlConnection {
         self.release()
     }
 
-    fn wait_for_lease(self, caller: u64) -> Result[SqlState, SqlRuntimeErr] {
+    fn wait_for_lease(self, caller: u64) -> Result[SqlState, SqlErr] {
         while true {
             let state = self.state()
             if state.closed { return Err(sql_error("database is closed")) }
@@ -164,7 +164,7 @@ impl SqlConnection {
         return Err(sql_error("cannot wait for database transaction"))
     }
 
-    fn transaction_locked(self, command: SqlCommand, caller: u64) -> Result[void, SqlRuntimeErr] {
+    fn transaction_locked(self, command: SqlCommand, caller: u64) -> Result[void, SqlErr] {
         if command == SqlCommand.Begin {
             let mut state = try self.wait_for_lease(caller)
             if state.owner != 0 { return Err(sql_error("transaction already active")) }
@@ -195,13 +195,13 @@ impl SqlConnection {
         return Ok(void)
     }
 
-    fn transaction(self, command: SqlCommand) -> Result[void, SqlRuntimeErr] {
+    fn transaction(self, command: SqlCommand) -> Result[void, SqlErr] {
         self.lock.lock()
         defer self.lock.unlock()
         return self.transaction_locked(command, sql_thread_id())
     }
 
-    fn persist(self, mut state: SqlState, snapshot: SqlSnapshot) -> Result[void, SqlRuntimeErr] {
+    fn persist(self, mut state: SqlState, snapshot: SqlSnapshot) -> Result[void, SqlErr] {
         if let Some(mut journal) = state.journal {
             let result = journal.append(snapshot)
             state.journal = Some(journal)
@@ -211,7 +211,7 @@ impl SqlConnection {
         return Ok(void)
     }
 
-    fn mutate(self, state: SqlState, plan: SqlPlan, bindings: Vec[Option[SqlValue]]) -> Result[i64, SqlRuntimeErr] {
+    fn mutate(self, state: SqlState, plan: SqlPlan, bindings: Vec[Option[SqlValue]]) -> Result[i64, SqlErr] {
         if let Some(pending) = state.pending { return sql_mutate(pending, plan, bindings) }
         let Some(committed) = state.committed else { return Err(sql_error("database is closed")) }
         if let None = state.journal {
@@ -238,7 +238,7 @@ impl SqlConnection {
     }
 }
 
-fn sql_check_journal(state: SqlState) -> Result[void, SqlRuntimeErr] {
+fn sql_check_journal(state: SqlState) -> Result[void, SqlErr] {
     if let Some(journal) = state.journal {
         if journal.poisoned { return Err(sql_error("WAL outcome is uncertain; reopen the database")) }
     }
@@ -252,7 +252,7 @@ struct SqlTicket {
 }
 
 impl SqlTicket {
-    fn acquire(self) -> Result[SqlConnection, SqlRuntimeErr] {
+    fn acquire(self) -> Result[SqlConnection, SqlErr] {
         while !self.reference.try_borrow_read() {
             if !self.reference.is_valid() { return Err(sql_error("database is closed")) }
         }
@@ -290,7 +290,7 @@ struct SqlPrepared {
 }
 
 impl SqlPrepared {
-    fn prepare(db: SqlConnection, sql: String) -> Result[SqlPrepared, SqlRuntimeErr] {
+    fn prepare(db: SqlConnection, sql: String) -> Result[SqlPrepared, SqlErr] {
         db.lock.lock()
         defer db.lock.unlock()
         if db.state().closed { return Err(sql_error("database is closed")) }
@@ -333,7 +333,7 @@ impl SqlPrepared {
         self.store(state)
     }
 
-    fn bind(self, index: i64, literal: SqlLiteral) -> Result[void, SqlRuntimeErr] {
+    fn bind(self, index: i64, literal: SqlLiteral) -> Result[void, SqlErr] {
         self.db.lock.lock()
         defer self.db.lock.unlock()
         try self.db.wait_for_lease(sql_thread_id())
@@ -350,7 +350,7 @@ impl SqlPrepared {
         if let Some(previous) = self.bindings[slot] { previous.release() }
         let _ = self.bindings.set(slot, None)
         let value = SqlValue.from_literal(literal) catch error {
-            state.error = error.message
+            state.error = error.message()
             self.store(state)
             return Err(error)
         }
@@ -360,7 +360,7 @@ impl SqlPrepared {
         return Ok(void)
     }
 
-    fn run(self, db: SqlState, mut stmt: SqlPreparedState) -> Result[i64, SqlRuntimeErr] {
+    fn run(self, db: SqlState, mut stmt: SqlPreparedState) -> Result[i64, SqlErr] {
         if stmt.error != "" { return Err(sql_error(stmt.error)) }
         let mut i = 0
         while i < self.bindings.len() {
@@ -378,7 +378,7 @@ impl SqlPrepared {
         return self.db.mutate(db, self.plan, self.bindings)
     }
 
-    fn exec(self) -> Result[i64, SqlRuntimeErr] {
+    fn exec(self) -> Result[i64, SqlErr] {
         self.db.lock.lock()
         defer self.db.lock.unlock()
         let stmt = self.state()
@@ -394,7 +394,7 @@ impl SqlPrepared {
         return self.run(db, self.state())
     }
 
-    fn step(self) -> Result[bool, SqlRuntimeErr] {
+    fn step(self) -> Result[bool, SqlErr] {
         self.db.lock.lock()
         defer self.db.lock.unlock()
         if self.plan.command != SqlCommand.Select { return Err(sql_error("step requires a SELECT statement")) }
@@ -414,7 +414,7 @@ impl SqlPrepared {
     }
 
     // The returned value is borrowed under the connection lock.
-    fn column_locked(self, column: i64) -> Result[SqlValue, SqlRuntimeErr] {
+    fn column_locked(self, column: i64) -> Result[SqlValue, SqlErr] {
         let db = try self.db.wait_for_lease(sql_thread_id())
         let message = "column is out of range or no row is ready"
         let Some(rows) = self.state().rows else { return Err(sql_error(message)) }
@@ -443,14 +443,14 @@ impl SqlPrepared {
     }
 }
 
-fn sql_cursor_current(db: SqlState, rows: SqlRows) -> Result[void, SqlRuntimeErr] {
+fn sql_cursor_current(db: SqlState, rows: SqlRows) -> Result[void, SqlErr] {
     if rows.epoch != 0 && (db.owner == 0 || db.epoch != rows.epoch) {
         return Err(sql_error("SELECT cursor's transaction has ended"))
     }
     return Ok(void)
 }
 
-fn sql_parse_into(sql: String, address: i64) -> Result[void, SqlRuntimeErr] {
+fn sql_parse_into(sql: String, address: i64) -> Result[void, SqlErr] {
     let plan = try sql_parse(sql)
     unsafe { ptr_store[SqlPlan](address, 0, plan) }
     return Ok(void)

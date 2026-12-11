@@ -9,14 +9,14 @@ import std.bytes.{ByteBuffer}
 import std.mem.{__alloc_state, __free_state}
 import std.text.{byte_at}
 
-fn sql_oom() -> SqlRuntimeErr { return sql_error("out of memory") }
+fn sql_oom() -> SqlErr { return sql_error("out of memory") }
 
-fn sql_vector[T](capacity: i64) -> Result[Vec[T], SqlRuntimeErr] {
+fn sql_vector[T](capacity: i64) -> Result[Vec[T], SqlErr] {
     let Some(items) = Vec[T].try_owned_with_capacity(capacity) else { return Err(sql_oom()) }
     return Ok(items)
 }
 
-fn sql_reserve[T](items: Vec[T], extra: i64) -> Result[void, SqlRuntimeErr] {
+fn sql_reserve[T](items: Vec[T], extra: i64) -> Result[void, SqlErr] {
     let Some(needed) = items.len().checked_add(extra) else { return Err(sql_oom()) }
     if needed <= items.capacity() { return Ok(void) }
     let grown = items.capacity().checked_mul(2) ?? needed
@@ -33,7 +33,7 @@ struct SqlText {
 }
 
 impl SqlText {
-    fn allocate(length: i64) -> Result[SqlText, SqlRuntimeErr] {
+    fn allocate(length: i64) -> Result[SqlText, SqlErr] {
         let Some(size) = length.checked_add(8) else { return Err(sql_oom()) }
         let address = __alloc_state(size)
         if address == 0 { return Err(sql_oom()) }
@@ -41,7 +41,7 @@ impl SqlText {
         return Ok(SqlText { address: address, length: length })
     }
 
-    fn from_string(source: String) -> Result[SqlText, SqlRuntimeErr] {
+    fn from_string(source: String) -> Result[SqlText, SqlErr] {
         // The previous binding accepted a C string and stopped at NUL.
         let bytes = ByteString.from_str(source)
         let mut length = 0
@@ -95,7 +95,7 @@ impl SqlText {
         return self.length - other.length
     }
 
-    fn copy_string(self) -> Result[String, SqlRuntimeErr] {
+    fn copy_string(self) -> Result[String, SqlErr] {
         let buffer = ByteBuffer.create() catch { return Err(sql_oom()) }
         defer buffer.destroy()
         let mut i = 0
@@ -116,7 +116,7 @@ enum SqlValue {
 }
 
 impl SqlValue {
-    fn from_literal(literal: SqlLiteral) -> Result[SqlValue, SqlRuntimeErr] {
+    fn from_literal(literal: SqlLiteral) -> Result[SqlValue, SqlErr] {
         return Ok(match literal {
             SqlLiteral.Null => SqlValue.Null,
             SqlLiteral.Int(number) => SqlValue.Int(number),
@@ -147,7 +147,7 @@ impl SqlValue {
         }
     }
 
-    fn integer(self) -> Result[i64, SqlRuntimeErr] {
+    fn integer(self) -> Result[i64, SqlErr] {
         return match self {
             SqlValue.Int(number) => Ok(number),
             SqlValue.Bool(flag) => Ok(if flag { 1 } else { 0 }),
@@ -189,7 +189,7 @@ fn sql_release_values(values: Vec[SqlValue]) -> void {
 
 impl SqlTable {
     // Takes ownership of the name.
-    fn create(name: SqlText, width: i64, count: i64) -> Result[SqlTable, SqlRuntimeErr] {
+    fn create(name: SqlText, width: i64, count: i64) -> Result[SqlTable, SqlErr] {
         let columns = sql_vector[SqlColumn](width) catch error {
             name.release()
             return Err(error)
@@ -216,7 +216,7 @@ impl SqlTable {
         name.release()
     }
 
-    fn copy(self) -> Result[SqlTable, SqlRuntimeErr] {
+    fn copy(self) -> Result[SqlTable, SqlErr] {
         let table = try SqlTable.create(self.name.retain(), self.columns.len(), self.cells.len())
         let mut i = 0
         while i < self.columns.len() {
@@ -232,7 +232,7 @@ impl SqlTable {
         return Ok(table)
     }
 
-    fn column(self, name: String) -> Result[i64, SqlRuntimeErr] {
+    fn column(self, name: String) -> Result[i64, SqlErr] {
         let mut i = 0
         while i < self.columns.len() {
             if self.columns[i].name.equals(name) { return Ok(i) }
@@ -247,7 +247,7 @@ struct SqlSnapshot {
 }
 
 impl SqlSnapshot {
-    fn create(capacity: i64) -> Result[SqlSnapshot, SqlRuntimeErr] {
+    fn create(capacity: i64) -> Result[SqlSnapshot, SqlErr] {
         return Ok(SqlSnapshot { tables: try sql_vector[SqlTable](capacity) })
     }
 
@@ -260,7 +260,7 @@ impl SqlSnapshot {
         self.tables.destroy()
     }
 
-    fn copy(self) -> Result[SqlSnapshot, SqlRuntimeErr] {
+    fn copy(self) -> Result[SqlSnapshot, SqlErr] {
         let result = try SqlSnapshot.create(self.tables.len())
         let mut i = 0
         while i < self.tables.len() {
@@ -284,7 +284,7 @@ impl SqlSnapshot {
         return None
     }
 
-    fn create_table(self, plan: SqlPlan) -> Result[i64, SqlRuntimeErr] {
+    fn create_table(self, plan: SqlPlan) -> Result[i64, SqlErr] {
         if let Some(_) = self.table(plan.table) {
             if plan.if_not_exists { return Ok(0) }
             return Err(sql_error("table already exists"))
@@ -321,7 +321,7 @@ fn sql_release_parts(parts: Vec[SqlResolved]) -> void {
     parts.destroy()
 }
 
-fn sql_resolve_value(expr: SqlExpr, column: SqlColumnType, bindings: Vec[Option[SqlValue]]) -> Result[SqlValue, SqlRuntimeErr] {
+fn sql_resolve_value(expr: SqlExpr, column: SqlColumnType, bindings: Vec[Option[SqlValue]]) -> Result[SqlValue, SqlErr] {
     let value = match expr {
         SqlExpr.Literal(literal) => try SqlValue.from_literal(literal),
         SqlExpr.Parameter(slot) => {
@@ -342,7 +342,7 @@ fn sql_resolve_value(expr: SqlExpr, column: SqlColumnType, bindings: Vec[Option[
 }
 
 fn sql_resolve_parts(table: SqlTable, parts: Vec[SqlPart], bindings: Vec[Option[SqlValue]],
-                     assignments: bool) -> Result[Vec[SqlResolved], SqlRuntimeErr] {
+                     assignments: bool) -> Result[Vec[SqlResolved], SqlErr] {
     let resolved = try sql_vector[SqlResolved](parts.len())
     let mut keep = false
     defer { if !keep { sql_release_parts(resolved) } }
@@ -386,7 +386,7 @@ fn sql_matches(table: SqlTable, start: i64, filters: Vec[SqlResolved]) -> bool {
     return true
 }
 
-fn sql_insert(table: SqlTable, fields: Vec[SqlResolved]) -> Result[i64, SqlRuntimeErr] {
+fn sql_insert(table: SqlTable, fields: Vec[SqlResolved]) -> Result[i64, SqlErr] {
     let width = table.columns.len()
     try sql_reserve(table.cells, width)
     let start = table.cells.len()
@@ -445,7 +445,7 @@ fn sql_delete(table: SqlTable, filters: Vec[SqlResolved]) -> i64 {
     return (length - kept) / width
 }
 
-fn sql_mutate(snapshot: SqlSnapshot, plan: SqlPlan, bindings: Vec[Option[SqlValue]]) -> Result[i64, SqlRuntimeErr] {
+fn sql_mutate(snapshot: SqlSnapshot, plan: SqlPlan, bindings: Vec[Option[SqlValue]]) -> Result[i64, SqlErr] {
     if plan.command == SqlCommand.Create { return snapshot.create_table(plan) }
     let Some(table) = snapshot.table(plan.table) else { return Err(sql_error("unknown table")) }
     if plan.command == SqlCommand.Insert && plan.fields[0].name == "" && plan.fields.len() != table.columns.len() {
@@ -484,7 +484,7 @@ struct SqlRows {
 }
 
 fn sql_select(snapshot: SqlSnapshot, plan: SqlPlan, bindings: Vec[Option[SqlValue]],
-              epoch: u64) -> Result[SqlRows, SqlRuntimeErr] {
+              epoch: u64) -> Result[SqlRows, SqlErr] {
     let Some(table) = snapshot.table(plan.table) else { return Err(sql_error("unknown table")) }
     let order = if plan.order_by == "" { -1 } else { try table.column(plan.order_by) }
     let width = if plan.fields.is_empty() { table.columns.len() } else { plan.fields.len() }
