@@ -1,0 +1,114 @@
+"""Regression coverage for snapshot scopes and with operand evaluation."""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[2]
+BINARY = Path(os.environ.get("KOVA_BIN", ROOT / "build/kova")).resolve()
+
+
+class SnapshotAndWithTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="kova-snapshot-order-")
+        self.addCleanup(self.temp.cleanup)
+        self.directory = Path(self.temp.name)
+
+    def source(self, text):
+        path = self.directory / "main.kova"
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def invoke(self, *args):
+        return subprocess.run([str(BINARY), *map(str, args)], cwd=self.directory,
+                              text=True, capture_output=True, timeout=180)
+
+    def ok(self, *args):
+        result = self.invoke(*args)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return result
+
+    def test_island_root_does_not_capture_later_scope(self):
+        source = self.source('''package snapshot_order
+extern "C" fn keel_island_get_root(handle: i64) -> i64
+fn main() {
+    let _root = unsafe { keel_island_get_root(0) }
+    with (budget: 42) { let _value = context.budget }
+}
+''')
+        snapshot = json.loads(self.ok("check", source, "--emit-sema-json").stdout)
+        graph = snapshot["mgr_graph"]
+        scope = next(n for n in graph["nodes"] if n["function"] == "snapshot_order.main"
+                     and n["kind"] == "scope" and n["name"] == "budget")
+        parents = [e["from"] for e in graph["edges"] if e["to"] == scope["id"]
+                   and e["kind"] == "contains"]
+        self.assertEqual(parents, ["fn:snapshot_order.main"])
+
+    def test_nested_mem_none_and_allocation_sites(self):
+        source = self.source('''package snapshot_order
+import std.mem.{ArenaMgr}
+extern "C" fn keel_str_concat(a: String, b: String) -> String
+fn allocations(arena: ArenaMgr) {
+    with (mem: arena) {
+        let _slice: []mut i64 = [1, 2]
+        let _text = unsafe { keel_str_concat("a", "b") }
+        let _value = { let _inner: []mut i64 = [3, 4]; 42 }
+    }
+}
+fn evacuate(arena: ArenaMgr) -> String {
+    return with (mem: arena) { arena.evacuate(unsafe { keel_str_concat("a", "b") }) }
+}
+fn main() {}
+''')
+        snapshot = json.loads(self.ok("check", source, "--emit-sema-json").stdout)
+        facts = next(f for f in snapshot["inferred_effects"]
+                     if f["function"] == "snapshot_order.allocations")
+        sites = facts["allocations"]
+        self.assertTrue(any(s["kind"] == "slice" and s["managed"] for s in sites), sites)
+        self.assertTrue(any(s["kind"] == "slice" and not s["managed"] for s in sites), sites)
+        self.assertTrue(any(s["kind"] == "keel_str_concat" for s in sites), sites)
+        evacuation = next(f for f in snapshot["inferred_effects"]
+                          if f["function"] == "snapshot_order.evacuate")
+        self.assertTrue(evacuation["may_evacuate"], evacuation)
+        self.assertTrue(any(s["kind"] == "keel_str_concat" and not s["managed"]
+                            for s in evacuation["allocations"]), evacuation)
+
+    def test_with_operands_checked_and_emitted_before_memory_binding(self):
+        source = self.source('''package snapshot_order
+import std.mem.{ArenaMgr}
+import std.collections.{Vec}
+import std.err.{AnyError}
+fn main() {
+    let arena = ArenaMgr.create(4096)
+    defer arena.destroy()
+    with (mem: arena, budget: { let errors = Vec[AnyError].new(); 42 }) {
+        let _value = context.budget
+    }
+}
+''')
+        self.ok("check", source)
+        kir = self.directory / "out.kir"
+        self.ok("build", source, "-o", self.directory / "app", f"--emit-kir={kir}")
+        text = kir.read_text(encoding="utf-8")
+        self.assertLess(text.index("Vec"), text.index("(mem ("))
+
+        source = self.source('''package snapshot_order
+import std.mem.{ArenaMgr}
+import std.collections.{Vec}
+import std.err.{AnyError}
+fn main() {
+    let arena = ArenaMgr.create(4096)
+    with (mem: arena, budget: 42) { let errors = Vec[AnyError].new() }
+}
+''')
+        result = self.invoke("check", "--format=json", source)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("E0907", [d["code"] for d in json.loads(result.stdout)["diagnostics"]])
+
+
+if __name__ == "__main__":
+    unittest.main()
