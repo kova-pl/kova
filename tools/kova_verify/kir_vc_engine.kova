@@ -1365,7 +1365,8 @@ fn eval_kir_call(ctx: VcCtx, expr_node: i64, start_env: SymEnv, start_pc: String
 // Reject unknown operations before evaluation. The runtime KIR evaluator
 // uses recovery values for unsupported statements, which are unsuitable as
 // contract assumptions.
-fn supported_contract_term(a: JsonArena, node: i64, depth: i64) -> bool {
+fn supported_contract_term(ctx: VcCtx, node: i64, depth: i64) -> bool {
+    let a = ctx.arena
     if depth >= 128 || j_kind(a, node) != J_ARR { return false }
     let op = j_str(a, j_at(a, node, 0))
     if op == "bool" || op == "int" || op == "var" { return true }
@@ -1376,36 +1377,58 @@ fn supported_contract_term(a: JsonArena, node: i64, depth: i64) -> bool {
             operator == "<" || operator == "<=" || operator == ">" || operator == ">=" ||
             operator == "+" || operator == "-" || operator == "*" || operator == "/" || operator == "%" ||
             operator == "&" || operator == "|" || operator == "^" || operator == "<<" || operator == ">>"
-        return supported && supported_contract_term(a, j_at(a, node, 2), depth + 1) &&
-            supported_contract_term(a, j_at(a, node, 3), depth + 1)
+        return supported && supported_contract_term(ctx, j_at(a, node, 2), depth + 1) &&
+            supported_contract_term(ctx, j_at(a, node, 3), depth + 1)
     }
     if op == "un" {
         let operator = j_str(a, j_at(a, node, 1))
         return (operator == "!" || operator == "~" || operator == "-") &&
-            supported_contract_term(a, j_at(a, node, 2), depth + 1)
+            supported_contract_term(ctx, j_at(a, node, 2), depth + 1)
     }
     if op == "cast" {
-        return resolve_machine_type(j_str(a, j_at(a, node, 1))).is_supported && supported_contract_term(a, j_at(a, node, 2), depth + 1)
+        return resolve_machine_type(j_str(a, j_at(a, node, 1))).is_supported && supported_contract_term(ctx, j_at(a, node, 2), depth + 1)
     }
     if op == "field" || op == "old" {
-        return supported_contract_term(a, j_at(a, node, 1), depth + 1)
+        return supported_contract_term(ctx, j_at(a, node, 1), depth + 1)
     }
     if op == "call" {
         let callee = find_fn_by_link_name(a, j_str(a, j_at(a, node, 1)))
-        if callee < 0 || j_kind(a, j_get(a, callee, "kir_body")) != J_ARR { return false }
+        if callee < 0 || callee == ctx.fn_node || ctx.inline_depth >= 4 { return false }
+        let effects = j_get(a, callee, "effects")
+        if !j_get_bool(a, effects, "is_pure") || j_get_bool(a, effects, "has_while") { return false }
+        let mut nested = ctx
+        nested.fn_node = callee
+        nested.inline_depth += 1
+        if !supported_contract_helper(nested, depth + 1) { return false }
         for i in 2..j_len(a, node) {
-            if !supported_contract_term(a, j_at(a, node, i), depth + 1) { return false }
+            if !supported_contract_term(ctx, j_at(a, node, i), depth + 1) { return false }
         }
         return true
     }
     return false
 }
 
+fn supported_contract_helper(ctx: VcCtx, depth: i64) -> bool {
+    let a = ctx.arena
+    let body = j_get(a, ctx.fn_node, "kir_body")
+    if j_kind(a, body) != J_ARR || j_len(a, body) < 2 { return false }
+    for i in 1..j_len(a, body) {
+        let stmt = j_at(a, body, i)
+        let op = j_str(a, j_at(a, stmt, 0))
+        if op == "ELSE" || op == "ENDIF" { continue }
+        let operand = if op == "LET" { 3 } else {
+            if op == "RET" || op == "IF" { 1 } else { return false }
+        }
+        if !supported_contract_term(ctx, j_at(a, stmt, operand), depth) { return false }
+    }
+    return true
+}
+
 fn compile_vc_contract(ctx: VcCtx, clause: ContractClause, env: SymEnv, old_env: SymEnv,
                        default_int_meta: TypeMeta, pc: String) -> Result[SmtVal, String] {
     let node = clause.typed_expr
     if node < 0 { return compile_contract_expr(clause.source, env, old_env, default_int_meta) }
-    if ctx.contract_depth >= 4 || !supported_contract_term(ctx.arena, node, 0) {
+    if ctx.contract_depth >= 4 || !supported_contract_term(ctx, node, 0) {
         return Err("unsupported typed contract expression")
     }
     let mut nested = ctx
