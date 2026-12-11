@@ -4,8 +4,11 @@ import kova_s1
 import cgu_codegen_probe
 import diag_type_name_stdin_test
 import kir_post_emit_verify_test
+import opt.input_discovery_index.{InputFileStamp}
 import std.bytes.{Bytes}
+import std.collections.{HashMap, Vec}
 import std.mem.{ArenaMgr}
+import std.process.{Cmd}
 
 fn check_cache_source_mutation(scope: HfcScope, entry: String, dependency: String) -> i64 {
     // The isolated fixture shares a fixed compiler identity across both checks.
@@ -75,6 +78,59 @@ fn check_cache_bmeta_companion_mutation(scope: HfcScope, entry: String, companio
     return 0
 }
 
+fn check_gnu_link_candidate(root: String) -> Result[void, String] {
+    let dir = host_path_join(root, "gcc")
+    let archive = host_path_join(dir, "libgcc.a")
+    let candidate = host_path_join(dir, "libgcc.so")
+    let target = host_path_join(root, "libgcc-target.so")
+    defer {
+        let _archive = unsafe { keel_remove_file(archive) }
+        let _candidate = unsafe { keel_remove_file(candidate) }
+        let _target = unsafe { keel_remove_file(target) }
+        let _dir = unsafe { keel_remove_dir(dir) }
+    }
+    try hpb_mkdir(dir)
+    try hpb_write(archive, "fallback library")
+    let command = Cmd.new("ln") catch { return Err("start symlink fixture") }
+    let result = command.arg("-s").arg(target).arg(candidate).output_checked() catch { return Err("create symlink fixture") }
+    result.destroy()
+    let stamp = hca_directory_stamp(dir)
+
+    let args = Vec[String].new()
+    let objects = Vec[String].new()
+    let flags = Vec[String].new()
+    let project = Vec[i64].new()
+    let output = Vec[String].new()
+    let files = HashMap[String, InputFileStamp].new()
+    let dirs = Vec[HnoDirectory].new()
+    let aliases = HashMap[String, String].new()
+    let link = Vec[HnoLink].new()
+    defer {
+        args.destroy(); objects.destroy(); flags.destroy(); project.destroy(); output.destroy()
+        files.destroy(); dirs.destroy(); aliases.destroy(); link.destroy()
+    }
+    project.push(0)
+    args.push("-lgcc")
+    args.push("-L" + dir)
+    let action = LilLinkAction { target: "x86_64-unknown-linux-gnu", opt_level: 0,
+        output: "program", global_cache_dir: "", objects: objects, args: args, discard_object_paths: false }
+    let capture = HnoCapture { cwd: root, start: 0, project: project, output: output,
+        files: files, dirs: dirs, aliases: aliases, link: link }
+    let before = try hac_link_seed(Some(capture), action, "linux", "compiler", objects, flags, true)
+    let resolution = aliases.get(candidate) ?? { return Err("no-op manifest omitted the dangling candidate") }
+    assert_eq(resolution, "")
+    let row = "A\t" + hno_encode_path(root, candidate) + "\t" + resolution
+    try hno_validate_row(row, root, action.output)
+
+    try hpb_write(target, "shared library")
+    assert_eq(hca_directory_stamp(dir), stamp)
+    flags.clear()
+    let after = try hac_link_seed(None, action, "linux", "compiler", objects, flags, true)
+    assert_msg(before != after, "link cache reused fingerprint after a GNU search candidate appeared")
+    assert_msg(hno_validate_row(row, root, action.output).is_err(), "no-op manifest accepted a newly resolved candidate")
+    return Ok(void)
+}
+
 fn main() -> i64 {
     let mode = unsafe { keel_argv(1) }
     if mode == "__internal_llvm_worker" && (unsafe { keel_argc() }) == 3 {
@@ -89,6 +145,13 @@ fn main() -> i64 {
     }
     if mode == "diag-type-name-stdin" {
         diag_type_name_stdin()
+        return 0
+    }
+    if mode == "gnu-link-candidate" {
+        let scratch = unsafe { keel_make_temp_dir("keel-gnu-link-candidate-") }
+        assert_msg(scratch != "", "create GNU link fixture directory")
+        defer { let _dir = unsafe { keel_remove_dir(scratch) } }
+        check_gnu_link_candidate(hfc_canonical(scratch)) catch error { assert_msg(false, error) }
         return 0
     }
     if mode == "check-cache-source-mutation" && (unsafe { keel_argc() }) == 4 {
