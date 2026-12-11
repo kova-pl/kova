@@ -1,0 +1,333 @@
+//! Linux x86_64 System V AMD64 type layout & 2-eightbyte ABI classifier (KOV-1391 / KOV-1393).
+//! Matches LLVM DataLayout (`e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128`).
+
+package direct_x86_64
+
+import stage1.llvm_kir_parse.{LkpModule, LkpType}
+import std.collections.{Vec}
+
+pub const DX_CLASS_NONE: i64 = 0
+pub const DX_CLASS_INTEGER: i64 = 1
+pub const DX_CLASS_SSE: i64 = 2
+pub const DX_CLASS_MEMORY: i64 = 3
+
+pub struct DxLayout {
+    pub size: i64,
+    pub align: i64,
+}
+
+pub struct DxAbiClass {
+    pub eightbytes: i64, // 0 (void), 1, 2, or -1 (MEMORY)
+    pub cls0: i64,
+    pub cls1: i64,
+    pub size: i64,
+    pub align: i64,
+}
+
+pub fn dx_align_up(value: i64, alignment: i64) -> i64 {
+    if alignment <= 1 { return value }
+    return ((value + alignment - 1) / alignment) * alignment
+}
+
+pub fn dx_max(a: i64, b: i64) -> i64 {
+    return if a >= b { a } else { b }
+}
+
+pub fn dx_is_integer_kind(kind: String) -> bool {
+    return kind == "i8" || kind == "u8" || kind == "i16" || kind == "u16" ||
+        kind == "i32" || kind == "u32" || kind == "i64" || kind == "u64" ||
+        kind == "isize" || kind == "usize"
+}
+
+pub fn dx_is_unsigned_kind(kind: String) -> bool {
+    return kind == "u8" || kind == "u16" || kind == "u32" || kind == "u64" ||
+        kind == "usize" || kind == "bool" || kind == "char"
+}
+
+pub fn dx_is_float_kind(kind: String) -> bool {
+    return kind == "f32" || kind == "f64"
+}
+
+pub fn dx_int_bits(kind: String) -> i64 {
+    if kind == "bool" { return 1 }
+    if kind == "i8" || kind == "u8" { return 8 }
+    if kind == "i16" || kind == "u16" { return 16 }
+    if kind == "i32" || kind == "u32" || kind == "char" { return 32 }
+    if kind == "i64" || kind == "u64" || kind == "isize" || kind == "usize" { return 64 }
+    return 0
+}
+
+pub fn dx_scalar_bytes(kind: String) -> i64 {
+    if kind == "void" { return 0 }
+    if kind == "bool" || kind == "i8" || kind == "u8" { return 1 }
+    if kind == "i16" || kind == "u16" { return 2 }
+    if kind == "i32" || kind == "u32" || kind == "char" || kind == "f32" { return 4 }
+    if kind == "i64" || kind == "u64" || kind == "isize" || kind == "usize" || kind == "f64" ||
+        kind == "ptr" || kind == "ptr_mut" || kind == "ref" || kind == "fnptr" || kind == "mem" {
+        return 8
+    }
+    return -1
+}
+
+pub fn dx_is_scalar_reg_type(module: LkpModule, type_id: i64) -> bool {
+    if type_id < 0 || type_id >= module.types.len() { return false }
+    let ty = module.types.index_get(type_id)
+    if ty.kind == "struct" && ty.array_length != None { return false }
+    return dx_scalar_bytes(ty.kind) > 0
+}
+
+fn dx_opt_payload_layout(module: LkpModule, inner_id: i64, depth: i64) -> Result[DxLayout, String] {
+    let inner = module.types.index_get(inner_id)
+    if inner.kind == "void" { return Ok(DxLayout { size: 1, align: 1 }) }
+    return dx_type_layout_rec(module, inner_id, depth + 1)
+}
+
+pub fn dx_opt_uses_niche(module: LkpModule, inner_id: i64) -> bool {
+    let inner = module.types.index_get(inner_id)
+    return inner.kind == "ref" || inner.kind == "dyn"
+}
+
+pub fn dx_opt_payload_offset(module: LkpModule, opt_type_id: i64) -> Result[i64, String] {
+    let ty = module.types.index_get(opt_type_id)
+    if dx_opt_uses_niche(module, ty.first) { return Ok(0) }
+    let pay = try dx_opt_payload_layout(module, ty.first, 0)
+    return Ok(dx_align_up(1, pay.align))
+}
+
+pub fn dx_res_offsets(module: LkpModule, res_type_id: i64) -> Result[(i64, i64), String] {
+    let ty = module.types.index_get(res_type_id)
+    let ok_lay = try dx_opt_payload_layout(module, ty.first, 0)
+    let err_lay = try dx_opt_payload_layout(module, ty.second, 0)
+    let ok_off = dx_align_up(1, ok_lay.align)
+    let err_off = dx_align_up(ok_off + ok_lay.size, err_lay.align)
+    return Ok((ok_off, err_off))
+}
+
+pub fn dx_enum_tag_bytes(ty: LkpType) -> i64 {
+    if ty.tag_bits == 8 { return 1 }
+    if ty.tag_bits == 16 { return 2 }
+    if ty.tag_bits == 64 { return 8 }
+    return 4
+}
+
+pub fn dx_struct_field_offset(module: LkpModule, struct_id: i64, field_idx: i64) -> Result[i64, String] {
+    let ty = module.types.index_get(struct_id)
+    let packed = ty.repr == "packed"
+    let mut off: i64 = 0
+    let mut i: i64 = 0
+    while i <= field_idx && i < ty.fields.len() {
+        let f = ty.fields.index_get(i)
+        let flay = try dx_type_layout_rec(module, f.type_id, 0)
+        let falign = dx_max(if packed { 1 } else { flay.align }, if f.alignment > 0 { f.alignment } else { 1 })
+        off = dx_align_up(off, falign)
+        if i == field_idx { return Ok(off) }
+        off += flay.size
+        i += 1
+    }
+    return Err("struct field index out of bounds on " + ty.name)
+}
+
+fn dx_type_layout_rec(module: LkpModule, type_id: i64, depth: i64) -> Result[DxLayout, String] {
+    if depth > 64 { return Err("recursive KIR type layout exceeded depth limit") }
+    if type_id < 0 || type_id >= module.types.len() { return Err("invalid KIR type id") }
+    let ty = module.types.index_get(type_id)
+    let k = ty.kind
+    if k == "void" { return Ok(DxLayout { size: 0, align: 1 }) }
+    let sb = dx_scalar_bytes(k)
+    if sb > 0 { return Ok(DxLayout { size: sb, align: sb }) }
+    if k == "String" { return Ok(DxLayout { size: 24, align: 8 }) }
+    if k == "closure" || k == "dyn" || k == "slice" || k == "slice_mut" {
+        return Ok(DxLayout { size: 16, align: 8 })
+    }
+    if k == "opt" {
+        if dx_opt_uses_niche(module, ty.first) {
+            return dx_type_layout_rec(module, ty.first, depth + 1)
+        }
+        let pay = try dx_opt_payload_layout(module, ty.first, depth + 1)
+        let align = dx_max(1, pay.align)
+        let off = dx_align_up(1, pay.align)
+        return Ok(DxLayout { size: dx_align_up(off + pay.size, align), align: align })
+    }
+    if k == "res" {
+        let ok_lay = try dx_opt_payload_layout(module, ty.first, depth + 1)
+        let err_lay = try dx_opt_payload_layout(module, ty.second, depth + 1)
+        let align = dx_max(1, dx_max(ok_lay.align, err_lay.align))
+        let ok_off = dx_align_up(1, ok_lay.align)
+        let err_off = dx_align_up(ok_off + ok_lay.size, err_lay.align)
+        return Ok(DxLayout { size: dx_align_up(err_off + err_lay.size, align), align: align })
+    }
+    if k == "errunion" {
+        let mut cap: i64 = 40
+        let mut i: i64 = 0
+        while i < ty.members.len() {
+            let mlay = try dx_type_layout_rec(module, ty.members.index_get(i), depth + 1)
+            cap = dx_max(cap, mlay.size)
+            i += 1
+        }
+        return Ok(DxLayout { size: dx_align_up(4 + cap, 4), align: 4 })
+    }
+    if k == "enum" {
+        let tag_sz = dx_enum_tag_bytes(ty)
+        let mut payload_cap: i64 = if ty.tag_bits == 32 && ty.repr == "" { 32 } else { 0 }
+        let mut ci: i64 = 0
+        while ci < ty.cases.len() {
+            let params = ty.cases.index_get(ci).params
+            let mut csz: i64 = 0
+            let mut pi: i64 = 0
+            while pi < params.len() {
+                let play = try dx_type_layout_rec(module, params.index_get(pi).type_id, depth + 1)
+                csz += dx_align_up(dx_max(8, play.size), 8)
+                pi += 1
+            }
+            payload_cap = dx_max(payload_cap, csz)
+            ci += 1
+        }
+        let align = dx_max(tag_sz, if ty.alignment > 0 { ty.alignment } else { 1 })
+        return Ok(DxLayout { size: dx_align_up(tag_sz + payload_cap, align), align: align })
+    }
+    if k == "struct" {
+        if let Some(arr_len) = ty.array_length {
+            let elay = try dx_type_layout_rec(module, ty.array_element, depth + 1)
+            return Ok(DxLayout {
+                size: elay.size * builtin.lossy_to[i64](arr_len),
+                align: elay.align,
+            })
+        }
+        let packed = ty.repr == "packed"
+        let mut size: i64 = 0
+        let mut align: i64 = if ty.alignment > 0 { ty.alignment } else { 1 }
+        let mut fi: i64 = 0
+        while fi < ty.fields.len() {
+            let f = ty.fields.index_get(fi)
+            let flay = try dx_type_layout_rec(module, f.type_id, depth + 1)
+            let falign = dx_max(if packed { 1 } else { flay.align }, if f.alignment > 0 { f.alignment } else { 1 })
+            size = dx_align_up(size, falign) + flay.size
+            align = dx_max(align, falign)
+            fi += 1
+        }
+        return Ok(DxLayout { size: dx_align_up(size, align), align: align })
+    }
+    return Err("unsupported KIR type kind in direct_x86_64: " + k)
+}
+
+pub fn dx_type_layout(module: LkpModule, type_id: i64) -> Result[DxLayout, String] {
+    return dx_type_layout_rec(module, type_id, 0)
+}
+
+fn dx_merge_eightbyte(cur: i64, next: i64) -> i64 {
+    if cur == next { return cur }
+    if cur == DX_CLASS_NONE { return next }
+    if next == DX_CLASS_NONE { return cur }
+    if cur == DX_CLASS_MEMORY || next == DX_CLASS_MEMORY { return DX_CLASS_MEMORY }
+    if cur == DX_CLASS_INTEGER || next == DX_CLASS_INTEGER { return DX_CLASS_INTEGER }
+    return DX_CLASS_SSE
+}
+
+fn dx_classify_at(module: LkpModule, type_id: i64, base_off: i64, classes: Vec[i64]) -> Result[void, String] {
+    let ty = module.types.index_get(type_id)
+    let k = ty.kind
+    if k == "void" { return Ok(void) }
+    let idx = base_off / 8
+    if idx >= 2 { return Ok(void) }
+    if dx_is_float_kind(k) {
+        let _s = classes.set(idx, dx_merge_eightbyte(classes.index_get(idx), DX_CLASS_SSE))
+        return Ok(void)
+    }
+    if dx_scalar_bytes(k) > 0 {
+        let _s = classes.set(idx, dx_merge_eightbyte(classes.index_get(idx), DX_CLASS_INTEGER))
+        return Ok(void)
+    }
+    if k == "closure" || k == "dyn" || k == "slice" || k == "slice_mut" {
+        let _s0 = classes.set(0, dx_merge_eightbyte(classes.index_get(0), DX_CLASS_INTEGER))
+        let _s1 = classes.set(1, dx_merge_eightbyte(classes.index_get(1), DX_CLASS_INTEGER))
+        return Ok(void)
+    }
+    if k == "opt" {
+        if dx_opt_uses_niche(module, ty.first) {
+            return dx_classify_at(module, ty.first, base_off, classes)
+        }
+        let _s0 = classes.set(idx, dx_merge_eightbyte(classes.index_get(idx), DX_CLASS_INTEGER))
+        let pay_off = try dx_opt_payload_offset(module, type_id)
+        if module.types.index_get(ty.first).kind == "void" {
+            let pidx = (base_off + pay_off) / 8
+            if pidx < 2 {
+                let _sp = classes.set(pidx, dx_merge_eightbyte(classes.index_get(pidx), DX_CLASS_INTEGER))
+            }
+            return Ok(void)
+        }
+        return dx_classify_at(module, ty.first, base_off + pay_off, classes)
+    }
+    if k == "res" {
+        let (ok_off, err_off) = try dx_res_offsets(module, type_id)
+        let _s0 = classes.set(idx, dx_merge_eightbyte(classes.index_get(idx), DX_CLASS_INTEGER))
+        if module.types.index_get(ty.first).kind != "void" {
+            try dx_classify_at(module, ty.first, base_off + ok_off, classes)
+        } else if (base_off + ok_off) / 8 < 2 {
+            let pidx = (base_off + ok_off) / 8
+            let _sp = classes.set(pidx, dx_merge_eightbyte(classes.index_get(pidx), DX_CLASS_INTEGER))
+        }
+        if module.types.index_get(ty.second).kind != "void" {
+            try dx_classify_at(module, ty.second, base_off + err_off, classes)
+        } else if (base_off + err_off) / 8 < 2 {
+            let pidx = (base_off + err_off) / 8
+            let _sp = classes.set(pidx, dx_merge_eightbyte(classes.index_get(pidx), DX_CLASS_INTEGER))
+        }
+        return Ok(void)
+    }
+    if k == "enum" {
+        let lay = try dx_type_layout(module, type_id)
+        let _s0 = classes.set(0, DX_CLASS_INTEGER)
+        if lay.size > 8 { let _s1 = classes.set(1, DX_CLASS_INTEGER) }
+        return Ok(void)
+    }
+    if k == "struct" {
+        if let Some(arr_len) = ty.array_length {
+            let count = builtin.lossy_to[i64](arr_len)
+            let elay = try dx_type_layout(module, ty.array_element)
+            let mut ai: i64 = 0
+            while ai < count {
+                try dx_classify_at(module, ty.array_element, base_off + ai * elay.size, classes)
+                ai += 1
+            }
+            return Ok(void)
+        }
+        if ty.repr == "packed" {
+            let lay = try dx_type_layout(module, type_id)
+            if lay.size > 0 { let _s0 = classes.set(0, DX_CLASS_MEMORY) }
+            return Ok(void)
+        }
+        let mut fi: i64 = 0
+        while fi < ty.fields.len() {
+            let foff = try dx_struct_field_offset(module, type_id, fi)
+            try dx_classify_at(module, ty.fields.index_get(fi).type_id, base_off + foff, classes)
+            fi += 1
+        }
+        return Ok(void)
+    }
+    let _sm = classes.set(0, DX_CLASS_MEMORY)
+    return Ok(void)
+}
+
+pub fn dx_classify_abi(module: LkpModule, type_id: i64) -> Result[DxAbiClass, String] {
+    let lay = try dx_type_layout(module, type_id)
+    if lay.size == 0 {
+        return Ok(DxAbiClass { eightbytes: 0, cls0: DX_CLASS_NONE, cls1: DX_CLASS_NONE, size: 0, align: lay.align })
+    }
+    if lay.size > 16 {
+        return Ok(DxAbiClass { eightbytes: -1, cls0: DX_CLASS_MEMORY, cls1: DX_CLASS_MEMORY, size: lay.size, align: lay.align })
+    }
+    let classes = Vec[i64].new()
+    defer classes.destroy()
+    classes.push(DX_CLASS_NONE)
+    classes.push(DX_CLASS_NONE)
+    try dx_classify_at(module, type_id, 0, classes)
+    let c0 = classes.index_get(0)
+    let c1 = classes.index_get(1)
+    if c0 == DX_CLASS_MEMORY || c1 == DX_CLASS_MEMORY {
+        return Ok(DxAbiClass { eightbytes: -1, cls0: DX_CLASS_MEMORY, cls1: DX_CLASS_MEMORY, size: lay.size, align: lay.align })
+    }
+    let ebs = if lay.size > 8 { 2 } else { 1 }
+    let eff0 = if c0 == DX_CLASS_NONE { DX_CLASS_INTEGER } else { c0 }
+    let eff1 = if ebs == 2 && c1 == DX_CLASS_NONE { DX_CLASS_INTEGER } else { c1 }
+    return Ok(DxAbiClass { eightbytes: ebs, cls0: eff0, cls1: eff1, size: lay.size, align: lay.align })
+}

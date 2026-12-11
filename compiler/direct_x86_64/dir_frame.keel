@@ -1,0 +1,335 @@
+//! Stack frame slot allocator, `.rodata` pool, and lexical variable/loop state (KOV-1392 / KOV-1393).
+//! Every local variable and intermediate aggregate occupies a negative `[rbp - off]` slot.
+//! Frame size is patched at function completion to a 16-byte multiple so `rsp` is
+//! always 16-byte aligned before every `call`.
+
+package direct_x86_64
+
+import x86_64_enc
+import layout_abi
+import stage1.llvm_kir_parse.{LkpFunc, LkpModule}
+import stage1.opt.elf64_direct_writer.{ElfRelocation, binary_buffer, binary_patch_le}
+import std.bytes.{ByteBuffer}
+import std.collections.{HashMap, Vec}
+import std.text.{byte_at, byte_len, byte_slice}
+
+pub struct DxLocalInfo {
+    pub name: String,
+    pub source_name: String,
+    pub type_id: i64,
+    pub rbp_offset: i64, // negative displacement from RBP (e.g. -8, -24)
+    pub size: i64,
+    pub align: i64,
+    pub is_param: bool,
+}
+
+pub struct DxLoopCtx {
+    pub continue_label: i64,
+    pub break_label: i64,
+}
+
+pub struct DxRodataPool {
+    pub buf: ByteBuffer,
+    pub cstrings: HashMap[String, i64],
+}
+
+pub fn dx_rodata_new() -> Result[DxRodataPool, String] {
+    let buf = binary_buffer(512) catch { return Err("cannot allocate .rodata buffer") }
+    return Ok(DxRodataPool { buf: buf, cstrings: HashMap[String, i64].new() })
+}
+
+pub fn dx_rodata_destroy(pool: DxRodataPool) {
+    let buf = pool.buf
+    let cstrings = pool.cstrings
+    buf.destroy()
+    cstrings.destroy()
+}
+
+fn dx_hex_val(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    return -1
+}
+
+// Interns a KIR-escaped string literal into `.rodata` with a trailing NUL byte.
+// Returns `(rodata_offset, unescaped_byte_len)`.
+pub fn dx_rodata_intern_kir_str(pool: DxRodataPool, raw: String) -> Result[(i64, i64), String] {
+    let key = "K:" + raw
+    let start = pool.buf.len()
+    let total = byte_len(raw)
+    let mut i: i64 = 0
+    let mut n: i64 = 0
+    while i < total {
+        let mut b = builtin.to[i64](byte_at(raw, i))
+        i += 1
+        if b == 92 {
+            if i >= total { return Err("incomplete KIR string escape") }
+            let esc = builtin.to[i64](byte_at(raw, i))
+            i += 1
+            if esc == 110 { b = 10 }
+            else if esc == 114 { b = 13 }
+            else if esc == 116 { b = 9 }
+            else if esc == 48 { b = 0 }
+            else if esc == 120 {
+                if i + 1 >= total { return Err("invalid KIR hex escape") }
+                let hi = dx_hex_val(byte_at(raw, i))
+                let lo = dx_hex_val(byte_at(raw, i + 1))
+                if hi < 0 || lo < 0 { return Err("invalid KIR hex escape") }
+                b = hi * 16 + lo
+                i += 2
+            } else {
+                b = esc
+            }
+        }
+        pool.buf.push_byte(builtin.truncate[u8](builtin.bitcast[u64](b))) catch {
+            return Err("out of memory in .rodata")
+        }
+        n += 1
+    }
+    pool.buf.push_byte(0) catch { return Err("out of memory in .rodata") }
+    if let Some(prev) = pool.cstrings.get(key) {
+        pool.buf.set_len(start)
+        return Ok((prev, n))
+    }
+    let _ins = pool.cstrings.insert(key, start)
+    return Ok((start, n))
+}
+
+pub fn dx_rodata_intern_raw_cstr(pool: DxRodataPool, text: String) -> Result[i64, String] {
+    let key = "C:" + text
+    if let Some(off) = pool.cstrings.get(key) { return Ok(off) }
+    let start = pool.buf.len()
+    pool.buf.append_str(text) catch { return Err("out of memory in .rodata") }
+    pool.buf.push_byte(0) catch { return Err("out of memory in .rodata") }
+    let _ins = pool.cstrings.insert(key, start)
+    return Ok(start)
+}
+
+pub struct DxFrame {
+    pub stack_bytes: Vec[i64],     // 1-element mutable cell: current bytes below RBP
+    pub sub_rsp_imm_offset: i64,   // offset in `.text` of `sub rsp, imm32` immediate
+    pub epilogue_label: i64,
+    pub ret_type_id: i64,
+    pub ret_sret_slot: i64,        // non-zero negative RBP offset storing caller's hidden sret RDI
+    pub ret_val_slot: i64,         // negative RBP offset holding return value before epilogue
+    pub locals_map: HashMap[String, DxLocalInfo],
+    pub locals_list: Vec[DxLocalInfo],
+    pub loops: Vec[DxLoopCtx],
+    pub extern_set: HashMap[String, i64],
+    pub externs: Vec[String],
+}
+
+pub fn dx_source_var_name(alpha_name: String) -> String {
+    let n = byte_len(alpha_name)
+    let mut dot = n - 1
+    while dot > 0 {
+        let ch = byte_at(alpha_name, dot)
+        if ch == 46 {
+            return byte_slice(alpha_name, 0, dot)
+        }
+        if ch < 48 || ch > 57 { break }
+        dot -= 1
+    }
+    return alpha_name
+}
+
+pub fn dx_alloc_slot(frame: DxFrame, size: i64, align: i64) -> i64 {
+    let eff_size = if size <= 0 { 8 } else { size }
+    let eff_align = if align <= 1 { 1 } else if align > 16 { 16 } else { align }
+    let cur = frame.stack_bytes.index_get(0)
+    let next = dx_align_up(cur + eff_size, eff_align)
+    let _s = frame.stack_bytes.set(0, next)
+    return -next
+}
+
+pub fn dx_bind_local(
+    module: LkpModule,
+    frame: DxFrame,
+    name: String,
+    type_id: i64,
+    is_param: bool,
+) -> Result[DxLocalInfo, String] {
+    let lay = try dx_type_layout(module, type_id)
+    let slot_align = dx_max(lay.align, if lay.size >= 8 { 8 } else { lay.align })
+    let off = dx_alloc_slot(frame, dx_max(1, lay.size), slot_align)
+    let info = DxLocalInfo {
+        name: name,
+        source_name: dx_source_var_name(name),
+        type_id: type_id,
+        rbp_offset: off,
+        size: lay.size,
+        align: lay.align,
+        is_param: is_param,
+    }
+    if name != "_" && name != "" {
+        let _ins = frame.locals_map.insert(name, info)
+        frame.locals_list.push(info)
+    }
+    return Ok(info)
+}
+
+pub fn dx_require_extern(frame: DxFrame, symbol: String) {
+    if !frame.extern_set.contains(symbol) {
+        let _i = frame.extern_set.insert(symbol, 1)
+        frame.externs.push(symbol)
+    }
+}
+
+pub fn dx_emit_prologue(enc: X64Encoder) -> i64 {
+    x64_push(enc, RBP)
+    x64_mov_rr64(enc, RBP, RSP)
+    // Always emit 32-bit `48 81 EC <imm32>` so we can patch exact 16-byte aligned frame size.
+    x64_rex(enc, true, 0, 0, RSP, false)
+    x64_b(enc, 0x81)
+    x64_modrm(enc, 3, 5, RSP)
+    let imm_off = x64_pos(enc)
+    x64_i32(enc, 0)
+    return imm_off
+}
+
+pub fn dx_patch_frame_size(enc: X64Encoder, frame: DxFrame) -> i64 {
+    let aligned = dx_align_up(dx_max(16, frame.stack_bytes.index_get(0)), 16)
+    binary_patch_le(enc.buf, frame.sub_rsp_imm_offset, builtin.bitcast[u64](aligned), 4)
+    return aligned
+}
+
+// Spills incoming System V AMD64 parameters (including hidden sret RDI and
+// borrowed-mut receiver pointer) into addressable `[rbp - off]` local slots.
+pub fn dx_spill_parameters(
+    module: LkpModule,
+    enc: X64Encoder,
+    frame: DxFrame,
+    f: LkpFunc,
+) -> Result[void, String] {
+    let mut gpr_idx: i64 = 0
+    let mut xmm_idx: i64 = 0
+    let mut incoming_stack_off: i64 = 16 // [rbp + 16] is first stack parameter
+
+    let ret_abi = try dx_classify_abi(module, f.signature.result)
+    if ret_abi.eightbytes < 0 {
+        // Hidden sret pointer arrives in RDI.
+        x64_store_mem(enc, RDI, RBP, frame.ret_sret_slot, 8)
+        gpr_idx = 1
+    }
+
+    let mut pi: i64 = 0
+    while pi < f.signature.params.len() {
+        let param = f.signature.params.index_get(pi)
+        if pi == 0 && f.borrow_mut_self {
+            // Borrowed mutable receiver arrives as an 8-byte pointer; copy pointee or bind pointer?
+            // Wait: in KIR, inside a `borrow_mut_self` method, `self` has `param.type_id` (the struct value type),
+            // OR does `borrow_mut_self` mutate `self` in-place through that pointer?
+            // Let's check: if `borrow_mut_self` passes `ptr %self`, copying pointee in & writing back on epilogue
+            // OR storing the pointer! Wait: storing the incoming pointer in a dedicated `-ptr` slot and copying
+            // into `self` + writing back on epilogue preserves BOTH field reads AND in-place mutations!
+            let ptr_reg = if gpr_idx < 6 {
+                let r = sysv_arg_gpr(gpr_idx)
+                gpr_idx += 1
+                r
+            } else {
+                x64_load_mem(enc, R11, RBP, incoming_stack_off, 8, false)
+                incoming_stack_off += 8
+                R11
+            }
+            let ptr_slot = dx_alloc_slot(frame, 8, 8)
+            x64_store_mem(enc, ptr_reg, RBP, ptr_slot, 8)
+            let _save = frame.locals_map.insert("$borrow_self_ptr", DxLocalInfo {
+                name: "$borrow_self_ptr", source_name: "", type_id: param.type_id,
+                rbp_offset: ptr_slot, size: 8, align: 8, is_param: false,
+            })
+            let info = try dx_bind_local(module, frame, param.name, param.type_id, true)
+            if info.size > 0 {
+                x64_load_mem(enc, RSI, RBP, ptr_slot, 8, false)
+                x64_lea_mem(enc, RDI, RBP, info.rbp_offset)
+                x64_mov_ri64(enc, RCX, builtin.bitcast[u64](info.size))
+                x64_rep_movsb(enc)
+            }
+            pi += 1
+            continue
+        }
+
+        let info = try dx_bind_local(module, frame, param.name, param.type_id, true)
+        let abi = try dx_classify_abi(module, param.type_id)
+        if abi.eightbytes == 0 {
+            pi += 1
+            continue
+        }
+        let mut need_gpr: i64 = 0
+        let mut need_xmm: i64 = 0
+        if abi.eightbytes > 0 {
+            if abi.cls0 == DX_CLASS_SSE { need_xmm += 1 } else { need_gpr += 1 }
+            if abi.eightbytes == 2 {
+                if abi.cls1 == DX_CLASS_SSE { need_xmm += 1 } else { need_gpr += 1 }
+            }
+        }
+        let in_regs = abi.eightbytes > 0 && (gpr_idx + need_gpr <= 6) && (xmm_idx + need_xmm <= 8)
+        if in_regs {
+            if dx_is_scalar_reg_type(module, param.type_id) {
+                let tk = module.types.index_get(param.type_id).kind
+                if dx_is_float_kind(tk) {
+                    x64_store_xmm_mem(enc, tk == "f64", xmm_idx, RBP, info.rbp_offset)
+                    xmm_idx += 1
+                } else {
+                    let r = sysv_arg_gpr(gpr_idx)
+                    gpr_idx += 1
+                    x64_store_mem(enc, r, RBP, info.rbp_offset, info.size)
+                }
+            } else {
+                // 1- or 2-eightbyte aggregate passed in GPR/XMM registers.
+                // Spill through a 16-byte aligned scratch or directly to `[rbp + off]` (since slot_align >= 8).
+                if abi.cls0 == DX_CLASS_SSE {
+                    x64_store_xmm_mem(enc, true, xmm_idx, RBP, info.rbp_offset)
+                    xmm_idx += 1
+                } else {
+                    let r0 = sysv_arg_gpr(gpr_idx)
+                    gpr_idx += 1
+                    if info.size >= 8 {
+                        x64_store_mem(enc, r0, RBP, info.rbp_offset, 8)
+                    } else {
+                        let tmp = dx_alloc_slot(frame, 8, 8)
+                        x64_store_mem(enc, r0, RBP, tmp, 8)
+                        x64_lea_mem(enc, RSI, RBP, tmp)
+                        x64_lea_mem(enc, RDI, RBP, info.rbp_offset)
+                        x64_mov_ri64(enc, RCX, builtin.bitcast[u64](info.size))
+                        x64_rep_movsb(enc)
+                    }
+                }
+                if abi.eightbytes == 2 {
+                    let tail_bytes = info.size - 8
+                    if abi.cls1 == DX_CLASS_SSE {
+                        if tail_bytes == 8 {
+                            x64_store_xmm_mem(enc, true, xmm_idx, RBP, info.rbp_offset + 8)
+                        } else {
+                            x64_store_xmm_mem(enc, false, xmm_idx, RBP, info.rbp_offset + 8)
+                        }
+                        xmm_idx += 1
+                    } else {
+                        let r1 = sysv_arg_gpr(gpr_idx)
+                        gpr_idx += 1
+                        if tail_bytes == 8 {
+                            x64_store_mem(enc, r1, RBP, info.rbp_offset + 8, 8)
+                        } else {
+                            let tmp = dx_alloc_slot(frame, 8, 8)
+                            x64_store_mem(enc, r1, RBP, tmp, 8)
+                            x64_lea_mem(enc, RSI, RBP, tmp)
+                            x64_lea_mem(enc, RDI, RBP, info.rbp_offset + 8)
+                            x64_mov_ri64(enc, RCX, builtin.bitcast[u64](tail_bytes))
+                            x64_rep_movsb(enc)
+                        }
+                    }
+                }
+            }
+        } else {
+            // Passed on caller's stack at `[rbp + incoming_stack_off]` aligned to max(8, abi.align).
+            incoming_stack_off = dx_align_up(incoming_stack_off, dx_max(8, abi.align))
+            x64_lea_mem(enc, RSI, RBP, incoming_stack_off)
+            x64_lea_mem(enc, RDI, RBP, info.rbp_offset)
+            x64_mov_ri64(enc, RCX, builtin.bitcast[u64](info.size))
+            x64_rep_movsb(enc)
+            incoming_stack_off += dx_align_up(info.size, 8)
+        }
+        pi += 1
+    }
+    return Ok(void)
+}
