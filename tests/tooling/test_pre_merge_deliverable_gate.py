@@ -154,7 +154,8 @@ class GateTests(unittest.TestCase):
 
     def test_cold_seed_parity_and_stage1_cache_invalidation(self) -> None:
         for path in ("bootstrap.lock", "scripts/ci_cache_helper.py", "scripts/bootstrap_lock.py",
-                     gate.PREPARATION, gate.WAIT_EXPORTS + ".kova", gate.SEED_STUBS):
+                     "scripts/check_cpp_loc_guard.py", gate.PREPARATION,
+                     gate.WAIT_EXPORTS + ".kova", gate.SEED_STUBS):
             self.put(path, (ROOT / path).read_text(encoding="utf-8"))
         path = self.root / gate.SEED_STUBS
         code = path.read_text(encoding="utf-8")

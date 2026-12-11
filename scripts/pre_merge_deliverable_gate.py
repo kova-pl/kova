@@ -253,7 +253,7 @@ def check_cold_seed(revisions: RevisionRange, verdict: Verdict) -> None:
     with tempfile.TemporaryDirectory(prefix="kova-gate-cache-") as temporary:
         root = Path(temporary)
         revisions.extract(root, "scripts/ci_cache_helper.py", "scripts/bootstrap_lock.py",
-                          "bootstrap.lock", PREPARATION)
+                          "scripts/check_cpp_loc_guard.py", "bootstrap.lock", PREPARATION)
         status, output = run_logged([sys.executable, "-I", "-c",
                                      "import sys; sys.path.insert(0, 'scripts')\n" + CACHE_PROBE], root)
     if status:
