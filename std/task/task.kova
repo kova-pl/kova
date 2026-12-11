@@ -202,11 +202,12 @@ impl TaskScope {
         unsafe { keel_vthread_scope_cancel(self.handle) }
     }
 
-    // Closes admission and waits for the children. Returns 0 on success
-    // and -1 on cancellation. A local manager must be running while joining
-    // pending children. Its owner can drain it first with TaskMgr.join.
-    pub fn join(self) -> i64 {
-        return unsafe { keel_vthread_scope_join(self.handle) }
+    // Closes admission and waits for the children. The owner of a local
+    // manager can drain it with TaskMgr.join before joining pending children.
+    pub fn join(self) -> Result[void, SpawnErr] {
+        let status = unsafe { keel_vthread_scope_join(self.handle) }
+        if status == 0 { return Ok(void) }
+        return Err(if status < 0 { SpawnErr.ShuttingDown } else { SpawnErr.Other })
     }
 
     pub fn destroy(self) -> void {
@@ -443,10 +444,11 @@ fn register_scope_cleanup(address: i64) -> void {
 pub fn scope[T](mgr: TaskMgr, deadline_ns: i64, body: fn(TaskScope) -> T) -> Result[T, SpawnErr] {
     return try with_task_scope[Result[T, SpawnErr]](mgr, deadline_ns, |children| {
         let result: Result[T, SpawnErr] = Ok(body(children))
-        let status = children.join()
-        if status == 0 { return result }
-        match result { Ok(_) => {}, Err(_) => {} };
-        return Err(if status < 0 { SpawnErr.ShuttingDown } else { SpawnErr.Other })
+        children.join() catch error {
+            match result { Ok(_) => {}, Err(_) => {} };
+            return Err(error)
+        }
+        return result
     })
 }
 
@@ -578,13 +580,13 @@ fn par_spawn[T, E](children: TaskScope, batch_address: i64, storage: i64, index:
 fn par_join(children: TaskScope, address: i64) -> Result[i64, SpawnErr] {
     let start = unsafe { ptr_load[ParBatch](address, 0) }.start
     start.complete()
-    let status = children.join()
+    let joined = children.join()
     // Branch failure cancels the child scope. Cancellation of the joining
     // task takes precedence over the recorded branch error.
     if is_cancelled() { return Err(SpawnErr.ShuttingDown) }
     let batch = unsafe { ptr_load[ParBatch](address, 0) }
     if batch.winner != 0 { return Ok(batch.winner) }
-    if status != 0 { return Err(if status < 0 { SpawnErr.ShuttingDown } else { SpawnErr.Other }) }
+    try joined
     return Ok(0)
 }
 

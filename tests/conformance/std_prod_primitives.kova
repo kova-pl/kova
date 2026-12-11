@@ -26,7 +26,7 @@ import std.sync.byte_channel.{
 }
 import std.sync.permit_pool.{HOLD_REASON_PERMIT_EXHAUSTED, PermitErr, PermitPool}
 import std.sync.{Mutex}
-import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
+import std.task.{SpawnErr, TaskMgr, TaskScope, monotonic_now_ns}
 
 fn verify_byte_quota_conservation() -> bool {
     let mut channel = ByteBoundedChannel[i64].create(64)
@@ -159,7 +159,7 @@ fn test_byte_concurrent_fifo() {
             _ => assert(false),
         }
     }) catch { assert(false) }
-    assert_eq(scope.join(), 0)
+    assert(scope.join().is_ok())
     let snapshot = channel.snapshot()
     assert_eq(snapshot.used_bytes, 0)
     assert_eq(snapshot.reserved_bytes, 0)
@@ -219,7 +219,7 @@ fn verify_permit_concurrent_release() {
     let released_at = initial.acquired_mono_ns + 1800000000001
     let returned = pool.release(initial, released_at)
     let _ = returned catch { assert(false); return }
-    assert_eq(scope.join(), 0)
+    assert(scope.join().is_ok())
     let snapshot = pool.snapshot()
     assert_eq(snapshot.available_permits, 4)
     assert_eq(snapshot.live_leases, 0)
@@ -440,7 +440,7 @@ fn test_retry_budget_fanout() {
         }) catch { assert(false) }
         index += 1
     }
-    assert_eq(scope.join(), 0)
+    assert(scope.join().is_ok())
     let settled = budget.snapshot()
     assert_eq(settled.remaining, 0)
     assert_eq(settled.spent, 257)
@@ -466,7 +466,7 @@ fn test_byte_cancel_wait() {
     }) catch { assert(false); return }
     manager.spawn(move || { scope.cancel() }) catch { assert(false); return }
     assert(manager.join(monotonic_now_ns() + 5000000000))
-    assert_eq(scope.join(), -1)
+    assert(scope.join() == Err(SpawnErr.ShuttingDown))
     assert_eq(channel.snapshot().reserved_bytes, 0)
     assert_eq(channel.try_recv() catch { assert(false); return }, 42)
     let reservation = channel.reserve(1) catch { assert(false); return }
@@ -545,7 +545,7 @@ fn verify_byte_reservation_head_retirement(cancel_head: bool) {
         if cancel_head { scope.cancel() }
     }) catch { assert(false); return }
     assert(manager.join(deadline))
-    assert_eq(scope.join(), if cancel_head { -1 } else { 0 })
+    assert(scope.join() == if cancel_head { Err(SpawnErr.ShuttingDown) } else { Ok(void) })
     assert_eq(channel.snapshot().live_reservations, 0)
 }
 
@@ -571,7 +571,7 @@ fn test_permit_wake_before_park_and_shutdown() {
     let _ = returned catch { assert(false); return }
     assert_eq(manager.completed(), 0)
     assert(manager.join(monotonic_now_ns() + 5000000000))
-    assert_eq(scope.join(), 0)
+    assert(scope.join().is_ok())
     assert_eq(pool.snapshot().available_permits, 2)
 
     let held_again = pool.try_acquire(2)
@@ -589,7 +589,7 @@ fn test_permit_wake_before_park_and_shutdown() {
     }) catch { assert(false); return }
     manager.spawn(move || { pool.close() }) catch { assert(false); return }
     assert(manager.join(monotonic_now_ns() + 5000000000))
-    assert_eq(canceled_scope.join(), -1)
+    assert(canceled_scope.join() == Err(SpawnErr.ShuttingDown))
     assert_eq(pool.snapshot().canceled, 1)
     let final_release = pool.release(initial_again, 0)
     let _ = final_release catch { assert(false); return }
