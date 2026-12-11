@@ -521,16 +521,6 @@ KEEL_WASM_ABI void* keel_arena_alloc(void* arena, int64_t size) {
     return ptr;
 }
 
-KEEL_WASM_ABI void* keel_chunk_mgr_alloc_aligned(keel_chunk_mgr_t* arena, size_t size, size_t alignment) {
-    if (size == 0) size = 8;
-    if ((alignment & (alignment - 1)) != 0) keel_trap(KEEL_RT_TRAP_TEXT("invalid scoped allocation alignment"));
-    if (alignment <= WASM_HEAP_ALIGN) return keel_chunk_mgr_alloc_bytes(arena, size);
-    const size_t padding = alignment - WASM_HEAP_ALIGN;
-    if (size > SIZE_MAX - padding) return NULL;
-    uint8_t* base = keel_chunk_mgr_alloc_bytes(arena, size + padding);
-    return base ? base + ((-(uintptr_t)base) & (alignment - 1)) : NULL;
-}
-
 KEEL_WASM_ABI void* keel_mem_scoped_alloc(void* arena, size_t size, size_t alignment) {
     return arena ? keel_chunk_mgr_alloc_aligned(arena, size, alignment) : NULL;
 }

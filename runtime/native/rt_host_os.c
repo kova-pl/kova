@@ -547,8 +547,8 @@ fail:
 }
 #endif
 
-int64_t keel_rt_host_spawn(const char *path, const char *cwd, uintptr_t argv,
-                           uintptr_t envp) {
+static int64_t host_spawn_wait(const char *path, const char *cwd, uintptr_t argv,
+                               uintptr_t envp, bool quiet) {
     if (fflush(NULL) != 0) return -1;
 #if defined(_WIN32)
     wchar_t *program = host_wide(path);
@@ -558,9 +558,21 @@ int64_t keel_rt_host_spawn(const char *path, const char *cwd, uintptr_t argv,
     STARTUPINFOW startup = {0};
     PROCESS_INFORMATION child;
     startup.cb = sizeof(startup);
-    const bool started = program && (!*cwd || directory) && line && env &&
+    HANDLE sink = INVALID_HANDLE_VALUE;
+    if (quiet) {
+        SECURITY_ATTRIBUTES inheritable = {sizeof(inheritable), NULL, TRUE};
+        sink = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           &inheritable, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        startup.dwFlags = STARTF_USESTDHANDLES;
+        startup.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+        startup.hStdOutput = sink;
+        startup.hStdError = sink;
+    }
+    const bool started = (!quiet || sink != INVALID_HANDLE_VALUE) &&
+                         program && (!*cwd || directory) && line && env &&
                          CreateProcessW(program, line, NULL, NULL, TRUE,
                                         CREATE_UNICODE_ENVIRONMENT, env, directory, &startup, &child);
+    if (sink != INVALID_HANDLE_VALUE) CloseHandle(sink);
     free(program);
     free(directory);
     free(line);
@@ -587,6 +599,10 @@ int64_t keel_rt_host_spawn(const char *path, const char *cwd, uintptr_t argv,
 #pragma clang diagnostic pop
 #endif
     }
+    if (!error && quiet)
+        error = posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+    if (!error && quiet)
+        error = posix_spawn_file_actions_adddup2(&actions, STDOUT_FILENO, STDERR_FILENO);
     pid_t child;
     if (!error)
         error = posix_spawn(&child, path, &actions, NULL, (char *const *)argv, (char *const *)envp);
@@ -599,6 +615,14 @@ int64_t keel_rt_host_spawn(const char *path, const char *cwd, uintptr_t argv,
     if (WIFEXITED(status)) return WEXITSTATUS(status);
     return WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1;
 #endif
+}
+
+int64_t keel_rt_host_spawn(const char *path, const char *cwd, uintptr_t argv, uintptr_t envp) {
+    return host_spawn_wait(path, cwd, argv, envp, false);
+}
+
+int64_t keel_rt_host_spawn_quiet(const char *path, const char *cwd, uintptr_t argv, uintptr_t envp) {
+    return host_spawn_wait(path, cwd, argv, envp, true);
 }
 
 #if !defined(_WIN32)

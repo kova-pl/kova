@@ -432,6 +432,8 @@ size_t keel_obs_uds_exchange(int directory_fd, const char *name,
  * v0.5.x Unified Observability Extensions (R-Boot, W-Err, R-Spin, R-Frag,
  * R-Holder SHM Lock Edges, S-SubBucket & IncidentDigestV1 OOB Contract)
  * ============================================================================ */
+#define KEEL_OBS_SHM_VERSION_V1 1u
+#define KEEL_OBS_SHM_VERSION_V2 2u
 #define KEEL_OBS_SHM_MAGIC 0x4B4F5653484D3031ULL /* "KOVSHM01" */
 #define KEEL_BOOT_CONTRACT_MAGIC_V1 0x4B4F56424F4F5431ULL /* "KOVBOOT1" */
 #define KEEL_OBS_RECOVERY_POSTMORTEM_SHM 1u
@@ -539,38 +541,53 @@ typedef struct keel_obs_shm_lock_edge {
     uint64_t waiter_task_id_gen;
 } keel_obs_shm_lock_edge_t;
 
+/* The v1 payload starts at byte zero in legacy files. V2 prefixes the
+ * 512-byte boot contract. Both layouts align carrier slots to 128 bytes. */
+#define KEEL_OBS_SHM_PAYLOAD_FIELDS \
+    uint64_t magic; \
+    uint32_t version; \
+    uint32_t restart_gen; \
+    uint32_t recovery_class; \
+    uint32_t capacity_slots; \
+    _Atomic uint64_t seqlock; /* odd = write in progress */ \
+    _Atomic uint64_t write_cursor; \
+    _Atomic uint64_t dropped_events; \
+    _Atomic uint64_t allocator_active_bytes; \
+    _Atomic uint64_t allocator_resident_bytes; \
+    _Atomic uint64_t allocator_fragmentation_bytes; \
+    uint64_t foreign_sub_buckets[KEEL_OBS_SUB_BUCKETS]; \
+    _Atomic uint64_t unattributed_offheap_gap_bytes; \
+    uint32_t host_pressure_valid; \
+    uint32_t psi_cpu_some_bps; \
+    uint64_t ru_nivcsw_delta; \
+    uint32_t carrier_count; \
+    uint32_t lock_edge_count; \
+    keel_obs_shm_fatal_v1_t fatal_packet; \
+    keel_obs_shm_lock_edge_t lock_edges[KEEL_OBS_MAX_LOCK_EDGES]; \
+    _Alignas(128) keel_carrier_heartbeat_128b_t carriers[KEEL_OBS_MAX_CARRIERS]; \
+    keel_obs_shm_event64_t ring[KEEL_OBS_SHM_EVENT_SLOTS];
+
+typedef struct keel_obs_shm_payload {
+    KEEL_OBS_SHM_PAYLOAD_FIELDS
+} keel_obs_shm_payload_t;
+
 typedef struct keel_obs_shm_header {
     keel_boot_contract_header_v1_t boot;
-    uint64_t magic;
-    uint32_t version;
-    uint32_t restart_gen;
-    uint32_t recovery_class;
-    uint32_t capacity_slots;
-    _Atomic uint64_t seqlock; /* odd = write in progress, even = committed */
-    _Atomic uint64_t write_cursor;
-    _Atomic uint64_t dropped_events;
-    /* R-Frag background allocator reconciliation */
-    _Atomic uint64_t allocator_active_bytes;
-    _Atomic uint64_t allocator_resident_bytes;
-    _Atomic uint64_t allocator_fragmentation_bytes;
-    /* S-SubBucket 16-slot off-heap accounting (128B) + unattributed gap */
-    uint64_t foreign_sub_buckets[KEEL_OBS_SUB_BUCKETS];
-    _Atomic uint64_t unattributed_offheap_gap_bytes;
-    /* Linux host pressure window */
-    uint32_t host_pressure_valid;
-    uint32_t psi_cpu_some_bps;
-    uint64_t ru_nivcsw_delta;
-    uint32_t carrier_count;
-    uint32_t lock_edge_count;
-    keel_obs_shm_fatal_v1_t fatal_packet;
-    keel_obs_shm_lock_edge_t lock_edges[KEEL_OBS_MAX_LOCK_EDGES];
-    _Alignas(128) keel_carrier_heartbeat_128b_t carriers[KEEL_OBS_MAX_CARRIERS];
-    keel_obs_shm_event64_t ring[KEEL_OBS_SHM_EVENT_SLOTS];
+    union {
+        keel_obs_shm_payload_t payload;
+        struct { KEEL_OBS_SHM_PAYLOAD_FIELDS };
+    };
 } keel_obs_shm_header_t;
+#undef KEEL_OBS_SHM_PAYLOAD_FIELDS
+
+_Static_assert(offsetof(keel_obs_shm_header_t, payload) == 512, "SHM v2 payload offset");
+_Static_assert(sizeof(keel_obs_shm_header_t) == 512 + sizeof(keel_obs_shm_payload_t),
+               "SHM v2 size");
 
 int keel_obs_resolve_xdg_runtime_dir(char *out_dir, size_t cap);
 void keel_err_breadcrumbs_record_cold(keel_err_breadcrumbs_16b_t *ring, uint32_t *cursor, uint32_t site_id);
 void keel_obs_record_err_propagation(uint32_t site_id);
+void keel_obs_record_err_origin(uint32_t site_id);
 /* Age 0 is the newest breadcrumb for this thread. Zero denotes an empty slot. */
 uint32_t keel_obs_err_breadcrumb_at(uint32_t age);
 void keel_obs_record_global_invariant_fatal(uint32_t active_site_id, uint32_t build_id_fold32,

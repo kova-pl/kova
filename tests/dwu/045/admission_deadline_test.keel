@@ -31,27 +31,32 @@ fn check_deadlines() -> Result[void, RwLockErr] {
     let manager = TaskMgr.isolated(2, 0)
     let fast = RwLock[i64].create(0)
     let queued = RwLock[i64].create(0)
-    using let reader = try queued.read()
-    let deadline = monotonic_now_ns() + 250_000_000
-    let scope = TaskScope.create(manager, deadline)
+    {
+        let reader = try queued.read()
+        defer reader.destroy()
+        let deadline = monotonic_now_ns() + 250_000_000
+        let scope = TaskScope.create(manager, deadline)
+        defer scope.destroy()
 
-    scope.spawn(move || { after_scope_deadline(fast, deadline) }) catch {
-        return Err(RwLockErr.Other)
-    }
-    scope.spawn(move || {
-        match queued.upgradable_read() {
-            Ok(move guard) => expect_timeout(guard.upgrade()),
-            Err(_) => assert_msg(false, "queued upgrade did not obtain its initial reservation"),
+        scope.spawn(move || { after_scope_deadline(fast, deadline) }) catch {
+            return Err(RwLockErr.Other)
         }
-    }) catch { return Err(RwLockErr.Other) }
+        scope.spawn(move || {
+            match queued.upgradable_read() {
+                Ok(move guard) => expect_timeout(guard.upgrade()),
+                Err(_) => assert_msg(
+                    false,
+                    "queued upgrade did not obtain its initial reservation",
+                ),
+            }
+        }) catch { return Err(RwLockErr.Other) }
 
-    // Keep the reader until the upgrade times out, then verify its reservation
-    // and queue entry were both detached.
-    assert_msg(manager.join(deadline + 2_000_000_000), "scope deadline fixtures did not finish")
-    let scope_status = scope.join()
-    assert_msg(scope_status == 0 || scope_status == -1, "unexpected scope outcome")
-    scope.destroy()
-    reader.destroy()
+        // Keep the reader until the upgrade times out, then verify its reservation
+        // and queue entry were both detached.
+        assert_msg(manager.join(deadline + 2_000_000_000), "scope deadline fixtures did not finish")
+        let scope_status = scope.join()
+        assert_msg(scope_status == 0 || scope_status == -1, "unexpected scope outcome")
+    }
     let state = queued.snapshot()
     assert_msg(!state.upgrader && !state.writer && state.waiting == 0,
         "scope timeout must clean up a queued upgrade",

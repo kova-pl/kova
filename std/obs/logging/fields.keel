@@ -5,6 +5,7 @@ package std.obs.logging.fields
 import std.collections.{HashMap}
 import std.mem.{__alloc_state, __free_state}
 import std.obs.logging.types.{LogValue}
+import std.task.{TaskLogField, TaskLogFields}
 
 pub const INLINE_CAPACITY: i64 = 8
 
@@ -221,4 +222,52 @@ impl LogFields {
         }
         self.count = 0
     }
+}
+
+/// Returns a copy of the inherited fields. The caller owns any spill storage.
+pub fn scoped_log_fields() -> LogFields {
+    let snapshot = TaskLogFields.current()
+    defer snapshot.destroy()
+    let mut fields = LogFields.empty()
+    let mut index = 0
+    while index < snapshot.len() {
+        let field = snapshot.at(index)
+        let value = match field.kind {
+            1 => LogValue.Int(field.number),
+            2 => LogValue.Bool(field.number != 0),
+            _ => LogValue.Text(field.text),
+        }
+        assert(fields.set(field.key, value))
+        index += 1
+    }
+    return fields
+}
+
+fn snapshot_fields(fields: LogFields) -> TaskLogFields {
+    let snapshot = TaskLogFields.create(fields.len())
+    let mut index = 0
+    while let Some(entry) = fields.entry_at(index) {
+        let field = match entry.value {
+            LogValue.Text(text) => TaskLogField { key: entry.key, text: text, number: 0, kind: 0 },
+            LogValue.Int(value) => TaskLogField { key: entry.key, text: "", number: value, kind: 1 },
+            LogValue.Bool(value) => TaskLogField { key: entry.key, text: "", number: if value { 1 } else { 0 }, kind: 2 },
+        }
+        snapshot.set(index, field)
+        index += 1
+    }
+    return snapshot
+}
+
+/// Binds a typed snapshot that outlives the scope when inherited by a child.
+pub fn with_log_fields[R](fields: LogFields, body: fn() -> R) -> R {
+    if fields.len() == 0 { return body() }
+    let mut merged = scoped_log_fields()
+    let mut index = 0
+    while let Some(field) = fields.entry_at(index) {
+        assert(merged.set(field.key, field.value))
+        index += 1
+    }
+    let snapshot = snapshot_fields(merged)
+    merged.destroy()
+    return snapshot.bind[R](body)
 }

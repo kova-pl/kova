@@ -22,8 +22,10 @@ fn exercise() -> Result[void, RwLockErr] {
     let lock = RwLock[i64].create(7)
 
     {
-        using let first = try lock.read()
-        using let second = try lock.read()
+        let first = try lock.read()
+        defer first.destroy()
+        let second = try lock.read()
+        defer second.destroy()
         require("two readers share the value", first.get() == 7 && second.get() == 7)
         let shared = lock.snapshot()
         require("reader count", shared.readers == 2 && !shared.writer && !shared.upgrader)
@@ -36,7 +38,10 @@ fn exercise() -> Result[void, RwLockErr] {
             None => require("try_write fails beside readers", true),
         }
 
-        let Some(upgradable) = lock.try_upgradable_read() else { return Err(RwLockErr.Other) }
+        let upgradable = match lock.try_upgradable_read() {
+            Some(move guard) => { move guard },
+            None => { return Err(RwLockErr.Other) },
+        }
         require("upgrader coexists with readers", upgradable.get() == 7)
         match lock.try_upgradable_read() {
             Some(move extra) => {
@@ -51,7 +56,10 @@ fn exercise() -> Result[void, RwLockErr] {
         !lock.snapshot().upgrader && lock.snapshot().waiting == 0,
     )
 
-    let Some(writer) = lock.try_write() else { return Err(RwLockErr.Other) }
+    let writer = match lock.try_write() {
+        Some(move guard) => { move guard },
+        None => { return Err(RwLockErr.Other) },
+    }
     require("try_write succeeds alone", writer.get() == 7)
     writer.set(9)
     require("replace returns the previous value", writer.replace(11) == 9)
@@ -97,10 +105,11 @@ fn exercise() -> Result[void, RwLockErr] {
 
     {
         let granted = try lock.write()
-        using let automatic = move granted
+        let automatic = move granted
+        defer automatic.destroy()
         automatic.set(21)
     }
-    require("using releases a write guard", lock.snapshot().writer == false &&
+    require("defer releases a write guard", lock.snapshot().writer == false &&
         lock.snapshot().readers == 0,
     )
 

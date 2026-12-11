@@ -304,15 +304,17 @@ fn inspect_decl(in_file: String, row: String, evidence: InspectEvidence) -> Stri
         ",\"allocation_sites\":[" + hps_join_rows(allocations) + "]}"
 }
 
-struct InspectOptions { path: String, filter: String, profile: String, manifest: String, json: bool, help: bool, }
+struct InspectOptions { path: String, filter: String, profile: String, manifest: String, json: bool, slim: bool, help: bool, }
 
 fn inspect_options(args: Vec[String]) -> Result[InspectOptions, String] {
-    let mut opts = InspectOptions { path: "", filter: "", profile: "", manifest: "", json: false, help: false }
+    let mut opts = InspectOptions { path: "", filter: "", profile: "", manifest: "", json: false, slim: false, help: false }
+    let mut profile_option = ""
     let mut i = 1
     while i < args.len() {
         let arg = args.index_get(i); i += 1
         if arg == "--help" || arg == "-h" { opts.help = true; continue }
         if arg == "--json" { opts.json = true; continue }
+        if arg == "--slim" { opts.slim = true; continue }
         if arg == "--" { continue }
         if !starts_with(arg, "-") {
             if opts.path != "" { return Err("inspect ai-context accepts exactly one source file") }
@@ -326,34 +328,53 @@ fn inspect_options(args: Vec[String]) -> Result[InspectOptions, String] {
             next
         }
         if key == "--symbol" { opts.filter = value }
-        else if key == "--with-profile" { opts.profile = value }
-        else if key == "--obs-manifest" { opts.manifest = value }
+        else if key == "--with-profile" { opts.profile = value; profile_option = key }
+        else if key == "--obs-manifest" { opts.manifest = value; profile_option = key }
         else if key == "--format" && (value == "json" || value == "text") { opts.json = value == "json" }
         else { return Err("unknown ai-context option " + key) }
     }
+    if opts.slim && profile_option != "" { return Err("--slim cannot be used with " + profile_option) }
     if !opts.help && opts.path == "" { return Err("inspect ai-context requires a .kova or .keel source file") }
     if opts.manifest != "" && opts.profile == "" { return Err("--obs-manifest requires --with-profile <file>") }
     return Ok(opts)
 }
 
+fn inspect_matches(row: String, path: String, filter: String) -> bool {
+    let kind = driver_lint_text(row, "kind")
+    if kind == "param" || kind == "local" || kind == "field" || kind == "variant" { return false }
+    if driver_graph_path(path_dirname(path), driver_lint_text(row, "file")) != path { return false }
+    return filter == "" || driver_lint_text(row, "name") == filter || driver_lint_text(row, "qualified_name") == filter
+}
+
+fn inspect_slim(path: String, package: String, filter: String, declarations: Vec[String]) -> Result[i64, String] {
+    let symbols = Vec[String].new(); defer symbols.destroy()
+    for row in declarations {
+        if !inspect_matches(row, path, filter) { continue }
+        let entry = "{\"pkg\":" + bmeta_quote(package) + ",\"symbol\":" + inspect_json_string_field(row, "name") +
+            ",\"signature\":" + inspect_json_raw_field(row, "signature", "\"\"") +
+            ",\"ownership\":" + inspect_json_string_field(row, "ownership")
+        // Count the closing brace and the newline written by println.
+        symbols.push(entry + (if str_len(entry) + 2 > 512 { ",\"oversize\":true}" } else { "}" }))
+    }
+    if filter == "" {
+        println("[" + hps_join_rows(symbols) + "]")
+    } else {
+        let symbol = symbols.get(0) ?? { return Err("no declaration matches --symbol " + filter) }
+        if symbols.len() > 1 { return Err("ambiguous --symbol " + filter + "; use a qualified name") }
+        println(symbol)
+    }
+    return Ok(0)
+}
+
 fn host_inspect_context(args: Vec[String], analyze: fn(String, String) -> Result[String, String]) -> Result[i64, String] {
     let opts = try inspect_options(args)
     if opts.help {
-        println("usage: kova inspect ai-context <file.kova> [--symbol <name>] [--format=json] [--with-profile <file>]")
+        println("usage: kova inspect ai-context <file.kova> [--symbol <name>] [--format=json] [--slim | --with-profile <file> [--obs-manifest <file>]]")
         return Ok(0)
     }
     let path = canonical_file(opts.path)
     let source = try driver_tool_read(path)
     let snapshot = try analyze(path, driver_lint_analysis_source(source))
-    let files = Vec[String].new(); defer files.destroy(); files.push(path)
-    let lint_options = DriverLintOptions {
-        deny_warnings: false, ai_hints: true, strict_ai: false, show_acked: false, no_baseline: false,
-        baseline: "", ack: "", ack_all: false, reason: "", reason_set: false, update_baseline: false, fix: false,
-    }
-    let report = driver_lint_run_overlay(files, lint_options, analyze)
-    defer driver_lint_run_destroy(report)
-    let warnings = driver_lint_array(driver_lint_json(report, lint_options), "warnings")
-    defer warnings.destroy()
     let all_files = driver_lint_array(snapshot, "files")
     defer all_files.destroy()
     let mut package = ""; let mut imports = "[]"
@@ -364,6 +385,16 @@ fn host_inspect_context(args: Vec[String], analyze: fn(String, String) -> Result
         break
     }
     let declarations = driver_lint_array(snapshot, "symbols"); defer declarations.destroy()
+    if opts.slim { return inspect_slim(path, package, opts.filter, declarations) }
+    let files = Vec[String].new(); defer files.destroy(); files.push(path)
+    let lint_options = DriverLintOptions {
+        deny_warnings: false, ai_hints: true, strict_ai: false, show_acked: false, no_baseline: false,
+        baseline: "", ack: "", ack_all: false, reason: "", reason_set: false, update_baseline: false, fix: false,
+    }
+    let report = driver_lint_run_overlay(files, lint_options, analyze)
+    defer driver_lint_run_destroy(report)
+    let warnings = driver_lint_array(driver_lint_json(report, lint_options), "warnings")
+    defer warnings.destroy()
     let references = driver_lint_array(snapshot, "references"); defer references.destroy()
     let calls = driver_lint_array(snapshot, "call_graph"); defer calls.destroy()
     let contexts = driver_lint_array(snapshot, "context_uses"); defer contexts.destroy()
@@ -372,11 +403,7 @@ fn host_inspect_context(args: Vec[String], analyze: fn(String, String) -> Result
         calls: calls, contexts: contexts, effects: effects }
     let symbols = Vec[String].new(); defer symbols.destroy()
     for row in evidence.symbols {
-        let kind = driver_lint_text(row, "kind")
-        if kind == "param" || kind == "local" || kind == "field" || kind == "variant" { continue }
-        if driver_graph_path(path_dirname(path), driver_lint_text(row, "file")) != path { continue }
-        if opts.filter != "" && driver_lint_text(row, "name") != opts.filter &&
-            driver_lint_text(row, "qualified_name") != opts.filter { continue }
+        if !inspect_matches(row, path, opts.filter) { continue }
         symbols.push(inspect_decl(path, row, evidence))
     }
     let findings = Vec[String].new(); defer findings.destroy()

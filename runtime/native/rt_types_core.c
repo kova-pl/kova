@@ -370,14 +370,16 @@ KEEL_LEGACY_TEXT_ABI int64_t keel_str_byte_len(const char* s) {
 }
 
 KEEL_LEGACY_TEXT_ABI int64_t keel_str_byte_at(const char* s, int64_t idx) {
-    if (!s || idx < 0) return -1;
-    size_t n = strlen(s);
-    if ((size_t)idx >= n) return -1;
+    if (!s || idx < 0 || (uint64_t)idx >= SIZE_MAX) return -1;
+    /* The legacy C string ABI must stop at NUL. Inspect only the prefix
+     * needed to establish that idx is in bounds. */
+    if (memchr(s, '\0', (size_t)idx + 1)) return -1;
     return (int64_t)(uint8_t)s[idx];
 }
 
 KEEL_WASM_ABI int64_t keel_str_byte_at_known(const char* s, int64_t len, int64_t idx) {
-    if (!s || len < 0 || idx < 0 || idx >= len) return -1;
+    /* The caller borrows len initialized bytes. NUL is an ordinary byte. */
+    if (!s || idx < 0 || idx >= len || (uint64_t)len > SIZE_MAX) return -1;
     return (int64_t)(uint8_t)s[idx];
 }
 

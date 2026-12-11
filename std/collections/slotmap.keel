@@ -2,6 +2,8 @@
 
 package std.collections
 
+import std.internal.rt.{keel_resource_next_incarnation}
+
 pub struct SlotKey {
     pub index: i64,
     pub generation: u64,
@@ -412,39 +414,40 @@ impl[T] SlotMap[T] {
 }
 
 
-// Tag distinguishes maps that use different handle domains without occupying
-// storage in the handle. Use a distinct tag type for each domain.
+// The tag distinguishes handle domains at compile time. The state identity
+// distinguishes map incarnations within the same domain.
 pub struct Handle[Tag] {
     pub idx: u32,
     pub generation: u32,
+    instance: u64 = 0,
 }
 
 impl[Tag] Handle[Tag] {
     pub fn eq(self, other: Handle[Tag]) -> bool {
-        return self.idx == other.idx && self.generation == other.generation
+        return self.idx == other.idx && self.generation == other.generation && self.instance == other.instance
     }
 
     pub fn is_null(self) -> bool {
         return self.generation == 0
-    }
-
-    fn slot_key(self) -> SlotKey {
-        return SlotKey { index: builtin.to[i64](self.idx), generation: builtin.to[u64](self.generation) }
     }
 }
 
 // SlotMap[T] remains available for callers of the legacy SlotKey API.
 pub struct TaggedSlotMap[Tag, T] {
     slots: SlotMap[T],
+    instance: u64,
 }
 
 impl[Tag, T] TaggedSlotMap[Tag, T] {
     pub fn create() -> TaggedSlotMap[Tag, T] {
-        return TaggedSlotMap[Tag, T] { slots: SlotMap[T].create() }
+        return TaggedSlotMap[Tag, T].with_capacity(0)
     }
 
     pub fn with_capacity(cap: i64) -> TaggedSlotMap[Tag, T] {
-        return TaggedSlotMap[Tag, T] { slots: SlotMap[T].with_capacity(cap) }
+        return TaggedSlotMap[Tag, T] {
+            slots: SlotMap[T].with_capacity(cap),
+            instance: unsafe { keel_resource_next_incarnation() },
+        }
     }
 
     pub fn len(self) -> i64 { return self.slots.len() }
@@ -452,20 +455,27 @@ impl[Tag, T] TaggedSlotMap[Tag, T] {
     pub fn capacity(self) -> i64 { return self.slots.capacity() }
     pub fn reserve(self, additional: i64) -> Result[void, CollectionErrorKind] { return self.slots.reserve(additional) }
 
+    fn tagged_key(self, key: SlotKey) -> Handle[Tag] {
+        return Handle[Tag] {
+            idx: builtin.truncate[u32](key.index),
+            generation: builtin.truncate[u32](key.generation),
+            instance: self.instance,
+        }
+    }
+
     pub fn insert(self, value: T) -> Handle[Tag] {
-        let key = self.slots.insert(value)
-        return Handle[Tag] { idx: builtin.truncate[u32](key.index), generation: builtin.truncate[u32](key.generation) }
+        return self.tagged_key(self.slots.insert(value))
     }
 
     pub fn insert_reserved(self, value: T) -> Result[Handle[Tag], CapacityRejected[T]] {
         return match self.slots.insert_reserved(value) {
-            Ok(key) => Ok(Handle[Tag] { idx: builtin.truncate[u32](key.index), generation: builtin.truncate[u32](key.generation) }),
+            Ok(key) => Ok(self.tagged_key(key)),
             Err(rej) => Err(rej),
         }
     }
 
     fn scoped_key(self, key: Handle[Tag]) -> SlotKey {
-        if key.generation == 0 {
+        if key.generation == 0 || key.instance != self.instance {
             return SlotKey { index: -1, generation: 0 }
         }
         return self.slots.make_key(builtin.to[i64](key.idx), builtin.to[u64](key.generation))

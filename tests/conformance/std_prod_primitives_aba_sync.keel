@@ -2,27 +2,34 @@
 
 package std.sync
 
-import std.sync.byte_channel.{ByteBoundedChannel, ByteChanErr}
-import std.sync.permit_pool.{PermitErr, PermitPool}
+import std.sync.byte_channel.{ByteBoundedChannel, ByteChanErr, ByteReservation}
+import std.sync.permit_pool.{PermitErr, PermitLease, PermitPool}
 
 @test("KOV-1323 stale byte reservations fail at a reused owner address and sequence")
 fn test_stale_byte_reservation() {
     let old = ByteBoundedChannel[i64].create(10)
-    let mut stale = old.try_reserve_bytes(10) catch { assert(false); return }
-    let _ = old.release_reservation(stale) catch { assert(false); return }
+    let previous = old.try_reserve_bytes(10) catch { assert(false); return }
+    let incarnation = previous.owner_incarnation
+    let sequence = previous.issued_seq
+    let _ = old.release_reservation(previous) catch { assert(false); return }
     old.destroy()
 
     let fresh = ByteBoundedChannel[i64].create(10)
     defer fresh.destroy()
     let reservation = fresh.try_reserve_bytes(10) catch { assert(false); return }
-    assert_eq(stale.issued_seq, reservation.issued_seq)
-    assert(stale.owner_incarnation > 0 && stale.owner_incarnation < reservation.owner_incarnation)
-    stale.owner = reservation.owner
-    assert(match fresh.try_send_reserved(stale, 7) {
+    assert_eq(sequence, reservation.issued_seq)
+    assert(incarnation > 0 && incarnation < reservation.owner_incarnation)
+    let stale_send = ByteReservation {
+        bytes: 10, hold_reason: 0, issued_seq: sequence, owner: reservation.owner, owner_incarnation: incarnation,
+    }
+    assert(match fresh.try_send_reserved(stale_send, 7) {
         Err(ByteChanErr.InvalidReservation) => true,
         _ => false,
     })
-    assert(match fresh.release_reservation(stale) {
+    let stale_release = ByteReservation {
+        bytes: 10, hold_reason: 0, issued_seq: sequence, owner: reservation.owner, owner_incarnation: incarnation,
+    }
+    assert(match fresh.release_reservation(stale_release) {
         Err(ByteChanErr.InvalidReservation) => true,
         _ => false,
     })
@@ -34,19 +41,24 @@ fn test_stale_byte_reservation() {
 @test("KOV-1323 stale permit leases fail at a reused owner address and sequence")
 fn test_stale_permit_lease() {
     let old = PermitPool.create(52, 2)
-    let (_, old_acquired) = old.try_acquire(2, 0)
-    let mut stale = old_acquired catch { assert(false); return }
-    let (_, old_released) = old.release(stale, 0)
+    let (_, move old_acquired) = old.try_acquire(2, 0)
+    let previous = old_acquired catch { assert(false); return }
+    let incarnation = previous.owner_incarnation
+    let generation = previous.generation
+    let (_, old_released) = old.release(previous, 0)
     let _ = old_released catch { assert(false); return }
     old.destroy()
 
     let fresh = PermitPool.create(52, 2)
     defer fresh.destroy()
-    let (current, acquired) = fresh.try_acquire(2, 0)
+    let (current, move acquired) = fresh.try_acquire(2, 0)
     let lease = acquired catch { assert(false); return }
-    assert_eq(stale.generation, lease.generation)
-    assert(stale.owner_incarnation > 0 && stale.owner_incarnation < lease.owner_incarnation)
-    stale.owner = lease.owner
+    assert_eq(generation, lease.generation)
+    assert(incarnation > 0 && incarnation < lease.owner_incarnation)
+    let stale = PermitLease {
+        pool_id: 52, acquired_mono_ns: 0, permits: 2, owner: lease.owner,
+        owner_incarnation: incarnation, generation: generation,
+    }
     let (_, replayed) = current.release(stale, 0)
     assert(match replayed { Err(PermitErr.InvalidRelease) => true, _ => false })
     assert_eq(fresh.snapshot().available_permits, 0)

@@ -1,11 +1,15 @@
-//! Structured logging, monotonic spans, and local metric values.
+//! Structured logging, monotonic spans, and labeled metrics.
 
 package std.obs
 
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.internal.sync.{CoMutex}
 import std.fmt
-import std.json.{JsonBuilder, JsonCursor, JsonDecodeErr}
 import std.task
 import std.text
+import std.time.{unix_now_ms}
+import rt.obs.task_context.{current_task_envelope}
 
 import core.obs.log_export.{
     ExportLogRecord, ExportLogField, ExportLogText, LOG_EXPORT_CAPACITY, LOG_TEXT_CAPACITY,
@@ -95,52 +99,62 @@ impl LogFields {
     }
 }
 
+fn inherited_log_fields() -> LogFields {
+    let inherited = TaskLogFields.current()
+    defer inherited.destroy()
+    let mut fields = LogFields.empty()
+    let mut position = 0
+    while position < inherited.len() && fields.size < OBS_MAX_INLINE_FIELDS {
+        let field = inherited.at(position)
+        let value = match field.kind {
+            1 => LogValue.Int(field.number),
+            2 => LogValue.Bool(field.number != 0),
+            _ => LogValue.Text(field.text),
+        }
+        fields = fields.field(field.key, value)
+        position += 1
+    }
+    return fields
+}
+
 /// Binds an immutable snapshot of fields for all logs emitted in body and its children.
 pub fn with_log_fields[R](fields: LogFields, body: fn() -> R) -> R {
-    let mut snapshot = JsonBuilder.create()
-    defer snapshot.close()
-    snapshot.begin_object()
+    if fields.size == 0 { return body() }
+    let mut merged = fields
+    let inherited = inherited_log_fields()
     let mut index = 0
-    while index < fields.size {
-        let field = fields.entries[index]
-        match field.value {
-            LogValue.Text(text) => snapshot.field_str(field.key, text),
-            LogValue.Int(value) => snapshot.field_i64(field.key, value),
-            LogValue.Bool(value) => snapshot.field_bool(field.key, value),
-        };
+    while index < inherited.size && merged.size < OBS_MAX_INLINE_FIELDS {
+        let field = inherited.entries[index]
+        let mut existing = 0
+        while existing < merged.size && merged.entries[existing].key != field.key { existing += 1 }
+        if existing == merged.size { merged = merged.field(field.key, field.value) }
         index += 1
     }
-    snapshot.end_object()
-    let encoded = snapshot.finish()
-    return __with_log_fields[R](encoded, body)
-}
-
-fn decode_scoped_log_fields(encoded: String) -> Result[LogFields, JsonDecodeErr] {
-    let cursor = JsonCursor.create(encoded)
-    try cursor.expect_object_start()
-    let mut fields = LogFields.empty()
-    while let Some(key) = try cursor.next_object_key() {
-        let value = match cursor.peek_byte() {
-            34 => LogValue.Text(try cursor.read_string()),
-            116 => LogValue.Bool(try cursor.read_bool()),
-            102 => LogValue.Bool(try cursor.read_bool()),
-            _ => LogValue.Int(try cursor.read_i64()),
+    let snapshot = TaskLogFields.create(merged.size)
+    index = 0
+    while index < merged.size {
+        let field = merged.entries[index]
+        let row = match field.value {
+            LogValue.Text(text) => TaskLogField { key: field.key, text: text, number: 0, kind: 0 },
+            LogValue.Int(value) => TaskLogField { key: field.key, text: "", number: value, kind: 1 },
+            LogValue.Bool(value) => TaskLogField { key: field.key, text: "", number: if value { 1 } else { 0 }, kind: 2 },
         }
-        fields = fields.field(key, value)
+        snapshot.set(index, row)
+        index += 1
     }
-    return Ok(fields)
+    return snapshot.bind[R](body)
 }
 
-fn scoped_log_fields(mut explicit: LogFields) -> LogFields {
+fn scoped_log_fields(mut explicit: LogFields, include_trace: bool, include_span: bool) -> LogFields {
     let mut fields = LogFields.empty()
-    if let Some(trace) = trace_id().get() { fields = fields.str("trace_id", trace) }
-    if let Some(span) = span_id().get() { fields = fields.str("span_id", span) }
-    if let Some(encoded) = __log_fields() {
-        match decode_scoped_log_fields(encoded) {
-            Ok(extra) => { fields = fields.merge(extra) },
-            Err(_) => {},
-        };
+    if include_trace {
+        if let Some(trace) = trace_id().get() { fields = fields.str("trace_id", trace) }
     }
+    if include_span {
+        if let Some(span) = span_id().get() { fields = fields.str("span_id", span) }
+    }
+    if let Some(request) = request_id().get() { fields = fields.str("request_id", request) }
+    fields = fields.merge(inherited_log_fields())
     let mut index = 0
     while index < fields.size && explicit.size < OBS_MAX_INLINE_FIELDS {
         let field = fields.entries[index]
@@ -212,7 +226,10 @@ fn write_json_value(buffer: i64, value: LogValue) -> void {
 
 fn copy_export_text(text: String) -> ExportLogText {
     let length = byte_len(text)
-    let count = if length < LOG_TEXT_CAPACITY { length } else { LOG_TEXT_CAPACITY }
+    let mut count = if length < LOG_TEXT_CAPACITY { length } else { LOG_TEXT_CAPACITY }
+    if count < length {
+        while count > 0 && (byte_at(text, count) & 192) == 128 { count -= 1 }
+    }
     let mut copied = empty_export_text()
     copied.len = builtin.lossy_to[u32](count)
     copied.truncated = if count < length { 1 } else { 0 }
@@ -248,6 +265,14 @@ pub fn poll_log() -> Option[ExportLogRecord] { return export_log_poll() }
 
 pub fn dropped_logs() -> u64 { return export_log_dropped() }
 
+@inline(.never)
+fn log_anchor_context() -> i64 {
+    let envelope = current_task_envelope()
+    let trace = if envelope.trace_id_hi != 0 || envelope.trace_id_lo != 0 { 1 } else { 0 }
+    let span = if envelope.span_id != 0 { 2 } else { 0 }
+    return trace | span
+}
+
 pub struct Logger {
     minimum: LogLevel,
     base_fields: LogFields,
@@ -280,7 +305,7 @@ impl Logger {
         if !self.enabled(level) {
             return ""
         }
-        let merged_fields = scoped_log_fields(self.base_fields.merge(fields))
+        let merged_fields = scoped_log_fields(self.base_fields.merge(fields), true, true)
         let buffer = unsafe { keel_buf_new() }
         defer { unsafe { keel_buf_free(buffer) } }
         unsafe { keel_buf_push_str(buffer, "{\"level\":") }
@@ -319,7 +344,9 @@ impl Logger {
 
     pub fn emit_at(self, level: LogLevel, site_id: u32, msg: String, fields: LogFields) -> void {
         if !self.enabled(level) { return }
-        let merged = scoped_log_fields(self.base_fields.merge(fields))
+        // Native anchors already carry numeric correlation without consuming field slots.
+        let anchor = log_anchor_context()
+        let merged = scoped_log_fields(self.base_fields.merge(fields), (anchor & 1) == 0, (anchor & 2) == 0)
         let mut record = empty_export_record(builtin.lossy_to[u32](level_rank(level)), site_id)
         record.message = copy_export_text(msg)
         record.field_count = builtin.lossy_to[u32](merged.size)
@@ -406,8 +433,14 @@ impl Span {
 pub enum ObsErr {
     InvalidMetricName,
     InvalidBuckets,
+    InvalidLabels,
+    InvalidHelp,
+    ConflictingMetric,
+    ExportFailed,
     NegativeValue,
     Overflow,
+    InvalidSeriesLimit,
+    SeriesLimitExceeded,
 }
 
 fn ascii_letter(byte: i64) -> bool {
@@ -448,10 +481,11 @@ fn metric_sample(name: String, value: i64) -> String {
     return name + " " + fmt_i64(value) + "\n"
 }
 
-// Updates return new, independently usable metric values.
+// Standalone constructors retain the value API. Registry handles share their series.
 pub struct Counter {
     name: String,
     total: i64,
+    series: Option[MetricSeries],
 }
 
 impl Counter {
@@ -460,10 +494,14 @@ impl Counter {
         if !valid_metric_name(base) {
             return Err(ObsErr.InvalidMetricName)
         }
-        return Ok(Counter { name: base, total: 0 })
+        return Ok(Counter { name: base, total: 0, series: None })
     }
 
     pub fn add(mut self, delta: i64) -> Result[Counter, ObsErr] {
+        if let Some(series) = self.series {
+            try series.add(delta, true)
+            return Ok(self)
+        }
         self.total = try checked_metric_add(self.total, delta)
         return Ok(self)
     }
@@ -473,14 +511,17 @@ impl Counter {
     }
 
     pub fn value(self) -> i64 {
+        if let Some(series) = self.series { return series.read(0) }
         return self.total
     }
 
     pub fn render_openmetrics(self) -> String {
+        if let Some(series) = self.series { return series.render_text(true) + "# EOF\n" }
         return metric_type(self.name, "counter") + metric_sample(self.name + "_total", self.total) + "# EOF\n"
     }
 
     pub fn render_prometheus(self) -> String {
+        if let Some(series) = self.series { return series.render_text(false) }
         let name = self.name + "_total"
         return metric_type(name, "counter") + metric_sample(name, self.total)
     }
@@ -489,6 +530,7 @@ impl Counter {
 pub struct Gauge {
     name: String,
     current: i64,
+    series: Option[MetricSeries],
 }
 
 impl Gauge {
@@ -496,15 +538,29 @@ impl Gauge {
         if !valid_metric_name(name) {
             return Err(ObsErr.InvalidMetricName)
         }
-        return Ok(Gauge { name: name, current: 0 })
+        return Ok(Gauge { name: name, current: 0, series: None })
     }
 
     pub fn set(mut self, value: i64) -> Gauge {
+        if let Some(series) = self.series {
+            series.set(value)
+            return self
+        }
         self.current = value
         return self
     }
 
+    pub fn add(mut self, delta: i64) -> Result[Gauge, ObsErr] {
+        if let Some(series) = self.series {
+            try series.add(delta, false)
+            return Ok(self)
+        }
+        self.current = try checked_signed_add(self.current, delta)
+        return Ok(self)
+    }
+
     pub fn value(self) -> i64 {
+        if let Some(series) = self.series { return series.read(0) }
         return self.current
     }
 
@@ -513,6 +569,7 @@ impl Gauge {
     }
 
     pub fn render_prometheus(self) -> String {
+        if let Some(series) = self.series { return series.render_text(false) }
         return metric_type(self.name, "gauge") + metric_sample(self.name, self.current)
     }
 }
@@ -547,6 +604,7 @@ pub struct Histogram {
     fourth: HistBucket,
     total_sum: i64,
     total_count: i64,
+    series: Option[MetricSeries],
 }
 
 impl Histogram {
@@ -565,11 +623,15 @@ impl Histogram {
         }
         return Ok(Histogram {
             name: name, first: HistBucket.create(first), second: HistBucket.create(second),
-            third: HistBucket.create(third), fourth: HistBucket.create(fourth), total_sum: 0, total_count: 0,
+            third: HistBucket.create(third), fourth: HistBucket.create(fourth), total_sum: 0, total_count: 0, series: None,
         })
     }
 
     pub fn observe(mut self, value: i64) -> Result[Histogram, ObsErr] {
+        if let Some(series) = self.series {
+            try series.observe(value)
+            return Ok(self)
+        }
         self.total_sum = try checked_metric_add(self.total_sum, value)
         self.total_count = try checked_metric_add(self.total_count, 1)
         self.first = self.first.observe(value)
@@ -580,10 +642,12 @@ impl Histogram {
     }
 
     pub fn count(self) -> i64 {
+        if let Some(series) = self.series { return series.read(0) }
         return self.total_count
     }
 
     pub fn sum(self) -> i64 {
+        if let Some(series) = self.series { return series.read(1) }
         return self.total_sum
     }
 
@@ -592,6 +656,7 @@ impl Histogram {
     }
 
     pub fn render_prometheus(self) -> String {
+        if let Some(series) = self.series { return series.render_text(false) }
         let bucket = self.name + "_bucket"
         return metric_type(self.name, "histogram") +
             self.first.render(bucket) + self.second.render(bucket) +
@@ -600,6 +665,665 @@ impl Histogram {
             metric_sample(self.name + "_sum", self.total_sum) +
             metric_sample(self.name + "_count", self.total_count)
     }
+}
+
+pub enum MetricKind {
+    Counter,
+    Gauge,
+    Histogram,
+}
+
+pub struct MetricLabel {
+    pub key: String,
+    pub value: String,
+}
+
+impl MetricLabel {
+    pub fn create(key: String, value: String) -> MetricLabel {
+        return MetricLabel { key: key, value: value }
+    }
+}
+
+// Registry metadata owns its byte strings and arrays independently of the
+// memory scope of the task that registered them.
+struct MetricDescriptor {
+    name: Bytes,
+    help: Bytes,
+    kind: MetricKind,
+    keys: Vec[Bytes],
+    bounds: Vec[i64],
+}
+
+struct MetricSeries {
+    descriptor: MetricDescriptor,
+    labels: Vec[Bytes],
+    gate: CoMutex,
+    // Scalar value or histogram count, followed by sum and disjoint buckets.
+    values: Vec[i64],
+    start_time_unix_nano: u64,
+}
+
+struct MetricFamily {
+    descriptor: MetricDescriptor,
+    series: Vec[MetricSeries],
+}
+
+fn metric_vector[T](capacity: i64) -> Vec[T] {
+    let Some(values) = Vec[T].try_owned_with_capacity(capacity) else {
+        assert_msg(false, "cannot allocate metrics storage")
+        return Vec[T].new()
+    }
+    return values
+}
+
+fn metric_text(text: String) -> Bytes {
+    let Ok(owned) = Bytes.owned_from_str(text) else {
+        assert_msg(false, "cannot allocate metric metadata")
+        return metric_text("")
+    }
+    return owned
+}
+
+fn metric_string(bytes: Bytes) -> String {
+    return bytes.to_str() catch {
+        assert_msg(false, "cannot read metric metadata")
+        ""
+    }
+}
+
+fn valid_metric_text(text: String) -> bool {
+    if !is_valid_utf8(text) { return false }
+    let mut i = 0
+    while i < byte_len(text) {
+        if byte_at(text, i) == 0 { return false }
+        i += 1
+    }
+    return true
+}
+
+fn valid_label_key(key: String) -> bool {
+    let first = byte_at(key, 0)
+    return !starts_with(key, "__") &&
+        (ascii_letter(first) || first == 95) && valid_metric_name("a" + key)
+}
+
+fn label_less(left: MetricLabel, right: MetricLabel) -> bool {
+    let left_size = byte_len(left.key)
+    let right_size = byte_len(right.key)
+    let mut i = 0
+    while i < left_size && i < right_size {
+        let a = byte_at(left.key, i)
+        let b = byte_at(right.key, i)
+        if a != b { return a < b }
+        i += 1
+    }
+    return left_size < right_size
+}
+
+fn metric_unix_nano() -> u64 {
+    return builtin.lossy_to[u64](unix_now_ms()) * 1000000
+}
+
+fn checked_signed_add(value: i64, delta: i64) -> Result[i64, ObsErr] {
+    let Some(next) = value.checked_add(delta) else { return Err(ObsErr.Overflow) }
+    return Ok(next)
+}
+
+fn equal_metric_text(stored: Bytes, candidate: String) -> bool {
+    let length = stored.len()
+    if length != byte_len(candidate) { return false }
+    let mut i = 0
+    while i < length {
+        if stored.at(i) != Some(builtin.lossy_to[u8](byte_at(candidate, i))) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn valid_metric_bounds(bounds: Vec[i64]) -> bool {
+    let mut i = 1
+    while i < bounds.len() {
+        if bounds.index_get(i) <= bounds.index_get(i - 1) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn histogram_sample_name(name: String, other: String) -> bool {
+    return other == name + "_count" || other == name + "_sum" || other == name + "_bucket"
+}
+
+fn same_metric_definition(descriptor: MetricDescriptor, help: String, kind: MetricKind,
+    labels: Vec[MetricLabel], bounds: Vec[i64]) -> bool {
+    if descriptor.kind != kind || !equal_metric_text(descriptor.help, help) ||
+        descriptor.keys.len() != labels.len() || descriptor.bounds.len() != bounds.len() {
+        return false
+    }
+    let mut i = 0
+    while i < labels.len() {
+        if !equal_metric_text(descriptor.keys.index_get(i), labels.index_get(i).key) { return false }
+        i += 1
+    }
+    i = 0
+    while i < bounds.len() {
+        if descriptor.bounds.index_get(i) != bounds.index_get(i) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn copy_metric_bounds(bounds: Vec[i64]) -> Vec[i64] {
+    let result = metric_vector[i64](bounds.len())
+    let mut i = 0
+    while i < bounds.len() {
+        result.push(bounds.index_get(i))
+        i += 1
+    }
+    return result
+}
+
+fn metric_descriptor(name: String, help: String, kind: MetricKind,
+    labels: Vec[MetricLabel], bounds: Vec[i64]) -> MetricDescriptor {
+    let keys = metric_vector[Bytes](labels.len())
+    let mut i = 0
+    while i < labels.len() {
+        keys.push(metric_text(labels.index_get(i).key))
+        i += 1
+    }
+    return MetricDescriptor {
+        name: metric_text(name), help: metric_text(help), kind: kind,
+        keys: keys, bounds: copy_metric_bounds(bounds),
+    }
+}
+
+impl MetricSeries {
+    fn create(descriptor: MetricDescriptor, labels: Vec[MetricLabel]) -> MetricSeries {
+        let owned = metric_vector[Bytes](labels.len())
+        let mut i = 0
+        while i < labels.len() {
+            owned.push(metric_text(labels.index_get(i).value))
+            i += 1
+        }
+        let slots = if descriptor.kind == MetricKind.Histogram { descriptor.bounds.len() + 3 } else { 1 }
+        let values = metric_vector[i64](slots)
+        i = 0
+        while i < slots {
+            values.push(0)
+            i += 1
+        }
+        return MetricSeries {
+            descriptor: descriptor, labels: owned, gate: CoMutex.create(), values: values,
+            start_time_unix_nano: if descriptor.kind == MetricKind.Gauge { 0 } else { metric_unix_nano() },
+        }
+    }
+
+    fn matches(self, labels: Vec[MetricLabel]) -> bool {
+        let mut i = 0
+        while i < labels.len() {
+            if !equal_metric_text(self.labels.index_get(i), labels.index_get(i).value) { return false }
+            i += 1
+        }
+        return true
+    }
+
+    fn read(self, index: i64) -> i64 {
+        self.gate.lock()
+        defer self.gate.unlock()
+        return self.values.index_get(index)
+    }
+
+    fn add(self, delta: i64, monotonic: bool) -> Result[void, ObsErr] {
+        if monotonic && delta < 0 { return Err(ObsErr.NegativeValue) }
+        self.gate.lock()
+        defer self.gate.unlock()
+        let next = try checked_signed_add(self.values.index_get(0), delta)
+        let _ = self.values.set(0, next)
+        return Ok(void)
+    }
+
+    fn set(self, value: i64) -> void {
+        self.gate.lock()
+        defer self.gate.unlock()
+        let _ = self.values.set(0, value)
+    }
+
+    fn observe(self, value: i64) -> Result[void, ObsErr] {
+        let bounds = self.descriptor.bounds
+        let mut bucket = 0
+        while bucket < bounds.len() && value > bounds.index_get(bucket) { bucket += 1 }
+        self.gate.lock()
+        defer self.gate.unlock()
+        let count = try checked_signed_add(self.values.index_get(0), 1)
+        let sum = try checked_signed_add(self.values.index_get(1), value)
+        let _ = self.values.set(0, count)
+        let _ = self.values.set(1, sum)
+        // The chosen bucket cannot overflow before the total count.
+        let _ = self.values.set(bucket + 2, self.values.index_get(bucket + 2) + 1)
+        return Ok(void)
+    }
+
+    fn copy_values(self) -> Vec[i64] {
+        self.gate.lock()
+        defer self.gate.unlock()
+        return copy_metric_bounds(self.values)
+    }
+
+    fn snapshot(self) -> OtlpMetricPoint {
+        let labels = metric_vector[MetricLabel](self.labels.len())
+        let mut i = 0
+        while i < self.labels.len() {
+            labels.push(MetricLabel.create(
+                metric_string(self.descriptor.keys.index_get(i)), metric_string(self.labels.index_get(i))))
+            i += 1
+        }
+        let values = self.copy_values()
+        defer values.destroy()
+        let data = if self.descriptor.kind == MetricKind.Histogram {
+            let counts = metric_vector[i64](values.len() - 2)
+            i = 2
+            while i < values.len() {
+                counts.push(values.index_get(i))
+                i += 1
+            }
+            OtlpPointData.Histogram(OtlpHistogramPoint {
+                bounds: copy_metric_bounds(self.descriptor.bounds), bucket_counts: counts,
+                count: values.index_get(0), sum: values.index_get(1),
+            })
+        } else {
+            OtlpPointData.Number(values.index_get(0))
+        }
+        return OtlpMetricPoint {
+            labels: labels, data: data, start_time_unix_nano: self.start_time_unix_nano,
+        }
+    }
+
+    fn render_text(self, openmetrics: bool) -> String {
+        let point = self.snapshot()
+        defer point.destroy()
+        let sample = metric_string(self.descriptor.name)
+        let family = if openmetrics && self.descriptor.kind == MetricKind.Counter {
+            byte_slice(sample, 0, byte_len(sample) - 6)
+        } else { sample }
+        return prometheus_header(family, metric_string(self.descriptor.help), self.descriptor.kind) +
+            prometheus_point(sample, point)
+    }
+
+    fn destroy(self) -> void {
+        let labels = self.labels
+        let values = self.values
+        let gate = self.gate
+        destroy_metric_texts(labels)
+        values.destroy()
+        gate.destroy()
+    }
+}
+
+fn destroy_metric_texts(texts: Vec[Bytes]) -> void {
+    let mut i = 0
+    while i < texts.len() {
+        let value = texts.index_get(i)
+        value.destroy()
+        i += 1
+    }
+    texts.destroy()
+}
+
+fn destroy_metric_descriptor(descriptor: MetricDescriptor) -> void {
+    let name = descriptor.name
+    let help = descriptor.help
+    let keys = descriptor.keys
+    let bounds = descriptor.bounds
+    name.destroy()
+    help.destroy()
+    destroy_metric_texts(keys)
+    bounds.destroy()
+}
+
+/// Owns metric families and their series. Copies of registration handles
+/// share a series. Destroy the registry once after all callers finish.
+pub struct MetricsRegistry {
+    gate: CoMutex,
+    families: Vec[MetricFamily],
+    max_series_per_family: i64,
+}
+
+const DEFAULT_MAX_SERIES_PER_FAMILY: i64 = 1024
+
+impl MetricsRegistry {
+    /// Create a registry with at most 1024 series per family.
+    pub fn create() -> MetricsRegistry {
+        return MetricsRegistry.allocate(DEFAULT_MAX_SERIES_PER_FAMILY)
+    }
+
+    pub fn create_with_series_limit(max_series_per_family: i64) -> Result[MetricsRegistry, ObsErr] {
+        if max_series_per_family <= 0 { return Err(ObsErr.InvalidSeriesLimit) }
+        return Ok(MetricsRegistry.allocate(max_series_per_family))
+    }
+
+    fn allocate(max_series_per_family: i64) -> MetricsRegistry {
+        return MetricsRegistry {
+            gate: CoMutex.create(), families: metric_vector[MetricFamily](0),
+            max_series_per_family: max_series_per_family,
+        }
+    }
+
+    fn register(self, name: String, help: String, kind: MetricKind,
+        labels: Vec[MetricLabel], bounds: Vec[i64]) -> Result[MetricSeries, ObsErr] {
+        let base = if kind == MetricKind.Counter && ends_with(name, "_total") {
+            byte_slice(name, 0, byte_len(name) - 6)
+        } else { name }
+        if !valid_metric_name(base) { return Err(ObsErr.InvalidMetricName) }
+        if !valid_metric_text(help) { return Err(ObsErr.InvalidHelp) }
+        if !valid_metric_bounds(bounds) { return Err(ObsErr.InvalidBuckets) }
+
+        let canonical = labels.clone()
+        defer canonical.destroy()
+        canonical.sort_by(label_less)
+        let mut i = 0
+        while i < canonical.len() {
+            let label = canonical.index_get(i)
+            if !valid_label_key(label.key) || !valid_metric_text(label.value) ||
+                (kind == MetricKind.Histogram && label.key == "le") ||
+                (i > 0 && canonical.index_get(i - 1).key == label.key) {
+                return Err(ObsErr.InvalidLabels)
+            }
+            i += 1
+        }
+        let sample = if kind == MetricKind.Counter { base + "_total" } else { base }
+        return self.publish(sample, help, kind, canonical, bounds)
+    }
+
+    fn publish(self, name: String, help: String, kind: MetricKind, labels: Vec[MetricLabel],
+        bounds: Vec[i64]) -> Result[MetricSeries, ObsErr] {
+        self.gate.lock()
+        defer self.gate.unlock()
+        let mut i = 0
+        while i < self.families.len() {
+            let family = self.families.index_get(i)
+            let descriptor = family.descriptor
+            if equal_metric_text(descriptor.name, name) {
+                if !same_metric_definition(descriptor, help, kind, labels, bounds) {
+                    return Err(ObsErr.ConflictingMetric)
+                }
+                let mut j = 0
+                while j < family.series.len() {
+                    let series = family.series.index_get(j)
+                    if series.matches(labels) { return Ok(series) }
+                    j += 1
+                }
+                if family.series.len() >= self.max_series_per_family {
+                    return Err(ObsErr.SeriesLimitExceeded)
+                }
+                let added = MetricSeries.create(descriptor, labels)
+                family.series.push(added)
+                return Ok(added)
+            }
+            let previous = metric_string(descriptor.name)
+            if (kind == MetricKind.Histogram && histogram_sample_name(name, previous)) ||
+                (descriptor.kind == MetricKind.Histogram && histogram_sample_name(previous, name)) {
+                return Err(ObsErr.ConflictingMetric)
+            }
+            i += 1
+        }
+        let descriptor = metric_descriptor(name, help, kind, labels, bounds)
+        let series = MetricSeries.create(descriptor, labels)
+        let entries = metric_vector[MetricSeries](1)
+        entries.push(series)
+        self.families.push(MetricFamily { descriptor: descriptor, series: entries })
+        return Ok(series)
+    }
+
+    pub fn counter(self, name: String, help: String, labels: Vec[MetricLabel]) -> Result[Counter, ObsErr] {
+        let bounds = Vec[i64].new()
+        defer bounds.destroy()
+        let series = try self.register(name, help, MetricKind.Counter, labels, bounds)
+        return Ok(Counter { name: "", total: 0, series: Some(series) })
+    }
+
+    pub fn gauge(self, name: String, help: String, labels: Vec[MetricLabel]) -> Result[Gauge, ObsErr] {
+        let bounds = Vec[i64].new()
+        defer bounds.destroy()
+        let series = try self.register(name, help, MetricKind.Gauge, labels, bounds)
+        return Ok(Gauge { name: "", current: 0, series: Some(series) })
+    }
+
+    pub fn histogram(self, name: String, help: String, labels: Vec[MetricLabel],
+        bounds: Vec[i64]) -> Result[Histogram, ObsErr] {
+        let series = try self.register(name, help, MetricKind.Histogram, labels, bounds)
+        let empty = HistBucket.create(0)
+        return Ok(Histogram {
+            name: "", first: empty, second: empty, third: empty, fourth: empty,
+            total_sum: 0, total_count: 0, series: Some(series),
+        })
+    }
+
+    // Capture membership before acquiring any series gate. Definitions and
+    // series identities remain valid until the registry owner destroys them.
+    fn snapshot_sources(self) -> Vec[MetricFamily] {
+        self.gate.lock()
+        defer self.gate.unlock()
+        let result = metric_vector[MetricFamily](self.families.len())
+        let mut i = 0
+        while i < self.families.len() {
+            let family = self.families.index_get(i)
+            result.push(MetricFamily { descriptor: family.descriptor, series: family.series.clone() })
+            i += 1
+        }
+        return result
+    }
+
+    pub fn snapshot(self) -> OtlpMetrics {
+        let sources = self.snapshot_sources()
+        defer sources.destroy()
+        let metrics = metric_vector[OtlpMetric](sources.len())
+        let mut i = 0
+        while i < sources.len() {
+            let family = sources.index_get(i)
+            let series = family.series
+            let points = metric_vector[OtlpMetricPoint](series.len())
+            let mut j = 0
+            while j < series.len() {
+                points.push(series.index_get(j).snapshot())
+                j += 1
+            }
+            series.destroy()
+            metrics.push(OtlpMetric {
+                name: metric_string(family.descriptor.name), description: metric_string(family.descriptor.help),
+                kind: family.descriptor.kind, points: points,
+            })
+            i += 1
+        }
+        return OtlpMetrics { metrics: metrics, time_unix_nano: metric_unix_nano() }
+    }
+
+    pub fn render_prometheus(self) -> String {
+        let snapshot = self.snapshot()
+        defer snapshot.destroy()
+        return snapshot.render_prometheus()
+    }
+
+    pub fn export_otlp(self, exporter: dyn OtlpMetricsExporter) -> Result[void, ObsErr] {
+        let snapshot = self.snapshot()
+        defer snapshot.destroy()
+        return exporter.export(snapshot)
+    }
+
+    pub fn destroy(self) -> void {
+        let families = self.families
+        let gate = self.gate
+        let mut i = 0
+        while i < families.len() {
+            let family = families.index_get(i)
+            let series = family.series
+            let mut j = 0
+            while j < series.len() {
+                series.index_get(j).destroy()
+                j += 1
+            }
+            series.destroy()
+            destroy_metric_descriptor(family.descriptor)
+            i += 1
+        }
+        families.destroy()
+        gate.destroy()
+    }
+}
+
+/// Disjoint bucket counts include the final overflow bucket.
+pub struct OtlpHistogramPoint {
+    pub bounds: Vec[i64],
+    pub bucket_counts: Vec[i64],
+    pub count: i64,
+    pub sum: i64,
+}
+
+pub enum OtlpPointData {
+    Number(i64),
+    Histogram(OtlpHistogramPoint),
+}
+
+pub struct OtlpMetricPoint {
+    pub labels: Vec[MetricLabel],
+    pub data: OtlpPointData,
+    pub start_time_unix_nano: u64,
+}
+
+impl OtlpMetricPoint {
+    fn destroy(self) -> void {
+        let labels = self.labels
+        match self.data {
+            OtlpPointData.Histogram(hist) => {
+                let bounds = hist.bounds
+                let counts = hist.bucket_counts
+                bounds.destroy()
+                counts.destroy()
+            },
+            _ => {},
+        };
+        labels.destroy()
+    }
+}
+
+pub struct OtlpMetric {
+    pub name: String,
+    pub description: String,
+    pub kind: MetricKind,
+    pub points: Vec[OtlpMetricPoint],
+}
+
+/// A cumulative snapshot independent of the registry. The caller of
+/// snapshot owns it and destroys it after exporting or retrying.
+pub struct OtlpMetrics {
+    pub metrics: Vec[OtlpMetric],
+    pub time_unix_nano: u64,
+}
+
+pub trait OtlpMetricsExporter {
+    // Borrowed for this call. The exporter supplies its resource, scope and transport.
+    fn export(self, payload: OtlpMetrics) -> Result[void, ObsErr]
+}
+
+impl OtlpMetrics {
+    pub fn render_prometheus(self) -> String {
+        let buffer = unsafe { keel_buf_new() }
+        defer { unsafe { keel_buf_free(buffer) } }
+        let mut i = 0
+        while i < self.metrics.len() {
+            let metric = self.metrics.index_get(i)
+            unsafe { keel_buf_push_str(buffer, prometheus_header(metric.name, metric.description, metric.kind)) }
+            let mut j = 0
+            while j < metric.points.len() {
+                unsafe { keel_buf_push_str(buffer, prometheus_point(metric.name, metric.points.index_get(j))) }
+                j += 1
+            }
+            i += 1
+        }
+        return unsafe { keel_buf_as_str(buffer) } + ""
+    }
+
+    pub fn destroy(self) -> void {
+        let metrics = self.metrics
+        let mut i = 0
+        while i < metrics.len() {
+            let points = metrics.index_get(i).points
+            let mut j = 0
+            while j < points.len() {
+                points.index_get(j).destroy()
+                j += 1
+            }
+            points.destroy()
+            i += 1
+        }
+        metrics.destroy()
+    }
+}
+
+fn prometheus_escape(text: String, quoted: bool) -> String {
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    let mut i = 0
+    while i < byte_len(text) {
+        let ch = byte_at(text, i)
+        if ch == 92 || (quoted && ch == 34) {
+            unsafe { keel_buf_push_byte(buffer, 92) }
+            unsafe { keel_buf_push_byte(buffer, ch) }
+        } else if ch == 10 {
+            unsafe { keel_buf_push_str(buffer, "\\n") }
+        } else {
+            unsafe { keel_buf_push_byte(buffer, ch) }
+        }
+        i += 1
+    }
+    return unsafe { keel_buf_as_str(buffer) } + ""
+}
+
+fn prometheus_header(name: String, help: String, kind: MetricKind) -> String {
+    let type_name = match kind {
+        MetricKind.Counter => "counter",
+        MetricKind.Gauge => "gauge",
+        MetricKind.Histogram => "histogram",
+    }
+    return "# HELP " + name + " " + prometheus_escape(help, false) + "\n" + metric_type(name, type_name)
+}
+
+fn prometheus_labels(labels: Vec[MetricLabel]) -> String {
+    let mut result = ""
+    let mut i = 0
+    while i < labels.len() {
+        let label = labels.index_get(i)
+        if i > 0 { result = result + "," }
+        result = result + label.key + "=\"" + prometheus_escape(label.value, true) + "\""
+        i += 1
+    }
+    return result
+}
+
+fn wrapped_labels(labels: String) -> String {
+    return if labels == "" { "" } else { "{" + labels + "}" }
+}
+
+fn prometheus_point(name: String, point: OtlpMetricPoint) -> String {
+    let labels = prometheus_labels(point.labels)
+    return match point.data {
+        OtlpPointData.Number(value) => metric_sample(name + wrapped_labels(labels), value),
+        OtlpPointData.Histogram(hist) => prometheus_histogram(name, labels, hist),
+    }
+}
+
+fn prometheus_histogram(name: String, labels: String, hist: OtlpHistogramPoint) -> String {
+    let bucket = name + "_bucket"
+    let prefix = if labels == "" { "" } else { labels + "," }
+    let mut result = ""
+    let mut cumulative = 0
+    let mut i = 0
+    while i < hist.bounds.len() {
+        cumulative += hist.bucket_counts.index_get(i)
+        result = result + metric_sample(bucket + "{" + prefix + "le=\"" + fmt_i64(hist.bounds.index_get(i)) + "\"}", cumulative)
+        i += 1
+    }
+    let wrapped = wrapped_labels(labels)
+    return result + metric_sample(bucket + "{" + prefix + "le=\"+Inf\"}", hist.count) +
+        metric_sample(name + "_sum" + wrapped, hist.sum) + metric_sample(name + "_count" + wrapped, hist.count)
 }
 
 pub const OBS_OVERFLOW_LABEL: String = "__overflow__"

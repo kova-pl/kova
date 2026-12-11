@@ -1,0 +1,59 @@
+package comutex_postmortem
+
+import std.sync.{Channel, CoMutex}
+import std.task.{TaskMgr, TaskScope, with_cancel_shield}
+
+extern "C" fn getchar() -> i32
+
+fn signal(channel: Channel) {
+    channel.send(1) catch { assert(false) }
+}
+
+fn await_signal(channel: Channel) {
+    let value = channel.recv() catch { assert(false); return }
+    assert_eq(value, 1)
+}
+
+fn main() -> i64 {
+    let first = CoMutex.create()
+    let second = CoMutex.create()
+    defer { first.destroy(); second.destroy() }
+    let ready = Channel.create(2)
+    let begin_wait = Channel.create(2)
+    let release_first = Channel.create(1)
+    defer { ready.destroy(); begin_wait.destroy(); release_first.destroy() }
+    let manager = TaskMgr.isolated(4, 0)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, 0)
+    defer scope.destroy()
+
+    scope.spawn(move || {
+        assert(first.try_lock())
+        signal(ready)
+        await_signal(begin_wait)
+        assert(!second.lock_cancellable())
+        // Keep both ownerships intact while the inspector checks that only
+        // the canceled waiter lost its edge.
+        with_cancel_shield[void](10000, || { await_signal(release_first) })
+        first.unlock()
+    }) catch { assert(false) }
+    manager.spawn(move || {
+        second.lock()
+        signal(ready)
+        await_signal(begin_wait)
+        first.lock()
+        first.unlock()
+        second.unlock()
+    }) catch { assert(false) }
+
+    await_signal(ready)
+    await_signal(ready)
+    signal(begin_wait)
+    signal(begin_wait)
+    assert(unsafe { getchar() } == 10)
+    scope.cancel()
+    assert(unsafe { getchar() } == 10)
+    signal(release_first)
+    assert(manager.join(0))
+    return 0
+}
