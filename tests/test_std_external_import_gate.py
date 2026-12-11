@@ -2,7 +2,6 @@
 """Check every public std package from a consumer outside the checkout."""
 
 import argparse
-import json
 import os
 from pathlib import Path
 import re
@@ -32,6 +31,9 @@ REFERENCE_IMPLEMENTATIONS = {
     "unicode/text/text.kova": "unicode/text/text.keel",
 }
 REFERENCE_PREFIXES = ("// Reference-only ", "// Keel public API reference ")
+# kova emits one Make rule, doubling dollar signs and escaping whitespace,
+# hash and non-drive colon with an odd backslash run.
+DEPFILE_CHUNK = re.compile(r"\\*[ \t#:]|[^\\ \t#:$]+|\\+|\$\$|\$")
 
 
 def source_package(source):
@@ -94,30 +96,75 @@ def discover_packages(source_root):
     return packages
 
 
-def check_import(compiler, consumer, package, symbol, env):
+def depfile_sources(depfile):
+    rule = depfile.read_text(encoding="utf-8").removesuffix("\n")
+    target, separator, inputs = rule.partition(": ")
+    if not target or not separator or not inputs or "\n" in rule:
+        raise ValueError(f"expected one nonempty dependency rule in {depfile}")
+
+    path = ""
+    for match in DEPFILE_CHUNK.finditer(inputs + " "):
+        chunk = match[0]
+        special = chunk[-1]
+        if special in " \t#:":
+            backslashes = len(chunk) - 1
+            path += "\\" * (backslashes // 2)
+            if backslashes % 2:
+                path += special
+            elif special in " \t":
+                if path:
+                    yield Path(path)
+                    path = ""
+            elif special == ":" and os.name == "nt" and len(path) == 1:
+                path += special
+            else:
+                raise ValueError(f"unescaped {special!r} in {depfile}")
+        elif chunk == "$":
+            raise ValueError(f"unescaped dollar sign in {depfile}")
+        else:
+            path += "$" if chunk == "$$" else chunk
+    if path:
+        raise ValueError(f"unterminated dependency path in {depfile}")
+
+
+def verify_dependencies(depfile, distribution, entry):
+    distribution = distribution.resolve(strict=True)
+    entry = entry.resolve(strict=True)
+    sources = set()
+    for path in depfile_sources(depfile):
+        if not path.is_absolute():
+            raise ValueError(f"dependency path must be absolute: {path}")
+        resolved = path.resolve(strict=True)
+        if not resolved.is_file() or not resolved.is_relative_to(distribution):
+            raise ValueError(f"dependency outside staged distribution: {path} (resolved to {resolved})")
+        sources.add(resolved)
+
+    staged_std = distribution / "std"
+    if entry not in sources or not any(source.is_relative_to(staged_std) for source in sources):
+        raise ValueError(f"dependency trace is missing the consumer or staged std sources: {depfile}")
+
+
+def check_import(compiler, consumer, distribution, package, symbol, env):
     entry = consumer / (package + ".keel")
+    output = entry.with_suffix(".o")
+    depfile = entry.with_suffix(".d")
     entry.write_text(f"import {package}.{{{symbol}}}\nfn main() -> void {{}}\n", encoding="utf-8")
     try:
         result = subprocess.run(
-            [compiler, "check", "--format=json", entry],
-            cwd=consumer, env=env, capture_output=True, encoding="utf-8", timeout=60,
+            [compiler, "build", entry, "--emit-obj", "-o", output, "--emit-depfile", depfile],
+            cwd=consumer, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            encoding="utf-8", timeout=60,
         )
     except subprocess.TimeoutExpired:
         return "timed out after 60 seconds"
 
+    if result.returncode != 0:
+        return f"rc={result.returncode}\n{result.stdout.strip()[-2000:]}"
     try:
-        report = json.loads(result.stdout)
-        errors = [entry for entry in report["diagnostics"] if entry["severity"] == "error"]
-    except (ValueError, KeyError, TypeError):
-        return f"rc={result.returncode}, invalid JSON report\n{result.stdout[-2000:]}\n{result.stderr[-2000:]}"
-    if result.returncode == 0 and report.get("error_count") == 0 and not errors:
-        return None
-    diagnostics = [
-        f"{error.get('file')}:{error.get('line')}:{error.get('col')} "
-        f"{error.get('code')}: {error.get('message')}"
-        for error in errors
-    ]
-    return "\n".join([f"rc={result.returncode}", *diagnostics, result.stderr.strip()]).rstrip()
+        verify_dependencies(depfile, distribution, entry)
+    except (OSError, ValueError) as error:
+        return f"rc=0, dependency containment failed: {error}"
+    return None
 
 
 def main():
@@ -138,13 +185,13 @@ def main():
         temp_base = ROOT.parent
     with tempfile.TemporaryDirectory(prefix="kova-std-imports-", dir=temp_base) as directory:
         temp = Path(directory)
-        consumer = temp / "consumer"
-        consumer.mkdir()
         distribution = temp / "distribution"
         # Stage only bundled language/runtime sources. Resolving an import
         # must never depend on an ambient checkout or optional x packages.
         for tree in ("std", "core", "runtime"):
             shutil.copytree(ROOT / tree, distribution / tree)
+        consumer = distribution / "consumer"
+        consumer.mkdir()
         env = {
             **os.environ,
             "KEEL_SOURCE_ROOT": str(distribution),
@@ -160,7 +207,7 @@ def main():
                 print(f"FAIL {package} has no public declaration to import", flush=True)
                 continue
             symbol = min(exports)
-            failure = check_import(compiler, consumer, package, symbol, env)
+            failure = check_import(compiler, consumer, distribution, package, symbol, env)
             if failure is None:
                 passed += 1
                 print(f"PASS {package}.{{{symbol}}} rc=0", flush=True)

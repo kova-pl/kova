@@ -4,7 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from test_std_external_import_gate import discover_packages
+from test_std_external_import_gate import discover_packages, verify_dependencies
 
 
 class PackageDiscoveryTests(unittest.TestCase):
@@ -52,6 +52,44 @@ pub fn example() -> i64 { return 0 }
             discover_packages(self.root)
         self.write("sync/rwlock/rwlock.keel", "package std.sync.rwlock\npub type Lock = i64\n")
         self.assertEqual(discover_packages(self.root), {"std.sync.rwlock": {"Lock"}})
+
+
+class DependencyContainmentTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.checkout = Path(temp.name).resolve()
+        self.distribution = self.checkout / "staged #$ distribution"
+        self.entry = self.write(self.distribution / "consumer" / "main.keel")
+        self.standard = self.write(self.distribution / "std" / "sample.keel")
+        self.depfile = self.distribution / "build.d"
+
+    def write(self, path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+        return path
+
+    def write_trace(self, *paths):
+        escaped = [
+            path.as_posix().replace("$", "$$").replace(" ", r"\ ").replace("#", r"\#")
+            for path in paths
+        ]
+        self.depfile.write_text("main.o: " + " ".join(escaped) + "\n", encoding="utf-8")
+
+    def test_rejects_ambient_checkout_dependency(self):
+        ambient = self.write(self.checkout / "x" / "ambient.keel")
+        self.write_trace(self.entry, self.standard)
+        verify_dependencies(self.depfile, self.distribution, self.entry)
+        self.write_trace(self.entry, self.standard, ambient)
+        with self.assertRaisesRegex(ValueError, "dependency outside staged distribution.*ambient"):
+            verify_dependencies(self.depfile, self.distribution, self.entry)
+
+    def test_rejects_missing_or_incomplete_trace(self):
+        with self.assertRaises(FileNotFoundError):
+            verify_dependencies(self.depfile, self.distribution, self.entry)
+        self.write_trace(self.entry)
+        with self.assertRaisesRegex(ValueError, "missing the consumer or staged std sources"):
+            verify_dependencies(self.depfile, self.distribution, self.entry)
 
 
 if __name__ == "__main__":
