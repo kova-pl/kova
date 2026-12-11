@@ -92,9 +92,12 @@ struct PackageImport {
     binding: String,
     item: String,
     compat_module: i64 = -1,
+    distribution: bool = false,
 }
 
 struct CompilerState {
+    std_sdk: Option[HpbStdSdk] = None,
+    std_sdk_entries: Option[Vec[HpbStdSdkEntry]] = None,
     serial_perf: Option[SerialPerf],
     frontend: Option[HfcScope] = None,
     check_diagnostics: Option[Vec[bool]] = None,
@@ -266,6 +269,7 @@ struct CompilerState {
     var_depths: i64,
     var_managers: i64,
     var_arena_depths: i64,
+    var_bytes_evidence: i64,
 
     aggregate_index: i64,
     trait_index: i64,
@@ -324,6 +328,9 @@ struct CompilerState {
     placed_refs: StateCell,
     placement_depths: StateCell,
     placement_origins: StateCell,
+    bytes_temporary_evidence: i64,
+    bytes_return_evidence: i64,
+    pending_arena_escapes: i64,
     max_copy_budget: StateCell,
 
     kir_buf: StateCell,
@@ -753,6 +760,7 @@ fn st_new_with_todos(running_tests: bool, todos: Option[Vec[TestTodoCase]]) -> C
         var_depths: ivec_new(),
         var_managers: ivec_new(),
         var_arena_depths: ivec_new(),
+        var_bytes_evidence: ivec_new(),
         aggregate_index: sym_index_new(),
         trait_index: sym_index_new(),
         trait_shadow_names: svec_new(),
@@ -817,6 +825,9 @@ fn st_new_with_todos(running_tests: bool, todos: Option[Vec[TestTodoCase]]) -> C
         placed_refs: new_state_cell(0),
         placement_depths: new_state_cell(0),
         placement_origins: new_state_cell(0),
+        bytes_temporary_evidence: sym_index_new(),
+        bytes_return_evidence: ivec_new(),
+        pending_arena_escapes: ivec_new(),
         max_copy_budget: new_state_cell(-1),
         kir_buf: new_state_cell(buf_new()),
         next_temporary: new_state_cell(0),
@@ -1005,7 +1016,14 @@ fn modal_package(st: CompilerState, pos: i64) -> bool {
 }
 
 fn same_package(st: CompilerState, left: i64, right: i64) -> bool {
-    return left == right || str_eq(svec_get(st.module_packages, left), svec_get(st.module_packages, right))
+    if left == right { return true }
+    let name = svec_get(st.module_packages, left)
+    if !str_eq(name, svec_get(st.module_packages, right)) { return false }
+    if str_starts_with(name, "std.") || str_starts_with(name, "core.") {
+        // A matching package declaration cannot confer distribution privileges.
+        return ivec_get(st.internal_source_modules, left) == ivec_get(st.internal_source_modules, right)
+    }
+    return true
 }
 
 // Declaration flags share one representation across the parser and metadata.

@@ -1,7 +1,7 @@
 // Link against the native keel_rt and kova_rt_core archives.
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_keel_abi.h"
-#include "../task_envelope.h"
+#include "../../native/task_envelope.h"
 
 #include <assert.h>
 

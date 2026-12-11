@@ -5,6 +5,7 @@ import host_platform
 import host_platform_services
 import llvm_ir_lower.{LilBackendOptions, host_link_kir}
 import host_project_build
+import host_bench_profile
 import driver_main
 import driver_stdio
 import build_cas
@@ -15,7 +16,7 @@ import std.bytes.{Bytes}
 import std.collections.{Vec, HashMap}
 import std.mem.{malloc, free}
 import std.process.{Cmd, CmdOutput, env_get}
-import std.text.{find_byte_offset, starts_with, ends_with}
+import std.text.{contains, find_byte_offset, starts_with, ends_with, split_vec}
 
 const HCD_FILE_LIMIT: i64 = 536870912
 const HCD_WASM_TARGET: String = "wasm32-unknown-unknown"
@@ -522,8 +523,8 @@ pub fn hcd_probe_execute(request: HcdProbeRequest, executable: String, hits: Str
     return Ok(HcdProbeProcess { exit_code: code, stdout: stdout, start_ns: start, end_ns: end })
 }
 
-const HCD_BENCH_USAGE: String = "Usage: kova bench <fixture> [-O0|-O2|-O3|-Os|-Oz] [--iterations=N] [--warmup=N] [--baseline <path>] [--pmu] [--json]"
-const HCD_PROFILE_USAGE: String = "usage: kova profile <fixture> [--metric <metric>] --json"
+const HCD_BENCH_USAGE: String = "Usage: kova bench <file|package> [options] (see kova bench --help)"
+const HCD_PROFILE_USAGE: String = "Usage: kova profile <file|package> [options] (see kova profile --help)"
 
 // Keep the names and integer domains aligned with rt_perf_counters.h.
 const HCD_COUNTERS: [18]String = [
@@ -535,9 +536,15 @@ const HCD_COUNTERS: [18]String = [
     "stackless_suspends",
 ]
 
+const HCD_NATIVE_COUNTERS: [8]String = [
+    "native_alloc_calls", "native_alloc_bytes", "native_malloc_calls", "native_calloc_calls",
+    "native_realloc_calls", "native_free_calls", "native_alloc_leak_bytes", "native_alloc_dropped",
+]
+
 struct HcdBenchOptions {
     input: String, opt: i64, iterations: u64, warmup: u64,
     baseline: String, pmu: bool, json: bool, metric: String,
+    libraries: Vec[String], system_libs: bool, filter: String, track_native: bool, profile: bool,
 }
 
 struct HcdBenchCounter {
@@ -548,6 +555,7 @@ struct HcdBenchResult {
     build_id: String, digest: String, optimization: String, target: String, coro_mode: String,
     latency: Vec[i64], missing: Vec[String], samples: u64, counters: Vec[HcdBenchCounter],
     instructions: Vec[u64], pmu_reason: String, baseline: String, start_ns: i64, end_ns: i64, status: i64,
+    profile_data: HcdProfileData,
 }
 
 fn hcd_bench_opt(level: i64) -> String {
@@ -555,6 +563,11 @@ fn hcd_bench_opt(level: i64) -> String {
 }
 
 fn hcd_counter_signed(name: String) -> bool { return ends_with(name, "_final") }
+
+fn hcd_sample_counter_name(index: i64) -> String {
+    return if index < HCD_COUNTERS.len { HCD_COUNTERS[index] }
+        else { HCD_NATIVE_COUNTERS[index - HCD_COUNTERS.len] }
+}
 
 fn hcd_counter_number(name: String, raw: String) -> Option[u64] {
     if !hcd_counter_signed(name) { return build_cli_uint(raw) }
@@ -579,7 +592,7 @@ fn hcd_counter_index(name: String) -> i64 {
     return -1
 }
 
-fn hcd_sample(result: HcdBenchResult, counters_path: String, pmu: bool) -> HcdBenchResult {
+fn hcd_sample(result: HcdBenchResult, counters_path: String, opts: HcdBenchOptions) -> HcdBenchResult {
     let text = hcd_read_text(counters_path, 65536) catch { return result }
     let logical = build_json_raw(text, "logical_counters")
     let fields = Vec[HpsJsonField].new()
@@ -587,13 +600,15 @@ fn hcd_sample(result: HcdBenchResult, counters_path: String, pmu: bool) -> HcdBe
     hps_json_fields(logical, fields) catch { return result }
     let counts = Vec[u64].new()
     defer counts.destroy()
-    for name in HCD_COUNTERS {
+    let total = HCD_COUNTERS.len + (if opts.track_native { HCD_NATIVE_COUNTERS.len } else { 0 })
+    for i in 0..total {
+        let name = hcd_sample_counter_name(i)
         let number = hcd_counter_number(name, hps_json_find(fields, name)) ?? { return result }
         counts.push(number)
     }
     let mut result = result
     for i in 0..counts.len() {
-        let name = HCD_COUNTERS[i]
+        let name = hcd_sample_counter_name(i)
         let number = counts.index_get(i)
         if result.samples == 0 {
             result.counters.push(HcdBenchCounter { name: name, number: number, varying: false })
@@ -610,7 +625,7 @@ fn hcd_sample(result: HcdBenchResult, counters_path: String, pmu: bool) -> HcdBe
     let hardware = build_json_raw(text, "pmu")
     if let Some(count) = build_cli_uint(build_json_raw(hardware, "instructions_retired")) {
         result.instructions.push(count)
-    } else if pmu {
+    } else if opts.pmu {
         let reason = build_json_text(hardware, "reason")
         result.pmu_reason = if reason == "" { "runtime did not report a hardware counter" } else { reason }
     }
@@ -629,11 +644,28 @@ fn hcd_bench_status(output: CmdOutput) -> i64 {
     return if output.signaled && output.exit_code == 0 { 128 + output.signal_num } else { output.exit_code }
 }
 
+fn hcd_native_audit_command(mut compile: Cmd) -> Result[Cmd, String] {
+    let os = host_os()
+    if os != "macos" && os != "linux" { return Err("native allocation tracking requires macOS or Linux") }
+    if os == "macos" {
+        compile = compile.arg("--link-lib=-u").arg("--link-lib=_keel_bench_native_start")
+    }
+    for name in ["malloc", "calloc", "realloc", "free"] {
+        if os == "macos" {
+            compile = compile.arg("--link-lib=-alias").arg("--link-lib=_keel_bench_" + name).arg("--link-lib=_" + name)
+        } else {
+            compile = compile.arg("--link-lib=--wrap=" + name)
+        }
+    }
+    return Ok(compile)
+}
+
 fn hcd_bench_execute(opts: HcdBenchOptions, result: Vec[HcdBenchResult]) -> Result[void, String] {
     let fixture = hps_real(opts.input)
-    if fixture == "" || !hps_regular(fixture) { return Err("benchmark fixture must be a source file") }
+    if fixture == "" { return Err("benchmark fixture must be a source file or package") }
     let mut report = result.index_get(0)
-    report.digest = try hcd_file_digest(fixture)
+    report.digest = if hps_regular(fixture) { try hcd_file_digest(fixture) }
+        else { try hpb_dependency_digest(fixture, false) }
     let _stored = result.set(0, report)
 
     let scratch = hcd_scratch_dir("keel-bench-")
@@ -646,10 +678,18 @@ fn hcd_bench_execute(opts: HcdBenchOptions, result: Vec[HcdBenchResult]) -> Resu
     defer driver_env_restore(saved)
     try hcd_bench_env(saved, "KEEL_BENCH_COUNTERS_OUT", None)
     try hcd_bench_env(saved, "KEEL_BENCH_PMU", None)
+    try hcd_bench_env(saved, "KEEL_BENCH_FILTER", if opts.filter == "" { None } else { Some(opts.filter) })
     try hcd_bench_env(saved, "KEEL_BENCH_BUILD", Some("1"))
+    let measured_profile = opts.profile && hcd_profile_metric(opts.metric)
+    try hcd_bench_env(saved, "KEEL_BENCH_PROFILE_BUILD", if measured_profile { Some("1") } else { None })
     let mut compile = Cmd.new(compiler) catch { return Err("cannot resolve benchmark compiler") }
-    compile = compile.arg("build").arg(fixture).arg(report.optimization).arg("-o").arg(program)
+    compile = compile.arg("build").arg(fixture)
+    if measured_profile { compile = compile.arg("--release").arg("--release-symbols=line-tables") }
+    compile = compile.arg(report.optimization).arg("-o").arg(program)
+    if opts.system_libs { compile = compile.arg("--system-libs") }
+    for library in opts.libraries { compile = compile.arg("--link-lib=" + library) }
     if host_os() == "linux" { compile = compile.arg("--link-lib=--build-id") }
+    if opts.track_native { compile = try hcd_native_audit_command(compile) }
     let compiled = compile.output() catch { return Err("benchmark compilation failed") }
     defer compiled.destroy()
     if hcd_bench_status(compiled) != 0 {
@@ -669,6 +709,7 @@ fn hcd_bench_execute(opts: HcdBenchOptions, result: Vec[HcdBenchResult]) -> Resu
     }
     try hcd_bench_env(saved, "KEEL_BENCH_COUNTERS_OUT", Some(counters))
     if opts.pmu { try hcd_bench_env(saved, "KEEL_BENCH_PMU", Some("1")) }
+    try hcd_bench_env(saved, "KEEL_BENCH_PROFILE", if measured_profile { Some(opts.metric) } else { None })
     report.start_ns = unsafe { keel_monotonic_now_ns() }
     let _started = result.set(0, report)
     index = 0
@@ -682,7 +723,7 @@ fn hcd_bench_execute(opts: HcdBenchOptions, result: Vec[HcdBenchResult]) -> Resu
         let status = hcd_bench_status(output)
         if status != 0 { return Err("benchmark iteration exited with status " + i64_text(status)) }
         report.latency.push(elapsed)
-        report = hcd_sample(report, counters, opts.pmu)
+        report = hcd_sample(report, counters, opts)
         let _updated = result.set(0, report)
         index += 1
     }
@@ -690,6 +731,7 @@ fn hcd_bench_execute(opts: HcdBenchOptions, result: Vec[HcdBenchResult]) -> Resu
         let digest = hcd_file_digest(program) catch { "" }
         if digest != "" { report.build_id = "blake3:" + digest }
     }
+    if measured_profile { report.profile_data = hcd_resolve_profile(counters, program, fixture) }
     let _finished = result.set(0, report)
     return Ok(void)
 }
@@ -720,9 +762,11 @@ fn hcd_compare_baseline(opts: HcdBenchOptions, report: HcdBenchResult) -> Result
     let mut regressed = false
     for field in fields {
         let name = field.key
-        let index = hcd_counter_index(name)
-        if index < 0 { return Err("unknown baseline counter " + name) }
-        let counter = report.counters.index_get(index)
+        let mut selected: Option[HcdBenchCounter] = None
+        for counter in report.counters {
+            if counter.name == name { selected = Some(counter); break }
+        }
+        let Some(counter) = selected else { return Err("unknown baseline counter " + name) }
         let limit = hcd_counter_number(name, field.value) ?? { return Err("invalid baseline limit for " + name) }
         if counter.number == limit { continue }
         let exceeds = hcd_counter_exceeds(counter, limit)
@@ -748,6 +792,7 @@ fn hcd_collect_bench(opts: HcdBenchOptions) -> HcdBenchResult {
         coro_mode: coro_mode, latency: Vec[i64].new(), missing: Vec[String].new(), samples: 0,
         counters: Vec[HcdBenchCounter].new(), instructions: Vec[u64].new(), pmu_reason: "",
         baseline: "{\"status\":\"not_requested\"}", start_ns: unsafe { keel_monotonic_now_ns() }, end_ns: 0, status: 0,
+        profile_data: HcdProfileData {},
     })
     hcd_bench_execute(opts, result) catch error {
         let _reported = hcd_error(error)
@@ -762,6 +807,12 @@ fn hcd_collect_bench(opts: HcdBenchOptions) -> HcdBenchResult {
     if report.samples != opts.iterations {
         report.missing.push("logical_counters")
         report.status = 1
+    }
+    for counter in report.counters {
+        if counter.name == "native_alloc_dropped" && counter.number != 0 {
+            report.missing.push("native_alloc_tracking")
+            report.status = 1
+        }
     }
     for counter in report.counters {
         if counter.varying { report.missing.push("stable_logical_counters"); break }
@@ -800,18 +851,24 @@ fn hcd_bench_pmu_json(opts: HcdBenchOptions, report: HcdBenchResult) -> String {
         "\"instructions_retired\":[" + values + "]" + reason + "}"
 }
 
+fn hcd_bench_counters_json(report: HcdBenchResult) -> String {
+    let mut values = ""
+    for counter in report.counters {
+        if values != "" { values = values + "," }
+        values = values + bmeta_quote(counter.name) + ":" + hcd_counter_text(counter)
+    }
+    return if values == "" { "null" } else { "{" + values + "}" }
+}
+
 fn hcd_print_bench_json(opts: HcdBenchOptions, report: HcdBenchResult) {
     let status = if report.latency.is_empty() { "unavailable" } else if report.missing.is_empty() { "ok" } else { "partial" }
     let build_id = if report.build_id == "" { "null" } else { bmeta_quote(report.build_id) }
     let varying = Vec[String].new()
     defer varying.destroy()
-    let mut values = ""
     for counter in report.counters {
         if counter.varying { varying.push(counter.name) }
-        if values != "" { values = values + "," }
-        values = values + bmeta_quote(counter.name) + ":" + hcd_counter_text(counter)
     }
-    let logical = if values == "" { "null" } else { "{" + values + "}" }
+    let logical = hcd_bench_counters_json(report)
     let count = report.latency.len()
     let latency = if count == 0 { "null" } else {
         "{\"scope\":\"process_wall_time\",\"samples\":" + i64_text(count) +
@@ -823,6 +880,10 @@ fn hcd_print_bench_json(opts: HcdBenchOptions, report: HcdBenchResult) {
     let samples = report.samples
     let iterations = opts.iterations
     let warmup = opts.warmup
+    let native = if opts.track_native {
+        ",\"native_alloc_scope\":\"executable_and_static_inputs\",\"native_alloc_bytes\":\"peak_live_requested_bytes\"" +
+        ",\"native_alloc_leak_bytes\":\"live_requested_bytes_at_exit\""
+    } else { "" }
     println("{\"schema_version\":1,\"build_id\":" + build_id + ",\"status\":" + bmeta_quote(status) +
         ",\"coverage\":{\"window\":" + hcd_bench_window(report) + ",\"dropped\":" + i64_text(dropped) +
         ",\"missing\":" + hps_json_array(report.missing) + "},\"data\":{\"fixture\":" + bmeta_quote(opts.input) +
@@ -832,24 +893,41 @@ fn hcd_print_bench_json(opts: HcdBenchOptions, report: HcdBenchResult) {
         ",\"counter_coverage\":{\"string_cstr_ptr_boundary\":\"untracked\",\"bytes_handle_boundary\":\"untracked\"," +
         "\"evacuation\":\"runtime_german_string_and_bytes\",\"stackless_frame_bytes_peak\":\"largest_frame_allocation\"," +
         "\"heap_alloc_total\":\"runtime_audit_allocation_attempts\",\"aggregation\":\"maximum_per_process\"," +
-        "\"samples\":" + f"{samples}" + ",\"varying_counters\":" + hps_json_array(varying) +
+        "\"samples\":" + f"{samples}" + ",\"varying_counters\":" + hps_json_array(varying) + native +
         ",\"pmu\":" + hcd_bench_pmu_json(opts, report) + "},\"logical_counters\":" + logical +
         ",\"latency_ns\":" + latency + ",\"baseline_diff\":" + report.baseline + "}}")
 }
 
 fn hcd_print_profile(opts: HcdBenchOptions, report: HcdBenchResult) {
     let counter = report.counters.get(hcd_counter_index(opts.metric))
-    let value = if let Some(sample) = counter { hcd_counter_text(sample) } else { "null" }
+    let measured = hcd_profile_metric(opts.metric)
+    let profile = report.profile_data
+    let value = if measured {
+        let maximum = profile.maximum
+        if profile.available && profile.sites != "[]" { f"{maximum}" } else { "null" }
+    } else if let Some(sample) = counter { hcd_counter_text(sample) } else { "null" }
+    if measured {
+        if profile.reason != "" { report.missing.push(profile.reason) }
+        if profile.sites == "[]" { report.missing.push("site_attribution") }
+        if profile.dropped != 0 { report.missing.push("dropped_sites") }
+    } else {
+        report.missing.push(if counter.is_some() { "site_attribution" } else { "logical_counter" })
+    }
     if !opts.json {
-        println(opts.metric + " " + (if counter.is_some() { value } else { "unavailable" }))
+        println(opts.metric + " " + (if value == "null" { "unavailable" } else { value }))
+        hcd_print_profile_sites(profile.sites)
         return
     }
-    let status = if counter.is_some() { "partial" } else { "unavailable" }
-    let missing = if counter.is_some() { "site_attribution" } else { "logical_counter" }
+    let status = if value == "null" { "unavailable" } else if report.missing.is_empty() { "ok" } else { "partial" }
+    let dropped = profile.dropped
     println("{\"schema_version\":1,\"build_id\":" + bmeta_quote(report.build_id) +
         ",\"status\":" + bmeta_quote(status) + ",\"metric\":" + bmeta_quote(opts.metric) +
-        ",\"coverage\":{\"window\":" + hcd_bench_window(report) + ",\"dropped\":0,\"missing\":[" +
-        bmeta_quote(missing) + "]},\"hot_sites\":[],\"data\":{\"value\":" + value +
+        ",\"coverage\":{\"window\":" + hcd_bench_window(report) + ",\"dropped\":" + f"{dropped}" + ",\"missing\":" +
+        hps_json_array(report.missing) + "},\"hot_sites\":" + profile.sites + ",\"data\":{\"value\":" + value +
+        ",\"scope\":\"entry_thread\",\"cost_unit\":" + bmeta_quote(hcd_profile_unit(opts.metric)) +
+        ",\"cost_kind\":" + bmeta_quote(if measured { "inclusive" } else { "process_total" }) +
+        ",\"value_kind\":" + bmeta_quote(if measured { "maximum_reported_site_cost" } else { "logical_counter" }) +
+        ",\"logical_counters\":" + hcd_bench_counters_json(report) +
         ",\"fixture_digest\":" + bmeta_quote(report.digest) + ",\"target\":" + bmeta_quote(report.target) +
         ",\"optimization\":" + bmeta_quote(report.optimization) + ",\"coro_mode\":" + bmeta_quote(report.coro_mode) + "}}")
 }
@@ -880,22 +958,52 @@ fn hcd_help(arg: String) -> bool { return arg == "--help" || arg == "-h" }
 fn hcd_positional(arg: String) -> bool { return arg != "" && !starts_with(arg, "-") }
 
 fn hcd_bench_cli(args: Vec[String], profile: bool) -> i64 {
+    let libraries = Vec[String].new()
+    defer libraries.destroy()
     let mut opts = HcdBenchOptions {
         input: "", opt: 3, iterations: if profile { 1 } else { 10 }, warmup: if profile { 0 } else { 1 },
-        baseline: "", pmu: false, json: false, metric: "evacuate_bytes",
+        baseline: "", pmu: false, json: false, metric: "cpu",
+        libraries: libraries, system_libs: false, filter: "", track_native: false, profile: profile,
     }
     let usage = if profile { HCD_PROFILE_USAGE } else { HCD_BENCH_USAGE }
     let mut i = 2
     while i < args.len() {
         let arg = args.index_get(i)
         i += 1
-        if hcd_help(arg) { return hcd_usage(usage, true) }
+        if hcd_help(arg) {
+            return hcd_usage(driver_scoped_usage(if profile { "profile" } else { "bench" }), true)
+        }
         if arg == "--json" { opts.json = true }
+        else if arg == "--system-libs" { opts.system_libs = true }
+        else if arg == "--alloc-audit" { opts.track_native = true }
+        else if arg == "--track-alloc" || starts_with(arg, "--track-alloc=") {
+            let option = hcd_cli_option(args, i - 1)
+            i += option.consumed - 1
+            if option.value != "native" && option.value != "none" {
+                return hcd_usage("--track-alloc expects native or none", false)
+            }
+            opts.track_native = option.value == "native"
+        }
+        else if arg == "--link-lib" || starts_with(arg, "--link-lib=") ||
+            arg == "--link-search" || starts_with(arg, "--link-search=") ||
+            arg == "--filter" || starts_with(arg, "--filter=") {
+            let option = hcd_cli_option(args, i - 1)
+            i += option.consumed - 1
+            if option.value == "" || contains(option.value, "\n") || contains(option.value, "\r") {
+                return hcd_usage("invalid value for " + option.name, false)
+            }
+            if option.name == "--link-lib" { libraries.push(option.value) }
+            else if option.name == "--link-search" {
+                libraries.push((if host_os() == "windows" { "/LIBPATH:" } else { "-L" }) + option.value)
+            } else { opts.filter = option.value }
+        }
         else if let Some(level) = build_opt_flag(arg) { opts.opt = level }
-        else if profile && arg == "--metric" && hcd_positional(args.get(i) ?? { "" }) {
-            opts.metric = args.index_get(i); i += 1
-        } else if profile && starts_with(arg, "--metric=") && arg.len > 9 {
-            opts.metric = str_slice(arg, 9, arg.len)
+        else if profile && (arg == "--metric" || starts_with(arg, "--metric=") ||
+            arg == "--metrics" || starts_with(arg, "--metrics=")) {
+            let option = hcd_cli_option(args, i - 1)
+            i += option.consumed - 1
+            if option.value == "" { return hcd_usage("missing profile metric", false) }
+            opts.metric = option.value
         } else if !profile && arg == "--pmu" { opts.pmu = true }
         else if !profile && (starts_with(arg, "--iterations=") || starts_with(arg, "--warmup=")) {
             let warmup = starts_with(arg, "--warmup=")
@@ -915,8 +1023,32 @@ fn hcd_bench_cli(args: Vec[String], profile: bool) -> i64 {
         else { return hcd_usage("invalid bench argument " + arg, false) }
     }
     if opts.input == "" { return hcd_usage(usage, false) }
-    if profile && hcd_counter_index(opts.metric) < 0 {
-        return hcd_usage("unknown profile metric: " + opts.metric, false)
+    if profile {
+        let metrics = split_vec(opts.metric, ",")
+        defer metrics.destroy()
+        for metric in metrics {
+            if !hcd_profile_metric(metric) && hcd_counter_index(metric) < 0 {
+                return hcd_usage("unknown profile metric: " + metric, false)
+            }
+            if hcd_profile_metric(metric) && opts.opt != 2 && opts.opt != 3 {
+                return hcd_usage("profile requires -O2 or -O3", false)
+            }
+        }
+        let multiple = metrics.len() > 1
+        if multiple && opts.json { println("[") }
+        let mut status = 0
+        let mut index = 0
+        for metric in metrics {
+            if multiple && opts.json && index > 0 { println(",") }
+            let mut selected = opts
+            selected.metric = metric
+            if metric == "allocs" { selected.track_native = true }
+            let result = hcd_run_bench(selected, true)
+            if result != 0 { status = result }
+            index += 1
+        }
+        if multiple && opts.json { println("]") }
+        return status
     }
     return hcd_run_bench(opts, profile)
 }

@@ -16,6 +16,9 @@ def test_stages_legacy_atomic_source_layout(tmp_path):
     staged = tmp_path / "stage0-sources"
     subprocess.run([sys.executable, SCRIPT, root, staged, "mem.kova"], check=True)
 
+    assert (staged / "std/compress/lz4.kova").is_file()
+    assert not (staged / "std/compress/zstd.kova").exists()
+    assert not (staged / "std/http").exists()
     mem = (staged / "std/mem/mem.kova").read_text(encoding="utf-8")
     assert "import rt.atomic." in mem
     assert "import core.atomic." not in mem

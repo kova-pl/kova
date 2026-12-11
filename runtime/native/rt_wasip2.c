@@ -2,7 +2,7 @@
 #include "keel/runtime/rt_collections.h"
 #include "keel/runtime/rt_types.h"
 #include "keel/runtime/rt_wasm.h"
-#include "../obs/log_export.h"
+#include "log_export.h"
 
 #define WASI_IMPORT(module, name) __attribute__((import_module(module), import_name(name)))
 
