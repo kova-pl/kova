@@ -8,8 +8,6 @@
 #if defined(__linux__)
 #include "flight_recorder.h"
 #pragma weak keel_obs_flight_lock_wait
-#pragma weak keel_obs_flight_lock_tracking
-#pragma weak keel_obs_flight_comutex
 #endif
 
 #include <stdatomic.h>
@@ -497,135 +495,6 @@ void keel_mpmc_chan_wait_op_cancel_recv(keel_mpmc_chan_t* ch, keel_wait_op_t* op
     if (queued && op) keel_wait_op_try_complete(op, KEEL_WAIT_CANCELED, KEEL_WAIT_NO_ARM, 0);
 }
 
-static void sync_publish_unlock(sync_source_t* source, const void* owner,
-                                 keel_wait_queue_t* legacy_waiters) {
-    keel_wait_queue_t legacy = *legacy_waiters;
-    *legacy_waiters = (keel_wait_queue_t){0};
-    kova_sync_pump_unlock(source, owner);
-    keel_wait_queue_wake_all(&legacy);
-}
-
-/* Kova supplies predicates. The carrier owns their registration, stack pin,
- * and retirement, and calls them with the resource and operation gates held. */
-static keel_wait_outcome_t sync_native_apply(sync_waiter_t* waiter) {
-    return (keel_wait_outcome_t)waiter->native_predicate((uintptr_t)waiter->owner,
-        waiter->native_args[0], waiter->native_args[1], waiter->native_args[2], (uintptr_t)waiter->node);
-}
-
-#if defined(__linux__)
-static bool sync_comutex_tracking(void) {
-    return keel_obs_flight_comutex && keel_obs_flight_lock_tracking && keel_obs_flight_lock_tracking();
-}
-
-static keel_wait_outcome_t sync_comutex_apply(sync_waiter_t* waiter) {
-    keel_wait_outcome_t outcome = sync_native_apply(waiter);
-    bool ready = outcome != KEEL_WAIT_PENDING;
-    if (ready || waiter->node->queue) {
-        keel_obs_flight_comutex(waiter->owner, waiter->flight_task,
-                               ready ? KEEL_FLIGHT_MUTEX_ACQUIRE : KEEL_FLIGHT_MUTEX_WAIT);
-    }
-    return outcome;
-}
-
-static void sync_comutex_retire(sync_waiter_t* waiter) {
-    keel_obs_flight_comutex(waiter->owner, waiter->flight_task, KEEL_FLIGHT_MUTEX_RETIRE);
-}
-#endif
-
-void keel_sync_comutex_observe(const void* mutex, bool acquired) {
-#if defined(__linux__)
-    if (sync_comutex_tracking()) {
-        keel_obs_flight_comutex(mutex, acquired ? keel_carrier_current_owner_id() : 0,
-                               acquired ? KEEL_FLIGHT_MUTEX_ACQUIRE : KEEL_FLIGHT_MUTEX_RELEASE);
-    }
-#else
-    (void)mutex;
-    (void)acquired;
-#endif
-}
-
-int32_t keel_sync_wait_comutex(const void* mutex, sync_native_predicate_fn predicate,
-                              keel_cancel_state_t* cancel, int64_t deadline) {
-    if (keel_task_is_canceled()) return KEEL_SYNC_WAIT_CANCELED;
-    sync_waiter_t waiter;
-    sync_waiter_init(&waiter, kova_sync_source_for(mutex), mutex, sync_native_apply, NULL, KEEL_WAIT_NO_ARM);
-    waiter.native_predicate = predicate;
-    waiter.wait_kind = KEEL_OBS_WAIT_LOCK;
-#if defined(__linux__)
-    if (sync_comutex_tracking()) {
-        // The unlocker can commit the predicate on behalf of this waiter.
-        waiter.flight_task = keel_carrier_current_owner_id();
-        waiter.apply = sync_comutex_apply;
-        waiter.retire = sync_comutex_retire;
-    }
-#endif
-    sync_limits_t limits = sync_limits(cancel, deadline);
-    size_t arm;
-    keel_wait_outcome_t outcome = sync_probe(&waiter, &limits, &arm);
-    if (outcome != KEEL_WAIT_PENDING) return outcome;
-    return sync_wait_blocking(&waiter, limits, sync_register, false, NULL);
-}
-
-int32_t keel_sync_wait_resource(const void* resource, sync_native_predicate_fn predicate,
-                                uintptr_t first, uintptr_t second, uintptr_t third,
-                                keel_cancel_state_t* cancel, int64_t deadline,
-                                bool fast, bool lock_wait, bool pin_data) {
-    if (keel_task_is_canceled()) return KEEL_SYNC_WAIT_CANCELED;
-    sync_waiter_t waiter;
-    sync_waiter_init(&waiter, kova_sync_source_for(resource), resource, sync_native_apply, NULL, KEEL_WAIT_NO_ARM);
-    waiter.native_predicate = predicate;
-    waiter.native_args[0] = first;
-    waiter.native_args[1] = second;
-    waiter.native_args[2] = third;
-    waiter.wait_kind = lock_wait ? KEEL_OBS_WAIT_LOCK : 0;
-    sync_limits_t limits = sync_limits(cancel, deadline);
-    if (fast) {
-        size_t arm;
-        keel_wait_outcome_t outcome = sync_probe(&waiter, &limits, &arm);
-        if (outcome != KEEL_WAIT_PENDING) return outcome;
-    }
-    return sync_wait_blocking(&waiter, limits, sync_register, pin_data, NULL);
-}
-
-sync_source_t* keel_sync_resource_lock(const void* owner) {
-    sync_source_t* source = kova_sync_source_for(owner);
-    keel_os_mutex_lock(source->gate);
-    return source;
-}
-
-void keel_sync_resource_unlock(sync_source_t* source) {
-    keel_os_mutex_unlock(source->gate);
-}
-
-void keel_sync_resource_publish(sync_source_t* source, const void* owner,
-                                 keel_wait_queue_t* waiters) {
-    if (waiters) sync_publish_unlock(source, owner, waiters);
-    else kova_sync_pump_unlock(source, owner);
-}
-
-void keel_sync_resource_publish_one(sync_source_t* source, const void* owner,
-                                     keel_wait_queue_t* waiters) {
-    keel_wait_queue_t legacy = {0};
-    if (waiters->head) {
-        keel_wait_node_t* first = waiters->head;
-        keel_wait_queue_remove(waiters, first);
-        keel_wait_queue_push(&legacy, first);
-    }
-    kova_sync_pump_unlock(source, owner);
-    keel_wait_queue_wake_one(&legacy);
-}
-
-bool keel_sync_resource_preceded(const void* owner, const keel_carrier_wait_node_t* stop,
-                                  uint32_t modes) {
-    for (const keel_carrier_wait_node_t* node = kova_sync_source_for(owner)->queue.head;
-         node && node != stop; node = node->next) {
-        const sync_waiter_t* waiter = node->owner_ctx;
-        if (waiter->owner == owner && waiter->apply == sync_native_apply &&
-            waiter->native_args[0] < 32 && (modes & (1u << waiter->native_args[0]))) return true;
-    }
-    return false;
-}
-
 _Static_assert(offsetof(keel_wait_node_t, woken) == 32 &&
                offsetof(keel_wait_node_t, next) == 40, "legacy wait node layout");
 
@@ -638,25 +507,9 @@ _Static_assert(offsetof(keel_broadcast_i64_t, waiters) == 136, "broadcast queue 
 _Static_assert(offsetof(keel_semaphore_t, waiters) == 8, "semaphore queue offset");
 _Static_assert(sizeof(keel_upgradable_rwlock_t) == 8, "rwlock layout");
 
-void keel_completion_init(keel_completion_t* c) { memset(c, 0, sizeof(*c)); }
-
 static keel_wait_outcome_t completion_apply(sync_waiter_t* waiter) {
     const keel_completion_t* completion = waiter->owner;
     return completion->completed ? KEEL_WAIT_COMPLETED : KEEL_WAIT_PENDING;
-}
-
-void keel_completion_signal(keel_completion_t* c) {
-    sync_source_t* source = kova_sync_source_for(c);
-    keel_os_mutex_lock(source->gate);
-    c->completed = true;
-    sync_publish_unlock(source, c, &c->waiters);
-}
-
-void keel_completion_complete(keel_completion_t* c) { keel_completion_signal(c); }
-
-keel_wait_status_t keel_completion_wait(keel_completion_t* c, keel_cancel_state_t* cancel,
-                                       int64_t deadline_ns) {
-    return sync_wait(kova_sync_source_for(c), c, completion_apply, NULL, cancel, deadline_ns);
 }
 
 typedef struct {
@@ -799,14 +652,13 @@ keel_wait_status_t keel_sync_select_park(const keel_select_arm_t* arms, size_t c
 
 enum { SYNC_NATIVE_ONCE_LEADER = 7 };
 
-extern int32_t keel_sync_once_elect(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t);
+extern int32_t keel_sync_wait_once(keel_once_t*, keel_cancel_state_t*, int64_t);
 extern void keel_sync_once_publish(keel_once_t* once, bool initialized);
 
 /* Invoke foreign initializers on a native frame so native exceptions can unwind. */
 keel_wait_status_t keel_once_call(keel_once_t* once, keel_once_init_fn init, void* arg,
                                 keel_cancel_state_t* cancel, int64_t deadline_ns) {
-    keel_wait_status_t status = keel_sync_wait_resource(once, keel_sync_once_elect,
-        0, 0, 0, cancel, deadline_ns, false, false, true);
+    keel_wait_status_t status = keel_sync_wait_once(once, cancel, deadline_ns);
     if (status != SYNC_NATIVE_ONCE_LEADER) return status;
     bool initialized = init && init(arg);
     keel_sync_once_publish(once, initialized);

@@ -1,0 +1,152 @@
+package rt.sync.resources
+
+import rt.sync.blocking.{WaitApply, WaitRetire, WaitRegister, WAITER_ARGS, WAITER_OBSERVER, WAITER_KIND,
+                         empty_waiter, initialize_waiter, register_waiter, probe_waiter, wait_blocking,
+                         wait_limits, wait_resource, keel_task_is_canceled}
+import rt.sync.carrier_queue.{WaitNodeLinks, registration}
+import rt.sync.legacy_wait_queue.{KovaLegacyWaitQueue, kova_wait_queue_empty, kova_wait_queue_remove,
+                                  kova_wait_queue_wake_detached}
+import rt.sync.storage.{source_for}
+import rt.sync.waiters.{WAIT_PENDING, WAIT_READY, WAIT_CANCELED, NO_ARM, WAITER_NODE, WAITER_OWNER,
+                        WAITER_RETIRE, WAITER_PREDICATE, SOURCE_QUEUE, read, write,
+                        source_lock, source_unlock, pump_unlock}
+
+pub type Predicate = extern "C" fn(usize, usize, usize, usize, usize) -> i32
+
+extern "C" fn keel_carrier_current_owner_id() -> u64
+extern "C" fn keel_obs_comutex_tracking() -> bool
+extern "C" fn keel_obs_comutex_event(owner: usize, task: u64, event: i32)
+
+const ACQUIRE: i32 = 0
+const WAIT: i32 = 1
+const RETIRE: i32 = 2
+const RELEASE: i32 = 3
+const LOCK_WAIT: u16 = 3
+
+pub fn resource_lock(owner: usize) -> usize {
+    let source = source_for(owner)
+    source_lock(source)
+    return source
+}
+
+pub fn resource_publish(source: usize, owner: usize, waiters: usize) {
+    let mut detached: usize = 0
+    if waiters != 0 {
+        detached = read[KovaLegacyWaitQueue](waiters).head
+        write[KovaLegacyWaitQueue](waiters, kova_wait_queue_empty())
+    }
+    pump_unlock(source, owner)
+    kova_wait_queue_wake_detached(detached)
+}
+
+pub fn resource_publish_one(source: usize, owner: usize, waiters: usize) {
+    let first = read[KovaLegacyWaitQueue](waiters).head
+    if first != 0 {
+        let _removed = kova_wait_queue_remove(unsafe { ptr.from_addr[*mut KovaLegacyWaitQueue](waiters) }, first)
+    }
+    pump_unlock(source, owner)
+    kova_wait_queue_wake_detached(first)
+}
+
+pub fn resource_preceded(owner: usize, stop: usize, modes: u32) -> bool {
+    let mut node = read[usize](source_for(owner) + SOURCE_QUEUE)
+    while node != 0 && node != stop {
+        let waiter = registration(node).owner
+        if read[usize](waiter + WAITER_OWNER) == owner && read[usize](waiter + WAITER_PREDICATE) != 0 {
+            let mode = read[usize](waiter + WAITER_ARGS)
+            if mode < 32 && (modes & (1 << builtin.lossy_to[u32](mode))) != 0 { return true }
+        }
+        node = read[WaitNodeLinks](node).next
+    }
+    return false
+}
+
+fn native_apply(waiter: usize) -> i32 {
+    let predicate = read[Predicate](waiter + WAITER_PREDICATE)
+    let arguments = read[[3]usize](waiter + WAITER_ARGS)
+    return unsafe { predicate(read[usize](waiter + WAITER_OWNER), arguments[0], arguments[1],
+        arguments[2], read[usize](waiter + WAITER_NODE)) }
+}
+
+fn comutex_apply(waiter: usize) -> i32 {
+    let status = native_apply(waiter)
+    let node = read[usize](waiter + WAITER_NODE)
+    if status != WAIT_PENDING || read[WaitNodeLinks](node).queue != 0 {
+        unsafe { keel_obs_comutex_event(read[usize](waiter + WAITER_OWNER), read[u64](waiter + WAITER_OBSERVER),
+            if status != WAIT_PENDING { ACQUIRE } else { WAIT }) }
+    }
+    return status
+}
+
+@export("keel_sync_comutex_observe")
+pub fn comutex_observe(owner: usize, acquired: bool) {
+    unsafe {
+        if keel_obs_comutex_tracking() {
+            keel_obs_comutex_event(owner, if acquired { keel_carrier_current_owner_id() } else { 0 },
+                if acquired { ACQUIRE } else { RELEASE })
+        }
+    }
+}
+
+pub fn wait_comutex(owner: usize, predicate: Predicate, cancel: *mut void, deadline: i64) -> i32 {
+    return wait_predicate(owner, predicate, 0, 0, 0, cancel, deadline, true, true, false, true)
+}
+
+pub fn wait_native(owner: usize, predicate: Predicate, first: usize, second: usize, third: usize,
+                  cancel: *mut void, deadline: i64, fast: bool, lock_wait: bool, pin_data: bool) -> i32 {
+    return wait_predicate(owner, predicate, first, second, third, cancel, deadline, fast, lock_wait, pin_data, false)
+}
+
+fn wait_predicate(owner: usize, predicate: Predicate, first: usize, second: usize, third: usize,
+                  cancel: *mut void, deadline: i64, fast: bool, lock_wait: bool, pin_data: bool, comutex: bool) -> i32 {
+    if unsafe { keel_task_is_canceled() } { return WAIT_CANCELED }
+    let mut storage = empty_waiter()
+    let waiter = unsafe { builtin.addr(builtin.stack_addr(storage)) }
+    let observed = comutex && unsafe { keel_obs_comutex_tracking() }
+    let plain: WaitApply = |arg: usize| { return native_apply(arg) }
+    let tracked: WaitApply = |arg: usize| { return comutex_apply(arg) }
+    initialize_waiter(waiter, source_for(owner), owner, if observed { tracked } else { plain }, 0, NO_ARM)
+    write[Predicate](waiter + WAITER_PREDICATE, predicate)
+    write[[3]usize](waiter + WAITER_ARGS, [first, second, third])
+    if lock_wait { write[u16](waiter + WAITER_KIND, LOCK_WAIT) }
+    if observed {
+        let retire: WaitRetire = |arg: usize| {
+            unsafe { keel_obs_comutex_event(read[usize](arg + WAITER_OWNER), read[u64](arg + WAITER_OBSERVER), RETIRE) }
+        }
+        write[u64](waiter + WAITER_OBSERVER, unsafe { keel_carrier_current_owner_id() })
+        write[WaitRetire](waiter + WAITER_RETIRE, retire)
+    }
+    let mut limits = wait_limits(builtin.addr(cancel), deadline)
+    if fast {
+        let status = probe_waiter(waiter, unsafe { builtin.addr(builtin.stack_addr(limits)) }, 0)
+        if status != WAIT_PENDING { return status }
+    }
+    let register: WaitRegister = |arg: usize| { register_waiter(arg) }
+    return wait_blocking(waiter, limits, register, pin_data, 0)
+}
+
+@export("keel_completion_init")
+pub fn completion_init(owner: usize) {
+    write[bool](owner, false)
+    write[KovaLegacyWaitQueue](owner + 8, kova_wait_queue_empty())
+}
+
+pub fn completion_apply(waiter: usize) -> i32 {
+    return if read[bool](read[usize](waiter + WAITER_OWNER)) { WAIT_READY } else { WAIT_PENDING }
+}
+
+@export("keel_completion_signal")
+pub fn completion_signal(owner: usize) {
+    let source = resource_lock(owner)
+    write[bool](owner, true)
+    resource_publish(source, owner, owner + 8)
+}
+
+@export("keel_completion_complete")
+fn completion_complete(owner: usize) { completion_signal(owner) }
+
+@export("keel_completion_wait")
+pub fn completion_wait(owner: usize, cancel: usize, deadline: i64) -> i32 {
+    let apply: WaitApply = |arg: usize| { return completion_apply(arg) }
+    return wait_resource(source_for(owner), owner, apply, 0, cancel, deadline)
+}

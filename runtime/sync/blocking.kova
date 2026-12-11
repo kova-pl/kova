@@ -1,0 +1,219 @@
+// Wait registrations owned by a caller, or by a heap frame when it can freeze.
+package rt.sync.blocking
+
+import rt.atomic.{atomic_load_u8, atomic_store_u8}
+import rt.sync.cancel_registry.{kova_cancel_attach, kova_cancel_detach}
+import rt.sync.carrier_queue.{WaitNode, WaitNodeLinks, WaitRegistration, node_done, queue_push}
+import rt.sync.waiters.{WaitLimits, WAIT_PENDING, WAIT_READY, WAIT_CANCELED, WAIT_CLOSED, NO_ARM,
+                        WAITER_NODE, WAITER_EMBEDDED, WAITER_SOURCE, WAITER_OWNER, WAITER_APPLY,
+                        WAITER_DATA, WAITER_ARM, WAITER_RETIRE, WAITER_PREDICATE, SOURCE_QUEUE,
+                        OP_USER, read, write, source_lock, source_unlock, try_commit, unregister,
+                        pump_unlock, keel_wait_op_outcome}
+
+pub type WaitApply = extern "C" fn(usize) -> i32
+pub type WaitRetire = extern "C" fn(usize)
+pub type WaitRegister = fn(usize) -> void
+pub type NotifyCancel = extern "C" fn(usize)
+
+@repr(.c)
+pub struct Transfer {
+    pub send: bool, pub reserve: bool, pub value: i64, pub out: usize, pub order: u64,
+    pub out_value: i64, pub deferred_out: usize,
+}
+
+@repr(.c)
+pub struct Waiter {
+    pub node: usize, pub embedded: WaitNode,
+    pub source: usize, pub owner: usize, pub apply: usize, pub data: usize, pub arm: usize,
+    pub retire: usize, pub hint: usize, pub predicate: usize, pub arguments: [3]usize,
+    pub observation_task: u64, pub wait_kind: u16,
+}
+
+@repr(.c)
+pub struct WaitRequest { pub op: usize, pub limits: WaitLimits }
+
+@repr(.c)
+pub struct WaitCancellation { pub request: usize, pub arm: usize, pub subscription: [7]usize }
+
+@repr(.c)
+struct WaitFrame { waiter: Waiter, request: WaitRequest, transfer: Transfer }
+
+@repr(.c)
+struct Shield { deadline: u64, depth: u32 }
+
+pub const WAITER_ARGS: usize = 128
+pub const WAITER_OBSERVER: usize = 152
+pub const WAITER_KIND: usize = 160
+pub const FRAME_REQUEST: usize = 168
+
+extern "C" fn calloc(count: usize, size: usize) -> usize
+extern "C" fn free(address: usize)
+extern "C" fn keel_task_shield_state() -> Shield
+extern "C" fn keel_task_interruptible_exec() -> usize
+pub extern "C" fn keel_task_is_canceled() -> bool
+pub extern "C" fn keel_carrier_may_freeze() -> bool
+pub extern "C" fn keel_coro_pin_freeze()
+pub extern "C" fn keel_coro_unpin_freeze()
+pub extern "C" fn keel_wait_op_init(op: usize) -> bool
+pub extern "C" fn keel_wait_op_destroy(op: usize)
+pub extern "C" fn keel_wait_op_park_resource(op: usize, deadline: u64, interruptible: bool, kind: u16, owner: usize) -> i32
+pub extern "C" fn keel_wait_op_try_complete(op: usize, status: i32, arm: usize, result: usize) -> bool
+extern "C" fn keel_carrier_acquire_wait_op(inline_op: *mut bool) -> usize
+extern "C" fn keel_carrier_release_wait_op(op: usize, inline_op: bool)
+
+pub fn limit_deadline(limits: WaitLimits, deadline: i64, arm: usize) -> WaitLimits {
+    let mut updated = limits
+    if deadline > 0 && (limits.deadline == 0 || (deadline as u64) < limits.deadline) {
+        updated.deadline = deadline as u64
+        updated.deadline_arm = arm
+    }
+    return updated
+}
+
+pub fn wait_limits(cancel: usize, deadline: i64) -> WaitLimits {
+    let shield = unsafe { keel_task_shield_state() }.deadline
+    let bounded_shield = if shield > 9223372036854775807 { 9223372036854775807 }
+                         else { builtin.lossy_to[i64](shield) }
+    let limits = WaitLimits { deadline: 0, deadline_arm: NO_ARM, cancel: cancel, cancel_arm: NO_ARM,
+        task: unsafe { keel_task_interruptible_exec() }, uninterruptible: false, arms: 0, count: 0 }
+    let combined = limit_deadline(limit_deadline(limits, bounded_shield, NO_ARM), deadline, NO_ARM)
+    return if cancel != 0 { limit_deadline(combined, read[i64](cancel + 8), NO_ARM) } else { combined }
+}
+
+pub fn empty_waiter() -> Waiter {
+    return Waiter {
+        node: 0,
+        embedded: WaitNode { links: WaitNodeLinks { prev: 0, next: 0, queue: 0 },
+            registration: WaitRegistration { op: 0, arm: 0, owner: 0 }, done: 0 },
+        source: 0, owner: 0, apply: 0, data: 0, arm: 0, retire: 0, hint: 0, predicate: 0,
+        arguments: [0; 3], observation_task: 0, wait_kind: 0,
+    }
+}
+
+pub fn initialize_waiter(waiter: usize, source: usize, owner: usize, apply: WaitApply, data: usize, arm: usize) {
+    let node = waiter + WAITER_EMBEDDED
+    write[Waiter](waiter, empty_waiter())
+    write[usize](waiter + WAITER_NODE, node)
+    write[usize](waiter + WAITER_SOURCE, source)
+    write[usize](waiter + WAITER_OWNER, owner)
+    write[WaitApply](waiter + WAITER_APPLY, apply)
+    write[usize](waiter + WAITER_DATA, data)
+    write[usize](waiter + WAITER_ARM, arm)
+    bind_node(waiter, 0)
+}
+
+pub fn bind_node(waiter: usize, op: usize) {
+    let node = read[usize](waiter + WAITER_NODE)
+    let arm = read[usize](waiter + WAITER_ARM)
+    write[WaitRegistration](node + sizeof[WaitNodeLinks]() as usize, WaitRegistration { op: op, arm: arm, owner: waiter })
+    atomic_store_u8(node_done(node), 0, .Relaxed)
+}
+
+pub fn subscribe_wait(reg: usize, request: usize, arm: usize, cancel: usize) {
+    write[usize](reg, request)
+    write[usize](reg + 8, arm)
+    let callback: NotifyCancel = |arg: usize| {
+        let op = read[usize](read[usize](arg))
+        let _completed = unsafe { keel_wait_op_try_complete(op, WAIT_CANCELED, read[usize](arg + 8), 0) }
+    }
+    write[NotifyCancel](reg + 48, callback)
+    let _attached = kova_cancel_attach(reg + 16, cancel, 0, read[usize](reg + 48), reg)
+}
+
+pub fn unsubscribe_wait(reg: usize) {
+    if read[usize](reg + 32) != 0 { kova_cancel_detach(reg + 16) }
+}
+
+pub fn register_waiter(waiter: usize) {
+    let source = read[usize](waiter + WAITER_SOURCE)
+    source_lock(source)
+    queue_push(source + SOURCE_QUEUE, read[usize](waiter + WAITER_NODE))
+    pump_unlock(source, read[usize](waiter + WAITER_OWNER))
+}
+
+pub fn probe_waiter(waiter: usize, limits: usize, arm: usize) -> i32 {
+    let source = read[usize](waiter + WAITER_SOURCE)
+    source_lock(source)
+    let status = try_commit(waiter, limits, arm)
+    source_unlock(source)
+    return status
+}
+
+fn park_waiter(waiter: usize, request: usize) -> i32 {
+    let req = read[WaitRequest](request)
+    let node = read[usize](waiter + WAITER_NODE)
+    if atomic_load_u8(node_done(node), .Acquire) != 0 {
+        return unsafe { keel_wait_op_outcome(req.op) }
+    }
+    return unsafe { keel_wait_op_park_resource(req.op, req.limits.deadline, !req.limits.uninterruptible,
+        read[u16](waiter + WAITER_KIND), read[usize](waiter + WAITER_OWNER)) }
+}
+
+fn run_wait(waiter: usize, request: usize, register: WaitRegister) -> i32 {
+    let req = read[WaitRequest](request)
+    write[usize](req.op + OP_USER, request)
+    bind_node(waiter, req.op)
+    let mut registration = WaitCancellation { request: 0, arm: 0, subscription: [0; 7] }
+    let reg = unsafe { builtin.addr(builtin.stack_addr(registration)) }
+    subscribe_wait(reg, request, NO_ARM, req.limits.cancel)
+    register(waiter)
+    let outcome = park_waiter(waiter, request)
+    unregister(waiter)
+    unsubscribe_wait(reg)
+    return outcome
+}
+
+pub fn wait_blocking(waiter: usize, limits: WaitLimits, register: WaitRegister, pin_data: bool, transfer: usize) -> i32 {
+    let may_freeze = unsafe { keel_carrier_may_freeze() }
+    let pin = may_freeze && (pin_data || limits.cancel != 0 || limits.count != 0)
+    if !may_freeze || pin {
+        if pin { unsafe { keel_coro_pin_freeze() } }
+        let mut slot: [13]usize = [0; 13]
+        let op = unsafe { builtin.addr(builtin.stack_addr(slot)) }
+        let mut outcome = WAIT_CLOSED
+        if unsafe { keel_wait_op_init(op) } {
+            let mut request = WaitRequest { op: op, limits: limits }
+            outcome = run_wait(waiter, unsafe { builtin.addr(builtin.stack_addr(request)) }, register)
+            unsafe { keel_wait_op_destroy(op) }
+        }
+        if pin { unsafe { keel_coro_unpin_freeze() } }
+        return outcome
+    }
+
+    let frame = unsafe { calloc(1, sizeof[WaitFrame]() as usize) }
+    if frame == 0 { return WAIT_CLOSED }
+    let request = frame + FRAME_REQUEST
+    let transfer_slot = request + sizeof[WaitRequest]() as usize
+    write[Waiter](frame, read[Waiter](waiter))
+    write[usize](frame + WAITER_NODE, frame + WAITER_EMBEDDED)
+    let mut destination: usize = 0
+    if transfer != 0 {
+        let mut delivery = read[Transfer](transfer)
+        destination = delivery.out
+        if destination != 0 { delivery.out = transfer_slot + 32 }
+        write[Transfer](transfer_slot, delivery)
+        write[usize](frame + WAITER_DATA, transfer_slot)
+    }
+    let mut inline_op = false
+    let op = unsafe { keel_carrier_acquire_wait_op(builtin.stack_addr(inline_op)) }
+    if op == 0 {
+        unsafe { free(frame) }
+        return WAIT_CLOSED
+    }
+    write[WaitRequest](request, WaitRequest { op: op, limits: limits })
+    let outcome = run_wait(frame, request, register)
+    if outcome == WAIT_READY && destination != 0 {
+        write[i64](destination, read[i64](transfer_slot + 32))
+    }
+    unsafe { keel_carrier_release_wait_op(op, inline_op); free(frame) }
+    return outcome
+}
+
+pub fn wait_resource(source: usize, owner: usize, apply: WaitApply, data: usize, cancel: usize, deadline: i64) -> i32 {
+    if unsafe { keel_task_is_canceled() } { return WAIT_CANCELED }
+    let mut storage = empty_waiter()
+    let waiter = unsafe { builtin.addr(builtin.stack_addr(storage)) }
+    initialize_waiter(waiter, source, owner, apply, data, NO_ARM)
+    let register: WaitRegister = |arg: usize| { register_waiter(arg) }
+    return wait_blocking(waiter, wait_limits(cancel, deadline), register, data != 0, 0)
+}

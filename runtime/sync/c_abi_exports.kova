@@ -14,6 +14,11 @@ import rt.sync.select.{select_wait}
 import rt.sync.mpmc_wait.{mpmc_pump, mpmc_notify, mpmc_probe, mpmc_register, mpmc_finish_permit}
 import rt.sync.mpmc.{mpmc_ring, mpmc_create, mpmc_close, mpmc_pop, mpmc_apply, mpmc_claim_direct}
 
+import rt.sync.resources.{Predicate, resource_lock, resource_publish, resource_publish_one,
+                           resource_preceded, wait_native, wait_comutex, comutex_observe,
+                           completion_init, completion_signal, completion_wait}
+import rt.sync.waiters.{source_unlock}
+
 const PENDING: i32 = 0
 const READY: i32 = 1
 const CANCELED: i32 = 2
@@ -21,16 +26,7 @@ const CLOSED: i32 = 4
 const LAGGED: i32 = 5
 const MAX_VERSION: u64 = 18446744073709551615
 
-type Predicate = extern "C" fn(usize, usize, usize, usize, usize) -> i32
-
 extern "C" fn abort()
-extern "C" fn keel_sync_resource_lock(owner: usize) -> usize
-extern "C" fn keel_sync_resource_unlock(source: usize)
-extern "C" fn keel_sync_resource_publish(source: usize, owner: usize, waiters: usize)
-extern "C" fn keel_sync_wait_resource(
-    owner: usize, predicate: Predicate,
-    first: usize, second: usize, third: usize, cancel: *mut void, deadline: i64, fast: bool, lock_wait: bool, pin_data: bool,
-) -> i32
 
 @repr(.c)
 struct KovaOneshotState { value: i64, sent: bool, closed: bool }
@@ -58,16 +54,16 @@ fn oneshot_init(ch: *mut Oneshot) {
 @export("keel_oneshot_i64_send")
 fn oneshot_send(ch: *mut Oneshot, value: i64) -> bool {
     let owner = builtin.addr(ch)
-    let source = unsafe { keel_sync_resource_lock(owner) }
+    let source = unsafe { resource_lock(owner) }
     let state = unsafe { (*ch).state }
     if state.sent || state.closed {
-        unsafe { keel_sync_resource_unlock(source) }
+        unsafe { source_unlock(source) }
         return false
     }
     unsafe {
         let data = builtin.ptr_cast[*mut KovaOneshotState](ch)
         *data = KovaOneshotState { value: value, sent: true, closed: false }
-        keel_sync_resource_publish(source, owner, owner + sizeof[KovaOneshotState]() as usize)
+        resource_publish(source, owner, owner + sizeof[KovaOneshotState]() as usize)
     }
     return true
 }
@@ -89,16 +85,16 @@ fn oneshot_take(ch: *mut Oneshot, out: usize) -> i32 {
 
 @export("keel_oneshot_i64_try_recv")
 fn oneshot_try_recv(ch: *mut Oneshot, out: *mut i64) -> bool {
-    let source = unsafe { keel_sync_resource_lock(builtin.addr(ch)) }
+    let source = unsafe { resource_lock(builtin.addr(ch)) }
     let status = oneshot_take(ch, builtin.addr(out))
-    unsafe { keel_sync_resource_unlock(source) }
+    unsafe { source_unlock(source) }
     return status == READY
 }
 
 @export("keel_oneshot_i64_close")
 fn oneshot_close(ch: *mut Oneshot) {
     let owner = builtin.addr(ch)
-    let source = unsafe { keel_sync_resource_lock(owner) }
+    let source = unsafe { resource_lock(owner) }
     unsafe {
         let mut state = (*ch).state
         if !state.sent {
@@ -106,7 +102,7 @@ fn oneshot_close(ch: *mut Oneshot) {
             let data = builtin.ptr_cast[*mut KovaOneshotState](ch)
             *data = state
         }
-        keel_sync_resource_publish(source, owner, owner + sizeof[KovaOneshotState]() as usize)
+        resource_publish(source, owner, owner + sizeof[KovaOneshotState]() as usize)
     }
 }
 
@@ -115,7 +111,7 @@ fn oneshot_recv_wait(ch: *mut Oneshot, out: *mut i64, cancel: *mut void, deadlin
     let apply: Predicate = |owner: usize, slot: usize, _b: usize, _c: usize, _node: usize| {
         return oneshot_take(unsafe { ptr.from_addr[*mut Oneshot](owner) }, slot)
     }
-    return unsafe { keel_sync_wait_resource(builtin.addr(ch), apply, builtin.addr(out), 0, 0, cancel, deadline, false, false, builtin.addr(out) != 0) }
+    return unsafe { wait_native(builtin.addr(ch), apply, builtin.addr(out), 0, 0, cancel, deadline, false, false, builtin.addr(out) != 0) }
 }
 
 @export("keel_watch_i64_init")
@@ -126,13 +122,13 @@ fn watch_init(ch: *mut Watch, initial: i64) {
 @export("keel_watch_i64_send")
 fn watch_send(ch: *mut Watch, value: i64) {
     let owner = builtin.addr(ch)
-    let source = unsafe { keel_sync_resource_lock(owner) }
+    let source = unsafe { resource_lock(owner) }
     unsafe {
         let version = (*ch).state.version
         if version == MAX_VERSION { abort() }
         let data = builtin.ptr_cast[*mut KovaWatchState](ch)
         *data = KovaWatchState { value: value, version: version + 1 }
-        keel_sync_resource_publish(source, owner, owner + sizeof[KovaWatchState]() as usize)
+        resource_publish(source, owner, owner + sizeof[KovaWatchState]() as usize)
     }
 }
 
@@ -148,9 +144,9 @@ fn watch_take(ch: *const Watch, cursor: *mut u64, out: usize) -> bool {
 @export("keel_watch_i64_changed")
 fn watch_changed(ch: *const Watch, cursor: *mut u64, out: *mut i64) -> bool {
     if builtin.addr(cursor) == 0 { return false }
-    let source = unsafe { keel_sync_resource_lock(builtin.addr(ch)) }
+    let source = unsafe { resource_lock(builtin.addr(ch)) }
     let changed = watch_take(ch, cursor, builtin.addr(out))
-    unsafe { keel_sync_resource_unlock(source) }
+    unsafe { source_unlock(source) }
     return changed
 }
 
@@ -164,7 +160,7 @@ fn watch_changed_wait(ch: *const Watch, cursor: *mut u64, out: *mut i64,
             READY
         } else { PENDING }
     }
-    return unsafe { keel_sync_wait_resource(builtin.addr(ch), apply, seen, builtin.addr(out), 0, cancel, deadline, false, false, true) }
+    return unsafe { wait_native(builtin.addr(ch), apply, seen, builtin.addr(out), 0, cancel, deadline, false, false, true) }
 }
 
 @export("keel_broadcast_i64_init")
@@ -175,22 +171,22 @@ fn broadcast_init(ch: *mut Broadcast) {
 @export("keel_broadcast_i64_send")
 fn broadcast_send(ch: *mut Broadcast, value: i64) {
     let owner = builtin.addr(ch)
-    let source = unsafe { keel_sync_resource_lock(owner) }
+    let source = unsafe { resource_lock(owner) }
     unsafe {
         let head = (*ch).state.head_seq
         if head == MAX_VERSION { abort() }
         let sequence = ptr.from_addr[*mut u64](owner + sizeof[[16]i64]() as usize)
         ptr_store[i64](builtin.lossy_to[i64](owner), builtin.lossy_to[i64](head % 16), value)
         *sequence = head + 1
-        keel_sync_resource_publish(source, owner, owner + sizeof[KovaBroadcastState]() as usize)
+        resource_publish(source, owner, owner + sizeof[KovaBroadcastState]() as usize)
     }
 }
 
 @export("keel_broadcast_i64_subscribe")
 fn broadcast_subscribe(ch: *const Broadcast) -> u64 {
-    let source = unsafe { keel_sync_resource_lock(builtin.addr(ch)) }
+    let source = unsafe { resource_lock(builtin.addr(ch)) }
     let cursor = unsafe { (*ch).state.head_seq }
-    unsafe { keel_sync_resource_unlock(source) }
+    unsafe { source_unlock(source) }
     return cursor
 }
 
@@ -217,9 +213,9 @@ fn broadcast_take(ch: *const Broadcast, cursor: *mut u64, out: usize, skipped: u
 @export("keel_broadcast_i64_try_recv")
 fn broadcast_try_recv(ch: *const Broadcast, cursor: *mut u64, out: *mut i64, skipped: *mut u64) -> i32 {
     if builtin.addr(cursor) == 0 { return 1 }
-    let source = unsafe { keel_sync_resource_lock(builtin.addr(ch)) }
+    let source = unsafe { resource_lock(builtin.addr(ch)) }
     let status = broadcast_take(ch, cursor, builtin.addr(out), builtin.addr(skipped))
-    unsafe { keel_sync_resource_unlock(source) }
+    unsafe { source_unlock(source) }
     if status == READY { return 0 }
     return if status == LAGGED { 2 } else { 1 }
 }
@@ -233,15 +229,11 @@ fn broadcast_recv_wait(ch: *const Broadcast, cursor: *mut u64, out: *mut i64, sk
         return unsafe { broadcast_take(ptr.from_addr[*const Broadcast](owner), ptr.from_addr[*mut u64](version), slot, lost) }
     }
     return unsafe {
-        keel_sync_wait_resource(builtin.addr(ch), apply, seen, builtin.addr(out), builtin.addr(skipped), cancel, deadline, false, false, true)
+        wait_native(builtin.addr(ch), apply, seen, builtin.addr(out), builtin.addr(skipped), cancel, deadline, false, false, true)
     }
 }
 
-extern "C" fn keel_sync_resource_publish_one(source: usize, owner: usize, waiters: usize)
-extern "C" fn keel_sync_resource_preceded(owner: usize, node: usize, modes: u32) -> bool
 extern "C" fn keel_task_is_canceled() -> bool
-extern "C" fn keel_sync_comutex_observe(owner: usize, acquired: bool)
-extern "C" fn keel_sync_wait_comutex(owner: usize, predicate: Predicate, cancel: *mut void, deadline: i64) -> i32
 
 @export("keel_comutex_init")
 fn comutex_init(mutex: *mut bool) { unsafe { *mutex = false } }
@@ -258,11 +250,11 @@ fn comutex_take(owner: usize) -> i32 {
 @export("keel_comutex_try_lock")
 fn comutex_try_lock(mutex: *mut bool) -> bool {
     let owner = builtin.addr(mutex)
-    let source = unsafe { keel_sync_resource_lock(owner) }
+    let source = unsafe { resource_lock(owner) }
     let status = comutex_take(owner)
     unsafe {
-        if status == READY { keel_sync_comutex_observe(owner, true) }
-        keel_sync_resource_unlock(source)
+        if status == READY { comutex_observe(owner, true) }
+        source_unlock(source)
     }
     return status == READY
 }
@@ -272,17 +264,17 @@ fn comutex_lock(mutex: *mut bool, cancel: *mut void, deadline: i64) -> i32 {
     let apply: Predicate = |owner: usize, _a: usize, _b: usize, _c: usize, _node: usize| {
         return comutex_take(owner)
     }
-    return unsafe { keel_sync_wait_comutex(builtin.addr(mutex), apply, cancel, deadline) }
+    return unsafe { wait_comutex(builtin.addr(mutex), apply, cancel, deadline) }
 }
 
 @export("keel_comutex_unlock")
 fn comutex_unlock(mutex: *mut bool) {
     let owner = builtin.addr(mutex)
-    let source = unsafe { keel_sync_resource_lock(owner) }
+    let source = unsafe { resource_lock(owner) }
     unsafe {
         *mutex = false
-        keel_sync_comutex_observe(owner, false)
-        keel_sync_resource_publish(source, owner, 0)
+        comutex_observe(owner, false)
+        resource_publish(source, owner, 0)
     }
 }
 
@@ -306,9 +298,9 @@ fn semaphore_take(owner: usize) -> i32 {
 @export("keel_semaphore_try_acquire")
 fn semaphore_try_acquire(sem: *mut Semaphore) -> bool {
     let owner = builtin.addr(sem)
-    let source = unsafe { keel_sync_resource_lock(owner) }
+    let source = unsafe { resource_lock(owner) }
     let status = semaphore_take(owner)
-    unsafe { keel_sync_resource_unlock(source) }
+    unsafe { source_unlock(source) }
     return status == READY
 }
 
@@ -317,18 +309,18 @@ fn semaphore_acquire_wait(sem: *mut Semaphore, cancel: *mut void, deadline: i64)
     let apply: Predicate = |owner: usize, _a: usize, _b: usize, _c: usize, _node: usize| {
         return semaphore_take(owner)
     }
-    return unsafe { keel_sync_wait_resource(builtin.addr(sem), apply, 0, 0, 0, cancel, deadline, true, false, false) }
+    return unsafe { wait_native(builtin.addr(sem), apply, 0, 0, 0, cancel, deadline, true, false, false) }
 }
 
 @export("keel_semaphore_release")
 fn semaphore_release(sem: *mut Semaphore) {
     let owner = builtin.addr(sem)
-    let source = unsafe { keel_sync_resource_lock(owner) }
+    let source = unsafe { resource_lock(owner) }
     unsafe {
         let permits = ptr.from_addr[*mut i64](owner)
         if *permits == 9223372036854775807 { abort() }
         *permits = *permits + 1
-        keel_sync_resource_publish_one(source, owner, owner + sizeof[i64]() as usize)
+        resource_publish_one(source, owner, owner + sizeof[i64]() as usize)
     }
 }
 
@@ -353,12 +345,12 @@ fn rw_take(owner: usize, mode: usize, node: usize) -> i32 {
         if state.poisoned || (mode == RW_UPGRADE && !state.has_upgrader) { return CLOSED }
         if state.writing { return PENDING }
         if mode == RW_READ {
-            if state.readers == 2147483647 || keel_sync_resource_preceded(owner, node, EXCLUSIVE_MODES) {
+            if state.readers == 2147483647 || resource_preceded(owner, node, EXCLUSIVE_MODES) {
                 return PENDING
             }
             state.readers += 1
         } else if mode == RW_UPGRADABLE {
-            if state.has_upgrader || keel_sync_resource_preceded(owner, node, EXCLUSIVE_MODES) {
+            if state.has_upgrader || resource_preceded(owner, node, EXCLUSIVE_MODES) {
                 return PENDING
             }
             state.has_upgrader = true
@@ -374,9 +366,9 @@ fn rw_take(owner: usize, mode: usize, node: usize) -> i32 {
 
 fn rw_try(rw: *mut UpgradableRwlock, mode: usize) -> bool {
     let owner = builtin.addr(rw)
-    let source = unsafe { keel_sync_resource_lock(owner) }
+    let source = unsafe { resource_lock(owner) }
     let status = rw_take(owner, mode, 0)
-    unsafe { keel_sync_resource_unlock(source) }
+    unsafe { source_unlock(source) }
     return status == READY
 }
 
@@ -386,24 +378,24 @@ fn rw_wait(rw: *mut UpgradableRwlock, mode: usize, cancel: *mut void, deadline: 
     let apply: Predicate = |resource: usize, requested: usize, _b: usize, _c: usize, node: usize| {
         return rw_take(resource, requested, node)
     }
-    let status = unsafe { keel_sync_wait_resource(owner, apply, mode, 0, 0, cancel, deadline, false, true, true) }
+    let status = unsafe { wait_native(owner, apply, mode, 0, 0, cancel, deadline, false, true, true) }
     // A canceled exclusive waiter may have been holding back readers.
     if status != READY && (mode == RW_WRITE || mode == RW_UPGRADE) {
-        unsafe { keel_sync_resource_publish(keel_sync_resource_lock(owner), owner, 0) }
+        unsafe { resource_publish(resource_lock(owner), owner, 0) }
     }
     return status
 }
 
 fn rw_release(rw: *mut UpgradableRwlock, mode: usize) {
     let owner = builtin.addr(rw)
-    let source = unsafe { keel_sync_resource_lock(owner) }
+    let source = unsafe { resource_lock(owner) }
     unsafe {
         let mut state = *rw
         if mode == RW_READ && state.readers > 0 { state.readers -= 1 }
         if mode == RW_UPGRADABLE { state.has_upgrader = false }
         if mode == RW_WRITE { state.writing = false }
         *rw = state
-        keel_sync_resource_publish(source, owner, 0)
+        resource_publish(source, owner, 0)
     }
 }
 
@@ -478,9 +470,12 @@ extern "C" fn keel_sync_once_map_allocate() -> *mut void
 @export("keel_once_init")
 fn once_init_abi(once: *mut u8) { unsafe { *once = 0 } }
 
-@export("keel_sync_once_elect")
-fn once_elect_abi(owner: usize, _a: usize, _b: usize, _c: usize, _node: usize) -> i32 {
-    return once_elect(owner)
+@export("keel_sync_wait_once")
+fn once_wait_abi(owner: usize, cancel: *mut void, deadline: i64) -> i32 {
+    let elect: Predicate = |address: usize, _a: usize, _b: usize, _c: usize, _node: usize| {
+        return once_elect(address)
+    }
+    return wait_native(owner, elect, 0, 0, 0, cancel, deadline, false, false, true)
 }
 
 @export("keel_sync_once_publish")
@@ -602,9 +597,6 @@ fn channel_cancel_send(ch: *mut void, op: *mut void, node: *mut void) {
     unsafe { keel_mpmc_chan_wait_op_cancel_recv(ch, op, node) }
 }
 
-extern "C" fn keel_completion_init(completion: *mut bool)
-extern "C" fn keel_completion_signal(completion: *mut bool)
-extern "C" fn keel_completion_wait(completion: *mut bool, cancel: *mut void, deadline: i64) -> i32
 extern "C" fn keel_sync_vsupervisor_create(ws: usize, local: usize, limit: usize) -> *mut void
 extern "C" fn keel_sync_task_group_spawn(group: *mut void, entry: *const void, arg: *mut void) -> i32
 extern "C" fn keel_sync_task_group_stop(group: *mut void)
@@ -628,21 +620,21 @@ fn wait_queue_remove_abi(queue: *mut KovaLegacyWaitQueue, node: *mut void) -> bo
 fn completion_done_abi(completion: *const bool) -> bool {
     let owner = builtin.addr(completion)
     if owner == 0 { return false }
-    let source = unsafe { keel_sync_resource_lock(owner) }
+    let source = unsafe { resource_lock(owner) }
     let done = unsafe { *completion }
-    unsafe { keel_sync_resource_unlock(source) }
+    unsafe { source_unlock(source) }
     return done
 }
 
 @export("keel_shutdown_init")
-fn shutdown_init_abi(shutdown: *mut bool) { unsafe { keel_completion_init(shutdown) } }
+fn shutdown_init_abi(shutdown: *mut bool) { unsafe { completion_init(builtin.addr(shutdown)) } }
 
 @export("keel_shutdown_trigger")
-fn shutdown_trigger_abi(shutdown: *mut bool) { unsafe { keel_completion_signal(shutdown) } }
+fn shutdown_trigger_abi(shutdown: *mut bool) { unsafe { completion_signal(builtin.addr(shutdown)) } }
 
 @export("keel_shutdown_wait")
 fn shutdown_wait_abi(shutdown: *mut bool, cancel: *mut void, deadline: i64) -> i32 {
-    return unsafe { keel_completion_wait(shutdown, cancel, deadline) }
+    return unsafe { completion_wait(builtin.addr(shutdown), builtin.addr(cancel), deadline) }
 }
 
 @export("keel_task_scope_group_init")

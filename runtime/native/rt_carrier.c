@@ -19,6 +19,7 @@
 #include "flight_recorder.h"
 #pragma weak keel_obs_flight_lock_tracking
 #pragma weak keel_obs_flight_lock_wait
+#pragma weak keel_obs_flight_comutex
 #endif
 
 #include <errno.h>
@@ -995,6 +996,22 @@ keel_os_cond_t* keel_os_cond_create(void) {
 }
 
 void keel_carrier_spin_yield(void) { keel_wait_spin_yield(); }
+
+bool keel_obs_comutex_tracking(void) {
+#if defined(__linux__)
+    return keel_obs_flight_comutex && keel_obs_flight_lock_tracking && keel_obs_flight_lock_tracking();
+#else
+    return false;
+#endif
+}
+
+void keel_obs_comutex_event(const void* lock, uint64_t task, int32_t event) {
+#if defined(__linux__)
+    keel_obs_flight_comutex(lock, task, (keel_flight_mutex_action_t)event);
+#else
+    (void)lock; (void)task; (void)event;
+#endif
+}
 
 int32_t keel_obs_holder_snapshot(const void* lock, uint64_t waiter, uint32_t site, uint64_t owner) {
 #if defined(__linux__)
