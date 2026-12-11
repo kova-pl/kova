@@ -55,6 +55,49 @@ class Kov1433Tests(unittest.TestCase):
             self.skipTest(f"{name} is required")
         return path
 
+    def test_freestanding_archive_visibility_and_dual_member_link(self):
+        ar = self.tool("llvm-ar")
+        readobj = self.tool("llvm-readobj")
+        linker = self.tool("wasm-ld")
+        producer = self.source("""
+fn private_helper(value: i64) -> i64 { return value + 1 }
+@export("producer")
+fn supply(value: i64) -> i64 { return private_helper(value) }
+""", "producer.kova")
+        consumer = self.source("""
+extern "C" fn producer(value: i64) -> i64
+@export("consumer")
+fn consume(value: i64) -> i64 { return unsafe { producer(value) } }
+""", "consumer.kova")
+        target = "--target=wasm32-unknown-unknown"
+        for mode in ("standalone", "layered"):
+            with self.subTest(mode=mode):
+                flag = "--freestanding-archive" if mode == "standalone" else "--freestanding-archive=layered"
+                ir, _ = self.run_command(self.compiler, "check", producer, target, flag, "--emit-llvm", "-O0")
+                self.assertNotIn("wasm-export-name", ir)
+                self.assertRegex(ir, r"define internal [^\n]*@keel_fn_[^\n]*private_helper")
+                visibility = "hidden " if mode == "standalone" else ""
+                self.assertRegex(ir, rf"define {visibility}i64 @producer\(")
+                objects = []
+                for source in (producer, consumer):
+                    obj = self.work / f"{source.stem}-{mode}.o"
+                    self.run_command(self.compiler, "build", source, target, flag, "--emit-obj", "-Oz", "-o", obj)
+                    objects.append(obj)
+                archive = self.work / f"{mode}.a"
+                self.run_command(ar, "rcs", archive, *objects)
+                symbols, _ = self.run_command(readobj, "--symbols", archive)
+                self.assertRegex(symbols, r"Name: producer\b")
+                self.assertRegex(symbols, r"Name: consumer\b")
+                self.assertNotRegex(symbols, r"\bEXPORTED\b")
+                wasm = self.work / f"{mode}.wasm"
+                self.run_command(linker, "--no-entry", "--export=consumer", archive, "-o", wasm)
+                self.assertEqual(wasm.read_bytes()[:4], b"\0asm")
+
+        archive = self.work / "driver.a"
+        self.run_command(self.compiler, "build", producer, target, "--freestanding-archive", "-o", archive)
+        members, _ = self.run_command(ar, "t", archive)
+        self.assertEqual(members.splitlines(), ["module.o"])
+
     def test_no_sanitize_requires_internal_no_suspend_function(self):
         for code in ("@no_suspend\n@no_sanitize\nfn f() {}",
                      "package runtime.kov1433\n@no_sanitize\nfn f() {}",

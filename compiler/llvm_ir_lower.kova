@@ -42,6 +42,7 @@ pub struct LilLowerOptions {
     pub coff_executable: bool = false,
     pub export_only: bool = false,
     pub bench_profile: bool = false,
+    pub freestanding_archive: String = "",
 }
 
 pub struct LilLowerResult {
@@ -199,6 +200,7 @@ pub struct LilBackendOptions {
     pub opt_level: i64 = 0,
     pub keep_object: String = "",
     pub sanitizer: u32 = 0,
+    pub freestanding_archive: String = "",
     pub export_only: bool = false,
     pub retain_debug_object: bool = false,
     pub split_dwarf_name: String = "",
@@ -323,7 +325,9 @@ fn lil_backend_build(backend: LilBackend, kir: String, output: String,
     }
     let storage = Vec[Bytes].new()
     defer lil_free_storage(storage)
-    let cgu = lil_cgu_open(options, kind <= 2 || kind == 4, storage) catch message {
+    let pic = if options.freestanding_archive != "" { options.freestanding_archive == "layered" }
+        else { kind <= 2 || kind == 4 }
+    let cgu = lil_cgu_open(options, pic, storage) catch message {
         return lil_backend_status(3, message)
     }
     defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
@@ -331,7 +335,7 @@ fn lil_backend_build(backend: LilBackend, kir: String, output: String,
     let coro = unsafe { keel_env_get("KEEL_CORO_MODE") }
     let release = lil_can_shard_release(options, kind, cgu.target)
     let requested = lil_requested_cgus(options, kind, coro, cgu.target, configured)
-    let shardable = requested >= 0 && backend.hooks.transform.is_none()
+    let shardable = requested >= 0 && options.freestanding_archive == "" && backend.hooks.transform.is_none()
     let services: Option[LilCacheServices] = if shardable && (options.opt_level == 0 || release) {
         backend.cache_services
     } else { None }
@@ -443,12 +447,14 @@ fn lil_backend_build(backend: LilBackend, kir: String, output: String,
 pub fn lil_backend_emit_native_object(backend: LilBackend, kir: String, output: String,
     options: LilBackendOptions) -> LilBackendResult {
     lil_reset(backend)
-    if output == "" || lil_target_kind(options.target) != 1 {
+    if output == "" || (lil_target_kind(options.target) != 1 && options.freestanding_archive == "") {
         return lil_backend_status(1, "native object emission requires a native target and output path")
     }
     let storage = Vec[Bytes].new()
     defer lil_free_storage(storage)
-    let cgu = lil_cgu_open(options, true, storage) catch message { return lil_backend_status(3, message) }
+    let cgu = lil_cgu_open(options, options.freestanding_archive != "standalone", storage) catch message {
+        return lil_backend_status(3, message)
+    }
     defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
     let parse_start = lil_now()
     let parsed = lkp_parse_kir(kir) catch message {
@@ -489,6 +495,11 @@ pub fn lil_backend_link_kir_with_symbols(backend: LilBackend, kir: String, outpu
 pub fn lil_backend_link_wasm_kir_ex(backend: LilBackend, kir: String, output: String,
                                     options: LilBackendOptions, layered: bool) -> LilBackendResult {
     return lil_backend_build(backend, kir, output, options, if layered { 4 } else { 3 })
+}
+
+pub fn lil_backend_link_wasm_archive(backend: LilBackend, kir: String, output: String,
+                                     options: LilBackendOptions) -> LilBackendResult {
+    return lil_backend_build(backend, kir, output, options, 0)
 }
 
 pub fn lil_backend_link_shared_kir_ex(backend: LilBackend, kir: String, output: String,
@@ -568,7 +579,7 @@ pub fn lil_backend_inspect_kir_target(backend: LilBackend, kir: String, options:
     if request.emit_llvm {
         let storage = Vec[Bytes].new()
         defer lil_free_storage(storage)
-        let cgu = lil_cgu_open(options, false, storage) catch message {
+        let cgu = lil_cgu_open(options, options.freestanding_archive == "layered", storage) catch message {
             // Release builds may lack the foreign target machine.
             let layout = lil_c_native_data_layout(options.target)
             if options.opt_level != 0 || layout == "" { return Err(message) }
