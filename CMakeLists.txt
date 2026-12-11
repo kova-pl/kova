@@ -613,7 +613,7 @@ set(_keel_wasm_micro_sources
 set(_keel_wasm_gc_sources runtime/mem/gc_pal.c)
 set(_keel_wasm_collections_sources runtime/native/rt_collections.c)
 set(_keel_wasm_bytes_sources runtime/native/rt_bytes.c)
-set(_keel_wasm_err_sources runtime/native/rt_err_cold.c)
+set(_keel_wasm_err_sources runtime/native/rt_err_cold.c runtime/native/rt_cold_storage_pal.c)
 set(_keel_wasm_json_sources runtime/native/rt_wasm_json.c)
 set(_keel_wasm_debug_sources runtime/native/rt_wasm_debug.c)
 set(_keel_wasm_task_sources runtime/native/rt_task_local.c)
@@ -667,7 +667,8 @@ if(NOT KEEL_PREBUILT_RUNTIME_DIR AND NOT _keel_compiler_only)
     set(_kova_cold_roots
         "${CMAKE_CURRENT_SOURCE_DIR}/runtime/err/cold_view.kova"
         "${CMAKE_CURRENT_SOURCE_DIR}/runtime/err/cold_records.kova"
-        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/err/cold_aggregate.kova")
+        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/err/cold_aggregate.kova"
+        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/err/cold_storage.kova")
 endif()
 
 # Use a target-capable Clang independently of the host C/C++ compiler.
@@ -783,8 +784,10 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
                 list(APPEND objects "${directory}/standalone/${pure_stem}.o")
             endif()
             if(pack STREQUAL "err")
-                list(APPEND objects "${directory}/standalone/cold_view.o" "${directory}/standalone/cold_records.o"
-                    "${directory}/standalone/cold_aggregate.o")
+                foreach(piece IN LISTS _kova_cold_roots)
+                    get_filename_component(stem "${piece}" NAME_WE)
+                    list(APPEND objects "${directory}/standalone/${stem}.o")
+                endforeach()
             endif()
             keel_add_wasm_archive("${pack}_${arch}" ${objects})
             if(pack STREQUAL "micro")
@@ -799,8 +802,10 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
                 list(APPEND objects "${directory}/pic/${pure_stem}.o")
             endif()
             if(pack STREQUAL "err")
-                list(APPEND objects "${directory}/pic/cold_view.o" "${directory}/pic/cold_records.o"
-                    "${directory}/pic/cold_aggregate.o")
+                foreach(piece IN LISTS _kova_cold_roots)
+                    get_filename_component(stem "${piece}" NAME_WE)
+                    list(APPEND objects "${directory}/pic/${stem}.o")
+                endforeach()
             endif()
             keel_add_wasm_archive("${pack}_${arch}_pic" ${objects})
             if(NOT pack STREQUAL "debug")

@@ -14,3 +14,20 @@ keel_cold_err_t keel_cold_err_group(keel_cold_err_t causes) {
     (void)causes;
     abort();
 }
+
+keel_cold_err_t keel_cold_err_next_cause(keel_cold_err_t error) {
+    (void)error;
+    abort();
+}
+
+void keel_cold_err_link_cause(keel_cold_err_t previous, keel_cold_err_t next) {
+    (void)previous;
+    (void)next;
+    abort();
+}
+
+void keel_cold_err_free(keel_cold_err_t error) {
+    if (error) abort();
+}
+
+int64_t keel_cold_err_live_count(void) { return 0; }

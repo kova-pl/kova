@@ -1,7 +1,7 @@
 //! Copy view cursors and transfer each input packet's storage once.
 package rt.err.cold_aggregate
 
-import rt.err.cold_layout.{KovaColdErrorBlock, KovaColdErrorFrame, KovaColdErrorPacket, KovaColdErrorView, KovaColdPacketStorage, kova_cold_first, kova_cold_owner, kova_cold_view}
+import rt.err.cold_layout.{KovaColdErrorFrame, KovaColdErrorPacket, KovaColdErrorView, kova_cold_first, kova_cold_mut_view, kova_cold_owner, kova_cold_packet_storage, kova_cold_view}
 
 extern "C" fn keel_cold_err_new(code: *const u8, message: *const u8, site: u32) -> i64
 extern "C" fn keel_cold_err_free(handle: i64)
@@ -42,14 +42,6 @@ fn kova_cold_next_child(mut input: KovaColdChildren) -> KovaColdChildren {
         }
     }
     return input
-}
-
-fn kova_cold_mut_view(handle: i64) -> *mut KovaColdErrorView {
-    return unsafe { ptr.from_addr[*mut KovaColdErrorView](builtin.lossy_to[usize](handle)) }
-}
-
-fn kova_cold_storage(packet: *mut KovaColdErrorPacket) -> *mut KovaColdPacketStorage {
-    return unsafe { ptr.from_addr[*mut KovaColdPacketStorage](builtin.addr(packet) + sizeof[KovaColdErrorView]() as usize) }
 }
 
 fn kova_cold_branch_view(branch: *mut KovaColdBranch) -> i64 {
@@ -120,7 +112,7 @@ fn kova_cold_prepare_branches(packet: *mut KovaColdErrorPacket, children: KovaCo
         while input.current != 0 {
             let view = kova_cold_view(input.current)
             let owner = ptr.from_addr[*mut KovaColdErrorPacket](builtin.addr((*view).prefix.packet))
-            let storage = kova_cold_storage(owner)
+            let storage = kova_cold_packet_storage(owner)
             let mut state = *storage
             if !state.aggregate_seen {
                 if state.pins > 9223372036854775807 - plan.pins {
@@ -157,7 +149,7 @@ fn kova_cold_clear_seen(children: KovaColdChildren) {
         let mut input = kova_cold_next_child(children)
         while input.current != 0 {
             let view = *kova_cold_view(input.current)
-            let storage = kova_cold_storage(ptr.from_addr[*mut KovaColdErrorPacket](builtin.addr(view.prefix.packet)))
+            let storage = kova_cold_packet_storage(ptr.from_addr[*mut KovaColdErrorPacket](builtin.addr(view.prefix.packet)))
             let mut state = *storage
             state.aggregate_seen = false
             *storage = state
@@ -199,7 +191,7 @@ fn kova_cold_aggregate(code: *const u8, message: *const u8, site: u32, children:
         if handle == 0 { return 0 }
         let root = kova_cold_mut_view(handle)
         let packet = kova_cold_owner(handle)
-        let storage = kova_cold_storage(packet)
+        let storage = kova_cold_packet_storage(packet)
         let mut input = kova_cold_next_child(children)
         // Resolve every view before moving any owner's block list.
         while input.current != 0 {
@@ -224,12 +216,14 @@ fn kova_cold_aggregate(code: *const u8, message: *const u8, site: u32, children:
         while input.current != 0 {
             let view = *kova_cold_view(input.current)
             let owner = ptr.from_addr[*mut KovaColdErrorPacket](builtin.addr(view.prefix.packet))
-            let owner_storage = kova_cold_storage(owner)
+            let owner_storage = kova_cold_packet_storage(owner)
             let mut source = *owner_storage
             let use_copy = builtin.addr(source.blocks) == 0 || builtin.addr((*view.prefix.last_leaf).next) != 0
             if builtin.addr(source.blocks) != 0 {
                 let last = result.tail
-                *last = KovaColdErrorBlock { next: source.blocks }
+                let mut block = *last
+                block.next = source.blocks
+                *last = block
                 result.tail = source.tail
                 source.blocks = ptr.from_addr[*mut KovaColdErrorBlock](0)
                 source.owner = packet
