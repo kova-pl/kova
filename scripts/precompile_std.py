@@ -11,7 +11,7 @@ import subprocess
 import tarfile
 import tempfile
 
-from generate_std_capability_index import generate, scan_std, signatures_in_module
+from generate_std_capability_index import FILE_LIST, generate, scan_std, signatures_in_module
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -112,10 +112,13 @@ def precompile(args, root, staging):
 
 def write_archive(output, cache, index, triple):
     files = [
-        (f"{prefix}/{file.relative_to(directory).as_posix()}", file)
-        for prefix, directory in ((f"std/cache/{triple}", cache), ("index", index))
-        for file in directory.rglob("*") if file.is_file()
+        (f"std/cache/{triple}/{file.relative_to(cache).as_posix()}", file)
+        for file in cache.rglob("*") if file.is_file()
     ]
+    files.extend(
+        (f"index/{name}", index / name)
+        for name in (index / FILE_LIST).read_text(encoding="ascii").splitlines()
+    )
     with output.open("wb") as stream, gzip.GzipFile(fileobj=stream, filename="", mode="wb", mtime=0) as compressed:
         with tarfile.open(fileobj=compressed, mode="w|", format=tarfile.PAX_FORMAT) as archive:
             for name, path in sorted(files):

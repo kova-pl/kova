@@ -10,6 +10,8 @@ from audit_std_core_boundaries import keel_imports, mask_keel_source
 
 
 LEVEL_ZERO_LIMIT = 550
+SUMMARY_FILE = "std_capability_index.json"
+FILE_LIST = "std_capability_files.txt"
 PUBLIC_STABILITIES = {"Stable", "Beta"}
 PACKAGE = r"std(?:\.[A-Za-z_]\w*)+"
 PACKAGE_LINE = re.compile(rf"(?m)^package\s+({PACKAGE})[ \t]*$")
@@ -161,7 +163,11 @@ def generate(root, destination):
     for path in signature_dir.glob("std.*.txt"):
         if path.name not in expected:
             path.unlink()
-    (destination / "std_capability_index.json").write_text(summary, encoding="ascii", newline="\n")
+    (destination / SUMMARY_FILE).write_text(summary, encoding="ascii", newline="\n")
+    (destination / FILE_LIST).write_text(
+        SUMMARY_FILE + "\n" + "".join(f"std/{name}\n" for name in sorted(expected)),
+        encoding="ascii", newline="\n",
+    )
 
 
 def main():

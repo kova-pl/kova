@@ -2203,17 +2203,29 @@ set(_kova_std_index_script "${CMAKE_CURRENT_SOURCE_DIR}/scripts/generate_std_cap
 set(_kova_std_policy "${CMAKE_CURRENT_SOURCE_DIR}/contracts/std_core_manifest.json")
 set(_kova_std_index_dir "${CMAKE_CURRENT_BINARY_DIR}/index")
 set(_kova_std_index "${_kova_std_index_dir}/std_capability_index.json")
+set(_kova_std_index_files "${_kova_std_index_dir}/std_capability_files.txt")
 list(JOIN _keel_std_sources "\n" _kova_std_index_sources)
 file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/kova_std_index_sources.txt"
     CONTENT "@_kova_std_index_sources@\n" @ONLY)
-add_custom_command(OUTPUT "${_kova_std_index}"
+add_custom_command(OUTPUT "${_kova_std_index}" "${_kova_std_index_files}"
     COMMAND "${Python3_EXECUTABLE}" "${_kova_std_index_script}" --out "${_kova_std_index_dir}"
     DEPENDS "${_kova_std_index_script}" "${_kova_std_policy}" ${_keel_std_sources}
         scripts/audit_std_core_boundaries.py "${CMAKE_CURRENT_BINARY_DIR}/kova_std_index_sources.txt"
     VERBATIM
     COMMENT "Generating the offline std capability index")
-add_custom_target(std-capability-index ALL DEPENDS "${_kova_std_index}")
-install(DIRECTORY "${_kova_std_index_dir}/" DESTINATION index OPTIONAL)
+add_custom_target(std-capability-index DEPENDS "${_kova_std_index}" "${_kova_std_index_files}")
+add_dependencies(kova std-capability-index)
+string(CONFIGURE [=[
+    if(EXISTS "@_kova_std_index_files@")
+        file(STRINGS "@_kova_std_index_files@" _index_files)
+        foreach(_file IN LISTS _index_files)
+            get_filename_component(_directory "${_file}" DIRECTORY)
+            file(INSTALL DESTINATION "${CMAKE_INSTALL_PREFIX}/index/${_directory}"
+                TYPE FILE FILES "@_kova_std_index_dir@/${_file}")
+        endforeach()
+    endif()
+]=] _kova_std_index_install @ONLY)
+install(CODE "${_kova_std_index_install}")
 
 set(KOVA_STD_TARGETS "" CACHE STRING "Semicolon-separated target triples for std-precompile (default: host)")
 set(_kova_std_targets ${KOVA_STD_TARGETS})
@@ -2244,7 +2256,7 @@ if(KEEL_WASM_AR AND _kova_std_targets)
             COMMAND "${Python3_EXECUTABLE}" "${_kova_std_precompile}"
                 --out "${_kova_std_sdk}" --target "${triple}" --kova "${_keel_public_exe}"
                 --ar "${KEEL_WASM_AR}" --clang "${KEEL_WASM_CLANG}" --index "${_kova_std_index_dir}"
-            DEPENDS kova "${_keel_stage1_exe}" "${_kova_std_precompile}" "${_kova_std_index}"
+            DEPENDS kova "${_keel_stage1_exe}" "${_kova_std_precompile}" "${_kova_std_index}" "${_kova_std_index_files}"
                 ${_keel_std_sources} ${_keel_tier0_sources}
             WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
             COMMENT "Precompiling std batteries for ${triple}"
