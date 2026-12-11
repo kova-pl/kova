@@ -361,37 +361,6 @@ _Static_assert(offsetof(keel_mpmc_chan_t, enqueue_pos) == 64, "channel enqueue o
 _Static_assert(offsetof(keel_mpmc_chan_t, dequeue_pos) == 128, "channel dequeue offset");
 _Static_assert(offsetof(keel_mpmc_chan_t, closed) == 192, "channel close offset");
 
-static void chan_free(void* ptr) {
-#if defined(_WIN32)
-    _aligned_free(ptr);
-#else
-    free(ptr);
-#endif
-}
-
-keel_mpmc_chan_t* keel_sync_channel_allocate(size_t ring_size) {
-    if (ring_size > (SIZE_MAX - sizeof(keel_mpmc_chan_t)) / sizeof(keel_mpmc_slot_t)) return NULL;
-    size_t bytes = sizeof(keel_mpmc_chan_t) + ring_size * sizeof(keel_mpmc_slot_t);
-#if defined(_WIN32)
-    keel_mpmc_chan_t* ch = _aligned_malloc(bytes, 64);
-#else
-    keel_mpmc_chan_t* ch = aligned_alloc(64, bytes);
-#endif
-    if (!ch) return NULL;
-    memset(ch, 0, sizeof(*ch));
-    if (!source_init(&ch->source)) {
-        chan_free(ch);
-        return NULL;
-    }
-    ch->slots = ch->buffer;
-    atomic_init(&ch->enqueue_pos, 0);
-    atomic_init(&ch->dequeue_pos, 0);
-    atomic_init(&ch->closed, 0);
-    atomic_init(&ch->recv_waiters, 0);
-    atomic_init(&ch->send_waiters, 0);
-    return ch;
-}
-
 extern int32_t keel_sync_channel_apply(keel_mpmc_chan_t* ch, bool send, bool reserve,
                                         int64_t value, int64_t* out, keel_wait_op_t* receiver);
 
@@ -432,13 +401,6 @@ static void channel_retire(sync_waiter_t* waiter) {
 }
 
 void keel_sync_channel_pump_unlock(keel_mpmc_chan_t* ch) { chan_pump_unlock(ch); }
-
-void keel_mpmc_chan_destroy(keel_mpmc_chan_t* ch) {
-    if (!ch) return;
-    if (ch->reserved) keel_trap("channel destroyed with an outstanding send permit");
-    keel_os_mutex_delete(ch->source.gate);
-    chan_free(ch);
-}
 
 static keel_wait_outcome_t channel_try_commit(sync_waiter_t* waiter, const sync_limits_t* limits,
                                                size_t* arm, keel_wait_op_t* probe_op) {

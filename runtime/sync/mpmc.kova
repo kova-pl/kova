@@ -4,7 +4,8 @@ package rt.sync.mpmc
 
 import rt.atomic.{atomic_cmpxchg_weak_u64_raw, kova_atomic_cmpxchg_weak_u64_relaxed_failure,
                   atomic_load_u32, atomic_load_u64, atomic_store_u32, atomic_store_u64}
-import rt.sync.os_mutex.{keel_os_mutex_lock, keel_os_mutex_unlock}
+import rt.sync.os_mutex.{keel_os_mutex_create, keel_os_mutex_delete, keel_os_mutex_lock, keel_os_mutex_unlock}
+import rt.sync.storage.{WaitSource}
 
 const CAPACITY_LIMIT: u64 = 9223372036854775807
 
@@ -17,8 +18,8 @@ pub struct Ring {
     pub permits: bool,
 }
 
-// These prefixes match the native channel and its cache-line-separated
-// atomic fields. Keep mutable permit fields out of lock-free ring reads.
+// Keep mutable permit fields out of lock-free ring reads. The hot atomic
+// positions, closed flag and waiter hints occupy separate cache lines.
 @repr(.c)
 struct KovaChannelReservation {
     ring: Ring,
@@ -85,13 +86,37 @@ pub fn kova_channel_wait_order(ch: usize) -> *mut u64 {
     return unsafe { ptr.from_addr[*mut u64](ch + sizeof[KovaChannelPeer]() as usize) }
 }
 
-extern "C" fn keel_sync_channel_allocate(ring_size: u64) -> usize
+extern "C" fn malloc(bytes: usize) -> usize
+extern "C" fn free(address: usize)
+extern "C" fn memset(address: usize, fill: i32, count: usize) -> usize
+extern "C" fn keel_rt_fatal_trap(message: String)
+
+const CACHE_LINE: usize = 64
+const MAX_SIZE: usize = 18446744073709551615
+
+// Reserve a word immediately before the aligned object for its original
+// allocation. Both Windows and POSIX can release it through the same ABI.
+fn channel_alloc(bytes: usize) -> usize {
+    let word = sizeof[usize]() as usize
+    let base = unsafe { malloc(bytes + CACHE_LINE - 1 + word) }
+    if base == 0 { return 0 }
+    let aligned = (base + word + CACHE_LINE - 1) & ~(CACHE_LINE - 1)
+    unsafe { ptr_store[usize](builtin.lossy_to[i64](aligned - word), 0, base) }
+    return aligned
+}
+
+fn channel_free(ch: usize) {
+    unsafe { free(ptr_load[usize](builtin.lossy_to[i64](ch - sizeof[usize]() as usize), 0)) }
+}
+
 extern "C" fn keel_sync_channel_pump_unlock(ch: usize)
 
+pub fn channel_source(ch: usize) -> usize {
+    return kova_channel_queue(ch, true) + sizeof[KovaChannelQueue]() as usize
+}
+
 fn kova_channel_gate(ch: usize) -> *mut void {
-    // The carrier queues immediately precede the source mutex pointer.
-    let address = kova_channel_queue(ch, true) + sizeof[KovaChannelQueue]() as usize
-    return unsafe { *ptr.from_addr[*const *mut void](address) }
+    return unsafe { *ptr.from_addr[*const *mut void](channel_source(ch)) }
 }
 
 pub fn kova_channel_lock(ch: usize) {
@@ -129,11 +154,23 @@ pub fn mpmc_create(capacity: u64, permits: bool) -> usize {
         size = 1
         while size < capacity { size <<= 1 }
     }
-    let ch = unsafe { keel_sync_channel_allocate(size) }
+    let prefix = (channel_source(0) + sizeof[WaitSource]() as usize + CACHE_LINE - 1) & ~(CACHE_LINE - 1)
+    let slot_size = sizeof[KovaChannelSlot]() as usize
+    let max_slots = (MAX_SIZE - prefix - CACHE_LINE - sizeof[usize]() as usize) / slot_size
+    if size > builtin.to[u64](max_slots) { return 0 }
+    let ch = channel_alloc(prefix + (size as usize) * slot_size)
     if ch == 0 { return 0 }
     unsafe {
+        let _cleared = memset(ch, 0, prefix)
+        let gate = keel_os_mutex_create()
+        if builtin.addr(gate) == 0 {
+            channel_free(ch)
+            return 0
+        }
+        let gate_slot = ptr.from_addr[*mut *mut void](channel_source(ch))
+        *gate_slot = gate
         let state = ptr.from_addr[*mut Ring](ch)
-        let slots = (*state).slots
+        let slots = ch + prefix
         *state = Ring { capacity: capacity, size: size, mask: if size == 0 { 0 } else { size - 1 },
                         slots: slots, permits: permits }
         let ring = *state
@@ -144,6 +181,19 @@ pub fn mpmc_create(capacity: u64, permits: bool) -> usize {
         }
     }
     return ch
+}
+
+@export("keel_mpmc_chan_destroy")
+fn mpmc_destroy(ch: usize) {
+    if ch == 0 { return }
+    unsafe {
+        if *kova_channel_reservation(ch) != 0 {
+            keel_rt_fatal_trap("channel destroyed with an outstanding send permit")
+            return
+        }
+        keel_os_mutex_delete(kova_channel_gate(ch))
+    }
+    channel_free(ch)
 }
 
 // The low bit freezes producer admission. Already admitted slots remain
