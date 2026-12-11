@@ -702,7 +702,7 @@ static keel_wait_status_t sync_wait(sync_source_t* source, const void* owner,
                               data != NULL, NULL);
 }
 
-/* The fixed prefix is shared with runtime/sync/mpmc.keel on 64-bit native targets. */
+/* The fixed prefix is shared with runtime/sync/mpmc.kova on 64-bit native targets. */
 typedef struct {
     _Alignas(64) atomic_size_t seq;
     int64_t value;
@@ -776,7 +776,8 @@ _Static_assert(offsetof(keel_mpmc_chan_t, send_waiters) == 320, "channel sender 
 _Static_assert(offsetof(keel_mpmc_chan_t, recv_queue) == 328, "channel receiver queue offset");
 _Static_assert(offsetof(keel_mpmc_chan_t, send_queue) == 352, "channel sender queue offset");
 _Static_assert(offsetof(sync_waiter_t, owner) == 72 && offsetof(sync_waiter_t, data) == 88 &&
-               offsetof(sync_waiter_t, arm) == 96, "channel waiter layout");
+               offsetof(sync_waiter_t, arm) == 96 &&
+               offsetof(sync_waiter_t, parked_counter) == 112, "channel waiter layout");
 _Static_assert(offsetof(keel_carrier_wait_node_t, owner_ctx) == 40, "carrier node layout");
 _Static_assert(offsetof(channel_transfer_t, wait_order) == 24, "channel transfer layout");
 _Static_assert(sizeof(keel_carrier_waker_t) == 16, "carrier wake layout");
@@ -811,12 +812,6 @@ bool keel_sync_register_ready(sync_waiter_t* waiter, keel_carrier_wait_queue_t* 
 }
 
 void keel_sync_retire_waiter(sync_waiter_t* waiter) { sync_retire(waiter); }
-
-void keel_sync_channel_hint(sync_waiter_t* waiter, bool send) {
-    keel_mpmc_chan_t* ch = (keel_mpmc_chan_t*)waiter->owner;
-    waiter->parked_counter = send ? &ch->send_waiters : &ch->recv_waiters;
-    atomic_fetch_add_explicit(waiter->parked_counter, 1, memory_order_seq_cst);
-}
 
 const sync_limits_t* keel_sync_waiter_limits(sync_waiter_t* waiter) {
     return sync_op_limits(waiter->node->op);
