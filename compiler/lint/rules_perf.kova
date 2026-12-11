@@ -1,0 +1,183 @@
+package kova_stage1
+
+import state
+import runtime_abi
+import driver_tool_inputs
+import hir_cfg
+import stage1.pir.pir_bytes.{pir_read_word}
+import stage1.pir.pir_model.{PIR_NONE, PIR_VALUE, PirModule, PirPod, PirReadPools, PirInst}
+import stage1.pir.pir_grammar.{PIR_CALL, PIR_RETURN}
+import stage1.pir.pir_verify_scc.{pir_symbol}
+import std.collections.{HashMap, HashSet, Vec}
+
+struct LintAllocation {
+    pos: i64,
+    statement_line: i64,
+    caller: String,
+    callee: String,
+    small: bool,
+}
+
+fn lint_record_allocation(st: CompilerState, pos: i64, callee: String, small: bool) {
+    if !lint_source_rule(st, pos) || read_state_cell(st.loop_depth) == 0 ||
+        read_state_cell(st.ambient_manager_depth) != 0 || read_state_cell(st.arena_context) != 0 ||
+        read_state_cell(st.island_memory) != 0 { return }
+    let id = read_state_cell(st.current_fn_id)
+    if id < 0 { return }
+    st.lint_allocations.push(LintAllocation {
+        pos: pos, statement_line: token_line(st, read_state_cell(st.kir_stmt_pos)),
+        caller: kir_function_name(st, svec_get(st.fn_names, id)), callee: callee, small: small,
+    })
+}
+
+fn lint_allocation_call(st: CompilerState, pos: i64, id: i64) {
+    if !lint_source_rule(st, pos) || id < 0 || read_state_cell(st.loop_depth) == 0 { return }
+    let declaration = ivec_get(st.fn_positions, id)
+    if declaration < 0 { return }
+    let name = token_text(st, declaration)
+    if is_extern_c(ivec_get(st.fn_flags, id)) &&
+        (name == "malloc" || name == "calloc" || name == "realloc" || name == "keel_mem_alloc") {
+        lint_record_allocation(st, pos, kir_function_name(st, svec_get(st.fn_names, id)), false)
+    }
+}
+
+fn lint_pir_callee(pool: PirReadPools, inst: PirInst) -> String {
+    if inst.opcode != PIR_CALL || inst.op1 == 0 { return "" }
+    let callee = pool.extra_u32_pool.index_get(builtin.to[i64](inst.op0))
+    return pir_symbol(pool, callee) catch { "" }
+}
+
+fn lint_pir_uses_value(pool: PirReadPools, operand: u32, value: u32) -> bool {
+    let Some(row) = pool.operands.get(builtin.to[i64](operand)) else { return false }
+    return row.kind == PIR_VALUE && row.lo == value
+}
+
+// The backend scalarizes a small fresh default allocation projected
+// directly into a field read. A binding, opaque call or return can retain
+// the reference. Keep those allocations eligible for the loop warning.
+fn lint_pir_scalar_projection(pool: PirReadPools, pod: PirPod, value: u32) -> bool {
+    if value == PIR_NONE { return false }
+    let mut projected = false
+    let start = builtin.to[i64](pod.insts_start)
+    for index in start..(start + builtin.to[i64](pod.insts_len)) {
+        let inst = pool.insts.index_get(index)
+        if inst.opcode == PIR_RETURN && lint_pir_uses_value(pool, inst.op0, value) { return false }
+        if inst.opcode != PIR_CALL { continue }
+        let first = builtin.to[i64](inst.op0)
+        for i in (first + 1)..(first + builtin.to[i64](inst.op1)) {
+            if !lint_pir_uses_value(pool, pool.extra_u32_pool.index_get(i), value) { continue }
+            let callee = lint_pir_callee(pool, inst)
+            if projected || (callee != "field" && callee != "FIELD") { return false }
+            projected = true
+        }
+    }
+    return projected
+}
+
+fn pir_lint_allocations(st: CompilerState, output: Vec[DriverToolDiagnostic], pir: PirModule) {
+    if st.lint_allocations.is_empty() { return }
+    let pool = pir.read_pools()
+    let pods = HashMap[String, PirPod].new()
+    defer pods.destroy()
+    for pod in pool.pods {
+        let symbol = pir_symbol(pool, pod.symbol_id) catch { continue }
+        let _pod = pods.insert(symbol, pod)
+    }
+    let reported = HashSet[i64].create()
+    defer reported.destroy()
+    for site in st.lint_allocations {
+        let Some(pod) = pods.get(site.caller) else { continue }
+        let first = builtin.to[i64](pod.insts_start)
+        for index in first..(first + builtin.to[i64](pod.insts_len)) {
+            let inst = pool.insts.index_get(index)
+            if lint_pir_callee(pool, inst) != site.callee { continue }
+            if site.callee == "SLICE_LITERAL" {
+                // Structured calls store the operand count after the callee.
+                // The first operand is the slice type, followed by its items.
+                let count = pool.extra_u32_pool.index_get(builtin.to[i64](inst.op0) + 1)
+                let offset = builtin.to[i64](pool.operands.index_get(builtin.to[i64](count)).lo)
+                if pir_read_word(pool.content.byte_string(), offset, 8) <= 1 { continue }
+            }
+            if inst.span_id != PIR_NONE {
+                let span = pool.spans.index_get(builtin.to[i64](pod.spans_start) + builtin.to[i64](inst.span_id))
+                let line = builtin.to[i64](span.line)
+                if line != site.statement_line && line != token_line(st, site.pos) { continue }
+            }
+            if site.small && lint_pir_scalar_projection(pool, pod, inst.result_id) { continue }
+            if reported.insert(site.pos) {
+                lint_at(st, output, "W1201",
+                    "unmanaged allocation inside a loop; reuse storage or bind a scoped memory manager", site.pos)
+            }
+            break
+        }
+    }
+}
+
+fn lint_string_update(st: CompilerState, pos: i64, id: i64, ty: i64, op: i64, rhs_pos: i64, rhs: String) {
+    if ty != 1 || id < 0 || !lint_flow_active(st) || !lint_source_rule(st, pos) { return }
+    let graph = read_state_cell(st.move_flow)
+    let loop = ivec_get(graph, 4)
+    let binding = ivec_get(st.var_positions, id)
+    let appended = op == 18 && rhs != "(str \"\")"
+    let root_token = token_text(st, rhs_pos)
+    let spelling = token_text(st, rhs_pos + 1)
+    let concat = op == 61 && root_token == token_text(st, pos) && lookup_var(st, root_token) == id &&
+        (spelling == "+" || spelling == "++") &&
+        (str_starts_with(rhs, "(bin ++ ") || str_starts_with(rhs, "(ifexpr str "))
+    let empty = ivec_get(st.tok_kinds, rhs_pos + 2) == 3 && token_text(st, rhs_pos + 2) == "" &&
+        cur_pos(st) == rhs_pos + 3
+    if loop != 0 && id < ivec_get(loop, 3) && (appended || (concat && !empty)) {
+        let row = lint_flow_event(st, LINT_FLOW_STRING_GROW, binding, pos)
+        let _loop = ivec_push(row, loop)
+    } else if op == 61 && !concat && operand_binding(st, rhs, false) != id &&
+        (loop != 0 || read_state_cell(st.loop_depth) > 0) {
+        let _reset = lint_flow_event(st, LINT_FLOW_STRING_RESET, binding, pos)
+    }
+}
+
+fn lint_string_path(cfg: HirCfg, binding: i64, start: i64, goal: i64, exit: i64) -> bool {
+    let seen = HashSet[i64].create()
+    let pending = Vec[i64].new()
+    defer { seen.destroy(); pending.destroy() }
+    let _start = seen.insert(start)
+    pending.push(start)
+    let mut i = 0
+    while i < pending.len() {
+        let index = pending.index_get(i)
+        i += 1
+        if index == goal { return true }
+        if index == exit { continue }
+        let block = cfg.blocks.index_get(index)
+        let mut preserves = true
+        for op in block.ops {
+            if op.use_kind == LINT_FLOW_STRING_RESET && op.binding.slot == binding {
+                preserves = false
+            } else if op.kind == HIR_CFG_CLEANUP && op.use_kind == 5 {
+                let cleanup = op.binding.slot
+                preserves = preserves && lint_string_path(cfg, binding, ivec_get(cleanup, 0), ivec_get(cleanup, 1), -1)
+            }
+        }
+        if !preserves { continue }
+        for edge in block.succs {
+            if seen.insert(edge.slot) { pending.push(edge.slot) }
+        }
+    }
+    return false
+}
+
+fn lint_check_string_growth(st: CompilerState, output: Vec[DriverToolDiagnostic], graph: i64,
+                            cfg: HirCfg, reachable: HashSet[i64]) {
+    let nodes = ivec_get(graph, 0)
+    for index in 0..ivec_len(nodes) {
+        let row = ivec_get(nodes, index)
+        if ivec_get(row, 0) != LINT_FLOW_STRING_GROW || !reachable.contains(index) { continue }
+        let binding = ivec_get(row, 1)
+        let loop = ivec_get(row, 4)
+        let head = ivec_get(loop, 0)
+        let exit = ivec_get(loop, 1)
+        if lint_string_path(cfg, binding, index, head, exit) && lint_string_path(cfg, binding, head, index, exit) {
+            lint_at(st, output, "W1213", "repeated string concatenation copies the accumulated prefix; append to a Buf instead",
+                ivec_get(row, 2))
+        }
+    }
+}

@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -35,13 +36,13 @@ class CompilerAndLintMemoryBudgetTests(unittest.TestCase):
         for name in ("KOVA_STAGE_MEM_TRACE", "KOVA_ARENA_WARN_BYTES", "KEEL_ARENA_WARN_BYTES"):
             self.env.pop(name, None)
 
-    def invoke(self, *args, trace=False, cwd=None):
+    def invoke(self, *args, trace=False, cwd=None, compiler=COMPILER):
         env = self.env.copy()
         if trace:
             env["KOVA_STAGE_MEM_TRACE"] = "1"
         with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
             with subprocess.Popen(
-                [str(COMPILER), *map(str, args)], cwd=cwd or self.directory, env=env,
+                [str(compiler), *map(str, args)], cwd=cwd or self.directory, env=env,
                 stdout=stdout, stderr=stderr, start_new_session=True,
             ) as process:
                 deadline = time.monotonic() + 300
@@ -128,24 +129,29 @@ class CompilerAndLintMemoryBudgetTests(unittest.TestCase):
         self.assertTrue(output.is_file())
 
     def test_materialized_kir_retains_shared_body_digest(self):
-        source = self.directory / "digest.kova"
+        # This fixture uses the bundled-only inlining annotation.
+        sdk = self.directory / "sdk"
+        for directory in ("bin", "std", "core"):
+            (sdk / directory).mkdir(parents=True)
+        compiler = sdk / "bin" / COMPILER.name
+        shutil.copy2(COMPILER, compiler)
+        source = sdk / "core" / "digest.kova"
         source.write_text("""package memory_lint.digest
 
 fn b(n: i64) -> i64 { return n + 1 }
 fn a(n: i64) -> i64 { return b(n) + 2 }
 
-@inline(.always)
-pub fn formula(n: i64) -> i64 { return a(n) + b(n) }
+pub fn formula[T](n: T) -> T { return a(n) + b(n) }
 
-pub fn main() -> i64 { return formula(4) - 12 }
+pub fn main() -> i64 { return formula[i64](4) - 12 }
 """, encoding="utf-8")
         self.env["KEEL_KIR_LOCS"] = "2"
         output = self.directory / "digest.kir"
-        plain, _ = self.invoke("check", source, f"--emit-kir={output}")
+        plain, _ = self.invoke("check", source, f"--emit-kir={output}", compiler=compiler)
         self.assert_exit(plain, 0)
         expected = output.read_bytes()
-        self.assertIn(b'"memory_lint.digest" "fce600411b2826b5"', expected)
-        traced, _ = self.invoke("check", source, f"--emit-kir={output}", trace=True)
+        self.assertIn(b'"memory_lint.digest" "f870a4a42f6022c0"', expected)
+        traced, _ = self.invoke("check", source, f"--emit-kir={output}", trace=True, compiler=compiler)
         self.assert_exit(traced, 0)
         self.assertEqual(output.read_bytes(), expected)
         self.assertIn("kova stage memory: kir_deduplicate_locations_scratch ", traced.stderr)

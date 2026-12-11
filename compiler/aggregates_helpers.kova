@@ -345,28 +345,101 @@ fn lookup_type_alias(st: CompilerState, name: String) -> i64 {
     return found
 }
 
+struct TypeAliasDependency {
+    alias: i64,
+    pos: i64,
+}
+
+// Check declaration dependencies before parsing any of their type arguments.
+// Exit entries keep the comptime declaration path in sync with the DFS stack.
+fn type_alias_dependency_cycle(st: CompilerState, alias: i64, pos: i64) -> bool {
+    let saved = cur_pos(st)
+    let depth = read_state_cell(st.comptime_declaration_depth)
+    defer {
+        set_pos(st, saved)
+        write_state_cell(st.comptime_declaration_depth, depth)
+    }
+    let work = Vec[TypeAliasDependency].new()
+    defer work.destroy()
+    let visited = HashSet[i64].create()
+    defer visited.destroy()
+    work.push(TypeAliasDependency { alias: alias, pos: pos })
+    while let Some(edge) = work.pop() {
+        if edge.pos < 0 {
+            comptime_leave_declaration(st)
+            let _visited = visited.insert(edge.alias)
+            continue
+        }
+        if visited.contains(edge.alias) { continue }
+        if !comptime_enter_declaration(st, edge.pos, ivec_get(edge.alias, 0)) { return true }
+        work.push(TypeAliasDependency { alias: edge.alias, pos: -1 })
+        collect_type_alias_dependencies(st, edge.alias, work)
+    }
+    return false
+}
+
 fn resolve_type_alias(st: CompilerState, pos: i64, alias: i64, args: i64) -> i64 {
-    let name_pos = ivec_get(alias, 0)
-    let parameters = ivec_get(alias, 1)
-    let name = token_text(st, name_pos)
-    check_type_decl_access(st, pos, name_pos, ivec_get(alias, 3), "type alias")
-    if ivec_len(parameters) != ivec_len(args) {
-        report_error_at(st, pos, "E0202", "incorrect number of type arguments for alias `" + name + "`")
-        return -1
-    }
-    if ivec_get(alias, 4) != 0 {
-        report_error_at(st, pos, "E0202", "cyclic type alias `" + name + "`")
-        return -1
-    }
+    let saved = cur_pos(st)
+    let depth = read_state_cell(st.comptime_declaration_depth)
     let request = read_state_cell(st.alias_request)
-    if request < 0 {
-        write_state_cell(st.alias_request, pos)
+    defer {
+        set_pos(st, saved)
+        write_state_cell(st.comptime_declaration_depth, depth)
+        write_state_cell(st.alias_request, request)
     }
-    ivec_set(alias, 4, 1)
-    let target = resolve_signature_type(st, ivec_get(alias, 2), parameters, args)
-    ivec_set(alias, 4, 0)
-    write_state_cell(st.alias_request, request)
-    return target
+    let mut current = alias
+    let mut use_pos = pos
+    let mut substitutions = args
+    while true {
+        let name_pos = ivec_get(current, 0)
+        let parameters = ivec_get(current, 1)
+        check_type_decl_access(st, use_pos, name_pos, ivec_get(current, 3), "type alias")
+        if ivec_len(parameters) != ivec_len(substitutions) {
+            report_error_at(st, use_pos, "E0202", "incorrect number of type arguments for alias `" +
+                token_text(st, name_pos) + "`")
+            return -1
+        }
+        if !comptime_enter_declaration(st, use_pos, name_pos) { return -1 }
+        if read_state_cell(st.alias_request) < 0 { write_state_cell(st.alias_request, pos) }
+        let target = ivec_get(current, 2)
+        let (next, next_args) = plain_type_alias_target(st, target, parameters, substitutions)
+        if next == 0 { return resolve_signature_type(st, target, parameters, substitutions) }
+        current = next
+        use_pos = target
+        substitutions = next_args
+    }
+    return -1
+}
+
+// Follow a direct alias application, carrying its resolved arguments forward.
+fn plain_type_alias_target(st: CompilerState, pos: i64, parameters: i64, substitutions: i64) -> (i64, i64) {
+    if ivec_get(st.tok_kinds, pos) != TOK_IDENT || read_state_cell(st.active_trait) >= 0 { return (0, 0) }
+    let name = token_text(st, pos)
+    if name == "Self" || name == "own" || name == "ref" || name == "dyn" ||
+        name == "extern" || name == "fn" || type_parameter_index(st, parameters, name) >= 0 { return (0, 0) }
+    let saved = cur_pos(st)
+    defer set_pos(st, saved)
+    set_pos(st, pos + 1)
+    if peek_kind(st) == TOK_DOT && package_name(st, pos) == "std.config" { return (0, 0) }
+    let resolved = resolve_package_type_name(st, pos, name)
+    let next = lookup_type_alias(st, resolved)
+    if next == 0 { return (0, 0) }
+    let args_pos = cur_pos(st)
+    if peek_kind(st) == TOK_LBRACKET { skip_type_arguments(st) }
+    let suffix = peek_kind(st)
+    if suffix == TOK_PIPE || suffix == TOK_BANG { return (0, 0) }
+    set_pos(st, args_pos)
+    let mut args = 0
+    if peek_kind(st) == TOK_LBRACKET {
+        let old_params = read_state_cell(st.active_type_params)
+        let old_args = read_state_cell(st.active_type_args)
+        write_state_cell(st.active_type_params, parameters)
+        write_state_cell(st.active_type_args, substitutions)
+        args = parse_parameter_arguments(st, ivec_get(next, 1), 0)
+        write_state_cell(st.active_type_params, old_params)
+        write_state_cell(st.active_type_args, old_args)
+    }
+    return (next, args)
 }
 
 fn append_error_members(st: CompilerState, pos: i64, members: i64, ty: i64) -> bool {

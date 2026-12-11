@@ -116,8 +116,8 @@ fn finish_slice_range(st: CompilerState, pos: i64, base_ty: i64, operands: i64, 
             i += 1
         }
         let ty: i64 = slice_type(st, pos, type_component(st, base_ty, 0), false)
-        let value: String = temporary_value(st, ty, "(ARRAY_SUB " + svec_get(values, 0) + " " +
-            svec_get(values, 1) + " " + svec_get(values, 2) + ")")
+        let range = "(ARRAY_SUB " + svec_get(values, 0) + " " + svec_get(values, 1) + " " + svec_get(values, 2) + ")"
+        let value = temporary_value(st, ty, hir_frontend_operand_form(st, range, ty, "ARRAY_SUB", values))
         remember_placement_origin(st, value, read_state_cell(st.scope_depth) * 4 + PLACEMENT_STACK_SLICE)
         set_last_ty(st, ty)
         return value
@@ -130,7 +130,7 @@ fn finish_slice_range(st: CompilerState, pos: i64, base_ty: i64, operands: i64, 
     }
     if kind == 18 {
         set_last_ty(st, base_ty)
-        return "(SLICE_RANGE" + args + ")"
+        return hir_frontend_operand_form(st, "(SLICE_RANGE" + args + ")", base_ty, "SLICE_RANGE", ivec_get(operands, 0))
     }
     report_error_at(st, pos, "E0202", "slicing requires an array, slice, or String")
     set_last_ty(st, -1)
@@ -369,7 +369,7 @@ fn finish_mutable_call(st: CompilerState, pos: i64, id: i64, target: String, arg
     if !has_mutable_arguments(operands) || id < 0 {
         serial_observe_call(st, pos, id, operands, call)
         if record { record_analysis_site(st, ANALYSIS_CALL, pos, cur_pos(st) - 1, id, 0, call) }
-        return call
+        return hir_frontend_call(st, call, get_last_ty(st), target, ivec_get(operands, 0))
     }
     let flags = ivec_get(st.fn_flags, id)
     let values = ivec_get(operands, 0)
@@ -606,8 +606,11 @@ fn lower_try_result(st: CompilerState, pos: i64, operand_pos: i64, operand: Stri
                 convert_try_result(st, pos, ty, target, operand)
             }
             let input_ty = get_last_ty(st)
-            result = "(try " + cleanup_exit_value(st, 0, input_ty,
-                preserve_returning_cold_error(st, input_ty, input)) + error_site_call(st, pos, false) + ")"
+            let prepared = cleanup_exit_value(st, 0, input_ty, preserve_returning_cold_error(st, input_ty, input))
+            let site = error_site_call(st, pos, false)
+            result = "(try " + prepared + site + ")"
+            let hook = if site == "" { "" } else { str_slice(site, 1, str_len(site)) }
+            result = hir_frontend_recover(st, result, type_component(st, ty, 0), "try", prepared, "", -1, hook)
         }
         set_last_ty(st, type_component(st, ty, 0))
         let bytes = owned_bytes_evidence(st, ty, operand)
@@ -619,6 +622,7 @@ fn lower_try_result(st: CompilerState, pos: i64, operand_pos: i64, operand: Stri
         flow_run_defers_for(st, 0, HIR_EXIT_ERROR)
         flow_exit_bindings(st, 0, pos)
         flow_select(st, success)
+        lint_flow_try_success(st, pos)
     }
     return result
 }
@@ -649,6 +653,7 @@ fn lower_try_option(st: CompilerState, pos: i64, operand: String) -> String {
     emit_stmt(st, "RET", "ret", " (wrap none " + ty_to_kir(st, ret) + ")")
     emit_control(st, "ENDIF", "))")
     flow_select(st, success)
+    lint_flow_try_success(st, pos)
     set_last_ty(st, payload)
     let name: String = new_temporary(st)
     let fallback: String = pattern_unreachable_value(st, payload)
@@ -808,7 +813,7 @@ fn combine_binary(st: CompilerState, pos: i64, kind: i64, lhs: String, left_ty: 
     if kind == 17 {
         return track_scoped_allocation(st, expression)
     }
-    return expression
+    return hir_frontend_binary(st, expression, result, token_text(st, pos), left, right)
 }
 
 // Only delimiters and keywords decide whether this catch is in an outer
@@ -1028,6 +1033,7 @@ fn lower_activation_try(st: CompilerState, state: i64, pos: i64, operand_pos: i6
     let reason = if is_result { HIR_EXIT_ERROR } else { HIR_EXIT_NORMAL }
     flow_activation_exit(st, state, activation, pos, reason)
     flow_select(st, success)
+    lint_flow_try_success(st, pos)
     set_last_ty(st, ok)
     let call = if is_result { error_site_call(st, pos, false) } else { "" }
     return "(match_expr " + ty_to_kir(st, ok) + " " + input +

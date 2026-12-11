@@ -14,7 +14,7 @@ import std.mem.{ArenaMgr}
 @repr(.c)
 struct Packet { tag: i8, data: [3]i16, }
 
-@export(abi: .c, symbol: "typed_widths")
+@export("typed_widths")
 fn widths(packet: Packet, n: usize, f: f32) -> u32 {
     if f > 0.0 { return 1 }
     return 0
@@ -33,7 +33,7 @@ fn main() -> i64 {
     let bias = 2
     let adjust: fn(i64) -> i64 = |x: i64| x + bias
     return with (mem: arena) {
-        let chosen = select { tick(0) => 1, tick(1) => 2 }
+        let chosen = select { tick_ns(0) => 1, tick_ns(1_000_000) => 2 }
         match chosen {
             1 => adjust(40),
             _ => apply(identity),
