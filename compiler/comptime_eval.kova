@@ -8,7 +8,7 @@ import scalar_literals
 import stage1.pir.comptime_pir_vm.{ComptimePir, comptime_pir_new, CT_NAME, CT_BINARY, CT_INDEX, CT_STRUCT, CT_VARIANT, CT_REPEAT}
 import stage1.pir.pir_model.{PIR_NONE}
 import stage1.pir.pir_grammar.{PIR_CONST, PIR_CALL, PIR_RETURN, PIR_AGGREGATE}
-import std.collections.{Vec}
+import std.collections.{HashSet, Vec}
 import target_layout
 
 fn comptime_subject_tag(st: CompilerState, subject: ComptimeValue) -> i64 {
@@ -2060,6 +2060,57 @@ fn comptime_pir_resolve(st: CompilerState, pos: i64, name: String) -> String {
     let imported = resolve_package_binding(st, pos, name, false)
     set_pos(st, saved)
     return if imported != "" { imported } else { local_package_name(st, pos, name, false) }
+}
+
+struct ComptimeConstantEdge {
+    entry: i64,
+    pos: i64,
+}
+
+fn comptime_constant_dependency_cycle(st: CompilerState, entry: i64, pos: i64) -> bool {
+    let saved = cur_pos(st)
+    let depth = read_state_cell(st.comptime_declaration_depth)
+    defer {
+        set_pos(st, saved)
+        write_state_cell(st.comptime_declaration_depth, depth)
+    }
+    let work = Vec[ComptimeConstantEdge].new()
+    defer work.destroy()
+    let visited = HashSet[i64].create()
+    defer visited.destroy()
+    work.push(ComptimeConstantEdge { entry: entry, pos: pos })
+    while let Some(edge) = work.pop() {
+        if edge.pos < 0 {
+            comptime_leave_declaration(st)
+            let _visited = visited.insert(edge.entry)
+            continue
+        }
+        if ivec_get(edge.entry, 4) >= 2 || visited.contains(edge.entry) { continue }
+        if !comptime_enter_declaration(st, edge.pos, ivec_get(edge.entry, 0)) { return true }
+        work.push(ComptimeConstantEdge { entry: edge.entry, pos: -1 })
+
+        let pir = comptime_pir_new()
+        defer pir.destroy()
+        set_pos(st, ivec_get(edge.entry, 1))
+        let value = comptime_lower_pir_expr(st, pir, 1, 0)
+        // Only complete, eager PIR is safe to traverse. The structured
+        // evaluator resolves names in branches and local scopes on demand.
+        if value == PIR_NONE || cur_pos(st) != ivec_get(edge.entry, 2) { continue }
+        let mut i = pir.insts.len()
+        while i > 0 {
+            i -= 1
+            let inst = pir.insts.index_get(i)
+            if inst.opcode != CT_NAME { continue }
+            let reference = builtin.to[i64](inst.span_id)
+            let name = token_text(st, reference)
+            if name == "true" || name == "false" || name == "void" || name == "None" { continue }
+            let dependency = comptime_constant_named_at(st, comptime_pir_resolve(st, reference, name), reference)
+            if dependency != 0 {
+                work.push(ComptimeConstantEdge { entry: dependency, pos: reference })
+            }
+        }
+    }
+    return false
 }
 
 fn comptime_pir_array(vm: ComptimeVM, pos: i64, arguments: ComptimeFrame, count: i64) -> ComptimeValue {

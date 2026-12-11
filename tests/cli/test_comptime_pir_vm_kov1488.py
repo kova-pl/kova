@@ -170,6 +170,22 @@ const C = f()
         diagnostic = self.reject(fixture, "E0810", "dependency cycle", ".f -> ", ".C -> ")
         self.assertNotIn("error[E0804]", diagnostic)
 
+    def test_long_constant_dependency_ring(self):
+        length = 45
+        fixture = self.source("constant_ring", "".join(
+            f"const C{i} = C{(i + 1) % length} + 1\n" for i in range(length)
+        ))
+        diagnostic = self.reject(fixture, "E0810", "dependency cycle", ".C44 -> ", ".C0")
+        self.assertNotIn("error[E0813]", diagnostic)
+
+    def test_long_type_alias_dependency_ring(self):
+        length = 2048
+        fixture = self.source("alias_ring", "".join(
+            f"type A{i} = A{(i + 1) % length}\n" for i in range(length)
+        ))
+        diagnostic = self.reject(fixture, "E0810", "dependency cycle", ".A2047 -> ", ".A0")
+        self.assertNotIn("error[E0813]", diagnostic)
+
     def test_limits_and_effects(self):
         cases = [
             ("steps", """\
