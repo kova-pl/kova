@@ -132,6 +132,7 @@ def main():
         assert_syntax_clean(compiler, ROOT / "std/mem/mem.keel")
         arrays = root / "repeated_arrays.keel"
         arrays.write_text("""struct Claim { value: i64 }
+fn scoped(callback: fn(mut Claim, mut Claim) -> i64) -> void {}
 fn main() {
     let claims = [Claim { value: 0 }; 32]
     let empty: [0]i64 = [0; 0]
