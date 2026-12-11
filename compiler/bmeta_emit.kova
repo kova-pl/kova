@@ -7,7 +7,11 @@ import state
 import aggregates
 import lexer
 import kinds
-import std.collections.{HashSet, Vec}
+import hir_frontend
+import hir_facts.fact_wire
+import target_layout
+import stage1.hir_facts.fact_contract.{HirFunctionFacts, HirValueFacts, PrefixCleanupQuiescenceFact, StableLocalIdentity}
+import std.collections.{HashMap, HashSet, Vec}
 import std.mem.{ArenaMgr}
 
 fn bmeta_hex_digit(value: i64) -> i64 {
@@ -67,6 +71,93 @@ fn bmeta_insert(items: i64, value: String) {
         i -= 1
     }
     svec_set(items, i, value)
+}
+
+struct BmetaFactCache {
+    types: FrontendHirTypes,
+    values: HashMap[i64, HirValueFacts],
+}
+
+fn bmeta_fact_cache() -> BmetaFactCache {
+    return BmetaFactCache { types: frontend_hir_types(), values: HashMap[i64, HirValueFacts].create() }
+}
+
+fn bmeta_value_facts(st: CompilerState, cache: BmetaFactCache, ty: i64) -> HirValueFacts {
+    if ty < 0 { return HirValueFacts {} }
+    if let Some(facts) = cache.values.get(ty) { return facts }
+    let mut facts = frontend_query_value_facts(st, cache.types, ty)
+    let kind = aggregate_kind(st, ty)
+    // Reuse the compiler's target layout oracle. A generic, erased, or
+    // unavailable representation keeps both metrics unknown.
+    if ty != TY_VOID && (ty < first_aggregate_type() || kind == AGG_ARRAY ||
+        (kind >= AGG_STRUCT && kind <= AGG_ENUM && facts.layout.repr_c == Some(true))) {
+        let types = ivec_new()
+        collect_layout_types(st, sym_index_new(), types, ty)
+        let layout = target_layout_get(st, target_layout_open(st, types), ty)
+        if ivec_len(layout) >= 2 && ivec_get(layout, 0) >= 0 && ivec_get(layout, 1) > 0 {
+            facts.layout.size = Some(ivec_get(layout, 0))
+            facts.layout.alignment = Some(ivec_get(layout, 1))
+        }
+    }
+    cache.values.insert(ty, facts)
+    return facts
+}
+
+fn bmeta_fact_number(value: Option[i64]) -> String {
+    return if let Some(number) = value { i64_text(number) } else { "null" }
+}
+
+fn bmeta_fact_boolean(value: Option[bool]) -> String {
+    return if let Some(flag) = value { bmeta_bool(flag) } else { "null" }
+}
+
+fn bmeta_fact_value(value: HirValueFacts) -> String {
+    let layout = value.layout
+    let witnesses = flag(layout.in_bounds) | (flag(layout.aligned) << 1) |
+        (flag(layout.bit_valid) << 2) | (flag(layout.frozen_backing) << 3)
+    let prefix = value.lifecycle.initialized_prefix
+    // The wire representation contains whole ABI parameter roots only.
+    let extent: Option[i64] = if let Some(interval) = value.interval { Some(interval.hi) } else { None }
+    return "[" + i64_text(value.capabilities.known) + "," + i64_text(value.capabilities.flags) + "," +
+        i64_text(bmeta_fact_storage_tag(value.storage)) + "," + i64_text(bmeta_fact_access_tag(value.modality.access)) +
+        "," + i64_text(bmeta_fact_keepalive_tag(value.modality.keepalive)) + "," + bmeta_fact_number(extent) +
+        "," + bmeta_fact_number(layout.size) + "," + bmeta_fact_number(layout.alignment) + "," +
+        bmeta_fact_boolean(layout.repr_c) + "," + i64_text(witnesses) + "," +
+        bmeta_fact_boolean(value.lifecycle.frozen) + "," + bmeta_fact_number(prefix) + "]"
+}
+
+fn bmeta_fact_function(value: HirFunctionFacts) -> String {
+    let effects = value.effects
+    return "[" + bmeta_fact_number(effects.allocation_upper_bound) + "," +
+        bmeta_fact_number(effects.copy_bytes_upper_bound) + "," + bmeta_fact_boolean(effects.may_suspend) +
+        "," + bmeta_fact_number(effects.scoped_mut_mask) + "," + bmeta_bool(effects.trap_free) +
+        "," + bmeta_fact_number(value.cleanup.cleanup_edges) + "," + bmeta_fact_boolean(value.cleanup.cancel_quiescent) + "]"
+}
+
+fn bmeta_fact_insert(rows: i64, kind: String, key: String, values: String, function: HirFunctionFacts) {
+    if key == "" { return }
+    let start = kind.len() + 1
+    let end = key.len() - 65
+    let name = str_slice(key, start, end)
+    let digest = str_slice(key, end + 1, key.len())
+    let row = "[" + bmeta_quote(kind) + "," + bmeta_quote(name) + "," + bmeta_quote(digest) +
+        ",[" + values + "]," + bmeta_fact_function(function) + "]"
+    bmeta_insert(rows, row)
+}
+
+fn bmeta_fact_target(st: CompilerState) -> String {
+    let triple = svec_get(st.target_config, 3)
+    let layout = target_layout_description(triple)
+    if layout != "" { return layout }
+    if triple != "" { return triple }
+    return svec_get(st.target_config, 1) + "-" + svec_get(st.target_config, 0) + "-" +
+        svec_get(st.target_config, 2)
+}
+
+fn bmeta_fact_section(rows: i64, owner: String, target: String) -> String {
+    let payload = "[" + bmeta_join(rows, ",") + "]"
+    let digest = bmeta_fact_digest(owner, target, payload)
+    return ",\"semantic_facts\":[2," + bmeta_quote(target) + "," + bmeta_quote(digest) + "," + payload + "]"
 }
 
 fn bmeta_nominal_type_name(st: CompilerState, ty: i64) -> String {
@@ -756,23 +847,33 @@ fn bmeta_collect_aliases(st: CompilerState, owner: i64, aliases: i64) {
 }
 
 fn bmeta_collect_type(st: CompilerState, owner: i64, entry: i64, parameters: i64, structs: i64,
-                      contracts: i64, enums: i64, traits: i64, layout_roots: i64) {
+                      contracts: i64, enums: i64, traits: i64, layout_roots: i64,
+                      fact_rows: i64, fact_cache: Option[BmetaFactCache], ty: i64) {
     if !bmeta_is_export(st, owner, ivec_get(entry, 0), ivec_get(entry, 7)) {
         return
     }
     let kind = ivec_get(entry, 1)
-    if kind == AGG_ENUM {
-        bmeta_insert(enums, bmeta_enum(st, entry, parameters, layout_roots))
-    } else if kind == AGG_TRAIT {
+    if kind == AGG_TRAIT {
         bmeta_insert(traits, bmeta_trait(st, entry))
+        return
+    }
+    let record = if kind == AGG_ENUM { bmeta_enum(st, entry, parameters, layout_roots) }
+        else { bmeta_struct(st, entry, parameters, contracts) }
+    if kind == AGG_ENUM {
+        bmeta_insert(enums, record)
     } else {
-        bmeta_insert(structs, bmeta_struct(st, entry, parameters, contracts))
+        bmeta_insert(structs, record)
+    }
+    if let Some(cache) = fact_cache {
+        let value = bmeta_value_facts(st, cache, ty)
+        let key = bmeta_fact_decl_key(record, "type") catch { "" }
+        bmeta_fact_insert(fact_rows, "type", key, bmeta_fact_value(value), HirFunctionFacts {})
     }
 }
 
-fn bmeta_collect_function(st: CompilerState, owner: i64, functions: i64, methods: i64, pos: i64,
+fn bmeta_collect_function(st: CompilerState, owner: i64, functions: i64, methods: i64, id: i64, pos: i64,
                           signature: i64, flags: i64, template: i64, trait_impl: i64,
-                          implementation: bool, layout_roots: i64) {
+                          implementation: bool, layout_roots: i64, fact_rows: i64, fact_cache: Option[BmetaFactCache]) {
     if !bmeta_is_export(st, owner, pos, flags) {
         return
     }
@@ -795,18 +896,46 @@ fn bmeta_collect_function(st: CompilerState, owner: i64, functions: i64, methods
         set_pos(st, saved)
         exports = methods
     }
-    let record = bmeta_signature(st, name, signature, flags, parameters, pos, implementation)
+    let mut record = bmeta_signature(st, name, signature, flags, parameters, pos, implementation)
+    let trait_ty = if trait_impl == 0 { -1 } else { ivec_get(trait_impl, 1) }
     if qualified_package(st, token_package(st, pos)) {
-        let trait_ty = if trait_impl == 0 { -1 } else { ivec_get(trait_impl, 1) }
         let trait_field = if trait_ty < 0 { "" } else { ",\"trait\":" + bmeta_quote(bmeta_type(st, trait_ty)) }
         let method = token_text(st, pos)
         let symbol = if trait_ty >= 0 { trait_impl_method_name(st, trait_ty, method_owner, method) }
             else if method_owner >= 0 { method_name(st, method_owner, method) }
             else { top_level_function_name(st, pos, flags) }
-        bmeta_insert(exports, str_slice(record, 0, str_len(record) - 1) +
-            ",\"symbol\":" + bmeta_quote(symbol) + trait_field + "}")
-    } else {
-        bmeta_insert(exports, record)
+        record = str_slice(record, 0, str_len(record) - 1) +
+            ",\"symbol\":" + bmeta_quote(symbol) + trait_field + "}"
+    }
+    bmeta_insert(exports, record)
+    if let Some(cache) = fact_cache {
+        let key = bmeta_fact_decl_key(record, "fn") catch { "" }
+        let values = svec_new()
+        let _result = svec_push(values, bmeta_fact_value(bmeta_value_facts(st, cache, ivec_get(signature, 6))))
+        let params = ivec_get(signature, 0)
+        let mut scoped = 0
+        for param in 0..ivec_len(params) {
+            let ty = ivec_get(params, param)
+            let start = ivec_get(ivec_get(signature, 4), param)
+            let (syntax, _) = scoped_mut_type_syntax(st, start)
+            if (scoped_mut_cb_mask(st, ty) | syntax) != 0 {
+                scoped = if param >= 63 || scoped < 0 { -1 } else { scoped | (1 << param) }
+            }
+            let mut value = bmeta_value_facts(st, cache, ty)
+            if aggregate_kind(st, ty) == AGG_ARRAY && key != "" {
+                let local = StableLocalIdentity {
+                    owner_item_key: package_name(st, pos) + "/" + key, scope_ordinal: 0,
+                    decl_ordinal: builtin.truncate[u32](param), debug_name: "",
+                }
+                value.interval = hir_query_parameter_interval(cache.types.table, frontend_hir_type(st, cache.types, ty), local)
+            }
+            let _arg = svec_push(values, bmeta_fact_value(value))
+        }
+        let effects = hir_query_decl_effect_cost(effect_mask(flags), scoped)
+        let node = if id >= 0 { ivec_get(st.fn_effect_nodes, id) } else { 0 }
+        let edges: Option[i64] = if node > 0 { st.effect_nodes.index_get(node - 1).cleanup_edges } else { None }
+        let facts = HirFunctionFacts { effects: effects, cleanup: PrefixCleanupQuiescenceFact { cleanup_edges: edges } }
+        bmeta_fact_insert(fact_rows, "fn", key, bmeta_join(values, ","), facts)
     }
     let types = ivec_get(signature, 0)
     let mut i = 0
@@ -818,23 +947,23 @@ fn bmeta_collect_function(st: CompilerState, owner: i64, functions: i64, methods
 }
 
 fn bmeta_collect_functions(st: CompilerState, owner: i64, functions: i64, methods: i64,
-                           implementation: bool, layout_roots: i64) {
+                           implementation: bool, layout_roots: i64, fact_rows: i64, fact_cache: Option[BmetaFactCache]) {
     let mut i = 0
     while i < ivec_len(st.declarations) {
         let declaration = ivec_get(st.declarations, i)
         let id = ivec_get(declaration, 0)
         if ivec_get(declaration, 4) == 0 {
-            bmeta_collect_function(st, owner, functions, methods, ivec_get(st.fn_positions, id),
+            bmeta_collect_function(st, owner, functions, methods, id, ivec_get(st.fn_positions, id),
                                    ivec_get(declaration, 1), body_effect_signature_flags(st, id, ivec_get(st.fn_flags, id)),
-                                   0, ivec_get(declaration, 5), implementation, layout_roots)
+                                   0, ivec_get(declaration, 5), implementation, layout_roots, fact_rows, fact_cache)
         }
         i += 1
     }
     i = 0
     while i < ivec_len(st.fn_templates) {
         let template = ivec_get(st.fn_templates, i)
-        bmeta_collect_function(st, owner, functions, methods, ivec_get(template, 0), ivec_get(template, 3),
-                               ivec_get(template, 6), template, 0, implementation, layout_roots)
+        bmeta_collect_function(st, owner, functions, methods, -1, ivec_get(template, 0), ivec_get(template, 3),
+                               ivec_get(template, 6), template, 0, implementation, layout_roots, fact_rows, fact_cache)
         i += 1
     }
 }

@@ -31,6 +31,7 @@ import native_evidence
 import native_isolate
 import native_select
 import native_spawn
+import stage1.hir_facts.fact_contract.{fact_entity_bind_escape, fact_entity_lease}
 import native_channel
 import const_generics
 import dyn_traits
@@ -103,7 +104,7 @@ fn parse_primary(st: CompilerState) -> String {
         return parse_match(st, 1)
     }
     if at_kw(st, "select") {
-        check_scoped_suspend(st, cur_pos(st), "select", 0)
+        check_scoped_suspend(st, cur_pos(st), "select", 0, false)
         return parse_select(st, 1)
     }
     if at_kw(st, "if") {
@@ -1540,10 +1541,12 @@ fn parse_call(st: CompilerState, pos: i64, name: String, type_args: i64, importe
         params = fn_param_types(st, id)
         ret_ty = fn_ret(st, id)
     }
-    let args: String = parse_effect_arguments(st, pos, name, params, ivec_get(st.fn_moves, id), operands, effect_parameter_index(st, id))
+    let sent = runtime_send_operand(st, id)
+    let args: String = parse_effect_arguments(st, pos, name, params, ivec_get(st.fn_moves, id), operands,
+        effect_parameter_index(st, id), sent)
     if id >= 0 {
         let effects = resolved_scoped_call_effects(st, id, declared_effect_mask(ivec_get(st.fn_flags, id)), operands)
-        check_scoped_suspend(st, pos, name, effects)
+        check_scoped_suspend(st, pos, name, effects, sent >= 0)
         check_lazy_call_effects(st, pos, id, name, effects, -1)
     }
     set_last_ty(st, ret_ty)
@@ -1674,9 +1677,36 @@ fn resolved_scoped_call_effects(st: CompilerState, id: i64, effects: i64, operan
     return (effects & ~1) | resolved
 }
 
-fn check_scoped_suspend(st: CompilerState, pos: i64, name: String, effects: i64) {
-    if has_decl_flag(read_state_cell(st.current_fn_flags), SCOPED_MUT_BODY_FLAG) &&
-        (!has_decl_flag(effects, 1) || is_suspend_primitive(name)) {
+fn scoped_lease_active(st: CompilerState) -> bool {
+    return has_decl_flag(read_state_cell(st.current_fn_flags), SCOPED_MUT_BODY_FLAG) &&
+        has_scoped_mut_binding(st, var_count(st))
+}
+
+fn runtime_send_operand(st: CompilerState, id: i64) -> i64 {
+    if id < 0 || !is_extern_c(ivec_get(st.fn_flags, id)) { return -1 }
+    let name = svec_get(st.fn_names, id)
+    if name == "keel_vthread_spawn_dispatch" || name == "keel_vthread_scope_spawn_dispatch" { return 2 }
+    if name == "keel_sync_chan_send" || name == "keel_vthread_chan_send" ||
+        name == "keel_mpmc_chan_try_send" || name == "keel_mpmc_chan_try_send_status" ||
+        name == "keel_mpmc_chan_send_wait" { return 1 }
+    return -1
+}
+
+fn method_send_operand(st: CompilerState, owner: i64, name: String) -> i64 {
+    if (name == "spawn_entry" || name == "__spawn_entry") &&
+        (task_spawn_owner(st, owner) || (aggregate_kind(st, owner) == AGG_TRAIT &&
+            aggregate_base_name(st, owner) == "TaskManager" &&
+            package_name(st, ivec_get(aggregate_entry(st, owner), 0)) == "std.task")) { return 2 }
+    return channel_send_operand(st, owner, name)
+}
+
+fn check_scoped_suspend(st: CompilerState, pos: i64, name: String, effects: i64, sends: bool) {
+    let suspends = !has_decl_flag(effects, 1) || is_suspend_primitive(name)
+    if suspends { flow_note_cleanup_gap(st, pos) }
+    // The ambient lease lives through a suspension. A send without a
+    // suspension only carries the lease if its operand does.
+    let active = suspends && scoped_lease_active(st)
+    fact_entity_lease(Some(active), sends, suspends) catch {
         report_error_at(st, pos, "E0943", "scoped mutable callback may suspend at `" + name +
             "`. Move the operation outside the callback or call a `@no_suspend` function.")
     }
@@ -1685,10 +1715,17 @@ fn check_scoped_suspend(st: CompilerState, pos: i64, name: String, effects: i64)
 fn check_scoped_capture(st: CompilerState, pos: i64, binding: i64) {
     let base = read_state_cell(st.closure_base)
     if read_state_cell(st.closure_captures) == 0 || binding >= base { return }
-    if scoped_mut_cb_mask(st, var_type(st, binding)) != 0 ||
+    let escapes = scoped_mut_cb_mask(st, var_type(st, binding)) != 0 ||
         str_starts_with(svec_get(st.var_cleanup_places, binding), "$scoped_mut.") ||
         (ivec_get(st.var_managers, binding) != 0 && type_reaches(st, var_type(st, binding), 3, 0) &&
-            has_scoped_mut_binding(st, base)) {
+            has_scoped_mut_binding(st, base))
+    if read_state_cell(st.closure_sends) != 0 {
+        fact_entity_lease(Some(escapes), true, false) catch {
+            report_error_at(st, pos, "E0943", "spawn captures a scoped mutable borrow. Copy an owned value before spawning.")
+        }
+        return
+    }
+    fact_entity_bind_escape(escapes) catch {
         report_error_at(st, pos, "E0943", "closure captures a scoped mutable borrow. Use the borrow inside its callback.")
     }
 }
@@ -1702,9 +1739,15 @@ fn has_scoped_mut_binding(st: CompilerState, limit: i64) -> bool {
     return false
 }
 
-fn check_scoped_borrow_transfer(st: CompilerState, pos: i64, ty: i64, value: String) {
-    if has_decl_flag(read_state_cell(st.current_fn_flags), SCOPED_MUT_BODY_FLAG) &&
-        type_reaches(st, ty, 3, 0) && placement_origin(st, ty, value) != 0 {
+fn check_scoped_borrow_transfer(st: CompilerState, pos: i64, ty: i64, value: String, sends: bool) {
+    let escapes = scoped_lease_active(st) &&
+        type_reaches(st, ty, 3, 0) && placement_origin(st, ty, value) != 0
+    let active = escapes || (sends && scoped_mut_cb_mask(st, ty) != 0)
+    fact_entity_lease(Some(active), sends, false) catch {
+        report_error_at(st, pos, "E0943", "scoped mutable borrow cannot cross tasks. Send an owned value instead.")
+        return
+    }
+    fact_entity_bind_escape(escapes) catch {
         report_error_at(st, pos, "E0943", "scoped mutable borrow may escape through this value. Pass an owned value instead.")
     }
 }
@@ -1776,7 +1819,7 @@ fn parse_scoped_mut_arguments(st: CompilerState, pos: i64, ty: i64, operands: i6
             }
         } else {
             capture_operand(st, operands, param, false)
-            check_scoped_borrow_transfer(st, arg_pos, get_last_ty(st), svec_get(ivec_get(operands, 0), operand))
+            check_scoped_borrow_transfer(st, arg_pos, get_last_ty(st), svec_get(ivec_get(operands, 0), operand), false)
             if param >= 0 { coerce_operand(st, operands, operand, arg_pos, param, "scoped mutable callback") }
         }
         index += 1
@@ -1801,7 +1844,7 @@ fn parse_indirect_call(st: CompilerState, pos: i64, ty: i64, value: String) -> S
     }
     let contract = function_effects(st, ty)
     let effects = conditional_callback_effects(st, value, contract)
-    check_scoped_suspend(st, pos, "function value", effects)
+    check_scoped_suspend(st, pos, "function value", effects, false)
     if !has_decl_flag(effects, 1) {
         mark_suspend_root(st)
         if err_boundary_active(st) {
@@ -1870,6 +1913,7 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool, isolating: bool,
     let captures: i64 = ivec_new()
     let old_captures: i64 = read_state_cell(st.closure_captures)
     let old_base: i64 = read_state_cell(st.closure_base)
+    let old_sends = read_state_cell(st.closure_sends)
     let old_ret: i64 = read_state_cell(st.return_ty)
     let old_inferred: i64 = read_state_cell(st.closure_return_ty)
     let old_flags: i64 = read_state_cell(st.current_fn_flags)
@@ -1905,6 +1949,7 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool, isolating: bool,
     write_state_cell(st.ambient_manager_depth, 0)
     write_state_cell(st.closure_captures, captures)
     write_state_cell(st.closure_base, base)
+    write_state_cell(st.closure_sends, if spawning { 1 } else { 0 })
     write_state_cell(st.closure_return_ty, -1)
     if ret < 0 { write_state_cell(st.return_ty, -3) } else { write_state_cell(st.return_ty, ret) }
     let scoped_action = has_decl_flag(old_flags, SCOPED_MUT_BODY_FLAG) &&
@@ -1999,6 +2044,7 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool, isolating: bool,
     restore_vars(st, base)
     write_state_cell(st.closure_captures, old_captures)
     write_state_cell(st.closure_base, old_base)
+    write_state_cell(st.closure_sends, old_sends)
     write_state_cell(st.return_ty, old_ret)
     write_state_cell(st.closure_return_ty, old_inferred)
     write_state_cell(st.current_fn_flags, old_flags)
@@ -2107,7 +2153,7 @@ fn parse_captured_call(st: CompilerState, pos: i64, ty: i64, value: String) -> S
     let closure_types: i64 = member_types(st, ty)
     let name: String = closure_function_name(type_component(st, ty, 1))
     let effects: i64 = function_effects(st, signature)
-    check_scoped_suspend(st, pos, "closure", effects)
+    check_scoped_suspend(st, pos, "closure", effects, false)
     if !has_decl_flag(effects, 1) {
         mark_suspend_root(st)
         if err_boundary_active(st) {
@@ -2177,9 +2223,10 @@ fn parse_specialized_call(st: CompilerState, pos: i64, name: String, template: i
             flow_value_use(st, pos, svec_get(ivec_get(operands, 0), 0), ivec_get(ivec_get(operands, 2), 0), 2)
         }
     }
+    let sent = method_send_operand(st, owner, token_text(st, pos))
     if explicit == 0 {
         let errors: i64 = error_count(st)
-        infer_call_arguments(st, template, type_args, operands, positions)
+        infer_call_arguments(st, template, type_args, operands, positions, sent)
         if error_count(st) != errors {
             set_last_ty(st, -1)
             return "(void)"
@@ -2216,7 +2263,8 @@ fn parse_specialized_call(st: CompilerState, pos: i64, name: String, template: i
     let params: i64 = fn_param_types(st, id)
     let mut args: String = ""
     if explicit != 0 {
-        args = parse_effect_arguments(st, pos, name, params, ivec_get(st.fn_moves, id), operands, effect_parameter_index(st, id))
+        args = parse_effect_arguments(st, pos, name, params, ivec_get(st.fn_moves, id), operands,
+            effect_parameter_index(st, id), sent)
     } else {
         let types: i64 = ivec_get(operands, 2)
         let arity: i64 = ivec_len(params)
@@ -2235,7 +2283,7 @@ fn parse_specialized_call(st: CompilerState, pos: i64, name: String, template: i
         args = emit_arguments(st, operands)
     }
     let effects = resolved_scoped_call_effects(st, id, declared_effect_mask(flags), operands)
-    check_scoped_suspend(st, pos, name, effects)
+    check_scoped_suspend(st, pos, name, effects, sent >= 0)
     if !through_bound {
         check_lazy_call_effects(st, pos, id, name, effects, owner)
     } else {
@@ -2266,7 +2314,7 @@ fn parse_specialized_call(st: CompilerState, pos: i64, name: String, template: i
     return finish_mutable_call(st, pos, id, target, args, operands)
 }
 
-fn infer_call_arguments(st: CompilerState, template: i64, args: i64, operands: i64, positions: i64) {
+fn infer_call_arguments(st: CompilerState, template: i64, args: i64, operands: i64, positions: i64, sent: i64) {
     let loans = read_state_cell(st.receiver_loans)
     let parameters: i64 = ivec_get(template, 1)
     let signature: i64 = ivec_get(template, 3)
@@ -2288,7 +2336,7 @@ fn infer_call_arguments(st: CompilerState, template: i64, args: i64, operands: i
             else { infer_scoped_callback_type(st, source, parameters, args) }
         capture_borrowed_argument(st, arg_pos, operands, expected, true, i, signature_effect_parameter(signature))
         let value = svec_get(ivec_get(operands, 0), i)
-        check_scoped_borrow_transfer(st, arg_pos, get_last_ty(st), value)
+        check_scoped_borrow_transfer(st, arg_pos, get_last_ty(st), value, i == sent)
         flow_value_use(st, arg_pos, value, get_last_ty(st), parameter_use(ivec_get(signature, 11), i))
         let saved_deduction: i64 = read_state_cell(st.const_deduction_pos)
         write_state_cell(st.const_deduction_pos, arg_pos)
@@ -2799,10 +2847,11 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
     } else { -1 }
     let moves = ivec_get(st.fn_moves, id)
     let effect_param = effect_parameter_index(st, id)
+    let sent = if instance && id >= 0 { method_send_operand(st, owner, name) } else { -1 }
     let args: String = if opaque_field < 0 && !defer_receiver {
-        parse_effect_arguments(st, pos, name, params, moves, operands, effect_param)
+        parse_effect_arguments(st, pos, name, params, moves, operands, effect_param, sent)
     } else {
-        let count = collect_effect_arguments(st, name, params, moves, operands, false, effect_param, opaque_field >= 0)
+        let count = collect_effect_arguments(st, name, params, moves, operands, false, effect_param, opaque_field >= 0, sent)
         check_call_arity(st, pos, name, ivec_len(params), count)
         if defer_receiver {
             // Context expressions can return or trap. Evaluate them before
@@ -2825,7 +2874,7 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
         lint_record_blocking(st, pos, id)
         if instance { lint_legacy_close(st, pos, owner, id, receiver) }
         let effects = resolved_scoped_call_effects(st, id, call_effects, operands)
-        check_scoped_suspend(st, pos, name, effects)
+        check_scoped_suspend(st, pos, name, effects, sent >= 0)
         check_lazy_call_effects(st, pos, id, name, effects, owner)
     }
     write_state_cell(st.receiver_loans, previous)
@@ -2906,8 +2955,10 @@ fn parse_dyn_call(st: CompilerState, pos: i64, dyn_ty: i64, receiver: String, na
         report_error_at(st, pos, "E0886", "`mut self` requires a mutable dyn receiver")
     }
     let params: i64 = dyn_method_params(st, pos, dyn_ty, signature)
+    let sent = method_send_operand(st, trait_ty, name)
+    check_scoped_suspend(st, pos, name, guarantees, sent >= 0)
     let args: String = parse_effect_arguments(st, pos, name, params, ivec_get(signature, 11), operands,
-        signature_effect_parameter(signature))
+        signature_effect_parameter(signature), sent)
     let ret: i64 = normalize_dyn_type(st, pos, dyn_ty, ivec_get(signature, 6))
     set_last_ty(st, ret)
     check_arena_collection(st, pos, ret)
@@ -2969,7 +3020,7 @@ fn parse_container_set(st: CompilerState, receiver: String, ty: i64, writable: b
     if op != 61 { report_error_at(st, pos, "E0203", "container assignment requires `=`") }
     advance(st)
     let value: String = parse_container_operand(st, id, 2, "container value")
-    check_scoped_borrow_transfer(st, pos, get_last_ty(st), value)
+    check_scoped_borrow_transfer(st, pos, get_last_ty(st), value, false)
     if !valid { return }
     if container_mut_receiver(st, id) && (!writable || ty != owner) {
         report_error_at(st, pos, "E0203", "`index_set` requires a mutable receiver")
@@ -2987,12 +3038,12 @@ fn parse_container_set(st: CompilerState, receiver: String, ty: i64, writable: b
 }
 
 fn parse_arguments(st: CompilerState, pos: i64, name: String, params: i64, moves: i64, operands: i64) -> String {
-    return parse_effect_arguments(st, pos, name, params, moves, operands, -1)
+    return parse_effect_arguments(st, pos, name, params, moves, operands, -1, -1)
 }
 
 fn parse_effect_arguments(st: CompilerState, pos: i64, name: String, params: i64, moves: i64,
-                          operands: i64, effect_param: i64) -> String {
-    let argc: i64 = collect_effect_arguments(st, name, params, moves, operands, false, effect_param, false)
+                          operands: i64, effect_param: i64, sent: i64) -> String {
+    let argc: i64 = collect_effect_arguments(st, name, params, moves, operands, false, effect_param, false, sent)
     if params != 0 {
         check_call_arity(st, pos, name, ivec_len(params), argc)
     }
@@ -3000,7 +3051,7 @@ fn parse_effect_arguments(st: CompilerState, pos: i64, name: String, params: i64
 }
 
 fn collect_arguments(st: CompilerState, name: String, params: i64, moves: i64, operands: i64, defer_numbers: bool) -> i64 {
-    return collect_effect_arguments(st, name, params, moves, operands, defer_numbers, -1, false)
+    return collect_effect_arguments(st, name, params, moves, operands, defer_numbers, -1, false, -1)
 }
 
 fn capture_borrowed_argument(st: CompilerState, pos: i64, operands: i64, expected: i64,
@@ -3075,7 +3126,7 @@ fn capture_call_operand(st: CompilerState, operands: i64, expected: i64, defer_n
 }
 
 fn collect_effect_arguments(st: CompilerState, name: String, params: i64, moves: i64,
-                            operands: i64, defer_numbers: bool, effect_param: i64, cold_field: bool) -> i64 {
+                            operands: i64, defer_numbers: bool, effect_param: i64, cold_field: bool, sent: i64) -> i64 {
     let loans = read_state_cell(st.receiver_loans)
     let arity: i64 = ivec_len(params)
     let mut argc: i64 = svec_len(ivec_get(operands, 0))
@@ -3092,7 +3143,7 @@ fn collect_effect_arguments(st: CompilerState, name: String, params: i64, moves:
         let values = ivec_get(operands, 0)
         let value = svec_get(values, argc)
         let actual = get_last_ty(st)
-        check_scoped_borrow_transfer(st, arg_pos, actual, value)
+        check_scoped_borrow_transfer(st, arg_pos, actual, value, argc == sent)
         flow_value_use(st, arg_pos, value, actual, parameter_use(moves, argc))
         if track {
             let secret = declaration_in_package(st, actual, "std.config", "SecretString")
@@ -3720,12 +3771,31 @@ fn parse_for_stmt(st: CompilerState) {
         svec_get(exprs, 0), svec_get(exprs, 1))
     let depth: i64 = read_state_cell(st.loop_depth)
     write_state_cell(st.loop_depth, depth + 1)
-    let _body: String = parse_block(st, false)
+    parse_vector_loop_body(st, base)
     flow_leave_loop(st, loop)
     write_state_cell(st.loop_depth, depth)
     restore_vars(st, base)
     hir_frontend_control(st, "ENDFOR", "", "))", "", "", "", "")
     emit_activation_loop_exit(st)
+}
+
+fn parse_vector_loop_body(st: CompilerState, base: i64) {
+    let buffer = read_state_cell(st.kir_buf)
+    let outer = st.hir_frontend_capture
+    let capture_buffer = if let Some(parent) = outer { parent.statement_buffer } else { buffer }
+    if buffer == 0 || inline_statements(st) || buffer != capture_buffer {
+        let _body = parse_block(st, false)
+        return
+    }
+    if let Some(capture) = hir_frontend_begin(buffer) {
+        let mut parsing = st
+        parsing.hir_frontend_capture = Some(capture)
+        let _body = parse_block(parsing, false)
+        hir_frontend_emit_loop_facts(st, capture, base)
+        hir_frontend_end(capture)
+    } else {
+        let _body = parse_block(st, false)
+    }
 }
 
 // `for x in slice` and `for x in array` desugar to an index loop over the
@@ -3965,7 +4035,7 @@ fn parse_raw_assignment(st: CompilerState, op: i64) {
     let previous: i64 = begin_capture(st)
     let rhs: String = parse_expected(st, ty)
     let actual: i64 = get_last_ty(st)
-    check_scoped_borrow_transfer(st, rhs_pos, actual, rhs)
+    check_scoped_borrow_transfer(st, rhs_pos, actual, rhs, false)
     flow_value_use(st, rhs_pos, rhs, actual, 8)
     let prelude: String = end_capture(st, previous)
     let mut value: String = rhs
@@ -4079,7 +4149,7 @@ fn parse_assignment(st: CompilerState, op: i64) {
     if op == 61 && whole_binding && id >= 0 && lint_flow_active(st) && operand_binding(st, rhs, false) == id {
         hir_lint_report(st, "W1006", "assignment writes the binding back to itself", pos)
     }
-    check_scoped_borrow_transfer(st, rhs_pos, get_last_ty(st), rhs)
+    check_scoped_borrow_transfer(st, rhs_pos, get_last_ty(st), rhs, false)
     if end_sensitive_expression(st, sensitivity) {
         mark_sensitive_expression(st)
         // Keep taint across branches that may leave the sensitive value in place.
@@ -4439,7 +4509,7 @@ fn parse_annotated_stmt(st: CompilerState, allow_tail: bool) -> String {
         }
         expr = parse_binary_tail(st, 1, parse_postfix_tail(st, matched))
     } else if at_kw(st, "select") {
-        check_scoped_suspend(st, expr_pos, "select", 0)
+        check_scoped_suspend(st, expr_pos, "select", 0, false)
         let selected: String = parse_select(st, mode)
         if str_eq(selected, "") { return "" }
         expr = parse_binary_tail(st, 1, parse_postfix_tail(st, selected))
@@ -4797,12 +4867,14 @@ fn parse_with(st: CompilerState) -> String {
     let parts: i64 = operand_list()
     let old_captures: i64 = read_state_cell(st.closure_captures)
     let old_base: i64 = read_state_cell(st.closure_base)
+    let old_sends = read_state_cell(st.closure_sends)
     let old_loop: i64 = read_state_cell(st.loop_depth)
     let old_flags: i64 = read_state_cell(st.current_fn_flags)
     let captures: i64 = ivec_new()
     if has_err {
         write_state_cell(st.closure_captures, captures)
         write_state_cell(st.closure_base, var_count(st))
+        write_state_cell(st.closure_sends, 0)
         write_state_cell(st.loop_depth, 0)
         write_state_cell(st.current_fn_flags,
             add_decl_flag(add_decl_flag(old_flags, WITH_ERR_BOUNDARY_FLAG), WITH_ERR_NO_SUSPEND_FLAG))
@@ -4814,6 +4886,7 @@ fn parse_with(st: CompilerState) -> String {
     parse_branch(st, parts)
     write_state_cell(st.closure_captures, old_captures)
     write_state_cell(st.closure_base, old_base)
+    write_state_cell(st.closure_sends, old_sends)
     write_state_cell(st.loop_depth, old_loop)
     write_state_cell(st.current_fn_flags, old_flags)
     write_state_cell(st.ambient_manager_depth, ambient)
@@ -5416,7 +5489,7 @@ fn emit_declaration(mut st: CompilerState, declaration: i64, cgu_bodies: BmetaBo
             parameter_index += 1
         }
         let direct_candidate = st.hir_frontend_bodies.is_some() && !captured_body && !sdk_import
-        if direct_candidate { st.hir_frontend_capture = hir_frontend_begin() }
+        if direct_candidate { st.hir_frontend_capture = hir_frontend_begin(-1) }
         let tail: String = parse_block_impl(st, ret_ty != 3, true, false)
         record_lint_policy_range(st, subject, cur_pos(st))
         write_state_cell(st.cleanup_addressing, old_cleanup_addressing)
@@ -5433,18 +5506,7 @@ fn emit_declaration(mut st: CompilerState, declaration: i64, cgu_bodies: BmetaBo
         }
         if let Some(capture) = st.hir_frontend_capture {
             hir_frontend_finish(st, kir_name, ret_ty, body_start_line)
-            let expressions = capture.expressions
-            let arguments = capture.arguments
-            let statements = capture.statements
-            let inline = capture.inline_statements
-            let blocks = capture.inline_blocks
-            let matches = capture.match_arms
-            expressions.destroy()
-            arguments.destroy()
-            statements.destroy()
-            inline.destroy()
-            blocks.destroy()
-            matches.destroy()
+            hir_frontend_end(capture)
             st.hir_frontend_capture = None
         }
         if captured_body {

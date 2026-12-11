@@ -103,7 +103,7 @@ class StageBSdkTests(unittest.TestCase):
                 assert {"std.archive.tar", "std.http", "std.decimal"} <= records["packages"].keys()
                 for name, row in records["packages"].items():
                     metadata = json.load(package.extractfile(f"{cache}/{row['bmeta']}"))
-                    assert metadata["version"] == 1 and metadata["fingerprint"]
+                    assert metadata["version"] in (1, 2) and metadata["fingerprint"]
                     assert package.extractfile(f"{cache}/{row['archive']}").read(8) == b"!<arch>\n", name
                     if "comptime" in row:
                         assert package.getmember(f"{cache}/{row['comptime']}").size > 0
