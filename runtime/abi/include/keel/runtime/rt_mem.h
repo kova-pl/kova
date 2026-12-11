@@ -94,6 +94,11 @@ void keel_chunk_mgr_dispose(keel_chunk_mgr_t* mgr);
 keel_chunk_mgr_stats_t keel_chunk_mgr_stats(const keel_chunk_mgr_t* mgr);
 keel_managed_ref_t keel_chunk_mgr_alloc(keel_chunk_mgr_t* mgr, size_t size);
 
+#if !defined(__wasm__)
+/* Host compiler diagnostics. Call only for an explicitly enabled trace. */
+void keel_stage_mem_trace(const char* phase);
+#endif
+
 /* Pin the chunk containing ptr for an external I/O operation. The caller
  * keeps mgr live during admission and owns the submitted buffer range.
  * Every successful pin must be matched by an unpin after final completion.
