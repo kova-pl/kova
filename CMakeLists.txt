@@ -1988,6 +1988,7 @@ if(KOVA_USE_EXACT_DEPFILE AND NOT _keel_compiler_only)
         DEPENDS "${_keel_stage1_exe}" ${_keel_stage1_dll} ${_keel_public_dll}
         VERBATIM)
 endif()
+add_custom_target(keel_stage1_executable DEPENDS "${_keel_stage1_exe}" ${_keel_stage1_dll})
 add_custom_target(kova ALL
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_keel_public_copy_dep}" "${_keel_public_alias}"
     DEPENDS "${_keel_public_copy_dep}" ${_keel_stage1_dll} ${_keel_public_dll}
