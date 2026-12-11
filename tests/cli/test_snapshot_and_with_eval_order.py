@@ -78,6 +78,21 @@ fn main() {}
         self.assertTrue(any(s["kind"] == "keel_str_concat" and s["managed"]
                             for s in evacuation["allocations"]), evacuation)
 
+    def test_empty_slice_has_no_allocation_effect(self):
+        source = self.source('''package snapshot_order
+fn empty() { let _values: []mut i64 = [] }
+fn nonempty() { let _values: []mut i64 = [1] }
+fn main() {}
+''')
+        snapshot = json.loads(self.ok("check", source, "--emit-sema-json").stdout)
+        effects = {f["function"]: f for f in snapshot["inferred_effects"]}
+        empty = effects["snapshot_order.empty"]
+        nonempty = effects["snapshot_order.nonempty"]
+        self.assertFalse(empty["may_allocate"], empty)
+        self.assertEqual(empty["allocations"], [])
+        self.assertTrue(nonempty["may_allocate"], nonempty)
+        self.assertEqual([s["kind"] for s in nonempty["allocations"]], ["slice"])
+
     def test_with_operands_checked_and_emitted_before_memory_binding(self):
         source = self.source('''package snapshot_order
 import std.mem.{ArenaMgr}
