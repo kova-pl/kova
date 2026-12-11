@@ -93,8 +93,11 @@ pub fn pir_validate_pools(module: PirPools) -> Result[void, PirError] {
     return Ok(void)
 }
 
-// Content and operand kinds must already have passed pir_validate_pools.
-pub fn pir_validate_pod(module: PirPools, pod: PirPod) -> Result[void, PirError] {
+// Each extra range is charged before its words are traversed.
+pub const PIR_MAX_EXTRA_WORDS: i64 = 1048576
+
+fn validate_pod_budget(module: PirPools, pod: PirPod, remaining: i64) -> Result[i64, PirError] {
+    let mut used: i64 = 0
     if operand_kind(module, pod.symbol_id) != PIR_SYMBOL || operand_kind(module, pod.signature_id) != PIR_TYPE ||
         module.operands.index_get(builtin.to[i64](pod.symbol_id)).type_id != pod.signature_id ||
         !pir_range(pod.insts_start, pod.insts_len, module.insts.len()) ||
@@ -125,6 +128,11 @@ pub fn pir_validate_pod(module: PirPools, pod: PirPod) -> Result[void, PirError]
     while index < pod.insts_len {
         let inst = module.insts.index_get(builtin.to[i64](pod.insts_start) + builtin.to[i64](index))
         let grammar = try pir_grammar(inst.opcode)
+        if grammar.extra != PirExtra.None {
+            let count = builtin.to[i64](inst.op1)
+            if count > remaining - used { return Err(PirError.TooLarge) }
+            used += count
+        }
         if inst.flags != 0 || !optional_index(inst.span_id, pod.spans_len) ||
             !optional_index(inst.scope_id, pod.scopes_len) || !result_valid(module, inst, grammar.result) ||
             !inst_operands_valid(module, inst, grammar) {
@@ -132,6 +140,12 @@ pub fn pir_validate_pod(module: PirPools, pod: PirPod) -> Result[void, PirError]
         }
         index += 1
     }
+    return Ok(used)
+}
+
+// Content and operand kinds must already have passed pir_validate_pools.
+pub fn pir_validate_pod(module: PirPools, pod: PirPod) -> Result[void, PirError] {
+    let _ = try validate_pod_budget(module, pod, PIR_MAX_EXTRA_WORDS)
     return Ok(void)
 }
 
@@ -139,6 +153,7 @@ pub fn pir_validate_pod(module: PirPools, pod: PirPod) -> Result[void, PirError]
 // and CFG consistency belong to the producing/verifying compiler pass.
 pub fn pir_validate(module: PirPools) -> Result[void, PirError] {
     try pir_validate_pools(module)
+    let mut extra_words: i64 = 0
     let mut insts: i64 = 0
     let mut spans: i64 = 0
     let mut edges: i64 = 0
@@ -148,7 +163,7 @@ pub fn pir_validate(module: PirPools) -> Result[void, PirError] {
             builtin.to[i64](pod.edges_start) != edges || builtin.to[i64](pod.scopes_start) != scopes {
             return Err(PirError.InvalidRecord)
         }
-        try pir_validate_pod(module, pod)
+        extra_words += try validate_pod_budget(module, pod, PIR_MAX_EXTRA_WORDS - extra_words)
         insts += builtin.to[i64](pod.insts_len)
         spans += builtin.to[i64](pod.spans_len)
         edges += builtin.to[i64](pod.edges_len)

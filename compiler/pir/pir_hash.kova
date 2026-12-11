@@ -32,6 +32,68 @@ fn append_slot(out: Bytes, pools: PirPools, id: u32, slot: PirSlot) -> Result[vo
     }
 }
 
+// Bound total expanded identity bytes across all bodies before allocating hash buffers.
+pub const PIR_MAX_HASH_BYTES: i64 = 67108864
+
+fn operand_size(pools: PirPools, id: u32) -> i64 {
+    if id == PIR_NONE { return 4 }
+    let operand = pools.operands.index_get(builtin.to[i64](id))
+    let mut size: i64 = 4
+    if operand.kind != PIR_TYPE {
+        let ty = pools.operands.index_get(builtin.to[i64](operand.type_id))
+        size += 4 + builtin.to[i64](ty.hi)
+    }
+    if operand.kind == PIR_VALUE { return size + 4 }
+    return size + 4 + builtin.to[i64](operand.hi)
+}
+
+fn slot_size(pools: PirPools, id: u32, slot: PirSlot) -> i64 {
+    return match slot {
+        PirSlot.Zero => 0,
+        PirSlot.Ordinal => 4,
+        PirSlot.Block => 4,
+        _ => operand_size(pools, id),
+    }
+}
+
+// Pools and pod must already be validated. Check after each bounded addition.
+pub fn pir_body_size(pools: PirPools, pod: PirPod, remaining: i64) -> Result[i64, PirError] {
+    let mut size = 16 + operand_size(pools, pod.signature_id) + 8 + 4
+    if size > remaining { return Err(PirError.TooLarge) }
+    let mut i: i64 = 0
+    while i < builtin.to[i64](pod.insts_len) {
+        let inst = pools.insts.index_get(builtin.to[i64](pod.insts_start) + i)
+        let grammar = try pir_grammar(inst.opcode)
+        size += 8 + operand_size(pools, inst.type_id)
+        if grammar.extra == PirExtra.None {
+            size += slot_size(pools, inst.op0, grammar.op0)
+            size += slot_size(pools, inst.op1, grammar.op1)
+            size += slot_size(pools, inst.op2, grammar.op2)
+        } else {
+            size += 4
+            let mut j: i64 = 0
+            while j < builtin.to[i64](inst.op1) {
+                size += slot_size(pools, pools.extra_u32_pool.index_get(builtin.to[i64](inst.op0) + j), pir_extra_slot(grammar.extra, j))
+                if size > remaining { return Err(PirError.TooLarge) }
+                j += 1
+            }
+        }
+        if size > remaining { return Err(PirError.TooLarge) }
+        i += 1
+    }
+    size += 4 + builtin.to[i64](pod.edges_len) * 8
+    if size > remaining { return Err(PirError.TooLarge) }
+    return Ok(size)
+}
+
+pub fn pir_check_body_budget(pools: PirPools) -> Result[void, PirError] {
+    let mut used: i64 = 0
+    for pod in pools.pods {
+        used += try pir_body_size(pools, pod, PIR_MAX_HASH_BYTES - used)
+    }
+    return Ok(void)
+}
+
 // Hash v1 consumes a domain tag, signature, effects, ordered instructions,
 // and ordered CFG edges. Opcodes and counts frame the stream. Each pool
 // reference expands to its operand tag, type bytes and value bytes (or SSA
@@ -86,5 +148,6 @@ pub fn pir_body_blake3(module: PirModule, pod: PirPod) -> Result[PirDigest, PirE
     let pools = module.pools()
     try pir_validate_pools(pools)
     try pir_validate_pod(pools, pod)
+    let _ = try pir_body_size(pools, pod, PIR_MAX_HASH_BYTES)
     return pir_hash_validated_body(pools, pod)
 }

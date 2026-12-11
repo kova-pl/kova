@@ -243,6 +243,50 @@ class KpirBinaryProtocol(unittest.TestCase):
         input_file.write_bytes(self.data[:-1])
         self.command(self.fixture, env=env, status=12)
 
+    def test_decoder_bounds_aliased_extra_and_hash_expansion(self):
+        sections = [bytearray(data) for _, data in read_kpir(self.data)]
+        env = dict(self.env, KOVA_KPIR_FIXTURE_MODE="decode")
+        input_file = self.directory / "input.kpir"
+
+        def make_file(parts):
+            offset = HEADER.size + SECTION.size * len(parts)
+            directory = bytearray()
+            payload = bytearray()
+            for i, (stride, part) in enumerate(zip(STRIDES, parts)):
+                directory += SECTION.pack(i + 1, stride, offset, len(part) // stride)
+                padded = part + bytes(-len(part) % 8)
+                payload += padded
+                offset += len(padded)
+            covered = directory + payload
+            return HEADER.pack(b"KPIR", 1, HEADER.size, offset, HEADER.size, 9, 0,
+                               blake3_256(covered)) + covered
+
+        # Preserve the first pod; replace the second with repeated aggregate
+        # instructions referencing one shared, valid range of literal operands.
+        def repeated(count, words):
+            parts = [bytearray(part) for part in sections]
+            pod = list(POD.unpack_from(parts[0], 88))
+            pod[3] = count
+            parts[0][88:176] = POD.pack(*pod)
+            aggregate = INST.pack(15, 0, 3, 2, 0, words, 0, 1, 1)
+            parts[1] = parts[1][:4 * INST.size] + aggregate * count
+            parts[6] = bytearray(U32.pack(6) * words)
+            return parts
+
+        parts = repeated(1050, 1000)
+        input_file.write_bytes(make_file(parts))
+        self.command(self.fixture, env=env, status=17)
+
+        # Stay below the extra-word budget while repeatedly expanding a large
+        # type identity. This exercises the independent cumulative byte cap.
+        parts = repeated(1000, 3)
+        operand = list(OPERAND.unpack_from(parts[2], OPERAND.size))
+        operand[2:] = [0, 30000]
+        OPERAND.pack_into(parts[2], OPERAND.size, *operand)
+        parts[8] += bytes(30000 - len(parts[8]))
+        input_file.write_bytes(make_file(parts))
+        self.command(self.fixture, env=env, status=17)
+
     def test_static_c_layout(self):
         header = self.directory / "pir-layout.h"
         self.command(self.compiler, "emit-header", FIXTURE, "-o", header)
