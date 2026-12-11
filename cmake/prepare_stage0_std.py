@@ -7,10 +7,14 @@ from pathlib import Path
 
 
 def link_source(source, destination):
+    is_directory = source.is_dir()
     try:
-        destination.symlink_to(source, target_is_directory=True)
+        destination.symlink_to(source, target_is_directory=is_directory)
     except OSError:
-        shutil.copytree(source, destination)
+        if is_directory:
+            shutil.copytree(source, destination)
+        else:
+            shutil.copy2(source, destination)
 
 
 def main():
