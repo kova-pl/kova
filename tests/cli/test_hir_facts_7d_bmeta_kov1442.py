@@ -334,6 +334,60 @@ fn main() -> i64 {
                                        "--format=json", status=1)
                 self.assertIn("E0943", {item["code"] for item in json.loads(result.stdout)["diagnostics"]})
 
+    def test_scoped_lease_value_channel_and_task_transfers_in_source(self):
+        local = """\
+@no_suspend
+fn take(value: PAYLOAD) {}
+fn visit(callback: fn(mut [4]i64)) {}
+fn check_transfer() {
+    visit(|array| { take(VALUE) })
+}
+"""
+        channel = """\
+import std.sync.{SendPermit}
+fn visit(callback: fn(mut [4]i64, SendPermit[PAYLOAD])) {}
+fn check_send() {
+    visit(|array, permit| { permit.send(VALUE) })
+}
+"""
+        spawn_owned = """\
+import std.task.{TaskMgr, SpawnErr}
+fn visit(callback: fn(mut [4]i64) -> i64) -> i64 {
+    let mut array: [4]i64 = [1, 2, 3, 4]
+    return callback(mut array)
+}
+fn check_spawn(manager: TaskMgr) -> Result[void, SpawnErr] {
+    let copy = visit(|array| array[0])
+    return manager.spawn(move || { let _observed = copy })
+}
+"""
+        spawn_borrowed = """\
+import std.task.{TaskMgr}
+fn visit(callback: fn(mut [4]i64, TaskMgr)) {}
+fn check_spawn() {
+    visit(|array, manager| {
+        manager.spawn(move || { let _observed = array[0] }) catch _ {}
+    })
+}
+"""
+        cases = [
+            ("pass_owned", local.replace("PAYLOAD", "i64").replace("VALUE", "array[0]"), None),
+            ("pass_borrowed", local.replace("PAYLOAD", "[]i64").replace("VALUE", "array[..]"),
+             "scoped mutable borrow may escape through this value"),
+            ("send_owned", channel.replace("PAYLOAD", "i64").replace("VALUE", "array[0]"), None),
+            ("send_borrowed", channel.replace("PAYLOAD", "[]i64").replace("VALUE", "array[..]"),
+             "scoped mutable borrow cannot cross tasks"),
+            ("spawn_owned", spawn_owned, None),
+            ("spawn_borrowed", spawn_borrowed, "spawn captures a scoped mutable borrow"),
+        ]
+        for name, source, diagnostic in cases:
+            with self.subTest(name=name):
+                path = self.write(f"{name}.kova", source)
+                result = self.run_kova("check", path, "--format=json", status=int(diagnostic is not None))
+                if diagnostic is not None:
+                    self.assertTrue(any(item["code"] == "E0943" and diagnostic in item["message"]
+                                        for item in json.loads(result.stdout)["diagnostics"]), result.stdout)
+
     def test_truth_tables_use_compiler_contract(self):
         self.run_kova("run", self.write("arbitration.kova", ARBITRATION))
 
