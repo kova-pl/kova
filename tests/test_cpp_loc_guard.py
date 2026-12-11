@@ -177,8 +177,8 @@ class LocReportTests(GuardTests):
         self.assertIn("runtime/abi/include/keel/runtime", report["exclusions"]["c_header_directories"])
 
     def test_observability_c_headers_and_fragments_are_excluded(self):
-        self.write("runtime/obs/flight_recorder.h", b"int recorder;\n")
-        self.write("runtime/obs/flight_recorder.inc", b"int recorder;\n")
+        self.write("runtime/native/flight_recorder.h", b"int recorder;\n")
+        self.write("runtime/native/flight_recorder.inc", b"int recorder;\n")
         self.write("runtime/obs/cpp_adapter.cpp", b"int adapter;\n")
 
         report = GUARD.cpp_loc_report(self.root)

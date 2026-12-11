@@ -8,7 +8,7 @@
 #include "keel/runtime/rt_keel_abi.h"
 #include "keel/runtime/rt_conc.h"
 #include "keel/runtime/rt_wasm.h"
-#include "../obs/task_envelope.h"
+#include "task_envelope.h"
 #include <stdlib.h>
 #include <string.h>
 #endif

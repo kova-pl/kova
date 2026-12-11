@@ -1,4 +1,4 @@
-#include "../obs/carrier_heartbeat.h"
+#include "carrier_heartbeat.h"
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_keel_abi.h"
 #include "keel/runtime/rt_os_crypto.h"
