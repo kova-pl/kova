@@ -940,8 +940,11 @@ bool keel_coro_park_with_waker(keel_carrier_waker_t waker, uint64_t deadline_ns)
 bool keel_coro_park_interruptible(keel_carrier_waker_t waker, uint64_t deadline_ns) {
     if (!waker.target) return false;
     keel_current_carrier_t current = keel_current_carrier();
+    /* A parked coroutine can resume on another worker. Keep its task record
+     * across the switch so cancellation does not depend on worker TLS. */
+    keel_exec_rec_t* task = keel_task_interruptible_exec();
     bool notified = carrier_park_mode(current.carrier, waker, deadline_ns, true);
-    return notified && !keel_task_is_canceled();
+    return notified && !keel_task_exec_canceled(task);
 }
 
 void keel_coro_disarm_waker(keel_carrier_waker_t waker) {
@@ -1016,6 +1019,7 @@ keel_wait_outcome_t keel_wait_op_park_resource(keel_wait_op_t* op, uint64_t dead
                                                  const void* resource) {
     bool parking = keel_wait_op_begin_park(op);
     bool observed = parking && kind && keel_sched_obs_begin_resource_wait(kind, resource);
+    keel_exec_rec_t* task = parking && interruptible ? keel_task_interruptible_exec() : NULL;
     bool notified = parking && (interruptible
         ? keel_coro_park_interruptible(op->waker, deadline_ns)
         : keel_coro_park_with_waker(op->waker, deadline_ns));
@@ -1025,7 +1029,7 @@ keel_wait_outcome_t keel_wait_op_park_resource(keel_wait_op_t* op, uint64_t dead
 
     keel_wait_gate_lock(&op->gate);
     if (parking && !notified) {
-        int32_t terminal = interruptible && keel_task_is_canceled()
+        int32_t terminal = keel_task_exec_canceled(task)
             ? KEEL_WAIT_CORE_CANCELED : KEEL_WAIT_CORE_TIMED_OUT;
         keel_wait_core_settle(&op->core, 0, op->token, 0, terminal);
     }
