@@ -317,6 +317,7 @@ class ManifestTests(unittest.TestCase):
         make_bundle(self.directory)
         target = "linux-aarch64"
         licenses = {
+            "{root}/share/licenses/AWS-LC.txt": b"AWS-LC license",
             "{root}/share/licenses/OpenSSL-LICENSE.txt": b"OpenSSL license",
             "{root}/share/licenses/OpenSSL.txt": b"OpenSSL license",
         }

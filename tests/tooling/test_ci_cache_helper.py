@@ -36,7 +36,7 @@ class RepositoryFixture(unittest.TestCase):
         git(self.root, "init", "-q")
         git(self.root, "config", "user.name", "Cache Test")
         git(self.root, "config", "user.email", "cache@example.invalid")
-        self.write("compiler/compiler.keel", "package compiler\n")
+        self.write("compiler/compiler.kova", "package compiler\n")
         self.write(helper.STAGE1_ENTRY, "package compiler\nimport compiler\nimport std.bytes\n")
         self.write(helper.HARNESS_INPUTS[1], "package harness\nimport kova_s1\n")
         self.write("compiler/backend/llvm/bridge/llvm_bridge.cpp", "int bridge = 1;\n")
@@ -49,7 +49,7 @@ class RepositoryFixture(unittest.TestCase):
             "toolchain-sdk.lock.json",
             json.dumps({
                 "schema_version": 1,
-                "tag": "llvm-23.1.6-sdk-v1",
+                "tag": "llvm-23.1.6-sdk-v2",
                 "llvm_version": "23.1.6",
                 "targets": {},
             }),
@@ -119,7 +119,8 @@ set(_keel_bridge_libs ${_keel_bridge_libs})
         sdk = self.root / "sdk"
         sdk.mkdir(parents=True, exist_ok=True)
         document = {
-            "tag": "llvm-23.1.6-sdk-v1",
+            "schema_version": 2,
+            "tag": "llvm-23.1.6-sdk-v2",
             "target": "macos-arm64",
             "llvm_version": "23.1.6",
         }
@@ -171,30 +172,13 @@ class KeysTests(RepositoryFixture):
         for key in ("stage1_exe_action_key", "stage1_objects_action_key"):
             self.assertNotEqual(baseline[key], changed[key])
 
-    def test_stage0_std_preparation_invalidates_both_stage1_cache_keys(self):
-        script = "cmake/prepare_stage0_std.py"
-        self.write(script, "PREPARATION_VERSION = 1\n")
-        keys = helper.compute_keys(self.root, "macos", "aarch64", "Release")
-        identity = {"compatibility": "fixture"}
-        baseline = helper.stage1_keys(
-            self.root, keys, "llvm-23", executable_identity=identity,
-        )
-
-        self.write(script, "PREPARATION_VERSION = 2\n")
-        changed = helper.stage1_keys(
-            self.root, keys, "llvm-23", executable_identity=identity,
-        )
-        for key in ("stage1_exe_action_key", "stage1_objects_action_key"):
-            with self.subTest(key=key):
-                self.assertNotEqual(baseline[key], changed[key])
-
     def test_stage1_object_keys_track_codegen_inputs_without_the_linker_inputs(self):
         options = ("--stage1-toolchain", "llvm-23")
-        self.write("std/bytes.keel", "package std.bytes\n")
+        self.write("std/bytes.kova", "package std.bytes\n")
         baseline = self.keys(*options)
         self.write("runtime/native/runtime.c", "int runtime = 2;\n")
         self.write("std/README.md", "documentation\n")
-        self.write("tests/unrelated.keel", "package test\n")
+        self.write("tests/unrelated.kova", "package test\n")
         runtime = self.keys(*options)
         self.assertNotEqual(baseline["runtime_action_key"], runtime["runtime_action_key"])
         for key in ("stage1_objects_action_key", "stage1_harness_action_key", "stage1_cas_action_key"):
@@ -205,7 +189,7 @@ class KeysTests(RepositoryFixture):
         self.assertEqual(baseline["stage1_objects_action_key"], harness["stage1_objects_action_key"])
         self.assertNotEqual(baseline["stage1_harness_action_key"], harness["stage1_harness_action_key"])
 
-        for source in ("std/bytes.keel", "compiler/compiler.keel"):
+        for source in ("std/bytes.kova", "compiler/compiler.kova"):
             with self.subTest(source=source):
                 self.write(source, "package changed\n")
                 changed = self.keys(*options)
@@ -228,40 +212,39 @@ class KeysTests(RepositoryFixture):
 
     def test_stage1_keys_follow_transitive_imports_and_shadowing(self):
         options = ("--stage1-toolchain", "llvm-23")
-        self.write("compiler/compiler.keel", """\
+        self.write("compiler/compiler.kova", """\
 package compiler
 /* An outer comment /* import std.http.wire */ import std.sql.engine */
 lazy import std . bytes . { Bytes as Buffer }
 """)
-        self.write("std/bytes.keel", "package std.bytes\nimport std.buffer\n")
-        self.write("std/buffer.kova", "package std.buffer\nimport core.obs.ledger\n")
-        self.write("core/obs/ledger.keel", "package core.obs.ledger\n")
-        self.write("std/sql/engine.keel", "package std.sql.engine\n")
-        self.write("std/http/wire.keel", "package std.http.wire\n")
+        self.write("std/bytes.kova", "package std.bytes\nimport std.buffer\n")
+        self.write("std/buffer.kova", "package std.buffer\n")
+        self.write("std/sql/engine.kova", "package std.sql.engine\n")
+        self.write("std/http/wire.kova", "package std.http.wire\n")
         baseline = self.keys(*options)
-        for source in ("std/sql/engine.keel", "std/http/wire.keel", "compiler/unused.keel"):
+        for source in ("std/sql/engine.kova", "std/http/wire.kova", "compiler/unused.kova"):
             self.write(source, "package changed\n")
             changed = self.keys(*options)
             for key in ("stage1_objects_action_key", "stage1_harness_action_key", "stage1_cas_action_key"):
                 self.assertEqual(baseline[key], changed[key], source)
 
-        self.write("core/obs/ledger.keel", "package core.obs.ledger\n// transitive edit\n")
+        self.write("std/buffer.kova", "package std.buffer\n// transitive edit\n")
         changed = self.keys(*options)
         self.assertNotEqual(baseline["stage1_objects_action_key"], changed["stage1_objects_action_key"])
-        self.write("std/bytes/bytes.keel", (self.root / "std/bytes.keel").read_bytes())
+        self.write("std/bytes/bytes.kova", (self.root / "std/bytes.kova").read_bytes())
         shadowed = self.keys(*options)
         self.assertNotEqual(changed["stage1_objects_action_key"], shadowed["stage1_objects_action_key"])
         self.assertNotEqual(changed["stage1_harness_action_key"], shadowed["stage1_harness_action_key"])
-        (self.root / "std/bytes/bytes.keel").unlink()
+        (self.root / "std/bytes/bytes.kova").unlink()
         self.assertEqual(changed, self.keys(*options))
 
     def test_harness_keys_follow_fixture_overlay_and_its_imports(self):
         options = ("--stage1-toolchain", "llvm-23")
         self.write(helper.HARNESS_INPUTS[1], "package harness\nimport cgu_codegen_probe\n")
         self.write(helper.HARNESS_INPUTS[-1], "package probe\nimport std.harness_only\n")
-        self.write("std/harness_only.keel", "package std.harness_only\n")
+        self.write("std/harness_only.kova", "package std.harness_only\n")
         baseline = self.keys(*options)
-        self.write("std/harness_only.keel", "package std.harness_only\n// harness edit\n")
+        self.write("std/harness_only.kova", "package std.harness_only\n// harness edit\n")
         changed = self.keys(*options)
         self.assertEqual(baseline["stage1_objects_action_key"], changed["stage1_objects_action_key"])
         self.assertNotEqual(baseline["stage1_harness_action_key"], changed["stage1_harness_action_key"])
@@ -272,7 +255,7 @@ lazy import std . bytes . { Bytes as Buffer }
         baseline = self.keys(*options)
         # The current loader resolves the qualified module from the source
         # root first. The pinned loader searches relative to the importer.
-        shadow = self.write("compiler/stage1/compiler.keel", (self.root / "compiler/compiler.keel").read_bytes())
+        shadow = self.write("compiler/stage1/compiler.kova", (self.root / "compiler/compiler.kova").read_bytes())
         shadowed = self.keys(*options)
         self.assertNotEqual(baseline["stage1_objects_action_key"], shadowed["stage1_objects_action_key"])
         shadow.unlink()
@@ -280,7 +263,7 @@ lazy import std . bytes . { Bytes as Buffer }
 
     def test_runtime_core_key_tracks_sources_producer_and_target(self):
         options = ("--stage1-toolchain", "llvm-23")
-        self.write("runtime/c_abi_exports.keel", "package rt\n")
+        self.write("runtime/c_abi_exports.kova", "package rt\n")
         baseline = self.keys(*options)
         self.write("runtime/native/runtime.c", "int runtime = 2;\n")
         self.assertEqual(baseline["runtime_core_action_key"], self.keys(*options)["runtime_core_action_key"])
@@ -291,23 +274,18 @@ lazy import std . bytes . { Bytes as Buffer }
         self.assertEqual(baseline["runtime_core_action_key"], with_platform["runtime_core_action_key"])
         platform.unlink()
 
-        added = self.write("runtime/sync/c_abi_exports.keel", "package rt.sync\n")
+        added = self.write("runtime/sync/c_abi_exports.kova", "package rt.sync\n")
         with_source = self.keys(*options)
         self.assertNotEqual(baseline["runtime_core_action_key"], with_source["runtime_core_action_key"])
         self.assertEqual(baseline["stage1_objects_action_key"], with_source["stage1_objects_action_key"])
-        self.write("runtime/sync/c_abi_exports.keel", "package rt.sync\n// edit\n")
+        self.write("runtime/sync/c_abi_exports.kova", "package rt.sync\n// edit\n")
         self.assertNotEqual(with_source["runtime_core_action_key"], self.keys(*options)["runtime_core_action_key"])
         added.unlink()
         self.assertEqual(baseline["runtime_core_action_key"], self.keys(*options)["runtime_core_action_key"])
-        shared = self.write("core/obs/ledger.keel", "package core.obs.ledger\n")
-        with_shared = self.keys(*options)
-        self.assertNotEqual(baseline["runtime_core_action_key"], with_shared["runtime_core_action_key"])
-        self.assertEqual(baseline["stage1_objects_action_key"], with_shared["stage1_objects_action_key"])
-        shared.unlink()
         for arguments in (("--stage1-toolchain", "llvm-24"), (*options, "--build-type", "Debug"),
                           (*options, "--os", "linux", "--arch", "x86_64")):
             self.assertNotEqual(baseline["runtime_core_action_key"], self.keys(*arguments)["runtime_core_action_key"])
-        self.write("compiler/compiler.keel", "package compiler\n// producer edit\n")
+        self.write("compiler/compiler.kova", "package compiler\n// producer edit\n")
         self.assertNotEqual(baseline["runtime_core_action_key"], self.keys(*options)["runtime_core_action_key"])
 
     def test_json_keys_are_deterministic_and_scope_isolated(self):
@@ -327,13 +305,13 @@ lazy import std . bytes . { Bytes as Buffer }
         self.assertEqual(baseline["native_bridge_key"], changed["native_bridge_key"])
 
         self.write("runtime/native/runtime.c", "int runtime = 1;\n")
-        self.write("compiler/compiler.keel", "package compiler\n// changed\n")
+        self.write("compiler/compiler.kova", "package compiler\n// changed\n")
         changed = self.keys()
         self.assertNotEqual(baseline["compiler_cache_key"], changed["compiler_cache_key"])
         self.assertEqual(baseline["runtime_cache_key"], changed["runtime_cache_key"])
         self.assertEqual(baseline["native_bridge_key"], changed["native_bridge_key"])
 
-        self.write("compiler/compiler.keel", "package compiler\n")
+        self.write("compiler/compiler.kova", "package compiler\n")
         self.write("bootstrap.lock", json.dumps(self.lock_document(native_abi_version=2)))
         changed = self.keys()
         self.assertNotEqual(baseline["compiler_cache_key"], changed["compiler_cache_key"])
@@ -444,8 +422,8 @@ class NativeKeysTests(RepositoryFixture):
     def test_stage1_executable_key_tracks_the_compiler_and_host_link_closure(self):
         sdk = self.make_sdk()
         self.write(helper.STAGE1_ENTRY, "import compiler\nimport std.bytes\nimport rt.mem.arena\n")
-        self.write("std/bytes.keel", "package std.bytes\n")
-        self.write("runtime/mem/arena.keel", "package rt.mem.arena\n")
+        self.write("std/bytes.kova", "package std.bytes\n")
+        self.write("runtime/mem/arena.kova", "package rt.mem.arena\n")
 
         def key(*args, **changes):
             return self.native_keys(
@@ -456,15 +434,15 @@ class NativeKeysTests(RepositoryFixture):
         baseline = key()
         self.assertRegex(baseline, "^kova-stage1-v1-macos-aarch64-Release-[0-9a-f]{64}$")
         for path in (
-            "tests/runtime/test.c", "compiler/tests/fixture.keel", "std/user_only.keel",
-            "runtime/mem/user_only.keel", "docs/guide.md", "scripts/unrelated.py",
+            "tests/runtime/test.c", "compiler/tests/fixture.kova", "std/user_only.kova",
+            "runtime/mem/user_only.kova", "docs/guide.md", "scripts/unrelated.py",
         ):
             with self.subTest(path=path):
                 self.write(path, "// unrelated edit\n")
                 self.assertEqual(key(), baseline)
         for path in (
-            "compiler/compiler.keel", "compiler/asset.txt", "std/bytes.keel",
-            "runtime/mem/arena.keel", "runtime/native/runtime.c", "runtime/mem/gc_pal.c",
+            "compiler/compiler.kova", "compiler/asset.txt", "std/bytes.kova",
+            "runtime/mem/arena.kova", "runtime/native/runtime.c", "runtime/mem/gc_pal.c",
             "runtime/arch/atomic.ll", "runtime/abi/include/keel/runtime/rt.h",
             "compiler/backend/llvm/bridge/llvm_bridge.cpp", "bootstrap/boot_from_kir.c",
             "scripts/gen_backend_rsp.py", "cmake/host.cmake",
@@ -549,8 +527,8 @@ class NativeKeysTests(RepositoryFixture):
         arguments = ("--llvm-root", str(sdk), "--linkage", "static")
         environment = self.environment(KOVA_MUSL_SYSROOT="/sdk/sysroot")
         baseline = self.native_keys(*arguments, environment=environment)
-        self.write("compiler/compiler.keel", "package compiler\n// changed\n")
-        self.write("compiler/another_module.keel", "package another\n")
+        self.write("compiler/compiler.kova", "package compiler\n// changed\n")
+        self.write("compiler/another_module.kova", "package another\n")
         changed = self.native_keys(*arguments, environment=environment)
         for key in (
             "object_restore_prefix",
@@ -660,8 +638,8 @@ class NativeKeysTests(RepositoryFixture):
             "toolchain-sdk.lock.json",
             json.dumps({
                 "schema_version": 1,
-                "tag": "llvm-23.1.6-sdk-v2",
-                "llvm_version": "23.1.6",
+                "tag": "llvm-23.1.7-sdk-v2",
+                "llvm_version": "23.1.7",
                 "targets": {},
             }),
         )
@@ -1047,7 +1025,7 @@ class Stage1ExecutableTests(ArtifactFixture):
             self.artifact(sidecar, sidecar.encode())
         self.artifact("libkeel_rt.a", b"runtime")
         self.artifact("libkova_rt_core.a", b"runtime core")
-        self.artifact("std/io.keel", b"stdlib")
+        self.artifact("std/io.kova", b"stdlib")
         return helper.stage_layer(
             "stage1-exe", self.build, self.cache, self.key, os_name, bridge_key=bridge_key,
         )

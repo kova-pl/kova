@@ -2,6 +2,7 @@
 
 from contextlib import redirect_stderr
 from email.message import Message
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 import os
@@ -12,11 +13,13 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-from types import SimpleNamespace
+import threading
+import time
 import unittest
 from unittest.mock import patch
 import urllib.error
 import urllib.request
+import urllib.response
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -26,23 +29,27 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import fetch_toolchain_sdk as fetcher
 
 
+def write_sdk_tree(destination: Path, target: str, tag: str, record: dict) -> None:
+    destination.mkdir(parents=True)
+    (destination / "sdk-metadata.json").write_text(
+        json.dumps({"tag": tag, "target": target, "schema_version": 2}),
+        encoding="utf-8",
+    )
+    for artifact in record["required_artifacts"]:
+        path = destination / artifact
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"fixture")
+    headers = destination / "include" / "openssl"
+    (headers / "base.h").write_text("#define OPENSSL_IS_AWSLC\n", encoding="utf-8")
+    (headers / "opensslconf.h").write_text("/* compatibility flags */\n", encoding="utf-8")
+    (headers / "target.h").write_text("#define OPENSSL_THREADS\n", encoding="utf-8")
+
+
 def build_sdk_archive(directory: Path, target: str, *, nested: bool = True) -> tuple[Path, dict]:
     lock = json.loads(LOCKFILE.read_text(encoding="utf-8"))
     record = dict(lock["targets"][target])
     staging = directory / "sdk"
-    staging.mkdir(parents=True)
-    (staging / "sdk-metadata.json").write_text(
-        json.dumps({"tag": lock["tag"], "target": target}),
-        encoding="utf-8",
-    )
-    for artifact in record["required_artifacts"]:
-        path = staging / artifact
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(b"fixture")
-    if target.startswith("linux-"):
-        (staging / "include" / "openssl" / "target.h").write_text(
-            "#define OPENSSL_THREADS\n", encoding="utf-8",
-        )
+    write_sdk_tree(staging, target, lock["tag"], record)
     payload = directory / "fixture.tar"
     with tarfile.open(payload, "w") as archive:
         archive.add(staging, arcname="package-root" if nested else ".")
@@ -80,22 +87,20 @@ class LockfileTests(unittest.TestCase):
                     f"{lock['tag']}/{record['archive']}",
                 )
                 self.assertGreater(record["bytes"], 0)
-                aws_lc_artifacts = {
-                    "include/openssl/base.h",
-                    "include/openssl/service_indicator.h",
-                    "include/openssl/sha.h",
-                    "include/openssl/ssl.h",
-                    "share/licenses/AWS-LC.txt",
-                }
-                if target == "windows-x86_64":
-                    aws_lc_artifacts.update({"lib/crypto.lib", "lib/ssl.lib"})
-                else:
-                    aws_lc_artifacts.update({"lib/libcrypto.a", "lib/libssl.a"})
-                self.assertLessEqual(aws_lc_artifacts, set(record["required_artifacts"]))
+                for artifact in fetcher.AWS_LC_ARTIFACTS:
+                    self.assertIn(artifact, record["required_artifacts"])
 
-    def test_macos_record_uses_manifest_size(self):
+    def test_records_use_manifest_sizes(self):
         lock = fetcher.load_lockfile(LOCKFILE)
-        self.assertEqual(lock["targets"]["macos-arm64"]["bytes"], 51973869)
+        self.assertEqual(
+            {target: record["bytes"] for target, record in lock["targets"].items()},
+            {
+                "linux-x86_64": 63058102,
+                "linux-aarch64": 60570928,
+                "macos-arm64": 51973869,
+                "windows-x86_64": 1055682034,
+            },
+        )
 
     def test_host_tools_lock_pins_the_three_posix_targets(self):
         lock = fetcher.load_lockfile(fetcher.HOST_TOOLS_LOCKFILE, host_tools=True)
@@ -145,18 +150,8 @@ class CliTests(unittest.TestCase):
         record = lock["targets"]["linux-x86_64"]
         with tempfile.TemporaryDirectory() as temporary:
             dest = Path(temporary) / "sdk"
-            dest.mkdir()
+            write_sdk_tree(dest, "linux-x86_64", lock["tag"], record)
             (dest / fetcher.MARKER).write_text(record["sha256"] + "\n", encoding="utf-8")
-            (dest / "sdk-metadata.json").write_text(
-                json.dumps({"tag": lock["tag"], "target": "linux-x86_64"}),
-                encoding="utf-8",
-            )
-            for artifact in record["required_artifacts"]:
-                path = dest / artifact
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(b"stub")
-            thread_header = dest / "include" / "openssl" / "target.h"
-            thread_header.write_text("#define OPENSSL_THREADS\n", encoding="utf-8")
             command = [
                 sys.executable,
                 "-B",
@@ -169,35 +164,84 @@ class CliTests(unittest.TestCase):
             ]
             completed = subprocess.run(command, capture_output=True, text=True, check=False)
             self.assertEqual(completed.returncode, 0, completed.stderr)
-            thread_header.write_text("// Threads disabled\n", encoding="utf-8")
-            completed = subprocess.run(command, capture_output=True, text=True, check=False)
-            self.assertNotEqual(completed.returncode, 0)
-            self.assertIn("lacks OPENSSL_THREADS in target.h", completed.stderr)
-            thread_header.write_text("#define OPENSSL_THREADS\n", encoding="utf-8")
             (dest / record["required_artifacts"][0]).unlink()
             completed = subprocess.run(command, capture_output=True, text=True, check=False)
             self.assertNotEqual(completed.returncode, 0)
             self.assertRegex(completed.stderr, "missing")
 
-    def test_legacy_linux_sdk_checks_openssl_configuration_header(self):
-        target = "linux-x86_64"
-        lock = {"tag": "legacy-sdk"}
-        record = {"required_artifacts": ["lib/libcrypto.a"], "sha256": "0" * 64}
-        with tempfile.TemporaryDirectory() as temporary:
-            dest = Path(temporary)
-            (dest / fetcher.MARKER).write_text(record["sha256"] + "\n", encoding="utf-8")
-            (dest / "sdk-metadata.json").write_text(
-                json.dumps({"tag": lock["tag"], "target": target}), encoding="utf-8",
-            )
-            (dest / "lib").mkdir()
-            (dest / "lib" / "libcrypto.a").touch()
-            configuration = dest / "include" / "openssl" / "configuration.h"
-            configuration.parent.mkdir(parents=True)
-            configuration.write_text("#define OPENSSL_THREADS 1\n", encoding="utf-8")
-            fetcher.validate_sdk(dest, target, lock, record)
-            configuration.unlink()
-            with self.assertRaisesRegex(fetcher.SdkError, "lacks OPENSSL_THREADS in configuration.h"):
-                fetcher.validate_sdk(dest, target, lock, record)
+
+class SdkValidationTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.dest = Path(temporary.name)
+        self.target = "linux-x86_64"
+        self.lock = {"tag": "fixture-sdk"}
+        self.record = {"sha256": "a" * 64, "required_artifacts": ["lib/libssl.a"]}
+        (self.dest / fetcher.MARKER).write_text(self.record["sha256"], encoding="utf-8")
+        (self.dest / "sdk-metadata.json").write_text(
+            json.dumps({"tag": self.lock["tag"], "target": self.target, "schema_version": 2}),
+            encoding="utf-8",
+        )
+        for artifact in (*self.record["required_artifacts"], *fetcher.AWS_LC_ARTIFACTS):
+            self.write_sdk_file(artifact, "fixture\n")
+        self.write_sdk_file("include/openssl/base.h", "#define OPENSSL_IS_AWSLC\n")
+        self.write_sdk_file("include/openssl/opensslconf.h", "/* compatibility flags */\n")
+        self.write_sdk_file("include/openssl/target.h", "# define OPENSSL_THREADS\n")
+
+    def write_sdk_file(self, path, contents):
+        artifact = self.dest / path
+        artifact.parent.mkdir(parents=True, exist_ok=True)
+        artifact.write_text(contents, encoding="utf-8")
+
+    def validate(self):
+        fetcher.validate_sdk(self.dest, self.target, self.lock, self.record)
+
+    def test_aws_lc_enables_threads_in_target_header(self):
+        self.validate()
+
+    def test_aws_lc_accepts_thread_define_in_configuration(self):
+        (self.dest / "include/openssl/target.h").unlink()
+        self.write_sdk_file("include/openssl/opensslconf.h", "#define OPENSSL_THREADS 1\n")
+        self.validate()
+
+    def test_aws_lc_requires_thread_support(self):
+        self.write_sdk_file("include/openssl/target.h", "// #define OPENSSL_THREADS\n")
+        with self.assertRaisesRegex(fetcher.SdkError, "lacks AWS-LC thread support"):
+            self.validate()
+
+    def test_aws_lc_rejects_disabled_threads(self):
+        self.write_sdk_file(
+            "include/openssl/opensslconf.h",
+            "#define OPENSSL_NO_THREADS_CORRUPT_MEMORY_AND_LEAK_SECRETS_IF_THREADED\n",
+        )
+        with self.assertRaisesRegex(fetcher.SdkError, "lacks AWS-LC thread support"):
+            self.validate()
+
+    def test_aws_lc_requires_provider_artifacts(self):
+        for artifact in fetcher.AWS_LC_ARTIFACTS:
+            with self.subTest(artifact=artifact):
+                path = self.dest / artifact
+                contents = path.read_text(encoding="utf-8")
+                path.unlink()
+                with self.assertRaisesRegex(fetcher.SdkError, f"missing {artifact}"):
+                    self.validate()
+                self.write_sdk_file(artifact, contents)
+
+    def test_aws_lc_rejects_wrong_provider_header(self):
+        self.write_sdk_file("include/openssl/base.h", "/* different provider */\n")
+        with self.assertRaisesRegex(fetcher.SdkError, "lacks OPENSSL_IS_AWSLC"):
+            self.validate()
+
+    def test_legacy_linux_sdk_checks_openssl_configuration(self):
+        self.write_sdk_file(
+            "sdk-metadata.json",
+            json.dumps({"tag": self.lock["tag"], "target": self.target, "schema_version": 1}),
+        )
+        with self.assertRaisesRegex(fetcher.SdkError, "lacks OPENSSL_THREADS"):
+            self.validate()
+        self.write_sdk_file("include/openssl/configuration.h", "#define OPENSSL_THREADS 1\n")
+        self.validate()
 
 
 class ExtractionTests(unittest.TestCase):
@@ -580,28 +624,44 @@ class ReleaseDownloadTests(unittest.TestCase):
             self.now += self.step
             return now
 
-    class _RecordingSocket:
-        def __init__(self):
-            self.timeouts = []
+    class _HttpResponse(io.BytesIO):
+        code = 200
+        msg = "OK"
 
-        def settimeout(self, timeout):
-            self.timeouts.append(timeout)
-
-    class _SocketResponse(io.BytesIO):
-        def __init__(self, payload, *, fp_socket_path=True):
+        def __init__(self, payload):
             super().__init__(payload)
             self.headers = Message()
-            self.socket = ReleaseDownloadTests._RecordingSocket()
-            if fp_socket_path:
-                self.fp = SimpleNamespace(
-                    raw=SimpleNamespace(_sock=self.socket)
-                )
-            else:
-                self.raw = SimpleNamespace(
-                    _fp=SimpleNamespace(
-                        fp=SimpleNamespace(raw=SimpleNamespace(_sock=self.socket))
-                    )
-                )
+
+        def info(self):
+            return self.headers
+
+    def _serve_http(self, handle_get):
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                handle_get(self)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.addCleanup(server.server_close)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_port}"
+
+    def _send_stalled_redirect(self, handler, status, location, peer_closed):
+        connection = handler.connection
+        connection.settimeout(2)
+        connection.sendall(
+            f"HTTP/1.1 {status}\r\nLocation: {location}\r\nContent-Length: 100\r\n\r\nx".encode("ascii")
+        )
+        try:
+            if connection.recv(1):
+                return
+        except ConnectionResetError:
+            pass
+        except TimeoutError:
+            return
+        peer_closed.set()
 
     def test_bearer_header_is_scoped_to_the_initial_github_request(self):
         with tempfile.TemporaryDirectory() as temporary, patch.dict(
@@ -616,7 +676,7 @@ class ReleaseDownloadTests(unittest.TestCase):
                 with self.subTest(host=host):
                     response = io.BytesIO(b"asset")
                     response.headers = Message()
-                    with patch.object(urllib.request, "urlopen", return_value=response) as open_url:
+                    with patch.object(urllib.request.OpenerDirector, "open", return_value=response) as open_url:
                         url = f"https://{host}/asset"
                         fetcher.download_record({"url": url}, Path(temporary) / "asset")
                     request = open_url.call_args.args[0]
@@ -637,7 +697,7 @@ class ReleaseDownloadTests(unittest.TestCase):
             urllib.error.URLError("connection reset"),
         ]
         with tempfile.TemporaryDirectory() as temporary, patch.object(
-            urllib.request, "urlopen", side_effect=[*failures, response]
+            urllib.request.OpenerDirector, "open", side_effect=[*failures, response]
         ), patch.object(fetcher.time, "sleep") as sleep:
             dest = Path(temporary) / "asset"
             fetcher.download_record({"url": url}, dest)
@@ -661,7 +721,7 @@ class ReleaseDownloadTests(unittest.TestCase):
             return original_unlink(path, missing_ok=missing_ok)
 
         with patch.object(fetcher.time, "monotonic", clock.monotonic), patch.object(
-            urllib.request, "urlopen", side_effect=[slow_response, success_response]
+            urllib.request.OpenerDirector, "open", side_effect=[slow_response, success_response]
         ), patch.object(fetcher.time, "sleep") as sleep, patch.object(
             Path, "unlink", recording_unlink
         ):
@@ -682,7 +742,7 @@ class ReleaseDownloadTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary, patch.object(
             fetcher.time, "monotonic", clock.monotonic
         ), patch.object(
-            urllib.request, "urlopen", side_effect=[slow_response, success_response]
+            urllib.request.OpenerDirector, "open", side_effect=[slow_response, success_response]
         ), patch.object(fetcher.time, "sleep") as sleep:
             destination = Path(temporary) / "asset"
             fetcher.download_record({"url": url}, destination, attempt_timeout=1.0)
@@ -690,22 +750,187 @@ class ReleaseDownloadTests(unittest.TestCase):
 
         self.assertEqual([call.args[0] for call in sleep.call_args_list], [1])
 
-    def test_open_and_read_timeouts_are_capped_by_attempt_deadline(self):
+    def test_request_timeout_is_capped_by_attempt_deadline(self):
         url = "https://github.com/asset"
-        for fp_socket_path in (True, False):
-            with self.subTest(fp_socket_path=fp_socket_path):
-                clock = self._SteppingClock(step=0.2)
-                response = self._SocketResponse(b"asset", fp_socket_path=fp_socket_path)
-                with tempfile.TemporaryDirectory() as temporary, patch.object(
-                    fetcher.time, "monotonic", clock.monotonic
-                ), patch.object(urllib.request, "urlopen", return_value=response) as open_url:
-                    destination = Path(temporary) / "asset"
-                    fetcher.download_record({"url": url}, destination, attempt_timeout=1.0)
+        clock = self._SteppingClock(step=0.125)
+        response = self._HttpResponse(b"asset")
+        with tempfile.TemporaryDirectory() as temporary, patch.object(
+            fetcher.time, "monotonic", clock.monotonic
+        ), patch.object(fetcher._DeadlineHTTPSHandler, "https_open", return_value=response) as open_url:
+            destination = Path(temporary) / "asset"
+            fetcher.download_record({"url": url}, destination, attempt_timeout=1.0)
 
-                self.assertAlmostEqual(open_url.call_args.kwargs["timeout"], 0.8)
-                self.assertEqual(len(response.socket.timeouts), 2)
-                self.assertAlmostEqual(response.socket.timeouts[0], 0.6)
-                self.assertAlmostEqual(response.socket.timeouts[1], 0.2)
+        self.assertEqual(open_url.call_args.args[0].timeout, 0.875)
+
+    def test_trickling_header_line_times_out_and_closes_before_retry(self):
+        requests = []
+        peer_closed = threading.Event()
+        header_completed = threading.Event()
+
+        def handle_get(handler):
+            requests.append(handler.path)
+            connection = handler.connection
+            if len(requests) > 1:
+                connection.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nasset")
+                return
+
+            # Keep one readline blocked while making progress more often than
+            # the socket inactivity timeout. Observe client EOF between bytes.
+            connection.settimeout(0.04)
+            try:
+                connection.sendall(b"HTTP/1.1 200 OK\r\nX-Trickle: ")
+                for _ in range(40):
+                    try:
+                        if not connection.recv(1):
+                            peer_closed.set()
+                            return
+                    except TimeoutError:
+                        connection.sendall(b"x")
+                header_completed.set()
+                connection.sendall(b"\r\nContent-Length: 0\r\n\r\n")
+            except (BrokenPipeError, ConnectionResetError):
+                peer_closed.set()
+
+        url = f"{self._serve_http(handle_get)}/asset"
+        with tempfile.TemporaryDirectory() as temporary, patch.dict(
+            os.environ, {"no_proxy": "127.0.0.1"}, clear=True
+        ), patch.object(fetcher, "DOWNLOAD_SOCKET_TIMEOUT_SECONDS", 0.25), patch.object(
+            fetcher.time, "sleep"
+        ) as sleep:
+            destination = Path(temporary) / "asset"
+            started = time.monotonic()
+            fetcher.download_record({"url": url}, destination, attempt_timeout=0.5)
+            elapsed = time.monotonic() - started
+            self.assertEqual(destination.read_bytes(), b"asset")
+
+        self.assertGreaterEqual(elapsed, 0.45)
+        self.assertLess(elapsed, 1.2)
+        self.assertTrue(peer_closed.wait(1))
+        self.assertFalse(header_completed.is_set())
+        self.assertEqual(requests, ["/asset", "/asset"])
+        sleep.assert_called_once_with(1)
+
+    def test_late_response_headers_are_retried_before_opening_the_destination(self):
+        clock = self._FakeClock()
+        late_response = self._HttpResponse(b"too late")
+        success_response = self._HttpResponse(b"asset")
+        responses = iter((late_response, success_response))
+
+        def open_response(request):
+            response = next(responses)
+            if response is late_response:
+                clock.advance(1.25)
+            return response
+
+        with tempfile.TemporaryDirectory() as temporary, patch.object(
+            fetcher.time, "monotonic", clock.monotonic
+        ), patch.object(fetcher._DeadlineHTTPSHandler, "https_open", side_effect=open_response), patch.object(
+            fetcher.time, "sleep"
+        ) as sleep, patch.object(Path, "open", autospec=True, side_effect=Path.open) as open_file:
+            destination = Path(temporary) / "asset"
+            fetcher.download_record({"url": "https://github.com/asset"}, destination, attempt_timeout=1.0)
+            open_file.assert_called_once_with(destination, "wb")
+            self.assertEqual(destination.read_bytes(), b"asset")
+
+        self.assertTrue(late_response.closed)
+        self.assertTrue(success_response.closed)
+        sleep.assert_called_once_with(1)
+
+    def test_redirect_hops_share_an_attempt_deadline_and_retry_with_a_fresh_budget(self):
+        clock = self._FakeClock()
+        release = "https://github.com/asset"
+        cdn = "https://release-assets.githubusercontent.com/asset"
+        edge = "https://cdn.example.com/asset"
+        unused = "https://alternate-cdn.example.com/asset"
+        hops = iter((
+            (0.25, 302, cdn), (0.25, 307, edge), (0.5, 302, unused),
+            (0.25, 302, cdn), (0.0, 200, None),
+        ))
+        opened = []
+        responses = []
+
+        def open_hop(request):
+            opened.append((request.full_url, request.timeout, request.get_header("Authorization")))
+            delay, status, location = next(hops)
+            clock.advance(delay)
+            headers = Message()
+            if location is not None:
+                headers["Location"] = location
+            body = io.BytesIO(b"asset" if status == 200 else b"")
+            response = urllib.response.addinfourl(body, headers, request.full_url, status)
+            response.msg = "OK" if status == 200 else "Redirect"
+            responses.append(response)
+            return response
+
+        with tempfile.TemporaryDirectory() as temporary, patch.object(
+            fetcher.time, "monotonic", clock.monotonic
+        ), patch.object(fetcher._DeadlineHTTPSHandler, "https_open", side_effect=open_hop), patch.object(
+            fetcher.time, "sleep"
+        ) as sleep, patch.dict(os.environ, {"GH_TOKEN": "test-token"}, clear=True):
+            destination = Path(temporary) / "asset"
+            fetcher.download_record({"url": release}, destination, attempt_timeout=1.0)
+            self.assertEqual(destination.read_bytes(), b"asset")
+
+        self.assertEqual(opened, [
+            (release, 1.0, "Bearer test-token"), (cdn, 0.75, None), (edge, 0.5, None),
+            (release, 1.0, "Bearer test-token"), (cdn, 0.75, None),
+        ])
+        self.assertTrue(all(response.closed for response in responses))
+        sleep.assert_called_once_with(1)
+
+    def test_redirect_closes_stalled_body_before_opening_next_hop(self):
+        requests = []
+        peer_closed = threading.Event()
+
+        def handle_get(handler):
+            requests.append(handler.path)
+            if handler.path == "/release":
+                self._send_stalled_redirect(handler, "302 Found", "/asset", peer_closed)
+            elif peer_closed.wait(0.5):
+                handler.connection.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nasset")
+
+        url = f"{self._serve_http(handle_get)}/release"
+        with tempfile.TemporaryDirectory() as temporary, patch.dict(
+            os.environ, {"no_proxy": "127.0.0.1"}, clear=True
+        ), patch.object(fetcher.time, "sleep") as sleep:
+            destination = Path(temporary) / "asset"
+            fetcher.download_record({"url": url}, destination, attempt_timeout=0.75)
+            self.assertEqual(destination.read_bytes(), b"asset")
+
+        self.assertEqual(requests, ["/release", "/asset"])
+        self.assertTrue(peer_closed.is_set())
+        sleep.assert_not_called()
+
+    def test_redirect_limits_close_responses_with_stalled_bodies(self):
+        for repeat, limit in (
+            (True, urllib.request.HTTPRedirectHandler.max_repeats),
+            (False, urllib.request.HTTPRedirectHandler.max_redirections),
+        ):
+            with self.subTest(repeat=repeat):
+                closures = []
+
+                def handle_get(handler):
+                    if len(closures) > limit:
+                        handler.connection.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                        return
+                    peer_closed = threading.Event()
+                    closures.append(peer_closed)
+                    location = handler.path if repeat else f"/{len(closures)}"
+                    self._send_stalled_redirect(handler, "308 Permanent Redirect", location, peer_closed)
+
+                url = f"{self._serve_http(handle_get)}/0"
+                with tempfile.TemporaryDirectory() as temporary, patch.dict(
+                    os.environ, {"no_proxy": "127.0.0.1"}, clear=True
+                ), patch.object(fetcher.time, "sleep") as sleep:
+                    destination = Path(temporary) / "asset"
+                    with self.assertRaisesRegex(fetcher.SdkError, "infinite loop"):
+                        fetcher.download_record({"url": url}, destination, attempt_timeout=1.5)
+                    self.assertFalse(destination.exists())
+
+                self.assertEqual(len(closures), limit + 1)
+                for peer_closed in closures:
+                    self.assertTrue(peer_closed.wait(1))
+                sleep.assert_not_called()
 
     def test_every_expired_attempt_fails_with_a_clear_timeout_message(self):
         url = "https://github.com/asset"
@@ -716,7 +941,7 @@ class ReleaseDownloadTests(unittest.TestCase):
         ]
         with tempfile.TemporaryDirectory() as temporary, patch.object(
             fetcher.time, "monotonic", clock.monotonic
-        ), patch.object(urllib.request, "urlopen", side_effect=responses) as open_url, patch.object(
+        ), patch.object(urllib.request.OpenerDirector, "open", side_effect=responses) as open_url, patch.object(
             fetcher.time, "sleep"
         ) as sleep:
             destination = Path(temporary) / "asset"
@@ -731,7 +956,7 @@ class ReleaseDownloadTests(unittest.TestCase):
         url = "https://github.com/asset"
         error = urllib.error.HTTPError(url, 404, "missing", {}, None)
         with tempfile.TemporaryDirectory() as temporary, patch.object(
-            urllib.request, "urlopen", side_effect=error
+            urllib.request.OpenerDirector, "open", side_effect=error
         ) as open_url:
             dest = Path(temporary) / "asset"
             with self.assertRaisesRegex(fetcher.SdkError, "404"):

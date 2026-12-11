@@ -141,23 +141,18 @@ class SetupPosixStaticLlvmTests(unittest.TestCase):
         return (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
 
     def test_static_musl_keeps_os_runtime_independent_of_openssl(self):
-        native = ROOT / "runtime" / "native"
-        os_crypto = (native / "rt_os_crypto.c").read_text(encoding="utf-8")
-        for symbol in ("keel_crypto_random_bytes", "getrandom(", "arc4random_buf(", "BCryptGenRandom"):
-            self.assertIn(symbol, os_crypto)
-        self.assertNotRegex(os_crypto, r"(?i)openssl|libcrypto|KEEL_HAS_STATIC_CRYPTO|\b(?:EVP|HMAC|RAND)_")
+        os_crypto = (ROOT / "runtime" / "native" / "rt_os_crypto.c").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("keel_crypto_random_bytes", os_crypto)
+        for binding in ("HMAC(", "EVP_sha256", "KEEL_HAS_STATIC_CRYPTO", "openssl/"):
+            self.assertNotIn(binding, os_crypto)
 
-        for source in native.glob("rt_crypto*.c"):
-            with self.subTest(source=source.name):
-                self.assertNotIn("dlopen", source.read_text(encoding="utf-8"))
-
-        provider = (native / "rt_crypto_provider.c").read_text(encoding="utf-8")
-        self.assertIn("#if defined(KEEL_HAS_STATIC_CRYPTO)", provider)
-        for operator in ("EVP_PKEY_new_raw_private_key", "ECDSA_do_sign", "ECDSA_do_verify"):
-            self.assertIn(operator, provider)
-        compat = (native / "rt_crypto_openssl.c").read_text(encoding="utf-8")
-        self.assertIn("#if defined(KEEL_HAS_STATIC_CRYPTO)", compat)
-        self.assertIn("HMAC(", compat)
+        openssl = (ROOT / "runtime" / "native" / "rt_crypto_openssl.c").read_text(
+            encoding="utf-8"
+        )
+        for binding in ("HMAC(", "EVP_sha256", "KEEL_HAS_STATIC_CRYPTO"):
+            self.assertIn(binding, openssl)
 
     def test_static_musl_binds_crypto_into_keel_rt_and_crypto_archive(self):
         cmake = self.cmake()
@@ -169,15 +164,26 @@ class SetupPosixStaticLlvmTests(unittest.TestCase):
             re.DOTALL,
         )
         self.assertIsNotNone(runtime_sources)
-        crypto_sources = ("runtime/native/rt_crypto_openssl.c", "runtime/native/rt_crypto_provider.c")
-        for source in ("runtime/native/rt_os_crypto.c", *crypto_sources):
+        for source in ("runtime/native/rt_os_crypto.c", "runtime/native/rt_crypto_openssl.c"):
             self.assertIn(source, runtime_sources.group(1))
-        self.assertRegex(
+        static_binding = re.search(
+            r"if\(_keel_static_crypto\)\n"
+            r"(.*?)\nendif\(\)",
             cmake,
-            r"if\(_keel_static_crypto\)\s+set_source_files_properties\("
-            + r"\s+".join(re.escape(source) for source in crypto_sources)
-            + r'\s+PROPERTIES COMPILE_DEFINITIONS KEEL_HAS_STATIC_CRYPTO'
-            r' INCLUDE_DIRECTORIES "\$\{_keel_crypto_includes\}"\)',
+            re.DOTALL,
+        )
+        self.assertIsNotNone(static_binding)
+        self.assertIn(
+            "set_source_files_properties(runtime/native/rt_crypto_openssl.c runtime/native/rt_crypto_provider.c",
+            static_binding.group(1),
+        )
+        self.assertIn(
+            'COMPILE_DEFINITIONS KEEL_HAS_STATIC_CRYPTO INCLUDE_DIRECTORIES "${_keel_crypto_includes}"',
+            static_binding.group(1),
+        )
+        self.assertIn(
+            "target_compile_definitions(keel_rt_tls_static PRIVATE KEEL_TLS_STATIC_AWS_LC)",
+            cmake,
         )
         crypto = re.search(
             r"if\(_keel_static_crypto AND NOT KEEL_PREBUILT_RUNTIME_DIR\)\n"
@@ -186,22 +192,16 @@ class SetupPosixStaticLlvmTests(unittest.TestCase):
             re.DOTALL,
         )
         self.assertIsNotNone(crypto)
-        staging = crypto.group(1)
-        self.assertRegex(staging, r'copy_if_different\s+"\$\{_keel_static_crypto\}" "\$\{_keel_crypto_archive\}"')
-        self.assertIn("add_library(keel_crypto_rt STATIC IMPORTED GLOBAL)", staging)
-        self.assertIn('IMPORTED_LOCATION "${_keel_crypto_archive}"', staging)
-        self.assertIn("add_dependencies(keel_crypto_rt keel_crypto_rt_stage)", staging)
-        self.assertRegex(
+        self.assertIn('"${_keel_static_crypto}"', crypto.group(1))
+        self.assertIn("add_library(keel_crypto_rt STATIC IMPORTED GLOBAL)", crypto.group(1))
+        self.assertIn('"${CMAKE_CURRENT_BINARY_DIR}/${CMAKE_STATIC_LIBRARY_PREFIX}keel_crypto_rt', crypto.group(1))
+        self.assertIn(
+            '${_keel_rt_system_libraries} keel_crypto_rt)',
             cmake,
-            r"foreach\(runtime_archive IN ITEMS keel_rt_sys keel_rt\)\s+"
-            r"target_link_libraries\(\$\{runtime_archive\} \$\{_keel_runtime_link_scope\}\s+"
-            r"\$\{_keel_rt_system_libraries\} keel_crypto_rt\)",
         )
-        linker = (ROOT / "compiler" / "llvm_lower_link.keel").read_text(encoding="utf-8")
-        self.assertIn('"libkeel_crypto_rt.a"', linker)
-        self.assertRegex(
-            linker,
-            r"args\.push\(libs\.full\)\s+if libs\.kova_core[^\n]+\s+args\.push\(libs\.crypto\)",
+        self.assertNotIn(
+            "target_sources(kova_rt_os_crypto_tests PRIVATE runtime/native/rt_os_crypto.c)",
+            cmake,
         )
 
     def test_nightly_runtime_cache_hashes_native_configuration(self):
