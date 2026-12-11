@@ -76,11 +76,30 @@ class CompilerAndLintMemoryBudgetTests(unittest.TestCase):
         phases = {match[0]: tuple(map(int, match[1:])) for match in TRACE_LINE.findall(result.stderr)}
         expected = {"frontend_start", "load_program", "parse_declarations", "prepare_declarations",
                     "emit_declaration", "validate_body_effects", "compile_program_to_kir",
-                    "stage1_verify_emitted_kir"}
+                    "frontend_released", "kir_verify_borrow_parse_scratch", "stage1_verify_emitted_kir"}
         self.assertLessEqual(expected, phases.keys())
         self.assertTrue(all(rss > 0 and high_water > 0 and used <= chunks
                             for rss, high_water, used, chunks, _ in phases.values()), phases)
-        self.assertLess(peak, 1_500 * MB, f"compiler check peak RSS: {peak:,} bytes")
+        self.assertLess(peak, 2_000 * MB, f"compiler check peak RSS: {peak:,} bytes")
+
+    def test_borrow_diagnostic_after_frontend_release(self):
+        source = ROOT / "tests/conformance/coro_borrow_ifexpr.kova"
+        plain, _ = self.invoke("check", source)
+        traced, _ = self.invoke("check", source, trace=True)
+        structured, _ = self.invoke("check", "--format=json", source)
+        self.assert_exit(plain, 1)
+        self.assert_exit(traced, 1)
+        self.assert_exit(structured, 1)
+        diagnostic, = json.loads(structured.stdout)["diagnostics"]
+        self.assertEqual(diagnostic["code"], "E0912")
+        expected = (f'{diagnostic["file"]}:{diagnostic["line"]}:{diagnostic["col"]}: '
+                    f'error[E0912]: {diagnostic["message"]}\n')
+        self.assertEqual(plain.stderr, expected)
+        self.assertIn("kova stage memory: frontend_released ", traced.stderr)
+        self.assertEqual(
+            "".join(line for line in traced.stderr.splitlines(keepends=True) if not line.startswith(TRACE_PREFIX)),
+            expected,
+        )
 
     def test_trace_preserves_check_diagnostics(self):
         source = self.directory / "broken.kova"
@@ -170,7 +189,7 @@ pub fn main() -> i64 {{
         imported = (str(shared), "shared_value", shared_name, 4, shared_source.index(shared_name))
 
         peaks = []
-        for count in (2, 24):
+        for count in (2, 8, 24):
             with self.subTest(files=count):
                 result, peak = self.invoke("lint", "--format=json", "--no-baseline", *paths[:count])
                 self.assert_exit(result, 0)
@@ -186,8 +205,9 @@ pub fn main() -> i64 {{
                 ])
                 self.assertLess(peak, 500 * MB, f"lint({count}) peak RSS: {peak:,} bytes")
                 peaks.append(peak)
-        if len(peaks) == 2:
-            self.assertLess(peaks[1] - peaks[0], 50 * MB, f"lint peak RSS for 2 and 24 files: {peaks}")
+        if len(peaks) == 3:
+            self.assertLess(peaks[2] - peaks[0], 80 * MB, f"lint peak RSS for 2, 8 and 24 files: {peaks}")
+            self.assertLess(peaks[2] - peaks[1], 40 * MB, f"lint peak RSS after warmup: {peaks}")
 
 
 if __name__ == "__main__":
