@@ -111,8 +111,9 @@ import std.testing.{black_box_i64}
 struct Engine { size: i64, }
 
 impl Engine {
+    @io
     pub fn work(self) -> i64 {
-        let address = unsafe { malloc(self.size) }
+        let address = black_box_i64(unsafe { malloc(self.size) })
         let mut value = 0
         for i in 0..40000 { value = black_box_i64(value + i) }
         unsafe { free(address) }
@@ -120,6 +121,7 @@ impl Engine {
     }
 }
 
+@io
 pub fn main() -> i64 {
     assert(Engine { size: 128 }.work() > 0)
     return 0
