@@ -113,14 +113,14 @@ PIR_DRIVER = """package verify_pir_scc
 
 import stage1.llvm_kir_parse.{lkp_parse_kir, lkp_free_module}
 import stage1.pir.lkp_to_pir.{
-    LKP_PIR_BLOCK_REF, LKP_PIR_EXPR_REF, LKP_PIR_TYPE_BASE, LKP_PIR_TYPE_REF, PirVerification,
+    LKP_PIR_BLOCK_REF, LKP_PIR_EXPR_REF, LKP_PIR_INTRINSIC, LKP_PIR_TYPE_BASE, LKP_PIR_TYPE_REF, PirVerification,
     lkp_pir_verify, lkp_to_pir_lowered,
 }
 import stage1.pir.pir_bytes.{pir_read_word}
 import stage1.pir.pir_grammar.{PIR_CALL}
-import stage1.pir.pir_model.{PIR_NONE, PIR_SYMBOL, PirOperand, PirPools}
+import stage1.pir.pir_model.{PIR_NONE, PIR_SYMBOL, PIR_VALUE, PirOperand, PirPools}
 import std.encoding.{ByteString}
-import stage1.pir.pir_verify_scc.{PIR_EFFECT_ALLOC, PirEffectContract, pir_text}
+import stage1.pir.pir_verify_scc.{PIR_EFFECT_ALLOC, PIR_EFFECT_SUSPEND, PirEffectContract, pir_text}
 import std.collections.{HashSet, Vec}
 import std.fs.{OsFs}
 import std.process.{env_get}
@@ -150,34 +150,36 @@ fn typed_forms(text: String) -> bool {
             if row.opcode != PIR_CALL { continue }
             let at = builtin.to[i64](row.op0)
             let target = operand(pools, at)
-            if target.kind != PIR_SYMBOL { continue }
+            if target.kind != PIR_SYMBOL || target.type_id != builtin.truncate[u32](LKP_PIR_INTRINSIC) { continue }
             let name = pir_text(pools, target.lo, target.hi) catch { return false }
             let count = word(pools, operand(pools, at + 1))
             if name == "CLOSURE" && count == 3 {
                 let signature = operand(pools, at + 2)
                 let entry = operand(pools, at + 3)
                 let capture = operand(pools, at + 4)
-                captures = signature.type_id == builtin.to[u32](LKP_PIR_TYPE_REF) &&
-                    word(pools, signature) + builtin.to[u64](LKP_PIR_TYPE_BASE) == builtin.to[u64](row.type_id) &&
-                    entry.hi > 0 && capture.type_id == builtin.to[u32](LKP_PIR_EXPR_REF)
+                captures = captures || (signature.type_id == builtin.truncate[u32](LKP_PIR_TYPE_REF) &&
+                    word(pools, signature) + builtin.bitcast[u64](LKP_PIR_TYPE_BASE) == builtin.to[u64](row.type_id) &&
+                    entry.hi > 0 && capture.kind == PIR_VALUE)
             }
             if name == "match_expr" && count == 4 && row.type_id != PIR_NONE {
-                matches = operand(pools, at + 3).type_id == builtin.to[u32](LKP_PIR_EXPR_REF) &&
-                    operand(pools, at + 4).type_id == builtin.to[u32](LKP_PIR_EXPR_REF) &&
-                    operand(pools, at + 5).type_id == builtin.to[u32](LKP_PIR_EXPR_REF)
+                matches = matches || (operand(pools, at + 3).kind == PIR_VALUE &&
+                    operand(pools, at + 4).type_id == builtin.truncate[u32](LKP_PIR_EXPR_REF) &&
+                    operand(pools, at + 5).type_id == builtin.truncate[u32](LKP_PIR_EXPR_REF))
             }
             if name == "/lkp/select_fair" && count == 3 {
                 let dispatch = operand(pools, at + 3)
                 let wait = operand(pools, at + 4)
-                let wait_row = pools.insts.index_get(start + builtin.to[i64](word(pools, wait)))
+                if wait.kind != PIR_VALUE || wait.lo >= pod.insts_len { return false }
+                let wait_row = pools.insts.index_get(start + builtin.to[i64](wait.lo))
+                if wait_row.opcode != PIR_CALL || wait_row.type_id != wait.type_id { return false }
                 let callee = operand(pools, builtin.to[i64](wait_row.op0))
                 let wait_name = pir_text(pools, callee.lo, callee.hi) catch { return false }
-                selects = dispatch.type_id == builtin.to[u32](LKP_PIR_BLOCK_REF) &&
-                    wait.type_id == builtin.to[u32](LKP_PIR_EXPR_REF) && wait_name == "SELECT_WAIT_FAIR"
+                selects = selects || (dispatch.type_id == builtin.truncate[u32](LKP_PIR_BLOCK_REF) &&
+                    wait_name == "SELECT_WAIT_FAIR")
             }
             if name == "with_expr" && count == 3 {
-                scoped = operand(pools, at + 3).type_id == builtin.to[u32](LKP_PIR_EXPR_REF) &&
-                    operand(pools, at + 4).type_id == builtin.to[u32](LKP_PIR_BLOCK_REF)
+                scoped = scoped || (operand(pools, at + 3).type_id == builtin.truncate[u32](LKP_PIR_EXPR_REF) &&
+                    operand(pools, at + 4).type_id == builtin.truncate[u32](LKP_PIR_BLOCK_REF))
             }
         }
     }
@@ -211,7 +213,9 @@ fn main() -> i64 {
         _ => { return 6 },
     }
     assert(!pir.is_publishable())
-    for pod in pir.pools().pods { assert((pod.effect_mask & PIR_EFFECT_ALLOC) != 0) }
+    for pod in pir.pools().pods {
+        assert((pod.effect_mask & (PIR_EFFECT_ALLOC | PIR_EFFECT_SUSPEND)) == PIR_EFFECT_ALLOC)
+    }
     let _updated = contracts.set(0, PirEffectContract { symbol: "first" })
     let verified = lkp_pir_verify(parsed, pir, views, Some(contracts)) catch { return 7 }
     match verified { PirVerification.Published => {}, _ => { return 8 }, }
@@ -265,6 +269,31 @@ class PirSccAndTooling(CompilerTest):
         binary = self.directory / "verify-scc"
         self.command(self.compiler, "build", driver, "-o", binary)
         self.command(binary)
+
+    def test_arena_peak_tracks_largest_body_across_many_functions(self):
+        def peak(function_count):
+            bodies = ["package hir_arena_window"]
+            for index in range(function_count):
+                bodies.append(f"fn probe_{index}(input: i64) -> i64 {{")
+                value = "input"
+                for step in range(80):
+                    binding = f"value_{step}"
+                    bodies.append(f"    let {binding} = {value} + 1")
+                    value = binding
+                tail = f"probe_{index + 1}({value})" if index + 1 < function_count else value
+                bodies.extend((f"    return {tail}", "}"))
+            bodies.append("fn main() -> i64 { return probe_0(0) }")
+            source = self.source(f"window_{function_count}.kova", "\n".join(bodies))
+            snapshot = json.loads(self.command(self.compiler, "check", source, "--emit-sema-json", read=True))
+            self.assertTrue(snapshot["body_facts_available"])
+            self.assertEqual(sum(".probe_" in row["function"] for row in snapshot["inferred_effects"]), function_count)
+            return snapshot["fn_hir_arena_high_watermark"]
+
+        small = peak(4)
+        wide = peak(64)
+        self.assertGreater(small, 0)
+        self.assertLess(wide, 2 * 1024 * 1024)
+        self.assertLessEqual(wide, small + 64 * 1024)
 
     def test_semantic_analysis_and_header_parity(self):
         source = self.source("typed.kova", TYPED_SOURCE)

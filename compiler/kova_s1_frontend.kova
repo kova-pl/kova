@@ -72,9 +72,10 @@ import std.bytes.{Bytes}
 import std.collections.{HashSet, Vec}
 import std.mem.{ArenaMgr}
 import std.text.{split_vec}
-import llvm_kir_module.{lkp_parse_kir}
-import llvm_kir_types.{lkp_free_module}
-import kir_verify_borrow.{stage1_open_pir}
+import llvm_kir_module.{LkpBodySource, lkp_with_body_source}
+import llvm_kir_types.{LkpModule}
+import kir_verify_borrow.{stage1_verify_pir_source}
+import stage1.pir.pir_model.{PirModule}
 
 extern "C" fn keel_buf_free(handle: i64)
 
@@ -569,10 +570,15 @@ fn stage1_c_alignment(st: CompilerState, subject: i64) -> i64 {
 }
 
 fn stage1_emit_c_header(st: CompilerState, kir: String, output: String) -> Result[void, String] {
-    let declarations = try lkp_parse_kir(kir)
-    defer lkp_free_module(declarations)
-    let pir = try stage1_open_pir(st, declarations, svec_get(st.snapshot_files, 0))
-    defer pir.destroy()
+    return lkp_with_body_source[void](kir, None, |source: LkpBodySource| -> Result[void, String] {
+        let pir = PirModule.create_in_arena() catch { return Err("PIR module allocation failed") }
+        defer pir.destroy()
+        try stage1_verify_pir_source(st, source, pir, svec_get(st.snapshot_files, 0))
+        return stage1_write_c_header(st, source.declarations(), pir, output)
+    })
+}
+
+fn stage1_write_c_header(st: CompilerState, declarations: LkpModule, pir: PirModule, output: String) -> Result[void, String] {
     let published_exports = try driver_pir_c_exports(pir, declarations)
     defer published_exports.destroy()
     let c_records = HashSet[String].create()

@@ -29,7 +29,7 @@ fn kir_borrow_member(short: Vec[bool], id: i64) -> bool {
     return id >= 0 && short.index_get(id)
 }
 
-fn kir_borrow_types(kir: LkpModule, views: HashSet[String]) -> Vec[bool] {
+pub fn pir_borrow_types(kir: LkpModule, views: HashSet[String]) -> Vec[bool] {
     let short = Vec[bool].new()
     for ty in kir.types { short.push(ty.kind == "slice" || ty.kind == "slice_mut" || views.contains(ty.name)) }
     let mut changed = true
@@ -216,17 +216,21 @@ fn kir_borrow_closure_target(node: LkpInst) -> String {
     return if node.opcode == "CLOSURE" { node.operands.index_get(1).text } else { "" }
 }
 
-pub fn pir_borrow_invoke_targets(kir: LkpModule) -> HashMap[i64, String] {
-    let targets = HashMap[i64, String].new()
-    if kir.version != 2 { return targets }
+pub fn pir_borrow_body_names(kir: LkpModule) -> HashSet[String] {
     let bodies = HashSet[String].create()
-    let locals = HashMap[String, String].new()
-    let invokes = Vec[i64].new()
-    defer { bodies.destroy(); locals.destroy(); invokes.destroy() }
     for fnc in kir.functions {
         if !fnc.is_extern { let _added = bodies.insert(fnc.signature.name) }
     }
-    for id in 0..kir.instructions.len() {
+    return bodies
+}
+
+pub fn pir_borrow_invoke_targets(kir: LkpModule, fnc: LkpFunc, bodies: HashSet[String]) -> HashMap[i64, String] {
+    let targets = HashMap[i64, String].new()
+    if kir.version != 2 { return targets }
+    let locals = HashMap[String, String].new()
+    let invokes = Vec[i64].new()
+    defer { locals.destroy(); invokes.destroy() }
+    for id in fnc.instruction_start..fnc.instruction_end {
         let node = kir.instructions.index_get(id)
         if node.opcode == "INVOKE" || node.opcode == "INVOKE_NOSUSPEND" { invokes.push(id) }
         if node.opcode == "LET" || node.opcode == "let" {
@@ -240,7 +244,8 @@ pub fn pir_borrow_invoke_targets(kir: LkpModule) -> HashMap[i64, String] {
         // KIR gives each local a unique binding name. Keep only closures
         // whose bindings are used exclusively as callees, so a write or an
         // address taken anywhere in the body invalidates the proof.
-        for node in kir.instructions {
+        for id in fnc.instruction_start..fnc.instruction_end {
+            let node = kir.instructions.index_get(id)
             if node.opcode == "var" { continue }
             for index in 0..node.operands.len() {
                 if index == 0 && (node.opcode == "INVOKE" || node.opcode == "INVOKE_NOSUSPEND") { continue }
@@ -386,33 +391,30 @@ pub struct PirBorrowViolation {
 
 // The structured body retains lexical scopes, reborrows, and cleanup order.
 // The suspension set is finalized for the entire PIR module before liveness.
-pub fn pir_verify_borrows(kir: LkpModule, views: HashSet[String], invoke_targets: HashMap[i64, String],
-                          may_suspend: HashSet[String]) -> Option[PirBorrowViolation] {
-    let short = kir_borrow_types(kir, views)
-    defer short.destroy()
-    for fnc in kir.functions {
-        if fnc.is_extern || !may_suspend.contains(fnc.signature.name) { continue }
-        let nodes = Vec[KirBorrowNode].new()
-        let scoped_values = HashSet[i64].create()
-        let scoped_bindings = HashSet[String].create()
-        defer {
-            for node in nodes {
-                let uses = node.uses
-                let edges = node.next
-                uses.destroy()
-                edges.destroy()
-            }
-            nodes.destroy()
-            scoped_values.destroy()
-            scoped_bindings.destroy()
+pub fn pir_verify_borrow_function(kir: LkpModule, fnc: LkpFunc, short: Vec[bool], bodies: HashSet[String],
+                                  may_suspend: HashSet[String]) -> Option[PirBorrowViolation] {
+    let invokes = pir_borrow_invoke_targets(kir, fnc, bodies)
+    let nodes = Vec[KirBorrowNode].new()
+    let scoped_values = HashSet[i64].create()
+    let scoped_bindings = HashSet[String].create()
+    defer {
+        for node in nodes {
+            let uses = node.uses
+            let edges = node.next
+            uses.destroy()
+            edges.destroy()
         }
-        let flow = KirBorrowFlow { kir: kir, short: short, may_suspend: may_suspend, nodes: nodes,
-            invoke_targets: invoke_targets, scoped_values: scoped_values, scoped_bindings: scoped_bindings }
-        kir_borrow_scoped_propagate(flow, fnc)
-        let entry = kir_borrow_block(flow, fnc.body, -1)
-        if let Some(location) = kir_borrow_live(flow, entry) {
-            return Some(PirBorrowViolation { location: location, symbol: fnc.signature.name })
-        }
+        invokes.destroy()
+        nodes.destroy()
+        scoped_values.destroy()
+        scoped_bindings.destroy()
+    }
+    let flow = KirBorrowFlow { kir: kir, short: short, may_suspend: may_suspend, nodes: nodes,
+        invoke_targets: invokes, scoped_values: scoped_values, scoped_bindings: scoped_bindings }
+    kir_borrow_scoped_propagate(flow, fnc)
+    let entry = kir_borrow_block(flow, fnc.body, -1)
+    if let Some(location) = kir_borrow_live(flow, entry) {
+        return Some(PirBorrowViolation { location: location, symbol: fnc.signature.name })
     }
     return None
 }

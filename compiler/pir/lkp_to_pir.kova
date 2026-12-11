@@ -1,10 +1,10 @@
 package stage1.pir.lkp_to_pir
 
-import stage1.hir_to_pir.{FN_HIR_ARENA_LIMIT, HirLoweringKind, HirLoweringNode, HirMatchForm, hir_lowering_node, hir_monomorphization_worklist}
+import stage1.hir_to_pir.{HirLoweringKind, HirLoweringNode, HirMatchForm, hir_lowering_node, hir_monomorphization_worklist}
 import std.mem.{ArenaMgr}
 
 import stage1.llvm_kir_parse.{
-    LkpField, LkpFunc, LkpInst, LkpLocation, LkpModule, LkpOperand, LkpPattern, LkpSignature,
+    LkpBodySource, LkpField, LkpFunc, LkpInst, LkpLocation, LkpModule, LkpOperand, LkpPattern, LkpSignature,
 }
 import std.bytes.{Bytes}
 import std.collections.{HashMap, HashSet, Vec}
@@ -15,7 +15,9 @@ import pir_bytes.{pir_append_digest, pir_append_word, pir_blake3}
 import pir_hash.{PIR_MAX_HASH_BYTES, pir_check_body_budget, pir_hash_validated_body}
 import pir_validate.{pir_validate}
 import pir_verify_scc.{PirEffectContract, PirEffectViolation, PIR_EFFECT_SUSPEND, pir_symbol, pir_verify_scc}
-import pir_borrow.{PirBorrowViolation, pir_borrow_invoke_targets, pir_verify_borrows}
+import pir_borrow.{
+    PirBorrowViolation, pir_borrow_body_names, pir_borrow_invoke_targets, pir_borrow_types, pir_verify_borrow_function,
+}
 
 // Private producer profile carried by ordinary KPIR v1 records. Structured
 // operations that have no v1 opcode use intrinsic calls. A block descriptor
@@ -38,7 +40,7 @@ pub const LKP_PIR_SELECT_FAIR: String = "/lkp/select_fair"
 
 struct LkpPirBuilder {
     module: LkpModule,
-    invoke_targets: HashMap[i64, String],
+    body_names: HashSet[String],
     pools: PirPools,
     symbols: HashMap[String, u32],
     files: HashMap[String, u16],
@@ -606,39 +608,22 @@ fn lkpp_lower_block_descriptor(body: LkpPirBody, block_id: i64, local: i64) -> R
     return lkpp_push(pools.insts, try lkpp_finish_extra(pools, descriptor))
 }
 
-fn lkpp_stage_body(body: LkpPirBody) -> Result[Vec[HirLoweringNode], PirError] {
-    let count = body.instruction_order.len()
-    if count > FN_HIR_ARENA_LIMIT / sizeof[HirLoweringNode]() { return Err(PirError.TooLarge) }
-    let nodes = Vec[HirLoweringNode].try_with_capacity(count) catch { return Err(PirError.TooLarge) }
-    let module = body.builder.module
-    for id in body.instruction_order {
-        try lkpp_push(nodes, hir_lowering_node(module, module.instructions.index_get(id)))
-    }
-    return Ok(nodes)
-}
-
-fn lkpp_lower_function(builder: LkpPirBuilder, f: LkpFunc, pir: PirModule) -> Result[void, PirError] {
-    let pools = builder.pools
-    let blocks = HashMap[i64, u32].new()
-    let block_order = Vec[i64].new()
-    let instructions = HashMap[i64, u32].new()
-    let instruction_order = Vec[i64].new()
-    let statement_blocks = HashMap[i64, u32].new()
-    defer blocks.destroy()
-    defer block_order.destroy()
-    defer instructions.destroy()
-    defer instruction_order.destroy()
-    defer statement_blocks.destroy()
+fn lkpp_prepare_body(builder: LkpPirBuilder, f: LkpFunc) -> Result[LkpPirBody, PirError] {
     let body = LkpPirBody {
-        builder: builder, function: f, blocks: blocks, block_order: block_order,
-        instructions: instructions, instruction_order: instruction_order,
-        statement_blocks: statement_blocks, spans_start: pools.spans.len(),
+        builder: builder, function: f, blocks: HashMap[i64, u32].new(), block_order: Vec[i64].new(),
+        instructions: HashMap[i64, u32].new(), instruction_order: Vec[i64].new(),
+        statement_blocks: HashMap[i64, u32].new(), spans_start: builder.pools.spans.len(),
     }
     try lkpp_collect_body(body)
-    let Some(fn_hir_arena) = ArenaMgr.try_create(FN_HIR_ARENA_LIMIT) else { return Err(PirError.OutOfMemory) }
-    defer fn_hir_arena.destroy()
-    let staged = with (mem: fn_hir_arena) { lkpp_stage_body(body) }
-    let nodes = try staged
+    return Ok(body)
+}
+
+fn lkpp_lower_function(builder: LkpPirBuilder, f: LkpFunc, pir: PirModule,
+                       fn_hir_arena: ArenaMgr) -> Result[void, PirError] {
+    let pools = builder.pools
+    let prepared = with (mem: fn_hir_arena) { lkpp_prepare_body(builder, f) }
+    let body = try prepared
+    let invokes = with (mem: fn_hir_arena) { pir_borrow_invoke_targets(builder.module, f, builder.body_names) }
     pir.record_fn_hir_watermark(fn_hir_arena.used())
 
     let insts = pools.insts.len()
@@ -646,13 +631,13 @@ fn lkpp_lower_function(builder: LkpPirBuilder, f: LkpFunc, pir: PirModule) -> Re
     let scopes = pools.scopes.len()
     let decl = try lkpp_span(body, f.location, true)
     try lkpp_push(pools.scopes, PirScope { parent_id: PIR_NONE, span_id: decl })
-    for i in 0..instruction_order.len() {
-        let id = instruction_order.index_get(i)
-        if let Some(name) = builder.invoke_targets.get(id) {
+    for id in body.instruction_order {
+        if let Some(name) = invokes.get(id) {
             let target = try lkpp_callee(builder, name, false, builtin.truncate[u32](LKP_PIR_INDEX))
             let _stored = pir.invoke_targets().insert(pools.insts.len(), target)
         }
-        try lkpp_push(pools.insts, try lkpp_lower_node(body, id, nodes.index_get(i)))
+        let typed = hir_lowering_node(builder.module, builder.module.instructions.index_get(id))
+        try lkpp_push(pools.insts, try lkpp_lower_node(body, id, typed))
     }
     for b in 0..body.block_order.len() {
         try lkpp_lower_block_descriptor(body, body.block_order.index_get(b), b)
@@ -732,19 +717,42 @@ pub fn lkp_pir_check_abi(module: LkpModule, pools: PirPools) -> Result[void, Pir
     return Ok(void)
 }
 
-fn lkpp_lower(builder: LkpPirBuilder, pir: PirModule) -> Result[void, PirError] {
-    let mut pools = builder.pools
-    try lkpp_identity_prefix(builder.module, pools)
+fn lkpp_prepare(builder: LkpPirBuilder) -> Result[void, PirError] {
+    try lkpp_identity_prefix(builder.module, builder.pools)
     let signature_base = lkpp_signature_base(builder.module)
     for i in 0..builder.module.functions.len() {
         let f = builder.module.functions.index_get(i)
         let _stored = builder.signatures.insert(f.signature.name, try lkpp_id32(signature_base + i))
     }
-    let Some(decl_arena) = ArenaMgr.try_create(9223372036854775807) else { return Err(PirError.OutOfMemory) }
-    defer decl_arena.destroy()
-    let worklist = with (mem: decl_arena) { hir_monomorphization_worklist(builder.module) }
-    for f in worklist { try lkpp_lower_function(builder, f, pir) }
-    return pir_validate(pools)
+    return Ok(void)
+}
+
+fn lkpp_builder(pir: PirModule, module: LkpModule, input: String) -> LkpPirBuilder {
+    return LkpPirBuilder {
+        module: module, body_names: pir_borrow_body_names(module), pools: pir.pools(),
+        symbols: HashMap[String, u32].new(), files: HashMap[String, u16].new(),
+        signatures: HashMap[String, u32].new(), fallback_file: if input == "" { "module.kova" } else { input },
+    }
+}
+
+fn lkpp_free_builder(builder: LkpPirBuilder) {
+    let LkpPirBuilder { body_names, symbols, files, signatures, .. } = builder
+    body_names.destroy()
+    symbols.destroy()
+    files.destroy()
+    signatures.destroy()
+}
+
+fn lkpp_lower(builder: LkpPirBuilder, pir: PirModule) -> Result[void, PirError] {
+    try lkpp_prepare(builder)
+    let worklist = hir_monomorphization_worklist(builder.module)
+    defer worklist.destroy()
+    for f in worklist {
+        let Some(arena) = ArenaMgr.try_create(9223372036854775807) else { return Err(PirError.OutOfMemory) }
+        defer arena.destroy()
+        try lkpp_lower_function(builder, f, pir, arena)
+    }
+    return pir_validate(builder.pools)
 }
 
 fn lkp_pir_publish(pir: PirModule) -> Result[void, PirError] {
@@ -762,18 +770,8 @@ fn lkp_pir_publish(pir: PirModule) -> Result[void, PirError] {
 pub fn lkp_to_pir_lowered(module: LkpModule, input: String) -> Result[PirModule, PirError] {
     if module.version != 2 { return Err(PirError.UnsupportedVersion) }
     let pir = try PirModule.create_in_arena()
-    let symbols = HashMap[String, u32].new()
-    let files = HashMap[String, u16].new()
-    let signatures = HashMap[String, u32].new()
-    let invokes = pir_borrow_invoke_targets(module)
-    defer symbols.destroy()
-    defer files.destroy()
-    defer signatures.destroy()
-    defer invokes.destroy()
-    let builder = LkpPirBuilder {
-        module: module, invoke_targets: invokes, pools: pir.pools(), symbols: symbols, files: files, signatures: signatures,
-        fallback_file: if input == "" { "module.kova" } else { input },
-    }
+    let builder = lkpp_builder(pir, module, input)
+    defer lkpp_free_builder(builder)
     lkpp_lower(builder, pir) catch err {
         pir.destroy()
         return Err(err)
@@ -799,14 +797,13 @@ pub enum PirVerification {
     Borrow(PirBorrowViolation),
 }
 
-pub fn lkp_pir_verify(module: LkpModule, pir: PirModule, views: HashSet[String],
-                     additional: Option[Vec[PirEffectContract]]) -> Result[PirVerification, PirError] {
+fn lkpp_effect_contracts(module: LkpModule, additional: Option[Vec[PirEffectContract]]) -> Vec[PirEffectContract] {
     let contracts = lkp_pir_effect_contracts(module)
-    defer contracts.destroy()
     if let Some(extra) = additional { for contract in extra { contracts.push(contract) } }
-    if let Some(issue) = try pir_verify_scc(pir, contracts) { return Ok(PirVerification.Effect(issue)) }
-    let may_suspend = HashSet[String].create()
-    defer may_suspend.destroy()
+    return contracts
+}
+
+fn lkpp_suspend_set(pir: PirModule, contracts: Vec[PirEffectContract], may_suspend: HashSet[String]) -> Result[void, PirError] {
     let pools = pir.pools()
     for pod in pools.pods {
         if (pod.effect_mask & PIR_EFFECT_SUSPEND) != 0 {
@@ -816,14 +813,84 @@ pub fn lkp_pir_verify(module: LkpModule, pir: PirModule, views: HashSet[String],
     for contract in contracts {
         if (contract.roots & PIR_EFFECT_SUSPEND) != 0 { let _added = may_suspend.insert(contract.symbol) }
     }
+    return Ok(void)
+}
+
+pub fn lkp_pir_verify(module: LkpModule, pir: PirModule, views: HashSet[String],
+                     additional: Option[Vec[PirEffectContract]]) -> Result[PirVerification, PirError] {
+    let contracts = lkpp_effect_contracts(module, additional)
+    defer contracts.destroy()
+    if let Some(issue) = try pir_verify_scc(pir, contracts) { return Ok(PirVerification.Effect(issue)) }
+    let may_suspend = HashSet[String].create()
+    defer may_suspend.destroy()
+    try lkpp_suspend_set(pir, contracts, may_suspend)
     if !may_suspend.is_empty() {
-        let invokes = pir_borrow_invoke_targets(module)
-        defer invokes.destroy()
-        if let Some(issue) = pir_verify_borrows(module, views, invokes, may_suspend) {
-            return Ok(PirVerification.Borrow(issue))
+        let short = pir_borrow_types(module, views)
+        let bodies = pir_borrow_body_names(module)
+        defer { short.destroy(); bodies.destroy() }
+        for fnc in module.functions {
+            if fnc.body < 0 || !may_suspend.contains(fnc.signature.name) { continue }
+            if let Some(issue) = pir_verify_borrow_function(module, fnc, short, bodies, may_suspend) {
+                return Ok(PirVerification.Borrow(issue))
+            }
         }
     }
     try lkp_pir_publish(pir)
+    return Ok(PirVerification.Published)
+}
+
+// Body-derived types must have final IDs before the ABI prefix is written.
+// Discover them in the same window used for lowering, then reopen only
+// suspending bodies after the call graph's effects reach a fixed point.
+pub fn lkp_pir_lower_source(source: LkpBodySource, pir: PirModule, input: String) -> Result[void, String] {
+    let declarations = source.declarations()
+    if declarations.version != 2 { return Err("PIR requires KIR version 2") }
+    try source.visit(None, |_, _, arena| {
+        pir.record_fn_hir_watermark(arena.used())
+        return Ok(void)
+    })
+    let builder = lkpp_builder(pir, declarations, input)
+    defer lkpp_free_builder(builder)
+    lkpp_prepare(builder) catch { return Err("PIR declaration lowering failed") }
+    try source.visit(None, |module, fnc, arena| {
+        let mut local = builder
+        local.module = module
+        lkpp_lower_function(local, fnc, pir, arena) catch { return Err("PIR body lowering failed") }
+        return Ok(void)
+    })
+    pir_validate(pir.pools()) catch { return Err("Invalid lowered PIR") }
+    return Ok(void)
+}
+
+pub fn lkp_pir_verify_source(source: LkpBodySource, pir: PirModule, views: HashSet[String],
+                            additional: Vec[PirEffectContract]) -> Result[PirVerification, String] {
+    let module = source.declarations()
+    let contracts = lkpp_effect_contracts(module, Some(additional))
+    defer contracts.destroy()
+    let violation = pir_verify_scc(pir, contracts) catch { return Err("PIR effect verification failed") }
+    if let Some(issue) = violation { return Ok(PirVerification.Effect(issue)) }
+    let may_suspend = HashSet[String].create()
+    defer may_suspend.destroy()
+    lkpp_suspend_set(pir, contracts, may_suspend) catch { return Err("PIR suspension facts unavailable") }
+    if !may_suspend.is_empty() {
+        let short = pir_borrow_types(module, views)
+        let bodies = pir_borrow_body_names(module)
+        let failures = Vec[PirBorrowViolation].with_capacity(1)
+        defer { short.destroy(); bodies.destroy(); failures.destroy() }
+        source.visit(Some(may_suspend), |body, fnc, arena| {
+            let issue = with (mem: arena) { pir_verify_borrow_function(body, fnc, short, bodies, may_suspend) }
+            pir.record_fn_hir_watermark(arena.used())
+            if let Some(failure) = issue {
+                failures.push(failure)
+                return Err("PIR borrow verification failed")
+            }
+            return Ok(void)
+        }) catch error {
+            if let Some(issue) = failures.get(0) { return Ok(PirVerification.Borrow(issue)) }
+            return Err(error)
+        }
+    }
+    lkp_pir_publish(pir) catch { return Err("PIR module publication failed") }
     return Ok(PirVerification.Published)
 }
 
