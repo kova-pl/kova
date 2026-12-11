@@ -53,14 +53,16 @@ class RuntimeImportResolutionTests(unittest.TestCase):
 class CoreImportResolutionTests(unittest.TestCase):
     def setUp(self):
         source = LOADER.read_text(encoding="utf-8")
+        self.bundled_core = source.split("fn bundled_core_import", 1)[1].split("\n}\n", 1)[0]
         self.resolution = source.split("fn resolve_module_import", 1)[1].split(
             "\n}\n", 1
         )[0]
 
     def test_bundled_atomic_and_observation_imports_use_distribution_only(self):
-        self.assertIn('let bundled_core = name == "core.atomic"', self.resolution)
-        self.assertIn('name == "core.obs"', self.resolution)
-        self.assertIn('str_starts_with(name, "core.obs.")', self.resolution)
+        self.assertIn('name == "core.atomic"', self.bundled_core)
+        self.assertIn('name == "core.obs"', self.bundled_core)
+        self.assertIn('str_starts_with(name, "core.obs.")', self.bundled_core)
+        self.assertIn('let bundled_core = bundled_core_import(name)', self.resolution)
         self.assertIn(
             'if first == "std" || first == "rt" || bundled_core || x_package {',
             self.resolution,

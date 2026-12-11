@@ -232,13 +232,17 @@ fn resolve_relative_import(st: CompilerState, project: i64, dir: String, root: S
     return candidate
 }
 
+fn bundled_core_import(name: String) -> bool {
+    return name == "core.atomic" || name == "core.obs" || str_starts_with(name, "core.obs.")
+}
+
 fn resolve_module_import(st: CompilerState, project: i64, dir: String, root: String,
                          first: String, name: String, relative: String, leaf: String) -> String {
     let x_package = first == "x" && name != first
     // Bundled atomic and observable-runtime modules are distribution-owned. All other
     // `core.*` imports keep the project-local precedence they had before the
     // shared core sources were added to the compiler distribution.
-    let bundled_core = name == "core.atomic" || name == "core.obs" || str_starts_with(name, "core.obs.")
+    let bundled_core = bundled_core_import(name)
     let project_root = if x_package && project != 0 { unsafe { host_project_root(project) } } else { "" }
     let local_x = project_root != "" && unsafe { host_project_x_dependency(project) } != 0
     let extensions = [".kova", ".keel", ".bmeta"]
@@ -398,6 +402,132 @@ fn runtime_compat_target(name: String, owner: String, file: String) -> String {
     return ""
 }
 
+struct SourceImport {
+    position: i64,
+    end: i64,
+    first: String,
+    name: String,
+    relative: String,
+    leaf: String,
+    bindings: i64,
+    items: i64,
+}
+
+fn read_source_import(st: CompilerState, snapshot: i64) -> Option[SourceImport] {
+    let import_pos = cur_pos(st)
+    advance(st)
+    let first = peek_text(st)
+    if !expect_kind(st, TOK_IDENT, "a module name after import") {
+        return None
+    }
+    let mut name = first
+    let mut relative = first
+    let mut leaf = first
+    let bindings = svec_new()
+    let items = svec_new()
+    let mut selective = false
+    while consume_kind(st, TOK_DOT) {
+        if consume_kind(st, TOK_LBRACE) {
+            selective = true
+            while peek_kind(st) != TOK_RBRACE {
+                if peek_kind(st) == TOK_STAR {
+                    report_error_at(st, import_pos, "E0152", "wildcard imports are not supported; import the package or list its types")
+                    return None
+                }
+                let item = peek_text(st)
+                if !expect_kind(st, TOK_IDENT, "an imported item") {
+                    return None
+                }
+                let mut item = item
+                let mut binding = item
+                if consume_kind(st, TOK_DOT) {
+                    binding = peek_text(st)
+                    if !expect_kind(st, TOK_IDENT, "an enum constructor name") { return None }
+                    item = item + "." + binding
+                }
+                if consume_kw(st, "as") {
+                    let alias = peek_text(st)
+                    binding = alias
+                    if !expect_kind(st, TOK_IDENT, "an imported item alias") { return None }
+                    if str_eq(name, "std.err") && str_eq(item, "isolate") {
+                        let _name = svec_push(st.isolate_alias_names, alias)
+                        let _module = ivec_push(st.isolate_alias_modules, token_package(st, import_pos))
+                    }
+                } else if !str_eq(annotation_targets(item), "") {
+                    let _name = svec_push(st.annotation_import_names, item)
+                    let _package = svec_push(st.annotation_import_packages, name)
+                    let _module = ivec_push(st.annotation_import_modules, token_package(st, import_pos))
+                }
+                let _binding = svec_push(bindings, binding)
+                let _item = svec_push(items, item)
+                if !consume_kind(st, TOK_COMMA) {
+                    break
+                }
+            }
+            if !expect_kind(st, TOK_RBRACE, "`}` after imported items") {
+                return None
+            }
+            break
+        }
+        if peek_kind(st) == TOK_STAR {
+            report_error_at(st, import_pos, "E0152", "wildcard imports are not supported; import the package or list its types")
+            return None
+        }
+        leaf = peek_text(st)
+        if !expect_kind(st, TOK_IDENT, "an identifier in the import path") {
+            return None
+        }
+        name = name + "." + leaf
+        relative = relative + "/" + leaf
+    }
+    let mut alias = ""
+    if consume_kw(st, "as") {
+        if !expect_kind(st, TOK_IDENT, "an import alias") {
+            return None
+        }
+        alias = token_text(st, cur_pos(st) - 1)
+    }
+    if !selective {
+        let _binding = svec_push(bindings, if alias == "" { leaf } else { alias })
+        let _item = svec_push(items, "")
+    }
+    let import_end = cur_pos(st)
+    skip_semis(st)
+    if snapshot != 0 {
+        let _import = svec_push(ivec_get(snapshot, 1), name)
+        let _start = ivec_push(ivec_get(snapshot, 3), import_pos)
+        let _end = ivec_push(ivec_get(snapshot, 3), import_end)
+        let _alias = svec_push(ivec_get(snapshot, 5), alias)
+        let _resolved = svec_push(ivec_get(snapshot, 4), "")
+    }
+    return Some(SourceImport { position: import_pos, end: import_end, first: first, name: name,
+        relative: relative, leaf: leaf, bindings: bindings, items: items })
+}
+
+fn bind_source_import(st: CompilerState, spec: SourceImport, resolved: String, imported: i64) -> bool {
+    let mut owner = spec.name
+    let mut compat_module: i64 = -1
+    if imported >= 0 {
+        owner = svec_get(st.module_packages, imported)
+        let target = if ivec_get(st.internal_source_modules, imported) != 0 {
+            runtime_compat_target(spec.name, owner, resolved)
+        } else { "" }
+        if target != "" {
+            compat_module = imported
+            owner = target
+        } else if !check_internal_module_import(st, spec.position, owner) { return false }
+    }
+    let mut binding = 0
+    while binding < svec_len(spec.bindings) {
+        st.package_imports.push(PackageImport { module: token_package(st, spec.position),
+            position: spec.position, end: spec.end, owner: owner, path: spec.name,
+            binding: svec_get(spec.bindings, binding), item: svec_get(spec.items, binding),
+            compat_module: compat_module })
+        binding += 1
+    }
+    return true
+}
+
 fn load_module_exports(st: CompilerState, loader: ProgramLoader, root: String, file: String,
                        logical_name: String, eprintln_only: bool) -> bool {
     let paths = loader.paths
@@ -532,92 +662,9 @@ fn load_module_exports(st: CompilerState, loader: ProgramLoader, root: String, f
     let runtime_source = is_rt_package_name(package_name)
     let import_start = cur_pos(st)
     while at_kw(st, "import") {
-        let import_pos = cur_pos(st)
-        advance(st)
-        let first = peek_text(st)
-        if !expect_kind(st, TOK_IDENT, "a module name after import") {
-            return false
-        }
-        let mut name = first
-        let mut relative = first
-        let mut leaf = first
-        let bindings = svec_new()
-        let items = svec_new()
-        let mut selective = false
-        while consume_kind(st, TOK_DOT) {
-            if consume_kind(st, TOK_LBRACE) {
-                selective = true
-                while peek_kind(st) != TOK_RBRACE {
-                    if peek_kind(st) == TOK_STAR {
-                        report_error_at(st, import_pos, "E0152", "wildcard imports are not supported; import the package or list its types")
-                        return false
-                    }
-                    let item = peek_text(st)
-                    if !expect_kind(st, TOK_IDENT, "an imported item") {
-                        return false
-                    }
-                    let mut item = item
-                    let mut binding = item
-                    if consume_kind(st, TOK_DOT) {
-                        binding = peek_text(st)
-                        if !expect_kind(st, TOK_IDENT, "an enum constructor name") { return false }
-                        item = item + "." + binding
-                    }
-                    if consume_kw(st, "as") {
-                        let alias = peek_text(st)
-                        binding = alias
-                        if !expect_kind(st, TOK_IDENT, "an imported item alias") { return false }
-                        if str_eq(name, "std.err") && str_eq(item, "isolate") {
-                            let _name = svec_push(st.isolate_alias_names, alias)
-                            let _module = ivec_push(st.isolate_alias_modules, token_package(st, import_pos))
-                        }
-                    } else if !str_eq(annotation_targets(item), "") {
-                        let _name = svec_push(st.annotation_import_names, item)
-                        let _package = svec_push(st.annotation_import_packages, name)
-                        let _module = ivec_push(st.annotation_import_modules, token_package(st, import_pos))
-                    }
-                    let _binding = svec_push(bindings, binding)
-                    let _item = svec_push(items, item)
-                    if !consume_kind(st, TOK_COMMA) {
-                        break
-                    }
-                }
-                if !expect_kind(st, TOK_RBRACE, "`}` after imported items") {
-                    return false
-                }
-                break
-            }
-            if peek_kind(st) == TOK_STAR {
-                report_error_at(st, import_pos, "E0152", "wildcard imports are not supported; import the package or list its types")
-                return false
-            }
-            leaf = peek_text(st)
-            if !expect_kind(st, TOK_IDENT, "an identifier in the import path") {
-                return false
-            }
-            name = name + "." + leaf
-            relative = relative + "/" + leaf
-        }
-        let mut alias = ""
-        if consume_kw(st, "as") {
-            if !expect_kind(st, TOK_IDENT, "an import alias") {
-                return false
-            }
-            alias = token_text(st, cur_pos(st) - 1)
-        }
-        if !selective {
-            let _binding = svec_push(bindings, if alias == "" { leaf } else { alias })
-            let _item = svec_push(items, "")
-        }
-        let import_end = cur_pos(st)
-        skip_semis(st)
-        if snapshot != 0 {
-            let _import = svec_push(ivec_get(snapshot, 1), name)
-            let _start = ivec_push(ivec_get(snapshot, 3), import_pos)
-            let _end = ivec_push(ivec_get(snapshot, 3), import_end)
-            let _alias = svec_push(ivec_get(snapshot, 5), alias)
-            let _resolved = svec_push(ivec_get(snapshot, 4), "")
-        }
+        let Some(spec) = read_source_import(st, snapshot) else { return false }
+        let import_pos = spec.position
+        let name = spec.name
         let next = cur_pos(st)
 
         if !check_internal_module_import(st, import_pos, name) { return false }
@@ -628,9 +675,8 @@ fn load_module_exports(st: CompilerState, loader: ProgramLoader, root: String, f
                 return false
             }
         }
-        let resolved = resolve_module_import(st, project, dir, root, first, name, relative, leaf)
-        let mut owner = name
-        let mut compat_module: i64 = -1
+        let resolved = resolve_module_import(st, project, dir, root, spec.first, name, spec.relative, spec.leaf)
+        let mut imported: i64 = -1
         if str_eq(resolved, "") {
             if !has_virtual_import(name) {
                 let suggestion = standard_module_suggestion(name)
@@ -652,25 +698,9 @@ fn load_module_exports(st: CompilerState, loader: ProgramLoader, root: String, f
                 report_error_at(st, import_pos, "E0150", "cyclic import detected for module `" + name + "` (" + path_relative(root, resolved) + ")")
                 return false
             }
-            let imported = ivec_get(loaded, find_indexed_loaded_path(path_index, paths, resolved)) - 2
-            if imported >= 0 {
-                owner = svec_get(st.module_packages, imported)
-                let target = if ivec_get(st.internal_source_modules, imported) != 0 {
-                    runtime_compat_target(name, owner, resolved)
-                } else { "" }
-                if target != "" {
-                    compat_module = imported
-                    owner = target
-                } else if !check_internal_module_import(st, import_pos, owner) { return false }
-            }
+            imported = ivec_get(loaded, find_indexed_loaded_path(path_index, paths, resolved)) - 2
         }
-        let mut binding = 0
-        while binding < svec_len(bindings) {
-            st.package_imports.push(PackageImport { module: module, position: import_pos, end: import_end,
-                owner: owner, path: name, binding: svec_get(bindings, binding), item: svec_get(items, binding),
-                compat_module: compat_module })
-            binding += 1
-        }
+        if !bind_source_import(st, spec, resolved, imported) { return false }
         if snapshot != 0 {
             svec_set(ivec_get(snapshot, 4), svec_len(ivec_get(snapshot, 4)) - 1, resolved)
         }

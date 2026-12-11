@@ -69,6 +69,9 @@ fn lsp_document_matches_disk(path: String, source: String) -> bool {
 // are resolved here before reading the filesystem.
 fn lsp_semantic_resolve(st: CompilerState, project: i64, root: String, dir: String, first: String, name: String,
     relative: String, leaf: String, documents: Vec[LspDocument]) -> String {
+    if first == "rt" || bundled_core_import(name) {
+        return resolve_module_import(st, project, dir, root, first, name, relative, leaf)
+    }
     let x_package = first == "x" && name != first
     let project_root = if project == 0 { "" } else { host_project_root(project) }
     let extensions = [".kova", ".keel", ".bmeta"]
@@ -84,7 +87,7 @@ fn lsp_semantic_resolve(st: CompilerState, project: i64, root: String, dir: Stri
     for extension in extensions {
         let flat = relative + extension
         let nested = relative + "/" + leaf + extension
-        if first == "std" || first == "rt" || x_package {
+        if first == "std" || x_package {
             let resolved = resolve_bundled_import(st, dir, relative, leaf, extension, if x_package { project_root } else { "" })
             if resolved != "" { return resolved }
             continue
@@ -201,70 +204,14 @@ fn lsp_semantic_load(st: CompilerState, loader: i64, root: String, file: String,
 
     let dir = path_dirname(file)
     while at_kw(st, "import") {
-        let import_pos = cur_pos(st)
-        advance(st)
-        let first = peek_text(st)
-        if !expect_kind(st, TOK_IDENT, "a module name after import") {
-            return false
-        }
-        let mut name = first
-        let mut relative = first
-        let mut leaf = first
-        while consume_kind(st, TOK_DOT) {
-            if consume_kind(st, TOK_LBRACE) {
-                while peek_kind(st) != TOK_RBRACE {
-                    let item = peek_text(st)
-                    if !expect_kind(st, TOK_IDENT, "an imported item") {
-                        return false
-                    }
-                    if consume_kw(st, "as") {
-                        let alias = peek_text(st)
-                        if !expect_kind(st, TOK_IDENT, "an imported item alias") { return false }
-                        if str_eq(name, "std.err") && str_eq(item, "isolate") {
-                            let _name = svec_push(st.isolate_alias_names, alias)
-                            let _module = ivec_push(st.isolate_alias_modules, token_package(st, import_pos))
-                        }
-                    } else if !str_eq(annotation_targets(item), "") {
-                        let _name = svec_push(st.annotation_import_names, item)
-                        let _package = svec_push(st.annotation_import_packages, name)
-                        let _module = ivec_push(st.annotation_import_modules, token_package(st, import_pos))
-                    }
-                    if !consume_kind(st, TOK_COMMA) {
-                        break
-                    }
-                }
-                if !expect_kind(st, TOK_RBRACE, "`}` after imported items") {
-                    return false
-                }
-                break
-            }
-            leaf = peek_text(st)
-            if !expect_kind(st, TOK_IDENT, "an identifier in the import path") {
-                return false
-            }
-            name = name + "." + leaf
-            relative = relative + "/" + leaf
-        }
-        let mut alias = ""
-        if consume_kw(st, "as") {
-            if !expect_kind(st, TOK_IDENT, "an import alias") {
-                return false
-            }
-            alias = token_text(st, cur_pos(st) - 1)
-        }
-        let import_end = cur_pos(st)
-        skip_semis(st)
-        if snapshot != 0 {
-            let _import = svec_push(ivec_get(snapshot, 1), name)
-            let _start = ivec_push(ivec_get(snapshot, 3), import_pos)
-            let _end = ivec_push(ivec_get(snapshot, 3), import_end)
-            let _alias = svec_push(ivec_get(snapshot, 5), alias)
-            let _resolved = svec_push(ivec_get(snapshot, 4), "")
-        }
+        let Some(spec) = read_source_import(st, snapshot) else { return false }
+        let import_pos = spec.position
+        let name = spec.name
         let next = cur_pos(st)
 
         if !check_internal_module_import(st, import_pos, name) { return false }
-        let resolved = lsp_semantic_resolve(st, project, root, dir, first, name, relative, leaf, documents)
+        let resolved = lsp_semantic_resolve(st, project, root, dir, spec.first, name, spec.relative, spec.leaf, documents)
+        let mut imported: i64 = -1
         if str_eq(resolved, "") {
             if !has_virtual_import(name) {
                 report_error_at(st, import_pos, "E0151", "cannot resolve imported module `" + name + "`")
@@ -281,14 +228,16 @@ fn lsp_semantic_load(st: CompilerState, loader: i64, root: String, file: String,
                 report_error_at(st, import_pos, "E0150", "cyclic import detected for module `" + name + "` (" + path_relative(root, resolved) + ")")
                 return false
             }
+            imported = ivec_get(loaded, find_indexed_loaded_path(path_index, paths, resolved)) - 2
         }
+        if !bind_source_import(st, spec, resolved, imported) { return false }
         if snapshot != 0 {
             svec_set(ivec_get(snapshot, 4), svec_len(ivec_get(snapshot, 4)) - 1, resolved)
         }
     }
 
     let _start = ivec_push(starts, cur_pos(st))
-    ivec_set(loaded, id, 1)
+    ivec_set(loaded, id, module + 2)
     return true
 }
 
