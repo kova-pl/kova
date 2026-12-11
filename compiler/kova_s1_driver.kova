@@ -510,7 +510,7 @@ fn stage1_check_source(path: String, opts: CliOptions) -> Result[String, String]
 
 fn stage1_check_source_snapshot(path: String, opts: CliOptions, project: i64) -> (String, bool) {
     let mut st = st_new(false)
-    if opts.warn_serial_suspend { st.serial_perf = Some(serial_perf()) }
+    if opts.warn_serial_suspend { st.serial_perf = Some(serial_perf(false)) }
     st.frontend = opts.frontend
     configure_annotation_target_triple(st, opts.target)
     write_state_cell(st.check_only, 1)
@@ -610,15 +610,15 @@ fn stage1_lint_analysis(path: String, source: String) -> Result[String, String] 
 }
 
 fn stage1_lint_analysis_with_perf(path: String, source: String, perf_hints: bool) -> Result[String, String] {
+    let flags = if perf_hints { 13 } else { 5 }
+    let project = try host_open_analysis_project(path, driver_find_project_root(path), "")
+    defer host_close_project(project)
+    let _entry = host_project_input(project, 0)
     let disk = try driver_tool_read(path)
-    // The lint driver consumes the snapshot within this file's memory scope.
-    if disk == source { return Ok(stage1_analyze_snapshot(path, 0, if perf_hints { 13 } else { 5 })) }
-    let documents = Vec[LspDocument].new()
-    defer documents.destroy()
-    documents.push(LspDocument { uri: lsp_path_uri(path), version: 0, text: source })
-    let semantic = lsp_semantic_open_with_perf_lint(path, documents, perf_hints)
-    defer lsp_semantic_destroy(semantic)
-    return Ok(stage1_lint_snapshot(semantic.state, path))
+    let overlay = if disk == source { 0 } else { host_overlay_new() }
+    if overlay != 0 && !host_overlay_insert(overlay, path, source) { return Err("cannot prepare lint source overlay") }
+    // The lint driver consumes the snapshot within this target's scratch arena.
+    return Ok(stage1_analyze_project_snapshot(path, project, overlay, flags, false))
 }
 
 fn stage1_c_interface(path: String) -> Result[DriverCInterface, String] {

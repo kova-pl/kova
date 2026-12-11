@@ -1,0 +1,116 @@
+package kova_stage1
+
+import driver_cli
+import driver_check
+import driver_tool_inputs
+import host_platform
+import runtime_abi
+import std.collections.{Vec}
+import std.text.{starts_with, byte_slice, byte_len}
+
+pub struct DriverFmtOptions { check: bool, diff: bool, }
+pub struct DriverFmtReport {
+    status: i64, changed: Vec[String], diagnostics: Vec[DriverToolDiagnostic], output: String,
+}
+
+// this boundary also permits a formatter worker without loading the frontend.
+pub fn driver_format_source(source: String, format: fn(String) -> String) -> Result[String, String] {
+    let result = format(source)
+    if starts_with(result, "KEELFMT1\n") { return Ok(byte_slice(result, 9, byte_len(result))) }
+    if starts_with(result, "KEELFMTE1\n") { return Err(byte_slice(result, 10, byte_len(result))) }
+    return Err("invalid formatter response")
+}
+
+// A single full-file unified hunk is also valid for a newline-only change.
+fn driver_diff_body(text: String, prefix: String) -> String {
+    let mut output = ""; let mut begin = 0; let mut i = 0
+    while i < str_len(text) {
+        if str_at(text, i) == 10 { output = output + prefix + str_slice(text, begin, i + 1); begin = i + 1 }; i += 1
+    }
+    if begin < str_len(text) { output = output + prefix + str_slice(text, begin, str_len(text)) + "\n\\ No newline at end of file\n" }
+    return output
+}
+
+fn driver_line_count(text: String) -> i64 {
+    let mut count = 0; let mut i = 0
+    while i < str_len(text) { if str_at(text, i) == 10 { count += 1 }; i += 1 }
+    if str_len(text) > 0 && str_at(text, str_len(text) - 1) != 10 { count += 1 }
+    return count
+}
+
+pub fn driver_format_diff(path: String, before: String, after: String) -> String {
+    if before == after { return "" }
+    let old = driver_diff_lines(before); defer old.destroy()
+    let next = driver_diff_lines(after); defer next.destroy()
+    let mut prefix = 0; let mut suffix = 0
+    while prefix < old.len() && prefix < next.len() && old.index_get(prefix) == next.index_get(prefix) { prefix += 1 }
+    while suffix < old.len() - prefix && suffix < next.len() - prefix &&
+        old.index_get(old.len() - suffix - 1) == next.index_get(next.len() - suffix - 1) { suffix += 1 }
+    let start = if prefix > 3 { prefix - 3 } else { 0 }
+    let old_end = if old.len() - suffix + 3 < old.len() { old.len() - suffix + 3 } else { old.len() }
+    let next_end = if next.len() - suffix + 3 < next.len() { next.len() - suffix + 3 } else { next.len() }
+    let mut output = "--- " + path + "\n+++ " + path + "\n@@ -" + i64_text(if old.is_empty() { 0 } else { start + 1 }) + "," + i64_text(old_end - start) +
+        " +" + i64_text(if next.is_empty() { 0 } else { start + 1 }) + "," + i64_text(next_end - start) + " @@\n"
+    let mut i = start
+    while i < prefix { output = output + driver_diff_body(old.index_get(i), " "); i += 1 }
+    while i < old.len() - suffix { output = output + driver_diff_body(old.index_get(i), "-"); i += 1 }
+    i = prefix
+    while i < next.len() - suffix { output = output + driver_diff_body(next.index_get(i), "+"); i += 1 }
+    i = old.len() - suffix
+    while i < old_end { output = output + driver_diff_body(old.index_get(i), " "); i += 1 }
+    return output
+}
+
+fn driver_diff_lines(text: String) -> Vec[String] {
+    let lines = Vec[String].new(); let mut begin = 0; let mut i = 0
+    while i < str_len(text) {
+        if str_at(text, i) == 10 { lines.push(str_slice(text, begin, i + 1)); begin = i + 1 }; i += 1
+    }
+    if begin < i { lines.push(str_slice(text, begin, i)) }; return lines
+}
+
+pub fn driver_format_stdin_source(source: String, options: DriverFmtOptions,
+    format: fn(String) -> String) -> DriverFmtReport {
+    let mut report = DriverFmtReport { status: 0, changed: Vec[String].new(), diagnostics: Vec[DriverToolDiagnostic].new(), output: "" }
+    let formatted = driver_format_source(source, format) catch error {
+        report.status = 2; report.diagnostics.push(driver_tool_error("<stdin>", error)); return report
+    }
+    if source != formatted {
+        report.changed.push("<stdin>")
+        if options.diff { report.output = driver_format_diff("<stdin>", source, formatted) }
+        if options.check { report.status = 1 }
+    }
+    if !options.check && !options.diff { report.output = report.output + formatted }; return report
+}
+
+pub fn driver_format_paths(inputs: Vec[String], options: DriverFmtOptions,
+    format: fn(String) -> String) -> DriverFmtReport {
+    let mut report = DriverFmtReport { status: 0, changed: Vec[String].new(), diagnostics: Vec[DriverToolDiagnostic].new(), output: "" }
+    if inputs.is_empty() { report.diagnostics.push(driver_tool_error("", "fmt requires a file or directory")) }
+    let files = Vec[String].new(); defer files.destroy()
+    for input in inputs {
+        let explicit = canonical_file(input)
+        if explicit != "" {
+            if !driver_source_file(input) {
+                report.diagnostics.push(driver_tool_error(input, driver_unsupported_source(input))); continue
+            }
+            driver_unique_push(files, explicit)
+        }
+        else { driver_add_source_input(input, files) catch { report.diagnostics.push(driver_tool_error(input, "cannot read `" + input + "`")) } }
+    }
+    files.sort_by(|a: String, b: String| { return driver_string_less(a, b) })
+    let mut i = 0
+    while i < files.len() { let path = files.index_get(i); i += 1
+        let source = driver_tool_read(path) catch error { report.diagnostics.push(driver_tool_error(path, error)); continue }
+        let formatted = driver_format_source(source, format) catch error { report.diagnostics.push(driver_tool_error(path, error)); continue }
+        if source == formatted { continue }
+        report.changed.push(path)
+        if options.diff { report.output = report.output + driver_format_diff(path, source, formatted) }
+        if options.check { report.output = report.output + path + "\n" }
+        else if !options.diff { driver_tool_write(path, formatted) catch error { report.diagnostics.push(driver_tool_error(path, error)) } }
+    }
+    report.status = if !report.diagnostics.is_empty() { 2 } else if options.check && !report.changed.is_empty() { 1 } else { 0 }
+    return report
+}
+
+pub fn driver_fmt_report_destroy(report: DriverFmtReport) { let changed = report.changed; let diagnostics = report.diagnostics; changed.destroy(); diagnostics.destroy() }

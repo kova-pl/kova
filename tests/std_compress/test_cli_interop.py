@@ -149,6 +149,20 @@ class StdCompressCliInteropTest(unittest.TestCase):
             decoded = run_kovar("decode", "tar", buf.getvalue(), tmp)
             self.assertEqual(decoded, "a/one.txt:first|b/深层路径_pax_utf8.txt:second-pax|".encode("utf-8"))
 
+    def test_ustar_prefix_is_joined_with_name(self) -> None:
+        prefix = "a" * 110
+        path = prefix + "/payload.txt"
+        payload = b"prefixed USTAR entry"
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w", format=tarfile.USTAR_FORMAT) as archive:
+            entry = tarfile.TarInfo(path)
+            entry.size = len(payload)
+            archive.addfile(entry, io.BytesIO(payload))
+        wire = buf.getvalue()
+        self.assertEqual(wire[345:345 + len(prefix)], prefix.encode())
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(run_kovar("decode", "tar", wire, tmp), path.encode() + b":" + payload + b"|")
+
     def test_zip_cli_bidirectional(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             sample = b"zip-deflate-payload-" * 80
