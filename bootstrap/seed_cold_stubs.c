@@ -9,3 +9,8 @@ keel_cold_err_t keel_cold_err_new(const char* code, const char* message, uint32_
     (void)site_id;
     abort();
 }
+
+keel_cold_err_t keel_cold_err_group(keel_cold_err_t causes) {
+    (void)causes;
+    abort();
+}

@@ -426,13 +426,13 @@ KEEL_WASM_ABI void keel_cold_err_unpin_packet(keel_cold_err_t h) {
 }
 #endif
 
-static void* cold_err_try_alloc(cold_err_packet_t* packet, size_t size) {
+uintptr_t kova_cold_try_record(cold_err_packet_t* packet, size_t size) {
     if (packet) packet = cold_err_owner(packet);
 #if !defined(KEEL_WASM_MINIMAL)
-    if (!cold_err_test_allow_alloc()) return NULL;
+    if (!cold_err_test_allow_alloc()) return 0;
 #endif
     cold_err_block_t* block = cold_err_alloc_block(size);
-    if (!block) return NULL;
+    if (!block) return 0;
     cold_err_block_t* next = packet ? packet->blocks : NULL;
     if (!packet) {
         packet = (void*)block->data;
@@ -450,11 +450,11 @@ static void* cold_err_try_alloc(cold_err_packet_t* packet, size_t size) {
 #if !defined(KEEL_WASM_MINIMAL)
     keel_alloc_track_domain_record(block->data, KEEL_ALLOC_TRACK_COLD_ERR, size);
 #endif
-    return block->data;
+    return (uintptr_t)block->data;
 }
 
 static void* cold_err_alloc(cold_err_packet_t* packet, size_t size) {
-    void* data = cold_err_try_alloc(packet, size);
+    void* data = (void*)kova_cold_try_record(packet, size);
     if (!data) keel_trap("cold error allocation failed");
     return data;
 }
@@ -557,36 +557,8 @@ KEEL_WASM_ABI keel_cold_err_t keel_cold_err_with_field(keel_cold_err_t h, const 
 }
 #endif
 
-/* Each occurrence needs its own cursor links. Its text and fields still live
- * in the source packet, whose blocks will be transferred once. */
-static cold_err_branch_t* cold_err_copy_branch(cold_err_packet_t* packet, const cold_err_view_t* view) {
-    size_t size = sizeof(cold_err_branch_t);
-    for (const cold_err_frame_t* frame = &view->frame; frame != view->last_leaf; frame = frame->next) {
-        if (size > SIZE_MAX - sizeof(*frame)) return NULL;
-        size += sizeof(*frame);
-    }
-    cold_err_branch_t* branch = cold_err_try_alloc(packet, size);
-    if (!branch) return NULL;
-    branch->next = NULL;
-    branch->view = *view;
-    branch->view.packet = packet;
-    branch->view.next_cause = 0;
-    const cold_err_frame_t* frame = &view->frame;
-    cold_err_frame_t* copy = &branch->view.frame;
-    cold_err_frame_t* descendant = branch->descendants;
-    for (;;) {
-        if (frame == view->first_leaf) branch->view.first_leaf = copy;
-        if (frame == view->last_leaf) break;
-        frame = frame->next;
-        copy->next = descendant++;
-        copy = copy->next;
-        *copy = *frame;
-    }
-    branch->view.last_leaf = copy;
-    copy->next = NULL;
-    copy->step = 0;
-    copy->next_task_cause = false;
-    return branch;
+void kova_cold_subtract_live(int64_t count) {
+    keel_rt_atomic_sub(&cold_err_live, count, memory_order_relaxed);
 }
 
 keel_cold_err_t keel_cold_err_next_cause(keel_cold_err_t h) {
@@ -595,6 +567,39 @@ keel_cold_err_t keel_cold_err_next_cause(keel_cold_err_t h) {
 
 void keel_cold_err_link_cause(keel_cold_err_t previous, keel_cold_err_t next) {
     cold_err_view(previous)->next_cause = next;
+}
+
+#if !defined(KOVA_RT_PURE_COLD_VIEW)
+/* Each occurrence needs its own links. Text and fields stay in the source
+ * packet, whose blocks will be transferred once. */
+static cold_err_branch_t* cold_err_copy_branch(cold_err_packet_t* packet, const cold_err_view_t* view) {
+    size_t size = sizeof(cold_err_branch_t);
+    for (const cold_err_frame_t* frame = &view->frame; frame != view->last_leaf; frame = frame->next) {
+        if (size > SIZE_MAX - sizeof(*frame)) return NULL;
+        size += sizeof(*frame);
+    }
+    cold_err_branch_t* branch = (void*)kova_cold_try_record(packet, size);
+    if (!branch) return NULL;
+    branch->view = *view;
+    branch->view.packet = packet;
+    branch->view.next_cause = 0;
+    const cold_err_frame_t* frame = &view->frame;
+    cold_err_frame_t* copy = &branch->view.frame;
+    cold_err_frame_t* descendant = branch->descendants;
+    while (frame != view->last_leaf) {
+        if (frame == view->first_leaf) branch->view.first_leaf = copy;
+        frame = frame->next;
+        copy->next = descendant++;
+        copy = copy->next;
+        *copy = *frame;
+    }
+    if (frame == view->first_leaf) branch->view.first_leaf = copy;
+    branch->view.last_leaf = copy;
+    copy->next = NULL;
+    copy->step = 0;
+    copy->next_task_cause = false;
+    branch->next = NULL;
+    return branch;
 }
 
 typedef struct {
@@ -696,7 +701,7 @@ static keel_cold_err_t cold_err_aggregate(const char* code, const char* msg, uin
         ++root->cause_count;
     }
     cold_err_clear_seen(children);
-    if (moved) keel_rt_atomic_sub(&cold_err_live, moved, memory_order_relaxed);
+    if (moved) kova_cold_subtract_live(moved);
     return handle;
 
 fail:
@@ -711,7 +716,6 @@ KEEL_WASM_ABI keel_cold_err_t keel_cold_err_aggregate(
         const keel_cold_err_t* children, size_t count) {
     return cold_err_aggregate(code, msg, site_id, (cold_err_children_t){.items = children, .count = count}, false);
 }
-
 static void cold_err_free_causes(void* ctx, keel_cleanup_reason_t reason) {
     (void)reason;
     for (keel_cold_err_t cause = *(const keel_cold_err_t*)ctx; cause;) {
@@ -731,7 +735,6 @@ keel_cold_err_t keel_cold_err_group(keel_cold_err_t causes) {
     return group;
 }
 
-#if !defined(KOVA_RT_PURE_COLD_VIEW)
 KEEL_WASM_ABI const char* keel_cold_err_code(keel_cold_err_t h) {
     return h ? cold_err_view(h)->frame.code : "";
 }
@@ -940,7 +943,7 @@ KEEL_WASM_ABI void keel_cold_err_free(keel_cold_err_t h) {
         cold_err_free_block(block);
         block = next;
     }
-    keel_rt_atomic_sub(&cold_err_live, 1, memory_order_relaxed);
+    kova_cold_subtract_live(1);
 }
 
 KEEL_WASM_ABI int64_t keel_cold_err_live_count(void) {

@@ -670,7 +670,8 @@ if(KOVA_RT_PURE_COLD_VIEW)
     endif()
     set(_kova_cold_view
         "${CMAKE_CURRENT_SOURCE_DIR}/runtime/err/cold_view.kova"
-        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/err/cold_records.kova")
+        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/err/cold_records.kova"
+        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/err/cold_aggregate.kova")
 endif()
 
 # Use a target-capable Clang independently of the host C/C++ compiler.
@@ -791,7 +792,8 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
                 list(APPEND objects "${directory}/standalone/${pure_stem}.o")
             endif()
             if(KOVA_RT_PURE_COLD_VIEW AND pack STREQUAL "err")
-                list(APPEND objects "${directory}/standalone/cold_view.o" "${directory}/standalone/cold_records.o")
+                list(APPEND objects "${directory}/standalone/cold_view.o" "${directory}/standalone/cold_records.o"
+                    "${directory}/standalone/cold_aggregate.o")
             endif()
             keel_add_wasm_archive("${pack}_${arch}" ${objects})
             if(pack STREQUAL "micro")
@@ -806,7 +808,8 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
                 list(APPEND objects "${directory}/pic/${pure_stem}.o")
             endif()
             if(KOVA_RT_PURE_COLD_VIEW AND pack STREQUAL "err")
-                list(APPEND objects "${directory}/pic/cold_view.o" "${directory}/pic/cold_records.o")
+                list(APPEND objects "${directory}/pic/cold_view.o" "${directory}/pic/cold_records.o"
+                    "${directory}/pic/cold_aggregate.o")
             endif()
             keel_add_wasm_archive("${pack}_${arch}_pic" ${objects})
             if(NOT pack STREQUAL "debug")
