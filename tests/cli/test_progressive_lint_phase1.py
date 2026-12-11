@@ -143,6 +143,22 @@ class ProgressiveLintTests(CliTest):
         report = self.lint(path, "--no-baseline", status=1)
         self.assertIn("E0805", {d["code"] for d in report["errors"]})
 
+    def test_progressive_expect_and_deny(self):
+        body = """fn result() -> Result[void, i64] {{ return Err(1) }}
+{annotation}
+fn main() -> i64 {{
+    result() catch {{}}
+    return 0
+}}
+"""
+        path = self.source("progressive_policy.kova", body.format(annotation='@expect(W1001, reason: "intentional")'))
+        report = self.lint(path, "--no-baseline")
+        self.assertFalse(any("unfulfilled" in d["message"] for d in report["warnings"]))
+        self.assertNotIn("W1001", {d["code"] for d in report["warnings"]})
+        path.write_text(body.format(annotation="@deny(W1001)"))
+        report = self.lint(path, "--no-baseline", status=1)
+        self.assertIn("E0809", {d["code"] for d in report["errors"]})
+
     def test_denied_perf_hint_is_reported(self):
         path = self.source("perf_policy.kova", """
             struct Huge { words: [20]i64 }
