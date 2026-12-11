@@ -1,0 +1,65 @@
+package conformance.c4_entity_store_lease
+
+import std.collections.entity_store.{EntityStore, LeaseErr}
+
+struct LargeEntity {
+    count: i64,
+    data: [1024]i64,
+}
+
+enum Stop { Early }
+
+@no_suspend
+fn stop() -> Result[i64, Stop] { return Err(Stop.Early) }
+
+fn main() -> i64 {
+    let mut store = EntityStore[LargeEntity].create(11)
+    defer (move store).destroy()
+    let first = store.insert(LargeEntity { count: 3, data: [0; 1024] })
+    let second = store.insert(LargeEntity { count: 7, data: [0; 1024] })
+    let shared = store
+
+    let out = store.modify(first, |item| -> i64 {
+        let mut alias = shared
+        let nested = alias.modify(first, |other| -> i64 {
+            other.count = 99
+            return other.count
+        })
+        let Err(LeaseErr.ReentrancyLeaseConflict) = nested else { return -1 }
+        item.count += 1
+        item.data[87] = 29
+        return item.count + item.data[87]
+    }) catch _ { -1 }
+    assert_eq(out, 33)
+
+    let same = store.modify_pair(first, first, |left, right| -> i64 {
+        assert(false)
+        return 0
+    })
+    let Err(LeaseErr.SameEntityPairForbidden) = same else { return 1 }
+
+    let stopped = store.modify_pair(first, second, |mut left, mut right| -> Result[i64, Stop] {
+        left.count += right.count
+        right.count += 2
+        let result = try stop()
+        return Ok(result)
+    }) catch _ { Ok(-1) }
+    let Err(Stop.Early) = stopped else { return 2 }
+
+    // The error above propagates from the callback. Both write leases have
+    // ended, and a read lease now prevents a conflicting write.
+    let read = store.read(first, |item| -> i64 {
+        let mut alias = shared
+        let nested = alias.modify(first, |other| -> i64 { return other.count })
+        let Err(LeaseErr.ReentrancyLeaseConflict) = nested else { return -1 }
+        return item.count
+    }) catch _ { -1 }
+    assert_eq(read, 11)
+    let restored = store.modify_pair(first, second, |left, right| -> i64 {
+        return left.count + right.count
+    }) catch _ { -1 }
+    assert_eq(restored, 20)
+    let removed = store.remove(second) catch _ { return 3 }
+    assert_eq(removed.count, 9)
+    return 0
+}
