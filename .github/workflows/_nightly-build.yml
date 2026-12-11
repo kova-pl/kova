@@ -1043,6 +1043,27 @@ jobs:
             fail "Could not check release $GH_REPO@$tag."
           }
 
+          verify_immutable_tag() {
+            local tag=$1 refs object type sha depth=0
+            refs=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$tag") ||
+              fail "Could not check Git tag $GH_REPO@$tag."
+            object=$(jq -ce --arg ref "refs/tags/$tag" '[.[] | select(.ref == $ref) | .object] | if length == 0 then null elif length == 1 then .[0] else error("duplicate ref") end' <<<"$refs") || {
+              [[ "$object" == null ]] && return 0
+              fail "Invalid Git tag response for $GH_REPO@$tag."
+            }
+            while :; do
+              type=$(jq -er '.type' <<<"$object") || fail "Invalid Git tag object for $tag."
+              sha=$(jq -er '.sha | select(test("^[0-9a-f]{40}$"))' <<<"$object") || fail "Invalid Git tag SHA for $tag."
+              if [[ "$type" == commit ]]; then
+                [[ "$sha" == "$SOURCE_COMMIT" ]] || fail "Git tag $GH_REPO@$tag points to $sha, expected $SOURCE_COMMIT."
+                return 0
+              fi
+              [[ "$type" == tag && "$depth" -lt 10 ]] || fail "Invalid Git tag chain for $tag."
+              object=$(gh api "repos/$GH_REPO/git/tags/$sha" --jq .object) || fail "Could not resolve Git tag $GH_REPO@$tag."
+              depth=$((depth + 1))
+            done
+          }
+
           publish_release() {
             local tag=$1 stage
             stage=$(mktemp -d "$RUNNER_TEMP/nightly-publish.XXXXXXXX")
@@ -1064,6 +1085,7 @@ jobs:
             if release_exists "$tag"; then
               fail "Release $GH_REPO@$tag already exists; dated and semver nightly releases are append-only."
             fi
+            verify_immutable_tag "$tag"
           done
           for tag in "$SEMVER_TAG" "$DATED_TAG"; do
             publish_release "$tag"

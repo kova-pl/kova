@@ -655,6 +655,23 @@ class NightlyPublicationTests(unittest.TestCase):
 set -eu
 case "$1" in
     api)
+        case "$2" in
+            "repos/$GH_REPO/git/matching-refs/tags/"*)
+                tag=${2#"repos/$GH_REPO/git/matching-refs/tags/"}
+                if [ "$tag" = "$REF_TAG" ]; then
+                    case "$REF_MODE" in
+                        error) exit 1 ;;
+                        annotated) printf '[{"ref":"refs/tags/%s","object":{"type":"tag","sha":"%s"}}]' "$tag" "$SOURCE_COMMIT" ;;
+                        *) printf '[{"ref":"refs/tags/%s","object":{"type":"commit","sha":"%s"}}]' "$tag" "$REF_MODE" ;;
+                    esac
+                else
+                    printf '[]'
+                fi
+                exit 0 ;;
+            "repos/$GH_REPO/git/tags/"*)
+                printf '{"type":"commit","sha":"%s"}' "$ANNOTATED_COMMIT"
+                exit 0 ;;
+        esac
         [ "$2" = --include ] && [ "$3" = --silent ]
         prefix="repos/$GH_REPO/releases/tags/"
         tag=${4#"$prefix"}
@@ -685,12 +702,14 @@ esac
 ''', encoding="utf-8")
         fake.chmod(0o755)
 
-    def publish(self, *, semver="404", dated="404", rolling="200", fail_create=""):
+    def publish(self, *, semver="404", dated="404", rolling="200", fail_create="",
+                ref_tag="", ref_mode="", annotated_commit=COMMIT):
         calls = self.root / "gh-calls"
         calls.unlink(missing_ok=True)
         script = extract_step("Publish the dated, semver, and rolling nightly releases", NIGHTLY_WORKFLOW)
         env = dict(self.env, SEMVER_LOOKUP=semver, DATED_LOOKUP=dated,
-                   ROLLING_LOOKUP=rolling, FAIL_CREATE=fail_create)
+                   ROLLING_LOOKUP=rolling, FAIL_CREATE=fail_create, REF_TAG=ref_tag,
+                   REF_MODE=ref_mode, ANNOTATED_COMMIT=annotated_commit)
         result = subprocess.run(["bash", "-eo", "pipefail", "-c", script],
                                 cwd=self.root, env=env, capture_output=True, text=True)
         return result, calls.read_text().splitlines() if calls.exists() else []
@@ -708,6 +727,21 @@ esac
                     if selector == "dated":
                         expected.append(f"lookup {self.dated}")
                     self.assertEqual(calls, expected)
+
+    def test_existing_git_tags_must_resolve_to_built_commit(self):
+        for tag in (self.version, self.dated):
+            for mode, annotated_commit, succeeds in ((COMMIT, COMMIT, True),
+                                                       ("b" * 40, COMMIT, False),
+                                                       ("annotated", COMMIT, True),
+                                                       ("annotated", "b" * 40, False),
+                                                       ("error", COMMIT, False)):
+                with self.subTest(tag=tag, mode=mode, commit=annotated_commit):
+                    result, calls = self.publish(ref_tag=tag, ref_mode=mode,
+                                                 annotated_commit=annotated_commit)
+                    self.assertEqual(result.returncode == 0, succeeds, result.stdout + result.stderr)
+                    if not succeeds:
+                        self.assertFalse(any(call.startswith("create ") for call in calls))
+                        self.assertIn("Git tag", result.stdout)
 
     def test_rolling_release_is_replaced_after_both_immutable_creates(self):
         for status in ("200", "404"):
