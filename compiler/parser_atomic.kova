@@ -2,16 +2,17 @@
 package kova_stage1
 
 import hir
+import kinds.{AGG_ENUM}
 import hir_frontend
 import hir_kir
 import runtime_abi
 import rt_atomic_intrinsics
 import state
-import std.text.{ends_with}
 
 fn atomic_memory_order_type(st: CompilerState, ty: i64) -> bool {
-    return declaration_in_package(st, ty, "core.atomic", "MemoryOrder") ||
-        declaration_in_package(st, ty, "rt.atomic", "MemoryOrder")
+    return aggregate_kind(st, ty) == AGG_ENUM &&
+        (declaration_in_package(st, ty, "core.atomic", "MemoryOrder") ||
+        declaration_in_package(st, ty, "rt.atomic", "MemoryOrder"))
 }
 
 fn validate_atomic_declaration(st: CompilerState, id: i64, external: bool) {
@@ -49,7 +50,10 @@ fn atomic_constant_order(st: CompilerState, ty: i64, value: String) -> String {
     let start = str_len(prefix)
     let mut end = start
     while end < str_len(value) && str_at(value, end) != 32 { end += 1 }
-    return atomic_order(str_slice(value, start, end))
+    let variant = str_slice(value, start, end)
+    let tag = lookup_member(st, ty, variant)
+    if tag < 0 || value != prefix + variant + " " + i64_text(tag) + ")" { return "" }
+    return atomic_order(variant)
 }
 
 fn atomic_aligned_address(value: String, alignment: i64) -> bool {
@@ -120,7 +124,7 @@ fn parse_atomic_call(st: CompilerState, pos: i64, name: String, id: i64, operand
     // The existing Wasm targets use unshared memory and omit +atomics.
     // A threaded target must not silently compile with those settings.
     if valid && op != "spin_hint" && op != "compiler_fence" &&
-        str_starts_with(triple, "wasm") && ends_with(triple, "-threads") {
+        threaded_wasm_atomic_target(triple) {
         report_error_at(st, pos, "E0938", "multithreaded Wasm atomics require +atomics and shared memory")
         valid = false
     }

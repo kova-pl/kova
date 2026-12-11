@@ -595,6 +595,8 @@ def import_candidates(
                 continue
             yield nested
             yield flat
+            if name == "core.atomic":
+                yield Path("runtime") / ("atomic" + extension)
         elif namespace == "x" and len(parts) > 1:
             for suffix in (nested, flat):
                 # A staged harness uses the distribution first. For the in-tree
