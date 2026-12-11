@@ -30,18 +30,38 @@ struct KirBorrowFlow {
     continue_to: i64 = -1,
 }
 
+struct KirBorrowSource {
+    display: String,
+    kir_path: String,
+}
+
+struct KirBorrowContext {
+    views: Vec[String],
+    sources: Vec[KirBorrowSource],
+}
+
+fn kir_borrow_context(st: CompilerState) -> KirBorrowContext {
+    let views = Vec[String].new()
+    let begin = first_aggregate_type()
+    for slot in 0..ivec_len(aggregate_table(st)) {
+        let ty = begin + slot
+        if is_view_struct(st, ty) { views.push(aggregate_name(st, ty)) }
+    }
+    let sources = Vec[KirBorrowSource].new()
+    for mapping in st.kir_source_paths {
+        sources.push(KirBorrowSource { display: mapping.key, kir_path: mapping.value })
+    }
+    return KirBorrowContext { views: views, sources: sources }
+}
+
 fn kir_borrow_member(short: Vec[bool], id: i64) -> bool {
     return id >= 0 && short.index_get(id)
 }
 
-fn kir_borrow_types(st: CompilerState, kir: LkpModule) -> Vec[bool] {
+fn kir_borrow_types(facts: KirBorrowContext, kir: LkpModule) -> Vec[bool] {
     let views = HashSet[String].create()
     defer views.destroy()
-    let begin = first_aggregate_type()
-    for slot in 0..ivec_len(aggregate_table(st)) {
-        let ty = begin + slot
-        if is_view_struct(st, ty) { let _view = views.insert(aggregate_name(st, ty)) }
-    }
+    for name in facts.views { let _view = views.insert(name) }
     let short = Vec[bool].new()
     for ty in kir.types { short.push(ty.kind == "slice" || ty.kind == "slice_mut" || views.contains(ty.name)) }
     let mut changed = true
@@ -426,7 +446,7 @@ fn kir_verify_suspend_borrows(st: CompilerState, text: String, fallback: String)
         match parsed {
             Ok(kir) => {
                 defer lkp_free_module(kir)
-                match kir_verify_borrow_module(st, kir, fallback) {
+                match kir_verify_borrow_module(kir_borrow_context(st), kir, fallback) {
                     Some(err) => (true, file_buf.append_str(err.file).is_ok(), err.line, err.column, msg_buf.append_str(err.message).is_ok()),
                     None => (false, false, 0, 0, false),
                 }
@@ -438,7 +458,8 @@ fn kir_verify_suspend_borrows(st: CompilerState, text: String, fallback: String)
     return kir_borrow_report_copied(st, failed, file_buf, has_file, line, column, msg_buf, has_msg, fallback)
 }
 
-fn kir_verify_line_borrows(st: CompilerState, forms: Vec[String], fallback: String) -> bool {
+fn kir_verify_line_borrows(st: CompilerState, forms: Vec[String], fallback: String,
+                           facts: Option[KirBorrowContext]) -> bool {
     let mut may_suspend = false
     for form in forms {
         if kir_may_suspend(form) { may_suspend = true; break }
@@ -456,7 +477,7 @@ fn kir_verify_line_borrows(st: CompilerState, forms: Vec[String], fallback: Stri
         match parsed {
             Ok(kir) => {
                 defer lkp_free_module(kir)
-                match kir_verify_borrow_module(st, kir, fallback) {
+                match kir_verify_borrow_module(facts ?? kir_borrow_context(st), kir, fallback) {
                     Some(err) => (true, file_buf.append_str(err.file).is_ok(), err.line, err.column, msg_buf.append_str(err.message).is_ok()),
                     None => (false, false, 0, 0, false),
                 }
@@ -468,8 +489,8 @@ fn kir_verify_line_borrows(st: CompilerState, forms: Vec[String], fallback: Stri
     return kir_borrow_report_copied(st, failed, file_buf, has_file, line, column, msg_buf, has_msg, fallback)
 }
 
-fn kir_verify_borrow_module(st: CompilerState, kir: LkpModule, fallback: String) -> Option[KirBorrowError] {
-    let short = kir_borrow_types(st, kir)
+fn kir_verify_borrow_module(facts: KirBorrowContext, kir: LkpModule, fallback: String) -> Option[KirBorrowError] {
+    let short = kir_borrow_types(facts, kir)
     defer short.destroy()
     let invoke_targets = kir_borrow_invoke_targets(kir)
     defer invoke_targets.destroy()
@@ -510,9 +531,9 @@ fn kir_verify_borrow_module(st: CompilerState, kir: LkpModule, fallback: String)
             let mut file = kir.files.get(location.file_id) ?? fallback
             // Ordinary checks do not collect source snapshots. The loader's
             // path map still restores display paths for their virtual KIR.
-            for mapping in st.kir_source_paths {
-                if mapping.value == file {
-                    file = mapping.key
+            for source in facts.sources {
+                if source.kir_path == file {
+                    file = source.display
                     break
                 }
             }
