@@ -161,7 +161,7 @@ class TestV050BreakingCompilerSyntaxUpgrade(unittest.TestCase):
         self.assertIn("pub type ArenaIsland[Root] = MutIsland[Root]", mem_src)
         self.assertIn("pub struct BudgetArenaMgr", mem_src)
         self.assertIn("pub struct GenPool64Mgr", mem_src)
-        self.assertIn("pub fn __block_slab_create(", mem_src)
+        self.assertIn("fn __block_slab_create(", mem_src)
         self.assertIn("MutIsland[T].create_with_budget(", swap_src)
         self.assertIn("pub struct BufferBuilder[T]", blocks_src)
         self.assertIn("pub struct Block[T]", blocks_src)
@@ -288,7 +288,7 @@ class TestV050BreakingCompilerSyntaxUpgrade(unittest.TestCase):
         lower_stmt = (ROOT / "compiler/llvm_lower_stmt.kova").read_text()
         kir_verify = (ROOT / "compiler/kir_verify.kova").read_text()
         verified_frame = (ROOT / "std/bytes/verified_frame.kova").read_text()
-        mem_src = (ROOT / "std/mem/mem.kova").read_text()
+        blocks_src = (ROOT / "std/mem/blocks.kova").read_text()
 
         self.assertIn("fn lil_load_ext(", lower_emit)
         self.assertIn("!invariant.load", lower_emit)
@@ -298,7 +298,7 @@ class TestV050BreakingCompilerSyntaxUpgrade(unittest.TestCase):
         self.assertIn("llvm.loop.vectorize.enable", lower_stmt)
         self.assertIn("pub fn read_element_verified[T](", verified_frame)
         self.assertIn("ptr_load_verified_invariant[T]", verified_frame)
-        self.assertIn("pub fn __block_slab_load_immutable[T](", mem_src)
+        self.assertIn("ptr_load[T](self.data_ptr, index)", blocks_src)
 
     def test_opt4_monomorphized_inline_always_word_cursor_allocators(self) -> None:
         mem_src = (ROOT / "std/mem/mem.kova").read_text()

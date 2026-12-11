@@ -1016,11 +1016,10 @@ pub fn alloc_typed_fast[T, Mgr: MemManager](mgr: Mgr) -> i64 {
 // Control header layout (4 x i64 = 32 bytes):
 //   [0]: raw_data_addr
 //   [1]: aligned_data_addr
-//   [2]: capacity
+//   [2]: initialized length of the frozen backing
 //   [3]: ref_count
-pub fn __block_slab_create(capacity: i64, elem_size: i64, alignment: i64) -> i64 {
-    let eff_elem = if elem_size > 0 { elem_size } else { 1 }
-    let payload_bytes = capacity * eff_elem + alignment
+fn __block_slab_create(capacity: i64, elem_size: i64, alignment: i64) -> i64 {
+    let payload_bytes = capacity * elem_size + alignment
     let raw_data = if capacity > 0 { __alloc_state(payload_bytes) } else { 0 }
     if capacity > 0 && raw_data == 0 {
         return 0
@@ -1034,22 +1033,31 @@ pub fn __block_slab_create(capacity: i64, elem_size: i64, alignment: i64) -> i64
     let aligned_data = if rem == 0 { raw_data } else { raw_data + (alignment - rem) }
     mem_state_store(ctrl, raw_data)
     mem_state_store(ctrl + 8, aligned_data)
-    mem_state_store(ctrl + 16, capacity)
+    mem_state_store(ctrl + 16, 0)
     atomic_store_u64(builtin.lossy_to[usize](ctrl + 24), 1, .Relaxed)
     return ctrl
 }
 
-pub fn __block_slab_data_addr(ctrl: i64) -> i64 {
+fn __block_slab_data_addr(ctrl: i64) -> i64 {
     if ctrl == 0 { return 0 }
     return mem_state_load(ctrl + 8)
 }
 
-pub fn __block_slab_ref_count(ctrl: i64) -> i64 {
+fn __block_slab_publish(ctrl: i64, initialized_len: i64) -> void {
+    mem_state_store(ctrl + 16, initialized_len)
+    atomic_store_u64(builtin.lossy_to[usize](ctrl + 24), 1, .Release)
+}
+
+fn __block_slab_initialized_len(ctrl: i64) -> i64 {
+    return mem_state_load(ctrl + 16)
+}
+
+fn __block_slab_ref_count(ctrl: i64) -> i64 {
     if ctrl == 0 { return 0 }
     return builtin.lossy_to[i64](atomic_load_u64(builtin.lossy_to[usize](ctrl + 24), .Acquire))
 }
 
-pub fn __block_slab_retain(ctrl: i64) -> i64 {
+fn __block_slab_retain(ctrl: i64) -> i64 {
     if ctrl == 0 { return 0 }
     let count = builtin.lossy_to[usize](ctrl + 24)
     while true {
@@ -1061,7 +1069,7 @@ pub fn __block_slab_retain(ctrl: i64) -> i64 {
     }
 }
 
-pub fn __block_slab_release(ctrl: i64) -> bool {
+fn __block_slab_release(ctrl: i64) -> bool {
     if ctrl == 0 { return false }
     // Adding the unsigned representation of -1 performs an acq_rel decrement.
     let previous = atomic_fetch_add_u64(builtin.lossy_to[usize](ctrl + 24), 18446744073709551615)
@@ -1070,22 +1078,4 @@ pub fn __block_slab_release(ctrl: i64) -> bool {
     if raw_data != 0 { __free_state(raw_data) }
     __free_state(ctrl)
     return true
-}
-
-@inline(always)
-pub fn __block_slab_store[T](ctrl: i64, index: i64, value: T) -> void {
-    let data = mem_state_load(ctrl + 8)
-    unsafe { ptr_store[T](data, index, value) }
-}
-
-@inline(always)
-pub fn __block_slab_load[T](ctrl: i64, index: i64) -> T {
-    let data = mem_state_load(ctrl + 8)
-    return unsafe { ptr_load[T](data, index) }
-}
-
-@inline(always)
-pub fn __block_slab_load_immutable[T](ctrl: i64, index: i64) -> T {
-    let data = mem_state_load(ctrl + 8)
-    return unsafe { ptr_load[T](data, index) }
 }
