@@ -727,11 +727,32 @@ fn type_contains_string(st: CompilerState, ty: i64) -> bool {
     return type_reaches(st, ty, 5, 0)
 }
 
+// Containers expose integer handles, so pointer/view classification alone
+// cannot identify storage allocated by the ambient arena. Follow aggregates
+// as well, including generic wrappers, enums and recursive records.
+fn type_contains_arena_storage(st: CompilerState, ty: i64) -> bool {
+    return type_reaches(st, ty, 7, 0)
+}
+
+fn arena_storage_type(st: CompilerState, ty: i64) -> bool {
+    if !is_struct_type(st, ty) { return false }
+    let name = aggregate_base_name(st, ty)
+    let owner_package = package_name(st, ivec_get(aggregate_entry(st, ty), 0))
+    if str_eq(owner_package, "std.bytes") { return str_eq(name, "Bytes") }
+    if str_eq(owner_package, "std.collections.inline_vec") {
+        return str_eq(name, "IndexMap") || str_eq(name, "IndexSet")
+    }
+    return str_eq(owner_package, "std.collections") &&
+        (str_eq(name, "Vec") || str_eq(name, "HashMap") || str_eq(name, "HashSet") ||
+         str_eq(name, "Deque") || str_eq(name, "BoundedVec") || str_eq(name, "PriorityQueue") ||
+         str_eq(name, "MinHeap") || str_eq(name, "MaxHeap") || str_eq(name, "SlotMap") || str_eq(name, "TaggedSlotMap"))
+}
+
 // Aggregate members can still be filled in between queries. Reuse the marks
 // across traversals and give each traversal its own generation.
 fn type_reaches(st: CompilerState, ty: i64, property: i64, visited: i64) -> bool {
     if ty < first_aggregate_type() {
-        return ty == TY_STRING && (property == 3 || property == 5)
+        return ty == TY_STRING && (property == 3 || property == 5 || property == 7)
     }
     let generation = read_state_cell(st.type_reach_generation) + 1
     write_state_cell(st.type_reach_generation, generation)
@@ -760,12 +781,13 @@ fn mark_type_reached(marks: i64, slot: i64, generation: i64) {
 // equality follow by-value components.
 fn type_reaches_from(st: CompilerState, ty: i64, property: i64, generation: i64) -> bool {
     let first = first_aggregate_type()
-    if ty < first { return ty == TY_STRING && (property == 3 || property == 5) }
+    if ty < first { return ty == TY_STRING && (property == 3 || property == 5 || property == 7) }
     let slot = ty - first
     let entry = ivec_get(st.aggregates, slot)
     if entry == 0 { return false }
     let kind = ivec_get(entry, 1)
     let types = ivec_get(entry, 3)
+    if property == 7 && arena_storage_type(st, ty) { return true }
     if property == 1 && (kind == 1 || kind == 2) && has_decl_flag(ivec_get(entry, 7), 8) {
         return true
     }
@@ -778,7 +800,7 @@ fn type_reaches_from(st: CompilerState, ty: i64, property: i64, generation: i64)
     if property == 4 && (kind == 10 || ((kind == 1 || kind == 2) && is_arena_manager(st, ty))) {
         return true
     }
-    if (property == 3 || property == 6) && kind == 12 && !has_decl_flag(ivec_get(types, 1), 8) {
+    if (property == 3 || property == 6 || property == 7) && kind == 12 && !has_decl_flag(ivec_get(types, 1), 8) {
         return true
     }
     if kind >= 7 && kind != 17 && kind != 20 && kind != 22 && !(kind == 9 && property == 1) {

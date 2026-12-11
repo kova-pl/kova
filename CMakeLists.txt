@@ -2362,6 +2362,12 @@ foreach(suite IN ITEMS depfile_emission cmake_depfile_incremental bmeta_cgu_earl
         ENVIRONMENT "${_keel_depfile_test_environment}")
 endforeach()
 
+add_test(NAME kova_arena_escape_and_budget_lint
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test_arena_escape_and_budget_lint.py"
+            "${_keel_public_exe}")
+set_tests_properties(kova_arena_escape_and_budget_lint PROPERTIES
+    ENVIRONMENT "${_keel_depfile_test_environment}" TIMEOUT 300)
+
 # The snapshot, codegen and white-box fixtures share one self-linked compiler build.
 set(_keel_stage1_test_dir "${CMAKE_CURRENT_BINARY_DIR}/stage1-test-harness")
 set(_keel_stage1_test_exe "${_keel_stage1_test_dir}/stage1-tests${CMAKE_EXECUTABLE_SUFFIX}")

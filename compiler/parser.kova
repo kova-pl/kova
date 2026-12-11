@@ -1624,7 +1624,7 @@ fn check_scoped_capture(st: CompilerState, pos: i64, binding: i64) {
     if read_state_cell(st.closure_captures) == 0 || binding >= base { return }
     if scoped_mut_cb_mask(st, var_type(st, binding)) != 0 ||
         str_starts_with(svec_get(st.var_cleanup_places, binding), "$scoped_mut.") ||
-        (ivec_get(st.var_managers, binding) > 0 && type_reaches(st, var_type(st, binding), 3, 0) &&
+        (ivec_get(st.var_managers, binding) != 0 && type_reaches(st, var_type(st, binding), 3, 0) &&
             has_scoped_mut_binding(st, base)) {
         report_error_at(st, pos, "E0943", "closure captures a scoped mutable borrow. Use the borrow inside its callback.")
     }
@@ -1641,7 +1641,7 @@ fn has_scoped_mut_binding(st: CompilerState, limit: i64) -> bool {
 
 fn check_scoped_borrow_transfer(st: CompilerState, pos: i64, ty: i64, value: String) {
     if has_decl_flag(read_state_cell(st.current_fn_flags), SCOPED_MUT_BODY_FLAG) &&
-        type_reaches(st, ty, 3, 0) && placement_origin(st, ty, value) > 0 {
+        type_reaches(st, ty, 3, 0) && placement_origin(st, ty, value) != 0 {
         report_error_at(st, pos, "E0943", "scoped mutable borrow may escape through this value. Pass an owned value instead.")
     }
 }
@@ -1999,7 +1999,7 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool, isolating: bool,
     save_closure_function(st, pos, target, ret, " $environment:ref:struct:" + environment + buf_as_str(param_kir),
         buf_as_str(loads) + body)
     let value = remember_effect_callable(st, "(CLOSURE " + ty_to_kir(st, signature) + " " + target + " (new " + captured + "))", -effect_scope)
-    if managed_origin > 0 {
+    if managed_origin != 0 {
         let placed: String = temporary_value(st, signature, value)
         remember_placement_origin(st, placed, managed_origin)
         set_last_ty(st, signature)
@@ -3301,6 +3301,7 @@ fn parse_recovery(st: CompilerState, pos: i64, op: i64, lhs: String, ty: i64, mi
     let branch_pos: i64 = cur_pos(st)
     let parts: i64 = operand_list()
     let handler_entry = flow_current(st)
+    let bytes = if catching { owned_bytes_evidence(st, ty, lhs) } else { -1 }
     parse_typed_branch(st, parts, payload, min_prec)
     let handler_exits = !flow_reaches_binding_end(st, handler_entry, flow_current(st))
     flow_exit_bindings(st, base, branch_pos)
@@ -3319,7 +3320,11 @@ fn parse_recovery(st: CompilerState, pos: i64, op: i64, lhs: String, ty: i64, mi
     set_last_ty(st, payload)
     set_block_exit(st, false)
     if catching {
-        return "(catch " + lhs + " " + binding + " " + ty_to_kir(st, error_ty) + " " + handler + ")"
+        let value = "(catch " + lhs + " " + binding + " " + ty_to_kir(st, error_ty) + " " + handler + ")"
+        if bytes >= 0 && handler_exits && tail == "" {
+            return bytes_value_with_evidence(st, payload, value, bytes, placement_origin(st, ty, lhs))
+        }
+        return value
     }
     return "(orelse " + lhs + " " + handler + ")"
 }
@@ -3783,8 +3788,10 @@ fn parse_let(st: CompilerState) {
     let target = if is_mut == 0 && (aggregate_kind(st, ty) == AGG_FN || aggregate_kind(st, ty) == AGG_CLOSURE) {
         effect_callable(st, init)
     } else { 0 }
+    let bytes = if is_mut == 0 { owned_bytes_evidence(st, ty, init) } else { -1 }
     let name = reg_var(st, name_pos, ty, is_mut)
     let binding = var_count(st) - 1
+    ivec_set(st.var_bytes_evidence, binding, bytes)
     serial_observe_value(st, init, binding)
     ivec_set(st.var_effect_nodes, binding, target)
     if is_bind_rhs {
@@ -4225,6 +4232,7 @@ fn parse_annotated_stmt(st: CompilerState, allow_tail: bool) -> String {
             if inferring {
                 record_closure_return(st, pos, actual)
             }
+            record_bytes_return(st, actual, value)
             check_return_placement(st, value_pos, placement_origin(st, actual, value), actual)
             flow_transfer_return(st, value_pos, value, actual)
             if must_tail == 0 {
@@ -4385,6 +4393,7 @@ fn parse_block_impl(st: CompilerState, allow_tail: bool, returning: bool) -> Str
         remember_island_value(st, tail, island_value_origin(st, get_last_ty(st), tail))
         let origin: i64 = placement_origin(st, get_last_ty(st), tail)
         if returning {
+            record_bytes_return(st, get_last_ty(st), tail)
             check_return_placement(st, tail_pos, origin, get_last_ty(st))
         } else {
             check_placement_origin_escape(st, cur_pos(st) - 1, origin, depth)
@@ -4552,7 +4561,7 @@ fn parse_with(st: CompilerState) -> String {
                     let _seen: i64 = ivec_push(seen, 9)
                     let custom_binding = operand_binding(st, raw, false)
                     arena_evacuation = ivec_new()
-                    let _custom_dst = ivec_push(arena_evacuation, evacuation_destination())
+                    let _custom_dst = ivec_push(arena_evacuation, evacuation_destination(ambient))
                     let _custom_own = ivec_push(arena_evacuation, if custom_binding >= 0 { ivec_get(st.var_positions, custom_binding) } else { -1 })
                     write_state_cell(st.arena_evacuation_frame, arena_evacuation)
                     write_state_cell(st.arena_context, 0)
@@ -4597,7 +4606,7 @@ fn parse_with(st: CompilerState) -> String {
                 write_state_cell(st.island_memory, 0)
                 let binding = operand_binding(st, raw, false)
                 arena_evacuation = ivec_new()
-                let _destination = ivec_push(arena_evacuation, evacuation_destination())
+                let _destination = ivec_push(arena_evacuation, evacuation_destination(ambient))
                 let _owner = ivec_push(arena_evacuation, if binding >= 0 { ivec_get(st.var_positions, binding) } else { -1 })
                 write_state_cell(st.arena_evacuation_frame, arena_evacuation)
             } else if is_custom_mem_manager(st, ty) {
@@ -4607,7 +4616,7 @@ fn parse_with(st: CompilerState) -> String {
                 write_state_cell(st.arena_context, 0)
                 let custom_binding = operand_binding(st, raw, false)
                 arena_evacuation = ivec_new()
-                let _custom_dst = ivec_push(arena_evacuation, evacuation_destination())
+                let _custom_dst = ivec_push(arena_evacuation, evacuation_destination(ambient))
                 let _custom_own = ivec_push(arena_evacuation, if custom_binding >= 0 { ivec_get(st.var_positions, custom_binding) } else { -1 })
                 write_state_cell(st.arena_evacuation_frame, arena_evacuation)
                 write_state_cell(st.island_memory, 0)
@@ -5980,7 +5989,7 @@ fn parse_island_activation(st: CompilerState, pos: i64, receiver_ty: i64, receiv
     let _base = ivec_push(frame, base)
     let _position = ivec_push(frame, pos)
     let _writable = ivec_push(frame, if writable { 1 } else { 0 })
-    let destination = evacuation_destination()
+    let destination = evacuation_destination(read_state_cell(st.ambient_manager_depth))
     let _destination = ivec_push(frame, destination)
     let root = flow_reg_var(st, root_pos, root_ty, 0)
     ivec_set(st.var_island_origins, base, frame)
