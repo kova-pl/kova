@@ -613,7 +613,8 @@ if(KOVA_RT_PURE_CORE)
         "${CMAKE_CURRENT_SOURCE_DIR}/runtime/core/decisions.kova"
         "${CMAKE_CURRENT_SOURCE_DIR}/runtime/core/domain.kova"
         "${CMAKE_CURRENT_SOURCE_DIR}/runtime/core/fatal.kova"
-        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/core/sim.kova")
+        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/core/sim.kova"
+        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/core/test_domain.kova")
 endif()
 if(KOVA_RT_PURE_TYPES)
     if(KEEL_PREBUILT_RUNTIME_DIR OR KEEL_PREBUILT_STAGE1_COMPILER OR _keel_compiler_only)
@@ -1630,7 +1631,8 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
             target_include_directories(kova_seed_core PRIVATE runtime/abi/include)
             target_compile_options(kova_seed_core PRIVATE ${_keel_rt_atomic_flags})
             target_sources(keel_bootstrap_wait_core PRIVATE $<TARGET_OBJECTS:kova_seed_core>)
-            target_sources(keel_bootstrap_wait_core PRIVATE bootstrap/seed_sim_stubs.c)
+            target_sources(keel_bootstrap_wait_core PRIVATE
+                bootstrap/seed_allocation_stubs.c bootstrap/seed_sim_stubs.c)
         endif()
     endif()
     add_executable(kova-seed-boot bootstrap/boot_from_kir.c $<TARGET_OBJECTS:keel_seed_wait_stubs>)

@@ -40,7 +40,7 @@ static void unlock_gate(atomic_flag* gate) {
     atomic_flag_clear_explicit(gate, memory_order_release);
 }
 
-#if !defined(KOVA_SEED_CORE_ONLY)
+#if !defined(KOVA_SEED_CORE_ONLY) && !defined(KOVA_RT_PURE_CORE)
 static atomic_flag test_alloc_gate = ATOMIC_FLAG_INIT;
 #endif
 
@@ -505,6 +505,7 @@ size_t keel_manual_clock_advance(keel_manual_clock_t* clk, int64_t delta_ns) {
 }
 #endif
 
+#if !defined(KOVA_RT_PURE_CORE)
 void keel_test_domain_init(keel_test_domain_t* td, uint64_t seed) {
 #if !defined(KEEL_WASM_MINIMAL)
     keel_alloc_track_start_from_env();
@@ -1018,6 +1019,7 @@ uint64_t keel_test_seed_from_environment(uint64_t seed) {
     }
     return parsed;
 }
+#endif
 
 static FILE* open_env_output(const char* name, const char* mode) {
 #if defined(_WIN32)
@@ -1049,6 +1051,7 @@ void keel_rt_ephemeral_probe_hit(const int64_t* values, uint32_t count, uint32_t
     fclose(output);
 }
 
+#if !defined(KOVA_RT_PURE_CORE)
 int64_t keel_std_test_domain_create(uint64_t seed) {
     keel_test_domain_t* td = malloc(sizeof(*td));
     if (!td) return 0;
@@ -1137,6 +1140,7 @@ uint64_t keel_std_test_domain_clock_schedule_callback(int64_t clock, int64_t del
 int32_t keel_std_test_domain_clock_cancel(int64_t clock, uint64_t timer) {
     return keel_manual_clock_cancel((keel_manual_clock_t*)(intptr_t)clock, timer);
 }
+#endif
 #endif
 #endif
 

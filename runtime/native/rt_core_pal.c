@@ -3,6 +3,7 @@
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_debug.h"
 #include "keel/runtime/rt_sim.h"
+#include "keel/runtime/rt_test.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -132,4 +133,84 @@ void kova_core_append_evidence(const char* text) {
         fputs(text, evidence);
         fclose(evidence);
     }
+}
+
+typedef struct {
+    keel_alloc_track_entry_t allocation;
+    const keel_domain_t* domain;
+    uint32_t key;
+} kova_track_slot_t;
+
+typedef struct {
+    _Atomic uint32_t mask;
+    _Atomic uint32_t gate;
+    size_t count;
+    uint64_t dropped;
+    uint64_t start;
+    uint32_t generation;
+    uint32_t missing;
+    kova_track_slot_t slots[KEEL_ALLOC_TRACK_CAP];
+} kova_track_storage_t;
+
+_Static_assert(offsetof(kova_track_storage_t, slots) == 40 && sizeof(kova_track_slot_t) == 88 &&
+               offsetof(keel_alloc_track_entry_t, create_site_pcs) == 40,
+               "allocation tracker ABI used by runtime/core/allocation.kova");
+_Static_assert(sizeof(keel_test_domain_t) == 3168 && offsetof(keel_test_domain_t, domain) == 2632 &&
+               offsetof(keel_test_domain_t, live_allocations) == 3136 &&
+               offsetof(keel_context_frame_t, domain) == 8,
+               "test domain ABI used by runtime/core/test_domain.kova");
+static kova_track_storage_t kova_track_state;
+static _Atomic uint32_t kova_test_alloc_gate;
+
+void* kova_core_track_storage(void) { return &kova_track_state; }
+void* kova_core_test_alloc_gate(void) { return &kova_test_alloc_gate; }
+
+void kova_core_capture_allocation_pcs(uintptr_t* output) {
+#if defined(_WIN32)
+    void* pcs[KEEL_ALLOC_TRACK_MAX_PCS];
+    unsigned count = CaptureStackBackTrace(1, KEEL_ALLOC_TRACK_MAX_PCS, pcs, NULL);
+#else
+    uint64_t pcs[KEEL_ALLOC_TRACK_MAX_PCS];
+    size_t count = keel_debug_capture_pcs(pcs, KEEL_ALLOC_TRACK_MAX_PCS);
+#endif
+    for (size_t i = 0; i < count; ++i) output[i] = (uintptr_t)pcs[i];
+}
+
+size_t kova_core_scheduler_active(keel_ws_sched_t* scheduler) {
+    return keel_ws_sched_stats(scheduler).active_tasks;
+}
+
+size_t kova_core_scheduler_stacks(keel_ws_sched_t* scheduler) {
+    return keel_ws_sched_stack_stats(scheduler).live_stacks;
+}
+
+void* kova_core_system_alloc(keel_layout_t layout, keel_alloc_err_t* error) {
+    keel_allocator_t inner = keel_system_allocator();
+    return inner.alloc(inner.ctx, layout, error);
+}
+
+bool kova_core_system_resize(void* ptr, size_t old_size, size_t align, size_t new_size) {
+    keel_allocator_t inner = keel_system_allocator();
+    return inner.try_resize(inner.ctx, ptr, old_size, align, new_size);
+}
+
+void* kova_core_system_realloc(void* ptr, size_t old_size, size_t align, size_t new_size,
+                              keel_alloc_err_t* error) {
+    keel_allocator_t inner = keel_system_allocator();
+    return inner.realloc(inner.ctx, ptr, old_size, align, new_size, error);
+}
+
+void kova_core_system_free(void* ptr, size_t size, size_t align) {
+    keel_allocator_t inner = keel_system_allocator();
+    inner.free(inner.ctx, ptr, size, align);
+}
+
+extern void* kova_core_test_alloc(void*, keel_layout_t, keel_alloc_err_t*);
+extern bool kova_core_test_resize(void*, void*, size_t, size_t, size_t);
+extern void* kova_core_test_realloc(void*, void*, size_t, size_t, size_t, keel_alloc_err_t*);
+extern void kova_core_test_free(void*, void*, size_t, size_t);
+
+keel_allocator_t kova_core_make_test_allocator(keel_test_domain_t* td) {
+    return (keel_allocator_t){td, kova_core_test_alloc, kova_core_test_resize,
+                              kova_core_test_realloc, kova_core_test_free};
 }
