@@ -118,6 +118,7 @@ KEEL_WASM_ABI keel_island_t* keel_island_create(int64_t budget_bytes) {
         return NULL;
     }
     island->mgr_id = island->chunk_mgr->mgr_id;
+    keel_rt_atomic_init(&island->mode, KEEL_ISLAND_LOCAL_MUT);
     keel_rt_atomic_init(&island->island_refs, 0);
 #if !defined(KEEL_WASM_MINIMAL)
     keel_perf_count(KEEL_PERF_island_creates, 1);
@@ -127,7 +128,7 @@ KEEL_WASM_ABI keel_island_t* keel_island_create(int64_t budget_bytes) {
 }
 
 static bool island_require_mut(const keel_island_t* island) {
-    if (island && island->mode == KEEL_ISLAND_LOCAL_MUT) return true;
+    if (island && keel_rt_atomic_load(&island->mode, memory_order_acquire) == KEEL_ISLAND_LOCAL_MUT) return true;
     keel_trap(KEEL_RT_TRAP_TEXT("operation requires a mutable island"));
     return false;
 }
@@ -144,9 +145,12 @@ KEEL_WASM_ABI void keel_island_unpin_mut(keel_island_t* island, uint64_t fiber_i
 
 KEEL_WASM_ABI bool keel_island_is_pinned(const keel_island_t* island) { return island && island->pin_depth != 0; }
 KEEL_WASM_ABI bool keel_island_is_frozen(const keel_island_t* island) {
-    return island && island->mode == KEEL_ISLAND_FROZEN_RO;
+    return island && keel_rt_atomic_load(&island->mode, memory_order_acquire) == KEEL_ISLAND_FROZEN_RO;
 }
 KEEL_WASM_ABI uint64_t keel_island_mgr_id(const keel_island_t* island) { return island ? island->mgr_id : 0; }
+KEEL_WASM_ABI keel_chunk_mgr_t* keel_island_get_manager(const keel_island_t* island) {
+    return island ? island->chunk_mgr : NULL;
+}
 KEEL_WASM_ABI void* keel_island_get_root(const keel_island_t* island) { return island ? island->root : NULL; }
 
 KEEL_WASM_ABI void keel_island_set_root(keel_island_t* island, void* root) {
@@ -177,24 +181,36 @@ KEEL_WASM_ABI void keel_island_set_root(keel_island_t* island, void* root) {
     island->root = root;
 }
 
-KEEL_WASM_ABI keel_island_t* keel_island_freeze(keel_island_t* island) {
-    if (!island_require_mut(island) || !keel_mem_island_require_unpinned(island->pin_depth)) return NULL;
+static void island_set_backing_frozen(keel_island_t* island, bool frozen) {
 #if defined(KEEL_WASM_LEAN_MEM)
-    keel_mem_arena_freeze(island->chunk_mgr);
-    island->mode = KEEL_ISLAND_FROZEN_RO;
-    island->island_refs = 1;
+    keel_mem_arena_set_frozen(island->chunk_mgr, frozen);
 #else
     arena_mgr_t* mgr = (arena_mgr_t*)island->chunk_mgr;
     enum arena_state state = keel_mem_admit_arena(&mgr->lease);
-    mgr->island_flags = KEEL_CHUNK_FROZEN;
-    island->mode = KEEL_ISLAND_FROZEN_RO;
-    keel_rt_atomic_store(&island->island_refs, 1, memory_order_relaxed);
+    mgr->island_flags = frozen ? KEEL_CHUNK_FROZEN : 0;
     keel_mem_leave_arena(&mgr->lease, state);
 #endif
+}
+
+KEEL_WASM_ABI keel_island_t* keel_island_freeze(keel_island_t* island) {
+    if (!island_require_mut(island) || !keel_mem_island_require_unpinned(island->pin_depth)) return NULL;
+    island_set_backing_frozen(island, true);
+    keel_rt_atomic_store(&island->island_refs, 1, memory_order_release);
+    keel_rt_atomic_store(&island->mode, KEEL_ISLAND_FROZEN_RO, memory_order_release);
 #if !defined(KEEL_WASM_MINIMAL)
     keel_perf_count(KEEL_PERF_island_freezes, 1);
 #endif
     return island;
+}
+
+KEEL_WASM_ABI bool keel_island_try_thaw(keel_island_t* island) {
+    if (!keel_island_is_frozen(island)) return false;
+    uint64_t refs = 1;
+    if (!keel_rt_atomic_cas(&island->island_refs, &refs, 0,
+                           memory_order_acq_rel, memory_order_acquire)) return false;
+    island_set_backing_frozen(island, false);
+    keel_rt_atomic_store(&island->mode, KEEL_ISLAND_LOCAL_MUT, memory_order_release);
+    return true;
 }
 
 KEEL_WASM_ABI keel_island_t* keel_island_retain_frozen(keel_island_t* island) {

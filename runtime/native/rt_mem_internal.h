@@ -69,7 +69,7 @@ static inline bool keel_mem_arena_contains(const keel_chunk_hdr_t* hdr, const vo
 
 #if defined(KEEL_WASM_LEAN_MEM)
 bool keel_mem_arena_owns(const keel_chunk_mgr_t* mgr, const void* ptr);
-void keel_mem_arena_freeze(keel_chunk_mgr_t* mgr);
+void keel_mem_arena_set_frozen(keel_chunk_mgr_t* mgr, bool frozen);
 void keel_mem_arena_adopt(keel_chunk_mgr_t* dst, keel_chunk_mgr_t* src);
 #else
 enum chunk_state { CHUNK_LEASED, CHUNK_CACHED, CHUNK_FROZEN, CHUNK_FROZEN_RETURNED };

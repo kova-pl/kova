@@ -141,7 +141,13 @@ typedef enum {
 } keel_island_mode_t;
 
 typedef struct keel_island {
-    keel_island_mode_t mode;
+#if defined(__wasm__) && !defined(__wasm_atomics__)
+    uint32_t mode;
+#elif defined(__cplusplus)
+    std::atomic<uint32_t> mode;
+#else
+    _Atomic uint32_t mode;
+#endif
     uint64_t mgr_id;
     keel_chunk_mgr_t* chunk_mgr;
     uint64_t pinned_fiber;
@@ -173,7 +179,10 @@ void* keel_island_get_root(const keel_island_t* island);
 bool keel_island_is_pinned(const keel_island_t* island);
 bool keel_island_is_frozen(const keel_island_t* island);
 uint64_t keel_island_mgr_id(const keel_island_t* island);
+keel_chunk_mgr_t* keel_island_get_manager(const keel_island_t* island);
 keel_island_t* keel_island_freeze(keel_island_t* island);
+/* Claims the sole frozen reference. On failure the caller still owns it. */
+bool keel_island_try_thaw(keel_island_t* island);
 /* Both return the root of the input island. Adopt consumes child on success. */
 const void* keel_island_import_frozen(keel_island_t* dst_mut, keel_island_t* src_frozen);
 void* keel_island_adopt(keel_island_t* parent_mut, keel_island_t* child_mut);
