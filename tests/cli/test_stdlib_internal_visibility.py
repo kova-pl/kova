@@ -110,3 +110,26 @@ fn main() -> i64 {{
 }}
 """)
     assert {diagnostic["code"] for diagnostic in kova.diagnostics(source)} == {"E0925"}
+
+
+def test_internal_trait_method_on_generic_impl(kova):
+    kova.source("library.keel", """package library
+pub trait SecretApi {
+    @internal
+    pub fn reveal(self) -> i64
+}
+
+pub struct Wrapper[T] { pub value: T }
+impl[T] SecretApi for Wrapper[T] {
+    pub fn reveal(self) -> i64 { return 42 }
+}
+""")
+    source = kova.source("consumer.keel", """import library.{Wrapper, SecretApi}
+fn main() -> i64 {
+    let wrapped = Wrapper[i64] { value: 7 }
+    return wrapped.reveal()
+}
+""")
+    [diagnostic] = kova.diagnostics(source)
+    assert diagnostic["code"] == "E0925"
+    assert "cannot access internal symbol `library.reveal`" in diagnostic["message"]
