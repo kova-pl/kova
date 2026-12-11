@@ -76,6 +76,44 @@ fn leak(input: {borrowed_type}) -> {result_type} {{ {body} }}
                 assert [d["code"] for d in errors] == ["E0712"], (body, result_type, errors)
 
 
+def test_scalar_parameter_copies(kova):
+    source = kova.source("scalar_parameter_copies.keel", """
+struct Payload { value: i64 }
+struct Copied { value: i64 }
+fn make_payload(value: i64) -> ref Payload { return new Payload { value: value } }
+fn make_copied(value: Copied) -> ref Payload { return make_payload(value.value) }
+fn scalar(input: ref Payload) -> ref Payload { return make_payload(input.value) }
+fn tail(input: ref Payload) -> ref Payload { make_payload(input.value) }
+fn arithmetic(input: ref Payload) -> ref Payload { return make_payload(input.value + 1) }
+fn aggregate(input: ref Payload) -> ref Payload { return make_copied(Copied { value: input.value }) }
+fn nested(input: ref Payload) -> Option[ref Payload] { return Some(make_payload(input.value)) }
+fn indexed(input: []i64) -> ref Payload { return make_payload(input[0]) }
+fn length(input: []i64) -> ref Payload { return make_payload(input.len) }
+fn make_slice(value: i64) -> []i64 { return [value] }
+fn slice(input: ref Payload) -> []i64 { return make_slice(input.value) }
+fn main() -> i64 {
+    let input = new Payload { value: 42 }
+    assert_eq(scalar(input).value, 42)
+    assert_eq(tail(input).value, 42)
+    assert_eq(arithmetic(input).value, 43)
+    assert_eq(aggregate(input).value, 42)
+    return 0
+}
+""")
+    kova.run("check", source)
+    kova.run("run", "--sanitize=mem", source)
+    # A scalar argument must not hide a separate pointer-bearing argument.
+    for expression in ("input.item", "retain(input.item, input.value)"):
+        source = kova.source("retained_parameter_projection.keel", f"""
+struct Child {{ value: i64 }}
+struct Payload {{ item: ref Child, value: i64 }}
+fn retain(item: ref Child, value: i64) -> ref Child {{ return new Child {{ value: value }} }}
+fn leak(input: ref Payload) -> ref Child {{ return {expression} }}
+""")
+        errors = kova.diagnostics(source)
+        assert [d["code"] for d in errors] == ["E0712"], (expression, errors)
+
+
 def test_capsule_moves(kova):
     prefix = "import std.bytes.verified_frame.{ExternalBufferCapsule}\n"
     lost = kova.source("lost_capsule.keel", prefix + """
@@ -105,6 +143,7 @@ if __name__ == "__main__":
         compiler = Compiler(Path(sys.argv[1]).resolve(), Path(directory))
         test_d3_repairs(compiler)
         test_aggregate_parameter_returns(compiler)
+        test_scalar_parameter_copies(compiler)
         test_rule_cards(compiler)
         test_capsule_moves(compiler)
     print("C8 D3 diagnostic CLI tests passed")
