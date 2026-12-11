@@ -65,3 +65,27 @@ pub fn hidden() -> i64 { return 1 }
     (kova.directory / "library.bmeta").write_bytes(metadata)
     source = kova.source("consumer.keel", "import library.{hidden}\nfn main() -> i64 { return 0 }\n")
     assert {diagnostic["code"] for diagnostic in kova.diagnostics(source)} == {"E0925"}
+
+
+@pytest.mark.parametrize("body", [
+    "return Revealer {}.reveal()",
+    "let erased: dyn SecretApi = Revealer {}\n    return erased.reveal()",
+])
+def test_internal_trait_method_through_dispatch(kova, body):
+    kova.source("library.keel", """package library
+pub trait SecretApi {
+    @internal
+    pub fn reveal(self) -> i64
+}
+
+pub struct Revealer {}
+impl SecretApi for Revealer {
+    pub fn reveal(self) -> i64 { return 42 }
+}
+""")
+    source = kova.source("consumer.keel", f"""import library.{{Revealer, SecretApi}}
+fn main() -> i64 {{
+    {body}
+}}
+""")
+    assert {diagnostic["code"] for diagnostic in kova.diagnostics(source)} == {"E0925"}
