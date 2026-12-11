@@ -3,44 +3,59 @@
 import os
 from pathlib import Path
 
+import pytest
+
 from test_diag_agent_format import Compiler
 
 
-def test_external_buffer_capsule_cannot_be_copied(tmp_path):
+TOKENS = [
+    ("ExternalBufferCapsule", "std.bytes.verified_frame",
+     "ExternalBufferCapsule.import_immutable(1, 64, false) catch { return 1 }"),
+    ("PageLease", "std.bytes.shared_bridge",
+     "PageLease.map_readonly_checked(1, 4096, 4096, false) catch { return 1 }"),
+    ("SuspendFrameCancelLedger", "std.bytes.shared_bridge",
+     "SuspendFrameCancelLedger.new(1, true)"),
+]
+
+
+@pytest.mark.parametrize("type_name,module,constructor", TOKENS, ids=[token[0] for token in TOKENS])
+@pytest.mark.parametrize("mode,code", [("copy", "E0713"), ("lost", "E0709"), ("moved", "E0208")])
+def test_authorization_token_ownership(tmp_path, type_name, module, constructor, mode, code):
     kova = Compiler(Path(os.environ["KOVA_BIN"]).resolve(), tmp_path)
-    source = kova.source("consumer.keel", """import std.bytes.verified_frame.{ExternalBufferCapsule}
-
-fn main() -> i64 {
-    let capsule = ExternalBufferCapsule.import_immutable(1, 64, false) catch { return 1 }
-    let duplicate = capsule
-    let first = capsule.release_once() catch { return 2 }
-    let second = duplicate.release_once() catch { return 3 }
-    return if first && second { 0 } else { 4 }
-}
-""")
+    if mode == "copy":
+        body = ["    let duplicate = token", "    token.destroy()", "    duplicate.destroy()"]
+        line, column, expression = 5, 21, "token"
+    elif mode == "lost":
+        body = []
+        line, column, expression = 5, 5, "return"
+    else:
+        consume = {
+            "ExternalBufferCapsule": ["    let released = token.release_once() catch { return 1 }"],
+            "PageLease": [
+                "    let (move successor, outcome) = token.finalize_unmap_once()",
+                "    successor.destroy()",
+                "    let _ = outcome catch { false }",
+            ],
+            "SuspendFrameCancelLedger": ["    token.destroy()"],
+        }
+        body = consume[type_name] + ["    token.destroy()"]
+        line, column, expression = 4 + len(body), 5, "token"
+    text = "\n".join([
+        f"import {module}.{{{type_name}}}", "", "fn main() -> i64 {",
+        f"    let token = {constructor}", *body, "    return 0", "}", "",
+    ])
+    source = kova.source("consumer.keel", text)
     diagnostics = kova.diagnostics(source)
-    assert any(d["code"] == "E0713" and "implicit copy" in d["message"] for d in diagnostics)
-
-
-def test_page_lease_cannot_be_copied(tmp_path):
-    kova = Compiler(Path(os.environ["KOVA_BIN"]).resolve(), tmp_path)
-    source = kova.source("consumer.keel", """import std.bytes.shared_bridge.{PageLease}
-
-fn main() -> i64 {
-    let lease = PageLease.map_readonly_checked(1, 4096, 4096, false) catch { return 1 }
-    let ended = lease.mark_external_access_ended()
-    let duplicate = ended
-    let (move first, first_result) = ended.finalize_unmap_once()
-    first.destroy()
-    let (move second, second_result) = duplicate.finalize_unmap_once()
-    second.destroy()
-    let unmapped_first = first_result catch { return 2 }
-    let unmapped_second = second_result catch { return 3 }
-    return if unmapped_first && unmapped_second { 0 } else { 4 }
-}
-""")
-    diagnostics = kova.diagnostics(source)
-    assert any(d["code"] == "E0713" and "implicit copy" in d["message"] for d in diagnostics)
+    # A single diagnostic rules out accidental syntax/type failures masking the
+    # ownership failure. Check the exact offending token and its complete span.
+    assert len(diagnostics) == 1, diagnostics
+    diagnostic = diagnostics[0]
+    assert diagnostic["code"] == code, diagnostic
+    assert "`token`" in diagnostic["message"], diagnostic
+    assert Path(diagnostic["file"]).name == source, diagnostic
+    assert (diagnostic["line"], diagnostic["col"]) == (line, column), diagnostic
+    assert (diagnostic["end_line"], diagnostic["end_col"]) == (line, column + len(expression)), diagnostic
+    assert text.splitlines()[line - 1][column - 1:column - 1 + len(expression)] == expression
 
 
 def test_optimized_front_removals(tmp_path):
