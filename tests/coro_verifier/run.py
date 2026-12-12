@@ -86,9 +86,10 @@ def cached_callee(compiler, work, env, opt, scalar_view):
     (project / "src" / "leaf").mkdir(parents=True)
     (project / "mod.kova").write_text('Mod { name: "borrow_cache", }\n', encoding="utf-8")
     if scalar_view:
-        main = ("struct Window { value: i64 }\n@io\nfn main() -> i64 {\n"
-                "    let scalar = 41\n    let view = bind[Window](value: scalar)\n"
-                "    step()\n    return view.value\n}\n")
+        main = ("import std.mem.{ArenaMgr}\nstruct Window { value: i64 }\n@io\nfn main() -> i64 {\n"
+                "    let arena = ArenaMgr.create(4096)\n    defer arena.destroy()\n"
+                "    with (mem: arena) {\n        let view = new Window { value: 41 }\n"
+                "        step()\n        return view.value\n    }\n}\n")
     else:
         main = ("@io\nfn main() -> i64 {\n    let data: [2]i64 = [41, 42]\n"
                 "    let view = data[0..2]\n    step()\n    return view[0]\n}\n")
@@ -122,7 +123,9 @@ def public(compiler, work, opt):
     source = FIXTURES / "coro_dual_entry.kova"
     run(compiler, "build", source, *flags, "--verify-llvm", "-o", exe, env=env)
     assert run(exe).stdout.splitlines() == ["cleanup", "cleanup"]
-    ir = run(compiler, "check", source, *flags, "--verify-llvm", "--emit-llvm", env=env).stdout
+    # Verify both emitted entry points before optimization may inline them.
+    ir = run(compiler, "check", source, "-O0", "--coro-mode=stackless",
+             "--verify-llvm", "--emit-llvm", env=env).stdout
     assert re.search(r"^define .* @keel_fn_shared\(", ir, re.M), "missing native shared entry"
     assert re.search(r"^define .* @keel_fn_shared\.sl\(", ir, re.M), "missing resumable shared entry"
     assert "@keel_fn_leaf.sl" not in ir, "NoSuspend leaf acquired a coroutine entry"
