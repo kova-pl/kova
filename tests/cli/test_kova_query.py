@@ -207,32 +207,32 @@ class KovaQueryTests(unittest.TestCase):
         second = self.run_query("thread", "--json")
         self.assertEqual(first.stdout, second.stdout)
         envelope = json.loads(first.stdout)
-        self.assertEqual(set(envelope), {"schema_version", "version", "query", "layer", "results"})
-        self.assertEqual(envelope["schema_version"], 1)
+        self.assertEqual(set(envelope), {"schema_version", "version", "fingerprint", "query", "layer", "results", "suggestions"})
+        self.assertEqual(envelope["schema_version"], 2)
+        self.assertEqual(envelope["fingerprint"], json.loads(find_file(INDEX_NAME).read_bytes())["fingerprint"])
+        self.assertEqual(envelope["suggestions"], [])
         self.assertEqual(envelope["version"], json.loads(find_file(INDEX_NAME).read_bytes())["version"])
         row, = envelope["results"]
-        self.assertEqual(set(row), {"symbol", "kind", "module", "card"})
+        self.assertEqual(set(row), {"symbol", "kind", "module", "scope", "file", "line", "card"})
         card = row["card"]
-        self.assertEqual(set(card), {"import", "constructor", "cleanup", "members", "example"})
+        self.assertEqual(set(card), {"import", "constructor", "cleanup", "members", "example", "fields", "total_members"})
         rendered = self.run_query("thread").stdout.decode().splitlines()
         self.assertEqual(rendered, [card["import"], card["constructor"], card["cleanup"],
-                                    *card["members"], card["example"]])
+                                    *card["members"], *card["fields"], card["example"]])
         self.assertTrue(card["constructor"].startswith("TaskMgr.new("))
         self.assertIn(".destroy()", card["cleanup"])
         self.assertIn("using let", card["cleanup"])
         self.assertIn("spawn(", card["members"][0])
-        member = self.query_json("std.task.TaskMgr.join")["results"][0]["card"]
-        self.assertTrue(member["members"][0].startswith("join("))
-        enum = self.query_json("std.sync.SyncErr.Closed")["results"][0]
-        self.assertEqual(enum["kind"], "enum")
-        self.assertEqual(enum["card"]["members"][0], "Closed")
-        self.assertIsNone(enum["card"]["constructor"])
+        member = self.query_json("std.task.TaskMgr.join")["results"][0]
+        self.assertTrue(member["signature"].startswith("join("))
+        variant = self.query_json("std.sync.SyncErr.Closed")["results"][0]
+        self.assertEqual((variant["kind"], variant["signature"]), ("variant", "Closed"))
 
     def test_layer_routing_usage_and_misses(self):
         for name in ("std.collections.Vec.push", "std.collections.vec.Vec.push"):
             row, = self.query_json(name)["results"]
-            self.assertEqual(row["symbol"], "std.collections.Vec")
-            self.assertTrue(row["card"]["members"][0].startswith("push("))
+            self.assertEqual(row["symbol"], "std.collections.Vec.push")
+            self.assertEqual(row["signature"], "push(self, value: T) -> void")
         l0 = self.query_json("offload")
         l1 = self.query_json("offload", "--layer=all")
         self.assertEqual(l0, self.query_json("offload", "--layer=l0"))
@@ -243,7 +243,7 @@ class KovaQueryTests(unittest.TestCase):
         for hidden in ("__spawn_entry", "keel_tcp_listen_loopback", "std.internal", "γ\tweird"):
             self.assertEqual(self.query_json(hidden)["results"], [])
         self.assertIn(b"kova query", self.run_query("--help").stdout)
-        for args in [(), ("",), ("vec", "extra"), ("vec", "--layer=l1"), ("vec", "--json", "--json")]:
+        for args in [(), ("",), ("--module",), ("vec", "--layer=l1"), ("vec", "--json", "--json")]:
             self.run_query(*args, status=2)
 
     def test_packaged_index_needs_no_std_tree_or_external_tools(self):
@@ -274,10 +274,9 @@ class KovaQueryTests(unittest.TestCase):
             damaged[payload + offset] = ord("!")
             index.write_bytes(damaged)
             error = self.run_query("Arc", "--json", status=1, cwd=root, binary=binary, env=env)
-            self.assertIn(b"invalid offline index record", error.stderr)
-            self.assertEqual(error.stdout, b"")
+            self.assertIn("invalid offline index record", json.loads(error.stdout)["error"])
             index.write_bytes(original)
-            index.write_bytes(index.read_bytes().replace(b'"schema_version":1', b'"schema_version":0', 1))
+            index.write_bytes(index.read_bytes().replace(b'"schema_version":2', b'"schema_version":0', 1))
             error = self.run_query("Arc", status=1, cwd=root, binary=binary, env=env)
             self.assertIn(b"missing or incompatible", error.stderr)
 
@@ -310,8 +309,6 @@ import driver_query
 import host_platform.{{driver_tool_read}}
 import runtime_abi
 
-fn benchmark_output(text: String) -> bool {{ return text != "" }}
-
 fn main() -> i64 {{
     let mut case = 0
     while case < 3 {{
@@ -321,9 +318,11 @@ fn main() -> i64 {{
             let before = unsafe {{ keel_monotonic_now_ns() }}
             let data = driver_tool_read("{INDEX_NAME}") catch {{ return 1 }}
             let index = query_open(data, "{version}") ?? {{ return 2 }}
-            let (layer, offsets) = query_results(index, key, key == "offload")
-            if (key == "not-a-match") != (offsets == "") {{ return 3 }}
-            if query_write(index, key, layer, offsets, true, benchmark_output, benchmark_output) != 0 {{ return 4 }}
+            let options = QueryOptions {{ json: true, batch: false, full: false, limit: 0,
+                layer: if key == "offload" {{ "all" }} else {{ "" }} }}
+            let input = QueryInput {{ text: key, selector: "" }}
+            let response = query_answer(index, input, options) ?? {{ return 3 }}
+            if response == "" {{ return 4 }}
             let elapsed = unsafe {{ keel_monotonic_now_ns() }} - before
             println("lookup-ns=" + i64_text(elapsed))
             iteration += 1
