@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import unittest
@@ -170,6 +171,57 @@ int main(void) {
         self.run_command(self.compiler, "build", source, "--emit-obj", "--export-only", "-o", obj)
         self.run_command(clang, "-pthread", driver, obj, ROOT / "build/libkeel_rt.a", "-o", executable)
         self.run_command(executable)
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX thread exit and signal status")
+    def test_tls_teardown_cap_aborts_only_for_fresh_cells(self):
+        clang = os.environ.get("KOVA_TEST_CLANG") or self.tool("clang")
+        driver = self.source(r"""
+#include "kova_pal_tls.h"
+#include <pthread.h>
+#include <stdbool.h>
+#include <stddef.h>
+
+enum { TEARDOWN_LIMIT = 32 };
+static int cells[TEARDOWN_LIMIT + 2];
+static int destroyed;
+static bool overflow;
+
+static void destroy(void *cell) {
+    ptrdiff_t index = (int *)cell - cells;
+    ++destroyed;
+    if (index < TEARDOWN_LIMIT) {
+        keel_tls_register(&cells[index + 1], destroy);
+    } else if (index == TEARDOWN_LIMIT) {
+        keel_tls_register(&cells[0], destroy);
+        keel_tls_register(cell, destroy);
+        if (overflow) keel_tls_register(&cells[index + 1], destroy);
+    }
+}
+
+static void *worker(void *arg) {
+    (void)arg;
+    keel_tls_register(&cells[0], destroy);
+    return NULL;
+}
+
+int main(int argc, char **argv) {
+    (void)argv;
+    overflow = argc > 1;
+    if (overflow) {
+        /* Use process teardown to observe the SIGABRT exit status. */
+        keel_tls_register(&cells[0], destroy);
+        return 0;
+    }
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, worker, NULL) || pthread_join(thread, NULL)) return 1;
+    return destroyed != TEARDOWN_LIMIT + 1;
+}
+""", "teardown.c")
+        native = ROOT / "runtime/native"
+        executable = self.work / "teardown"
+        self.run_command(clang, "-pthread", "-I", native, driver, native / "kova_pal_tls.c", "-o", executable)
+        self.run_command(executable)
+        self.run_command(executable, "overflow", status=-signal.SIGABRT)
 
     @unittest.skipUnless(os.name == "nt", "requires Windows fibers")
     def test_fiber_deletion_does_not_drain_thread_destructors(self):

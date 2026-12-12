@@ -83,7 +83,7 @@ void keel_tls_register(void *cell, void (*destroy)(void *)) {
     for (tls_chunk *chunk = table.chunk; chunk; chunk = chunk->prev)
         for (unsigned i = 0; i < chunk->count; ++i)
             if (chunk->slots[i].cell == cell) return;
-    if (table.budget == 1) return;
+    if (table.budget == 1) abort();
     if (table.budget > 1) --table.budget;
     if (!table.chunk) {
         tls_arm(); table.chunk = &table.inline_chunk;
