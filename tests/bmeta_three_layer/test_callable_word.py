@@ -10,6 +10,26 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class CallableWord(unittest.TestCase):
+    def test_call_returned_from_local_arena(self):
+        program = """import std.mem
+fn identity(cb: CALLBACK) -> CALLBACK { return cb }
+fn probe(cb: CALLBACK) -> CALLBACK {
+    let arena = ArenaMgr.create(4096)
+    defer arena.destroy()
+    with (mem: arena) { return identity(cb) }
+}
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory, "escape.kova")
+            for abi in ('extern "C" ', ''):
+                with self.subTest(abi=abi):
+                    source.write_text(program.replace("CALLBACK", abi + "fn() -> i64"))
+                    result = subprocess.run([os.environ.get("KOVA_BIN", ROOT / "build/kova"), "check", source],
+                                            capture_output=True, text=True, timeout=240)
+                    self.assertEqual(result.returncode, 0 if abi else 1, result.stderr)
+                    if not abi:
+                        self.assertIn("E0707", result.stderr)
+
     def test_effects_c_and_scoped_mut_are_independent(self):
         fragments = []
         for module, names in {
