@@ -190,6 +190,17 @@ fn main() -> i64 {
   build(compiler, source, output, work, [`--target=${browserTarget}`])
   const {instance} = await WebAssembly.instantiate(await readFile(output))
   assert.equal(instance.exports.keel_fn_main(), 42n)
+  if (stage1) {
+    const layeredOutput = join(work, "island-layered")
+    build(compiler, source, layeredOutput, work, [`--target=${browserTarget}`, "--wasm-chunks=layered"])
+    const bundle = await readBundle(layeredOutput)
+    assert.ok(bundle.map.preload[bundle.map.entry].includes(logicalId(bundle, "keel_rt_gc")))
+    const {createLoader} = await import(pathToFileURL(join(layeredOutput, "keel-loader.mjs")).href)
+    const loader = await createLoader(bundle.map, {
+      fetch: name => Promise.resolve(new Response(bundle.files[name], {headers: {"Content-Type": "application/wasm"}})),
+    })
+    assert.equal(await loader.run(), 42n)
+  }
 }
 
 async function wasip2Stdout(compiler, work) {
@@ -358,6 +369,7 @@ async function layered(compiler, work, t) {
   const firstLog = build(compiler, app, out, work, args, env)
   assert.match(firstLog, /\[wasm-cache\] miss std\.json/)
   const before = await readBundle(out)
+  assert.ok(!Object.keys(before.map.imports).some(id => id.startsWith("keel:keel_rt_gc@")))
 
   const coreBytes = before.modules[logicalId(before, "keel_rt_core")].bytes
   const stdBytes = before.modules[logicalId(before, "std_core")].bytes
