@@ -36,7 +36,6 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from backend_probe import PROBE_IMPORTS, build_probe
-from compiler_sidecar import stage_shared_bridge
 
 
 BLOCKERS = (
@@ -204,15 +203,9 @@ class DebugDecodeMigrationTests(unittest.TestCase):
             env = {k: v for k, v in os.environ.items() if k != "KEEL_CRASH_OUT"}
             env["KEEL_BACKEND_RSP"] = str(cls.backend_rsp)
             work = Path(cls.suite.name)
-            # The compiler trusts internal annotations in its own distribution.
-            # Keep the executable and the source tree built by build_probe together.
-            staged = work / "source" / "bin" / cls.compiler.name
-            staged.parent.mkdir(parents=True)
-            shutil.copy2(cls.compiler, staged)
-            stage_shared_bridge(cls.compiler, staged)
             # An optimized probe uses the compact runtime, so setting
             # KEEL_CRASH_OUT for the link only affects the executable it builds.
-            cls.probe = build_probe(staged, work, PROBE, env=env, opt=2)
+            cls.probe = build_probe(cls.compiler, work, PROBE, env=env, opt=2)
 
     @classmethod
     def tearDownClass(cls):

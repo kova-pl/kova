@@ -188,6 +188,8 @@ def check_import(compiler, consumer, distribution, package, symbol, env, *, rese
 
 
 def main():
+    from migrated_l3.compiler_sidecar import stage_distribution_compiler
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("kova", type=Path, help="Stage-1 compiler executable")
     parser.add_argument("--jobs", type=int, default=1, help="concurrent cold imports")
@@ -215,6 +217,7 @@ def main():
         # must never depend on an ambient checkout or optional x packages.
         for tree in ("std", "core", "runtime"):
             shutil.copytree(ROOT / tree, distribution / tree)
+        staged_compiler = stage_distribution_compiler(compiler, distribution)
         consumer = distribution / "consumer"
         consumer.mkdir()
         env = {
@@ -237,7 +240,7 @@ def main():
             # Keep the reserved contracts in the inventory and check that the
             # staged compiler enforces the same boundary as the checkout.
             reserved = package == "std.contracts" or package.startswith("std.contracts.")
-            failure = check_import(compiler, workspace, distribution, package, symbol, env, reserved=reserved)
+            failure = check_import(staged_compiler, workspace, distribution, package, symbol, env, reserved=reserved)
             if failure is not None:
                 return f"FAIL {package}.{{{symbol}}} {failure}", 0, 0
             if reserved:

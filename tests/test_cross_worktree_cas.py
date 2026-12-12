@@ -58,12 +58,11 @@ def write_project(root):
 
 def checkout_env(work, compiler, checkout, shared):
     suffix = checkout.name.removeprefix("wt-")
-    standard = work / f"std-{suffix}"
+    toolchain = work / f"toolchain-{suffix}"
+    standard = toolchain / "std"
     shutil.copytree(REPO / "std", standard)
     write(standard / "cas_fixture/cas_fixture.kova",
           "package std.cas_fixture\npub fn standard_value() -> i64 { return 1 }\n")
-    toolchain = work / f"toolchain-{suffix}"
-    (toolchain / "std").mkdir(parents=True)
     write(toolchain / "x/cas_fixture/cas_fixture.kova",
           "package x.cas_fixture\npub fn extension_value() -> i64 { return 2 }\n")
     binary = toolchain / "bin" / compiler.name

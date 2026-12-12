@@ -688,14 +688,18 @@ async function incompleteModularRuntime(compiler, work) {
     .find(dir => existsSync(join(dir, "libkeel_rt_math_wasm32_pic.a")))
   assert.ok(runtimeDir, "the source toolchain has a PIC math archive to omit")
   const isolated = join(work, "incomplete-runtime")
-  await mkdir(isolated)
-  const executable = join(isolated, basename(compiler))
+  const bin = join(isolated, "bin")
+  await mkdir(bin, {recursive: true})
+  const checkout = fileURLToPath(new URL("../../", import.meta.url))
+  for (const tree of ["std", "core", "runtime"])
+    await cp(join(checkout, tree), join(isolated, tree), {recursive: true})
+  const executable = join(bin, basename(compiler))
   await cp(compiler, executable, {dereference: true})
-  for (const name of archives) await cp(join(runtimeDir, name), join(isolated, name))
+  for (const name of archives) await cp(join(runtimeDir, name), join(bin, name))
   for (const dir of new Set([compilerDir, runtimeDir])) {
     for (const name of await readdir(dir)) {
       if (/^(?:lib)?keel_llvm_bridge\.(?:dll|dylib|so(?:\..+)?)$/.test(name))
-        await cp(join(dir, name), join(isolated, name), {dereference: true})
+        await cp(join(dir, name), join(bin, name), {dereference: true})
     }
   }
 
@@ -710,7 +714,8 @@ fn main() -> i64 {
 `)
   const output = join(work, "compat-output")
   build(executable, input, output, work, [`--target=${browserTarget}`, "--wasm-chunks=layered"], {
-    KEEL_SOURCE_ROOT: fileURLToPath(new URL("../../", import.meta.url)),
+    KEEL_SOURCE_ROOT: isolated, KEEL_INSTALLED_ROOT: isolated,
+    KEEL_STD_DIR: join(isolated, "std"), KOVA_STD_DIR: join(isolated, "std"),
     KEEL_BACKEND_RSP: "", KEEL_RT_LIB: "", KEEL_WASM_RUNTIME_DIR: "",
   })
   const bundle = await readBundle(output)

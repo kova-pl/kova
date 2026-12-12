@@ -21,10 +21,10 @@ import shutil
 import tempfile
 import unittest
 
+from compiler_sidecar import stage_distribution_compiler
 
 ROOT = Path(__file__).resolve().parents[2]
 STAGE1 = ROOT / "compiler"
-STD = ROOT / "std"
 # The acceptance preset writes build/macos-arm64-release/kova beside the
 # runtime archives.  Honor KOVA and other preset directories when present.
 DEFAULT_COMPILER = next(
@@ -191,7 +191,6 @@ class AgentStreamTests(unittest.TestCase):
             KEEL_CACHE_DIR=str(cls.work / "cache"),
             KEEL_GLOBAL_CACHE_DIR=str(cls.work / "global-cache"),
             KEEL_FRONTEND_CACHE="0",
-            KEEL_STD_DIR=str(STD),
             TMPDIR=str(cls.work),
             TMP=str(cls.work),
             TEMP=str(cls.work),
@@ -200,6 +199,7 @@ class AgentStreamTests(unittest.TestCase):
         # canonical distribution, as the shared Stage-1 harness does.
         for tree in ("std", "core", "runtime", "x"):
             shutil.copytree(ROOT / tree, cls.work / tree)
+        compiler = stage_distribution_compiler(cls.compiler, cls.work)
         sources = cls.work / "compiler"
         sources.mkdir()
         cls.env.update(KEEL_SOURCE_ROOT=str(cls.work), KEEL_INSTALLED_ROOT=str(cls.work),
@@ -210,7 +210,7 @@ class AgentStreamTests(unittest.TestCase):
         cls.source.write_text(PROBE, encoding="utf-8")
         cls.binary = cls.work / ("probe" + cls.compiler.suffix)
         result = subprocess.run(
-            [cls.compiler, "build", cls.source, "-o", cls.binary],
+            [compiler, "build", cls.source, "-o", cls.binary],
             cwd=cls.work, env=cls.env, capture_output=True, timeout=300,
         )
         if result.returncode:

@@ -21,7 +21,7 @@ import unittest
 from stage_stage1_test_harness import ROOT, main as stage_harness
 
 sys.path.insert(0, str(ROOT / "tests/migrated_l3"))
-from compiler_sidecar import stage_shared_bridge
+from compiler_sidecar import stage_distribution_compiler, stage_shared_bridge
 
 
 def stage(compiler, directory, env):
@@ -38,7 +38,8 @@ def stage(compiler, directory, env):
               "KOVA_STD_DIR": str(sources / "std"), "KEEL_CGU_CACHE": "0"}
     staged.update(dict.fromkeys(("KOVA_CACHE_DIR", "KEEL_CACHE_DIR", "KEEL_GLOBAL_CACHE_DIR"),
                                 str(directory / "compiler-cache")))
-    subprocess.run([compiler, "build", sources / "compiler" / fixture.name, "--self-link",
+    executable = stage_distribution_compiler(compiler, sources)
+    subprocess.run([executable, "build", sources / "compiler" / fixture.name, "--self-link",
                     "--opt=0", "-o", harness], env=staged, check=True, timeout=480)
     stage_shared_bridge(compiler, harness)
     return harness

@@ -10,7 +10,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-from migrated_l3.compiler_sidecar import stage_shared_bridge
+from migrated_l3.compiler_sidecar import stage_distribution_compiler, stage_shared_bridge
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -42,6 +42,7 @@ def compiler_fixture(compiler, build, work, name):
     shutil.copytree(ROOT / "compiler", stage1)
     for tree in ("std", "runtime", "x", "core"):
         shutil.copytree(ROOT / tree, work / tree)
+    compiler = stage_distribution_compiler(compiler, work)
     source = FIXTURES / name
     entry = stage1 / name
     shutil.copyfile(source, entry)
