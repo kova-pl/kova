@@ -21,7 +21,7 @@ defer fs.destroy()
 `MemFs.read_only(issuer)` creates a read-only root, and
 `MemFs.with_capabilities(issuer, caps)` creates a root with explicit
 capabilities. The issuer is available through `fs.issuer()`. Construction
-reports allocation failures as `FsError` and returns `LimitExceeded` when
+reports allocation failures as `FsErr` and returns `LimitExceeded` when
 the handle generation range is exhausted.
 
 ## Determinism
@@ -38,19 +38,19 @@ the handle generation range is exhausted.
 
 Paths are capability-relative and must use `PathStyle.Posix`. The backend
 rejects empty paths, embedded NUL bytes, absolute paths, Windows-style paths,
-and every parent (`..`) component with `FsError.InvalidPath` or
-`FsError.PathEscape`. Lookups walk each normalized component, so a file cannot
+and every parent (`..`) component with `FsErr.InvalidPath` or
+`FsErr.PathEscape`. Lookups walk each normalized component, so a file cannot
 be used as an intermediate directory.
 
 The root cannot be renamed or removed. Renaming a directory to a path inside
-itself returns `FsError.InvalidPath`.
+itself returns `FsErr.InvalidPath`.
 
 ## Handles and I/O
 
 `File` and `Dir` are opaque tokens whose validity and access rights are owned
 by the issuing `MemFs`. A closed handle remains closed across repeated
 `close_file` or `close_dir` calls, and operations on it return
-`FsError.Closed`.
+`FsErr.Closed`.
 
 Open files reference stable entry slots. Removing or renaming a path does not
 invalidate another open handle; removed data stays readable and writable
@@ -75,11 +75,11 @@ after the last operation to consume the root and release that storage.
 
 ```keel
 import std.bytes.{ByteBuffer}
-import std.fs.capability.{Fs, FsError, OpenOptions}
+import std.fs.capability.{Fs, FsErr, OpenOptions}
 import std.fs.mem.{MemFs}
 import std.path.components.{PathView}
 
-fn write_config() -> Result[void, FsError] {
+fn write_config() -> Result[void, FsErr] {
     let mut fs = try MemFs.new(1)
     defer fs.destroy()
     try fs.create_dir(PathView.posix("config"))
@@ -90,7 +90,7 @@ fn write_config() -> Result[void, FsError] {
     defer fs.close_file(file) catch |_| {}
     let data = match ByteBuffer.from_str("mode = \"safe\"\n") {
         Ok(move value) => value,
-        Err(_) => { return Err(FsError.Io) },
+        Err(_) => { return Err(FsErr.Io) },
     }
     defer data.destroy()
     let _ = try fs.write_at(file, 0, data.as_slice())

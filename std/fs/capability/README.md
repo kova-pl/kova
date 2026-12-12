@@ -36,7 +36,7 @@ resolve links or establish confinement.
 - file and directory sync, handle close, and capability discovery
 
 `ReadDir.next` yields at most the snapshot bound supplied to `read_dir`.
-Backends return `FsError.LimitExceeded` instead of silently truncating an
+Backends return `FsErr.LimitExceeded` instead of silently truncating an
 oversized directory. `ReadDirBuilder.finish` transfers the snapshot to a
 move-only `ReadDir`. `ReadDir.close` releases the entries and is idempotent.
 Call `ReadDir.destroy` to consume the iterator, whether it is open or closed.
@@ -54,12 +54,12 @@ advertised. `supports(FsOperation.Open)` reports only whether some open mode is
 available. Callers that have already selected `OpenOptions` must use
 `supports_open(options)` to admit the requested read/write/create mode. Other
 operations use `supports(FsOperation)`. A backend must return
-`FsError.Unsupported` for an operation it does not advertise, and
-`FsError.ReadOnly` for a write attempted through a read-only capability.
+`FsErr.Unsupported` for an operation it does not advertise, and
+`FsErr.ReadOnly` for a write attempted through a read-only capability.
 
 ## Errors
 
-`FsError` distinguishes missing entries, permission failures, read-only
+`FsErr` distinguishes missing entries, permission failures, read-only
 capabilities, lexical escapes, symlink escapes, mount crossings, unsupported
 operations, invalid paths, options, and offsets, invalid handles, type
 mismatches, limits, and closed handles. Escapes, permission failures, and
@@ -73,7 +73,7 @@ import std.bytes.{ByteBuffer}
 import std.fs.capability.{Fs, OpenOptions}
 import std.path.components.{PathView}
 
-fn read_config(fs: dyn Fs) -> Result[ByteBuffer, std.fs.capability.FsError] {
+fn read_config(fs: dyn Fs) -> Result[ByteBuffer, std.fs.capability.FsErr] {
     let file = try fs.open(
         PathView.posix("config/service.toml"),
         OpenOptions.read_only(),
