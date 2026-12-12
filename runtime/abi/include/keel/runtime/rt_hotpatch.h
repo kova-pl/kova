@@ -64,6 +64,11 @@ typedef struct keel_hp_export_sym {
     uint64_t addr;
 } keel_hp_export_sym_t;
 
+typedef struct keel_hp_direct_slot {
+    KEEL_HP_ATOMIC(uintptr_t) entry;
+    KEEL_HP_ATOMIC(uintptr_t) readers;
+} keel_hp_direct_slot_t;
+
 typedef struct keel_hp_slab {
     uint32_t slab_id;
     uint8_t active;
@@ -86,6 +91,8 @@ typedef struct keel_dev_ctx {
     uint32_t next_slab_id;
     uint32_t export_count;
     uint32_t reclaimed_slabs_count;
+    keel_hp_direct_slot_t *direct_slot;
+    uint32_t direct_index;
     keel_hp_export_sym_t exports[KEEL_HP_MAX_EXPORTS];
     keel_hp_slab_t slabs[KEEL_HP_MAX_SLABS];
 } keel_dev_ctx_t;
@@ -97,6 +104,11 @@ int keel_hp_poll_once(keel_dev_ctx_t *ctx, int timeout_ms);
 uint32_t keel_hp_pin_slot_scc(keel_dev_ctx_t *ctx, uint32_t slot_idx);
 int keel_hp_release_slab_scc(keel_dev_ctx_t *ctx, uint32_t slab_id);
 uintptr_t keel_hp_slot_entry(const keel_dev_ctx_t *ctx, uint32_t slot_idx);
+#if defined(__linux__) && defined(__x86_64__)
+void keel_hp_direct_start(keel_hp_direct_slot_t *slot, const char *path, uint32_t index,
+                          const keel_hp_export_sym_t *exports);
+void keel_hp_direct_stop(void);
+#endif
 
 /* Host-side zero-LLVM ELF64 x86_64 single-object UDS relocator & committer.
  * Returns 0 on commit, nonzero on unavailable listener or relocation error. */

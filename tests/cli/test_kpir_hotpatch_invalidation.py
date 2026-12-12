@@ -7,72 +7,91 @@ import platform
 import re
 import shlex
 import shutil
+import sys
 
 from test_direct_x86_64_pir_diff import CompilerTest, ROOT
 
 
-HOTPATCH_DRIVER = r"""
+HOTPATCH_PUBLISHER = r"""
 #include "keel/runtime/rt_hotpatch.h"
+#include <inttypes.h>
 #include <stdio.h>
-#include <stdlib.h>
-#include <sys/wait.h>
-#include <unistd.h>
-
-extern long call_b(long);
-extern _Atomic(uintptr_t) kova_direct_hotpatch_slot;
-
-static int executable_page_is_rx(uintptr_t address) {
-    FILE *maps = fopen("/proc/self/maps", "r");
-    if (!maps) return 0;
-    char line[512], permissions[5];
-    unsigned long begin, end;
-    int result = 0;
-    while (fgets(line, sizeof(line), maps)) {
-        if (sscanf(line, "%lx-%lx %4s", &begin, &end, permissions) == 3 &&
-            begin <= address && address < end) {
-            result = permissions[0] == 'r' && permissions[1] == '-' && permissions[2] == 'x';
-            break;
-        }
-    }
-    fclose(maps);
-    return result;
-}
 
 int main(int argc, char **argv) {
-    static keel_dev_ctx_t ctx;
-    const uint32_t slot = 3;
-    const char *socket = "direct-hotpatch.sock";
-    if (argc != 2 || call_b(7) != 17 || keel_hp_init(&ctx, socket)) return 1;
-
-    /* Execute and poll on the same thread, so slab reclamation is quiescent. */
-    atomic_store(&kova_direct_hotpatch_slot, (uintptr_t)&ctx.fn_slots[slot]);
-    pid_t child = fork();
-    if (child < 0) return 2;
-    if (child == 0) {
-        char error[512] = {0};
-        uint64_t entry = 0, epoch = 0;
-        int rc = keel_rt_hotpatch_object_uds(argv[1], socket, "patch_b$hotpatch_body",
-                                            slot, 0, &entry, &epoch, error, sizeof(error));
-        if (rc) fprintf(stderr, "UDS patch failed (%d) %s\n", rc, error);
-        _exit(rc || !entry || epoch != 1);
-    }
-    int status = 0;
-    for (int i = 0; i < 100; ++i) {
-        keel_hp_poll_once(&ctx, 100);
-        if (waitpid(child, &status, WNOHANG) == child) break;
-        if (i == 99) return 3;
-    }
-    if (!WIFEXITED(status) || WEXITSTATUS(status)) return 4;
-    uintptr_t entry = keel_hp_slot_entry(&ctx, slot);
-    if (atomic_load(&ctx.epoch) != 1 || !entry || !executable_page_is_rx(entry)) return 5;
-    if (call_b(7) != 37) return 6;
-
-    atomic_store(&kova_direct_hotpatch_slot, 0);
-    keel_hp_shutdown(&ctx, socket);
-    if (call_b(7) != 17) return 7;
-    puts("A -> B updated through fn_slots on an RX slab");
-    return 0;
+    if (argc != 2) return 2;
+    char error[512] = {0};
+    uint64_t entry = 0, epoch = 0;
+    int status = keel_rt_hotpatch_object_uds(argv[1], "patch.sock", "patch_b$hotpatch_body",
+                                            3, 0, &entry, &epoch, error, sizeof(error));
+    if (status) fprintf(stderr, "UDS patch failed (%d) %s\n", status, error);
+    else printf("%" PRIx64 " %" PRIu64 "\n", entry, epoch);
+    return status;
 }
+"""
+
+# Cross-link the emitted ELF object with the Linux hotpatch runtime. The
+# compiler's native linker uses the host object format and runtime archive.
+HOTPATCH_CROSS_BOOT = """
+void keel_rt_set_args(int argc, char **argv) { (void)argc; (void)argv; }
+void keel_rt_domain_boot(void) {}
+void keel_rt_domain_shutdown(void) {}
+"""
+
+HOTPATCH_EXERCISE = """
+from pathlib import Path
+import select
+import subprocess
+import time
+
+socket = Path("patch.sock")
+
+def mapping(pid, address):
+    for row in Path(f"/proc/{pid}/maps").read_text().splitlines():
+        bounds, permissions, *_ = row.split()
+        low, high = (int(value, 16) for value in bounds.split("-"))
+        if low <= address < high:
+            return permissions
+    return ""
+
+def publish(path, expected_epoch, pid):
+    entry, epoch = subprocess.check_output(["./publish", path], timeout=15, text=True).split()
+    address = int(entry, 16)
+    assert int(epoch) == expected_epoch, (entry, epoch)
+    assert mapping(pid, address).startswith("r-x"), (path, entry)
+    return address
+
+with subprocess.Popen(["./initial"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as child:
+    def expect(byte):
+        assert select.select([child.stdout], [], [], 15)[0], f"timed out waiting for {byte}"
+        actual = child.stdout.read(1)
+        assert actual == byte, (byte, actual, child.poll())
+
+    def advance():
+        child.stdin.write(b"x")
+
+    try:
+        expect(b"A")
+        assert socket.is_socket()
+        first = publish("patch1.o", 1, child.pid)
+        advance()
+        expect(b"P")  # The first patch is executing and waiting on stdin.
+        second = publish("patch2.o", 2, child.pid)
+        assert second != first
+        assert mapping(child.pid, first).startswith("r-x")
+        advance()
+        expect(b"B")
+        advance()
+        expect(b"C")
+        deadline = time.monotonic() + 5
+        while mapping(child.pid, first):
+            assert time.monotonic() < deadline, "retired slab still mapped after the call returned"
+            time.sleep(0.025)
+        advance()
+        assert child.wait(timeout=10) == 0
+        assert not socket.exists()
+    finally:
+        if child.poll() is None:
+            child.kill()
 """
 
 
@@ -264,44 +283,78 @@ fn main() -> i64 {
         self.assertGreater(build()["cgu_misses"], 0)
         self.command(exe)
 
-    def test_direct_stable_entry_dispatches_through_live_uds_slot(self):
+    def test_direct_executable_dispatches_uds_patches_and_reclaims_retired_slabs(self):
         native = platform.system() == "Linux" and platform.machine().lower() in ("x86_64", "amd64")
         image = os.environ.get("KOVA_HOTPATCH_LINUX_IMAGE")
         if not native and not image:
             self.skipTest("requires Linux x86_64 or KOVA_HOTPATCH_LINUX_IMAGE")
 
         directory = self.directory
-        compiler_env = dict(self.env, KEEL_HOTPATCH_SYMBOL="patch_b", KEEL_FRONTEND_CACHE="0")
+        compiler_env = dict(self.env, KEEL_HOTPATCH_SYMBOL="patch_b", KEEL_HOTPATCH_SLOT="3",
+                            KEEL_FRONTEND_CACHE="0")
         source = directory / "direct_hotpatch.kova"
-        for value, name in ((10, "initial.o"), (30, "patch.o")):
-            source.write_text(f"""@export("patch_b")
-pub fn b(value: i64) -> i64 {{ return value.wrapping_add({value}) }}
+        for index, name in enumerate(("initial" if native else "initial.o", "patch1.o", "patch2.o")):
+            block = "mark(80); let _ = unsafe { getchar() };" if index == 1 else ""
+            source.write_text(f"""\
+extern "C" fn putchar(value: i32) -> i32
+extern "C" fn fflush(stream: i64) -> i32
+extern "C" fn getchar() -> i32
 
-@export("call_b")
-pub fn a(value: i64) -> i64 {{ return b(value) }}
+fn mark(value: i64) {{
+    unsafe {{
+        let _ = putchar(builtin.lossy_to[i32](value))
+        let _ = fflush(0)
+    }}
+}}
+
+@io
+@export("patch_b")
+pub fn b(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64) -> i64 {{
+    {block}
+    let left = a.wrapping_add(b).wrapping_add(c).wrapping_add(d)
+    let right = e.wrapping_add(f).wrapping_add(g).wrapping_add(h)
+    return left.wrapping_add(right).wrapping_add({29 + index})
+}}
+
+fn call_b() -> i64 {{ return b(1, 2, 3, 4, 5, 6, 7, 8) }}
+
+fn main() -> i64 {{
+    mark(call_b())
+    let _ = unsafe {{ getchar() }}
+    mark(call_b())
+    let _ = unsafe {{ getchar() }}
+    mark(call_b())
+    let _ = unsafe {{ getchar() }}
+    return 0
+}}
 """, encoding="utf-8")
+            mode = "--hotpatch-sock=patch.sock" if native and index == 0 else "--emit-obj"
             self.command(
-                self.compiler, "build", source, "--emit-obj", "--backend=direct-strict",
+                self.compiler, "build", source, mode, "--backend=direct-strict",
                 "--target=x86_64-unknown-linux-gnu", "--hotpatch", "-o", directory / name,
                 env=compiler_env,
             )
 
-        (directory / "driver.c").write_text(HOTPATCH_DRIVER, encoding="utf-8")
+        (directory / "publish.c").write_text(HOTPATCH_PUBLISHER, encoding="utf-8")
+        (directory / "exercise.py").write_text(HOTPATCH_EXERCISE, encoding="utf-8")
         runtime = ROOT / "runtime"
         if native:
             cc = shlex.split(os.environ.get("CC", shutil.which("cc") or "cc"))
             self.command(
-                *cc, "-std=c11", "-I", runtime / "abi/include", directory / "driver.c",
-                directory / "initial.o", runtime / "native/rt_hotpatch.c", "-o", directory / "driver",
+                *cc, "-std=c11", "-pthread", "-I", runtime / "abi/include", directory / "publish.c",
+                runtime / "native/rt_hotpatch.c", "-o", directory / "publish",
             )
-            trace = self.command(directory / "driver", "patch.o", read=True)
+            env = dict(self.env)
+            env.pop("KEEL_HOTPATCH_SOCKET", None)
+            self.command(sys.executable, directory / "exercise.py", env=env)
         else:
-            trace = self.command(
+            (directory / "cross_boot.c").write_text(HOTPATCH_CROSS_BOOT, encoding="utf-8")
+            self.command(
                 "docker", "run", "--rm", "--pull=never", "--platform=linux/amd64",
                 "-v", f"{directory}:/work", "-v", f"{runtime}:/runtime:ro", "-w", "/work", image,
                 "sh", "-ec",
-                "cc -std=c11 -I/runtime/abi/include driver.c initial.o "
-                "/runtime/native/rt_hotpatch.c -o driver && ./driver patch.o",
-                read=True,
+                "cc -std=c11 -pthread -I/runtime/abi/include -c /runtime/native/rt_hotpatch.c -o hotpatch.o\n"
+                "cc -pthread initial.o cross_boot.c hotpatch.o -o initial\n"
+                "cc -std=c11 -pthread -I/runtime/abi/include publish.c hotpatch.o -o publish\n"
+                "KEEL_HOTPATCH_SOCKET=patch.sock python3 exercise.py",
             )
-        self.assertIn("A -> B updated through fn_slots on an RX slab", trace)
