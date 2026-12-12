@@ -870,10 +870,9 @@ add_library(keel_rt_sys_objects OBJECT
     runtime/native/rt_stack.c
     runtime/native/rt_sched.c
     runtime/native/rt_io.c
-    runtime/native/rt_net_public.c
+    runtime/native/kova_pal_net.c
     runtime/native/rt_tls_dyn.c
     runtime/native/kova_pal_tls.c
-    runtime/native/rt_http_tls.c
     runtime/native/rt_fs.c
     runtime/native/rt_host_os.c
     runtime/native/rt_hotpatch.c
@@ -1672,6 +1671,12 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
         endif()
     endif()
     if(NOT _keel_runtime_compiler STREQUAL _keel_stage1_exe)
+        if(NOT KEEL_PREBUILT_RUNTIME_DIR)
+            add_library(keel_seed_net_stubs OBJECT runtime/native/kova_pal_net.c)
+            target_compile_definitions(keel_seed_net_stubs PRIVATE KOVA_BOOTSTRAP_NET_STUBS)
+            target_include_directories(keel_seed_net_stubs PRIVATE runtime/abi/include)
+            set(_keel_seed_net_inputs "$<TARGET_OBJECTS:keel_seed_net_stubs>")
+        endif()
         # The portable seed imports the capability ABI before it can emit the Kova core.
         add_library(keel_bootstrap_wait_core STATIC
             $<TARGET_OBJECTS:keel_seed_wait_stubs>
@@ -1679,6 +1684,7 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
             ${_keel_seed_cold_inputs}
             ${_keel_seed_mem_inputs}
             ${_keel_seed_cancel_inputs}
+            ${_keel_seed_net_inputs}
             ${_keel_seed_sched_inputs}
             ${_keel_seed_debug_os_inputs}
             bootstrap/seed_core_compat.c
@@ -2489,7 +2495,8 @@ else()
         if(APPLE AND NOT KOVA_RT_PURE_TYPES AND
            (piece_name STREQUAL "err_task_causal" OR piece_name STREQUAL "sync_c_abi_exports" OR
             piece_name STREQUAL "coro_c_abi_exports" OR piece_name STREQUAL "coro_stackless" OR
-            piece_name STREQUAL "sched_select_abi" OR piece_name STREQUAL "sched_resource_abi"))
+            piece_name STREQUAL "sched_select_abi" OR piece_name STREQUAL "sched_resource_abi" OR
+            piece_name STREQUAL "net_c_abi_exports" OR piece_name STREQUAL "http_c_abi_exports"))
             list(TRANSFORM runtime_target_args REPLACE "-apple-macosx" "-macos-macosx")
         endif()
         set(object "${CMAKE_CURRENT_BINARY_DIR}/kova_rt/${piece_name}${CMAKE_C_OUTPUT_EXTENSION}")
@@ -2781,12 +2788,12 @@ if(KEEL_CACHE_STAGE1_OBJECTS)
     keel_link_stage1("${_keel_stage1_test_exe}" stage1-tests CGU_ARCHIVE LINK_RUNTIME_CORE
         STAGED_SOURCES "${_keel_stage1_test_sources}"
         PREPARE "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage_stage1_test_harness.py"
-            "${_keel_stage1_test_sources}" ${_keel_stage1_test_fixtures}
+            --checkout-imports "${_keel_stage1_test_sources}" ${_keel_stage1_test_fixtures}
         ENV
             "KEEL_KEEP_SELF_LINK_ARCHIVE=1" "KEEL_CGU_COUNT=${KOVA_BOOTSTRAP_CGU_COUNT}" "KEEL_CGU_JOBS=1"
-            "KEEL_INSTALLED_ROOT=${_keel_stage1_test_sources}"
-            "KEEL_STD_DIR=${_keel_stage1_test_sources}/std"
-            "KOVA_STD_DIR=${_keel_stage1_test_sources}/std"
+            "KEEL_INSTALLED_ROOT=${CMAKE_CURRENT_SOURCE_DIR}"
+            "KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+            "KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
         COMPILE "${_keel_public_exe}" build "${_keel_stage1_test_entry}"
             --self-link --opt=0
         DEPENDS ${_keel_self_hosted_compiler_deps} tests/stage_stage1_test_harness.py
@@ -2796,10 +2803,10 @@ keel_depfile_args("${_keel_stage1_test_exe}.d")
 add_custom_command(
     OUTPUT "${_keel_stage1_test_exe}"
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage_stage1_test_harness.py"
-        "${_keel_stage1_test_sources}" ${_keel_stage1_test_fixtures}
+        --checkout-imports "${_keel_stage1_test_sources}" ${_keel_stage1_test_fixtures}
     COMMAND ${_keel_stage1_bootstrap_env} "KEEL_CGU_COUNT=${KOVA_BOOTSTRAP_CGU_COUNT}"
-        "KEEL_INSTALLED_ROOT=${_keel_stage1_test_sources}"
-        "KEEL_STD_DIR=${_keel_stage1_test_sources}/std" "KOVA_STD_DIR=${_keel_stage1_test_sources}/std"
+        "KEEL_INSTALLED_ROOT=${CMAKE_CURRENT_SOURCE_DIR}"
+        "KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std" "KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
         "${_keel_public_exe}" build "${_keel_stage1_test_entry}"
         -o "${_keel_stage1_test_exe}" --self-link --opt=0 ${depfile_arg}
     ${_keel_stage1_test_rewrite}
