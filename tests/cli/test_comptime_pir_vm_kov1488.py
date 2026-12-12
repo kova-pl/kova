@@ -67,11 +67,15 @@ fn main() -> i64 { return VALUE }
         fixture = self.source("skip_descriptor_calls", """\
 @annotation(targets: [.field])
 struct Flag { code: i64 }
-struct Record { @Flag(code: 5) value: i64 }
+struct Record {
+    @Flag(code: 5)
+    value: i64
+}
 comptime fn verify() -> i64 {
     for f in meta.fields(comptime Record) {
         let skipped = Some(true) ?? (f.has_attr("missing"))
-        let evaluated = None ?? (f.has_attr("Flag"))
+        let absent: Option[bool] = None
+        let evaluated = absent ?? (f.has_attr("Flag"))
         let code = Some(7) ?? ((f.attr[Flag]() ?? Flag { code: 0 }).code)
         if skipped && evaluated { return code }
     }
