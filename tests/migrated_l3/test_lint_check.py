@@ -11,7 +11,7 @@ import time
 import unittest
 from unittest import mock
 
-from compiler_sidecar import stage_shared_bridge
+from compiler_sidecar import stage_distribution_compiler
 
 ROOT = Path(__file__).resolve().parents[2]
 COMPILER = None
@@ -243,10 +243,10 @@ class LintCheckMigrationTests(unittest.TestCase):
 
     def test_split_stdlib_import_usage(self):
         """C++ 349-395: relocated compiler and split stdlib import usage."""
-        relocated = self.path('bin') / Path(COMPILER).name
-        relocated.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(COMPILER, relocated)
-        stage_shared_bridge(Path(COMPILER), relocated)
+        distribution = self.path('split-distribution')
+        relocated = stage_distribution_compiler(Path(COMPILER), distribution)
+        for tree in ('std', 'core', 'runtime'):
+            shutil.copytree(ROOT / tree, distribution / tree)
         main = self.write('main.kova', 'package split_lint\n\nimport std.collections.{HashMap}\n\n@io\npub fn main() {\n    let mut counts = HashMap[String, i64].create()\n    let _inserted = counts.insert("a", 1)\n    println("ok")\n}\n')
         result = self.run_lint(main, '--format=json', compiler=relocated)
         self.assertEqual(result.returncode, 0, f'split stdlib lint must succeed: {result.stderr}')
@@ -274,10 +274,7 @@ class LintCheckMigrationTests(unittest.TestCase):
             self.write(f'std/{package}.kova', source)
         project = self.fixture / 'tmp/project'
         project.mkdir(parents=True, exist_ok=True)
-        relocated = self.fixture / 'install/bin' / Path(COMPILER).name
-        relocated.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(COMPILER, relocated)
-        stage_shared_bridge(Path(COMPILER), relocated)
+        relocated = stage_distribution_compiler(Path(COMPILER), self.fixture / 'install')
 
         def verify(environment, executable):
             for package in ('os', 'task'):
@@ -300,12 +297,13 @@ class LintCheckMigrationTests(unittest.TestCase):
         self.write('root_probe.kova', 'package std.root_probe\npub struct ConfiguredLayout { bytes: []u8 }\npub fn value() -> i64 { return 42 }\n', base=configured)
         shutil.copytree(ROOT / 'core', configured_root / 'core')
         shutil.copytree(ROOT / 'runtime', configured_root / 'runtime')
+        configured_compiler = stage_distribution_compiler(Path(COMPILER), configured_root)
         configured_env = self.env(KEEL_STD_DIR=configured, KEEL_INSTALLED_ROOT=configured_root)
-        verify(configured_env, relocated)
+        verify(configured_env, configured_compiler)
         probe = self.write('tmp/project/probe.kova', 'package configured_root_test\nimport std.root_probe\npub fn main() -> i64 { return value() }\n')
-        result = self.run_check(probe, compiler=relocated, cwd=project, env=configured_env)
+        result = self.run_check(probe, compiler=configured_compiler, cwd=project, env=configured_env)
         self.assertEqual(result.returncode, 0, 'explicit std root must resolve and retain layout exemptions: ' + result.stdout + result.stderr)
-        installed_only = self.run_check(probe, '--format=json', compiler=relocated, cwd=project,
+        installed_only = self.run_check(probe, '--format=json', compiler=configured_compiler, cwd=project,
                                         env=self.env(KEEL_STD_DIR=None, KEEL_INSTALLED_ROOT=configured_root))
         self.assertNotEqual(installed_only.returncode, 0)
         self.assertIn('cannot resolve imported module `std.root_probe`', installed_only.stdout)
@@ -329,31 +327,31 @@ class LintCheckMigrationTests(unittest.TestCase):
             std_link = self.fixture / 'install/std'
             if not std_link.exists():
                 os.symlink(ROOT / 'std', std_link, target_is_directory=True)
-            verify(self.env(KEEL_STD_DIR='', KEEL_INSTALLED_ROOT=ROOT), relocated)
+            verify(self.env(KEEL_STD_DIR=std_link, KEEL_INSTALLED_ROOT=None), Path(COMPILER))
             alias = self.fixture / 'std-alias'
             if not alias.exists():
                 os.symlink(configured, alias, target_is_directory=True)
-            verify(self.env(KEEL_STD_DIR='../.././std-alias', KEEL_INSTALLED_ROOT=configured_root), relocated)
+            verify(self.env(KEEL_STD_DIR='../.././std-alias', KEEL_INSTALLED_ROOT=configured_root), configured_compiler)
         user = self.write('configured-std-extra/escape.kova', 'package std.escape\npub struct UserLayout { borrowed: ref i64, bytes: []u8 }\n')
         borrow = self.write('configured-std-extra/borrow.kova', '''package std.borrow
 pub struct Window { bytes: []u8 }
 pub fn leak(input: Window) -> Window { input }
 ''')
-        rejected = self.run_check(user, '--format=json', compiler=relocated, cwd=project, env=configured_env)
+        rejected = self.run_check(user, '--format=json', compiler=configured_compiler, cwd=project, env=configured_env)
         self.assertNotEqual(rejected.returncode, 0)
         self.assertIn('E0901', rejected.stdout, 'a std package name outside the selected root must not gain layout exemptions: ' + rejected.stdout + rejected.stderr)
-        rejected = self.run_check(borrow, '--format=json', compiler=relocated, cwd=project, env=configured_env)
+        rejected = self.run_check(borrow, '--format=json', compiler=configured_compiler, cwd=project, env=configured_env)
         self.assertNotEqual(rejected.returncode, 0)
         self.assertIn('E0712', rejected.stdout, 'a std package name outside the selected root must not gain borrow exemptions: ' + rejected.stdout + rejected.stderr)
         if os.name != 'nt':
             os.symlink(user, configured / 'escape.kova')
             escape = self.write('tmp/project/escape.kova', 'package escaped_root_test\nimport std.escape\npub fn main() {}\n')
-            escaped = self.run_check(escape, '--format=json', compiler=relocated, cwd=project, env=configured_env)
+            escaped = self.run_check(escape, '--format=json', compiler=configured_compiler, cwd=project, env=configured_env)
             self.assertNotEqual(escaped.returncode, 0)
             self.assertIn('E0901', escaped.stdout, 'a symlink escaping std must not gain layout exemptions: ' + escaped.stdout + escaped.stderr)
             os.symlink(borrow, configured / 'borrow.kova')
             escape.write_text('package escaped_root_test\nimport std.borrow\npub fn main() {}\n')
-            escaped = self.run_check(escape, '--format=json', compiler=relocated, cwd=project, env=configured_env)
+            escaped = self.run_check(escape, '--format=json', compiler=configured_compiler, cwd=project, env=configured_env)
             self.assertNotEqual(escaped.returncode, 0)
             self.assertIn('E0712', escaped.stdout, 'a symlink escaping std must not gain borrow exemptions: ' + escaped.stdout + escaped.stderr)
 
