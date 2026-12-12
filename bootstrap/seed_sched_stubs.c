@@ -1,6 +1,7 @@
 #include "../runtime/native/rt_sched_deque.h"
 #include "../runtime/native/rt_sched_home.h"
 #include "../runtime/native/rt_sched_park.h"
+#include "../runtime/native/rt_stack_quota.h"
 #include "keel/runtime/rt_coro.h"
 #include <stdlib.h>
 
@@ -17,6 +18,28 @@ bool kova_home_stack_return(kova_home_stack_t* state, keel_exec_rec_t* rec,
                            keel_stack_pool_t* pool, bool was_shared) {
     (void)state; (void)rec; (void)pool; (void)was_shared;
     abort();
+}
+
+/* Keep bootstrap pool accounting and use a single mapping per acquisition. */
+keel_stack_t* kova_stack_quota_acquire(keel_stack_quota_t* quota, keel_os_mutex_t* gate, size_t capacity) {
+    (void)capacity;
+    keel_stack_t* stack = kova_stack_os_create(1);
+    if (stack) {
+        keel_os_mutex_lock(gate);
+        ++quota->stats.live_stacks;
+        ++quota->stats.total_allocated;
+        keel_os_mutex_unlock(gate);
+    }
+    return stack;
+}
+
+void kova_stack_quota_release(keel_stack_quota_t* quota, keel_os_mutex_t* gate, keel_stack_t* stack,
+                             bool cache, size_t capacity, size_t watermark) {
+    (void)cache; (void)capacity; (void)watermark;
+    keel_os_mutex_lock(gate);
+    --quota->stats.live_stacks;
+    keel_os_mutex_unlock(gate);
+    kova_stack_os_destroy(stack);
 }
 
 /* The bootstrap compiler can fall back to the scheduler injection queue

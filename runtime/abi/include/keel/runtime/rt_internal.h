@@ -439,14 +439,18 @@ typedef struct {
 } keel_exec_cache_t;
 #define KEEL_EXEC_CACHE_CAPACITY 16
 
+typedef struct {
+    keel_stack_t* head;
+    size_t cached;
+    keel_stack_stats_t stats;
+} keel_stack_quota_t;
+
 typedef struct keel_stack_pool {
     keel_os_mutex_t gate;
-    keel_stack_t* head;
+    keel_stack_quota_t quota;
     keel_coro_slab_pool_t* slab;
-    size_t cached;
     size_t capacity;
     size_t reclaim_watermark;
-    keel_stack_stats_t stats;
     keel_stack_counter_t carrier_cached;
     keel_stack_counter_t carrier_reused;
 } keel_stack_pool_t;
