@@ -14,10 +14,16 @@ extern "C" fn keel_pal_fs_registry_unlock()
 
 @repr(.c)
 struct Owned {
+    // Borrowers read root without the registry lock. Keep it immutable until
+    // the last reference is released.
     root: usize,
     next: usize,
     references: usize,
     id: i64,
+}
+
+fn references_at(owned: usize) -> usize {
+    return owned + 2 * builtin.lossy_to[usize](sizeof[usize]())
 }
 
 pub fn root_of(fs: usize) -> usize {
@@ -114,9 +120,8 @@ pub fn acquire_handle(id: i64) -> usize {
     let registry = unsafe { keel_pal_fs_registry_lock() }
     let owned = load[usize](owned_link(registry, id))
     if owned != 0 {
-        let mut entry = load[Owned](owned)
-        entry.references += 1
-        store[Owned](owned, entry)
+        let references = references_at(owned)
+        store[usize](references, load[usize](references) + 1)
     }
     unsafe { keel_pal_fs_registry_unlock() }
     return owned
@@ -125,11 +130,11 @@ pub fn acquire_handle(id: i64) -> usize {
 pub fn release_handle(owned: usize) {
     if owned == 0 { return }
     let _registry = unsafe { keel_pal_fs_registry_lock() }
-    let mut entry = load[Owned](owned)
-    entry.references -= 1
-    store[Owned](owned, entry)
+    let references = references_at(owned)
+    let remaining = load[usize](references) - 1
+    store[usize](references, remaining)
     unsafe { keel_pal_fs_registry_unlock() }
-    if entry.references == 0 {
+    if remaining == 0 {
         destroy(owned)
         unsafe { free(owned) }
     }
