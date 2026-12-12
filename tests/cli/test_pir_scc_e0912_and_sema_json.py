@@ -271,6 +271,33 @@ class PirSccAndTooling(CompilerTest):
         allocation = self.source("allocation.kova", ALLOC_SOURCE)
         self.check_failure(allocation, "E0219")
 
+    def test_completion_wait_until_may_suspend(self):
+        prefix = """import std.sync.{Completion}
+
+fn wait_for_completion(ready: Completion) {
+    let _ = ready.wait_until(1_000_000)
+}
+"""
+        no_suspend = self.source("completion_contract.kova", prefix + """
+@no_suspend
+fn main() { wait_for_completion(Completion.create()) }
+""")
+        self.check_failure(no_suspend, "E0220")
+        borrow = prefix + """
+fn main() -> i64 {
+    let values: [3]i64 = [0, 1, 2]
+    let view = values[1..3]
+    wait_for_completion(Completion.create())
+    return view[0]
+}
+"""
+        self.check_failure(self.source("completion_borrow.kova", borrow), "E0912")
+        before = self.source("completion_before.kova", borrow.replace(
+            "    wait_for_completion(Completion.create())\n    return view[0]",
+            "    let value = view[0]\n    wait_for_completion(Completion.create())\n    return value",
+        ))
+        self.command(self.compiler, "check", before)
+
     def test_plain_check_runs_pir_on_allocation_only_kir(self):
         allocation = self.source("pir-allocation.kova", PIR_ONLY_ALLOC_SOURCE)
         self.assertIn("effect contract violated in", self.check_failure(allocation, "E0219"))
