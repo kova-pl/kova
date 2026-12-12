@@ -1,4 +1,4 @@
-import std.io.{BufWriter, IoErr, MemoryReader, Writer, io_copy, io_copy_n}
+import std.io.{BufWriter, IoErr, MemoryReader, Writer, io_copy, io_copy_n, write_all}
 
 pub struct CountingWriter {
     next: u8,
@@ -28,8 +28,16 @@ impl Writer for CountingWriter {
 fn check_buffered(capacity: i64) -> Result[void, IoErr] {
     let mut writer = BufWriter[CountingWriter].create(CountingWriter { next: 97, end: 103 }, capacity)
     defer writer.destroy()
-    let _ = try writer.write_str("abc")
-    let _ = try writer.write_str("def")
+    let first = "abc"
+    let second = "def"
+    if capacity == 3 {
+        assert_eq(try writer.write_str("abcdef"), 1)
+        let rest = "bcdef"
+        try write_all(mut writer, rest.as_bytes())
+    } else {
+        try write_all(mut writer, first.as_bytes())
+        try write_all(mut writer, second.as_bytes())
+    }
     try writer.flush()
     return Ok(void)
 }
@@ -53,7 +61,46 @@ fn check_copy() -> Result[void, IoErr] {
     return Ok(void)
 }
 
+pub struct RetryWriter {
+    accepted: i64,
+    failed: bool,
+}
+
+impl Writer for RetryWriter {
+    pub fn write(mut self, src: []u8) -> Result[usize, IoErr] {
+        if self.accepted == 3 && !self.failed {
+            self.failed = true
+            return Err(IoErr.TimedOut)
+        }
+        assert(src[0] == builtin.lossy_to[u8](97 + self.accepted))
+        self.accepted += 1
+        return Ok(1)
+    }
+
+    pub fn flush(mut self) -> Result[void, IoErr] {
+        assert_eq(self.accepted, 6)
+        return Ok(void)
+    }
+}
+
+fn check_retry() -> Result[void, IoErr] {
+    let mut writer = BufWriter[RetryWriter].new(RetryWriter { accepted: 0, failed: false }, 4)
+    defer writer.destroy()
+    assert_eq(try writer.write_str("ab"), 2)
+    assert_eq(try writer.write_str("cd"), 2)
+    assert_eq(writer.buffered(), 4)
+    assert(match writer.write_str("ef") {
+        Err(IoErr.TimedOut) => true, _ => false,
+    })
+    assert_eq(writer.buffered(), 1)
+    assert_eq(try writer.write_str("ef"), 2)
+    try writer.flush()
+    assert_eq(writer.buffered(), 0)
+    return Ok(void)
+}
+
 fn main() -> i64 {
+    assert(check_retry().is_ok())
     check_buffered(8) catch { assert_msg(false, "buffered partial writes") }
     check_buffered(3) catch { assert_msg(false, "direct partial writes") }
     check_flush_writeback() catch { assert_msg(false, "flush write-back") }
