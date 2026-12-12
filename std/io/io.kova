@@ -538,28 +538,48 @@ pub fn write_all[W: Writer](mut writer: W, src: []u8) -> Result[void, IoErr] {
     return Ok(void)
 }
 
-/// Reserve once through dst's manager before a single potentially suspending
-/// read. On failure the original prefix and logical length are unchanged.
+/// Reserve before consuming input. Only lend stack storage to the reader,
+/// which may grow dst through another handle during dispatch.
 pub fn read_append[R: Reader](mut reader: R, mut dst: Bytes, limit: i64) -> Result[usize, IoErr] {
     if limit < 0 { return Err(IoErr.InvalidInput) }
     if limit == 0 { return Ok(0) }
-    let end = dst.len()
-    dst.reserve(limit) catch { return Err(IoErr.OutOfMemory) }
-    let address = builtin.addr(dst.as_mut_ptr()) + builtin.lossy_to[usize](end)
-    let target = io_destination(address, limit)
+    let mut scratch: [4096]u8 = [0; 4096]
+    let bytes = scratch[..]
+    let capacity = if limit < bytes.len() { limit } else { bytes.len() }
+    dst.reserve(capacity) catch { return Err(IoErr.OutOfMemory) }
+    let base = builtin.addr(bytes.as_ptr())
+    let target = io_destination(base, capacity)
     let count = try reader.read(target)
-    dst.set_len(end + (try progress(count, limit)))
+    let size = try progress(count, capacity)
+    try io_append(dst, io_source(base, size))
     return Ok(count)
 }
 
-/// Borrow initialized Bytes for one complete write without cloning.
+/// Write the initial range in bounded chunks. Keep src live throughout.
+/// Reacquire its storage after each chunk in case the writer grew an alias.
 pub fn write_buffer[W: Writer](mut writer: W, src: Bytes) -> Result[void, IoErr] {
-    return write_storage(mut writer, builtin.addr(src.as_mut_ptr()), src.len())
+    let length = src.len()
+    let mut scratch: [4096]u8 = [0; 4096]
+    let bytes = scratch[..]
+    let base = builtin.addr(bytes.as_ptr())
+    let mut offset = 0
+    while offset < length {
+        if src.len() < length { return Err(IoErr.InvalidInput) }
+        let remaining = length - offset
+        let size = if remaining < 4096 { remaining } else { 4096 }
+        unsafe {
+            let address = builtin.addr(src.as_mut_ptr()) + builtin.lossy_to[usize](offset)
+            let _ = memcpy(ptr.from_addr[*mut u8](base), ptr.from_addr[*const u8](address),
+                builtin.lossy_to[usize](size))
+        }
+        try write_scratch(mut writer, base, size)
+        offset += size
+    }
+    return Ok(void)
 }
 
-// Used only with a live Bytes owner or the copy loop's own scratch array.
-// Reborrow on each call so a suspending writer never retains a slice.
-fn write_storage[W: Writer](mut writer: W, address: usize, length: i64) -> Result[void, IoErr] {
+// Only called with private stack storage. Reborrow for each suspending call.
+fn write_scratch[W: Writer](mut writer: W, address: usize, length: i64) -> Result[void, IoErr] {
     let mut offset = 0
     while offset < length {
         let remaining = length - offset
@@ -649,7 +669,7 @@ fn copy_chunks[R: Reader, W: Writer](mut reader: R, mut writer: W, chunk: i64, l
         let count = try reader.read(target)
         if count == 0 { break }
         let size = try progress(count, want)
-        try write_storage(mut writer, base, size)
+        try write_scratch(mut writer, base, size)
         total += size
     }
     try writer.flush()
