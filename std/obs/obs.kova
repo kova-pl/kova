@@ -9,7 +9,7 @@ import std.internal.sync.{CoMutex}
 import std.fmt
 import std.task
 import std.obs.trace.{trace_id, span_id}
-import std.obs.logging.task_fields.{TaskLogField, TaskLogFields}
+import fields
 import std.text
 import std.time.{unix_now_ms}
 import core.obs.task_context.{current_task_envelope}
@@ -25,127 +25,6 @@ pub enum LogLevel {
     Info,
     Warn,
     Error,
-}
-
-pub enum LogValue {
-    Text(String),
-    Int(i64),
-    Bool(bool),
-}
-
-pub const OBS_MAX_INLINE_FIELDS: i64 = 8
-
-struct TextLogField {
-    key: String,
-    value: LogValue,
-}
-
-pub struct LogFields {
-    entries: [8]TextLogField,
-    size: i64,
-}
-
-impl LogFields {
-    @pure
-    @no_alloc
-    pub fn empty() -> LogFields {
-        let blank = TextLogField { key: "", value: LogValue.Bool(false) }
-        return LogFields { entries: [blank; 8], size: 0 }
-    }
-
-    @pure
-    @no_alloc
-    pub fn field(self, key: String, value: LogValue) -> LogFields {
-        let mut next = self
-        let mut index = 0
-        while index < next.size && next.entries[index].key != key { index += 1 }
-        if index < next.size {
-            while index + 1 < next.size {
-                next.entries[index] = next.entries[index + 1]
-                index += 1
-            }
-        } else {
-            if next.size == OBS_MAX_INLINE_FIELDS { return next }
-            next.size += 1
-        }
-        next.entries[index] = TextLogField { key: key, value: value }
-        return next
-    }
-
-    @pure
-    pub fn str(self, key: String, val: String) -> LogFields {
-        return self.field(key, LogValue.Text(val))
-    }
-
-    @pure
-    pub fn int(self, key: String, val: i64) -> LogFields {
-        return self.field(key, LogValue.Int(val))
-    }
-
-    @pure
-    pub fn bool_val(self, key: String, val: bool) -> LogFields {
-        return self.field(key, LogValue.Bool(val))
-    }
-
-    // Extra fields override matching keys without mutating either input.
-    @pure
-    @no_alloc
-    pub fn merge(self, extra: LogFields) -> LogFields {
-        let mut next = self
-        let mut index = 0
-        while index < extra.size {
-            let field = extra.entries[index]
-            next = next.field(field.key, field.value)
-            index += 1
-        }
-        return next
-    }
-}
-
-fn inherited_log_fields() -> LogFields {
-    let inherited = TaskLogFields.current()
-    defer inherited.destroy()
-    let mut fields = LogFields.empty()
-    let mut position = 0
-    while position < inherited.len() && fields.size < OBS_MAX_INLINE_FIELDS {
-        let field = inherited.at(position)
-        let value = match field.kind {
-            1 => LogValue.Int(field.number),
-            2 => LogValue.Bool(field.number != 0),
-            _ => LogValue.Text(field.text),
-        }
-        fields = fields.field(field.key, value)
-        position += 1
-    }
-    return fields
-}
-
-/// Binds an immutable snapshot of fields for all logs emitted in body and its children.
-pub fn with_log_fields[R](fields: LogFields, body: fn() -> R) -> R {
-    if fields.size == 0 { return body() }
-    let mut merged = fields
-    let inherited = inherited_log_fields()
-    let mut index = 0
-    while index < inherited.size && merged.size < OBS_MAX_INLINE_FIELDS {
-        let field = inherited.entries[index]
-        let mut existing = 0
-        while existing < merged.size && merged.entries[existing].key != field.key { existing += 1 }
-        if existing == merged.size { merged = merged.field(field.key, field.value) }
-        index += 1
-    }
-    let snapshot = TaskLogFields.create(merged.size)
-    index = 0
-    while index < merged.size {
-        let field = merged.entries[index]
-        let row = match field.value {
-            LogValue.Text(text) => TaskLogField { key: field.key, text: text, number: 0, kind: 0 },
-            LogValue.Int(value) => TaskLogField { key: field.key, text: "", number: value, kind: 1 },
-            LogValue.Bool(value) => TaskLogField { key: field.key, text: "", number: if value { 1 } else { 0 }, kind: 2 },
-        }
-        snapshot.set(index, row)
-        index += 1
-    }
-    return snapshot.bind[R](body)
 }
 
 fn scoped_log_fields(mut explicit: LogFields, include_trace: bool, include_span: bool) -> LogFields {
