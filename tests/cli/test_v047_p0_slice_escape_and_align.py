@@ -51,3 +51,85 @@ fn main() -> i64 {
 }
 """)
         self.kova.run("run", source)
+
+    def test_repr_alignment_controls_layout(self):
+        source = self.kova.source("repr_alignment.kova", """\
+import std.meta
+
+@repr(align: 64)
+struct Aligned { value: u8 }
+
+@repr(.c, align: 64)
+struct CAligned { value: u8 }
+
+@repr(align: 64, .c)
+struct CAlignedReversed { value: u8 }
+
+@repr(align: 2)
+struct NaturallyAligned { value: i64 }
+
+@repr(.c)
+struct FieldAligned {
+    prefix: u8,
+    @repr(align: 64)
+    value: u8,
+}
+
+fn main() -> i64 {
+    assert_eq(std.meta.align_of[Aligned](), 64)
+    assert_eq(std.meta.align_of[CAligned](), 64)
+    assert_eq(std.meta.align_of[CAlignedReversed](), 64)
+    assert_eq(std.meta.align_of[NaturallyAligned](), 8)
+    assert_eq(std.meta.align_of[FieldAligned](), 64)
+    assert_eq(sizeof[Aligned](), 64)
+    assert_eq(sizeof[CAligned](), 64)
+    assert_eq(sizeof[CAlignedReversed](), 64)
+    assert_eq(sizeof[FieldAligned](), 128)
+    assert_eq(sizeof[[2]Aligned](), 128)
+    let value = FieldAligned { prefix: 11, value: 31 }
+    assert_eq(value.prefix + value.value, 42u8)
+    return 0
+}
+""")
+        self.kova.run("run", source)
+
+    def test_invalid_alignment_reports_e0815(self):
+        for alignment in ("0", "3", "8192", "-8", '"64"'):
+            with self.subTest(alignment=alignment):
+                source = self.kova.source("invalid_alignment.kova", f"""\
+@repr(align: {alignment})
+struct Aligned {{ value: i64 }}
+""")
+                diagnostics = self.kova.diagnostics(source)
+                self.assertEqual([d["code"] for d in diagnostics], ["E0815"])
+                self.assertIn("power of two", diagnostics[0]["message"])
+
+    def test_legacy_align_has_migration_diagnostic(self):
+        source = self.kova.source("legacy_align.kova", "@align(64)\nstruct Aligned { value: u8 }\n")
+        diagnostics = self.kova.diagnostics(source)
+        self.assertEqual([d["code"] for d in diagnostics], ["E0920"])
+        self.assertIn("@repr(align: 64)", diagnostics[0]["message"])
+
+    def test_bindgen_emits_public_alignment_syntax(self):
+        header = self.kova.source("aligned.h", """\
+struct C11Field { char prefix; _Alignas(64) char value; };
+struct GNUField { char prefix; char value __attribute__((aligned(64))); };
+struct __attribute__((aligned(64))) GNURecord { char value; };
+""")
+        self.kova.run("bindgen", header, "-o", "bindings.kova")
+        generated = (self.kova.directory / "bindings.kova").read_text(encoding="utf-8")
+        self.assertEqual(generated.count("@repr(align: 64)"), 2, generated)
+        self.assertIn("@repr(.c, align: 64)\npub struct GNURecord", generated)
+        self.kova.run("check", "bindings.kova")
+        source = self.kova.source("generated_layout.kova", "import std.meta\n\n" + generated + """\
+fn main() -> i64 {
+    assert_eq(std.meta.align_of[C11Field](), 64)
+    assert_eq(std.meta.align_of[GNUField](), 64)
+    assert_eq(std.meta.align_of[GNURecord](), 64)
+    assert_eq(sizeof[C11Field](), 128)
+    assert_eq(sizeof[GNUField](), 128)
+    assert_eq(sizeof[GNURecord](), 64)
+    return 0
+}
+""")
+        self.kova.run("run", source)
