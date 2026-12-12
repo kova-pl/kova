@@ -598,6 +598,63 @@ fn imported_impl(st: CompilerState, trait_name: String, receiver: String) -> i64
     return 0
 }
 
+// Decode the length-delimited symbol and require its canonical encoding.
+fn bmeta_impl_symbol(symbol: String, expected: String) -> String {
+    if !str_starts_with(symbol, "$pkg.") { return "" }
+    let mut i = 5
+    let mut size = 0
+    while i < str_len(symbol) && lexer_is_digit(str_at(symbol, i)) {
+        size = size * 10 + str_at(symbol, i) - BYTE_0
+        if size > str_len(symbol) { return "" }
+        i += 1
+    }
+    if i + size + 1 >= str_len(symbol) { return "" }
+    let pkg = str_slice(symbol, i + 1, i + 1 + size)
+    if (expected != "" && pkg != expected) || !bmeta_identifier(pkg, true) { return "" }
+    i += 1 + size
+    while i < str_len(symbol) && lexer_is_digit(str_at(symbol, i)) { i += 1 }
+    if i >= str_len(symbol) { return "" }
+    let name = str_slice(symbol, i + 1, str_len(symbol))
+    if !bmeta_identifier(name, false) || package_symbol(pkg, name) != symbol { return "" }
+    return qualified_name(pkg, name)
+}
+
+fn bmeta_impl_term(meta: CompilerState, node: i64, expected: String, variables: i64) -> String {
+    if ivec_get(node, 0) == TOK_INT && expected == "" {
+        let index = bmeta_number(meta, node)
+        if index < 0 || index > ivec_len(variables) { return "" }
+        if index == ivec_len(variables) { let _new = ivec_push(variables, index) }
+        return "$" + i64_text(index)
+    }
+    let pair = bmeta_array(node)
+    if ivec_len(pair) != 2 || ivec_get(ivec_get(pair, 1), 0) != TOK_LBRACKET { return "" }
+    let constructor = bmeta_decoded(meta, ivec_get(pair, 0))
+    let children = bmeta_array(ivec_get(pair, 1))
+    let count = ivec_len(children)
+    let mut name = constructor
+    if str_starts_with(constructor, "$pkg.") {
+        name = bmeta_impl_symbol(constructor, expected)
+        if name == "" { return "" }
+    } else {
+        if (expected != "" && expected != "$builtin") || constructor == "" { return "" }
+        if constructor == "ref" || constructor == "ref mut" || constructor == "ref frozen" || constructor == "Option" {
+            if count != 1 { return "" }
+        } else if constructor == "Result" || constructor == "const" {
+            if count != 2 { return "" }
+        } else if constructor != "error_union" && (count != 0 || bmeta_source_type(constructor) == "" ||
+            (bmeta_identifier(constructor, true) && scalar_type(constructor) < 0)) {
+            return ""
+        }
+    }
+    let args = svec_new()
+    for i in 0..count {
+        let arg = bmeta_impl_term(meta, ivec_get(children, i), "", variables)
+        if arg == "" { return "" }
+        let _arg = svec_push(args, arg)
+    }
+    return bmeta_impl_pattern(name, args)
+}
+
 fn bmeta_valid_impl(meta: CompilerState, node: i64, owner: String) -> bool {
     let tr = bmeta_string(meta, bmeta_field(meta, node, "trait_pkg"))
     let ty = bmeta_string(meta, bmeta_field(meta, node, "type_pkg"))
@@ -606,15 +663,17 @@ fn bmeta_valid_impl(meta: CompilerState, node: i64, owner: String) -> bool {
         bmeta_string(meta, bmeta_field(meta, node, "impl_pkg")) != owner ||
         ivec_len(bmeta_array(key)) != 2 { return false }
     let elements = bmeta_array(key)
-    let symbol = bmeta_string(meta, ivec_get(elements, 0))
-    let term = bmeta_array(ivec_get(elements, 1))
-    if !str_starts_with(symbol, "$pkg." + i64_text(str_len(tr)) + "_" + tr) || ivec_len(term) != 2 { return false }
-    if ty != "$builtin" && !str_starts_with(bmeta_string(meta, ivec_get(term, 0)), "$pkg." + i64_text(str_len(ty)) + "_" + ty) { return false }
+    let trait_name = bmeta_impl_symbol(bmeta_string(meta, ivec_get(elements, 0)), tr)
+    let receiver = bmeta_impl_term(meta, ivec_get(elements, 1), ty, ivec_new())
+    if trait_name == "" || receiver == "" ||
+        bmeta_string(meta, bmeta_field(meta, node, "trait")) != trait_name ||
+        bmeta_decoded(meta, bmeta_field(meta, node, "type")) != receiver ||
+        bmeta_decoded(meta, bmeta_field(meta, node, "name")) != "impl " + trait_name + " for " + receiver { return false }
     return bmeta_string(meta, bmeta_field(meta, node, "canonical_key_hash")) == bmeta_fingerprint(bmeta_key_json(meta, key))
 }
 
 fn bmeta_key_json(meta: CompilerState, node: i64) -> String {
-    if ivec_get(node, 0) == TOK_STR { return bmeta_quote(bmeta_string(meta, node)) }
+    if ivec_get(node, 0) == TOK_STR { return bmeta_quote(bmeta_decoded(meta, node)) }
     if ivec_get(node, 0) == TOK_INT { return i64_text(bmeta_number(meta, node)) }
     let items = bmeta_array(node)
     let values = svec_new()
@@ -626,7 +685,7 @@ fn bmeta_key_json(meta: CompilerState, node: i64) -> String {
 
 fn bmeta_read_impl(st: CompilerState, meta: CompilerState, node: i64, owner: String, file: String) {
     let mut trait_name = bmeta_string(meta, bmeta_field(meta, node, "trait"))
-    let mut receiver = bmeta_string(meta, bmeta_field(meta, node, "type"))
+    let mut receiver = bmeta_decoded(meta, bmeta_field(meta, node, "type"))
     if str_eq(receiver, "") { receiver = bmeta_string(meta, bmeta_field(meta, node, "receiver")) }
     if str_eq(trait_name, "") || str_eq(receiver, "") {
         let mut head = bmeta_string(meta, node)

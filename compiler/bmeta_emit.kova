@@ -1521,18 +1521,34 @@ fn bmeta_type_owner(st: CompilerState, ty: i64) -> String {
 
 // The variable numbering belongs to the receiver pattern, independent of
 // generic parameter names and the compiler's type-interning order.
-fn bmeta_receiver_term(st: CompilerState, ty: i64, variables: i64) -> String {
+fn bmeta_impl_pattern(name: String, args: i64) -> String {
+    if svec_len(args) == 0 { return name }
+    if name == "ref" || str_starts_with(name, "ref ") { return name + " " + svec_get(args, 0) }
+    return name + "[" + bmeta_join(args, ",") + "]"
+}
+
+fn bmeta_impl_identity(st: CompilerState, ty: i64) -> String {
+    if aggregate_kind(st, ty) == AGG_TRAIT {
+        return qualified_name(bmeta_type_owner(st, ty), aggregate_base_name(st, ty))
+    }
+    return bmeta_receiver_term(st, ty, ivec_new(), true)
+}
+
+fn bmeta_receiver_term(st: CompilerState, ty: i64, variables: i64, pattern: bool) -> String {
     let kind = aggregate_kind(st, ty)
     if kind == AGG_GENERIC_VAR {
+        let prefix = if pattern { "$" } else { "" }
         for i in 0..ivec_len(variables) {
-            if ivec_get(variables, i) == ty { return i64_text(i) }
+            if ivec_get(variables, i) == ty { return prefix + i64_text(i) }
         }
-        return i64_text(ivec_push(variables, ty))
+        return prefix + i64_text(ivec_push(variables, ty))
     }
     let mut constructor = ""
     let mut parts = 0
     if kind >= AGG_STRUCT && kind <= AGG_ENUM {
-        constructor = package_symbol(bmeta_type_owner(st, ty), aggregate_base_name(st, ty))
+        let owner = bmeta_type_owner(st, ty)
+        let name = aggregate_base_name(st, ty)
+        constructor = if pattern { qualified_name(owner, name) } else { package_symbol(owner, name) }
         parts = aggregate_arguments(st, ty)
     } else if kind == AGG_OPTION {
         constructor = "Option"
@@ -1548,13 +1564,15 @@ fn bmeta_receiver_term(st: CompilerState, ty: i64, variables: i64) -> String {
         let _pointee = ivec_push(parts, pointee_type(st, ty))
     } else if kind == AGG_CONST_ARG {
         let bits = unsigned_text(builtin.bitcast[u64](type_component(st, ty, 1)))
+        if pattern { return "const[" + bmeta_type(st, type_component(st, ty, 0)) + "," + bits + "]" }
         return "[\"const\",[[" + bmeta_quote(bmeta_type(st, type_component(st, ty, 0))) +
             ",[]],[" + bmeta_quote(bits) + ",[]]]]"
     } else { constructor = bmeta_type(st, ty) }
     let args = svec_new()
     for i in 0..ivec_len(parts) {
-        let _arg = svec_push(args, bmeta_receiver_term(st, ivec_get(parts, i), variables))
+        let _arg = svec_push(args, bmeta_receiver_term(st, ivec_get(parts, i), variables, pattern))
     }
+    if pattern { return bmeta_impl_pattern(constructor, args) }
     return "[" + bmeta_quote(constructor) + ",[" + bmeta_join(args, ",") + "]]"
 }
 
@@ -1563,12 +1581,12 @@ fn bmeta_collect_impl(st: CompilerState, owner: i64, entry: i64, impls: i64) {
     if ivec_get(entry, 8) != 0 || !same_package(st, owner, token_package(st, pos)) || !bmeta_public_impl(st, entry) { return }
     let tr = ivec_get(entry, 1)
     let ty = ivec_get(entry, 2)
-    let trait_name = bmeta_qualified_type(st, tr)
-    let receiver = bmeta_qualified_type(st, ty)
+    let trait_name = bmeta_impl_identity(st, tr)
+    let receiver = bmeta_impl_identity(st, ty)
     let head = "impl " + trait_name + " for " + receiver
     let trait_pkg = bmeta_type_owner(st, tr)
     let symbol = package_symbol(trait_pkg, aggregate_base_name(st, tr))
-    let key = "[" + bmeta_quote(symbol) + "," + bmeta_receiver_term(st, ty, ivec_new()) + "]"
+    let key = "[" + bmeta_quote(symbol) + "," + bmeta_receiver_term(st, ty, ivec_new(), false) + "]"
     bmeta_insert(impls, "{\"name\":" + bmeta_quote(head) + ",\"trait\":" + bmeta_quote(trait_name) +
         ",\"type\":" + bmeta_quote(receiver) + ",\"trait_pkg\":" + bmeta_quote(trait_pkg) +
         ",\"type_pkg\":" + bmeta_quote(bmeta_type_owner(st, ty)) + ",\"impl_pkg\":" + bmeta_quote(package_name(st, pos)) +

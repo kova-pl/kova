@@ -105,6 +105,36 @@ fn load(h: Hooks) -> extern "C" fn(i64) -> i64 { return echo(h.run) }
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("E0891", result.stderr)
 
+    def test_impl_identity_must_match_canonical_key(self):
+        provider = self.write("provider.kova", """package provider
+pub trait Label { fn label(self) -> i64 }
+pub struct Item { pub n: i64 }
+impl Label for Item { fn label(self) -> i64 { return self.n } }
+""")
+        document = json.loads(self.command(KOVA, "check", provider, "--emit-bmeta"))
+        provider.unlink()
+        consumer = self.write("consumer.kova", "package consumer\nimport provider.{Item, Label}\n")
+        self.write("provider.bmeta", json.dumps(document))
+        self.command(KOVA, "check", consumer)
+        [record] = document["summary"]["impls"]
+        trait, term = record["canonical_key"]
+        for change in ({"trait": "provider.Other"}, {"type": "provider.Other"},
+                       {"type_pkg": "other"}, {"trait_pkg": "other"}, {"impl_pkg": "other"},
+                       {"canonical_key": [trait, [term[0], [["i64", []]]]]},
+                       {"canonical_key": [trait, ["$pkg.8_provider5_Other", []]]}):
+            with self.subTest(change=change):
+                if "canonical_key" in change:
+                    digest = 14695981039346656037
+                    for byte in json.dumps(change["canonical_key"], separators=(",", ":")).encode():
+                        digest = ((digest ^ byte) * 1099511628211) % (1 << 64)
+                    change["canonical_key_hash"] = f"{digest:016x}"
+                document["summary"]["impls"] = [{**record, **change}]
+                self.write("provider.bmeta", json.dumps(document))
+                result = subprocess.run([KOVA, "check", consumer], cwd=self.root, env=self.env,
+                                        text=True, capture_output=True, timeout=240)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("E0891", result.stderr)
+
     def test_associated_type_order_survives_metadata_only_import(self):
         provider = self.write("provider.kova", """\
 package provider
