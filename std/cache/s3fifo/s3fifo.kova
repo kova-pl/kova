@@ -2,6 +2,7 @@
 
 package std.collections
 
+import std.mem.{ArenaMgr}
 import std.collections.{HashKey, HashMap, Vec, VecDeque}
 import std.sync.{SyncErr}
 import std.task.{__cache_callback_owner, is_canceled}
@@ -611,11 +612,11 @@ fn shard_test_weight(_key: i64, _value: i64) -> u32 { return 1 }
 fn shard_distribution_and_probes() -> void {
     let cache = S3FifoCache[i64, i64].create(2048, 2048, shard_test_weight)
     defer cache.destroy()
-    let mut key = 0
-    while key < 2048 {
-        let _ = cache.get_or_insert(key, key)
-        key += 1
-    }
+    // Each miss uses arena space for the weigher closure and task-local ID. Keep the
+    // cache heap-backed and budget the temporary captures separately.
+    let scratch = ArenaMgr.create(2048 * 512)
+    defer scratch.destroy()
+    with (mem: scratch) { fill_shards(cache) }
     let mut shard_index = 0
     let mut probes = 0
     while shard_index < cache.shards.len() {
@@ -631,4 +632,12 @@ fn shard_distribution_and_probes() -> void {
         shard_index += 1
     }
     assert(probes < 2048 * 2)
+}
+
+fn fill_shards(cache: S3FifoCache[i64, i64]) -> void {
+    let mut key = 0
+    while key < 2048 {
+        let _ = cache.get_or_insert(key, key)
+        key += 1
+    }
 }
