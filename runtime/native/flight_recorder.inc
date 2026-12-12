@@ -1,4 +1,4 @@
-// POSIX flight recorder PAL. The native runtime owns the recorder in ordinary
+// Linux flight recorder PAL. The native runtime owns the recorder in ordinary
 // applications. The transport archive builds a weak copy for standalone users.
 #include "flight_recorder.h"
 #include "log_export.h"
@@ -11,19 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#if defined(__linux__)
 #include <sys/eventfd.h>
-#elif defined(__APPLE__)
-// The Linux watchdog ABI is absent from the portable recorder build.
-typedef struct {
-    keel_obs_shm_header_t* hdr;
-    size_t mapped_bytes;
-    int fd;
-    uint32_t recovery_class;
-    uint32_t is_shared_file;
-} keel_obs_shm_oob_handle_t;
-void keel_obs_shm_oob_close(keel_obs_shm_oob_handle_t* h);
-#endif
 #include <sys/resource.h>
 #include <time.h>
 
@@ -235,18 +223,6 @@ void keel_obs_populate_boot_contract_v1(keel_boot_contract_header_v1_t *boot,
     boot->boot_flags = flags;
 }
 
-static int flight_reserve_file(int fd, size_t bytes) {
-#if defined(__APPLE__)
-    fstore_t space = {.fst_flags = F_ALLOCATEALL, .fst_posmode = F_PEOFPOSMODE,
-                      .fst_length = (off_t)bytes};
-    if (fcntl(fd, F_PREALLOCATE, &space) == -1 || ftruncate(fd, (off_t)bytes) == -1)
-        return errno;
-    return 0;
-#else
-    return posix_fallocate(fd, 0, (off_t)bytes);
-#endif
-}
-
 static int flight_open(keel_obs_shm_oob_handle_t* out, const char* dir_path,
                           const char* file_path, size_t requested_bytes,
                           uint32_t restart_gen, int force_fallocate_fail) {
@@ -273,7 +249,7 @@ static int flight_open(keel_obs_shm_oob_handle_t* out, const char* dir_path,
             if (fd >= 0) {
                 int rc;
                 do {
-                    rc = force_fallocate_fail ? ENOSPC : flight_reserve_file(fd, map_bytes);
+                    rc = force_fallocate_fail ? ENOSPC : posix_fallocate(fd, 0, (off_t)map_bytes);
                 } while (rc == EINTR);
                 void* p = (rc == 0 && fchmod(fd, 0600) == 0)
                     ? mmap(NULL, map_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
@@ -327,13 +303,11 @@ static int flight_open(keel_obs_shm_oob_handle_t* out, const char* dir_path,
     atomic_store_explicit(&out->hdr->allocator_fragmentation_bytes, 0u, memory_order_relaxed);
     atomic_store_explicit(&out->hdr->unattributed_offheap_gap_bytes, 0u, memory_order_relaxed);
     memset(&out->hdr->fatal_packet, 0, sizeof(out->hdr->fatal_packet));
-#if defined(__linux__)
     keel_flight_watchdog_t* watchdog = (void*)((char*)out->hdr + sizeof(*out->hdr));
     watchdog->magic = KEEL_FLIGHT_WATCHDOG_MAGIC;
     out->hdr->carrier_count = KEEL_OBS_MAX_CARRIERS;
     for (uint32_t i = 0; i < KEEL_OBS_MAX_CARRIERS; ++i)
         out->hdr->carriers[i].carrier_id = i;
-#endif
     __atomic_store_n(&out->hdr->magic, KEEL_OBS_SHM_MAGIC, __ATOMIC_RELEASE);
     writer->handle = out;
     atomic_init(&writer->pins, 0u);
@@ -357,9 +331,7 @@ int keel_obs_shm_oob_open(keel_obs_shm_oob_handle_t* out, const char* dir_path,
     return flight_open(out, dir_path, file_path, requested_bytes, restart_gen, force_fallocate_fail);
 }
 
-#if defined(__linux__)
 #include "flight_watchdog.inc"
-#endif
 
 static void flight_close_process(void) {
     if (getpid() == process_flight_pid) keel_obs_shm_oob_close(&process_flight);
@@ -385,11 +357,9 @@ static void flight_open_process(void) {
         flight_close_process();
         return;
     }
-#if defined(__linux__)
     pthread_mutex_lock(&flight_lock);
     if (process_flight_writer) flight_start_watchdog(process_flight.hdr);
     pthread_mutex_unlock(&flight_lock);
-#endif
 }
 
 void keel_obs_flight_start(void) {
@@ -747,9 +717,7 @@ static void flight_close(keel_obs_shm_oob_handle_t* h) {
     while (atomic_load(&writer->pins) != 0u) sched_yield();
     if (h == &process_flight) {
         // Signal handlers and carriers can still use the mapping during exit.
-#if defined(__linux__)
         flight_stop_watchdog();
-#endif
         pthread_mutex_lock(&flight_lock);
     } else {
         munmap(h->hdr, h->mapped_bytes);
@@ -805,9 +773,7 @@ bool keel_obs_flight_check_err_attribution(uint64_t (*emit_error)(void), uint32_
 #endif
 
 /* Conformance probe with a private recorder and deterministic contention. */
-#if defined(__linux__)
 __attribute__((weak))
-#endif
 bool keel_obs_flight_check_drop_accounting(void) {
     keel_obs_shm_oob_handle_t handle;
     if (flight_open(&handle, NULL, NULL, 0, 1, 0) != 0) return false;

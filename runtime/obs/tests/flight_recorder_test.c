@@ -1,4 +1,4 @@
-// Linux: cc -std=c11 -pthread -Iruntime/abi/include -Iruntime/native runtime/obs/tests/flight_recorder_test.c
+// Linux CTest links the recorder and watchdog policy objects built by Kova.
 #define _GNU_SOURCE
 // Test assertions also execute setup calls in Release CTest builds.
 #ifdef NDEBUG
