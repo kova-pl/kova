@@ -115,6 +115,8 @@ fn main() -> i64 {
 }
 """)
     kova.run("run", "--sanitize=mem", source)
+    ir = kova.run("check", source, "--emit-llvm", "--opt=0").stdout
+    assert b"select i1" in ir and b"call ptr @keel_str_value_address(" not in ir
     for statement in ('s = "x"', 'let other = move s', 'replace(mut s)'):
         source = kova.source("invalidated.kova", """
 fn replace(mut s: String) { s = "x" }
