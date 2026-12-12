@@ -24,26 +24,21 @@ bootstrap compiler does not accept generic parameters on trait declarations:
 pub trait Iterator {
     type Item
     fn next(mut self) -> Option[Self.Item]
-    fn dispose(mut self) -> void
 }
 ```
 
 Every implementation is monomorphized. A `None` result is latched by the source
 or adapter, so all later `next()` calls return `None` without polling exhausted
-state again. `dispose()` is idempotent and releases any storage or resources
-owned by the iterator chain.
+state again. Owned inputs drop automatically.
 
 ## Sources
 
-- `from_slice[T](values: []T) -> SliceIter[T]` copies a borrowed slice.
+- `from_slice[T](values: []T) -> SliceIter[T]` borrows without allocation.
 - `from_values[T](values: []T)` mirrors the legacy spelling.
-- `from_vec[T](values: Vec[T])` adopts vector storage without copying elements.
+- `from_vec[T](move values: Vec[T]) -> VecIntoIter[T]` reverses the moved vector in place and pops in source order.
 - `range(start, end) -> RangeIter` yields an ascending half-open `i64` range.
 
-`from_slice` and `from_values` copy into storage owned by the iterator. That
-storage is destroyed exactly once when the source reaches exhaustion or when
-the iterator chain is disposed. `from_vec` keeps the caller's vector handle
-shared instead, so its storage remains the caller's responsibility.
+Keep borrowed slices alive until traversal ends.
 
 ## Lazy adapters
 
@@ -61,12 +56,7 @@ shared instead, so its storage remains the caller's responsibility.
 - `peekable(input)` adds `peek()` without consuming the lookahead
 
 Adapters do no work when constructed. Each `next()` pulls only the input needed
-to produce one result. Disposing an adapter disposes its inputs, and adapters
-that finish early (`take`, `take_while`, `zip`) dispose inputs they can no
-longer reach.
-
-Call `dispose()` if you stop consuming an iterator before exhaustion. Terminal
-consumers handle this automatically, including their short-circuit paths.
+to produce one result.
 
 ## Terminal consumers
 
@@ -80,8 +70,6 @@ consumers handle this automatically, including their short-circuit paths.
 - `for_each(input, action)`
 
 `any`, `all`, and `find` short-circuit immediately after the deciding item.
-Every terminal consumer disposes its input before returning, including those
-short-circuit paths.
 
 ## Example
 
@@ -92,8 +80,7 @@ let mut values = map[i64, i64, SliceIter[i64]](
     from_slice[i64]([1, 2, 3, 4]),
     |value| { return value * 10 },
 )
-assert_eq(values.next() orelse 0, 10)
-values.dispose()
+assert_eq(values.next() ?? 0, 10)
 ```
 
 See `iterator_contract.kova` for the reference surface and
