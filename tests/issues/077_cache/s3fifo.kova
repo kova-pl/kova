@@ -259,3 +259,30 @@ fn resident_allocation_failure_leaves_no_phantom_entry_and_permits_retry() -> vo
     assert_eq(cache.usage().entries, 1)
     assert_eq(cache.usage().bytes, 1)
 }
+
+extern "C" fn keel_rt_audit_live_bytes() -> i64
+extern "C" fn keel_rt_audit_live_handles() -> i64
+extern "C" fn keel_rt_audit_alloc_total() -> i64
+
+@test("construction unwinds every partially initialized shard and policy container")
+fn construction_rollback() {
+    let before = unsafe { keel_rt_audit_alloc_total() }
+    let cache = S3FifoCache[i64, i64].create(9, 9, unit_weight)
+    let allocations = unsafe { keel_rt_audit_alloc_total() } - before
+    cache.destroy()
+    assert(allocations > 0)
+    let bytes = unsafe { keel_rt_audit_live_bytes() }
+    let handles = unsafe { keel_rt_audit_live_handles() }
+    for index in 0..allocations {
+        let attempted = isolate[void](|| {
+            unsafe { keel_rt_audit_oom_arm(index) }
+            defer { unsafe { keel_rt_audit_oom_disarm() } }
+            let candidate = S3FifoCache[i64, i64].create(9, 9, unit_weight)
+            candidate.destroy()
+        })
+        assert_eq(unsafe { keel_rt_audit_oom_hits() }, 1)
+        assert_msg(match attempted { Err(_) => true, Ok(_) => false }, f"expected failure at allocation {index}")
+        assert_msg(unsafe { keel_rt_audit_live_bytes() } == bytes, f"leaked bytes at allocation {index}")
+        assert_msg(unsafe { keel_rt_audit_live_handles() } == handles, f"leaked handles at allocation {index}")
+    }
+}

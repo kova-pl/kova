@@ -35,6 +35,25 @@ struct CacheShard[K, V] {
 }
 
 impl[K: HashKey, V] CacheShard[K, V] {
+    fn create() -> CacheShard[K, V] {
+        let gate = CacheGate.create()
+        errdefer gate.destroy()
+        let entries = HashMap[K, Resident[V]].create()
+        errdefer entries.destroy()
+        let flights = HashMap[K, ActiveFlight[V]].create()
+        return CacheShard[K, V] { gate: gate, entries: entries, flights: flights }
+    }
+
+    fn destroy(self) {
+        let flights = self.flights
+        let entries = self.entries
+        let gate = self.gate
+        assert_msg(flights.is_empty(), "destroy cache after all loaders have finished")
+        flights.destroy()
+        entries.destroy()
+        gate.destroy()
+    }
+
     fn get(self, key: K) -> Option[V] {
         self.gate.lock()
         defer self.gate.unlock()
@@ -178,6 +197,11 @@ impl[K] EvictionPolicy[K] {
     }
 }
 
+fn destroy_shards[K: HashKey, V](shards: Vec[CacheShard[K, V]]) {
+    for index in 0..shards.len() { shards.index_get(index).destroy() }
+    shards.destroy()
+}
+
 // The backing owns the containers. Handle copies only share its address.
 struct CacheBacking[K, V] {
     shards: Vec[CacheShard[K, V]],
@@ -210,22 +234,30 @@ impl[K: HashKey, V] S3FifoCache[K, V] {
         errdefer __free_state(address)
         let backing = unsafe { ptr.from_addr[*mut CacheBacking[K, V]](builtin.lossy_to[usize](address)) }
         let history = HashSet[i64].create()
+        errdefer history.destroy()
         assert_msg(!history.is_arena_backed(), "create S3FifoCache outside a memory scope")
+        // The preallocated vector owns exactly the completed shard prefix.
         let shards = Vec[CacheShard[K, V]].with_capacity(SHARD_COUNT)
-        let mut i = 0
-        while i < SHARD_COUNT {
-            shards.push(CacheShard[K, V] {
-                gate: CacheGate.create(), entries: HashMap[K, Resident[V]].create(),
-                flights: HashMap[K, ActiveFlight[V]].create(),
-            })
-            i += 1
+        errdefer destroy_shards[K, V](shards)
+        while shards.len() < SHARD_COUNT {
+            shards.push(CacheShard[K, V].create())
         }
+        let gate = CacheGate.create()
+        errdefer gate.destroy()
+        let small = Deque[i64].new()
+        errdefer small.destroy()
+        let main = Deque[i64].new()
+        errdefer main.destroy()
+        let keys = Vec[Option[ResidentKey[K]]].create()
+        errdefer keys.destroy()
+        let free = Deque[i64].new()
+        errdefer free.destroy()
+        let ghost = Deque[i64].new()
+        errdefer ghost.destroy()
+        let counts = LockSlot[ByteCounts].new(ByteCounts { total: 0, small: 0 })
         let policy = EvictionPolicy[K] {
-            gate: CacheGate.create(),
-            small: Deque[i64].new(), main: Deque[i64].new(),
-            keys: Vec[Option[ResidentKey[K]]].create(), free: Deque[i64].new(),
-            ghost: Deque[i64].new(), history: history,
-            counts: LockSlot[ByteCounts].new(ByteCounts { total: 0, small: 0 }),
+            gate: gate, small: small, main: main, keys: keys, free: free,
+            ghost: ghost, history: history, counts: counts,
         }
         unsafe {
             *backing = CacheBacking[K, V] {
@@ -414,19 +446,7 @@ impl[K: HashKey, V] S3FifoCache[K, V] {
     pub fn destroy(self) -> void {
         let shards = unsafe { (*self.backing).shards }
         let policy = unsafe { (*self.backing).policy }
-        let mut i = 0
-        while i < shards.len() {
-            let shard = shards.index_get(i)
-            let entries = shard.entries
-            let flights = shard.flights
-            let gate = shard.gate
-            assert_msg(flights.is_empty(), "destroy cache after all loaders have finished")
-            flights.destroy()
-            entries.destroy()
-            gate.destroy()
-            i += 1
-        }
-        shards.destroy()
+        destroy_shards[K, V](shards)
         policy.destroy()
         __free_state(unsafe { builtin.lossy_to[i64](builtin.addr(self.backing)) })
     }
