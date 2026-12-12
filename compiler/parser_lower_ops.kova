@@ -392,44 +392,31 @@ fn finish_mutable_call(st: CompilerState, pos: i64, id: i64, target: String, arg
         index += 1
     }
     if error_count(st) != start_errors || svec_len(values) != ivec_len(types) { return call }
+    // capture_borrowed_argument has proved all explicit places disjoint.
+    // A value argument in a mixed call receives its own private temporary.
     let mut init = ""
     let mut argument_values = ""
-    let mut output_slots = ""
-    let mut writeback = ""
-    index = 0
-    while index < ivec_len(types) {
-        let value = svec_get(values, index)
-        let kir = ty_to_kir(st, ivec_get(types, index))
-        let slot = new_temporary(st)
-        let is_receiver_place = index == 0 && source_has_extension(target, ".$place")
-        if is_receiver_place {
-            argument_values = argument_values + " " + value
-        } else {
+    for n in 0..ivec_len(types) {
+        let value = svec_get(values, n)
+        let ty = ivec_get(types, n)
+        let kir = ty_to_kir(st, ty)
+        let mutable = mutable_value_parameter(st, id, n)
+        let mut place = value
+        if ivec_get(borrowed, n) == 0 && !(n == 0 && source_has_extension(target, ".$place")) {
+            let slot = new_temporary(st)
             init = init + " (let " + slot + " " + kir + " " + value + ")"
-            argument_values = argument_values + " (var " + slot + ")"
+            place = "(var " + slot + ")"
         }
-        if mutable_value_parameter(st, id, index) {
-            let out = new_temporary(st)
-            init = init + " (let " + out + " i64 " +
-                stack_slot(st, pos, mutable_parameter_output(index), "(var " + slot + ")") + ")"
-            output_slots = output_slots + " (var " + out + ")"
-            if ivec_get(borrowed, index) != 0 {
-                writeback = writeback + " (set " + value + " (PTR_LOAD " + kir + " (var " + out + ") (int 0)))"
-            }
-        }
-        index += 1
+        let arg = if mutable { scoped_mut_address(st, raw_pointer_type(st, pos, ty, true), place) } else { place }
+        argument_values = argument_values + " " + arg
     }
     let result = fn_ret(st, id)
-    let kir = ty_to_kir(st, result)
-    let invoke = "(call " + kir_function_name(st, svec_get(st.fn_names, id)) + ".$mut" +
-        argument_values + output_slots + ")"
+    let invoke = "(call " + kir_function_name(st, svec_get(st.fn_names, id)) + ".$mut" + argument_values + ")"
     if record { record_analysis_site(st, ANALYSIS_CALL, pos, cur_pos(st) - 1, id, 0, invoke) }
-    let returned = new_temporary(st)
     if result == TY_VOID {
-        return "(with_expr void none (block" + init + " (expr " + invoke + ")" + writeback + "))"
+        return "(with_expr void none (block" + init + " (expr " + invoke + ")))"
     }
-    return "(with_expr " + kir + " none (block" + init + " (let " + returned + " " + kir +
-        " " + invoke + ")" + writeback + " (tail (var " + returned + "))))"
+    return "(with_expr " + ty_to_kir(st, result) + " none (block" + init + " (tail " + invoke + ")))"
 }
 
 fn emit_arguments(st: CompilerState, operands: i64) -> String {

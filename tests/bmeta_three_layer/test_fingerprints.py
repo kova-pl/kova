@@ -51,6 +51,42 @@ class Fingerprints(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             return json.loads(result.stdout)["summary"]
 
+    def test_mut_entry_borrows_one_pointer_per_place(self):
+        program = """package sample
+pub fn add(mut left: i64, mut right: i64, delta: i64) {
+    left += delta
+    right += left
+}
+fn main() -> i64 {
+    let mut a: i64 = 1
+    let mut b: i64 = 2
+    add(mut a, mut b, 3)
+    assert_eq(a, 4)
+    assert_eq(b, 6)
+    return 0
+}
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory, "api.kova")
+            kir = source.with_suffix(".kir")
+            output = Path(directory, "sample.exe")
+            source.write_text(program)
+            result = subprocess.run([COMPILER, "build", source, "--emit-kir", kir, "--emit-llvm",
+                                     "--opt=0", "-o", output], timeout=240, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("FN add.$mut void $scoped_mut.left:ptr_mut:i64 $scoped_mut.right:ptr_mut:i64 delta:i64\n",
+                          kir.read_text())
+            self.assertNotIn("$mut.output", kir.read_text())
+            header = next(line for line in result.stdout.splitlines()
+                          if line.startswith("define ") and "add.$mut" in line)
+            self.assertEqual(header.count("noalias"), 2)
+            self.assertEqual(header.count("nonnull"), 2)
+            subprocess.run([output], timeout=240, check=True)
+            source.write_text(program.replace("add(mut a, mut b", "add(mut a, mut a"))
+            bad = subprocess.run([COMPILER, "check", source], timeout=240, capture_output=True, text=True)
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn("E0909", bad.stderr)
+
     def test_v3_type_and_signature_records(self):
         summary = self.emit(source_text="""package upstream
 @repr(.c, align: 16)
