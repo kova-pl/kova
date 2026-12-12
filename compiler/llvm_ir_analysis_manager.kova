@@ -179,7 +179,10 @@ fn lia_unknown(flow: LiaManagerFlow, id: i64, name: String) -> LiaManagerValue {
 fn lia_store_edge(flow: LiaManagerFlow, run: LiaManagerRun, holder: LiaOrigin, target: LiaOrigin,
                   place: String, field: String, span: LiaSpan) {
     let unknown = holder.role == "" || target.role == ""
-    if !unknown && holder.role == target.role { return }
+    let parent_store = target.generation >= 0 && holder.generation != target.generation &&
+        holder.generation == target.parent_generation && target.manager_site >= 0 &&
+        (holder.manager_site == target.manager_site || holder.site == target.manager_site)
+    if !unknown && holder.role == target.role && !parent_store { return }
     let from = if holder.role == "" { "Unknown" } else { holder.role }
     let to = if target.role == "" { "Unknown" } else { target.role }
     let chain = target.chain + " -> " + place
@@ -191,7 +194,7 @@ fn lia_store_edge(flow: LiaManagerFlow, run: LiaManagerRun, holder: LiaOrigin, t
     })
     let hr = lia_role_rank(flow.policy, holder.role)
     let tr = lia_role_rank(flow.policy, target.role)
-    if hr >= 0 && tr > hr {
+    if parent_store || (hr >= 0 && tr > hr) {
         flow.report.diagnostics.push(LiaDiagnostic {
             code: "E0241", span: span,
             message: "@mgr_policy violation: longer-lived `" + from + "` cannot hold reference to shorter-lived `" +
@@ -392,7 +395,15 @@ fn lia_manager_match(flow: LiaManagerFlow, run: LiaManagerRun, node: LiaNode) ->
     return result
 }
 
-fn lia_manager_with(flow: LiaManagerFlow, run: LiaManagerRun, node: LiaNode) -> LiaManagerValue {
+fn lia_activate_region(flow: LiaManagerFlow, owners: i64, parent: i64, site: i64) -> i64 {
+    if owners < 0 { return -1 }
+    let link = flow.origins.index_get(owners)
+    let tail = lia_activate_region(flow, link.next, parent, site)
+    let prior = if parent < 0 { -1 } else { flow.origins.index_get(parent).origin.generation }
+    return lia_add_origin(flow, tail, LiaOrigin { generation: site, parent_generation: prior, ..link.origin })
+}
+
+fn lia_manager_with(flow: LiaManagerFlow, run: LiaManagerRun, site: i64, node: LiaNode) -> LiaManagerValue {
     let mut nested = run
     let start = run.locals.len()
     defer lia_truncate(run.locals, start)
@@ -415,6 +426,12 @@ fn lia_manager_with(flow: LiaManagerFlow, run: LiaManagerRun, node: LiaNode) -> 
             let _evaluated = lia_manager_eval(flow, nested, flow.module.pushes.index_get(node.items.start + i).value)
         }
     }
+    if node.push_manager || node.b >= 0 {
+        nested = LiaManagerRun {
+            ambient: lia_activate_region(flow, nested.ambient, run.ambient, site),
+            parent_ambient: run.ambient, ..nested
+        }
+    }
     return lia_manager_block(flow, nested, node.c)
 }
 
@@ -425,7 +442,8 @@ fn lia_new_origins(flow: LiaManagerFlow, site: i64, owners: i64) -> i64 {
     let name = if owner.chain == "" { owner.role } else { owner.chain }
     let older = lia_new_origins(flow, site, link.next)
     return lia_add_origin(flow, older, LiaOrigin {
-        role: owner.role, site: site, arena_owner: owner.arena_owner, manager_site: owner.site, chain: "new(" + name + ")",
+        role: owner.role, site: site, arena_owner: owner.arena_owner, manager_site: owner.site,
+        generation: owner.generation, parent_generation: owner.parent_generation, chain: "new(" + name + ")",
     })
 }
 
@@ -500,8 +518,16 @@ fn lia_manager_eval(flow: LiaManagerFlow, run: LiaManagerRun, id: i64) -> LiaMan
         },
         .Forward | .MakeDyn | .WidenError => { return lia_manager_eval(flow, run, node.a) },
         .Evacuate => {
-            let _source = lia_manager_eval(flow, run, node.a)
-            return LiaManagerValue {}
+            let source = lia_manager_eval(flow, run, node.a)
+            let destination = if run.parent_ambient >= 0 { run.parent_ambient } else { run.ambient }
+            if source.refs < 0 { return source }
+            // Only the copied allocation changes owner. Preserve nested
+            // references and manager handles until a deep copy is proven.
+            let refs = lia_new_origins(flow, id, destination)
+            if refs < 0 { return source }
+            return lia_append_place(flow, LiaManagerValue {
+                refs: refs, homes: destination, ..source
+            }, "evacuate()")
         },
         .NoneValue => { return LiaManagerValue {} },
         .Try | .OrElse | .Catch => {
@@ -530,7 +556,7 @@ fn lia_manager_eval(flow: LiaManagerFlow, run: LiaManagerRun, id: i64) -> LiaMan
             return lia_manager_branches(flow, run, node.b, node.c)
         },
         .Match => { return lia_manager_match(flow, run, node) },
-        .With => { return lia_manager_with(flow, run, node) },
+        .With => { return lia_manager_with(flow, run, id, node) },
         _ => {
             let children = Vec[i64].new()
             defer children.destroy()
