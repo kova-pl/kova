@@ -160,6 +160,58 @@ pub trait Pair {
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("invalid associated-type indices for `Pair`", result.stderr)
 
+    def assert_vtable_thunk_abi(self, ir):
+        vtable = "$vtable.Calculator.Direct"
+        entries = []
+        ssa_value = r"%[\w.]+"
+        methods = (("calculate", "dispatch", ("i64", "i64")),
+                   ("read_base", "dispatch_no_suspend", ()))
+        for slot, (method, caller, argument_types) in enumerate(methods):
+            with self.subTest(method=method):
+                impl_name = f"keel_fn_$impl.Calculator.Direct.{method}"
+                impl = f'@"{impl_name}"'
+                thunk = f'@"keel_vthunk_{vtable}_{impl_name}"'
+                entries.append(f"ptr {thunk}")
+
+                impl_params = ", ".join(f"{ty} {ssa_value}" for ty in ("%struct.Direct", *argument_types))
+                definition = re.search(
+                    rf"(?m)^define i64 {re.escape(impl)}\({impl_params}\) #(\d+)(?: !dbg !\d+)? \{{$", ir,
+                )
+                self.assertIsNotNone(definition, f"Missing native definition for {impl}")
+                attributes = definition[1]
+                group = re.search(rf"(?m)^attributes #{attributes} = (.+)$", ir)
+                self.assertIsNotNone(group, f"Missing attribute group #{attributes}")
+                self.assertEqual(group[1], '{ nounwind "keel.no_suspend" }')
+
+                # Adapt the erased slot receiver and forward all other arguments unchanged.
+                args = [f"{ty} %arg{i}" for i, ty in enumerate(argument_types, 1)]
+                thunk_params = ", ".join(["ptr %self", *args])
+                forwarded = ", ".join(["%struct.Direct %receiver", *args])
+                adapter = re.search(rf"(?ms)^define [^\n]*{re.escape(thunk)}\(.*?^\}}", ir)
+                self.assertIsNotNone(adapter, f"Missing vtable thunk {thunk}")
+                self.assertEqual(adapter[0], (
+                    f"define internal i64 {thunk}({thunk_params}) #{attributes} {{\n"
+                    "entry:\n"
+                    "  %receiver = load %struct.Direct, ptr %self, align 1\n"
+                    f"  %result = call i64 {impl}({forwarded})\n"
+                    "  ret i64 %result\n"
+                    "}"
+                ))
+
+                dispatch = re.search(rf"(?ms)^define i64 @keel_fn_{caller}\(.*?^\}}", ir)
+                self.assertIsNotNone(dispatch, f"Missing native definition for {caller}")
+                slot_args = ", ".join(f"{ty} {ssa_value}" for ty in ("ptr", *argument_types))
+                self.assertRegex(dispatch[0], (
+                    rf"(?m)^  (?P<slot_ptr>{ssa_value}) = getelementptr inbounds ptr, ptr {ssa_value},"
+                    rf" i64 {slot}(?:, [^\n]*)?\n"
+                    rf"  (?P<callee>{ssa_value}) = load ptr, ptr (?P=slot_ptr), [^\n]*\n"
+                    rf"(?:  [^\n]*\n)*?  {ssa_value} = call i64 (?P=callee)\({slot_args}\)(?:, [^\n]*)?$"
+                ))
+
+        table = re.search(rf'(?m)^@"{re.escape(vtable)}" = .*constant \[2 x ptr\] (.+)$', ir)
+        self.assertIsNotNone(table, f"Missing vtable {vtable}")
+        self.assertEqual(table[1], f"[{', '.join(entries)}]")
+
     def test_no_suspend_impl_dispatches_from_native_and_suspending_callers(self):
         source = self.write("dispatch.kova", """\
 package dispatch
@@ -169,6 +221,8 @@ extern "C" fn keel_coro_yield()
 
 pub trait Calculator {
     fn calculate(self, multiplier: i64, offset: i64) -> i64
+    @no_suspend
+    fn read_base(self) -> i64
 }
 struct Direct { base: i64 }
 impl Calculator for Direct {
@@ -176,10 +230,17 @@ impl Calculator for Direct {
     fn calculate(self, multiplier: i64, offset: i64) -> i64 {
         return self.base * multiplier + offset
     }
+    @no_suspend
+    fn read_base(self) -> i64 { return self.base }
 }
 
 fn dispatch(value: dyn Calculator, multiplier: i64, offset: i64) -> i64 {
     return value.calculate(multiplier, offset)
+}
+
+@no_suspend
+fn dispatch_no_suspend(value: dyn Calculator) -> i64 {
+    return value.read_base()
 }
 
 fn across_yield(value: dyn Calculator) -> i64 {
@@ -191,6 +252,7 @@ fn across_yield(value: dyn Calculator) -> i64 {
 fn main() -> i64 {
     let value: dyn Calculator = Direct { base: 13 }
     assert_eq(dispatch(value, 7, 4), 95)
+    assert_eq(dispatch_no_suspend(value), 13)
     let manager = TaskMgr.isolated(2, 0)
     defer manager.destroy()
     manager.spawn(move || {
@@ -200,17 +262,11 @@ fn main() -> i64 {
     return 0
 }
 """)
-        ir = self.command(KOVA, "check", source, "--emit-llvm", "--opt=0", "--coro-mode=stackful")
-        [thunk] = [line for line in ir.splitlines() if line.startswith("define internal i64 ")
-                   and "keel_vthunk_" in line and "calculate" in line]
-        self.assertRegex(thunk, r'\(ptr %[^,]+, i64 %[^,]+, i64 %[^)]+\)')
-        attributes = re.search(r" #([0-9]+)", thunk)
-        if attributes:
-            thunk += next(line for line in ir.splitlines() if line.startswith(f"attributes #{attributes[1]} ="))
-        self.assertIn('"keel.no_suspend"', thunk)
         executable = self.executable()
         for mode, optimization in (("stackful", "--opt=0"), ("stackless", "--release")):
             with self.subTest(mode=mode):
+                ir = self.command(KOVA, "check", source, "--emit-llvm", "--opt=0", f"--coro-mode={mode}")
+                self.assert_vtable_thunk_abi(ir)
                 self.command(KOVA, "build", source, f"--coro-mode={mode}", optimization, "-o", executable)
                 self.command(executable)
 
