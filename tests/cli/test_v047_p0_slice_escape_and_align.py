@@ -45,6 +45,28 @@ fn leak() -> {ty} {{
 """)
                 self.assertEqual([d["code"] for d in self.kova.diagnostics(source)], ["E0712"])
 
+    def test_mutable_writeback_escape(self):
+        for body in ("""
+    if true {
+        let s = "abc"
+        stash(mut dest, s.as_bytes())
+    }
+""", """
+    let s = "abc"
+    stash(mut dest, s.as_bytes())
+    return dest
+"""):
+            with self.subTest(body=body):
+                result = " -> []u8" if "return" in body else ""
+                source = self.kova.source("writeback.kova", f"""
+fn stash(mut out: []u8, input: []u8) {{ out = input }}
+fn leak(initial: []u8){result} {{
+    let mut dest = initial
+    {body}
+}}
+""")
+                self.assertEqual([d["code"] for d in self.kova.diagnostics(source)], ["E0712"])
+
     def test_stack_slice_cannot_escape_inside_struct(self):
         for expression in ("return Wrap { s: items[..] }", "Wrap { s: items[..] }"):
             with self.subTest(expression=expression):
