@@ -1,0 +1,70 @@
+// Flight-recorder policy called with the native writer and fatal guards held.
+package rt.obs.flight_recorder
+
+import rt.atomic.{atomic_store_u64}
+
+@repr(.c)
+struct LockEdge {
+    valid: u32,
+    resource_id: u32,
+    hold_site_id: u32,
+    wait_site_id: u32,
+    owner: u64,
+    waiter: u64,
+}
+
+@export("keel_obs_flight_update_edges")
+fn update_edges(count: *mut u32, edge_slots: *mut LockEdge, lock_slots: *mut usize,
+    lock: usize, requested: *const LockEdge, capacity: u32) {
+    let edges = builtin.lossy_to[i64](builtin.addr(edge_slots))
+    let locks = builtin.lossy_to[i64](builtin.addr(lock_slots))
+    let edge = unsafe { *requested }
+    let mut length = builtin.to[i64](unsafe { *count })
+    let mut index: i64 = 0
+    if edge.owner != 0 {
+        while index < length && unsafe { ptr_load[LockEdge](edges, index).waiter != edge.waiter } {
+            index = index.wrapping_add(1)
+        }
+        if index < builtin.to[i64](capacity) {
+            unsafe {
+                ptr_store[LockEdge](edges, index, edge)
+                ptr_store[usize](locks, index, lock)
+                if index == length { *count = builtin.lossy_to[u32](length.wrapping_add(1)) }
+            }
+        }
+        return
+    }
+
+    while index < length {
+        unsafe {
+            if ptr_load[usize](locks, index) == lock &&
+                (edge.waiter == 0 || ptr_load[LockEdge](edges, index).waiter == edge.waiter) {
+                length = length.wrapping_sub(1)
+                ptr_store[LockEdge](edges, index, ptr_load[LockEdge](edges, length))
+                ptr_store[usize](locks, index, ptr_load[usize](locks, length))
+            } else {
+                index = index.wrapping_add(1)
+            }
+        }
+    }
+    unsafe { *count = builtin.lossy_to[u32](length) }
+}
+
+@export("keel_obs_flight_allocator_totals")
+fn allocator_totals(active_ledgers: *const u64, resident_ledgers: *const u64, count: usize, published: usize) {
+    let active = builtin.lossy_to[i64](builtin.addr(active_ledgers))
+    let resident = builtin.lossy_to[i64](builtin.addr(resident_ledgers))
+    let mut active_sum: u64 = 0
+    let mut resident_sum: u64 = 0
+    let mut index: usize = 0
+    while index < count {
+        let offset = builtin.lossy_to[i64](index).wrapping_mul(8)
+        if active != 0 { active_sum = active_sum.wrapping_add(unsafe { ptr_load[u64](active.wrapping_add(offset), 0) }) }
+        if resident != 0 { resident_sum = resident_sum.wrapping_add(unsafe { ptr_load[u64](resident.wrapping_add(offset), 0) }) }
+        index = index.wrapping_add(1)
+    }
+    let fragmentation = if resident_sum > active_sum { resident_sum.wrapping_sub(active_sum) } else { 0 as u64 }
+    atomic_store_u64(published, active_sum, .Relaxed)
+    atomic_store_u64(published.wrapping_add(8), resident_sum, .Relaxed)
+    atomic_store_u64(published.wrapping_add(16), fragmentation, .Release)
+}

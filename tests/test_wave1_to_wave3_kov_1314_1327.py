@@ -68,7 +68,9 @@ class TestWave1ToWave3Kov1314To1327(unittest.TestCase):
 
         # KOV-1315 (including E0925 zero-std check on runtime/obs/host_sampler_linux.kova)
         self.assertIn("keel_sl_heartbeat_flatten_sites", rt_sl)
-        self.assertIn("flight_classify", flight_watchdog)
+        self.assertIn("keel_obs_flight_watchdog_run", flight_watchdog)
+        flight_policy = (ROOT / "runtime/obs/flight_watchdog.kova").read_text()
+        self.assertIn("flight_classify", flight_policy)
         self.assertNotIn("import std.", host_sampler)
         self.assertIn("pub fn classify_worker_stall(", host_sampler)
 

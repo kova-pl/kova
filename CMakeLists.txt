@@ -1665,6 +1665,12 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
     add_executable(kova-seed-boot bootstrap/boot_from_kir.c $<TARGET_OBJECTS:keel_seed_wait_stubs>
         ${_keel_seed_causal_inputs} ${_keel_seed_cold_inputs} ${_keel_seed_cancel_inputs} ${_keel_seed_mem_inputs})
     target_link_libraries(kova-seed-boot PRIVATE ${_keel_static_tls_target} keel_llvm_bridge keel_rt)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        target_sources(kova-seed-boot PRIVATE bootstrap/seed_flight_compat.c)
+        if(TARGET keel_bootstrap_wait_core)
+            target_sources(keel_bootstrap_wait_core PRIVATE bootstrap/seed_flight_compat.c)
+        endif()
+    endif()
     if(TARGET keel_bootstrap_wait_core)
         target_link_libraries(kova-seed-boot PRIVATE keel_bootstrap_wait_core)
     endif()
@@ -2227,29 +2233,40 @@ elseif(APPLE)
         list(APPEND _kova_rt_target_args "--target=${CMAKE_SYSTEM_PROCESSOR}-apple-macosx${_kova_rt_macos_min}")
     endif()
 endif()
-# Build this object even when the native core archive comes from the cache.
-set(_keel_obs_object "${CMAKE_CURRENT_BINARY_DIR}/kova_rt/obs_c_abi_exports${CMAKE_C_OUTPUT_EXTENSION}")
-set(_keel_obs_source_deps ${_kova_rt_sources})
-set(_keel_obs_rewrite)
-if(KOVA_USE_EXACT_DEPFILE)
-    set(_keel_obs_source_deps "${_keel_obs_exports}" "${_keel_rewrite_depfile}")
-    set(_keel_obs_rewrite COMMAND "${Python3_EXECUTABLE}" "${_keel_rewrite_depfile}"
-        ${_kova_rt_source_membership_args} "${_keel_obs_object}.d" "${_keel_obs_object}")
+# The standalone observation archive needs its Kova objects even when the
+# native core archive comes from the cache.
+set(_keel_obs_roots "${_keel_obs_exports}")
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    foreach(stem IN ITEMS flight_recorder flight_watchdog)
+        list(APPEND _keel_obs_roots "${CMAKE_CURRENT_SOURCE_DIR}/runtime/obs/${stem}.kova")
+        list(APPEND _keel_flight_objects "${CMAKE_CURRENT_BINARY_DIR}/kova_rt/obs_${stem}${CMAKE_C_OUTPUT_EXTENSION}")
+    endforeach()
 endif()
-keel_depfile_args("${_keel_obs_object}.d")
-add_custom_command(OUTPUT "${_keel_obs_object}"
-    COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/kova_rt"
-    COMMAND ${_keel_stage1_bootstrap_env} "${_keel_runtime_compiler}" build "${_keel_obs_exports}"
-        --emit-obj --export-only --release ${_kova_rt_target_args} -o "${_keel_obs_object}" ${depfile_arg}
-    ${_keel_obs_rewrite}
-    DEPENDS "${_keel_runtime_compiler}" "${_keel_backend_rsp}" ${_keel_prebuilt_backend_inputs}
-        ${_keel_stage1_dll} ${_keel_obs_source_deps}
-    ${depfile_keyword}
-    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-    COMMENT "Compiling native Kova observation exports"
-    VERBATIM)
-set_source_files_properties("${_keel_obs_object}" PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
-target_sources(keel_rt_obs_stub PRIVATE "${_keel_obs_object}")
+foreach(source IN LISTS _keel_obs_roots)
+    get_filename_component(stem "${source}" NAME_WE)
+    set(object "${CMAKE_CURRENT_BINARY_DIR}/kova_rt/obs_${stem}${CMAKE_C_OUTPUT_EXTENSION}")
+    set(source_deps ${_kova_rt_sources})
+    set(rewrite)
+    if(KOVA_USE_EXACT_DEPFILE)
+        set(source_deps "${source}" "${_keel_rewrite_depfile}")
+        set(rewrite COMMAND "${Python3_EXECUTABLE}" "${_keel_rewrite_depfile}"
+            ${_kova_rt_source_membership_args} "${object}.d" "${object}")
+    endif()
+    keel_depfile_args("${object}.d")
+    add_custom_command(OUTPUT "${object}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/kova_rt"
+        COMMAND ${_keel_stage1_bootstrap_env} "${_keel_runtime_compiler}" build "${source}"
+            --emit-obj --export-only --release ${_kova_rt_target_args} -o "${object}" ${depfile_arg}
+        ${rewrite}
+        DEPENDS "${_keel_runtime_compiler}" "${_keel_backend_rsp}" ${_keel_prebuilt_backend_inputs}
+            ${_keel_stage1_dll} ${source_deps}
+        ${depfile_keyword}
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        COMMENT "Compiling native Kova observation object ${stem}"
+        VERBATIM)
+    set_source_files_properties("${object}" PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
+    target_sources(keel_rt_obs_stub PRIVATE "${object}")
+endforeach()
 # Use relative paths and content digests so this stamp survives a checkout
 # move and detects file additions, edits, and removals before using an archive.
 set(_kova_rt_source_manifest "${CMAKE_CURRENT_BINARY_DIR}/kova_rt_core.inputs")
@@ -2356,6 +2373,7 @@ elseif(_keel_development_config AND NOT KEEL_PREBUILT_RUNTIME_DIR AND _keel_llvm
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_cancel_stubs.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_core_compat.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_sim_stubs.c"
+                "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_flight_compat.c"
                 ${_keel_seed_context_source}
                 "${CMAKE_CURRENT_SOURCE_DIR}/scripts/gen_backend_rsp.py"
                 "${CMAKE_CURRENT_SOURCE_DIR}/scripts/ci_cache_helper.py"
@@ -2417,7 +2435,7 @@ else()
         list(APPEND _kova_rt_objects "${object}")
     endforeach()
     set_source_files_properties(${_kova_rt_objects} PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
-    add_library(kova_rt_core STATIC ${_kova_rt_objects})
+    add_library(kova_rt_core STATIC ${_kova_rt_objects} ${_keel_flight_objects})
     set_target_properties(kova_rt_core PROPERTIES LINKER_LANGUAGE C PREFIX "lib" SUFFIX ".a")
     if(_keel_runtime-core_cache_artifact)
         keel_publish_toolchain_cache(kova_rt_core runtime-core)
@@ -2731,7 +2749,7 @@ add_test(NAME kova_effect_report_cli
 set_tests_properties(kova_effect_report_cli PROPERTIES TIMEOUT 180)
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    add_executable(kova_flight_recorder_tests runtime/obs/tests/flight_recorder_test.c)
+    add_executable(kova_flight_recorder_tests runtime/obs/tests/flight_recorder_test.c ${_keel_flight_objects})
     set_target_properties(kova_flight_recorder_tests PROPERTIES C_STANDARD 11)
     target_include_directories(kova_flight_recorder_tests PRIVATE runtime/abi/include runtime/native)
     target_link_libraries(kova_flight_recorder_tests PRIVATE Threads::Threads)

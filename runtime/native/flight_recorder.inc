@@ -452,6 +452,19 @@ static inline void flight_publish_wait(uint16_t kind, keel_wait_identity_t id) {
 enum { KEEL_FLIGHT_ERR_CAUSAL_LINK = 0x103 };
 #endif
 
+void keel_obs_flight_update_edges(uint32_t* count, keel_obs_shm_lock_edge_t* edges,
+                                  const void** locks, const void* lock,
+                                  const keel_obs_shm_lock_edge_t* edge, uint32_t capacity);
+void keel_obs_flight_allocator_totals(const uint64_t* active, const uint64_t* resident, size_t count,
+                                      _Atomic uint64_t* published);
+
+_Static_assert(sizeof(keel_obs_shm_lock_edge_t) == 32, "flight lock edge layout");
+_Static_assert(offsetof(keel_obs_shm_header_t, allocator_resident_bytes) ==
+               offsetof(keel_obs_shm_header_t, allocator_active_bytes) + 8 &&
+               offsetof(keel_obs_shm_header_t, allocator_fragmentation_bytes) ==
+               offsetof(keel_obs_shm_header_t, allocator_active_bytes) + 16,
+               "flight allocator totals layout");
+
 /* Called under flight_lock. A zero owner clears matching edges. A zero
  * waiter clears every edge for the resource on release. */
 static void flight_update_lock_edges(flight_writer_t* writer, const void* lock,
@@ -465,26 +478,8 @@ static void flight_update_lock_edges(flight_writer_t* writer, const void* lock,
     uint64_t seq = atomic_load_explicit(&hdr->seqlock, memory_order_relaxed);
     atomic_store_explicit(&hdr->seqlock, seq + 1u, memory_order_relaxed);
     atomic_thread_fence(memory_order_release);
-    uint32_t i = 0;
-    if (edge.owner_task_id_gen) {
-        while (i < hdr->lock_edge_count && hdr->lock_edges[i].waiter_task_id_gen != edge.waiter_task_id_gen) ++i;
-        if (i < KEEL_OBS_MAX_LOCK_EDGES) {
-            hdr->lock_edges[i] = edge;
-            writer->edge_locks[i] = lock;
-            if (i == hdr->lock_edge_count) ++hdr->lock_edge_count;
-        }
-    } else {
-        while (i < hdr->lock_edge_count) {
-            if (writer->edge_locks[i] == lock && (!edge.waiter_task_id_gen ||
-                hdr->lock_edges[i].waiter_task_id_gen == edge.waiter_task_id_gen)) {
-                uint32_t last = --hdr->lock_edge_count;
-                hdr->lock_edges[i] = hdr->lock_edges[last];
-                writer->edge_locks[i] = writer->edge_locks[last];
-            } else {
-                ++i;
-            }
-        }
-    }
+    keel_obs_flight_update_edges(&hdr->lock_edge_count, hdr->lock_edges,
+                                 writer->edge_locks, lock, &edge, KEEL_OBS_MAX_LOCK_EDGES);
     atomic_store_explicit(&hdr->seqlock, seq + 2u, memory_order_release);
     atomic_flag_clear_explicit(&flight_process_fatal_busy, memory_order_release);
     flight_release_fatal();
@@ -701,16 +696,8 @@ void keel_obs_shm_oob_sample_allocator_frag(keel_obs_shm_oob_handle_t* h,
                                             const uint64_t* thread_resident_ledgers,
                                             size_t thread_count) {
     if (!h || !h->hdr) return;
-    uint64_t active_sum = 0u;
-    uint64_t resident_sum = 0u;
-    for (size_t i = 0; i < thread_count; ++i) {
-        if (thread_active_ledgers) active_sum += thread_active_ledgers[i];
-        if (thread_resident_ledgers) resident_sum += thread_resident_ledgers[i];
-    }
-    uint64_t frag = resident_sum > active_sum ? (resident_sum - active_sum) : 0u;
-    atomic_store_explicit(&h->hdr->allocator_active_bytes, active_sum, memory_order_relaxed);
-    atomic_store_explicit(&h->hdr->allocator_resident_bytes, resident_sum, memory_order_relaxed);
-    atomic_store_explicit(&h->hdr->allocator_fragmentation_bytes, frag, memory_order_release);
+    keel_obs_flight_allocator_totals(thread_active_ledgers, thread_resident_ledgers, thread_count,
+                                     &h->hdr->allocator_active_bytes);
 }
 
 int keel_obs_shm_oob_read_ro(const char* file_path, keel_obs_shm_fatal_v1_t* out_fatal,
