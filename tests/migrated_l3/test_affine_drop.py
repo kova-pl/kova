@@ -280,3 +280,14 @@ fn f() {
 }
 """)
         self.assertIn("E0709", self.diagnostic_codes(source))
+
+    def test_array_transfer_overlapping_and_distinct(self):
+        self.assert_drops("""
+fn transfer(i: i64) {
+    let mut items: [2]Ticket = [Ticket { n: 1 }, Ticket { n: 2 }]
+    items[0] = move items[0]
+    items[0] = move items[i]
+    println("0")
+}
+fn main() { transfer(0); transfer(1) }
+""", [0, 2, 1, 1, 0, 2])
