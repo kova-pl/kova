@@ -1,0 +1,96 @@
+package rt.fs.file
+
+import rt.fs.beneath.{CREATE, NOT_FILE, READ, WRITE, close, info, regular}
+import rt.fs.views.{DENIED, FS_READ, FS_WRITE, INVALID, LIMIT, OK, OTHER, PathView, keel_cap_require, store}
+import rt.fs.walk.{Walk, walk, walk_close}
+
+pub const CHUNK: usize = 1073741824
+
+@no_suspend
+pub extern "C" fn keel_pal_fs_transfer(fd: i64, offset: i64, data: usize, size: usize, kind: i32) -> i64
+
+pub fn valid_range(offset: u64, size: usize) -> bool {
+    let limit: u64 = 9223372036854775807
+    return offset <= limit && builtin.to[u64](size) <= limit - offset
+}
+
+pub fn open_at(location: Walk, mode: u32) -> i64 {
+    return regular(location.root, location.parent, location.relative, location.leaf, location.leaf, mode)
+}
+
+pub fn open_read(fs: usize, path: PathView) -> i64 {
+    if !unsafe { keel_cap_require(FS_READ) } { return -builtin.to[i64](DENIED) }
+    let location = walk(fs, path, false, false) catch error { return -builtin.to[i64](error) }
+    defer walk_close(location)
+    return open_at(location, READ)
+}
+
+pub fn transfer(fd: i64, offset: u64, data: usize, size: usize, write: bool, count_out: usize) -> i32 {
+    let mut count: usize = 0
+    let mut result = OK
+    while count < size {
+        let remaining = size - count
+        let length = if remaining < CHUNK { remaining } else { CHUNK }
+        let pos = builtin.lossy_to[i64](offset + builtin.to[u64](count))
+        let n = unsafe { keel_pal_fs_transfer(fd, pos, data + count, length, if write { 1 } else { 0 }) }
+        if n < 0 {
+            result = builtin.lossy_to[i32](-n)
+            break
+        }
+        if n == 0 {
+            if write { result = OTHER }
+            break
+        }
+        count += builtin.lossy_to[usize](n)
+    }
+    if count_out != 0 { store[usize](count_out, count) }
+    return result
+}
+
+fn open_error(fd: i64) -> i32 {
+    let error = builtin.lossy_to[i32](-fd)
+    return if error == NOT_FILE { INVALID } else { error }
+}
+
+pub fn read_at(fs: usize, path: PathView, offset: u64, data: usize, size: usize, out: usize) -> i32 {
+    if out != 0 { store[usize](out, 0) }
+    if data == 0 && size != 0 { return OTHER }
+    if !valid_range(offset, size) { return LIMIT }
+    let fd = open_read(fs, path)
+    if fd < 0 { return open_error(fd) }
+    defer close(fd)
+    return transfer(fd, offset, data, size, false, out)
+}
+
+pub fn write_at(fs: usize, path: PathView, offset: u64, data: usize, size: usize, out: usize) -> i32 {
+    if out != 0 { store[usize](out, 0) }
+    if !unsafe { keel_cap_require(FS_WRITE) } { return DENIED }
+    if data == 0 && size != 0 { return OTHER }
+    if !valid_range(offset, size) { return LIMIT }
+    let location = walk(fs, path, false, false) catch error { return error }
+    defer walk_close(location)
+    let fd = open_at(location, WRITE | CREATE)
+    if fd < 0 { return open_error(fd) }
+    defer close(fd)
+    return transfer(fd, offset, data, size, true, out)
+}
+
+pub fn read_bounded(fs: usize, path: PathView, data: usize, limit: usize, out: usize) -> i32 {
+    if out != 0 { store[usize](out, 0) }
+    let fd = open_read(fs, path)
+    if fd < 0 { return open_error(fd) }
+    defer close(fd)
+    let details = info(fd, 0)
+    if details.kind < 0 { return -details.kind }
+    if details.size > builtin.to[u64](limit) || (data != 0 && !valid_range(0, limit)) { return LIMIT }
+    if data == 0 {
+        if out != 0 { store[usize](out, builtin.lossy_to[usize](details.size)) }
+        return OK
+    }
+    let status = transfer(fd, 0, data, limit, false, out)
+    if status != OK { return status }
+    // Recheck length after reading in case a writer extended the inode.
+    let after = info(fd, 0)
+    if after.kind < 0 { return -after.kind }
+    return if after.size > builtin.to[u64](limit) { LIMIT } else { OK }
+}

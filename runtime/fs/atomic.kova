@@ -1,0 +1,145 @@
+package rt.fs.atomic
+
+import rt.fs.beneath.{
+    CREATE, EXCLUSIVE, READ, WRITE, close, keel_pal_fs_mkdir, keel_pal_fs_rename, keel_pal_fs_sync,
+    keel_pal_fs_unlink, regular, same_entry,
+}
+import rt.fs.file.{transfer, valid_range}
+import rt.fs.root.{acquire_handle, release_handle, root_of}
+import rt.fs.beneath.{Root}
+import rt.fs.views.{
+    BUSY, CLOSED, DENIED, FS_WRITE, INVALID, LIMIT, MISSING, OK, OTHER, PathView, READ_ONLY,
+    c_path, free, keel_cap_require, load, malloc, store, strcmp,
+}
+import rt.fs.walk.{Walk, confined, kind, walk, walk_close}
+
+@no_suspend
+extern "C" fn keel_pal_fs_entropy(bytes: usize, size: usize) -> bool
+
+@no_suspend
+pub extern "C" fn keel_pal_fs_clone(fd: i64, parent: i64, name: usize) -> i32
+@no_suspend
+pub extern "C" fn keel_pal_fs_chmod(fd: i64, mode: i32) -> i32
+
+const TEMP_ATTEMPTS: i64 = 16
+const TEMP_DIR_BYTES: usize = 23
+const TEMP_FILE_BYTES: usize = 39
+
+pub struct Temporary {
+    pub fd: i64,
+    pub name: usize,
+}
+
+fn temp_name(name: usize, digits: usize) -> bool {
+    if !unsafe { keel_pal_fs_entropy(name + 6, digits / 2) } { return false }
+    let prefix: [6]u8 = [46, 107, 101, 101, 108, 45]
+    for i in 0..6 { store[u8](name + builtin.lossy_to[usize](i), prefix[i]) }
+    let mut index = digits / 2
+    while index > 0 {
+        index -= 1
+        let byte = load[u8](name + 6 + index)
+        let high = byte >> 4
+        let low = byte & 15
+        store[u8](name + 6 + index * 2, if high < 10 { high + 48 } else { high + 87 })
+        store[u8](name + 7 + index * 2, if low < 10 { low + 48 } else { low + 87 })
+    }
+    store[u8](name + 6 + digits, 0)
+    return true
+}
+
+pub fn temp_dir(fs: usize, out: usize, capacity: usize) -> i32 {
+    if !unsafe { keel_cap_require(FS_WRITE) } { return DENIED }
+    let address = root_of(fs)
+    if address == 0 { return CLOSED }
+    if out == 0 || capacity < TEMP_DIR_BYTES { return LIMIT }
+    let root = load[Root](address)
+    if root.canonical != 0 && !unsafe { keel_pal_fs_path_beneath(root.handle, root.canonical) } { return DENIED }
+    for _ in 0..TEMP_ATTEMPTS {
+        if !temp_name(out, 16) { return OTHER }
+        let status = unsafe { keel_pal_fs_mkdir(root.handle, out) }
+        if status != BUSY { return status }
+    }
+    return BUSY
+}
+
+@no_suspend
+extern "C" fn keel_pal_fs_path_beneath(fd: i64, root: usize) -> bool
+
+pub fn temporary(at: Walk, avoid: usize) -> Result[Temporary, i32] {
+    let name = unsafe { malloc(TEMP_FILE_BYTES) }
+    if name == 0 { return Err(OTHER) }
+    let mut status = BUSY
+    for _ in 0..TEMP_ATTEMPTS {
+        if !temp_name(name, 32) {
+            status = OTHER
+            break
+        }
+        if avoid != 0 && unsafe { strcmp(avoid, name) == 0 } { continue }
+        let fd = regular(at.root, at.parent, at.relative, at.leaf, name, WRITE | CREATE | EXCLUSIVE)
+        if fd >= 0 { return Ok(Temporary { fd: fd, name: name }) }
+        status = builtin.lossy_to[i32](-fd)
+        if status != BUSY { break }
+    }
+    unsafe { free(name) }
+    return Err(status)
+}
+
+pub fn release_temp(temp: Temporary) {
+    close(temp.fd)
+    unsafe { free(temp.name) }
+}
+
+fn verify_temp(stage: Walk, temp: Temporary) -> i32 {
+    let status = confined(stage)
+    if status != OK { return status }
+    return if same_entry(temp.fd, stage.parent, temp.name) { OK } else { DENIED }
+}
+
+pub fn discard(stage: Walk, temp: Temporary) -> i32 {
+    let status = verify_temp(stage, temp)
+    if status != OK { return status }
+    return unsafe { keel_pal_fs_unlink(stage.parent, temp.name, false) }
+}
+
+pub fn publish(stage: Walk, temp: Temporary, target: Walk, readonly: bool) -> i32 {
+    let owned = verify_temp(stage, temp)
+    if owned != OK { return owned }
+    let status = confined(target)
+    if status != OK { return status }
+    return unsafe { keel_pal_fs_rename(temp.fd, stage.parent, temp.name, target.parent, target.leaf, readonly) }
+}
+
+pub fn write_atomic(fs: usize, readonly: bool, path: PathView, data: usize, size: usize) -> i32 {
+    if readonly { return READ_ONLY }
+    if !unsafe { keel_cap_require(FS_WRITE) } { return DENIED }
+    if data == 0 && size != 0 { return OTHER }
+    if !valid_range(0, size) { return LIMIT }
+    let target = walk(fs, path, false, false) catch error { return error }
+    defer walk_close(target)
+    let entry = kind(target)
+    if entry < 0 && entry != -MISSING { return -entry }
+    if entry >= 0 && entry != 1 { return INVALID }
+    let temp = temporary(target, target.leaf) catch error { return error }
+    defer release_temp(temp)
+    let mut status = transfer(temp.fd, 0, data, size, true, 0)
+    if status == OK { status = unsafe { keel_pal_fs_sync(temp.fd, 0) } }
+    if status == OK { status = publish(target, temp, target, false) }
+    if status != OK && discard(target, temp) == DENIED { return DENIED }
+    return status
+}
+
+pub fn rename(id: i64, from: usize, to: usize) -> i32 {
+    if !unsafe { keel_cap_require(FS_WRITE) } { return DENIED }
+    if id == 0 || from == 0 || to == 0 { return OTHER }
+    let fs = acquire_handle(id)
+    defer release_handle(fs)
+    let source = walk(fs, c_path(from), false, false) catch error { return error }
+    defer walk_close(source)
+    let target = walk(fs, c_path(to), false, false) catch error { return error }
+    defer walk_close(target)
+    let original = confined(source)
+    if original != OK { return original }
+    let destination = confined(target)
+    if destination != OK { return destination }
+    return unsafe { keel_pal_fs_rename(-1, source.parent, source.leaf, target.parent, target.leaf, false) }
+}

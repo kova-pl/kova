@@ -2162,6 +2162,8 @@ endif()
 file(GLOB _kova_rt_subsystem_candidates CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/*/c_abi_exports.kova"
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/*/c_abi_exports.kova")
+# Filesystem exports are linked with the native FS PAL.
+list(FILTER _kova_rt_subsystem_candidates EXCLUDE REGEX "/fs/c_abi_exports\\.kova$")
 set(_kova_rt_subsystem_roots)
 foreach(piece IN LISTS _kova_rt_subsystem_candidates)
     string(REGEX REPLACE "\\.(kova|keel)$" "" stem "${piece}")

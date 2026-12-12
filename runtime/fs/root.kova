@@ -1,0 +1,146 @@
+package rt.fs.root
+
+import rt.fs.beneath.{
+    Root, UNSUPPORTED, close, info, keel_pal_fs_getpath, keel_pal_fs_open_root,
+}
+import rt.fs.views.{
+    DENIED, FS_READ, FS_WRITE, INVALID, OK, OTHER, calloc, free, keel_cap_require, load, malloc, store,
+}
+
+@no_suspend
+extern "C" fn keel_pal_fs_registry_lock() -> usize
+@no_suspend
+extern "C" fn keel_pal_fs_registry_unlock()
+
+@repr(.c)
+struct Owned {
+    root: usize,
+    next: usize,
+    references: usize,
+    id: i64,
+}
+
+pub fn root_of(fs: usize) -> usize {
+    return if fs == 0 { 0 } else { load[usize](fs) }
+}
+
+pub fn destroy(fs: usize) {
+    let address = root_of(fs)
+    if address == 0 { return }
+    let root = load[Root](address)
+    close(root.handle)
+    unsafe {
+        free(root.canonical)
+        free(address)
+    }
+    store[usize](fs, 0)
+}
+
+pub fn init(fs: usize, path: usize) -> i32 {
+    if fs == 0 { return OTHER }
+    store[usize](fs, 0)
+    if !unsafe { keel_cap_require(FS_READ) || keel_cap_require(FS_WRITE) } { return DENIED }
+    if path == 0 || load[u8](path) == 0 { return INVALID }
+    let handle = unsafe { keel_pal_fs_open_root(path) }
+    if handle < 0 { return builtin.lossy_to[i32](-handle) }
+    let details = info(handle, 0)
+    if details.kind != 2 {
+        close(handle)
+        return if details.kind < 0 { -details.kind } else { INVALID }
+    }
+    let address = unsafe { malloc(builtin.lossy_to[usize](sizeof[Root]())) }
+    let mut canonical = unsafe { malloc(1024) }
+    if address == 0 || canonical == 0 {
+        close(handle)
+        unsafe { free(address); free(canonical) }
+        return OTHER
+    }
+    let result = unsafe { keel_pal_fs_getpath(handle, canonical) }
+    if result != OK {
+        unsafe { free(canonical) }
+        canonical = 0
+        if result != UNSUPPORTED {
+            close(handle)
+            unsafe { free(address) }
+            return result
+        }
+    }
+    store[Root](address, Root { handle: handle, canonical: canonical, device: details.device })
+    store[usize](fs, address)
+    return OK
+}
+
+fn owned_link(registry: usize, id: i64) -> usize {
+    let mut link = registry + 8
+    let mut current = load[usize](link)
+    while current != 0 && load[Owned](current).id != id {
+        link = current + builtin.lossy_to[usize](sizeof[usize]())
+        current = load[usize](link)
+    }
+    return link
+}
+
+pub fn open_handle(path: usize, status_out: usize) -> i64 {
+    let owned = unsafe { calloc(1, builtin.lossy_to[usize](sizeof[Owned]())) }
+    if owned == 0 {
+        store[i32](status_out, OTHER)
+        return 0
+    }
+    let status = init(owned, path)
+    store[i32](status_out, status)
+    if status != OK {
+        unsafe { free(owned) }
+        return 0
+    }
+    let registry = unsafe { keel_pal_fs_registry_lock() }
+    let last = load[i64](registry)
+    if last == 9223372036854775807 {
+        unsafe { keel_pal_fs_registry_unlock() }
+        destroy(owned)
+        unsafe { free(owned) }
+        store[i32](status_out, OTHER)
+        return 0
+    }
+    let id = last + 1
+    store[Owned](owned, Owned { root: root_of(owned), next: load[usize](registry + 8), references: 1, id: id })
+    store[i64](registry, id)
+    store[usize](registry + 8, owned)
+    unsafe { keel_pal_fs_registry_unlock() }
+    return id
+}
+
+pub fn acquire_handle(id: i64) -> usize {
+    if id <= 0 { return 0 }
+    let registry = unsafe { keel_pal_fs_registry_lock() }
+    let owned = load[usize](owned_link(registry, id))
+    if owned != 0 {
+        let mut entry = load[Owned](owned)
+        entry.references += 1
+        store[Owned](owned, entry)
+    }
+    unsafe { keel_pal_fs_registry_unlock() }
+    return owned
+}
+
+pub fn release_handle(owned: usize) {
+    if owned == 0 { return }
+    let _registry = unsafe { keel_pal_fs_registry_lock() }
+    let mut entry = load[Owned](owned)
+    entry.references -= 1
+    store[Owned](owned, entry)
+    unsafe { keel_pal_fs_registry_unlock() }
+    if entry.references == 0 {
+        destroy(owned)
+        unsafe { free(owned) }
+    }
+}
+
+pub fn destroy_id(id: i64) {
+    if id <= 0 { return }
+    let registry = unsafe { keel_pal_fs_registry_lock() }
+    let link = owned_link(registry, id)
+    let owned = load[usize](link)
+    if owned != 0 { store[usize](link, load[Owned](owned).next) }
+    unsafe { keel_pal_fs_registry_unlock() }
+    release_handle(owned)
+}

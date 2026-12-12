@@ -1,0 +1,120 @@
+package rt.fs.beneath
+
+import rt.fs.views.{DENIED, INVALID, OK, c_path, load, store}
+
+pub const READ: u32 = 1
+pub const WRITE: u32 = 2
+pub const CREATE: u32 = 4
+pub const EXCLUSIVE: u32 = 8
+pub const TRUNCATE: u32 = 16
+pub const APPEND: u32 = 32
+pub const DIRECTORY: u32 = 64
+pub const ATTRIBUTES: u32 = 128
+pub const DELETE: u32 = 256
+pub const LOCK: u32 = 512
+pub const TOUCH: u32 = 1024
+pub const UNSUPPORTED: i32 = 15
+pub const NOT_FILE: i32 = 13
+pub const NOT_DIR: i32 = 14
+
+@repr(.c)
+pub struct Info {
+    pub device: u64,
+    pub inode: u64,
+    pub size: u64,
+    pub modified: i64,
+    pub changed: i64,
+    pub mode: u32,
+    pub kind: i32,
+}
+
+@repr(.c)
+pub struct Root {
+    pub handle: i64,
+    pub canonical: usize,
+    pub device: u64,
+}
+
+@no_suspend
+pub extern "C" fn keel_pal_fs_open_root(path: usize) -> i64
+@no_suspend
+pub extern "C" fn keel_pal_fs_open_child(parent: i64, name: usize, mode: u32) -> i64
+@no_suspend
+extern "C" fn keel_pal_fs_open_beneath(root: i64, relative: usize, mode: u32) -> i64
+@no_suspend
+pub extern "C" fn keel_pal_fs_info_at(fd: i64, name: usize) -> Info
+@no_suspend
+pub extern "C" fn keel_pal_fs_close(fd: i64) -> i32
+@no_suspend
+pub extern "C" fn keel_pal_fs_getpath(fd: i64, path: usize) -> i32
+@no_suspend
+extern "C" fn keel_pal_fs_path_beneath(fd: i64, root: usize) -> bool
+@no_suspend
+pub extern "C" fn keel_pal_fs_sync(fd: i64, kind: i32) -> i32
+@no_suspend
+pub extern "C" fn keel_pal_fs_mkdir(parent: i64, name: usize) -> i32
+@no_suspend
+pub extern "C" fn keel_pal_fs_unlink(parent: i64, name: usize, directory: bool) -> i32
+@no_suspend
+pub extern "C" fn keel_pal_fs_rename(file: i64, source: i64, from: usize, parent: i64, to: usize, readonly: bool) -> i32
+
+pub fn info(fd: i64, name: usize) -> Info {
+    return unsafe { keel_pal_fs_info_at(fd, name) }
+}
+
+pub fn close(fd: i64) { unsafe { let _ = keel_pal_fs_close(fd) } }
+
+pub fn same_entry(fd: i64, parent: i64, name: usize) -> bool {
+    let opened = info(fd, 0)
+    let entry = info(parent, name)
+    return opened.kind >= 0 && entry.kind >= 0 && opened.device == entry.device && opened.inode == entry.inode
+}
+
+pub fn check_parent(root: Root, parent: i64, relative: usize, leaf: usize) -> i32 {
+    if root.canonical != 0 {
+        return if unsafe { keel_pal_fs_path_beneath(parent, root.canonical) } { OK } else { DENIED }
+    }
+    if parent == root.handle { return OK }
+    let split = leaf - 1
+    let separator = load[u8](split)
+    store[u8](split, 0)
+    let resolved = unsafe { keel_pal_fs_open_beneath(root.handle, relative, DIRECTORY) }
+    store[u8](split, separator)
+    if resolved == -builtin.to[i64](UNSUPPORTED) { return OK }
+    if resolved < 0 { return DENIED }
+    defer close(resolved)
+    let live = info(parent, 0)
+    let expected = info(resolved, 0)
+    return if live.kind == 2 && expected.kind == 2 && live.device == expected.device &&
+        live.inode == expected.inode { OK } else { DENIED }
+}
+
+pub fn open_child(root: Root, parent: i64, relative: usize, leaf: usize, name: usize, mode: u32) -> i64 {
+    // Use the entire path when opening its next component. Private names
+    // are opened from the already checked parent and have no separators.
+    if name == leaf {
+        let fd = unsafe { keel_pal_fs_open_beneath(root.handle, relative, mode) }
+        if fd != -builtin.to[i64](UNSUPPORTED) { return fd }
+    }
+    let confined = check_parent(root, parent, relative, leaf)
+    if confined != OK { return -builtin.to[i64](confined) }
+    return unsafe { keel_pal_fs_open_child(parent, name, mode) }
+}
+
+pub fn regular(root: Root, parent: i64, relative: usize, leaf: usize, name: usize, mode: u32) -> i64 {
+    let fd = open_child(root, parent, relative, leaf, name, mode)
+    if fd < 0 { return fd }
+    let details = info(fd, 0)
+    if details.kind == 1 && details.device == root.device { return fd }
+    close(fd)
+    if details.kind < 0 { return builtin.to[i64](details.kind) }
+    return if details.device != root.device { -builtin.to[i64](DENIED) } else { -builtin.to[i64](INVALID) }
+}
+
+pub fn entry_kind(root: Root, parent: i64, relative: usize, leaf: usize) -> i32 {
+    let status = check_parent(root, parent, relative, leaf)
+    if status != OK { return -status }
+    let entry = info(parent, leaf)
+    if entry.kind == 3 || (entry.kind >= 0 && entry.device != root.device) { return -DENIED }
+    return entry.kind
+}

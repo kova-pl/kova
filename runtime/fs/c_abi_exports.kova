@@ -5,6 +5,13 @@ import rt.fs.views.{
     mount_view, narrow, sim_view, traversal, validate,
 }
 
+import rt.fs.atomic.{rename, temp_dir, write_atomic}
+import rt.fs.beneath.{same_entry}
+import rt.fs.file.{read_at, read_bounded, write_at}
+import rt.fs.root.{acquire_handle, destroy, destroy_id, init, open_handle, release_handle}
+import rt.fs.views.{Read, Remove, Write, c_path, fs_view, READ_ONLY}
+import rt.fs.walk.{kind_id, mkdir_all, remove_entry}
+
 @export("keel_path_has_traversal")
 fn c_path_has_traversal(path: PathView) -> bool { return traversal(path) }
 
@@ -37,3 +44,78 @@ fn c_mountfs_mount(fs: usize, prefix: usize, target: Fs) -> bool { return mount_
 
 @export("keel_mountfs_as_fs")
 fn c_mountfs_as_fs(fs: usize) -> Fs { return mount_view(fs) }
+
+@export("keel_osfs_init")
+fn c_osfs_init(fs: usize, path: usize) -> i32 { return init(fs, path) }
+
+@export("keel_osfs_destroy")
+fn c_osfs_destroy(fs: usize) { destroy(fs) }
+
+@export("keel_osfs_open_handle")
+fn c_osfs_open_handle(path: usize, status: usize) -> i64 { return open_handle(path, status) }
+
+@export("keel_osfs_acquire_handle")
+fn c_osfs_acquire_handle(id: i64) -> usize { return acquire_handle(id) }
+
+@export("keel_osfs_release_handle")
+fn c_osfs_release_handle(fs: usize) { release_handle(fs) }
+
+@export("keel_fs_os_destroy")
+fn c_fs_os_destroy(id: i64) { destroy_id(id) }
+
+@export("keel_osfs_read_at")
+fn c_osfs_read_at(fs: usize, path: PathView, offset: u64, data: usize, size: usize, out: usize) -> i32 {
+    return read_at(fs, path, offset, data, size, out)
+}
+
+@export("keel_osfs_read_at_bytes")
+fn c_osfs_read_at_bytes(id: i64, path: usize, length: usize, offset: u64, data: usize, size: usize, out: usize) -> i32 {
+    let fs = acquire_handle(id)
+    defer release_handle(fs)
+    return read_at(fs, PathView { address: path, size: length }, offset, data, size, out)
+}
+
+@export("keel_osfs_write_at")
+fn c_osfs_write_at(fs: usize, path: PathView, offset: u64, data: usize, size: usize, out: usize) -> i32 {
+    return write_at(fs, path, offset, data, size, out)
+}
+
+@export("keel_osfs_mkdir_all")
+fn c_osfs_mkdir_all(fs: usize, path: PathView) -> i32 { return mkdir_all(fs, path) }
+
+@export("keel_osfs_remove")
+fn c_osfs_remove(fs: usize, path: PathView) -> i32 { return remove_entry(fs, path, true) }
+
+@export("keel_osfs_temp_dir")
+fn c_osfs_temp_dir(fs: usize, output: usize, capacity: usize) -> i32 { return temp_dir(fs, output, capacity) }
+
+@export("keel_fs_os_exists")
+fn c_fs_os_exists(id: i64, path: usize) -> i64 { return if kind_id(id, path) != 0 { 1 } else { 0 } }
+
+@export("keel_fs_os_is_dir")
+fn c_fs_os_is_dir(id: i64, path: usize) -> i64 { return if kind_id(id, path) == 2 { 1 } else { 0 } }
+
+@export("keel_fs_os_is_file")
+fn c_fs_os_is_file(id: i64, path: usize) -> i64 { return if kind_id(id, path) == 1 { 1 } else { 0 } }
+
+@export("keel_fs_os_rename")
+fn c_fs_os_rename(id: i64, from: usize, to: usize) -> i64 { return builtin.to[i64](rename(id, from, to)) }
+
+@export("keel_osfs_same_file_entry")
+fn c_osfs_same_file_entry(fd: i32, parent: i32, name: usize) -> bool {
+    return same_entry(builtin.to[i64](fd), builtin.to[i64](parent), name)
+}
+
+@export("keel_osfs_as_fs")
+fn c_osfs_as_fs(fs: usize) -> Fs {
+    let read: Read = |ctx: usize, path: PathView, data: usize, limit: usize, out: usize| {
+        read_bounded(ctx, path, data, limit, out)
+    }
+    let write: Write = |ctx: usize, readonly: bool, path: PathView, data: usize, size: usize| {
+        write_atomic(ctx, readonly, path, data, size)
+    }
+    let remove: Remove = |ctx: usize, readonly: bool, path: PathView| {
+        return if readonly { READ_ONLY } else { remove_entry(ctx, path, false) }
+    }
+    return fs_view(fs, false, read, write, remove)
+}
