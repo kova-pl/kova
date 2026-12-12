@@ -470,10 +470,9 @@ const PLACEMENT_BIND: i64 = 2
 const PLACEMENT_PARAMETER: i64 = 3
 
 fn track_borrowed_parameter(st: CompilerState, pos: i64, ty: i64) {
-    let kind = aggregate_kind(st, ty)
     // The bundled implementations still use raw views behind their public
     // APIs. Distribution provenance is established by the loader.
-    if (kind == AGG_SLICE || kind == AGG_REF) && !bundled_effect_declaration(st, pos) {
+    if !bundled_effect_declaration(st, pos) && type_contains_slice_or_ref(st, ty) {
         ivec_set(st.var_managers, var_count(st) - 1, PLACEMENT_PARAMETER)
     }
 }
@@ -768,6 +767,11 @@ fn check_arena_escape(st: CompilerState, pos: i64, origin: i64, destination: i64
 }
 
 fn report_arena_escape(st: CompilerState, pos: i64, origin: i64, channel: bool) {
+    if origin > 0 && origin % 4 == PLACEMENT_STACK_SLICE &&
+        !has_decl_flag(read_state_cell(st.current_fn_flags), SCOPED_MUT_BODY_FLAG) {
+        report_error_at(st, pos, "E0712", "a borrowed stack slice or reference cannot escape its lexical scope")
+        return
+    }
     let message = if channel { "a channel cannot transfer a local arena allocation" }
         else if origin % 4 == PLACEMENT_BIND { "`bind[T]` projected view cannot escape its lexical scope" }
         else { "managed reference escapes its local arena manager; use explicit evacuate or Bytes.owned_from_str / owned transfer" }
@@ -833,11 +837,10 @@ fn check_return_placement(st: CompilerState, pos: i64, origin: i64, ty: i64) {
         check_placement_origin_escape(st, pos, origin, 0)
         return
     }
-    // Parameter borrows remain caller-owned when retained inside aggregates.
     let ordinary = unconditional_placement(origin)
-    let parameter_borrow = ordinary == PLACEMENT_PARAMETER && type_reaches(st, ty, 3, 0)
-    if ordinary != 0 && (parameter_borrow || aggregate_kind(st, ty) == AGG_SLICE || aggregate_kind(st, ty) == AGG_REF) &&
-        ordinary % 4 != PLACEMENT_ARENA {
+    let kind = aggregate_kind(st, ty)
+    let arena_aggregate = ordinary % 4 == PLACEMENT_ARENA && placement_scope_depth(ordinary) > 0 && kind != AGG_REF
+    if ordinary != 0 && (arena_aggregate || ordinary % 4 != PLACEMENT_ARENA) && type_contains_slice_or_ref(st, ty) {
         report_error_at(st, pos, "E0712", "cannot return a borrowed slice or reference from this function")
         return
     }
