@@ -15,6 +15,7 @@ class CallableWord(unittest.TestCase):
         for module, names in {
             "state_core": ("FN_ABI_EXTERN_C", "DECL_NO_BLOCK", "DECL_NO_PANIC",
                            "has_decl_flag", "declared_effect_mask", "effect_flags", "effect_superset"),
+            "state_types": ("callable_carries_environment",),
             "aggregates_parse": ("SCOPED_MUT_INFER_RETURN", "scoped_mut_word", "scoped_mut_unpack"),
         }.items():
             source = (ROOT / "compiler" / (module + ".kova")).read_text()
@@ -25,6 +26,9 @@ class CallableWord(unittest.TestCase):
 fn main() -> i64 {
     assert_eq(FN_ABI_EXTERN_C, 32768)
     for effects in 0..32 {
+        // Arena escape classification includes both states of no_block (bit 3).
+        assert(callable_carries_environment(effects))
+        assert(!callable_carries_environment(effects | FN_ABI_EXTERN_C))
         assert_eq(declared_effect_mask(effect_flags(effects)), effects)
         assert_eq(effects & SCOPED_MUT_INFER_RETURN, 0)
         for slot in 0..55 {
