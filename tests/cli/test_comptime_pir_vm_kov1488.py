@@ -58,6 +58,14 @@ fn main() -> i64 {
 """)
         self.command(self.compiler, "run", path)
 
+    def test_duplicate_struct_field_precedes_rhs_failure(self):
+        fixture = self.source("duplicate_rhs", """\
+struct Pair { x: i64, y: i64 }
+const P: Pair = Pair { x: 1, x: 1 / 0 }
+""")
+        diagnostic = self.reject(fixture, "E0200", "duplicate field `x`", "duplicate_rhs.kova:2:30")
+        self.assertNotIn("E0813", diagnostic)
+
     def test_values_annotations_and_forward_layout(self):
         fixture = ROOT / "tests/conformance/comptime_pir_vm_pure_fn_values.kova"
         self.command(self.compiler, "run", fixture)

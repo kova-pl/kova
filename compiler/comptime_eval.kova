@@ -1896,21 +1896,20 @@ fn comptime_struct_literal(vm: ComptimeVM, frame: ComptimeFrame, pos: i64, ty: i
             let _comma: bool = consume_kind(st, 44)
             continue
         }
-        let field_pos: i64 = cur_pos(st)
         let field: String = peek_text(st)
         if !expect_kind(st, 1, "a comptime field name") || !expect_kind(st, 58, "`:` after the comptime field name") {
             break
         }
         let index: i64 = lookup_member(st, ty, field)
-        if !comptime_struct_item_valid(vm, field_pos, seen, index, field, spread, false) { return comptime_void() }
+        if !comptime_struct_item_valid(vm, item_pos, seen, index, field, spread, false) { return comptime_void() }
         if index < 0 {
-            comptime_fail(vm, field_pos, "E0811", "unknown comptime field `" + field + "` on `" + aggregate_name(st, ty) + "`")
+            comptime_fail(vm, item_pos, "E0811", "unknown comptime field `" + field + "` on `" + aggregate_name(st, ty) + "`")
             let _skip: ComptimeValue = comptime_expression(vm, frame, 1, true, depth + 1)
             if !consume_kind(st, 44) { break }
             continue
         }
         let value: ComptimeValue = comptime_expression(vm, frame, 1, true, depth + 1)
-        let coerced: ComptimeValue = comptime_coerce(vm, field_pos, ivec_get(types, index), value)
+        let coerced: ComptimeValue = comptime_coerce(vm, item_pos, ivec_get(types, index), value)
         comptime_elem_set(st, node, index, coerced)
         ivec_set(seen, index, 2)
         if !consume_kind(st, 44) { break }
@@ -2112,11 +2111,15 @@ fn comptime_lower_pir_list(st: CompilerState, pir: ComptimePir, pos: i64,
                            opcode: u16, close: i64, depth: i64) -> u32 {
     let Some(values) = Vec[u32].try_owned_with_capacity(0) else { return PIR_NONE }
     defer values.destroy()
-    let fields = opcode == CT_STRUCT
+    let fields: Option[HashSet[String]] = if opcode == CT_STRUCT { Some(HashSet[String].new()) } else { None }
+    defer { if let Some(names) = fields { names.destroy() } }
     let mut count = 0
     while peek_kind(st) != close && peek_kind(st) != 0 {
-        if fields {
+        if let Some(names) = fields {
             if peek_kind(st) != 1 || peek_kind_at(st, 1) != 58 { return PIR_NONE }
+            // Postorder PIR would execute the RHS before CT_STRUCT. Fall back
+            // so the structured evaluator reports E0200 at the duplicate name.
+            if !names.insert(peek_text(st)) { return PIR_NONE }
             values.push(builtin.lossy_to[u32](cur_pos(st)))
             advance(st)
             advance(st)
