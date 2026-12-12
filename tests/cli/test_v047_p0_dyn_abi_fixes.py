@@ -137,6 +137,50 @@ impl Label for Item[i64] { fn label(self) -> i64 { return self.n } }
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("E0891", result.stderr)
 
+    def test_impl_flattened_type_leaves_are_complete_types(self):
+        provider = self.write("provider.kova", """package provider
+pub trait Label { fn label(self) -> i64 }
+pub struct Item[T] { pub n: T }
+impl Label for Item[i64] { fn label(self) -> i64 { return self.n } }
+""")
+        document = json.loads(self.command(KOVA, "check", provider, "--emit-bmeta"))
+        provider.unlink()
+        consumer = self.write("consumer.kova", "package consumer\nimport provider.{Item, Label}\n")
+        [record] = document["summary"]["impls"]
+        trait, term = record["canonical_key"]
+        valid = ("*const i64", "[]mut provider.Item[i64]", "[4]*mut u8",
+                 "(i64,provider.Item[bool])", "fn(i64)->bool",
+                 'extern "C" fn(*const u8)->i64',
+                 "@bmeta.no_block @bmeta.no_panic @pure @no_alloc @no_suspend fn(mut i64)->void",
+                 "[]provider.Item[true]", "[]provider.Item[18446744073709551615]",
+                 "[]provider.Item['é']", "[]provider.Item['\\n']",
+                 "[]dyn provider.Label[Item=provider.Item[i64]]", "[]Option[Result[i64,bool]]",
+                 "[]ref mut $0")
+        invalid = ("*garbage", "*const ", "*mut []", "[]", "[x]i64", "[4]",
+                   "[]provider..Item", "[]provider.Item[i64,]", "(i64,)",
+                   "fn(i64)->", "*const i64 trailing", "[]provider.Item[01]",
+                   "[]provider.Item[18446744073709551616]", "[]provider.Item['ab']",
+                   "[]Option[i64,bool]", "[]Result[i64]", "[]dyn provider.Label[B=i64,A=bool]",
+                   "@pure @pure fn()->void", 'extern "X" fn()->void')
+        for leaf in valid + invalid:
+            with self.subTest(leaf=leaf):
+                key = [trait, [term[0], [[leaf, []]]]]
+                digest = 14695981039346656037
+                for byte in json.dumps(key, separators=(",", ":"), ensure_ascii=False).encode():
+                    digest = ((digest ^ byte) * 1099511628211) % (1 << 64)
+                receiver = f"provider.Item[{leaf}]"
+                document["summary"]["impls"] = [{**record, "type": receiver,
+                    "name": f"impl provider.Label for {receiver}", "canonical_key": key,
+                    "canonical_key_hash": f"{digest:016x}"}]
+                self.write("provider.bmeta", json.dumps(document))
+                result = subprocess.run([KOVA, "check", consumer], cwd=self.root, env=self.env,
+                                        text=True, capture_output=True, timeout=240)
+                if leaf in valid:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("E0891", result.stderr)
+
     def test_associated_type_order_survives_metadata_only_import(self):
         provider = self.write("provider.kova", """\
 package provider

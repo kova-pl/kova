@@ -10,6 +10,7 @@ import host_frontend_cache
 import runtime_abi
 import state
 import aggregates
+import const_generics
 import lexer
 import kinds
 
@@ -619,20 +620,158 @@ fn bmeta_impl_symbol(symbol: String, expected: String) -> String {
     return qualified_name(pkg, name)
 }
 
-// Nominals and structured constructors must not be smuggled in as flat
-// builtin leaves with the same printed spelling.
-fn bmeta_impl_leaf(name: String) -> bool {
-    if scalar_type(name) >= 0 { return true }
-    if lexer_is_digit(str_at(name, 0)) {
-        for i in 0..str_len(name) {
-            if !lexer_is_digit(str_at(name, i)) { return false }
-        }
-        return true
+// Parse the complete printed type, including the contents of flattened types.
+// The cursor makes delimiters unambiguous even for nested generic arguments.
+fn bmeta_leaf_take(text: String, cursor: i64, part: String) -> bool {
+    let at = ivec_get(cursor, 0)
+    let end = at + str_len(part)
+    if end > str_len(text) || str_slice(text, at, end) != part { return false }
+    ivec_set(cursor, 0, end)
+    return true
+}
+
+fn bmeta_leaf_decimal(text: String, cursor: i64, limit: String) -> bool {
+    let start = ivec_get(cursor, 0)
+    let mut end = start
+    while end < str_len(text) && lexer_is_digit(str_at(text, end)) { end += 1 }
+    let size = end - start
+    if size == 0 || (size > 1 && str_at(text, start) == BYTE_0) ||
+        size > str_len(limit) || (size == str_len(limit) && name_before(limit, str_slice(text, start, end))) {
+        return false
     }
-    return (str_starts_with(name, "[") || str_starts_with(name, "(") ||
-        str_starts_with(name, "*") || str_starts_with(name, "dyn ") ||
-        str_starts_with(name, "fn(") || str_starts_with(name, "@") ||
-        str_starts_with(name, "extern ")) && bmeta_source_type(name) != ""
+    ivec_set(cursor, 0, end)
+    return true
+}
+
+fn bmeta_leaf_constant(text: String, cursor: i64) -> bool {
+    let start = ivec_get(cursor, 0)
+    if bmeta_leaf_take(text, cursor, "true") || bmeta_leaf_take(text, cursor, "false") {
+        let next = str_at(text, ivec_get(cursor, 0))
+        if next == BYTE_COMMA || next == BYTE_RBRACKET { return true }
+        ivec_set(cursor, 0, start)
+        return false
+    }
+    if str_at(text, start) != BYTE_QUOTE {
+        return bmeta_leaf_decimal(text, cursor, "18446744073709551615")
+    }
+    if start + 2 >= str_len(text) { return false }
+    let first = str_at(text, start + 1)
+    let mut value = -1
+    if first == BYTE_BACKSLASH {
+        value = char_escape(str_at(text, start + 2))
+    } else {
+        let width = utf8_char_width(first)
+        if width == 0 || start + 1 + width >= str_len(text) { return false }
+        value = utf8_char_value(text, str_len(text), start + 1, width)
+    }
+    return value >= 0 && bmeta_leaf_take(text, cursor, source_char(value))
+}
+
+fn bmeta_leaf_name(text: String, cursor: i64, qualified: bool) -> String {
+    let start = ivec_get(cursor, 0)
+    let mut end = start
+    while end < str_len(text) && (is_alnum(str_at(text, end)) || (qualified && str_at(text, end) == BYTE_DOT)) {
+        end += 1
+    }
+    let name = str_slice(text, start, end)
+    if !bmeta_identifier(name, qualified) { return "" }
+    ivec_set(cursor, 0, end)
+    return name
+}
+
+// Only nominal arguments can be constants. Dynamic bindings and the
+// payloads of Option and Result always contain types.
+fn bmeta_leaf_named(text: String, cursor: i64, depth: i64, dynamic: bool, union_member: bool) -> bool {
+    let name = bmeta_leaf_name(text, cursor, true)
+    if name == "" || name == "true" || name == "false" || name == "string" || name == "str" { return false }
+    let builtin = name == "Option" || name == "Result"
+    let scalar = scalar_type(name) >= 0
+    if (dynamic || union_member) && (builtin || scalar) { return false }
+    if !bmeta_leaf_take(text, cursor, "[") { return !builtin }
+    if scalar { return false }
+    let mut previous = ""
+    let mut count = 0
+    while true {
+        if dynamic {
+            let slot = bmeta_leaf_name(text, cursor, false)
+            if slot == "" || !bmeta_leaf_take(text, cursor, "=") || !name_before(previous, slot + "=") { return false }
+            previous = slot + "="
+        }
+        if (dynamic || builtin || !bmeta_leaf_constant(text, cursor)) &&
+            !bmeta_leaf_type(text, cursor, depth + 1) { return false }
+        count += 1
+        if !bmeta_leaf_take(text, cursor, ",") { break }
+    }
+    return bmeta_leaf_take(text, cursor, "]") && (name != "Option" || count == 1) &&
+        (name != "Result" || count == 2)
+}
+
+fn bmeta_leaf_function(text: String, cursor: i64, depth: i64) -> bool {
+    // Consume each optional effect once, in bmeta_write_annotations order.
+    let _block = bmeta_leaf_take(text, cursor, "@bmeta.no_block ")
+    let _panic = bmeta_leaf_take(text, cursor, "@bmeta.no_panic ")
+    let _pure = bmeta_leaf_take(text, cursor, "@pure ")
+    let _alloc = bmeta_leaf_take(text, cursor, "@no_alloc ")
+    let _suspend = bmeta_leaf_take(text, cursor, "@no_suspend ")
+    let _extern = bmeta_leaf_take(text, cursor, "extern \"C\" ")
+    if !bmeta_leaf_take(text, cursor, "fn(") { return false }
+    if !bmeta_leaf_take(text, cursor, ")") {
+        while true {
+            let _mut = bmeta_leaf_take(text, cursor, "mut ")
+            if !bmeta_leaf_type(text, cursor, depth + 1) { return false }
+            if !bmeta_leaf_take(text, cursor, ",") { break }
+        }
+        if !bmeta_leaf_take(text, cursor, ")") { return false }
+    }
+    return bmeta_leaf_take(text, cursor, "->") && bmeta_leaf_type(text, cursor, depth + 1)
+}
+
+fn bmeta_leaf_type(text: String, cursor: i64, depth: i64) -> bool {
+    let start = ivec_get(cursor, 0)
+    if depth >= MAX_JSON_DEPTH || start >= str_len(text) { return false }
+    if bmeta_leaf_take(text, cursor, "*const ") || bmeta_leaf_take(text, cursor, "*mut ") ||
+        bmeta_leaf_take(text, cursor, "[]mut ") || bmeta_leaf_take(text, cursor, "[]") {
+        return bmeta_leaf_type(text, cursor, depth + 1)
+    }
+    if bmeta_leaf_take(text, cursor, "[") {
+        return bmeta_leaf_decimal(text, cursor, "9223372036854775807") && bmeta_leaf_take(text, cursor, "]") &&
+            bmeta_leaf_type(text, cursor, depth + 1)
+    }
+    if bmeta_leaf_take(text, cursor, "(") {
+        return bmeta_leaf_type(text, cursor, depth + 1) && bmeta_leaf_take(text, cursor, ",") &&
+            bmeta_leaf_type(text, cursor, depth + 1) && bmeta_leaf_take(text, cursor, ")")
+    }
+    if bmeta_leaf_take(text, cursor, "dyn ") { return bmeta_leaf_named(text, cursor, depth, true, false) }
+    if bmeta_leaf_function(text, cursor, depth) { return true }
+    if start != ivec_get(cursor, 0) { return false }
+
+    // At the root, references, variables, nominals and unions have structured
+    // keys. Only their nested spellings are part of a flattened leaf.
+    if depth == 0 { return false }
+    if bmeta_leaf_take(text, cursor, "$") { return bmeta_leaf_decimal(text, cursor, "9223372036854775807") }
+    if bmeta_leaf_take(text, cursor, "ref frozen ") || bmeta_leaf_take(text, cursor, "ref mut ") ||
+        bmeta_leaf_take(text, cursor, "ref ") {
+        return bmeta_leaf_type(text, cursor, depth + 1)
+    }
+    let mut at = start
+    let mut previous = ""
+    while true {
+        if !bmeta_leaf_named(text, cursor, depth, false, previous != "") { return false }
+        let end = ivec_get(cursor, 0)
+        let member = str_slice(text, at, end)
+        if !name_before(previous, member) { return false }
+        if !bmeta_leaf_take(text, cursor, "|") { return true }
+        if scalar_type(member) >= 0 || str_starts_with(member, "Option[") || str_starts_with(member, "Result[") { return false }
+        previous = member
+        at = ivec_get(cursor, 0)
+    }
+}
+
+fn bmeta_impl_leaf(name: String) -> bool {
+    if scalar_type(name) >= 0 { return name != "str" && name != "string" }
+    let cursor = ivec_new()
+    let _start = ivec_push(cursor, 0)
+    return bmeta_leaf_type(name, cursor, 0) && ivec_get(cursor, 0) == str_len(name)
 }
 
 fn bmeta_impl_term(meta: CompilerState, node: i64, expected: String, variables: i64) -> String {
@@ -655,7 +794,19 @@ fn bmeta_impl_term(meta: CompilerState, node: i64, expected: String, variables: 
         if (expected != "" && expected != "$builtin") || constructor == "" { return "" }
         if constructor == "ref" || constructor == "ref mut" || constructor == "ref frozen" || constructor == "Option" {
             if count != 1 { return "" }
-        } else if constructor == "Result" || constructor == "const" {
+        } else if constructor == "const" {
+            if count != 2 { return "" }
+            let bits = bmeta_array(ivec_get(children, 1))
+            if ivec_len(bits) != 2 || ivec_get(ivec_get(bits, 1), 0) != TOK_LBRACKET ||
+                ivec_len(bmeta_array(ivec_get(bits, 1))) != 0 { return "" }
+            let value = bmeta_decoded(meta, ivec_get(bits, 0))
+            let cursor = ivec_new()
+            let _start = ivec_push(cursor, 0)
+            if !bmeta_leaf_decimal(value, cursor, "18446744073709551615") || ivec_get(cursor, 0) != str_len(value) { return "" }
+            let scalar = bmeta_impl_term(meta, ivec_get(children, 0), "", variables)
+            if !allowed_const_scalar(scalar_type(scalar)) { return "" }
+            return "const[" + scalar + "," + value + "]"
+        } else if constructor == "Result" {
             if count != 2 { return "" }
         } else if constructor == "error_union" {
             if count < 2 { return "" }
