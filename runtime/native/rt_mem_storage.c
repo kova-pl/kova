@@ -321,7 +321,7 @@ uint32_t keel_mem_capture_stack_id(uint64_t caller_pc) {
 }
 #endif
 
-void keel_mem_gc_scrub(void* payload, size_t size) {
+KEEL_WASM_ABI void keel_mem_gc_scrub(void* payload, size_t size) {
     volatile unsigned char* bytes = payload;
     for (size_t i = 0; i < size; ++i) bytes[i] = 0;
 }
