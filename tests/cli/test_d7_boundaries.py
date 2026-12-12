@@ -30,6 +30,21 @@ class D7Boundaries(unittest.TestCase):
                             "fn examine(stream: TcpStream) { " + statement + " }\n"
                             "fn main() {}\n", "E0212")
 
+    def test_internal_descriptor_bridges_are_inaccessible(self):
+        for expression in ("unsafe { TcpStream.__from_fd()(1) }", "stream.__borrow_fd()"):
+            with self.subTest(expression=expression):
+                self.reject("import std.net.{TcpStream}\n"
+                            "fn probe(stream: TcpStream) { let raw = " + expression + " }\n"
+                            "fn main() {}", "E0925")
+
+    def test_fs_error_has_one_spelling(self):
+        self.reject("import std.fs.{FsError}\nfn main() { let old = FsError.Other }", "E0201")
+
+    def test_bounded_read_requires_observing_the_result(self):
+        self.reject("import std.net.{TcpStream}\n"
+                    "fn read(stream: TcpStream) -> String { return stream.recv_bounded(1) }\n"
+                    "fn main() {}", "E0202")
+
     def test_frame_requires_validation_even_for_internal_importers(self):
         for field in ("alloc_id", "byte_len", "base_alignment", "schema_version"):
             with self.subTest(field=field):
@@ -63,3 +78,12 @@ class D7Boundaries(unittest.TestCase):
         self.reject('import std.task.{TaskMgr, TaskScope}\n'
                     'fn bad(m: TaskMgr) { let s = TaskScope.new(m, 123); s.destroy() }\n'
                     'fn main() {}', 'Deadline')
+
+    def test_native_contracts(self):
+        for fixture in ("d7_errors", "d7_scope", "d7_transport", "d7_http"):
+            with self.subTest(fixture=fixture):
+                result = subprocess.run(
+                    [KOVA, "run", ROOT / "tests/fixtures" / (fixture + ".kova")],
+                    cwd=ROOT, timeout=270, capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
