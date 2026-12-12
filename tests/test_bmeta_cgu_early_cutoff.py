@@ -149,7 +149,9 @@ pub fn result() -> i64 {
     for i in values { total += i }
     return total
 """))
-        hits, misses = self.counts(self.build(other, KEEL_FRONTEND_CACHE="0"))
+        # Keep the same body representation across the edit. The uncached
+        # comparison below independently checks the direct PIR path.
+        hits, misses = self.counts(self.build(other))
         self.assertEqual((hits, misses), (26, 1))
         self.assertGreaterEqual(hits / (hits + misses), 0.95)
         self.assert_uncached_behavior(other, 18)
@@ -196,7 +198,7 @@ pub fn new_value() -> i64 { return Added { value: 99 }.value }
     let add_one = |value: i64| -> i64 { return value + 1 }
     return add_one(17)
 """), encoding="utf-8")
-        self.assertEqual(self.counts(self.build(KEEL_FRONTEND_CACHE="0")), (26, 1))
+        self.assertEqual(self.counts(self.build()), (26, 1))
         self.assert_uncached_behavior(self.checkout, 18)
 
     def test_frontend_patch_preserves_scoped_closure_symbols(self):

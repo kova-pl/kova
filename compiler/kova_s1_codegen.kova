@@ -252,7 +252,7 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
     if opts.check_without_kir && opts.analysis_path == "" {
         // The check verifier needs source anchors, while CGU body hashes are
         // consumed by the frontend cache and code generator.
-        st.emit_cgu_sources = false
+        if opts.pir_codegen.is_none() { st.emit_cgu_sources = false }
         st.omit_frontend_body_kir = opts.pir_codegen.is_none() && opts.header_path == "" && !opts.emit_sema_json
     }
     if opts.pir_codegen.is_some() {
@@ -375,13 +375,13 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
                 println(diagnostic_envelope(in_path, 0, "[" + bmeta_join(diagnostics, ",") + "]"))
             }
             kir = unsafe { host_frontend_kir(opts.frontend) }
-        } else if cache_open != 0 || st.emit_cgu_sources {
+        } else if cache_open != 0 || (st.emit_cgu_sources && opts.pir_codegen.is_none()) {
             let mut debug: i64 = 0
             if str_eq(unsafe { keel_env_get("KEEL_DEBUG_FRONTEND") }, "1") { debug = 1 }
             let started: i64 = unsafe { keel_monotonic_now_ns() }
             let contracts = buf_new()
             defer { unsafe { keel_buf_free(contracts) } }
-            let manifest_ok = bmeta_cache_manifest(st, contracts, cache_open != 0)
+            let manifest_ok = bmeta_cache_manifest(st, contracts, cache_open != 0, None)
             if st.emit_cgu_sources { kir = kir + buf_as_str(contracts) }
             if debug != 0 {
                 unsafe { keel_eprintln("[frontend-cache] manifest " + i64_text((unsafe { keel_monotonic_now_ns() } - started) / 1000) + " us") }
@@ -704,6 +704,11 @@ fn stage1_with_pir_codegen(st: CompilerState, forms: Vec[String], input: String,
             let pir = try stage1_verify_pir_source(st, source, input, None)
             defer pir.destroy()
             let declarations = source.declarations()
+            // PIR bypasses the serialized KIR manifest. Supply the same package
+            // contracts before projecting type, extern and vtable dependencies.
+            if st.emit_cgu_sources {
+                let _manifest = bmeta_cache_manifest(st, 0, false, Some(declarations.cgu_contracts))
+            }
             for i in 0..declarations.functions.len() {
                 let mut f = declarations.functions.index_get(i)
                 if f.is_extern { continue }
