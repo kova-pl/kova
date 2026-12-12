@@ -1,0 +1,155 @@
+"""Regression coverage for KOV-1549's verify-only PIR path."""
+
+import hashlib
+import json
+import os
+import subprocess
+
+from test_direct_x86_64_pir_diff import CompilerTest
+from test_pir_scc_e0912_and_sema_json import BORROW_SOURCE, PIR_ONLY_ALLOC_SOURCE
+
+
+PIR_SCC_ALLOC_SOURCE = """package pir_scc_allocation
+
+@no_alloc
+@no_suspend
+extern "C" fn malloc(size: i64) -> i64
+
+@no_alloc
+fn first(depth: i64) -> i64 {
+    if depth == 0 { return 0 }
+    return second(depth - 1)
+}
+
+fn second(depth: i64) -> i64 {
+    if depth == 0 { return unsafe { malloc(8) } }
+    return first(depth - 1)
+}
+
+fn main() -> i64 { return first(2) }
+"""
+
+PIR_DRIVER = r"""
+package pir_verify_only_fixture
+
+import stage1.llvm_kir_module.{LkpBodySource, lkp_with_body_source}
+import stage1.pir.kpir_codec.{kpir_decode, kpir_encode}
+import stage1.pir.lkp_to_pir.{
+    PirBuildMode, PirVerification, lkp_pir_build_source, lkp_pir_build_source_with_mode,
+}
+import stage1.pir.pir_model.{PirError, pir_digest_eq, pir_empty_digest}
+import stage1.pir.pir_verify_scc.{PIR_EFFECT_ALLOC, PirEffectContract}
+import std.collections.{HashSet, Vec}
+import std.fs.{OsFs}
+
+fn main() -> i64 {
+    let source = "KIR 2\nFN caller i64\nRET (call callee)\nENDFN\nFN callee i64\nRET (int 42)\nENDFN\n"
+    let views = HashSet[String].create()
+    defer views.destroy()
+    let contracts = Vec[PirEffectContract].new()
+    defer contracts.destroy()
+    contracts.push(PirEffectContract { symbol: "callee", roots: PIR_EFFECT_ALLOC })
+    return lkp_with_body_source[i64](source, None, |bodies: LkpBodySource| -> Result[i64, String] {
+        let (verified, checked) = try lkp_pir_build_source_with_mode(
+            bodies, "publish.kova", views, contracts, None, PirBuildMode.VerifyOnly,
+        )
+        defer verified.destroy()
+        match checked { PirVerification.Verified => {}, _ => { return Ok(1) }, }
+        if verified.is_publishable() { return Ok(2) }
+        let pods = verified.read_pools().pods
+        if pods.len() != 2 { return Ok(3) }
+        for pod in pods {
+            if pod.effect_mask != PIR_EFFECT_ALLOC { return Ok(4) }
+            if !pir_digest_eq(pod.body_blake3, pir_empty_digest()) { return Ok(5) }
+        }
+        match kpir_encode(verified) {
+            Err(PirError.UnverifiedModule) => {},
+            Err(_) => { return Ok(6) },
+            Ok(bytes) => { bytes.destroy(); return Ok(7) },
+        }
+
+        let (published, verification) = try lkp_pir_build_source(bodies, "publish.kova", views, contracts, None)
+        defer published.destroy()
+        match verification { PirVerification.Published => {}, _ => { return Ok(8) }, }
+        let encoded = kpir_encode(published) catch { return Ok(9) }
+        defer encoded.destroy()
+        let decoded = kpir_decode(encoded) catch { return Ok(10) }
+        defer decoded.destroy()
+        let published_pods = published.read_pools().pods
+        let decoded_pods = decoded.read_pools().pods
+        if published_pods.len() != 2 || decoded_pods.len() != 2 { return Ok(11) }
+        for i in 0..published_pods.len() {
+            let digest = published_pods.index_get(i).body_blake3
+            if pir_digest_eq(digest, pir_empty_digest()) ||
+                !pir_digest_eq(digest, decoded_pods.index_get(i).body_blake3) { return Ok(12) }
+        }
+        let fs = OsFs.open(".") catch { return Ok(13) }
+        defer fs.destroy()
+        fs.write_bytes_atomic("published.kpir", encoded) catch { return Ok(14) }
+        return Ok(0)
+    }) catch message { println(message); 15 }
+}
+"""
+
+
+class PirVerifyOnlyFastpath(CompilerTest):
+    def test_cold_check_diagnostics_match_publication_baseline(self):
+        cases = (
+            (
+                "borrow.kova", BORROW_SOURCE,
+                {
+                    "code": "E0912",
+                    "message": "short-lived borrow or Arena view is live across a suspension point in main",
+                    "offset": 4, "length": 1, "line": 17, "col": 5, "end_line": 17, "end_col": 6,
+                },
+            ),
+            (
+                "effect.kova", PIR_ONLY_ALLOC_SOURCE,
+                {
+                    "code": "E0219", "message": "effect contract violated in allocate",
+                    "offset": 3, "length": 1, "line": 8, "col": 4, "end_line": 8, "end_col": 5,
+                },
+            ),
+            (
+                "scc.kova", PIR_SCC_ALLOC_SOURCE,
+                {
+                    "code": "E0219", "message": "effect contract violated in first",
+                    "offset": 3, "length": 1, "line": 8, "col": 4, "end_line": 8, "end_col": 5,
+                },
+            ),
+            (
+                "valid.kova", BORROW_SOURCE.replace(
+                    "    left(1)\n    return view[0]",
+                    "    let value = view[0]\n    left(1)\n    return value",
+                ),
+                None,
+            ),
+        )
+        env = dict(self.env, KEEL_NO_CACHE="1", KEEL_FRONTEND_CACHE="0")
+        for name, text, diagnostic in cases:
+            with self.subTest(name=name):
+                source = self.directory / name
+                source.write_text(text, encoding="utf-8")
+                log = source.with_suffix(".log")
+                with log.open("wb") as output:
+                    result = subprocess.run(
+                        [self.compiler, "check", name, "--format=json"], cwd=self.directory,
+                        env=env, stdout=output, stderr=subprocess.STDOUT, timeout=240, check=False,
+                    )
+                status = int(diagnostic is not None)
+                actual = log.read_text(encoding="utf-8")
+                self.assertEqual(result.returncode, status, "\n".join(actual.splitlines()[-80:]))
+                self.assertEqual(json.loads(actual), {
+                    "file": str(source), "error_count": status,
+                    "diagnostics": [{"file": name, "severity": "error", **diagnostic}] if diagnostic else [],
+                })
+
+    def test_verify_only_is_unhashed_and_published_bytes_match_baseline(self):
+        source = self.directory / "publish.kova"
+        source.write_text(PIR_DRIVER, encoding="utf-8")
+        binary = self.directory / ("publish.exe" if os.name == "nt" else "publish")
+        self.command(self.compiler, "build", source, "-o", binary)
+        self.command(binary)
+        # Captured from the publishable path before KOV-1549.
+        digest = hashlib.sha256((self.directory / "published.kpir").read_bytes()).hexdigest()
+        self.assertEqual(digest, "9fab9268316416b0c9dfc85309521da48f89acfc6d251ae43ace16852fabfdb3")
