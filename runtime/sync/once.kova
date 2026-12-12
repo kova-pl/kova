@@ -16,6 +16,7 @@ extern "C" fn free(address: usize)
 extern "C" fn memset(address: usize, byte: i32, length: usize) -> usize
 extern "C" fn keel_cleanup_push(node: usize, kind: i32, cleanup: FlightCleanup, context: usize)
 extern "C" fn keel_cleanup_pop(node: usize)
+extern "C" fn keel_cleanup_remove(node: usize)
 extern "C" fn keel_cleanup_top() -> usize
 extern "C" fn keel_cleanup_unwind_to(mark: usize, reason: i32)
 
@@ -253,11 +254,10 @@ fn once_call(once: usize, init: usize, arg: usize, cancel: usize, deadline: i64)
     let mut cleanup_node: [4]usize = [0; 4]
     let cleanup: FlightCleanup = |owner: usize, _reason: i32| { once_publish(owner, false) }
     let node = unsafe { builtin.addr(builtin.stack_addr(cleanup_node)) }
-    let mark = unsafe { keel_cleanup_top() }
     unsafe { keel_cleanup_push(node, CLEANUP_DEFER, cleanup, once) }
-    defer { unsafe { keel_cleanup_unwind_to(mark, CLEANUP_NORMAL) } }
     let initialized = init != 0 && unsafe { callback(arg) }
-    unsafe { keel_cleanup_pop(node) }
+    // The initializer can leave live cleanup nodes above this rollback.
+    unsafe { keel_cleanup_remove(node) }
     once_publish(once, initialized)
     return if initialized { WAIT_READY } else { 6 }
 }
@@ -351,11 +351,9 @@ fn once_map_get_wait(map: usize, key: i64, loader: usize, ctx: usize, out: *mut 
         }
         let node = unsafe { builtin.addr(builtin.stack_addr(cleanup_node)) }
         let args = unsafe { builtin.addr(builtin.stack_addr(cleanup_args)) }
-        let mark = unsafe { keel_cleanup_top() }
         unsafe { keel_cleanup_push(node, CLEANUP_DEFER, cleanup, args) }
-        defer { unsafe { keel_cleanup_unwind_to(mark, CLEANUP_NORMAL) } }
         write[i64](entry + 24, load_value(loader, key, ctx))
-        unsafe { keel_cleanup_pop(node) }
+        unsafe { keel_cleanup_remove(node) }
         once_publish(once, true)
         status = WAIT_READY
     }

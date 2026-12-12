@@ -795,6 +795,53 @@ static void test_once_retry(bool trap, bool use_map) {
           retry.published == 42);
     keel_once_map_destroy(retry.map);
     keel_local_sched_destroy(local); }
+
+typedef struct {
+    keel_cleanup_node_t node;
+    int calls, cleanups;
+} OnceLiveCleanup;
+
+static void run_once_live_cleanup(void* arg, keel_cleanup_reason_t reason) {
+    OnceLiveCleanup* test = arg;
+    CHECK(0, reason == KEEL_CLEANUP_NORMAL);
+    ++test->cleanups;
+}
+
+static bool initialize_with_live_cleanup(void* arg) {
+    OnceLiveCleanup* test = arg;
+    ++test->calls;
+    keel_cleanup_push(&test->node, KEEL_CLEANUP_KIND_DEFER, run_once_live_cleanup, test);
+    return true;
+}
+
+static int64_t load_with_live_cleanup(int64_t key, void* arg) {
+    initialize_with_live_cleanup(arg);
+    return key + 1;
+}
+
+static void test_once_live_cleanup(bool use_map) {
+    OnceLiveCleanup test = {0};
+    keel_cleanup_node_t* mark = keel_cleanup_top();
+    keel_once_t once;
+    keel_once_init(&once);
+    keel_once_map_t* map = use_map ? keel_once_map_create() : NULL;
+    CHECK(0, !use_map || map);
+    for (int i = 0; i < 2; ++i) {
+        if (use_map) {
+            int64_t value = 0;
+            CHECK(0, keel_once_map_get_wait(map, 41, load_with_live_cleanup, &test, &value,
+                                           NULL, 0) == KEEL_WAIT_OK && value == 42);
+        } else {
+            CHECK(0, keel_once_call(&once, initialize_with_live_cleanup, &test, NULL, 0) == KEEL_WAIT_OK);
+        }
+        CHECK(0, keel_cleanup_top() == &test.node && test.node.prev == mark);
+        CHECK(0, test.calls == 1 && test.cleanups == 0);
+    }
+    keel_cleanup_unwind_to(mark, KEEL_CLEANUP_NORMAL);
+    CHECK(0, keel_cleanup_top() == mark && test.cleanups == 1);
+    keel_once_map_destroy(map);
+}
+
 typedef struct { keel_singleflight_t flight; keel_once_map_t* map; bool legacy_follower; keel_completion_t started, parked; TEST_ATOMIC(int) calls; } FlightTest;
 static int64_t load_flight(int64_t key, void* arg) { FlightTest* test = arg;
     if (test_fetch_add(&test->calls, 1) == 0) {
@@ -1439,6 +1486,7 @@ int main(void) {
     test_abi_select_ticks(); test_abi_select_cancellation(); test_abi_select_cross_carrier();
     test_channel_families(); test_lock_handoffs(); test_comutex_contention();
     test_once_retry(false, false); test_once_retry(true, false); test_once_retry(true, true);
+    test_once_live_cleanup(false); test_once_live_cleanup(true);
     test_singleflight_and_once_map();
     test_suspended_singleflight(false); test_suspended_singleflight(true);
     test_scope_cleanup(false); test_scope_deadlines(); test_scope_exit_races(); test_scope_cleanup(true);
