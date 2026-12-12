@@ -644,7 +644,7 @@ def test_check_diagnostic_parity(work, env):
         "conformance/effect_bc03_callback_negative.kova": "E0238",
         "stage1_conformance/v05_neg_bind_unique_target_e0935.kova": "E0920",
         "stage1_conformance/core_i5_neg_view_escape.kova": "E0920",
-        "stage1_conformance/v05_neg_bind_mut_forbidden_e0995.kova": "E0920",
+        "stage1_conformance/v05_neg_bind_mut_forbidden_e0995.kova": "E0995",
     }
     env = {**env, "KEEL_FRONTEND_CACHE": "0"}
     for fixture, code in fixtures.items():
