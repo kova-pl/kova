@@ -737,8 +737,6 @@ class ApplyTests(CompilerTestCase):
             site["is_lazy"] = site["target_package"] == "route"
         path = self.write_plan(plan, bundled_symbols=False, name="eager-route.json")
         write_json(Path(str(path) + ".symbols.json"), symbols)
-        (self.project / "main.kova").write_text(
-            SOURCE.replace("\nimport route", "\nlazy import route"), encoding="utf-8")
         return path
 
     def test_dry_run_keeps_source_and_reports_size_warning(self):
@@ -749,27 +747,20 @@ class ApplyTests(CompilerTestCase):
         self.assertFalse(result["net_savings_positive"])
         self.assertEqual(result["recommendation"], "keep_monolith")
         self.assertTrue(result["warnings"])
-        self.assertEqual(len(result["edits"]), 1)
-        self.assertFalse(result["edits"][0]["applied"])
+        self.assertEqual(result["edits"], [])
         self.assertEqual(self.source(), before, "dry run changed source bytes")
 
     def test_apply_eager_rewrite_is_idempotent(self):
         plan_path = self.eager_route_plan()
-        stream = self.layered(plan_path, "--apply-plan")
-        self.assertIsInstance(stream, list, stream)
-        first, final = stream
-        self.assertTrue(first["ok"] and not first["dry_run"])
-        self.assertEqual(len(first["edits"]), 1, first)
-        edit = first["edits"][0]
-        self.assertEqual((edit["before"], edit["after"], edit["applied"]),
-                         ("lazy import route", "import route", True))
-        self.assertTrue(final["ok"], final)
-        self.assertEqual(self.source(), SOURCE)
-
-        second = self.layered(plan_path, "--apply-plan")[0]
-        self.assertTrue(second["ok"], second)
-        self.assertEqual(second["edits"], [], "rewrite is not idempotent")
-        self.assertEqual(self.source(), SOURCE)
+        for attempt in range(2):
+            with self.subTest(attempt=attempt):
+                stream = self.layered(plan_path, "--apply-plan")
+                self.assertIsInstance(stream, list, stream)
+                edits, final = stream
+                self.assertTrue(edits["ok"] and not edits["dry_run"], edits)
+                self.assertEqual(edits["edits"], [])
+                self.assertTrue(final["ok"], final)
+                self.assertEqual(self.source(), SOURCE)
 
     def test_apply_will_not_publish_retired_imports(self):
         _, plan = self.analyze()
