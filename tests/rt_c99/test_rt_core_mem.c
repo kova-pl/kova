@@ -1144,6 +1144,19 @@ static void test_foreign_borrow_shard_survives_trap(void) {
     assert(keel_foreign_borrow_count(5, 17) == 0);
 }
 
+static void test_external_buffer_claim_consumed_once(void) {
+    uint64_t first = kova_external_buffer_claim();
+    uint64_t second = kova_external_buffer_claim();
+    assert(first && second && first != second);
+    assert(keel_foreign_borrow_acquire(first, 0, 1));
+    assert(kova_external_buffer_take_claim(first));
+    assert(!kova_external_buffer_take_claim(first));
+    assert(keel_foreign_borrow_count(first, 0) == 1);
+    keel_foreign_borrow_release(first, 0);
+    assert(kova_external_buffer_take_claim(second));
+    assert(!kova_external_buffer_take_claim(0));
+}
+
 static void unpin_source_island(void* arg) { keel_island_unpin_mut(arg, 17); }
 static void read_frozen_root(void* arg) { keel_island_t* handle = arg; const unsigned char* value = keel_island_get_root(handle); assert(*value == 11); keel_island_release_frozen(handle); }
 static int64_t set_foreign_island_root(void* arg) { const RootUpdate* update = (const RootUpdate*)arg; keel_island_set_root(update->island, update->root); return 0; }
@@ -1373,7 +1386,8 @@ int main(void) {
         test_shared_write_lock_forces_abort, test_recursive_trap_handler_aborts,
 #endif
         test_suspend_inside_isolation_succeeds, test_custom_mem_manager, test_custom_mem_collection_routing,
-        test_custom_mem_descriptor_reuse, test_foreign_borrow_shard_survives_trap, test_modal_islands, test_modal_island_retirement,
+        test_custom_mem_descriptor_reuse, test_foreign_borrow_shard_survives_trap,
+        test_external_buffer_claim_consumed_once, test_modal_islands, test_modal_island_retirement,
         test_local_gc_cycles_and_poisoning, test_local_gc_deep_graph, test_local_gc_exact_island_edges,
         test_local_gc_quiescence, test_local_gc_layouts,
     };

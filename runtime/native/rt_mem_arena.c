@@ -1517,48 +1517,6 @@ KEEL_WASM_ABI kova_arena_dma_completion_t kova_arena_dma_final_completion(uint64
     return (kova_arena_dma_completion_t){operation};
 }
 
-typedef struct external_buffer_claim {
-    struct external_buffer_claim* next;
-    uint64_t id;
-} external_buffer_claim_t;
-
-enum { EXTERNAL_CLAIM_BUCKETS = 64 };
-static external_buffer_claim_t* external_claims[EXTERNAL_CLAIM_BUCKETS];
-
-KEEL_WASM_ABI uint64_t kova_external_buffer_claim(void) {
-    external_buffer_claim_t* claim = malloc(sizeof(*claim));
-    if (!claim) return 0;
-    uint64_t id = keel_resource_next_incarnation();
-    size_t bucket = id % EXTERNAL_CLAIM_BUCKETS;
-    claim->id = id;
-#if !defined(KEEL_WASM_LEAN_MEM)
-    keel_mem_lock_chunks();
-#endif
-    claim->next = external_claims[bucket];
-    external_claims[bucket] = claim;
-#if !defined(KEEL_WASM_LEAN_MEM)
-    keel_mem_unlock_chunks();
-#endif
-    return id;
-}
-
-KEEL_WASM_ABI bool kova_external_buffer_take_claim(uint64_t id) {
-    if (!id) return false;
-#if !defined(KEEL_WASM_LEAN_MEM)
-    keel_mem_lock_chunks();
-#endif
-    external_buffer_claim_t** link = &external_claims[id % EXTERNAL_CLAIM_BUCKETS];
-    while (*link && (*link)->id != id) link = &(*link)->next;
-    external_buffer_claim_t* claim = *link;
-    if (claim) *link = claim->next;
-#if !defined(KEEL_WASM_LEAN_MEM)
-    keel_mem_unlock_chunks();
-#endif
-    if (!claim) return false;
-    free(claim);
-    return true;
-}
-
 #if !defined(KEEL_WASM_LEAN_MEM)
 KEEL_WASM_ABI uint32_t keel_chunk_flags(const keel_chunk_hdr_t* chunk) {
     return chunk && chunk->island_flags ? *chunk->island_flags : 0;

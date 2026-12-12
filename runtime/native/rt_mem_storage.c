@@ -1,9 +1,10 @@
 #include "rt_mem_internal.h"
 
-/* Kova owns the list and uses only the low 32 bits as the atomic gate. */
+/* Kova owns both lists and uses only the low 32 bits as the atomic gate. */
 static struct {
     union { uintptr_t align; KEEL_RT_ATOMIC(uint32_t) state; } gate;
     void* head;
+    void* claims;
 } foreign_shards[64];
 
 KEEL_WASM_ABI void* keel_mem_foreign_shards(void) { return foreign_shards; }

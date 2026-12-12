@@ -7,6 +7,7 @@ import rt.mem.allocation.{free}
 extern "C" fn malloc(size: usize) -> usize
 extern "C" fn keel_mem_foreign_shards() -> usize
 extern "C" fn keel_mem_spin_pause()
+extern "C" fn keel_resource_next_incarnation() -> u64
 extern "C" fn keel_trap(message: String)
 
 const SHARD_COUNT: u64 = 64
@@ -19,11 +20,17 @@ struct Owner {
     count: u32,
 }
 
+@repr(.c)
+struct Claim {
+    next: usize,
+    id: u64,
+}
+
 fn shard_lock(id: u64, generation: u64) -> usize {
     let hash = id.wrapping_mul(0x9e3779b97f4a7c15) ^ generation
     let index = ((hash ^ (hash >> 32)) % SHARD_COUNT) as usize
     let word = sizeof[usize]() as usize
-    let shard = unsafe { keel_mem_foreign_shards() } + index * 2 * word
+    let shard = unsafe { keel_mem_foreign_shards() } + index * 3 * word
     while !kova_atomic_try_acquire_i32(shard, 0, 1, false) {
         while atomic_load_u32(shard, .Relaxed) != 0 {
             unsafe { keel_mem_spin_pause() }
@@ -36,6 +43,10 @@ fn shard_unlock(shard: usize) { atomic_store_u32(shard, 0, .Release) }
 
 fn head(shard: usize) -> *mut usize {
     return unsafe { ptr.from_addr[*mut usize](shard + sizeof[usize]() as usize) }
+}
+
+fn claim_head(shard: usize) -> *mut usize {
+    return unsafe { ptr.from_addr[*mut usize](shard + 2 * sizeof[usize]() as usize) }
 }
 
 fn find_link(shard: usize, id: u64, generation: u64) -> *mut usize {
@@ -124,4 +135,42 @@ fn count(id: u64, generation: u64) -> u32 {
     defer { shard_unlock(shard) }
     let address = unsafe { *find_link(shard, id, generation) }
     return if address == 0 { 0 } else { unsafe { (*ptr.from_addr[*const Owner](address)).count } }
+}
+
+@export("kova_external_buffer_claim")
+fn claim_buffer() -> u64 {
+    let address = unsafe { malloc(sizeof[Claim]() as usize) }
+    if address == 0 { return 0 }
+    let id = unsafe { keel_resource_next_incarnation() }
+    let shard = shard_lock(id, 0)
+    unsafe {
+        let first = claim_head(shard)
+        let claim = ptr.from_addr[*mut Claim](address)
+        *claim = Claim { next: *first, id: id }
+        *first = address
+    }
+    shard_unlock(shard)
+    return id
+}
+
+@export("kova_external_buffer_take_claim")
+fn take_claim(id: u64) -> bool {
+    if id == 0 { return false }
+    let shard = shard_lock(id, 0)
+    let mut link = claim_head(shard)
+    unsafe {
+        while *link != 0 {
+            let address = *link
+            let claim = *ptr.from_addr[*const Claim](address)
+            if claim.id == id {
+                *link = claim.next
+                shard_unlock(shard)
+                free(address)
+                return true
+            }
+            link = ptr.from_addr[*mut usize](address)
+        }
+    }
+    shard_unlock(shard)
+    return false
 }
