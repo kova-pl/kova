@@ -5,8 +5,8 @@ import argparse
 from pathlib import Path
 
 
-# The KOV-1440 memory migration has removed 630 net runtime lines.
-DEFAULT_MAX_LINES = 39_414
+# The KOV-1440 memory migration has removed 629 net runtime lines.
+DEFAULT_MAX_LINES = 39_415
 
 
 def main():

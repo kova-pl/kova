@@ -526,7 +526,7 @@ static void chain_remove(chunk_chain_t* chain, chunk_record_t* entry) {
 }
 
 #if defined(__wasm__)
-static void chain_splice(chunk_chain_t* dst, chunk_chain_t* src) {
+void keel_mem_chain_splice(chunk_chain_t* dst, chunk_chain_t* src) {
     if (!src->first) return;
     src->first->arena_prev = dst->last;
     if (dst->last) dst->last->arena_next = src->first;
@@ -1670,7 +1670,7 @@ static void island_move_chunks(arena_mgr_t* parent, arena_mgr_t* child,
     }
     parent->lease.refs += source->count;
     child->lease.refs -= source->count;
-    chain_splice(target, source);
+    keel_mem_chain_splice(target, source);
 }
 
 KEEL_WASM_ABI void keel_mem_arena_adopt(keel_chunk_mgr_t* dst, keel_chunk_mgr_t* src) {
