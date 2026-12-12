@@ -9,7 +9,7 @@ import stage1.pir.lkp_to_pir.{
     LKP_PIR_BINDING, LKP_PIR_BLOCK_BODY, LKP_PIR_BLOCK_REF, LKP_PIR_EXPR_REF,
     LKP_PIR_INDEX, LKP_PIR_INTRINSIC, LKP_PIR_NUMERIC_WORD, LKP_PIR_SELECT, LKP_PIR_SELECT_FAIR,
     LKP_PIR_STRING, LKP_PIR_TYPE_BASE,
-    LKP_PIR_TYPE_REF, LKP_PIR_WORD, lkp_pir_binary_name, lkp_pir_check_abi,
+    LKP_PIR_WORD, lkp_pir_binary_name, lkp_pir_check_abi,
 }
 import stage1.pir.pir_model.{
     PirInst, PirModule, PirOperand, PirPod, PirReadPools, PIR_LITERAL, PIR_NONE, PIR_SYMBOL, PIR_VALUE,
@@ -142,6 +142,12 @@ fn lkpf_structured_operand(reader: LkpPirReader, op: PirOperand) -> Result[LkpOp
     if op.kind == PIR_VALUE { return lkpf_expr_ref(reader, op) }
     if op.kind != PIR_LITERAL { return Err(lkpf_invalid()) }
     let ty = lkpf_index(op.type_id)
+    if ty >= LKP_PIR_TYPE_BASE {
+        let index = ty - LKP_PIR_TYPE_BASE
+        if index >= reader.module.types.len() { return Err(lkpf_invalid()) }
+        if op.hi == 0 { return Ok(LkpOperand { kind: "type", index: index }) }
+        return Ok(LkpOperand { kind: "binding", index: index, text: try lkpf_text(reader, op, 1) })
+    }
     if ty == LKP_PIR_WORD {
         return Ok(LkpOperand { kind: "word", text: try lkpf_text(reader, op, 0) })
     }
@@ -158,15 +164,10 @@ fn lkpf_structured_operand(reader: LkpPirReader, op: PirOperand) -> Result[LkpOp
     }
     if op.hi < 8 { return Err(lkpf_invalid()) }
     let ref_id = builtin.bitcast[i64](lkpf_word(reader, op, 0, 8))
-    if ty == LKP_PIR_BINDING || ty == LKP_PIR_TYPE_REF {
+    if ty == LKP_PIR_BINDING {
         // Typed HIR can retain a binding name before resolving its type.
-        if ref_id < (if ty == LKP_PIR_BINDING { -1 } else { 0 }) || ref_id >= reader.module.types.len() {
-            return Err(lkpf_invalid())
-        }
-        return Ok(LkpOperand {
-            kind: if ty == LKP_PIR_BINDING { "binding" } else { "type" },
-            text: if ty == LKP_PIR_BINDING { try lkpf_text(reader, op, 8) } else { "" }, index: ref_id,
-        })
+        if ref_id != -1 { return Err(lkpf_invalid()) }
+        return Ok(LkpOperand { kind: "binding", text: try lkpf_text(reader, op, 8) })
     }
     if ty == LKP_PIR_BLOCK_REF { return lkpf_block_ref(reader, ref_id) }
     if ty == LKP_PIR_EXPR_REF { return Ok(LkpOperand { kind: "expr", index: try lkpf_inst_ref(reader, ref_id) }) }

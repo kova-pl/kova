@@ -131,10 +131,10 @@ fn check_reads(pir: PirModule, digest: PirDigest) -> i64 {
 
     def build_native(self, input_path, output, **variables):
         return self.command(
-            self.compiler, "build", input_path, "--timings", "--format=json", "-o", output,
+            self.compiler, "build", input_path, "--opt=0", "--timings", "--format=json", "-o", output,
             env=dict(self.env, KEEL_FRONTEND_CACHE="0", KEEL_CGU_CACHE="1",
                      KEEL_CGU_MODE="per-module", KOVA_KPIR_TRACE="1",
-                     KEEL_GLOBAL_CACHE_DIR=str(self.directory / "cache"), **variables),
+                     KEEL_GLOBAL_CACHE_DIR=str(output.parent / "cache"), **variables),
             read=True,
         )
 
@@ -156,6 +156,7 @@ fn check_reads(pir: PirModule, digest: PirDigest) -> i64 {
         unchanged = hashlib.sha256(reader.read_bytes()).digest()
         exe = root / ("demo.exe" if os.name == "nt" else "demo")
         seen_declarations = []
+        warm = None
         for declaration, expected in ((original, first), (changed, second)):
             declared.write_text(declaration, encoding="utf-8")
             log = self.build_native(root, exe)
@@ -165,11 +166,20 @@ fn check_reads(pir: PirModule, digest: PirDigest) -> i64 {
             read = re.search(rf"^{kind} .+?=([0-9a-f:]+)$", trace[1], re.MULTILINE)
             self.assertIsNotNone(read, log[-3000:])
             seen_declarations.append(read[1])
-            self.assertGreater(self.timings(log)["cgu_misses"], 0)
+            timings = self.timings(log)
+            self.assertGreater(timings["cgu_misses"], 0)
             if declaration == original:
+                snapshots = list((root / "cache/kpir").glob("*.kpir"))
+                self.assertEqual(len(snapshots), 1)
+                self.assertEqual(snapshots[0].read_bytes()[:6], b"KPIR\x02\x00")
+                self.assertNotIn("kova kpir invalidated ", log)
                 warm = self.timings(self.build_native(root, exe))
                 self.assertGreater(warm["cgu_hits"], 0)
                 self.assertEqual(warm["cgu_misses"], 0)
+            else:
+                self.assertRegex(log, r"kova kpir invalidated [^\n]*read_value\n")
+                self.assertEqual(timings["cgu_misses"], 1)
+                self.assertEqual(timings["cgu_hits"], warm["cgu_hits"] - 1)
         self.assertNotEqual(*seen_declarations)
         self.assertEqual(unchanged, hashlib.sha256(reader.read_bytes()).digest())
 
@@ -196,14 +206,16 @@ fn check_reads(pir: PirModule, digest: PirDigest) -> i64 {
 package declared
 @repr(.c)
 pub struct Pair { pub data: i64, pub sentinel: i64 }
-pub fn value() -> Pair { return Pair { data: 23, sentinel: 99 } }
 """
         self.declaration_edit(
             "layout-edit", before, before.replace("data: i64, pub sentinel: i64", "sentinel: i64, pub data: i64"),
             """\
 package reader
-import declared.{Pair, value}
-pub fn read_value() -> i64 { let record: Pair = value(); return record.data }
+import declared.{Pair}
+pub fn read_value() -> i64 {
+    let record = Pair { data: 23, sentinel: 99 }
+    return record.data
+}
 """,
             23, 23, "layout",
         )
@@ -242,11 +254,14 @@ fn main() -> i64 {
 """
         source.write_text(original, encoding="utf-8")
         exe = self.directory / ("aspect.exe" if os.name == "nt" else "aspect")
-        self.assertGreater(self.timings(self.build_native(source, exe))["cgu_misses"], 0)
-        self.assertEqual(self.timings(self.build_native(source, exe))["cgu_misses"], 0)
+        def build():
+            return self.timings(self.build_native(source, exe, KEEL_KIR_LOCS="1"))
+
+        self.assertGreater(build()["cgu_misses"], 0)
+        self.assertEqual(build()["cgu_misses"], 0)
         source.write_text(original.replace("\n\n    x = increment * 3\n", "\n    x = increment * 3\n\n"),
                           encoding="utf-8")
-        self.assertGreater(self.timings(self.build_native(source, exe))["cgu_misses"], 0)
+        self.assertGreater(build()["cgu_misses"], 0)
         self.command(exe)
 
     def test_direct_stable_entry_dispatches_through_live_uds_slot(self):

@@ -10,6 +10,7 @@ import direct_x86_64.dir_lower.{
 }
 import direct_wasm32.{direct_wasm32_object}
 import host_codegen_cache
+import host_artifact_cache
 import llvm_ir_lower.{LilBackendOptions, LilBackend, LilInspectOptions, lil_backend_destroy, lil_backend_emit_native_object, lil_backend_inspect_kir_target, lil_backend_last_timing_us, lil_backend_link_native_object, lil_backend_link_wasm_kir_ex}
 import target_abi.{lil_c_native_data_layout}
 import host_project_build
@@ -63,9 +64,12 @@ import stage1.pir.kpir_incremental.{KpirDeclarationRead}
 import llvm_kir_module
 import llvm_lower_types
 import stage1.pir.lkp_from_pir.{lkp_from_pir, lkp_from_pir_destroy}
-import stage1.pir.pir_model.{PirDigest, PirReadPools}
-import stage1.pir.kpir_incremental.{kpir_declaration_name}
+import stage1.pir.pir_model.{PirDigest, PirModule, PirReadPools}
+import stage1.pir.kpir_codec.{kpir_decode, kpir_encode}
+import stage1.pir.pir_verify_scc.{pir_symbol}
+import stage1.pir.kpir_incremental.{kpir_declaration_name, kpir_invalidate}
 import std.fmt.{fmt_hex_lower}
+import std.crypto.{blake3_hex}
 import kir_lines
 import driver_main
 import driver_cli
@@ -618,7 +622,46 @@ fn stage1_pir_digest(digest: PirDigest) -> String {
         fmt_hex_lower(builtin.bitcast[i64](digest.word3))
 }
 
-fn stage1_key_pir_bodies(module: LkpModule, pools: PirReadPools, trace: bool) -> Result[void, String] {
+const KPIR_CACHE_LIMIT: i64 = 134217728
+
+fn kpir_cache_path(opts: CliOptions, command: String, input: String) -> String {
+    let mode = unsafe { keel_env_get("KEEL_CGU_CACHE") }
+    if unsafe { keel_env_get("KEEL_NO_CACHE") } == "1" || mode == "0" || mode == "false" || mode == "off" {
+        return ""
+    }
+    let canonical = hfc_canonical(input)
+    if canonical == "" { return "" }
+    let key = blake3_hex(command + "\n" + opts.target + "\n" + i64_text(opts.opt_level) + "\n" + canonical)
+    return "kpir/" + key + ".kpir"
+}
+
+fn kpir_previous_readers(cache: BuildCas, path: String, current: HashMap[String, PirDigest],
+                         readers: HashSet[String]) {
+    let bytes = cache.fs.read_bytes(path, KPIR_CACHE_LIMIT) catch { return }
+    defer bytes.destroy()
+    let previous = kpir_decode(bytes) catch { return }
+    defer previous.destroy()
+    let pools = previous.read_pools()
+    let invalidated = HashSet[u32].create()
+    defer invalidated.destroy()
+    kpir_invalidate(pools, current, invalidated) catch { return }
+    for id in invalidated {
+        let pod = pools.pods.index_get(builtin.to[i64](id))
+        let symbol = pir_symbol(pools, pod.symbol_id) catch { continue }
+        let _added = readers.insert(symbol)
+    }
+}
+
+fn kpir_save_readers(cache: BuildCas, path: String, pir: PirModule) {
+    let data = kpir_encode(pir) catch { return }
+    defer data.destroy()
+    if data.len() > KPIR_CACHE_LIMIT { return }
+    cache.fs.mkdir_all("kpir") catch { return }
+    cache.fs.write_bytes_atomic(path, data) catch {}
+}
+
+fn stage1_key_pir_bodies(module: LkpModule, pools: PirReadPools, invalidated: HashSet[String],
+                         trace: bool) -> Result[void, String] {
     let reads = HashMap[u32, String].create()
     defer reads.destroy()
     for read in pools.decl_reads {
@@ -632,6 +675,10 @@ fn stage1_key_pir_bodies(module: LkpModule, pools: PirReadPools, trace: bool) ->
         if f.body < 0 { continue }
         let dependencies = reads.get(builtin.truncate[u32](pod)) ?? ""
         f.pir_cache_key = stage1_pir_digest(pools.pods.index_get(pod).body_blake3) + dependencies
+        f.pir_invalidated = invalidated.contains(f.signature.name)
+        if trace && f.pir_invalidated {
+            unsafe { keel_eprintln("kova kpir invalidated " + f.signature.name) }
+        }
         if trace && dependencies != "" {
             unsafe { keel_eprintln("kova kpir reads " + f.signature.name + dependencies) }
         }
@@ -641,7 +688,7 @@ fn stage1_key_pir_bodies(module: LkpModule, pools: PirReadPools, trace: bool) ->
     return Ok(void)
 }
 
-fn stage1_with_pir_codegen(st: CompilerState, forms: Vec[String], input: String,
+fn stage1_with_pir_codegen(st: CompilerState, forms: Vec[String], input: String, opts: CliOptions, command: String,
                            run: fn(LilPreparedInput) -> i64) -> Result[i64, String] {
     return lkp_with_frontend_body_source[i64]("", Some(forms), st.hir_frontend_bodies,
         |source: LkpBodySource| -> Result[i64, String] {
@@ -656,7 +703,20 @@ fn stage1_with_pir_codegen(st: CompilerState, forms: Vec[String], input: String,
             }
             let module = try lkp_from_pir(declarations, pir)
             defer lkp_from_pir_destroy(module)
-            try stage1_key_pir_bodies(module, pir.read_pools(), unsafe { keel_env_get("KOVA_KPIR_TRACE") } == "1")
+            let cache_path = kpir_cache_path(opts, command, input)
+            let cache = if cache_path != "" {
+                let root = hac_global_cache_root(opts.global_cache_dir)
+                if let Ok(open) = build_cas_open(root) { Some(open) } else { None }
+            } else { None }
+            defer { if let Some(open) = cache { build_cas_close(open) } }
+            let invalidated = HashSet[String].create()
+            defer invalidated.destroy()
+            if let Some(open) = cache {
+                if let Some(reads) = st.kpir_read_capture {
+                    kpir_previous_readers(open, cache_path, reads.digests, invalidated)
+                }
+            }
+            try stage1_key_pir_bodies(module, pir.read_pools(), invalidated, unsafe { keel_env_get("KOVA_KPIR_TRACE") } == "1")
             let nodes = Vec[LilKirNode].new()
             defer nodes.destroy()
             let mut tls = false
@@ -669,6 +729,13 @@ fn stage1_with_pir_codegen(st: CompilerState, forms: Vec[String], input: String,
             stage_mem_mark(st.trace_memory, "pir_default_codegen")
             let status = run(LilPreparedInput { module: module, nodes: nodes, thread_local: tls })
             stage_mem_mark(st.trace_memory, "pir_default_codegen_finished")
+            if status == 0 {
+                if let Some(open) = cache {
+                    if !pir.read_pools().decl_reads.is_empty() || open.fs.is_file(cache_path) {
+                        kpir_save_readers(open, cache_path, pir)
+                    }
+                }
+            }
             return Ok(status)
         })
 }
@@ -686,7 +753,7 @@ fn stage1_compile_pir_target(command: String, opts: CliOptions, project: i64, in
     let mut typed = opts
     typed.check_without_kir = true
     typed.pir_codegen = Some(|st: CompilerState, forms: Vec[String]| -> bool {
-        let rc = stage1_with_pir_codegen(st, forms, input, |prepared: LilPreparedInput| -> i64 {
+        let rc = stage1_with_pir_codegen(st, forms, input, opts, command, |prepared: LilPreparedInput| -> i64 {
             if !todos.is_empty() && driver_env_get(TEST_BATCH_AGGREGATE_ENV) == Some("1") { return 1 }
             return stage1_finish_target(command, opts, project, index, timings, backend,
                 input, testing, library_output, release_cgus, "", todos, Some(prepared))

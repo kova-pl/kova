@@ -97,6 +97,7 @@ pub struct LkpFunc {
     pub instruction_end: i64 = 0,
     pub source: String = "",
     pub pir_cache_key: String = "",
+    pub pir_invalidated: bool = false,
     pub location: LkpLocation = LkpLocation {},
     pub source_file: String = "",
     pub cgu_origin: LkpCguOrigin = LkpCguOrigin {},
@@ -173,6 +174,7 @@ pub struct LkpShard {
     pub defines_vtables: bool,
     pub lower_coroutines: bool = false,
     pub module_partition: bool = false,
+    pub invalidated: bool = false,
 }
 
 struct LkpLine {
@@ -837,10 +839,12 @@ pub fn lkp_partition_cgus(module: LkpModule, max_cgus: i64, options: LkpCguOptio
     let mut total_weight = 0
     let mut main_weight = 0
     let mut main_source = ""
+    let mut has_pir = false
     while i < module.functions.len() {
         let f = module.functions.index_get(i)
         let name = f.signature.name
         if !f.is_extern {
+            has_pir = has_pir || f.pir_cache_key != ""
             defined += 1
             if options.balance_bodies {
                 let weight = if f.pir_cache_key == "" { byte_len(f.source) } else { f.instruction_end - f.instruction_start }
@@ -950,7 +954,8 @@ pub fn lkp_partition_cgus(module: LkpModule, max_cgus: i64, options: LkpCguOptio
     }
     let declaration_text = lkp_buffer_text(buffer)
     let declarations = if options.release_nonlto { blake3_hex(declaration_text) + "\n" } else { declaration_text }
-    let projected = module.cgu_contracts.len() > 0 || per_module || consistent
+    let projected = module.cgu_contracts.len() > 0 || per_module || consistent ||
+        (has_pir && options.fingerprint != "")
     let names = HashMap[String, i64].new()
     defer names.destroy()
     if projected {
@@ -974,9 +979,17 @@ pub fn lkp_partition_cgus(module: LkpModule, max_cgus: i64, options: LkpCguOptio
             key = if options.release_nonlto { r2_persistent_object_key(options.fingerprint, key_source) }
                   else { blake3_hex(options.fingerprint + locs + key_source) }
         }
+        let symbols = lkp_cgu_symbols(module, assigned, i, count, options)
+        let mut invalidated = false
+        for symbol in symbols {
+            if !symbol.declaration && module.functions.index_get(symbol.function_id).pir_invalidated {
+                invalidated = true
+                break
+            }
+        }
         result.push(LkpShard {
             index: i, count: count, defines_vtables: i == 0, key_source: key_source, key: key,
-            symbols: lkp_cgu_symbols(module, assigned, i, count, options),
+            symbols: symbols, invalidated: invalidated,
             lower_coroutines: groups.is_some(),
             module_partition: per_module,
         })
