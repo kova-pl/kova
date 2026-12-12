@@ -302,7 +302,7 @@ fn main() -> i64 {
 
     def test_tcp_accept_and_reactor_destroy_may_suspend(self):
         for module, receiver, call in (
-            ("net", "TcpListener", "let _accepted = resource.accept()"),
+            ("net", "TcpListener", "let _accepted = resource.accept() catch { return }"),
             ("io", "Reactor", "resource.destroy()"),
         ):
             with self.subTest(receiver=receiver):
@@ -312,12 +312,14 @@ fn wait(resource: {receiver}) {{ {call} }}
 """
                 contract = self.source(f"{module}_contract.kova", prefix + f"""
 @no_suspend
+@io
 pub fn must_not_suspend(resource: {receiver}) {{ wait(resource) }}
 
 fn main() {{}}
 """)
                 self.check_failure(contract, "E0220")
                 borrow = self.source(f"{module}_borrow.kova", prefix + f"""
+@io
 pub fn read_after_wait(resource: {receiver}) -> i64 {{
     let values: [3]i64 = [0, 1, 2]
     let view = values[1..3]
