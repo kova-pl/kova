@@ -74,6 +74,24 @@ fn stash(target: ref mut {target}, input: Wrap) {{ {place} = input }}
 """)
                 self.assertEqual([d["code"] for d in self.kova.diagnostics(source)], ["E0712"])
 
+    def test_borrowed_slice_cannot_be_stored_in_caller_slice(self):
+        source = self.kova.source("store_indexed_parameter.kova", """\
+struct Wrap { s: []u8 }
+fn stash(out: []mut Wrap, s: []u8) { out[0] = Wrap { s: s } }
+""")
+        self.assertEqual([d["code"] for d in self.kova.diagnostics(source)], ["E0712"])
+
+    def test_borrowed_slice_can_be_stored_in_local_array(self):
+        source = self.kova.source("store_local_array.kova", """\
+struct Wrap { s: []u8 }
+fn use_locally(s: []u8) -> u8 {
+    let mut items: [1]Wrap = [Wrap { s: s }]
+    items[0] = Wrap { s: s }
+    return items[0].s[0]
+}
+""")
+        self.kova.run("check", source)
+
     def test_repr_alignment_controls_layout(self):
         source = self.kova.source("repr_alignment.kova", """\
 import std.meta
