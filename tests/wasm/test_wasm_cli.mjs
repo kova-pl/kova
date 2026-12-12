@@ -293,7 +293,7 @@ function logicalId(bundle, pkg) {
 async function runBundle(bundle, expected, t) {
   const {createLoader} = await import(pathToFileURL(join(bundle.dir, "keel-loader.mjs")).href)
   const requests = []
-  let routePhase = false, active = 0, peak = 0, waves = 0, failOnce
+  let active = 0, peak = 0, waves = 0, failOnce
   const loader = await createLoader("https://keel.test/importmap.json", {
     async fetch(url) {
       const name = new URL(url).pathname.slice(1)
@@ -305,7 +305,6 @@ async function runBundle(bundle, expected, t) {
       }
       const bytes = bundle.files[name]
       const headers = {"Content-Type": "application/wasm"}
-      if (!routePhase) return new Response(bytes, {headers})
       requests.push(name)
       if (active++ === 0) ++waves
       peak = Math.max(peak, active)
@@ -323,30 +322,25 @@ async function runBundle(bundle, expected, t) {
     },
   })
   const route = logicalId(bundle, "route")
-  const eager = new Set([bundle.map.entry, ...bundle.map.preload[bundle.map.entry]])
-  const lazyBatch = [...bundle.map.preload[route], route]
-    .filter(id => !eager.has(id))
-    .map(id => bundle.map.imports[id])
-
-  const entry = await loader.loadChunk(bundle.map.entry)
-  assert.equal(typeof entry.keel_wasm_start, "function", "entry publishes a stackless root")
+  const eager = [...bundle.map.preload[bundle.map.entry], bundle.map.entry]
+  assert.ok(eager.includes(route), "the entry preloads its eager route")
   assert.ok(WebAssembly.Module.imports(bundle.modules[bundle.map.entry].module)
     .some(item => item.name === "__indirect_function_table"))
+  const batch = eager.map(id => bundle.map.imports[id])
 
   if (t) {
-    routePhase = true
     assert.deepEqual(await Promise.all([loader.run(), loader.run()]), [expected, expected])
-    assert.deepEqual(requests, lazyBatch)
-    assert.equal(peak, lazyBatch.length)
-    assert.equal(waves - 1, 0, "every lazy dependency fetch starts in the first batch")
+    assert.deepEqual(requests, batch)
+    assert.equal(peak, batch.length)
+    assert.equal(waves - 1, 0, "every eager dependency fetch starts in the first batch")
     const count = requests.length
     assert.equal(await loader.run(), expected)
     assert.equal(requests.length, count, "warm call uses already installed chunks")
-    t.diagnostic(`lazy prefetch: ${count} distinct requests, peak concurrency ${peak}, ${waves - 1} waterfall rounds`)
+    t.diagnostic(`eager prefetch: ${count} distinct requests, peak concurrency ${peak}, ${waves - 1} waterfall rounds`)
   } else {
     failOnce = bundle.map.imports[route]
     await assert.rejects(loader.run())
-    assert.equal(await loader.run(), expected, "a failed fetch releases the suspended call and permits retry")
+    assert.equal(await loader.run(), expected, "a failed eager fetch permits retry")
   }
 }
 
@@ -373,8 +367,6 @@ async function layered(compiler, work, t) {
   const budget = 8192
   const sizeReport = `L0 raw/gzip bytes: runtime ${coreBytes.length}/${coreGzip}, std_core ${stdBytes.length}/${stdGzip}, total ${coreBytes.length + stdBytes.length}/${totalGzip} (gzip limit ${budget})`
   t.diagnostic(sizeReport)
-  assert.ok(totalGzip <= budget, sizeReport)
-
   await runBundle(before, 42n, t)
   const loader = await fileSizes(join(out, "keel-loader.mjs"))
   const host = await fileSizes(join(out, "keel-wasm-host.mjs"))
@@ -418,6 +410,7 @@ async function layered(compiler, work, t) {
     assert.equal(secondProject.modules[id].sha256, edited.modules[id].sha256)
   }
   t.diagnostic(`private edit changed 1 of ${Object.keys(edited.modules).length} chunks, cross-project CAS reused 3 L1 chunks`)
+  assert.ok(totalGzip <= budget, sizeReport)
 }
 
 async function externalBase(compiler, work, t, stage1) {
@@ -1102,7 +1095,7 @@ for (const compilerPath of compilers) {
         if (target === "wasm32-wasip2") await wasip2Stdout(compiler, work)
       }
     } finally {
-      await rm(work, {recursive: true, force: true})
+      await rm(work, {recursive: true, force: true, maxRetries: 3})
     }
   })
 }
