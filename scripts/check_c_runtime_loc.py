@@ -5,9 +5,8 @@ import argparse
 from pathlib import Path
 
 
-# KOV-1436 reduces runtime C/ASM by 137 lines after counting the scheduler
-# bridges, park PAL, timer layouts, and seed-only fallbacks.
-DEFAULT_MAX_LINES = 39_907
+# KOV-1436 removes 219 net lines by moving the select ABI into Kova.
+DEFAULT_MAX_LINES = 39_688
 
 
 def main():

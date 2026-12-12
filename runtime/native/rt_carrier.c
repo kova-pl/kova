@@ -958,6 +958,15 @@ keel_context_frame_t** keel_current_frame_slot(void) {
 
 keel_context_frame_t* keel_current_frame(void) { return *keel_current_frame_slot(); }
 
+int64_t kova_sched_select_cancel_deadline(const keel_cancel_state_t* cancel) {
+    return cancel ? cancel->deadline_ns : 0;
+}
+
+uint64_t kova_sched_select_seed(void) {
+    const keel_domain_t* domain = keel_current_frame()->domain;
+    return keel_test_seed_from_environment(domain ? domain->rng_seed : 0);
+}
+
 keel_carrier_waker_t keel_coro_arm_waker(void) {
     keel_current_carrier_t current = keel_current_carrier();
     return current.hooks->arm(current.carrier);
