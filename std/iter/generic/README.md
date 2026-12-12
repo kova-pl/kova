@@ -55,7 +55,7 @@ Keep borrowed slices alive until traversal ends.
 - `flat_map(input, transform)` expands one inner iterator at a time
 - `peekable(input)` adds `peek()` without consuming the lookahead
 
-Adapters do no work when constructed. Each `next()` pulls only the input needed
+Adapters move their inputs at construction. Use `move source` for an owning iterator. Each `next()` pulls only the input needed
 to produce one result.
 
 ## Terminal consumers
