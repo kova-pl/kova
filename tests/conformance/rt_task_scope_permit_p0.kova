@@ -4,6 +4,7 @@ import std.io.{Reactor}
 import std.sync.{Channel, Completion}
 import std.sync.byte_channel.{ByteBoundedChannel, ByteReservation}
 import std.sync.permit_pool.{PermitLease, PermitPool}
+import std.time.{Deadline}
 import std.task.{LimitMgr, SpawnErr, TaskManager, TaskMgr, cancel_current, is_canceled, monotonic_now_ns, scope, with_cancel_shield}
 
 extern "C" fn keel_task_current_exec() -> *mut void
@@ -23,7 +24,7 @@ fn test_scope_drain() {
         let parent = unsafe { keel_task_current_exec() }
         let initial_pin = unsafe { keel_exec_freeze_pin_depth(parent) }
         let deadline = monotonic_now_ns() + 300000000
-        let outcome = scope[i64](manager, deadline, |children| {
+        let outcome = scope[i64](manager, Deadline.at_ns(deadline), |children| {
             assert(children.spawn(move || {
                 with_cancel_shield[void](3000, || {
                     ready.complete()
@@ -37,7 +38,7 @@ fn test_scope_drain() {
             assert(ready.wait().is_ok())
             return 7
         })
-        assert(match outcome { Err(SpawnErr.ShuttingDown) => true, _ => false })
+        assert(match outcome { Err(SpawnErr.TimedOut) => true, _ => false })
         assert(manager.active() == 1)
         assert(access.wait_until(monotonic_now_ns() + 1000000).is_ok())
         assert_eq(unsafe { keel_exec_freeze_pin_depth(parent) }, initial_pin)
@@ -225,7 +226,7 @@ fn test_spawn_permit_canceled() {
     defer parent.destroy()
     let child = TaskMgr.local(1)
     defer child.destroy()
-    assert(scope[void](parent, 0, |children| {
+    assert(scope[void](parent, Deadline.none(), |children| {
         assert(children.spawn(move || {
             let resource = counted_lease(pool, drops) catch { assert(false); return }
             let bytes = channel.try_reserve_bytes(32) catch { resource.destroy(); assert(false); return }

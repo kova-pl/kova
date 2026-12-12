@@ -16,6 +16,7 @@ enum {
     KEEL_HTTP_IO_FAILED = -5,
     KEEL_HTTP_UNSUPPORTED_ENCODING = -6,
     KEEL_HTTP_OUT_OF_MEMORY = -7,
+    KEEL_HTTP_CANCELED = -10, /* -8 and -9 are TLS step pending statuses. */
 };
 
 /* Creates a serialized, owning connection with an opaque, non-reused ID.

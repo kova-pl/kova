@@ -18,10 +18,11 @@ def test_spawn_entry_call_sites_check(kova, source):
     ("scope.__spawn_entry(1, 2)", "E0925"),
 ])
 def test_raw_spawn_is_not_public(kova, call, code):
-    source = kova.source("spawn.kova", f"""import std.task.{{TaskMgr, TaskScope}}
+    source = kova.source("spawn.kova", f"""import std.time.{{Deadline}}
+import std.task.{{TaskMgr, TaskScope}}
 fn main() -> i64 {{
     let manager = TaskMgr.new(1)
-    let scope = TaskScope.create(manager, 0)
+    let scope = TaskScope.new(manager, Deadline.none())
     let _ = {call}
     return 0
 }}

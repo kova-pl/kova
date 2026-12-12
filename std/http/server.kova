@@ -5,7 +5,8 @@ package std.http
 import std.net
 import std.obs.trace.{TraceParent, TraceState, trace_id, span_id, parse_traceparent, format_traceparent, parse_tracestate, format_tracestate}
 import std.obs.logging.task_fields.{TaskLogFields}
-import std.task.{TaskMgr, TaskScope, monotonic_now_ns, scope}
+import std.time.{Deadline}
+import std.task.{TaskMgr, TaskScope, SpawnErr, monotonic_now_ns, scope}
 import std.obs.{LogFields, with_log_fields}
 import std.crypto.{random_hex}
 import std.collections.{Vec}
@@ -43,12 +44,12 @@ pub struct HttpServer {
 impl HttpServer {
     pub fn bind(host: String, port: i64) -> Result[HttpServer, HttpErr] {
         if port < 0 || port > 65535 { return Err(HttpErr.InvalidPort) }
-        let listener = TcpListener.bind(host, port) catch error { return Err(HttpErr.Network(error)) }
+        let listener = TcpListener.bind(host, port) catch error { return Err(http_net_error(error)) }
         return Ok(HttpServer { listener: listener, limits: HttpLimits.defaults() })
     }
 
     pub fn bind_loopback() -> Result[HttpServer, HttpErr] {
-        let mut listener = tcp_listen_loopback() catch error { return Err(HttpErr.Network(error)) }
+        let mut listener = tcp_listen_loopback() catch error { return Err(http_net_error(error)) }
         if listener.port <= 0 {
             listener.close()
             return Err(HttpErr.Network(NetErr.BindFailed))
@@ -70,7 +71,7 @@ impl HttpServer {
     }
 
     pub fn accept_stream(self) -> Result[TcpStream, HttpErr] {
-        let stream = self.listener.accept() catch error { return Err(HttpErr.Network(error)) }
+        let stream = self.listener.accept() catch error { return Err(http_net_error(error)) }
         return Ok(stream)
     }
 
@@ -177,8 +178,8 @@ impl ServerShutdown {
 
     // The first signal closes admission and supplies the absolute monotonic
     // drain deadline. Zero waits indefinitely for admitted handlers.
-    pub fn signal(self, drain_deadline_ns: i64) -> void {
-        unsafe { keel_http_shutdown_signal(self.handle.raw(), drain_deadline_ns) }
+    pub fn signal(self, limit: Deadline) -> void {
+        unsafe { keel_http_shutdown_signal(self.handle.raw(), limit.as_ns()) }
     }
 
     pub fn active(self) -> i64 {
@@ -186,7 +187,7 @@ impl ServerShutdown {
     }
 
     // Call after signaling. On deadline, outstanding transport I/O is
-    // interrupted and TimedOut is returned. User handlers must cooperate
+    // interrupted and Timeout is returned. User handlers must cooperate
     // with shutdown if they spend time outside the HTTP transport.
     pub fn wait_drained(self) -> Result[void, HttpErr] {
         let status = unsafe { keel_http_shutdown_wait(self.handle.raw()) }
@@ -218,7 +219,7 @@ pub struct RequestScope {
 pub type HttpServeHandler[Ctx] = fn(HttpRequest, Ctx, RequestScope) -> Result[HttpResponse, HttpErr]
 
 fn http_accept_tls_peer(peer: i64, config: TlsServerConfig) -> Result[HttpKeepAliveConn, HttpErr] {
-    let stream = TcpStream { fd: unsafe { keel_http_peer_fd(peer) } }
+    let stream = unsafe { TcpStream.__from_fd()(keel_http_peer_fd(peer)) }
     let tls = TlsStream.accept(stream, config) catch error {
         unsafe { keel_http_peer_close(peer) }
         return Err(http_tls_error(error))
@@ -239,7 +240,7 @@ fn http_handshake_config(mut config: TlsServerConfig, timeout_ns: u64) -> TlsSer
 fn http_dispatch[Ctx](manager: TaskMgr, request: HttpRequest, trace: Option[HttpTraceContext],
     handler: HttpServeHandler[Ctx], ctx: Ctx) -> HttpResponse {
     return http_with_trace[HttpResponse](trace, || {
-        return scope[HttpResponse](manager, 0, |children: TaskScope| {
+        return scope[HttpResponse](manager, Deadline.none(), |children: TaskScope| {
             return handler(request, ctx, RequestScope { tasks: children, trace: trace }) catch {
                 HttpResponse.internal_error("Internal Server Error")
             }
@@ -276,14 +277,23 @@ fn http_serve_peer[Ctx](peer: i64, tls: Option[TlsServerConfig], limits: HttpLim
     while http_serve_exchange(conn, manager, handler, ctx) {}
 }
 
+fn http_spawn_error(error: SpawnErr) -> HttpErr {
+    return match error {
+        SpawnErr.TimedOut => HttpErr.Timeout,
+        SpawnErr.Canceled => HttpErr.Canceled,
+        _ => HttpErr.Network(NetErr.IoFailed),
+    }
+}
+
 fn http_admit_peers[Ctx](server: HttpServer, tls: Option[TlsServerConfig], shutdown: ServerShutdown, manager: TaskMgr,
     peers: TaskScope, timeouts: HttpTimeouts, handler: HttpServeHandler[Ctx], ctx: Ctx) -> Result[void, HttpErr] {
     let limits = server.limits
     while true {
         let peer = try shutdown.accept_peer(server.listener.fd)
         if peer == 0 { return Ok(void) }
-        peers.spawn(move || { http_serve_peer(peer, tls, limits, manager, timeouts, handler, ctx) }) catch {
+        peers.spawn(move || { http_serve_peer(peer, tls, limits, manager, timeouts, handler, ctx) }) catch error {
             unsafe { keel_http_peer_close(peer) }
+            if error != SpawnErr.Overloaded { return Err(http_spawn_error(error)) }
         }
     }
     return Ok(void)
@@ -292,17 +302,17 @@ fn http_admit_peers[Ctx](server: HttpServer, tls: Option[TlsServerConfig], shutd
 fn http_serve_listener[Ctx](mut server: HttpServer, tls: Option[TlsServerConfig], shutdown: ServerShutdown, manager: TaskMgr,
     timeouts: HttpTimeouts, handler: HttpServeHandler[Ctx], ctx: Ctx) -> Result[void, HttpErr] {
     defer server.close()
-    let listener = server
-    let result = scope[Result[void, HttpErr]](manager, 0, |peers: TaskScope| {
-        let admission = http_admit_peers(listener, tls, shutdown, manager, peers, timeouts, handler, ctx)
+    let accepting = server
+    let result = scope[Result[void, HttpErr]](manager, Deadline.none(), |peers: TaskScope| {
+        let admission = http_admit_peers(accepting, tls, shutdown, manager, peers, timeouts, handler, ctx)
         admission catch error {
-            shutdown.signal(monotonic_now_ns())
+            shutdown.signal(Deadline.at_ns(monotonic_now_ns()))
             shutdown.wait_drained() catch {}
             return Err(error)
         }
         return shutdown.wait_drained()
-    }) catch {
-        return Err(HttpErr.Network(NetErr.IoFailed))
+    }) catch error {
+        return Err(http_spawn_error(error))
     }
     return result
 }

@@ -18,7 +18,7 @@ from generate_std_query_index import mask_keel_source, scan_std
 
 PROGRAM = """\
 import std.collections.{Vec}
-import std.time.{MonoInstant}
+import std.time.{Deadline, MonoInstant}
 import std.mem.{Block, BufferBuilder, BudgetArenaMgr, GenPool64Mgr, SharedBuffer}
 import std.mem.frozen_version_slot.{FrozenVersionSlot}
 import std.sync.{ByteBoundedChannel, ByteChanErr, Channel, PermitErr, PermitLease, PermitPool, SyncErr}
@@ -118,11 +118,11 @@ fn main() -> i64 {
     primary.push(42)
     assert_eq(primary.len(), 1)
     assert_eq(legacy.len(), 0)
-    let ambient: Option[i64] = deadline()
+    let ambient: Option[Deadline] = deadline()
     assert(ambient == None)
     let manager = TaskMgr.new(1)
     defer manager.destroy()
-    let scope = TaskScope.new(manager, 0)
+    let scope = TaskScope.new(manager, Deadline.none())
     defer scope.destroy()
     let joined: Result[void, SpawnErr] = scope.join()
     joined catch { return 1 }
@@ -137,23 +137,21 @@ fn main() -> i64 {
 
 
 CUSTOM_ERROR_MANAGER_PROGRAM = """\
-import std.err.{ErrorManager, TrapAction}
+import std.err.{ErrorManager, TrapDecision, TrapInfo, isolate}
 
 struct CustomErrorManager {}
 
 impl ErrorManager for CustomErrorManager {
-    pub fn on_trap(self, message: String) -> TrapAction {
-        return TrapAction.IsolateTask
+    @no_suspend
+    pub fn decide(self, info: TrapInfo, holding_shared_lock: bool) -> TrapDecision {
+        return if holding_shared_lock { TrapDecision.PoisonAndAbort } else { TrapDecision.IsolateTask }
     }
-
-    pub fn trap_count(self) -> i64 { return 0 }
-    pub fn last_trap(self) -> String { return "" }
 }
 
 fn main() -> i64 {
     let manager = CustomErrorManager {}
-    assert(match manager.on_trap("test") { TrapAction.IsolateTask => true, _ => false })
-    assert_eq(manager.trap_count(), 0)
+    let answer = with (err: manager) { 42 }
+    assert_eq(answer, 42)
     println("custom error manager PASS")
     return 0
 }

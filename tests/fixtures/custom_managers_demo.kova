@@ -12,7 +12,7 @@ package custom_managers_demo
 
 import std.mem.{MemManager, MemPolicy, PolicyMgr, PoolMgr, QuotaArenaMgr, UnsafeCell}
 import std.task.{LimitMgr, SpawnErr, TaskManager, TaskMgr, monotonic_now_ns}
-import std.err.{AnyError, ErrorManager, ServiceErrMgr, TrapAction}
+import std.err.{AnyError, ErrorManager, ServiceErrMgr, TrapDecision, TrapInfo, isolate}
 import std.sync.{Completion}
 import std.text.{contains}
 
@@ -91,16 +91,9 @@ impl TaskManager for HttpMgr {
 
 impl ErrorManager for HttpMgr {
     @io
-    pub fn on_trap(self, message: String) -> TrapAction {
-        return self.errs.on_trap(message)
-    }
-
-    pub fn trap_count(self) -> i64 {
-        return self.errs.trap_count()
-    }
-
-    pub fn last_trap(self) -> String {
-        return self.errs.last_trap()
+    @no_suspend
+    pub fn decide(self, info: TrapInfo, holding_shared_lock: bool) -> TrapDecision {
+        return self.errs.decide(info, holding_shared_lock)
     }
 }
 
@@ -209,10 +202,9 @@ fn main() -> i64 {
 
     let err_mgr = ServiceErrMgr.create()
     defer err_mgr.destroy()
-    let legacy_err_mgr: dyn ErrorManager = err_mgr
-    with (err: legacy_err_mgr) {
-        assert_msg(false, "simulated handler panic")
-        println("unreachable after isolated trap")
+    let dynamic_err_mgr: dyn ErrorManager = err_mgr
+    with (err: dynamic_err_mgr) {
+        assert(isolate(|| -> void { assert_msg(false, "simulated handler panic") }).is_err())
     }
     assert_eq(err_mgr.trap_count(), 1)
     assert_eq(err_mgr.last_trap() == "simulated handler panic", true)
@@ -236,14 +228,14 @@ fn main() -> i64 {
         let item = new CompositeItem { value: 99 }
         assert_eq(item.value, 99)
         assert_eq(match http_mgr.spawn_entry(1, 0) { Ok(_) => 1, Err(_) => 0 }, 1)
-        assert_msg(false, "composite boom")
+        assert(isolate(|| -> void { assert_msg(false, "composite boom") }).is_err())
     }
     assert_eq(if http_mgr.join_all(0) { 1 } else { 0 }, 1)
     assert_eq(http_mem.used_bytes() > 0, true)
     assert_eq(http_mgr.accepted.get() > 0, true)
     assert_eq(http_mgr.attempts.get(), http_mgr.accepted.get() + 1)
-    assert_eq(http_mgr.trap_count(), 1)
-    assert_eq(http_mgr.last_trap() == "composite boom", true)
+    assert_eq(http_mgr.errs.trap_count(), 1)
+    assert_eq(http_mgr.errs.last_trap() == "composite boom", true)
     println("composite ok")
     return 0
 }

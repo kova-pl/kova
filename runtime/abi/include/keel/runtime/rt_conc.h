@@ -97,7 +97,7 @@ keel_spawn_err_t keel_vscope_spawn(keel_vscope_t* scope, keel_scoped_task_fn fn,
 keel_cancel_state_t* keel_cancel_current(void);
 void keel_vscope_cancel(keel_vscope_t* scope);
 /* Join closes admission and waits for all admitted children. Returns the
- * first positive child error, -1 on cancellation, or 0. Join and destroy
+ * first positive child error, -2 on expiry, -1 on cancellation, or 0. Join and destroy
  * belong to the scope owner and cannot be called from an owned child. */
 int keel_vscope_join(keel_vscope_t* scope);
 /* Cancels and joins any remaining children. Serialize with other callers. */

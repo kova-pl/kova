@@ -7,7 +7,7 @@ import transfer
 import std.internal.opaque.{OpaqueHandle}
 
 import std.bytes.{Bytes, ByteBuffer}
-import std.net.{TcpStream}
+import std.net.{NetErr, TcpStream, net_interruption}
 import std.tls.{TlsStream}
 
 @no_suspend
@@ -119,8 +119,17 @@ fn io_append(mut dst: Bytes, src: []u8) -> Result[void, IoErr] {
     return Ok(void)
 }
 
+fn tcp_io_error(error: NetErr) -> IoErr {
+    return match error {
+        NetErr.Canceled => IoErr.Canceled,
+        NetErr.Timeout => IoErr.TimedOut,
+        _ => IoErr.Other,
+    }
+}
+
 fn io_count(count: i64) -> Result[usize, IoErr] {
     if count < 0 {
+        if let Some(pending) = net_interruption() { return Err(tcp_io_error(pending)) }
         return Err(match count { -6 => IoErr.Canceled, -7 => IoErr.TimedOut, _ => IoErr.Other })
     }
     return Ok(builtin.lossy_to[usize](count))
@@ -129,16 +138,18 @@ fn io_count(count: i64) -> Result[usize, IoErr] {
 impl Reader for TcpStream {
     pub fn read(mut self, dst: []mut u8) -> Result[usize, IoErr] {
         if dst.len() == 0 { return Ok(0) }
+        if let Some(pending) = net_interruption() { return Err(tcp_io_error(pending)) }
         let address = builtin.lossy_to[i64](builtin.addr(dst.as_ptr()))
-        return io_count(unsafe { keel_tcp_recv_bytes(self.fd, address, dst.len(), 0) })
+        return io_count(unsafe { keel_tcp_recv_bytes(self.__borrow_fd(), address, dst.len(), 0) })
     }
 }
 
 impl Writer for TcpStream {
     pub fn write(mut self, src: []u8) -> Result[usize, IoErr] {
         if src.len() == 0 { return Ok(0) }
+        if let Some(pending) = net_interruption() { return Err(tcp_io_error(pending)) }
         let address = builtin.lossy_to[i64](builtin.addr(src.as_ptr()))
-        return io_count(unsafe { keel_tcp_send_bytes(self.fd, address, src.len()) })
+        return io_count(unsafe { keel_tcp_send_bytes(self.__borrow_fd(), address, src.len()) })
     }
 
     pub fn flush(mut self) -> Result[void, IoErr] { return Ok(void) }

@@ -4,7 +4,7 @@ package std.net
 
 import std.internal.opaque.{OpaqueHandle}
 
-import std.bytes.{ByteBuffer, Bytes}
+import std.bytes.{ByteBuffer, Bytes, BytesErr}
 import std.internal.buffer.{BufferManager}
 import std.mem.{UnsafeCell}
 import std.sync.{CoMutex}
@@ -17,25 +17,37 @@ import std.text.scan.{byte_len, byte_slice, find_byte_offset}
 // threading `move` through those shared owners. Callers still own the
 // `close`/`defer close()` obligation.
 pub struct TcpStream {
-    pub fd: i64,
+    fd: i64,
 }
 
 impl TcpStream {
+    // Borrowed only for the duration of a runtime I/O call.
+    @internal
+    pub fn __borrow_fd(self) -> i64 { return self.fd }
+
+    // Only the peer owner may lend a live descriptor to a transport adapter.
+    @internal
+    pub fn __from_fd() -> extern "C" fn(i64) -> TcpStream {
+        let wrap: extern "C" fn(i64) -> TcpStream = |fd: i64| { return TcpStream { fd: fd } }
+        return wrap
+    }
+
     pub fn new(host: String, port: i64) -> Result[TcpStream, NetErr] {
         return TcpStream.connect(host, port)
     }
 
     pub fn connect(host: String, port: i64) -> Result[TcpStream, NetErr] {
         let fd = unsafe { keel_tcp_connect_addr(host, port) }
-        if fd < 0 { return Err(NetErr.ConnectFailed) }
+        if fd < 0 { return Err(net_interruption() ?? NetErr.ConnectFailed) }
         return Ok(TcpStream { fd: fd })
     }
 
     // Returns the number of bytes written. A large buffer can be sent partially.
     pub fn send_bytes(self, mut data: ByteBuffer) -> Result[i64, NetErr] {
+        if let Some(pending) = net_interruption() { return Err(pending) }
         if data.is_empty() { return Ok(0) }
         let count = unsafe { keel_net_send_buffer(self.fd, data.runtime_handle()) }
-        if count < 0 { return Err(NetErr.IoFailed) }
+        if count < 0 { return Err(net_interruption() ?? NetErr.IoFailed) }
         return Ok(count)
     }
 
@@ -53,12 +65,13 @@ impl TcpStream {
     fn recv_into_buffer(self, max_bytes: i64, move storage: ByteBuffer) -> Result[ByteBuffer, NetErr] {
         if max_bytes < 0 || max_bytes > net_frame_limit() { return Err(NetErr.IoFailed) }
         if max_bytes == 0 { return Ok(storage) }
+        if let Some(pending) = net_interruption() { return Err(pending) }
         let mut data = move storage
         data.try_reserve_total(builtin.lossy_to[usize](max_bytes)) catch { return Err(NetErr.OutOfMemory) }
         let count = unsafe { keel_net_recv_buffer(self.fd, data.runtime_handle()) }
         if count < 0 {
             data.destroy()
-            return Err(NetErr.IoFailed)
+            return Err(net_interruption() ?? NetErr.IoFailed)
         }
         data.set_len(count)
         return Ok(data)
@@ -67,13 +80,22 @@ impl TcpStream {
     pub fn send(self, data: String) -> Result[i64, NetErr] {
         let n = unsafe { keel_tcp_send_str(self.fd, data) }
         if n < 0 {
-            return Err(NetErr.IoFailed)
+            return Err(net_interruption() ?? NetErr.IoFailed)
         }
         return Ok(n)
     }
 
-    pub fn recv_bounded(self, max_bytes: i64) -> String {
-        return unsafe { keel_tcp_recv_str(self.fd, max_bytes) }
+    // Read one chunk, then copy validated UTF-8. Empty means EOF for a
+    // positive limit. Both allocations are bounded by max_bytes.
+    pub fn recv_bounded(self, max_bytes: i64) -> Result[String, NetErr] {
+        if self.fd < 0 { return Err(NetErr.IoFailed) }
+        let chunk = try self.recv_bytes(max_bytes)
+        defer chunk.destroy()
+        return match chunk.to_str() {
+            Ok(text) => Ok(text),
+            Err(BytesErr.OutOfMemory) => Err(NetErr.OutOfMemory),
+            Err(_) => Err(NetErr.BadFrame),
+        }
     }
 
     // One reader and one writer per connection. Close after a framing error.
@@ -150,7 +172,7 @@ impl TcpListener {
     pub fn accept(self) -> Result[TcpStream, NetErr] {
         let cfd = unsafe { keel_tcp_accept(self.fd) }
         if cfd < 0 {
-            return Err(NetErr.AcceptFailed)
+            return Err(net_interruption() ?? NetErr.AcceptFailed)
         }
         return Ok(TcpStream { fd: cfd })
     }
@@ -175,7 +197,7 @@ pub fn tcp_listen_loopback() -> Result[TcpListener, NetErr] {
 pub fn tcp_connect_loopback(port: i64) -> Result[TcpStream, NetErr] {
     let fd = unsafe { keel_tcp_connect_loopback(port) }
     if fd < 0 {
-        return Err(NetErr.ConnectFailed)
+        return Err(net_interruption() ?? NetErr.ConnectFailed)
     }
     return Ok(TcpStream { fd: fd })
 }
@@ -206,8 +228,6 @@ pub fn http_parse_status(resp: String) -> Result[i64, NetErr] {
     }
     return Ok(d0 * 100 + d1 * 10 + d2)
 }
-// Byte-counted socket I/O keeps framing independent of the legacy
-// NUL-terminated recv_bounded API.
 extern "C" fn memchr(address: i64, byte: i32, count: i64) -> i64
 
 fn net_frame_limit() -> i64 { return 16777216 }
@@ -219,14 +239,15 @@ fn net_bytes_address(data: *mut u8) -> i64 {
 
 fn net_send_all(fd: i64, address: i64, size: i64) -> Result[void, NetErr] {
     if unsafe { keel_tcp_send_bytes(fd, address, size) } != size {
-        return Err(NetErr.IoFailed)
+        return Err(net_interruption() ?? NetErr.IoFailed)
     }
     return Ok(void)
 }
 
 fn net_recv_into(fd: i64, address: i64, size: i64, peek: i32) -> Result[i64, NetErr] {
     let count = unsafe { keel_tcp_recv_bytes(fd, address, size, peek) }
-    if count <= 0 || count > size { return Err(NetErr.IoFailed) }
+    if count < 0 { return Err(net_interruption() ?? NetErr.IoFailed) }
+    if count == 0 || count > size { return Err(NetErr.IoFailed) }
     return Ok(count)
 }
 
@@ -295,7 +316,7 @@ pub fn tcp_recv_line(stream: TcpStream, max_line_bytes: i64) -> Result[String, N
             return Ok(if end == size { line } else { byte_slice(line, 0, end) })
         }
     }
-    return Err(NetErr.IoFailed)
+    return Err(net_interruption() ?? NetErr.IoFailed)
 }
 
 extern "C" fn keel_mem_cell_alloc(size: i64, align: i64) -> *mut void

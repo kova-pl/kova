@@ -1,0 +1,70 @@
+import std.text.{contains}
+import std.err.{AnyError, ServiceErrMgr, isolate}
+extern "C" fn keel_trap(message: String)
+extern "C" fn keel_cold_err_test_fail_alloc(after: i64)
+extern "C" fn keel_cold_err_test_alloc_failures() -> i64
+
+fn snapshots() -> (String, String, String, String, String, String) {
+    let err = AnyError.coded("ROOT_ERROR_CODE_LONG", "original failure message")
+        .context_coded("OUTER_ERROR_CODE_LONG", "additional context message")
+    return (err.format_chain(), err.message(), err.code(), err.root_message(), err.root_code(), err.format_json())
+}
+
+fn test_trap_snapshot() {
+    let manager = ServiceErrMgr.new()
+    with (err: manager) {
+        let _ = isolate(|| -> i64 {
+            unsafe { keel_trap("retained service trap message") }
+            return 0
+        }) catch { 1 }
+    }
+    let retained = manager.last_trap()
+    with (err: manager) {
+        let second = isolate(|| -> i64 {
+            unsafe { keel_trap(manager.last_trap()) }
+            return 0
+        })
+        let Err(info) = second else { assert(false); return }
+        assert(info.message == "retained service trap message")
+    }
+    assert_eq(manager.trap_count(), 2)
+    assert(manager.last_trap() == "retained service trap message")
+    manager.destroy()
+    assert(retained == "retained service trap message")
+}
+
+fn main() {
+    test_trap_snapshot()
+    let baseline = AnyError.live_count()
+    let (chain, message, code, cause, root_code, json) = snapshots()
+    assert_eq(AnyError.live_count(), baseline)
+    let replacement = AnyError.coded("DIFFERENT_ERROR_CODE", "replacement error message")
+    assert(contains(chain, "original failure message"))
+    assert(message == "additional context message")
+    assert(code == "OUTER_ERROR_CODE_LONG")
+    assert(cause == "original failure message")
+    assert(root_code == "ROOT_ERROR_CODE_LONG")
+    assert(contains(json, "additional context message"))
+    replacement.destroy()
+    let root = AnyError.coded("ROOT", "message")
+    let wrapped = root.context("outside").with_field("id", "1")
+    assert(wrapped.root_code() == "ROOT")
+    let Some(frame) = wrapped.find_code("ROOT") else { assert(false); return }
+    wrapped.destroy()
+    assert_eq(frame.depth, 1)
+    unsafe { keel_cold_err_test_fail_alloc(0) }
+    let direct = AnyError.coded("OUT_OF_MEMORY", "ignored")
+    assert(direct.code() == "OUT_OF_MEMORY")
+    direct.destroy()
+    let sentinel = AnyError.out_of_memory().context("ignored").with_field("id", "ignored")
+    assert_eq(unsafe { keel_cold_err_test_alloc_failures() }, 0)
+    sentinel.destroy()
+    let failed = AnyError.coded("FAIL", "allocation")
+    assert(failed.code() == "OUT_OF_MEMORY")
+    failed.destroy()
+    let again = AnyError.out_of_memory()
+    assert(again.root_code() == "OUT_OF_MEMORY")
+    again.destroy()
+    unsafe { keel_cold_err_test_fail_alloc(-1) }
+    assert_eq(AnyError.live_count(), baseline)
+}

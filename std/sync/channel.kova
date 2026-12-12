@@ -2,6 +2,7 @@
 
 package std.sync
 
+import std.time.{Deadline}
 import std.internal.opaque.{OpaqueHandle}
 import std.internal.sync.{keel_sync_import_handle, share_for_task}
 
@@ -28,7 +29,8 @@ extern "C" fn keel_sync_chan_recv(channel: i64, slot: i64) -> i64
 extern "C" fn keel_sync_chan_destroy(channel: i64) -> void
 pub enum SyncErr {
     Closed,
-    TimedOut,
+    Timeout,
+    TimedOut, // Only the raw Completion.wait_until compatibility path.
     Canceled,
     Empty,
     Other,
@@ -38,7 +40,7 @@ fn wait_error(status: i64) -> SyncErr {
     // KEEL_SYNC_WAIT_* in rt_sync.h.
     return match status {
         2 => SyncErr.Canceled,
-        3 => SyncErr.TimedOut,
+        3 => SyncErr.Timeout,
         4 => SyncErr.Closed,
         _ => SyncErr.Other,
     }
@@ -68,13 +70,14 @@ impl [T] Channel[T] {
     pub fn create(capacity: i64) -> Channel[T] { return Channel[T].new(capacity) }
 
     pub fn reserve(self) -> Result[SendPermit[T], SyncErr] {
-        return self.reserve_deadline(0)
+        return self.reserve_deadline(Deadline.none())
     }
 
     // The deadline is absolute monotonic time in nanoseconds. Zero uses the
     // ambient deadline, if any. Close rejects future reservations and allows
     // outstanding permits to finish before receivers observe terminal closure.
-    pub fn reserve_deadline(self, deadline_ns: i64) -> Result[SendPermit[T], SyncErr] {
+    pub fn reserve_deadline(self, limit: Deadline) -> Result[SendPermit[T], SyncErr] {
+        let deadline_ns = limit.as_ns()
         let slot = unsafe { keel_vthread_slot_create() }
         defer { unsafe { keel_vthread_slot_destroy(slot) } }
         let status = unsafe { keel_sync_chan_reserve(self.handle, deadline_ns, sizeof[T](), alignof[T](), slot) }
