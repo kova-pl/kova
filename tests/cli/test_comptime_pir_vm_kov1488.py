@@ -28,6 +28,36 @@ class ComptimePirVM(CompilerTest):
             self.assertIn(message, diagnostic)
         return diagnostic
 
+    def test_struct_initializer_validation_matches_runtime(self):
+        prefix = "struct Pair { x: i64, y: i64 }\nconst A: Pair = Pair { x: 1, y: 3 }\n"
+        contexts = {
+            "runtime": lambda expr: f"fn main() {{ let value = {expr} }}\n",
+            "constant": lambda expr: f"const VALUE: Pair = {expr}\n",
+            "comptime": lambda expr: f"fn main() {{ let value = comptime {{ {expr} }} }}\n",
+        }
+        for initializer, message in (
+            ("x: 1, x: 2, y: 3", "duplicate field `x`"),
+            ("..A, ..A", "duplicate struct spread"),
+            ("..A, x: 2", "struct spread must be the last initializer item"),
+        ):
+            for context, wrap in contexts.items():
+                with self.subTest(initializer=initializer, context=context):
+                    path = self.source("invalid_struct", prefix + wrap(f"Pair {{ {initializer} }}"))
+                    self.reject(path, "E0200", message)
+
+        path = self.source("valid_struct", prefix + """\
+const VALUE: Pair = Pair { x: 2, ..A }
+fn main() -> i64 {
+    let runtime = Pair { x: 2, ..A }
+    let evaluated = comptime { Pair { x: 2, ..A } }
+    assert_eq(runtime.x + runtime.y, 5)
+    assert_eq(VALUE.x + VALUE.y, 5)
+    assert_eq(evaluated.x + evaluated.y, 5)
+    return 0
+}
+""")
+        self.command(self.compiler, "run", path)
+
     def test_values_annotations_and_forward_layout(self):
         fixture = ROOT / "tests/conformance/comptime_pir_vm_pure_fn_values.kova"
         self.command(self.compiler, "run", fixture)
