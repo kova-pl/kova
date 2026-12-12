@@ -156,3 +156,33 @@ fn f() {
 }
 """)
         self.assertIn("E0713", self.diagnostic_codes(source))
+
+    def test_match_transfer_is_local_to_selected_arm(self):
+        self.assert_drops("""
+fn choose(flag: bool) {
+    let e: Option[Ticket] = Some(Ticket { n: 1 })
+    match e {
+        Some(move t) if flag => { println("2") },
+        _ => { println("3") },
+    }
+    println("0")
+}
+fn main() { choose(true); choose(false) }
+""", [2, 1, 0, 3, 0, 1])
+
+    def test_result_observation_preserves_live_payload(self):
+        self.assert_drops("""
+fn main() {
+    let a: Result[Ticket, Ticket] = Ok(Ticket { n: 1 })
+    let b: Result[Ticket, Ticket] = Err(Ticket { n: 2 })
+    assert(a.is_ok())
+    assert(b.is_err())
+}
+""", [2, 1])
+
+    def test_owned_slot_cannot_be_copied(self):
+        self.use_bundled_sources()
+        source = self.source("alias.kova", "import std.collections\n" + self.RESOURCE + """
+fn f(items: Vec[Ticket]) { let copy = items[0] }
+""")
+        self.assertIn("E0713", self.diagnostic_codes(source))

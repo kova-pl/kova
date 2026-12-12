@@ -2492,7 +2492,7 @@ fn parse_option_method(st: CompilerState, pos: i64, ty: i64, receiver: String, n
     let payload: i64 = option_payload_type(st, ty)
     if payload < 0 { return "" }
     let known: bool = str_eq(name, "is_some") || str_eq(name, "is_none") || str_eq(name, "unwrap_or")
-    if known { flow_value_use(st, pos, receiver, ty, 9) }
+    if known { flow_observe_tag(st, pos, receiver, ty) }
     if str_eq(name, "is_some") || str_eq(name, "is_none") {
         if !parse_no_argument_method(st, pos, name) {
             set_last_ty(st, -1)
@@ -2577,7 +2577,7 @@ fn parse_result_method(st: CompilerState, pos: i64, ty: i64, receiver: String, n
         }
     }
     let known: bool = str_eq(name, "is_ok") || str_eq(name, "is_err") || str_eq(name, "unwrap_or")
-    if known { flow_value_use(st, pos, receiver, ty, 9) }
+    if known { flow_observe_tag(st, pos, receiver, ty) }
     let ok_arm: String = "ok:_:" + ty_to_kir(st, ok)
     let err_arm: String = "err:_:" + ty_to_kir(st, err)
     if str_eq(name, "is_ok") || str_eq(name, "is_err") {
@@ -2726,6 +2726,10 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
     if !expect_kind(st, 40, "`(` before method arguments") {
         set_last_ty(st, -1)
         return "(void)"
+    }
+    if instance && (name == "get" || name == "index_get" || name == "iter_get" || name == "first" ||
+        name == "last" || name == "get_index") && affine_buffer_type(st, owner) && type_is_unique(st, owner) {
+        report_error_at(st, pos, "E0713", "cannot copy an owned element; use `remove` to transfer ownership")
     }
     let mut_island = declaration_in_package(st, owner, "std.mem", "MutIsland")
     let frozen_island = declaration_in_package(st, owner, "std.mem", "FrozenIsland")
@@ -3039,6 +3043,9 @@ fn parse_container_operand(st: CompilerState, id: i64, index: i64, site: String)
 fn parse_container_index(st: CompilerState, pos: i64, receiver: String, ty: i64) -> String {
     let owner: i64 = pointee_type(st, ty)
     let name: String = "index_get"
+    if affine_buffer_type(st, owner) && type_is_unique(st, owner) {
+        report_error_at(st, pos, "E0713", "cannot copy an owned element; use `remove` to transfer ownership")
+    }
     let id: i64 = container_method(st, pos, receiver, owner, name)
     let valid: bool = validate_container_method(st, pos, id, name, owner, 2)
     advance(st)
@@ -3480,7 +3487,7 @@ fn parse_string_chain(st: CompilerState, initial: String) -> String {
 fn parse_recovery(st: CompilerState, pos: i64, op: i64, lhs: String, ty: i64, min_prec: i64) -> String {
     let catching: bool = op == 23
     let base: i64 = var_count(st)
-    if catching {
+    if catching || type_is_unique(st, ty) {
         flow_value_use(st, pos, lhs, ty, 9)
     }
     let success: i64 = flow_split(st, "")
@@ -3518,7 +3525,25 @@ fn parse_recovery(st: CompilerState, pos: i64, op: i64, lhs: String, ty: i64, mi
     let parts: i64 = operand_list()
     let handler_entry = flow_current(st)
     let bytes = if catching { owned_bytes_evidence(st, ty, lhs) } else { -1 }
+    let mut cleanup = ""
+    if catching && type_is_unique(st, error_ty) {
+        if binding == "_" {
+            binding = new_temporary(st)
+            if linear_obligation(st, error_ty) == 1 {
+                report_error_at(st, pos, "E0709", "bind and consume the `@must_use` error")
+            }
+            cleanup = " (expr " + drop_in_place(st, pos, error_ty, "(var " + binding + ")") + ")"
+        } else {
+            let inline = read_state_cell(st.inline_mode)
+            write_state_cell(st.inline_mode, 1)
+            let previous = begin_capture(st)
+            register_affine_drop(st, base)
+            cleanup = end_capture(st, previous)
+            write_state_cell(st.inline_mode, inline)
+        }
+    }
     parse_typed_branch(st, parts, payload, min_prec)
+    if cleanup != "" { svec_set(ivec_get(parts, 1), 0, cleanup + svec_get(ivec_get(parts, 1), 0)) }
     let handler_exits = !flow_reaches_binding_end(st, handler_entry, flow_current(st))
     flow_exit_bindings(st, base, branch_pos)
     flow_join(st, success)
@@ -3622,7 +3647,7 @@ fn parse_if_let(st: CompilerState, mode: i64) -> String {
     let mut flow_condition: String = condition
     if exhaustive { flow_condition = "(bool 1)" }
     if aggregate_kind(st, ty) == 5 {
-        flow_value_use(st, subject_pos, subject_value, ty, 9)
+        flow_observe_tag(st, subject_pos, subject_value, ty)
     }
     // The common branch parser captures binding initialization in the then
     // branch and removes the names before parsing the else branch.
@@ -3734,7 +3759,7 @@ fn parse_destructuring_let(st: CompilerState) {
     }
     set_pos(st, end)
     let missing: String = pattern_group_witness(st, group, ty)
-    if aggregate_kind(st, ty) == 5 { flow_value_use(st, subject_pos, value, ty, 9) }
+    if aggregate_kind(st, ty) == 5 { flow_observe_tag(st, subject_pos, value, ty) }
     let else_pos = cur_pos(st)
     let has_else = consume_kw(st, "else")
     let mut selector: String = "(int 0)"
@@ -4665,7 +4690,7 @@ fn parse_while_let(st: CompilerState) {
     if moved {
         flow_value_use(st, subject_pos, subject_value, ty, 2)
     } else if aggregate_kind(st, ty) == 5 {
-        flow_value_use(st, subject_pos, subject_value, ty, 9)
+        flow_observe_tag(st, subject_pos, subject_value, ty)
     }
     activate_pattern_bindings(st, group.bindings, base, false, true)
     emit_pattern_bindings(st, group.bindings, selector)
@@ -5273,12 +5298,24 @@ fn parse_match(st: CompilerState, mode: i64) -> String {
             return "(void)"
         }
         flow_match_guard(st, match_flow, guard)
+        // The guard sees a borrow. Only the selected arm disarms the subject
+        // and takes responsibility for the moved bindings.
+        let inline = read_state_cell(st.inline_mode)
+        write_state_cell(st.inline_mode, 1)
+        let previous = begin_capture(st)
         if commit_move {
             flow_value_use(st, subject_pos, scrutinee, ty, 2)
         } else if aggregate_kind(st, ty) == 5 {
-            flow_value_use(st, subject_pos, scrutinee, ty, 9)
+            flow_observe_tag(st, subject_pos, scrutinee, ty)
         }
         activate_pattern_bindings(st, group.bindings, base, false, view == HIR_REF_NONE)
+        if commit_move && view == HIR_REF_NONE {
+            for b in 0..ivec_len(group.bindings) {
+                if ivec_get(ivec_get(group.bindings, b), 2) == PATTERN_BIND_MOVE { register_affine_drop(st, base + b) }
+            }
+        }
+        let arm_setup = end_capture(st, previous)
+        write_state_cell(st.inline_mode, inline)
         let mut i: i64 = 0
         let mut reachable: bool = false
         i = 0
@@ -5298,6 +5335,11 @@ fn parse_match(st: CompilerState, mode: i64) -> String {
             missing = pattern_missing(st, coverage, ty)
         }
         parse_branch(st, arms)
+        if arm_setup != "" {
+            let bodies = ivec_get(arms, 1)
+            let arm = svec_len(bodies) - 1
+            svec_set(bodies, arm, arm_setup + svec_get(bodies, arm))
+        }
         if lint_source_rule(st, arm_pos) && !guarded && ivec_len(group.bindings) == 0 {
             lint_identical_match_arm(st, arms, plans, arm_pos)
         }
