@@ -17,6 +17,18 @@ SEED_IO(int64_t, keel_udp_local_port, (int64_t fd))
 SEED_IO(int64_t, keel_udp_send_to_loopback, (int64_t fd, int64_t port, const char* data, int64_t len))
 SEED_IO(const char*, keel_udp_recv_from, (int64_t fd, int64_t max))
 SEED_IO(void, keel_udp_close, (int64_t fd))
+SEED_IO(keel_reactor_t*, keel_default_reactor, (void))
+SEED_IO(keel_reactor_t*, keel_reactor_create, (void))
+SEED_IO(void, keel_reactor_destroy, (keel_reactor_t* reactor))
+SEED_IO(keel_io_err_t, keel_reactor_wait_fd, (keel_reactor_t* r, intptr_t fd, unsigned e, keel_cancel_state_t* c, uint64_t d))
+SEED_IO(keel_io_err_t, keel_reactor_close_fd, (keel_reactor_t* reactor, intptr_t fd))
+SEED_IO(keel_io_err_t, keel_reactor_sleep_ns, (keel_reactor_t* r, uint64_t ns, keel_cancel_state_t* c))
+SEED_IO(keel_io_err_t, keel_reactor_sleep_async, (keel_reactor_t* r, uint64_t ns, keel_cancel_state_t* c,
+        keel_io_waker_cb_t cb, void* ctx, keel_reactor_timer_t** out))
+SEED_IO(bool, keel_reactor_timer_poll, (keel_reactor_timer_t* timer, keel_io_err_t* result))
+SEED_IO(void, keel_reactor_timer_release, (keel_reactor_timer_t* timer))
+SEED_IO(keel_io_err_t, keel_reactor_watch_fd_async, (keel_reactor_t* r, intptr_t fd, unsigned e,
+        uint64_t d, keel_io_waker_cb_t cb, void* ctx))
 #else
 #if !defined(_WIN32) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
@@ -131,4 +143,252 @@ int32_t kova_pal_socket_close(int64_t fd) {
     return close((keel_socket_t)fd);
 #endif
 }
+
+#include "keel/runtime/rt_internal.h"
+#include "rt_stackless_internal.h"
+#include <limits.h>
+
+static _Atomic(uintptr_t) io_singletons[3];
+uintptr_t kova_pal_io_once(int32_t index, uintptr_t (*initialize)(void)) {
+    _Atomic(uintptr_t)* cell = &io_singletons[index];
+    uintptr_t value = atomic_load_explicit(cell, memory_order_acquire);
+    if (value == 0 && atomic_compare_exchange_strong_explicit(
+            cell, &value, 1, memory_order_acquire, memory_order_acquire)) {
+        value = initialize();
+        atomic_store_explicit(cell, value ? value : 2, memory_order_release);
+        return value;
+    }
+    while (value == 1) {
+        keel_wait_spin_yield();
+        value = atomic_load_explicit(cell, memory_order_acquire);
+    }
+    return value == 2 ? 0 : value;
+}
+
+int64_t kova_pal_cancel_deadline(const keel_cancel_state_t* cancel) {
+    return cancel ? cancel->deadline_ns : 0;
+}
+
+void kova_pal_io_record_poll(bool nonblocking, bool empty) {
+    keel_carrier_hb128_record_io_poll(keel_carrier_hb128_current(), nonblocking, empty);
+}
+
+#if defined(_WIN32)
+int32_t kova_pal_poll_kind(void) { return 3; }
+
+bool kova_pal_poll_open(intptr_t handles[3]) {
+    WSADATA data;
+    if (WSAStartup(MAKEWORD(2, 2), &data) != 0) return false;
+    SOCKET receiver = socket(AF_INET, SOCK_DGRAM, 0), sender = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in address = loopback(0);
+    int size = sizeof(address);
+    if (receiver != INVALID_SOCKET && sender != INVALID_SOCKET &&
+        bind(receiver, (struct sockaddr*)&address, size) == 0 &&
+        getsockname(receiver, (struct sockaddr*)&address, &size) == 0 &&
+        connect(sender, (struct sockaddr*)&address, size) == 0 &&
+        connect(receiver, (struct sockaddr*)&address, size) == 0 &&
+        socket_nonblocking(receiver) && socket_nonblocking(sender)) {
+        handles[1] = (intptr_t)receiver;
+        handles[2] = (intptr_t)sender;
+        return true;
+    }
+    if (receiver != INVALID_SOCKET) closesocket(receiver);
+    if (sender != INVALID_SOCKET) closesocket(sender);
+    WSACleanup();
+    return false;
+}
+
+void kova_pal_poll_close(const intptr_t handles[3]) {
+    closesocket((SOCKET)handles[1]);
+    closesocket((SOCKET)handles[2]);
+    WSACleanup();
+}
+
+bool kova_pal_poll_signal(const intptr_t handles[3]) { return send((SOCKET)handles[2], "w", 1, 0) == 1; }
+
+int32_t kova_pal_poll_ctl(const intptr_t handles[3], intptr_t fd, uintptr_t generation,
+                         uint32_t events, uint32_t enabled) {
+    (void)handles; (void)generation;
+    int type, size = sizeof(type);
+    return !events || enabled || getsockopt((SOCKET)fd, SOL_SOCKET, SO_TYPE, (char*)&type, &size) == 0
+        ? KEEL_IO_OK : KEEL_IO_CLOSED;
+}
+
+size_t kova_pal_wsapoll_size(void) { return sizeof(WSAPOLLFD); }
+
+int32_t kova_pal_wsapoll(void* storage, kova_pal_poll_event* events, uint32_t count, uint64_t ns) {
+    WSAPOLLFD* fds = storage;
+    for (uint32_t i = 0; i < count; ++i) {
+        short mask = (events[i].events & KEEL_REACTOR_READ ? POLLRDNORM : 0) |
+                     (events[i].events & KEEL_REACTOR_WRITE ? POLLWRNORM : 0);
+        fds[i] = (WSAPOLLFD){(SOCKET)events[i].fd, mask, 0};
+    }
+    int result = WSAPoll(fds, count, keel_pal_clamp_legacy_ms(ns));
+    if (result < 0) return WSAGetLastError() == WSAEINTR ? -2 : -1;
+    if (fds[0].revents) {
+        char bytes[64];
+        while (recv(fds[0].fd, bytes, sizeof(bytes), 0) > 0) {}
+    }
+    for (uint32_t i = 1; i < count; ++i) {
+        short mask = fds[i].revents;
+        events[i].events = (mask & (POLLRDNORM | POLLERR | POLLHUP | POLLNVAL) ? KEEL_REACTOR_READ : 0) |
+                           (mask & (POLLWRNORM | POLLERR | POLLHUP | POLLNVAL) ? KEEL_REACTOR_WRITE : 0);
+        events[i].status = mask & POLLNVAL ? KEEL_IO_CLOSED : KEEL_IO_OK;
+    }
+    return result;
+}
+
+int32_t kova_pal_poll_wait(const intptr_t handles[3], const kova_pal_poll_change* changes,
+                          int32_t count, kova_pal_poll_event* events, uint64_t ns) {
+    (void)handles; (void)changes; (void)count; (void)events; (void)ns;
+    return -1;
+}
+#else
+size_t kova_pal_wsapoll_size(void) { return 0; }
+int32_t kova_pal_wsapoll(void* storage, kova_pal_poll_event* events, uint32_t count, uint64_t ns) {
+    (void)storage; (void)events; (void)count; (void)ns;
+    return -1;
+}
+
+static int poll_error(int error) {
+    return error == EBADF || error == ENOENT ? KEEL_IO_CLOSED : KEEL_IO_OTHER;
+}
+#if defined(__linux__)
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+int32_t kova_pal_poll_kind(void) { return 1; }
+
+static void eventfd_signal(int fd) {
+    uint64_t one = 1;
+    while (write(fd, &one, sizeof(one)) < 0 && errno == EINTR) {}
+}
+
+static void eventfd_drain(int fd) {
+    uint64_t count;
+    while (read(fd, &count, sizeof(count)) < 0 && errno == EINTR) {}
+}
+
+bool kova_pal_poll_open(intptr_t handles[3]) {
+    int epoll = epoll_create1(EPOLL_CLOEXEC);
+    if (epoll < 0) return false;
+    int wake = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    struct epoll_event event = {.events = EPOLLIN, .data.u64 = 0};
+    if (wake >= 0 && epoll_ctl(epoll, EPOLL_CTL_ADD, wake, &event) == 0) {
+        handles[0] = epoll;
+        handles[1] = wake;
+        return true;
+    }
+    if (wake >= 0) close(wake);
+    close(epoll);
+    return false;
+}
+
+void kova_pal_poll_close(const intptr_t handles[3]) { close((int)handles[1]); close((int)handles[0]); }
+bool kova_pal_poll_signal(const intptr_t handles[3]) { eventfd_signal((int)handles[1]); return true; }
+
+int32_t kova_pal_poll_ctl(const intptr_t handles[3], intptr_t fd, uintptr_t generation,
+                         uint32_t events, uint32_t enabled) {
+    int op = events == 0 ? EPOLL_CTL_DEL : (enabled ? EPOLL_CTL_MOD : EPOLL_CTL_ADD);
+    struct epoll_event event = {.events = EPOLLONESHOT, .data.u64 = generation};
+    if (events & KEEL_REACTOR_READ) event.events |= EPOLLIN | EPOLLRDHUP;
+    if (events & KEEL_REACTOR_WRITE) event.events |= EPOLLOUT;
+    int rc;
+    do { rc = epoll_ctl((int)handles[0], op, (int)fd, &event); } while (rc < 0 && errno == EINTR);
+    return rc == 0 || (!events && errno == ENOENT) ? KEEL_IO_OK : poll_error(errno);
+}
+
+int32_t kova_pal_poll_wait(const intptr_t handles[3], const kova_pal_poll_change* changes,
+                          int32_t count, kova_pal_poll_event* events, uint64_t ns) {
+    (void)changes; (void)count;
+    struct epoll_event ready[64];
+    int rc = keel_pal_epoll_wait_tiered((int)handles[0], ready, 64, ns);
+    if (rc < 0) return errno == EINTR ? -2 : -1;
+    for (int i = 0; i < rc; ++i) {
+        uint32_t flags = ready[i].events;
+        uintptr_t generation = ready[i].data.u64;
+        if (!generation) eventfd_drain((int)handles[1]);
+        events[i] = (kova_pal_poll_event){0, generation,
+            (flags & (EPOLLIN | EPOLLRDHUP | EPOLLERR | EPOLLHUP) ? KEEL_REACTOR_READ : 0) |
+            (flags & (EPOLLOUT | EPOLLERR | EPOLLHUP) ? KEEL_REACTOR_WRITE : 0), KEEL_IO_OK};
+    }
+    return rc;
+}
+#else
+#include <sys/event.h>
+int32_t kova_pal_poll_kind(void) { return 2; }
+
+static int kqueue_change(int fd, struct kevent* ev) {
+    int rc;
+    do { rc = kevent(fd, ev, 1, NULL, 0, NULL); } while (rc < 0 && errno == EINTR);
+    return rc;
+}
+
+bool kova_pal_poll_open(intptr_t handles[3]) {
+    int fd = kqueue();
+    if (fd < 0) return false;
+    struct kevent event;
+    EV_SET(&event, 0, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
+    if (fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 && kqueue_change(fd, &event) == 0) {
+        handles[0] = fd;
+        return true;
+    }
+    close(fd);
+    return false;
+}
+
+void kova_pal_poll_close(const intptr_t handles[3]) { close((int)handles[0]); }
+
+bool kova_pal_poll_signal(const intptr_t handles[3]) {
+    struct kevent event;
+    EV_SET(&event, 0, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
+    return kqueue_change((int)handles[0], &event) == 0;
+}
+
+static int kqueue_filters(struct kevent* out, const kova_pal_poll_change* change, bool remove) {
+    int count = 0;
+    for (uint32_t bit = KEEL_REACTOR_READ; bit <= KEEL_REACTOR_WRITE; bit <<= 1) {
+        if (!(change->events & bit)) continue;
+        unsigned flags = remove ? EV_DELETE | EV_RECEIPT :
+            (change->enabled & bit ? EV_ENABLE : EV_ADD | EV_DISPATCH);
+        EV_SET(&out[count], (uintptr_t)change->fd,
+            bit == KEEL_REACTOR_READ ? EVFILT_READ : EVFILT_WRITE, flags, 0, 0, (void*)change->generation);
+        ++count;
+    }
+    return count;
+}
+
+int32_t kova_pal_poll_ctl(const intptr_t handles[3], intptr_t fd, uintptr_t generation,
+                         uint32_t events, uint32_t enabled) {
+    struct kevent changes[2], receipts[2];
+    bool remove = events == 0;
+    kova_pal_poll_change change = {fd, generation, remove ? enabled : events, enabled};
+    int count = kqueue_filters(changes, &change, remove);
+    if (remove) {
+        struct timespec zero = {0};
+        while (kevent((int)handles[0], changes, count, receipts, count, &zero) < 0 && errno == EINTR) {}
+        return KEEL_IO_OK;
+    }
+    return kqueue_change((int)handles[0], changes) == 0 ? KEEL_IO_OK : poll_error(errno);
+}
+
+int32_t kova_pal_poll_wait(const intptr_t handles[3], const kova_pal_poll_change* changes,
+                          int32_t count, kova_pal_poll_event* events, uint64_t ns) {
+    struct kevent pending[128], ready[256];
+    int n = 0, rc;
+    for (int32_t i = 0; i < count; ++i) n += kqueue_filters(pending + n, changes + i, false);
+    uint64_t interval = ns > UINT64_C(86400000000000) ? UINT64_C(86400000000000) : ns;
+    struct timespec timeout = {(time_t)(interval / 1000000000), (long)(interval % 1000000000)};
+    do {
+        rc = kevent((int)handles[0], n ? pending : NULL, n, ready, 256, ns == UINT64_MAX ? NULL : &timeout);
+    } while (n && rc < 0 && errno == EINTR);
+    if (rc < 0) return errno == EINTR ? -2 : -1;
+    for (int i = 0; i < rc; ++i) {
+        events[i] = (kova_pal_poll_event){0, (uintptr_t)ready[i].udata,
+            ready[i].filter == EVFILT_READ ? KEEL_REACTOR_READ : KEEL_REACTOR_WRITE,
+            ready[i].flags & EV_ERROR ? poll_error((int)ready[i].data) : KEEL_IO_OK};
+    }
+    return rc;
+}
+#endif
+#endif
 #endif
