@@ -48,7 +48,7 @@ import pdf.{
     Export, // Keep this item comment.
 }
 import guarded
-lazy import already
+import already
 
 @no_suspend
 fn view() -> i64 {
@@ -272,6 +272,16 @@ class CompilerTestCase(unittest.TestCase):
         write_json(path, plan)
         if bundled_symbols:
             write_json(Path(str(path) + ".symbols.json"), SYMBOLS)
+        return path
+
+    def write_eager_plan(self, plan, name):
+        plan["lazy_packages"] = []
+        plan["rewrite_imports"] = []
+        symbols = clone(SYMBOLS)
+        for site in symbols["imports"]:
+            site["is_lazy"] = False
+        path = self.write_plan(plan, bundled_symbols=False, name=name)
+        write_json(Path(str(path) + ".symbols.json"), symbols)
         return path
 
     def layered(self, plan_path, *flags, expected=0):
@@ -596,10 +606,10 @@ class AnalyzerOwnershipTests(CompilerTestCase):
 
 
 class ValidationTests(CompilerTestCase):
-    def test_baseline_plan_is_valid_and_reports_raw_savings(self):
+    def test_legacy_rewrite_preview_identifies_each_blocked_edit(self):
         _, plan = self.analyze()
-        result = self.layered(self.write_plan(plan), "--apply-plan", "--dry-run")
-        self.assertTrue(result["ok"], result)
+        result = self.layered(self.write_plan(plan), "--apply-plan", "--dry-run", expected=1)
+        self.assertFalse(result["ok"], result)
         self.assertTrue(result["dry_run"])
         self.assertEqual(result["edits"][0]["before"], "import route")
         self.assertEqual(result["edits"][0]["after"], "lazy import route")
@@ -611,7 +621,8 @@ class ValidationTests(CompilerTestCase):
             "lazy import pdf.{\n    Export, // Keep this item comment.\n}",
         )
         self.assertEqual(result["edits"][2]["line"], 6)
-        self.assertTrue(all(not edit["applied"] for edit in result["edits"]))
+        self.assertTrue(all(not edit["applied"] and edit["blocked_reason"].startswith("E0920:")
+                            for edit in result["edits"]), result)
 
     def test_validation_rejects_immutable_and_unknown_packages_with_owner(self):
         _, valid = self.analyze()
@@ -634,7 +645,7 @@ class ValidationTests(CompilerTestCase):
         _, plan = self.analyze()
         scoped = clone(plan)
         scoped["prefetch_hints"] = {"entry settings": ["route", "charts"]}
-        prefetch_path = self.write_plan(scoped, name="prefetch.json")
+        prefetch_path = self.write_eager_plan(scoped, "prefetch.json")
         result = self.json_output(
             "build", "main.kova", f"--target={TARGET}", "-Oz",
             "--wasm-chunks=layered",
@@ -656,15 +667,13 @@ class ValidationTests(CompilerTestCase):
 
         grouped = clone(plan)
         grouped["package_groups"] = {"graph": ["route", "charts"]}
-        result = self.layered(self.write_plan(grouped, name="grouped.json"), "--apply-plan", "--dry-run")
+        result = self.layered(self.write_eager_plan(grouped, "grouped.json"), "--apply-plan", "--dry-run")
         self.assertTrue(result["ok"], result)
-        # The group must be represented in the edit report's plan-independent
-        # JSON fields and in the generated layout. The source remains untouched
-        # during a dry run.
+        self.assertEqual(result["edits"], [])
         self.command(
             "build", "main.kova", f"--target={TARGET}", "-Oz",
             "--wasm-chunks=layered",
-            f"--wasm-split-plan={self.write_plan(grouped, name='grouped-build.json')}",
+            f"--wasm-split-plan={self.write_eager_plan(grouped, 'grouped-build.json')}",
             "-o", "grouped-out",
         )
         map_path = self.project / "grouped-out/importmap.json"
@@ -704,8 +713,8 @@ class ValidationTests(CompilerTestCase):
         startup = clone(plan)
         startup["prefetch_hints"] = {"app": ["already", "charts", "pdf", "route"]}
         result = self.layered(self.write_plan(startup, name="startup.json"),
-                              "--apply-plan", "--dry-run")
-        self.assertTrue(result["ok"], result)
+                              "--apply-plan", "--dry-run", expected=1)
+        self.assertTrue(result["dry_run"], result)
         self.assertEqual(result["estimated_cold_deferred_bytes"], 0,
                          "startup prefetch leaves no cold deferred bytes")
         self.assertFalse(result["net_savings_positive"], result)
@@ -716,52 +725,64 @@ class ApplyTests(CompilerTestCase):
     def source(self):
         return (self.project / "main.kova").read_text(encoding="utf-8")
 
-    def expected_source(self, edits):
-        source = SOURCE
-        for edit in edits:
-            target = edit["before"]
-            offset = source.find(target, source.find("\nimport route") + 1)
-            self.assertNotEqual(offset, -1, f"reported edit target missing: {edit}")
-            source = source[:offset] + edit["after"] + source[offset + len(target):]
-        return source
+    def eager_route_plan(self):
+        _, plan = self.analyze()
+        plan["lazy_packages"] = []
+        plan["rewrite_imports"] = [
+            {"file": "main.kova", "target_package": "route", "make_lazy": False},
+        ]
+        symbols = clone(SYMBOLS)
+        symbols["source_hashes"] = {}
+        for site in symbols["imports"]:
+            site["is_lazy"] = site["target_package"] == "route"
+        path = self.write_plan(plan, bundled_symbols=False, name="eager-route.json")
+        write_json(Path(str(path) + ".symbols.json"), symbols)
+        (self.project / "main.kova").write_text(
+            SOURCE.replace("\nimport route", "\nlazy import route"), encoding="utf-8")
+        return path
 
     def test_dry_run_keeps_source_and_reports_size_warning(self):
-        _, plan = self.analyze()
+        plan_path = self.eager_route_plan()
         before = self.source()
-        result = self.layered(self.write_plan(plan), "--apply-plan", "--dry-run")
-        self.assertTrue(result["ok"] and result["dry_run"])
+        result = self.layered(plan_path, "--apply-plan", "--dry-run")
+        self.assertTrue(result["ok"] and result["dry_run"], result)
         self.assertFalse(result["net_savings_positive"])
         self.assertEqual(result["recommendation"], "keep_monolith")
         self.assertTrue(result["warnings"])
-        self.assertEqual(len(result["edits"]), 3)
-        self.assertTrue(all(not edit["applied"] for edit in result["edits"]))
+        self.assertEqual(len(result["edits"]), 1)
+        self.assertFalse(result["edits"][0]["applied"])
         self.assertEqual(self.source(), before, "dry run changed source bytes")
 
-    def test_apply_reports_exact_edits_and_is_idempotent(self):
-        _, plan = self.analyze()
-        plan_path = self.write_plan(plan, name="apply.json")
+    def test_apply_eager_rewrite_is_idempotent(self):
+        plan_path = self.eager_route_plan()
         stream = self.layered(plan_path, "--apply-plan")
-        self.assertIsInstance(stream, list, "successful apply must emit edit and size reports")
-        self.assertEqual(len(stream), 2, stream)
+        self.assertIsInstance(stream, list, stream)
         first, final = stream
         self.assertTrue(first["ok"] and not first["dry_run"])
-        self.assertEqual(len(first["edits"]), 3)
-        self.assertTrue(all(edit["applied"] for edit in first["edits"]))
-        expected = self.expected_source(first["edits"])
-        self.assertEqual(self.source(), expected,
-                         "reported import diffs did not match file changes")
+        self.assertEqual(len(first["edits"]), 1, first)
+        edit = first["edits"][0]
+        self.assertEqual((edit["before"], edit["after"], edit["applied"]),
+                         ("lazy import route", "import route", True))
+        self.assertTrue(final["ok"], final)
+        self.assertEqual(self.source(), SOURCE)
 
-        second_stream = self.layered(plan_path, "--apply-plan")
-        self.assertIsInstance(second_stream, list, second_stream)
-        second = second_stream[0]
+        second = self.layered(plan_path, "--apply-plan")[0]
         self.assertTrue(second["ok"], second)
         self.assertEqual(second["edits"], [], "rewrite is not idempotent")
-        self.assertEqual(self.source(), expected,
-                         "idempotent pass changed source bytes")
+        self.assertEqual(self.source(), SOURCE)
+
+    def test_apply_will_not_publish_retired_imports(self):
+        _, plan = self.analyze()
+        result = self.layered(self.write_plan(plan), "--apply-plan", expected=1)
+        self.assertFalse(result["ok"], result)
+        self.assertEqual(len(result["edits"]), 3)
+        self.assertTrue(all(not edit["applied"] and edit["blocked_reason"].startswith("E0920:")
+                            for edit in result["edits"]), result)
+        self.assertEqual(self.source(), SOURCE)
 
     def test_lock_failure_and_invalid_plan_leave_source_untouched(self):
         _, plan = self.analyze()
-        plan_path = self.write_plan(plan, name="apply.json")
+        plan_path = self.eager_route_plan()
         before = self.source()
         (self.project / ".kova-cache").write_text("unavailable lock directory", encoding="utf-8")
         result = self.layered(plan_path, "--apply-plan", expected=1)
@@ -847,34 +868,6 @@ class ApplyTests(CompilerTestCase):
         self.assertEqual(self.source(), malformed)
         self.assertTrue(any("invalid Keel" in edit["blocked_reason"] for edit in result["edits"]),
                         result)
-
-    def test_apply_can_undo_a_lazy_route_in_one_edit(self):
-        _, plan = self.analyze()
-        plan_path = self.write_plan(plan, name="apply.json")
-        first = self.layered(plan_path, "--apply-plan")[0]
-        self.assertTrue(first["ok"], first)
-
-        eager_symbols = clone(SYMBOLS)
-        eager_symbols["source_hashes"] = {}
-        eager_symbols["imports"][0]["is_lazy"] = True
-        undo = clone(plan)
-        undo["lazy_packages"].remove("route")
-        undo["rewrite_imports"][2]["make_lazy"] = False
-        undo_path = self.write_plan(undo, bundled_symbols=False, name="undo.json")
-        write_json(Path(str(undo_path) + ".symbols.json"), eager_symbols)
-
-        stream = self.layered(undo_path, "--apply-plan")
-        self.assertIsInstance(stream, list, stream)
-        result = stream[0]
-        self.assertTrue(result["ok"], result)
-        self.assertEqual(len(result["edits"]), 1, result)
-        edit = result["edits"][0]
-        self.assertEqual((edit["before"], edit["after"], edit["applied"]),
-                         ("lazy import route", "import route", True))
-        expected = SOURCE.replace("import charts as ch", "lazy import charts as ch")
-        expected = expected.replace("import pdf.{", "lazy import pdf.{")
-        self.assertEqual(self.source(), expected,
-                         "undo did not restore the original source bytes")
 
 
 class CodecAndLockGaps(unittest.TestCase):

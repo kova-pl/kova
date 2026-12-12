@@ -12,7 +12,6 @@ import {createTraceRecorder} from "../../std/wasm/loader/keel-trace-recorder.mjs
 const inputs = process.argv.slice(2)
 const compilers = inputs.length ? inputs : [`build/wave-int-rfc6-rfc7/kova${process.platform === "win32" ? ".exe" : ""}`]
 const target = "--target=wasm32-unknown-unknown"
-const loaderFiles = ["keel-loader.mjs", "keel-wasm-host.mjs"]
 
 function transferSizes(files) {
   return {
@@ -23,7 +22,7 @@ function transferSizes(files) {
 
 for (const input of compilers) {
   const compiler = resolve(input)
-  test(`${basename(compiler)} applies a live split with first-load savings and guards tiny modules`, async t => {
+  test(`${basename(compiler)} profiles live routes and rejects retired split rewrites`, async t => {
     const work = await mkdtemp(join(tmpdir(), "keel-ai-split-"))
     t.after(() => rm(work, {recursive: true, force: true}))
     const cli = (args, expected = 0, cache = "profile") => {
@@ -46,12 +45,10 @@ fn main() -> i64 {
     if phase > 1 { return export_score(phase - 2) }
     return 42
 }
-@inline(never)
 fn open_editor() -> i64 { return edit_score() }
 `
     await writeFile(join(work, "main.kova"), source)
     await writeFile(join(work, "editor.kova"), `package editor
-@inline(never)
 pub fn edit_score() -> i64 { return 7 }
 `)
     // A runtime-selected palette table models export data that stays cold during the trace.
@@ -64,7 +61,6 @@ pub fn edit_score() -> i64 { return 7 }
       return seed >>> 0
     })
     const writeExporter = values => writeFile(join(work, "exporter.kova"), `package exporter
-@inline(never)
 pub fn export_score(index: i64) -> i64 {
     let palette: [${values.length}]i64 = [${values.join(", ")}]
     return palette[index]
@@ -131,106 +127,39 @@ pub fn export_score(index: i64) -> i64 {
 
     const layered = [...build, "--wasm-chunks=layered"]
     const args = [...layered, "--wasm-split-plan=trace-plan.json", "-o", "split"]
-    const scopedSource = `package app
-import std.err.{ServiceErrMgr}
-import editor.{edit_score}
-import exporter.{export_score}
-fn main() -> i64 {
-    let mgr = ServiceErrMgr.create()
-    defer mgr.destroy()
-    with (err: mgr) {
-        assert_eq(edit_score(), 7)
-    }
-    return 0
-}
-`
-    await writeFile(join(work, "main.kova"), scopedSource)
-    cli(["check", "main.kova", target])
-    const bundled = join(work, "trace-plan.json.symbols.json")
-    await writeFile(bundled, JSON.stringify({...symbols, source_hashes: {}}))
     for (const flags of [[], ["--apply-plan"], ["--apply-plan", "--dry-run"]]) {
       const rejected = JSON.parse(cli([...args, ...flags], 1))
       assert.ok(!rejected.ok && rejected.edits.length === 2)
       assert.ok(rejected.edits.every(edit => !edit.applied && edit.blocked_reason.startsWith("E0920:")),
         JSON.stringify(rejected))
-      assert.equal(await readFile(join(work, "main.kova"), "utf8"), scopedSource)
+      assert.equal(rejected.estimated_first_load_delta_bytes, report.estimated_first_load_delta_bytes)
+      assert.equal(await readFile(join(work, "main.kova"), "utf8"), source)
     }
-    await rm(bundled)
-    await writeFile(join(work, "main.kova"), source)
 
-    const preview = JSON.parse(cli([...args, "--apply-plan", "--dry-run"]))
-    assert.ok(preview.ok && preview.dry_run)
-    assert.equal(preview.estimated_first_load_delta_bytes, report.estimated_first_load_delta_bytes)
-    assert.equal(preview.edits.length, 2)
-    assert.ok(preview.edits.every(edit => !edit.applied))
-    assert.equal(await readFile(join(work, "main.kova"), "utf8"), source)
-    const grouped = {...plan, package_groups: {document_tools: ["editor", "exporter"]}}
+    const grouped = {...plan, lazy_packages: [], rewrite_imports: [],
+      package_groups: {document_tools: ["editor", "exporter"]}}
     await writeFile(join(work, "trace-plan.json"), JSON.stringify(grouped))
     assert.ok(JSON.parse(cli(args)).ok)
-    const groupedMap = await json("split/importmap.json")
-    const prefetched = groupedMap.prefetch.open_editor.filter(id => !groupedMap.preload[groupedMap.entry].includes(id))
-    assert.deepEqual(prefetched.map(id => id.split("@")[0]), ["keel:editor", "keel:exporter"])
-    assert.equal(await readFile(join(work, "main.kova"), "utf8"), source)
-    await writeFile(join(work, "trace-plan.json"), JSON.stringify(plan))
-    const [edits, size] = cli([...args, "--apply-plan"], 0, "deployment").trim().split("\n").map(JSON.parse)
-    assert.ok(edits.ok && edits.edits.every(edit => edit.applied))
-    assert.match(await readFile(join(work, "main.kova"), "utf8"), /lazy import editor.*\nlazy import exporter/)
-    assert.ok(size.before_first_load_bytes > size.after_first_load_bytes, JSON.stringify(size))
-    assert.equal(size.net_savings_positive, true)
+    const map = await json("split/importmap.json")
+    const id = pkg => Object.keys(map.imports).find(key => key.startsWith(`keel:${pkg}@`))
+    assert.ok(map.prefetch.open_editor.includes(id("editor")))
+    assert.ok(map.prefetch.open_editor.includes(id("exporter")))
 
-    // Rebuild from the edited source so the test also exercises each compiler's
-    // normal layered build path. Stage-0 delegates plan application to Stage-1.
-    cli([...layered, "-o", "rebuilt"], 0, "deployment")
-    for (const directory of ["split", "rebuilt"]) {
-      const map = await json(join(directory, "importmap.json"))
-      const id = pkg => Object.keys(map.imports).find(id => id.startsWith(`keel:${pkg}@`))
-      const read = url => artifact(join(directory, url))
-      const entryFiles = [map.entry, ...map.preload[map.entry]].map(key => map.imports[key])
-      const editorChunk = map.imports[id("editor")]
-      const exportChunk = map.imports[id("exporter")]
-      const baseFiles = ["keel_rt_core", "std_core"].map(pkg => map.imports[id(pkg)])
-      assert.ok(editorChunk.startsWith("chunk_editor.") && exportChunk.startsWith("chunk_exporter."))
-      const firstLoad = await Promise.all(entryFiles.map(read))
-      const loaderJs = await Promise.all(loaderFiles.map(read))
-      const cold = transferSizes([...firstLoad, ...loaderJs])
-      // A repeat visitor can reuse the loader and the content-addressed base while fetching a new app.
-      const warm = transferSizes(firstLoad.filter((_, i) => !baseFiles.includes(entryFiles[i])))
-      for (const [cache, after] of [["cold", cold], ["warm", warm]]) {
-        assert.ok(after.raw < before.raw && after.gzip < before.gzip,
-          `${directory} ${cache} first load ${JSON.stringify(before)} → ${JSON.stringify(after)}`)
-      }
-      if (directory === "split") assert.equal(size.after_first_load_bytes, transferSizes(firstLoad).raw)
-      const l0 = transferSizes(await Promise.all(baseFiles.map(read))).gzip
-      assert.ok(l0 <= 8192, `L0 runtime and std_core weigh ${l0} bytes gzip`)
-
-      const urls = []
-      const {createLoader} = await import(pathToFileURL(join(work, directory, "keel-loader.mjs")))
-      const loader = await createLoader(map, {fetch: async url => {
-        urls.push(url)
-        return new Response(await read(url), {headers: {"Content-Type": "application/wasm"}})
-      }})
-      assert.equal(await loader.run(), scores[0])
-      assert.deepEqual(new Set(urls), new Set(entryFiles))
-      assert.ok(!urls.includes(editorChunk) && !urls.includes(exportChunk))
-      if (directory === "split") {
-        assert.ok(map.prefetch.open_editor.includes(id("editor")))
-        await loader.prefetch("open_editor")
-        assert.ok(urls.includes(editorChunk))
-      }
-      setPhase(loader.memory, phases[1])
-      assert.equal(await loader.run(), scores[1])
-      assert.ok(urls.includes(editorChunk) && !urls.includes(exportChunk))
-      setPhase(loader.memory, phases[2])
-      assert.equal(await loader.run(), scores[2])
-      assert.equal(urls.filter(url => url === exportChunk).length, 1)
-      const loaded = urls.length
-      assert.equal(await loader.run(), scores[2])
-      assert.equal(urls.length, loaded, "repeat export fetches no more chunks")
-      t.diagnostic(`${directory} first-load raw/gzip bytes ${before.raw}/${before.gzip} → ` +
-        `${cold.raw}/${cold.gzip} cold, ${warm.raw}/${warm.gzip} warm`)
+    const requested = new Set()
+    const {createLoader} = await import(pathToFileURL(join(work, "split", "keel-loader.mjs")))
+    const loader = await createLoader(map, {fetch: async file => {
+      requested.add(file)
+      return new Response(await artifact(join("split", file)), {headers: {"Content-Type": "application/wasm"}})
+    }})
+    await loader.prefetch("open_editor")
+    assert.ok(requested.has(map.imports[id("editor")]))
+    assert.ok(requested.has(map.imports[id("exporter")]))
+    for (const [index, phase] of phases.entries()) {
+      setPhase(loader.memory, phase)
+      assert.equal(await loader.run(), scores[index])
     }
+    t.diagnostic(`standalone baseline: ${before.raw} raw bytes, ${before.gzip} gzip bytes`)
 
-    await writeFile(join(work, "main.kova"), source)
     await writeExporter([19, 23, 29, 31])
     const {report: tiny} = await analyze("tiny")
     assert.ok(tiny.validation.ok && tiny.validation.errors.length === 0)
@@ -240,8 +169,8 @@ fn main() -> i64 {
     assert.ok(tiny.estimated_first_load_delta_bytes > 0)
     assert.equal(tiny.net_savings_positive, false)
     assert.equal(tiny.recommendation, "keep_standalone")
-    const tinyPreview = JSON.parse(cli([...layered, "--wasm-split-plan=tiny-plan.json", "--apply-plan", "--dry-run"]))
-    assert.ok(tinyPreview.ok && tinyPreview.dry_run && tinyPreview.warnings.length > 0)
+    const tinyPreview = JSON.parse(cli([...layered, "--wasm-split-plan=tiny-plan.json", "--apply-plan", "--dry-run"], 1))
+    assert.ok(!tinyPreview.ok && tinyPreview.dry_run && tinyPreview.warnings.length > 0)
     assert.equal(tinyPreview.net_savings_positive, false)
     assert.equal(tinyPreview.recommendation, "keep_standalone")
     assert.equal(tinyPreview.estimated_first_load_delta_bytes, tiny.estimated_first_load_delta_bytes)
