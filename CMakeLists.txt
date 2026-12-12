@@ -1619,6 +1619,17 @@ if(NOT _keel_compiler_only AND _keel_musl_triple)
     endforeach()
 endif()
 
+set(_kova_native_debug_os_roots
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/debug/c_abi_exports.kova"
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/os/c_abi_exports.kova"
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/host/os_c_abi_exports.kova")
+set(_kova_native_debug_os_launch)
+if(CMAKE_HOST_APPLE)
+    # The prebuilt compiler's recursive parser needs more than the default
+    # main-thread stack when loading these native runtime roots.
+    set(_kova_native_debug_os_launch /bin/sh -c "ulimit -s 32768 && exec \"$@\"" kova)
+endif()
+
 if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
     # The old bitcode seed predates the Kova wait exports. Its private link
     # inputs also satisfy COFF's eager resolution in the LLVM worker.
@@ -1661,15 +1672,26 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
     if(TARGET keel_bootstrap_wait_core AND KOVA_BOOTSTRAP AND NOT KEEL_BOOTSTRAP_FROM_SEED)
         # The temporary Stage-1 link precedes kova_rt_core. Compile the
         # migrated native ABIs with the prebuilt compiler for that link.
-        set(_keel_bootstrap_native_roots runtime/os/c_abi_exports.kova
-            runtime/debug/c_abi_exports.kova runtime/host/os_c_abi_exports.kova)
-        foreach(piece IN LISTS _keel_bootstrap_native_roots)
+        set(_kova_native_debug_os_target)
+        if(_keel_musl_triple)
+            list(APPEND _kova_native_debug_os_target "--target=${_keel_musl_triple}")
+        elseif(APPLE)
+            if(CMAKE_OSX_DEPLOYMENT_TARGET)
+                set(native_macos_min "${CMAKE_OSX_DEPLOYMENT_TARGET}")
+            else()
+                set(native_macos_min "14.0")
+            endif()
+            list(APPEND _kova_native_debug_os_target
+                "--target=${CMAKE_SYSTEM_PROCESSOR}-apple-macosx${native_macos_min}")
+        endif()
+        foreach(piece IN LISTS _kova_native_debug_os_roots)
             get_filename_component(directory "${piece}" DIRECTORY)
-            string(REPLACE "/" "_" name "${directory}")
-            set(object "${CMAKE_CURRENT_BINARY_DIR}/${name}_bootstrap${CMAKE_C_OUTPUT_EXTENSION}")
+            get_filename_component(name "${directory}" NAME)
+            set(object "${CMAKE_CURRENT_BINARY_DIR}/runtime_${name}_bootstrap${CMAKE_C_OUTPUT_EXTENSION}")
             add_custom_command(OUTPUT "${object}"
-                COMMAND "${KOVA_BOOTSTRAP}" build "${CMAKE_CURRENT_SOURCE_DIR}/${piece}"
-                    --emit-obj --export-only --release -o "${object}"
+                COMMAND ${_kova_native_debug_os_launch} ${_keel_stage1_bootstrap_command}
+                    build "${piece}" --emit-obj --export-only --release
+                    ${_kova_native_debug_os_target} -o "${object}"
                 DEPENDS "${KOVA_BOOTSTRAP}" ${_kova_rt_sources}
                 WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
                 VERBATIM)
@@ -2187,8 +2209,7 @@ foreach(piece IN LISTS _kova_rt_subsystem_candidates)
     keel_source_path(selected "${stem}")
     list(APPEND _kova_rt_subsystem_roots "${selected}")
 endforeach()
-list(APPEND _kova_rt_subsystem_roots
-    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/host/os_c_abi_exports.kova")
+list(APPEND _kova_rt_subsystem_roots ${_kova_native_debug_os_roots})
 list(REMOVE_DUPLICATES _kova_rt_subsystem_roots)
 list(APPEND _kova_rt_subsystem_roots ${_kova_native_core_roots})
 list(APPEND _kova_rt_subsystem_roots ${_kova_native_err_roots})
@@ -2378,6 +2399,10 @@ else()
             set(runtime_opt ${_kova_rt_sync_opt})
         endif()
         set(runtime_target_args ${_kova_rt_target_args})
+        set(runtime_launch)
+        if(piece IN_LIST _kova_native_debug_os_roots)
+            set(runtime_launch ${_kova_native_debug_os_launch})
+        endif()
         if(APPLE AND NOT KOVA_RT_PURE_TYPES AND
            (piece_name STREQUAL "err_task_causal" OR piece_name STREQUAL "sync_c_abi_exports"))
             list(TRANSFORM runtime_target_args REPLACE "-apple-macosx" "-macos-macosx")
@@ -2393,7 +2418,7 @@ else()
         keel_depfile_args("${object}.d")
         add_custom_command(OUTPUT "${object}"
             COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/kova_rt"
-            COMMAND ${_keel_stage1_bootstrap_env} "${_keel_runtime_compiler}" build "${piece}"
+            COMMAND ${_keel_stage1_bootstrap_env} ${runtime_launch} "${_keel_runtime_compiler}" build "${piece}"
                     --emit-obj --export-only ${runtime_opt} ${runtime_target_args} -o "${object}" ${depfile_arg}
             ${rewrite}
             DEPENDS "${_keel_runtime_compiler}" "${_keel_backend_rsp}" ${_keel_prebuilt_backend_inputs}
