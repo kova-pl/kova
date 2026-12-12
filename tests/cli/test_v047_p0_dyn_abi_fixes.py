@@ -108,8 +108,8 @@ fn load(h: Hooks) -> extern "C" fn(i64) -> i64 { return echo(h.run) }
     def test_impl_identity_must_match_canonical_key(self):
         provider = self.write("provider.kova", """package provider
 pub trait Label { fn label(self) -> i64 }
-pub struct Item { pub n: i64 }
-impl Label for Item { fn label(self) -> i64 { return self.n } }
+pub struct Item[T] { pub n: T }
+impl Label for Item[i64] { fn label(self) -> i64 { return self.n } }
 """)
         document = json.loads(self.command(KOVA, "check", provider, "--emit-bmeta"))
         provider.unlink()
@@ -120,7 +120,9 @@ impl Label for Item { fn label(self) -> i64 { return self.n } }
         trait, term = record["canonical_key"]
         for change in ({"trait": "provider.Other"}, {"type": "provider.Other"},
                        {"type_pkg": "other"}, {"trait_pkg": "other"}, {"impl_pkg": "other"},
-                       {"canonical_key": [trait, [term[0], [["i64", []]]]]},
+                       {"type": "provider.Item[u64]", "name": "impl provider.Label for provider.Item[u64]"},
+                       {"type_pkg": "$builtin", "canonical_key": [trait, [record["type"], []]]},
+                       {"canonical_key": [trait, [term[0], [["u64", []]]]]},
                        {"canonical_key": [trait, ["$pkg.8_provider5_Other", []]]}):
             with self.subTest(change=change):
                 if "canonical_key" in change:
