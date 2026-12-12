@@ -46,6 +46,41 @@ class DynAbiTests(unittest.TestCase):
     def executable(self):
         return self.root / ("app.exe" if os.name == "nt" else "app")
 
+    def test_imported_mutable_method_borrows_both_places(self):
+        provider = self.write("provider.kova", """package provider
+pub struct Counter { pub value: i64 }
+impl Counter {
+    pub fn add(mut self, mut amount: i64) {
+        self.value += amount
+        amount += 1
+    }
+}
+""")
+        self.write("provider.bmeta", self.command(KOVA, "check", provider, "--emit-bmeta"))
+        obj = self.root / "provider.o"
+        definition = self.root / "definition.kir"
+        self.command(KOVA, "build", provider, "--emit-obj", "--emit-kir", definition, "-o", obj)
+        provider.unlink()
+        consumer = self.write("consumer.kova", """package consumer
+import provider.{Counter}
+fn main() -> i64 {
+    let mut counter = Counter { value: 40 }
+    let mut amount: i64 = 2
+    counter.add(mut amount)
+    assert_eq(counter.value, 42)
+    assert_eq(amount, 3)
+    return 0
+}
+""")
+        imported = self.root / "import.kir"
+        self.command(KOVA, "build", consumer, f"--link-lib={obj}", "--emit-kir", imported,
+                     "-o", self.executable())
+        for kir, kind in ((definition, "FN"), (imported, "IMPORT")):
+            text = kir.read_text()
+            [symbol] = re.findall(rf"(?m)^{kind} (\S*add\.\$mut) .*ptr_mut:i64", text)
+            self.assertIn(f"ATTR fn {symbol} borrow_mut_self", text)
+        self.command(self.executable())
+
     def test_associated_type_order_survives_metadata_only_import(self):
         provider = self.write("provider.kova", """\
 package provider
