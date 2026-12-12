@@ -996,8 +996,8 @@ size_t keel_os_mutex_size(void) { return sizeof(keel_os_mutex_t); }
 size_t keel_os_cond_size(void) { return sizeof(keel_os_cond_t); }
 void keel_carrier_spin_yield(void) { keel_wait_spin_yield(); }
 
-static _Thread_local keel_wait_obs_sink_t wait_obs_sink;
-static _Thread_local void* wait_obs_context;
+static KEEL_THREAD_LOCAL keel_wait_obs_sink_t wait_obs_sink;
+static KEEL_THREAD_LOCAL void* wait_obs_context;
 
 void keel_wait_obs_set_thread_sink(keel_wait_obs_sink_t sink, void* context) {
     wait_obs_context = context;
