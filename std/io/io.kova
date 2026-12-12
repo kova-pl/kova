@@ -654,3 +654,41 @@ fn copy_chunks[R: Reader, W: Writer](mut reader: R, mut writer: W, chunk: i64, l
     try writer.flush()
     return Ok(total)
 }
+
+// Process-owned descriptors. These adapters never close them or buffer data.
+extern "C" fn keel_stdio_transfer(stream: i32, address: usize, length: i64) -> i64
+
+pub struct Stdin {}
+pub struct Stdout {}
+pub struct Stderr {}
+
+pub fn stdin() -> Stdin { return Stdin {} }
+pub fn stdout() -> Stdout { return Stdout {} }
+pub fn stderr() -> Stderr { return Stderr {} }
+
+fn stdio_transfer(stream: i32, address: usize, length: i64) -> Result[usize, IoErr] {
+    if length == 0 { return Ok(0) }
+    let count = unsafe { keel_stdio_transfer(stream, address, length) }
+    if count < 0 { return Err(IoErr.Other) }
+    return Ok(builtin.lossy_to[usize](count))
+}
+
+impl Reader for Stdin {
+    pub fn read(mut self, dst: []mut u8) -> Result[usize, IoErr] {
+        return stdio_transfer(0, builtin.addr(dst.as_ptr()), dst.len())
+    }
+}
+
+impl Writer for Stdout {
+    pub fn write(mut self, src: []u8) -> Result[usize, IoErr] {
+        return stdio_transfer(1, builtin.addr(src.as_ptr()), src.len())
+    }
+    pub fn flush(mut self) -> Result[void, IoErr] { return Ok(void) }
+}
+
+impl Writer for Stderr {
+    pub fn write(mut self, src: []u8) -> Result[usize, IoErr] {
+        return stdio_transfer(2, builtin.addr(src.as_ptr()), src.len())
+    }
+    pub fn flush(mut self) -> Result[void, IoErr] { return Ok(void) }
+}

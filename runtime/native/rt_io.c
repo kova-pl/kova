@@ -601,3 +601,28 @@ int64_t keel_io_offload_create(int64_t workers, int64_t capacity) {
 void keel_io_offload_destroy(int64_t pool) {
     keel_offload_pool_destroy((keel_offload_pool_t*)(intptr_t)pool);
 }
+
+int64_t keel_stdio_transfer(int32_t stream, uintptr_t address, int64_t length) {
+    if (stream < 0 || stream > 2 || length < 0) return -1;
+    if (!length) return 0;
+    size_t size = length > INT_MAX ? INT_MAX : (size_t)length;
+#if defined(_WIN32)
+    HANDLE handle = GetStdHandle(stream == 0 ? STD_INPUT_HANDLE :
+                                 stream == 1 ? STD_OUTPUT_HANDLE : STD_ERROR_HANDLE);
+    DWORD count = 0;
+    if (stream == 0) {
+        if (!ReadFile(handle, (void*)address, (DWORD)size, &count, NULL))
+            return GetLastError() == ERROR_BROKEN_PIPE ? 0 : -1;
+    } else if (!WriteFile(handle, (const void*)address, (DWORD)size, &count, NULL)) {
+        return -1;
+    }
+    return count;
+#else
+    ssize_t count;
+    do {
+        count = stream == 0 ? read(stream, (void*)address, size)
+                            : write(stream, (const void*)address, size);
+    } while (count < 0 && errno == EINTR);
+    return count;
+#endif
+}

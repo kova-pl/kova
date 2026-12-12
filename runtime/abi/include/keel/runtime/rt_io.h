@@ -11,6 +11,8 @@
 extern "C" {
 #endif
 
+int64_t keel_stdio_transfer(int32_t stream, uintptr_t address, int64_t length);
+
 typedef enum {
     KEEL_IO_OK = 0,
     KEEL_IO_EOF = 1,
