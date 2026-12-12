@@ -6,11 +6,20 @@ from pathlib import Path
 import pytest
 
 from test_diag_agent_format import Compiler
+from bundled_sdk import stage_sdk
 
 
 @pytest.fixture
 def kova(tmp_path):
     return Compiler(Path(os.environ["KOVA_BIN"]).resolve(), tmp_path)
+
+
+@pytest.fixture
+def sdk(kova, monkeypatch):
+    binary, std, env = stage_sdk(kova.executable, kova.directory)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    return Compiler(binary, kova.directory), Compiler(binary, std)
 
 
 @pytest.mark.parametrize("module", [
@@ -51,7 +60,9 @@ fn main() -> i64 { return if is_canceled() { 1 } else { 0 } }
     ("@qualified_imports\npackage consumer\nimport rt.atomic as atom\nimport rt.obs.task_context as ctx",
      "atom.memory_order_code", "ctx.task_envelope_empty"),
 ])
-def test_runtime_compat_imports(kova, imports, atomic_call, context_call):
+def test_runtime_compat_imports(kova, imports, atomic_call, context_call, request):
+    if imports.startswith("@qualified_imports"):
+        _, kova = request.getfixturevalue("sdk")
     source = kova.source("consumer.kova", f"""{imports}
 fn main() -> i64 {{
     assert_eq({atomic_call}(.Acquire), 2)
@@ -99,14 +110,15 @@ fn main() -> i64 { return if is_cancelled() { 1 } else { 0 } }
 
 
 @pytest.mark.parametrize("source_text", [
-    "import library.{hidden}\nfn main() -> i64 { return 0 }",
-    "import library as lib\nfn main() -> i64 { return lib.hidden() }",
-    "import library.{hidden_generic}\nfn main() -> i64 { return 0 }",
-    "import library.{HiddenType}\nfn main() -> i64 { return 0 }",
-    "import library\nfn main() -> i64 { return Visible.hidden_method() }",
+    "import std.library.{hidden}\nfn main() -> i64 { return 0 }",
+    "import std.library as lib\nfn main() -> i64 { return lib.hidden() }",
+    "import std.library.{hidden_generic}\nfn main() -> i64 { return 0 }",
+    "import std.library.{HiddenType}\nfn main() -> i64 { return 0 }",
+    "import std.library\nfn main() -> i64 { return Visible.hidden_method() }",
 ])
-def test_annotated_symbols(kova, source_text):
-    kova.source("library.kova", """package library
+def test_annotated_symbols(sdk, source_text):
+    kova, bundled = sdk
+    bundled.source("library.kova", """package std.library
 @internal
 pub fn hidden() -> i64 { return 1 }
 @internal
@@ -124,15 +136,16 @@ impl Visible {
     assert {diagnostic["code"] for diagnostic in kova.diagnostics(source)} == {"E0925"}
 
 
-def test_metadata_preserves_internal_visibility(kova):
-    library = kova.source("library.kova", """package library
+def test_metadata_preserves_internal_visibility(sdk):
+    kova, bundled = sdk
+    library = bundled.source("library.kova", """package std.library
 @internal
 pub fn hidden() -> i64 { return 1 }
 """)
-    metadata = kova.run("check", "--emit-bmeta", library).stdout
-    (kova.directory / library).unlink()
-    (kova.directory / "library.bmeta").write_bytes(metadata)
-    source = kova.source("consumer.kova", "import library.{hidden}\nfn main() -> i64 { return 0 }\n")
+    metadata = bundled.run("check", "--emit-bmeta", library).stdout
+    (bundled.directory / library).unlink()
+    (bundled.directory / "library.bmeta").write_bytes(metadata)
+    source = kova.source("consumer.kova", "import std.library.{hidden}\nfn main() -> i64 { return 0 }\n")
     assert {diagnostic["code"] for diagnostic in kova.diagnostics(source)} == {"E0925"}
 
 
@@ -140,8 +153,9 @@ pub fn hidden() -> i64 { return 1 }
     "return Revealer {}.reveal()",
     "let erased: dyn SecretApi = Revealer {}\n    return erased.reveal()",
 ])
-def test_internal_trait_method_through_dispatch(kova, body):
-    kova.source("library.kova", """package library
+def test_internal_trait_method_through_dispatch(sdk, body):
+    kova, bundled = sdk
+    bundled.source("library.kova", """package std.library
 pub trait SecretApi {
     @internal
     pub fn reveal(self) -> i64
@@ -152,7 +166,7 @@ impl SecretApi for Revealer {
     pub fn reveal(self) -> i64 { return 42 }
 }
 """)
-    source = kova.source("consumer.kova", f"""import library.{{Revealer, SecretApi}}
+    source = kova.source("consumer.kova", f"""import std.library.{{Revealer, SecretApi}}
 fn main() -> i64 {{
     {body}
 }}
@@ -160,8 +174,9 @@ fn main() -> i64 {{
     assert {diagnostic["code"] for diagnostic in kova.diagnostics(source)} == {"E0925"}
 
 
-def test_internal_trait_method_on_generic_impl(kova):
-    kova.source("library.kova", """package library
+def test_internal_trait_method_on_generic_impl(sdk):
+    kova, bundled = sdk
+    bundled.source("library.kova", """package std.library
 pub trait SecretApi {
     @internal
     pub fn reveal(self) -> i64
@@ -172,7 +187,7 @@ impl[T] SecretApi for Wrapper[T] {
     pub fn reveal(self) -> i64 { return 42 }
 }
 """)
-    source = kova.source("consumer.kova", """import library.{Wrapper, SecretApi}
+    source = kova.source("consumer.kova", """import std.library.{Wrapper, SecretApi}
 fn main() -> i64 {
     let wrapped = Wrapper[i64] { value: 7 }
     return wrapped.reveal()
@@ -180,4 +195,4 @@ fn main() -> i64 {
 """)
     [diagnostic] = kova.diagnostics(source)
     assert diagnostic["code"] == "E0925"
-    assert "cannot access internal symbol `library.reveal`" in diagnostic["message"]
+    assert "cannot access internal symbol `std.library.reveal`" in diagnostic["message"]

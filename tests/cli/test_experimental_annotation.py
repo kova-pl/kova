@@ -2,7 +2,7 @@
 import json
 import os
 from pathlib import Path
-import shutil
+from bundled_sdk import stage_distribution_compiler
 import subprocess
 
 import pytest
@@ -11,12 +11,11 @@ import pytest
 @pytest.fixture(scope="module")
 def sdk(tmp_path_factory):
     root = tmp_path_factory.mktemp("experimental-sdk")
-    (root / "bin").mkdir()
     binary = Path(os.environ["KOVA_BIN"]).resolve()
-    shutil.copy2(binary, root / "bin" / binary.name)
+    staged = stage_distribution_compiler(binary, root)
     for tree in ("std", "x"):
         (root / tree / "probe").mkdir(parents=True)
-    return root, root / "bin" / binary.name
+    return root, staged
 
 
 @pytest.fixture

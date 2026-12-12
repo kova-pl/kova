@@ -1,6 +1,9 @@
 """Run with python3 tests/cli/test_c8_d3_diag.py path/to/kova."""
 
 import json
+import os
+from unittest.mock import patch
+from bundled_sdk import stage_sdk
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -115,6 +118,12 @@ fn leak(input: ref Payload) -> ref Child {{ return {expression} }}
 
 
 def test_capsule_moves(kova):
+    binary, std, env = stage_sdk(kova.executable, kova.directory)
+    with patch.dict(os.environ, env):
+        check_capsule_moves(Compiler(binary, std))
+
+
+def check_capsule_moves(kova):
     prefix = "import std.sys.verified_frame.{ExternalBufferCapsule}\n"
     lost = kova.source("lost_capsule.kova", prefix + """
 fn lose(move cap: ExternalBufferCapsule) {}

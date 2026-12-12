@@ -9,6 +9,8 @@ import subprocess
 import tempfile
 import unittest
 
+from bundled_sdk import stage_sdk
+
 
 ROOT = Path(__file__).resolve().parents[2]
 KOVA = Path(os.environ.get("KOVA_BIN", ROOT / "build" / "kova")).resolve()
@@ -130,6 +132,7 @@ class HirFacts7DBmetaTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
+        self.compiler = KOVA
         self.env = {
             **os.environ,
             "KEEL_SOURCE_ROOT": str(ROOT),
@@ -152,7 +155,7 @@ class HirFacts7DBmetaTests(unittest.TestCase):
         return path
 
     def run_kova(self, *args, status=0, timeout=180, **env):
-        result = subprocess.run([str(KOVA), *map(str, args)], cwd=self.root, env={**self.env, **env},
+        result = subprocess.run([str(self.compiler), *map(str, args)], cwd=self.root, env={**self.env, **env},
                                 text=True, capture_output=True, timeout=timeout)
         self.assertEqual(result.returncode, status, "\n".join((result.stdout + result.stderr).splitlines()[-80:]))
         return result
@@ -223,7 +226,9 @@ pub fn dead_cleanup() -> Result[i64, i64] {
         })
 
     def test_source_lowering_uses_storage_frame_and_partition_facts(self):
-        source = self.write("lowering.kova", """\
+        self.compiler, std, env = stage_sdk(KOVA, self.root)
+        self.env.update(env)
+        source = self.write(std / "lowering.kova", """\
 package lowering
 import std.collections.{split_at_mut}
 import std.sys.verified_frame.{ValidatedFrame}
