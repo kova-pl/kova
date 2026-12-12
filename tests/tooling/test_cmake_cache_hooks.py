@@ -312,6 +312,22 @@ class CMakeCacheHooksTests(unittest.TestCase):
                 # KOV-1432 lowers atomics inline in LLVM.
                 self.assertNotIn("keel_rt_atomic.o", query)
 
+        for target in ("kova_runtime_native_sanitizers", "kova_rt_arena_dma_reclaim_sanitizers"):
+            with self.subTest(target=target):
+                commands = self.command("ninja", "-C", build, "-t", "commands", target)
+                link = commands.stdout.splitlines()[-1]
+                if platform.system() == "Linux":
+                    self.assertRegex(
+                        link, r"--start-group\b.*libkeel_rt_native_sanitizers\.a\b"
+                        r".*libkova_rt_core\.a\b.*--end-group\b",
+                    )
+                else:
+                    self.assertNotIn("--start-group", link)
+                    self.assertRegex(
+                        link, r"libkeel_rt_native_sanitizers\.a\b.*libkova_rt_core\.a\b"
+                        r".*libkeel_rt_native_sanitizers\.a\b",
+                    )
+
     @unittest.skipUnless(os.name == "nt", "Requires the Windows CMake preset")
     def test_windows_stage1_link_commands_expand_crt(self):
         runtime = "MultiThreaded$<$<IN_LIST:$<CONFIG>,Debug;RelWithDebInfo>:DebugDLL>"

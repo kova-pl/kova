@@ -3463,6 +3463,18 @@ if(KEEL_NATIVE_SANITIZER_TESTS)
     target_link_options(keel_rt_native_sanitizers INTERFACE -fsanitize=address,undefined)
     target_link_libraries(keel_rt_native_sanitizers PUBLIC Threads::Threads ${CMAKE_DL_LIBS} keel_crypto_rt)
     keel_strip_sanitizer_musl_options(keel_rt_native_sanitizers)
+
+    function(keel_link_sanitizer_runtime target)
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+            # Either archive can introduce new references to the other on any pass.
+            # LINK_GROUP requires CMake 3.24; this project also supports 3.20.
+            target_link_libraries(${target} PRIVATE
+                "-Wl,--start-group" keel_rt_native_sanitizers kova_rt_core "-Wl,--end-group")
+        else()
+            target_link_libraries(${target} PRIVATE
+                keel_rt_native_sanitizers kova_rt_core keel_rt_native_sanitizers)
+        endif()
+    endfunction()
     # Reuse the migrated C probe with the instrumented runtime archive.
     set(_keel_runtime_probe_script "${CMAKE_CURRENT_SOURCE_DIR}/tests/migrated_l3/test_runtime.py")
     set(_keel_runtime_probe_source "${CMAKE_CURRENT_BINARY_DIR}/runtime_native_sanitizers.c")
@@ -3484,8 +3496,7 @@ Path(sys.argv[2]).write_text(
         VERBATIM)
     add_executable(kova_runtime_native_sanitizers "${_keel_runtime_probe_source}")
     keel_strip_sanitizer_musl_options(kova_runtime_native_sanitizers)
-    target_link_libraries(kova_runtime_native_sanitizers PRIVATE
-        keel_rt_native_sanitizers kova_rt_core keel_rt_native_sanitizers)
+    keel_link_sanitizer_runtime(kova_runtime_native_sanitizers)
     add_test(NAME kova_runtime_native_sanitizers COMMAND kova_runtime_native_sanitizers)
     set_tests_properties(kova_runtime_native_sanitizers PROPERTIES ENVIRONMENT
         "ASAN_OPTIONS=detect_leaks=1:halt_on_error=1;UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1;LSAN_OPTIONS=exitcode=23")
@@ -4021,8 +4032,7 @@ if(KEEL_NATIVE_SANITIZER_TESTS)
     keel_strip_sanitizer_musl_options(kova_rt_arena_dma_reclaim_sanitizers)
     set_target_properties(kova_rt_arena_dma_reclaim_sanitizers PROPERTIES
         C_STANDARD ${_keel_runtime_test_c_standard} C_EXTENSIONS OFF)
-    target_link_libraries(kova_rt_arena_dma_reclaim_sanitizers PRIVATE
-        keel_rt_native_sanitizers kova_rt_core keel_rt_native_sanitizers)
+    keel_link_sanitizer_runtime(kova_rt_arena_dma_reclaim_sanitizers)
     add_dependencies(kova_rt_arena_dma_reclaim_tests kova_rt_arena_dma_reclaim_sanitizers)
     add_test(NAME kova_rt_arena_dma_reclaim_sanitizers COMMAND kova_rt_arena_dma_reclaim_sanitizers)
     set_tests_properties(kova_rt_arena_dma_reclaim_sanitizers PROPERTIES TIMEOUT 30 ENVIRONMENT
