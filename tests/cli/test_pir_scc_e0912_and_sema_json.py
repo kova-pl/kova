@@ -302,6 +302,35 @@ fn main() -> i64 {
         allocation = self.source("pir-allocation.kova", PIR_ONLY_ALLOC_SOURCE)
         self.assertIn("effect contract violated in", self.check_failure(allocation, "E0219"))
 
+    def test_typed_error_manager_scope_can_suspend_and_return_a_value(self):
+        source = self.source("typed_error_scope.kova", """
+import std.err.{ServiceErrMgr, StrictErrMgr}
+
+fn suspendable_value() -> i64 {
+    return select { tick_ns(0) => 42 }
+}
+
+fn main() {
+    let service = ServiceErrMgr.new()
+    defer service.destroy()
+    let strict = StrictErrMgr.new()
+    defer strict.destroy()
+
+    let answer = with (err: service) { suspendable_value() }
+    assert_eq(answer, 42)
+    let other = with (err: strict) { suspendable_value() }
+    assert_eq(other, 42)
+}
+""")
+        kir = self.directory / "typed_error_scope.kir"
+        self.command(self.compiler, "build", source, "-o", self.directory / "typed_error_scope",
+                     f"--emit-kir={kir}")
+        forms = kir.read_text()
+        for manager in ("ServiceErrMgr", "StrictErrMgr"):
+            self.assertIn(f"$impl.ErrorManagerV1.{manager}.decide", forms)
+        self.assertNotIn("(call keel_rt_trap_try_call", forms)
+        self.command(self.directory / "typed_error_scope")
+
     def test_effect_masks_and_no_alloc_violation_survive_kpir_roundtrip(self):
         source = self.source("typed.kova", TYPED_SOURCE)
         kir = self.directory / "typed.kir"
