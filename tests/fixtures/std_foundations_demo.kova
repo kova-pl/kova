@@ -5,7 +5,7 @@ package fixtures.std_foundations_demo
 import std.bytes.{Bytes, ByteBuffer}
 import std.collections.{Vec}
 import std.io.{MemoryReader, MemoryWriter, LimitedReader, BufReader, BufWriter, Reader, Writer,
-    io_copy, io_copy_n, IoErr}
+    io_copy, io_copy_n, read_append, IoErr}
 import std.rand.{Csprng, Rng, RandErr}
 import std.testing.{TestContext, bench, prop_check_i64}
 import std.text.{contains, starts_with}
@@ -223,15 +223,15 @@ impl ShortWriter {
 }
 
 impl Writer for ShortWriter {
-    pub fn write_bytes(mut self, src: ByteBuffer) -> Result[i64, IoErr] {
+    pub fn write(mut self, src: []u8) -> Result[usize, IoErr] {
         let count = if src.len() < self.limit { src.len() } else { self.limit }
         if count <= 0 {
             return Ok(0)
         }
-        let chunk = src.slice(0, count) catch { return Err(IoErr.Other) }
-        defer chunk.destroy()
-        self.data.append_bytes(chunk) catch { return Err(IoErr.Other) }
-        return Ok(count)
+        for index in 0..count {
+            self.data.push_byte(src[index]) catch { return Err(IoErr.Other) }
+        }
+        return Ok(builtin.lossy_to[usize](count))
     }
 
     pub fn flush(mut self) -> Result[void, IoErr] {
@@ -307,37 +307,36 @@ fn test_testing() -> void {
 }
 
 fn test_io() -> void {
-    let input = Bytes.from_str("hello world") catch { return }
-    let mut reader = MemoryReader.create(input)
-    let first = Bytes.with_capacity(0) catch { return }
+    let input = "hello world"
+    let mut reader = MemoryReader.new(input.as_bytes())
+    let mut first = Bytes.with_capacity(0) catch { return }
     defer first.destroy()
-    let count = reader.read(first, 5) catch { return }
+    let count = builtin.lossy_to[i64](read_append(mut reader, mut first, 5) catch { return })
     assert_eq(count, 5)
     require("MemoryReader first chunk", (first.to_str() catch { "" }) == "hello")
     assert_eq(reader.position(), 5)
     assert_eq(reader.remaining(), 6)
-    let second = Bytes.with_capacity(0) catch { return }
+    let mut second = Bytes.with_capacity(0) catch { return }
     defer second.destroy()
-    let rest = reader.read(second, 100) catch { return }
+    let rest = builtin.lossy_to[i64](read_append(mut reader, mut second, 100) catch { return })
     assert_eq(rest, 6)
     require("MemoryReader remainder", (second.to_str() catch { "" }) == " world")
-    assert_eq(reader.read(second, 1) catch { -1 }, 0)
+    assert_eq(builtin.lossy_to[i64](read_append(mut reader, mut second, 1) catch { return }), 0)
     reader.reset()
     assert_eq(reader.position(), 0)
-    reader.destroy()
 
-    let short = MemoryReader.from_str("abc") catch { return }
+    let short_text = "abc"
+    let short = MemoryReader.new(short_text.as_bytes())
     let mut limited = LimitedReader[MemoryReader].create(short, 2)
-    defer short.destroy()
-    let limited_out = Bytes.with_capacity(0) catch { return }
+    let mut limited_out = Bytes.with_capacity(0) catch { return }
     defer limited_out.destroy()
-    assert_eq(limited.read(limited_out, 10) catch { -1 }, 2)
+    assert_eq(builtin.lossy_to[i64](read_append(mut limited, mut limited_out, 10) catch { return }), 2)
     assert_eq(limited.remaining(), 0)
     require("limited content", (limited_out.to_str() catch { "" }) == "ab")
 
-    let line_source = MemoryReader.from_str("a\r\nb\nlast") catch { return }
+    let line_source_text = "a\r\nb\nlast"
+    let line_source = MemoryReader.new(line_source_text.as_bytes())
     let mut lines = BufReader[MemoryReader].create(line_source, 2)
-    defer line_source.destroy()
     let line1 = lines.read_line(8) catch { return }
     let line2 = lines.read_line(8) catch { return }
     let line3 = lines.read_line(8) catch { return }
@@ -351,9 +350,9 @@ fn test_io() -> void {
     })
     lines.destroy()
 
-    let until_source = MemoryReader.from_str("xy,z") catch { return }
+    let until_source_text = "xy,z"
+    let until_source = MemoryReader.new(until_source_text.as_bytes())
     let mut until = BufReader[MemoryReader].create(until_source, 2)
-    defer until_source.destroy()
     let part = until.read_until(44, 8) catch { return }
     let Some(part_buffer) = part else { return }
     require("read_until includes delimiter", (part_buffer.to_str() catch { "" }) == "xy,")
@@ -367,18 +366,18 @@ fn test_io() -> void {
     })
     until.destroy()
 
-    let limit_source = MemoryReader.from_str("z") catch { return }
+    let limit_source_text = "z"
+    let limit_source = MemoryReader.new(limit_source_text.as_bytes())
     let mut limit_reader = BufReader[MemoryReader].create(limit_source, 1)
-    defer limit_source.destroy()
     require("read_until limit", match limit_reader.read_until(59, 0) {
         Err(IoErr.BufferFull) => true,
         _ => false,
     })
     limit_reader.destroy()
 
-    let byte_source = MemoryReader.from_str("Z") catch { return }
+    let byte_source_text = "Z"
+    let byte_source = MemoryReader.new(byte_source_text.as_bytes())
     let mut byte_reader = BufReader[MemoryReader].create(byte_source, 1)
-    defer byte_source.destroy()
     let first_byte = byte_reader.read_byte() catch { return }
     require("read_byte value", match first_byte {
         Some(byte) => byte == 90,
@@ -391,9 +390,9 @@ fn test_io() -> void {
     })
     byte_reader.destroy()
 
-    let exact_source = MemoryReader.from_str("abcdef") catch { return }
+    let exact_source_text = "abcdef"
+    let exact_source = MemoryReader.new(exact_source_text.as_bytes())
     let mut exact = BufReader[MemoryReader].create(exact_source, 2)
-    defer exact_source.destroy()
     let exact_bytes = exact.read_exact(4) catch { return }
     require("read_exact content", (exact_bytes.to_str() catch { "" }) == "abcd")
     exact_bytes.destroy()
@@ -407,9 +406,9 @@ fn test_io() -> void {
     assert_eq(writer.buffered(), 0)
     writer.write_byte(101) catch { return }
     assert_eq(writer.buffered(), 1)
-    let direct = Bytes.from_str("fg") catch { return }
-    defer direct.destroy()
-    assert_eq(writer.write_bytes(direct) catch { 0 }, 2)
+    let direct = "fg"
+    let bytes = direct.as_bytes()
+    assert((writer.write(bytes) catch { 0 }) == 2)
     writer.flush() catch { return }
     require("BufWriter auto and explicit flush", sink.to_str() == "abcdefg")
     assert_eq(sink.len(), 7)
@@ -435,51 +434,53 @@ fn test_io() -> void {
     short_writer.destroy()
     short_sink.destroy()
 
-    let copy_source = MemoryReader.from_str("copy me now") catch { return }
+    let copy_source_text = "copy me now"
+    let copy_source = MemoryReader.new(copy_source_text.as_bytes())
     let copy_sink = MemoryWriter.create()
-    let copy_writer = BufWriter[MemoryWriter].create(copy_sink, 3)
+    let mut copy_writer = BufWriter[MemoryWriter].create(copy_sink, 3)
     let copied = io_copy(copy_source, copy_writer, 2) catch { return }
     assert_eq(copied, 11)
     require("io_copy", copy_sink.to_str() == "copy me now")
-    copy_source.destroy()
+    copy_writer.destroy()
     copy_sink.destroy()
 
-    let buffered_source = MemoryReader.from_str("abcdef") catch { return }
+    let buffered_source_text = "abcdef"
+    let buffered_source = MemoryReader.new(buffered_source_text.as_bytes())
     let buffered_reader = BufReader[MemoryReader].create(buffered_source, 2)
     let buffered_sink = MemoryWriter.create()
     let buffered_copy = io_copy(buffered_reader, buffered_sink, 2) catch { return }
     assert_eq(buffered_copy, 6)
     require("BufReader io_copy", buffered_sink.to_str() == "abcdef")
-    buffered_source.destroy()
+    buffered_reader.destroy()
     buffered_sink.destroy()
 
-    let limited_source = MemoryReader.from_str("abcdef") catch { return }
+    let limited_source_text = "abcdef"
+    let limited_source = MemoryReader.new(limited_source_text.as_bytes())
     let limited_sink = MemoryWriter.create()
-    let limited_writer = BufWriter[MemoryWriter].create(limited_sink, 2)
+    let mut limited_writer = BufWriter[MemoryWriter].create(limited_sink, 2)
     let limited_copy = io_copy_n(limited_source, limited_writer, 4) catch { return }
     assert_eq(limited_copy, 4)
     require("io_copy_n limit", limited_sink.to_str() == "abcd")
-    limited_source.destroy()
+    limited_writer.destroy()
     limited_sink.destroy()
 
-    let over_source = MemoryReader.from_str("abc") catch { return }
+    let over_source_text = "abc"
+    let over_source = MemoryReader.new(over_source_text.as_bytes())
     let over_sink = MemoryWriter.create()
     let over_copy = io_copy_n(over_source, over_sink, 10) catch { return }
     assert_eq(over_copy, 3)
     require("io_copy_n over limit", over_sink.to_str() == "abc")
-    over_source.destroy()
     over_sink.destroy()
 
-    let bad_source = MemoryReader.from_str("x") catch { return }
+    let bad_source_text = "x"
+    let bad_source = MemoryReader.new(bad_source_text.as_bytes())
     let bad_sink = MemoryWriter.create()
+    defer bad_sink.destroy()
     require("io_copy invalid chunk", match io_copy(bad_source, bad_sink, 0) {
         Err(IoErr.InvalidInput) => true,
         _ => false,
     })
-    bad_source.destroy()
-    bad_sink.destroy()
-    require("io_copy_n invalid limit", match io_copy_n(MemoryReader.from_str("x") catch { return },
-        MemoryWriter.create(), -1) {
+    require("io_copy_n invalid limit", match io_copy_n(bad_source, bad_sink, -1) {
         Err(IoErr.InvalidInput) => true,
         _ => false,
     })
