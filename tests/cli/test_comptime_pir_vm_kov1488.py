@@ -85,6 +85,12 @@ fn main() -> i64 {
 """)
         self.command(self.compiler, "run", fixture)
 
+    def test_option_coalescing_bounds_skipped_chain_depth(self):
+        fixture = self.source(
+            "deep_skipped_coalescing", "const VALUE: i64 = Some(1)" + " ?? None" * 4096 + " ?? 9\n"
+        )
+        self.reject(fixture, "E0813", "comptime recursion depth exceeded 64")
+
     def test_forward_layout_uses_its_own_type_environment(self):
         fixture = self.source("generic_layout", """\
 struct T { number: i64 }
