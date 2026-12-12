@@ -5,7 +5,7 @@ package std.compress
 
 import std.bytes.{Bytes, ByteBuffer}
 import std.collections.{Vec}
-import std.io.{IoErr, Reader, Writer}
+import std.io.{IoErr, Reader, Writer, read_append, write_buffer}
 
 pub enum CompressErr {
     Malformed,
@@ -207,7 +207,7 @@ pub fn compress_stream[R: Reader, W: Writer, C: Compressor](
     chunk_size: i64,
 ) -> Result[i64, CompressErr] {
     let step_bytes = if chunk_size <= 0 { 16384 } else { chunk_size }
-    let in_buf = Bytes.with_capacity(step_bytes) catch { return Err(CompressErr.QuotaExceeded) }
+    let mut in_buf = Bytes.with_capacity(step_bytes) catch { return Err(CompressErr.QuotaExceeded) }
     defer in_buf.destroy()
     let out_buf = Bytes.with_capacity(step_bytes + 256) catch { return Err(CompressErr.QuotaExceeded) }
     defer out_buf.destroy()
@@ -215,7 +215,8 @@ pub fn compress_stream[R: Reader, W: Writer, C: Compressor](
     let mut total_written = 0
     while true {
         in_buf.clear()
-        let got = reader.read(in_buf, step_bytes) catch { return Err(CompressErr.Malformed) }
+        let count = read_append(mut reader, mut in_buf, step_bytes) catch { return Err(CompressErr.Malformed) }
+        let got = builtin.lossy_to[i64](count)
         let eof = got == 0
         let mut pos = 0
         while pos < got || eof {
@@ -223,8 +224,8 @@ pub fn compress_stream[R: Reader, W: Writer, C: Compressor](
             let step = try codec.compress_step(in_buf, pos, got, out_buf, eof)
             pos += step.consumed
             if out_buf.len() > 0 {
-                let written = writer.write_bytes(out_buf) catch { return Err(CompressErr.Malformed) }
-                total_written += written
+                write_buffer(mut writer, out_buf) catch { return Err(CompressErr.Malformed) }
+                total_written += out_buf.len()
             }
             if eof {
                 match step.status {
@@ -253,10 +254,11 @@ pub fn decompress_stream[R: Reader, W: Writer, D: Decompressor](
     chunk_size: i64,
 ) -> Result[i64, CompressErr] {
     let step_bytes = if chunk_size <= 0 { 16384 } else { chunk_size }
-    let in_buf = Bytes.with_capacity(step_bytes) catch { return Err(CompressErr.QuotaExceeded) }
+    let mut in_buf = Bytes.with_capacity(step_bytes) catch { return Err(CompressErr.QuotaExceeded) }
     defer in_buf.destroy()
     while true {
-        let got = reader.read(in_buf, step_bytes) catch { return Err(CompressErr.Malformed) }
+        let count = read_append(mut reader, mut in_buf, step_bytes) catch { return Err(CompressErr.Malformed) }
+        let got = builtin.lossy_to[i64](count)
         if got == 0 {
             break
         }
@@ -272,7 +274,7 @@ pub fn decompress_stream[R: Reader, W: Writer, D: Decompressor](
         _ => { return Err(CompressErr.Malformed) },
     }
     if out_buf.len() > 0 {
-        let _w = writer.write_bytes(out_buf) catch { return Err(CompressErr.Malformed) }
+        write_buffer(mut writer, out_buf) catch { return Err(CompressErr.Malformed) }
     }
     writer.flush() catch { return Err(CompressErr.Malformed) }
     return Ok(out_buf.len())
