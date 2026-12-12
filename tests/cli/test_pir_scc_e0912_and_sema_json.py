@@ -362,7 +362,7 @@ fn main() {
                      f"--emit-kir={kir}")
         forms = kir.read_text()
         for manager in ("ServiceErrMgr", "StrictErrMgr"):
-            self.assertIn(f"$impl.ErrorManagerV1.{manager}.decide", forms)
+            self.assertIn(f"$impl.ErrorManager.{manager}.decide", forms)
         self.assertNotIn("(call keel_rt_trap_try_call", forms)
         self.command(self.directory / "typed_error_scope")
 

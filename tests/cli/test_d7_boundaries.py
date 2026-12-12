@@ -51,3 +51,10 @@ class D7Boundaries(unittest.TestCase):
         for field in ("code", "message"):
             self.reject('import std.err.{ErrorFrame}\nfn leak(f: ErrorFrame) -> String '
                         '{ return f.' + field + ' }\nfn main() {}', "E0201")
+
+    def test_manager_requires_typed_decision(self):
+        self.reject('import std.err.{ErrorManager, TrapDecision, TrapInfo}\n'
+                    'struct Policy {}\nimpl ErrorManager for Policy {\n'
+                    'pub fn decide(self, info: TrapInfo, locked: bool) -> TrapDecision '
+                    '{ return TrapDecision.IsolateTask }\n}\nfn main() {}', 'E0912')
+        self.assertNotIn("ErrorManagerV1", (ROOT / "std/err/err.kova").read_text())

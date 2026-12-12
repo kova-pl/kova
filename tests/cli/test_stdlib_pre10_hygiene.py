@@ -137,23 +137,21 @@ fn main() -> i64 {
 
 
 CUSTOM_ERROR_MANAGER_PROGRAM = """\
-import std.err.{ErrorManager, TrapAction}
+import std.err.{ErrorManager, TrapDecision, TrapInfo, isolate}
 
 struct CustomErrorManager {}
 
 impl ErrorManager for CustomErrorManager {
-    pub fn on_trap(self, message: String) -> TrapAction {
-        return TrapAction.IsolateTask
+    @no_suspend
+    pub fn decide(self, info: TrapInfo, holding_shared_lock: bool) -> TrapDecision {
+        return if holding_shared_lock { TrapDecision.PoisonAndAbort } else { TrapDecision.IsolateTask }
     }
-
-    pub fn trap_count(self) -> i64 { return 0 }
-    pub fn last_trap(self) -> String { return "" }
 }
 
 fn main() -> i64 {
     let manager = CustomErrorManager {}
-    assert(match manager.on_trap("test") { TrapAction.IsolateTask => true, _ => false })
-    assert_eq(manager.trap_count(), 0)
+    let answer = with (err: manager) { 42 }
+    assert_eq(answer, 42)
     println("custom error manager PASS")
     return 0
 }

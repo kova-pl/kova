@@ -4953,7 +4953,6 @@ fn parse_with(st: CompilerState) -> String {
     let ids: i64 = ivec_new()
     let seen: i64 = ivec_new()
     let prelude: i64 = svec_new()
-    let mut has_err: bool = false
     let mut memory_source = ""
     let mut memory_ty = -1
     while peek_kind(st) != 41 && peek_kind(st) != 0 {
@@ -5028,12 +5027,10 @@ fn parse_with(st: CompilerState) -> String {
             let _value: i64 = svec_push(values, raw)
             let _id = ivec_push(ids, ty)
         } else if slot == 11 {
-            let typed = typed_error_trait(st, ty) >= 0
-            if !typed && !is_error_manager(st, ty) {
+            if !is_error_manager(st, ty) {
                 report_error_at(st, pos, "E0202", "`with (err: ...)` requires an ErrorManager")
             }
-            has_err = !typed
-            let _kind = ivec_push(kinds, if typed { 6 } else { 5 })
+            let _kind = ivec_push(kinds, 6)
             let _value = svec_push(values, raw)
             let _id = ivec_push(ids, ty)
         } else if slot > 0 {
@@ -5060,74 +5057,22 @@ fn parse_with(st: CompilerState) -> String {
         set_last_ty(st, -1)
         return "(void)"
     }
-    if has_err {
-        note_body_effect(st, with_pos, "ErrorManager.on_trap", BODY_EFFECT_ALL)
-        if has_decl_flag(read_state_cell(st.current_fn_flags), 128) {
-            report_error_at(st, with_pos, "E0220",
-                "`@no_suspend` function cannot use `with (err: ...)` because trap dispatch may call `ErrorManager.on_trap`")
-        }
-    }
     let parts: i64 = operand_list()
-    let old_captures: i64 = read_state_cell(st.closure_captures)
-    let old_base: i64 = read_state_cell(st.closure_base)
-    let old_sends = read_state_cell(st.closure_sends)
-    let old_loop: i64 = read_state_cell(st.loop_depth)
-    let old_flags: i64 = read_state_cell(st.current_fn_flags)
-    let captures: i64 = ivec_new()
-    if has_err {
-        write_state_cell(st.closure_captures, captures)
-        write_state_cell(st.closure_base, var_count(st))
-        write_state_cell(st.closure_sends, 0)
-        write_state_cell(st.loop_depth, 0)
-        write_state_cell(st.current_fn_flags,
-            add_decl_flag(add_decl_flag(old_flags, WITH_ERR_BOUNDARY_FLAG), WITH_ERR_NO_SUSPEND_FLAG))
-    }
     write_state_cell(st.ambient_manager_depth, body_ambient)
     write_state_cell(st.arena_context, body_arena)
     write_state_cell(st.island_memory, body_island_memory)
     if arena_evacuation != 0 { write_state_cell(st.arena_evacuation_frame, arena_evacuation) }
     parse_branch(st, parts)
-    write_state_cell(st.closure_captures, old_captures)
-    write_state_cell(st.closure_base, old_base)
-    write_state_cell(st.closure_sends, old_sends)
-    write_state_cell(st.loop_depth, old_loop)
-    write_state_cell(st.current_fn_flags, old_flags)
     write_state_cell(st.ambient_manager_depth, ambient)
     write_state_cell(st.arena_context, outer_arena)
     write_state_cell(st.island_memory, outer_island_memory)
     write_state_cell(st.arena_evacuation_frame, outer_evacuation)
-    if has_err {
-        // A nested `with (err: ...)` may capture variables that the outer
-        // helper must also receive. Replay the inner captures into the
-        // enclosing capture set now that its boundary is restored.
-        let mut capture_index: i64 = 0
-        while capture_index < ivec_len(captures) {
-            record_closure_capture(st, ivec_get(captures, capture_index))
-            capture_index += 1
-        }
-    }
     let body: String = svec_get(ivec_get(parts, 1), 0)
     let tail: String = svec_get(ivec_get(parts, 0), 0)
     let ty = get_last_ty(st)
     let result: String = ty_to_kir(st, ty)
     let branch = kir_block(body, tail)
     let mut expression: String = branch
-    if has_err {
-        if !str_eq(result, "void") {
-            report_error_at(st, cur_pos(st), "E0202",
-                "a `with (err: ...)` expression currently requires a `void` body")
-            set_last_ty(st, 3)
-        }
-        let mut err_index: i64 = ivec_len(kinds)
-        while err_index > 0 {
-            err_index -= 1
-            if ivec_get(kinds, err_index) == 5 {
-                expression = with_err_expression(st, with_pos, ivec_get(ids, err_index),
-                    svec_get(values, err_index), body, tail, captures)
-                break
-            }
-        }
-    }
     let mut i: i64 = ivec_len(kinds)
     while i > 0 {
         i -= 1

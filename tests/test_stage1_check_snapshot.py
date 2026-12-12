@@ -187,10 +187,10 @@ fn main() -> i64 {
         dead_code, = (lint for lint in full_lints["lints"] if lint["rule"] == "dead_code")
         assert (dead_code["file"], dead_code["offset"]) == ("example.kova", unused_offset), dead_code
 
-        entry.write_text('''import std.err.{ErrorManagerV1, TrapInfo, TrapDecision}
+        entry.write_text('''import std.err.{ErrorManager, TrapInfo, TrapDecision}
 
 struct Recovery {}
-impl ErrorManagerV1 for Recovery {
+impl ErrorManager for Recovery {
     @no_suspend
     pub fn decide(self, _info: TrapInfo, _holding_shared_lock: bool) -> TrapDecision {
         return TrapDecision.IsolateTask

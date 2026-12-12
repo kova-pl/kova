@@ -243,21 +243,21 @@ def governance_acks(evidence, expires):
 def check_trap_cli(compiler, work):
     local = """package local_trap
 enum TrapDecision { Continue }
-trait ErrorManagerV1 {
+trait ErrorManager {
     @no_suspend
     fn decide(self, info: i64, holding_shared_lock: bool) -> TrapDecision
 }
 struct Policy {}
-impl ErrorManagerV1 for Policy {
+impl ErrorManager for Policy {
     @no_suspend
     fn decide(self, info: i64, holding_shared_lock: bool) -> TrapDecision { TrapDecision.Continue }
 }
 """
     standard = """package standard_trap
-import std.err.{ErrorManagerV1, TrapDecision, TrapInfo}
+import std.err.{ErrorManager, TrapDecision, TrapInfo}
 type Decision = TrapDecision
 struct Policy {}
-impl ErrorManagerV1 for Policy {
+impl ErrorManager for Policy {
     @no_suspend
     pub fn decide(self, info: TrapInfo, holding_shared_lock: bool) -> Decision {
 """
