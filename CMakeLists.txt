@@ -868,7 +868,6 @@ add_library(keel_rt_sys_objects OBJECT
     runtime/native/rt_carrier.c
     runtime/native/rt_stack.c
     runtime/native/rt_sched.c
-    runtime/native/rt_keel_abi.c
     runtime/native/rt_io.c
     runtime/native/rt_net_public.c
     runtime/native/rt_tls_dyn.c
@@ -2179,6 +2178,7 @@ list(APPEND _kova_rt_subsystem_roots
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/sched/deque.kova"
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/sched/park.kova"
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/sched/timer.kova"
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/sched/manager.kova"
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/sched/select_abi.kova"
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/sched/resource_abi.kova")
 if(KOVA_RT_PURE_TYPES)

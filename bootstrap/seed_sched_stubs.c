@@ -6,6 +6,8 @@
 #include "../runtime/native/rt_causal_internal.h"
 #include "../runtime/native/rt_task_local_internal.h"
 #include "keel/runtime/rt_coro.h"
+#include "keel/runtime/rt_conc.h"
+#include "keel/runtime/rt_keel_abi.h"
 #include <stdlib.h>
 
 /* Bootstrap compiler tasks use dedicated stacks until the Kova runtime links. */
@@ -171,3 +173,24 @@ void kova_sl_read_stats(keel_sl_sched_t* sched, keel_sl_stats_t* stats, bool glo
     if (sched) abort();
     *stats = (keel_sl_stats_t){0};
 }
+
+/* The seed's virtual-thread handle holds a single stackful scheduler. */
+int64_t keel_vthread_isolated_create(int64_t workers, int64_t limit) {
+    if (workers < 0 || limit < 0) return 0;
+    return (int64_t)(intptr_t)keel_ws_sched_create((size_t)workers, (size_t)limit);
+}
+
+void keel_vthread_destroy(int64_t handle) {
+    keel_ws_sched_destroy((keel_ws_sched_t*)(intptr_t)handle);
+}
+
+int64_t keel_vthread_scope_create(int64_t handle, int64_t deadline) {
+    if (!handle || deadline < 0) return 0;
+    return (int64_t)(intptr_t)keel_vscope_create_ws((keel_ws_sched_t*)(intptr_t)handle, NULL, deadline);
+}
+
+int64_t keel_vthread_scope_join(int64_t handle) {
+    return handle ? keel_vscope_join((keel_vscope_t*)(intptr_t)handle) : -1;
+}
+
+void keel_vthread_scope_destroy(int64_t handle) { keel_vscope_destroy((keel_vscope_t*)(intptr_t)handle); }

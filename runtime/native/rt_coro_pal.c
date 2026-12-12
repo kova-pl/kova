@@ -74,3 +74,48 @@ void* kova_sync_share_storage(void) {
 }
 
 size_t kova_sync_malloc_alignment(void) { return KEEL_MALLOC_ALIGNMENT; }
+
+/* Native mutex storage follows the Kova manager in the same allocation. */
+void* kova_vthread_alloc(size_t bytes) {
+    const size_t alignment = _Alignof(keel_os_mutex_t);
+    const size_t offset = (bytes + alignment - 1) & ~(alignment - 1);
+    char* manager = calloc(1, offset + sizeof(keel_os_mutex_t));
+    if (!manager) return NULL;
+    keel_os_mutex_t* gate = (void*)(manager + offset);
+    if (!keel_os_mutex_init(gate)) {
+        free(manager);
+        return NULL;
+    }
+    *(keel_os_mutex_t**)manager = gate;
+    atomic_init((_Atomic uintptr_t*)(manager + 24), 0);
+    atomic_init((_Atomic bool*)(manager + 49), false);
+    return manager;
+}
+
+void* kova_vthread_stackless_gate(void) {
+    static _Atomic uint32_t gate;
+    return &gate;
+}
+
+void kova_vthread_stackful_stats(void* sched, bool isolated, keel_task_stats_t* out) {
+    *out = isolated ? keel_ws_sched_stats(sched) : keel_local_sched_stats(sched);
+}
+
+/* Importing std.task emits references to its spawn methods even if the
+ * application only uses its clock or manager helpers. Provide a link-time
+ * fallback that an application's own dispatcher overrides. */
+extern void keel_trap(const char* message);
+#if defined(_MSC_VER)
+extern void keel_fn_keel_vthread_entry(int64_t entry, int64_t arg);
+#pragma comment(linker, "/alternatename:keel_fn_keel_vthread_entry=keel_missing_vthread_entry")
+#define KEEL_ENTRY_FALLBACK keel_missing_vthread_entry
+#else
+#define KEEL_ENTRY_FALLBACK keel_fn_keel_vthread_entry
+__attribute__((weak, noinline))
+#endif
+void KEEL_ENTRY_FALLBACK(int64_t entry, int64_t arg) {
+    (void)entry;
+    (void)arg;
+    keel_trap("virtual-thread spawn requires keel_vthread_entry");
+}
+#undef KEEL_ENTRY_FALLBACK

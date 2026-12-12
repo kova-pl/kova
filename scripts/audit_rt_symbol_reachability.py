@@ -102,7 +102,7 @@ def mask_comments(source, *, strings=False):
 def c_symbols(source):
     source = mask_comments(source, strings=True)
     # A platform-specific #define can rename a function declarator, as with
-    # KEEL_ENTRY_FALLBACK in rt_keel_abi.c. Inventory both target variants.
+    # KEEL_ENTRY_FALLBACK in rt_coro_pal.c. Inventory both target variants.
     aliases = defaultdict(set)
     for macro, name in re.findall(r"^[ \t]*#define[ \t]+([A-Z_]\w*)[ \t]+([a-z_]\w*)[ \t]*$", source, re.M):
         aliases[macro].add(name)

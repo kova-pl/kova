@@ -5,8 +5,8 @@ import argparse
 from pathlib import Path
 
 
-# KOV-1436 moves stackless scheduling and the select and resource ABIs into Kova.
-DEFAULT_MAX_LINES = 39_002
+# KOV-1436 retires the C stackless scheduler and virtual-thread ABI.
+DEFAULT_MAX_LINES = 38_682
 
 
 def main():
