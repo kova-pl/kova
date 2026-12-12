@@ -13,12 +13,12 @@ fn assert_usage(cache: S3FifoCache[i64, i64], entries: i64, bytes: i64) -> void 
 
 @test("resident rehash and eviction retain correct entries and weights")
 fn resident_rehash_and_eviction() -> void {
-    let cache = S3FifoCache[i64, i64].create(4096, 1024, byte_weight)
-    defer cache.destroy()
     // Each miss uses arena space for the weigher closure and task-local ID. Keep the
     // cache heap-backed and budget the temporary captures separately.
     let scratch = ArenaMgr.create(3072 * 512)
     defer scratch.destroy()
+    let cache = S3FifoCache[i64, i64].create(4096, 1024, byte_weight)
+    defer cache.destroy()
     with (mem: scratch) { exercise_rehash_and_eviction(cache) }
 }
 
@@ -93,4 +93,27 @@ fn zero_weight_growth() {
         assert_eq(cache.get(key + 256) ?? -1, 0)
         key += 1
     }
+}
+
+@test("heap policy queues survive growth inside a temporary arena")
+fn scratch_growth() {
+    let cache = S3FifoCache[i64, i64].create(9, 9, byte_weight)
+    defer cache.destroy()
+    let scratch = ArenaMgr.create(512 * 512)
+    with (mem: scratch) {
+        let mut key = 0
+        while key < 9 {
+            assert_eq(cache.get_or_insert(key, 1), 1)
+            key += 1
+        }
+    }
+    scratch.destroy()
+    assert_usage(cache, 9, 9)
+    let mut key = 9
+    while key < 36 {
+        assert_eq(cache.get_or_insert(key, 1), 1)
+        assert(cache.get(key - 9).is_none())
+        key += 1
+    }
+    assert_usage(cache, 9, 9)
 }

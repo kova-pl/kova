@@ -496,19 +496,8 @@ impl[T] Deque[T] {
     }
 
     fn grow(self) -> void {
-        let capacity = self.capacity()
-        let next_capacity = capacity * 2
-        let next = deque_buffer_create[T](next_capacity)
-        let length = self.len()
-        let mut index = 0
-        while index < length {
-            deque_buffer_write[T](next, index, self.read(index))
-            index += 1
-        }
-        unsafe { keel_typed_buf_destroy(load_word(self.state.raw(), deque_data_word())) }
-        store_word(self.state.raw(), deque_data_word(), next)
-        store_word(self.state.raw(), deque_capacity_word(), next_capacity)
-        store_word(self.state.raw(), deque_head_word(), 0)
+        let result = self.reserve(1)
+        assert(result.is_ok())
     }
 
     /// COL-00 / COL-08: Explicit checked `reserve(additional)` on `Deque[T]`.
@@ -525,21 +514,24 @@ impl[T] Deque[T] {
             return Ok(void)
         }
         let next_capacity = deque_power_of_two(target)
-        let next = unsafe {
-            keel_typed_buf_create(contiguous_stride[T](), contiguous_align[T](), next_capacity)
-        }
-        if next == 0 {
+        let capacity = self.capacity()
+        let head = load_word(self.state.raw(), deque_head_word())
+        let buffer = load_word(self.state.raw(), deque_data_word())
+        // Reserve on the original owner. The ring can occupy both ends of the
+        // allocation, so preserve the entire physical span across relocation.
+        unsafe { keel_typed_buf_set_len(buffer, capacity) }
+        if unsafe { keel_typed_buf_reserve(buffer, next_capacity) } == 0 {
             return Err(CollectionErrorKind.AllocationFailed)
         }
+        // Growth at least doubles capacity. Move the wrapped prefix above the
+        // old end so the head stays valid under the new modulus.
+        let wrapped = length - (capacity - head)
         let mut index = 0
-        while index < length {
-            deque_buffer_write[T](next, index, self.read(index))
+        while index < wrapped {
+            deque_buffer_write[T](buffer, capacity + index, deque_buffer_read[T](buffer, index))
             index += 1
         }
-        unsafe { keel_typed_buf_destroy(load_word(self.state.raw(), deque_data_word())) }
-        store_word(self.state.raw(), deque_data_word(), next)
         store_word(self.state.raw(), deque_capacity_word(), next_capacity)
-        store_word(self.state.raw(), deque_head_word(), 0)
         return Ok(void)
     }
 
