@@ -138,7 +138,7 @@ impl OsFs {
     }
 
     // Preserves every byte, including embedded NUL bytes.
-    pub fn write_bytes_atomic(self, path: String, data: Bytes) -> Result[void, FsErr] {
+    pub fn write_bytes_atomic(self, path: String, mut data: Bytes) -> Result[void, FsErr] {
         return fs_result(unsafe { keel_fs_os_write_bytes_atomic(self.handle.raw(), path, data.runtime_handle()) })
     }
 
@@ -215,9 +215,9 @@ impl OsFs {
     }
 
     pub fn copy(self, src_path: String, dst_path: String, max_bytes: i64) -> Result[void, FsErr] {
-        let data = try self.read_bytes(src_path, max_bytes)
+        let mut data = try self.read_bytes(src_path, max_bytes)
         defer data.destroy()
-        return self.write_bytes_atomic(dst_path, data)
+        return self.write_bytes_atomic(dst_path, mut data)
     }
 
     fn valid_relative(self, path: String) -> bool {
@@ -312,31 +312,30 @@ impl File {
     }
 
     /// Append up to max_bytes from the sequential cursor into dst.
-    pub fn read_into(self, dst: ByteBuffer, max_bytes: i64) -> Result[i64, IoErr] {
+    pub fn read_into(self, mut dst: ByteBuffer, max_bytes: i64) -> Result[i64, IoErr] {
         let mut view = FileIoView { handle: self.handle }
-        let mut target = dst
-        return Ok(builtin.lossy_to[i64](try read_append(mut view, mut target, max_bytes)))
+        return Ok(builtin.lossy_to[i64](try read_append(mut view, mut dst, max_bytes)))
     }
 
     // Writes at the current cursor, or at EOF when opened with append.
     // Writes can be short. The returned count is the number of bytes written.
-    pub fn write_buffer(self, data: Bytes) -> Result[i64, FsErr] {
-        return self.write_offset(-1, data)
+    pub fn write_buffer(self, mut data: Bytes) -> Result[i64, FsErr] {
+        return self.write_offset(-1, mut data)
     }
 
     // Writes at offset without advancing the cursor, even in append mode.
-    pub fn pwrite(self, offset: u64, data: Bytes) -> Result[i64, FsErr] {
+    pub fn pwrite(self, offset: u64, mut data: Bytes) -> Result[i64, FsErr] {
         if offset > 9223372036854775807 { return Err(FsErr.LimitExceeded) }
-        return self.write_offset(builtin.lossy_to[i64](offset), data)
+        return self.write_offset(builtin.lossy_to[i64](offset), mut data)
     }
 
     // Atomically selects EOF for this write. Appending leaves the sequential
     // cursor unchanged, including write() calls made in append mode.
-    pub fn append(self, data: Bytes) -> Result[i64, FsErr] {
-        return self.write_offset(-2, data)
+    pub fn append(self, mut data: Bytes) -> Result[i64, FsErr] {
+        return self.write_offset(-2, mut data)
     }
 
-    fn write_offset(self, offset: i64, data: Bytes) -> Result[i64, FsErr] {
+    fn write_offset(self, offset: i64, mut data: Bytes) -> Result[i64, FsErr] {
         let count = unsafe { keel_fs_stream_write(self.handle.raw(), offset, data.runtime_handle()) }
         if count < 0 { return Err(fs_error(-count)) }
         return Ok(count)
@@ -490,7 +489,7 @@ pub struct BufFileReader {
 impl BufFileReader {
     pub fn new(move file: File, capacity: i64) -> BufFileReader {
         let buffered = BufReader[FileIoView].create(FileIoView { handle: file.handle }, capacity)
-        return BufFileReader { file: move file, buffered }
+        return BufFileReader { file: move file, buffered: move buffered }
     }
 
     @doc(hidden)
@@ -509,7 +508,7 @@ impl BufFileReader {
     /// Discards unread buffered bytes; the returned file retains its OS cursor,
     /// which may be ahead of the last byte delivered by this reader.
     pub fn into_inner(move self) -> File {
-        let BufFileReader { file: move file, buffered } = move self
+        let BufFileReader { file: move file, buffered: move buffered } = move self
         buffered.destroy()
         return move file
     }
@@ -537,7 +536,7 @@ pub struct BufFileWriter {
 impl BufFileWriter {
     pub fn new(move file: File, capacity: i64) -> BufFileWriter {
         let buffered = BufWriter[FileIoView].create(FileIoView { handle: file.handle }, capacity)
-        return BufFileWriter { file: move file, buffered }
+        return BufFileWriter { file: move file, buffered: move buffered }
     }
 
     @doc(hidden)
@@ -550,8 +549,8 @@ impl BufFileWriter {
     /// Flush and free the buffer on both success and failure, returning the file
     /// owner in either case. The caller must consume it even when flush failed.
     pub fn into_inner(move self) -> (File, Result[void, IoErr]) {
-        let BufFileWriter { file: move file, buffered } = move self
-        let mut writer = buffered
+        let BufFileWriter { file: move file, buffered: move buffered } = move self
+        let mut writer = move buffered
         let result = writer.finish()
         return (move file, move result)
     }
@@ -670,8 +669,8 @@ impl ScopedTempFile {
         return self.fs.write_atomic(self.path, content)
     }
 
-    pub fn write_bytes_atomic(self, data: Bytes) -> Result[void, FsErr] {
-        return self.fs.write_bytes_atomic(self.path, data)
+    pub fn write_bytes_atomic(self, mut data: Bytes) -> Result[void, FsErr] {
+        return self.fs.write_bytes_atomic(self.path, mut data)
     }
 
     pub fn read_bytes(self, max_bytes: i64) -> Result[Bytes, FsErr] {
