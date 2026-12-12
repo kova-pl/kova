@@ -256,6 +256,7 @@ void keel_perf_counters_start_from_env(void) {
 #endif
 #endif
 
+#if !defined(KEEL_WASM_LEAN_MEM)
 KEEL_WASM_ABI keel_chunk_hdr_t* keel_chunk_from_ptr(const void* ptr) {
     return (keel_chunk_hdr_t*)((uintptr_t)ptr & KEEL_CHUNK_MASK);
 }
@@ -277,133 +278,6 @@ static inline keel_managed_ref_t arena_bump(keel_chunk_mgr_stats_t* stats, keel_
     return (keel_managed_ref_t){(uint8_t*)hdr + start, hdr->generation};
 }
 
-#if defined(KEEL_WASM_LEAN_MEM)
-typedef struct {
-    keel_chunk_mgr_t public;
-    keel_chunk_hdr_t* current;
-    keel_chunk_mgr_stats_t stats;
-    uint32_t island_flags;
-    size_t refs;
-} arena_mgr_t;
-
-static uint64_t next_generation = 1;
-
-static keel_chunk_hdr_t* arena_add_chunk(arena_mgr_t* mgr, size_t pages) {
-    keel_chunk_hdr_t* chunk = keel_wasm_acquire_pages(pages);
-    if (!chunk) return NULL;
-    *chunk = (keel_chunk_hdr_t){
-        .mgr_id = mgr->public.mgr_id,
-        .generation = mgr->public.generation,
-        .used_bytes = ARENA_START,
-        .island_flags = &mgr->island_flags,
-        .next = mgr->public.chunk,
-        .pages = pages,
-    };
-    mgr->public.chunk = chunk;
-    return chunk;
-}
-
-KEEL_WASM_ABI keel_chunk_mgr_t* keel_chunk_mgr_create(int64_t budget_bytes) {
-    arena_mgr_t* mgr = calloc(1, sizeof(*mgr));
-    if (!mgr) return NULL;
-    uint64_t id = next_generation++;
-    mgr->public = (keel_chunk_mgr_t){
-        .mgr_id = id, .generation = id,
-        .budget_bytes = budget_bytes > 0 ? budget_bytes : (int64_t)KEEL_CHUNK_SIZE,
-    };
-    mgr->current = arena_add_chunk(mgr, 1);
-    if (!mgr->current) {
-        free(mgr);
-        return NULL;
-    }
-    mgr->stats.used_bytes = ARENA_START;
-    mgr->refs = 1;
-    return &mgr->public;
-}
-
-static void arena_drop_ref(arena_mgr_t* mgr) {
-    if (--mgr->refs == 0) free(mgr);
-}
-
-KEEL_WASM_ABI void keel_chunk_mgr_destroy(keel_chunk_mgr_t* public) {
-    if (!public) return;
-    arena_mgr_t* mgr = (arena_mgr_t*)public;
-    while (public->chunk) {
-        keel_chunk_hdr_t* chunk = public->chunk;
-        public->chunk = chunk->next;
-        if (chunk->origin) arena_drop_ref((arena_mgr_t*)chunk->origin);
-        keel_wasm_release_pages(chunk, chunk->pages);
-    }
-    mgr->current = NULL;
-    mgr->stats = (keel_chunk_mgr_stats_t){0};
-}
-
-KEEL_WASM_ABI void keel_chunk_mgr_dispose(keel_chunk_mgr_t* mgr) {
-    if (!mgr) return;
-    keel_chunk_mgr_destroy(mgr);
-    arena_drop_ref((arena_mgr_t*)mgr);
-}
-
-KEEL_WASM_ABI keel_chunk_mgr_stats_t keel_chunk_mgr_stats(const keel_chunk_mgr_t* mgr) {
-    return mgr ? ((const arena_mgr_t*)mgr)->stats : (keel_chunk_mgr_stats_t){0};
-}
-
-static keel_managed_ref_t alloc_from_arena(keel_chunk_mgr_t* public, size_t size, size_t alignment) {
-    const keel_managed_ref_t empty = {NULL, 0};
-    if (!public || !arena_size_valid(size)) return empty;
-    arena_mgr_t* mgr = (arena_mgr_t*)public;
-    keel_chunk_hdr_t* chunk = mgr->current;
-    if (!chunk || (mgr->island_flags & KEEL_CHUNK_FROZEN)) return empty;
-    size_t start = ALIGN_TO((size_t)chunk->used_bytes, alignment);
-    size_t aligned = ALIGN_TO(size ? size : 1, alignment);
-    bool oversized = size > ARENA_LARGE_THRESHOLD;
-    bool grow = oversized || start + aligned > KEEL_CHUNK_SIZE;
-    int64_t charge = (int64_t)(aligned + (grow ? ARENA_START : start - (size_t)chunk->used_bytes));
-    if (charge > public->budget_bytes - mgr->stats.used_bytes) return empty;
-    if (grow) {
-        size_t pages = ALIGN_TO(aligned + ARENA_START, KEEL_CHUNK_SIZE) / KEEL_CHUNK_SIZE;
-        chunk = arena_add_chunk(mgr, pages);
-        if (!chunk) return empty;
-        if (!oversized) mgr->current = chunk;
-        start = ARENA_START;
-    }
-    return arena_bump(&mgr->stats, chunk, (int64_t)start, (int64_t)aligned, charge);
-}
-
-bool keel_mem_arena_owns(const keel_chunk_mgr_t* mgr, const void* ptr) {
-    for (const keel_chunk_hdr_t* chunk = mgr->chunk; chunk; chunk = chunk->next) {
-        if (keel_mem_arena_contains(chunk, ptr)) return true;
-    }
-    return false;
-}
-
-void keel_mem_arena_set_frozen(keel_chunk_mgr_t* mgr, bool frozen) {
-    ((arena_mgr_t*)mgr)->island_flags = frozen ? KEEL_CHUNK_FROZEN : 0;
-}
-
-void keel_mem_arena_adopt(keel_chunk_mgr_t* parent, keel_chunk_mgr_t* child) {
-    arena_mgr_t* dst = (arena_mgr_t*)parent;
-    arena_mgr_t* src = (arena_mgr_t*)child;
-    keel_chunk_hdr_t** link = &child->chunk;
-    for (; *link; link = &(*link)->next) {
-        keel_chunk_hdr_t* chunk = *link;
-        chunk->mgr_id = parent->mgr_id;
-        chunk->island_flags = &dst->island_flags;
-        /* Existing German values still carry their original arena pointer. */
-        if (!chunk->origin) {
-            chunk->origin = child;
-            ++src->refs;
-        }
-    }
-    *link = parent->chunk;
-    parent->chunk = child->chunk;
-    dst->current = src->current;
-    dst->stats.used_bytes += src->stats.used_bytes;
-    dst->stats.live_objects += src->stats.live_objects;
-    child->chunk = NULL;
-    keel_chunk_mgr_dispose(child);
-}
-#else
 #if defined(KEEL_NATIVE_ARENA_OBS)
 #include "rt_atomic.h"
 
@@ -1683,6 +1557,7 @@ KEEL_WASM_ABI bool kova_external_buffer_take_claim(uint64_t id) {
     return true;
 }
 
+#if !defined(KEEL_WASM_LEAN_MEM)
 KEEL_WASM_ABI uint32_t keel_chunk_flags(const keel_chunk_hdr_t* chunk) {
     return chunk && chunk->island_flags ? *chunk->island_flags : 0;
 }
@@ -1723,6 +1598,8 @@ KEEL_WASM_ABI bool keel_island_root_fits_budget(int64_t budget_bytes, size_t siz
     int64_t charge = (int64_t)(rounded + ARENA_START + (grow ? ARENA_START : 0));
     return charge <= budget_bytes;
 }
+
+#endif
 
 KEEL_WASM_ABI void* keel_mem_cell_alloc(int64_t size, int64_t align) {
     void* cell = size >= 0 && align > 0
