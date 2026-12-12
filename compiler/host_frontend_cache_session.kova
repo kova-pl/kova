@@ -9,7 +9,6 @@ import opt.kbir_flat_snapshot.{encode_compiler_snapshot, open_compiler_snapshot,
 import opt.projection_cas.{ProjectionCas}
 import opt.scc_batch_switch.{scc_dependency_batches}
 import opt.state_schema_v1.{StateSnapshotKind}
-import opt.input_discovery_index.{InputFileStamp, input_stamp_equal}
 import opt.std_kbm3_bundle.{StdKbm3Export}
 import opt.kbm3_layout.{FrozenImage, ImageReadMode}
 import llvm_kir_parse.{lkp_hash_shard}
@@ -52,50 +51,52 @@ pub fn host_frontend_scope[T](services: HostFrontendServices, body: fn(HfcScope)
     return body(scope)
 }
 
-fn hfc_compiler_digest_for_stamp(fs: BuildCacheFs) -> Result[String, String] {
-    if !hca_enabled(unsafe { keel_env_get("KEEL_CACHE_ACCEL") }) { return hfc_compiler_digest() }
-    let path = hfc_canonical(unsafe { keel_rt_host_executable() })
-    let stamp = hca_file_stamp(path) catch { return hfc_compiler_digest() }
-    // The portable stamp has only a modification time. Use content hashing
-    // directly on hosts that cannot detect file replacement or restored mtimes.
-    if stamp.ctime_ns == 0 { return hfc_compiler_digest() }
+fn hfc_shared_compiler_digest(override: String) -> Result[String, String] {
+    let executable = try hfc_compiler_path()
+    let fd = hfc_compiler_open(executable)
+    if fd < 0 { return Err("cannot open compiler executable") }
+    defer { let _closed = unsafe { keel_rt_host_close(fd) } }
+    let stamp = try hfc_compiler_fd_stamp(fd, executable)
+    try hfc_verify_running_compiler(stamp)
+    if !hca_enabled(unsafe { keel_env_get("KEEL_CACHE_ACCEL") }) {
+        return hfc_compiler_digest(fd, stamp)
+    }
+    // Use the same explicit and user-level roots as the global CAS. A failed
+    // lookup in an isolated root must never consult another cache.
+    let root = build_cas_resolve_root(override, hfc_os())
+    if root.path == "" || root.source == "fallback" { return hfc_compiler_digest(fd, stamp) }
+    let fs = build_cache_directory(root.path) catch { return hfc_compiler_digest(fd, stamp) }
+    defer fs.destroy()
     let mut material = Buf.new()
     defer material.close()
-    material.append("kova.compiler-content-digest.v1\n")
-    hca_std_stamp(material, path, stamp)
-    let slot = hfc_blob("compiler-digests", host_frontend_digest(material.finish()), ".ref")
+    material.append("kova.compiler-content-digest.v2\n")
+    hca_std_stamp(material, stamp.target, stamp)
+    let key = host_frontend_digest(material.finish())
+    let slot = build_cache_path("compiler-digests", key) + ".ref"
     let saved = fs.read_to_string(slot, 64) catch { "" }
-    if build_digest_valid(saved) { return Ok(saved) }
-    let digest = try hfc_compiler_digest()
-    if !input_stamp_equal(stamp, try hca_file_stamp(path)) {
-        return Err("compiler changed while fingerprinting")
+    if build_digest_valid(saved) {
+        try hfc_verify_compiler_stamp(fd, stamp)
+        build_cas_trace("compiler-digest", root.path, 1, 0, key, "")
+        return Ok(saved)
     }
+    build_cas_trace("compiler-digest", root.path, 0, 1, key, "")
+    let digest = try hfc_compiler_digest(fd, stamp)
     fs.mkdir_all(hfc_dirname(slot)) catch { return Ok(digest) }
     fs.write_atomic(slot, digest) catch { return Ok(digest) }
     return Ok(digest)
 }
 
 fn hfc_cached_compiler_digest(frontend: Option[HfcScope]) -> Result[String, String] {
-    return hfc_scoped_compiler_digest(frontend, None)
+    return hfc_scoped_compiler_digest(frontend, "")
 }
 
-fn hfc_scoped_compiler_digest(frontend: Option[HfcScope], fs: Option[BuildCacheFs]) -> Result[String, String] {
-    let Some(scope) = frontend else {
-        if let Some(cache) = fs { return hfc_compiler_digest_for_stamp(cache) }
-        return hfc_compiler_digest()
-    }
+fn hfc_scoped_compiler_digest(frontend: Option[HfcScope], override: String) -> Result[String, String] {
+    let Some(scope) = frontend else { return hfc_shared_compiler_digest(override) }
     let digests = scope.compiler_digest
     if let Some(digest) = digests.get(0) {
         return Ok(digest.to_str() catch { return Err("cannot read retained compiler digest") })
     }
-    let digest = if let Some(cache) = fs {
-        try hfc_compiler_digest_for_stamp(cache)
-    } else if let Ok(cache) = build_cache_directory(build_cas_global_root(scope.cache_override, hfc_os())) {
-        defer cache.destroy()
-        try hfc_compiler_digest_for_stamp(cache)
-    } else {
-        try hfc_compiler_digest()
-    }
+    let digest = try hfc_shared_compiler_digest(if override == "" { scope.cache_override } else { override })
     // A later target may run under a different temporary compiler arena.
     let retained = Bytes.owned_from_str(digest) catch { return Err("cannot retain compiler digest") }
     digests.push(retained)
@@ -424,7 +425,7 @@ fn hfc_open_session(project: i64, root: String, options_key: String, scope: HfcS
     }
     let mut success = false
     defer { if !success { hfc_destroy_session(session) } }
-    let compiler = try hfc_scoped_compiler_digest(Some(scope), Some(fs))
+    let compiler = try hfc_cached_compiler_digest(Some(scope))
     let dependencies = try hfc_inputs_read(inputs, fs, root, cache_root, services, project)
     let mut cache_options = options_key
     if comptime_frame { cache_options = cache_options + "\ncomptime_frame=v1" }
