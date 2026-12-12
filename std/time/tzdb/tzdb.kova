@@ -4,6 +4,7 @@
 
 package std.time.tzdb
 
+import std.time.civil.{CivilDateTime, OffsetDateTime, UtcOffset}
 import std.bytes.{Bytes}
 import std.collections.{HashMap, Vec}
 import std.crypto.{sha256_hex_bytes_buf}
@@ -137,15 +138,6 @@ pub enum LocalResolution {
     Unique(ResolvedLocal),
     Gap(GapInfo),
     Fold(FoldInfo),
-}
-
-pub struct CivilDateTime {
-    pub year: i64,
-    pub month: i64,
-    pub day: i64,
-    pub hour: i64,
-    pub minute: i64,
-    pub second: i64,
 }
 
 fn tzdb_byte(data: Bytes, index: i64) -> i64 {
@@ -773,7 +765,8 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     return era * 146097 + day_of_era - 719468
 }
 
-fn civil_date_from_days(days: i64) -> CivilDateTime {
+fn civil_year_from_unix_secs(secs: i64) -> i64 {
+    let days = floor_div64(secs, 86400)
     let shifted = days + 719468
     let era = floor_div64(shifted, 146097)
     let day_of_era = shifted - era * 146097
@@ -782,45 +775,19 @@ fn civil_date_from_days(days: i64) -> CivilDateTime {
     let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100)
     let march_month = (5 * day_of_year + 2) / 153
     let month = if march_month < 10 { march_month + 3 } else { march_month - 9 }
-    let day = day_of_year - (153 * march_month + 2) / 5 + 1
-    let year = era * 400 + year_of_era + (if month <= 2 { 1 } else { 0 })
-    return CivilDateTime { year: year, month: month, day: day, hour: 0, minute: 0, second: 0 }
+    return era * 400 + year_of_era + (if month <= 2 { 1 } else { 0 })
 }
 
 fn weekday_from_days(days: i64) -> i64 {
     return floor_mod64(days + 4, 7)
 }
 
-fn civil_year_from_unix_secs(secs: i64) -> i64 {
-    return civil_date_from_days(floor_div64(secs, 86400)).year
-}
-
-fn valid_civil_time(value: CivilDateTime) -> bool {
-    if value.year < -9999 || value.year > 9999 {
-        return false
-    }
-    if value.month < 1 || value.month > 12 {
-        return false
-    }
-    if value.day < 1 || value.day > month_days(value.year, value.month) {
-        return false
-    }
-    return value.hour >= 0 && value.hour <= 23 &&
-    value.minute >= 0 && value.minute <= 59 &&
-    value.second >= 0 && value.second <= 59
-}
-
 fn civil_nominal_seconds(value: CivilDateTime) -> Result[i64, TzdbErr] {
-    if !valid_civil_time(value) {
-        return Err(TzdbErr.InvalidCivilTime)
-    }
-    let days = days_from_civil(value.year, value.month, value.day)
-    let Some(base) = days.checked_mul(86400) else { return Err(TzdbErr.TimeOverflow) }
-    let clock = value.hour * 3600 + value.minute * 60 + value.second
-    return match base.checked_add(clock) {
-        Some(seconds) => Ok(seconds),
-        None => Err(TzdbErr.TimeOverflow),
-    }
+    let year = value.date.year()
+    if year < -9999 || year > 9999 { return Err(TzdbErr.InvalidCivilTime) }
+    let local = OffsetDateTime.new(value, UtcOffset.utc())
+    let stamp = local.to_unix_timestamp() catch { return Err(TzdbErr.TimeOverflow) }
+    return Ok(stamp.epoch_s())
 }
 
 fn posix_rule_day(rule: PosixDate, year: i64) -> Result[i64, TzdbErr] {
@@ -1694,7 +1661,7 @@ fn resolve_local_zone(zone: Zone, civil: CivilDateTime) -> Result[LocalResolutio
         Some(gap) => { return Ok(LocalResolution.Gap(gap)) },
         None => {},
     }
-    match try posix_gap(zone, civil.year, nominal) {
+    match try posix_gap(zone, builtin.to[i64](civil.date.year()), nominal) {
         Some(gap) => { return Ok(LocalResolution.Gap(gap)) },
         None => {},
     }

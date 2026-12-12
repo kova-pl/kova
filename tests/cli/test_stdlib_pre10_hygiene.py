@@ -18,7 +18,7 @@ from generate_std_query_index import mask_keel_source, scan_std
 
 PROGRAM = """\
 import std.collections.{Vec}
-import std.time.{Deadline, MonoInstant}
+import std.time.{Deadline, Instant}
 import std.mem.{Block, BufferBuilder, BudgetArenaMgr, GenPool64Mgr, SharedBuffer}
 import std.mem.frozen_version_slot.{FrozenVersionSlot}
 import std.sync.{ByteBoundedChannel, ByteChanErr, Channel, PermitErr, PermitLease, PermitPool, SyncErr}
@@ -78,8 +78,8 @@ fn channels() -> void {
 }
 
 fn signed_clock_elapsed() -> void {
-    assert_eq(MonoInstant.new(1).saturating_duration_since(MonoInstant.new(-1)).as_nanos(), 2)
-    assert_eq(MonoInstant.new(-1).saturating_duration_since(MonoInstant.new(1)).as_nanos(), 0)
+    assert_eq(Instant.from_raw_ns(1).saturating_duration_since(Instant.from_raw_ns(-1)).as_nanos(), 2)
+    assert_eq(Instant.from_raw_ns(-1).saturating_duration_since(Instant.from_raw_ns(1)).as_nanos(), 0)
 
 }
 

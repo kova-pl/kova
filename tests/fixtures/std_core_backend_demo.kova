@@ -4,11 +4,27 @@ package fixtures.std_core_backend_demo
 
 import std.collections
 import std.time
+import std.time.civil.{OffsetDateTime, Timestamp, CivilTimeErr, UtcOffset}
 import std.math
 import std.rand.{ChaCha8}
 import std.encoding
 import std.crypto
 import std.fmt
+
+fn formatted_time(value: OffsetDateTime) -> String {
+    let text = value.format_rfc3339() catch { return "" }
+    return ByteString.from_slice(text.bytes[0..text.len]).as_text() ?? ""
+}
+
+fn unix_seconds(value: OffsetDateTime) -> i64 {
+    let stamp = value.to_unix_timestamp() catch { assert(false); return 0 }
+    return stamp.epoch_s()
+}
+
+fn at_offset(seconds: i64, minutes: i32) -> Result[OffsetDateTime, CivilTimeErr] {
+    let stamp = try Timestamp.new(seconds, 0)
+    return OffsetDateTime.from_timestamp(stamp, try UtcOffset.new(minutes * 60))
+}
 
 fn require(label: String, passed: bool) -> void {
     if !passed {
@@ -96,7 +112,7 @@ fn test_collections() -> void {
     println("std.collections PASS")
 }
 
-fn check_time() -> Result[void, TimeErr] {
+fn check_time() -> Result[void, CivilTimeErr] {
     let start = Instant.now()
     let elapsed = start.elapsed_ns()
     require("monotonic elapsed", start.elapsed_ns() >= elapsed)
@@ -108,39 +124,39 @@ fn check_time() -> Result[void, TimeErr] {
         Duration.from_ns(-1500000).as_ms() == -1 && Duration.from_ms(3).as_ns() == 3000000)
 
     // RFC 3339 §5.8 examples, including fractional seconds and a UTC offset.
-    let fractional = try parse_rfc3339("1985-04-12T23:20:50.52Z")
-    require("RFC 3339 fractional timestamp", fractional.format_rfc3339() == "1985-04-12T23:20:50.52Z")
-    let offset = try parse_rfc3339("1996-12-19T16:39:57-08:00")
-    let utc = try parse_rfc3339("1996-12-20T00:39:57Z")
-    require("RFC 3339 offset", offset.offset_minutes == -480 && offset.to_unix_secs() == utc.to_unix_secs())
-    require("formatted offset", offset.format_rfc3339() == "1996-12-19T16:39:57-08:00")
-    let leap_day = try parse_rfc3339("2024-02-29t00:15:00+05:30")
+    let fractional = try OffsetDateTime.parse_rfc3339("1985-04-12T23:20:50.52Z")
+    require("RFC 3339 fractional timestamp", formatted_time(fractional) == "1985-04-12T23:20:50.52Z")
+    let offset = try OffsetDateTime.parse_rfc3339("1996-12-19T16:39:57-08:00")
+    let utc = try OffsetDateTime.parse_rfc3339("1996-12-20T00:39:57Z")
+    require("RFC 3339 offset", offset.offset().as_secs() == -28800 && unix_seconds(offset) == unix_seconds(utc))
+    require("formatted offset", formatted_time(offset) == "1996-12-19T16:39:57-08:00")
+    let leap_day = try OffsetDateTime.parse_rfc3339("2024-02-29t00:15:00+05:30")
     require("leap day crossing UTC date",
-        from_unix_secs(leap_day.to_unix_secs()).format_rfc3339() == "2024-02-28T18:45:00Z")
-    let unknown = try parse_rfc3339("2000-02-29T00:00:00-00:00")
-    require("unknown offset", unknown.format_rfc3339() == "2000-02-29T00:00:00-00:00")
-    require("nonleap February", match parse_rfc3339("2025-02-29T12:00:00Z") {
-        Err(e) => e == TimeErr.InvalidDate, Ok(_) => false,
+        formatted_time(try at_offset(unix_seconds(leap_day), 0)) == "2024-02-28T18:45:00Z")
+    let unknown = try OffsetDateTime.parse_rfc3339("2000-02-29T00:00:00-00:00")
+    require("unknown offset", formatted_time(unknown) == "2000-02-29T00:00:00-00:00")
+    require("nonleap February", match OffsetDateTime.parse_rfc3339("2025-02-29T12:00:00Z") {
+        Err(e) => e == CivilTimeErr.InvalidDate, Ok(_) => false,
     })
-    require("century leap rule", match parse_rfc3339("1900-02-29T12:00:00Z") {
-        Err(e) => e == TimeErr.InvalidDate, Ok(_) => false,
+    require("century leap rule", match OffsetDateTime.parse_rfc3339("1900-02-29T12:00:00Z") {
+        Err(e) => e == CivilTimeErr.InvalidDate, Ok(_) => false,
     })
-    require("invalid month", match parse_rfc3339("2024-13-01T12:00:00Z") {
-        Err(e) => e == TimeErr.InvalidDate, Ok(_) => false,
+    require("invalid month", match OffsetDateTime.parse_rfc3339("2024-13-01T12:00:00Z") {
+        Err(e) => e == CivilTimeErr.InvalidDate, Ok(_) => false,
     })
-    require("invalid hour", match parse_rfc3339("2024-01-01T24:00:00Z") {
-        Err(e) => e == TimeErr.InvalidTime, Ok(_) => false,
+    require("invalid hour", match OffsetDateTime.parse_rfc3339("2024-01-01T24:00:00Z") {
+        Err(e) => e == CivilTimeErr.InvalidTime, Ok(_) => false,
     })
-    require("invalid offset", match parse_rfc3339("2024-01-01T12:00:00+00:60") {
-        Err(e) => e == TimeErr.InvalidOffset, Ok(_) => false,
+    require("invalid offset", match OffsetDateTime.parse_rfc3339("2024-01-01T12:00:00+00:60") {
+        Err(e) => e == CivilTimeErr.InvalidOffset, Ok(_) => false,
     })
-    require("missing fraction digits", match parse_rfc3339("2024-01-01T12:00:00.Z") {
-        Err(e) => e == TimeErr.InvalidSyntax, Ok(_) => false,
+    require("missing fraction digits", match OffsetDateTime.parse_rfc3339("2024-01-01T12:00:00.Z") {
+        Err(e) => e == CivilTimeErr.InvalidSyntax, Ok(_) => false,
     })
-    require("Unix epoch", from_unix_secs(0).format_rfc3339() == "1970-01-01T00:00:00Z")
-    require("negative Unix second", from_unix_secs(-1).format_rfc3339() == "1969-12-31T23:59:59Z")
-    require("signed Unix bounds", from_unix_secs(-9223372036854775808).to_unix_secs() == -9223372036854775808 &&
-        from_unix_secs(9223372036854775807).to_unix_secs() == 9223372036854775807)
+    require("Unix epoch", formatted_time(try at_offset(0, 0)) == "1970-01-01T00:00:00Z")
+    require("negative Unix second", formatted_time(try at_offset(-1, 0)) == "1969-12-31T23:59:59Z")
+    require("signed Unix bounds", (try Timestamp.new(-9223372036854775808, 0)).epoch_s() == -9223372036854775808 &&
+        (try Timestamp.new(9223372036854775807, 0)).epoch_s() == 9223372036854775807)
     return Ok(void)
 }
 
