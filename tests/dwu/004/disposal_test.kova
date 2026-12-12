@@ -2,23 +2,24 @@
 package dwu.w1_004
 
 import std.collections.{Vec}
+import std.sync.{LockSlot}
 import std.iter.generic
 
 extern "C" fn keel_rt_audit_live_handles() -> i64
 
 @unique
-struct Once {
+struct OneItem {
     done: bool,
-    drops: []mut i64,
+    drops: LockSlot[i64],
 }
 
-impl Once {
+impl OneItem {
     pub fn destroy(move self) {
-        self.drops[0] += 1
+        self.drops.set(self.drops.get() + 1)
     }
 }
 
-impl Iterator for Once {
+impl Iterator for OneItem {
     type Item = i64
 
     pub fn next(mut self) -> Option[i64] {
@@ -28,12 +29,12 @@ impl Iterator for Once {
     }
 }
 
-fn drain(drops: []mut i64, early: bool) {
-    let mut items = Vec[Once].new()
-    items.push(Once { done: false, drops: drops })
-    items.push(Once { done: true, drops: drops })
-    let mut source = from_vec[Once](move items)
-    assert_eq(drops[0], 0)
+fn drain(drops: LockSlot[i64], early: bool) {
+    let mut items = Vec[OneItem].new()
+    items.push(OneItem { done: false, drops: drops })
+    items.push(OneItem { done: true, drops: drops })
+    let mut source = from_vec[OneItem](move items)
+    assert_eq(drops.get(), 0)
     let mut seen = 0
     while let Some(move item) = source.next() {
         assert(item.done == (seen == 1))
@@ -41,22 +42,22 @@ fn drain(drops: []mut i64, early: bool) {
         if early { break }
     }
     assert_eq(seen, if early { 1 } else { 2 })
-    assert_eq(drops[0], seen)
+    assert_eq(drops.get(), seen)
 }
 
 @io
 fn exercise() {
-    let mut counts: [1]i64 = [0]
-    let drops = counts[..]
-    let once = Once { done: false, drops: drops }
-    assert_eq(count[i64, Once](move once), 1)
-    assert_eq(drops[0], 1)
-    drops[0] = 0
+    let drops = LockSlot[i64].new(0)
+    defer drops.destroy()
+    let once = OneItem { done: false, drops: drops }
+    assert_eq(count[i64, OneItem](move once), 1)
+    assert_eq(drops.get(), 1)
+    drops.set(0)
     drain(drops, true)
-    assert_eq(drops[0], 2)
-    drops[0] = 0
+    assert_eq(drops.get(), 2)
+    drops.set(0)
     drain(drops, false)
-    assert_eq(drops[0], 2)
+    assert_eq(drops.get(), 2)
     let mut values = Vec[i64].with_capacity(3)
     values.push(5)
     values.push(8)
