@@ -247,7 +247,12 @@ fn once_call(once: usize, init: usize, arg: usize, cancel: usize, deadline: i64)
     if status != ONCE_LEADER { return status }
     let mut address = init
     let callback = read[OnceInitializer](unsafe { builtin.addr(builtin.stack_addr(address)) })
+    let mut cleanup_node: [4]usize = [0; 4]
+    let cleanup: FlightCleanup = |owner: usize, _reason: i32| { once_publish(owner, false) }
+    let node = unsafe { builtin.addr(builtin.stack_addr(cleanup_node)) }
+    unsafe { keel_cleanup_push(node, CLEANUP_DEFER, cleanup, once) }
     let initialized = init != 0 && unsafe { callback(arg) }
+    unsafe { keel_cleanup_pop(node) }
     once_publish(once, initialized)
     return if initialized { WAIT_READY } else { 6 }
 }
@@ -329,7 +334,19 @@ fn once_map_get_wait(map: usize, key: i64, loader: usize, ctx: usize, out: *mut 
     let once = entry + 8
     let mut status = once_wait_for_leader(once, cancel, deadline)
     if status == ONCE_LEADER {
+        let mut cleanup_node: [4]usize = [0; 4]
+        let mut cleanup_args: [2]usize = [map, entry]
+        let cleanup: FlightCleanup = |args: usize, _reason: i32| {
+            let owner = read[usize](args)
+            let abandoned = read[usize](args + (sizeof[usize]() as usize))
+            once_publish(abandoned + 8, false)
+            once_map_leave(owner, abandoned, false, unsafe { ptr.from_addr[*mut i64](0) })
+        }
+        let node = unsafe { builtin.addr(builtin.stack_addr(cleanup_node)) }
+        let args = unsafe { builtin.addr(builtin.stack_addr(cleanup_args)) }
+        unsafe { keel_cleanup_push(node, CLEANUP_DEFER, cleanup, args) }
         write[i64](entry + 24, load_value(loader, key, ctx))
+        unsafe { keel_cleanup_pop(node) }
         once_publish(once, true)
         status = WAIT_READY
     }
