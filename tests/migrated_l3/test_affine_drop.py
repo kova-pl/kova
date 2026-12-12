@@ -88,3 +88,25 @@ fn main() {
     let y = attempt(false) catch { 0 }
 }
 """, [1, 2, 2, 1])
+
+    def test_channel_inline_boxed_failed_send_and_receive(self):
+        self.use_bundled_sources()
+        source = self.source("channel_drop.kova", "import std.sync\n" + self.RESOURCE + """
+fn main() {
+    let small = Channel[Ticket].new(2)
+    let first = Ticket { n: 1 }
+    small.send(move first) catch { assert(false) }
+    small.send(Ticket { n: 2 }) catch { assert(false) }
+    let received = small.recv() catch { return }
+    received.destroy()
+    small.destroy()
+    let big = Channel[Pair].new(1)
+    big.send(Pair { first: Ticket { n: 3 }, second: Ticket { n: 4 } }) catch { assert(false) }
+    big.close()
+    big.send(Pair { first: Ticket { n: 5 }, second: Ticket { n: 6 } }) catch {}
+    big.destroy()
+}
+""")
+        run, _ = self.build_and_run(source)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(run.stdout.splitlines(), ["1", "2", "6", "5", "4", "3"])

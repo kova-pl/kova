@@ -26,6 +26,10 @@ fn validate_channel_element(st: CompilerState, pos: i64, element: i64) -> bool {
         report_error_at(st, pos, "E0202", "`Channel` requires a payload value type")
         return false
     }
+    if type_is_unique(st, element) && type_reaches(st, element, 9, 0) {
+        report_error_at(st, pos, "E0709", "a channel cannot discard an `@must_use` owner; consume it before sending")
+        return false
+    }
     if type_contains_view(st, element) {
         report_error_at(st, pos, "E0712", "a channel payload cannot contain an escaping `@view`")
         return false
@@ -65,11 +69,21 @@ fn channel_slot_unpack(st: CompilerState, element: i64, slot: String) -> String 
 }
 
 fn channel_slot_discard(st: CompilerState, element: i64, slot: String) -> String {
+    // Unpack takes ownership and releases the box, if any. The destructor
+    // now reads the transferred value exactly once, including for inline slots.
+    if type_is_unique(st, element) {
+        return drop_in_place(st, cur_pos(st), element, channel_slot_unpack(st, element, slot))
+    }
     return "(CHANNEL_DISCARD " + ty_to_kir(st, element) + " " + slot + ")"
 }
 
 fn parse_channel_slot_call(st: CompilerState, pos: i64, name: String, args: i64) -> String {
     let element: i64 = ivec_get(args, 0)
+    if name == "__keel_channel_needs_drop" {
+        let _close = expect_kind(st, 41, "`)` after channel payload query")
+        set_last_ty(st, 2)
+        return if type_is_unique(st, element) { "(bool 1)" } else { "(bool 0)" }
+    }
     let pack: bool = str_eq(name, "__keel_channel_pack")
     let mut expected: i64 = 0
     if pack { expected = element }
