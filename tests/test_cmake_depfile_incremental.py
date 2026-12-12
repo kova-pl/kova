@@ -354,7 +354,11 @@ class KovaDepfileConfigurationTest(unittest.TestCase):
         settings = cmake.split("set(_keel_stage1_test_source_deps", 1)[1].split(
             "if(KEEL_CACHE_STAGE1_OBJECTS)", 1)[0]
         default, exact = settings.split("if(KOVA_USE_EXACT_DEPFILE)")
-        self.assertIn("${_keel_bootstrap_source_deps} ${_kova_rt_sources} ${_keel_extension_sources}", default)
+        default_stage1, _, _ = default.partition(")")
+        self.assertEqual(default_stage1.split(), [
+            "${_keel_bootstrap_source_deps}", "${_keel_std_sources}",
+            "${_kova_rt_sources}", "${_keel_extension_sources}",
+        ])
         self.assertIn("set(_keel_stage2_source_deps ${_keel_bootstrap_source_deps})", default)
         self.assertNotIn("${_keel_bootstrap_source_deps}", exact)
         self.assertNotIn("${_kova_rt_sources}", exact)
@@ -368,7 +372,7 @@ class KovaDepfileConfigurationTest(unittest.TestCase):
 
         stage1_rewrite = cmake.split("set(_keel_stage1_test_rewrite COMMAND", 1)[1].split(
             "--staged", 1)[0]
-        self.assertIn("${_keel_stage_source_membership_args}", stage1_rewrite)
+        self.assertIn("${_keel_harness_source_membership_args}", stage1_rewrite)
         stage2_rewrite = cmake.split("set(_keel_stage2_rewrite COMMAND", 1)[1].split(
             "set(_keel_stage1_test_std_override", 1)[0]
         self.assertIn("${_keel_stage_source_membership_args}", stage2_rewrite)

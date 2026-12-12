@@ -389,7 +389,7 @@ class CguCodegenTests(unittest.TestCase):
             "call void @keel_cleanup_unwind_to",
         ):
             self.assertIn(marker, llvm)
-        self.assertRegex(llvm, r"call (?:zeroext )?i1 @keel_task_is_canceled\(")
+        self.assertRegex(llvm, r"call (?:zeroext )?i1 @keel_task_is_cancelled\(")
         thunks = re.findall(r'^define void @"[^"]*\.cleanup\.[^"]+"\([^\n]*\) #(\d+)',
                             llvm, flags=re.MULTILINE)
         self.assertTrue(thunks, "expected cleanup thunks")
@@ -647,11 +647,11 @@ CTX_SLOT other "widget-fp" "widget.slot"
         self.assertGreaterEqual(stats["cgu_total"], 2, stats)
         if sys.platform == "darwin":
             symbols = self.command("nm", "-gU", library).stdout.decode()
-            self.assertNotIn("_main", symbols)
+            self.assertNotIn("_main", {line.split()[-1] for line in symbols.splitlines() if line.split()})
             self.assertNotIn("_keel_fn_", symbols)
         elif sys.platform != "win32":
             symbols = self.command("nm", "-D", "--defined-only", library).stdout.decode()
-            self.assertNotIn("main", symbols)
+            self.assertNotIn("main", {line.split()[-1] for line in symbols.splitlines() if line.split()})
             self.assertNotIn("keel_fn_", symbols)
 
     def test_default_debug_cache(self):

@@ -21,12 +21,10 @@ import shutil
 import tempfile
 import unittest
 
-from compiler_sidecar import stage_compiler
-
+from compiler_sidecar import stage_distribution_compiler
 
 ROOT = Path(__file__).resolve().parents[2]
 STAGE1 = ROOT / "compiler"
-STD = ROOT / "std"
 # The acceptance preset writes build/macos-arm64-release/kova beside the
 # runtime archives.  Honor KOVA and other preset directories when present.
 DEFAULT_COMPILER = next(
@@ -193,7 +191,6 @@ class AgentStreamTests(unittest.TestCase):
             KEEL_CACHE_DIR=str(cls.work / "cache"),
             KEEL_GLOBAL_CACHE_DIR=str(cls.work / "global-cache"),
             KEEL_FRONTEND_CACHE="0",
-            KEEL_STD_DIR=str(STD),
             TMPDIR=str(cls.work),
             TMP=str(cls.work),
             TEMP=str(cls.work),
@@ -211,7 +208,7 @@ class AgentStreamTests(unittest.TestCase):
         cls.source = sources / "main.kova"
         cls.source.write_text(PROBE, encoding="utf-8")
         cls.binary = cls.work / ("probe" + cls.compiler.suffix)
-        compiler = stage_compiler(cls.compiler, cls.work)
+        compiler = stage_distribution_compiler(cls.compiler, cls.work)
         for directory in (cls.compiler.parent, cls.compiler.parent.parent):
             response = directory / "keel_backend_libs.rsp"
             if response.is_file():

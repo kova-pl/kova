@@ -7,6 +7,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
+from migrated_l3.compiler_sidecar import stage_distribution_compiler
 from migrated_l3.test_tooling_ffi import lsp_frame, lsp_responses
 
 
@@ -396,4 +397,5 @@ if __name__ == "__main__":
     with TemporaryDirectory(prefix="kova-native-extensions-") as directory:
         work = Path(directory).resolve()
         env = stage_distribution(work)
-        {"native": native, "wasm": wasm}[sys.argv[2]](Path(sys.argv[1]).resolve(), env, work)
+        compiler = stage_distribution_compiler(Path(sys.argv[1]).resolve(), work / "distribution")
+        {"native": native, "wasm": wasm}[sys.argv[2]](compiler, env, work)

@@ -186,26 +186,30 @@ fn main() -> i64 { return 0 }
     shared = source / "shared.kova"
     shared_original = """package shared
 pub comptime fn seed() -> i64 { return 5 }
+@annotation(targets: [.fn])
+struct tracked {}
 pub struct Payload { pub number: i64 }
-@inline(.always)
+@tracked
 @no_suspend
 pub fn calculate(item: Payload) -> i64 { return item.number + 1 }
 """
-    check_declaration_annotation_layout(shared_original, "inline", "no_suspend")
+    check_declaration_annotation_layout(shared_original, "annotation", "tracked", "no_suspend")
     shared.write_text(shared_original, newline="\n")
     leaf_edit = leaf_original.replace("return 1", "return 2")
     shared_edit = """package shared
 pub comptime fn seed() -> i64 { return 9 }
+@annotation(targets: [.fn])
+struct tracked {}
 pub struct Payload { pub number: i64, pub flag: bool }
-extern "c" fn keel_coro_yield()
-@inline(.always)
+extern "C" fn keel_coro_yield()
+@tracked
 @io
 pub fn calculate(item: Payload) -> i64 {
     unsafe { keel_coro_yield() }
     return item.number + 7
 }
 """
-    check_declaration_annotation_layout(shared_edit, "inline", "io")
+    check_declaration_annotation_layout(shared_edit, "annotation", "tracked", "io")
     output = root / "worker.json"
     clean = root / "clean.json"
     request = {"entry": str(entry), "project_root": str(root), "output": str(output)}

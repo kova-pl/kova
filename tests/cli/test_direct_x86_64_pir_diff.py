@@ -319,10 +319,13 @@ int main(int argc, char **argv) {
 
 
 def tool(name):
-    configured = os.environ.get("KOVA_TEST_LLVM_BIN")
-    candidates = [Path(configured) / name] if configured else []
+    candidates = []
+    if configured := os.environ.get("KOVA_TEST_LLVM_BIN"):
+        candidates.append(Path(configured) / name)
+    if sdk := os.environ.get("LLVM_ROOT"):
+        candidates.append(Path(sdk) / "bin" / name)
     candidates.extend(Path(root) / name for root in (
-        "/opt/homebrew/opt/llvm@23/bin", "/usr/lib/llvm-23/bin",
+        "/opt/homebrew/opt/llvm@23/bin", "/opt/homebrew/opt/llvm/bin", "/usr/lib/llvm-23/bin",
     ))
     for candidate in candidates:
         executable = candidate.with_suffix(".exe") if os.name == "nt" else candidate
@@ -360,11 +363,12 @@ class DirectPirDifferential(CompilerTest):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
-        cls.objdump = tool("llvm-objdump")
-        cls.dwarfdump = tool("llvm-dwarfdump")
-        cls.llc = tool("llc")
-        if not all((cls.objdump, cls.dwarfdump, cls.llc)):
-            raise AssertionError("LLVM objdump, dwarfdump and llc are required for this differential test")
+        tools = {name: tool(name) for name in ("llvm-objdump", "llvm-dwarfdump", "clang")}
+        if missing := [name for name, executable in tools.items() if not executable]:
+            raise AssertionError("Missing LLVM tools for the differential test: " + ", ".join(missing))
+        cls.objdump = tools["llvm-objdump"]
+        cls.dwarfdump = tools["llvm-dwarfdump"]
+        cls.clang = tools["clang"]
         source = cls.directory / "driver.kova"
         source.write_text(DRIVER)
         cls.binary = cls.directory / ("driver.exe" if os.name == "nt" else "driver")
@@ -423,8 +427,8 @@ ENDFN
         self.command(reference, env=dict(self.env, KOVA_PIR_DIFF_TARGET=target))
         obj = self.directory / f"llvm-{target}.o"
         # Match the direct writer's DWARF surface (.debug_info and .debug_line).
-        self.command(self.llc, "-filetype=obj", "-O0", "--accel-tables=Disable",
-                     self.directory / "reference.ll", "-o", obj)
+        self.command(self.clang, f"--target={target}", "-x", "ir", "-c", "-O0",
+                     "-mllvm", "-accel-tables=Disable", self.directory / "reference.ll", "-o", obj)
         return obj
 
     def check_object(self, obj, target, *, subprograms=False):

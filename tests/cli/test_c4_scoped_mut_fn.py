@@ -9,6 +9,7 @@ import shutil
 import pytest
 
 from test_diag_agent_format import Compiler, ndjson
+from tests.migrated_l3.compiler_sidecar import stage_distribution_compiler
 
 
 CONFORMANCE = Path(__file__).resolve().parents[1] / "conformance"
@@ -23,16 +24,16 @@ def kova(tmp_path):
 def bundled_kova(kova, monkeypatch):
     # The bundled effect and qualified-import annotations are only available
     # to standard library sources.
-    binary = kova.directory / "bin" / kova.executable.name
-    binary.parent.mkdir()
-    shutil.copy2(kova.executable, binary)
-    for pattern in ("libkeel_llvm_bridge.*", "keel_llvm_bridge.dll"):
-        for library in kova.executable.parent.glob(pattern):
-            shutil.copy2(library, binary.parent)
     root = CONFORMANCE.parents[1]
-    monkeypatch.setenv("KEEL_INSTALLED_ROOT", str(root))
-    monkeypatch.setenv("KEEL_SOURCE_ROOT", str(root))
-    sources = kova.directory / "std"
+    distribution = kova.directory / "distribution"
+    binary = stage_distribution_compiler(kova.executable, distribution)
+    for tree in ("std", "core", "runtime"):
+        shutil.copytree(root / tree, distribution / tree)
+    monkeypatch.setenv("KEEL_INSTALLED_ROOT", str(distribution))
+    monkeypatch.setenv("KEEL_SOURCE_ROOT", str(distribution))
+    monkeypatch.setenv("KEEL_STD_DIR", str(distribution / "std"))
+    monkeypatch.setenv("KOVA_STD_DIR", str(distribution / "std"))
+    sources = distribution / "std" / "test-fixtures"
     sources.mkdir()
     return Compiler(binary, sources)
 

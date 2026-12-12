@@ -32,7 +32,7 @@ def check_archive_precedence(root, compiler, std, fixture, archives):
     shutil.copytree(std, root / "std")
     shutil.copytree(std.parent / "core", root / "core")
     source = Path(shutil.copy2(fixture, root))
-    names = ("libkeel_rt.a", "libkeel_crypto_rt.a", "libkeel_rt_compact.a")
+    names = ("libkeel_rt.a", "libkeel_crypto_rt.a", "libkeel_rt_compact.a", "libkova_rt_core.a")
     adjacent_paths = tuple(bin_dir / name for name in names)
     installed_paths = tuple(installed / name for name in names)
     override_paths = (external / "custom-runtime.a", *(external / name for name in names[1:]))

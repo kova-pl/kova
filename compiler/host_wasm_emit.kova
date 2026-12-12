@@ -471,6 +471,10 @@ fn hws_standard_package(base: HwsBaseInputs, name: String, packages: HashMap[Str
         try hws_standard_package(base, dep, packages, visiting)
         if let Some(provider) = packages.get(dep) { fingerprints.push(provider.semantic_fingerprint) }
     }
+    if name == "std.mem" && base.packages.contains("gc") {
+        package.eager_imports.push("keel_rt_gc")
+        fingerprints.push(blake3_hex(base.abi + "keel_rt_gc"))
+    }
     package.semantic_fingerprint = hws_chunk_key(base.abi, HWS_SIZE_OPT, package.sources, fingerprints)
     packages.insert(name, package)
     complete = true
@@ -593,6 +597,14 @@ fn hws_trace_relative(root: String, path: String) -> String {
     return if hws_project_source(relative) { relative } else { "" }
 }
 
+fn hws_uses_island_abi(kir: String) -> bool {
+    for prefix in ["keel_island_", "keel_foreign_borrow_", "keel_mem_island_",
+                   "keel_mem_gc_import", "keel_mem_gc_release_imports", "kova_external_buffer_"] {
+        if contains(kir, "\nEXT " + prefix) { return true }
+    }
+    return false
+}
+
 fn hws_snapshot_packages(request: HwsBuildRequest, base: HwsBaseInputs, trace: HwsTraceSymbols,
     packages: HashMap[String, HwsPackage], owners: HashMap[String, String]) -> Result[String, String] {
     let bad = "cannot resolve Stage-1 WASM package graph"
@@ -659,6 +671,9 @@ fn hws_snapshot_packages(request: HwsBuildRequest, base: HwsBaseInputs, trace: H
     defer packs.destroy()
     if base.packages.contains("debug") && request.wasm_debug { hpb_unique(packs, "keel_rt_debug") }
     if base.packages.contains("task") && packages.contains("std.task") { hpb_unique(packs, "keel_rt_task") }
+    if base.packages.contains("gc") && (packages.contains("std.mem") || hws_uses_island_abi(request.kir)) {
+        hpb_unique(packs, "keel_rt_gc")
+    }
     if hws_get(snapshot, "references") != "" {
         let refs = try hws_items(hws_get(snapshot, "references"))
         defer refs.destroy()
@@ -1017,6 +1032,7 @@ pub fn hws_pack_base(target: String, output: String, base_url: String, include: 
         }
     }
     if packages.len() != 0 { try hws_standard_package(base, HWS_STD_CORE, packages, visiting) }
+    if packages.contains("std.mem") && base.packages.contains("gc") { hpb_unique(runtime, "keel_rt_gc") }
     for name in runtime { packages.insert(name, hws_runtime_package(base, name)) }
     let inputs = Vec[HwsPackage].new()
     let overlays = Vec[HostProjectOverlay].new()

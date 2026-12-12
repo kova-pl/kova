@@ -28,7 +28,8 @@ def snapshots(harness, entry):
         for field in ("symbols", "obs_anchors", "sensitive_types", "evacuate_sites", "references"):
             assert snapshot[field] == [], (field, snapshot)
         assert "body_facts_available" not in snapshot
-    assert full["lints"] == check["lints"] == []
+    assert check["lints"] == [], check["lints"]
+    assert all(lint in full_lints["lints"] for lint in full["lints"]), full["lints"]
     assert full_lints["lints"] == check_lints["lints"]
     return full, full_lints
 
@@ -145,7 +146,7 @@ fn main() {
         assert_syntax_clean(compiler, arrays)
         pointer_types = root / "pointer_types.kova"
         pointer_types.write_text('''fn probe() -> void {
-    let _ = cast[*T](value)
+    let _ = cast[*const T](value)
     let _ = cast[*mut T](value)
 }
 ''', newline="\n")

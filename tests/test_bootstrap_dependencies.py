@@ -12,6 +12,8 @@ import sys
 import tempfile
 import time
 
+from migrated_l3.compiler_sidecar import stage_distribution_compiler
+
 
 BOOTSTRAP_MESSAGE = "Bootstrapping the self-hosted kova"
 COLD_BOOTSTRAP_MESSAGE = "Bootstrapping self-hosted kova from the Stage-1 seed"
@@ -33,7 +35,7 @@ def run(command: list[str], *, expect_failure: bool = False) -> str:
 
 def copy_source_tree(source: Path, clone: Path, *, fast: bool) -> None:
     # The prebuilt backend configuration only needs the Stage-1 project inputs.
-    fast_roots = {"CMakeLists.txt", "cmake", "compiler", "contracts", "core", "runtime", "scripts", "std", "x"}
+    fast_roots = {"CMakeLists.txt", "bootstrap", "cmake", "compiler", "contracts", "core", "runtime", "scripts", "std", "x"}
 
     def ignored(directory: str, names: list[str]) -> set[str]:
         excluded = {".git", ".cache", "__pycache__"}
@@ -82,7 +84,8 @@ if sys.argv[1:4] != ["build", {STAGE1_ENTRY!r}, "-o"] or len(sys.argv) < 5:
     sys.exit(f"unexpected bootstrap arguments: {{sys.argv[1:]!r}}")
 
 source = Path.cwd()
-env = {{**os.environ, "KEEL_INSTALLED_ROOT": str(source), "KEEL_STD_DIR": str(source / "std")}}
+env = {{**os.environ, "KEEL_INSTALLED_ROOT": str(source),
+       "KEEL_STD_DIR": str(source / "std"), "KOVA_STD_DIR": str(source / "std")}}
 # Exercise the materialized KIR path used by bootstrap builds. The check
 # still resolves the full Stage-1 import graph and verifies the emitted KIR.
 kir = Path(__file__).with_suffix(".kir")
@@ -161,15 +164,8 @@ def main() -> None:
         workspace = Path(temporary)
         clone = workspace / "source"
         timed("copy", lambda: copy_source_tree(source, clone, fast=fast))
-        if fast and (compiler.parent.parent / "std").is_dir():
-            from migrated_l3.compiler_sidecar import stage_shared_bridge
-
-            # An installed stdlib takes precedence over the input's source tree.
-            bin_dir = workspace / "bin"
-            bin_dir.mkdir()
-            relocated = Path(shutil.copy2(compiler, bin_dir))
-            stage_shared_bridge(compiler, relocated)
-            compiler = relocated
+        if fast:
+            compiler = stage_distribution_compiler(compiler, clone)
         build = workspace / "build"
         configure = [args.cmake, "-S", str(clone), "-B", str(build), "-G", args.generator]
         cache_values = {

@@ -215,7 +215,7 @@ async function verifyNativeMath(work, compiler, targets, objdump, stage1) {
     const expression = stage1 && ["sqrt", "floor", "ceil", "round"].includes(fn)
       ? `x.${fn}()` : `unsafe { ${fn}(${params.join(", ")}) }`
     return [
-      `@export(symbol: "${symbol}")\nfn ${symbol}(${signature}) -> f64 {`,
+      `@export("${symbol}")\nfn ${symbol}(${signature}) -> f64 {`,
       `    return ${expression}`,
       "}",
     ]
@@ -268,19 +268,19 @@ ${stage1 ? 'extern "C" fn sqrt(value: f64) -> f64' : ""}
 extern "${stage1 ? "C" : "c"}" fn sqrtf(value: f32) -> f32
 extern "${stage1 ? "C" : "c"}" fn linked_math_calls() -> i32
 
-@export(symbol: "linked_sqrtf")
+@export("linked_sqrtf")
 fn linked_sqrtf(value: f32) -> f32 {
     return unsafe { sqrtf(value) }
 }
-@export(symbol: "linked_calls")
+@export("linked_calls")
 fn linked_calls() -> i32 {
     return unsafe { linked_math_calls() }
 }
-@export(symbol: "native_sqrt")
+@export("native_sqrt")
 fn native_sqrt(value: f64) -> f64 {
     return ${stage1 ? "value.sqrt()" : "unsafe { sqrt(value) }"}
 }
-${stage1 ? `@export(symbol: "linked_sqrt")
+${stage1 ? `@export("linked_sqrt")
 fn linked_sqrt(value: f64) -> f64 {
     return unsafe { sqrt(value) }
 }
@@ -449,7 +449,7 @@ import std.time.{Duration, DateTime}
 
 fn decimal_formats_as(value: Decimal, expected: String) -> bool {
     let text = value.to_str()
-    if text.len != expected.len { return false }
+    if text.len != expected.len() { return false }
     for index in 0..text.len {
         if text.bytes[index] != expected[index] { return false }
     }

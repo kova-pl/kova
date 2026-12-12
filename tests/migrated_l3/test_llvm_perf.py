@@ -112,20 +112,20 @@ enum Choice { Hit(i32), Miss }
 
 fn slice_length(values: []u8) -> i64 { return values.len() }
 
-@export(symbol: "answer")
+@export("answer")
 fn answer() -> i32 {
     let value = Defaults {}
     let choice = Choice.Hit(value.value + 25)
     return match choice { Choice.Hit(n) => n, Choice.Miss => 0 }
 }
 
-@export(symbol: "length")
+@export("length")
 fn length() -> i64 {
     let bytes: []u8 = []
     return slice_length(bytes)
 }
 
-@export(symbol: "word")
+@export("word")
 fn word(x: usize) -> usize { return x }
 """
 
@@ -153,28 +153,28 @@ fn main() -> i64 {
         v = recv(a) => { v catch { -1 } },
         v = recv(b) => { v catch { -2 } },
         send(b, 33) => 3,
-        tick(0) => 4,
+        tick_ns(0) => 4,
         canceled => 5,
     }
     assert_eq(first, 11)
 
     let sent = select {
         send(b, 44) => 1,
-        tick(0) => 2,
+        tick_ns(0) => 2,
     }
     assert_eq(sent, 1)
     assert_eq(b.recv() catch { -1 }, 44)
 
     let ticked = select {
         v = recv(a) => { v catch { -1 } },
-        tick(0) => 2,
+        tick_ns(0) => 2,
     }
     assert_eq(ticked, 2)
 
     a.close()
     let closed = select {
         v = recv(a) => { match v { Err(SyncErr.Closed) => 1, _ => 0 } },
-        tick(0) => 2,
+        tick_ns(0) => 2,
     }
     assert_eq(closed, 1)
     return 0
@@ -200,7 +200,6 @@ CONTEXT = r"""
 fn step(acc: i64, value: i64, i: i64) -> i64 {
     return acc.wrapping_add(value) ^ i
 }
-@inline(never)
 @no_suspend
 fn contextual(limit: i64, seed: i64) -> i64 {
     let mut acc = seed
@@ -210,7 +209,6 @@ fn contextual(limit: i64, seed: i64) -> i64 {
     }
     return acc
 }
-@inline(never)
 @no_suspend
 fn trap_first(limit: i64, shift: i64) -> i64 {
     let mut acc = 1
@@ -287,25 +285,21 @@ fn main() -> i64 {
 
 RESULT_RETURNS = r"""enum Fault { Missing, Denied, }
 
-@inline(.never)
 fn result_leaf(code: i64) -> Result[i64, Fault] {
     if code == 1 { return Err(Fault.Missing) }
     if code == 2 { return Err(Fault.Denied) }
     return Ok(code)
 }
 
-@inline(.never)
 fn result_forward(code: i64) -> Result[i64, Fault] {
     defer println("leave forward")
     return Ok(try result_leaf(code))
 }
 
-@inline(.never)
 fn result_callback(code: i64) -> Result[i64, Fault] {
     return result_forward(code)
 }
 
-@inline(.never)
 fn result_from_callback(code: i64, callback: fn(i64) -> Result[i64, Fault]) -> Result[i64, Fault] {
     return callback(code)
 }
@@ -603,9 +597,8 @@ def check_compact_result_returns(compiler, work):
     if arch in {"aarch64", "arm64"} or (arch == "x86_64" and sys.platform != "win32"):
         assert "define { i64, i64 } @keel_fn_result_leaf(" in ir, ir
         assert "define { i64, i64 } @keel_fn_result_forward(" in ir, ir
-        # Stage-1 takes the address of the closure entry point. Inspect the
-        # signature of the function supplied to the indirect call.
-        assert re.search(r"ptr @keel_fn_result_callback(?:\.closure)?\b", ir), ir
+        # The optimized caller can resolve the function pointer statically.
+        # The callback entry must still use the indirect-call result ABI.
         assert re.search(
             r"^define (?:internal )?\{ i1, i64, %enum\.Fault \} @keel_fn_result_callback(?:\.closure)?\(",
             ir, re.MULTILINE,

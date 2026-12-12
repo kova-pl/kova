@@ -10,6 +10,8 @@ import sys
 import tempfile
 import unittest
 
+from migrated_l3.compiler_sidecar import stage_distribution_compiler
+
 
 ROOT = Path(__file__).resolve().parents[1]
 EXE = ".exe" if os.name == "nt" else ""
@@ -71,14 +73,14 @@ class BmetaCguEarlyCutoffTest(unittest.TestCase):
 
     def use_bundled_sources(self):
         # @inline is internal to the compiler distribution.
-        self.compiler = self.checkout / "bin" / COMPILER.name
-        self.compiler.parent.mkdir()
-        shutil.copy2(COMPILER, self.compiler)
-        for pattern in ("libkeel_llvm_bridge.*", "keel_llvm_bridge.dll"):
-            for library in COMPILER.parent.glob(pattern):
-                shutil.copy2(library, self.compiler.parent)
-        self.env["KEEL_INSTALLED_ROOT"] = str(ROOT)
-        self.checkout = self.checkout / "std" / "fixture"
+        distribution = self.checkout
+        self.compiler = stage_distribution_compiler(COMPILER, distribution)
+        for tree in ("std", "core", "runtime"):
+            shutil.copytree(ROOT / tree, distribution / tree)
+        std = distribution / "std"
+        self.env.update(KEEL_INSTALLED_ROOT=str(distribution), KEEL_SOURCE_ROOT=str(distribution),
+                        KEEL_STD_DIR=str(std), KOVA_STD_DIR=str(std))
+        self.checkout = std / "fixture"
         self.write("mod.kova", 'Mod { name: "cutoff", paths: ["src"] }\n')
 
     def traces(self, result, layer):
