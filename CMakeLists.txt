@@ -2182,7 +2182,8 @@ keel_source_path(_kova_rt_island_exports "${CMAKE_CURRENT_SOURCE_DIR}/runtime/me
 keel_source_path(_kova_rt_wasm_arena "${CMAKE_CURRENT_SOURCE_DIR}/runtime/mem/arena_wasm")
 list(APPEND _kova_rt_subsystem_roots "${_kova_rt_island_exports}")
 keel_source_path(_kova_rt_arena_cache "${CMAKE_CURRENT_SOURCE_DIR}/runtime/mem/arena_cache")
-list(APPEND _kova_rt_subsystem_roots "${_kova_rt_arena_cache}")
+keel_source_path(_kova_rt_arena_island "${CMAKE_CURRENT_SOURCE_DIR}/runtime/mem/arena_island")
+list(APPEND _kova_rt_subsystem_roots "${_kova_rt_arena_cache}" "${_kova_rt_arena_island}")
 # Exact depfiles name only the current import closure. Put a deterministic
 # source-membership hash in each edge's command line so additions and removals
 # invalidate it without relying on filesystem timestamp resolution.

@@ -1,0 +1,204 @@
+// Native island operations on arena leases and their chunk chains.
+package rt.mem.arena_island
+
+// Match the native structures in rt_mem.h and rt_mem_internal.h. The lease
+// state and chunk binding are atomic and are accessed through admission.
+@repr(.c)
+struct Arena {
+    chunk: usize,
+    manager_id: u64,
+    generation: u64,
+    budget: i64,
+}
+
+@repr(.c)
+struct Chain {
+    first: usize,
+    last: usize,
+    count: usize,
+}
+
+@repr(.c)
+struct Stats {
+    used: i64,
+    objects: i64,
+    borrows: i32,
+}
+
+@repr(.c)
+struct LeasePrefix {
+    available: Chain,
+    oversized: Chain,
+    stats: Stats,
+    state: i32,
+}
+
+@repr(.c)
+struct ManagerPrefix {
+    public: Arena,
+    lease: LeasePrefix,
+}
+
+@repr(.c)
+struct ChunkIndex {
+    base: usize,
+    logical_end: u32,
+    bump_limit: u32,
+    pool: usize,
+    state: u32,
+    kind: u32,
+    hash_next: usize,
+    hash_link: usize,
+    pool_next: usize,
+    pool_link: usize,
+}
+
+@repr(.c)
+struct ChunkLinks {
+    next: usize,
+    prev: usize,
+    binding: u32,
+}
+
+@repr(.c)
+struct HeaderPrefix {
+    manager_id: u64,
+    generation: u64,
+    used: i64,
+    objects: i64,
+    borrows: i32,
+    destroyed: bool,
+    first_offset: u16,
+}
+
+extern "C" fn keel_mem_lock_chunks()
+extern "C" fn keel_mem_unlock_chunks()
+extern "C" fn keel_mem_find_chunk(base: usize) -> usize
+extern "C" fn keel_mem_admit_legacy_ref(entry: usize, payload: usize, generation: u64,
+                                       check_generation: bool, ending: bool) -> i32
+extern "C" fn keel_mem_admit_arena(lease: usize) -> i32
+extern "C" fn keel_mem_publish_arena(lease: usize, state: i32)
+extern "C" fn keel_mem_leave_arena(lease: usize, state: i32)
+extern "C" fn keel_mem_release_arena_lease(lease: usize)
+extern "C" fn keel_alloc_track_domain_transfer(address: usize, category: u32)
+
+const CHUNK_BYTES: usize = 65536
+const PRIVATE_BUSY: i32 = 1
+const SHARED_BUSY: i32 = 3
+const RETIRED_SHARED: i32 = 5
+const FROZEN: u32 = 1
+const TRACK_CHUNK: u32 = 1
+
+fn read[T](address: usize) -> T {
+    return unsafe { ptr_load[T](builtin.lossy_to[i64](address), 0) }
+}
+
+fn write[T](address: usize, value: T) {
+    unsafe { ptr_store[T](builtin.lossy_to[i64](address), 0, value) }
+}
+
+fn lease(manager: usize) -> usize { return manager + sizeof[Arena]() as usize }
+fn refs(manager: usize) -> usize { return manager + sizeof[ManagerPrefix]() as usize }
+fn current(manager: usize) -> usize { return refs(manager) + sizeof[usize]() as usize }
+fn flags(manager: usize) -> usize { return current(manager) + sizeof[usize]() as usize + sizeof[u64]() as usize }
+fn next(entry: usize) -> usize { return entry + sizeof[ChunkIndex]() as usize }
+fn prev(entry: usize) -> usize { return next(entry) + sizeof[usize]() as usize }
+fn owner(entry: usize) -> usize { return next(entry) + sizeof[ChunkLinks]() as usize }
+
+@export("keel_mem_arena_owns")
+fn owns(manager: usize, address: usize) -> bool {
+    unsafe { keel_mem_lock_chunks() }
+    defer { unsafe { keel_mem_unlock_chunks() } }
+    let entry = unsafe { keel_mem_find_chunk(address & ~(CHUNK_BYTES - 1)) }
+    let state = unsafe { keel_mem_admit_legacy_ref(entry, address, 0, false, false) }
+    let own_lease = lease(manager)
+    if state >= 0 {
+        let entry_lease = read[usize](owner(entry))
+        unsafe { keel_mem_leave_arena(entry_lease, state) }
+        if entry_lease == own_lease { return true }
+    }
+
+    // A highly aligned allocation can begin past its first indexed page.
+    let arena_state = unsafe { keel_mem_admit_arena(own_lease) }
+    defer { unsafe { keel_mem_leave_arena(own_lease, arena_state) } }
+    if arena_state != PRIVATE_BUSY && arena_state != SHARED_BUSY { return false }
+    let mut large = read[Chain](own_lease + sizeof[Chain]() as usize).first
+    while large != 0 {
+        let base = read[usize](large)
+        let header = read[HeaderPrefix](base)
+        if address >= base + header.first_offset as usize && address - base < header.used as usize {
+            return true
+        }
+        large = read[usize](next(large))
+    }
+    return false
+}
+
+@export("keel_mem_arena_set_frozen")
+fn set_frozen(manager: usize, frozen: bool) {
+    let address = lease(manager)
+    let state = unsafe { keel_mem_admit_arena(address) }
+    write[u32](flags(manager), if frozen { FROZEN } else { 0 })
+    unsafe { keel_mem_leave_arena(address, state) }
+}
+
+fn move_chain(parent: usize, child: usize, target: usize, source: usize) {
+    let child_chain = read[Chain](source)
+    if child_chain.first == 0 { return }
+
+    let mut src_refs = read[usize](refs(child))
+    let id = read[Arena](parent).manager_id
+    let mut entry = child_chain.first
+    while entry != 0 {
+        let base = read[usize](entry)
+        write[u64](base, id)
+        write[usize](base + sizeof[HeaderPrefix]() as usize, flags(parent))
+        write[usize](owner(entry), lease(parent))
+        unsafe { keel_alloc_track_domain_transfer(base, TRACK_CHUNK) }
+        // Keep the allocation's original lease alive for existing tokens.
+        let origin = owner(entry) + sizeof[usize]() as usize
+        if read[usize](origin) == 0 {
+            write[usize](origin, lease(child))
+            src_refs += 1
+        }
+        entry = read[usize](next(entry))
+    }
+    write[usize](refs(parent), read[usize](refs(parent)) + child_chain.count)
+    write[usize](refs(child), src_refs - child_chain.count)
+
+    let mut dst = read[Chain](target)
+    write[usize](prev(child_chain.first), dst.last)
+    if dst.last == 0 { dst.first = child_chain.first }
+    else { write[usize](next(dst.last), child_chain.first) }
+    dst.last = child_chain.last
+    dst.count += child_chain.count
+    write[Chain](target, dst)
+    write[Chain](source, Chain { first: 0, last: 0, count: 0 })
+}
+
+@export("keel_mem_arena_adopt")
+fn adopt(parent: usize, child: usize) {
+    unsafe { keel_mem_lock_chunks() }
+    defer { unsafe { keel_mem_unlock_chunks() } }
+    let dst = lease(parent)
+    let src = lease(child)
+    let dst_state = unsafe { keel_mem_admit_arena(dst) }
+    let _ = unsafe { keel_mem_admit_arena(src) }
+    move_chain(parent, child, dst, src)
+    move_chain(parent, child, dst + sizeof[Chain]() as usize, src + sizeof[Chain]() as usize)
+
+    let stats_offset = 2 * sizeof[Chain]() as usize
+    let mut dst_stats = read[Stats](dst + stats_offset)
+    let src_stats = read[Stats](src + stats_offset)
+    dst_stats.used += src_stats.used
+    dst_stats.objects += src_stats.objects
+    write[Stats](dst + stats_offset, dst_stats)
+    write[usize](current(parent), read[usize](current(child)))
+    write[usize](child, 0)
+    write[usize](current(child), 0)
+    unsafe {
+        keel_mem_publish_arena(src, RETIRED_SHARED)
+        keel_mem_release_arena_lease(src)
+        keel_mem_leave_arena(dst, dst_state)
+    }
+}

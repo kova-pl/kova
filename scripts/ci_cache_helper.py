@@ -788,6 +788,7 @@ def stage1_keys(
             "runtime/mem/c_abi_exports.kova",
             "runtime/mem/island.kova",
             "runtime/mem/arena_cache.kova",
+            "runtime/mem/arena_island.kova",
         )
         closure = {
             "compiler": tree_hash(root, ("compiler",), (), excluded_directories=("compiler/tests",)),

@@ -525,7 +525,8 @@ static void chain_remove(chunk_chain_t* chain, chunk_record_t* entry) {
     --chain->count;
 }
 
-void keel_mem_chain_splice(chunk_chain_t* dst, chunk_chain_t* src) {
+#if defined(__wasm__)
+static void chain_splice(chunk_chain_t* dst, chunk_chain_t* src) {
     if (!src->first) return;
     src->first->arena_prev = dst->last;
     if (dst->last) dst->last->arena_next = src->first;
@@ -534,6 +535,7 @@ void keel_mem_chain_splice(chunk_chain_t* dst, chunk_chain_t* src) {
     dst->count += src->count;
     *src = (chunk_chain_t){0};
 }
+#endif
 
 void keel_mem_release_arena_lease(arena_lease_t* lease) {
     if (--lease->refs == 0) free((char*)lease - offsetof(arena_mgr_t, lease));
@@ -1638,6 +1640,10 @@ unsigned keel_mem_pool_take_cached_count(arena_cache_t* cache) {
 /* The Kova compatibility APIs mirror these native C layouts. */
 _Static_assert(sizeof(keel_chunk_pool_t) == 1096 && sizeof(chunk_record_t) == 112 &&
                sizeof(keel_chunk_hdr_t) == 48 && sizeof(arena_cache_t) == 168, "native chunk metadata ABI");
+_Static_assert(offsetof(arena_mgr_t, lease) == 32 && offsetof(arena_lease_t, refs) == 80 &&
+               offsetof(arena_lease_t, stats) == 48 && offsetof(arena_mgr_t, island_flags) == 136 &&
+               offsetof(chunk_record_t, arena_next) == 64 && offsetof(chunk_record_t, arena) == 88 &&
+               offsetof(keel_chunk_hdr_t, island_flags) == 40, "native island arena ABI");
 
 /* Native Kova reads only the chunk fields protected by the chunk gate and,
  * for borrow metadata, the arena binding admitted by this function. */
@@ -1663,6 +1669,7 @@ void keel_mem_adjust_legacy_borrows(chunk_record_t* entry, int delta, enum arena
 void keel_mem_mark_chunk_frozen(chunk_record_t* entry) { entry->state = CHUNK_FROZEN; }
 #endif
 
+#if defined(__wasm__)
 KEEL_WASM_ABI bool keel_mem_arena_owns(const keel_chunk_mgr_t* mgr, const void* ptr) {
     arena_mgr_t* arena = (arena_mgr_t*)mgr;
     keel_mem_lock_chunks();
@@ -1705,7 +1712,7 @@ static void island_move_chunks(arena_mgr_t* parent, arena_mgr_t* child,
     }
     parent->lease.refs += source->count;
     child->lease.refs -= source->count;
-    keel_mem_chain_splice(target, source);
+    chain_splice(target, source);
 }
 
 KEEL_WASM_ABI void keel_mem_arena_adopt(keel_chunk_mgr_t* dst, keel_chunk_mgr_t* src) {
@@ -1726,6 +1733,7 @@ KEEL_WASM_ABI void keel_mem_arena_adopt(keel_chunk_mgr_t* dst, keel_chunk_mgr_t*
     keel_mem_leave_arena(&dst_arena->lease, dst_state);
     keel_mem_unlock_chunks();
 }
+#endif
 #endif
 
 /* The Wasm micro pack omits native tracking and performance instrumentation. */

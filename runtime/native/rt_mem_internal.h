@@ -170,7 +170,6 @@ void keel_mem_release_chunk(chunk_record_t* entry, bool advise_reclaim);
 void keel_mem_detach_chunk(chunk_record_t* entry);
 void keel_mem_delete_chunk(chunk_record_t* entry);
 void keel_mem_delete_first_chunk(chunk_chain_t* chain);
-void keel_mem_chain_splice(chunk_chain_t* dst, chunk_chain_t* src);
 void keel_mem_release_arena_lease(arena_lease_t* lease);
 keel_chunk_mgr_t* keel_mem_create_chunk_mgr(int64_t budget_bytes, bool modal);
 bool keel_mem_is_arena_chunk(const chunk_record_t* entry);
