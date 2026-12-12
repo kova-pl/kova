@@ -5,7 +5,8 @@
 #include "keel/runtime/rt_conc.h"
 #include "keel/runtime/rt_types.h"
 #include "rt_causal_internal.h"
-#include "rt_sched_sync_internal.h"
+#include "rt_sched_park.h"
+#include "rt_sched_home.h"
 #include "rt_task_local_internal.h"
 #include "rt_stackless_internal.h"
 #include "carrier_heartbeat.h"
@@ -17,6 +18,7 @@
 
 #include <errno.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -32,6 +34,8 @@
 #endif
 
 #if defined(__linux__)
+#include <linux/futex.h>
+#include <sys/syscall.h>
 #define KEEL_FLIGHT_TASK_CAUSAL
 #include "flight_recorder.inc"
 #undef KEEL_FLIGHT_TASK_CAUSAL
@@ -256,15 +260,58 @@ bool keel_os_worker_start(keel_os_thread_t* thread, keel_os_thread_fn_t fn, void
     return thread_start(thread, fn, arg, WORKER_STACK_BYTES);
 }
 
+void keel_coro_yield(void) { keel_carrier_yield(); }
+
+#if defined(__APPLE__)
+extern int __ulock_wait(uint32_t op, const void* addr, uint64_t value, uint32_t timeout_us);
+extern int __ulock_wake(uint32_t op, void* addr, uint64_t value);
+enum { UL_COMPARE_AND_WAIT = 1, ULF_WAKE_ALL = 0x100 };
+#endif
+
+void kova_sched_os_wait(const void* word, uint32_t current, uint64_t deadline_ns) {
+    uint64_t remaining = 0;
+    if (deadline_ns) {
+        uint64_t now = keel_monotonic_now_ns();
+        if (now >= deadline_ns) return;
+        remaining = deadline_ns - now;
+    }
+#if defined(_WIN32)
+    uint64_t ms = remaining / NS_PER_MS + (remaining % NS_PER_MS != 0);
+    DWORD timeout = !deadline_ns ? INFINITE : ms < INFINITE ? (DWORD)ms : INFINITE - 1;
+    (void)WaitOnAddress((volatile void*)word, &current, sizeof(current), timeout);
+#elif defined(__APPLE__)
+    uint64_t us = remaining / 1000 + (remaining % 1000 != 0);
+    (void)__ulock_wait(UL_COMPARE_AND_WAIT, word, current, us > UINT32_MAX ? UINT32_MAX : (uint32_t)us);
+#elif defined(__linux__)
+    struct timespec time = {(time_t)(remaining / NS_PER_SEC), (long)(remaining % NS_PER_SEC)};
+    (void)syscall(SYS_futex, word, FUTEX_WAIT_PRIVATE, current, deadline_ns ? &time : NULL, NULL, 0);
+#else
+    (void)word;
+    (void)current;
+    sched_yield();
+#endif
+}
+
+void kova_sched_os_wake(void* word, uint32_t count) {
+#if defined(_WIN32)
+    if (count == 1) WakeByAddressSingle(word);
+    else WakeByAddressAll(word);
+#elif defined(__APPLE__)
+    (void)__ulock_wake(UL_COMPARE_AND_WAIT | (count == 1 ? 0 : ULF_WAKE_ALL), word, 0);
+#elif defined(__linux__)
+    (void)syscall(SYS_futex, word, FUTEX_WAKE_PRIVATE, count > INT_MAX ? INT_MAX : (int)count, NULL, NULL, 0);
+#else
+    (void)word;
+    (void)count;
+#endif
+}
+
 struct keel_wake_target {
+    /* Protected by the owning scheduler's gate while queued. */
+    keel_timer_node_t timer;
     _Atomic size_t refs;
     keel_exec_rec_t* carrier;
     uint64_t episode_id;
-    /* Protected by the owning scheduler's timer lock while queued. */
-    keel_deadline_queue_t* timer_queue;
-    keel_wake_target_t* timer_prev;
-    keel_wake_target_t* timer_next;
-    uint64_t deadline_ns;
     bool heap_allocated;
     _Atomic bool available;
 };
@@ -308,10 +355,7 @@ struct keel_exec_rec {
     bool home_is_worker;
     int32_t freeze_pin_depth;
     void* home;
-    keel_stack_t* frozen_stack;
-    void* frozen_base;
-    void* frozen_buf;
-    size_t frozen_bytes;
+    kova_frozen_stack_t frozen_image;
     /* Engine-resident wait state for coroutines. External wakers may hold
      * these addresses while the coroutine's own stack is not mapped to it. */
     keel_wait_op_t inline_wait_op;
@@ -700,45 +744,22 @@ void keel_waker_wake(keel_carrier_waker_t waker) {
 }
 
 void keel_deadline_insert(keel_deadline_queue_t* queue, keel_wake_target_t* target, uint64_t deadline_ns) {
-    keel_wake_target_t** link = &queue->head;
-    keel_wake_target_t* prev = NULL;
-    while (*link && (*link)->deadline_ns <= deadline_ns) {
-        prev = *link;
-        link = &prev->timer_next;
-    }
     target_retain(target);
-    target->deadline_ns = deadline_ns;
-    target->timer_queue = queue;
-    target->timer_prev = prev;
-    target->timer_next = *link;
-    if (*link) (*link)->timer_prev = target;
-    *link = target;
-}
-
-static void deadline_unlink(keel_deadline_queue_t* queue, keel_wake_target_t* target) {
-    if (target->timer_prev) target->timer_prev->timer_next = target->timer_next;
-    else queue->head = target->timer_next;
-    if (target->timer_next) target->timer_next->timer_prev = target->timer_prev;
-    target->timer_prev = target->timer_next = NULL;
-    target->timer_queue = NULL;
+    kova_timer_insert(queue, &target->timer, deadline_ns);
 }
 
 bool keel_deadline_remove(keel_deadline_queue_t* queue, keel_wake_target_t* target) {
-    if (target->timer_queue != queue) return false;
-    deadline_unlink(queue, target);
+    if (!kova_timer_remove(queue, &target->timer)) return false;
     target_release(target);
     return true;
 }
 
-uint64_t keel_deadline_next(const keel_deadline_queue_t* queue) {
-    return queue->head ? queue->head->deadline_ns : 0;
+uint64_t keel_deadline_next(keel_deadline_queue_t* queue) {
+    return kova_timer_next(queue);
 }
 
 keel_wake_target_t* keel_deadline_pop(keel_deadline_queue_t* queue, uint64_t now_ns) {
-    keel_wake_target_t* target = queue->head;
-    if (!target || target->deadline_ns > now_ns) return NULL;
-    deadline_unlink(queue, target);
-    return target;
+    return (keel_wake_target_t*)kova_timer_pop(queue, now_ns);
 }
 
 void keel_deadline_deliver(keel_wake_target_t* target) {
@@ -767,10 +788,7 @@ static keel_carrier_waker_t carrier_arm(keel_exec_rec_t* rec) {
         atomic_init(&target->available, false);
     }
     atomic_init(&target->refs, 2); /* Waiter and armed carrier. */
-    target->timer_queue = NULL;
-    target->timer_prev = NULL;
-    target->timer_next = NULL;
-    target->deadline_ns = 0;
+    target->timer = (keel_timer_node_t){0};
     keel_exec_retain(rec);
     target->carrier = rec;
     target->episode_id = ++rec->episode_id;
@@ -937,6 +955,15 @@ keel_context_frame_t** keel_current_frame_slot(void) {
 
 keel_context_frame_t* keel_current_frame(void) { return *keel_current_frame_slot(); }
 
+int64_t kova_sched_select_cancel_deadline(const keel_cancel_state_t* cancel) {
+    return cancel ? cancel->deadline_ns : 0;
+}
+
+uint64_t kova_sched_select_seed(void) {
+    const keel_domain_t* domain = keel_current_frame()->domain;
+    return keel_test_seed_from_environment(domain ? domain->rng_seed : 0);
+}
+
 keel_carrier_waker_t keel_coro_arm_waker(void) {
     keel_current_carrier_t current = keel_current_carrier();
     return current.hooks->arm(current.carrier);
@@ -994,97 +1021,25 @@ uint64_t keel_wait_next_token(void) {
     return token;
 }
 
-bool keel_wait_op_init(keel_wait_op_t* op) {
-    keel_wait_op_reset(op);
-    op->waker = keel_coro_arm_waker();
-    if (op->waker.target) return true;
-    keel_wait_gate_destroy(&op->gate);
-    return false;
+_Static_assert(offsetof(keel_wait_op_t, gate) == 0 &&
+               offsetof(keel_wait_op_t, core) == 8 &&
+               offsetof(keel_wait_op_t, token) == 48 &&
+               offsetof(keel_wait_op_t, completed_outcome) == 56 &&
+               offsetof(keel_wait_op_t, winning_arm) == 64 &&
+               offsetof(keel_wait_op_t, result) == 72 &&
+               offsetof(keel_wait_op_t, waker) == 80 &&
+               offsetof(keel_wait_op_t, user) == 96, "Kova carrier wait operation layout");
+
+void kova_wait_op_lock(keel_wait_op_t* op) { keel_wait_gate_lock(&op->gate); }
+void kova_wait_op_unlock(keel_wait_op_t* op) { keel_wait_gate_unlock(&op->gate); }
+
+void kova_wait_op_trap(bool initializing) {
+    keel_rt_fatal_trap(initializing ? "failed to initialize a wait operation"
+                                   : "invalid carrier wait identity");
 }
 
-void keel_wait_op_destroy(keel_wait_op_t* op) {
-    keel_coro_disarm_waker(op->waker);
-    keel_waker_release(op->waker);
-    keel_wait_gate_destroy(&op->gate);
-}
-
-bool keel_sched_obs_begin_resource_wait(uint16_t wait_kind, const void* resource);
-void keel_sched_obs_end_resource_wait(void);
-
-bool keel_wait_op_begin_park(keel_wait_op_t* op) {
-    if (keel_wait_core_park(&op->core, 0, op->token, 0) != KEEL_WAIT_CORE_PARKED) return false;
-    keel_wait_obs_emit(KEEL_WAIT_OBS_PARK, (keel_wait_identity_t){.wait_token = op->token});
-    return true;
-}
-
-/* Read under the carrier gate or after retirement publishes the result. */
-keel_wait_outcome_t keel_wait_op_outcome(keel_wait_op_t* op) {
-    switch (keel_wait_core_state(&op->core, 0, op->token, 0)) {
-    case KEEL_WAIT_CORE_IDLE:
-    case KEEL_WAIT_CORE_PARKED: return KEEL_WAIT_PENDING;
-    case KEEL_WAIT_CORE_COMPLETED: return op->completed_outcome;
-    case KEEL_WAIT_CORE_TIMED_OUT: return KEEL_WAIT_TIMED_OUT;
-    case KEEL_WAIT_CORE_CANCELED: return KEEL_WAIT_CANCELED;
-    default: keel_rt_fatal_trap("invalid carrier wait identity");
-    }
-    return KEEL_WAIT_CLOSED;
-}
-
-keel_wait_outcome_t keel_wait_op_park_resource(keel_wait_op_t* op, uint64_t deadline_ns,
-                                                 bool interruptible, uint16_t kind,
-                                                 const void* resource) {
-    bool parking = keel_wait_op_begin_park(op);
-    bool observed = parking && kind && keel_sched_obs_begin_resource_wait(kind, resource);
-    keel_exec_rec_t* task = parking && interruptible ? keel_task_interruptible_exec() : NULL;
-    bool notified = parking && (interruptible
-        ? keel_coro_park_interruptible(op->waker, deadline_ns)
-        : keel_coro_park_with_waker(op->waker, deadline_ns));
-    /* A wake can arrive before the carrier switches out. It still resolves
-     * the arm, even when the scheduler's READY callback never runs. */
-    if (observed) keel_sched_obs_end_resource_wait();
-
-    keel_wait_gate_lock(&op->gate);
-    if (parking && !notified) {
-        int32_t terminal = keel_task_exec_canceled(task)
-            ? KEEL_WAIT_CORE_CANCELED : KEEL_WAIT_CORE_TIMED_OUT;
-        keel_wait_core_settle(&op->core, 0, op->token, 0, terminal);
-    }
-    keel_wait_outcome_t outcome = keel_wait_op_outcome(op);
-    keel_wait_gate_unlock(&op->gate);
-    return outcome;
-}
-
-keel_wait_outcome_t keel_wait_op_park(keel_wait_op_t* op, uint64_t deadline_ns) {
-    return keel_wait_op_park_resource(op, deadline_ns, true, 0, NULL);
-}
-
-keel_carrier_waker_t keel_wait_op_claim_locked(keel_wait_op_t* op, keel_wait_outcome_t outcome,
-                                               size_t arm_index, uintptr_t result) {
-    int32_t terminal;
-    switch (outcome) {
-    case KEEL_WAIT_PENDING: return (keel_carrier_waker_t){0};
-    case KEEL_WAIT_CANCELED: terminal = KEEL_WAIT_CORE_CANCELED; break;
-    case KEEL_WAIT_TIMED_OUT: terminal = KEEL_WAIT_CORE_TIMED_OUT; break;
-    default: terminal = KEEL_WAIT_CORE_COMPLETED; break;
-    }
-    if (!keel_wait_core_settle(&op->core, 0, op->token, 0, terminal))
-        return (keel_carrier_waker_t){0};
-    op->winning_arm = arm_index;
-    op->result = result;
-    if (terminal == KEEL_WAIT_CORE_COMPLETED) op->completed_outcome = outcome;
-    keel_waker_retain(op->waker);
-    return op->waker;
-}
-
-bool keel_wait_op_try_complete(keel_wait_op_t* op, keel_wait_outcome_t outcome,
-                               size_t arm_index, uintptr_t result) {
-    keel_wait_gate_lock(&op->gate);
-    keel_carrier_waker_t notification = keel_wait_op_claim_locked(op, outcome, arm_index, result);
-    keel_wait_gate_unlock(&op->gate);
-    bool won = notification.target != NULL;
-    keel_waker_wake(notification);
-    keel_waker_release(notification);
-    return won;
+void kova_wait_obs_park(uint64_t token) {
+    keel_wait_obs_emit(KEEL_WAIT_OBS_PARK, (keel_wait_identity_t){.wait_token = token});
 }
 
 static keel_exec_rec_t* exec_create(bool coroutine, keel_coro_fn_t fn, void* arg,
@@ -1175,12 +1130,9 @@ void keel_exec_promote(keel_exec_rec_t* rec) {
 }
 
 bool keel_exec_thaw(keel_exec_rec_t* rec, keel_stack_t* stack) {
-    if (!rec || !rec->frozen || !stack || rec->frozen_stack != stack) return false;
-    memcpy(rec->frozen_base, rec->frozen_buf, rec->frozen_bytes);
-    free(rec->frozen_buf);
-    size_t bytes = rec->frozen_bytes;
-    rec->frozen_buf = NULL;
-    rec->frozen_bytes = 0;
+    if (!rec || !rec->frozen) return false;
+    size_t bytes = kova_thaw_stack(&rec->frozen_image, stack);
+    if (!bytes) return false;
     rec->frozen = false;
     rec->stack = stack;
     rec->on_shared_stack = true;
@@ -1213,9 +1165,9 @@ void keel_exec_run_thread(keel_exec_rec_t* rec) {
 
 void keel_exec_dispose(keel_exec_rec_t* rec) {
     if (rec->coroutine) {
-        if (rec->frozen_buf) {
-            free(rec->frozen_buf);
-            rec->frozen_buf = NULL;
+        if (rec->frozen_image.buffer) {
+            free(rec->frozen_image.buffer);
+            rec->frozen_image.buffer = NULL;
             rec->frozen = false;
         }
         /* A shared fixed-VA stack stays owned by its home worker until the
@@ -1296,30 +1248,14 @@ void keel_carrier_copy_stack_bounds(keel_machine_ctx_t* ctx) {
  * READY while the copy is in flight. */
 static bool freeze_record(keel_exec_rec_t* rec) {
 #if KEEL_CORO_FREEZE_SUPPORTED
-    if (!rec->stack) return false;
-    void* sp = keel_stack_sp(&rec->machine);
-    if (!sp) return false;
-    uintptr_t low = (uintptr_t)keel_stack_usable_low(rec->stack);
-    uintptr_t top = (uintptr_t)keel_stack_usable_top(rec->stack);
-    uintptr_t start = (uintptr_t)sp;
 #if defined(__x86_64__)
     /* The SysV red zone may hold live locals below the saved stack pointer. */
     const size_t redzone = 128;
 #else
     const size_t redzone = 64;
 #endif
-    start = start > low + redzone ? start - redzone : low;
-    start &= ~(uintptr_t)15;
-    if (start > top) return false;
-    size_t used = (size_t)(top - start);
+    size_t used = kova_freeze_stack(&rec->frozen_image, rec->stack, &rec->machine, redzone);
     if (!used) return false;
-    void* copy = malloc(used);
-    if (!copy) return false;
-    memcpy(copy, (void*)start, used);
-    rec->frozen_stack = rec->stack;
-    rec->frozen_base = (void*)start;
-    rec->frozen_buf = copy;
-    rec->frozen_bytes = used;
     rec->frozen = true;
     rec->stack = NULL;
     rec->on_shared_stack = false;

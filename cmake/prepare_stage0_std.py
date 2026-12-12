@@ -95,6 +95,22 @@ def main():
         "    }",
         "    return bmeta_shared_body_digest_impl(st, index, root)",
     ), encoding="utf-8")
+    # As with the digest above, Stage-0 misattributes the evacuated result.
+    # Parse into the declaration arena when building with the portable seed.
+    contracts = compiler / "hir_contracts.kova"
+    source = contracts.read_text(encoding="utf-8")
+    original = (
+        "    let checked = with (mem: fn_hir_arena) {\n"
+        "        let value = hir_contract_parse(parsing, hir_contract_capture(), first, end, name)\n"
+        "        fn_hir_arena.evacuate(value)\n"
+        "    }"
+    )
+    if source.count(original) != 1:
+        raise ValueError("expected one hir contract arena expression")
+    contracts.write_text(source.replace(
+        original,
+        "    let checked = hir_contract_parse(parsing, hir_contract_capture(), first, end, name)",
+    ), encoding="utf-8")
     link_source(compiler, args.destination / "stage1")
 
 

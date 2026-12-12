@@ -439,14 +439,18 @@ typedef struct {
 } keel_exec_cache_t;
 #define KEEL_EXEC_CACHE_CAPACITY 16
 
+typedef struct {
+    keel_stack_t* head;
+    size_t cached;
+    keel_stack_stats_t stats;
+} keel_stack_quota_t;
+
 typedef struct keel_stack_pool {
     keel_os_mutex_t gate;
-    keel_stack_t* head;
+    keel_stack_quota_t quota;
     keel_coro_slab_pool_t* slab;
-    size_t cached;
     size_t capacity;
     size_t reclaim_watermark;
-    keel_stack_stats_t stats;
     keel_stack_counter_t carrier_cached;
     keel_stack_counter_t carrier_reused;
 } keel_stack_pool_t;
@@ -504,13 +508,33 @@ void keel_carrier_yield(void);
 /* Engine-private timer queue. The caller serializes queue access. A popped
  * target carries the queue's reference until keel_deadline_deliver(). The
  * scheduler never holds its gate while delivering the expired notification. */
+typedef struct keel_timer_node {
+    struct keel_deadline_queue* queue;
+    struct keel_timer_node* prev;
+    struct keel_timer_node* next;
+    uint64_t deadline;
+} keel_timer_node_t;
+
 typedef struct {
-    keel_wake_target_t* head;
+    keel_timer_node_t* head;
+    keel_timer_node_t* tail;
+    uint64_t minimum;
+} keel_timer_bucket_t;
+
+typedef struct keel_deadline_queue {
+    uint64_t anchor;
+    uint64_t occupied;
+    keel_timer_bucket_t buckets[65];
 } keel_deadline_queue_t;
+
+void kova_timer_insert(keel_deadline_queue_t*, keel_timer_node_t*, uint64_t);
+bool kova_timer_remove(keel_deadline_queue_t*, keel_timer_node_t*);
+uint64_t kova_timer_next(keel_deadline_queue_t*);
+keel_timer_node_t* kova_timer_pop(keel_deadline_queue_t*, uint64_t);
 
 void keel_deadline_insert(keel_deadline_queue_t* queue, keel_wake_target_t* target, uint64_t deadline_ns);
 bool keel_deadline_remove(keel_deadline_queue_t* queue, keel_wake_target_t* target);
-uint64_t keel_deadline_next(const keel_deadline_queue_t* queue);
+uint64_t keel_deadline_next(keel_deadline_queue_t* queue);
 keel_wake_target_t* keel_deadline_pop(keel_deadline_queue_t* queue, uint64_t now_ns);
 void keel_deadline_deliver(keel_wake_target_t* target);
 

@@ -1,6 +1,7 @@
 package kova_stage1
 
 import host_platform
+import kinds
 
 import runtime_abi
 import state
@@ -54,7 +55,16 @@ fn find_annotation(st: CompilerState, records: i64, name: String) -> i64 {
 }
 
 fn annotation_named(st: CompilerState, subject: i64, name: String) -> i64 {
-    return find_annotation(st, annotations_at(st, subject), name)
+    let records = annotations_at(st, subject)
+    let entry = find_annotation(st, records, name)
+    // Layout consumers use the same records for source and imported metadata.
+    // Keep the original @repr span in the prefix for source diagnostics.
+    if name == "repr" && ivec_len(entry) > 4 { return ivec_get(entry, 5) }
+    if name == "align" && entry == 0 {
+        let repr = find_annotation(st, records, "repr")
+        if ivec_len(repr) > 4 { return ivec_get(repr, 4) }
+    }
+    return entry
 }
 
 fn declaration_target(st: CompilerState) -> String {
@@ -75,7 +85,7 @@ fn annotation_targets(name: String) -> String {
     if str_eq(name, "allow") || str_eq(name, "expect") || str_eq(name, "deny") || str_eq(name, "forbid") {
         return "|package|fn|struct|enum|trait|impl|stmt|return|type|const|let|test|"
     }
-    if str_eq(name, "repr") { return "|struct|enum|" }
+    if str_eq(name, "repr") { return "|struct|enum|field|" }
     if str_eq(name, "align") { return "|struct|enum|field|" }
     if str_eq(name, "inline") || str_eq(name, "cold") || str_eq(name, "hot") ||
         str_eq(name, "export") || str_eq(name, "domain_entry") { return "|fn|" }
@@ -343,6 +353,7 @@ fn read_annotation(st: CompilerState) -> i64 {
         advance(st)
         if !hir_contract_annotation(name) && name != "aspect" && !metadata_declaration(st, pos) {
             let args = annotation_arguments(st, entry)
+            if name == "repr" { record_repr_alignment(st, entry, args) }
             let mut i = 0
             while i < ivec_len(args) {
                 let label_pos = ivec_get(ivec_get(args, i), 0)
@@ -413,27 +424,74 @@ fn annotation_conflict(st: CompilerState, records: i64, index: i64, name: String
     return false
 }
 
+fn layout_annotation_record(pos: i64, arg: i64, name: String) -> i64 {
+    let record = ivec_new()
+    let _pos = ivec_push(record, pos)
+    let _start = ivec_push(record, ivec_get(arg, 1))
+    let _end = ivec_push(record, ivec_get(arg, 2))
+    let names = svec_new()
+    let _name = svec_push(names, name)
+    let _names = ivec_push(record, names)
+    return record
+}
+
+fn valid_layout_alignment(st: CompilerState, start: i64, end: i64) -> bool {
+    if start + 1 != end || ivec_get(st.tok_kinds, start) != TOK_INT { return false }
+    let alignment = annotation_small_integer(st, start)
+    return alignment >= 1 && alignment <= 4096 && (alignment & (alignment - 1)) == 0
+}
+
+fn record_repr_alignment(st: CompilerState, entry: i64, args: i64) {
+    let alignment = annotation_argument_named(st, args, "align")
+    let count = ivec_len(args)
+    if alignment == 0 || count > 2 { return }
+    let mut representation: i64 = 0
+    if count == 2 {
+        let other = if ivec_get(args, 0) == alignment { ivec_get(args, 1) } else { ivec_get(args, 0) }
+        if ivec_get(other, 0) >= 0 || annotation_mode(st, other) != "c" { return }
+        representation = layout_annotation_record(ivec_get(entry, 0), other, "repr")
+    }
+    // The declaration index retains the first read of a prefix. Store the
+    // layout records during that read, including in the declaration scan.
+    let _align = ivec_push(entry, layout_annotation_record(ivec_get(alignment, 0), alignment, "align"))
+    let _repr = ivec_push(entry, representation)
+}
+
+fn annotation_repr_layout(st: CompilerState, entry: i64, target: String) -> i64 {
+    let pos = ivec_get(entry, 0)
+    let mode = annotation_mode(st, entry)
+    if target == "struct" {
+        if mode == "c" { return 1 }
+        if mode == "packed" || mode == "transparent" { return 0 }
+    } else if target == "enum" &&
+        (mode == "c" || mode == "u8" || mode == "u16" || mode == "u32" || mode == "u64" || mode == "i32") {
+        return 0
+    }
+
+    if ivec_len(entry) > 4 {
+        let representation = ivec_get(entry, 5)
+        if target == "struct" || (target == "field" && representation == 0) {
+            let align = ivec_get(entry, 4)
+            let start = ivec_get(align, 1)
+            if ivec_get(st.tok_kinds, ivec_get(align, 0) + 1) == TOK_COLON && valid_layout_alignment(st, start, ivec_get(align, 2)) {
+                return if representation == 0 { 0 } else { 1 }
+            }
+            report_error_at(st, start, "E0815", "alignment must be a power of two in 1..4096")
+            return 0
+        }
+    }
+    report_error_at(st, pos, "E0815", "invalid representation for " + target)
+    return 0
+}
+
 fn annotation_layout(st: CompilerState, entry: i64, name: String, target: String) -> i64 {
     let pos: i64 = ivec_get(entry, 0)
     if str_eq(name, "repr") {
-        let mode: String = annotation_mode(st, entry)
-        if str_eq(target, "struct") {
-            if str_eq(mode, "c") { return 1 }
-            if str_eq(mode, "packed") || str_eq(mode, "transparent") { return 0 }
-        } else if str_eq(target, "enum") {
-            if str_eq(mode, "c") || str_eq(mode, "u8") || str_eq(mode, "u16") ||
-                str_eq(mode, "u32") || str_eq(mode, "u64") || str_eq(mode, "i32") { return 0 }
-        }
-        report_error_at(st, pos, "E0815", "invalid representation for " + target)
+        return annotation_repr_layout(st, entry, target)
     } else if str_eq(name, "align") {
-        let arg: i64 = ivec_get(entry, 1)
-        if arg + 1 == ivec_get(entry, 2) && ivec_get(st.tok_kinds, arg) == 2 {
-            let n: i64 = annotation_small_integer(st, arg)
-            let mut power: i64 = 1
-            while power < n && power < 4096 { power = power * 2 }
-            if n == power { return 0 }
+        if !valid_layout_alignment(st, ivec_get(entry, 1), ivec_get(entry, 2)) {
+            report_error_at(st, pos, "E0816", "alignment must be a power of two in 1..4096")
         }
-        report_error_at(st, pos, "E0816", "alignment must be a power of two in 1..4096")
     } else if str_eq(name, "inline") && ivec_get(entry, 1) != ivec_get(entry, 2) {
         let mode: String = annotation_mode(st, entry)
         if !str_eq(mode, "hint") && !str_eq(mode, "always") && !str_eq(mode, "never") {
