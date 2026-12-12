@@ -102,28 +102,42 @@ impl Wrapper[Option[i64]] { pub fn unwrap(self) -> i64 { return 0 } }
         first = generator.index_bytes(rows, version)
         self.assertEqual(first, generator.index_bytes(dict(reversed(list(rows.items()))), version))
         index = json.loads(first)
-        self.assertEqual(index["schema_version"], 1)
+        self.assertEqual(index["schema_version"], 2)
+        self.assertRegex(index["fingerprint"], r"^[0-9a-f]{16}$")
         self.assertEqual(index["version"], version)
         keys = list(index["directory"])
         self.assertEqual(keys, sorted(set(keys)))
         directory, payload = first.split(b'"directory":{\n', 1)[1].split(b'},\n"records":[\n', 1)
         self.assertEqual(index["directory_bytes"], len(directory))
-        spans = {span for offsets in index["directory"].values() for span in offsets.split(",")}
+        self.assertEqual(index["payload_bytes"], len(payload) - len(b"\n]}\n"))
+        spans = {span for key, offsets in index["directory"].items()
+                 if not key.startswith(("s:", "r:")) for span in offsets.split(",")}
         self.assertEqual(len(spans), len(index["records"]))
         for span, record in zip(sorted(spans, key=lambda span: int(span.split(":")[0])), index["records"]):
             start, size = map(int, span.split(":"))
             self.assertEqual(json.loads(b"[" + payload[start:start + size] + b"]"), record)
         self.assertGreater(len(examples), 100)
         count = 0
-        for row, text in index["records"]:
-            self.assertNotRegex(json.dumps(row), r"\b_\w+|\bstd\.(internal|contracts)\b|@internal|\bextern\b")
+        for row, text, *expanded in index["records"]:
+            self.assertNotRegex(json.dumps(row), r"\b_\w+\b(?!\s*:)|\bstd\.(internal|contracts)\b|@internal|\bextern\b")
             card = row.get("card")
             if card:
                 count += 1
+                members, fields = expanded
+                self.assertEqual(card["total_members"], len(members))
+                self.assertEqual(fields[:len(card["fields"])], card["fields"])
                 self.assertLessEqual(len(text.encode()), 450, row["symbol"])
                 self.assertLessEqual(len(generator.encoded(card).encode()), 450, row["symbol"])
                 self.assertLessEqual(len(card["members"]), 3)
         self.assertGreater(count, 100)
+
+    def test_directory_keys_and_same_version_fingerprint(self):
+        for key in ['e:é', 'e:"quote', 'e:back\\slash', 'e:control\n']:
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                generator.index_bytes({key: []}, "same")
+        fingerprints = [json.loads(generator.index_bytes({"e:test": [{"symbol": name}]}, "same"))["fingerprint"]
+                        for name in ("First", "Second")]
+        self.assertNotEqual(*fingerprints)
 
     def test_query_index_is_outside_stage_a_inputs(self):
         build = Path(os.environ.get("KOVA_BUILD_DIR", ROOT / "build"))
@@ -135,7 +149,7 @@ impl Wrapper[Option[i64]] { pub fn unwrap(self) -> i64 { return 0 } }
         tool = [ninja, "-C", str(build), "-t", "inputs"]
         stage_a = subprocess.check_output([*tool, f"stage1-bin/{executable}"], text=True)
         public = subprocess.check_output([*tool, "kova"], text=True)
-        for path in (INDEX_NAME, EXAMPLES_NAME, "generate_std_query_index.py", "std/http/server.kova"):
+        for path in (INDEX_NAME, EXAMPLES_NAME, "generate_std_query_index.py", "std/http/server.kova", "x/toml/toml.kova"):
             with self.subTest(path=path):
                 self.assertNotIn(path, stage_a)
                 self.assertIn(path, public)
