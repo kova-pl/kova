@@ -63,6 +63,22 @@ class VerifierCliTests(unittest.TestCase):
         self.assertGreater(report["total_vcs"], 0, report)
         return report
 
+    def test_incomplete_helper_prevents_proof(self):
+        source = self.scratch / "incomplete.kova"
+        source.write_text("""package verify_smoke
+fn helper() -> i64 { std.todo("pending") }
+@ensures(result == 1)
+pub fn target() -> i64 { return helper() }
+""")
+        result = subprocess.run(
+            [self.verifier, "verify", source, "--filter=.target"],
+            env={**os.environ, "KOVA_BIN": str(COMPILER), "TMPDIR": str(self.scratch)},
+            capture_output=True, text=True, timeout=90,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("E1906", result.stdout + result.stderr)
+        self.assertIn("std.todo", result.stdout + result.stderr)
+
     def test_typed_loop_contract(self):
         for body, status, verdict in (("cursor + 1", 0, "PROVED"), ("cursor", 1, "REFUTED")):
             with self.subTest(body=body):
