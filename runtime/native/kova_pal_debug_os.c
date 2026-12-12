@@ -16,6 +16,7 @@
 #include "kova_pal_debug_os.h"
 
 #include <inttypes.h>
+#include <fcntl.h>
 #if !defined(_WIN32)
 #include <dlfcn.h>
 #endif
@@ -32,7 +33,6 @@ typedef SOCKET signal_fd_t;
 #define SIGNAL_INVALID INVALID_SOCKET
 #else
 #include <errno.h>
-#include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
 #include <spawn.h>
