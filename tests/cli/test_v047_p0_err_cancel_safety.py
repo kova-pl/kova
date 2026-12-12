@@ -45,9 +45,11 @@ fn main() {
             errdefer println("inherited cancellation cleanup")
             ready.send(1) catch { assert(false) }
             assert(gate.recv().is_err())
+            let limit = monotonic_now_ns() + 1000000000
+            while !unsafe { keel_task_is_canceled() } && monotonic_now_ns() < limit {}
             assert(unsafe { keel_task_is_canceled() })
         }) catch { assert(false) }
-        let _ = inner.join()
+        assert(inner.join().is_err())
     }) catch { assert(false) }
     assert_eq(ready.recv() catch { 0 }, 1)
     parent.cancel()
