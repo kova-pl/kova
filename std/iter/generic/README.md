@@ -35,7 +35,7 @@ state again. Owned inputs drop automatically.
 
 - `from_slice[T](values: []T) -> SliceIter[T]` borrows without allocation.
 - `from_values[T](values: []T)` mirrors the legacy spelling.
-- `from_vec[T](move values: Vec[T]) -> VecIntoIter[T]` reverses the moved vector in place and pops in source order.
+- `from_vec[T](move values: Vec[T]) -> VecIntoIter[T]` drains elements into private storage in O(n) time and space. For copyable vectors, retain the original handle for reuse or destruction and move a copy into the iterator. For affine vectors, move the original and its emptied storage drops automatically.
 - `range(start, end) -> RangeIter` yields an ascending half-open `i64` range.
 - `std.iter.IntRange` also implements Iterator. Its cursor is inline. Use
   `source.take(n)` and `source.skip(n)` for the fallible IntIter adapters
