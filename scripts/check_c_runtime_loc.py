@@ -6,7 +6,7 @@ from pathlib import Path
 
 
 # Combined C runtime after Waves 4A through 4D.
-DEFAULT_MAX_LINES = 30_931
+DEFAULT_MAX_LINES = 30_927
 
 
 def main():

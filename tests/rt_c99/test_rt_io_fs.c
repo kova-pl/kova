@@ -7,6 +7,7 @@
 #include "keel/runtime/rt_host_os.h"
 #include "keel/runtime/rt_io.h"
 #include "keel/runtime/rt_keel_abi.h"
+#include "../../runtime/native/kova_pal_io.h"
 #include <errno.h>
 #include <inttypes.h>
 #include <limits.h>
@@ -83,6 +84,14 @@ static keel_attenuation_cap_t push_cap(uint64_t mask) { return keel_cap_push_att
 static int64_t trap_attenuated_closure(void* arg) {
     keel_cap_push_attenuated(*(keel_attenuation_cap_t*)arg); CHECK(keel_cap_current().mask == 0); keel_trap_with_kind(KEEL_TRAP_KIND_EXPLICIT_PANIC, "attenuated closure trap");
     return 0;
+}
+
+static void test_cancel_deadline_pal(void) {
+    keel_cancel_state_t cancel = {0};
+    CHECK(kova_pal_cancel_deadline(NULL) == 0);
+    CHECK(kova_pal_cancel_deadline(&cancel) == 0);
+    cancel.deadline_ns = -1; CHECK(kova_pal_cancel_deadline(&cancel) == 0);
+    cancel.deadline_ns = INT64_MAX; CHECK(kova_pal_cancel_deadline(&cancel) == INT64_MAX);
 }
 
 static void test_attenuation_cap(void) {
@@ -1103,6 +1112,7 @@ static void test_osfs_failed_write_cleans_up(void) {
 #endif
 
 int main(void) {
+    test_cancel_deadline_pal();
     CHECK(keel_os_mutex_init(&signal_mutex) && keel_os_cond_init(&signal_changed));
     test_attenuation_cap(); test_hierarchical_budget();
     test_linear_io_native(); test_linear_io_simulated(); test_linear_io_await_cancellation(); test_linear_io_backpressure();

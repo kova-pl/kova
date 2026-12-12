@@ -44,7 +44,7 @@ int32_t kova_pal_wsapoll(void* storage, kova_pal_poll_event* events, uint32_t co
 uintptr_t kova_pal_io_once(int32_t index, uintptr_t (*initialize)(void));
 void kova_pal_io_record_poll(bool nonblocking, bool empty);
 struct keel_cancel_state;
-int64_t kova_pal_cancel_deadline(const struct keel_cancel_state* cancel);
+uint64_t kova_pal_cancel_deadline(const struct keel_cancel_state* cancel);
 uintptr_t* kova_pal_active_offload(void);
 bool kova_pal_on_coroutine(void);
 

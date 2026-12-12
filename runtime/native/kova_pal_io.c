@@ -137,8 +137,8 @@ uintptr_t kova_pal_io_once(int32_t index, uintptr_t (*initialize)(void)) {
     return value == 2 ? 0 : value;
 }
 
-int64_t kova_pal_cancel_deadline(const keel_cancel_state_t* cancel) {
-    return cancel ? cancel->deadline_ns : 0;
+uint64_t kova_pal_cancel_deadline(const keel_cancel_state_t* cancel) {
+    return cancel && cancel->deadline_ns > 0 ? (uint64_t)cancel->deadline_ns : 0;
 }
 
 void kova_pal_io_record_poll(bool nonblocking, bool empty) {
