@@ -99,7 +99,7 @@ class EffectPolarity(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("emit -> println", result.stderr)
         self.assertIn("emit_via_helper -> helper -> println", result.stderr)
-        self.assertIn("emit_via_callback -> helper -> println", result.stderr)
+        self.assertIn("emit_via_callback -> apply", result.stderr)
         self.assertEqual(result.stderr.count("[E0238]"), 3, result.stderr)
 
     def test_unused_generic_local_callable_contracts(self):
@@ -112,8 +112,8 @@ class EffectPolarity(unittest.TestCase):
             "emit_via_binding -> io_helper -> println",
             "emit_via_closure -> println",
             "emit_via_reassigned_binding -> f (unknown callback)",
-            "emit_via_forwarded_binding -> io_helper -> println",
-            "emit_via_bound_forwarder -> io_helper -> println",
+            "emit_via_forwarded_binding -> apply",
+            "emit_via_bound_forwarder -> f",
             "emit_via_parenthesized_binding -> io_helper -> println",
             "emit_via_returned_callback -> function value (unknown callback)",
             "emit_via_indexed_callback -> function value (unknown callback)",
