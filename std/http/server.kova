@@ -277,14 +277,23 @@ fn http_serve_peer[Ctx](peer: i64, tls: Option[TlsServerConfig], limits: HttpLim
     while http_serve_exchange(conn, manager, handler, ctx) {}
 }
 
+fn http_spawn_error(error: SpawnErr) -> HttpErr {
+    return match error {
+        SpawnErr.TimedOut => HttpErr.Timeout,
+        SpawnErr.Canceled => HttpErr.Canceled,
+        _ => HttpErr.Network(NetErr.IoFailed),
+    }
+}
+
 fn http_admit_peers[Ctx](server: HttpServer, tls: Option[TlsServerConfig], shutdown: ServerShutdown, manager: TaskMgr,
     peers: TaskScope, timeouts: HttpTimeouts, handler: HttpServeHandler[Ctx], ctx: Ctx) -> Result[void, HttpErr] {
     let limits = server.limits
     while true {
         let peer = try shutdown.accept_peer(server.listener.fd)
         if peer == 0 { return Ok(void) }
-        peers.spawn(move || { http_serve_peer(peer, tls, limits, manager, timeouts, handler, ctx) }) catch {
+        peers.spawn(move || { http_serve_peer(peer, tls, limits, manager, timeouts, handler, ctx) }) catch error {
             unsafe { keel_http_peer_close(peer) }
+            if error != SpawnErr.Overloaded { return Err(http_spawn_error(error)) }
         }
     }
     return Ok(void)
@@ -303,11 +312,7 @@ fn http_serve_listener[Ctx](mut server: HttpServer, tls: Option[TlsServerConfig]
         }
         return shutdown.wait_drained()
     }) catch error {
-        return Err(match error {
-            SpawnErr.TimedOut => HttpErr.Timeout,
-            SpawnErr.Canceled => HttpErr.Canceled,
-            _ => HttpErr.Network(NetErr.IoFailed),
-        })
+        return Err(http_spawn_error(error))
     }
     return result
 }
