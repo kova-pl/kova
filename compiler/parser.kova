@@ -507,7 +507,7 @@ fn parse_constructor(st: CompilerState, pos: i64, name: String) -> String {
     let actual: i64 = get_last_ty(st)
     let frame = read_state_cell(st.island_frame)
     let origin = island_value_origin(st, actual, payload)
-    flow_value_use(st, payload_pos, payload, actual, 8)
+    flow_value_use(st, payload_pos, payload, actual, if linear_obligation(st, actual) == FLOW_AFFINE { 2 } else { 8 })
     let _comma: bool = consume_kind(st, 44)
     let _close: bool = expect_kind(st, 41, "`)` after the " + name + " payload")
     let mut ty: i64 = expected
@@ -1673,7 +1673,7 @@ fn parse_storage_intrinsic(st: CompilerState, pos: i64, name: String, op: String
         if read_state_cell(st.unsafe_depth) == 0 {
             report_error_at(st, pos, "E0223", "`" + name + "` requires an unsafe block")
         }
-        if type_is_unique(st, ty) || type_contains_view(st, ty) {
+        if (type_is_unique(st, ty) && !affine_slot_access(st, pos)) || type_contains_view(st, ty) {
             report_error_at(st, pos, "E0202", "typed pointer access requires a copyable value")
         }
         let _addr: i64 = ivec_push(params, 0)
@@ -4034,7 +4034,7 @@ fn parse_let(st: CompilerState) {
     }
     if str_eq(token_text(st, name_pos), "_") {
         serial_observe_value(st, init, -1)
-        check_discard(st, init_pos, init, ty)
+        init = discard_operand(st, init_pos, init, ty)
         hir_frontend_statement(st, "EXPR", "expr", " " + init, "", "", "", "", init)
         return
     }
@@ -4604,7 +4604,7 @@ fn parse_annotated_stmt(st: CompilerState, allow_tail: bool) -> String {
     }
     expr = resolve_numeric(st, expr, -1)
     serial_observe_value(st, expr, -1)
-    check_discard(st, expr_pos, expr, get_last_ty(st))
+    expr = discard_operand(st, expr_pos, expr, get_last_ty(st))
     if !str_eq(expr, "(void)") {
         hir_frontend_statement(st, "EXPR", "expr", " " + expr, "", "", "", "", expr)
     }
@@ -5595,6 +5595,7 @@ fn emit_declaration_body(mut st: CompilerState, declaration: i64, cgu_bodies: Bm
                 register_affine_drop(st, parameter)
             }
         }
+        if has_receiver(st, id) { emit_buffer_drops(st, pos, ivec_get(param_types, 0)) }
         let setup = if has_outputs { end_capture(st, previous) } else { "" }
         if has_outputs { previous = begin_capture(st) }
         let mut outputs = ""

@@ -110,3 +110,27 @@ fn main() {
         run, _ = self.build_and_run(source)
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(run.stdout.splitlines(), ["1", "2", "6", "5", "4", "3"])
+
+    def test_buffers_clear_remove_replace_and_nested_destroy(self):
+        self.use_bundled_sources()
+        source = self.source("buffers.kova", "import std.collections\n" + self.RESOURCE + """
+fn main() {
+    let items = Vec[Ticket].new()
+    items.push(Ticket { n: 1 })
+    items.push(Ticket { n: 2 })
+    items.clear()
+    items.push(Ticket { n: 3 })
+    let outer = Vec[Vec[Ticket]].new()
+    outer.push(move items)
+    let map = HashMap[i64, Ticket].new()
+    let _ = map.insert(5, Ticket { n: 4 })
+    let _ = map.insert(5, Ticket { n: 5 })
+    let _ = map.insert(6, Ticket { n: 6 })
+    let _ = map.remove(5)
+    map.clear()
+    let _ = map.insert(7, Ticket { n: 7 })
+}
+""")
+        run, _ = self.build_and_run(source)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(run.stdout.splitlines(), ["2", "1", "4", "5", "6", "7", "3"])

@@ -472,6 +472,8 @@ fn drop_in_place(st: CompilerState, pos: i64, ty: i64, value: String) -> String 
 
 fn register_affine_drop(st: CompilerState, binding: i64) {
     if binding < 0 || linear_obligation(st, var_type(st, binding)) != FLOW_AFFINE { return }
+    if declaration_in_package(st, var_type(st, binding), "std.collections", "MapEntry") &&
+        affine_storage_method(st, ivec_get(st.var_positions, binding)) != "" { return }
     let plan = svec_new()
     affine_drop_plan(st, ivec_get(st.var_positions, binding), var_type(st, binding), var_kir_value(st, binding), plan)
     ivec_set(st.var_drop_plans, binding, plan)
@@ -508,4 +510,65 @@ fn update_affine_drop(st: CompilerState, binding: i64, place: String, replace: b
         if replace { emit_guarded_drop(st, flag, svec_get(plan, i + 2)) }
         emit_stmt(st, "SET", "set", " (var " + flag + ") " + (if replace { "(bool 1)" } else { "(bool 0)" }))
     }
+}
+
+// B0 Vec and HashMap keep their elements behind a buffer handle. Only their
+// concrete owner types propagate ownership through type arguments. In
+// particular, Channel and shared synchronization handles stay copyable.
+fn affine_buffer_type(st: CompilerState, ty: i64) -> bool {
+    return declaration_in_package(st, ty, "std.collections", "Vec") ||
+        declaration_in_package(st, ty, "std.collections", "HashMap")
+}
+
+// Only the bundled storage implementation can materialize a temporary
+// snapshot of a slot. The initialized range, not the snapshot, owns it.
+fn affine_storage_method(st: CompilerState, pos: i64) -> String {
+    if !bundled_effect_declaration(st, pos) || package_name(st, pos) != "std.collections" { return "" }
+    let file = host_path_basename(svec_get(st.tok_files, pos))
+    if file != "vec.kova" && file != "map.kova" { return "" }
+    return token_text(st, ivec_get(st.fn_positions, read_state_cell(st.suspend_scope)))
+}
+
+fn affine_slot_access(st: CompilerState, pos: i64) -> bool {
+    let method = affine_storage_method(st, pos)
+    return method == "read" || method == "write" || method == "map_entry_at" || method == "map_store_entry"
+}
+
+fn affine_storage_transfer(st: CompilerState, pos: i64, binding: i64) -> bool {
+    if binding < 0 { return false }
+    let method = affine_storage_method(st, pos)
+    if method == "" { return false }
+    let ty = var_type(st, binding)
+    if declaration_in_package(st, ty, "std.collections", "MapEntry") { return true }
+    if method == "insert" && declaration_in_package(st, ty, "std.collections", "UpsertReplaced") { return true }
+    if method == "remove" && declaration_in_package(st, ty, "std.collections", "MapEntryView") { return true }
+    if binding >= read_state_cell(st.parameter_count) { return false }
+    return method == "push" || method == "write" || method == "insert" || method == "upsert" ||
+        method == "update_entry" || method == "write_new_entry"
+}
+
+// Iterate the initialized range only. HashMap.iter_len compacts holes before
+// iter_get projects the key/value pair. Reallocation and removal transfer
+// ownership and never enter this path.
+fn emit_buffer_drops(st: CompilerState, pos: i64, owner: i64) {
+    let method = token_text(st, pos)
+    if method != "destroy" && method != "release" && method != "clear" && method != "reset" { return }
+    if !affine_buffer_type(st, owner) || !type_is_unique(st, owner) { return }
+    if method == "release" && aggregate_base_name(st, owner) == "HashMap" { return }
+    let receiver = var_kir_value(st, 0)
+    let length = container_method(st, pos, receiver, owner, "iter_len")
+    let get = container_method(st, pos, receiver, owner, "iter_get")
+    if length < 0 || get < 0 {
+        report_error_at(st, pos, "E0709", "cannot enumerate owned elements of " + type_name(st, owner))
+        return
+    }
+    let cursor = new_temporary(st)
+    let index = "(var " + cursor + ")"
+    let item = container_call(st, get, receiver, " " + index)
+    let drop = drop_in_place(st, pos, fn_ret(st, get), item)
+    emit_stmt(st, "LET", "let", " " + cursor + " i64 " + container_call(st, length, receiver, ""))
+    emit_control(st, "WHILE (bin > " + index + " (int 0))", " (while (bin > " + index + " (int 0)) (block")
+    emit_stmt(st, "UPDATE", "update", " -= " + index + " (int 1)")
+    emit_stmt(st, "EXPR", "expr", " " + drop)
+    emit_control(st, "ENDWHILE", "))")
 }
