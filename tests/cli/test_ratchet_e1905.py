@@ -162,10 +162,24 @@ def check_ratchet(compiler, directory, environment):
     check(*explicit, expected="@ensures on fn identity")
     variants.write_text('@cfg(pointer_width = 64)\n@cfg(target_os = "linux")\n' + ensures + identity + other)
     check(*explicit)
+    # A guard change must not hide obligations on any overlapping variant.
+    variants.write_text(requires + ensures + identity)
+    check(*explicit, expected="@requires on fn identity")
+    variants.write_text(ensures + identity + other)
+    check(*explicit)
+    variants.write_text(linux + identity + other)
+    check(*explicit, expected="@ensures on fn identity")
+    # Different OS values are disjoint; contracts on one do not affect the other.
+    variants.write_text(linux + ensures + identity + other.replace(requires, ""))
+    check(*explicit)
     git("checkout", base, "--", variants.name)
 
-    moved = directory / "moved.kova"
     declaration = "fn unrestricted(x: i64) -> i64 { return x }"
+    source.write_text(BASE.replace(declaration, '@cfg(target_os: "linux")\n@requires(x > 0)\n' + declaration))
+    check(*explicit, expected="@requires on fn ratchet_fixture::unrestricted")
+    source.write_text(BASE)
+
+    moved = directory / "moved.kova"
     source.write_text(BASE.replace(declaration, "") + "\n// @governance-ack: reviewed source removal\n")
     moved.write_text("package ratchet_fixture\n@requires(x > 0)\n" + declaration)
     check(*explicit, expected="@requires on fn ratchet_fixture::unrestricted")
