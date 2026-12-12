@@ -5,8 +5,8 @@ import argparse
 from pathlib import Path
 
 
-# KOV-1436 and KOV-1440 retire C scheduler and memory engine code.
-DEFAULT_MAX_LINES = 36_545
+# Combined C runtime after KOV-1436, KOV-1440, and KOV-1441.
+DEFAULT_MAX_LINES = 35_990
 
 
 def main():
