@@ -301,7 +301,7 @@ fn access(err: AnyError) -> String { return err.code() }
 fn invoke(callback: fn() -> i64) -> i64 { return callback() }
 trait Read { fn read(self) -> i64 }
 fn invoke_dyn(reader: dyn Read) -> i64 { return reader.read() }
-extern "c" fn opaque() -> i64
+extern "C" fn opaque() -> i64
 fn invoke_opaque() -> i64 { return unsafe { opaque() } }
 fn main() -> i64 { return 0 }
 """
@@ -771,7 +771,7 @@ def check_manifest_cli(compiler, work):
 def check_evidence_cli(compiler, work):
     write(work / "test-evidence.kova", """import std.os.{env_get}
 
-extern "c" fn keel_write_file(path: String, content: String) -> i64
+extern "C" fn keel_write_file(path: String, content: String) -> i64
 
 @test("large evidence")
 fn large_evidence() -> void {
