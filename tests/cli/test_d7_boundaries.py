@@ -80,7 +80,7 @@ class D7Boundaries(unittest.TestCase):
                     'fn main() {}', 'Deadline')
 
     def test_native_contracts(self):
-        for fixture in ("d7_errors", "d7_scope", "d7_transport", "d7_http"):
+        for fixture in ("d7_errors", "d7_frame", "d7_scope", "d7_transport", "d7_http"):
             with self.subTest(fixture=fixture):
                 result = subprocess.run(
                     [KOVA, "run", ROOT / "tests/fixtures" / (fixture + ".kova")],
