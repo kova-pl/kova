@@ -149,3 +149,27 @@ def test_malformed_allow_cannot_acknowledge_experimental(consumer, command, reas
     items = run(CALL.format(f"@allow(experimental, reason: {reason})\n"), command)
     assert {"W0113", "W1205"} <= set(codes(items)), items
     assert all(item.get("ack_status") != "acked_inline" for item in items)
+
+
+@pytest.mark.parametrize("module, expected", [("std.other", ["W0113"]), ("std.probe", [])])
+def test_lsp_manifest_opt_in(consumer, sdk, tmp_path, module, expected):
+    from tests.migrated_l3.test_tooling_ffi import lsp_frame, lsp_responses
+
+    library, _ = consumer
+    library.write_text('@experimental(reason: "preview")\n' + library.read_text())
+    (tmp_path / "mod.kova").write_text(f'Mod {{name: "client", allow_experimental: ["{module}"]}}')
+    path = tmp_path / "client.kova"
+    source = CALL.format("")
+    path.write_text(source)
+    session = (lsp_frame("initialize", request_id=1, params={})
+               + lsp_frame("initialized", params={})
+               + lsp_frame("textDocument/didOpen", params={"textDocument": {
+                   "uri": path.as_uri(), "languageId": "kova", "version": 1, "text": source}})
+               + lsp_frame("shutdown", request_id=2) + lsp_frame("exit"))
+    result = subprocess.run([sdk[1], "lsp"], input=session, cwd=tmp_path, check=True,
+                            env=dict(os.environ, KEEL_INSTALLED_ROOT=str(sdk[0]),
+                                     KOVA_STD_DIR=str(sdk[0] / "std"), KEEL_NO_CACHE="1"),
+                            capture_output=True, timeout=90)
+    opened, = [r for r in lsp_responses(result.stdout)
+               if r.get("method") == "textDocument/publishDiagnostics"]
+    assert codes(opened["params"]["diagnostics"]) == expected
