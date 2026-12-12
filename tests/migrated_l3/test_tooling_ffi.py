@@ -157,7 +157,7 @@ fn main() -> i64 {
     def test_semantic_snapshot_and_artifacts(self):
         source = self.write("analysis.kova", """package analysis
 /// A documented C export.
-@export(symbol: "double_value")
+@export("double_value")
 pub fn twice(value: i64) -> i64 { return value * 2 }
 @repr(.c)
 pub struct Packet { lanes: [2][3]u64; data: *mut void }
@@ -355,10 +355,10 @@ int main(int argc, char **argv) {
 
     def test_export_diagnostics(self):
         for name, program, code in (
-            ("invalid_export_alias", '@export(name: "a", symbol: "b")\nfn f() -> i64 { 1 }\n', "E0817"),
+            ("retired_named_export_alias", '@export(name: "a", symbol: "b")\nfn f() -> i64 { 1 }\n', "E0920"),
             ("duplicate_export", '@export("dup")\nfn f() -> i64 { 1 }\n@export("dup")\nfn g() -> i64 { 2 }\n',
              "E0818"),
-            ("invalid_export_signature", '@export(name: "keel_alias")\nfn f(value: Option[i64]) -> i64 { 1 }\n',
+            ("invalid_export_signature", '@export("keel_alias")\nfn f(value: Option[i64]) -> i64 { 1 }\n',
              "E0817"),
         ):
             with self.subTest(name=name):
@@ -739,7 +739,7 @@ pub struct Inner { value: f64; enabled: bool }
 @repr(.c)
 @repr(align: 2)
 pub struct Natural { value: f64 }
-@export(abi: .c, symbol: "read_item")
+@export("read_item")
 fn read_item_impl(value: i64, weight: f32, name: String) -> i64 { value }
 @export
 fn reset(ptr: *mut Outer) -> void {}

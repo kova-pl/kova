@@ -747,15 +747,13 @@ def test_check_bmeta_companion_mutation(work, env):
     producer = root / "producer" / "dependency.kova"
     consumer = root / "consumer" / "main.kova"
     dependency = consumer.with_name("dependency.bmeta")
-    write(producer, """@qualified_imports
-package dependency
+    write(producer, """package dependency
 const FACTOR = 7
 comptime fn scale(value: i64) -> i64 { return value * FACTOR }
 comptime fn helper(value: i64) -> i64 { return scale(value) }
 pub comptime fn answer(value: i64) -> i64 { return helper(value) }
 """)
-    write(consumer, """@qualified_imports
-package consumer
+    write(consumer, """package consumer
 import dependency
 fn main() -> i64 { return comptime dependency.answer(6) }
 """)

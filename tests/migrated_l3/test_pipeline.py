@@ -21,6 +21,12 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+if __package__:
+    from .compiler_sidecar import stage_distribution_compiler
+else:
+    from compiler_sidecar import stage_distribution_compiler
+
 ROOT = Path(__file__).resolve().parents[2]
 BUILD = ROOT / 'build' / 'macos-arm64-release'
 SUFFIX = '.exe' if sys.platform == 'win32' else ''
@@ -52,15 +58,31 @@ class Case(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory(prefix='keel-pipeline-py-')
         self.work = Path(self.tmp.name)
+        self.source_dir = self.work
+        self.executable = compiler()
         self.env = {**os.environ, 'PYTHONDONTWRITEBYTECODE': '1', 'HOME': str(self.work / 'home'), 'XDG_CACHE_HOME': str(self.work / 'home' / '.cache')}
         Path(self.env['HOME']).mkdir()
         Path(self.env['XDG_CACHE_HOME']).mkdir(parents=True)
+
+    def use_bundled_sources(self):
+        distribution = self.work / 'distribution'
+        build = self.executable.parent
+        if not (build / 'libkeel_rt.a').is_file():
+            build = build.parent
+        runtime = build / 'libkeel_rt.a'
+        if runtime.is_file():
+            self.env.setdefault('KEEL_RT_LIB', str(runtime))
+        self.executable = stage_distribution_compiler(self.executable, distribution)
+        self.source_dir = distribution / 'std'
+        self.source_dir.mkdir()
+        self.env.update(KEEL_INSTALLED_ROOT=str(distribution), KEEL_STD_DIR=str(self.source_dir),
+                        KOVA_STD_DIR=str(self.source_dir))
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
 
     def invoke(self, args, cwd=None, env=None, timeout=180):
-        result = subprocess.run([str(compiler()), *(str(item) for item in args)], cwd=cwd or self.work, env=env or self.env, text=True, capture_output=True, timeout=timeout)
+        result = subprocess.run([str(self.executable), *(str(item) for item in args)], cwd=cwd or self.work, env=env or self.env, text=True, capture_output=True, timeout=timeout)
         return result
 
     def ok(self, args, cwd=None, env=None):
@@ -79,7 +101,7 @@ class Case(unittest.TestCase):
         return {item['code'] for item in report['diagnostics']}
 
     def source(self, name: str, text: str) -> Path:
-        return write(self.work / name, text)
+        return write(self.source_dir / name, text)
 
     def mkdir(self, name: str) -> Path:
         path = self.work / name
@@ -549,11 +571,12 @@ class ProgramExecutionTests(Case):
         self.assertEqual((run.returncode, run.stdout), (0, ''))
 
     def test_tail_call_expression_cleanup_order(self) -> None:
+        self.use_bundled_sources()
         source = self.source('tail.kova', 'fn finish(n: i64) -> i64 { println("tail"); return n }\nfn relay(n: i64) -> i64 {\n    let value = if @likely(n == 0) { defer println("cleanup"); n + 1 } else { n }\n    @must_tail return finish(value)\n}\nfn main() -> i64 {\n    assert_eq(relay(0), 1)\n    assert_eq(relay(2), 2)\n    return 0\n}\n')
         run, _ = self.build_and_run(source)
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(run.stdout, 'cleanup\ntail\ntail\n')
-    TEMPLATE = 'fn once(x: i64, counter: []mut i64) -> i64 {\n    counter[0] += 1\n    print_i64(x)\n    return x\n}\nfn main() -> i64 {\n    let counter: []mut i64 = [0]\n    let values = f"{{{once(1, counter)}{once(2, counter):X}}} {1.25:.1f} {-0.0} {"a\\"b":?} {\'界\'}"\n    println(values)\n    println(f"{0.0 / 0.0} {1.0 / 0.0}")\n    assert_eq(counter[0], 2)\n    let input = "a\'; b"\n    let query = sql"SELECT x FROM t WHERE name = {input} AND id = {42}"\n    println(query.sql)\n    assert_eq(query.params.len, 2)\n    match query.params[0] {\n        SqlParam.Text(value) => { println(value) },\n        _ => { return 1 },\n    };\n    let cmdline = cmd"git -C {input} status"\n    println(cmdline.program)\n    assert_eq(cmdline.argv.len, 3)\n    println(cmdline.argv[1])\n    log"event={once(9, counter)} {once(8, counter)}"\n    println(f"calls={counter[0]}")\n    return 0\n}\n'
+    TEMPLATE = 'fn once(x: i64, counter: []mut i64) -> i64 {\n    counter[0] += 1\n    print_i64(x)\n    return x\n}\nfn main() -> i64 {\n    let counter: []mut i64 = [0]\n    let values = f"{{{once(1, counter)}{once(2, counter):X}}} {1.25:.1f} {-0.0} {"a\\"b":?} {\'界\'}"\n    println(values)\n    println(f"{0.0 / 0.0} {1.0 / 0.0}")\n    assert_eq(counter[0], 2)\n    let input = "a\'; b"\n    let query = sql"SELECT x FROM t WHERE name = {input} AND id = {42}"\n    println(query.sql)\n    assert_eq(query.params.len(), 2)\n    match query.params[0] {\n        SqlParam.Text(value) => { println(value) },\n        _ => { return 1 },\n    };\n    let cmdline = cmd"git -C {input} status"\n    println(cmdline.program)\n    assert_eq(cmdline.argv.len(), 3)\n    println(cmdline.argv[1])\n    log"event={once(9, counter)} {once(8, counter)}"\n    println(f"calls={counter[0]}")\n    return 0\n}\n'
 
     def test_tagged_template_rendering_and_log_hole_counts(self) -> None:
         source = self.source('templates.kova', self.TEMPLATE)
@@ -717,7 +740,7 @@ class AnnotationContractTests(Case):
             ('E0920', '@forbid(unknown)\nfn f() {}'),
             ('E0815', '@repr(.u8)\nstruct S {}'),
             ('E0920', '@align(3)\nstruct S {}'),
-            ('E0817', '@export(abi: .cpp)\nfn f() {}'),
+            ('E0920', '@export(abi: .cpp)\nfn f() {}'),
             ('E0827', '@derive(Unregistered)\nstruct S {}'),
             ('E0810', 'const A = comptime B; const B = comptime A;'),
             ('E0811', 'fn f() { let value = comptime println(1) }'),
@@ -734,15 +757,17 @@ class AnnotationContractTests(Case):
                 self.assertIn('invalid input', '\n'.join((item['message'] for item in report['diagnostics'])))
 
     def test_codegen_annotation_directives_and_rejections(self) -> None:
-        source = self.source('attributes.kova', '@repr(.packed)\nstruct Packed { byte: u8, number: i64 }\n@repr(align: 32)\nstruct Aligned { number: i64 }\n@repr(.u8)\nenum Tiny { First, Second }\n@repr(.c)\nstruct CPoint { x: i64, y: i64 }\n@repr(.c)\nstruct CFloat { x: f64, y: f64 }\n@export(symbol: "point_roundtrip")\nfn point(p: CPoint) -> CPoint { return p }\n@export(symbol: "float_roundtrip")\nfn float_point(p: CFloat) -> CFloat { return p }\n@export("positional_export")\nfn positional(value: i64) -> i64 { return value }\n@export(name: "named_export")\nfn named(value: i64) -> i64 { return value }\n@export(abi: "c", symbol: "string_abi_export")\nfn string_abi(value: i64) -> i64 { return value }\n@cold\nfn slow(flag: bool) -> i64 {\n    if @unlikely(flag) { return 1 }\n    return 2\n}\n@hot\n@export(abi: .c, symbol: "fast_flag")\nfn fast(flag: bool) -> i64 { @must_tail return slow(flag) }\nfn main() -> i64 {\n    let t = Tiny.First\n    if t == Tiny.Second { return 1 }\n    let p = Packed { byte: 0, number: 7 }\n    let a = Aligned { number: p.number }\n    assert_eq(a.number, 7)\n    return 0\n}\n')
+        self.use_bundled_sources()
+        source = self.source('attributes.kova', '@repr(.packed)\nstruct Packed { byte: u8, number: i64 }\n@repr(align: 32)\nstruct Aligned { number: i64 }\n@repr(.u8)\nenum Tiny { First, Second }\n@repr(.c)\nstruct CPoint { x: i64, y: i64 }\n@repr(.c)\nstruct CFloat { x: f64, y: f64 }\n@export("point_roundtrip")\nfn point(p: CPoint) -> CPoint { return p }\n@export("float_roundtrip")\nfn float_point(p: CFloat) -> CFloat { return p }\n@export("positional_export")\nfn positional(value: i64) -> i64 { return value }\n@export("named_export")\nfn named(value: i64) -> i64 { return value }\n@export("string_abi_export")\nfn string_abi(value: i64) -> i64 { return value }\n@cold\nfn slow(flag: bool) -> i64 {\n    if @unlikely(flag) { return 1 }\n    return 2\n}\n@hot\n@export("fast_flag")\nfn fast(flag: bool) -> i64 { @must_tail return slow(flag) }\nfn main() -> i64 {\n    let t = Tiny.First\n    if t == Tiny.Second { return 1 }\n    let p = Packed { byte: 0, number: 7 }\n    let a = Aligned { number: p.number }\n    assert_eq(a.number, 7)\n    return 0\n}\n')
         llvm = self.check_llvm(source)
         for directive in ('cold', 'hot', '@fast_flag', 'musttail call', 'branch_weights', 'align 32', 'type <{ i8, i64 }>', '@point_roundtrip', '@float_roundtrip', '@positional_export', '@named_export', '@string_abi_export', '%enum.Tiny = type { i8, [0 x i8] }'):
             self.assertIn(directive, llvm, directive)
-        for index, (code, program) in enumerate((('E0815', '@repr(.transparent)\nstruct Pair { a: i64, b: i64 }'), ('E0817', '@export\nfn f(x: Option[i64]) {}'), ('E0818', '@export(symbol: "same")\nfn f() {}\n@export(symbol: "same")\nfn g() {}'), ('E0817', '@export(name: "a", symbol: "b")\nfn f() {}'), ('E0817', '@export("")\nfn f() {}'), ('E0817', '@export("not-valid")\nfn f() {}'), ('E0818', '@export("dup")\nfn f() {}\n@export("dup")\nfn g() {}'), ('E0819', 'fn f() -> i64 { @must_tail return 1 }'), ('E0819', 'fn f() -> i64 { return 1 } fn g() -> i64 { defer f(); @must_tail return f() }'))):
+        for index, (code, program) in enumerate((('E0815', '@repr(.transparent)\nstruct Pair { a: i64, b: i64 }'), ('E0817', '@export\nfn f(x: Option[i64]) {}'), ('E0818', '@export("same")\nfn f() {}\n@export("same")\nfn g() {}'), ('E0817', '@export("")\nfn f() {}'), ('E0817', '@export("not-valid")\nfn f() {}'), ('E0818', '@export("dup")\nfn f() {}\n@export("dup")\nfn g() {}'), ('E0819', 'fn f() -> i64 { @must_tail return 1 }'), ('E0819', 'fn f() -> i64 { return 1 } fn g() -> i64 { defer f(); @must_tail return f() }'))):
             path = self.source(f'invalid-attribute-{index}.kova', program + '\n')
             self.assertIn(code, self.diagnostic_codes(path), program)
 
     def test_annotation_recipe_diagnostics_and_runtime(self) -> None:
+        self.use_bundled_sources()
         for index, (code, program) in enumerate((('E0820', 'struct S {\n    @validate(non_empty)\n    x: i64\n}'), ('E0820', 'struct S {\n    @validate(min_len: 8, max_len: 2)\n    x: String\n}'), ('E0821', '@invariant(self.x)\nstruct S { x: i64 }'), ('E0822', 'enum E {\n    @error("bad {0:X}")\n    A(String)\n}'), ('E0822', 'enum E {\n    @error("missing {name}")\n    A(i64)\n}'), ('E0800', '@cli\nstruct C {}'), ('E0800', '@config\nstruct C {}'), ('E0800', 'struct C {\n    @arg\n    field: i64\n}'), ('E0827', '@derive(Cli)\nstruct C {}'), ('E0827', '@derive(copy_from)\nstruct S {}'), ('E0826', '@derive(Debug)\nstruct S { next: ref S }'), ('E0827', '@derive(Unsupported)\nstruct S {}'))):
             path = self.source(f'recipe-{index}.kova', program + '\n')
             self.assertIn(code, self.diagnostic_codes(path), program)
