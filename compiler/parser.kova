@@ -4362,7 +4362,11 @@ fn parse_assignment(st: CompilerState, op: i64) {
     write_state_cell(st.inline_mode, 1)
     let previous: i64 = begin_capture(st)
     let sensitivity = begin_sensitive_expression(st)
+    let previous_loans = read_state_cell(st.string_loans)
     let rhs: String = parse_expected(st, ty)
+    if id >= 0 && type_contains_slice_or_ref(st, ty) && read_state_cell(st.string_loans) != 0 {
+        bind_slice_loans(st, previous_loans, ivec_get(st.var_positions, id), rhs_pos)
+    }
     if whole_binding { lint_string_update(st, pos, id, ty, op, rhs_pos, rhs) }
     if op == 61 && whole_binding && id >= 0 && lint_flow_active(st) && operand_binding(st, rhs, false) == id {
         hir_lint_report(st, "W1006", "assignment writes the binding back to itself", pos)
@@ -4485,6 +4489,20 @@ fn parse_defer_stmt(st: CompilerState, on_error: bool) {
         let value = parse_expected(st, -1)
         check_discard(st, pos, value, get_last_ty(st))
         hir_frontend_statement(st, "EXPR", "expr", " " + value, "", "", "", "", value)
+    }
+    // Deferred reads execute on scope exit, after later statements.
+    let mut loan = read_state_cell(st.string_loans)
+    while loan != 0 {
+        let view = ivec_get(loan, 2)
+        if view > 0 && ivec_get(loan, 1) >= 0 {
+            for at in origin..cur_pos(st) {
+                if token_text(st, at) == token_text(st, view) {
+                    ivec_set(loan, 2, -2)
+                    break
+                }
+            }
+        }
+        loan = ivec_get(loan, 0)
     }
     if on_error { ivec_set(cleanup, 8, 1) }
     flow_defer_finish(st, cleanup)

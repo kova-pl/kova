@@ -64,6 +64,18 @@ class VecBytesTests(unittest.TestCase):
 }}
 """, "E0712")
 
+    def test_projected_and_deferred_loans(self):
+        for body in ("let Some(s) = v.get(0) else { return }; v.clear(); assert(s.len() == 1)",
+                     "let s = v.as_slice(); let alias = s; v.destroy(); assert(alias.len() == 1)",
+                     "let s = v.as_slice(); defer assert(s.len() == 1); v.clear()"):
+            with self.subTest(body=body):
+                self.assert_rejected(f"""fn main() {{
+    let mut v = Vec[i64].new()
+    v.push(1)
+    {body}
+}}
+""", "E0712")
+
     def test_unique_elements_cannot_be_copied(self):
         for access in ("v[0]", "v.index_get(0)", "v.as_slice()[0]",
                        "v.set(2, Ticket { id: 2 })"):
