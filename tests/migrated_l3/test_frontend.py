@@ -523,8 +523,14 @@ fn receive(channel: i64) -> i64 {
             "const OTHER: i64 = 2\n"
             "@unique\n"
             "struct Token { id: i64 }\n"
-            "@domain_entry\n"
-            "fn entry(mgr: ArenaMgr, f: @pure @no_alloc @no_suspend fn(ref Token) -> i64) -> ref Token {\n"
+            "fn entry(\n"
+            "    mgr: ArenaMgr,\n"
+            "    f:\n"
+            "        @pure\n"
+            "        @no_alloc\n"
+            "        @no_suspend\n"
+            "        fn(ref Token) -> i64,\n"
+            ") -> ref Token {\n"
             "    return new(mgr) Token { id: 1 }\n"
             "}\n"
             "fn omitted() {}\n"
@@ -540,7 +546,7 @@ fn receive(channel: i64) -> i64 {
         self.assertIn("(fn entry -> ref Token", result.stdout)
         self.assertIn("(new ", result.stdout)
         formatted = self.fmt(
-            "@no_suspend fn allocate(mgr: ArenaMgr)->ref Token { return new (mgr) Token{id:1} }"
+            "@no_suspend\nfn allocate(mgr: ArenaMgr)->ref Token { return new (mgr) Token{id:1} }"
         )
         self.assertIn("-> ref Token { return new(mgr) Token {", formatted)
         # Stage-1 emits only the first retired annotation in a combined file; use
@@ -556,7 +562,7 @@ fn receive(channel: i64) -> i64 {
         # Five arrowless positions, one isolated invocation each.
         for code in (
             "fn old() i64 {}\n",
-            "extern \"c\" fn c_old() void\n",
+            "extern \"C\" fn c_old() void\n",
             "trait Tr { fn m(self) i64 }\n",
             "struct A {}\ntrait Tr { fn m(self) -> i64 }\nimpl Tr for A { fn m(self) i64 {} }\n",
             "type Callback = fn() i64\n",
