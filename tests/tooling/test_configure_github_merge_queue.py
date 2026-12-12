@@ -150,7 +150,16 @@ class WorkflowContractTests(unittest.TestCase):
                 self.assertIn("  push:\n", text)
             self.assertIn("merge_group:\n    types: [checks_requested]", text)
             self.assertIn("timeout-minutes: 120", text)
-        self.assertIn("kova-pl/setup-kova@main", (ROOT / ".github/workflows/ci.yml").read_text())
+        self.assertIn("kova-pl/setup-kova@2bf334b35569735509fa4dd5aec65193d5d4ee77 # v0.4.5",
+                      (ROOT / ".github/workflows/ci.yml").read_text())
+
+    def test_governance_gate_triggers_and_pin(self):
+        text = (ROOT / ".github/workflows/governance-gate.yml").read_text()
+        self.assertRegex(text, r"(?m)^  push:\n    branches: \[main\]$")
+        self.assertRegex(text, r"(?m)^  pull_request:$")
+        self.assertRegex(text, r"(?m)^  merge_group:$")
+        self.assertIn("uses: kova-pl/.github/.github/workflows/governance-gate.yml@"
+                      "8ad3fae2ab9018491ec730c426a4e0063c898704 # main", text)
 
     def test_loc_guard_allows_merge_groups_and_skips_drafts_and_deleted_pushes(self):
         path = ROOT / ".github/workflows/cpp-loc-guard.yml"
