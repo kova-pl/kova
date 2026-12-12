@@ -64,6 +64,18 @@ class VecBytesTests(unittest.TestCase):
 }}
 """, "E0712")
 
+    def test_unique_elements_cannot_be_copied(self):
+        for access in ("v[0]", "v.index_get(0)", "v.as_slice()[0]"):
+            with self.subTest(access=access):
+                self.assert_rejected(f"""@unique
+struct Ticket {{ id: i64 }}
+fn main() {{
+    let mut v = Vec[Ticket].new()
+    v.push(Ticket {{ id: 1 }})
+    let copy = {access}
+}}
+""", "E0713")
+
     def test_shadow_methods_retired(self):
         deleted = {"try_owned_with_capacity", "try_clone_owned", "owned_with_capacity",
                    "owned_from_str", "slice_owned", "recv_owned_bytes"}
