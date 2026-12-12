@@ -101,7 +101,9 @@ fn cleanup_addressing_needed(st: CompilerState, start: i64) -> i64 {
 }
 
 fn bind_cleanup_place(st: CompilerState, binding: i64, borrowed: bool) {
-    if binding < 0 || read_state_cell(st.cleanup_addressing) == 0 || !var_mutable(st, binding) { return }
+    if binding < 0 || !var_mutable(st, binding) { return }
+    if read_state_cell(st.cleanup_addressing) == 0 &&
+        (read_state_cell(st.unwind_defers) == 0 || !type_is_unique(st, var_type(st, binding))) { return }
     let ty = var_type(st, binding)
     if ty < 0 { return }
     let ptr = new_temporary(st)
@@ -292,6 +294,18 @@ fn emit_defer_callback(st: CompilerState, pos: i64, captures: i64, body: String,
         buf_push_str(initializers, f" {field}=(var {name})")
         buf_push_str(locals, f"LET {name} {kir} (field (var $env) {field} {i64_text(index)})\n")
         index += 1
+        // Explicit deferred moves also update the original owner's flags.
+        let plan = ivec_get(st.var_drop_plans, binding)
+        let mut j = 0
+        while plan != 0 && j < svec_len(plan) {
+            let flag = svec_get(plan, j + 1)
+            let slot = f"capture{i64_text(index)}"
+            buf_push_str(fields, f" {slot}:ptr_mut:i64")
+            buf_push_str(initializers, f" {slot}=(var {flag})")
+            buf_push_str(locals, f"LET {flag} ptr_mut:i64 (field (var $env) {slot} {i64_text(index)})\n")
+            index += 1
+            j += 3
+        }
         i += 1
     }
     let mut entry = f"FN {callback} void $record:i64 $reason:i32\n"
@@ -423,7 +437,7 @@ fn affine_drop_plan(st: CompilerState, pos: i64, ty: i64, place: String, plan: i
         // A single index suffices even for very large arrays. 0 = dead, 1 =
         // all live, n + 2 = skip element n.
         let visit = if tracked {
-            f"(if (bin != (var {flag}) (bin + {index} (int 2))) (block (expr {body})))"
+            f"(if (bin != {affine_flag(st, flag)} (bin + {index} (int 2))) (block (expr {body})))"
         } else { f"(expr {body})" }
         drop = f"(with_expr void none (block (let {cursor} i64 (int {count})) (while (bin > {index} (int 0)) (block (update -= {index} (int 1)) {visit}))))"
     } else if drop == "" && (kind == AGG_ENUM || kind == AGG_RESULT || kind == AGG_OPTION) {
@@ -477,6 +491,37 @@ fn drop_in_place(st: CompilerState, pos: i64, ty: i64, value: String) -> String 
         affine_drop_body(plan) + "))"
 }
 
+fn affine_flag(st: CompilerState, name: String) -> String {
+    if read_state_cell(st.unwind_defers) != 0 { return f"(un * (var {name}))" }
+    return f"(var {name})"
+}
+
+fn register_unwind_drop(st: CompilerState, binding: i64, plan: i64) {
+    let pos = ivec_get(st.var_positions, binding)
+    let mut i = 0
+    while i < svec_len(plan) {
+        let flag = svec_get(plan, i + 1)
+        let slot = stack_slot_address(st, pos, "drop_flag:" + flag, "ptr_mut:i64", "(int 1)")
+        emit_stmt(st, "LET", "let", f" {flag} ptr_mut:i64 {slot}")
+        i += 3
+    }
+    let mode = read_state_cell(st.inline_mode)
+    write_state_cell(st.inline_mode, 1)
+    let previous = begin_capture(st)
+    while i > 0 {
+        i -= 3
+        emit_guarded_drop(st, svec_get(plan, i + 1), svec_get(plan, i + 2))
+    }
+    let body = end_capture(st, previous)
+    write_state_cell(st.inline_mode, mode)
+    let captures = ivec_new()
+    let _owner = ivec_push(captures, binding)
+    let mark = emit_defer_callback(st, pos, captures, body, false)
+    emit_control(st, "DEFER", " (defer (block")
+    emit_stmt(st, "EXPR", "expr", f" (call keel_cleanup_unwind_to (var {mark}) (scalar i32 0))")
+    emit_control(st, "ENDDEFER", "))")
+}
+
 fn register_affine_drop(st: CompilerState, binding: i64) {
     if binding < 0 || !type_is_unique(st, var_type(st, binding)) { return }
     if linear_obligation(st, var_type(st, binding)) == 1 { return }
@@ -485,6 +530,10 @@ fn register_affine_drop(st: CompilerState, binding: i64) {
     let plan = svec_new()
     affine_drop_plan(st, ivec_get(st.var_positions, binding), var_type(st, binding), var_kir_value(st, binding), plan, true)
     ivec_set(st.var_drop_plans, binding, plan)
+    if svec_len(plan) > 0 && read_state_cell(st.unwind_defers) != 0 {
+        register_unwind_drop(st, binding, plan)
+        return
+    }
     let mut i = 0
     while i < svec_len(plan) {
         let flag = svec_get(plan, i + 1)
@@ -497,7 +546,7 @@ fn register_affine_drop(st: CompilerState, binding: i64) {
 }
 
 fn emit_guarded_drop(st: CompilerState, flag: String, drop: String) {
-    emit_control(st, f"IF (bin != (var {flag}) (int 0))", f" (if (bin != (var {flag}) (int 0)) (block")
+    emit_control(st, f"IF (bin != {affine_flag(st, flag)} (int 0))", f" (if (bin != {affine_flag(st, flag)} (int 0)) (block")
     emit_stmt(st, "EXPR", "expr", " " + drop)
     emit_control(st, "ENDIF", "))")
 }
@@ -514,14 +563,14 @@ fn update_affine_drop(st: CompilerState, binding: i64, place: String, replace: b
         let mut target = svec_get(plan, i)
         if !replace && str_starts_with(place, "(ARRAY_GET " + target + " ") {
             let offset = str_slice(place, 12 + str_len(target), str_len(place) - 1)
-            emit_stmt(st, "SET", "set", " (var " + svec_get(plan, i + 1) + ") (bin + " + offset + " (int 2))")
+            emit_stmt(st, "SET", "set", " " + affine_flag(st, svec_get(plan, i + 1)) + " (bin + " + offset + " (int 2))")
             continue
         }
         while target != place && str_starts_with(target, "(field ") { target = field_base_fragment(target) }
         if target != place { continue }
         let flag = svec_get(plan, i + 1)
         if replace { emit_guarded_drop(st, flag, svec_get(plan, i + 2)) }
-        emit_stmt(st, "SET", "set", " (var " + flag + ") " + (if replace { "(int 1)" } else { "(int 0)" }))
+        emit_stmt(st, "SET", "set", " " + affine_flag(st, flag) + " " + (if replace { "(int 1)" } else { "(int 0)" }))
     }
 }
 
@@ -535,9 +584,9 @@ fn replace_array_element(st: CompilerState, pos: i64, binding: i64, places: i64,
             if svec_get(plan, i) == svec_get(places, 0) {
                 let flag = svec_get(plan, i + 1)
                 let offset = svec_get(places, 1)
-                let same = f"(bin == (var {flag}) (bin + {offset} (int 2)))"
+                let same = f"(bin == {affine_flag(st, flag)} (bin + {offset} (int 2)))"
                 emit_control(st, "IF " + same, " (if " + same + " (block")
-                emit_stmt(st, "SET", "set", f" (var {flag}) (int 1)")
+                emit_stmt(st, "SET", "set", f" {affine_flag(st, flag)} (int 1)")
                 emit_control(st, "ELSE", ") (block")
                 emit_stmt(st, "EXPR", "expr", " " + drop)
                 emit_control(st, "ENDIF", "))")

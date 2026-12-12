@@ -323,3 +323,37 @@ fn main() {
     println("0")
 }
 """, [1, 2, 0, 3])
+
+    def test_panic_uses_current_owner_and_move_flags(self):
+        self.use_bundled_sources()
+        self.RESOURCE = "import std.err.{isolate}\n" + self.RESOURCE
+        self.assert_drops("""
+fn crash() -> i64 {
+    let mut t = Ticket { n: 1 }
+    t = Ticket { n: 2 }
+    let p = Pair { first: Ticket { n: 3 }, second: Ticket { n: 4 } }
+    let moved = move p.first
+    moved.destroy()
+    assert_msg(false, "stop")
+    return 0
+}
+fn main() {
+    let trapped = isolate[i64](|| { crash() })
+    assert(trapped.is_err())
+    println("0")
+}
+""", [1, 3, 4, 2, 0])
+
+    def test_loop_break_and_continue(self):
+        self.assert_drops("""
+fn main() {
+    let mut i = 0
+    while i < 3 {
+        i += 1
+        let t = Ticket { n: i }
+        if i == 1 { continue }
+        break
+    }
+    println("0")
+}
+""", [1, 2, 0])
