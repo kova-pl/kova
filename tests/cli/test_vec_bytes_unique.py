@@ -81,7 +81,7 @@ fn main() {{
         deleted = {"try_owned_with_capacity", "try_clone_owned", "owned_with_capacity",
                    "owned_from_str", "slice_owned", "recv_owned_bytes"}
         for path in (ROOT / "std").rglob("*.kova"):
-            methods = set(re.findall(r"^\s*pub fn (\w+)\b", path.read_text(), re.M))
+            methods = set(re.findall(r"(?:\bfn\s+|\.\s*)(\w+)\s*\(", path.read_text(), re.M))
             self.assertFalse(deleted & methods, path)
         self.assertIn("pub fn slice_copy(", (ROOT / "std/bytes/bytes.kova").read_text())
         self.assertIn("pub fn from_owned(", (ROOT / "std/sys/verified_frame.kova").read_text())
