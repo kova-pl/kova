@@ -418,7 +418,7 @@ fn check_spawn() {
         self.write("provider.bmeta", json.dumps(document))
         self.run_kova("check", consumer)  # v1 summaries remain readable
 
-    def test_version_two_requires_an_explicit_fact_section(self):
+    def test_version_three_requires_an_explicit_fact_section(self):
         source = self.write("provider.kova", "package provider\nfn helper() -> i64 { return 0 }\n")
         document = self.emit(source)
         self.assertEqual(document["version"], 3)
@@ -427,6 +427,12 @@ fn check_spawn() {
         consumer = self.write("consumer.kova", "import provider\nfn main() -> i64 { return 0 }\n")
         self.write("provider.bmeta", json.dumps(document))
         self.run_kova("check", consumer)
+        stale = copy.deepcopy(document)
+        stale["summary"]["bmeta_layers"]["abi"] = "l3_abi_v2"
+        self.write("provider.bmeta", json.dumps(stale))
+        result = self.run_kova("check", consumer, "--format=json", status=1)
+        self.assertIn("l3_abi_v3", result.stdout)
+        self.assertEqual([item["code"] for item in json.loads(result.stdout)["diagnostics"]], ["E0890"])
         del document["summary"]["semantic_facts"]
         self.write("provider.bmeta", json.dumps(document))
         result = self.run_kova("check", consumer, "--format=json", status=1)
