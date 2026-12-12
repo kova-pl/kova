@@ -70,6 +70,8 @@ struct KirVerifyWalk {
     names: i64,
     types: i64,
     previous: i64,
+    binding_versions: i64,
+    next_binding_version: StateCell,
     count: StateCell,
     problem: i64,
     result: String,
@@ -183,6 +185,14 @@ fn kir_verify_bind(w: KirVerifyWalk, name: String, ty: String) -> void {
     }
     ivec_set(w.heads, slot, id)
     write_state_cell(w.count, id + 1)
+    if w.stage == KIR_VERIFY_CLEANUP {
+        // The undo log reuses slots after a scope closes. A cleanup match
+        // must keep the original binding identity even across that reuse.
+        let version = read_state_cell(w.next_binding_version)
+        if id == ivec_len(w.binding_versions) { let _ = ivec_push(w.binding_versions, version) }
+        else { ivec_set(w.binding_versions, id, version) }
+        write_state_cell(w.next_binding_version, version + 1)
+    }
 }
 
 fn kir_verify_restore(w: KirVerifyWalk, base: i64) -> void {
@@ -357,15 +367,18 @@ fn kir_verify_cleanup_merge(w: KirVerifyWalk, left: String, right: String) -> St
 }
 
 fn kir_verify_cleanup_node(w: KirVerifyWalk, name: String) -> String {
-    return "(var " + fmt_i64(kir_verify_local_id(w, name)) + ")"
+    let id = kir_verify_local_id(w, name)
+    return if id < 0 { "" } else { "(var " + fmt_i64(ivec_get(w.binding_versions, id)) + ")" }
 }
 
 fn kir_verify_cleanup_assignment(w: KirVerifyWalk, form: SnapshotForm, place: i64) {
     if body_token(form, place + 1) != "var" { return }
     if svec_get(w.cleanup, 1) == "" && w.cleanup_ancestors.len() == 0 { return }
     let node = kir_verify_cleanup_node(w, body_token(form, place + 2))
+    if node == "" { return }
     if svec_get(w.cleanup, 1) == node {
         kir_verify_problem(w, "reassignment of a registered cleanup node")
+        return
     }
     for ancestor in w.cleanup_ancestors {
         if svec_get(ancestor, 1) == node {
@@ -873,6 +886,8 @@ fn kir_verify_lines_impl(forms: Vec[String], fallback: String, stage: i64,
         enums: sym_index_new(), arrays: sym_index_new(), array_elements: svec_new(),
         fields: sym_index_new(), field_types: svec_new(), locals: sym_index_new(),
         heads: ivec_new(), names: svec_new(), types: svec_new(), previous: ivec_new(),
+        binding_versions: if stage == KIR_VERIFY_CLEANUP { ivec_new() } else { 0 },
+        next_binding_version: if stage == KIR_VERIFY_CLEANUP { new_state_cell(0) } else { StateCell { storage: 0 } },
         count: new_state_cell(0), problem: svec_new(), result: "", loop_break: StateCell { storage: 0 }, deferred: false,
     }
     for raw in forms {
