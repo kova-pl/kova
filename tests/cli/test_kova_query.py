@@ -111,6 +111,9 @@ impl Wrapper[Option[i64]] { pub fn unwrap(self) -> i64 { return 0 } }
         version = generator.VERSION.search((ROOT / "compiler/kova_s1.kova").read_text())[1]
         first = generator.index_bytes(rows, version)
         self.assertEqual(first, generator.index_bytes(dict(reversed(list(rows.items()))), version))
+        if BIN.is_file():
+            self.assertTrue(first == find_file(INDEX_NAME).read_bytes(),
+                            "the compiler's offline index is stale for this SDK surface")
         index = json.loads(first)
         self.assertEqual(index["schema_version"], 2)
         self.assertRegex(index["fingerprint"], r"^[0-9a-f]{16}$")
@@ -284,6 +287,11 @@ class KovaQueryTests(unittest.TestCase):
         self.assertIn("destroy(", self.run_query("Vec", "--full").stdout.decode())
         limited, = self.query_json("Vec", "--limit=8")["results"]
         self.assertEqual(limited["card"]["members"], methods[:8])
+        preview, = self.query_json("std.url.Url")["results"]
+        expanded, = self.query_json("std.url.Url", "--full")["results"]
+        fields = expanded["card"]["fields"]
+        self.assertGreater(len(fields), len(preview["card"]["fields"]))
+        self.assertEqual(self.query_json("std.url.Url", "--limit=5")["results"][0]["card"]["fields"], fields[:5])
         for name in ("push", "sort_by_no_suspend", "try_push_observed"):
             with self.subTest(name=name):
                 method, = self.query_json("Vec." + name)["results"]
@@ -410,7 +418,12 @@ class KovaQueryTests(unittest.TestCase):
                     self.assertEqual(json.loads(result.stdout)["results"][0]["symbol"], "std.collections.Vec")
             missing_index = self.run_query("Vec", "--json", status=1, binary=binary, cwd=root, env=env)
             self.assertIs(json.loads(missing_index.stdout)["ok"], False)
-            moved.rename(index)
+            shared = root / "share/kova/index" / INDEX_NAME
+            shared.parent.mkdir(parents=True)
+            moved.rename(shared)
+            shared_result = self.run_query("Vec", "--json", binary=binary, cwd=root, env=env)
+            self.assertEqual(json.loads(shared_result.stdout)["results"][0]["symbol"], "std.collections.Vec")
+            shared.rename(index)
             original = index.read_bytes()
             directory = json.loads(original)["directory"]
             offset, _ = map(int, directory["e:arc"].split(",")[0].split(":"))
