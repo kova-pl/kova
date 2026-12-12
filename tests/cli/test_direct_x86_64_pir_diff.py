@@ -19,6 +19,8 @@ MACOS = "x86_64-apple-darwin"
 # spans and an explicit scalar switch, reaches both emitters.
 KIR = '''KIR 2
 STRUCT Triple a:i64 b:i64 c:i64
+STRUCT ThreeBytes a:u8 b:u8 c:u8
+STRUCT FloatField x:f32
 TRAIT Scorer [ score(i64)->i64 ]
 STRUCT BonusScorer bonus:i64
 ; @file 0 "main.kova"
@@ -54,6 +56,12 @@ ENDFN
 ; @loc 1 26 1 pub
 FN pack struct:Triple a:i64 b:i64 c:i64
 RET (struct Triple a=(var a) b=(var b) c=(var c))
+ENDFN
+FN small_then_int i64 a:struct:ThreeBytes value:i64
+RET (bin + (cast i64 (field (var a) c 2)) (var value))
+ENDFN
+FN int_then_float i64 guard:i64 value:struct:FloatField
+RET (bin + (var guard) (cast i64 (field (var value) x 0)))
 ENDFN
 ; @loc 0 5 1 pub
 FN message str
@@ -245,6 +253,10 @@ struct string_value { const char *data; uint64_t owner; uint32_t length, flags; 
 _Static_assert(sizeof(struct string_value) == 24, "Kova String ABI");
 struct string_value keel_fn_message(void);
 int64_t keel_fn_entry(int64_t);
+struct three_bytes { uint8_t a, b, c; };
+struct float_field { float x; };
+int64_t keel_fn_small_then_int(struct three_bytes, int64_t);
+int64_t keel_fn_int_then_float(int64_t, struct float_field);
 
 // These are the only runtime hooks used by the fixture.
 void *keel_arena_alloc(void *manager, int64_t size) {
@@ -260,6 +272,8 @@ void keel_trap_with_kind(int kind, const char *message) {
 int main(void) {
     const struct string_value string = keel_fn_message();
     if (string.length != 24 || memcmp(string.data, "abcdefghijklmnopqrstuvwx", 24)) return 1;
+    if (keel_fn_small_then_int((struct three_bytes){1, 2, 3}, 39) != 42) return 2;
+    if (keel_fn_int_then_float(39, (struct float_field){3.0f}) != 42) return 3;
     printf("%lld %lld %lld\\n", (long long)keel_fn_entry(-1),
            (long long)keel_fn_entry(7), (long long)keel_fn_entry(3));
     return 0;
@@ -392,6 +406,21 @@ class DirectPirDifferential(CompilerTest):
         ))
         self.assertEqual(pir.read_bytes(), legacy.read_bytes())
         self.check_object(pir, LINUX, subprograms=True)
+
+    def test_sysv_saves_register_arguments_before_copying_aggregates(self):
+        obj = self.direct("pir")
+        small = self.command(
+            self.objdump, "--disassemble-symbols=keel_fn_small_then_int", obj, read=True,
+        )
+        spill = re.search(r"\bmovq\s+%rsi,\s*-\w+\(%rbp\)", small)
+        copy = re.search(r"\brep\s+movsb\b", small)
+        self.assertIsNotNone(spill, small)
+        self.assertIsNotNone(copy, small)
+        self.assertLess(spill.start(), copy.start())
+        sse = self.command(
+            self.objdump, "--disassemble-symbols=keel_fn_int_then_float", obj, read=True,
+        )
+        self.assertRegex(sse, r"\bmovss\s+%xmm0,\s*-\w+\(%rbp\)")
 
     def test_mutation_through_prepublication_alias_rejects_both_consumers(self):
         for action in ("mutate-encode", "mutate-direct"):
