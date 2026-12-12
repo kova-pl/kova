@@ -5,7 +5,6 @@ package std.sync
 import std.time.{Deadline}
 import channel
 
-import std.collections.{Vec}
 import std.mem.{__alloc_state, __free_state}
 import std.internal.rt.{keel_sync_completion_create, keel_sync_completion_complete}
 import std.internal.rt.{keel_sync_completion_destroy}
@@ -282,34 +281,16 @@ impl[T] Mutex[T] {
     }
 }
 
-fn sync_cell_create[T](value: T) -> Vec[T] {
-    let cell = Vec[T].with_capacity(1)
-    cell.push(value)
-    return cell
-}
-
-fn sync_cell_get[T](cell: Vec[T]) -> T {
-    return cell.index_get(0)
-}
-
-fn sync_cell_set[T](cell: Vec[T], value: T) -> void {
-    let _ = cell.set(0, value)
-}
-
-fn sync_i64_cell_create(value: i64) -> Vec[i64] {
-    return sync_cell_create[i64](value)
-}
-
 // `call_once` keeps the gate held while running f so every other caller
 // observes a fully initialized side effect.
 pub struct Once {
     gate: CoMutex,
-    done: Vec[i64],
+    done: LockSlot[i64],
 }
 
 impl Once {
     pub fn new() -> Once {
-        return Once { gate: CoMutex.create(), done: sync_i64_cell_create(0) }
+        return Once { gate: CoMutex.create(), done: LockSlot[i64].new(0) }
     }
 
     @doc(hidden)
@@ -318,18 +299,18 @@ impl Once {
     pub fn call_once(self, f: fn() -> void) -> bool {
         self.gate.lock()
         defer self.gate.unlock()
-        if sync_cell_get[i64](self.done) != 0 {
+        if self.done.get() != 0 {
             return false
         }
         f()
-        sync_cell_set[i64](self.done, 1)
+        self.done.set(1)
         return true
     }
 
     pub fn is_done(self) -> bool {
         self.gate.lock()
         defer self.gate.unlock()
-        return sync_cell_get[i64](self.done) != 0
+        return self.done.get() != 0
     }
 
     pub fn destroy(self) -> void {
@@ -344,7 +325,7 @@ impl Once {
 // single-use: once it reaches zero, later positive adds are not observable.
 pub struct WaitGroup {
     gate: CoMutex,
-    count_cell: Vec[i64],
+    count_cell: LockSlot[i64],
     finished: Completion,
 }
 
@@ -352,7 +333,7 @@ impl WaitGroup {
     pub fn new() -> WaitGroup {
         return WaitGroup {
             gate: CoMutex.create(),
-            count_cell: sync_i64_cell_create(0),
+            count_cell: LockSlot[i64].new(0),
             finished: Completion.create(),
         }
     }
@@ -363,19 +344,19 @@ impl WaitGroup {
     fn add_checked(self, delta: i64) -> bool {
         self.gate.lock()
         defer self.gate.unlock()
-        let current = sync_cell_get[i64](self.count_cell)
+        let current = self.count_cell.get()
         let Some(next) = current.checked_add(delta) else { return false }
         if next < 0 {
             return false
         }
         if next == 0 {
-            sync_cell_set[i64](self.count_cell, 0)
+            self.count_cell.set(0)
             if current > 0 {
                 self.finished.complete()
             }
             return true
         }
-        sync_cell_set[i64](self.count_cell, next)
+        self.count_cell.set(next)
         return true
     }
 
@@ -389,7 +370,7 @@ impl WaitGroup {
 
     pub fn wait(self) -> Result[void, SyncErr] {
         self.gate.lock()
-        let remaining = sync_cell_get[i64](self.count_cell)
+        let remaining = self.count_cell.get()
         self.gate.unlock()
         if remaining == 0 {
             return Ok(void)
@@ -400,7 +381,7 @@ impl WaitGroup {
     pub fn count(self) -> i64 {
         self.gate.lock()
         defer self.gate.unlock()
-        return sync_cell_get[i64](self.count_cell)
+        return self.count_cell.get()
     }
 
     pub fn destroy(self) -> void {

@@ -4,7 +4,7 @@ package std.sync
 
 import locks
 
-import std.collections.{HashMap, Vec}
+import std.collections.{HashMap, Deque}
 
 pub struct WatchUpdate[T] {
     pub value: T,
@@ -15,16 +15,16 @@ pub struct WatchUpdate[T] {
 // so a returned update is always internally consistent.
 pub struct Watch[T] {
     gate: CoMutex,
-    value_cell: Vec[T],
-    version_cell: Vec[i64],
+    value_cell: LockSlot[T],
+    version_cell: LockSlot[i64],
 }
 
 impl[T] Watch[T] {
     pub fn new(initial: T) -> Watch[T] {
         return Watch[T] {
             gate: CoMutex.create(),
-            value_cell: sync_cell_create[T](initial),
-            version_cell: sync_i64_cell_create(0),
+            value_cell: LockSlot[T].new(initial),
+            version_cell: LockSlot[i64].new(0),
         }
     }
 
@@ -34,22 +34,22 @@ impl[T] Watch[T] {
     pub fn send(self, value: T) -> i64 {
         self.gate.lock()
         defer self.gate.unlock()
-        sync_cell_set[T](self.value_cell, value)
-        let next = sync_cell_get[i64](self.version_cell) + 1
-        sync_cell_set[i64](self.version_cell, next)
+        self.value_cell.set(value)
+        let next = self.version_cell.get() + 1
+        self.version_cell.set(next)
         return next
     }
 
     pub fn borrow(self) -> T {
         self.gate.lock()
         defer self.gate.unlock()
-        return sync_cell_get[T](self.value_cell)
+        return self.value_cell.get()
     }
 
     pub fn version(self) -> i64 {
         self.gate.lock()
         defer self.gate.unlock()
-        return sync_cell_get[i64](self.version_cell)
+        return self.version_cell.get()
     }
 
     pub fn has_changed(self, seen_version: i64) -> bool {
@@ -59,12 +59,12 @@ impl[T] Watch[T] {
     pub fn recv_if_changed(self, seen_version: i64) -> Option[WatchUpdate[T]] {
         self.gate.lock()
         defer self.gate.unlock()
-        let current = sync_cell_get[i64](self.version_cell)
+        let current = self.version_cell.get()
         if current == seen_version {
             return None
         }
         return Some(WatchUpdate[T] {
-            value: sync_cell_get[T](self.value_cell),
+            value: self.value_cell.get(),
             version: current,
         })
     }
@@ -98,10 +98,10 @@ fn flight_words_per_entry() -> i64 { return 6 }
 // entries are retained until their waiters have read the result, then reused.
 pub struct SingleFlight[V] {
     gate: CoMutex,
-    entries: Vec[i64],
-    free: Vec[i64],
-    values: Vec[V],
-    value_free: Vec[i64],
+    entries: Deque[i64],
+    free: Deque[i64],
+    values: Deque[V],
+    value_free: Deque[i64],
     calls: HashMap[String, i64],
 }
 
@@ -109,10 +109,10 @@ impl[V] SingleFlight[V] {
     pub fn new() -> SingleFlight[V] {
         return SingleFlight[V] {
             gate: CoMutex.create(),
-            entries: Vec[i64].create(),
-            free: Vec[i64].create(),
-            values: Vec[V].create(),
-            value_free: Vec[i64].create(),
+            entries: Deque[i64].create(),
+            free: Deque[i64].create(),
+            values: Deque[V].create(),
+            value_free: Deque[i64].create(),
             calls: HashMap[String, i64].create(),
         }
     }
@@ -125,7 +125,7 @@ impl[V] SingleFlight[V] {
     }
 
     fn entry_word(self, slot: i64, offset: i64) -> i64 {
-        return self.entries.index_get(self.entry_index(slot, offset))
+        return self.entries.iter_get(self.entry_index(slot, offset))
     }
 
     fn set_entry_word(self, slot: i64, offset: i64, value: i64) -> void {
@@ -133,19 +133,19 @@ impl[V] SingleFlight[V] {
     }
 
     fn alloc_entry(self) -> i64 {
-        let Some(slot) = self.free.pop() else {
+        let Some(slot) = self.free.pop_back() else {
             let base = self.entries.len() / flight_words_per_entry()
             // Each slot can retire one entry index and at most one value
             // index. Reserve for all slots before adding another one.
-            self.free.reserve(base + 1)
-            self.value_free.reserve(base + 1)
-            self.entries.reserve(self.entry_index(base + 1, 0))
-            self.entries.push(0)
-            self.entries.push(-1)
-            self.entries.push(0)
-            self.entries.push(0)
-            self.entries.push(0)
-            self.entries.push(0)
+            assert(self.free.reserve(base + 1 - self.free.len()).is_ok())
+            assert(self.value_free.reserve(base + 1 - self.value_free.len()).is_ok())
+            assert(self.entries.reserve(self.entry_index(base + 1, 0) - self.entries.len()).is_ok())
+            self.entries.push_back(0)
+            self.entries.push_back(-1)
+            self.entries.push_back(0)
+            self.entries.push_back(0)
+            self.entries.push_back(0)
+            self.entries.push_back(0)
             return base
         }
         return slot
@@ -169,7 +169,7 @@ impl[V] SingleFlight[V] {
         }
         let value_index = self.entry_word(slot, flight_value_word())
         if value_index >= 0 {
-            self.value_free.push(value_index)
+            self.value_free.push_back(value_index)
         }
         self.set_entry_word(slot, flight_signal_word(), 0)
         self.set_entry_word(slot, flight_value_word(), -1)
@@ -177,7 +177,7 @@ impl[V] SingleFlight[V] {
         self.set_entry_word(slot, flight_active_word(), 0)
         self.set_entry_word(slot, flight_done_word(), 0)
         self.set_entry_word(slot, flight_failed_word(), 0)
-        self.free.push(slot)
+        self.free.push_back(slot)
     }
 
     fn signal_waiters(self, slot: i64, count: i64) -> void {
@@ -195,14 +195,14 @@ impl[V] SingleFlight[V] {
 
     fn store_value(self, slot: i64, value: V) -> void {
         let mut index = 0
-        match self.value_free.pop() {
+        match self.value_free.pop_back() {
             Some(reused) => {
                 index = reused
                 let _ = self.values.set(index, value)
             },
             None => {
                 index = self.values.len()
-                self.values.push(value)
+                self.values.push_back(value)
             },
         }
         self.set_entry_word(slot, flight_value_word(), index)
@@ -235,7 +235,7 @@ impl[V] SingleFlight[V] {
         // Copy before the last waiter can recycle the index and before any
         // other caller can replace or grow the values buffer.
         let result: Option[V] = if status == 1 && !failed && value_index >= 0 {
-            Some(self.values.index_get(value_index))
+            Some(self.values.iter_get(value_index))
         } else { None }
 
         let waiters = self.entry_word(slot, flight_waiters_word()) - 1
@@ -340,13 +340,13 @@ impl[V] SingleFlight[V] {
         let mut index = 0
         while index < total {
             let base = index * flight_words_per_entry()
-            let completion = entries.index_get(base + flight_signal_word())
-            let value_index = entries.index_get(base + flight_value_word())
+            let completion = entries.iter_get(base + flight_signal_word())
+            let value_index = entries.iter_get(base + flight_value_word())
             if completion != 0 {
                 Semaphore { handle: OpaqueHandle[SemaphoreTag].from_raw(completion), owned: true }.destroy()
             }
             if value_index >= 0 {
-                value_free.push(value_index)
+                value_free.push_back(value_index)
             }
             index += 1
         }
