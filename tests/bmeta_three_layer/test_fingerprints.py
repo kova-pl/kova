@@ -132,7 +132,7 @@ fn main() -> i64 {
                         source.write_text(f"""package sample
 struct Row {{ x: i64 }}
 fn update({params}) -> i64 {{ n += 1; return r.x }}
-fn probe(r: ref mut Row) -> i64 {{ return update({args}) }}
+fn probe(mut r: ref mut Row) -> i64 {{ return update({args}) }}
 """)
                         cmd = [COMPILER, "build", source, "--emit-obj", f"--opt={opt}",
                                "-o", source.with_suffix(".o")]
