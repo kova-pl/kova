@@ -181,10 +181,25 @@ fn parse_no_argument_method(st: CompilerState, pos: i64, name: String) -> bool {
 
 fn parse_slice_method(st: CompilerState, pos: i64, ty: i64, receiver: String, name: String) -> String {
     let empty = str_eq(name, "is_empty")
-    if !empty && !str_eq(name, "len") { return "" }
+    let pointer = aggregate_kind(st, ty) == AGG_SLICE && str_eq(name, "as_ptr")
+    if !pointer && !empty && !str_eq(name, "len") { return "" }
     if !parse_no_argument_method(st, pos, name) {
         set_last_ty(st, -1)
         return if empty { "(bool 0)" } else { "(int 0)" }
+    }
+    if pointer {
+        // Project the data word even for an empty slice. Never index element zero.
+        let result = raw_pointer_type(st, pos, type_component(st, ty, 0), false)
+        let symbol = buf_new()
+        buf_push_str(symbol, "$ffi.slice_ptr.")
+        mangle_type(st, symbol, ty)
+        let intrinsic = buf_as_str(symbol)
+        let declaration = "EXT " + intrinsic + " " + ty_to_kir(st, result) + " " + ty_to_kir(st, ty)
+        if find_member_name(st.closure_functions, declaration) < 0 {
+            let _entry = svec_push(st.closure_functions, declaration)
+        }
+        set_last_ty(st, result)
+        return "(call " + intrinsic + " " + receiver + ")"
     }
     let result_ty = if empty { 2 } else { 0 }
     set_last_ty(st, result_ty)

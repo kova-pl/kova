@@ -531,12 +531,21 @@ fn c_abi_type(st: CompilerState, ty: i64, allow_void: bool) -> bool {
     return aggregate_kind(st, ty) != AGG_ARRAY && c_layout_type(st, ty, allow_void, true, 0)
 }
 
-fn c_layout_type(st: CompilerState, ty: i64, allow_void: bool, allow_transparent: bool, depth: i64) -> bool {
+fn c_layout_type(st: CompilerState, ty: i64, allow_void: bool, direct: bool, depth: i64) -> bool {
     if ty < 0 || depth > MAX_C_LAYOUT_DEPTH { return false }
     if ty == TY_VOID { return allow_void }
+    // Only a direct String argument has a C string adapter. Embedded
+    // strings retain Kova storage and cannot alias a C pointer field.
+    if ty == TY_STRING { return direct }
+    if aggregate_kind(st, ty) == AGG_RAW_POINTER {
+        // Inspect a C pointee at the ABI boundary. Nested pointers break
+        // layout cycles and their declarations are checked by validate_layout.
+        let element = type_component(st, ty, 0)
+        return depth != 0 || !direct || aggregate_kind(st, element) != AGG_C_STRUCT ||
+            c_layout_type(st, element, false, false, depth + 1)
+    }
     if (is_integer_type(ty) && configured_integer_bit_width(st, ty) <= 64) || is_float_type(ty) ||
-        ty == TY_CHAR || ty == TY_BOOL || ty == TY_STRING ||
-        aggregate_kind(st, ty) == AGG_RAW_POINTER { return true }
+        ty == TY_CHAR || ty == TY_BOOL { return true }
     if c_function_pointer(st, ty) {
         let types = member_types(st, ty)
         if !c_layout_type(st, ivec_get(types, 0), true, true, depth + 1) { return false }
@@ -548,22 +557,16 @@ fn c_layout_type(st: CompilerState, ty: i64, allow_void: bool, allow_transparent
         return true
     }
     if aggregate_kind(st, ty) == AGG_ARRAY {
-        return type_component(st, ty, 1) > 0 &&
+        return !direct && type_component(st, ty, 1) > 0 &&
             c_layout_type(st, type_component(st, ty, 0), false, false, depth + 1)
     }
-    if !is_struct_type(st, ty) { return false }
+    if aggregate_kind(st, ty) != AGG_C_STRUCT { return false }
     let entry = aggregate_entry(st, ty)
-    let subject = ivec_get(entry, 0) - 1
-    let repr = annotation_named(st, subject, "repr")
-    let transparent = repr != 0 && str_eq(annotation_mode(st, repr), "transparent")
-    if aggregate_kind(st, ty) != AGG_C_STRUCT && (!allow_transparent || !transparent) {
-        return false
-    }
     let fields = member_types(st, ty)
     if ivec_len(fields) == 0 || has_decl_flag(ivec_get(entry, 7), 8) { return false }
     let mut i = 0
     while i < ivec_len(fields) {
-        if !c_layout_type(st, ivec_get(fields, i), transparent, transparent, depth + 1) { return false }
+        if !c_layout_type(st, ivec_get(fields, i), false, false, depth + 1) { return false }
         i += 1
     }
     return true
@@ -620,7 +623,8 @@ fn emit_function_attributes(st: CompilerState, id: i64, external: bool) {
     let mut i = 0
     while compatible && i < ivec_len(types) {
         let param = ivec_get(types, i)
-        compatible = c_abi_type(st, param, false)
+        compatible = c_abi_type(st, param, false) &&
+            ivec_get(ivec_get(st.fn_param_mut, id), i) == 0 && ivec_get(ivec_get(st.fn_moves, id), i) == 0
         i += 1
     }
     let symbol = export_symbol(st, exporting, id)
@@ -973,7 +977,7 @@ fn check_indirect_call_effects(st: CompilerState, pos: i64, name: String, value:
         if !has_decl_flag(effects, 1) { check_live_sync_lock_guards(st, pos, name) }
         if read_state_cell(st.guard_depth) > 0 { validate_call_effects(st, pos, name, effects) }
     } else {
-        if !forwarded_effect_parameter(st, value) && (!has_decl_flag(effects, 4) || has_decl_flag(effects, 8)) {
+        if !forwarded_effect_parameter(st, value) && (!has_decl_flag(effects, 4) || has_decl_flag(effects, FN_ABI_EXTERN_C)) {
             note_body_effect(st, pos, name + " (unknown callback)", BODY_EFFECT_IO)
         }
         check_call_effects(st, pos, name, effects)
@@ -994,7 +998,7 @@ fn note_indirect_io(st: CompilerState, pos: i64, name: String, value: String, ef
         }
     } else if target < 0 {
         body_effect_dependency(st, pos, name, -target, BODY_EFFECT_IO)
-    } else if !has_decl_flag(effects, 4) || has_decl_flag(effects, 8) {
+    } else if !has_decl_flag(effects, 4) || has_decl_flag(effects, FN_ABI_EXTERN_C) {
         note_body_effect(st, pos, name + " (unknown callback)", BODY_EFFECT_IO)
     }
 }

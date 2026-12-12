@@ -9,7 +9,7 @@ import std.collections.{HashMap, Vec}
 import std.crypto.{blake3_hex}
 import std.json.{JsonCursor, JsonDecodeErr}
 
-const FACT_WIRE_VERSION: i64 = 2
+const FACT_WIRE_VERSION: i64 = 3
 const FACT_WIRE_MAX_INT: i64 = 9223372036854775807
 const FACT_WIRE_TARGET_ERROR: String = "semantic fact layout target differs from the active compilation"
 const FACT_WIRE_ID_ERROR: String = "KFCT0003: invalid or transient identity in semantic facts"
@@ -82,7 +82,7 @@ pub fn bmeta_query_function_facts(facts: BmetaSemanticFacts, identity: StableIte
 }
 
 fn bmeta_fact_digest(owner: String, target: String, rows: String) -> String {
-    return blake3_hex("kova.semantic-facts.v2\n" + owner + "\n" + target + "\n" + rows)
+    return blake3_hex("kova.semantic-facts.v3\n" + owner + "\n" + target + "\n" + rows)
 }
 
 fn bmeta_fact_before(left: String, right: String) -> bool {
@@ -273,11 +273,13 @@ fn bmeta_read_function_facts(cursor: JsonCursor) -> Result[HirFunctionFacts, Jso
     let trap_free = (try bmeta_fact_optional_bool(cursor)) == Some(true)
     let edges = try bmeta_fact_optional_int(cursor, 7)
     let quiescent = try bmeta_fact_optional_bool(cursor)
+    let may_block = try bmeta_fact_optional_bool(cursor)
+    let may_panic = try bmeta_fact_optional_bool(cursor)
     try bmeta_fact_end(cursor)
     return Ok(HirFunctionFacts {
         effects: FnEffectCostFact {
             allocation_upper_bound: allocation, copy_bytes_upper_bound: copy_bytes, may_suspend: suspend,
-            scoped_mut_mask: scoped, trap_free: trap_free,
+            scoped_mut_mask: scoped, trap_free: trap_free, may_block: may_block, may_panic: may_panic,
         },
         cleanup: PrefixCleanupQuiescenceFact { cleanup_edges: edges, cancel_quiescent: quiescent },
     })
@@ -292,7 +294,7 @@ fn bmeta_read_fact_item(cursor: JsonCursor, owner: String) -> Result[BmetaFactIt
         return Err(JsonDecodeErr.InvalidSyntax)
     }
     let identity = StableItemIdentity {
-        package_path: owner, item_kind: kind, canonical_name: name, signature_digest_hex: signature, ir_schema_version: 2,
+        package_path: owner, item_kind: kind, canonical_name: name, signature_digest_hex: signature, ir_schema_version: 3,
     }
     try bmeta_fact_next(cursor)
     try cursor.expect_array_start()
@@ -391,6 +393,9 @@ fn bmeta_fact_decl_key(record: String, kind: String) -> Result[String, String] {
 }
 
 fn bmeta_decode_fact_section(summary: String, owner: String, required: bool) -> Result[Option[BmetaSemanticFacts], String] {
+    if required && build_json_text(build_json_raw(summary, "bmeta_layers"), "abi") != "l3_abi_v3" {
+        return Err("incompatible bmeta ABI: expected l3_abi_v3; rebuild dependency")
+    }
     let input = build_json_raw(summary, "semantic_facts")
     if input == "" {
         if required { return Err(FACT_WIRE_ID_ERROR) }

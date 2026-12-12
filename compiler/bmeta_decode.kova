@@ -10,6 +10,7 @@ import host_frontend_cache
 import runtime_abi
 import state
 import aggregates
+import const_generics
 import lexer
 import kinds
 
@@ -88,13 +89,15 @@ fn bmeta_flag(meta: CompilerState, node: i64) -> bool {
     return ivec_get(node, 0) == TOK_IDENT && str_eq(token_text(meta, ivec_get(node, 1)), "true")
 }
 
-// Lookup shares the same typed rows and validation as the KBM2/CAS reader.
+// Lookup shares the same typed rows and validation as the KBM3/CAS reader.
 // Older JSON manifests have an empty fact section.
 pub fn bmeta_decode_semantic_facts(data: String, expected_target: String) -> Result[Option[BmetaSemanticFacts], String] {
     let document = build_canonical_json(data) catch { return Err(FACT_WIRE_ID_ERROR) }
     let summary = build_json_raw(document, "summary")
     let body = if summary == "" { document } else { summary }
-    let required = build_json_raw(document, "version") == "2"
+    let version = build_json_raw(document, "version")
+    if version != "" && version != "1" && version != "3" { return Err(BMETA_VERSION_ERROR) }
+    let required = version == "3"
     let decoded = try bmeta_decode_fact_section(body, build_json_text(body, "package"), required)
     if let Some(facts) = decoded {
         if !bmeta_fact_target_matches(facts, expected_target) {
@@ -112,10 +115,11 @@ fn bmeta_number(meta: CompilerState, node: i64) -> i64 {
     let mut i = 0
     while i < str_len(text) {
         let byte = str_at(text, i)
-        if !lexer_is_digit(byte) || number > MAX_I64_DECIMAL_PREFIX {
+        if !lexer_is_digit(byte) || number > 922337203685477580 ||
+            (number == 922337203685477580 && byte - BYTE_0 > 7) {
             return -1
         }
-        number = number * 10 + byte - BYTE_0
+        number = number * 10 + (byte - BYTE_0)
         i += 1
     }
     if i == 0 { return -1 }
@@ -140,17 +144,32 @@ fn bmeta_identifier(text: String, qualified: bool) -> bool {
     return !at_start
 }
 
+// Permit quotes only in the canonical callback introducer. The source
+// parser checks the individual parameter and result types after decoding.
+fn bmeta_c_callback(text: String, quote: i64) -> bool {
+    let start = quote - 7
+    let prefix = "extern \"C\" fn("
+    let mut i = start + str_len(prefix)
+    if start < 0 || i >= str_len(text) || (start > 0 && is_alnum(str_at(text, start - 1))) ||
+        str_slice(text, start, i) != prefix { return false }
+    let mut depth = 1
+    while i < str_len(text) && depth > 0 {
+        let byte = str_at(text, i)
+        if byte == TOK_LPAREN { depth += 1 }
+        if byte == TOK_RPAREN { depth -= 1 }
+        i += 1
+    }
+    return depth == 0 && i + 2 < str_len(text) && str_slice(text, i, i + 2) == "->"
+}
+
 fn bmeta_source_type(text: String) -> String {
-    if str_starts_with(text, "new ") {
-        return "ref " + bmeta_source_type(str_slice(text, 4, str_len(text)))
-    }
-    if str_starts_with(text, "heap[") && str_at(text, str_len(text) - 1) == BYTE_RBRACKET {
-        return "ref " + bmeta_source_type(str_slice(text, 5, str_len(text) - 1))
-    }
     let mut i = 0
     while i < str_len(text) {
         let byte = str_at(text, i)
-        if byte == BYTE_QUOTE {
+        if byte == BYTE_DQUOTE {
+            if !bmeta_c_callback(text, i) { return "" }
+            i += 2
+        } else if byte == BYTE_QUOTE {
             i += 1
             if str_at(text, i) == BYTE_BACKSLASH {
                 if char_escape(str_at(text, i + 1)) < 0 { return "" }
@@ -176,7 +195,7 @@ fn bmeta_source_type(text: String) -> String {
 
 fn bmeta_read_effects(meta: CompilerState, node: i64) -> i64 {
     let mask = bmeta_number(meta, bmeta_field(meta, node, "effect_mask"))
-    if mask >= 0 && mask <= 7 { return mask }
+    if mask >= 0 && mask <= 31 { return mask }
     let mut legacy = 0
     if bmeta_flag(meta, bmeta_field(meta, node, "pure")) { legacy += 4 }
     if bmeta_flag(meta, bmeta_field(meta, node, "no_alloc")) { legacy += 2 }
@@ -185,6 +204,8 @@ fn bmeta_read_effects(meta: CompilerState, node: i64) -> i64 {
 }
 
 fn bmeta_write_annotations(out: i64, effects: i64) {
+    if (effects & 8) != 0 { buf_push_str(out, "@bmeta.no_block ") }
+    if (effects & 16) != 0 { buf_push_str(out, "@bmeta.no_panic ") }
     if has_decl_flag(effects, 4) { buf_push_str(out, "@pure ") }
     if has_decl_flag(effects, 2) { buf_push_str(out, "@no_alloc ") }
     if has_decl_flag(effects, 1) { buf_push_str(out, "@no_suspend ") }
@@ -532,7 +553,9 @@ fn bmeta_read_trait(meta: CompilerState, out: i64, node: i64) {
         bound += 1
     }
     buf_push_str(out, " {\n")
-    let associated = bmeta_order_by_ordinal(meta, bmeta_array(bmeta_field(meta, node, "associated_types")), "index")
+    let rows = bmeta_array(bmeta_field(meta, node, "associated_types"))
+    let ordinal = if ivec_len(rows) > 0 && bmeta_field(meta, ivec_get(rows, 0), "decl_index") != 0 { "decl_index" } else { "index" }
+    let associated = bmeta_order_by_ordinal(meta, rows, ordinal)
     let mut i = 0
     while i < ivec_len(associated) {
         let entry = ivec_get(associated, i)
@@ -576,9 +599,259 @@ fn imported_impl(st: CompilerState, trait_name: String, receiver: String) -> i64
     return 0
 }
 
+// Decode the length-delimited symbol and require its canonical encoding.
+fn bmeta_impl_symbol(symbol: String, expected: String) -> String {
+    if !str_starts_with(symbol, "$pkg.") { return "" }
+    let mut i = 5
+    let mut size = 0
+    while i < str_len(symbol) && lexer_is_digit(str_at(symbol, i)) {
+        size = size * 10 + str_at(symbol, i) - BYTE_0
+        if size > str_len(symbol) { return "" }
+        i += 1
+    }
+    if i + size + 1 >= str_len(symbol) { return "" }
+    let pkg = str_slice(symbol, i + 1, i + 1 + size)
+    if (expected != "" && pkg != expected) || !bmeta_identifier(pkg, true) { return "" }
+    i += 1 + size
+    while i < str_len(symbol) && lexer_is_digit(str_at(symbol, i)) { i += 1 }
+    if i >= str_len(symbol) { return "" }
+    let name = str_slice(symbol, i + 1, str_len(symbol))
+    if !bmeta_identifier(name, false) || package_symbol(pkg, name) != symbol { return "" }
+    return qualified_name(pkg, name)
+}
+
+// Parse the complete printed type, including the contents of flattened types.
+// The cursor makes delimiters unambiguous even for nested generic arguments.
+fn bmeta_leaf_take(text: String, cursor: i64, part: String) -> bool {
+    let at = ivec_get(cursor, 0)
+    let end = at + str_len(part)
+    if end > str_len(text) || str_slice(text, at, end) != part { return false }
+    ivec_set(cursor, 0, end)
+    return true
+}
+
+fn bmeta_leaf_decimal(text: String, cursor: i64, limit: String) -> bool {
+    let start = ivec_get(cursor, 0)
+    let mut end = start
+    while end < str_len(text) && lexer_is_digit(str_at(text, end)) { end += 1 }
+    let size = end - start
+    if size == 0 || (size > 1 && str_at(text, start) == BYTE_0) ||
+        size > str_len(limit) || (size == str_len(limit) && name_before(limit, str_slice(text, start, end))) {
+        return false
+    }
+    ivec_set(cursor, 0, end)
+    return true
+}
+
+fn bmeta_leaf_constant(text: String, cursor: i64) -> bool {
+    let start = ivec_get(cursor, 0)
+    if bmeta_leaf_take(text, cursor, "true") || bmeta_leaf_take(text, cursor, "false") {
+        let next = str_at(text, ivec_get(cursor, 0))
+        if next == BYTE_COMMA || next == BYTE_RBRACKET { return true }
+        ivec_set(cursor, 0, start)
+        return false
+    }
+    if str_at(text, start) != BYTE_QUOTE {
+        return bmeta_leaf_decimal(text, cursor, "18446744073709551615")
+    }
+    if start + 2 >= str_len(text) { return false }
+    let first = str_at(text, start + 1)
+    let mut value = -1
+    if first == BYTE_BACKSLASH {
+        value = char_escape(str_at(text, start + 2))
+    } else {
+        let width = utf8_char_width(first)
+        if width == 0 || start + 1 + width >= str_len(text) { return false }
+        value = utf8_char_value(text, str_len(text), start + 1, width)
+    }
+    return value >= 0 && bmeta_leaf_take(text, cursor, source_char(value))
+}
+
+fn bmeta_leaf_name(text: String, cursor: i64, qualified: bool) -> String {
+    let start = ivec_get(cursor, 0)
+    let mut end = start
+    while end < str_len(text) && (is_alnum(str_at(text, end)) || (qualified && str_at(text, end) == BYTE_DOT)) {
+        end += 1
+    }
+    let name = str_slice(text, start, end)
+    if !bmeta_identifier(name, qualified) { return "" }
+    ivec_set(cursor, 0, end)
+    return name
+}
+
+// Only nominal arguments can be constants. Dynamic bindings and the
+// payloads of Option and Result always contain types.
+fn bmeta_leaf_named(text: String, cursor: i64, depth: i64, dynamic: bool, union_member: bool) -> bool {
+    let name = bmeta_leaf_name(text, cursor, true)
+    if name == "" || name == "true" || name == "false" || name == "string" || name == "str" { return false }
+    let builtin = name == "Option" || name == "Result"
+    let scalar = scalar_type(name) >= 0
+    if (dynamic || union_member) && (builtin || scalar) { return false }
+    if !bmeta_leaf_take(text, cursor, "[") { return !builtin }
+    if scalar { return false }
+    let mut previous = ""
+    let mut count = 0
+    while true {
+        if dynamic {
+            let slot = bmeta_leaf_name(text, cursor, false)
+            if slot == "" || !bmeta_leaf_take(text, cursor, "=") || !name_before(previous, slot + "=") { return false }
+            previous = slot + "="
+        }
+        if (dynamic || builtin || !bmeta_leaf_constant(text, cursor)) &&
+            !bmeta_leaf_type(text, cursor, depth + 1) { return false }
+        count += 1
+        if !bmeta_leaf_take(text, cursor, ",") { break }
+    }
+    return bmeta_leaf_take(text, cursor, "]") && (name != "Option" || count == 1) &&
+        (name != "Result" || count == 2)
+}
+
+fn bmeta_leaf_function(text: String, cursor: i64, depth: i64) -> bool {
+    // Consume each optional effect once, in bmeta_write_annotations order.
+    let _block = bmeta_leaf_take(text, cursor, "@bmeta.no_block ")
+    let _panic = bmeta_leaf_take(text, cursor, "@bmeta.no_panic ")
+    let _pure = bmeta_leaf_take(text, cursor, "@pure ")
+    let _alloc = bmeta_leaf_take(text, cursor, "@no_alloc ")
+    let _suspend = bmeta_leaf_take(text, cursor, "@no_suspend ")
+    let _extern = bmeta_leaf_take(text, cursor, "extern \"C\" ")
+    if !bmeta_leaf_take(text, cursor, "fn(") { return false }
+    if !bmeta_leaf_take(text, cursor, ")") {
+        while true {
+            let _mut = bmeta_leaf_take(text, cursor, "mut ")
+            if !bmeta_leaf_type(text, cursor, depth + 1) { return false }
+            if !bmeta_leaf_take(text, cursor, ",") { break }
+        }
+        if !bmeta_leaf_take(text, cursor, ")") { return false }
+    }
+    return bmeta_leaf_take(text, cursor, "->") && bmeta_leaf_type(text, cursor, depth + 1)
+}
+
+fn bmeta_leaf_type(text: String, cursor: i64, depth: i64) -> bool {
+    let start = ivec_get(cursor, 0)
+    if depth >= MAX_JSON_DEPTH || start >= str_len(text) { return false }
+    if bmeta_leaf_take(text, cursor, "*const ") || bmeta_leaf_take(text, cursor, "*mut ") ||
+        bmeta_leaf_take(text, cursor, "[]mut ") || bmeta_leaf_take(text, cursor, "[]") {
+        return bmeta_leaf_type(text, cursor, depth + 1)
+    }
+    if bmeta_leaf_take(text, cursor, "[") {
+        return bmeta_leaf_decimal(text, cursor, "9223372036854775807") && bmeta_leaf_take(text, cursor, "]") &&
+            bmeta_leaf_type(text, cursor, depth + 1)
+    }
+    if bmeta_leaf_take(text, cursor, "(") {
+        return bmeta_leaf_type(text, cursor, depth + 1) && bmeta_leaf_take(text, cursor, ",") &&
+            bmeta_leaf_type(text, cursor, depth + 1) && bmeta_leaf_take(text, cursor, ")")
+    }
+    if bmeta_leaf_take(text, cursor, "dyn ") { return bmeta_leaf_named(text, cursor, depth, true, false) }
+    if bmeta_leaf_function(text, cursor, depth) { return true }
+    if start != ivec_get(cursor, 0) { return false }
+
+    // At the root, references, variables, nominals and unions have structured
+    // keys. Only their nested spellings are part of a flattened leaf.
+    if depth == 0 { return false }
+    if bmeta_leaf_take(text, cursor, "$") { return bmeta_leaf_decimal(text, cursor, "9223372036854775807") }
+    if bmeta_leaf_take(text, cursor, "ref frozen ") || bmeta_leaf_take(text, cursor, "ref mut ") ||
+        bmeta_leaf_take(text, cursor, "ref ") {
+        return bmeta_leaf_type(text, cursor, depth + 1)
+    }
+    let mut at = start
+    let mut previous = ""
+    while true {
+        if !bmeta_leaf_named(text, cursor, depth, false, previous != "") { return false }
+        let end = ivec_get(cursor, 0)
+        let member = str_slice(text, at, end)
+        if !name_before(previous, member) { return false }
+        if !bmeta_leaf_take(text, cursor, "|") { return true }
+        if scalar_type(member) >= 0 || str_starts_with(member, "Option[") || str_starts_with(member, "Result[") { return false }
+        previous = member
+        at = ivec_get(cursor, 0)
+    }
+}
+
+fn bmeta_impl_leaf(name: String) -> bool {
+    if scalar_type(name) >= 0 { return name != "str" && name != "string" }
+    let cursor = ivec_new()
+    let _start = ivec_push(cursor, 0)
+    return bmeta_leaf_type(name, cursor, 0) && ivec_get(cursor, 0) == str_len(name)
+}
+
+fn bmeta_impl_term(meta: CompilerState, node: i64, expected: String, variables: i64) -> String {
+    if ivec_get(node, 0) == TOK_INT && expected == "" {
+        let index = bmeta_number(meta, node)
+        if index < 0 || index > ivec_len(variables) { return "" }
+        if index == ivec_len(variables) { let _new = ivec_push(variables, index) }
+        return "$" + i64_text(index)
+    }
+    let pair = bmeta_array(node)
+    if ivec_len(pair) != 2 || ivec_get(ivec_get(pair, 1), 0) != TOK_LBRACKET { return "" }
+    let constructor = bmeta_decoded(meta, ivec_get(pair, 0))
+    let children = bmeta_array(ivec_get(pair, 1))
+    let count = ivec_len(children)
+    let mut name = constructor
+    if str_starts_with(constructor, "$pkg.") {
+        name = bmeta_impl_symbol(constructor, expected)
+        if name == "" { return "" }
+    } else {
+        if (expected != "" && expected != "$builtin") || constructor == "" { return "" }
+        if constructor == "ref" || constructor == "ref mut" || constructor == "ref frozen" || constructor == "Option" {
+            if count != 1 { return "" }
+        } else if constructor == "const" {
+            if count != 2 { return "" }
+            let bits = bmeta_array(ivec_get(children, 1))
+            if ivec_len(bits) != 2 || ivec_get(ivec_get(bits, 1), 0) != TOK_LBRACKET ||
+                ivec_len(bmeta_array(ivec_get(bits, 1))) != 0 { return "" }
+            let value = bmeta_decoded(meta, ivec_get(bits, 0))
+            let cursor = ivec_new()
+            let _start = ivec_push(cursor, 0)
+            if !bmeta_leaf_decimal(value, cursor, "18446744073709551615") || ivec_get(cursor, 0) != str_len(value) { return "" }
+            let scalar = bmeta_impl_term(meta, ivec_get(children, 0), "", variables)
+            if !allowed_const_scalar(scalar_type(scalar)) { return "" }
+            return "const[" + scalar + "," + value + "]"
+        } else if constructor == "Result" {
+            if count != 2 { return "" }
+        } else if constructor == "error_union" {
+            if count < 2 { return "" }
+        } else if count != 0 || !bmeta_impl_leaf(constructor) { return "" }
+    }
+    let args = svec_new()
+    for i in 0..count {
+        let arg = bmeta_impl_term(meta, ivec_get(children, i), "", variables)
+        if arg == "" { return "" }
+        let _arg = svec_push(args, arg)
+    }
+    return bmeta_impl_pattern(name, args)
+}
+
+fn bmeta_valid_impl(meta: CompilerState, node: i64, owner: String) -> bool {
+    let tr = bmeta_string(meta, bmeta_field(meta, node, "trait_pkg"))
+    let ty = bmeta_string(meta, bmeta_field(meta, node, "type_pkg"))
+    let key = bmeta_field(meta, node, "canonical_key")
+    if tr == "" || ty == "" || (owner != tr && owner != ty) ||
+        bmeta_string(meta, bmeta_field(meta, node, "impl_pkg")) != owner ||
+        ivec_len(bmeta_array(key)) != 2 { return false }
+    let elements = bmeta_array(key)
+    let trait_name = bmeta_impl_symbol(bmeta_string(meta, ivec_get(elements, 0)), tr)
+    let receiver = bmeta_impl_term(meta, ivec_get(elements, 1), ty, ivec_new())
+    if trait_name == "" || receiver == "" ||
+        bmeta_string(meta, bmeta_field(meta, node, "trait")) != trait_name ||
+        bmeta_decoded(meta, bmeta_field(meta, node, "type")) != receiver ||
+        bmeta_decoded(meta, bmeta_field(meta, node, "name")) != "impl " + trait_name + " for " + receiver { return false }
+    return bmeta_string(meta, bmeta_field(meta, node, "canonical_key_hash")) == bmeta_fingerprint(bmeta_key_json(meta, key))
+}
+
+fn bmeta_key_json(meta: CompilerState, node: i64) -> String {
+    if ivec_get(node, 0) == TOK_STR { return bmeta_quote(bmeta_decoded(meta, node)) }
+    if ivec_get(node, 0) == TOK_INT { return i64_text(bmeta_number(meta, node)) }
+    let items = bmeta_array(node)
+    let values = svec_new()
+    for i in 0..ivec_len(items) {
+        let _value = svec_push(values, bmeta_key_json(meta, ivec_get(items, i)))
+    }
+    return "[" + bmeta_join(values, ",") + "]"
+}
+
 fn bmeta_read_impl(st: CompilerState, meta: CompilerState, node: i64, owner: String, file: String) {
     let mut trait_name = bmeta_string(meta, bmeta_field(meta, node, "trait"))
-    let mut receiver = bmeta_string(meta, bmeta_field(meta, node, "type"))
+    let mut receiver = bmeta_decoded(meta, bmeta_field(meta, node, "type"))
     if str_eq(receiver, "") { receiver = bmeta_string(meta, bmeta_field(meta, node, "receiver")) }
     if str_eq(trait_name, "") || str_eq(receiver, "") {
         let mut head = bmeta_string(meta, node)
@@ -660,8 +933,8 @@ fn bmeta_module_source(st: CompilerState, data: String, file: String,
     let version = if version_field == 0 { 1 } else if ivec_get(version_field, 0) == TOK_INT {
         bmeta_number(meta, version_field)
     } else { -1 }
-    if version != 1 && version != 2 {
-        report_error(st, "E0890", file, 1, 1, "unsupported package metadata version")
+    if version != 1 && version != 3 {
+        report_error(st, "E0890", file, 1, 1, BMETA_VERSION_ERROR)
         return ""
     }
     let mut summary = bmeta_field(meta, document, "summary")
@@ -669,6 +942,10 @@ fn bmeta_module_source(st: CompilerState, data: String, file: String,
     if summary == 0 {
         summary = document
     } else if !bmeta_check_requirements(st, meta, summary, file) {
+        return ""
+    }
+    if version == 3 && bmeta_string(meta, bmeta_field(meta, bmeta_field(meta, summary, "bmeta_layers"), "abi")) != "l3_abi_v3" {
+        report_error(st, "E0890", file, 1, 1, BMETA_VERSION_ERROR)
         return ""
     }
     let mut owner = bmeta_string(meta, bmeta_field(meta, summary, "package"))
@@ -703,13 +980,18 @@ fn bmeta_module_source(st: CompilerState, data: String, file: String,
     let _trait_impls = svec_push(categories, "trait_impls")
     let _methods = svec_push(categories, "methods")
     let _consts = svec_push(categories, "consts")
+    let extensions = bmeta_array(bmeta_field(meta, summary, "required_extensions"))
+    let mut siv = false
+    for n in 0..ivec_len(extensions) {
+        if bmeta_string(meta, ivec_get(extensions, n)) == "siv_trait_coherence_v1" { siv = true }
+    }
     let mut category = 0
     while category < svec_len(categories) {
         let records = bmeta_array(bmeta_field(meta, summary, svec_get(categories, category)))
         let mut i = 0
         while i < ivec_len(records) {
             let node = ivec_get(records, i)
-            if !bmeta_compatible_record(meta, node, category) ||
+            if !bmeta_compatible_record(meta, node, category, version == 3) ||
                 (qualified && !bmeta_qualified_record(meta, node, owner, category)) {
                 let name = bmeta_string(meta, bmeta_field(meta, node, "name"))
                 report_error(st, "E0891", file, 1, 1, "incompatible metadata layout or signature for `" + name + "`")
@@ -728,7 +1010,7 @@ fn bmeta_module_source(st: CompilerState, data: String, file: String,
             } else if category == 2 {
                 bmeta_read_enum(meta, out, node)
             } else if category == 3 {
-                if !bmeta_validate_associated_type_indices(meta, node) {
+                if !bmeta_validate_associated_type_indices(meta, node, version == 3) {
                     let name = bmeta_string(meta, bmeta_field(meta, node, "name"))
                     report_error(st, "E0891", file, 1, 1, "invalid associated-type indices for `" + name +
                         "` (expected no indices or a complete permutation of 0..count-1)")
@@ -745,6 +1027,10 @@ fn bmeta_module_source(st: CompilerState, data: String, file: String,
             } else if category == 9 {
                 bmeta_read_const(meta, out, node)
             } else {
+                if (version == 3 || siv) && (!siv || !bmeta_valid_impl(meta, node, owner)) {
+                    report_error(st, "E0891", file, 1, 1, "invalid siv_trait_coherence_v1 implementation")
+                    return ""
+                }
                 bmeta_read_impl(st, meta, node, owner, file)
             }
             i += 1
@@ -770,7 +1056,7 @@ fn bmeta_module_source(st: CompilerState, data: String, file: String,
     }
     bmeta_read_private_list(st, meta, out, summary, "private_comptime_fns", "fn", file)
     bmeta_read_private_list(st, meta, out, summary, "private_consts", "const", file)
-    if version == 2 || bmeta_field(meta, summary, "semantic_facts") != 0 {
+    if version == 3 || bmeta_field(meta, summary, "semantic_facts") != 0 {
         let facts = bmeta_decode_semantic_facts(data, bmeta_fact_target(st)) catch error {
             let code = if error == FACT_WIRE_TARGET_ERROR { "E0890" } else { "KFCT0003" }
             report_error(st, code, file, 1, 1, error)
@@ -820,7 +1106,7 @@ fn bmeta_has_target_layout(st: CompilerState, entry: i64) -> bool {
     let subject = ivec_get(entry, 0) - 1
     let repr = annotation_named(st, subject, "repr")
     let alignment = annotation_named(st, subject, "align")
-    if alignment != 0 ||
+    if has_decl_flag(ivec_get(entry, 7), 1) || alignment != 0 ||
         (repr != 0 && (ivec_get(entry, 1) == AGG_ENUM || !has_decl_flag(ivec_get(entry, 7), 1))) {
         return true
     }
@@ -1104,7 +1390,7 @@ fn bmeta_valid_comptime_body(body: String) -> bool {
 fn bmeta_known_extension(feature: String) -> bool {
     return str_eq(feature, "annotations") || str_eq(feature, "comptime") || str_eq(feature, "target_layout") ||
         str_eq(feature, "const_generics") || str_eq(feature, "dyn_trait") || feature == "qualified_imports" ||
-        feature == "scoped_mut_callbacks_v2"
+        feature == "scoped_mut_callbacks_v2" || feature == "siv_trait_coherence_v1"
 }
 
 fn bmeta_check_extensions(st: CompilerState, meta: CompilerState, requirements: i64, file: String) -> bool {
@@ -1145,6 +1431,13 @@ fn bmeta_check_requirements(st: CompilerState, meta: CompilerState, record: i64,
     return true
 }
 
+fn bmeta_valid_alignment(meta: CompilerState, node: i64) -> bool {
+    let field = bmeta_field(meta, node, "align")
+    if field == 0 { return true }
+    let n = bmeta_number(meta, field)
+    return ivec_get(field, 0) == TOK_INT && n > 0 && n <= 4096 && (n & (n - 1)) == 0
+}
+
 fn bmeta_validate_layout(meta: CompilerState, node: i64) -> bool {
     let fingerprint = bmeta_string(meta, bmeta_field(meta, node, "layout_fingerprint"))
     if str_eq(fingerprint, "") { return true }
@@ -1163,7 +1456,7 @@ fn bmeta_validate_layout(meta: CompilerState, node: i64) -> bool {
     while i < ivec_len(fields) {
         let field = ivec_get(fields, i)
         let ty = bmeta_decoded(meta, bmeta_field(meta, field, "type"))
-        if str_eq(bmeta_source_type(ty), "") { return false }
+        if !bmeta_valid_alignment(meta, field) || str_eq(bmeta_source_type(ty), "") { return false }
         let _ty = svec_push(types, bmeta_quote(ty))
         i += 1
     }
@@ -1187,7 +1480,7 @@ fn bmeta_parameter_flags(meta: CompilerState, flags_node: i64, count: i64) -> bo
     return true
 }
 
-fn bmeta_validate_signature(meta: CompilerState, node: i64) -> bool {
+fn bmeta_validate_signature(meta: CompilerState, node: i64, v3: bool) -> bool {
     let params_node = bmeta_field(meta, node, "params")
     let params = bmeta_array(params_node)
     if params_node != 0 && ivec_get(params_node, 0) != 91 { return false }
@@ -1196,9 +1489,38 @@ fn bmeta_validate_signature(meta: CompilerState, node: i64) -> bool {
     let scoped = bmeta_array(scoped_node)
     if scoped_node != 0 && (ivec_get(scoped_node, 0) != TOK_LBRACKET || ivec_len(scoped) != count) { return false }
     let effects = bmeta_field(meta, node, "effect_mask")
+    if v3 {
+        let mask = bmeta_number(meta, effects)
+        let direct = (mask & 1) != 0 && bmeta_field(meta, node, "effects_of") == 0
+        let abi = if direct { "direct_l1_no_suspend" } else { "resumable_l1_anchored" }
+        let stability = bmeta_string(meta, bmeta_field(meta, node, "stability"))
+        if effects == 0 || bmeta_string(meta, bmeta_field(meta, node, "l3_entry_abi")) != abi ||
+            bmeta_flag(meta, bmeta_field(meta, node, "no_suspend")) != ((mask & 1) != 0) ||
+            bmeta_flag(meta, bmeta_field(meta, node, "no_alloc")) != ((mask & 2) != 0) ||
+            bmeta_flag(meta, bmeta_field(meta, node, "pure")) != ((mask & 4) != 0) ||
+            (bmeta_field(meta, node, "extern_abi") != 0 && stability != "c") ||
+            (stability != "c" && stability != "kova") { return false }
+        let borrow = bmeta_field(meta, node, "return_borrow_mask")
+        if bmeta_string(meta, borrow) == "all" {
+            if count <= 63 { return false }
+        } else {
+            let roots = bmeta_number(meta, borrow)
+            if ivec_get(borrow, 0) != TOK_INT || roots < 0 || (count < 63 && (roots >> count) != 0) { return false }
+        }
+        let modes = bmeta_field(meta, node, "param_abi")
+        let mutable = bmeta_array(bmeta_field(meta, node, "param_mut"))
+        let moves = bmeta_array(bmeta_field(meta, node, "param_move"))
+        if ivec_get(modes, 0) != TOK_LBRACKET || ivec_len(bmeta_array(modes)) != count ||
+            ivec_len(mutable) != count || ivec_len(moves) != count { return false }
+        for n in 0..count {
+            let exclusive = bmeta_flag(meta, ivec_get(mutable, n)) && !bmeta_flag(meta, ivec_get(moves, n))
+            let mode = if exclusive { "noalias nonnull ptr" } else { "value" }
+            if bmeta_string(meta, ivec_get(bmeta_array(modes), n)) != mode { return false }
+        }
+    }
     if effects != 0 {
         let mask = bmeta_number(meta, effects)
-        if mask < 0 || mask > 7 { return false }
+        if ivec_get(effects, 0) != TOK_INT || mask < 0 || mask > 31 { return false }
     }
     let ret = bmeta_field(meta, node, "ret")
     if ret != 0 && str_eq(bmeta_source_type(bmeta_decoded(meta, ret)), "") { return false }
@@ -1225,13 +1547,15 @@ fn bmeta_validate_signature(meta: CompilerState, node: i64) -> bool {
         bmeta_parameter_flags(meta, bmeta_field(meta, node, "param_move"), count)
 }
 
-fn bmeta_validate_associated_type_indices(meta: CompilerState, node: i64) -> bool {
+fn bmeta_validate_associated_type_indices(meta: CompilerState, node: i64, v3: bool) -> bool {
     let associated = bmeta_array(bmeta_field(meta, node, "associated_types"))
     let count = ivec_len(associated)
     let indices = ivec_new()
     let mut i = 0
     while i < count {
-        let index_node = bmeta_field(meta, ivec_get(associated, i), "index")
+        let row = ivec_get(associated, i)
+        let index_node = bmeta_field(meta, row, if v3 { "decl_index" } else { "index" })
+        if v3 && (index_node == 0 || bmeta_field(meta, row, "index") != 0) { return false }
         if index_node != 0 {
             if ivec_get(index_node, 0) != TOK_INT { return false }
             let index = bmeta_number(meta, index_node)
@@ -1243,7 +1567,7 @@ fn bmeta_validate_associated_type_indices(meta: CompilerState, node: i64) -> boo
     return ivec_len(indices) == 0 || ivec_len(indices) == count
 }
 
-fn bmeta_validate_trait(meta: CompilerState, node: i64) -> bool {
+fn bmeta_validate_trait(meta: CompilerState, node: i64, v3: bool) -> bool {
     let methods = bmeta_array(bmeta_field(meta, node, "methods"))
     let slots = ivec_new()
     let names = svec_new()
@@ -1251,7 +1575,7 @@ fn bmeta_validate_trait(meta: CompilerState, node: i64) -> bool {
     while i < ivec_len(methods) {
         let method = ivec_get(methods, i)
         let name = bmeta_string(meta, bmeta_field(meta, method, "name"))
-        if !bmeta_identifier(name, false) || find_member_name(names, name) >= 0 || !bmeta_validate_signature(meta, method) {
+        if !bmeta_identifier(name, false) || find_member_name(names, name) >= 0 || !bmeta_validate_signature(meta, method, v3) {
             return false
         }
         let _name = svec_push(names, name)
@@ -1297,10 +1621,21 @@ fn bmeta_qualified_record(meta: CompilerState, node: i64, owner: String, categor
     return true
 }
 
-fn bmeta_compatible_record(meta: CompilerState, node: i64, category: i64) -> bool {
+fn bmeta_compatible_record(meta: CompilerState, node: i64, category: i64, v3: bool) -> bool {
+    if v3 && (category == 1 || category == 2) {
+        let stability = bmeta_string(meta, bmeta_field(meta, node, "stability"))
+        let repr_c = bmeta_flag(meta, bmeta_field(meta, node, "repr_c"))
+        if stability != (if repr_c { "c" } else { "kova" }) { return false }
+        let unique = bmeta_flag(meta, bmeta_field(meta, node, "unique"))
+        let generic = ivec_len(bmeta_array(bmeta_field(meta, node, "type_params"))) != 0
+        let glue = if unique { "drop_in_place" } else if generic { "deferred" } else { "none" }
+        if bmeta_string(meta, bmeta_field(meta, node, "drop_glue")) != glue { return false }
+        if !bmeta_valid_alignment(meta, node) || bmeta_string(meta, bmeta_field(meta, node, "repr")) == "simd" { return false }
+        if repr_c && bmeta_field(meta, node, "layout") == 0 && bmeta_field(meta, node, "annotation_schema") == 0 { return false }
+    }
     if category == 1 { return bmeta_validate_layout(meta, node) }
-    if category == 3 { return bmeta_validate_trait(meta, node) }
-    if category == 4 || category == 8 { return bmeta_validate_signature(meta, node) }
+    if category == 3 { return bmeta_validate_trait(meta, node, v3) }
+    if category == 4 || category == 8 { return bmeta_validate_signature(meta, node, v3) }
     return true
 }
 

@@ -1874,7 +1874,7 @@ fn parse_indirect_call(st: CompilerState, pos: i64, ty: i64, value: String) -> S
                 "`with (err: ...)` body cannot call an indirect function value without `@no_suspend`")
         }
     }
-    let foreign = has_decl_flag(effects, 8)
+    let foreign = has_decl_flag(effects, FN_ABI_EXTERN_C)
     if foreign && read_state_cell(st.unsafe_depth) == 0 {
         report_error_at(st, pos, "E0224", "calling an extern C function value requires an unsafe block")
     }
@@ -5361,6 +5361,25 @@ fn emit_declaration(st: CompilerState, declaration: i64, cgu_bodies: BmetaBodyIn
     emit_declaration_body(st, wrapper, cgu_bodies, false, true)
 }
 
+// The value entry addresses its own parameter storage. The borrowed entry
+// receives the same place directly, so both entries can share one parsed body.
+fn mutable_entry_signature(st: CompilerState, id: i64, name: String, imported: bool) -> String {
+    let types = fn_param_types(st, id)
+    let out = buf_new()
+    buf_push_str(out, (if imported { "IMPORT " } else { "FN " }) + name + ".$mut " + ty_to_kir(st, fn_ret(st, id)))
+    for i in 0..ivec_len(types) {
+        let mutable = mutable_value_parameter(st, id, i)
+        buf_push_str(out, " ")
+        if !imported {
+            let binding = if mutable { cleanup_place_name(st, i) } else { var_kir_name(st, i) }
+            buf_push_str(out, binding + ":")
+        }
+        if mutable { buf_push_str(out, "ptr_mut:") }
+        buf_push_str(out, ty_to_kir(st, ivec_get(types, i)))
+    }
+    return buf_as_str(out)
+}
+
 fn emit_declaration_body(mut st: CompilerState, declaration: i64, cgu_bodies: BmetaBodyIndex,
                          aspect_inner: bool, aspect_wrapper: bool) {
     let id: i64 = ivec_get(declaration, 0)
@@ -5388,12 +5407,14 @@ fn emit_declaration_body(mut st: CompilerState, declaration: i64, cgu_bodies: Bm
         sdk_function_import(st, pos, name)
     let validate_c_abi: bool = is_extern_c(ivec_get(st.fn_flags, id)) && !bootstrap_foreign_signature(st, id)
     if validate_c_abi && !c_abi_type(st, ret_ty, true) {
-        report_error_at(st, ivec_get(declaration_signature, 5), "E0226", "extern C return type must use a C-ABI type")
+        report_error_at(st, ivec_get(declaration_signature, 5), "E0226", "extern C return type must use a C-ABI type. Use @repr(.c) for structs and pass slices as .as_ptr() and .len()")
     }
+    let place_receiver: bool = has_receiver(st, id) && is_struct_type(st, ivec_get(param_types, 0)) &&
+        container_mut_receiver(st, id)
     let signature: i64 = buf_new()
     if start < 0 || sdk_import {
         let package_import = sdk_import || (!is_extern_c(ivec_get(st.fn_flags, id)) &&
-            qualified_package(st, token_package(st, pos)) && metadata_declaration(st, pos))
+            (place_receiver || qualified_package(st, token_package(st, pos))) && metadata_declaration(st, pos))
         buf_push_str(signature, if package_import { "IMPORT " } else { "EXT " })
     } else {
         buf_push_str(signature, "FN ")
@@ -5412,7 +5433,7 @@ fn emit_declaration_body(mut st: CompilerState, declaration: i64, cgu_bodies: Bm
         let param_ty: i64 = ivec_get(param_types, i)
         if validate_c_abi && (!c_abi_type(st, param_ty, false) ||
             ivec_get(param_mut, i) != 0 || ivec_get(ivec_get(declaration_signature, 11), i) != 0) {
-            report_error_at(st, ivec_get(param_positions, i), "E0226", "extern C parameter must use a C-ABI type")
+            report_error_at(st, ivec_get(param_positions, i), "E0226", "extern C parameter must use a C-ABI type. Use @repr(.c) for structs and pass slices as .as_ptr() and .len()")
         }
         if start >= 0 {
             let pos: i64 = ivec_get(param_positions, i)
@@ -5453,6 +5474,14 @@ fn emit_declaration_body(mut st: CompilerState, declaration: i64, cgu_bodies: Bm
         emit_cgu_owner(st, "function", kir_name, ivec_get(st.fn_positions, id))
     }
     emit_line(st, buf_as_str(signature))
+    let mut has_mut_entry = false
+    for n in 0..ivec_len(param_types) {
+        if mutable_value_parameter(st, id, n) { has_mut_entry = true }
+    }
+    if has_mut_entry && (sdk_import || (start < 0 && metadata_declaration(st, pos))) {
+        if place_receiver { emit_line(st, "ATTR fn " + kir_name + ".$mut borrow_mut_self") }
+        emit_line(st, mutable_entry_signature(st, id, kir_name, true))
+    }
     let body_start_line = if let Some(lines) = st.kir_check_lines { lines.len() } else { 0 }
     let implementation: i64 = ivec_get(declaration, 5)
     if start < 0 && implementation != 0 && mutable_dyn_method(declaration_signature) {
@@ -5538,15 +5567,7 @@ fn emit_declaration_body(mut st: CompilerState, declaration: i64, cgu_bodies: Bm
         let subject: i64 = function_subject(st, ivec_get(st.fn_positions, id))
         write_state_cell(st.policy_scope, annotation_scope(st, subject, ivec_get(declaration, 6)))
         let mutable_receiver: bool = implementation != 0 && mutable_dyn_method(declaration_signature)
-        let place_receiver: bool = has_receiver(st, id) && is_struct_type(st, ivec_get(param_types, 0)) &&
-            container_mut_receiver(st, id)
-        let mut has_outputs = false
-        let mut parameter_index = 0
-        while parameter_index < ivec_len(param_types) {
-            has_outputs = has_outputs || mutable_value_parameter(st, id, parameter_index)
-            parameter_index += 1
-        }
-        let captured_body = mutable_receiver || place_receiver || has_outputs
+        let captured_body = mutable_receiver || place_receiver || has_mut_entry
         let mode: i64 = read_state_cell(st.inline_mode)
         let mut previous: i64 = 0
         if captured_body {
@@ -5558,30 +5579,24 @@ fn emit_declaration_body(mut st: CompilerState, declaration: i64, cgu_bodies: Bm
         if !aspect_wrapper { hir_contracts_check(st, subject, ret_ty, false) }
         let old_cleanup_addressing = read_state_cell(st.cleanup_addressing)
         write_state_cell(st.cleanup_addressing, cleanup_addressing_needed(st, start))
-        if read_state_cell(st.cleanup_addressing) != 0 {
-            let mut parameter = 0
-            while parameter < ivec_len(param_types) {
+        let mut local_places = ""
+        for parameter in 0..ivec_len(param_types) {
+            if mutable_value_parameter(st, id, parameter) {
+                let ty = ivec_get(param_types, parameter)
+                let binding = var_kir_name(st, parameter)
+                let ptr = "$scoped_mut." + binding
+                let pointer = raw_pointer_type(st, pos, ty, true)
+                let address = scoped_mut_address(st, pointer, "(var " + binding + ")")
+                local_places = local_places + " (let " + ptr + " " + ty_to_kir(st, pointer) + " " + address + ")"
+                svec_set(st.var_cleanup_places, parameter, ptr)
+            } else if read_state_cell(st.cleanup_addressing) != 0 {
                 bind_cleanup_place(st, parameter, parameter == 0 && (mutable_receiver || place_receiver))
-                parameter += 1
             }
         }
-        let setup = if has_outputs { end_capture(st, previous) } else { "" }
-        if has_outputs { previous = begin_capture(st) }
-        let mut outputs = ""
-        let mut snapshot = ""
-        parameter_index = 0
-        while has_outputs && parameter_index < ivec_len(param_types) {
-            if mutable_value_parameter(st, id, parameter_index) {
-                let output = mutable_parameter_output(parameter_index)
-                outputs = outputs + " " + output + ":i64"
-                snapshot = snapshot + " (expr (PTR_STORE " + ty_to_kir(st, ivec_get(param_types, parameter_index)) +
-                    " (var " + output + ") (int 0) " + var_kir_value(st, parameter_index) + "))"
-            }
-            parameter_index += 1
-        }
+        let mut_header = if has_mut_entry { mutable_entry_signature(st, id, kir_name, false) } else { "" }
         let direct_candidate = st.hir_frontend_bodies.is_some() && !captured_body && !sdk_import
         if direct_candidate { st.hir_frontend_capture = hir_frontend_begin(-1) }
-        if aspect_inner && has_outputs && read_state_cell(st.emit_kir_locs) == 1 {
+        if aspect_inner && has_mut_entry && read_state_cell(st.emit_kir_locs) == 1 {
             st.kir_inline_location_files = buf_new()
         }
         let tail: String = parse_block_impl(st, ret_ty != 3, true, false)
@@ -5605,6 +5620,7 @@ fn emit_declaration_body(mut st: CompilerState, declaration: i64, cgu_bodies: Bm
         }
         if captured_body {
             let body: String = end_capture(st, previous)
+            let setup = local_places
             write_state_cell(st.inline_mode, mode)
             if st.kir_inline_location_files != 0 { emit_statements(st, buf_as_str(st.kir_inline_location_files)) }
             let block: String = "EXPR (with_expr void none " + kir_block(setup + body, "") + ")"
@@ -5621,14 +5637,11 @@ fn emit_declaration_body(mut st: CompilerState, declaration: i64, cgu_bodies: Bm
                 emit_line(st, cgu_helper_annotation(st) + block)
                 emit_line(st, "ENDFN")
             }
-            if has_outputs {
-                let header = buf_as_str(signature)
+            if has_mut_entry {
                 if place_receiver { emit_line(st, "ATTR fn " + kir_name + ".$mut borrow_mut_self") }
                 if aspect_inner { emit_kir_location(st, ivec_get(st.fn_positions, id)) }
-                emit_line(st, "FN " + kir_name + ".$mut" +
-                    str_slice(header, 3 + str_len(kir_name), str_len(header)) + outputs)
-                let writeback = " (defer (block" + snapshot + "))"
-                emit_line(st, cgu_helper_annotation(st) + "EXPR (with_expr void none " + kir_block(setup + writeback + body, "") + ")")
+                emit_line(st, mut_header)
+                emit_line(st, cgu_helper_annotation(st) + "EXPR (with_expr void none " + kir_block(body, "") + ")")
                 emit_line(st, "ENDFN")
             }
         } else {
