@@ -20,7 +20,7 @@ fn sha1_rotate_left(value: u32, bits: u32) -> u32 {
     return (value << bits) | (value >> (builtin.truncate[u32](32) - bits))
 }
 
-fn sha1_compress(state: Sha1State, offset: i64, padded: ByteBuffer) -> Sha1State {
+fn sha1_compress(state: Sha1State, offset: i64, mut padded: ByteBuffer) -> Sha1State {
     let mut words: [80]u32 = [builtin.truncate[u32](0); 80]
     let mut index = 0
     while index < 16 {
@@ -79,7 +79,7 @@ fn sha1_compress(state: Sha1State, offset: i64, padded: ByteBuffer) -> Sha1State
 fn sha1_pad(input: ByteString) -> Result[ByteBuffer, HttpErr] {
     let size = input.len()
     let padded_size = ((size + 9 + 63) / 64) * 64
-    let padded = Bytes.with_capacity(padded_size) catch { return Err(HttpErr.MessageTooLarge) }
+    let mut padded = Bytes.try_with_capacity(padded_size) catch { return Err(HttpErr.MessageTooLarge) }
     let mut cursor = input.reader()
     while cursor.remaining() > 0 {
         padded.push_byte(cursor.byte() ?? 0) catch {
@@ -112,17 +112,17 @@ fn sha1_pad(input: ByteString) -> Result[ByteBuffer, HttpErr] {
 }
 
 fn sha1_digest(input: ByteString) -> Result[ByteBuffer, HttpErr] {
-    let padded = try sha1_pad(input)
+    let mut padded = try sha1_pad(input)
     defer padded.destroy()
     let mut state = Sha1State {
         a: 0x67452301, b: 0xefcdab89, c: 0x98badcfe, d: 0x10325476, e: 0xc3d2e1f0,
     }
     let mut offset = 0
     while offset < padded.len() {
-        state = sha1_compress(state, offset, padded)
+        state = sha1_compress(state, offset, mut padded)
         offset += 64
     }
-    let digest = Bytes.with_capacity(20) catch { return Err(HttpErr.MessageTooLarge) }
+    let mut digest = Bytes.try_with_capacity(20) catch { return Err(HttpErr.MessageTooLarge) }
     let parts: [5]u32 = [state.a, state.b, state.c, state.d, state.e]
     let mut part = 0
     while part < 5 {
@@ -147,8 +147,7 @@ pub fn ws_accept_key(sec_websocket_key: String) -> Result[String, HttpErr] {
     }
     let message = sec_websocket_key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
     let digest = try sha1_digest(ByteString.from_str(message))
-    let encoded = base64_encode_bytes(ByteString.from_bytes(digest))
-    digest.destroy()
+    let encoded = base64_encode_bytes(ByteString.from_bytes(move digest))
     return Ok(encoded)
 }
 
@@ -221,28 +220,28 @@ impl WsFrame {
     pub fn text(text: String) -> Result[WsFrame, WsErr] {
         let payload = Bytes.from_str(text) catch { return Err(WsErr.BufferError) }
         return Ok(WsFrame {
-            fin: true, opcode: WsOpcode.Text, masked: false, mask_key: 0, payload: payload,
+            fin: true, opcode: WsOpcode.Text, masked: false, mask_key: 0, payload: move payload,
         })
     }
 
     // Binary and control constructors take ownership of the payload buffer.
-    pub fn binary(data: ByteBuffer) -> WsFrame {
-        return WsFrame { fin: true, opcode: WsOpcode.Binary, masked: false, mask_key: 0, payload: data }
+    pub fn binary(move data: ByteBuffer) -> WsFrame {
+        return WsFrame { fin: true, opcode: WsOpcode.Binary, masked: false, mask_key: 0, payload: move data }
     }
 
-    pub fn ping(payload: ByteBuffer) -> WsFrame {
-        return WsFrame { fin: true, opcode: WsOpcode.Ping, masked: false, mask_key: 0, payload: payload }
+    pub fn ping(move payload: ByteBuffer) -> WsFrame {
+        return WsFrame { fin: true, opcode: WsOpcode.Ping, masked: false, mask_key: 0, payload: move payload }
     }
 
-    pub fn pong(payload: ByteBuffer) -> WsFrame {
-        return WsFrame { fin: true, opcode: WsOpcode.Pong, masked: false, mask_key: 0, payload: payload }
+    pub fn pong(move payload: ByteBuffer) -> WsFrame {
+        return WsFrame { fin: true, opcode: WsOpcode.Pong, masked: false, mask_key: 0, payload: move payload }
     }
 
     pub fn close_code(code: i64, reason: String) -> Result[WsFrame, WsErr] {
         if !ws_close_code_valid(code) || byte_len(reason) > 123 {
             return Err(WsErr.InvalidClosePayload)
         }
-        let payload = Bytes.with_capacity(2 + byte_len(reason)) catch { return Err(WsErr.BufferError) }
+        let mut payload = Bytes.try_with_capacity(2 + byte_len(reason)) catch { return Err(WsErr.BufferError) }
         payload.push_byte(builtin.truncate[u8]((code >> 8) & 255)) catch {
             payload.destroy()
             return Err(WsErr.BufferError)
@@ -256,7 +255,7 @@ impl WsFrame {
             return Err(WsErr.BufferError)
         }
         return Ok(WsFrame {
-            fin: true, opcode: WsOpcode.Close, masked: false, mask_key: 0, payload: payload,
+            fin: true, opcode: WsOpcode.Close, masked: false, mask_key: 0, payload: move payload,
         })
     }
 
@@ -267,14 +266,14 @@ impl WsFrame {
         }
     }
 
-    pub fn destroy(self) -> void {
+    pub fn destroy(move self) -> void {
         self.payload.destroy()
     }
 }
 
 // Validate UTF-8 over the raw frame bytes. Converting to a Keel String would
 // reject a valid U+0000 payload and allocate a throwaway buffer.
-fn ws_valid_utf8_from(payload: ByteBuffer, start: i64) -> bool {
+fn ws_valid_utf8_from(mut payload: ByteBuffer, start: i64) -> bool {
     let size = payload.len()
     let mut index = start
     while index < size {
@@ -309,11 +308,11 @@ fn ws_valid_utf8_from(payload: ByteBuffer, start: i64) -> bool {
     return true
 }
 
-fn ws_valid_utf8(payload: ByteBuffer) -> bool {
-    return ws_valid_utf8_from(payload, 0)
+fn ws_valid_utf8(mut payload: ByteBuffer) -> bool {
+    return ws_valid_utf8_from(mut payload, 0)
 }
 
-fn ws_validate_close_payload(payload: ByteBuffer) -> Result[void, WsErr] {
+fn ws_validate_close_payload(mut payload: ByteBuffer) -> Result[void, WsErr] {
     let size = payload.len()
     if size == 0 {
         return Ok(void)
@@ -325,13 +324,13 @@ fn ws_validate_close_payload(payload: ByteBuffer) -> Result[void, WsErr] {
     if !ws_close_code_valid(code) {
         return Err(WsErr.InvalidClosePayload)
     }
-    if size > 2 && !ws_valid_utf8_from(payload, 2) {
+    if size > 2 && !ws_valid_utf8_from(mut payload, 2) {
         return Err(WsErr.InvalidUtf8)
     }
     return Ok(void)
 }
 
-pub fn ws_encode_frame(frame: WsFrame) -> Result[ByteBuffer, WsErr] {
+pub fn ws_encode_frame(mut frame: WsFrame) -> Result[ByteBuffer, WsErr] {
     let payload_size = frame.payload.len()
     if ws_control_opcode(frame.opcode) {
         if !frame.fin {
@@ -341,7 +340,7 @@ pub fn ws_encode_frame(frame: WsFrame) -> Result[ByteBuffer, WsErr] {
             return Err(WsErr.ControlFrameTooLarge)
         }
         if frame.opcode == WsOpcode.Close {
-            try ws_validate_close_payload(frame.payload)
+            try ws_validate_close_payload(mut frame.payload)
         }
     }
 
@@ -352,7 +351,7 @@ pub fn ws_encode_frame(frame: WsFrame) -> Result[ByteBuffer, WsErr] {
     if frame.masked {
         capacity += 4
     }
-    let output = Bytes.with_capacity(capacity) catch { return Err(WsErr.BufferError) }
+    let mut output = Bytes.try_with_capacity(capacity) catch { return Err(WsErr.BufferError) }
     let first = builtin.to[i64](if frame.fin { 0x80 } else { 0 }) | ws_opcode_code(frame.opcode)
     output.push_byte(builtin.truncate[u8](first)) catch {
         output.destroy()
