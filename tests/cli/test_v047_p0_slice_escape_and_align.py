@@ -67,6 +67,19 @@ fn leak(initial: []u8){result} {{
 """)
                 self.assertEqual([d["code"] for d in self.kova.diagnostics(source)], ["E0712"])
 
+    def test_aggregate_string_slice_escape(self):
+        for ty, value in (("[2][]u8", "[s.as_bytes(); 2]"),
+                          ("Packet", "Packet.Data { bytes: s.as_bytes() }")):
+            with self.subTest(ty=ty):
+                source = self.kova.source("aggregate.kova", f"""
+enum Packet {{ Data {{ bytes: []u8 }} }}
+fn leak() -> {ty} {{
+    let s = "abc"
+    return {value}
+}}
+""")
+                self.assertEqual([d["code"] for d in self.kova.diagnostics(source)], ["E0712"])
+
     def test_stack_slice_cannot_escape_inside_struct(self):
         for expression in ("return Wrap { s: items[..] }", "Wrap { s: items[..] }"):
             with self.subTest(expression=expression):
