@@ -5,8 +5,8 @@ import argparse
 from pathlib import Path
 
 
-# KOV-1435 removes 1,858 C lines from the sync runtime.
-DEFAULT_MAX_LINES = 40_044
+# KOV-1440 removed 629 runtime lines in the first phase and 1,400 in the second.
+DEFAULT_MAX_LINES = 38_015
 
 
 def main():

@@ -1,0 +1,344 @@
+// Freestanding Wasm uses linear-memory pages and exclusive arena ownership.
+package rt.mem.arena_wasm
+
+import rt.mem.allocation.{calloc, free}
+
+extern "C" fn keel_wasm_acquire_pages(count: usize) -> usize
+extern "C" fn keel_wasm_release_pages(base: usize, count: usize)
+extern "C" fn keel_resource_next_incarnation() -> u64
+extern "C" fn keel_trap(message: String)
+
+const PAGE_BYTES: usize = 65536
+const SLOT_ALIGN: usize = 64
+const BYTE_ALIGN: usize = 16
+const LARGE_THRESHOLD: usize = 60 * 1024
+
+@repr(.c)
+struct Manager {
+    chunk: usize,
+    manager_id: u64,
+    generation: u64,
+    budget: i64,
+}
+
+@repr(.c)
+struct Stats {
+    used: i64,
+    objects: i64,
+    borrows: i32,
+}
+
+@repr(.c)
+struct ManagerPrefix {
+    public: Manager,
+    current: usize,
+    stats: Stats,
+}
+
+@repr(.c)
+struct Arena {
+    prefix: ManagerPrefix,
+    flags: u32,
+    refs: usize,
+}
+
+@repr(.c)
+struct Header {
+    manager_id: u64,
+    generation: u64,
+    used: i64,
+    objects: i64,
+    flags: usize,
+    next: usize,
+    pages: usize,
+    origin: usize,
+}
+
+@repr(.c)
+struct ManagedRef {
+    address: usize,
+    generation: u64,
+}
+
+fn load[T](address: usize) -> T {
+    return unsafe { ptr_load[T](builtin.lossy_to[i64](address), 0) }
+}
+
+fn store[T](address: usize, value: T) {
+    unsafe { ptr_store[T](builtin.lossy_to[i64](address), 0, value) }
+}
+
+fn align_to(value: usize, align: usize) -> usize { return (value + align - 1) & ~(align - 1) }
+fn start_offset() -> usize { return align_to(sizeof[Header]() as usize, SLOT_ALIGN) }
+fn flags_address(manager: usize) -> usize { return manager + sizeof[ManagerPrefix]() as usize }
+
+fn no_ref() -> ManagedRef { return ManagedRef { address: 0, generation: 0 } }
+fn zero_stats() -> Stats { return Stats { used: 0, objects: 0, borrows: 0 } }
+
+fn alloc_span(manager: usize, arena: Arena, pages: usize) -> usize {
+    let base = unsafe { keel_wasm_acquire_pages(pages) }
+    if base != 0 {
+        store[Header](base, Header {
+            manager_id: arena.prefix.public.manager_id,
+            generation: arena.prefix.public.generation,
+            used: start_offset() as i64,
+            objects: 0,
+            flags: flags_address(manager),
+            next: arena.prefix.public.chunk,
+            pages: pages,
+            origin: 0,
+        })
+    }
+    return base
+}
+
+@export("keel_chunk_mgr_create")
+fn create(budget: i64) -> usize {
+    let address = unsafe { calloc(1, sizeof[Arena]() as usize) }
+    if address == 0 { return 0 }
+    let id = unsafe { keel_resource_next_incarnation() }
+    let resolved = if budget > 0 { budget } else { PAGE_BYTES as i64 }
+    let mut arena = Arena {
+        prefix: ManagerPrefix {
+            public: Manager { chunk: 0, manager_id: id, generation: id, budget: resolved },
+            current: 0,
+            stats: Stats { used: start_offset() as i64, objects: 0, borrows: 0 },
+        },
+        flags: 0,
+        refs: 1,
+    }
+    let base = alloc_span(address, arena, 1)
+    if base == 0 {
+        unsafe { free(address) }
+        return 0
+    }
+    arena.prefix.public.chunk = base
+    arena.prefix.current = base
+    store[Arena](address, arena)
+    return address
+}
+
+fn drop_ref(manager: usize) {
+    let mut arena = load[Arena](manager)
+    arena.refs -= 1
+    if arena.refs == 0 {
+        unsafe { free(manager) }
+    } else {
+        store[Arena](manager, arena)
+    }
+}
+
+@export("keel_chunk_mgr_destroy")
+fn destroy(manager: usize) {
+    if manager == 0 { return }
+    let mut arena = load[Arena](manager)
+    let mut chunk = arena.prefix.public.chunk
+    while chunk != 0 {
+        let header = load[Header](chunk)
+        if header.origin != 0 { drop_ref(header.origin) }
+        unsafe { keel_wasm_release_pages(chunk, header.pages) }
+        chunk = header.next
+    }
+    arena.prefix.public.chunk = 0
+    arena.prefix.current = 0
+    arena.prefix.stats = zero_stats()
+    store[Arena](manager, arena)
+}
+
+@export("keel_chunk_mgr_dispose")
+fn dispose(manager: usize) {
+    if manager == 0 { return }
+    destroy(manager)
+    drop_ref(manager)
+}
+
+@export("keel_chunk_mgr_stats")
+fn stats(manager: usize) -> Stats {
+    return if manager == 0 { zero_stats() } else { load[Arena](manager).prefix.stats }
+}
+
+fn valid_size(size: usize) -> bool {
+    return size <= (~(0 as usize)) - PAGE_BYTES - start_offset() &&
+        size as u64 <= 0x7fffffffffffffff - PAGE_BYTES as u64
+}
+
+fn allocate(manager: usize, size: usize, alignment: usize) -> ManagedRef {
+    if manager == 0 || !valid_size(size) { return no_ref() }
+    let mut arena = load[Arena](manager)
+    let mut chunk = arena.prefix.current
+    if chunk == 0 || arena.flags != 0 { return no_ref() }
+    let mut header = load[Header](chunk)
+    let mut start = align_to(header.used as usize, alignment)
+    let rounded = align_to(if size == 0 { 1 } else { size }, alignment)
+    let oversized = size > LARGE_THRESHOLD
+    let grow = oversized || start + rounded > PAGE_BYTES
+    let charge = (rounded + (if grow { start_offset() } else { start - header.used as usize })) as i64
+    if charge > arena.prefix.public.budget - arena.prefix.stats.used { return no_ref() }
+    if grow {
+        let pages = align_to(rounded + start_offset(), PAGE_BYTES) / PAGE_BYTES
+        chunk = alloc_span(manager, arena, pages)
+        if chunk == 0 { return no_ref() }
+        arena.prefix.public.chunk = chunk
+        if !oversized { arena.prefix.current = chunk }
+        header = load[Header](chunk)
+        start = start_offset()
+    }
+    header.used = (start + rounded) as i64
+    header.objects += 1
+    arena.prefix.stats.used += charge
+    arena.prefix.stats.objects += 1
+    store[Header](chunk, header)
+    store[Arena](manager, arena)
+    return ManagedRef { address: chunk + start, generation: header.generation }
+}
+
+@export("keel_chunk_mgr_alloc")
+fn alloc(manager: usize, size: usize) -> ManagedRef { return allocate(manager, size, SLOT_ALIGN) }
+
+@export("keel_chunk_mgr_alloc_bytes")
+fn alloc_bytes(manager: usize, size: usize) -> usize { return allocate(manager, size, BYTE_ALIGN).address }
+
+fn padding(alignment: usize) -> usize { return if alignment > BYTE_ALIGN { alignment - BYTE_ALIGN } else { 0 } }
+fn nonzero(size: usize) -> usize { return if size == 0 { 8 } else { size } }
+
+@export("keel_chunk_mgr_alloc_aligned")
+fn alloc_aligned(manager: usize, size: usize, alignment: usize) -> usize {
+    if alignment & alignment.wrapping_sub(1) != 0 {
+        unsafe { keel_trap("invalid scoped allocation alignment") }
+        return 0
+    }
+    let extra = padding(alignment)
+    let bytes = nonzero(size)
+    if bytes > (~(0 as usize)) - extra { return 0 }
+    let base = alloc_bytes(manager, bytes + extra)
+    if base == 0 || alignment <= BYTE_ALIGN { return base }
+    return base + ((0 as usize).wrapping_sub(base) & (alignment - 1))
+}
+
+@export("keel_island_root_fits_budget")
+fn root_fits_budget(budget: i64, size: usize, alignment: usize) -> bool {
+    let extra = padding(alignment)
+    let bytes = nonzero(size)
+    if bytes > (~(0 as usize)) - extra { return false }
+    let request = bytes + extra
+    if !valid_size(request) { return false }
+    let rounded = align_to(request, BYTE_ALIGN)
+    let header = start_offset()
+    let grow = request > LARGE_THRESHOLD || rounded > PAGE_BYTES - header
+    return (rounded + header + (if grow { header } else { 0 })) as i64 <= budget
+}
+
+@export("keel_chunk_from_ptr")
+fn chunk_from_ptr(address: usize) -> usize { return address & ~(PAGE_BYTES - 1) }
+
+@export("keel_chunk_flags")
+fn chunk_flags(chunk: usize) -> u32 {
+    if chunk == 0 { return 0 }
+    let flags = load[Header](chunk).flags
+    return if flags == 0 { 0 } else { load[u32](flags) }
+}
+
+@export("keel_mem_arena_owns")
+fn owns(manager: usize, address: usize) -> bool {
+    let mut chunk = load[Arena](manager).prefix.public.chunk
+    while chunk != 0 {
+        let header = load[Header](chunk)
+        let offset = address.wrapping_sub(chunk)
+        if offset >= start_offset() && offset < header.used as usize { return true }
+        chunk = header.next
+    }
+    return false
+}
+
+@export("keel_mem_arena_set_frozen")
+fn set_frozen(manager: usize, frozen: bool) {
+    store[u32](flags_address(manager), if frozen { 1 } else { 0 })
+}
+
+@export("keel_mem_arena_adopt")
+fn adopt(parent: usize, child: usize) {
+    let mut destination = load[Arena](parent)
+    let mut source = load[Arena](child)
+    let first = source.prefix.public.chunk
+    let mut chunk = first
+    while chunk != 0 {
+        let mut header = load[Header](chunk)
+        let next = header.next
+        header.manager_id = destination.prefix.public.manager_id
+        header.flags = flags_address(parent)
+        if header.origin == 0 {
+            header.origin = child
+            source.refs += 1
+        }
+        if next == 0 { header.next = destination.prefix.public.chunk }
+        store[Header](chunk, header)
+        chunk = next
+    }
+    if first != 0 { destination.prefix.public.chunk = first }
+    destination.prefix.current = source.prefix.current
+    destination.prefix.stats.used += source.prefix.stats.used
+    destination.prefix.stats.objects += source.prefix.stats.objects
+    source.prefix.public.chunk = 0
+    store[Arena](parent, destination)
+    store[Arena](child, source)
+    dispose(child)
+}
+
+extern "C" fn keel_mem_current() -> usize
+extern "C" fn keel_mem_scoped_alloc(arena: usize, bytes: usize, alignment: usize) -> usize
+
+@export("keel_mem_cell_alloc")
+fn cell_alloc(size: i64, alignment: i64) -> usize {
+    let cell = if size >= 0 && alignment > 0 {
+        unsafe { keel_mem_scoped_alloc(keel_mem_current(), size as usize, alignment as usize) }
+    } else { 0 }
+    if cell == 0 { unsafe { keel_trap("UnsafeCell allocation failed") } }
+    return cell
+}
+
+@export("keel_mem_island_arena_create")
+fn create_island(budget: i64) -> usize { return create(budget) }
+
+@export("keel_mem_island_event")
+fn island_event(_island: usize, _event: u32) {}
+
+@export("kova_arena_dma_pin")
+fn dma_pin(_manager: usize, _payload: usize) -> bool { return false }
+
+@export("kova_arena_dma_unpin")
+fn dma_unpin(_manager: usize, _payload: usize) -> bool { return false }
+
+@repr(.c)
+struct DmaCompletion { operation: u64 }
+
+@export("kova_arena_dma_final_completion")
+fn final_completion(operation: u64) -> DmaCompletion { return DmaCompletion { operation: operation } }
+
+@export("keel_mem_gc_next_id")
+fn gc_next_id() -> u64 {
+    // GC IDs occupy the upper half of the generation space on Wasm.
+    return unsafe { keel_resource_next_incarnation() } | 0x8000000000000000
+}
+
+@export("keel_mem_gc_header_size")
+fn gc_header_size() -> usize { return sizeof[Header]() as usize }
+
+@export("keel_mem_gc_acquire_page")
+fn gc_acquire_page(id: u64) -> usize {
+    let page = unsafe { keel_wasm_acquire_pages(1) }
+    if page != 0 {
+        store[Header](page, Header {
+            manager_id: id, generation: id, used: 0, objects: 0, flags: 0, next: 0, pages: 0, origin: 0,
+        })
+    }
+    return page
+}
+
+@export("keel_mem_gc_release_page")
+fn gc_release_page(page: usize) { unsafe { keel_wasm_release_pages(page, 1) } }
+
+@export("keel_mem_gc_poison_enabled")
+fn gc_poison_enabled() -> bool { return false }
+
+@export("keel_mem_gc_record_collection")
+fn gc_record_collection(_reclaimed: u64) {}

@@ -13,6 +13,7 @@
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wpedantic"
 #endif
+#include "../../runtime/native/rt_mem_internal.h"
 #include "keel/runtime/rt_alloc.h"
 #include "keel/runtime/rt_collections.h"
 #include "keel/runtime/rt_core.h"
@@ -1128,6 +1129,35 @@ static void check_island_trap(keel_isolated_fn fn, void* arg, const char* messag
 }
 typedef char ChunkHeaderFitsCacheLine[(sizeof(keel_chunk_hdr_t) <= 64) ? 1 : -1];
 typedef struct { keel_island_t* island; void* root; } RootUpdate;
+static int64_t release_missing_foreign_borrow(void* arg) {
+    (void)arg;
+    keel_foreign_borrow_release(5, 17);
+    return 0;
+}
+
+static void test_foreign_borrow_shard_survives_trap(void) {
+    check_island_trap(release_missing_foreign_borrow, NULL, "no active foreign borrow for owner");
+    assert(keel_foreign_borrow_acquire(5, 17, 1));
+    assert(!keel_foreign_borrow_acquire(5, 17, 1));
+    assert(keel_foreign_borrow_count(5, 17) == 1);
+    assert(keel_foreign_borrow_count(5, 18) == 0);
+    keel_foreign_borrow_release(5, 17);
+    assert(keel_foreign_borrow_count(5, 17) == 0);
+}
+
+static void test_external_buffer_claim_consumed_once(void) {
+    uint64_t first = kova_external_buffer_claim();
+    uint64_t second = kova_external_buffer_claim();
+    assert(first && second && first != second);
+    assert(keel_foreign_borrow_acquire(first, 0, 1));
+    assert(kova_external_buffer_take_claim(first));
+    assert(!kova_external_buffer_take_claim(first));
+    assert(keel_foreign_borrow_count(first, 0) == 1);
+    keel_foreign_borrow_release(first, 0);
+    assert(kova_external_buffer_take_claim(second));
+    assert(!kova_external_buffer_take_claim(0));
+}
+
 static void unpin_source_island(void* arg) { keel_island_unpin_mut(arg, 17); }
 static void read_frozen_root(void* arg) { keel_island_t* handle = arg; const unsigned char* value = keel_island_get_root(handle); assert(*value == 11); keel_island_release_frozen(handle); }
 static int64_t set_foreign_island_root(void* arg) { const RootUpdate* update = (const RootUpdate*)arg; keel_island_set_root(update->island, update->root); return 0; }
@@ -1317,6 +1347,77 @@ static void test_chunk_quarantine(void) {
     }
     int status = 0; assert(waitpid(child, &status, 0) == child && WIFSIGNALED(status) && (WTERMSIG(status) == SIGSEGV || WTERMSIG(status) == SIGBUS));
 }
+
+static keel_arena_memory_t arena_memory(void) {
+    keel_arena_memory_t stats;
+    keel_mem_arena_memory(&stats);
+    assert(stats.committed_bytes == stats.live_bytes + stats.cached_bytes + stats.quarantine_bytes);
+    return stats;
+}
+
+static unsigned char* touch_arena_span(keel_chunk_mgr_t* manager, size_t bytes) {
+    unsigned char* span = keel_chunk_mgr_alloc(manager, bytes).ptr;
+    assert(span);
+    memset(span, 0x51, bytes);
+    return span;
+}
+
+static void churn_arena_worker(void* arg) {
+    (void)arg;
+    enum { epochs = 24, churn_per_epoch = 128, warm_epochs = 3 };
+    const uint64_t idle_live = arena_memory().live_bytes;
+    uint64_t warm_commit = 0, warm_rss = 0;
+    for (unsigned epoch = 0; epoch < epochs; ++epoch) {
+        for (unsigned cycle = 0; cycle < churn_per_epoch; ++cycle) {
+            keel_mem_set_sanitize(false);
+            keel_chunk_mgr_t* arena = keel_chunk_mgr_create(16 * KEEL_CHUNK_SIZE);
+            keel_island_t* island = keel_island_create(10 * KEEL_CHUNK_SIZE);
+            assert(arena && island);
+            for (unsigned i = 0; i < 12; ++i) touch_arena_span(arena, 60 * 1024);
+            touch_arena_span(arena, 96 * 1024);
+            unsigned char* root = touch_arena_span(island->chunk_mgr, 60 * 1024);
+            for (unsigned i = 1; i < 6; ++i) touch_arena_span(island->chunk_mgr, 60 * 1024);
+            touch_arena_span(island->chunk_mgr, 96 * 1024);
+            keel_island_set_root(island, root);
+            assert(keel_island_freeze(island) == island);
+            if (cycle == 0) {
+                assert(arena_memory().live_bytes == idle_live + 22 * KEEL_CHUNK_SIZE);
+            }
+            keel_chunk_mgr_dispose(arena);
+            assert(((const unsigned char*)keel_island_get_root(island))[60 * 1024 - 1] == 0x51);
+            keel_mem_set_sanitize(true);
+            keel_island_release_frozen(island);
+        }
+        const keel_arena_memory_t sample = arena_memory();
+        assert(sample.live_bytes == idle_live);
+        assert(sample.cached_bytes > 0);
+        assert(sample.quarantine_bytes == 8 * KEEL_CHUNK_SIZE);
+#if defined(__APPLE__) || defined(__linux__)
+        assert(sample.resident_bytes > 0);
+#endif
+        if (epoch < warm_epochs) {
+            if (sample.committed_bytes > warm_commit) warm_commit = sample.committed_bytes;
+            if (sample.resident_bytes > warm_rss) warm_rss = sample.resident_bytes;
+        } else {
+            /* Capacity is deterministic. Allow resident fluctuations from the
+             * OS allocator and page accounting, including arena metadata. */
+            assert(sample.committed_bytes <= warm_commit);
+            assert(sample.resident_bytes <= warm_rss + 4 * 1024 * 1024);
+        }
+    }
+}
+
+static void test_arena_memory_plateau(void) {
+    /* The runtime reads the quarantine environment once per process. */
+    const pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        assert(setenv("KEEL_SANITIZE_QUARANTINE", "1", 1) == 0);
+        keel_os_thread_join(start_thread(churn_arena_worker, NULL));
+        _exit(0);
+    }
+    expect_child_exit(child, 0);
+}
 #endif
 static void test_json_string_runs(void) {
     char text[24]; const int64_t address = (int64_t)(uintptr_t)text;
@@ -1337,7 +1438,7 @@ int main(void) {
 #if defined(_WIN32)
         test_other_fiber_exit_preserves_cache,
 #else
-        test_chunk_quarantine,
+        test_chunk_quarantine, test_arena_memory_plateau,
 #endif
         test_thread_exit_with_cached_and_live_arenas, test_atomic_budget, test_budget_ledger_rolls_back_ancestors,
         test_exhausted_scopes_leave_domain_capacity,
@@ -1357,7 +1458,8 @@ int main(void) {
         test_shared_write_lock_forces_abort, test_recursive_trap_handler_aborts,
 #endif
         test_suspend_inside_isolation_succeeds, test_custom_mem_manager, test_custom_mem_collection_routing,
-        test_custom_mem_descriptor_reuse, test_modal_islands, test_modal_island_retirement,
+        test_custom_mem_descriptor_reuse, test_foreign_borrow_shard_survives_trap,
+        test_external_buffer_claim_consumed_once, test_modal_islands, test_modal_island_retirement,
         test_local_gc_cycles_and_poisoning, test_local_gc_deep_graph, test_local_gc_exact_island_edges,
         test_local_gc_quiescence, test_local_gc_layouts,
     };
