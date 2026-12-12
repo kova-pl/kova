@@ -173,7 +173,7 @@ fn stage1_check_target(input: String, project: i64, opts: CliOptions, timings: i
         let diagnosed = Vec[bool].with_capacity(1)
         defer diagnosed.destroy()
         diagnosed.push(false)
-        let capture = Vec[String].with_capacity(1)
+        let capture = Vec[CheckDiagnosticSnapshot].with_capacity(1)
         defer capture.destroy()
         let mut check_options = opts
         check_options.check_diagnostics = Some(diagnosed)
@@ -186,27 +186,33 @@ fn stage1_check_target(input: String, project: i64, opts: CliOptions, timings: i
         let (ok, has_diag) = with (mem: verification_arena) {
             let frontend_arena = ArenaMgr.create(9223372036854775807)
             let plans = Vec[CheckVerification].with_capacity(1)
-            if !opts.json_diagnostics { check_options.check_verification = Some(plans) }
-            let (compiled, has_diag) = with (mem: frontend_arena) {
-                let kir = compile_input(input, project, false, check_options, timings, 0, 0, !opts.json_diagnostics, None)
+            check_options.check_verification = Some(plans)
+            let compiled = with (mem: frontend_arena) {
+                let status = compile_input(input, project, false, check_options, timings, 0, 0, true, None)
                 // Keep only reachable forms and the source facts the verifier
                 // needs, so the frontend arena can retire before verification.
                 if let Some(plan) = plans.pop() { plans.push(frontend_arena.evacuate(plan)) }
-                let diag = if opts.json_diagnostics { capture.get(0) ?? "null" } else { "" }
-                let copied_diag = if opts.json_diagnostics { diag_buf.append_str(diag).is_ok() } else { false }
+                if let Some(snapshot) = capture.pop() { capture.push(frontend_arena.evacuate(snapshot)) }
                 host_snapshot_loaded_sources_into(project, loaded_buf)
-                (kir != "", copied_diag)
+                status != ""
             }
             host_reset_loaded_sources(project)
             frontend_arena.destroy()
             let mut ok = compiled
+            let mut verifier = st_new(false)
+            verifier.check_diagnostics = Some(diagnosed)
+            write_state_cell(verifier.json_diagnostics, flag(opts.json_diagnostics))
             if let Some(plan) = plans.get(0) {
-                let mut verifier = st_new(false)
-                verifier.check_diagnostics = Some(diagnosed)
                 verifier.trace_memory = plan.trace_memory
                 stage_mem_mark(plan.trace_memory, "frontend_released")
-                ok = ok && stage1_verify_check_lines(verifier, plan.lines, input, plan.verify_lowering, plan.pir_facts.frontend_bodies) &&
+                let verified = stage1_verify_check_lines(verifier, plan.lines, input, plan.verify_lowering, plan.pir_facts.frontend_bodies) &&
                     kir_verify_effects(verifier, "", Some(plan.lines), input, Some(plan.pir_facts))
+                ok = ok && verified
+            }
+            let has_diag = if let Some(snapshot) = capture.get(0) {
+                diag_buf.append_str(check_diagnostic_json(snapshot, verifier)).is_ok()
+            } else {
+                false
             }
             (ok, has_diag)
         }
@@ -302,6 +308,9 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
     // A status-only check verifies the emitted forms with their diagnostic
     // anchors. There is no consumer for a second, canonicalized KIR stream.
     if check_result_only {
+        if let Some(capture) = opts.check_capture {
+            capture.push(check_diagnostic_snapshot(st, in_path, kir != ""))
+        }
         return if error_count(st) == 0 && kir != "" { "checked" } else { "" }
     }
     if !opts.check_without_kir && error_count(st) == 0 && !str_eq(kir, "") && !str_eq(opts.analysis_path, "") {
@@ -335,9 +344,7 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
     if opts.emit_sema_json {
         println(semantic_snapshot(st, opts.syntax_only))
     } else if !patching && (emit_success_json || (opts.json_diagnostics && error_count(st) != 0)) {
-        let diagnostic = diagnostic_json(st, in_path)
-        if let Some(capture) = opts.check_capture { capture.push(diagnostic) }
-        else { println(diagnostic) }
+        println(diagnostic_json(st, in_path))
     }
     if error_count(st) != 0 { return "" }
     if opts.header_path != "" && !opts.syntax_only && kir != "" {

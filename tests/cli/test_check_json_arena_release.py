@@ -72,6 +72,14 @@ class CheckJsonArenaReleaseTests(unittest.TestCase):
             "file": name, "offset": 1, "length": 6, "line": 11, "col": 2,
             "end_line": 11, "end_col": 8,
         }])
+        self.env["KOVA_STAGE_MEM_TRACE"] = "1"
+        traced = self.check(name, source, "--format=json")
+        self.assertEqual((traced.returncode, traced.stdout), (run.returncode, run.stdout))
+        phases = [line.split()[3] for line in traced.stderr.splitlines()
+                  if line.startswith(b"kova stage memory: ")]
+        for phase in (b"stage1_verify_emitted_kir", b"kir_verify_borrow_parse_scratch"):
+            self.assertIn(phase, phases)
+            self.assertIn(b"frontend_released", phases[:phases.index(phase)])
 
     def test_agent_retains_effect_trace(self):
         run = self.check("effects.kova", '@io\nfn leaf() { println("message") }\n'
