@@ -243,6 +243,15 @@ class KovaQueryTests(unittest.TestCase):
                 self.assertLessEqual(len(self.run_query(query).stdout), 450)
         self.assertIn("select {", self.query_json("select")["results"][0]["card"]["example"])
 
+    def test_stability_across_facades_and_expansion(self):
+        for symbol in ("std.http.HttpClient", "std.mem.ArenaIsland", "std.io.Reactor"):
+            with self.subTest(symbol=symbol):
+                row, = self.query_json(symbol, "--full")["results"]
+                self.assertEqual(row["stability"], "experimental")
+        for symbol in ("std.io.Reader", "std.collections.Vec"):
+            row, = self.query_json(symbol, "--full")["results"]
+            self.assertEqual(row["stability"], "stable")
+
     def test_type_card_schema_and_order(self):
         first = self.run_query("thread", "--json")
         second = self.run_query("thread", "--json")

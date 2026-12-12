@@ -22,7 +22,7 @@ PACKAGE = re.compile(
     r"package[ \t\r\n]+(std(?:[ \t\r\n]*\.[ \t\r\n]*[A-Za-z_][A-Za-z_0-9]*)+)"
     r"[ \t]*(?=$|[\r\n;]|//|/\*)",
 )
-HEADER_TRIVIA = re.compile(r"[ \t\r\n;]+|//[^\r\n]*|/\*")
+HEADER_TRIVIA = re.compile(r'@experimental\s*\(\s*reason\s*:\s*"(?:[^"\\]|\\.)*"\s*\)|[ \t\r\n;]+|//[^\r\n]*|/\*')
 BLOCK_COMMENT = re.compile(r"/\*|\*/")
 EXPORT = re.compile(
     r'^pub[ \t]+(?:extern[ \t]+"[^"]+"[ \t]+)?'
