@@ -115,12 +115,12 @@ PIR_DRIVER = """package verify_pir_scc
 import stage1.llvm_kir_parse.{lkp_parse_kir, lkp_free_module}
 import stage1.pir.kpir_codec.{kpir_decode, kpir_encode}
 import stage1.pir.lkp_to_pir.{
-    LKP_PIR_BLOCK_REF, LKP_PIR_EXPR_REF, LKP_PIR_INTRINSIC, LKP_PIR_TYPE_BASE, LKP_PIR_TYPE_REF, PirVerification,
+    LKP_PIR_BLOCK_REF, LKP_PIR_EXPR_REF, LKP_PIR_INTRINSIC, LKP_PIR_TYPE_BASE, PirVerification,
     lkp_pir_verify, lkp_to_pir_lowered,
 }
 import stage1.pir.pir_bytes.{pir_read_word}
 import stage1.pir.pir_grammar.{PIR_CALL}
-import stage1.pir.pir_model.{PIR_NONE, PIR_SYMBOL, PIR_VALUE, PirOperand, PirReadPools}
+import stage1.pir.pir_model.{PIR_LITERAL, PIR_NONE, PIR_SYMBOL, PIR_VALUE, PirOperand, PirReadPools}
 import stage1.pir.pir_verify_scc.{PIR_EFFECT_ALLOC, PIR_EFFECT_SUSPEND, PirEffectContract, pir_text}
 import std.collections.{HashSet, Vec}
 import std.fs.{OsFs}
@@ -158,8 +158,9 @@ fn typed_forms(text: String) -> bool {
                 let signature = operand(pools, at + 2)
                 let entry = operand(pools, at + 3)
                 let capture = operand(pools, at + 4)
-                captures = captures || (signature.type_id == builtin.truncate[u32](LKP_PIR_TYPE_REF) &&
-                    word(pools, signature) + builtin.bitcast[u64](LKP_PIR_TYPE_BASE) == builtin.to[u64](row.type_id) &&
+                captures = captures || (signature.kind == PIR_LITERAL && signature.hi == 0 &&
+                    signature.type_id >= builtin.truncate[u32](LKP_PIR_TYPE_BASE) &&
+                    signature.type_id == row.type_id && row.type_id != PIR_NONE &&
                     entry.hi > 0 && capture.kind == PIR_VALUE)
             }
             if name == "match_expr" && count == 4 && row.type_id != PIR_NONE {
