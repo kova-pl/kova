@@ -2,7 +2,7 @@ package rt.http.scan
 
 import rt.http.pool.{BUFFER_SIZE, http_read, http_write, http_pool_acquire, http_pool_release,
                     http_audit_alloc, http_audit_grow, http_audit_may_alloc, keel_rt_audit_resize}
-import rt.http.shutdown.{HTTP_IO_FAILED, HTTP_TIMED_OUT, READ_READY, WAIT_OK, readiness_error, wait_socket,
+import rt.http.shutdown.{HTTP_IO_FAILED, HTTP_TIMED_OUT, READ_READY, WRITE_READY, WAIT_OK, readiness_error, wait_socket,
                         deadline_after, deadline_from, earlier_deadline, keel_monotonic_now_ns,
                         keel_cancel_current, keel_cancel_is_canceled, peer_prepare_read}
 import rt.http.wire.{Wire, HTTP_INCOMPLETE, HTTP_MALFORMED, HTTP_TOO_LARGE, HTTP_OUT_OF_MEMORY,
@@ -10,6 +10,7 @@ import rt.http.wire.{Wire, HTTP_INCOMPLETE, HTTP_MALFORMED, HTTP_TOO_LARGE, HTTP
 
 extern "C" fn kova_pal_http_recv(fd: i64, data: usize, size: i32) -> i64
 extern "C" fn keel_tls_read(tls: i64, data: usize, size: i64, deadline: u64) -> i64
+extern "C" fn keel_tls_read_step(tls: i64, data: usize, size: i64, deadline: u64) -> i64
 extern "C" fn keel_mem_has_scoped_arena() -> bool
 extern "C" fn keel_rt_alloc_cstr(size: usize) -> usize
 extern "C" fn memcpy(out: usize, from: usize, size: usize) -> usize
@@ -18,6 +19,9 @@ extern "C" fn strlen(text: usize) -> usize
 
 pub const SOCKET_PENDING: i64 = -2
 pub const SOCKET_INTERRUPTED: i64 = -3
+// Pending transport results use the non-parking TLS read ABI values.
+const READ_PENDING: i64 = -8
+const WRITE_PENDING: i64 = -9
 const EXCHANGE_NS: u64 = 15000000000
 const RATE_GRACE_NS: u64 = 200000000
 const MIN_READ_BYTES_PER_SEC: u64 = 4096
@@ -55,7 +59,11 @@ pub fn wire_wait_readable(handle: i64) -> i32 {
 
 fn transport_read(state: Wire, out: usize, bytes: usize, deadline: u64, first: bool) -> i64 {
     if state.tls != 0 {
-        return tls_status(unsafe { keel_tls_read(state.tls, out, builtin.lossy_to[i64](bytes), deadline) })
+        let size = builtin.lossy_to[i64](bytes)
+        let count = if first { unsafe { keel_tls_read_step(state.tls, out, size, deadline) } }
+                    else { unsafe { keel_tls_read(state.tls, out, size, deadline) } }
+        if count == READ_PENDING || count == WRITE_PENDING { return count }
+        return tls_status(count)
     }
     let size: i32 = if bytes > 2147483647 { 2147483647 } else { builtin.lossy_to[i32](bytes) }
     let cancel = unsafe { keel_cancel_current() }
@@ -68,7 +76,7 @@ fn transport_read(state: Wire, out: usize, bytes: usize, deadline: u64, first: b
         if count != SOCKET_PENDING { return HTTP_IO_FAILED as i64 }
         // An advisory wake can race with another readiness transition. A
         // wire waiting for its first byte returns its lease before re-parking.
-        if first { return SOCKET_PENDING }
+        if first { return READ_PENDING }
         let ready = wait_socket(state.fd, READ_READY, cancel, deadline)
         if ready != WAIT_OK { return readiness_error(ready) as i64 }
     }
@@ -115,6 +123,7 @@ fn fill_wire(wire: usize, limit: usize, deadline: u64, first: bool) -> i64 {
         state.capacity = capacity
         state.pooled = false
     }
+    state.read_ready = false
     http_write[Wire](wire, state)
     let mut available = state.capacity - state.end
     if available > limit - used { available = limit - used }
@@ -148,21 +157,16 @@ fn frame_error(wire: usize, error: i32) -> i32 {
 }
 
 fn first_fill(wire: usize, limit: usize, deadline: u64) -> i64 {
-    let mut state = http_read[Wire](wire)
-    let plain = state.tls == 0
-    if state.peer == 0 && (plain || state.received) {
-        if state.read_ready {
-            state.read_ready = false
-            http_write[Wire](wire, state)
-        } else {
-            let ready = first_read_ready(state, deadline)
-            if ready <= 0 { return ready as i64 }
-        }
+    let state = http_read[Wire](wire)
+    if state.peer == 0 && !state.read_ready && (state.tls == 0 || state.received) {
+        let ready = first_read_ready(state, deadline)
+        if ready <= 0 { return ready as i64 }
     }
-    let mut count = fill_wire(wire, limit, deadline, plain)
-    while plain && count == SOCKET_PENDING {
+    let mut count = fill_wire(wire, limit, deadline, true)
+    while count == READ_PENDING || count == WRITE_PENDING {
         http_write[Wire](wire, wire_clear_buffer(http_read[Wire](wire)))
-        let ready = wait_socket(state.fd, READ_READY, unsafe { keel_cancel_current() }, deadline)
+        let events = if count == WRITE_PENDING { WRITE_READY } else { READ_READY }
+        let ready = wait_socket(state.fd, events, unsafe { keel_cancel_current() }, deadline)
         if ready != WAIT_OK { return readiness_error(ready) as i64 }
         count = fill_wire(wire, limit, deadline, true)
     }

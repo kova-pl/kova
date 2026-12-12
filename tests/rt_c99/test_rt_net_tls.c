@@ -986,6 +986,9 @@ static void test_tls_timeout(void) {
 
 typedef struct {
     int64_t listener;
+    bool tickets_first;
+    keel_completion_t send_first;
+    keel_completion_t first_sent;
     keel_completion_t send_next;
 } tls_keep_alive_server_t;
 
@@ -993,10 +996,15 @@ static void serve_tls_keep_alive(void* arg) {
     tls_keep_alive_server_t* server = arg;
     const int64_t peer = SOCKET_AT(0, keel_tcp_accept(server->listener));
     const uint64_t until = deadline();
-    const int64_t tls = TLS_AT(0, keel_tls_accept_fd(peer, fixture[LEAF], fixture[LEAF_KEY], until));
+    const int64_t tls = TLS_AT(0, keel_tls_accept_fd_ex(peer, fixture[LEAF], fixture[LEAF_KEY], NULL,
+                                                       KEEL_TLS_VERSION_1_3, until));
+    if (server->tickets_first) {
+        CHECK(0, keel_completion_wait(&server->send_first, NULL, (int64_t)until) == KEEL_WAIT_OK);
+    }
     CHECK(0, write_tls(tls, "first", 5, until));
+    keel_completion_complete(&server->first_sent);
     CHECK(0, keel_completion_wait(&server->send_next, NULL, (int64_t)until) == KEEL_WAIT_OK);
-    CHECK(0, write_tls(tls, "secondthird", 11, until));
+    if (server->tickets_first) CHECK(0, write_tls(tls, "secondthird", 11, until));
     CHECK(0, keel_tls_close(tls, until) == KEEL_TLS_OK);
 }
 
@@ -1012,9 +1020,18 @@ static void scan_tls_keep_alive(void* arg) {
     scan->count = keel_http_wire_scan_begin(scan->wire, 0, 6);
 }
 
-static void test_tls_keep_alive_buffer(void) {
-    tls_keep_alive_server_t server;
-    server.listener = SOCKET_AT(0, keel_tcp_listen_addr("127.0.0.1", 0));
+static uint64_t tls_read_buffer_checkouts(void) {
+    const keel_http_buf_pool_stats_t stats = keel_http_buf_pool_stats();
+    return stats.total_allocated + stats.total_reused;
+}
+
+static void test_tls_keep_alive_buffer(bool tickets_first) {
+    tls_keep_alive_server_t server = {
+        .listener = SOCKET_AT(0, keel_tcp_listen_addr("127.0.0.1", 0)),
+        .tickets_first = tickets_first,
+    };
+    keel_completion_init(&server.send_first);
+    keel_completion_init(&server.first_sent);
     keel_completion_init(&server.send_next);
     const keel_os_thread_t peer = start_thread(serve_tls_keep_alive, &server);
     const int64_t fd = SOCKET_AT(0, keel_tcp_connect_addr("127.0.0.1", keel_net_local_port(server.listener)));
@@ -1022,10 +1039,46 @@ static void test_tls_keep_alive_buffer(void) {
     const int64_t wire = keel_http_wire_try_open(fd, tls, "localhost");
     CHECK(0, wire > 0);
     keel_http_wire_timeouts(wire, 0, UINT64_C(8000000000));
-    CHECK(0, keel_http_wire_scan_begin(wire, 0, 5) == 5);
+    if (!tickets_first) {
+        CHECK(0, keel_completion_wait(&server.first_sent, NULL, (int64_t)deadline()) == KEEL_WAIT_OK);
+    }
+    CHECK(0, keel_http_wire_wait_readable(wire) == 1);
+    if (tickets_first) {
+        /* The peer sends only TLS 1.3 session tickets until we allow the payload. */
+        const uint64_t before = tls_read_buffer_checkouts();
+        tls_keep_alive_scan_t scan = {.wire = wire};
+        keel_completion_init(&scan.started);
+        const keel_os_thread_t reader = start_thread(scan_tls_keep_alive, &scan);
+        const uint64_t until = deadline();
+        while (tls_read_buffer_checkouts() == before) {
+            CHECK(0, keel_monotonic_now_ns() < until);
+            CHECK(0, keel_reactor_sleep_ns(keel_default_reactor(), UINT64_C(1000000), NULL) == KEEL_IO_OK);
+        }
+        CHECK(0, keel_reactor_sleep_ns(keel_default_reactor(), UINT64_C(20000000), NULL) == KEEL_IO_OK);
+        CHECK(0, keel_http_buf_pool_stats().checked_out == 0);
+        keel_completion_complete(&server.send_first);
+        keel_os_thread_join(reader);
+        CHECK(0, scan.count == 5);
+    } else {
+        CHECK(0, keel_http_wire_scan_begin(wire, 0, 5) == 5);
+    }
     const char* first = keel_http_wire_scan_take(wire, 5);
     CHECK(0, text_equals(first, "first"));
     free((void*)first);
+
+    if (!tickets_first) {
+        /* The initial fill consumed the readiness hint. An idle scan must wait
+         * out its deadline without even briefly borrowing another buffer. */
+        const uint64_t before = tls_read_buffer_checkouts();
+        keel_http_wire_timeouts(wire, 0, UINT64_C(30000000));
+        CHECK(0, keel_http_wire_scan_begin(wire, 0, 5) == KEEL_HTTP_TIMED_OUT);
+        CHECK(0, tls_read_buffer_checkouts() == before);
+        keel_completion_complete(&server.send_next);
+        keel_os_thread_join(peer);
+        keel_http_wire_destroy(wire);
+        keel_tcp_close(server.listener);
+        return;
+    }
 
     tls_keep_alive_scan_t scan = {.wire = wire};
     keel_completion_init(&scan.started);
@@ -1068,7 +1121,8 @@ static void test_tls(void) {
     create_certificates(openssl);
     test_tls_case("localhost", fixture[CA], true);
     test_tls_case("127.0.0.1", fixture[CA], true);
-    test_tls_keep_alive_buffer();
+    test_tls_keep_alive_buffer(false);
+    test_tls_keep_alive_buffer(true);
     test_tls_case("localhost", NULL, false);
     test_tls_case("wrong.localhost", fixture[CA], false);
 

@@ -1134,7 +1134,8 @@ int64_t keel_tls_peer_cn(int64_t handle, char* output, int64_t capacity) {
     return result;
 }
 
-static int64_t tls_transfer(int64_t handle, char* output, const char* input, int64_t length, uint64_t deadline) {
+static int64_t tls_transfer(int64_t handle, char* output, const char* input, int64_t length,
+                             uint64_t deadline, bool wait) {
     if (handle <= 0 || length < 0 || (uint64_t)length > SIZE_MAX || (!input && !output && length)) {
         return KEEL_TLS_IO_FAILED;
     }
@@ -1146,8 +1147,7 @@ static int64_t tls_transfer(int64_t handle, char* output, const char* input, int
     /* AWS-LC 5.16 forwards the _ex calls to int-sized read and write. */
     if (transfer_length > INT_MAX) transfer_length = INT_MAX;
 #endif
-    /* Keep one operation's arguments unchanged across WANT_READ/WANT_WRITE.
-     * A successful write may consume just one TLS record. */
+    /* A write retries with the same arguments and may consume just one record. */
     keel_tls_status_t status;
     for (;;) {
         status = tls_ready(deadline);
@@ -1159,6 +1159,8 @@ static int64_t tls_transfer(int64_t handle, char* output, const char* input, int
         if (result == 1) return (int64_t)count;
         int error = TLS_CALL(SSL_get_error)(stream->ssl, result);
         if (!input && error == SSL_ERROR_ZERO_RETURN) return 0;
+        if (!wait && error == SSL_ERROR_WANT_READ) return KEEL_TLS_WANT_READ;
+        if (!wait && error == SSL_ERROR_WANT_WRITE) return KEEL_TLS_WANT_WRITE;
         status = tls_wait(stream, error, deadline);
         if (status != KEEL_TLS_OK) break;
     }
@@ -1167,11 +1169,15 @@ static int64_t tls_transfer(int64_t handle, char* output, const char* input, int
 }
 
 int64_t keel_tls_write(int64_t handle, const char* data, int64_t length, uint64_t deadline) {
-    return tls_transfer(handle, NULL, data, length, deadline);
+    return tls_transfer(handle, NULL, data, length, deadline, true);
 }
 
 int64_t keel_tls_read(int64_t handle, char* data, int64_t length, uint64_t deadline) {
-    return tls_transfer(handle, data, NULL, length, deadline);
+    return tls_transfer(handle, data, NULL, length, deadline, true);
+}
+
+int64_t keel_tls_read_step(int64_t handle, char* data, int64_t length, uint64_t deadline) {
+    return tls_transfer(handle, data, NULL, length, deadline, false);
 }
 
 int64_t keel_tls_send_str(int64_t handle, const char* text, uint64_t deadline) {
