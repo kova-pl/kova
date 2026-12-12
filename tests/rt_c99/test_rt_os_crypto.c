@@ -4,6 +4,7 @@
 
 #include "keel/runtime/rt_collections.h"
 #include "keel/runtime/rt_internal.h"
+#include "keel/runtime/rt_host_os.h"
 #include "keel/runtime/rt_os_crypto.h"
 
 #include <signal.h>
@@ -422,9 +423,31 @@ static bool test_aead(void) {
                    "authenticate empty payload and AAD");
 }
 
+static bool test_host_os(void) {
+    const char* path = keel_rt_host_executable();
+    const char* resolved = keel_rt_host_realpath(path);
+    if (!require(*path && *resolved && keel_rt_host_file_size(resolved) > 0,
+                 "resolve the running executable")) return false;
+
+    int64_t view[2] = {17, 29};
+    if (!require(keel_rt_host_frozen_read(resolved, 0, 1, view) == -4 &&
+                 view[0] == 17 && view[1] == 29, "failed frozen read preserves its view"))
+        return false;
+
+    const int64_t bytes = keel_rt_host_file_size(resolved);
+    const int32_t mode = keel_rt_host_frozen_read(resolved, bytes, 1, view);
+    if (!require(mode >= 0 && view[0] != 0 && view[1] == bytes, "read executable snapshot"))
+        return false;
+    keel_rt_host_frozen_release(view[0], view[1], mode);
+
+    const char* const args[] = {resolved, "--host-return-status", NULL};
+    return require(keel_rt_host_spawn_quiet(resolved, "", (uintptr_t)args, keel_rt_host_environ()) == 99,
+                   "quiet spawn returns the child exit status");
+}
+
 int main(int argc, char** argv) {
     if (argc > 1) return child_command(argc, argv);
-    bool passed = test_signals() && test_process(argv[0]) && test_random() && test_hkdf() &&
+    bool passed = test_signals() && test_process(argv[0]) && test_host_os() && test_random() && test_hkdf() &&
                   test_hkdf_max_output() && test_hs256() && test_aead();
     return passed ? 0 : 1;
 }

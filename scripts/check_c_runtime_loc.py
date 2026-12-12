@@ -5,8 +5,8 @@ import argparse
 from pathlib import Path
 
 
-# KOV-1436, KOV-1440, and KOV-1441 retire C scheduler, memory, and FS code.
-DEFAULT_MAX_LINES = 34_780
+# Combined C runtime after KOV-1436, KOV-1440, and KOV-1441 Waves 4C and 4D.
+DEFAULT_MAX_LINES = 34_219
 
 
 def main():
