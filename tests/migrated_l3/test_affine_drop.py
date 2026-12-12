@@ -231,3 +231,18 @@ fn f() {
 }
 """)
         self.assertIn("E0713", self.diagnostic_codes(source))
+
+    def test_terminal_release_transfers_once(self):
+        self.use_bundled_sources()
+        self.RESOURCE = "import std.collections\n" + self.RESOURCE
+        self.assert_drops("""
+fn main() {
+    let items = Vec[Ticket].new()
+    items.push(Ticket { n: 1 })
+    items.release()
+    let map = HashMap[i64, Ticket].new()
+    let _ = map.insert(0, Ticket { n: 2 })
+    map.release()
+    println("0")
+}
+""", [1, 2, 0])
