@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 import shutil
+import sys
 import subprocess
 import tempfile
 import unittest
@@ -158,6 +159,16 @@ class DepfileEmissionTest(unittest.TestCase):
         self.build(entry, "--emit-obj")
         self.assertTrue(self.output.is_file())
         self.assert_rule(self.output, entry, ROOT / "runtime/arch.kova")
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux flight watchdog runtime object")
+    def test_uncached_release_object_keeps_import_paths_until_depfile_write(self):
+        self.env.update(KEEL_NO_CACHE="1", KEEL_FRONTEND_CACHE="0", KEEL_CGU_CACHE="0")
+        entry = ROOT / "runtime/obs/flight_watchdog.kova"
+        self.output = self.work / "watchdog.o"
+        self.build(entry, "--emit-obj", "--export-only", "--release")
+        self.assertTrue(self.output.is_file())
+        self.assert_rule(self.output, entry, ROOT / "runtime/atomic.kova",
+                         ROOT / "runtime/obs/host_sampler_linux.kova")
 
     def test_spaces_hash_and_dollar_are_escaped(self):
         entry = self.write("source #$ dir/main.kova", "import leaf.{value}\n"
