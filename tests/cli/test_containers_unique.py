@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -45,6 +46,27 @@ fn main() {
     def test_owners(self):
         drops = self.execute(COMPILER, "run", "tests/fixtures/containers_unique.kova")
         self.assertCountEqual(drops, [f"drop {n}" for n in range(1, 18)])
+
+    def test_direct_allocations(self):
+        objcopy = os.getenv("LLVM_OBJCOPY") or shutil.which("llvm-objcopy")
+        if not objcopy and Path("/opt/homebrew/opt/llvm/bin/llvm-objcopy").exists():
+            objcopy = "/opt/homebrew/opt/llvm/bin/llvm-objcopy"
+        libraries = [ROOT / "build" / lib for lib in ("libkeel_rt.a", "libkova_rt_core.a")]
+        if not objcopy or not shutil.which("clang") or not all(p.exists() for p in libraries):
+            self.skipTest("requires LLVM objcopy, clang and native runtime archives")
+        prefix = "_" if sys.platform == "darwin" else ""
+        flags = []
+        for name in ("malloc", "calloc", "realloc", "keel_rt_audit_alloc_total"):
+            target = "total" if name == "keel_rt_audit_alloc_total" else name
+            flags.extend(["--redefine-sym", f"{prefix}{name}={prefix}measured_{target}"])
+        with tempfile.TemporaryDirectory() as tmp:
+            obj, measured, exe = [Path(tmp) / n for n in ("fixture.o", "count.o", "count")]
+            self.execute(COMPILER, "build", "tests/fixtures/containers_unique.kova",
+                         "--emit-obj", "-o", obj)
+            self.execute(objcopy, *flags, obj, measured)
+            self.execute("clang", "tests/fixtures/container_allocations.c", measured,
+                         *libraries, "-o", exe)
+            self.assertCountEqual(self.execute(exe), [f"drop {n}" for n in range(1, 18)])
 
     def test_queue_extraction(self):
         lines = self.execute(COMPILER, "run", "tests/fixtures/queue_extract.kova")
