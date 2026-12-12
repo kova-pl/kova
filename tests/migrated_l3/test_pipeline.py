@@ -827,7 +827,7 @@ class MetadataContractTests(Case):
         traits = metadata['summary']['traits']
         self.assertEqual(traits[1]['name'], 'Reader')
         self.assertEqual(traits[1]['supertraits'], ['Parent'])
-        self.assertEqual(traits[1]['associated_types'], [{'name': 'Item'}])
+        self.assertEqual(traits[1]['associated_types'], [{'name': 'Item', 'index': 0}])
         self.assertEqual([item['name'] for item in traits[1]['methods']], ['read', 'size'])
         read_slot = traits[1]['methods'][0]
         self.assertEqual(read_slot['slot'], 1)
