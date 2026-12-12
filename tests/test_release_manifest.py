@@ -478,10 +478,11 @@ class LayoutTests(unittest.TestCase):
             (root / "README.md").write_text("Kova\n", encoding="utf-8")
             (root / "std/sync/sync.kova").write_text("package std.sync\n", encoding="utf-8")
             (root / "core/obs/ledger.kova").write_text("package core.obs.ledger\n", encoding="utf-8")
+            (root / "runtime/atomic.kova").write_text("package core.atomic\n", encoding="utf-8")
             (root / "runtime/abi/include/keel/runtime_sdk.h").write_text("#pragma once\n", encoding="utf-8")
             (root / "editors/vscode/test_lsp_stdio.mjs").write_text("process.exit(0);\n", encoding="utf-8")
             build = root / "build"
-            build.mkdir()
+            (build / "index").mkdir(parents=True)
             c_src = root / "fake_kova.c"
             c_src.write_text(
                 '#include <stdio.h>\n'
@@ -506,7 +507,10 @@ class LayoutTests(unittest.TestCase):
                 '    realpath(argv[0], exe);\n'
                 '    char *slash = strrchr(exe, \'/\'); if (slash) *slash = 0;\n'
                 '    slash = strrchr(exe, \'/\'); if (slash) *slash = 0;\n'
-                r'    printf("{\"schema_version\":1,\"diagnostics\":[],\"files\":[{\"path\":\"%s/std/sync/sync.kova\"},{\"path\":\"%s/core/obs/ledger.kova\"}]}\n", exe, exe);' + "\n"
+                r'    printf("{\"schema_version\":1,\"diagnostics\":[],\"files\":['
+                r'{\"path\":\"%s/std/sync/sync.kova\"},'
+                r'{\"path\":\"%s/core/obs/ledger.kova\"},'
+                r'{\"path\":\"%s/runtime/atomic.kova\"}]}\n", exe, exe, exe);' + "\n"
                 '    return 0;\n'
                 '  }\n'
                 '  return kova_debug_marker_fn(0) - 42;\n'
@@ -542,7 +546,9 @@ class LayoutTests(unittest.TestCase):
             debug_tars = list(dist.glob("kova-v0.4.4-*-debug.tar.gz"))
             self.assertEqual(len(main_tars), 1)
             with tarfile.open(main_tars[0], "r:gz") as archive:
-                self.assertIn(f"{main_tars[0].name.removesuffix('.tar.gz')}/core/obs/ledger.kova", archive.getnames())
+                package = main_tars[0].name.removesuffix(".tar.gz")
+                for member in ("core/obs/ledger.kova", "runtime/atomic.kova", "index"):
+                    self.assertIn(f"{package}/{member}", archive.getnames())
             if os.uname().sysname == "Linux":
                 self.assertEqual(len(debug_tars), 1)
                 sums = (dist / "SHA256SUMS.txt").read_text(encoding="utf-8")
