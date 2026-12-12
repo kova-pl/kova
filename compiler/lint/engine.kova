@@ -12,7 +12,7 @@ import lint.autofix
 import lint.selection
 import std.sys.workspace.{parse_manifest, build_manifest_destroy}
 import std.bytes.{Bytes}
-import std.collections.{HashMap, HashSet, Vec}
+import std.collections.{BinaryHeap, HashMap, HashSet, Vec}
 import std.json.{JsonCursor, JsonDecodeErr}
 import std.mem.{ArenaMgr}
 import std.text.{starts_with, byte_slice, byte_len, trim, contains}
@@ -228,6 +228,59 @@ fn driver_lint_symbols(tokens: Vec[DriverLintToken]) -> Vec[DriverLintSymbol] {
         i += 1
     }; return symbols
 }
+
+// Record the winning symbol whenever it changes in a sweep of range endpoints.
+// Symbols arrive in source order, so FIFO heap ties preserve first discovery.
+fn driver_lint_symbol_ranges(tokens: Vec[DriverLintToken], symbols: Vec[DriverLintSymbol]) -> Vec[(i64, i64)] {
+    let boundaries = Vec[i64].with_capacity(symbols.len() * 2)
+    defer boundaries.destroy()
+    for symbol in symbols {
+        boundaries.push(tokens.index_get(symbol.start).offset)
+        boundaries.push(tokens.index_get(symbol.close).offset + 1)
+    }
+    boundaries.sort_by(|a: i64, b: i64| { return a < b })
+    let mut active = BinaryHeap.min_heap()
+    defer active.destroy()
+    let ranges = Vec[(i64, i64)].new()
+    let mut next = 0
+    let mut previous = -1
+    for offset in boundaries {
+        while next < symbols.len() {
+            let symbol = symbols.index_get(next)
+            let first = tokens.index_get(symbol.start).offset
+            if first > offset { break }
+            active.push_with_priority(tokens.index_get(symbol.close).offset - first, next)
+            next += 1
+        }
+        let mut owner = -1
+        while let Some(slot) = active.peek() {
+            if tokens.index_get(symbols.index_get(slot).close).offset >= offset {
+                owner = slot
+                break
+            }
+            let _expired = active.pop()
+        }
+        if owner == previous { continue }
+        ranges.push((offset, owner))
+        previous = owner
+    }
+    return ranges
+}
+
+fn driver_lint_symbol_at(symbols: Vec[DriverLintSymbol], ranges: Vec[(i64, i64)], offset: i64) -> String {
+    let mut low = 0
+    let mut high = ranges.len()
+    while low < high {
+        let middle = (low + high) / 2
+        let (start, _) = ranges.index_get(middle)
+        if start <= offset { low = middle + 1 }
+        else { high = middle }
+    }
+    if low == 0 { return "" }
+    let (_, owner) = ranges.index_get(low - 1)
+    return if owner < 0 { "" } else { symbols.index_get(owner).name }
+}
+
 fn driver_lint_has(tokens: Vec[DriverLintToken], begin: i64, end: i64, text: String) -> bool {
     let mut i = begin; while i < end { if driver_lint_tok(tokens, i) == text { return true }; i += 1 }; return false
 }
@@ -905,6 +958,7 @@ fn driver_lint_finish_batch(batch: DriverLintFileBatch, root: String, requested:
             else { driver_tool_read(path) catch { "" } }
         let tokens = driver_lint_tokens(loaded); defer tokens.destroy()
         let symbols = driver_lint_symbols(tokens); defer symbols.destroy()
+        let ranges = driver_lint_symbol_ranges(tokens, symbols); defer ranges.destroy()
         let allows = driver_lint_inline_allows(tokens); defer allows.destroy()
         let lines = driver_lint_line_starts(loaded); defer lines.destroy()
         let policy = driver_lint_config(driver_find_project_root(path), requested) catch { requested }
@@ -936,14 +990,7 @@ fn driver_lint_finish_batch(batch: DriverLintFileBatch, root: String, requested:
                 let item = items.index_get(i)
                 let level = driver_lint_rule_level(item.rule, policy)
                 if level == 0 || !seen.insert(driver_finding_key(item)) { continue }
-                let mut name = ""; let mut width = 9223372036854775807
-                for symbol in symbols {
-                    let first = tokens.index_get(symbol.start).offset
-                    let last = tokens.index_get(symbol.close).offset
-                    if first <= item.offset && last >= item.offset && last - first < width {
-                        name = symbol.name; width = last - first
-                    }
-                }
+                let name = driver_lint_symbol_at(symbols, ranges, item.offset)
                 let snippet = driver_lint_line(loaded, lines, item.line)
                 let mut finding = driver_lint_metadata(item, relative, name, snippet, tokens, ordinals)
                 finding.denied = level == 2

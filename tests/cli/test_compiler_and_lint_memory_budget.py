@@ -262,9 +262,13 @@ pub fn main() -> i64 {{
         for name in modules:
             path = src / f"{name}.kova"
             handle = f"Handle_{name}"
+            method_prefix = f"    pub fn read_{name}(self) -> i64 {{ let "
             source = f"""package batch_lint.{name}
 struct {handle} {{ id: i64 }}
-impl {handle} {{ fn close(move self) {{}} }}
+impl {handle} {{
+    fn close(move self) {{}}
+{method_prefix}unused_method = 1; return self.id }}
+}}
 fn fallible_{name}() -> Result[i64, i64] {{ return Ok(1) }}
 pub fn cleanup_{name}() -> Result[i64, i64] {{
     let first = {handle} {{ id: 1 }}
@@ -276,18 +280,21 @@ pub fn cleanup_{name}() -> Result[i64, i64] {{
 }}
 pub fn value_{name}() -> i64 {{ return 1 }}
 """
-            for line, binding in ((6, "first"), (7, "second")):
-                expected.append((str(path), line, 9, "W0108",
+            expected.append((str(path), 5, len(method_prefix) + 1, f"read_{name}", "W0102",
+                             "unused variable `unused_method`"))
+            for line, binding in ((9, "first"), (10, "second")):
+                expected.append((str(path), line, 9, f"cleanup_{name}", "W0108",
                                  f"resource `{binding}` can leave scope without release"))
             for binding in ("first", "second"):
-                expected.append((str(path), 8, 18, "W1003",
+                expected.append((str(path), 11, 18, f"cleanup_{name}", "W1003",
                                  f"register cleanup for `{binding}` before this fallible step"))
             for i in range(128):
                 binding = f"unused_{i:03}"
-                line = 14 + i
-                prefix = f"pub fn warning_{name}_{i:03}() -> i64 {{ let "
+                symbol = f"warning_{name}_{i:03}"
+                line = 17 + i
+                prefix = f"pub fn {symbol}() -> i64 {{ let "
                 source += f"{prefix}{binding} = 1; return 0 }}\n"
-                expected.append((str(path), line, len(prefix) + 1, "W0102", f"unused variable `{binding}`"))
+                expected.append((str(path), line, len(prefix) + 1, symbol, "W0102", f"unused variable `{binding}`"))
             # Processing a finding must not rebuild the file's unrelated tokens.
             source += "".join(
                 f"pub fn payload_{name}_{i}(value: i64) -> i64 {{ return value + {i} }}\n" for i in range(320)
@@ -311,7 +318,7 @@ pub fn value_{name}() -> i64 {{ return 1 }}
         report = json.loads(reports[0])
         self.assertEqual(report["checked"], len(roots))
         self.assertEqual(report["errors"], [])
-        actual = [(w["file"], w["line"], w["col"], w["code"], w["message"]) for w in report["warnings"]]
+        actual = [(w["file"], w["line"], w["col"], w["symbol"], w["code"], w["message"]) for w in report["warnings"]]
         self.assertEqual(len(actual), len(expected))
         for actual_item, expected_item in zip(actual, expected):
             self.assertEqual(actual_item, expected_item)
