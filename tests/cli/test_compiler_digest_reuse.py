@@ -173,7 +173,7 @@ __attribute__((constructor)) static void swap_compiler(void) {
                 replacement_dir = self.root / f"replacement-{kind}"
                 replacement_dir.mkdir()
                 replacement = replacement_dir / compiler.name
-                shutil.copy2("/usr/bin/true", replacement)
+                shutil.copy("/usr/bin/true", replacement)
                 with replacement.open("rb") as executable:
                     unrelated = hashlib.file_digest(executable, "sha256").hexdigest()
                 self.assertNotEqual(expected, unrelated)
