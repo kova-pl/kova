@@ -462,6 +462,9 @@ void keel_trap_with_kind(keel_trap_kind_t kind, const char* msg) {
 #elif defined(_MSC_VER)
     keel_trap_capture_pcs(&info, 0, (uintptr_t)_ReturnAddress());
 #endif
+    /* Policy may replace storage backing text. Save recovery data first,
+       while still passing the full, untruncated message to the policy. */
+    remember_trap_message(state, text);
     keel_trap_decision_t decision = decide_trap(state, &info);
     keel_isolation_frame_t* target = state->isolation_top;
     bool recover = target && decision == KEEL_TRAP_DECISION_ISOLATE_TASK;
@@ -469,7 +472,6 @@ void keel_trap_with_kind(keel_trap_kind_t kind, const char* msg) {
     if (!recover && keel_debug_crash_output_requested())
         capture_trap_summary(&summary, kind, info.holding_shared_lock);
 #endif
-    remember_trap_message(state, text);
     info.message = state->last_trap;
 
     state->unwinding_trap = true;

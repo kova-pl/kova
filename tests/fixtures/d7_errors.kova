@@ -1,5 +1,6 @@
 import std.text.{contains}
-import std.err.{AnyError}
+import std.err.{AnyError, ServiceErrMgr, isolate}
+extern "C" fn keel_trap(message: String)
 extern "C" fn keel_cold_err_test_fail_alloc(after: i64)
 extern "C" fn keel_cold_err_test_alloc_failures() -> i64
 
@@ -9,7 +10,31 @@ fn snapshots() -> (String, String, String, String, String, String) {
     return (err.format_chain(), err.message(), err.code(), err.root_message(), err.root_code(), err.format_json())
 }
 
+fn test_trap_snapshot() {
+    let manager = ServiceErrMgr.new()
+    with (err: manager) {
+        let _ = isolate(|| -> i64 {
+            unsafe { keel_trap("retained service trap message") }
+            return 0
+        }) catch { 1 }
+    }
+    let retained = manager.last_trap()
+    with (err: manager) {
+        let second = isolate(|| -> i64 {
+            unsafe { keel_trap(manager.last_trap()) }
+            return 0
+        })
+        let Err(info) = second else { assert(false); return }
+        assert(info.message == "retained service trap message")
+    }
+    assert_eq(manager.trap_count(), 2)
+    assert(manager.last_trap() == "retained service trap message")
+    manager.destroy()
+    assert(retained == "retained service trap message")
+}
+
 fn main() {
+    test_trap_snapshot()
     let baseline = AnyError.live_count()
     let (chain, message, code, cause, root_code, json) = snapshots()
     assert_eq(AnyError.live_count(), baseline)
