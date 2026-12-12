@@ -15,14 +15,13 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 COMPILER = Path(os.environ.get("KOVA_BIN", ROOT / "build/kova")).resolve()
 ARCH = platform.machine().lower()
-NATIVE_CHANGE_TIME = (
-    (sys.platform == "darwin" and ARCH == "arm64")
+RUNNING_IMAGE_IDENTITY = (
+    sys.platform == "darwin"
     or (sys.platform.startswith("linux") and ARCH in {"x86_64", "aarch64"})
-    or os.name == "nt"
 )
 
 
-@unittest.skipUnless(NATIVE_CHANGE_TIME, "requires a native compiler file stamp")
+@unittest.skipUnless(RUNNING_IMAGE_IDENTITY, "requires running compiler image identity")
 class CompilerDigestReuseTests(unittest.TestCase):
     def setUp(self):
         self.assertTrue(COMPILER.is_file(), f"Set KOVA_BIN to a Stage-1 compiler ({COMPILER})")
@@ -55,7 +54,7 @@ class CompilerDigestReuseTests(unittest.TestCase):
         if response.is_file():
             self.env["KEEL_BACKEND_RSP"] = str(response)
 
-    def build(self, name, cache, *, hit, compiler=COMPILER, extra=()):
+    def build(self, name, cache, *, hit, compiler=COMPILER, extra=(), env=None):
         project = self.root / name
         project.mkdir()
         source = project / "hello.kova"
@@ -63,7 +62,8 @@ class CompilerDigestReuseTests(unittest.TestCase):
         output = project / ("hello.exe" if os.name == "nt" else "hello")
         result = subprocess.run(
             [compiler, "build", source.name, "-o", output, "-O0", *extra],
-            cwd=project, env=self.env, capture_output=True, text=True, timeout=60,
+            cwd=project, env=self.env if env is None else env, capture_output=True,
+            text=True, timeout=60,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue(output.is_file())
@@ -71,6 +71,9 @@ class CompilerDigestReuseTests(unittest.TestCase):
         traces = [json.loads(line[len(prefix):]) for line in result.stderr.splitlines()
                   if line.startswith(prefix)]
         digest_traces = [trace for trace in traces if trace["layer"] == "compiler-digest"]
+        if hit is None:
+            self.assertEqual(digest_traces, [], result.stderr)
+            return None
         self.assertEqual(len(digest_traces), 1, result.stderr)
         trace, = digest_traces
         self.assertEqual(Path(trace["cache_root"]).resolve(), cache)
@@ -130,6 +133,70 @@ class CompilerDigestReuseTests(unittest.TestCase):
         self.assertNotEqual(replaced, touched)
         self.assertEqual(replaced.read_bytes(), original.read_bytes())
         self.assertEqual(self.build("replacement-hit", cache, hit=True, compiler=compiler), replaced)
+
+    def test_running_image_survives_executable_path_swaps(self):
+        # Run the swap after exec has selected the image, before the compiler
+        # can inspect its own path. No timing window in the test process.
+        source = self.root / "swap.c"
+        source.write_text("""
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+
+__attribute__((constructor)) static void swap_compiler(void) {
+    const char *path = getenv("KOVA_TEST_SWAP_PATH");
+    if (!path) return;
+    if (rename(path, getenv("KOVA_TEST_SWAP_BACKUP")) ||
+        rename(getenv("KOVA_TEST_SWAP_REPLACEMENT"), path)) {
+        perror("compiler path swap");
+        _exit(125);
+    }
+    unsetenv("KOVA_TEST_SWAP_PATH");
+}
+""", encoding="ascii")
+        macos = sys.platform == "darwin"
+        preload = "DYLD_INSERT_LIBRARIES" if macos else "LD_PRELOAD"
+        shim = self.root / ("swap.dylib" if macos else "swap.so")
+        options = ["-dynamiclib"] if macos else ["-shared", "-fPIC"]
+        build_shim = subprocess.run(["cc", *options, source, "-o", shim],
+                                    capture_output=True, text=True, timeout=60)
+        self.assertEqual(build_shim.returncode, 0, build_shim.stderr)
+        with COMPILER.open("rb") as executable:
+            expected = hashlib.file_digest(executable, "sha256").hexdigest()
+
+        for kind in ("file", "directory"):
+            with self.subTest(kind=kind):
+                installation = self.root / f"installed-{kind}"
+                installation.mkdir()
+                compiler = installation / COMPILER.name
+                shutil.copy2(COMPILER, compiler)
+                replacement_dir = self.root / f"replacement-{kind}"
+                replacement_dir.mkdir()
+                replacement = replacement_dir / compiler.name
+                shutil.copy2("/usr/bin/true", replacement)
+                with replacement.open("rb") as executable:
+                    unrelated = hashlib.file_digest(executable, "sha256").hexdigest()
+                self.assertNotEqual(expected, unrelated)
+
+                swapped = installation if kind == "directory" else compiler
+                substitute = replacement_dir if kind == "directory" else replacement
+                backup = self.root / f"backup-{kind}"
+                cache = self.root / f"cache-{kind}"
+                env = {
+                    **self.env, "KEEL_GLOBAL_CACHE_DIR": str(cache),
+                    "KEEL_LLVM_BRIDGE_WORKER_EXE": str(COMPILER), preload: str(shim),
+                    "KOVA_TEST_SWAP_PATH": str(swapped), "KOVA_TEST_SWAP_BACKUP": str(backup),
+                    "KOVA_TEST_SWAP_REPLACEMENT": str(substitute),
+                }
+                memo = self.build(f"swapped-{kind}", cache, hit=None if macos else False,
+                                  compiler=compiler, env=env)
+                self.assertTrue(backup.exists())
+                with compiler.open("rb") as executable:
+                    self.assertEqual(hashlib.file_digest(executable, "sha256").hexdigest(), unrelated)
+                if macos:
+                    self.assertFalse(list(cache.glob("compiler-digests/*/*.ref")))
+                else:
+                    self.assertEqual(memo.read_text(encoding="ascii"), expected)
 
 
 if __name__ == "__main__":

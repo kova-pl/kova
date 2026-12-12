@@ -201,12 +201,23 @@ fn hfc_file_digest(path: String) -> Result[String, String] {
     return Ok(hca_sha256(bytes))
 }
 
-fn hfc_compiler_stamp(executable: String) -> Result[InputFileStamp, String] {
-    let path = hfc_canonical(executable)
+@cfg(target_os: "linux")
+fn hfc_compiler_path() -> Result[String, String] {
+    // Opening the procfs magic link pins the running executable even after a
+    // rename or unlink. Resolving it to a pathname would discard that binding.
+    return Ok("/proc/self/exe")
+}
+
+@cfg(target_os: "macos")
+fn hfc_compiler_path() -> Result[String, String] {
+    let path = hfc_canonical(unsafe { keel_rt_host_executable() })
     if path == "" { return Err("cannot resolve compiler executable") }
-    let stamp = try hca_file_stamp(path)
-    if stamp.size <= 0 || stamp.ctime_ns <= 0 { return Err("cannot fingerprint compiler") }
-    return Ok(stamp)
+    return Ok(path)
+}
+
+@cfg(target_os: "windows")
+fn hfc_compiler_path() -> Result[String, String] {
+    return Err("running compiler image identity is unavailable")
 }
 
 extern "C" fn openat(directory: i32, path: String, flags: i32) -> i32
@@ -292,6 +303,44 @@ fn hfc_darwin_vnode_stamp(path: String, address: i64) -> Result[InputFileStamp, 
         unsafe { ptr_load[i64](address, 7) }, unsafe { ptr_load[i64](address, 8) })
 }
 
+@cfg(target_os: "macos")
+extern "C" fn _dyld_get_image_header(index: u32) -> *const u8
+
+@cfg(target_os: "macos")
+extern "C" fn proc_pidinfo(process: i32, flavor: i32, argument: u64, buffer: *mut u8, size: i32) -> i32
+
+@cfg(target_os: "macos")
+fn hfc_verify_running_compiler(stamp: InputFileStamp) -> Result[void, String] {
+    // _NSGetExecutablePath supplies a candidate pathname. Authenticate the
+    // opened file against the vnode backing the main Mach-O header mapping.
+    let header = unsafe { builtin.lossy_to[i64](builtin.addr(_dyld_get_image_header(0))) }
+    if header == 0 || unsafe { ptr_load[u32](header, 3) } != 2 {
+        return Err("cannot locate main Mach-O image")
+    }
+    // sys/proc_info.h: PROC_PIDREGIONPATHINFO returns proc_regionwithpathinfo.
+    let storage = Bytes.with_capacity(1272) catch { return Err("cannot allocate running image metadata") }
+    defer storage.destroy()
+    if unsafe { proc_pidinfo(getpid(), 8, builtin.lossy_to[u64](header), storage.as_mut_ptr(), 1272) } != 1272 {
+        return Err("cannot inspect running compiler image")
+    }
+    let address = hfc_bytes_address(storage)
+    // pri_address is at byte 80. The main header starts its file-backed region.
+    if unsafe { ptr_load[i64](address, 10) } != header {
+        return Err("cannot identify running compiler mapping")
+    }
+    let image = try hfc_darwin_vnode_stamp(stamp.target, address + 96)
+    if !input_stamp_equal(stamp, image) { return Err("compiler path refers to a different image") }
+    return Ok(void)
+}
+
+@cfg(target_os: "linux")
+fn hfc_verify_running_compiler(stamp: InputFileStamp) -> Result[void, String] { return Ok(void) }
+
+@cfg(target_os: "windows")
+fn hfc_verify_running_compiler(stamp: InputFileStamp) -> Result[void, String] {
+    return Err("running compiler image identity is unavailable")
+}
+
 @cfg(target_os: "windows")
 fn hfc_compiler_fd_stamp(fd: i32, path: String) -> Result[InputFileStamp, String] {
     return Err("compiler handle metadata is unavailable")
@@ -306,17 +355,16 @@ extern "C" fn pread(fd: i32, data: *mut u8, count: usize, offset: i64) -> isize
 @cfg(target_os: "windows")
 fn pread(fd: i32, data: *mut u8, count: usize, offset: i64) -> isize { return -1 }
 
-fn hfc_verify_compiler_stamp(fd: i32, executable: String, stamp: InputFileStamp) -> Result[void, String] {
-    if !input_stamp_equal(stamp, try hfc_compiler_fd_stamp(fd, stamp.target)) ||
-        !input_stamp_equal(stamp, try hfc_compiler_stamp(executable)) {
+fn hfc_verify_compiler_stamp(fd: i32, stamp: InputFileStamp) -> Result[void, String] {
+    if !input_stamp_equal(stamp, try hfc_compiler_fd_stamp(fd, stamp.target)) {
         return Err("compiler changed while fingerprinting")
     }
     return Ok(void)
 }
 
-fn hfc_compiler_digest(fd: i32, executable: String, stamp: InputFileStamp) -> Result[String, String] {
+fn hfc_compiler_digest(fd: i32, stamp: InputFileStamp) -> Result[String, String] {
     if stamp.size > HFC_INPUT_LIMIT { return Err("compiler exceeds read limit") }
-    try hfc_verify_compiler_stamp(fd, executable, stamp)
+    try hfc_verify_compiler_stamp(fd, stamp)
     let capacity = stamp.size + 1
     let bytes = Bytes.with_capacity(capacity) catch { return Err("cannot allocate compiler buffer") }
     defer bytes.destroy()
@@ -331,7 +379,7 @@ fn hfc_compiler_digest(fd: i32, executable: String, stamp: InputFileStamp) -> Re
     if size != stamp.size { return Err("compiler changed size while fingerprinting") }
     bytes.set_len(size)
     let digest = hca_sha256(bytes)
-    try hfc_verify_compiler_stamp(fd, executable, stamp)
+    try hfc_verify_compiler_stamp(fd, stamp)
     return Ok(digest)
 }
 
