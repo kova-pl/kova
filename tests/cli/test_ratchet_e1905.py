@@ -149,6 +149,16 @@ def check_ratchet(compiler, directory, environment):
     explicit = ("--base-ref", base)
     check(*explicit)
 
+    moved = directory / "moved.kova"
+    declaration = "fn unrestricted(x: i64) -> i64 { return x }"
+    source.write_text(BASE.replace(declaration, "") + "\n// @governance-ack: reviewed source removal\n")
+    moved.write_text("package ratchet_fixture\n@requires(x > 0)\n" + declaration)
+    check(*explicit, expected="@requires on fn ratchet_fixture::unrestricted")
+    moved.write_text(moved.read_text() + "\n// @governance-ack: reviewed destination\n")
+    check(*explicit)
+    moved.unlink()
+    source.write_text(BASE)
+
     removed = BASE.replace('@test("deleted case")\nfn deleted_case() {}\n', "")
     degraded = BASE.replace('@test("green case")', '@test("green case", todo: "known failure")')
     extra_unsafe = "\n@unsafe\nfn example_escape() {}\n"
