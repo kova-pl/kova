@@ -357,6 +357,35 @@ fn perf_lint_call(st: CompilerState, pos: i64, params: i64, moves: i64, ret: i64
     perf_lint_record(st, pos, ret, PERF_COPY_RETURN, 0)
 }
 
+// Resolve field bases from the inside out. A reference in the path means
+// the field belongs to referenced storage, not the root binding's scope.
+fn mutable_place_storage_type(st: CompilerState, value: String) -> i64 {
+    if !str_starts_with(value, "(field ") {
+        let binding = operand_binding(st, value, false)
+        return if binding >= 0 { var_type(st, binding) } else { -1 }
+    }
+    let base = field_base_fragment(value)
+    let owner = mutable_place_storage_type(st, base)
+    if owner == -2 || (owner >= 0 && managed_ref_kind(st, owner) != HIR_REF_NONE) { return -2 }
+    if owner < 0 { return -1 }
+    let mut start = str_len(value) - 2
+    while start > 0 && str_at(value, start) != 32 { start -= 1 }
+    let mut index = 0
+    let mut cursor = start + 1
+    while cursor < str_len(value) - 1 {
+        let digit = str_at(value, cursor) - 48
+        if digit < 0 || digit > 9 { return -1 }
+        index = index * 10 + digit
+        cursor += 1
+    }
+    let ty = pointee_type(st, owner)
+    if aggregate_kind(st, ty) == 22 { return type_component(st, ty, index) }
+    if (aggregate_kind(st, ty) == 1 || aggregate_kind(st, ty) == 2) && index < ivec_len(member_types(st, ty)) {
+        return ivec_get(member_types(st, ty), index)
+    }
+    return -1
+}
+
 fn finish_mutable_call(st: CompilerState, pos: i64, id: i64, target: String, args: String, operands: i64) -> String {
     if read_state_cell(st.contract_context) != 0 { hir_contract_check_call(st, pos, id) }
     check_arena_collection(st, pos, get_last_ty(st))
@@ -421,7 +450,9 @@ fn finish_mutable_call(st: CompilerState, pos: i64, id: i64, target: String, arg
                 // The deferred .$mut snapshot may contain any input borrow.
                 if type_contains_slice_or_ref(st, ivec_get(types, index)) {
                     let binding = operand_binding(st, value, true)
-                    if binding >= 0 {
+                    if mutable_place_storage_type(st, value) == -2 {
+                        check_borrowed_storage(st, pos, argument_origin, 0)
+                    } else if binding >= 0 {
                         assign_placement_origin(st, pos, binding, argument_origin)
                     } else {
                         check_borrowed_storage(st, pos, argument_origin, 0)

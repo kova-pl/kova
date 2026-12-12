@@ -67,6 +67,34 @@ fn leak(initial: []u8){result} {{
 """)
                 self.assertEqual([d["code"] for d in self.kova.diagnostics(source)], ["E0712"])
 
+    def test_mutable_writeback_through_managed_reference_cannot_escape(self):
+        for target in ("r.data", "r.child.data"):
+            with self.subTest(target=target):
+                source = self.kova.source("managed_writeback.kova", f"""\
+struct Child {{ data: []u8 }}
+struct Wrap {{ data: []u8, child: Child }}
+fn stash(mut out: []u8, input: []u8) {{ out = input }}
+fn leak(target: ref mut Wrap) {{
+    let mut r = target
+    let s = "abc"
+    stash(mut {target}, s.as_bytes())
+}}
+""")
+                self.assertEqual([d["code"] for d in self.kova.diagnostics(source)], ["E0712"])
+
+    def test_mutable_writeback_to_local_field_can_borrow_locally(self):
+        source = self.kova.source("local_writeback.kova", """\
+struct Wrap { data: []u8 }
+fn stash(mut out: []u8, input: []u8) { out = input }
+fn use_locally(initial: []u8) -> u8 {
+    let s = "abc"
+    let mut local = Wrap { data: initial }
+    stash(mut local.data, s.as_bytes())
+    return local.data[0]
+}
+""")
+        self.kova.run("check", source)
+
     def test_aggregate_string_slice_escape(self):
         for ty, value in (("[2][]u8", "[s.as_bytes(); 2]"),
                           ("Packet", "Packet.Data { bytes: s.as_bytes() }")):
