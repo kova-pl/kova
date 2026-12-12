@@ -315,7 +315,13 @@ class KovaDepfileConfigurationTest(unittest.TestCase):
 
         membership = cmake.split("set(_kova_rt_source_membership_args)\n", 1)[1].split(
             "\nendif()", 1)[0]
-        self.assertIn("if(KOVA_USE_EXACT_DEPFILE)", membership)
+        self.assertIn(
+            "set(_kova_rt_exact_depfile ${KOVA_USE_EXACT_DEPFILE}) "
+            "if(_keel_seed_fs_cache_inputs AND NOT KEEL_PREBUILT_STAGE1_COMPILER) "
+            "set(_kova_rt_exact_depfile OFF) endif()",
+            " ".join(cmake.split()),
+        )
+        self.assertIn("if(_kova_rt_exact_depfile)", membership)
         self.assertIn("keel_source_membership_hash(_kova_rt_source_membership_hash", membership)
         self.assertIn("keel_source_membership_hash(_keel_stage_source_membership_hash", cmake)
         self.assertNotIn("file(WRITE", membership)
@@ -332,13 +338,14 @@ class KovaDepfileConfigurationTest(unittest.TestCase):
         )
 
         runtime = cmake.split("foreach(piece IN ITEMS", 1)[1].split("endforeach()", 1)[0]
+        fallback, exact_runtime = runtime.split("if(_kova_rt_exact_depfile)")
         self.assertIn(
             'set(source_deps ${_kova_rt_sources} "${_kova_rt_source_manifest}" "${_keel_runtime-core_cache_manifest}")',
-            runtime,
+            fallback,
         )
         self.assertIn(
             'set(source_deps "${piece}" "${_keel_rewrite_depfile}" "${_keel_runtime-core_cache_manifest}")',
-            runtime,
+            exact_runtime,
         )
         self.assertIn("${_kova_rt_source_membership_args}", runtime)
         self.assertIn("${rewrite}", runtime)
