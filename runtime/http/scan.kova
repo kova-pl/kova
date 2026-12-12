@@ -46,7 +46,7 @@ pub fn wire_wait_readable(handle: i64) -> i32 {
     let status = first_read_ready(state, earlier_deadline(header_deadline, deadline_after(state.idle_ns)))
     if status < 0 {
         state.error = status
-    } else if state.peer == 0 && state.tls == 0 {
+    } else if state.peer == 0 {
         state.read_ready = status == 1
     }
     http_write[Wire](wire, state)
@@ -87,9 +87,9 @@ fn fill_wire(wire: usize, limit: usize, deadline: u64, first: bool) -> i64 {
         state.capacity = BUFFER_SIZE
         state.pooled = true
     }
-    // Managed TLS reads a whole record so that readiness for the next
-    // exchange can be checked at the socket before a buffer is borrowed.
-    let wanted: usize = if state.peer != 0 && state.tls != 0 { BUFFER_SIZE } else { 1 }
+    // Read complete TLS records so a drained wire can wait for the next
+    // exchange at the socket without hiding a decrypted suffix in TLS.
+    let wanted: usize = if state.tls != 0 { BUFFER_SIZE } else { 1 }
     if state.capacity - state.end < wanted && state.start != 0 {
         let _ = unsafe { memmove(state.data, state.data + state.start, used) }
         state.start = 0
@@ -150,7 +150,7 @@ fn frame_error(wire: usize, error: i32) -> i32 {
 fn first_fill(wire: usize, limit: usize, deadline: u64) -> i64 {
     let mut state = http_read[Wire](wire)
     let plain = state.tls == 0
-    if plain && state.peer == 0 {
+    if state.peer == 0 && (plain || state.received) {
         if state.read_ready {
             state.read_ready = false
             http_write[Wire](wire, state)
