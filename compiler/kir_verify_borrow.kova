@@ -3,7 +3,7 @@ package kova_stage1
 import llvm_kir_module
 import hir
 import thread_local_verify
-import stage1.pir.lkp_to_pir.{PirVerification, lkp_pir_build_source}
+import stage1.pir.lkp_to_pir.{PirBuildMode, PirVerification, lkp_pir_build_source_with_mode}
 import stage1.pir.pir_model.{PirModule}
 import stage1.pir.kpir_incremental.{KpirDeclarationRead}
 import stage1.pir.pir_verify_scc.{PIR_EFFECT_ALLOC, PIR_EFFECT_SUSPEND, PirEffectContract}
@@ -28,7 +28,7 @@ fn kir_verify_suspend_borrows(st: CompilerState, text: String, fallback: String)
 
 fn kir_verify_effects(st: CompilerState, text: String, forms: Option[Vec[String]], fallback: String,
                       facts: Option[PirCheckContext]) -> bool {
-    let pir = stage1_open_pir(st, text, forms, fallback, facts) catch error {
+    let pir = stage1_open_pir(st, text, forms, fallback, facts, PirBuildMode.VerifyOnly) catch error {
         if error_count(st) == 0 { report_error(st, "E0916", fallback, 1, 1, error) }
         return false
     }
@@ -95,6 +95,11 @@ fn stage1_pir_check_context(st: CompilerState) -> PirCheckContext {
 
 fn stage1_verify_pir_source(st: CompilerState, source: LkpBodySource, fallback: String,
                              facts: Option[PirCheckContext]) -> Result[PirModule, String] {
+    return stage1_build_pir_source(st, source, fallback, facts, PirBuildMode.Publishable)
+}
+
+fn stage1_build_pir_source(st: CompilerState, source: LkpBodySource, fallback: String,
+                            facts: Option[PirCheckContext], mode: PirBuildMode) -> Result[PirModule, String] {
     try verify_thread_local_addresses(st, source, fallback)
     let inputs = facts ?? stage1_pir_check_context(st)
     defer {
@@ -113,7 +118,7 @@ fn stage1_verify_pir_source(st: CompilerState, source: LkpBodySource, fallback: 
     defer views.destroy()
     for name in inputs.views { let _view = views.insert(name) }
     let reads: Option[Vec[KpirDeclarationRead]] = if let Some(capture) = st.kpir_read_capture { Some(capture.rows) } else { None }
-    let (pir, verification) = try lkp_pir_build_source(source, fallback, views, inputs.contracts, reads)
+    let (pir, verification) = try lkp_pir_build_source_with_mode(source, fallback, views, inputs.contracts, reads, mode)
     if st.trace_memory {
         if source.frontend_body_count(false) > 0 { stage_mem_mark(true, "frontend_typed_hir_to_pir") }
         if source.frontend_body_count(true) > 0 {
@@ -146,18 +151,18 @@ fn stage1_verify_pir_source(st: CompilerState, source: LkpBodySource, fallback: 
             pir.destroy()
             return Err("PIR borrow verification failed")
         },
-        PirVerification.Published => { return Ok(pir) },
+        PirVerification.Verified | PirVerification.Published => { return Ok(pir) },
     }
 }
 
 fn stage1_open_pir_source(st: CompilerState, text: String, forms: Option[Vec[String]], fallback: String) -> Result[PirModule, String] {
-    return stage1_open_pir(st, text, forms, fallback, None)
+    return stage1_open_pir(st, text, forms, fallback, None, PirBuildMode.Publishable)
 }
 
 fn stage1_open_pir(st: CompilerState, text: String, forms: Option[Vec[String]], fallback: String,
-                   facts: Option[PirCheckContext]) -> Result[PirModule, String] {
+                   facts: Option[PirCheckContext], mode: PirBuildMode) -> Result[PirModule, String] {
     let frontend = if let Some(check) = facts { check.frontend_bodies } else { st.hir_frontend_bodies }
     return lkp_with_frontend_body_source[PirModule](text, forms, frontend, |source: LkpBodySource| -> Result[PirModule, String] {
-        return stage1_verify_pir_source(st, source, fallback, facts)
+        return stage1_build_pir_source(st, source, fallback, facts, mode)
     })
 }
