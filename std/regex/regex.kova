@@ -14,14 +14,14 @@ pub struct Match {
     pub text: String,
 }
 
-pub struct RxRegex {
+pub struct Regex {
     program: Vec[i64],
     size: i64,
     start: i64,
 }
 
-impl RxRegex {
-    pub fn compile(pattern: String) -> Result[RxRegex, RegexErr] {
+impl Regex {
+    pub fn compile(pattern: String) -> Result[Regex, RegexErr] {
         if pattern == "" {
             return Err(RegexErr.EmptyPattern)
         }
@@ -29,29 +29,21 @@ impl RxRegex {
         if length > max_pattern_bytes() {
             return Err(RegexErr.PatternTooComplex)
         }
-        let cursor = Vec[i64].with_capacity(1)
-        cursor.push(0)
-        let compiler = new RxCompiler {
-            pattern: pattern, base: text_base(pattern), length: length, cursor: cursor,
+        let mut compiler = RxCompiler {
+            pattern: pattern, base: text_base(pattern), length: length, cursor: 0,
             code: Vec[i64].with_capacity(length * 6 + 16),
         }
         let parsed = compiler.alternation(0)
         let entry = match parsed {
             Ok(fragment) => fragment,
             Err(error) => {
-                let code = compiler.code
-                let cursor = compiler.cursor
-                code.destroy()
-                cursor.destroy()
+                compiler.code.destroy()
                 return Err(error)
             },
         }
         if compiler.pos() != length {
             let unmatched = compiler.peek() == 41
-            let code = compiler.code
-            let cursor = compiler.cursor
-            code.destroy()
-            cursor.destroy()
+            compiler.code.destroy()
             if unmatched {
                 return Err(RegexErr.UnmatchedParen)
             }
@@ -60,17 +52,11 @@ impl RxRegex {
         let accept = compiler.emit(op_match(), 0, 0)
         compiler.patch(entry, accept)
         if compiler.count() > max_instructions() {
-            let code = compiler.code
-            let cursor = compiler.cursor
-            code.destroy()
-            cursor.destroy()
+            compiler.code.destroy()
             return Err(RegexErr.PatternTooComplex)
         }
         let size = compiler.count()
-        let program = compiler.code
-        let cursor = compiler.cursor
-        cursor.destroy()
-        return Ok(RxRegex { program: program, size: size, start: entry.entry })
+        return Ok(Regex { program: move compiler.code, size: size, start: entry.entry })
     }
 
     // Search without materializing the matched text. Threads are ordered by
@@ -90,18 +76,15 @@ impl RxRegex {
             }
             start_at += 1
         }
-        let program = self.program
         let mut current = RxStateSet.create(self.size)
         let mut next_states = RxStateSet.create(self.size)
-        defer current.destroy()
-        defer next_states.destroy()
         let mut best_start = -1
         let mut best_end = -1
         let mut start_more = true
         let mut pos = start_at
         while pos <= size {
             if start_more {
-                current.add(program, self.start, pos, pos, size)
+                current.add(self.program.as_slice(), self.start, pos, pos, size)
             }
             let scalar = rx_decode_scalar(base, size, pos)
             next_states.clear()
@@ -109,7 +92,7 @@ impl RxRegex {
             while index < current.len() {
                 let state = current.state(index)
                 let origin = current.origin(index)
-                let op = program.get(state * 3) ?? op_jump()
+                let op = self.program[state * 3]
                 if op == op_match() {
                     if best_start < 0 || origin < best_start {
                         best_start = origin
@@ -120,9 +103,9 @@ impl RxRegex {
                     start_more = false
                     // Later threads at this position have lower priority.
                     break
-                } else if pos < size && rx_matches_state(program, state, scalar.code) {
-                    let target = program.get(state * 3 + 2) ?? 0
-                    next_states.add(program, target, origin, pos + scalar.width, size)
+                } else if pos < size && rx_matches_state(self.program.as_slice(), state, scalar.code) {
+                    let target = self.program[state * 3 + 2]
+                    next_states.add(self.program.as_slice(), target, origin, pos + scalar.width, size)
                 }
                 index += 1
             }
@@ -132,11 +115,13 @@ impl RxRegex {
             if pos == size {
                 break
             }
-            let previous = current
-            current = next_states
-            next_states = previous
+            let previous = move current
+            current = move next_states
+            next_states = move previous
             pos += scalar.width
         }
+        current.destroy()
+        next_states.destroy()
         if best_start < 0 {
             return None
         }
@@ -168,7 +153,7 @@ impl RxRegex {
     }
 
     pub fn find_all(self, text: String) -> Vec[Match] {
-        let matches = Vec[Match].create()
+        let mut matches = Vec[Match].new()
         let size = text_size(text)
         let base = text_base(text)
         let mut pos = 0
@@ -211,7 +196,7 @@ impl RxRegex {
         let mut pos = 0
         let mut index = 0
         while index < matches.len() {
-            let Some(found) = matches.get(index) else { break }
+            let found = matches[index]
             if found.start > pos {
                 unsafe { keel_buf_push_str(buffer, byte_slice_raw(text, pos, found.start)) }
             }
@@ -226,14 +211,14 @@ impl RxRegex {
     }
 
     pub fn split(self, text: String) -> Vec[String] {
-        let fields = Vec[String].create()
+        let mut fields = Vec[String].new()
         let matches = self.find_all(text)
         defer matches.destroy()
         let size = text_size(text)
         let mut pos = 0
         let mut index = 0
         while index < matches.len() {
-            let Some(found) = matches.get(index) else { break }
+            let found = matches[index]
             fields.push(byte_slice_raw(text, pos, found.start))
             pos = found.end
             index += 1
@@ -242,7 +227,7 @@ impl RxRegex {
         return fields
     }
 
-    pub fn destroy(self) -> void {
+    pub fn destroy(move self) -> void {
         self.program.destroy()
     }
 }

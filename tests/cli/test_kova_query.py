@@ -228,7 +228,7 @@ class KovaQueryTests(unittest.TestCase):
             "thread": "std.task.TaskMgr", "mutex": "std.sync.Mutex", "select": "std.sync.Channel",
             "Arc": "std.mem.SharedBuffer", "anyhow": "std.err.AnyError",
             "HashMap": "std.collections.HashMap", "Vec": "std.collections.Vec",
-            "Regex": "std.text.Regex", "Json": "std.json.JsonBuilder", "Http": "std.http.HttpClient",
+            "Regex": "std.regex.Regex", "Json": "std.json.JsonBuilder", "Http": "std.http.HttpClient",
             "TcpListener": "std.net.TcpListener", "File": "std.fs.File", "Channel": "std.sync.Channel",
         }
         for query, symbol in aliases.items():
@@ -365,7 +365,7 @@ class KovaQueryTests(unittest.TestCase):
 
     def test_merged_and_summary_layers(self):
         for key, expected in (("json", "std.json.JsonCursor"), ("http", "std.http.HttpResponse"),
-                              ("regex", "std.regex.RxRegex")):
+                              ("regex", "std.regex.Regex")):
             with self.subTest(key=key):
                 answer = self.query_json(key, "--layer=all")
                 symbols = [row["symbol"] for row in answer["results"]]

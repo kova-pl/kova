@@ -4,6 +4,7 @@ import std.bytes.{Bytes}
 import std.http
 import std.obs
 import std.text
+import std.regex.{Regex, RegexErr}
 import std.os
 import std.task
 import std.sync
@@ -196,16 +197,17 @@ fn test_obs() -> Result[void, ObsErr] {
     return Ok(void)
 }
 
-fn check_span(pattern: String, input: String, start: i64, end: i64) -> Result[void, TextErr] {
+fn check_span(pattern: String, input: String, start: i64, end: i64) -> Result[void, RegexErr] {
     let regex = try Regex.compile(pattern)
-    require("regex span for " + pattern, match regex.find_first(input) {
+    defer regex.destroy()
+    require("regex span for " + pattern, match regex.find(input) {
         Some(found) => found.start == start && found.end == end,
         None => false,
     })
     return Ok(void)
 }
 
-fn test_text() -> Result[void, TextErr] {
+fn test_text() -> Result[void, RegexErr] {
     require("valid UTF-8 code points", is_valid_utf8("a猫𐐀") && char_count("a猫𐐀") == 3)
     let invalid = byte_slice("猫", 0, 2)
     require("truncated UTF-8 rejected", !is_valid_utf8(invalid) && char_count(invalid) == -1)
@@ -213,9 +215,9 @@ fn test_text() -> Result[void, TextErr] {
     require("prefix, suffix and substring", starts_with("猫/𐐀", "猫") && ends_with("猫/𐐀", "𐐀") &&
         contains("猫/𐐀", "/"))
     require("replace all", replace_all("a猫b猫", "猫", "!") == "a!b!" && replace_all("猫𐐀", "", "-") == "-猫-𐐀-")
-    let Some(mut first) = split("猫::", ":").next() else { return Err(TextErr.InvalidPattern) }
-    let Some(mut second) = first.rest.next() else { return Err(TextErr.InvalidPattern) }
-    let Some(mut third) = second.rest.next() else { return Err(TextErr.InvalidPattern) }
+    let Some(mut first) = split("猫::", ":").next() else { return Err(RegexErr.InvalidEscape) }
+    let Some(mut second) = first.rest.next() else { return Err(RegexErr.InvalidEscape) }
+    let Some(mut third) = second.rest.next() else { return Err(RegexErr.InvalidEscape) }
     require("split preserves empty fields", first.value == "猫" && second.value == "" && third.value == "")
     require("split exhaustion", match third.rest.next() { None => true, Some(_) => false, })
 
@@ -227,13 +229,15 @@ fn test_text() -> Result[void, TextErr] {
     try check_span("(a?)*b", "aaaab", 0, 5)
     try check_span("\\w+\\s.$", "id_9 猫", 0, 8)
     let anchored = try Regex.compile("^a+$")
+    defer anchored.destroy()
     require("anchors are absolute", !anchored.is_match("baa") && !anchored.is_match("aa\n"))
     require("unsupported backreference rejected", match Regex.compile("(a)\\1") {
-        Err(e) => e == TextErr.InvalidPattern,
+        Err(e) => e == RegexErr.InvalidEscape,
         Ok(_) => false,
     })
 
     let adversarial = try Regex.compile("a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?aaaaaaaaaaaaaaaaaaaa")
+    defer adversarial.destroy()
     let then = monotonic_now_ns()
     let matched = adversarial.is_match("aaaaaaaaaaaaaaaaaaaa")
     let elapsed = monotonic_now_ns() - then
