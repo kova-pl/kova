@@ -17,6 +17,17 @@ class SliceEscapeAndAlignTests(unittest.TestCase):
         executable = Path(os.environ.get("KOVA_BIN", ROOT / "build/kova")).resolve()
         self.kova = Compiler(executable, Path(directory))
 
+    def test_open_string_slice_escape(self):
+        for bounds in ("1..", ".."):
+            with self.subTest(bounds=bounds):
+                source = self.kova.source("open.kova", f"""
+fn leak() -> []u8 {{
+    let s = "abc"
+    return s.as_bytes()[{bounds}]
+}}
+""")
+                self.assertEqual([d["code"] for d in self.kova.diagnostics(source)], ["E0712"])
+
     def test_stack_slice_cannot_escape_inside_struct(self):
         for expression in ("return Wrap { s: items[..] }", "Wrap { s: items[..] }"):
             with self.subTest(expression=expression):
