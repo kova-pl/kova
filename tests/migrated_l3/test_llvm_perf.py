@@ -597,9 +597,8 @@ def check_compact_result_returns(compiler, work):
     if arch in {"aarch64", "arm64"} or (arch == "x86_64" and sys.platform != "win32"):
         assert "define { i64, i64 } @keel_fn_result_leaf(" in ir, ir
         assert "define { i64, i64 } @keel_fn_result_forward(" in ir, ir
-        # Stage-1 takes the address of the closure entry point. Inspect the
-        # signature of the function supplied to the indirect call.
-        assert re.search(r"ptr @keel_fn_result_callback(?:\.closure)?\b", ir), ir
+        # The optimized caller can resolve the function pointer statically.
+        # The callback entry must still use the indirect-call result ABI.
         assert re.search(
             r"^define (?:internal )?\{ i1, i64, %enum\.Fault \} @keel_fn_result_callback(?:\.closure)?\(",
             ir, re.MULTILINE,
