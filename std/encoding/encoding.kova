@@ -19,7 +19,6 @@ enum ByteSource {
     Text,
     Hex,
     Base64,
-    BytesSource([]u8),
 }
 
 // The bootstrap String ABI is NUL-terminated. Keep small binary values
@@ -113,7 +112,24 @@ impl ByteString {
     }
 
     pub fn from_slice(bytes: []u8) -> ByteString {
-        return ByteString { source: ByteSource.BytesSource(bytes), text: "", size: bytes.len(), packed: 0, address: 0 }
+        // A copyable ByteString must remain readable after the owner drops.
+        if bytes.len() <= 16 {
+            let mut builder = ByteBuilder.create()
+            for i in 0..bytes.len() { builder = builder.push(bytes[i]) }
+            return builder.finish()
+        }
+        // Use the existing NUL-safe representation for larger snapshots.
+        let buffer = unsafe { keel_buf_new() }
+        defer { unsafe { keel_buf_free(buffer) } }
+        for i in 0..bytes.len() {
+            let ch = builtin.to[i64](bytes[i])
+            unsafe {
+                keel_buf_push_byte(buffer, hex_digit(ch >> 4))
+                keel_buf_push_byte(buffer, hex_digit(ch & 15))
+            }
+        }
+        let text = encoding_snapshot(buffer)
+        return ByteString { source: ByteSource.Hex, text: text, size: bytes.len(), packed: 0, address: string_base(text) }
     }
 
     pub fn len(self) -> i64 {
@@ -133,7 +149,6 @@ impl ByteString {
             ByteSource.Text => builtin.truncate[u8](byte_at_address(self.address, index)),
             ByteSource.Hex => builtin.truncate[u8](hex_pair_at(self.address, index * 2)),
             ByteSource.Base64 => builtin.truncate[u8](base64_byte_at(self.address, index)),
-            ByteSource.BytesSource(bytes) => bytes[index],
         }
         return Some(byte)
     }
