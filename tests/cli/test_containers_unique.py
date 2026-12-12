@@ -26,6 +26,11 @@ class ContainerTests(unittest.TestCase):
         drops = self.execute(COMPILER, "run", "tests/fixtures/containers_unique.kova")
         self.assertCountEqual(drops, [f"drop {n}" for n in range(1, 18)])
 
+    def test_queue_extraction(self):
+        lines = self.execute(COMPILER, "run", "tests/fixtures/queue_extract.kova")
+        self.assertEqual(lines[0], "extracted")
+        self.assertCountEqual(lines[1:], [f"drop {n}" for n in range(1, 8)])
+
     def test_buf(self):
         self.execute(COMPILER, "run", "tests/fixtures/buf_unique.kova")
 
