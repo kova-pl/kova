@@ -534,21 +534,28 @@ fn par_batch_destroy(address: i64) {
     __free_state(address)
 }
 
+// Each branch has a single writer. The owner takes the initialized value
+// only after join and clears the slot before handing that value to the caller.
+fn par_cell[T, E](storage: i64) -> *mut Option[Result[T, E]] {
+    let mask = alignof[Option[Result[T, E]]]() - 1
+    return unsafe { ptr.from_addr[*mut Option[Result[T, E]]](builtin.lossy_to[usize]((storage + mask) & ~mask)) }
+}
+
 fn par_slot[T, E]() -> i64 {
     let mask = alignof[Option[Result[T, E]]]() - 1
     let storage = __alloc_state(sizeof[Option[Result[T, E]]]() + mask)
     if storage != 0 {
-        unsafe { ptr_store[Option[Result[T, E]]]((storage + mask) & ~mask, 0, None) }
+        let cell = par_cell[T, E](storage)
+        unsafe { *cell = None }
     }
     return storage
 }
 
 // Only the parent takes results, after the scope has drained.
 fn par_take[T, E](storage: i64) -> Option[Result[T, E]] {
-    let mask = alignof[Option[Result[T, E]]]() - 1
-    let address = (storage + mask) & ~mask
-    let slot = unsafe { ptr_load[Option[Result[T, E]]](address, 0) }
-    unsafe { ptr_store[Option[Result[T, E]]](address, 0, None) }
+    let cell = par_cell[T, E](storage)
+    let slot = unsafe { *cell }
+    unsafe { *cell = None }
     return move slot
 }
 
@@ -577,8 +584,8 @@ fn par_spawn[T, E](children: TaskScope, batch_address: i64, storage: i64, index:
         start.wait() catch { return }
         let result = body()
         let failed = result.is_err()
-        let mask = alignof[Option[Result[T, E]]]() - 1
-        unsafe { ptr_store[Option[Result[T, E]]]((storage + mask) & ~mask, 0, Some(move result)) }
+        let cell = par_cell[T, E](storage)
+        unsafe { *cell = Some(move result) }
         if failed && index != 0 {
             // Publish the winning index before cancellation wakes its siblings.
             let gate = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](batch_address)) }
