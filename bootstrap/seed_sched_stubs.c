@@ -1,6 +1,7 @@
 #include "../runtime/native/rt_sched_deque.h"
 #include "../runtime/native/rt_sched_park.h"
 #include "keel/runtime/rt_coro.h"
+#include "keel/runtime/rt_internal.h"
 
 /* The bootstrap compiler can fall back to the scheduler injection queue
  * before it has compiled the Kova runtime archive. */
@@ -38,6 +39,41 @@ void kova_sched_park_publish(kova_sched_park_t* park, size_t count) {
     atomic_fetch_add(&park->epoch, 1);
     uint32_t sleepers = atomic_load(&park->sleepers);
     if (sleepers) kova_sched_os_wake(&park->epoch, count < sleepers ? (uint32_t)count : sleepers);
+}
+
+/* The stage-1 link precedes compilation of the full timer wheel. */
+void kova_timer_insert(keel_deadline_queue_t* queue, keel_timer_node_t* node, uint64_t deadline) {
+    keel_timer_node_t* prev = NULL;
+    keel_timer_node_t** link = &queue->buckets[0].head;
+    while (*link && (*link)->deadline <= deadline) {
+        prev = *link;
+        link = &prev->next;
+    }
+    *node = (keel_timer_node_t){queue, prev, *link, deadline};
+    if (*link) (*link)->prev = node;
+    *link = node;
+}
+
+bool kova_timer_remove(keel_deadline_queue_t* queue, keel_timer_node_t* node) {
+    if (node->queue != queue) return false;
+    if (node->prev) node->prev->next = node->next;
+    else queue->buckets[0].head = node->next;
+    if (node->next) node->next->prev = node->prev;
+    node->queue = NULL;
+    node->prev = node->next = NULL;
+    return true;
+}
+
+uint64_t kova_timer_next(keel_deadline_queue_t* queue) {
+    keel_timer_node_t* head = queue->buckets[0].head;
+    return head ? head->deadline : 0;
+}
+
+keel_timer_node_t* kova_timer_pop(keel_deadline_queue_t* queue, uint64_t now) {
+    keel_timer_node_t* head = queue->buckets[0].head;
+    if (!head || head->deadline > now) return NULL;
+    kova_timer_remove(queue, head);
+    return head;
 }
 
 /* Stage-1 uses these three scalar operations while emitting kova_rt_core. */

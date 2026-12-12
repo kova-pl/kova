@@ -2172,7 +2172,8 @@ list(APPEND _kova_rt_subsystem_roots ${_kova_native_err_roots})
 list(APPEND _kova_rt_subsystem_roots
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/sched/dispatch.kova"
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/sched/deque.kova"
-    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/sched/park.kova")
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/sched/park.kova"
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/sched/timer.kova")
 if(KOVA_RT_PURE_TYPES)
     list(APPEND _kova_rt_subsystem_roots
         "${_kova_native_retry_counter}" "${_kova_pure_collections}" "${_kova_pure_bytes}" "${_kova_pure_json}")
@@ -3694,6 +3695,9 @@ set_tests_properties(kova_rt_sched_deque_tests PROPERTIES TIMEOUT 60)
 keel_add_runtime_test(sched_park)
 set_target_properties(kova_rt_sched_park_tests PROPERTIES C_STANDARD 11)
 set_tests_properties(kova_rt_sched_park_tests PROPERTIES TIMEOUT 60)
+keel_add_runtime_test(sched_timer)
+set_target_properties(kova_rt_sched_timer_tests PROPERTIES C_STANDARD 11)
+set_tests_properties(kova_rt_sched_timer_tests PROPERTIES TIMEOUT 60)
 keel_add_runtime_test(wait_core keel_rt_obs_stub)
 set_target_properties(kova_rt_wait_core_tests PROPERTIES C_STANDARD 11)
 set_tests_properties(kova_rt_wait_core_tests PROPERTIES TIMEOUT 60)

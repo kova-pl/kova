@@ -307,14 +307,11 @@ void kova_sched_os_wake(void* word, uint32_t count) {
 }
 
 struct keel_wake_target {
+    /* Protected by the owning scheduler's gate while queued. */
+    keel_timer_node_t timer;
     _Atomic size_t refs;
     keel_exec_rec_t* carrier;
     uint64_t episode_id;
-    /* Protected by the owning scheduler's timer lock while queued. */
-    keel_deadline_queue_t* timer_queue;
-    keel_wake_target_t* timer_prev;
-    keel_wake_target_t* timer_next;
-    uint64_t deadline_ns;
     bool heap_allocated;
     _Atomic bool available;
 };
@@ -750,45 +747,22 @@ void keel_waker_wake(keel_carrier_waker_t waker) {
 }
 
 void keel_deadline_insert(keel_deadline_queue_t* queue, keel_wake_target_t* target, uint64_t deadline_ns) {
-    keel_wake_target_t** link = &queue->head;
-    keel_wake_target_t* prev = NULL;
-    while (*link && (*link)->deadline_ns <= deadline_ns) {
-        prev = *link;
-        link = &prev->timer_next;
-    }
     target_retain(target);
-    target->deadline_ns = deadline_ns;
-    target->timer_queue = queue;
-    target->timer_prev = prev;
-    target->timer_next = *link;
-    if (*link) (*link)->timer_prev = target;
-    *link = target;
-}
-
-static void deadline_unlink(keel_deadline_queue_t* queue, keel_wake_target_t* target) {
-    if (target->timer_prev) target->timer_prev->timer_next = target->timer_next;
-    else queue->head = target->timer_next;
-    if (target->timer_next) target->timer_next->timer_prev = target->timer_prev;
-    target->timer_prev = target->timer_next = NULL;
-    target->timer_queue = NULL;
+    kova_timer_insert(queue, &target->timer, deadline_ns);
 }
 
 bool keel_deadline_remove(keel_deadline_queue_t* queue, keel_wake_target_t* target) {
-    if (target->timer_queue != queue) return false;
-    deadline_unlink(queue, target);
+    if (!kova_timer_remove(queue, &target->timer)) return false;
     target_release(target);
     return true;
 }
 
-uint64_t keel_deadline_next(const keel_deadline_queue_t* queue) {
-    return queue->head ? queue->head->deadline_ns : 0;
+uint64_t keel_deadline_next(keel_deadline_queue_t* queue) {
+    return kova_timer_next(queue);
 }
 
 keel_wake_target_t* keel_deadline_pop(keel_deadline_queue_t* queue, uint64_t now_ns) {
-    keel_wake_target_t* target = queue->head;
-    if (!target || target->deadline_ns > now_ns) return NULL;
-    deadline_unlink(queue, target);
-    return target;
+    return (keel_wake_target_t*)kova_timer_pop(queue, now_ns);
 }
 
 void keel_deadline_deliver(keel_wake_target_t* target) {
@@ -817,10 +791,7 @@ static keel_carrier_waker_t carrier_arm(keel_exec_rec_t* rec) {
         atomic_init(&target->available, false);
     }
     atomic_init(&target->refs, 2); /* Waiter and armed carrier. */
-    target->timer_queue = NULL;
-    target->timer_prev = NULL;
-    target->timer_next = NULL;
-    target->deadline_ns = 0;
+    target->timer = (keel_timer_node_t){0};
     keel_exec_retain(rec);
     target->carrier = rec;
     target->episode_id = ++rec->episode_id;
