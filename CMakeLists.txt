@@ -3591,6 +3591,9 @@ endif()
 foreach(suite IN LISTS _keel_parallel_migrated_l3_suites)
     keel_add_migrated_l3_test(${suite} "${_keel_public_exe}")
 endforeach()
+foreach(suite IN ITEMS obs_agent_stream obs_manifest_gov)
+    add_custom_target(kova_${suite}_tests DEPENDS kova)
+endforeach()
 if(KEEL_SPLIT_SLOW_CTESTS)
     foreach(shard RANGE 1 4)
         keel_add_migrated_l3_shard(lint_check ${shard} 4 58)
@@ -3613,6 +3616,7 @@ if(WIN32 AND KEEL_OBSD_EXECUTABLE)
     add_test(NAME kova_obsd_help COMMAND "${KEEL_OBSD_EXECUTABLE}" --help)
 endif()
 if(UNIX AND KEEL_OBSD_EXECUTABLE)
+    add_custom_target(kova_obs_client_cursor_tests DEPENDS kova kova-obsd)
     add_test(NAME kova_obs_client_cursor_tests
         COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/migrated_l3/test_obs_client_cursor.py"
                 --kova "${_keel_public_exe}" --obsd "${KEEL_OBSD_EXECUTABLE}")
@@ -3656,6 +3660,10 @@ exec "$KEEL_OBSD_TEST_BINARY" "$@"
     endif()
     keel_add_migrated_l3_test(obsd_mtls "${_keel_obsd_test_daemon}"
         --kova "${_keel_public_exe}" --stub-library "$<TARGET_FILE:keel_rt_obs_stub>")
+    add_custom_target(kova_obsd_mtls_tests DEPENDS kova kova-obsd keel_rt_obs_stub)
+    if(TARGET keel_obsd_test_append_limit)
+        add_dependencies(kova_obsd_mtls_tests keel_obsd_test_append_limit)
+    endif()
     # The mTLS fixture compiles a C client against the two observation archives.
     # Append the host runtime after those archives for native runtime services.
     set(_keel_obsd_test_cc "${CMAKE_CURRENT_BINARY_DIR}/obsd-mtls/cc-with-runtime")
