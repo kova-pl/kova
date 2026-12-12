@@ -1,0 +1,167 @@
+// Poll batches borrow native stack storage through the runtime sync ABI.
+package rt.sync.io_poll
+
+import rt.mem.allocation.{realloc}
+import rt.sync.os_mutex.{keel_os_mutex_lock, keel_os_mutex_unlock}
+import rt.io.watch.{put,
+    SHARD_CONTROL_PENDING, SHARD_POLLING, SHARD_POLL_CAPACITY,
+    SHARD_POLL_EVENTS, SHARD_POLL_NATIVE, WATCH_EVENTS,
+    WATCH_INSTALLED,
+
+    Shard, ReactorWait, KQUEUE, WSAPOLL, at, nil, dispatch_ready, expire, fd_bucket,
+    finish_closes, keel_monotonic_now_ns, remove_change, watch_events,
+}
+
+@repr(.c)
+struct PollEvent { fd: i64, generation: usize, events: u32, status: i32 }
+
+@repr(.c)
+struct PollChange { fd: i64, generation: usize, events: u32, enabled: u32 }
+
+@repr(.c)
+pub struct PollStorage {
+    events: [256]PollEvent,
+    changes: [64]PollChange,
+}
+
+pub fn poll_storage() -> PollStorage {
+    let event = PollEvent { fd: 0, generation: 0, events: 0, status: 0 }
+    let change = PollChange { fd: 0, generation: 0, events: 0, enabled: 0 }
+    return PollStorage { events: [event; 256], changes: [change; 64] }
+}
+
+@no_suspend
+pub extern "C" fn kova_pal_poll_kind() -> i32
+@no_suspend
+pub extern "C" fn kova_pal_poll_open(handles: *mut i64) -> bool
+@no_suspend
+pub extern "C" fn kova_pal_poll_close(handles: *mut i64)
+@no_suspend
+extern "C" fn kova_pal_poll_wait(handles: *mut i64, changes: *mut PollChange,
+                                 count: i32, events: *mut PollEvent, ns: u64) -> i32
+@no_suspend
+extern "C" fn kova_pal_wsapoll_size() -> usize
+@no_suspend
+extern "C" fn kova_pal_wsapoll(storage: usize, events: *mut PollEvent, count: u32, ns: u64) -> i32
+@no_suspend
+extern "C" fn kova_pal_io_record_poll(nonblocking: bool, empty: bool)
+
+fn event_at(base: usize, index: usize) -> *mut PollEvent {
+    return at[PollEvent](base + index * sizeof[PollEvent]() as usize)
+}
+
+fn capacity(shard: *mut Shard, count: usize) -> bool {
+    unsafe {
+        if count <= (*shard).poll_capacity { return true }
+        if count > 4294967295 { return false }
+        let event_size = sizeof[PollEvent]() as usize
+        let native_size = kova_pal_wsapoll_size()
+        let events = realloc((*shard).poll_events, count * event_size)
+        if events == 0 { return false }
+        put[usize](builtin.addr(shard) + SHARD_POLL_EVENTS, events)
+        let native = realloc((*shard).poll_native, count * native_size)
+        if native == 0 { return false }
+        put[usize](builtin.addr(shard) + SHARD_POLL_NATIVE, native)
+        put[usize](builtin.addr(shard) + SHARD_POLL_CAPACITY, count)
+        return true
+    }
+}
+
+fn windows_poll(shard: *mut Shard, ns: u64, wakes: *mut *mut ReactorWait) -> bool {
+    unsafe {
+        let mut count: usize = 1
+        let mut bucket: usize = 0
+        while bucket < (*shard).buckets {
+            let mut watch = fd_bucket(shard, bucket)
+            while builtin.addr(watch) != 0 {
+                if (*watch).events != 0 { count += 1 }
+                watch = (*watch).fd_next
+            }
+            bucket += 1
+        }
+        if !capacity(shard, count) { return false }
+        let base = (*shard).poll_events
+        put[PollEvent](builtin.addr(event_at(base, 0)), PollEvent { fd: (*shard).handles[1], generation: 0, events: 1, status: 0 })
+        bucket = 0
+        let mut i: usize = 1
+        while bucket < (*shard).buckets {
+            let mut watch = fd_bucket(shard, bucket)
+            while builtin.addr(watch) != 0 {
+                if (*watch).events != 0 {
+                    put[PollEvent](builtin.addr(event_at(base, i)), PollEvent { fd: (*watch).fd, generation: (*watch).generation,
+                        events: (*watch).events, status: 0 })
+                    i += 1
+                }
+                watch = (*watch).fd_next
+            }
+            bucket += 1
+        }
+        put[bool](builtin.addr(shard) + SHARD_POLLING, true)
+        let storage = (*shard).poll_native
+        let gate = (*shard).gate
+        keel_os_mutex_unlock(gate)
+        let ready = kova_pal_wsapoll(storage, at[PollEvent](base), count as u32, ns)
+        kova_pal_io_record_poll(ns == 0, ready == 0)
+        keel_os_mutex_lock(gate)
+        put[bool](builtin.addr(shard) + SHARD_POLLING, false)
+        finish_closes(shard)
+        if (*shard).stopping { return false }
+        if ready < 0 { return ready == -2 }
+        expire(shard, keel_monotonic_now_ns(), wakes)
+        i = 1
+        while i < count {
+            let event = *event_at(base, i)
+            if event.events != 0 { dispatch_ready(shard, event.generation, event.events, event.status, wakes) }
+            i += 1
+        }
+        return true
+    }
+}
+
+pub fn poll_turn(shard: *mut Shard, ns: u64, wakes: *mut *mut ReactorWait,
+                 storage: *mut PollStorage) -> bool {
+    unsafe {
+        if (*shard).kind == WSAPOLL { return windows_poll(shard, ns, wakes) }
+        let base = builtin.addr(storage)
+        let pending = base + 256 * sizeof[PollEvent]() as usize
+        let handles = at[i64](builtin.addr(shard))
+        let mut count: i32 = 0
+        while builtin.addr((*shard).changes) != 0 && count < 64 {
+            let watch = (*shard).changes
+            remove_change(shard, watch)
+            let arm = watch_events(watch) & ~(*watch).events
+            if arm != 0 {
+                put[PollChange](pending + count as usize * sizeof[PollChange]() as usize,
+                    PollChange { fd: (*watch).fd, generation: (*watch).generation,
+                        events: arm, enabled: (*watch).installed })
+                count += 1
+                put[u32](builtin.addr(watch) + WATCH_INSTALLED, (*watch).installed | arm)
+                put[u32](builtin.addr(watch) + WATCH_EVENTS, (*watch).events | arm)
+            }
+        }
+        let mut ready: i32 = 0
+        if count != 0 {
+            ready = kova_pal_poll_wait(handles, at[PollChange](pending), count, at[PollEvent](base), 0)
+            kova_pal_io_record_poll(true, ready == 0)
+        } else {
+            put[bool](builtin.addr(shard) + SHARD_POLLING, true)
+            let gate = (*shard).gate
+            keel_os_mutex_unlock(gate)
+            ready = kova_pal_poll_wait(handles, nil[PollChange](), 0, at[PollEvent](base), ns)
+            kova_pal_io_record_poll(ns == 0, ready == 0)
+            keel_os_mutex_lock(gate)
+            put[bool](builtin.addr(shard) + SHARD_POLLING, false)
+            put[bool](builtin.addr(shard) + SHARD_CONTROL_PENDING, false)
+            if (*shard).stopping { return false }
+        }
+        if ready < 0 { return ready == -2 }
+        expire(shard, keel_monotonic_now_ns(), wakes)
+        let mut i: i32 = 0
+        while i < ready {
+            let event = *event_at(base, i as usize)
+            if event.generation != 0 { dispatch_ready(shard, event.generation, event.events, event.status, wakes) }
+            i += 1
+        }
+        return true
+    }
+}

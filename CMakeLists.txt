@@ -870,6 +870,7 @@ add_library(keel_rt_sys_objects OBJECT
     runtime/native/rt_stack.c
     runtime/native/rt_sched.c
     runtime/native/rt_io.c
+    runtime/native/kova_pal_io.c
     runtime/native/kova_pal_net.c
     runtime/native/rt_tls_dyn.c
     runtime/native/kova_pal_tls.c
@@ -1713,6 +1714,12 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
             set(_keel_seed_debug_os_inputs "$<TARGET_OBJECTS:keel_seed_debug_os_stubs>")
         endif()
     endif()
+    set(_keel_seed_io_inputs)
+    if(NOT KEEL_PREBUILT_RUNTIME_DIR)
+        add_library(keel_seed_io_stubs OBJECT bootstrap/seed_io_stubs.c)
+        target_include_directories(keel_seed_io_stubs PRIVATE runtime/abi/include)
+        set(_keel_seed_io_inputs "$<TARGET_OBJECTS:keel_seed_io_stubs>")
+    endif()
     set(_keel_seed_fs_cache_inputs)
     if(KEEL_BOOTSTRAP_FROM_SEED AND NOT KEEL_PREBUILT_RUNTIME_DIR)
         add_library(keel_seed_fs_cache_stubs OBJECT bootstrap/seed_fs_cache_stubs.c)
@@ -1735,6 +1742,7 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
             ${_keel_seed_cancel_inputs}
             ${_keel_seed_net_inputs}
             ${_keel_seed_sched_inputs}
+            ${_keel_seed_io_inputs}
             ${_keel_seed_debug_os_inputs}
             bootstrap/seed_core_compat.c
             bootstrap/seed_sim_stubs.c
@@ -1774,7 +1782,7 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
     endif()
     add_executable(kova-seed-boot bootstrap/boot_from_kir.c $<TARGET_OBJECTS:keel_seed_wait_stubs>
         ${_keel_seed_causal_inputs} ${_keel_seed_cold_inputs} ${_keel_seed_mem_inputs}
-        ${_keel_seed_cancel_inputs} ${_keel_seed_sched_inputs}
+        ${_keel_seed_cancel_inputs} ${_keel_seed_sched_inputs} ${_keel_seed_io_inputs}
         ${_keel_seed_fs_cache_inputs} ${_keel_seed_debug_os_inputs})
     target_link_libraries(kova-seed-boot PRIVATE ${_keel_static_tls_target} keel_llvm_bridge keel_rt)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -2506,6 +2514,7 @@ elseif(_keel_development_config AND NOT KEEL_PREBUILT_RUNTIME_DIR AND _keel_llvm
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_mem_stubs.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_cancel_stubs.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_sched_stubs.c"
+                "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_io_stubs.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_fs_cache_stubs.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_debug_os_stubs.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_core_compat.c"
@@ -4060,6 +4069,7 @@ target_sources(kova_rt_http_tls_tests PRIVATE "${_keel_http_frame_object}")
 keel_add_runtime_test(os_crypto)
 keel_add_runtime_test(core_mem)
 keel_add_runtime_test(arena_dma_reclaim)
+add_dependencies(kova_rt_arena_dma_reclaim_tests kova_rt_io_fs_tests)
 set_tests_properties(kova_rt_arena_dma_reclaim_tests PROPERTIES TIMEOUT 30)
 if(KEEL_NATIVE_SANITIZER_TESTS)
     add_executable(kova_rt_arena_dma_reclaim_sanitizers tests/rt_c99/test_rt_arena_dma_reclaim.c)

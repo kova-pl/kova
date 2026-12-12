@@ -23,6 +23,7 @@ ENTRY_OBJECTS = {
     "seed_fs_cache_stubs.c.o", "seed_fs_cache_stubs.c.obj",
     "seed_debug_os_stubs.c.o", "seed_debug_os_stubs.c.obj",
     "seed_sim_stubs.c.o", "seed_sim_stubs.c.obj",
+    "seed_io_stubs.c.o", "seed_io_stubs.c.obj",
     "main.cpp.o", "main.cpp.obj",
 }
 INPUT_FILE = re.compile(r"\.(?:a|lib|o|obj|dylib|tbd|dll|so(?:\.\d+)*)$", re.IGNORECASE)
