@@ -325,7 +325,7 @@ async function runBundle(bundle, expected, t) {
   const eager = [...bundle.map.preload[bundle.map.entry], bundle.map.entry]
   assert.ok(eager.includes(route), "the entry preloads its eager route")
   assert.ok(WebAssembly.Module.imports(bundle.modules[bundle.map.entry].module)
-    .some(item => item.name === "__indirect_function_table"))
+    .some(item => item.module === route && item.kind === "function"))
   const batch = eager.map(id => bundle.map.imports[id])
 
   if (t) {
