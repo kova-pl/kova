@@ -776,6 +776,30 @@ static void test_linear_io_backpressure(void) {
           !keel_iobuf_live_count() && keel_io_loop_destroy(loop));
 }
 
+static void test_host_cache_digest(void) {
+    static const struct {
+        uint32_t length;
+        const char* hex;
+    } vectors[] = {
+        {0, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"},
+        {55, "463eb28e72f82e0a96c0a4cc53690c571281131f672aa229e0d45ae59b598b59"},
+        {56, "da2ae4d6b36748f2a318f23e7ab1dfdf45acdc9d049bd80e59de82a60895f562"},
+        {64, "fdeab9acf3710362bd2658cdc9a29e8f9c757fcf9811603a8c447cd1d9151108"},
+        {65, "4bfd2c8b6f1eec7a2afeb48b934ee4b2694182027e6d0fc075074f2fabb31781"},
+    };
+    uint8_t input[65];
+    for (size_t i = 0; i < sizeof(input); ++i) input[i] = (uint8_t)i;
+    for (size_t i = 0; i < ARRAY_COUNT(vectors); ++i) {
+        uint8_t digest[32];
+        CHECK(keel_host_sha256(input, vectors[i].length, digest) == digest);
+        const char alphabet[] = "0123456789abcdef";
+        for (size_t j = 0; j < sizeof(digest); ++j) {
+            CHECK(alphabet[digest[j] >> 4] == vectors[i].hex[2 * j]);
+            CHECK(alphabet[digest[j] & 15] == vectors[i].hex[2 * j + 1]);
+        }
+    }
+}
+
 static void test_fs_attenuation(void) {
     fs_fixture_t fixture; fs_fixture_init(&fixture); const keel_path_view_t path = path_view("file"); const uint8_t value = 42; uint8_t output = 0; size_t count = 0;
     keel_fs_t disk = keel_osfs_as_fs(&fixture.os); CHECK(disk.write_atomic(disk.ctx, false, path, &value, 1) == KEEL_IO_OK); keel_attenuation_cap_t read_only = push_cap(KEEL_CAP_FS_READ);
@@ -1033,7 +1057,7 @@ int main(void) {
     }
     keel_reactor_destroy(standalone);
     test_offload_saturation(); test_offload_shutdown(); test_offload_deadlines(); test_single_carrier_destroy(); test_legacy_offload();
-    test_fs_os_scalars_and_scoped_strings(); test_fs_attenuation(); test_osfs_and_mounts(); test_host_resolve_leaf(); test_osfs_confinement();
+    test_host_cache_digest(); test_fs_os_scalars_and_scoped_strings(); test_fs_attenuation(); test_osfs_and_mounts(); test_host_resolve_leaf(); test_osfs_confinement();
 #if defined(__APPLE__) || defined(__linux__)
     test_osfs_root_path_identity();
 #endif
