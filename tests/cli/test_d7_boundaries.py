@@ -39,3 +39,15 @@ class D7Boundaries(unittest.TestCase):
         self.reject("import std.sys.verified_frame.{ValidatedFrame}\n"
                     "fn main() { let forged = ValidatedFrame { alloc_id: 1, byte_len: 0, "
                     "base_alignment: 1, schema_version: 0 } }\n", "E0212", trusted=True)
+
+    def test_cold_packet_moves_once(self):
+        for use in ("root.context(\"outer\")", "root.with_field(\"k\", \"v\")"):
+            self.reject('import std.err.{AnyError}\nfn main() { let root = AnyError.msg("x"); '
+                        'let wrapped = ' + use + '; root.destroy(); wrapped.destroy() }', "E0208")
+        self.reject('import std.err.{AnyError}\nfn main() { let root = AnyError.msg("x"); '
+                    'let copy = root; root.destroy(); copy.destroy() }', "E0713")
+
+    def test_frame_text_cannot_escape(self):
+        for field in ("code", "message"):
+            self.reject('import std.err.{ErrorFrame}\nfn leak(f: ErrorFrame) -> String '
+                        '{ return f.' + field + ' }\nfn main() {}', "E0201")

@@ -5,26 +5,26 @@ import std.err.{AnyError, isolate}
 extern "C" fn keel_cold_err_test_fail_alloc(fail_after: i64) -> void
 extern "C" fn keel_cold_err_test_alloc_failures() -> i64
 
-fn aggregate_views(error: AnyError, fail_after: i64) -> String {
-    let left = error.context_coded("LEFT", "left view")
-    let right = error.context_coded("RIGHT", "right view")
-    let children = [left, right]
+fn aggregate_views(fail_after: i64) -> String {
+    let left = AnyError.msg("child").context_coded("LEFT", "left view")
+    let right = AnyError.msg("child").context_coded("RIGHT", "right view")
+    let children = [move left, move right]
     unsafe { keel_cold_err_test_fail_alloc(fail_after) }
-    return AnyError.aggregate("ARG", "aggregate", children).format_chain()
+    let aggregate = AnyError.aggregate("ARG", "aggregate", move children)
+    return aggregate.format_chain()
 }
 
 fn enrich(fail_after: i64) -> Result[i64, AnyError] {
     let error = AnyError.coded("SHARED", "original packet")
     let result: Result[i64, AnyError] = Err(error)
-    return Ok(try result.context(aggregate_views(error, fail_after)))
+    return Ok(try result.context(aggregate_views(fail_after)))
 }
 
 fn check_failure(fail_after: i64) -> void {
     match enrich(fail_after) {
         Ok(_) => { assert_msg(false, "expected enriched error") },
-        Err(error) => {
+        Err(move error) => {
             assert(error.message() == "[OUT_OF_MEMORY] cold error allocation failed @ 0")
-            error.destroy()
         },
     }
     let injected = unsafe { keel_cold_err_test_alloc_failures() }
@@ -33,13 +33,12 @@ fn check_failure(fail_after: i64) -> void {
     assert_eq(AnyError.live_count(), 0)
 }
 
-fn destroy_aggregate(error: AnyError, trap: bool) -> String {
-    let children = [error.context("left"), error.context("right")]
-    let tree = AnyError.aggregate("ARG", "aggregate", children)
-    let nested = AnyError.aggregate("NESTED", "nested", [tree])
+fn destroy_aggregate(trap: bool) -> String {
+    let children = [AnyError.msg("left"), AnyError.msg("right")]
+    let tree = AnyError.aggregate("ARG", "aggregate", move children)
+    let nested = AnyError.aggregate("NESTED", "nested", [move tree])
     nested.destroy()
     assert_eq(AnyError.live_count(), 1)
-    assert_eq(error.code() == "SHARED", true)
     assert_msg(!trap, "trap after aggregate destruction")
     return "after aggregate destruction"
 }
@@ -47,31 +46,30 @@ fn destroy_aggregate(error: AnyError, trap: bool) -> String {
 fn enrich_after_destroy(trap: bool) -> Result[i64, AnyError] {
     let error = AnyError.coded("SHARED", "a guarded packet with a message long enough to require a dedicated allocation rather than a cached slab cell and expose premature storage release to the native address sanitizer")
     let result: Result[i64, AnyError] = Err(error)
-    return Ok(try result.context(destroy_aggregate(error, trap)))
+    return Ok(try result.context(destroy_aggregate(trap)))
 }
 
-fn aggregate_message(error: AnyError) -> Result[String, AnyError] {
-    return Err(AnyError.aggregate("RETURNED", "returned aggregate", [error]))
+fn aggregate_message() -> Result[String, AnyError] {
+    return Err(AnyError.aggregate("RETURNED", "returned aggregate", [AnyError.coded("SHARED", "child")]))
 }
 
 fn return_guarded_aggregate() -> Result[i64, AnyError] {
     let error = AnyError.coded("SHARED", "original packet")
     let result: Result[i64, AnyError] = Err(error)
-    return Ok(try result.context(try aggregate_message(error)))
+    return Ok(try result.context(try aggregate_message()))
 }
 
 fn check_aggregate_destruction() -> void {
     match enrich_after_destroy(false) {
-        Err(error) => {
+        Err(move error) => {
             assert_eq(error.message() == "after aggregate destruction", true)
-            error.destroy()
         },
         Ok(_) => { assert_msg(false, "expected enriched error") },
     }
     assert_eq(AnyError.live_count(), 0)
     match isolate(|| -> i64 {
         match enrich_after_destroy(true) {
-            Err(error) => { error.destroy() },
+            Err(_) => {},
             Ok(_) => {},
         }
         return 0
@@ -81,51 +79,48 @@ fn check_aggregate_destruction() -> void {
     }
     assert_eq(AnyError.live_count(), 0)
     match return_guarded_aggregate() {
-        Err(error) => {
+        Err(move error) => {
             assert_eq(error.code() == "RETURNED", true)
             assert_eq(error.root_code() == "SHARED", true)
-            error.destroy()
         },
         Ok(_) => { assert_msg(false, "expected returned aggregate") },
     }
     assert_eq(AnyError.live_count(), 0)
 }
 
-fn reaggregate_branch(a: AnyError, tree: AnyError) -> String {
-    let other = AnyError.aggregate("OTHER", "new tree", [a, AnyError.coded("C", "new sibling")])
+fn reaggregate_branch(move tree: AnyError) -> AnyError {
+    let other = AnyError.aggregate("OTHER", "new tree", [AnyError.coded("A", "child"), AnyError.coded("C", "new sibling")])
     assert_msg(tree.has_code("B") && !tree.has_code("C"), "original tree lost its B branch")
     assert_msg(other.has_code("A") && other.has_code("C") && !other.has_code("B"), "new tree has the wrong branches")
     other.destroy()
-    return "tree context"
+    return move tree
 }
 
-fn enrich_tree(a: AnyError) -> String {
-    let tree = AnyError.aggregate("TREE", a.message(), [a, AnyError.coded("B", "original sibling")])
-    let result: Result[i64, AnyError] = Err(tree)
-    match result.context(reaggregate_branch(a, tree)) {
-        Err(error) => {
+fn enrich_tree() -> String {
+    let tree = AnyError.aggregate("TREE", "tree", [AnyError.coded("A", "child"), AnyError.coded("B", "original sibling")])
+    let label = reaggregate_branch(move tree)
+    let result: Result[i64, AnyError] = Err(move label)
+    match result.context("tree context") {
+        Err(move error) => {
             assert_eq(error.has_code("B"), true)
             assert_eq(error.message() == "tree context", true)
-            error.destroy()
         },
         Ok(_) => { assert_msg(false, "expected enriched tree") },
     }
-    assert_eq(a.code() == "A", true)
     return "child context"
 }
 
 fn enrich_overlapping() -> Result[i64, AnyError] {
     let a = AnyError.coded("A", "a guarded child whose message is long enough to require a dedicated allocation and expose an early release of the child or the original tree to the native address sanitizer")
     let result: Result[i64, AnyError] = Err(a)
-    return Ok(try result.context(enrich_tree(a)))
+    return Ok(try result.context(enrich_tree()))
 }
 
 fn check_overlapping_guards() -> void {
     match enrich_overlapping() {
-        Err(error) => {
+        Err(move error) => {
             assert_eq(error.root_code() == "A", true)
             assert_eq(error.message() == "child context", true)
-            error.destroy()
         },
         Ok(_) => { assert_msg(false, "expected enriched child") },
     }
