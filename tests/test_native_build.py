@@ -832,6 +832,7 @@ def test_check_distribution_shadow_cache_key(work, env):
 
 
 def test_scc_package_planning(work, env):
+    env = {**env, "KEEL_FRONTEND_CACHE": "1"}
     root = work / "scc-planning"
     write(root / "mod.kova", 'Mod { name: "scc_planning", }\n')
     write(root / "src/main.kova", "package scc_planning\nimport user\nfn main() -> i64 { return value() }\n")
