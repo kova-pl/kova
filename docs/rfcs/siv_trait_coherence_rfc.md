@@ -8,7 +8,7 @@
 
 ## 1. Canonical ownership and orphan rules
 
-- `PackageId` 是依赖解析器选定的、区分大小写的完整包身份。项目根包取 `mod.kova` 的 `name`，依赖取与生产方 `name` 匹配的 `package`。解析器在每个包身份内选择版本及来源。依赖键、import 别名、挂载路径、缓存路径和 SemVer 字符串均不参与 `PackageId` 比较。见 [依赖选择](../../compiler/host_project_build_deps.kova) 和 [包路径验证](../../std/workspace/workspace.kova)。
+- `PackageId` 是依赖解析器选定的、区分大小写的完整包身份。项目根包取 `mod.kova` 的 `name`，依赖取与生产方 `name` 匹配的 `package`。解析器在每个包身份内选择版本及来源。依赖键、import 别名、挂载路径、缓存路径和 SemVer 字符串均不参与 `PackageId` 比较。见 [依赖选择](../../compiler/host_project_build_deps.kova) 和 [包路径验证](../../std/sys/workspace/workspace.kova)。
 - trait 的 `trait_pkg` 取原始 trait 声明的 `PackageId`。nominal receiver 的 `type_pkg` 取原始 struct 或 enum 声明的 `PackageId`，包括泛型 receiver 的外层声明。类型实参的归属不参与孤儿判断。`impl_pkg` MUST 取包含 `impl` 声明的包。
 - 判定前 MUST 递归解析透明别名、公开重导出及 import 绑定。它们只提供到同一声明的名字，永远不能转移归属。`pub type Alias = upstream.T` 保留 `upstream.T` 的身份，另行声明的 nominal wrapper 拥有自己的身份。canonical 符号沿用 `package_symbol(owner, name)` 的 `$pkg.<owner UTF-8 字节长度>_<owner><name UTF-8 字节长度>_<name>`，其中 `owner` 为 `PackageId`。根命名空间的 `name` 为声明名，包内其他命名空间使用原始声明的点分限定名。根命名空间由包入口的源码命名空间确定。见 [限定包名](../architecture/qualified-package-imports.md)、[包符号与 import 解析](../../compiler/parser_imports.kova)、[trait 索引](../../compiler/state_symbols.kova)、[别名解析](../../compiler/aggregates_helpers.kova) 和 [元数据透明别名](../../compiler/bmeta_emit.kova)。
 - 每条 impl MUST 满足 `impl_pkg == trait_pkg || impl_pkg == type_pkg`。否则 MUST 在该声明报告 `E0720`。先检查归属，再比较合法 impl 的覆盖范围。源代码入口是 `register_trait_impl` 和 `impl_has_local_owner`。见 [trait impl 注册](../../compiler/parser_meta_ct_traits.kova)。
