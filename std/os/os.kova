@@ -52,7 +52,7 @@ pub fn env_get(key: String) -> Option[String] {
 }
 
 pub fn args() -> Vec[String] {
-    let values = Vec[String].create()
+    let mut values = Vec[String].new()
     let count = unsafe { keel_argc() }
     let mut index = 0
     while index < count {
@@ -65,14 +65,14 @@ pub fn args() -> Vec[String] {
 
 pub fn cwd() -> Result[String, OsErr] {
     let size = 4096
-    let buffer = Bytes.with_capacity(size) catch { return Err(OsErr.System) }
+    let mut buffer = Bytes.try_with_capacity(size) catch { return Err(OsErr.System) }
     defer buffer.destroy()
     let data = unsafe { keel_bytes_data(buffer.runtime_handle()) }
     if unsafe { getcwd(data, builtin.lossy_to[usize](size)) } == 0 {
         return Err(OsErr.System)
     }
     let length = unsafe { strlen(data) }
-    unsafe { keel_bytes_commit(buffer.runtime_handle(), length) }
+    buffer.set_len(length)
     let text = buffer.to_str() catch { return Err(OsErr.InvalidUtf8) }
     return Ok(text)
 }
@@ -349,10 +349,8 @@ pub struct ProcessOutput {
 }
 
 impl ProcessOutput {
-    // Releases both captured byte buffers. Copies alias the same buffers.
-    pub fn destroy(self) -> void {
-        let stdout = self.stdout
-        let stderr = self.stderr
+    pub fn destroy(move self) -> void {
+        let ProcessOutput { stdout: move stdout, stderr: move stderr, .. } = move self
         stdout.destroy()
         stderr.destroy()
     }
@@ -369,11 +367,15 @@ fn process_set_arg(handle: OpaqueHandle[OsProcessCaptureTag], index: i64, value:
 
 fn process_take_bytes(handle: OpaqueHandle[OsProcessCaptureTag], stream: i32) -> Result[ByteBuffer, OsErr] {
     let size = unsafe { keel_process_capture_length(handle.raw(), stream) }
-    let bytes = Bytes.with_capacity(size) catch { return Err(OsErr.System) }
-    if unsafe { keel_process_capture_copy(handle.raw(), stream, bytes.runtime_handle()) } < 0 {
+    let mut bytes = Bytes.try_with_capacity(size) catch { return Err(OsErr.System) }
+    let count = if size == 0 { 0 } else {
+        unsafe { keel_process_capture_copy(handle.raw(), stream, bytes.runtime_handle()) }
+    }
+    if count < 0 || count > size {
         bytes.destroy()
         return Err(OsErr.System)
     }
+    bytes.set_len(count)
     return Ok(bytes)
 }
 
@@ -390,7 +392,7 @@ fn process_capture(handle: OpaqueHandle[OsProcessCaptureTag], max_bytes: i64, ti
         exit_code: unsafe { keel_process_capture_exit_code(handle.raw()) },
         signaled: sig != 0, signal_num: sig,
         timed_out: unsafe { keel_process_capture_timed_out(handle.raw()) } != 0,
-        stdout: stdout, stderr: stderr,
+        stdout: move stdout, stderr: move stderr,
     })
 }
 
@@ -406,7 +408,7 @@ pub fn run_process(program: String, args: Vec[String], max_output_bytes: i64, ti
     let mut index = 0
     while index < args.len() {
         let Some(arg) = args.get(index) else { return Err(OsErr.InvalidArgument) }
-        try process_set_arg(handle, index + 1, arg)
+        try process_set_arg(handle, index + 1, arg[0])
         index += 1
     }
     return process_capture(handle, max_output_bytes, timeout_ns)

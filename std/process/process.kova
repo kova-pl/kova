@@ -60,9 +60,8 @@ struct ProcessOutput {
 }
 
 impl ProcessOutput {
-    fn destroy(self) -> void {
-        let stdout = self.stdout
-        let stderr = self.stderr
+    fn destroy(move self) -> void {
+        let ProcessOutput { stdout: move stdout, stderr: move stderr, .. } = move self
         stdout.destroy()
         stderr.destroy()
     }
@@ -83,13 +82,17 @@ fn process_set_arg(handle: OpaqueHandle[ProcessCaptureTag], index: i64, value: S
 
 fn process_take_bytes(handle: OpaqueHandle[ProcessCaptureTag], stream: i32) -> Result[ByteBuffer, ProcessErr] {
     let size = unsafe { keel_process_capture_length(handle.raw(), stream) }
-    let bytes = Bytes.with_capacity(size) catch {
+    let mut bytes = Bytes.try_with_capacity(size) catch {
         return Err(ProcessErr.System)
     }
-    if unsafe { keel_process_capture_copy(handle.raw(), stream, bytes.runtime_handle()) } < 0 {
+    let count = if size == 0 { 0 } else {
+        unsafe { keel_process_capture_copy(handle.raw(), stream, bytes.runtime_handle()) }
+    }
+    if count < 0 || count > size {
         bytes.destroy()
         return Err(ProcessErr.System)
     }
+    bytes.set_len(count)
     return Ok(bytes)
 }
 
@@ -109,12 +112,12 @@ fn process_capture(handle: OpaqueHandle[ProcessCaptureTag], max_bytes: i64, time
         signaled: signal_num != 0,
         signal_num: signal_num,
         timed_out: unsafe { keel_process_capture_timed_out(handle.raw()) } != 0,
-        stdout: stdout,
-        stderr: stderr,
+        stdout: move stdout,
+        stderr: move stderr,
     })
 }
 
-fn run_process(program: String, arguments: Vec[String], max_output_bytes: i64,
+fn run_process(program: String, arguments: []String, max_output_bytes: i64,
     timeout_ns: i64) -> Result[ProcessOutput, ProcessErr] {
     if program == "" {
         return Err(ProcessErr.EmptyProgram)
@@ -128,10 +131,7 @@ fn run_process(program: String, arguments: Vec[String], max_output_bytes: i64,
     try process_set_arg(handle, 0, program)
     let mut index = 0
     while index < arguments.len() {
-        let Some(value) = arguments.get(index) else {
-            return Err(ProcessErr.InvalidArgument)
-        }
-        try process_set_arg(handle, index + 1, value)
+        try process_set_arg(handle, index + 1, arguments[index])
         index += 1
     }
     return process_capture(handle, max_output_bytes, timeout_ns)
@@ -157,9 +157,9 @@ impl CmdOutput {
         return Ok(text)
     }
 
-    // Borrow the captured bytes until this output is destroyed.
+    // Return an independent owner so it can outlive the capture.
     pub fn stdout_bytes(self) -> Bytes {
-        return self.raw.stdout
+        return self.raw.stdout.evacuate() catch { assert(false); return Bytes.new() }
     }
 
     pub fn stderr_str(self) -> Result[String, ProcessErr] {
@@ -177,7 +177,7 @@ impl CmdOutput {
         return self.raw.stderr.len()
     }
 
-    pub fn destroy(self) -> void {
+    pub fn destroy(move self) -> void {
         self.raw.destroy()
     }
 }
@@ -219,39 +219,34 @@ impl Cmd {
         }
         return Ok(Cmd {
             program: program,
-            argv: Vec[String].create(),
+            argv: Vec[String].new(),
             timeout: 0,
             max_bytes: default_max_output(),
         })
     }
 
-    pub fn arg(self, value: String) -> Cmd {
-        self.argv.push(value)
-        return self
+    pub fn arg(move self, value: String) -> Cmd {
+        let mut cmd = move self
+        cmd.argv.push(value)
+        return cmd
     }
 
-    pub fn args(self, values: Vec[String]) -> Cmd {
-        let mut index = 0
-        while index < values.len() {
-            let Some(value) = values.get(index) else { break }
-            self.argv.push(value)
-            index += 1
-        }
-        return self
+    pub fn args(move self, values: Vec[String]) -> Cmd {
+        let mut cmd = move self
+        for index in 0..values.len() { cmd.argv.push(values[index]) }
+        return cmd
     }
 
-    pub fn timeout_ms(self, ms: i64) -> Cmd {
-        return Cmd {
-            program: self.program, argv: self.argv,
-            timeout: ms, max_bytes: self.max_bytes,
-        }
+    pub fn timeout_ms(move self, ms: i64) -> Cmd {
+        let mut cmd = move self
+        cmd.timeout = ms
+        return cmd
     }
 
-    pub fn max_output_bytes(self, limit: i64) -> Cmd {
-        return Cmd {
-            program: self.program, argv: self.argv,
-            timeout: self.timeout, max_bytes: if limit < 0 { 0 } else { limit },
-        }
+    pub fn max_output_bytes(move self, limit: i64) -> Cmd {
+        let mut cmd = move self
+        cmd.max_bytes = if limit < 0 { 0 } else { limit }
+        return cmd
     }
 
     pub fn preview(self) -> String {
@@ -263,7 +258,7 @@ impl Cmd {
             let Some(value) = self.argv.get(index) else { break }
             unsafe {
                 keel_buf_push_byte(buffer, 32)
-                keel_buf_push_str(buffer, shell_quote(value))
+                keel_buf_push_str(buffer, shell_quote(value[0]))
             }
             index += 1
         }
@@ -281,28 +276,19 @@ impl Cmd {
     }
 
     // Consumes the argument buffer, so a Cmd must not be reused after running.
-    pub fn output(self) -> Result[CmdOutput, ProcessErr] {
-        let argv = self.argv
-        let timeout = self.timeout_ns() catch error {
-            argv.destroy()
-            return Err(error)
-        }
-        let max_bytes = self.max_bytes
-        let raw = run_process(self.program, argv, max_bytes, timeout) catch error {
-            argv.destroy()
-            return Err(error)
-        }
-        argv.destroy()
+    pub fn output(move self) -> Result[CmdOutput, ProcessErr] {
+        let timeout = try self.timeout_ns()
+        let raw = try run_process(self.program, self.argv.as_slice(), self.max_bytes, timeout)
         return Ok(CmdOutput {
             exit_code: raw.exit_code,
             signaled: raw.signaled,
             signal_num: raw.signal_num,
             timed_out: raw.timed_out,
-            raw: raw,
+            raw: move raw,
         })
     }
 
-    pub fn output_checked(self) -> Result[CmdOutput, ProcessErr] {
+    pub fn output_checked(move self) -> Result[CmdOutput, ProcessErr] {
         let output = try self.output()
         if output.timed_out {
             output.destroy()
@@ -321,7 +307,7 @@ impl Cmd {
         return Ok(output)
     }
 
-    pub fn status(self) -> Result[i64, ProcessErr] {
+    pub fn status(move self) -> Result[i64, ProcessErr] {
         let output = try self.output()
         if output.timed_out {
             output.destroy()
@@ -336,7 +322,7 @@ impl Cmd {
         return Ok(code)
     }
 
-    pub fn destroy(self) -> void {
+    pub fn destroy(move self) -> void {
         self.argv.destroy()
     }
 }
@@ -346,7 +332,7 @@ pub fn current_pid() -> i64 {
 }
 
 pub fn current_args() -> Vec[String] {
-    let values = Vec[String].create()
+    let mut values = Vec[String].new()
     let count = unsafe { keel_argc() }
     let mut index = 0
     while index < count {
