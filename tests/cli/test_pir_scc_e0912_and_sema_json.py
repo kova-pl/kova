@@ -275,12 +275,14 @@ class PirSccAndTooling(CompilerTest):
         prefix = """import std.sync.{Completion}
 
 fn wait_for_completion(ready: Completion) {
-    let _ = ready.wait_until(1_000_000)
+    ready.wait_until(1_000_000) catch {}
 }
 """
         no_suspend = self.source("completion_contract.kova", prefix + """
 @no_suspend
-fn main() { wait_for_completion(Completion.create()) }
+pub fn must_not_suspend(ready: Completion) { wait_for_completion(ready) }
+
+fn main() {}
 """)
         self.check_failure(no_suspend, "E0220")
         borrow = prefix + """
