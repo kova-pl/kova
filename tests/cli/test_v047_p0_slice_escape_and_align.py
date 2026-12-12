@@ -81,6 +81,19 @@ fn stash(out: []mut Wrap, s: []u8) { out[0] = Wrap { s: s } }
 """)
         self.assertEqual([d["code"] for d in self.kova.diagnostics(source)], ["E0712"])
 
+    def test_conditional_arena_result_cannot_be_stored_in_caller_slice(self):
+        source = self.kova.source("store_indexed_arena_result.kova", """\
+import std.bytes.{BytesErr}
+import std.mem.{ArenaMgr}
+
+fn stash(out: []mut Result[Bytes, BytesErr]) {
+    let scratch = ArenaMgr.create(65536)
+    defer scratch.destroy()
+    with (mem: scratch) { out[0] = Bytes.from_str("arena") }
+}
+""")
+        self.assertEqual([d["code"] for d in self.kova.diagnostics(source)], ["E0707"])
+
     def test_borrowed_slice_can_be_stored_in_local_array(self):
         source = self.kova.source("store_local_array.kova", """\
 struct Wrap { s: []u8 }
