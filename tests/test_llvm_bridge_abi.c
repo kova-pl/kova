@@ -124,7 +124,8 @@ static void test_module_builder(const char *directory)
     STATUS(keel_llvm_bridge_cgu_begin_module(cgu, "second.kova", &duplicate, &error),
            KEEL_LLVM_BRIDGE_INVALID_STATE);
     CHECK(duplicate == NULL);
-    STATUS(keel_llvm_bridge_cgu_optimize(cgu, 2, &error), KEEL_LLVM_BRIDGE_INVALID_STATE);
+    STATUS(keel_llvm_bridge_cgu_optimize_sanitized(cgu, 2, KEEL_LLVM_BRIDGE_SANITIZER_NONE, &error),
+           KEEL_LLVM_BRIDGE_INVALID_STATE);
     STATUS(keel_llvm_bridge_cgu_finish_module(cgu, &error), KEEL_LLVM_BRIDGE_OK);
     STATUS(keel_llvm_bridge_cgu_finish_module(cgu, &error), KEEL_LLVM_BRIDGE_INVALID_STATE);
     STATUS(keel_llvm_bridge_cgu_optimize(cgu, 2, &error), KEEL_LLVM_BRIDGE_OK);
