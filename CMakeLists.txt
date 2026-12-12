@@ -2413,7 +2413,11 @@ foreach(source IN LISTS _keel_obs_roots)
         COMMENT "Compiling native Kova observation object ${stem}"
         VERBATIM)
     set_source_files_properties("${object}" PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
-    target_sources(keel_rt_obs_stub PRIVATE "${object}")
+    # Imported observation archives already contain these objects. Linux
+    # still needs the standalone flight objects for the core and its tests.
+    if(NOT KEEL_PREBUILT_RUNTIME_DIR)
+        target_sources(keel_rt_obs_stub PRIVATE "${object}")
+    endif()
 endforeach()
 # Use relative paths and content digests so this stamp survives a checkout
 # move and detects file additions, edits, and removals before using an archive.
