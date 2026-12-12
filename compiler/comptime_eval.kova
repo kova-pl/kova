@@ -541,15 +541,21 @@ fn comptime_expression(vm: ComptimeVM, frame: ComptimeFrame, precedence: i64, en
         }
         let op: i64 = peek_kind(st)
         let next: i64 = binary_precedence(op)
-        if next < precedence || token_line(st, pos) != token_line(st, pos - 1) { break }
+        let coalesce = op == 22 || op == TOK_QUESTION_QUESTION
+        if next < precedence || (!coalesce && token_line(st, pos) != token_line(st, pos - 1)) { break }
         advance(st)
         let mut evaluate_right: bool = enabled
         if enabled && (op == 15 || op == 16) {
             let condition: bool = comptime_truth(vm, pos, left)
             evaluate_right = condition == (op == 15)
+        } else if enabled && coalesce {
+            evaluate_right = left.result == 3
         }
-        let right: ComptimeValue = comptime_expression(vm, frame, next + 1, evaluate_right, depth + 1)
-        if evaluate_right { left = comptime_binary(vm, pos, op, left, right) }
+        let right_precedence = if op == TOK_QUESTION_QUESTION { next } else { next + 1 }
+        let right = comptime_expression(vm, frame, right_precedence, evaluate_right, depth + 1)
+        if evaluate_right || (enabled && coalesce) {
+            left = comptime_binary(vm, pos, op, left, right)
+        }
     }
     return left
 }
@@ -2057,9 +2063,8 @@ fn comptime_lower_pir_expr(st: CompilerState, pir: ComptimePir, precedence: i64,
         }
         let binding = binary_precedence(op)
         if binding < precedence || token_line(st, at) != token_line(st, at - 1) { break }
-        // The postorder form is eager. Short-circuit expressions require
-        // control-flow edges and keep their existing evaluation semantics.
-        if op == 15 || op == 16 || op == 22 { return PIR_NONE }
+        // The structured evaluator handles short-circuit operators.
+        if op == 15 || op == 16 || op == 22 || op == TOK_QUESTION_QUESTION { return PIR_NONE }
         advance(st)
         let rhs = comptime_lower_pir_expr(st, pir, binding + 1, depth + 1)
         if rhs == PIR_NONE { return PIR_NONE }

@@ -32,6 +32,32 @@ class ComptimePirVM(CompilerTest):
         fixture = ROOT / "tests/conformance/comptime_pir_vm_pure_fn_values.kova"
         self.command(self.compiler, "run", fixture)
 
+    def test_option_coalescing_is_lazy_and_right_associative(self):
+        fixture = self.source("option_coalescing", """\
+comptime fn unwrap(value: Option[i64]) -> i64 { return value ?? (1 / 0) }
+const PRESENT: i64 = unwrap(Some(11))
+const LAZY: i64 = Some(7) ?? (1 / 0)
+const CHAIN: i64 = None
+    ?? Some(9) ?? (1 / 0)
+const FALLBACK: i64 = None ?? None ?? 13
+fn main() -> i64 {
+    assert_eq(PRESENT, 11)
+    assert_eq(LAZY, 7)
+    assert_eq(CHAIN, 9)
+    assert_eq(FALLBACK, 13)
+    assert_eq(comptime { Some(3) ?? (1 / 0) }, 3)
+    return 0
+}
+""")
+        self.command(self.compiler, "run", fixture)
+
+    def test_option_coalescing_evaluates_fallback_for_none(self):
+        fixture = self.source("option_fallback_trap", """\
+const VALUE: i64 = None ?? (1 / 0)
+fn main() -> i64 { return VALUE }
+""")
+        self.reject(fixture, "E0813", "comptime division by zero")
+
     def test_forward_layout_uses_its_own_type_environment(self):
         fixture = self.source("generic_layout", """\
 struct T { number: i64 }
