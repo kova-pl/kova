@@ -934,11 +934,33 @@ fn lsp_token_type(kind: String, method: bool) -> i64 {
     return 8
 }
 
+fn lsp_semantic_advance(source: String, start: i64, end: i64, line: i64, character: i64) -> (i64, i64) {
+    let mut at = start
+    let mut row = line
+    let mut column = character
+    while at < end {
+        let ch = byte_at(source, at)
+        if ch == 10 {
+            row += 1
+            column = 0
+            at += 1
+        } else {
+            let width = lsp_utf8_width(ch)
+            column += if width == 4 { 2 } else { 1 }
+            at += if width < end - at { width } else { end - at }
+        }
+    }
+    return (row, column)
+}
+
 fn lsp_semantic_tokens(semantic: LspSemantic, path: String, source: String) -> String {
     let pieces = fmt_scan(source).pieces
     let output = svec_new()
     let mut line = 0
     let mut character = 0
+    let mut cursor = 0
+    let mut cursor_line = 0
+    let mut cursor_character = 0
     for i in 0..ivec_len(pieces.kinds) {
         let kind = ivec_get(pieces.kinds, i)
         let offset = ivec_get(pieces.offsets, i)
@@ -962,8 +984,11 @@ fn lsp_semantic_tokens(semantic: LspSemantic, path: String, source: String) -> S
         else if kind >= TOK_KW_PACKAGE { token = 10 }
         else if fmt_is_operator(kind) { token = 14 }
         if token < 0 || width < 1 { continue }
-        let pos = lsp_position(source, offset)
-        let finish = lsp_position(source, offset + width)
+        let (start_line, start_character) = lsp_semantic_advance(source, cursor, offset, cursor_line, cursor_character)
+        let pos = LspPosition { line: start_line, character: start_character }
+        let (end_line, end_character) = lsp_semantic_advance(source, offset, offset + width, start_line, start_character)
+        let finish = LspPosition { line: end_line, character: end_character }
+        cursor = offset + width; cursor_line = end_line; cursor_character = end_character
         let size = if finish.line == pos.line { finish.character - pos.character }
             else { lsp_utf16_units(source, offset, lsp_first_line_length(source, offset, width)) }
         if size == 0 { continue }
