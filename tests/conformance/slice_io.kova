@@ -1,6 +1,8 @@
 import std.io.{Reader, Writer, IoErr, MemoryReader, MemoryWriter, read_exact, write_all, read_append, copy}
 import std.bytes.{Bytes}
 
+extern "C" fn keel_rt_audit_alloc_total() -> i64
+
 struct ShortStream {
     calls: i64,
 }
@@ -30,11 +32,13 @@ impl Writer for ShortStream {
 
 fn exercise() -> Result[void, IoErr] {
     let text = "abc"
-    let mut reader = MemoryReader.new(text.as_bytes())
     let dst: []mut u8 = [0, 0, 0, 255]
+    let before = unsafe { keel_rt_audit_alloc_total() }
+    let mut reader = MemoryReader.new(text.as_bytes())
     try read_exact(mut reader, dst[0..3])
     assert_msg(dst[0] == 97 && dst[2] == 99 && dst[3] == 255, "read changed suffix")
-    assert_msg(reader.position() == 3, f"reader cursor {reader.position()}")
+    assert_eq(reader.position(), 3)
+    assert_eq(unsafe { keel_rt_audit_alloc_total() }, before)
     assert_msg(match read_exact(mut reader, dst) {
         Err(IoErr.UnexpectedEof) => true, _ => false,
     }, "expected premature EOF")
@@ -62,7 +66,12 @@ fn exercise() -> Result[void, IoErr] {
     assert_msg((try read_append(mut reader, mut buf, 8)) == 3, "wrong append count")
     assert_msg((buf.to_str() catch { "" }) == "prefixabc", "lost prefix")
     assert_msg((try read_append(mut reader, mut buf, 8)) == 0, "EOF appended data")
+    short.calls = 3
+    assert(match read_append(mut short, mut buf, 3) {
+        Err(IoErr.Canceled) => true, _ => false,
+    })
     assert_eq(buf.len(), 9)
+    assert((buf.to_str() catch { "" }) == "prefixabc")
     reader.reset()
     let mut sink = MemoryWriter.new()
     defer sink.destroy()
