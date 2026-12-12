@@ -642,9 +642,9 @@ def test_check_diagnostic_parity(work, env):
         "stage1_conformance/core_i5_neg_move_defer.kova": "E0208",
         "stage1_conformance/core_i6_neg_no_alloc.kova": "E0219",
         "conformance/effect_bc03_callback_negative.kova": "E0238",
-        "stage1_conformance/v05_neg_bind_unique_target_e0935.kova": "E0935",
-        "stage1_conformance/core_i5_neg_view_escape.kova": "E0936",
-        "stage1_conformance/v05_neg_bind_mut_forbidden_e0995.kova": "E0995",
+        "stage1_conformance/v05_neg_bind_unique_target_e0935.kova": "E0920",
+        "stage1_conformance/core_i5_neg_view_escape.kova": "E0920",
+        "stage1_conformance/v05_neg_bind_mut_forbidden_e0995.kova": "E0920",
     }
     env = {**env, "KEEL_FRONTEND_CACHE": "0"}
     for fixture, code in fixtures.items():

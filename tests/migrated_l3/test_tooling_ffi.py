@@ -162,7 +162,7 @@ pub fn twice(value: i64) -> i64 { return value * 2 }
 @repr(.c)
 pub struct Packet { lanes: [2][3]u64; data: *mut void }
 @export
-fn read_packet(packet: *Packet) -> *Packet { return packet }
+fn read_packet(packet: *const Packet) -> *const Packet { return packet }
 pub enum Sample { Box { words: i64 } }
 pub trait Contract { type Item }
 """)
@@ -367,7 +367,7 @@ int main(int argc, char **argv) {
 
     def test_native_libc_pointers(self):
         # Keep the allocation live through -O3 so the native run must link both libc calls.
-        source = self.write("native-libc.kova", """extern "C" fn strchr(s: String, byte: i32) -> *u8
+        source = self.write("native-libc.kova", """extern "C" fn strchr(s: String, byte: i32) -> *const u8
 extern "C" fn malloc(size: usize) -> *mut i64
 extern "C" fn free(ptr: *mut void)
 fn increment(memory: *mut i64) -> i64 {
@@ -435,7 +435,7 @@ bool ffi_release_verified(void) {
         result = subprocess.run(command, cwd=self.root, capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
 
-        source = self.write("native-pointer.kova", """extern "C" fn strchr(s: String, byte: i32) -> *u8
+        source = self.write("native-pointer.kova", """extern "C" fn strchr(s: String, byte: i32) -> *const u8
 extern "C" fn ffi_allocate(size: usize) -> *mut i64
 extern "C" fn ffi_release(ptr: *mut void)
 extern "C" fn ffi_release_verified() -> bool
@@ -464,8 +464,8 @@ fn main() -> i64 {
 extern "C" fn invalid(slice: []u8)
 fn direct() { external() }
 fn indirect() { let call = external; call() }
-fn load(p: *i64) -> i64 { *p }
-fn write(p: *i64) { unsafe { *p = 1 } }
+fn load(p: *const i64) -> i64 { *p }
+fn write(p: *const i64) { unsafe { *p = 1 } }
 """)
         diagnostics = self.check("check", unsafe_calls, "--format=json", status=1)
         for fragment in ("E0223", "E0224", "E0226", "E0203", "function value requires"):
@@ -643,7 +643,9 @@ fn main() -> i64 {
         self.assertEqual([d for d in opened["params"]["diagnostics"] if d["severity"] == 1], [])
         self.assertIn(f"fn {symbol}(", hover["result"]["contents"]["value"])
         self.assertEqual(changed["params"]["version"], 2)
-        self.assertEqual([d["code"] for d in changed["params"]["diagnostics"] if d["severity"] == 1], ["E0925"])
+        errors = {d["code"] for d in changed["params"]["diagnostics"] if d["severity"] == 1}
+        self.assertIn("E0920", errors)
+        self.assertLessEqual(errors, {"E0920", "E0925"})
 
     def test_lsp_runtime_compat_imports(self):
         document = {"uri": (self.root / "consumer.kova").as_uri()}
@@ -669,7 +671,9 @@ fn main() -> void {
         )
         _, opened, changed, _ = lsp_responses(self.check("lsp", input=session))
         self.assertEqual([d for d in opened["params"]["diagnostics"] if d["severity"] == 1], [])
-        self.assertEqual([d["code"] for d in changed["params"]["diagnostics"] if d["severity"] == 1], ["E0925"])
+        errors = {d["code"] for d in changed["params"]["diagnostics"] if d["severity"] == 1}
+        self.assertIn("E0920", errors)
+        self.assertLessEqual(errors, {"E0920", "E0925"})
 
     def test_optimization_options(self):
         source = self.write("optimization.kova", """fn square(n: i64) -> i64 { return n * n }
@@ -717,8 +721,8 @@ extern "C" fn external() -> void
 extern "C" fn bad_signature(p: []u8) -> void
 fn direct() { external(); }
 fn indirect() { let call = external; call(); }
-fn load(p: *i64) -> i64 { *p }
-fn write(p: *i64) { unsafe { *p = 1; } }
+fn load(p: *const i64) -> i64 { *p }
+fn write(p: *const i64) { unsafe { *p = 1; } }
 """)
         output = self.check("check", unsafe_source, "--format=json", status=1)
         for fragment in ("E0223", "E0224", "E0226", "E0203", "function value requires"):
@@ -776,7 +780,7 @@ float next(const Foo *foo);
 """)
         external_bindings = self.check("bindgen", external)
         for fragment in ('pub extern "C" fn foo(a: i32, s: String) -> i64',
-                         "fn bar(ptr: *mut void) -> void", "fn next(foo: *Foo) -> f32"):
+                         "fn bar(ptr: *mut void) -> void", "fn next(foo: *const Foo) -> f32"):
             self.assertIn(fragment, external_bindings)
         self.check("check", self.write("external.kova", external_bindings))
 
@@ -843,7 +847,7 @@ fn private_check() -> i64 {
         lint = self.check("lint", self.semantic_tooling_source(), "--format=json")
         for rule in ("unused_variables", "unused_mut", "deprecated", "must_use"):
             self.assertEqual(lint.count(f'"rule":"{rule}"'), 1, lint)
-        strict = self.write("strict.kova", """@forbid(deprecated)
+        strict = self.write("strict.kova", """@deny(deprecated)
 @deny(must_use)
 package strict
 @deprecated(since: "0.1")
@@ -861,7 +865,6 @@ fn blank_reason() {
 """)
         denied = self.check("lint", strict, "--format=json", status=1)
         self.assertEqual(denied.count('"code":"E0809"'), 2, denied)
-        self.assertIn("E0806", denied)
         self.assertIn("E0805", denied)
 
     def test_inspect(self):

@@ -153,28 +153,28 @@ fn main() -> i64 {
         v = recv(a) => { v catch { -1 } },
         v = recv(b) => { v catch { -2 } },
         send(b, 33) => 3,
-        tick(0) => 4,
+        tick_ns(0) => 4,
         canceled => 5,
     }
     assert_eq(first, 11)
 
     let sent = select {
         send(b, 44) => 1,
-        tick(0) => 2,
+        tick_ns(0) => 2,
     }
     assert_eq(sent, 1)
     assert_eq(b.recv() catch { -1 }, 44)
 
     let ticked = select {
         v = recv(a) => { v catch { -1 } },
-        tick(0) => 2,
+        tick_ns(0) => 2,
     }
     assert_eq(ticked, 2)
 
     a.close()
     let closed = select {
         v = recv(a) => { match v { Err(SyncErr.Closed) => 1, _ => 0 } },
-        tick(0) => 2,
+        tick_ns(0) => 2,
     }
     assert_eq(closed, 1)
     return 0
