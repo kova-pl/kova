@@ -173,6 +173,11 @@ fn parse_primary(st: CompilerState) -> String {
         let mut pos: i64 = root_pos
         let mut name: String = peek_text(st)
         advance(st)
+        if name == "std" && peek_kind(st) == TOK_DOT && token_text(st, pos + 2) == "todo" &&
+            peek_kind_at(st, 2) == 40 && lookup_var(st, name) < 0 {
+            set_pos(st, pos + 4)
+            return parse_std_todo(st, pos)
+        }
         let mut compiler_builtin: bool = false
         if str_eq(name, "builtin") && peek_kind(st) == 46 {
             advance(st)
@@ -1619,6 +1624,24 @@ fn parse_sizeof(st: CompilerState, pos: i64, args: i64) -> String {
     }
     set_last_ty(st, 0)
     return "(sizeof " + ty_to_kir(st, ty) + ")"
+}
+
+// std.todo(msg: String) -> never is a qualified intrinsic. Keep the
+// divergence in the frontend and lower only the runtime trap to KIR.
+fn parse_std_todo(st: CompilerState, pos: i64) -> String {
+    let params = ivec_new()
+    let _message = ivec_push(params, TY_STRING)
+    let operands = operand_list()
+    let args = parse_arguments(st, pos, "std.todo", params, 0, operands)
+    if st.reject_todo {
+        report_error_at(st, pos, "E1906", "incomplete implementation: replace `std.todo` before a release build")
+    }
+    flow_run_defers_for(st, 0, HIR_EXIT_TRAP)
+    flow_exit_bindings(st, 0, pos)
+    flow_select(st, -1)
+    set_block_exit(st, true)
+    set_last_ty(st, TY_NEVER)
+    return hir_frontend_call(st, "(call keel_trap" + args + ")", TY_VOID, "keel_trap", ivec_get(operands, 0))
 }
 
 fn parse_assertion(st: CompilerState, pos: i64, name: String, operands: i64) -> String {
@@ -4509,6 +4532,10 @@ fn parse_annotated_stmt(st: CompilerState, allow_tail: bool) -> String {
             let expected: i64 = if inferring { -1 } else { ret_ty }
             let value: String = parse_expected(st, expected)
             let actual: i64 = get_last_ty(st)
+            if actual == TY_NEVER && must_tail == 0 {
+                hir_frontend_statement(st, "EXPR", "expr", " " + value, "", "", "", "", value)
+                return ""
+            }
             if read_state_cell(st.perf_lint_sites) != 0 && perf_lint_in_loop(st) {
                 perf_lint_record(st, pos, if inferring { actual } else { ret_ty }, PERF_COPY_RETURN, 0)
             }
@@ -4729,6 +4756,11 @@ fn parse_typed_branch(st: CompilerState, parts: i64, expected: i64, min_prec: i6
         tail = parse_block(st, true)
     } else {
         tail = resolve_numeric(st, parse_binary(st, min_prec), expected)
+        if get_last_ty(st) == TY_NEVER {
+            hir_frontend_statement(st, "EXPR", "expr", " " + tail, "", "", "", "", tail)
+            tail = ""
+            set_last_ty(st, TY_VOID)
+        }
     }
     let buffer = read_state_cell(st.kir_buf)
     let body: String = end_capture(st, previous)
@@ -5325,6 +5357,7 @@ fn parse_match(st: CompilerState, mode: i64) -> String {
         }
         i += 1
     }
+    if value_mode && !inferred && exhaustive && arms_exit && expected >= 0 { result_ty = expected }
     let rendered = lower_pattern_match(plans, arms, ty_to_kir(st, result_ty), value_mode)
     let value = if typed && exhaustive { hir_frontend_match(st, rendered, result_ty, subject, arms, value_mode, patterns) }
         else { rendered }
