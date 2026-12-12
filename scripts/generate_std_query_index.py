@@ -145,7 +145,9 @@ def enum_variants(source, masked, start, owner, file):
             internal |= match[0] == "@internal"
             suffix = re.match(r"\s*\(", masked[index:end])
             if suffix:
-                index = balanced_end(masked, index + suffix.end() - 1)
+                stop = balanced_end(masked, index + suffix.end() - 1)
+                internal |= match[0] == "@doc" and masked[index + suffix.end():stop - 1].strip() == "hidden"
+                index = stop
             continue
         name_match = re.match(r"[A-Za-z_]\w*", masked[match.start():end])
         if not name_match:
@@ -403,6 +405,7 @@ def rank(row):
 
 def build_rows(root):
     exact, domains, keywords, summary, types = (defaultdict(dict) for _ in range(5))
+    implementations = defaultdict(list)
     suggestions = defaultdict(set)
     policy = json.loads((root / "contracts/std_core_manifest.json").read_text(encoding="utf-8"))
     core = {name for name, package in policy["packages"].items() if package["tier"] == "core"}
@@ -423,15 +426,24 @@ def build_rows(root):
             continue
         # Extension impls can live outside the type's module. Only attach them
         # to unambiguous public declarations. Primitives import the trait.
-        candidates = owners[export.owner]
+        candidates = owners.get(export.owner, set())
         if module not in candidates and len(candidates) == 1:
             module, = candidates
         primitive = export.owner in BUILTINS and export.trait in owners
-        if module not in candidates and not primitive:
+        public = module in candidates or primitive
+        if not public and not export.trait:
+            continue
+        row = result(module, export, imported=export.trait if primitive else export.owner)
+        # Keep the implementation inventory separate from public lookups.
+        # A private implementor has no import and must never be suggested.
+        if export.trait and export.owner != export.trait:
+            key = f"i:{module}.{export.trait}.{export.owner}".lower()
+            implementations[key].append(row)
+        if not public:
+            row["import"] = None
             continue
         symbol = f"{module}.{export.owner}"
         members[symbol].append(export)
-        row = result(module, export, imported=export.trait if primitive else export.owner)
         short = f"{export.owner}.{export.name}"
         suggestions[export.owner.lower()].add(short)
         for key in (row["symbol"], short):
@@ -493,7 +505,7 @@ def build_rows(root):
         module, export = declarations[symbol]
         exact[word] = {symbol: result(module, export, members[symbol], example, preferred="recv")}
 
-    rows = {}
+    rows = dict(implementations)
     for prefix, table in (("e", exact), ("d", domains), ("a", keywords), ("l", summary), ("t", types)):
         for key, results in table.items():
             if results:
@@ -528,20 +540,19 @@ def index_bytes(rows, version):
             continue
         offsets = []
         for row in rows_at_key:
-            identity = id(row)
-            if identity not in spans:
-                public = {k: v for k, v in row.items() if not k.startswith("_")}
-                parts = [public, render(row) + "\n"]
-                if "card" in row:
-                    parts.extend((row["_members"], row["_fields"]))
-                record = ",\t".join(map(encoded, parts)).encode()
+            public = {k: v for k, v in row.items() if not k.startswith("_")}
+            parts = [public, render(row) + "\n"]
+            if "card" in row:
+                parts.extend((row["_members"], row["_fields"]))
+            record = ",\t".join(map(encoded, parts)).encode()
+            if record not in spans:
                 if payload:
                     payload.extend(b",\n")
                 payload.extend(b"[")
-                spans[identity] = f"{len(payload)}:{len(record)}"
+                spans[record] = f"{len(payload)}:{len(record)}"
                 payload.extend(record)
                 payload.extend(b"]")
-            offsets.append(spans[identity])
+            offsets.append(spans[record])
         directory.append(f'{encoded(key)}:"{",".join(offsets)}"')
     directory_bytes = (",\n".join(directory) + "\n").encode("ascii")
     digest = hashlib.sha256(directory_bytes)

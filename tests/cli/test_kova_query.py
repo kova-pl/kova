@@ -56,7 +56,7 @@ extern "C" pub fn c_entry_two() -> i64
 pub fn __underscore() {}
 pub fn _private_spelling() {}
 pub fn leaks() -> Secret {}
-pub enum Visible { Ready(i64), @internal Hidden, Done, __Ghost }
+pub enum Visible { Ready(i64), @internal Hidden, @doc(hidden) Suppressed, Done, __Ghost }
 impl Visible {
     @internal
     @pure
@@ -98,6 +98,16 @@ impl Wrapper[Option[i64]] { pub fn unwrap(self) -> i64 { return 0 } }
 
     def test_index_is_reproducible(self):
         rows, examples = generator.build_rows(ROOT)
+        # Verify the implementation inventory independently of the scanner.
+        declared = set()
+        for path in (ROOT / "std").rglob("*.kova"):
+            masked = generator.mask_keel_source(path.read_text(encoding="utf-8"))
+            for trait, owner in re.findall(r"(?m)^impl(?:\[[^\n]*?\])?\s+(\w+)\s+for\s+(\w+)", masked):
+                declared.add((path.relative_to(ROOT).as_posix(), trait, owner))
+        indexed = {(row["file"], row["trait"], row["owner"])
+                   for key, methods in rows.items() if key.startswith("i:") for row in methods}
+        self.assertEqual(indexed, declared)
+        self.assertNotIn("e:contextlayout.write_record", rows)
         version = generator.VERSION.search((ROOT / "compiler/kova_s1.kova").read_text())[1]
         first = generator.index_bytes(rows, version)
         self.assertEqual(first, generator.index_bytes(dict(reversed(list(rows.items()))), version))
