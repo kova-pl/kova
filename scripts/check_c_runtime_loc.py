@@ -5,8 +5,8 @@ import argparse
 from pathlib import Path
 
 
-# KOV-1441 removed 1,747 physical lines across the native I/O implementation and headers.
-DEFAULT_MAX_LINES = 36_268
+# KOV-1436, KOV-1440, and KOV-1441 move scheduler, memory, and I/O code to Kova.
+DEFAULT_MAX_LINES = 34_796
 
 
 def main():

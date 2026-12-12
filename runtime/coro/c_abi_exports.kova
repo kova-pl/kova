@@ -1,0 +1,375 @@
+// Caller-owned legacy task manager. Draining is FIFO and runs on the caller.
+package runtime.coro.c_abi_exports
+
+import rt.atomic.{MemoryOrder, atomic_load_i64, atomic_store_i64, atomic_fetch_add_i64_ordered, atomic_cmpxchg_i64_relaxed_failure}
+
+const CAPACITY: usize = 256
+const WORD: usize = 8
+// Field offsets shared with rt_coro_pal.c. Keep reads of owner-local fields
+// separate from the queue links updated by cross-thread wake callbacks.
+const MGR_LIMIT: usize = WORD
+const MGR_ACTIVE: usize = 2 * WORD
+const MGR_SHUTDOWN: usize = 3 * WORD
+const MGR_QUEUE: usize = 4 * WORD
+const MGR_HEAD: usize = MGR_QUEUE + CAPACITY * WORD
+const MGR_TAIL: usize = MGR_HEAD + WORD
+const MGR_COUNT: usize = MGR_TAIL + WORD
+const MGR_POOL: usize = MGR_COUNT + WORD
+const CH_BUFFER: usize = 0
+const CH_CAPACITY: usize = WORD
+const CH_HEAD: usize = 2 * WORD
+const CH_TAIL: usize = 3 * WORD
+const CH_COUNT: usize = 4 * WORD
+const SPAWN_OK: i32 = 0
+const SPAWN_OVERLOADED: i32 = 1
+const SPAWN_SHUTTING_DOWN: i32 = 2
+
+@repr(.c)
+struct TaskManager {
+    mode: i32,
+    max_tasks: usize,
+    active_tasks: usize,
+    shutting_down: bool,
+    queue: [256]usize,
+    head: usize,
+    tail: usize,
+    count: usize,
+    pool: usize,
+}
+
+@repr(.c)
+struct Drain {
+    manager: *mut TaskManager,
+    parent: usize,
+    gate: usize,
+    changed: usize,
+    deadlines: usize,
+    fibers: usize,
+    machine: usize,
+    ops: usize,
+}
+
+@repr(.c)
+struct Channel {
+    buffer: usize,
+    capacity: usize,
+    head: usize,
+    tail: usize,
+    count: usize,
+}
+
+@repr(.c)
+struct TaskStats {
+    spawned_total: u64,
+    completed_total: u64,
+    active_tasks: usize,
+    steal_count: u64,
+}
+
+@thread_local
+let mut current_drain: usize = 0
+
+extern "C" fn calloc(count: usize, bytes: usize) -> usize
+extern "C" fn free(address: usize)
+extern "C" fn memset(addr: *mut TaskManager, value: i32, bytes: usize) -> *mut TaskManager
+extern "C" fn kova_legacy_drain_on_stack(manager: *mut TaskManager, parent: usize)
+extern "C" fn kova_legacy_slab_pool_create() -> usize
+extern "C" fn keel_stack_slab_size() -> usize
+extern "C" fn keel_stack_pool_destroy(pool: usize)
+extern "C" fn keel_exec_create(entry: *const void, arg: *mut void, pool: usize, cache: usize) -> usize
+extern "C" fn keel_exec_attach(record: usize, drain: usize, ops: usize)
+extern "C" fn keel_exec_legacy_coro(record: usize) -> usize
+extern "C" fn keel_exec_from_legacy_coro(coro: usize) -> usize
+extern "C" fn keel_exec_dispatch(record: usize, machine: usize) -> bool
+extern "C" fn keel_exec_recycle(record: usize, fibers: usize)
+extern "C" fn keel_exec_cache_clear(fibers: usize) -> usize
+extern "C" fn keel_exec_cache_destroy(fibers: usize)
+extern "C" fn keel_os_mutex_lock(gate: usize)
+extern "C" fn keel_os_mutex_unlock(gate: usize)
+extern "C" fn keel_os_cond_wait(cond: usize, gate: usize, deadline: u64) -> bool
+extern "C" fn keel_os_cond_signal(cond: usize)
+extern "C" fn keel_deadline_insert(queue: usize, target: usize, deadline: u64)
+extern "C" fn keel_deadline_remove(queue: usize, target: usize) -> bool
+extern "C" fn keel_deadline_pop(queue: usize, now: u64) -> usize
+extern "C" fn keel_deadline_next(queue: usize) -> u64
+extern "C" fn keel_deadline_deliver(target: usize)
+extern "C" fn keel_monotonic_now_ns() -> u64
+
+@no_suspend
+fn get_current_drain() -> usize { return current_drain }
+
+@no_suspend
+fn set_current_drain(address: usize) { current_drain = address }
+
+fn read_word[T](base: usize, offset: usize) -> T {
+    return unsafe { *ptr.from_addr[*const T](base.wrapping_add(offset)) }
+}
+
+fn write_word[T](base: usize, offset: usize, value: T) {
+    unsafe {
+        let cell = ptr.from_addr[*mut T](base.wrapping_add(offset))
+        *cell = value
+    }
+}
+
+fn find_drain(manager: *mut TaskManager) -> usize {
+    let mut address = get_current_drain()
+    while address != 0 {
+        let drain = unsafe { *ptr.from_addr[*const Drain](address) }
+        if builtin.addr(drain.manager) == builtin.addr(manager) { return address }
+        address = drain.parent
+    }
+    return 0
+}
+
+fn ring_push(manager: *mut TaskManager, coro: usize) {
+    let addr = builtin.addr(manager)
+    let slot = read_word[usize](addr, MGR_TAIL)
+    write_word[usize](addr, MGR_QUEUE + slot * WORD, coro)
+    write_word[usize](addr, MGR_TAIL, (slot + 1) % CAPACITY)
+    write_word[usize](addr, MGR_COUNT, read_word[usize](addr, MGR_COUNT) + 1)
+}
+
+fn ring_pop(manager: *mut TaskManager) -> usize {
+    let addr = builtin.addr(manager)
+    let slot = read_word[usize](addr, MGR_HEAD)
+    let coro = read_word[usize](addr, MGR_QUEUE + slot * WORD)
+    write_word[usize](addr, MGR_QUEUE + slot * WORD, 0)
+    write_word[usize](addr, MGR_HEAD, (slot + 1) % CAPACITY)
+    write_word[usize](addr, MGR_COUNT, read_word[usize](addr, MGR_COUNT) - 1)
+    return coro
+}
+
+fn release_pool(addr: usize) {
+    unsafe {
+        let pool = read_word[usize](addr, MGR_POOL)
+        if pool != 0 {
+            keel_stack_pool_destroy(pool)
+            free(pool)
+            write_word[usize](addr, MGR_POOL, 0)
+        }
+    }
+}
+
+@export("kova_legacy_drain_ready")
+fn drain_ready(drain_ptr: *const Drain, record: usize) {
+    unsafe {
+        let drain = *drain_ptr
+        keel_os_mutex_lock(drain.gate)
+        ring_push(drain.manager, keel_exec_legacy_coro(record))
+        keel_os_cond_signal(drain.changed)
+        keel_os_mutex_unlock(drain.gate)
+    }
+}
+
+@export("kova_legacy_drain_deadline_add")
+fn drain_deadline_add(drain_ptr: *const Drain, target: usize, deadline: u64) {
+    unsafe {
+        let drain = *drain_ptr
+        keel_os_mutex_lock(drain.gate)
+        keel_deadline_insert(drain.deadlines, target, deadline)
+        keel_os_mutex_unlock(drain.gate)
+    }
+}
+
+@export("kova_legacy_drain_deadline_remove")
+fn drain_deadline_remove(drain_ptr: *const Drain, target: usize) {
+    unsafe {
+        let drain = *drain_ptr
+        keel_os_mutex_lock(drain.gate)
+        keel_deadline_remove(drain.deadlines, target)
+        keel_os_mutex_unlock(drain.gate)
+    }
+}
+
+@export("keel_task_mgr_init")
+fn manager_init(manager: *mut TaskManager, mode: i32, max_tasks: usize) {
+    let limit: usize = if max_tasks > 0 && max_tasks <= CAPACITY { max_tasks } else { CAPACITY }
+    unsafe { memset(manager, 0, builtin.lossy_to[usize](sizeof[TaskManager]())) }
+    let addr = builtin.addr(manager)
+    write_word[i32](addr, 0, mode)
+    write_word[usize](addr, MGR_LIMIT, limit)
+}
+
+@export("keel_task_mgr_spawn")
+fn manager_spawn(manager: *mut TaskManager, entry: *const void, arg: *mut void) -> i32 {
+    let addr = builtin.addr(manager)
+    if addr == 0 || read_word[bool](addr, MGR_SHUTDOWN) { return SPAWN_SHUTTING_DOWN }
+    let active = read_word[usize](addr, MGR_ACTIVE)
+    if active >= read_word[usize](addr, MGR_LIMIT) { return SPAWN_OVERLOADED }
+    unsafe {
+        let mut pool = read_word[usize](addr, MGR_POOL)
+        if active == 0 && keel_stack_slab_size() != 0 {
+            pool = kova_legacy_slab_pool_create()
+            if pool == 0 { return SPAWN_OVERLOADED }
+            write_word[usize](addr, MGR_POOL, pool)
+        }
+        let address = find_drain(manager)
+        let drain = ptr.from_addr[*const Drain](address)
+        let fibers: usize = if address != 0 { (*drain).fibers } else { 0 }
+        let record = keel_exec_create(entry, arg, pool, fibers)
+        if record == 0 {
+            if active == 0 { release_pool(addr) }
+            return SPAWN_OVERLOADED
+        }
+        if address != 0 {
+            keel_exec_attach(record, address, (*drain).ops)
+            keel_os_mutex_lock((*drain).gate)
+        }
+        ring_push(manager, keel_exec_legacy_coro(record))
+        write_word[usize](addr, MGR_ACTIVE, active + 1)
+        if address != 0 { keel_os_mutex_unlock((*drain).gate) }
+        return SPAWN_OK
+    }
+}
+
+@export("kova_legacy_drain_run")
+fn drain_run(drain_ptr: *const Drain) {
+    unsafe {
+        let drain = *drain_ptr
+        let address = builtin.addr(drain_ptr)
+        let manager = drain.manager
+        let addr = builtin.addr(manager)
+        set_current_drain(address)
+        let count = read_word[usize](addr, MGR_COUNT)
+        let head = read_word[usize](addr, MGR_HEAD)
+        let mut i: usize = 0
+        while i < count {
+            let coro = read_word[usize](addr, MGR_QUEUE + ((head + i) % CAPACITY) * WORD)
+            keel_exec_attach(keel_exec_from_legacy_coro(coro), address, drain.ops)
+            i += 1
+        }
+        keel_os_mutex_lock(drain.gate)
+        while read_word[usize](addr, MGR_ACTIVE) != 0 {
+            let target = keel_deadline_pop(drain.deadlines, keel_monotonic_now_ns())
+            if target != 0 {
+                keel_os_mutex_unlock(drain.gate)
+                keel_deadline_deliver(target)
+                keel_os_mutex_lock(drain.gate)
+            } else if read_word[usize](addr, MGR_COUNT) != 0 {
+                let record = keel_exec_from_legacy_coro(ring_pop(manager))
+                keel_os_mutex_unlock(drain.gate)
+                let done = keel_exec_dispatch(record, drain.machine)
+                if done { keel_exec_recycle(record, drain.fibers) }
+                keel_os_mutex_lock(drain.gate)
+                if done { write_word[usize](addr, MGR_ACTIVE, read_word[usize](addr, MGR_ACTIVE) - 1) }
+            } else {
+                keel_os_cond_wait(drain.changed, drain.gate, keel_deadline_next(drain.deadlines))
+            }
+        }
+        keel_os_mutex_unlock(drain.gate)
+        keel_exec_cache_clear(drain.fibers)
+        keel_exec_cache_destroy(drain.fibers)
+        release_pool(addr)
+        set_current_drain(drain.parent)
+    }
+}
+
+@export("keel_task_mgr_run_all")
+fn manager_run_all(manager: *mut TaskManager) {
+    let addr = builtin.addr(manager)
+    if addr == 0 || read_word[usize](addr, MGR_ACTIVE) == 0 || find_drain(manager) != 0 { return }
+    unsafe { kova_legacy_drain_on_stack(manager, get_current_drain()) }
+}
+
+@export("keel_task_mgr_shutdown")
+fn manager_shutdown(manager: *mut TaskManager) {
+    let addr = builtin.addr(manager)
+    if addr == 0 { return }
+    write_word[bool](addr, MGR_SHUTDOWN, true)
+    manager_run_all(manager)
+}
+
+@export("kova_legacy_task_mgr_stats")
+fn manager_stats(manager: *mut TaskManager, out: *mut TaskStats) {
+    let mut stats = TaskStats { spawned_total: 0, completed_total: 0, active_tasks: 0, steal_count: 0 }
+    let addr = builtin.addr(manager)
+    if addr != 0 {
+        unsafe {
+            let address = find_drain(manager)
+            let drain = ptr.from_addr[*const Drain](address)
+            if address != 0 { keel_os_mutex_lock((*drain).gate) }
+            stats.active_tasks = read_word[usize](addr, MGR_ACTIVE)
+            stats.spawned_total = builtin.lossy_to[u64](read_word[usize](addr, MGR_COUNT) + stats.active_tasks)
+            if address != 0 { keel_os_mutex_unlock((*drain).gate) }
+        }
+    }
+    unsafe { *out = stats }
+}
+
+@export("keel_chan_i64_init")
+fn channel_init(ch: *mut Channel, capacity: usize) {
+    let capacity: usize = if capacity == 0 { 1 } else { capacity }
+    unsafe {
+        let buffer = calloc(capacity, builtin.lossy_to[usize](sizeof[i64]()))
+        *ch = Channel { buffer: buffer, capacity: capacity, head: 0, tail: 0, count: 0 }
+    }
+}
+
+@export("keel_chan_i64_free")
+fn channel_free(ch: *mut Channel) {
+    unsafe {
+        free((*ch).buffer)
+        *ch = Channel { buffer: 0, capacity: 0, head: 0, tail: 0, count: 0 }
+    }
+}
+
+@export("keel_chan_i64_try_send")
+fn channel_send(ch: *mut Channel, value: i64) -> bool {
+    let addr = builtin.addr(ch)
+    if addr == 0 { return false }
+    let buf = read_word[usize](addr, CH_BUFFER)
+    let count = read_word[usize](addr, CH_COUNT)
+    let cap = read_word[usize](addr, CH_CAPACITY)
+    if buf == 0 || count >= cap { return false }
+    let slot = read_word[usize](addr, CH_TAIL)
+    write_word[i64](buf, slot * WORD, value)
+    write_word[usize](addr, CH_TAIL, (slot + 1) % cap)
+    write_word[usize](addr, CH_COUNT, count + 1)
+    return true
+}
+
+@export("keel_chan_i64_try_recv")
+fn channel_recv(ch: *mut Channel, out: *mut i64) -> bool {
+    let addr = builtin.addr(ch)
+    if addr == 0 { return false }
+    let count = read_word[usize](addr, CH_COUNT)
+    if count == 0 { return false }
+    let slot = read_word[usize](addr, CH_HEAD)
+    if builtin.addr(out) != 0 {
+        unsafe { *out = read_word[i64](read_word[usize](addr, CH_BUFFER), slot * WORD) }
+    }
+    write_word[usize](addr, CH_HEAD, (slot + 1) % read_word[usize](addr, CH_CAPACITY))
+    write_word[usize](addr, CH_COUNT, count - 1)
+    return true
+}
+
+@export("keel_atomic_i64_load")
+fn legacy_atomic_load(cell: *const i64, order: i32) -> i64 {
+    let mode = match order { 0 => MemoryOrder.Relaxed, 1 => MemoryOrder.Acquire, _ => MemoryOrder.SeqCst }
+    return atomic_load_i64(builtin.addr(cell), mode)
+}
+
+@export("keel_atomic_i64_store")
+fn legacy_atomic_store(cell: *mut i64, value: i64, order: i32) {
+    let mode = match order { 0 => MemoryOrder.Relaxed, 2 => MemoryOrder.Release, _ => MemoryOrder.SeqCst }
+    atomic_store_i64(builtin.addr(cell), value, mode)
+}
+
+fn legacy_rmw_order(order: i32) -> MemoryOrder {
+    return match order {
+        0 => MemoryOrder.Relaxed, 1 => MemoryOrder.Acquire, 2 => MemoryOrder.Release,
+        3 => MemoryOrder.AcqRel, _ => MemoryOrder.SeqCst,
+    }
+}
+
+@export("keel_atomic_i64_fetch_add")
+fn legacy_atomic_fetch_add(cell: *mut i64, value: i64, order: i32) -> i64 {
+    return atomic_fetch_add_i64_ordered(builtin.addr(cell), value, legacy_rmw_order(order))
+}
+
+@export("keel_atomic_i64_cas")
+fn legacy_atomic_cas(cell: *mut i64, expected: *mut i64, desired: i64, order: i32) -> bool {
+    let old = unsafe { *expected }
+    return atomic_cmpxchg_i64_relaxed_failure(builtin.addr(cell), old, desired, builtin.addr(expected), legacy_rmw_order(order))
+}
