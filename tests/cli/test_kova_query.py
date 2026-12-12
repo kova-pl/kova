@@ -246,6 +246,130 @@ class KovaQueryTests(unittest.TestCase):
         for args in [(), ("",), ("--module",), ("vec", "--layer=l1"), ("vec", "--json", "--json")]:
             self.run_query(*args, status=2)
 
+    def test_public_fields_traits_and_implementation_provenance(self):
+        response, = self.query_json("HttpResponse")["results"]
+        self.assertIn("status: i64", response["card"]["fields"])
+        field, = self.query_json("HttpResponse.status")["results"]
+        self.assertEqual((field["kind"], field["owner"], field["signature"]),
+                         ("field", "HttpResponse", "status: i64"))
+        trait, = self.query_json("HashKey")["results"]
+        self.assertEqual(trait["kind"], "trait")
+        self.assertIn("hash(self) -> i64", trait["card"]["members"])
+        for owner in ("HashKey", "Decimal", "String", "i64"):
+            with self.subTest(owner=owner):
+                method, = self.query_json(owner + ".hash")["results"]
+                self.assertEqual((method["owner"], method["kind"], method["trait"]), (owner, "method", "HashKey"))
+                self.assertEqual(method["signature"], "hash(self) -> i64")
+        self.assertEqual({row["trait"] for row in self.query_json("File.read")["results"]}, {None, "Reader"})
+
+    def test_compact_expanded_and_exact_members(self):
+        vec, = self.query_json("Vec")["results"]
+        self.assertEqual(vec["scope"], "std")
+        self.assertGreaterEqual(vec["card"]["total_members"], 40)
+        self.assertLessEqual(len(generator.encoded(vec["card"]).encode()), 450)
+        full, = self.query_json("--type", "Vec", "--full")["results"]
+        methods = full["card"]["members"]
+        self.assertEqual(len(methods), vec["card"]["total_members"])
+        self.assertTrue(all("(" in method for method in methods))
+        self.assertIn("destroy(", self.run_query("Vec", "--full").stdout.decode())
+        limited, = self.query_json("Vec", "--limit=8")["results"]
+        self.assertEqual(limited["card"]["members"], methods[:8])
+        for name in ("push", "sort_by_no_suspend", "try_push_observed"):
+            with self.subTest(name=name):
+                method, = self.query_json("Vec." + name)["results"]
+                self.assertEqual((method["kind"], method["owner"], method["trait"]), ("method", "Vec", None))
+                self.assertEqual(method["import"], "import std.collections.{Vec}")
+                self.assertTrue(method["signature"].startswith(name + "("))
+                self.assertIn(method["signature"], methods)
+                self.assertTrue(method["file"].startswith("std/"))
+                self.assertIn("fn " + name, (ROOT / method["file"]).read_text().splitlines()[method["line"] - 1])
+        compact = self.query_json("std.collections")["results"]
+        self.assertEqual([row["symbol"] for row in compact[:4]],
+                         ["std.collections." + name for name in ("Vec", "HashMap", "HashSet", "Deque")])
+        exports = self.query_json("--module", "std.collections")["results"]
+        self.assertGreater(len(exports), 5)
+        self.assertEqual(exports[:5], compact)
+        self.assertEqual(len(exports), len(json.loads(find_file(INDEX_NAME).read_bytes())
+                                           ["directory"]["d:std.collections"].split(",")))
+        self.assertEqual(len(self.query_json("--module", "std.collections", "--limit=9")["results"]), 9)
+
+    def test_honest_misses_and_bounded_hints(self):
+        for key in ("std.contracts", "std.contracts.collections", "Vec.create", "std.internal",
+                    "NoSuchSymbolXYZ", 'extern "C"', "Vec.lenght", "Vec.ln", "Vec.pus"):
+            with self.subTest(key=key):
+                answer = self.query_json(key)
+                self.assertEqual(answer["results"], [])
+                self.assertLessEqual(len(answer["suggestions"]), 5)
+                self.assertEqual(answer, self.query_json(key))
+        for key, expected in (("Vec.lenght", "Vec.len"), ("Vec.ln", "Vec.len"), ("Vec.pus", "Vec.push")):
+            self.assertIn(expected, self.query_json(key)["suggestions"])
+        for key in ("String", "Option", "Result", "Box", "RwLock", "Duration", "Path", "Command"):
+            answer = self.query_json(key)
+            self.assertTrue(bool(answer["results"]) ^ bool(answer["suggestions"]), key)
+
+    def test_merged_and_summary_layers(self):
+        for key, expected in (("json", "std.json.JsonCursor"), ("http", "std.http.HttpResponse"),
+                              ("regex", "std.regex.RxRegex")):
+            with self.subTest(key=key):
+                answer = self.query_json(key, "--layer=all")
+                symbols = [row["symbol"] for row in answer["results"]]
+                self.assertIn(expected, symbols)
+                self.assertEqual(len(symbols), len(set(symbols)))
+                self.assertEqual(answer["suggestions"], [])
+        summary = self.query_json("Vec", "--layer=l0")
+        self.assertEqual(summary["layer"], "l0")
+        self.assertIn("std.collections", [row["symbol"] for row in summary["results"]])
+        self.assertTrue(all(row["kind"] == "module" for row in summary["results"]))
+
+    def test_batch_and_extensions(self):
+        keys = ["Vec", "HashMap", "x.toml"]
+        batch = json.loads(self.run_query(*keys, "--format=json").stdout)
+        self.assertEqual(set(batch), {"schema_version", "version", "fingerprint", "queries"})
+        self.assertEqual(batch["schema_version"], 2)
+        self.assertEqual([answer["query"] for answer in batch["queries"]], keys)
+        for answer in batch["queries"]:
+            self.assertEqual(set(answer), {"query", "layer", "results", "suggestions"})
+            single = self.query_json(answer["query"])
+            self.assertEqual(single, {**{k: batch[k] for k in batch if k != "queries"}, **answer})
+        self.assertEqual(self.query_json("--batch", "Vec")["queries"], batch["queries"][:1])
+        for key in ("x.toml", "x.yaml", "x.config"):
+            results = self.query_json("--module", key)["results"]
+            self.assertTrue(results)
+            self.assertTrue(all(row["scope"] == "x" and row["file"].startswith("x/") for row in results))
+
+    def test_scoped_help(self):
+        result = subprocess.run([str(BIN), "help", "query"], capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn(b"CLI0001", result.stderr + result.stdout)
+        self.assertEqual(result.stdout, self.run_query("--help").stdout)
+        self.assertIn(b"--batch", result.stdout)
+
+    def test_adversarial_queries_and_json_usage_errors(self):
+        for key in ('a"b', "a\nb", "::", "a" * 8192):
+            with self.subTest(key=key[:16]):
+                answer = self.query_json(key)
+                self.assertEqual(answer["query"], key)
+                self.assertEqual(answer["results"], [])
+        for args in (("--bad", "--json"), ("--limit=-1", "--json"), ("--limit=0", "--json"),
+                     ("--format=json", "--type"), ("--layer=l1", "--format=json")):
+            with self.subTest(args=args):
+                error = json.loads(self.run_query("Vec", *args, status=2).stdout)
+                self.assertEqual(error["schema_version"], 2)
+                self.assertIs(error["ok"], False)
+                self.assertTrue(error["error"])
+
+    @unittest.skipIf(os.name == "nt", "symlinking an executable requires privileges on Windows")
+    def test_symlink_with_isolated_path(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            link = root / "bin/kova"
+            link.parent.mkdir()
+            link.symlink_to(BIN)
+            missing = str(root / "absent")
+            env = dict(os.environ, PATH="/usr/bin:/bin", KEEL_INSTALLED_ROOT=missing, KOVA_STD_DIR=missing)
+            answer = self.run_query("Vec", "--json", binary=link, cwd=root, env=env)
+            self.assertEqual(json.loads(answer.stdout)["results"][0]["symbol"], "std.collections.Vec")
+
     def test_packaged_index_needs_no_std_tree_or_external_tools(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -265,6 +389,18 @@ class KovaQueryTests(unittest.TestCase):
                        HTTPS_PROXY="http://127.0.0.1:1", HTTP_PROXY="http://127.0.0.1:1")
             result = self.run_query("Arc", "--json", cwd=root, binary=binary, env=env)
             self.assertEqual(json.loads(result.stdout)["results"][0]["symbol"], "std.mem.SharedBuffer")
+            sdk = root / "relocated"
+            (sdk / "index").mkdir(parents=True)
+            (sdk / "std").mkdir()
+            moved = index.rename(sdk / "index" / INDEX_NAME)
+            for variable, location in (("KEEL_INSTALLED_ROOT", sdk), ("KOVA_STD_DIR", sdk / "std")):
+                with self.subTest(variable=variable):
+                    relocated = dict(env, PATH="/usr/bin:/bin", **{variable: str(location)})
+                    result = self.run_query("Vec", "--format=json", binary=binary, cwd=root, env=relocated)
+                    self.assertEqual(json.loads(result.stdout)["results"][0]["symbol"], "std.collections.Vec")
+            missing_index = self.run_query("Vec", "--json", status=1, binary=binary, cwd=root, env=env)
+            self.assertIs(json.loads(missing_index.stdout)["ok"], False)
+            moved.rename(index)
             original = index.read_bytes()
             directory = json.loads(original)["directory"]
             offset, _ = map(int, directory["e:arc"].split(",")[0].split(":"))
@@ -275,8 +411,16 @@ class KovaQueryTests(unittest.TestCase):
             index.write_bytes(damaged)
             error = self.run_query("Arc", "--json", status=1, cwd=root, binary=binary, env=env)
             self.assertIn("invalid offline index record", json.loads(error.stdout)["error"])
-            index.write_bytes(original)
-            index.write_bytes(index.read_bytes().replace(b'"schema_version":2', b'"schema_version":0', 1))
+            span = directory["e:arc"].encode()
+            for invalid in (b"9" * len(span), b"0:" + b"9" * (len(span) - 2), b"-" * len(span)):
+                marker = b'"e:arc":"' + span
+                index.write_bytes(original.replace(marker, b'"e:arc":"' + invalid, 1))
+                error = self.run_query("Vec", "Arc", "--format=json", status=1, cwd=root, binary=binary, env=env)
+                self.assertIs(json.loads(error.stdout)["ok"], False)
+            for invalid in (original[:-8], original.replace(b'"schema_version":2', b'"schema_version":0', 1)):
+                index.write_bytes(invalid)
+                error = self.run_query("Arc", "--json", status=1, cwd=root, binary=binary, env=env)
+                self.assertIs(json.loads(error.stdout)["ok"], False)
             error = self.run_query("Arc", status=1, cwd=root, binary=binary, env=env)
             self.assertIn(b"missing or incompatible", error.stderr)
 
