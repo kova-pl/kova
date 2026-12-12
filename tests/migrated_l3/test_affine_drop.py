@@ -304,3 +304,22 @@ fn f(flag: bool) {
 }
 """)
         self.assertIn("E0713", self.diagnostic_codes(source))
+
+    def test_temporary_receive_tag_drops_only_the_temporary(self):
+        self.use_bundled_sources()
+        self.RESOURCE = "import std.sync\n" + self.RESOURCE
+        self.assert_drops("""
+fn main() {
+    let c = Channel[Ticket].new(3)
+    c.send(Ticket { n: 1 }) catch { return }
+    c.send(Ticket { n: 2 }) catch { return }
+    c.send(Ticket { n: 3 }) catch { return }
+    assert(c.recv().is_ok())
+    assert(c.try_recv().is_some())
+    let last = c.recv()
+    assert(last.is_ok())
+    assert(last.is_ok())
+    c.destroy()
+    println("0")
+}
+""", [1, 2, 0, 3])

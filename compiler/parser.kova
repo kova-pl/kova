@@ -2488,6 +2488,20 @@ fn parse_builtin_method(st: CompilerState, pos: i64, receiver_ty: i64, receiver:
     return ""
 }
 
+// A named receiver remains borrowed. A receive or other rvalue has no
+// binding to clean it up once the tag has been computed.
+fn observe_temporary_tag(st: CompilerState, pos: i64, ty: i64, receiver: String, subject: String, tag: String) -> String {
+    if !type_is_unique(st, ty) || operand_binding(st, receiver, true) >= 0 { return tag }
+    if linear_obligation(st, ty) == 1 {
+        report_error_at(st, pos, "E0709", "cannot discard a strict payload after tag observation")
+        return tag
+    }
+    let observed = temporary_value(st, TY_BOOL, tag)
+    emit_stmt(st, "EXPR", "expr", " " + drop_in_place(st, pos, ty, subject))
+    set_last_ty(st, TY_BOOL)
+    return observed
+}
+
 fn parse_option_method(st: CompilerState, pos: i64, ty: i64, receiver: String, name: String) -> String {
     let payload: i64 = option_payload_type(st, ty)
     if payload < 0 { return "" }
@@ -2506,8 +2520,9 @@ fn parse_option_method(st: CompilerState, pos: i64, ty: i64, receiver: String, n
             missing = "(bool 1)"
         }
         set_last_ty(st, 2)
-        return "(match_expr bool " + subject + " (arm " + option_pattern(st, "_", payload) + " " +
+        let tag = "(match_expr bool " + subject + " (arm " + option_pattern(st, "_", payload) + " " +
             present + ") (default " + missing + "))"
+        return observe_temporary_tag(st, pos, ty, receiver, subject, tag)
     }
     if name == "unwrap_or" {
         report_syntax_migration(st, pos, "option")
@@ -2593,8 +2608,9 @@ fn parse_result_method(st: CompilerState, pos: i64, ty: i64, receiver: String, n
             missing = "(bool 1)"
         }
         set_last_ty(st, 2)
-        return "(match_expr bool " + subject + " (arm " + ok_arm + " " + present + ") (arm " +
+        let tag = "(match_expr bool " + subject + " (arm " + ok_arm + " " + present + ") (arm " +
             err_arm + " " + missing + "))"
+        return observe_temporary_tag(st, pos, ty, receiver, subject, tag)
     }
     if name == "unwrap_or" {
         report_syntax_migration(st, pos, "result")
