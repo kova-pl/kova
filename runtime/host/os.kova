@@ -1,0 +1,373 @@
+package rt.host.os
+
+import rt.mem.allocation.{free}
+import rt.mem.arena_layout.{at, store}
+
+extern "C" fn keel_rt_alloc_cstr(length: usize) -> usize
+extern "C" fn keel_str_address(text: String) -> i64
+extern "C" fn keel_monotonic_now_ns() -> u64
+extern "C" fn keel_rt_host_close(fd: i32) -> i32
+extern "C" fn keel_rt_host_executable_access(path: usize) -> i32
+extern "C" fn malloc(size: usize) -> usize
+extern "C" fn memcpy(destination: usize, source: usize, size: usize) -> usize
+extern "C" fn strlen(text: usize) -> usize
+extern "C" fn strncmp(left: usize, right: usize, size: usize) -> i32
+extern "C" fn strchr(text: usize, value: i32) -> usize
+extern "C" fn fread(data: usize, width: usize, count: usize, file: usize) -> usize
+extern "C" fn fgets(data: usize, capacity: i32, file: usize) -> usize
+extern "C" fn fflush(file: usize) -> i32
+extern "C" fn fclose(file: usize) -> i32
+
+extern "C" fn kova_pal_host_platform() -> u32
+extern "C" fn kova_pal_host_executable() -> usize
+extern "C" fn kova_pal_host_stdout_path() -> usize
+extern "C" fn kova_pal_host_realpath(path: usize) -> usize
+extern "C" fn kova_pal_host_resolve_leaf(path: usize, is_link: usize) -> usize
+extern "C" fn kova_pal_host_dir_next(directory: i64, kind: usize) -> usize
+extern "C" fn kova_pal_host_open_binary(path: usize) -> usize
+extern "C" fn kova_pal_host_regular_size(file: usize) -> i64
+extern "C" fn kova_pal_host_map_binary(file: usize, size: usize) -> usize
+extern "C" fn kova_pal_host_unmap_binary(data: usize, size: usize)
+extern "C" fn kova_pal_host_windows_seal(path: usize) -> i32
+extern "C" fn kova_pal_host_chmod(path: usize, mode: u32) -> i32
+extern "C" fn kova_pal_host_mode(path: usize) -> i32
+extern "C" fn kova_pal_host_setenv(key: usize, value: usize) -> i32
+extern "C" fn kova_pal_host_spawn(path: usize, cwd: usize, argv: usize, env: usize, mode: i32) -> isize
+extern "C" fn kova_pal_host_wait(child: isize) -> i64
+extern "C" fn kova_pal_host_reap(child: isize)
+extern "C" fn kova_pal_host_read(fd: i32, data: usize, count: u32) -> i64
+extern "C" fn kova_pal_host_write(fd: i32, data: usize, count: u32) -> i64
+extern "C" fn kova_pal_host_unix_start(path: usize) -> i64
+extern "C" fn kova_pal_host_unix_connected(fd: i32) -> bool
+extern "C" fn kova_pal_host_poll(fd: i32, writing: bool, timeout: i32) -> i32
+extern "C" fn kova_pal_host_unix_io(fd: i32, data: usize, count: usize, writing: bool) -> i64
+extern "C" fn kova_pal_host_windows_audit(path: usize, record: usize, length: i64) -> i32
+extern "C" fn kova_pal_host_sidecar_open(path: usize) -> i32
+extern "C" fn kova_pal_host_audit_regular(fd: i32) -> bool
+extern "C" fn kova_pal_host_audit_sync(fd: i32) -> i32
+extern "C" fn kova_pal_host_total_memory_bytes() -> i64
+extern "C" fn kova_pal_host_avail_memory_bytes() -> i64
+
+const WINDOWS: u32 = 1
+const LINUX: u32 = 2
+const MAX_IO: i64 = 2147483647
+
+@io
+fn literal_address(text: String) -> usize {
+    let address = unsafe { keel_str_address(text) }
+    return builtin.lossy_to[usize](address)
+}
+
+@io
+fn empty_path() -> usize { return literal_address("\0empty host path") }
+
+@io
+fn windows_path(text: usize) -> usize {
+    let unc = literal_address("\\\\?\\UNC\\")
+    let extended = literal_address("\\\\?\\")
+    let mut start = text
+    unsafe {
+        if strncmp(text, unc, 8) == 0 {
+            start += 6
+            store[u8](start, 92)
+        } else if strncmp(text, extended, 4) == 0 {
+            start += 4
+        }
+        let mut cursor = start
+        while *at[u8](cursor) != 0 {
+            if *at[u8](cursor) == 92 { store[u8](cursor, 47) }
+            cursor += 1
+        }
+    }
+    return start
+}
+
+@io
+fn take_host_text(raw: usize, normalize: bool) -> usize {
+    if raw == 0 { return empty_path() }
+    defer { unsafe { free(raw) } }
+    let mut text = raw
+    if normalize {
+        let platform = unsafe { kova_pal_host_platform() }
+        if platform == WINDOWS { text = windows_path(raw) }
+    }
+    unsafe {
+        let length = strlen(text)
+        let owned = keel_rt_alloc_cstr(length)
+        if owned == 0 { return 0 }
+        let _ = memcpy(owned, text, length)
+        store[u8](owned + length, 0)
+        return owned
+    }
+}
+
+@io
+pub fn host_executable() -> usize {
+    let raw = unsafe { kova_pal_host_executable() }
+    let text = take_host_text(raw, true)
+    return if text == 0 { empty_path() } else { text }
+}
+
+@io
+pub fn host_stdout_path() -> usize {
+    let raw = unsafe { kova_pal_host_stdout_path() }
+    let text = take_host_text(raw, true)
+    return if text == 0 { empty_path() } else { text }
+}
+
+@io
+pub fn host_realpath(path: usize) -> usize {
+    let raw = unsafe { kova_pal_host_realpath(path) }
+    let text = take_host_text(raw, true)
+    return if text == 0 { empty_path() } else { text }
+}
+
+@io
+pub fn host_leaf(path: usize, is_link: usize) -> usize {
+    let raw = unsafe { kova_pal_host_resolve_leaf(path, is_link) }
+    let text = take_host_text(raw, true)
+    return if text == 0 { empty_path() } else { text }
+}
+
+@io
+pub fn host_next_entry(directory: i64, kind: usize) -> usize {
+    let raw = unsafe { kova_pal_host_dir_next(directory, kind) }
+    let text = take_host_text(raw, false)
+    if text != 0 { return text }
+    store[i64](kind, -1)
+    return empty_path()
+}
+
+@io
+pub fn frozen_read(path: usize, limit: i64, map_threshold: i64, view: usize) -> i32 {
+    unsafe {
+        let file = kova_pal_host_open_binary(path)
+        if file == 0 { return -1 }
+        defer { let _ = fclose(file) }
+        let length = kova_pal_host_regular_size(file)
+        if length < 0 { return -2 }
+        if length > limit || builtin.lossy_to[u64](length) > builtin.to[u64](~(0 as usize)) { return -4 }
+        let size = builtin.lossy_to[usize](length)
+        let mut data: usize = 0
+        let mut result: i32 = 0
+        let platform = kova_pal_host_platform()
+        if size != 0 && length >= map_threshold && platform != WINDOWS {
+            data = kova_pal_host_map_binary(file, size)
+            if data == 0 { return -2 }
+            result = 1
+        } else if size != 0 {
+            data = malloc(size)
+            if data == 0 { return -3 }
+            if fread(data, 1, size, file) != size {
+                free(data)
+                return -2
+            }
+        }
+        store[i64](view, builtin.lossy_to[i64](data))
+        store[i64](view + 8, length)
+        return result
+    }
+}
+
+@io
+pub fn release_frozen(address: i64, length: i64, mapped: i32) {
+    let data = builtin.lossy_to[usize](address)
+    unsafe {
+        let platform = kova_pal_host_platform()
+        if mapped != 0 && platform != WINDOWS {
+            kova_pal_host_unmap_binary(data, builtin.lossy_to[usize](length))
+        } else {
+            free(data)
+        }
+    }
+}
+
+@io
+pub fn copy_executable(source: usize, destination: usize) -> i32 {
+    unsafe {
+        if kova_pal_host_platform() == WINDOWS || keel_rt_host_executable_access(source) != 0 { return 0 }
+        return kova_pal_host_chmod(destination, 493)
+    }
+}
+
+@io
+pub fn seal_file(path: usize, cache: bool) -> i32 {
+    unsafe {
+        if kova_pal_host_platform() == WINDOWS { return kova_pal_host_windows_seal(path) }
+        if cache { return kova_pal_host_chmod(path, 292) }
+        let mode = kova_pal_host_mode(path)
+        if mode < 0 { return -1 }
+        return kova_pal_host_chmod(path, builtin.lossy_to[u32](mode) & ~(146 as u32))
+    }
+}
+
+@io
+pub fn copy_file_mode(source: usize, destination: usize) -> i32 {
+    unsafe {
+        if kova_pal_host_platform() == WINDOWS { return 0 }
+        let mode = kova_pal_host_mode(source)
+        if mode < 0 { return -1 }
+        return kova_pal_host_chmod(destination, builtin.lossy_to[u32](mode) & 511)
+    }
+}
+
+@io
+pub fn update_environment(key: usize, value: usize, unset: bool) -> i32 {
+    unsafe {
+        let platform = kova_pal_host_platform()
+        if platform == WINDOWS {
+            if key == 0 || *at[u8](key) == 0 || strchr(key, 61) != 0 || (!unset && value == 0) { return 22 }
+        } else if !unset && value == 0 {
+            return -1
+        }
+        return kova_pal_host_setenv(key, value)
+    }
+}
+
+@io
+pub fn spawn_host(path: usize, cwd: usize, argv: usize, env: usize, mode: i32) -> i64 {
+    unsafe {
+        if mode != 2 && fflush(0) != 0 { return -1 }
+        let mut directory = cwd
+        if cwd != 0 && *at[u8](cwd) == 0 { directory = 0 }
+        let child = kova_pal_host_spawn(path, directory, argv, env, mode)
+        if child == -1 { return -1 }
+        if mode == 2 {
+            kova_pal_host_reap(child)
+            return 0
+        }
+        return kova_pal_host_wait(child)
+    }
+}
+
+@io
+pub fn host_io(fd: i32, data: usize, length: i64, writing: bool) -> i64 {
+    if length < 0 || length > MAX_IO { return -1 }
+    let count = builtin.lossy_to[u32](length)
+    unsafe {
+        while true {
+            let status = if writing { kova_pal_host_write(fd, data, count) } else { kova_pal_host_read(fd, data, count) }
+            if status != -2 { return status }
+        }
+    }
+    return -1
+}
+
+@io
+fn socket_ready(fd: i32, writing: bool, deadline: u64) -> bool {
+    unsafe {
+        while true {
+            let now = keel_monotonic_now_ns()
+            if now >= deadline { return false }
+            let remaining = deadline - now
+            let milliseconds = (remaining - 1) / 1000000 + 1
+            let timeout: i32 = if milliseconds > 2147483647 { 2147483647 } else { builtin.lossy_to[i32](milliseconds) }
+            let status = kova_pal_host_poll(fd, writing, timeout)
+            if status != -2 { return status > 0 }
+        }
+    }
+    return false
+}
+
+@io
+pub fn unix_connect(path: usize, deadline: u64) -> i32 {
+    let result = unsafe { kova_pal_host_unix_start(path) }
+    if result > 0 { return builtin.lossy_to[i32](result - 1) }
+    if result == -1 { return -1 }
+    let fd = builtin.lossy_to[i32](-result - 2)
+    if socket_ready(fd, true, deadline) {
+        let connected = unsafe { kova_pal_host_unix_connected(fd) }
+        if connected { return fd }
+    }
+    unsafe { let _ = keel_rt_host_close(fd) }
+    return -1
+}
+
+@io
+pub fn unix_transfer(fd: i32, data: usize, length: i64, writing: bool, deadline: u64) -> i32 {
+    let platform = unsafe { kova_pal_host_platform() }
+    if platform == WINDOWS || length < 0 || length > MAX_IO { return -1 }
+    let size = builtin.lossy_to[usize](length)
+    let mut offset: usize = 0
+    while offset < size {
+        if !socket_ready(fd, writing, deadline) { return -1 }
+        let count = unsafe { kova_pal_host_unix_io(fd, data + offset, size - offset, writing) }
+        if count > 0 {
+            offset += builtin.lossy_to[usize](count)
+        } else if count != -2 {
+            return -1
+        }
+    }
+    return 0
+}
+
+@io
+pub fn audit_write(path: usize, record: usize, length: i64) -> i32 {
+    if length <= 0 || length > MAX_IO { return -1 }
+    unsafe {
+        if kova_pal_host_platform() == WINDOWS {
+            if length > 65536 { return -1 }
+            return kova_pal_host_windows_audit(path, record, length)
+        }
+        let fd = kova_pal_host_sidecar_open(path)
+        if fd < 0 { return -1 }
+        let written = kova_pal_host_audit_regular(fd) && host_io(fd, record, length, true) == length &&
+            kova_pal_host_audit_sync(fd) == 0
+        let closed = keel_rt_host_close(fd) == 0
+        return if written && closed { 0 } else { -1 }
+    }
+}
+
+fn memory_value(start: usize) -> i64 {
+    let mut cursor = start
+    let mut value: i64 = 0
+    let mut digits: i32 = 0
+    unsafe {
+        while *at[u8](cursor) == 32 || *at[u8](cursor) == 9 { cursor += 1 }
+        while true {
+            let byte = *at[u8](cursor)
+            if byte < 48 || byte > 57 { break }
+            let digit = builtin.to[i64](byte) - 48
+            if value > (9007199254740991 - digit) / 10 { return -1 }
+            value = value * 10 + digit
+            digits += 1
+            cursor += 1
+        }
+    }
+    return if digits == 0 { -1 } else { value * 1024 }
+}
+
+@io
+fn linux_memory(field: String, length: usize) -> i64 {
+    let path = literal_address("/proc/meminfo")
+    let name = literal_address(field)
+    unsafe {
+        let file = kova_pal_host_open_binary(path)
+        if file == 0 { return -1 }
+        defer { let _ = fclose(file) }
+        let line = malloc(256)
+        if line == 0 { return -1 }
+        defer { free(line) }
+        while fgets(line, 256, file) != 0 {
+            if strncmp(line, name, length) == 0 && *at[u8](line + length) == 58 {
+                return memory_value(line + length + 1)
+            }
+        }
+    }
+    return -1
+}
+
+@io
+pub fn total_memory() -> i64 {
+    let platform = unsafe { kova_pal_host_platform() }
+    if platform == LINUX { return linux_memory("MemTotal", 8) }
+    return unsafe { kova_pal_host_total_memory_bytes() }
+}
+
+@io
+pub fn available_memory() -> i64 {
+    let platform = unsafe { kova_pal_host_platform() }
+    if platform != LINUX { return unsafe { kova_pal_host_avail_memory_bytes() } }
+    let available = linux_memory("MemAvailable", 12)
+    return if available >= 0 { available } else { linux_memory("MemFree", 7) }
+}
