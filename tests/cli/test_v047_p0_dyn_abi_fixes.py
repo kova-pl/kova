@@ -127,6 +127,39 @@ fn main() -> i64 {
                 self.assertEqual(re.findall(pattern, consumer_kir.read_text(encoding="utf-8")), provider_contracts)
                 self.command(executable)
 
+    def test_metadata_only_import_rejects_invalid_associated_type_indices(self):
+        provider = self.write("provider.kova", """\
+package provider
+
+pub trait Pair {
+    type Zeta;
+    type Alpha;
+}
+""")
+        document = json.loads(self.command(KOVA, "check", provider, "--emit-bmeta"))
+        [pair] = document["summary"]["traits"]
+        zeta, alpha = pair["associated_types"]
+        provider.unlink()
+        consumer = self.write("consumer.kova", "package consumer\nimport provider.{Pair}\n")
+
+        for case, rows in (
+            ("duplicate", [zeta, {**alpha, "index": zeta["index"]}]),
+            ("partial", [{"name": zeta["name"]}, alpha]),
+            ("negative", [zeta, {**alpha, "index": -1}]),
+            ("out of range", [zeta, {**alpha, "index": 2}]),
+            ("null", [zeta, {**alpha, "index": None}]),
+            ("string", [zeta, {**alpha, "index": str(alpha["index"])}]),
+        ):
+            with self.subTest(case=case):
+                pair["associated_types"] = rows
+                self.write("provider.bmeta", json.dumps(document))
+                result = subprocess.run(
+                    [KOVA, "check", consumer], cwd=self.root, env=self.env,
+                    text=True, capture_output=True, timeout=240,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("invalid associated-type indices for `Pair`", result.stderr)
+
     def test_no_suspend_impl_dispatches_from_native_and_suspending_callers(self):
         source = self.write("dispatch.kova", """\
 package dispatch
