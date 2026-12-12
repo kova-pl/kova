@@ -166,11 +166,7 @@ impl TaskMgr {
     // cannot wake on caller cancellation, so bound each park by its normal
     // one-millisecond scheduling quantum and recheck the original deadline.
     pub fn join_until(self, limit: Deadline) -> Result[void, TaskErr] {
-        let inherited = deadline() ?? Deadline.none()
-        let mut end = limit.as_ns()
-        if inherited.as_ns() != 0 && (end == 0 || inherited.as_ns() < end) {
-            end = inherited.as_ns()
-        }
+        let end = effective_deadline_ns(limit)
         // A local join can dispatch the last child past the deadline.
         let mut joined = false
         while true {
@@ -207,6 +203,14 @@ impl TaskMgr {
     }
 }
 
+// A shield can hide the ambient cancellation token while imposing its own bound.
+fn effective_deadline_ns(limit: Deadline) -> i64 {
+    let inherited = (deadline() ?? Deadline.none()).as_ns()
+    let requested = limit.as_ns()
+    if inherited != 0 && (requested == 0 || inherited < requested) { return inherited }
+    return requested
+}
+
 pub struct TaskScope {
     handle: TaskScopeWord,
     guarded: bool,
@@ -214,9 +218,9 @@ pub struct TaskScope {
 
 impl TaskScope {
     // The manager must outlive this scope. Deadline.none() still inherits
-    // the parent deadline. The runtime chooses the earlier bound.
+    // the parent deadline. Use the earlier nonzero bound.
     pub fn new(mgr: TaskMgr, limit: Deadline) -> TaskScope {
-        let handle = unsafe { keel_vthread_scope_create(mgr.handle, limit.as_ns()) }
+        let handle = unsafe { keel_vthread_scope_create(mgr.handle, effective_deadline_ns(limit)) }
         assert_eq(if handle != 0 { 1 } else { 0 }, 1)
         return TaskScope { handle: handle, guarded: false }
     }
@@ -519,7 +523,7 @@ fn with_task_scope[T](mgr: TaskMgr, limit: Deadline, body: fn(TaskScope) -> T) -
     if limit.expired() { return Err(SpawnErr.TimedOut) }
     let guard = __alloc_state(sizeof[ScopeCleanup]())
     assert_msg(guard != 0, "cannot allocate task scope guard")
-    let handle = unsafe { keel_vthread_scope_create(mgr.handle, limit.as_ns()) }
+    let handle = unsafe { keel_vthread_scope_create(mgr.handle, effective_deadline_ns(limit)) }
     if handle == 0 {
         __free_state(guard)
         return Err(SpawnErr.Other)

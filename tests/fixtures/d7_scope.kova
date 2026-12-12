@@ -1,5 +1,5 @@
 import std.time.{Deadline, Duration, Instant}
-import std.task.{TaskMgr, TaskScope, SpawnErr, TaskErr, cancel_current, scope}
+import std.task.{TaskMgr, TaskScope, SpawnErr, TaskErr, cancel_current, scope, with_cancel_shield, deadline, is_canceled}
 
 fn main() {
     let manager = TaskMgr.local(2)
@@ -19,6 +19,16 @@ fn main() {
     defer other.destroy()
     assert(manager.spawn(move || {
         cancel_current()
+        with_cancel_shield[void](30, || {
+            assert(!is_canceled())
+            let bound = deadline() ?? Deadline.none()
+            assert(bound.as_ns() != 0)
+            let child = TaskScope.new(other, Deadline.none())
+            defer child.destroy()
+            while !bound.expired() {}
+            assert(child.spawn(|| { assert(false) }) == Err(SpawnErr.TimedOut))
+            assert(child.join() == Err(SpawnErr.TimedOut))
+        })
         assert(other.join_until(Deadline.none()) == Err(TaskErr.Canceled))
     }).is_ok())
     assert(manager.join_until(Deadline.after(Duration.from_ms(2000))).is_ok())
