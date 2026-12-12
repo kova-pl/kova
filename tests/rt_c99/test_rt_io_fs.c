@@ -205,7 +205,7 @@ static void signal_first_park(void* arg, keel_switch_stage_t stage) {
     keel_carrier_set_switch_observer(NULL, NULL); signal_post(arg);
 }
 typedef struct {
-    int64_t listener, client, server; char* payload; size_t payload_size; test_signal_t accepting, receiving, sending;
+    int64_t listener, client, server, sent; char* payload; size_t payload_size; test_signal_t accepting, receiving, sending;
 } tcp_transfer_t;
 static void tcp_accept_and_receive(void* arg) {
     tcp_transfer_t* test = arg; keel_carrier_set_switch_observer(signal_first_park, &test->accepting); test->server = keel_tcp_accept(test->listener); CHECK(test->server >= 0);
@@ -224,6 +224,15 @@ static void tcp_write_transfer(void* arg) {
     }
     keel_carrier_set_switch_observer(NULL, NULL);
 }
+#if !defined(_WIN32)
+static void tcp_send_until_peer_close(void* arg) {
+    tcp_transfer_t* test = arg;
+    keel_carrier_set_switch_observer(signal_first_park, &test->sending);
+    test->sent = keel_tcp_send_bytes(test->client, test->payload, (int64_t)test->payload_size);
+    keel_carrier_set_switch_observer(NULL, NULL);
+}
+#endif
+
 static void tcp_read_transfer(void* arg) {
     tcp_transfer_t* test = arg; size_t received = 0, largest = 0;
     while (received < test->payload_size) {
@@ -264,7 +273,20 @@ static void test_socket_reactor(size_t workers) {
 #endif
     const int socket_buffer = 16 * 1024; CHECK(setsockopt((test_socket_t)state.client, SOL_SOCKET, SO_SNDBUF, (const char*)&socket_buffer, sizeof(socket_buffer)) == 0);
     CHECK(ws_spawned(sched, tcp_write_transfer, &state) && signal_take(&state.sending, 2 * SECOND_NS)); CHECK(ws_spawned(sched, tcp_read_transfer, &state));
-    CHECK(keel_ws_sched_wait_idle(sched, deadline_after(5))); keel_tcp_close(state.server); keel_tcp_close(state.client); keel_tcp_close(state.listener); keel_ws_sched_destroy(sched);
+    CHECK(keel_ws_sched_wait_idle(sched, deadline_after(5)));
+#if !defined(_WIN32)
+    // Force a short send, then close with unread data while the retry is parked.
+    CHECK(ws_spawned(sched, tcp_send_until_peer_close, &state));
+    CHECK(signal_take(&state.sending, 2 * SECOND_NS));
+    char first;
+    CHECK(keel_tcp_recv_bytes(state.server, &first, 1, 0) == 1 && first == state.payload[0]);
+    keel_tcp_close(state.server);
+    CHECK(keel_ws_sched_wait_idle(sched, deadline_after(5)));
+    CHECK(state.sent > 0 && state.sent < (int64_t)state.payload_size);
+#else
+    keel_tcp_close(state.server);
+#endif
+    keel_tcp_close(state.client); keel_tcp_close(state.listener); keel_ws_sched_destroy(sched);
     free(state.payload);
 }
 typedef struct { int64_t fd; test_signal_t parking; } udp_receive_t;

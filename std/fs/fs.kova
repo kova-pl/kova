@@ -6,7 +6,7 @@ import std.bytes.{ByteBuffer, Bytes}
 import std.fs.capability.{DirEntry, FileKind, Metadata, OpenOptions, ReadDir, ReadDirBuilder}
 import std.internal.opaque.{OpaqueHandle}
 import std.internal.rt
-import std.io.{BufReader, BufWriter, IoErr, Reader, Writer, io_copy}
+import std.io.{BufReader, BufWriter, IoErr, Reader, Writer, io_copy, read_append}
 
 @cfg(target_family: "native")
 extern "C" fn keel_fs_os_open(root: String) -> i64
@@ -299,7 +299,7 @@ impl File {
 
     // Reads up to max_bytes. The caller owns the returned buffer.
     // An empty buffer for a positive request marks EOF.
-    pub fn read(self, max_bytes: i64) -> Result[Bytes, FsErr] {
+    pub fn read_bytes(self, max_bytes: i64) -> Result[Bytes, FsErr] {
         return self.read_offset(-1, max_bytes)
     }
 
@@ -328,12 +328,13 @@ impl File {
     /// Append up to max_bytes from the sequential cursor into dst.
     pub fn read_into(self, dst: ByteBuffer, max_bytes: i64) -> Result[i64, IoErr] {
         let mut view = FileIoView { handle: self.handle }
-        return view.read(dst, max_bytes)
+        let mut target = dst
+        return Ok(builtin.lossy_to[i64](try read_append(mut view, mut target, max_bytes)))
     }
 
     // Writes at the current cursor, or at EOF when opened with append.
     // Writes can be short. The returned count is the number of bytes written.
-    pub fn write(self, data: Bytes) -> Result[i64, FsErr] {
+    pub fn write_buffer(self, data: Bytes) -> Result[i64, FsErr] {
         return self.write_offset(-1, data)
     }
 
@@ -429,15 +430,17 @@ fn file_io_error(error: FsErr) -> IoErr {
 
 @cfg(target_family: "native")
 impl Reader for File {
-    pub fn read(mut self, mut dst: ByteBuffer, max_bytes: i64) -> Result[i64, IoErr] {
-        return self.read_into(dst, max_bytes)
+    pub fn read(mut self, dst: []mut u8) -> Result[usize, IoErr] {
+        let mut view = FileIoView { handle: self.handle }
+        return view.read(dst)
     }
 }
 
 @cfg(target_family: "native")
 impl Writer for File {
-    pub fn write_bytes(mut self, src: ByteBuffer) -> Result[i64, IoErr] {
-        return Ok(self.write(src) catch error { return Err(file_io_error(error)) })
+    pub fn write(mut self, src: []u8) -> Result[usize, IoErr] {
+        let mut view = FileIoView { handle: self.handle }
+        return view.write(src)
     }
 
     /// File writes already reach the OS. Use fsync or fdatasync to request durability.
@@ -445,7 +448,7 @@ impl Writer for File {
 }
 
 // Private, non-owning views let the existing generic IO algorithms operate
-// without copying a File owner or resolving File.read instead of Reader.read.
+// without copying a File owner.
 // Views never escape the owning buffered wrapper or the io_copy_files call.
 /// Implementation view for generic IO monomorphization. Its handle and all
 /// constructors remain private; obtain an owning BufFileReader/BufFileWriter.
@@ -455,33 +458,34 @@ pub struct FileIoView {
 }
 
 @cfg(target_family: "native")
+fn file_transfer(handle: i64, address: usize, size: i64, writing: bool) -> Result[usize, IoErr] {
+    if size == 0 { return Ok(0) }
+    // rt.collections.bytes.ByteBuffer is repr(C). stream_transfer only
+    // borrows data, length and capacity until its blocking job completes.
+    // Never commit, resize or release this stack descriptor.
+    let n = builtin.lossy_to[usize](size)
+    let header: [5]usize = [address, if writing { n } else { 0 }, n, 0, 0]
+    let words = header[..]
+    let buffer = builtin.lossy_to[i64](builtin.addr(words.as_ptr()))
+    let count = unsafe {
+        if writing { keel_fs_stream_write(handle, -1, buffer) }
+        else { keel_fs_stream_read(handle, -1, size, buffer) }
+    }
+    if count < 0 { return Err(file_io_error(fs_error(-count))) }
+    return Ok(builtin.lossy_to[usize](count))
+}
+
+@cfg(target_family: "native")
 impl Reader for FileIoView {
-    pub fn read(mut self, mut dst: ByteBuffer, max_bytes: i64) -> Result[i64, IoErr] {
-        if max_bytes < 0 { return Err(IoErr.InvalidInput) }
-        if max_bytes == 0 { return Ok(0) }
-        let capacity = file_read_capacity(max_bytes)
-        dst.try_reserve(builtin.lossy_to[usize](capacity)) catch { return Err(IoErr.Other) }
-        if dst.len() != 0 {
-            // Native reads write at the start; preserve an existing prefix.
-            let mut chunk = Bytes.try_with_capacity(capacity) catch { return Err(IoErr.Other) }
-            defer chunk.destroy()
-            let count = try self.read(mut chunk, capacity)
-            dst.append_bytes(chunk.as_slice()) catch { return Err(IoErr.Other) }
-            return Ok(count)
-        }
-        let count = unsafe { keel_fs_stream_read(self.handle.raw(), -1, capacity, dst.runtime_handle()) }
-        if count < 0 { return Err(file_io_error(fs_error(-count))) }
-        dst.set_len(count)
-        return Ok(count)
+    pub fn read(mut self, dst: []mut u8) -> Result[usize, IoErr] {
+        return file_transfer(self.handle.raw(), builtin.addr(dst.as_ptr()), dst.len(), false)
     }
 }
 
 @cfg(target_family: "native")
 impl Writer for FileIoView {
-    pub fn write_bytes(mut self, src: ByteBuffer) -> Result[i64, IoErr] {
-        let count = unsafe { keel_fs_stream_write(self.handle.raw(), -1, src.runtime_handle()) }
-        if count < 0 { return Err(file_io_error(fs_error(-count))) }
-        return Ok(count)
+    pub fn write(mut self, src: []u8) -> Result[usize, IoErr] {
+        return file_transfer(self.handle.raw(), builtin.addr(src.as_ptr()), src.len(), true)
     }
 
     pub fn flush(mut self) -> Result[void, IoErr] { return Ok(void) }
@@ -529,8 +533,8 @@ impl BufFileReader {
 
 @cfg(target_family: "native")
 impl Reader for BufFileReader {
-    pub fn read(mut self, mut dst: ByteBuffer, max_bytes: i64) -> Result[i64, IoErr] {
-        return self.buffered.read(dst, max_bytes)
+    pub fn read(mut self, dst: []mut u8) -> Result[usize, IoErr] {
+        return self.buffered.read(dst)
     }
 }
 
@@ -575,7 +579,7 @@ impl BufFileWriter {
 
 @cfg(target_family: "native")
 impl Writer for BufFileWriter {
-    pub fn write_bytes(mut self, src: ByteBuffer) -> Result[i64, IoErr] { return self.buffered.write_bytes(src) }
+    pub fn write(mut self, src: []u8) -> Result[usize, IoErr] { return self.buffered.write(src) }
     pub fn flush(mut self) -> Result[void, IoErr] { return self.buffered.flush() }
 }
 

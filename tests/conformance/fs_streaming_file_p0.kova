@@ -1,5 +1,6 @@
 package tests.conformance.fs_streaming_file_p0
 
+import std.io.{Reader, Writer}
 import std.bytes.{Bytes}
 import std.fs.{File, FsErr, OsFs}
 import std.fs.capability.{FileKind, OpenOptions}
@@ -23,18 +24,19 @@ fn write_chunks(fs: OsFs, path: String) -> Result[void, FsErr] {
     let mut options = OpenOptions.read_write()
     options.create = true
     options.exclusive = true
-    let file = try File.open(fs, path, options)
+    let mut file = try File.open(fs, path, options)
     defer { file.close() catch { assert_msg(false, "close file") } }
 
     let first = try binary(65, 0)
     defer first.destroy()
     let second = try binary(0, 255)
     defer second.destroy()
-    assert_eq(try file.write(first), 2)
-    assert_eq(try file.write(second), 2)
+    let src: []u8 = [65, 0]
+    assert((file.write(src) catch { return Err(FsErr.Other) }) == 2)
+    assert_eq(try file.write_buffer(second), 2)
     assert_chunk(try file.pread(1, 2), 0, 0)
     assert_eq(try file.pwrite(0, second), 2)
-    assert_eq(try file.write(first), 2)
+    assert_eq(try file.write_buffer(first), 2)
     try file.fdatasync()
 
     let metadata = try file.metadata()
@@ -52,27 +54,29 @@ fn append_chunks(fs: OsFs, path: String) -> Result[void, FsErr] {
     let tail = try binary(128, 0)
     defer tail.destroy()
     assert_eq(try file.append(tail), 2)
-    assert_eq(try file.write(tail), 2)
+    assert_eq(try file.write_buffer(tail), 2)
     assert_eq(try file.pwrite(2, tail), 2)
     try file.fsync()
-    assert_chunk(try file.read(2), 0, 255)
+    assert_chunk(try file.read_bytes(2), 0, 255)
     assert_chunk(try file.pread(6, 2), 128, 0)
-    assert_chunk(try file.read(2), 128, 0)
+    assert_chunk(try file.read_bytes(2), 128, 0)
     return Ok(void)
 }
 
 fn check_contents(fs: OsFs, path: String) -> Result[void, FsErr] {
-    let file = try File.open(fs, path, OpenOptions.read_only())
+    let mut file = try File.open(fs, path, OpenOptions.read_only())
     defer { file.close() catch { assert_msg(false, "close file") } }
-    assert_chunk(try file.read(2), 0, 255)
-    assert_chunk(try file.read(2), 128, 0)
-    assert_chunk(try file.read(2), 65, 0)
-    assert_chunk(try file.read(2), 128, 0)
-    assert_chunk(try file.read(2), 128, 0)
-    let eof = try file.read(2)
+    let dst: []mut u8 = [1, 1]
+    assert((file.read(dst) catch { return Err(FsErr.Other) }) == 2)
+    assert(dst[0] == 0 && dst[1] == 255)
+    assert_chunk(try file.read_bytes(2), 128, 0)
+    assert_chunk(try file.read_bytes(2), 65, 0)
+    assert_chunk(try file.read_bytes(2), 128, 0)
+    assert_chunk(try file.read_bytes(2), 128, 0)
+    let eof = try file.read_bytes(2)
     defer eof.destroy()
     assert(eof.is_empty())
-    match file.write(eof) {
+    match file.write_buffer(eof) {
         Err(FsErr.PermissionDenied) => {},
         _ => assert_msg(false, "read-only handle permitted a write"),
     }

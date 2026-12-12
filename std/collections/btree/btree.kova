@@ -11,7 +11,7 @@ import std.contracts.collections.{spec_ord_laws}
 import std.contracts.math.{requires, ensures, proves, complexity}
 
 import std.collections.{
-    CapacityRejected, CollectionErrorKind, CollectionObserver, ReplaceRejected, StableKey, UpsertReplaced, Vec,
+    ByteKey, PairKey, CapacityRejected, CollectionErrorKind, CollectionObserver, ReplaceRejected, StableKey, UpsertReplaced, Vec,
 }
 
 @ensures(expr: "result == 3 && result >= 1")
@@ -28,6 +28,7 @@ fn btree_max_keys() -> i64 { return 7 }
 // greater-than, consistently for the lifetime of a map. StableOrdKey checks
 // the effects of custom comparators used through StableKey.
 pub trait BTreeKey {
+    @no_suspend
     fn compare(self, other: Self) -> i64
 }
 
@@ -1726,4 +1727,50 @@ impl[T: BTreeKey] BTreeSet[T] {
     pub fn destroy(self) -> void { self.map.destroy() }
     pub fn validate(self) -> bool { return self.map.validate() }
     pub fn stats(self) -> BTreeStats { return self.map.stats() }
+}
+
+impl BTreeKey for ByteKey {
+    @no_suspend
+    @no_alloc
+    fn compare(self, other: ByteKey) -> i64 {
+        let left = self.bytes
+        let right = other.bytes
+        let shared = if left.len() < right.len() { left.len() } else { right.len() }
+        for index in 0..shared {
+            if left[index] < right[index] { return -1 }
+            if left[index] > right[index] { return 1 }
+        }
+        return left.len().compare(right.len())
+    }
+}
+
+impl[A: BTreeKey, B: BTreeKey] BTreeKey for PairKey[A, B] {
+    @no_suspend
+    fn compare(self, other: PairKey[A, B]) -> i64 {
+        let ordering = self.first.compare(other.first)
+        if ordering != 0 { return ordering }
+        return self.second.compare(other.second)
+    }
+}
+
+/// Search a String tree with borrowed UTF-8 bytes. No allocation or retention.
+/// Each of O(log n) comparisons examines at most the shared prefix plus one.
+pub fn btree_get_bytes[V](tree: BTreeMap[String, V], bytes: []u8) -> Option[V] {
+    let key = ByteKey { bytes: bytes }
+    let mut index = tree.root()
+    while true {
+        let node = tree.node_at(index)
+        let mut position = 0
+        while position < node.keys.len() {
+            let text = node.keys.index_get(position)
+            let candidate = ByteKey { bytes: text.as_bytes() }
+            let order = key.compare(candidate)
+            if order == 0 { return Some(node.values.index_get(position)) }
+            if order < 0 { break }
+            position += 1
+        }
+        if node.leaf { return None }
+        index = node.children.index_get(position)
+    }
+    return None
 }
