@@ -2,44 +2,54 @@
 #include <stdlib.h>
 #ifdef _WIN32
 #include <windows.h>
+#else
+#include <pthread.h>
+static pthread_once_t tls_once = PTHREAD_ONCE_INIT;
+static pthread_key_t tls_key;
+#endif
 #ifdef _MSC_VER
 #define TLS_STORAGE __declspec(thread)
 #else
 #define TLS_STORAGE _Thread_local
 #endif
-#else
-#include <pthread.h>
-#define TLS_STORAGE _Thread_local
-#endif
 enum { TLS_CAPACITY = 32 };
-typedef struct {
-    void *cell;
-    void (*destroy)(void *);
+typedef struct tls_slot {
+    void *cell; void (*destroy)(void *);
+    struct tls_slot *pending;
 } tls_slot;
-typedef struct {
+typedef struct tls_chunk {
+    struct tls_chunk *prev; unsigned count;
     tls_slot slots[TLS_CAPACITY];
-    unsigned count;
+} tls_chunk;
+typedef struct {
+    tls_chunk inline_chunk, *chunk; tls_slot *pending;
+    // Zero outside teardown. Allow up to 32 new cells while draining.
+    unsigned budget;
 } tls_table;
 static TLS_STORAGE tls_table table;
 static void tls_drain(void *value) {
     tls_table *state = value;
-    for (;;) {
-        unsigned next = state->count;
-        while (next && !state->slots[next - 1].destroy) --next;
-        if (!next) break;
-        tls_slot slot = state->slots[next - 1];
-        state->slots[next - 1].destroy = NULL;
-        slot.destroy(slot.cell);
+    if (state->budget) return;
+#ifndef _WIN32
+    if (pthread_setspecific(tls_key, NULL)) abort();
+#endif
+    state->budget = TLS_CAPACITY + 1;
+    while (state->pending) {
+        tls_slot *slot = state->pending; state->pending = slot->pending;
+        if (slot->destroy) slot->destroy(slot->cell);
     }
-    state->count = 0;
+    while (state->chunk && state->chunk != &state->inline_chunk) {
+        tls_chunk *chunk = state->chunk; state->chunk = chunk->prev;
+        free(chunk);
+    }
+    state->chunk = NULL; state->inline_chunk.count = state->budget = 0;
 }
 #ifdef _WIN32
 static void NTAPI tls_thread_detach(PVOID module, DWORD reason, PVOID reserved) {
     (void)module; (void)reserved;
     if (reason == DLL_THREAD_DETACH || reason == DLL_PROCESS_DETACH) tls_drain(&table);
 }
-/* Keep the callback and the PE TLS directory even with /OPT:REF. */
-#ifdef _MSC_VER
+#ifdef _MSC_VER // Keep the callback and PE TLS directory even with /OPT:REF.
 #pragma section(".CRT$XLB", long, read)
 #ifdef _WIN64
 #pragma comment(linker, "/include:_tls_used")
@@ -54,37 +64,33 @@ PIMAGE_TLS_CALLBACK const kova_tls_callback __attribute__((section(".CRT$XLB"), 
 #endif
 static void tls_arm(void) {}
 #else
-static pthread_once_t tls_once = PTHREAD_ONCE_INIT;
-static pthread_key_t tls_key;
-static void tls_drain_at_exit(void) {
-    tls_table *state = pthread_getspecific(tls_key); if (!state) return;
-    if (pthread_setspecific(tls_key, NULL)) abort();
-    tls_drain(state);
-    if (pthread_setspecific(tls_key, NULL)) abort();
-}
 #ifdef __APPLE__
-// Darwin tears down Mach-O TLS storage before user pthread-key destructors.
 extern void _tlv_atexit(void (*destroy)(void *), void *value);
-static void tls_drain_before_tlv_free(void *value) {
-    if (pthread_setspecific(tls_key, NULL)) abort();
-    tls_drain(value);
-}
 #endif
+static void tls_drain_at_exit(void) { void *value = pthread_getspecific(tls_key); if (value) tls_drain(value); }
 static void tls_init(void) {
     if (pthread_key_create(&tls_key, tls_drain) || atexit(tls_drain_at_exit)) abort();
 }
 static void tls_arm(void) {
     if (pthread_once(&tls_once, tls_init) || pthread_setspecific(tls_key, &table)) abort();
 #ifdef __APPLE__
-    _tlv_atexit(tls_drain_before_tlv_free, &table);
+    _tlv_atexit(tls_drain, &table); // Darwin frees TLS before pthread-key destructors.
 #endif
 }
 #endif
 void keel_tls_register(void *cell, void (*destroy)(void *)) {
-    for (unsigned i = 0; i < table.count; ++i) {
-        if (table.slots[i].cell == cell) return;
+    // Keep drained slots visible to suppress repeated registration.
+    for (tls_chunk *chunk = table.chunk; chunk; chunk = chunk->prev)
+        for (unsigned i = 0; i < chunk->count; ++i)
+            if (chunk->slots[i].cell == cell) return;
+    if (table.budget == 1) return;
+    if (table.budget > 1) --table.budget;
+    if (!table.chunk) {
+        tls_arm(); table.chunk = &table.inline_chunk;
+    } else if (table.chunk->count == TLS_CAPACITY) {
+        tls_chunk *chunk = calloc(1, sizeof(*chunk)); if (!chunk) abort();
+        chunk->prev = table.chunk; table.chunk = chunk;
     }
-    if (table.count == TLS_CAPACITY) abort();
-    if (!table.count) tls_arm();
-    table.slots[table.count++] = (tls_slot){ cell, destroy };
+    tls_slot *slot = &table.chunk->slots[table.chunk->count++];
+    *slot = (tls_slot){ cell, destroy, table.pending }; table.pending = slot;
 }

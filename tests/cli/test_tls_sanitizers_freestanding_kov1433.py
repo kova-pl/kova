@@ -111,6 +111,66 @@ int main(void) {
         self.run_command(clang, "-pthread", driver, obj, ROOT / "build/libkeel_rt.a", "-o", executable)
         self.run_command(executable)
 
+    def test_native_tls_destructors_span_multiple_chunks(self):
+        clang = os.environ.get("KOVA_TEST_CLANG") or self.tool("clang")
+        cells = "".join(
+            f"@thread_local(dtor: destroy)\nlet mut cell_{i}: i64 = 0\n"
+            for i in range(1, 66)
+        )
+        stores = "".join(f"    cell_{i} = {i}\n" for i in range(1, 65))
+        source = self.source("package runtime.kov1433\n" + cells + """
+@no_suspend
+extern "C" fn record_destructor(value: i64)
+@no_suspend
+fn destroy(value: *mut i64) { unsafe { record_destructor(*value) } }
+
+@no_suspend
+@export("exercise_tls")
+fn exercise() {
+""" + stores + """}
+
+@no_suspend
+@export("exercise_late_tls")
+fn exercise_late() { cell_65 = 65 }
+""")
+        driver = self.source(r"""
+#include <pthread.h>
+#include <stdint.h>
+
+extern void exercise_tls(void);
+extern void exercise_late_tls(void);
+static int64_t destroyed[65];
+static unsigned count;
+
+void record_destructor(int64_t value) {
+    if (count < 65) destroyed[count] = value;
+    ++count;
+    if (value == 64 || value == 65) exercise_late_tls();
+}
+
+static void *worker(void *arg) {
+    (void)arg;
+    exercise_tls();
+    exercise_tls();
+    return NULL;
+}
+
+int main(void) {
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, worker, NULL) || pthread_join(thread, NULL)) return 1;
+    if (count != 65 || destroyed[0] != 64 || destroyed[1] != 65) return 2;
+    for (unsigned i = 2; i < 65; ++i) {
+        if (destroyed[i] != 65 - i) return 3;
+    }
+    return 0;
+}
+""", "driver.c")
+        obj = self.work / "tls.o"
+        executable = self.work / "tls"
+        self.run_command(self.compiler, "build", source, "--emit-obj", "--export-only", "-o", obj)
+        self.run_command(clang, "-pthread", driver, obj, ROOT / "build/libkeel_rt.a", "-o", executable)
+        self.run_command(executable)
+
     @unittest.skipUnless(os.name == "nt", "requires Windows fibers")
     def test_fiber_deletion_does_not_drain_thread_destructors(self):
         clang = os.environ.get("KOVA_TEST_CLANG") or self.tool("clang")
